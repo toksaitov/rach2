@@ -18,6 +18,7 @@
 #include "lib/kirq.h"
 #include "lib/kstring.h"
 #include "lib/spinlock.h"
+#include "proc/mutex.h"
 #include "mm/kheap.h"
 #include "mm/paging.h"
 
@@ -35,10 +36,31 @@ static struct pci_owner_rec {
     const char *owner;
 } pci_owners[PCI_OWNERS_MAX];
 
-/* The lock of the owners and of the list of functions below, a leaf. Who
- * changes one holds the big lock too, so that a driver, which runs under
- * that, reads them without this one; a read of /sys takes this one alone. */
+/* The lock of the owners and of the list of functions below, a leaf. The
+ * list changes under `pci_rescan_mutex` too, so that who has that one may
+ * walk the list entry by entry and miss none. */
 static struct spinlock pci_list_lock = SPINLOCK_INIT_NAMED("pci_list");
+
+/* Linux's pci_rescan_remove_lock (`pci_rescan_lock`). */
+static struct mutex pci_rescan_mutex = {0,
+                                        -1,
+                                        0,
+                                        {0}
+#ifdef RACH2_LOCKDEP
+                                        ,
+                                        LOCKDEP_MAP_STATIC("pci_rescan_mutex")
+#endif
+};
+
+void pci_rescan_lock(void)
+{
+    mutex_lock(&pci_rescan_mutex);
+}
+
+void pci_rescan_unlock(void)
+{
+    mutex_unlock(&pci_rescan_mutex);
+}
 
 /** Whether the owners' names `a` and `b` are the same text. */
 static int owner_same(const char *a, const char *b)
@@ -180,9 +202,11 @@ static void pci_read_device_info(uint8_t bus, uint8_t device, uint8_t function, 
  * the page cache's window probe, early in the boot and before a second
  * processor runs, so the walk needs no lock. After it a function is added
  * or removed only for a hot plug (`pci_slot_add`, `pci_slot_remove`),
- * under the big lock and `pci_list_lock`. A search for a driver holds the
- * first; one by a function's place, which a read of /sys makes
- * (`pci_list_copy`), only the second.
+ * under `pci_rescan_mutex` and, for the change itself, `pci_list_lock`. A
+ * search copies the entry it finds under the second and reads the
+ * function's registers after it. What compares a function with all the
+ * others (`pci_resource_claimable`, `pci_assign_bars`) takes the entries
+ * one by one (`pci_list_at`) while its caller has the first.
  *
  * A single-function device may answer for all eight function numbers as
  * function 0, so functions 1 to 7 are read only when function 0's header
@@ -490,12 +514,24 @@ static int pci_list_count(void)
     return pci_list_len;
 }
 
-static int pci_list_find(uint8_t bus, uint8_t device, uint8_t function);
-
-/** Fill `out` from the list's entry `i`, reading its registers now. */
-static void pci_list_take(int i, pci_device_t *out)
+/** Copy the list's entry `i` into `*p`: false past the end. */
+static bool pci_list_at(int i, struct pci_place *p)
 {
-    pci_read_device_info(pci_list[i].bus, pci_list[i].device, pci_list[i].function, out);
+    bool found = i < pci_list_count();
+    uint32_t flags = spin_lock_irqsave(&pci_list_lock);
+
+    found = found && i < pci_list_len;
+    if (found) {
+        *p = pci_list[i];
+    }
+    spin_unlock_irqrestore(&pci_list_lock, flags);
+    return found;
+}
+
+/** Fill `out` for the function at `p`, reading its registers now. */
+static void pci_list_take(const struct pci_place *p, pci_device_t *out)
+{
+    pci_read_device_info(p->bus, p->device, p->function, out);
 }
 
 bool pci_find_device(uint8_t class_code, uint8_t subclass, pci_device_t *out)
@@ -508,25 +544,27 @@ bool pci_find_device(uint8_t class_code, uint8_t subclass, pci_device_t *out)
 bool pci_find_device_skip(uint8_t class_code, uint8_t subclass, pci_device_t *skip_dev,
                           pci_device_t *out)
 {
-    int i, n = pci_list_count();
-    bool past_skip = (skip_dev == NULL);
+    struct pci_place p;
+    uint32_t flags;
+    int i;
+    bool past_skip = (skip_dev == NULL), found = false;
 
-    for (i = 0; i < n; i++) {
-        const struct pci_place *p = &pci_list[i];
-
-        if (!past_skip) {
-            if (p->bus == skip_dev->bus && p->device == skip_dev->device &&
-                p->function == skip_dev->function) {
-                past_skip = true;
-            }
-            continue;
-        }
-        if (p->class_code == class_code && p->subclass == subclass) {
-            pci_list_take(i, out);
-            return true;
+    (void)pci_list_count();
+    flags = spin_lock_irqsave(&pci_list_lock);
+    for (i = 0; i < pci_list_len && !found; i++) {
+        p = pci_list[i];
+        if (past_skip) {
+            found = p.class_code == class_code && p.subclass == subclass;
+        } else {
+            past_skip = p.bus == skip_dev->bus && p.device == skip_dev->device &&
+                        p.function == skip_dev->function;
         }
     }
-    return false;
+    spin_unlock_irqrestore(&pci_list_lock, flags);
+    if (found) {
+        pci_list_take(&p, out);
+    }
+    return found;
 }
 
 bool pci_find_device_by_id(uint16_t vendor_id, uint16_t device_id, pci_device_t *out)
@@ -536,10 +574,12 @@ bool pci_find_device_by_id(uint16_t vendor_id, uint16_t device_id, pci_device_t 
 
 bool pci_nth(int nth, pci_device_t *out)
 {
-    if (nth < 0 || nth >= pci_list_count()) {
+    struct pci_place p;
+
+    if (nth < 0 || !pci_list_at(nth, &p)) {
         return false;
     }
-    pci_list_take(nth, out);
+    pci_list_take(&p, out);
     return true;
 }
 
@@ -654,34 +694,27 @@ uint64_t pci_resource_size(uint8_t bus, uint8_t device, uint8_t function, int i,
 
 bool pci_find_nth_by_id(uint16_t vendor_id, uint16_t device_id, int nth, pci_device_t *out)
 {
-    int i, n = pci_list_count(), seen = 0;
+    struct pci_place p;
+    uint32_t flags;
+    int i, seen = 0;
+    bool found = false;
 
-    for (i = 0; i < n; i++) {
-        if (pci_list[i].vendor_id == vendor_id && pci_list[i].device_id == device_id &&
-            seen++ == nth) {
-            pci_list_take(i, out);
-            return true;
-        }
+    (void)pci_list_count();
+    flags = spin_lock_irqsave(&pci_list_lock);
+    for (i = 0; i < pci_list_len && !found; i++) {
+        p = pci_list[i];
+        found = p.vendor_id == vendor_id && p.device_id == device_id && seen++ == nth;
     }
-    return false;
-}
-
-/** The list's index of `bus`:`device`.`function`, or -1. */
-static int pci_list_find(uint8_t bus, uint8_t device, uint8_t function)
-{
-    int i, n = pci_list_count();
-
-    for (i = 0; i < n; i++) {
-        if (pci_list[i].bus == bus && pci_list[i].device == device &&
-            pci_list[i].function == function) {
-            return i;
-        }
+    spin_unlock_irqrestore(&pci_list_lock, flags);
+    if (found) {
+        pci_list_take(&p, out);
     }
-    return -1;
+    return found;
 }
 
 int pci_slot_add(uint8_t bus, uint8_t device)
 {
+    struct pci_place p;
     uint8_t function, functions, header;
     uint32_t id;
     int added = 0;
@@ -693,7 +726,7 @@ int pci_slot_add(uint8_t bus, uint8_t device)
     functions = (pci_read_config8(bus, device, 0, PCI_HEADER_TYPE) & 0x80) ? 8 : 1;
     for (function = 0; function < functions; function++) {
         id = pci_read_config32(bus, device, function, PCI_VENDOR_ID);
-        if (pci_id_absent(id) || pci_list_find(bus, device, function) >= 0) {
+        if (pci_id_absent(id) || pci_list_copy(bus << 8 | device << 3 | function, &p)) {
             continue;
         }
         header = pci_read_config8(bus, device, function, PCI_HEADER_TYPE);
@@ -710,9 +743,12 @@ int pci_slot_add(uint8_t bus, uint8_t device)
 
 int pci_slot_remove(uint8_t bus, uint8_t device)
 {
-    int i, kept = 0, n = pci_list_count();
-    uint32_t flags = spin_lock_irqsave(&pci_list_lock);
+    int i, n, kept = 0;
+    uint32_t flags;
 
+    (void)pci_list_count();
+    flags = spin_lock_irqsave(&pci_list_lock);
+    n = pci_list_len;
     for (i = 0; i < n; i++) {
         if (pci_list[i].bus != bus || pci_list[i].device != device) {
             pci_list[kept++] = pci_list[i];
@@ -977,12 +1013,13 @@ static int pci_host_taken(uint64_t start, uint64_t end, int io, uint64_t *next)
  * window of a listed bridge; `*next` is then the address after it. */
 static int pci_window_taken(uint64_t start, uint64_t end, int io, uint64_t *next)
 {
+    struct pci_place p;
     uint64_t ws, we;
-    int k, w, n = pci_list_count();
+    int k, w;
 
-    for (k = 0; k < n; k++) {
-        for (w = io ? 0 : 1; pci_list[k].header == 1 && w < (io ? 1 : 3); w++) {
-            if (pci_bridge_window(&pci_list[k], w, &ws, &we) && we >= start && ws <= end) {
+    for (k = 0; pci_list_at(k, &p); k++) {
+        for (w = io ? 0 : 1; p.header == 1 && w < (io ? 1 : 3); w++) {
+            if (pci_bridge_window(&p, w, &ws, &we) && we >= start && ws <= end) {
                 *next = we + 1;
                 return 1;
             }
@@ -997,14 +1034,15 @@ static int pci_window_taken(uint64_t start, uint64_t end, int io, uint64_t *next
 static int pci_range_taken(uint64_t start, uint64_t end, int io, uint64_t *next)
 {
     struct pci_resource r;
-    int i, k, n = pci_list_count();
+    struct pci_place p;
+    int i, k;
 
     if (pci_window_taken(start, end, io, next) || pci_host_taken(start, end, io, next)) {
         return 1;
     }
-    for (k = 0; k < n; k++) {
+    for (k = 0; pci_list_at(k, &p); k++) {
         for (i = 0; i < PCI_RESOURCES; i++) {
-            pci_resource(pci_list[k].bus, pci_list[k].device, pci_list[k].function, i, &r);
+            pci_resource(p.bus, p.device, p.function, i, &r);
             if (r.start == 0 || !(r.flags & (io ? PCI_IORESOURCE_IO : PCI_IORESOURCE_MEM)) ||
                 r.end < start || r.start > end) {
                 continue;
@@ -1048,37 +1086,34 @@ static int pci_root_holds(uint8_t bus, const struct pci_resource *r)
  */
 static int pci_route_holds(uint8_t bus, const struct pci_resource *r)
 {
+    struct pci_place p;
     uint64_t ws, we;
     uint8_t sec;
-    int depth, k, w, held, n = pci_list_count();
+    int depth, k, w, held, found;
     int io = (r->flags & PCI_IORESOURCE_IO) != 0;
     int last = io ? 1 : ((r->flags & PCI_IORESOURCE_PREFETCH) ? 3 : 2);
 
     for (depth = 0; depth < 256; depth++) {
-        const struct pci_place *p = NULL;
-
-        for (k = 0; k < n && p == NULL; k++) {
-            if (pci_list[k].header == 1) {
-                sec = pci_read_config8(pci_list[k].bus, pci_list[k].device, pci_list[k].function,
-                                       0x19);
-                if (sec != 0 && sec == bus) {
-                    p = &pci_list[k];
-                }
+        found = 0;
+        for (k = 0; !found && pci_list_at(k, &p); k++) {
+            if (p.header == 1) {
+                sec = pci_read_config8(p.bus, p.device, p.function, 0x19);
+                found = sec != 0 && sec == bus;
             }
         }
-        if (p == NULL) {
+        if (!found) {
             return pci_root_holds(bus, r);
         }
-        if (pci_read_config8(p->bus, p->device, p->function, PCI_PROG_IF) != 0x01) {
+        if (pci_read_config8(p.bus, p.device, p.function, PCI_PROG_IF) != 0x01) {
             held = 0;
             for (w = io ? 0 : 1; w < last && !held; w++) {
-                held = pci_bridge_window(p, w, &ws, &we) && ws <= r->start && r->end <= we;
+                held = pci_bridge_window(&p, w, &ws, &we) && ws <= r->start && r->end <= we;
             }
             if (!held) {
                 return 0;
             }
         }
-        bus = p->bus;
+        bus = p.bus;
     }
     return 0;
 }
@@ -1089,18 +1124,17 @@ static int pci_route_holds(uint8_t bus, const struct pci_resource *r)
 static int pci_sibling_window(uint8_t bus, uint8_t device, uint8_t function,
                               const struct pci_resource *r)
 {
+    struct pci_place p;
     uint64_t ws, we;
-    int k, w, n = pci_list_count();
+    int k, w;
     int io = (r->flags & PCI_IORESOURCE_IO) != 0;
 
-    for (k = 0; k < n; k++) {
-        const struct pci_place *p = &pci_list[k];
-
-        if (p->header != 1 || p->bus != bus || (p->device == device && p->function == function)) {
+    for (k = 0; pci_list_at(k, &p); k++) {
+        if (p.header != 1 || p.bus != bus || (p.device == device && p.function == function)) {
             continue;
         }
         for (w = io ? 0 : 1; w < (io ? 1 : 3); w++) {
-            if (pci_bridge_window(p, w, &ws, &we) && ws <= r->end && r->start <= we) {
+            if (pci_bridge_window(&p, w, &ws, &we) && ws <= r->end && r->start <= we) {
                 return 1;
             }
         }
@@ -1111,9 +1145,10 @@ static int pci_sibling_window(uint8_t bus, uint8_t device, uint8_t function,
 int pci_resource_claimable(uint8_t bus, uint8_t device, uint8_t function, int i)
 {
     struct pci_resource r, o;
+    struct pci_place p;
     uint64_t next;
     uint32_t kind;
-    int j, k, n = pci_list_count();
+    int j, k;
 
     pci_resource(bus, device, function, i, &r);
     kind = r.flags & (PCI_IORESOURCE_IO | PCI_IORESOURCE_MEM);
@@ -1125,14 +1160,12 @@ int pci_resource_claimable(uint8_t bus, uint8_t device, uint8_t function, int i)
         pci_sibling_window(bus, device, function, &r)) {
         return -EBUSY;
     }
-    for (k = 0; k < n; k++) {
-        const struct pci_place *p = &pci_list[k];
-
+    for (k = 0; pci_list_at(k, &p); k++) {
         for (j = 0; j < PCI_ROM_RESOURCE; j++) {
-            if (p->bus == bus && p->device == device && p->function == function && j == i) {
+            if (p.bus == bus && p.device == device && p.function == function && j == i) {
                 continue;
             }
-            pci_resource(p->bus, p->device, p->function, j, &o);
+            pci_resource(p.bus, p.device, p.function, j, &o);
             if ((o.flags & kind) && o.start != 0 && o.start <= r.end && r.start <= o.end) {
                 return -EBUSY;
             }
@@ -1177,17 +1210,18 @@ static uint64_t pci_place_bar(const struct pci_aperture *ap, int n, uint64_t siz
 int pci_assign_bars(uint8_t bus, uint8_t device, uint8_t function, const struct pci_aperture *ap,
                     int n)
 {
-    int k = pci_list_find(bus, device, function), i, rc = 0;
     struct pci_resource r;
+    struct pci_place p;
+    int i, rc = 0;
     uint64_t size, at;
     uint8_t off;
     uint32_t v;
 
-    if (k < 0) {
+    if (!pci_list_copy(bus << 8 | device << 3 | function, &p)) {
         return -ENODEV;
     }
     for (i = 0; i < PCI_ROM_RESOURCE; i++) {
-        size = pci_list[k].size[i];
+        size = p.size[i];
         pci_resource(bus, device, function, i, &r);
         if (size == 0 || r.start != 0) {
             continue;
@@ -1396,22 +1430,21 @@ uint8_t pci_find_capability(uint8_t bus, uint8_t device, uint8_t function, uint8
  * after the walk. */
 bool pci_find_bridge_for_bus(uint8_t bus, pci_device_t *out)
 {
-    int i, n = pci_list_count();
+    struct pci_place p;
+    int i;
 
-    for (i = 0; i < n; i++) {
-        const struct pci_place *p = &pci_list[i];
-
-        if (p->header != 0x01) {
+    for (i = 0; pci_list_at(i, &p); i++) {
+        if (p.header != 0x01) {
             continue; /* not a bridge */
         }
-        if (pci_read_config8(p->bus, p->device, p->function, 0x19) != bus) {
+        if (pci_read_config8(p.bus, p.device, p.function, 0x19) != bus) {
             continue;
         }
-        out->bus = p->bus;
-        out->device = p->device;
-        out->function = p->function;
-        out->vendor_id = p->vendor_id;
-        out->device_id = p->device_id;
+        out->bus = p.bus;
+        out->device = p.device;
+        out->function = p.function;
+        out->vendor_id = p.vendor_id;
+        out->device_id = p.device_id;
         return true;
     }
     return false;

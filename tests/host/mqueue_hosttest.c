@@ -8,6 +8,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/tick.c tests/host/compat/kheap_host.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/kirq_none.c
+ * host-deps: tests/host/compat/rcu_none.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  * host-cflags: -DTICK_HZ=1000
  *
@@ -723,7 +724,7 @@ static void attr_rows(void)
     mqfs_getattr(m, m->root, &st);
     CHECK(st.ctime_sec == t1 && st.mtime_sec == t0 && st.mode == (MQFS_S_IFDIR | 01777u),
           "a ctime-only setattr moves the root's change time alone");
-    q.mode = 0600u;
+    q.i.mode = MQFS_S_IFREG | 0600u;
     mq_touch(&q);
     rt_sec = 700;
     get_current_time(&t1, &t1_ns);
@@ -796,10 +797,10 @@ static void queue_operations(int fd)
     {
         int32_t remaining;
         uint64_t allocated;
-        q->atime_s = q->ctime_s = -1;
+        q->i.atime_s = q->i.ctime_s = -1;
         CHECK(e->ops->read(e, (char __user *)16, 6) == 6 &&
-                  !__builtin_memcmp(user + 16, "QSIZE:", 6) && q->atime_s != -1 &&
-                  q->ctime_s == q->atime_s,
+                  !__builtin_memcmp(user + 16, "QSIZE:", 6) && q->i.atime_s != -1 &&
+                  q->i.ctime_s == q->i.atime_s,
               "a status read advances the offset and times");
         CHECK(e->ops->ioctl && e->ops->ioctl(e, 0x541b, 16) == 0, "FIONREAD succeeds");
         k_memcpy(&remaining, user + 16, sizeof(remaining));

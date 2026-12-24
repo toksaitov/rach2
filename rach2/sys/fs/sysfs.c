@@ -42,22 +42,21 @@ struct sysfs_node {
     int arg;
     int target;              /* a link's: the handle of its directory */
     int uevent;              /* 1: a `uevent` file, whose writes send uevents */
-    int active;              /* the calls of a SYSFS_SHOW_FREE `show` under way */
+    int active;              /* the calls of a `show` or a `store` marked free under way */
     struct sysfs_node *gone; /* the next of a removal's list, off the table */
 };
 
 /* Guards the table: the entries and all they hold, the slots, the anchors'
  * lists, and the PCI functions reported and bound, as
  * Linux's kernfs_rwsem and kernfs_idr_lock guard kernfs's. No call is made
- * under it but the heap's kfree, and it is the last lock taken. A driver's
- * changes run under the big lock besides, one at a time, and kueventd's under
- * its own mutex (sysfs_dev.c); the readers need this one alone. */
+ * under it but the heap's kfree, and it is the last lock taken. Whoever adds
+ * and removes the same entries orders that by a lock of its own. */
 static struct spinlock table_lock = SPINLOCK_INIT_NAMED("sysfs");
 
-/* The removed entries whose `show` is still under way, each freed by the last
- * of its calls, and where a removal waits until there is none. */
-static int shows_left;
-static wait_queue_t show_wq;
+/* The removed entries with a counted call still under way, each freed by the
+ * last of its calls, and where a removal waits until there is none. */
+static int calls_left;
+static wait_queue_t call_wq;
 
 /* The entries by slot, from the heap, `slots` of them, NULL for a free
  * one; and each slot's generation, the handle's bits above SLOT_BITS, never
@@ -403,7 +402,7 @@ static int add_attr(int parent, const struct sysfs_attr *attr, void *obj, int ar
     if (rc < 0) {
         return rc;
     }
-    n->mode = attr->mode & (0777u | SYSFS_SHOW_FREE);
+    n->mode = attr->mode & (0777u | SYSFS_SHOW_FREE | SYSFS_STORE_FREE);
     n->show = attr->show;
     n->store = attr->store;
     n->obj = obj;
@@ -446,7 +445,7 @@ int sysfs_add_link(int parent, const char *name, int target)
 
 /** Take the entry in `slot` and everything below it off the table, under
  * `table_lock`: onto the list `*gone`, for the caller to free, but for one
- * whose `show` is under way, which is counted in `shows_left`. */
+ * that has a counted call under way, which goes in `calls_left`. */
 static void unlink_tree(int slot, struct sysfs_node **gone)
 {
     struct sysfs_node *n = nodes[slot];
@@ -458,18 +457,18 @@ static void unlink_tree(int slot, struct sysfs_node **gone)
     drop_slot(slot);
     n->parent = -1;
     if (n->active) {
-        shows_left++;
+        calls_left++;
     } else {
         n->gone = *gone;
         *gone = n;
     }
 }
 
-/** Whether no removed entry has a `show` under way. */
-static int shows_ended(void *arg)
+/** Whether no removed entry has a counted call under way. */
+static int calls_ended(void *arg)
 {
     uint32_t flags = spin_lock_irqsave(&table_lock);
-    int ended = shows_left == 0;
+    int ended = calls_left == 0;
 
     (void)arg;
     spin_unlock_irqrestore(&table_lock, flags);
@@ -497,8 +496,8 @@ void sysfs_remove(int handle)
         gone = n->gone;
         kfree(n);
     }
-    if (!shows_ended(NULL)) {
-        (void)wq_wait_event_nointr(&show_wq, shows_ended, NULL);
+    if (!calls_ended(NULL)) {
+        (void)wq_wait_event_nointr(&call_wq, calls_ended, NULL);
     }
 }
 
@@ -695,11 +694,12 @@ int sysfs_node_writable(int handle)
     return (n.store || n.uevent) && (n.mode & 0222u);
 }
 
-/** Begin a call of the `show` of `handle`, copied to `*n` with its entry:
- * the entry, which a removal waits for until `show_end`, or NULL for one that
- * is gone or whose `show` runs under the big lock, which keeps a driver's
- * removals away until it sleeps; kueventd's own entries have none of those. */
-static struct sysfs_node *show_begin(int handle, struct sysfs_node *n)
+/** Begin a call of the `show` or the `store` of `handle`, copied to `*n`
+ * with its entry: the entry, which a removal waits for until `call_end`, or
+ * NULL for one that is gone or that lacks the mark `free`, SYSFS_SHOW_FREE or
+ * SYSFS_STORE_FREE. A call without its mark runs under the big lock, which
+ * keeps the removals of its driver away until it sleeps. */
+static struct sysfs_node *call_begin(int handle, struct sysfs_node *n, uint32_t free)
 {
     uint32_t flags = spin_lock_irqsave(&table_lock);
     struct sysfs_node *live = node_of(handle);
@@ -709,7 +709,7 @@ static struct sysfs_node *show_begin(int handle, struct sysfs_node *n)
     } else {
         k_memset(n, 0, sizeof(*n));
     }
-    if (live && live->show && (live->mode & SYSFS_SHOW_FREE)) {
+    if (live && (live->mode & free)) {
         live->active++;
     } else {
         live = NULL;
@@ -718,19 +718,19 @@ static struct sysfs_node *show_begin(int handle, struct sysfs_node *n)
     return live;
 }
 
-/** End the call `show_begin` began on `live`: the last on a removed entry
+/** End the call `call_begin` began on `live`: the last on a removed entry
  * frees it and wakes the removals. */
-static void show_end(struct sysfs_node *live)
+static void call_end(struct sysfs_node *live)
 {
     uint32_t flags = spin_lock_irqsave(&table_lock);
     int last = --live->active == 0 && live->parent < 0;
 
     if (last) {
-        shows_left--;
+        calls_left--;
     }
     spin_unlock_irqrestore(&table_lock, flags);
     if (last) {
-        wq_wake(&show_wq, WQ_DATA);
+        wq_wake(&call_wq, WQ_DATA);
         kfree(live);
     }
 }
@@ -746,10 +746,10 @@ int32_t sysfs_node_show(int handle, char *buf, uint32_t cap)
     if (big) {
         bkl_enter();
     }
-    live = show_begin(handle, &n);
+    live = call_begin(handle, &n, SYSFS_SHOW_FREE);
     rc = n.kind != SYSFS_NODE_ATTR ? -ENOENT : n.show ? n.show(n.obj, n.arg, buf, cap) : -EACCES;
     if (live) {
-        show_end(live);
+        call_end(live);
     }
     if (big) {
         bkl_exit();
@@ -759,15 +759,26 @@ int32_t sysfs_node_show(int handle, char *buf, uint32_t cap)
 
 int32_t sysfs_node_store(int handle, const char *buf, uint32_t len)
 {
-    struct sysfs_node n;
+    struct sysfs_node n, *live;
+    int32_t rc;
+    int big;
 
-    if (!node_copy(handle, &n) || n.kind != SYSFS_NODE_ATTR) {
-        return -ENOENT;
-    }
-    if (n.uevent) {
+    if (node_copy(handle, &n) && n.uevent) {
         return sysfs_uevent_write(sysfs_node_parent(handle), buf, len);
     }
-    return n.store ? n.store(n.obj, n.arg, buf, len) : -EACCES;
+    big = n.store && !(n.mode & SYSFS_STORE_FREE) && !bkl_held();
+    if (big) {
+        bkl_enter();
+    }
+    live = call_begin(handle, &n, SYSFS_STORE_FREE);
+    rc = n.kind != SYSFS_NODE_ATTR ? -ENOENT : n.store ? n.store(n.obj, n.arg, buf, len) : -EACCES;
+    if (live) {
+        call_end(live);
+    }
+    if (big) {
+        bkl_exit();
+    }
+    return rc;
 }
 
 /** The names are put at the end of `out` from the last back, under one hold
@@ -940,7 +951,7 @@ int sysfs_pci_virtual_nth(int n)
 }
 
 /** The slot of `key` among the functions shown bound, or -1, under
- * `table_lock` or, for a change, the big lock. */
+ * `table_lock`. */
 static int pci_bound_find(int key)
 {
     int i;
@@ -963,21 +974,31 @@ static int name_same(const char *a, const char *b)
     return *a == *b;
 }
 
-/** The directory `name` below `parent`, made when it is not there, in which
- * case `*made`, when `made` is not NULL and `*made` is 0, takes its handle:
- * its handle, or -errno as `sysfs_add_dir`. */
+/** `sysfs_dir_at`, whose `*made`, when `made` is not NULL and `*made` is 0,
+ * takes the handle of a directory this call made. */
 static int dir_made(int parent, const char *name, int *made)
 {
-    int h = sysfs_node_child(parent, name, (int)k_strlen(name));
+    int len = (int)k_strlen(name), h;
 
-    if (h > 0) {
-        return h;
+    if (parent <= 0) {
+        return parent < 0 ? parent : -ENOENT;
     }
-    h = sysfs_add_dir(parent, name);
+    do {
+        h = sysfs_node_child(parent, name, len);
+        if (h > 0) {
+            return h;
+        }
+        h = sysfs_add_dir(parent, name);
+    } while (h == -EEXIST);
     if (h > 0 && made && *made == 0) {
         *made = h;
     }
     return h;
+}
+
+int sysfs_dir_at(int parent, const char *name)
+{
+    return dir_made(parent, name, NULL);
 }
 
 /** The anchor of /sys, which stays, is not counted in `*made`; a failure
@@ -1019,14 +1040,67 @@ void sysfs_module_params_undo(int made, const int *added, int n)
     }
 }
 
-/** Fill the slot `i` of the functions shown bound, or free it with a NULL
- * `driver`. */
-static void pci_bound_set(int i, const char *driver, int key, int link, int back)
+/** Take a slot of the functions shown bound for `key` and `driver`: 0 with
+ * the slot in `*slot`, or -1 there when `driver` has the function already;
+ * -EBUSY when another has it, or -ENOSPC. */
+static int pci_bound_take(int key, const char *driver, int *slot)
+{
+    uint32_t flags = spin_lock_irqsave(&table_lock);
+    int i = pci_bound_find(key), rc = 0;
+
+    *slot = -1;
+    if (i >= 0) {
+        rc = name_same(pci_bounds[i].driver, driver) ? 0 : -EBUSY;
+    } else {
+        for (i = 0; i < SYSFS_PCI_BOUND_MAX && pci_bounds[i].driver; i++) {
+        }
+        if (i < SYSFS_PCI_BOUND_MAX) {
+            pci_bounds[i].driver = driver;
+            pci_bounds[i].key = key;
+            pci_bounds[i].link = 0;
+            pci_bounds[i].back = 0;
+            *slot = i;
+        } else {
+            rc = -ENOSPC;
+        }
+    }
+    spin_unlock_irqrestore(&table_lock, flags);
+    return rc;
+}
+
+/** Make the links of the function `key` and its driver `driver`, whose slot
+ * the caller has: 0 with their handles, or -errno with neither there. */
+static int pci_bound_links(int key, const char *driver, int *link, int *back)
+{
+    char name[SYSFS_NAME_MAX];
+    int dev = sysfs_anchor(SYSFS_PCI_DEVICE, key), dir;
+
+    if (dev < 0) {
+        return dev;
+    }
+    dir = dir_made(dir_made(sysfs_anchor(SYSFS_BUS_PCI, 0), "drivers", NULL), driver, NULL);
+    if (dir < 0) {
+        return dir;
+    }
+    synth_sys_device_name(SYSFS_PCI_DEVICE, key, name, sizeof(name));
+    *link = sysfs_add_link(dev, "driver", dir);
+    if (*link < 0) {
+        return *link;
+    }
+    *back = sysfs_add_link(dir, name, dev);
+    if (*back < 0) {
+        sysfs_remove(*link);
+        return *back;
+    }
+    return 0;
+}
+
+/** Give the slot `i` its links' handles, or free it with a NULL `driver`. */
+static void pci_bound_set(int i, const char *driver, int link, int back)
 {
     uint32_t flags = spin_lock_irqsave(&table_lock);
 
     pci_bounds[i].driver = driver;
-    pci_bounds[i].key = key;
     pci_bounds[i].link = link;
     pci_bounds[i].back = back;
     spin_unlock_irqrestore(&table_lock, flags);
@@ -1034,54 +1108,36 @@ static void pci_bound_set(int i, const char *driver, int key, int link, int back
 
 int sysfs_pci_bind(int key, const char *driver)
 {
-    char name[SYSFS_NAME_MAX];
-    int i = pci_bound_find(key), dev, dir, link, back;
+    int slot, link, back, rc = pci_bound_take(key, driver, &slot);
 
-    if (i >= 0) {
-        return name_same(pci_bounds[i].driver, driver) ? 0 : -EBUSY;
+    if (rc != 0 || slot < 0) {
+        return rc;
     }
-    dev = sysfs_anchor(SYSFS_PCI_DEVICE, key);
-    if (dev < 0) {
-        return dev;
+    rc = pci_bound_links(key, driver, &link, &back);
+    if (rc != 0) {
+        pci_bound_set(slot, NULL, 0, 0);
+        return rc;
     }
-    dir = dir_made(sysfs_anchor(SYSFS_BUS_PCI, 0), "drivers", NULL);
-    if (dir > 0) {
-        dir = dir_made(dir, driver, NULL);
-    }
-    if (dir < 0) {
-        return dir;
-    }
-    synth_sys_device_name(SYSFS_PCI_DEVICE, key, name, sizeof(name));
-    link = sysfs_add_link(dev, "driver", dir);
-    if (link < 0) {
-        return link;
-    }
-    back = sysfs_add_link(dir, name, dev);
-    if (back < 0) {
-        sysfs_remove(link);
-        return back;
-    }
-    for (i = 0; i < SYSFS_PCI_BOUND_MAX && pci_bounds[i].driver; i++) {
-    }
-    if (i == SYSFS_PCI_BOUND_MAX) {
-        sysfs_remove(link);
-        sysfs_remove(back);
-        return -ENOSPC;
-    }
-    pci_bound_set(i, driver, key, link, back);
+    pci_bound_set(slot, driver, link, back);
     return 0;
 }
 
+/** The slot is freed once the links are gone, so that a bind that finds it
+ * free finds their names free too. */
 void sysfs_pci_unbind(int key)
 {
-    int i = pci_bound_find(key), link, back;
+    uint32_t flags = spin_lock_irqsave(&table_lock);
+    int i = pci_bound_find(key), link = 0, back = 0;
 
     if (i >= 0) {
         link = pci_bounds[i].link;
         back = pci_bounds[i].back;
-        pci_bound_set(i, NULL, 0, 0, 0);
+    }
+    spin_unlock_irqrestore(&table_lock, flags);
+    if (i >= 0) {
         sysfs_remove(link);
         sysfs_remove(back);
+        pci_bound_set(i, NULL, 0, 0);
     }
 }
 
