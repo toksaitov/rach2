@@ -540,7 +540,7 @@ void bcache_forget(block_device_t *dev, uint64_t blk)
     (void)blk;
 }
 
-/** Fail the test: no volume here has a journal, whose calls the three are. */
+/** Fail the test: no volume here has a journal, whose calls the four are. */
 void bcache_journal_hold(struct bbuf *b, uint32_t at, uint32_t len)
 {
     (void)b;
@@ -560,6 +560,13 @@ uint64_t bcache_journal_let(struct bbuf *b, uint32_t at, uint32_t len)
 void bcache_journal_drop(struct bbuf *b, uint32_t at, uint32_t len)
 {
     bcache_journal_hold(b, at, len);
+}
+
+/** As `bcache_journal_hold`. */
+uint32_t bcache_journal_share(void)
+{
+    check(0, "no journal asks for its share");
+    return 0;
 }
 
 /** `bcache_wait_unheld`, which no row kills. */
