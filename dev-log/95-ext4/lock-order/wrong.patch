@@ -1,0 +1,138 @@
+diff --git a/rach2/sys/fs/ext2.c b/rach2/sys/fs/ext2.c
+index 29a68aa200..140e95d59b 100644
+--- a/rach2/sys/fs/ext2.c
++++ b/rach2/sys/fs/ext2.c
+@@ -3,6 +3,7 @@
+  * the driver's other files share; the contract is in ext2.h and ext2.Readme.md.
+  */
+ 
++#include "../cmdline.h"
+ #include "ext2_internal.h"
+ 
+ /* The kinds of a mount's locks, as `sleep_lock_records` lists them. */
+@@ -96,6 +97,53 @@ int ext2_file_locks_held(void)
+     return current_proc && current_proc->file_locks > 0;
+ }
+ 
++/* The handle that this kernel opens too early, and the process that has it. */
++static struct ext2_tx wrong_tx;
++static struct process *wrong_by;
++
++/** Whether two strings are the same. */
++static int same(const char *a, const char *b)
++{
++    while (*a && *a == *b) {
++        a++;
++        b++;
++    }
++    return *a == *b;
++}
++
++/** Whether the caller is the process named as `wrong=` of the boot line has
++ * it, and `at` the place `wrong.at=`. */
++static int wrong_here(const char *at)
++{
++    static char name[16], where[16];
++
++    if (!name[0]) {
++        kcmdline_value("wrong.at", where, sizeof(where));
++        if (!kcmdline_value("wrong", name, sizeof(name))) {
++            name[0] = '-';
++        }
++    }
++    return current_proc && same(current_proc->comm, name) && same(where, at);
++}
++
++/** Open the early handle at the place `at`, once. */
++void ext2_wrong_open(struct ext2_mount *em, const char *at)
++{
++    if (em->journal && !wrong_by && wrong_here(at) &&
++        ext2_tx_begin(em, &wrong_tx, 60, 8) == 0) {
++        wrong_by = current_proc;
++    }
++}
++
++/** Close the caller's early handle. */
++void ext2_wrong_close(void)
++{
++    if (wrong_by && wrong_by == current_proc) {
++        ext2_tx_end(&wrong_tx);
++        wrong_by = 0;
++    }
++}
++
+ /**
+  * Take the lock of node `n`, which covers its attributes, its block map and
+  * a directory's entries, sleeping while another process holds it; the
+diff --git a/rach2/sys/fs/ext2_admit.c b/rach2/sys/fs/ext2_admit.c
+index b69ee49fa7..23fc67be7a 100644
+--- a/rach2/sys/fs/ext2_admit.c
++++ b/rach2/sys/fs/ext2_admit.c
+@@ -53,6 +53,7 @@ static void em_enter(struct ext2_mount *em)
+  * writer of it, in that order (`em_enter`). */
+ void ext2_em_enter_node(struct ext2_mount *em, struct ext2_node *n)
+ {
++    ext2_wrong_open(em, "admit");
+     ext2_node_lock(n);
+     em_enter(em);
+ }
+@@ -61,7 +62,7 @@ void ext2_em_enter_node(struct ext2_mount *em, struct ext2_node *n)
+  * waits for the last, or for the final puts under way (`ext2_em_hold`). */
+ void ext2_em_leave(struct ext2_mount *em)
+ {
+-    uint32_t flags = spin_lock_irqsave(&em->admit_lock);
++    uint32_t flags = (ext2_wrong_close(), spin_lock_irqsave(&em->admit_lock));
+     int last = --em->writers == 0 || em->holding;
+ 
+     last = last && em->closing;
+@@ -246,7 +247,7 @@ void ext2_em_open(struct ext2_mount *em)
+  * (`ext2_node_lock`). */
+ static void ext2_lock_node(struct vfs_mount *mnt, void *node)
+ {
+-    (void)mnt;
++    ext2_wrong_open(ext2_em_of(mnt), "vfs");
+     ext2_node_lock(node);
+ }
+ 
+@@ -263,6 +264,7 @@ static struct sleep_lock *ext2_node_lock_of(struct vfs_mount *mnt, void *node)
+  * are done (`ext2_em_reap`). */
+ static void ext2_unlock_node(struct vfs_mount *mnt, void *node)
+ {
++    ext2_wrong_close();
+     ext2_node_unlock(node);
+     ext2_em_reap(ext2_em_of(mnt));
+ }
+@@ -309,6 +311,7 @@ static void names_begin(struct ext2_mount *em)
+ {
+     bcache_order_end();
+     em_enter(em);
++    ext2_wrong_open(em, "admit");
+ }
+ 
+ /** End an operation `names_begin` admitted, with the final puts it left. The
+diff --git a/rach2/sys/fs/ext2_inode.c b/rach2/sys/fs/ext2_inode.c
+index b0ac13a0a2..8db7003d4c 100644
+--- a/rach2/sys/fs/ext2_inode.c
++++ b/rach2/sys/fs/ext2_inode.c
+@@ -986,6 +986,7 @@ static void node_free(struct ext2_mount *em, struct ext2_node *n)
+     if (ext2_writes(em)) {
+         int rc = 0, freed = n->unlinked;
+ 
++        ext2_wrong_open(em, "admit");
+         ext2_node_lock(n);
+         if (freed) {
+             rc = ext2_release_inode(em, n);
+diff --git a/rach2/sys/fs/ext2_internal.h b/rach2/sys/fs/ext2_internal.h
+index b5155e9f36..fc4910ee93 100644
+--- a/rach2/sys/fs/ext2_internal.h
++++ b/rach2/sys/fs/ext2_internal.h
+@@ -195,6 +195,9 @@ typedef uint64_t ext2_blk_t;
+ /* A handle on the mount's journal, on the stack of the operation that opened it
+  * (`ext2_tx_begin`). `em` is NULL when there is nothing to end: on a volume
+  * without a journal, and in a handle that joined another. */
++void ext2_wrong_open(struct ext2_mount *em, const char *at);
++void ext2_wrong_close(void);
++
+ struct ext2_tx {
+     struct ext2_mount *em;
+     struct ext2_tx *joined; /* the caller's handle this one shares, or NULL */
