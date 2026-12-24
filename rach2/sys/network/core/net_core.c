@@ -435,8 +435,7 @@ void net_assert_link(void)
 
 /** Run the work of `timer`, whose bracket the caller entered with `flags`, end
  * it and deliver what it sent. The wait for the bracket is as long as another
- * processor's, which does not sleep, so the work runs at its time and never
- * tries again later, as `bkl_timer_event` must. */
+ * processor's, which does not sleep, so the work runs at its time. */
 static void net_timer_run(struct hrtimer *timer, uint32_t flags, uint64_t start)
 {
     struct bkl_timer *t = rb_entry(timer, struct bkl_timer, timer);

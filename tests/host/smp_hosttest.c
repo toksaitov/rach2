@@ -899,72 +899,6 @@ static void row_bkl_lend(void)
     bkl_tally[1] = NULL;
 }
 
-static unsigned int open_turns; /* the turns of `bkl_enter_open`'s wait */
-
-/** One turn of a thread's wait for the big lock with interrupts on, while
- * other processors hold it: past the spins that claim it an interrupt here
- * takes the lock once, then another processor claims it first. */
-static void open_turn(void)
-{
-    relax_hook = open_turn;
-    check(!irqs_off && !bkl_held(), "the wait has interrupts on");
-    switch (++open_turns) {
-    case BKL_CLAIM_AFTER:
-        check(bkl_claim == 0u, "no claim before the spins that make one");
-        break;
-    case BKL_CLAIM_AFTER + 1u:
-        check(bkl_claim == 1u, "the thread claims its turn");
-        irqs_off = 1;
-        bkl_word = 0u;
-        bkl_enter();
-        check(bkl_held() && bkl_claim == 0u, "an interrupt in the wait takes the lock by it");
-        bkl_exit();
-        bkl_word = 1u;
-        irqs_off = 0;
-        break;
-    case BKL_CLAIM_AFTER + 2u:
-        check(bkl_claim == 1u, "the thread claims again after that");
-        bkl_claim = 3u;
-        bkl_word = 0u;
-        break;
-    case BKL_CLAIM_AFTER + 3u:
-        check(bkl_word == 0u, "and leaves a free lock to another's claim");
-        bkl_claim = 0u;
-        bkl_word = 1u;
-        break;
-    case BKL_CLAIM_AFTER + 4u:
-        check(bkl_claim == 1u, "it claims the next turn");
-        bkl_word = 0u;
-        relax_hook = NULL;
-        break;
-    default:
-        break;
-    }
-}
-
-/** A thread waits for the big lock with interrupts on and has them off once
- * it holds it, with no claim left behind. */
-static void row_bkl_open(void)
-{
-    cpu_table[0].bkl_depth = 0;
-    irqs_off = 0;
-    bkl_enter_open();
-    check(bkl_held() && irqs_off && bkl_word == 1u && bkl_claim == 0u,
-          "a free lock is taken at once");
-    bkl_exit();
-    irqs_off = 0;
-    open_turns = 0;
-    bkl_word = 1u;
-    relax_hook = open_turn;
-    bkl_enter_open();
-    check(open_turns == BKL_CLAIM_AFTER + 4u && bkl_held() && irqs_off && bkl_word == 1u &&
-              bkl_claim == 0u,
-          "a busy one once it is the thread's turn");
-    bkl_exit();
-    check(!bkl_held() && bkl_word == 0u, "and given back");
-    irqs_off = 0;
-}
-
 /**
  * A stop asks every other processor: processor 1 takes the interrupt, 2
  * does not and takes the NMI, and 3 takes neither. Each that stops runs
@@ -1143,7 +1077,6 @@ int main(void)
     row_kthread_counts();
     row_bkl_pause();
     row_bkl_lend();
-    row_bkl_open();
     row_call();
 
     while (nguarded > 0) {

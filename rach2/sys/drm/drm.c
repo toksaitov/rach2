@@ -321,15 +321,13 @@ static void index_drop(struct drm_device *dev)
 }
 
 /** Make the nodes of `dev` and its entries in /sys and debugfs: 0, or
- * -errno with none left made. The tables of all three are under the big
- * lock. */
+ * -errno with none left made. An unplug that comes before the last is made
+ * leaves them to the registration (`registered`). */
 static int32_t entries_make(struct drm_device *dev)
 {
     struct drm_minor *card = minor_fill(dev->index, DRM_MINOR_PRIMARY), *render = NULL;
-    int32_t rc;
+    int32_t rc = devfs_node_register(&card->node);
 
-    bkl_enter();
-    rc = devfs_node_register(&card->node);
     if (rc == 0 && drm_core_check_feature(dev, DRIVER_RENDER)) {
         render = minor_fill(dev->index, DRM_MINOR_RENDER);
         rc = devfs_node_register(&render->node);
@@ -350,7 +348,6 @@ static int32_t entries_make(struct drm_device *dev)
         drm_debugfs_register(dev);
         (void)arch_atomic_xchg(&dev->registered, 1u);
     }
-    bkl_exit();
     return rc;
 }
 
@@ -361,12 +358,10 @@ static void entries_remove(struct drm_device *dev)
     if (!arch_atomic_xchg(&dev->registered, 0)) {
         return;
     }
-    bkl_enter();
     drm_debugfs_unregister(dev);
     drm_sysfs_unregister(dev);
     devfs_node_unregister(&minors[dev->index][0].node);
     devfs_node_unregister(&minors[dev->index][1].node);
-    bkl_exit();
 }
 
 int32_t drm_dev_register(struct drm_device *dev)
@@ -935,7 +930,8 @@ static const struct file_ops drm_fops = {drm_read,
                                          drm_node_mmap,
                                          NULL,
                                          FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED |
-                                             FILE_OPS_MMAP_UNLOCKED | FILE_OPS_ENDS_UNLOCKED};
+                                             FILE_OPS_MMAP_UNLOCKED | FILE_OPS_ENDS_UNLOCKED |
+                                             FILE_OPS_OPENS_UNLOCKED};
 
 /** Whether the held descriptor belongs to this DRM core's node operations. */
 int drm_is_file(const fd_entry_t *entry)

@@ -221,8 +221,9 @@ static void ideapad_attach(const struct ideapad_ops *ops, uint64_t cfg, const ch
     for (i = 0; i < sizeof(vpc_keys) / sizeof(vpc_keys[0]); i++) {
         keys[vpc_keys[i].key / 8] |= (uint8_t)(1u << (vpc_keys[i].key % 8));
     }
-    pad.dev = evdev_register("Ideapad extra buttons", EVDEV_BUS_HOST, 0, 0, keys);
+    pad.dev = evdev_make("Ideapad extra buttons", EVDEV_BUS_HOST, 0, 0, keys);
     evdev_describe(pad.dev, "ideapad/input0", 0);
+    evdev_register(pad.dev);
     if (!pad.hw_switch) {
         (void)vpc_write(VPCCMD_W_RF, 1);
     }

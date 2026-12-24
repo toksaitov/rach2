@@ -492,11 +492,12 @@ int usb_core_iso_submit(struct usb_function *function, int endpoint,
  * (`evdev_sysfs.c`), below which its event devices go, and every other
  * interface here.
  *
- * The core calls the first two from a pass, which must not sleep, as what
- * makes a part of /sys may; they count a change and wake the worker that
- * publishes, kinputd, which calls `usb_sysfs_sync` with the big lock held. A
- * sync compares each table entry's device (`usb_core_sys_device`) with what it
- * published, and withdraws, publishes and binds what differs.
+ * The core calls the first two from a pass, which must not sleep, as what makes
+ * a part of /sys may; they count a change and wake the worker that publishes,
+ * kinputd, which calls `usb_sysfs_sync`, one at a time under the lock of the
+ * input devices' records. A sync compares each table entry's device
+ * (`usb_core_sys_device`) with what it published, and withdraws, publishes and
+ * binds what differs.
  */
 
 /** Note that the device at table entry `index` has started running, or
@@ -511,7 +512,7 @@ void usb_sysfs_device_remove(int index);
  * with the count it last synced at. */
 uint32_t usb_sysfs_changes(void);
 
-/** Bring /sys to the devices running now, with the big lock held: withdraw
+/** Bring /sys to the devices running now, one call at a time: withdraw
  * each device that has gone, its interfaces' remove uevents before its
  * own, then publish each new one, its add uevent before its interfaces'.
  * The input devices' sync calls it between its withdrawals and its
@@ -524,11 +525,13 @@ void usb_sysfs_sync(void);
 int usb_sysfs_published(int index, uint32_t generation);
 
 /** The sysfs handle of the directory of interface `ifnum` of the device at
- * table entry `index`, the parent of a class driver's device below it, as a
- * camera's video device; -ENOENT while /sys does not show the device, or
- * when the interface is not there or is a HID interface's that runs. Any
- * context, from a class driver's `attach` among them. */
-int usb_sysfs_interface(int index, int ifnum);
+ * table entry `index` of generation `generation`, the parent of a class
+ * driver's device below it, as a camera's video device; -ENOENT while /sys does
+ * not show that device, or when the interface is not there or is a HID
+ * interface's that runs. The device may go right after, and what is then added
+ * below the handle fails. Any context, from a class driver's `attach` among
+ * them. */
+int usb_sysfs_interface(int index, uint32_t generation, int ifnum);
 
 /* A running device as /sys/bus/usb/devices names it: its bus, the number
  * of its controller from 1; its ports from the root port down, each from 1,

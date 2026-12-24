@@ -17,7 +17,6 @@
 #include "../lib/spinlock.h"
 #include "../proc/mutex.h"
 #include "../proc/process.h"
-#include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 #include "../rtc.h"
 #include "../timer.h"
@@ -239,9 +238,7 @@ static int vt_thread_made(void)
 
     mutex_lock(&vt_plug_lock);
     if (!vt.thread) {
-        bkl_enter();
         vt.thread = kthread_create("kvtestd", vtest_main);
-        bkl_exit();
         if (!vt.thread) {
             klog(KLOG_ERR, "vtest", "kvtestd: refused: no record or stack for it");
         }
@@ -436,7 +433,8 @@ static void vt_unplug(void)
  * plugged in, else 0. */
 static int32_t vt_show(void *obj, int arg, char *buf, uint32_t cap)
 {
-    const char *text = arg ? (vt.dev ? "1\n" : "0\n") : "DRIVER=vtest\nMODALIAS=platform:vtest\n";
+    const char *text = arg ? (*(struct v4l2_dev *const volatile *)&vt.dev ? "1\n" : "0\n")
+                           : "DRIVER=vtest\nMODALIAS=platform:vtest\n";
     uint32_t len = 0;
 
     (void)obj;
@@ -470,7 +468,8 @@ static int32_t vt_store(void *obj, int arg, const char *buf, uint32_t len)
 
 void vtest_init(void)
 {
-    static const struct sysfs_attr connected = {"connected", 0644u, vt_show, vt_store};
+    static const struct sysfs_attr connected = {
+        "connected", 0644u | SYSFS_SHOW_FREE | SYSFS_STORE_FREE, vt_show, vt_store};
     int h;
 
     if (!kcmdline_param_bool("rach2.vtest", 0)) {

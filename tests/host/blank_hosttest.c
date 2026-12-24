@@ -4,6 +4,7 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/bkltimer_host.c tests/host/compat/atomic_host.c
+ * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/kirq_none.c
  *
  * The rows: `consoleblank=` sets the time; the text console blanks once
  * that time has passed without a poke, painting the screen black and
@@ -67,6 +68,7 @@ gfx_info_t gfx_current;
 static int locked, held;
 static const char *cmdline_blank;
 static int screen_blanks, screen_unblanks, light_offs, light_ons, records, held_unlocked;
+static int dark; /* the backlights are off */
 static int display_offs, display_ons;
 static const char *last_format;
 
@@ -82,12 +84,20 @@ uint32_t console_lock(void)
     return 0;
 }
 
+/* Whether another processor unblanks the console once the next hold of its lock
+ * ends. */
+static int unblank_meanwhile;
+
 /** Give the console's lock back. */
 void console_unlock(uint32_t flags)
 {
     (void)flags;
     CHECK(locked, "the console's lock is held when given back");
     locked = 0;
+    if (unblank_meanwhile) {
+        unblank_meanwhile = 0;
+        console_unblank_now();
+    }
 }
 
 /** Whether a DRM master holds the screen, read under the console's lock. */
@@ -123,6 +133,7 @@ void textcon_blank(int blank)
 void backlight_console_blank(int blank)
 {
     CHECK(!locked, "the backlights change outside the console's lock");
+    dark = blank;
     if (blank) {
         light_offs++;
     } else {
@@ -357,6 +368,17 @@ static void row_times(void)
     CHECK(ticks(60 * TICK_HZ) == 1 && !console_is_blank(), "a time of 0 stops the timer");
 }
 
+/** An unblank on another processor between a blank and its darkening of the
+ * backlights leaves them on. */
+static void row_unblank_beside_blank(void)
+{
+    reset();
+    unblank_meanwhile = 1;
+    console_blank_now();
+    CHECK(!console_is_blank() && !dark, "the backlights have the console's newest state");
+    CHECK(records == 2, "and both are recorded");
+}
+
 int main(void)
 {
     row_text_console();
@@ -365,6 +387,7 @@ int main(void)
     row_fb_owner();
     row_fb_undarkened();
     row_times();
+    row_unblank_beside_blank();
     if (failures == 0) {
         printf("blank-test: result: pass\n");
     }

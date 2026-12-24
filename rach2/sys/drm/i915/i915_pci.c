@@ -441,9 +441,9 @@ static void bind_unwind(struct drm_i915_private *i915, uint16_t command, int cla
 }
 
 /** Make the locks of a new device record, each of one class for every
- * device (lib/spinlock.h, proc/mutex.h). The frequency's lock and the
- * engines' are made by `i915_rps_init` and `i915_gt_init`, which clear
- * the records that hold them. */
+ * device (lib/spinlock.h, proc/mutex.h). The frequency's lock, the
+ * engines' and the error state's are made by `i915_rps_init` and
+ * `i915_gt_init`, which clear the records that hold them. */
 static void i915_locks_init(struct drm_i915_private *i915)
 {
     mutex_init(&i915->gem.lock, "i915_gem");

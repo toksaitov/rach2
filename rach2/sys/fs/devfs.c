@@ -21,7 +21,6 @@
 #include "fd.h"
 #include "file.h"
 #include "../proc/process.h"
-#include "../proc/smp.h"
 #include "../proc/tgroup.h"
 #include "../mm/usercopy.h"
 #include "../lib/kstring.h"
@@ -2040,48 +2039,11 @@ static int32_t dev_rtc_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 static const struct file_ops rtc_ops = {dev_rtc_read, dev_rtc_write, dev_rtc_poll, dev_rtc_ioctl,
                                         NULL,         NULL,          NULL,         0};
 
-/** `evdev_write` under the big lock, which the console and the lights need. */
-static int32_t dev_evdev_write(fd_entry_t *e, const char __user *buf, uint32_t count)
-{
-    int32_t rc;
-
-    bkl_enter();
-    rc = evdev_write(e, buf, count);
-    bkl_exit();
-    return rc;
-}
-
-/** `evdev_ioctl` under the big lock, in place of the mutex Linux's evdev takes
- * for a request (`evdev_ioctl_handler`, drivers/input/evdev.c). */
-static int32_t dev_evdev_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
-{
-    int32_t rc;
-
-    bkl_enter();
-    rc = evdev_ioctl(e, request, arg);
-    bkl_exit();
-    return rc;
-}
-
-/** `evdev_close` under the big lock, as an open is. */
-static void dev_evdev_close(fd_entry_t *e)
-{
-    bkl_enter();
-    evdev_close(e);
-    bkl_exit();
-}
-
-/* The event devices' operations are evdev.c's, the mixer's mixer.c's and the
-   audio device's dsp.c's. A program waits for its events and reads them without
-   the big lock. */
-static const struct file_ops evdev_ops = {evdev_read,
-                                          dev_evdev_write,
-                                          evdev_poll,
-                                          dev_evdev_ioctl,
-                                          dev_evdev_close,
-                                          NULL,
-                                          NULL,
-                                          FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED};
+/* The event devices' operations are evdev.c's, under its locks alone, the
+ * mixer's mixer.c's and the audio device's dsp.c's. */
+static const struct file_ops evdev_ops = {
+    evdev_read,  evdev_write, evdev_poll, evdev_ioctl,
+    evdev_close, NULL,        NULL,       FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED};
 /* /dev/wsim: the medium of a software radio (wsim(4)). */
 static const struct file_ops wsim_ops = {wsim_read,  wsim_write, wsim_poll, wsim_ioctl,
                                          wsim_close, NULL,       NULL,      0};
@@ -2717,14 +2679,6 @@ static uint32_t entry_ino(const struct devfs_entry *dev)
     return DEVFS_INO(dev - dev_table);
 }
 
-int devfs_opens_unlocked(const char *name)
-{
-    const struct devfs_entry *dev = table_find(name);
-
-    return dev && (!dev->ops || dev->ops == &null_ops || dev->ops == &zero_ops ||
-                   dev->ops == &full_ops || dev->ops == &rand_ops);
-}
-
 /* A device of /dev found by its name, with the lock held under which what its
  * entry says, and whether it is there, changes. */
 struct dev_found {
@@ -2795,6 +2749,24 @@ static int dev_find(const char *name, struct dev_found *f)
     }
     spin_unlock_irqrestore(&reg_lock, f->flags);
     return 0;
+}
+
+int devfs_opens_unlocked(const char *name)
+{
+    const struct devfs_entry *dev = table_find(name);
+    struct dev_found f;
+    int unlocked;
+
+    if (dev) {
+        return !dev->ops || dev->ops == &null_ops || dev->ops == &zero_ops ||
+               dev->ops == &full_ops || dev->ops == &rand_ops || dev->ops == &evdev_ops;
+    }
+    if (!dev_find(name, &f)) {
+        return 0;
+    }
+    unlocked = f.lock == DEV_REG && f.dev->ops && (f.dev->ops->flags & FILE_OPS_OPENS_UNLOCKED);
+    dev_found_end(&f);
+    return unlocked;
 }
 
 /** The device number of `major` and `minor` as Linux's new_encode_dev

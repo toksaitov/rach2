@@ -36,10 +36,8 @@ struct hid_ids {
  * answers as its comment says.
  *
  * Every call is made in a pass over the USB stack, which alone changes an
- * interface's state. Those that add input devices or take them away, the
- * attaches, `hid_setup_finish` and `hid_gone`, take the big lock for it
- * themselves (`usb_call_begin`, usb.h); the others need no lock, `hid_report`
- * among them, since the input layer has its own.
+ * interface's state, and needs no other lock, since the input layer has its
+ * own.
  */
 
 /**

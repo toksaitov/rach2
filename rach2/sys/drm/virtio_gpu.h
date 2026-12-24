@@ -1165,8 +1165,7 @@ int vgpu_may_wait(struct virtio_gpu_device *vg);
 int32_t vgpu_room(struct virtio_gpu_device *vg, int killable);
 /** Reset the device for good and answer every command it has with none, its
  * fence failing with -ENODEV; a call beside another returns once the other
- * is done. Takes the big lock for the transport's teardown alone. Process
- * context, may sleep. */
+ * is done. Process context, may sleep. */
 void vgpu_stop(struct virtio_gpu_device *vg);
 /** The device was found lost where an unplug cannot run, in a completion or
  * a free: stop it now and unplug it in a driver's work. Process context,

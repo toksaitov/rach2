@@ -175,40 +175,49 @@ struct input_absinfo {
 #define KEY_CNT              (KEY_MAX + 1)
 
 /**
- * Register an input device and give it the lowest free node. `name` is the
+ * Make an input device on the lowest free node, which nobody sees before
+ * `evdev_register`, so that its driver describes it whole first. `name` is the
  * text EVIOCGNAME gives, such as "AT Translated Set 2 keyboard", copied
  * and cut to EVDEV_NAME_MAX bytes, so that the caller may free it;
  * `bustype`, `vendor` and `product` are what EVIOCGID gives;
  * `keys`, of EVDEV_KEY_BYTES bytes, has a bit set for each key code the
  * device can report, or NULL for no keys. Any context: the devices are a static
  * table, under a spinlock taken with interrupts off. Returns the device, or
- * NULL when all EVDEV_MAX nodes are taken.
+ * NULL when all EVDEV_MAX nodes are taken. The caller registers it, or gives it
+ * back with `evdev_unregister`.
  */
-struct evdev *evdev_register(const char *name, uint16_t bustype, uint16_t vendor, uint16_t product,
-                             const uint8_t *keys);
+struct evdev *evdev_make(const char *name, uint16_t bustype, uint16_t vendor, uint16_t product,
+                         const uint8_t *keys);
 
 /**
- * Reserve the lowest free device slot without publishing a node. Any
- * context. Returns NULL when every slot is taken. The caller owns the
- * reservation until `evdev_register_reserved` publishes it or
- * `evdev_unregister` releases it.
+ * Reserve the lowest free device slot for `evdev_make_in`. Any context. Returns
+ * NULL when every slot is taken. The caller owns the reservation until
+ * `evdev_register` shows the device made in it or `evdev_unregister` releases
+ * it.
  */
 struct evdev *evdev_reserve(void);
 
 /**
- * Register the unused reservation `dev` with `evdev_register`'s arguments.
- * A reserved device cannot fail; NULL asks to reserve a slot now and can
- * return NULL. The supplied keys are added to any configured on `dev`.
- * Any context. The caller must not use a live device here.
+ * `evdev_make` in the reservation `dev`, which cannot fail; NULL asks to
+ * reserve a slot now and can return NULL. The supplied keys are added to any
+ * configured on `dev`. Any context.
  */
-struct evdev *evdev_register_reserved(struct evdev *dev, const char *name, uint16_t bustype,
-                                      uint16_t vendor, uint16_t product, const uint8_t *keys);
+struct evdev *evdev_make_in(struct evdev *dev, const char *name, uint16_t bustype, uint16_t vendor,
+                            uint16_t product, const uint8_t *keys);
+
+/**
+ * Show the device `dev`, made and described, to programs: its node, its place
+ * in /sys and its events, as Linux's input_register_device does. The driver has
+ * set up all that an open, a request and the handlers look at. Any context. A
+ * NULL `dev` is ignored.
+ */
+void evdev_register(struct evdev *dev);
 
 /**
  * Give `dev` the text EVIOCGPHYS gives, such as "isa0060/serio0/input0",
  * copied and cut to EVDEV_TEXT_MAX bytes, and `flags`, EVDEV_SCAN and
  * EVDEV_KEYBOARD, the event types beyond EV_KEY that EVIOCGBIT says it
- * reports. Called once, after `evdev_register`. A NULL `dev` is ignored.
+ * reports. Called once, before `evdev_register`. A NULL `dev` is ignored.
  */
 void evdev_describe(struct evdev *dev, const char *phys, unsigned int flags);
 
@@ -229,16 +238,16 @@ void evdev_set_version(struct evdev *dev, uint16_t version);
 /**
  * Give `dev` the event `code` of `type`, EV_KEY, EV_REL or EV_LED, to
  * report, as Linux's `input_set_capability` does: a key, a relative axis,
- * a miscellaneous code or an LED. Called before the device reports, on a
- * reserved or registered device. A NULL `dev` is ignored.
+ * a miscellaneous code or an LED. Called before `evdev_register`. A NULL `dev`
+ * is ignored.
  */
 void evdev_set_capability(struct evdev *dev, uint16_t type, uint16_t code);
 
 /**
  * Give `dev` the absolute axis `code`, below ABS_CNT, with its limits and
  * its value 0, as Linux's `input_set_abs_params` does; EVIOCGABS then
- * answers for every axis of the device. Called after `evdev_register`,
- * before the device reports. A NULL `dev` is ignored.
+ * answers for every axis of the device. Called before `evdev_register`. A NULL
+ * `dev` is ignored.
  */
 void evdev_set_abs(struct evdev *dev, uint16_t code, int32_t minimum, int32_t maximum, int32_t fuzz,
                    int32_t flat);
@@ -273,7 +282,7 @@ struct evdev_mt_pos {
  * INPUT_MT_DIRECT, BTN_TOUCH and ABS_X, ABS_Y and ABS_PRESSURE as copies of
  * the multitouch axes set before, without their fuzz; INPUT_MT_POINTER
  * adds the finger counts the slots can hold and INPUT_PROP_POINTER. Called
- * after the multitouch axes are set, before the device reports. A count of
+ * after the multitouch axes are set, before `evdev_register`. A count of
  * zero has no effect. Returns 0, -EINVAL for a count out of range or a
  * second call with another nonzero count, or -ENOMEM for larger devices
  * whose slots could not be allocated.
@@ -332,8 +341,9 @@ int evdev_mt_assign_slots(struct evdev *dev, int *slots, const struct evdev_mt_p
                           int num_pos, int dmax);
 
 /** Copy the state and limits of the absolute axis `code` of `dev` into
- * `*out`. Returns 0, or -EINVAL for an axis the device does not have. */
-int evdev_get_abs(struct evdev *dev, uint16_t code, struct input_absinfo *out);
+ * `*out`, for the device's handler, which has the device's lock. Returns 0, or
+ * -EINVAL for an axis the device does not have. */
+int evdev_get_abs(const struct evdev *dev, uint16_t code, struct input_absinfo *out);
 
 /* A handler of a device's events in the kernel, as a handler of Linux's
  * input core: mouse.c's, which makes a touchpad's packets for the mouse
@@ -344,10 +354,12 @@ typedef void (*evdev_handler_t)(struct evdev *dev, uint16_t type, uint16_t code,
  * Give `dev` the handler `fn`, called after its opens get each event that
  * passes the input core's filters, with the value they get, unless an open
  * holds the grab, which takes the events from the handler too, as Linux's
- * grab does. It is called in the reporter's context, without the device's
- * lock, and keeps no order of its own among reporters, so that a device with a
- * handler reports under the big lock, as a PS/2 touchpad and a program's write
- * do. A NULL `dev` is ignored.
+ * grab does. It is called in the reporter's context with the device's lock held
+ * and interrupts off, as Linux calls one under `event_lock`, so it gets the
+ * events of a driver and of a program's write one at a time; it may take only
+ * spinlocks taken with interrupts off and must not report. Once
+ * `evdev_unregister` returns, no call is under way. Called before
+ * `evdev_register`. A NULL `dev` is ignored.
  */
 void evdev_set_handler(struct evdev *dev, evdev_handler_t fn);
 
@@ -405,7 +417,8 @@ void evdev_set_keymap(struct evdev *dev, const struct evdev_keymap *km);
 /**
  * Take `dev` away: its node goes from /dev/input, a reader of an open of it
  * is woken and gets -ENODEV, and its slot is free for another device once
- * the last open closes. Any context. A NULL `dev` is ignored.
+ * the last open closes. A device made and not registered, or a reservation, is
+ * given back. Any context. A NULL `dev` is ignored.
  */
 void evdev_unregister(struct evdev *dev);
 
@@ -427,9 +440,9 @@ void evdev_unregister(struct evdev *dev);
  * (`input_console_key`), as Linux's console takes the keys of any such
  * device: a power button, a hotkey device, a keypad. Any context, an
  * interrupt handler among them, with no lock of the caller's needed, though the
- * events of one packet must come from one reporter; it neither sleeps nor waits
- * for the big lock. A NULL `dev`, a device
- * whose registration failed, is ignored.
+ * events of one packet must come from one reporter; it does not sleep. An event
+ * of a device not registered is dropped. A NULL `dev`, a device that could not
+ * be made, is ignored.
  */
 void evdev_report(struct evdev *dev, uint16_t type, uint16_t code, int32_t value);
 
@@ -484,7 +497,7 @@ int evdev_present(int n);
  * from the heap, in `e->priv`. devfs calls it before it binds the
  * descriptor to the operations below, and frees the descriptor when it
  * fails. Returns 0, -ENODEV for a device that is not registered, or
- * -ENOMEM.
+ * -ENOMEM. Neither this nor any call on the open takes the big lock.
  */
 int32_t evdev_open(fd_entry_t *e, int n);
 
@@ -511,10 +524,11 @@ int32_t evdev_read(fd_entry_t *e, char __user *buf, uint32_t count);
  * input core's filters to the opens of the device, or to the open that
  * holds the grab, as `evdev_report` gives it; one that reaches them with no
  * grab held goes on to the console, a keyboard's key, or to the mouse queue,
- * a mouse's motion and buttons (`mouse_written`). Returns the bytes
- * taken, 0 for a `count` of 0, -EINVAL for a `count` from 1 to one record
- * less one byte, -EFAULT, or -ENODEV once the device has gone or the open
- * was revoked.
+ * a mouse's motion and buttons (`mouse_written`). The records of one write
+ * follow each other: another program's write to the device waits, as a request
+ * does. Returns the bytes taken, 0 for a `count` of 0, -EINVAL for a `count`
+ * from 1 to one record less one byte, -EFAULT, -EINTR for a signal in that
+ * wait, or -ENODEV once the device has gone or the open was revoked.
  */
 int32_t evdev_write(fd_entry_t *e, const char __user *buf, uint32_t count);
 
@@ -532,7 +546,8 @@ short evdev_poll(fd_entry_t *e, short events, struct wait_queue **wq);
  * which read and set every keyboard's repeat. -ENODEV on a device that has
  * gone or an open that was revoked, -EINVAL for another request, -EFAULT
  * for a bad pointer, -ENOSYS for the repeat's requests on a device that is
- * no keyboard.
+ * no keyboard, -EINTR for a signal while another request or a write on the
+ * device is waited for.
  */
 int32_t evdev_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg);
 
@@ -594,8 +609,8 @@ struct wait_queue *evdev_change_queue(void);
  * and parents, and send their "add" uevents, in the order the devices
  * registered; send "remove" for each device that has gone and take its
  * entries away; and renew the description, its key capabilities among
- * them, that the files of each device still here show. Under the big lock, in
- * process context, since sysfs.h's entries take heap. Defined in
+ * them, that the files of each device still here show. In process context: it
+ * sleeps for heap, for another sync and for the files being read. Defined in
  * evdev_sysfs.c.
  */
 void evdev_sysfs_sync(void);
@@ -628,8 +643,8 @@ void evdev_sysfs_serio_firmware_id(int port, const char *id);
  * Remove serio port `port`, its bus link, files and callbacks, after its
  * event devices have been unregistered. Withdraw their published entries
  * first, then send the port's remove uevent. Removing serio1 also removes
- * its pass-through port. A later registration makes the port again. Under
- * the big lock, in process context, as `evdev_sysfs_sync`.
+ * its pass-through port. A later registration makes the port again. In process
+ * context, as `evdev_sysfs_sync`.
  */
 void evdev_sysfs_serio_remove(int port);
 
@@ -657,9 +672,9 @@ void evdev_sysfs_serio_unbound(int port, int unbound);
  * Make serio port `port` with no event device below it, as Linux's serio
  * core registers a port before any driver binds: at once when its parent,
  * serio1 for the pass-through port, is in /sys, else at the sync that
- * makes the parent. It stays until `evdev_sysfs_serio_remove`. Under the
- * big lock, in process context, as `evdev_sysfs_sync`, or before /sys is
- * started. Defined in evdev_sysfs.c.
+ * makes the parent. It stays until `evdev_sysfs_serio_remove`. In process
+ * context, as `evdev_sysfs_sync`, or before /sys is started. Defined in
+ * evdev_sysfs.c.
  */
 void evdev_sysfs_serio_add(int port);
 
@@ -670,8 +685,8 @@ void evdev_sysfs_serio_add(int port);
  * port it binds and removes them when it unbinds: `add` gets the directory
  * and returns 0 or -errno. NULL for none, as the driver unbinds. Before
  * /sys makes the directory, the call only keeps `add` for it; after, it
- * removes the files the last `add` made and calls `add` at once, under the
- * big lock in process context. Defined in evdev_sysfs.c.
+ * removes the files the last `add` made and calls `add` at once, in process
+ * context. Defined in evdev_sysfs.c.
  */
 void evdev_sysfs_serio_driver(int port, int (*add)(int dir));
 
@@ -683,7 +698,8 @@ void evdev_sysfs_serio_driver(int port, int (*add)(int dir));
  * binds, as the bring-up or a reconnect finds it or a write to `protocol`
  * sets it. Before /sys makes the directory, the call only keeps `add` for
  * it; after, it removes the files the last `add` made and calls `add` at
- * once, under the big lock in process context. Defined in evdev_sysfs.c.
+ * once, in process context, which waits for no call of a file marked
+ * SYSFS_SHOW_OWN or SYSFS_STORE_OWN (sysfs.h). Defined in evdev_sysfs.c.
  */
 void evdev_sysfs_serio_files(int port, int (*add)(int dir));
 
