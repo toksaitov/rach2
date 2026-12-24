@@ -109,7 +109,7 @@ struct fs_struct {
     struct vfs_mount *root_mnt;
     void *root_node;
     /* The changes of the two directories and the path, under the lock
-     * (`vfs_dirs_store`), for a walk without the big lock. */
+     * (`vfs_dirs_store`), for a cached walk. */
     struct walk_count dirs;
     /* The path that root had at its chroot, or NULL (vfs_dirs_store). */
     const char *root_name;
@@ -381,8 +381,8 @@ struct process {
     /* Job-control status pending for the parent's wait4: 0 = none, a Linux
      * WIFSTOPPED value ((stopsig<<8)|0x7f) when stopped, or 0xffff when
      * continued. Consumed (cleared) by a matching wait4(WUNTRACED/WCONTINUED)
-     * with a compare-and-exchange, since the wait runs without the big lock
-     * under which a stop or an exit writes it.
+     * with a compare-and-exchange, since the wait does not hold the signal
+     * state's lock, under which a stop or an exit writes it.
      * This single slot has one event: a second transition (a stop just after
      * an unreaped continue, or the reverse) supersedes the first, so a parent
      * that does not reap promptly can miss one stop or continue report. */
@@ -562,7 +562,7 @@ struct process {
     /* What its groups' pressure counts for the thread now (psi.c,
      * `psi_group_bits`), the group whose chain it is counted in and the
      * number of the sample of the groups that counted it, or the stall's
-     * start or end that did since. Under the big lock. */
+     * start or end that did since. Under psi.c's `groups_lock`. */
     uint32_t psi_group_bits;
     uint32_t psi_group_gen;
     const struct cgroup *psi_group_in;
@@ -828,7 +828,7 @@ struct process {
      * cpu.c); it changes under the same two locks (`tg_set_cgroup`). */
     struct task_group *cgroup_task_group;
     /* 1 while the thread's cgroup is frozen, which the freezer sets and
-     * clears under the big lock (freezer.c); 1 while its group has used
+     * clears under `css_set_lock` (freezer.c); 1 while its group has used
      * the CPU time cpu.max gives it in the period, set and cleared under
      * `sched_lock` (cpu.c). Either keeps the thread out of user mode, in
      * the controllers' park at its return (`deliver_signals`). Each is a
@@ -960,7 +960,7 @@ struct process {
     /* Ready-list links, owned by sched.c; current and idle tasks are absent. */
     struct process *ready_prev, *ready_next;
     int ready_linked;
-    /* Index links, owned by process.c under the big kernel lock: by pid,
+    /* Index links, owned by process.c under the list's lock: by pid,
      * by process group and by session (`proc_share_group`), and by parent
      * of a leader and by tracer (`proc_set_parent`, `proc_set_tracer`),
      * which a record whose key is 0 is not in. */
@@ -1264,7 +1264,7 @@ void proc_set_last_pid(uint32_t pid);
  * this lock as a writer, and a walk holds it as a reader or, for the list,
  * the pid index and a group's threads, is in a read section of RCU.
  * It is held with interrupts off, for a walk or a change that does not
- * sleep. It comes after the big lock and before `sig_lock`, the timer
+ * sleep. It comes before `sig_lock`, the timer
  * list's lock and the threads' own locks. Readers exclude each other as
  * writers do, so a reader must not take it again or call a function that
  * changes what it covers.
@@ -1408,8 +1408,8 @@ uintptr_t kstack_alloc(void);
 
 /** Give back the stack of `kstack_alloc` whose top is `top`, with its guard
  * page. A `top` of 0 and the boot stack's are ignored. A stack that a record
- * names goes with the record (`proc_ref_put`). Takes no big lock and does
- * not sleep. Defined in syscall_proc.c. */
+ * names goes with the record (`proc_ref_put`). Does not sleep. Defined in
+ * syscall_proc.c. */
 void kstack_free(uintptr_t top);
 
 /** Take the record `p` off the list and the indexes and out of its thread
@@ -1632,7 +1632,8 @@ void proc_alarm_take(process_t *to, process_t *from);
 void proc_alarm_taken(process_t *p);
 
 /** Work since boot, modulo 2^32: the entries of the pid buckets examined for
- * index 0, and those of the uid buckets for 1. Hold the big kernel lock. */
+ * index 0, which may miss some of two walks made at once, and those of the uid
+ * buckets for 1. */
 uint32_t proc_work_count(unsigned int index);
 
 /** The user-mode registers of the thread `t`, which is not running in user
@@ -1906,9 +1907,7 @@ void reparent_children(uint32_t dead_pid);
  * From the return on, the parent or the tracer may reap the thread. The
  * record and the kernel stack stay for it by a reference that the call took,
  * and the caller must neither block nor let an interrupt switch it before
- * its last switch (`proc_task_dead`), and does not return to user mode. The
- * caller may hold the big lock, at any depth, or not; it holds none at the
- * return.
+ * its last switch (`proc_task_dead`), and does not return to user mode.
  * A death by signal writes its core file before the call, while the address
  * space is there. Defined in exit.c.
  */
@@ -2204,7 +2203,7 @@ int proc_child_signal(process_t *child, const process_t *parent);
  * and answers 0 while that is clear, with any lock held. For a marked thread
  * it discards the ignored signals it finds, so it takes timerfd's `timer_lock`
  * and the signal state's lock: the caller has no region of `signal_state_lock`
- * open and holds no lock that comes after `timer_lock`, and needs no big lock.
+ * open and holds no lock that comes after `timer_lock`.
  * It does not sleep. Defined in syscall_proc.c.
  */
 int signal_pending(void);
@@ -2266,11 +2265,11 @@ int signal_return_work(const struct isr_params *tf);
 extern void switch_context(process_t *old, process_t *new_proc);
 
 /** Lay out a new thread's kernel stack for its first switch, which returns
- * into `entry_point` with interrupts off and without the big lock. */
+ * into `entry_point` with interrupts off. */
 void setup_process_stack(process_t *proc, void (*entry_point)(void));
 
-/** A kernel thread named `name` that begins at `entry`, with interrupts off
- * and without the big lock (`setup_process_stack`), made ready; NULL when no
+/** A kernel thread named `name` that begins at `entry` with interrupts off
+ * (`setup_process_stack`), made ready; NULL when no
  * record or stack can be had. */
 process_t *kthread_create(const char *name, void (*entry)(void));
 

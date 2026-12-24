@@ -466,8 +466,7 @@ struct devfs_disk_row {
 };
 
 /** The major and minor numbers of the node at `path`, /dev and its leaf:
- * 1, or 0 for a path that names no node of /dev. Needs no big lock: the disks
- * and the nodes drivers register have locks of their own. */
+ * 1, or 0 for a path that names no node of /dev. */
 int devfs_numbers(const char *path, uint32_t *major, uint32_t *minor);
 
 /**
@@ -475,8 +474,7 @@ int devfs_numbers(const char *path, uint32_t *major, uint32_t *minor);
  * device present, the table's and then the registry's in the order their
  * slots were made, leaving out aliases, as kueventd lists them
  * (sysfs_dev.h). `name` lasts for the call of `fn`, which runs under no lock of
- * devfs. A device that comes or goes meanwhile may be missed or listed. Needs
- * no big lock.
+ * devfs. A device that comes or goes meanwhile may be missed or listed.
  */
 void devfs_each_char(void (*fn)(const char *name, uint32_t major, uint32_t minor, void *arg),
                      void *arg);
@@ -493,8 +491,7 @@ void devfs_owner_forget(const char *name);
  * the disk nodes come the four loop devices, each a whole disk with no
  * partitions while a file is attached to it, as Linux lists them. An index
  * names one node of one disk number, or one loop device, for good; the disk
- * that has the number may go and another take it between two calls. Needs no
- * big lock, as the calls below.
+ * that has the number may go and another take it between two calls.
  */
 int devfs_disk_row(int i, struct devfs_disk_row *row);
 

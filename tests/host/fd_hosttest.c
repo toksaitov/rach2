@@ -1765,10 +1765,10 @@ static void allocation_errors(void)
 
 /**
  * The last end of a description tells inotify of the close only when a watch
- * may want it:
- * not for a watch on another file system, as Linux's fsnotify_sb_has_watchers
- * asks of the file's super block (include/linux/fsnotify.h:34-37, 81), nor for
- * one on its own that asks for other events, the close of a writer among them.
+ * may want it: not for a watch on another file system, as Linux's
+ * fsnotify_sb_has_watchers asks of the file's super block
+ * (include/linux/fsnotify.h:34-37, 81), nor for one on its own that asks for
+ * other events, the close of a writer among them.
  */
 static void description_watch(void)
 {

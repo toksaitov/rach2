@@ -4,7 +4,7 @@ debugfs is the debug file system the kernel mounts at `/sys/kernel/debug`: a tre
 
 ## Interfaces
 
-[debugfs.h](debugfs.h) has the calls a subsystem makes, with or without the big kernel lock. No call on a file takes that lock, its open, its last close and `fstat` among them, and two may run at once, so an operation takes the locks of what it uses:
+[debugfs.h](debugfs.h) has the calls a subsystem makes. Two calls on a file may run at once, its open, its last close and `fstat` among them, so an operation takes the locks of what it uses:
 
 * `debugfs_create_file(path, mode, ops, open, data)` registers a file at a path from the mount's root, such as `sync/sw_sync`, with the directories on the path that are not there yet, mode 0755; `ops` has the flags `DEBUGFS_OPS_UNLOCKED`. Every node is root's. An open of the file binds `ops` to the descriptor with `priv` set to `data`, then calls `open`, which may put other operations and another `priv` in their place, as `sw_sync_open` does, or refuse the open. The open may sleep, as `crc/data`'s does for the commit lock, and leaves the descriptor alone after a sleep, since the table may have moved.
 * `debugfs_create_text(path, mode, ops, data)` registers a text file, Linux's seq file with a write: `ops->show(data, buf, cap)` writes the text and returns its whole length, and is called to size it and again to fill it; a read from offset 0 makes the text anew, and later reads give the rest from the description's offset. `ops->store(data, buf, len)` takes a write from user space and may sleep; a file without it answers a write with `EINVAL`. The texts of two opens are made at once, and a store runs beside a show and beside another store.
