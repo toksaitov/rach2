@@ -103,7 +103,7 @@ The format did not change, and neither did the drivers of the built-in disks in 
 
 ## Faults repaired
 
-The faults a user or an administrator could meet. The records and pages have the rest. A star marks one that an earlier install of this fix-up had brought; the others are older.
+The faults a user or an administrator could meet. The records and pages have the rest. A star marks one that is known to have come with an earlier install of this fix-up.
 
 Memory, files and disks:
 
