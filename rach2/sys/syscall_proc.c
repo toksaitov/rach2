@@ -3610,8 +3610,9 @@ fail:
  * It runs without the big lock, as Linux's copy_process does: each part is
  * copied under the lock that guards it, and the attach under the list lock and
  * the signal state's. The big lock is taken for the queues of a new IPC
- * namespace (`nsset_copy`), CLONE_INTO_CGROUP, a mapped device
- * (`spaces_join`), a directory of a type that needs it (`fs_own`) and an LDT.
+ * namespace (`nsset_copy`), a mapped device (`spaces_join`), a directory of a
+ * type that needs it (`fs_own`) and an LDT. A group given by descriptor stays
+ * in its tree by `cgroup_mutex` (`cgroup_clone_into`).
  * The child's first run holds it no more than the parent does.
  */
 static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
@@ -3647,9 +3648,7 @@ static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
         }
     }
     if (req->cgroup_fd >= 0) {
-        bkl_enter();
         rc = cgroup_clone_into(child, req->cgroup_fd);
-        bkl_exit();
         if (rc != 0) {
             goto fail_pidfd;
         }
