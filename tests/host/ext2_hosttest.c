@@ -1139,6 +1139,18 @@ void vfs_leave(struct vfs_mount *m)
     (void)m;
 }
 
+/** Begin the put of a node, which the kernel counts apart: 0. */
+int vfs_enter_own(struct vfs_mount *m)
+{
+    return vfs_enter(m);
+}
+
+/** End an operation of `vfs_enter_own`. */
+void vfs_leave_own(struct vfs_mount *m)
+{
+    vfs_leave(m);
+}
+
 /** Drop the root and unmount, when a mount is up. */
 static void unmount_image(void)
 {

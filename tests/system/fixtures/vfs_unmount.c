@@ -89,6 +89,7 @@ struct vfs_mount {
     void *root, *covered;
     const char *covered_path;
     int state, inprogress, draining, claim;
+    uint32_t own_visits; /* of `inprogress`, the kernel's own */
     uint32_t refs, drain_since;
     int on_parent; /* it counts on its parent */
     int locked;    /* the caller may not take it off */
@@ -247,6 +248,8 @@ static int getattr_any(struct vfs_mount *m, void *node, struct vfs_stat *st)
 {
     return vfs_getattr(m, node, st);
 }
+static uint32_t mount_count_add(uint32_t *count, int delta);
+static void k_barrier(void);
 /** Count an operation on `m`. */
 static void mount_visit(struct vfs_mount *m)
 {
@@ -356,6 +359,10 @@ static void vfs_ns_unlock(struct vfs_mount *m)
     (void)m;
     locks--;
 }
+/* The tick, and for how many waits the operation on the volume stays. */
+static uint64_t kernel_ticks;
+static int op_stays;
+
 struct drain_wait;
 static struct vfs_mount *waited_for(const struct drain_wait *w);
 static int unmounts_wq;
@@ -363,7 +370,8 @@ static int unmounts_wq;
 /** A wait for the mount of the `struct drain_wait` at `arg`: without the tree
  * lock and not for nothing, or the fixture aborts. It is counted. On
  * `unmounts_wq` another thread ends that mount meanwhile, and lets its base go
- * when it is a bind; on the other queue the operations on it end. */
+ * when it is a bind; on the other queue the operations on it end, or while
+ * `op_stays` two seconds go by. */
 static void wq_wait_event_nointr(int *q, int (*ready)(void *), void *arg)
 {
     struct vfs_mount *m = waited_for(arg);
@@ -375,8 +383,12 @@ static void wq_wait_event_nointr(int *q, int (*ready)(void *), void *arg)
         m->state = VFS_FREE;
         if (m->bind_of)
             m->bind_of->refs--;
+    } else if (op_stays) {
+        kernel_ticks += 2 * TICK_HZ;
+        op_stays--;
     } else {
         m->inprogress = 0;
+        m->own_visits = 0;
     }
     if (!ready(arg))
         abort();
@@ -494,11 +506,6 @@ static int vfs_mount_index(const struct vfs_mount *m)
 {
     return m->state == VFS_FREE ? -1 : (int)(m - records);
 }
-/** The references on `m` that a bind has. */
-static uint32_t vfs_mount_others(const struct vfs_mount *m)
-{
-    return records[5].bind_of == m;
-}
 /** No unmount here has to keep others off a copy, since one thread runs, and no
  * operation is on one. */
 static struct vfs_mount *vfs_copies_shut(const struct vfs_mount *m)
@@ -542,6 +549,7 @@ static void vfs_umount_take(void)
             vfs_mount_unsee(&records[i]);
     }
     marked->inprogress += flusher_comes;
+    marked->own_visits += (uint32_t)(flusher_comes && !op_stays);
 }
 
 /** Begin a forced unmount as the type does. */
@@ -651,8 +659,9 @@ static uint32_t mount_count_add(uint32_t *count, int delta)
     return *count += (uint32_t)delta;
 }
 
-/* The tick an unmount's drain begins at. */
-static const uint64_t kernel_ticks = 1;
+/** The kernel's barrier; the fixture has one thread. */
+static void k_barrier(void)
+{}
 
 /** Wake the waiters on `q`; the fixture has none. */
 static void wq_wake_all(int *q)
@@ -739,6 +748,8 @@ static void setup(void)
     loop_frees = loop_misplaced = 0;
     begins = 0;
     flusher_comes = 0;
+    op_stays = 0;
+    kernel_ticks = 1; /* an unmount's drain begins there */
     ended = NULL;
 }
 
@@ -776,6 +787,24 @@ static void child_cases(void)
     check(vfs_do_umount("/mnt/a", 0) == 0 && records[0].refs == 0 && claims == 2 && syncs == 1 &&
               flushes == 1,
           "removed parent releases without writes");
+}
+
+/** An operation that stays longer than an unmount waits for one of a program:
+ * a program's keeps the mount, and the kernel's own is waited for. */
+static void lasting_cases(void)
+{
+    setup();
+    records[4].inprogress = 1;
+    op_stays = 1;
+    check(vfs_do_umount("/mnt/a/b", 0) == -EBUSY && records[4].state == VFS_ACTIVE && !syncs &&
+              !claims && waits == 1 && !locks,
+          "an operation of a program that lasts two seconds keeps the mount as it is");
+    waits = 0;
+    op_stays = 2;
+    records[4].own_visits = 1;
+    check(vfs_do_umount("/mnt/a/b", 0) == 0 && !records[4].state && syncs == 1 && waits == 3 &&
+              !locks,
+          "one of the kernel's own that lasts four seconds is waited for");
 }
 
 /** Unmount `m`, found in the hold of the tree lock that the unmount gives
@@ -831,6 +860,11 @@ static void volume_cases(void)
     check(vfs_do_umount("/mnt/a/b", 0) == 0 && !records[4].state && syncs == 1 && waits == 1 &&
               !records[4].inprogress,
           "an unmount waits for the flusher that came since, and ends the volume itself");
+    setup_copy();
+    flusher_comes = op_stays = 1;
+    check(vfs_do_umount("/mnt/a/b", 0) == 0 && records[4].state == VFS_ACTIVE && !syncs &&
+              waits == 1 && records[4].inprogress == 1,
+          "an unmount leaves after a second a volume that a program's operation is still on");
     setup_copy();
     ended = &records[4];
     check(vfs_do_umount("/mnt/a/b", 0) == 0 && !records[4].state && !syncs && waits == 1,
@@ -891,6 +925,7 @@ static void prepared_failure_cases(void)
 int main(void)
 {
     child_cases();
+    lasting_cases();
     setup();
     disks[4].backing_flags = BLOCK_GONE;
     check(vfs_do_umount("/mnt/a/b", 0) == 0 && !syncs && !prepares && !flushes,
@@ -960,6 +995,6 @@ int main(void)
     volume_cases();
     if (failures)
         return 1;
-    puts("vfs-unmount: result: 35 checks passed");
+    puts("vfs-unmount: result: 38 checks passed");
     return 0;
 }
