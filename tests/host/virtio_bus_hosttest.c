@@ -15,6 +15,8 @@ int sysfs_device_exists(int node, int key)
  * host-deps: rach2/sys/fs/synthfs.c rach2/sys/fs/sysfs.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/walkseq_host.c
+ * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/kirq_none.c
+ * host-deps: tests/host/compat/bkl_none.c tests/host/compat/wq_none.c
  *
  * A model virtio-gpu device at 00:02.0 is added to the bus, which names it
  * virtio0, and checked against Linux 6.12's shape: its directory below the

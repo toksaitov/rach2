@@ -8,6 +8,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kstd.c
  * host-deps: rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/fiber_host.c
+ * host-deps: tests/host/compat/bkl_none.c
  * host-cflags: -DRACH2_HOST_X86_64
  *
  * The bus is the Lenovo's Haswell in small: the host bridge, the HD 4400

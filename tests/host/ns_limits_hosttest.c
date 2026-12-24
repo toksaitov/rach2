@@ -98,6 +98,17 @@ struct vfs_mount *vfs_mount_at(int idx)
                                                                                   : NULL;
 }
 
+/** Copy the names of `ns` whole, as sethostname's lock lets a reader. */
+void uts_names(const struct utsns *ns, char *host, char *domain)
+{
+    if (host) {
+        k_memcpy(host, ns->hostname, sizeof(ns->hostname));
+    }
+    if (domain) {
+        k_memcpy(domain, ns->domainname, sizeof(ns->domainname));
+    }
+}
+
 /** Let the record `m` go as the kernel's unmount does: its view's words are
  * freed with it. */
 static void unmount_record(struct vfs_mount *m)

@@ -12,6 +12,7 @@
  * host-deps: tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: tests/host/compat/work_host.c
+ * host-deps: tests/host/compat/tick_none.c
  *
  * The rows: a bind with EDID, which reads the EDID and then the displays,
  * fences each command with the next id, and lists Linux's 26 modes of QEMU's

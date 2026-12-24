@@ -14,13 +14,13 @@
 #include "lib/kerrno.h"
 #include "lib/kstring.h"
 #include "proc/mutex.h"
+#include "proc/sched.h"
 #include "syscall.h"
 #include "usb/core.h"
 #ifndef RACH2_HOSTTEST
 #include "arch/arch.h"
 #include "lib/kirq.h"
 #include "proc/process.h"
-#include "proc/sched.h"
 #include "proc/wait_queue.h"
 #endif
 

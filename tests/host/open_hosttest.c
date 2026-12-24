@@ -2425,6 +2425,46 @@ uint32_t procfs_ino_irq(int vector, int attr)
     return 0;
 }
 
+/** Fail the row: no row walks to a name of /dev without the big lock. */
+int devfs_name_fixed(const char *name)
+{
+    (void)name;
+    check(0, "unexpected question about a /dev name");
+    return 0;
+}
+
+/** Fail the row, for the same reason. */
+int devfs_opens_unlocked(const char *name)
+{
+    (void)name;
+    check(0, "unexpected question about a /dev name");
+    return 0;
+}
+
+/** Fail the row: no row walks to a file of /proc without the big lock. */
+int procfs_open_big(const struct vpath *vp)
+{
+    (void)vp;
+    check(0, "unexpected question about a /proc file");
+    return 1;
+}
+
+/** Fail the row, for the same reason. */
+int synth_sys_of_interfaces(int entry)
+{
+    (void)entry;
+    check(0, "unexpected question about a /proc/sys name");
+    return 1;
+}
+
+/** The caller's root: the root of the table, which no row changes. */
+int procfs_root_path(char *out)
+{
+    out[0] = '/';
+    out[1] = '\0';
+    return 0;
+}
+
 /** No kind is a system-wide file of /proc here, so the opens and stats
  * that ask fall through to ENOENT. */
 uint32_t procfs_ino_global(int kind)
