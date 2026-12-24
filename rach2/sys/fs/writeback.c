@@ -106,7 +106,9 @@ static void write_background(void)
     int i;
 
     if (pc_dirty_level() > 0) {
+        bkl_enter();
         (void)pc_write_background();
+        bkl_exit();
     }
     for (i = 0; i < reading_count && bcache_dirty_level() > 0; i++) {
         vfs_writeback_all(0, readings[(reading_first + i) % READINGS].marks);
@@ -154,6 +156,13 @@ static int flusher_due(void *arg)
  * The mark is off while the thread sleeps between turns; with it or
  * without, the thread is a kernel thread, which takes no signal
  * (`proc_is_kthread`).
+ *
+ * The thread runs without the big lock, as the calls that write and sync a
+ * file of ext2 do. Each walk keeps what it reaches by a hold of its own: a
+ * mount by its count of visits, a file's shared pages by their record's, a
+ * buffer by the cache's locks. The disk page cache, which only KRFFS has
+ * behind it, and a type whose files are not written without the big lock are
+ * given it for their part.
  */
 static void flusher_main(void)
 {
@@ -163,7 +172,6 @@ static void flusher_main(void)
     struct flusher_wait_arg arg;
 
     arch_irq_enable();
-    bkl_enter();
     for (;;) {
         flusher_busy = 1;
         current_proc->in_syscall = 1;
@@ -182,7 +190,11 @@ static void flusher_main(void)
             if (now - last_pages >= period) {
                 last_pages = now;
                 filemap_sync_all();
-                (void)pc_sync();
+                if (pc_backed()) {
+                    bkl_enter();
+                    (void)pc_sync();
+                    bkl_exit();
+                }
             }
             if (period == 0) {
                 vfs_writeback_all(now, bcache_marks());

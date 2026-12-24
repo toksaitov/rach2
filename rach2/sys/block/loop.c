@@ -20,20 +20,20 @@
  * length are refused, so the image does not move under the file system
  * mounted on the device.
  *
- * The block layer calls the device without the big lock.
- * A transfer reads the attachment and counts itself in flight under
- * `loop_lock`, and a detach or a release unpublishes the device under it
- * only when no transfer is in flight. Linux's loop checks `lo_state` in
- * `loop_queue_rq` (drivers/block/loop.c:1815-1825); its `loop_clr_fd` only
- * marks the device `LO_FLAGS_AUTOCLEAR`, and `Lo_rundown` as well for a sole
- * opener (loop.c:1187-1189); with other openers the device stays `Lo_bound`
- * until `lo_release`, at the last close, marks it `Lo_rundown` and lets the
- * file go (loop.c:1707-1715), when no I/O can be in flight.
- * Here a detach does it at once and answers `EBUSY` while a transfer is in
- * flight. The transfer then runs in the caller, which is this device's
- * worker, where Linux's runs on its work queue (loop.c:776-869), and takes
- * the big lock for the file system under it as a descriptor's call does: for
- * a write and a sync, and for a read unless the type reads without it
+ * The block layer calls the device without the big lock. A transfer reads the
+ * attachment and counts itself in flight under `loop_lock`, and a detach or a
+ * release unpublishes the device under it only when no transfer is in flight.
+ * Linux's loop checks `lo_state` in `loop_queue_rq`
+ * (drivers/block/loop.c:1815-1825); its `loop_clr_fd` only marks the device
+ * `LO_FLAGS_AUTOCLEAR`, and `Lo_rundown` as well for a sole opener
+ * (loop.c:1187-1189); with other openers the device stays `Lo_bound` until
+ * `lo_release`, at the last close, marks it `Lo_rundown` and lets the file go
+ * (loop.c:1707-1715), when no I/O can be in flight. Here a detach does it at
+ * once and answers `EBUSY` while a transfer is in flight. The transfer then
+ * runs in the caller, which is this device's worker, where Linux's runs on its
+ * work queue (loop.c:776-869), and takes the big lock for the file system under
+ * it as a descriptor's call does: for a write and a sync unless the type writes
+ * without it (`writes_unlocked`), and for a read unless it reads without it
  * (`reads_unlocked`). Attaching and detaching are system calls under the big
  * lock, which serializes them as Linux's `lo_mutex` does (loop.c:77), except
  * across a detach's sync of its buffers, which sleeps (`loop_detach`).
@@ -208,14 +208,16 @@ static void loop_end(struct loop_device *loop, const struct loop_file *f, int wr
 }
 
 /**
- * Enter the file system under `mnt` for a transfer: count it in the
- * caller's `device_io`, so that a SIGKILL pending for the caller does not
- * end the transfer's write there and the name cache's deferred puts are
- * not run by the write's unlock of the file (`dcache_drain`), and take the
- * big lock as a descriptor's call does (`file_read_lock`, syscall_fs.c),
- * for a read (`read`) only when the type does not read without it. Returns
- * 1 when it took the lock, which `loop_fs_exit` gives back, and 0 when the
- * caller holds it already or the read needs none.
+ * Enter the file system under `mnt` for a transfer: count it in the caller's
+ * `device_io`, so that a SIGKILL pending for the caller does not end the
+ * transfer's write there and the name cache's deferred puts are not run by the
+ * write's unlock of the file (`dcache_drain`), and take the big lock as a
+ * descriptor's call does (`file_read_lock`, `file_vfs_writes_unlocked`,
+ * syscall_fs.c), for a read (`read`) only when the type does not read without
+ * it, and for a write or a sync only when it does not write without it, under
+ * the file's own lock, which orders the writes of either. Returns 1 when it
+ * took the lock, which `loop_fs_exit` gives back, and 0 when the caller holds
+ * it already or the transfer needs none.
  *
  * The transfer runs in whatever thread reached the device: one that writes
  * back the cache of the file system on the device as it dies, from its exit
@@ -227,10 +229,12 @@ static void loop_end(struct loop_device *loop, const struct loop_file *f, int wr
  */
 static int loop_fs_enter(const struct vfs_mount *mnt, int read)
 {
+    const struct vfs_type *type = vfs_mount_base(mnt)->type;
+
     if (current_proc) {
         current_proc->device_io++;
     }
-    if (bkl_held() || (read && vfs_mount_base(mnt)->type->reads_unlocked)) {
+    if (bkl_held() || (read ? type->reads_unlocked : type->writes_unlocked)) {
         return 0;
     }
     bkl_enter();

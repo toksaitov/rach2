@@ -253,7 +253,8 @@ int filemap_sync_file(const struct open_file *ofd);
  * every file a shared mapping maps or left dirty pages of. A failure is not
  * answered here but recorded in the file's own error sequence and for
  * syncfs (`vfs_ino_err_set`), and the page stays dirty for a later
- * write-back. Under the big lock; this may sleep. */
+ * write-back. The big lock need not be held: a type that needs it for a write
+ * is given it, a file at a time. This may sleep. */
 void filemap_sync_all(void);
 
 /** For a remount of `mnt`, a base mount, read-only, once new writers are
