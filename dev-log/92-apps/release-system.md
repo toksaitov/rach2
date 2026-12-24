@@ -602,6 +602,10 @@ No program changes. labwc and `rach2-rdp` were built again, and what names them 
 
 In both exports each path comes after those it names.
 
+On 2026-12-24 `run.sh` ran in the UEFI guest, all in memory, and passed, from the eighteenth's system with the seventeenth's as the fallback of the record: `load` in 4 s, `trial` in 23 s, `commit` in 103 s and `back` in 24 s. Other loops worked on the host beside it. `commit` ended with `volumes`, `e2fsck` found nothing on either volume, and after `back` the slots, the block, the menu, the profile and the record were as before, and `grub.cfg` was the old one byte for byte. The four stops that are timed took 0.8 s each, and none waited for a unit. 20,000 opens each of seven paths left no more of the kernel's heap in use than before them.
+
+The 19 power cuts and `try` and `untry` with these values did not run, nor `run.sh` on the LENOVO.
+
 ## The lock's trial
 
 [lockcheck.py](release-system/lockcheck.py) locks a remote desktop on a machine reached by SSH, in an account and by a listener that it makes and removes, and has clients of other sizes see the prompt. Its header has the steps and the status of each end. On the LENOVO, just before the release, it is one command from the testing host, which makes the client, takes the LENOVO's lock and starts only on the kernel and the system that the script names:
