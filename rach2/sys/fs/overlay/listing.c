@@ -202,10 +202,8 @@ static int look_entry(const struct ovl_fs *fs, struct listing *l)
     struct vfs_dirent ent;
     struct vfs_stat st;
     void *node;
-    int rc, entered = ovl_layer_enter(real);
+    int rc = vfs_readdir(real, f->dir_handle, &next, &ent);
 
-    rc = vfs_readdir(real, f->dir_handle, &next, &ent);
-    ovl_layer_leave(real, entered);
     if (rc > 0) {
         rc = ovl_child(real, f->node->real[f->dir_level], ent.name, &node, &st);
         if (rc == 0) {
@@ -231,7 +229,7 @@ static int layer_open(const struct ovl_fs *fs, struct ovl_file *f)
     char hidden[VFS_NAME_MAX + 1];
     size_t len;
     unsigned i;
-    int rc, entered;
+    int rc;
 
     f->dir_merges = 0;
     for (i = f->dir_level + 1; i < f->node->end; i++) {
@@ -250,10 +248,7 @@ static int layer_open(const struct ovl_fs *fs, struct ovl_file *f)
             met_add(f, hidden, len, k_bytes_hash(0, hidden, len));
         }
     }
-    entered = ovl_layer_enter(real);
-    rc = vfs_open_node(real, node, 0, &f->dir_handle);
-    ovl_layer_leave(real, entered);
-    return rc;
+    return vfs_open_node(real, node, 0, &f->dir_handle);
 }
 
 /** Give the entries of the layer the listing stands in, from its place on, in
@@ -263,16 +258,14 @@ static int give_layer(const struct ovl_fs *fs, struct listing *l)
 {
     struct ovl_file *f = l->f;
     struct vfs_mount *real = fs->layer[f->dir_level].mnt;
-    int rc = 0, entered;
+    int rc = 0;
 
     l->stop = 0;
     if (f->node->real[f->dir_level] && !f->dir_handle) {
         rc = layer_open(fs, f);
     }
     if (rc == 0 && f->dir_handle) {
-        entered = ovl_layer_enter(real);
         rc = vfs_iterate(real, f->dir_handle, &f->dir_cursor, pass_entry, l);
-        ovl_layer_leave(real, entered);
     }
     if (rc) {
         return rc;
@@ -410,16 +403,18 @@ static int find_name(void *arg, const struct vfs_dirent *ent, uint32_t next)
     return *found;
 }
 
-int ovl_dir_empty(const struct ovl_fs *fs, struct ovl_node *dir)
+int ovl_dir_empty(struct ovl_fs *fs, struct ovl_node *dir)
 {
     struct ovl_file f;
     int rc, found = 0;
 
     k_memset(&f, 0, sizeof(f));
     f.node = dir;
+    down_read(&fs->tree);
     f.dir_level = dir->first;
     rc = give(fs, &f, find_name, &found);
     ovl_dir_reset(fs, &f);
+    up_read(&fs->tree);
     return found ? -ENOTEMPTY : rc;
 }
 

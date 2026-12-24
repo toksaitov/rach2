@@ -5,6 +5,7 @@
 
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
+#include "../../lib/refcount.h"
 #include "../../mm/kheap.h"
 #include "../../proc/process.h"
 
@@ -29,7 +30,7 @@ int ovl_private_attr(const char *name)
 static void temp_name(struct ovl_fs *fs, char *name)
 {
     static const char digits[] = "0123456789abcdef";
-    uint32_t serial = ++fs->serial;
+    uint32_t serial = ref_add(&fs->serial, 1u) + 1u;
     unsigned i;
 
     k_memcpy(name, "rach2-", 6);
@@ -165,7 +166,9 @@ int ovl_move(struct ovl_fs *fs, void *from, const char *oldname, void *to, const
     return rc;
 }
 
-/** Copy a data range through kernel memory, accepting short transfers. */
+/** Copy the first `size` bytes of `lower` to the staged inode `upper` through
+ * kernel memory: 0 or a negative errno. No other writer knows `upper`, so its
+ * write lock, which comes before the overlay's locks, is not taken. */
 static int copy_bytes(const struct vfs_ref *lower, const struct vfs_ref *upper, uint64_t size)
 {
     void *src, *dst;
@@ -202,11 +205,9 @@ static int copy_bytes(const struct vfs_ref *lower, const struct vfs_ref *upper, 
             break;
         }
         for (done = 0; done < (uint32_t)got; done += (uint32_t)n) {
-            vfs_write_lock(upper);
             vfs_node_lock(upper);
             n = vfs_write(upper->mnt, dst, buf + done, (uint32_t)got - done, pos + done);
             vfs_node_unlock(upper);
-            vfs_write_unlock(upper);
             if (n <= 0) {
                 rc = n < 0 ? n : -EIO;
                 break;
@@ -322,7 +323,9 @@ static int finish_copy(const struct vfs_ref *lower, const struct vfs_ref *upper,
 }
 
 /** Stage one copy and give it its final name in a single backing rename: 0 with
- * the new inode held in `*copy`, or a negative errno. */
+ * the new inode held in `*copy`, or a negative errno, -ENOENT when the name was
+ * removed meanwhile. The caller holds `node->copying`, and `node` has no upper
+ * inode, though its parent does. */
 static int copy_one(struct ovl_fs *fs, struct ovl_node *node, struct vfs_ref *copy)
 {
     struct vfs_ref lower, upper, parent;
@@ -366,7 +369,7 @@ static int copy_one(struct ovl_fs *fs, struct ovl_node *node, struct vfs_ref *co
     if (!rc) {
         ovl_upper_hold(fs, node->parent, &parent);
         down_write(&fs->tree);
-        rc = ovl_move(fs, fs->work.node, name, parent.node, node->name, 0);
+        rc = node->prev ? ovl_move(fs, fs->work.node, name, parent.node, node->name, 0) : -ENOENT;
         if (!rc) {
             ovl_real_set(node, 0, upper.node);
             k_barrier(); /* the node before the word that shows it */
@@ -383,26 +386,62 @@ static int copy_one(struct ovl_fs *fs, struct ovl_node *node, struct vfs_ref *co
     return rc;
 }
 
+/** The highest of `node` and the directories above it that has no upper inode,
+ * held, or NULL when `node` has one. A node that was never copied up has never
+ * moved, and `fs->lock` keeps the parents of those that have. */
+static struct ovl_node *topmost(struct ovl_fs *fs, struct ovl_node *node)
+{
+    struct ovl_node *p = NULL;
+    uint32_t flags = spin_lock_irqsave(&fs->lock);
+
+    if (!node->real[0]) {
+        p = node;
+        while (p->parent && !p->parent->real[0]) {
+            p = p->parent;
+        }
+        ref_get(&p->refs);
+    }
+    spin_unlock_irqrestore(&fs->lock, flags);
+    return p;
+}
+
+/** Copy up `node`, whose parent has an upper inode, unless another caller has
+ * done so by the time this one has its lock: 1 with the new inode held in
+ * `*copy`, 0 for another's copy, or a negative errno. */
+static int copy_once(struct ovl_fs *fs, struct ovl_node *node, struct vfs_ref *copy)
+{
+    int rc = mutex_lock_killable(&node->copying);
+
+    if (rc) {
+        return rc;
+    }
+    if (!node->real[0]) {
+        rc = node->prev ? copy_one(fs, node, copy) : -ENOENT;
+        rc = rc ? rc : 1;
+    }
+    mutex_unlock(&node->copying);
+    return rc;
+}
+
 int ovl_copy_up(struct vfs_mount *mnt, struct ovl_node *node, struct vfs_ref *upper)
 {
     struct ovl_fs *fs = mnt->priv;
     struct ovl_node *p;
-    int rc;
+    int rc, last;
 
     if (!fs->work.mnt || vfs_mount_rdonly(mnt) || vfs_mount_rdonly(fs->work.mnt)) {
         return -EROFS;
     }
-    while (!node->real[0]) {
-        for (p = node; p->parent && !p->parent->real[0]; p = p->parent) {
+    while ((p = topmost(fs, node)) != NULL) {
+        last = p == node;
+        rc = copy_once(fs, p, upper);
+        ovl_put(mnt, p);
+        if (rc < 0 || (rc && last)) {
+            return rc < 0 ? rc : 0;
         }
-        if (!p->prev || !p->parent) {
-            return -ENOENT;
+        if (rc) {
+            vfs_ref_put(upper);
         }
-        rc = copy_one(fs, p, upper);
-        if (rc || p == node) {
-            return rc;
-        }
-        vfs_ref_put(upper);
     }
     ovl_upper_hold(fs, node, upper);
     return 0;

@@ -7834,6 +7834,7 @@ static int32_t open_make_unlocked(struct vfs_ref *ref, struct vfs_name *entry, i
         vfs_ref_release(ref);
         return rc;
     }
+    open_copy_up_ino(ref, e->ofd);
     e->ofd->vmnt = ref->mnt;
     vfs_wb_err_sample(ref->mnt, &e->ofd->wb_seen, &e->ofd->sb_seen);
     e->ofd->ino_seen = vfs_ino_err_sample(ref->mnt, e->ofd->ino);
