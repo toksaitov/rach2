@@ -521,6 +521,11 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "ext2_attrs",
+          "checks": "tests/host/ext2_attrs_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "ext2_journal",
           "checks": "tests/host/ext2_journal_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
           "source": "scenario"

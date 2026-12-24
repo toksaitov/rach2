@@ -632,6 +632,8 @@ static int inode_load(struct ext2_mount *em, uint32_t ino, struct ext2_node *n, 
     if (report && n->file_acl != 0 && ext2_zone_check(em, ino, "attribute block", n->file_acl)) {
         return -EIO;
     }
+    n->attrs_inside = ext2_attrs_inside(em, n, raw);
+    n->acl_absent = !n->file_acl && !n->attrs_inside;
     for (i = 0; i < (int)EXT2_NBLOCKS; i++) {
         n->block[i] = ext2_le32(raw + 40 + i * 4);
     }

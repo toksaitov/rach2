@@ -325,12 +325,12 @@ static void names_end(struct ext2_mount *em)
     em_finish(em);
 }
 
-/** Whether an operation on names that answered `rc` is made once more: it found
- * no room on a volume with a journal, where nothing freed since the last commit
- * is given out before it. That commit is waited for the first time, which
- * `*tries` counts, as Linux's `ext4_should_retry_alloc` has it. The caller
- * holds the directories' locks, which no commit takes. */
-static int names_again(struct ext2_mount *em, int rc, int *tries)
+/** Whether a change of names or attributes that answered `rc` is made once
+ * more: it found no room on a volume with a journal, where nothing freed since
+ * the last commit is given out before it. That commit is waited for the first
+ * time, which `*tries` counts, as Linux's `ext4_should_retry_alloc` has it. The
+ * caller holds the locks of its nodes, which no commit takes. */
+int ext2_space_again(struct ext2_mount *em, int rc, int *tries)
 {
     return rc == -ENOSPC && em->journal && (*tries)++ == 0 && ext2_commit_all(em) == 0;
 }
@@ -383,7 +383,7 @@ static int admit_create(struct vfs_mount *mnt, void *dir, const char *name, uint
     names_begin(ext2_em_of(mnt));
     do {
         rc = ext2_create(mnt, dir, name, mode, node);
-    } while (names_again(ext2_em_of(mnt), rc, &tries));
+    } while (ext2_space_again(ext2_em_of(mnt), rc, &tries));
     names_end(ext2_em_of(mnt));
     return rc;
 }
@@ -396,7 +396,7 @@ static int admit_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int li
     names_begin(ext2_em_of(mnt));
     do {
         rc = ext2_tmpfile(mnt, dir, mode, linkable, node);
-    } while (names_again(ext2_em_of(mnt), rc, &tries));
+    } while (ext2_space_again(ext2_em_of(mnt), rc, &tries));
     names_end(ext2_em_of(mnt));
     return rc;
 }
@@ -434,7 +434,7 @@ static int admit_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint3
     names_begin(ext2_em_of(mnt));
     do {
         rc = ext2_mkdir(mnt, dir, name, mode);
-    } while (names_again(ext2_em_of(mnt), rc, &tries));
+    } while (ext2_space_again(ext2_em_of(mnt), rc, &tries));
     names_end(ext2_em_of(mnt));
     return rc;
 }
@@ -460,7 +460,7 @@ static int admit_rename(struct vfs_mount *mnt, void *olddir, const char *oldname
     names_begin(ext2_em_of(mnt));
     do {
         rc = ext2_rename(mnt, olddir, oldname, newdir, newname);
-    } while (names_again(ext2_em_of(mnt), rc, &tries));
+    } while (ext2_space_again(ext2_em_of(mnt), rc, &tries));
     names_end(ext2_em_of(mnt));
     return rc;
 }
@@ -478,7 +478,7 @@ static int admit_rename_flags(struct vfs_mount *mnt, void *olddir, const char *o
     names_begin(ext2_em_of(mnt));
     do {
         rc = ext2_rename_flags(mnt, olddir, oldname, newdir, newname, flags);
-    } while (names_again(ext2_em_of(mnt), rc, &tries));
+    } while (ext2_space_again(ext2_em_of(mnt), rc, &tries));
     names_end(ext2_em_of(mnt));
     return rc;
 }
@@ -491,7 +491,7 @@ static int admit_link(struct vfs_mount *mnt, void *dir, const char *name, void *
     names_begin(ext2_em_of(mnt));
     do {
         rc = ext2_link(mnt, dir, name, node);
-    } while (names_again(ext2_em_of(mnt), rc, &tries));
+    } while (ext2_space_again(ext2_em_of(mnt), rc, &tries));
     names_end(ext2_em_of(mnt));
     return rc;
 }
@@ -504,7 +504,7 @@ static int admit_symlink(struct vfs_mount *mnt, void *dir, const char *name, con
     names_begin(ext2_em_of(mnt));
     do {
         rc = ext2_symlink(mnt, dir, name, target);
-    } while (names_again(ext2_em_of(mnt), rc, &tries));
+    } while (ext2_space_again(ext2_em_of(mnt), rc, &tries));
     names_end(ext2_em_of(mnt));
     return rc;
 }
@@ -518,7 +518,7 @@ static int admit_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint3
     names_begin(ext2_em_of(mnt));
     do {
         rc = ext2_mknod(mnt, dir, name, mode, rdev, node);
-    } while (names_again(ext2_em_of(mnt), rc, &tries));
+    } while (ext2_space_again(ext2_em_of(mnt), rc, &tries));
     names_end(ext2_em_of(mnt));
     return rc;
 }

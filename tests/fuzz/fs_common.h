@@ -213,9 +213,14 @@ static void fs_exercise(const struct vfs_type *type)
             if (ops->xattr) {
                 struct vfs_xattr arg = {VFS_XATTR_GET, "user.DOSATTRIB", buf, sizeof(buf), 0};
                 (void)ops->xattr(&mnt, node, &arg);
+                arg.name = "system.posix_acl_access";
+                (void)ops->xattr(&mnt, node, &arg);
                 arg.op = VFS_XATTR_LIST;
                 arg.name = 0;
                 (void)ops->xattr(&mnt, node, &arg);
+            }
+            if (ops->check_acl) {
+                (void)ops->check_acl(&mnt, node, 4, 0);
             }
             if (!ent.is_dir && ops->open(&mnt, node, 0, &h) == 0) {
                 (void)ops->read(&mnt, h, buf, sizeof(buf), 0);

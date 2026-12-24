@@ -20,10 +20,15 @@
 .Sh DESCRIPTION
 An extended attribute is a name and a value kept with a file outside its
 data.
-The ext2 file system stores attributes whose names begin with
-.Li user.
-on regular files and directories; all names, values and their format
-overhead must fit one file-system block, and other namespaces fail with
+The ext2, ext3 and ext4 file systems store attributes whose names begin with
+.Li user. ,
+.Li trusted.
+or
+.Li security.
+on regular files and directories, inside an inode of 256 bytes, which has
+room for some 90, and in one file-system block, which must hold the names,
+the values and their format's overhead of all that are not inside.
+Other namespaces fail with
 .Er EOPNOTSUPP ,
 but for the POSIX ACLs below.
 A tmpfs keeps, in memory, attributes whose names begin with
@@ -104,7 +109,7 @@ A successful change updates the change time and reports
 .Dv IN_ATTRIB
 to inotify.
 .Pp
-On a tmpfs, and on an ext2 mount with POSIX ACLs, the names
+On a tmpfs and on ext2, ext3 and ext4 the names
 .Li system.posix_acl_access
 and
 .Li system.posix_acl_default
@@ -201,7 +206,7 @@ A name exceeds 255 bytes or an output buffer is too small.
 .It Bq Er E2BIG
 A set value exceeds 65536 bytes.
 .It Bq Er ENOSPC
-The attributes do not fit a block, or no free block holds a new or shared-block replacement, on ext2; or a tmpfs has no inode space left for the value.
+The attributes do not fit the inode and a block, or no free block is left for a new one or in place of a shared one, on ext2, ext3 and ext4; or a tmpfs has no inode space left for the value.
 .It Bq Er EACCES
 The file's permissions deny the operation, or a default ACL is set on a file
 that is not a directory.
@@ -210,7 +215,7 @@ The file's type, sticky bit or inode flags forbid the change, a caller without p
 .It Bq Er EROFS
 The mount is read-only.
 .It Bq Er EIO
-An attribute block is malformed or a disk request failed.
+The attributes inside an inode, or its attribute block, are malformed, or a disk request failed.
 .It Bq Er ENOMEM
 There is no memory for private buffers.
 .El

@@ -91,8 +91,11 @@ extern int tx_ended, tx_short, tx_none, tx_refused, tx_forgot, data_told;
 
 /* The leaves to change a block that may still be had, or -1 for all, and those
  * asked. One is refused with ENOMEM, as a journal refuses it that has no memory
- * for a frozen copy, and the next ones are not. */
+ * for a frozen copy, and the next ones are not. With `leaves_new` a block that
+ * the handle has leave for already is neither counted nor refused, as the
+ * journal gives it without asking for memory. */
 extern long leaves_left, leaves_asked;
+extern int leaves_new;
 
 /* The calls that note a handle in a node and those that wait for a commit. The
  * ID a node is given is the number of its handle, of all since the start. */
@@ -113,9 +116,10 @@ struct shot {
 };
 
 /* The copies made at the ends of handles, of one in `shots_of`, or of none for
- * 0. */
+ * 0; or, for a volume without a journal, with `shots_written` after each write
+ * of the disk. */
 #define SHOTS 512
-extern int shots_of, shot_count;
+extern int shots_of, shots_written, shot_count;
 extern struct shot shots[SHOTS];
 
 /** Forget the copies. */
@@ -148,6 +152,12 @@ uint8_t *v_file_block(uint8_t *v, uint32_t i);
  * list or a file that is not whole. */
 int v_orphans(uint8_t *v, uint32_t *out, int cap, int *listed);
 
+/** Read the file `path` whole into new memory, its length into `*bytes`. */
+uint8_t *file_read(const char *path, uint64_t *bytes);
+
+/** Write the `bytes` bytes of the volume `v` to `path`, its zeros as holes. */
+void file_write(const char *path, const uint8_t *v, uint64_t bytes);
+
 /** Run e2fsck with `flags` on the volume `v` and have its words in `said`: its
  * exit status. With `back` the volume it leaves is read back into `v`. */
 int fsck(uint8_t *v, const char *flags, char *said, unsigned long size, int back);
@@ -155,8 +165,9 @@ int fsck(uint8_t *v, const char *flags, char *said, unsigned long size, int back
 /** Whether e2fsck finds nothing wrong with the volume `v`. */
 int sound(uint8_t *v, const char *what);
 
-/* The blocks of a group of the next volume made, or 0 for all it can have. */
-extern int group_blocks;
+/* The blocks of a group of the next volume made, or 0 for all it can have, and
+ * the bytes of an inode of it, 256 or 128. */
+extern int group_blocks, inode_bytes;
 
 /** A volume of `mib` MiB of the fixture directory's `tree`, with blocks of
  * `block` bytes, the features `features` beside ext3's and an orphan file of

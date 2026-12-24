@@ -305,6 +305,8 @@ uint8_t *disk;
 uint64_t disk_bytes;
 long reads_left = -1, reads_made;
 uint64_t bad_block;
+int shots_of, shots_written, shot_count;
+struct shot shots[SHOTS];
 
 /** Read from the volume in memory, unless a row has this read fail. */
 static int disk_read(block_device_t *d, uint64_t lba, uint32_t count, void *buf)
@@ -324,7 +326,7 @@ static int disk_read(block_device_t *d, uint64_t lba, uint32_t count, void *buf)
     return 0;
 }
 
-/** Write to the volume in memory. */
+/** Write to the volume in memory, and copy it when a row asks for that. */
 static int disk_write(block_device_t *d, uint64_t lba, uint32_t count, const void *buf)
 {
     (void)d;
@@ -332,6 +334,11 @@ static int disk_write(block_device_t *d, uint64_t lba, uint32_t count, const voi
         return -EIO;
     }
     memcpy(disk + lba * 512, buf, (unsigned long)count * 512);
+    if (shots_written && shot_count < SHOTS) {
+        shots[shot_count].used = count;
+        shots[shot_count].bytes = memory(disk_bytes);
+        memcpy(shots[shot_count++].bytes, disk, disk_bytes);
+    }
     return 0;
 }
 
@@ -368,12 +375,11 @@ uint8_t *disk_copy(void)
 
 struct tx_model tx;
 long leaves_left = -1, leaves_asked;
+int leaves_new;
 int tx_ended, tx_short, tx_none, tx_refused, tx_forgot, data_told;
 int tx_loose, tx_noted, tx_waits;
 static uint32_t tx_serial; /* the handles ended, never set back */
 uint8_t *tx_watch;
-int shots_of, shot_count;
-struct shot shots[SHOTS];
 struct ext2_mount *em;
 
 /** Whether a block of the volume may change in no handle: the superblock's, for
@@ -481,6 +487,7 @@ void ext2_tx_end(struct ext2_tx *t)
 
 int ext2_tx_access(struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t len, int fresh)
 {
+    uint64_t first = ((uint64_t)b->blk * BCACHE_BLOCK_BYTES + at) / em->block_size;
     uint32_t i;
     int rc;
 
@@ -493,12 +500,16 @@ int ext2_tx_access(struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t 
         tx_none += rc != 0;
         return rc;
     }
-    leaves_asked++;
-    if (leaves_left == 0) {
-        leaves_left = -1;
-        return -ENOMEM;
+    for (i = 0; leaves_new && i < tx.used && tx.blocks[i] != first; i++) {
     }
-    leaves_left -= leaves_left > 0;
+    if (!leaves_new || i == tx.used) {
+        leaves_asked++;
+        if (leaves_left == 0) {
+            leaves_left = -1;
+            return -ENOMEM;
+        }
+        leaves_left -= leaves_left > 0;
+    }
     for (; len > 0;) {
         uint32_t take = em->block_size - (at & (em->block_size - 1));
         uint64_t blk = ((uint64_t)b->blk * BCACHE_BLOCK_BYTES + at) / em->block_size;
@@ -759,12 +770,12 @@ int sound(uint8_t *v, const char *what)
     return rc == 0;
 }
 
-int group_blocks;
+int group_blocks, inode_bytes = 256;
 
 uint8_t *volume_make(int block, const char *features, int file, int mib)
 {
     const char *path = fix_path("made.img");
-    char bs[16], size[16], ext[64], per[16], out[2048];
+    char bs[16], size[16], ext[64], per[16], slot[16], out[2048];
     const char *argv[] = {host_tool_path("mke2fs"),
                           "-q",
                           "-F",
@@ -773,7 +784,7 @@ uint8_t *volume_make(int block, const char *features, int file, int mib)
                           "-b",
                           bs,
                           "-I",
-                          "256",
+                          slot,
                           "-N",
                           "512",
                           "-g",
@@ -792,6 +803,7 @@ uint8_t *volume_make(int block, const char *features, int file, int mib)
     uint8_t *v;
 
     snprintf(bs, sizeof(bs), "%d", block);
+    snprintf(slot, sizeof(slot), "%d", inode_bytes);
     snprintf(size, sizeof(size), "%dM", mib);
     snprintf(per, sizeof(per), "%d", group_blocks ? group_blocks : block * 8);
     snprintf(ext, sizeof(ext), "orphan_file_size=%dk", (file ? file : 1) * block / 1024);
