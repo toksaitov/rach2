@@ -14,7 +14,6 @@
 #include "../mm/usercopy.h"
 #include "../proc/percpu.h"
 #include "../proc/process.h"
-#include "../proc/smp.h"
 
 /* Linux's O_CLOEXEC and O_NONBLOCK, the flags CREATE_LEASE takes. */
 #define LEASE_O_CLOEXEC  02000000u
@@ -200,8 +199,7 @@ static int32_t lease_prepare(struct drm_device *dev, struct drm_file *file, cons
 /**
  * Open the card of `file` for the lessee `lo`, by the card's name, with the
  * flags of `cl` and the lessor's: the descriptor or -errno. Under
- * `lease_mutex` alone, since the open takes `master_mutex`. /dev's names
- * are still kept by the big lock.
+ * `lease_mutex` alone, since the open takes `master_mutex`.
  */
 static int32_t lessee_open(struct drm_device *dev, struct drm_file *file,
                            const struct drm_mode_create_lease *cl, struct drm_lease_open *lo)
@@ -226,9 +224,7 @@ static int32_t lessee_open(struct drm_device *dev, struct drm_file *file,
     mutex_lock(&dev->filelist_mutex);
     dev->lease_open = lo;
     mutex_unlock(&dev->filelist_mutex);
-    bkl_enter();
     fd = devfs_open(name, (int)flags);
-    bkl_exit();
     mutex_lock(&dev->filelist_mutex);
     dev->lease_open = NULL;
     mutex_unlock(&dev->filelist_mutex);

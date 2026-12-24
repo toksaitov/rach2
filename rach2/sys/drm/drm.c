@@ -930,7 +930,8 @@ static const struct file_ops drm_fops = {drm_read,
                                          drm_node_mmap,
                                          NULL,
                                          FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED |
-                                             FILE_OPS_MMAP_UNLOCKED | FILE_OPS_ENDS_UNLOCKED};
+                                             FILE_OPS_MMAP_UNLOCKED | FILE_OPS_ENDS_UNLOCKED |
+                                             FILE_OPS_OPENS_UNLOCKED};
 
 /** Whether the held descriptor belongs to this DRM core's node operations. */
 int drm_is_file(const fd_entry_t *entry)

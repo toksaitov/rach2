@@ -1161,7 +1161,7 @@ static const struct v4l2_dev_ops uvc_ops;
 /**
  * The sysfs directory of the VideoControl interface `key` names, the
  * device's index shifted left by 8 and the interface's number, or 0 when
- * /sys does not show it. kvideod's, under the big lock (`v4l2_register`).
+ * /sys does not show it. kvideod's (`v4l2_register`).
  */
 static int uvc_parent(int key)
 {
