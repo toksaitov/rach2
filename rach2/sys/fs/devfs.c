@@ -1362,7 +1362,7 @@ static void dev_mem_put(void *obj)
     (void)obj;
 }
 
-static const struct vm_device_ops dev_mem_vm_ops = {dev_mem_page, dev_mem_put, NULL, 0, NULL};
+static const struct vm_device_ops dev_mem_vm_ops = {dev_mem_page, dev_mem_put, NULL, 0, NULL, 0};
 
 /**
  * mmap of /dev/mem: a shared mapping of the frames from the page offset,
@@ -3082,7 +3082,7 @@ int devfs_lseek_zero(struct fd_entry *e)
     return dev->lseek_zero ? 1 : 0;
 }
 
-const char *devfs_fd_name(struct fd_entry *e)
+const char *devfs_fd_name(const struct fd_entry *e)
 {
     const struct devfs_entry *dev;
 

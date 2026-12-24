@@ -178,6 +178,15 @@ int procfs_fd_hold(int pid, int fd, int use_real, struct fd_entry *out);
 int procfs_readlink_fd(int pid, int fd, char *buf, int cap);
 
 /**
+ * The target of the link of the descriptor `e`, which the caller holds, into
+ * `buf` of `cap` bytes, when `e` is a node of /dev or an anonymous object,
+ * whose names do not change while it is open: its length, NUL-terminated; or
+ * 0 for any other descriptor, a name that does not fit, or no memory. Takes
+ * no lock.
+ */
+int procfs_object_path(const struct fd_entry *e, char *buf, int cap);
+
+/**
  * The target of /proc/<pid>/exe, the path of the program `pid` runs, into
  * `buf` of `cap` bytes with no terminator: the present path of the program's
  * selected entry, relative to the reader's root, followed by " (deleted)"

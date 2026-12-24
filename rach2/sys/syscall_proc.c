@@ -8896,10 +8896,11 @@ static uint32_t vm_prot_of(uint32_t prot)
 }
 
 /** A copy in the heap of the path /proc/PID/fd would give the current
- * process's descriptor `fd`, for /proc/PID/maps to name the file a region
- * maps; NULL when there is no room or no path. Rebuilding the path may
- * sleep in the disk. */
-static char *fd_path_copy(int fd)
+ * process's descriptor `fd`, whose entry is `e`, for /proc/PID/maps to name
+ * the file a region maps; NULL when there is no room or no path. The name of
+ * a node of /dev or an anonymous object needs no lock (`procfs_object_path`);
+ * another path is rebuilt under the big lock, which may sleep in the disk. */
+static char *fd_path_copy(const fd_entry_t *e, int fd)
 {
     char *buf = kmalloc(VFS_PATH_MAX);
     char *copy = NULL;
@@ -8908,7 +8909,12 @@ static char *fd_path_copy(int fd)
     if (!buf) {
         return NULL;
     }
-    n = procfs_readlink_fd((int)current_proc->tgid, fd, buf, VFS_PATH_MAX - 1);
+    n = procfs_object_path(e, buf, VFS_PATH_MAX - 1);
+    if (n == 0) {
+        bkl_enter();
+        n = procfs_readlink_fd((int)current_proc->tgid, fd, buf, VFS_PATH_MAX - 1);
+        bkl_exit();
+    }
     if (n > 0) {
         copy = kmalloc((uint32_t)n + 1u);
         if (copy) {
@@ -9099,16 +9105,18 @@ static int32_t mmap_file(fd_entry_t *e, int shared, struct map_source *src)
  * protection, and those go into `src`. The region is given the marks of the
  * rights mprotect may never give it first (`mmap_never`). The region the call
  * builds is not in the address space, so its start is 0 and its end the length.
- * The operation runs under the big lock. The region is named for /proc/PID/maps
- * by the descriptor's link target now, once: every kind of descriptor with its
- * own mmap, a device, an anonymous inode or a file of /sys, has a target that
- * names the object and is the same from every root, so a reader with another
- * root would build the same path; with no room for the path the region has
- * none. The operation's error, or `filemap_check`'s.
+ * The operation runs under the big lock unless it is marked
+ * FILE_OPS_MMAP_UNLOCKED. The region is named for /proc/PID/maps by the
+ * descriptor's link target now, once: every kind of descriptor with its own
+ * mmap, a device, an anonymous inode or a file of /sys, has a target that names
+ * the object and is the same from every root, so a reader with another root
+ * would build the same path; with no room for the path the region has none. The
+ * operation's error, or `filemap_check`'s.
  */
 static int32_t mmap_object(fd_entry_t *e, int fd, int shared, uintptr_t len, struct map_source *src)
 {
     vma_t vma;
+    int big = !(e->ops->flags & FILE_OPS_MMAP_UNLOCKED);
     int32_t rc = filemap_check(e, shared, src->prot);
 
     if (rc != 0) {
@@ -9119,19 +9127,24 @@ static int32_t mmap_object(fd_entry_t *e, int fd, int shared, uintptr_t len, str
     vma.prot = src->prot | mmap_never(e, shared, 0);
     vma.type = shared ? VM_SHARED : VM_FILE;
     vma.pgoff = src->pgoff;
-    bkl_enter();
-    rc = e->ops->mmap(e, &vma);
-    if (rc == 0) {
-        src->file = vma.file;
-        src->type = vma.type;
-        src->prot = vma.prot;
-        src->pgoff = vma.pgoff;
-        if (src->file && !src->file->path) {
-            src->file->path = fd_path_copy(fd);
-        }
+    if (big) {
+        bkl_enter();
     }
-    bkl_exit();
-    return rc;
+    rc = e->ops->mmap(e, &vma);
+    if (big) {
+        bkl_exit();
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    src->file = vma.file;
+    src->type = vma.type;
+    src->prot = vma.prot;
+    src->pgoff = vma.pgoff;
+    if (src->file && !src->file->path) {
+        src->file->path = fd_path_copy(e, fd);
+    }
+    return 0;
 }
 
 /** Whether a mapping with mmap's `flags` is charged to the committed

@@ -2498,7 +2498,7 @@ int32_t devfs_setattr(const char *name, uint32_t mode, uint32_t uid, uint32_t gi
 }
 
 /** The name of a device descriptor, which no row has: the empty name. */
-const char *devfs_fd_name(struct fd_entry *e)
+const char *devfs_fd_name(const struct fd_entry *e)
 {
     (void)e;
     return "";

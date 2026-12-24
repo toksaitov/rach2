@@ -94,6 +94,16 @@ struct file_ops {
 #define FILE_OPS_POSITIONED 4u
 
 /*
+ * The `mmap` operation is called without the big lock, and takes it itself
+ * for a device that needs it: it finds its object and gives the region a
+ * reference to it under the object's own locks, as Linux's file operations'
+ * mmap runs under the caller's mmap_lock alone. Its descriptors are a node
+ * of /dev or an anonymous object, whose names need no lock
+ * (`procfs_object_path`).
+ */
+#define FILE_OPS_MMAP_UNLOCKED 8u
+
+/*
  * The `close` operation alone is called without the big lock, the others
  * with it, and takes it itself for a step that needs it: an open file of
  * /proc or /sys frees a record and a text of its own, which nothing else

@@ -319,7 +319,7 @@ int devfs_fd_moves_offset(struct fd_entry *e);
 
 /** The name of the device the descriptor `e` is open on, for the link
  * /proc/<pid>/fd shows, or "?" for a descriptor that is not of a device. */
-const char *devfs_fd_name(struct fd_entry *e);
+const char *devfs_fd_name(const struct fd_entry *e);
 
 /** Whether an lseek of the device the descriptor `e` is open on returns 0,
  * as one of /dev/null, /dev/zero and /dev/full does on Linux, and not

@@ -154,8 +154,8 @@ int vm_device_map(vma_t *vma, const struct vm_device_ops *ops, void *obj, uint32
     d->vf.path = NULL;
     d->vf.dead = NULL;
     d->vf.device = vm_device_page;
-    d->vf.unlocked = 0;
-    d->vf.ends_unlocked = 0;
+    d->vf.unlocked = ops->unlocked;
+    d->vf.ends_unlocked = ops->unlocked;
     d->vf.around = NULL;
     d->vf.mkwrite = NULL;
     d->vf.same = NULL;

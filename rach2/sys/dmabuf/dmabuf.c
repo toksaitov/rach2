@@ -490,10 +490,11 @@ static void buf_close(fd_entry_t *e)
 }
 
 /* Without the big lock: the reservation has its own, the name another, the
- * references are atomic and the rest does not change. An exporter's
+ * references are atomic and the rest does not change. An exporter's `mmap`,
  * `cpu_access` and `release` take what they need (drm_prime.c). */
-static const struct file_ops buf_ops = {NULL,      NULL,     buf_poll, buf_ioctl,
-                                        buf_close, buf_mmap, buf_seek, FILE_OPS_UNLOCKED};
+static const struct file_ops buf_ops = {
+    NULL,      NULL,     buf_poll, buf_ioctl,
+    buf_close, buf_mmap, buf_seek, FILE_OPS_UNLOCKED | FILE_OPS_MMAP_UNLOCKED};
 
 /** Identify dma-bufs by their operations, including duplicated descriptors. */
 int is_dma_buf_file(const fd_entry_t *e)

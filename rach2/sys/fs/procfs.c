@@ -4056,6 +4056,33 @@ static void anon_target(struct procfs_text *t, const fd_entry_t *e)
     ap_str(t, e->priv ? ((const struct anon_obj *)e->priv)->name : "[unknown]");
 }
 
+int procfs_object_path(const fd_entry_t *e, char *buf, int cap)
+{
+    struct procfs_text text;
+    int n;
+
+    if (e->type != FD_TYPE_DEVICE && e->type != FD_TYPE_ANON) {
+        return 0;
+    }
+    procfs_text_init(&text);
+    if (e->type == FD_TYPE_ANON) {
+        anon_target(&text, e);
+    } else {
+        ap_str(&text, "/dev/");
+        ap_str(&text, devfs_fd_name(e));
+    }
+    n = text.nomem ? 0 : text.len;
+    if (n >= cap) {
+        n = 0;
+    }
+    if (n > 0) {
+        k_memcpy(buf, text.buf, (size_t)n);
+        buf[n] = '\0';
+    }
+    kfree(text.buf);
+    return n;
+}
+
 static char *mount_root_path(const process_t *p);
 static const char *path_seen(const char *path, const char *prefix);
 
@@ -10419,7 +10446,7 @@ static void pcibar_put(void *obj)
     (void)obj;
 }
 
-static const struct vm_device_ops pcibar_vm_ops = {pcibar_page, pcibar_put, NULL, 0, NULL};
+static const struct vm_device_ops pcibar_vm_ops = {pcibar_page, pcibar_put, NULL, 0, NULL, 0};
 
 /**
  * mmap of a resourceN or resourceN_wc file, as Linux's pci_mmap_resource:
