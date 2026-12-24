@@ -30,20 +30,19 @@
 struct devbpf_prefix;
 
 /** Take the lock of what the programs run on, with interrupts off, and return
- * the flags for `devbpf_unlock`: the maps' contents, the groups' links, the
- * shares of the sockets' filters and the references dropped late. A program
- * runs under it, a packet's perhaps without the big lock. */
+ * the flags for `devbpf_unlock`: the maps' keys and contents and the groups'
+ * links. A program runs under it. */
 uint32_t devbpf_lock(void);
 void devbpf_unlock(uint32_t flags);
 
 /* A map, the object of each of its descriptors and of each program that
- * loads it. The big lock covers the references and the changes to the keys;
- * the contents, which a packet's program reaches without that lock, change
- * under `devbpf_lock`. */
+ * loads it. `refs` is atomic (refcount.h). `count`, the keys and the values
+ * change under `devbpf_lock`, each change in one hold with the look it rests
+ * on, and the rest stays as `devbpf_map_make` left it. */
 struct devbpf_map {
-    struct anon_obj anon; /* "bpf-map"; first, as fd.h's objects have it */
-    uint32_t refs;        /* open descriptions plus programs */
-    uint32_t type;        /* DEVBPF_MAP_HASH, _ARRAY or _LPM */
+    struct anon_obj anon;       /* "bpf-map"; first, as fd.h's objects have it */
+    volatile unsigned int refs; /* open descriptions plus programs */
+    uint32_t type;              /* DEVBPF_MAP_HASH, _ARRAY or _LPM */
     uint32_t key_size;
     uint32_t value_size;
     uint32_t max_entries;
@@ -68,7 +67,8 @@ struct devbpf_map {
 int devbpf_map_make(uint32_t type, uint32_t key_size, uint32_t value_size, uint32_t max_entries,
                     uint32_t flags, struct devbpf_map **out);
 
-/** Drop a reference, freeing the map and its contents with the last. */
+/** Drop a reference, freeing the map and its contents with the last. Process
+ * context, with no spinlock held. */
 void devbpf_map_put(struct devbpf_map *map);
 
 /** The value of `key`, an array's index, a hash's key or the longest

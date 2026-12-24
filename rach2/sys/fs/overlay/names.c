@@ -106,8 +106,23 @@ static int target_whiteout(const struct ovl_fs *fs, const struct ovl_node *dir, 
     return -EEXIST;
 }
 
+/** Change the attribute `arg` of the upper inode `node`, whose lock the caller
+ * does not hold, under that lock. 0, or -errno. */
+static int upper_xattr(const struct ovl_fs *fs, void *node, struct vfs_xattr *arg)
+{
+    struct vfs_ref ref;
+    int rc;
+
+    ref.mnt = fs->work.mnt;
+    ref.node = node;
+    vfs_node_lock(&ref);
+    rc = vfs_xattr(ref.mnt, node, arg);
+    vfs_node_unlock(&ref);
+    return rc;
+}
+
 /** Keep lower directory entries out of a newly made upper directory. */
-static int set_opaque(struct ovl_fs *fs, void *node)
+static int set_opaque(const struct ovl_fs *fs, void *node)
 {
     char value = 'y';
     struct vfs_xattr arg = {VFS_XATTR_SET, NULL, NULL, 1, 0};
@@ -115,7 +130,7 @@ static int set_opaque(struct ovl_fs *fs, void *node)
     arg.name = ovl_opaque_name(fs);
     arg.value = &value;
 
-    return vfs_xattr(fs->work.mnt, node, &arg);
+    return upper_xattr(fs, node, &arg);
 }
 
 /** Make an entry in an upper directory that already exists. */
@@ -155,7 +170,7 @@ static int set_pending(const struct ovl_fs *fs, void *dir, const char *name)
     if (name) {
         k_memcpy(value, name, arg.size);
     }
-    return vfs_xattr(fs->work.mnt, dir, &arg);
+    return upper_xattr(fs, dir, &arg);
 }
 
 /** Convert a pending whiteout to a device entry if the name is absent. */

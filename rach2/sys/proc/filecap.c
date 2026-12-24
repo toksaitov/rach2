@@ -96,9 +96,7 @@ void filecap_read(const struct vfs_ref *ref, const struct userns *ns, struct fil
     arg.name = FILECAP_NAME;
     arg.value = w;
     arg.size = sizeof(w);
-    vfs_node_lock(ref);
     got = vfs_xattr(ref->mnt, ref->node, &arg);
-    vfs_node_unlock(ref);
     if (got < (int)CAP_SIZE_1) {
         return;
     }

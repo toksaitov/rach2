@@ -172,6 +172,8 @@ A failure returns -1 with
 .Va errno
 set; the kernel returns the negative error number.
 .Sh ERRORS
+The flags, the name and the value to set are checked in that order before the
+file is looked for, so an error of theirs comes before one of the file's.
 .Bl -tag -width "[EOPNOTSUPP]"
 .It Bq Er EBADF
 The descriptor is not open, or was opened with

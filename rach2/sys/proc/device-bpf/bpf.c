@@ -18,8 +18,13 @@
 #include "../../fs/file.h"
 #include "../../io/anon.h"
 #include "../../lib/kerrno.h"
+#include "../../lib/kirq.h"
 #include "../../lib/ksha256.h"
 #include "../../lib/kstring.h"
+#include "../../lib/rbtree.h"
+#include "../../lib/rcu.h"
+#include "../../lib/refcount.h"
+#include "../../lib/spinlock.h"
 #include "../../mm/kheap.h"
 #include "../../mm/pressure.h"
 #include "../../mm/usercopy.h"
@@ -30,7 +35,7 @@
 #include "../../syscall.h"
 #include "../cgroup/cgroup.h"
 #include "../process.h"
-#include "../smp.h"
+#include "../work.h"
 
 /* The commands, program types, attach types and flags of Linux's
  * include/uapi/linux/bpf.h that the call takes. */
@@ -86,14 +91,13 @@
 #define NAME_SIZE 16u
 
 /* A loaded program, the object of each of its descriptors, of each group
- * it is attached to and of each socket it filters. The big lock covers it,
- * but for `late` and `late_next`, which change under `devbpf_lock`. */
+ * it is attached to and of each socket it filters. `refs` is atomic
+ * (refcount.h), `next` changes under `progs_lock`, and the rest stays as the
+ * load left it. */
 struct devbpf_prog {
-    struct anon_obj anon;          /* "bpf-prog"; first, as fd.h's objects have it */
-    uint32_t refs;                 /* open descriptions plus attachments and sockets */
-    uint32_t late;                 /* references of sockets freed without the big
-                                      lock, which `late_drop` drops */
-    struct devbpf_prog *late_next; /* on `late_progs` while `late` is not 0 */
+    struct anon_obj anon;       /* "bpf-prog"; first, as fd.h's objects have it */
+    volatile unsigned int refs; /* open descriptions plus attachments and sockets */
+    struct work free_work;      /* frees it when the last goes in an interrupt */
     uint32_t id;
     uint32_t type; /* BPF_PROG_TYPE_ */
     uint32_t uid;  /* the real user that loaded it */
@@ -114,9 +118,11 @@ struct devbpf_link {
 /* A group's programs of one attach type, in the order they were attached,
  * and the flags they were attached with: 0, BPF_F_ALLOW_OVERRIDE or
  * BPF_F_ALLOW_MULTI, one for all of them, as Linux keeps cgrp->bpf.flags.
- * `revision` counts the changes, as BPF_PROG_QUERY reports it. A packet's
- * way walks the links without the big lock, so they change under
- * `devbpf_lock`. */
+ * `revision` counts the changes, as BPF_PROG_QUERY reports it. The list
+ * changes under `cgroup_mutex`, as Linux's cgrp->bpf.progs, so its holder may
+ * read it, and the links and the flags under `devbpf_lock` too, under which a
+ * device's open and a packet walk them. The last reference to the group ends
+ * the list with neither a caller nor a member left. */
 struct devbpf_list {
     uint32_t flags;
     uint32_t count;
@@ -129,12 +135,13 @@ struct devbpf_group {
     struct devbpf_list lists[LISTS];
 };
 
-/* The loaded programs, and the last id given to one. */
+/* The loaded programs, and the last id given to one, under `progs_lock`, as
+ * Linux's prog_idr under prog_idr_lock. Nothing is taken inside it. A program
+ * whose last reference went is on the list until `prog_put` takes it off, so a
+ * lookup takes its reference by `ref_get_live`. */
+static struct spinlock progs_lock = SPINLOCK_INIT_NAMED("devbpf_progs");
 static struct devbpf_prog *progs;
 static uint32_t last_id;
-
-/* The programs with references to drop late (`sock_put`). */
-static struct devbpf_prog *late_progs;
 
 /* The packet programs attached to any group. The packet policy is set only
  * while there are some, so that a machine without them runs none. */
@@ -264,38 +271,35 @@ static void prog_free(struct devbpf_prog *prog)
     kfree(prog);
 }
 
-/** Drop a reference to `prog`, freeing it and its id with the last. */
+/** The work of a program whose last reference went in an interrupt. */
+static void prog_free_late(struct work *work)
+{
+    prog_free(rb_entry(work, struct devbpf_prog, free_work));
+}
+
+/** Drop a reference to `prog`. The last gives back its id and frees it, in an
+ * interrupt or with interrupts off by a work, since its maps may be large, as
+ * Linux's bpf_prog_put does. Any context. */
 static void prog_put(struct devbpf_prog *prog)
 {
     struct devbpf_prog **link;
+    uint32_t irq;
 
-    if (--prog->refs != 0) {
+    if (!ref_put(&prog->refs)) {
         return;
     }
+    irq = spin_lock_irqsave(&progs_lock);
     for (link = &progs; *link; link = &(*link)->next) {
         if (*link == prog) {
             *link = prog->next;
             break;
         }
     }
-    prog_free(prog);
-}
-
-/** Drop the references that sockets freed without the big lock left, in
- * process context under it, where the list of programs may change. */
-static void late_drop(void)
-{
-    while (late_progs) {
-        uint32_t irq = devbpf_lock();
-        struct devbpf_prog *p = late_progs;
-        uint32_t n = p->late;
-
-        late_progs = p->late_next;
-        p->late = 0;
-        devbpf_unlock(irq);
-        while (n-- != 0) {
-            prog_put(p);
-        }
+    spin_unlock_irqrestore(&progs_lock, irq);
+    if (in_interrupt() || !kirq_enabled()) {
+        (void)work_queue(work_shared, &prog->free_work);
+    } else {
+        prog_free(prog);
     }
 }
 
@@ -323,39 +327,18 @@ static uint32_t sock_run(const struct sock_fprog_k *f, const struct sock_filter_
  * accepted, which an arrival adds. */
 static void sock_hold(struct sock_fprog_k *f)
 {
-    uint32_t irq = devbpf_lock();
-
-    f->shares++;
-    devbpf_unlock(irq);
+    ref_get(&f->shares);
 }
 
 /** End a socket's share of the filter `f`. The last frees it and drops its
- * reference to the program: at once in process context under the big lock, and
- * from an interrupt or an arrival, which may free a connection's socket, at the
- * next bpf(2) call or attachment, since the list of programs changes only in
- * process context under that lock. */
+ * reference to the program, in any context, since an arrival or a timer may
+ * free a connection's socket. */
 static void sock_put(struct sock_fprog_k *f)
 {
-    struct devbpf_prog *p = (struct devbpf_prog *)f->ebpf;
-    uint32_t irq = devbpf_lock();
-    int last = --f->shares == 0;
-
-    devbpf_unlock(irq);
-    if (!last) {
-        return;
+    if (ref_put(&f->shares)) {
+        prog_put((struct devbpf_prog *)f->ebpf);
+        kfree(f);
     }
-    kfree(f);
-    if (!in_interrupt() && bkl_held()) {
-        late_drop();
-        prog_put(p);
-        return;
-    }
-    irq = devbpf_lock();
-    if (p->late++ == 0) {
-        p->late_next = late_progs;
-        late_progs = p;
-    }
-    devbpf_unlock(irq);
 }
 
 static const struct sock_filter_ops sock_ops = {sock_run, sock_hold, sock_put};
@@ -378,8 +361,10 @@ static void map_close(fd_entry_t *e)
     }
 }
 
-static const struct file_ops prog_ops = {NULL, NULL, NULL, NULL, prog_close, NULL, NULL, 0};
-static const struct file_ops map_ops = {NULL, NULL, NULL, NULL, map_close, NULL, NULL, 0};
+static const struct file_ops prog_ops = {NULL,       NULL, NULL, NULL,
+                                         prog_close, NULL, NULL, FILE_OPS_UNLOCKED};
+static const struct file_ops map_ops = {NULL,      NULL, NULL, NULL,
+                                        map_close, NULL, NULL, FILE_OPS_UNLOCKED};
 
 /** Open a new descriptor of `object`, a program or a map whose operations
  * are `ops`, for the caller, read-write and close-on-exec as Linux's
@@ -402,23 +387,22 @@ static long object_install(const struct file_ops *ops, void *object)
     return fd;
 }
 
-/** Open a new descriptor of `prog` for the caller, taking a reference.
- * Returns the descriptor or a negative errno, having dropped the reference,
- * which frees a program no one else holds. */
+/** Open a new descriptor of `prog` for the caller, which gives it a reference.
+ * Returns the descriptor, which another thread may close at once, or a negative
+ * errno with the reference dropped. */
 static long prog_install(struct devbpf_prog *prog)
 {
-    long fd;
+    long fd = object_install(&prog_ops, prog);
 
-    prog->refs++;
-    fd = object_install(&prog_ops, prog);
     if (fd < 0) {
         prog_put(prog);
     }
     return fd;
 }
 
-/** The map the caller's descriptor `fd` is open on, in `*out`. Returns 0,
- * -EBADF for no such descriptor or -EINVAL for one of something else. */
+/** The map the caller's descriptor `fd` is open on, in `*out`, which the
+ * descriptor holds to the end of the call (`fd_get`). Returns 0, -EBADF for no
+ * such descriptor or -EINVAL for one of something else. */
 static int map_of_fd(int fd, struct devbpf_map **out)
 {
     fd_entry_t *e = fd_get(current_proc->fds, fd);
@@ -433,9 +417,10 @@ static int map_of_fd(int fd, struct devbpf_map **out)
     return 0;
 }
 
-/** The program the caller's descriptor `fd` is open on, in `*out`. Returns
- * 0, -EBADF for no such descriptor or -EINVAL for one of something else, as
- * Linux's bpf_prog_get_type answers. */
+/** The program the caller's descriptor `fd` is open on, in `*out`, which the
+ * descriptor holds to the end of the call (`fd_get`). Returns 0, -EBADF for no
+ * such descriptor or -EINVAL for one of something else, as Linux's
+ * bpf_prog_get_type answers. */
 static int prog_of_fd(int fd, struct devbpf_prog **out)
 {
     fd_entry_t *e = fd_get(current_proc->fds, fd);
@@ -450,7 +435,7 @@ static int prog_of_fd(int fd, struct devbpf_prog **out)
     return 0;
 }
 
-/** The loaded program whose id is `id`, or NULL. */
+/** The loaded program whose id is `id`, or NULL. Under `progs_lock`. */
 static struct devbpf_prog *prog_by_id(uint32_t id)
 {
     struct devbpf_prog *p;
@@ -480,8 +465,9 @@ static int group_online(struct cgroup *group, void *state)
     return 0;
 }
 
-/** Take the link `*at` off the list `s`, the list `list` of its group, and
- * drop its reference to its program. */
+/** Take the link `*at` off the list `s`, the list `list` of its group, which
+ * has no flags once it is empty, and drop its reference to its program. Under
+ * `cgroup_mutex`, or at the group's end. */
 static void link_drop(struct devbpf_list *s, int list, struct devbpf_link **at)
 {
     struct devbpf_link *l = *at;
@@ -489,6 +475,9 @@ static void link_drop(struct devbpf_list *s, int list, struct devbpf_link **at)
 
     *at = l->next;
     s->count--;
+    if (!s->links) {
+        s->flags = 0;
+    }
     packet_links_add(list, -1);
     devbpf_unlock(irq);
     prog_put(l->prog);
@@ -543,7 +532,8 @@ struct devbpf_subject {
  * none were found or the ancestor attached them with BPF_F_ALLOW_MULTI.
  * Store the first `cap` ids in `ids` and return the count; with `on`, run
  * every program on it instead, as Linux does though one has refused, and
- * return 1 when one refuses, else 0.
+ * return 1 when one refuses, else 0. Under `cgroup_mutex`, or `devbpf_lock` to
+ * run them.
  */
 static uint32_t effective(struct cgroup *group, int list, uint32_t *ids, uint32_t cap,
                           const struct devbpf_subject *on)
@@ -573,7 +563,8 @@ static uint32_t effective(struct cgroup *group, int list, uint32_t *ids, uint32_
 
 /** The device policy (devfs.h): the caller's group's effective programs,
  * each of which must allow the access, as Linux's
- * __cgroup_bpf_check_dev_permission asks them. */
+ * __cgroup_bpf_check_dev_permission asks them, in a read section, which keeps
+ * the group when another thread moves the caller out of it meanwhile. */
 static int devbpf_policy(int block, uint32_t major, uint32_t minor, unsigned access)
 {
     struct devbpf_subject on;
@@ -583,9 +574,11 @@ static int devbpf_policy(int block, uint32_t major, uint32_t minor, unsigned acc
     on.ctx[1] = major;
     on.ctx[2] = minor;
     on.pkt = NULL;
+    rcu_read_lock();
     irq = devbpf_lock();
     refused = effective(cgroup_member(current_proc), LIST_DEVICE, NULL, 0, &on);
     devbpf_unlock(irq);
+    rcu_read_unlock();
     return refused ? -EPERM : 0;
 }
 
@@ -616,7 +609,8 @@ static void packet_links_add(int list, int by)
 
 /** Whether a program may be attached to `group` as Linux's
  * hierarchy_allows_attach decides: no ancestor holds one program attached
- * without BPF_F_ALLOW_OVERRIDE before one attached with BPF_F_ALLOW_MULTI. */
+ * without BPF_F_ALLOW_OVERRIDE before one attached with BPF_F_ALLOW_MULTI.
+ * Under `cgroup_mutex`. */
 static int hierarchy_allows(struct cgroup *group, int list)
 {
     struct cgroup *p;
@@ -760,7 +754,7 @@ static int map_place(struct devbpf_map **maps, uint32_t *n, struct devbpf_map *m
     if (i == DEVBPF_MAX_MAPS) {
         return -E2BIG;
     }
-    map->refs++;
+    ref_get(&map->refs);
     maps[i] = map;
     ++*n;
     return (int)i;
@@ -855,6 +849,21 @@ static long prog_take(struct devbpf_prog *prog, uint8_t __user *uattr, uint32_t 
     return rc;
 }
 
+/** Give the new program `prog` an id that no other has, and put it on the list,
+ * from which any caller may open it by that id. */
+static void prog_list(struct devbpf_prog *prog)
+{
+    uint32_t irq = spin_lock_irqsave(&progs_lock);
+
+    do {
+        last_id = last_id >= 0x7fffffffu ? 1 : last_id + 1;
+    } while (prog_by_id(last_id));
+    prog->id = last_id;
+    prog->next = progs;
+    progs = prog;
+    spin_unlock_irqrestore(&progs_lock, irq);
+}
+
 /** BPF_PROG_LOAD: check a cgroup's program of devices or packets, or a
  * socket's filter, and open a descriptor of it. */
 static long prog_load(uint8_t __user *uattr, uint32_t size, const uint8_t *a)
@@ -875,14 +884,11 @@ static long prog_load(uint8_t __user *uattr, uint32_t size, const uint8_t *a)
         return rc;
     }
     prog->anon.name = "bpf-prog";
+    prog->refs = 1;
+    work_init(&prog->free_work, prog_free_late);
     prog->uid = current_proc->cred->ruid;
     prog->load_ns = (uint64_t)rtc_monotonic_ns();
-    do {
-        last_id = last_id >= 0x7fffffffu ? 1 : last_id + 1;
-    } while (prog_by_id(last_id));
-    prog->id = last_id;
-    prog->next = progs;
-    progs = prog;
+    prog_list(prog);
     return prog_install(prog);
 }
 
@@ -920,11 +926,9 @@ static long map_create(const uint8_t *a)
 
 /**
  * BPF_MAP_LOOKUP_ELEM, or with `update` BPF_MAP_UPDATE_ELEM: copy the value
- * of the caller's key out of a map or into it. The map keeps a reference
- * through the copies, which may sleep while another thread closes its
- * descriptor. Returns 0, the errors of `map_of_fd` and `devbpf_map_set`,
- * -EINVAL for a flag a lookup has not, -ENOENT for no such key, -ENOMEM or
- * -EFAULT.
+ * of the caller's key out of a map or into it. Returns 0, the errors of
+ * `map_of_fd` and `devbpf_map_set`, -EINVAL for a flag a lookup has not,
+ * -ENOENT for no such key, -ENOMEM or -EFAULT.
  */
 static long map_elem(const uint8_t *a, int update)
 {
@@ -941,7 +945,6 @@ static long map_elem(const uint8_t *a, int update)
     if (rc) {
         return rc;
     }
-    map->refs++;
     value = kmalloc(map->value_size);
     if (!value) {
         rc = -ENOMEM;
@@ -962,15 +965,13 @@ static long map_elem(const uint8_t *a, int update)
         devbpf_unlock(irq);
         rc = !found ? -ENOENT : copy_to_user(uptr(a, 16), value, map->value_size) ? -EFAULT : 0;
     }
-    devbpf_map_put(map);
     kfree(value);
     return rc;
 }
 
 /** BPF_MAP_DELETE_ELEM: take the caller's key and its value out of a map.
- * The map keeps a reference through the copy, as `map_elem` says. Returns
- * 0, the errors of `map_of_fd` and `devbpf_map_delete`, -EINVAL for a field
- * past the key in use, or -EFAULT. */
+ * Returns 0, the errors of `map_of_fd` and `devbpf_map_delete`, -EINVAL for a
+ * field past the key in use, or -EFAULT. */
 static long map_delete(const uint8_t *a)
 {
     uint8_t key[DEVBPF_KEY_MAX];
@@ -983,17 +984,14 @@ static long map_delete(const uint8_t *a)
     if (rc) {
         return rc;
     }
-    map->refs++;
-    rc = copy_from_user(key, uptr(a, 8), map->key_size) ? -EFAULT : devbpf_map_delete(map, key);
-    devbpf_map_put(map);
-    return rc;
+    return copy_from_user(key, uptr(a, 8), map->key_size) ? -EFAULT : devbpf_map_delete(map, key);
 }
 
 /** Find the attachment of the group `s` that `prog` takes the place of, as
  * Linux's find_attach_entry does: the one program without
  * BPF_F_ALLOW_MULTI, `old` with BPF_F_REPLACE, else none, in `*out`.
  * Returns 0, -EINVAL when `prog` is attached already, or -ENOENT when
- * `old` is not. */
+ * `old` is not. Under `cgroup_mutex`. */
 static int attach_slot(struct devbpf_list *s, uint32_t flags, struct devbpf_prog *prog,
                        struct devbpf_prog *old, struct devbpf_link **out)
 {
@@ -1021,9 +1019,9 @@ static int attach_slot(struct devbpf_list *s, uint32_t flags, struct devbpf_prog
 }
 
 /** Attach `prog` after the other programs of `s`, the list `list` of its
- * group, taking a reference. Returns 0, -E2BIG when the list holds
- * MAX_ATTACHED, or -ENOMEM. */
-static int attach_add(struct devbpf_list *s, int list, struct devbpf_prog *prog)
+ * group, whose flags are then `flags`, taking a reference. Returns 0, -E2BIG
+ * when the list holds MAX_ATTACHED, or -ENOMEM. Under `cgroup_mutex`. */
+static int attach_add(struct devbpf_list *s, int list, struct devbpf_prog *prog, uint32_t flags)
 {
     struct devbpf_link *l, **end;
     uint32_t irq;
@@ -1036,12 +1034,13 @@ static int attach_add(struct devbpf_list *s, int list, struct devbpf_prog *prog)
         return -ENOMEM;
     }
     l->prog = prog;
-    prog->refs++;
+    ref_get(&prog->refs);
     for (end = &s->links; *end; end = &(*end)->next) {
     }
     irq = devbpf_lock();
     *end = l;
     s->count++;
+    s->flags = flags;
     packet_links_add(list, 1);
     devbpf_unlock(irq);
     return 0;
@@ -1055,15 +1054,53 @@ static int prog_fits(const struct devbpf_prog *prog, int list)
            (list == LIST_DEVICE ? BPF_PROG_TYPE_CGROUP_DEVICE : BPF_PROG_TYPE_CGROUP_SKB);
 }
 
-/** BPF_PROG_ATTACH: attach a program to a group, as Linux's
- * cgroup_bpf_prog_attach does. */
-static long prog_attach(const uint8_t *a)
+/** `prog_attach` of `prog`, whose attribute `a` has passed its first checks, to
+ * the list `list` of the group its descriptor names. Under `cgroup_mutex`. */
+static int attach_locked(const uint8_t *a, struct devbpf_prog *prog, int list)
 {
-    uint32_t flags = get32(a, 12);
-    struct devbpf_prog *prog, *old = NULL;
+    uint32_t flags = get32(a, 12), irq;
+    struct devbpf_prog *old = NULL;
     struct devbpf_link *l;
     struct devbpf_list *s;
-    struct cgroup *group = NULL;
+    struct cgroup *group;
+    int rc = cgroup2_fd_group((int)get32(a, 0), &group);
+
+    if (rc == 0 && (flags & BPF_F_ALLOW_MULTI) && (flags & BPF_F_REPLACE)) {
+        rc = prog_of_fd((int)get32(a, 16), &old);
+    }
+    if (rc) {
+        return rc;
+    }
+    if (((flags & BPF_F_ALLOW_OVERRIDE) && (flags & BPF_F_ALLOW_MULTI)) ||
+        ((flags & BPF_F_REPLACE) && !(flags & BPF_F_ALLOW_MULTI)) || !prog_fits(prog, list)) {
+        return -EINVAL;
+    }
+    s = group_list(group, list);
+    flags &= BPF_F_ALLOW_OVERRIDE | BPF_F_ALLOW_MULTI;
+    if (!hierarchy_allows(group, list) || (s->links && s->flags != flags)) {
+        return -EPERM;
+    }
+    rc = attach_slot(s, flags, prog, old, &l);
+    if (rc == 0 && !l) {
+        rc = attach_add(s, list, prog, flags);
+    } else if (rc == 0) {
+        ref_get(&prog->refs);
+        irq = devbpf_lock();
+        old = l->prog;
+        l->prog = prog;
+        devbpf_unlock(irq);
+        prog_put(old);
+    }
+    s->revision += rc == 0;
+    return rc;
+}
+
+/** BPF_PROG_ATTACH: attach a program to a group, as Linux's
+ * cgroup_bpf_prog_attach does: the group is found, judged and changed in one
+ * hold of `cgroup_mutex`. */
+static long prog_attach(const uint8_t *a)
+{
+    struct devbpf_prog *prog;
     int rc, list = list_of(get32(a, 8));
 
     if (!tail_zero(a, 32)) {
@@ -1072,55 +1109,50 @@ static long prog_attach(const uint8_t *a)
     if (!net_capable()) {
         return -EPERM;
     }
-    if (list < 0 || (flags & ~(BPF_F_ALLOW_OVERRIDE | BPF_F_ALLOW_MULTI | BPF_F_REPLACE)) ||
+    if (list < 0 || (get32(a, 12) & ~(BPF_F_ALLOW_OVERRIDE | BPF_F_ALLOW_MULTI | BPF_F_REPLACE)) ||
         get32(a, 20) || get64(a, 24)) {
         return -EINVAL;
     }
     rc = prog_of_fd((int)get32(a, 4), &prog);
-    if (rc == 0) {
-        rc = cgroup2_fd_group((int)get32(a, 0), &group);
-    }
-    if (rc == 0 && (flags & BPF_F_ALLOW_MULTI) && (flags & BPF_F_REPLACE)) {
-        rc = prog_of_fd((int)get32(a, 16), &old);
-    }
     if (rc) {
         return rc;
     }
-    if (((flags & BPF_F_ALLOW_OVERRIDE) && (flags & BPF_F_ALLOW_MULTI)) ||
-        ((flags & BPF_F_REPLACE) && !(flags & BPF_F_ALLOW_MULTI))) {
-        return -EINVAL;
-    }
-    if (!prog_fits(prog, list)) {
-        return -EINVAL;
+    cgroup_lock();
+    rc = attach_locked(a, prog, list);
+    cgroup_unlock();
+    return rc;
+}
+
+/** `prog_detach` from the list `list` of the group that the attribute `a`
+ * names. Under `cgroup_mutex`. */
+static int detach_locked(const uint8_t *a, int list)
+{
+    struct devbpf_prog *prog;
+    struct devbpf_link **link;
+    struct devbpf_list *s;
+    struct cgroup *group;
+    int rc = cgroup2_fd_group((int)get32(a, 0), &group);
+
+    if (rc) {
+        return rc;
     }
     s = group_list(group, list);
-    if (!hierarchy_allows(group, list)) {
-        return -EPERM;
+    link = &s->links;
+    if (!*link) {
+        return -ENOENT;
     }
-    flags &= BPF_F_ALLOW_OVERRIDE | BPF_F_ALLOW_MULTI;
-    if (s->links && s->flags != flags) {
-        return -EPERM;
-    }
-    rc = attach_slot(s, flags, prog, old, &l);
-    if (rc) {
-        return rc;
-    }
-    if (l) {
-        uint32_t irq;
-
-        prog->refs++;
-        irq = devbpf_lock();
-        old = l->prog;
-        l->prog = prog;
-        devbpf_unlock(irq);
-        prog_put(old);
-    } else {
-        rc = attach_add(s, list, prog);
-        if (rc) {
-            return rc;
+    if (s->flags & BPF_F_ALLOW_MULTI) {
+        if (prog_of_fd((int)get32(a, 4), &prog)) {
+            return -EINVAL;
+        }
+        while (*link && (*link)->prog != prog) {
+            link = &(*link)->next;
+        }
+        if (!*link) {
+            return -ENOENT;
         }
     }
-    s->flags = flags;
+    link_drop(s, list, link);
     s->revision++;
     return 0;
 }
@@ -1131,10 +1163,6 @@ static long prog_attach(const uint8_t *a)
  * names. */
 static long prog_detach(const uint8_t *a)
 {
-    struct devbpf_prog *prog = NULL;
-    struct devbpf_link **link;
-    struct devbpf_list *s;
-    struct cgroup *group;
     int rc, list = list_of(get32(a, 8));
 
     if (!tail_zero(a, 32)) {
@@ -1146,47 +1174,98 @@ static long prog_detach(const uint8_t *a)
     if (list < 0 || get32(a, 12) || get32(a, 20) || get64(a, 24)) {
         return -EINVAL;
     }
-    rc = cgroup2_fd_group((int)get32(a, 0), &group);
+    cgroup_lock();
+    rc = detach_locked(a, list);
+    cgroup_unlock();
+    return rc;
+}
+
+/* The answer to a BPF_PROG_QUERY, of one moment. */
+struct devbpf_answer {
+    uint32_t flags; /* of the list, 0 for the effective programs */
+    uint32_t count; /* the programs there are */
+    uint32_t given; /* and the ids of the first of them, from the heap */
+    uint32_t *ids;
+    uint64_t revision;
+};
+
+/** Fill `q` for the list `list` of the group that the descriptor `fd` names,
+ * with the ids of at most `want` programs, the effective ones for `all`. A
+ * query of those with a place for flags, `uflags`, is -EINVAL. Returns 0, the
+ * errors of `cgroup2_fd_group` or -ENOMEM. Under `cgroup_mutex`. */
+static int query_locked(int fd, int list, int all, int uflags, uint32_t want,
+                        struct devbpf_answer *q)
+{
+    const struct devbpf_link *l;
+    const struct devbpf_list *s;
+    struct cgroup *group;
+    uint32_t i = 0;
+    int rc = cgroup2_fd_group(fd, &group);
+
     if (rc) {
         return rc;
     }
-    if (prog_of_fd((int)get32(a, 4), &prog)) {
-        prog = NULL;
+    if (all && uflags) {
+        return -EINVAL;
     }
     s = group_list(group, list);
-    link = &s->links;
-    if (!*link) {
-        return -ENOENT;
+    q->count = all ? effective(group, list, NULL, 0, NULL) : s->count;
+    q->flags = all ? 0 : s->flags;
+    q->revision = s->revision;
+    q->given = want < q->count ? want : q->count;
+    if (q->given == 0) {
+        return 0;
     }
-    if (s->flags & BPF_F_ALLOW_MULTI) {
-        if (!prog) {
-            return -EINVAL;
-        }
-        while (*link && (*link)->prog != prog) {
-            link = &(*link)->next;
-        }
-        if (!*link) {
-            return -ENOENT;
-        }
+    q->ids = kmalloc(q->given * sizeof(*q->ids));
+    if (!q->ids) {
+        return -ENOMEM;
     }
-    link_drop(s, list, link);
-    if (!s->links) {
-        s->flags = 0;
+    if (all) {
+        effective(group, list, q->ids, q->given, NULL);
+        return 0;
     }
-    s->revision++;
+    for (l = s->links; l && i < q->given; l = l->next) {
+        q->ids[i++] = l->prog->id;
+    }
     return 0;
+}
+
+/** Copy the answer `q` to the caller's attribute and to its arrays of ids and
+ * of flags, `uids` and `uflags`, which may be null. Returns 0, -ENOSPC when
+ * `want` ids are fewer than the programs, or -EFAULT. */
+static long query_give(uint8_t __user *uattr, uint32_t size, const struct devbpf_answer *q,
+                       uint32_t want, uint32_t __user *uids, uint32_t __user *uflags)
+{
+    uint32_t i;
+
+    if (put_out(uattr, size, 12, &q->flags, 4) || put_out(uattr, size, 24, &q->count, 4) ||
+        put_out(uattr, size, 56, &q->revision, 8)) {
+        return -EFAULT;
+    }
+    if (q->given == 0) {
+        return 0;
+    }
+    if (copy_to_user(uids, q->ids, q->given * sizeof(*q->ids))) {
+        return -EFAULT;
+    }
+    for (i = 0; uflags && i < q->given; i++) {
+        if (copy_to_user(uflags + i, &q->flags, sizeof(q->flags))) {
+            return -EFAULT;
+        }
+    }
+    return want < q->count ? -ENOSPC : 0;
 }
 
 /** BPF_PROG_QUERY: the ids of the programs attached to a group, or with
  * BPF_F_QUERY_EFFECTIVE of those that judge its members, as Linux's
- * __cgroup_bpf_query reports them. */
+ * __cgroup_bpf_query reports them. They are gathered in one hold of
+ * `cgroup_mutex` and copied after it. */
 static long prog_query(uint8_t __user *uattr, uint32_t size, const uint8_t *a)
 {
-    uint32_t qflags = get32(a, 8), want = get32(a, 24), total, out, i, *ids;
+    uint32_t qflags = get32(a, 8), want = get32(a, 24);
     uint32_t __user *uids = uptr(a, 16);
     uint32_t __user *uflags = uptr(a, 32);
-    struct devbpf_list *s;
-    struct cgroup *group;
+    struct devbpf_answer q;
     int list = list_of(get32(a, 4));
     long rc;
 
@@ -1199,50 +1278,16 @@ static long prog_query(uint8_t __user *uattr, uint32_t size, const uint8_t *a)
     if (list < 0 || (qflags & ~BPF_F_QUERY_EFFECTIVE)) {
         return -EINVAL;
     }
-    rc = cgroup2_fd_group((int)get32(a, 0), &group);
-    if (rc) {
-        return rc;
+    k_memset(&q, 0, sizeof(q));
+    want = uids ? want : 0;
+    cgroup_lock();
+    rc = query_locked((int)get32(a, 0), list, (qflags & BPF_F_QUERY_EFFECTIVE) != 0, uflags != NULL,
+                      want, &q);
+    cgroup_unlock();
+    if (rc == 0) {
+        rc = query_give(uattr, size, &q, want, uids, uflags);
     }
-    if ((qflags & BPF_F_QUERY_EFFECTIVE) && uflags) {
-        return -EINVAL;
-    }
-    s = group_list(group, list);
-    total = (qflags & BPF_F_QUERY_EFFECTIVE) ? effective(group, list, NULL, 0, NULL) : s->count;
-    out = (qflags & BPF_F_QUERY_EFFECTIVE) ? 0 : s->flags;
-    if (put_out(uattr, size, 12, &out, 4) || put_out(uattr, size, 24, &total, 4) ||
-        put_out(uattr, size, 56, &s->revision, 8)) {
-        return -EFAULT;
-    }
-    if (want == 0 || !uids || total == 0) {
-        return 0;
-    }
-    rc = 0;
-    if (want < total) {
-        total = want;
-        rc = -ENOSPC;
-    }
-    ids = kmalloc(total * sizeof(*ids));
-    if (!ids) {
-        return -ENOMEM;
-    }
-    if (qflags & BPF_F_QUERY_EFFECTIVE) {
-        effective(group, list, ids, total, NULL);
-    } else {
-        struct devbpf_link *l = s->links;
-
-        for (i = 0; i < total; i++, l = l->next) {
-            ids[i] = l->prog->id;
-        }
-    }
-    if (copy_to_user(uids, ids, total * sizeof(*ids))) {
-        rc = -EFAULT;
-    }
-    for (i = 0; uflags && rc != -EFAULT && i < total; i++) {
-        if (copy_to_user(uflags + i, &s->flags, sizeof(s->flags))) {
-            rc = -EFAULT;
-        }
-    }
-    kfree(ids);
+    kfree(q.ids);
     return rc;
 }
 
@@ -1250,6 +1295,7 @@ static long prog_query(uint8_t __user *uattr, uint32_t size, const uint8_t *a)
 static long prog_get_fd_by_id(const uint8_t *a)
 {
     struct devbpf_prog *prog;
+    uint32_t irq;
 
     if (!tail_zero(a, 16)) {
         return -EINVAL;
@@ -1260,7 +1306,12 @@ static long prog_get_fd_by_id(const uint8_t *a)
     if (get32(a, 8) != 0) {
         return -EINVAL;
     }
+    irq = spin_lock_irqsave(&progs_lock);
     prog = prog_by_id(get32(a, 0));
+    if (prog && !ref_get_live(&prog->refs)) {
+        prog = NULL;
+    }
+    spin_unlock_irqrestore(&progs_lock, irq);
     return prog ? prog_install(prog) : -ENOENT;
 }
 
@@ -1268,7 +1319,7 @@ static long prog_get_fd_by_id(const uint8_t *a)
  * given. */
 static long prog_get_next_id(uint8_t __user *uattr, uint32_t size, const uint8_t *a)
 {
-    uint32_t start = get32(a, 0), next = 0;
+    uint32_t start = get32(a, 0), next = 0, irq;
     struct devbpf_prog *p;
 
     if (!tail_zero(a, 8)) {
@@ -1277,11 +1328,13 @@ static long prog_get_next_id(uint8_t __user *uattr, uint32_t size, const uint8_t
     if (!proc_capable(current_proc, CAP_SYS_ADMIN)) {
         return -EPERM;
     }
+    irq = spin_lock_irqsave(&progs_lock);
     for (p = progs; p; p = p->next) {
         if (p->id > start && (next == 0 || p->id < next)) {
             next = p->id;
         }
     }
+    spin_unlock_irqrestore(&progs_lock, irq);
     if (next == 0) {
         return -ENOENT;
     }
@@ -1376,8 +1429,7 @@ int devbpf_sock_filter(int fd, struct sock_fprog_k **out)
     if (!f) {
         return -ENOMEM;
     }
-    late_drop();
-    prog->refs++;
+    ref_get(&prog->refs);
     f->ops = &sock_ops;
     f->ebpf = prog;
     f->shares = 1;
@@ -1389,7 +1441,8 @@ int devbpf_sock_filter(int fd, struct sock_fprog_k **out)
  * bpf(2): the commands a cgroup's device rules and packet filters need, as
  * Docker's runc and systemd give them, and a socket's filter, as
  * NetworkManager's n-acd gives it; every other command, and every other
- * program type, is EINVAL, as on a kernel built without them.
+ * program type, is EINVAL, as on a kernel built without them. It runs without
+ * the big lock: a descriptor holds its program or map to the end of the call.
  */
 static long sys_bpf(isr_params_t *params)
 {
@@ -1402,7 +1455,6 @@ static long sys_bpf(isr_params_t *params)
     if (rc) {
         return rc;
     }
-    late_drop();
     switch (cmd) {
     case BPF_MAP_CREATE:
         return map_create(a);
@@ -1431,7 +1483,7 @@ static long sys_bpf(isr_params_t *params)
     }
 }
 
-static const struct syscall_def bpf_def = {"bpf", NR_BPF_I386, NR_BPF_X86_64, sys_bpf, NULL, 0};
+static const struct syscall_def bpf_def = {"bpf", NR_BPF_I386, NR_BPF_X86_64, sys_bpf, NULL, 1};
 
 /** Register bpf(2), the groups' program lists and the device policy. */
 void device_bpf_start(void)

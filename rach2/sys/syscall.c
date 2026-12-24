@@ -4248,17 +4248,18 @@ static void syscall_clock_unlock(void)
  * Mark the calls that touch only what has a lock of its own or belongs to
  * the calling thread to run without the big lock, native and i386: getrandom
  * draws under the generator's lock (lib/krandom.c), getcwd copies the path
- * under the working directory's, and prctl takes the big lock itself for the
- * options that change more than the thread (`sys_prctl`). The others make or
- * copy a descriptor. Each fills a record and a description of its own in a
- * slot it reserved under the descriptor table's lock: eventfd, epoll_create
- * and signalfd nothing more, pipe on the list of pipes and inotify_init on
- * that of the instances under the list's lock, which inotify_add_watch, whose
- * walk needs no other (`sys_inotify_add_watch`), and inotify_rm_watch take
- * too, and pidfd_open on its process's under the group's (`ref_named`). dup,
- * dup2 and dup3 take the big lock themselves for a file of the KRFFS root
- * (`dup_big`). A program's threads make hundreds of these calls as
- * they start, and on Linux none of them waits for another processor's call.
+ * under the working directory's, prctl changes a word of the thread or of its
+ * process (`sys_prctl`), and seccomp the filters under the signal state's lock
+ * (`filter_attach`, proc/seccomp.c). The others make or copy a descriptor.
+ * Each fills a record and a description of its own in a slot it reserved under
+ * the descriptor table's lock: eventfd, epoll_create and signalfd nothing more,
+ * pipe on the list of pipes and inotify_init on that of the instances under the
+ * list's lock, which inotify_add_watch, whose walk needs no other
+ * (`sys_inotify_add_watch`), and inotify_rm_watch take too, and pidfd_open on
+ * its process's under the group's (`ref_named`). dup, dup2 and dup3 take the
+ * big lock themselves for a file of the KRFFS root (`dup_big`). A program's
+ * threads make hundreds of these calls as they start, and on Linux none of them
+ * waits for another processor's call.
  */
 static void syscall_own_unlock(void)
 {
@@ -4266,6 +4267,7 @@ static void syscall_own_unlock(void)
         sys_getrandom,
         sys_getcwd,
         sys_prctl,
+        sys_seccomp,
         sys_eventfd,
         sys_eventfd2,
         sys_epoll_create,
@@ -4623,12 +4625,9 @@ static void syscall_futex_unlock(void)
  * a call that was not interrupted, with no other signal work, reaches the
  * program unchanged, as on Linux.
  *
- * A call that runs without the big lock (`syscall_entry_locked`) takes it for
- * the work of its entry and exit that needs it, which a filter another thread
- * installed meanwhile may bring: the filters and the descriptors it held. A
- * traced thread's call is judged by its number as an untraced one is, and its
- * stops take only the signal state's lock and those of the tracer's notice, as
- * Linux's ptrace_stop runs under the thread's siglock
+ * The filters and their actions run without the big lock, and so do a traced
+ * thread's stops, which take only the signal state's lock and those of the
+ * tracer's notice, as Linux's ptrace_stop runs under the thread's siglock
  * (kernel/signal.c:2233-2382). The tracer may change the number at the entry
  * stop, so the handler runs under the lock when the number it leaves needs it
  * (`syscall_nr_locked`), as Linux's syscall_trace_enter returns the number the
@@ -4689,17 +4688,12 @@ static void _syscall_handler(isr_params_t *params)
             skip = p->orig_nr == -1;
         }
         if (!skip && p->seccomp_mode != SECCOMP_MODE_DISABLED) {
-            int run = seccomp_check(params, syscall_num, &ret);
+            int run = seccomp_permit(params, syscall_num, &ret);
 
-            if (run < 0) {
-                relock = syscall_relock();
-                run = seccomp_permit(params, syscall_num, &ret);
-                syscall_relock_end(relock);
-                /* A tracer's SECCOMP_RET_TRACE stop may have changed the
-                 * number, which the call then runs, as Linux's
-                 * syscall_trace_enter returns it. */
-                syscall_num = (uint32_t)p->orig_nr;
-            }
+            /* A tracer's SECCOMP_RET_TRACE stop may have changed the number,
+             * which the call then runs, as Linux's syscall_trace_enter returns
+             * it. */
+            syscall_num = (uint32_t)p->orig_nr;
             if (!run) {
                 skip = 1;
                 SC_RET(params) = (unsigned long)ret;
@@ -4814,6 +4808,29 @@ static void unlock_file_calls(void)
         sys_mknod,      sys_mknodat,    sys_memfd_create, sys_memfd_secret,
         sys_openat2,    sys_chdir,      sys_fchdir,       sys_chroot,
         sys_sendfile,   sys_sendfile32, sys_ustat,
+    };
+    uint32_t i;
+
+    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
+        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
+    }
+}
+
+/**
+ * Mark the calls on extended attributes and file handles, native and i386: each
+ * takes the big lock only to walk while a KRFFS is mounted (`xattr_locked`,
+ * `stat_of_call`), and open_by_handle_at also for an open that open(2) would
+ * make under it (`handle_open`). An attribute is read under its type's own lock
+ * and changed under the file's as well (`xattr_change`).
+ */
+static void unlock_attribute_calls(void)
+{
+    static const syscall_fn_t calls[] = {
+        sys_setxattr,          sys_lsetxattr,         sys_fsetxattr,    sys_getxattr,
+        sys_lgetxattr,         sys_fgetxattr,         sys_listxattr,    sys_llistxattr,
+        sys_flistxattr,        sys_removexattr,       sys_lremovexattr, sys_fremovexattr,
+        sys_name_to_handle_at, sys_open_by_handle_at,
     };
     uint32_t i;
 
@@ -4948,8 +4965,8 @@ void init_syscall(void)
      * on (`kernel_shutdown`). */
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_reboot);
     syscall_unlock(SYSCALL_ABI_IA32, sys_reboot);
-    /* A fork takes the big lock for a new namespace, a group it is told to
-     * join, a mapped device and a directory of a type that needs it. */
+    /* A fork takes the big lock for a new namespace, a mapped device and a
+     * directory of a type that needs it. */
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_fork);
     syscall_unlock(SYSCALL_ABI_IA32, sys_fork);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_vfork);
@@ -4967,6 +4984,7 @@ void init_syscall(void)
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ia32_clone);
 #endif
     unlock_file_calls();
+    unlock_attribute_calls();
     syscall_epoll_unlock();
     syscall_socket_unlock();
     syscall_mm_unlock();

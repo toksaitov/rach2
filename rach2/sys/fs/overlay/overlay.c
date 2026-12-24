@@ -478,24 +478,38 @@ static int ovl_setattr(struct vfs_mount *mnt, void *node, int what, const struct
     return rc;
 }
 
+/** The list of all the extended attributes of the inode `real` into a new
+ * buffer `*names`, which the caller frees: its bytes, 0 with no buffer for
+ * none, or a negative errno. It is read again when it has grown since its
+ * length was asked for, since no lock keeps the two together. */
+static int real_list(const struct vfs_ref *real, char **names)
+{
+    struct vfs_xattr list = {VFS_XATTR_LIST, NULL, NULL, 0, 0};
+    int rc;
+
+    do {
+        kfree(list.value);
+        list.value = NULL;
+        list.size = 0;
+        rc = vfs_xattr(real->mnt, real->node, &list);
+        if (rc <= 0) {
+            break;
+        }
+        list.size = (uint32_t)rc;
+        list.value = kmalloc(list.size);
+        rc = list.value ? vfs_xattr(real->mnt, real->node, &list) : -ENOMEM;
+    } while (rc == -ERANGE);
+    *names = list.value;
+    return rc;
+}
+
 /** List only the extended attributes of the visible inode. */
 static int ovl_list(const struct vfs_ref *real, const struct vfs_xattr *arg)
 {
-    struct vfs_xattr list = {VFS_XATTR_LIST, NULL, NULL, 0, 0};
     char *names, *p, *end;
     uint32_t len, used = 0;
-    int rc;
+    int rc = real_list(real, &names);
 
-    rc = vfs_xattr(real->mnt, real->node, &list);
-    if (rc <= 0) {
-        return rc;
-    }
-    list.size = (uint32_t)rc;
-    names = list.value = kmalloc(list.size);
-    if (!names) {
-        return -ENOMEM;
-    }
-    rc = vfs_xattr(real->mnt, real->node, &list);
     if (rc >= 0) {
         end = names + rc;
         rc = 0;
@@ -518,7 +532,8 @@ static int ovl_list(const struct vfs_ref *real, const struct vfs_xattr *arg)
     return rc < 0 ? rc : (int)used;
 }
 
-/** Read an attribute of the visible inode, or list them. */
+/** Read an attribute of the visible inode, or list them, under the layer's own
+ * lock of them alone. */
 static int get_xattr(const struct ovl_node *n, struct vfs_xattr *arg)
 {
     struct vfs_ref real;

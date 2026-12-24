@@ -5058,8 +5058,8 @@ static int admit_bmap(struct vfs_mount *mnt, void *node, uint32_t index, uint32_
  * failed read returned unreported, as Linux's `ext2_xattr_get` returns it.
  * A malformed block is logged, reported to the mount's policy
  * (`ext2_mark_error`) and -EIO, as Linux's `ext2_xattr_get` reports a bad
- * block (fs/ext2/xattr.c:229). The node is locked; NULL in `*out` means no
- * block. Returns 0 or -errno. */
+ * block (fs/ext2/xattr.c:229). The caller holds the node's `xattr_lock`; NULL
+ * in `*out` means no block. Returns 0 or -errno. */
 static int attr_read(struct ext2_mount *em, struct ext2_node *n, uint8_t **out)
 {
     int rc;
@@ -5278,53 +5278,59 @@ static int attr_index(const char **name)
     return 0;
 }
 
-/** The extended attribute operation, admitted and locked for shutdown.
- * Kernel buffers only. Regular files and directories take user., security.
- * and trusted. attributes. POSIX ACLs, system.posix_acl_access and
- * system.posix_acl_default, of every type but a symbolic link where the
- * mount keeps them (`ext2_acl_xattr`). Other names return -EOPNOTSUPP. A
- * fenced node (`n->fenced`) is -EIO under its lock, before its attribute
- * block is read or written in place (`attr_inplace`) ahead of the store
- * that would refuse it. */
+/** The GET or LIST `arg` of the attributes of node `n`, of the name index
+ * `index` and the name `name` without its prefix. */
+static int attr_answer(struct vfs_mount *mnt, struct ext2_node *n, int index, const char *name,
+                       struct vfs_xattr *arg)
+{
+    struct ext2_mount *em = ext2_em_of(mnt);
+    int flags = mnt->sb_posixacl ? EXT2_XATTR_LIST_ACL : 0;
+
+    if (arg->op == VFS_XATTR_GET)
+        return ext2_attr_get(em, n, index, name, arg->value, arg->size);
+    if (current_proc && proc_privileged(current_proc))
+        flags |= EXT2_XATTR_LIST_TRUSTED;
+    return attr_list(em, n, flags, arg->value, arg->size);
+}
+
+/** The extended attribute operation. Kernel buffers only. Regular files and
+ * directories take user., security. and trusted. attributes. POSIX ACLs,
+ * system.posix_acl_access and system.posix_acl_default, of every type but a
+ * symbolic link where the mount keeps them (`ext2_acl_xattr`). Other names
+ * return -EOPNOTSUPP. A change takes the node's lock, which its caller may
+ * hold, and is admitted for shutdown; a read takes the attributes' lock alone
+ * (`xattr_lock`), as Linux's `ext2_xattr_get` and `ext2_xattr_list` take
+ * `xattr_sem`, so that it does not wait for a write or an fsync of the file.
+ * A fenced node (`n->fenced`) is -EIO, before its attribute block is read or
+ * written in place (`attr_inplace`) ahead of the store that would refuse it. */
 static int ext2_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
 {
-    int op = arg->op;
     const char *name = arg->name;
     struct ext2_mount *em = ext2_em_of(mnt);
     struct ext2_node *n = node;
     uint32_t type = n->mode & S_IFMT_;
-    int acl = op != VFS_XATTR_LIST ? posix_acl_index(name) : 0;
+    int change = arg->op >= VFS_XATTR_SET;
+    int acl = arg->op != VFS_XATTR_LIST ? posix_acl_index(name) : 0;
+    struct vfs_xattr edit = *arg;
     int index = 0, rc;
 
-    if (acl) {
-        em_enter_node(em, n);
-        rc = n->fenced ? -EIO : ext2_acl_xattr(mnt, n, acl, arg);
-        em_finish_node(em, n);
-        return rc;
-    }
-    if (op != VFS_XATTR_LIST) {
+    if (!acl && arg->op != VFS_XATTR_LIST) {
         index = name ? attr_index(&name) : 0;
         if (!index)
             return -EOPNOTSUPP;
         if (!*name)
             return -EINVAL;
+        if (type != S_IFREG_ && type != S_IFDIR_)
+            return change ? -EPERM : -ENODATA;
     }
-    if (op != VFS_XATTR_LIST && type != S_IFREG_ && type != S_IFDIR_)
-        return op >= VFS_XATTR_SET ? -EPERM : -ENODATA;
+    if (!change)
+        return acl ? ext2_acl_xattr(mnt, n, acl, arg) : attr_answer(mnt, n, index, name, arg);
+    edit.name = name;
     em_enter_node(em, n);
-    if (op == VFS_XATTR_LIST) {
-        int flags = mnt->sb_posixacl ? EXT2_XATTR_LIST_ACL : 0;
-
-        if (current_proc && proc_privileged(current_proc))
-            flags |= EXT2_XATTR_LIST_TRUSTED;
-        rc = attr_list(em, n, flags, arg->value, arg->size);
-    } else if (op == VFS_XATTR_GET) {
-        rc = ext2_attr_get(em, n, index, name, arg->value, arg->size);
-    } else {
-        struct vfs_xattr edit = *arg;
-        edit.name = name;
+    if (acl)
+        rc = n->fenced ? -EIO : ext2_acl_xattr(mnt, n, acl, arg);
+    else
         rc = ext2_attr_set(mnt, n, index, &edit);
-    }
     em_finish_node(em, n);
     return rc;
 }
