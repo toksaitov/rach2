@@ -663,7 +663,7 @@ static void draw_report(void)
  * through `current_proc`, which may be what the fault is about, and the walk
  * reads frames a damaged stack may point anywhere; each runs with
  * `panic_reading` saying so, and a fault in it panics again at once
- * (`k_panic_reading`), before the exception router takes the big lock. A
+ * (`k_panic_reading`), before the exception router runs its handlers. A
  * panic raised so writes its own reason to the record, skips what faulted,
  * here and in any panic after it, and reports the first panic's reason and
  * exception again, since the first is what stopped the machine; Linux lets
