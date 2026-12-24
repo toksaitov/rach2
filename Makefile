@@ -1490,13 +1490,13 @@ $(OS_SIMPLE_IMAGE): $(DEMO_CREDS) krffs/manifests/os-simple.manifest $(MANIFEST_
 # The os-real image: the BusyBox shell and tools, the Dropbear SSH server and
 # client, TinyCC and pdpmake, sox_ng, the Wi-Fi station and iw, Doom, the
 # manual, the sources under /src, and an /etc and /root tree. The image is
-# 45 MiB on i686 and 46 on x86-64, of which the tree with Doom's WAD takes
-# 43.5 MiB on i686 and 45.4 on x86-64, whose programs are larger, as WSL builds
+# 46 MiB on i686 and 48 on x86-64, of which the tree with Doom's WAD takes
+# 44.9 MiB on i686 and 46.8 on x86-64, whose programs are larger, as WSL builds
 # them; wpa_supplicant and its tools take 3.3 MiB and 4.4 of that, and the
 # small /bin/sh launcher keeps one copy of BusyBox beside sox_ng. Each size is
 # the tree and the free space the build requires, below, rounded up to a MiB
-# with room for the programs and the sources under /src to grow: 1.0 MiB on
-# i686 and 0.1 on x86-64, kept small since each MiB more takes a MiB of the
+# with room for the programs and the sources under /src to grow: 0.6 MiB on
+# i686 and 0.7 on x86-64, kept small since each MiB more takes a MiB of the
 # window below from the frames the drivers need. stageimage names the bytes
 # the tree needs when it outgrows the image.
 # ACPICA's core is staged as an archive of 0.45 MiB to keep the tree small
@@ -1511,14 +1511,14 @@ $(OS_SIMPLE_IMAGE): $(DEMO_CREDS) krffs/manifests/os-simple.manifest $(MANIFEST_
 # and the frames whose address a device is given, which alloc_kernel_frame takes
 # from the window's top for the block requests, the page cache and the drivers'
 # buffers; the kernel stacks and the heap come from above the window first.
-# The kernel ends at 11.1 MiB on i686 and 11.7 MiB on x86-64, and the module
-# follows it to 56.1 MiB and 58.7 MiB; booted by QEMU with 128 MiB of memory,
-# the boot's tables take 1.3 MiB and 0.6 MiB, and 6.6 MiB and 4.7 MiB are left
+# The kernel ends at 11.5 MiB on i686 and 12.1 MiB on x86-64, and the module
+# follows it to 57.5 MiB and 60.1 MiB; booted by QEMU with 128 MiB of memory,
+# the boot's tables take 1.3 MiB and 0.6 MiB, and 5.2 MiB and 3.3 MiB are left
 # for those frames, of which a boot with an AHCI disk that four copies of /src
 # are written to at once takes under 0.2 MiB (window_free_min, proc(5)). On
 # i686 the frame table, 4 bytes for each 4 KiB frame below the top of usable
 # memory, is among the boot's tables, so a machine with 4 GiB takes 3 MiB more
-# of the window and leaves 3.6 MiB; the module is kept well below the window
+# of the window and leaves 2.2 MiB; the module is kept well below the window
 # for that reason. The manual's aliases are a table and not files, since the
 # RAM root and a KRFFS disk walk every node on a lookup and hundreds of alias
 # files would make the self-build suite five times slower.
@@ -1526,9 +1526,9 @@ $(OS_SIMPLE_IMAGE): $(DEMO_CREDS) krffs/manifests/os-simple.manifest $(MANIFEST_
 # account passwords and /etc/shadow, each when absent; the check targets require
 # each vendored binary it stages.
 ifeq ($(ARCH),x86_64)
-OS_REAL_MIB = 47
+OS_REAL_MIB = 48
 else
-OS_REAL_MIB = 45
+OS_REAL_MIB = 46
 endif
 OS_REAL_FREE_KIB = 512
 OS_REAL_WAD_KIB = 4100
