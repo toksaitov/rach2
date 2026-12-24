@@ -305,7 +305,7 @@ uint8_t *disk;
 uint64_t disk_bytes;
 long reads_left = -1, reads_made;
 uint64_t bad_block;
-int shots_of, shots_written, shot_count;
+int shots_of, shots_written, shot_count, shots_waited;
 struct shot shots[SHOTS];
 
 /** Read from the volume in memory, unless a row has this read fail. */
@@ -377,7 +377,7 @@ struct tx_model tx;
 long leaves_left = -1, leaves_asked;
 int leaves_new;
 int tx_ended, tx_short, tx_none, tx_refused, tx_forgot, data_told;
-int tx_loose, tx_noted, tx_waits;
+int tx_loose, tx_noted, tx_waits, tx_holds;
 static uint32_t tx_serial; /* the handles ended, never set back */
 uint8_t *tx_watch;
 struct ext2_mount *em;
@@ -420,7 +420,7 @@ static void tx_end_all(void)
     tx_compare();
     tx_serial++;
     tx.used = tx.forgot = 0;
-    if (em) {
+    if (em && !tx_holds) {
         ext2_held_drop(em, tx_serial);
     }
     tx_ended += changed != 0;
@@ -435,6 +435,7 @@ void shots_clear(void)
     while (shot_count > 0) {
         free(shots[--shot_count].bytes);
     }
+    shots_waited = 0;
 }
 
 int ext2_tx_begin(struct ext2_mount *em, struct ext2_tx *t, uint32_t blocks, uint32_t revokes)
@@ -590,7 +591,11 @@ int ext2_tx_wait(struct ext2_mount *em, uint32_t tid)
     if (em->journal && (tx.depth > 0 || tid > tx_serial)) {
         k_panic("a wait for a commit that cannot come");
     }
-    tx_waits += em->journal != 0;
+    if (em->journal) {
+        tx_waits++;
+        shots_waited = shot_count;
+        ext2_held_drop(em, tx_serial); /* every handle so far is in the commit */
+    }
     return 0;
 }
 

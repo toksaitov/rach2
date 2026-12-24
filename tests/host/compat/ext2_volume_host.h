@@ -101,6 +101,11 @@ extern int leaves_new;
  * ID a node is given is the number of its handle, of all since the start. */
 extern int tx_noted, tx_waits;
 
+/* A block released in a handle may be given out again after that handle, or
+ * with `tx_holds` only after a wait for a commit, as when one transaction has
+ * many handles. */
+extern int tx_holds;
+
 /* A copy of the volume that a row makes with `disk_copy`, or 0: the model then
  * compares it with the volume at both ends of each handle, and counts in
  * `tx_loose` the blocks that changed in none, or in one that had no leave for
@@ -117,9 +122,10 @@ struct shot {
 
 /* The copies made at the ends of handles, of one in `shots_of`, or of none for
  * 0; or, for a volume without a journal, with `shots_written` after each write
- * of the disk. */
+ * of the disk. `shots_waited` of them were made before the last wait for a
+ * commit. */
 #define SHOTS 512
-extern int shots_of, shots_written, shot_count;
+extern int shots_of, shots_written, shot_count, shots_waited;
 extern struct shot shots[SHOTS];
 
 /** Forget the copies. */
