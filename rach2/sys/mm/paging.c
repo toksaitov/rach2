@@ -6799,7 +6799,9 @@ static void zap_free(page_dir_t *dir, uintptr_t lo, uintptr_t hi)
             }
         }
     }
-    frame_unref_run(gone, n);
+    if (n != 0) {
+        frame_unref_run(gone, n);
+    }
 }
 
 /**
