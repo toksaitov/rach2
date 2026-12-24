@@ -168,8 +168,8 @@ uint32_t rmap_referenced(uintptr_t phys, int *exec);
  * go at its flush. Returns RMAP_UNMAPPED, RMAP_BUSY, RMAP_KEEP or
  * RMAP_LOCKED; on any but the first, entries taken before the one that
  * stopped the walk stay taken, which costs their next access a fault. The
- * caller holds the big lock, is a thread, holds no page-table lock, and
- * may not sleep here; nothing here sleeps.
+ * caller is a thread and holds no page-table lock. Nothing here sleeps, and
+ * two calls for one frame at once each take the entries they find.
  */
 int rmap_unmap(uintptr_t phys, int *freed);
 

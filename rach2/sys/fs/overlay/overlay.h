@@ -38,8 +38,13 @@ struct ovl_node {
     volatile unsigned int refs;
     volatile unsigned int first; /* first visible backing node, 0 for the upper */
     unsigned int end;            /* the layers from here on do not merge */
-    void *real[1];               /* a held backing node or NULL for each of `fs->layers`
-                                  * (`ovl_real_set`) */
+    /* Held by the one that copies the file up (`ovl_copy_up`), as Linux's
+     * `ovl_inode` has a lock for it. While it is held with no upper inode set,
+     * the node has the parent and the name it was made with. Taken under the
+     * mount's namespace lock or none, and before `fs->tree`. */
+    struct mutex copying;
+    void *real[1]; /* a held backing node or NULL for each of `fs->layers`
+                    * (`ovl_real_set`) */
 };
 
 struct ovl_fs {
@@ -47,11 +52,11 @@ struct ovl_fs {
     struct vfs_ref layer[OVL_LAYERS]; /* upper, then lowers in lookup order */
     struct vfs_ref work;
     unsigned layers;
-    uint32_t serial;
+    volatile unsigned int serial; /* of the last name made in `work` */
     int userxattr;
     /* Read by whoever asks the layers what a name stands for, written by a
-     * change of it: inside the mount's namespace lock and outside the
-     * layers' locks. */
+     * change of it: inside the mount's namespace lock and a node's `copying`,
+     * and outside the layers' locks. */
     struct rwsem tree;
     /* Keeps `names`, with each node's `next`, `prev`, `parent`, `name` and
      * `hash`. Taken under the name cache's lock; no lock is taken under it. */
@@ -150,14 +155,6 @@ int overlay_put_writes_nothing(const void *node);
 /** Look up one visible child, returning a held node on success. */
 int ovl_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **result);
 
-/** Take what a layer's operations need of their caller, for a type whose
- * reads do not lock for themselves: the big lock and the layer's namespace
- * lock. 1 when taken, for `ovl_layer_leave`. */
-int ovl_layer_enter(struct vfs_mount *layer);
-
-/** Give back what `ovl_layer_enter` took. */
-void ovl_layer_leave(struct vfs_mount *layer, int entered);
-
 /** Look up one backing child, returning its held node and stat if requested. */
 int ovl_child(struct vfs_mount *layer, void *dir, const char *name, void **node,
               struct vfs_stat *st);
@@ -190,8 +187,9 @@ void ovl_dir_reset(const struct ovl_fs *fs, struct ovl_file *f);
 
 /** Whether the merged directory `dir` shows no name but "." and "..": 0,
  * -ENOTEMPTY, or another negative errno. The caller holds the mount's
- * namespace lock, under which every name of an overlay changes. */
-int ovl_dir_empty(const struct ovl_fs *fs, struct ovl_node *dir);
+ * namespace lock, under which every name of an overlay changes, and not
+ * `fs->tree`, which this takes. */
+int ovl_dir_empty(struct ovl_fs *fs, struct ovl_node *dir);
 
 /** Add the listing of a directory to the overlay type. */
 void ovl_listing_ops(struct vfs_ops *ops);
@@ -248,7 +246,10 @@ int ovl_move(struct ovl_fs *fs, void *from, const char *oldname, void *to, const
              uint32_t flags);
 
 /** Copy the node up, if it has no upper inode, and hold that inode for a change
- * as `ovl_upper_hold` does: 0, or a negative errno with no hold. */
+ * as `ovl_upper_hold` does: 0, or a negative errno with no hold, -EINTR when
+ * SIGKILL ended the wait for another's copy of it among them. Of two callers
+ * one copies and the other waits, and a copy of another file waits for neither.
+ * The caller holds the node and no lock but the mount's namespace lock. */
 int ovl_copy_up(struct vfs_mount *mnt, struct ovl_node *node, struct vfs_ref *upper);
 
 #endif

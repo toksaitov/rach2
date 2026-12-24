@@ -65,6 +65,7 @@ static void count_add(size_t *p, long delta)
 void shmem_init(struct shmem *sh)
 {
     spin_lock_init(&sh->lock, "shmem");
+    spin_lock_init(&sh->policy_lock, "shmem_policy");
     vm_spaces_init(&sh->spaces);
 }
 
@@ -1082,7 +1083,7 @@ int shmem_allocate(struct shmem *sh, uint64_t off, uint64_t len)
 static int flush_waited(uintptr_t v)
 {
     swap_slot_t s = swap_slot_of((pte_t)v);
-    uintptr_t phys;
+    uintptr_t phys = 0;
     int rc = s ? swap_cache_get(s, &phys) : 0;
 
     if (rc > 0) {
@@ -1190,6 +1191,7 @@ static void free_all(struct shmem *sh, int give_way)
     kfree(dir);
     while ((n = sh->policies) != NULL) {
         sh->policies = n->next;
+        vm_policy_put(n->pol);
         kfree(n);
     }
     vm_commit_add(-(long)sh->commit);
@@ -1437,22 +1439,22 @@ static int unuse_table(struct shmem *sh, int area, uint32_t *work)
     uintptr_t v;
     int rc;
 
-    do {
+    for (;;) {
         v = unuse_find(sh, area, &i, &cost);
-        if (!v) {
-            unuse_give_way(work, cost);
-            continue;
+        if (v) {
+            if (signal_pending()) {
+                return -EINTR;
+            }
+            rc = swap_in(sh, i, v);
+            if (rc < 0) {
+                return rc;
+            }
         }
-        if (signal_pending()) {
-            return -EINTR;
+        unuse_give_way(work, v ? UNUSE_PAGE : cost);
+        if ((!v && i == 0) || *(volatile uint32_t *)&sh->swapped == 0) {
+            return 0;
         }
-        rc = swap_in(sh, i, v);
-        if (rc < 0) {
-            return rc;
-        }
-        unuse_give_way(work, UNUSE_PAGE);
-    } while ((v || i != 0) && *(volatile uint32_t *)&sh->swapped != 0);
-    return 0;
+    }
 }
 
 int shmem_swap_unuse(int area)

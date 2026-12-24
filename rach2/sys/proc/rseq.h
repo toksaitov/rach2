@@ -24,9 +24,11 @@ struct process;
 long sys_rseq(isr_params_t *params);
 
 /** Note that `p` is being switched away from its processor, for the
- * scheduler: with an area registered, the next return to user mode aborts
- * a critical section it is in and gives it its processor again. Called
- * with the scheduler's lock held; touches only `p`'s record. */
+ * scheduler, or that a membarrier(2) reached it: with an area registered,
+ * the next return to user mode aborts a critical section it is in and gives
+ * it its processor again. The scheduler calls it with its lock held, and
+ * membarrier in a read section of RCU, while `p` may run on another
+ * processor; touches only `p`'s record. */
 void rseq_preempt(struct process *p);
 
 /** Mark a move of `p` to another processor, under the scheduler's lock.

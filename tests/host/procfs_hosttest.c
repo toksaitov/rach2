@@ -1243,6 +1243,13 @@ int proc_umask_of(const struct process *p)
     return p->fs ? (int)p->fs->umask : -1;
 }
 
+/** No model mount is a file system that a program serves. */
+int vfs_served(const struct vfs_mount *mnt)
+{
+    (void)mnt;
+    return 0;
+}
+
 /** No row's directory has lost its name. */
 int vfs_dir_removed(const struct vfs_mount *mnt, const void *dir)
 {
@@ -3731,7 +3738,7 @@ struct vm_policy *vm_policy_get(struct vm_policy *p)
 }
 
 /** No region of the numa_maps row has a policy of its own. */
-const struct vm_policy *mempolicy_at(const vma_t *vma, uintptr_t addr)
+struct vm_policy *mempolicy_at(const vma_t *vma, uintptr_t addr)
 {
     (void)vma;
     (void)addr;

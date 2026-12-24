@@ -333,21 +333,17 @@ static void *keep_take(void)
 
 /**
  * Reclaim the request pool's kept buffers until `want` frames came back.
- * Only kswapd calls this with `may_sleep`; it can release the big lock
- * since the pool's lock protects the list and the heap has its own lock.
+ * Only kswapd calls this with `may_sleep`. The pool's lock is let go for each
+ * buffer's free, since the heap has its own.
  */
 static uint32_t req_keep_shrink(struct mem_shrinker *s, uint32_t want, int may_sleep)
 {
-    uint32_t pages = 0, irq;
-    int depth;
+    uint32_t pages = 0;
 
     (void)s;
     if (!may_sleep) {
         return 0;
     }
-    irq = kirq_save();
-    depth = bkl_drop();
-    kirq_restore(irq);
     while (pages < want) {
         uint32_t flags = pool_lock();
         void *buf = keep_take();
@@ -359,9 +355,6 @@ static uint32_t req_keep_shrink(struct mem_shrinker *s, uint32_t want, int may_s
         kfree_pages(buf, REQ_KEEP_PAGES);
         pages += REQ_KEEP_PAGES;
     }
-    irq = kirq_save();
-    bkl_take(depth);
-    kirq_restore(irq);
     return pages;
 }
 

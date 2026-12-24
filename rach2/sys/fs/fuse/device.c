@@ -35,6 +35,9 @@
  * all. */
 struct fuse_dev {
     struct fuse_conn *fc; /* one reference and one device count */
+    /* After a clone, the connection of the open, ended and still referenced,
+     * since a call or a poll of another thread may be at it; or NULL. */
+    struct fuse_conn *before;
 };
 
 /** The connection the descriptor `e` of /dev/fuse serves. */
@@ -155,6 +158,9 @@ static void device_close(fd_entry_t *e)
     struct fuse_dev *d = e->priv;
 
     device_leave(d->fc);
+    if (d->before) {
+        fuse_conn_put(d->before);
+    }
     kfree(d);
 }
 
@@ -163,27 +169,36 @@ static void device_close(fd_entry_t *e)
  * whose number the caller's word at `arg` holds, as libfuse's clone_fd
  * gives each worker thread a descriptor of its own. The source must be a
  * /dev/fuse descriptor whose connection a mount has started, and `e` one
- * that has served nothing yet, as on Linux. 0, -EFAULT, or -EINVAL.
+ * that has served nothing yet, as on Linux. 0, -EFAULT, or -EINVAL. The
+ * lock of the connection that `e` had decides between two clones at once.
  */
 static int32_t device_clone(fd_entry_t *e, uintptr_t arg)
 {
     struct fuse_dev *d = e->priv;
+    struct fuse_conn *own = d->fc;
     fd_entry_t *src;
     uint32_t oldfd;
+    int32_t rc = -EINVAL;
 
     if (get_user_u32(&oldfd, arg) != 0) {
         return -EFAULT;
     }
     src = oldfd <= 0x7fffffffu ? fd_get(current_proc->fds, (int)oldfd) : NULL;
-    if (!src || !fuse_device_is(src) || fuse_conn_readable(dev_conn(src)) == -EPERM ||
-        fuse_conn_readable(d->fc) != -EPERM || !fuse_conn_unused(d->fc)) {
+    if (!src || !fuse_device_is(src) || fuse_conn_readable(dev_conn(src)) == -EPERM) {
         return -EINVAL;
     }
-    fuse_conn_get(dev_conn(src));
-    fuse_conn_device_add(dev_conn(src));
-    device_leave(d->fc);
-    d->fc = dev_conn(src);
-    return 0;
+    fuse_conn_enter(own);
+    if (fuse_conn_unused(own)) {
+        fuse_conn_get(dev_conn(src));
+        fuse_conn_device_add(dev_conn(src));
+        d->before = own;
+        d->fc = dev_conn(src);
+        (void)fuse_conn_device_drop(own);
+        fuse_conn_abort(own);
+        rc = 0;
+    }
+    fuse_conn_leave(own);
+    return rc;
 }
 
 /** FUSE_DEV_IOC_BACKING_OPEN and FUSE_DEV_IOC_BACKING_CLOSE: the backing
@@ -220,8 +235,13 @@ static int32_t device_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     }
 }
 
-static const struct file_ops device_ops = {device_read,  device_write, device_poll, device_ioctl,
-                                           device_close, NULL,         NULL,        0};
+/* The calls run without the big lock, under the connection's own, so that a
+ * daemon is served beside any other program. */
+static const struct file_ops device_ops = {
+    device_read,  device_write,
+    device_poll,  device_ioctl,
+    device_close, NULL,
+    NULL,         FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED | FILE_OPS_ENDS_UNLOCKED};
 
 /** Allocate a fresh connection for an open file description. */
 static int32_t device_open(struct devfs_node *node, struct fd_entry *e, int flags)

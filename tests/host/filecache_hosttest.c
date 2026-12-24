@@ -192,12 +192,6 @@ int mem_frame_low(uintptr_t phys)
     return 0;
 }
 
-/** No reclaim for a group runs, so no scan stops to let a lock go. */
-int mem_reclaim_due(void)
-{
-    return 0;
-}
-
 /** No hold of the big lock is timed, so no part of one is named. */
 const char *bkl_mem_scope(int kind, const char *site)
 {

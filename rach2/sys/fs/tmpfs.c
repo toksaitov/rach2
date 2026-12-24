@@ -1489,12 +1489,15 @@ static int tmpfs_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint3
 }
 
 /** The `rmdir` of tmpfs: the empty directory `name` taken out of `dir`, and
- * freed when nothing holds it; -ENOENT, -ENOTDIR, or -ENOTEMPTY. */
+ * freed when nothing holds it; -ENOENT, -ENOTDIR, or -ENOTEMPTY. The VFS has
+ * locked the directory that goes, and this takes its lock again by depth; an
+ * overlay that removes a name here has not (`ovl_remove_real`). */
 static int tmpfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
 {
     struct tmpfs_node *d = dir_of(mnt, dir);
     struct tmpfs_dirent *e = find(d, name);
     struct tmpfs_node *n;
+    int full;
 
     if (!e) {
         return -ENOENT;
@@ -1503,11 +1506,18 @@ static int tmpfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
     if (!is_dir(n)) {
         return -ENOTDIR;
     }
-    sleep_lock_assert(&n->lock, "tmpfs: a directory removed outside its lock");
-    if (n->entries) {
+    sleep_lock_subclass(2);
+    sleep_lock_take(&n->lock);
+    sleep_lock_subclass(0);
+    full = n->entries != 0;
+    if (!full) {
+        (void)remove_entry(d, e, 0);
+    }
+    sleep_lock_give(&n->lock);
+    if (full) {
         return -ENOTEMPTY;
     }
-    node_put(remove_entry(d, e, 0));
+    node_put(n);
     return 0;
 }
 

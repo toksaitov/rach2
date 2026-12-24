@@ -51,13 +51,13 @@ struct shmem_quota {
  * shared policy of a shmem inode: it belongs to the pages and not to a
  * mapping, so that every mapping of them in every process reads it, and it
  * stays when the last mapping goes. A file's records are in page order and
- * apart (mempolicy.c); `pol` is a copy, whose `refs` nothing reads. Under
- * the big lock.
+ * apart (mempolicy.c), under the file's `policy_lock`, as Linux's are under
+ * the lock of `struct shared_policy`; each holds a reference to its policy.
  */
 struct shmem_policy {
     struct shmem_policy *next;
     uint32_t start, end;
-    struct vm_policy pol;
+    struct vm_policy *pol;
 };
 
 /*
@@ -102,7 +102,8 @@ struct shmem {
     /* The shared mappings of it through a description open for writing,
      * or SHMEM_SEALED once a seal refuses them (`shmem_map_writable`). */
     uint32_t writable;
-    struct shmem_quota *quota; /* the count its pages are held against, or NULL */
+    struct shmem_quota *quota;   /* the count its pages are held against, or NULL */
+    struct spinlock policy_lock; /* over `policies` alone */
     struct shmem_policy *policies;
     /* The pages it has charged to the committed memory (`vm_commit_pages`),
      * which `shmem_free` gives back: its size, charged when it was made

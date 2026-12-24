@@ -10,9 +10,10 @@ struct process;
 
 /* What an address space registered for (struct mm's `membarrier`), Linux's
  * MEMBARRIER_STATE_ bits. Each command sets its own bit and its _READY bit
- * at once, since the big lock keeps the processors' threads still while it
- * does; the sync-core and rseq registrations set PRIVATE_EXPEDITED and not
- * its _READY bit, as Linux's do. */
+ * in one atomic operation: a barrier reads the word of the address space
+ * itself (`mb_runs`), where Linux reads a copy in each run queue, which it
+ * brings up to date between the two. The sync-core and rseq registrations
+ * set PRIVATE_EXPEDITED and not its _READY bit, as Linux's do. */
 #define MEMBARRIER_STATE_PRIVATE_EXPEDITED_READY           0x01u
 #define MEMBARRIER_STATE_PRIVATE_EXPEDITED                 0x02u
 #define MEMBARRIER_STATE_GLOBAL_EXPEDITED_READY            0x04u
@@ -39,7 +40,7 @@ long sys_membarrier(isr_params_t *params);
 /** Serialize this processor when `p`, just switched to, is of an address
  * space registered for MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, whose
  * barrier reached only the processors its threads ran on. Called by the
- * scheduler with the big lock held. */
+ * scheduler, by the thread itself with interrupts off. */
 void membarrier_switch(const struct process *p);
 
 #endif /* _MEMBARRIER_H_ */

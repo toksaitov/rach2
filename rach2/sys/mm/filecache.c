@@ -1990,7 +1990,7 @@ uint32_t filecache_shrink(uint32_t want)
  * (`fc_drop_step`), so a long pass holds interrupts off for a batch at a
  * time. A page whose frame lies within its group's memory.low
  * (`mem_frame_protected`) is passed over to the young end. The waits for
- * `fc_lock` are named `fc_lock` among reclaim's holds of the big lock. */
+ * `fc_lock` are named `fc_lock` among reclaim's (`bkl_mem_scope`). */
 uint32_t filecache_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *same)
 {
     uint32_t given = 0, seen = 0, steps = 0, held, key, pgoff, bits, flags;
@@ -2000,7 +2000,7 @@ uint32_t filecache_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *sa
     flags = spin_lock_irqsave(&fc_lock);
     (void)bkl_mem_scope(BKL_MEM_RECLAIM, outer);
     held = pages;
-    while (oldest && given < want && seen < scan && !mem_reclaim_due()) {
+    while (oldest && given < want && seen < scan) {
         p = oldest;
         seen++;
         if (mem_frame_protected(fc_phys(p))) {

@@ -20,9 +20,9 @@
 
 /** A row of /proc/swaps. */
 struct swap_row {
-    const char *path;  /* as swapon was given it; valid until swapoff */
-    int partition;     /* 1 for a block device, 0 for a file */
-    uint64_t size_kib; /* the slots swap may use, header and bad pages left out */
+    char path[SWAP_PATH_MAX]; /* as swapon was given it */
+    int partition;            /* 1 for a block device, 0 for a file */
+    uint64_t size_kib;        /* the slots swap may use, header and bad pages left out */
     uint64_t used_kib;
     int prio;
 };
@@ -34,7 +34,7 @@ struct swap_row {
  * negative errno: -EINVAL for a bad header, another kind of file or a file
  * with holes, -EBUSY for an area already on or a claimed partition, -EPERM
  * once every area is in use, -ETXTBSY for a file open for writing.
- * Process context; sleeps.
+ * Process context; sleeps, and needs no big lock.
  */
 int swap_on(const char *path, int flags);
 
@@ -44,13 +44,14 @@ int swap_on(const char *path, int flags);
  * policy refuses the area's pages before any is read, as Linux's does, or
  * memory has no room for them, -EINTR on a signal, or -EIO when a page
  * cannot be read; on an error the area stays on and takes pages again, the
- * pages read back staying in memory. Process context; sleeps.
+ * pages read back staying in memory. Process context; sleeps. Needs no big
+ * lock, which it holds only to find the area.
  */
 int swap_off(const char *path);
 
 /**
  * Fill `row` for the area in slot `i` of 0 to SWAP_AREAS - 1. 1 when the
- * slot holds an area, 0 when it is empty.
+ * slot holds an area, 0 when it is empty. Waits for no swapon or swapoff.
  */
 int swap_area_row(int i, struct swap_row *row);
 

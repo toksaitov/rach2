@@ -9,6 +9,7 @@
  * host-deps: tests/host/compat/walkseq_host.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/kirq_none.c
  * host-deps: tests/host/compat/bkl_none.c tests/host/compat/wq_none.c
+ * host-deps: tests/host/compat/mutex_none.c
  *
  * The test includes printk.c whole, to read and reset its parameters. Its
  * allocator fails the allocation a row names, so that a row reaches each

@@ -49,9 +49,10 @@ long sys_move_pages(isr_params_t *params);
  * default: the region's own, or, for a region that maps a file in memory
  * (a tmpfs file, a memfd, shared anonymous memory or a System V segment),
  * the policy mbind gave the file's page there through any mapping of it,
- * as Linux reads a shmem file's shared policy. The record is the region's
- * or the file's; it holds until the caller sleeps.
+ * as Linux reads a shmem file's shared policy. The caller holds the regions'
+ * lock and lets the policy go with `vm_policy_put`: another process may give
+ * the file's page another at any time.
  */
-const struct vm_policy *mempolicy_at(const vma_t *vma, uintptr_t addr);
+struct vm_policy *mempolicy_at(const vma_t *vma, uintptr_t addr);
 
 #endif /* _MEMPOLICY_H_ */

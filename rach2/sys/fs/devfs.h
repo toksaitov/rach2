@@ -455,8 +455,9 @@ int devfs_numbers(const char *path, uint32_t *major, uint32_t *minor);
  * Call `fn` with the path below /dev and the numbers of each character
  * device present, the table's and then the registry's in the order their
  * slots were made, leaving out aliases, as kueventd lists them
- * (sysfs_dev.h). `name` lasts until the device is unregistered. Under the
- * big lock.
+ * (sysfs_dev.h). `name` lasts until the device is unregistered. A device that
+ * comes or goes meanwhile may be missed or listed, since the lists are walked
+ * with no lock.
  */
 void devfs_each_char(void (*fn)(const char *name, uint32_t major, uint32_t minor, void *arg),
                      void *arg);

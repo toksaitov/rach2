@@ -37,6 +37,12 @@ struct walk_seen;
  * the chain. A lookup that sleeps while a mutator of its name runs keeps its
  * answer out of the cache by the same count (`dcache_lookup`).
  *
+ * The names of a type of VFS_NAMES_ASKED are never here: each is asked of the
+ * type, and a change of one moves the count of its directory, the chain of the
+ * empty name there, since the type may find a name by other spellings than the
+ * one that was changed. Linux's vfat keeps such names under a hash that folds
+ * them (`vfat_hashi`, fs/fat/namei_vfat.c).
+ *
  * The names of /proc, /sys and /dev come from tables, which change without a
  * call of vfs.c. A positive entry of such a type (`lookup_name` in vfs.h)
  * stands for as long as no table has changed since the type was asked
@@ -78,7 +84,7 @@ void dcache_init(uint32_t heap_pages);
  * last looked at and one whose put may write to the disk, and keep
  * DCACHE_LEAST. Returns the names given back, with those looked at in
  * `*scanned`. Their memory goes to the heap, whose own shrinker gives the
- * frames back. The caller holds the big lock and no file lock.
+ * frames back. The caller holds no file lock.
  */
 uint32_t dcache_shrink(uint32_t scan, uint32_t *scanned);
 
@@ -94,8 +100,9 @@ struct dcache_counts {
 /**
  * Look `name` up in `dir` of `mnt`, a mount's base, as the type's `lookup`
  * does and with its results: 0 with the node held in `*node`, -ENOENT, or
- * the type's error. `dir` NULL is the mount's root. A type that does not set
- * `name_cache`, and the names "." and "..", go to the type every time. A name
+ * the type's error. `dir` NULL is the mount's root. The names of a type that
+ * does not set `name_cache` or sets it to VFS_NAMES_ASKED, and "." and "..",
+ * go to the type every time. A name
  * that a removed directory does not have is not kept, since its entry would
  * hold the directory's inode and blocks.
  */
@@ -138,11 +145,12 @@ int dcache_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, void *
 void dcache_change_begin(const struct vfs_mount *mnt, const void *dir, const char *name);
 void dcache_change_end(const struct vfs_mount *mnt, const void *dir, const char *name);
 
-/** Note in `s` the name `name` in the directory `dir`, before the walk reads
- * what it names, when the walk asks of its own path (WALK_ASK_PATH): 1, or 0
- * with a change of it under way or no room in `s`, for the walk to go
- * again. */
-int dcache_seen(struct walk_seen *s, const void *dir, const char *name);
+/** Note in `s` the name `name` in the directory `dir` of `mnt`, a mount's base,
+ * before the walk reads what it names, when the walk asks of its own path
+ * (WALK_ASK_PATH): 1, or 0 with a change of it under way or no room in `s`, for
+ * the walk to go again. */
+int dcache_seen(struct walk_seen *s, const struct vfs_mount *mnt, const void *dir,
+                const char *name);
 
 /** Whether no name noted in `s` has changed since. */
 int dcache_seen_still(const struct walk_seen *s);
