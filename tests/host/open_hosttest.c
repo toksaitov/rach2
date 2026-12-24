@@ -1744,6 +1744,16 @@ int shmem_truncate(struct shmem *sh, uint64_t size)
     return 0;
 }
 
+/** Fail the row: no hole is punched in shared pages. */
+int shmem_punch(struct shmem *sh, uint64_t off, uint64_t len)
+{
+    (void)sh;
+    (void)off;
+    (void)len;
+    check(0, "unexpected hole in shared pages");
+    return 0;
+}
+
 /** Fail the row: no frame is taken for a shared page. */
 uintptr_t alloc_user_frame(void)
 {
