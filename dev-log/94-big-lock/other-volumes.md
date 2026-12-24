@@ -145,6 +145,7 @@ An overlay and a FUSE have the value `VFS_ENDS_MOUNTS` of `ends_unlocked`, which
 * **A removal beside the last close of a directory lost clusters** of FAT and exFAT, a fault of mine that the chat found by reading. `fat_put` and `ex_put` read the node's parent before the node left the list. An `rmdir` in between gave the node a hold on the parent, which nobody gave back, and when the parent was removed later its clusters stayed taken until a check. It is read afterwards now (691a40aad9); forced below.
 * **An entry of the ring's list was followed after a sleep** in which it may have gone, on the base too. The list is walked again from its head. Found by reading.
 * **The lock checker reports the power off with two disks mounted**, as one lock taken twice: `shutdown_mount` in `kernel.c` takes the lock of each mount in turn and keeps it, and the checker knows them by one name. The base does the same, and nothing hangs.
+* **An append of a killed program could cover another's**, a fault of 54df43e437 that the chat found by reading. SIGKILL ends the wait for a FUSE mount's lock, and the caller went on without it. A request is refused then, but a write into the writeback cache or to a passthrough file sends none: it read the size, and its bytes landed there, whatever another program had appended meanwhile. Such a write is `EINTR` now, before the size is read, and so is a piece of a core dump (f0a56303d9). The other calls that take this lock on a FUSE file send a request before they change anything. A loop device's write goes on, since it has a place of its own and would be lost.
 * **One fault that I named was none.** The message of e069d631ff says that a close by another thread beside `fsmount` left a tree mounted for good. The call that allocates a descriptor keeps its number to the call's end, so the close waits. The forced run showed it, and f865f18f6e takes the check back.
 
 ## The races, forced once
@@ -167,6 +168,13 @@ An overlay and a FUSE have the value `VFS_ENDS_MOUNTS` of `ends_unlocked`, which
 | FUSE, a request between the ring and the device | the server's read finds nothing (`EAGAIN`) | right |
 | `fsmount` and a close by another thread | needs none | the tree ends, the disk is free |
 
+[append.c](other-volumes/append.c) forces the append of a killed program, on a kernel with [append-hold.py](other-volumes/append-hold.py). One program holds the mount's lock with a request that waits, a second waits for the lock to append 8192 bytes and is killed there, and a third appends 4096. The same on the three kernels, on f0a56303d9:
+
+| The append | Without the look for the lock | With it |
+|---|---|---|
+| writeback cache, `write` and `writev` | all 4096 bytes of the third are lost | all there, none of the killed one's |
+| passthrough file, `write` and `writev` | all 4096 bytes of the third are lost | all there, none of the killed one's |
+
 A lookup in fusectl still has the big lock, since its type has no marks yet, so `hold.py` gives it back there: the list's own lock is tried alone.
 
 [making.c](other-volumes/making.c) puts the mounts side by side for 4 s on four processors: two programs make, use and unmount overlays, two do so with FUSE, one mounts two FUSE at once from one descriptor, and one reads fusectl and `mountinfo`. Some 1,600 to 2,100 overlays, 3,400 to 3,900 FUSE and 225 to 349 pairs on each kernel gave no wrong answer, of each pair exactly one mount succeeded, and the list was empty at the end.
@@ -182,6 +190,8 @@ With the silent server, which never answers a CREATE, three programs worked on b
 * A reconfiguration of a mount (`config_change`) and a remount, which no card names yet.
 * The thread of virtiofs and its mounts, since nothing here can run them.
 * KRFFS, a backing file on it, and everything about mounts while one is mounted (#6945).
+
+**Left, and other than on Linux:** an append to a passthrough file goes to the size the daemon answers. Linux hands the append to the backing file, which knows its own end (`fuse_passthrough_write_iter`, fs/fuse/passthrough.c:74). With a daemon that answered an old size, the second part of a `writev` landed on the first, 2048 bytes of 4096. With one that answers the size of its file nothing was lost.
 
 **Coarser than Linux, by choice:** the changes of one overlay run one at a time, so a `chmod`, `rename` or `link` of a long lower file holds the others up while it copies. A lookup on FAT waits for a change of names anywhere on the volume, as under Linux's `s_lock`. A wait for a FUSE write-back does not end by SIGKILL, as on Linux.
 
@@ -199,4 +209,4 @@ The host tests `fat32` and `exfat` ran on x86-64, on 6ca92f298f. The other host 
 
 ## Running the programs
 
-[run.sh](other-volumes/run.sh) makes the disks, starts a program as process 1 on each kernel named, side by side, and prints its lines. `W` is a directory with the kernels of [build.sh](memory-files/build.sh) in `k/`. `sh run.sh count KERNEL`, `LOG=1 sh run.sh writes KERNEL`, `ROOT=ext2 sh run.sh steps KERNEL`, and so `making`. For `races`, which needs `ROOT=ext2` too, build with `hold.py` as the third argument of `build.sh`, in a clean checkout. For the ring's race, run FUSE's check `uring` on that kernel with the words `race.wide race.ring`, and with `race.wide` alone for the right case.
+[run.sh](other-volumes/run.sh) makes the disks, starts a program as process 1 on each kernel named, side by side, and prints its lines. `W` is a directory with the kernels of [build.sh](memory-files/build.sh) in `k/`. `sh run.sh count KERNEL`, `LOG=1 sh run.sh writes KERNEL`, `ROOT=ext2 sh run.sh steps KERNEL`, and so `making`. For `races`, which needs `ROOT=ext2` too, build with `hold.py` as the third argument of `build.sh`, in a clean checkout. `append` needs `ROOT=ext2` and `append-hold.py` in its place. For the ring's race, run FUSE's check `uring` on that kernel with the words `race.wide race.ring`, and with `race.wide` alone for the right case.

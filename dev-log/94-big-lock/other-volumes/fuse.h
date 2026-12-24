@@ -31,6 +31,12 @@ struct fctl {
     volatile uint32_t hold;    /* the opcode it does not answer, 0 for none */
     volatile uint32_t holding; /* one such has come */
     volatile uint32_t delay;   /* milliseconds before each answer */
+    volatile uint32_t pause;   /* the opcode it answers once this is 0 again */
+    volatile uint32_t paused;  /* one such waits */
+    volatile uint32_t flags, flags2, depth; /* more words of its INIT */
+    volatile uint32_t valid;   /* seconds a name and attributes stand */
+    volatile uint32_t oflags, backing; /* what its OPEN answers */
+    char back[32];             /* the backing file, whose size "f" then has */
 };
 
 static char fbytes[1 << 17];
@@ -49,6 +55,7 @@ static void fattr_of(struct fattr *a, uint64_t node)
 static void fserve(int fd, struct fctl *c)
 {
     static char in[1 << 17], out[1 << 17];
+    struct stat st;
     ssize_t n;
 
     while ((n = read(fd, in, sizeof(in))) > 0 || (n < 0 && (errno == EINTR || errno == ENOENT || errno == EPERM))) {
@@ -73,6 +80,10 @@ static void fserve(int fd, struct fctl *c)
             t.tv_nsec = c->delay % 1000 * 1000000L;
             nanosleep(&t, NULL);
         }
+        while (c->pause == q->op) {
+            c->paused = 1;
+            usleep(1000);
+        }
         r->error = 0;
         memset(res, 0, 256);
         switch (q->op) {
@@ -84,7 +95,9 @@ static void fserve(int fd, struct fctl *c)
             i->major = 7;
             i->minor = 31;
             i->ra = 65536;
-            i->flags = 1u << 5;
+            i->flags = 1u << 5 | c->flags;
+            i->flags2 = c->flags2;
+            i->un[0] = c->depth;
             i->bg = 16;
             i->cong = 12;
             i->maxwrite = 65536;
@@ -101,6 +114,7 @@ static void fserve(int fd, struct fctl *c)
                 break;
             }
             e->node = 2;
+            e->evalid = e->avalid = c->valid;
             fattr_of(&e->a, 2);
             len = sizeof(*e);
             if (q->op == 35) {
@@ -110,10 +124,18 @@ static void fserve(int fd, struct fctl *c)
         }
         case 3: case 4: { /* GETATTR, SETATTR */
             fattr_of(&((struct fattrout *)res)->a, q->node);
+            if (q->node == 2 && c->back[0] && stat(c->back, &st) == 0) {
+                ((struct fattrout *)res)->a.size = (uint64_t)st.st_size;
+            }
+            ((struct fattrout *)res)->valid = c->valid;
             len = sizeof(struct fattrout);
             break;
         }
-        case 14: case 27: /* OPEN, OPENDIR */
+        case 14: /* OPEN */
+            ((struct fopen_ *)res)->flags = c->oflags;
+            ((struct fopen_ *)res)->pad = c->backing;
+            /* fall through */
+        case 27: /* OPENDIR */
             len = sizeof(struct fopen_);
             break;
         case 15: { /* READ */
