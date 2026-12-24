@@ -1818,7 +1818,7 @@
         {"assertion_id": "inroot", "checks": "IN_ROOT reaches D/a/f by /a/f, ../../a/f, an absolute link and a link that climbs past D, and finds no /proc in D.", "source": "program"},
         {"assertion_id": "cached", "checks": "CACHED opens ., a file just looked up and a directory.", "source": "program"},
         {"assertion_id": "create", "checks": "O_CREAT under BENEATH makes b/new, ../new is EXDEV and makes nothing, and O_CREAT with O_EXCL under IN_ROOT makes /a/b/new2 in D.", "source": "program"},
-        {"assertion_id": "renames", "checks": "A child's open of b/../f under BENEATH, stopped by the walk gate before its .. while D/a/b, where its walk stands, is renamed away and back 8 times, opens f once let go, with no EAGAIN, and the gate counts its walk going round again.", "source": "program"},
+        {"assertion_id": "renames", "checks": "A child's open of b/in/../f under BENEATH, where b/in is a link to b, stopped by the walk gate before its .. while D/a/b, where its walk stands, is renamed away and back 8 times, opens f once let go, with no EAGAIN, and the gate counts its walk going round again.", "source": "program"},
         {"assertion_id": "eagain", "checks": "CACHED with O_TRUNC is EAGAIN, and the walk gate counts no walk for it.", "source": "program"},
         {"assertion_id": "exe", "checks": "CACHED of /proc/PID/exe for a child that runs a copy of the probe in the tmpfs opens that copy, or is EAGAIN, and opens no other file.", "source": "program"},
         {"assertion_id": "cleanup", "checks": "The tree is removed, and the probe's own tmpfs unmounted.", "source": "program"}
