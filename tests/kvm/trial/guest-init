@@ -55,6 +55,10 @@ if [ "$load" = 0 ]; then
     done
 fi
 
+# The kernel's count of the answers, since ping's small socket drops some while
+# the load keeps ping from the processors.
+answers() { $b awk '/^Icmp:/ && n++ { print $11 }' /proc/net/snmp; }
+had=$(answers)
 $b ping -i 0.05 -c $((load * 20)) -s 1400 "${net#*:}" > /tmp/ping &
 pings=$!
 # The host sends one stream to port 5001 and reads another from port 5002.
@@ -73,7 +77,8 @@ echo "guest: goes: $(sum < /tmp/goes)"
 wait $pings
 : > /tmp/stop
 wait
-echo "guest: ping: $($b grep received /tmp/ping)"
+echo "guest: ping: $($b sed -n 's/ packets transmitted.*//p' /tmp/ping) sent, $(($(answers) - had)) answered"
+echo "guest: card: $($b awk '/eth0:/ { print $3, "frames in,", $5, "dropped,", $11, "out,", $13, "dropped" }' /proc/net/dev)"
 echo "guest: rounds: $($b wc -l < /tmp/rounds0) and $($b wc -l < /tmp/rounds1)"
 $b dmesg | $b grep -E 'BUG:|WARNING: CPU|Oops|Kernel panic|general protection|lockup|rcu.*stall|clocksource.*unstable|I/O error|blocked for more|NETDEV WATCHDOG' > /tmp/bad
 $b sed 's/^/guest: log: /' /tmp/bad

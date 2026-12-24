@@ -53,12 +53,19 @@ bad()
     say "fail: $*"
 }
 
-# someone: say why a person has the machine now, or nothing.
+# someone: say why a person has the machine now, or nothing. A session whose
+# person has signed out is `closing` while a program of it still runs.
 someone()
 {
-    local list f
+    local list id state f
     list=$(loginctl list-sessions --no-legend --no-pager) || { echo 'logind does not answer'; return; }
-    ! printf '%s\n' "$list" | awk '$2 >= 1000 && $2 < 60000 { n++ } END { exit !n }' || echo 'somebody is signed in'
+    for id in $(printf '%s\n' "$list" | awk '$2 >= 1000 && $2 < 60000 { print $1 }'); do
+        state=$(loginctl show-session "$id" -p Class -p State 2> /dev/null)
+        case $state in
+            *State=closing*) ;;
+            *Class=user*) echo 'somebody is signed in'; return ;;
+        esac
+    done
     for f in "$out"/key.*; do
         [ ! -s "$f" ] || { echo 'a key was pressed'; return; }
     done
@@ -296,7 +303,7 @@ else
 fi
 line=$(told virt0 ping)
 case $line in
-    "$((load * 20)) packets transmitted, $((load * 20)) packets received"*) ok "ping: $line" ;;
+    "$((load * 20)) sent, $((load * 20)) answered") ok "ping: $line" ;;
     *) bad "ping: ${line:-not told}" ;;
 esac
 sum() { sha256sum < "$1" | cut -c 1-64; }
