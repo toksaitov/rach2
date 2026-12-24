@@ -329,6 +329,21 @@ static void trace_request(struct i915_request *rq, enum drm_frame_event event)
 #define trace_request(rq, event) ((void)0)
 #endif
 
+/** Tell the requests that wait to see `rq` given to the chip that they wait
+ * no more: they forget it, and may then run. Its engine's lock is held. */
+static void exec_waiters_tell(struct i915_request *rq)
+{
+    struct i915_await *w;
+
+    lockdep_assert_held(&rq->engine->lock);
+    while ((w = rq->exec_waiters) != 0) {
+        rq->exec_waiters = w->exec_next;
+        w->exec_next = 0;
+        w->src = 0;
+        await_done(w->rq, 0);
+    }
+}
+
 /**
  * Give the chip the requests of `e` that wait for nothing more, oldest
  * first, up to the first that still waits, as Linux's ring submission
@@ -346,7 +361,6 @@ static void trace_request(struct i915_request *rq, enum drm_frame_event event)
 static void engine_submit(struct drm_i915_private *i915, struct i915_engine *e)
 {
     struct i915_request *first, *last = 0, *rq;
-    struct i915_await *w, *next;
     uint32_t elock = spin_lock_irqsave(&e->lock), flags;
 
     if (i915->gt.submit_held) {
@@ -373,13 +387,7 @@ static void engine_submit(struct drm_i915_private *i915, struct i915_engine *e)
         if (fatal_error(rq->fence.base.error)) {
             i915_request_skip(rq);
         }
-        for (w = rq->exec_waiters; w; w = next) {
-            next = w->exec_next;
-            w->exec_next = 0;
-            w->src = 0;
-            await_done(w->rq, 0);
-        }
-        rq->exec_waiters = 0;
+        exec_waiters_tell(rq);
         if (rq == last) {
             break;
         }
@@ -671,21 +679,36 @@ static struct i915_await *await_new(struct i915_request *rq)
 }
 
 /** Wait for `src`, a request of the same device, to be given to the chip,
- * as Linux's __i915_request_await_execution. 0 or -ENOMEM. */
+ * as Linux's __await_execution. The record joins `src`'s list under the lock
+ * of its engine, which the worker holds from the mark `submitted` to the end
+ * of its walk of the list; one given to the chip meanwhile is not waited for.
+ * Under the GEM lock, which keeps `src` from retiring. 0 or -ENOMEM. */
 static int32_t await_submit(struct i915_request *rq, struct i915_request *src)
 {
+    struct i915_engine *e = src->engine;
     struct i915_await *w;
+    uint32_t flags;
+    int given;
 
-    if (src->engine == rq->engine || src->submitted) {
+    if (e == rq->engine || src->submitted) {
         return 0;
     }
     w = await_new(rq);
     if (!w) {
         return -ENOMEM;
     }
-    w->src = src;
-    w->exec_next = src->exec_waiters;
-    src->exec_waiters = w;
+    flags = spin_lock_irqsave(&e->lock);
+    given = src->submitted;
+    if (!given) {
+        w->engine = e;
+        w->src = src;
+        w->exec_next = src->exec_waiters;
+        src->exec_waiters = w;
+    }
+    spin_unlock_irqrestore(&e->lock, flags);
+    if (given) {
+        await_done(rq, 0);
+    }
     return 0;
 }
 
@@ -754,7 +777,9 @@ int32_t i915_request_await_fence(struct i915_request *rq, struct dma_fence *fenc
  * callbacks removed and the requests it waited to see submitted told to
  * forget it; then free every record. For a request that leaves without
  * running, and for one that retired, whose records are all spent. The
- * caller holds the GEM lock, also held by the timeout walk.
+ * caller holds the GEM lock, also held by the timeout walk. A record that
+ * waited for a submission is freed only after its engine's lock was taken,
+ * since the worker reads it until it lets that go.
  */
 static void awaits_release(struct i915_request *rq)
 {
@@ -769,29 +794,18 @@ static void awaits_release(struct i915_request *rq)
             (void)dma_fence_remove_callback(w->fence, &w->cb);
             kirq_restore(flags);
             dma_fence_put(w->fence);
-        } else if (w->src) {
-            for (link = &w->src->exec_waiters; *link; link = &(*link)->exec_next) {
+        } else if (w->engine) {
+            flags = spin_lock_irqsave(&w->engine->lock);
+            for (link = w->src ? &w->src->exec_waiters : 0; link && *link;
+                 link = &(*link)->exec_next) {
                 if (*link == w) {
                     *link = w->exec_next;
                     break;
                 }
             }
+            spin_unlock_irqrestore(&w->engine->lock, flags);
         }
         kfree(w);
-    }
-}
-
-/** Tell the requests that wait to see `rq` submitted that it never will
- * be: they forget it, and may then run. */
-static void exec_waiters_release(struct i915_request *rq)
-{
-    struct i915_await *w;
-
-    while ((w = rq->exec_waiters) != 0) {
-        rq->exec_waiters = w->exec_next;
-        w->exec_next = 0;
-        w->src = 0;
-        await_done(w->rq, 0);
     }
 }
 
@@ -960,9 +974,14 @@ static void request_put_hold(struct i915_request *rq)
  * engine list's reference. */
 static void request_release(struct i915_request *rq)
 {
+    uint32_t flags;
+
     request_put_hold(rq);
     awaits_release(rq);
-    exec_waiters_release(rq);
+    /* One cancelled was never given to the chip and never will be. */
+    flags = spin_lock_irqsave(&rq->engine->lock);
+    exec_waiters_tell(rq);
+    spin_unlock_irqrestore(&rq->engine->lock, flags);
     intel_context_put(rq->prev_ce);
     rq->prev_ce = 0;
     intel_context_put(rq->ce);

@@ -39,7 +39,8 @@
  * and the heap's blocks of such calls each waited for (84-157); and the
  * retire worker's pass that only tries the GEM lock, with the call
  * retiring its own engine (84-164); and timeout expiry serialized with
- * the submission that can retire its wait records (84-164a).
+ * the submission that can retire its wait records (84-164a); and a submit
+ * fence whose request reaches the chip while the call records its wait.
  *
  * Returns 0 when every row passes, 1 otherwise.
  */
@@ -53,8 +54,11 @@
 #include "drm/i915/i915_gem_context.c"
 #include "drm/i915/i915_getparam.c"
 static void request_wake(wait_queue_t *wq);
+static void *request_alloc(size_t size);
 #define wq_wake_all request_wake
+#define kzalloc     request_alloc
 #include "drm/i915/i915_request.c"
+#undef kzalloc
 #undef wq_wake_all
 #include "drm/i915/i915_hangcheck.c"
 #include "drm/i915/i915_reset.c"
@@ -2008,6 +2012,22 @@ static void request_wake(wait_queue_t *wq)
     }
 }
 
+/* What runs on another processor while the first record of a wait is
+ * allocated, once a row arms it. */
+static void (*await_alloc)(void);
+
+/** A record for i915_request.c, after the interleaving armed for a wait's. */
+static void *request_alloc(size_t size)
+{
+    void (*fn)(void) = await_alloc;
+
+    if (fn && size == sizeof(struct i915_await)) {
+        await_alloc = 0;
+        fn();
+    }
+    return kzalloc(size);
+}
+
 /** Try the submitter's GEM take while the scan still uses the wait record.
  * A blocked submitter runs after the scan in `timeout_retirement`. */
 static void timeout_submit_try(void)
@@ -2069,6 +2089,63 @@ static void timeout_retirement(void)
     (void)fd_free(self.fds, out_fd);
     (void)fd_free(self.fds, in_fd);
     dma_fence_put(f);
+    close_handle(&file_a, b);
+}
+
+/* The fence that holds the blitter's batch in `submit_meanwhile`. */
+static struct dma_fence *meanwhile_fence;
+
+/** The worker, on another processor, gives the chip the blitter's batch. */
+static void meanwhile_submit(void)
+{
+    uintptr_t owner = dev_a->gem.lock.owner;
+
+    dma_fence_signal(meanwhile_fence);
+    dev_a->gem.lock.owner = (uintptr_t)&other_thread;
+    kick();
+    dev_a->gem.lock.owner = owner;
+}
+
+/**
+ * A batch under I915_EXEC_FENCE_SUBMIT, whose fence's request the worker
+ * gives the chip between the call's look at it and the record of the wait,
+ * waits for nothing: the record found no walk of the list to come, and held
+ * the batch, and those behind it on its ring, until that request retired.
+ */
+static void submit_meanwhile(void)
+{
+    uint32_t b = batch_end(), c = batch_end();
+    struct i915_engine *e = &dev_a->gt.engine[I915_RCS0];
+    struct drm_i915_gem_exec_object2 o;
+    struct drm_i915_gem_execbuffer2 a;
+    int32_t in_fd, out_fd;
+
+    idle();
+    meanwhile_fence = test_fence();
+    in_fd = sync_file_create(meanwhile_fence, "meanwhile");
+    entry_init(&o, c);
+    args_init(&a, &o, 1, I915_EXEC_BLT | I915_EXEC_FENCE_IN | I915_EXEC_FENCE_OUT);
+    a.rsvd2 = (uint32_t)in_fd;
+    nstarts = 0;
+    CHECK(execbuf(&a) == 0 && nstarts == 0, "meanwhile: a blitter batch held by a fence");
+    out_fd = (int32_t)(a.rsvd2 >> 32);
+    ring_hold(I915_BCS0);
+    entry_init(&o, b);
+    args_init(&a, &o, 1, I915_EXEC_RENDER | I915_EXEC_FENCE_SUBMIT);
+    a.rsvd2 = (uint32_t)out_fd;
+    await_alloc = meanwhile_submit;
+    CHECK(execbuf(&a) == 0 && !await_alloc && nstarts == 1 && starts[0].engine == I915_RCS0 &&
+              !e->queued,
+          "meanwhile: the render batch runs, the blitter's given to the chip and not done");
+    await_alloc = 0;
+    ring_release(I915_BCS0);
+    kick();
+    idle();
+    CHECK(nstarts == 2 && !e->requests, "meanwhile: both are done");
+    (void)fd_free(self.fds, out_fd);
+    (void)fd_free(self.fds, in_fd);
+    dma_fence_put(meanwhile_fence);
+    close_handle(&file_a, c);
     close_handle(&file_a, b);
 }
 
@@ -2375,6 +2452,7 @@ int main(int argc, char **argv)
     park_per_call();
     retire_in_caller();
     timeout_retirement();
+    submit_meanwhile();
     submit_reclaim();
     submit_reclaim_races();
     last_pass();

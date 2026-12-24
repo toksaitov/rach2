@@ -4410,6 +4410,8 @@ struct i915_file {
  * MI_NOOP, so that only its breadcrumb runs, as Linux's
  * __i915_request_skip. `awaits` and `added` change under the submission's
  * lock in i915_request.c, since a fence may signal in an interrupt.
+ * `submitted` and `exec_waiters` change under the engine's `lock`, which the
+ * worker holds while it gives the chip the engine's requests.
  *
  * `hold`, when set, is what its batch needs until it retires: the objects
  * of its call and the parser's shadow, which `hold->release` lets go once
@@ -4464,8 +4466,10 @@ struct i915_request {
 /*
  * What a request waits for: a fence, with a reference, whose callback `cb`
  * counts it done, or, with `fence` NULL, the request `src` on another
- * engine, done when that one is given to the chip. `next` links the
- * waiting request's records and `exec_next` those `src` holds.
+ * engine, `engine`, done when that one is given to the chip, which clears
+ * `src`. `next` links the waiting request's records and `exec_next` those
+ * `src` holds, both `src` and `exec_next` under the `lock` of `engine`; a
+ * record whose `src` was given to the chip first has neither.
  */
 struct i915_await {
     struct dma_fence_cb cb; /* first, so that the callback finds its record */
@@ -4473,6 +4477,7 @@ struct i915_await {
     struct dma_fence *fence;
     uint64_t deadline; /* the tick a wait for another driver's fence ends, or 0 */
     struct i915_request *src;
+    struct i915_engine *engine;
     struct i915_await *next;
     struct i915_await *exec_next;
 };
