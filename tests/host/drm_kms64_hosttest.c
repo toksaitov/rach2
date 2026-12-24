@@ -8,6 +8,7 @@
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: tests/host/compat/work_host.c
+ * host-deps: tests/host/compat/tick_none.c
  * host-cflags: -DRACH2_HOST_X86_64
  *
  * Returns 0 when every row passes, 1 otherwise.

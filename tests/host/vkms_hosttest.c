@@ -11,6 +11,7 @@
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: tests/host/compat/work_host.c
+ * host-deps: tests/host/compat/tick_none.c
  *
  * The rows: no device without `rach2.vkms`; a device with Linux's objects,
  * a primary and a cursor plane of five formats with rotation, a CRTC with
