@@ -84,15 +84,21 @@ int32_t filemap_check(const fd_entry_t *e, int shared, uint32_t prot)
  * makes a folio's entries read-only before it writes the folio. The mount
  * and inode number identify the file to descriptor operations.
  *
- * The table of `sh` changes only under the file's lock (`vfs_node_lock`):
- * a page joins it at a fault, and a truncation or the last release takes
- * pages out. Each look and each change also holds the table's own spinlock
- * (shmem.h), so a reader without the file's lock sees an entry either empty
- * or holding a page read from the file, as Linux adds a folio to a file's
- * pages under the mapping's own xarray lock with no global one
- * (__filemap_add_folio, mm/filemap.c:842-950). A fault looks a page up under
- * the file's lock, as Linux's filemap_fault finds the folio and locks it
- * (mm/filemap.c:3326-3370).
+ * The table of `sh`, its arrays among it, is read and changed only under the
+ * file's lock (`vfs_node_lock`), beside the table's own spinlock (shmem.h): a
+ * page joins it at a fault, and a truncation or a reclaim takes pages out, as
+ * Linux keeps a file's folios under the mapping's own xarray lock with no
+ * global one (__filemap_add_folio, mm/filemap.c:842-950). A fault looks a page
+ * up under it, as Linux's filemap_fault finds the folio and locks it
+ * (mm/filemap.c:3326-3370). The end of the record, which nothing can find any
+ * more, frees the table with no lock.
+ *
+ * The record's counts, its writer and its place in its bucket are under
+ * `dshare_lock`, a spin lock, which a change holds for one step and never
+ * across a sleep: who maps the file (`users`, `shared`, `writers`), who
+ * writes through the writer now (`passes`), and who only keeps the record
+ * in memory (`refs`). A step that decides something from them, that the
+ * record goes or that its writer does, makes the change in the same hold.
  *
  * A failed write of a record's pages keeps the page's dirty bit for the
  * next pass, and, except for a refusal of memory, the pass records its
@@ -239,14 +245,12 @@ struct filemap {
     uint64_t anon_ino;
 };
 
-/* Every mapping of a file that is not in memory, newest first, which a
- * system call walks to ask whether a file is mapped (`filemap_holds`,
- * `filemap_disk_shared_mapped`). A mapping leaves it through its own
- * link (`pprev`) without a walk, as Linux takes a region off its file's
- * i_mmap tree without a search, since an exit releases each of its mappings
- * in one hold of the big lock. Under the big lock, which a mapping of a
- * file in memory, that nothing asks for here, then needs neither to come nor
- * to go. */
+/* Every mapping of a file that is neither on a disk, whose record counts its
+ * own, nor in memory, whose table does, newest first, which a system call
+ * walks to ask whether a file is mapped (`filemap_holds`). A mapping leaves it
+ * through its own link (`pprev`) without a walk, as Linux takes a region off
+ * its file's i_mmap tree without a search. Under `maps_lock`, a spinlock
+ * under which nothing is taken. */
 static struct filemap *maps;
 static struct spinlock maps_lock = SPINLOCK_INIT_NAMED("filemap.maps");
 
@@ -1270,9 +1274,11 @@ static uintptr_t disk_adopt(struct filemap *m, uint32_t pgoff, uintptr_t phys)
 
 /** `disk_adopt` of each frame `phys[i]` that bit i of `which` names, lent by
  * the file cache with a mapping's reference beside the file's, as page
- * `first + i` of the disk file of `m`, which has none of these pages.
- * Returns the pages the file has now, a bit each, with `phys[i]` 0 for one
- * that got no leaf. */
+ * `first + i` of the disk file of `m`, which has none of these pages, in one
+ * step for all of them, since a fault adopts a window of pages
+ * (`filemap_around_disk`) and a program's start makes thousands of such
+ * faults. Returns the pages the file has now, a bit each, with `phys[i]` 0
+ * for one the table could not reach. */
 static uint32_t disk_adopt_run(struct filemap *m, uint32_t first, uint32_t which, uintptr_t *phys)
 {
     lru_refault_run(dshare_key(m), first, which, phys);
@@ -1444,9 +1450,7 @@ static int disk_page_read(struct filemap *m, uint32_t pgoff, uintptr_t *phys)
 /**
  * Give disk page `pgoff` of the file of `m` for a mapping. The page is looked
  * for and joins the file's resident pages under the file's lock, which
- * excludes a write and a truncation. A caller without the big lock, a fault
- * of a file whose reads run without it (`unlocked`), finds a page and adds
- * one under the file's lock alone (`disk_adopt`).
+ * excludes a write and a truncation.
  *
  * A page not in memory is read into the file page cache, with the window
  * around it (`disk_window`), and waited for with the file's lock let go
@@ -1646,8 +1650,9 @@ static void record_free(struct rcu_head *head)
  * runs from `mm_reap`, which holds no regions' lock and whose callers let it
  * sleep in a write-back. The record goes after a grace period then, since
  * reclaim may still look at its table. A mapping of a file in memory, that
- * memory among them, is released without the big lock (`ends_unlocked`), but
- * for what the last hold of its description needs (`fd_release_backing`).
+ * memory among them, and of a disk file is released without the big lock
+ * (`ends_unlocked`), but for what the last hold of its description needs
+ * (`fd_release_backing`), and any other under it.
  *
  * The last writable shared mapping of a disk file to go (`writers`) writes
  * its dirty pages back first, in the one pass (`dshare_pass`), before it
@@ -1690,7 +1695,7 @@ static void filemap_release(struct vm_file *f)
     }
     locked = m->entry.ofd ? fd_release_lock(&m->entry) : NULL;
     maps_del(m);
-    if (m->sh) {
+    if (m->sh && !ds) {
         shmem_map_count(m->sh, 0);
     }
     if (m->entry.ofd) {
@@ -1699,10 +1704,6 @@ static void filemap_release(struct vm_file *f)
     }
     if (locked) {
         vfs_ns_unlock(locked);
-    }
-    if (ds) {
-        dshare_settle(ds);
-        dshare_put(ds);
     }
     kfree(m->vf.path);
     if (m->sh == &m->own) {
@@ -1772,9 +1773,9 @@ const fd_entry_t *filemap_mapped(const fd_entry_t *e)
     return real && !overlay_map_upper(e->ofd->vmnt, e->ofd->fhandle) ? real : e;
 }
 
-/** The record of a mapping through `e`, on no list, or NULL when the heap has
- * no room. */
-static struct filemap *record_new(const fd_entry_t *e)
+/** A mapped file for `e` as `filemap_new` makes it, not on the list of
+ * mappings. */
+static struct filemap *filemap_make(const fd_entry_t *e)
 {
     struct filemap *m = kzalloc(sizeof(*m));
     fd_entry_t *behind =
@@ -1798,7 +1799,7 @@ static struct filemap *record_new(const fd_entry_t *e)
 
 struct vm_file *filemap_new(const fd_entry_t *e)
 {
-    struct filemap *m = record_new(e);
+    struct filemap *m = filemap_make(e);
 
     if (!m) {
         return NULL;
@@ -1839,7 +1840,7 @@ int filemap_in_memory(const struct vm_file *f)
  * shared when `shared`; NULL when the heap has no room. */
 static struct vm_file *filemap_memory(const fd_entry_t *e, struct shmem *sh, int shared)
 {
-    struct filemap *m = record_new(e);
+    struct filemap *m = filemap_make(e);
 
     if (!m) {
         return NULL;
@@ -1910,6 +1911,8 @@ static struct dshare *dshare_join(struct vfs_mount *base, uint64_t ino, int shar
         }
         spin_lock_init(&made->bits, "dshare.bits");
         vm_spaces_init(&made->spaces);
+        shmem_init(&made->sh);
+        made->sh.disk = 1;
         made->mnt = base;
         made->ino = ino;
         made->refs = 1;             /* its bucket's */
@@ -1964,48 +1967,13 @@ static struct vm_file *filemap_disk_map(const fd_entry_t *e, int shared)
     int writes = shared && (e->flags & FD_FLAG_WRITE);
     struct filemap *m = filemap_make(e);
 
-    if (!ds) {
-        ds = kzalloc(sizeof(*ds));
-        if (!ds) {
-            return NULL;
-        }
-        spin_lock_init(&ds->bits, "dshare.bits");
-        vm_spaces_init(&ds->spaces);
-        shmem_init(&ds->sh);
-        ds->sh.disk = 1;
-        ds->mnt = base;
-        ds->ino = file->ino;
-        ds->users = 1;            /* this call's, until the mapping has its own */
-        ds->clean = tick_count(); /* no store is older than its first mapping */
-        flags = spin_lock_irqsave(&dshare_lock);
-        ds->next = *dshare_bucket(ds->ino);
-        *dshare_bucket(ds->ino) = ds;
-        dshare_count++;
-        spin_unlock_irqrestore(&dshare_lock, flags);
-    } else {
-        ds->users++;
-    }
-    m = writes && dshare_take_writer(ds, e) != 0 ? NULL : (struct filemap *)filemap_new(e);
     if (!m) {
         return NULL;
     }
     m->shared = shared;
     m->file.mnt = file->vmnt;
     m->file.node = file->vnode;
-    m->sh = &ds->sh;
-    shmem_map_count(&ds->sh, 1);
-    if (writes) {
-        ds->writers++;
-        m->vf.wb_spaces = &ds->spaces;
-    }
-    if (writes && !ds->stores) {
-        flags = spin_lock_irqsave(&dshare_lock);
-        ds->stores = 1;
-        dshare_stores_in[dshare_index(ds->ino)]++;
-        spin_unlock_irqrestore(&dshare_lock, flags);
-        /* Its stores reach the pages, which may be the cache's frames. */
-        filecache_forget_ino(vfs_mount_base(m->real->ofd->vmnt), m->real->ofd->ino);
-    }
+    m->vf.ends_unlocked = 1;
     m->vf.fill = NULL;
     m->vf.share = filemap_share_disk;
     m->vf.around = filemap_around_disk;

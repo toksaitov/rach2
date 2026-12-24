@@ -5821,6 +5821,155 @@ static int aged_take(struct vfs_mount *m, uint64_t before)
     return due;
 }
 
+/*
+ * The files given to other volumes. A move between two volumes is a copy, or a
+ * new symbolic link, and a removal, which nothing but their order keeps apart
+ * from two calls that have nothing to do with each other. Within a volume its
+ * file system keeps the order; between two of them the removal waits here, but
+ * only for what programs of its own session gave another volume, so that a
+ * browser's removal does not stand behind somebody else's copy to a slow disk.
+ * Linux keeps no such order.
+ */
+static struct spinlock given_lock = SPINLOCK_INIT;
+static wait_queue_t given_wq; /* those that wait for another's write (`giving`) */
+
+/** The bit of the caller's session in `given_by`. Two sessions may share one,
+ * and each then waits for the other's files too. */
+static uint32_t given_bit(void)
+{
+    return current_proc ? 1u << (current_proc->sid % 32u) : 1u;
+}
+
+void vfs_given(struct vfs_mount *mnt)
+{
+    uint32_t bit = given_bit();
+    uint32_t flags = spin_lock_irqsave(&given_lock);
+
+    mnt->given_by |= bit;
+    mnt->given_new |= bit;
+    spin_unlock_irqrestore(&given_lock, flags);
+}
+
+/** Whether `m`, a record of the table or NULL, is the base mount of another
+ * volume than that of `base`, to which the session of `bit` gave files. */
+static int given_other(const struct vfs_mount *m, const struct vfs_mount *base, uint32_t bit)
+{
+    return m && m != base && !m->bind_of && (*(const volatile uint32_t *)&m->given_by & bit) != 0;
+}
+
+int vfs_removal_waits(struct vfs_mount *mnt, void *dir, void *node, const char *name)
+{
+    struct vfs_mount *base = mount_base(mnt);
+    const struct vfs_ops *ops = mnt->type->ops;
+    uint32_t bit = given_bit(), flags;
+    struct vfs_stat st;
+    void *found = NULL;
+    int i, waits = 0;
+
+    if (!mnt->dev) {
+        return 0; /* what a power cut takes anyway */
+    }
+    flags = spin_lock_irqsave(&mount_table_lock);
+    for (i = 0; !waits && i < mount_slots; i++) {
+        waits = given_other(mounts[i], base, bit);
+    }
+    spin_unlock_irqrestore(&mount_table_lock, flags);
+    if (!waits || (!node && ops->lookup(base, dir, name, &found) != 0)) {
+        return 0;
+    }
+    node = node ? node : found;
+    if (ops->removal_takes) {
+        waits = ops->removal_takes(base, dir, node);
+    } else {
+        waits = ops->getattr(base, node, &st) == 0 && st.nlink <= 1 &&
+                ((st.mode & VFS_S_IFMT) == VFS_S_IFLNK ||
+                 ((st.mode & VFS_S_IFMT) == VFS_S_IFREG && st.size != 0));
+    }
+    if (found && ops->put) {
+        ops->put(base, found);
+    }
+    return waits;
+}
+
+/** The wait condition of `given_write`: no write of the files given to the
+ * mount `arg` is under way. */
+static int given_idle(void *arg)
+{
+    return !((const struct vfs_mount *)arg)->giving;
+}
+
+/** Put on the medium what was given to `m`, which the caller has entered, for
+ * a removal of the session `bit`. The sessions that gave nothing since the
+ * write began are let go; after a failure only the caller's own, so that each
+ * other one is told by a write of its own. Under the big lock. */
+static int given_write(struct vfs_mount *m, uint32_t bit)
+{
+    uint32_t flags;
+    int rc;
+
+    wq_wait_event_nointr(&given_wq, given_idle, m);
+    if ((m->given_by & bit) == 0) {
+        return 0;
+    }
+    m->giving = 1;
+    flags = spin_lock_irqsave(&given_lock);
+    m->given_new = 0;
+    spin_unlock_irqrestore(&given_lock, flags);
+    rc = vfs_mount_gone(m) || !m->type->ops->give ? -EIO : m->type->ops->give(m);
+    flags = spin_lock_irqsave(&given_lock);
+    m->given_by &= m->given_new | (rc == 0 ? 0 : ~bit);
+    spin_unlock_irqrestore(&given_lock, flags);
+    m->giving = 0;
+    wq_wake_all(&given_wq);
+    return rc;
+}
+
+/* A mount in its slot, for the wait for the end of its unmount. */
+struct mount_ending {
+    const struct vfs_mount *m;
+    int slot;
+};
+
+/** The wait condition for an unmount that goes on to write: the mount of `arg`
+ * has left its slot, or is active again. */
+static int mount_ended(void *arg)
+{
+    const struct mount_ending *e = arg;
+
+    return mounts[e->slot] != e->m || e->m->state != VFS_UNMOUNTING || e->m->draining;
+}
+
+int vfs_given_write(const struct vfs_mount *mnt)
+{
+    const struct vfs_mount *base = vfs_mount_base(mnt);
+    uint32_t bit = given_bit();
+    int i = 0, err, rc = 0;
+
+    bkl_enter();
+    while (i < mount_slots) {
+        struct vfs_mount *m = mounts[i];
+
+        if (given_other(m, base, bit)) {
+            mount_visit(m);
+            if (m->state == VFS_UNMOUNTING && !m->draining) {
+                struct mount_ending e;
+
+                vfs_leave(m); /* its unmount writes all there is */
+                e.m = m;
+                e.slot = i;
+                wq_wait_event_nointr(&unmounts_wq, mount_ended, &e);
+                continue;
+            }
+            err = given_write(m, bit);
+            rc = rc != 0 ? rc : err;
+            vfs_leave(m);
+        }
+        i++;
+    }
+    bkl_exit();
+    return rc;
+}
+
 void vfs_writeback_all(uint64_t before, uint64_t since)
 {
     int i;

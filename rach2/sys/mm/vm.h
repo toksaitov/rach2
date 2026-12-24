@@ -220,7 +220,7 @@ struct vm_file {
     int (*device)(struct vm_file *f, uint32_t pgoff, uintptr_t *phys);
     int unlocked;      /* `fill`, `share`, `around` and `device` run without the
                           big lock */
-    int ends_unlocked; /* `release` runs without the big lock */
+    int ends_unlocked; /* `release` does (`mm_reap`) */
     uint32_t (*around)(struct vm_file *f, uint32_t first, uint32_t count, uintptr_t *phys,
                        int hits);
     int (*mkwrite)(struct vm_file *f, uint32_t pgoff, uintptr_t phys);
@@ -658,15 +658,14 @@ int vm_file_dead(void);
 struct vm_file *vm_file_dead_take(void);
 
 /**
- * Take a file whose last reference went off the list of those, for the
- * caller to call its `release`, under the big lock unless the file has
- * `ends_unlocked`; NULL when none waits. `mm_reap` empties the list so. A
- * release may sleep while it closes the file, and a region that still named
- * the file would then be copied by a fork, or its pages reached through the
- * page tables, after the file is gone: a caller releases once the regions it
- * changed and their page tables agree, and never between the two.
+ * Release every file whose last reference went, under the big lock, which the
+ * caller holds (`mm_reap` for one that may lack it). A release may sleep while
+ * it closes the file, and a region that still named the file would then be
+ * copied by a fork, or its pages reached through the page tables, after the
+ * file is gone. A caller runs this once the regions it changed and their
+ * page tables agree, and never between the two.
  */
-struct vm_file *vm_file_reap(void);
+void vm_file_reap(void);
 
 /**
  * Take [start, end) out of every region it meets, as munmap does: a region

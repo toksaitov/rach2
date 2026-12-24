@@ -4457,12 +4457,12 @@ static void _syscall_handler(isr_params_t *params)
  * forms, and statfs, walk to their file the same way (`file_walk`), and they
  * and their forms with a descriptor take it for a file whose type changes it,
  * or counts its blocks, under it (`fd_attr_lock`, `mnt_writes_unlocked`,
- * `statfs_of_mount`), and a truncation for a file that is mapped
- * (`file_cut_mapped`). Every other step those calls make takes the locks of
- * what it touches; the user-memory copies take the big lock until address
- * spaces have locks of their own. The forms of an architecture's own, i686's
- * split offsets and the i386 calls of x86-64, are marked as its tables are
- * filled (`arch_syscall_init`, `ia32_syscall_init`).
+ * `statfs_of_mount`), and a truncation to unmap the pages of a disk file past
+ * its new end (`filemap_shmem_cut`). Every other step those calls make takes
+ * the locks of what it touches; the user-memory copies take the big lock until
+ * address spaces have locks of their own. The forms of an architecture's own,
+ * i686's split offsets and the i386 calls of x86-64, are marked as its tables
+ * are filled (`arch_syscall_init`, `ia32_syscall_init`).
  */
 static void unlock_file_calls(void)
 {

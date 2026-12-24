@@ -1281,8 +1281,9 @@ static int32_t file_write_piece(const struct open_file *ofd, uintptr_t from, uin
  * buffer's or a smaller stack buffer's when the heap has no room. Returns
  * the bytes written, or the first write's error when none were.
  *
- * On a type that sets `file_locked`, `state` names the file whose locks the
- * caller holds (`file_lock`), with `own` clear on another type. The file system
+ * On a type whose changes take the file's locks (`file_locks_changes`),
+ * `state` names the file whose locks the caller holds (`file_lock`), with `own`
+ * clear on another type. The file system
  * brings no page of `buf` in (BUFFER_NOFAULT) and answers a short count at the
  * first that is not there, 0 bytes when that is the first, since a fault under
  * the node's lock could wait for another file's node lock. The write then goes
@@ -1777,22 +1778,6 @@ static int ofd_append_only(const struct open_file *ofd);
 static int fd_change_lock(int fd);
 static int rw_call_lock(const fd_entry_t *e, uint32_t free);
 
-/** Take the pages past `size` bytes of the file `ino` of `mnt`, which was just
- * cut there, from its shared mappings (`filemap_file_truncated`), whose record
- * the big lock keeps: it is taken, unless the caller holds it, only for a file
- * that is mapped. The caller holds the file's lock where the type has one. */
-static void file_cut_mapped(const struct vfs_mount *mnt, uint64_t ino, uint64_t size)
-{
-    int big;
-
-    if (!filemap_disk_mapped(mnt, ino)) {
-        return;
-    }
-    big = big_take();
-    filemap_file_truncated(mnt, ino, size);
-    big_give(big);
-}
-
 /**
  * Clear set-id bits according to `write_kill_setid` once the file system has
  * taken the length, so that a refused one, a sealed memfd's among them, changes
@@ -1803,10 +1788,10 @@ static void file_cut_mapped(const struct vfs_mount *mnt, uint64_t ino, uint64_t 
  * mappings lose pages past the new end (`filemap_file_truncated`), under the
  * file's lock on a type whose changes take it (`file_lock`), so that no
  * write-back of a mapped page past the new end comes between the two and no
- * fault brings one in again. A length that grows the file
- * past the caller's RLIMIT_FSIZE is -EFBIG with SIGXFSZ, judged under the same
- * locks (`fsize_growth_refused`), and on FAT32 and exFAT under the namespace
- * lock (`size_ns_lock`); a shrink is never refused. 0 or a negative errno.
+ * fault brings one in again. A length that grows the file past the caller's
+ * RLIMIT_FSIZE is -EFBIG with SIGXFSZ, judged under the same locks
+ * (`fsize_growth_refused`), and on FAT32 and exFAT under the namespace lock
+ * (`size_ns_lock`); a shrink is never refused. 0 or a negative errno.
  */
 static long ftruncate_fd(int fd, long long length)
 {
@@ -1861,7 +1846,7 @@ static long ftruncate_fd(int fd, long long length)
     fd_ofd_unlock(entry->ofd);
     if (rc == 0) {
         if (!own) {
-            file_cut_mapped(entry->ofd->vmnt, entry->ofd->ino, (uint64_t)length);
+            filemap_file_truncated(entry->ofd->vmnt, entry->ofd->ino, (uint64_t)length);
         }
         desc_told(entry->ofd, IN_MODIFY);
     }
@@ -6101,7 +6086,7 @@ static int open_truncate(struct open_file *ofd, struct vfs_mount *mnt, const str
         kill = write_kill_setid(ofd);
     }
     if (rc == 0 && own) {
-        file_cut_mapped(mnt, ofd->ino, 0);
+        filemap_file_truncated(mnt, ofd->ino, 0);
     }
     file_unlock(&file, own);
     return rc != 0 ? rc : kill;
@@ -10418,7 +10403,8 @@ static int32_t file_read_copied(struct open_file *ofd, char __user *buf, uint32_
 
 /**
  * Read up to `count` bytes of the file of `ofd` at `pos` into the user's `buf`
- * through the file page cache (`filecache_file_read`) or the file system, which
+ * through the file page cache (`filecache_file_read`), which may know it by the
+ * file behind it (`file_cached`), or the file system, which
  * a caller without the big lock reaches with it but on a type whose read needs
  * none (`reads_unlocked`). An O_DIRECT read of a type whose O_DIRECT goes to
  * the device (`direct_to_device`) goes around the file page cache to the file
@@ -10447,8 +10433,7 @@ static int32_t file_read_plain(struct open_file *ofd, char __user *buf, uint32_t
         return r;
     }
     big = !ofd->vmnt->type->reads_unlocked && !bkl_held();
-    paged = vfs_mount_base(ofd->vmnt)->type == &vfs_ext2_type ||
-            overlay_map_upper(ofd->vmnt, ofd->fhandle);
+    paged = vfs_mount_base(cached->vmnt)->type == &vfs_ext2_type;
     if (big) {
         bkl_enter();
     }
@@ -18147,8 +18132,8 @@ static int32_t truncate_checks(const struct vfs_ref *ref)
  * namespace lock (`fsize_growth_refused`); a shrink is never refused. A file
  * reserved for execution gives -ETXTBSY, as on Linux. Under the file's locks,
  * and before the truncation, the call checks that nothing has changed what a
- * path names since its walk (`walk_handoff`). Its shared mappings lose the
- * pages past the new end before the file's lock goes (`file_cut_mapped`). The
+ * path names since its walk (`walk_handoff`). Its mappings lose the pages past
+ * the new end before the file's lock goes (`filemap_file_truncated`). The
  * caller holds the big lock but for a type that `mnt_writes_unlocked` admits.
  */
 static int32_t truncate_ref(struct vfs_ref *ref, long long length, const struct vfs_stamp *st)
@@ -18194,7 +18179,7 @@ static int32_t truncate_ref(struct vfs_ref *ref, long long length, const struct 
     }
     size_ns_unlock(desc, ns);
     if (rc == 0 && vfs_getattr(desc->vmnt, desc->vnode, &now) == 0) {
-        file_cut_mapped(desc->vmnt, now.ino, (uint64_t)length);
+        filemap_file_truncated(desc->vmnt, now.ino, (uint64_t)length);
         if (inotify_watches) {
             inotify_file(desc->vmnt, now.ino, IN_MODIFY);
         }

@@ -167,6 +167,8 @@ int vm_device_map(vma_t *vma, const struct vm_device_ops *ops, void *obj, uint32
     d->vf.regions = 1;
     d->vf.release = vm_device_release;
     d->vf.device = vm_device_page;
+    d->vf.unlocked = ops->unlocked;
+    d->vf.ends_unlocked = ops->unlocked;
     d->ops = ops;
     d->obj = obj;
     d->spaces = ops->spaces ? ops->spaces(obj) : NULL;
@@ -234,7 +236,7 @@ int vm_policy_equal(const struct vm_policy *a, const struct vm_policy *b)
     return 1;
 }
 
-struct vm_file *vm_file_reap(void)
+struct vm_file *vm_file_dead_take(void)
 {
     uint32_t flags = spin_lock_irqsave(&vm_dead_lock);
     struct vm_file *f = vm_dead;
@@ -245,6 +247,15 @@ struct vm_file *vm_file_reap(void)
     }
     spin_unlock_irqrestore(&vm_dead_lock, flags);
     return f;
+}
+
+void vm_file_reap(void)
+{
+    struct vm_file *f;
+
+    while ((f = vm_file_dead_take()) != NULL) {
+        f->release(f);
+    }
 }
 
 vma_t *vm_first(const vm_space_t *vm)

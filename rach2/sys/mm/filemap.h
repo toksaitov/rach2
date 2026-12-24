@@ -311,8 +311,10 @@ struct vm_file *filemap_anon_shared(void);
  * them: a later access to one faults and maps the page the memory has then,
  * as it would after a first touch. For a file in memory the walk goes by the
  * file's own list of address spaces (`paging_cut_spaces`) and needs no big
- * lock, and the caller has set the size, past which no fault finds a page;
- * for a disk file it goes by every process, under the big lock. Sleeps.
+ * lock, and the caller has set the size, past which no fault finds a page.
+ * For a disk file it goes by every process (`paging_zap_where`), under the
+ * big lock, which it takes after the file's lock when the caller lacks it.
+ * Sleeps.
  */
 void filemap_shmem_cut(struct shmem *sh, uint32_t first);
 
