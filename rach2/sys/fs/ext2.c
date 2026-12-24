@@ -1091,7 +1091,6 @@ static int device_lost(const struct ext2_mount *em)
 struct bbuf *ext2_cache_get(struct ext2_mount *em, uint64_t blk, int blank, int *rc)
 {
     struct bbuf *b;
-    int big;
 
     for (;;) {
         b = bcache_get_status(em->dev, blk, blank, rc);
@@ -1106,9 +1105,7 @@ struct bbuf *ext2_cache_get(struct ext2_mount *em, uint64_t blk, int blank, int 
             return 0;
         }
         if (current_proc && !current_proc->reclaiming) {
-            big = ext2_big_enter();
             mem_balance();
-            ext2_big_exit(big);
         }
         sched_give_way();
     }
