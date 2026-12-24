@@ -1219,10 +1219,14 @@ static int shared_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int wri
  * wp_page_shared call page_mkwrite before they make the entry writable
  * (mm/memory.c). `mkwrite` may sleep, so it runs as `shared_fault`'s
  * share does, with the file and frame held and the region looked up again
- * after; an entry changed meanwhile is left as it is and the access runs
- * again, and so is one of a space whose count of zaps a write-back's walk
- * moved since the mark (`paging_wrprotect_spaces`), which the walk moves
- * under the page-table lock and this reads under it, so that no entry is
+ * after. The entry is read and its frame held in one hold of the page-table
+ * lock: the page is read-only and clean, and reclaim, which the regions' lock
+ * held to read does not keep away, may take it and give its frame to another
+ * page until then. An entry changed meanwhile is left as it is and the
+ * access runs again, and so is one of a space whose count of zaps a
+ * write-back's walk moved since the mark (`paging_wrprotect_spaces`), which
+ * the walk moves under the page-table lock and this reads under it, so that
+ * no entry is
  * made writable after a write-back cleared the mark. The space joins the
  * file's write-back list (`spaces_join`) before the mark, so that the walk
  * meets it. No flush follows: a
@@ -1244,12 +1248,14 @@ static int shared_mkwrite(struct mm *mm, const vma_t *vma, uintptr_t addr)
         table_refused();
         return 0;
     }
+    lock = mm_ptl_lock(mm);
     e = user_pte(mm->dir, page);
-    if (!e || !(*e & PTE_P)) {
-        return -1; /* a cut took it meanwhile: fault it in again */
+    before = e ? *(volatile pte_t *)e : 0;
+    got = (before & PTE_P) ? frame_get(PTE_ADDR(before)) : -1;
+    mm_ptl_unlock(mm, lock);
+    if (got <= 0) {
+        return got; /* -1: a cut or reclaim took it: fault it in again */
     }
-    before = *e;
-    frame_ref(PTE_ADDR(before));
     vm_file_get(f);
     if (!callback_begin(mm, f, &bkl)) {
         vm_file_put(f);
