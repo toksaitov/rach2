@@ -165,7 +165,7 @@ long opt(const char *key, long dflt)
  * next space into `buf` of `room` bytes, or `dflt` when the command line has
  * none; return `buf`.
  */
-const char *text(const char *key, const char *dflt, char *buf, size_t room)
+const char *argument(const char *key, const char *dflt, char *buf, size_t room)
 {
     const char *at = word(key);
 
@@ -186,11 +186,11 @@ int mount_volume(const char *dev, unsigned long flags)
 {
     char type[16], more[128], options[160];
 
-    text("cut.opts=", "", more, sizeof(more));
+    argument("cut.opts=", "", more, sizeof(more));
     snprintf(options, sizeof(options), "%s%s%s", more,
              more[0] != '\0' && strstr(cmdline, "cut.trap") != NULL ? "," : "",
              strstr(cmdline, "cut.trap") != NULL ? "errors=remount-ro" : "");
-    return mount(dev, VOLUME, text("cut.fs=", "ext2", type, sizeof(type)), flags,
+    return mount(dev, VOLUME, argument("cut.fs=", "ext2", type, sizeof(type)), flags,
                  options[0] != '\0' ? options : NULL);
 }
 
@@ -614,7 +614,7 @@ static int read_only(void)
  * block is free. An inode or a block in use whose bit is clear is so given
  * out a second time, which the host finds.
  */
-static void fill(void)
+static void fill_volume(void)
 {
     static char buf[FILL_BYTES];
     struct statvfs sv;
@@ -717,7 +717,7 @@ static void check_mount(void)
     } else {
         dprintf(1, "ext2cut: mounted writable\n");
         if (strstr(cmdline, "cut.fill") != NULL)
-            fill();
+            fill_volume();
     }
     sync();
     require(umount(VOLUME) == 0, "unmount the volume");
@@ -1801,7 +1801,7 @@ static int named_load(void)
 
     if (strstr(cmdline, "cut.load=") == NULL)
         return 0;
-    text("cut.load=", "", name, sizeof(name));
+    argument("cut.load=", "", name, sizeof(name));
     for (i = 0; i < sizeof(loads) / sizeof(loads[0]); i++) {
         if (strcmp(loads[i].name, name) == 0) {
             say("ext2cut: load %s\n", name);
