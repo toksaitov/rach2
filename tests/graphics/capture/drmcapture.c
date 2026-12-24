@@ -645,7 +645,7 @@ struct vblank_run {
  * at `now` us gave, in `r`, each late by `now` after its stamp, up to
  * `count` events in all, and then ask for one more vblank for each counted.
  * The whole batch is counted before any request, since a request may wait
- * for the big lock and the later events were already in hand.
+ * for a lock of the card and the later events were already in hand.
  *
  * @return 0, or 1 after a failure, reported.
  */

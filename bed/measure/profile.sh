@@ -40,7 +40,7 @@ cpu()
         echo "${task##*/} ${pid#/proc/} ${12} ${13} $comm"
     done
 }
-# BED_PROFILE_THREAD names the one thread bkl/calls counts from before on:
+# BED_PROFILE_THREAD names the one thread that calls counts from before on:
 # a name, an ID, or `busiest NAME`, the thread of that name that used the
 # most processor time over the two seconds before samples, a process's first
 # thread among them, which before/chosen records.
@@ -66,9 +66,9 @@ if [ "$2" = before ] && [ -n "${BED_PROFILE_THREAD:-}" ]; then
             echo "$thread" > "$out/chosen"
             ;;
     esac
-    echo "thread $thread" > "$debug/bkl/calls"
+    echo "thread $thread" > "$debug/calls"
 fi
-for path in kvm/exit_stats bkl/calls; do
+for path in kvm/exit_stats calls; do
     [ ! -r "$debug/$path" ] || cat "$debug/$path" > "$out/${path##*/}"
 done
 for card in "$debug"/dri/[0-9]*; do

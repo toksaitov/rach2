@@ -58,7 +58,7 @@
 #
 # -r DRAW brackets each measured round of webgl1-fill, webgl1-alu,
 # webgl2-fill or webgl2-alu with snapshots in `events`. The marks also
-# carry Rach2's bkl/calls and the monotonic time of each read when debugfs
+# carry Rach2's counts of calls and the monotonic time of each read when debugfs
 # is mounted. The marks run outside the browser's timing, but change the
 # spacing of the rounds. Use a separate run without -r as the control.
 #
@@ -98,7 +98,7 @@ runner_record "case probe $browser webgl1 and webgl2 fill and alu"
 runner_record "warmup 1 of each draw"
 runner_record "repetitions 5 of each draw, the median kept"
 [ -z "$threads" ] || runner_record "threads snapshot around each draw"
-[ -z "$rounds" ] || runner_record "threads and bkl calls around each $rounds round"
+[ -z "$rounds" ] || runner_record "threads and calls around each $rounds round"
 runner_browser_record "$browser"
 runner_weston
 runner_server "$RUNNER_DIR"

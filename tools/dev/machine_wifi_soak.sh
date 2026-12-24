@@ -25,8 +25,8 @@
 #   * RACH2_SOAK_WRITERS writers, 6 unless given, each of which writes a
 #     file of 1000 MiB of zeros, flushes it, removes it and starts again, and
 #     a `sync` loop; 0 runs no load at all, for a control. The zeros come from
-#     /dev/zero because a read of /dev/urandom spends its time in the kernel
-#     under the big lock and so loads the processors, not the disk;
+#     /dev/zero because a read of /dev/urandom spends its time making the
+#     bytes and so loads the processors, not the disk;
 #     RACH2_SOAK_SOURCE names another source, for that heavier load. The files
 #     are under /tmp, on the root file system, beside the service log
 #     wpa_supplicant writes. This load can keep programs that need the disk,

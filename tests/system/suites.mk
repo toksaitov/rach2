@@ -3103,7 +3103,7 @@ $(ASSIGN_DISK): $(ASSIGN_ROOT) $(MKMBR)
 	mv $@.tmp $@
 
 # `tests/run wakelat`: measure six timed waits under idle, user, system-call
-# and mixed load on four CPUs, with the timer, queue and lock counts.
+# and mixed load on four CPUs, with the timer and queue counts.
 # `tests/run sched4`: the fair scheduler on four processors as Linux 6.12
 # schedules, by the run times, waits, switches and migrations the kernel
 # counts: shares by nice value, SCHED_IDLE and session with autogroup on and

@@ -7,10 +7,10 @@ frames once, as hasvk.py does before its picture, and then runs Chromium's
 WebGPU picture RUNS times as USER, in turn alone, beside threadwatch, and
 beside threadwatch with Chromium's own trace. threadwatch samples the
 threads of Chromium, Weston and Xwayland, with the GPU's clock, the i915
-interrupt's count and, on Rach2, the big lock's and the timer's counters.
+interrupt's count and, on Rach2, the timer's counters.
 On Rach2 each bare run also keeps the kernel's profile of the GPU
 process's main thread, taken every 50 ms beside that thread's times, and
-the big lock's counts.
+its counts of system calls and ioctl requests.
 Use --bare to skip the GPU profile, thread sampler and browser trace.
 OUT must not exist; it keeps every run and, in summary.json and stall.txt,
 the slowest gap of each run's first frames and what each thread did in it.
@@ -42,12 +42,13 @@ FIRST = 16
 STEADY = 10
 # What threadwatch's window around a gap keeps before and after it, in ns.
 MARGIN = 20000000
-# The runs in turn: the picture alone, beside threadwatch, whose reads take
-# the kernel's big lock on Rach2, and beside threadwatch with Chromium's trace.
+# The runs in turn: the picture alone, beside threadwatch, whose reads load a
+# processor, and beside threadwatch with Chromium's trace.
 KINDS = ("bare", "watched", "traced")
-# Rach2's profile of the kernel and counts of its big lock, which each bare
-# run zeroes before it and keeps after it.
-BKL = Path("/sys/kernel/debug/bkl")
+# Where Rach2 has its profile of the kernel and its counts of system calls and
+# ioctl requests (debugfs(5)), which each bare run zeroes before it and keeps
+# after it.
+DEBUG = Path("/sys/kernel/debug")
 # Rach2 names itself Linux in uname(2)'s sysname, for the programs it runs,
 # and itself in the version.
 RACH2 = "Rach2" in os.uname().version
@@ -70,16 +71,16 @@ def snapshot(card, into):
 
 
 def profile_start():
-    """Zero Rach2's big lock counts and start its profile of the whole kernel."""
-    for name in ("calls", "long", "tick"):
-        (BKL / name).write_text("0\n")
-    (BKL / "profile").write_text("kernel\n")
+    """Zero Rach2's counts of calls and start its profile of the whole kernel."""
+    (DEBUG / "calls").write_text("0\n")
+    (DEBUG / "profile").write_text("kernel\n")
 
 
 def profile_keep(into):
-    """Copy Rach2's profile and big lock counts into INTO."""
-    for name in ("profile", "calls", "long", "tick"):
-        (into / ("bkl_" + name)).write_bytes((BKL / name).read_bytes())
+    """Copy Rach2's profile and counts of calls into INTO, and stop the profile."""
+    for name in ("profile", "calls"):
+        (into / name).write_bytes((DEBUG / name).read_bytes())
+    (DEBUG / "profile").write_text("0\n")
 
 
 def gpu_process():
@@ -112,7 +113,7 @@ def gpu_profile(path, done):
             if pid is None:
                 pid = gpu_process()
                 if pid is not None:
-                    (BKL / "profile").write_text("kernel %d\n" % pid)
+                    (DEBUG / "profile").write_text("kernel %d\n" % pid)
                     log.write("# gpu %d\n" % pid)
             if pid is not None:
                 try:
@@ -122,7 +123,7 @@ def gpu_profile(path, done):
                 fields = stat[stat.rindex(")") + 2:].split()
                 log.write("# snapshot %.6f utime %s stime %s minflt %s\n" % (
                     time.time(), fields[11], fields[12], fields[7]))
-                log.write((BKL / "profile").read_text())
+                log.write((DEBUG / "profile").read_text())
             done.wait(SNAPSHOT if pid is not None else 0.005)
 
 
@@ -244,14 +245,14 @@ def main():
             done = threading.Event()
             if profiled:
                 profile_start()
-                gpu = threading.Thread(target=gpu_profile, args=(here / "bkl_gpu_profile", done))
+                gpu = threading.Thread(target=gpu_profile, args=(here / "gpu_profile", done))
                 gpu.start()
             log = here / "threadwatch.txt"
             if kind != "bare":
                 watch = subprocess.Popen([str(sampler), "-i", "1000",
                     "-f", str(card / "gt_act_freq_mhz"), "-f", "/proc/interrupts@i915",
-                    # Rach2's big lock and timer counters, which Linux lacks.
-                    "-f", "/proc/stat@bkl_wait|bkl_hold_max|latency_timer_us|timer_passes_late",
+                    # Rach2's timer counters, which Linux lacks.
+                    "-f", "/proc/stat@latency_timer_us|timer_passes_late",
                     str(log), "600", "chromium", "weston", "Xwayland"], start_new_session=True)
             try:
                 run(["python3", str(GRAPHICS / "browser/sandbox.py"), user, "chromium",

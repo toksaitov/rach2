@@ -7,7 +7,7 @@
 # machine's identity, and goes to USER. trip.py --out makes OUT by descriptor
 # and refuses it unless every directory above it is root's and writable by
 # root alone; root writes nothing in OUT: USER writes the identity and makes
-# and removes its home there. -t has Rach2's bkl/calls count the thread
+# and removes its home there. -t has Rach2's debugfs file calls count the thread
 # THREAD alone, by ID or name, as wined3d_cs, for the runs (debugfs(5)).
 set -eu
 
@@ -43,6 +43,7 @@ esac
 made=
 home=
 chosen=
+profile=
 # The EXIT trap's cleanup, each step of which runs whether or not the one
 # before it failed.
 # shellcheck disable=SC2329 # the exit trap calls it
@@ -50,6 +51,7 @@ cleanup() {
     [ -z "$made" ] || rm -f /opt/proton || true
     [ -z "$home" ] || su -s /bin/sh "$user" -c "rm -rf '$home'" || true
     [ -z "$chosen" ] || echo all > "$chosen" || true
+    [ -z "$profile" ] || echo stop > "$profile" || true
 }
 trap cleanup EXIT
 trap 'exit 129' HUP
@@ -58,21 +60,24 @@ trap 'exit 143' TERM
 
 out=$(PYTHONPATH="$here" python3 "$here/trip.py" --out "$user" "$out")
 
-# trip.py, as USER, takes Rach2's bkl/calls, bkl/profile and bkl/tick at the
-# loop's start and end, but debugfs is root's alone (0700) and stays so: USER's
-# command runs under a reader of root's, trip.py --reader LIMIT, which answers
-# at most LIMIT requests over a socket that is the command's standard input,
-# each with those three files read afresh, and touches no other file. trip.py
-# makes two requests a probe and at most RUNS + 3 probes.
+# trip.py, as USER, takes debugfs's calls and profile, which Rach2 alone has, at
+# the loop's start and end, but debugfs is root's alone (0700) and stays so:
+# USER's command runs under a reader of root's, trip.py --reader LIMIT, which
+# answers at most LIMIT requests over a socket that is the command's standard
+# input, each with those two files read afresh, and touches no other file.
+# trip.py makes two requests a probe and at most RUNS + 3 probes. The profile
+# samples the whole kernel from here to the exit.
 limit=
-if [ -d /sys/kernel/debug/bkl ]; then
+if [ -w /sys/kernel/debug/profile ]; then
     limit=$((2 * (runs + 3)))
+    profile=/sys/kernel/debug/profile
+    echo kernel > "$profile"
 fi
 if command -v mixer > /dev/null && [ -e /dev/mixer ]; then
     mixer vol 1
 fi
 if [ -n "$thread" ]; then
-    calls=/sys/kernel/debug/bkl/calls
+    calls=/sys/kernel/debug/calls
     [ -w "$calls" ] || { echo "trip: -t: no $calls to write" >&2; exit 2; }
     echo "thread $thread" > "$calls"
     chosen=$calls
@@ -97,7 +102,7 @@ fi
 home=$out/home
 su -s /bin/sh "$user" -c "mkdir -p '$home'"
 set -- su -s /bin/sh "$user" -c "cd '$out' && HOME='$out/home' TMPDIR='$out' GAMES_RENDERER='$renderer' \
-    GAMES_LAUNCHER='$launcher' TRIP_BKL='${limit:+1}' PYTHONPATH='$here' \
+    GAMES_LAUNCHER='$launcher' TRIP_COUNTS='${limit:+1}' PYTHONPATH='$here' \
     python3 '$here/trip.py' '$out/trip' '$runs'"
 [ -z "$limit" ] || set -- env PYTHONPATH="$here" python3 "$here/trip.py" --reader "$limit" "$@"
 status=0

@@ -83,7 +83,7 @@ VOLUME = os.environ.get("CRYSIS_VOLUME", "1")
 # end the level's load, from the HUD's Nth frame (LoadTrace).
 LOAD_TRACE = os.environ.get("CRYSIS_LOAD_TRACE")
 # Rach2's profiling kernel's counts of system calls, page faults and sleeps.
-BKL_CALLS = Path("/sys/kernel/debug/bkl/calls")
+KERNEL_CALLS = Path("/sys/kernel/debug/calls")
 UID = 1001
 HOME = os.environ.get("CRYSIS_HOME")
 ENV = ("export XDG_RUNTIME_DIR=/run/user/1001 DISPLAY=:0 "
@@ -710,7 +710,7 @@ def trace_sample(where, hud, first):
     whole; a sample without its `end` was cut short. Return 0; an error
     ends the child with Python's status 1."""
     try:
-        BKL_CALLS.write_text("all\n")  # any word but `thread` counts every thread
+        KERNEL_CALLS.write_text("all\n")  # any word but `thread` counts every thread
         (where / "zeroed").write_text("")
     except OSError:
         pass
@@ -756,7 +756,7 @@ class LoadTrace:
     it are in the dump. The samples are taken by a child process,
     trace_sample, which the trace kills at TRACE_SPAN seconds, however long
     one read takes, and the trace takes the load mark meanwhile. WHERE gets
-    the child's `samples`; `calls`, the profiling kernel's bkl/calls over
+    the child's `samples`; `calls`, the profiling kernel's counts over
     the trace, for every thread, when it has one, copied by a cp killed at
     TRACE_END seconds; `sampler.out` and `cp.out`, the two children's output
     and errors, each a child's only descriptors but /dev/null (start_child);
@@ -818,7 +818,7 @@ class LoadTrace:
         if (self.where / "zeroed").exists():
             try:
                 with HELD:
-                    cp = start_child(["cp", str(BKL_CALLS), str(self.where / "calls")],
+                    cp = start_child(["cp", str(KERNEL_CALLS), str(self.where / "calls")],
                                      self.where / "cp.out")
                 copied = stop_after(cp, TRACE_END)
             finally:

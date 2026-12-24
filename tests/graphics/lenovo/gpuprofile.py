@@ -2,16 +2,17 @@
 
 Usage: python3 gpuprofile.py RUN [LOW HIGH OUT]
 
-RUN is a run's directory, such as OUT/run-0, holding bkl_gpu_profile (or
-bkl_gpu_profile.gz) and browser/result.json. Each copy in the file is the
+RUN is a run's directory, such as OUT/run-0, holding gpu_profile (or
+gpu_profile.gz) and browser/result.json. Each copy in the file is the
 kernel's profile of the GPU process's main thread since its start, after a
 line with the epoch's time and the thread's utime, stime and minflt. The
 script prints the page's first frames' entries and, for each copy, what
 the thread gained since the one before: user and system ticks of 10 ms,
 minor faults and kernel samples of 1 ms. With LOW and HIGH, seconds after
 the first copy, it writes to OUT the samples gained between the copies
-nearest them, in bkl/profile's format, which tests/system/games/bklread.sh
-names with the build's kernel.debug, and prints their entries.
+nearest them, in the format of debugfs's profile, whose samples
+tests/system/games/kernprofread.sh names with the build's kernel.debug, and
+prints their entries.
 """
 from collections import Counter
 import gzip
@@ -44,9 +45,9 @@ def copies(path):
 def main():
     """Print the copies' gains and write the window's samples when asked."""
     run = Path(sys.argv[1])
-    path = run / "bkl_gpu_profile"
+    path = run / "gpu_profile"
     if not path.exists():
-        path = run / "bkl_gpu_profile.gz"
+        path = run / "gpu_profile.gz"
     snaps = copies(path)
     base = snaps[0]["t"]
     picture = json.loads((run / "browser/result.json").read_text())["picture"]

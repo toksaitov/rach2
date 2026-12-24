@@ -9,10 +9,10 @@ Usage: trip.py OUT N. The counters of each run go to OUT/trip-gl-I.loop.txt
 and its summary to the output.
 
 Rach2's debugfs is root's alone, so the user that runs the loop asks a reader
-of root's for each snapshot of bkl/calls, bkl/profile and bkl/tick. trip.sh
+of root's for each snapshot of its files calls and profile. trip.sh
 starts the user's command under trip.py --reader LIMIT ARGV, which runs ARGV
 with one end of an AF_UNIX socket pair as its standard input and answers each
-byte read from the other end with one frame of the three files, LIMIT times
+byte read from the other end with one frame of the two files, LIMIT times
 at most; it opens nothing else and makes nothing. trip.sh makes OUT with
 trip.py --out USER PATH, which walks PATH from / by descriptor through
 directories of root's that root alone may write, makes OUT there and gives
@@ -36,27 +36,23 @@ import time
 
 import run
 
-# /proc/stat's counters of the big lock and the scheduler that a loop's
-# summary lists; Linux has only ctxt of them.
-STAT_KEYS = ("ctxt", "bkl_wait_us", "scheduler_picks", "tlb_shootdown_ipis")
+# /proc/stat's counters of the scheduler that a loop's summary lists; Linux
+# has only ctxt of them.
+STAT_KEYS = ("ctxt", "scheduler_picks", "tlb_shootdown_ipis")
 
-# debugfs's files of the big lock, Rach2's alone (debugfs(5)), which the
-# reader reads and nothing else: calls, the complete holds by entry and the
-# takes after a switch, by the system call the thread slept in, and each
-# call's and ioctl request's time with rach2.cycleaccount; profile, whose
-# samples by entry over the loop the summary gives, and whose whole-kernel
-# mode, which root chooses by writing "kernel" to it before the run, samples
-# every tick in kernel mode, the lock held or not; and tick, the time of the
-# timer tick's parts.
-BKL = Path("/sys/kernel/debug/bkl")
-BKL_FILES = ("calls", "profile", "tick")
+# debugfs's files of the kernel's work, Rach2's alone (debugfs(5)), which the
+# reader reads and nothing else: calls, each system call's and ioctl request's
+# calls and, with rach2.cycleaccount, their time; and profile, whose samples
+# by entry over the loop the summary gives, which trip.sh starts.
+COUNTS = Path("/sys/kernel/debug")
+COUNT_FILES = ("calls", "profile")
 
-# A frame's header of each file in BKL_FILES order: the length of the text
+# A frame's header of each file in COUNT_FILES order: the length of the text
 # that follows, or -1 for a file the reader could not read.
 LENGTH = struct.Struct("!q")
 
 # The user's end of the reader's socket, taken from standard input when
-# trip.sh sets TRIP_BKL; None where there is no bkl directory, as on Linux.
+# trip.sh sets TRIP_COUNTS; None where debugfs has no such files, as on Linux.
 reader = None
 reader_lock = threading.Lock()
 
@@ -125,11 +121,11 @@ def make_out(user, path):
 
 
 def frame():
-    """One reply: each file of BKL_FILES, read now, as LENGTH and its text."""
+    """One reply: each file of COUNT_FILES, read now, as LENGTH and its text."""
     parts = []
-    for f in BKL_FILES:
+    for f in COUNT_FILES:
         try:
-            text = (BKL / f).read_bytes()
+            text = (COUNTS / f).read_bytes()
         except OSError:
             parts.append(LENGTH.pack(-1))
             continue
@@ -180,11 +176,11 @@ def serve(limit, argv):
 
 
 def take_reader():
-    """In the user's mode with TRIP_BKL set, take the reader's socket from
+    """In the user's mode with TRIP_COUNTS set, take the reader's socket from
     standard input and point standard input at /dev/null, since run.py's
     children inherit it."""
     global reader
-    if not os.environ.get("TRIP_BKL"):
+    if not os.environ.get("TRIP_COUNTS"):
         return
     reader = socket.socket(fileno=os.dup(0))
     null = os.open(os.devnull, os.O_RDONLY)
@@ -203,8 +199,8 @@ def receive(n):
     return data
 
 
-def bkl_snapshot():
-    """The texts of BKL_FILES that the reader read now, by name; none
+def count_snapshot():
+    """The texts of COUNT_FILES that the reader read now, by name; none
     without a reader."""
     if reader is None:
         return {}
@@ -212,7 +208,7 @@ def bkl_snapshot():
     with reader_lock:
         try:
             reader.sendall(b"\0")
-            for f in BKL_FILES:
+            for f in COUNT_FILES:
                 (n,) = LENGTH.unpack(receive(LENGTH.size))
                 if n >= 0:
                     texts[f] = receive(n).decode("utf-8", "replace")
@@ -222,18 +218,15 @@ def bkl_snapshot():
 
 
 def snapshot():
-    """/proc/stat, all entry, slept and ioctl lines of debugfs's bkl/calls,
-    its profile's lines, each after "profile ", and bkl/tick's, each after
-    "tick ", where the reader read them, and each tripprobe thread's stat
-    and status, with the monotonic time, as one text."""
+    """/proc/stat, all entry and ioctl lines of debugfs's calls and its
+    profile's lines, each after "profile ", where the reader read them, and
+    each tripprobe thread's stat and status, with the monotonic time, as one
+    text."""
     text = ["time %.6f\n" % time.monotonic(), Path("/proc/stat").read_text()]
-    bkl = bkl_snapshot()
-    if "calls" in bkl:
-        text += ["bkl_calls_complete\n"]
-        text += [line + "\n" for line in bkl["calls"].splitlines()
-                 if line.startswith(("syscall ", "vector ", "take ", "slept ", "ioctl "))]
-    text += ["profile " + line + "\n" for line in bkl.get("profile", "").splitlines()]
-    text += ["tick " + line + "\n" for line in bkl.get("tick", "").splitlines()]
+    counts = count_snapshot()
+    text += [line + "\n" for line in counts.get("calls", "").splitlines()
+             if line.startswith(("syscall ", "vector ", "ioctl "))]
+    text += ["profile " + line + "\n" for line in counts.get("profile", "").splitlines()]
     for pid in os.listdir("/proc"):
         if not pid.isdigit():
             continue
@@ -247,19 +240,18 @@ def snapshot():
                 text.append("schedstat " + Path(base + "schedstat").read_text())
         except OSError:
             pass
-    # The lines of the thread bkl/calls counts alone, which trip.sh -t
+    # The lines of the thread that calls counts alone, which trip.sh -t
     # chooses: its switches away by the thread switched to, the switches to
     # threads past the kernel's 32 slots, and its sleeps.
-    text += ["filter " + line + "\n" for line in bkl.get("calls", "").splitlines()
+    text += ["filter " + line + "\n" for line in counts.get("calls", "").splitlines()
              if line.startswith(("thread ", "switch ", "switch_lost ", "block "))]
     return "".join(text)
 
 
 def parse(text):
-    """The time, the /proc/stat counters, the big lock's hold lines and each
-    thread's ticks and context switches of a snapshot."""
-    stat, holds, threads, tid, at = {}, {}, {}, None, 0.0
-    complete = False
+    """The time, the /proc/stat counters and each thread's ticks and context
+    switches of a snapshot."""
+    stat, threads, tid, at = {}, {}, None, 0.0
     for line in text.splitlines():
         f = line.split()
         if line.startswith("time "):
@@ -267,14 +259,6 @@ def parse(text):
         elif line.startswith("== "):
             tid = f[2]
             threads[tid] = {}
-        elif tid is None and line.startswith("bkl_hold_entry "):
-            holds[f[1] + " " + f[2]] = (int(f[3]), int(f[4]))
-        elif line == "bkl_calls_complete":
-            complete = True
-            holds.clear()
-        elif tid is None and complete and len(f) >= 6 and f[0] in (
-                "syscall", "vector", "take", "slept"):
-            holds[f[0] + " " + f[1]] = (int(f[4]), int(f[5]))
         elif tid is None and len(f) == 2 and f[1].isdigit():
             stat[f[0]] = int(f[1])
         elif tid is not None and line.startswith("schedstat "):
@@ -289,18 +273,18 @@ def parse(text):
                          line)
             if m:
                 threads[tid][m.group(1)] = m.group(2)
-    return at, stat, holds, threads, complete
+    return at, stat, threads
 
 
 def entries(text):
-    """Each bkl/calls entry's and ioctl request's calls and wall_us, and the
+    """Each system call's and ioctl request's calls and wall_us, and the
     profile's samples summed by entry, of a snapshot."""
     walls, samples = {}, collections.Counter()
     for line in text.splitlines():
         if line.startswith("== "):
             break
         f = line.split()
-        if len(f) >= 6 and f[0] in ("syscall", "ioctl"):
+        if len(f) >= 4 and f[0] in ("syscall", "ioctl"):
             walls[f[0] + " " + f[1]] = (int(f[2]), int(f[3]))
         elif len(f) >= 4 and f[0] == "profile" and f[-1].isdigit():
             samples[f[1] + " " + f[2]] += int(f[-1])
@@ -308,21 +292,13 @@ def entries(text):
 
 
 def summary(start, end):
-    """Lines that give the loop's wall time, the counters' changes, the big
-    lock's holds by entry and each thread's switches between two snapshots."""
-    t0, s0, h0, a, c0 = parse(start)
-    t1, s1, h1, b, c1 = parse(end)
+    """Lines that give the loop's wall time, the counters' changes, the calls'
+    times and the profile's samples by entry, and each thread's switches
+    between two snapshots."""
+    t0, s0, a = parse(start)
+    t1, s1, b = parse(end)
     lines = ["window %.1f ms" % ((t1 - t0) * 1000)]
     lines += ["%s %d" % (k, s1[k] - s0[k]) for k in STAT_KEYS if k in s0 and k in s1]
-    # The kernel prints a slept row only after its first hold, so a row first
-    # seen during the loop starts at zero.
-    for key in sorted(h1, key=lambda k: -(h1[k][1] - h0.get(k, (0, 0))[1])):
-        if key not in h0 and not (c0 and c1):
-            continue
-        before = h0.get(key, (0, 0))
-        if h1[key][0] > before[0]:
-            n, us = h1[key][0] - before[0], h1[key][1] - before[1]
-            lines.append("hold %s: %d holds, %d us, %.1f us each" % (key, n, us, us / n))
     w0, p0 = entries(start)
     w1, p1 = entries(end)
     spent = {k: (w1[k][0] - w0.get(k, (0, 0))[0], w1[k][1] - w0.get(k, (0, 0))[1]) for k in w1}
@@ -356,7 +332,7 @@ def filtered(start, end):
     """Lines that give the changes of the chosen thread's switches away, by
     the thread switched to, and of its sleeps, by call and ioctl request,
     and the switches the kernel counted under no thread, once its 32 slots
-    were taken; the slots last until bkl/calls is written, so a run's
+    were taken; the slots last until calls is written, so a run's
     switches can be lost to threads of earlier runs, and the line is given
     whenever the counts have it."""
     def counts(text):

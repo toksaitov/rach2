@@ -308,18 +308,16 @@ found() {
 
 # An idle wait, a halt with interrupts on that expects to resume, goes through
 # the helpers in sys/proc/sched.c, which mark the processor idle, so that the
-# timer tells an idle tick from a busy one, and let the big lock go for the
-# halt. A process that waits in the kernel this way stays current, so nothing
-# else says which tick was which. The halt itself is the architecture's
-# `arch_idle_masked`, in sys/arch/*/cpu.c. A `sti; hlt` written anywhere
-# else, or a call of it outside the helpers, would count its idle time as
-# busy and hold the big lock through the halt, and no test
-# would find it, so the check fails on both. A `cli; hlt` that stops the
-# machine for good and a halt in early boot, before the scheduler accounts
-# anything, are not idle waits and are not looked for. The check reads asm
-# statements and the kernel's calls, not comments, and leaves out a host
-# test's stub of it and the declaration in a header, which grep -H names
-# even when only one file is read.
+# timer tells an idle tick from a busy one. A process that waits in the kernel
+# this way stays current, so nothing else says which tick was which. The halt
+# itself is the architecture's `arch_idle_masked`, in sys/arch/*/cpu.c. A `sti;
+# hlt` written anywhere else, or a call of it outside the helpers, would count
+# its idle time as busy, and no test would find it, so the check fails on both.
+# A `cli; hlt` that stops the machine for good and a halt in early boot, before
+# the scheduler accounts anything, are not idle waits and are not looked for.
+# The check reads asm statements and the kernel's calls, not comments, and
+# leaves out a host test's stub of it and the declaration in a header, which
+# grep -H names even when only one file is read.
 idle_waits() {
     inhouse_ch | grep -vE 'sys/arch/[^/]+/cpu\.c$' \
         | xargs grep -nHE '__asm__[^;]*"[^"]*sti;[[:space:]]*hlt' 2>/dev/null

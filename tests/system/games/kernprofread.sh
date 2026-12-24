@@ -1,20 +1,20 @@
 #!/bin/sh
-# bklread.sh KERNEL PROFILE [ENTRY...]: name the samples of debugfs's
-# bkl/profile, which bkl.sh saves, by the kernel.debug KERNEL that took them:
+# kernprofread.sh KERNEL PROFILE [ENTRY...]: name the samples of debugfs's
+# profile, which kernprof.sh saves, by the kernel.debug KERNEL that took them:
 # the samples of each entry, and for each ENTRY, such as `syscall 9` or
 # `ioctl 0x40406469`, its sampled functions and its paths of four frames,
 # each with its count and its share of the entry. Run on the host;
 # ADDR2LINE names the binutils' addr2line for the kernel's architecture.
 set -u
 
-[ $# -ge 2 ] || { echo "usage: bklread.sh KERNEL PROFILE [ENTRY...]" >&2; exit 2; }
+[ $# -ge 2 ] || { echo "usage: kernprofread.sh KERNEL PROFILE [ENTRY...]" >&2; exit 2; }
 kernel=$1
 profile=$2
 shift 2
 a2l=${ADDR2LINE:-x86_64-elf-addr2line}
-[ -r "$kernel" ] || { echo "bklread: no $kernel" >&2; exit 1; }
-[ -r "$profile" ] || { echo "bklread: no $profile" >&2; exit 1; }
-command -v "$a2l" > /dev/null || { echo "bklread: no $a2l; set ADDR2LINE" >&2; exit 1; }
+[ -r "$kernel" ] || { echo "kernprofread: no $kernel" >&2; exit 1; }
+[ -r "$profile" ] || { echo "kernprofread: no $profile" >&2; exit 1; }
+command -v "$a2l" > /dev/null || { echo "kernprofread: no $a2l; set ADDR2LINE" >&2; exit 1; }
 
 # addr2line -a gives each address, padded with zeros, then its function and
 # its line; the profile writes an address without them.

@@ -35,7 +35,7 @@
  * other threads do; that needs four processors.
  *
  * With the word `calls` among the arguments after PAUSE, on Rach2, the
- * woken thread, named `wakewaiter`, is the one thread debugfs's bkl/calls
+ * woken thread, named `wakewaiter`, is the one thread debugfs's `calls`
  * counts during the wake rows (`thread wakewaiter`, debugfs(5)), and the
  * file is printed after them, each line after "calls: "; debugfs is
  * mounted on /sys/kernel/debug first when it is not there. Linux has no
@@ -356,9 +356,9 @@ static void *load(void *arg)
     return NULL;
 }
 
-#define CALLS_FILE "/sys/kernel/debug/bkl/calls"
+#define CALLS_FILE "/sys/kernel/debug/calls"
 
-/** Write `text` to bkl/calls, mounting debugfs first when the file is not
+/** Write `text` to CALLS_FILE, mounting debugfs first when the file is not
  * there: 0, or -1 where there is no such file, as on Linux. */
 static int calls_write(const char *text)
 {
@@ -375,14 +375,14 @@ static int calls_write(const char *text)
     return fclose(f) == 0 ? 0 : -1;
 }
 
-/** Print bkl/calls, each line after "calls: ". */
+/** Print CALLS_FILE, each line after "calls: ". */
 static void calls_print(void)
 {
     char line[256];
     FILE *f = fopen(CALLS_FILE, "r");
 
     if (!f) {
-        fail("open bkl/calls");
+        fail("open " CALLS_FILE);
     }
     while (fgets(line, sizeof line, f)) {
         printf("calls: %s", line);
@@ -782,7 +782,7 @@ int main(int argc, char **argv)
     idle_open();
     set_calls();
     if (calls && calls_write("thread wakewaiter\n") != 0) {
-        printf("wakemusl: no bkl/calls\n");
+        printf("wakemusl: no " CALLS_FILE "\n");
         calls = 0;
     }
     wake_row("futex wake", WAKE_FUTEX);
@@ -793,7 +793,7 @@ int main(int argc, char **argv)
     if (calls) {
         calls_print();
         if (calls_write("all\n") != 0) {
-            fail("write bkl/calls");
+            fail("write " CALLS_FILE);
         }
     }
     if (loaded) {
