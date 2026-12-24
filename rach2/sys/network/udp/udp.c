@@ -418,7 +418,7 @@ static int udp_route6(const struct socket *sock, net_addr_t *dst, const struct n
         if (dst->scope && dst->scope != (uint32_t)opt->ifindex) {
             return -EINVAL;
         }
-        if (!netdev_by_index(opt->ifindex)) {
+        if (!socket_iface6(sock, opt->ifindex)) {
             return -ENODEV;
         }
         dst->scope = (uint32_t)opt->ifindex;
@@ -443,11 +443,11 @@ static int udp_route6(const struct socket *sock, net_addr_t *dst, const struct n
  * Choose the source of a datagram from `sock` to the IPv4 `dst` under the
  * control messages `opt`, into `*from`, and the interface it must leave by,
  * 0 for any, into `*oif`, as `udp_tx` says: IP_PKTINFO's interface, which
- * must exist, else SO_BINDTODEVICE's, else for a group IP_MULTICAST_IF's;
- * and its source, which must be this machine's, or with none the socket's
- * bound address, else for a group IP_MULTICAST_IF's (`net_addr_mcast4`), as
- * Linux's udp_sendmsg chooses them. Returns 0 or a negative errno. The caller
- * is in a bracket.
+ * must be one of the socket's namespace, else SO_BINDTODEVICE's, else for a
+ * group IP_MULTICAST_IF's; and its source, which must be this machine's, or
+ * with none the socket's bound address, else for a group IP_MULTICAST_IF's
+ * (`net_addr_mcast4`), as Linux's udp_sendmsg chooses them. Returns 0 or a
+ * negative errno. The caller is in a bracket.
  */
 static int udp_route4(const struct socket *sock, net_addr_t dst, const struct net_txopt *opt,
                       net_addr_t *from, int *oif)
@@ -456,7 +456,7 @@ static int udp_route4(const struct socket *sock, net_addr_t dst, const struct ne
 
     *oif = sock->bound_device;
     if (opt && opt->ifindex) {
-        if (!netdev_by_index(opt->ifindex)) {
+        if (!socket_iface6(sock, opt->ifindex)) {
             return -ENODEV;
         }
         *oif = opt->ifindex;

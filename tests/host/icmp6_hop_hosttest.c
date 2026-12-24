@@ -308,6 +308,13 @@ struct netdev *netdev_at(int n)
     return n == 0 ? &card : n == 1 ? &card2 : 0;
 }
 
+/** The cards alone, since every socket here is of the first namespace. */
+struct netdev *socket_iface6(const struct socket *s, int ifindex)
+{
+    (void)s;
+    return netdev_by_index(ifindex);
+}
+
 void rtc_realtime(int64_t *seconds, int64_t *nanoseconds)
 {
     *seconds = *nanoseconds = 0;

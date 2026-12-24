@@ -103,7 +103,10 @@ An IPv6 socket there names the namespace's interfaces alone: a group join,
 an
 .Dv IPV6_PKTINFO
 interface and a scope id that name another namespace's interface fail with
-.Er ENODEV .
+.Er ENODEV ,
+as the
+.Dv IP_PKTINFO
+interface of an IPv4 send does.
 A packet socket there binds to, sends by and receives from the namespace's
 interfaces alone, and Rach2's own
 .Xr ping 2

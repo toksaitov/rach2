@@ -73,18 +73,19 @@ void udp_error(net_addr_t local, net_addr_t remote, net_addr_t offender, const u
  * (`pmtudisc`): in fragments past the route's MTU, or refused; with its
  * IP_TTL and IP_TOS, or those `opt` gives in `hlim` and `tclass`; and from
  * the source and by the interface of `opt`'s IP_PKTINFO when it names
- * them, the source an address of this machine and the interface one that
- * exists, which goes before SO_BINDTODEVICE, as Linux's ip_cmsg_send has
- * them go. A datagram to a group leaves with IP_MULTICAST_TTL in place of
- * IP_TTL, by IP_MULTICAST_IF's interface when neither names one, and from
- * its address when the socket is bound to none and `opt` gives none.
+ * them, the source an address of this machine and the interface one of the
+ * socket's network namespace, which goes before SO_BINDTODEVICE, as Linux's
+ * ip_cmsg_send has them go. A datagram to a group leaves with
+ * IP_MULTICAST_TTL in place of IP_TTL, by IP_MULTICAST_IF's interface when
+ * neither names one, and from its address when the socket is bound to none
+ * and `opt` gives none.
  *
  * Returns what `ip_tx_opts` or `ip6_tx_opts` returned: 0 when the datagram
  * left, went onto the loopback backlog or waits for ARP, and a negative errno
  * for what the caller must hear about, -EINVAL among them for a source of
  * `opt` that is not this machine's or an interface that disagrees, and
- * -ENODEV for an interface of `opt` that does not exist. A
- * payload past UDP_PAYLOAD_MAX, or UDP6_PAYLOAD_MAX over IPv6, is
+ * -ENODEV for an interface of `opt` that the socket's namespace does not
+ * have. A payload past UDP_PAYLOAD_MAX, or UDP6_PAYLOAD_MAX over IPv6, is
  * -EMSGSIZE. Enters a bracket itself (`net_enter`).
  */
 int udp_tx(const struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, uint8_t *dgram,

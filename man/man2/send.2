@@ -73,7 +73,8 @@ a
 .Vt struct in_pktinfo ,
 gives in
 .Va ipi_ifindex ,
-when not 0, the interface to leave by, which must exist, and in
+when not 0, the interface to leave by, which must be one of the socket's
+network namespace, and in
 .Va ipi_spec_dst ,
 when not 0, the source, which must be an address of this machine; a
 socket bound to the wildcard address so answers from the address that

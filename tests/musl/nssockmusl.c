@@ -30,9 +30,9 @@
  *
  * `nss-name`: what the first namespace alone has, the other's sockets cannot
  * name: a bind to 10.75.0.1 or fd75::1 is EADDRNOTAVAIL, a connect to a host
- * there ENETUNREACH, SO_BINDTODEVICE of nsa0 and IP_PKTINFO with its index
- * ENODEV, and a send by a socket bound to that index fails and leaves by no
- * TUN.
+ * there ENETUNREACH, SO_BINDTODEVICE of nsa0 and IP_PKTINFO with its index,
+ * a UDP socket's too, ENODEV, and a send by a socket bound to that index
+ * fails and leaves by no TUN.
  *
  * `nss-recv`: an echo reply of each family written into one namespace's TUN
  * reaches that namespace's raw and ICMP datagram sockets once each and none
@@ -524,8 +524,9 @@ static int bind_device(int s, const char *name)
                       name ? (socklen_t)strlen(name) + 1 : 1);
 }
 
-/** Send the echo request `m` on the IPv4 socket `s` to 10.77.0.2 with
- * IP_PKTINFO naming the interface `index`: what sendmsg returned. */
+/** Send the ECHO bytes at `m` on the IPv4 socket `s` to 10.77.0.2, port 9 for
+ * a UDP one, with IP_PKTINFO naming the interface `index`: what sendmsg
+ * returned. */
 static int send_by_index(int s, const unsigned char *m, int index)
 {
     union {
@@ -544,7 +545,7 @@ static int send_by_index(int s, const unsigned char *m, int index)
     info.ipi_ifindex = index;
     iov.iov_base = (void *)(size_t)m;
     iov.iov_len = ECHO;
-    msg.msg_namelen = addr_of(&to, "10.77.0.2", 0);
+    msg.msg_namelen = addr_of(&to, "10.77.0.2", 9);
     msg.msg_name = &to;
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
@@ -558,6 +559,23 @@ static int send_by_index(int s, const unsigned char *m, int index)
     return (int)sendmsg(s, &msg, 0);
 }
 
+/** `nss-name` for the IP_PKTINFO of a UDP socket of the other namespace, with
+ * the indexes `names` takes. */
+static void udp_names(int theirs, int ours)
+{
+    static const struct kind udp = {"a UDP socket", AF_INET, SOCK_DGRAM, IPPROTO_UDP};
+    static const unsigned char m[ECHO];
+    int s = open_in(&udp, OTHER);
+
+    if (s < 0) {
+        return;
+    }
+    if (send_by_index(s, m, theirs) != -1 || errno != ENODEV || send_by_index(s, m, ours) != ECHO) {
+        miss(udp.name, "IP_PKTINFO was not ENODEV for nsa0 or did not send by nsb0");
+    }
+    close(s);
+}
+
 /** `nss-name`: a socket of the other namespace names nothing of the first's,
  * whose TUN nsa0 has the index `theirs` and nsb0 `ours`. */
 static void names(int theirs, int ours)
@@ -567,6 +585,7 @@ static void names(int theirs, int ours)
     socklen_t len;
     int k, s;
 
+    udp_names(theirs, ours);
     for (k = 0; k < KINDS; k++) {
         const struct kind *kind = &kinds[k];
 
