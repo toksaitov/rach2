@@ -2333,7 +2333,7 @@ fd_entry_t *fd_get(fd_table_t *table, int fd)
 
 int fd_peek(const struct process *p, int fd, fd_entry_t *out, int ref)
 {
-    uint32_t flags;
+    uint32_t flags = 0;
     fd_table_t *table = fd < 0 ? NULL : fd_table_lock_of(p, &flags);
     int rc = -EBADF;
 
@@ -2365,7 +2365,7 @@ int fd_entry_open(const fd_entry_t *e)
 
 int fd_next_open(const struct process *p, int from)
 {
-    uint32_t flags;
+    uint32_t flags = 0;
     fd_table_t *table = from < 0 ? NULL : fd_table_lock_of(p, &flags);
     int fd, found = -1;
 

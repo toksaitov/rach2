@@ -322,7 +322,7 @@ static uint8_t *raw_batch_take(uint32_t *sectors, uint32_t want, block_device_t 
 {
     uint32_t most = block_max_sectors(device);
     uint32_t n = want < most ? want : most, flags;
-    uint8_t *batch = 0;
+    uint8_t *batch;
     int pooled, taken = 0;
 
     if (n > RAW_BATCH_SECTORS) {
@@ -3194,7 +3194,7 @@ static int window_hold(const struct devfs_entry *dev, uint32_t rdev, int flags)
     const struct disk_window *w = raw_window_of(dev);
     int writes = (flags & 3) != 0 && raw_write_window(dev), rc = 0;
     block_device_t *backing;
-    uint64_t first, last;
+    uint64_t first = 0, last = 0;
     struct disk *d;
     uint32_t irq;
 
