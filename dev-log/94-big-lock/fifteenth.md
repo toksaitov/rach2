@@ -55,7 +55,11 @@ Each ran once in guests of four processors with their disks in memory, on 1f0444
 | `ofdprobe` | passes |
 | The host tests `mm`, `mmnotify`, `corefile`, `pipe_copy`, `pin`, `lockdep`, `unix`, `ext2_reserve`, `wait_queue` | pass |
 
-Eight host tests do not compile at the closed head, since names and arguments that they model changed with the mappings and the files in memory: `tmpfs`, `filemap`, `open`, `procfs`, `i915_gem`, `devmap`, `zapspaces` and `paging`. 6fcc356ee and dd029e58c mend them for the next version. The joined code has so been judged by reading, by its authors' cases and by the guests above.
+Eight host tests do not compile at the closed head, since names and arguments that they model changed with the mappings and the files in memory: `tmpfs`, `filemap`, `open`, `procfs`, `i915_gem`, `devmap`, `zapspaces` and `paging`. 6fcc356ee and dd029e58c mend them for the next version. The mended tests, taken alone over the kernel of b3ce548b3, compiled and gave this:
+
+* `open`, `procfs`, `i915_gem`, `devmap`, `devmap64`, `zapspaces` and `paging` pass.
+* `filemap` failed in 3 checks and `tmpfs` in 10, each of which expected what the kernel did under the big lock: shared anonymous memory on the list of mappings, which its own table now counts; a cut of a page past the size of a file in memory, which only a disk file's table can hold; two waits of a judgement beside a change of the access list, where the change time now has a counted change of its own; and give-ways between the leaves of a freed file, where one now follows each leaf.
+* 5280ee8f8 brings these rows to the kernel as it is, and both pass. Each of four breaks of the kernel's code makes them fail: no cut at a shrink, no cut of a disk file's page past the size, an access list changed without the count, and a released mapping left on the list.
 
 The manager tried b365e23ec, the head before those two parts, on the LENOVO alone. A later start of Steam was drawn after 7.51 to 7.59 s, as on the fourteenth, and wrote 25.3 MiB up to its window in place of 36.9 (#6899 at 07:26).
 
