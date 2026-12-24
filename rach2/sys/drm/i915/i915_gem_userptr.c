@@ -63,9 +63,8 @@ void i915_gem_userptr_put_pages(struct drm_i915_gem_object *obj)
  * and with them the frames, until the work is done, as Linux keeps the
  * pinned pages of a busy object. Then the frames are let go, or, while a
  * pin still holds them, marked stale, to go with its last. Does not sleep,
- * and its clears and unbinds give no way (`i915_ggtt_clear_range`), since
- * a notifier's caller holds the big lock between a change to the regions
- * and its change to the page tables.
+ * and its clears and unbinds give no way (`i915_ggtt_clear_range`), as a
+ * notifier's callback must not.
  */
 static void userptr_revoke(struct drm_i915_gem_object *obj)
 {
@@ -248,7 +247,8 @@ int32_t i915_gem_userptr_get_pages(struct drm_i915_gem_object *obj)
             return -EAGAIN;
         }
     }
-    if (!obj->userptr.range.mm || !current_proc || current_proc->mm != obj->userptr.range.mm) {
+    if (!mmn_live(&obj->userptr.range) || !current_proc ||
+        current_proc->mm != obj->userptr.range.mm) {
         return -EFAULT;
     }
     mm = obj->userptr.range.mm;
@@ -302,13 +302,13 @@ int32_t i915_gem_userptr_get_pages(struct drm_i915_gem_object *obj)
         for (i = 0; i < n; i++) {
             frame_unpin(frames[i]);
         }
-        if (!obj->userptr.range.mm) {
+        if (!mmn_live(&obj->userptr.range)) {
             break;
         }
     }
     kfree(files);
     kfree(frames);
-    return obj->userptr.range.mm ? -EAGAIN : -EFAULT;
+    return mmn_live(&obj->userptr.range) ? -EAGAIN : -EFAULT;
 }
 
 /* The notifier's list is kept under the big lock (mm/notify.h). */
