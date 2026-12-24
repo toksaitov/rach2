@@ -239,8 +239,8 @@ static __inline__ uint64_t block_sectors(const block_device_t *device)
 /**
  * Give `device` the size `sectors` for readers of `block_sectors`, with
  * interrupts off, so that no reader in an interrupt of this processor
- * spins on the odd count. The driver's lock lets one writer of a device in
- * at a time; x86 keeps stores in order, so no fence is needed.
+ * spins on the odd count. Writers of one device are serialized by its
+ * driver's lock; x86 keeps stores in order, so no fence is needed.
  */
 static __inline__ void block_set_sectors(block_device_t *device, uint64_t sectors)
 {

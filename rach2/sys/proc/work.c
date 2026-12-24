@@ -17,7 +17,6 @@
 #include "percpu.h"
 #include "process.h"
 #include "sched.h"
-#include "smp.h"
 #include "wait_queue.h"
 
 /* The most threads of a queue that is not ordered, each some KERNEL_STACK_SIZE

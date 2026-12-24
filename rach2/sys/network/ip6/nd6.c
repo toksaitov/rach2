@@ -10,7 +10,6 @@
 #include "../../lib/krandom.h"
 #include "../../lib/ksha256.h"
 #include "../../mm/kheap.h"
-#include "../../proc/smp.h"
 #include "../../klog.h"
 #include "../../timer.h"
 #include "nd6.h"

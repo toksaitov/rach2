@@ -15,7 +15,7 @@
 #include "../lib/refcount.h"
 #include "../lib/rbtree.h"
 #include "sched.h"
-#include "smp.h"
+#include "percpu.h"
 #include "tgroup.h"
 #include "ptrace.h"
 #include "seccomp.h"
@@ -1891,21 +1891,15 @@ static void kthread_start(void)
 /**
  * The architecture lays the stack out as its `switch_context` finds it
  * (`arch_context_init`), returning first to `kthread_start`, which runs the
- * switch's tail and then `entry_point`. The thread begins without the big
- * lock; one whose work still needs it takes it first and keeps it, but while
- * it sleeps.
+ * switch's tail and then `entry_point`.
  *
  * The thread defers the tick's switch to its sleeps and service points
  * (`no_tick_switch`), as a Linux kernel thread does without
- * CONFIG_PREEMPTION: an interrupt in the middle of the work of one that
- * holds the big lock would otherwise switch it with state that only that lock
- * guards half changed, and the switch lets the lock go.
+ * CONFIG_PREEMPTION.
  */
 void setup_process_stack(process_t *proc, void (*entry_point)(void))
 {
     proc->no_tick_switch = 1;
-    proc->bkl_depth = 0;
-    proc->bkl_frames = 0;
     proc->kthread_entry = entry_point;
     arch_context_init(proc, kthread_start);
 }

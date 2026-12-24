@@ -48,7 +48,6 @@
 #include "../proc/mutex.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
-#include "../proc/smp.h"
 #include "../proc/tgroup.h"
 
 /* Dirty buffers linked both ways, the latest to go dirty at the head. */

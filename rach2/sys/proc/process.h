@@ -109,7 +109,7 @@ struct fs_struct {
     struct vfs_mount *root_mnt;
     void *root_node;
     /* The changes of the two directories and the path, under the lock
-     * (`vfs_dirs_store`), for a cached walk. */
+     * (`vfs_dirs_store`), for a walk that takes none. */
     struct walk_count dirs;
     /* The path that root had at its chroot, or NULL (vfs_dirs_store). */
     const char *root_name;
@@ -381,8 +381,8 @@ struct process {
     /* Job-control status pending for the parent's wait4: 0 = none, a Linux
      * WIFSTOPPED value ((stopsig<<8)|0x7f) when stopped, or 0xffff when
      * continued. Consumed (cleared) by a matching wait4(WUNTRACED/WCONTINUED)
-     * with a compare-and-exchange, since the wait does not hold the signal
-     * state's lock, under which a stop or an exit writes it.
+     * with a compare-and-exchange, since the wait does not take the signals'
+     * lock, under which a stop or an exit writes it.
      * This single slot has one event: a second transition (a stop just after
      * an unreaped continue, or the reverse) supersedes the first, so a parent
      * that does not reap promptly can miss one stop or continue report. */
@@ -932,13 +932,10 @@ struct process {
 
     /* The processor whose run queue the process is on, which is the one it
      * runs on while it runs (it is that processor's `current`) and the one
-     * it last ran on after; the processors it may run on, a bit for each,
-     * as sched_setaffinity(2) sets them and a fork passes them on; and its
-     * own depth in the big lock, saved when it switches away and taken back
-     * by the switch's tail when it runs again (sched.c). */
+     * it last ran on after; and the processors it may run on, a bit for each,
+     * as sched_setaffinity(2) sets them and a fork passes them on (sched.c). */
     int cpu;
     uint64_t affinity;
-    int bkl_depth;
     /* 1 from its selection until the switch away from it has saved its
      * registers, as Linux's `on_cpu`: set by the processor that switches to
      * it, cleared with a release store by the next thread's tail on the
@@ -949,10 +946,6 @@ struct process {
      * whose tail drops the processor's reference to the record, as for
      * Linux's TASK_DEAD. */
     volatile uint32_t task_dead;
-    /* The interrupt and system call frames on its kernel stack, newest in
-     * bit 0: 1 for one whose router took the big lock, which `isr_leave`
-     * gives back, 0 for one that ran without it (smp.h, `bkl_frame_push`). */
-    uint32_t bkl_frames;
     /* What a kernel thread runs after its first switch's tail
      * (`setup_process_stack`). */
     void (*kthread_entry)(void);
@@ -960,7 +953,7 @@ struct process {
     /* Ready-list links, owned by sched.c; current and idle tasks are absent. */
     struct process *ready_prev, *ready_next;
     int ready_linked;
-    /* Index links, owned by process.c under the list's lock: by pid,
+    /* Index links, owned by process.c under `tasklist_lock`: by pid,
      * by process group and by session (`proc_share_group`), and by parent
      * of a leader and by tracer (`proc_set_parent`, `proc_set_tracer`),
      * which a record whose key is 0 is not in. */
@@ -2253,14 +2246,13 @@ void deliver_signals(struct isr_params *tf);
 int signal_return_work(const struct isr_params *tf);
 
 /**
- * Save the running thread's kernel registers in `old` and resume
- * `new_proc` where its last switch left it, or at the return its first
- * frame has (`setup_process_stack`, `arch_fork_frame`). It also gives the
- * processor `new_proc`'s kernel stack for the next entry from user mode
- * and its thread pointer, and loads its page directory when the processor
- * has another loaded. `schedule` calls it with interrupts off and the big
- * lock held. Defined in switch.s on i686 and in context.c, with switch.s,
- * on x86-64.
+ * Save the running thread's kernel registers in `old` and resume `new_proc`
+ * where its last switch left it, or at the return its first frame has
+ * (`setup_process_stack`, `arch_fork_frame`). It also gives the processor
+ * `new_proc`'s kernel stack for the next entry from user mode and its thread
+ * pointer, and loads its page directory when the processor has another loaded.
+ * `schedule` calls it with interrupts off. Defined in switch.s on i686 and in
+ * context.c, with switch.s, on x86-64.
  */
 extern void switch_context(process_t *old, process_t *new_proc);
 
@@ -2268,7 +2260,7 @@ extern void switch_context(process_t *old, process_t *new_proc);
  * into `entry_point` with interrupts off. */
 void setup_process_stack(process_t *proc, void (*entry_point)(void));
 
-/** A kernel thread named `name` that begins at `entry` with interrupts off
+/** A kernel thread named `name` that begins at `entry`, with interrupts off
  * (`setup_process_stack`), made ready; NULL when no
  * record or stack can be had. */
 process_t *kthread_create(const char *name, void (*entry)(void));

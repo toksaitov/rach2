@@ -17,7 +17,6 @@
 #include "../watchdog.h"
 #include "../audio/asound.h"
 #include "../evdev.h"
-#include "../proc/smp.h"
 
 /* A path component as a (pointer, length) slice; the path is not modified. */
 struct comp {

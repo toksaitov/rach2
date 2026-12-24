@@ -1,6 +1,6 @@
 /*
- * smp.c: the big lock, the requests one processor leaves another, and the
- * start of the processors past the first, as smp.h describes them.
+ * smp.c: the requests one processor leaves another, and the start of the
+ * processors past the first, as smp.h describes them.
  */
 
 #include "smp.h"
@@ -25,29 +25,6 @@
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
 #include "../mm/pressure.h"
-
-/* The big lock's word: 1 while a processor holds it. Which one does is in
- * the records: the one whose `bkl_depth` is above 0. */
-static volatile unsigned int bkl_word;
-
-/* The processor that has waited long enough to go next, as its number plus
- * one, 0 for none (`bkl_acquire`). */
-static volatile unsigned int bkl_claim;
-
-/* A loan of the big lock (`bkl_lend`): the borrowing processor's number plus
- * one, with BKL_LENT_TAKEN set once it holds the lock, or 0 for none. The
- * word stays set through a loan, so no other processor takes the lock
- * between the lender's hold and the borrower's, or between the borrower's
- * and the lender's again. */
-static volatile unsigned int bkl_lent;
-#define BKL_LENT_TAKEN 0x80000000u
-
-/* The spins after which a waiter claims the big lock, and the times a waiter
- * sees the lock free and unclaimed by it before it passes over the claim. The
- * second covers a claimant that does not run, since under a hypervisor a
- * virtual processor can be off the machine. */
-#define BKL_CLAIM_AFTER 4096u
-#define BKL_PASS_AFTER  (1u << 16)
 
 /* One sender of requests at a time: a TLB request, a barrier, a page
  * directory to give up or a function to run. Each processor has one slot of
@@ -113,249 +90,6 @@ const char *smp_ipi_name(int kind)
     return kind >= 0 && kind < SMP_IPI_KINDS ? ipi_names[kind] : "?";
 }
 
-/**
- * Spin until the big lock is free and take it, answering this processor's
- * requests meanwhile, since the holder may be waiting for the answer to its
- * own. Interrupts are off.
- *
- * An exchange alone favours the processor that last had the lock's cache
- * line, such as the holder's hyperthread, and can pass over the others for
- * seconds, while a process queued on a spinning processor waits as long. So a
- * waiter past `BKL_CLAIM_AFTER` spins claims the lock, and the others leave it
- * to the claimant.
- *
- * A lock that is free, unclaimed and not lent is taken at once, with no wait
- * to account and so no reading of the clock, as Linux's queued_spin_lock
- * takes a free lock with one exchange and leaves the rest to its slow path
- * (include/asm-generic/qspinlock.h:107-114): under QEMU's emulator the two
- * readings cost more than the rest of the take.
- */
-static void bkl_acquire(struct percpu *cpu)
-{
-    unsigned int me = (unsigned int)arch_cpu_id() + 1u;
-    uint32_t spins = 0, passed = 0;
-
-    if (!bkl_word && !bkl_claim && bkl_lent != me && arch_atomic_xchg(&bkl_word, 1u) == 0) {
-        return;
-    }
-    cpu->bkl_waiting = 1;
-    for (;;) {
-        unsigned int claim = bkl_claim;
-
-        if (bkl_lent == me && arch_atomic_cmpxchg(&bkl_lent, me, me | BKL_LENT_TAKEN) == me) {
-            break; /* lent: the word is the lender's, and stays set */
-        }
-        if (!bkl_word && (claim == 0 || claim == me || ++passed >= BKL_PASS_AFTER) &&
-            arch_atomic_xchg(&bkl_word, 1u) == 0) {
-            break;
-        }
-        smp_service();
-        (void)smp_stop_nmi(); /* a stop, since no spinlock is held here */
-        arch_relax();
-        if (spins < BKL_CLAIM_AFTER) {
-            spins++;
-        } else if (claim == 0) {
-            (void)arch_atomic_cmpxchg(&bkl_claim, 0u, me);
-        }
-    }
-    if (bkl_claim == me) {
-        (void)arch_atomic_cmpxchg(&bkl_claim, me, 0u);
-    }
-    cpu->bkl_waiting = 0;
-}
-
-void bkl_enter(void)
-{
-    uint32_t flags = kirq_save();
-    struct percpu *cpu = this_cpu();
-
-    if (cpu->bkl_depth == 0) {
-        lockdep_bkl_acquire((uintptr_t)(const char *)__builtin_return_address(0));
-        bkl_acquire(cpu);
-    }
-    cpu->bkl_depth++;
-    kirq_restore(flags);
-}
-
-int bkl_held(void)
-{
-    uint32_t flags = kirq_save();
-    int held = this_cpu()->bkl_depth > 0;
-
-    kirq_restore(flags);
-    return held;
-}
-
-/**
- * Whether the running thread may spin for a sleeping lock (`sched_spin_on`):
- * it holds no big lock, or no other processor has claimed it and processor
- * `cpu`, whose thread holds the sleeping lock, is not waiting for it, which
- * that processor marks before its wait (`bkl_acquire`). With `cpu` -1 only
- * the claim counts. A spinner that holds the big lock otherwise keeps it
- * from the thread it waits for, and from every processor that claims it.
- */
-int bkl_spin_ok(int cpu)
-{
-    if (!bkl_held()) {
-        return 1;
-    }
-    return bkl_claim == 0 && (cpu < 0 || cpu >= NR_CPUS || !cpu_table[cpu].bkl_waiting);
-}
-
-int bkl_try_enter(void)
-{
-    struct percpu *cpu = this_cpu();
-
-    if (cpu->bkl_depth == 0) {
-        if (bkl_word || bkl_claim != 0 || arch_atomic_xchg(&bkl_word, 1u) != 0) {
-            return 0;
-        }
-    }
-    cpu->bkl_depth++;
-    return 1;
-}
-
-/** Let go of the lock this processor holds: give a loan back to its lender,
- * whose word stays set, or clear the word. Interrupts are off. */
-static void bkl_release(void)
-{
-    unsigned int me = (unsigned int)arch_cpu_id() + 1u;
-
-    if (bkl_lent == (me | BKL_LENT_TAKEN)) {
-        (void)arch_atomic_xchg(&bkl_lent, 0u);
-    } else {
-        (void)arch_atomic_xchg(&bkl_word, 0u);
-    }
-}
-
-void bkl_exit(void)
-{
-    uint32_t flags = kirq_save();
-    struct percpu *cpu = this_cpu();
-
-    if (cpu->bkl_depth <= 0) {
-        k_panic("bkl: an exit from the kernel without its entry");
-    }
-    if (--cpu->bkl_depth == 0) {
-        bkl_release();
-    }
-    kirq_restore(flags);
-}
-
-/** The word of frame records `bkl_frame_push` keeps for this processor's
- * entry under way; interrupts are off. */
-static uint32_t *bkl_frame_word(void)
-{
-    struct percpu *cpu = this_cpu();
-
-    return cpu->current ? &cpu->current->bkl_frames : &cpu->bkl_frames;
-}
-
-void bkl_frame_push(int locked)
-{
-    uint32_t *w = bkl_frame_word();
-
-    *w = (*w << 1) | (locked ? 1u : 0u);
-}
-
-int bkl_frame_pop(void)
-{
-    uint32_t *w = bkl_frame_word();
-    int locked = (int)(*w & 1u);
-
-    *w >>= 1;
-    return locked;
-}
-
-int bkl_frame_top(void)
-{
-    return (int)(*bkl_frame_word() & 1u);
-}
-
-int bkl_drop(void)
-{
-    struct percpu *cpu = this_cpu();
-    int depth = cpu->bkl_depth;
-
-    if (depth > 0) {
-        cpu->bkl_depth = 0;
-        bkl_release();
-    }
-    return depth;
-}
-
-void bkl_take(int depth)
-{
-    struct percpu *cpu = this_cpu();
-
-    if (depth > 0) {
-        lockdep_bkl_acquire((uintptr_t)(const char *)__builtin_return_address(0));
-        bkl_acquire(cpu);
-        cpu->bkl_depth = depth;
-    }
-}
-
-int bkl_pause(void)
-{
-    uint32_t flags;
-    int depth;
-
-    if (!kirq_enabled() || in_interrupt()) {
-        return 0;
-    }
-    flags = kirq_save();
-    depth = bkl_drop();
-    kirq_restore(flags);
-    return depth;
-}
-
-void bkl_resume(int depth)
-{
-    uint32_t flags;
-
-    if (depth > 0) {
-        flags = kirq_save();
-        bkl_take(depth);
-        kirq_restore(flags);
-    }
-}
-
-void bkl_yield(void)
-{
-    struct percpu *cpu = this_cpu();
-    unsigned int claim = bkl_claim;
-
-    if (cpu->bkl_depth > 0 && claim != 0 && claim != (unsigned int)arch_cpu_id() + 1u) {
-        bkl_take(bkl_drop());
-    }
-}
-
-int bkl_lend(int cpu, const struct process *thread)
-{
-    unsigned int to = (unsigned int)cpu + 1u, lent;
-    struct percpu *them;
-
-    if (this_cpu()->bkl_depth <= 0 || cpu < 0 || cpu >= NR_CPUS || cpu == (int)arch_cpu_id()) {
-        return 0;
-    }
-    them = &cpu_table[cpu];
-    if (!them->bkl_waiting || them->current != thread ||
-        arch_atomic_cmpxchg(&bkl_lent, 0u, to) != 0u) {
-        return 0;
-    }
-    for (;;) {
-        lent = bkl_lent;
-        if (lent == 0u) {
-            return 1; /* given back */
-        }
-        if (lent == to && !them->bkl_waiting && arch_atomic_cmpxchg(&bkl_lent, to, 0u) == to) {
-            return 0; /* withdrawn: it stopped waiting before it took the loan */
-        }
-        smp_service();
-        arch_relax();
-    }
-}
-
 int smp_cpu_count(void)
 {
     return cpus_online;
@@ -363,12 +97,10 @@ int smp_cpu_count(void)
 
 int smp_serialized(void)
 {
-    struct percpu *cpu = this_cpu();
-
     if (k_panicking()) {
         return 1;
     }
-    return !cpu->in_nmi && (cpu->bkl_depth > 0 || cpus_online < 2);
+    return !this_cpu()->in_nmi && cpus_online < 2;
 }
 
 /**
@@ -532,7 +264,7 @@ static void tlb_wait(void)
  * thread that kept the space loaded, is not interrupted: it is marked to
  * load the space again at its next switch to one of its threads
  * (`space_stale`), as Linux skips a processor in lazy TLB mode. The switch
- * no longer holds the big lock, so the mark is a handshake: the mark, a full
+ * may come meanwhile, so the mark is a handshake: the mark, a full
  * barrier, and a second read of that processor's `current`, against the
  * switch's store of `current`, the full barrier of letting the run queues'
  * lock go, and its read of the mark (`switch_space`, context.c). Either the
@@ -549,8 +281,7 @@ static void tlb_wait(void)
  *
  * The records of other processors' current threads are read with
  * interrupts off, a read section of RCU, so a record read here stays until
- * the scan ends, whether or not the caller holds the big lock, as a fault's
- * copy-on-write break does not.
+ * the scan ends.
  */
 static void tlb_shoot(const struct page_dir *const *dirs, int n, uintptr_t start, uintptr_t end)
 {
@@ -802,7 +533,7 @@ int smp_stop_nmi(void)
  * process 0's thread group, file system record and descriptor table, so
  * that code which reads the current process's finds them. It runs only on
  * `cpu`, and its floating-point area is never used: the switch leaves the
- * registers alone around it. It holds no big lock (`sched_idle_loop`).
+ * registers alone around it (`sched_idle_loop`).
  */
 static process_t *smp_idle_task(int cpu)
 {
@@ -836,7 +567,6 @@ static process_t *smp_idle_task(int cpu)
     p->waiter.proc = p;
     p->cpu = cpu;
     p->affinity = (uint64_t)1 << cpu;
-    p->bkl_depth = 0;
     return p;
 }
 

@@ -351,7 +351,6 @@ static int itco_status(struct itco *t)
 #include "../../lib/spinlock.h"
 #include "../../proc/process.h"
 #include "../../proc/sched.h"
-#include "../../proc/smp.h"
 #include "../../proc/wait_queue.h"
 #include "../../timer.h"
 #include "../arch.h"

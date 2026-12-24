@@ -38,8 +38,8 @@
 /* Nonzero while the scheduler is on (`sched_enable`). */
 static volatile int _sched_enabled = 0;
 
-/* The lock of every run queue. The big lock and a thread's own lock
- * (`pi_lock`) precede it; interrupts cannot see partial links. */
+/* The lock of every run queue. A thread's own lock (`pi_lock`) precedes it;
+ * interrupts cannot see partial links. */
 static struct spinlock sched_lock = SPINLOCK_INIT_NAMED("sched_lock");
 
 /* Each processor's list of ready real-time threads; the ordinary threads
@@ -2665,14 +2665,6 @@ void sched_slice_rearm(void)
  * lock is let go before the switch, since the incoming process does not
  * return here to let it go.
  *
- * The big lock does not cross the switch. The outgoing thread's depth is
- * its own: it is saved in its record and the lock let go, and the tail
- * takes the lock back at the incoming thread's own depth, none for the
- * idle task or a thread switched away outside the lock. So a processor
- * that goes idle or runs a thread that holds nothing keeps the lock from
- * no one, as Linux 2.6's `release_kernel_lock` and `reacquire_kernel_lock`
- * gave it up around the switch.
- *
  * A thread with an address space selected after one without, the idle task
  * or a kernel thread, may find its page tables still loaded, so that no load
  * of CR3 orders the store of `current` before its reads in user mode. The
@@ -2783,7 +2775,6 @@ void schedule(void)
     if (old == cpu->idle) {
         sched_idle_leave(cpu);
     }
-    old->bkl_depth = bkl_drop();
     sched_wait_off_cpu(next);
     next->on_cpu = 1;
 
@@ -2825,16 +2816,14 @@ int sched_yield_alone(void)
 }
 
 /**
- * The outgoing thread's registers are saved once `switch_context` returns
- * here, so its pending moves complete (`affinity_complete`) and its `on_cpu`
- * clears, with the exchange's full barrier, before this thread takes the
- * big lock: a holder may be waiting for that `on_cpu`
- * (`sched_wait_off_cpu`). A thread that has ended (`proc_task_dead`) has
- * done with its record and its stack then, and the processor drops the
+ * The outgoing thread's registers are saved once `switch_context` returns here,
+ * so its pending moves complete (`affinity_complete`) and its `on_cpu` clears,
+ * with the exchange's full barrier: another processor may be waiting for that
+ * `on_cpu` (`sched_wait_off_cpu`). A thread that has ended (`proc_task_dead`)
+ * has done with its record and its stack then, and the processor drops the
  * reference it had for running it, as Linux's finish_task_switch drops a
  * TASK_DEAD task's (kernel/sched/core.c). The mark is read before `on_cpu`
- * clears, as there. A switch made outside `schedule`, which leaves no
- * outgoing thread and keeps the processor's depth, takes nothing.
+ * clears, as there. A switch made outside `schedule` leaves no outgoing thread.
  */
 void schedule_tail(void)
 {
@@ -2856,9 +2845,6 @@ void schedule_tail(void)
         }
     } else {
         sched_slice_rearm();
-    }
-    if (self->bkl_depth > 0 && cpu->bkl_depth == 0) {
-        bkl_take(self->bkl_depth);
     }
 }
 
@@ -2897,9 +2883,7 @@ void sched_wait_off_cpu(const process_t *p)
  * A wake that puts a process on this processor's queue kicks it, which
  * ends the wait's poll or sends the interprocessor interrupt that ends its
  * halt (`sched_ready_locked` asks for it, and the waker kicks once its locks
- * are let go). The
- * idle task holds no big lock: its selection and its halt need none, and a
- * thread it switches to takes the lock in its tail when it holds it.
+ * are let go).
  * Before each wait it runs the idle balance it was kicked for, or the decay
  * of blocked load a newly idle balance left it (`sched_idle_balance`), as
  * Linux's do_idle runs nohz_run_idle_balance.
@@ -2932,8 +2916,7 @@ void sched_idle_awake(void)
  * fault is not either: the call's code runs with interrupts on while its
  * own state is half changed, and `sys_exit`, for one, publishes the zombie
  * its parent may reap, kernel stack and all, before it calls `schedule`.
- * Nor is a kernel thread (`no_tick_switch`), whose work changes state that
- * only the big lock guards, which the switch lets go: Linux without
+ * Nor is a kernel thread (`no_tick_switch`): Linux without
  * CONFIG_PREEMPTION only sets TIF_NEED_RESCHED from the tick
  * (kernel/sched/core.c:1094) and switches a kernel thread where it calls
  * schedule or cond_resched (:7287), never on an interrupt's return to
@@ -3220,15 +3203,12 @@ void sched_take_preempt(void)
  * 3299). The switch is taken here as the exit would take it, with
  * interrupts off; `schedule` clears the request.
  *
- * `schedule` passes the big lock on only past a real switch, and a call on
- * a processor with nothing else queued has none to make, so the lock goes
- * first to any processor that has claimed it (`bkl_yield`). The switch is
- * taken only on a request, the tick's at the end of a slice or a wake's
- * that should run first (`sched_wake_preempt`), as Linux's cond_resched
- * tests TIF_NEED_RESCHED alone (kernel/sched/core.c:7287-7292). The caller
- * is at a point where it could have slept, which the soft-lockup detector
- * counts as a schedule (`watchdog_sched`), as Linux's cond_resched would
- * switch to the stopper thread the watchdog queued.
+ * The switch is taken only on a request, the tick's at the end of a slice or a
+ * wake's that should run first (`sched_wake_preempt`), as Linux's cond_resched
+ * tests TIF_NEED_RESCHED alone (kernel/sched/core.c:7287-7292). The caller is
+ * at a point where it could have slept, which the soft-lockup detector counts
+ * as a schedule (`watchdog_sched`), as Linux's cond_resched would switch to the
+ * stopper thread the watchdog queued.
  */
 void sched_service_point(void)
 {
@@ -3237,7 +3217,6 @@ void sched_service_point(void)
     lockdep_rcu_quiet((uintptr_t)(const char *)__builtin_return_address(0));
     rcu_qs();
     watchdog_sched();
-    bkl_yield();
     sched_take_preempt();
     kirq_restore(flags);
 }
@@ -3397,7 +3376,7 @@ int sched_spin_on(const process_t *owner, int cpu)
 {
     const volatile struct percpu *c;
 
-    if (!current_proc || current_proc->need_resched || !bkl_spin_ok(owner ? cpu : -1)) {
+    if (!current_proc || current_proc->need_resched) {
         return 0;
     }
     if (owner) {
@@ -3831,7 +3810,7 @@ static void idle_kicked_window(void)
 }
 
 /**
- * Wait with the big lock let go. The scheduler idle task polls with its
+ * Wait for an interrupt. The scheduler idle task polls with its
  * existing tick and interrupts on: the interrupt routers mark the poll kicked,
  * so its interrupt ends the poll before a halt can follow it. Only a poll
  * which finds no wake stops the tick for a halt. A stopped tick skips the
@@ -3844,7 +3823,7 @@ static void idle_kicked_window(void)
  * it to CPU_POLL_KICKED meanwhile (`smp_kick`). A kick that comes after the
  * poll finds it off and sends the interrupt that ends the halt. The poll
  * answers the requests other processors leave (`smp_service`), as a wait for
- * the big lock does, so that their interrupts, pending meanwhile, are taken
+ * a spinlock does, so that their interrupts, pending meanwhile, are taken
  * once at its end: taken one by one inside the poll, as Linux's poll_idle
  * takes them with interrupts on (drivers/cpuidle/poll_state.c:22-41), each
  * cost a guest's interrupt and its exits, and a churn of short processes,
@@ -3858,15 +3837,14 @@ static void idle_kicked_window(void)
  * past a kick was charged to the thread the processor switched to. A kicked
  * wait likewise lets interrupts in for one instruction before it returns, so
  * that one pending then, seen or not, is taken while the processor is still
- * marked idle, not after its caller waited for the big lock or switched
- * threads.
+ * marked idle, not after its caller switched threads.
  *
  * The length adapts as Linux 6.12.115's haltpoll governor adapts its own
  * (adjust_poll_limit, drivers/cpuidle/governors/haltpoll.c): a wait the halt
  * ended within IDLE_POLL_MAX_US doubles it, to at least IDLE_POLL_START_US,
  * and a longer one halves it, to 0 below IDLE_POLL_START_US. A processor whose
  * threads hand work back and forth, as a renderer's do, then takes each wake
- * in the poll, without an interrupt sent under the big lock, a halt and its
+ * in the poll, without an interrupt sent, a halt and its
  * exit; one whose waits exceed the maximum soon halts at once again. As Linux
  * polls only in a guest, so does this: on a machine of its own an interrupt
  * and a halt cost a few microseconds, and a poll the power of a busy
@@ -3953,35 +3931,33 @@ static void idle_halt(int stop_tick)
  *
  * Anything on the loopback backlog is delivered before the processor is parked,
  * and this returns without halting so the caller checks its condition again.
- * Every return without a halt, that one and a scheduler idle task's that
- * ready work cancels, lets a pending interrupt in for one instruction first
- * (`idle_kicked_window`), as a kicked halt does, so that it is not held
- * across the caller's next check, its selection or the incoming thread's
- * wait for the big lock, as Linux's `call_cpuidle` enables interrupts when
- * a reschedule request cancels the idle entry (kernel/sched/idle.c:144).
- * The drain's window, and that of ready work found before the marker, open
- * before the marker is set; that of ready work found once it is set opens
- * while the processor is still marked idle.
- * A backlog that another processor drains is left to it, and the wait halts:
- * a delivery that makes a process ready here wakes this processor.
- * Those datagrams are this machine's own, a delivery can be what makes a
- * process runnable, and nothing else is going to run to deliver them. A
- * call that sleeps inside, a blocking connect or a send that waits for the
- * peer's window, has put datagrams there that no system call's exit has
- * delivered yet, and they would otherwise wait for the timer. Interrupts are
- * off here, which is the discipline the drain needs, and a caller that is
- * about to halt holds nothing and is between operations, which is the state
- * the timer's drain relies on too.
+ * Every return without a halt, that one and a scheduler idle task's that ready
+ * work cancels, lets a pending interrupt in for one instruction first
+ * (`idle_kicked_window`), as a kicked halt does, so that it is not held across
+ * the caller's next check, its selection or the switch, as Linux's
+ * `call_cpuidle` enables interrupts when a reschedule request cancels the idle
+ * entry (kernel/sched/idle.c:144). The drain's window, and that of ready work
+ * found before the marker, open before the marker is set; that of ready work
+ * found once it is set opens while the processor is still marked idle. A
+ * backlog that another processor drains is left to it, and the wait halts: a
+ * delivery that makes a process ready here wakes this processor. Those
+ * datagrams are this machine's own, a delivery can be what makes a process
+ * runnable, and nothing else is going to run to deliver them. A call that
+ * sleeps inside, a blocking connect or a send that waits for the peer's window,
+ * has put datagrams there that no system call's exit has delivered yet, and
+ * they would otherwise wait for the timer. Interrupts are off here, which is
+ * the discipline the drain needs, and a caller that is about to halt holds
+ * nothing and is between operations, which is the state the timer's drain
+ * relies on too.
  *
- * The big lock is let go for the halt and taken again after it, so that the
- * other processors run kernel code meanwhile. A wake from another processor
- * that comes between the two is not lost either: the waker kicks this
- * processor (`smp_kick`), which ends a poll before the halt or else sends an
- * interrupt that is pending until the `sti` and ends the halt.
+ * A wake from another processor that comes between the check and the halt is
+ * not lost either: the waker kicks this processor (`smp_kick`), which ends a
+ * poll before the halt or else sends an interrupt that is pending until the
+ * `sti` and ends the halt.
  */
 void idle_wait_irq_off(void)
 {
-    int depth, scheduler_idle;
+    int scheduler_idle;
 
     if (ip_loop_drain_from(IP_LOOP_FROM_IDLE)) {
         idle_kicked_window();
@@ -3994,7 +3970,6 @@ void idle_wait_irq_off(void)
     }
     this_cpu()->idle_cycles = arch_cycles();
     this_cpu()->idle_wait = 1;
-    depth = bkl_drop();
     if (!scheduler_idle || !current_proc->need_resched) {
         if (scheduler_idle) {
             rcu_idle_enter();
@@ -4011,7 +3986,6 @@ void idle_wait_irq_off(void)
     } else {
         idle_kicked_window();
     }
-    bkl_take(depth);
     this_cpu()->idle_wait = 0;
 }
 
@@ -4023,22 +3997,15 @@ void idle_wait_irq_off(void)
  * than assuming the halt ended for its own reason. From the marker to the
  * `sti; hlt` interrupts are off, so the tick that ends the halt is the
  * first the marker can catch.
- *
- * The big lock is let go for the halt as in `idle_wait_irq_off`, with
- * interrupts off while it is let go and taken, since an interrupt handler
- * in between would take it at a depth that is not yet the processor's.
  */
 void idle_wait_irq_on(void)
 {
     uint32_t flags = kirq_save();
-    int depth;
 
     this_cpu()->idle_cycles = arch_cycles();
     this_cpu()->idle_wait = 1;
-    depth = bkl_drop();
     idle_halt(0);
     this_cpu()->idle_end_cycles = arch_cycles();
-    bkl_take(depth);
     this_cpu()->idle_wait = 0;
     kirq_restore(flags);
 }

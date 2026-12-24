@@ -13,7 +13,6 @@
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
 #include "../proc/process.h"
-#include "../proc/smp.h"
 
 /* A path buffer is one page from `kalloc_pages`, which has no header. */
 typedef char pathbuf_is_one_page[VFS_PATH_MAX == PAGE_SIZE ? 1 : -1];

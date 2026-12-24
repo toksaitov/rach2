@@ -27,7 +27,7 @@
 #include "../proc/mutex.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
-#include "../proc/smp.h"
+#include "../proc/percpu.h"
 #include "../proc/wait_queue.h"
 #include "../tty/pty.h"
 #include "../tty/tty.h"

@@ -39,7 +39,6 @@
 #include "../hrtimer.h"
 #include "../klog.h"
 #include "../pci.h"
-#include "../proc/smp.h"
 #include "../rtc.h"
 #include "../timer.h"
 #include "../udelay.h"

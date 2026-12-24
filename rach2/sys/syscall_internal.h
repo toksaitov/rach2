@@ -627,7 +627,7 @@ int32_t stream_writev(fd_entry_t *entry, const struct kernel_iovec *iov, uint32_
 /** Whether `e`, NULL for none, is a descriptor of a socket of the network, a
  * stream, datagram, raw, packet or netlink one, whose calls and last close
  * take the network's own locks. */
-int fd_net_unlocked(const fd_entry_t *e);
+int fd_is_net(const fd_entry_t *e);
 
 /* The flags of a receive that leaves what it reads queued, and of a send or a
  * receive that does not wait, as recv(2) takes them. */

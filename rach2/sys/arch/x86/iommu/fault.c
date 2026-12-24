@@ -30,7 +30,6 @@
 #include "../../../hrtimer.h"
 #include "../../../iommu.h"
 #include "../../../klog.h"
-#include "../../../proc/smp.h"
 #include "../../../rtc.h"
 #include "../../../timer.h"
 

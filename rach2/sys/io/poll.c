@@ -26,7 +26,6 @@
 #include "../proc/process.h"
 #include "../proc/wait_queue.h"
 #include "../proc/sched.h"
-#include "../proc/smp.h"
 #include "../tty/tty.h"
 #include "../rtc.h"
 #include "../timer.h"

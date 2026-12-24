@@ -12,7 +12,6 @@
 #include "../../proc/percpu.h"
 #include "../../proc/process.h"
 #include "../../proc/sched.h"
-#include "../../proc/smp.h"
 #include "../../proc/wait_queue.h"
 #include "../../udelay.h"
 #endif

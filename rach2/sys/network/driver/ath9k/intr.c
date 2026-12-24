@@ -19,7 +19,6 @@
 #include "../../../cmdline.h"
 #include "../../../svctimer.h"
 #include "../../../arch/arch.h"
-#include "../../../proc/smp.h"
 #include "../../../timer.h"
 
 /* The baseband watchdog's states that ath9k's ar9003_hw_bb_watchdog_check

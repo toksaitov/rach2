@@ -17,7 +17,6 @@
 #include "../lib/kstring.h"
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
-#include "../proc/smp.h"
 #include "../rtc.h"
 
 #ifndef RACH2_HOSTTEST

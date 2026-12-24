@@ -17,7 +17,6 @@
 #include "../mm/kheap.h"
 #include "../mm/usercopy.h"
 #include "../proc/percpu.h"
-#include "../proc/smp.h"
 
 /*
  * The rows. A code below ROW_HIGH has the row of its number, SVM's

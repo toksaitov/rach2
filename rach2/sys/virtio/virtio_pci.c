@@ -19,7 +19,6 @@
 #include "../lib/spinlock.h"
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
-#include "../proc/smp.h"
 
 /* The vendor of every virtio-pci function, and its device ids (virtio 1.2,
  * 4.1.2): 0x1040 plus the device type for a device of virtio 1.x alone,

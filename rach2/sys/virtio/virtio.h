@@ -355,8 +355,8 @@ struct virtio_dev {
      * made over it and later calls virtio_put. NULL ignores it. */
     void (*removed)(struct virtio_dev *d);
     void *priv; /* the driver's */
-    /* A driver's `done` and `config_changed` run under locks of the driver's
-     * own. One whose two run under a lock it shares with
+    /* A driver's `done` and `config_changed` run under
+     * locks of the driver's own. One whose two run under a lock it shares with
      * its other entries sets these before virtio_init: `irq_lock` takes that
      * lock before a handler reaps a queue or tells of a change, with interrupts
      * off, and returns the flags for `irq_unlock`, which gives it back after.

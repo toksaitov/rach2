@@ -3296,7 +3296,7 @@ long ioctl_fd(int fd_num, uint32_t request, uintptr_t arg)
     if (entry->ops && entry->type != FD_TYPE_CONSOLE) {
         return ioctl_object(entry, request, arg);
     }
-    if (fd_net_unlocked(entry)) {
+    if (fd_is_net(entry)) {
         int handled;
 
         rc = socket_ioctl(entry->sock, request, arg, &handled);

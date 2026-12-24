@@ -7,13 +7,12 @@
 
 /*
  * A kernel built with `KEXTRA=-DRACH2_LOCKDEP` (the `rach2-lockdep` component)
- * learns the order in which its locks are taken and reports, once for each
- * pair of locks, an order that could deadlock: a cycle, a lock taken twice, a
- * lock taken in an interrupt and elsewhere with interrupts on, a sleep or
- * sleeping lock under a spinlock, in an RCU read section or with interrupts
- * off, and the big lock taken under a spinlock. The boot goes on after a
- * report. lockdep.Readme.md describes the classes, the checks and what they
- * print.
+ * learns the order in which its locks are taken and reports, once for each pair
+ * of locks, an order that could deadlock: a cycle, a lock taken twice, a lock
+ * taken in an interrupt and elsewhere with interrupts on, a sleep or sleeping
+ * lock under a spinlock, in an RCU read section or with interrupts off. The
+ * boot goes on after a report. lockdep.Readme.md describes the classes, the
+ * checks and what they print.
  *
  * Without the switch every hook below is an empty macro and a lock carries
  * no map, so the release kernel's code and data do not change.
@@ -114,11 +113,6 @@ void lockdep_rcu_leave(void);
  * include/linux/rcupdate.h). */
 void lockdep_rcu_quiet(uintptr_t ip);
 
-/** Report, once for each site, the big lock taken at `ip` while this
- * processor holds a spinlock. A trylock of the big lock does not wait and
- * is not checked. */
-void lockdep_bkl_acquire(uintptr_t ip);
-
 /** Note that interrupts come on at `ip`: each spinlock this processor
  * holds is then held with interrupts on, which an interrupt that takes it
  * would deadlock on (`mark_held_locks`, lockdep.c:4344). */
@@ -140,10 +134,6 @@ void lockdep_assert_held_ip(const struct lockdep_map *map, uintptr_t ip);
  * RCU and does not hold the lock of `map` (`rcu_dereference_check`,
  * include/linux/rcupdate.h). */
 void lockdep_assert_rcu_or_held_ip(const struct lockdep_map *map, uintptr_t ip);
-
-/** Panic when this processor does not hold the big lock: code that runs
- * without it reached code that still needs it. */
-void bkl_assert_held_here(void);
 
 /** Write /proc/lockdep's text, the classes and their orders, into `buf` of
  * `cap` bytes, ended with a NUL; the length, without the NUL. */
@@ -173,9 +163,6 @@ int32_t lockdep_inject_store(void *data, const char __user *buf, uint32_t len);
 #define lockdep_assert_held_at(lock, ip)     lockdep_assert_held_ip(&(lock)->dep, (ip))
 #define lockdep_assert_rcu_or_held(lock, ip) lockdep_assert_rcu_or_held_ip(&(lock)->dep, (ip))
 
-/** Panic when this processor does not hold the big lock. */
-#define bkl_assert_held() bkl_assert_held_here()
-
 #else /* !RACH2_LOCKDEP */
 
 #define lockdep_init_map(map, name, key)        ((void)0)
@@ -187,12 +174,10 @@ int32_t lockdep_inject_store(void *data, const char __user *buf, uint32_t len);
 #define lockdep_rcu_enter()                     ((void)0)
 #define lockdep_rcu_leave()                     ((void)0)
 #define lockdep_rcu_quiet(ip)                   ((void)0)
-#define lockdep_bkl_acquire(ip)                 ((void)0)
 #define lockdep_irqs_on(ip)                     ((void)0)
 #define lockdep_assert_held(lock)               ((void)(lock))
 #define lockdep_assert_held_at(lock, ip)        ((void)(lock))
 #define lockdep_assert_rcu_or_held(lock, ip)    ((void)(lock))
-#define bkl_assert_held()                       ((void)0)
 
 #endif /* RACH2_LOCKDEP */
 

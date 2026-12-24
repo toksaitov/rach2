@@ -2009,8 +2009,8 @@ const char *pty_session_node(int sid)
 }
 
 /** The list of ptys is walked in a read section, so that a reader of
- * /proc/PID/stat takes no lock for it; a terminal's session and foreground
- * group are words, each read once, as Linux's do_task_stat reads them under the
+ * /proc/PID/stat takes no lock; a terminal's session and foreground group
+ * are words, each read once, as Linux's do_task_stat reads them under the
  * reader's siglock while tty_struct stays. */
 int tty_controlling(const process_t *proc, uint32_t *dev, int *fg_pgid)
 {
