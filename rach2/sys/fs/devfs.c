@@ -2098,9 +2098,13 @@ static const struct file_ops evdev_ops = {evdev_read,  evdev_write, evdev_poll, 
 /* /dev/wsim: the medium of a software radio (wsim(4)). */
 static const struct file_ops wsim_ops = {wsim_read,  wsim_write, wsim_poll, wsim_ioctl,
                                          wsim_close, NULL,       NULL,      DEV_FREE};
-static const struct file_ops mixer_ops = {NULL, NULL, dev_poll, mixer_ioctl, NULL, NULL, NULL, 0};
-static const struct file_ops dsp_ops = {dspdev_read,  dspdev_write, dspdev_poll, dspdev_ioctl,
-                                        dspdev_close, NULL,         NULL,        0};
+static const struct file_ops mixer_ops = {NULL, NULL, dev_poll, mixer_ioctl,
+                                          NULL, NULL, NULL,     DEV_FREE};
+/* A poll for input starts the capture, which may sleep, so the table does not
+ * say FILE_OPS_POLL_UNLOCKED. */
+static const struct file_ops dsp_ops = {
+    dspdev_read,  dspdev_write, dspdev_poll, dspdev_ioctl,
+    dspdev_close, NULL,         NULL,        FILE_OPS_UNLOCKED | FILE_OPS_OPENS_UNLOCKED};
 /* /dev/rfkill's are rfkill.c's. */
 static const struct file_ops rfkill_ops = {rfkill_read,  rfkill_write, rfkill_poll, rfkill_ioctl,
                                            rfkill_close, NULL,         NULL,        DEV_FREE};
