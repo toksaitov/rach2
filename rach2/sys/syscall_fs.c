@@ -8678,6 +8678,9 @@ int32_t fs_flags_ioctl(fd_entry_t *entry, uint32_t request, uintptr_t arg, int *
     }
     ref.mnt = entry->ofd->vmnt;
     ref.node = entry->ofd->vnode;
+    if (attr_read_only(ref.mnt)) {
+        return -EROFS;
+    }
     vfs_node_lock(&ref);
     rc = vfs_getattr(ref.mnt, ref.node, &st);
     if (rc == 0) {
@@ -8685,7 +8688,7 @@ int32_t fs_flags_ioctl(fd_entry_t *entry, uint32_t request, uintptr_t arg, int *
     }
     if (rc == 0) {
         st.flags = want;
-        rc = vfs_setattr(ref.mnt, ref.node, VFS_SET_FLAGS, &st);
+        rc = attr_store(&ref, VFS_SET_FLAGS, &st);
     }
     vfs_node_unlock(&ref);
     return rc;
