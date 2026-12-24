@@ -373,15 +373,6 @@ struct procfs_file {
     struct synth_owner own;
 };
 
-/* The operations of a file of /proc or /sys run without the big lock: the read
- * makes its text under the record's lock, the poll reads words, and the write
- * takes the locks of what it changes. An attribute that a driver registered
- * takes the big lock itself unless it is marked (`sysfs_node_show`,
- * `sysfs_node_store`). */
-#define PROC_FREE                                                                  \
-    (FILE_OPS_READS_UNLOCKED | FILE_OPS_WRITES_UNLOCKED | FILE_OPS_POLL_UNLOCKED | \
-     FILE_OPS_ENDS_UNLOCKED)
-
 /* A mutex of this file named `n`, ready from the start. */
 #ifdef RACH2_LOCKDEP
 #define PROCFS_MUTEX(n) {0, -1, 0, {0}, LOCKDEP_MAP_STATIC(n)}
@@ -7979,13 +7970,6 @@ int procfs_fd_is_sys(struct fd_entry *e)
     return pf && pf->origin_file == SYNTH_SYS_UEVENT;
 }
 
-int procfs_fd_stat_unlocked(const struct fd_entry *e)
-{
-    const struct procfs_file *pf = (const struct procfs_file *)e->priv;
-
-    return e->type == FD_TYPE_PROC && pf;
-}
-
 uint32_t sysfs_ino(int node, int key, int file)
 {
     if (node == SYSFS_REG) {
@@ -9899,7 +9883,7 @@ static void procfs_close(fd_entry_t *e)
 }
 
 static const struct file_ops procfs_file_ops = {
-    procfs_read, procfs_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL, PROC_FREE};
+    procfs_read, procfs_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL, 0};
 
 static struct mm *procfs_mem_mm(const struct procfs_file *f);
 
@@ -10019,8 +10003,7 @@ static int32_t procfs_strings_read(fd_entry_t *e, char __user *buf, uint32_t cou
 }
 
 static const struct file_ops procfs_strings_ops = {
-    procfs_strings_read, procfs_write, procfs_poll, procfs_ioctl,
-    procfs_close,        NULL,         NULL,        PROC_FREE};
+    procfs_strings_read, procfs_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL, 0};
 
 /** Whether `vp` is a file of a process whose reads go to the process's
  * memory (`procfs_strings_read`), and so has no text at its open. */
@@ -10124,7 +10107,7 @@ static const struct file_ops procfs_pciconfig_ops = {procfs_pciconfig_read,
                                                      procfs_close,
                                                      NULL,
                                                      NULL,
-                                                     PROC_FREE};
+                                                     0};
 
 /**
  * Whether the caller may open a /sys file, root's with the mode bits
@@ -10442,7 +10425,7 @@ static int32_t procfs_pcibar_mmap(fd_entry_t *e, struct vma *vma)
 
 static const struct file_ops procfs_pcibar_ops = {
     procfs_pcibar_read, procfs_pcibar_write, procfs_poll, procfs_ioctl,
-    procfs_close,       procfs_pcibar_mmap,  NULL,        PROC_FREE | FILE_OPS_MMAP_UNLOCKED};
+    procfs_close,       procfs_pcibar_mmap,  NULL,        0};
 
 /** Open a resourceN or resourceN_wc file, root's with mode 0600 as
  * Linux's, for the access `sysfs_file_may` allows, a write for O_TRUNC
@@ -10582,8 +10565,7 @@ static int32_t procfs_mem_write(fd_entry_t *e, const char __user *buf, uint32_t 
 }
 
 static const struct file_ops procfs_mem_ops = {
-    procfs_mem_read, procfs_mem_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
-    PROC_FREE};
+    procfs_mem_read, procfs_mem_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL, 0};
 
 int procfs_is_mem(const fd_entry_t *e)
 {
@@ -11285,8 +11267,7 @@ static int32_t procfs_oom_write(fd_entry_t *e, const char __user *buf, uint32_t 
 }
 
 static const struct file_ops procfs_oom_ops = {
-    procfs_oom_read, procfs_oom_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
-    PROC_FREE};
+    procfs_oom_read, procfs_oom_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL, 0};
 
 /** Which of the user namespace's files `file` is, NS_MAP_ (proc/ns.h). */
 static int idmap_which(int file)
@@ -11394,8 +11375,7 @@ static int32_t procfs_idmap_write(fd_entry_t *e, const char __user *buf, uint32_
 }
 
 static const struct file_ops procfs_idmap_ops = {
-    procfs_idmap_read, procfs_idmap_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
-    PROC_FREE};
+    procfs_idmap_read, procfs_idmap_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL, 0};
 
 /**
  * Write /proc/<pid>/comm or /proc/<pid>/task/<tid>/comm as Linux's
@@ -11431,8 +11411,7 @@ static int32_t procfs_comm_write(fd_entry_t *e, const char __user *buf, uint32_t
 }
 
 static const struct file_ops procfs_comm_ops = {
-    procfs_idmap_read, procfs_comm_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
-    PROC_FREE};
+    procfs_idmap_read, procfs_comm_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL, 0};
 
 /** Write /proc/<pid>/sched or /proc/<pid>/task/<tid>/sched as Linux's
  * `sched_write` does: whatever `buf` holds, the thread's schedstats are
@@ -11448,8 +11427,7 @@ static int32_t procfs_sched_write(fd_entry_t *e, const char __user *buf, uint32_
 }
 
 static const struct file_ops procfs_sched_ops = {
-    procfs_idmap_read, procfs_sched_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
-    PROC_FREE};
+    procfs_idmap_read, procfs_sched_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL, 0};
 
 /* Linux's PROC_NUMBUF, the bytes of a number written to a /proc/<pid> file
  * with its NUL. */
@@ -11502,9 +11480,14 @@ static int32_t procfs_autogroup_write(fd_entry_t *e, const char __user *buf, uin
     return rc != 0 ? rc : (int32_t)n;
 }
 
-static const struct file_ops procfs_autogroup_ops = {
-    procfs_idmap_read, procfs_autogroup_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
-    PROC_FREE};
+static const struct file_ops procfs_autogroup_ops = {procfs_idmap_read,
+                                                     procfs_autogroup_write,
+                                                     procfs_poll,
+                                                     procfs_ioctl,
+                                                     procfs_close,
+                                                     NULL,
+                                                     NULL,
+                                                     0};
 
 /**
  * Open /proc/<pid>/uid_map, gid_map, setgroups, comm or sched, `file` of
@@ -12893,9 +12876,14 @@ static int32_t procfs_sysctl_write(fd_entry_t *e, const char __user *buf, uint32
                                                                   : -EPERM;
 }
 
-static const struct file_ops procfs_sysctl_ops = {
-    procfs_sysctl_read, procfs_sysctl_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
-    PROC_FREE};
+static const struct file_ops procfs_sysctl_ops = {procfs_sysctl_read,
+                                                  procfs_sysctl_write,
+                                                  procfs_poll,
+                                                  procfs_ioctl,
+                                                  procfs_close,
+                                                  NULL,
+                                                  NULL,
+                                                  0};
 
 /** Read a writable /sys attribute opened for writing as well: its value at
  * this read, from the description's offset. */
@@ -13168,7 +13156,7 @@ static const struct file_ops procfs_sysattr_ops = {procfs_sysattr_read,
                                                    procfs_close,
                                                    NULL,
                                                    NULL,
-                                                   PROC_FREE};
+                                                   0};
 
 /**
  * Open the writable attribute `attr` of the /sys directory `node` of the
@@ -13265,7 +13253,7 @@ static const struct file_ops procfs_acpicall_ops = {procfs_acpicall_read,
                                                     procfs_close,
                                                     NULL,
                                                     NULL,
-                                                    PROC_FREE};
+                                                    0};
 
 /* The bytes a write open of an ELD file takes, as Linux's
  * snd_info_text_entry_write takes at most 16 KiB. */
@@ -13351,7 +13339,7 @@ static const struct file_ops procfs_asound_ops = {procfs_asound_read,
                                                   procfs_asound_close,
                                                   NULL,
                                                   NULL,
-                                                  PROC_FREE};
+                                                  0};
 
 /**
  * Open the file of /proc/asound numbered `file` for writing, alone or with
@@ -13528,8 +13516,7 @@ static int32_t procfs_irq_write(fd_entry_t *e, const char __user *buf, uint32_t 
 }
 
 static const struct file_ops procfs_irq_ops = {
-    procfs_irq_read, procfs_irq_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
-    PROC_FREE};
+    procfs_irq_read, procfs_irq_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL, 0};
 
 /** Open a live message's affinity file. Writes require the initial user
  * namespace's root privileges; effective_affinity accepts reads only. */

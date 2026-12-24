@@ -206,8 +206,7 @@ static int32_t udma_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     return rc;
 }
 
-static const struct file_ops udma_file_ops = {NULL, NULL, NULL, udma_ioctl,
-                                              NULL, NULL, NULL, FILE_OPS_UNLOCKED};
+static const struct file_ops udma_file_ops = {NULL, NULL, NULL, udma_ioctl, NULL, NULL, NULL, 0};
 /* Linux 6.12.115: udmabuf.c:503-507, devtmpfs.c:122-130. */
 static struct devfs_node udma_node = {"udmabuf", 10, 126, 0600, &udma_file_ops, NULL, NULL, 0};
 

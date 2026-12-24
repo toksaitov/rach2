@@ -333,15 +333,8 @@ static int32_t mq_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     return -ENOTTY;
 }
 
-const struct file_ops mq_ops = {mq_read,
-                                NULL,
-                                mq_poll,
-                                mq_ioctl,
-                                NULL,
-                                NULL,
-                                NULL,
-                                FILE_OPS_POSITIONED | FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED |
-                                    FILE_OPS_READS_UNLOCKED};
+const struct file_ops mq_ops = {mq_read, NULL, mq_poll, mq_ioctl,
+                                NULL,    NULL, NULL,    FILE_OPS_POSITIONED};
 
 /** The queue the caller's descriptor `fd` is open on, with the descriptor
  * in `*ep`, or NULL when `fd` is no queue's. */
@@ -1895,5 +1888,5 @@ static const struct vfs_ops mqfs_ops = {
     0, /* removal_takes */
 };
 
-const struct vfs_type vfs_mqueue_type = {"mqueue", mqfs_mount,      &mqfs_ops,   1, 0, 0, 1, 1,
-                                         0,        VFS_DIRECT_NONE, mqfs_option, 1, 0};
+const struct vfs_type vfs_mqueue_type = {"mqueue", mqfs_mount, &mqfs_ops,       1,           0,
+                                         0,        0,          VFS_DIRECT_NONE, mqfs_option, 0};

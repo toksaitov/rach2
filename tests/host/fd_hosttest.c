@@ -99,8 +99,6 @@ uint32_t rtc_step_count(void)
 }
 
 static const struct vfs_type plain_type = {0, 0, 0, 0, 0};
-static const struct vfs_type unlocked_type = {
-    .name = "unlocked", .reads_unlocked = 1, .ends_unlocked = 1};
 static struct open_file *reader;
 static int waits, fails;
 static int fail_after = -1;
@@ -1782,8 +1780,8 @@ static void description_watch(void)
     if (!a || !b || !c) {
         return;
     }
-    quiet.type = &unlocked_type;
-    watched.type = &unlocked_type;
+    quiet.type = &plain_type;
+    watched.type = &plain_type;
     watched.inotify_watched = 1;
     a->vmnt = &quiet;
     a->watch_flags = OFD_WATCH_OPEN;

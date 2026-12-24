@@ -655,9 +655,8 @@ static void inotify_close(fd_entry_t *e)
     e->priv = NULL;
 }
 
-static const struct file_ops inotify_ops = {
-    inotify_read,  NULL, inotify_poll, inotify_ioctl,
-    inotify_close, NULL, NULL,         FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED};
+static const struct file_ops inotify_ops = {inotify_read,  NULL, inotify_poll, inotify_ioctl,
+                                            inotify_close, NULL, NULL,         0};
 
 int inotify_is(int fd)
 {

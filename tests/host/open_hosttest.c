@@ -973,8 +973,7 @@ static uint8_t resident_pages[2][PAGE_SIZE];
 /* The cached open's row (`cached_open_one`): set while it runs, when the
  * name cache finishes the walk to `node`. */
 static int cached_row;
-static const struct vfs_type cached_type = {
-    .name = "cached", .ops = &model_type_ops, .reads_unlocked = 1, .ends_unlocked = 1};
+static const struct vfs_type cached_type = {.name = "cached", .ops = &model_type_ops};
 static uintptr_t resident_fail;
 static int resident_refs;
 /* The race row (`resident_race`): set while it runs, an ext2 mount of a

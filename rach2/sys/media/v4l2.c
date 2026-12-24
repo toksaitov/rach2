@@ -1798,16 +1798,8 @@ static void v4l2_close(fd_entry_t *e)
     v4l2_put(dev);
 }
 
-static const struct file_ops v4l2_fops = {NULL,
-                                          NULL,
-                                          v4l2_poll,
-                                          v4l2_ioctl,
-                                          v4l2_close,
-                                          v4l2_mmap,
-                                          NULL,
-                                          FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED |
-                                              FILE_OPS_MMAP_UNLOCKED | FILE_OPS_ENDS_UNLOCKED |
-                                              FILE_OPS_OPENS_UNLOCKED};
+static const struct file_ops v4l2_fops = {NULL,       NULL,      v4l2_poll, v4l2_ioctl,
+                                          v4l2_close, v4l2_mmap, NULL,      0};
 
 /** Open a video node: a file with the device's reference and the default
  * priority; the device's format, at its first open, the driver's answer

@@ -591,9 +591,8 @@ static int32_t i2cdev_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     }
 }
 
-static const struct file_ops i2cdev_fops = {
-    i2cdev_read,  i2cdev_write, NULL, i2cdev_ioctl,
-    i2cdev_close, NULL,         NULL, FILE_OPS_UNLOCKED | FILE_OPS_OPENS_UNLOCKED};
+static const struct file_ops i2cdev_fops = {i2cdev_read,  i2cdev_write, NULL, i2cdev_ioctl,
+                                            i2cdev_close, NULL,         NULL, 0};
 
 /* ------------------------------------------------------------------------
  * /sys

@@ -140,7 +140,7 @@ static void bridge_close(fd_entry_t *e)
 }
 
 static const struct file_ops bridge_ops = {NULL,         NULL, NULL, bridge_ioctl,
-                                           bridge_close, NULL, NULL, FILE_OPS_UNLOCKED};
+                                           bridge_close, NULL, NULL, 0};
 
 int32_t kvm_vfio_create(struct kvm_vm *vm, uintptr_t arg)
 {

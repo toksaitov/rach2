@@ -1680,9 +1680,7 @@ static void vn_close(fd_entry_t *e)
     vn_put(n);
 }
 
-static const struct file_ops vn_ops = {
-    NULL, NULL, NULL, vn_ioctl, vn_close, NULL, NULL, FILE_OPS_UNLOCKED,
-};
+static const struct file_ops vn_ops = {NULL, NULL, NULL, vn_ioctl, vn_close, NULL, NULL, 0};
 
 /* Linux's numbers for the device, 10:238, read and written by everyone, as
  * /dev/kvm is; a root that runs udev gives both the group and mode its

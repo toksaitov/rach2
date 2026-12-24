@@ -570,9 +570,8 @@ static int32_t itco_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     return copy_to_user((void __user *)arg, &value, sizeof(value)) ? -EFAULT : 0;
 }
 
-static const struct file_ops itco_ops = {
-    NULL,       itco_write, NULL, itco_ioctl,
-    itco_close, NULL,       NULL, FILE_OPS_UNLOCKED | FILE_OPS_OPENS_UNLOCKED};
+static const struct file_ops itco_ops = {NULL,       itco_write, NULL, itco_ioctl,
+                                         itco_close, NULL,       NULL, 0};
 static struct devfs_node itco_node = {"watchdog", 10, 130, 0600, &itco_ops, itco_open, NULL, 0};
 
 /**

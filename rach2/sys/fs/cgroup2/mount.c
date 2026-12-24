@@ -658,8 +658,8 @@ static int cg2_option(const char *key, const char *value)
     return !value && cg2_options(key) > 0 ? 0 : -EINVAL;
 }
 
-static const struct vfs_type cg2_type = {"cgroup2", cg2_mount, &cg2_ops,        1,          0, 0, 1,
-                                         1,         0,         VFS_DIRECT_NONE, cg2_option, 1, 0};
+static const struct vfs_type cg2_type = {"cgroup2", cg2_mount, &cg2_ops,        1,          0,
+                                         0,         0,         VFS_DIRECT_NONE, cg2_option, 0};
 
 /** Tell the watchers of the inode `*ino` on one mount that it changed. */
 static void ino_changed(struct vfs_mount *mnt, void *ino)

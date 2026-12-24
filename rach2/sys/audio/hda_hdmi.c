@@ -2099,9 +2099,8 @@ static audio_driver_t hh_drivers[HH_MAX_PCMS];
 
 /* ---- the PCMs' OSS devices ---- */
 
-static const struct file_ops hh_dsp_ops = {
-    dspdev_read,  dspdev_write, dspdev_poll, dspdev_ioctl,
-    dspdev_close, NULL,         NULL,        FILE_OPS_UNLOCKED | FILE_OPS_OPENS_UNLOCKED};
+static const struct file_ops hh_dsp_ops = {dspdev_read,  dspdev_write, dspdev_poll, dspdev_ioctl,
+                                           dspdev_close, NULL,         NULL,        0};
 
 static int32_t hh_dsp_open(struct devfs_node *node, struct fd_entry *e, int flags);
 

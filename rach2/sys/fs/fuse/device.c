@@ -239,11 +239,8 @@ static int32_t device_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 
 /* The calls run under the connection's own lock, so that a daemon is served
  * beside any other program. */
-static const struct file_ops device_ops = {
-    device_read,  device_write,
-    device_poll,  device_ioctl,
-    device_close, NULL,
-    NULL,         FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED | FILE_OPS_ENDS_UNLOCKED};
+static const struct file_ops device_ops = {device_read,  device_write, device_poll, device_ioctl,
+                                           device_close, NULL,         NULL,        0};
 
 /** Allocate a fresh connection for an open file description. */
 static int32_t device_open(struct devfs_node *node, struct fd_entry *e, int flags)

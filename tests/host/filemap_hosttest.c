@@ -229,7 +229,7 @@ uintptr_t alloc_user_frame(void)
 }
 
 /* The type of the model's mounts. */
-static const struct vfs_type model_type = {.name = "model", .writes_unlocked = 1};
+static const struct vfs_type model_type = {.name = "model"};
 
 /** An empty mount of the model's type. */
 static void model_mount(struct vfs_mount *mnt)
@@ -1469,7 +1469,6 @@ static void fault_rows(struct vm_file *f, struct vm_file *shared)
  */
 static void disk_fault_rows(void)
 {
-    static struct vfs_type reads_free;
     static struct shmem sh;
     struct vfs_mount disk;
     struct open_file ofd;
@@ -1479,8 +1478,6 @@ static void disk_fault_rows(void)
     model_mount(&disk);
     k_memset(&ofd, 0, sizeof(ofd));
     k_memset(&e, 0, sizeof(e));
-    reads_free.reads_unlocked = 1;
-    disk.type = &reads_free;
     ofd.vmnt = &disk;
     ofd.ino = 9;
     e.type = FD_TYPE_FILE;
@@ -1622,7 +1619,6 @@ static void fault_read_rows(struct vm_file *f, struct dshare *ds)
  * keeps, by a thread in a system call. */
 static void wait_rows(void)
 {
-    static struct vfs_type reads_free;
     static struct process faulting;
     struct vfs_mount disk;
     struct open_file ofd;
@@ -1632,8 +1628,6 @@ static void wait_rows(void)
     model_mount(&disk);
     k_memset(&ofd, 0, sizeof(ofd));
     k_memset(&e, 0, sizeof(e));
-    reads_free.reads_unlocked = 1;
-    disk.type = &reads_free;
     ofd.vmnt = &disk;
     ofd.ino = 10;
     e.type = FD_TYPE_FILE;

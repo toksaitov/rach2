@@ -4057,6 +4057,5 @@ static const struct vfs_ops vfat_ops = {
     0, /* removal_takes */
 };
 
-const struct vfs_type vfs_vfat_type = {
-    "vfat", fat_mount, &vfat_ops,         0, VFS_NAMES_ASKED, 0, 1,
-    1,      0,         VFS_DIRECT_SECTOR, 0, VFS_ENDS_MOUNTS, 0};
+const struct vfs_type vfs_vfat_type = {"vfat", fat_mount, &vfat_ops,         0, VFS_NAMES_ASKED,
+                                       0,      0,         VFS_DIRECT_SECTOR, 0, 0};
