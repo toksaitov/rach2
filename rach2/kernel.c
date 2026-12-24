@@ -2247,6 +2247,20 @@ static block_partition_t _krffs_disk_part;
  * state). */
 static int _krffs_on_disk;
 
+/* How long a shutdown waits for the writers inside the root before it
+   leaves the volume unclean, in milliseconds: a write that a slow disk
+   holds up ends well within it, and a dead disk's never does. */
+#define SHUTDOWN_WRITERS_MS 10000
+
+/** Flush the cache of a root nobody changes any more, waiting for the writes
+ * the flusher or reclaim has in flight (`pc_sync_wait`), or passing over them
+ * where scheduling is off, as in the debug shell, since the thread that made
+ * one may never run again: 0, or what `pc_sync` answers. */
+static int root_flush(void)
+{
+    return sched_is_enabled() ? pc_sync_wait() : pc_sync();
+}
+
 /**
  * Flush the cache and then clear the dirty-mount flag, for a clean shutdown.
  * Returns 0 when the clear reached the medium and -1 otherwise. Returns
@@ -2264,15 +2278,31 @@ static int _krffs_on_disk;
  * fails, the flag's state on the medium is unknown. The cache page can be
  * clean if the write succeeded and the flush failed.
  *
- * A check owed or a node this mount left without a name keeps the flag
- * set; both are asked of memory before anything reads the root, so that a
- * disk that no longer reads cannot panic the shutdown there, and the cache
- * is flushed for what it can still write.
+ * No page of the root may change from the first flush on, or the disk could
+ * read clean without the change. So the root's namespace lock is taken first
+ * and never given back (`krffs_root_keep`), with scheduling still on, since
+ * the holder must run to let it go. It stops, on every processor:
  *
- * A change still under way on the root, whose writer holds the root's
- * namespace lock (`krffs_root_busy`) and sleeps with scheduling now
- * off, keeps the flag set too: its writes stop where a power cut would
- * stop them, and only the next mount's repair finishes them.
+ * - a write, a truncation, a change of attributes and every change of a name,
+ *   which take it before they touch a page; the write-back of a shared
+ *   mapping is such a write;
+ * - the last put of a file without a name, which takes it to free the node. One
+ *   that waits has left its node in the count of those without a name, and the
+ *   flag then stays set.
+ *
+ * The flusher, reclaim and an eviction do not take it. They write only pages
+ * that are dirty already, and each page they write is pinned until its write
+ * has ended, so a flush that waits for the pins (`root_flush`) leaves no page
+ * dirty and none in flight, and with the lock kept none becomes dirty after.
+ *
+ * A change still under way after SHUTDOWN_WRITERS_MS keeps the flag set: its
+ * writes stop where a power cut would stop them, and only the next mount's
+ * repair finishes them. The debug shell, with scheduling off, waits for none.
+ *
+ * A check owed or a node this mount left without a name keeps the flag
+ * set; both are asked of memory, once the lock is had, before anything reads
+ * the root, so that a disk that no longer reads cannot panic the shutdown
+ * there, and the cache is flushed for what it can still write.
  *
  * The root's mode is read through the page cache (`pc_copy_out`) before
  * either flush, so that a page that cannot be read or given a frame is an
@@ -2289,21 +2319,25 @@ static int krffs_disk_mark_clean(void)
     if (!_krffs_on_disk) {
         return -1;
     }
-    if (krffs_root_check_owed() || krffs_root_has_orphans() || krffs_root_busy()) {
-        klog(KLOG_WARN, "krffs", "%s; image stays dirty",
-             krffs_root_check_owed()    ? "check owed"
-             : krffs_root_has_orphans() ? "nodes without a name"
-                                        : "a change is under way");
+    if (!krffs_root_keep(tick_count() +
+                         (sched_is_enabled() ? MS_TO_TICKS(SHUTDOWN_WRITERS_MS) : 0))) {
+        klog(KLOG_WARN, "krffs", "a change is under way; image stays dirty");
         (void)pc_sync();
+        return -1;
+    }
+    if (krffs_root_check_owed() || krffs_root_has_orphans()) {
+        klog(KLOG_WARN, "krffs", "%s; image stays dirty",
+             krffs_root_check_owed() ? "check owed" : "nodes without a name");
+        (void)root_flush();
         return -1;
     }
     if (pc_copy_out(KRFFS_FIELD_MODE, &mode, sizeof(mode)) != 0) {
         klog(KLOG_WARN, "krffs", "the root's page cannot be read; image stays dirty");
-        (void)pc_sync();
+        (void)root_flush();
         return -1;
     }
 
-    if (pc_sync() != 0) {
+    if (root_flush() != 0) {
         klog(KLOG_WARN, "krffs", "flush failed before the clear; image stays dirty");
         return -1;
     }
@@ -2312,7 +2346,7 @@ static int krffs_disk_mark_clean(void)
         klog(KLOG_WARN, "krffs", "the root's page cannot be written; image stays dirty");
         return -1;
     }
-    if (pc_sync() != 0) {
+    if (root_flush() != 0) {
         klog(KLOG_WARN, "krffs",
              "sync failed after the clear (dirty-mount flag on disk is unknown)");
         return -1;
@@ -2331,11 +2365,6 @@ static struct vfs_mount *image_host;
 
 /* Where the volume that holds a root image is entered from that root. */
 #define ROOT_IMAGE_PLACE "/data"
-
-/* How long a shutdown waits for the writers inside the root before it
-   leaves the volume unclean, in milliseconds: a write that a slow disk
-   holds up ends well within it, and a dead disk's never does. */
-#define SHUTDOWN_WRITERS_MS 10000
 
 /**
  * Write out the file system of mount `m` and mark it unmounted cleanly, for
@@ -2470,28 +2499,28 @@ static void shutdown_others(uint64_t deadline)
  * it waits for, and only that process can let it go: a shutdown that waited for
  * it with scheduling off would wait for ever on an idle machine.
  *
+ * A KRFFS root on a disk is then flushed and its dirty-mount flag cleared
+ * (`krffs_disk_mark_clean`), with scheduling on for the same reason and its
+ * namespace lock kept from there on, so that no write lands between the flush
+ * and the clear, nor after. The clean-unmount line is printed only when the
+ * flag was cleared: a failure has already said why, and a line printed either
+ * way would be one no test could trust. On any other machine the page cache is
+ * flushed at the end. A failed flush does not keep the machine from stopping,
+ * since an unwritable disk would otherwise make a machine that cannot be
+ * stopped; it leaves the flag's state on the medium unknown, since a write that
+ * failed on a later sector, or a flush that failed after the write, may still
+ * have put the cleared flag on the medium, so the next boot may or may not ask
+ * for `fsck.krffs`.
+ *
  * The big lock is taken next and kept to the end, since it is what guards the
- * page cache of a KRFFS root and the consoles. Scheduling is disabled then, so
- * that nothing else runs on this processor: the timer does not switch away
- * from a system call (`in_syscall`), and `sched_disable` covers the debug shell
- * and the kernel threads, where it would. Between the unmount
+ * consoles. Scheduling is disabled then, so that nothing else runs on this
+ * processor: the timer does not switch away from a system call (`in_syscall`),
+ * and `sched_disable` covers the debug shell and the kernel threads, where it
+ * would. Between the unmount
  * and `sched_disable` only the wait for the USB thread's pass to end sleeps
  * (`usb_thread_park`), after which nothing serves a stick; without a root on
  * a disk to unmount, the page cache is flushed before it as well, so that
  * what a stick is still owed reaches it.
- *
- * A KRFFS root on a disk is flushed and its dirty-mount flag cleared
- * (`krffs_disk_mark_clean`), and the clean-unmount line is printed only when
- * the flag was cleared: a failure has already said why, and a line printed
- * either way would be one no test could trust. That flush passes over a page
- * another process is writing instead of waiting for it, and runs with
- * scheduling off, so that no write lands between it and the clear. On any
- * other machine the page cache is flushed. A failed flush does not keep the
- * machine from stopping, since an unwritable disk would otherwise make a
- * machine that cannot be stopped; it leaves the flag's state on the medium
- * unknown, since a write that failed on a later sector, or a flush that failed
- * after the write, may still have put the cleared flag on the medium, so the
- * next boot may or may not ask for `fsck.krffs`.
  *
  * The goodbye line is a log record and not a console line, so that it reaches
  * the serial port, the ring and netconsole, and the screen too on a boot that
@@ -2538,6 +2567,9 @@ void kernel_shutdown(int how)
                  image_host->source);
         }
     }
+    if (_krffs_on_disk && krffs_disk_mark_clean() == 0) {
+        klog(KLOG_INFO, "shutdown", "clean unmount: dirty-mount flag cleared");
+    }
     bkl_enter();
     if (!_krffs_on_disk && !root) {
         (void)pc_sync();
@@ -2545,17 +2577,13 @@ void kernel_shutdown(int how)
     usb_thread_park();
     sched_disable();
 
-    if (_krffs_on_disk) {
-        if (krffs_disk_mark_clean() == 0) {
-            klog(KLOG_INFO, "shutdown", "clean unmount: dirty-mount flag cleared");
-        }
-    } else if (root && !unmounted) {
+    if (root && !unmounted) {
         klog(KLOG_WARN, "shutdown", "root: the unmount failed; the next mount checks it");
     } else if (root) {
         klog(KLOG_INFO, "shutdown", "root: unmounted");
-    } else if (pc_sync() != 0) {
+    } else if (!_krffs_on_disk && pc_sync() != 0) {
         klog(KLOG_WARN, "shutdown", "page cache flush failed");
-    } else {
+    } else if (!_krffs_on_disk) {
         klog(KLOG_INFO, "shutdown", "root: not on a disk; nothing to unmount");
     }
     klog(KLOG_INFO, "shutdown", "Stopping the system. Goodbye!");
@@ -4330,7 +4358,7 @@ static void shell_mv(const char *args)
 static int32_t shell_replace(const struct vfs_ref *file, const char *data, uint32_t len)
 {
     struct vfs_stat st;
-    void *handle;
+    void *handle = NULL;
     int32_t rc = vfs_getattr(file->mnt, file->node, &st);
 
     if (rc == 0 && shell_is_dir(&st)) {
