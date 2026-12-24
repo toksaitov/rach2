@@ -2528,35 +2528,6 @@ static int path_under(const char *path, const char *root, uint32_t rl)
     return path[rl] == '/' || path[rl] == '\0';
 }
 
-/**
- * The path of the calling process's root from the root of the mount table,
- * into `root`, a path page: "/" for a process chroot has given no root of
- * its own.
- *
- * The root is held while its path is rebuilt from its volume, which may
- * sleep: a thread that shares the directories (CLONE_FS) may chroot meanwhile
- * and let the old root go, and a pivot_root of another process may move it.
- * Returns 0; -EBUSY for a root on a mount being unmounted; or the error
- * `vfs_node_path` gives for the root. Needs no big lock.
- */
-static int32_t root_global(char *root)
-{
-    struct vfs_ref r;
-    int32_t rc;
-
-    if (!current_proc || !current_proc->fs->root_mnt) {
-        root[0] = '/';
-        root[1] = '\0';
-        return 0;
-    }
-    rc = vfs_root_take(&r);
-    if (rc == 0) {
-        rc = vfs_node_path_unlocked(r.mnt, r.node, root, VFS_PATH_MAX);
-        vfs_ref_release(&r);
-    }
-    return rc;
-}
-
 /** Take the path `root` of a process's root off the front of `path`, which
  * becomes "/" for the root itself: 0, or -ENOENT for a place outside it. */
 static int32_t path_cut_root(char *path, const char *root)
@@ -2582,10 +2553,10 @@ static int32_t path_cut_root(char *path, const char *root)
  * its own.
  *
  * The root is held while its path is rebuilt from its volume, which may
- * sleep (`vfs_root_take`): a thread that shares the directories (CLONE_FS) may
- * chroot meanwhile and let the old root go. Returns 0; -EBUSY for a root on a
- * mount being unmounted; or the error `vfs_node_path` gives for the root. The
- * caller holds the big lock; `procfs_root_path` is for one that does not.
+ * sleep: a thread that shares the directories (CLONE_FS) may chroot meanwhile
+ * and let the old root go, and a pivot_root of another process may move it.
+ * Returns 0; -EBUSY for a root on a mount being unmounted; or the error
+ * `vfs_node_path` gives for the root. Needs no big lock.
  */
 static int32_t root_global(char *root)
 {
@@ -2599,7 +2570,7 @@ static int32_t root_global(char *root)
     }
     rc = vfs_root_take(&r);
     if (rc == 0) {
-        rc = vfs_node_path(r.mnt, r.node, root, VFS_PATH_MAX);
+        rc = vfs_node_path_unlocked(r.mnt, r.node, root, VFS_PATH_MAX);
         vfs_ref_release(&r);
     }
     return rc;

@@ -3624,14 +3624,6 @@ int vfs_root_path_unlocked(char *out, uint32_t cap)
     return -1;
 }
 
-/** No row's process has a root of its own to take. */
-int vfs_root_take(struct vfs_ref *r)
-{
-    (void)r;
-    check(0, "unexpected root");
-    return -EBUSY;
-}
-
 /** Count an operation on the device row's mount; fail any other row, which
  * enters no process's root. */
 int vfs_enter(struct vfs_mount *mnt)

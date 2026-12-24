@@ -1952,6 +1952,28 @@ static int own_dir_enter(struct vfs_ref *r, void (*own)(struct vfs_ref *))
     return rc;
 }
 
+/**
+ * Take the root `walk_root` gives, or the directory `own_cwd` gives, by `own`,
+ * into `r`, its mount entered and its node held, for `vfs_ref_release`. The two
+ * words are read and the holds taken in one hold of the lock they change
+ * under, and with the big lock when the node needs it (`nodes_big`). The
+ * directory keeps its mount, so a refusal is asked again under the tree lock,
+ * as in `vfs_enter_held`. 0, with nothing held for a NULL mount, or -EBUSY for
+ * a mount that cannot be entered. The caller does not hold the tree lock. May
+ * sleep.
+ */
+static int own_dir_take(struct vfs_ref *r, void (*own)(struct vfs_ref *))
+{
+    int rc = own_dir_enter(r, own);
+
+    if (rc != 0) {
+        vfs_tree_lock();
+        rc = own_dir_enter(r, own);
+        vfs_tree_unlock();
+    }
+    return rc;
+}
+
 int vfs_root_take(struct vfs_ref *r)
 {
     return own_dir_take(r, walk_root);
@@ -2842,8 +2864,8 @@ static int walk_by_table(const struct vfs_mount *mnt)
  * looks names up one at a time, and whose `lookup`, `walk_attrs`, `hold` and
  * `put` run without the big lock (`reads_unlocked`), since the walk calls them
  * without it; or a type that looks a name up for such a walk itself, tmpfs
- * (`lookup_rcu`), or sysfs and devtmpfs (`lookup_name`), where the walk goes on
- * so only as `walk_tables` says. */
+ * (`lookup_rcu`), or proc, sysfs and devtmpfs (`lookup_name`), where the walk
+ * goes on so only as `walk_tables` says. */
 static int walk_cacheable(const struct vfs_mount *mnt)
 {
     const struct vfs_type *t = mnt->type;
@@ -4074,10 +4096,10 @@ static int walk_down(struct walk *w, void *found, int more)
     return rc;
 }
 
-/** Whether the walk looks up the names of the tables of /sys or /dev it stands
- * on by itself, one at a time and without the big lock (`lookup_name`), until a
- * name sends it to that lock (`walk_step`): for a caller that takes a node of
- * theirs (VFS_WALK_TABLES), and in a walk that never takes that lock
+/** Whether the walk looks up the names of the tables of /proc, /sys or /dev it
+ * stands on by itself, one at a time and without the big lock (`lookup_name`),
+ * until a name sends it to that lock (`walk_step`): for a caller that takes a
+ * node of theirs (VFS_WALK_TABLES), and in a walk that never takes that lock
  * (`vfs_resolve_cached`), which may go through them to a mount below, as the
  * path of a file in /dev/shm does, and still ends on none of their nodes for
  * any other caller (`cached_end_ok`). */

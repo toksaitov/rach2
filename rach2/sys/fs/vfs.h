@@ -1023,9 +1023,9 @@ struct vfs_ref {
 #define VFS_WALK_COVER    0x40
 #define VFS_WALK_SOURCE   0x80
 #define VFS_WALK_TREE     0x400
-/* The caller of `vfs_resolve_cached` takes a node of /sys or /dev from it,
- * whose use needs the big lock (`vfs_synth_vpath`); any other gets none, but
- * may get a file of a mount below them. */
+/* The caller of `vfs_resolve_cached` takes a node of /proc, /sys or /dev from
+ * it, whose use may need the big lock (`vfs_synth_vpath`); any other gets
+ * none, but may get a file of a mount below them. */
 #define VFS_WALK_TABLES   0x1000
 
 /* openat2(2)'s RESOLVE_ restrictions, with Linux's values, which
