@@ -456,7 +456,7 @@ static int ovl_sync(struct vfs_mount *mnt)
     if (vfs_mount_gone(upper)) {
         return -EIO;
     }
-    return upper->type->ops->sync ? upper->type->ops->sync(ovl_base(upper)) : 0;
+    return vfs_type_sync(ovl_base(upper));
 }
 
 /** Copy up before changing attributes through the overlay. */

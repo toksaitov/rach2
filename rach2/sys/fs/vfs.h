@@ -419,8 +419,8 @@ struct vfs_ops {
      * has kept since tick `before` or longer, for the flusher (writeback.h),
      * which then writes the device's dirty buffers back, those just moved
      * among them: no flush, and no write of the device but those the cache
-     * makes to free its buffers. Called with the big lock and admission, as
-     * `sync` is, and never with `before` 0. 1 when something moved, 0 when
+     * makes to free its buffers. Called with admission and no lock, as `sync`
+     * is, and never with `before` 0. 1 when something moved, 0 when
      * nothing was old enough, or -errno, which the type has recorded. NULL
      * for a type that keeps nothing dirty outside the cache. */
     int (*writeback)(struct vfs_mount *mnt, uint64_t before);
@@ -574,9 +574,9 @@ struct vfs_ops {
     int (*lookup_name)(struct vfs_mount *mnt, void *dir, const char *name, void **node);
     /* Put on the medium every file named or closed on the mount so far that it
      * may lack, with its bytes and its path, before a removal on another
-     * volume (`vfs_given_write`). Called under the big lock and no other, and
-     * may sleep. 0, or -errno. NULL for a type that never calls
-     * `vfs_given`. */
+     * volume (`vfs_given_write`). Called with no lock, by one thread at a time
+     * for a mount, and may sleep. 0, or -errno. NULL for a type that never
+     * calls `vfs_given`. */
     int (*give)(struct vfs_mount *mnt);
     /* Whether the removal of a name of `node` from the directory `dir`, both
      * locked, takes a file with bytes from the medium. NULL for a type of
@@ -923,9 +923,9 @@ struct vfs_mount {
     uint64_t aged;
     /* On the base mount, the sessions whose programs have put files here that
      * the medium may lack, each the bit of its number modulo 32, and of them
-     * those since the last write for a removal on another volume began: under
-     * `given_lock` (vfs.c). Whether such a write is under way, under the big
-     * lock (`vfs_given_write`). */
+     * those since the last write for a removal on another volume began; and
+     * whether such a write is under way (`vfs_given_write`): under
+     * `given_lock` (vfs.c). */
     uint32_t given_by, given_new;
     int giving;
     int claim; /* the devfs claim on the source's sectors, or -1 */
@@ -1718,7 +1718,8 @@ struct vfs_ending {
  * and the unmount then waits for this one too. Otherwise -EBUSY, with
  * `end->mnt` set when an unmount decides or writes, whose end
  * `vfs_ending_wait` waits for, and NULL for a mount that is not active. The
- * caller found `mnt` since it last slept, in the table or by the big lock. */
+ * caller found `mnt` in the table in the read section of RCU it is still in, or
+ * holds the tree lock. */
 int vfs_enter_sync(struct vfs_mount *mnt, struct vfs_ending *end);
 /** `vfs_enter` for work of the kernel's own, which ends when the medium or the
  * server of the type has answered: the flusher's, a sync's and the put of a
@@ -2426,8 +2427,16 @@ int vfs_device_holds(block_device_t *dev);
  * that is to end waits for none. `asked` is the
  * mount syncfs(2) names, or NULL for sync(2): the answer is what the `sync`
  * of its file system gave when that has no device, and otherwise 0, as a
- * device's failure is recorded for the caller to find. */
+ * device's failure is recorded for the caller to find. The caller is on no
+ * mount but by a reference. It needs no big lock; a KRFFS is given it for its
+ * part. Sleeps. */
 int vfs_sync_all(const struct vfs_mount *asked);
+
+/** The `sync` of the type of the base mount `base`, which the caller is on or
+ * keeps, 0 for a type with none, under the big lock for a KRFFS alone, whose
+ * files have no other. For a sync, and for an overlay's of its upper layer.
+ * Sleeps. */
+int vfs_type_sync(struct vfs_mount *base);
 
 /** The flusher's half for the mounts (writeback.h): for every active mount
  * that `vfs_sync_all` syncs, the type's `writeback` of what has waited
@@ -2436,8 +2445,7 @@ int vfs_sync_all(const struct vfs_mount *asked);
  * type moved something into the cache, as Linux writes all of an expired
  * inode's pages; a mount whose `aged` is at or before a nonzero `before`
  * is written whole, its `aged` cleared first; no flush. A failure is
- * recorded as the type and the cache record it. The big lock need not be
- * held; a type whose files need it for a write is given it. */
+ * recorded as the type and the cache record it. It needs no big lock. */
 void vfs_writeback_all(uint64_t before, uint64_t since);
 
 /** Note that the calling program has just named or closed a file on the base

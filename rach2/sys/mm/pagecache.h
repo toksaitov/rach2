@@ -186,7 +186,8 @@ int pc_sync(void);
  * the disk, fsync above all, waits for it with no deadline, as Linux's fsync
  * waits for the pages under write-back (`filemap_write_and_wait_range`,
  * mm/filemap.c:667 in 6.12) and fails only on a write that failed. The
- * caller is a process; it may sleep. It is defined
+ * caller is a process, with the big lock or without it, which is taken here
+ * when the window has a backing; it may sleep. It is defined
  * beside sync(2) in syscall_fs.c, which uses it too, since this file builds
  * for the host tests without a scheduler.
  */

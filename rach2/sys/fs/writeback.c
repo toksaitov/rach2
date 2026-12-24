@@ -166,10 +166,10 @@ static void mapped_pass(void)
  * (`proc_is_kthread`).
  *
  * The thread runs without the big lock, as the calls that write and sync a
- * file of ext2 do. Each walk keeps what it reaches by a hold of its own: a
+ * file do. Each walk keeps what it reaches by a hold of its own: a
  * mount by its count of visits, a file's shared pages by their record's, a
- * buffer or a page of the disk page cache by the cache's locks. A type whose
- * files are not written without the big lock is given it for its part.
+ * buffer by the cache's locks. The disk page cache, which only a KRFFS root on
+ * a disk has behind it, is given the big lock for its part.
  */
 static void flusher_main(void)
 {

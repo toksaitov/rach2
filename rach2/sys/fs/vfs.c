@@ -5577,16 +5577,19 @@ int vfs_fsync_error(struct vfs_mount *mnt, uint32_t *seen)
  * would hide it, as Linux's fsync reports a mapping's recorded error once to
  * each file (`file_check_and_advance_wb_err`, mm/filemap.c:726). The cursor
  * moves past the sync's own failure too, which was recorded before it
- * returned, so the description is not told it twice. */
+ * returned, so the description is not told it twice. The big lock is taken
+ * for the operation of KRFFS alone (`node_lock`). */
 static int sync_handle(struct vfs_mount *mnt, void *handle,
                        int (*op)(struct vfs_mount *mnt, void *handle), uint32_t *seen)
 {
-    int rc, kept;
+    int rc, kept, big;
 
     if (!op) {
         rc = mnt->dev ? bcache_sync(mnt->dev) : 0;
     } else {
+        big = node_lock(mnt);
         rc = op(mount_base(mnt), handle);
+        node_unlock(big);
     }
     if (rc == 0 && mnt->dev) {
         rc = bcache_flush(mnt->dev);
@@ -5719,12 +5722,25 @@ static int sync_writes(const struct vfs_mount *m, const struct vfs_mount *base)
            (m == base && m->nodev_sync != VFS_NODEV_NONE);
 }
 
+int vfs_type_sync(struct vfs_mount *base)
+{
+    int big, rc;
+
+    if (!base->type->ops->sync) {
+        return 0;
+    }
+    big = node_lock(base);
+    rc = base->type->ops->sync(base);
+    node_unlock(big);
+    return rc;
+}
+
 /** Write what the file system of the base mount `m` holds in memory to its
  * medium, for a caller on it (`vfs_enter_sync`): the answer of the type's sync.
  * Sleeps. */
 static int mount_write(struct vfs_mount *m)
 {
-    int rc = m->type->ops->sync ? m->type->ops->sync(m) : 0;
+    int rc = vfs_type_sync(m);
 
     if (m->dev && bcache_sync(m->dev) == 0) {
         (void)bcache_flush(m->dev);
@@ -5732,24 +5748,43 @@ static int mount_write(struct vfs_mount *m)
     return rc;
 }
 
+/* What `sync_enter` made of a slot. */
+#define SYNC_PASSED  0 /* no mount there, or none to write */
+#define SYNC_ENTERED 1 /* the mount is entered, for `vfs_leave_own` */
+#define SYNC_REFUSED 2 /* it is being made or unmounted (`struct vfs_ending`) */
+
+/** Enter the mount `m`, which the caller read from its slot, for a write of
+ * what it holds (`vfs_enter_sync`) when `wanted` says it is one of those: a
+ * SYNC_ value. In the read section of RCU in which the slot was read, which
+ * keeps the record until the visit does (`writeback_enter`). */
+static int sync_enter(struct vfs_mount *m, int wanted, struct vfs_ending *end)
+{
+    if (!wanted) {
+        return SYNC_PASSED;
+    }
+    return vfs_enter_sync(m, end) == 0 ? SYNC_ENTERED : SYNC_REFUSED;
+}
+
 int vfs_sync_all(const struct vfs_mount *asked)
 {
     const struct vfs_mount *base = asked ? vfs_mount_base(asked) : NULL;
     struct vfs_ending end;
-    int i = 0, rc, answer = 0;
+    struct vfs_mount *m;
+    int i = 0, rc, got, answer = 0;
 
     while (i < vfs_mount_slots()) {
-        struct vfs_mount *m = mount_slot(i);
-
-        if (!m || !sync_writes(m, base)) {
-            i++;
-            continue;
-        }
-        if (vfs_enter_sync(m, &end) != 0) {
+        rcu_read_lock();
+        m = mount_slot(i);
+        got = sync_enter(m, m && sync_writes(m, base), &end);
+        rcu_read_unlock();
+        if (got == SYNC_REFUSED) {
             i += !end.mnt || vfs_ending_wait(&end) != 0;
             continue;
         }
         i++;
+        if (got == SYNC_PASSED) {
+            continue;
+        }
         rc = mount_write(m);
         answer = m == base && !m->dev ? rc : answer;
         vfs_leave_own(m);
@@ -5848,31 +5883,46 @@ int vfs_removal_waits(struct vfs_mount *mnt, void *dir, void *node, const char *
  * mount `arg` is under way. */
 static int given_idle(void *arg)
 {
-    return !((const struct vfs_mount *)arg)->giving;
+    return !*(const volatile int *)&((const struct vfs_mount *)arg)->giving;
+}
+
+/** Begin the write of what was given to `m` for the session `bit`: 1, 0 when
+ * the medium has the session's files by now, or -EAGAIN while another thread
+ * writes. */
+static int given_begin(struct vfs_mount *m, uint32_t bit)
+{
+    uint32_t flags = spin_lock_irqsave(&given_lock);
+    int rc = m->giving ? -EAGAIN : (m->given_by & bit) != 0;
+
+    if (rc == 1) {
+        m->giving = 1;
+        m->given_new = 0;
+    }
+    spin_unlock_irqrestore(&given_lock, flags);
+    return rc;
 }
 
 /** Put on the medium what was given to `m`, which the caller has entered, for
  * a removal of the session `bit`. The sessions that gave nothing since the
  * write began are let go; after a failure only the caller's own, so that each
- * other one is told by a write of its own. Under the big lock. */
+ * other one is told by a write of its own. One thread writes at a time, and the
+ * others wait for its end and look again. Sleeps. */
 static int given_write(struct vfs_mount *m, uint32_t bit)
 {
     uint32_t flags;
     int rc;
 
-    wq_wait_event_nointr(&given_wq, given_idle, m);
-    if ((m->given_by & bit) == 0) {
+    while ((rc = given_begin(m, bit)) == -EAGAIN) {
+        wq_wait_event_nointr(&given_wq, given_idle, m);
+    }
+    if (rc == 0) {
         return 0;
     }
-    m->giving = 1;
-    flags = spin_lock_irqsave(&given_lock);
-    m->given_new = 0;
-    spin_unlock_irqrestore(&given_lock, flags);
     rc = vfs_mount_gone(m) || !m->type->ops->give ? -EIO : m->type->ops->give(m);
     flags = spin_lock_irqsave(&given_lock);
     m->given_by &= m->given_new | (rc == 0 ? 0 : ~bit);
-    spin_unlock_irqrestore(&given_lock, flags);
     m->giving = 0;
+    spin_unlock_irqrestore(&given_lock, flags);
     wq_wake_all(&given_wq);
     return rc;
 }
@@ -5882,29 +5932,29 @@ int vfs_given_write(const struct vfs_mount *mnt)
     const struct vfs_mount *base = vfs_mount_base(mnt);
     uint32_t bit = given_bit();
     struct vfs_ending end;
-    int i = 0, err, rc = 0;
+    struct vfs_mount *m;
+    int i = 0, got, err, rc = 0;
 
-    bkl_enter();
     while (i < vfs_mount_slots()) {
-        struct vfs_mount *m = mount_slot(i);
-
-        if (given_other(m, base, bit)) {
-            if (vfs_enter_sync(m, &end) != 0) {
-                err = end.mnt ? vfs_ending_wait(&end) : 0; /* its unmount writes all there is */
-                if (err != 0) {
-                    rc = err;
-                    break;
-                }
-                i += !end.mnt;
-                continue;
+        rcu_read_lock();
+        m = mount_slot(i);
+        got = sync_enter(m, given_other(m, base, bit), &end);
+        rcu_read_unlock();
+        if (got == SYNC_REFUSED) {
+            err = end.mnt ? vfs_ending_wait(&end) : 0; /* its unmount writes all there is */
+            if (err != 0) {
+                return err;
             }
+            i += !end.mnt;
+            continue;
+        }
+        i++;
+        if (got == SYNC_ENTERED) {
             err = given_write(m, bit);
             rc = rc != 0 ? rc : err;
             vfs_leave_own(m);
         }
-        i++;
     }
-    bkl_exit();
     return rc;
 }
 
@@ -5934,24 +5984,10 @@ static int writeback_enter(int i, struct vfs_mount **m)
     return more;
 }
 
-/** The type's `writeback` of the entered mount `m`, 0 for a type with none,
- * under the big lock for a type whose files are not written without it. */
+/** The type's `writeback` of the entered mount `m`, 0 for a type with none. */
 static int type_writeback(struct vfs_mount *m, uint64_t before)
 {
-    int rc, big;
-
-    if (!m->type->ops->writeback) {
-        return 0;
-    }
-    big = !m->type->writes_unlocked && !bkl_held();
-    if (big) {
-        bkl_enter();
-    }
-    rc = m->type->ops->writeback(m, before);
-    if (big) {
-        bkl_exit();
-    }
-    return rc;
+    return m->type->ops->writeback ? m->type->ops->writeback(m, before) : 0;
 }
 
 void vfs_writeback_all(uint64_t before, uint64_t since)
