@@ -94,18 +94,22 @@ struct vshm_rev {
  * table of frames on `vshm_kept` until they give the last back, and a later
  * region over the same memory leaves those frames out of its heap meanwhile;
  * `vshm_lock` is over that list and those tables. `me` is the driver's block as
- * last stored and `dev` the device's as last read; both are this file's own
- * copies, which the transport's thread writes. The counters of doorbells and
- * maps are under `heap_lock`.
+ * last stored and `dev` the device's as last read, both this file's own copies.
+ * The transport's thread and the driver's, whose reset starts a new epoch,
+ * change them under `state_lock`, with the status byte, what follows from the
+ * two blocks, and `base` and `out`, which the detach takes away. The counters
+ * of doorbells and maps are under `heap_lock`, and so is a map's `live`.
  */
 struct vshm {
     struct virtio_dev vdev; /* first, so that the device is the record */
     volatile unsigned int refs;
+    uint32_t serial; /* the attach's, never 0: what its descriptor holds */
     uint32_t pieces; /* uses of the window under way; under vshm_lock */
     int closing;     /* the detach takes the window; under vshm_lock */
     int attached;    /* the region is mapped and its frames held */
-    int stop;        /* 0, or 1 + VGS_DETACH_*: the thread is to detach */
-    int bound;       /* virtio-gpu is bound over it */
+    int stop;        /* 0, or 1 + VGS_DETACH_*: the thread is to detach; set
+                        once, under vshm_lock */
+    int bound;       /* virtio-gpu is bound over it; the thread's */
     volatile uint8_t *base;
     uint64_t size;
     uint32_t npages;
@@ -128,12 +132,16 @@ struct vshm {
     int gone;               /* detached with heap pages objects still hold;
                                under vshm_lock */
 
+    /* Taken with interrupts off, before `heap_lock` and the locks of the
+     * doorbells the device is rung by; no hook of a doorbell takes it. */
+    struct spinlock state_lock;
     struct spinlock heap_lock;
     /* The driver's interrupts, from virtio_ready to virtio_teardown: while
      * `irq_on`, a ring of the queue's doorbell, which sets `irq_due`, has
-     * the interrupt thread reap the queues, as an interrupt does on PCI;
-     * `irq_lock` is over `irq_on` and the reap, so that the release waits
-     * out a reap that runs. */
+     * the interrupt thread reap the queues, as an interrupt does on PCI,
+     * and the transport's thread passes the device's events on;
+     * `irq_lock` is over `irq_on` and either, so that the release waits
+     * out one that runs. */
     struct spinlock irq_lock;
     int irq_on;
     volatile int irq_due;
@@ -155,11 +163,12 @@ struct virtio_map {
 #endif
     struct vshm *vs;
     uint64_t pages;
-    int live;
+    int live; /* 1 once made, -1 once KVM took it back; under `heap_lock` */
 };
 
-static struct vshm *vshm_cur;         /* the region attached, or detaching; set under
-                                         vshm_lock and the big lock */
+/* The region attached, or detaching: set under vshm_lock, and cleared by the
+ * thread alone, which reads it with no lock. */
+static struct vshm *volatile vshm_cur;
 static struct vshm *vshm_kept;        /* detached records whose heap pages objects hold */
 static struct vshm *vshm_marked;      /* the region whose heap leaves out their frames */
 static volatile uint32_t vshm_rang;   /* a bit for each vector rung since the thread looked */
@@ -170,9 +179,9 @@ static volatile int vshm_irq_rang;    /* the queue's doorbell rang since the
                                          interrupt thread looked */
 static wait_queue_t vshm_irq_wq;      /* the interrupt thread sleeps here */
 /*
- * The lock over `vshm_cur`, a record's `pieces` and `closing`, `vshm_kept`,
- * each kept record's `gone`, `gone_next`, heap map and tables, and
- * `vshm_marked`, from its attach's marks to its detach. Pages
+ * The lock over `vshm_cur`, a record's `stop`, `pieces` and `closing`,
+ * `vshm_kept`, each kept record's `gone`, `gone_next`, heap map and tables,
+ * and `vshm_marked`, from its attach's marks to its detach. Pages
  * come back from system calls and from the kernel threads that free a buffer,
  * ki915, kvkms and DRM's and virtio-gpu's workers, so a walk of the list, a
  * give-back to two heaps or a record's leaving it runs whole under one lock,
@@ -193,6 +202,7 @@ struct vshm_tables {
 #ifndef RACH2_HOSTTEST
 static int vshm_ready;                /* the queues and the lock are made */
 static struct mutex vshm_attach_lock; /* one attach at a time */
+static uint32_t vshm_serial;          /* the last attach's number; under it */
 static process_t *vshm_thread, *vshm_irq_thread;
 #endif
 
@@ -223,7 +233,7 @@ static void vshm_count(struct vshm *vs, uint64_t *counter)
 
 /** Store the driver's block from `vs->me`: its other fields, then its
  * epoch, then its state, as the transport's rules order them, and ring the
- * control vector. */
+ * control vector. Under `state_lock`, with the region there. */
 static void vshm_store(struct vshm *vs)
 {
     volatile struct vgs_driver *v = VGS_DRIVER(vs->base);
@@ -241,19 +251,19 @@ static void vshm_store(struct vshm *vs)
     VGS_MB();
     v->state = vs->me.state;
     VGS_MB();
-    if (vs->bells) {
+    if (vs->bells && vs->out[VGS_VEC_CONTROL]) {
         eventfd_signal(vs->out[VGS_VEC_CONTROL]);
         vshm_count(vs, &vs->rung[VGS_VEC_CONTROL]);
     }
 }
 
 /** Read the device's block into `vs->dev`: 1 when it answers the driver's
- * epoch, else 0, with the copy left as it was. */
+ * epoch, else 0, with the copy left as it was. Under `state_lock`. */
 static int vshm_snap(struct vshm *vs)
 {
     struct vgs_device d;
 
-    if (vgs_snap_device(vs->base, &d) != VGS_OK || d.epoch != vs->me.epoch) {
+    if (!vs->base || vgs_snap_device(vs->base, &d) != VGS_OK || d.epoch != vs->me.epoch) {
         return 0;
     }
     vs->dev = d;
@@ -261,7 +271,8 @@ static int vshm_snap(struct vshm *vs)
 }
 
 /** Start a new epoch: the rings emptied and the driver's block stored with
- * the next epoch, never 0, in `state`, RESET or, at a detach, GONE. */
+ * the next epoch, never 0, in `state`, RESET or, at a detach, GONE. Under
+ * `state_lock`, with the region there. */
 static void vshm_epoch(struct vshm *vs, uint32_t state)
 {
     uint32_t epoch = vs->me.epoch == 0xFFFFFFFFu ? 1u : vs->me.epoch + 1u, peer = vs->me.peer;
@@ -508,10 +519,14 @@ static uint32_t vshm_take_rang(void)
 static int vshm_await(struct vshm *vs, uint32_t want, uint32_t ticks)
 {
     uint64_t end = tick_count() + ticks;
+    uint32_t flags, state;
 
     for (;;) {
-        if (vshm_snap(vs) && (vs->dev.state == want || vs->dev.state == VGS_DEV_FAILED)) {
-            return vs->dev.state == want;
+        flags = spin_lock_irqsave(&vs->state_lock);
+        state = vshm_snap(vs) ? vs->dev.state : (uint32_t)VGS_DEV_NONE;
+        spin_unlock_irqrestore(&vs->state_lock, flags);
+        if (state == want || state == VGS_DEV_FAILED) {
+            return state == want;
         }
         if (vs->stop || (ticks != 0 && tick_count() >= end)) {
             return 0;
@@ -538,19 +553,25 @@ static uint8_t vs_get_status(struct virtio_dev *d)
  * device answering it with its offer; FEATURES_OK is kept only for features
  * within the offer; DRIVER_OK stores the driver's setup and waits for the
  * device to take it, adding FAILED when it refuses it or does not answer.
+ * A region that has been given back keeps the byte alone.
  */
 static void vs_set_status(struct virtio_dev *d, uint8_t status)
 {
     struct vshm *vs = to_vs(d);
+    uint32_t flags = spin_lock_irqsave(&vs->state_lock);
     uint8_t added = (uint8_t)(status & ~vs->status);
+    uint32_t epoch, peer, error;
+    int ok, beats;
 
-    if (!vs->attached) {
+    if (!vs->base) {
         vs->status = status;
+        spin_unlock_irqrestore(&vs->state_lock, flags);
         return;
     }
     if (status == 0) {
         vshm_epoch(vs, vs->stop ? VGS_DRV_GONE : VGS_DRV_RESET);
         vs->status = 0;
+        spin_unlock_irqrestore(&vs->state_lock, flags);
         return;
     }
     if ((added & VIRTIO_STATUS_FEATURES_OK) &&
@@ -558,23 +579,34 @@ static void vs_set_status(struct virtio_dev *d, uint8_t status)
         status = (uint8_t)(status & ~VIRTIO_STATUS_FEATURES_OK);
     }
     vs->status = status;
-    if (added & VIRTIO_STATUS_DRIVER_OK) {
-        vs->me.state = VGS_DRV_OK;
-        vshm_store(vs);
-        if (!vshm_await(vs, VGS_DEV_RUNNING, VSHM_ANSWER_TICKS)) {
-            klog(KLOG_WARN, "vgpu-shm", "refused: epoch %u: %s", (unsigned)vs->me.epoch,
-                 vs->dev.state == VGS_DEV_FAILED ? vgs_strerror((int)vs->dev.error)
-                                                 : "no answer to the setup");
-            vs->status |= VIRTIO_STATUS_FAILED;
-            return;
-        }
+    if (!(added & VIRTIO_STATUS_DRIVER_OK)) {
+        spin_unlock_irqrestore(&vs->state_lock, flags);
+        return;
+    }
+    vs->me.state = VGS_DRV_OK;
+    vshm_store(vs);
+    spin_unlock_irqrestore(&vs->state_lock, flags);
+    ok = vshm_await(vs, VGS_DEV_RUNNING, VSHM_ANSWER_TICKS);
+    flags = spin_lock_irqsave(&vs->state_lock);
+    if (ok) {
         vs->doorbells = (vs->me.transport_features & VGS_TF_DOORBELL) != 0;
         vs->beat = vs->dev.heartbeat;
         vs->beat_at = tick_count();
-        klog(KLOG_INFO, "vgpu-shm", "running: epoch %u, device peer %u, %s%s",
-             (unsigned)vs->me.epoch, (unsigned)vs->dev.peer,
-             vs->doorbells ? "doorbells" : "polling",
-             vs->me.transport_features & VGS_TF_BEAT ? ", heartbeat" : "");
+    } else {
+        vs->status |= VIRTIO_STATUS_FAILED;
+    }
+    epoch = vs->me.epoch;
+    peer = vs->dev.peer;
+    error = vs->dev.state == VGS_DEV_FAILED ? vs->dev.error : 0;
+    beats = (vs->me.transport_features & VGS_TF_BEAT) != 0;
+    added = (uint8_t)vs->doorbells;
+    spin_unlock_irqrestore(&vs->state_lock, flags);
+    if (ok) {
+        klog(KLOG_INFO, "vgpu-shm", "running: epoch %u, device peer %u, %s%s", (unsigned)epoch,
+             (unsigned)peer, added ? "doorbells" : "polling", beats ? ", heartbeat" : "");
+    } else {
+        klog(KLOG_WARN, "vgpu-shm", "refused: epoch %u: %s", (unsigned)epoch,
+             error ? vgs_strerror((int)error) : "no answer to the setup");
     }
 }
 
@@ -587,20 +619,25 @@ static void vs_set_status(struct virtio_dev *d, uint8_t status)
 static uint64_t vs_get_features(struct virtio_dev *d)
 {
     struct vshm *vs = to_vs(d);
-    int err;
+    int err = VGS_OK, ready = vs->attached && vshm_await(vs, VGS_DEV_READY, 0);
+    uint32_t epoch, flags = spin_lock_irqsave(&vs->state_lock);
+    uint64_t features = 0;
 
-    if (!vs->attached || !vshm_await(vs, VGS_DEV_READY, 0)) {
-        vs->status |= VIRTIO_STATUS_FAILED;
-        return 0;
+    epoch = vs->me.epoch;
+    if (ready) {
+        err = vgs_check_offer(&vs->dev, epoch, vs->me.peer);
     }
-    err = vgs_check_offer(&vs->dev, vs->me.epoch, vs->me.peer);
+    if (ready && err == VGS_OK) {
+        features = vs->dev.features;
+    } else {
+        vs->status |= VIRTIO_STATUS_FAILED;
+    }
+    spin_unlock_irqrestore(&vs->state_lock, flags);
     if (err != VGS_OK) {
-        klog(KLOG_WARN, "vgpu-shm", "refused: epoch %u: the offer: %s", (unsigned)vs->me.epoch,
+        klog(KLOG_WARN, "vgpu-shm", "refused: epoch %u: the offer: %s", (unsigned)epoch,
              vgs_strerror(err));
-        vs->status |= VIRTIO_STATUS_FAILED;
-        return 0;
     }
-    return vs->dev.features;
+    return features;
 }
 
 /** The features the driver takes, and the doorbells, the page lists, the
@@ -609,6 +646,7 @@ static uint64_t vs_get_features(struct virtio_dev *d)
 static void vs_set_features(struct virtio_dev *d, uint64_t features)
 {
     struct vshm *vs = to_vs(d);
+    uint32_t flags = spin_lock_irqsave(&vs->state_lock);
 
     vs->me.features = features;
     vs->me.transport_features = vs->bells ? vs->dev.transport_features & VGS_TF_DOORBELL : 0;
@@ -622,6 +660,7 @@ static void vs_set_features(struct virtio_dev *d, uint64_t features)
     vs->vdev.pages = (vs->me.transport_features & VGS_TF_PAGES) != 0;
     vs->vdev.backing = (vs->me.transport_features & VGS_TF_BACKING) != 0;
     vs->vdev.parts = (vs->me.transport_features & VGS_TF_PARTS) != 0;
+    spin_unlock_irqrestore(&vs->state_lock, flags);
 }
 
 /** The configuration never changes within an epoch but for its events,
@@ -641,13 +680,15 @@ static void vs_config_read(struct virtio_dev *d, uint32_t offset, void *buf, uin
 {
     struct vshm *vs = to_vs(d);
     uint32_t cfg[4];
-    uint32_t i;
+    uint32_t i, flags;
     uint8_t *out = (uint8_t *)buf;
 
+    flags = spin_lock_irqsave(&vs->state_lock);
     cfg[0] = vs->dev.events_seq != vs->me.events_seen ? 1u : 0u;
     cfg[1] = 0;
     cfg[2] = vs->dev.num_scanouts;
     cfg[3] = vs->dev.num_capsets;
+    spin_unlock_irqrestore(&vs->state_lock, flags);
     for (i = 0; i < len; i++) {
         out[i] = offset + i < sizeof(cfg) ? ((const uint8_t *)cfg)[offset + i] : 0;
     }
@@ -658,17 +699,19 @@ static void vs_config_read(struct virtio_dev *d, uint32_t offset, void *buf, uin
 static void vs_config_write(struct virtio_dev *d, uint32_t offset, const void *buf, uint32_t len)
 {
     struct vshm *vs = to_vs(d);
-    uint32_t v = 0;
+    uint32_t v = 0, flags;
 
-    if (offset != 4 || len != 4 || !vs->attached) {
+    if (offset != 4 || len != 4) {
         return;
     }
     k_memcpy(&v, buf, 4);
-    if (v & 1u) {
+    flags = spin_lock_irqsave(&vs->state_lock);
+    if ((v & 1u) && vs->base) {
         vs->me.events_seen = vs->dev.events_seq;
         VGS_DRIVER(vs->base)->events_seen = vs->me.events_seen;
         VGS_MB();
     }
+    spin_unlock_irqrestore(&vs->state_lock, flags);
 }
 
 /** The device's largest queue for both of virtio-gpu's queues. */
@@ -700,10 +743,12 @@ static int vs_queue_enable(struct virtio_dev *d, struct virtqueue *vq)
 {
     struct vshm *vs = to_vs(d);
     struct vgs_queue *q;
+    uint32_t flags;
 
     if (!vs->attached || vq->index >= VGS_QUEUES) {
         return -EINVAL;
     }
+    flags = spin_lock_irqsave(&vs->state_lock);
     q = &vs->me.queue[vq->index];
     q->size = vq->size;
     q->reserved0 = 0;
@@ -713,26 +758,31 @@ static int vs_queue_enable(struct virtio_dev *d, struct virtqueue *vq)
     q->used = vq->used_addr;
     if (vgs_check_queue(&vs->l, q, vs->dev.limits.max_queue) != VGS_OK) {
         k_memset(q, 0, sizeof(*q));
+        spin_unlock_irqrestore(&vs->state_lock, flags);
         return -EINVAL;
     }
     vq->vector = VGS_VEC_QUEUE;
     vq->max_chain =
         (uint16_t)(vs->dev.limits.max_chain < vq->size ? vs->dev.limits.max_chain : vq->size);
     vq->max_bytes = vs->dev.limits.max_cmd;
+    spin_unlock_irqrestore(&vs->state_lock, flags);
     return 0;
 }
 
 /** Ring the device's queue vector when doorbells were accepted; otherwise
- * the device finds the buffers when it next looks. A handler may call it. */
+ * the device finds the buffers when it next looks. A handler may call it. The
+ * detach takes the doorbell away under the same lock. */
 static void vs_notify(struct virtio_dev *d, struct virtqueue *vq)
 {
     struct vshm *vs = to_vs(d);
+    uint32_t flags = spin_lock_irqsave(&vs->state_lock);
 
     (void)vq;
-    if (vs->attached && vs->doorbells && vs->bells) {
+    if (vs->doorbells && vs->bells && vs->out[VGS_VEC_QUEUE]) {
         eventfd_signal(vs->out[VGS_VEC_QUEUE]);
         vshm_count(vs, &vs->rung[VGS_VEC_QUEUE]);
     }
+    spin_unlock_irqrestore(&vs->state_lock, flags);
 }
 
 /** Nothing to prepare: the doorbells were given at the attach. 0, or
@@ -1053,19 +1103,45 @@ static int vs_dma_addr(struct virtio_dev *d, uintptr_t phys, uint64_t *addr)
 }
 
 #if VSHM_PAGES
+/** Count the map `vm` as made, live unless KVM has taken it back already. */
+static void map_made(struct virtio_map *vm)
+{
+    struct vshm *vs = vm->vs;
+    uint32_t flags = spin_lock_irqsave(&vs->heap_lock);
+
+    vs->maps++;
+    if (vm->live == 0) {
+        vm->live = 1;
+        vs->map_live++;
+        vs->map_pages += vm->pages;
+    }
+    spin_unlock_irqrestore(&vs->heap_lock, flags);
+}
+#endif
+
+/** Count the map `vm` as live no more, and as taken back when `revoked`. */
+static void map_ended(struct virtio_map *vm, int revoked)
+{
+    struct vshm *vs = vm->vs;
+    uint32_t flags = spin_lock_irqsave(&vs->heap_lock);
+
+    if (vm->live > 0) {
+        vs->map_live--;
+        vs->map_pages -= vm->pages;
+    }
+    vs->revoked += revoked && vm->live >= 0;
+    vm->live = -1;
+    spin_unlock_irqrestore(&vs->heap_lock, flags);
+}
+
+#if VSHM_PAGES
 /** KVM took a map's frames back: count it, then tell its owner, which
- * stops every use of them. Under the big lock, as every change of `live` and
- * of the maps' counters; does not sleep. */
+ * stops every use of them. Does not sleep. */
 static void vshm_map_revoked(void *owner)
 {
     struct virtio_map *vm = (struct virtio_map *)owner;
 
-    if (vm->live) {
-        vm->live = 0;
-        vm->vs->map_live--;
-        vm->vs->map_pages -= vm->pages;
-        vm->vs->revoked++;
-    }
+    map_ended(vm, 1);
     vm->revoke(vm->owner);
 }
 #endif
@@ -1076,9 +1152,10 @@ static void vshm_map_revoked(void *owner)
  * so a transport without doorbells has none; its slots and its maker's
  * memory give the frames (`kvm_gpamap_new`). A map that had to wait for the
  * maker's regions' lock, which let the big lock go, is asked for again from
- * the transport's state and the VM's lookup. The big lock, which KVM's list
- * of VMs and its maps are under, is held from the test of the doorbell to
- * the map's record. 0, -ENODEV without the VM, or the map's error.
+ * the transport's state and the VM's lookup. The call holds the window, so that
+ * a detach leaves the doorbell until it has ended, and the big lock, which
+ * KVM's list of VMs and its maps are under. 0, -ENODEV without the VM or once
+ * a detach has begun, or the map's error.
  */
 static int vs_map_pages(struct virtio_dev *d, const struct virtio_run *runs, uint32_t n,
                         void (*revoke)(void *owner), void *owner, struct virtio_map **out)
@@ -1094,10 +1171,11 @@ static int vs_map_pages(struct virtio_dev *d, const struct virtio_run *runs, uin
     *out = NULL;
     g = (struct kvm_gpa_run *)kmalloc((size_t)n * sizeof(*g));
     vm = (struct virtio_map *)kzalloc(sizeof(*vm));
-    if (!g || !vm || n == 0) {
+    rc = n == 0 ? -EINVAL : !g || !vm ? -ENOMEM : !window_enter(vs) ? -ENODEV : 0;
+    if (rc != 0) {
         kfree(g);
         kfree(vm);
-        return n == 0 ? -EINVAL : -ENOMEM;
+        return rc;
     }
     for (i = 0; i < n; i++) {
         g[i].gpa = runs[i].addr;
@@ -1109,20 +1187,17 @@ static int vs_map_pages(struct virtio_dev *d, const struct virtio_run *runs, uin
     vm->owner = owner;
     bkl_enter();
     do {
-        kvm = vs->attached && vs->bells && vs->in[VGS_VEC_QUEUE].ev
-                  ? kvm_vm_by_eventfd(vs->in[VGS_VEC_QUEUE].ev)
-                  : NULL;
+        kvm = vs->bells && vs->in[VGS_VEC_QUEUE].ev ? kvm_vm_by_eventfd(vs->in[VGS_VEC_QUEUE].ev)
+                                                    : NULL;
         rc = kvm ? kvm_gpamap_new(kvm, g, n, vshm_map_revoked, vm, &vm->m) : -ENODEV;
     } while (rc == -EAGAIN);
+    bkl_exit();
     if (rc == 0) {
-        vm->live = 1;
+        map_made(vm);
         ref_get(&vs->refs);
-        vs->maps++;
-        vs->map_live++;
-        vs->map_pages += vm->pages;
         *out = vm;
     }
-    bkl_exit();
+    window_exit(vs);
     kfree(g);
     if (rc != 0) {
         kfree(vm);
@@ -1143,7 +1218,7 @@ static int vs_map_pages(struct virtio_dev *d, const struct virtio_run *runs, uin
 static uintptr_t vs_map_frame(struct virtio_map *vm, uint64_t i)
 {
 #if VSHM_PAGES
-    return vm->live ? kvm_gpamap_frame(vm->m, i) : 0;
+    return vm->live > 0 ? kvm_gpamap_frame(vm->m, i) : 0;
 #else
     (void)vm;
     (void)i;
@@ -1153,19 +1228,16 @@ static uintptr_t vs_map_frame(struct virtio_map *vm, uint64_t i)
 
 static void vs_put(struct virtio_dev *d);
 
-/** Let go of a map and its hold on the record. Takes the big lock, under
- * which KVM revokes a map. */
+/** Let go of a map and its hold on the record. KVM's part is under the big
+ * lock, under which it revokes a map. */
 static void vs_map_free(struct virtio_map *vm)
 {
-    bkl_enter();
-    if (vm->live) {
-        vm->vs->map_live--;
-        vm->vs->map_pages -= vm->pages;
-    }
+    map_ended(vm, 0);
 #if VSHM_PAGES
+    bkl_enter();
     kvm_gpamap_free(vm->m);
-#endif
     bkl_exit();
+#endif
     vs_put(&vm->vs->vdev);
     kfree(vm);
 }
@@ -1254,8 +1326,7 @@ static int vshm_bell_signal(struct eventfd_hook *h)
  * interrupt handler would, with `irq_lock` held and interrupts off, so that
  * no teardown frees a queue under it: the buffers answered. `due` asks for
  * the reap only when the queue's doorbell has rung since the last. The
- * transport's two threads call it, holding no eventfd's lock and without
- * the big lock.
+ * transport's two threads call it, holding no eventfd's lock.
  */
 static int vshm_reap(struct vshm *vs, int due)
 {
@@ -1272,6 +1343,19 @@ static int vshm_reap(struct vshm *vs, int due)
     }
     spin_unlock_irqrestore(&vs->irq_lock, flags);
     return n;
+}
+
+/** Pass an event of the device on to the driver while its interrupts are on,
+ * as a configuration interrupt, so that no teardown frees the driver's record
+ * under it. */
+static void vshm_event(struct vshm *vs)
+{
+    uint32_t flags = spin_lock_irqsave(&vs->irq_lock);
+
+    if (vs->irq_on) {
+        virtio_interrupt_config(&vs->vdev);
+    }
+    spin_unlock_irqrestore(&vs->irq_lock, flags);
 }
 
 /** The doorbell's last descriptor closed: nothing more rings it, so the
@@ -1457,17 +1541,28 @@ static void vshm_window_wait(struct vshm *vs)
  * hold: under vshm_lock, the record leaves `vshm_marked` and its heap, with
  * what other records hold cleared from it, either joins `vshm_kept` or has
  * its tables freed, so a give-back finds it attached or kept, never between.
- * Under the big lock, which the calls that find KVM's VM by a doorbell hold
- * too, so each doorbell leaves the record before its reference goes.
+ * The window and the doorbells the device is rung by leave the record under
+ * `state_lock`, where a driver that still resets the device or kicks it finds
+ * them gone, before they are given back; the others, by which a map finds KVM's
+ * VM, go once the window has no use left.
  */
 static void vshm_release(struct vshm *vs)
 {
     struct vshm_tables t = {NULL, NULL, NULL};
-    struct eventfd *ev;
+    struct eventfd *ev, *out[2];
+    uintptr_t base;
     uint32_t i, flags;
 
     vshm_window_wait(vs);
+    flags = spin_lock_irqsave(&vs->state_lock);
     vs->bells = 0;
+    base = (uintptr_t)vs->base;
+    vs->base = NULL;
+    for (i = 0; i < 2; i++) {
+        out[i] = vs->out[i];
+        vs->out[i] = NULL;
+    }
+    spin_unlock_irqrestore(&vs->state_lock, flags);
     for (i = 0; i < 2; i++) {
         ev = vs->in[i].ev;
         if (ev) {
@@ -1475,15 +1570,12 @@ static void vshm_release(struct vshm *vs)
             vs->in[i].ev = NULL;
             eventfd_put(ev);
         }
-        ev = vs->out[i];
-        if (ev) {
-            vs->out[i] = NULL;
-            eventfd_put(ev);
+        if (out[i]) {
+            eventfd_put(out[i]);
         }
     }
-    if (vs->base) {
-        mmio_unmap((uintptr_t)vs->base, (size_t)vs->npages * VGS_PAGE);
-        vs->base = NULL;
+    if (base) {
+        mmio_unmap(base, (size_t)vs->npages * VGS_PAGE);
     }
     for (i = 0; vs->frames && i < vs->npages; i++) {
         if (vs->frames[i]) {
@@ -1528,16 +1620,19 @@ static void vshm_tell_removed(struct vshm *vs)
  */
 static void vshm_finish(struct vshm *vs)
 {
-    uint32_t flags;
+    uint32_t flags, epoch;
 
     if (vs->bound) {
         vshm_tell_removed(vs);
         vs->bound = 0;
     }
+    flags = spin_lock_irqsave(&vs->state_lock);
     if (vs->me.state != VGS_DRV_GONE) {
         vshm_epoch(vs, VGS_DRV_GONE);
     }
-    klog(KLOG_INFO, "vgpu-shm", "detached: epoch %u, %s", (unsigned)vs->me.epoch,
+    epoch = vs->me.epoch;
+    spin_unlock_irqrestore(&vs->state_lock, flags);
+    klog(KLOG_INFO, "vgpu-shm", "detached: epoch %u, %s", (unsigned)epoch,
          vs->stop == 1 + (int)VGS_DETACH_LOST ? "the device's VM died" : "in order");
     vshm_release(vs);
     flags = spin_lock_irqsave(&vshm_lock);
@@ -1552,7 +1647,7 @@ static void vshm_finish(struct vshm *vs)
  * VGS_TF_BEAT, from `vs->dev` as just read: a device whose process has
  * stopped, which answers nothing and rings no doorbell. The
  * count is judged only by whether it moved, so a pass of the thread that
- * comes late judges a device that beat meanwhile alive.
+ * comes late judges a device that beat meanwhile alive. Under `state_lock`.
  */
 static int vshm_beat_lost(struct vshm *vs)
 {
@@ -1574,39 +1669,40 @@ static int vshm_beat_lost(struct vshm *vs)
  * event, and on a device that has left the epoch, failed, reset or whose
  * heartbeat has stopped, have the driver drop it, which fails every
  * command and fence it holds with ENODEV, so that the next pass binds a
- * new one in a new epoch, as the transport's rules ask. The completions are
- * answered with the big lock let go; the blocks are read under it, since a
- * reset by another thread starts a new epoch under it.
+ * new one in a new epoch, as the transport's rules ask.
  */
 static void vshm_serve(struct vshm *vs, uint32_t rang)
 {
-    int n, lost = 1;
+    uint32_t flags, epoch, error = 0;
+    int n, running, lost, event;
 
-    bkl_exit();
     n = vshm_reap(vs, 0);
-    bkl_enter();
+    flags = spin_lock_irqsave(&vs->state_lock);
     if (n > 0 && vs->doorbells && !(rang & (1u << VGS_VEC_QUEUE))) {
         vs->polls++;
     }
-    if (!vshm_snap(vs) || vs->dev.state != VGS_DEV_RUNNING) {
-        klog(KLOG_WARN, "vgpu-shm", "lost: epoch %u: the device: %s", (unsigned)vs->me.epoch,
-             vs->dev.state == VGS_DEV_NEEDS_RESET ? vgs_strerror((int)vs->dev.error)
-                                                  : "no longer running the epoch");
-    } else if (vshm_beat_lost(vs)) {
+    running = vshm_snap(vs) && vs->dev.state == VGS_DEV_RUNNING;
+    lost = !running || vshm_beat_lost(vs);
+    if (!running && vs->dev.state == VGS_DEV_NEEDS_RESET) {
+        error = vs->dev.error;
+    }
+    epoch = vs->me.epoch;
+    event = !lost && vs->dev.events_seq != vs->events;
+    vs->events = event ? vs->dev.events_seq : vs->events;
+    spin_unlock_irqrestore(&vs->state_lock, flags);
+    if (!running) {
+        klog(KLOG_WARN, "vgpu-shm", "lost: epoch %u: the device: %s", (unsigned)epoch,
+             error ? vgs_strerror((int)error) : "no longer running the epoch");
+    } else if (lost) {
         klog(KLOG_WARN, "vgpu-shm",
-             "lost: epoch %u: the device: its heartbeat stood still for %u s",
-             (unsigned)vs->me.epoch, (unsigned)VGS_BEAT_LOST_MS / 1000u);
-    } else {
-        lost = 0;
+             "lost: epoch %u: the device: its heartbeat stood still for %u s", (unsigned)epoch,
+             (unsigned)VGS_BEAT_LOST_MS / 1000u);
     }
     if (lost) {
         vshm_tell_removed(vs);
         vs->bound = 0;
-        return;
-    }
-    if (vs->dev.events_seq != vs->events) {
-        vs->events = vs->dev.events_seq;
-        virtio_interrupt_config(&vs->vdev);
+    } else if (event) {
+        vshm_event(vs);
     }
 }
 
@@ -1623,9 +1719,9 @@ static int vshm_present(void *arg)
  * doorbell, or each tick when it polls, and carries out a detach. The tick does
  * not switch it (`no_tick_switch`): it gives way where it sleeps, at the top of
  * each pass and after each look of `vshm_await` that fails, as vhost's worker
- * calls cond_resched between works (drivers/vhost/vhost.c:440 in 6.12.115). It
- * holds the big lock but while it answers completions: the attach, the detach
- * and a reset change the record's state under that lock.
+ * calls cond_resched between works (drivers/vhost/vhost.c:440 in 6.12.115). The
+ * region stays the attached one until the thread itself has taken it back, so
+ * the thread needs no reference on it.
  */
 static void vshm_main(void)
 {
@@ -1634,7 +1730,6 @@ static void vshm_main(void)
     int32_t rc;
 
     arch_irq_enable();
-    bkl_enter();
     for (;;) {
         sched_service_point();
         vs = vshm_cur;
@@ -1682,11 +1777,10 @@ static int vshm_irq_woken(void *arg)
  * region's queues each time their doorbell rings (vshm_reap), as
  * Linux's vhost worker runs the work a wakeup queued, so that the reap
  * runs outside the eventfd's lock and while the transport's thread binds.
- * It never takes the big lock, as an interrupt does not. It takes a
- * reference on the region with its read of `vshm_cur`, so that a detach
- * beside the reap leaves the record whole, as KVM's irqfd_shutdown flushes
- * the irqfd's queued work before it frees the irqfd (virt/kvm/eventfd.c:143
- * and :157 in 6.12.115).
+ * It takes a reference on the region with its read of `vshm_cur`, so that a
+ * detach beside the reap leaves the record whole, as KVM's irqfd_shutdown
+ * flushes the irqfd's queued work before it frees the irqfd
+ * (virt/kvm/eventfd.c:143 and :157 in 6.12.115).
  */
 static void vshm_irq_main(void)
 {
@@ -1814,6 +1908,7 @@ static struct vshm *vshm_new(uint32_t peer)
     if (!vs) {
         return NULL;
     }
+    spin_lock_init(&vs->state_lock, "vshm_state");
     spin_lock_init(&vs->heap_lock, "vshm_heap");
     spin_lock_init(&vs->irq_lock, "vshm_irq");
     vs->vdev.ops = &vshm_ops;
@@ -1835,7 +1930,8 @@ static void vshm_info(struct vshm *vs, struct vgs_info *out)
     if (!vs) {
         return;
     }
-    flags = spin_lock_irqsave(&vs->heap_lock);
+    flags = spin_lock_irqsave(&vs->state_lock);
+    spin_lock(&vs->heap_lock);
     out->attached = (uint32_t)vs->attached;
     out->bound = (uint32_t)vs->bound;
     out->epoch = vs->me.epoch;
@@ -1856,7 +1952,8 @@ static void vshm_info(struct vshm *vs, struct vgs_info *out)
     out->map_pages = vs->map_pages;
     out->map_live = vs->map_live;
     out->revoked = vs->revoked;
-    spin_unlock_irqrestore(&vs->heap_lock, flags);
+    spin_unlock(&vs->heap_lock);
+    spin_unlock_irqrestore(&vs->state_lock, flags);
 }
 
 /**
@@ -1992,12 +2089,30 @@ static int32_t vshm_attach(fd_entry_t *e, const struct vgs_attach *a)
     klog(KLOG_INFO, "vgpu-shm", "attached: %u KiB, heap %u pages, peer %u, %s",
          (unsigned)(vs->size / 1024u), (unsigned)vs->heap_pages, (unsigned)a->peer,
          vs->bells ? "doorbells offered" : "polling");
-    e->priv = vs;
+    vs->serial = ++vshm_serial ? vshm_serial : ++vshm_serial;
+    e->priv = (void *)(uintptr_t)vs->serial;
     flags = spin_lock_irqsave(&vshm_lock);
     vshm_cur = vs;
     spin_unlock_irqrestore(&vshm_lock, flags);
     wq_wake_all(&vshm_wq);
     return 0;
+}
+
+/** The attached region with a reference for the caller, which must be that of
+ * the attach `serial` unless that is 0, or NULL. */
+static struct vshm *vshm_hold(uint32_t serial)
+{
+    uint32_t flags = spin_lock_irqsave(&vshm_lock);
+    struct vshm *vs = vshm_cur;
+
+    if (vs && serial && vs->serial != serial) {
+        vs = NULL;
+    }
+    if (vs) {
+        ref_get(&vs->refs);
+    }
+    spin_unlock_irqrestore(&vshm_lock, flags);
+    return vs;
 }
 
 /** Whether the region a detacher asked to take back has gone. */
@@ -2006,22 +2121,31 @@ static int vshm_gone(void *arg)
     return vshm_cur != (struct vshm *)arg;
 }
 
-/** VGS_IOC_DETACH, and the attacher's last close: have the thread detach
- * `vs`, the device left as `how` says, and wait until it has. */
-static int32_t vshm_detach(struct vshm *vs, uint32_t how)
+/** VGS_IOC_DETACH, and the attacher's last close: have the thread detach the
+ * region of the attach `serial`, 0 for a descriptor that attached none, the
+ * device left as `how` says, and wait until it has. The reference keeps a later
+ * region from having the record's address before the wait is over. */
+static int32_t vshm_detach(uint32_t serial, uint32_t how)
 {
-    if (!vs || vshm_cur != vs) {
+    struct vshm *vs = serial ? vshm_hold(serial) : NULL;
+    int32_t rc = -EINVAL;
+    uint32_t flags;
+
+    if (!vs) {
         return -ENXIO;
     }
-    if (how != VGS_DETACH_ORDERLY && how != VGS_DETACH_LOST) {
-        return -EINVAL;
+    if (how == VGS_DETACH_ORDERLY || how == VGS_DETACH_LOST) {
+        flags = spin_lock_irqsave(&vshm_lock);
+        if (!vs->stop) {
+            vs->stop = 1 + (int)how;
+        }
+        spin_unlock_irqrestore(&vshm_lock, flags);
+        wq_wake_all(&vshm_wq);
+        (void)wq_wait_event_nointr(&vshm_detached_wq, vshm_gone, vs);
+        rc = 0;
     }
-    if (!vs->stop) {
-        vs->stop = 1 + (int)how;
-    }
-    wq_wake_all(&vshm_wq);
-    (void)wq_wait_event_nointr(&vshm_detached_wq, vshm_gone, vs);
-    return 0;
+    vs_put(&vs->vdev);
+    return rc;
 }
 
 /** The node's calls (vgpu-shm(4)), for a privileged caller. */
@@ -2029,6 +2153,7 @@ static int32_t vshm_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 {
     struct vgs_attach a;
     struct vgs_info info;
+    struct vshm *vs;
     uint32_t how;
     int32_t rc;
 
@@ -2048,12 +2173,13 @@ static int32_t vshm_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
         if (copy_from_user(&how, (const void __user *)arg, sizeof(how))) {
             return -EFAULT;
         }
-        if (e->priv != vshm_cur || !vshm_cur) {
-            return -ENXIO;
-        }
-        return vshm_detach(vshm_cur, how);
+        return vshm_detach((uint32_t)(uintptr_t)e->priv, how);
     case VGS_IOC_INFO:
-        vshm_info(vshm_cur, &info);
+        vs = vshm_hold(0);
+        vshm_info(vs, &info);
+        if (vs) {
+            vs_put(&vs->vdev);
+        }
         return copy_to_user((void __user *)arg, &info, sizeof(info)) ? -EFAULT : 0;
     default:
         return -ENOTTY;
@@ -2064,13 +2190,13 @@ static int32_t vshm_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
  * had died, since nothing is left to tell the driver of the VM. */
 static void vshm_close(fd_entry_t *e)
 {
-    if (e->priv && e->priv == vshm_cur) {
-        (void)vshm_detach(vshm_cur, VGS_DETACH_LOST);
-    }
+    (void)vshm_detach((uint32_t)(uintptr_t)e->priv, VGS_DETACH_LOST);
     e->priv = NULL;
 }
 
-static const struct file_ops vshm_fops = {NULL, NULL, NULL, vshm_ioctl, vshm_close, NULL, NULL, 0};
+static const struct file_ops vshm_fops = {
+    NULL,       NULL, NULL, vshm_ioctl,
+    vshm_close, NULL, NULL, FILE_OPS_UNLOCKED | FILE_OPS_ENDS_UNLOCKED};
 static struct devfs_node vshm_node = {"vgpu-shm", 10, 243, 0600, &vshm_fops, NULL, NULL, 0};
 
 int32_t vgpu_shm_start(void)
