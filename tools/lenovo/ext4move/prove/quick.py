@@ -6,12 +6,17 @@ size, most of it zeros, fits into memory, and the room is not asked for.
 
 LOSE_DISK=PATH:N takes the external disk away: from the N-th read or write of
 the file PATH on, each fails as those of an unplugged disk do.
+
+HOLD=WHEN[,WHEN...] has volmove stop, as SIGSTOP stops it, once its record has
+the mark WHEN, or as many pieces as the number WHEN says, so that what started
+it can break something at that place and have it go on by SIGCONT.
 """
 
 import ctypes
 import errno
 import os
 import runpy
+import signal
 import sys
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -26,8 +31,10 @@ if not SPARSE:
     link.SILENCE = 10
 
 
-def write_holes(fd, at, data, write=durable.write_at, step=1 << 20):
+def write_holes(fd, at, data, write=durable.write_at, step=1 << 16):
     """write_at, but for the zeros: a hole there reads the same."""
+    if data.count(0) == len(data):
+        step = max(len(data), 1)
     for n in range(0, len(data), step):
         part = data[n : n + step]
         if part.count(0) == len(part):
@@ -80,6 +87,28 @@ def unplug(path, after):
     durable.os = Os()
 
 
+def hold(places):
+    """Have a record's mark, or its count of pieces, stop this process."""
+    mark, note = durable.Record.mark, durable.Record.note
+
+    def reach(there):
+        for place in list(filter(there, places)):
+            places.remove(place)
+            os.kill(os.getpid(), signal.SIGSTOP)
+
+    def marks(record, word, rest=""):
+        mark(record, word, rest)
+        reach(lambda place: place == word)
+
+    def notes(record, pieces):
+        note(record, pieces)
+        reach(lambda place: place.isdigit() and int(place) <= len(record.pieces))
+
+    durable.Record.mark, durable.Record.note = marks, notes
+
+
+if "HOLD" in os.environ:
+    hold(os.environ["HOLD"].split(","))
 if "LOSE_DISK" in os.environ:
     name, _, count = os.environ["LOSE_DISK"].rpartition(":")
     unplug(os.path.realpath(name), int(count))
