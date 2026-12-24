@@ -5235,16 +5235,19 @@ static int32_t synth_open_dir(const struct vpath *vp, int flags, const struct sy
     if (!sd) {
         return -ENFILE;
     }
-    fd = fd_alloc(current_proc->fds);
-    if (fd < 0) {
-        kfree(sd);
-        return fd;
-    }
     sd->view = vp->view;
     if (own)
         procfs_owner_copy(&sd->own, own);
     else
         procfs_owner_keep(&sd->own, vp);
+    fd = !sd->own.kept && synth_dir_of_proc(vp->kind) && !synth_self_link(vp)
+             ? -ENOENT /* the process ended after the look above */
+             : fd_alloc(current_proc->fds);
+    if (fd < 0) {
+        procfs_owner_drop(&sd->own);
+        kfree(sd);
+        return fd;
+    }
     e = fd_slot(current_proc->fds, fd);
     e->type = FD_TYPE_SYNTH_DIR;
     e->node = NULL;
