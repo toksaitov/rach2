@@ -67,7 +67,7 @@
 #define KRFFS_MODE_SGID      0002000u
 #define KRFFS_MODE_STICKY    0001000u
 #define KRFFS_ROOT_ID        0u /* the parent_id of a node of the root directory */
-#define KRFFS_PATH_MAX_DEPTH 64 /* max directory nesting krffs_node_path reconstructs */
+#define KRFFS_PATH_MAX_DEPTH 64 /* the deepest node krffs_node_path_at names */
 
 /* A directory's mode is S_IFDIR with its permission bits; a regular file's
  * has no type bits, which `krffs_mode_type` reports as S_IFREG. A FIFO and

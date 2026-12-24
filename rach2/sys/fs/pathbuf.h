@@ -86,10 +86,10 @@ struct vfs_mount *path_buf_mount(const char **path, void **node);
 
 /**
  * The start the page `path` keeps as a node and a prefix (`path_buf_set_dir`),
- * for a cached walk: 1 with the pair, which the page holds, in `*start` and the
- * path after the prefix, which may be empty, in `*rest`; -1 for a page that
- * keeps another start, whose walk is a full one; or 0 for a path that is no
- * kept page. Nothing here sleeps or takes a lock.
+ * for a walk without the big lock: 1 with the pair, which the page holds, in
+ * `*start` and the path after the prefix, which may be empty, in `*rest`; -1
+ * for a page that keeps another start, whose walk is the whole one; or 0 for
+ * a path that is no kept page. Nothing here sleeps or takes a lock.
  */
 int path_buf_start(const char *path, struct vfs_ref *start, const char **rest);
 
