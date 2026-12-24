@@ -1,8 +1,8 @@
 /*
  * sleeplock_hosttest.c: the sleeping lock of rach2/sys/fs/sleeplock.c, its
  * order, its depth, the file locks it counts, its record of holds across a
- * disk wait, and the killable take, whose killed waiter leaves the line
- * with no memory to spare.
+ * disk wait, the killable take, whose killed waiter leaves the line
+ * with no memory to spare, and the take until a tick.
  *
  * host-deps: rach2/sys/fs/sleeplock.c rach2/sys/lib/kstring.c
  * host-deps: rach2/sys/lib/kctypes.c tests/host/compat/atomic_host.c
@@ -136,6 +136,15 @@ static int cycles_agree = 1;
 int timer_cycles_agree(void)
 {
     return cycles_agree;
+}
+
+/* The tick, which a row moves. */
+static uint64_t ticks = 1;
+
+/** The ticks since the start: `ticks`. */
+uint64_t tick_count(void)
+{
+    return ticks;
 }
 
 /** Clear a wait queue. */
@@ -833,6 +842,48 @@ static void panic_row(void (*fn)(void *), void *arg, const char *text, const cha
     check((status & 0x7f) == 0 && ((status >> 8) & 0xff) == 42, what);
 }
 
+/** A step in which the tick 50 comes while B waits, by whose thread's timer
+ * the machine wakes B. */
+static void tick_comes(void)
+{
+    check(proc_b.wakeup_tick == 50, "B sleeps with its timer set for the tick");
+    ticks = 50;
+}
+
+/** A take until a tick has the lock when it is let go before that, leaves the
+ * line at the tick with nothing held, and is a try once the tick has passed. */
+static void row_until(void)
+{
+    script_clear();
+    ticks = 1;
+    sleep_lock_init(&lock, &rec_one, SLEEP_LOCK_NS);
+    cpu_table[0].current = &proc_a;
+    sleep_lock_take(&lock);
+    script(a_gives_once);
+    cpu_table[0].current = &proc_b;
+    check(sleep_lock_take_until(&lock, 50) == 0 && sleep_lock_held(&lock) && proc_b.ns_locks == 1,
+          "B has the lock that A lets go before the tick");
+    check(proc_b.wakeup_tick == 0, "and its timer is off");
+    sleep_lock_give(&lock);
+
+    script_clear();
+    cpu_table[0].current = &proc_a;
+    sleep_lock_take(&lock);
+    script(tick_comes);
+    cpu_table[0].current = &proc_b;
+    check(sleep_lock_take_until(&lock, 50) == -ETIMEDOUT && waits == 1, "B leaves at the tick");
+    check(!sleep_lock_held(&lock) && lock.holder == (int)proc_a.pid && lock.first == 0 &&
+              lock.state == SLEEP_LOCK_HELD && proc_b.ns_locks == 0 && proc_b.wakeup_tick == 0,
+          "with A the holder, nobody listed and no timer set");
+    check(sleep_lock_take_until(&lock, 50) == -ETIMEDOUT && waits == 1,
+          "a take until a tick that has passed does not wait");
+    cpu_table[0].current = &proc_a;
+    sleep_lock_give(&lock);
+    check(sleep_lock_take_until(&lock, 50) == 0 && lock.depth == 1, "and has a free lock");
+    sleep_lock_give(&lock);
+    ticks = 1;
+}
+
 int main(void)
 {
     proc_a.pid = 11;
@@ -854,6 +905,7 @@ int main(void)
     row_killed();
     row_turn_at_leave();
     row_killed_behind();
+    row_until();
     row_many_left();
     check(spin_at_wait == 0 && spin_depth == 0,
           "no row waits, or ends, with a spinlock held, the records' among them");

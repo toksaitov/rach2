@@ -312,9 +312,7 @@ counts playback revolutions missed since driver initialization, modulo
 2^32, including those before khda starts.
 The remaining fields describe the latest miss, or are zero before one:
 .Ql clock-us
-is the TSC timestamp in microseconds, on the same clock as debugfs's
-.Pa bkl/long ,
-not uptime;
+is the TSC timestamp in microseconds, not uptime;
 .Ql gap-us
 is the WALCLK interval since the preceding playback service, or since the
 stream's start for its first service;

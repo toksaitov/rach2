@@ -3,6 +3,7 @@
  * rach2/sys/fs/sleeplock.c serves its takers, and what a killed waiter
  * leaves, over many interleavings of threads on one and on four processors.
  *
+ * host-deps: tests/host/compat/tick_none.c
  * host-deps: tests/host/compat/fiber_host.c rach2/sys/lib/kstring.c
  * host-deps: rach2/sys/lib/kctypes.c tests/host/compat/bkl_held.c
  * host-cflags: -DRACH2_HOST_CPU

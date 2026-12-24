@@ -51,9 +51,6 @@ static const char *const counted[] = {"pgpgin",
                                       "oom_kill",
                                       NULL};
 
-/* The lines of /proc/stat that time the big lock, compared the same way. */
-static const char *const locked[] = {"bkl_wait_us", "bkl_wait_max_us", "bkl_hold_max_us", NULL};
-
 /* Linux's virtgpu_drm.h, the four calls the graphics worker makes. */
 struct virtgpu_map {
     uint64_t offset;
@@ -774,7 +771,7 @@ static void settings(void)
 }
 
 /* The counts taken at the start of the load, for the deltas at its end. */
-static unsigned long long counts_at[32], locks_at[8], faults_at[PROGRAMS], kills_at;
+static unsigned long long counts_at[32], faults_at[PROGRAMS], kills_at;
 
 /** The major faults of process `pid` so far, from its stat line; 0 when it
  * has gone. */
@@ -803,7 +800,7 @@ static unsigned long long majflt(pid_t pid)
     return v;
 }
 
-/** Take the counts of `counted`, `locked` and the programs' major faults,
+/** Take the counts of `counted` and the programs' major faults,
  * and with `delta` record each against those taken before. */
 static void snapshot(int delta)
 {
@@ -816,14 +813,6 @@ static void snapshot(int delta)
             record("count %s %llu %llu delta %llu", counted[i], counts_at[i], v, v - counts_at[i]);
         }
         counts_at[i] = v;
-    }
-    for (i = 0; locked[i] != NULL; i++) {
-        unsigned long long v = field("/proc/stat", locked[i]);
-
-        if (delta) {
-            record("count %s %llu %llu delta %llu", locked[i], locks_at[i], v, v - locks_at[i]);
-        }
-        locks_at[i] = v;
     }
     for (i = 0; i < PROGRAMS; i++) {
         pid_t pid = workers[first_program + i].pid;
@@ -1256,12 +1245,10 @@ static int run(void)
         (void)put(PUMP, "0\n");
     }
     sample("baseline", baseline_s);
-    show("/proc/stat", "bkl_", "baseline");
     if (usb_period != 0) {
         show(PUMP, NULL, "baseline");
     }
     shared->phase = USB_START;
-    (void)put("/sys/kernel/debug/bkl/long", "0\n"); /* the boot's holds out */
     begin();
     snapshot(0);
     show("/proc/pressure/memory", NULL, "start");
@@ -1281,9 +1268,6 @@ static int run(void)
     show("/proc/pressure/io", NULL, "end");
     show("/proc/pressure/cpu", NULL, "end");
     show("/sys/kernel/debug/reclaim", NULL, "end");
-    show("/sys/kernel/debug/mem_lock", NULL, "end");
-    show("/sys/kernel/debug/bkl/long", NULL, "end");
-    show("/proc/stat", "bkl_", "end");
     show("/proc/meminfo", NULL, "end");
     show("/proc/swaps", NULL, "end");
     show("/proc/vmstat", "pswp", "end");

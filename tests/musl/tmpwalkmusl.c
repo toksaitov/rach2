@@ -482,7 +482,7 @@ static void walk_kept(int held[HELD], int user)
 }
 
 /** Try, as USER, a file of the volume by way of ROOT/shut, where the volume is
- * bound: a walk that ends on ext2 goes through a tmpfs without the big lock. */
+ * bound: a cached walk that ends on ext2 goes through a tmpfs. */
 static void walk_shut(void)
 {
     struct stat st;

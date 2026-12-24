@@ -104,6 +104,7 @@ struct sleep_waiter {
     int handoff;                   /* it asks for the next give to hand it the lock */
     uint32_t asked_us;             /* when it was filed, by `timer_now_us` */
     int killable;                  /* SIGKILL ends the wait (`sleep_lock_take_killable`) */
+    uint64_t until;                /* the tick that ends it (`sleep_lock_take_until`), or 0 */
     unsigned int filed_takes;      /* the lock's `takes` when it was filed */
     unsigned int asked_takes;      /* and when it asked for the handoff */
     unsigned int late;             /* its wakes past its patience, before it asked */
@@ -208,6 +209,14 @@ void sleep_lock_take(struct sleep_lock *l);
  * itself after a take that needed no wait.
  */
 int sleep_lock_take_killable(struct sleep_lock *l);
+
+/**
+ * `sleep_lock_take` whose wait ends at the tick `until`, not 0: 0 with `l`
+ * held, or -ETIMEDOUT without it, at once for a tick that has passed, so that
+ * the take is then a try. A waiter that leaves does as a killed one of
+ * `sleep_lock_take_killable`, and is counted with those.
+ */
+int sleep_lock_take_until(struct sleep_lock *l, uint64_t until);
 
 /**
  * Take `l` only when nobody holds it, without a wait: 1 with `l` held, a

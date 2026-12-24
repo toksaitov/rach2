@@ -47,14 +47,13 @@
  *   than MemTotal written there, each page holding its number. A child at
  *   oom_score_adj 1000 reads random pages of it, mapped shared, from
  *   THRASH_THREADS threads for PRESSURE_SECONDS and times each read, in
- *   which reclaim and the reads back stall it, and in which it waits for
- *   the big lock, a page or the disk; a second child, its memory locked,
- *   spins on every processor. Each processor always has a thread that does
- *   not stall, so "full" must stay at 0 on the machine and in the group,
- *   however the stalled threads wait, while the machine's "some" grows;
- *   the group's "some" may grow by no more than the readers' time in their
- *   reads over the processors; every page must read its number, and
- *   neither child may be ended.
+ *   which reclaim and the reads back stall it, and in which it waits for a
+ *   lock, a page or the disk; a second child, its memory locked, spins on every
+ *   processor. Each processor always has a thread that does not stall, so
+ *   "full" must stay at 0 on the machine and in the group, however the stalled
+ *   threads wait, while the machine's "some" grows; the group's "some" may grow
+ *   by no more than the readers' time in their reads over the processors; every
+ *   page must read its number, and neither child may be ended.
  *
  * Linux has no test of PSI's figures. Its cgroup selftests judge a time the
  * kernel decides against the time expected with values_close, |a - b| <=

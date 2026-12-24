@@ -14,7 +14,7 @@ The driver has ath9k's split, and each part owns a member of `struct ath9k`, nam
 
 ### The card's lock
 
-A message's handler and a look run without the big lock, perhaps beside the worker, and what they share with it is under `ah->lock`, a spinlock taken with interrupts off. ath9k has a lock for each of the first two rows below; the two are one here, since a service of the rings takes both for all its work.
+A message's handler and a look may run beside the worker, and what they share with it is under `ah->lock`, a spinlock taken with interrupts off. ath9k has a lock for each of the first two rows below; the two are one here, since a service of the rings takes both for all its work.
 
 | What it covers | Who changes it | ath9k's |
 |---|---|---|

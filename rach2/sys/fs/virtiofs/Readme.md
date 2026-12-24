@@ -39,7 +39,7 @@ A mount brings the queues up if they are down, makes a connection whose kick is 
 
 ### Locks
 
-The list of the devices has a spinlock, `virtiofs_devices`, over each one's count of holders, its mount and whether it has gone. The bound device, its mount and the thread at its turn each hold the record, and the last to let go takes it off the list and frees it, as Linux counts a `virtio_fs`. A device's own spinlock, `virtiofs`, is over the requests it has returned and whose turn it is. A mutex, `virtiofs_device`, is held to bring the queues up and to tear them down, so that a removal, a mount and an unmount of one device do so one after another. It is not held while a mount waits for INIT, nor while an unmount waits for DESTROY, since the removal is what ends such a wait. A mount and an unmount take no big lock (VFS_ENDS_MOUNTS).
+The list of the devices has a spinlock, `virtiofs_devices`, over each one's count of holders, its mount and whether it has gone. The bound device, its mount and the thread at its turn each hold the record, and the last to let go takes it off the list and frees it, as Linux counts a `virtio_fs`. A device's own spinlock, `virtiofs`, is over the requests it has returned and whose turn it is. A mutex, `virtiofs_device`, is held to bring the queues up and to tear them down, so that a removal, a mount and an unmount of one device do so one after another. It is not held while a mount waits for INIT, nor while an unmount waits for DESTROY, since the removal is what ends such a wait.
 
 ### Writing
 
