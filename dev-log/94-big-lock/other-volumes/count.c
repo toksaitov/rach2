@@ -274,8 +274,18 @@ static void waits(const char *where, const char *at, int loads)
     close(krffs);
 }
 
+/** The path of disk N, in a buffer that the next call writes again. */
+static const char *disk_name(int n)
+{
+    static char name[32];
+
+    snprintf(name, sizeof(name), "/dev/disk%d", n);
+    return name;
+}
+
 int main(void)
 {
+    int slow[2] = {3, 4};
     static const char ovl[] = "lowerdir=/e/low,upperdir=/e/up,workdir=/e/work";
     pid_t server;
     char *m;
@@ -322,11 +332,16 @@ int main(void)
     fd = umount("/u");
     row("fuse", "umount", 1, fd ? errno : 0);
     waits("nothing", "", 0);
-    for (fd = 0; fd < 100 && access("/dev/disk4", F_OK) != 0; fd++) {
+    /* A guest that starts from an ext2 disk has it before the sticks. */
+    if (access("/dev/disk3p1", F_OK) == 0) {
+        slow[0]++;
+        slow[1]++;
+    }
+    for (fd = 0; fd < 100 && access(disk_name(slow[1]), F_OK) != 0; fd++) {
         usleep(100000);
     }
-    must("slow FAT", mount("/dev/disk3", "/sfat", "vfat", 0, ""));
-    must("slow exFAT", mount("/dev/disk4", "/sex", "exfat", 0, ""));
+    must("slow FAT", mount(disk_name(slow[0]), "/sfat", "vfat", 0, ""));
+    must("slow exFAT", mount(disk_name(slow[1]), "/sex", "exfat", 0, ""));
     waits("slow FAT", "/sfat", 2);
     waits("slow exFAT", "/sex", 2);
     memset(ctl, 0, sizeof(*ctl));
