@@ -13410,6 +13410,8 @@ static struct vfs_mount *volume_to_write(uint32_t nr)
     return NULL;
 }
 
+static void reap_after_walks(void);
+
 /**
  * Return once each volume that the unmount `nr` answers for is on its medium
  * and ended, or something keeps it (`volume_going`).
@@ -13425,12 +13427,15 @@ static struct vfs_mount *volume_to_write(uint32_t nr)
  * waits for the answer of a server that is gone, is a user, as each path in use
  * is on Linux. A volume that outlasts the call for a server is written before
  * the answer (`volume_to_write`): on Linux it does not wait for the mount on it
- * and has ended by then. The caller is on no mount, which such a wait would
- * have wait for itself, and holds no lock. Sleeps.
+ * and has ended by then. The thread that ends the server's mount meanwhile
+ * passes over a volume that is being written for longer than a second, so the
+ * reaper runs once more after the write. The caller is on no mount, which such
+ * a wait would have wait for itself, and holds no lock. Sleeps.
  */
 static void volume_settle(uint32_t nr)
 {
     struct vfs_mount *m;
+    int wrote = 0;
 
     vfs_tree_lock();
     while ((m = volume_going(nr)) != NULL) {
@@ -13445,9 +13450,13 @@ static void volume_settle(uint32_t nr)
         vfs_tree_unlock();
         (void)mount_write(m);
         vfs_leave_own(m);
+        wrote = 1;
         vfs_tree_lock();
     }
     vfs_tree_unlock();
+    if (wrote) {
+        reap_after_walks();
+    }
 }
 
 int vfs_do_umount(const char *target, int how)
@@ -13541,8 +13550,6 @@ static void detach_mark(struct vfs_mount *m, const struct vfs_mount *root, int o
         }
     }
 }
-
-static void reap_after_walks(void);
 
 /** Whether `path` is that of a working directory outside the caller's root,
  * with the two slashes it begins with (`cwd_outside`), and the caller's own. */
