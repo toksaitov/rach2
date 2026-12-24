@@ -8,7 +8,7 @@
  * frames back under pressure, as Linux's zones do at their watermarks: below
  * the low watermark kswapd, a kernel thread, evicts clean cached pages and
  * buffers, writes dirty ones back and asks the shrinkers drivers registered,
- * a batch at a time with the big lock let go between, until the free count
+ * a batch at a time with way given between, until the free count
  * is at the high watermark or a whole round gives nothing. Each source looks
  * at a bounded number of entries in a batch, those it keeps included, and
  * one that looked at all it had and gave nothing is passed over until it
@@ -26,6 +26,12 @@
  * refused user fault has dropped its address-space locks, `mem_oom_fault`
  * reclaims clean frames and chooses a victim if the caller's usable pools
  * are still empty. The allocators themselves never sleep.
+ *
+ * Reclaim takes no lock over its whole: kswapd and any number of processes
+ * that reclaim for themselves run at once, as in Linux's mm/vmscan.c, each
+ * source under its own locks, and a page is one scan's from the time it leaves
+ * its list. One thread at a time chooses a victim (`mem_oom_begin`), and
+ * another that comes meanwhile waits a tick and tries its allocation again.
  *
  * The watermarks lie above the reserve: min is the reserve plus
  * vm.min_free_kbytes, int_sqrt(16 x managed KiB) at boot, and low and high
@@ -86,21 +92,22 @@ struct mem_pressure_counts {
     uint64_t oom_refused;               /* allocations refused with no victim to end */
 };
 
-/** Read the system-wide pressure counters. The caller holds the big lock. */
+/** Read the system-wide pressure counters. Any context but an interrupt. */
 void mem_pressure_counts(struct mem_pressure_counts *counts);
 
-/** The Linux 6.12 /proc/PID/oom_score of `p`. The big lock is held. */
+/** The Linux 6.12 /proc/PID/oom_score of `p`, whose record the caller holds. */
 unsigned long mem_oom_score(const struct process *p);
 
 /** Set `p`'s OOM adjustment and that of other processes sharing its space.
- * The big lock is held. Returns 0, -EINVAL for a value outside the range,
- * or -EACCES below the privileged floor without CAP_SYS_RESOURCE. */
+ * The caller holds `p`'s record and no spinlock. Returns 0, -EINVAL for a value
+ * outside the range, or -EACCES below the privileged floor without
+ * CAP_SYS_RESOURCE. */
 int mem_oom_adjust(struct process *p, int value);
 
 /** Register /proc/PID/oom_score at boot (component.h). */
 void mem_start(void);
 
-/** Handle a refused user fault, with the big lock held and no other lock:
+/** Handle a refused user fault, with no lock held:
  * a fault a group's memory.max refused ends a victim inside the group
  * (`mem_charge_ops`); another reclaims a batch, waiting a tick for kswapd
  * when that gave nothing, and ends a victim anywhere when the stall has
@@ -121,8 +128,9 @@ void mem_oom_fault(void);
  * again, as Linux's allocator waits in reclaim and fails no small
  * allocation; 0 once the process is a victim or on its way out or SIGKILL
  * is pending, and at once for one reading pages back for swapoff, whose
- * shortage fails the swapoff. With the big lock held, interrupts on and no
- * regions' lock or spinlock.
+ * shortage fails the swapoff. With interrupts on and no regions' lock or
+ * spinlock; a caller that holds the big lock may find it let go meanwhile, as
+ * across a sleep.
  */
 int mem_call_wait(void);
 
@@ -204,7 +212,8 @@ void mem_frames_ran_out(void);
  * A driver's memory that reclaim may take back, as Linux's struct shrinker:
  * a GPU driver's purgeable buffers, whose contents the program said it can
  * lose, or a cache's clean entries. The record is the driver's, embedded in
- * its own, and is called under the big kernel lock.
+ * its own. Its calls come from any number of threads at once, with no lock of
+ * reclaim's held and without the big lock, which one that needs it takes.
  *
  * shrink: free up to `want` frames and return how many were freed;
  *   `may_sleep` is 1 only for kswapd, and with 0 it must not sleep, since
@@ -260,18 +269,22 @@ struct mem_shrinker {
     uint64_t idle_at[2];               /* `changes` before each pass */
     struct mem_shrinker_counts counts; /* since boot */
     uint32_t (*last)(struct mem_shrinker *s);
+    volatile unsigned int users; /* the list's hold, while registered, and the
+                                  * walks that call it now */
 };
 
 /* The initializer of a shrinker's record, reclaim's own members zero;
  * `scan` and `changes` may be NULL, and `last` is set after it. */
 #define MEM_SHRINKER_INIT(name, shrink, scan, changes) \
-    {(shrink), NULL, (name), (scan), (changes), {0, 0}, {0, 0}, {0, 0, 0, 0, 0, 0, 0}, NULL}
+    {(shrink), NULL, (name), (scan), (changes), {0, 0}, {0, 0}, {0, 0, 0, 0, 0, 0, 0}, NULL, 0}
 
 /** Register `s`, which reclaim then asks after the caches, the later
  * registered first; `s` must not be registered already. */
 void mem_shrinker_register(struct mem_shrinker *s);
 
-/** Take `s` off the list; nothing for one that is not on it. */
+/** Take `s` off the list and wait until no call of it is under way, after which
+ * the record is its owner's to free; nothing for one that is not on the list.
+ * It sleeps, and is not called from a shrinker's own call. */
 void mem_shrinker_unregister(struct mem_shrinker *s);
 
 /**
@@ -287,7 +300,8 @@ uint32_t mem_reclaim(void);
  * that is more than the high watermark: for a caller that waits for a large
  * allocation which the free count must hold beside the reserve, as an ext2
  * check's workspace (`fat_walk_acquire`), and calls it again until it has
- * the room. With the big lock held or not, in a process or not.
+ * the room. In a process or not. A caller that holds the big lock finds it let
+ * go meanwhile, as across a sleep.
  */
 uint32_t mem_reclaim_room(size_t frames);
 
@@ -297,15 +311,16 @@ uint32_t mem_reclaim_room(size_t frames);
  * (`mem_watch_low`); below the low watermark, wake kswapd; below the min one,
  * reclaim a batch of frames first, waiting a tick for kswapd when that gave
  * nothing, and choose a victim when such reclaims have made no progress
- * sixteen times in a row over a second. With the big lock held and no
- * spinlock; nothing in an interrupt handler.
+ * sixteen times in a row over a second. With no spinlock held; nothing in an
+ * interrupt handler. A caller that holds the big lock finds it let go
+ * meanwhile, as across a sleep.
  */
 void mem_balance(void);
 
 /** Whether `mem_balance` would do more than wake kswapd, which this does as
  * well below the low watermark: a victim is due, or memory is below the min
- * watermark. It needs no lock, so that a caller without the big lock takes
- * it for `mem_balance` only then. */
+ * watermark. It needs no lock, so that a caller asks before it lets go of one
+ * of its own for `mem_balance`. */
 int mem_balance_due(void);
 
 /** Whether `mem_balance` would reclaim now: the free count is below the
@@ -323,31 +338,30 @@ int mem_short(void);
  * charge: charge `pages` frames to the calling process's group: the id, 0
  *   when nothing is charged (no process, or a kernel thread), or -1 when a
  *   group's memory.max refuses them, after which the fault that wanted them
- *   reaches `oom`. It takes only the controller's spinlock, and runs with or
- *   without the big lock.
+ *   reaches `oom`. It takes only the controller's spinlock.
  * charge_to: charge `pages` frames to `id`, for a huge page that takes the
  *   place of frames charged to it, as `charge` charges the caller's group:
  *   0, or -1 when a group's memory.max at or above `id` refuses them. It
  *   takes the scheduler's lock and the controller's spinlock.
  * uncharge: give back `pages` frames charged to `id`, from any context,
  *   with the frame allocator's lock held.
- * oom: for a refused fault, with the big lock: 1 when the calling process's
+ * oom: for a refused fault: 1 when the calling process's
  *   group is at its limit and the file cache's reclaim has made room, or a
  *   victim inside it has been chosen or is still exiting; 0 to leave the
  *   fault to the machine's own path.
  * group_of: the id of the group of the process `p`, whose frames `charge`
- *   charges there, with the big lock held.
+ *   charges there. It takes no lock and is called under spinlocks.
  * protected: whether the frames charged to `id` lie within memory.low, of
  *   their group and of each group above it but the root, so that reclaim
- *   passes them over while it finds other frames. With the big lock held,
- *   from inside a source's walk; it takes no lock.
+ *   passes them over while it finds other frames. From inside a source's
+ *   walk, under its locks; it takes the controller's spinlock.
  * low_breached: reclaim found nothing but protected frames and took them,
- *   as Linux's memcg_low_reclaim; count the event. With the big lock held.
+ *   as Linux's memcg_low_reclaim; count the event.
  * high_delay: the calling process took `pages` in charge batches while its
  *   group or one above it was past memory.high (`memcg_high` in its
  *   record): reclaim those groups' own frames (`mem_reclaim_in`) and return
- *   the ticks it should sleep, Linux's penalty, or 0. With the big lock
- *   held and interrupts on, at the process's return to user mode.
+ *   the ticks it should sleep, Linux's penalty, or 0. With interrupts on, at
+ *   the process's return to user mode.
  */
 struct mem_charge_ops {
     int (*charge)(uint32_t pages);
@@ -375,8 +389,7 @@ struct mem_target {
  * (`mem_reclaim_in`), or the frame is charged to a group within its
  * memory.low (`protected`) and the round under way has not yet found every
  * other source empty. A source asks before it judges a frame, and so before
- * it reads the frame's accessed bits. Under the big lock, or in
- * `mem_reclaim_in`'s scan of the file cache; takes the controller's lock.
+ * it reads the frame's accessed bits. Takes the controller's lock.
  */
 int mem_frame_protected(uintptr_t phys);
 
@@ -388,9 +401,8 @@ int mem_reclaim_group(void);
  * Whether the free frames and every page reclaim could give back come to
  * less than the high watermark, which no reclaim then reaches, as Linux's
  * file_is_tiny finds the file pages too few to reclaim from
- * (prepare_scan_control, mm/vmscan.c). A reading of the moment, taken with
- * or without the big lock. Any context but under the lists' or the heap's
- * lock.
+ * (prepare_scan_control, mm/vmscan.c). A reading of the moment. Any context
+ * but under the lists' or the heap's lock.
  */
 int mem_reclaim_tiny(void);
 
@@ -402,15 +414,6 @@ int mem_reclaim_tiny(void);
  * context.
  */
 int mem_kswapd_failed(void);
-
-/**
- * Whether a scan should stop at the entry it has reached, so that its
- * caller can let the big lock go: the calling thread reclaims for a memory
- * group (`mem_reclaim_in`) and has held the lock for a slice, 2 ms, or
- * more. The scans of the file cache and the page lists ask before each
- * entry. Any context.
- */
-int mem_reclaim_due(void);
 
 /**
  * Whether the frame at `phys` is charged to a group within its memory.low,
@@ -430,9 +433,9 @@ int mem_frame_low(uintptr_t phys);
  * look at no more than GROUP_PASSES batches of entries. The caller
  * stalls on memory meanwhile. Returns the frames freed, which leaves out an
  * anonymous page whose write to swap has only begun: its frame goes, and
- * its charge with it, once the write ends. With the big lock held and
- * interrupts on, in a process; the lock is let go between the scans and
- * for the scan of the file cache, so `t->in` may be called without it.
+ * its charge with it, once the write ends. With interrupts on, in a process
+ * that holds no spinlock; other threads may run between and in the scans.
+ * `t->in` is called under the sources' locks.
  */
 uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want);
 
@@ -440,7 +443,7 @@ uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want);
  * At the return to user mode of a process whose charges went past
  * memory.high (WORK_MEMHIGH): reclaim for its group and sleep the penalty
  * the controller gives, at most two seconds, as Linux's
- * mem_cgroup_handle_over_high. With the big lock held and interrupts on.
+ * mem_cgroup_handle_over_high. With interrupts on.
  */
 void mem_high_return(void);
 
@@ -449,7 +452,7 @@ void mem_high_return(void);
  * first, whatever the free count: the reclaim a memory group's limit asks
  * for before it ends a victim, since the cache's pages stay charged to the
  * group that read them, as Linux's try_to_free_mem_cgroup_pages. The pages
- * may be any group's. Returns the frames freed. With the big lock held.
+ * may be any group's. Returns the frames freed. With no spinlock held.
  */
 uint32_t mem_reclaim_cache(uint32_t want);
 
@@ -474,32 +477,38 @@ void mem_uncharge(int id, uint32_t pages);
  * they were ended; a NULL `member` takes every process and every victim.
  */
 
-/** Whether the pages of a victim that `mem_oom_kill_in` or
- * `mem_oom_kill_all_in` ended among `member`'s are still to come back, with
- * the big lock held: a process that uses its space can run to its end, its
- * last user is freeing it, or a reap of a space that only holders keep has
- * just given them back or waits a second at most for the space's regions'
- * lock (`mem_oom_reap`). */
-int mem_oom_dying_in(int (*member)(int group, const void *arg), const void *arg);
+/**
+ * Begin a choice of a victim among `member`'s processes, which one thread at a
+ * time makes, Linux's oom_lock: 1 with the choice the caller's, to end with
+ * `mem_oom_end`, or 0 when the caller is to wait and try its allocation again,
+ * since the pages of an earlier victim among them are still to come back or
+ * another thread chooses. An earlier victim's do while a process that uses its
+ * space can run to its end, its last user is freeing it, or a reap of a space
+ * that only holders keep has just given them back or waits a second at most for
+ * the space's regions' lock (`mem_oom_reap`). The reap may sleep; the choice is
+ * only tried for, so the caller may hold a lock that another chooser waits for.
+ * With no spinlock held, in a process.
+ */
+int mem_oom_begin(int (*member)(int group, const void *arg), const void *arg);
+
+/** End the choice `mem_oom_begin` began. */
+void mem_oom_end(void);
 
 /**
  * Choose a victim as `mem_oom_fault` does among `member`'s processes and end
- * it for `reason`, an OOM_ value, with the big lock held. Returns 2 when one
- * was ended, with its record in `*victim` when `victim` is not NULL, which
- * the big lock keeps, 1 when
- * the pages of an earlier victim among them are still to come back
- * (`mem_oom_dying_in`) or, with a NULL `member`, the shrinkers' `last` gave
- * frames that spare one, and 0 when none may be ended. The kernel log records
+ * it for `reason`, an OOM_ value, in a choice the caller began. Returns 1 when
+ * one was ended, with the id of its group in `*group` when `group` is not NULL,
+ * and 0 when none may be ended. The kernel log records
  * the victim with its sizes and the reason, and for 0 the calling process,
  * whose allocation is refused, but for OOM_STALL and OOM_SWAP, which refuse
  * none; at most 10 such refusals in 5 seconds are logged, every one counted.
  */
 int mem_oom_kill_in(int reason, int (*member)(int group, const void *arg), const void *arg,
-                    const struct process **victim);
+                    int *group);
 
 /** End every process that `mem_oom_kill_in` could choose among `member`'s,
- * as memory.oom.group asks, for `reason`, with the big lock held. Returns
- * how many were ended. */
+ * as memory.oom.group asks, for `reason`, in a choice the caller began.
+ * Returns how many were ended. */
 unsigned int mem_oom_kill_all_in(int reason, int (*member)(int group, const void *arg),
                                  const void *arg);
 
@@ -519,7 +528,7 @@ unsigned int mem_oom_kill_all_in(int reason, int (*member)(int group, const void
  * touches it, or a dying thread, finds no page, as Linux's MMF_UNSTABLE
  * makes the space. The regions' lock is held to write, so that no fault
  * backs a page during the walk; with `try` it is not waited for. The
- * caller holds a user's count of `mm` and the big lock, with interrupts on
+ * caller holds a user's count of `mm`, with interrupts on
  * and its thread marked in a call (`in_syscall`), and releases the files of
  * the removed regions after, holding no regions' lock (`mm_reap`). 1 when
  * the space is reaped, 0 when `try` found the lock taken.
@@ -527,8 +536,8 @@ unsigned int mem_oom_kill_all_in(int reason, int (*member)(int group, const void
 int mem_oom_reap(struct mm *mm, int try);
 
 /** Take the space `mm`, whose last user has freed its pages, off the list
- * of the victims' spaces that a choice waits for, with the big lock held;
- * nothing for one that is not on it. */
+ * of the victims' spaces that a choice waits for; nothing for one that is not
+ * on it. With no spinlock held. */
 void mem_oom_freed(struct mm *mm);
 
 /** Count one level of interrupt entered, for `in_interrupt`. */

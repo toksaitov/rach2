@@ -481,7 +481,7 @@ uint64_t swap_area_lba(const struct swap_area *a, uint32_t page)
 /** Decrypt in place with the key `xts` the page that frame `phys` read from
  * sector `lba`. Sleeps for nothing. The frame is mapped with `kmap_cpu`, as
  * `write_run` maps it, since a sweep of `kmap_temp`'s slots waits for every
- * processor's answer with the big lock held. */
+ * processor's answer. */
 static void page_decrypt(const struct aes_xts *xts, uint64_t lba, uintptr_t phys)
 {
     uint32_t flags;

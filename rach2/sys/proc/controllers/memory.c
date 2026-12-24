@@ -468,8 +468,7 @@ static void mc_uncharge(int id, uint32_t pages)
 
 /** Whether the record of the id `group` is the group `arg`'s or one below
  * it. The caller holds `arg`, which keeps its record; `memcg_lock` keeps the
- * others while they are read, since memory.high's scan of the file cache
- * asks without the big lock (`reap`). Any context but an interrupt. */
+ * others while they are read (`reap`). Any context but an interrupt. */
 static int in_group(int group, const void *arg)
 {
     const struct memcg *top = rec_of((const struct cgroup *)arg), *m;
@@ -553,42 +552,65 @@ static void notify_main(void)
     }
 }
 
-/**
- * End a victim inside the group of `over`, whose limit is reached, as
- * Linux's mem_cgroup_out_of_memory, or all of its processes with
- * memory.oom.group, with the big lock held. Returns 0 when none may be
- * ended, else 1, also while an earlier victim is still exiting.
- */
-static int group_oom(struct memcg *over)
+/** Whether `pages` more fit `over` and each record above it now. */
+static int room_for(struct memcg *over, uint64_t pages)
 {
-    const struct process *victim = NULL;
     uint32_t flags;
-    unsigned int killed;
-    int rc;
+    int fits;
 
+    stocks_drain();
+    flags = spin_lock_irqsave(&memcg_lock);
+    fits = over_limit(over, pages) == NULL;
+    spin_unlock_irqrestore(&memcg_lock, flags);
+    return fits;
+}
+
+/**
+ * End a victim inside the group of `over`, whose limit `pages` more would pass,
+ * as Linux's mem_cgroup_out_of_memory, or all of its processes with
+ * memory.oom.group. The caller holds the group or one below it, which keeps
+ * the record. Returns 0 when none may be
+ * ended, else 1, also while an earlier victim is still exiting or another
+ * thread chooses one (`mem_oom_begin`), or when the pages fit once the choice
+ * is the caller's, as Linux looks at the margin again under oom_lock.
+ */
+static int group_oom(struct memcg *over, uint64_t pages)
+{
+    uint32_t flags;
+    unsigned int killed = 0;
+    int rc, id = 0;
+
+    if (!mem_oom_begin(in_group, over->group)) {
+        return 1;
+    }
+    if (room_for(over, pages)) {
+        mem_oom_end();
+        return 1;
+    }
     if (over->oom_group) {
         killed = mem_oom_kill_all_in(OOM_MEMORY_MAX, in_group, over->group);
-        rc = killed != 0 || mem_oom_dying_in(in_group, over->group);
-        flags = spin_lock_irqsave(&memcg_lock);
-        if (killed) {
-            event(over, EV_OOM);
-            event(over, EV_OOM_GROUP_KILL);
-        }
-        while (killed--) {
-            event(over, EV_OOM_KILL);
-        }
-        spin_unlock_irqrestore(&memcg_lock, flags);
+        rc = killed != 0;
     } else {
-        rc = mem_oom_kill_in(OOM_MEMORY_MAX, in_group, over->group, &victim);
-        flags = spin_lock_irqsave(&memcg_lock);
-        if (rc == 2) {
-            event(over, EV_OOM);
-            event(rec_of(cgroup_member(victim)), EV_OOM_KILL);
-        }
-        spin_unlock_irqrestore(&memcg_lock, flags);
+        rc = mem_oom_kill_in(OOM_MEMORY_MAX, in_group, over->group, &id);
     }
+    mem_oom_end();
+    flags = spin_lock_irqsave(&memcg_lock);
+    if (rc) {
+        event(over, EV_OOM);
+    }
+    if (killed) {
+        event(over, EV_OOM_GROUP_KILL);
+    }
+    while (killed) {
+        event(over, EV_OOM_KILL);
+        killed--;
+    }
+    if (id > 0 && ids[id]) {
+        event(ids[id], EV_OOM_KILL);
+    }
+    spin_unlock_irqrestore(&memcg_lock, flags);
     events_flush();
-    return rc != 0;
+    return rc;
 }
 
 /**
@@ -598,7 +620,8 @@ static int group_oom(struct memcg *over)
  * passes, each asking for what the first record over its limit is short of
  * and RECLAIM_BATCH pages more, or one batch of 32 for a refused fault.
  * Returns the record still over its limit,
- * or NULL. With the big lock held.
+ * or NULL. The caller holds the group of `m`, which keeps the groups above it
+ * and their records.
  */
 static struct memcg *reclaim_until(struct memcg *m, uint64_t pages, int direct)
 {
@@ -623,36 +646,35 @@ static struct memcg *reclaim_until(struct memcg *m, uint64_t pages, int direct)
 /** `oom` of mem_charge_ops: a fault refused for a group's limit reclaims
  * the file cache and then ends a victim inside the group; one with no
  * victim to end, or that the reclaim made room for, waits and retries, as
- * Linux's does. */
+ * Linux's does. The caller's group is held meanwhile, since another thread may
+ * move the caller out of it. */
 static int mc_oom(void)
 {
+    struct cgroup *group;
     struct memcg *over, *m;
-    uint32_t flags;
+    int full;
 
     if (!ids) {
         return 0;
     }
-    m = rec_of(cgroup_member(current_proc));
-    stocks_drain();
-    flags = spin_lock_irqsave(&memcg_lock);
-    over = over_limit(m, 1);
-    spin_unlock_irqrestore(&memcg_lock, flags);
-    if (!over) {
-        return 0;
+    group = cgroup_member_get(current_proc);
+    m = rec_of(group);
+    full = !room_for(m, 1);
+    if (full) {
+        over = reclaim_until(m, 1, 1);
+        if (over) {
+            (void)group_oom(over, 1);
+        }
+        events_flush();
     }
-    over = reclaim_until(m, 1, 1);
-    if (over) {
-        (void)group_oom(over);
-    }
-    events_flush();
-    return 1;
+    cgroup_put(group);
+    return full;
 }
 
 /** Whether the record `m` is protected: it and each record above it but
  * the root's have memory.low set and are within it, as Linux's effective
  * protection is nothing below a group that has none (without
- * memory_recursiveprot). With the big lock held; reads without the lock,
- * since a stale answer only moves a page's turn. */
+ * memory_recursiveprot). `memcg_lock` is held. */
 static int low_protected(const struct memcg *m)
 {
     int any = 0;
@@ -668,7 +690,7 @@ static int low_protected(const struct memcg *m)
 }
 
 /** `protected` of mem_charge_ops, under `memcg_lock`, which keeps a record's
- * group while it is read, since the file cache asks without the big lock. */
+ * group while it is read. */
 static int mc_protected(int id)
 {
     uint32_t flags;
@@ -720,8 +742,8 @@ static uint64_t overage_of(uint64_t usage, uint64_t high)
  * Reclaim `want` pages for `m` and for each record above it but the root's
  * that is past its memory.high, from the frames charged inside its group
  * (`mem_reclaim_in`), counting `high` at each, as Linux's reclaim_high.
- * Returns the frames freed. With the big lock held, which keeps the
- * records and their groups.
+ * Returns the frames freed. The caller holds the group of `m`, which keeps
+ * those above it and their records.
  */
 static uint32_t reclaim_high(struct memcg *m, uint32_t want)
 {
@@ -771,7 +793,7 @@ static uint32_t high_penalty(const struct memcg *m, uint32_t pages)
  * the penalty is worth a sleep and the reclaim frees frames, or until
  * sixteen reclaims in a row have freed none; then give the penalty, or 0
  * when it is a hundredth of a second or less, or the caller is to die.
- * Other threads may have the big lock between two reclaims, and within
+ * Other threads run between two reclaims, and within
  * one, so the caller's group is held meanwhile, which keeps it and those
  * above it, and their records, though the caller moves to another.
  */
@@ -1071,9 +1093,8 @@ static int32_t limit_write(struct cgroup *group, const char *buf, uint32_t count
  * and ends victims inside the group, one at a time, each after the last has
  * exited, until the charge fits, no victim is left to end or a signal comes
  * for the writer, as Linux's memory_max_write loops, so that a group whose
- * processes no longer fault does not stay above its limit. With the big
- * lock held, which the wait for a victim gives up as a fault's does
- * (`mem_oom_fault`).
+ * processes no longer fault does not stay above its limit. The open file holds
+ * the group.
  */
 static int32_t max_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
 {
@@ -1086,7 +1107,7 @@ static int32_t max_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
     }
     for (;;) {
         over = reclaim_until(rec_of(g), 0, 0);
-        if (!over || !group_oom(over) || signal_pending()) {
+        if (!over || !group_oom(over, 0) || signal_pending()) {
             break;
         }
         current_proc->sched_yielded = 1;

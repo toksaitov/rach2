@@ -178,7 +178,7 @@ void swap_wait_read(swap_slot_t s);
  * when another fault put a frame of the slot in the cache first, -ENOENT
  * when no entry names the slot any more, or -EIO when the read failed,
  * after which the frame is out of the cache. The read sleeps; the caller
- * holds no lock but the big lock or none, and no space's regions' lock. A
+ * holds no spinlock and no space's regions' lock. A
  * read of a page that went recently enough to join an active list is a
  * stall of memory meanwhile (psi.h, `lru_refault_recent`).
  */

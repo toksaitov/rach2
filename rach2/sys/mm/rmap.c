@@ -813,7 +813,6 @@ int rmap_unmap_as(uintptr_t phys,
     if (frame >= _frame_count) {
         return RMAP_KEEP;
     }
-    bkl_assert_held();
     if (!current_proc || !mmap_hold_free()) {
         return RMAP_BUSY; /* no thread to hold a regions' lock, or two held */
     }
