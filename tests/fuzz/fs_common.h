@@ -16,7 +16,8 @@
 
 /* The one process, root without a capability, current on the one processor. */
 static const struct cred proc_a_cred = {.refs = 1, .id = 1};
-process_t proc_a = {.cred = &proc_a_cred};
+static struct fs_struct proc_a_fs; /* a creation takes its umask, 0 */
+process_t proc_a = {.cred = &proc_a_cred, .fs = &proc_a_fs};
 struct percpu cpu_table[NR_CPUS] = {{&proc_a}};
 
 /** A kernel panic: trap, so that the fuzzer reports the input. */
