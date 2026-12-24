@@ -977,18 +977,6 @@ static int32_t write_bounced(struct vfs_mount *mnt, void *handle, const uint8_t 
 #undef names_begin
 #undef names_end
 
-/** No thread keeps a walk's answer, so the mark of its keeps is NULL. */
-const void *vfs_walk_keeps_mark(void)
-{
-    return NULL;
-}
-
-/** No keep is newer than any mark. */
-void vfs_walk_keeps_back(const void *mark)
-{
-    (void)mark;
-}
-
 /* Storage for the two inodes constructed during the live lookup. */
 static struct synth_node *proc_pid_node, *proc_ns_node;
 
@@ -1307,15 +1295,6 @@ int vfs_leaf_mount(struct vfs_mount *mnt, void *node, const char *name)
 
 /** No name enters a nameless mount. */
 int vfs_leaf_named(struct vfs_mount *mnt, const void *node, const char *name)
-{
-    (void)mnt;
-    (void)node;
-    (void)name;
-    return 0;
-}
-
-/** No fixture directory is a process's root. */
-int vfs_leaf_root(struct vfs_mount *mnt, void *node, const char *name)
 {
     (void)mnt;
     (void)node;

@@ -446,7 +446,7 @@ struct vfs_mount *vfs_root_mount(void)
 
 /* KRFFS's type, which no mount of the model has. */
 const struct vfs_type vfs_krffs_type = {"krffs", 0, &model_ops, 0};
-/* The other types whose locks are found by node (`mnt_locks_by_node`),
+/* The other types whose locks are found by node (`mnt_files_by_node`),
  * which no mount of the model has either. */
 const struct vfs_type vfs_krffs_volume_type = {"krffs", 0, 0, 0};
 const struct vfs_type vfs_vfat_type = {"vfat", 0, 0, 0};
@@ -649,30 +649,12 @@ int vfs_leaf_named(struct vfs_mount *mnt, const void *node, const char *name)
     return 0;
 }
 
-/** The node a walk's keep has now: no walk keeps one here. */
-void vfs_ref_now(struct vfs_ref *ref)
-{
-    (void)ref;
-}
-
 /** The working directory by its pair: none here, so the caller walks its
  * path. */
 int vfs_resolve_cwd(struct vfs_ref *ref)
 {
     (void)ref;
     return 1;
-}
-
-/** The newest walk keep, for a call that runs an attempt again: none here. */
-const void *vfs_walk_keeps_mark(void)
-{
-    return NULL;
-}
-
-/** Give back the keeps since `mark`: no walk keeps one here. */
-void vfs_walk_keeps_back(const void *mark)
-{
-    (void)mark;
 }
 
 /** No walk races another. */
