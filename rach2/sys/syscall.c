@@ -4475,8 +4475,9 @@ static void syscall_limits_unlock(void)
  * lock, native and i386, as Linux's run under the thread's lock and its run
  * queue's: the policy, its parameters and the nice value are judged with no
  * lock and stored in one hold of the two (`sched_change`, `sched_set_nice`),
- * with a priority-inheriting futex told after (`futex_pi_base_changed`), and
- * the processors a thread may run on likewise (`sched_set_affinity`).
+ * with the owner of the priority-inheriting futex it waits for told after
+ * (`pi_mutex_adjust`), and the processors a thread may run on likewise
+ * (`sched_set_affinity`).
  * setpriority, getpriority and the two calls of the I/O priority walk the
  * processes under the list lock. The i386 nice and the i386 form of
  * sched_rr_get_interval are marked as their table is filled
@@ -4556,8 +4557,8 @@ static void syscall_ipc_unlock(void)
  * Mark the futex calls to run without the big lock, native and i386, as
  * Linux's futexes have their bucket locks alone: each names its futex and
  * reads its word under the address space's regions' lock and the bucket's
- * spinlock, and the PI operations take the big lock themselves before a
- * bucket's lock (`futex_pi_call`, proc/futex.c). get_robust_list, which reads
+ * spinlock, and the PI operations take the locks of the mutex behind the word
+ * and of its threads after them (proc/pi_mutex.h). get_robust_list, which reads
  * another thread's record under RCU, is not marked. The i386 forms with their
  * own timespec are marked as their tables are filled (`arch_syscall_init`,
  * `ia32_syscall_init`).

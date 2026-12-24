@@ -10,12 +10,6 @@
 #include "../lib/kint.h"
 #include "../irq.h"
 
-/** Pass on a thread's new base priority, already stored, to the owners of the
- * priority-inheriting futexes it waits for, and rebuild what it was given.
- * Takes the big lock, which the PI states have, only while one exists. The
- * caller holds no futex bucket's lock and no scheduler's. */
-void futex_pi_base_changed(void);
-
 /**
  * futex takes uaddr, op, val, timeout, uaddr2 and val3. WAIT and WAKE,
  * their BITSET forms, REQUEUE, CMP_REQUEUE, WAKE_OP, LOCK_PI, LOCK_PI2,
