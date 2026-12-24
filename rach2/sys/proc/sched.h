@@ -30,8 +30,7 @@ static __inline__ unsigned int sched_priority(const process_t *p)
 /** Refresh a ready entry after its priority changes, and ask the thread
  * that should give way to switch: the current thread of a queued one's
  * processor when the queued one now outranks it, or a running one when a
- * queued thread now outranks it. The caller holds the big lock, with
- * interrupts masked. */
+ * queued thread now outranks it. */
 void sched_priority_changed(process_t *p);
 
 /**
@@ -47,23 +46,41 @@ void sched_priority_changed(process_t *p);
  * thread on a fair queue that enters or leaves SCHED_IDLE leaves the queue
  * under its old policy and comes back under its new one, so that the
  * queues' counts of SCHED_IDLE threads stay right. Every change of these
- * four fields of a thread the scheduler may see goes through here. The
- * caller holds the big lock, which orders the changes.
+ * four fields of a thread the scheduler may see is made so: by this call,
+ * which is given all four, or by `sched_set_nice`, `sched_set_inherited` and
+ * `sched_change`, which take what they keep from the thread in the same hold.
  */
 void sched_set_priority(process_t *p, int policy, unsigned int rt_priority,
                         unsigned int pi_priority, int32_t nice);
 
-/** Give `p` the nice value `nice` (`sched_set_priority`). */
-static __inline__ void sched_set_nice(process_t *p, int32_t nice)
-{
-    sched_set_priority(p, p->sched_policy, p->rt_priority, p->pi_priority, nice);
-}
+/** Give `p` the nice value `nice`, as `sched_set_priority` does. */
+void sched_set_nice(process_t *p, int32_t nice);
 
-/** Give `p` the inherited priority `prio` (`sched_set_priority`). */
-static __inline__ void sched_set_inherited(process_t *p, unsigned int prio)
-{
-    sched_set_priority(p, p->sched_policy, p->rt_priority, prio, p->nice);
-}
+/** Give `p` the inherited priority `prio`, as `sched_set_priority` does. */
+void sched_set_inherited(process_t *p, unsigned int prio);
+
+/* What a scheduling call stores in a thread (`sched_change`). */
+struct sched_change {
+    int policy;           /* SCHED_, one that runs here */
+    int from;             /* the policy the call's checks read, -1 for any */
+    int reset;            /* SCHED_RESET_ON_FORK */
+    int keep;             /* the parameters stay, only `reset` is stored */
+    uint32_t rt_priority; /* of SCHED_FIFO and SCHED_RR, else 0 */
+    int32_t nice;         /* an ordinary policy's, with its slice */
+    uint32_t slice;       /* nanoseconds, 0 for the default */
+};
+
+/**
+ * Store `to` in `p` in one hold of the thread's lock and the run queues', as
+ * Linux's __sched_setscheduler does: the flag, and unless they are kept the
+ * policy, its parameters and the timer slack, none under a real-time policy
+ * and the default again on a return from one (__setscheduler_params). The
+ * thread moves to the queue of its new class as with `sched_set_priority`.
+ * Returns 0, with nothing stored, when the thread no longer has the policy
+ * `from`, for which the caller judges again as Linux's goes back to
+ * `recheck`, and 1 otherwise. Takes no other lock.
+ */
+int sched_change(process_t *p, const struct sched_change *to);
 
 /** Initialize empty ready lists before any process is made ready, with the
  * scheduler off and the next selection allowed to prefer a woken process,
@@ -406,7 +423,7 @@ uint64_t sched_rr_interval_ns(const process_t *p);
  * nanoseconds: its entity's, as Linux's get_params reads se.slice, which
  * the base slice renews at each deadline and placement unless the thread
  * asked for its own; before the thread has an entity, the slice it asked
- * for or the base slice. Takes the run queues' lock. */
+ * for or the base slice. The caller holds the run queues' lock. */
 uint64_t sched_slice_ns(const process_t *p);
 
 /*
@@ -514,10 +531,6 @@ void sched_hold_waits(int hold);
  * the fork can no longer fail and before the child is made ready. The big
  * lock is held; sched_lock is not. */
 void sched_fork(process_t *child, process_t *parent);
-
-/** Give the ordinary thread `p` the slice `ns` sched_setattr asked for, or
- * the base slice for 0 (`fair_set_slice`). */
-void sched_set_slice(process_t *p, uint64_t ns);
 
 /** Read selection attempts (index 0) or ready entries examined (1), modulo
  * 2^32. Other indices return zero. The caller holds the big lock. */

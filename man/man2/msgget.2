@@ -123,6 +123,9 @@ not read.
 .It Bq Er EAGAIN
 A full queue with
 .Dv IPC_NOWAIT .
+.It Bq Er EFAULT
+A buffer outside the caller's memory.
+A receive has taken the message off the queue by then, as on Linux.
 .It Bq Er EIDRM
 The queue was removed while the caller waited.
 .It Bq Er EINTR

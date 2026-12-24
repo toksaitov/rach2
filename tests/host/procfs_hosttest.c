@@ -1399,6 +1399,13 @@ int vfs_enter_held(struct vfs_mount *mnt)
     (void)mnt;
     return 0;
 }
+/** No descriptor of the model is open on a node of /dev, /proc or /sys. */
+const struct vpath *vfs_synth_vpath(struct vfs_mount *mnt, void *node)
+{
+    (void)mnt;
+    (void)node;
+    return NULL;
+}
 void vfs_leave(struct vfs_mount *mnt)
 {
     (void)mnt;

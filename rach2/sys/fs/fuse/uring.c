@@ -42,8 +42,8 @@ struct fuse_uring_buffer {
 struct fuse_uring_entry {
     struct fuse_uring_entry *next, *queue_next;
     struct fuse_conn *fc;
-    struct uring *ring;
-    struct mm *mm; /* the address space that registered the buffers */
+    struct uring *ring; /* with a reference, until the entry is dropped */
+    struct mm *mm;      /* the address space that registered the buffers */
     struct pin_holder holder;
     struct fuse_uring_buffer header, payload;
     uint64_t tag; /* of the command waiting to fetch into this entry */
@@ -54,9 +54,19 @@ struct fuse_uring_entry {
 
 /* Used by ring close, cancellation and pin revocation. An entry goes on this
  * list and its queue, and leaves them, under the big lock and its
- * connection's, so that either keeps an entry in its place. */
+ * connection's, so that either keeps an entry in its place. The three calls a
+ * ring makes without the big lock take it only when there is something here
+ * (`entries_none`, `reap_due`): an entry of the caller's ring was made by an
+ * earlier call on it. An entry that another processor has just taken off may
+ * still complete its command, on a ring whose close found nothing here. */
 static struct fuse_uring_entry *entries;
-static int reap_due;
+static volatile int reap_due;
+
+/** Whether no ring has an entry, asked without the big lock. */
+static int entries_none(void)
+{
+    return *(struct fuse_uring_entry *const volatile *)&entries == NULL;
+}
 
 /** Bound each entry's payload by the negotiated transfer size, with the
  * Linux FUSE device's minimum buffer size. */
@@ -243,6 +253,7 @@ static void drop_entry(struct fuse_uring_entry *entry, int error)
         out.error = -ECONNABORTED;
         fuse_conn_uring_reply(fc, entry->id, &out, 0, NULL, NULL);
     }
+    uring_put(entry->ring);
     free_entry(entry);
     fuse_conn_put(fc);
 }
@@ -311,18 +322,30 @@ void fuse_uring_close(struct uring *ring)
 {
     struct entry_key key = {0};
 
+    if (entries_none()) {
+        return;
+    }
+    bkl_enter();
     key.ring = ring;
     while (drop_one(&key, 0)) {
     }
+    bkl_exit();
 }
 
 int fuse_uring_cancel(struct uring *ring, uint64_t tag)
 {
     struct entry_key key = {0};
+    int rc;
 
+    if (entries_none()) {
+        return -ENOENT;
+    }
+    bkl_enter();
     key.ring = ring;
     key.tag = &tag;
-    return drop_one(&key, -ECANCELED) ? 0 : -ENOENT;
+    rc = drop_one(&key, -ECANCELED) ? 0 : -ENOENT;
+    bkl_exit();
+    return rc;
 }
 
 void fuse_uring_reap(void)
@@ -332,10 +355,12 @@ void fuse_uring_reap(void)
     if (!reap_due) {
         return;
     }
+    bkl_enter();
     reap_due = 0;
     key.revoked = 1;
     while (drop_one(&key, -EFAULT)) {
     }
+    bkl_exit();
 }
 
 /** Pin one registered buffer and charge it to the ring's memory budget. */
@@ -369,6 +394,7 @@ static int publish_entry(struct fuse_conn *fc, struct fuse_uring_entry *entry, u
     entry->fc = fc;
     fuse_conn_get(fc);
     entry->qid = qid;
+    uring_hold(entry->ring);
     entry->waiting = 1;
     entry->next = entries;
     entries = entry;

@@ -2,7 +2,9 @@
  * Check System V detach errors and metadata against a model unmapper.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
- * host-deps: tests/host/compat/commit_none.c
+ * host-deps: tests/host/compat/commit_none.c tests/host/compat/rcu_none.c
+ * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/kirq_none.c
+ * host-deps: tests/host/compat/mutex_none.c tests/host/compat/spin_none.c
  * host-cflags: -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast
  *
  * Unused exports are declared private before including sysv.c, so the host
@@ -42,7 +44,7 @@ struct percpu cpu_table[NR_CPUS] = {{.current = &caller}};
 static struct shm_seg segments[3];
 static struct open_file files[3];
 static struct shmem memory[3];
-static int replies[3], unmaps, releases, frees, attachment_reads;
+static int replies[3], unmaps, releases, frees;
 static int failures;
 
 #define ATTACHMENT  0x4000000u
@@ -63,13 +65,17 @@ struct shmem *tmpfs_shmem(void *node)
     return node;
 }
 
-/** Count the unmap attempt and return the chosen result for its segment. */
+/** Count the unmap attempt and return the chosen result for its segment,
+ * whose one mapping goes with a success. */
 int32_t munmap_shm(uintptr_t addr, const struct shmem *sh, size_t size)
 {
     int i = (int)(sh - memory);
 
     CHECK(addr == ATTACHMENT && size == PAGE_SIZE, "unmap arguments");
     unmaps++;
+    if (replies[i] == 0) {
+        memory[i].maps = 0;
+    }
     return replies[i];
 }
 
@@ -81,12 +87,10 @@ int shmem_commit(struct shmem *sh, uint32_t pages)
     return 0;
 }
 
-/** A removed segment has no attachment after a successful detach. */
+/** The attachments of a segment, which are its mappings here. */
 uint32_t shm_attaches(const struct shmem *sh)
 {
-    (void)sh;
-    attachment_reads++;
-    return 0;
+    return sh->maps;
 }
 
 /** A fixed clock makes a successful detach's timestamp observable. */
@@ -118,12 +122,15 @@ static void reset(void)
     k_memset(tables, 0, sizeof(tables));
     k_memset(segments, 0, sizeof(segments));
     k_memset(files, 0, sizeof(files));
-    unmaps = releases = frees = attachment_reads = 0;
+    unmaps = releases = frees = 0;
+    shm_doomed = 1;
     caller.tgid = LAST_PID;
     for (i = 0; i < 3; i++) {
         int place = 1 + i * 6;
 
         segments[i].perm.place = place;
+        segments[i].perm.refs = 1;
+        memory[i].maps = 1;
         segments[i].size = PAGE_SIZE;
         segments[i].ofd = &files[i];
         segments[i].dtime = 17;
@@ -141,7 +148,7 @@ static void check_unchanged(void)
     CHECK(segments[1].dtime == 17 && segments[1].lpid == 19,
           "failed detach preserves time and last operator");
     CHECK(tables[SYSV_SHM][7] == &segments[1].perm && !segments[1].perm.removed &&
-              attachment_reads == 0 && releases == 0 && frees == 0,
+              segments[1].perm.refs == 1 && releases == 0 && frees == 0,
           "failed detach neither reaps nor releases a segment");
 }
 
@@ -171,7 +178,7 @@ int main(void)
           "successful detach skips the preceding nonattachment");
     CHECK(segments[1].dtime == DETACH_TIME && segments[1].lpid == LAST_PID,
           "successful detach records time and last operator");
-    CHECK(tables[SYSV_SHM][7] == NULL && segments[1].perm.removed && attachment_reads == 1 &&
+    CHECK(tables[SYSV_SHM][7] == NULL && segments[1].perm.removed && shm_doomed == 0 &&
               releases == 1 && frees == 1,
           "successful detach reaps the removed segment once");
     if (failures) {

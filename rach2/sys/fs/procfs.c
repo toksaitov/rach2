@@ -2048,10 +2048,26 @@ static int fd_mount_taken(const struct vfs_mount *mnt, int how)
            (how == PROCFS_FD_TREE && vfs_mount_detached(mnt));
 }
 
+/** Whether the node of the descriptor's copy `copy` is held and named under the
+ * big lock: that of a type which needs it (`reads_unlocked`), but for a node of
+ * /proc, /sys or /dev, whose path the description has from its open. */
+static int fd_ref_big(const fd_entry_t *copy)
+{
+    struct vfs_ref at;
+
+    if (!copy->ofd) {
+        return 0;
+    }
+    fd_object(copy->ofd, &at);
+    return at.mnt && !vfs_mount_base(at.mnt)->type->reads_unlocked &&
+           !vfs_synth_vpath(at.mnt, at.node);
+}
+
 /** The part of `procfs_fd_ref` after the descriptor is found: the node of its
- * copy `copy`, which this takes over. */
-static int fd_ref_of(fd_entry_t *copy, struct vfs_ref *out, char *path, int how,
-                     struct fd_kept **kept)
+ * copy `copy`, which this takes over, under the big lock where `fd_ref_big`
+ * says. */
+static int fd_ref_taken(fd_entry_t *copy, struct vfs_ref *out, char *path, int how,
+                        struct fd_kept **kept)
 {
     int mount = how != PROCFS_FD_DIR;
     struct open_file *file;
@@ -2087,6 +2103,23 @@ static int fd_ref_of(fd_entry_t *copy, struct vfs_ref *out, char *path, int how,
     }
     *kept = k;
     return 0;
+}
+
+/** `fd_ref_taken` of the copy `copy`, with the big lock for a node that needs
+ * it. */
+static int fd_ref_of(fd_entry_t *copy, struct vfs_ref *out, char *path, int how,
+                     struct fd_kept **kept)
+{
+    int big = !bkl_held() && fd_ref_big(copy), rc;
+
+    if (big) {
+        bkl_enter();
+    }
+    rc = fd_ref_taken(copy, out, path, how, kept);
+    if (big) {
+        bkl_exit();
+    }
+    return rc;
 }
 
 int procfs_fd_ref(const struct vpath *vp, struct vfs_ref *out, char *path, int how,
@@ -14354,6 +14387,7 @@ static int procfs_text_big(const struct vpath *vp)
     case VNODE_PROC_LOCKDEP:
     case VNODE_PROC_LOCKDEP_STATS:
     case VNODE_PROC_BUS_INPUT:
+    case VNODE_PROC_SYSVIPC:
     case VNODE_PROC_NET_TCP:
     case VNODE_PROC_NET_FILE:
     case VNODE_PROC_SYS_FILE:

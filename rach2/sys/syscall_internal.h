@@ -405,9 +405,9 @@ int32_t struct_from_user(void *out, uint32_t known, uintptr_t from, unsigned lon
 int32_t mount_place_from_user(int dirfd, const char __user *upath, int how, struct vfs_place *at,
                               char **page);
 
-/** An O_PATH descriptor on the place `at`, with O_CLOEXEC when `flags` has
- * it: openat(2)'s answers. */
-int32_t mount_place_open(const struct vfs_place *at, int flags);
+/** An O_PATH descriptor on the place `at`, whose path page is `page`, with
+ * O_CLOEXEC when `flags` has it: openat(2)'s answers. */
+int32_t mount_place_open(const struct vfs_place *at, char *page, int flags);
 
 /** An O_PATH descriptor on the root of the mount `m`, which no path need
  * name, with O_CLOEXEC when `flags` has it; or a negative errno. */
@@ -546,12 +546,6 @@ int32_t fs_clone_ioctl(fd_entry_t *entry, uint32_t request, uintptr_t arg, int *
 /** Whether `request` is FICLONE or FICLONERANGE, which `fs_clone_ioctl`
  * answers for a descriptor of any type. */
 int fs_clone_request(uint32_t request);
-
-/** Whether `entry` is a file or a directory of a file system and `request`
- * none of those `fs_flags_ioctl` and `fs_clone_ioctl` may answer, so that
- * ioctl(2) is -ENOTTY by the entry alone, as a program that asks each file
- * whether it is a terminal is told. */
-int fs_ioctl_none(const fd_entry_t *entry, uint32_t request);
 
 long sys_fadvise64(isr_params_t *params);
 

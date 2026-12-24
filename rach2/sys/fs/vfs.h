@@ -820,6 +820,15 @@ struct vfs_mount {
     /* Nonzero when the mount is one of its parent's references, as every one
      * but the permanent mounts is where the boot put them. */
     int on_parent;
+    /* Nonzero once an unmount or the end of its namespace has taken the mount
+     * from view, or a pivot_root has and no namespace sees its parent's file
+     * system any more (`vfs_hidden_loosen`). It then does not keep its parent,
+     * whose end takes it off (`vfs_mount_off`), linked through `off_next`
+     * with the node it covered in `off_node` of `off_from` until that is let go
+     * of. Under the tree lock. */
+    int loose;
+    struct vfs_mount *off_next, *off_from;
+    void *off_node;
     /* Of its references, those of the fspick(2) contexts on the base of its
      * file system, which an unmount does not find busy. */
     uint32_t picks;
@@ -2231,8 +2240,7 @@ int vfs_fs_mount(struct vfs_mount *base, uint32_t flags, struct mntns *ns, struc
 
 /** FSCONFIG_CMD_RECONFIGURE: change the flags `mask` of the file system of
  * `base` to those of `flags`, and give it `options`, through every mount
- * that shows it. The errors of `vfs_remount`. The types' own changes run under
- * the big lock, which this takes unless the caller has it. May sleep. */
+ * that shows it. The errors of `vfs_remount`. May sleep. */
 int vfs_fs_reconfigure(struct vfs_mount *base, uint32_t flags, uint32_t mask, const char *options);
 
 /** Whether the type mount(2) knows as `type` is there: 0, with the function
@@ -2862,6 +2870,11 @@ struct vpath;
 /** The classification stored in a synthetic node, or NULL when `mnt` is not
  * a mount of one of the three synthetic types. */
 const struct vpath *vfs_synth_vpath(struct vfs_mount *mnt, void *node);
+
+/** Whether the node `node` of the synthetic mount `mnt` is the mount's root, by
+ * its class: a walk may make a record of its own for the root it comes back to.
+ * Both are held by the caller. It takes no lock. */
+int vfs_synth_is_root(const struct vfs_mount *mnt, const void *node);
 
 struct synth_owner;
 /** Borrow the retained task identity of a resolved proc directory. */

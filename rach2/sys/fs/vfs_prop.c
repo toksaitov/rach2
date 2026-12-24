@@ -1170,9 +1170,48 @@ static void topper_stays(struct vfs_mount *over, struct vfs_mount *m)
     vfs_place_put(&was); /* the mount that goes holds its root and is not reaped yet */
 }
 
-void vfs_umount_take(void)
+/** Whether some namespace sees a mount that shows the file system of
+ * `base`. */
+static int volume_seen(const struct vfs_mount *base)
 {
-    struct vfs_mount *over;
+    int i;
+
+    for (i = 0; i < vfs_mount_slots(); i++) {
+        const struct vfs_mount *m = vfs_mount_at(i);
+
+        if (m && vfs_mount_base(m) == base && !vfs_mount_unseen(m)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void vfs_hidden_loosen(void)
+{
+    int i;
+
+    for (i = 0; i < vfs_mount_slots(); i++) {
+        struct vfs_mount *m = vfs_mount_at(i);
+
+        if (m && !m->loose && m->parent && vfs_mount_unseen(m) && vfs_mount_unseen(m->parent) &&
+            !volume_seen(vfs_mount_base(m->parent))) {
+            m->loose = 1;
+        }
+    }
+}
+
+/** Whether the mount `m`, marked as going, comes off the one it is on
+ * (`vfs_umount_take`). The unmount that has begun on a mount takes it off at
+ * its end. */
+static int goes_off(const struct vfs_mount *m)
+{
+    return m->state == VFS_ACTIVE && m->parent && m->on_parent &&
+           !(m->locked && m->parent->mark == MARK_GOES);
+}
+
+struct vfs_mount *vfs_umount_take(void)
+{
+    struct vfs_mount *over, *off = NULL;
     int i;
 
     marks_spread();
@@ -1193,10 +1232,18 @@ void vfs_umount_take(void)
 
         if (m && m->mark == MARK_GOES) {
             vfs_mount_unsee(m);
+            m->loose = 1;
+            off = goes_off(m) ? vfs_mount_off(m, off) : off;
         }
+    }
+    for (i = 0; i < vfs_mount_slots(); i++) {
+        struct vfs_mount *m = vfs_mount_at(i);
+
         if (m) {
             m->mark = 0;
         }
     }
+    vfs_hidden_loosen();
     vfs_seq_end();
+    return off;
 }

@@ -545,7 +545,7 @@ int ia32_fast_syscall(isr_params_t *p, int sysenter)
         current_proc->orig_nr = (int32_t)(uint32_t)p->rax;
         p->rax = (uint64_t)(int64_t)-EFAULT;
         bkl_frame_push(0);
-        smp_call_end((uint32_t)current_proc->orig_nr, 0, start);
+        smp_call_end((uint32_t)current_proc->orig_nr, 1, 0, start);
     } else {
         p->rbp = ebp;
         isr_syscall_at(p, start);

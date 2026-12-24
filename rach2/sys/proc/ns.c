@@ -222,25 +222,15 @@ static void pidns_free_rcu(struct rcu_head *head)
     kfree(ns);
 }
 
-/** The end of the network or IPC namespace `c`, which lets go of its objects:
- * the interfaces under the network's own locks, the queues under the big lock,
- * which they need. */
+/** The end of the network or IPC namespace `c`, which lets go of its objects,
+ * the interfaces and the queues, under their own locks. */
 static void objects_gone(struct ns_common *c)
 {
-    int big;
-
     if (c->kind == NS_NET) {
         net_ns_gone((struct netns *)c);
         kfree(((struct netns *)c)->lo);
-        return;
-    }
-    big = !bkl_held();
-    if (big) {
-        bkl_enter();
-    }
-    ipc_ns_gone((struct ipcns *)c);
-    if (big) {
-        bkl_exit();
+    } else {
+        ipc_ns_gone((struct ipcns *)c);
     }
 }
 
@@ -1760,22 +1750,6 @@ struct mntns *mntns_detached(void)
     return mntns_listed(mntns_owner(proc_mntns(current_proc)), 0, 1);
 }
 
-/** `mq_root_made` of the new IPC namespace `ns`, under the big lock, which the
- * mounts of that type are made under. */
-static int ipcns_root_made(struct ipcns *ns)
-{
-    int big = !bkl_held(), rc;
-
-    if (big) {
-        bkl_enter();
-    }
-    rc = mq_root_made(ns);
-    if (big) {
-        bkl_exit();
-    }
-    return rc;
-}
-
 /**
  * A copy of the set `from` with new namespaces for the CLONE_NEW flags of
  * `flags` other than the user's, owned by `owner`; the new PID namespace is
@@ -1849,7 +1823,7 @@ static struct nsset *nsset_copy(const struct nsset *from, uint32_t flags, struct
             *err = -ENOMEM;
             goto fail;
         }
-        if (ipcns_root_made(i) != 0) {
+        if (mq_root_made(i) != 0) {
             ns_put(&i->c);
             *err = -ENOMEM;
             goto fail;

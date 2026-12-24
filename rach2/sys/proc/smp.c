@@ -172,6 +172,12 @@ struct bkl_call_count {
 };
 static struct bkl_call_count bkl_calls[BKL_ENTRY_KEYS];
 
+/* The part of each system call's row that is the i386 ABI's on x86-64
+ * (`isr_call_compat`), whose numbers name other calls than the native ones:
+ * 220 is i386's getdents64 and x86-64's semtimedop. Its calls and time count
+ * on the processors' tallies from BKL_TALLY_COMPAT. */
+static struct bkl_call_count bkl_compat[BKL_ENTRY_SYSCALLS];
+
 /* The takes after a switch (`take 1`) divided by the system call the thread
  * slept in, its number below BKL_ENTRY_SYSCALLS or BKL_ENTRY_SYSCALLS for
  * any above: the rest of a call under the big lock after each sleep. They
@@ -255,16 +261,17 @@ static int filter_wants(const struct process *p)
 }
 
 /* A processor's own calls and their time for each key, then for each ioctl
- * slot, which a call counts with or without the big lock and a read of
- * bkl/calls sums over the processors, as Linux keeps per-processor counters
- * (`percpu_counter`). The boot processor's are static; each other's are
- * taken from the heap as it starts, and a processor without them does not
- * count. */
+ * slot, then for each number of the i386 ABI on x86-64, which a call counts
+ * with or without the big lock and a read of bkl/calls sums over the
+ * processors, as Linux keeps per-processor counters (`percpu_counter`). The
+ * boot processor's are static; each other's are taken from the heap as it
+ * starts, and a processor without them does not count. */
 struct bkl_tally {
     uint64_t wall;
     uint32_t calls;
 };
-#define BKL_TALLIES (BKL_ENTRY_KEYS + BKL_IOCTL_SLOTS)
+#define BKL_TALLY_COMPAT (BKL_ENTRY_KEYS + BKL_IOCTL_SLOTS)
+#define BKL_TALLIES      (BKL_TALLY_COMPAT + BKL_ENTRY_SYSCALLS)
 static struct bkl_tally bkl_tally_boot[BKL_TALLIES];
 static struct bkl_tally *bkl_tally[NR_CPUS] = {bkl_tally_boot};
 /* The tallies' generation, which a write of bkl/calls moves on once it has
@@ -560,8 +567,9 @@ static struct bkl_call_count *thread_count(const struct percpu *cpu)
 }
 
 /** Charge a hold of `held` cycles that waited `waited` under its entry
- * `key`, its kernel thread's line, the call it slept in and its ioctl
- * request's slot plus one `ioctl`, as bkl/calls shows them. */
+ * `key`, its kernel thread's line, the call it slept in, its ioctl request's
+ * slot plus one `ioctl` and, for a call of the i386 ABI on x86-64, that ABI's
+ * number, as bkl/calls shows them. */
 static void bkl_hold_count(const struct percpu *cpu, int key, int ioctl, uint64_t held,
                            uint64_t waited)
 {
@@ -571,6 +579,9 @@ static void bkl_hold_count(const struct percpu *cpu, int key, int ioctl, uint64_
                ? thread_count(cpu)
                : NULL;
     call_hold(mine ? mine : &bkl_calls[key], held, waited);
+    if (key < BKL_ENTRY_SYSCALLS && cpu->bkl_taker && isr_call_compat(cpu->bkl_taker)) {
+        call_hold(&bkl_compat[key], held, waited);
+    }
     if (key == BKL_KEY_SWITCH && cpu->bkl_slept >= 0) {
         call_hold(
             &bkl_slept[cpu->bkl_slept < BKL_ENTRY_SYSCALLS ? cpu->bkl_slept : BKL_ENTRY_SYSCALLS],
@@ -1204,7 +1215,7 @@ int bkl_note_ioctl(uint32_t cmd)
     return slot;
 }
 
-void smp_call_end(uint32_t nr, int ioctl, uint64_t start)
+void smp_call_end(uint32_t nr, int compat, int ioctl, uint64_t start)
 {
     uint64_t end = start != 0 ? arch_cycles() : 0;
     uint64_t wall = end != 0 ? end - start : 0;
@@ -1217,6 +1228,10 @@ void smp_call_end(uint32_t nr, int ioctl, uint64_t start)
     }
     t[key].calls++;
     t[key].wall += wall;
+    if (compat && key < BKL_ENTRY_SYSCALLS) {
+        t[BKL_TALLY_COMPAT + key].calls++;
+        t[BKL_TALLY_COMPAT + key].wall += wall;
+    }
     if (ioctl > 0) {
         t[BKL_ENTRY_KEYS + ioctl - 1].calls++;
         t[BKL_ENTRY_KEYS + ioctl - 1].wall += wall;
@@ -1628,6 +1643,9 @@ int32_t smp_calls_show(void *data, char *buf, uint32_t cap)
     for (key = BKL_ENTRY_SYSCALLS; key < BKL_KEY_BIGCALL; key++) {
         text_count(&t, "vector", (uint64_t)(key - BKL_ENTRY_SYSCALLS), 0, &bkl_calls[key], key);
     }
+    for (key = 0; key < BKL_ENTRY_SYSCALLS; key++) {
+        text_count(&t, "ia32", (uint64_t)key, 0, &bkl_compat[key], BKL_TALLY_COMPAT + key);
+    }
     text_count(&t, "take", 0, 0, &bkl_calls[BKL_KEY_IDLE], BKL_KEY_IDLE);
     text_count(&t, "take", 1, 0, &bkl_calls[BKL_KEY_SWITCH], BKL_KEY_SWITCH);
     for (key = 0; key <= BKL_ENTRY_SYSCALLS; key++) {
@@ -1697,6 +1715,7 @@ int32_t smp_calls_store(void *data, const char __user *buf, uint32_t len)
     flags = sched_lock_take();
     filter_kind = FILTER_NONE;
     k_memset(bkl_calls, 0, sizeof(bkl_calls));
+    k_memset(bkl_compat, 0, sizeof(bkl_compat));
     k_memset(bkl_slept, 0, sizeof(bkl_slept));
     k_memset(bkl_threads, 0, sizeof(bkl_threads));
     for (i = 0; i < BKL_IOCTL_SLOTS; i++) {

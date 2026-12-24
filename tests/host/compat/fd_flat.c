@@ -86,6 +86,14 @@ int file_ioctl_unlocked(const fd_entry_t *e)
     return e && e->ops && (e->ops->flags & FILE_OPS_UNLOCKED);
 }
 
+/** No descriptor here is a file of a file system. */
+int fs_ioctl_none(const fd_entry_t *entry, uint32_t request)
+{
+    (void)entry;
+    (void)request;
+    return 0;
+}
+
 /** Give back what `file_ops_lock` took: nothing. */
 void file_ops_unlock(int taken)
 {

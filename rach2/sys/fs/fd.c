@@ -801,17 +801,15 @@ static int node_end_big(const struct vfs_mount *mnt)
 }
 
 /**
- * Whether the end of description `ofd`, whose count reached 0, needs the
- * big lock: for a pin that it holds, for a node on a type whose `release` and
- * `put` run under the lock (`ends_unlocked`), or for an inotify watch that may
- * want its close (`inotify_desc_wanted`). A tree of mounts that it holds ends
- * as a mount namespace does, which takes the lock where a mount's end needs it.
- * Linux's last `fput` of a file takes no lock but its own (`__fput`,
- * fs/file_table.c:442). The access reservation goes under `ofd_lock` alone,
- * and the name record puts its directory as the description its file
- * (`vfs_name_put`), except on the KRFFS root, whose description names no
- * mount. The description's record locks go under their list's lock
- * (`lock_ofd_gone`).
+ * Whether the end of description `ofd`, whose count reached 0, needs the big
+ * lock: for a pin that it holds, for a node on a type whose `release` and `put`
+ * run under the lock (`ends_unlocked`), or for an inotify watch that may want
+ * its close (`inotify_desc_wanted`). A tree of mounts ends under the locks of
+ * the mounts. Linux's last `fput` of a file takes no lock but its own
+ * (`__fput`, fs/file_table.c:442). The access reservation goes under `ofd_lock`
+ * alone, and the name record puts its directory as the description its file
+ * (`vfs_name_put`), except on the KRFFS root, whose description names no mount.
+ * The description's record locks go under their list's lock (`lock_ofd_gone`).
  */
 static int ofd_end_big(const struct open_file *ofd)
 {
