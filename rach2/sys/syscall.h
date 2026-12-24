@@ -196,13 +196,14 @@ void fd_unkeep(struct fd_kept *kept);
 
 /** Transfer through an io_uring request's held file. `pos` is -1 for the
  * description's position; `count` names bytes or iovec elements as `vector`
- * says. Returns a byte count or -errno. May sleep. The caller holds the big
- * lock and keeps the entry through the call. */
+ * says. Returns a byte count or -errno. May sleep. The caller keeps the entry
+ * through the call, which takes the big lock where a read or a write of the
+ * file does. */
 int32_t fd_ring_rw(struct fd_entry *e, uintptr_t addr, uint32_t count, int64_t pos, int write,
                    int vector);
 
 /** Sync the file of a held io_uring request, by fdatasync when `data` is set.
- * Returns 0 or -errno. May sleep under the big lock. */
+ * Returns 0 or -errno. May sleep. It takes the big lock where fsync does. */
 int32_t fd_ring_sync(struct fd_entry *e, int data);
 
 struct utsns;

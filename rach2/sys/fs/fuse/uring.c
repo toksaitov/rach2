@@ -52,9 +52,18 @@ struct fuse_uring_entry {
     int pages, waiting, revoked;
 };
 
-/* Used by ring close, cancellation and pin revocation. */
+/* Used by ring close, cancellation and pin revocation, under the big lock. The
+ * three calls a ring makes without it take it only when there is something
+ * here (`entries_none`, `reap_due`): an entry of the caller's ring was made by
+ * an earlier call on it. */
 static struct fuse_uring_entry *entries;
-static int reap_due;
+static volatile int reap_due;
+
+/** Whether no ring has an entry, asked without the big lock. */
+static int entries_none(void)
+{
+    return *(struct fuse_uring_entry *const volatile *)&entries == NULL;
+}
 
 /** Bound each entry's payload by the negotiated transfer size, with the
  * Linux FUSE device's minimum buffer size. */
@@ -263,6 +272,10 @@ void fuse_uring_close(struct uring *ring)
 {
     struct fuse_uring_entry **link = &entries;
 
+    if (entries_none()) {
+        return;
+    }
+    bkl_enter();
     while (*link) {
         if ((*link)->ring == ring) {
             drop_entry(link, 0);
@@ -270,19 +283,27 @@ void fuse_uring_close(struct uring *ring)
             link = &(*link)->next;
         }
     }
+    bkl_exit();
 }
 
 int fuse_uring_cancel(struct uring *ring, uint64_t tag)
 {
     struct fuse_uring_entry **link;
+    int rc = -ENOENT;
 
+    if (entries_none()) {
+        return -ENOENT;
+    }
+    bkl_enter();
     for (link = &entries; *link; link = &(*link)->next) {
         if ((*link)->ring == ring && (*link)->waiting && (*link)->tag == tag) {
             drop_entry(link, -ECANCELED);
-            return 0;
+            rc = 0;
+            break;
         }
     }
-    return -ENOENT;
+    bkl_exit();
+    return rc;
 }
 
 void fuse_uring_reap(void)
@@ -292,6 +313,7 @@ void fuse_uring_reap(void)
     if (!reap_due) {
         return;
     }
+    bkl_enter();
     reap_due = 0;
     while (*link) {
         if ((*link)->revoked) {
@@ -300,6 +322,7 @@ void fuse_uring_reap(void)
             link = &(*link)->next;
         }
     }
+    bkl_exit();
 }
 
 /** Pin one registered buffer and charge it to the ring's memory budget. */

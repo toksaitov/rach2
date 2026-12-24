@@ -5,12 +5,12 @@
 #include "../../fs/fuse/uring.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kirq.h"
+#include "../../lib/spinlock.h"
 #include "../../mm/kheap.h"
 #include "../../mm/usercopy.h"
 #include "../../proc/process.h"
 #include "../../proc/proc_hooks.h"
 #include "../../proc/sched.h"
-#include "../../proc/smp.h"
 #include "../../proc/wait_queue.h"
 #include "../../rtc.h"
 #include "../../syscall.h"
@@ -20,8 +20,18 @@
 
 #define URING_PENDING_MAX 1024u
 
+/* A request that waits. It has a reference to its ring, and names the thread
+ * that made it, which cancels it as it ends or runs another program. While it
+ * is `listed` it is on `pending`, which holds it, and whoever takes it off is
+ * the one that completes it. The worker also holds the one it looks at, which
+ * another may take off meanwhile, and the last hold frees it. `listed`,
+ * `refs`, `pass` and the `next` of one listed are under `pending_lock`; the
+ * `next` of one taken off is its taker's. */
 struct uring_pending {
     struct uring_pending *next;
+    int listed;
+    unsigned int refs;
+    uint32_t pass; /* the worker's last scan that came to it */
     struct uring *ring;
     process_t *owner;
     struct fd_kept *kept;
@@ -33,9 +43,12 @@ struct uring_pending {
     uint8_t opcode;
 };
 
+/* The requests that wait, those taken off that the worker is to let go of,
+ * and the count of all there are, under `pending_lock`, a leaf. */
 static struct uring_pending *pending;
 static struct uring_pending *garbage;
 static unsigned int pending_count;
+static struct spinlock pending_lock = SPINLOCK_INIT_NAMED("uring_pending");
 static wait_queue_t work;
 static process_t *worker;
 static volatile unsigned int due;
@@ -56,16 +69,18 @@ static int poll_wake(struct wq_waiter *w, uint32_t kinds, unsigned int nest, uin
     return 1;
 }
 
-/** Report readiness on the held description and arm its queue if necessary. */
+/** Report readiness on the held description and arm its queue if necessary.
+ * Only the submitter, before it lists the request, and then the worker call
+ * it, with no spinlock, since a poll may sleep (`poll_fd`). */
 static int poll_pending(struct uring_pending *req)
 {
     struct wait_queue *source = NULL;
-    short events = poll_fd_held(req->entry, req->events, &source);
+    short events = poll_fd(req->entry, req->events, &source);
 
     if (!events && source && source != req->waiter.wq) {
         wq_entry_remove(&req->waiter);
         wq_entry_add(source, &req->waiter);
-        events = poll_fd_held(req->entry, req->events, &source);
+        events = poll_fd(req->entry, req->events, &source);
     }
     if (!events && !source) {
         return -EOPNOTSUPP;
@@ -73,24 +88,56 @@ static int poll_pending(struct uring_pending *req)
     return events;
 }
 
-/** Release a detached pending record and the description it held. */
-static void pending_free(struct uring_pending *req)
+/** Drop a hold of `req`. The last waits out any wake callback and lets go of
+ * the description, which may sleep, and of the ring. */
+static void pending_put(struct uring_pending *req)
 {
-    wq_entry_remove(&req->waiter);
-    fd_unkeep(req->kept);
-    kfree(req);
-    pending_count--;
+    uint32_t flags = spin_lock_irqsave(&pending_lock);
+    int last = --req->refs == 0;
+
+    if (last) {
+        pending_count--;
+    }
+    spin_unlock_irqrestore(&pending_lock, flags);
+    if (last) {
+        wq_entry_remove(&req->waiter);
+        fd_unkeep(req->kept);
+        uring_put(req->ring);
+        kfree(req);
+    }
 }
 
-/** Unlink a request under the big lock and wait out any of its wake
- * callbacks. */
+/** Take the request at `*link` off the list, under `pending_lock`: the caller
+ * has the list's hold of it, and its completion to publish. */
 static struct uring_pending *pending_take(struct uring_pending **link)
 {
     struct uring_pending *req = *link;
 
     *link = req->next;
-    wq_entry_remove(&req->waiter);
+    req->next = NULL;
+    req->listed = 0;
     return req;
+}
+
+/** Take every request of `ring`, or with NULL of the thread `owner`, off the
+ * list, and return them as a list of the caller's, linked by `next`. */
+static struct uring_pending *pending_take_all(const struct uring *ring, const process_t *owner)
+{
+    uint32_t flags = spin_lock_irqsave(&pending_lock);
+    struct uring_pending **link = &pending;
+    struct uring_pending *req, *taken = NULL;
+
+    while ((req = *link) != NULL) {
+        if (ring ? req->ring == ring : req->owner == owner) {
+            pending_take(link);
+            req->next = taken;
+            taken = req;
+        } else {
+            link = &req->next;
+        }
+    }
+    spin_unlock_irqrestore(&pending_lock, flags);
+    return taken;
 }
 
 /** Advance past a deadline iff monotonic time has reached it. */
@@ -106,67 +153,111 @@ static int work_ready(void *arg)
     return due != 0;
 }
 
-/** Scan pending requests under the big lock and complete those now ready. */
-static struct uring_pending *work_scan(struct poll_deadline *next)
+/** The request after `req` that the scan `pass` has not come to, or the first
+ * when `req` is NULL or no longer listed, marked and held, or NULL. */
+static struct uring_pending *pending_step(const struct uring_pending *req, uint32_t pass)
 {
+    uint32_t flags = spin_lock_irqsave(&pending_lock);
+    struct uring_pending *next = req && req->listed ? req->next : pending;
+
+    while (next && next->pass == pass) {
+        next = next->next;
+    }
+    if (next) {
+        next->pass = pass;
+        next->refs++;
+    }
+    spin_unlock_irqrestore(&pending_lock, flags);
+    return next;
+}
+
+/** Take `req`, which the caller holds, off the list for its completion: 0 when
+ * another has. */
+static int pending_claim(struct uring_pending *req)
+{
+    uint32_t flags = spin_lock_irqsave(&pending_lock);
     struct uring_pending **link = &pending;
-    struct uring_pending *req, *done = NULL;
+    int mine = req->listed;
+
+    if (mine) {
+        while (*link != req) {
+            link = &(*link)->next;
+        }
+        pending_take(link);
+    }
+    spin_unlock_irqrestore(&pending_lock, flags);
+    return mine;
+}
+
+/** Look once at each request that waits and complete those now ready; the
+ * oldest deadline of the others in `next`. A request is looked at under no
+ * lock, since a poll may sleep, and the one after it is held first, so that
+ * the scan goes on from there though this one leaves the list. */
+static void work_scan(struct poll_deadline *next)
+{
+    static uint32_t pass;
+    struct uring_pending *req, *after;
     int64_t sec, nsec;
     int rc;
 
+    if (++pass == 0) {
+        pass = 1;
+    }
     rtc_monotonic(&sec, &nsec);
-    while ((req = *link) != NULL) {
+    for (req = pending_step(NULL, pass); req; req = after) {
+        rc = 0;
         if (req->opcode == URING_OP_POLL_ADD) {
             rc = poll_pending(req);
         } else if (deadline_before(&req->deadline, sec, nsec)) {
             rc = -ETIME;
-        } else {
-            if (!next->set || deadline_before(&req->deadline, next->sec, next->nsec)) {
-                *next = req->deadline;
-            }
-            rc = 0;
+        } else if (!next->set || deadline_before(&req->deadline, next->sec, next->nsec)) {
+            *next = req->deadline;
         }
-        if (rc != 0) {
-            pending_take(link);
+        after = pending_step(req, pass);
+        if (rc != 0 && pending_claim(req)) {
             uring_complete(req->ring, req->data, rc);
-            req->next = done;
-            done = req;
-        } else {
-            link = &req->next;
+            pending_put(req);
         }
+        pending_put(req);
     }
-    return done;
 }
 
-/** Free a list after unlinking every request, since dropping a file may
- * sleep. */
-static void pending_free_list(struct uring_pending *list)
+/** Drop the caller's hold of each request of the list `req`. */
+static void pending_put_all(struct uring_pending *req)
 {
-    while (list) {
-        struct uring_pending *req = list;
+    struct uring_pending *next;
 
-        list = req->next;
-        pending_free(req);
+    for (; req; req = next) {
+        next = req->next;
+        pending_put(req);
     }
 }
 
-/** Complete what is ready, under the big lock, then sleep until a target wakes
- * the worker or its oldest timeout expires. */
+/** Let go of the requests that an end or an execve took off the list. */
+static void garbage_put(void)
+{
+    uint32_t flags = spin_lock_irqsave(&pending_lock);
+    struct uring_pending *req = garbage;
+
+    garbage = NULL;
+    spin_unlock_irqrestore(&pending_lock, flags);
+    pending_put_all(req);
+}
+
+/** Complete what is ready, then sleep until a target wakes the worker or its
+ * oldest timeout expires. It holds the big lock only where a target's poll or
+ * FUSE's entries need it. */
 static void worker_main(void)
 {
     struct poll_deadline next;
-    struct uring_pending *gone;
 
     arch_irq_enable();
-    bkl_enter();
     for (;;) {
         arch_atomic_xchg(&due, 0);
         fuse_uring_reap();
         next.set = 0;
-        gone = garbage;
-        garbage = NULL;
-        pending_free_list(work_scan(&next));
-        pending_free_list(gone);
+        work_scan(&next);
+        garbage_put();
         if (next.set) {
             (void)poll_wait_queue(&work, work_ready, NULL, &next, "io_uring_worker");
         } else {
@@ -176,40 +267,33 @@ static void worker_main(void)
 }
 
 /** Cancel the requests of the calling thread `p`, which leaves its address
- * space. It takes the big lock, which the list is under, and only when there
- * is a request: one of `p`'s own was made by an earlier call of its. */
+ * space, by its end or an execve. None outlives it, since another thread may
+ * have its record next. The list's lock is taken only when a request waits:
+ * one of `p`'s own was made by an earlier call of its. The worker lets go of
+ * what the requests hold. */
 static void async_task_end(struct process *p)
 {
-    struct uring_pending **link = &pending;
-    struct uring_pending *req;
-    int changed = 0;
+    struct uring_pending *req, *next;
+    uint32_t flags;
 
-    k_barrier();
-    if (pending == NULL) {
+    if (*(struct uring_pending *const volatile *)&pending == NULL) {
         return;
     }
-    bkl_enter();
-    while ((req = *link) != NULL) {
-        if (req->owner == p) {
-            pending_take(link);
-            uring_complete(req->ring, req->data, -ECANCELED);
-            req->next = garbage;
-            garbage = req;
-            changed = 1;
-        } else {
-            link = &req->next;
-        }
-    }
-    if (changed) {
+    for (req = pending_take_all(NULL, p); req; req = next) {
+        next = req->next;
+        uring_complete(req->ring, req->data, -ECANCELED);
+        flags = spin_lock_irqsave(&pending_lock);
+        req->next = garbage;
+        garbage = req;
+        spin_unlock_irqrestore(&pending_lock, flags);
         uring_async_kick();
     }
-    bkl_exit();
 }
 
 int uring_async_start(void)
 {
-    static const struct proc_hooks hooks = {"io_uring", NULL, NULL, NULL, async_task_end,
-                                            NULL,       NULL, NULL, NULL};
+    static const struct proc_hooks hooks = {"io_uring",     NULL, NULL, NULL, async_task_end,
+                                            async_task_end, NULL, NULL, NULL};
     uintptr_t base;
     uint32_t flags;
 
@@ -239,36 +323,31 @@ int uring_async_start(void)
 /** Cancel a request matching the user tag and optional opcode. */
 static int32_t cancel(struct uring *ring, uint64_t data, unsigned int op)
 {
+    uint32_t flags = spin_lock_irqsave(&pending_lock);
     struct uring_pending **link = &pending;
     struct uring_pending *req;
 
-    while ((req = *link) != NULL) {
-        if (req->ring == ring && req->data == data && (!op || req->opcode == op)) {
-            pending_take(link);
-            uring_complete(ring, data, -ECANCELED);
-            pending_free(req);
-            return 0;
-        }
+    while ((req = *link) != NULL &&
+           (req->ring != ring || req->data != data || (op && req->opcode != op))) {
         link = &req->next;
     }
-    return op ? -ENOENT : fuse_uring_cancel(ring, data);
+    if (req) {
+        pending_take(link);
+    }
+    spin_unlock_irqrestore(&pending_lock, flags);
+    if (!req) {
+        return op ? -ENOENT : fuse_uring_cancel(ring, data);
+    }
+    uring_complete(ring, data, -ECANCELED);
+    pending_put(req);
+    return 0;
 }
 
+/** A request that another has taken off, or that the worker looks at now, has
+ * its own reference to the ring and goes when that one lets it go. */
 void uring_async_close(struct uring *ring)
 {
-    struct uring_pending **link = &pending;
-    struct uring_pending *req, *done = NULL;
-
-    while ((req = *link) != NULL) {
-        if (req->ring == ring) {
-            pending_take(link);
-            req->next = done;
-            done = req;
-        } else {
-            link = &req->next;
-        }
-    }
-    pending_free_list(done);
+    pending_put_all(pending_take_all(ring, NULL));
 }
 
 /** Hold a supported poll target and arm or report its one-shot readiness. */
@@ -313,10 +392,38 @@ static int32_t prepare_timeout(struct uring_pending *req, const struct uring_sqe
     return 0;
 }
 
+/** A new request of the calling thread for `sqe`, with one hold, not listed;
+ * NULL with -EAGAIN in `*err` past URING_PENDING_MAX, or -ENOMEM. */
+static struct uring_pending *pending_new(struct uring *ring, const struct uring_sqe *sqe,
+                                         int32_t *err)
+{
+    struct uring_pending *req = kzalloc(sizeof(*req));
+    uint32_t flags = spin_lock_irqsave(&pending_lock);
+    int room = pending_count < URING_PENDING_MAX;
+
+    if (req && room) {
+        pending_count++;
+    }
+    spin_unlock_irqrestore(&pending_lock, flags);
+    if (!req || !room) {
+        *err = room ? -ENOMEM : -EAGAIN;
+        kfree(req);
+        return NULL;
+    }
+    uring_hold(ring);
+    req->refs = 1;
+    req->ring = ring;
+    req->owner = current_proc;
+    req->data = sqe->user_data;
+    req->opcode = sqe->opcode;
+    return req;
+}
+
 int32_t uring_async_submit(struct uring *ring, const struct uring_sqe *sqe, int *queued)
 {
     struct uring_pending *req;
-    int rc;
+    uint32_t flags;
+    int32_t rc;
 
     if (sqe->opcode != URING_OP_POLL_ADD && sqe->opcode != URING_OP_TIMEOUT) {
         unsigned int op = sqe->opcode == URING_OP_POLL_REMOVE      ? URING_OP_POLL_ADD
@@ -328,27 +435,21 @@ int32_t uring_async_submit(struct uring *ring, const struct uring_sqe *sqe, int 
     if (!worker) {
         return -EOPNOTSUPP;
     }
-    if (pending_count >= URING_PENDING_MAX) {
-        return -EAGAIN;
-    }
-    pending_count++;
-    req = kzalloc(sizeof(*req));
+    req = pending_new(ring, sqe, &rc);
     if (!req) {
-        pending_count--;
-        return -ENOMEM;
-    }
-    req->ring = ring;
-    req->owner = current_proc;
-    req->data = sqe->user_data;
-    req->opcode = sqe->opcode;
-    rc = req->opcode == URING_OP_POLL_ADD ? prepare_poll(req, sqe) : prepare_timeout(req, sqe);
-    if (rc != 0) {
-        pending_free(req);
         return rc;
     }
+    rc = req->opcode == URING_OP_POLL_ADD ? prepare_poll(req, sqe) : prepare_timeout(req, sqe);
+    if (rc != 0) {
+        pending_put(req);
+        return rc;
+    }
+    *queued = 1;
+    flags = spin_lock_irqsave(&pending_lock);
+    req->listed = 1;
     req->next = pending;
     pending = req;
-    *queued = 1;
+    spin_unlock_irqrestore(&pending_lock, flags);
     uring_async_kick();
     return 0;
 }
