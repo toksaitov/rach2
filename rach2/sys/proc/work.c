@@ -522,13 +522,9 @@ static void worker_run(struct worker *me, struct work *work)
     DEP_END(&dep);
     DEP_END(&me->queue->dep);
 #endif
-    if (bkl_held() || !kirq_enabled()) {
-        klog(KLOG_ERR, "work", "run: fault: the work at %p of %s left %s",
-             (void *)(uintptr_t)me->fn, me->queue->name,
-             bkl_held() ? "the big lock held" : "interrupts off");
-        while (bkl_held()) {
-            bkl_exit();
-        }
+    if (!kirq_enabled()) {
+        klog(KLOG_ERR, "work", "run: fault: the work at %p of %s left interrupts off",
+             (void *)(uintptr_t)me->fn, me->queue->name);
         arch_irq_enable();
     }
     flags = spin_lock_irqsave(&work_lock);

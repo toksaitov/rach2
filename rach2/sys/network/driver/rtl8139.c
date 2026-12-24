@@ -171,7 +171,6 @@ int rtl8139_init(struct netdev *nd, int nth)
                                          RTL_ISR_RXOVW | RTL_ISR_LINK | RTL_ISR_FOVW);
 
     register_isr_handler((uint8_t)IRQ_VECTOR(rtl_pci.irq), rtl8139_irq, "rtl8139");
-    isr_register_flags((uint8_t)IRQ_VECTOR(rtl_pci.irq), rtl8139_irq, ISR_UNLOCKED);
 
     pci_io_write8(iobase + RTL_CHIPCMD, RTL_CMD_RE | RTL_CMD_TE);
 

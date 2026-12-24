@@ -55,21 +55,21 @@
  * A record longer than `KLOG_RECORD_MAX` is cut and marked with `...`. Exactly
  * one newline ends every record, however the format was written.
  *
- * Any context may call it, an interrupt handler and an NMI included: the
- * record is built and put in the ring with interrupts off, and neither step
- * sleeps. A record raised while another is being written out, or inside a
- * console write (`console_write_begin`), waits in a queue of sixty-four for
- * the rest of its destinations and goes out when that write ends; one
- * raised when the queue is full is dropped, and a later record says how
- * many were. One processor at a time writes records out. A record made while
- * another does, in an NMI, or with interrupts off and without the big lock,
- * where the caller may hold a spinlock, is kept whole, in a queue of 128 that
- * any processor may add to, until a processor makes a record that goes out,
- * writes the console, takes a tick or goes idle, or the panic writes its own
- * (`klog_flush`); it then reaches the ring and the
- * destinations, in the order the records were made. A record made inside
- * a delivery or a console write while kept records wait for room in the
- * full queue is kept behind them, so the ring has it after them too.
+ * Any context may call it, an interrupt handler and an NMI included: the record
+ * is built and put in the ring with interrupts off, and neither step sleeps. A
+ * record raised while another is being written out, or inside a console write
+ * (`console_write_begin`), waits in a queue of sixty-four for the rest of its
+ * destinations and goes out when that write ends; one raised when the queue is
+ * full is dropped, and a later record says how many were. One processor at a
+ * time writes records out. A record made while another does, in an NMI, or with
+ * interrupts off and more than one processor up, where the caller may hold a
+ * spinlock, is kept whole, in a queue of 128 that any processor may add to,
+ * until a processor makes a record that goes out, writes the console, takes a
+ * tick or goes idle, or the panic writes its own (`klog_flush`); it then
+ * reaches the ring and the destinations, in the order the records were made. A
+ * record made inside a delivery or a console write while kept records wait for
+ * room in the full queue is kept behind them, so the ring has it after them
+ * too.
  */
 void klog(int level, const char *subsystem, const char *format, ...);
 
@@ -135,9 +135,9 @@ void klog_sync(void);
  * Keep every other processor from writing records and console bytes, whose
  * records are kept meanwhile, until `klog_let_go` writes those out: for a
  * thread, or the boot, that changes what the records go to. Waits for a
- * delivery or a console write under way, its hold of the big lock given up
- * meanwhile. Holds nest, and the holder does not sleep and is not switched out
- * (`klog_inside`). Its own records go out at once.
+ * delivery or a console write under way. Holds nest, and the holder does not
+ * sleep and is not switched out (`klog_inside`). Its own records go out at
+ * once.
  */
 void klog_hold(void);
 

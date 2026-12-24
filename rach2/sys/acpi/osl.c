@@ -586,7 +586,6 @@ ACPI_STATUS AcpiOsInstallInterruptHandler(UINT32 irq, ACPI_OSD_HANDLER routine, 
     sci_line = (int)irq;
     isr_line_release((int)irq, 1);
     register_isr_handler((uint8_t)IRQ_VECTOR(irq), &osl_sci, "acpi");
-    isr_register_flags((uint8_t)IRQ_VECTOR(irq), &osl_sci, ISR_UNLOCKED);
     kirq_restore(flags);
     klog(KLOG_DEBUG, "acpi", "sci: line %u", irq);
     return AE_OK;

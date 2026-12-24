@@ -38,23 +38,6 @@ typedef void (*isr_handler_t)(isr_params_t *);
  */
 void register_isr_handler(uint8_t vector, isr_handler_t handler, const char *name);
 
-/* A handler's flag: it runs without the big lock, which takes nothing the
- * lock guards, as Linux's handlers take only their device's own locks. */
-#define ISR_UNLOCKED 1u
-
-/**
- * Give `handler`, already on `vector`'s chain, the flags `flags`
- * (ISR_UNLOCKED). The router of a device's interrupt or an exception runs
- * the chain without the big lock only while every handler on it carries
- * ISR_UNLOCKED; a handler added later runs under the lock until it is
- * marked too. A handler not on the chain is reported in the log.
- */
-void isr_register_flags(uint8_t vector, isr_handler_t handler, unsigned int flags);
-
-/** Mark every handler on the chain of exception `vector`, below 32,
- * ISR_UNLOCKED, as `isr_register_flags` does. */
-void exception_unlock(uint8_t vector);
-
 /** Replace a vector's entire chain with a single `handler` named `name`,
  * for a vector no other handler may share, and route a platform line as
  * `register_isr_handler` does. */
@@ -92,7 +75,7 @@ uint32_t isr_vector_count(int vector);
  * outside the device-vector and processor ranges. */
 uint32_t isr_vector_cpu_count(int vector, int cpu);
 
-/** Return the free message vectors under the big lock. */
+/** Return the free message vectors. */
 int isr_free_vector_count(void);
 
 /** The name registered in `slot` of `vector`'s chain, or null past the last. */
@@ -124,8 +107,8 @@ int isr_vector_pending(int vector);
  * (`isr_vector_pending`), as Linux's synchronize_irq: for a driver that has
  * turned its device's messages off and is about to give the vector back
  * (`isr_free_vector`), so that a message sent before that runs the chain it
- * was sent to, never the chain of the vector's next taker. Between reads the
- * big lock goes to a processor whose entry waits for it (`bkl_yield`). With
+ * was sent to, never the chain of the vector's next taker. Between reads this
+ * processor answers the others' requests (`smp_service`). With
  * interrupts on, a message pending at this processor is taken; with them
  * off, as at shutdown, it is not waited for, and runs when they come on.
  * The caller holds no spinlock a handler of `vector` takes and runs none of

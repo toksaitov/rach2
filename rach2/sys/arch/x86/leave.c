@@ -13,65 +13,51 @@
 #include "../../proc/ptrace.h"
 #include "../../proc/rseq.h"
 #include "../../proc/sched.h"
-#include "../../proc/smp.h"
 
 /**
  * The penalty of the frames the thread `p` was charged past memory.high
- * (`mem_high_return`), without the big lock, which is given back when the entry
- * took it (`locked`), with interrupts on and the thread marked in a
- * call, as the signal work runs. Interrupts are off again at the return,
- * whose 0 is the caller's new `locked`.
+ * (`mem_high_return`), with interrupts on and the thread marked in a call, as
+ * the signal work runs. Interrupts are off again at the return.
  */
-static int leave_memhigh(process_t *p, int locked)
+static void leave_memhigh(process_t *p)
 {
     uint32_t was_in_call = p->in_syscall;
     uint32_t flags;
 
-    if (locked) {
-        bkl_exit();
-    }
     p->in_syscall = 1;
     flags = kirq_save();
     kirq_restore(flags | 0x200u);
     mem_high_return();
     (void)kirq_save();
     p->in_syscall = was_in_call;
-    return 0;
 }
 
 /**
  * What the thread `p` does about the callbacks of RCU that pile up on its
- * processor (`rcu_relieve`), without the big lock, which is given back when
- * the entry took it (`locked`), with interrupts on and the thread marked in a
- * call. Interrupts are off again at the return, whose 0 is the caller's new
- * `locked`.
+ * processor (`rcu_relieve`), with interrupts on and the thread marked in a
+ * call. Interrupts are off again at the return.
  */
-static int leave_rcu(process_t *p, int locked)
+static void leave_rcu(process_t *p)
 {
     uint32_t was_in_call = p->in_syscall;
     uint32_t flags;
 
-    if (locked) {
-        bkl_exit();
-    }
     p->in_syscall = 1;
     flags = kirq_save();
     kirq_restore(flags | 0x200u);
     rcu_relieve();
     (void)kirq_save();
     p->in_syscall = was_in_call;
-    return 0;
 }
 
 /**
  * The return to user mode's work, which the thread's work bits call for, with
- * interrupts off and the big lock held when `locked` says the entry took it,
- * which this gives back, as Linux's `exit_to_user_mode_loop` acts only on the
+ * interrupts off, as Linux's `exit_to_user_mode_loop` acts only on the
  * work its flags name (kernel/entry/common.c:90-127). The bits are cleared
  * before the work they stand for is tested, so a bit set meanwhile stays for
  * the next return. In order: the loopback backlog's datagrams
  * (`syscall_loop_drain`) and a switch the thread owes (`sched_take_preempt`);
- * then, with the big lock given back, a signal to deliver and the thread's rseq
+ * then a signal to deliver and the thread's rseq
  * area (`rseq_return`), when `signal_return_work` or `rseq_notify` says so;
  * then the debug registers (`debugreg_resume`) and a timed wake's record
  * (`waketime_return`). Before all of them come the penalty of charges past
@@ -100,7 +86,7 @@ static int leave_rcu(process_t *p, int locked)
  * keeps its bits for the next return. Not inline in `isr_leave`, whose
  * return with no work is the common one.
  */
-K_NOINLINE void isr_leave_work(isr_params_t *params, process_t *p, int locked)
+K_NOINLINE void isr_leave_work(isr_params_t *params, process_t *p)
 {
     unsigned int work = proc_work_take(p, WORK_EXIT), keep = 0;
     uint32_t flags;
@@ -108,10 +94,10 @@ K_NOINLINE void isr_leave_work(isr_params_t *params, process_t *p, int locked)
     int signalled = 0;
 
     if ((work & WORK_MEMHIGH) && p->memcg_high != 0) {
-        locked = leave_memhigh(p, locked);
+        leave_memhigh(p);
     }
     if (work & WORK_RCU) {
-        locked = leave_rcu(p, locked);
+        leave_rcu(p);
     }
     for (;;) {
         if (work & WORK_LOOP) {
@@ -122,10 +108,6 @@ K_NOINLINE void isr_leave_work(isr_params_t *params, process_t *p, int locked)
         }
         if (!signal_return_work(params) && !p->rseq_notify) {
             break;
-        }
-        if (locked) {
-            bkl_exit();
-            locked = 0;
         }
         was_in_call = p->in_syscall;
         p->in_syscall = 1;
@@ -160,8 +142,5 @@ K_NOINLINE void isr_leave_work(isr_params_t *params, process_t *p, int locked)
     }
     if (keep) {
         proc_work_set(p, keep);
-    }
-    if (locked) {
-        bkl_exit();
     }
 }
