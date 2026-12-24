@@ -16,6 +16,7 @@
 #include "../../rach2/sys/lib/kirq.h"
 
 extern int printf(const char *format, ...);
+extern long kheap_host_blocks;
 
 static unsigned failures;
 #define CHECK(x)                                                               \
@@ -2167,6 +2168,33 @@ static void detach_in_key(void)
     }
 }
 
+/**
+ * The second station goes beside a CONNECT: while it waits for the worker, and
+ * once it has run and before its handler has the lock again. The request ends
+ * with -ENODEV either way, and its record, the handler's until the CONNECT has
+ * begun and the station's after, is freed once, which AddressSanitizer and the
+ * count of blocks show.
+ */
+static void detach_in_connect(void)
+{
+    long blocks = kheap_host_blocks;
+    int after;
+
+    for (after = 0; after < 2; ++after) {
+        CHECK(nl80211_attach(WLAN2, &radio2, &band, &nd2, &table2, &station_ops) == 0);
+        rq_begin(NL80211_CMD_CONNECT, 0);
+        rq_u32(NL80211_ATTR_IFINDEX, 3);
+        rq_put(NL80211_ATTR_SSID, "lab", 3);
+        rq_put(NL80211_ATTR_IE, rsn, sizeof(rsn));
+        n_calls = 0;
+        *(after ? &detach_after_run : &detach_in_wait) = 1;
+        CHECK(rq_send() == -ENODEV);
+        CHECK(n_calls == (unsigned)after && (!after || last.kind == CALL_SCAN));
+        CHECK(!detach_in_wait && !detach_after_run && wlan_work_next_due() == 0);
+        CHECK(kheap_host_blocks == blocks);
+    }
+}
+
 /** A second interface: both listed, a request to it ended by its
  * detachment, and the attachment's refusals. */
 static void attachment(void)
@@ -2211,6 +2239,7 @@ static void attachment(void)
     nl80211_detach(WLAN2); /* again: nothing */
 
     detach_in_key();
+    detach_in_connect();
 
     k_memset(extra, 0, sizeof(extra));
     for (i = 0; i < MAX_STATIONS - 1; ++i) {

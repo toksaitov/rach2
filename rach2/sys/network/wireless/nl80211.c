@@ -1711,10 +1711,13 @@ static void conn_go(struct sta *s)
     (void)wlan_queue_work(&s->conn_work, 0);
 }
 
-/** Begin a CONNECT on the worker, unless one is already under way. */
+/** Begin the CONNECT at `*arg` on the worker, unless one is already under way.
+ * Once begun the record is the station's, which its end or `nl80211_detach`
+ * frees, and `*arg` is NULL, so that the handler frees none, whatever the hop's
+ * answer has become by the time it wakes. */
 static int connect_hop(struct sta *s, void *arg)
 {
-    struct conn *c = arg;
+    struct conn **own = arg, *c = *own;
     int rc;
 
     if (s->conn || s->connected) {
@@ -1724,6 +1727,8 @@ static int connect_hop(struct sta *s, void *arg)
     rc = conn_step(s);
     if (rc) {
         s->conn = 0;
+    } else {
+        *own = 0;
     }
     return rc;
 }
@@ -1818,10 +1823,8 @@ static int nl_connect(const struct genl_info *info)
         return rc;
     }
     c->step = CONN_AUTH;
-    rc = on_worker_at(s, connect_hop, c, join_due(s, c->want_bssid ? c->want : 0));
-    if (rc) {
-        kfree(c);
-    }
+    rc = on_worker_at(s, connect_hop, &c, join_due(s, c->want_bssid ? c->want : 0));
+    kfree(c);
     return rc;
 }
 
