@@ -10756,8 +10756,10 @@ static int bind_in_two(const struct bind_hold *h)
 }
 
 /** Put the bind `ask` in the tree, in one hold of the tree lock: its checks,
- * its record (`bind_place`) and, unless `two` says it comes later, its place
- * in the tree (`bind_join`), as Linux's `do_loopback` makes them under
+ * its record (`bind_place`) and, unless `two` says they come later, its hold
+ * on the source (`bind_hold_publish`), which the copies of it take theirs
+ * from (`vfs_mount_clone`), and its place in the tree (`bind_join`), as
+ * Linux's `do_loopback` makes them under
  * `namespace_sem`. For pivot_root the whole change of the mounts is in the
  * hold (`pivot_begin`, `pivot_finish`), begun in the walk sequence on success.
  * `*made` has the record, NULL when none was made. */
@@ -10773,6 +10775,7 @@ static int bind_change(const struct bind_ask *ask, int gone, int two, struct vfs
     }
     rc = bind_place(ask, gone, made);
     if (rc == 0 && !two) {
+        bind_hold_publish(ask->src ? &ask->src->hold : NULL, *made);
         rc = bind_join(ask, *made);
     }
     if (ask->pivot && rc == 0) {
@@ -11003,6 +11006,7 @@ static int tree_open_held(struct vfs_ref *sref, struct bind_source *src, int rec
         m = NULL;
     }
     if (rc == 0 && !two) {
+        bind_hold_publish(&src->hold, m);
         rc = bind_join(&ask, m);
     }
     vfs_tree_unlock();
