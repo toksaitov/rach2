@@ -229,6 +229,7 @@ int ext2_tx_room(struct ext2_mount *mount, uint32_t blocks, uint32_t revokes)
         broken("a release in a handle that is shared");
     }
     tx_end_all();
+    ext2_held_drop(mount, 1);
     tx.room = blocks;
     tx.revokes = revokes;
     return 1;
@@ -238,6 +239,7 @@ void ext2_tx_end(struct ext2_tx *t)
 {
     if (t->em && --tx.depth == 0) {
         tx_end_all();
+        ext2_held_drop(t->em, 1);
     }
     t->em = 0;
 }
@@ -277,6 +279,13 @@ int ext2_tx_dirty(struct ext2_mount *mount, struct bbuf *b, uint32_t at, uint32_
         return 0;
     }
     bcache_dirty(b);
+    return 1;
+}
+
+/** Each handle's changes are whole at its end, so all have one number. */
+uint32_t ext2_tx_tid(const struct ext2_mount *mount)
+{
+    (void)mount;
     return 1;
 }
 
