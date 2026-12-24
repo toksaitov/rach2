@@ -23,6 +23,10 @@
  * and tells the parent; when the leader ends last, it tells the parent
  * itself. A traced thread tells its tracer, stays a zombie and holds back
  * the end of its process until it is released.
+ *
+ * Under the debug shell the last thread of init, and of no other process, ends
+ * every other process, once it is known to be the last and before its own
+ * process's end goes on.
  */
 #define WAIT_QUEUE_HOSTTEST
 #include "proc/wait_queue.c"
@@ -64,7 +68,11 @@ static int root_released;
 static int adopted;
 static int notified;
 static int switches;
+static int others_ended;
 static int failures;
+
+volatile uint32_t init_pid;
+bool debug_shell_is_home;
 
 /** Count and print a failure when `condition` is false. */
 #define CHECK(condition, detail)                     \
@@ -339,6 +347,16 @@ void autogroup_exit(process_t *p)
     (void)p;
 }
 
+/** Count the end of every other process, which comes from a thread known to be
+ * the last, whose files are gone, before the process's own end goes on. */
+void proc_end_others(void)
+{
+    CHECK(child_group.live == 0 && closed && !session_ended && !adopted &&
+              child.state != PROC_ZOMBIE,
+          "init's last thread ends the others while it can still sleep");
+    others_ended++;
+}
+
 /** Check that the POSIX timers deleted are the child's process's. */
 void ptimer_delete_all(struct tgroup *tg)
 {
@@ -438,7 +456,7 @@ static void run_case(int files, int directory, int has_parent, int32_t status, i
     with_parent = has_parent;
     closed = cwd_released = root_released = adopted = notified = switches = vfork_released = 0;
     thread_released = ref_gets = dropped = loop_drained = irq_off = 0;
-    session_ended = ns_exited = unlisted = lock_dropped = 0;
+    session_ended = ns_exited = unlisted = lock_dropped = others_ended = 0;
     child.pid = 42;
     child.tgid = 42;
     child.tg = &child_group;
@@ -472,6 +490,8 @@ static void run_case(int files, int directory, int has_parent, int32_t status, i
     CHECK(child.in_syscall, "remaining teardown cannot be preempted");
     CHECK(notified == (has_parent && !quiet), "the parent is notified once");
     CHECK(vfork_released == 1, "a vfork parent is let go once");
+    CHECK(others_ended == (debug_shell_is_home && init_pid == child.tgid),
+          "only an init under the debug shell ends every other process");
     CHECK(loop_drained == 1 && !irq_off,
           "the loopback backlog is delivered once and interrupts are back on");
     CHECK(parent.state == (has_parent ? PROC_READY : PROC_BLOCKED),
@@ -550,7 +570,8 @@ static void two_thread_rows(void)
     CHECK(tracer_told == 2 && !notified, "and the whole process's end before its parent's");
 }
 
-/** Run the six cases and the rows of two threads; 0 when every check passed,
+/** Run the six cases, the ends under the debug shell of init and of another
+ * process, and the rows of two threads; 0 when every check passed,
  * 1 otherwise. */
 int main(void)
 {
@@ -560,6 +581,12 @@ int main(void)
     run_case(1, 1, 1, 0, 0);
     run_case(1, 1, 0, SIGKILL, 0);
     run_case(0, 0, 1, 0, 1);
+    init_pid = 42;
+    run_case(0, 0, 1, 0, 0);
+    debug_shell_is_home = 1;
+    run_case(0, 0, 1, 0, 0);
+    init_pid = 7;
+    run_case(0, 0, 1, 0, 0);
     two_thread_rows();
     if (!failures) {
         printf("exit-test: result: six cases passed, six waits completed\n");

@@ -1029,6 +1029,22 @@ static void dead_switch(void)
 }
 
 /**
+ * A thread that has ended and whose processor another takes without a switch
+ * (`sched_adopt`), as the debug shell's process 0 does, leaves its fair queue:
+ * its record goes, and nothing may select it again.
+ */
+static void dead_adopted(void)
+{
+    setup();
+    CHECK(fair_rqs[0].curr == &procs[0] && procs[0].se.on_rq, "the thread that ends is queued");
+    procs[0].state = PROC_ZOMBIE;
+    sched_adopt(&procs[1]);
+    CHECK(!procs[0].se.on_rq && !procs[0].run_queued, "an ended thread is on no queue");
+    CHECK(current_proc == &procs[1] && fair_rqs[0].curr == &procs[1] && procs[1].se.on_rq,
+          "and the adopted one is the processor's and its class's current thread");
+}
+
+/**
  * A processor's tick counts the whole ticks of its own clock since its last
  * count, rounded to the nearest: three after two were lost, none a quarter
  * tick later, and one, charged as user time, when the processor runs ring 3;
@@ -2822,6 +2838,7 @@ int main(int argc, char **argv)
     lifecycle();
     big_lock();
     dead_switch();
+    dead_adopted();
     sched_out_rows();
     accounting();
     accounting_held();
