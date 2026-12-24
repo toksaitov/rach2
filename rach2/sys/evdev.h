@@ -609,8 +609,8 @@ void evdev_sysfs_sync(void);
  * bytes, as far as it fits: `devices`, a record for each device published
  * in /sys, in the order of their inputN, as Linux's input_devices_seq_show
  * gives them, or `handlers`, the one handler, evdev. Returns the length of
- * the whole text, which may pass `cap`; a `cap` of 0 counts alone. Under
- * the big lock, which keeps `evdev_sysfs_sync` out. Defined in
+ * the whole text, which may pass `cap`; a `cap` of 0 counts alone. Takes
+ * the lock `evdev_sysfs_sync` holds, and so may sleep. Defined in
  * evdev_sysfs.c.
  */
 uint32_t evdev_proc_text(int file, char *buf, uint32_t cap);

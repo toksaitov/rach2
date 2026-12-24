@@ -20,6 +20,7 @@
 #include "../mm/usercopy.h"
 #include "../proc/ns.h"
 #include "../proc/process.h"
+#include "../proc/smp.h"
 #include "../virtio/virtio.h"
 
 struct vfio_device vfio_devices[VFIO_DEVICES_MAX];
@@ -27,15 +28,37 @@ int vfio_ndevices;
 struct vfio_group vfio_groups[VFIO_GROUPS_MAX];
 int vfio_ngroups;
 
-/** Count live assignment resources for /proc/stat under the big lock. */
-void vfio_resource_counts(uint32_t *counts)
+/** Whether a group is attached or in a container, or a device is open: words
+ * read without a lock, none of which is set until a program opens VFIO. */
+static int vfio_in_use(void)
 {
     int i;
+
+    for (i = 0; i < vfio_ndevices; i++)
+        if (vfio_devices[i].refs != 0)
+            return 1;
+    for (i = 0; i < vfio_ngroups; i++)
+        if (vfio_groups[i].attached != 0 || vfio_groups[i].container != NULL)
+            return 1;
+    return 0;
+}
+
+/** Count live assignment resources for /proc/stat: none, without a lock, while
+ * no program uses VFIO, and otherwise under the big lock, which guards the
+ * containers. */
+void vfio_resource_counts(uint32_t *counts)
+{
+    int i, big;
     struct vfio_container *c;
     struct vfio_dma *dma;
 
     for (i = 0; i < 5; i++)
         counts[i] = 0;
+    if (!vfio_in_use())
+        return;
+    big = !bkl_held();
+    if (big)
+        bkl_enter();
     for (i = 0; i < vfio_ndevices; i++)
         if (vfio_devices[i].refs != 0)
             counts[1]++;
@@ -52,6 +75,8 @@ void vfio_resource_counts(uint32_t *counts)
             }
         }
     }
+    if (big)
+        bkl_exit();
 }
 
 /* The device ids vfio-pci takes beside driver_override, as new_id adds them. */
@@ -466,6 +491,8 @@ int vfio_bind(struct vfio_device *d)
 
 int vfio_unbind(struct vfio_device *d)
 {
+    int driver, drvlink;
+
     if (!d->bound) {
         return -ENODEV;
     }
@@ -474,14 +501,17 @@ int vfio_unbind(struct vfio_device *d)
     }
     pci_unclaim(d->pci.bus, devfn_of(&d->pci), VFIO_DRIVER);
     d->bound = 0;
-    if (d->sys_driver > 0) {
-        sysfs_remove(d->sys_driver);
-    }
-    if (d->sys_drvlink > 0) {
-        sysfs_remove(d->sys_drvlink);
-    }
+    /* Taken out first: a removal may sleep, and a bind then makes new ones. */
+    driver = d->sys_driver;
+    drvlink = d->sys_drvlink;
     d->sys_driver = 0;
     d->sys_drvlink = 0;
+    if (driver > 0) {
+        sysfs_remove(driver);
+    }
+    if (drvlink > 0) {
+        sysfs_remove(drvlink);
+    }
     klog(KLOG_INFO, "vfio", "unbind: %s", d->name);
     return 0;
 }

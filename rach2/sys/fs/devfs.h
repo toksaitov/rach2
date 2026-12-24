@@ -80,6 +80,17 @@ int devfs_check(int block, uint32_t major, uint32_t minor, unsigned access);
  */
 int devfs_open(const char *name, int flags);
 
+/** Whether `name` is a device of the table that is always there, whose name,
+ * number and attributes `devfs_stat` and `devfs_owner` then give without the
+ * big lock, which guards the disk nodes, the registry and the presence of the
+ * others. Any context. */
+int devfs_name_fixed(const char *name);
+
+/** Whether an open of the device `name` needs no big lock either: /dev/null,
+ * zero, full, random and urandom, which keep no state of an open. The device
+ * policy judges under a lock of its own. Any context. */
+int devfs_opens_unlocked(const char *name);
+
 /**
  * The mode, device number and inode of /dev, for an empty `name`, or of the
  * device `name` present now: its type, a block device for a disk node or a

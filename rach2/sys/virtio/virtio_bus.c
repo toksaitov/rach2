@@ -103,15 +103,16 @@ static int32_t vb_show(void *obj, int arg, char *buf, uint32_t cap)
 static int32_t vb_show_uevent(void *obj, int arg, char *buf, uint32_t cap)
 {
     struct virtio_dev *d = (struct virtio_dev *)obj;
+    const char *driver = *(const char *const volatile *)&d->sys_driver;
     struct vb_emit e;
 
     (void)arg;
     e.buf = buf;
     e.cap = cap;
     e.len = 0;
-    if (d->sys_driver) {
+    if (driver) {
         vb_str(&e, "DRIVER=");
-        vb_str(&e, d->sys_driver);
+        vb_str(&e, driver);
         vb_str(&e, "\n");
     }
     vb_str(&e, "MODALIAS=");
@@ -177,11 +178,11 @@ static void vb_name(int devices, char *out, int cap)
 int virtio_bus_add(struct virtio_dev *d, int parent, uint16_t vendor)
 {
     char name[sizeof(d->bus_name)];
-    static const struct sysfs_attr attrs[] = {{"device", 0444u, vb_show, NULL},
-                                              {"vendor", 0444u, vb_show, NULL},
-                                              {"status", 0444u, vb_show, NULL},
-                                              {"modalias", 0444u, vb_show, NULL},
-                                              {"features", 0444u, vb_show, NULL}};
+    static const struct sysfs_attr attrs[] = {{"device", 0444u | SYSFS_SHOW_FREE, vb_show, NULL},
+                                              {"vendor", 0444u | SYSFS_SHOW_FREE, vb_show, NULL},
+                                              {"status", 0444u | SYSFS_SHOW_FREE, vb_show, NULL},
+                                              {"modalias", 0444u | SYSFS_SHOW_FREE, vb_show, NULL},
+                                              {"features", 0444u | SYSFS_SHOW_FREE, vb_show, NULL}};
     int dir, bus, devices, drivers, link, h = 0, i;
 
     if (parent < 0) {

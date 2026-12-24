@@ -274,7 +274,8 @@ static int32_t consoleblank_show(void *obj, int arg, char *buf, uint32_t cap)
 
 void blank_params_start(void)
 {
-    static const struct sysfs_attr attr = {"consoleblank", 0444u, consoleblank_show, NULL};
+    static const struct sysfs_attr attr = {"consoleblank", 0444u | SYSFS_SHOW_FREE,
+                                           consoleblank_show, NULL};
     int made, dir = sysfs_module_params("kernel", &made), h = -ENOENT;
 
     if (dir >= 0) {

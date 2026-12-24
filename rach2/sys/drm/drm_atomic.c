@@ -47,6 +47,36 @@ void drm_modeset_lock_nointr(struct drm_device *dev)
     mutex_lock(&dev->mode_lock);
 }
 
+/* The readers of a connector's files that wait for the commit lock, each to
+ * its next look. */
+static wait_queue_t plugged_wq;
+
+/** Whether the tick in `*arg` has come. */
+static int look_due(void *arg)
+{
+    return tick_count() >= *(const uint64_t *)arg;
+}
+
+int32_t drm_modeset_lock_plugged(struct drm_device *dev)
+{
+    uint64_t due;
+
+    if (mutex_held(&dev->mode_lock)) {
+        dev->mode_lock_depth++;
+        return 0;
+    }
+    while (!mutex_trylock(&dev->mode_lock)) {
+        if (*(volatile int *)&dev->unplugged) {
+            return -ENODEV;
+        }
+        due = tick_count() + 1u;
+        current_proc->wakeup_tick = due;
+        (void)wq_wait_event_nointr(&plugged_wq, look_due, &due);
+        current_proc->wakeup_tick = 0;
+    }
+    return 0;
+}
+
 void drm_modeset_unlock(struct drm_device *dev)
 {
     if (dev->mode_lock_depth != 0) {

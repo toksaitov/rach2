@@ -208,8 +208,8 @@ struct pci_identity {
 /** The identity of the function `key`, a place as `pci_nth_key` gives it, into
  * `*id`: true, or false for one that is not on the list. Reads no register, as
  * Linux answers from its `struct pci_dev`, since a read of the configuration
- * space takes a microsecond and, in a guest, an exit to the host. The caller
- * holds the big lock, under which the list changes. */
+ * space takes a microsecond and, in a guest, an exit to the host. The list has
+ * a lock of its own for this, so the caller needs none. */
 bool pci_identity(int key, struct pci_identity *id);
 
 /*

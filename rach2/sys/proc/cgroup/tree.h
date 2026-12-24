@@ -26,7 +26,12 @@ struct css_set {
  *
  * `cgroup_mutex` (`cgroup_lock`), which its holder may sleep with, is held by
  * every change of the tree, of a name and of the controllers given to the
- * children, with the big lock; a reader has either of the two.
+ * children, with the big lock; whoever must find the tree still has either of
+ * the two. A reader of the files has neither, but a reference to its group: it
+ * goes through `children` and `next` in a read section of RCU, compares names
+ * between `cgroup_names_begin` and `cgroup_names_retry`, and reads a word of a
+ * group, as `subtree` or `populated`, as it stands, as Linux's seq_show
+ * operations do.
  * `cgroup_threadgroup_rwsem` is held to read by a fork from its admission to
  * its success or failure (`group_can_fork`) and by a thread as it begins to end
  * (`cgroup_change_begin`), and to write by a migration (`cgroup_attach_lock`),
@@ -54,6 +59,7 @@ struct cgroup {
     int changed;                 /* It is on that list, which holds it. */
     unsigned int threads;        /* Live threads directly in this group. */
     unsigned int populated;      /* Live threads here and below. */
+    unsigned int subdirs;        /* Direct children. */
     unsigned int descendants;    /* Direct and indirect children. */
     unsigned int dying;          /* Removed descendants still being held. */
     unsigned int subtree;        /* Controllers distributed to the children. */
@@ -99,9 +105,19 @@ void cgroup_events_tell(void);
 /** Compare a terminated name with len bytes of a name. */
 int cgroup_name_eq(const char *name, const char *s, size_t len);
 
-/** Construct a child and give the tree the first reference. Under
- * `cgroup_mutex`. */
+/** Construct a child of `parent`, not yet in the tree, which the caller then
+ * puts there with `cgroup_link` or frees with `cgroup_discard`. Under
+ * `cgroup_mutex` and the big lock. */
 int cgroup_create(struct cgroup *parent, const char *name, struct cgroup **out);
+
+/** Put a group `cgroup_create` made, whose inodes are ready, in the tree,
+ * where readers find it at once, and give the tree the first reference. Under
+ * `cgroup_mutex`. */
+void cgroup_link(struct cgroup *group);
+
+/** Free a group `cgroup_create` made that was never in the tree. Under the
+ * big lock. */
+void cgroup_discard(struct cgroup *group);
 
 /** Remove an empty leaf and drop the tree's reference. Under
  * `cgroup_mutex`. */
@@ -110,12 +126,18 @@ int cgroup_remove(struct cgroup *group);
 /** The run time of the threads in `group` and below it since each began, in
  * nanoseconds, summed over the groups as Linux's cgroup_rstat_flush gathers
  * it for a reader, since a charge counts it in the thread's own group alone.
- * Under `cgroup_mutex` or the big lock. */
+ * The caller holds the group. */
 uint64_t cgroup_cpu_ns(const struct cgroup *group);
 
 /** Give a group another name, which the caller has checked. Under
  * `cgroup_mutex`. */
 void cgroup_rename(struct cgroup *group, const char *name);
+
+/** Begin a read of groups' names beside a rename, and ask whether one came
+ * between, after which the reader reads them again, as Linux's kernfs reads
+ * names under `kernfs_rename_lock`. Any context. */
+uint32_t cgroup_names_begin(void);
+int cgroup_names_retry(uint32_t seq);
 
 /** Return the closest common ancestor of two groups. */
 struct cgroup *cgroup_common(struct cgroup *a, struct cgroup *b);

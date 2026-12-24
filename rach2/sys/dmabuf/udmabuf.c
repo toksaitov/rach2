@@ -244,7 +244,7 @@ static int udma_dir(int parent, const char *name, int len, int *made)
  * Return 0, or -errno with additions undone. */
 static int udma_sysfs(void)
 {
-    static const struct sysfs_attr dev = {"dev", 0444u, udma_show, NULL};
+    static const struct sysfs_attr dev = {"dev", 0444u | SYSFS_SHOW_FREE, udma_show, NULL};
     int made[6] = {0, 0, 0, 0, 0, 0};
     int cls, virt, misc, dir, h, i;
 

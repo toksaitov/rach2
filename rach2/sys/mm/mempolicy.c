@@ -425,8 +425,9 @@ long sys_set_mempolicy(isr_params_t *params)
 {
     int mode = (int)SC_ARG(params, 0);
     unsigned long nodes[VM_NODES_WORDS];
-    struct vm_policy *pol = NULL;
+    struct vm_policy *pol = NULL, *old;
     uint16_t mflags;
+    uint32_t flags;
     int rc;
 
     rc = mode_split(&mode, &mflags);
@@ -439,8 +440,11 @@ long sys_set_mempolicy(isr_params_t *params)
     if (rc != 0) {
         return rc;
     }
-    vm_policy_put(current_proc->mempolicy);
+    flags = task_lock(current_proc);
+    old = current_proc->mempolicy;
     current_proc->mempolicy = pol;
+    task_unlock(current_proc, flags);
+    vm_policy_put(old);
     return 0;
 }
 

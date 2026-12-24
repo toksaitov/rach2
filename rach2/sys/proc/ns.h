@@ -167,7 +167,8 @@ struct utsns {
     char domainname[65];
 };
 
-/** Held for the store of a host or domain name and for the copy of both. */
+/** Guards the names of every UTS namespace, as Linux's uts_sem does: a
+ * sethostname writes one beside a uname that copies it (`uts_names`). */
 extern struct spinlock uts_lock;
 
 struct ipcns {
@@ -411,7 +412,7 @@ struct pid_nums {
 /** Make `*n` the numbers of the id `kid`, a record's or those a group or a
  * session keeps of a reaped one (`pid_seen`), and drop those `*n` had; none
  * for 0, an id in the first namespace, or one with no numbers. The caller
- * holds the lock of whoever has `*n`. */
+ * keeps other changes of `*n` out; readers need nothing. */
 void pid_nums_set(struct pid_nums *n, uint32_t kid);
 
 /** The number of `kid` whose numbers are `*n` as the current process sees
