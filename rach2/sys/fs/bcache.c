@@ -755,12 +755,19 @@ static int journal_bars(const struct bbuf *b)
     return b->dirty ? b->kept != 0 : pinned(b);
 }
 
+/** Whether the changes of `b` are told by the sector: its device has a journal,
+ * or had one when `b` went dirty. */
+static int in_sectors(const struct bbuf *b)
+{
+    return b->dev->journal_wrote || b->owed;
+}
+
 /** Mark `sectors` of `b` changed, and `b` dirty, unless its device's journal
  * keeps all of them; `wb_lock` and `cache_spin` are held. On a device without a
  * journal the whole buffer is dirty. */
 static void sectors_dirty(struct bbuf *b, uint32_t sectors)
 {
-    if (b->dev->journal_wrote || b->owed) {
+    if (in_sectors(b)) {
         b->owed |= sectors & valid_sectors(b) & ~b->kept;
         if (!b->owed) {
             b->touched = ++marks;
@@ -1145,7 +1152,7 @@ static int barred(struct bbuf *b)
  * held. */
 static void fit_go(const struct bbuf *b)
 {
-    if (b != fill_keep && !journal_bars(b) && (!b->dirty || !write_barred(b))) {
+    if (b != fill_keep && !b->kept && (b->dirty ? !write_barred(b) : !b->journal)) {
         fit_gos++;
     }
     stat_ready++;
@@ -4608,15 +4615,20 @@ static int mark(struct bbuf *b, uint32_t sectors, int tag, uint64_t owner, int l
     flags = cache_lock();
     first = ndirty == 0;
     was = b->dirty;
-    sectors_dirty(b, sectors);
-    if (!b->dirty) {
-        cache_unlock(flags);
-        wb_give();
-        return 0;
+    if (!in_sectors(b)) {
+        set_dirty(b);
+    } else {
+        sectors_dirty(b, sectors);
+        if (!b->dirty) {
+            cache_unlock(flags);
+            wb_give();
+            return 0;
+        }
     }
     first = first && ndirty > 0;
     if (tag) {
-        b->mixed = was && (b->mixed || b->owner != owner) && (valid_sectors(b) & ~sectors) != 0;
+        b->mixed = sectors != WHOLE_BUFFER && was && (b->mixed || b->owner != owner) &&
+                   (valid_sectors(b) & ~sectors) != 0;
         b->owner = b->mixed ? 0 : owner;
         b->level = level;
         b->entry = 0;
