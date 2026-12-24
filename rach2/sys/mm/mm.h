@@ -443,10 +443,11 @@ uint32_t mm_ptl_lock(struct mm *mm);
 /** Give back the page-table lock `mm_ptl_lock` took. */
 void mm_ptl_unlock(struct mm *mm, uint32_t flags);
 
-/** Release the files whose last region went (`vm_file_reap`), under the big
- * lock, which their release needs, unless the calling thread holds a
- * regions' lock: a release may unmap a device object's pages from every
- * space (`paging_zap_device`), which takes their locks. May sleep. */
+/** Release the files whose last region went (`vm_file_reap`), each under the
+ * big lock unless its release needs none (`ends_unlocked`). Does nothing
+ * when the calling thread holds a regions' lock, since a release may unmap a
+ * device object's pages from every space (`paging_zap_device`), which takes
+ * their locks. May sleep. */
 void mm_reap(void);
 
 struct process;

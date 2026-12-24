@@ -329,7 +329,8 @@ void mm_ptl_unlock(struct mm *mm, uint32_t flags)
  * write a file back under the file's lock, which comes before them. */
 void mm_reap(void)
 {
-    int taken;
+    struct vm_file *f;
+    int taken = 0;
 
     if (!vm_file_dead()) {
         return;
@@ -337,11 +338,16 @@ void mm_reap(void)
     if (current_proc && (current_proc->mmap_holds[0].mm || current_proc->mmap_holds[1].mm)) {
         return;
     }
-    taken = !bkl_held();
-    if (taken) {
-        bkl_enter();
+    while ((f = vm_file_reap()) != NULL) {
+        if (f->ends_unlocked && taken) {
+            bkl_exit();
+            taken = 0;
+        } else if (!f->ends_unlocked && !bkl_held()) {
+            bkl_enter();
+            taken = 1;
+        }
+        f->release(f);
     }
-    vm_file_reap();
     if (taken) {
         bkl_exit();
     }

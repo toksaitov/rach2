@@ -619,6 +619,13 @@ int swap_cache_has(uintptr_t phys)
     return _cache_slot && f < _cache_frames && *(volatile uint32_t *)&_cache_slot[f] != 0;
 }
 
+int swap_cache_is(uintptr_t phys, swap_slot_t s)
+{
+    size_t f = phys / PAGE_SIZE;
+
+    return _cache_slot && f < _cache_frames && *(volatile uint32_t *)&_cache_slot[f] == s;
+}
+
 int swap_cache_exclusive(uintptr_t phys)
 {
     uint32_t f = (uint32_t)(phys / PAGE_SIZE), flags;

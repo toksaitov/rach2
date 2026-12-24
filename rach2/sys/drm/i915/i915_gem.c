@@ -677,6 +677,7 @@ struct drm_i915_gem_object *i915_gem_object_alloc(struct drm_i915_private *i915,
     }
     drm_gem_object_init(&i915->drm, &obj->base, size, &i915_gem_object_funcs);
     vm_spaces_init(&obj->spaces);
+    shmem_init(&obj->pages);
     obj->pages.size = size;
     obj->read_domains = I915_GEM_DOMAIN_CPU;
     obj->write_domain = I915_GEM_DOMAIN_CPU;
