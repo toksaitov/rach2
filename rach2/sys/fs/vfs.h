@@ -1175,7 +1175,7 @@ struct pivot_old {
  * mount-table path in VFS_PATH_MAX bytes. Return 0 for other paths, with
  * `*kept` NULL, or a negative errno with no reference, copy or lock held.
  * Flags are VFS_WALK_LOCK and the VFS_WALK_ ones for descriptor links
- * above. The caller holds the big lock.
+ * above. The caller does not hold the tree lock; may sleep.
  */
 int vfs_resolve_fd(const char *path, int flags, struct vfs_ref *out, char *fd_path,
                    struct fd_kept **kept);
