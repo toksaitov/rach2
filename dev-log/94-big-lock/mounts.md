@@ -1,10 +1,10 @@
 # Mounts, unmounts and namespaces without the big lock
 
-The rest of 94-5.3 and step 94-9.8 of [the plan](plan.md) (#6930), written on 24 December 2026 and read beside Linux 6.18.67, whose lines are of `fs/namespace.c`. The code is on `later/mounts`, be1c2e29e, over the fourteenth system, 6f41557f5, and joined with the seventeenth on `later/mounts-seventeenth`, ea456ed90 ([below](#over-the-seventeenth-system)). It is not installed and has not run on the LENOVO.
+The rest of 94-5.3 and step 94-9.8 of [the plan](plan.md) (#6930), written on 24 December 2026 and read beside Linux 6.18.67, whose lines are of `fs/namespace.c`. The code is on `later/mounts`, be1c2e29e, over the fourteenth system, 6f41557f5, and joined with the seventeenth system, 442ca3d0d, by way of `later/mounts-seventeenth`, ea456ed90 ([below](#over-the-seventeenth-system)).
 
 * **`mount`, `umount2`, `pivot_root`, `unshare`, `setns` and a `clone` with new namespaces run without the big lock**, native and i386. A start of a sandbox took it 54 times in the first four, for 177 us; now it takes it 8 times, for 2 us, all for names inside `/proc`.
 * **The tree of mounts has a lock of its own**, as Linux's has: a mutex that a change holds from its checks to its end, and a spinlock under it for what a reader follows.
-* **One start is as fast as before**, about 0.4 ms. Four at once take 14% less time each.
+* **A start is not faster for it.** It holds the big lock less, so what gains is another program that waits for the lock.
 * **Three races were forced**, on x86-64 and i686, with the protection and without it. Without it two of them stop the kernel, hang it or give a program a namespace without its mounts, and the third leaves two mounts side by side at one place. With it nothing was wrong.
 
 ## The count
@@ -21,7 +21,7 @@ Holds of the big lock in one start of a sandbox of bubblewrap's shape (`sandbox`
 
 The 8 are the walks to names inside `/proc`, such as `/proc/sys`, which a sandbox binds over itself. A walk that ends without the big lock on such a name needs a new step in the walker, for a quarter of a microsecond each. `chdir` was not part of the task.
 
-A start alone took 394, 410 and 416 us before and 379, 394 and 412 after, in three rounds in turn. Four at once took 377, 395 and 395 us a start before and 321, 357 and 324 after.
+On the fourteenth a start alone took 394, 410 and 416 us before and 379, 394 and 412 after, in three rounds in turn. Four at once took 377, 395 and 395 us a start before and 321, 357 and 324 after. Over the sixteenth system, in four rounds in turn on a busy host, loop s measured 341 us before and 344 after for one alone, and 362 and 320 for four at once with a wide spread. So neither shows a faster start.
 
 ## What each lock guards
 
@@ -50,7 +50,7 @@ A start alone took 394, 410 and 416 us before and 379, 394 and 412 after, in thr
 
 ## The races, forced once
 
-[windows.py](mounts/windows.py) puts a wait of 300 us into the window and a word that leaves the protection out, and [race.c](mounts/race.c) runs the load for some seconds, once for each cell.
+[windows.py](mounts/windows.py) puts a wait into the window, of 300 us in these runs, and a word that leaves the protection out, and [race.c](mounts/race.c) runs the load for some seconds, once for each cell.
 
 | Race | With the protection | Without it, x86-64 | Without it, i686 |
 |---|---|---|---|
@@ -73,7 +73,21 @@ The first figure of the second column is x86-64's, the other i686's.
 * **A tmpfs has locks of its own there**, and the list of files that may go to swap has a spinlock. So a file's bytes need the big lock no more at the end of a tmpfs, and `bytes_free` is gone.
 * **A mount's target on a tmpfs** is held by its directory's lock, as on ext2, where it was held by the mount's namespace lock.
 
-The 407 answers are the same on x86-64, i686 and the lock checker's kernel, and `stress.c` ran once on each: no wrong answer, no report. The three races were not forced again. A start of a sandbox takes 223 us in place of 410, and four at once 240 us a start in place of 314, one run of each kernel after the other.
+The 407 answers are the same on x86-64, i686 and the lock checker's kernel, and `stress.c` ran once on each: no wrong answer, no report. One run of each kernel after the other gave a start of a sandbox 223 us in place of 410; four rounds in turn did not bear that out ([above](#the-count)).
+
+**Three places still counted on the big lock**, which loop s found as the second reader and repaired in 442ca3d0d. The look-up of a bind's or a mount's place in `/dev` and `/sys`, forced for `/dev`, read an entry that root had just removed and stopped the kernel within 0.1 s. The attributes of a device, a terminal and an entry made under `/dev` were read without the lock of their tables. A bind made in two holds of the tree lock, beside a KRFFS, could go on a mount that a lazy unmount had just taken off.
+
+**The three races, forced again.** With the locks nothing was wrong, on x86-64 and i686. Without them two mounts at one place and the `setns` went wrong as before (loop s, on 442ca3d0d). The walk beside an unmount did not, in the first 5 s. That was chance: a second run stopped the kernel after 0.5 s, and one on the closed system, 7a1407dea, after 0.46 s. What is rarer is a walk that goes on into the mount: 17 in 4,500 unmounts, where the mounts over the fourteenth had 180 in 200. Of the 87 walks that came late in that run, `tmpfs_hold_unless_gone` refused 70, whose node the unmount had freed already. It cannot refuse one that comes while the unmount goes on, so the check of `vfs_enter` is still what protects, in `walk_grab` and in `covering_enter`.
+
+So the window now waits for the unmount itself, 2 ms at most, and nearly every walk in it comes late. On 7a1407dea, x86-64, once each:
+
+| | Result |
+|---|---|
+| with the checks | 15,632 mounts, 0 wrong; of 10,847 walks counted, 10,443 came late, of which 10,381 were refused and 62 were waited for by the unmount |
+| without the check in `walk_grab` (`race.nograb`) | the kernel stops after 0.76 s on the memory of a freed node |
+| without it in `covering_enter` too (`race.nowalk`) | the kernel stops after 0.70 s in the heap |
+
+The walks of this case begin at a path. One that begins at an open directory enters its mount by another step, which the case does not reach.
 
 **A bind waits for a rename of a directory** on its source's file system (`vfs_rename_settle`), and a rename above a mount waits for the tree lock. The seventeenth brings tmpfs under that rule. A bind beside a program that renames such a directory without a pause, and others that mount as fast as they can, takes 865 us on average, and 88 without the renames. Nothing we know does that. Linux's bind waits for no rename.
 

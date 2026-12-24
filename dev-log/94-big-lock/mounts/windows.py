@@ -2,17 +2,23 @@
 
 Run it at the top of a clean checkout of later/mounts, build the x86-64 kernel,
 and take the edits out again with `git checkout rach2`. No branch takes them. A
-word on the kernel's line opens a window of 300 us, and a second one leaves the
-protection there out:
+word on the kernel's line opens a window, and a second one leaves the protection
+there out:
 
-    race.walk  race.nowalk   between a walk's finding a mount and its entry
+    race.walk  race.nowalk   between a walk's finding a tmpfs and its entry, at
+               race.nograb   the two places where a walk enters a mount:
+                             `covering_enter` and `walk_grab`; race.nograb
+                             leaves the check out at the second alone
     race.two   race.notwo    between a mount's look for another at its place and
                              its record, and again before it is made active;
                              without the tree lock and the directory's
     race.end   race.noend    between the reading of another process's namespace
                              and the reference to it
 
-The log has the first times that a window mattered.
+The first window waits for the unmount itself, 2 ms at most: until it has begun
+at `walk_grab`, and until the tmpfs has ended at `covering_enter`. The others
+are 300 us long. The log has the first times that a window mattered, and for the
+walks their counts after each 500 unmounts.
 """
 def sub(p, pairs):
     s = open(p).read()
@@ -60,36 +66,83 @@ int walk_gate_armed(void)
 ''')])
 V = 'rach2/sys/fs/vfs.c'
 sub(V, [
+('#include "walkseq.h"\n', '#include "walkseq.h"\n#include "../udelay.h"\n'),
 ('''    *m = mount_covering(mnt, node);
     rc = *m ? vfs_enter(*m) : 0;
     rcu_read_unlock();''', '''    *m = mount_covering(mnt, node);
-    rc = *m ? race_enter(*m) : 0;
+    rc = *m ? race_enter(*m, 0) : 0;
     rcu_read_unlock();'''),
-('/** The mount covering `node` of `mnt` (`mount_covering`), entered, into `*m`,', '''static int race_enter(struct vfs_mount *m)
-{
-    int rc = 0;
+('/** The mount covering `node` of `mnt` (`mount_covering`), entered, into `*m`,', '''/* The walks that came to an entry in `covering_enter` and in `walk_grab`, those
+ * for which the unmount had begun by then, those of them that were refused, and
+ * those that went on. */
+static struct { unsigned came, late, refused, on; } race_at[2];
 
-    race_window("race.walk");
-    if (race("race.nowalk")) {
-        mount_visit(m);
-        if (m->state != VFS_ACTIVE) {
-            race_hit("a walk goes on into a mount that has ended, state", m->state);
-        }
-        return 0;
+/** Whether the calling walk's entry goes without its check at `grab`. */
+static int race_bare(int grab)
+{
+    return race("race.nowalk") || (grab && race("race.nograb"));
+}
+
+/** `vfs_enter` with the window before it, for the reader processes alone. */
+static int race_enter(struct vfs_mount *m, int grab)
+{
+    int i, late, rc = 0;
+
+    if (!race("race.walk") || m->type != &vfs_tmpfs_type || !m->parent || current_proc->pid == 1) {
+        return vfs_enter(m);
     }
-    rc = vfs_enter(m);
-    if (rc && race("race.walk")) {
-        race_hit("a walk is refused a mount that ends, state", m->state);
+    for (i = 0; i < 2000 && (grab ? m->state == VFS_ACTIVE : m->root != NULL); i++) {
+        k_udelay(1);
+        k_barrier();
+    }
+    late = m->state != VFS_ACTIVE;
+    if (race_bare(grab)) {
+        mount_visit(m);
+    } else {
+        rc = vfs_enter(m);
+    }
+    race_at[grab].came++;
+    race_at[grab].late += late != 0;
+    race_at[grab].refused += rc != 0;
+    race_at[grab].on += late && rc == 0;
+    if (late && race_bare(grab)) {
+        race_hit(grab ? "walk_grab goes on into a mount that ends, state"
+                      : "covering_enter goes on into a mount that ends, state", m->state);
+        current_proc->race_late = grab;
     }
     return rc;
 }
 
 /** The mount covering `node` of `mnt` (`mount_covering`), entered, into `*m`,'''),
-('''    const struct vfs_ops *ops = at->mnt->type->ops;
+('    if (vfs_enter(at->mnt) != 0) {\n        return 0;',
+ '    if (race_enter(at->mnt, 1) != 0) {\n        return 0;'),
+('''    rcu_read_unlock();
+    w->mode = WALK_KEEPS;
+    if (all && (!check''', '''    rcu_read_unlock();
+    if (current_proc->race_late) {
+        current_proc->race_late = 0;
+        synchronize_rcu(); /* what the unmount freed is gone now */
+    }
+    w->mode = WALK_KEEPS;
+    if (all && (!check'''),
+('''static void mount_remove(struct vfs_mount *m)
+{
+    struct vfs_mount *parent;
+    void *covered;
+''', '''static void mount_remove(struct vfs_mount *m)
+{
+    static unsigned ended;
+    struct vfs_mount *parent;
+    void *covered;
+    int i;
 
-    if (vfs_enter(at->mnt) != 0) {''', '''    const struct vfs_ops *ops = at->mnt->type->ops;
-
-    if (race_enter(at->mnt) != 0) {'''),
+    ended += race("race.walk") != 0;
+    for (i = 0; ended != 0 && ended % 500 == 0 && i < 2; i++) {
+        klog(KLOG_WARN, "race", "%u unmounts, %s: %u walks, %u late, %u refused, %u late and went on",
+             ended, i ? "walk_grab" : "covering_enter", race_at[i].came, race_at[i].late,
+             race_at[i].refused, race_at[i].on);
+    }
+'''),
 ('''        rc = covered_already(tref, nameless, ask->canon, st, &ask->making);
     }
     if (rc == 0) {
@@ -125,6 +178,7 @@ sub(V, [
     }
 '''),
 ])
+sub('rach2/sys/proc/process.h', [('    uint32_t pid;           /* Thread ID', '    int race_late; /* it entered a mount whose unmount had begun */\n    uint32_t pid;           /* Thread ID')])
 sub('rach2/sys/proc/ns.c', [
 ('''    struct ns_common *c = NULL;
     uint32_t flags = task_lock(p);
