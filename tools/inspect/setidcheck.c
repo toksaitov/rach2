@@ -1987,15 +1987,15 @@ static int trusted_text_matches(const struct image *im, const char *path, const 
 
 /* The volumes the reader reads: the feature words, compatible, incompatible
    and read-only, that extprofile.sh gives each type, and the inode size
-   that goes with them, 0 for 128 or 256. */
+   that goes with them, 0 for 128 or 256. The first two are ext2, now and
+   before it had extra_isize, and the others ext3 and ext4. */
 static const struct {
-    const char *type;
     unsigned long compat, incompat, ro_compat, inode_size;
 } ext2_profiles[] = {
-    {"ext2", 0x10, 0x2, 0x43, 256},
-    {"ext2", 0x10, 0x2, 0x3, 0},
-    {"ext3", 0x34, 0x2, 0x3, 256},
-    {"ext4", 0x1034, 0x22c2, 0x46b, 256},
+    {0x10, 0x2, 0x43, 256},
+    {0x10, 0x2, 0x3, 0},
+    {0x34, 0x2, 0x3, 256},
+    {0x1034, 0x22c2, 0x46b, 256},
 };
 
 /* The largest regular file whose bytes the reader keeps. The checks read
