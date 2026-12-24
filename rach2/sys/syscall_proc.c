@@ -9075,27 +9075,25 @@ static int32_t mmap_file_make(const fd_entry_t *e, int shared, struct shmem *sh,
  * shared mapping of a file in memory is VM_SHARED, the file's own pages; a
  * descriptor that fails `filemap_check` is not mapped. A shared mapping of a
  * file on ext2 is VM_SHARED too, the file's pages in memory, which its stores
- * are written back from (`filemap_disk_shared`):
- * ext2's inode number names one file for as long as anything holds it, which
- * is what the pages are found by. Private tmpfs and ext2 mappings borrow
- * those same pages until their first store makes a copy. A shared mapping
- * of a tmpfs or ext2 file through a descriptor open for writing fails with
- * EBUSY while the file backs a loop device, as write(2) to the file does.
- * A shared mapping of a file of another disk file system, whose inode
- * numbers follow names, is served as a private one when it is read-only,
- * which reads the same bytes, and fails with ENODEV when it may be written.
- * The rights mprotect may never give the mapping are marked (`mmap_never`).
- * A file of memfd_secret maps as `mmap_secret` says, and a file in memory
- * shared as `mmap_writable` says. The file's path is built at each reading
- * of /proc/PID/maps (`procfs_maps_names`), as Linux's d_path at that read. A
- * file on ext2 is aligned as MAP_THP_FILE, as
- * Linux's ext2 and ext4 align theirs and its overlay does not. A FUSE file
- * that passes through to a backing file maps that file in its place
- * (`fuse_map_backing`), as Linux's `backing_file_mmap` does, keeping the
- * noexec of the FUSE mount. A file of an overlay maps the pages of the file
- * behind it (`filemap_mapped`), and the overlay's mount and the descriptor
- * alone say what the mapping may do. Called without the big lock
- * (`mmap_file_make`).
+ * are written back from (`filemap_disk_shared`): ext2's inode number names one
+ * file for as long as anything holds it, which is what the pages are found by.
+ * Private tmpfs and ext2 mappings borrow those same pages until their first
+ * store makes a copy. A shared mapping of a tmpfs or ext2 file through a
+ * descriptor open for writing fails with EBUSY while the file backs a loop
+ * device, as write(2) to the file does. A shared mapping of a file of another
+ * disk file system, whose inode numbers follow names, is served as a private
+ * one when it is read-only, which reads the same bytes, and fails with ENODEV
+ * when it may be written. The rights mprotect may never give the mapping are
+ * marked (`mmap_never`). A file of memfd_secret maps as `mmap_secret` says, and
+ * a file in memory shared as `mmap_writable` says. The file's path is built at
+ * each reading of /proc/PID/maps (`procfs_maps_names`), as Linux's d_path at
+ * that read. A file on ext2 is aligned as MAP_THP_FILE, as Linux's ext2 and
+ * ext4 align theirs and its overlay does not. A FUSE file that passes through
+ * to a backing file maps that file in its place (`fuse_map_backing`), as
+ * Linux's `backing_file_mmap` does, keeping the noexec of the FUSE mount. A
+ * file of an overlay maps the pages of the file behind it (`filemap_mapped`),
+ * and the overlay's mount and the descriptor alone say what the mapping may do.
+ * Called without the big lock (`mmap_file_make`).
  */
 static int32_t mmap_file(fd_entry_t *e, int shared, struct map_source *src)
 {
