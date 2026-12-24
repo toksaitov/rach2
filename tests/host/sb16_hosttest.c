@@ -25,6 +25,7 @@ static int callback_count;
 static int immediate_irq;   /* the 8th DSP byte completes a block at once */
 static uint32_t dma_offset; /* bytes already played in the current half */
 static int interrupts_enabled = 1;
+static int irq_waits; /* the card's interrupt came with interrupts off */
 static int stream_periods;
 static int dma_half; /* the half of the buffer the model's DMA reads */
 static uint8_t commands[32];
@@ -46,6 +47,8 @@ audio_driver_t *audio = &sb16_driver;
         }                                       \
     } while (0)
 
+static void model_irq(void);
+
 /** Save and mask the model's interrupts, including nested callback calls. */
 uint32_t kirq_save(void)
 {
@@ -55,17 +58,28 @@ uint32_t kirq_save(void)
     return flags;
 }
 
-/** Restore the model's interrupt flag. */
+/** Restore the model's interrupt flag, and deliver the interrupt that came
+ * while it was clear, as a processor does. */
 void kirq_restore(uint32_t flags)
 {
     interrupts_enabled = (int)flags;
+    if (interrupts_enabled && irq_waits) {
+        irq_waits = 0;
+        model_irq();
+    }
 }
 
-/** Deliver an interrupt with the processor's interrupt flag masked. */
+/** Raise the card's interrupt: delivered with the processor's interrupt flag
+ * clear, now, or once the flag is set again. */
 static void model_irq(void)
 {
-    uint32_t flags = kirq_save();
+    uint32_t flags;
 
+    if (!interrupts_enabled) {
+        irq_waits = 1;
+        return;
+    }
+    flags = kirq_save();
     sb16_irq_handler(NULL);
     kirq_restore(flags);
 }
@@ -566,11 +580,12 @@ static void capture_half(int half)
  * stopped. Each half the interrupt refills joins the stream after the two
  * primed halves, so the stream is the scale as the device plays it. The
  * wait begins with interrupts off, so that no refill between the command's
- * test and the halt is missed.
+ * test and the halt is missed, and lets them in as the halt does.
  */
 void idle_wait_irq_off(void)
 {
     CHECK(!interrupts_enabled, "the scale's wait begins with interrupts off");
+    interrupts_enabled = 1;
     if (!scale_captured) {
         capture_half(0);
         capture_half(1);
@@ -581,6 +596,7 @@ void idle_wait_irq_off(void)
         model_irq();
         capture_half(1 - dma_half);
     }
+    interrupts_enabled = 0;
     kernel_ticks++;
 }
 

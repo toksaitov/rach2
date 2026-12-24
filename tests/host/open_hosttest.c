@@ -4035,11 +4035,11 @@ static void open_last_slot(void)
     row_end();
 }
 
-/** While a close's release sleeps, its descriptor is closed to a lookup,
- * and a dup2 onto it gives the number a new entry holding the copy and
- * leaves the entry to the release, as Linux's dup2 finds the slot empty
- * once a close has taken the file out. The copy, which names no
- * description, is closed again. */
+/** While a close's release sleeps, its descriptor's slot is free, since a
+ * close takes the entry out of the table before the description ends, as
+ * Linux's does before its `fput`: a lookup finds nothing, and a dup2 onto the
+ * number fills the slot. The copy, which names no description, is closed
+ * again. */
 static void release_closed(void)
 {
     fd_entry_t *was = fd_slot(proc.fds, releasing);
@@ -4047,12 +4047,12 @@ static void release_closed(void)
 
     k_memset(&copy, 0, sizeof(copy));
     copy.type = FD_TYPE_CONSOLE;
-    check(fd_get(proc.fds, releasing) == NULL && (was->flags & FD_FLAG_RELEASING),
-          "a descriptor being released is closed to lookups");
-    check(dup_clear(releasing, &copy) == 0 && fd_slot(proc.fds, releasing) != was &&
+    check(fd_get(proc.fds, releasing) == NULL && was->type == FD_TYPE_NONE && !was->ofd,
+          "a descriptor being released has left the table");
+    check(dup_clear(releasing, &copy) == 0 &&
               fd_get(proc.fds, releasing) == fd_slot(proc.fds, releasing) &&
-              fd_slot(proc.fds, releasing)->type == FD_TYPE_CONSOLE && was->type == FD_TYPE_FILE,
-          "dup2 onto a descriptor being released publishes the copy in a new entry");
+              fd_slot(proc.fds, releasing)->type == FD_TYPE_CONSOLE,
+          "dup2 onto the number beside the release fills the slot");
     fd_free(proc.fds, releasing);
 }
 
@@ -4076,7 +4076,7 @@ static void close_sleeping(void)
 }
 
 /** The call of a third thread that held `releasing` ends while the release
- * the second one began sleeps: the release is left to the second. */
+ * the second one began sleeps: it finds the slot free and releases nothing. */
 static void third_call_ends(void)
 {
     process_t *self = current_proc;
@@ -4085,8 +4085,8 @@ static void third_call_ends(void)
     hold_fd(&third, releasing);
     fd_holds_release();
     current_proc = self;
-    check(fd_slot(proc.fds, releasing)->type == FD_TYPE_FILE && fd_slot(proc.fds, releasing)->ofd,
-          "a release under way is not begun again");
+    check(fd_slot(proc.fds, releasing)->type == FD_TYPE_NONE && !fd_slot(proc.fds, releasing)->ofd,
+          "a call that ends beside the release finds the slot free");
 }
 
 /** A close leaves a descriptor another thread's call holds to that call, and
