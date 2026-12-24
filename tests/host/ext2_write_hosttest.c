@@ -1542,6 +1542,37 @@ static void wide_rows(void)
     free(made);
 }
 
+/** A file that grows inside the block it ends in, with a commit after each
+ * write and nobody's sync: a stop finds every byte its size covers. */
+static void grow_rows(void)
+{
+    static const int blocks[] = {4096, 1024};
+    struct file *f = &files[0];
+    int k, i, rc;
+
+    for (k = 0; k < 2; k++) {
+        uint8_t *made = volume_make(blocks[k], 24);
+
+        volume_mount(made, "grow");
+        user_fill(100);
+        check(file_write(f, 0, 100) == 100, "the first write");
+        commit_judged();
+        for (i = 0; i < 40; i++) {
+            uint32_t len = 1 + roll(300), at = i % 4 == 3 ? f->size - 50 : f->size + roll(2) * 30;
+
+            user_fill(len + 50);
+            rc = file_write(f, at, len + 50);
+            check(rc == (int)len + 50, "a write of %u bytes at %u: %d", len + 50, at, rc);
+            commit_judged();
+            check(file_equal(medium, f), "%u bytes: the size is on the medium before the bytes",
+                  f->size);
+        }
+        sound(medium, "a file that grew by small writes");
+        volume_unmount();
+        free(made);
+    }
+}
+
 /** What each sync waits for, and what the disk is asked. */
 static void sync_rows(void)
 {
@@ -1660,7 +1691,8 @@ int main(int argc, char **argv)
                   {"--shared-only", shared_rows}, {"--uncut-only", uncut_rows},
                   {"--wide-only", wide_rows},     {"--fault-only", fault_rows},
                   {"--full-only", full_rows},     {"--sync-only", sync_rows},
-                  {"--place-only", place_rows},   {"--stop-only", stop_rows}};
+                  {"--place-only", place_rows},   {"--stop-only", stop_rows},
+                  {"--grow-only", grow_rows}};
     unsigned i, ran = 0;
 
     host_command_server();

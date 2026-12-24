@@ -308,10 +308,11 @@ int ext2_tx_forget(struct ext2_mount *em, ext2_blk_t blk)
     return rc;
 }
 
-/** The `len` bytes of file `n` from `from` on, new to blocks that the caller's
- * handle gives the file, are on the disk before that handle's commit, so that
- * no stop leaves the file with what another had there. They are in the cache
- * already, or in a mapped page. 0, also without a journal, or -errno. */
+/** The `len` bytes of file `n` from `from` on, in blocks or below a size that
+ * the caller's handle gives the file, are on the disk before that handle's
+ * commit, so that no stop leaves the file with what stood there before them.
+ * They are in the cache by the end of the handle, or in a mapped page. 0, also
+ * without a journal, or -errno. */
 int ext2_tx_data(struct ext2_mount *em, const struct ext2_node *n, uint64_t from, uint64_t len)
 {
     struct ext2_tx *tx;
