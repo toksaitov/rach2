@@ -782,14 +782,14 @@ int bcache_sync_unflushed(block_device_t *dev);
 
 /**
  * Name the journal of `dev`: from now on `wrote` is called with `arg` after
- * each write of a buffer of the device to its place, with the buffer's block,
- * the sectors written, the version they had when the write began and 0 or the
- * write's -errno. It runs under the cache's write lock and must not sleep. NULL
- * ends it, once no sector of the device is kept. 0, or -EOPNOTSUPP while the
- * cache cannot keep a journal's rules.
+ * each write of a buffer of the device to its place, with the buffer, which the
+ * writer still holds, the sectors written, the version they had when the write
+ * began and 0 or the write's -errno. It runs under the cache's write lock and
+ * must not sleep. NULL ends it, once no sector of the device is kept. 0, or
+ * -EOPNOTSUPP while the cache cannot keep a journal's rules.
  */
 int bcache_journal(block_device_t *dev,
-                   void (*wrote)(void *arg, uint64_t blk, uint32_t sectors, uint64_t version,
+                   void (*wrote)(void *arg, struct bbuf *b, uint32_t sectors, uint64_t version,
                                  int rc),
                    void *arg);
 
