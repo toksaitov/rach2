@@ -21,7 +21,8 @@ of a wait to the machine or to a runner with bounds of its own, as
 `tests/run nix-boot` is.
 
 Needs `make ARCH=x86_64 rach2 nix-init busybox utils
-build/x86_64/images/installer-test.disk`, and on the host qemu-system-x86_64,
+build/x86_64/images/installer-test.disk build/x86_64/images/installer-root.ext3
+build/x86_64/images/installer-root.ext4`, and on the host qemu-system-x86_64,
 mke2fs, tune2fs, debugfs, e2fsck and sfdisk. QEMU's accelerator is the one
 RACH2_QEMU_ACCEL names, or else KVM when /dev/kvm is there and TCG when not.
 """
@@ -47,9 +48,12 @@ os.environ["PATH"] = os.environ.get("PATH", "/usr/bin:/bin") + ":/usr/local/sbin
 
 BUILD = os.path.join(REPO, "build/x86_64")
 BASE_DISK = os.path.join(BUILD, "images/installer-test.disk")
+# The disk's metal root, ext2, and the same as ext3 and ext4, less their ending.
+METAL_ROOT = os.path.join(BUILD, "images/installer-root.")
 NIX_INIT = os.path.join(BUILD, "nix-init/nix-init")
 BUSYBOX = os.path.join(BUILD, "vendor/busybox/busybox")
 E2FSCK = os.path.join(BUILD, "vendor/e2fsprogs/e2fsck")
+E2FSCK_CONF = os.path.join(REPO, "vendor/e2fsprogs/e2fsck.conf")
 BOOTCTL = os.path.join(BUILD, "utils/sbin/bootctl")
 TOOL = os.path.join(REPO, "nix/activation/rach2-generation.sh")
 PASSWORD = os.path.join(REPO, "krffs/rach2_demo_password")
@@ -62,12 +66,6 @@ MIB = 1024 * 1024
 DATA_MIB = 192
 SPEC = "GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5"
 IMAGE = "/nixos/root.ext2"
-
-# The features of the ext2 volumes this kernel writes (tools/image/mkext2.sh).
-PROFILE = (
-    "sparse_super,large_file,filetype,^dir_index,resize_inode,^ext_attr,^has_journal,^extent,"
-    "^64bit,^flex_bg,^metadata_csum,^huge_file,^dir_nlink,extra_isize"
-)
 
 # The made-up store paths: the tools' and four generations'.
 TOOLS = "/nix/store/zyxwvsrqpnmlkjihgfdcba9876543210-tools"
@@ -115,11 +113,19 @@ def run(*args, **more):
     return done.stdout.decode(errors="replace")
 
 
-class Machine:
-    """One disk and the QEMU that boots it."""
+def profile(kind):
+    """mke2fs's arguments for a volume of `kind`, ext2, ext3 or ext4."""
+    return run("sh", "-c", '. "$1" && ext_profile "$2"', "sh",
+               os.path.join(REPO, "tools/image/extprofile.sh"), kind).split()
 
-    def __init__(self, work, silence):
+
+class Machine:
+    """One disk and the QEMU that boots it. Its data partition, the root image
+    there and the metal root have file systems of `kind`."""
+
+    def __init__(self, work, silence, kind="ext2"):
         self.work = work
+        self.kind = kind
         self.silence = silence
         self.disk = os.path.join(work, "disk")
         self.log = os.path.join(work, "console")
@@ -150,15 +156,15 @@ class Machine:
         with open(data + GEN["g4"] + "/rach2-root", "w", encoding="ascii") as f:
             f.write("size=64M\ndir /var/lib/kept\nfile /etc/machine-id\n")
         run("sh", os.path.join(REPO, "nix/boot/mkroot.sh"), NIX_INIT, GEN["g1"],
-            data + IMAGE, "48M")
+            data + IMAGE, "48M", env=dict(os.environ, NIX_ROOT_TYPE=self.kind))
         self.lay(data)
 
     def lay(self, data):
         """Make the disk: the installer's, with a data partition after it that
         holds the directory `data`, which is removed."""
         part = os.path.join(self.work, "data.ext2")
-        run("mke2fs", "-q", "-F", "-t", "ext2", "-b", "4096", "-I", "256", "-L", "Rach2 data",
-            "-O", PROFILE, "-E", "root_owner=0:0", "-d", data, part, "%dM" % DATA_MIB)
+        run("mke2fs", "-q", "-F", *profile(self.kind), "-L", "Rach2 data",
+            "-E", "root_owner=0:0", "-d", data, part, "%dM" % DATA_MIB)
         shutil.rmtree(data)
         shutil.copy(BASE_DISK, self.disk)
         start = os.path.getsize(self.disk)
@@ -167,16 +173,24 @@ class Machine:
         run("sfdisk", "-q", "-N", "5", self.disk, input=b"start=%d, size=%d, type=linux\n"
             % (start // 512, DATA_MIB * 2048))
         self.data_at = start
+        if self.kind != "ext2":
+            with open(METAL_ROOT + self.kind, "rb") as f, open(self.disk, "r+b") as out:
+                out.seek(self.root_at())
+                shutil.copyfileobj(f, out)
         # The GNU root, which is the fallback of an installed machine, has
         # e2fsck, and the small metal root that stands in for it here not.
         run("debugfs", "-w", "-R", "write %s /sbin/e2fsck" % E2FSCK, self.root())
         run("debugfs", "-w", "-R", "sif /sbin/e2fsck mode 0100755", self.root())
         self.put_data(part)
 
+    def root_at(self):
+        """The byte of the disk where the metal root's partition begins."""
+        start = re.search(r"(?m)^\S+disk3 : start= *(\d+)", run("sfdisk", "-d", self.disk))
+        return int(start.group(1)) * 512
+
     def root(self):
         """The metal root on the disk, as e2fsprogs' programs take it."""
-        start = re.search(r"(?m)^\S+disk3 : start= *(\d+)", run("sfdisk", "-d", self.disk))
-        return "%s?offset=%d" % (self.disk, int(start.group(1)) * 512)
+        return "%s?offset=%d" % (self.disk, self.root_at())
 
     def wiring(self):
         """QEMU's options for the machine's disk and what else it has."""
@@ -288,9 +302,10 @@ class Machine:
         time.sleep(0.2)
         self.seen = len(self.text)
 
-    def login(self):
-        """Log in to the metal root at the console as root."""
-        self.expect("login: ")
+    def login(self, never=None):
+        """Log in to the metal root at the console as root; fail if `never`
+        comes before the prompt."""
+        self.expect("login: ", never)
         self.type("root")
         self.expect("assword: ")
         with open(PASSWORD, encoding="ascii") as f:
@@ -639,24 +654,31 @@ def mended(m, wait, volumes):
     wait()
 
 
-def whole(m, do, data):
-    """The saved files have their bytes, no check is armed, and nothing of the
-    last one is left in GRUB's block."""
+def whole(m, do, data, armed=False):
+    """The saved files have their bytes, no check is armed unless `armed` lets
+    one be, and nothing of the last one is left in GRUB's block."""
     said = do("cmp %s%s /etc/saved && wc -l < /etc/saved; bootctl status" % (data, SAVED))
     if not re.search("(?m)^2000$", said):
         raise Failed("the saved files changed: " + said)
-    if "rach2_fsck" in said:
+    if "rach2_fsck" in said and not armed:
         raise Failed("the check is still armed: " + said)
 
 
-def fsck_clean(m, image=True):
-    """The data partition, and the root image in it, pass e2fsck."""
+def fsck_clean(m, image=True, mend=False):
+    """The data partition, and the root image in it, pass e2fsck, with nothing
+    to mend unless `mend` is given, and then what recovery's e2fsck -p mends."""
+    def check(volume):
+        if mend:
+            subprocess.run(["e2fsck", "-fp", volume], check=False, stdout=subprocess.DEVNULL,
+                           env=dict(os.environ, E2FSCK_CONFIG=E2FSCK_CONF))
+        run("e2fsck", "-fn", volume)
+
     part = m.get_data()
-    run("e2fsck", "-fn", part)
+    check(part)
     if image:
         out = os.path.join(m.work, "image")
         run("debugfs", "-R", "dump %s %s" % (IMAGE, out), part)
-        run("e2fsck", "-fn", out)
+        check(out)
     os.remove(part)
 
 
@@ -852,6 +874,95 @@ def case_refused(m):
         f.seek(40000 * 4096)
         if f.read(4096) != b"J" * 4096:
             raise Failed("the journal's block did not reach its place")
+
+
+def volumes_of(kind):
+    """Have a case's machine made with volumes of `kind`."""
+    def mark(case):
+        case.kind = kind
+        return case
+    return mark
+
+
+# A load that changes names and lengths on both volumes until the power goes.
+CHURN = ("for d in %s/home /etc; do ( i=0; while :; do i=$((i + 1)); "
+         "dd if=/dev/zero of=$d/churn$((i %% 8)) bs=1k count=$((i %% 90)) 2> /dev/null; "
+         "mv $d/churn$((i %% 8)) $d/moved$((i %% 5)); rm -f $d/moved$((i %% 3)); done ) & "
+         "done; sleep 2")
+
+
+def save(m, do, data):
+    """Save a file on the data partition, mounted on `data`, and one on the
+    root, both of the machine's kind, and cut the power under a load on both."""
+    said = do("cat /proc/mounts")
+    for at in ("/", data):
+        kinds = re.findall(r"(?m)^\S+ %s (ext[234]) " % at, said)
+        if kinds != [m.kind]:
+            raise Failed("%s is mounted as %s and not %s: %s" % (at, kinds, m.kind, said))
+    do("rm -f %s%s /etc/saved; for i in $(seq 2000); do echo \"line $i\"; done > %s%s; "
+       "cp %s%s /etc/saved; sync" % ((data, SAVED) * 3))
+    do(CHURN % data)
+    m.cut()
+
+
+def starts(m):
+    """Recovery's check, the installed root and a system from its image each
+    start after a power cut from volumes of the machine's kind, and lose none
+    of what was synced."""
+    def metal(line):
+        return shell(m, line)
+
+    m.start()
+    m.login()
+    metal("bootctl commit")
+    # The check is armed first, so that recovery finds the volumes as the cut
+    # left them.
+    said = metal("for p in 3 5; do blkid /dev/disk0p$p; done")
+    ids = re.findall(' UUID="([0-9a-f-]{36})"', said)
+    said = metal("bootctl fsck %s; echo status=$?" % ",".join(ids))
+    if len(ids) != 2 or "status=0" not in said:
+        raise Failed("the check of %s was not armed: %s" % (ids, said))
+    save(m, metal, "/data")
+    m.start()
+    m.expect("init: e2fsck: .*: checking after an unclean stop, then restarting")
+    for v in ("/dev/disk0p3", "/dev/disk0p5"):
+        m.expect("init: e2fsck: %s: status [01]\n" % v)
+    m.expect("init: e2fsck: .*: checked; restarting")
+    m.login()
+    whole(m, metal, "/data")
+    save(m, metal, "/data")
+    m.start()
+    m.login(never="init: e2fsck")
+    # An ext2 volume keeps the blocks a cut lost until e2fsck runs, before the
+    # next start.
+    whole(m, metal, "/data", armed=m.kind == "ext2")
+    m.type("bootctl image %s:%s; reboot" % (SPEC, IMAGE))
+    m.up("g1")
+    m.healthy("g1")
+    save(m, m.do, "/data")
+    m.start()
+    m.up("g1", never="init: e2fsck")
+    whole(m, m.do, "/data")
+    m.off()
+    fsck_clean(m, mend=m.kind == "ext2")
+
+
+@volumes_of("ext2")
+def case_starts_ext2(m):
+    """The three starts, each after a power cut, with volumes of ext2."""
+    starts(m)
+
+
+@volumes_of("ext3")
+def case_starts_ext3(m):
+    """The three starts, each after a power cut, with volumes of ext3."""
+    starts(m)
+
+
+@volumes_of("ext4")
+def case_starts_ext4(m):
+    """The three starts, each after a power cut, with volumes of ext4."""
+    starts(m)
 
 
 def env_block(m):
@@ -1145,7 +1256,9 @@ def main(args):
     if [n for n in names if n not in cases]:
         print("usage: check.py [--keep] [--patient] [--list | CASE ...]", file=sys.stderr)
         return 2
-    for f in (BASE_DISK, NIX_INIT, BUSYBOX, BOOTCTL, E2FSCK, PASSWORD):
+    kinds = {getattr(cases[name], "kind", "ext2") for name in names or cases} - {"ext2"}
+    for f in (BASE_DISK, NIX_INIT, BUSYBOX, BOOTCTL, E2FSCK, PASSWORD,
+              *(METAL_ROOT + kind for kind in kinds)):
         if not os.path.exists(f):
             print("check: %s: not built" % f, file=sys.stderr)
             return 2
@@ -1156,7 +1269,7 @@ def main(args):
         m = None
         begun = time.monotonic()
         try:
-            m = Machine(work, silence)
+            m = Machine(work, silence, getattr(cases[name], "kind", "ext2"))
             cases[name](m)
         except Failed as e:
             why = str(e)

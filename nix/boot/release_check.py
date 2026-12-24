@@ -806,9 +806,9 @@ class Release:
         for those of a copy under way."""
         said = self.ask(
             "m=; grep -q ' /data ' /proc/mounts || { mkdir -p /data && "
-            "mount -t ext2 -o ro /dev/disk[0-9]*p5 /data && m=1; }; "
+            "mount -t ext4,ext3,ext2 -o ro /dev/disk[0-9]*p5 /data && m=1; }; "
             "mkdir -p /mnt/i && loopctl attach -r 3 /data/nixos/root.ext2 && "
-            "mount -t ext2 -o ro /dev/loop3 /mnt/i && "
+            "mount -t ext4,ext3,ext2 -o ro /dev/loop3 /mnt/i && "
             "for f in /mnt/i/etc/rach2/generation* /mnt/i/etc/rach2/health /mnt/i/etc/rach2/release; "
             "do echo \"$f:\"; cat $f; done; umount /mnt/i; loopctl detach 3; "
             "for l in /data/nix/var/nix/gcroots/rach2/* /data/nix/var/nix/profiles/system*; "
@@ -1482,8 +1482,8 @@ def real_base(top, beside, demo):
     run("sfdisk", "-q", "--relocate", "gpt-bak-std", disk)
     run("sfdisk", "-q", "-N", "5", disk, input=b"start=%d, size=%d, type=linux\n"
         % (start // 512, REAL_DATA_MIB * 2048))
-    run("mke2fs", "-q", "-F", "-t", "ext2", "-b", "4096", "-I", "256", "-L", "Rach2 data",
-        "-O", check.PROFILE, "-E", "root_owner=0:0,offset=%d" % start, "-d", top + "/data", disk,
+    run("mke2fs", "-q", "-F", *check.profile("ext2"), "-L", "Rach2 data",
+        "-E", "root_owner=0:0,offset=%d" % start, "-d", top + "/data", disk,
         "%dM" % REAL_DATA_MIB)
 
 
