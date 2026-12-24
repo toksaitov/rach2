@@ -1,6 +1,6 @@
 # Lists of free pages for each processor
 
-Task #6933, the locks that [mappings.md](mappings.md) found next once the big lock was gone from `munmap` and the page fault. Each processor now has its own list of free frames, its own batch of pages on their way to the page lists, its own free records of the reverse map, its own pages charged ahead to a memory group, and its own callbacks of RCU. The code is on `later/page-lists`, f60dd7523a, over `later/memory-files` a7e28d260d, and is not installed. "Before" is a7e28d260d. The times of the next section and the forced races are those of ffb4463bb8 and were not taken again after the two repairs of [the second reading](#the-second-reading) and that of [the slow fork](#the-slow-fork). Linux's lines are 6.18.67's.
+Task #6933, the locks that [mappings.md](mappings.md) found next once the big lock was gone from `munmap` and the page fault. Each processor now has its own list of free frames, its own batch of pages on their way to the page lists, its own free records of the reverse map, its own pages charged ahead to a memory group, and its own callbacks of RCU. The code is on `later/page-lists`, f60dd7523a, over `later/memory-files` a7e28d260d, and [joined](#joining-it) to the eighteenth system on `later/eighteenth`. "Before" is a7e28d260d. The times of the next section and the forced races are those of ffb4463bb8 and were not taken again after the two repairs of [the second reading](#the-second-reading) and that of [the slow fork](#the-slow-fork). Linux's lines are 6.18.67's.
 
 Four processes that map, touch and unmap memory at once take 1.07 times as long each as one alone on x86-64 and 1.15 times on i686, where they took 2.1 and 1.8.
 
@@ -122,12 +122,12 @@ Its two faults are in the table above. On kernels of `look.py`, before the repai
 
 [lists.c](page-lists/lists.c) on the LENOVO, idle, showed what no guest had: the lists do their work there, and `fork` became slower. Microseconds a turn for one, two and four processes, each on a processor of its own, the best of three runs of 0.7 s, taken by the manager on 2026-12-24. Processors 0 and 1 are one core and 2 and 3 the other.
 
-| A turn | The sixteenth system, without the lists | ebb89ac585 |
-|---|---:|---:|
-| 16 anonymous pages | 37.5, 55.4, 81.0 | 36.2, 55.2, 57.0 |
-| 256 anonymous pages | 548, 813, 1,267 | 564, 871, 963 |
-| 16 pages of a memfd | 33.6, 50.3, 59.6 | 33.2, 52.4, 53.7 |
-| `fork`, `_exit`, `waitpid` | 126, 208, 247 | 221, 418, 809 |
+| A turn | The sixteenth system, without the lists | ebb89ac585 | f60dd7523a, with the repair |
+|---|---:|---:|---:|
+| 16 anonymous pages | 37.5, 55.4, 81.0 | 36.2, 55.2, 57.0 | 35.9, 53.6, 55.5 |
+| 256 anonymous pages | 548, 813, 1,267 | 564, 871, 963 | 562, 847, 929 |
+| 16 pages of a memfd | 33.6, 50.3, 59.6 | 33.2, 52.4, 53.7 | 33.1, 50.5, 52.4 |
+| `fork`, `_exit`, `waitpid` | 126, 208, 247 | 221, 418, 809 | 124, 212, 248 |
 
 **The cause.** On x86-64 a page directory of a program takes two consecutive frames, the second for the tables that huge pages replace, and a `fork` makes three directories. `alloc_frames` sought each pair in the table from the lowest free frame up, passing every single free frame on the way, with `frame_lock` held. The base does so too. There a single frame is always taken from the lowest place, which fills the holes, and a pair that goes back is the lowest pair again. With the lists its two halves went to a processor's list as single frames, so the next `fork` had to go further for its pair, and a list that overflows takes no frame from the table, so that the holes stayed.
 
@@ -154,6 +154,8 @@ Nothing else a turn does differs between the first two: two switches, no wake of
 
 **Tried and left out.** Where each child ends on another processor than its parent's (`x`), one list fills while the other gives back, and one search for each 16 pairs is left: 49,000 frames a turn with 1 GiB of holes, some 25 of 188 us. A hint for the lowest pair, beside the one for the lowest free frame, brought that to 19,000 frames and the turn to 170 us. It left the longest search as it was and put a second rule on every free.
 
+**Left for later.** With no pair left anywhere, a directory walks the table three times and empties the lists of all processors before it settles for a single frame. It could settle after the first walk. Loop m found this in its reading of the repair.
+
 **Checked** on the lock checker's kernel of f60dd7523a:
 
 * `turns` with 20,000 turns, and with 6,000 turns and too little memory, found no wrong page, and `short` ends its program.
@@ -168,21 +170,38 @@ All ran in guests under KVM on x86-64, i686 and the lock checker's kernel of x86
 * **No page is lost.** [turns.c](page-lists/turns.c) has eight processes on four processors map, write, share, free and give back pages for 100,000 turns. No page held what another turn had written, and the page lists had no frame wrong. Free memory and the heap's pages together ended 8, 8 and 12 KiB lower than after the first tenth; as much was added to the inactive list, the program's own text. The group's charge came back to 0.
 * **With too little memory,** 256 MiB of pages kept in a guest of 192 MiB with a swap disk, 10,000 turns: no wrong page, no process ended for lack of memory, and the swap space back within 8 KiB.
 * **The callbacks.** Eight threads that make and close files with `O_TMPFILE` ([memory-files/pile.c](memory-files/pile.c)) had at most 66,804 waiting in any run and none refused. With the grace periods held back a second at a time at most 80,016 waited and none was refused; without the wait past 20,000, 170,582 filled the heap and 2.6 million opens were refused. Each `rcuc/N` runs on its processor alone ([bound.c](page-lists/bound.c)).
+* **Files while memory is short.** In [files.c](page-lists/files.c) four processes on a guest of 128 MiB write 40 files of 4 MiB on ext2, by `write` and through shared mappings, read them both ways, and fork children that take and check pages. A second thread of each goes on writing a mark into 32 pages that the first gives back all the time. On the joined kernel, 3613bd6b90, 30 seconds each, x86-64 made 1,790 turns and i686 1,334; reclaim took 259,000 and 179,000 pages and 8,279 and 6,286 went to swap. No page was wrong, the files read the same after an unmount and a mount, and `e2fsck -fn` found the disk clean. The lock checker's kernel of 8bac708569 made 2,890 turns in 15 seconds with the same result and no report. A kernel that gives pages back without telling the other processors stops after 0.7 s, on an address made of the mark.
 * **Truncation.** `copies` finds every private copy past the new end gone, on ext2, tmpfs and the RAM root. `cut` and `forklist` of [mappings](mappings/cut.c) found no wrong page in 63,560 to 393,920 cuts and none past the end after a fork.
 * **No frame is freed twice or while mapped.** On kernels of `look.py`, `turns` with 100,000 turns on ffb4463bb8, x86-64 and i686, and with 10,000 turns and too little memory on ebb89ac585, all three kernels, gave no report but the two that the kernel makes by itself at the boot to show that its looks work. Its third look, for a frame given out while mapped, has no such proof.
 * **The lock checker's kernel** reported nothing in any of these.
 
 Not checked:
 
-* The repair of `fork` has not run on the LENOVO.
-* No suite ran. The host tests that name a changed file were compiled and linked on ffb4463bb8, and of these only `fd`, `kvm_slots` and `proc_ref` were run, which pass. `devmap64`, which takes in another test's file, was missed then and did not compile; f60dd7523a repairs it. There `paging`, `devmap` and `devmap64` pass, and every test that takes in another's file links. An earlier check had said that these three do not compile. They do, on a7e28d260d, on 9eb7ccd54e and on six heads of the systems from the twelfth to the seventeenth; `kvm_slots` fails only when its own `host-cflags` line is left out.
+* No suite ran. The host tests are listed with [the join](#joining-it). Before it, those that name a changed file were compiled and linked on ffb4463bb8, and of these only `fd`, `kvm_slots` and `proc_ref` were run, which pass. `devmap64`, which takes in another test's file, was missed then and did not compile; f60dd7523a repairs it. There `paging`, `devmap` and `devmap64` pass, and every test that takes in another's file links. An earlier check had said that these three do not compile. They do, on a7e28d260d, on 9eb7ccd54e and on six heads of the systems from the twelfth to the seventeenth; `kvm_slots` fails only when its own `host-cflags` line is left out.
 * Root can move an `rcuc/N` thread to another processor by `sched_setaffinity`, which Linux refuses with `EINVAL`. The callbacks still run one batch at a time.
 
 ## Joining it
 
-`later/page-lists` ffb4463bb8 merges with `later/seventeenth` e05b1320c8 with no conflict. The three kernels of the merge link with no warning, and `turns` with 100,000 turns and `copies` pass on them: 8 KiB of difference on each, no wrong page. The merge itself is not pushed. 2d881bc7bb merges with 4df834386a with no conflict either; that merge was not built.
+`later/eighteenth-lists` joins f60dd7523a and `later/kernel-threads-page-lists` 028356a24b to the eighteenth system. No file conflicted. `later/eighteenth` has it since 07ca803c20, by way of 209bcd1c30.
 
-With `later/kernel-threads` 3a43d169e3 (task #6932) it takes work by hand. That join is made and built since, 028356a24b on `later/kernel-threads-page-lists`, over the eighteenth; [kernel-threads.md](kernel-threads.md#the-two-joins) has its checks:
+| On b4e1d76eb7, four processors, once each | x86-64 | i686 | Lock checker's |
+|---|---:|---:|---:|
+| `turns`, 100,000 turns: wrong pages | 0 | 0 | 0 |
+| Free memory and the heap's pages together, lower by | 12 KiB | 8 KiB | 8 KiB |
+| `short`: frames on the lists when the victim is chosen | 0 | 0 | 0 |
+| The six races, protection on and off | 6 right, 6 wrong | 6 right, 6 wrong | 6 right, 6 wrong |
+
+`fork` with holes takes 24.0, 32.3 and 51.3 us there with 128 MiB of them and 24.7, 34.5 and 47.4 with 1 GiB, on x86-64.
+
+**The host tests.** 62 take in a kernel file that the lists change. All link on 209bcd1c30 and 60 pass there; `ext2` passes with e4901946d9, and `exfat` lacks a volume that another machine makes for its suite. Four needed work, none of it for the lists:
+
+| Test | What was wrong | Repair |
+|---|---|---|
+| `procfs` | it lacked the calls that `procfs.c` makes of an interface since `later/net-devices` | dedffb818c |
+| `i915_ctx`, `i915_reset` | they never ended since ddc65c8e75: the driver takes a device off its worker's list before the unplug, and they did not | 209bcd1c30 |
+| `ext2` | the test was right. A buffer kept the mark of a failed write after its device was lost, and the next block in it, though dirty, counted as clean. A power cut could then take a file and its copy, on the sixteenth system too | e4901946d9, and cb99b20d55 forces it |
+
+The join with `later/kernel-threads` 3a43d169e3 (task #6932), 028356a24b, took work by hand; [kernel-threads.md](kernel-threads.md#the-two-joins) has its checks:
 
 * **`batch_main` in `rcu.c` must lose its `bkl_exit()`.** A kernel thread begins without the big lock there, so the line stops the boot with "an exit from the kernel without its entry". Git marks a comment of that file and not this line.
 * **`pressure.c`:** keep that branch's code, whose rules have a lock, `rules_lock`, and put each of the two drains of ebb89ac585 just before the lock is taken, never under it: in `stall_act` when a stall is due, in `direct_reclaim` when the reclaim made no progress and the table is still short.
@@ -207,6 +226,8 @@ MEM=160 sh page-lists/guest.sh look 64 short ""
 sh page-lists/guest.sh look 64 wakes ""
 MEM=2048 sh page-lists/guest.sh new 64 lists ""
 MEM=3072 sh page-lists/guest.sh new 64 forks h1024
+CPUS=4 DISK=384 SWAP=256 MEM=128 T=x sh page-lists/guest.sh new 64 files 30
+e2fsck -fn $W/r/new64-files-x/disk
 sh memory-files/build.sh TREE count "$PWD/page-lists/ipis.py"
 MEM=2048 sh page-lists/guest.sh count 64 forks h
 MEM=512 sh page-lists/guest.sh new dep forks dh360
