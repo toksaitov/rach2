@@ -1,7 +1,7 @@
 #!/bin/sh
-# guest.sh PROG TAG [KIND...]: PROG.c of this directory as the init of a guest on
-# TAG's kernels of build.sh, all at once: 64, 32, mix, the i386 program on the
-# x86-64 kernel, and dep, the lock checker's, or the KINDs. Its lines, with a
+# guest.sh PROG TAG [KIND...]: PROG.c of this directory, or of PROGS, as the init
+# of a guest on TAG's kernels of build.sh, all at once: 64, 32, mix, the i386
+# program on the x86-64 kernel, and dep, the lock checker's, or the KINDs. Its lines, with a
 # panic's and the lock checker's, are left in $W/r/PROG-TAG-KIND. The root is a
 # KRFFS image, and /dev/disk0 an empty ext2 of 64 MiB. TREE is a built tree, for
 # its musl and its KRFFS tools, and SRC the one whose tests ipc.c, uringt.c and
@@ -9,6 +9,7 @@
 # processors and the seconds a guest may take.
 S=$(cd "$(dirname "$0")" && pwd)
 W=${W:-/tmp/last-reads}
+P=${PROGS:-$S}
 R=${SRC:-$(git -C "$S" rev-parse --show-toplevel)}
 T=${TREE:-$R}
 MKE2FS=${MKE2FS:-/usr/sbin/mke2fs}
@@ -26,7 +27,7 @@ compile() {
     # shellcheck disable=SC2046
     $cc -m"$1" -std=gnu11 -static -nostdlib -nostartfiles -O1 -w -I "$R" -isystem "$m/include" \
         -Wl,-z,max-page-size=0x1000 -o "$o" "$m/lib/crt1.o" "$m/lib/crti.o" \
-        "$S/$prog.c" "$m/lib/libc.a" $($cc -m"$1" -print-libgcc-file-name) "$m/lib/crtn.o" || return 1
+        "$P/$prog.c" "$m/lib/libc.a" $($cc -m"$1" -print-libgcc-file-name) "$m/lib/crtn.o" || return 1
     printf 'dir 0755 /sbin\ndir 1777 /tmp\ndir 0755 /mnt\nfile 0755 /sbin/init %s\n' "$o" > "$o.list"
     rm -f "$o.root" && truncate -s 4M "$o.root" && "$T/build/krffs/mkfs.krffs" "$o.root" > /dev/null &&
         STAGEIMAGE_DEPS=/dev/null "$T/build/krffs/stageimage.krffs" "$o.list" "$o.root" > /dev/null

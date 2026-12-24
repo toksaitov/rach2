@@ -2,7 +2,8 @@
 # app.sh prepare | app.sh KERNEL NAME SECONDS COMMAND...: a start of an application
 # in the desktop-check system. `prepare` copies the store paths of $APPS into an
 # overlay, $W/apps; a run starts from a copy of it under KERNEL, one of sites.py's,
-# starts COMMAND in the desktop and leaves $W/c/NAME/{tick,calls,page.png}.
+# starts COMMAND in the desktop and leaves $W/c/NAME/{tick,calls,page}N, and in
+# boot what the system did until then.
 W=${W:-/tmp/last-reads}
 T=${TREE:-$(git -C "$(dirname "$0")" rev-parse --show-toplevel)}
 export RACH2_DESKTOP_DISK="$T/build/nix/desktop-check.disk" RACH2_DESKTOP_MEMORY=${MEM:-8G}
@@ -42,6 +43,7 @@ sleep 4
 runs=${RUNS:-2}
 n=1
 while [ $n -le "$runs" ]; do
+    [ $n != 1 ] || r ssh 'mount -t debugfs none /sys/kernel/debug 2> /dev/null; cat /sys/kernel/debug/bkl/tick' < /dev/null | tr -d '\r' > "$d/boot"
     r ssh 'mount -t debugfs none /sys/kernel/debug 2> /dev/null; echo 0 > /sys/kernel/debug/bkl/calls; echo 0 > /sys/kernel/debug/bkl/tick' < /dev/null
     r app "$@" || exit 1
     r ssh "sleep $secs; cat /sys/kernel/debug/bkl/tick > /tmp/p; cat /sys/kernel/debug/bkl/calls > /tmp/c; cat /tmp/p" < /dev/null | tr -d '\r' > "$d/tick$n"
