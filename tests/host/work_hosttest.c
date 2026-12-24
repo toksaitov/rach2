@@ -175,12 +175,9 @@ void sched_service_point(void)
     sched_yield();
 }
 
-void sched_set_priority(process_t *p, int policy, unsigned int rt, unsigned int pi, int32_t nice)
+void sched_set_nice(process_t *p, int32_t nice)
 {
     (void)p;
-    (void)policy;
-    (void)rt;
-    (void)pi;
     __atomic_store_n(&nice_given, (int)nice, __ATOMIC_SEQ_CST);
 }
 
@@ -219,7 +216,6 @@ static void *thread_main(void *p)
 
     host_cpu = (unsigned int)me->cpu;
     current_proc = me;
-    this_cpu()->bkl_depth = 1;
     me->kthread_entry();
     return NULL;
 }
