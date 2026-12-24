@@ -1548,22 +1548,33 @@ static struct vfs_mount *mount_named_at(struct vfs_mount *mnt, const char *comp,
     return 0;
 }
 
-int vfs_named_mount(const struct vfs_mount *parent, int n, const char **name, uint64_t *ino)
+int vfs_named_mount(const struct vfs_mount *parent, int n, char name[VFS_NAME_MAX + 1],
+                    uint64_t *ino)
 {
+    uint32_t flags = spin_lock_irqsave(&mount_table_lock);
     struct vfs_mount *m;
+    struct vfs_stat st;
+    int entered = 0;
 
     for (m = parent->nameless ? parent->children : NULL; m; m = m->sibling) {
-        struct vfs_stat st;
-
-        if (m->state != VFS_ACTIVE || m->covered || !vfs_mount_seen(m) || mount_deep(m) ||
-            n-- > 0) {
-            continue;
+        if (m->state == VFS_ACTIVE && !m->covered && vfs_mount_seen(m) && !mount_deep(m) &&
+            n-- == 0) {
+            break;
         }
-        *name = mount_entry_name(m);
-        *ino = m->type->ops->getattr && m->type->ops->getattr(m, m->root, &st) == 0 ? st.ino : 0;
-        return 1;
     }
-    return 0;
+    if (m && ino) {
+        k_strncpy(name, mount_entry_name(m), VFS_NAME_MAX);
+        name[VFS_NAME_MAX] = '\0';
+        entered = vfs_enter(m) == 0;
+    }
+    spin_unlock_irqrestore(&mount_table_lock, flags);
+    if (m && ino) {
+        *ino = entered && m->type->ops->getattr && vfs_getattr(m, m->root, &st) == 0 ? st.ino : 0;
+    }
+    if (entered) {
+        vfs_leave(m);
+    }
+    return m != NULL;
 }
 
 /** Whether a mount on `mnt` that the caller sees stands over the node
@@ -4590,15 +4601,9 @@ static int synth_past_present(const struct vpath *vp);
 
 /** The error of a path that goes on past the file of a table the walk
  * stands on: -ENOTDIR, or -ENOENT for a file that is not there, since a name of
- * /dev is looked up as a device's whether or not the device is there. Or
- * WALK_AGAIN. Takes the big lock, under which devices come and go. */
-static int walk_past_file(struct walk *w)
+ * /dev is looked up as a device's whether or not the device is there. */
+static int walk_past_file(const struct walk *w)
 {
-    int rc = walk_big(w, NULL);
-
-    if (rc != 0) {
-        return rc;
-    }
     return synth_past_present(vfs_synth_vpath(w->cur.mnt, w->cur.node)) ? -ENOTDIR : -ENOENT;
 }
 
@@ -6821,18 +6826,17 @@ void vfs_writeback_aged(struct vfs_mount *mnt, uint64_t born)
 }
 
 /** Whether the attributes of `node` of `mnt` follow from its class alone
- * (`synth_getattr`), a node of /sys, a directory of /dev or a device that is
- * always there (`devfs_name_fixed`), or are read under the lock of their own
- * table, an entry's made under /dev. Those of another device and of a terminal
- * are in tables that the big lock guards. */
+ * (`synth_getattr`), a node of /sys or a directory of /dev, or are read under
+ * the lock of their own table, a device's or an entry's made under /dev. Those
+ * of a terminal are in a table that the big lock guards. */
 static int attrs_by_class(struct vfs_mount *mnt, void *node)
 {
     const struct vpath *vp = walk_by_table(mnt) ? vfs_synth_vpath(mnt, node) : NULL;
 
-    return vp && (vp->kind == VNODE_SYS_DIR || vp->kind == VNODE_SYS_FILE ||
-                  vp->kind == VNODE_SYS_LINK || vp->kind == VNODE_DEV_DIR ||
-                  vp->kind == VNODE_DEV_SUBDIR || vp->kind == VNODE_DEV_MADE ||
-                  (vp->kind == VNODE_DEV && !vp->view.pts && devfs_name_fixed(vp->name)));
+    return vp &&
+           (vp->kind == VNODE_SYS_DIR || vp->kind == VNODE_SYS_FILE || vp->kind == VNODE_SYS_LINK ||
+            vp->kind == VNODE_DEV_DIR || vp->kind == VNODE_DEV_SUBDIR ||
+            vp->kind == VNODE_DEV_MADE || (vp->kind == VNODE_DEV && !vp->view.pts));
 }
 
 /** The lock is taken for a node of a type that is not `vfs_attrs_unlocked`,
@@ -9104,26 +9108,19 @@ int vfs_synth_is_root(const struct vfs_mount *mnt, const void *node)
  * `synth_place` takes it, is classified as the node `node` of that file
  * system is, an entry made under /dev as the lookup takes it (`synth_made`).
  * The walk's record of a place reached through a link to an object, such as
- * /proc/PID/root, names some other place. It takes the big lock, which guards
- * the devices of /dev, unless the caller has it.
+ * /proc/PID/root, names some other place.
  */
 static int synth_names(struct vfs_mount *mnt, const void *node, const char *inner)
 {
     const struct vpath *a = &((const struct synth_node *)node)->vp;
     char path[SYNTH_PLACE_MAX];
     struct vpath b;
-    int big;
 
     if (synth_place(mnt, inner, path, sizeof(path)) != 0) {
         return 0;
     }
-    big = !bkl_held();
-    if (big) {
-        bkl_enter();
-    }
     synth_at(vfs_synth_view(mnt), path, &b);
     synth_made(path, &b);
-    node_unlock(big);
     return synth_same(a, &b);
 }
 
@@ -9459,7 +9456,7 @@ static void synth_target(struct synth_node *n)
 }
 
 /** The `lookup_name` of devtmpfs: `synth_lookup_at` of the one name, by the
- * path of the directory, under the big lock, which guards the table of /dev. */
+ * path of the directory. */
 static int dev_lookup_name(struct vfs_mount *mnt, void *dir, const char *name, void **node)
 {
     struct synth_tail tail;
@@ -9473,7 +9470,6 @@ static int dev_lookup_name(struct vfs_mount *mnt, void *dir, const char *name, v
     tail.start = name;
     tail.end = name + k_strlen(name);
     tail.use_real = 0;
-    bkl_enter();
     rc = synth_lookup_at(&cur, &tail, node, &left);
     if (rc == 0 || rc == VFS_LINK) {
         n = *node;
@@ -9489,7 +9485,6 @@ static int dev_lookup_name(struct vfs_mount *mnt, void *dir, const char *name, v
     } else if (rc != -ENOENT) {
         rc = -EAGAIN;
     }
-    bkl_exit();
     return rc;
 }
 
