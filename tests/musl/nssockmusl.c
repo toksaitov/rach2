@@ -897,7 +897,7 @@ static void packet_rest(int near)
     memset(d, 0, sizeof(d));
     memcpy(d, tag, 8);
     if (frame_write((const unsigned char *)"\xff\xff\xff\xff\xff\xff", ETH_P_TEST, d, 46) != 0 ||
-        (n = (int)recvfrom(all[OTHER], got, sizeof(got), 0, (struct sockaddr *)&at, &len)) != 46 ||
+        recvfrom(all[OTHER], got, sizeof(got), 0, (struct sockaddr *)&at, &len) != 46 ||
         memcmp(got, tag, 8) != 0 || at.ifindex != near || memcmp(at.addr, station, 6) != 0) {
         miss("a frame by nsb1", "it did not reach the other namespace's packet socket");
     }

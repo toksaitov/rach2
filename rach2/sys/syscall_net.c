@@ -1736,7 +1736,7 @@ static int32_t send_message(struct socket *sock, const struct kernel_iovec *iov,
 static int32_t do_sendto(fd_entry_t *entry, uintptr_t buf_ptr, int len, int flags, uintptr_t sa_ptr,
                          int addrlen)
 {
-    struct kernel_iovec one;
+    struct kernel_iovec one[1];
 
     if (len < 0 || !user_access_ok(buf_ptr, (uint32_t)len)) {
         return -EFAULT;
@@ -1752,9 +1752,9 @@ static int32_t do_sendto(fd_entry_t *entry, uintptr_t buf_ptr, int len, int flag
     if (entry->sock->type == SOCK_STREAM) {
         return stream_send(entry, buf_ptr, len, flags);
     }
-    one.iov_base = buf_ptr;
-    one.iov_len = (unsigned long)(uint32_t)len;
-    return send_message(entry->sock, &one, 1, sa_ptr, addrlen, 0);
+    one[0].iov_base = buf_ptr;
+    one[0].iov_len = (unsigned long)(uint32_t)len;
+    return send_message(entry->sock, one, 1, sa_ptr, addrlen, 0);
 }
 
 /**

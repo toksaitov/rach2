@@ -118,6 +118,12 @@ unusedStructMember:*tests/cases/machine/devbpf_guest.c
 # kernel reads whole; the probe only initializes an array of it.
 unusedStructMember:*tests/musl/rawmusl.c
 
+# nssockmusl.c's `struct link_addr` is Linux's struct sockaddr_ll, and the
+# request in its `addr_add` is netlink's struct nlmsghdr and ifaddrmsg, which
+# the kernel reads and writes whole; the members the probe does not use hold
+# their offsets.
+unusedStructMember:*tests/musl/nssockmusl.c
+
 # The ABI layout structs in the timestamp probes.
 
 # `struct old_stat` in these two mirrors the kernel's `struct linux_stat` field
