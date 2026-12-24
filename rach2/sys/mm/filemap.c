@@ -2262,6 +2262,16 @@ void filemap_file_truncated(const struct vfs_mount *mnt, uint64_t ino, uint64_t 
     }
 }
 
+void filemap_file_zeroed(const struct vfs_mount *mnt, uint64_t ino, uint64_t off, uint64_t len)
+{
+    struct dshare *ds = dshare_get(mnt, ino);
+
+    if (ds) {
+        (void)shmem_punch(&ds->sh, off, len); /* which fails for a page in swap alone */
+        dshare_unref(ds);
+    }
+}
+
 int filemap_sync_file(const struct open_file *ofd)
 {
     return filemap_write_file(ofd->vmnt, ofd->ino);

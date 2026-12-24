@@ -20530,6 +20530,10 @@ long sys_copy_file_range(isr_params_t *params)
 #define FALLOC_FL_MODE_MASK                                                   \
     (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_ZERO_RANGE | \
      FALLOC_FL_INSERT_RANGE | FALLOC_FL_UNSHARE_RANGE | FALLOC_FL_WRITE_ZEROES)
+/* Those that change what the file reads as. */
+#define FALLOC_FL_CONTENT                                                     \
+    (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_ZERO_RANGE | \
+     FALLOC_FL_INSERT_RANGE)
 
 /** Whether Linux takes fallocate mode `mode` (vfs_fallocate), 1 or 0: one
  * mode at most, a hole punched with the size kept, and a range collapsed,
@@ -20578,6 +20582,36 @@ static uint32_t fallocate_type(fd_entry_t *entry)
 }
 
 /**
+ * Make the change of fallocate(2) to the file `ofd` is open on, whose lock the
+ * caller holds, which it does for itself alone with `own` (`file_lock`).
+ *
+ * A mode that changes what the file reads as changes the pages that mappings
+ * show with it, under the same hold of the lock, which a store into a clean
+ * page waits for: the dirty ones are written to the file first, so that none is
+ * written over the change later, and afterwards those of a punched or zeroed
+ * range are zeroed, and those from a collapsed or an inserted one on are taken
+ * out of the mappings, as every page is that a failure may have left in doubt.
+ * A change that succeeds takes the set-id bits. 0 or -errno.
+ */
+static int32_t fallocate_make(struct open_file *ofd, int own, uint32_t mode, uint64_t offset,
+                              uint64_t len)
+{
+    int pages = own && (mode & FALLOC_FL_CONTENT) != 0;
+    int32_t rc = pages ? filemap_write_file(ofd->vmnt, ofd->ino) : 0;
+
+    if (rc != 0) {
+        return rc;
+    }
+    rc = vfs_fallocate(ofd->vmnt, ofd->fhandle, mode, offset, len);
+    if (pages && rc == 0 && (mode & (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE))) {
+        filemap_file_zeroed(ofd->vmnt, ofd->ino, offset, len);
+    } else if (pages && rc != -EOPNOTSUPP) {
+        filemap_file_truncated(ofd->vmnt, ofd->ino, offset & ~(uint64_t)(PAGE_SIZE - 1));
+    }
+    return rc == 0 ? write_kill_setid(ofd) : rc;
+}
+
+/**
  * The body of fallocate(2): 0 or a negative errno, by Linux's vfs_fallocate's
  * checks in its order and then the type's operation under the description's
  * lock and the file's (`file_lock`). The type checks RLIMIT_FSIZE itself
@@ -20587,7 +20621,8 @@ static uint32_t fallocate_type(fd_entry_t *entry)
  * before `vfs_fallocate` asks whether a loop device stands on the file to the
  * end of the change, since an attachment publishes itself under that lock
  * (`loop_attach`): a check made before it could pass a file attached while the
- * change waited for the lock.
+ * change waited for the lock. A change that succeeds is told to inotify, as a
+ * write's is.
  */
 long ksys_fallocate(int fd, uint32_t mode, uint64_t offset, uint64_t len)
 {
@@ -20631,9 +20666,12 @@ long ksys_fallocate(int fd, uint32_t mode, uint64_t offset, uint64_t len)
     }
     fd_ofd_lock(entry->ofd);
     own = file_lock(entry->ofd, &file);
-    rc = vfs_fallocate(entry->ofd->vmnt, entry->ofd->fhandle, mode, offset, len);
+    rc = fallocate_make(entry->ofd, own, mode, offset, len);
     file_unlock(&file, own);
     fd_ofd_unlock(entry->ofd);
+    if (rc == 0) {
+        desc_told(entry->ofd, IN_MODIFY);
+    }
     return rc;
 }
 

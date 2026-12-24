@@ -246,6 +246,13 @@ int32_t filemap_read_resident(const struct open_file *ofd, uint64_t off, char __
  * fault under way begins again, since the count of zaps moved. */
 void filemap_file_truncated(const struct vfs_mount *mnt, uint64_t ino, uint64_t size);
 
+/** After a hole was punched in the file `ino` of `mnt`, or a range of it
+ * zeroed, make the `len` bytes at `off` zeros in the file's pages in memory,
+ * where mappings show them. The caller holds the file's lock and has written
+ * the dirty pages under it before the change (`filemap_write_file`), so that
+ * none holds a store the file lacks. */
+void filemap_file_zeroed(const struct vfs_mount *mnt, uint64_t ino, uint64_t off, uint64_t len);
+
 /** For fsync of the file `ofd` is open on, write the file's dirty pages
  * back, those of mappings whose release is still queued among them; 0, or
  * the errno of this write-back's first failure, which the caller returns, as
