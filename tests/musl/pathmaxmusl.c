@@ -2,12 +2,13 @@
  * pathmaxmusl: check paths of up to PATH_MAX in every kind of call that takes
  * one. PATH_MAX is 4096 bytes with the terminator.
  *
- * The kernel copies each path into a page and joins a relative one to the
- * working directory or to a directory descriptor's path in that page, so the
- * cases are the edges of those two: a path of 4095 bytes works and one of
- * 4096 without a terminator fails with ENAMETOOLONG, and the same for the
- * joined path. The long paths are padded with `./` components, which leave
- * the file the same, so each call reaches something the image has.
+ * The kernel copies each path into a page, so the cases are the edges of that
+ * copy: a path of 4095 bytes works and one of 4096 without a terminator fails
+ * with ENAMETOOLONG. A relative path is walked from the working directory or a
+ * descriptor's and is bounded alone, as on Linux: one that comes to 4096 bytes
+ * with its directory's path works too. The long paths are padded with `./`
+ * components, which leave the file the same, so each call reaches something
+ * the image has.
  *
  * The working directory's path is kept in the process's fs_struct, the
  * record of its directories and umask that clone with CLONE_FS shares
@@ -113,14 +114,14 @@ static const struct {
     {"relative-create-lands", "the relative create did not land in the long working directory"},
     {"fork-cwd", "a child does not inherit the long working directory"},
     {"joined-4095", "a relative path that joins to 4095 bytes"},
-    {"joined-4096", "a relative path that joins to 4096 bytes is not ENAMETOOLONG"},
+    {"joined-4096", "a relative path that joins to 4096 bytes"},
     {"chdir-short", "chdir back to a short working directory"},
     {"chdir-root", "chdir to the root"},
     {"relative-4094", "a relative path of 4094 bytes from the root"},
     {"open-long-dir", "open of the long directory"},
     {"openat-4095", "openat with a path that joins to 4095 bytes"},
     {"fstatat-4095", "fstatat with a path that joins to 4095 bytes"},
-    {"openat-4096", "openat with a path that joins to 4096 bytes is not ENAMETOOLONG"},
+    {"openat-4096", "openat with a path that joins to 4096 bytes"},
     {"mkdir-4095", "mkdir by a path of 4095 bytes"},
     {"create-4095", "create by a path of 4095 bytes"},
     {"chmod-4095", "chmod by a path of 4095 bytes"},
@@ -295,15 +296,15 @@ static int cwd_rows(void)
         return fail(FORK_CWD);
     }
 
-    /* The joined path's own bound: the working directory, a slash and the
-     * relative path must fit 4095 bytes. */
+    /* The working directory, a slash and the relative path at 4095 bytes and
+     * at 4096, which is no bound. */
     room = PATH_BYTES - 1 - strlen(LONGDIR) - 1;
     spell(spell_a, "", "made", room);
     if (stat(spell_a, &st) != 0) {
         return fail(JOINED_4095);
     }
     spell(spell_a, "", "made", room + 1);
-    if (!refused(stat(spell_a, &st), ENAMETOOLONG)) {
+    if (stat(spell_a, &st) != 0) {
         return fail(JOINED_4096);
     }
 
@@ -348,10 +349,12 @@ static int dirfd_rows(void)
         return fail(FSTATAT_4095);
     }
     spell(spell_a, "", "made", room + 1);
-    if (!refused(openat(dirfd, spell_a, O_RDONLY), ENAMETOOLONG)) {
+    fd = openat(dirfd, spell_a, O_RDONLY);
+    if (fd < 0) {
         close(dirfd);
         return fail(OPENAT_4096);
     }
+    close(fd);
     close(dirfd);
     return 0;
 }
