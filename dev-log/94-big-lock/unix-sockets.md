@@ -137,7 +137,7 @@ Whether the epoll says EPOLLOUT once the peer has received the one message on th
 | the thirteenth, 0838f347a7b2 | no | no | no |
 | the repair, on x86-64, on i686 and in the lock checker's kernel | yes | yes | no |
 
-* The datagrams' "no" is older than all of these kernels and is left as it is.
+* The datagrams' "no" came with efa469d3a, in the ninth system. The seventh still said it to a sender that is connected.
 * The guest that stood still over 120 s at its power-off takes 1.4 s with the repair, and 1.3 s with c47c26293 taken back (loop s, each once).
 * The lock checker had no report. The host test of `unix.c` has a row for the edge, which fails on c47c26293.
 
@@ -150,6 +150,19 @@ A request of 100 bytes and its answer on a stream, client and server each on a p
 | the repair | 12.5 us | 12.7 us |
 
 The client sleeps once a trip on all three. So neither c47c26293 nor the repair makes such a trip shorter. A first run gave the twelfth 16.3 and 13.7 us, on a busier host, and did not repeat.
+
+### The other wakes, beside Linux
+
+[wakes.c](unix-sockets/wakes.c) asks an edge-triggered epoll, and a poll that sleeps, 73 questions of pipes, eventfd, epoll, timerfd, signalfd, inotify, pseudo-terminals, Unix datagrams, UDP, TCP, netlink and pidfds. It ran on Linux 6.18, on the seventh system, 39723e030, and on the fourteenth, 6f41557f5, on 24 December 2026, each once. Where the fourteenth's answer differs:
+
+| Question | Linux | the seventh | the fourteenth |
+|---|---|---|---|
+| a datagram is received, the queue was never full, the sender is connected | EPOLLOUT | EPOLLOUT | nothing |
+| all datagrams are received after a send by name failed with EAGAIN | EPOLLOUT | nothing | nothing |
+| a pipe that was not full is read | nothing | EPOLLOUT | EPOLLOUT |
+| the slave of a pseudo-terminal closes, the master's epoll | EPOLLOUT, EPOLLHUP | EPOLLIN too | EPOLLIN too |
+
+The first cannot stop a program that waits as `dbus-broker` does, since SIOCOUTQ of a datagram socket is 0 here. The second can: a program that sends by name, gets EAGAIN and waits at an edge-triggered epoll for room is never told of it. Both would go with one change of `wake_writers`. The seventh also left out the edge when a signalfd's mask takes in a signal that waits already, which 4ba274ce5 repaired.
 
 ## What is left under the big lock
 
