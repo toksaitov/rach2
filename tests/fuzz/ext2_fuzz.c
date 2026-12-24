@@ -15,7 +15,7 @@
  * fuzz-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * fuzz-deps: tests/host/compat/kheap_host.c tests/host/compat/blockmax_host.c
  * fuzz-deps: tests/host/compat/pressure_host.c tests/host/compat/atomic_host.c
- * fuzz-deps: tests/host/compat/bkl_held.c tests/host/compat/frames_host.c
+ * fuzz-deps: tests/host/compat/frames_host.c
  * fuzz-deps: tests/host/compat/mutex_none.c tests/host/compat/kirq_on.c
  * fuzz-deps: tests/host/compat/kirq_none.c tests/host/compat/fsize_none.c
  * fuzz-deps: tests/host/compat/spin_none.c tests/host/compat/spinlock_host.c

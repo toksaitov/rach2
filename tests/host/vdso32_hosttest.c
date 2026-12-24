@@ -106,7 +106,7 @@ uint64_t arch_cycles(void)
 
 /** A failed copy counts the call once under its number, with the time from
  * before the copy. */
-void smp_call_end(uint32_t nr, int compat, int ioctl, uint64_t start)
+void callstat_call(uint32_t nr, int compat, int ioctl, uint64_t start)
 {
     if (!fault || nr != 192 || compat != 1 || ioctl != 0 ||
         start != (sched_cycle_account ? 1000u : 0u)) {
