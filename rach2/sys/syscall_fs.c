@@ -17889,14 +17889,18 @@ static int32_t chown_made(int id, uint32_t uid, uint32_t gid)
 static int32_t chmod_dev(const char *name, uint32_t mode)
 {
     uint32_t uid, gid;
+    int32_t rc;
 
-    if (devfs_owner(name, &uid, &gid) != 0) {
-        return -ENOENT;
-    }
-    if (!inode_owner_or_capable(uid)) {
-        return -EPERM;
-    }
-    return devfs_setattr(name, mode & 0777u, (uint32_t)-1, (uint32_t)-1);
+    do {
+        if (devfs_owner(name, &uid, &gid) != 0) {
+            return -ENOENT;
+        }
+        if (!inode_owner_or_capable(uid)) {
+            return -EPERM;
+        }
+        rc = devfs_setattr(name, uid, gid, mode & 0777u, (uint32_t)-1, (uint32_t)-1);
+    } while (rc == -EAGAIN); /* as in `chmod_made` */
+    return rc;
 }
 
 /**
@@ -17908,11 +17912,17 @@ static int32_t chown_dev(const char *name, uint32_t uid, uint32_t gid)
     uint32_t ouid, ogid;
     int32_t rc;
 
-    if (devfs_owner(name, &ouid, &ogid) != 0) {
-        return -ENOENT;
-    }
-    rc = chown_rule(ouid, ogid, uid, gid);
-    return rc != 0 ? rc : devfs_setattr(name, (uint32_t)-1, uid, gid);
+    do {
+        if (devfs_owner(name, &ouid, &ogid) != 0) {
+            return -ENOENT;
+        }
+        rc = chown_rule(ouid, ogid, uid, gid);
+        if (rc != 0) {
+            return rc;
+        }
+        rc = devfs_setattr(name, ouid, ogid, (uint32_t)-1, uid, gid);
+    } while (rc == -EAGAIN); /* as in `chmod_made` */
+    return rc;
 }
 
 /**
