@@ -4753,32 +4753,34 @@ static void _syscall_handler(isr_params_t *params)
  * commands `fcntl_big` names; lseek and _llseek take it for a descriptor
  * `seek_unlocked` does not admit; write, pwrite64 and writev write a regular
  * file of a type that sets `writes_unlocked` without it
- * (`file_vfs_writes_unlocked`), and ftruncate, fallocate, fsync and fdatasync
- * run without it for such a file alone (`fd_change_lock`); splice between two
- * pipes, tee and vmsplice need only the pipes' locks, and splice, sendfile and
- * copy_file_range take the big lock only where a read of the one end or a write
- * of the other would (`copy_lock`); fadvise64 and readahead never take it, and
- * cachestat only to judge a caller that has the file open for reading alone,
- * where faccessat2 of the descriptor would (`access_fd_unlocked`); close_range
- * closes as close does; mkdir, rmdir, unlink, symlink, link, rename, mknod and
- * their forms with a descriptor, chmod, chown, utimensat and truncate, and the
- * making of a unix socket's file, take it only for a name that one walk
- * without it does not finish while a KRFFS is mounted (`vfs_names_lock`), and
- * so do open, openat and openat2, which take it besides for a device whose own
- * open needs it, the framebuffer, the mouse and a file of debugfs
- * (`synth_open_big`, `fd_open_big`); memfd_create and memfd_secret make their
- * file on a tmpfs, which never needs it; statfs and the calls that change
- * attributes by a descriptor take it for a file whose type changes it, or
- * counts its blocks, under it (`fd_attr_lock`, `statfs_of_mount`). ustat takes
- * it to ask a type without `reads_unlocked` for its counts
- * (`ksys_ustat_counts`). chdir, chroot and inotify_add_watch take it as the
- * calls on names do, while a KRFFS is mounted (`dir_from_user`), and fchdir
- * and a watch through a descriptor's link for a file of a KRFFS; the store of
- * the directory takes none, whoever shares the record. Every other step those
- * calls make takes the locks of what it touches; the user-memory copies take
- * the big lock until address spaces have locks of their own. The forms of an
- * architecture's own, i686's split offsets and the i386 calls of x86-64, are
- * marked as its tables are filled (`arch_syscall_init`, `ia32_syscall_init`).
+ * (`file_vfs_writes_unlocked`), and ftruncate and fallocate run without it for
+ * such a file alone (`fd_change_lock`); sync, syncfs, fsync, fdatasync and
+ * sync_file_range take it for a KRFFS alone (`sync_entry`, `mount_write`,
+ * `pc_sync_wait`); splice between two pipes, tee and vmsplice need only the
+ * pipes' locks, and splice, sendfile and copy_file_range take the big lock only
+ * where a read of the one end or a write of the other would (`copy_lock`);
+ * fadvise64 and readahead never take it, and cachestat only to judge a caller
+ * that has the file open for reading alone, where faccessat2 of the descriptor
+ * would (`access_fd_unlocked`); close_range closes as close does; mkdir, rmdir,
+ * unlink, symlink, link, rename, mknod and their forms with a descriptor,
+ * chmod, chown, utimensat and truncate, and the making of a unix socket's file,
+ * take it only for a name that one walk without it does not finish while a
+ * KRFFS is mounted (`vfs_names_lock`), and so do open, openat and openat2,
+ * which take it besides for a device whose own open needs it, the framebuffer,
+ * the mouse and a file of debugfs (`synth_open_big`, `fd_open_big`);
+ * memfd_create and memfd_secret make their file on a tmpfs, which never needs
+ * it; statfs and the calls that change attributes by a descriptor take it for a
+ * file whose type changes it, or counts its blocks, under it (`fd_attr_lock`,
+ * `statfs_of_mount`). ustat takes it to ask a type without `reads_unlocked` for
+ * its counts (`ksys_ustat_counts`). chdir, chroot and inotify_add_watch take it
+ * as the calls on names do, while a KRFFS is mounted (`dir_from_user`), and
+ * fchdir and a watch through a descriptor's link for a file of a KRFFS; the
+ * store of the directory takes none, whoever shares the record. Every other
+ * step those calls make takes the locks of what it touches; the user-memory
+ * copies take the big lock until address spaces have locks of their own. The
+ * forms of an architecture's own, i686's split offsets and the i386 calls of
+ * x86-64, are marked as its tables are filled (`arch_syscall_init`,
+ * `ia32_syscall_init`).
  */
 static void unlock_file_calls(void)
 {
@@ -4804,7 +4806,7 @@ static void unlock_file_calls(void)
         sys_openat2,     sys_chdir,      sys_fchdir,       sys_chroot,
         sys_sendfile,    sys_sendfile32, sys_ustat,        sys_copy_file_range,
         sys_vmsplice,    sys_fadvise64,  sys_readahead,    sys_cachestat,
-        sys_close_range,
+        sys_close_range, sys_sync,       sys_syncfs,
     };
     uint32_t i;
 

@@ -51,8 +51,8 @@
  * hold buffers and its own sleeping locks when it calls them. A get with
  * interrupts off takes no mutex: it fills a miss only from an empty or a
  * clean buffer. A failed write is recorded against the device's mounts
- * under the big lock, which the cache takes for it when the caller runs
- * without it.
+ * (`vfs_device_failed`) with the write side's lock held where the caller
+ * holds it.
  * Deadlock is kept out by two checked rules: a process holds at most
  * `BCACHE_HOLD_MAX` buffers, and while it holds any it may take only a higher
  * block on the same device. A release or a dirty mark by a process that does
