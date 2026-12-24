@@ -35,7 +35,6 @@
 #include "../../bkltimer.h"
 #include "../../evdev.h"
 #include "../../klog.h"
-#include "../../lib/kirq.h"
 #include "../../lib/kstring.h"
 #include "../../mouse.h"
 #include "../../proc/smp.h"
@@ -297,14 +296,15 @@ static int pktcnt;
 static int pktsize = 6;
 static unsigned int out_of_sync;
 
-/* The flush of an interleaving pad's last packet: armed, and its tick. */
+/* The flush of an interleaving pad's last packet: armed, and its tick; under
+ * the port's lock (`ps2mouse_lock`), as the packet. */
 static int flush_armed;
 static uint32_t flush_at;
 
 static void flush_run(void);
 
 /* Started with `flush_armed`, and left to find nothing when it is cleared. */
-static struct bkl_timer flush_timer = BKL_TIMER_INIT(flush_run, BKL_TICK_PLATFORM);
+static struct bkl_timer flush_timer = OWN_TIMER_INIT(flush_run, BKL_TICK_PLATFORM);
 
 /* Stick packets from a pad without a stick, logged once. */
 static unsigned int rejected_stick;
@@ -1420,17 +1420,13 @@ static void report_bare_ps2_packet(const uint8_t *p, int with_buttons)
  */
 static int handle_interleaved_ps2(void)
 {
-    uint32_t flags;
-
     if (pktcnt < 6) {
         return GOOD_DATA;
     }
     if (pktcnt == 6) {
         flush_armed = 1;
         flush_at = (uint32_t)kernel_ticks + MS_TO_TICKS(20);
-        flags = kirq_save(); /* a resync hands its bytes on from a thread */
-        bkl_timer_by(&flush_timer, flush_at);
-        kirq_restore(flags);
+        bkl_timer_tick(&flush_timer, tick_count() + MS_TO_TICKS(20));
         return GOOD_DATA;
     }
     flush_armed = 0;
@@ -1518,10 +1514,13 @@ static void flush_if_due(void)
  * for has given a later end. */
 static void flush_run(void)
 {
+    uint32_t flags = ps2mouse_lock();
+
     flush_if_due();
     if (flush_armed) {
-        bkl_timer_by(&flush_timer, flush_at);
+        bkl_timer_in(&flush_timer, flush_at - (uint32_t)kernel_ticks);
     }
+    ps2mouse_unlock(flags);
 }
 
 int alps_byte(uint8_t data)

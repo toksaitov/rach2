@@ -42,6 +42,18 @@ struct evdev;
  */
 struct evdev *ps2mouse_register(const char *name, uint16_t product, const uint8_t *keys);
 
+/**
+ * Take the port's lock, under which the interrupt reads a byte and a run of
+ * commands begins and ends, and turn interrupts off: for a touchpad's timer,
+ * which changes the packet the interrupt assembles, as Linux's
+ * serio_pause_rx. Any context but the interrupt's own work, which holds it.
+ * Returns what `ps2mouse_unlock` is given.
+ */
+uint32_t ps2mouse_lock(void);
+
+/** Give back the port's lock, `flags` being what `ps2mouse_lock` returned. */
+void ps2mouse_unlock(uint32_t flags);
+
 /* The reply by which the mouse acknowledges a command or its argument. */
 #define PS2MOUSE_ACK 0xFA
 
