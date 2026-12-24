@@ -1,0 +1,81 @@
+# The move of an installed volume to ext4
+
+These programs make a volume of an installed machine anew as ext4 on another disk, prove it there, and only then move it into the volume's own partition. The machine runs its recovery system the whole time and is reached over ssh; the other computer, the Mac, holds the disk with the images and the notes. `volmove` moves a volume between the partition and a file, piece by piece, and goes on after any cut; `volmake` lists the old volume and makes the new one, in a small Linux in QEMU that has no network. Until the new volume is whole and has the old one's list, the partition is only read, and after that the old volume's image leads back to it at any moment.
+
+Nothing here has touched a real volume: what is proven is proven on made-up ones, as [Tests](#tests) says.
+
+## Use
+
+The testing PC makes the two things that the Mac cannot, and the Mac takes them from there with their sums:
+
+    make ARCH=x86_64 rach2-recovery-image
+    sh tools/lenovo/ext4move/mkpeer.sh build/tmp/volpeer
+    python3 tools/lenovo/ext4move/guest/mkguest aarch64-linux build/tmp/guest
+
+NOTES is a directory on the Mac's own disk with `volpeer`, `guest/` and the file `target`, which `volmove look` helps to write from `/proc/disk` there:
+
+    ssh = ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 root@LENOVO
+    model = the model of `disk N`, as it stands there
+    serial = the serial of `identity N`
+    part = 6
+    start = the partition's first sector
+    sectors = its length
+    guid = its GUID
+    uuid = the volume's own UUID
+
+OLD, ROOT and NEW are files on the external disk, COPY one on the Mac's. Each line below ends with 0 or is not followed by the next. The same command goes on after a stop.
+
+    volmove -n NOTES boot recovery        # then restart the machine
+    volmove -n NOTES boot
+    volmove -n NOTES out OLD
+    volmove -n NOTES seal old OLD
+    volmove -n NOTES copy OLD COPY
+    volmake -n NOTES list OLD
+    volmake -n NOTES root OLD ROOT
+    volmake -n NOTES new OLD ROOT NEW
+    volmove -n NOTES seal new NEW
+    volmove -n NOTES in NEW
+
+After the last, `e2fsck -fn` on the partition, in recovery, finds nothing. At any point from the first write on, `volmove -n NOTES back OLD` gives the partition the bytes it had, and `volmove uncopy COPY IMAGE` makes OLD's volume again when the external disk is lost.
+
+`volmove` keeps the Mac awake while it runs. When four minutes pass without a piece it says so and goes on trying; `-g SECONDS` has it give up. Each program's usage has the rest.
+
+## Interfaces
+
+* **Exit status** of `volmove` and `volmake`: 0 done, 1 stopped, 2 usage, 3 refused.
+* **`out.record`, `in.record`, `back.record`:** a head that names the direction, the source's sum, the disk's serial, the partition's GUID, first sector and length and the number of pieces; then a line for each piece with its sum, once it is on its disk and has been read back, and a mark for each step around them. Every line ends with a sum over all before it, so a torn end is dropped and a changed line is refused.
+* **`old.seal`, `new.seal`:** what an image is: the sum of each piece, the runs of blocks in use, by the volume's own bitmaps, the sum of those, and the third sector.
+* **`lists/`:** `old.list`, `new.list`, `root-old.list` and `root-new.list`, in `vollist`'s form, one line for each name. They hold every name of the volume and stay in NOTES.
+* **`volpeer`** reads requests on its standard input and answers on its output; its head comment has the form.
+
+## Design
+
+* **A piece is noted once it is safe.** `out` writes a piece to its file, flushes, reads it back and compares, and then notes it. `in` and `back` send a piece; `volpeer` checks the sum, writes, flushes, reads the disk again and answers with the sum of what it read. A start that goes on reads every noted piece again before it skips one.
+* **Two bytes make a volume.** ext2 and ext4 are known by the magic at byte 1080, in the third sector. `in` and `back` make that sector zeros first, flush and read it back, and write it last, after everything else has been flushed, read back and compared. Between the two nothing takes the partition for a volume, and nobody runs `e2fsck` on it, which would look for a second superblock.
+* **What is written is what the bitmaps say.** Every block in use goes in, a zero one too, since the partition has old bytes there. Free blocks are not sent, but by `back`, which also restores those that differ, so that the partition has the sum it had at `out`; `-u` leaves them.
+* **Before the first write** the machine must start recovery and nothing else, the disk's model and serial and the partition's place, length and GUID must be the target's, nothing of the disk may be mounted, and the whole partition must still have the sum of `out`.
+* **One receiver at a time.** A new `volpeer` ends the last and waits until it is gone, so that no write of an old connection lands after a new one's.
+* **The new volume** is made with each feature named, with one inode for 32 KiB and the old volume's label, UUID, reserved share and answer to errors. `rsync` copies the files in two passes, first those with holes and then the rest without looking for any, so that a file that had none, a swap file or an image, gets none. The flags and the times of reading come last, from the list.
+* **The root image** is a volume of its own and is made by the same steps. It goes into the new volume under its old name with every block written.
+* **The list decides.** `vollist` writes for each name its type, rights, owner, size, times of change and of reading, link text or device number, flags, every extended attribute with its bytes, how many names the file has and which, whether it has holes, and the SHA-256 of its bytes. `volmake` compares the lists of the old and the new volume. Before it lists, the guest makes a small volume with an attribute of each kind, mounts it again and reads them, so that a kernel or a tool that does not show them ends the step.
+* **The guest** is the pinned nixpkgs' kernel, BusyBox, Python, e2fsprogs and rsync in RAM, for the PC that runs it: arm64 on the Mac, x86-64 on the testing PC. It sees the images as disks by their serials, the old one read-only, and shares only `lists/`.
+
+## Limits
+
+* Volumes have blocks of 4 KiB. An ext2 or ext4 volume with a journal to replay, orphans, or a feature that is not known here is refused.
+* A copy of files does not keep a file's inode number and generation, its times of birth and of its last change of state, nor which of its zeros are holes. The list leaves them out.
+* A directory's size is its file system's own and is not compared.
+* A flag that ext4 does not let a user set would be in the old list and not in the new, and `new` then fails; ext2 volumes of Rach2 have none.
+* Our kernel must read ext4 before the new volume can start, in a guest or on the machine.
+
+## Tests
+
+All of them run on made-up volumes, in memory, and remove what they make. They need `/dev/kvm` to be quick, `gcc`, `mke2fs` and `e2fsck`; the guest is `mkguest x86_64-linux build/tmp/guest`.
+
+    python3 tools/lenovo/ext4move/prove/cuts.py -j 3 build/tmp/cuts
+    python3 tools/lenovo/ext4move/prove/fuzz.py -t 60
+    python3 tools/lenovo/ext4move/prove/makes.py build/tmp/guest build/tmp/makes
+
+* `cuts.py` moves a volume of 256 MiB with 2,400 files in and back, with `volpeer` on a disk that keeps its writes in a cache until a flush, and starts anew after each cut: the power gone at each of the 294 writes and flushes, the network lost at each of the 754 messages, the other way taken after a cut, the external disk gone in each step, a wrong byte in the image, in the record and on the disk, and each refusal. The end is always the same bytes, and between the first write and the last nothing on the partition has the magic. `-p K/N` runs a part and `-k WORD` the cases with WORD in their name.
+* `fuzz.py` changes the superblock, the descriptors and the bitmaps of small volumes, makes their checksums right again, and has `extfs.py` judge them: each is refused or gives runs inside the volume, within a bounded time.
+* `makes.py` makes up a volume with every kind of name, type, right, owner, time, attribute, flag, link and hole, and has `volmake` list and make it. It then spoils one thing of each kind on a copy, 17 in all, and the comparison must name each and nothing else. Last, each disk goes away at several places of each step, and `volmake` is killed: no file may have its final name, and the same command must then end well.

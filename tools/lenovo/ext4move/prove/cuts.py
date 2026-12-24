@@ -273,7 +273,9 @@ def lose(bench, name, at):
     case = Case(bench, f"{name}-lose-{at}", before)
     case.set("lose", at)
     case.ok(*command)
-    assert "the connection is lost" in case.said, "no message was lost"
+    # After the last answer there is nothing left to lose.
+    lost = "the connection is lost" in case.said
+    assert lost or case.number("messages") == at, "no message was lost"
     assert case.disk() == after, "the end is another than without a loss"
     case.end()
 

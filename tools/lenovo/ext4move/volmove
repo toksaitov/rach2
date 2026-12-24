@@ -25,8 +25,8 @@ this file has the order of the commands.
                           leaves the free blocks as they are
 
 Exits 0 when the step has ended, 1 when it was stopped and the same command
-goes on from there, 2 for a wrong command line, and 3 when it was refused, with
-nothing written for it.
+goes on from there, 2 for a wrong command line, and 3 when it was refused: what
+it found is not what the notes say, and it has written nothing since.
 """
 
 import argparse
