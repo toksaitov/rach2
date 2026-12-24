@@ -102,9 +102,9 @@ uint32_t rtc_step_count(void)
     return 1u;
 }
 
-const struct vfs_type vfs_krffs_type = {0, 0, 0, 1, 0, 0};
-static const struct vfs_type other_type = {0, 0, 0, 1, 0, 0};
-static const struct vfs_type plain_type = {0, 0, 0, 0, 0, 0};
+const struct vfs_type vfs_krffs_type = {0, 0, 0, 0, 0};
+static const struct vfs_type other_type = {0, 0, 0, 0, 0};
+static const struct vfs_type plain_type = {0, 0, 0, 0, 0};
 static const struct vfs_type unlocked_type = {
     .name = "unlocked", .reads_unlocked = 1, .ends_unlocked = 1};
 static struct open_file *reader;

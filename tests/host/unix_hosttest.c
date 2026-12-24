@@ -1155,7 +1155,7 @@ static int same(const char *a, const char *b)
  * armed there runs, as another thread would while this one waits for the
  * disk. EADDRINUSE when the path has a file.
  */
-int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uint32_t *ino)
+int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uint64_t *id)
 {
     int i;
 
@@ -1177,14 +1177,14 @@ int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uin
     files_made++;
     ref->mnt = &sockmount;
     ref->node = &sockfiles[i];
-    *ino = 100u + (uint32_t)i;
+    *id = 100u + (uint32_t)i;
     return 0;
 }
 
 /** Find the socket file `path` and hold it in `ref`, after a sleep in which
  * the sibling armed there runs, as in `fs_socket_bind`. ENOENT when there is
  * none. */
-int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino)
+int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint64_t *id)
 {
     int i;
 
@@ -1194,7 +1194,7 @@ int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino)
             ref->mnt = &sockmount;
             ref->node = &sockfiles[i];
             files_found++;
-            *ino = 100u + (uint32_t)i;
+            *id = 100u + (uint32_t)i;
             return 0;
         }
     }

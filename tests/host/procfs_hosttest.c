@@ -1132,7 +1132,7 @@ uint32_t unix_inode(const fd_entry_t *e)
  * and its description, and the path the root gives the program's node now,
  * NULL for none. */
 krffs_file_system_t *krffs_fs;
-const struct vfs_type vfs_krffs_type = {"krffs", 0, 0, 1, 0};
+const struct vfs_type vfs_krffs_type = {"krffs", 0, 0, 0};
 static struct vfs_mount root_mount, other_mount;
 static krffs_file_system_t root_fs;
 static krffs_node_t root_dir, program;
@@ -1181,7 +1181,7 @@ static int entry_lookup(struct vfs_mount *mnt, void *parent, const char *leaf, v
 
 static const struct vfs_ops entry_ops = {
     .lookup = entry_lookup, .hold = entry_hold, .put = entry_put};
-static const struct vfs_type entry_type = {"entries", NULL, &entry_ops, 1, 0};
+static const struct vfs_type entry_type = {"entries", NULL, &entry_ops, 0};
 static char exec_path[] = "/tmp/a";
 /* The path a description was opened by, and the text it keeps it in. */
 static const char named_path[] = "/srv/named";
