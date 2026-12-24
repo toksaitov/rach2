@@ -7,6 +7,11 @@
  * fuzz-deps: rach2/sys/fs/ext2_alloc.c rach2/sys/fs/ext2_batch.c
  * fuzz-deps: rach2/sys/fs/ext2_check.c rach2/sys/fs/ext2_dir.c
  * fuzz-deps: rach2/sys/fs/ext2_file.c rach2/sys/fs/ext2_acl.c
+ * fuzz-deps: rach2/sys/fs/ext2_admit.c rach2/sys/fs/ext2_inode.c
+ * fuzz-deps: rach2/sys/fs/ext2_map.c rach2/sys/fs/ext2_meta.c
+ * fuzz-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
+ * fuzz-deps: rach2/sys/fs/ext2_path.c rach2/sys/fs/ext2_super.c
+ * fuzz-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
  * fuzz-deps: rach2/sys/fs/posixacl.c
  * fuzz-deps: tests/host/compat/ids_root.c tests/host/compat/walkseq_host.c
  * fuzz-deps: tests/host/compat/buffer_kernel.c

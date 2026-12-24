@@ -13,6 +13,11 @@
  * host-deps: rach2/sys/fs/ext2_alloc.c rach2/sys/fs/ext2_batch.c
  * host-deps: rach2/sys/fs/ext2_check.c rach2/sys/fs/ext2_dir.c
  * host-deps: rach2/sys/fs/ext2_file.c rach2/sys/fs/ext2_acl.c
+ * host-deps: rach2/sys/fs/ext2_admit.c rach2/sys/fs/ext2_inode.c
+ * host-deps: rach2/sys/fs/ext2_map.c rach2/sys/fs/ext2_meta.c
+ * host-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
+ * host-deps: rach2/sys/fs/ext2_path.c rach2/sys/fs/ext2_super.c
+ * host-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
  * host-deps: rach2/sys/fs/posixacl.c
  * host-deps: rach2/sys/fs/ext2.c rach2/sys/fs/bcache.c rach2/sys/fs/fatcommon.c
  * host-deps: rach2/sys/block/chain.c rach2/sys/fs/fd.c rach2/sys/fs/lock.c

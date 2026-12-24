@@ -1,6 +1,14 @@
 # ext2
 
-The ext2 file system is the type `ext2` of `mount(2)` and the root of the installed system, read and written through the buffer cache (`bcache.h`). It exists so that the root on a disk has a standard format with a standard checker: the host's `mke2fs` makes the volumes (`tools/image/mkext2.sh`), and [e2fsck(8)](../../../man/man8/e2fsck.8) repairs them. The driver repairs nothing but free counts, the bits of blocks a file names, entries naming unused inodes or of the wrong type and link counts, as `e2fsck -p` does. It checks a volume not unmounted cleanly before writing to it, and on a `sync` or `dirsync` mount writes in an order that leaves every stop repairable without losing a file's data. The code is the same on i686 and x86-64. Its code is in six files, which share `ext2_internal.h`: `ext2.c` has the mount, the superblock, the inode table and the nodes in memory; `ext2_alloc.c` the bitmaps, the group descriptors and the free counts; `ext2_batch.c` the file-write batch; `ext2_dir.c` the directories and the operations on names; `ext2_file.c` a file's data, its block map and its `fsync`; and `ext2_check.c` the check at a writable mount. `ext2xattr.c` is the codec of the attribute block, and `ext2_acl.c` keeps the POSIX ACLs in it.
+The ext2 file system is the type `ext2` of `mount(2)` and the root of the installed system, read and written through the buffer cache (`bcache.h`). It exists so that the root on a disk has a standard format with a standard checker: the host's `mke2fs` makes the volumes (`tools/image/mkext2.sh`), and [e2fsck(8)](../../../man/man8/e2fsck.8) repairs them. The driver repairs nothing but free counts, the bits of blocks a file names, entries naming unused inodes or of the wrong type and link counts, as `e2fsck -p` does. It checks a volume not unmounted cleanly before writing to it, and on a `sync` or `dirsync` mount writes in an order that leaves every stop repairable without losing a file's data. The code is the same on i686 and x86-64. Its files share `ext2_internal.h`, and each has one part:
+
+* The volume: `ext2_super.c` has the superblock, the mount and its end; `ext2_meta.c` the reads and writes of every block of metadata; `ext2_alloc.c` the bitmaps, the group descriptors and the free counts; `ext2_check.c` the check at a writable mount; and `ext2.c` the mount's locks.
+* The calls: `ext2_admit.c` admits each one and has the operations table.
+* An inode: `ext2_inode.c` has the nodes in memory, their last put, and the inode table; `ext2_xattr_ops.c` the attributes.
+* A file: `ext2_file.c` has its data, `ext2_map.c` its block map, `ext2_batch.c` the file-write batch, and `ext2_sync.c` `fsync` and `sync`.
+* A name: `ext2_dir.c` has the entries of a directory, `ext2_names.c` the operations on them, `ext2_order.c` the order in which their changes reach the disk, and `ext2_path.c` a node's path.
+
+`ext2xattr.c` is the codec of the attribute block, and `ext2_acl.c` keeps the POSIX ACLs in it.
 
 ## Interfaces
 

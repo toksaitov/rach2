@@ -29,14 +29,24 @@
 #include "proc/tgroup.h"
 
 static unsigned int row_xchg(volatile unsigned int *p, unsigned int value);
-#define arch_atomic_xchg row_xchg
 #include "fs/ext2.c"
-#undef arch_atomic_xchg
 #include "fs/ext2_alloc.c"
 #include "fs/ext2_batch.c"
 #include "fs/ext2_check.c"
 #include "fs/ext2_dir.c"
 #include "fs/ext2_file.c"
+#include "fs/ext2_admit.c"
+#define arch_atomic_xchg row_xchg
+#include "fs/ext2_inode.c"
+#undef arch_atomic_xchg
+#include "fs/ext2_map.c"
+#include "fs/ext2_meta.c"
+#include "fs/ext2_names.c"
+#include "fs/ext2_order.c"
+#include "fs/ext2_path.c"
+#include "fs/ext2_super.c"
+#include "fs/ext2_sync.c"
+#include "fs/ext2_xattr_ops.c"
 #include "fs/ext2_acl.c"
 #include "fs/posixacl.c"
 
