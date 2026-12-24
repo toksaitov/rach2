@@ -469,6 +469,32 @@ int wq_active(const wait_queue_t *wq)
     return wq != NULL && wq->head != NULL;
 }
 
+/** Count a wake of `wq` of each kind among `kinds`; the queue's lock is
+ * held. */
+static void wq_count(wait_queue_t *wq, uint32_t kinds)
+{
+    int k;
+
+    for (k = 0; k < WQ_KINDS; k++) {
+        if (kinds & (1u << k)) {
+            wq->wakes[k]++;
+        }
+    }
+}
+
+/** Call the function of the record `w` with `nest`, but for an exclusive
+ * one once `*exclusive_done`, which one that woke a waiter sets; the
+ * queue's lock is held. */
+static void wq_call(struct wq_waiter *w, uint32_t kinds, unsigned int nest, uint64_t *cpus,
+                    int *exclusive_done)
+{
+    if (!(w->flags & WQ_EXCLUSIVE)) {
+        (void)w->func(w, kinds, nest, cpus);
+    } else if (!*exclusive_done) {
+        *exclusive_done = w->func(w, kinds, nest, cpus) != 0;
+    }
+}
+
 /**
  * Wake every process on `wq` and count the wake of each kind among `kinds`;
  * the queue's lock is held. Each wake is made under the lock, as Linux's
@@ -485,20 +511,11 @@ static void wq_wake_locked(wait_queue_t *wq, uint32_t kinds, unsigned int nest, 
     struct wq_waiter **link = &wq->head;
     struct wq_waiter *w;
     int exclusive_done = 0;
-    int k;
 
-    for (k = 0; k < WQ_KINDS; k++) {
-        if (kinds & (1u << k)) {
-            wq->wakes[k]++;
-        }
-    }
+    wq_count(wq, kinds);
     while ((w = *link) != NULL) {
         if (w->func) {
-            if (!(w->flags & WQ_EXCLUSIVE)) {
-                (void)w->func(w, kinds, nest, cpus);
-            } else if (!exclusive_done) {
-                exclusive_done = w->func(w, kinds, nest, cpus) != 0;
-            }
+            wq_call(w, kinds, nest, cpus, &exclusive_done);
             link = &w->next;
             continue;
         }
@@ -527,6 +544,25 @@ void wq_wake(wait_queue_t *wq, uint32_t kinds)
     flags = irq_save();
     wq_lock(wq);
     wq_wake_locked(wq, kinds, 0, &cpus);
+    wq_unlock(wq);
+    wq_kick(cpus);
+    irq_restore(flags);
+}
+
+void wq_wake_pollers(wait_queue_t *wq, uint32_t kinds)
+{
+    struct wq_waiter *w;
+    uint64_t cpus = 0;
+    int exclusive_done = 0;
+    uint32_t flags = irq_save();
+
+    wq_lock(wq);
+    wq_count(wq, kinds);
+    for (w = wq->head; w; w = w->next) {
+        if (w->func) {
+            wq_call(w, kinds, 0, &cpus, &exclusive_done);
+        }
+    }
     wq_unlock(wq);
     wq_kick(cpus);
     irq_restore(flags);
