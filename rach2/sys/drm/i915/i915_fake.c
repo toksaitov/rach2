@@ -897,10 +897,10 @@ static int fake_shadow_current(struct i915_fake *f, const struct fake_shadow *sh
 /**
  * i915_hw.h's `aperture_page`: the shadow of the aperture's page at
  * `offset`, made and filled at its first use and filled again when its
- * entry or fence has changed. The driver calls it under the big kernel
- * lock, as it does every aperture operation, and the interrupt handler
- * changes neither the entries nor the fences, so the fake's lock is not
- * taken. 0, or -1 past the aperture or without memory.
+ * entry or fence has changed. The driver calls it under the GEM lock, as it
+ * does every aperture operation, and the interrupt handler changes neither
+ * the entries nor the fences, so the fake's lock is not taken. 0, or -1 past
+ * the aperture or without memory.
  */
 static int fake_aperture_page(struct i915_hw *hw, uint64_t offset, uintptr_t *phys)
 {

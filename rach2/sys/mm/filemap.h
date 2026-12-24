@@ -239,8 +239,11 @@ int32_t filemap_read_resident(const struct open_file *ofd, uint64_t off, char __
  * (`shmem_truncate`), and clear their dirty bits; the pages that the mappings
  * of a file with no record hold past it, such as one of the RAM root, are
  * taken out of them too, private copies among them. The caller holds the
- * file's lock, or on a type without one the mount's namespace lock, under
- * which a fault looks for a page, so that none brings one in again. */
+ * file's lock, or the mount's namespace lock on a type whose changes take
+ * that (`file_locks_changes`), under which a fault looks for a page, so that
+ * none brings one in again. On another type, such as FUSE, it holds neither:
+ * the size is set already, past which no later fault finds a page, and a
+ * fault under way begins again, since the count of zaps moved. */
 void filemap_file_truncated(const struct vfs_mount *mnt, uint64_t ino, uint64_t size);
 
 /** For fsync of the file `ofd` is open on, write the file's dirty pages
