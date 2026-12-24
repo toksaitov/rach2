@@ -110,6 +110,7 @@ Rights:
 * **A user could run a set-id program with its rights although a `chmod` had just kept that user out,** `b55ff241f`.
 * **The former owner of a device could still change its mode or ACL** just after root had given it to somebody else, `ba416b5fc`; and a `chown` in a user namespace could give the file to a third user, `f701835d9`.
 * **A file of `/proc/PID` kept open showed the next process with that number,** `337790e25`.
+* **A user in a network namespace of their own could ping out of it** by Rach2's own three ping calls, which asked nothing about the namespace: forced, the frames read on the wire on i686 and by both entries of x86-64, `7c843e1bb` (loop a, #6972). They answer `ENETUNREACH` there now, as a raw socket does.
 
 Programs that wait or stop:
 

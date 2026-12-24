@@ -134,6 +134,7 @@ Rights:
 | A user ran a set-id program although a `chmod` had just kept that user out | `b55ff241f` | nineteenth |
 | The former owner of a device changed its mode after root had given it away, and a `chown` in a user namespace gave a file to a third user | `ba416b5fc`, `f701835d9` | nineteenth |
 | A file of `/proc/PID` kept open showed the next process with that number | `337790e25` | nineteenth |
+| A user in a network namespace of their own sent echo requests out by the machine's own cards and read the answers, by Rach2's own ping calls | `7c843e1bb` | nineteenth |
 
 Stops and waits without an end:
 
