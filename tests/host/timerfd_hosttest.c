@@ -527,6 +527,13 @@ static void blank(struct ktimer *t)
     hrtimer_init(&t->hr, ktimer_run);
 }
 
+/** Delete the timer `link` names in a hold of the timers' lock, as
+ * timer_delete does. */
+static void drop(struct ktimer **link)
+{
+    ptimer_free(link, 1, spin_lock_irqsave(&timer_lock));
+}
+
 /** Arm `t` from `s` in a hold of the timers' lock, as `set_and_report` does. */
 static int32_t arm(struct ktimer *t, int flags, const struct setting *s)
 {
@@ -536,7 +543,7 @@ static int32_t arm(struct ktimer *t, int flags, const struct setting *s)
 
     timer_unlock(irq);
     if (test.waited) {
-        test_arm_check(t, test.before);
+        test_arm_check(t->id, test.before);
     }
     return rc;
 }
@@ -782,13 +789,13 @@ static void cancel_periodic_rows(void)
     step_clock((int64_t)NS_PER_SEC);
     CHECK(timerfd_read(&entry, (char *)user, 8) == -ECANCELED, "its read fails with ECANCELED");
     CHECK(!timer.armed, "a timer whose expiration nothing touched stays disarmed");
-    current_setting(&timer, &got);
+    (void)current_setting(&timer, 0, &got);
     CHECK(got.vsec == 0 && got.vnsec == 0 && got.isec == 0 && got.insec == NS_PER_TICK,
           "it reports no time left and its interval");
 
     cancel_arm_at(&every, 1, TICK_HZ);
     tick(TICK_HZ + 1u);
-    current_setting(&timer, &got);
+    (void)current_setting(&timer, 0, &got);
     step_clock((int64_t)NS_PER_SEC);
     CHECK(timerfd_read(&entry, (char *)user, 8) == -ECANCELED, "its read fails with ECANCELED");
     CHECK(timer.armed && timer.count == 0, "a timer timerfd_gettime touched runs on");
@@ -799,7 +806,7 @@ static void cancel_periodic_rows(void)
     tick(2u * TICK_HZ);
     CHECK(timer.count == 1 && timer.expired, "a timer every second from 2 s expires at 2 s");
     step_clock(-(int64_t)NS_PER_SEC / 2);
-    current_setting(&timer, &got);
+    (void)current_setting(&timer, 0, &got);
     CHECK(got.vsec == 0 && got.vnsec == NS_PER_SEC / 2 && timer.count == 0,
           "after a step back to 1.5 s, timerfd_gettime reports the half second to 2 s");
     CHECK(timerfd_read(&entry, (char *)user, 8) == -ECANCELED, "its read fails with ECANCELED");
@@ -859,7 +866,7 @@ static void pending_rows(void)
     reset();
     tick_pending = 1;
     CHECK(arm(&timer, 0, &one) == 0, "a timer of a tick arms while a tick is pending");
-    current_setting(&timer, &got);
+    (void)current_setting(&timer, 0, &got);
     CHECK(got.vsec == 0 && got.vnsec == NS_PER_TICK, "it reports the tick it waits");
     tick_pending = 0;
     tick(1001);
@@ -1061,7 +1068,7 @@ static void deferred_rows(void)
     CHECK(timer.overrun == 4,
           "while timer_getoverrun still reports 4, the overrun of the signal delivered");
     model_phase_ns = 950000;
-    current_setting(&timer, &now);
+    (void)current_setting(&timer, 0, &now);
     CHECK(now.vsec == 0 && now.vnsec == 50000 && now.insec == 100000,
           "a query at 0.95 ms reports 50 us to the next expiration");
     CHECK(group.info[SIGALRM].uid == 0 && timer.set_count == 4 && posts == 2,
@@ -1125,7 +1132,7 @@ static void posted_rows(void)
     interrupt();
     CHECK(posts == 2 && group.info[SIGALRM].uid == 1 && !timer.armed,
           "and the one-shot expiration of the new setting adds one to it");
-    ptimer_free(&group.timers, 1);
+    drop(&group.timers);
     CHECK(posts == 2 && (group.pending & KSIG_BIT(SIGALRM)) && group.timers == NULL,
           "timer_delete leaves it pending too");
 
@@ -1232,13 +1239,13 @@ static void none_rows(void)
     ptimer_start(SIGEV_NONE);
     CHECK(arm(&timer, 0, &once) == 0 && !timer.started, "a one-shot SIGEV_NONE timer arms");
     model_phase_ns = 200000;
-    current_setting(&timer, &now);
+    (void)current_setting(&timer, 0, &now);
     CHECK(now.vsec == 0 && now.vnsec == 0, "expired, it has no time left before the tick");
 
     ptimer_start(SIGEV_NONE);
     CHECK(arm(&timer, 0, &every) == 0, "a periodic SIGEV_NONE timer arms");
     model_phase_ns = 500000;
-    current_setting(&timer, &now);
+    (void)current_setting(&timer, 0, &now);
     CHECK(now.vsec == 0 && now.vnsec == 200000 && posts == 0,
           "queried at 0.5 ms it reports 0.2 ms, and posts nothing");
 
@@ -1246,7 +1253,7 @@ static void none_rows(void)
     CHECK(arm(&timer, 0, &tenth) == 0, "a SIGEV_NONE timer every 0.1 ms arms");
     model_phase_ns = 299900;
     read_step_ns = 200;
-    current_setting(&timer, &now);
+    (void)current_setting(&timer, 0, &now);
     read_step_ns = 0;
     CHECK(now.vsec == 0 && now.vnsec == 100 && timer.end == 1000 * (int64_t)NS_PER_TICK + 300000,
           "queried at 0.2999 ms on a clock that moves on, it reports the 100 ns from its reading");
@@ -1351,7 +1358,7 @@ static void key_rows(void)
     model_phase_ns = 100000;
     interrupt();
     CHECK(posts == 1 && group.info[SIGALRM].timer_key == timer.key, "and posts its signal");
-    ptimer_free(&group.timers, 1);
+    drop(&group.timers);
     CHECK(group.timers == NULL && group.timers_gone == NULL,
           "deleted, it leaves no record, since none of its expirations waits");
     blank(&later);
@@ -1463,7 +1470,7 @@ static void waiting_rows(void)
     model_phase_ns = 200000;
     interrupt();
     CHECK(posts == 1 && second.count == 1, "the second's expiration waits for the first's signal");
-    ptimer_free(&timer.in_group, 1);
+    drop(&timer.in_group);
     CHECK(timer.in_group == NULL && group.timers_gone == &second,
           "timer_delete keeps the second's record while its expiration waits");
     group.pending = 0;
@@ -1650,7 +1657,7 @@ static void elapsed_rows(void)
                        : "its notification waits at 1001 and it stands at 1002");
         model_phase_ns = NS_PER_TICK / 2;
         if (how == 1) {
-            ptimer_free(&group.timers, 1);
+            drop(&group.timers);
             CHECK(group.timers_gone == &timer, "deleted at 1002.5, it keeps its record");
         } else {
             CHECK(arm(&timer, 0, &off) == 0 && !timer.armed && timer.set_count == 0,
@@ -1704,7 +1711,7 @@ static void order_rows(void)
         CHECK(timer.count == 1 && second.count == 1 && posts == 0,
               "both notifications wait for a user's signal");
         if (deleted) {
-            ptimer_free(&timer.in_group, 1);
+            drop(&timer.in_group);
             CHECK(group.timers_gone == &second, "timer 2, deleted, keeps its record");
         }
         (void)take_signal(SIGALRM);
@@ -1846,7 +1853,7 @@ static void discard_rows(void)
     interrupt();
     model_phase_ns = 200000;
     interrupt();
-    ptimer_free(&timer.in_group, 1);
+    drop(&timer.in_group);
     CHECK(timer.count == 1 && group.timers_gone == &second && ptimer_count(&group) == 2,
           "both wait for a user's signal, timer 2 deleted with its record kept");
     discard(KSIG_BIT(SIGALRM));
@@ -1868,7 +1875,7 @@ static void discard_rows(void)
           "a timer of SIGTSTP arms at 0.1 ms and one of SIGCONT at 0.2 ms");
     model_phase_ns = 100000;
     interrupt();
-    ptimer_free(&timer.in_group, 1);
+    drop(&timer.in_group);
     CHECK(second.count == 1 && group.timers_gone == &second,
           "the SIGTSTP timer's notification waits for a user's SIGTSTP, the timer deleted");
     model_phase_ns = 200000;
@@ -1909,7 +1916,7 @@ static void exec_rows(void)
     interrupt();
     model_phase_ns = 200000;
     interrupt();
-    ptimer_free(&timer.in_group, 1);
+    drop(&timer.in_group);
     CHECK(posts == 1 && (group.pending & KSIG_BIT(SIGUSR1)) && second.count == 1 &&
               group.timers_gone == &second,
           "the first's signal is pending and the deleted second's waits for a user's");
@@ -1950,7 +1957,7 @@ static void interval_rows(void)
     CHECK(arm(&timer, TFD_TIMER_ABSTIME, &past) == 0, "a timer for 10 s every second arms at 20 s");
     tick(kernel_ticks);
     CHECK(timer.count == 1 && timer.expired, "its first tick counts one and stops it");
-    current_setting(&timer, &got);
+    (void)current_setting(&timer, 0, &got);
     CHECK(timer.count == 11, "timerfd_gettime counts every second from 10 s to 20 s");
     CHECK(got.vsec == 1 && got.vnsec == 0 && got.isec == 1 && got.insec == 0,
           "its next expiration is a second away, at 21 s");
@@ -1958,7 +1965,7 @@ static void interval_rows(void)
     reset();
     model_phase_ns = 0;
     CHECK(arm(&timer, 0, &half) == 0, "a timer every tick and a half arms");
-    current_setting(&timer, &got);
+    (void)current_setting(&timer, 0, &got);
     CHECK(got.isec == 0 && got.insec == 3 * NS_PER_TICK / 2, "it reports its interval whole");
     for (n = 1001; n <= 1006; n++) {
         tick(n);
@@ -2012,7 +2019,7 @@ static void long_rows(void)
 
     reset();
     CHECK(arm(&timer, 0, &days) == 0, "a timer of 200 days arms");
-    current_setting(&timer, &got);
+    (void)current_setting(&timer, 0, &got);
     CHECK(got.vsec == 17280000 && got.vnsec == 0, "a timer of 200 days reports 200 days");
     tick(1000u + 17280000ull * TICK_HZ);
     CHECK(timer.count == 0 && timer.armed, "a timer of 200 days does not expire early");
@@ -2024,14 +2031,14 @@ static void long_rows(void)
     CHECK(arm(&timer, 0, &every) == 0, "a timer every 200 days arms as its tick begins");
     tick(kernel_ticks + TICK_HZ);
     CHECK(timer.count == 1, "its first expiration comes after a second");
-    current_setting(&timer, &got);
+    (void)current_setting(&timer, 0, &got);
     CHECK(got.vsec == 17280000 && got.vnsec == 0 && got.isec == 17280000 && got.insec == 0,
           "its next expiration is 200 days away, and its interval 200 days");
     model_phase_ns = NS_PER_TICK / 2;
 
     reset();
     CHECK(arm(&timer, 0, &forever) == 0, "a timer past the most seconds a setting keeps arms");
-    current_setting(&timer, &got);
+    (void)current_setting(&timer, 0, &got);
     CHECK(got.vsec == (int64_t)TIME_MAX, "it is taken as the most seconds a setting keeps");
 }
 
