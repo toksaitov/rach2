@@ -60,13 +60,15 @@
 #define STICK_CLOSING  4 /* gone; the holds are being waited out */
 
 /* The step takes a free record and marks one closing; every other change is
- * a pass's. Both change `state`, `slot`, `lun` and `disk` under `usbdisk_lock`,
- * under which /proc/usb copies them; `marked` is the pass's alone. */
+ * a pass's. Both change `state`, `turn`, `slot`, `lun` and `disk` under
+ * `usbdisk_lock`, under which /proc/usb copies them; `marked` is the pass's
+ * alone. */
 struct usbdisk {
     int state;
-    int slot;   /* the class driver's slot */
-    int lun;    /* the logical unit on it */
-    int marked; /* `close_down` has ended: the nodes hidden and the caches told */
+    uint32_t turn; /* the sticks that have had the record, this one the last */
+    int slot;      /* the class driver's slot */
+    int lun;       /* the logical unit on it */
+    int marked;    /* `close_down` has ended: the nodes hidden and the caches told */
     struct disk *disk;
 };
 
@@ -110,6 +112,7 @@ void usbdisk_arrived(int slot, int lun)
         }
     }
     if (n < USBDISK_MAX) {
+        sticks[n].turn++;
         sticks[n].slot = slot;
         sticks[n].lun = lun;
         sticks[n].marked = 0;
@@ -593,7 +596,8 @@ static int stick_line(const struct usbdisk *s, char *out, int size)
 }
 
 /** The line is made again when the record changed meanwhile, so that it is
- * never of two sticks. */
+ * never of two sticks. The next stick may have the last one's record, slot and
+ * disk, so its `turn` tells them apart. */
 int usbdisk_describe(int n, char *out, int size)
 {
     struct usbdisk s, now;
@@ -607,6 +611,6 @@ int usbdisk_describe(int n, char *out, int size)
         s = now;
         len = there ? stick_line(&s, out, size) : 0;
         there = stick_look(n, &now);
-    } while (now.state != s.state || now.disk != s.disk || now.slot != s.slot || now.lun != s.lun);
+    } while (now.turn != s.turn || now.state != s.state || now.disk != s.disk);
     return len;
 }
