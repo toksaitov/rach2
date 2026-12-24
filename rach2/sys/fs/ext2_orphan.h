@@ -115,6 +115,10 @@ int ext2_orphan_cut(struct ext2_mount *em, struct ext2_node *n);
  */
 uint32_t ext2_orphan_next(struct ext2_mount *em, uint32_t ino);
 
+/** Whether the volume has a note of inode `ino`: a file without a name that is
+ * open, or one with a name whose cut has not ended. */
+int ext2_orphan_noted(struct ext2_mount *em, uint32_t ino);
+
 /** Whether the mount is ending inode `ino`, whose number it has checked, so
  * that a load may find it without a link. Never on a volume without a
  * journal. */

@@ -85,9 +85,9 @@ static void orphan_drop(struct ext2_orphans *all, struct ext2_orphan *o)
     kfree(o);
 }
 
-/** Whether the mount has a note of inode `ino`. */
-static int orphan_noted(struct ext2_orphans *all, uint32_t ino)
+int ext2_orphan_noted(struct ext2_mount *em, uint32_t ino)
 {
+    struct ext2_orphans *all = &em->orphans;
     uint32_t flags = spin_lock_irqsave(&all->look);
     int noted = orphan_find(all, ino) != 0;
 
@@ -374,7 +374,7 @@ int ext2_orphan_add(struct ext2_mount *em, struct ext2_node *n)
     struct ext2_orphan *o;
     int rc;
 
-    if (!em->journal || n->fenced || orphan_noted(all, n->ino)) {
+    if (!em->journal || n->fenced || ext2_orphan_noted(em, n->ino)) {
         return 0;
     }
     o = kzalloc(sizeof(*o));
@@ -414,7 +414,7 @@ int ext2_orphan_del(struct ext2_mount *em, struct ext2_node *n)
     struct ext2_orphan *o;
     int rc = 0;
 
-    if (!em->journal || !orphan_noted(all, n->ino)) {
+    if (!em->journal || !ext2_orphan_noted(em, n->ino)) {
         return 0;
     }
     sleep_lock_take(&all->lock);
@@ -727,7 +727,7 @@ static int orphan_finish(struct ext2_mount *em, struct ext2_node *n, struct orph
     }
     ext2_node_unlock(n);
     ext2_put(em->mnt, n);
-    if (rc == 0 && orphan_noted(&em->orphans, ino)) {
+    if (rc == 0 && ext2_orphan_noted(em, ino)) {
         rc = -EIO;
     }
     if (rc < 0 && rc != -ENOMEM) {
