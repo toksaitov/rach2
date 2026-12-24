@@ -144,7 +144,6 @@ struct virtio_pci {
     int held;         /* a driver has `dev`, from virtio_pci_find to virtio_put */
     int bound;        /* the transport has it, from its probe to the end of its unbinding */
     int gone;         /* unbound: its windows given back, its registers out of reach */
-    int loose;        /* the unbind is done with it; under vp_slots_lock */
     struct vp_window common, notify, isr, device;
     uint32_t notify_mult; /* bytes between queues' notification addresses */
     struct vp_shm shm[VP_SHM];
@@ -1043,13 +1042,12 @@ static void vp_let_go(struct virtio_pci *vp, int *use)
     }
 }
 
-/** The driver has let go of `d`: an unbound record is freed now, a bound
- * one stays on the list for the next driver; `put` of virtio.h. */
+/** The driver has let go of `d`: a record the unbind is done with is freed
+ * now, any other stays for the next driver or the unbind's end; `put` of
+ * virtio.h. Needs no big lock. */
 static void vp_put(struct virtio_dev *d)
 {
     struct virtio_pci *vp = vp_of(d);
-    uint32_t flags = spin_lock_irqsave(&vp_slots_lock);
-    int last = vp->loose;
 
     vp_let_go(vp, &vp->held);
 }
@@ -1739,12 +1737,11 @@ static int vp_key(const pci_device_t *p)
 }
 
 /** Whether the driver of the device type `id` still takes a device and lets
- * go of it under the big lock: the disks', the console's, the vGPU's and the
- * input devices'. */
+ * go of it under the big lock: the disks', the console's and the input
+ * devices'. */
 static int vp_child_big(uint16_t id)
 {
-    return id == VIRTIO_ID_BLOCK || id == VIRTIO_ID_CONSOLE || id == VIRTIO_ID_GPU ||
-           id == VIRTIO_ID_INPUT;
+    return id == VIRTIO_ID_BLOCK || id == VIRTIO_ID_CONSOLE || id == VIRTIO_ID_INPUT;
 }
 
 /**
@@ -1766,7 +1763,7 @@ static void vp_unbind(struct virtio_pci *vp)
     struct virtio_pci **link;
     uint32_t flags;
     pci_device_t pdev = vp->pci;
-    int key = vp_key(&vp->pci), held;
+    int key = vp_key(&vp->pci);
 
     if (vp->dev.removed) {
         int big = vp_child_big(vp->dev.id);
