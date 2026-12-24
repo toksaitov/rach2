@@ -49,14 +49,14 @@ struct sysfs_pci_ident;
  * it reads the state it replaces and keeps it until the new state is the
  * device's, a queued one in its tail (`commit_run`, drm_atomic.c). The
  * driver's display hooks run under it and take their own locks after it.
- * WAIT_VBLANK holds none of it: the
- * vblanks are under the two locks below, as Linux's drm_wait_vblank_ioctl
- * takes no modeset lock (drm_vblank.c:1733-1873). User memory is copied
- * under it, so it comes before an address space's `mmap_lock`, as Linux's
- * modeset locks do; nothing takes it under `mmap_lock`.
+ * WAIT_VBLANK holds none of it: the vblanks are under the two locks below,
+ * as Linux's drm_wait_vblank_ioctl takes no modeset lock
+ * (drm_vblank.c:1733-1873). User memory is copied under it, so it comes
+ * before an address space's `mmap_lock`, as Linux's modeset locks do;
+ * nothing takes it under `mmap_lock`.
  *
- * Four more mutexes keep what the core has beside the display, as Linux's
- * of the same names do:
+ * Four more mutexes keep what the core has beside the display, three of them
+ * Linux's `prime.lock`, `master_mutex` and `filelist_mutex`:
  *   * a file's `prime_lock`, one PRIME call of a file at a time, so that two
  *     imports of one dma-buf find one handle (drm_prime.c:299, 445). It is
  *     taken with none of the others held;
@@ -64,10 +64,10 @@ struct sysfs_pci_ident;
  *     it, its record, its magic, its authentication and its bus name
  *     (drm_device.h:101, drm_auth.c). A change of the role tells the
  *     listeners under it, so the role waits while the console commits;
- *   * a device's `lease_mutex`, one CREATE_LEASE at a time from its check
- *     of the objects to the lessee's place among the files, since the open
- *     between them takes `master_mutex`, which nobody takes under
- *     `mode_lock`;
+ *   * a device's `lease_mutex`, Rach2's own, one CREATE_LEASE at a time
+ *     from its check of the objects to the lessee's place among the files,
+ *     since the open between them takes `master_mutex`, which nobody takes
+ *     under `mode_lock`;
  *   * a device's `filelist_mutex` over its open files and their count
  *     (drm_device.h:161). Whoever finds a file on the list holds it while
  *     they use the file, or another lock that keeps the file. No other of

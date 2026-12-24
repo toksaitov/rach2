@@ -50,17 +50,15 @@
  * wait the pages and madvise state are looked up again. The engines'
  * requests, rings and submission are under each engine's `lock`.
  *
- * The driver runs without the big lock, which it takes only to start its
- * worker and to leave the memory notifier's list, and which reclaim holds
- * when it calls the shrinker. The order, outermost first: a DRM device's
- * `mode_lock`;
- * a file's context list lock (`struct i915_file`); the GEM lock, then the
- * other locks of objects, which may sleep; a reservation's lock; then the
- * locks of the hardware, which a holder takes with interrupts off and never
- * sleeps under: an engine's lock, the frequency lock of RPS, then the register
- * lock of forcewake and of any read and write the interrupt handler also
- * makes, then the interrupt mask's. The interrupt handler takes only the
- * hardware locks.
+ * The driver runs without the big lock, which it takes only to start its worker
+ * and to leave the memory notifier's list. The order, outermost first: a DRM
+ * device's `mode_lock`; a file's context list lock (`struct i915_file`); the
+ * GEM lock, then the other locks of objects, which may sleep; a reservation's
+ * lock; then the locks of the hardware, which a holder takes with interrupts
+ * off and never sleeps under: an engine's lock, the frequency lock of RPS, then
+ * the register lock of forcewake and of any read and write the interrupt
+ * handler also makes, then the interrupt mask's. The interrupt handler takes
+ * only the hardware locks.
  *
  * Interrupts. Every source is masked and its enable cleared before the
  * device's message is enabled, and a source is unmasked only once the
