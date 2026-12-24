@@ -96,6 +96,7 @@ None loses data.
 * The mounts of a namespace that ended stay connected to one another.
 * `getcwd` after a lazy unmount still answers the old path. A process that unshares or forks its directories in the moment a mount moves may keep the old text until its next `chdir`.
 * An `umount` of the only mount of a FUSE file system is `EBUSY` after 2 s beside a `sync` that its server leaves unanswered, where Linux waits without end. One of a mount that five threads keep busy may wait for 2 s.
+* The end of a call ends every mount that is due, not only its own, so a FUSE server may come to end its own `fuseblk` mount and wait for itself until it is killed.
 * `absent/..` below `/proc`, `/sys` or `/dev` still gives the directory in a call's second try, which joins the path as text, and `ENOENT` in the first. A call comes to its second try there only after it lost eight times.
 * Three renames within microseconds can deceive the second try of a call below an interface's directory.
 * An open of a file of `/proc` is checked by number before its process is kept.

@@ -11970,8 +11970,8 @@ static int unmount_over(void *arg)
 
 /** Wait for the end of `m` when another thread carries it out, and otherwise
  * for the operations on it to end, a second at most. 0 when one of a program is
- * there still, or a sync that waits for a server, and else 1, for the caller to
- * look again. Under the tree lock, which it lets go of meanwhile. */
+ * there still, and else 1, for the caller to look again. Under the tree lock,
+ * which it lets go of meanwhile. */
 static int volume_wait(struct vfs_mount *m)
 {
     uint32_t *waiters = &drain_waiters[drain_slot(m)];
@@ -11993,8 +11993,7 @@ static int volume_wait(struct vfs_mount *m)
     }
     mount_count_add(waiters, -1);
     vfs_tree_lock();
-    return w.end == 0 || kernel_ticks < w.end || mount_slot(w.slot) != w.on ||
-           !(m->asking != 0 || mount_worked(m));
+    return w.end == 0 || kernel_ticks < w.end || mount_slot(w.slot) != w.on || !mount_worked(m);
 }
 
 /** Whether the volume of `base` has to wait for a mount on it that a thread is
@@ -12850,6 +12849,23 @@ static struct vfs_mount *unmount_shut(struct vfs_mount *m, int spread)
     return vfs_mount_visits(m) != 0 ? m : on;
 }
 
+/** The mount that the unmount of `m` waits for next (`unmount_shut`), or NULL
+ * once none is left, with `*busy` whether something uses `m` or a copy that
+ * goes with it. A reference is put without the tree lock, so what kept the file
+ * system when a sync was passed by may have gone at the look at the users. When
+ * that look finds no user, none can come while the mounts are shut, so the sync
+ * is asked about once more, and that answer stands. Under the tree lock. */
+static struct vfs_mount *unmount_next(struct vfs_mount *m, int spread, int *busy)
+{
+    struct vfs_mount *on = unmount_shut(m, spread);
+
+    *busy = !on && vfs_umount_busy(m, spread);
+    if (!on && !*busy && vfs_mount_base(m)->asking != 0) {
+        on = unmount_shut(m, spread);
+    }
+    return on;
+}
+
 /**
  * Have the operations on `m`, whose unmount has begun, leave it, and with
  * `spread` those on the copies that go with it, and return whether something
@@ -12869,8 +12885,9 @@ static int unmount_drained(struct vfs_mount *m, int spread)
 {
     uint64_t limit = kernel_ticks + 2 * TICK_HZ;
     struct drain_wait w;
+    int busy;
 
-    while ((w.on = unmount_shut(m, spread)) != NULL) {
+    while ((w.on = unmount_next(m, spread, &busy)) != NULL) {
         uint32_t *waiters = &drain_waiters[drain_slot(w.on)];
 
         if (kernel_ticks >= limit) {
@@ -12893,7 +12910,7 @@ static int unmount_drained(struct vfs_mount *m, int spread)
         vfs_tree_lock();
         mount_count_add(waiters, -1);
     }
-    return vfs_umount_busy(m, spread);
+    return busy;
 }
 
 /** The end of the unmount of `m`, no bind, after its operations drained and

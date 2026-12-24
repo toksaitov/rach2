@@ -1,6 +1,6 @@
 /**
  * vfs_unmount: the unmount functions of rach2/sys/fs/vfs.c, compiled whole
- * with substitutes for the calls they make, and checked in 47 checks, for
+ * with substitutes for the calls they make, and checked in 49 checks, for
  * the vfs-unmount case of tests/run usbdisk.
  *
  * Preparation copies the functions into unmount.inc. The substitutes for the
@@ -349,6 +349,10 @@ static void vfs_ns_unlock(struct vfs_mount *m)
 static uint64_t kernel_ticks;
 static int op_stays;
 
+/* A file that a process opens on the mount during a wait, 1 before that, and
+ * closes, without the tree lock, right before the look for users. */
+static int file_passes;
+
 struct drain_wait;
 static struct vfs_mount *waited_for(const struct drain_wait *w);
 static int unmounts_wq;
@@ -377,6 +381,10 @@ static void wq_wait_event_nointr(int *q, int (*ready)(void *), void *arg)
     } else if (op_stays) {
         kernel_ticks += 2 * TICK_HZ;
         op_stays--;
+        if (file_passes == 1) {
+            m->refs++;
+            file_passes = 2;
+        }
     } else {
         m->inprogress = 0;
         m->own_visits = 0;
@@ -515,6 +523,10 @@ static void vfs_copies_open(void)
 static int vfs_umount_busy(const struct vfs_mount *m, int spread)
 {
     (void)spread;
+    if (file_passes == 2) {
+        records[m - records].refs--;
+        file_passes = 0;
+    }
     return m->refs > (uint32_t)(records[5].bind_of == m) + (m->children != NULL);
 }
 
@@ -527,9 +539,10 @@ static void vfs_umount_mark(struct vfs_mount *m)
     marked = m;
 }
 
-/* What comes to the volume the moment it has left the view: the flusher, or
- * another thread that ends the mount `ended`; or neither. */
-static int flusher_comes;
+/* What comes to the volume the moment it has left the view: the flusher, a sync
+ * that waits for a server, or another thread that ends the mount `ended`; or
+ * none of them. */
+static int flusher_comes, sync_comes;
 static struct vfs_mount *ended;
 
 /** Take the marked mount and its copies that go from view; none of them comes
@@ -545,6 +558,9 @@ static struct vfs_mount *vfs_umount_take(void)
     }
     marked->inprogress += flusher_comes;
     marked->own_visits += (uint32_t)(flusher_comes && !op_stays);
+    marked->inprogress += sync_comes;
+    marked->own_visits += (uint32_t)sync_comes;
+    marked->asking += (uint32_t)sync_comes;
     return NULL;
 }
 
@@ -761,9 +777,10 @@ static void setup(void)
     fm_last = NULL;
     window_frees = window_misplaced = 0;
     begins = 0;
-    flusher_comes = 0;
+    flusher_comes = sync_comes = 0;
     op_stays = 0;
     mounts_outwaited = 0;
+    file_passes = 0;
     kernel_ticks = 1; /* an unmount's drain begins there */
     ended = NULL;
 }
@@ -928,6 +945,11 @@ static void asking_cases(void)
     check(vfs_do_umount("/mnt/a/b", 0) == -EBUSY && records[4].state == VFS_ACTIVE &&
               !records[4].hidden && !syncs && waits == 1,
           "a sync that waits for a server keeps after two seconds the only mount");
+    setup_asking(0);
+    op_stays = file_passes = 1;
+    check(vfs_do_umount("/mnt/a/b", 0) == -EBUSY && records[4].state == VFS_ACTIVE &&
+              !records[4].refs && !file_passes && !syncs && !releases,
+          "also when a file that kept the file system closes as the unmount decides");
     setup_asking(1);
     check(vfs_do_umount("/mnt/a/b", 0) == 0 && records[4].state == VFS_ACTIVE &&
               records[4].hidden == 2 && !syncs && !waits,
@@ -936,6 +958,10 @@ static void asking_cases(void)
     check(unmount_one(&records[5]) == -EBUSY && records[5].state == VFS_ACTIVE &&
               !records[5].hidden && waits == 1,
           "the last bind's unmount waits for it, and gives up after two seconds");
+    setup_copy();
+    sync_comes = op_stays = 1;
+    check(vfs_do_umount("/mnt/a/b", 0) == 0 && !records[4].state && syncs == 1 && waits == 2,
+          "a sync that comes once the volume has left the view is waited for to its end");
     setup_asking(1);
     records[4].inprogress = 2;
     op_stays = 1;
@@ -1100,6 +1126,6 @@ int main(void)
     loose_cases();
     if (failures)
         return 1;
-    puts("vfs-unmount: result: 47 checks passed");
+    puts("vfs-unmount: result: 49 checks passed");
     return 0;
 }

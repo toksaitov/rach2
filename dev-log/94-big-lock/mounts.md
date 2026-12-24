@@ -223,7 +223,7 @@ The other side of the rule was forced with loop d's program, which holds the flu
 
 * **The disk goes with the last call on it.** An unmount that gives up its wait marks the mount. Whoever leaves a marked mount last has it unmounted, a program at the end of its system call, as Linux's `mntput_no_expire` does by `task_work_add`. The mark is counted before the visits are read once more, and a leave counts itself before it looks for the mark, so one of the two always sees the other. What is written, and in which order, is the same unmount's as before; only its moment is new.
 * **What of a `sync` waits for a server on Linux** (6.18.67, read). A plain `fuse` mount's waits for nothing, since every FUSE superblock has `SB_I_NO_DATA_INTEGRITY`. On `fuseblk` and virtiofs `fuse_sync_fs` waits for the WRITEs in flight and then for the answer to SYNCFS. The answer or the end of the connection ends the wait, and SIGKILL only until the server has read the request. The `sync` holds `s_umount` and no mount: an `umount` that a bind outlives answers 0 at once, and the last one waits behind it without end.
-* **Ours** passes the `sync` by in the first case too. In the second it waits for two seconds and answers `EBUSY`, so that a server that is gone holds nobody, and a 0 still says that the volume is written.
+* **Ours** passes the `sync` by in the first case too. In the second it waits for two seconds and answers `EBUSY`, so that a server that is gone holds nobody, and a 0 still says that the volume is written. A `sync` that comes in the moment after the mount has left the view is waited for to its end, as on Linux, since `EBUSY` is no longer possible then.
 
 [asleep.c](mounts/asleep.c) forces each case, with a FUSE server of its own that keeps back one kind of answer, on kernels with the edit of [asleep.py](mounts/asleep.py). Once each, f2f595948a on x86-64 and the repair on x86-64, i686 and the lock checker's kernel, which reported nothing:
 
@@ -240,7 +240,9 @@ The other side of the rule was forced with loop d's program, which holds the flu
 | the same, a program's look-up there too | `EBUSY` after 2.0 s | the same |
 | `umount -f` beside a `sync` | 0 at once | the same |
 
-The `sync` of these rows asks a `fuseblk` server for SYNCFS by the edit alone, as Linux's does; ours sends it for virtiofs only. A `syncfs` on a plain `fuse` mount with a bind needs no edit: no answer in 6 s before, 0 at once with the repair.
+The `sync` of these rows asks a `fuseblk` server for SYNCFS by the edit alone, as Linux's does; ours sends it for virtiofs only. A `syncfs` on a plain `fuse` mount with a bind needs no edit: no answer in 6 s before, 0 at once with the repair. `umount -l` answers after a second for any mount with a server, as it did before; Linux's waits for the `sync` there too.
+
+Loop d read the first version and found two faults in it: a file that closed between the unmount's two looks at the references let it end a file system with a `sync` on it, and a `sync` that came after the mount had left the view was given up on, so that the 0 came before the write. The host fixture `vfs_unmount` has a check for each, which fails without its repair.
 
 ## The walks by rule in the eighteenth
 

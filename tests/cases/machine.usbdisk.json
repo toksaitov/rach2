@@ -1232,7 +1232,7 @@
       "assertions": [
         {
           "assertion_id": "unmount-cases",
-          "checks": "the fixture prepared from the unmount functions of vfs.c and fixtures/vfs_unmount.c under the sanitizers exits 0 after its 47 checks pass",
+          "checks": "the fixture prepared from the unmount functions of vfs.c and fixtures/vfs_unmount.c under the sanitizers exits 0 after its 49 checks pass",
           "source": "program"
         }
       ],
