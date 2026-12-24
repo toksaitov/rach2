@@ -55,9 +55,9 @@
 
 /*
  * The record a structure freed after a grace period embeds, Linux's
- * `struct rcu_head`: `call_rcu` links it on its processor's list, and the
- * grace-period thread calls `func` with it once a grace period that began
- * after the call has ended.
+ * `struct rcu_head`: `call_rcu` links it on its processor's list, and that
+ * processor calls `func` with it once a grace period that began after the
+ * call has ended.
  */
 struct rcu_head {
     struct rcu_head *next;
@@ -65,12 +65,13 @@ struct rcu_head {
 };
 
 /**
- * Call `func(head)` once a grace period has passed after this call, in the
- * grace-period thread: in process context, without the big lock, and with
- * no other lock held; `func` must not sleep. Callbacks queued on one
- * processor run in the order they were queued. May be called with
- * interrupts off, from an interrupt, and under any spinlock that the
- * scheduler's locks are taken under; it allocates nothing.
+ * Call `func(head)` once a grace period has passed after this call, on this
+ * processor: in its thread for them, or, when more than 10,000 wait there, in
+ * a thread that queued one, at its return to user mode (`rcu_relieve`). Either
+ * is process context, without the big lock and with no other lock held; `func`
+ * must not sleep. Callbacks queued on one processor run in the order they were
+ * queued. May be called with interrupts off, from an interrupt, and under any
+ * spinlock that the scheduler's locks are taken under; it allocates nothing.
  */
 void call_rcu(struct rcu_head *head, void (*func)(struct rcu_head *head));
 
@@ -92,14 +93,15 @@ void call_rcu_hurry(struct rcu_head *head, void (*func)(struct rcu_head *head));
 void synchronize_rcu(void);
 
 /**
- * Wait until the grace-period thread has run the callbacks queued so far on
- * the caller's processor, when more than RCU_MANY wait on all: the work of a
- * return to user mode (WORK_RCU) of a thread that queued one then. So a
- * program that makes and removes files, or processes, faster than one thread
- * frees them waits for it and does not fill the kernel's heap. Sleeps, as
- * `synchronize_rcu`.
+ * Run a batch of the callbacks of the caller's processor whose grace period
+ * has ended, or, with none ready and more than 20,000 queued there, wait for
+ * a grace period: the work of a return to user mode (WORK_RCU) of a thread
+ * that queued a callback while more than 10,000 waited. So a program that
+ * makes and removes files, or processes, faster than the processor's thread
+ * frees them frees them itself, as Linux's softirq does in the time of the
+ * thread it interrupts. The caller holds no lock; it may sleep.
  */
-void rcu_throttle(void);
+void rcu_relieve(void);
 
 /** A quiescent state of the running processor: from `schedule` and from a
  * service point, with interrupts off. */
@@ -116,8 +118,9 @@ void rcu_tick(int user);
 void rcu_idle_enter(void);
 void rcu_idle_exit(void);
 
-/** Set up the processors' lists and start the grace-period thread, once
- * the scheduler runs. A callback queued before waits for it. */
+/** Set up the processors' lists and start the grace-period thread and a
+ * thread for each processor online, once all are and the scheduler runs. A
+ * callback queued before waits for them. */
 void rcu_init(void);
 
 /*
@@ -127,8 +130,9 @@ void rcu_init(void);
  * processor's quiescent-state count, 0 when nothing was queued and no grace
  * period began; `rcu_gp_ended` says whether every processor that was online
  * at the beginning has since passed a quiescent state, been idle or gone
- * offline; `rcu_gp_finish` ends the grace period and runs its callbacks,
- * each processor's in their order.
+ * offline; `rcu_gp_finish` ends the grace period and gives its callbacks to
+ * their processors' threads, or runs them itself in a host test, each
+ * processor's in their order.
  */
 int rcu_gp_begin(void);
 int rcu_gp_ended(void);

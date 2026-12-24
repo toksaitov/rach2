@@ -3,8 +3,9 @@
  * file pages, by which reclaim ages the pages processes map and takes the
  * ones least used.
  *
- * A frame joins a list when a user entry first maps it and leaves when the
- * last one goes (rmap.h), but for a page of a file in memory that may go to
+ * A frame joins a list when a user entry first maps it, by way of its
+ * processor's batch (`lru_add`), and leaves when the last one goes (rmap.h),
+ * but for a page of a file in memory that may go to
  * swap, which is on a list while its file holds it (`lru_hold`): a
  * swap-backed frame, anonymous memory, a private
  * copy or a page of a file in memory, joins the inactive anonymous list,
@@ -65,7 +66,7 @@ struct lru_counts {
     uint64_t steal_file; /* pgsteal_file: file frames given back */
     uint64_t culled;     /* unevictable_pgs_culled: to the unevictable list */
     uint64_t rescued;    /* unevictable_pgs_rescued: back from it */
-    uint64_t unmapped;   /* frames whose last user entry went (`lru_del`) */
+    uint64_t unmapped;   /* frames whose last user entry went (`lru_leave`) */
     /* workingset_refault_*: pages that came back and found their eviction
      * remembered; workingset_activate_*: of them, those near enough to join
      * an active list; workingset_restore_*: of those, the ones that were in
@@ -83,16 +84,34 @@ struct lru_counts {
  */
 void lru_init(size_t frames);
 
-/** Put the frame at `phys` at the head of the inactive list of the kind
- * `list` names (rmap.h, RMAP_ANON or RMAP_FILE) unless it is on a list.
- * Any context. */
+/** Have the frame at `phys`, whose first entry is on its chain (rmap.h),
+ * join the inactive list of the kind `list` names (RMAP_ANON or RMAP_FILE)
+ * unless it is on a list. It waits in the running processor's batch and joins
+ * at the head of the list with the others there, once 31 wait or
+ * `lru_drain` empties the batches, as Linux's folio_add_lru has it wait in a
+ * folio_batch (mm/swap.c). Any context, with no chain lock held. */
 void lru_add(uintptr_t phys, int list);
 
-/** `lru_add` of the `n` frames `phys`, under one hold of the lists' lock. */
+/** `lru_add` of the `n` frames `phys`. */
 void lru_add_run(const uintptr_t *phys, uint32_t n, int list);
 
-/** Take the frame at `phys` off its list. Any context. */
-void lru_del(uintptr_t phys);
+/** Put the frames that wait in every processor's batch on their lists. A
+ * scan begins with it, and so does whoever counts the lists, as Linux's
+ * reclaim begins with lru_add_drain (mm/vmscan.c:2038), which empties its
+ * own processor's alone. Any context. */
+void lru_drain(void);
+
+/** The last entry of the frame at `phys` is off its chain, whose lock the
+ * caller holds: count it, and take the frame out of the batch it waits in.
+ * Returns 1 when the frame is on a list, and the caller then gives it to
+ * `lru_del_run` once no chain lock is held; 0 when nothing is left to do, as
+ * for a frame a file in memory holds. */
+int lru_leave(uintptr_t phys);
+
+/** Take the `n` frames `phys`, which `lru_leave` answered 1 for, off their
+ * lists under one hold of the lists' lock, but for one that is mapped again.
+ * The caller has a reference of each. */
+void lru_del_run(const uintptr_t *phys, uint32_t n);
 
 /** Keep the frame at `phys`, a page of a file in memory that may go to
  * swap (shmem.h), on the anonymous lists whether or not an entry maps it,
@@ -155,7 +174,7 @@ uint32_t lru_shadow_bits(uintptr_t phys);
 
 /** Forget the marks `lru_refault` left on the frame at `phys`, which went
  * back to the allocator before any entry mapped it, so that its next use
- * starts inactive. Under the frame lock or none. */
+ * starts inactive. Any context. */
 void lru_freed(uintptr_t phys);
 
 /** Remember that the page named by `a` and `b` was evicted with `bits` from
@@ -273,7 +292,8 @@ uint32_t lru_file_share(size_t caches, int equal, size_t *lists);
  * reads the counts flushed at most every 2 s. Any context. */
 void lru_snapshot_refaults(void);
 
-/** Read the sizes and the events. */
+/** Read the sizes and the events, once the batches are empty
+ * (`lru_drain`), so that every mapped page is counted. Any context. */
 void lru_counts(struct lru_counts *c);
 
 #endif /* _LRU_H_ */

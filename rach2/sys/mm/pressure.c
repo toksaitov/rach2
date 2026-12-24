@@ -429,7 +429,7 @@ static const struct sysctl_def scale_def = {
 
 void mem_pressure_counts(struct mem_pressure_counts *counts)
 {
-    counts->charged = frame_total_count() - frame_free_count();
+    counts->charged = frame_total_count() - frame_free_total();
     counts->reclaimed = reclaimed_frames;
     counts->reclaimed_kswapd = kswapd_frames;
     counts->scanned = scanned_direct;
@@ -612,11 +612,8 @@ static size_t keep_frames(void)
     return mem_reserve_frames() / 16u;
 }
 
-/** Whether the current thread may take a frame now, as `mem_may_take`
- * answers without its marks; `*floor` is the thread's (`reserve_floor`),
- * and `*turn` says that only the thread's turn can let it, the frames just
- * above the floor being kept. */
-static int may_take(int user_page, size_t *floor, int *turn)
+/** `may_take`'s answer by the frames the pool has free now. */
+static int pool_gives(int user_page, size_t *floor, int *turn)
 {
     size_t free = frame_free_count();
 
@@ -633,6 +630,20 @@ static int may_take(int user_page, size_t *floor, int *turn)
     }
     *turn = 1;
     return current_proc->frame_turn > 0;
+}
+
+/** Whether the current thread may take a frame now, as `mem_may_take`
+ * answers without its marks; `*floor` is the thread's (`reserve_floor`),
+ * and `*turn` says that only the thread's turn can let it, the frames just
+ * above the floor being kept. A thread the pool refuses is judged again once
+ * the frames on the processors' lists are back in it, by whoever's drain. */
+static int may_take(int user_page, size_t *floor, int *turn)
+{
+    if (pool_gives(user_page, floor, turn)) {
+        return 1;
+    }
+    (void)paging_lists_drain();
+    return pool_gives(user_page, floor, turn);
 }
 
 /** `may_take`'s answer, with its marks: a frame given or refused counts
@@ -2053,11 +2064,12 @@ void mem_watch_low(void)
  * what the rule read first. While an earlier victim's pages are still to come
  * back, the choice waits for them (`mem_oom_dying_in`). A victim, or none that
  * may be ended, starts the rule's time again, so that the next waits for
- * another STALL_TICKS. With the free count at the high watermark or above, the
- * shortage the rule read is over, and no victim is chosen; the rule stays
- * held, or swap's armed, for the next reading to judge, as systemd-oomd ends
- * no unit whose memory nothing reclaims: the averages hold a stall for some
- * seconds after its end, and the loads that brought it may have ended already.
+ * another STALL_TICKS. With the free count at the high watermark or above once
+ * the processors' lists are given back, the shortage the rule read is over, and
+ * no victim is chosen; the rule stays held, or swap's armed, for the next
+ * reading to judge, as systemd-oomd ends no unit whose memory nothing reclaims:
+ * the averages hold a stall for some seconds after its end, and the loads that
+ * brought it may have ended already.
  */
 static void stall_act(void)
 {
@@ -2067,6 +2079,9 @@ static void stall_act(void)
 
     if (taken) {
         bkl_enter();
+    }
+    if (stall_due) {
+        (void)paging_lists_drain();
     }
     flags = spin_lock_irqsave(&rules_lock);
     if (stall_due && frame_free_count() >= wmark_high) {
@@ -2201,6 +2216,10 @@ static int direct_progress(uint32_t got, uint64_t churn, int tiny)
  * reserve, the caches gave it a few frames a batch for 20 s, which kept its
  * failures at 0 and every program waiting until the rule of a sustained
  * stall chose the runaway.
+ *
+ * The free count leaves out the frames on the processors' lists, so a reclaim
+ * without progress gives those back before it is judged, as Linux's drains
+ * them before it tries the allocation again (mm/page_alloc.c:4522).
  */
 static int direct_reclaim(void)
 {
@@ -2226,6 +2245,9 @@ static int direct_reclaim(void)
         bkl_exit();
     }
     tiny = mem_reclaim_tiny();
+    if ((tiny || got <= churn) && !short_over(frame_free_count())) {
+        (void)paging_lists_drain();
+    }
     flags = spin_lock_irqsave(&rules_lock);
     if (direct_progress(got, churn, tiny) || short_over(frame_free_count())) {
         over = 1;
