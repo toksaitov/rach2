@@ -2962,9 +2962,9 @@ void virtio_console_thread_start(void)
 }
 #endif
 
-void virtio_console_park(void)
+int virtio_console_present(void)
 {
-    mutex_lock(&vcon_mutex);
+    return *(struct vcon *const volatile *)&vcon_list != 0;
 }
 
 void virtio_console_shutdown(void)

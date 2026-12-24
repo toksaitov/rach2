@@ -20,7 +20,7 @@
 #include "../mm/shmem.h"
 #include "../proc/ns.h"
 #include "../proc/process.h"
-#include "../proc/smp.h"
+#include "../proc/mutex.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "../lib/rcu.h"
@@ -191,6 +191,17 @@ static struct spinlock table_lock = SPINLOCK_INIT_NAMED("tmpfs names");
 static struct tmpfs_dirent *first_names[NAMES_LEAST];
 static struct tmpfs_dirent **name_table = first_names;
 static uint32_t names_mask = NAMES_LEAST - 1u;
+
+/* Held while the first mount sizes the table (`names_init`). */
+static struct mutex tmpfs_starting = {0,
+                                      -1,
+                                      0,
+                                      {0}
+#ifdef RACH2_LOCKDEP
+                                      ,
+                                      LOCKDEP_MAP_STATIC("tmpfs_starting")
+#endif
+};
 
 /*
  * The state of a mount, in its `priv`. `max_inodes` is nr_inodes=, 0 for no
@@ -582,8 +593,8 @@ static int same_name(const char *a, const char *b)
 
 /** Give the table of names the chains the machine's memory asks for, once, at
  * the first mount, before there is a name; it stays as it is when the heap has
- * no room for more. The big lock has another mount wait for the first one's
- * table, since a name on a chain of the old one would be lost. */
+ * no room for more. Under `tmpfs_starting`, for which another mount waits,
+ * since a name on a chain of the old table would be lost. */
 static void names_init(void)
 {
     static volatile int done;
@@ -594,7 +605,7 @@ static void names_init(void)
     if (done) {
         return;
     }
-    bkl_enter();
+    mutex_lock(&tmpfs_starting);
     if (!done) {
         while (size < NAMES_MOST && size < want) {
             size *= 2;
@@ -606,7 +617,7 @@ static void names_init(void)
         }
         done = 1;
     }
-    bkl_exit();
+    mutex_unlock(&tmpfs_starting);
 }
 
 /** The hash of the name `name` in the directory `d`. */

@@ -3095,18 +3095,14 @@ static int remount_writable(struct ext2_mount *em)
         rc = nodes_unstored(em);
     }
     if (rc == 0 && (!(em->state & EXT2_VALID_FS) || (em->state & EXT2_ERROR_FS))) {
-        int big;
-
         rc = ext2_check_volume(em);
-        big = ext2_big_enter();
         vfs_seq_begin();
         dcache_forget_mount(em->mnt);
         vfs_seq_end();
-        ext2_big_exit(big);
         if (rc > 0) {
             ext2_super_lock(em);
             em->mode = EXT2_MODE_RO;
-            vfs_mount_flags_set(em->mnt, VFS_MS_RDONLY, VFS_MS_RDONLY);
+            (void)vfs_mount_stop(em->mnt, 0);
             ext2_super_unlock(em);
             rc = -EROFS;
         }
@@ -3139,15 +3135,16 @@ static int remount_writable(struct ext2_mount *em)
  * each change through in the caller's order, and its first write of a
  * bitmap holding a free's cleared bit `after`, or of a table block holding
  * a new inode whose bit is still dirty, would reach the device before the
- * blocks the order of writing back had it wait for. The flags change in one
- * step beside the read-only flag that a fault sets (`vfs_mount_flags_set`),
- * under `em->super` and before admission opens, so
- * that every writer let in after the remount sees them. The caller has
+ * blocks the order of writing back had it wait for. The flags change before
+ * admission opens, so that every writer let in after the remount sees them,
+ * and in one step beside the read-only flag a fault sets
+ * (`vfs_mount_flags_set`). The caller has
  * closed the mount (`em_close`) and holds no file lock. 0, or the sync's
  * -errno, with the flags as they were.
  */
 static int remount_strictness(struct vfs_mount *mnt, struct ext2_mount *em, uint32_t flags)
 {
+    uint32_t strict = flags & (VFS_MS_SYNCHRONOUS | VFS_MS_DIRSYNC);
     int rc;
 
     if ((flags & (VFS_MS_SYNCHRONOUS | VFS_MS_DIRSYNC)) && !ext2_em_strict(em) && ext2_writes(em)) {
@@ -3157,9 +3154,7 @@ static int remount_strictness(struct vfs_mount *mnt, struct ext2_mount *em, uint
             return rc;
         }
     }
-    ext2_super_lock(em);
-    vfs_mount_flags_set(mnt, VFS_MS_SYNCHRONOUS | VFS_MS_DIRSYNC, flags);
-    ext2_super_unlock(em);
+    vfs_mount_flags_set(mnt, VFS_MS_SYNCHRONOUS | VFS_MS_DIRSYNC, strict);
     return 0;
 }
 
@@ -3527,29 +3522,6 @@ static void time_put(const struct ext2_node *n, uint8_t *raw, uint32_t lo, uint3
 int ext2_em_strict(const struct ext2_mount *em)
 {
     return em->mnt && (em->mnt->flags & (VFS_MS_SYNCHRONOUS | VFS_MS_DIRSYNC)) != 0;
-}
-
-/**
- * Take the big lock for the forget of a mount's names (`remount_writable`)
- * when the caller runs without it: 1 when taken, for `ext2_big_exit`, and 0
- * when the caller held it. The caller holds no spinlock. A sleep lets the
- * lock go and takes it back, as every holder's does.
- */
-int ext2_big_enter(void)
-{
-    if (bkl_held()) {
-        return 0;
-    }
-    bkl_enter();
-    return 1;
-}
-
-/** Give back the big lock `ext2_big_enter` took when `taken` says it did. */
-void ext2_big_exit(int taken)
-{
-    if (taken) {
-        bkl_exit();
-    }
 }
 
 /** A barrier of the order: `bcache_sync` of the mount's device on a strict
@@ -4221,7 +4193,7 @@ void ext2_mark_error(struct ext2_mount *em)
     stop = em->mode == EXT2_MODE_RW && em->errors == EXT2_ERRORS_RO;
     if (stop) {
         em->mode = EXT2_MODE_STOPPED;
-        vfs_mount_flags_set(em->mnt, VFS_MS_RDONLY, VFS_MS_RDONLY);
+        (void)vfs_mount_stop(em->mnt, 0);
     }
     ext2_super_unlock(em);
     if (em->errors == EXT2_ERRORS_PANIC) {
@@ -4780,15 +4752,14 @@ static void em_finish_node(struct ext2_mount *em, struct ext2_node *n)
 }
 
 /**
- * Admit an operation on names to mount `em` and let the big lock go for it:
- * the operation runs under the directories' locks the VFS took, as Linux's
- * ext2 runs under the directories' `i_rwsem` (fs/namei.c:4121, 4482 and
- * 4615; `lock_rename`, 3250-3258), and no step of it takes the big lock but
- * the record of a fault (`ext2_mark_error`). A caller that holds the big lock,
- * as a system call's router took it, has one hold let go and taken back by
- * `names_end`, which is what a sleep in the operation does anyway; a
- * caller that holds it deeper keeps the rest, and the operation runs under
- * it. 1 when a hold was let go.
+ * Admit an operation on names to mount `em` and let the big lock go for it: the
+ * operation runs under the directories' locks the VFS took, as Linux's ext2
+ * runs under the directories' `i_rwsem` (fs/namei.c:4121, 4482 and 4615;
+ * `lock_rename`, 3250-3258), and no step of it takes the big lock. A caller
+ * that holds the big lock, as a system call's router took it, has one hold let
+ * go and taken back by `names_end`, which is what a sleep in the operation does
+ * anyway; a caller that holds it deeper keeps the rest, and the operation runs
+ * under it. 1 when a hold was let go.
  */
 static int names_begin(struct ext2_mount *em)
 {
@@ -5437,5 +5408,5 @@ static const struct vfs_ops ext2_ops = {
     ext2_removal_takes,
 };
 
-const struct vfs_type vfs_ext2_type = {"ext2", ext2_mount, &ext2_ops,         0, 1, 1, 1,
-                                       1,      1,          VFS_DIRECT_SECTOR, 0, 1, 1};
+const struct vfs_type vfs_ext2_type = {
+    "ext2", ext2_mount, &ext2_ops, 0, 0, 1, 1, 1, 1, 1, VFS_DIRECT_SECTOR, 0, VFS_ENDS_MOUNTS, 1};

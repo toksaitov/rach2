@@ -349,11 +349,23 @@ static struct vfs_mount *volume_to_write(uint32_t nr)
     (void)nr;
     return NULL;
 }
-/** Nothing writes such a volume (`volume_to_write`). */
-static int mount_write(struct vfs_mount *m)
+/** Every type here has pages of files. */
+static int type_in_memory(const struct vfs_type *t)
 {
     (void)m;
     abort();
+}
+/** No volume here is held up by a mount whose server is gone. */
+static struct vfs_mount *volume_to_write(uint32_t nr)
+{
+    (void)nr;
+    return NULL;
+}
+/** Nothing is left to write: `volume_to_write` gives no volume. */
+static int mount_write(struct vfs_mount *m)
+{
+    (void)m;
+    return 0;
 }
 /** Count the namespace lock taken. */
 static void vfs_ns_lock(struct vfs_mount *m)

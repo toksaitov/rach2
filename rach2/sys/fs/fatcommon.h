@@ -99,8 +99,8 @@ uint32_t fat_hint_next(uint32_t c, uint32_t cluster_count);
  * Take the bitmap the dirty-volume walks share, one bit for each cluster
  * number up to `cluster_count + 1`, all clear.
  *
- * One walk holds the bitmap at a time; a second caller waits, and a signal
- * does not end the wait. Process context.
+ * One walk holds the bitmap at a time, the checks of ext2 and exFAT among them;
+ * a second caller waits, and a signal does not end the wait. Process context.
  *
  * @return 0 with the bitmap held until `fat_walk_release`; -ENOMEM with
  *         nothing held when the pages it needs would leave the machine
