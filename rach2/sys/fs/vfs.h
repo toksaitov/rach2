@@ -821,6 +821,10 @@ struct vfs_mount {
     void *visits_block;
     uint32_t visit_lines;
     struct vfs_visits visits_shared;
+    /* Of the visits, how many are the kernel's own (`vfs_enter_own`), or more
+     * while one comes or goes: an unmount waits for those however long they
+     * take, and takes any other that lasts for a user. */
+    uint32_t own_visits;
     /* While an unmount waits for the visits to end and has not yet found
      * whether the mount goes, `draining` is set and `drain_since` the low
      * half of the tick it began at (`vfs_enter`). Under the tree lock. */
@@ -834,6 +838,11 @@ struct vfs_mount {
     /* A lazy unmount has waited its second for the operations on this
      * mount to end (`reap_waiting`). Under the tree lock. */
     int outwaited;
+    /* On the base of a file system on a device, the number of the last
+     * umount2(2) that took a mount of it from view, which waits for its end
+     * when that was the last one (`volume_settle` in vfs.c). Under the tree
+     * lock. */
+    uint32_t taken_by;
     /* The namespace lock (`vfs_ns_lock`). */
     struct sleep_lock ns;
     /* On the base of a file-locked mount, changes of names share this
@@ -1737,6 +1746,13 @@ struct vfs_ending {
  * `vfs_ending_wait` waits for, and NULL for a mount that is not active. The
  * caller found `mnt` since it last slept, in the table or by the big lock. */
 int vfs_enter_sync(struct vfs_mount *mnt, struct vfs_ending *end);
+/** `vfs_enter` for work of the kernel's own, which ends when the medium or the
+ * server of the type has answered: the flusher's, a sync's and the put of a
+ * node that nobody names any more. An unmount waits for it however long it
+ * takes. `vfs_leave_own` ends it. */
+int vfs_enter_own(struct vfs_mount *mnt);
+/** Leave `mnt`, which `vfs_enter_own` or `vfs_enter_sync` entered. */
+void vfs_leave_own(struct vfs_mount *mnt);
 /** Wait until the unmount that `vfs_enter_sync` met has ended, with all it had
  * to write on the medium, or lets operations enter: 0, and the caller looks
  * for the mount again; or -EINTR for a thread that is to end. The unmount may
@@ -2041,10 +2057,10 @@ int vfs_do_mount(const char *source, const char *target, const char *type, uint3
  * not returned, as Linux's umount returns none: it is logged, and the
  * volume, left marked in use, has the next mount check it.
  *
- * With 0 the volume of a device is on its medium and its device is free,
- * unless something still keeps it: a mount in some view, an open file, a root
- * or a working directory. The caller is on no mount (`vfs_enter`). Sleeps for
- * as long as the device takes.
+ * With 0 the volume of a device is on its medium and its device is free, a
+ * loop device's file with it, unless something still keeps the volume: a mount
+ * in some view, an open file, a root or a working directory. The caller is on
+ * no mount (`vfs_enter`). Sleeps for as long as the device takes.
  */
 int vfs_do_umount(const char *target, int how);
 
@@ -2057,7 +2073,10 @@ int vfs_do_umount(const char *target, int how);
  * target naming an outside working directory from its held reference,
  * since a pivot can leave its recorded path unreachable. A mount no
  * live namespace sees any more is unmounted once nothing holds it
- * (`vfs_reap_detached`). A namespace's copy of the root is taken only when
+ * (`vfs_reap_detached`); a volume that nothing holds at the call is written and
+ * its device free at the return, as for `vfs_do_umount`, but for a type that
+ * waits for a server (`umount_begin`), which is waited for a second at most.
+ * A namespace's copy of the root is taken only when
  * the caller's root is below it, as pivot_root(".", ".") leaves it; the
  * mounts the caller's root is below then stay, out of their peer groups.
  * Returns 0 or a negative errno: the resolver's errors; ENOTDIR and EINVAL

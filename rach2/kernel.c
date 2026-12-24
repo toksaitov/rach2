@@ -4839,8 +4839,9 @@ static const struct debugfs_text_ops lockdep_inject_ops = {lockdep_inject_show,
                                                            lockdep_inject_store};
 #endif
 
-/** Start the processors past the first (`smp_start`), register their
- * devices (`platform_cpus_started`), give virtio-net a queue pair for each
+/** Start the processors past the first (`smp_start`), give each its list of
+ * free frames (`paging_lists_start`), register their devices
+ * (`platform_cpus_started`), give virtio-net a queue pair for each
  * (`virtio_net_cpus_started`) and each mount a line of visits for each
  * (`vfs_cpus_started`), and start the lockup detectors on all of them
  * (`watchdog_init`), the grace-period thread (`rcu_init`), the flusher
@@ -4853,6 +4854,7 @@ static const struct debugfs_text_ops lockdep_inject_ops = {lockdep_inject_show,
 static void start_processors(void)
 {
     smp_start();
+    paging_lists_start();
     platform_cpus_started();
     pci_msi_rebalance();
     virtio_net_cpus_started();

@@ -771,6 +771,10 @@ returns
 .Pp
 The mount stops accepting new operations and waits for operations
 already in progress to finish.
+It waits for what the kernel itself writes there however long the device
+takes.
+A program's call on the mount that has not finished after two seconds, as
+one that waits for the answer of a server that is gone, makes it busy.
 An open file description, working directory, root directory set by
 .Xr chroot 2 ,
 program a process runs, or child mount in any process then makes it busy.
@@ -788,15 +792,16 @@ Only then does it release the file system, covered directory, and claim.
 .Pp
 A bind or another mount namespace's copy keeps the file system, and the
 last of its mounts to go writes the volume.
+A call of
 .Fn umount2
-without
+that leaves nothing to keep a volume, with
 .Dv MNT_DETACH
-that leaves nothing to keep a volume returns once the volume is written and its
-device is free, also when another process is writing it or unmounting it
-at that moment, so that a stick may then be pulled out.
-With
+too, returns once the volume is written and its device is free, also when
+another process is writing it or unmounting it at that moment, so that a stick
+may then be pulled out.
+With an open file on it the volume stays in use, and
 .Dv MNT_DETACH
-it may return before.
+returns at once.
 .Pp
 A write that fails does not keep the mount, as on Linux:
 .Fn umount2

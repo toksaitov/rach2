@@ -100,7 +100,7 @@ void mem_high_return(void)
 {}
 
 /** No callback of RCU waits in these rows. */
-void rcu_throttle(void)
+void rcu_relieve(void)
 {}
 
 /** The signals deliverable to the thread now. */

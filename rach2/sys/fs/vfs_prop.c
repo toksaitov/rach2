@@ -952,9 +952,12 @@ void vfs_tree_moved(struct vfs_mount *m, const char *was)
 
 /* Unmounting. */
 
-/** A bind is never the base of another, so only a base's binds are
- * searched for in the table. */
-uint32_t vfs_mount_others(const struct vfs_mount *m)
+/** How many of the references on `m` are no users': those of its picks
+ * (`vfs_fs_pick`), of the mounts on it and of its binds. They change under the
+ * tree lock alone, which the caller has, while a user may come at any time. A
+ * bind is never the base of another, so only a base's binds are searched for in
+ * the table. */
+static uint32_t mount_others(const struct vfs_mount *m)
 {
     uint32_t n = m->picks;
     const struct vfs_mount *c;
@@ -974,7 +977,7 @@ uint32_t vfs_mount_others(const struct vfs_mount *m)
 
 uint32_t vfs_mount_users(const struct vfs_mount *m)
 {
-    return vfs_mount_refs(m) - vfs_mount_others(m);
+    return vfs_mount_refs(m) - mount_others(m);
 }
 
 /** Whether a mount in some view is on `m`. With `over`, one over the root
