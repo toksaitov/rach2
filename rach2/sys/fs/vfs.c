@@ -777,6 +777,28 @@ static int base_keeps(const struct vfs_mount *mnt, const void *node)
     return node == vfs_mount_base(mnt)->root && nodes_big(mnt) && !type_moves(mnt->type);
 }
 
+/** Whether a caller must have the big lock to hold a node of `mnt`, and has it
+ * not. A type that counts no holds, as KRFFS, asks for none. */
+static int hold_waits(const struct vfs_mount *mnt)
+{
+    return mnt->type->ops->hold && nodes_big(mnt) && !bkl_held();
+}
+
+int vfs_try_hold(const struct vfs_ref *r)
+{
+    if (!r->mnt) {
+        return 0;
+    }
+    if (hold_waits(r->mnt)) {
+        return -EAGAIN;
+    }
+    if (r->mnt->type->ops->hold) {
+        r->mnt->type->ops->hold(mount_base(r->mnt), r->node);
+    }
+    vfs_mount_get(r->mnt);
+    return 0;
+}
+
 /** One more hold on `node`, which something holds, on a type that counts
  * holds. */
 static void node_hold(struct vfs_mount *mnt, void *node)
@@ -1914,12 +1936,11 @@ static int covering_enter(struct vfs_mount *mnt, void *node, struct vfs_mount **
     return rc;
 }
 
-/** The nameless mount that `name` enters from the root directory of `mnt`
- * (`mount_named_at`), entered, into `*m`, as `covering_enter` enters the mount
- * over a node. May sleep. */
-static int named_enter(struct vfs_mount *mnt, const char *name, struct vfs_mount **m)
+/** The nameless mount that the names name[0..len) enter from the root directory
+ * of `mnt` (`mount_named_at`), entered, into `*m`, as `covering_enter` enters
+ * the mount over a node. May sleep. */
+static int named_enter(struct vfs_mount *mnt, const char *name, uint32_t len, struct vfs_mount **m)
 {
-    uint32_t len = (uint32_t)k_strlen(name);
     int rc;
 
     rcu_read_lock();
@@ -1937,6 +1958,18 @@ static int named_enter(struct vfs_mount *mnt, const char *name, struct vfs_mount
         vfs_tree_unlock();
     }
     return rc;
+}
+
+/** Whether the name comp[0..len) enters a nameless mount from the root
+ * directory of `mnt` (`mount_named_at`), for a caller that holds no lock. */
+static int mount_named(struct vfs_mount *mnt, const char *comp, uint32_t len)
+{
+    int is;
+
+    rcu_read_lock();
+    is = mount_named_at(mnt, comp, len) != NULL;
+    rcu_read_unlock();
+    return is;
 }
 
 /**
@@ -1993,36 +2026,36 @@ static void own_cwd(struct vfs_ref *r)
     r->node = rcu_dereference(void, current_proc->fs->cwd_node);
 }
 
-/** One attempt of `own_dir_take`, which an unmount that decides may refuse. */
+/** One attempt of `own_dir_take`, which an unmount that decides may refuse: a
+ * second round has the big lock when the node's hold needs it, which the first
+ * finds under the record's lock, a spinlock. */
 static int own_dir_enter(struct vfs_ref *r, void (*own)(struct vfs_ref *))
 {
     struct fs_struct *fs = current_proc ? current_proc->fs : NULL;
-    const struct vfs_mount *was;
     uint32_t flags = 0;
-    int big, rc = 1;
+    int big = 0, rc;
 
-    while (rc == 1) {
-        own(r);
-        was = r->mnt;
-        if (!was) {
-            return 0;
-        }
-        big = node_lock(was);
+    for (;;) {
+        rcu_read_lock();
         if (fs) {
             flags = spin_lock_irqsave(&fs->lock);
         }
         own(r);
-        if (r->mnt == was) {
-            rc = vfs_enter(r->mnt);
-        }
-        if (rc == 0 && r->mnt->type->ops->hold) {
+        rc = !r->mnt ? 0 : hold_waits(r->mnt) ? -EAGAIN : vfs_enter(r->mnt);
+        if (rc == 0 && r->mnt && r->mnt->type->ops->hold) {
             r->mnt->type->ops->hold(mount_base(r->mnt), r->node);
         }
         if (fs) {
             spin_unlock_irqrestore(&fs->lock, flags);
         }
-        node_unlock(big);
+        rcu_read_unlock();
+        if (rc != -EAGAIN) {
+            break;
+        }
+        bkl_enter();
+        big = 1;
     }
+    node_unlock(big);
     return rc;
 }
 
@@ -2030,7 +2063,7 @@ static int own_dir_enter(struct vfs_ref *r, void (*own)(struct vfs_ref *))
  * Take the root `walk_root` gives, or the directory `own_cwd` gives, by `own`,
  * into `r`, its mount entered and its node held, for `vfs_ref_release`. The two
  * words are read and the holds taken in one hold of the lock they change
- * under, and with the big lock when the node needs it (`nodes_big`). The
+ * under, and with the big lock when the hold needs it (`hold_waits`). The
  * directory keeps its mount, so a refusal is asked again under the tree lock,
  * as in `vfs_enter_held`. 0, with nothing held for a NULL mount, or -EBUSY for
  * a mount that cannot be entered. The caller does not hold the tree lock. May
@@ -2053,40 +2086,39 @@ int vfs_root_take(struct vfs_ref *r)
     return own_dir_take(r, walk_root);
 }
 
-/** Take the root `walk_root` gives into `r`, held as a descriptor holds
- * its file (`vfs_desc_open` and the node's hold), so that a chroot or an
- * unmount while the walk sleeps cannot free what it compares and returns
- * to. `walk_root_drop` gives it back. */
-static void walk_root_take(struct vfs_ref *r)
-{
-    walk_root(r);
-    vfs_desc_open(r->mnt);
-    vfs_ref_hold(r);
-}
-
-/** Give back the root `walk_root_take` took, if any. May sleep. */
-static void walk_root_drop(struct vfs_ref *r)
-{
-    struct vfs_mount *mnt = r->mnt;
-
-    if (mnt) {
-        r->mnt = NULL;
-        vfs_desc_close(mnt, r->node, NULL);
-        r->node = NULL;
-    }
-}
-
 void vfs_root_forget_names(void)
 {
     struct vfs_ref root;
 
-    bkl_enter();
-    if (vfs_root_mounted()) {
-        walk_root_take(&root);
+    if (vfs_root_mounted() && vfs_root_take(&root) == 0) {
         dcache_forget_mount(mount_base(root.mnt));
-        walk_root_drop(&root);
+        vfs_ref_release(&root);
     }
-    bkl_exit();
+}
+
+void vfs_cwd_hold(char *text, struct vfs_ref *at)
+{
+    struct fs_struct *fs = current_proc->fs;
+    const char *cwd;
+    uint32_t flags;
+    int big = 0, rc;
+
+    for (;;) {
+        flags = spin_lock_irqsave(&fs->lock);
+        own_cwd(at);
+        rc = vfs_try_hold(at);
+        if (rc == 0 && text) {
+            cwd = fs_cwd(fs);
+            k_memcpy(text, cwd, k_strlen(cwd) + 1);
+        }
+        spin_unlock_irqrestore(&fs->lock, flags);
+        if (rc == 0) {
+            break;
+        }
+        bkl_enter();
+        big = 1;
+    }
+    node_unlock(big);
 }
 
 /** Ask for the calling thread's call to run again from its start once it
@@ -2287,7 +2319,7 @@ static int named_in_rest(const struct vfs_ref *cur, const char *p)
     while (p[len] != '\0' && p[len] != '/') {
         len++;
     }
-    return cur->node == cur->mnt->root && mount_named_at(cur->mnt, p, len) != 0;
+    return cur->node == cur->mnt->root && mount_named(cur->mnt, p, len);
 }
 
 /** Whether the path at `p` begins with `..` at the root directory of a type
@@ -2506,6 +2538,30 @@ static void walk_name_text(struct walk_name *wn, const char *p, const char *end)
     }
 }
 
+/** Copy into `out` of `cap` bytes, unless it is NULL or they do not fit, the
+ * names before the last of those the nameless mount `m` is entered by, with no
+ * NUL: their length, 0 for one name. The text is read in one read section of
+ * RCU, since a move of the mount gives it another, and a detached mount's
+ * parent may end. */
+static uint32_t nameless_above(const struct vfs_mount *m, char *out, uint32_t cap)
+{
+    const char *entry;
+    uint32_t up;
+
+    rcu_read_lock();
+    entry = mount_entry_name(m);
+    up = (uint32_t)k_strlen(entry);
+    while (up > 0 && entry[up - 1] != '/') {
+        up--;
+    }
+    up -= up > 0;
+    if (out && up < cap) {
+        k_memcpy(out, entry, up);
+    }
+    rcu_read_unlock();
+    return up;
+}
+
 /**
  * Prepare `..` at the root of the nameless mount `m`, which the walk takes
  * to its parent's root directory: for a mount entered by more than one
@@ -2520,31 +2576,27 @@ static void walk_name_text(struct walk_name *wn, const char *p, const char *end)
 static int nameless_up(const struct vfs_mount *m, struct walk_name *wn, const char **p,
                        const char **last_comp, char **linkpath, char **target)
 {
-    const char *entry, *c;
-    uint32_t up;
+    uint32_t up = nameless_above(m, NULL, 0), i;
     int rc;
 
-    rcu_read_lock(); /* the parent of a detached mount may end meanwhile */
-    entry = mount_entry_name(m);
-    rcu_read_unlock();
-    up = (uint32_t)k_strlen(entry);
-    while (up > 0 && entry[up - 1] != '/') {
-        up--;
-    }
     walk_name_add(wn, "..", 2);
     if (up == 0) {
         return 0;
     }
-    for (c = entry; c < entry + up; c++) {
-        if (*c == '/') {
-            walk_name_add(wn, "..", 2);
-        }
-    }
     if (walk_pages(linkpath, target) != 0) {
         return -ENOMEM;
     }
-    k_memcpy(*target, entry, up - 1);
-    rc = walk_splice(*linkpath, *target, (int)(up - 1), *p);
+    up = nameless_above(m, *target, VFS_PATH_MAX);
+    if (up == 0 || up >= VFS_PATH_MAX) {
+        return up == 0 ? 0 : -ENAMETOOLONG;
+    }
+    walk_name_add(wn, "..", 2);
+    for (i = 0; i < up; i++) {
+        if ((*target)[i] == '/') {
+            walk_name_add(wn, "..", 2);
+        }
+    }
+    rc = walk_splice(*linkpath, *target, (int)up, *p);
     if (rc < 0) {
         return rc;
     }
@@ -3645,8 +3697,8 @@ static void walk_go_entered(struct walk *w, struct vfs_mount *mnt, void *node)
     walk_drop(w, &was);
 }
 
-/** Move a walk under the big lock to `node` of `mnt`, both found since it last
- * slept: enter the mount and go there (`walk_go_entered`). 0; or with the walk
+/** Move a walk under the big lock to `node` of `mnt`, which the caller keeps:
+ * enter the mount and go there (`walk_go_entered`). 0; or with the walk
  * where it was WALK_AGAIN when an unmount was deciding about the mount
  * (`enter_again`) or something the walk read has changed, and else -EBUSY for a
  * mount that is not active. */
@@ -3787,7 +3839,7 @@ static int walk_hop(struct walk *w, struct vfs_mount *root)
  */
 static int walk_to_root(struct walk *w)
 {
-    struct vfs_ref root;
+    struct vfs_ref root, was;
     int hop, rc = WALK_OTHER;
 
     if (w->mode != WALK_BIG) {
@@ -3819,8 +3871,40 @@ static int walk_to_root(struct walk *w)
             return rc;
         }
     }
-    walk_root_of(w, &root);
-    return walk_seen_places_still(w->seen) ? walk_go(w, root.mnt, root.node) : WALK_AGAIN;
+    if (walk_anchor_root(&w->rules)) {
+        return walk_go(w, w->rules.scope->anchor.mnt, w->rules.scope->anchor.node);
+    }
+    rc = vfs_root_take(&root);
+    if (rc != 0) {
+        return rc;
+    }
+    if (!walk_seen_places_still(w->seen)) {
+        vfs_ref_release(&root);
+        return WALK_AGAIN;
+    }
+    was = w->cur;
+    w->cur = root;
+    walk_drop(w, &was);
+    return 0;
+}
+
+/** Put a walk under the big lock at the root of the mount table (`walk_top`),
+ * found and entered in one read section, which keeps its record: 0, or
+ * WALK_AGAIN or -EBUSY as `walk_go` answers. May sleep. */
+static int walk_to_top(struct walk *w)
+{
+    struct vfs_mount *top;
+    int rc;
+
+    rcu_read_lock();
+    top = walk_top();
+    rc = vfs_enter(top);
+    rcu_read_unlock();
+    if (rc != 0) {
+        return enter_again(top) || !walk_seen_calm(w->seen) ? WALK_AGAIN : -EBUSY;
+    }
+    walk_go_entered(w, top, top->root);
+    return 0;
 }
 
 /** Put the walk, which reads, at the working directory of its process, two
@@ -3909,13 +3993,12 @@ static int walk_landed(struct walk *w)
  * Put the walk where its path starts: at `start`, which the caller holds, for a
  * relative path when that is given, or on its way there (`walk_from_table`), or
  * at the working directory (`w->cwd`), at the root of the mount table for one
- * that begins with two slashes (`walk_top`), and else at the walk's root
+ * that begins with two slashes (`walk_to_top`), and else at the walk's root
  * (`walk_to_root`). 0, WALK_AGAIN, -ENOMEM, or -EBUSY. May sleep.
  */
 static int walk_start(struct walk *w, const struct vfs_ref *start)
 {
     int top = w->p[0] == '/' && w->p[1] == '/' && !w->rules.scope;
-    struct vfs_mount *m;
     int rc;
 
     if (w->cwd) {
@@ -3933,11 +4016,7 @@ static int walk_start(struct walk *w, const struct vfs_ref *start)
     if (rc != 0 || w->down) {
         return rc;
     }
-    if (top) {
-        m = walk_top();
-        return walk_go(w, m, m->root);
-    }
-    return walk_go(w, start->mnt, start->node);
+    return top ? walk_to_top(w) : walk_go(w, start->mnt, start->node);
 }
 
 /** `walk_search` once the walk holds where it stands. */
@@ -4465,7 +4544,7 @@ static int walk_named(struct walk *w, const char *comp)
             return rc;
         }
     }
-    rc = named_enter(w->cur.mnt, comp, &m);
+    rc = named_enter(w->cur.mnt, comp, (uint32_t)k_strlen(comp), &m);
     if (rc != 0 || !m) {
         return rc != 0 ? rc : WALK_OTHER;
     }
@@ -4638,11 +4717,12 @@ static int walk_object(struct walk *w, void *found);
 
 /**
  * Judge the answer `*rc` a type that takes the rest of a path gave for the
- * path that is left, with the node `found` held for 0, VFS_STEP and VFS_LINK:
- * 1, with `found` put, when something the walk has read changed while the type
- * slept, as it may in its page allocation, for the walk to start again; else 0,
- * with `*rc` VFS_CLIMB, `*left` at what is left and `found` put when the walk
- * gate's fault is armed for the caller at its mount's root (`walk_gate_fault`),
+ * path that is left, with the node `found` held for 0, VFS_STEP and VFS_LINK,
+ * and the mount `found` entered for VFS_ENTER: 1, with `found` let go of, when
+ * something the walk has read changed while the type slept, as it may in its
+ * page allocation, for the walk to start again; else 0, with `*rc` VFS_CLIMB,
+ * `*left` at what is left and `found` let go of when the walk gate's fault is
+ * armed for the caller at its mount's root (`walk_gate_fault`),
  * which `walk_rest_back` then answers with -EIO.
  */
 static int walk_rest_judge(const struct walk *w, int *rc, void *found, const char **left)
@@ -4656,7 +4736,9 @@ static int walk_rest_judge(const struct walk *w, int *rc, void *found, const cha
     if (!stale && (w->cur.node != w->cur.mnt->root || !walk_gate_fault())) {
         return 0;
     }
-    if (*rc == 0 || *rc == VFS_STEP || *rc == VFS_LINK) {
+    if (*rc == VFS_ENTER) {
+        vfs_leave(found);
+    } else if (*rc == 0 || *rc == VFS_STEP || *rc == VFS_LINK) {
         node_put(w->cur.mnt, found);
     }
     if (stale) {
@@ -4802,8 +4884,8 @@ static int walk_rest(struct walk *w)
             return 0;
         }
         m = found;
-        rc = walk_go(w, m, m->root);
-        return rc != 0 ? rc : walk_cross(w);
+        walk_go_entered(w, m, m->root);
+        return walk_cross(w);
     }
     w->p = rc == VFS_LINK ? left : from + len;
     return walk_rest_found(w, from, found, rc);
@@ -5498,38 +5580,25 @@ int vfs_resolve(const struct vfs_ref *start, const char *path, int flags, struct
  * in `ref`, with the namespace lock of a serialised type, and make the last
  * check with the keep of a KRFFS answer (`walk_keep_take`). 0, CWD_NO_PAIR
  * when the pair is NULL, WALK_AGAIN when the pair or the sequence moved, which
- * lets go of all it took, or when an unmount was deciding about the mount
- * (`enter_again`), or an error. */
+ * lets go of all it took, or an error. */
 static int cwd_take(int flags, struct vfs_ref *ref, struct walk_seen *seen)
 {
-    struct fs_struct *fs = current_proc->fs;
-    int rc;
+    int rc = own_dir_take(ref, own_cwd);
 
-    if ((ref->mnt = fs->cwd_mnt) == NULL) {
-        return CWD_NO_PAIR;
-    }
-    rc = vfs_enter(ref->mnt);
     if (rc != 0) {
-        return enter_again(ref->mnt) ? WALK_AGAIN : rc;
-    }
-    walk_lock(ref->mnt, 1);
-    rc = WALK_AGAIN;
-    if (ref->mnt == fs->cwd_mnt) {
-        ref->node = fs->cwd_node;
-        vfs_ref_hold(ref);
-        rc = walk_keep_take(ref, 1, seen);
-        if (rc == 0) {
-            if (!(flags & VFS_WALK_LOCK)) {
-                vfs_walk_unlock(ref->mnt);
-            }
-            return 0;
-        }
-        walk_unlock(ref->mnt, 1);
-        vfs_ref_release(ref);
         return rc;
     }
-    walk_unlock(ref->mnt, 1);
-    vfs_leave(ref->mnt);
+    if (!ref->mnt) {
+        return CWD_NO_PAIR;
+    }
+    walk_lock(ref->mnt, 1);
+    rc = walk_keep_take(ref, 1, seen);
+    if (rc != 0) {
+        walk_unlock(ref->mnt, 1);
+        vfs_ref_release(ref);
+    } else if (!(flags & VFS_WALK_LOCK)) {
+        vfs_walk_unlock(ref->mnt);
+    }
     return rc;
 }
 
@@ -8748,16 +8817,6 @@ static uint32_t text_parent(const char *path, uint32_t out)
     return out > 0 ? out - 1 : 0;
 }
 
-/** The nameless mount entered from the root directory of `mnt` by the
- * names text[0..len), when they are more than one, as /sys/kernel/debug is
- * by kernel/debug from /sys's; or NULL. */
-static struct vfs_mount *mount_deep_at(struct vfs_mount *mnt, const char *text, uint32_t len)
-{
-    struct vfs_mount *m = mount_named_at(mnt, text, len);
-
-    return m && mount_deep(m) ? m : 0;
-}
-
 /** Whether another path component follows the current synthetic name. */
 static int synth_more(const char *p, const char *end)
 {
@@ -8932,7 +8991,8 @@ static int synth_final(char *full, const struct synth_view *view, void **node)
  * root. A name at the mount root that a nameless mount is entered by, as
  * `shm` in /dev after `pts/..`, returns VFS_ROOT with `*left` at that name;
  * the names of one entered by more than one, as `kernel/debug` in /sys,
- * return VFS_ENTER with that mount in `*node` and `*left` past them.
+ * return VFS_ENTER with that mount, entered, in `*node` and `*left` past them,
+ * or -EBUSY for one that cannot be entered.
  * A part that names a link the walk follows to its object and has more of
  * the rest after it returns VFS_LINK (`synth_link_part`), with a new node of
  * the link held and `*left` after its name, so that a `..` after the link
@@ -8989,7 +9049,7 @@ static int synth_rest(struct vfs_mount *mnt, const char *prefix, const struct sy
         if (kind != 0) {
             goto done;
         }
-        if (out == plen && mount_named_at(mnt, comp, len)) {
+        if (out == plen && mount_named(mnt, comp, len)) {
             *left = comp;
             kind = VFS_ROOT;
             goto done;
@@ -9013,11 +9073,11 @@ static int synth_rest(struct vfs_mount *mnt, const char *prefix, const struct sy
         full[out++] = '/';
         k_memcpy(full + out, comp, len);
         out += len;
-        deep = mount_deep_at(mnt, full + plen + 1, out - plen - 1);
+        kind = named_enter(mnt, full + plen + 1, out - plen - 1, &deep);
         if (deep) {
             *node = deep;
             *left = p;
-            kind = VFS_ENTER;
+            kind = kind == 0 ? VFS_ENTER : kind;
             goto done;
         }
         full[out] = '\0';
@@ -9827,15 +9887,17 @@ static int synth_readlink(struct vfs_mount *mnt, void *node, char *buf, uint32_t
 }
 
 /** Move the walk to the root of the mount of `to`, an object that a link of
- * /proc gave held, and give the object back: 0, or WALK_AGAIN or -EBUSY with
- * the walk where it was (`walk_go`). The mount's count keeps it until the walk
- * has entered it. */
+ * /proc gave held, or with a NULL node its mount alone, and give the object
+ * back: 0, or WALK_AGAIN or -EBUSY with the walk where it was (`walk_go`). The
+ * mount's count keeps it until the walk has entered it. */
 static int walk_to_mount(struct walk *w, struct vfs_ref *to)
 {
     struct vfs_mount *mnt = to->mnt;
     int rc;
 
-    vfs_ref_put(to);
+    if (to->node) {
+        vfs_ref_put(to);
+    }
     rc = walk_go(w, mnt, mnt->root);
     mount_put_reap(mnt);
     return rc;
@@ -9926,13 +9988,14 @@ static int walk_object(struct walk *w, void *found)
         if (rc < 0 || !to.mnt || to.mnt == w->cur.mnt) {
             break;
         }
-        rc = rc > 0 ? walk_go(w, to.mnt, to.mnt->root) : walk_to_mount(w, &to);
+        rc = walk_to_mount(w, &to);
         if (rc != 0) {
             return rc;
         }
     }
     if (rc > 0) {
         if (to.mnt) {
+            mount_put_reap(to.mnt);
             walk_to_mount_root(&w->cur);
         }
         while (*rest == '/') {
@@ -12747,13 +12810,17 @@ static int table_path(char *path)
     char *prefix;
     uint32_t pl = 0, tl = (uint32_t)k_strlen(path);
     struct vfs_ref root;
-    int rc = 0;
+    int top, rc = 0;
 
     if (tl == 0) {
         return -ENAMETOOLONG;
     }
+    rcu_read_lock();
     walk_root(&root);
-    if (root.node == root.mnt->root && root.mnt->covered_path[1] == '\0') {
+    top = root.node == root.mnt->root &&
+          rcu_dereference(const char, root.mnt->covered_path)[1] == '\0';
+    rcu_read_unlock();
+    if (top) {
         return 0;
     }
     prefix = kmalloc(VFS_COVERED_PATH_MAX);
@@ -12762,8 +12829,10 @@ static int table_path(char *path)
     }
     rc = vfs_root_take(&root);
     if (rc == 0 && root.node == root.mnt->root) {
+        rcu_read_lock(); /* a move gives the mount another string */
         k_strncpy(prefix, rcu_dereference(const char, root.mnt->covered_path),
                   VFS_COVERED_PATH_MAX);
+        rcu_read_unlock();
     } else if (rc == 0) {
         rc = node_path_checked(root.mnt, root.node, prefix, VFS_COVERED_PATH_MAX);
     }
@@ -12782,24 +12851,6 @@ static int table_path(char *path)
         }
     }
     kfree(prefix);
-    return rc;
-}
-
-/** `nsfs_source` of the bind source `ref`, under the big lock, which the links
- * of /proc need. The root of a mount of /proc is none and takes none. */
-static int source_ns(struct vfs_ref *ref)
-{
-    int big, rc;
-
-    if (ref->mnt->type != &vfs_procfs_type || ref->node == ref->mnt->root) {
-        return 0;
-    }
-    big = !bkl_held();
-    if (big) {
-        bkl_enter();
-    }
-    rc = nsfs_source(ref);
-    node_unlock(big);
     return rc;
 }
 
@@ -12841,7 +12892,7 @@ static int bind_resolve(const struct vfs_place *at, int flags, struct vfs_ref *r
             vfs_ref_release(ref);
             return rc;
         }
-        rc = link ? 0 : source_ns(ref);
+        rc = link ? 0 : nsfs_source(ref);
         if (rc < 0) {
             return rc;
         }
@@ -14707,30 +14758,19 @@ out:
     return rc;
 }
 
-/** Take one more hold on the directory `node` of `mnt`, for another
- * `fs_struct`; a NULL `mnt` holds nothing. */
-static void hold_copy(struct vfs_mount *mnt, void *node)
-{
-    if (mnt) {
-        if (mnt->type->ops->hold) {
-            mnt->type->ops->hold(mount_base(mnt), node);
-        }
-        vfs_mount_get(mnt);
-    }
-}
-
 /** Whether the directory of `mnt` in a `fs_struct` is copied under the big
- * lock alone: its type counts its nodes' holds under that lock, or, as KRFFS,
- * counts none, and `rmdir` asks the records under it. */
+ * lock alone: its type counts its nodes' holds under that lock (`nodes_big`),
+ * or, as KRFFS, counts none, and `rmdir` asks the records under it. */
 static int dir_big(const struct vfs_mount *mnt)
 {
-    return mnt != NULL && !vfs_mount_base(mnt)->type->reads_unlocked;
+    return mnt != NULL && nodes_big(mnt);
 }
 
 int vfs_dirs_copy(struct fs_struct *to, struct fs_struct *from)
 {
     uint32_t path_room = 0, name_room = 0, path, name, flags;
-    struct vfs_text *root = NULL;
+    struct vfs_text *root_name = NULL;
+    struct vfs_ref cwd, root;
     char *text = NULL;
     int rc = 0;
 
@@ -14743,26 +14783,26 @@ int vfs_dirs_copy(struct fs_struct *to, struct fs_struct *from)
         }
         spin_unlock_irqrestore(&from->lock, flags);
         kfree(text);
-        kfree(root);
+        kfree(root_name);
         path_room = path;
         name_room = name;
         text = path ? kmalloc(path) : NULL;
-        root = name ? kmalloc(VFS_TEXT_AT + name) : NULL;
-        if ((path && !text) || (name && !root)) {
+        root_name = name ? kmalloc(VFS_TEXT_AT + name) : NULL;
+        if ((path && !text) || (name && !root_name)) {
             kfree(text);
-            kfree(root);
+            kfree(root_name);
             return -ENOMEM;
         }
     }
     if (!bkl_held() && (dir_big(from->cwd_mnt) || dir_big(from->root_mnt))) {
         rc = -EAGAIN;
     } else {
-        hold_copy(from->cwd_mnt, from->cwd_node);
-        hold_copy(from->root_mnt, from->root_node);
-        to->cwd_mnt = from->cwd_mnt;
-        to->cwd_node = from->cwd_node;
-        to->root_mnt = from->root_mnt;
-        to->root_node = from->root_node;
+        cwd.mnt = to->cwd_mnt = from->cwd_mnt;
+        cwd.node = to->cwd_node = from->cwd_node;
+        root.mnt = to->root_mnt = from->root_mnt;
+        root.node = to->root_node = from->root_node;
+        (void)vfs_try_hold(&cwd);
+        (void)vfs_try_hold(&root);
         to->umask = from->umask;
         k_memcpy(to->cwd, from->cwd, sizeof(to->cwd));
         if (path) {
@@ -14771,14 +14811,14 @@ int vfs_dirs_copy(struct fs_struct *to, struct fs_struct *from)
             text = NULL;
         }
         if (name) {
-            k_memcpy(root->s, from->root_name, name);
-            to->root_name = root->s;
-            root = NULL;
+            k_memcpy(root_name->s, from->root_name, name);
+            to->root_name = root_name->s;
+            root_name = NULL;
         }
     }
     spin_unlock_irqrestore(&from->lock, flags);
     kfree(text);
-    kfree(root);
+    kfree(root_name);
     return rc;
 }
 

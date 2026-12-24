@@ -300,32 +300,45 @@ static struct vfs_mount *copy_in(const struct vfs_mount *m, uint32_t id)
  * A root of NULL is the root of the mount table, entry zero, which a new
  * namespace sees through its copy. A working directory of NULL, in /dev
  * or /proc or none, is kept by its path alone, which the new namespace's
- * walk reads the same way. The directories of `p` are its own alone, so they
- * stay as they are between the look at the table and the move.
+ * walk reads the same way. The directories of `p` are its own alone, but a
+ * pivot_root or a move of a mount in the namespace it leaves may have found it
+ * there and change them yet, so both are held across the look at the table and
+ * stored only while the record's count stands.
  */
 void vfs_mntns_moved(process_t *p)
 {
-    uint32_t id = proc_mntns(p)->id;
-    struct vfs_mount *rmnt = p->fs->root_mnt ? p->fs->root_mnt : vfs_root_mount();
-    void *rnode = p->fs->root_mnt ? p->fs->root_node : rmnt->root;
+    uint32_t id = proc_mntns(p)->id, since;
     struct vfs_dirs_new to = {NULL, NULL, NULL, NULL, NULL};
-    struct vfs_ref root, cwd;
+    struct vfs_ref old_root, old_cwd, root, cwd;
+    int rc;
 
-    vfs_tree_lock();
-    root.mnt = copy_in(rmnt, id);
-    cwd.mnt = copy_in(p->fs->cwd_mnt, id);
-    vfs_tree_unlock();
-    root.node = rnode;
-    cwd.node = p->fs->cwd_node;
-    to.root = root.mnt ? &root : NULL;
-    to.cwd = cwd.mnt ? &cwd : NULL;
-    (void)vfs_dirs_store(p->fs, &to, NULL);
-    if (root.mnt) {
-        vfs_desc_drop(root.mnt);
-    }
-    if (cwd.mnt) {
-        vfs_desc_drop(cwd.mnt);
-    }
+    to.since = &since;
+    do {
+        since = fs_dirs_read(p->fs, NULL, NULL);
+        (void)proc_dir_hold(p, 1, &old_root);
+        (void)proc_dir_hold(p, 0, &old_cwd);
+        root.node = old_root.mnt ? old_root.node : vfs_root_mount()->root;
+        cwd.node = old_cwd.node;
+        vfs_tree_lock();
+        root.mnt = copy_in(old_root.mnt ? old_root.mnt : vfs_root_mount(), id);
+        cwd.mnt = copy_in(old_cwd.mnt, id);
+        vfs_tree_unlock();
+        to.root = root.mnt ? &root : NULL;
+        to.cwd = cwd.mnt ? &cwd : NULL;
+        rc = vfs_dirs_store(p->fs, &to, NULL);
+        if (root.mnt) {
+            vfs_desc_drop(root.mnt);
+        }
+        if (cwd.mnt) {
+            vfs_desc_drop(cwd.mnt);
+        }
+        if (old_root.mnt) {
+            vfs_desc_close(old_root.mnt, old_root.node, NULL);
+        }
+        if (old_cwd.mnt) {
+            vfs_desc_close(old_cwd.mnt, old_cwd.node, NULL);
+        }
+    } while (rc == -EAGAIN);
 }
 
 /** The mount a process that joins the namespace of id `id` has its root on,

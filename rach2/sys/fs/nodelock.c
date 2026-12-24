@@ -60,6 +60,14 @@ void vfs_node_lock(const struct vfs_ref *ref)
     }
 }
 
+int vfs_node_lock_killable(const struct vfs_ref *ref)
+{
+    const struct vfs_mount *base = base_of(ref->mnt);
+
+    vfs_node_lock(ref);
+    return vfs_served(base) && !sleep_lock_held(&base->ns) ? -EINTR : 0;
+}
+
 /** The name cache puts what it was given back under a file lock once the
  * caller holds none (`dcache_drain`), so that a removed file whose last
  * hold was a name's is freed at the end of the call that removed it. */
@@ -459,8 +467,7 @@ int vfs_cover_lock(const struct vfs_ref *tref)
     struct vfs_mount *base = base_of(tref->mnt);
     struct vfs_stat st;
 
-    vfs_node_lock(tref);
-    if (vfs_served(base) && !sleep_lock_held(&base->ns)) {
+    if (vfs_node_lock_killable(tref) != 0) {
         return -EINTR;
     }
     if (tref->node && vfs_dir_removed(base, tref->node)) {

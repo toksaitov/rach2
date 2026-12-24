@@ -1922,15 +1922,48 @@ static int procfs_fd_target(const fd_entry_t *e, struct vfs_ref *out, struct syn
     return 1;
 }
 
+/** `procfs_fd_target` of the descriptor `n` of `p`, with the object held and
+ * its mount counted, or the mount alone for a name on it, under the table's
+ * lock, a spinlock: a second round has the big lock when the node's hold needs
+ * it (`vfs_try_hold`). -ENOENT for a process with no table. */
+static int fd_target_hold(const process_t *p, int n, struct vfs_ref *out, struct synth_dir *sd)
+{
+    fd_table_t *table;
+    uint32_t flags;
+    int big = 0, rc;
+
+    for (;;) {
+        out->mnt = NULL;
+        table = fd_table_lock_of(p, &flags);
+        if (!table) {
+            rc = -ENOENT;
+            break;
+        }
+        rc = procfs_fd_target(n < table->cap ? fd_table_entry(table, n) : NULL, out, sd);
+        if (rc == 0) {
+            rc = vfs_try_hold(out);
+        } else if (rc == 1 && out->mnt) {
+            vfs_desc_open(out->mnt);
+        }
+        fd_table_unlock(table, flags);
+        if (rc != -EAGAIN) {
+            break;
+        }
+        bkl_enter();
+        big = 1;
+    }
+    if (big) {
+        bkl_exit();
+    }
+    return rc;
+}
+
 /** `procfs_link_target` of the process or thread `p`, which the caller
  * holds, once it is judged and kept from another program. */
 static int link_target_of(const process_t *p, const struct vpath *vp, struct vfs_ref *out,
                           char *buf, int cap)
 {
-    const fd_entry_t *e;
-    fd_table_t *table;
     struct synth_dir sd;
-    uint32_t flags;
     int rc;
 
     if (vp->kind == VNODE_PROC_ROOT) {
@@ -1943,25 +1976,20 @@ static int link_target_of(const process_t *p, const struct vpath *vp, struct vfs
         }
         return rc;
     }
+    out->node = NULL;
     if (vp->kind == VNODE_PROC_CWD) {
         return procfs_cwd_target(p, out, buf, cap);
     }
     if (vp->procfd < 0) {
         return -ENOENT;
     }
-    table = fd_table_lock_of(p, &flags);
-    if (!table) {
-        return -ENOENT;
-    }
-    e = vp->procfd < table->cap ? fd_table_entry(table, vp->procfd) : NULL;
-    rc = procfs_fd_target(e, out, &sd);
-    if (rc == 0) {
-        vfs_ref_hold(out);
-        vfs_desc_open(out->mnt);
-    }
-    fd_table_unlock(table, flags);
+    rc = fd_target_hold(p, vp->procfd, out, &sd);
     if (rc == 1) {
-        return procfs_dir_target(&sd, out->mnt, buf, cap);
+        rc = procfs_dir_target(&sd, out->mnt, buf, cap);
+        if (rc < 0 && out->mnt) {
+            vfs_desc_drop(out->mnt);
+            out->mnt = NULL;
+        }
     }
     return rc;
 }
