@@ -24,7 +24,7 @@
 
 /* The remount under way, 1 from its first check to its store of the
  * flags (`vfs_mntns_hold`), 0 when none is; where another remount waits for
- * it to end. Under the big lock; a zeroed queue needs no init. */
+ * it to end. Under the tree lock; a zeroed queue needs no init. */
 static uint32_t remounts;
 static wait_queue_t remounts_wq;
 
@@ -57,6 +57,22 @@ int vfs_mount_ns_id(const struct vfs_mount *m)
     return (int)i;
 }
 
+/** Have the namespace of id `add` see `m` and that of id `del` see it no more,
+ * VFS_NO_VIEW being neither, in one hold of the table's lock, so that a reader
+ * with that lock finds one of the two views. 0, or -ENOMEM with nothing
+ * changed, which a call that adds nothing never gives. Under the tree lock. */
+static int seen_change(struct vfs_mount *m, uint32_t add, uint32_t del)
+{
+    uint32_t flags = vfs_table_lock();
+    int rc = add != VFS_NO_VIEW ? idset_add(&m->ns_seen, add) : 0;
+
+    if (rc == 0 && del != VFS_NO_VIEW) {
+        idset_del(&m->ns_seen, del);
+    }
+    vfs_table_unlock(flags);
+    return rc;
+}
+
 void vfs_mount_unsee(struct vfs_mount *m)
 {
     int id = vfs_mount_ns_id(m);
@@ -66,7 +82,7 @@ void vfs_mount_unsee(struct vfs_mount *m)
         return;
     }
     vfs_seq_begin();
-    idset_del(&m->ns_seen, (uint32_t)id);
+    (void)seen_change(m, VFS_NO_VIEW, (uint32_t)id);
     vfs_seq_end();
     mntns_touch((uint32_t)id);
 }
@@ -79,12 +95,7 @@ int vfs_mount_view_move(struct vfs_mount *m, uint32_t id)
         return 0;
     }
     vfs_seq_begin();
-    if (id != VFS_NO_VIEW) {
-        rc = idset_add(&m->ns_seen, id);
-    }
-    if (rc == 0 && was >= 0) {
-        idset_del(&m->ns_seen, (uint32_t)was);
-    }
+    rc = seen_change(m, id, was >= 0 ? (uint32_t)was : VFS_NO_VIEW);
     vfs_seq_end();
     return rc;
 }
@@ -92,9 +103,8 @@ int vfs_mount_view_move(struct vfs_mount *m, uint32_t id)
 int vfs_mount_detached(const struct vfs_mount *m)
 {
     int id = vfs_mount_ns_id(m);
-    const struct mntns *ns = id < 0 ? NULL : mntns_of_id((uint32_t)id);
 
-    return ns && ns->detached;
+    return id >= 0 && mntns_id_detached((uint32_t)id);
 }
 
 void vfs_tree_closed(struct mntns *ns)
@@ -104,12 +114,12 @@ void vfs_tree_closed(struct mntns *ns)
 
 int vfs_mount_view_new(struct vfs_mount *m)
 {
-    int rc;
+    return vfs_mount_view_add(m, caller_id());
+}
 
-    vfs_seq_begin();
-    rc = idset_add(&m->ns_seen, caller_id());
-    vfs_seq_end();
-    return rc;
+int vfs_mount_view_add(struct vfs_mount *m, uint32_t id)
+{
+    return seen_change(m, id, VFS_NO_VIEW);
 }
 
 void vfs_mount_view_free(struct vfs_mount *m)
@@ -121,37 +131,30 @@ void vfs_mount_view_free(struct vfs_mount *m)
 static int no_remounts(void *arg)
 {
     (void)arg;
-    return remounts == 0;
+    return *(const volatile uint32_t *)&remounts == 0;
 }
 
-/** Wait until no remount is under way; a caller with no process, as at
- * boot, does not wait. */
-static void vfs_mntns_wait(void)
-{
-    if (current_proc) {
-        wq_wait_event_nointr(&remounts_wq, no_remounts, NULL);
-    }
-}
-
+/** A caller with no process, as at boot, does not wait. */
 void vfs_mntns_hold(void)
 {
-    vfs_mntns_wait();
-    remounts++;
-}
-
-int vfs_mntns_hold_unprivileged(const struct vfs_mount *m, uint32_t flags)
-{
-    vfs_mntns_hold();
-    if (vfs_mount_flags(m) & VFS_MS_LOCKED & ~flags) {
-        vfs_mntns_release();
-        return -EPERM;
+    vfs_tree_lock();
+    while (current_proc && remounts != 0) {
+        vfs_tree_unlock();
+        wq_wait_event_nointr(&remounts_wq, no_remounts, NULL);
+        vfs_tree_lock();
     }
-    return 0;
+    remounts++;
+    vfs_tree_unlock();
 }
 
 void vfs_mntns_release(void)
 {
-    if (--remounts == 0) {
+    int last;
+
+    vfs_tree_lock();
+    last = --remounts == 0;
+    vfs_tree_unlock();
+    if (last) {
         wq_wake_all(&remounts_wq);
     }
 }
@@ -186,9 +189,8 @@ static int parent_at(const struct vfs_mount *m, struct vfs_mount *const *orig, i
  * The copy of the mount `c` for the mount namespace of id `to`, under
  * `parent`, active: a peer of `c` when `c` is shared or, with `less`, for a
  * namespace of another user namespace, one that only receives from it and
- * that cannot be taken off there. NULL when the heap has no room. Nothing
- * sleeps between the reading of `c` and the store of the copy, whose
- * namespace no process is in yet.
+ * that cannot be taken off there. NULL when the heap has no room. No process
+ * is in the copy's namespace yet.
  */
 static struct vfs_mount *copy_made(struct vfs_mount *c, struct vfs_mount *parent, uint32_t to,
                                    int less)
@@ -220,9 +222,7 @@ static struct vfs_mount *copy_made(struct vfs_mount *c, struct vfs_mount *parent
  * new root of the boot (`vfs_root_over_image`) gives a later `seq` than the
  * mounts on it, before them. A mount being made or unmounted is not
  * copied, nor anything on it, as Linux's copy under `namespace_sem` finds
- * it either before or after. The copies are made from records the big
- * lock keeps as they are, since nothing here sleeps. A failure takes back
- * what was made (`vfs_mntns_gone`), which may sleep.
+ * it either before or after.
  */
 int vfs_mntns_copy(uint32_t from, uint32_t to, int less)
 {
@@ -243,7 +243,7 @@ int vfs_mntns_copy(uint32_t from, uint32_t to, int less)
             continue;
         }
         if (m == vfs_memfd_mount()) {
-            rc = idset_add(&m->ns_seen, to);
+            rc = vfs_mount_view_add(m, to);
         } else if (m->state == VFS_ACTIVE) {
             orig[i] = m;
         }
@@ -268,27 +268,26 @@ int vfs_mntns_copy(uint32_t from, uint32_t to, int less)
         rc = made[best] ? 0 : -ENOMEM;
     }
     kfree(orig);
-    if (rc != 0) {
-        vfs_mntns_gone(to);
-    }
     return rc;
 }
 
-/** The mount of the namespace of id `id` that stands for `m`: `m` when the
- * namespace sees it, the copy it made of `m`, or NULL. A record freed and
- * made again at the address of `m` while a copy of the old one lives is no
- * concern: `m` is held by the place that asks. */
-static struct vfs_mount *copy_in(struct vfs_mount *m, uint32_t id)
+/** The copy that the namespace of id `id` made of `m`, with a reference that
+ * `vfs_desc_drop` gives back, or NULL when the namespace sees `m` itself or
+ * has no copy of it. A record freed and made again at the address of `m` while
+ * a copy of the old one lives is no concern: `m` is held by the place that
+ * asks. Under the tree lock. */
+static struct vfs_mount *copy_in(const struct vfs_mount *m, uint32_t id)
 {
     int i;
 
-    if (idset_has(&m->ns_seen, id)) {
-        return m;
+    if (!m || idset_has(&m->ns_seen, id)) {
+        return NULL;
     }
     for (i = 0; i < vfs_mount_slots(); i++) {
         struct vfs_mount *c = vfs_mount_at(i);
 
         if (c && c->copy_of == m && c->state == VFS_ACTIVE && idset_has(&c->ns_seen, id)) {
+            vfs_mount_get(c);
             return c;
         }
     }
@@ -299,23 +298,67 @@ static struct vfs_mount *copy_in(struct vfs_mount *m, uint32_t id)
  * A root of NULL is the root of the mount table, entry zero, which a new
  * namespace sees through its copy. A working directory of NULL, in /dev
  * or /proc or none, is kept by its path alone, which the new namespace's
- * walk reads the same way.
+ * walk reads the same way. The directories of `p` are its own alone, so they
+ * stay as they are between the look at the table and the move.
  */
 void vfs_mntns_moved(process_t *p)
 {
     uint32_t id = proc_mntns(p)->id;
     struct vfs_mount *rmnt = p->fs->root_mnt ? p->fs->root_mnt : vfs_root_mount();
     void *rnode = p->fs->root_mnt ? p->fs->root_node : rmnt->root;
-    struct vfs_mount *to = copy_in(rmnt, id);
+    struct vfs_mount *root, *cwd;
 
+    vfs_tree_lock();
+    root = copy_in(rmnt, id);
+    cwd = copy_in(p->fs->cwd_mnt, id);
+    vfs_tree_unlock();
     vfs_seq_begin();
-    if (to && to != rmnt) {
-        vfs_root_set(p, to, rnode);
+    if (root) {
+        vfs_root_set(p, root, rnode);
     }
-    if (p->fs->cwd_mnt && (to = copy_in(p->fs->cwd_mnt, id)) != NULL && to != p->fs->cwd_mnt) {
-        vfs_cwd_set(p, to, p->fs->cwd_node);
+    if (cwd) {
+        vfs_cwd_set(p, cwd, p->fs->cwd_node);
     }
     vfs_seq_end();
+    if (root) {
+        vfs_desc_drop(root);
+    }
+    if (cwd) {
+        vfs_desc_drop(cwd);
+    }
+}
+
+/** The mount a process that joins the namespace of id `id` has its root on,
+ * with a reference that `vfs_desc_drop` gives back, or NULL
+ * (`vfs_mntns_joined`). Under the tree lock. */
+static struct vfs_mount *root_of(uint32_t id)
+{
+    struct vfs_mount *top = NULL, *over;
+    int i;
+
+    for (i = 0; i < vfs_mount_slots(); i++) {
+        struct vfs_mount *m = vfs_mount_at(i);
+
+        if (m && m->state == VFS_ACTIVE && m != vfs_memfd_mount() && idset_has(&m->ns_seen, id) &&
+            (m->ns_root || (!m->parent && !(top && top->ns_root)))) {
+            top = m;
+        }
+    }
+    for (over = top; over; top = over ? over : top) {
+        over = NULL;
+        for (i = 0; i < vfs_mount_slots(); i++) {
+            struct vfs_mount *m = vfs_mount_at(i);
+
+            if (m && m->state == VFS_ACTIVE && m->parent == top && m->covered &&
+                m->covered == top->root && idset_has(&m->ns_seen, id)) {
+                over = m;
+            }
+        }
+    }
+    if (top) {
+        vfs_mount_get(top);
+    }
+    return top;
 }
 
 /**
@@ -329,87 +372,55 @@ void vfs_mntns_moved(process_t *p)
  */
 void vfs_mntns_joined(process_t *p)
 {
-    uint32_t id = proc_mntns(p)->id;
-    struct vfs_mount *top = NULL, *over;
-    int i;
+    struct vfs_mount *top;
 
     vfs_mounts_changed();
-    for (i = 0; i < vfs_mount_slots(); i++) {
-        struct vfs_mount *m = vfs_mount_at(i);
-
-        if (m && m->state == VFS_ACTIVE && m != vfs_memfd_mount() && idset_has(&m->ns_seen, id) &&
-            (m->ns_root || (!m->parent && !(top && top->ns_root)))) {
-            top = m;
-        }
-    }
+    vfs_tree_lock();
+    top = root_of(proc_mntns(p)->id);
+    vfs_tree_unlock();
     if (!top) {
         return;
     }
-    do {
-        over = NULL;
-        for (i = 0; i < vfs_mount_slots(); i++) {
-            struct vfs_mount *m = vfs_mount_at(i);
-
-            if (m && m->state == VFS_ACTIVE && m->parent == top && m->covered &&
-                m->covered == top->root && idset_has(&m->ns_seen, id)) {
-                over = m;
-            }
-        }
-        top = over ? over : top;
-    } while (over);
     vfs_seq_begin();
     vfs_root_set(p, top, top->root);
     vfs_cwd_set(p, top, top->root);
     (void)proc_cwd_set(p, "/");
     vfs_seq_end();
+    vfs_desc_drop(top);
 }
 
 /**
- * The end of the mount namespace `id`: its mounts leave their peer groups,
- * so that nothing is passed on from them; each active one past the permanent
- * ones that it alone sees is unmounted, a child before its parent, and the
- * id is taken from every mount, which a namespace made later takes afresh.
- * A mount still busy stays, seen by none, until the reaper finds it free
- * (`vfs_reap_detached`). The id stays live until this returns, so no
- * namespace made meanwhile takes it, and each mount's view is read again as
- * the loop reaches it, since an unmount may sleep and the table change. A
- * namespace no mount is seen by, as a detached tree's is once move_mount(2)
- * has taken the tree, ends after one look at the table.
+ * The end of the mount namespace `id`, in one change of what paths name, as
+ * Linux takes all of a namespace's mounts by one `umount_tree` (`put_mnt_ns`,
+ * fs/namespace.c): its mounts leave their peer groups, so that nothing is
+ * passed on from them, and the id is taken from every mount, which a namespace
+ * made later takes afresh. Those that it alone saw are detached then, and the
+ * reaper unmounts each once it is free, a child before its parent
+ * (`vfs_reap_detached`). A namespace no mount is seen by, as a detached tree's
+ * is once move_mount(2) has taken the tree, ends after one look at the table.
  */
 void vfs_mntns_gone(uint32_t id)
 {
-    int i, progress = 0;
+    int i, had = 0;
 
+    vfs_tree_lock();
     for (i = 0; i < vfs_mount_slots(); i++) {
         struct vfs_mount *m = vfs_mount_at(i);
 
         if (m && idset_has(&m->ns_seen, id)) {
-            vfs_mount_leave(m, 0);
-            progress = 1;
-        }
-    }
-    if (!progress) {
-        return;
-    }
-    while (progress) {
-        progress = 0;
-        for (i = VFS_PERMANENT; i < vfs_mount_slots(); i++) {
-            struct vfs_mount *m = vfs_mount_at(i);
-
-            if (m && m->state == VFS_ACTIVE && idset_has(&m->ns_seen, id) &&
-                m->ns_seen.count == 1 && vfs_unmount_record(m) == 0) {
-                progress = 1;
+            if (!had) {
+                vfs_seq_begin();
             }
+            had = 1;
+            vfs_mount_leave(m, 0);
+            (void)seen_change(m, VFS_NO_VIEW, id);
         }
     }
-    vfs_seq_begin();
-    for (i = 0; i < vfs_mount_slots(); i++) {
-        struct vfs_mount *m = vfs_mount_at(i);
-
-        if (m) {
-            idset_del(&m->ns_seen, id);
-        }
+    if (had) {
+        vfs_seq_end();
     }
-    vfs_seq_end();
-    vfs_reap_detached();
+    vfs_tree_unlock();
+    if (had) {
+        vfs_reap_detached();
+    }
 }

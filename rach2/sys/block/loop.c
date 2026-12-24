@@ -704,8 +704,8 @@ static int loop_resolve(const char *path, struct vfs_ref *ref)
  * since a KRFFS relocation moves it and the description with it under that
  * lock (`fd_ofd_repoint`), so that the node attached is the one the
  * descriptor has, whatever its path names now or whether any does. 0,
- * -EBADF for a description of no file of a mounted type, or `vfs_enter`'s
- * error.
+ * -EBADF for a description of no file of a mounted type, or
+ * `vfs_enter_held`'s error.
  */
 static int loop_take_desc(const struct open_file *ofd, struct vfs_ref *ref)
 {
@@ -715,7 +715,7 @@ static int loop_take_desc(const struct open_file *ofd, struct vfs_ref *ref)
         return -EBADF;
     }
     ref->mnt = ofd->vmnt;
-    rc = vfs_enter(ref->mnt);
+    rc = vfs_enter_held(ref->mnt);
     if (rc != 0) {
         return rc;
     }

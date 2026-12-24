@@ -167,6 +167,10 @@ struct utsns {
     char domainname[65];
 };
 
+/** Guards the names of every UTS namespace, as Linux's uts_sem does: a
+ * sethostname writes one beside a uname that copies it (`uts_names`). */
+extern struct spinlock uts_lock;
+
 struct ipcns {
     struct ns_common c;
     struct vfs_mount *mq; /* the namespace's private mqueue mount */
@@ -215,8 +219,14 @@ struct mntns *proc_mntns(const process_t *p);
  * of its namespaces (`ns_exit`). */
 int proc_in_mntns(const process_t *p, const struct mntns *ns);
 
-/** The live mount namespace of id `id` (`struct mntns`), or NULL. */
+/** The live mount namespace of id `id` (`struct mntns`), or NULL. It stays
+ * while the caller has the tree lock (fs/vfs_tree.h) and some mount is seen by
+ * it, since its end takes the id from every mount first. */
 struct mntns *mntns_of_id(uint32_t id);
+
+/** Whether the live mount namespace of id `id` is a detached one
+ * (`mntns_detached`). */
+int mntns_id_detached(uint32_t id);
 
 /** The user namespace that owns `ns`. */
 struct userns *mntns_owner(const struct mntns *ns);
@@ -402,7 +412,7 @@ struct pid_nums {
 /** Make `*n` the numbers of the id `kid`, a record's or those a group or a
  * session keeps of a reaped one (`pid_seen`), and drop those `*n` had; none
  * for 0, an id in the first namespace, or one with no numbers. The caller
- * holds the lock of whoever has `*n`. */
+ * keeps other changes of `*n` out; readers need nothing. */
 void pid_nums_set(struct pid_nums *n, uint32_t kid);
 
 /** The number of `kid` whose numbers are `*n` as the current process sees
@@ -476,8 +486,8 @@ void ns_ids_release(process_t *p);
  * as Linux's exit_task_namespaces does; nothing for one that has dropped it.
  * From here on `ns_of` finds none of them for the thread, and `proc_mntns` and
  * its like answer with the first of each kind. May sleep, on the end of a
- * namespace whose last thread this was. The caller holds the big lock, unless
- * the thread has dropped the set. */
+ * namespace whose last thread this was, which takes the big lock where it needs
+ * it. */
 void ns_exit(process_t *self);
 
 /** Drop `p`'s reference to its PID namespace, at the end of its record,
@@ -622,17 +632,19 @@ struct ns_common *nsfs_ns(const struct fd_entry *e);
 
 /* What the other subsystems do for their namespaces, defined with them. */
 
-/** Wait until no unmount is between the drain of its mount's operations
- * and its finding whether the mount stays, as a namespace's making does
- * before it checks its limits, so that its copy (`vfs_mntns_copy`) leaves
- * out no mount an unmount then keeps; under the big lock, and a caller with
- * no process does not wait (fs/vfs.c). */
-void vfs_mntns_settle(void);
+/** Take the lock of the tree of mounts once no unmount is between the drain of
+ * its mount's operations and its finding whether the mount stays, as a
+ * namespace's making does before it checks its limits, so that its copy
+ * (`vfs_mntns_copy`) leaves out no mount an unmount then keeps. The caller
+ * gives the lock back with `vfs_tree_unlock` (vfs.h); one with no process does
+ * not wait for the unmounts (fs/vfs.c). */
+void vfs_tree_settle(void);
 
 /** Give the mount namespace of id `to` a copy of each mount that of id
  * `from` sees, sharing their file systems (`vfs_mount_copy`); the memfd
- * mount, which no walk reaches, it sees as it is. It does not sleep: 0, or
- * -ENOMEM, after which `to` sees none. With `less`, for a namespace of
+ * mount, which no walk reaches, it sees as it is. In the caller's hold of the
+ * lock (`vfs_tree_settle`): 0, or -ENOMEM with some made, which the end of the
+ * namespace unmounts (`vfs_mntns_gone`). With `less`, for a namespace of
  * another user namespace, a copy of a shared mount only receives from it,
  * and the copies cannot be taken apart there (`locked` in vfs.h), as on
  * Linux (fs/vfs_ns.c). */
@@ -651,7 +663,7 @@ void vfs_mntns_moved(process_t *p);
 void vfs_mntns_joined(process_t *p);
 
 /** The end of the mount namespace of id `id`: unmount what it alone saw,
- * and take the id from every mount's view (fs/vfs_ns.c). */
+ * and take the id from every mount's view. May sleep (fs/vfs_ns.c). */
 void vfs_mntns_gone(uint32_t id);
 
 /** The user.max_mnt_namespaces of `ns`, as /proc/sys/user shows it to a

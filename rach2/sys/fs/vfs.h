@@ -565,11 +565,12 @@ struct vfs_ops {
     /* Look `name`, neither `.` nor `..`, up in the directory `dir` for a
      * walk without the big lock (`walk_search`), on a type with `lookup_rest`
      * that sets `name_cache`: 0 with the node held in `*node`, which the name
-     * cache may keep for as long as no table of /sys or /dev changes
+     * cache may keep for as long as no table of /proc, /sys or /dev changes
      * (`vfs_tables_still`); VFS_NAME_ONCE with one it may not keep; -ENOENT;
-     * or -EAGAIN for a name the walk must take under the big lock, a link to
-     * an object or a place with a mount on it among them. Called without that
-     * lock, which it takes, and may sleep. NULL for any other type. */
+     * or -EAGAIN for a name the walk must take under the big lock, a place
+     * with a mount on it in /dev among them. Called without that lock, which
+     * it takes only for a table that has no lock of its own, and may sleep.
+     * NULL for any other type. */
     int (*lookup_name)(struct vfs_mount *mnt, void *dir, const char *name, void **node);
     /* Put on the medium every file named or closed on the mount so far that it
      * may lack, with its bytes and its path, before a removal on another
@@ -650,8 +651,8 @@ struct vfs_type {
      * through the wrappers of vfs.c. Its `getattr` of a held node reads only
      * the node, so a walk may judge a search permission without the big lock,
      * and it has `put_unless_last`. ext2 and the overlay are such types. Or a
-     * type of tables, sysfs or devtmpfs, whose `lookup_name` says which names
-     * may be kept, and whose nodes never change. */
+     * type of tables, proc, sysfs or devtmpfs, whose `lookup_name` says which
+     * names may be kept, and whose nodes never change. */
     int name_cache;
     /* Nonzero for a type that locks each file on its own (`lock_node`) in
      * place of the mount's namespace lock: a change locks the nodes it
@@ -746,7 +747,8 @@ struct vfs_visits {
  * roots in it, the child mounts under it and the binds that show it. The
  * visits count the operations in flight, which is what unmount drains. Both
  * change in atomic steps (`vfs_mount_get`, `vfs_mount_put`, `vfs_enter`,
- * `vfs_leave`), and the unmount judges them under the big lock. */
+ * `vfs_leave`), and the unmount judges them under the tree lock, once the
+ * mount's state keeps new ones out. */
 struct vfs_mount {
     struct rcu_head rcu; /* first, so that the callback's head is the block */
     uint32_t id;         /* its number in mountinfo and statx, one more than its slot */
@@ -784,8 +786,8 @@ struct vfs_mount {
      * its mounts and not the whole table (vfs_prop.c), as Linux's `mnt_mounts`
      * does. `listed_on` is the mount whose list holds this one: its parent, or
      * NULL once that record is freed with this one still on it. Changed with
-     * `parent` (`mount_attach` in vfs.c), under the big lock and the mount
-     * table's lock; a walk without the big lock reads the list under RCU. */
+     * `parent` (`mount_attach` in vfs.c), under the tree lock and the mount
+     * table's; a walk without the tree lock reads the list under RCU. */
     struct vfs_mount *children;
     struct vfs_mount *children_last;
     uint32_t nameless; /* of `children`, those that cover no node */
@@ -796,8 +798,8 @@ struct vfs_mount {
     /* The next mount in the chain of the hash that finds a mount by its parent
      * and the node it covers (`vfs_mount_chain`), as Linux's `lookup_mnt`
      * does, and the link that points at this one, NULL while it covers no
-     * node. Changed with `covered`, under the big lock and the mount table's
-     * lock; a walk without the big lock reads the chain under RCU. */
+     * node. Changed with `covered`, under the tree lock and the mount table's;
+     * a walk without the tree lock reads the chain under RCU. */
     struct vfs_mount *hash_next;
     struct vfs_mount **hash_at;
     /* Its place, the path of what it covers from the root of the mount
@@ -821,11 +823,11 @@ struct vfs_mount {
     struct vfs_visits visits_shared;
     /* While an unmount waits for the visits to end and has not yet found
      * whether the mount goes, `draining` is set and `drain_since` the low
-     * half of the tick it began at (`vfs_enter`). Under the big lock. */
+     * half of the tick it began at (`vfs_enter`). Under the tree lock. */
     int draining;
     uint32_t drain_since;
     /* A lazy unmount has waited its second for the operations on this
-     * mount to end (`reap_waiting`). Under the big lock. */
+     * mount to end (`reap_waiting`). Under the tree lock. */
     int outwaited;
     /* The namespace lock (`vfs_ns_lock`). */
     struct sleep_lock ns;
@@ -1016,8 +1018,9 @@ struct vfs_ref {
 #define VFS_WALK_COVER    0x40
 #define VFS_WALK_SOURCE   0x80
 #define VFS_WALK_TREE     0x400
-/* The caller of `vfs_resolve_cached` takes a node of /sys or /dev from it,
- * whose use needs the big lock (`vfs_synth_vpath`); any other gets none. */
+/* The caller of `vfs_resolve_cached` takes a node of /proc, /sys or /dev from
+ * it, whose use may need the big lock (`vfs_synth_vpath`); any other gets
+ * none. */
 #define VFS_WALK_TABLES   0x1000
 
 /* openat2(2)'s RESOLVE_ restrictions, with Linux's values, which
@@ -1159,11 +1162,11 @@ void vfs_walk_keeps_end(void);
 
 struct fd_kept;
 
-/* The caller's root as pivot_root found it (`vfs_pivot_mounts`): NULL
- * `mnt` for a process with none set, which has the root mount's. */
+/* The caller's root as pivot_root found it (`vfs_pivot_mounts`), held, and its
+ * path from the root of the mount table, in a path page of the caller's. */
 struct pivot_old {
-    struct vfs_mount *mnt;
-    void *node;
+    struct vfs_ref root;
+    char *path;
 };
 
 /**
@@ -1174,7 +1177,7 @@ struct pivot_old {
  * mount-table path in VFS_PATH_MAX bytes. Return 0 for other paths, with
  * `*kept` NULL, or a negative errno with no reference, copy or lock held.
  * Flags are VFS_WALK_LOCK and the VFS_WALK_ ones for descriptor links
- * above. The caller holds the big lock.
+ * above. The caller does not hold the tree lock; may sleep.
  */
 int vfs_resolve_fd(const char *path, int flags, struct vfs_ref *out, char *fd_path,
                    struct fd_kept **kept);
@@ -1223,11 +1226,11 @@ int vfs_resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, cons
  * step on. An answer there leaves the lock with the caller, with 1 in `*big`,
  * and on a type whose attributes need the namespace lock, as KRFFS's do, that
  * lock too: it goes back first (`vfs_attrs_unlock`), then `out`
- * (`vfs_ref_release`) and the big lock (`bkl_exit`). `*big` is 0 on every
- * other answer, whose `out` goes back with `vfs_cached_release`: a node of /sys
- * or /dev found by its name alone is one, and its caller takes the lock before
- * it asks for the object behind the name. With `start` NULL a relative path is
- * walked from the working directory. `flags` takes
+ * (`vfs_ref_release`) and the big lock (`bkl_exit`). `*big` is 0 on every other
+ * answer, whose `out` goes back with `vfs_cached_release`: a node of /proc,
+ * /sys or /dev found by its name alone is one, and its caller takes the lock
+ * before it asks for an object behind the name that needs it. With `start` NULL
+ * a relative path is walked from the working directory. `flags` takes
  * VFS_WALK_NOFOLLOW and VFS_WALK_REAL_IDS. The caller does not hold the big
  * lock. May sleep.
  */
@@ -1392,18 +1395,37 @@ void vfs_ref_put(struct vfs_ref *r);
  * the mount cannot unmount while the caller still uses the node. */
 void vfs_ref_release(struct vfs_ref *r);
 
-/** How many mount numbers there are now; the array grows as mounts are made. */
+/*
+ * The tree lock, Linux's `namespace_sem`: whoever makes, moves, hides or ends a
+ * mount, or changes its place, its flags, its propagation or who sees it, holds
+ * it, and whoever holds it reads the table as it stands (vfs.c has the whole
+ * rule). It is a mutex, not to be taken twice, that comes after the locks of a
+ * node, of a rename and of a file system's names. Its holder walks no path,
+ * waits for no file system and gives back no node's last hold. What a call
+ * found by a walk it checks by the walk's stamp once it holds the lock, and
+ * makes its change in the same hold.
+ */
+
+/** Take the tree lock, or give it back. The first may sleep. */
+void vfs_tree_lock(void);
+void vfs_tree_unlock(void);
+
+/** How many mount numbers there are now; the array grows as mounts are made, so
+ * one that does not hold the tree lock reads it again before it goes on. */
 int vfs_mount_slots(void);
 
 /** "/", the root of a file system as a record's `bind_root`, which the
  * constructor of a type that makes binds may give it. */
 extern const char vfs_text_root[];
 
-/** Whether the mount `c` is `top` or below it, by the chain of parents. */
+/** Whether the mount `c` is `top` or below it, by the chain of parents. Under
+ * the tree lock or in a read section of RCU. */
 int vfs_mount_within(const struct vfs_mount *c, const struct vfs_mount *top);
 
 /** The table entry at `idx` (0..vfs_mount_slots()-1), or NULL when free; for
- * the readers of the whole table, /proc/mounts among them. */
+ * the readers of the whole table, /proc/mounts among them. The record stays
+ * while the caller holds the tree lock or does not sleep; one who goes on with
+ * it begins an operation (`vfs_enter`) before it sleeps. */
 struct vfs_mount *vfs_mount_at(int idx);
 
 /** Call `visit` with `arg` for each file system of `type` that is mounted,
@@ -1414,13 +1436,13 @@ void vfs_type_visit(const struct vfs_type *type, void (*visit)(struct vfs_mount 
                     void *arg);
 
 /** The slot of mount `m` in the table, read under the table's lock, so a
- * caller without the big lock may ask; -1 when `m` has none. */
+ * caller without the tree lock may ask; -1 when `m` has none. */
 int vfs_mount_index(const struct vfs_mount *m);
 
 /* The mount namespaces' views of the table (vfs_ns.c). */
 
 /** Whether the caller's mount namespace sees the mount `m`. A caller without
- * the big lock is in an RCU read section or has a spinlock. */
+ * the tree lock is in an RCU read section or has a spinlock. */
 int vfs_mount_seen(const struct vfs_mount *m);
 
 /** Begin a remount, which ends at the matching `vfs_mntns_release`: wait
@@ -1428,20 +1450,10 @@ int vfs_mount_seen(const struct vfs_mount *m);
  * release, so that a remount that sleeps between its checks and its store
  * of the flags finds the flags as it left them. Rach2's own lock: Linux
  * 6.12 serialises a remount on the superblock's s_umount and the mount
- * hash lock instead. Under the big lock; the hold may sleep, before it
- * takes anything, and the release does not. */
+ * hash lock instead. Each takes the tree lock for its own count, and may
+ * sleep. */
 void vfs_mntns_hold(void);
 void vfs_mntns_release(void);
-
-/**
- * Begin a remount of `m` to `flags` by a caller without privilege over the
- * mount: as `vfs_mntns_hold`, then, under the hold, -EPERM, with the hold
- * let go, when the remount would clear a flag of VFS_MS_LOCKED that `m`
- * has; 0, holding, otherwise. The check follows the wait, so that a
- * remount that waited behind another cannot clear a restriction the other
- * set. Under the big lock; may sleep before it takes anything.
- */
-int vfs_mntns_hold_unprivileged(const struct vfs_mount *m, uint32_t flags);
 
 /** Whether no live mount namespace sees the mount `m`. */
 int vfs_mount_unseen(const struct vfs_mount *m);
@@ -1459,7 +1471,8 @@ int vfs_mount_view_new(struct vfs_mount *m);
  * from the group it was in; VFS_MS_PRIVATE and VFS_MS_UNBINDABLE cut it off,
  * and the last refuses a bind of it too. A change counts as one of the
  * mount table of `m`'s namespace, which wakes its pollers (`mntns_touch`).
- * 0, or -ENOMEM with nothing changed (vfs_prop.c).
+ * 0, or with nothing changed -ENOMEM, or -EINVAL for a mount the caller's
+ * namespace does not see (vfs_prop.c). May sleep.
  */
 int vfs_mount_propagation(struct vfs_mount *m, uint32_t type, int rec);
 
@@ -1475,11 +1488,6 @@ void vfs_mount_view_free(struct vfs_mount *m);
  * copy the namespace has of it, by `copy_of` with `immediate` and by
  * `origin` otherwise; NULL when it has none. */
 const struct vfs_mount *vfs_mount_seen_as(const struct vfs_mount *m, int immediate);
-
-/** Unmount the active mount `m` as umount2(2) without flags does, with
- * nothing left to check, for the end of a mount namespace: 0, or -EBUSY
- * for a mount something still holds, which stays (vfs.c). */
-int vfs_unmount_record(struct vfs_mount *m);
 
 /** Entry zero, the root of the mount table, read under the table's lock,
  * so a caller need not hold the big lock. */
@@ -1652,8 +1660,8 @@ void vfs_root_set(struct process *p, struct vfs_mount *mnt, void *node);
  * as the path the root in `fs` had at its chroot, for the link of /proc to
  * show once the directory is removed and no file system can name it
  * (`procfs_readlink_dir`). NULL keeps none, and so does a change of the root
- * (`vfs_root_set`). Under the big lock and, for a reader without it
- * (`proc_root_name_of`), the lock of the `fs_struct`; it does not sleep. */
+ * (`vfs_root_set`). It takes the lock of the `fs_struct`, as a reader
+ * (`proc_root_name_of`) does, and does not sleep. */
 void vfs_root_name(struct fs_struct *fs, const char *name);
 /** Fill `to`, which no record leads to yet and which has nothing, with what
  * `from` has at one moment, under its lock, as Linux's copy_fs_struct does
@@ -1672,12 +1680,42 @@ void vfs_dirs_put(struct fs_struct *fs);
 
 /**
  * Count one operation in progress on `mnt`; refused with -EBUSY unless the
- * mount is active or, for a caller with the big lock, its unmount has
- * waited for less than a second and not yet found whether the mount goes.
+ * mount is active or its unmount has waited for less than a second and not yet
+ * found whether the mount goes.
  * The unmount path is the one path that does not take it, because it is the
  * path that waits for the count to reach zero.
  */
 int vfs_enter(struct vfs_mount *mnt);
+/** `vfs_enter` for a caller that holds `mnt`, by an open file, a root or a
+ * working directory on it. An unmount that is just deciding refuses everybody
+ * for that moment, although it will find this hold and leave the mount, so the
+ * refusal is asked again once it has decided. -EBUSY for a mount whose unmount
+ * has waited a second for its operations. The caller holds neither the tree
+ * lock nor a lock taken after it, nor a spinlock. May sleep. */
+int vfs_enter_held(struct vfs_mount *mnt);
+/* A mount that an unmount lets nobody enter, and its slot in the table, for
+ * `vfs_ending_wait`. `mnt` is only compared, since the record may be freed. */
+struct vfs_ending {
+    const struct vfs_mount *mnt;
+    int slot;
+};
+/** `vfs_enter` for who is to write all that `mnt` has to its medium. A mount
+ * whose unmount waits for its operations is entered however long it has waited,
+ * and the unmount then waits for this one too. Otherwise -EBUSY, with
+ * `end->mnt` set when an unmount decides or writes, whose end
+ * `vfs_ending_wait` waits for, and NULL for a mount that is not active. The
+ * caller found `mnt` since it last slept, in the table or by the big lock. */
+int vfs_enter_sync(struct vfs_mount *mnt, struct vfs_ending *end);
+/** Wait until the unmount that `vfs_enter_sync` met has ended, with all it had
+ * to write on the medium, or lets operations enter: 0, and the caller looks
+ * for the mount again; or -EINTR for a thread that is to end. The unmount may
+ * need any lock, so the caller holds none but the big one, which the sleep
+ * gives back, and is on no mount. */
+int vfs_ending_wait(struct vfs_ending *end);
+/** For a power off, wait until no mount of a disk is being unmounted, until the
+ * tick `deadline` at most. 1, or 0 when that has come. Called as
+ * `vfs_ending_wait` is. */
+int vfs_unmounts_wait(uint64_t deadline);
 /** End an operation `vfs_enter` counted, on this processor or another, and
  * wake an unmount that waits for the mount's operations to end. */
 void vfs_leave(struct vfs_mount *mnt);
@@ -1937,9 +1975,9 @@ int vfs_do_mount(const char *source, const char *target, const char *type, uint3
  * privilege and copied the target: unmount the mount whose root `target`
  * names, found as `how` says (VFS_UMOUNT_).
  *
- * The mount goes to VFS_UNMOUNTING, which no new operation enters without
- * the big lock, and none at all after a second (`vfs_enter`); the
- * operations in progress drain; the reference count is checked, and a
+ * The mount goes to VFS_UNMOUNTING, which no new operation enters after a
+ * second (`vfs_enter`); the operations in progress drain; the reference count
+ * is checked, and a
  * mount something holds returns to VFS_ACTIVE; the type's `sync` and
  * `prepare_unmount` run, the cache writes the device's dirty buffers, the
  * device flushes its own cache, and the cache drops the device's buffers;
@@ -2000,7 +2038,7 @@ int vfs_do_detach(const char *target, int how);
  * end on such a mount calls it, and so does the end of a namespace. The
  * operations in progress on such a mount are waited for, for a second at most,
  * which a caller that is on a mount itself (`vfs_enter`) leaves to the end of
- * its system call. Under the big lock; may sleep.
+ * its system call. Without the tree lock, which it takes; may sleep.
  */
 void vfs_reap_detached(void);
 
@@ -2020,16 +2058,15 @@ void vfs_reap_detached(void);
  * that joins it.
  *
  * The whole is one change of what paths name, the processes' roots too:
- * once both paths are walked and checked, the change begins if nothing has
- * changed what a path names since `since`, which the caller took before it
- * read anything it relies on, and stays under way on success until the
- * system call layer has moved the processes' roots and calls
- * `vfs_pivot_done`, so that no walk sees the new mounts with an old root.
+ * once both paths are walked, the mounts are checked and changed in one hold
+ * of the tree lock if nothing has changed what a path names since the caller's
+ * root was read, and otherwise all of it is done again. The change stays under
+ * way on success until the system call layer has moved the processes' roots and
+ * calls `vfs_pivot_done`, so that no walk sees the new mounts with an old root.
  * On success `*out` has the new root, held, for the system call layer to
- * move the processes' roots to and release, and `*old` the caller's root
- * as the change found it, NULL for none set. 0; 1 when the change could
- * not begin, with nothing held, for the caller to take a new stamp and
- * run again; or the resolver's errors; ENOTDIR for a `put_old` that is no
+ * move the processes' roots to and release, and `*old`, whose page the caller
+ * gives, the caller's root as the change found it. 0, or the resolver's
+ * errors; ENOTDIR for a `put_old` that is no
  * directory; EINVAL for a `new_root` that is no
  * mount's root, is in a synthetic type or is a permanent mount, for a
  * caller whose root is no mount's root, for a `put_old` not at or below
@@ -2038,12 +2075,16 @@ void vfs_reap_detached(void);
  * EBUSY for a `new_root` or a `put_old` on the caller's root mount; or the
  * errors of a bind (`vfs_do_bind`).
  */
-int vfs_pivot_mounts(const char *new_root, const char *put_old, const struct vfs_stamp *since,
-                     struct vfs_ref *out, struct pivot_old *old);
+int vfs_pivot_mounts(const char *new_root, const char *put_old, struct vfs_ref *out,
+                     struct pivot_old *old);
 
-/** End the change `vfs_pivot_mounts` left under way, and reap what it
- * detached. May sleep. */
-void vfs_pivot_done(void);
+/** Whether the root `at` of a process, a NULL mount being the machine's, is the
+ * one that pivot_root found the caller with. */
+int vfs_pivot_at(const struct pivot_old *old, const struct vfs_ref *at);
+
+/** End the change `vfs_pivot_mounts` left under way, let go of the old root,
+ * and reap what it detached. May sleep. */
+void vfs_pivot_done(struct pivot_old *old);
 
 /**
  * mount(2) with MS_BIND: the file or directory `source` names is shown at
@@ -2177,8 +2218,8 @@ int vfs_do_move(const struct vfs_place *source, const struct vfs_place *target);
  * remounted, and the copies other mount namespaces have of `m` keep their
  * own. Without `privileged`, for a caller without privilege over the
  * mount, the remount is -EPERM for a clear of a flag of VFS_MS_LOCKED that
- * `m` has, judged after the wait for another remount
- * (`vfs_mntns_hold_unprivileged`). The caller holds `m` across the call,
+ * `m` has, judged after the wait for another remount, which may have set the
+ * flag. The caller holds `m` across the call,
  * which may sleep. 0, -EINVAL for a flag not listed above, -EBUSY for a
  * mount that is not active or, made read-only, through which a description
  * is open for writing (`fd_mount_readonly_begin`), as Linux's
@@ -2340,7 +2381,10 @@ int vfs_device_holds(block_device_t *dev);
 /** sync(2)'s half for the mounts: for every active mount, not a bind, with a
  * device that is still there, the type's `sync`, then the cache's dirty
  * buffers of the device and the device's own flush; and for one with no
- * device the type's `sync` when its `nodev_sync` asks for it. `asked` is the
+ * device the type's `sync` when its `nodev_sync` asks for it. A mount whose
+ * unmount writes is waited for (`vfs_ending_wait`), so that what it had is on
+ * the medium at the return, as Linux's sync waits for `s_umount`; only a thread
+ * that is to end waits for none. `asked` is the
  * mount syncfs(2) names, or NULL for sync(2): the answer is what the `sync`
  * of its file system gave when that has no device, and otherwise 0, as a
  * device's failure is recorded for the caller to find. */

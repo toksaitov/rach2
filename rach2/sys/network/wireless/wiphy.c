@@ -12,12 +12,14 @@
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../lib/kstd.h"
+#include "../../lib/rcu.h"
 #include "../../mm/kheap.h"
 #include "../../proc/smp.h"
 #include "../../proc/wait_queue.h"
 
 /* Changed under both the big lock and the station's, so that a reader needs
- * either. */
+ * either; or a read section of RCU, after which an unregistered station is
+ * freed (`wlan_unregister_radio`). */
 static struct wlan *radios[WLAN_MAX_RADIOS];
 static unsigned next_phy;
 static wlan_event_fn event_handler;
@@ -52,36 +54,46 @@ void wlan_radio_scan_done(struct wlan_radio *radio, int aborted)
         wlan_scan_hw_done(&radio->wlan->scan, aborted);
 }
 
-/** Return the nth registered station under the big lock or the station's. */
+/** Return the nth registered station under the big lock or the station's, or
+ * for as long as the caller's read section of RCU. */
 struct wlan *wlan_at(unsigned n)
 {
+    struct wlan *wlan;
     unsigned i;
 
-    for (i = 0; i < WLAN_MAX_RADIOS; ++i)
-        if (radios[i] && !radios[i]->removing && n-- == 0)
-            return radios[i];
+    for (i = 0; i < WLAN_MAX_RADIOS; ++i) {
+        wlan = rcu_dereference(struct wlan, radios[i]);
+        if (wlan && !wlan->removing && n-- == 0)
+            return wlan;
+    }
     return 0;
 }
 
 /** Find a radio by its stable phy number, as wlan_at. */
 struct wlan *wlan_by_index(unsigned index)
 {
+    struct wlan *wlan;
     unsigned i;
 
-    for (i = 0; i < WLAN_MAX_RADIOS; ++i)
-        if (radios[i] && !radios[i]->removing && radios[i]->radio->index == index)
-            return radios[i];
+    for (i = 0; i < WLAN_MAX_RADIOS; ++i) {
+        wlan = rcu_dereference(struct wlan, radios[i]);
+        if (wlan && !wlan->removing && wlan->radio->index == index)
+            return wlan;
+    }
     return 0;
 }
 
 /** Find the station whose Ethernet interface is nd, as wlan_at. */
 struct wlan *wlan_from_netdev(const struct netdev *nd)
 {
+    struct wlan *wlan;
     unsigned i;
 
-    for (i = 0; i < WLAN_MAX_RADIOS; ++i)
-        if (radios[i] && !radios[i]->removing && &radios[i]->netdev == nd)
-            return radios[i];
+    for (i = 0; i < WLAN_MAX_RADIOS; ++i) {
+        wlan = rcu_dereference(struct wlan, radios[i]);
+        if (wlan && !wlan->removing && &wlan->netdev == nd)
+            return wlan;
+    }
     return 0;
 }
 
@@ -612,6 +624,7 @@ void wlan_unregister_radio(struct wlan *wlan)
     wlan->radio->wlan = 0;
     wlan_bss_destroy(&wlan->bss_table);
     wlan_unlock();
+    synchronize_rcu();
     kfree(wlan);
 }
 

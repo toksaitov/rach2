@@ -111,6 +111,16 @@ struct file_ops {
  */
 #define FILE_OPS_ENDS_UNLOCKED 16u
 
+/*
+ * The `read` operation is called without the big lock, by read, readv and
+ * pread64, and `write` and `ioctl` with it: a file of /proc or /sys makes its
+ * text under the lock of its own record, and takes the big lock itself for a
+ * text whose data still needs it (`procfs_text_big`, procfs.c). The
+ * description is held across a read that moves its offset, as for every
+ * object with an offset.
+ */
+#define FILE_OPS_READS_UNLOCKED 32u
+
 /** Whether a call on `e`, and the release of its last descriptor, may run
  * without the big lock: its operations are marked FILE_OPS_UNLOCKED, it is
  * no socket, its description names no file, device node or synthetic node,

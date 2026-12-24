@@ -10,10 +10,12 @@ struct process;
 struct cgroup_controller;
 
 /* A registered file. A read supplies the requested slice of the file, as
- * vfs_ops.read does. A write consumes a whole record in a kernel buffer.
- * Both run with the big lock and must not sleep before they are done with
- * what it covers. The state belongs to the
- * cgroup, even if the caller opened the file through a bind mount. */
+ * vfs_ops.read does, without the big lock, beside writes and changes of the
+ * tree: the caller holds the group, and the controller's own lock covers what
+ * takes more than one word. A write consumes a whole record in a kernel
+ * buffer, with the big lock, and must not sleep before it is done with what
+ * that covers. The state belongs to the cgroup, even if the caller opened the
+ * file through a bind mount. */
 struct cgroup_file {
     const char *name;
     unsigned int mode;

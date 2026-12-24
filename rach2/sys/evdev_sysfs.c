@@ -12,12 +12,13 @@
 #include "fs/sysfs.h"
 #include "klog.h"
 #include "lib/kerrno.h"
+#include "lib/kirq.h"
 #include "lib/kstring.h"
+#include "proc/mutex.h"
 #include "syscall.h"
 #include "usb/core.h"
 #ifndef RACH2_HOSTTEST
 #include "arch/arch.h"
-#include "lib/kirq.h"
 #include "proc/process.h"
 #include "proc/sched.h"
 #include "proc/smp.h"
@@ -92,6 +93,22 @@ struct input_sys {
 };
 
 static struct input_sys records[EVDEV_MAX];
+
+/* Held while the records, the parents or the serio ports' tables below
+ * change, and while /proc/bus/input is written from them. A removal of
+ * entries sleeps until the files being read are done, so the big lock alone
+ * does not keep a driver's call out of a sync. The files here take no lock,
+ * so whoever holds this one may wait for them. */
+static struct mutex sync_lock;
+
+/** Take `sync_lock`. The boot binds the i8042's mouse with interrupts off,
+ * where nobody else has it and a taker may not sleep. */
+static void sync_take(void)
+{
+    if (kirq_enabled() || !mutex_trylock(&sync_lock)) {
+        mutex_lock(&sync_lock);
+    }
+}
 
 /* The N of the next inputN. */
 static uint32_t next_number;
@@ -869,14 +886,16 @@ static void remove_serio_files(int *made)
  * protocol's, made on its first use. */
 static int serio_dir(int port)
 {
-    static const struct sysfs_attr attrs[] = {{"description", 0444u, show_serio, NULL},
-                                              {"modalias", 0444u, show_serio, NULL},
-                                              {"bind_mode", 0644u, show_serio, store_serio}};
-    static const struct sysfs_attr firmware = {"firmware_id", 0444u, show_serio, NULL};
-    static const struct sysfs_attr ids[] = {{"type", 0444u, show_serio, NULL},
-                                            {"proto", 0444u, show_serio, NULL},
-                                            {"id", 0444u, show_serio, NULL},
-                                            {"extra", 0444u, show_serio, NULL}};
+    static const struct sysfs_attr attrs[] = {
+        {"description", 0444u | SYSFS_SHOW_FREE, show_serio, NULL},
+        {"modalias", 0444u | SYSFS_SHOW_FREE, show_serio, NULL},
+        {"bind_mode", 0644u | SYSFS_SHOW_FREE, show_serio, store_serio}};
+    static const struct sysfs_attr firmware = {"firmware_id", 0444u | SYSFS_SHOW_FREE, show_serio,
+                                               NULL};
+    static const struct sysfs_attr ids[] = {{"type", 0444u | SYSFS_SHOW_FREE, show_serio, NULL},
+                                            {"proto", 0444u | SYSFS_SHOW_FREE, show_serio, NULL},
+                                            {"id", 0444u | SYSFS_SHOW_FREE, show_serio, NULL},
+                                            {"extra", 0444u | SYSFS_SHOW_FREE, show_serio, NULL}};
     int bus = serio_bus_devices(), made = 0, h, id;
     char name[16];
 
@@ -925,12 +944,13 @@ static int usbhid_dir(void)
  * running or does not drive that interface. */
 static int iface_dir(struct input_sys *r, int index, int ifnum)
 {
-    static const struct sysfs_attr attrs[] = {{"bInterfaceNumber", 0444u, show_iface, NULL},
-                                              {"bAlternateSetting", 0444u, show_iface, NULL},
-                                              {"bInterfaceClass", 0444u, show_iface, NULL},
-                                              {"bInterfaceSubClass", 0444u, show_iface, NULL},
-                                              {"bInterfaceProtocol", 0444u, show_iface, NULL},
-                                              {"modalias", 0444u, show_iface, NULL}};
+    static const struct sysfs_attr attrs[] = {
+        {"bInterfaceNumber", 0444u | SYSFS_SHOW_FREE, show_iface, NULL},
+        {"bAlternateSetting", 0444u | SYSFS_SHOW_FREE, show_iface, NULL},
+        {"bInterfaceClass", 0444u | SYSFS_SHOW_FREE, show_iface, NULL},
+        {"bInterfaceSubClass", 0444u | SYSFS_SHOW_FREE, show_iface, NULL},
+        {"bInterfaceProtocol", 0444u | SYSFS_SHOW_FREE, show_iface, NULL},
+        {"modalias", 0444u | SYSFS_SHOW_FREE, show_iface, NULL}};
     char dev[SYSFS_NAME_MAX], name[SYSFS_NAME_MAX];
     struct usb_sys_row row;
     struct iface_sys *f = NULL;
@@ -1056,15 +1076,16 @@ static void drop_iface(struct input_sys *r)
  */
 static int make_input(struct input_sys *r, int parent)
 {
-    static const struct sysfs_attr attrs[] = {{"name", 0444u, show_input, NULL},
-                                              {"phys", 0444u, show_input, NULL},
-                                              {"uniq", 0444u, show_input, NULL},
-                                              {"modalias", 0444u, show_input, NULL},
-                                              {"properties", 0444u, show_input, NULL}};
-    static const struct sysfs_attr ids[] = {{"bustype", 0444u, show_id, NULL},
-                                            {"vendor", 0444u, show_id, NULL},
-                                            {"product", 0444u, show_id, NULL},
-                                            {"version", 0444u, show_id, NULL}};
+    static const struct sysfs_attr attrs[] = {
+        {"name", 0444u | SYSFS_SHOW_FREE, show_input, NULL},
+        {"phys", 0444u | SYSFS_SHOW_FREE, show_input, NULL},
+        {"uniq", 0444u | SYSFS_SHOW_FREE, show_input, NULL},
+        {"modalias", 0444u | SYSFS_SHOW_FREE, show_input, NULL},
+        {"properties", 0444u | SYSFS_SHOW_FREE, show_input, NULL}};
+    static const struct sysfs_attr ids[] = {{"bustype", 0444u | SYSFS_SHOW_FREE, show_id, NULL},
+                                            {"vendor", 0444u | SYSFS_SHOW_FREE, show_id, NULL},
+                                            {"product", 0444u | SYSFS_SHOW_FREE, show_id, NULL},
+                                            {"version", 0444u | SYSFS_SHOW_FREE, show_id, NULL}};
     struct sysfs_attr caps[CAP_TYPES];
     char name[16];
     int i, h, id, cap;
@@ -1083,7 +1104,7 @@ static int make_input(struct input_sys *r, int parent)
     }
     for (i = 0; i < CAP_TYPES; i++) {
         caps[i].name = cap_types[i].name;
-        caps[i].mode = 0444u;
+        caps[i].mode = 0444u | SYSFS_SHOW_FREE;
         caps[i].show = show_cap;
         caps[i].store = NULL;
     }
@@ -1117,7 +1138,7 @@ static int make_input(struct input_sys *r, int parent)
  * links: 0, or -errno with nothing of it left. */
 static int make_event(struct input_sys *r)
 {
-    static const struct sysfs_attr dev_attr = {"dev", 0444u, show_event, NULL};
+    static const struct sysfs_attr dev_attr = {"dev", 0444u | SYSFS_SHOW_FREE, show_event, NULL};
     char name[16];
     int h;
 
@@ -1212,17 +1233,12 @@ void evdev_sysfs_serio_firmware_id(int port, const char *id)
     }
 }
 
-void evdev_sysfs_serio_remove(int port)
+/** Remove the serio port `port` and all that is below it. Under
+ * `sync_lock`. */
+static void remove_port(int port)
 {
-    int n, dir;
+    int n, dir = parents.serio[port];
 
-    if (port < 0 || port >= SERIO_PORTS) {
-        return;
-    }
-    if (port == 1) {
-        evdev_sysfs_serio_remove(EVDEV_SERIO_PASS_THROUGH);
-    }
-    dir = parents.serio[port];
     if (sysfs_node_kind(dir) == SYSFS_NODE_DIR) {
         for (n = 0; n < EVDEV_MAX; n++) {
             if (records[n].gen && sysfs_node_parent(records[n].holder) == dir) {
@@ -1242,6 +1258,19 @@ void evdev_sysfs_serio_remove(int port)
     serio_files[port] = NULL;
     k_memset(serio_driver_made[port], 0, sizeof(serio_driver_made[port]));
     k_memset(serio_made[port], 0, sizeof(serio_made[port]));
+}
+
+void evdev_sysfs_serio_remove(int port)
+{
+    if (port < 0 || port >= SERIO_PORTS) {
+        return;
+    }
+    sync_take();
+    if (port == 1) {
+        remove_port(EVDEV_SERIO_PASS_THROUGH);
+    }
+    remove_port(port);
+    mutex_unlock(&sync_lock);
 }
 
 /** Make the ports `evdev_sysfs_serio_add` asked for whose parent is
@@ -1277,8 +1306,10 @@ void evdev_sysfs_serio_add(int port)
     if (port < 0 || port >= SERIO_PORTS) {
         return;
     }
+    sync_take();
     serio_wanted[port] = 1;
     make_wanted_ports();
+    mutex_unlock(&sync_lock);
 }
 
 void evdev_sysfs_serio_driver(int port, int (*add)(int dir))
@@ -1286,14 +1317,16 @@ void evdev_sysfs_serio_driver(int port, int (*add)(int dir))
     if (port < 0 || port >= SERIO_PORTS) {
         return;
     }
+    sync_take();
     serio_driver[port] = add;
-    if (sysfs_node_kind(parents.serio[port]) != SYSFS_NODE_DIR) {
-        return; /* the directory, when made, takes them */
+    /* A directory made later takes them as it is made. */
+    if (sysfs_node_kind(parents.serio[port]) == SYSFS_NODE_DIR) {
+        remove_serio_files(serio_driver_made[port]);
+        if (add_serio_files(add, parents.serio[port], serio_driver_made[port]) < 0) {
+            klog(KLOG_WARN, "input", "serio%d: the driver's files were not made", port);
+        }
     }
-    remove_serio_files(serio_driver_made[port]);
-    if (add_serio_files(add, parents.serio[port], serio_driver_made[port]) < 0) {
-        klog(KLOG_WARN, "input", "serio%d: the driver's files were not made", port);
-    }
+    mutex_unlock(&sync_lock);
 }
 
 void evdev_sysfs_serio_files(int port, int (*add)(int dir))
@@ -1301,14 +1334,16 @@ void evdev_sysfs_serio_files(int port, int (*add)(int dir))
     if (port < 0 || port >= SERIO_PORTS) {
         return;
     }
+    sync_take();
     serio_files[port] = add;
-    if (sysfs_node_kind(parents.serio[port]) != SYSFS_NODE_DIR) {
-        return; /* the directory, when made, takes them */
+    /* A directory made later takes them as it is made. */
+    if (sysfs_node_kind(parents.serio[port]) == SYSFS_NODE_DIR) {
+        remove_serio_files(serio_made[port]);
+        if (add_serio_files(add, parents.serio[port], serio_made[port]) < 0) {
+            klog(KLOG_WARN, "input", "serio%d: the protocol's files were not made", port);
+        }
     }
-    remove_serio_files(serio_made[port]);
-    if (add_serio_files(add, parents.serio[port], serio_made[port]) < 0) {
-        klog(KLOG_WARN, "input", "serio%d: the protocol's files were not made", port);
-    }
+    mutex_unlock(&sync_lock);
 }
 
 void evdev_sysfs_sync(void)
@@ -1318,6 +1353,7 @@ void evdev_sysfs_sync(void)
     uint32_t best, failed;
     int n, next, rc;
 
+    sync_take();
     (void)class_dir();
     for (n = 0; n < EVDEV_MAX; n++) {
         if (!records[n].gen) {
@@ -1358,6 +1394,7 @@ void evdev_sysfs_sync(void)
         records[next].failed = rc < 0 ? d.gen : 0;
     }
     make_wanted_ports();
+    mutex_unlock(&sync_lock);
 }
 
 /**
@@ -1415,6 +1452,7 @@ uint32_t evdev_proc_text(int file, char *buf, uint32_t cap)
         emit_str(&e, "\n");
         return e.len;
     }
+    sync_take();
     /* The records by their inputN, which grows with each publication, as
      * Linux's list of devices grows at its tail. */
     for (;;) {
@@ -1431,6 +1469,7 @@ uint32_t evdev_proc_text(int file, char *buf, uint32_t cap)
         emit_proc_device(&e, &records[next]);
         last = records[next].number;
     }
+    mutex_unlock(&sync_lock);
     return e.len;
 }
 

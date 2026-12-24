@@ -1923,9 +1923,9 @@ static int dir_at(int parent, const char *name, int *made)
 static int publish(struct v4l2_dev *dev)
 {
     static const struct sysfs_attr attrs[] = {
-        {"name", 0444u, show_video, NULL},
-        {"index", 0444u, show_video, NULL},
-        {"dev", 0444u, show_video, NULL},
+        {"name", 0444u | SYSFS_SHOW_FREE, show_video, NULL},
+        {"index", 0444u | SYSFS_SHOW_FREE, show_video, NULL},
+        {"dev", 0444u | SYSFS_SHOW_FREE, show_video, NULL},
     };
     char link[16];
     uint32_t len = 0, i;

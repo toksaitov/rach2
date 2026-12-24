@@ -2391,27 +2391,52 @@ void filemap_evict_unlinked(struct vfs_mount *mnt, uint64_t ino, void *node)
     dshare_unref(ds);
 }
 
-void filemap_sync_all(void)
+/** Write the marked pages of every record. One whose mount an unmount lets
+ * nobody enter is, with `wait`, looked at again once that unmount has ended,
+ * with neither the record nor any mount held meanwhile, and otherwise passed
+ * over, as it is when a SIGKILL ends the wait. Returns whether one was. */
+static int dshare_write_all(int wait)
 {
     struct dshare_walk w = DSHARE_WALK_ALL;
+    struct vfs_ending end;
     struct dshare *ds;
-
-    int entered;
+    int passed = 0;
 
     for (;;) {
+        uint64_t made;
+        int refused;
+
         rcu_read_lock();
         ds = dshare_walk_next(&w);
-        entered = ds && vfs_enter(ds->mnt) == 0;
+        refused = ds && vfs_enter_sync(ds->mnt, &end) != 0;
         rcu_read_unlock();
         if (!ds) {
-            return;
+            return passed;
         }
-        if (entered) {
+        made = ds->made;
+        if (!refused) {
             (void)dshare_sync(ds, 0, 0xFFFFFFFFu, NULL, 0);
             vfs_leave(ds->mnt);
         }
         dshare_unref(ds);
+        if (refused && end.mnt) {
+            if (wait && vfs_ending_wait(&end) == 0) {
+                w.below = made + 1;
+            } else {
+                passed = 1;
+            }
+        }
     }
+}
+
+void filemap_sync_all(void)
+{
+    (void)dshare_write_all(1);
+}
+
+int filemap_writeback_all(void)
+{
+    return dshare_write_all(0);
 }
 
 /**

@@ -266,7 +266,7 @@ static void chr_unmake(struct chr_dev *c)
  */
 static void chr_publish(const char *name, uint32_t major, uint32_t minor, int cls)
 {
-    static const struct sysfs_attr dev_attr = {"dev", 0444u, show_chr_dev, NULL};
+    static const struct sysfs_attr dev_attr = {"dev", 0444u | SYSFS_SHOW_FREE, show_chr_dev, NULL};
     char devno[16];
     struct chr_dev *c = NULL;
     int devchar = sysfs_anchor(SYSFS_DEV_CHAR, 0), parent, cdir, i, ok;
@@ -539,11 +539,16 @@ static void fixed_send(const struct fixed_dev *f, const char *action, const char
 }
 
 /** `uevent` of the clock and of a backlight, which synthfs.c's directories
- * lack; `arg` is the kind. */
+ * lack; `arg` is the kind. The clock's numbers are read under the big lock. */
 static int32_t show_fixed_uevent(void *obj, int arg, char *buf, uint32_t cap)
 {
+    uint32_t n;
+
     (void)obj;
-    return (int32_t)fixed_own_vars(arg, buf, cap);
+    bkl_enter();
+    n = fixed_own_vars(arg, buf, cap);
+    bkl_exit();
+    return (int32_t)n;
 }
 
 /** `dev` of the clock: the numbers of /dev/rtc0. */

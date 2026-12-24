@@ -573,10 +573,11 @@ static int same_name(const char *a, const char *b)
 
 /** Give the table of names the chains the machine's memory asks for, once, at
  * the first mount, before there is a name; it stays as it is when the heap has
- * no room for more. Under the big lock. */
+ * no room for more. The big lock has another mount wait for the first one's
+ * table, since a name on a chain of the old one would be lost. */
 static void names_init(void)
 {
-    static int done;
+    static volatile int done;
     size_t want = frame_total_count() / NAMES_FRAMES;
     uint32_t size = NAMES_LEAST;
     struct tmpfs_dirent **table;
@@ -584,15 +585,19 @@ static void names_init(void)
     if (done) {
         return;
     }
-    done = 1;
-    while (size < NAMES_MOST && size < want) {
-        size *= 2;
+    bkl_enter();
+    if (!done) {
+        while (size < NAMES_MOST && size < want) {
+            size *= 2;
+        }
+        table = size > NAMES_LEAST ? kzalloc(size * sizeof(*table)) : NULL;
+        if (table) {
+            name_table = table;
+            names_mask = size - 1u;
+        }
+        done = 1;
     }
-    table = size > NAMES_LEAST ? kzalloc(size * sizeof(*table)) : NULL;
-    if (table) {
-        name_table = table;
-        names_mask = size - 1u;
-    }
+    bkl_exit();
 }
 
 /** The hash of the name `name` in the directory `d`. */

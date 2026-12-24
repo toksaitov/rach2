@@ -59,11 +59,14 @@
 /* The live ptys, each allocated from the heap at its master's open and
  * freed when both ends are gone. The index is the lowest one no live pty of
  * its instance has, so `/dev/pts` names stay small and are reused as Unix98
- * reuses them. */
+ * reuses them. The list changes under the big lock and is walked under it, or
+ * in a read section of RCU (`tty_controlling`). */
 static struct pty *ptys;
 
 /* An instance of devpts, held by the mounts' file system and by each pair of
- * it, under the big lock. */
+ * it. The list of them and their references change under `pts_lock`, since a
+ * mount of devpts is made and unmounted without the big lock; the rest is under
+ * that lock, for a caller whose mount or pair holds the instance. */
 struct pts {
     struct pts *next;
     int id;
@@ -77,14 +80,15 @@ struct pts {
 static struct pts pts_system = {
     NULL, 0, 1, 0, {-1, PTY_GID, 0620, 0666, PTY_KERNEL_INDEX}, {0, 0, 0666, 0, 0}};
 static struct pts *instances = &pts_system;
+static struct spinlock pts_lock = SPINLOCK_INIT;
 
 void pty_init_pool(void)
 {
     ptys = NULL;
 }
 
-/** The instance `id`, or NULL. */
-static struct pts *pts_by_id(int id)
+/** The instance `id`, or NULL. Under `pts_lock`. */
+static struct pts *pts_find(int id)
 {
     struct pts *s;
 
@@ -93,12 +97,26 @@ static struct pts *pts_by_id(int id)
     return s;
 }
 
-void pts_options_set(int id, const struct pts_options *o)
+/** The instance `id`, which something of the caller's holds, or NULL. */
+static struct pts *pts_by_id(int id)
 {
-    struct pts *s = pts_by_id(id);
+    uint32_t flags = spin_lock_irqsave(&pts_lock);
+    struct pts *s = pts_find(id);
 
+    spin_unlock_irqrestore(&pts_lock, flags);
+    return s;
+}
+
+/** Give the instance `s` the options `o`. */
+static void pts_options_take(struct pts *s, const struct pts_options *o)
+{
     s->options = *o;
     s->ptmx.mode = o->ptmxmode;
+}
+
+void pts_options_set(int id, const struct pts_options *o)
+{
+    pts_options_take(pts_by_id(id), o);
 }
 
 const struct pts_options *pts_options_of(int id)
@@ -108,20 +126,29 @@ const struct pts_options *pts_options_of(int id)
 
 void pts_hold(int id)
 {
-    pts_by_id(id)->refs++;
+    uint32_t flags = spin_lock_irqsave(&pts_lock);
+
+    pts_find(id)->refs++;
+    spin_unlock_irqrestore(&pts_lock, flags);
 }
 
 void pts_drop(int id)
 {
+    uint32_t flags = spin_lock_irqsave(&pts_lock);
     struct pts **link = &instances;
     struct pts *s;
+    int last;
 
     while ((*link)->id != id) {
         link = &(*link)->next;
     }
     s = *link;
-    if (--s->refs == 0) {
+    last = --s->refs == 0;
+    if (last) {
         *link = s->next;
+    }
+    spin_unlock_irqrestore(&pts_lock, flags);
+    if (last) {
         kfree(s);
     }
 }
@@ -171,8 +198,14 @@ static struct pty *pty_by_index(int index)
     return NULL;
 }
 
-/** Unlink `p` from the list of live ptys and free it; no descriptor may
- * refer to it any more. */
+/** The callback of RCU that frees the pty of `head`, which no list names. */
+static void pty_free_rcu(struct rcu_head *head)
+{
+    kfree((char *)head - offsetof(struct pty, rcu));
+}
+
+/** Unlink `p` from the list of live ptys and free it once no reader of the
+ * list can have it; no descriptor may refer to it any more. */
 static void pty_free(struct pty *p)
 {
     struct pty **link = &ptys;
@@ -181,12 +214,12 @@ static void pty_free(struct pty *p)
         link = &(*link)->next;
     }
     if (*link) {
-        *link = p->next;
+        rcu_assign_pointer(*link, p->next);
     }
     pid_nums_set(&p->slave.fg_nums, 0);
     pts_by_id(PTS_INSTANCE(p->index))->pairs--;
     pts_drop(PTS_INSTANCE(p->index));
-    kfree(p);
+    call_rcu(&p->rcu, pty_free_rcu);
 }
 
 /** The bytes in the master ring that the master has not read. */
@@ -249,28 +282,33 @@ int pts_make(const struct pts_options *o)
 {
     struct pts *s = kzalloc(sizeof(*s));
     int64_t root;
+    uint32_t flags;
     int id = 1;
 
     if (!s) {
         return -ENOMEM;
     }
-    while (id < PTS_INSTANCES && pts_by_id(id)) {
-        id++;
-    }
-    if (id == PTS_INSTANCES) {
-        kfree(s);
-        return -ENOSPC;
-    }
-    s->id = id;
     s->refs = 1;
     root = uid_named(0);
     s->ptmx.uid = root < 0 ? 0 : (uint32_t)root;
     root = gid_named(0);
     s->ptmx.gid = root < 0 ? 0 : (uint32_t)root;
     s->ptmx.atime = s->ptmx.mtime = pty_now();
-    s->next = instances;
-    instances = s;
-    pts_options_set(id, o);
+    pts_options_take(s, o);
+    flags = spin_lock_irqsave(&pts_lock);
+    while (id < PTS_INSTANCES && pts_find(id)) {
+        id++;
+    }
+    if (id < PTS_INSTANCES) {
+        s->id = id;
+        s->next = instances;
+        instances = s;
+    }
+    spin_unlock_irqrestore(&pts_lock, flags);
+    if (id == PTS_INSTANCES) {
+        kfree(s);
+        return -ENOSPC;
+    }
     return id;
 }
 
@@ -387,7 +425,7 @@ static struct pty *pty_alloc(struct pts *s, int first)
     mutex_init(&p->s_read, "pty_slave_read");
     p->slave.space_wq = &p->m_read_wq;
     p->next = ptys;
-    ptys = p;
+    rcu_assign_pointer(ptys, p);
     return p;
 }
 
@@ -1837,26 +1875,34 @@ const char *pty_session_node(int sid)
     return NULL;
 }
 
+/** The list of ptys is walked in a read section, so that a reader of
+ * /proc/PID/stat takes no big lock; a terminal's session and foreground group
+ * are words, each read once, as Linux's do_task_stat reads them under the
+ * reader's siglock while tty_struct stays. */
 int tty_controlling(const process_t *proc, uint32_t *dev, int *fg_pgid)
 {
     struct pty *p;
+    int found = 0;
 
     if (tty_is_ctty(&console_tty, proc)) {
         *dev = (5u << 8) | 1u;
         *fg_pgid = (int)tty_fg_seen(&console_tty);
         return 1;
     }
-    for (p = ptys; p; p = p->next) {
+    rcu_read_lock();
+    for (p = rcu_dereference(struct pty, ptys); p && !found;
+         p = rcu_dereference(struct pty, p->next)) {
         if (tty_is_ctty(&p->slave, proc)) {
             struct pts_numbers n;
 
             pts_numbers_of(p->index, &n);
             *dev = p->kdev ? p->kdev : n.rdev;
             *fg_pgid = (int)tty_fg_seen(&p->slave);
-            return 1;
+            found = 1;
         }
     }
-    return 0;
+    rcu_read_unlock();
+    return found;
 }
 
 struct tty *tty_session_tty(int sid)

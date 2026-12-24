@@ -1051,7 +1051,7 @@ static int32_t battery_show(void *obj, int arg, char *buf, uint32_t cap)
 }
 
 /** A battery's uevent file, from the figures kept, since it must not wait
- * for the firmware. */
+ * for the firmware; a copy made under their lock. */
 static int32_t battery_uevent(void *obj, int arg, char *buf, uint32_t cap)
 {
     struct psy_battery now;

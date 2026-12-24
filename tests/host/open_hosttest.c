@@ -2426,6 +2426,46 @@ uint32_t procfs_ino_irq(int vector, int attr)
     return 0;
 }
 
+/** Fail the row: no row walks to a name of /dev without the big lock. */
+int devfs_name_fixed(const char *name)
+{
+    (void)name;
+    check(0, "unexpected question about a /dev name");
+    return 0;
+}
+
+/** Fail the row, for the same reason. */
+int devfs_opens_unlocked(const char *name)
+{
+    (void)name;
+    check(0, "unexpected question about a /dev name");
+    return 0;
+}
+
+/** Fail the row: no row walks to a file of /proc without the big lock. */
+int procfs_open_big(const struct vpath *vp)
+{
+    (void)vp;
+    check(0, "unexpected question about a /proc file");
+    return 1;
+}
+
+/** Fail the row, for the same reason. */
+int synth_sys_of_interfaces(int entry)
+{
+    (void)entry;
+    check(0, "unexpected question about a /proc/sys name");
+    return 1;
+}
+
+/** The caller's root: the root of the table, which no row changes. */
+int procfs_root_path(char *out)
+{
+    out[0] = '/';
+    out[1] = '\0';
+    return 0;
+}
+
 /** No kind is a system-wide file of /proc here, so the opens and stats
  * that ask fall through to ENOENT. */
 uint32_t procfs_ino_global(int kind)
@@ -3580,6 +3620,28 @@ int vfs_enter(struct vfs_mount *mnt)
     }
     check(0, "unexpected entry to a process's root");
     return -EBUSY;
+}
+
+/** The same for a caller that holds the mount, as each row's call does. */
+int vfs_enter_held(struct vfs_mount *mnt)
+{
+    return vfs_enter(mnt);
+}
+
+/** The same for a write of all the mount has; no unmount is in the way. */
+int vfs_enter_sync(struct vfs_mount *mnt, struct vfs_ending *end)
+{
+    end->mnt = NULL;
+    end->slot = -1;
+    return vfs_enter(mnt);
+}
+
+/** No row waits for an unmount. */
+int vfs_ending_wait(struct vfs_ending *end)
+{
+    (void)end;
+    check(0, "no unmount is waited for");
+    return 0;
 }
 
 /* The holds a pass has on the mapped files it writes back (`dshare_pass`),

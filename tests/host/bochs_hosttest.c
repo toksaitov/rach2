@@ -12,6 +12,7 @@
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: tests/host/compat/work_host.c
+ * host-deps: tests/host/compat/tick_none.c
  *
  * The rows: a function whose DISPI id is not one, refused; a bind with
  * QEMU's EDID, which is Linux's bochs-drm, sets the little-endian byte

@@ -2715,8 +2715,9 @@ static void oom_consider(process_t *p, int reason, int (*member)(int group, cons
 }
 
 /** End the victim `c` and other processes using its space for `reason`, and
- * put the space on the list a choice waits for, with the big lock held. A
- * thread group takes the signal once, even during a fork. */
+ * put the space on the list a choice waits for, with the big lock held, unless
+ * its last user has freed it since the choice (`mm_end_files`). A thread group
+ * takes the signal once, even during a fork. */
 static void oom_kill(const struct oom_choice *c, int reason)
 {
     const process_t *victim = c->thread;
@@ -2725,12 +2726,13 @@ static void oom_kill(const struct oom_choice *c, int reason)
     process_t *p;
     uint32_t flags;
 
-    mm->oom_victim = 1;
     mm->oom_group = oom_group_of(victim);
     mm->oom_refused = 0;
-    mm_hold(mm);
-    mm->oom_next = oom_spaces;
-    oom_spaces = mm;
+    if (arch_atomic_cmpxchg(&mm->oom_victim, 0, MM_OOM_VICTIM) == 0) {
+        mm_hold(mm);
+        mm->oom_next = oom_spaces;
+        oom_spaces = mm;
+    }
     oom_kills++;
     oom_kills_by[reason]++;
     if (reason != OOM_MEMORY_MAX) {

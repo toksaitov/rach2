@@ -2465,9 +2465,10 @@ static int shutdown_mount(struct vfs_mount *m)
  * has gone has nothing to write to; both are passed over, and so is the
  * volume that holds the root's image, which goes after the root. Each is logged
  * as `shutdown: SOURCE: unmounted`, or as failed, after which its next mount
- * checks it. May sleep.
+ * checks it. One that is being unmounted is waited for until the tick
+ * `deadline`, and written if it stays. May sleep.
  */
-static void shutdown_others(void)
+static void shutdown_others(uint64_t deadline)
 {
     uint32_t below = 0xffffffffu;
     struct vfs_mount *m, *pick;
@@ -2483,6 +2484,10 @@ static void shutdown_others(void)
         }
         if (!pick) {
             return;
+        }
+        if (pick->state == VFS_UNMOUNTING && pick->dev && !pick->bind_of &&
+            vfs_unmounts_wait(deadline)) {
+            continue;
         }
         below = pick->seq;
         if (pick->state != VFS_ACTIVE || !pick->dev || pick->bind_of ||
@@ -2522,8 +2527,11 @@ static int shutdown_never(void *arg)
  * The first caller goes on, and a second one sleeps for good
  * (`shutdown_started`).
  *
- * The dirty pages of the files that shared mappings map are written back
- * first (`filemap_sync_all`), as sync(2) writes them, since the file systems'
+ * An unmount under way is waited for, for SHUTDOWN_WRITERS_MS at most
+ * (`vfs_unmounts_wait`), since the machine would otherwise stop in the middle
+ * of its writes, or pass over a mount that it leaves in place. The dirty pages
+ * of the files that shared mappings map are then written back
+ * (`filemap_writeback_all`), as sync(2) writes them, since the file systems'
  * shutdown below writes only what they hold and marks them clean. Each
  * writable file system on a disk but the root is then written out and marked
  * clean, newest mount first (`shutdown_others`), as Linux's inits unmount
@@ -2592,7 +2600,8 @@ static int shutdown_never(void *arg)
 void kernel_shutdown(int how)
 {
     struct vfs_mount *root = 0;
-    int unmounted = 0;
+    uint64_t deadline;
+    int unmounted = 0, over;
 
     if (shutdown_started) {
         for (;;) {
@@ -2601,8 +2610,11 @@ void kernel_shutdown(int how)
     }
     shutdown_started = 1;
     power_prepare(how);
-    filemap_sync_all();
-    shutdown_others();
+    deadline = tick_count() + MS_TO_TICKS(SHUTDOWN_WRITERS_MS);
+    do {
+        over = vfs_unmounts_wait(deadline);
+    } while (filemap_writeback_all() && over);
+    shutdown_others(deadline);
     if (!_krffs_on_disk && vfs_root_mounted() && vfs_root_mount()->type != &vfs_krffs_type) {
         root = vfs_root_mount();
         unmounted = shutdown_mount(root);

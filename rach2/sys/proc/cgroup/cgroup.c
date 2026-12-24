@@ -35,6 +35,10 @@ static struct mutex cgroup_mutex;
 static struct rwsem cgroup_threadgroup_rwsem;
 static struct spinlock css_set_lock = SPINLOCK_INIT_NAMED("css_set_lock");
 
+/* The renames so far, twice, odd while one is under way, as Linux's seqcount.
+ * Written under `css_set_lock`. */
+static volatile uint32_t rename_seq;
+
 /* The groups whose cgroup.events changed since their watchers were told, each
  * with a reference, under `css_set_lock`; and those whose last reference went,
  * under `dead_lock`, under which nothing is taken. The hierarchy's thread
@@ -457,11 +461,15 @@ int cgroup_register(const struct cgroup_controller *controller)
     return rc;
 }
 
+void cgroup_discard(struct cgroup *group)
+{
+    group_free(group, controller_count);
+}
+
 int cgroup_create(struct cgroup *parent, const char *name, struct cgroup **out)
 {
     struct cgroup *group;
     unsigned int i;
-    uint32_t flags;
     int rc;
 
     if (parent->removed) {
@@ -487,17 +495,25 @@ int cgroup_create(struct cgroup *parent, const char *name, struct cgroup **out)
         }
     }
     group->ino = next_ino++;
+    *out = group;
+    return 0;
+}
+
+void cgroup_link(struct cgroup *group)
+{
+    struct cgroup *parent = group->parent;
+    uint32_t flags;
+
     group->refs = 1;
     cgroup_get(parent);
     group->next = parent->children;
-    parent->children = group;
-    *out = group;
+    rcu_assign_pointer(parent->children, group);
+    parent->subdirs++;
     flags = css_set_lock_take();
     for (; parent; parent = parent->parent) {
         parent->descendants++;
     }
     css_set_lock_give(flags);
-    return 0;
 }
 
 int cgroup_remove(struct cgroup *group)
@@ -530,31 +546,36 @@ int cgroup_remove(struct cgroup *group)
     while (*link != group) {
         link = &(*link)->next;
     }
-    *link = group->next;
+    rcu_assign_pointer(*link, group->next);
+    group->parent->subdirs--;
     cgroup_put(group);
     return 0;
 }
 
+/** The scheduler's lock keeps a removal from giving a group's time to its
+ * parent between the reads of the two: a group whose time the parent has
+ * (`cpu_folded`), which may still be met on its way out of the list, is not
+ * counted again. */
 uint64_t cgroup_cpu_ns(const struct cgroup *group)
 {
-    const struct cgroup *g = group;
+    const struct cgroup *g = group, *next;
     uint32_t irq = sched_lock_take();
     uint64_t ns = 0;
 
+    rcu_read_lock();
     for (;;) {
-        ns += g->cpu_ns;
-        if (g->children) {
-            g = g->children;
-            continue;
-        }
-        while (g != group && !g->next) {
+        ns += g == group || !g->cpu_folded ? g->cpu_ns : 0;
+        next = rcu_dereference(struct cgroup, g->children);
+        while (!next && g != group) {
+            next = rcu_dereference(struct cgroup, g->next);
             g = g->parent;
         }
-        if (g == group) {
+        if (!next) {
             break;
         }
-        g = g->next;
+        g = next;
     }
+    rcu_read_unlock();
     sched_lock_give(irq);
     return ns;
 }
@@ -563,8 +584,29 @@ void cgroup_rename(struct cgroup *group, const char *name)
 {
     uint32_t flags = css_set_lock_take();
 
+    rename_seq++;
+    k_barrier();
     k_memcpy(group->name, name, k_strlen(name) + 1);
+    k_barrier();
+    rename_seq++;
     css_set_lock_give(flags);
+}
+
+uint32_t cgroup_names_begin(void)
+{
+    uint32_t seq;
+
+    while ((seq = rename_seq) & 1u) {
+        arch_relax();
+    }
+    k_barrier();
+    return seq;
+}
+
+int cgroup_names_retry(uint32_t seq)
+{
+    k_barrier();
+    return rename_seq != seq;
 }
 
 int cgroup_set_subtree(struct cgroup *group, unsigned int mask)

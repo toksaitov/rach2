@@ -298,14 +298,18 @@ int rfkill_show(int index, int attr, char *out, int cap)
 {
     struct rfkill_text t;
     struct rfkill rf;
-    struct rfkill *live = find(index);
+    struct rfkill *live;
     uint32_t flags;
 
-    if (!live || attr < 0 || attr >= RFKILL_ATTRS)
+    if (attr < 0 || attr >= RFKILL_ATTRS)
         return -ENOENT;
     flags = spin_lock_irqsave(&rfkill_lock);
-    rf = *live;
+    live = find(index);
+    if (live)
+        rf = *live;
     spin_unlock_irqrestore(&rfkill_lock, flags);
+    if (!live)
+        return -ENOENT;
     t.out = out;
     t.cap = cap;
     t.len = 0;

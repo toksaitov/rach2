@@ -9,6 +9,7 @@
 #include "paging.h"
 #include "pressure.h"
 #include "../fs/fd.h"
+#include "../arch/arch.h"
 #include "../fs/vfs.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
@@ -397,12 +398,15 @@ static void exe_interp_set(struct mm *mm, struct open_file *ofd)
 
 /** Let go of the files the dead space `mm` ran from, and of a victim's place
  * on the list that the choice of a victim waits for (`mem_oom_freed`), under
- * the big lock, which both lists and the close of a file need. */
+ * the big lock, which that list needs. The word goes to its last value in one
+ * step, as it goes to a victim's (`oom_kill`), so that a space whose pages are
+ * back is never put on the list. */
 static void mm_end_files(struct mm *mm)
 {
-    bkl_enter();
-    if (mm->oom_victim) {
+    if (arch_atomic_xchg(&mm->oom_victim, MM_OOM_ENDED) == MM_OOM_VICTIM) {
+        bkl_enter();
         mem_oom_freed(mm);
+        bkl_exit();
     }
     if (mm->interp_file) {
         struct open_file *ofd = mm->interp_file;
@@ -412,7 +416,6 @@ static void mm_end_files(struct mm *mm)
         fs_exe_close(ofd, locked);
     }
     mm_exe_close(mm);
-    bkl_exit();
 }
 
 /**
@@ -965,9 +968,13 @@ struct mm *proc_set_mm(struct process *p, struct mm *mm)
 void mm_drop(struct process *p)
 {
     struct mm *mm = p->mm;
+    struct vm_policy *policy;
+    uint32_t flags = task_lock(p);
 
-    vm_policy_put(p->mempolicy);
+    policy = p->mempolicy;
     p->mempolicy = NULL;
+    task_unlock(p, flags);
+    vm_policy_put(policy);
     if (!mm) {
         return;
     }

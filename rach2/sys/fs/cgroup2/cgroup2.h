@@ -33,7 +33,8 @@ void cgroup2_mount_boot(void);
 /** Fill the attributes of a node, including the directory or file type. */
 void cgroup2_attrs(const struct cgroup_node *node, struct vfs_stat *st);
 
-/** Read a built-in control file. */
+/** Read a built-in control file of a group the caller holds, without the big
+ * lock but for a group's pressure. May sleep. */
 int32_t cgroup2_read_control(struct cgroup_node *node, void *buf, uint32_t count, uint64_t offset);
 
 /** Apply a built-in write to a control file. The bytes are in kernel memory. */

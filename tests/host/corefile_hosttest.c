@@ -1502,6 +1502,14 @@ void tty_write_unlock(struct tty *t)
     (void)t;
 }
 
+/** The caller's root: the root of the table, which no row changes. */
+int procfs_root_path(char *out)
+{
+    out[0] = '/';
+    out[1] = '\0';
+    return 0;
+}
+
 /** No row opens a /proc file: -ENOENT. */
 int procfs_open(const struct vpath *vp, int flags)
 {
@@ -2083,6 +2091,13 @@ int strncpy_from_user(char *dst, const char __user *src, uint32_t n)
 
 /** No row's path walk enters a mount: -EIO. */
 int vfs_enter(struct vfs_mount *mnt)
+{
+    (void)mnt;
+    return -EIO;
+}
+
+/** Nor does a call that holds the mount: -EIO. */
+int vfs_enter_held(struct vfs_mount *mnt)
 {
     (void)mnt;
     return -EIO;

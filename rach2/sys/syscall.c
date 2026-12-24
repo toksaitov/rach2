@@ -3557,24 +3557,33 @@ struct kernel_utsname {
     char domainname[65];
 };
 
-const char *uts_hostname(void)
+void uts_names(const struct utsns *ns, char *host, char *domain)
 {
-    return proc_utsns(current_proc)->hostname;
+    uint32_t flags = spin_lock_irqsave(&uts_lock);
+
+    if (host) {
+        k_memcpy(host, ns->hostname, sizeof(ns->hostname));
+    }
+    if (domain) {
+        k_memcpy(domain, ns->domainname, sizeof(ns->domainname));
+    }
+    spin_unlock_irqrestore(&uts_lock, flags);
 }
 
-const char *uts_domainname(void)
-{
-    return proc_utsns(current_proc)->domainname;
-}
-
-/** Set `field`, 65 bytes, to the `len` bytes of `name`, at most 64. */
+/** Set `field`, 65 bytes, to the `len` bytes of `name`, at most 64, and
+ * zeroes past them, as Linux's sethostname clears the rest: uname copies the
+ * whole field to the program. */
 static void uts_set(char *field, const char *name, uint32_t len)
 {
+    uint32_t flags;
+
     if (len > 64) {
         len = 64;
     }
+    flags = spin_lock_irqsave(&uts_lock);
     k_memcpy(field, name, len);
-    field[len] = '\0';
+    k_memset(field + len, 0, 65u - len);
+    spin_unlock_irqrestore(&uts_lock, flags);
 }
 
 void uts_set_hostname(const char *name, uint32_t len)
@@ -3780,14 +3789,13 @@ long sys_uname(isr_params_t *params)
 
     k_memset(&uts, 0, sizeof(uts));
     uname_field(uts.sysname, UTS_SYSNAME);
-    uname_field(uts.nodename, uts_hostname());
+    uts_names(proc_utsns(current_proc), uts.nodename, uts.domainname);
     uname_field(uts.release, UTS_RELEASE);
     uname_field(uts.version, UTS_VERSION);
     uname_field(uts.machine, ARCH_NAME);
     if (sizeof(long) > 4u && (current_proc->persona & 0xFFu) == PER_LINUX32) {
         uname_field(uts.machine, "i686");
     }
-    uname_field(uts.domainname, uts_domainname());
 
     if (copy_to_user(user_uts, &uts, sizeof(uts)) != 0) {
         return -EFAULT;
@@ -4075,9 +4083,8 @@ void syscall_loop_drain(void)
 
 /**
  * Mark the calls that read real time or a clock since boot, that sleep on one
- * and that set or ask a timer descriptor of one, to run without the big
- * lock, native and i386, as Linux reads its timekeeper under a sequence count
- * alone:
+ * and that set or ask a timer of one, to run without the big lock, native and
+ * i386, as Linux reads its timekeeper under a sequence count alone:
  * clock_gettime and clock_gettime64, gettimeofday and time read clock.c's
  * clocks, each under that clock's own lock or sequence count, and take the big
  * lock only for a CPU clock (`clock_get`); gettimeofday reads the time zone
@@ -4090,16 +4097,31 @@ void syscall_loop_drain(void)
  * waiting for the big lock; a sleep on a CPU clock takes it
  * (`clock_nanosleep_cpu`). timerfd_settime and timerfd_gettime hold the
  * descriptor and take the timers' lock (io/timerfd.c), as Linux's take the
- * timer's wait-queue lock (fs/timerfd.c). The i386 forms with their own
- * timespec and timeval are marked as their table is filled
+ * timer's wait-queue lock (fs/timerfd.c). setitimer, getitimer and alarm take
+ * the lock of the real-time timers (`proc_alarm_set_ns`) or that of the
+ * process's processor time (`itimer_set`), as Linux's do_setitimer takes the
+ * process's siglock (kernel/time/itimer.c); the leader whose timer they set
+ * stays while the calling thread runs, since an exec takes its place only once
+ * the process's other threads have ended (`exec_take_leader`). The i386 forms
+ * with their own timespec and timeval are marked as their table is filled
  * (`ia32_syscall_init`).
  */
 static void syscall_clock_unlock(void)
 {
     static syscall_fn_t const calls[] = {
-        sys_clock_gettime,     sys_clock_gettime64,   sys_gettimeofday,    sys_time,
-        sys_nanosleep,         sys_clock_nanosleep,   sys_timerfd_settime, sys_timerfd_gettime,
-        sys_timerfd_settime64, sys_timerfd_gettime64,
+        sys_clock_gettime,
+        sys_clock_gettime64,
+        sys_gettimeofday,
+        sys_time,
+        sys_nanosleep,
+        sys_clock_nanosleep,
+        sys_timerfd_settime,
+        sys_timerfd_gettime,
+        sys_timerfd_settime64,
+        sys_timerfd_gettime64,
+        sys_setitimer,
+        sys_getitimer,
+        sys_alarm,
     };
     uint32_t i;
 
@@ -4163,6 +4185,26 @@ static void syscall_mm_unlock(void)
         sys_pkey_mprotect, sys_mremap,   sys_madvise,    sys_mlock,  sys_munlock,
         sys_mlock2,        sys_mlockall, sys_munlockall, sys_msync,
     };
+    uint32_t i;
+
+    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
+        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
+    }
+}
+
+/**
+ * Mark the calls that change what is mounted where, and those that make or join
+ * a namespace, to run without the big lock, native and i386, as Linux's run
+ * under `namespace_sem`: the tree of mounts has a lock of its own
+ * (`vfs_tree_lock`) and a namespace a count, and a file system, an interface or
+ * a queue that needs the big lock takes it for its part. The i386 umount, which
+ * calls umount2's, is marked as its table is filled (`ia32_syscall_init`).
+ */
+static void syscall_ns_unlock(void)
+{
+    static syscall_fn_t const calls[] = {sys_mount, sys_umount2, sys_pivot_root, sys_unshare,
+                                         sys_setns};
     uint32_t i;
 
     for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
@@ -4434,8 +4476,9 @@ static void _syscall_handler(isr_params_t *params)
  * network (`fd_net_unlocked`) and, but for close, for a file or directory of a
  * type that sets `reads_unlocked` (`file_vfs_unlocked`); getdents64 lists such
  * a directory, fstatat, newfstatat and statx stat a path the name cache
- * finishes or a descriptor fstat admits (`stat_at_unlocked`), and open and
- * openat make a read-only descriptor of such a file (`open_unlocked`), and
+ * finishes or a descriptor fstat admits (`stat_at_unlocked`), and open,
+ * openat and openat2 without a RESOLVE_ flag make a read-only descriptor of
+ * such a file (`open_unlocked`), and
  * access, faccessat and faccessat2 check a path the name cache finishes
  * (`access_unlocked`), and readlink and readlinkat read a link it finds
  * (`readlink_unlocked`), each taking the big lock for anything else; poll,
@@ -4491,7 +4534,7 @@ static void unlock_file_calls(void)
         sys_utimensat,    sys_statfs,     sys_fstatfs,
         sys_statfs64,     sys_fstatfs64,  sys_utimensat_time64,
         sys_mknod,        sys_mknodat,    sys_memfd_create,
-        sys_memfd_secret,
+        sys_memfd_secret, sys_openat2,
     };
     uint32_t i;
 
@@ -4610,6 +4653,8 @@ void init_syscall(void)
     syscall_unlock(SYSCALL_ABI_IA32, sys_sched_yield);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_getrusage);
     syscall_unlock(SYSCALL_ABI_IA32, sys_getrusage);
+    syscall_unlock(SYSCALL_ABI_NATIVE, sys_sched_getaffinity);
+    syscall_unlock(SYSCALL_ABI_IA32, sys_sched_getaffinity);
     /* An end takes the big lock in the parts that need it
      * (`proc_exit_cleanup`). */
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_exit);
@@ -4652,6 +4697,7 @@ void init_syscall(void)
     syscall_own_unlock();
     syscall_futex_unlock();
     syscall_ids_unlock();
+    syscall_ns_unlock();
     syscall_limits_unlock();
     syscall_signal_unlock();
 

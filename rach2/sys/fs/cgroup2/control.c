@@ -12,6 +12,7 @@
 #include "../../proc/ns.h"
 #include "../../proc/process.h"
 #include "../../proc/sched.h"
+#include "../../proc/smp.h"
 #include "../../proc/tgroup.h"
 #include "../../syscall_internal.h"
 #include "../../timer.h"
@@ -60,7 +61,9 @@ static void text_num(struct read_text *out, uint64_t n)
     text_put(out, buf + i);
 }
 
-/** Generate a process or thread view using the reader's PID namespace. */
+/** Generate a process or thread view using the reader's PID namespace. The
+ * list's lock keeps the group of every thread on it: a thread moves under that
+ * lock, and gives its group back once it has left the list. */
 static void members(struct read_text *out, const struct cgroup *group, int threads)
 {
     struct process *p, *t;
@@ -111,13 +114,29 @@ static uint64_t usage_usec(const struct cgroup *group)
     return tick_div64(cgroup_cpu_ns(group), 1000u, NULL);
 }
 
+/** The lines of a pressure file. A group's record is counted under the big
+ * lock (mm/psi.c), and the machine's under a lock of its own. */
+static void pressure_put(struct read_text *out, const struct cgroup *group, int res)
+{
+    char text[PSI_TEXT_MAX];
+    int big = group->parent && !bkl_held();
+
+    if (big) {
+        bkl_enter();
+    }
+    (void)psi_text(group->parent ? group->psi : NULL, res, text);
+    if (big) {
+        bkl_exit();
+    }
+    text_put(out, text);
+}
+
 int32_t cgroup2_read_control(struct cgroup_node *node, void *buf, uint32_t count, uint64_t offset)
 {
     struct cgroup *group = node->group;
     struct read_text out;
     uint32_t periods, throttled;
     uint64_t throttled_usec;
-    char pressure[PSI_TEXT_MAX];
 
     out.buf = buf;
     out.left = count;
@@ -165,9 +184,7 @@ int32_t cgroup2_read_control(struct cgroup_node *node, void *buf, uint32_t count
     case CG2_MEM_PRESSURE:
     case CG2_CPU_PRESSURE:
         /* PSI_IO, PSI_MEM and PSI_CPU in the files' order. */
-        (void)psi_text(group->parent ? group->psi : NULL, (int)(node->file - CG2_IO_PRESSURE),
-                       pressure);
-        text_put(&out, pressure);
+        pressure_put(&out, group, (int)(node->file - CG2_IO_PRESSURE));
         break;
     default:
         return -EINVAL;

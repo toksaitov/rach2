@@ -165,7 +165,8 @@ static int connector_on(const struct drm_connector *c)
 /** A connector's attribute `arg`, as Linux's drm_sysfs.c writes it:
  * `status` connected, disconnected or unknown; `enabled` while an encoder
  * drives it; `dpms` On or Off; `modes` one name to a line; `edid` the
- * sink's bytes; `connector_id` its object's ID; `uevent` its type. */
+ * sink's bytes; `connector_id` its object's ID; `uevent` its type. -ENODEV
+ * once the device is unplugged, for a file that needs the commit lock. */
 static int32_t show_connector(void *obj, int arg, char *buf, uint32_t cap)
 {
     struct drm_connector *c = (struct drm_connector *)obj;
@@ -179,8 +180,8 @@ static int32_t show_connector(void *obj, int arg, char *buf, uint32_t cap)
     int locked = arg == CONN_ENABLED || arg == CONN_DPMS || arg == CONN_MODES || arg == CONN_EDID;
 
     emit_init(&e, buf, cap);
-    if (locked) {
-        drm_modeset_lock_nointr(c->dev);
+    if (locked && drm_modeset_lock_plugged(c->dev) != 0) {
+        return -ENODEV;
     }
     switch (arg) {
     case CONN_STATUS:
@@ -305,7 +306,8 @@ static void name_of(char *out, uint32_t cap, const char *prefix, uint32_t n)
     out[len] = '\0';
 }
 
-static const struct sysfs_attr node_dev_attr = {"dev", 0444u, show_node_dev, NULL};
+static const struct sysfs_attr node_dev_attr = {"dev", 0444u | SYSFS_SHOW_FREE, show_node_dev,
+                                                NULL};
 
 /** Add the node `which` of `dev` below the device's `drm` directory, with
  * its attributes and links, its link in /sys/class/drm and in /sys/dev/char:
@@ -451,12 +453,12 @@ int32_t drm_sysfs_register(struct drm_device *dev)
 int32_t drm_sysfs_connector_add(struct drm_connector *connector)
 {
     static const struct sysfs_attr attrs[] = {
-        {"status", 0644u, show_connector, store_connector_status},
-        {"enabled", 0444u, show_connector, NULL},
-        {"dpms", 0444u, show_connector, NULL},
-        {"modes", 0444u, show_connector, NULL},
-        {"edid", 0444u, show_connector, NULL},
-        {"connector_id", 0444u, show_connector, NULL}};
+        {"status", 0644u | SYSFS_SHOW_FREE, show_connector, store_connector_status},
+        {"enabled", 0444u | SYSFS_SHOW_FREE, show_connector, NULL},
+        {"dpms", 0444u | SYSFS_SHOW_FREE, show_connector, NULL},
+        {"modes", 0444u | SYSFS_SHOW_FREE, show_connector, NULL},
+        {"edid", 0444u | SYSFS_SHOW_FREE, show_connector, NULL},
+        {"connector_id", 0444u | SYSFS_SHOW_FREE, show_connector, NULL}};
     struct drm_sysfs_dev *sd = connector ? sysdev_of(connector->dev) : NULL;
     char name[SYSFS_NAME_MAX];
     uint32_t i, at = connector ? connector->index : DRM_MAX_CONNECTORS;

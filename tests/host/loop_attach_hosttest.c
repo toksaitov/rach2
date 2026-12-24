@@ -158,7 +158,7 @@ int vfs_resolve(const struct vfs_ref *start, const char *path, int flags, struct
 }
 
 /** No row attaches by descriptor: entering a mount for one fails. */
-int vfs_enter(struct vfs_mount *mnt)
+int vfs_enter_held(struct vfs_mount *mnt)
 {
     (void)mnt;
     check(0, "no row attaches a loop device by descriptor");

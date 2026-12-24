@@ -11,6 +11,8 @@
 #include "../../klog.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
+#include "../../lib/rcu.h"
+#include "../../lib/refcount.h"
 #include "../../mm/kheap.h"
 #include "../../panic.h"
 #include "../../proc/process.h"
@@ -61,7 +63,8 @@ static const struct cgroup_file *controller_file(unsigned int i,
     return NULL;
 }
 
-/** Allocate the group's fixed set of inodes once, including hidden files. */
+/** Allocate the group's fixed set of inodes once, including hidden files. No
+ * reader finds the group yet. */
 static int make_nodes(struct cgroup *group, uint32_t mode, uint32_t uid, uint32_t gid)
 {
     const struct cgroup_controller *c;
@@ -111,18 +114,22 @@ static uint64_t node_ino(const struct cgroup *group, unsigned int file)
     return (group->ino << 16) | file;
 }
 
-/** Find a child group with this name. */
+/** Find a child group with this name, in a read section of RCU, which then
+ * keeps it, or under `cgroup_mutex`. */
 static struct cgroup *find_child(const struct cgroup *group, const char *name)
 {
     struct cgroup *child;
     size_t len = k_strlen(name);
+    uint32_t seq;
 
-    for (child = group->children; child; child = child->next) {
-        if (cgroup_name_eq(child->name, name, len)) {
-            return child;
+    do {
+        seq = cgroup_names_begin();
+        child = rcu_dereference(struct cgroup, group->children);
+        while (child && !cgroup_name_eq(child->name, name, len)) {
+            child = rcu_dereference(struct cgroup, child->next);
         }
-    }
-    return NULL;
+    } while (cgroup_names_retry(seq));
+    return child;
 }
 
 /** Find a visible control file with this name. Return its index or 0. */
@@ -142,11 +149,48 @@ static unsigned int find_file(const struct cgroup *group, const char *name)
     return 0;
 }
 
+/** The `lookup_rcu` of cgroup2: a file or a child of the group whose directory
+ * is `dir`, found with no lock. */
+static int cg2_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, void **out)
+{
+    const struct cgroup_node *node = dir;
+    struct cgroup *group = node->group;
+    unsigned int file;
+
+    (void)mnt;
+    if (node->file) {
+        return -ENOTDIR;
+    }
+    if (group->removed) {
+        return -ENOENT;
+    }
+    file = find_file(group, name);
+    if (!file) {
+        group = find_child(group, name);
+        if (!group) {
+            return -ENOENT;
+        }
+    }
+    *out = &group->nodes[file];
+    return 0;
+}
+
+/** The `hold_unless_gone` of cgroup2: a group whose last reference went is
+ * freed a grace period later. */
+static int cg2_hold_unless_gone(struct vfs_mount *mnt, void *node)
+{
+    struct cgroup *group = ((struct cgroup_node *)node)->group;
+
+    (void)mnt;
+    return group == cgroup_root() || ref_get_live(&group->refs);
+}
+
 /** Find one component, returning a held inode. */
 static int cg2_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **out)
 {
-    const struct cgroup_node *node = dir ? dir : mnt->root;
+    struct cgroup_node *node = dir ? dir : mnt->root;
     struct cgroup *group = node->group;
+    int rc;
 
     if (node->file) {
         return -ENOTDIR;
@@ -162,15 +206,13 @@ static int cg2_lookup(struct vfs_mount *mnt, void *dir, const char *name, void *
         }
         *out = group->nodes;
     } else {
-        unsigned int file = find_file(group, name);
-
-        if (!file) {
-            group = find_child(group, name);
-            if (!group) {
-                return -ENOENT;
-            }
+        rcu_read_lock();
+        rc = cg2_lookup_rcu(mnt, node, name, out);
+        if (rc == 0 && !cg2_hold_unless_gone(mnt, *out)) {
+            rc = -ENOENT;
         }
-        *out = &group->nodes[file];
+        rcu_read_unlock();
+        return rc;
     }
     cgroup_get(group);
     return 0;
@@ -190,22 +232,37 @@ static void cg2_put(struct vfs_mount *mnt, void *node)
     cgroup_put(((struct cgroup_node *)node)->group);
 }
 
+/** The `put_unless_last` of cgroup2: the last reference leaves the group to
+ * the hierarchy's thread, so any may go in any context. */
+static int cg2_put_unless_last(struct vfs_mount *mnt, void *node)
+{
+    cg2_put(mnt, node);
+    return 1;
+}
+
+/** The `walk_attrs` of cgroup2: a change of the mode or of an owner beside it
+ * is met before or after, each by itself, as Linux's permission check reads
+ * an inode's. */
+static void cg2_walk_attrs(void *vnode, struct vfs_stat *st)
+{
+    const struct cgroup_node *node = vnode;
+
+    st->mode = node->mode;
+    st->uid = node->uid;
+    st->gid = node->gid;
+    st->flags = 0;
+    st->flags_known = 0;
+}
+
 void cgroup2_attrs(const struct cgroup_node *node, struct vfs_stat *st)
 {
-    const struct cgroup *child;
-
     k_memset(st, 0, sizeof(*st));
     st->ino = node_ino(node->group, node->file);
     st->mode = node->mode;
     st->uid = node->uid;
     st->gid = node->gid;
     if (!node->group->removed) {
-        st->nlink = node->file ? 1 : 2;
-        if (!node->file) {
-            for (child = node->group->children; child; child = child->next) {
-                st->nlink++;
-            }
-        }
+        st->nlink = node->file ? 1 : 2 + node->group->subdirs;
     }
 }
 
@@ -326,9 +383,21 @@ static int32_t cg2_write(struct vfs_mount *mnt, void *handle, const void *buf, u
     return rc;
 }
 
-/** Find the next visible file or child for the directory cursor. */
-static int cg2_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor,
-                       struct vfs_dirent *ent)
+/** Copy the name of a group whole into `out`, beside a rename. */
+static void name_copy(const struct cgroup *group, char *out)
+{
+    uint32_t seq;
+
+    do {
+        seq = cgroup_names_begin();
+        k_strncpy(out, group->name, CGROUP_NAME_MAX);
+        out[CGROUP_NAME_MAX] = 0;
+    } while (cgroup_names_retry(seq));
+}
+
+/** `cg2_readdir` in a read section of RCU, which keeps the children. */
+static int readdir_next(const struct vfs_mount *mnt, void *handle, uint32_t *cursor,
+                        struct vfs_dirent *ent)
 {
     struct cgroup *group = ((struct cgroup_node *)handle)->group;
     struct cgroup *base = ((struct cgroup_node *)mnt->root)->group;
@@ -354,23 +423,39 @@ static int cg2_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor,
             }
         }
         if (i >= CG2_CONTROLLER_FILE && !controller_file(i - CG2_CONTROLLER_FILE, &c)) {
-            group = group->children;
+            group = rcu_dereference(struct cgroup, group->children);
             while (group && at-- > 2) {
-                group = group->next;
+                group = rcu_dereference(struct cgroup, group->next);
             }
             if (!group) {
                 return 0;
             }
-            name = group->name;
+            name = NULL;
             i = CG2_DIR;
         }
     }
-    k_memcpy(ent->name, name, k_strlen(name) + 1);
+    if (name) {
+        k_memcpy(ent->name, name, k_strlen(name) + 1);
+    } else {
+        name_copy(group, ent->name);
+    }
     ent->ino = node_ino(group, i);
     ent->is_dir = i == CG2_DIR;
     ent->type = ent->is_dir ? VFS_DT_DIR : VFS_DT_REG;
     (*cursor)++;
     return 1;
+}
+
+/** Find the next visible file or child for the directory cursor. */
+static int cg2_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor,
+                       struct vfs_dirent *ent)
+{
+    int rc;
+
+    rcu_read_lock();
+    rc = readdir_next(mnt, handle, cursor, ent);
+    rcu_read_unlock();
+    return rc;
 }
 
 /** Add a child cgroup with the caller's file-system ownership. */
@@ -386,7 +471,9 @@ static int cg2_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_
         if (!rc) {
             rc = make_nodes(child, mode & 07777u, current_fsuid(), current_fsgid());
             if (rc) {
-                (void)cgroup_remove(child);
+                cgroup_discard(child);
+            } else {
+                cgroup_link(child);
             }
         }
     }
@@ -456,11 +543,15 @@ static int cg2_rename(struct vfs_mount *mnt, void *olddir, const char *oldname, 
 static int cg2_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
 {
     struct cgroup *group = ((struct cgroup_node *)node)->group;
+    uint32_t flags;
+    int rc = -ENOENT;
 
-    if (group->removed) {
-        return -ENOENT;
+    if (!group->removed) {
+        flags = css_set_lock_take();
+        rc = cgroup_path(group, ((struct cgroup_node *)mnt->root)->group, buf, cap);
+        css_set_lock_give(flags);
     }
-    return cgroup_path(group, ((struct cgroup_node *)mnt->root)->group, buf, cap);
+    return rc;
 }
 
 /** Report Linux's cgroup2 magic and its directory name limit. */
@@ -538,8 +629,8 @@ static int cg2_option(const char *key, const char *value)
     return !value && cg2_options(key) > 0 ? 0 : -EINVAL;
 }
 
-static const struct vfs_type cg2_type = {"cgroup2", cg2_mount,       &cg2_ops,   0, 1, 0, 0, 0, 0,
-                                         0,         VFS_DIRECT_NONE, cg2_option, 0, 0};
+static const struct vfs_type cg2_type = {"cgroup2", cg2_mount,       &cg2_ops,   0, 1, 0, 0, 1, 0,
+                                         0,         VFS_DIRECT_NONE, cg2_option, 1, 0};
 
 /** Tell the watchers of the inode `*ino` on one mount that it changed. */
 static void ino_changed(struct vfs_mount *mnt, void *ino)
@@ -675,6 +766,10 @@ void cgroup2_start(void)
     cg2_ops.path = cg2_path;
     cg2_ops.remount = cg2_remount;
     cg2_ops.map = cg2_map;
+    cg2_ops.lookup_rcu = cg2_lookup_rcu;
+    cg2_ops.hold_unless_gone = cg2_hold_unless_gone;
+    cg2_ops.put_unless_last = cg2_put_unless_last;
+    cg2_ops.walk_attrs = cg2_walk_attrs;
     if (vfs_register_type(&cg2_type)) {
         k_panic("cgroup2: cannot register file system");
     }
