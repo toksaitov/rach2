@@ -1442,6 +1442,20 @@ static void wide_volume(void)
     k_memset(disk[7], 0, sizeof(disk[7]));
 }
 
+/** Make a file's inode in the directory `file`, as `ext2_create` does before it
+ * names one, into `*n`, locked. 0 or -errno. */
+static int inode_made(struct ext2_node **n)
+{
+    struct ext2_new w;
+    int rc = new_begin(&volume, &file, S_IFREG_ | 0600, 1, CREATE_ROOM, &w);
+
+    *n = w.n;
+    if (rc == 0) {
+        ext2_tx_end(&w.tx);
+    }
+    return rc;
+}
+
 /**
  * A new inode whose parent's group is full looks in another group, whose
  * inode bitmap and descriptor block the cache lacks. Neither is read under
@@ -1457,7 +1471,7 @@ static void inode_rows(void)
     wide_volume();
     uncached[2] = 1;
     uncached[6] = 1;
-    check(inode_new(&volume, &file, S_IFREG_ | 0600, 1, &n) == 0 && n && n->ino == 128 * 32 + 1,
+    check(inode_made(&n) == 0 && n && n->ino == 128 * 32 + 1,
           "an inode comes from a group two cold blocks away");
     check(misses == 2, "whose bitmap and descriptor block a search meets and fetches");
     check((disk[6][0] & 1) && volume.free_inodes == 4 && ext2_le16(disk[2] + 14) == 4,
@@ -1469,7 +1483,7 @@ static void inode_rows(void)
     wide_volume();
     uncached[6] = 1;
     refetch[6] = 1000;
-    check(inode_new(&volume, &file, S_IFREG_ | 0600, 1, &n) == 0 && misses == PLAN_TRIES,
+    check(inode_made(&n) == 0 && misses == PLAN_TRIES,
           "a bitmap the cache keeps losing is met PLAN_TRIES times");
     check(disk[6][0] & 1, "and the last search reads it under the lock");
     ext2_node_unlock(n);
@@ -1477,7 +1491,7 @@ static void inode_rows(void)
 
     wide_volume();
     busy[6] = 1;
-    check(inode_new(&volume, &file, S_IFREG_ | 0600, 1, &n) == 0 && (disk[6][0] & 1),
+    check(inode_made(&n) == 0 && (disk[6][0] & 1),
           "an inode comes from a group whose bitmap a write-out holds");
     check(busy_waits == 1 && busy_gets == 0,
           "which the search waits for with no group's lock held");

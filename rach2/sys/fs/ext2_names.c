@@ -205,10 +205,6 @@ struct ext2_new {
     struct ext2_tx tx; /* the operation's handle, from `new_begin` to `new_end` */
 };
 
-#ifndef EXT2_MAP_ROOM
-#define EXT2_MAP_ROOM 24 /* the most blocks one `ext2_map` changes beside the inode's */
-#endif
-
 /*
  * The most blocks each operation changes, which its handle asks room for on a
  * volume with a journal; none releases a block of metadata. Each block counts
@@ -234,15 +230,21 @@ struct ext2_new {
 
 /**
  * End the handle `tx` of a change of names in directory `d`, whose lock the
- * caller holds, and on a strict mount wait until the change is on the medium,
- * which is safe under the nodes' locks, since a commit takes none. A commit
- * that fails stops the mount and is no answer of the call, whose change is made
- * by then, as Linux's `ext4_unlink` leaves the answer of `ext4_journal_stop`.
+ * caller holds, with `d` stored if it is not yet: one that grew for a name a
+ * later step then failed to give has new blocks, which the commit would mark as
+ * taken and leave to nobody. On a strict mount it waits until the change is on
+ * the medium, which is safe under the nodes' locks, since a commit takes none.
+ * A commit that fails stops the mount and is no answer of the call, whose
+ * change is made by then, as Linux's `ext4_unlink` leaves the answer of
+ * `ext4_journal_stop`.
  */
 static void names_tx_end(struct ext2_mount *em, struct ext2_tx *tx, struct ext2_node *d)
 {
     int waits = tx->em != 0 && ext2_em_strict(em);
 
+    if (tx->em && ext2_node_owes(d)) {
+        (void)ext2_inode_store(em, d);
+    }
     if (waits) {
         ext2_tx_note(em, d, 1);
     }
@@ -250,6 +252,20 @@ static void names_tx_end(struct ext2_mount *em, struct ext2_tx *tx, struct ext2_
     if (waits) {
         (void)ext2_tx_wait(em, d->datasync_tid);
     }
+}
+
+/** Read the table block of node `n`, on a volume with a journal and before the
+ * handle that will store `n`, so that a block the disk does not give stops the
+ * operation with nothing changed, as the reservation of an inode does in Linux
+ * (`ext4_reserve_inode_write`); a store that met it would leave the commit half
+ * of the change. 0, or -errno. */
+static int slot_ready(struct ext2_mount *em, const struct ext2_node *n)
+{
+    uint8_t mode[2];
+
+    return em->journal ? ext2_read_bytes(em, READ_SLOT, n->ino, ext2_inode_offset(em, n->ino), mode,
+                                         sizeof(mode))
+                       : 0;
 }
 
 /** Store node `n`, whose lock the caller holds, after a change of its names,
@@ -626,8 +642,10 @@ static int remove_logged(struct ext2_mount *em, struct ext2_node *d, struct ext2
                          uint32_t at, uint32_t prev, const struct ext2_scan *sc)
 {
     struct ext2_tx tx;
-    int rc = ext2_tx_begin(em, &tx, UNLINK_ROOM, 0);
+    int rc = slot_ready(em, d);
 
+    rc = rc == 0 ? slot_ready(em, n) : rc;
+    rc = rc == 0 ? ext2_tx_begin(em, &tx, UNLINK_ROOM, 0) : rc;
     if (rc != 0) {
         return rc;
     }
@@ -642,7 +660,8 @@ static int remove_logged(struct ext2_mount *em, struct ext2_node *d, struct ext2
 
 /**
  * Look in directory `d`, whose lock the caller holds, for a place for the new
- * name `name` into `*room` (`ext2_dir_find_room`). 0; -EROFS, -ENOENT for a
+ * name `name` into `*room` (`ext2_dir_find_room`), and get ready to store `d`
+ * (`slot_ready`). 0; -EROFS, -ENOENT for a
  * removed directory, -ENAMETOOLONG, -EEXIST, or -errno.
  */
 static int name_room(struct vfs_mount *mnt, struct ext2_node *d, const char *name,
@@ -662,7 +681,7 @@ static int name_room(struct vfs_mount *mnt, struct ext2_node *d, const char *nam
         return -ENAMETOOLONG;
     }
     rc = ext2_dir_find_room(em, d, name, (uint32_t)k_strlen(name), room);
-    return rc == 1 ? -EEXIST : rc;
+    return rc == 1 ? -EEXIST : rc == 0 ? slot_ready(em, d) : rc;
 }
 
 /** Store the times of directory `d` in the cache, after an entry of it has
@@ -911,7 +930,7 @@ int ext2_unlink(struct vfs_mount *mnt, void *dir, const char *name)
 /**
  * The `mkdir` of `vfs_ops`: a new directory `name` in `dir`, with the
  * permission bits of `mode` and the ACLs it takes from `dir`, stored first
- * (`inode_new_acl`). Its block is written with `.` and `..`, then the
+ * (`ext2_acl_init`). Its block is written with `.` and `..`, then the
  * parent's raised count, then its inode with a count of two, and the
  * parent's entry last; a stop before the inode leaves a set bit with nothing
  * behind it. On a mount that writes back the same order is kept in the
@@ -926,8 +945,8 @@ int ext2_unlink(struct vfs_mount *mnt, void *dir, const char *name)
  * than below them.
  * A failure frees the new inode (`new_end`), and lowers the parent's
  * count again in memory when the entry was not written, which the parent's
- * mark has its next store write, or with a journal a store in the same handle,
- * whose commit takes what the handle leaves. The batch is drained first. The
+ * mark has its next store write, with a journal at the end of the same handle
+ * (`names_tx_end`). The batch is drained first. The
  * caller holds the parent's lock, and the new directory's is held until it is
  * named. 0, -ENOENT for a removed parent, -EEXIST, -EMLINK for a parent with
  * 65000 links (`dir_full`), -ENAMETOOLONG, -EROFS, -ENOSPC, -ENOMEM, or -errno.
@@ -994,9 +1013,6 @@ int ext2_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
         }
         if (rc != 0) {
             ext2_node_nlink_set(d, links);
-            if (em->journal) {
-                name_store(em, d);
-            }
         }
     }
     bcache_order_end();
@@ -1139,11 +1155,13 @@ static int link_add(struct ext2_mount *em, struct ext2_node *d, const char *name
  * the name written, which on a mount that writes back waits in the cache for
  * the count (`ext2_inode_commit`), so that a stop between leaves a count one
  * too high, which is a count repair; then the directory's times (`link_add`),
- * with a journal in one handle. The batch is drained first. The caller holds
- * the directory's lock and the file's, which this takes again, before the
- * handle. 0, -EPERM for a directory, -ENOENT for a removed directory or a file
- * with no name left, -EMLINK at 65000 links, -ENAMETOOLONG, -EEXIST, -EROFS,
- * -ENOSPC, or -errno.
+ * with a journal in one handle. The batch is drained first. The first name of a
+ * file made without one takes the file's note as an orphan away, so whatever a
+ * failed truncation left past its end is cut before (`ext2_orphan_cut`). The
+ * caller holds the directory's lock and the file's, which this takes again,
+ * before the handle. 0, -EPERM for a directory, -ENOENT for a removed directory
+ * or a file with no name left, -EMLINK at 65000 links, -ENAMETOOLONG, -EEXIST,
+ * -EROFS, -ENOSPC, or -errno.
  */
 int ext2_link(struct vfs_mount *mnt, void *dir, const char *name, void *node)
 {
@@ -1176,6 +1194,10 @@ int ext2_link(struct vfs_mount *mnt, void *dir, const char *name, void *node)
     } else {
         rc = name_room(mnt, d, name, &room);
     }
+    if (rc == 0 && em->journal && n->nlink == 0) {
+        rc = ext2_orphan_cut(em, n);
+    }
+    rc = rc == 0 ? slot_ready(em, n) : rc;
     if (rc == 0) {
         rc = ext2_tx_begin(em, &tx, LINK_ROOM, 0);
     }
@@ -1598,6 +1620,16 @@ static void rename_inodes(const struct ext2_rename_names *r)
     }
 }
 
+/** `slot_ready` for the inodes of the rename or the exchange `r`. */
+static int rename_ready(const struct ext2_rename_names *r)
+{
+    int rc = slot_ready(r->em, r->od);
+
+    rc = rc == 0 && r->nd != r->od ? slot_ready(r->em, r->nd) : rc;
+    rc = rc == 0 ? slot_ready(r->em, r->n) : rc;
+    return rc == 0 && r->victim ? slot_ready(r->em, r->victim) : rc;
+}
+
 /**
  * The rename `r` on a volume with a journal, whose locks are all held, in one
  * handle, after Linux's `ext4_rename` (fs/ext4/namei.c:3768): the entries first
@@ -1618,6 +1650,10 @@ static int rename_logged(const struct ext2_rename_names *r, int whiteout)
 
     if (moves && !r->victim && dir_full(em, r->nd)) {
         return -EMLINK;
+    }
+    rc = rename_ready(r);
+    if (rc != 0) {
+        return rc;
     }
     if (!whiteout) {
         w.n = 0;
@@ -1707,7 +1743,8 @@ static int exchange_logged(const struct ext2_rename_names *r)
             return -EMLINK;
         }
     }
-    rc = ext2_tx_begin(em, &tx, EXCHANGE_ROOM, 0);
+    rc = rename_ready(r);
+    rc = rc == 0 ? ext2_tx_begin(em, &tx, EXCHANGE_ROOM, 0) : rc;
     if (rc != 0) {
         return rc;
     }
@@ -1895,6 +1932,34 @@ static int rename_by(struct vfs_mount *mnt, void *olddir, const char *oldname, v
 }
 
 /**
+ * Before a rename that is to replace a file with another, on a volume with a
+ * journal: give the pages of the file that comes their blocks, where stores
+ * through a mapping have none yet (`ext2_data_place`), so that no commit has
+ * the new name without them, as Linux's `ext4_rename` does. The caller holds
+ * the locks `ext2_rename` wants, under which neither name changes, and is not
+ * admitted yet. The rename goes on after any failure, as Linux's does: it looks
+ * the names up again itself, and a page that could not be written is reported
+ * by the file's next `fsync`.
+ */
+void ext2_rename_place(struct vfs_mount *mnt, void *olddir, const char *oldname, void *newdir,
+                       const char *newname)
+{
+    void *n, *victim;
+
+    if (!ext2_em_of(mnt)->journal || k_strlen(newname) > EXT2_NAME_MAX ||
+        ext2_lookup(mnt, newdir, newname, &victim) != 0) {
+        return;
+    }
+    if (ext2_lookup(mnt, olddir, oldname, &n) == 0) {
+        if (n != victim && (((struct ext2_node *)n)->mode & S_IFMT_) == S_IFREG_) {
+            (void)ext2_data_place(ext2_em_of(mnt), n);
+        }
+        ext2_put(mnt, n);
+    }
+    ext2_put(mnt, victim);
+}
+
+/**
  * The `rename` of `vfs_ops`: `oldname` in `olddir` to `newname` in `newdir`,
  * either directory NULL for the root (`rename_by`). The batch is drained first.
  * The caller holds both directories' locks, and for a move between two of them
@@ -1936,10 +2001,11 @@ int ext2_rename(struct vfs_mount *mnt, void *olddir, const char *oldname, void *
  * name (`exchange_logged`), and VFS_RENAME_WHITEOUT renames and leaves a
  * whiteout at the old name (`rename_logged`), each in one handle. Without a
  * journal a stop could leave half of either, so both are -EINVAL there, before
- * anything is read, as Linux's ext2 answers them, and an overlay takes its own
- * way (`move_upper`). The caller holds the locks `ext2_rename` wants. -EINVAL
- * for any other flag, or for a directory that an exchange would put below
- * itself; -ENOENT for an exchange with a missing name; or as `ext2_rename`.
+ * anything is read, as Linux's ext2 answers them, and the mount says so before
+ * it is asked (VFS_RENAMES_PLAIN). The caller holds the locks `ext2_rename`
+ * wants. -EINVAL for any other flag, or for a directory that an exchange would
+ * put below itself; -ENOENT for an exchange with a missing name; or as
+ * `ext2_rename`.
  */
 int ext2_rename_flags(struct vfs_mount *mnt, void *olddir, const char *oldname, void *newdir,
                       const char *newname, uint32_t flags)

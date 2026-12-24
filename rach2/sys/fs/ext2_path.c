@@ -1,6 +1,8 @@
 /*
  * ext2_path.c: the path of an ext2 node, by the `..` entries and the names its
- * parents give it.
+ * parents give it. A walk takes the lock of one directory at a time and lets it
+ * go before the next one's, and no handle of the journal is open here, since
+ * nothing on the volume changes.
  */
 
 #include "ext2_internal.h"

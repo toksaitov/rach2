@@ -1253,6 +1253,8 @@ int ext2_link(struct vfs_mount *mnt, void *dir, const char *name, void *node);
 int ext2_symlink(struct vfs_mount *mnt, void *dir, const char *name, const char *target);
 int ext2_rename(struct vfs_mount *mnt, void *olddir, const char *oldname, void *newdir,
                 const char *newname);
+void ext2_rename_place(struct vfs_mount *mnt, void *olddir, const char *oldname, void *newdir,
+                       const char *newname);
 int ext2_rename_flags(struct vfs_mount *mnt, void *olddir, const char *oldname, void *newdir,
                       const char *newname, uint32_t flags);
 
