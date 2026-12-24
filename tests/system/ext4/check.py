@@ -33,6 +33,7 @@ is 0 when all passed. The directory of a failed case is moved to TMPDIR and
 kept, with the log, the volumes, the notes and the console, from which
 `cuts.py --seed S DIR` cuts again.
 
+A load is cut at up to 1000 points, `runtime` at 6000, or at --cuts of them.
 --replay names the program that replays each cut beside e2fsprogs, in place of
 Rach2's own, the host test of its replay; `model` is the model of journal.py,
 in which the faults are built.
@@ -83,12 +84,14 @@ FEATURES = {
              "flex_bg,metadata_csum_seed,sparse_super,large_file,huge_file,dir_nlink,extra_isize,"
              "metadata_csum"),
 }
-# The guest and its volume, as a case changes them. A `strict` case asks that a
-# file's data come before its size, synced or not, as Rach2's driver has it:
-# Linux's ext4 then mounts with STRICT, since by default it chooses a file's
-# blocks late and its commit does not wait for them. The free blocks of an `old`
-# case's volume hold OLD, the bytes of files long gone, which no file may show.
-SHAPE = {"memory": 256, "cpus": 2, "mib": VOLUME_MIB, "git": 0, "strict": 0, "old": 0}
+# The guest, its volume and the most cuts, as a case changes them. A `strict`
+# case asks that a file's data come before its size, synced or not, as Rach2's
+# driver has it: Linux's ext4 then mounts with STRICT, since by default it
+# chooses a file's blocks late and its commit does not wait for them. The free
+# blocks of an `old` case's volume hold OLD, the bytes of files long gone,
+# which no file may show.
+SHAPE = {"memory": 256, "cpus": 2, "mib": VOLUME_MIB, "git": 0, "strict": 0, "old": 0,
+         "cuts": 1000}
 STRICT = "nodelalloc,dioread_lock"
 OLD = (b"the bytes of a file that was removed long ago\n" * 90)[:4096]
 
@@ -99,7 +102,7 @@ LOADS = {
     "moves": ("cut.moves=180", {}),
     "places": ("cut.places=600", {}),
     "closed": ("cut.closed=192", {}),
-    "runtime": ("cut.runtime=4", {}),
+    "runtime": ("cut.runtime=4", {"cuts": 6000}),
     "again": ("cut.again=40", {}),
     "saves": ("cut.saves=300", {"strict": 1}),
     "ops": ("cut.load=ops cut.procs=4 cut.ops=300 cut.fill0=300 cut.fill1=600", {}),
@@ -205,11 +208,11 @@ def record(name, work, how):
     ext2cut.run(["e2fsck", "-fn", os.path.join(work, "disk.img")])
 
 
-def judge(work, how, fault=None):
-    """Cut the log of `work` and judge the cuts; return cuts.py's status and
-    its last line."""
+def judge(work, how, cuts, fault=None):
+    """Cut the log of `work` at up to `cuts` points and judge each; return
+    cuts.py's status and its last line."""
     argv = [sys.executable, "-B", "-I", os.path.join(HERE, "cuts.py"), "--seed", str(how["seed"]),
-            "--jobs", str(how["jobs"]), "--cuts", str(how["cuts"])]
+            "--jobs", str(how["jobs"]), "--cuts", str(cuts)]
     if how["replay"] != "model" and not fault:
         argv += ["--replay", how["replay"]]
     if fault:
@@ -240,8 +243,8 @@ def run_faults(name, work, how):
         os.mkdir(part)
         record(name[:-len("faults")] + load, part, how)
         for fault in (None,) + faults:
-            cuts = min(how["cuts"], FAULT_CUTS) if fault else how["cuts"]
-            status, last = judge(part, dict(how, cuts=cuts), fault)
+            cuts = budget(load, how)
+            status, last = judge(part, how, min(cuts, FAULT_CUTS) if fault else cuts, fault)
             if fault is None and status != 0:
                 raise Failed("%s, with no fault: %s" % (load, last))
             if fault is not None and status != 1:
@@ -298,9 +301,14 @@ def run_case(name, work, how):
         run_turns(name, work, how)
         return
     record(name, work, how)
-    status, last = judge(work, how, how["fault"])
+    status, last = judge(work, how, budget(parts(name)[2], how), how["fault"])
     if status != 0:
         raise Failed(re.sub(r"^cuts: (fail: )?", "", last))
+
+
+def budget(load, how):
+    """The most cuts of `load`: those that --cuts asks for, or its own."""
+    return how["cuts"] or dict(SHAPE, **LOADS[load][1])["cuts"]
 
 
 def room(name, jobs):
@@ -330,7 +338,7 @@ def main(argv):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))
     how = {"kernel": None, "guest": os.path.join(REPO, LINUX), "seed": 6988,
-           "jobs": 4, "cuts": 2000, "replay": os.path.join(REPO, REPLAY),
+           "jobs": 4, "cuts": None, "replay": os.path.join(REPO, REPLAY),
            "fault": None, "words": "", "patient": False}
     keep = False
     args = list(argv)

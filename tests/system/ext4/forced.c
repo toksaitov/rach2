@@ -447,7 +447,9 @@ static void beside_load(void)
 /**
  * On a disk whose free blocks hold a pattern, cut a file inside a block that
  * a commit may be writing out, and make it longer again: from the cut on it
- * reads as zeros, and never as what the blocks held before.
+ * reads as zeros, and never as what the blocks held before. A commit falls
+ * between the two lengths of each fourth file for certain, and of the others
+ * as the process beside it has it.
  */
 static void tail_load(void)
 {
@@ -462,6 +464,8 @@ static void tail_load(void)
         if (chance(2))
             start(fd);
         require(ftruncate(fd, RECORD * (1 + chance(256))) == 0, path(next));
+        if (i % 4 == 0)
+            sync_names();
         require(ftruncate(fd, CHUNK * 8 + RECORD * chance(256)) == 0, path(next));
         if (chance(3) == 0)
             keep(next, fd);
