@@ -21,6 +21,10 @@ Usage: python3 -I tests/system/ext4/check.py --list
 A case is FS-LOAD, as ext4-runtime; or FS-faults, which shows that the judge
 finds each of the faults that journal.py and cuts.py can build in: the log of
 the load that forces a fault must pass without it and fail with it; or
+rach2-FS-fails-KIND, in which the disk fails one request of that kind of disk.py's
+under a writer, who must be told, must write nothing in place from then on and
+must keep each file it had synced; or rach2-FS-mounts, in which it fails one request
+after the other of the mounts of a volume that was cut, and of their ends; or
 FS-turns, FS being ext2 too, in which Linux and Rach2 write one volume TURNS
 times each, one after the other: each checks what is there before it changes
 it, and after each the host reads every file and e2fsck -fn is clean. A name
@@ -56,6 +60,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 sys.path.insert(0, HERE)
 sys.path.insert(1, os.path.join(os.path.dirname(HERE), "ext2cut"))
+import cuts  # noqa: E402  pylint: disable=wrong-import-position
+import disk as failing  # noqa: E402  pylint: disable=wrong-import-position
 import replay  # noqa: E402  pylint: disable=wrong-import-position
 import volume  # noqa: E402  pylint: disable=wrong-import-position
 
@@ -120,9 +126,16 @@ LOADS = {
     "marks": ("cut.load=marks", {}),
     "calls": ("cut.load=calls", {}),
     "locks": ("cut.load=locks", {}),
+    # That of broken.c.
+    "first": ("cut.load=first", {}),
 }
 # The loads that force the faults of `faults`, each with those it forces.
 FAULTY = {"revoke": ("revoke",), "full": ("commit", "flush1", "flush2")}
+# The kinds of a request that FS-fails-KIND fails, each with the number of
+# requests of its kind that pass before it; and the files that the cut volume
+# of FS-mounts has.
+FAILS = {"log": 7, "head": 0, "data": 9, "place": 3, "flush": 5, "gone": 40}
+HAVE = 12
 # How often each system writes in FS-turns, and the files a turn of forced.c
 # makes.
 TURNS, EACH = 5, 240
@@ -154,23 +167,29 @@ def make_volume(path, fs, shape):
                 f.write(OLD * (int(last or first) - int(first) + 1))
 
 
-def boot(work, how, writer, words, shape):
+def boot(work, how, writer, words, shape, disk=None):
     """Boot the load on the system `writer` with the volume of `work` behind
-    its log; return what it said."""
-    disk, log = os.path.join(work, "disk.img"), os.path.join(work, "log")
+    its log, or on `disk`, one that fails, with no log; return what it
+    said."""
+    image, log = os.path.join(work, "disk.img"), os.path.join(work, "log")
     open(log, "wb").close()
     argv = ["qemu-system-x86_64", "-accel", ext2cut.accel(), "-cpu", "max", "-m",
             str(shape["memory"]), "-smp", str(shape["cpus"]), "-nodefaults", "-display", "none",
             "-no-reboot", "-serial", "stdio", "-monitor", "none", "-kernel", how[writer][0],
-            "-initrd", how[writer][1], "-append", "console=ttyS0 panic=-1 " + words,
-            "-blockdev", "driver=file,filename=%s,node-name=disk" % disk,
-            "-blockdev", "driver=file,filename=%s,node-name=log" % log,
-            "-blockdev", "driver=blklogwrites,file=disk,log=log,log-sector-size=512,node-name=cut",
-            "-device", "virtio-blk-pci,drive=cut"]
+            "-initrd", how[writer][1], "-append", "console=ttyS0 panic=-1 " + words]
+    if disk:
+        argv += ["-blockdev", "driver=nbd,server.type=unix,server.path=%s,node-name=cut"
+                 % disk.socket]
+    else:
+        argv += ["-blockdev", "driver=file,filename=%s,node-name=disk" % image,
+                 "-blockdev", "driver=file,filename=%s,node-name=log" % log, "-blockdev",
+                 "driver=blklogwrites,file=disk,log=log,log-sector-size=512,node-name=cut"]
+    argv += ["-device", "virtio-blk-pci,drive=cut,werror=report,rerror=report"]
     if shape["git"]:
         argv += ["-drive", "file=%s,format=raw,if=none,id=git,readonly=on"
                  % os.path.join(work, "git.img"), "-device", "virtio-blk-pci,drive=git"]
-    return ext2cut.talk(work, argv, how["patient"])
+    return ext2cut.talk(work, argv, how["patient"],
+                        disk and (lambda w: "y" if disk.arm(w[0], int(w[1])) else "n"))
 
 
 def parts(name):
@@ -255,6 +274,98 @@ def run_faults(name, work, how):
         shutil.rmtree(part)
 
 
+def told(said):
+    """The files that the lines `said` name as synced, by path, each (size,
+    digest)."""
+    return {ext2cut.inside(w[3]): (int(w[4]), int(w[5], 16))
+            for w in (line.split() for line in said) if w[1] == "synced"}
+
+
+def lost(path, files):
+    """What is wrong with the volume at `path`, which e2fsck must find clean
+    and which must have `files`, or None."""
+    ext2cut.run(["e2fsck", "-fn", path])
+    with open(path, "rb") as f:
+        img = f.read()
+    reader = volume.Reader(img, volume.Volume(img), zeroed=True)
+    found = reader.walk()
+    faults = ["%s is %s and not %s" % (p, found.get(p), want) for p, want in sorted(files.items())
+              if p not in found or found[p][1:3] != want]
+    return "%d faults, the first: %s" % (len(faults), faults[0]) if faults else None
+
+
+def run_fails(name, work, how):
+    """Run the case `name`, whose disk fails one request, in the directory
+    `work`; raise Failed on a fault."""
+    writer, fs, load = parts(name)
+    kind = load[len("fails-"):]
+    path = os.path.join(work, "disk.img")
+    make_volume(path, fs, dict(SHAPE, old=1))
+    with open(path, "rb") as f:
+        disk = failing.Disk(path, volume.Volume(f.read()))
+    words = "cut.load=broken cut.fail=%s cut.after=%d cut.fs=%s cut.seed=%d%s%s" \
+        % (kind, FAILS[kind], fs, how["seed"], " quiet cut.linux" if writer == "linux" else "",
+           how["words"])
+    try:
+        files = told(boot(work, how, writer, words, SHAPE, disk))
+    finally:
+        disk.close()
+    fell = [w for w in disk.writes if w[3]]
+    if not fell or len(disk.arms) < 3:
+        raise Failed("void: the disk failed %d requests" % len(fell))
+    print("  ext4: %d requests, %d failed, the first %s; %d files synced"
+          % (len(disk.writes), len(fell), fell[0][:3] if fell else None, len(files)), flush=True)
+    # Between the call that told and the end of the mount.
+    late = [w for w in disk.between(1, 2) if w[0] in ("log", "data", "place")]
+    if late:
+        raise Failed("%d writes after the failure was told, the first %s" % (len(late), late[0]))
+    # A disk that works again gets the journal's note of the error, flushed.
+    behind = [w[0] for w in disk.writes[disk.writes.index(fell[0]) + 1:disk.arms[2]]]
+    if kind not in ("head", "gone") and \
+            "flush" not in behind[behind.index("head") if "head" in behind else len(behind):]:
+        raise Failed("the error was not noted in the journal and flushed")
+    if kind == "gone":
+        ext2cut.run(["e2fsck", "-y", "-E", "journal_only", path])
+    why = lost(path, files)
+    if why:
+        raise Failed(why)
+
+
+def run_mounts(name, work, how):
+    """Run the case `name` of the mounts of a cut volume in the directory
+    `work`; raise Failed on a fault."""
+    writer, fs, _ = parts(name)
+    first = os.path.join(work, "first")
+    os.mkdir(first)
+    record(name[:-len("mounts")] + "first", first, dict(how, words=" cut.first=%d" % HAVE))
+    run = cuts.Run(first, how["seed"])
+    image = replay.Image(run, os.path.join(work, "cut.img"))
+    image.advance(max(run.entry_at(note) for note in run.notes))
+    path = os.path.join(work, "disk.img")
+    shutil.copyfile(image.path, path)
+    vol = volume.Volume(image.map)
+    image.close()
+    if not vol.recover:
+        raise Failed("void: the cut volume has no journal to replay")
+    disk = failing.Disk(path, vol)
+    with open(os.path.join(first, "notes")) as f:
+        files = {w[2]: (int(w[3]), int(w[4], 16)) for w in map(str.split, f) if w[0] == "synced"}
+    words = "cut.load=mounts cut.have=%d cut.fs=%s cut.seed=%d%s%s" \
+        % (HAVE, fs, how["seed"], " quiet cut.linux" if writer == "linux" else "", how["words"])
+    try:
+        said = boot(work, how, writer, words, SHAPE, disk)
+    finally:
+        disk.close()
+    files.update(told(said))
+    print("  ext4: %d requests, %d failed; %d files; %s"
+          % (len(disk.writes), sum(1 for w in disk.writes if w[3]), len(files),
+             ", ".join(line[len("ext2cut: did "):] for line in said if " did " in line)),
+          flush=True)
+    why = lost(path, files)
+    if why:
+        raise Failed(why)
+
+
 def run_turns(name, work, how):
     """Run the case `name` of the turns in the directory `work`; raise Failed
     on a fault."""
@@ -301,6 +412,12 @@ def run_case(name, work, how):
     if name.endswith("-turns"):
         run_turns(name, work, how)
         return
+    if "-fails-" in name:
+        run_fails(name, work, how)
+        return
+    if name.endswith("-mounts"):
+        run_mounts(name, work, how)
+        return
     record(name, work, how)
     status, last = judge(work, how, budget(parts(name)[2], how), how["fault"])
     if status != 0:
@@ -324,7 +441,9 @@ def room(name, jobs):
 def names():
     """Every case, in order."""
     own = ["%s-%s" % (fs, load) for load in list(LOADS) + ["faults"] for fs in ("ext3", "ext4")]
-    return own + ["%s-turns" % fs for fs in FEATURES] + ["rach2-" + name for name in own]
+    broken = ["mounts"] + ["fails-" + kind for kind in FAILS]
+    ours = ["rach2-%s-%s" % (fs, load) for load in broken for fs in ("ext3", "ext4")]
+    return own + ["%s-turns" % fs for fs in FEATURES] + ["rach2-" + name for name in own] + ours
 
 
 def members(name):

@@ -510,10 +510,11 @@ def boot(work, kernel, words, shape, patient, logged=True, arch="x86_64", trap=N
                        "-append", "console=ttyS0 panic=-1 " + words] + drive + device, patient)
 
 
-def talk(work, argv, patient):
+def talk(work, argv, patient, answers=None):
     """Run the guest `argv` to its end, answer the lines of its load that wait
     for the host, and keep its console and its notes in `work`, each note with
-    the size the log had when it was read. Return the guest's lines. Raise
+    the size the log had when it was read. A line `arm ...` is for `answers`,
+    which returns what the guest is told. Return the guest's lines. Raise
     Failed when the load does not end with the volume unmounted."""
     log = os.path.join(work, "log")
     console = open(os.path.join(work, "console"), "ab")
@@ -560,6 +561,9 @@ def talk(work, argv, patient):
                                 % (word[1], " ".join(inside(w) for w in word[2:]), size))
                     notes.flush()
                     qemu.stdin.write(b"g\n")
+                    qemu.stdin.flush()
+                elif word[1] == "arm" and answers:
+                    qemu.stdin.write(answers(word[2:]).encode() + b"\n")
                     qemu.stdin.flush()
     finally:
         if qemu.poll() is None:

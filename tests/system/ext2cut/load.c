@@ -296,6 +296,32 @@ void say(const char *fmt, ...)
     give();
 }
 
+/** Write a line of the console, as `say` does, and return the first character
+ * of the host's answer to it. The line goes in one piece and begins a new one,
+ * since the kernel may have a word on a failed disk at any time. */
+int question(const char *fmt, ...)
+{
+    va_list ap;
+    char line[128], c, first = '\0';
+    int n;
+
+    take();
+    va_start(ap, fmt);
+    n = snprintf(line, sizeof(line), "\next2cut: ");
+    n += vsnprintf(line + n, sizeof(line) - (size_t)n - 1, fmt, ap);
+    va_end(ap);
+    require(n < (int)sizeof(line) - 1, "a question of one line");
+    line[n++] = '\n';
+    require(write(1, line, (size_t)n) == n, "write a line of the console");
+    do {
+        require(read(0, &c, 1) == 1, "the host's answer");
+        if (first == '\0')
+            first = c;
+    } while (c != '\n');
+    give();
+    return first;
+}
+
 /**
  * Tell the host that the file at `path`, synced and named before, is about to
  * change or go, and wait for its answer: a cut from then on need not find it
@@ -1792,10 +1818,9 @@ static int named_load(void)
     static const struct {
         const char *name;
         void (*run)(void);
-    } loads[] = {{"ops", ops_load},
-                 {"truncs", truncs_load},
-                 {"renames", renames_load},
-                 {"mapped", mapped_load}};
+    } loads[] = {{"ops", ops_load},       {"truncs", truncs_load}, {"renames", renames_load},
+                 {"mapped", mapped_load}, {"first", first_load},   {"broken", broken_load},
+                 {"mounts", mounts_load}};
     char name[32];
     size_t i;
 
@@ -1852,7 +1877,10 @@ int main(void)
         tty.c_lflag &= ~(tcflag_t)ECHO;
         tcsetattr(0, TCSANOW, &tty);
     }
-    require(mkdir(VOLUME, 0755) == 0 && mount_volume("/dev/disk0", 0) == 0, "mount the volume");
+    require(mkdir(VOLUME, 0755) == 0, "mkdir the mount point");
+    /* One load mounts the volume itself. */
+    require(strstr(cmdline, "cut.load=mounts") != NULL || mount_volume("/dev/disk0", 0) == 0,
+            "mount the volume");
     if (!named_load())
         file_load(n, rounds, every, per);
     sync();
