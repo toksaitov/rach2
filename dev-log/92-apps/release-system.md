@@ -483,12 +483,12 @@ The build was checked against the twelfth's: the tree of 98295ec1a with the four
 
 ## The fourteenth install
 
-Task 6899 built the system of 6f41557f5, the closed head of `later/fourteenth`, with the twelfth install as what it replaces, since the thirteenth's was taken back. The LENOVO does not have it yet. Its changes are the kernel's and one manual page of a system call, which is not among the system's sources, so one sentence of `nix/Readme.md` gives it a path of its own: 334e56790, the head below it, gives the thirteenth's.
+Task 6899 built the system of 9de589278, the closed head of `later/fourteenth`, with the twelfth install as what it replaces, since the thirteenth's was taken back. The LENOVO does not have it yet. Its changes are the kernel's and one manual page of a system call, which is not among the system's sources, so one sentence of `nix/Readme.md` gives it a path of its own: 334e56790, the head below it, gives the thirteenth's.
 
 | | |
 |---|---|
 | System | `/nix/store/khchrdbbbp4b25h8gw9kamg1bg337y9k-nixos-system-rach2-27.05pre-git` |
-| Kernel, x86-64 | `4df55670bc51edf3b121fdc12168a21172469610eacf63800b94fe52e80761d0` |
+| Kernel, x86-64 | `b198c44c16b8bf4f3b605acbb9101fd7ff77db41538d3205912e795d74f97c9f` |
 | Store paths that `8hd7jxv2` lacks | 5: an export of 10,941,152 bytes, 13,484 KiB and 1,084 inodes on the data partition |
 
 No program changes. The verbs of run.sh are the seventh install's. The way back is `8hd7jxv2` with `728ef883d329`, and what `undo` needs goes to `/data/nixos/fixup-5abdd7f231-14/`.
@@ -497,9 +497,9 @@ No program changes. The verbs of run.sh are the seventh install's. The way back 
 
 The build was checked against the thirteenth's: the tree of 596069cf3 with the four files of `krffs/` from the twelfth's own sources gives `x2hpp7m5` again. In both exports each path comes after those it names.
 
-On 2026-12-24 `run.sh` ran in the UEFI guest, all in memory, and passed, with the twelfth's system running and the thirteenth's, `x2hpp7m5`, as the fallback of the record, as the way back from the thirteenth leaves the LENOVO: `load` in 2 s, `trial` in 31 s, `commit` in 107 s and `back` in 24 s. A first walk, with the eleventh's system as the fallback, passed too, in 2, 24, 116 and 28 s, but the first check of `trial` takes no other fallback than `PREVIOUS`, and would have refused on the LENOVO. In both, `commit` ended with `volumes`, `e2fsck` found nothing on either volume, and after `back` the slots, the menu, the profile and the record were as before.
+On 2026-12-24 `run.sh` ran in the UEFI guest, all in memory, and passed, with the twelfth's system running and the thirteenth's, `x2hpp7m5`, as the fallback of the record, as the way back from the thirteenth leaves the LENOVO: `load` in 2 s, `trial` in 26 s, `commit` in 108 s and `back` in 24 s. Two walks before it passed too, with `4df55670bc51`, the kernel of 6f41557f5, which lost 512 bytes of its heap at each open of a device or of a file of `/sys`. The first of them had the eleventh's system as the fallback, and its values would have been refused on the LENOVO, since the first check of `trial` takes no other fallback than `PREVIOUS`. In all three, `commit` ended with `volumes`, `e2fsck` found nothing on either volume, and after `back` the slots, the menu, the profile and the record were as before.
 
-Four of a walk's five restarts stop a whole system. From the first unit stopped to the end these took 0.8 to 1.0 s in both walks, and none waited for a unit. The fifth, out of recovery, was not timed alone. What passes between the command and the first unit is not in these figures, but the steps as wholes took about what they took in the twelfth's walk: 27, 128 and 29 s for `trial`, `commit` and `back`. The 19 power cuts and `try` and `untry` with these values did not run, and `run.sh` has not run with them on the LENOVO.
+Four of a walk's five restarts stop a whole system. From the first unit stopped to the end these took 0.8 to 1.0 s in all three walks, and none waited for a unit. The fifth, out of recovery, was not timed alone. What passes between the command and the first unit is not in these figures, but the steps as wholes took about what they took in the twelfth's walk: 27, 128 and 29 s for `trial`, `commit` and `back`. The 19 power cuts and `try` and `untry` with these values did not run, and `run.sh` has not run with them on the LENOVO.
 
 ## The lock's trial
 
