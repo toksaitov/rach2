@@ -826,9 +826,14 @@ struct vfs_mount {
      * cleared in one hold of the tree lock, so that nobody who has the lock
      * finds it set (`vfs_copies_shut`). */
     unsigned int shut;
-    /* A lazy unmount has waited its second for the operations on this
-     * mount to end (`reap_waiting`). Under the tree lock. */
+    /* An unmount that took this mount from view has waited its second for the
+     * operations on it to end and waits no more: the one that ends last has it
+     * unmounted (`outwaited_left` in vfs.c). Set under the tree lock. */
     int outwaited;
+    /* On the base of a file system that a program serves, how many of the
+     * visits are syncs that wait for that server (`mount_write` in vfs.c).
+     * Under the tree lock. */
+    uint32_t asking;
     /* On the base of a file system on a device, the number of the last
      * umount2(2) that took a mount of it from view, which waits for its end
      * when that was the last one (`volume_settle` in vfs.c). Under the tree

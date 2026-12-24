@@ -1,6 +1,6 @@
 /**
  * vfs_unmount: the unmount functions of rach2/sys/fs/vfs.c, compiled whole
- * with substitutes for the calls they make, and checked in 34 checks, for
+ * with substitutes for the calls they make, and checked in 47 checks, for
  * the vfs-unmount case of tests/run usbdisk.
  *
  * Preparation copies the functions into unmount.inc. The substitutes for the
@@ -21,7 +21,10 @@
  * it, and the device's buffers dropped. The cases of a volume that copies in
  * another namespace kept check that the unmount ends it itself, once the
  * flusher has left it, and waits for another thread that is ending it or its
- * last copy. The USB disk rows test the same path with a real device.
+ * last copy. Those of a sync that waits for a server check that an unmount
+ * that would end the file system gives up on it, and that one that a bind
+ * outlives passes it by. The USB disk rows test the same path with a real
+ * device.
  */
 #include <errno.h>
 #include <stddef.h>
@@ -96,10 +99,12 @@ struct vfs_mount {
     struct vfs_mount *children, *sibling; /* those on it, for the cases of loose ones */
     struct vfs_mount *off_next, *off_from;
     void *off_node;
-    int locked;    /* the caller may not take it off */
-    int outwaited; /* a lazy unmount waits for its operations no more */
-    int hidden;    /* 1 out of the caller's view, 2 out of every view */
-    int goes;      /* a copy in another namespace that an unmount takes along */
+    int locked;      /* the caller may not take it off */
+    int outwaited;   /* an unmount waits for its operations no more */
+    uint32_t asking; /* of `inprogress`, the syncs that wait for a server */
+    unsigned int shut;
+    int hidden; /* 1 out of the caller's view, 2 out of every view */
+    int goes;   /* a copy in another namespace that an unmount takes along */
     uint32_t seq, taken_by;
     struct vfs_mount *bind_of;
     void *bind_pin;
@@ -479,6 +484,11 @@ static struct vfs_mount *mount_base(struct vfs_mount *m)
 {
     return m->bind_of ? m->bind_of : m;
 }
+/** The same for a reader. */
+static const struct vfs_mount *vfs_mount_base(const struct vfs_mount *m)
+{
+    return m->bind_of ? m->bind_of : m;
+}
 /** The record in the slot `i`, or NULL. */
 static struct vfs_mount *mount_slot(int i)
 {
@@ -672,15 +682,16 @@ static void wq_wake_all(int *q)
     (void)q;
 }
 
-/* The number of the last unmount. */
+/* The number of the last unmount, and the mounts with `outwaited` set. */
 static uint32_t unmount_number;
+static uint32_t mounts_outwaited;
 
 static int unmount_mount(struct vfs_mount *m, uint32_t nr);
 static int reap_pass(void);
 
 /** The lazy unmounts' last step: one pass, which waits for nobody. The other
- * thread of a case has begun by then to end `ended`, and before a volume it has
- * ended the copy of it. */
+ * thread of a case has begun by the first to end `ended`, and before a volume
+ * it has ended the copy of it. */
 static void reap_after_walks(void)
 {
     if (ended == &records[4]) {
@@ -689,6 +700,7 @@ static void reap_after_walks(void)
     }
     if (ended)
         ended->state = VFS_UNMOUNTING;
+    ended = NULL;
     (void)reap_pass();
 }
 
@@ -751,6 +763,7 @@ static void setup(void)
     begins = 0;
     flusher_comes = 0;
     op_stays = 0;
+    mounts_outwaited = 0;
     kernel_ticks = 1; /* an unmount's drain begins there */
     ended = NULL;
 }
@@ -849,6 +862,22 @@ static void setup_copy(void)
     records[4].refs = 1;
 }
 
+/** The cases of a volume that a program's operation outlasts the unmount of,
+ * and whose end is that of the operation. */
+static void outlast_cases(void)
+{
+    setup_copy();
+    flusher_comes = op_stays = 1;
+    check(vfs_do_umount("/mnt/a/b", 0) == 0 && records[4].state == VFS_ACTIVE && !syncs &&
+              waits == 1 && records[4].inprogress == 1 && records[4].outwaited &&
+              mounts_outwaited == 1,
+          "an unmount leaves after a second a volume that a program's operation is still on");
+    records[4].inprogress = 0;
+    reap_after_walks();
+    check(!records[4].state && syncs == 1 && !mounts_outwaited,
+          "and the volume is written and ended once that operation has left it");
+}
+
 /** The cases of a volume that a copy kept, whose unmount returns once it is
  * written and ended, whoever is on it by then. */
 static void volume_cases(void)
@@ -863,11 +892,6 @@ static void volume_cases(void)
               !records[4].inprogress,
           "an unmount waits for the flusher that came since, and ends the volume itself");
     setup_copy();
-    flusher_comes = op_stays = 1;
-    check(vfs_do_umount("/mnt/a/b", 0) == 0 && records[4].state == VFS_ACTIVE && !syncs &&
-              waits == 1 && records[4].inprogress == 1,
-          "an unmount leaves after a second a volume that a program's operation is still on");
-    setup_copy();
     ended = &records[4];
     check(vfs_do_umount("/mnt/a/b", 0) == 0 && !records[4].state && !syncs && waits == 1,
           "an unmount waits for another thread that ends the volume, and writes nothing itself");
@@ -880,6 +904,43 @@ static void volume_cases(void)
     records[4].refs = 2;
     check(vfs_do_umount("/mnt/a/b", 0) == -EBUSY && records[4].state == VFS_ACTIVE && !waits,
           "a volume that a file keeps refuses the unmount");
+}
+
+/** The live child is the file system of a server, and a sync on it waits for an
+ * answer; with `bind` the last record shows it too, in view. */
+static void setup_asking(int bind)
+{
+    setup();
+    records[4].inprogress = 1;
+    records[4].own_visits = records[4].asking = 1;
+    if (bind) {
+        records[5].bind_of = &records[4];
+        records[5].covered_path = "/mnt/bind";
+        records[4].refs = 1;
+    }
+}
+
+/** The cases of an unmount beside a sync that waits for a server. */
+static void asking_cases(void)
+{
+    setup_asking(0);
+    op_stays = 1;
+    check(vfs_do_umount("/mnt/a/b", 0) == -EBUSY && records[4].state == VFS_ACTIVE &&
+              !records[4].hidden && !syncs && waits == 1,
+          "a sync that waits for a server keeps after two seconds the only mount");
+    setup_asking(1);
+    check(vfs_do_umount("/mnt/a/b", 0) == 0 && records[4].state == VFS_ACTIVE &&
+              records[4].hidden == 2 && !syncs && !waits,
+          "an unmount passes by such a sync when a bind keeps the file system");
+    op_stays = 1;
+    check(unmount_one(&records[5]) == -EBUSY && records[5].state == VFS_ACTIVE &&
+              !records[5].hidden && waits == 1,
+          "the last bind's unmount waits for it, and gives up after two seconds");
+    setup_asking(1);
+    records[4].inprogress = 2;
+    op_stays = 1;
+    check(vfs_do_umount("/mnt/a/b", 0) == -EBUSY && !records[4].hidden && waits == 1,
+          "a program's operation beside such a sync keeps the mount");
 }
 
 /** Make the last record a mount that has left the view on the live child, in
@@ -1033,10 +1094,12 @@ int main(void)
     check(vfs_do_umount("/mnt/a/b", 1) == 0 && !records[4].state && !getattrs,
           "a target named as a directory below a removed device unmounts by its recorded name");
     bind_cases();
+    outlast_cases();
     volume_cases();
+    asking_cases();
     loose_cases();
     if (failures)
         return 1;
-    puts("vfs-unmount: result: 42 checks passed");
+    puts("vfs-unmount: result: 47 checks passed");
     return 0;
 }

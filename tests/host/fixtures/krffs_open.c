@@ -912,6 +912,13 @@ static uint32_t drain_waiters[64];
 static wait_queue_t drain_wq;
 unsigned int host_cpu;           /* the processor the rows run on, for `arch_cpu_id` */
 static unsigned int drain_wakes; /* the wakes of `drain_wq` */
+/* No unmount here has given up its wait for an operation. */
+static uint32_t mounts_outwaited;
+/** Nor is one to be carried on when such an operation ends. */
+static void outwaited_left(const struct vfs_mount *mnt)
+{
+    (void)mnt;
+}
 
 /** Count a wake of the queue the extracted `vfs_leave` wakes. */
 static void drain_wake(wait_queue_t *wq)

@@ -19,7 +19,9 @@
 #include "../proc/process.h"
 #include "../proc/ns.h"
 #include "permission.h"
+#include "../proc/sched.h"
 #include "../proc/smp.h"
+#include "../proc/work.h"
 #include "../syscall.h"
 #include "../lib/spinlock.h"
 #include "../tty/pty.h"
@@ -1101,10 +1103,51 @@ static uint32_t drain_slot(const struct vfs_mount *mnt)
     return 1 + mnt->id % (DRAIN_SLOTS - 1);
 }
 
+/* The mounts with `outwaited` set, so that a leave looks at its mount's mark
+ * only while there is one. */
+static uint32_t mounts_outwaited;
+
+static int detached_free(const struct vfs_mount *m);
+static void reap_work_run(struct work *work);
+static struct work reap_work = WORK_INIT(reap_work_run);
+
+/** Wait no more for the operations on `m`, which has left the view and which
+ * nothing else keeps. The mark is counted with a full barrier before the caller
+ * reads the visits once more, and an operation counts its end with one before
+ * it looks for a mark, so either the operation finds the mark
+ * (`outwaited_left`) or the caller finds it ended. Under the tree lock. */
+static void mount_outwait(struct vfs_mount *m)
+{
+    if (!m->outwaited) {
+        m->outwaited = 1;
+        mount_count_add(&mounts_outwaited, 1);
+    }
+}
+
+/** Have `mnt` unmounted when the operation that has just left it was the last,
+ * its unmount waits for none any more and nothing else keeps it, as Linux ends
+ * a mount in the call that lets go of it last: at the end of the caller's
+ * system call, since a leave does not sleep, or by a work for a thread that has
+ * no such end. In the read section of RCU in which the caller counted its end,
+ * which keeps the record. */
+static void outwaited_left(const struct vfs_mount *mnt)
+{
+    if (!*(const volatile int *)&mnt->outwaited || vfs_mount_visits(mnt) != 0 ||
+        !detached_free(mnt)) {
+        return;
+    }
+    if (current_proc && current_proc->in_syscall && !proc_is_kthread(current_proc)) {
+        current_proc->mounts_due = 1;
+    } else {
+        (void)work_queue(work_shared, &reap_work);
+    }
+}
+
 /** A waiter counts itself with a full barrier before it reads the visits,
  * and this counts the end with one before it reads the waiters, so either
  * the waiter sees the end or this sees the waiter. Whether it was the last
- * only the waiter finds out, which sums the visits. */
+ * only the waiter finds out, which sums the visits, or `outwaited_left` when
+ * nobody waits any more. */
 void vfs_leave(struct vfs_mount *mnt)
 {
     const volatile uint32_t *waiters = drain_waiters;
@@ -1113,10 +1156,15 @@ void vfs_leave(struct vfs_mount *mnt)
     if (current_proc) {
         current_proc->mount_ops--;
     }
+    rcu_read_lock();
     mount_count_add(&mount_line(mnt)->left, 1);
     if (waiters[slot] != 0 || waiters[0] != 0) {
         wq_wake_all(&drain_wq);
     }
+    if (*(const volatile uint32_t *)&mounts_outwaited != 0) {
+        outwaited_left(mnt);
+    }
+    rcu_read_unlock();
 }
 
 /* The namespace lock. */
@@ -5791,13 +5839,32 @@ static int sync_writes(const struct vfs_mount *m, const struct vfs_mount *base)
            (m == base && m->nodev_sync != VFS_NODEV_NONE);
 }
 
+/** Count the caller's sync among those that wait for the server of the base
+ * mount `m`, or with `on` 0 no longer. Under the tree lock, so that an unmount
+ * that decides finds each of them on the mount as well (`unmount_beside_sync`).
+ */
+static void mount_asks(struct vfs_mount *m, int on)
+{
+    vfs_tree_lock();
+    m->asking += on ? 1u : (uint32_t)-1;
+    vfs_tree_unlock();
+}
+
 /** Write what the file system of the base mount `m` holds in memory to its
  * medium, for a caller on it (`vfs_enter_sync`): the answer of the type's sync.
- * Sleeps. */
+ * Holds no lock. Sleeps, on a file system that a program serves until that has
+ * answered or its connection has ended. */
 static int mount_write(struct vfs_mount *m)
 {
-    int rc = m->type->ops->sync ? m->type->ops->sync(m) : 0;
+    int served = vfs_served(m), rc;
 
+    if (served) {
+        mount_asks(m, 1);
+    }
+    rc = m->type->ops->sync ? m->type->ops->sync(m) : 0;
+    if (served) {
+        mount_asks(m, 0);
+    }
     if (m->dev && bcache_sync(m->dev) == 0) {
         (void)bcache_flush(m->dev);
     }
@@ -10007,6 +10074,9 @@ static void mount_remove(struct vfs_mount *m)
     if (m->bind_of) {
         vfs_mount_put(m->bind_of);
     }
+    if (m->outwaited) {
+        mount_count_add(&mounts_outwaited, -1);
+    }
     mount_release(m);
     vfs_tree_unlock();
     if (covered) {
@@ -11900,8 +11970,8 @@ static int unmount_over(void *arg)
 
 /** Wait for the end of `m` when another thread carries it out, and otherwise
  * for the operations on it to end, a second at most. 0 when one of a program is
- * there still, and else 1, for the caller to look again. Under the tree lock,
- * which it lets go of meanwhile. */
+ * there still, or a sync that waits for a server, and else 1, for the caller to
+ * look again. Under the tree lock, which it lets go of meanwhile. */
 static int volume_wait(struct vfs_mount *m)
 {
     uint32_t *waiters = &drain_waiters[drain_slot(m)];
@@ -11923,7 +11993,8 @@ static int volume_wait(struct vfs_mount *m)
     }
     mount_count_add(waiters, -1);
     vfs_tree_lock();
-    return w.end == 0 || kernel_ticks < w.end || mount_slot(w.slot) != w.on || !mount_worked(m);
+    return w.end == 0 || kernel_ticks < w.end || mount_slot(w.slot) != w.on ||
+           !(m->asking != 0 || mount_worked(m));
 }
 
 /** Whether the volume of `base` has to wait for a mount on it that a thread is
@@ -11988,36 +12059,41 @@ static void reap_after_walks(void);
  * operations on it and the thread that ends it are waited for however long the
  * disk takes. One of a program still there after a second, as a rename that
  * waits for the answer of a server that is gone, is a user, as each path in use
- * is on Linux. A volume that outlasts the call for a server is written before
- * the answer (`volume_to_write`): on Linux it does not wait for the mount on it
- * and has ended by then. The thread that ends the server's mount meanwhile
- * passes over a volume that is being written for longer than a second, so the
- * reaper runs once more after the write. The caller is on no mount, which such
- * a wait would have wait for itself, and holds no lock. Sleeps.
+ * is on Linux, and its end is the volume's (`mount_outwait`). A volume that
+ * outlasts the call for a server is written before the answer
+ * (`volume_to_write`): on Linux it does not wait for the mount on it and has
+ * ended by then. The thread that ends the server's mount meanwhile passes over
+ * a volume that is being written for longer than a second, so the reaper runs
+ * once more after the write, as it does after a mount that was ended here, for
+ * which another unmount's volume may have waited. The caller is on no mount,
+ * which such a wait would have wait for itself, and holds no lock. Sleeps.
  */
 static void volume_settle(uint32_t nr)
 {
     struct vfs_mount *m;
-    int wrote = 0;
+    int again = 0;
 
     vfs_tree_lock();
     while ((m = volume_going(nr)) != NULL) {
         if (m->state != VFS_UNMOUNTING && vfs_mount_visits(m) == 0) {
-            (void)unmount_mount(m, 0);
+            again |= unmount_mount(m, 0) == 0;
             vfs_tree_lock();
-        } else if (!volume_wait(m) && mount_base(m)->taken_by == nr) {
-            mount_base(m)->taken_by = 0; /* no later unmount has taken it */
+        } else if (!volume_wait(m)) {
+            mount_outwait(m);
+            if (vfs_mount_visits(m) != 0 && mount_base(m)->taken_by == nr) {
+                mount_base(m)->taken_by = 0; /* no later unmount has taken it */
+            }
         }
     }
     while ((m = volume_to_write(nr)) != NULL) {
         vfs_tree_unlock();
         (void)mount_write(m);
         vfs_leave_own(m);
-        wrote = 1;
+        again = 1;
         vfs_tree_lock();
     }
     vfs_tree_unlock();
-    if (wrote) {
+    if (again) {
         reap_after_walks();
     }
 }
@@ -12213,8 +12289,8 @@ static int detached_free(const struct vfs_mount *m)
 /**
  * Unmount each mount that is `detached_free` and has no operation in
  * progress, until a pass unmounts nothing more. Returns whether the last
- * pass left one for its operations that no lazy unmount has waited a second
- * for (`reap_waiting`).
+ * pass left one for its operations that nobody has waited a second for
+ * (`reap_waiting`), one that came as the unmount began among them.
  *
  * Each candidate's view is read again as the loop reaches it, since an
  * unmount lets go of the tree lock: meanwhile a namespace can be made and a
@@ -12225,7 +12301,7 @@ static int detached_free(const struct vfs_mount *m)
  */
 static int reap_pass(void)
 {
-    int i, left, progress = 1;
+    int i, rc, left, progress;
 
     do {
         progress = 0;
@@ -12241,7 +12317,9 @@ static int reap_pass(void)
                 left |= !m->outwaited;
                 continue;
             }
-            progress |= unmount_mount(m, 0) == 0;
+            rc = unmount_mount(m, 0);
+            progress |= rc == 0;
+            left |= rc != 0;
             vfs_tree_lock();
         }
         vfs_tree_unlock();
@@ -12285,8 +12363,8 @@ static int walks_ended(void *arg)
  * mount left so would keep its device and the directory it covers until the
  * next change of the mounts. An operation still on its mount after a second,
  * as one that waits for a server that is gone, is waited for no more, by
- * this caller or another, and its mount is reaped by a later pass. The caller
- * is on no mount and does not hold the tree lock. Sleeps.
+ * this caller or another, and its end has the mount reaped (`mount_outwait`).
+ * The caller is on no mount and does not hold the tree lock. Sleeps.
  */
 static void reap_waiting(void)
 {
@@ -12299,7 +12377,7 @@ static void reap_waiting(void)
             vfs_tree_lock();
             for (i = VFS_PERMANENT; i < mount_slots; i++) {
                 if (mounts[i] && detached_free(mounts[i])) {
-                    mounts[i]->outwaited = 1;
+                    mount_outwait(mounts[i]);
                 }
             }
             vfs_tree_unlock();
@@ -12311,6 +12389,18 @@ static void reap_waiting(void)
     mount_count_add(&drain_waiters[0], -1);
 }
 
+/** The body of `reap_work`, marked as in a call, as the flusher is
+ * (writeback.c), so that a disk sleeps the thread for its answer. */
+static void reap_work_run(struct work *work)
+{
+    (void)work;
+    current_proc->in_syscall = 1;
+    sched_mb();
+    reap_waiting();
+    current_proc->in_syscall = 0;
+    sched_mb();
+}
+
 /**
  * `reap_waiting`, at once for a thread that is on no mount. One that is on a
  * mount, as a walk that drops a detached mount's last reference is, would wait
@@ -12318,15 +12408,17 @@ static void reap_waiting(void)
  * reaping to the end of its system call (`vfs_call_end`), as Linux's
  * `mntput_no_expire` leaves a mount's cleanup to the task's return to user mode
  * (`task_work_add`, fs/namespace.c), and a kernel thread, which has no such
- * end, reaps what nobody is on. The caller does not hold the tree lock. May
- * sleep.
+ * end, reaps what nobody is on and leaves the rest to a work. The caller does
+ * not hold the tree lock. May sleep.
  */
 static void reap_after_walks(void)
 {
     if (!current_proc || current_proc->mount_ops == 0) {
         reap_waiting();
     } else if (proc_is_kthread(current_proc)) {
-        (void)reap_pass();
+        if (reap_pass()) {
+            (void)work_queue(work_shared, &reap_work);
+        }
     } else {
         current_proc->mounts_due = 1;
     }
@@ -12679,17 +12771,82 @@ static struct vfs_mount *unmount_hide(struct vfs_mount *m, uint32_t nr)
     return NULL;
 }
 
+/** Whether the file system of `m`, whose unmount decides, ends with it and the
+ * copies that go with it (`shut`), since nothing else keeps it: no mount of it
+ * in a view, and no holder of one that has left the view. Under the tree lock.
+ */
+static int volume_ends(const struct vfs_mount *m)
+{
+    const struct vfs_mount *base = vfs_mount_base(m);
+    struct vfs_mount *ending;
+    uint32_t binds = 0;
+    int i;
+
+    for (i = 0; i < mount_slots; i++) {
+        const struct vfs_mount *c = mounts[i];
+
+        if (!c || vfs_mount_base(c) != base) {
+            continue;
+        }
+        if (c != m && !c->shut && !vfs_mount_unseen(c)) {
+            return 0;
+        }
+        if (c != base) {
+            if (mount_kept(c)) {
+                return 0;
+            }
+            binds++;
+        }
+    }
+    return !mount_permanent(base) && vfs_mount_refs(base) == binds + mount_loose(base, &ending);
+}
+
+/**
+ * The mount that the unmount of `m` waits for while a sync waits for the server
+ * of its file system, or NULL for none. The sync is on the base. When the file
+ * system ends with this unmount (`volume_ends`) the base is waited for, in view
+ * or not, since an unmount that answers 0 has written it, as Linux's waits for
+ * the `s_umount` that a sync holds. Otherwise the file system goes on, and the
+ * sync with it: on Linux a sync holds no mount, and the unmount passes it by.
+ * Then only another operation on `m` or on a copy that goes with it counts.
+ * Under the tree lock, under which `asking` changes, and with those mounts
+ * shut, so that each sync it counts is among the visits.
+ */
+static struct vfs_mount *unmount_beside_sync(struct vfs_mount *m)
+{
+    struct vfs_mount *base = mount_base(m);
+    int i;
+
+    if (volume_ends(m)) {
+        return base;
+    }
+    for (i = VFS_PERMANENT; i < mount_slots; i++) {
+        struct vfs_mount *c = mounts[i];
+
+        if (c && (c == m || c->shut) && vfs_mount_visits(c) > (c == base ? base->asking : 0)) {
+            return c;
+        }
+    }
+    return NULL;
+}
+
 /** A mount that an operation is on, of `m`, whose unmount has begun, and with
  * `spread` of the copies that go with it; or NULL, and then nobody enters any
  * of them until the caller opens them again. An operation may enter `m` while
  * `draining` is set (`enter_draining`), so that word is taken back in one
- * atomic step before the visits are read. Under the tree lock. */
+ * atomic step before the visits are read. For a umount2(2), which is the one
+ * with `spread`, a sync that waits for a server counts as `unmount_beside_sync`
+ * says; the reaper ends a bind beside it and leaves the base to a later pass.
+ * Under the tree lock. */
 static struct vfs_mount *unmount_shut(struct vfs_mount *m, int spread)
 {
     struct vfs_mount *on;
 
     arch_atomic_xchg((volatile unsigned int *)(void *)&m->draining, 0);
     on = spread ? vfs_copies_shut(m) : NULL;
+    if (spread && vfs_mount_base(m)->asking != 0) {
+        return unmount_beside_sync(m);
+    }
     return vfs_mount_visits(m) != 0 ? m : on;
 }
 
@@ -12703,7 +12860,10 @@ static struct vfs_mount *unmount_shut(struct vfs_mount *m, int spread)
  * The kernel's own operations are waited for however long the disk takes. One
  * of a program that is there still after two seconds, as a rename that waits
  * for the answer of a server that is gone, is a user, as each path in use is on
- * Linux (`propagate_mount_busy`, fs/pnode.c).
+ * Linux (`propagate_mount_busy`, fs/pnode.c). So is a sync that waits as long
+ * for the server of a file system that would end here: Linux waits for it
+ * without end, but the server may be gone, and an unmount that is refused may
+ * be tried again.
  */
 static int unmount_drained(struct vfs_mount *m, int spread)
 {
@@ -12714,7 +12874,7 @@ static int unmount_drained(struct vfs_mount *m, int spread)
         uint32_t *waiters = &drain_waiters[drain_slot(w.on)];
 
         if (kernel_ticks >= limit) {
-            if (mount_worked(w.on)) {
+            if (mount_worked(w.on) || (w.on->asking != 0 && volume_ends(m))) {
                 return 1;
             }
             limit = kernel_ticks + TICK_HZ;
