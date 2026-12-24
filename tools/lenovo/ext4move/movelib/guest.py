@@ -82,7 +82,8 @@ def words_of(arch, directory, initrd, share, disks, extra):
     ]
     for serial, path, writable in disks:
         options = {"driver": "raw", "node-name": serial, "read-only": not writable}
-        options["file"] = extra.get(serial) or {"driver": "file", "filename": path}
+        options["file"] = {"driver": "file", "filename": path}
+        options.update(extra.get(serial, {}))
         words += ["-blockdev", json.dumps(options)]
         device = f"virtio-blk-pci,drive={serial},serial={serial}"
         words += ["-device", device + ",werror=report,rerror=report"]
@@ -110,8 +111,8 @@ def follow(process, log):
 
 def start(directory, share, job, disks, extra=None, programs=()):
     """Start the guest with one job; returns when it is off and the job was
-    done. `disks` are (serial, path, writable). For the tests, `extra` gives a
-    disk another description for QEMU, so that it can fail, and `programs` are
+    done. `disks` are (serial, path, writable). For the tests, `extra` changes
+    a disk's description for QEMU, so that it fails or is a partition, and `programs` are
     carried too, for a job that is in one of them."""
     arch, token = judge_guest(directory), secrets.token_hex(16)
     answer = os.path.join(share, "answer")

@@ -82,7 +82,7 @@ class Bench:
         if made and os.path.exists(made):
             os.unlink(made)
         path = self.at(disk + ".img") + (".making" if disk == words[0] else "")
-        status, text = self.volmake(*words, extra={disk: gone(path, event, count)})
+        status, text = self.volmake(*words, extra={disk: {"file": gone(path, event, count)}})
         if status != 1 or "stopped" not in text:
             return f"exit {status}, not 1: {text}"
         if made and os.path.exists(made):
