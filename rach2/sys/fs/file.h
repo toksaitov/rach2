@@ -127,6 +127,13 @@ struct file_ops {
  */
 #define FILE_OPS_WRITES_UNLOCKED 64u
 
+/*
+ * The `open` of a node that a driver registers in /dev with this table
+ * (`struct devfs_node`) is called without the big lock: it takes its references
+ * under the driver's own locks, and the node's withdrawal waits for it.
+ */
+#define FILE_OPS_OPENS_UNLOCKED 128u
+
 /** Whether a call on `e`, and the release of its last descriptor, may run
  * without the big lock: its operations are marked FILE_OPS_UNLOCKED, it is
  * no socket, its description names no file unless it is an end of a FIFO, and

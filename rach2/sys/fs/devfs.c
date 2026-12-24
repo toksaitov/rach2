@@ -2679,14 +2679,6 @@ static uint32_t entry_ino(const struct devfs_entry *dev)
     return DEVFS_INO(dev - dev_table);
 }
 
-int devfs_opens_unlocked(const char *name)
-{
-    const struct devfs_entry *dev = table_find(name);
-
-    return dev && (!dev->ops || dev->ops == &null_ops || dev->ops == &zero_ops ||
-                   dev->ops == &full_ops || dev->ops == &rand_ops || dev->ops == &evdev_ops);
-}
-
 /* A device of /dev found by its name, with the lock held under which what its
  * entry says, and whether it is there, changes. */
 struct dev_found {
@@ -2757,6 +2749,24 @@ static int dev_find(const char *name, struct dev_found *f)
     }
     spin_unlock_irqrestore(&reg_lock, f->flags);
     return 0;
+}
+
+int devfs_opens_unlocked(const char *name)
+{
+    const struct devfs_entry *dev = table_find(name);
+    struct dev_found f;
+    int unlocked;
+
+    if (dev) {
+        return !dev->ops || dev->ops == &null_ops || dev->ops == &zero_ops ||
+               dev->ops == &full_ops || dev->ops == &rand_ops || dev->ops == &evdev_ops;
+    }
+    if (!dev_find(name, &f)) {
+        return 0;
+    }
+    unlocked = f.lock == DEV_REG && f.dev->ops && (f.dev->ops->flags & FILE_OPS_OPENS_UNLOCKED);
+    dev_found_end(&f);
+    return unlocked;
 }
 
 /** The device number of `major` and `minor` as Linux's new_encode_dev

@@ -72,9 +72,9 @@ struct v4l2_dev_ops {
  * `parent(key)` returns (the USB interface's, or the platform's for the
  * test device), or below /sys/devices/virtual when `parent` is NULL or
  * returns 0 or less, and sends its add uevent. kvideod calls `parent`
- * under the big lock, on which /sys's tables rest, when it publishes the
- * device, not at registration, since a USB device present at boot is
- * attached before kinputd has shown it in /sys.
+ * with no lock held when it publishes the device, not at registration,
+ * since a USB device present at boot is attached before kinputd has shown
+ * it in /sys.
  *
  * `name` is the card's, as QUERYCAP and the `name` attribute give it, and
  * `bus_info` QUERYCAP's; both are copied. Does not sleep, so a driver may
