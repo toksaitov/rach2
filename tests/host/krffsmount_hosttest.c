@@ -179,6 +179,12 @@ void vfs_wb_err_set(struct vfs_mount *mnt, int err)
 /* How many times the volume reported a halt. */
 static int halts;
 
+/** The flags of a mount in one step (vfs.c), on one thread here. */
+void vfs_mount_flags_set(struct vfs_mount *m, uint32_t mask, uint32_t flags)
+{
+    m->flags = (m->flags & ~mask) | (flags & mask);
+}
+
 /** Turn the halted mount read-only, as vfs.c turns it and its binds. */
 void vfs_mount_halted(struct vfs_mount *base)
 {

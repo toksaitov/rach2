@@ -1557,7 +1557,7 @@ static void kv_abort_unmount(struct vfs_mount *mnt)
         bcache_flush(vol->dev) != 0) {
         klog(KLOG_WARN, "krffs",
              "unmount: the volume would not take its dirty flag back: read-only");
-        mnt->flags |= VFS_MS_RDONLY;
+        vfs_mount_flags_set(mnt, VFS_MS_RDONLY, VFS_MS_RDONLY);
     }
 }
 
@@ -1601,7 +1601,7 @@ static int kv_prepare_unmount(struct vfs_mount *mnt)
         return 0;
     }
     if (krffs_set_dirty(vol->fs, 0) != 0) {
-        mnt->flags |= VFS_MS_RDONLY;
+        vfs_mount_flags_set(mnt, VFS_MS_RDONLY, VFS_MS_RDONLY);
         klog(KLOG_WARN, "krffs", "unmount: clean flag write failed: read-only");
         return -EIO;
     }
@@ -1792,7 +1792,7 @@ static int kv_repair(struct krffs_volume *vol, struct vfs_mount *mnt)
     if (vol->fs->check_owed) {
         klog(KLOG_WARN, "krffs", "check: left unfinished; mounted read-only; run fsck.krffs");
         vol->writable = 0;
-        mnt->flags |= VFS_MS_RDONLY;
+        vfs_mount_flags_set(mnt, VFS_MS_RDONLY, VFS_MS_RDONLY);
     }
     return 0;
 }
@@ -1888,7 +1888,7 @@ static int krffs_volume_mount(struct vfs_mount *mnt, block_device_t *dev, uint32
     }
 
     if (!vol->writable) {
-        mnt->flags |= VFS_MS_RDONLY;
+        vfs_mount_flags_set(mnt, VFS_MS_RDONLY, VFS_MS_RDONLY);
         if (root.mode & KRFFS_MODE_DIRTY) {
             klog(KLOG_WARN, "krffs", "mount: a check is owed and this mount is read-only");
         }
@@ -1976,7 +1976,7 @@ static int boot_root_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t 
         return rc;
     }
     if (fs->halted) {
-        mnt->flags |= VFS_MS_RDONLY;
+        vfs_mount_flags_set(mnt, VFS_MS_RDONLY, VFS_MS_RDONLY);
     }
     root_volume = vol;
     pc_on_failure(page_failed);
