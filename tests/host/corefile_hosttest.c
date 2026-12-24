@@ -391,6 +391,34 @@ int path_buf_set_dir(char *buf, struct vfs_mount *mnt, void *node, const char *b
     return mnt && vfs_proc_dir_owner(&ref) != NULL;
 }
 
+/** No path of the model is a page with a held start. */
+int path_buf_start(const char *path, struct vfs_ref *start, const char **rest)
+{
+    (void)path;
+    (void)start;
+    (void)rest;
+    return 0;
+}
+
+/** Whether `path` names the directory it starts from, as fs/vfs.c does. */
+int vfs_path_names_start(const char *path)
+{
+    while (*path == '/') {
+        path++;
+    }
+    return *path == '\0';
+}
+
+/** The model has no directory of a process to name. */
+int procfs_readlink_dir(int pid, int root, char *buf, int cap)
+{
+    (void)pid;
+    (void)root;
+    (void)buf;
+    (void)cap;
+    return -ENOENT;
+}
+
 /** Free a buffer from `path_buf_get`. */
 void path_buf_put(char *buf)
 {
