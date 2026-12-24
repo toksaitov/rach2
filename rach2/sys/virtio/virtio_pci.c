@@ -604,9 +604,9 @@ static int vp_line_big(void)
  * The INTx line, which several devices may share: each device on it reads
  * its ISR status, which says whether it raised the line and why. The handler
  * runs without the big lock (ISR_UNLOCKED) and takes it only while a device
- * on the line has a driver that needs it, the console's; a device that joined
- * the line since and needs it is left to the next interrupt, which its line,
- * still raised, brings at once.
+ * on the line has a driver that needs it; a device that joined the line since
+ * and needs it is left to the next interrupt, which its line, still raised,
+ * brings at once.
  */
 static void vp_intx(isr_params_t *p)
 {
@@ -1737,10 +1737,10 @@ static int vp_key(const pci_device_t *p)
 }
 
 /** Whether the driver of the device type `id` still takes a device and lets
- * go of it under the big lock: the disks' and the console's. */
+ * go of it under the big lock: the disks'. */
 static int vp_child_big(uint16_t id)
 {
-    return id == VIRTIO_ID_BLOCK || id == VIRTIO_ID_CONSOLE;
+    return id == VIRTIO_ID_BLOCK;
 }
 
 /**

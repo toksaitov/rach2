@@ -217,8 +217,9 @@ hangs it up: its session is sent
 its readers are woken, and what the port had sent and nothing had read
 is dropped.
 At shutdown, after the disks, what the ports were given is sent, the
-console goes back to COM1, the nodes go and each device is reset, so
-that a restart finds it stopped.
+console goes back to COM1 and each device is reset, so that a restart
+finds it stopped; a descriptor of a port then answers
+.Er ENODEV .
 A device that the transport can give no interrupt is refused.
 .Sh FILES
 .Bl -tag -width "/dev/virtio-ports/name"

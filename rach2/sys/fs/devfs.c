@@ -2815,7 +2815,7 @@ int devfs_opens_unlocked(const char *name)
     if (!dev_find(name, &f)) {
         return 0;
     }
-    unlocked = f.lock == DEV_REG && f.dev->ops && (f.dev->ops->flags & FILE_OPS_OPENS_UNLOCKED);
+    unlocked = f.lock == DEV_REG && (!f.dev->ops || (f.dev->ops->flags & FILE_OPS_OPENS_UNLOCKED));
     dev_found_end(&f);
     return unlocked;
 }

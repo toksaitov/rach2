@@ -2575,6 +2575,7 @@ void kernel_shutdown(int how)
         (void)pc_sync();
     }
     usb_thread_park();
+    virtio_console_park();
     sched_disable();
 
     if (root && !unmounted) {

@@ -112,15 +112,24 @@ int32_t virtio_console_bind(struct virtio_dev *vdev);
  * Stop the devices at shutdown, as Linux's virtio bus resets its devices
  * there: what the ports were given is sent and waited for, each device is
  * closed to further output, control messages and attachments, the console
- * goes back to the UART, the ports' nodes and hvc terminals go, and each
- * device is reset (`virtio_halt`), or its
+ * goes back to the UART, and each device is reset (`virtio_halt`), or its
  * memory access turned off when the reset does not end, so that a warm
  * restart finds no device still writing into the memory of the kernel
  * that stopped. The result is logged as `virtio_console: shutdown: NAME:`
  * `reset` or `the reset did not end`. Called once by `kernel_shutdown`,
- * after the disks are stopped; nothing without a device.
+ * after the disks are stopped and `virtio_console_park`; nothing without a
+ * device. A vport's descriptor then answers ENODEV, and the nodes and the hvc
+ * terminals stay, since another processor may be inside them.
  */
 void virtio_console_shutdown(void);
+
+/**
+ * Wait until the driver's thread, a bind or a removal has ended its step, and
+ * keep them and every later one out for good, for `virtio_console_shutdown`,
+ * which runs where nothing can sleep. Called once by `kernel_shutdown`, while
+ * the scheduler runs. The ports carry the console on.
+ */
+void virtio_console_park(void);
 
 /**
  * The test of a panic that finds the transmit side held, by

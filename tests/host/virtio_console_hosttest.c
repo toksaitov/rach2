@@ -615,6 +615,13 @@ int mutex_lock_interruptible(struct mutex *mx)
     return 0;
 }
 
+/** Take `mx`, which the one thread of a row does not hold already. */
+void mutex_lock(struct mutex *mx)
+{
+    check(mx->owner == 0, "the driver takes no mutex it holds");
+    mx->owner = (uintptr_t)mx;
+}
+
 /** Give `mx` back; one not held fails the row. */
 void mutex_unlock(struct mutex *mx)
 {
@@ -1317,8 +1324,10 @@ static void drop_bound(void)
         for (i = 0; i < d->nports; i++) {
             kfree(d->port[i].hold);
         }
+        vcon_list = d->next;
         vcon_free(d);
     }
+    vcon_mutex.owner = 0; /* a shutdown keeps it */
 }
 
 /** Make model `k` a fresh device of `kind`, named `name`. */
@@ -2770,14 +2779,15 @@ static void shutdown(void)
     irq();
     m.port[1].nout = 0;
     say("last words", 10);
+    virtio_console_park();
     virtio_console_shutdown();
     check(host_read(1, "last words"), "the shutdown sends what the port was given");
     check(m.status == 0 && strstr(logged, "virtio_console: shutdown: virtio0: reset\n") != 0,
           "and resets the device, which the log says");
-    check(_line == 0 && !term_node("vport0p1") &&
+    check(_line == 0 && term_node("vport0p1") &&
               strstr(logged, "console: disabled: vport0p1: the system stops\n") != 0 &&
               hangups == 0,
-          "the console leaves the port with no hangup");
+          "the console leaves the port with no hangup, and its node stays");
     announce(1);
     model_ctl_give();
     irq();
