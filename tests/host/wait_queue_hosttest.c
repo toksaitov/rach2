@@ -40,7 +40,8 @@
  * A record with a wake function, as Linux's wait entry, stays on its queue
  * through every wake, which calls the function with the kinds it names: each
  * record without WQ_EXCLUSIVE, then the exclusive ones in turn until one
- * returns nonzero. `wq_wake_free` calls each with WQ_FREE and takes it off,
+ * returns nonzero. `wq_wake_pollers` calls them alone and wakes no sleeper.
+ * `wq_wake_free` calls each with WQ_FREE and takes it off,
  * and `wq_entry_remove` of a record so taken does nothing. The `entries`
  * argument runs that row alone.
  *
@@ -449,8 +450,9 @@ static int entry_wake(struct wq_waiter *w, uint32_t kinds, unsigned int nest, ui
 /**
  * Records with a wake function: two plain ones and two exclusive, filed
  * with `wq_entry_add`, stay through wakes; every plain one is called at
- * each wake, the exclusive ones in turn until one says it woke; and the
- * queue's end calls each with WQ_FREE and takes it off.
+ * each wake, the exclusive ones in turn until one says it woke; a wake of
+ * the pollers alone calls them so and leaves a sleeper asleep on the queue;
+ * and the queue's end calls each with WQ_FREE and takes it off.
  */
 static void entries(void)
 {
@@ -478,10 +480,17 @@ static void entries(void)
     entry_says[2] = 0;
     wq_wake(&q, WQ_ROOM);
     CHECK(entry_calls[2] == 2 && entry_calls[3] == 1 && entry_kinds[3] == WQ_ROOM);
+    lone.state = PROC_BLOCKED;
+    enqueue(&q, &lone);
+    entry_says[2] = 1;
+    wq_wake_pollers(&q, WQ_ROOM);
+    CHECK(entry_calls[0] == 3 && entry_calls[1] == 3 && entry_calls[2] == 3 && entry_calls[3] == 1);
+    CHECK(lone.state == PROC_BLOCKED && total_queued(&q) == 5 && wq_wakes(&q, WQ_ROOM) == 2);
+    dequeue(&q, &lone);
     wq_entry_remove(&entry_recs[0]);
     CHECK(entry_recs[0].wq == 0 && total_queued(&q) == 3);
     wq_wake_free(&q);
-    CHECK(entry_calls[0] == 2 && entry_calls[1] == 3 && entry_kinds[1] == WQ_FREE);
+    CHECK(entry_calls[0] == 3 && entry_calls[1] == 4 && entry_kinds[1] == WQ_FREE);
     CHECK(entry_calls[3] == 2 && entry_kinds[3] == WQ_FREE);
     CHECK(total_queued(&q) == 0 && entry_recs[1].wq == 0 && entry_recs[3].wq == 0);
     wq_entry_remove(&entry_recs[1]);
