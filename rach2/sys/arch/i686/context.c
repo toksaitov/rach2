@@ -126,7 +126,7 @@ void arch_mm_release(struct mm *mm)
     (void)mm;
 }
 
-int arch_mm_copy(struct mm *to, const struct mm *from)
+int arch_mm_copy(struct mm *to, struct mm *from)
 {
     (void)to;
     (void)from;

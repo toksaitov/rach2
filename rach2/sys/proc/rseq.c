@@ -126,8 +126,10 @@ static int rseq_get_cs(const process_t *p, struct rseq_cs *cs)
  * it, as Linux's rseq_ip_fixup: outside a section the area's rseq_cs is
  * cleared; inside one, flags on the section or on the area are -EINVAL, as
  * Linux refuses every flag since 6.0, and the events are taken; with any,
- * rseq_cs is cleared and the frame resumes at the abort handler. 0 or
- * -errno.
+ * rseq_cs is cleared and the frame resumes at the abort handler. The events
+ * are read and cleared at once, since a membarrier(2) on another processor
+ * may set one between the two (`rseq_preempt`), and its caller then counts on
+ * the abort. 0 or -errno.
  */
 static int rseq_fixup(process_t *p, isr_params_t *params)
 {
@@ -152,8 +154,7 @@ static int rseq_fixup(process_t *p, isr_params_t *params)
     if (flags != 0) {
         return -EINVAL;
     }
-    event = p->rseq_event;
-    p->rseq_event = 0;
+    event = arch_atomic_xchg(&p->rseq_event, 0);
     if (event == 0) {
         return 0;
     }
@@ -181,6 +182,8 @@ static void rseq_fail(int signo)
     }
 }
 
+/** Two writers may lose one's bit, and none loses the abort, which any bit
+ * asks for: only the thread's own return clears the word. */
 void rseq_preempt(process_t *p)
 {
     if (p->rseq != 0) {

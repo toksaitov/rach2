@@ -2667,6 +2667,13 @@ void sched_slice_rearm(void)
  * no one, as Linux 2.6's `release_kernel_lock` and `reacquire_kernel_lock`
  * gave it up around the switch.
  *
+ * A thread with an address space selected after one without, the idle task
+ * or a kernel thread, may find its page tables still loaded, so that no load
+ * of CR3 orders the store of `current` before its reads in user mode. The
+ * exchange does, for a membarrier(2) that read the older `current` and sent
+ * this processor nothing, as Linux's switch has a full barrier there by
+ * switch_mm or mmdrop (kernel/sched/core.c, __schedule).
+ *
  * The floating-point registers are the one part of the processor
  * `switch_context` does not touch. They are saved into the outgoing record
  * and loaded from the incoming one here, inside the same masked window and
@@ -2684,6 +2691,7 @@ void schedule(void)
     process_t *old;
     struct percpu *cpu;
     uint32_t saved_flags;
+    volatile unsigned int fence = 0;
     int me, kick, yielded;
 
     if (!_sched_enabled || !current_proc) {
@@ -2755,6 +2763,9 @@ void schedule(void)
         (void)arch_atomic_xchg(&cpu->idle_poll, CPU_POLL_NONE);
     }
     cpu->current = next;
+    if (!old->mm && next->mm) {
+        (void)arch_atomic_xchg(&fence, 0); /* membarrier's, with no load of CR3 */
+    }
     cpu->switch_prev = old;
     sched_count_current(me);
     cpu->slice_due = 0;
