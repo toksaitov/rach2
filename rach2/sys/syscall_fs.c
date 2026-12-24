@@ -18159,8 +18159,27 @@ again:
     return rc;
 }
 
+/* The ids of a chown, as the call names them in its user namespace or as the
+ * kernel does (`chown_ids_named`). */
+struct chown_ids {
+    uint32_t uid, gid;
+};
+
 static int32_t chown_fd(fd_entry_t *entry, uint32_t uid, uint32_t gid);
 static int32_t chown_ids_named(uint32_t *uid, uint32_t *gid);
+
+/* One chown of a /proc/PID/fd/N link at a time, from the lookup that gives the
+ * link its owner to the store of the one it was judged by, where Linux holds
+ * the inode's lock. */
+static struct mutex proc_link_chown = {0,
+                                       -1,
+                                       0,
+                                       {0}
+#ifdef RACH2_LOCKDEP
+                                       ,
+                                       LOCKDEP_MAP_STATIC("proc_link_chown")
+#endif
+};
 
 /**
  * chown of a /proc/PID/fd/N link `vp` itself, for lchown(2) and fchownat(2)
@@ -18173,7 +18192,8 @@ static int32_t chown_ids_named(uint32_t *uid, uint32_t *gid);
  * and what it allows is stored in the node's kept owners
  * (`procfs_owner_chown`), as Linux's `proc_setattr` stores it in the inode,
  * until a lookup gives the link its process's owner again
- * (`tid_fd_revalidate`, fs/proc/fd.c). 0 or -EPERM.
+ * (`tid_fd_revalidate`, fs/proc/fd.c). The caller holds `proc_link_chown`. 0 or
+ * -EPERM.
  */
 static int32_t chown_proc_link(const struct vpath *vp, const struct synth_owner *held,
                                const struct kstat *ks, uint32_t uid, uint32_t gid)
@@ -18321,6 +18341,7 @@ static int32_t do_chown(const char *name, uint32_t uid, uint32_t gid, int follow
     const struct vpath *svp;
     struct vfs_ref ref;
     struct vfs_stamp st;
+    struct chown_ids to; /* the kernel's, of `uid` and `gid` */
     krffs_node_t *node;
     int32_t rc;
     uint32_t events = 0;
@@ -18328,6 +18349,8 @@ static int32_t do_chown(const char *name, uint32_t uid, uint32_t gid, int follow
     keeps = vfs_walk_keeps_mark();
 again:
     vfs_walk_keeps_back(keeps);
+    to.uid = uid;
+    to.gid = gid;
     rc = resolve_named(name, (follow ? 0 : VFS_WALK_NOFOLLOW) | VFS_WALK_LOCK, dir, &ref);
     if (rc != 0) {
         return rc;
@@ -18346,17 +18369,19 @@ again:
 
         vp = *svp;
         vfs_walk_unlock(ref.mnt);
+        mutex_lock(&proc_link_chown);
         rc = proc_fd_link_lookup(&vp, &ks, 0);
         if (rc == 0) {
-            rc = attr_read_only(ref.mnt) ? -EROFS : chown_ids_named(&uid, &gid);
+            rc = attr_read_only(ref.mnt) ? -EROFS : chown_ids_named(&to.uid, &to.gid);
         }
         if (rc == 0) {
-            rc = chown_proc_link(&vp, NULL, &ks, uid, gid);
+            rc = chown_proc_link(&vp, NULL, &ks, to.uid, to.gid);
         }
+        mutex_unlock(&proc_link_chown);
         vfs_ref_release(&ref);
         return rc;
     }
-    rc = attr_read_only(ref.mnt) ? -EROFS : chown_ids_named(&uid, &gid);
+    rc = attr_read_only(ref.mnt) ? -EROFS : chown_ids_named(&to.uid, &to.gid);
     if (rc != 0) {
         vfs_walk_unlock(ref.mnt);
         vfs_ref_release(&ref);
@@ -18366,7 +18391,7 @@ again:
         const struct synth_owner *own = vfs_proc_dir_owner(&ref);
 
         if (own) {
-            rc = chown_fixed(own->uid, own->gid, uid, gid);
+            rc = chown_fixed(own->uid, own->gid, to.uid, to.gid);
             vfs_walk_unlock(ref.mnt);
             vfs_ref_release(&ref);
             return rc;
@@ -18378,12 +18403,12 @@ again:
         if (rc == CALL_AGAIN) {
             goto again;
         }
-        return chown_synth(&vp, uid, gid);
+        return chown_synth(&vp, to.uid, to.gid);
     }
     if (!mnt_is_root(vfs_mount_base(ref.mnt))) {
         int what;
 
-        rc = chown_vfs(&ref, uid, gid, &what, &st);
+        rc = chown_vfs(&ref, to.uid, to.gid, &what, &st);
         vfs_walk_unlock(ref.mnt);
         if (rc == 0) {
             attr_told(name, ref.mnt, ref.node, vfs_setattr_events(what), 0);
@@ -18396,7 +18421,7 @@ again:
     }
     node = ref.node;
     rc = walk_handoff(&st);
-    rc = rc == 0 ? krffs_chown_node(node, uid, gid, &events) : rc;
+    rc = rc == 0 ? krffs_chown_node(node, to.uid, to.gid, &events) : rc;
     vfs_walk_unlock(ref.mnt);
     if (rc == 0) {
         attr_told(name, ref.mnt, ref.node, events, 1);
@@ -18725,11 +18750,6 @@ static int32_t chown_ids_named(uint32_t *uid, uint32_t *gid)
     return 0;
 }
 
-/* The ids a chown names, as the caller's user namespace has them. */
-struct chown_ids {
-    uint32_t uid, gid;
-};
-
 /** The change of the chown family (`attr_change_t`), `arg` a `struct
  * chown_ids`: `do_chown`'s for a file of a mounted type. */
 static int32_t chown_walked(const struct vfs_ref *ref, int follow, const void *arg,
@@ -18890,7 +18910,10 @@ static int32_t chown_fd_synth(fd_entry_t *entry, uint32_t uid, uint32_t gid)
             return -EBADF;
         }
         if (sp->vp.kind == VNODE_PROC_FD_LINK) {
-            return chown_proc_link(&sp->vp, &sp->own, NULL, uid, gid);
+            mutex_lock(&proc_link_chown);
+            rc = chown_proc_link(&sp->vp, &sp->own, NULL, uid, gid);
+            mutex_unlock(&proc_link_chown);
+            return rc;
         }
         return chown_synth(&sp->vp, uid, gid);
     }
