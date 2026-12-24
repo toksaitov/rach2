@@ -25,6 +25,10 @@
 #define CUT_BLOCKS  16
 #define CUT_REVOKES 16
 
+/* The handle that takes the note back after it: the inode's table block, and
+ * the superblock, where the store of a file of 2 GiB sets `large_file`. */
+#define CUT_END_BLOCKS (2 + EXT2_ORPHAN_ROOM)
+
 static struct sleep_lock_record orphan_record = SLEEP_LOCK_RECORD("ext2 orphans");
 #ifdef RACH2_LOCKDEP
 static struct lockdep_key orphan_layer[BLOCK_MAX_DEPTH];
@@ -475,7 +479,7 @@ int ext2_orphan_cut(struct ext2_mount *em, struct ext2_node *n)
     if (rc != 0 || n->nlink == 0) {
         return rc;
     }
-    rc = ext2_tx_begin(em, &tx, 1 + EXT2_ORPHAN_ROOM, 0);
+    rc = ext2_tx_begin(em, &tx, CUT_END_BLOCKS, 0);
     if (rc == 0) {
         rc = ext2_orphan_del(em, n);
         if (rc == 0) {
