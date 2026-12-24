@@ -13,6 +13,11 @@
  * a node on the way and for nothing else. Every look-up ends, and gives no
  * block that is not one for data.
  *
+ * Then the files are changed as the input says, in handles of a model that has
+ * no more room than was asked for. A file whose tree was whole, with blocks
+ * that no node names twice and the bitmap knows, has a whole tree after it,
+ * which maps what it did but for the change.
+ *
  * fuzz-deps: rach2/sys/fs/ext2xattr.c
  * fuzz-deps: rach2/sys/fs/ext2_alloc.c rach2/sys/fs/ext2_batch.c
  * fuzz-deps: rach2/sys/fs/ext2_check.c rach2/sys/fs/ext2_dir.c
@@ -22,10 +27,8 @@
  * fuzz-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
  * fuzz-deps: rach2/sys/fs/ext2_path.c rach2/sys/fs/ext2_super.c
  * fuzz-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
- * fuzz-deps: rach2/sys/fs/ext2_tx.c rach2/sys/fs/ext2_orphan.c
- * fuzz-deps: rach2/sys/fs/crc32c.c
- * fuzz-deps: rach2/sys/fs/jbd2_tx.c rach2/sys/fs/jbd2_revoke.c
- * fuzz-deps: tests/host/compat/jbd2_commit_none.c
+ * fuzz-deps: rach2/sys/fs/ext2_orphan.c rach2/sys/fs/crc32c.c
+ * fuzz-deps: tests/host/compat/jbd2_abort_host.c
  * fuzz-deps: rach2/sys/fs/ext4_extents.c rach2/sys/fs/ext4_htree.c
  * fuzz-deps: rach2/sys/fs/ext4_hash.c rach2/sys/fs/ext4_csum.c
  * fuzz-deps: rach2/sys/fs/posixacl.c
@@ -82,6 +85,9 @@ extern void *memset(void *p, int c, unsigned long n);
 #define ROOM  ((SIZE - 12) / 12) /* the entries of a block of a tree */
 #define NODES 32u
 #define END   0xFFFFFFFFu
+
+#define EXTENTS 700u /* more than the files can have */
+#define HANDLES 600u
 
 /* The volume as laid out, once, and as the input has made it, with the nodes of
  * its trees: the block, or 0 for a root, and the inode whose tree it is in. */
@@ -166,6 +172,144 @@ static uint8_t *slot_of(uint8_t *v, uint32_t ino)
     return v + TABLE + (ino - 1) * 128;
 }
 
+/* ---- the journal's model, in place of ext2_tx.c ---- */
+
+/* The caller's handle, as in tests/host/ext2_orphan_hosttest.c: how deep it is
+ * joined, the blocks and the releases it asked room for, and the blocks it
+ * changed and the number it released. */
+static struct {
+    int depth;
+    uint32_t room, used, revokes, forgot;
+    uint64_t blocks[BLOCKS];
+} tx;
+
+static uint32_t handles;
+static struct jbd2 journal; /* its address alone counts here */
+
+/** The end of a handle that changed something. */
+static void tx_end_all(void)
+{
+    if (tx.used != 0 && ++handles > HANDLES) {
+        broken("a change in more handles than the file has blocks");
+    }
+    tx.used = tx.forgot = 0;
+}
+
+int ext2_tx_begin(struct ext2_mount *mount, struct ext2_tx *t, uint32_t blocks, uint32_t revokes)
+{
+    t->em = 0;
+    if (!mount->journal) {
+        return 0;
+    }
+    if (tx.depth++ == 0) {
+        tx.room = blocks;
+        tx.revokes = revokes;
+    }
+    t->em = mount;
+    return 0;
+}
+
+int ext2_tx_more(struct ext2_mount *mount, uint32_t blocks, uint32_t revokes)
+{
+    (void)mount;
+    tx.room += blocks;
+    tx.revokes += revokes;
+    return 0;
+}
+
+/** Room that the handle has not is never the transaction's to give. */
+int ext2_tx_room(struct ext2_mount *mount, uint32_t blocks, uint32_t revokes)
+{
+    if (!mount->journal || (tx.room - tx.used >= blocks && tx.revokes - tx.forgot >= revokes)) {
+        return 0;
+    }
+    if (tx.depth != 1) {
+        broken("a release in a handle that is shared");
+    }
+    tx_end_all();
+    tx.room = blocks;
+    tx.revokes = revokes;
+    return 1;
+}
+
+void ext2_tx_end(struct ext2_tx *t)
+{
+    if (t->em && --tx.depth == 0) {
+        tx_end_all();
+    }
+    t->em = 0;
+}
+
+/** The superblock alone may change in no handle, for a report of damage. */
+int ext2_tx_access(struct ext2_mount *mount, struct bbuf *b, uint32_t at, uint32_t len, int fresh)
+{
+    uint64_t blk = ((uint64_t)b->blk * BCACHE_BLOCK_BYTES + at) / SIZE;
+    uint64_t last = ((uint64_t)b->blk * BCACHE_BLOCK_BYTES + at + len - 1) / SIZE;
+    uint32_t i;
+
+    (void)fresh;
+    if (!mount->journal || (tx.depth == 0 && last == SB / SIZE)) {
+        return 0;
+    }
+    if (tx.depth == 0) {
+        broken("a change in no handle");
+    }
+    for (; blk <= last; blk++) {
+        for (i = 0; i < tx.used && tx.blocks[i] != blk; i++) {
+        }
+        if (i == tx.used) {
+            if (tx.used == BLOCKS || tx.used == tx.room) {
+                broken("a handle changes more blocks than it has room for");
+            }
+            tx.blocks[tx.used++] = blk;
+        }
+    }
+    return 0;
+}
+
+int ext2_tx_dirty(struct ext2_mount *mount, struct bbuf *b, uint32_t at, uint32_t len)
+{
+    (void)at;
+    (void)len;
+    if (!mount->journal) {
+        return 0;
+    }
+    bcache_dirty(b);
+    return 1;
+}
+
+int ext2_tx_forget(struct ext2_mount *mount, ext2_blk_t blk)
+{
+    (void)blk;
+    if (mount->journal && (tx.depth == 0 || tx.forgot++ == tx.revokes)) {
+        broken("a block forgotten in no handle, or past its room");
+    }
+    return 0;
+}
+
+int ext2_tx_data(struct ext2_mount *mount, const struct ext2_node *n, uint64_t from, uint64_t len)
+{
+    (void)mount;
+    (void)n;
+    (void)from;
+    (void)len;
+    return 0;
+}
+
+void ext2_tx_note(struct ext2_mount *mount, struct ext2_node *n, int data)
+{
+    (void)mount;
+    (void)n;
+    (void)data;
+}
+
+int ext2_tx_wait(struct ext2_mount *mount, uint32_t tid)
+{
+    (void)mount;
+    (void)tid;
+    return 0;
+}
+
 /* ---- the volume ---- */
 
 /** Take the next `count` free blocks of the volume being laid out. */
@@ -200,7 +344,8 @@ static uint8_t *node_at(uint8_t *v, uint32_t i)
 }
 
 /** A node of inode `ino`'s tree, its root for `blk` 0, `height` above the
- * leaves and with no entry yet. */
+ * leaves and with no entry yet. Those of every second file have no more room
+ * than for what they get, so that one entry more splits them. */
 static uint32_t node_lay(uint32_t ino, uint32_t blk, uint32_t height)
 {
     uint8_t *p;
@@ -209,7 +354,7 @@ static uint32_t node_lay(uint32_t ino, uint32_t blk, uint32_t height)
     nodes[node_count].ino = ino;
     p = node_at(laid, node_count);
     wr16(p, 0xF30A);
-    wr16(p + 4, blk ? ROOM : 4);
+    wr16(p + 4, blk == 0 ? 4 : ino % 2 ? ROOM : height ? 2 : 8);
     wr16(p + 6, height);
     return node_count++;
 }
@@ -268,7 +413,11 @@ static void tree_lay(uint32_t f)
     extents_lay(node_lay(ino, blk, 0), 5, 4, 2, 8);
     blk = block_take(1);
     child_lay(up, 70, blk);
-    extents_lay(node_lay(ino, blk, 0), 70, 30, 5, 2);
+    up = node_lay(ino, blk, 0);
+    extents_lay(up, 70, 30, 5, 2);
+    if (ino % 2 == 0) {
+        wr16(node_at(laid, up) + 4, 2);
+    }
 }
 
 /** Lay out the volume, whole and unmounted. */
@@ -346,6 +495,10 @@ static void step(void)
     uint8_t *p = node_at(given, i);
 
     k = take() % (nodes[i].blk ? ROOM : 4u);
+    if (op >= 0xF8) { /* blocks in use that are free in the bitmap, or the reverse */
+        given[BLOCK_MAP + k % (BLOCKS / 8)] ^= (uint8_t)number();
+        return;
+    }
     switch (op % 6) {
     case 0: /* a field of the header */
         wr16(p + k % 4 * 2, number());
@@ -594,7 +747,258 @@ static void looks(uint32_t f, uint32_t most, int forget)
     ext2_put(&volume, n);
 }
 
-/** Make the volume the input describes, mount it, and look up its files. */
+/* ---- the changes ---- */
+
+/* The map of a file as the volume has it. */
+struct map {
+    uint32_t count;
+    struct {
+        uint32_t index, count, phys;
+        int state;
+    } e[EXTENTS];
+};
+
+static uint8_t named[BLOCKS]; /* the blocks that the walk of a tree has met */
+
+/** Whether `count` blocks from `blk` on, for data or a node, are met here for
+ * the first time and in use by the bitmap of the volume. */
+static int named_once(uint32_t blk, uint32_t count)
+{
+    const uint8_t *bits = fs_image + BLOCK_MAP;
+
+    for (; count > 0; count--, blk++) {
+        if (named[blk]++ || !(bits[(blk - 1) / 8] >> ((blk - 1) % 8) & 1)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/** Add the node `p`, `height` above the leaves, and what lies below it to
+ * `map`; it maps blocks up to `end`. Whether all of it is whole. */
+static int map_node(const uint8_t *p, uint32_t ino, uint32_t height, uint32_t end, struct map *map)
+{
+    uint32_t i, count = rd16(p + 2), last;
+
+    for (i = 1; i <= count; i++) {
+        const uint8_t *e = p + i * 12, *child;
+        uint32_t len = rd16(e + 4), blk = rd32(e + 4), at;
+
+        last = i < count ? rd32(e + 12) : end;
+        if (rd32(e) >= last) {
+            return 0;
+        }
+        if (height == 0) {
+            if (map->count == EXTENTS) {
+                broken("a file has more extents than the volume has blocks");
+            }
+            map->e[map->count].index = rd32(e);
+            map->e[map->count].count = len > 0x8000 ? len - 0x8000 : len;
+            map->e[map->count].phys = rd32(e + 8);
+            map->e[map->count].state = len > 0x8000 ? EXT2_RUN_UNWRITTEN : 0;
+            len = map->e[map->count++].count;
+            if (len > last - rd32(e) || !named_once(rd32(e + 8), len)) {
+                return 0;
+            }
+            continue;
+        }
+        child = fs_image + blk * SIZE;
+        at = 12 + rd16(child + 4) * 12;
+        if (!node_whole(child, ROOM) || rd16(child + 6) != height - 1 ||
+            (rd16(child + 2) != 0 && rd32(child + 12) != rd32(e)) || !named_once(blk, 1) ||
+            (sums && rd32(child + at) != sum_of(child, at, ino)) ||
+            !map_node(child, ino, height - 1, last, map)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/** Read the map of inode `ino` from the volume into `map`. Whether its tree is
+ * whole. */
+static int map_read(uint32_t ino, struct map *map)
+{
+    const uint8_t *root = slot_of(fs_image, ino) + I_BLOCK;
+
+    bcache_sync(&fs_dev);
+    map->count = 0;
+    memset(named, 0, sizeof(named));
+    return node_whole(root, 4) && map_node(root, ino, rd16(root + 6), END, map);
+}
+
+/** What `map` has at block `index`: the block of the volume, 0 for none, and
+ * the state. */
+static uint32_t map_at(const struct map *map, uint32_t index, int *state)
+{
+    uint32_t i;
+
+    for (i = 0; i < map->count; i++) {
+        if (index - map->e[i].index < map->e[i].count) {
+            *state = map->e[i].state;
+            return map->e[i].phys + (index - map->e[i].index);
+        }
+    }
+    *state = EXT2_RUN_HOLE;
+    return 0;
+}
+
+/* A change: `how` of EXT2_MAP_ or, for the release, -1, of [`from`, `to`), and
+ * what came of it. */
+struct change {
+    int how, rc;
+    uint32_t from, to;
+    struct ext2_run run;
+};
+
+/** Judge block `index` after the change `c`, by the maps before and after. */
+static void change_at(const struct map *was, const struct map *is, const struct change *c,
+                      uint32_t index)
+{
+    int had, has;
+    uint32_t before = map_at(was, index, &had), after = map_at(is, index, &has);
+
+    if (index - c->from < c->to - c->from) {
+        if (c->how < 0 && (c->rc == 0 || has == EXT2_RUN_HOLE)) {
+            before = 0;
+            had = EXT2_RUN_HOLE;
+        } else if (c->rc == 0 && (c->run.state & EXT2_RUN_NEW)) {
+            if (had != EXT2_RUN_HOLE) {
+                broken("a block is taken where the file had one");
+            }
+            before = (uint32_t)c->run.phys + (index - c->from);
+            had = c->how == EXT2_MAP_RESERVE ? EXT2_RUN_UNWRITTEN : 0;
+        } else if (c->rc == 0 && c->how == EXT2_MAP_WRITTEN && had == EXT2_RUN_UNWRITTEN) {
+            had = 0;
+        }
+    }
+    if (before != after || had != has) {
+        broken("a change leaves a map that is not what was asked for");
+    }
+}
+
+/** Judge the change `c` by the maps before and after it, at and around each end
+ * of an extent and of the change. */
+static void change_judge(const struct map *was, const struct map *is, const struct change *c)
+{
+    const struct map *map = was;
+    uint32_t i, k;
+
+    for (k = 0; k < 2; k++, map = is) {
+        for (i = 0; i < map->count; i++) {
+            uint32_t at = map->e[i].index, end = at + map->e[i].count;
+
+            change_at(was, is, c, at);
+            change_at(was, is, c, at - 1);
+            change_at(was, is, c, end - 1);
+            change_at(was, is, c, end);
+        }
+    }
+    change_at(was, is, c, c->from);
+    change_at(was, is, c, c->from - 1);
+    change_at(was, is, c, c->to - 1);
+    change_at(was, is, c, c->to);
+}
+
+/** Judge what a look-up of block `index` of `n` finds once `n` has the map
+ * `is`. */
+static void found_after(struct ext2_node *n, const struct map *is, uint32_t index)
+{
+    struct ext2_run run;
+    int state;
+    uint32_t phys = map_at(is, index, &state);
+
+    if (index != END && (ext2_map_find(em, n, index, 1, &run) != 0 || run.count != 1 ||
+                         run.phys != phys || run.state != state)) {
+        broken("a look-up after a change finds what was there before it");
+    }
+}
+
+/** Make the change `c` of `n`, in a handle of its own but for a release, which
+ * has its own ones, and set what came of it. */
+static void change_make(struct ext2_node *n, struct change *c)
+{
+    struct ext2_tx t;
+
+    handles = 0;
+    if (c->how < 0) {
+        c->rc = ext2_unmap(em, n, c->from, c->to);
+        return;
+    }
+    (void)ext2_tx_begin(em, &t, EXT2_MAP_ROOM + 2, 0);
+    c->rc = ext2_map(em, n, c->from, c->to - c->from, c->how, &c->run);
+    if (c->rc == 0 && (c->run.count == 0 || c->run.count > c->to - c->from)) {
+        broken("a change of no block, or of more than were asked for");
+    }
+    if (!n->fenced && ext2_inode_store(em, n) != 0) {
+        broken("the inode is not stored");
+    }
+    ext2_tx_end(&t);
+    c->to = c->rc == 0 ? c->from + c->run.count : c->to;
+}
+
+/** Judge the file `n`, whose tree was whole with the map `was` and `blocks` in
+ * its inode, after the change `c`. */
+static void whole_after(struct ext2_node *n, const struct map *was, const struct change *c,
+                        uint32_t blocks)
+{
+    static struct map is;
+
+    if (c->rc == -EIO) {
+        broken("a change of a whole tree fails");
+    }
+    if (!map_read(n->ino, &is)) {
+        broken("a change leaves a tree that is not whole");
+    }
+    change_judge(was, &is, c);
+    if (c->how < 0 && c->rc == 0 && c->from == 0 && c->to == END && n->block[1] >> 16 != 0) {
+        broken("a file without a block keeps nodes");
+    }
+    found_after(n, &is, c->from);
+    found_after(n, &is, c->to - 1);
+    if (c->rc != 0 && c->how >= 0 && n->blocks != blocks) {
+        broken("a change that failed counts blocks");
+    }
+}
+
+/** Change a file as the input says, and judge it when it was whole. */
+static void change(void)
+{
+    static struct map was;
+    uint32_t f = take() % POINTERS, op = take(), blocks;
+    struct ext2_node *n;
+    struct change c;
+    int rc, whole;
+
+    n = ext2_node_for(em, FIRST_FILE + f, &rc);
+    if (!n) {
+        return;
+    }
+    ext2_node_lock(n);
+    whole = ext4_has_tree(em, n) && map_read(n->ino, &was);
+    c.how = (int)(op % 5) - 1;
+    c.from = number();
+    c.to = c.from + number() % (op & 0x80 ? 200 : 6) + 1;
+    c.to = c.to < c.from || (op & 0x40) ? END : c.to;
+    blocks = n->blocks;
+    if (op & 0x20) { /* with the last run of the file kept */
+        (void)ext2_map_find(em, n, c.from, 1, &c.run);
+    }
+    change_make(n, &c);
+    if (n->fenced) {
+        broken("a change stopped half way, and the journal did not fail");
+    }
+    if (c.rc != 0 && c.rc != -EIO && c.rc != -ENOSPC && c.rc != -EFBIG && c.rc != -EOPNOTSUPP) {
+        broken("a change fails, for no damage and with room");
+    }
+    if (whole) {
+        whole_after(n, &was, &c, blocks);
+    }
+    ext2_node_unlock(n);
+    ext2_put(&volume, n);
+}
+
+/** Make the volume the input describes, mount it, look up its files and change
+ * them. */
 int LLVMFuzzerTestOneInput(const unsigned char *data, unsigned long size)
 {
     uint32_t flags, order, most, steps, i;
@@ -608,7 +1012,8 @@ int LLVMFuzzerTestOneInput(const unsigned char *data, unsigned long size)
     flags = take();
     order = take();
     most = take() + 1;
-    for (steps = 0; steps < 100 && in < in_end; steps++) {
+    steps = flags & 8 ? take() % 16 : 100;
+    while (steps-- > 0 && in < in_end) {
         step();
     }
     if (!(flags & 2)) {
@@ -636,6 +1041,14 @@ int LLVMFuzzerTestOneInput(const unsigned char *data, unsigned long size)
     for (i = 0; i < FILES; i++) {
         looks((order + i * (order / 16 % 8 + 1)) % FILES, most, flags & 4);
     }
+    em->mode = EXT2_MODE_RW;
+    volume.flags &= ~VFS_MS_RDONLY;
+    em->journal = &journal;
+    memset(&tx, 0, sizeof(tx));
+    for (steps = 0; steps < 12 && in < in_end; steps++) {
+        change();
+    }
+    em->journal = 0;
     em->incompat &= ~EXT4_INCOMPAT_EXTENTS;
     em->csum.on = 0;
     (void)vfs_ext2_type.ops->prepare_unmount(&volume);
