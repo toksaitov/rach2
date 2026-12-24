@@ -1193,7 +1193,7 @@ int ext2_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_s
  * seek that put the descriptor there was legal; the write or truncate is
  * not. Returns -EFBIG.
  */
-static int past_limit(const struct ext2_mount *em, const char *op, uint64_t offset)
+int ext2_past_limit(const struct ext2_mount *em, const char *op, uint64_t offset)
 {
     klog(KLOG_WARN, "ext2",
          "%s: offset %d MiB is past the file limit of %d MiB "
@@ -1238,7 +1238,7 @@ int ext2_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_
     ext2_node_lock(n);
     rc = ext2_assert_writable(mnt, em);
     if (rc == 0 && size > n->size && size > em->file_limit) {
-        rc = past_limit(em, "truncate", size);
+        rc = ext2_past_limit(em, "truncate", size);
     }
     if (rc != 0) {
         ext2_node_unlock(n);
@@ -1556,7 +1556,7 @@ static int node_wants_device(const struct ext2_mount *em, const struct ext2_node
  * dirtied `after` waits for the `first` pointers and inodes marked before
  * it, and a table block for the blocks it names (`bcache_sync_block`).
  * The directory blocks that took a name for the file since its last
- * `fsync` are on its list (`name_commit`), each written after the part of
+ * `fsync` are on its list (`ext2_name_commit`), each written after the part of
  * the table block it waits for (`bcache_order_slot`), so that a file made,
  * linked or renamed keeps its new name after the call, as Linux's ext2
  * writes a name before its call returns; a list that overflowed writes the
@@ -1773,7 +1773,7 @@ int32_t ext2_file_write(struct vfs_mount *mnt, void *handle, const void *buf, ui
         return -EIO;
     }
     if (offset >= em->file_limit) {
-        return past_limit(em, "write", offset);
+        return ext2_past_limit(em, "write", offset);
     }
     if (count > em->file_limit - offset) {
         count = (uint32_t)(em->file_limit - offset);
@@ -1837,8 +1837,8 @@ out:
 
 /** `ext2_file_write` under the lock of node `handle`, which the caller may hold
  * already. */
-static int32_t ext2_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
-                          uint64_t offset)
+int32_t ext2_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
+                   uint64_t offset)
 {
     int32_t n;
 
@@ -1886,7 +1886,7 @@ int ext2_fallocate(struct vfs_mount *mnt, void *handle, uint32_t mode, uint64_t 
         rc = vfs_newsize_ok(n->size, end);
     }
     if (rc == 0 && end > em->file_limit) {
-        rc = past_limit(em, "fallocate", offset);
+        rc = ext2_past_limit(em, "fallocate", offset);
     }
     if ((mode & 0x01u) && end > n->size) {
         end = n->size;

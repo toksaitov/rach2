@@ -204,7 +204,7 @@ struct ext2_time {
  * store of it has succeeded since. EXT2_STORING: a store is under way, set in
  * place of the mark it took, so that the word is never 0 from the change to
  * the end of a store that succeeded, and a reader that finds it nonzero
- * without the lock waits for the store on the lock (`node_owes`). */
+ * without the lock waits for the store on the lock (`ext2_node_owes`). */
 #define EXT2_MARKED  1
 #define EXT2_STORING 2
 
@@ -296,7 +296,7 @@ struct ext2_node {
      * went dirty once the entries were in it (`bcache_dirtied`); a count of
      * 0 is none. While the block keeps that count the device has never had
      * the entries, and the removal of one writes nothing (ext2_dir.c,
-     * `name_unwritten`). Under the directory lock. */
+     * `ext2_name_unwritten`). Under the directory lock. */
     uint32_t named_ino[EXT2_NAMED];
     uint32_t named_blk;
     uint64_t named_dirtied;
@@ -310,7 +310,7 @@ struct ext2_node {
      * without the lock that finds it 0 has nothing to wait for. The last
      * put, `sync`, `fsync` and a remount writable store a node whose word is
      * not 0, and every change of a directory's entries stores it first
-     * (`dir_settle`). The batch sets no mark: it holds its nodes and its
+     * (`ext2_dir_settle`). The batch sets no mark: it holds its nodes and its
      * drain stores them. */
     int unstored;
     /* Set when a store found a field changed in memory without the mark
@@ -319,8 +319,8 @@ struct ext2_node {
      * through its number, its pointers or its attribute block, nothing they
      * name is freed, every operation on it but getattr is -EIO, and it
      * counts as marked for a sync, the valid bit and a remount's check
-     * (`node_owes`) until it is dropped, at its last put without a store or
-     * a free, even when unlinked. No store clears it. */
+     * (`ext2_node_owes`) until it is dropped, at its last put without a store
+     * or a free, even when unlinked. No store clears it. */
     int fenced;
     int unlinked;           /* no name left; the inode and its blocks go at the last put */
     int linkable;           /* nameless from O_TMPFILE, and a link may name it */
@@ -347,8 +347,8 @@ struct ext2_node {
     /* The blocks other files share that were dirtied for this inode since
      * its last `fsync`, `nshared` of them: bitmaps, descriptors, the
      * superblock and the directory blocks that took a name for it
-     * (`name_commit`). `shared_over` once more were, after which its `fsync`
-     * writes the whole device. Its table block is not listed, since an
+     * (`ext2_name_commit`). `shared_over` once more were, after which its
+     * `fsync` writes the whole device. Its table block is not listed, since an
      * `fsync` always writes it. */
     uint32_t shared[EXT2_NODE_SHARED];
     int nshared, shared_over;
@@ -383,7 +383,7 @@ struct ext2_node {
      * count that the last `fsync` which succeeded read at its start. While
      * they differ, what the file holds may not be on the medium, and a
      * rename over another file writes all older changes first
-     * (`dir_replace`). `data_closed` is the count at the last close that
+     * (`ext2_dir_replace`). `data_closed` is the count at the last close that
      * listed the file for the next removal of a name (`ext2_closed_note`). */
     uint32_t data_changes, data_synced, data_closed;
     /* The mark at which the file got the last of the names `name_only` noted,
@@ -533,7 +533,7 @@ struct ext2_turn {
  * back. Its name: `ino`, made or since renamed in directory `dir` by an entry
  * in the cache block `blk`, in place at the mark `at` (`bcache_marks`), or ~0
  * until it is written, and 0 for a directory with its name on the medium (see
- * `path_commit`). And the names removed from it that are kept back, all in
+ * `ext2_path_commit`). And the names removed from it that are kept back, all in
  * its cache block `cut`, the last at the mark `cut_at`, 0 for none, with
  * `cutting` set while one is being removed (see `removal_keep`), and
  * `cut_written` the mark up to which they are written, noted when they are
@@ -669,7 +669,7 @@ struct ext2_mount {
     /* Where a caller sleeps for a node that is loading or dying, and a
      * writer for admission while `closing` is set. */
     wait_queue_t node_wq;
-    /* Nodes left for `em_reap`, linked by `reap_next`: dying ones, whose
+    /* Nodes left for `ext2_em_reap`, linked by `reap_next`: dying ones, whose
      * final put it is to end and which count in `writers`, and live ones,
      * which it is to store after their last close and which the closer's hold
      * keeps (`node_leave`). A list needs no hold on the mount: every path to
@@ -680,8 +680,8 @@ struct ext2_mount {
     uint32_t nodes_gone; /* nodes freed, so that a waiter sees one go */
     uint32_t writers;    /* writers and final puts under way */
     int closing;         /* nonzero while a remount keeps new writers out */
-    /* Nonzero while a remount checks the volume (`em_hold`): a final put
-     * leaves its node on `reap`, which nobody reaps until `em_open`. */
+    /* Nonzero while a remount checks the volume (`ext2_em_hold`): a final put
+     * leaves its node on `reap`, which nobody reaps until `ext2_em_open`. */
     int holding;
     /* A node with shared blocks listed was freed, or had its last close
      * (`node_list_lost`), so the next `fsync` of any file writes the whole
@@ -828,7 +828,97 @@ struct ext2_link {
         (n)->f = (v);          \
     } while (0)
 
+/* One entry read at a byte position of a directory. */
+struct ext2_scan {
+    uint32_t ino;
+    uint32_t rec_len;
+    uint32_t name_len;
+    uint32_t type;
+    char name[EXT2_NAME_MAX + 1];
+    int unread; /* the scan failed at a read of the directory's block */
+};
+
+/* How a scan may have a block's bytes at hand, bits of a window's `how`. */
+#define WINDOW_SHARE 1 /* in the cache, shared: the scan's caller never sleeps */
+#define WINDOW_COPY  2 /* in a copy of the block, from the heap */
+
+/* One block of a directory, for a scan that reads its entries: the block is
+ * looked up once and not twice for each entry. */
+struct ext2_window {
+    const uint8_t *data; /* the block's bytes, or NULL for a scan that reads each
+                          * entry through the cache */
+    int64_t index;       /* its block of the directory, or -1 for none */
+    struct bbuf *shared; /* the buffer `data` is in, or NULL for the copy */
+    uint8_t *copy;       /* a page for copies, or NULL */
+    int how;             /* the WINDOW_ bits */
+    int unread;          /* the last scan failed at a read of the directory's block */
+};
+
+/* Where a new entry goes in a directory, as `ext2_dir_find_room` found it. */
+struct ext2_room {
+    uint32_t need;          /* the length of the new entry's record */
+    int found;              /* 0 when no entry has room and the directory grows */
+    uint32_t at;            /* the byte offset of the entry with the room */
+    struct ext2_scan entry; /* that entry */
+};
+
+/* How `ext2_dir_commit` keeps a change of a directory's entries in order. */
+#define DIR_BACK  0 /* written back, with no order: nothing after it waits */
+#define DIR_ORDER 1 /* the operation's later changes reach the device after it */
+#define DIR_NOW   2 /* on the device before the call returns */
+/* A rename's new name in the old one's directory: kept as DIR_BACK, with the
+ * directory's notes left as they are (`name_note`), so that the removal of
+ * the old name can still be proven unwritten (`rename_file`). */
+#define DIR_MOVE  3
+
+/* A shutdown's wait on the mount `em`, which ends at the tick `deadline`
+   whatever else holds. */
+struct em_deadline {
+    struct ext2_mount *em;
+    uint64_t deadline;
+};
+
 /* ext2.c */
+#ifdef RACH2_LOCKDEP
+void ext2_lock_layer(struct sleep_lock *lock, int depth, const struct lockdep_key *keys);
+#endif
+void ext2_em_locks_init(struct ext2_mount *em);
+int ext2_file_locks_held(void);
+void ext2_node_drop(struct ext2_mount *em, struct ext2_node *n);
+void ext2_nodes_free(struct ext2_mount *em);
+void ext2_hold(struct vfs_mount *mnt, void *node);
+void ext2_em_reap(struct ext2_mount *em);
+int ext2_put_unless_last(struct vfs_mount *mnt, void *node);
+int ext2_hold_unless_gone(struct vfs_mount *mnt, void *node);
+void ext2_walk_attrs(void *node, struct vfs_stat *st);
+int ext2_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st);
+uint32_t ext2_now_seconds(void);
+int ext2_em_admit(struct ext2_mount *em);
+void ext2_em_enter_node(struct ext2_mount *em, struct ext2_node *n);
+void ext2_em_leave(struct ext2_mount *em);
+void ext2_em_hold(struct ext2_mount *em);
+int ext2_em_unheld(void *arg);
+void ext2_em_close(struct ext2_mount *em);
+void ext2_em_wait_until(struct em_deadline *d, wq_cond_fn cond);
+int ext2_em_close_until(struct ext2_mount *em, uint64_t deadline);
+void ext2_em_open(struct ext2_mount *em);
+void ext2_em_finish_node(struct ext2_mount *em, struct ext2_node *n);
+int ext2_device_lost(const struct ext2_mount *em);
+int ext2_statfs(struct vfs_mount *mnt, struct vfs_statfs *st);
+int ext2_prepare_unmount(struct vfs_mount *mnt);
+void ext2_abort_unmount(struct vfs_mount *mnt);
+int ext2_remount(struct vfs_mount *mnt, uint32_t flags, const char *options);
+int ext2_shutdown(struct vfs_mount *mnt, uint64_t deadline);
+void ext2_unmount(struct vfs_mount *mnt);
+int ext2_sb_note(struct ext2_mount *em);
+uint64_t ext2_file_limit(uint32_t block_shift);
+int ext2_node_owes(const struct ext2_node *n);
+int ext2_nodes_settle(struct ext2_mount *em, int owner);
+int ext2_sync_volume(struct vfs_mount *mnt, int *settle, int owner);
+int ext2_sync_by(struct vfs_mount *mnt, int owner);
+int ext2_sync(struct vfs_mount *mnt);
+int ext2_writeback_old(struct vfs_mount *mnt, uint64_t before);
+int ext2_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg);
 uint32_t ext2_table_lock(struct ext2_mount *em);
 void ext2_table_unlock(struct ext2_mount *em, uint32_t flags);
 struct ext2_node *ext2_node_find(struct ext2_mount *em, uint32_t ino);
@@ -999,6 +1089,54 @@ int ext2_writeback_room(struct ext2_mount *em, int synchronous);
 int ext2_writeback_init(struct ext2_mount *em);
 
 /* ext2_dir.c */
+void ext2_dir_changed(struct ext2_node *d);
+void ext2_window_open(struct ext2_window *w, int how);
+void ext2_window_close(struct ext2_window *w);
+int ext2_dir_scan_in(struct ext2_mount *em, const struct ext2_node *d, struct ext2_window *w,
+                     uint32_t *cursor, struct ext2_scan *sc, uint32_t wanted);
+int ext2_dir_scan(struct ext2_mount *em, const struct ext2_node *d, uint32_t *cursor,
+                  struct ext2_scan *sc);
+int ext2_dir_damaged(struct ext2_mount *em, uint32_t ino, const char *why);
+int ext2_names_equal(const char *a, const char *b);
+uint32_t ext2_dirent_room(const struct ext2_scan *sc);
+void ext2_dir_hint_removed(struct ext2_mount *em, struct ext2_node *d, uint32_t at, uint32_t room);
+int ext2_dir_find(struct ext2_mount *em, struct ext2_node *d, const char *name, uint32_t *at,
+                  uint32_t *prev_at, struct ext2_scan *sc);
+int ext2_dir_find_room(struct ext2_mount *em, struct ext2_node *d, const char *name,
+                       uint32_t name_len, struct ext2_room *room);
+int ext2_dir_block_at(struct ext2_mount *em, const struct ext2_node *d, uint32_t at, uint64_t *off);
+int ext2_shared_block_new(struct ext2_mount *em, uint64_t off, const void *head, uint32_t len,
+                          int how);
+void ext2_dir_block_note(struct ext2_mount *em, uint64_t off);
+int ext2_dir_settle(struct ext2_mount *em, struct ext2_node *d);
+int ext2_name_settle(struct ext2_mount *em, struct ext2_node *d, struct ext2_node *n);
+int ext2_dir_add(struct ext2_mount *em, struct ext2_node *d, const char *name, struct ext2_node *n,
+                 int how, const struct ext2_room *room);
+int ext2_dir_remove_new(struct ext2_mount *em, struct ext2_node *d, uint32_t at, uint32_t prev_at,
+                        const struct ext2_scan *sc, struct ext2_node *gone);
+int ext2_dir_is_empty(struct ext2_mount *em, const struct ext2_node *d, int *empty);
+int ext2_dir_set_dotdot(struct ext2_mount *em, struct ext2_node *d, uint32_t parent);
+void ext2_dir_moved(struct ext2_mount *em);
+int ext2_dir_commit(struct ext2_mount *em, uint64_t off, uint32_t len, int how);
+int ext2_newdir_add(struct ext2_mount *em, uint32_t ino, uint64_t at);
+int ext2_removal_settle(struct ext2_mount *em, uint32_t ino);
+int ext2_removal_order(struct ext2_mount *em, const struct ext2_node *d, uint64_t off);
+int ext2_path_commit(struct ext2_mount *em, const struct ext2_node *d);
+void ext2_name_mark(struct ext2_mount *em, uint64_t *last);
+int ext2_links_commit(struct ext2_mount *em, const struct ext2_node *n);
+int ext2_name_unwritten(struct ext2_mount *em, struct ext2_node *d, const struct ext2_node *gone,
+                        uint64_t off);
+int ext2_name_noted(struct ext2_mount *em, const struct ext2_node *d, const struct ext2_node *n);
+int ext2_free_follows(const struct ext2_mount *em, const struct ext2_node *n);
+int ext2_name_commit(struct ext2_mount *em, struct ext2_node *d, struct ext2_node *n, uint64_t off,
+                     uint32_t len, int how);
+int ext2_inode_commit(struct ext2_mount *em, const struct ext2_node *n);
+int ext2_dir_remove_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at, uint32_t prev_at,
+                       const struct ext2_scan *sc, struct ext2_node *gone);
+int ext2_dir_remove_kept(struct ext2_mount *em, struct ext2_node *d, uint32_t at, uint32_t prev_at,
+                         const struct ext2_scan *sc, const struct ext2_node *gone);
+int ext2_dir_replace(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
+                     const struct ext2_scan *sc, struct ext2_node *n);
 int ext2_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node);
 int ext2_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor, struct vfs_dirent *ent);
 int ext2_iterate(struct vfs_mount *mnt, void *handle, uint32_t *cursor, vfs_dirent_put put,
@@ -1031,7 +1169,7 @@ int ext2_attr_get(struct ext2_mount *em, struct ext2_node *n, int index, const c
                   void *value, uint32_t size);
 /** Set or remove the entry of index `index` that `arg` names, as
  * `ext2_xattr_edit` takes it, under `xattr_lock`. The caller holds `n`'s
- * lock and is admitted (`em_enter_node`). 0 or -errno; -EIO for a fenced
+ * lock and is admitted (`ext2_em_enter_node`). 0 or -errno; -EIO for a fenced
  * node. */
 int ext2_attr_set(struct vfs_mount *mnt, struct ext2_node *n, int index,
                   const struct vfs_xattr *arg);
@@ -1060,6 +1198,9 @@ int ext2_acl_init(struct vfs_mount *mnt, struct ext2_node *n, struct posix_acl_n
 int ext2_acl_chmod(struct vfs_mount *mnt, struct ext2_node *n);
 
 /* ext2_file.c */
+int ext2_past_limit(const struct ext2_mount *em, const char *op, uint64_t offset);
+int32_t ext2_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
+                   uint64_t offset);
 int ext2_open(struct vfs_mount *mnt, void *node, int flags, void **handle);
 void ext2_release(struct vfs_mount *mnt, void *handle);
 int32_t ext2_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count, uint64_t offset);

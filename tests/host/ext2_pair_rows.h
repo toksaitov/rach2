@@ -17,7 +17,7 @@
  * blocks being written, whose inode may share its table block. An fsync of
  * a file, and a sync of any, may sleep on the lock of a node whose change
  * is not yet stored, which each stores under that lock
- * (`ext2_node_write_marked`, `nodes_settle`), while A holds it.
+ * (`ext2_node_write_marked`, `ext2_nodes_settle`), while A holds it.
  *
  * The volume lives in memory (`ram_image`) and starts each run from one
  * copy, with the cache empty; the mount writes back, as a default mount
@@ -486,7 +486,7 @@ static int pair_list_wait(const struct pair_op *a, const struct pair_op *b)
 }
 
 /** Whether B, an fsync of A's file or a sync, sleeps on the lock of a node
- * A holds, to store its change (`ext2_node_write_marked`, `nodes_settle`):
+ * A holds, to store its change (`ext2_node_write_marked`, `ext2_nodes_settle`):
  * an fsync on one file, a sync on either layout, of A's file or directory. */
 static int pair_store_wait(const struct pair_op *a, const struct pair_op *b, int layout)
 {
