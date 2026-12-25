@@ -407,6 +407,61 @@ static void kept_missed_row(void)
     flush_row_end();
 }
 
+/** Another processor's removal of "x" from `crossed.dir`, from beginning to
+ * end, just before the sweep of the records that the first removal starts
+ * takes their lock: the first take once the root has a record. */
+static void kept_swept_unlink(struct spinlock *lock)
+{
+    const struct ext2_newdir *e = kept_record(EXT2_ROOT_INO);
+
+    if (lock == &ext2_em_of(&mnt)->newdir_lock && e && !e->cutting) {
+        host_spin_hook = 0;
+        crossed.rc = OPS->unlink(&mnt, crossed.dir, "x");
+    }
+}
+
+/**
+ * A removal kept back while another processor sweeps the records
+ * (`newdirs_sweep`), after its look at a cache with no directory block to
+ * write: the record of that removal stays, so that an fsync of another file
+ * writes both and a power cut after it leaves neither name.
+ */
+static void kept_swept_row(void)
+{
+    void *d = 0, *f = 0;
+    int rc, err;
+
+    if (!flush_row_mount()) {
+        return;
+    }
+    d = newname_dir(mnt.root, "a", "/a");
+    rc = d ? newname_file(mnt.root, "s0", 0) : -EINVAL;
+    rc = rc == 0 ? newname_file(mnt.root, "s1", 1) : rc;
+    rc = rc == 0 ? kept_apart() : rc;
+    rc = rc == 0 ? newname_file(mnt.root, "log", 2) : rc;
+    rc = rc == 0 ? newname_link("/s0", d, "x") : rc;
+    rc = rc == 0 ? newname_link("/s1", d, "y") : rc;
+    check(rc == 0 && OPS->sync(&mnt) == 0 && !kept_record(EXT2_ROOT_INO),
+          "two files of two names and another, synced");
+    crossed.rc = 1;
+    crossed.dir = d;
+    ext2_em_of(&mnt)->newdir_sweep = 1;
+    host_spin_hook = kept_swept_unlink;
+    rc = rc == 0 ? OPS->unlink(&mnt, mnt.root, "s1") : rc;
+    host_spin_hook = 0;
+    check(rc == 0 && crossed.rc == 0, "each loses one, the second inside the first's sweep");
+    f = walk("/log", &err);
+    check(f && newname_fsync(f) == 0, "the other file is fsynced");
+    newname_put_dir(f);
+    newname_put_dir(d);
+    drop_as_crash();
+    check(mount_ro() == 0 && newname_absent("/s1") && newname_absent("/a/x") &&
+              newname_is("/s0", 0) && newname_is("/a/y", 1),
+          "a power cut after the fsync leaves neither name");
+    unmount_image();
+    flush_row_end();
+}
+
 /**
  * A removal in one block of a directory after one in another that an fsync has
  * written: it leaves the other block alone, where a new name waits that must
@@ -450,6 +505,7 @@ static void kept_rows(void)
     kept_fsync_row();
     kept_crossed_row();
     kept_missed_row();
+    kept_swept_row();
     kept_other_block_row();
     async_reuse_row("a new file takes a name kept back", REUSE_CREATE, REUSE_REMOVED | REUSE_TWO);
     async_reuse_row("a link takes a name kept back", REUSE_LINK,

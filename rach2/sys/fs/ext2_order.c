@@ -163,17 +163,22 @@ static void newdirs_reap(struct ext2_newdir *e)
  * with `all`. A directory's path was in place before any name below it, so
  * one mark tells for every record, with no look at the directories above:
  * the mark of the oldest directory block the medium lacks
- * (`bcache_entry_pending`), read first, since it only grows. The next sweep
- * comes once the records left have doubled, so that each costs a constant
- * share of the sweeps. A record of removals kept back goes by the same mark.
+ * (`bcache_entry_pending`), read first, since it only grows. When it lacks
+ * none, that holds for the marks counted before the look alone: another
+ * processor may give a name or keep back a removal between the look and the
+ * lock. The next sweep comes once the records left have doubled, so that each
+ * costs a constant share of the sweeps. A record of removals kept back goes by
+ * the same mark.
  */
 static void newdirs_sweep(struct ext2_mount *em, int all)
 {
     struct ext2_newdir *gone = 0;
-    uint64_t blk, pending = all ? 0 : bcache_entry_pending(em->dev, ~(uint64_t)0, &blk);
+    uint64_t blk, counted = bcache_marks();
+    uint64_t pending = all ? 0 : bcache_entry_pending(em->dev, ~(uint64_t)0, &blk);
     uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
     uint32_t i;
 
+    pending = pending != 0 ? pending : counted + 1;
     for (i = 0; i < EXT2_NEWDIR_HASH; i++) {
         struct ext2_newdir **link = &em->newdirs[i];
 
@@ -181,7 +186,7 @@ static void newdirs_sweep(struct ext2_mount *em, int all)
             struct ext2_newdir *e = *link;
             uint64_t at = e->at > e->cut_at ? e->at : e->cut_at;
 
-            if (all || (!e->cutting && at != ~(uint64_t)0 && (pending == 0 || at < pending))) {
+            if (all || (!e->cutting && at != ~(uint64_t)0 && at < pending)) {
                 *link = e->next;
                 e->next = gone;
                 gone = e;
