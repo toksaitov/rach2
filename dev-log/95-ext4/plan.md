@@ -519,6 +519,79 @@ Two reviews of 81c8181117 on 25 December gave 45 findings, put together as 34 po
 | 33 The hours | taken | The hours |
 | 34 Two exceptions from the rules | taken | What approval covers |
 
+## The end review
+
+The review of 25 December 2026 read the branch from `c3f9fc4215` on, in 17 parts, ext4 first and then all that the fix-up of 23 and 24 December changed. Parts 1, 2, 3, 16 and 17 are the reviewer's, and the team's loops read the others. #7064 and #7104 then went through the findings one by one and looked for each repair in the code. The parts are counted as they stood after that check, since some findings weighed less than they were given.
+
+| Part | High | Medium | Low | Refuted |
+|---|---:|---:|---:|---:|
+| 1 The journal | 4 | 3 | 1 | 0 |
+| 2 The replay, the mount, orphans and checksums | 7 | 1 | 1 | 1 |
+| 3 Extents, the map, inodes and metadata | 8 | 0 | 1 | 0 |
+| 4 Names, hashed directories and attributes | 1 | 3 | 0 | 0 |
+| 5 The start, recovery, the installer and e2fsck's patches | 1 | 1 | 1 | 0 |
+| 6 The change of the installed volumes | 3 | 4 | 2 | 0 |
+| 7 ext4's system tests, pages, build and documents | 0 | 3 | 5 | 0 |
+| 8 The network | 1 | 0 | 0 | 0 |
+| 9 Memory, swap and System V IPC | 6 | 1 | 1 | 0 |
+| 10 Processes, the scheduler, signals and timers | 1 | 1 | 2 | 0 |
+| 11 The calls on files, the VFS and io_uring | 2 | 1 | 2 | 0 |
+| 12 The other file systems | 1 | 3 | 1 | 0 |
+| 13 The drivers | 2 | 1 | 0 | 0 |
+| 14 The tests of the fix-ups | 0 | 1 | 4 | 0 |
+| 15 The system's modules, the user programs and the pages | 0 | 0 | 6 | 0 |
+| 16 ext2 as the fix-ups changed it | 3 | 2 | 1 | 1 |
+| 17 The cache, the block layer, the allocator, new data and `fsync` | 2 | 1 | 1 | 0 |
+| Read ahead of parts 16 and 17 by the loops | 2 | 5 | 3 | 0 |
+| All | 44 | 31 | 32 | 2 |
+
+That is 109 found, 107 repaired and 2 refuted. Five of the repairs, in parts 2, 5, 6 and 15 and in what was read ahead, were not whole at first and were repaired again. The commits are on the two cards, and those of faults that the installed system has are in the tables of [the next section](#faults-of-the-installed-system).
+
+Loops that had not written the repairs read them again, on cards of their own. The faults those readings found are not in the counts. Their repairs are in the tables of the next section too, where the installed system has the fault.
+
+Refuted:
+
+* Part 2, 7: that a passing want of memory while a mount frees an orphan marks the volume as damaged and drops the orphans behind it. The error does not come out of that step: a transaction and the read of a block ask for their memory again until they have it (`tx_again` in `ext2_tx.c`, and `ext2_meta.c`), the list of the blocks to free has a small one on the stack in its place (`ext2_map.c`), and a tree that is freed whole needs no new block (`tree_prepare` in `ext4_extents.c`).
+* Part 16, 3: that a file's new size may reach the disk before the bytes under it. It may, inside the file's last block on a volume without a journal, where the bytes are zeros until they come. Linux's ext2 keeps no such order either (`__ext2_write_inode`, fs/ext2/inode.c:1560, and fs/fs-writeback.c:1771 in 6.18), and [the Readme](../../rach2/sys/fs/ext2.Readme.md) says so.
+* In part 16, 6: that an inode's times could be stored half changed. Linux reads them without a lock too (fs/ext2/inode.c:1561). The rest of the finding, on the mode and the owner, is repaired.
+* In part 17, 3: that a strict mount has to flush a USB stick after each single write of a bitmap or an inode. Linux flushes none of them (fs/ext2/balloc.c:553 and inode.c:1304), and mount(2) and the Readme no longer promise it. The rest, on a write to a file and on the superblock's state, is repaired.
+
+### The fix-ups it read
+
+The end owed the fix-up of 23 and 24 December a review, and this was it. Its eighteen installs are in the records [first](../fixups/2026-12-23-first.md), [second](../fixups/2026-12-23-second.md), [third](../fixups/2026-12-23-third.md), [fourth](../fixups/2026-12-23-fourth.md), [fifth](../fixups/2026-12-23-fifth.md), [seventh](../fixups/2026-12-23-seventh.md), [eighth](../fixups/2026-12-23-eighth.md), [ninth](../fixups/2026-12-24-ninth.md), [tenth](../fixups/2026-12-24-tenth.md), [eleventh](../fixups/2026-12-24-eleventh.md), [twelfth](../fixups/2026-12-24-twelfth.md), [thirteenth](../fixups/2026-12-24-thirteenth.md), [fourteenth](../fixups/2026-12-24-fourteenth.md), [fifteenth](../fixups/2026-12-24-fifteenth.md), [sixteenth](../fixups/2026-12-24-sixteenth.md) and [nineteenth](../fixups/2026-12-24-nineteenth.md), which has the seventeenth and the eighteenth too, and the whole is in [leftovers](../fixups/2026-12-23-leftovers.md). The round of 25 December, which put the first of this review's repairs into the installed system with some changed packages, came later and is not among them.
+
+### What stays
+
+No finding stays open. What was known before the review is in [its brief](review-brief.md#what-is-known-and-stays). These came up beside the findings and are left for later. By reading, none of them but the small data volume's is known to lose data without an error, and none to stop the system or to open a hole. Most are a difference from Linux.
+
+Files and volumes:
+
+* A second stop between the end of a replay and the first store of the superblock loses the mark that the volume had an error. Linux has the same gap.
+* The fields that say when and where a volume's first and last errors were are not kept over a replay. `e2fsck` does nothing to the files by them.
+* `ext2_ahead_back` can leave unwritten blocks behind a file's end when it fails, and on a full volume a later `fsync` can then answer ENOSPC.
+* A data volume of 128 MiB or less with blocks of 4 KiB has no backup superblock. When its superblock is lost, nothing tells it from a partition that a stopped run left empty, and `rach2-install --data` makes a new file system over it, as its page says.
+* A change of a name and `truncate` by a path are not counted among a mount's writers, so one that has passed its check can still end just after a bind was made read-only.
+* The last put of a removed file asks for what its mappings left a few instructions before it drops the count. A page mapped in between is left to the flusher's next pass.
+* A loop device and a core file on a mount with `sync` do not sync each write, as they do on Linux.
+* When the user's own part of the boot menu is cut short by a loss of power, `bootctl config` has to be run again.
+
+Disks:
+
+* A command that a SATA or NVMe disk never answers is given up after two minutes, but the port or the controller is not reset for it, as Linux does after 30 s. The place of such a write takes no other until the disk has answered, or was reset.
+* One error in passing, of the SATA link or of a stick's transfer, fails the request, where Linux tries again. For a stick that is on purpose: the lost answer may have said that the card was changed.
+* A sense that a stick gives as recovered fails the request, and one shorter than 18 bytes is not read.
+* After a stick's reset the controller's data toggle is not reset with the stick's, so one more request can fail. A repair needs a new command to the controller and a real stick to prove it.
+* The ATA driver takes a status of 0 for a good end, where libata asks for DRDY too.
+* A dead disk with data still to write holds up a restart for some minutes in the unmount.
+* `detach N`, written to the loop devices' control node by root, does not wait for the last close of the device, as `LOOP_CLR_FD` does.
+
+Memory and FUSE:
+
+* A file whose lock somebody else has counts as passed over in the walk for unmapped pages, so a turn of `kswapd` can end early. A write-back rests for reclaim meanwhile.
+* `memory.high` and `memory.max` do not ask for the pages of a mapped file that no program has in its tables.
+* Passthrough: an open for writing does not count as a writer of the backing file, a watch on that file hears nothing of a write through the mount, the bytes of another writer may come between two parts of one append by `writev`, and an append over another passthrough mount, or an overlay on one, goes to the size kept.
+* A direct write that ends with the error of the write-back before it leaves that error for `close` too.
+
 ## Faults of the installed system
 
 The end review reads this milestone together with the fix-up it stands on, so some of what it found is in the installed system too, `c6294dd20f`. This is the list of those faults, with what goes wrong for a user, what holds now and the commit. The installed system has them until this milestone is released and installed. The first findings, in swap, in merged fences and in FUSE, are not here, since their repairs went into `c6294dd20f` before its install.
