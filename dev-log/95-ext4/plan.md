@@ -564,6 +564,9 @@ Files and disks:
 | A USB stick of ext2 mounted with `sync` or `dirsync` and pulled after a change could pass for one unmounted cleanly, and so not be checked at the next mount | The mark that it is in use is on the stick's medium before the first change | `efb3f04064` |
 | `syncfs` could say that a KRFFS volume was saved though the volume had stopped at an error | It answers with the error | `262969cf78` |
 | A volume in a file of a FUSE mount could be damaged with no error reported, when the program that serves the mount had failed a write | The next flush of the volume answers with the error | `76034d7b0d` |
+| An append to a file that a FUSE mount passes through to a file below could go over what another program had just added there, a write through it could be undone by an older page of a mapping, and an `fsync` could be answered with the bytes in memory alone | The append goes to the end that the file below has, the mappings take the write, and the `fsync` puts that file on its disk | `5fca88a6c0`, `0324188584` |
+| After the program that serves a FUSE mount had refused bytes kept in memory for it, the `fsync` of their file could be answered as good, and that of another file fail | The error stays with its file, and each open file hears of it once | `8abcf437e4` |
+| A long write at 16 TiB or past it could fail on a FUSE mount that keeps writes in memory | It goes to the program in pieces that it can take | `53814544ac` |
 
 Memory:
 
