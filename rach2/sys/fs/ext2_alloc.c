@@ -2116,21 +2116,26 @@ int ext2_punch_free(struct ext2_mount *em, struct ext2_node *n, struct punch_lis
 /**
  * Free the `count` blocks of group `g` from bit `bit` on, inode `ino`'s, in the
  * caller's handle on a volume with a journal: held back until its commit
- * (`held_add`), their bits cleared and the counts raised. Blocks whose bits are
- * clear already, which only damage gives, are reported and not counted, and
- * those of a group whose bitmap or descriptor cannot be read stay taken, as
- * `block_free` leaves them. 0 or the -errno of a failed device or of the
- * journal. The caller holds no group's lock.
+ * (`held_add`) unless they are `unused`, their bits cleared and the counts
+ * raised. The next search begins with unused ones that were the last given out,
+ * so that they leave no gap between two files. Blocks whose bits are clear
+ * already, which only damage gives, are reported and not counted, and those of
+ * a group whose bitmap or descriptor cannot be read stay taken, as `block_free`
+ * leaves them. 0 or the -errno of a failed device or of the journal. The caller
+ * holds no group's lock.
  */
 static int group_free_run(struct ext2_mount *em, uint32_t ino, uint32_t g, uint32_t bit,
-                          uint32_t count)
+                          uint32_t count, int unused)
 {
+    ext2_blk_t first = ext2_group_first(em, g) + bit;
     int rc, freed = 0;
 
     ext2_group_lock(em, g);
     rc = free_ready(em, g, EXT2_BLOCK_BITMAP);
     if (rc == 0 && !bitmap_unmade(em, g, EXT2_BLOCK_BITMAP)) {
-        held_add(em, g, bit, count);
+        if (!unused) {
+            held_add(em, g, bit, count);
+        }
         freed = bits_change(em, g, EXT2_BLOCK_BITMAP, bit, count, 0);
         rc = freed < 0 ? freed : 0;
     }
@@ -2142,13 +2147,12 @@ static int group_free_run(struct ext2_mount *em, uint32_t ino, uint32_t g, uint3
         int counted = gd_count_freed(em, g, EXT2_GD_FREE_BLOCKS, (uint32_t)freed);
 
         rc = gd_write_freed(em, g, WRITE_AFTER);
-        ext2_count_blocks(em, counted, 0);
+        ext2_count_blocks(em, counted, unused && ext2_alloc_hint(em) == first + count ? first : 0);
     }
     ext2_group_unlock(em, g);
     if ((uint32_t)freed < count) {
         klog(KLOG_WARN, "ext2", "inode %d: free of %d blocks from %lu on, %d of them free already",
-             (int)ino, (int)count, (unsigned long)(ext2_group_first(em, g) + bit),
-             (int)count - freed);
+             (int)ino, (int)count, (unsigned long)first, (int)count - freed);
         ext2_mark_error(em);
     }
     return rc;
@@ -2157,17 +2161,18 @@ static int group_free_run(struct ext2_mount *em, uint32_t ino, uint32_t g, uint3
 /**
  * Release the `count` blocks from `blk` on, which nothing names any more in the
  * caller's handle on a volume with a journal: the one release of the blocks and
- * the nodes of an extent tree, a group's at a time (`group_free_run`). With
- * `meta` they held metadata, and the journal forgets them first
+ * the nodes of an extent tree, a group's at a time (`group_free_run`). `how` is
+ * 0 or one of EXT2_FREE_: metadata the journal forgets first
  * (`ext2_tx_forget`). `n` is the inode they belonged to, or NULL. No allocator
  * gives a released block out again before the handle's transaction has
  * committed (`held_add`), since until then a stop brings back the file that had
- * it. A block that may not hold data is skipped and reported
- * (`block_free_refused`). The caller holds no group's lock and no buffer. 0 or
- * the first -errno, after which the rest is released still.
+ * it, unless the block is an unused one, which reads as zeros in that file. A
+ * block that may not hold data is skipped and reported (`block_free_refused`).
+ * The caller holds no group's lock and no buffer. 0 or the first -errno, after
+ * which the rest is released still.
  */
 int ext2_block_free(struct ext2_mount *em, struct ext2_node *n, ext2_blk_t blk, uint32_t count,
-                    int meta)
+                    int how)
 {
     uint32_t g, bit, run, i;
     int rc = 0, err;
@@ -2185,12 +2190,12 @@ int ext2_block_free(struct ext2_mount *em, struct ext2_node *n, ext2_blk_t blk, 
             run = ext2_data_run_ok(em, blk, run) ? run : 1;
         }
         err = 0;
-        for (i = 0; meta && err == 0 && i < run; i++) {
+        for (i = 0; (how & EXT2_FREE_META) && err == 0 && i < run; i++) {
             err = ext2_tx_forget(em, blk + i);
         }
         if (err == 0) {
             ext2_group_fetch(em, blk);
-            err = group_free_run(em, n ? n->ino : 0, g, bit, run);
+            err = group_free_run(em, n ? n->ino : 0, g, bit, run, how & EXT2_FREE_UNUSED);
         }
         rc = rc != 0 ? rc : err;
     }

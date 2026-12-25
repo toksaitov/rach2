@@ -1553,8 +1553,14 @@ int ext2_alloc_run(struct ext2_mount *em, ext2_blk_t hint, int what, uint32_t mo
                    ext2_blk_t *first);
 uint32_t ext2_node_spare(const struct ext2_mount *em);
 void ext2_block_unwind(struct ext2_mount *em, ext2_blk_t b);
+/* What `ext2_block_free` is told of the blocks: they held metadata, which the
+ * journal forgets; or they are unwritten ones that nothing was ever put into,
+ * as every tree on the disk that names them says too, so that another file may
+ * have them before the commit. */
+#define EXT2_FREE_META   1
+#define EXT2_FREE_UNUSED 2
 int ext2_block_free(struct ext2_mount *em, struct ext2_node *n, ext2_blk_t blk, uint32_t count,
-                    int meta);
+                    int how);
 int ext2_punch_free(struct ext2_mount *em, struct ext2_node *n, struct punch_list *list);
 int ext2_late_free(struct ext2_mount *em);
 int ext2_blocks_fit(struct ext2_mount *em, uint64_t need);

@@ -280,17 +280,18 @@ void ext2_fresh_cut(struct ext2_mount *em, struct ext2_node *n, uint32_t from)
 /* The blocks that a file must have got one after the other before it gets any
  * ahead, the most it has at once, and the part of the volume's free blocks that
  * they may be, so that none are taken where the last blocks are given out. */
-#define AHEAD_FROM  8u
+#define AHEAD_FROM  16u
 #define AHEAD_MOST  256u
 #define AHEAD_SHARE 1024u
 
 /**
  * How many blocks a write at the end of `n` takes behind the `need` it lacks
  * from block `index` on: as many as the file got in one row so far, up to
- * AHEAD_MOST, so that a small file gives few back. None for a write that is no
- * small part of them, which gains nothing, nor for a file that has blocks
- * behind there, whose extent they could join. The caller holds `n`'s lock and
- * its note is open.
+ * AHEAD_MOST and to the volume's AHEAD_SHARE, so that a file gives back no more
+ * than it has. None for a file of fewer than AHEAD_FROM, which would pay more
+ * for the give-back than it gained; for a write that is no small part of them;
+ * nor for a file that has blocks behind there, whose extent they could join.
+ * The caller holds `n`'s lock and its note is open.
  */
 uint32_t ext2_ahead_most(struct ext2_mount *em, const struct ext2_node *n, uint32_t index,
                          uint32_t need)
@@ -301,7 +302,7 @@ uint32_t ext2_ahead_most(struct ext2_mount *em, const struct ext2_node *n, uint3
     struct ext2_run run;
 
     most = most < share ? most : (uint32_t)share;
-    if (index != f->tail || most < AHEAD_FROM || need > most / 4) {
+    if (index != f->tail || f->grown < AHEAD_FROM || need > most / 4) {
         return 0;
     }
     all = need + most + 1;
@@ -380,7 +381,7 @@ int ext2_ahead_back(struct ext2_mount *em, struct ext2_node *n)
     }
     was = n->fresh->ahead;
     k_memset(&n->fresh->ahead, 0, sizeof(n->fresh->ahead));
-    return was.count > 0 ? ext4_extent_unmap(em, n, was.first, was.first + was.count) : 0;
+    return was.count > 0 ? ext4_extent_trim(em, n, was.first, was.first + was.count) : 0;
 }
 
 /* ---- the fresh blocks told to the volume ---- */

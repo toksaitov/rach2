@@ -721,15 +721,15 @@ static int run_take(ext2_blk_t hint, int what, uint32_t most, ext2_blk_t *first)
     return rc;
 }
 
-/** Give back the `count` blocks from `first` on, `meta` or not, in a handle of
- * its own: how many the volume counts free more. */
-static int run_give(ext2_blk_t first, uint32_t count, int meta)
+/** Give back the `count` blocks from `first` on, `how` as in `ext2_block_free`,
+ * in a handle of its own: how many the volume counts free more. */
+static int run_give(ext2_blk_t first, uint32_t count, int how)
 {
     uint64_t had = ext2_free_blocks(em);
     struct ext2_tx t;
 
-    (void)ext2_tx_begin(em, &t, 6, meta ? count : 0);
-    check(ext2_block_free(em, 0, first, count, meta) == 0, "a run is not freed: %.120s", records);
+    (void)ext2_tx_begin(em, &t, 6, how & EXT2_FREE_META ? count : 0);
+    check(ext2_block_free(em, 0, first, count, how) == 0, "a run is not freed: %.120s", records);
     ext2_tx_end(&t);
     return (int)(ext2_free_blocks(em) - had);
 }
@@ -770,8 +770,30 @@ static void run_held(ext2_blk_t at)
     check(run_take(at - 5, 0, 18, &b) == 18 && b == at - 5, "all of them after a commit");
     tx_holds = 0;
     tx_forgot = 0;
-    check(run_give(at - 5, 18, 1) == 18 && tx_forgot == 18, "%d blocks of 18 are forgotten",
-          tx_forgot);
+    check(run_give(at - 5, 18, EXT2_FREE_META) == 18 && tx_forgot == 18,
+          "%d blocks of 18 are forgotten", tx_forgot);
+}
+
+/** Blocks that nothing was put into are given out again in the transaction that
+ * freed them, and the next search begins there unless others were taken
+ * since. */
+static void run_unused(ext2_blk_t at)
+{
+    ext2_blk_t b, c;
+
+    tx_holds = 1;
+    tx_forgot = 0;
+    check(run_take(at, 0, 10, &b) == 10 && b == at, "ten blocks");
+    check(run_give(at + 4, 6, EXT2_FREE_UNUSED) == 6 && !ext2_held_any(em) && tx_forgot == 0,
+          "unused blocks are held back");
+    check(ext2_alloc_hint(em) == at + 4, "the next search leaves a gap");
+    check(run_take(at + 4, 0, 6, &b) == 6 && b == at + 4, "the unused blocks are not given out");
+    check(run_take(at + 10, 0, 5, &c) == 5 && c == at + 10, "five behind them");
+    check(run_give(at + 4, 6, EXT2_FREE_UNUSED) == 6 && ext2_alloc_hint(em) == at + 15,
+          "the next search begins before blocks another has");
+    check(run_give(at, 4, 0) == 4 && run_give(c, 5, 0) == 5 && ext2_held_any(em), "the rest");
+    (void)ext2_tx_wait(em, 0);
+    tx_holds = 0;
 }
 
 /** Blocks freed twice, and a group whose count is lower than its bitmap has. */
@@ -857,6 +879,7 @@ static void runs_rows(void)
     third = ext2_group_first(em, 2);
     run_edges();
     run_held(third + 200);
+    run_unused(third + 200);
     run_damage(third + 300);
     run_spare(third + 400);
     run_pointers(third + 100);

@@ -2865,7 +2865,7 @@ static void ahead_steps(const uint8_t *made)
     for (i = 0; i < 100; i++) {
         file_append(f, bs);
     }
-    check(handles - before < 25, "%ld handles for 100 appends", handles - before);
+    check(handles - before < 30, "%ld handles for 100 appends", handles - before);
     ahead_grow(f);
     commit_late(f, 0, "small appends");
     late_read(f);
@@ -3006,6 +3006,77 @@ static void ahead_told(const uint8_t *made)
     free(left);
 }
 
+/** The blocks that a closed file gives back are the next one's at once, with no
+ * gap between the two. A stop with the second's bytes in them, before a commit
+ * that has the give-back, leaves the first with nothing of these: not at its
+ * end, nor when it grows over the blocks it has there. */
+static void ahead_next(const uint8_t *made)
+{
+    struct file *f = &files[0], *next = &files[1];
+    uint8_t *left = memory(disk_bytes);
+    struct ext2_run run;
+    ext2_blk_t place;
+    uint32_t bs, size, i;
+
+    volume_mount(made, "blocks given back");
+    bs = em->block_size;
+    check(file_truncate(next, 0) == 0, "the next file is not empty");
+    ahead_grow(f);
+    turn();
+    commit_late(f, f->size, "a turn");
+    place = f->n->fresh->ahead.phys;
+    inside_close();
+    check(!f->n->fresh, "a close leaves the note");
+    for (i = 0; i < 3; i++) {
+        file_append(next, bs);
+        check(ext2_map_find(em, next->n, i, 1, &run) == 0 && run.phys == place + i,
+              "block %u of the next file is not number %u given back", i, i);
+    }
+    check(bcache_sync(&dev) == 0, "the data does not go out");
+    memcpy(left, disk, disk_bytes);
+    check(memcmp(left + (uint64_t)place * bs, next->now, 3 * bs) == 0, "the data is not there");
+    check(ahead_behind(left, f) >= 3, "the volume has the give-back before a commit");
+    check(file_equal(left, f), "a stop before the commit");
+    ahead_none(next, "the next file");
+    commit_whole(f, "the end");
+    size = f->size;
+    volume_unmount();
+    volume_mount(left, "a stop with another's bytes in blocks given back");
+    check(f->size == size && file_truncate(f, size + 3 * bs) == 0 && file_reads(f),
+          "the file grows over another's bytes");
+    ahead_none(next, "the next file, which the stop left empty");
+    check(OPS->fsync(&mnt, f->open) == 0 && file_equal(medium, f), "the fsync");
+    sound(medium, "the end");
+    volume_unmount();
+    free(left);
+}
+
+/** The blocks of a cut, which have data, are nobody's before its commit: a stop
+ * until then finds the file as it was, whatever another has written since. */
+static void ahead_cut(const uint8_t *made)
+{
+    struct file *f = &files[0], *next = &files[1], was;
+    int i;
+
+    volume_mount(made, "another's bytes behind a cut");
+    check(file_truncate(next, 0) == 0, "the next file is not empty");
+    ahead_grow(f);
+    inside_close();
+    commit_whole(f, "a close");
+    was = *f;
+    was.now = memory(FILE_MOST);
+    memcpy(was.now, f->now, f->size);
+    check(file_truncate(f, 0) == 0, "the cut");
+    for (i = 0; i < 20; i++) {
+        file_append(next, em->block_size);
+    }
+    check(bcache_sync(&dev) == 0, "the data does not go out");
+    check(file_equal(disk, &was), "a stop finds another's bytes in the file");
+    free(was.now);
+    ahead_none(next, "the next file");
+    volume_unmount();
+}
+
 /** A volume that fills up gives a file nothing ahead, and what one had before
  * is free for others once it stands idle. */
 static void ahead_full(const uint8_t *made)
@@ -3055,6 +3126,8 @@ static void ahead_rows(void)
         ahead_beside(made);
         ahead_writes(made);
         ahead_told(made);
+        ahead_next(made);
+        ahead_cut(made);
         ahead_full(made);
         free(made);
     }

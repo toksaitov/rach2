@@ -56,9 +56,13 @@ int ext4_extent_find(struct ext2_mount *em, const struct ext2_node *n, uint32_t 
 int ext4_extent_map(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_t most,
                     int how, struct ext2_run *run);
 
-/** `ext2_unmap` of a file with a tree, for any range, which leaves its fresh
- * blocks to the caller. That one holds `n`'s lock, or the mount's gate. */
+/** `ext2_unmap` of a file with a tree, for any range. */
 int ext4_extent_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t to);
+
+/** The same for blocks of a regular file that are unwritten and that nothing
+ * was put into, which others may have at once (EXT2_FREE_UNUSED). The caller
+ * holds `n`'s lock, or the mount's gate. */
+int ext4_extent_trim(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t to);
 
 /** Move all that `n` has from its block `from` on by `by` blocks, and the
  * file's size with it: `down`, over a range before `from` that the caller has

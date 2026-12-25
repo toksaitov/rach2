@@ -819,7 +819,7 @@ static int tree_change(struct tree_change *c, ext2_blk_t hint)
     ext2_node_blocks_add(c->n, fresh * sectors);
     rc = 0;
     for (level = 0; level < c->gone; level++) {
-        int err = ext2_block_free(c->em, c->n, c->dead[level], 1, 1);
+        int err = ext2_block_free(c->em, c->n, c->dead[level], 1, EXT2_FREE_META);
 
         ext2_node_blocks_sub(c->n, sectors);
         rc = rc != 0 ? rc : err;
@@ -999,7 +999,7 @@ struct tree_freed {
     struct ext2_run run[UNMAP_RUNS];
     int count;
     uint32_t sum;
-    int meta; /* they hold metadata */
+    int how; /* what they are, as `ext2_block_free` is told */
 };
 
 /** Add to `f` the `count` blocks from `phys` on, all in one group. */
@@ -1042,7 +1042,7 @@ static int tree_cut_more(struct tree_change *c, uint32_t from, uint32_t *to, str
 
         tree_extent_get(p, c->edit.at - 1, &e);
         if (e.index < from || freed_from(c->em, e.phys + e.count, e.count) != e.phys ||
-            (f->meta && f->sum + e.count > UNMAP_META)) {
+            (f->how == EXT2_FREE_META && f->sum + e.count > UNMAP_META)) {
             break;
         }
         freed_add(f, e.phys, e.count);
@@ -1067,8 +1067,10 @@ static int tree_cut_empty(struct tree_change *c, uint32_t from, uint32_t *to)
 
 /** Release the last blocks that `n` has in [`from`, `*to`), as many as one
  * round does, and bring `*to` down to the first of them, or to `from` when
- * there are none left. 0 or -errno. */
-static int tree_cut(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t *to)
+ * there are none left. With `unused` they are blocks of a regular file that
+ * nothing was put into. 0 or -errno. */
+static int tree_cut(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t *to,
+                    int unused)
 {
     struct tree_extent was, put[2];
     uint32_t last, end, first, i = 0;
@@ -1091,10 +1093,10 @@ static int tree_cut(struct ext2_mount *em, struct ext2_node *n, uint32_t from, u
     }
     f.count = 0;
     f.sum = 0;
-    f.meta = (n->mode & S_IFMT_) != S_IFREG_;
+    f.how = unused ? EXT2_FREE_UNUSED : (n->mode & S_IFMT_) != S_IFREG_ ? EXT2_FREE_META : 0;
     end = last < *to ? last : *to;
     first = was.index > from ? was.index : from;
-    if (f.meta && end - first > UNMAP_META) {
+    if (f.how == EXT2_FREE_META && end - first > UNMAP_META) {
         first = end - UNMAP_META;
     }
     stop = was.phys + (end - was.index);
@@ -1122,7 +1124,7 @@ static int tree_cut(struct ext2_mount *em, struct ext2_node *n, uint32_t from, u
 
         block_settle(em->dev, phys << (em->block_shift - 9),
                      (uint64_t)f.run[k].count << (em->block_shift - 9));
-        err = ext2_block_free(em, n, phys, f.run[k].count, f.meta);
+        err = ext2_block_free(em, n, phys, f.run[k].count, f.how);
         rc = rc != 0 ? rc : err;
     }
     ext2_node_blocks_sub(n, f.sum * (em->block_size / 512));
@@ -1159,11 +1161,13 @@ static int tree_narrow(struct ext2_mount *em, struct ext2_node *n)
     LE16_PUT(p + 6, tree_height(m.data));
     (void)ext2_meta_put(&m, 0);
     ext2_node_blocks_sub(n, em->block_size / 512);
-    rc = ext2_block_free(em, n, blk, 1, 1);
+    rc = ext2_block_free(em, n, blk, 1, EXT2_FREE_META);
     return rc != 0 ? rc : 1;
 }
 
-int ext4_extent_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t to)
+/** `ext4_extent_unmap`, and with `unused` `ext4_extent_trim`. */
+static int tree_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t to,
+                      int unused)
 {
     struct ext2_tx tx;
     int rc, err;
@@ -1183,7 +1187,7 @@ int ext4_extent_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from,
             break;
         }
         if (from < to) {
-            rc = tree_cut(em, n, from, &to);
+            rc = tree_cut(em, n, from, &to, unused);
         } else {
             do {
                 rc = tree_narrow(em, n);
@@ -1200,6 +1204,17 @@ int ext4_extent_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from,
     }
     ext2_em_balance(em);
     return 0;
+}
+
+int ext4_extent_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t to)
+{
+    ext2_assert_node_locked(n);
+    return tree_unmap(em, n, from, to, 0);
+}
+
+int ext4_extent_trim(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t to)
+{
+    return tree_unmap(em, n, from, to, 1);
 }
 
 /* ---- the move of a file's end ---- */
