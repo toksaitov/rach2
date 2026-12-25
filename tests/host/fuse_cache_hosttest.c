@@ -28,7 +28,10 @@
  * second READ. A write-back the daemon refuses is told once by the fsync of
  * each open handle, whatever inode number the daemon gives meanwhile, by that
  * of the next open when none has told it, also once nothing else holds the
- * file, unless it was removed, and by the close. A
+ * file, and by the close. A file with no name left is not kept for that: one
+ * removed while it was open, by the last of its names, by the daemon or never
+ * named. Nor does one whose identity the daemon gives to another file keep that
+ * file out. A
  * LOOKUP that the last close of its file overtakes leaves the file no older
  * size. A read past the last page that an index names keeps none of those bytes
  * as pages of the file's start.
@@ -80,6 +83,10 @@ static int reads, renames;
 static int refusal;
 static uint64_t file_ino = FILE_ID;
 static int sb_errors;
+
+/* The links it counts of its file, and the generation it gives a node. */
+static uint32_t links = 1;
+static uint64_t generation;
 
 /* The shrinker of the pages, `fuse_cache_register`'s. */
 static struct mem_shrinker *shrinker;
@@ -204,7 +211,7 @@ static void served_attr(uint64_t id, struct fuse_attr *attr)
 {
     k_memset(attr, 0, sizeof(*attr));
     attr->ino = id == FILE_ID ? file_ino : id;
-    attr->nlink = 1;
+    attr->nlink = id == FILE_ID ? links : 1;
     attr->mode = id == FILE_ID ? FUSE_MODE_REG | 0644u : FUSE_MODE_DIR | 0755u;
     attr->size = id == FILE_ID ? served_from + served_size : 0;
 }
@@ -247,6 +254,10 @@ int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fus
             other();
         }
         return sizeof(entry);
+    case FUSE_TMPFILE:
+        k_memset(args->out, 0, args->max);
+        k_memcpy(args->out, &entry, sizeof(entry));
+        return (int)args->max;
     case FUSE_SETATTR:
         if (set->valid & FUSE_ATTR_SIZE) {
             served_cut(set->size);
@@ -549,6 +560,7 @@ static void serve_entry(uint64_t id, uint32_t seconds)
 {
     k_memset(&entry, 0, sizeof(entry));
     entry.nodeid = id;
+    entry.generation = generation;
     entry.entry_valid = seconds;
     if (id) {
         served_attr(id, &entry.attr);
@@ -996,11 +1008,133 @@ static void refused_then_expired(void)
     CHECK(!fs.kept && !fs.kept_count && !fuse_node_find(&fs, 1255), "and the rest at the unmount");
 }
 
+/** Let the last hold of the file go after a write-back that the daemon refuses
+ * and that no fsync tells. */
+static void refused_at_last(void)
+{
+    refused_write(-ENOSPC);
+    CHECK(fuse_writeback(file, &writer, 1) == -ENOSPC, "a write-back at the close");
+    refusal = 0;
+    fuse_wb_release(&writer);
+    fuse_put(&mnt, file);
+}
+
+/** Tell of the removal of "f", the file's name, by the daemon itself. */
+static void deleted_there(void)
+{
+    struct {
+        struct fuse_notify_delete_out out;
+        char name[8];
+    } gone;
+
+    k_memset(&gone, 0, sizeof(gone));
+    gone.out.parent = FUSE_ROOT;
+    gone.out.child = FILE_ID;
+    gone.out.namelen = 1;
+    k_strncpy((char *)(&gone.out + 1), "f", sizeof(gone.name));
+    CHECK(fuse_notify(&fs, FUSE_NOTIFY_DELETE, &gone, sizeof(gone)) == 0, "DELETE");
+}
+
 /** Whether nothing of the file is left here, so that the daemon has had its
  * FORGET and may free it. */
 static int file_gone(void)
 {
     return !fuse_node_find(&fs, FILE_ID) && !fs.kept && !fs.kept_count;
+}
+
+/** A file with no name left goes with its last hold, though its failure has
+ * been told by a close alone: one removed, or replaced by a rename, while it is
+ * open and its name is not kept; one whose two names, both kept, are removed;
+ * one made with none; one that the daemon says is removed, while it is open and
+ * after; and one that the daemon counts no link of. With one of its two names
+ * left it stays. */
+static void refused_with_no_name(void)
+{
+    struct vfs_stat st;
+    void *made = NULL;
+
+    begin(0);
+    serve_entry(FILE_ID, 0);
+    CHECK(fuse_unlink(&mnt, root, "f") == 0, "the removal of an open file");
+    refused_at_last();
+    CHECK(file_gone(), "a file removed while it was open is not kept");
+
+    begin(0);
+    serve_entry(FILE_ID, 0);
+    CHECK(fuse_rename(&mnt, root, "f", root, "g") == 0, "a rename to a name of the same file");
+    refused_at_last();
+    CHECK(fs.kept == file, "takes no name from it");
+    fuse_kept_drop(&fs);
+
+    links = 2;
+    begin(0);
+    fuse_put(&mnt, look_up(root, "f", FILE_ID, 60));
+    fuse_put(&mnt, look_up(root, "g", FILE_ID, 60));
+    CHECK(fuse_unlink(&mnt, root, "f") == 0, "the removal of one name of two");
+    refused_at_last();
+    fuse_names_drop(&fs);
+    CHECK(fs.kept == file && fs.kept_count == 1, "leaves a file that is kept");
+    begin(0);
+    fuse_put(&mnt, look_up(root, "f", FILE_ID, 60));
+    fuse_put(&mnt, look_up(root, "g", FILE_ID, 60));
+    CHECK(fuse_unlink(&mnt, root, "f") == 0 && fuse_unlink(&mnt, root, "g") == 0,
+          "the removal of both");
+    refused_at_last();
+    CHECK(file_gone(), "leaves one that is not");
+    links = 1;
+
+    served_cut(0);
+    serve_entry(FILE_ID, 0);
+    CHECK(fuse_create_open(&mnt, root, NULL, 0600, 2, &made) == 0, "a file made with no name");
+    file = made;
+    writer.node = file;
+    fuse_wb_open(&writer);
+    refused_at_last();
+    CHECK(file_gone(), "is not kept");
+
+    begin(0);
+    deleted_there();
+    refused_at_last();
+    CHECK(file_gone(), "nor is one the daemon removed while it was open");
+    refused_and_closed(0);
+    CHECK(fs.kept == file, "a file kept for its failure");
+    deleted_there();
+    CHECK(file_gone(), "goes when the daemon removes it");
+
+    begin(0);
+    links = 0;
+    fuse_attr_changed(file);
+    CHECK(fuse_getattr(&mnt, file, &st) == 0 && st.nlink == 0, "the daemon counts no link");
+    refused_at_last();
+    CHECK(file_gone(), "so the file is not kept");
+    links = 1;
+}
+
+/** The daemon gives the identity of a file kept for its failure to another
+ * file, by another generation, and to one of another type: each is found, and
+ * has no failure to tell. A notification of the kept one finds no node. */
+static void refused_then_replaced(void)
+{
+    struct fuse_notify_inval_inode_out out;
+    void *found = NULL;
+
+    refused_and_closed(0);
+    k_memset(&out, 0, sizeof(out));
+    out.ino = FILE_ID;
+    CHECK(fuse_notify(&fs, FUSE_NOTIFY_INVAL_INODE, &out, sizeof(out)) == -ENOENT,
+          "a node that only its failure holds has nothing to invalidate");
+    generation = 7;
+    file = look_up(root, "f", FILE_ID, 0);
+    CHECK(file && file->generation == 7 && !file->wb_fails && !fs.kept,
+          "a file of another generation");
+    fuse_put(&mnt, file);
+    generation = 0;
+    refused_and_closed(0);
+    serve_entry(FILE_ID, 0);
+    entry.attr.mode = FUSE_MODE_LINK | 0777u;
+    CHECK(fuse_lookup(&mnt, root, "f", &found) == 0 && !fs.kept, "a file of another type");
+    fuse_put(&mnt, found);
+    CHECK(file_gone(), "and each goes with its last hold");
 }
 
 /** Another thread closes the file, whose bytes the daemon takes only then. */
@@ -1081,6 +1215,8 @@ int main(void)
     }
     refused_write_back();
     refused_then_expired();
+    refused_with_no_name();
+    refused_then_replaced();
     overtaken_lookup();
     read_far();
     CHECK(kheap_host_blocks == blocks, "every block given back");

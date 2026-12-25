@@ -1125,13 +1125,23 @@ void fuse_cache_register(void)
 
 /* ---- The daemon's notifications ---- */
 
+/** The node `id` that a notification changes or reads, not held, or NULL. One
+ * that nothing but its failure keeps (`fuse_put`) has no attributes and takes
+ * no pages, as if it had ended. */
+static struct fuse_node *notified(struct fuse_fs *fs, uint64_t id)
+{
+    struct fuse_node *n = fuse_node_find(fs, id);
+
+    return n && !n->kept ? n : NULL;
+}
+
 /** INVAL_INODE: the node's attributes expire, and with an offset of 0 or
  * more its pages of the range go, all from there for a length of 0 or
  * less, and a link's target kept with its first page, as Linux's
  * `fuse_reverse_inval_inode`. */
 static int inval_inode(struct fuse_fs *fs, const struct fuse_notify_inval_inode_out *o)
 {
-    struct fuse_node *n = fuse_node_find(fs, o->ino);
+    struct fuse_node *n = notified(fs, o->ino);
     uint64_t from, to;
 
     if (!n) {
@@ -1152,10 +1162,10 @@ static int inval_inode(struct fuse_fs *fs, const struct fuse_notify_inval_inode_
 
 /**
  * INVAL_ENTRY and DELETE: the parent's attributes expire and the name goes
- * from the cache; DELETE's child, when the name names it, has its
- * attributes expire too, and a name of another node is -ENOENT, as Linux's
- * `fuse_reverse_inval_entry`. A parent the mount does not keep is -ENOENT,
- * and one that only the name held goes with it.
+ * from the cache; DELETE's child, unless the cache has the name for another
+ * node, which is -ENOENT, has a name less and its attributes expire too, as in
+ * Linux's `fuse_reverse_inval_entry`. A parent the mount does not keep is
+ * -ENOENT, and one that only the name held goes with it.
  */
 static int inval_entry(struct fuse_fs *fs, uint64_t parent, uint64_t child, const char *name)
 {
@@ -1166,10 +1176,14 @@ static int inval_entry(struct fuse_fs *fs, uint64_t parent, uint64_t child, cons
         return -ENOENT;
     }
     fuse_hold(NULL, dir);
-    if (fuse_name_find(dir, name, &n) > 0) {
+    if (fuse_name_find(dir, name, &n) <= 0 && child && (n = fuse_node_find(fs, child)) != NULL) {
+        fuse_hold(NULL, n);
+    }
+    if (n) {
         if (child && n->id != child) {
             rc = -ENOENT;
         } else if (child) {
+            fuse_name_gone(n);
             fuse_attr_changed(n);
         }
         fuse_put(NULL, n);
@@ -1190,7 +1204,7 @@ static int inval_entry(struct fuse_fs *fs, uint64_t parent, uint64_t child, cons
  */
 static int store(struct fuse_fs *fs, const struct fuse_notify_store_out *o)
 {
-    struct fuse_node *n = fuse_node_find(fs, o->nodeid);
+    struct fuse_node *n = notified(fs, o->nodeid);
     const char *src = (const char *)(o + 1);
     uint64_t off = o->offset, end = o->offset + o->size;
 
@@ -1231,7 +1245,7 @@ static int store(struct fuse_fs *fs, const struct fuse_notify_store_out *o)
  */
 static int retrieve(struct fuse_fs *fs, const struct fuse_notify_retrieve_out *o)
 {
-    struct fuse_node *n = fuse_node_find(fs, o->nodeid);
+    struct fuse_node *n = notified(fs, o->nodeid);
     struct fuse_notify_retrieve_in in;
     struct fuse_args args = {0};
     uint32_t num = o->size, total = 0, limit = fuse_conn_max_write(fs->conn);

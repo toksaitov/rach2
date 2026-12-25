@@ -154,7 +154,7 @@ struct fuse_node {
     int times_dirty;
     struct fuse_node *kept_next; /* on `fs->kept`, while `kept` */
     int kept;
-    int removed;     /* its last name has gone, so that no open can come */
+    int removed;     /* it has no name left here, or had none yet (`fuse_name_gone`) */
     int dir_busy;    /* a lookup or a read of this directory is under way */
     int advise_plus; /* a lookup has missed here since the last READDIRPLUS */
     char name[VFS_NAME_MAX + 1];
@@ -202,13 +202,18 @@ struct fuse_node *fuse_root(struct fuse_fs *fs);
  * last put takes the lock itself, and `mnt` is not used. */
 void fuse_hold(struct vfs_mount *mnt, void *node);
 /** Give a hold of `node` back. The last one ends the node, with a FORGET, but
- * for a file that has a failed write-back no fsync has told: the mount keeps
- * the last 256 of those, as Linux's inodes stay in memory, so that an open
- * after the next LOOKUP has the failure to tell. Its attributes and its pages
- * go meanwhile, as with a node that ends. */
+ * for a file with a name that has a failed write-back no fsync has told: the
+ * mount keeps the last 256 of those, as Linux's inodes stay in memory, so that
+ * an open after the next LOOKUP has the failure to tell. Its attributes and its
+ * pages go meanwhile, as with a node that ends. */
 void fuse_put(struct vfs_mount *mnt, void *node);
 /** End the nodes kept so, at the unmount. The caller holds the lock. */
 void fuse_kept_drop(struct fuse_fs *fs);
+/** Note that a name of `n`, which the caller holds under the lock, has gone.
+ * With the last one the daemon waits for the FORGET to free the file, so the
+ * node is not kept, and the list gives its hold back. The count of links is
+ * the one the daemon last gave, less the names that went since. */
+void fuse_name_gone(struct fuse_node *n);
 
 /** Take a hold on a node found in a read section of RCU, 0 when it is going;
  * and drop one that is not the last, 0 when it is. Without the lock. */
