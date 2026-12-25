@@ -852,12 +852,33 @@ static uint64_t pagecache_source_changes(struct mem_shrinker *s)
     return pc_changes();
 }
 
-/* The caches, which reclaim asks before the registered shrinkers. */
-#define CACHE_SOURCES 3
+/** The pages of mapped ext2 files that no entry maps, as a source. */
+static uint32_t unmapped_source(struct mem_shrinker *s, struct mem_shrink_control *sc)
+{
+    (void)s;
+    return filemap_scan(sc->want, sc->scan, &sc->scanned, &sc->same);
+}
+
+/** The count of the frames whose last user entry went, which such a page
+ * joins as it becomes one. */
+static uint64_t unmapped_source_changes(struct mem_shrinker *s)
+{
+    struct lru_counts lru;
+
+    (void)s;
+    lru_counts(&lru);
+    return lru.unmapped;
+}
+
+/* The caches, and the pages of mapped files that are on no list, the last,
+ * which reclaim asks before the registered shrinkers. */
+#define CACHE_SOURCES   4
+#define UNMAPPED_SOURCE 3
 static struct mem_shrinker cache_sources[CACHE_SOURCES] = {
     MEM_SHRINKER_INIT("bcache", NULL, bcache_source, bcache_source_changes),
     MEM_SHRINKER_INIT("filecache", NULL, filecache_source, filecache_source_changes),
-    MEM_SHRINKER_INIT("pagecache", NULL, pagecache_source, pagecache_source_changes)};
+    MEM_SHRINKER_INIT("pagecache", NULL, pagecache_source, pagecache_source_changes),
+    MEM_SHRINKER_INIT("unmapped", NULL, unmapped_source, unmapped_source_changes)};
 
 /* What the rounds of one batch of reclaim share: the entries each source
  * may look at; whether it may write back and sleep, kswapd's; whether the
@@ -950,9 +971,27 @@ static uint32_t source_ask(struct mem_shrinker *s, uint32_t want, uint32_t file,
     return freed;
 }
 
-/** The pages the cache source `i` of `cache_sources` holds, which reclaim
+/** The pages of mapped ext2 files that no entry maps, for their part of the
+ * file side's share, since nothing counts them: the frames the files' tables
+ * hold less the pages on the file lists, which are too many when a file without
+ * a table has pages there, and so an eighth of those frames at the least, by
+ * which the walk is asked and finds what there is. */
+static size_t unmapped_pages(void)
+{
+    struct shmem_counts files;
+    struct lru_counts lru;
+    size_t listed, least;
+
+    shmem_counts(&files);
+    lru_counts(&lru);
+    listed = lru.pages[LRU_INACTIVE_FILE] + lru.pages[LRU_ACTIVE_FILE];
+    least = files.disk / 8u;
+    return files.disk > listed + least ? files.disk - listed : least;
+}
+
+/** The pages the source `i` of `cache_sources` holds, which reclaim
  * counts with the file lists (`lru_file_share`), as /proc/meminfo counts
- * them in Buffers and Cached. */
+ * the caches' in Buffers and Cached. */
 static size_t cache_pages(int i)
 {
     switch (i) {
@@ -960,8 +999,10 @@ static size_t cache_pages(int i)
         return bcache_resident();
     case 1:
         return filecache_pages();
-    default:
+    case 2:
         return pc_resident();
+    default:
+        return unmapped_pages();
     }
 }
 
@@ -973,7 +1014,8 @@ static size_t cache_pages(int i)
  * heap's shrinker gives back, as Linux's allocator drains its per-CPU lists
  * (drain_all_pages) before it judges zone_reclaimable_pages against min. The
  * pages of mapped files that no entry maps are on no list: what the files hold
- * (`shmem_counts`) beyond the pages of files that the lists have. */
+ * (`shmem_counts`) beyond the pages of files that the lists have, locked ones
+ * among them, which is never too many. */
 static size_t reclaimable_frames(void)
 {
     struct lru_counts c;
@@ -987,7 +1029,7 @@ static size_t reclaimable_frames(void)
     if (lru_anon_reclaimable()) {
         n += c.pages[LRU_INACTIVE_ANON] + c.pages[LRU_ACTIVE_ANON];
     }
-    for (i = 0; i < CACHE_SOURCES; i++) {
+    for (i = 0; i < UNMAPPED_SOURCE; i++) {
         n += cache_pages(i);
     }
     shmem_counts(&files);
@@ -1051,17 +1093,19 @@ static void names_ask(void)
 }
 
 /**
- * Ask the caches and then each registered shrinker until `want` frames
- * came back, the page lists last; returns how many came back. While the
- * anonymous lists can be reclaimed (`lru_anon_reclaimable`), each cache is
- * asked for its part of the file side's share (`lru_file_share`, with
- * `a->equal`), by its size, and the page lists for their file lists' part
- * and the rest of `want` of their anonymous lists, so that every source of
- * the file side turns over at one rate, as Linux's page cache and its
- * buffers age on the same file lists. Otherwise the caches are asked in
- * their order for all of `want`, then the page lists' file lists, since
- * nothing is weighed against them. The name cache is asked first in a round
- * that may write, kswapd's (`names_ask`).
+ * Ask the caches, the unmapped pages of mapped files after them, and then each
+ * registered shrinker until `want` frames came back, the page lists last;
+ * returns how many came back. While the anonymous lists can be reclaimed
+ * (`lru_anon_reclaimable`), each of the first four is asked for its part of the
+ * file side's share (`lru_file_share`, with `a->equal`), by its size, and the
+ * page lists for their file lists' part and the rest of `want` of their
+ * anonymous lists, so that every source of the file side turns over at one
+ * rate, as Linux's page cache and its buffers age on the same file lists. Were
+ * the unmapped pages asked for all of `want`, a file that a program reads
+ * through a moving window would go while cold anonymous pages stood. Otherwise
+ * the four are asked in their order for all of `want`, then the page lists'
+ * file lists, since nothing is weighed against them. The name cache is asked
+ * first in a round that may write, kswapd's (`names_ask`).
  */
 static uint32_t sources_round(uint32_t want, struct reclaim_ask *a)
 {

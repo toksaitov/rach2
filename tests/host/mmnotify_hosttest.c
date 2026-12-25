@@ -36,20 +36,21 @@
  * counted under way across the notice (`mmn_change_begin`) and the first,
  * under the write lock, not. Below the min
  * mark, direct reclaim asks the shrinkers, the last registered first, for
- * what the caches did not give, one batch of 32 frames at most, and lets
- * none sleep; above it no one is asked. Two faults of one page interleaved
- * across a file's fill, which lets the regions' lock go, map it once, and a
- * device's page taken back during the device's call is asked for again.
- * The first fault of an object that asks it maps its whole region, up to
+ * what the caches did not give, one batch of 32 frames at most, and lets none
+ * sleep; above it no one is asked. The unmapped pages of mapped files are asked
+ * for their part of a batch while swap takes the rest. Two faults of one page
+ * interleaved across a file's fill, which lets the regions' lock go, map it
+ * once, and a device's page taken back during the device's call is asked for
+ * again. The first fault of an object that asks it maps its whole region, up to
  * the object's end, a batch at a time; a zap during a batch's calls maps
- * nothing of the batch, and a region cut short maps what remains. A zap
- * walk that waits for one space's lock zaps again a space that faulted the
- * object back in while it waited. The out-of-memory killer ends a process
- * whose space a reader holds past its end, and the next choice reaps the
- * space: its private pages are freed and its memfd's region removed, the
- * memfd's pages freed with it, while a disk file's shared region stays; the
- * choice after waits for the space no more. `--lock-only` runs the rows of
- * faults that let the regions' lock go, and the walk, alone.
+ * nothing of the batch, and a region cut short maps what remains. A zap walk
+ * that waits for one space's lock zaps again a space that faulted the object
+ * back in while it waited. The out-of-memory killer ends a process whose space
+ * a reader holds past its end, and the next choice reaps the space: its private
+ * pages are freed and its memfd's region removed, the memfd's pages freed with
+ * it, while a disk file's shared region stays; the choice after waits for the
+ * space no more. `--lock-only` runs the rows of faults that let the regions'
+ * lock go, and the walk, alone.
  *
  * Returns 0 when every row passes, 1 otherwise.
  */
@@ -177,16 +178,35 @@ uint32_t pc_changes(void)
     return 0;
 }
 
-/** Empty lists. */
+/* The pages on the file lists, the frames that mapped files hold, whether the
+ * anonymous lists can be reclaimed, and the frames that the files' unmapped
+ * pages were last asked for. */
+static size_t listed_files, held_files;
+static int swap_on;
+static uint32_t unmapped_asked;
+
+/** `listed_files` pages on the inactive file list, and no other. */
 void lru_counts(struct lru_counts *c)
 {
     k_memset(c, 0, sizeof(*c));
+    c->pages[LRU_INACTIVE_FILE] = listed_files;
 }
 
-/** No file has pages in memory. */
+/** `held_files` frames in the tables of mapped files. */
 void shmem_counts(struct shmem_counts *c)
 {
     k_memset(c, 0, sizeof(*c));
+    c->disk = held_files;
+}
+
+/** Nothing, and what it was asked for. */
+uint32_t filemap_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *same)
+{
+    (void)scan;
+    *scanned = 0;
+    *same = 0;
+    unmapped_asked = want;
+    return 0;
 }
 
 /** Nothing, from empty lists. */
@@ -200,21 +220,21 @@ uint32_t lru_shrink(uint32_t want, uint32_t file, uint32_t scan, int give_way, u
     return 0;
 }
 
-/** No swap, so the anonymous lists cannot be reclaimed and reclaim asks the
+/** Without swap the anonymous lists cannot be reclaimed and reclaim asks the
  * caches in their order. */
 int lru_anon_reclaimable(void)
 {
-    return 0;
+    return swap_on;
 }
 
-/** The whole batch to the file side, from empty lists; not reached while
+/** Half of the batch to the file side; not reached while
  * `lru_anon_reclaimable` says no. */
 uint32_t lru_file_share(size_t caches, int equal, size_t *lists)
 {
     (void)caches;
     (void)equal;
-    *lists = 0;
-    return LRU_SHARE_ONE;
+    *lists = listed_files;
+    return LRU_SHARE_ONE / 2u;
 }
 
 /** No working set to read back. */
@@ -668,6 +688,41 @@ static uint32_t drain(uintptr_t *taken, uint32_t most)
         taken[n++] = alloc_frame();
     }
     return n;
+}
+
+/** The pages of mapped files that no entry maps, half of the file side's here
+ * and the file side half of the batch, are asked for a quarter of it while swap
+ * takes the rest, for all of it when nothing else can, and for a part still
+ * when the lists have as many pages as the files hold. */
+static void unmapped_rows(void)
+{
+    static uintptr_t taken[FRAMES];
+    uint32_t n = drain(taken, FRAMES), i, batch;
+    size_t before = frame_free_count();
+
+    proc_a_cred.euid = 1000;
+    irq_on = in_call = 1;
+    batch = mem_wmark_high() - before < 32u ? (uint32_t)(mem_wmark_high() - before) : 32u;
+    held_files = 8192;
+    listed_files = 4096;
+    mem_balance();
+    check(unmapped_asked == batch, "without swap the unmapped pages are asked for a whole batch");
+    swap_on = 1;
+    mem_balance();
+    check(unmapped_asked == batch / 4u, "with swap for their part of the file side's share");
+    listed_files = held_files;
+    unmapped_asked = 0;
+    for (i = 0; i < 8u; i++) {
+        mem_balance();
+    }
+    check(unmapped_asked != 0 && unmapped_asked <= batch / 8u,
+          "and for a small part when the lists seem to have every page");
+    held_files = listed_files = 0;
+    swap_on = irq_on = in_call = 0;
+    proc_a_cred.euid = 0;
+    for (i = 0; i < n; i++) {
+        free_frame(taken[i]);
+    }
 }
 
 /** Direct reclaim, below the min mark, asks the shrinkers, the last
@@ -1148,6 +1203,7 @@ int main(int argc, char **argv)
     notify_rows();
     paging_rows();
     shrinker_rows();
+    unmapped_rows();
     lock_rows();
     whole_rows();
     walk_rows();

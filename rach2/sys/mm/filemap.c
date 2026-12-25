@@ -2446,7 +2446,8 @@ static struct dshare *dshare_walk_next(struct dshare_walk *w)
  * a large file, or the end of one of the processes that map a library. They are
  * on none of the page lists, which hold what an entry maps (lru.h), so that
  * `filemap_reclaim` never sees them, where Linux's page cache has them on its
- * lists as any other folio. A shrinker of their own walks the tables for them.
+ * lists as any other folio. Reclaim has a source of their own for them, which
+ * walks the tables (`filemap_scan`).
  */
 
 /* Where the walk goes on. Under `dshare_lock`, for a pass at its start and its
@@ -2461,11 +2462,10 @@ static struct idle_walk idle_next = {DSHARE_WALK_ALL, 0, 1, 0};
 
 /** The frames whose last entry went: without a new one no page has become one
  * that no entry maps. */
-static uint64_t idle_changes(struct mem_shrinker *s)
+static uint64_t idle_changes(void)
 {
     struct lru_counts c;
 
-    (void)s;
     lru_counts(&c);
     return c.unmapped;
 }
@@ -2536,32 +2536,32 @@ static uint32_t idle_record(struct dshare *ds, struct idle_walk *w, uint32_t wan
     return freed;
 }
 
-/** The shrinker's `scan`: one pass, from where the last one ended, over at most
- * `sc->scan` entries and records. `sc->same` is set by the pass that ends a
- * round which found nothing to take and during which no page lost its last
- * entry. Neither sleeps nor waits for a lock. */
-static uint32_t idle_scan(struct mem_shrinker *s, struct mem_shrink_control *sc)
+/** One pass, from where the last one ended. `*same` is set by the pass that
+ * ends a round over the records which found nothing to take and during which no
+ * page lost its last entry. */
+uint32_t filemap_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *same)
 {
     static const struct dshare_walk all = DSHARE_WALK_ALL;
-    uint32_t looks = sc->scan, freed = 0, flags;
+    uint32_t looks = scan, freed = 0, flags;
     struct idle_walk w;
     struct dshare *ds;
     int more;
 
+    *same = 0;
     flags = spin_lock_irqsave(&dshare_lock);
     w = idle_next;
     spin_unlock_irqrestore(&dshare_lock, flags);
-    while (freed < sc->want && looks != 0) {
+    while (freed < want && looks != 0) {
         ds = dshare_walk_next(&w.records);
         if (!ds) {
-            sc->same = !w.found && w.begun == idle_changes(s);
+            *same = !w.found && w.begun == idle_changes();
             w.records = all;
             w.made = 0;
             w.found = 0;
-            w.begun = idle_changes(s);
+            w.begun = idle_changes();
             break;
         }
-        freed += idle_record(ds, &w, sc->want - freed, &looks, &more);
+        freed += idle_record(ds, &w, want - freed, &looks, &more);
         if (more) {
             w.records.below = ds->made + 1u; /* the rest of its table */
         }
@@ -2571,16 +2571,8 @@ static uint32_t idle_scan(struct mem_shrinker *s, struct mem_shrink_control *sc)
     flags = spin_lock_irqsave(&dshare_lock);
     idle_next = w;
     spin_unlock_irqrestore(&dshare_lock, flags);
-    sc->scanned = sc->scan - looks;
+    *scanned = scan - looks;
     return freed;
-}
-
-static struct mem_shrinker idle_shrinker =
-    MEM_SHRINKER_INIT("unmapped", NULL, idle_scan, idle_changes);
-
-void filemap_init(void)
-{
-    mem_shrinker_register(&idle_shrinker);
 }
 
 int filemap_sync_mount(struct vfs_mount *mnt)

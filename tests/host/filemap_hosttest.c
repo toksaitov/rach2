@@ -70,12 +70,12 @@
  * and the file cache holds its frame once every entry is gone. A page that a
  * fault found and has yet to map stays, so that a write of the file reaches
  * the mapping the fault then makes. A page no entry maps, which the page lists
- * do not have, leaves through the shrinker of its own: under the file's lock,
+ * do not have, leaves by a walk of its own: under the file's lock,
  * taken only when free, and never one that an entry maps, a fault or a device
  * holds, or a store made dirty until a pass has written it. Its walk of a
  * file's pages goes on where it ended, also past a try of the lock that failed,
  * and a write-back pass rests with the lock let go once such a try has. With
- * --idle-only the rows of that shrinker run alone.
+ * --idle-only the rows of that walk run alone.
  *
  * A pass cleans a page as Linux's write-back does, while a writable mapping
  * lives: it takes write access from the shared mapping's entry, and not a
@@ -377,20 +377,13 @@ int rmap_mapped(uintptr_t phys)
     return reclaim_entries != 0;
 }
 
-/* The frames whose last entry went, and the shrinker that filemap.c made. */
+/* The frames whose last entry went. */
 static uint64_t reclaim_unmapped;
-static struct mem_shrinker *reclaim_shrinker;
 
 /** The lists' events, of which the walk reads one. */
 void lru_counts(struct lru_counts *c)
 {
     c->unmapped = reclaim_unmapped;
-}
-
-/** Keep the shrinker for the rows. */
-void mem_shrinker_register(struct mem_shrinker *s)
-{
-    reclaim_shrinker = s;
 }
 
 /** Count an eviction remembered. */
@@ -1802,23 +1795,19 @@ static void reclaim_rows(void)
 
 static struct vm_file *writeback_file(struct vfs_mount *mnt, struct open_file *ofd);
 
-/** Have the shrinker look for pages no entry maps, `scan` entries at most, with
+/** Have reclaim look for pages no entry maps, `scan` entries at most, with
  * the model frame in the file's pages and `held` holders of it besides them:
  * the frames that came back. */
 static uint32_t idle_gives(uint32_t scan, uint32_t held, int cached, int *same)
 {
-    struct mem_shrink_control sc;
-    uint32_t freed;
+    uint32_t freed, scanned;
 
-    k_memset(&sc, 0, sizeof(sc));
-    sc.want = 32;
-    sc.scan = scan;
     model_page = MODEL_FRAME;
     reclaim_cached = cached;
     reclaim_refs = 1u + reclaim_entries + held + (cached ? 1u : 0u);
     reclaim_remembered = 0;
-    freed = reclaim_shrinker->scan(reclaim_shrinker, &sc);
-    *same = sc.same;
+    freed = filemap_scan(32, scan, &scanned, same);
+    check(scanned <= scan, "a pass looks at no more than it was let");
     return freed;
 }
 
@@ -1972,19 +1961,17 @@ static void idle_rest_rows(struct vm_file *f)
     cpu_table[0].current = NULL;
 }
 
-/** The rows of the shrinker of the pages that no entry maps. */
+/** The rows of the walk for the pages that no entry maps. */
 static void idle_rows(void)
 {
     struct vfs_mount disk;
     struct open_file ofd;
     struct vm_file *f;
 
-    filemap_init();
     k_memset(&ofd, 0, sizeof(ofd));
     model_mount(&disk);
     f = writeback_file(&disk, &ofd);
-    if (!f || !reclaim_shrinker) {
-        check(0, "reclaim has a shrinker for the pages no entry maps");
+    if (!f) {
         return;
     }
     check(filemap_msync(f, 0) == 0, "the mapping's first store is written");

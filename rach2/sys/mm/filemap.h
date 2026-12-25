@@ -151,12 +151,17 @@ int filemap_disk_pages(const struct vm_file *f);
  */
 int filemap_reclaim(uintptr_t phys, int *freed);
 
-/** Have reclaim ask the ext2 files' pages in memory for those that no entry
- * maps any more, which the page lists do not hold (lru.h), before it asks the
- * lists: the shrinker `unmapped`, which takes such a page out of the file's
- * pages, once clean, under the same rules as `filemap_reclaim`. Called once at
- * boot, after `lru_init`. */
-void filemap_init(void);
+/**
+ * Give back up to `want` of the pages of ext2 files in memory that no entry
+ * maps any more, which the page lists do not hold (lru.h), looking at no more
+ * than `scan` entries of the files' tables: a clean one is taken out of the
+ * file's pages under the same rules as `filemap_reclaim`, and a dirty one is
+ * left to the flusher. `*scanned` is set to the entries looked at, and `*same`
+ * when a pass made at once would find nothing either, until an entry goes
+ * (`lru_counts`' `unmapped`). Returns the frames that came back. Neither sleeps
+ * nor waits for a file's lock. Reclaim's, as `filecache_scan` is.
+ */
+uint32_t filemap_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *same);
 
 /** Whether the file `ino` of `mnt` has resident pages for any private or shared
  * mapping, or dirty pages its last mapping left, which descriptor writes must

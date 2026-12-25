@@ -489,7 +489,6 @@ void init_paging(struct frame_map *map)
     kheap_init(kheap_size_for((uint64_t)_managed_frames * PAGE_SIZE, KVA_HEAP_SIZE));
     rmap_init(_frames_number); /* before the first user entry */
     lru_init(_frames_number);
-    filemap_init();
 }
 
 void frame_take_boot(uintptr_t frame)

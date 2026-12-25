@@ -161,12 +161,6 @@ __attribute__((weak)) int mem_frame_protected(uintptr_t phys)
     return 0;
 }
 
-/** Nothing asks a shrinker. */
-__attribute__((weak)) void mem_shrinker_register(struct mem_shrinker *s)
-{
-    (void)s;
-}
-
 /** No region. */
 __attribute__((weak)) vma_t *vm_find(vm_space_t *vm, uintptr_t addr)
 {
