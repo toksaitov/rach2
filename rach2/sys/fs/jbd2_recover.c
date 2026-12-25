@@ -790,8 +790,7 @@ static void revokes_settle(struct jbd2_table *t)
  * block outside the volume says nothing, since no tag may name it. */
 static int revokes_add(struct replay *r, uint32_t n)
 {
-    uint32_t most = r->vol->pages - r->log->by_block.pages - r->log->by_phys.pages;
-    uint32_t end = be32(r->head + JBD2_R_COUNT), at, before;
+    uint32_t most = r->vol->pages, end = be32(r->head + JBD2_R_COUNT), at, before;
     uint32_t bytes = r->super.incompat & JBD2_INCOMPAT_64BIT ? 8 : 4;
     struct jbd2_run run;
     int rc;

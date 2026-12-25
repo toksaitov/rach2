@@ -93,7 +93,10 @@ struct jbd2_volume {
     uint64_t first;      /* the superblock's s_first_data_block */
     uint64_t blocks;     /* the blocks of the volume */
     uint32_t block_size; /* a power of two from 1,024 to 65,536 */
-    uint32_t pages;      /* the most pages of 4 KiB its tables may take */
+    /* The most pages of 4 KiB that the two maps of the journal's blocks may
+     * take together, and as many again for the revokes, so that a journal in
+     * many pieces leaves its revokes their room. */
+    uint32_t pages;
 };
 
 /* What `map` answers for a run that holds no journal. */

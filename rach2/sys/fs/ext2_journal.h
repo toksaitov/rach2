@@ -16,9 +16,10 @@ struct jbd2;
  * `bcache_journal_room`: a step of a release takes 58 (`PUNCH_ROOM`). */
 #define EXT2_LOG_CALL 64u
 
-/* The most pages of 4 KiB the replay's tables may take: 8 MiB, which keep half
- * a million revokes, each a block of metadata freed since the last
- * checkpoint. */
+/* The most pages of 4 KiB that the replay's maps of the journal may take, and
+ * as many again for its revokes (`struct jbd2_volume`): 8 MiB each, which keep
+ * a journal of a quarter of a million pieces, and half a million revokes, each
+ * a block of metadata freed since the last checkpoint. */
 #define EXT2_LOG_PAGES 2048u
 
 /*

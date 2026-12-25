@@ -175,7 +175,7 @@ After an error the journal is as it was, and the volume needs `e2fsck`, which re
 
 ### Memory
 
-The tables are pages of 4 KiB under two levels of pages of pointers, since a kernel that has run for days has free pages and no long run of them. The caller bounds their number. A journal in more pieces, or with more revokes, than they hold is refused and left to `e2fsck`. The log is read 128 KiB at a time, or less when the heap has no such run.
+The tables are pages of 4 KiB under two levels of pages of pointers, since a kernel that has run for days has free pages and no long run of them. The caller bounds their number, for the maps of the journal's pieces and for the revokes each, so that a journal in many pieces leaves its revokes their room. One in more pieces, or with more revokes, than they hold is refused and left to `e2fsck`. The log is read 128 KiB at a time, or less when the heap has no such run.
 
 ## Limits
 

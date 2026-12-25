@@ -1436,7 +1436,8 @@ static void hostile_rows(void)
     }
 
     /* More revokes than the memory holds: refused when they are of different
-     * blocks, and none too many when they are of the same. */
+     * blocks, and none too many when they are of the same. The maps of the
+     * journal take all that they may, which leaves the revokes as much. */
     f = 1;
     for (same = 0; same < 3; same++) {
         maker_begin(m, &formats[f], 1, 9);
@@ -1452,13 +1453,13 @@ static void hostile_rows(void)
         maker_model(m, m->n);
         disk_make(&d, VOLUME, m->f->size);
         vol = disk_volume(&d);
-        vol.pages = 6 + 3 + 2;
+        vol.pages = 6;
         disk_load(&d, m->volume);
         maker_open(m, &log, &vol);
         rc = jbd2_recover(&vol, &log, JBD2_REPLAY, &out);
         if (same == 0) {
             CHECK(rc == -EFBIG && says(out.why, "memory") && d.events == 0,
-                  "revokes of %u blocks in 2 pages of them: %d", 30u * 45, rc);
+                  "revokes of %u blocks in 4 pages of them: %d", 30u * 45, rc);
         } else {
             CHECK(rc == 0 && maker_reached(m, d.bytes, 9 + 31), "revokes, kind %d: %d", same, rc);
             CHECK(out.revokes == 7500, "revokes, kind %d: %u read", same, out.revokes);
