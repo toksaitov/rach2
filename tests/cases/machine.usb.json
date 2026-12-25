@@ -1013,7 +1013,7 @@
     },
     {
       "case_id": "machine.usb.msi",
-      "behavior": "the controller's messages arrive and are counted on its vector, and the timer's pump finds none of their work",
+      "behavior": "the controller's messages arrive and are counted on its vector, and no pass over the stack finds work that none announced",
       "units": ["usb", "intrprobe"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
@@ -1215,7 +1215,7 @@
     },
     {
       "case_id": "machine.usb.msi-drop",
-      "behavior": "with `rach2.msidrop=3` the controller is silenced after three messages and the machine keeps typing on the timer's pump, which counts what it finds",
+      "behavior": "with `rach2.msidrop=3` the controller is silenced after three messages and the machine keeps typing on the USB thread's own polls, which count what they find",
       "units": ["usb", "intrprobe"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
@@ -1890,7 +1890,7 @@
         },
         {
           "assertion_id": "pulled",
-          "checks": "`usbdiskprobe hold`, with the stick pulled once it prints `USBDISKPROBE HOLDING`, reads the partition until a read answers EIO, then finds a cached listing and a read, a write and an open on the mount answer EIO, the disk and the mount gone from /proc/disk and the mount table, and the unmount refused while the file is open and done once it is closed, prints `USBDISKPROBE OK` and exits 0",
+          "checks": "`usbdiskprobe hold`, with the stick pulled once it prints `USBDISKPROBE HOLDING`, reads the partition until a read answers EIO, then finds a cached listing and a read, a write and an open on the mount answer EIO, the disk gone from /proc/disk, the mount listed and its root's attributes there until the unmount, and the unmount refused while the file is open and done once it is closed, prints `USBDISKPROBE OK` and exits 0",
           "source": "scenario"
         },
         {
@@ -2230,7 +2230,7 @@
         {"assertion_id": "shell", "checks": "the machine boots to the debug shell", "source": "scenario"},
         {
           "assertion_id": "unmounted",
-          "checks": "`usbdiskprobe hold`, with the hub pulled once it prints `USBDISKPROBE HOLDING`, reads the partition until a read answers EIO, then finds a cached listing and a read, a write and an open on the mount answer EIO, the disk and the mount gone from /proc/disk and the mount table, and the unmount refused while the file is open and done once it is closed, prints `USBDISKPROBE OK` and exits 0",
+          "checks": "`usbdiskprobe hold`, with the hub pulled once it prints `USBDISKPROBE HOLDING`, reads the partition until a read answers EIO, then finds a cached listing and a read, a write and an open on the mount answer EIO, the disk gone from /proc/disk, the mount listed and its root's attributes there until the unmount, and the unmount refused while the file is open and done once it is closed, prints `USBDISKPROBE OK` and exits 0",
           "source": "scenario"
         },
         {

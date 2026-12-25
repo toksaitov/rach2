@@ -11,19 +11,19 @@
  *
  * * With a USB device and messages, which is the ordinary boot: the
  *   controller's vector has taken at least two interrupts for those reports,
- *   more than the one a kernel that never ends the interrupt takes; and the
- *   timer's pump has found none of the work they carry, so the fallback
- *   count is zero. A controller may take several reports on one interrupt,
- *   so the reports are counted where they arrive and the interrupts are not
- *   required to match them.
+ *   more than the one a kernel that never ends the interrupt takes; and no
+ *   pass over the USB stack has found work that no interrupt announced, so
+ *   the fallback count is zero. A controller may take several reports on one
+ *   interrupt, so the reports are counted where they arrive and the
+ *   interrupts are not required to match them.
  * * With `rach2.nomsi`: the message vector has no line at all, since no
  *   handler takes it and it has taken nothing; the controller's PCI line,
  *   listed as `IO-APIC`, or `PIC` on a machine without one, with the
  *   controller's name, has taken at least two for the reports; and the
  *   fallback count is zero because the line brought the work.
  * * With `rach2.msidrop=N`: the controller was silenced after N messages, so
- *   the vector's count is exactly N and the timer's pump has been finding
- *   the work since, which is what the fallback count is for.
+ *   the vector's count is exactly N and the USB thread's own polls have
+ *   been finding the work since, which is what the fallback count is for.
  * * With no USB device on the machine: nothing sends a message, so the
  *   vector's count is zero, or it has no line where no controller took a
  *   vector, and the fallback count is zero. The timer's own
@@ -303,8 +303,8 @@ static int usb_devices(const char *kind, int *reports)
  * that goes down or up on a report of its own, and the shell has read the
  * five keys typed, so the keyboards have delivered five at least.
  *
- * The reports arrive through the controller's interrupts or the timer's
- * pump, while this yields between readings; none of the readings is
+ * The reports arrive through the controller's interrupts or the USB
+ * thread's polls, while this yields between readings; none of the readings is
  * counted, and the suite's wait for this program's word bounds a machine on
  * which they never arrive.
  */
@@ -413,7 +413,7 @@ static void judge(int native, int vector, int fallback, int line, int devices)
 
     if (native) {
         if (fallback != 0) {
-            fail("the timer's pump found work the messages or the line should have brought");
+            fail("the USB thread found work the messages or the line should have brought");
         }
     } else if (find(cmdline, "rach2.nomsi") >= 0) {
         if (vector >= 0) {
@@ -430,7 +430,7 @@ static void judge(int native, int vector, int fallback, int line, int devices)
             fail("the controller sent a different number of messages than it was allowed");
         }
         if (fallback <= 0) {
-            fail("the timer's pump found nothing after the messages stopped");
+            fail("the USB thread found nothing after the messages stopped");
         }
     } else if (devices == 0) {
         if (vector > 0) {
@@ -444,7 +444,7 @@ static void judge(int native, int vector, int fallback, int line, int devices)
             fail("the controller's vector took one interrupt or none for the reports");
         }
         if (fallback != 0) {
-            fail("the timer's pump found work the messages should have brought");
+            fail("the USB thread found work the messages should have brought");
         }
     }
 }
@@ -466,7 +466,7 @@ PROBE_SP_ENTRY;
  * audio suite's business. On the ordinary boot the controller's vector must
  * have taken at least two interrupts for the reports the suite's input made;
  * one message and no more is what a kernel that never ends the interrupt at
- * the processor takes, while the machine goes on typing on the timer's pump.
+ * the processor takes, while the machine goes on typing on the timer's looks.
  * A device has one report transfer outstanding, which the stack queues again
  * only after it has taken the report before, and the event that completes it
  * raises an interrupt of its own; so three reports or more cannot all arrive

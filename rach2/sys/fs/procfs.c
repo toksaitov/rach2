@@ -6756,10 +6756,10 @@ static void ap_str_width(struct procfs_text *t, const char *s, int width)
  * of the handlers, separated by commas. A vector given back
  * (`isr_free_vector`) has no handler and no line, whatever it counted, as
  * Linux 6.12 skips a descriptor with no action. Then
- * SPU, the count of the APIC's spurious vector, and FBK, the times the
- * timer's drain of the USB controllers found work with no USB interrupt
- * pending (`usb_fallback_count`): work an interrupt should have announced,
- * or one still in transit. Fields are separated by spaces, as BusyBox's
+ * SPU, the count of the APIC's spurious vector, and FBK, the passes over the
+ * USB controllers that found work with no USB interrupt pending
+ * (`usb_fallback_count`): work an interrupt should have announced, or one
+ * still in transit. Fields are separated by spaces, as BusyBox's
  * powertop reads them.
  */
 static int procfs_gen_interrupts(struct procfs_text *t)
