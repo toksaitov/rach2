@@ -627,6 +627,30 @@ static int gd_write_freed(struct ext2_mount *em, uint32_t g, int how)
     return rc == -EIO && !ext2_failed(em) ? 0 : rc;
 }
 
+/** Count one more free block or inode of group `g`, whose bit was just cleared,
+ * in the count `which`, EXT2_GD_FREE_BLOCKS or EXT2_GD_FREE_INODES: 1, or 0
+ * with the count as it was and reported to the mount's policy, when that is all
+ * the group has already. Such a count was wrong before the free, and with one
+ * past the size the volume would be refused at its next mount. The caller holds
+ * the group's lock. */
+static int gd_count_freed(struct ext2_mount *em, uint32_t g, int which)
+{
+    uint32_t count = ext2_gd_count(ext2_gd(em, g), which), most = em->ipg;
+
+    if (which == EXT2_GD_FREE_BLOCKS) {
+        most = ext2_group_blocks(em, g);
+    } else if (em->inodes - g * em->ipg < most) {
+        most = em->inodes - g * em->ipg;
+    }
+    if (count >= most) {
+        klog(KLOG_WARN, "ext2", "group %d: its free count is wrong: run e2fsck", (int)g);
+        ext2_mark_error(em);
+        return 0;
+    }
+    ext2_gd_count_set(ext2_gd(em, g), which, count + 1);
+    return 1;
+}
+
 /** Whether group `g`'s bitmap that `which` names is damaged or cannot be read,
  * for a free, which then leaves what it would clear taken: 1 once that was
  * reported (`bitmap_of`, `ext2_read_reclaim`), and 0 otherwise. The caller
@@ -1123,15 +1147,13 @@ static int block_free(struct ext2_mount *em, ext2_blk_t b)
 {
     int how = ext2_em_strict(em) ? WRITE_THROUGH : WRITE_AFTER;
     uint32_t g, i;
-    uint8_t *gd;
-    int rc;
+    int rc, freed = 0;
 
     if (!ext2_data_block_ok(em, b)) {
         block_free_refused(em, b, 0);
         return -EIO;
     }
     g = ext2_group_of(em, b, &i);
-    gd = ext2_gd(em, g);
     if (ext2_group_held(em, g)) {
         ext2_group_lock(em, g);
     } else {
@@ -1154,11 +1176,11 @@ static int block_free(struct ext2_mount *em, ext2_blk_t b)
         return 0;
     }
     if (rc == 0) {
-        ext2_gd_count_set(gd, EXT2_GD_FREE_BLOCKS, ext2_gd_count(gd, EXT2_GD_FREE_BLOCKS) + 1);
+        freed = gd_count_freed(em, g, EXT2_GD_FREE_BLOCKS);
         rc = gd_write_freed(em, g, how);
     }
     if (rc == 0) {
-        ext2_count_blocks(em, 1, 0);
+        ext2_count_blocks(em, freed, 0);
     }
     ext2_group_unlock(em, g);
     return rc;
@@ -1490,7 +1512,7 @@ int ext2_inode_bit_free(struct ext2_mount *em, uint32_t ino, int was_dir)
     uint32_t g = (ino - 1) / em->ipg;
     uint32_t i = (ino - 1) % em->ipg;
     uint8_t *gd;
-    int rc, fresh, noted = !em->journal && !ext2_em_strict(em);
+    int rc, fresh, freed = 0, noted = !em->journal && !ext2_em_strict(em);
 
     if (ino < em->first_ino || ino > em->inodes) {
         klog(KLOG_WARN, "ext2", "free of inode %d, which is reserved or past the count", (int)ino);
@@ -1524,14 +1546,14 @@ int ext2_inode_bit_free(struct ext2_mount *em, uint32_t ino, int was_dir)
     if (rc == 0) {
         uint32_t dirs = ext2_gd_count(gd, EXT2_GD_DIRS);
 
-        ext2_gd_count_set(gd, EXT2_GD_FREE_INODES, ext2_gd_count(gd, EXT2_GD_FREE_INODES) + 1);
+        freed = gd_count_freed(em, g, EXT2_GD_FREE_INODES);
         if (was_dir && dirs > 0) {
             ext2_gd_count_set(gd, EXT2_GD_DIRS, dirs - 1);
         }
         rc = gd_write_freed(em, g, WRITE_THROUGH);
     }
     if (rc == 0) {
-        ext2_count_inodes(em, 1);
+        ext2_count_inodes(em, freed);
     }
     ext2_group_unlock(em, g);
     return rc;
@@ -1780,8 +1802,7 @@ static int punch_free_now(struct ext2_mount *em, struct ext2_node *n, struct pun
 
     while (list->count > 0) {
         uint32_t g, bit, first = list->blocks[0];
-        uint8_t *gd;
-        int freed = 0, left = 0, skip, err;
+        int freed = 0, cleared = 0, left = 0, skip, err;
 
         if (!ext2_data_block_ok(em, first)) {
             block_free_refused(em, first, 0);
@@ -1789,7 +1810,6 @@ static int punch_free_now(struct ext2_mount *em, struct ext2_node *n, struct pun
             continue;
         }
         g = ext2_group_of(em, first, &bit);
-        gd = ext2_gd(em, g);
         ext2_group_fetch(em, first);
         err = bit_lock(em, g, EXT2_BLOCK_BITMAP, bit, 0);
         if (err != 0) {
@@ -1821,11 +1841,11 @@ static int punch_free_now(struct ext2_mount *em, struct ext2_node *n, struct pun
                 rc = rc != 0 ? rc : err;
                 continue;
             }
-            ext2_gd_count_set(gd, EXT2_GD_FREE_BLOCKS, ext2_gd_count(gd, EXT2_GD_FREE_BLOCKS) + 1);
-            freed++;
+            freed += gd_count_freed(em, g, EXT2_GD_FREE_BLOCKS);
+            cleared = 1;
         }
         list->count = left;
-        if (freed) {
+        if (cleared) {
             err = gd_write_freed(em, g, WRITE_AFTER);
 
             rc = rc != 0 ? rc : err;

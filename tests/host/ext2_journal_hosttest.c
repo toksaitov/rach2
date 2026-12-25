@@ -453,8 +453,9 @@ static const struct shape fours[] = {
     {"sparse_super2", 4096, 16, "has_journal,filetype,extent,sparse_super2", &vfs_ext4_type, 512,
      0},
 };
-#define FOURS     ((int)(sizeof(fours) / sizeof(fours[0])))
-#define FOUR_LIST 5 /* "metadata_csum" */
+#define FOURS        ((int)(sizeof(fours) / sizeof(fours[0])))
+#define FOUR_SUMLESS 3 /* "all but sums" */
+#define FOUR_LIST    5 /* "metadata_csum" */
 
 /** Read the file `path` whole into new memory, its length into `*bytes`. */
 static uint8_t *image_read(const char *path, uint64_t *bytes)
@@ -1496,7 +1497,40 @@ static void damaged_later(const struct shape *s)
     free(made);
 }
 
-/** What only a volume with checksums shows. */
+/** A volume whose descriptors say that every block and inode of a group is
+ * free, more than there are: a removal counts none past the group's size, so
+ * that the volume mounts again, and marks it for `e2fsck`. */
+static void counts_wrong(const struct shape *s)
+{
+    uint8_t *made = volume_make(s), *gd;
+    uint32_t g;
+
+    row_begin(made, s->name);
+    recording = 0;
+    step = "wrong counts";
+    went(volume_mount(s->type, 0, ""), "the mount");
+    name_make(mnt.root, "a", 50000);
+    attr_give(mnt.root, "a", 600);
+    went(volume_unmount(), "the unmount");
+    gd = disk + (s->block == 1024 ? 2048 : s->block);
+    for (g = 0; g < rd32(disk + SB) / rd32(disk + SB + 40); g++, gd += rd16(disk + SB + 254)) {
+        gd[12] = (uint8_t)s->group;
+        gd[13] = (uint8_t)(s->group >> 8);
+        gd[14] = (uint8_t)rd32(disk + SB + 40);
+        gd[15] = 0;
+    }
+    went(volume_mount(s->type, 0, "errors=continue"), "a mount");
+    name_remove(mnt.root, "a", 0);
+    check(strstr(records, ": its free count is wrong: run e2fsck") != 0, "nothing is said: %s",
+          records);
+    went(volume_unmount(), "its unmount");
+    check((rd16(disk + SB + 58) & 2) != 0, "the volume is not marked");
+    went(volume_mount(s->type, 0, ""), "the mount after it");
+    went(volume_unmount(), "the last unmount");
+    free(made);
+}
+
+/** What checksums show, and what they would hide. */
 static void sums_rows(void)
 {
     int i;
@@ -1506,6 +1540,7 @@ static void sums_rows(void)
         shared_row(&fours[i], !(i & 1));
         damaged_later(&fours[i]);
     }
+    counts_wrong(&fours[FOUR_SUMLESS]);
 }
 
 /**
