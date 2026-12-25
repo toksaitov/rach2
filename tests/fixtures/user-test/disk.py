@@ -32,7 +32,6 @@ then starts a machine that writes to an overlay of it.
 """
 
 import os
-import re
 import shutil
 import sys
 import tempfile
@@ -77,15 +76,6 @@ def recovery():
     raise generations.Failed("%s has no recovery image" % IMAGES)
 
 
-def fill(disk):
-    """Give the root image on the data partition of `disk` every block of its
-    4 GiB, as nix/boot/stage.sh leaves it: the mke2fs that made the partition
-    from a directory left its zeros as holes."""
-    start = re.search(r"(?m)^\S+disk5 : start= *(\d+)", generations.run("sfdisk", "-d", disk))
-    generations.run("debugfs", "-w", "-R", "fallocate %s 0 %d" % (generations.IMAGE, 2 ** 20 - 1),
-                    "%s?offset=%d" % (disk, int(start.group(1)) * 512))
-
-
 def install(work, disk, system):
     """Start `disk`, make `system`'s root image the candidate's, boot it and
     commit it, and write the result to `disk`."""
@@ -125,7 +115,6 @@ def main(args):
         more = [os.path.realpath(path) for path in args[1:]]
         made = generations.build_disk(work, {"system": system, **{path: path for path in more}},
                                       "system", more, menu(work), "4G", int(given["-m"]), "ext4")
-        fill(made)
         install(work, made, system)
         os.replace(made, disk)
     except (generations.Failed, OSError) as e:
