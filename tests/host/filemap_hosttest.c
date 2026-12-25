@@ -72,7 +72,10 @@
  * the mapping the fault then makes. A page no entry maps, which the page lists
  * do not have, leaves through the shrinker of its own: under the file's lock,
  * taken only when free, and never one that an entry maps, a fault or a device
- * holds, or a store made dirty until a pass has written it.
+ * holds, or a store made dirty until a pass has written it. Its walk of a
+ * file's pages goes on where it ended, also past a try of the lock that failed,
+ * and a write-back pass rests with the lock let go once such a try has. With
+ * --idle-only the rows of that shrinker run alone.
  *
  * A pass cleans a page as Linux's write-back does, while a writable mapping
  * lives: it takes write access from the shared mapping's entry, and not a
@@ -266,6 +269,15 @@ void vfs_node_untry(const struct vfs_ref *ref)
     file_locked--;
 }
 
+/* The clock, which the rows of a pass's rest move. */
+static uint64_t model_ticks;
+
+/** The model's tick. */
+uint64_t tick_count(void)
+{
+    return model_ticks;
+}
+
 /* Reclaim's view of the model frame: the region of its first record, the
  * entries that map it, its references, those of the entries among them,
  * whether the file cache's is one, and the evictions remembered. */
@@ -340,17 +352,22 @@ int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
     return 1;
 }
 
-/** The walk of a table, whose first page alone the model has: one look at it,
- * under the file's lock. */
+/* The page of the table that the model frame is; those before it are holes. */
+static uint32_t model_at;
+
+/** The walk of a table, which has the model frame alone, as page `model_at`:
+ * one look for each entry, under the file's lock. */
 uintptr_t shmem_next(struct shmem *sh, uint32_t *pgoff, uint32_t *looks)
 {
     (void)sh;
     check(file_locked > 0, "a table is walked under the file's lock");
-    if (*pgoff != 0 || *looks == 0 || model_page == 0) {
-        return 0;
+    for (; *pgoff <= model_at && *looks != 0; ++*pgoff) {
+        --*looks;
+        if (*pgoff == model_at && model_page) {
+            return model_page;
+        }
     }
-    --*looks;
-    return model_page;
+    return 0;
 }
 
 /** Whether an entry maps the model frame. */
@@ -1191,12 +1208,6 @@ static int model_fsync(struct open_file *ofd)
     return mapped != 0 ? mapped : rc != 0 ? rc : kept;
 }
 
-/** The clock, which no row reads. */
-uint64_t tick_count(void)
-{
-    return 0;
-}
-
 /** The age of written stores, which no row reads. */
 void vfs_writeback_aged(struct vfs_mount *mnt, uint64_t born)
 {
@@ -1832,8 +1843,8 @@ static void idle_page_rows(struct vm_file *f)
     check(idle_gives(16, 0, 0, &same) == 0 && model_page != 0 && same,
           "one an entry maps is left to the page lists, and nothing is left to look at");
     reclaim_entries = 0;
-    check(idle_gives(16, 1, 0, &same) == 0 && model_page != 0,
-          "one a fault found and has yet to map stays");
+    check(idle_gives(16, 1, 0, &same) == 0 && model_page != 0 && !same,
+          "one a fault found and has yet to map stays and is looked at again");
     model_pinned = 1;
     check(idle_gives(16, 0, 0, &same) == 0 && model_page != 0 && !same,
           "one a device holds stays and is looked at again");
@@ -1842,6 +1853,15 @@ static void idle_page_rows(struct vm_file *f)
     check(idle_gives(16, 0, 0, &same) == 0 && model_page != 0 && !same && file_locked == 1,
           "a file whose lock is held is passed over and looked at again");
     file_locked = 0;
+}
+
+/** Nor does a dirty page go before a pass has written it, or any page through a
+ * mapping of the file, `f`, that is on its way out. */
+static void idle_dirty_rows(struct vm_file *f)
+{
+    struct dshare *ds = ((struct filemap *)f)->ds;
+    int same;
+
     check(f->mkwrite(f, 0, MODEL_FRAME) == 0 && dshare_dirty(ds) == 1, "a store marks the page");
     check(idle_gives(16, 0, 0, &same) == 0 && model_page != 0 && !same && dshare_dirty(ds) == 1,
           "a dirty page stays until it is written");
@@ -1870,8 +1890,86 @@ static void idle_walk_rows(void)
           "one during which a page lost its last entry asks for another");
     check(idle_gives(16, 0, 0, &same) == 0 && same, "which finds nothing");
     reclaim_entries = 0;
-    check(idle_gives(1, 0, 0, &same) == 0 && idle_gives(16, 0, 0, &same) == 1,
-          "a pass whose looks run out in a file has the next one go on there");
+}
+
+/** The walk keeps its place in the pages of the file of `f` past a pass that
+ * finds the file's lock held: it goes on behind the 40 holes before the one
+ * page there, 16 looks at a time, though every second pass is refused, as
+ * beside a write-back. */
+static void idle_place_row(struct vm_file *f)
+{
+    struct dshare *ds = ((struct filemap *)f)->ds;
+    uint32_t i, freed = 0;
+    int same;
+
+    model_at = 40;
+    ds->sh.npages = 41;
+    for (i = 0; i < 5; i++) {
+        file_locked = (int)(i % 2u);
+        freed += idle_gives(16, 0, 0, &same);
+        check(!same, "a walk under way asks for another pass");
+    }
+    check(freed == 1 && file_locked == 0,
+          "a pass that finds the file's lock held costs the walk of its pages nothing");
+    model_at = 0;
+    ds->sh.npages = 1;
+}
+
+/* The rests of write-back passes for reclaim. */
+static int turns;
+
+/** Count a pass's rest, which finds the file's lock free. */
+void mem_reclaim_turn(void)
+{
+    turns++;
+    check(file_locked == 0, "a pass rests with the file's lock let go");
+}
+
+/** Reclaim asks for pages while a pass writes one, two ticks on. */
+static void idle_in_pass(void)
+{
+    int same;
+
+    model_ticks += 2;
+    check(idle_gives(16, 0, 0, &same) == 0 && !same, "a pass's file is passed over");
+}
+
+/** A tick passes while a pass writes, and reclaim asks for nothing. */
+static void ticks_in_pass(void)
+{
+    model_ticks += 2;
+}
+
+/** The rests of a pass over the page of `f`, dirty again, with `hook` run
+ * while it writes the page. */
+static int pass_turns(struct vm_file *f, void (*hook)(void))
+{
+    turns = 0;
+    model_page = MODEL_FRAME;
+    check(f->mkwrite(f, 0, MODEL_FRAME) == 0, "a store marks the page once more");
+    model_write_hook = hook;
+    check(filemap_msync(f, 0) == 0 && !model_write_hook, "and a pass writes it");
+    return turns;
+}
+
+/** A write-back pass, which holds the file's lock but for the instants between
+ * its words, rests without it once reclaim has found it held. */
+static void idle_rest_rows(struct vm_file *f)
+{
+    static struct process self;
+
+    cpu_table[0].current = &self;
+    ((struct filemap *)f)->ds->wanted = 0;
+    check(pass_turns(f, ticks_in_pass) == 0, "a pass that reclaim has not met goes on");
+    check(pass_turns(f, idle_in_pass) == 1, "one whose lock reclaim found held rests");
+    check(pass_turns(f, ticks_in_pass) == 0, "once for each time it was asked");
+    ((struct filemap *)f)->ds->wanted = 1;
+    check(pass_turns(f, NULL) == 0, "and not in its first two ticks");
+    self.file_locks = 1;
+    check(pass_turns(f, idle_in_pass) == 0, "nor for a caller that holds a file's lock itself");
+    self.file_locks = 0;
+    ((struct filemap *)f)->ds->wanted = 0;
+    cpu_table[0].current = NULL;
 }
 
 /** The rows of the shrinker of the pages that no entry maps. */
@@ -1891,7 +1989,10 @@ static void idle_rows(void)
     }
     check(filemap_msync(f, 0) == 0, "the mapping's first store is written");
     idle_page_rows(f);
+    idle_dirty_rows(f);
     idle_walk_rows();
+    idle_place_row(f);
+    idle_rest_rows(f);
     check(filemap_resident() == 1, "and the pages the files hold are counted");
     model_page = 0;
     f->release(f);
@@ -3367,6 +3468,11 @@ static void device_noexec(void)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && __builtin_strcmp(argv[1], "--idle-only") == 0) {
+        idle_rows();
+        printf("filemap-hosttest: idle pages: %s\n", fails ? "fail" : "pass");
+        return fails != 0;
+    }
     if (argc == 2 && __builtin_strcmp(argv[1], "--refusal-only") == 0) {
         refusal_retry();
         printf("filemap-hosttest: refusal retry: %s\n", fails ? "fail" : "pass");

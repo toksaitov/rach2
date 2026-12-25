@@ -277,6 +277,15 @@ struct mem_shrinker {
 #define MEM_SHRINKER_INIT(name, shrink, scan, changes) \
     {(shrink), NULL, (name), (scan), (changes), {0, 0}, {0, 0}, {0, 0, 0, 0, 0, 0, 0}, NULL, 0}
 
+/**
+ * Sleep until the next tick, for a thread that takes a lock again and again
+ * which reclaim takes only when it is free, a file's in a long write-back, and
+ * has let it go: kswapd and the threads that reclaim for themselves then find
+ * it free. No signal ends the sleep. The caller holds no lock that reclaim
+ * needs and no spinlock; with interrupts off it returns at once.
+ */
+void mem_reclaim_turn(void);
+
 /** Register `s`, which reclaim then asks after the caches, the later
  * registered first; `s` must not be registered already. */
 void mem_shrinker_register(struct mem_shrinker *s);

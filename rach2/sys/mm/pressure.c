@@ -311,8 +311,9 @@ static uint32_t refuse_count, refuse_held;
 /* Throttled allocators sleep on `throttle_wq` until kswapd's next
  * productive batch moves `kswapd_progress`, the free count reaches the min
  * watermark, or their time is up. A process sleeps its memory.high penalty
- * on `high_wq`, which only the timer ends. */
-static wait_queue_t throttle_wq, high_wq;
+ * on `high_wq`, and one that rests for reclaim (`mem_reclaim_turn`) on
+ * `turn_wq`, which only the timer ends. */
+static wait_queue_t throttle_wq, high_wq, turn_wq;
 static volatile uint32_t kswapd_progress;
 
 /* The tick, its low 32 bits, until which the frames just above the reserve
@@ -1537,6 +1538,25 @@ static void reclaim_throttle(uint32_t ticks, int refused)
     psi_memstall_leave(&pflags);
 }
 
+/** Whether the tick `*arg` has come; `mem_reclaim_turn`'s condition. */
+static int turn_done(void *arg)
+{
+    return tick_count() >= *(const uint64_t *)arg;
+}
+
+void mem_reclaim_turn(void)
+{
+    uint64_t until;
+
+    if (!current_proc || !kirq_enabled() || in_interrupt()) {
+        return;
+    }
+    until = tick_count() + 1u;
+    (void)proc_wait_set(until, 0, 0, 0);
+    (void)wq_wait_event_nointr(&turn_wq, turn_done, &until);
+    (void)proc_wait_set(0, 0, 0, 0);
+}
+
 /** Wake kswapd, unless it is awake already or the last RECLAIM_RETRIES
  * turns in a row gave nothing back, as Linux's wakeup_kswapd leaves a node
  * whose `kswapd_failures` reached MAX_RECLAIM_RETRIES to direct reclaim.
@@ -2700,6 +2720,7 @@ void mem_start(void)
     wait_queue_init_named(&kswapd_wq, "kswapd_wq");
     wait_queue_init_named(&throttle_wq, "reclaim_throttle_wq");
     wait_queue_init_named(&high_wq, "memcg_high_wq");
+    wait_queue_init_named(&turn_wq, "reclaim_turn_wq");
     wait_queue_init_named(&shrinkers_wq, "shrinkers_wq");
     mutex_init(&oom_lock, "oom_lock");
     mutex_init(&oom_adjust_lock, "oom_adjust");

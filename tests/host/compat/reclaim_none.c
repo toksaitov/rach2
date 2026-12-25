@@ -76,6 +76,10 @@ int mem_reclaim_tiny(void)
     return 0;
 }
 
+/** Reclaim never finds a lock held, so that no pass rests for it. */
+__attribute__((weak)) void mem_reclaim_turn(void)
+{}
+
 /** No entry maps the frame. */
 int rmap_unmap(uintptr_t phys, int *freed)
 {
