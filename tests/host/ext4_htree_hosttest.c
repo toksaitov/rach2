@@ -369,6 +369,11 @@ int ext2_tx_forget(struct ext2_mount *m, ext2_blk_t blk)
     return 0;
 }
 
+int ext2_tx_untake(struct ext2_mount *m, ext2_blk_t blk)
+{
+    return ext2_tx_forget(m, blk);
+}
+
 int ext2_tx_data(struct ext2_mount *m, const struct ext2_node *n, uint64_t from, uint64_t len)
 {
     (void)m;

@@ -300,6 +300,15 @@ int ext2_tx_forget(struct ext2_mount *mount, ext2_blk_t blk)
     return 0;
 }
 
+int ext2_tx_untake(struct ext2_mount *mount, ext2_blk_t blk)
+{
+    (void)blk;
+    if (mount->journal && tx.depth == 0) {
+        broken("a block given back in no handle");
+    }
+    return 0;
+}
+
 int ext2_tx_data(struct ext2_mount *mount, const struct ext2_node *n, uint64_t from, uint64_t len)
 {
     (void)mount;

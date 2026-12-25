@@ -310,6 +310,21 @@ int ext2_tx_forget(struct ext2_mount *em, ext2_blk_t blk)
     return rc;
 }
 
+/** Block `blk`, which the caller's handle took from the allocator, goes back to
+ * it in the same handle (`jbd2_untake`): it needs no room, so that it cannot be
+ * refused for a commit that waits. Asked before the block's bit is cleared. The
+ * caller holds no buffer. 0, also without a journal, or -errno. */
+int ext2_tx_untake(struct ext2_mount *em, ext2_blk_t blk)
+{
+    struct ext2_tx *tx;
+
+    if (!em->journal) {
+        return 0;
+    }
+    tx = tx_need(em, "the return of a block");
+    return tx ? jbd2_untake(&tx->handle, blk) : -EIO;
+}
+
 /** The `len` bytes of file `n` from `from` on, in blocks or below a size that
  * the caller's handle gives the file, are on the disk before that handle's
  * commit, so that no stop leaves the file with what stood there before them.

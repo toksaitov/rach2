@@ -1024,6 +1024,33 @@ static void reserve_row(void)
     end();
 }
 
+/** Blocks that a handle takes and gives back need no room for a revoke, which a
+ * transaction that a commit waits for does not give: one that was made in the
+ * handle, which the commit leaves out, and one that was not changed. */
+static void untake_row(void)
+{
+    struct jbd2_handle h;
+    uint32_t blocks;
+
+    row = "untake";
+    begin(1024, 1024, 1024, 4);
+    start(&h, 2, 0);
+    CHECK(change(&h, 0, 0) == 0, "a change refused");
+    blocks = J.running->nblocks;
+    CHECK(change(&h, 9, 1) == 0 && J.running->nblocks == blocks + 1, "a new block refused");
+    J.running->state = JBD2_TX_CLOSING;
+    CHECK(jbd2_extend(&h, 0, 1) == 1, "void: a transaction that closes gives room");
+    CHECK(jbd2_untake(&h, 9) == 0 && jbd2_untake(&h, 10) == 0, "a block's return refused");
+    CHECK(J.running->nblocks == blocks && J.running->nrevokes == 0 && !record_of(9),
+          "%u blocks and %u revokes after it", (unsigned)J.running->nblocks,
+          (unsigned)J.running->nrevokes);
+    J.running->state = JBD2_TX_RUNNING;
+    live.use[9] = FREE;
+    CHECK(change(&h, 10, 1) == 0, "no room for a block in place of the one given back");
+    jbd2_stop(&h);
+    end();
+}
+
 /** Give back every transaction of an aborted journal, the oldest first. */
 static void drop_all(void)
 {
@@ -1573,6 +1600,7 @@ int main(int argc, char **argv)
         room_row();
         untaken_row();
         reserve_row();
+        untake_row();
         again_row();
         again_fault_row();
         damaged_row();

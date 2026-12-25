@@ -683,23 +683,27 @@ static int forget_locked(struct jbd2_handle *h, struct jbd2_block *jb, uint64_t 
     return 0;
 }
 
-/* The hold ends a write of older bytes under way, since a write holds its
- * buffer, and `bcache_journal_drop` calls off the later ones. A block the cache
- * lacks has neither. */
-int jbd2_forget(struct jbd2_handle *h, uint64_t blk)
+/** `jbd2_forget`, or with `taken` `jbd2_untake`. The hold ends a write of older
+ * bytes under way, since a write holds its buffer, and `bcache_journal_drop`
+ * calls off the later ones. A block the cache lacks has neither. */
+static int block_leave(struct jbd2_handle *h, uint64_t blk, int taken)
 {
     struct jbd2 *j = h->j;
     uint32_t shift = buffer_shift(j);
     uint32_t at = ((uint32_t)blk & ((1u << shift) - 1u)) * j->block_size;
+    struct jbd2_block *jb;
     struct bbuf *b = 0;
     uint32_t flags;
-    int rc;
+    int rc = 0;
 
     if (bcache_cached(j->dev, blk >> shift)) {
         b = bcache_get(j->dev, blk >> shift);
     }
     flags = spin_lock_irqsave(&j->lock);
-    rc = forget_locked(h, b ? block_find(b, at) : 0, blk);
+    jb = b ? block_find(b, at) : 0;
+    if (!taken || (jb && block_joined(h, jb))) {
+        rc = forget_locked(h, jb, blk);
+    }
     spin_unlock_irqrestore(&j->lock, flags);
     if (b) {
         if (rc == 0) {
@@ -711,6 +715,16 @@ int jbd2_forget(struct jbd2_handle *h, uint64_t blk)
         handle_fault(h, "no room left for a revoke");
     }
     return rc;
+}
+
+int jbd2_forget(struct jbd2_handle *h, uint64_t blk)
+{
+    return block_leave(h, blk, 0);
+}
+
+int jbd2_untake(struct jbd2_handle *h, uint64_t blk)
+{
+    return block_leave(h, blk, 1);
 }
 
 /* ---- the data of files ---- */

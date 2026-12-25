@@ -751,6 +751,14 @@ int ext2_tx_forget(struct ext2_mount *mount, ext2_blk_t blk)
     return 0;
 }
 
+/** What the allocator gives back in the handle that took it needs nothing. */
+int ext2_tx_untake(struct ext2_mount *mount, ext2_blk_t blk)
+{
+    (void)mount;
+    (void)blk;
+    return 0;
+}
+
 int ext2_tx_data(struct ext2_mount *mount, const struct ext2_node *n, uint64_t from, uint64_t len)
 {
     (void)mount;

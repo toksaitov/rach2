@@ -11,7 +11,7 @@ ext3 and ext4 write each change of their metadata to a journal, a file of the vo
 1. It takes the locks of its files and directories, and holds no buffer.
 2. `jbd2_start` opens a handle with room for the most blocks it may change and the most it may free.
 3. For each change it holds the buffer, asks leave with `jbd2_access` before the first byte changes, makes the change, and says so with `jbd2_dirty`. Both name a range inside one block of the volume.
-4. `jbd2_forget` frees a metadata block. `jbd2_data_add` names a range of a file that must be on the disk before the transaction commits.
+4. `jbd2_forget` frees a metadata block, and `jbd2_untake` gives back one that the same handle took, which needs no room. `jbd2_data_add` names a range of a file that must be on the disk before the transaction commits.
 5. `jbd2_stop` closes the handle. With `sync` set it asks for the commit and waits for nothing.
 
 A call whose work has no bound asks for more with `jbd2_extend`, which gives it at once or refuses. When it is refused, the call brings the volume to a point where it is whole, closes its handle and opens the next.
@@ -61,6 +61,7 @@ A block is copied to the log some time after its transaction closed. A handle of
 A metadata block that is freed may next be a file's data, which no log has. A replay that found an older copy of it in the log would write that over the file. `jbd2_forget` therefore revokes the block in its transaction, and calls off the writes of its older bytes before it returns, since they too would come after the file's.
 
 * A block made and freed in one transaction needs no revoke: no log has it. After a revoke of it was taken back in that transaction an older copy may be there, and it needs one again.
+* A block that a call takes and gives back when it fails (`jbd2_untake`) needs none either, whatever it was before: it was given out only once its free was committed, with the revoke. So the return asks for no room, which a transaction that closes does not give.
 * A block that is metadata again in the same transaction has its revoke taken back, since the log is about to get its new bytes. A revoke in an older transaction may stay, for it hides no copy of a younger one.
 * Until the free is committed, a replay does need the older copy. When its bytes were not in their place yet, the transaction that has them therefore stays in `j->placing`, and the log's tail before it, until the transaction of the free is committed.
 * The driver judges the number before it asks (`ext2_tx_forget`). A damaged directory may name a block of an inode table: forgotten, it would lose what other files have changed there, in this transaction and in a replay of older ones.

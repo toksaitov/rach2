@@ -257,6 +257,13 @@ void jbd2_dirty(struct jbd2_handle *h, struct bbuf *b, uint32_t at, uint32_t len
  */
 int jbd2_forget(struct jbd2_handle *h, uint64_t blk);
 
+/** Block `blk`, which was taken in `h`, is given back in it: the running
+ * transaction no longer logs it if it did. It needs no revoke and so no room,
+ * which a transaction that closes has not: whoever freed the block last revoked
+ * its older copies, and that is committed, since no block is given out before.
+ * The caller holds no buffer. 0, or `j->error`. */
+int jbd2_untake(struct jbd2_handle *h, uint64_t blk);
+
 /** The bytes [`first`, `last`] of file `file` are to be on the disk before
  * `h`'s transaction commits, since it names blocks new to them. 0 or
  * -ENOMEM. */

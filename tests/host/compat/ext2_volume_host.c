@@ -561,6 +561,16 @@ int ext2_tx_forget(struct ext2_mount *em, ext2_blk_t blk)
     return 0;
 }
 
+int ext2_tx_untake(struct ext2_mount *em, ext2_blk_t blk)
+{
+    (void)blk;
+    if (em->journal && tx.depth == 0) {
+        tx_none++;
+        return -EIO;
+    }
+    return 0;
+}
+
 int ext2_tx_data(struct ext2_mount *em, const struct ext2_node *n, uint64_t from, uint64_t len)
 {
     (void)n;

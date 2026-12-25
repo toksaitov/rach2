@@ -467,6 +467,7 @@ static int tx_refused, fenced_seen;
 /* The leaves of a move that a handle still has room for, -1 for as many as its
  * share of the cache has: the transaction gives no more without a wait. */
 static long tx_tight = -1;
+static int tx_waits; /* a commit waits for the handle, so no more room is given */
 
 /* Whether the machine is short of memory: at each leave the cache gives up all
  * that no handle keeps there. */
@@ -502,6 +503,9 @@ int ext2_tx_begin(struct ext2_mount *em, struct ext2_tx *t, uint32_t blocks, uin
 int ext2_tx_more(struct ext2_mount *em, uint32_t blocks, uint32_t revokes)
 {
     (void)em;
+    if (tx_waits) {
+        return 1;
+    }
     if (tx_tight >= 0 && tx_tight-- == 0) {
         tx_tight = (long)(tx.used % 5);
         return 1;
@@ -612,6 +616,16 @@ int ext2_tx_forget(struct ext2_mount *em, ext2_blk_t blk)
     tx.forgot++;
     tx_forgets++;
     return 0;
+}
+
+int ext2_tx_untake(struct ext2_mount *em, ext2_blk_t blk)
+{
+    (void)blk;
+    if (!em->journal) {
+        return 0;
+    }
+    tx_none += tx.depth == 0;
+    return tx.depth == 0 ? -EIO : 0;
 }
 
 int ext2_tx_data(struct ext2_mount *em, const struct ext2_node *n, uint64_t from, uint64_t len)
@@ -2242,25 +2256,33 @@ static struct ext2_node *file_kept(struct ext2_node *n, const uint8_t *kept)
 }
 
 /** Make change `which` with failure `k` of kind `kind`, 0 memory, 1 a read, 2 a
- * leave and 3 the first leave for a block,  on the volume `kept`: the file is
- * as it was, or the journal is aborted and the node fenced. Whether there were
- * so many to fail. */
+ * leave and 3 the first leave for a block, and 4 and 5 as 0 and 1 while a
+ * commit waits for the handle, on the volume `kept`: the file is as it was,
+ * with no block taken that it lacks, or the journal is aborted and the node
+ * fenced. Whether there were so many to fail. */
 static int failure_judge(struct ext2_node **held, int which, int kind, int k, const uint8_t *kept)
 {
-    static const char *const kinds[] = {"allocation", "read", "leave", "first leave"};
+    static const char *const kinds[] = {"allocation",
+                                        "read",
+                                        "leave",
+                                        "first leave",
+                                        "allocation in a closing transaction",
+                                        "read in a closing transaction"};
     struct ext2_node *n = *held = file_kept(*held, kept);
     char what[90];
     int rc, met;
 
     journal.error = 0;
     snprintf(what, sizeof(what), "%s, %s %d", failing[which], kinds[kind], k);
+    tx_waits = kind >= 4;
+    kind = kind >= 4 ? kind - 4 : kind;
     heap_left = kind == 0 ? k : -1;
     reads_left = kind == 1 ? k : -1;
     tx_left = kind == 2 ? k : -1;
     tx_first = kind == 3 ? k : -1;
     tx_poor = kind == 1;
     rc = failing_make(n, which);
-    tx_poor = 0;
+    tx_poor = tx_waits = 0;
     met = kind == 0 ? heap_left == 0 : kind == 1 ? reads_left < 0 : tx_refused;
     heap_left = reads_left = tx_left = tx_first = -1;
     tx_refused = 0;
@@ -2289,8 +2311,8 @@ static void failures_each(struct ext2_node **held, int which, const uint8_t *kep
 {
     int kind, k;
 
-    for (kind = 0; kind < 4; kind++) {
-        int by = which == 6 && kind > 0 ? 29 : 1; /* of each of a thousand nodes */
+    for (kind = 0; kind < (which == 0 ? 6 : 4); kind++) { /* the one with new nodes */
+        int by = which == 6 && kind > 0 ? 29 : 1;         /* of each of a thousand nodes */
 
         for (k = 0; k < 9000 && failure_judge(held, which, kind, k, kept); k += by) {
             memcpy(&table, was, sizeof(table));

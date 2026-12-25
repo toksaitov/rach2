@@ -1245,6 +1245,7 @@ void ext2_tx_end(struct ext2_tx *tx);
 int ext2_tx_access(struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t len, int fresh);
 int ext2_tx_dirty(struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t len);
 int ext2_tx_forget(struct ext2_mount *em, ext2_blk_t blk);
+int ext2_tx_untake(struct ext2_mount *em, ext2_blk_t blk);
 int ext2_tx_data(struct ext2_mount *em, const struct ext2_node *n, uint64_t from, uint64_t len);
 void ext2_tx_note(struct ext2_mount *em, struct ext2_node *n, int data);
 uint32_t ext2_tx_tid(const struct ext2_mount *em);

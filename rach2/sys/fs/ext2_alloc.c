@@ -1808,7 +1808,7 @@ void ext2_group_fetch(struct ext2_mount *em, ext2_blk_t hint)
  * or that a mount that writes nothing cannot make, leaves a lost block for
  * e2fsck, logged as `ext2: block B: not freed after its operation failed`. With
  * a journal the block may have been written as metadata in the caller's handle,
- * so the journal forgets it first (`ext2_tx_forget`), or it stays taken;
+ * so the journal gives that up first (`ext2_tx_untake`), or it stays taken;
  * a fault it met was reported where it arose, by the reader, the write
  * funnel (`ext2_write_owned`) or `block_free_refused`, and a failed write is
  * recorded as one. The caller holds no group's lock.
@@ -1818,10 +1818,7 @@ void ext2_block_unwind(struct ext2_mount *em, ext2_blk_t b)
     int rc = -EROFS;
 
     if (ext2_writes(em)) {
-        rc = ext2_tx_more(em, 0, 1);
-        if (rc == 0) {
-            rc = ext2_tx_forget(em, b);
-        }
+        rc = ext2_tx_untake(em, b);
         if (rc == 0) {
             ext2_group_fetch(em, b);
             rc = block_free(em, b);

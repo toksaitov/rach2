@@ -819,6 +819,11 @@ int ext2_tx_forget(struct ext2_mount *m, ext2_blk_t blk)
     return 0;
 }
 
+int ext2_tx_untake(struct ext2_mount *m, ext2_blk_t blk)
+{
+    return ext2_tx_forget(m, blk);
+}
+
 /* Whether no handle takes a name for the commit's data. */
 static int data_refused;
 
