@@ -576,25 +576,31 @@ class Fresh(Files):
     wrote; and the whole file is there from the first commit after its
     close."""
 
-    def lacks(self, reader, found, path):
+    def spared(self, path, want):
+        """The bytes of the file `path` that may be zeros while transaction
+        `want` is the last on the disk: none, unless a class below says so."""
+        return range(0)
+
+    def lacks(self, reader, found, path, want):
         """The first byte of the file `path` below its size that no record of
-        its own covers, or None."""
+        its own covers and that is not spared, or None."""
         ino, size = found[path][:2]
         data = reader.data(reader.inode(ino)[3], size)
-        return next((at for at in range(0, size, replay.RECORD)
-                     if data.count(0, at, at + replay.RECORD) == replay.RECORD), None)
+        spared = self.spared(path, want)
+        return next((at for at in range(0, size, replay.RECORD) if at not in spared and
+                     data.count(0, at, at + replay.RECORD) == replay.RECORD), None)
 
-    def whole_below(self, reader, found):
+    def whole_below(self, reader, found, want):
         """The faults of files that are not whole below their size."""
         out = []
         for path in found:
-            at = self.lacks(reader, found, path)
+            at = self.lacks(reader, found, path, want)
             if at is not None:
                 out.append("%s of %d bytes has zeros at byte %d" % (path, found[path][1], at))
         return out
 
     def after(self, reader, found, cut, want):
-        out = self.whole_below(reader, found)
+        out = self.whole_below(reader, found, want)
         for at, (path, ino, size) in self.told("closed"):
             there = found.get(path[len("/v"):])
             if at <= cut and (there is None or there[:2] != (int(ino), int(size))):
@@ -649,7 +655,22 @@ class Growing(Fresh):
     """Files that get blocks ahead of their small writes: they are the file's
     while it grows, and none is left behind the end of a file that was closed,
     stood idle for some turns of the flusher or was open when the volume got
-    full."""
+    full. One of them is cut in the middle: the block of the new end goes to the
+    disk with zeros behind that end before the transaction with the new size
+    commits, as Linux's ordered mode writes it (ext4_block_truncate_page), so
+    until then the file may have its old size and those zeros."""
+
+    def __init__(self, run):
+        super().__init__(run)
+        self.halves = {}
+        for _, (path, ino, size) in self.told("halved"):
+            size, bsize = int(size), run.vol.bsize
+            cut = max((n for n, now, _ in self.states(int(ino)) if now == size), default=0)
+            self.halves[path[len("/v"):]] = cut, range(size, -(-size // bsize) * bsize)
+
+    def spared(self, path, want):
+        cut, zeros = self.halves.get(path, (0, range(0)))
+        return zeros if want < cut else range(0)
 
     @staticmethod
     def behind(runs, size, bsize):
@@ -737,7 +758,7 @@ class Runs(Fresh):
         out.update({b: self.RUNS + n for n, b in enumerate(late)})
         return out
 
-    def whole_below(self, reader, found):
+    def whole_below(self, reader, found, want):
         out = []
         bs = self.run.vol.bsize
         for _, (form, path, _) in self.told("form"):

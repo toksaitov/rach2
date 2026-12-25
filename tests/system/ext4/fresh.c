@@ -232,6 +232,7 @@ void growing_load(void)
         grow(f, 1, 40);
         finish(&f[CLOSED]);
         f[CUT].size = f[CUT].size / RECORD / 2 * RECORD;
+        say("ext2cut: did halved %s %lu %ld\n", f[CUT].name, inode(&f[CUT]), f[CUT].size);
         require(ftruncate(f[CUT].fd, f[CUT].size) == 0, "ftruncate");
         require(fsync(f[SYNCED].fd) == 0, "fsync");
         for (i = 0; i < 40; i++) {
