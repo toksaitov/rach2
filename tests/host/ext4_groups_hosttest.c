@@ -1,0 +1,719 @@
+/*
+ * ext4_groups_hosttest.c: the first use of a group, and the checksums of the
+ * bitmaps, by the allocators of the ext2 driver on ext4 volumes
+ * (rach2/sys/fs/ext2_alloc.c, ext4_csum.c), which the host's mke2fs makes.
+ *
+ * host-tools: mke2fs e2fsck
+ * host-deps: tests/host/compat/command_host.c tests/host/compat/fixdir_host.c
+ * host-deps: tests/host/compat/ext2_volume_host.c
+ * host-deps: tools/etude/capture.c tools/etude/posix/exec.c
+ * host-deps: tools/etude/posix/keeper.c tools/etude/posix/process.c
+ * host-cflags: -I tools/etude/include
+ * host-deps: rach2/sys/fs/ext2xattr.c rach2/sys/fs/posixacl.c
+ * host-deps: rach2/sys/fs/ext2_alloc.c rach2/sys/fs/ext2_batch.c
+ * host-deps: rach2/sys/fs/ext2_check.c rach2/sys/fs/ext2_dir.c
+ * host-deps: rach2/sys/fs/ext2_file.c rach2/sys/fs/ext2_acl.c
+ * host-deps: rach2/sys/fs/ext2_admit.c rach2/sys/fs/ext2_inode.c
+ * host-deps: rach2/sys/fs/ext2_map.c rach2/sys/fs/ext2_meta.c
+ * host-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
+ * host-deps: rach2/sys/fs/ext2_path.c rach2/sys/fs/ext2_super.c
+ * host-deps: rach2/sys/fs/ext2_journal.c rach2/sys/fs/jbd2_recover.c
+ * host-deps: rach2/sys/fs/ext2_xattr_ops.c
+ * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_none.c
+ * host-deps: rach2/sys/fs/ext2_sync.c
+ * host-deps: rach2/sys/fs/ext2_orphan.c rach2/sys/fs/crc32c.c
+ * host-deps: rach2/sys/fs/ext4_extents.c rach2/sys/fs/ext4_htree.c
+ * host-deps: rach2/sys/fs/ext4_hash.c rach2/sys/fs/ext4_csum.c
+ * host-deps: rach2/sys/fs/ext2.c rach2/sys/fs/bcache.c rach2/sys/fs/fatcommon.c
+ * host-deps: rach2/sys/block/chain.c rach2/sys/fs/sleeplock.c
+ * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
+ * host-deps: tests/host/compat/ids_root.c tests/host/compat/walkseq_host.c
+ * host-deps: tests/host/compat/buffer_kernel.c
+ * host-deps: tests/host/compat/blockmax_host.c
+ * host-deps: tests/host/compat/pressure_host.c tests/host/compat/atomic_host.c
+ * host-deps: tests/host/compat/frames_host.c tests/host/compat/mutex_none.c
+ * host-deps: tests/host/compat/kirq_on.c tests/host/compat/kirq_none.c
+ * host-deps: tests/host/compat/fsize_none.c tests/host/compat/spin_none.c
+ * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/rcu_none.c
+ * host-deps: tests/host/compat/dcache_none.c tests/host/compat/psi_none.c
+ * host-deps: tests/host/compat/jbd2_abort_host.c
+ * host-deps: tests/host/compat/filemap_none.c
+ *
+ * Each volume has small groups, most of which mke2fs has only marked as never
+ * used, and the test fills all that such a mark says nothing of, the bitmaps
+ * and the slots of the inode tables, with bytes that would be damage. The
+ * journal is the model of ext2_volume_host.h.
+ *
+ * fill: files are made until neither an inode nor a block is left, and removed,
+ * on volumes of each form; e2fsck judges them on the way.
+ *
+ * marks: a file takes its own group alone.
+ *
+ * damage: a bitmap with a bad checksum and a descriptor that contradicts it;
+ * the driver must say so once and go to another group.
+ *
+ * failures: the first file of a group is made while one allocation, one read or
+ * one leave of the journal fails, each in turn.
+ *
+ * Each group runs alone with --NAME-only. The test includes no hosted header,
+ * as ext2_hosttest.c does not.
+ */
+#include "ext2_volume_host.h"
+#include "command_host.h"
+#include "fixdir_host.h"
+
+/* ---- the volumes ---- */
+
+/* What mke2fs makes: the block size, the features beside FEATURES, the blocks
+ * of a group, the groups of a flexible one, or 0, and the inodes. */
+struct shape {
+    const char *name;
+    int block;
+    const char *features;
+    int group, flex, inodes;
+};
+
+#define FEATURES "none,has_journal,ext_attr,filetype,sparse_super,large_file,extent,extra_isize"
+#define SUMS     ",metadata_csum"
+
+static const struct shape shapes[] = {
+    {"4K", 4096, SUMS, 512, 0, 256},
+    {"4K, 64 bits", 4096, SUMS ",64bit", 512, 0, 256},
+    {"4K, flexible", 4096, SUMS ",64bit,flex_bg,resize_inode", 512, 4, 256},
+    {"4K, a seed", 4096, SUMS ",metadata_csum_seed,flex_bg,orphan_file", 1024, 8, 256},
+    {"4K, flexible, no sums", 4096, ",flex_bg", 512, 4, 256},
+    {"2K, flexible", 2048, SUMS ",64bit,flex_bg", 1024, 4, 256},
+    {"1K", 1024, SUMS, 1024, 0, 256},
+    {"1K, flexible", 1024, SUMS ",64bit,flex_bg,resize_inode", 1024, 4, 256},
+};
+#define SHAPES ((int)(sizeof(shapes) / sizeof(shapes[0])))
+
+/** The shape called `name`. */
+static const struct shape *shape_named(const char *name)
+{
+    int i;
+
+    for (i = 0; i < SHAPES - 1 && strcmp(shapes[i].name, name) != 0; i++) {
+    }
+    return &shapes[i];
+}
+
+#define OLD 0xA5 /* what the disk held before, wherever nobody has written */
+
+/* The marks of a group in its descriptor. */
+#define NO_INODES 1u
+#define NO_BLOCKS 2u
+
+/** Store the 16 bits `v` at `p`. */
+static void wr16(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
+
+/** The bytes of a group's descriptor on the volume `v`. */
+static uint32_t v_desc_bytes(const uint8_t *v)
+{
+    return rd32(v + SB + 96) & 0x80 ? rd16(v + SB + 254) : 32;
+}
+
+/** The descriptor of group `g` of `v`. */
+static uint8_t *v_desc(uint8_t *v, uint32_t g)
+{
+    return v + (unsigned long)(rd32(v + SB + 20) + 1) * v_block(v) + g * v_desc_bytes(v);
+}
+
+/** The groups of `v`. */
+static uint32_t v_groups(const uint8_t *v)
+{
+    uint32_t per = rd32(v + SB + 32);
+
+    return (rd32(v + SB + 4) - rd32(v + SB + 20) + per - 1) / per;
+}
+
+/** The block that the 32 bits at byte `which` of group `g`'s descriptor name:
+ * its block bitmap at 0, its inode bitmap at 4 and its inode table at 8. */
+static uint8_t *v_table(uint8_t *v, uint32_t g, int which)
+{
+    return v + (unsigned long)rd32(v_desc(v, g) + which) * v_block(v);
+}
+
+/** The seed of the checksums of `v`. */
+static uint32_t v_seed(const uint8_t *v)
+{
+    return rd32(v + SB + 96) & 0x2000 ? rd32(v + SB + 624) : slow_crc(~0u, v + SB + 104, 16);
+}
+
+/** Make the checksum of group `g`'s descriptor right in `v`, and with `bitmaps`
+ * those of its bitmaps in it. */
+static void v_seal(uint8_t *v, uint32_t g, int bitmaps)
+{
+    static const uint8_t none[2];
+    uint32_t bytes = v_desc_bytes(v), sum, i;
+    uint8_t *gd = v_desc(v, g), number[4];
+
+    for (i = 0; bitmaps && i < 2; i++) {
+        sum = slow_crc(v_seed(v), v_table(v, g, (int)i * 4), rd32(v + SB + 32 + i * 8) / 8);
+        wr16(gd + 24 + i * 2, sum);
+        if (bytes >= 64) {
+            wr16(gd + 56 + i * 2, sum >> 16);
+        }
+    }
+    wr32(number, g);
+    sum = slow_crc(slow_crc(slow_crc(v_seed(v), number, 4), gd, 30), none, 2);
+    wr16(gd + 30, slow_crc(sum, gd + 32, bytes - 32));
+}
+
+/** Fill in `v` the bitmaps that were never written, and the blocks of the inode
+ * tables behind the inodes used, with OLD. The groups with a mark. */
+static int v_spoil(uint8_t *v)
+{
+    uint32_t bs = v_block(v), ipg = rd32(v + SB + 40), per = bs / 256, g, used, at;
+    int marked = 0;
+
+    if (!(rd32(v + SB + 100) & 0x400)) {
+        return 0;
+    }
+    for (g = 0; g < v_groups(v); g++) {
+        const uint8_t *gd = v_desc(v, g);
+
+        if (rd16(gd + 18) & NO_BLOCKS) {
+            memset(v_table(v, g, 0), OLD, bs);
+        }
+        if (rd16(gd + 18) & NO_INODES) {
+            memset(v_table(v, g, 4), OLD, bs);
+        }
+        used = rd16(gd + 18) & NO_INODES ? 0 : ipg - rd16(gd + 28);
+        at = (used + per - 1) / per;
+        memset(v_table(v, g, 8) + (unsigned long)at * bs, OLD, (ipg / per - at) * bs);
+        marked += (rd16(gd + 18) & 3) != 0;
+    }
+    return marked;
+}
+
+/** A volume of the shape `s` in new memory, which becomes the size of the
+ * disk. */
+static uint8_t *made(const struct shape *s)
+{
+    const char *path = fix_path("made.img");
+    char bs[16], per[16], flex[16], inodes[16], features[256], out[2048];
+    const char *argv[] = {host_tool_path("mke2fs"),
+                          "-qF",
+                          "-text4",
+                          "-I256",
+                          "-Jsize=4",
+                          "-Elazy_itable_init=1,root_owner=0:0",
+                          "-b",
+                          bs,
+                          "-g",
+                          per,
+                          s->flex ? flex : "-q",
+                          "-N",
+                          inodes,
+                          "-O",
+                          features,
+                          path,
+                          s->block == 4096 ? "32M" : "16M",
+                          0};
+    uint8_t *v;
+
+    snprintf(bs, sizeof(bs), "%d", s->block);
+    snprintf(per, sizeof(per), "%d", s->group);
+    snprintf(flex, sizeof(flex), "-G%d", s->flex);
+    snprintf(inodes, sizeof(inodes), "%d", s->inodes);
+    snprintf(features, sizeof(features), FEATURES "%s", s->features);
+    remove(path);
+    if (host_command(argv, 0, 0, out, sizeof(out)) != 0) {
+        printf("ext4_groups_hosttest: mke2fs failed for %s: %s\n", s->name, out);
+        exit(1);
+    }
+    v = file_read(path, &disk_bytes);
+    free(disk);
+    disk = memory(disk_bytes);
+    dev.sector_count = disk_bytes / 512;
+    return v;
+}
+
+/* ---- the files ---- */
+
+static uint8_t bytes[1 << 20];
+
+/** Make file `i` in the root with `size` bytes, or open it: 0 with its bytes
+ * written, or the error of the call that failed. */
+static int file_make(int i, uint32_t size)
+{
+    char name[16];
+    void *n = 0, *h = 0;
+    int32_t rc;
+
+    snprintf(name, sizeof(name), "f%d", i);
+    OPS->lock_node(&mnt, mnt.root);
+    rc = OPS->create(&mnt, mnt.root, name, 0644, &n);
+    OPS->unlock_node(&mnt, mnt.root);
+    if (rc != 0) {
+        return rc;
+    }
+    if (size != 0) {
+        rc = OPS->open(&mnt, n, 0, &h);
+        if (rc == 0) {
+            rc = OPS->write(&mnt, h, bytes, size, 0);
+            rc = rc < 0 ? rc : rc == (int32_t)size ? 0 : -ENOSPC;
+            OPS->release(&mnt, h);
+        }
+    }
+    ext2_put(&mnt, n);
+    return rc;
+}
+
+/** Remove file `i`. */
+static int file_remove(int i)
+{
+    char name[16];
+    void *n = 0;
+    int rc;
+
+    snprintf(name, sizeof(name), "f%d", i);
+    OPS->lock_node(&mnt, mnt.root);
+    rc = OPS->lookup(&mnt, mnt.root, name, &n);
+    if (rc == 0) {
+        rc = OPS->unlink(&mnt, mnt.root, name);
+    }
+    OPS->unlock_node(&mnt, mnt.root);
+    if (n) {
+        ext2_put(&mnt, n);
+    }
+    return rc;
+}
+
+/** The groups of the mounted volume with one of the marks `bits`. */
+static uint32_t marked(uint32_t bits)
+{
+    uint32_t g, n = 0;
+
+    for (g = 0; em->csum.on && g < em->groups; g++) {
+        n += (ext2_le16(ext2_gd(em, g) + EXT2_GD_FLAGS) & bits) != 0;
+    }
+    return n;
+}
+
+/** Unmount, judge the volume by e2fsck, and mount it again. */
+static void judged(const char *what, const char *when)
+{
+    char text[96];
+    uint8_t *v;
+
+    snprintf(text, sizeof(text), "%s, %s", what, when);
+    check(!(em->state & EXT2_ERROR_FS), "%s: damage was reported: %.160s", text, records);
+    check(tx_short == 0 && tx_none == 0, "%s: %d handles too small, %d changes in none", text,
+          tx_short, tx_none);
+    volume_unmount();
+    (void)sound(disk, text);
+    v = memory(disk_bytes);
+    memcpy(v, disk, disk_bytes);
+    (void)volume_mount(v, 1);
+    free(v);
+}
+
+/* ---- fill ---- */
+
+/** Files on a volume of the shape `s` until no inode is left, then one that
+ * takes the blocks that are, then none of them. */
+static void fill_row(const struct shape *s)
+{
+    uint8_t *v = made(s);
+    int spoilt = v_spoil(v), files = 0, i, rc = 0;
+    uint32_t left;
+
+    check((spoilt > 2) == (strstr(s->features, SUMS) != 0), "%s: %d groups marked", s->name,
+          spoilt);
+    (void)sound(v, s->name);
+    (void)volume_mount(v, 1);
+    while (rc == 0) {
+        rc = file_make(files, files % 3 == 0 ? 0 : (uint32_t)(files % 9) * 1000);
+        files += rc == 0;
+        if (files == 1 || files == 20 || files == 100) {
+            judged(s->name, "with some files");
+        }
+    }
+    check(rc == -ENOSPC && ext2_free_inodes(em) == 0, "%s: file %d: %d, %u inodes free", s->name,
+          files, rc, (unsigned)ext2_free_inodes(em));
+    judged(s->name, "with no inode free");
+    for (i = 0; i < files && i < 40; i++) {
+        check(file_remove(i) == 0, "%s: file %d is not removed", s->name, i);
+    }
+    for (i = 0, rc = 0; rc == 0 && i < 40; i++) {
+        rc = file_make(i, sizeof(bytes));
+    }
+    check(rc == -ENOSPC, "%s: a file more: %d", s->name, rc);
+    check(marked(NO_INODES | NO_BLOCKS) == 0, "%s: %u groups of a full volume have a mark", s->name,
+          marked(NO_INODES | NO_BLOCKS));
+    judged(s->name, "with no block free");
+    left = (uint32_t)ext2_free_blocks(em);
+    for (i = 0; i < files; i++) {
+        rc = file_remove(i);
+        check(rc == 0 || (rc == -ENOENT && i < 40), "%s: file %d is not removed: %d", s->name, i,
+              rc);
+    }
+    judged(s->name, "empty again");
+    printf("%s: %d groups marked, %d files, %u blocks free of a full volume\n", s->name, spoilt,
+           files, left);
+    volume_unmount();
+    free(v);
+}
+
+/** A volume of every shape. */
+static void fill_rows(void)
+{
+    int i;
+
+    for (i = 0; i < SHAPES; i++) {
+        fill_row(&shapes[i]);
+    }
+}
+
+/* ---- marks ---- */
+
+/** Make empty files, from file `i` on, until group `g`, where the driver makes
+ * them, has no inode left: the number of the next file. */
+static int group_fill(uint32_t g, int i)
+{
+    while (ext2_gd_count(ext2_gd(em, g), EXT2_GD_FREE_INODES) != 0 && i < 1000) {
+        check(file_make(i++, 0) == 0, "a file of group %u was not made", (unsigned)g);
+    }
+    return i;
+}
+
+/** The first file `i` of group `g`, whose table has bytes that nobody wrote:
+ * the group and no other loses its marks, one block of its table is zeroed, and
+ * the descriptor says how far the table is used. */
+static void first_file(const struct shape *s, uint32_t g, int i)
+{
+    uint32_t inodes = marked(NO_INODES), blocks = marked(NO_BLOCKS), bs = em->block_size, at;
+    uint32_t flags = ext2_le16(ext2_gd(em, g) + EXT2_GD_FLAGS), old = 0;
+    const uint8_t *slots;
+
+    check(flags & NO_INODES, "%s: group %u has no mark", s->name, (unsigned)g);
+    check(file_make(i, 0) == 0, "%s: no first file in group %u", s->name, (unsigned)g);
+    check((ext2_le16(ext2_gd(em, g) + EXT2_GD_FLAGS) & (NO_INODES | NO_BLOCKS)) == 0,
+          "%s: group %u keeps a mark", s->name, (unsigned)g);
+    check(marked(NO_INODES) == inodes - 1 &&
+              marked(NO_BLOCKS) == blocks - ((flags & NO_BLOCKS) != 0),
+          "%s: another group than %u lost its mark", s->name, (unsigned)g);
+    check(ext2_gd_count(ext2_gd(em, g), EXT2_GD_UNUSED) == em->ipg - 1,
+          "%s: %u inodes unused behind the first", s->name,
+          (unsigned)ext2_gd_count(ext2_gd(em, g), EXT2_GD_UNUSED));
+    judged(s->name, "with the first file of a group");
+    slots = v_table(disk, g, 8);
+    for (at = 256; at < bs; at++) {
+        old += slots[at] != 0;
+    }
+    check(old == 0, "%s: %u old bytes behind the first inode", s->name, (unsigned)old);
+    for (at = bs; at < em->ipg * 256; at++) {
+        old += slots[at] == OLD;
+    }
+    check(old == em->ipg * 256 - bs, "%s: more than a block of the table is written", s->name);
+}
+
+/** The first files of the second group and of the third, the first of which
+ * mke2fs gave its block bitmap, for the superblock's copy there. */
+static void marks_row(const struct shape *s)
+{
+    uint8_t *v = made(s);
+    uint32_t g;
+    int i = 0;
+
+    (void)v_spoil(v);
+    (void)volume_mount(v, 1);
+    check(marked(NO_INODES) > 2 && marked(NO_BLOCKS) > 0, "%s: no marks", s->name);
+    for (g = 1; g < 3; g++) {
+        i = group_fill(g - 1, i);
+        first_file(s, g, i++);
+    }
+    volume_unmount();
+    free(v);
+}
+
+/** Files of the first group whose blocks reach into the third, which has its
+ * own tables there and no file: only the mark of its blocks goes. */
+static void data_row(const struct shape *s)
+{
+    uint8_t *v = made(s);
+    uint32_t inodes, blocks;
+    int i;
+
+    (void)v_spoil(v);
+    (void)volume_mount(v, 1);
+    inodes = marked(NO_INODES);
+    blocks = marked(NO_BLOCKS);
+    for (i = 0; i < 5; i++) {
+        check(file_make(i, sizeof(bytes)) == 0, "%s: no file %d", s->name, i);
+    }
+    check(marked(NO_INODES) == inodes && marked(NO_BLOCKS) == blocks - 1,
+          "%s: %u and %u groups of %u and %u have marks", s->name, (unsigned)marked(NO_INODES),
+          (unsigned)marked(NO_BLOCKS), (unsigned)inodes, (unsigned)blocks);
+    judged(s->name, "with data in the third group");
+    volume_unmount();
+    free(v);
+}
+
+/** Descriptors of 32 bytes and of 64, and tables in the group and outside. */
+static void marks_rows(void)
+{
+    marks_row(shape_named("4K"));
+    marks_row(shape_named("4K, flexible"));
+    marks_row(shape_named("1K, flexible"));
+    data_row(shape_named("4K"));
+}
+
+/* ---- damage ---- */
+
+/* What is wrong with the volume's first group, whose descriptor has a right
+ * checksum of its own. */
+static const struct damage {
+    const char *name;
+    int which;        /* the bitmap that it spoils, 0 or 4 */
+    uint32_t at, bit; /* the byte that changes, from the bitmap on, and its bits */
+    int gd;           /* or from the group's descriptor on */
+    const char *said;
+} damages[] = {
+    {"a bit of the block bitmap", 0, 63, 0x80, 0, "block bitmap"},
+    {"a bit of the inode bitmap", 4, 1, 0x80, 0, "inode bitmap"},
+    {"the block bitmap's sum", 0, 24, 1, 1, "block bitmap"},
+    {"its high half", 0, 57, 0x80, 1, "block bitmap"},
+    {"the inode bitmap's sum", 4, 27, 1, 1, "inode bitmap"},
+    {"its high half", 4, 58, 1, 1, "inode bitmap"},
+    {"inodes that nobody used", 4, 28, 0, 1, "is free among those never used"},
+};
+#define DAMAGES ((int)(sizeof(damages) / sizeof(damages[0])))
+
+/** How often `said` stands in the records. */
+static int times(const char *said)
+{
+    const char *p = records;
+    int n = 0;
+
+    while ((p = strstr(p, said)) != 0) {
+        p++;
+        n++;
+    }
+    return n;
+}
+
+/** The damage `d` in the volume `v`, which has a file in its first group: the
+ * driver says so once, takes nothing more there and frees nothing, and goes on
+ * in the next group; or with the policy `ro` it allocates no more. */
+static void damage_row(const uint8_t *made, const struct damage *d, int ro)
+{
+    uint8_t *v = memory(disk_bytes), *gd;
+    uint64_t blocks, inodes, taken;
+    int rc;
+
+    memcpy(v, made, disk_bytes);
+    gd = v_desc(v, 0);
+    if (d->bit == 0) {
+        wr16(gd + d->at, rd32(v + SB + 40) - 1);
+    } else {
+        (d->gd ? gd : v_table(v, 0, d->which))[d->at] ^= (uint8_t)d->bit;
+    }
+    v_seal(v, 0, 0);
+    (void)volume_mount(v, 1);
+    em->errors = ro ? EXT2_ERRORS_RO : EXT2_ERRORS_CONTINUE;
+    blocks = ext2_free_blocks(em);
+    inodes = ext2_free_inodes(em);
+    records[0] = 0;
+    em->alloc_hint = em->first_data;
+    rc = file_make(500, 100);
+    check(rc == (ro ? -EROFS : 0), "%s: a new file: %d: %.120s", d->name, rc, records);
+    check(times(d->said) == 1 && (em->state & EXT2_ERROR_FS), "%s: said %d times: %.160s", d->name,
+          times(d->said), records);
+    check(!ro || d->which == 0 || file_remove(500) == -ENOENT, "%s: an inode was taken", d->name);
+    if (!ro) {
+        taken = ext2_gd_count(ext2_gd(em, 0), d->which ? EXT2_GD_FREE_INODES : EXT2_GD_FREE_BLOCKS);
+        check(taken > 0 && (d->which ? inodes - ext2_free_inodes(em) == taken + 1
+                                     : blocks - ext2_free_blocks(em) == taken + 1),
+              "%s: the free counts went from %u and %u to %u and %u", d->name, (unsigned)blocks,
+              (unsigned)inodes, (unsigned)ext2_free_blocks(em), (unsigned)ext2_free_inodes(em));
+        blocks = ext2_free_blocks(em);
+        inodes = ext2_free_inodes(em);
+        check(file_remove(0) == 0, "%s: a file there is not removed: %.120s", d->name, records);
+        check(d->which ? ext2_free_inodes(em) == inodes : ext2_free_blocks(em) == blocks,
+              "%s: something there was freed", d->name);
+        check(file_make(501, 100) == 0 && times(d->said) == 1, "%s: said again: %.160s", d->name,
+              records);
+    }
+    volume_unmount();
+    free(v);
+}
+
+/** The free counts of every marked group a little too low, which their first
+ * use sets right. */
+static void counts_row(const struct shape *s)
+{
+    uint8_t *v = made(s);
+    uint32_t g, blocks, inodes;
+    int i, rc;
+
+    (void)v_spoil(v);
+    for (g = 0; g < v_groups(v); g++) {
+        uint8_t *gd = v_desc(v, g);
+
+        if (rd16(gd + 18) & NO_BLOCKS) {
+            wr16(gd + 12, rd16(gd + 12) - (g % 2 ? 1 : 7));
+        }
+        if (rd16(gd + 18) & NO_INODES) {
+            wr16(gd + 14, rd16(gd + 14) - 1);
+            wr16(gd + 28, g % 2 ? 0 : 3);
+        }
+        v_seal(v, g, 0);
+    }
+    (void)volume_mount(v, 1);
+    i = group_fill(0, 0);
+    rc = file_make(i++, 100);
+    check(rc == 0 && ext2_gd_count(ext2_gd(em, 1), EXT2_GD_UNUSED) == em->ipg - 1,
+          "%s, wrong counts: %u inodes unused behind the first", s->name,
+          (unsigned)ext2_gd_count(ext2_gd(em, 1), EXT2_GD_UNUSED));
+    for (; rc == 0; i++) {
+        rc = file_make(i, 100);
+    }
+    check(rc == -ENOSPC && marked(NO_INODES) == 0, "%s, wrong counts: file %d: %d", s->name, i, rc);
+    for (i = 0, rc = 0; i < 40; i++) {
+        (void)file_remove(i);
+    }
+    for (i = 0; rc == 0; i++) {
+        rc = file_make(i, sizeof(bytes));
+    }
+    check(rc == -ENOSPC && marked(NO_BLOCKS) == 0, "%s, wrong counts, full: %d", s->name, rc);
+    for (g = 0, blocks = inodes = 0; g < em->groups; g++) {
+        blocks += ext2_gd_count(ext2_gd(em, g), EXT2_GD_FREE_BLOCKS);
+        inodes += ext2_gd_count(ext2_gd(em, g), EXT2_GD_FREE_INODES);
+    }
+    check(ext2_free_blocks(em) == blocks && ext2_free_inodes(em) == inodes,
+          "%s: the mount counts %u and %u free, its groups %u and %u", s->name,
+          (unsigned)ext2_free_blocks(em), (unsigned)ext2_free_inodes(em), (unsigned)blocks,
+          (unsigned)inodes);
+    judged(s->name, "with counts set right");
+    volume_unmount();
+    free(v);
+}
+
+/** Each damage on descriptors of 64 bytes, and those that 32 bytes can have,
+ * with inode tables of four blocks a group. */
+static void damage_rows(void)
+{
+    static const char *const names[] = {"1K", "1K, flexible"};
+    uint8_t *v, *with = 0;
+    int i, k;
+
+    for (k = 0; k < 2; k++) {
+        v = made(shape_named(names[k]));
+        (void)v_spoil(v);
+        (void)volume_mount(v, 1);
+        check(file_make(0, 5000) == 0, "%s: no file", names[k]);
+        volume_unmount();
+        with = memory(disk_bytes);
+        memcpy(with, disk, disk_bytes);
+        for (i = 0; i < DAMAGES; i++) {
+            if (k == 1 || !damages[i].gd || damages[i].at < 32) {
+                damage_row(with, &damages[i], 0);
+                damage_row(with, &damages[i], 1);
+            }
+        }
+        free(with);
+        free(v);
+    }
+    counts_row(shape_named("4K, flexible"));
+    counts_row(shape_named("1K"));
+}
+
+/* ---- failures ---- */
+
+/** The first file of a group, with one byte or a few, on the volume `v`, while
+ * the allocation, the read or the leave number `at` fails, by `kind`: whether
+ * there was one of that number. The volume must be sound, and take the file at
+ * the second try. */
+static int failure_row(const uint8_t *v, const char *name, int kind, long at)
+{
+    static const char *const kinds[] = {"allocation", "read", "leave"};
+    char what[96];
+    int rc, met;
+
+    snprintf(what, sizeof(what), "%s, %s %ld fails", name, kinds[kind], at);
+    (void)volume_mount(v, 1);
+    (void)(kind == 0 ? (heap_left = at) : kind == 1 ? (reads_left = at) : (leaves_left = at));
+    rc = file_make(700, 5000);
+    met = (kind == 0 ? heap_left : kind == 1 ? reads_left : leaves_left) <= 0;
+    heap_left = reads_left = leaves_left = -1;
+    check(rc == 0 || rc == -ENOMEM || rc == -EIO, "%s: %d", what, rc);
+    if (rc != 0) {
+        rc = file_make(701, 5000);
+        check(rc == 0, "%s: the second try: %d: %.160s", what, rc, records);
+    }
+    volume_unmount();
+    (void)sound(disk, what);
+    return met;
+}
+
+/** Every failure on a volume of the shape `s` whose first group has no inode
+ * left. */
+static void failures_shape(const struct shape *s)
+{
+    uint8_t *v = made(s), *with;
+    long at[3];
+    int kind;
+
+    (void)v_spoil(v);
+    (void)volume_mount(v, 1);
+    (void)group_fill(0, 0);
+    volume_unmount();
+    with = memory(disk_bytes);
+    memcpy(with, disk, disk_bytes);
+    leaves_new = 1;
+    for (kind = 0; kind < 3; kind++) {
+        for (at[kind] = 0; failure_row(with, s->name, kind, at[kind]); at[kind]++) {
+        }
+    }
+    leaves_new = 0;
+    printf("%s: %ld allocations, %ld reads and %ld leaves failed\n", s->name, at[0], at[1], at[2]);
+    free(with);
+    free(v);
+}
+
+/** Blocks as large as the cache's, and four of them in one. */
+static void failures_rows(void)
+{
+    failures_shape(shape_named("4K, 64 bits"));
+    failures_shape(shape_named("1K, flexible"));
+}
+
+int main(int argc, char **argv)
+{
+    static const struct {
+        const char *name;
+        void (*rows)(void);
+    } groups[] = {{"fill", fill_rows},
+                  {"marks", marks_rows},
+                  {"damage", damage_rows},
+                  {"failures", failures_rows}};
+    char flag[32];
+    unsigned i;
+
+    host_command_server();
+    setenv("E2FSPROGS_FAKE_TIME", "1000000000", 1);
+    for (i = 0; i < sizeof(bytes); i++) {
+        bytes[i] = (uint8_t)(i * 7 + i / 251);
+    }
+    for (i = 0; i < sizeof(groups) / sizeof(groups[0]); i++) {
+        snprintf(flag, sizeof(flag), "--%s-only", groups[i].name);
+        if (argc < 2 || strcmp(argv[1], flag) == 0) {
+            groups[i].rows();
+        }
+    }
+    free(disk);
+    if (fails) {
+        printf("ext4_groups_hosttest: %d rows failed\n", fails);
+        return 1;
+    }
+    fix_passed();
+    printf("ext4_groups_hosttest: pass\n");
+    return 0;
+}
