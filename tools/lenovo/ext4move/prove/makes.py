@@ -5,13 +5,15 @@ Usage: makes.py [-k WORD] GUEST DIRECTORY
 
 The old volume is made up in DIRECTORY and goes through `list`, `root` and
 `new`. Then one thing of each kind is spoiled on a copy, and the comparison
-must name every one. In each step that uses a disk, the disk then goes away at
-several places, and volmake is killed once: it must say so and leave no file
-under the final name, and the same command must then end well. Prints one line
-for each case and exits 1 when one failed.
+must name every one. A root image that changed since `root` is refused. In
+each step that uses a disk, the disk then goes away at several places, and
+volmake is killed once: it must say so and leave no file under the final name,
+and the same command must then end well. Prints one line for each case and
+exits 1 when one failed.
 """
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -108,6 +110,31 @@ class Bench:
         status, said = self.volmake(*words)
         return None if status == 3 and text in said else f"exit {status}: {said}"
 
+    def changed(self, words):
+        """A bit of the root image's file changes after it was made; `new`
+        refuses it, and takes it once it is right again."""
+        path, made = self.at("root.img"), self.at("new.img")
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(made)
+        with open(path, "r+b") as f:
+            at = os.path.getsize(path)
+            block = b""
+            while len(set(block)) < 100:  # the last block of a file's bytes
+                at -= 4096
+                f.seek(at)
+                block = f.read(4096)
+            f.seek(at)
+            f.write(bytes([block[0] ^ 1]))
+            f.flush()
+            status, text = self.volmake(*words)
+            f.seek(at)
+            f.write(block[:1])
+        if status != 1 or "is not the root image that `root` made" not in text:
+            return f"exit {status}: {text}"
+        if os.path.exists(made):
+            return "the file has its name although the root image was another"
+        return self.well(*words)
+
     def spoil(self):
         """Every spoiled thing is named by the comparison."""
         copy = self.at("spoiled.img")
@@ -142,6 +169,7 @@ def main():
                 sys.exit(f"makes: {step}: {wrong}")
         bench.case("each spoiled thing is named", bench.spoil)
         bench.case("a file that is there is refused", lambda: bench.refused(steps["new"], "is there already"))
+        bench.case("new: a changed root image is refused", lambda: bench.changed(steps["new"]))
         for step, disk, event, counts in (
             ("list", "old", "read_aio", (3, 100, 1000)),
             ("root", "old", "read_aio", (30, 150)),

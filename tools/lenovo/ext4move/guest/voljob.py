@@ -30,6 +30,7 @@ FEATURES = (
 )
 KIB_PER_INODE = 32
 SETFLAGS = 0x40086602
+ROOT_SUM = "/notes/root.sum"
 STARTED = time.monotonic()
 
 
@@ -236,6 +237,27 @@ def put_image(device, old, new):
     return digest.hexdigest()
 
 
+def note_sum(device):
+    """Leave the sum of the root image that was made, for the step after."""
+    digest = hashlib.sha256()
+    with open(device, "rb", buffering=0) as f:
+        while part := f.read(1 << 20):
+            digest.update(part)
+    with open(ROOT_SUM, "w", encoding="ascii") as f:
+        f.write(digest.hexdigest() + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def noted_sum():
+    """The sum that note_sum left."""
+    try:
+        with open(ROOT_SUM, encoding="ascii") as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        raise Fault("there is no sum of the root image; `root` makes both") from None
+
+
 def row_of(names, path):
     """The row of one name of a list."""
     for row in vollist.rows(names):
@@ -269,6 +291,7 @@ def job_root(job):
                 copy(where, new, names)
                 finish(new, names)
     look_again(device, names, "root-new.list")
+    note_sum(device)
 
 
 def look_again(device, names, name, but=()):
@@ -289,11 +312,14 @@ def job_new(job):
     inodes = max(int(fields["Block count"]) * 4 // KIB_PER_INODE, used * 5 // 4)
     if row_of(names, root)[10] != f"1:{root}":
         raise Fault(f"{root} has more than one name")
+    noted = noted_sum()
     make(device, fields, inodes)
     with mounted(old, "/old", READ) as where, mounted(device, "/new", WRITE) as new:
         copy(where, new, names, (root,))
         digest = put_image(disk("root"), where + root, new + root)
         say(f"{root}: {digest}")
+        if digest != noted:
+            raise Fault(f"the file for {root} is not the root image that `root` made")
         finish(new, names)
     made = row_of(look_again(device, names, "new.list", (root,)), root)
     was = row_of(names, root)
