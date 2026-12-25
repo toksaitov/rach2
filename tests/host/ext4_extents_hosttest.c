@@ -3257,6 +3257,11 @@ static void far_pointers(uint32_t ino)
         check(ext2_inode_store(em, n) == 0, "its inode");
         ext2_tx_end(&t);
     }
+    n->block[6] = 0xFFFFFFFFu; /* the last block a pointer can name, and a hole */
+    rc = ext2_map_find(em, n, 6, 2, &run);
+    check(rc == 0 && run.phys == FAR - 1 && run.count == 1,
+          "the block before 2^32 and a hole: %d, a run of %u", rc, run.count);
+    n->block[6] = 0;
     (void)ext2_tx_begin(em, &t, EXT2_MAP_ROOM + 2, 0);
     low_groups(0);
     rc = ext2_map(em, n, 8, 1, EXT2_MAP_TAKE, &run);

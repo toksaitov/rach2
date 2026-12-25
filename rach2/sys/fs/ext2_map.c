@@ -840,7 +840,7 @@ static uint32_t map_follow(struct ext2_mount *em, const struct ext2_node *n, uin
             }
             next = ext2_le32(raw + (i - from) * 4);
         }
-        if (next != (s->block == 0 ? 0 : s->block + i) ||
+        if (next != (s->block == 0 ? 0 : (ext2_blk_t)s->block + i) ||
             (next != 0 && !ext2_data_block_ok(em, next))) {
             break;
         }
