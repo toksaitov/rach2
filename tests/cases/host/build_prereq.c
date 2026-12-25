@@ -390,8 +390,8 @@ static int skipped(const char *platform, const char *name)
     const char *macos = " unshare ip ";
     const char *windows =
         " unshare ip mkfs.exfat fsck.exfat mformat mmd mcopy mdir mtype mdel mdeltree minfo "
-        "xorriso mke2fs debugfs e2fsck mandoc cppcheck shellcheck clang clang-format ffmpeg "
-        "ffprobe ";
+        "xorriso mke2fs debugfs e2fsck dumpe2fs mandoc cppcheck shellcheck clang clang-format "
+        "ffmpeg ffprobe ";
     char token[512];
     snprintf(token, sizeof(token), " %s ", name);
     return strstr(!strcmp(platform, "macos")     ? macos

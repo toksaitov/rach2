@@ -68,7 +68,7 @@ need ssh ssh-keygen scp sftp
 probe command -v @TOOL@
 admin apt-get install -y openssh-client
 
-need mke2fs debugfs e2fsck
+need mke2fs debugfs e2fsck dumpe2fs
 probe @TOOL@ -V
 admin apt-get install -y e2fsprogs
 
@@ -255,7 +255,7 @@ probe . tools/setup/ovmf_path.sh && [ -f "$OVMF_CODE" ] && [ -r "$OVMF_CODE" ]
 user brew install qemu
 
 # Homebrew never links e2fsprogs; e2fsprogs_path.sh finds its keg.
-need mke2fs debugfs e2fsck
+need mke2fs debugfs e2fsck dumpe2fs
 probe @TOOL@ -V
 user brew install e2fsprogs
 
