@@ -263,12 +263,14 @@ struct msc_device {
     int sensing;     /* the command in flight is the REQUEST SENSE for the request */
     /* The request in flight: how often its command was sent again, of
      * `MSC_TRIES`; the milliseconds since it was first sent; that its unit is
-     * to be told to start before it is sent again, or is being told; and that
-     * the last sense of its flush was a deferred refusal. */
+     * to be told to start before it is sent again, or is being told; that the
+     * last sense of its flush was a deferred refusal; and that its answer was
+     * lost, so that it fails whatever the sense says. */
     int tries;
     uint32_t spent;
     int starting;
     int refused;
+    int unanswered;
 
     /* What the stick is, once it is up. INQUIRY's two strings are kept
      * because `scratch` is the next command's buffer as well. */
@@ -498,7 +500,7 @@ static uint32_t transfer_ms(const struct msc_device *m)
     if (m->state != MSC_STATE_READY) {
         return MSC_STEP_MS;
     }
-    return m->flushing && !m->starting ? MSC_FLUSH_MS : MSC_SERVE_MS;
+    return m->flushing && !m->starting && !m->sensing ? MSC_FLUSH_MS : MSC_SERVE_MS;
 }
 
 /**
@@ -747,6 +749,7 @@ static void command_end(struct msc_device *m, int status)
 }
 
 static void serve_end(struct msc_device *m, int status);
+static void sense_done(struct msc_device *m, int status);
 static int send_request_sense(struct msc_device *m);
 static void step_command_done(struct msc_device *m);
 
@@ -815,10 +818,9 @@ static int step_finish(struct msc_device *m)
     if (m->finish_then) {
         m->finish_then = 0;
         m->sensing = 1;
-        if (send_request_sense(m) == 0) {
-            return 0;
+        if (send_request_sense(m) != 0) {
+            sense_done(m, CSW_PHASE_ERROR);
         }
-        serve_end(m, -EIO);
         return 0;
     }
     serve_end(m, m->finish_status);
@@ -1743,12 +1745,17 @@ static int serve_again(struct msc_device *m, const struct msc_sense *s)
  * nothing was done. A unit that has no medium keeps its request's error and is
  * asked by the next one whether a medium is in it; whatever is there then may
  * be another than the one its holders know.
+ *
+ * After a lost answer (`unanswered`) the sense says only whether the unit still
+ * has its medium and its writes, and the request fails. A sense that is lost
+ * itself, the CSW_PHASE_ERROR here, may have been any, so it is taken for an
+ * attention without a code (`medium_lost`).
  */
 static void sense_done(struct msc_device *m, int status)
 {
     struct msc_lun *u = &m->luns[m->lun];
     struct msc_sense s;
-    int refused = m->refused, own = !m->starting;
+    int refused = m->refused, unanswered = m->unanswered, own = !m->starting && !unanswered;
 
     sense_read(m, status, &s);
     m->sensing = 0;
@@ -1778,21 +1785,25 @@ static void sense_done(struct msc_device *m, int status)
         serve_end(m, 0);
         return;
     }
-    if (s.key == SENSE_UNIT_ATTENTION && medium_lost(m, s.asc)) {
+    if ((s.key == SENSE_UNIT_ATTENTION || status == CSW_PHASE_ERROR) && medium_lost(m, s.asc)) {
         unit_lost(m);
         return;
     }
     if (s.deferred) {
         deferred_noted(m, s.key);
     }
-    if (serve_again(m, &s) != 0) {
+    if (unanswered || serve_again(m, &s) != 0) {
         serve_end(m, -EIO);
     }
 }
 
 /**
  * Act on a command of the request being served that has ended with `status`,
- * by the rules of `step_command_done`.
+ * by the rules of `step_command_done`. One whose answer was lost, which ends
+ * with CSW_PHASE_ERROR once the stick has recovered, may have been refused
+ * because another card is in the reader. The stick keeps the sense of that
+ * until its next command, so it is asked for before anything else is sent. A
+ * unit already `absent` is asked about its medium by every request.
  */
 static void served_done(struct msc_device *m, int status)
 {
@@ -1812,6 +1823,11 @@ static void served_done(struct msc_device *m, int status)
     if (status == CSW_GOOD && m->starting) {
         m->starting = 0;
         m->test_gap = MSC_TEST_GAP_MS;
+        return;
+    }
+    if (status == CSW_PHASE_ERROR && !m->luns[m->lun].absent) {
+        m->unanswered = 1;
+        serve_finish(m, -EIO, 1);
         return;
     }
     whole = m->flushing || (m->residue == 0 && m->data_moved == m->data_length);
@@ -1852,10 +1868,10 @@ static void served_done(struct msc_device *m, int status)
  * sent once more, unless its medium changed or lost writes (`unit_lost`), a
  * unit that is becoming ready is waited for, a deferred sense, which is about
  * an earlier command, an aborted command and a sense that says nothing have it
- * sent once more too, and anything else fails the request. A request is good
- * only when the wrapper or that sense says so and the data stage moved every
- * byte, since a wrapper claiming no residue over a short data stage is not a
- * whole read.
+ * sent once more too, and anything else fails the request. A request whose
+ * answer was lost fails, after the same question. A request is good only when
+ * the wrapper or that sense says so and the data stage moved every byte, since
+ * a wrapper claiming no residue over a short data stage is not a whole read.
  */
 static void step_command_done(struct msc_device *m)
 {
@@ -2128,6 +2144,7 @@ static void msc_start_next(struct msc_device *m)
     m->tries = 0;
     m->spent = 0;
     m->refused = 0;
+    m->unanswered = 0;
     if (m->luns[m->lun].lost || send_served(m) != 0) {
         serve_end(m, -EIO);
     }

@@ -120,6 +120,9 @@ static struct {
     int residue_over;   /* a residue larger than the transfer */
     int residue;        /* a residue this many bytes on the next command */
     int vanish_at;      /* the stage at which the device stops answering */
+    int back_at_reset;  /* until its class reset */
+    int sense_lost;     /* the wrapper after the next sense has the wrong signature */
+    int sense_unsent;   /* the next REQUEST SENSE cannot be handed over */
     int sense_key;      /* what the next REQUEST SENSE answers with, or 0 */
     int sense_asc;      /* and its additional sense code */
     int sense_short;    /* how many of the 18 bytes it leaves out */
@@ -753,6 +756,36 @@ void usb_kick(void)
     kicks++;
 }
 
+/** Take the class reset that `transfer` asks for, and answer it. */
+static void class_reset(const struct usb_transfer *transfer)
+{
+    dev.resets++;
+    order_note(ORDER_RESET);
+    completions_at_reset = block.completions;
+    if (dev.reset_never) {
+        return; /* submitted, and nothing ever answers it */
+    }
+    if (dev.back_at_reset) {
+        dev.vanish_at = 0;
+    }
+    answer(EP_CONTROL, dev.reset_stalls ? USB_XFER_STALLED : USB_XFER_OK, 0, 0,
+           transfer->generation);
+}
+
+/** Return the signature of the next status wrapper, a wrong one once for
+ * `bad_signature`, and once after a sense for `sense_lost`. */
+static uint32_t wrapper_signature(void)
+{
+    int bad = dev.bad_signature;
+
+    dev.bad_signature = 0;
+    if (dev.sense_lost && cmd.cdb[0] == 0x03) {
+        dev.sense_lost = 0;
+        bad = 1;
+    }
+    return bad ? 0x55534253u : 0x53425355u;
+}
+
 /**
  * Take a transfer and answer it as the stick would, through the knobs of
  * `dev`; return -1 when the stick is not attached. A stick pulled at the
@@ -767,6 +800,10 @@ int xhci_submit(struct xhci_ctrl *hc, int device, int endpoint, const struct usb
 
     (void)device;
     if (!dev.attached) {
+        return -1;
+    }
+    if (dev.sense_unsent && stage == 1 && transfer->buffer[15] == 0x03) {
+        dev.sense_unsent = 0;
         return -1;
     }
     if (td_names(transfer->buffer)) {
@@ -804,17 +841,7 @@ int xhci_submit(struct xhci_ctrl *hc, int device, int endpoint, const struct usb
             return 0;
         }
         if (setup != 0 && setup[1] == 0xFF) { /* the class reset */
-            dev.resets++;
-            order_note(ORDER_RESET);
-            completions_at_reset = block.completions;
-            if (dev.reset_never) {
-                return 0; /* submitted, and nothing ever answers it */
-            }
-            if (dev.reset_stalls) {
-                answer(endpoint, USB_XFER_STALLED, 0, 0, transfer->generation);
-                return 0;
-            }
-            answer(endpoint, USB_XFER_OK, 0, 0, transfer->generation);
+            class_reset(transfer);
             return 0;
         }
         if (setup != 0 && setup[0] == 0x02 && setup[1] == 1) { /* CLEAR_FEATURE on an endpoint */
@@ -872,12 +899,11 @@ int xhci_submit(struct xhci_ctrl *hc, int device, int endpoint, const struct usb
         unsigned char *w = transfer->buffer;
         int status = scsi_status();
 
-        wr32(&w[0], dev.bad_signature ? 0x55534253u : 0x53425355u);
+        wr32(&w[0], wrapper_signature());
         wr32(&w[4], dev.bad_tag ? cmd.tag + 1u : cmd.tag);
         wr32(&w[8], dev.residue_over ? cmd.length + 512u : (csw_residue_zero ? 0u : cmd.residue));
         csw_residue_zero = 0;
         w[12] = (unsigned char)(dev.bad_status ? 9 : (dev.phase_error ? 2 : status));
-        dev.bad_signature = 0;
         dev.bad_tag = 0;
         dev.bad_status = 0;
         dev.phase_error = 0;
@@ -1887,6 +1913,97 @@ static void absent_medium_rows(void)
     CHECK("and the next is told of the new one", served_kind(2) == -EIO && drops == 1);
 }
 
+/** Serve a write whose answer is lost, once it has met the sense `key`, `asc`
+ * and `ascq`, by a new stick, a `fixed` one or not, with a write to flush when
+ * `dirty`: whether it failed, was sent once and wrote nothing. */
+static int answer_lost(int fixed, int dirty, int key, int asc, int ascq)
+{
+    model_reset();
+    dev.fixed = fixed;
+    if (msc_attach(0, 1, 0, EP_IN, EP_OUT) != 0 || !run_until_settled(200) ||
+        (dirty && write_after(0, 4, 0x5B, 0, 0) != 0)) {
+        return 0;
+    }
+    dev.sent = 0;
+    dev.bad_signature = 1;
+    meet(0x70, key, asc, ascq);
+    return served_kind(1) == -EIO && dev.sent == 1 && dev.medium[9 * SECTOR] != 0x5A;
+}
+
+/** A command whose answer is lost in the transfer may have been refused for
+ * another card, which the stick tells no later command. It is asked before the
+ * next one, and the request fails whatever it says. */
+static void lost_answer_rows(void)
+{
+    CHECK("a write to a changed card whose answer is lost fails", answer_lost(0, 0, 0x06, 0x28, 0));
+    CHECK("and the next does not reach the card",
+          drops == 1 && dev.senses == 1 && served_kind(1) != 0 && dev.medium[9 * SECTOR] != 0x5A);
+    CHECK("one that met a reset fails", answer_lost(0, 0, 0x06, 0x29, 0));
+    meet(0x70, 0x06, 0x29, 0);
+    CHECK("and the next, which meets one too, is done", drops == 0 && served_kind(1) == 0);
+    CHECK("one that met a reset with a write to flush fails", answer_lost(0, 1, 0x06, 0x29, 0));
+    CHECK("and the stick is served no more", drops == 1);
+    CHECK("one with nothing to say of it fails", answer_lost(0, 1, 0x00, 0x00, 0));
+    CHECK("and the next is done", drops == 0 && served_kind(1) == 0);
+    CHECK("one to a disk that starts its motor fails", answer_lost(1, 0, 0x02, 0x04, 2));
+    CHECK("and the next is done", drops == 0 && dev.starts == 0 && served_kind(1) == 0);
+    CHECK("one to a reader with no card fails", answer_lost(0, 0, 0x02, 0x3A, 0));
+    dev.bad_signature = 1;
+    CHECK("and the next, whose answer is lost too, is not sent",
+          served_kind(1) == -EIO && drops == 0 && dev.sent == 1 && dev.senses == 1);
+    CHECK("nor is the one after it", served_kind(1) == -EIO && drops == 1 && dev.sent == 1);
+
+    attach_units(1);
+    CHECK("a write is answered", write_after(0, 4, 0x5B, 0, 0) == 0);
+    dev.bad_signature = 1;
+    meet(0x71, 0x03, 0x0C, 0);
+    CHECK("a read that met its failure, and whose answer is lost, fails", served_kind(0) == -EIO);
+    CHECK("and so does the flush after it", served_kind(2) == -EIO && dev.syncs == 1);
+
+    attach_units(1);
+    dev.bad_signature = 1;
+    meet(0x70, 0x05, 0x20, 0);
+    CHECK("a flush that is refused, and whose answer is lost, fails", served_kind(2) == -EIO);
+    CHECK("and the next is carried out", served_kind(2) == 0 && dev.syncs == 1);
+}
+
+/** A sense that is lost itself, after an answer and after none, or is never
+ * asked for: the medium may be another one, and the writes not flushed may be
+ * gone. */
+static void lost_sense_rows(void)
+{
+    static unsigned char page[SECTOR];
+    int kind, way;
+
+    for (kind = 0; kind < 3; kind++) {
+        for (way = 0; way < 3; way++) {
+            model_reset();
+            dev.fixed = kind != 0;
+            CHECK("a stick is taken", msc_attach(0, 1, 0, EP_IN, EP_OUT) == 0);
+            CHECK("and comes up", run_until_settled(200));
+            CHECK("a write is answered", kind != 2 || write_after(0, 4, 0x5B, 0, 0) == 0);
+            dev.bad_signature = way == 1;
+            dev.sense_lost = way != 2;
+            dev.sense_unsent = way == 2;
+            meet(0x70, 0x06, 0x28, 0);
+            CHECK("a write whose sense is lost fails",
+                  served_kind(1) == -EIO && dev.medium[9 * SECTOR] != 0x5A);
+            CHECK("and a stick, or a disk with a write to flush, is served no more",
+                  drops == (kind != 1));
+            dev.met = dev.meet;
+            CHECK("and any other disk goes on", kind != 1 || served_kind(1) == 0);
+        }
+    }
+
+    attach_units(1);
+    dev.vanish_at = 3;
+    block.completions = 0;
+    CHECK("a flush is taken",
+          msc_block_device(0)->flush(msc_block_device(0), make_request(0, 0, 0, page)) == 0);
+    CHECK("and answered neither itself nor by its sense", still_out(900));
+    CHECK("in 90 seconds hands the stick to the core", !still_out(50) && drops == 1);
+}
+
 /** A stick that refuses MODE SENSE, and takes no next command until it has been
  * asked why, as many do; and one whose card is changed just then. */
 static void mode_refused_rows(void)
@@ -2432,6 +2549,8 @@ int main(void)
     sense_order_rows();
     motor_rows();
     absent_medium_rows();
+    lost_answer_rows();
+    lost_sense_rows();
     mode_refused_rows();
 
     /* The flush's three answers. */
@@ -2805,13 +2924,14 @@ int main(void)
     CHECK("and comes up", run_until_settled(200));
     {
         struct block_request *r = make_request(0, 0, 1, page);
-        int want[8] = {ORDER_WRAPPER,        ORDER_QUIESCE + EP_IN,  ORDER_QUIESCE + EP_OUT,
-                       ORDER_RESET,          ORDER_CLEAR + EP_IN,    ORDER_DEVCLEAR + EP_IN,
-                       ORDER_CLEAR + EP_OUT, ORDER_DEVCLEAR + EP_OUT};
+        int want[9] = {ORDER_WRAPPER,        ORDER_QUIESCE + EP_IN,   ORDER_QUIESCE + EP_OUT,
+                       ORDER_RESET,          ORDER_CLEAR + EP_IN,     ORDER_DEVCLEAR + EP_IN,
+                       ORDER_CLEAR + EP_OUT, ORDER_DEVCLEAR + EP_OUT, ORDER_WRAPPER};
         int i;
 
         block.completions = 0;
         dev.vanish_at = 2;
+        dev.back_at_reset = 1;
         orders = 0;
         CHECK("a read is taken", msc_block_device(0)->submit(msc_block_device(0), r) == 0);
         for (i = 0; i < 40 && block.completions == 0; i++) {
@@ -2820,8 +2940,8 @@ int main(void)
         CHECK("a data stage that never answers fails the read",
               block.completions == 1 && block.last_status == -EIO);
         CHECK("after both endpoints were stopped, then the reset, then each clear on the "
-              "controller and on the device",
-              order_is(want, 8));
+              "controller and on the device, then the sense command",
+              order_is(want, 9));
         CHECK("and the request was completed after all of them", completions_at_reset == 0);
         CHECK("and the stick still serves", msc_ready(0));
         CHECK("with no page touched while a transfer named it", pages_reused == 0);
@@ -2981,20 +3101,21 @@ int main(void)
     CHECK("and comes up", run_until_settled(200));
     {
         struct block_request *r = make_request(0, 0, 1, page);
-        int want[8] = {ORDER_WRAPPER,        ORDER_QUIESCE + EP_IN,  ORDER_QUIESCE + EP_OUT,
-                       ORDER_RESET,          ORDER_CLEAR + EP_IN,    ORDER_DEVCLEAR + EP_IN,
-                       ORDER_CLEAR + EP_OUT, ORDER_DEVCLEAR + EP_OUT};
+        int want[9] = {ORDER_WRAPPER,        ORDER_QUIESCE + EP_IN,   ORDER_QUIESCE + EP_OUT,
+                       ORDER_RESET,          ORDER_CLEAR + EP_IN,     ORDER_DEVCLEAR + EP_IN,
+                       ORDER_CLEAR + EP_OUT, ORDER_DEVCLEAR + EP_OUT, ORDER_WRAPPER};
         int i;
 
         block.completions = 0;
         dev.vanish_at = 3;
+        dev.back_at_reset = 1;
         orders = 0;
         CHECK("a read is taken", msc_block_device(0)->submit(msc_block_device(0), r) == 0);
         for (i = 0; i < 40 && block.completions == 0; i++) {
             pump(MSC_STEP_MS / 2);
         }
         CHECK("a status wrapper that never answers fails the read once, after the recovery",
-              block.completions == 1 && block.last_status == -EIO && order_is(want, 8) &&
+              block.completions == 1 && block.last_status == -EIO && order_is(want, 9) &&
                   msc_ready(0) && pages_reused == 0);
     }
     /* A completion delivered twice, or with an earlier stage's generation. */
