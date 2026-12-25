@@ -494,10 +494,10 @@ int ext2_orphan_cut(struct ext2_mount *em, struct ext2_node *n)
     if (rc != 0) {
         return rc;
     }
-    keep += ((uint32_t)n->size & (em->block_size - 1)) != 0;
     if (keep < 0xFFFFFFFFu) {
         rc = orphan_tail_zero(em, n);
     }
+    keep += ((uint32_t)n->size & (em->block_size - 1)) != 0;
     ext2_tx_end(&tx);
     if (rc == 0 && keep < 0xFFFFFFFFu) {
         rc = ext2_unmap(em, n, (uint32_t)keep, 0xFFFFFFFFu);

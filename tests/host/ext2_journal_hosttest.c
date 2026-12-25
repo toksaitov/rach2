@@ -63,9 +63,9 @@
  *
  * The groups run alone with --NAME-only: life, life-orphan, again, replay,
  * held, late, near, moved, memory, abort, ends, half, options, and of volumes
- * with the features of ext4 four, four-list, four-small, each, busy and sums,
- * and far on sparse ones of nearly 16 TiB and of more. The test includes no
- * hosted header, as ext2_hosttest.c does not.
+ * with the features of ext4 four, four-list, four-small, each, tail, busy and
+ * sums, and far on sparse ones of nearly 16 TiB and of more. The test includes
+ * no hosted header, as ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/block/disk.h"
 #include "../../rach2/sys/fs/ext2.h"
@@ -1238,6 +1238,36 @@ static void each_rows(void)
         check(rc == 0, "e2fsck says %d: %.250s", rc, said);
         free(made);
     }
+}
+
+/** A cut inside the last block a file with a tree can have leaves none of the
+ * bytes it had there, which a growth would read back. */
+static void tail_rows(void)
+{
+    uint64_t at = (uint64_t)0xFFFFFFFEu << 12;
+    uint8_t *made = volume_make(&fours[FOUR_SUMLESS]);
+    struct file f;
+    int i, left = 0;
+
+    row_begin(made, "tail");
+    recording = 0;
+    step = "a cut in the last block";
+    went(volume_mount(&vfs_ext4_type, 0, ""), "the mount");
+    went(file_create(&f, 0), "a create");
+    memset(back, 0x11, 4096);
+    OPS->lock_node(&mnt, f.node);
+    went(OPS->write(&mnt, f.open, back, 4096, at), "a write");
+    went(OPS->truncate(&mnt, f.open, at + 100, 1), "a cut");
+    went(OPS->truncate(&mnt, f.open, at + 4096, 1), "a growth");
+    OPS->unlock_node(&mnt, f.node);
+    check(OPS->read(&mnt, f.open, back, 4096, at) == 4096, "a read is short");
+    for (i = 0; i < 4096; i++) {
+        left += back[i] != (i < 100 ? 0x11 : 0);
+    }
+    check(left == 0, "%d bytes past the cut are not zero", left);
+    file_close(&f);
+    went(volume_unmount(), "the unmount");
+    free(made);
 }
 
 #define DIRS      6
@@ -2690,16 +2720,27 @@ int main(int argc, char **argv)
     static const struct {
         const char *name;
         void (*run)(void);
-    } groups[] = {{"--life-only", life_rows},           {"--life-orphan-only", life_orphan_rows},
-                  {"--again-only", again_rows},         {"--replay-only", replay_rows},
-                  {"--held-only", held_rows},           {"--late-only", late_rows},
-                  {"--near-only", near_rows},           {"--moved-only", moved_rows},
-                  {"--memory-only", memory_rows},       {"--abort-only", abort_rows},
-                  {"--ends-only", ends_rows},           {"--half-only", half_rows},
-                  {"--options-only", options_rows},     {"--four-only", four_rows},
-                  {"--four-list-only", four_list_rows}, {"--four-small-only", four_small_rows},
-                  {"--each-only", each_rows},           {"--busy-only", busy_rows},
-                  {"--sums-only", sums_rows},           {"--far-only", far_rows}};
+    } groups[] = {{"--life-only", life_rows},
+                  {"--life-orphan-only", life_orphan_rows},
+                  {"--again-only", again_rows},
+                  {"--replay-only", replay_rows},
+                  {"--held-only", held_rows},
+                  {"--late-only", late_rows},
+                  {"--near-only", near_rows},
+                  {"--moved-only", moved_rows},
+                  {"--memory-only", memory_rows},
+                  {"--abort-only", abort_rows},
+                  {"--ends-only", ends_rows},
+                  {"--half-only", half_rows},
+                  {"--options-only", options_rows},
+                  {"--four-only", four_rows},
+                  {"--four-list-only", four_list_rows},
+                  {"--four-small-only", four_small_rows},
+                  {"--each-only", each_rows},
+                  {"--tail-only", tail_rows},
+                  {"--busy-only", busy_rows},
+                  {"--sums-only", sums_rows},
+                  {"--far-only", far_rows}};
     unsigned i, ran = 0;
 
     host_command_server();
