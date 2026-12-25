@@ -4315,8 +4315,9 @@ static void clear_recordfail(void)
  * Puts its UUID in `uuid` and says so on the console when it does.
  *
  * A read-only mount writes nothing but a journal's replay, which clears its
- * mark, so the state on the disk is the one the kernel found at the mount,
- * whose check ran and stopped, or which another reason kept read-only.
+ * mark, and the error bit for the damage that kept it from being writable, so
+ * the state on the disk is the one the kernel found at the mount, whose check
+ * ran and stopped, or which another reason kept read-only.
  */
 static int needs_check(const char *node, const char *point, char uuid[37])
 {

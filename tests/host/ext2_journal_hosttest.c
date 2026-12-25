@@ -63,9 +63,9 @@
  *
  * The groups run alone with --NAME-only: life, life-orphan, again, replay,
  * held, late, near, moved, taken, first, memory, abort, ends, half, error,
- * error-again, panic, options, and of volumes with the features of ext4 four,
- * four-list, four-small, each, tail, busy and sums, and far on sparse ones of
- * nearly 16 TiB and of more. The test includes no hosted header, as
+ * error-again, damage, panic, options, and of volumes with the features of ext4
+ * four, four-list, four-small, each, tail, busy and sums, and far on sparse
+ * ones of nearly 16 TiB and of more. The test includes no hosted header, as
  * ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/block/disk.h"
@@ -2712,7 +2712,7 @@ static void mount_row(const struct mounted *r, const uint8_t *clean, const uint8
     if (rc == 0 && r->wrote) {
         const char *said = fsck(disk, "-fn", &rc);
 
-        check(rc == 0 || (r->volume & V_INVALID), "e2fsck says %d: %.250s", rc, said);
+        check(rc == 0 || (r->volume & (V_INVALID | V_BROKEN)), "e2fsck says %d: %.250s", rc, said);
         check(!v_needs(disk), "needs_recovery is set");
     }
     bcache_set_limit(8192);
@@ -2842,6 +2842,79 @@ static void error_again_rows(void)
     free(made);
 }
 
+/* What `spoil` changes on a volume that says it is clean. */
+#define SPOILT_DESC    0 /* a count in the descriptor of group 0 */
+#define SPOILT_ORPHANS 1 /* the orphan file's inode is no file */
+#define SPOILT_JOURNAL 2 /* the journal's inode is no file */
+#define SPOILT_KIND    3 /* none: the journal is of a kind that is not written */
+
+/** Change `what` on the volume `v`. */
+static void spoil(uint8_t *v, int what)
+{
+    if (what == SPOILT_DESC) {
+        v[(v_block(v) == 1024 ? 2048 : v_block(v)) + 14] ^= 1;
+    } else if (what == SPOILT_ORPHANS) {
+        v_inode(v, rd32(v + SB + 640))[1] = 0;
+    } else if (what == SPOILT_JOURNAL) {
+        v_inode(v, 8)[1] = 0;
+    } else {
+        v_journal(v)[43] |= 4; /* JBD2_INCOMPAT_ASYNC_COMMIT */
+    }
+}
+
+/**
+ * Damage for which a mount that was to write only reads is on the disk as the
+ * volume's error, by which init and e2fsck know that it is to be checked: the
+ * superblock said that it is clean. `e2fsck -p` then leaves it whole. A mount
+ * to read writes nothing, nor does one of a volume that is sound and only not
+ * written.
+ */
+static void damage_rows(void)
+{
+    static const struct {
+        const char *name;
+        int shape, what;
+    } rows[] = {{"a descriptor", 0, SPOILT_DESC},
+                {"a descriptor, 1 KiB", 1, SPOILT_DESC},
+                {"the orphan file", 0, SPOILT_ORPHANS},
+                {"the orphan file, no sums", FOUR_SUMLESS, SPOILT_ORPHANS},
+                {"the journal's inode", 0, SPOILT_JOURNAL},
+                {"the journal's inode, no sums", FOUR_SUMLESS, SPOILT_JOURNAL},
+                {"a kind of journal", FOUR_SUMLESS, SPOILT_KIND}};
+    unsigned i;
+
+    for (i = 0; i < sizeof(rows) / sizeof(rows[0]) * 2; i++) {
+        const struct shape *s = &fours[rows[i / 2].shape];
+        int reads = i % 2, what = rows[i / 2].what, rc;
+        int marked = !reads && what != SPOILT_KIND;
+        uint8_t *v = volume_make(s), *mended;
+        const char *said;
+        uint64_t bytes;
+
+        spoil(v, what);
+        row_begin(v, rows[i / 2].name);
+        recording = 0;
+        step = reads ? "a mount to read" : "a mount to write";
+        written = 0;
+        went(volume_mount(s->type, reads ? VFS_MS_RDONLY : 0, ""), "the mount");
+        check(em->mode == EXT2_MODE_RO, "the mode is %d: %.300s", em->mode, records);
+        check(reads || strstr(records, "mounted read-only: ") != 0, "no reason is given: %.300s",
+              records);
+        went(volume_unmount(), "the unmount");
+        check(((rd16(disk + SB + 58) & 2) != 0) == marked, "the error on the disk is %d", !marked);
+        check((written != 0) == marked, "%ld writes", written);
+        if (marked) {
+            said = fsck(disk, "-p", &rc);
+            check(rc == 1, "e2fsck -p says %d: %.250s", rc, said);
+            mended = image_read(fix_path("judged.img"), &bytes);
+            said = fsck(mended, "-fn", &rc);
+            check(rc == 0, "e2fsck -p left faults: %d: %.250s", rc, said);
+            free(mended);
+        }
+        free(v);
+    }
+}
+
 /** Meet damage on a mount with `errors=panic`. Whether the kernel stopped. */
 static int panicked(void)
 {
@@ -2932,7 +3005,7 @@ static void options_rows(void)
         {"the journal's error, to replay", V_STOPPED | V_ERRNO, &vfs_ext3_type, 0, "", 0,
          EXT2_MODE_RW, "stopped with error -5", 1, 1},
         {"no journal's inode", V_BROKEN, &vfs_ext3_type, 0, "", 0, EXT2_MODE_RO,
-         "its journal cannot be used", 0, -EROFS},
+         "its journal cannot be used", 1, -EROFS},
         {"no journal's inode, to replay", V_BROKEN | V_STOPPED, &vfs_ext3_type, 0, "", -EUCLEAN, 0,
          "journal: cannot be used", 0, 1},
         {"a small cache", V_SMALL, &vfs_ext3_type, 0, "", 0, EXT2_MODE_RO, "no room", 0, 1},
@@ -2989,6 +3062,7 @@ int main(int argc, char **argv)
                   {"--half-only", half_rows},
                   {"--error-only", error_rows},
                   {"--error-again-only", error_again_rows},
+                  {"--damage-only", damage_rows},
                   {"--panic-only", panic_rows},
                   {"--options-only", options_rows},
                   {"--four-only", four_rows},

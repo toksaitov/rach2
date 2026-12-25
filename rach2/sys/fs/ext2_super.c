@@ -1246,6 +1246,26 @@ static int refuse_features(const struct ext2_mount *em, const uint8_t *sb, uint3
     return -EINVAL;
 }
 
+/** Give `reason`, damage that e2fsck is to mend, as the one for which the
+ * volume of `em` is only read, and put the error in the mount's state, for
+ * `error_keep`. A volume that is only read for another reason, such as a
+ * feature that is not known, is not to be written and gets no error. */
+static void damage_note(struct ext2_mount *em, const char **why, const char *reason)
+{
+    if (!*why) {
+        (void)ext2_state_change(em, EXT2_ERROR_FS, 0);
+    }
+    *why = reason;
+}
+
+/** Whether `rc`, for which a file of the volume's own cannot be used, says that
+ * it is damaged or does not read, and not that it is of a kind this driver
+ * lacks or that memory is short. */
+static int says_damage(int rc)
+{
+    return rc == -EUCLEAN || rc == -EBADMSG || rc == -EIO || rc == -ESTALE;
+}
+
 /** Take the numbers and the features of the superblock `sb` into `em` as they
  * stand, none judged but the block size. The high halves of the block counts,
  * and a descriptor of another size than 32 bytes, come with `64bit` alone. */
@@ -1501,11 +1521,11 @@ static int group_take(struct ext2_mount *em, uint32_t g, const uint8_t *raw, con
     k_memcpy(ext2_gd(em, g), raw, ext2_gd_bytes(em));
     if (!ext4_desc_sound(em, g, raw)) {
         klog(KLOG_WARN, "ext2", "group %d: its descriptor has a bad checksum", (int)g);
-        *why = "a group descriptor is damaged: run e2fsck";
+        damage_note(em, why, "a group descriptor is damaged: run e2fsck");
     } else if (g == 0 && em->csum.on &&
                (ext2_le16(raw + EXT2_GD_FLAGS) & (EXT2_GD_INODE_UNINIT | EXT2_GD_BLOCK_UNINIT))) {
         klog(KLOG_WARN, "ext2", "group 0: its bitmaps are marked as never written");
-        *why = "a group descriptor is damaged: run e2fsck";
+        damage_note(em, why, "a group descriptor is damaged: run e2fsck");
     }
     em->free_blocks += ext2_gd_count(ext2_gd(em, g), EXT2_GD_FREE_BLOCKS);
     em->free_inodes += ext2_gd_count(ext2_gd(em, g), EXT2_GD_FREE_INODES);
@@ -1660,6 +1680,7 @@ static int zone_join(struct ext2_mount *em, uint32_t ino, uint32_t *blocks)
 static int zones_inodes(struct ext2_mount *em, const char **why)
 {
     uint32_t inos[2], blocks, i;
+    const char *reason;
     int rc = 0;
 
     inos[0] = em->journal_ino;
@@ -1675,7 +1696,12 @@ static int zones_inodes(struct ext2_mount *em, const char **why)
         if (rc != 0 && rc != -ENOMEM) {
             klog(KLOG_WARN, "ext2", "inode %d: the blocks of the %s cannot be found (%d)",
                  (int)inos[i], i == 0 ? "journal" : "orphan file", rc);
-            *why = i == 0 ? "its journal cannot be used" : "its orphan file is damaged: run e2fsck";
+            reason =
+                i == 0 ? "its journal cannot be used" : "its orphan file is damaged: run e2fsck";
+            if (says_damage(rc)) {
+                damage_note(em, why, reason);
+            }
+            *why = reason;
             rc = 0;
         }
     }
@@ -1844,18 +1870,20 @@ static int volume_again(struct ext2_mount *em, const char **why)
  * from the disk alone, since what the cache has of it is older, and refused
  * when the replay moved the journal (`ext2_log_again`). An error bit that the
  * superblock had before the replay stays in the state, as in Linux's
- * `ext4_load_journal`, for the store that ends the mount's opening: it may have
- * been written in its place, and the log then has an older image without it. A
- * journal that cannot be used is a reason to only read the volume, in `*why`,
- * unless it holds changes that the volume lacks. 0; -EROFS, logged, for one to
- * replay on a device that takes no write; or -errno.
+ * `ext4_load_journal`, for the store that ends the mount's opening: it may
+ * have been written in its place, and the log then has an older image without
+ * it. The damage that the reading before the replay met does not, since a cut
+ * in the writes that the replay makes again leaves such. A journal that cannot
+ * be used is a reason to only read the volume, in `*why`, unless it holds
+ * changes that the volume lacks. 0; -EROFS, logged, for one to replay on a
+ * device that takes no write; or -errno.
  */
 static int journal_mount(struct ext2_mount *em, uint32_t flags, const char **why)
 {
     int how = jbd2_mount_choice((em->incompat & EXT2_INCOMPAT_RECOVER) != 0,
                                 (flags & VFS_MS_RDONLY) || *why,
                                 (em->dev->flags & BLOCK_READ_ONLY) != 0, 0);
-    uint32_t error = em->state & EXT2_ERROR_FS;
+    uint32_t error = em->state_stored & EXT2_ERROR_FS;
     int rc, given;
 
     if (how == -EROFS) {
@@ -1867,6 +1895,9 @@ static int journal_mount(struct ext2_mount *em, uint32_t flags, const char **why
     }
     rc = ext2_log_load(em, how);
     if (how != JBD2_REPLAY) {
+        if (says_damage(rc)) {
+            damage_note(em, why, "its journal cannot be used");
+        }
         *why = rc != 0 ? "its journal cannot be used" : *why;
         return rc == -ENOMEM ? rc : 0;
     }
@@ -1953,12 +1984,32 @@ static int mode_plain(struct ext2_mount *em, int writable)
     return rc;
 }
 
+/** Put on the medium the error that the reading of a volume with a journal met
+ * (`damage_note`), for a mount that was to write and only reads because of it.
+ * init and bootctl send a volume to e2fsck by this bit, and `e2fsck -p` passes
+ * over one that says it is clean. When the store fails, the mount still
+ * reads. */
+static void error_keep(struct ext2_mount *em)
+{
+    int rc = 0;
+
+    if (em->state & ~em->state_stored & EXT2_ERROR_FS) {
+        em->opening = 1;
+        rc = ext2_sb_store(em);
+        em->opening = 0;
+    }
+    if (rc != 0) {
+        klog(KLOG_WARN, "ext2", "superblock cannot be stored: the error stays in memory");
+    }
+}
+
 /**
  * Set the mode of the mount `mnt` of `em`, asked for with `flags`, once the
  * volume is read: read-only when `flags` or the volume ask it, the latter by
  * the reason `why`, which is logged, or when its opening finds a reason, and
  * writable otherwise. A mount the driver makes read-only has VFS_MS_RDONLY
- * set in `mnt->flags`. 0 or -errno.
+ * set in `mnt->flags`, and leaves the damage that made it so on the medium
+ * (`error_keep`). 0 or -errno.
  */
 static int mount_mode(struct ext2_mount *em, struct vfs_mount *mnt, uint32_t flags, const char *why)
 {
@@ -1976,6 +2027,9 @@ static int mount_mode(struct ext2_mount *em, struct vfs_mount *mnt, uint32_t fla
     }
     if (rc != 0) {
         mnt->flags |= VFS_MS_RDONLY;
+        if (em->log.used && !(flags & VFS_MS_RDONLY)) {
+            error_keep(em);
+        }
     }
     return 0;
 }

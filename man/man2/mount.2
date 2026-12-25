@@ -814,6 +814,12 @@ or
 a remount writable checks the volume again and is
 .Er EROFS
 while the check still stops.
+.Pp
+A volume with a journal is not checked by the kernel.
+One that was to be mounted writable, and whose group descriptors, journal or
+orphan file are damaged, is mounted read-only with its error bit set, so that
+e2fsck checks it.
+.Pp
 A fault an ext2 mount meets later sets the error bit on a writable
 mount and then, as Linux's
 .Ql errors=
