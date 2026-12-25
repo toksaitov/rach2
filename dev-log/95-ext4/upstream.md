@@ -67,3 +67,25 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: nothing to repair; `dir_realign` in `ext2_dir.c` goes on at the next block. `turns.c` lets Linux give a name twice in a directory without an index.
 * Status: unreported.
 * Next: `fs/ext4/dir.c` on the branch master, read on 2026-12-25 with its last change of 2026-12-21, has the same expression at line 260; look through the archive of linux-ext4 and see whether `fs/ext2` and `fs/ext3` of older versions differ, then send a patch that adds the offset.
+
+## Linux shows a direct read the old bytes of a block just given on ext3
+
+* Project: Linux 6.12.107, Debian's `linux-image-6.12.107+deb13-cloud-amd64-unsigned` 6.12.107-1, which `tests/kvm/guests/debian.txt` pins. The lines below are of 6.12.115.
+* Fails: an `O_DIRECT` read of a hole into which another process stores through a mapping can return what the block's last owner left there, another user's bytes. The read has its pages written back once (`kiocb_write_and_wait`, `fs/iomap/direct-io.c:626`) and then looks up the blocks one after another (line 692), under the inode's lock, which `ext4_page_mkwrite` (`fs/ext4/inode.c:6250`) and the write-back do not take. A page stored into and written back between the two has a block whose data is still on its way to the disk, and the read takes what the disk has. `iomap` knows of the race: for a block only reserved it answers `EIO`, with the reason in a comment (line 539). A file with extents gets an unwritten one first (`dioread_nolock`), which reads as zeros; a file mapped by pointer blocks, as on ext3, has no such mark.
+* Found: 2026-12-25 on the testing PC, milestone 95, task #7005: the load `stranger` of `tests/run ext4cut`, which reads as another user on a disk of old bytes, run on Linux with ext3, once in seven runs.
+* Reproduction: `direct/stale.sh` with `direct/stale.c` as process 1 of a guest, on a volume of `mke2fs -t ext3` whose free blocks hold the byte `O`. One process stores into the pages of a hole, one calls `sync_file_range`, and one reads 256 pages at a time past the cache.
+* Evidence: old bytes in 372, 459, 589, 376 and 424 of 8,192 pages in five runs with ext3, and in none in three runs with ext4.
+* Rach2: nothing to repair; a direct read goes through the cache under the node's lock. The load `stranger` runs on Rach2 alone.
+* Status: unreported.
+* Next: `fs/iomap/direct-io.c` on the branch master, read on 2026-12-25, has the same order at line 772 and the same comment at line 672; look through the archives of linux-ext4 and linux-fsdevel for the case of a mapped block, then report it with the program.
+
+## QEMU's write log fails a joined request of as many pieces as the host takes
+
+* Project: QEMU 10.2.1, Ubuntu's `1:10.2.1+ds-1ubuntu3.4`.
+* Fails: with `blklogwrites` between virtio-blk and a file, a long write of the guest ends with an I/O error now and then, and the log keeps a gap of zeros in its place, behind which nobody can read it. virtio-blk joins neighbouring requests up to the pieces of memory the drive takes (`hw/block/virtio-blk.c:310`), 1,024 for a file, the host's `IOV_MAX`. `blk_log_writes_co_log` adds two pieces of its own to them (`block/blklogwrites.c:504`), and the host refuses the call. The driver's `bdrv_refresh_limits` (line 328) sets the alignment and leaves `max_iov` as its children have it.
+* Found: 2026-12-25 on the testing PC, milestone 95, task #7005: one of ten runs of the case `ext4-revoke` of `tests/run ext4cut`, whose judge stopped at `log entry 9 writes nothing`.
+* Reproduction: a guest of Linux writes many MiB in one piece to a virtio disk of QEMU behind `blklogwrites`, without `request-merging=off`, until four requests of 256 pieces are joined.
+* Evidence: the guest's `I/O error, dev vda, sector 16784 op 0x1:(WRITE) flags 0x4000 phys_seg 254` and `sector 18816 ... phys_seg 2`, and so on for eight requests, which are two joined ones of 1,024 pieces; the log's next entry stands 4 MiB and one sector behind the empty one. None in 24 runs of the same case and of `ext4-stranger` with `request-merging=off`.
+* Rach2: `tests/system/ext4/check.py` and `tests/system/ext2cut/check.py` give the disk `request-merging=off`. A guest's own request has 254 pieces at most.
+* Status: unreported.
+* Next: `block/blklogwrites.c` on the branch master, read on 2026-12-25, has the same lines; have its `bdrv_refresh_limits` take two from `max_iov`, try that, and send it to qemu-block.
