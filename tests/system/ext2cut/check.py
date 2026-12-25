@@ -487,7 +487,8 @@ def boot(work, kernel, words, shape, patient, logged=True, arch="x86_64", trap=N
     if shape["bus"] == "ahci":
         device = ["-device", "ahci,id=ahci", "-device", "ide-hd,drive=cut,bus=ahci.0"]
     else:
-        device = ["-device", "virtio-blk-pci,drive=cut" +
+        # The log fails a joined request of as many pieces as the host takes.
+        device = ["-device", "virtio-blk-pci,drive=cut,request-merging=off" +
                   (",queue-size=%d" % shape["queue"] if shape["queue"] else "")]
     image = "image" if trap is not None else "disk" if logged else "cut"
     drive = ["-blockdev", "driver=file,filename=%s,node-name=%s" % (disk, image)]

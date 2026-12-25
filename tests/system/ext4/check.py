@@ -173,6 +173,8 @@ HAVE = 12
 # How often each system writes in FS-turns, and the files a turn of forced.c
 # makes.
 TURNS, EACH = 5, 240
+# How often a case is run whose log does not show what it forces.
+TRIES = 4
 # The most cuts of a volume with a fault built in, which some dozen show.
 FAULT_CUTS = 300
 # The volumes a process of cuts.py has at once: the cut, its three replays and
@@ -231,7 +233,8 @@ def boot_trees(work, how, system, words, disks):
 def boot(work, how, writer, words, shape, disk=None):
     """Boot the load on the system `writer` with the volume of `work` behind
     its log, or on `disk`, one that fails, with no log; return what it
-    said."""
+    said. QEMU joins no requests, since its log fails one that has as many
+    pieces of memory as the host takes, to which it adds its own."""
     image, log = os.path.join(work, "disk.img"), os.path.join(work, "log")
     open(log, "wb").close()
     argv = [how["qemu"] if writer == "rach2" else "qemu-system-x86_64", "-accel", ext2cut.accel(),
@@ -250,7 +253,8 @@ def boot(work, how, writer, words, shape, disk=None):
         if shape["slow"]:
             argv += ["-object", "throttle-group,id=slow,x-bps-write=%d" % (shape["slow"] << 10),
                      "-blockdev", "driver=throttle,throttle-group=slow,file=fast,node-name=cut"]
-    argv += ["-device", "virtio-blk-pci,drive=cut,werror=report,rerror=report"]
+    argv += ["-device",
+             "virtio-blk-pci,drive=cut,request-merging=off,werror=report,rerror=report"]
     if shape["git"]:
         argv += ["-drive", "file=%s,format=raw,if=none,id=git,readonly=on"
                  % os.path.join(work, "git.img"), "-device", "virtio-blk-pci,drive=git"]
@@ -323,22 +327,36 @@ def judge(work, how, cuts, fault=None):
     return p.returncode, text.splitlines()[-1] if text else "cuts.py said nothing"
 
 
+def attempt(name, work, how, cuts, fault=None):
+    """Run case `name` in the directory `work` and judge it as `judge` does. A
+    log that does not show what the case is there to force says nothing of the
+    system, so such a run is made again, TRIES in all."""
+    for left in reversed(range(TRIES)):
+        record(name, work, how)
+        status, last = judge(work, how, cuts, fault)
+        if not left or not last.startswith("cuts: void: "):
+            break
+        print("  ext4: made again: %s" % last, flush=True)
+        for entry in os.scandir(work):
+            os.unlink(entry.path)
+    return status, last
+
+
 def run_faults(name, work, how):
     """Run the case `name` of the built-in faults in the directory `work`;
     raise Failed when one is not found."""
     for load, faults in FAULTY.items():
         part = os.path.join(work, load)
         os.mkdir(part)
-        record(name[:-len("faults")] + load, part, how)
-        for fault in (None,) + faults:
-            cuts = budget(load, how)
-            status, last = judge(part, how, min(cuts, FAULT_CUTS) if fault else cuts, fault)
-            if fault is None and status != 0:
-                raise Failed("%s, with no fault: %s" % (load, last))
-            if fault is not None and status != 1:
+        cuts = budget(load, how)
+        status, last = attempt(name[:-len("faults")] + load, part, how, cuts)
+        if status != 0:
+            raise Failed("%s, with no fault: %s" % (load, last))
+        for fault in faults:
+            status, last = judge(part, how, min(cuts, FAULT_CUTS), fault)
+            if status != 1:
                 raise Failed("the fault %s was not found: %s" % (fault, last))
-            if fault is not None:
-                print("  ext4: found: %s, by the load %s" % (fault, load), flush=True)
+            print("  ext4: found: %s, by the load %s" % (fault, load), flush=True)
         shutil.rmtree(part)
 
 
@@ -492,8 +510,7 @@ def run_case(name, work, how):
     if name.endswith("-mounts"):
         run_mounts(name, work, how)
         return
-    record(name, work, how)
-    status, last = judge(work, how, budget(parts(name)[2], how), how["fault"])
+    status, last = attempt(name, work, how, budget(parts(name)[2], how), how["fault"])
     if status != 0:
         raise Failed(re.sub(r"^cuts: (fail: )?", "", last))
 
@@ -517,9 +534,12 @@ def room(name, jobs):
 
 
 def names():
-    """Every case, in order."""
-    both = [load for load in LOADS if load not in OURS] + ["faults"]
+    """Every case, in order. The built-in faults try the judge on Linux's logs
+    alone: Rach2 moves its journal's tail long before it needs the room, so that
+    in a log of its own the loss of the flush behind that write shows nowhere."""
+    both = [load for load in LOADS if load not in OURS]
     own = ["%s-%s" % (fs, load) for load in both for fs in ("ext3", "ext4")]
+    faults = ["%s-faults" % fs for fs in ("ext3", "ext4")]
     broken = list(OURS) + ["mounts"] + ["fails-" + kind for kind in FAILS]
     ours = ["rach2-%s-%s" % (fs, load) for load in broken for fs in ("ext3", "ext4")
             if fs == "ext4" or load not in TREES]
@@ -527,7 +547,7 @@ def names():
     grown = [who + "%s-trees" % fs for fs in trees.SHAPES for who in ("", "rach2-")]
     grown += ["ext4-crowd", "rach2-ext4-crowd", "ext4-wide", "rach2-ext4-wide",
               "rach2-ext4-damage"]
-    return own + turns + grown + ["rach2-" + name for name in own] + ours
+    return own + faults + turns + grown + ["rach2-" + name for name in own] + ours
 
 
 def members(name):
