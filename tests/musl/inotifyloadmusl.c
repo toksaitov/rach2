@@ -806,12 +806,12 @@ static void counts(unsigned s)
 }
 
 /** Take the volume away, whose standing watches must then each report
- * IN_UNMOUNT and IN_IGNORED. */
+ * IN_UNMOUNT, those of the directories with IN_ISDIR, and IN_IGNORED. */
 static void finish(const char *type)
 {
     char buf[4096] __attribute__((aligned(8)));
     const struct inotify_event *e;
-    unsigned unmounts = 0, ignored = 0, want = bare ? 0 : DIRS + WORKERS;
+    unsigned unmounts = 0, dirs = 0, ignored = 0, want = bare ? 0 : DIRS + WORKERS;
     ssize_t n, at;
 
     if (have_bind && umount(bound) != 0) {
@@ -827,13 +827,15 @@ static void finish(const char *type)
     while (!bare && (n = read(st.in, buf, sizeof(buf))) > 0) {
         for (at = 0; at < n; at += (ssize_t)sizeof(*e) + (ssize_t)e->len) {
             e = (const struct inotify_event *)(const void *)(buf + at);
-            unmounts += e->mask == IN_UNMOUNT;
+            unmounts += (e->mask & ~(uint32_t)IN_ISDIR) == IN_UNMOUNT;
+            dirs += e->mask == (IN_UNMOUNT | IN_ISDIR);
             ignored += e->mask == IN_IGNORED;
         }
     }
-    if (unmounts != want || ignored != want) {
-        fail("the unmount reported %u IN_UNMOUNT and %u IN_IGNORED to %u watches", unmounts,
-             ignored, want);
+    if (unmounts != want || dirs != (bare ? 0 : DIRS) || ignored != want) {
+        fail("the unmount reported %u IN_UNMOUNT, %u of directories, and %u IN_IGNORED to %u "
+             "watches",
+             unmounts, dirs, ignored, want);
     }
 }
 

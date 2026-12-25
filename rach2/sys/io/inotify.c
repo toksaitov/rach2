@@ -448,7 +448,7 @@ void inotify_unmount(struct vfs_mount *mnt)
         for (w = by_file[slot]; w; w = next) {
             next = w->fnext;
             if (w->mnt == mnt) {
-                queue_event(w->owner, w->wd, IN_UNMOUNT, 0, NULL);
+                queue_event(w->owner, w->wd, IN_UNMOUNT | (w->isdir ? IN_ISDIR : 0u), 0, NULL);
                 drop(w);
             }
         }

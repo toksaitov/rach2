@@ -113,9 +113,9 @@ void inotify_desc(struct open_file *ofd, uint32_t mask);
  * then IN_IGNORED, and the watches go. */
 void inotify_gone(struct vfs_mount *mnt, uint64_t ino);
 
-/** `mnt` is being unmounted: IN_UNMOUNT and IN_IGNORED to every watch of a
- * file on it, and the watches go. A watch is kept by the base mount, so the
- * unmount of a bind mount ends none. */
+/** `mnt` is being unmounted: IN_UNMOUNT, with IN_ISDIR for a directory, and
+ * IN_IGNORED to every watch of a file on it, and the watches go. A watch is
+ * kept by the base mount, so the unmount of a bind mount ends none. */
 void inotify_unmount(struct vfs_mount *mnt);
 
 /** A new cookie, never 0, for the IN_MOVED_FROM and IN_MOVED_TO of one
