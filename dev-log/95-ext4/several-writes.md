@@ -4,7 +4,7 @@ The buffer cache had one write on the disk at a time and slept until it was answ
 
 ## What it gains
 
-Medians of five rounds on 25 December 2026 on the testing PC, in QEMU with KVM, one guest at a time with 4 processors and 4 GiB, each round with the kernel before (b1132f0558), the one after (f6318da61c) and Linux 6.12.107 in turn. Other loops kept the host's load between 4 and 15. The disk is a file in memory, or the same with each read, write and flush answered 100 us later, as an SSD does.
+Medians of five rounds on 25 December 2026 on the testing PC, in QEMU with KVM, one guest at a time with 4 processors and 4 GiB, each round with the kernel before (b1132f0558), the one after (8dfae253ad) and Linux 6.12.107 in turn. Other loops kept the host's load between 4 and 15. The disk is a file in memory, or the same with each read, write and flush answered 100 us later, as an SSD does.
 
 | | Before | After | Linux | Before, 100 us | After, 100 us | Linux, 100 us |
 |---|---:|---:|---:|---:|---:|---:|
