@@ -935,10 +935,13 @@ struct ext2_mount {
     uint64_t linked_at, removed, removed_written;
     /* The marks of the names a removal waits for (`name_only`, `names_commit`),
      * under `newdir_lock` too: the last given; the last that is on the medium
-     * with all before it; the last that is so but for those in the cache block
-     * `only_but`; and the last of a file whose node left memory before a name
-     * of it was known to be there (`ext2_name_lost`). */
-    uint64_t only_at, only_sure, only_done, only_but, only_lost;
+     * with all before it; and the last of a file whose node left memory before
+     * a name of it was known to be there (`ext2_name_lost`). Two names may have
+     * one mark, so they are counted too: those given so far; how many of them
+     * were when a removal last put all on the medium; and how many when one
+     * last did so but for those in the cache block `only_but`. */
+    uint64_t only_at, only_sure, only_lost;
+    uint64_t only_names, only_clean, only_done, only_but;
     /* The files closed since the last removal of a name with bytes no `fsync`
      * has covered, each with the mark at its close, or an inode number of 0,
      * and the mark of the last there was no place for, or 0
@@ -1505,7 +1508,7 @@ int ext2_newdir_add(struct ext2_mount *em, uint32_t ino, uint64_t at);
 int ext2_removal_settle(struct ext2_mount *em, uint32_t ino);
 int ext2_removal_order(struct ext2_mount *em, const struct ext2_node *d, uint64_t off);
 int ext2_path_commit(struct ext2_mount *em, const struct ext2_node *d);
-void ext2_name_mark(struct ext2_mount *em, uint64_t *last);
+void ext2_link_mark(struct ext2_mount *em);
 int ext2_links_commit(struct ext2_mount *em, const struct ext2_node *n);
 int ext2_name_unwritten(struct ext2_mount *em, struct ext2_node *d, const struct ext2_node *gone,
                         uint64_t off);

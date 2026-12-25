@@ -516,17 +516,16 @@ int ext2_path_commit(struct ext2_mount *em, const struct ext2_node *d)
     return rc;
 }
 
-/** Note in `*last`, the mount's `linked_at` or `only_at`, that a name was just
- * written. The count is read before the lock, under which nothing calls the
- * cache, so a call on another processor may have stored a later one, which
- * stays. */
-void ext2_name_mark(struct ext2_mount *em, uint64_t *last)
+/** Note in the mount's `linked_at` that a `link` was just written. The count is
+ * read before the lock, under which nothing calls the cache, so a call on
+ * another processor may have stored a later one, which stays. */
+void ext2_link_mark(struct ext2_mount *em)
 {
     uint64_t at = bcache_marks();
     uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
 
-    if (at > *last) {
-        *last = at;
+    if (at > em->linked_at) {
+        em->linked_at = at;
     }
     spin_unlock_irqrestore(&em->newdir_lock, flags);
 }
@@ -614,6 +613,7 @@ static void name_only(struct ext2_mount *em, const struct ext2_node *d, struct e
 {
     uint32_t type = n->mode & S_IFMT_, ino = d->ino, flags;
     int depth, noted, first = n->nlink == 1;
+    uint64_t at;
 
     if (type != S_IFREG_ && type != S_IFLNK_) {
         return;
@@ -648,7 +648,11 @@ static void name_only(struct ext2_mount *em, const struct ext2_node *d, struct e
         }
         noted = bcache_entry_only(em->dev, blk);
     }
-    ext2_name_mark(em, &em->only_at);
+    at = bcache_marks();
+    flags = spin_lock_irqsave(&em->newdir_lock);
+    em->only_at = at > em->only_at ? at : em->only_at;
+    em->only_names++;
+    spin_unlock_irqrestore(&em->newdir_lock, flags);
     vfs_given(em->mnt);
 }
 
@@ -785,20 +789,23 @@ static int closed_commit(struct ext2_mount *em, const struct ext2_closed *list, 
  * the files closed since the last such removal, with their bytes
  * (`ext2_closed_note`), and the names given so far (`name_only`), but for
  * those in the cache block `blk` of the removal itself, which go with it in
- * one write. Nothing once the medium has them. The caller holds the lock of
- * the directory `blk` is of, so that nobody else changes the block, and no
- * buffer. 0, or -errno.
+ * one write. Nothing once the medium has them, which the count of the names
+ * tells and not their marks: a name whose block gets its note only after this
+ * has looked for it may have the mark of one written here. The caller holds
+ * the lock of the directory `blk` is of, so that nobody else changes the
+ * block, and no buffer. 0, or -errno.
  */
 static int names_commit(struct ext2_mount *em, uint64_t blk, uint32_t ino)
 {
     struct ext2_closed list[EXT2_CLOSED];
-    uint64_t over, upto;
+    uint64_t over, upto, names;
     int closed = closed_look(em, list, &over);
     int clean, done, rc = 0;
     uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
 
     upto = em->only_at;
-    done = upto <= em->only_sure || (upto <= em->only_done && em->only_but == blk);
+    names = em->only_names;
+    done = names == em->only_clean || (names == em->only_done && em->only_but == blk);
     spin_unlock_irqrestore(&em->newdir_lock, flags);
     if (done && !closed) {
         return 0;
@@ -812,10 +819,11 @@ static int names_commit(struct ext2_mount *em, uint64_t blk, uint32_t ino)
     if (rc == 0) {
         closed_forget(em, list, over);
         flags = spin_lock_irqsave(&em->newdir_lock);
-        if (clean && upto > em->only_sure) {
-            em->only_sure = upto;
+        if (clean) {
+            em->only_sure = upto > em->only_sure ? upto : em->only_sure;
+            em->only_clean = names > em->only_clean ? names : em->only_clean;
         }
-        em->only_done = upto;
+        em->only_done = names;
         em->only_but = blk;
         spin_unlock_irqrestore(&em->newdir_lock, flags);
     }

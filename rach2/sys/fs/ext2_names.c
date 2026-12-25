@@ -1193,7 +1193,7 @@ static int link_add(struct ext2_mount *em, struct ext2_node *d, const char *name
         return rc;
     }
     if (!first) {
-        ext2_name_mark(em, &em->linked_at);
+        ext2_link_mark(em);
     }
     n->linkable = 0;
     n->parent_hint = d->ino;

@@ -462,6 +462,81 @@ static void kept_swept_row(void)
     flush_row_end();
 }
 
+/** Process B's turn ends once the entry it gives is in the cache, before it
+ * notes the entry's block: the first take of the lock of the names' marks with
+ * the block dirty. */
+static void kept_tied_stop(struct spinlock *lock)
+{
+    if (lock == &ext2_em_of(&mnt)->newdir_lock && bcache_dirtied(&dev, crossed.first) != 0) {
+        host_spin_hook = 0;
+        pass_turn();
+    }
+}
+
+/** Once A's own name has its mark, and before a mark of its times, the names
+ * so far are written as for a removal on another volume (`give`), and process B
+ * goes on to its end. */
+static void kept_tied_give(struct spinlock *lock)
+{
+    const struct ext2_mount *em = ext2_em_of(&mnt);
+
+    if (lock != &em->newdir_lock && host_spin_held == 0 && em->only_at > em->only_sure) {
+        host_spin_hook = 0;
+        crossed.rc = OPS->give(&mnt);
+        pass_turn();
+    }
+}
+
+/** Process B: the name "new" given in the directory. */
+static void kept_tied_body(void)
+{
+    host_spin_hook = kept_tied_stop;
+    missed_rc = OPS->symlink(&mnt, crossed.dir, "new", "x");
+}
+
+/**
+ * Two names given on two processors with no dirty mark between their own, while
+ * a third writes the names so far (`names_commit`) and does not find the one
+ * whose block has no note yet. The next removal of a last name writes that one,
+ * so that a power cut which leaves the removal leaves the name.
+ */
+static void kept_tied_row(void)
+{
+    void *d = 0, *f = 0;
+    int rc, err;
+
+    if (!flush_row_mount()) {
+        return;
+    }
+    d = newname_dir(mnt.root, "a", "/a");
+    rc = d ? newname_file(mnt.root, "old", 0) : -EINVAL;
+    f = rc == 0 ? walk("/old", &err) : 0;
+    rc = f ? write_at(f, kept_data(), KEPT_BYTES, 0) : -EINVAL;
+    newname_put_dir(f);
+    rc = rc == 0 ? newname_file(d, "x", 1) : rc;
+    check(rc == 0 && OPS->sync(&mnt) == 0 && OPS->give(&mnt) == 0,
+          "a file with a pointer block and another, synced");
+    crossed.rc = 1;
+    crossed.dir = d;
+    crossed.first = d ? (uint32_t)order_inode_word(lock_ino(d), 0) : 0;
+    missed_rc = 1;
+    start_turns(kept_tied_body);
+    pass_turn();
+    host_spin_hook = kept_tied_give;
+    rc = missed_rc == 1 ? OPS->symlink(&mnt, mnt.root, "other", "x") : -EINVAL;
+    check(rc == 0 && crossed.rc == 0 && missed_rc == 0 && !turns_active() && !host_spin_hook,
+          "two names given, one noted after the names so far were written");
+    host_spin_hook = 0;
+    finish_turns();
+    check(OPS->unlink(&mnt, mnt.root, "old") == 0, "the file is removed");
+    newname_put_dir(d);
+    drop_as_crash();
+    check(mount_ro() == 0 && newname_absent("/old") && !newname_absent("/a/new"),
+          "a power cut after the removal leaves the name given before it");
+    unmount_image();
+    flush_row_end();
+}
+
 /**
  * A removal in one block of a directory after one in another that an fsync has
  * written: it leaves the other block alone, where a new name waits that must
@@ -506,6 +581,7 @@ static void kept_rows(void)
     kept_crossed_row();
     kept_missed_row();
     kept_swept_row();
+    kept_tied_row();
     kept_other_block_row();
     async_reuse_row("a new file takes a name kept back", REUSE_CREATE, REUSE_REMOVED | REUSE_TWO);
     async_reuse_row("a link takes a name kept back", REUSE_LINK,
