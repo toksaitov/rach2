@@ -601,6 +601,10 @@ Memory and FUSE:
 * The kernel's lock checker takes the locks of two FUSE mounts, one of which passes through to the other, for one lock taken twice. No lock is wrong there, since a mount passes through only to one that is less deep. The installed system's source has it, but its kernel is built without the checker.
 * A signal that a program handles ends its call on a FUSE mount with `EINTR`, a `stat` too, when the program that serves the mount has not yet read the request. On Linux only a signal that ends the program does. The installed system has it.
 
+The debug shell:
+
+* `exec` of the debug shell loads a program without its dynamic linker, so a dynamically linked one ends at once with a fault at address 0; a static one, as `/sbin/init` and BusyBox are, runs, and starts any other. The installed system has it.
+
 ## Faults of the installed system
 
 The end review reads this milestone together with the fix-up it stands on, so some of what it found is in the installed system too, `c6294dd20f`. This is the list of those faults, with what goes wrong for a user, what holds now and the commit. The installed system has them until this milestone is released and installed. The first findings, in swap, in merged fences and in FUSE, are not here, since their repairs went into `c6294dd20f` before its install.
