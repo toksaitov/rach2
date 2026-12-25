@@ -438,6 +438,44 @@ static void held_cases(void)
     dma_fence_put(y);
     held_array = NULL;
 }
+/* The points and the earlier one's fence of `leaf_cases`. */
+static struct dma_fence *walked_head, *walked_leaf;
+
+/** On another processor the earlier point's fence completes and a walk of
+ * the timeline unlinks the point, as the merge makes its context. */
+static void walk_past(struct spinlock *lock)
+{
+    if (lock != &context_lock)
+        return;
+    host_spin_hook = NULL;
+    dma_fence_signal(walked_leaf);
+    dma_fence_put(dma_fence_chain_walk(dma_fence_get(walked_head)));
+}
+
+/**
+ * A merge of a timeline's active leaves holds them: the earlier point's
+ * fence, which the point alone holds, signals and is dropped by a walk
+ * between the merge's own walk and its array. The merge reads it after, which
+ * the sanitizer reports of a leaf not held, and keeps both leaves.
+ */
+static void leaf_cases(void)
+{
+    uint64_t context = dma_fence_context_alloc(2);
+    struct dma_fence_chain *c1 = dma_fence_chain_alloc(), *c2 = dma_fence_chain_alloc();
+    struct dma_fence *late = new_fence(context + 1, 1), *f;
+    walked_leaf = new_fence(context, 1);
+    walked_head = &c2->base;
+    dma_fence_chain_init(c1, NULL, walked_leaf, 1);
+    dma_fence_chain_init(c2, &c1->base, late, 2);
+    host_spin_hook = walk_past;
+    f = dma_fence_unwrap_merge(&walked_head, 1);
+    CHECK(!host_spin_hook && !c2->prev, "a walk dropped the earlier point during the merge");
+    CHECK(f && dma_fence_count(f) == 2 && walked_leaf->refs == 1 && late->refs == 2,
+          "the merge alone holds the earlier leaf, and the later with its point");
+    dma_fence_put(f);
+    dma_fence_put(walked_head);
+    walked_head = walked_leaf = NULL;
+}
 /** Test merge flattening, duplicate timelines, errors and callback teardown. */
 static void merge_cases(void)
 {
@@ -880,6 +918,7 @@ int main(int argc, char **argv)
     interrupt_cases();
     enable_cases();
     held_cases();
+    leaf_cases();
     merge_cases();
     buffer_cases();
     sync_cases();

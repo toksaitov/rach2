@@ -653,7 +653,9 @@ struct dma_fence *dma_fence_merge(struct dma_fence **fences, uint32_t count)
 
 /** Merge the leaves still active of each fence as Linux's
  * dma_fence_unwrap_merge does, omitting work already finished and keeping
- * the newest completion time when nothing is left. */
+ * the newest completion time when nothing is left. Each leaf is held from
+ * the walk to the merge's end, since a point the walk has left may be
+ * unlinked and freed with its fence by another (`dma_fence_chain_walk`). */
 struct dma_fence *dma_fence_unwrap_merge(struct dma_fence **fences, uint32_t count)
 {
     struct dma_fence_unwrap u;
@@ -675,13 +677,15 @@ struct dma_fence *dma_fence_unwrap_merge(struct dma_fence **fences, uint32_t cou
         for (f = dma_fence_unwrap_first(fences[i], &u); f; f = dma_fence_unwrap_next(&u)) {
             if (!dma_fence_is_signaled(f)) {
                 if (n < total)
-                    leaves[n++] = f;
+                    leaves[n++] = dma_fence_get(f);
             } else if (f->timestamp_ns > timestamp)
                 timestamp = f->timestamp_ns;
         }
     out = dma_fence_merge(leaves, n);
     if (!n && out)
         out->timestamp_ns = timestamp;
+    for (i = 0; i < n; i++)
+        dma_fence_put(leaves[i]);
     kfree(leaves);
     return out;
 }
