@@ -1278,6 +1278,8 @@ static void changed_medium_rows(void)
     CHECK("and so does the next to it", write_after(1, 7, 0x5A, 0, 0) == -EIO);
     CHECK("and the other unit goes on",
           write_after(0, 9, 0x5C, 0, 0) == 0 && dev.medium[9 * SECTOR] == 0x5C && drops == 0);
+    CHECK("until its card is changed too", write_after(0, 7, 0x5A, 1, 0x28) == -EIO);
+    CHECK("and the reader, with no unit left, is enumerated again", drops == 1);
 }
 
 /** A hard disk behind a USB bridge, which gives the code of a changed medium

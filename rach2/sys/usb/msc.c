@@ -251,7 +251,7 @@ struct msc_device {
     /* The logical units that answered, each with the block device it is
      * published as, whose `drvdata` is the unit's record. */
     struct msc_lun luns[MSC_MAX_LUNS];
-    int ready_luns;
+    int ready_luns; /* the units in service: those that answered, less the lost */
     /* The request in flight, and whether it is a flush. Two processes may
      * want one stick, since either can sleep inside a request while the
      * other runs, so the requests are admitted in the order they arrived,
@@ -1535,7 +1535,8 @@ static void unit_lost(struct msc_device *m)
          m->device, m->lun);
     m->luns[m->lun].lost = 1;
     serve_end(m, -EIO);
-    if (m->ready_luns == 1) {
+    m->ready_luns--;
+    if (m->ready_luns == 0) {
         refuse_to_core(m, "its medium is not the one it was published with");
     }
 }
