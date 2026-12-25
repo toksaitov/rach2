@@ -15,7 +15,6 @@ A driver feeds the core through `v4l2.h`:
 * `v4l2_buffer_next(dev)` takes the oldest queued buffer, with its kernel address and its capacity, or NULL; `v4l2_buffer_done(dev, kbuf, bytesused, sequence, timestamp_ns, error)` hands it to the program. Both may be called with interrupts off. A driver with a frame and no buffer drops the frame and still advances its sequence.
 * `v4l2_queue_error(dev)` marks the active stream failed and wakes `VIDIOC_DQBUF` and `poll`. Queueing and dequeueing return EIO, and poll reports POLLERR, until the stream is stopped.
 * `v4l2_disconnect(dev)` marks the device gone, and `v4l2_put(dev)` drops the driver's reference.
-* `v4l2_kthread(name, entry)` starts a kernel thread for a driver that produces frames itself, as the test camera does.
 
 `kernel.c` calls `v4l2_start` as the first process starts, which starts the worker that publishes the nodes, and `vtest_init` at boot. The USB core offers a camera to `uvc_class_driver` through the table in [`usb/drivers.c`](../usb/drivers.c).
 

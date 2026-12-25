@@ -126,7 +126,7 @@ The mount is in one mode, `em->mode`: RO, RW, or STOPPED, a writable mount the p
 | Predicate | RO | RW | STOPPED | FAILED | Asked by | Linux |
 |---|---|---|---|---|---|---|
 | `ext2_admits`: a new change enters | no | yes | no | no | `ext2_assert_writable`, `ext2_file_write`, `file_sync`, `writeback_try` | the VFS's test of `SB_RDONLY` |
-| `ext2_allocates`: a block or inode is taken | no | yes | no | no | `block_alloc`, `group_take_block`, `ext2_inode_alloc`, `reserve_in`, `writeback_reserve` | none, Rach2's own rule |
+| `ext2_allocates`: a block or inode is taken | no | yes | no | no | `run_alloc`, `group_take_run`, `ext2_inode_alloc`, `reserve_in`, `writeback_reserve` | none, Rach2's own rule |
 | `ext2_writes`: an operation inside finishes, rolls back, frees or stores | while opening | yes | yes | no | `ext2_write_owned`, the write funnel, `node_last`, `node_free`, `ext2_sync_volume`, `file_sync`, `ext2_block_unwind`, `ext2_writeback_old`, `ext2_shutdown` | fs/ext2/inode.c:71-111, which has no read-only test |
 | `ext2_keeps_state`: the superblock's state is written | no | yes | no | no | `ext2_sync`, `finish_writes`, `ext2_abort_unmount`, `ext2_mark_error` | fs/ext2/super.c:57, 155 |
 
