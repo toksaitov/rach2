@@ -12,6 +12,7 @@
 #define PLACE   "/p" /* the mount of splice and passthrough */
 #define BACKING "/b" /* the tmpfs of the daemon's own files */
 #define DISK    "/d" /* the ext2 disk of a backing file */
+#define WRITTEN "/n" /* the tmpfs of a backing file whose writers are counted */
 
 #define FUSE_GETXATTR     22u
 #define FUSE_FALLOCATE    43u

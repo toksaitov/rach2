@@ -25,7 +25,8 @@
  * own write-back, once. A file that is immutable or append-only refuses the
  * opens and the writes that chattr(1) says. A backing file that passes through
  * to another finds the end of an append itself, and SIGKILL ends the wait for
- * its lock.
+ * its lock. An open to write is a writer of the backing file until its last
+ * hold goes, a mapping's among them.
  */
 #include "block/loop.h"
 #include "fs/fd.h"
@@ -118,7 +119,14 @@ static struct vfs_ops ext2_ops;
 const struct vfs_type vfs_ext2_type = {.ops = &ext2_ops};
 const struct vfs_type vfs_overlay_type;
 static struct vfs_mount disk = {.type = &vfs_ext2_type};
+static struct vfs_mount passing; /* the FUSE mount */
 static struct open_file daemon_ofd;
+
+/* The description an open to write has of the backing file, the writers the
+ * file counts, what the count answers, and the holds of the node and of the
+ * mount. */
+static struct open_file own_ofd;
+static int writers, writer_error, node_holds, mount_holds;
 static struct process caller;
 static struct cred caller_cred;
 
@@ -183,8 +191,7 @@ uint32_t fuse_conn_stack_depth(const struct fuse_conn *fc)
 /** The disk is no FUSE mount. */
 int fuse_mount_is(const struct vfs_mount *base)
 {
-    (void)base;
-    return 0;
+    return base == &passing;
 }
 
 /** No page of the node is kept. */
@@ -218,10 +225,60 @@ void fd_ofd_ref(struct open_file *ofd)
     ofd->refcount++;
 }
 
-/** One reference less; the description is static. */
+/** The description of an open to write, which one open at a time has. */
+struct open_file *fd_ofd_new(void)
+{
+    CHECK(own_ofd.refcount == 0, "one open to write at a time");
+    k_memset(&own_ofd, 0, sizeof(own_ofd));
+    own_ofd.refcount = 1;
+    return &own_ofd;
+}
+
+/** Count a writer of the backing file, or refuse it with `writer_error`. */
+int fd_ofd_access(struct open_file *ofd, const struct vfs_ref *ref, int access)
+{
+    CHECK(ofd == &own_ofd && ref->mnt == &disk && ref->node == bytes && access == 1,
+          "the backing file is what is written");
+    if (writer_error == 0) {
+        ofd->access = access;
+        writers++;
+    }
+    return writer_error;
+}
+
+/** One reference less. The last of an open's description takes its writer and
+ * its holds, and releases its handle; the daemon's is static. */
 void fd_ofd_unref(struct open_file *ofd)
 {
-    ofd->refcount--;
+    if (!ofd || --ofd->refcount != 0 || ofd != &own_ofd) {
+        return;
+    }
+    writers -= ofd->access;
+    if (ofd->vmnt) {
+        vfs_release(ofd->vmnt, ofd->fhandle);
+        node_holds--;
+        mount_holds--;
+    }
+}
+
+/** Hold the node of the backing file. */
+void vfs_ref_hold(const struct vfs_ref *r)
+{
+    CHECK(r->node == bytes, "the backing file's node");
+    node_holds++;
+}
+
+/** Hold the mount of the backing file. */
+void vfs_desc_open(struct vfs_mount *mnt)
+{
+    CHECK(mnt == &disk, "the backing file's mount");
+    mount_holds++;
+}
+
+/** The backing file has no name. */
+struct vfs_name *vfs_name_ref(struct vfs_name *n)
+{
+    return n;
 }
 
 /** SIGXFSZ is the only signal sent here. */
@@ -606,6 +663,7 @@ static void end(void)
     table = NULL;
     file_flags = 0;
     CHECK(daemon_ofd.refcount == 1 && kheap_host_blocks == 0, "each hold given back once");
+    CHECK(!own_ofd.refcount && !writers && !node_holds && !mount_holds, "and the writer's");
     CHECK(!write_held && !node_held && !meanwhile, "each lock given back");
 }
 
@@ -844,6 +902,48 @@ static void flags_row(void)
     end();
 }
 
+/** An open to write is a writer of the backing file, whose mount then stays
+ * writable, until the file is closed and no mapping holds its description; one
+ * to read is none, and one that the count refuses is EIO. */
+static void writer_row(void)
+{
+    struct open_file fuse_ofd;
+    struct open_file *held;
+    fd_entry_t entry;
+
+    k_memset(&fuse_ofd, 0, sizeof(fuse_ofd));
+    k_memset(&entry, 0, sizeof(entry));
+    fuse_ofd.vmnt = &passing;
+    fuse_ofd.fhandle = &file;
+    entry.ofd = &fuse_ofd;
+    CHECK(begin(100, 0) == 0 && writers == 0, "an open to read is no writer");
+    CHECK(fuse_map_backing(&entry) == &daemon_ofd, "and maps the daemon's description");
+    end();
+    CHECK(begin(100, 1u) == 0 && writers == 1, "an open to write is a writer");
+    end();
+    CHECK(begin(100, 2u) == 0 && writers == 1, "and so is one to read and write");
+    held = fuse_map_backing(&entry);
+    CHECK(held == &own_ofd && held->vmnt == &disk && held->vnode == bytes &&
+              held->ino == FILE_INO && held->fhandle == &opened,
+          "whose mapping has the open's own description");
+    fd_ofd_ref(held);
+    fuse_file_io_release(&file);
+    CHECK(writers == 1 && node_holds == 1 && mount_holds == 1,
+          "and stays a writer once the file is closed");
+    fd_ofd_unref(held);
+    CHECK(writers == 0, "until it is unmapped");
+    end();
+    writer_error = -ETXTBSY;
+    CHECK(begin(100, 2u) == -EIO, "no open to write of a file that runs as a program");
+    end();
+    CHECK(begin(100, 0) == 0, "but one to read");
+    end();
+    writer_error = 0;
+    file_flags = VFS_FL_IMMUTABLE;
+    CHECK(begin(100, 2u) == -EIO && writers == 0, "an open that fails later leaves no writer");
+    end();
+}
+
 /** Run every row. */
 int main(void)
 {
@@ -862,6 +962,7 @@ int main(void)
     read_row();
     sync_row();
     flags_row();
+    writer_row();
     if (failures == 0) {
         dprintf(1, "fuse-passthrough-hosttest: PASS\n");
     }

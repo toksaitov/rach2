@@ -6,6 +6,7 @@
 
 #include "../ext2.h"
 #include "../fd.h"
+#include "../name.h"
 #include "../overlay/overlay.h"
 #include "../../block/loop.h"
 #include "../../io/inotify.h"
@@ -266,6 +267,51 @@ static int backing_file_open(const struct open_file *ofd, uint32_t flags, void *
     return vfs_open_node(ofd->vmnt, ofd->vnode, (int)flags, handle);
 }
 
+/**
+ * Open the file of `ofd` for `f`, with the handle in its `backing_handle`. One
+ * to write gets a description of its own, `writer`, which has that handle and
+ * counts among the writers of the file and of its mount, as Linux's backing
+ * file does by `file_get_write_access`: until `fuse_file_io_release`, or as
+ * long as a mapping holds it (`fuse_map_backing`). 0; -ETXTBSY for a file that
+ * a program runs from; -EROFS through a mount that is read-only or becomes so;
+ * -ENOMEM; or the error of `backing_file_open`.
+ */
+static int backing_open(struct fuse_file *f, const struct open_file *ofd)
+{
+    struct open_file *writer;
+    struct vfs_ref ref;
+    int rc;
+
+    if (!(f->flags & FUSE_O_ACCMODE)) {
+        return backing_file_open(ofd, f->flags, &f->backing_handle);
+    }
+    writer = fd_ofd_new();
+    if (!writer) {
+        return -ENOMEM;
+    }
+    ref.mnt = ofd->vmnt;
+    ref.node = ofd->vnode;
+    rc = fd_ofd_access(writer, &ref, 1);
+    if (rc == 0) {
+        rc = backing_file_open(ofd, f->flags, &writer->fhandle);
+    }
+    if (rc != 0) {
+        fd_ofd_unref(writer);
+        return rc;
+    }
+    vfs_ref_hold(&ref);
+    vfs_desc_open(ref.mnt);
+    writer->vmnt = ref.mnt;
+    writer->vnode = ref.node;
+    writer->ino = ofd->ino;
+    writer->name = vfs_name_ref(ofd->name);
+    vfs_wb_err_sample(ref.mnt, &writer->wb_seen, &writer->sb_seen);
+    writer->ino_seen = vfs_ino_err_sample(ref.mnt, ofd->ino);
+    f->writer = writer;
+    f->backing_handle = writer->fhandle;
+    return 0;
+}
+
 /** Pass the file `f` through to the backing file `f->backing_id` names, as
  * Linux's `fuse_file_passthrough_open`: one backing file for every open of
  * the node, and no open of it through the cache. The node is in passthrough
@@ -299,7 +345,7 @@ static int passthrough_open(struct fuse_file *f)
     depth = fuse_conn_pause(fc);
     vfs_wb_err_sample(b->ofd->vmnt, &f->backing_seen, &unused);
     f->backing_own_seen = vfs_ino_err_sample(b->ofd->vmnt, b->ofd->ino);
-    rc = backing_file_open(b->ofd, f->flags, &f->backing_handle);
+    rc = backing_open(f, b->ofd);
     fuse_conn_resume(fc, depth);
     if (rc != 0) {
         backing_leave(n, b);
@@ -346,10 +392,15 @@ void fuse_file_io_release(struct fuse_file *f)
         return;
     }
     depth = fuse_conn_pause(fc);
-    vfs_release(b->ofd->vmnt, f->backing_handle);
+    if (f->writer) {
+        fd_ofd_unref(f->writer);
+    } else {
+        vfs_release(b->ofd->vmnt, f->backing_handle);
+    }
     fuse_conn_resume(fc, depth);
     f->backing = NULL;
     f->backing_handle = NULL;
+    f->writer = NULL;
     backing_leave(n, b);
 }
 
@@ -362,7 +413,10 @@ struct open_file *fuse_map_backing(const fd_entry_t *e)
         return NULL;
     }
     f = e->ofd->fhandle;
-    return f->node->type == FUSE_MODE_REG && f->backing ? f->backing->ofd : NULL;
+    if (f->node->type != FUSE_MODE_REG || !f->backing) {
+        return NULL;
+    }
+    return f->writer ? f->writer : f->backing->ofd;
 }
 
 /**

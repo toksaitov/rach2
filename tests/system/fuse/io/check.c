@@ -619,7 +619,6 @@ static void check_passthrough(void)
     require(ioctl(dev, BACKING_CLOSE, &id2) == 0, "BACKING_CLOSE of the second");
     sh->pass = 0;
     settle();
-    dprintf(1, "fuse io: passthrough to a backing file passed\n");
 }
 
 /** Attach the file open as `fd` to a free loop device, and return the
@@ -694,6 +693,50 @@ static void check_mapped(void)
     close(disk);
     require(umount(DISK) == 0, "unmount the disk");
     dprintf(1, "fuse io: passthrough to a mapped file of a disk passed\n");
+}
+
+/** An open of "p" to write is a writer of its backing file and of that file's
+ * mount, also when the daemon registered the file by a descriptor to read, and
+ * so is a mapping left of it: the mount cannot be made read-only and the file
+ * does not run. On the mount once it is read-only, "p" opens to read alone. */
+static void check_writer(void)
+{
+    static const char content[4096] = "no program";
+    void *map;
+    int32_t id;
+    int fd;
+
+    require(mkdir(WRITTEN, 0755) == 0 && mount("tmpfs", WRITTEN, "tmpfs", 0, NULL) == 0,
+            "mount a tmpfs of one backing file");
+    fd = open(WRITTEN "/f", O_WRONLY | O_CREAT, 0755);
+    require(fd >= 0 && write(fd, content, sizeof(content)) == sizeof(content) && close(fd) == 0,
+            "make the backing file");
+    id = backing_open(WRITTEN "/f", O_RDONLY, -1, 0);
+    require(id > 0, "BACKING_OPEN of a descriptor to read");
+    sh->backing_id = id;
+    sh->pass = 1;
+    fd = open(PLACE "/p", O_RDWR);
+    require(fd >= 0 && pwrite(fd, "w", 1, 0) == 1, "open p to write, and write");
+    require(execl(WRITTEN "/f", "f", (char *)NULL) == -1 && errno == ETXTBSY,
+            "a backing file open to write through passthrough is ETXTBSY to run");
+    require(mount(NULL, WRITTEN, NULL, MS_REMOUNT | MS_RDONLY, NULL) == -1 && errno == EBUSY,
+            "and keeps its mount writable");
+    map = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    require(map != MAP_FAILED && close(fd) == 0, "map p and close it");
+    settle();
+    require(mount(NULL, WRITTEN, NULL, MS_REMOUNT | MS_RDONLY, NULL) == -1 && errno == EBUSY,
+            "as does a mapping left of it");
+    require(munmap(map, 4096) == 0 && mount(NULL, WRITTEN, NULL, MS_REMOUNT | MS_RDONLY, NULL) == 0,
+            "the mount is made read-only once the mapping is gone");
+    require(open(PLACE "/p", O_RDWR) == -1 && errno == EIO,
+            "an open to write of a backing file on a read-only mount is EIO");
+    fd = open(PLACE "/p", O_RDONLY);
+    require(fd >= 0 && close(fd) == 0, "and one to read opens");
+    sh->pass = 0;
+    settle();
+    require(ioctl(dev, BACKING_CLOSE, &id) == 0 && umount(WRITTEN) == 0,
+            "unmount the backing file's mount");
+    dprintf(1, "fuse io: passthrough to a backing file passed\n");
 }
 
 /** Answer the request of the second daemon, which takes passthrough at a
@@ -812,6 +855,7 @@ int main(void)
     check_splice();
     check_registration();
     check_passthrough();
+    check_writer();
     check_mapped();
     check_depth();
     require(umount(PLACE) == 0, "unmount");

@@ -174,6 +174,10 @@ struct fuse_file {
     struct fuse_backing *backing;
     void *backing_handle;
     uint32_t backing_seen, backing_own_seen;
+    /* For an open to write, the description that has `backing_handle` and
+     * counts the open among the writers of the backing file and of its mount
+     * (`fd_ofd_access`), which a mapping holds too; NULL for another open. */
+    struct open_file *writer;
     int cached;
     uint32_t wb_seen;              /* the node's `wb_fails` when an fsync here last asked */
     struct fuse_file *next_writer; /* the node's `writers`, while on it */

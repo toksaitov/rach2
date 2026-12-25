@@ -68,10 +68,10 @@ int32_t fuse_device_splice_write(struct fd_entry *in, struct fd_entry *e, uint32
 
 /**
  * The description mmap maps in place of the FUSE file `e` is open on: for a
- * file that passes through to a backing file, the description the daemon
- * registered it by, as Linux's `fuse_passthrough_mmap` maps the backing
- * file; NULL for any other descriptor. The file holds the description while
- * it is open.
+ * file that passes through to a backing file, the open's own description of
+ * that file when it may write, and otherwise the one the daemon registered it
+ * by, as Linux's `fuse_passthrough_mmap` maps the backing file; NULL for any
+ * other descriptor. The file holds the description while it is open.
  */
 struct open_file *fuse_map_backing(const struct fd_entry *e);
 
