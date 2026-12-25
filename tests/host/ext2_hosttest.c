@@ -42,7 +42,7 @@
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/fsize_none.c
  * host-deps: tests/host/compat/ids_root.c tests/host/compat/walkseq_host.c
  * host-deps: tests/host/compat/psi_none.c tests/host/compat/overlay_none.c
- * host-deps: tests/host/compat/filemap_none.c
+ * host-deps: tests/host/compat/filemap_none.c tests/host/compat/writes_none.c
  * host-first: its interruption matrices run for minutes
  *
  * The volumes are made here from a staged tree by the host's mke2fs with the
