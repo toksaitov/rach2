@@ -2191,11 +2191,9 @@ static int walk_splice(char *linkpath, const char *target, int tlen, const char 
 static int synth_object_link(const struct vpath *vp);
 static int synth_dir_kind(int kind);
 
-/* Flags of `resolve_path` beside the VFS_WALK_ ones: for an unmount's
- * walk, and for a scoped walk through an anchor of a type that takes the
- * rest of a path (`walk_rules`). */
-#define WALK_UNMOUNT 0x100
-#define WALK_SYNTH   0x200
+/* A flag of `resolve_path` beside the VFS_WALK_ ones, for a scoped walk
+ * through an anchor of a type that takes the rest of a path (`walk_rules`). */
+#define WALK_SYNTH 0x200
 
 /* What `walk_rest_kind` finds a node of a type that takes the rest of a
  * path to be. */
@@ -2995,7 +2993,7 @@ struct walk {
     int cwd;            /* its relative path starts at the working directory */
     int cached;         /* it never goes in WALK_BIG (`vfs_resolve_cached`) */
     int no_page;        /* its path is known to be no page (`path_buf_start`) */
-    int flags;          /* VFS_WALK_ flags, WALK_UNMOUNT and WALK_SYNTH */
+    int flags;          /* VFS_WALK_ flags and WALK_SYNTH */
     int real;           /* judge the search checks by the real ids */
     int missing;        /* it ends at the missing name in `leaf` (VFS_WALK_CREATE) */
     int to_dir;         /* a link it followed at the path's end has a slash after
@@ -4632,7 +4630,7 @@ static int walk_end(struct walk *w)
     if (w->cached && !cached_end_ok(mnt, w->flags)) {
         return WALK_AGAIN;
     }
-    if (rc == 0 && vfs_mount_gone(mnt) && !(w->flags & WALK_UNMOUNT)) {
+    if (rc == 0 && vfs_mount_gone(mnt) && !(w->flags & VFS_WALK_GONE)) {
         return -EIO;
     }
     if (rc == 0 && ((w->flags & VFS_WALK_PARENT) || w->missing)) {
@@ -4784,9 +4782,9 @@ int vfs_walk_begin(struct walk_seen *seen)
 }
 
 /**
- * Resolve one path, as `vfs_resolve` says; with WALK_UNMOUNT, for an unmount,
- * the walk may end on a mount whose device has gone, though it looks up no name
- * inside one, so that the unmount can release that mount.
+ * Resolve one path, as `vfs_resolve` says; with VFS_WALK_GONE the walk may end
+ * on a mount whose device has gone, though it looks up no name inside one, so
+ * that an unmount can release that mount.
  *
  * The walk takes the path from its left, one name at a time (`walk_step`), and
  * on a type that takes the rest of a path in one call, /proc's, /sys's and
@@ -5042,8 +5040,9 @@ int vfs_resolve_attrs(const struct vfs_ref *start, struct walk_seen *seen, const
     w.cached = 0;
     w.leaf = NULL;
     w.record = &record;
-    return resolve_once(&w, start, path,
-                        (flags & (VFS_WALK_NOFOLLOW | VFS_WALK_REAL_IDS)) | VFS_WALK_TABLES, out);
+    return resolve_once(
+        &w, start, path,
+        (flags & (VFS_WALK_NOFOLLOW | VFS_WALK_REAL_IDS)) | VFS_WALK_TABLES | VFS_WALK_GONE, out);
 }
 
 int vfs_resolve(const struct vfs_ref *start, const char *path, int flags, struct vfs_ref *out,
@@ -6147,7 +6146,7 @@ void vfs_writeback_aged(struct vfs_mount *mnt, uint64_t born)
 
 int vfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 {
-    if (vfs_mount_gone(mnt)) {
+    if (node != mnt->root && vfs_mount_gone(mnt)) {
         return -EIO;
     }
     if (!mnt->type->ops->getattr) {
@@ -11811,7 +11810,7 @@ static void umount_walk_drop(struct umount_walk *uw)
 static int umount_walk(struct umount_walk *uw, const char *target, struct vfs_mount **out)
 {
     const struct vfs_ref *start = uw->cwd.mnt ? &uw->cwd : NULL;
-    int flags = WALK_UNMOUNT | VFS_WALK_MOUNT | VFS_WALK_COVER |
+    int flags = VFS_WALK_GONE | VFS_WALK_MOUNT | VFS_WALK_COVER |
                 (uw->how & VFS_UMOUNT_NOFOLLOW ? VFS_WALK_NOFOLLOW : 0);
     struct vfs_stamp st;
     struct vfs_ref tref;

@@ -445,7 +445,7 @@ static int walk_to_object(const struct vpath *vp, int rc, int parent, int flags)
 }
 
 /* The flag of an unmount's walk, as vfs.c defines it. */
-#define WALK_UNMOUNT 0x100
+#define VFS_WALK_GONE 0x100
 
 /* The record of the path a walk took, as vfs.c defines it. */
 struct walk_name {

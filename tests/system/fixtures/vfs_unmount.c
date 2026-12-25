@@ -47,7 +47,7 @@
  * more, and the rows need the three slots after them for mounts. */
 #define VFS_PERMANENT            3
 /* The flags of an unmount's walk, as vfs.c and vfs.h define them. */
-#define WALK_UNMOUNT             0x100
+#define VFS_WALK_GONE            0x100
 #define VFS_WALK_MOUNT           0x20
 #define VFS_WALK_COVER           0x40
 #define VFS_WALK_NOFOLLOW        0x4

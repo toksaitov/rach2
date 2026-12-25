@@ -5792,13 +5792,15 @@ static int procfs_gen_usb(struct procfs_text *t)
 /** Whether entry `i` of the mount table, `m`, is listed in the tables of the
  * mount namespace `ns`: a mount that namespace sees but the memfd mount,
  * which has no place in the tree; the root, /dev and /proc as they are, and
- * every other mount while it is active and its device is present. */
+ * every other mount while it is active. One whose device has gone is listed
+ * until it is unmounted, as on Linux, since that is how udisks finds the mount
+ * that a pulled stick left and unmounts it. */
 static int procfs_mount_listed(int i, const struct vfs_mount *m, const struct mntns *ns)
 {
     if (!m || m == vfs_memfd_mount() || !idset_has(&m->ns_seen, ns->id)) {
         return 0;
     }
-    return i < 3 || (m->state == VFS_ACTIVE && !vfs_mount_gone(m));
+    return i < 3 || m->state == VFS_ACTIVE;
 }
 
 /** The path of the root of `p` from the root of the mount table, from the

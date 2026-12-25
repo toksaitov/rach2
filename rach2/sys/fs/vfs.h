@@ -1043,6 +1043,10 @@ struct vfs_ref {
 #define VFS_WALK_COVER    0x40
 #define VFS_WALK_SOURCE   0x80
 #define VFS_WALK_TREE     0x400
+/* The walk may end on the root of a mount whose device has gone, for an unmount
+ * and for a call that reads the attributes or a link's target of what it finds,
+ * which the type has in memory (`vfs_getattr`). It looks up no name there. */
+#define VFS_WALK_GONE     0x100
 /* The caller of `vfs_resolve_cached` takes a node of /proc, /sys or /dev from
  * it (`vfs_synth_vpath`); any other gets none, but may get a file of a mount
  * below them. */
@@ -1209,7 +1213,7 @@ int vfs_resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, cons
  * at a node of /proc, /sys or /dev too, found by its name alone. `out` goes
  * back with `vfs_cached_release`. With `start` NULL a relative path is walked
  * from the working directory. `flags` takes VFS_WALK_NOFOLLOW and
- * VFS_WALK_REAL_IDS. May sleep.
+ * VFS_WALK_REAL_IDS, and the walk is always one with VFS_WALK_GONE. May sleep.
  */
 int vfs_resolve_attrs(const struct vfs_ref *start, struct walk_seen *seen, const char *path,
                       int flags, struct vfs_ref *out);
@@ -2594,7 +2598,9 @@ int vfs_fsync(struct vfs_mount *mnt, void *handle, uint32_t *seen);
 /** `vfs_fsync` by the type's fdatasync, or by its fsync for a type without
  * one. 0 or a negative errno. */
 int vfs_fdatasync(struct vfs_mount *mnt, void *handle, uint32_t *seen);
-/** The type's getattr, or -EINVAL for a type without one. May sleep. */
+/** The type's getattr, or -EINVAL for a type without one. On a mount whose
+ * device has gone, -EIO for any node but the mount's root, which the type
+ * holds in memory. May sleep. */
 int vfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st);
 /** The type's setattr of the fields `what` gives: 0, -EBUSY for a size change
  * of a file that backs a loop device, whose length is the device's, -EROFS for
