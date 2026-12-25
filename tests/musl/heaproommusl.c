@@ -16,7 +16,10 @@
 #define MOUNTPOINT "/heaproom"
 #define FILES      16
 #define FILE_BYTES (9u * 1024u * 1024u)
-#define PAIRS      460
+/* The heap's region of 256 MiB has room for some 460 pairs beside the least
+ * that the buffer cache keeps, and for some 270 beside a full one. The count
+ * leaves 20 MiB for what the kernel takes at boot. */
+#define PAIRS      400
 #define PAYLOAD    (160u * 1024u)
 
 struct memory {
