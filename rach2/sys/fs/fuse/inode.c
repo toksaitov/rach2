@@ -66,6 +66,7 @@ static struct fuse_node *node_new(struct fuse_fs *fs, uint64_t id, uint32_t type
     n->fs = fs;
     n->id = id;
     n->type = type;
+    n->ended_before = fs->ended_version;
     n->refs = 1;
     n->next = *bucket;
     n->link = bucket;
@@ -151,6 +152,7 @@ static void node_renew(struct fuse_node *n)
 {
     fuse_made_drop(n);
     attrs_end(n);
+    n->ended_before = n->fs->ended_version;
     n->attr_known = 0;
     n->attr_version = 0;
     n->times_dirty = 0;
@@ -292,15 +294,17 @@ static int type_valid(uint32_t type)
 
 /** Take the attributes of the entry `out` of `n`, of a request sent at
  * attribute count `version`: 0 or `fuse_attr_take`'s error. When the attributes
- * of a node changed here have gone since the request, that node may have been
- * this file's, and the entry older than its last WRITE. A node that has
- * attributes then keeps them, and one that has none, a new one or one kept for
- * its failure, is asked for them again before their first use, since with the
- * writeback cache the size is the kernel's from then on. Linux counts its
- * evictions for this (`evict_ctr` of struct fuse_conn). */
+ * of a node changed here went between the request and the beginning of `n`,
+ * that node may have been this file's, and the entry older than its last WRITE.
+ * `n` then keeps the attributes it has, and when it has none, as a new node or
+ * one kept for its failure, it is asked for them again before their first use,
+ * since with the writeback cache the size is the kernel's from then on. A node
+ * that was there before the request has had this file all along, and takes the
+ * answer whatever else ended. Linux counts its evictions for this (`evict_ctr`
+ * of struct fuse_conn). */
 static int entry_attrs(struct fuse_node *n, const struct fuse_entry_out *out, uint64_t version)
 {
-    int old = version < n->fs->ended_version;
+    int old = version < n->ended_before;
     int rc;
 
     if (n->attr_known && old) {
@@ -634,17 +638,20 @@ static int attr_get(struct fuse_node *n, struct vfs_stat *st)
     return attr_call(n, FUSE_GETATTR, &args, st, n->fs->attr_version);
 }
 
-/** Count the end of a change of `n` that began with `fuse_attr_changed` and
- * whose answer was `rc`: a reply to a request that the daemon took before the
- * change, and that comes after it, does not replace the attributes, as Linux
- * counts each it takes (`fuse_change_attributes_common`). After a failure they
- * are asked for, since the daemon may have made the change. */
-static void attr_change_end(struct fuse_node *n, int rc)
+/** Count the end of a change of `n` that began with `fuse_attr_changed`, at the
+ * count `version`: a reply to a request that the daemon took before the change,
+ * and that comes after it, does not replace the attributes, as Linux counts
+ * each it takes (`fuse_change_attributes_common`). Unless `n` has `taken` those
+ * of the change's own answer they are asked for, since a reply that came
+ * meanwhile may be of before the change: after a failure, when the daemon may
+ * have made the change all the same, and when another change was counted, which
+ * keeps the answer out (`fuse_attr_take`). */
+static void attr_change_end(struct fuse_node *n, uint64_t version, int taken)
 {
-    n->attr_version = ++n->fs->attr_version;
-    if (rc != 0) {
+    if (!taken || n->attr_version != version) {
         n->attr_until = 0;
     }
+    n->attr_version = ++n->fs->attr_version;
 }
 
 /** Set the attributes of `n` that `in` names with SETATTR, waiting as `wait`
@@ -653,13 +660,14 @@ static int attr_set(struct fuse_node *n, const struct fuse_setattr_in *in, struc
                     enum fuse_wait wait)
 {
     struct fuse_args args = {0};
+    uint64_t version = n->attr_version;
     int rc;
 
     args.in = in;
     args.len = sizeof(*in);
     args.wait = wait;
-    rc = attr_call(n, FUSE_SETATTR, &args, st, n->attr_version);
-    attr_change_end(n, rc);
+    rc = attr_call(n, FUSE_SETATTR, &args, st, version);
+    attr_change_end(n, version, rc == 0);
     return rc;
 }
 
@@ -1011,13 +1019,16 @@ int fuse_symlink(struct vfs_mount *mnt, void *dir, const char *name, const char 
     return entry_call(mnt, d, FUSE_SYMLINK, &args, name, NULL);
 }
 
-/** Add a hard link; the linked node's count of links changes, so its
- * attributes expire. */
+/** Add a hard link. The linked node's count of links changes: it has the
+ * answer's attributes, or is asked for them when the daemon gives the new name
+ * a node of its own. */
 int fuse_link(struct vfs_mount *mnt, void *dir, const char *name, void *node)
 {
     struct fuse_node *d = dir ? dir : mnt->root;
     struct fuse_node *n = node;
     struct fuse_args args = {0};
+    uint64_t version;
+    void *linked = NULL;
     int rc;
 
     args.in = &n->id;
@@ -1026,8 +1037,10 @@ int fuse_link(struct vfs_mount *mnt, void *dir, const char *name, void *node)
     args.data_len = (uint32_t)k_strlen(name) + 1;
     fuse_name_drop(d, name);
     fuse_attr_changed(n);
-    rc = entry_call(mnt, d, FUSE_LINK, &args, name, NULL);
-    attr_change_end(n, rc);
+    version = n->attr_version;
+    rc = entry_call(mnt, d, FUSE_LINK, &args, name, &linked);
+    attr_change_end(n, version, linked == n);
+    fuse_put(mnt, linked);
     return rc;
 }
 

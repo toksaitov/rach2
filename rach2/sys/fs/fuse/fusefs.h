@@ -59,7 +59,7 @@ struct fuse_fs {
      * sent before that change does not replace its attributes. */
     uint64_t attr_version;
     /* The count when the attributes of a node changed here last went, with the
-     * node or with its last holder (`fuse_take_entry`). */
+     * node or with its last holder. */
     uint64_t ended_version;
     /* The cache of names: LOOKUP's answers, a node or none, each until its
      * expiry, in buckets by directory and name and in order of use. */
@@ -124,6 +124,10 @@ struct fuse_node {
     int attr_known;
     int64_t attr_until;
     uint64_t attr_version; /* the count of `fs->attr_version` at its last change */
+    /* `fs->ended_version` when the node began, or gave its attributes up to be
+     * kept: an entry asked for before that may be of a node of this file that
+     * has ended (`fuse_take_entry`). */
+    uint64_t ended_before;
     /* The pages of a regular file kept in memory (cache.c), and the count
      * of changes that drop them, which a read that slept across one sees,
      * so that it keeps nothing it read before the change. */

@@ -35,9 +35,10 @@
  * LOOKUP that the last close of its file overtakes leaves the file no older
  * size, nor one that another LOOKUP overtakes too any older attributes, and no
  * GETATTR that the daemon took before a chmod or a link brings back those of
- * before. No signal ends the GETATTR of an open that has just made its file. A
- * read past the last page that an index names keeps none of those bytes as
- * pages of the file's start.
+ * before, nor does one answered while the chmod or the link is out, whatever
+ * else is counted meanwhile. No signal ends the GETATTR of an open that has
+ * just made its file. A read past the last page that an index names keeps none
+ * of those bytes as pages of the file's start.
  */
 #include "fs/fuse/control.h"
 #include "fs/fuse/device.h"
@@ -109,8 +110,9 @@ static int set_cut, signalled;
 /* The shrinker of the pages, `fuse_cache_register`'s. */
 static struct mem_shrinker *shrinker;
 
-/* What another thread does while the next READ or WRITE is out, or before the
- * next rename returns, or NULL. */
+/* What another thread does while the next READ or WRITE is out, or once the
+ * daemon has carried out the next rename, SETATTR or LINK and before that has
+ * returned, or NULL. */
 static void (*meanwhile)(void);
 
 /* What another thread does once the daemon has answered the next LOOKUP, and
@@ -293,6 +295,7 @@ int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fus
         links++;
         served_attr(FILE_ID, &entry.attr);
         k_memcpy(args->out, &entry, sizeof(entry));
+        let_in();
         return sizeof(entry);
     case FUSE_CREATE:
     case FUSE_TMPFILE:
@@ -320,6 +323,9 @@ int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fus
         k_memset(&attr, 0, sizeof(attr));
         served_attr(node, &attr.attr);
         k_memcpy(args->out, &attr, sizeof(attr));
+        if (op == FUSE_SETATTR) {
+            let_in();
+        }
         return sizeof(attr);
     case FUSE_WRITE:
         if (refusal) {
@@ -1356,6 +1362,31 @@ static void overtaken_lookup(int late)
     fuse_put(&mnt, file);
 }
 
+/** Another thread closes the file once the daemon has taken its first bytes and
+ * refused later ones, for which the node is kept. */
+static void close_refused(void)
+{
+    CHECK(fuse_writeback(file, &writer, 1) == 0, "the bytes the daemon takes");
+    refused_at_last();
+    CHECK(fs.kept == file && fs.kept_count == 1, "a file kept for the later ones");
+}
+
+/** A LOOKUP answered before the last close of a file that is then kept for its
+ * failure leaves it no older size either. */
+static void overtaken_kept(void)
+{
+    struct vfs_stat st;
+
+    begin(0);
+    CHECK(fuse_wb_write(&writer, "xyz", 3, 0) == 3, "a write the daemon takes");
+    overtaking = close_refused;
+    file = look_up(root, "f", FILE_ID, 0);
+    CHECK(!fs.kept && fuse_getattr(&mnt, file, &st) == 0 && st.size == 3 && file->attr.size == 3,
+          "a LOOKUP that a close overtook leaves a kept file no older size");
+    fuse_put(&mnt, file);
+    fuse_kept_drop(&fs);
+}
+
 /* The file as `close_and_find` finds it. */
 static struct fuse_node *found_new;
 
@@ -1405,6 +1436,59 @@ static void overtaken_getattr(void)
     CHECK(fuse_set_attrs(file, NULL, VFS_SET_MODE, &st) == -EINTR, "a chmod that a signal ends");
     CHECK(fuse_getattr(&mnt, file, &st) == 0 && (st.mode & 07777u) == 0640,
           "is asked for, whatever a GETATTR from before it said");
+    links = 1;
+    mode = 0644;
+    end();
+}
+
+/* A file that was changed here, whose last hold `end_other` gives back. */
+static struct fuse_node *changed_other;
+
+/** Another thread's GETATTR from before a change is answered while the change
+ * is out, and a write counts one more. */
+static void ask_and_write(void)
+{
+    use_early();
+    CHECK(fuse_wb_write(&writer, "xyz", 3, 0) == 3, "a write beside a change");
+}
+
+/** The same with the end of another file in place of the write. */
+static void ask_and_end(void)
+{
+    use_early();
+    fuse_put(&mnt, changed_other);
+}
+
+/** The answer of a chmod, or of a link, comes after another thread has got the
+ * attributes of before it and something else was counted: what the change left
+ * is what a stat gives. */
+static void overtaken_answer(void)
+{
+    struct vfs_stat st;
+    void *other = NULL;
+
+    begin(0);
+    k_memset(&st, 0, sizeof(st));
+    st.mode = 0600;
+    meanwhile = ask_and_write;
+    CHECK(fuse_set_attrs(file, NULL, VFS_SET_MODE, &st) == 0, "a chmod beside a write");
+    CHECK(fuse_getattr(&mnt, file, &st) == 0 && (st.mode & 07777u) == 0600,
+          "leaves its mode, whatever was counted meanwhile");
+    serve_entry(TWO_ID, 0);
+    entry.attr.mode = FUSE_MODE_REG | 0644u;
+    CHECK(fuse_lookup(&mnt, root, "other", &other) == 0, "another file");
+    changed_other = other;
+    fuse_attr_changed(changed_other);
+    serve_entry(FILE_ID, 0);
+    meanwhile = ask_and_end;
+    CHECK(fuse_link(&mnt, root, "g", file) == 0, "a link beside the end of another file");
+    CHECK(file->attr.nlink == 2, "gives the file its count");
+    CHECK(fuse_getattr(&mnt, file, &st) == 0 && st.nlink == 2, "which a stat gives");
+    serve_entry(TWO_ID, 0);
+    entry.attr.mode = FUSE_MODE_REG | 0644u;
+    meanwhile = use_early;
+    CHECK(fuse_link(&mnt, root, "h", file) == 0, "a link that the daemon gives another node");
+    CHECK(fuse_getattr(&mnt, file, &st) == 0 && st.nlink == 3, "and the linked one its count");
     links = 1;
     mode = 0644;
     end();
@@ -1505,7 +1589,9 @@ int main(void)
     overtaken_lookup(0);
     overtaken_lookup(1);
     overtaken_twice();
+    overtaken_kept();
     overtaken_getattr();
+    overtaken_answer();
     signalled_creation();
     unmounted_before_release();
     read_far();
