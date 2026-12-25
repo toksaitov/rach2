@@ -361,22 +361,12 @@ static void log_aborted(void *arg, int error)
     vfs_wb_err_set(em->mnt, error);
 }
 
-/** Store the superblock with its error bit in a handle of its own, for
- * `ext2_mark_error`, whose caller may hold a buffer or have a handle open. One
- * that finds the journal at its end leaves the bit to the store there. */
-static void error_store(struct work *work)
+/** The store of `error_store`, on a mount whose journal is open. */
+static void error_put(struct ext2_mount *em)
 {
-    struct ext2_log *log =
-        (struct ext2_log *)(void *)((char *)work - offsetof(struct ext2_log, error_work));
-    struct ext2_mount *em =
-        (struct ext2_mount *)(void *)((char *)log - offsetof(struct ext2_mount, log));
     struct ext2_tx tx;
-    int rc;
+    int rc = ext2_tx_begin(em, &tx, 1, 0);
 
-    if (!ext2_journal_try(em)) {
-        return;
-    }
-    rc = ext2_tx_begin(em, &tx, 1, 0);
     if (rc == 0) {
         rc = ext2_sb_store(em);
         ext2_tx_end(&tx);
@@ -384,7 +374,26 @@ static void error_store(struct work *work)
     if (rc != 0) {
         klog(KLOG_WARN, "ext2", "superblock cannot be stored: the error stays in memory");
     }
-    ext2_journal_let(em);
+}
+
+/** Store the superblock with its error bit in a handle of its own, for
+ * `ext2_mark_error`, whose caller may hold a buffer or have a handle open. One
+ * that finds the journal at its end leaves the bit to the store there. The
+ * worker is marked as in a call meanwhile, since the cache may have to read the
+ * superblock's block again, and a loop device sleeps its caller only there. */
+static void error_store(struct work *work)
+{
+    struct ext2_log *log =
+        (struct ext2_log *)(void *)((char *)work - offsetof(struct ext2_log, error_work));
+    struct ext2_mount *em =
+        (struct ext2_mount *)(void *)((char *)log - offsetof(struct ext2_mount, log));
+
+    current_proc->in_syscall = 1;
+    if (ext2_journal_try(em)) {
+        error_put(em);
+        ext2_journal_let(em);
+    }
+    current_proc->in_syscall = 0;
 }
 
 void ext2_log_init(struct ext2_mount *em)
