@@ -11,7 +11,7 @@ The installed system, its root image and `/data` run on ext4. A power cut leaves
 * `git diff origin/master...HEAD` is 642 files, 98,480 lines in and 14,097 out, in 365 commits. A third of the lines in are the kernel's, and half are tests.
 * **`ext2.c`, `ext2_dir.c` and `ext2_file.c` were split into a file for each part,** by one commit that changes no line, 7bd503ad58, "Move the functions of ext2.c, ext2_dir.c and ext2_file.c". Read the driver from there: `git diff 7bd503ad58 HEAD -- rach2/sys/fs`. That is 10,887 lines in and 2,178 out for `ext2*`, where the diff from master shows the old files whole. After a rebase the commit is found by its subject.
 * The contracts are in [ext2.Readme.md](../../rach2/sys/fs/ext2.Readme.md), [jbd2.Readme.md](../../rach2/sys/fs/jbd2.Readme.md) and [vfs.Readme.md](../../rach2/sys/fs/vfs.Readme.md#a-device-with-a-journal). Each names the places where Rach2 differs from Linux on purpose.
-* One task may still land before the review: the way new bytes come in (#7019), which changes the rules of new data below. Several writes on the disk at once in the cache (#7018) are in, from the block layer (`block/writes.h`, `request.c`) to the checkpoint and the replay, and [several-writes.md](several-writes.md) has their proof.
+* Two changes came last. Files that grow by small writes have blocks taken ahead of them (`ext2_ahead_*` in `ext2_fresh.c`), and [new-data.md](new-data.md) has their proof. Several writes on the disk at once in the cache (#7018) are in, from the block layer (`block/writes.h`, `request.c`) to the checkpoint and the replay, and [several-writes.md](several-writes.md) has their proof.
 
 ## The parts and their rules
 
@@ -46,6 +46,7 @@ The sizes are from 7bd503ad58 on. Four commits before it gave the cache its queu
 ### New data and `fsync`
 
 * A new block of a file with a tree stays unwritten until its data is on the disk, and nobody reads what was there before: not by a read, a mapping, a direct read or a longer size.
+* A file that grows by small writes has up to 256 unwritten blocks behind its end, which its appends fill with no handle. They go back before the file is told with its data named to the commit, with a cut, when it stands idle, and when anybody finds no block. After a stop they stay behind the size, as `fallocate` leaves them.
 * `fsync` returns after a commit that has the inode, and `fdatasync` after one that has the size and the map. With no such commit it flushes the disk itself. An error is told once to each description.
 * A rename over a file puts the new file's bytes under the same commit as the name.
 
@@ -54,7 +55,7 @@ The sizes are from 7bd503ad58 on. Four commits before it gave the cache its queu
 * The numbers on a volume come from anybody. Each is judged before its use: a block against the map of the volume's own blocks, a count against its limit, a depth, an order, a checksum. A walk ends on every input.
 * A split has its blocks and its leave before the first change.
 * The free counts, the bitmap and the descriptor change under the group's lock, with both checksums. A group nobody has used gets its bitmaps and its inode table before its first bit.
-* An inode number or a block is never given out while the volume may still name it.
+* An inode number or a block is never given out while the volume may still name it. The one exception is a block that was taken ahead and that nothing was put into (`EXT2_FREE_UNUSED`): the volume names it as unwritten.
 
 ### The mount
 
