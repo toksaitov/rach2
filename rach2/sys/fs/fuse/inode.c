@@ -1010,6 +1010,34 @@ static void rename_paths(struct fuse_node *old, const char *from, struct fuse_no
     }
 }
 
+/**
+ * The directory that a rename of `from` in `dir` to `to` in `newdir` takes the
+ * new name from, held, or NULL. A held one has one name here, that of the last
+ * LOOKUP. A daemon that takes names without regard to case may so have given it
+ * the new name when it is the one renamed. When no directory is known by the
+ * old name that is looked up, which gives a directory of both names its place
+ * there, and it is not one that is replaced.
+ */
+static struct fuse_node *rename_over(struct vfs_mount *mnt, struct fuse_node *dir, const char *from,
+                                     struct fuse_node *newdir, const char *to)
+{
+    struct fuse_node *over = find_dir(newdir, to, NULL);
+    void *moved = NULL;
+
+    if (!over) {
+        return NULL;
+    }
+    fuse_hold(mnt, over);
+    if (!find_dir(dir, from, NULL) && fuse_lookup(mnt, dir, from, &moved) == 0) {
+        fuse_put(mnt, moved);
+    }
+    if (moved == over) {
+        fuse_put(mnt, over);
+        return NULL;
+    }
+    return over;
+}
+
 /** Rename with RENAME, or RENAME2 for flags. Both names leave the cache
  * before the request and after it, and the attributes of both directories
  * and of the two nodes the names named expire. A name renamed to itself is
@@ -1056,10 +1084,7 @@ int fuse_rename_flags(struct vfs_mount *mnt, void *old, const char *from, void *
     args.data_len = first + second;
     moved = named(d, from);
     over = named(target, to);
-    replaced = find_dir(target, to, NULL);
-    if (replaced) {
-        fuse_hold(mnt, replaced);
-    }
+    replaced = rename_over(mnt, d, from, target, to);
     fuse_name_drop(d, from);
     fuse_name_drop(target, to);
     rc = fuse_call(d->fs->conn, flags ? FUSE_RENAME2 : FUSE_RENAME, d->id, &args);

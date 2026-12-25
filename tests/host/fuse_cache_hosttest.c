@@ -528,6 +528,18 @@ static int all(const char *p, char c, uint32_t len)
     return len == 0;
 }
 
+/** Have the daemon answer the next LOOKUPs with the node `id`, or with none for
+ * 0, for `seconds`. */
+static void serve_entry(uint64_t id, uint32_t seconds)
+{
+    k_memset(&entry, 0, sizeof(entry));
+    entry.nodeid = id;
+    entry.entry_valid = seconds;
+    if (id) {
+        served_attr(id, &entry.attr);
+    }
+}
+
 /** Look `name` up in `dir`, which the daemon answers with the node `id` for
  * `seconds`, 0 for a name that is absent: the node, held, or NULL. */
 static struct fuse_node *look_up(struct fuse_node *dir, const char *name, uint64_t id,
@@ -536,12 +548,7 @@ static struct fuse_node *look_up(struct fuse_node *dir, const char *name, uint64
     void *node = NULL;
     int rc;
 
-    k_memset(&entry, 0, sizeof(entry));
-    entry.nodeid = id;
-    entry.entry_valid = seconds;
-    if (id) {
-        served_attr(id, &entry.attr);
-    }
+    serve_entry(id, seconds);
     rc = fuse_lookup(&mnt, dir, name, &node);
     CHECK(rc == (id ? 0 : -ENOENT), "a lookup's answer");
     return rc == 0 ? node : NULL;
@@ -620,7 +627,7 @@ static int parent_is(struct fuse_node *d, struct fuse_node *parent)
  * exchange with a directory this side knows while it does not know the one that
  * takes its place, and by the daemon itself: the walks are told each time, and
  * not of a rename or a LOOKUP that leaves the parent. One renamed to its own
- * name keeps its place. */
+ * name, or to the same in another case, keeps its place. */
 static void moved_directory(void)
 {
     unsigned int before = root->refs;
@@ -635,11 +642,16 @@ static void moved_directory(void)
     CHECK(fuse_rename(&mnt, root, "new", root, "new") == 0, "a rename to the same name");
     CHECK(dir_moves == 0 && parent_is(sub, root), "a directory renamed to its own name");
     CHECK(renames == 0, "the daemon hears nothing of that");
-    k_memset(&entry, 0, sizeof(entry));
+    serve_entry(0, 0);
     CHECK(fuse_rename(&mnt, root, "none", root, "none") == -ENOENT && renames == 0,
           "a name that is not there renamed to itself");
+    fuse_put(&mnt, look_up(root, "NEW", SUB_ID, 0));
+    CHECK(fuse_rename(&mnt, root, "new", root, "NEW") == 0, "a rename of the case alone");
+    CHECK(dir_moves == 0 && parent_is(sub, root), "a directory the daemon knows by both names");
+    fuse_put(&mnt, look_up(root, "new", SUB_ID, 0));
     CHECK(fuse_rename(&mnt, root, "new", to, "sub") == 0, "a rename to another directory");
     CHECK(dir_moves == 1 && parent_is(sub, to), "a directory a rename moves");
+    serve_entry(DIR_ID, 0);
     CHECK(fuse_rename_flags(&mnt, root, "unknown", to, "sub", VFS_RENAME_EXCHANGE) == 0,
           "an exchange");
     CHECK(dir_moves == 2 && parent_is(sub, root), "a directory an exchange moves");
