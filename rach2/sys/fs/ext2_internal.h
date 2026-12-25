@@ -1297,6 +1297,7 @@ ext2_blk_t ext2_gd_place(const struct ext2_mount *em, uint32_t g, int which);
 uint32_t ext2_gd_count(const uint8_t *gd, int which);
 void ext2_gd_count_set(uint8_t *gd, int which, uint32_t count);
 /** The byte of the volume where the first copy of group `g`'s descriptor is. */
+uint32_t ext2_gd_bytes(const struct ext2_mount *em);
 uint64_t ext2_gd_at(const struct ext2_mount *em, uint32_t g);
 /** Take memory for the descriptors of `em->groups` groups, zeroed, or give it
  * back. 0 or -ENOMEM, with nothing taken. */
@@ -1310,8 +1311,8 @@ uint32_t ext2_group_blocks(const struct ext2_mount *em, uint32_t g);
 int ext2_has_super(const struct ext2_mount *em, uint32_t g);
 uint32_t ext2_gd_blocks(const struct ext2_mount *em);
 uint32_t ext2_inode_table_blocks(const struct ext2_mount *em);
-int ext2_zone_add(struct ext2_mount *em, ext2_blk_t first, uint32_t count, uint32_t ino);
-int ext2_zones_settle(struct ext2_mount *em);
+int ext2_zone_add(struct jbd2_table *t, ext2_blk_t first, uint32_t count, uint32_t ino);
+int ext2_zones_settle(struct jbd2_table *t);
 int ext2_run_ok(const struct ext2_mount *em, uint32_t ino, ext2_blk_t blk, uint32_t count);
 int ext2_data_run_ok(const struct ext2_mount *em, ext2_blk_t blk, uint32_t count);
 int ext2_data_block_ok(const struct ext2_mount *em, ext2_blk_t b);

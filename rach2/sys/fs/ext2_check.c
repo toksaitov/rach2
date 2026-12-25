@@ -1824,7 +1824,8 @@ static int check_stopped(struct ext2_check *c, uint64_t free_blocks, uint64_t fr
     em->free_blocks = free_blocks;
     em->free_inodes = free_inodes;
     for (g = 0; g < em->groups; g++) {
-        rc = ext2_read_bytes(em, READ_QUIET, 0, ext2_gd_at(em, g), ext2_gd(em, g), em->desc_size);
+        rc = ext2_read_bytes(em, READ_QUIET, 0, ext2_gd_at(em, g), ext2_gd(em, g),
+                             ext2_gd_bytes(em));
         if (rc != 0) {
             return rc;
         }

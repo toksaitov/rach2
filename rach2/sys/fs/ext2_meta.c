@@ -460,6 +460,13 @@ void ext2_gd_count_set(uint8_t *gd, int which, uint32_t count)
     LE16_PUT(high, count >> 16);
 }
 
+/** The bytes of a descriptor that memory has: what this driver knows of one, or
+ * all of a shorter one. */
+uint32_t ext2_gd_bytes(const struct ext2_mount *em)
+{
+    return em->desc_size < EXT2_GD_BYTES ? em->desc_size : EXT2_GD_BYTES;
+}
+
 uint64_t ext2_gd_at(const struct ext2_mount *em, uint32_t g)
 {
     return (uint64_t)(em->first_data + 1) * em->block_size + (uint64_t)g * em->desc_size;
@@ -506,15 +513,14 @@ uint32_t ext2_group_blocks(const struct ext2_mount *em, uint32_t g)
 
 /**
  * Add the `count` blocks from `first` on, which the caller has found inside the
- * volume, to the map of the volume's own (`em->zones`), as those of inode `ino`
- * or EXT2_ZONE_TABLE. A run that goes on where the last one added ended joins
- * it, so the caller adds what lies together one after the other. Until
- * `ext2_zones_settle` the map answers nothing. 0, -EFBIG for more runs than the
- * map may have, or -ENOMEM.
+ * volume, to `t`, a map of the volume's own (`em->zones`) or what goes into it,
+ * as those of inode `ino` or EXT2_ZONE_TABLE. A run that goes on where the last
+ * one added ended joins it, so the caller adds what lies together one after the
+ * other. Until `ext2_zones_settle` the map answers nothing. 0, -EFBIG for more
+ * runs than the map may have, or -ENOMEM.
  */
-int ext2_zone_add(struct ext2_mount *em, ext2_blk_t first, uint32_t count, uint32_t ino)
+int ext2_zone_add(struct jbd2_table *t, ext2_blk_t first, uint32_t count, uint32_t ino)
 {
-    struct jbd2_table *t = &em->zones;
     struct jbd2_run *last = t->count != 0 ? jbd2_table_at(t, t->count - 1) : 0;
     struct jbd2_run run;
 
@@ -530,13 +536,12 @@ int ext2_zone_add(struct ext2_mount *em, ext2_blk_t first, uint32_t count, uint3
 }
 
 /**
- * Make the map ready for `ext2_run_ok`: sorted, and neighbours of one owner
- * joined. 0, or -EUCLEAN, logged, for a block that two of the
- * volume's own structures have.
+ * Make the map `t` ready for `ext2_run_ok`: sorted, and neighbours of one owner
+ * joined. 0, or -EUCLEAN, logged, for a block that is in two of its runs, and
+ * then `t` is of no more use.
  */
-int ext2_zones_settle(struct ext2_mount *em)
+int ext2_zones_settle(struct jbd2_table *t)
 {
-    struct jbd2_table *t = &em->zones;
     struct jbd2_run *last = 0, run;
     uint32_t i, kept = 0;
 
