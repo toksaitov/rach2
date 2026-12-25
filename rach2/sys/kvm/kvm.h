@@ -441,8 +441,11 @@ struct kvm_vm {
     /* The kvmclock's master clock (pvclock.c): while `master_clock` is set,
      * the kvmclock at the host's TSC count t is master_ns + clock_offset
      * plus t - master_tsc at the TSC's rate, `master_mul` and
-     * `master_shift` in the kvmclock's form, the same on every vCPU. */
+     * `master_shift` in the kvmclock's form, the same on every vCPU. The
+     * guests are told that it is stable while `master_stable` is set: the
+     * host's clock counts the TSC itself and not KVM's clock. */
     int master_clock;
+    int master_stable;
     uint64_t master_ns;  /* the host's monotonic ns at `master_tsc` */
     uint64_t master_tsc; /* the host's TSC count */
     uint32_t master_mul;
@@ -1216,14 +1219,14 @@ int kvm_gpa_vouch(struct kvm_vm *vm, uint64_t gpa);
 uint64_t kvm_clock_ns(struct kvm_vm *vm);
 
 /** Read the kvmclock of `vm` with the host's TSC count it is read at, into
- * `*ns` and `*host_tsc`, while the master clock runs, as the guests read it
- * with PVCLOCK_TSC_STABLE_BIT: 1, or 0 with nothing read without it. For
- * the reference TSC page, which Linux publishes only from a kvmclock with
- * that bit (compute_tsc_page_parameters, arch/x86/kvm/hyperv.c:1125). */
+ * `*ns` and `*host_tsc`, while the master clock is stable, as the guests
+ * read it with PVCLOCK_TSC_STABLE_BIT: 1, or 0 with nothing read without
+ * it. For the reference TSC page, which Linux publishes only from a kvmclock
+ * with that bit (compute_tsc_page_parameters, arch/x86/kvm/hyperv.c:1125). */
 int kvm_clock_stable_read(struct kvm_vm *vm, uint64_t *ns, uint64_t *host_tsc);
 
-/** KVM_GET_CLOCK, as Linux's: with the master clock, the kvmclock at a TSC
- * count read with the real time, and KVM_CLOCK_TSC_STABLE,
+/** KVM_GET_CLOCK, as Linux's: with a stable master clock, the kvmclock at a
+ * TSC count read with the real time, and KVM_CLOCK_TSC_STABLE,
  * KVM_CLOCK_REALTIME and KVM_CLOCK_HOST_TSC; else the kvmclock and no
  * flag. 0 or -EFAULT. */
 int32_t kvm_clock_get(struct kvm_vm *vm, uintptr_t arg);

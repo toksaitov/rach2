@@ -1208,6 +1208,11 @@ int vclock_running(void)
     return 0;
 }
 
+uint32_t vclock_mode(void)
+{
+    return 0;
+}
+
 uint32_t vclock_generation(void)
 {
     return 0;

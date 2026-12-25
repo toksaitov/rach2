@@ -201,7 +201,8 @@ static uint64_t ns_to_cycles(uint64_t ns, uint64_t khz)
 
 /* A VM's master clock and offset, copied out under `clock_lock`. */
 struct master {
-    int on; /* `master_clock` */
+    int on;     /* `master_clock` */
+    int stable; /* `master_stable` */
     uint64_t ns, tsc;
     uint32_t mul;
     int8_t shift;
@@ -224,6 +225,7 @@ static void clock_unlock(struct kvm_vm *vm, uint32_t flags)
 static void master_copy_locked(const struct kvm_vm *vm, struct master *m)
 {
     m->on = vm->master_clock;
+    m->stable = vm->master_stable;
     m->ns = vm->master_ns;
     m->tsc = vm->master_tsc;
     m->mul = vm->master_mul;
@@ -266,12 +268,22 @@ int kvm_clock_stable_read(struct kvm_vm *vm, uint64_t *ns, uint64_t *host_tsc)
     struct master m;
 
     master_copy(vm, &m);
-    if (!m.on) {
+    if (!m.stable) {
         return 0;
     }
     *host_tsc = arch_cycles();
     *ns = master_at(&m, *host_tsc);
     return 1;
+}
+
+/** Whether the host's clock counts the TSC itself, the one clock whose
+ * readings a guest may take for stable, as Linux's gtod_is_based_on_tsc
+ * (arch/x86/kvm/x86.c). Where this kernel is a guest that counts KVM's
+ * clock, its processors' TSCs may disagree, also while KVM calls its own
+ * page stable. */
+static int host_clock_tsc(void)
+{
+    return vclock_mode() == VCLOCK_TSC;
 }
 
 /** Whether every vCPU of `vm` has joined the generation of matched TSCs,
@@ -298,7 +310,10 @@ static int tsc_all_matched(const struct kvm_vm *vm)
  * request sees it and rewrites the page from the new clock, which it copies
  * under `clock_lock`, before it enters: in `kvm_clock_prepare`, which takes
  * the request, or in `kvm_hv_prepare`, which comes before it in the run
- * loop. Under `clock_lock`.
+ * loop. A host that counts KVM's clock keeps the one moment for every vCPU,
+ * where Linux has none, since its raw clock is steered (vclock.c) and pages
+ * of different moments would part by as much, but no guest is told that it
+ * is stable (`master_stable`). Under `clock_lock`.
  */
 static void master_update(struct kvm_vm *vm)
 {
@@ -324,6 +339,7 @@ static void master_update(struct kvm_vm *vm)
     } else {
         vm->master_clock = 0;
     }
+    vm->master_stable = vm->master_clock && host_clock_tsc();
 }
 
 int kvm_clock_host_moved(const struct kvm_vm *vm)
@@ -377,7 +393,7 @@ int32_t kvm_clock_get(struct kvm_vm *vm, uintptr_t arg)
     k_memset(&d, 0, sizeof(d));
     master_recheck(vm);
     master_copy(vm, &m);
-    if (m.on) {
+    if (m.stable) {
         if (vclock_read_cycles(VCLOCK_READ_REAL, &real, &d.host_tsc)) {
             d.realtime = real;
             d.flags = KVM_CLOCK_REALTIME | KVM_CLOCK_HOST_TSC;
@@ -387,7 +403,7 @@ int32_t kvm_clock_get(struct kvm_vm *vm, uintptr_t arg)
         d.flags |= KVM_CLOCK_TSC_STABLE;
         d.clock = master_at(&m, d.host_tsc);
     } else {
-        d.clock = kvm_host_ns() + (uint64_t)m.offset;
+        d.clock = kvm_clock_ns(vm);
     }
     return copy_to_user((void __user *)arg, &d, sizeof(d)) ? -EFAULT : 0;
 }
@@ -590,7 +606,7 @@ static int clock_wanted(const struct kvm_vcpu *v)
  * Write `v`'s kvmclock into guest memory, as Linux's kvm_guest_time_update
  * and kvm_setup_guest_pvclock: the host's TSC and clock at the master
  * clock's moment, or now without it, as the guest's TSC and its kvmclock,
- * the TSC's rate, and PVCLOCK_TSC_STABLE_BIT with the master clock; the
+ * the TSC's rate, and PVCLOCK_TSC_STABLE_BIT with a stable one; the
  * version odd while the rest is written and even after, and the guest's
  * PVCLOCK_GUEST_STOPPED kept. A clock that crosses a page, or misses guest
  * memory, is not written, as Linux's cache of the page refuses it. The
@@ -621,7 +637,7 @@ static void pvclock_write(struct kvm_vcpu *v)
     pv.tsc_timestamp = kvm_tsc_scale(v, host_tsc) + (uint64_t)v->tsc_offset;
     pv.system_time = ns + (uint64_t)m.offset;
     time_scale(NSEC_PER_SEC, kvm_tsc_hz(v), &pv.tsc_shift, &pv.tsc_to_system_mul);
-    pv.flags = m.on ? PVCLOCK_TSC_STABLE_BIT : 0u;
+    pv.flags = m.stable ? PVCLOCK_TSC_STABLE_BIT : 0u;
     v->pv_stopped = 0;
     kvm_xen_tsc_info(v, pv.tsc_to_system_mul, pv.tsc_shift, (uint32_t)(kvm_tsc_hz(v) / 1000u));
     kvm_xen_clock_write(v, &pv, stopped);
@@ -956,7 +972,8 @@ uint64_t kvm_clock_pairing(struct kvm_vcpu *v, uint64_t gpa, uint64_t type)
     struct kvm_clock_pairing p;
     uint64_t real, tsc;
 
-    if (type != KVM_CLOCK_PAIRING_WALLCLOCK || !vclock_read_cycles(VCLOCK_READ_REAL, &real, &tsc)) {
+    if (type != KVM_CLOCK_PAIRING_WALLCLOCK || !host_clock_tsc() ||
+        !vclock_read_cycles(VCLOCK_READ_REAL, &real, &tsc)) {
         return (uint64_t)-(int64_t)KVM_EOPNOTSUPP;
     }
     k_memset(&p, 0, sizeof(p));

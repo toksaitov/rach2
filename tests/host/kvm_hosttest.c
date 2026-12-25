@@ -488,6 +488,15 @@ int vclock_running(void)
     return vclock_on;
 }
 
+/* What the running clock counts: the TSC, or KVM's clock where the kernel
+ * is a guest itself. */
+static uint32_t clock_counts = VCLOCK_TSC;
+
+uint32_t vclock_mode(void)
+{
+    return vclock_on ? clock_counts : VCLOCK_NONE;
+}
+
 /* The count of the clock's stops and starts, which a row raises with each
  * change of `vclock_on` that KVM is to see. */
 static uint32_t vclock_gen;
@@ -2662,6 +2671,55 @@ static void host_clock_rows(int vm, int fd0)
 }
 
 /**
+ * The host's clock counting KVM's clock, as where this kernel is a guest
+ * whose processors' TSCs disagree: the VM `vm` on vCPU `fd0` keeps one
+ * moment for every vCPU, so that a move to another processor writes no page
+ * of its own, but neither the kvmclock's copy nor KVM_GET_CLOCK calls the
+ * clock stable, the reference TSC page the guest asks for stays at sequence
+ * 0, and KVM_HC_CLOCK_PAIRING pairs nothing, as Linux's
+ * gtod_is_based_on_tsc refuses VDSO_CLOCKMODE_PVCLOCK
+ * (arch/x86/kvm/x86.c); a matched write of the TSC changes none of it. The
+ * clock's return to the TSC brings it all back.
+ */
+static void host_pvclock_rows(int vm, int fd0)
+{
+    const struct pvclock_vcpu_time_info *pv = (const void *)guest_page;
+    const uint8_t *page = guest_page + (HV_TSC_GPA - GUEST_PAGE);
+    struct kvm_vcpu *v0 = entries[fd0].priv;
+    struct kvm_clock_data clk;
+    uint32_t seq;
+
+    clock_counts = VCLOCK_PVCLOCK;
+    vclock_gen++;
+    CHECK(set_msr(fd0, HV_REFERENCE_TSC, HV_TSC_GPA | 1u) == 1, "the reference TSC page's MSR");
+    get_clock(vm, &clk);
+    CHECK(clk.flags == 0, "a host that counts KVM's clock gives KVM_GET_CLOCK no stable clock");
+    kvm_clock_prepare(v0);
+    memcpy(&seq, page, 4);
+    CHECK(!(pv->flags & PVCLOCK_TSC_STABLE_BIT) && seq == 0,
+          "nor the kvmclock's copy the stable bit, nor the guest a reference TSC page");
+    CHECK(kvm_clock_pairing(v0, GUEST_PAGE + 0x200, KVM_CLOCK_PAIRING_WALLCLOCK) == (uint64_t)-95,
+          "and KVM_HC_CLOCK_PAIRING pairs nothing");
+    clock_pass(123456789);
+    get_clock(vm, &clk);
+    CHECK(guest_reads(v0, tsc) == clk.clock, "the guest's kvmclock reads as KVM_GET_CLOCK's");
+    v0->requests = 0;
+    kvm_clock_moved_cpu(v0);
+    CHECK(v0->vm->master_clock && !(v0->requests & KVM_REQ_CLOCK_UPDATE),
+          "every vCPU keeps one moment, which a move to another processor leaves");
+    kvm_tsc_offset_set(v0, v0->tsc_offset);
+    kvm_clock_prepare(v0);
+    CHECK(!(pv->flags & PVCLOCK_TSC_STABLE_BIT), "a TSC that matches brings no stable bit");
+    clock_counts = VCLOCK_TSC;
+    vclock_gen++;
+    kvm_clock_prepare(v0);
+    get_clock(vm, &clk);
+    CHECK((pv->flags & PVCLOCK_TSC_STABLE_BIT) && (clk.flags & KVM_CLOCK_TSC_STABLE) &&
+              kvm_clock_pairing(v0, GUEST_PAGE + 0x200, KVM_CLOCK_PAIRING_WALLCLOCK) == 0,
+          "the clock back on the TSC brings all of it back");
+}
+
+/**
  * The host's clock stopping between the run loop's preparation of vCPU
  * `fd0`, under the master clock, and its entry: the entry goes back to the
  * loop, and the fast path ends, so that the next preparation writes the
@@ -3202,6 +3260,7 @@ static void pv_rows(void)
     hv_clock_rows(vm, fd0);
     host_clock_rows(vm, fd0);
     host_clock_entry_rows(fd0);
+    host_pvclock_rows(vm, fd0);
     fdclose(fd1);
     fdclose(fd0);
     fdclose(vm);
