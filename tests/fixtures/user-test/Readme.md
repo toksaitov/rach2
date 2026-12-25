@@ -20,7 +20,7 @@ On Rach2 the machine is an installed one in QEMU, whose disk `disk.py` makes:
 
     python3 -I tests/fixtures/user-test/disk.py DIR [PATH...]
 
-DIR/installed.disk has GRUB's menu, the recovery system, the small root as the fallback, and a data partition of 17.5 GiB with the system of `make nix-system`, started once, judged and kept. Each PATH is a path of this computer's store that the machine is to have too, so that it has not to download or build it: `nix-build tests/fixtures/user-test/machine/systems.nix` makes the system with the half's programs and those of U3 and U4. `tests/system/installed-desktop/run.sh` starts such a disk when `RACH2_DESKTOP_INSTALLED` names it. The test's plan gives the commands in their order.
+DIR/installed.disk has GRUB's menu, the recovery system, the small root as the fallback, and a data partition of 21.5 GiB with the system of `make nix-system`, started once, judged and kept. Each PATH is a path of this computer's store that the machine is to have too, so that it has not to download or build it: `nix-build tests/fixtures/user-test/machine/systems.nix` makes the system with the half's programs and those of U3 and U4. `tests/system/installed-desktop/run.sh` starts such a disk when `RACH2_DESKTOP_INSTALLED` names it. The test's plan gives the commands in their order.
 
     sh tests/fixtures/user-test/qemu.sh make|start|prepare
 

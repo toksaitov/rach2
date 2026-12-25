@@ -45,7 +45,7 @@ SYSTEM = os.path.join(REPO, "build/nix/system")
 # The data partition's size, with which less than 4.6 GiB above the space
 # check's reserve is free once the programs of machine/qemu.nix are in, after a
 # collection of garbage too, so that a request for that much is refused.
-DATA_MIB = 35 * 512
+DATA_MIB = 43 * 512
 
 
 def menu(work):
