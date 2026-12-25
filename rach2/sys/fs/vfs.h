@@ -427,10 +427,12 @@ struct vfs_ops {
      * has kept since tick `before` or longer, for the flusher (writeback.h),
      * which then writes the device's dirty buffers back, those just moved
      * among them: no flush, and no write of the device but those the cache
-     * makes to free its buffers. Called with admission and no lock, as `sync`
-     * is, and never with `before` 0. 1 when something moved, 0 when
-     * nothing was old enough, or -errno, which the type has recorded. NULL
-     * for a type that keeps nothing dirty outside the cache. */
+     * makes to free its buffers, and on ext4 the data of files being written,
+     * whose blocks the volume then learns (ext2_fresh.c). Called with
+     * admission and no lock, as `sync` is, at each turn of the flusher and
+     * never with `before` 0. 1 when something moved, 0 when nothing was old
+     * enough, or -errno, which the type has recorded. NULL for a type that
+     * keeps nothing dirty outside the cache. */
     int (*writeback)(struct vfs_mount *mnt, uint64_t before);
     /* Take and give back the write lock of the held regular file `node`
      * (sleeplock.h): the lock that keeps the file's writes, truncations and
