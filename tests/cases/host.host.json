@@ -186,6 +186,11 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "bcache_several",
+          "checks": "tests/host/bcache_several_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "blank",
           "checks": "tests/host/blank_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
           "source": "scenario"
@@ -253,6 +258,11 @@
         {
           "assertion_id": "coredump",
           "checks": "tests/host/coredump_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "cpufreq",
+          "checks": "tests/host/cpufreq_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
           "source": "scenario"
         },
         {
@@ -2048,6 +2058,11 @@
         {
           "assertion_id": "wsim",
           "checks": "tests/host/wsim_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "work",
+          "checks": "tests/host/work_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
           "source": "scenario"
         },
         {
