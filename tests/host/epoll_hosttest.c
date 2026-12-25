@@ -14,7 +14,8 @@
  * object whose poll reports the events a row sets and names the object's own
  * wait queue, which the row wakes for the kinds of change it chooses, and
  * counts the polls of it. A wait takes no time: the model `poll_wait_queue`
- * looks at the ready list once. A user address is an offset in an arena.
+ * looks at the ready list once. A user address is an offset in an arena, and a
+ * row may have the array of a wait not there (`array_absent`).
  *
  * An edge-triggered registration is reported again for a wake of a kind its
  * events watch and for no other: data for input, room for output, and a
@@ -24,7 +25,10 @@
  * a set of many registrations polls only those a wake or an earlier report
  * put on its ready list. A wait that may not sleep, begun while another's
  * batch has the only ready registration, finds the set ready, and one begun
- * once a batch has dropped it does not. A wake of an object that two sets watch
+ * once a batch has dropped it does not. A wait whose array is not there brings
+ * it in with the set's `mtx` free and then reports the event, and one whose
+ * array cannot be had is EFAULT and leaves the event for the next. A wake of an
+ * object that two sets watch
  * with EPOLLEXCLUSIVE, each with a sleeper, wakes one sleeper and readies one
  * set, and with no sleeper readies both, as Linux's; EPOLLEXCLUSIVE with
  * EPOLL_CTL_MOD, with a set or with EPOLLPRI is EINVAL. An EPOLL_CTL_ADD that
@@ -66,6 +70,11 @@ static uint8_t arena[1024];
 static int failures;
 /* The polls of model objects since a row last cleared the count. */
 static int polls;
+/* 1 while the page of a wait's array is not there, 2 while it cannot be had
+ * either; the set whose `mtx` is to be free while it comes in; and how many
+ * times it was asked for. */
+static int array_absent, brought;
+static struct epoll *brought_for;
 /* A set each poll of a model object looks at as another thread's wait would
  * before it sleeps or gives up, or NULL, and how many looks found it ready. */
 static struct epoll *looked_at;
@@ -240,20 +249,46 @@ int copy_from_user(void *dst, const void __user *src, size_t n)
     return 0;
 }
 
-/** Copy `n` bytes to the arena at offset `dst`; 0, or -EFAULT outside it. */
+/** Bring in the page of a wait's array, 1, or 0 when it cannot be had; the
+ * set's `mtx` is free meanwhile. */
+int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
+{
+    CHECK(addr == OUT_AT && len == EP_EVENT_SIZE && write, "a wait asks for its array's page");
+    CHECK(!mutex_held(&brought_for->mtx), "a page comes in with the set's lock free");
+    brought++;
+    if (array_absent == 2) {
+        return 0;
+    }
+    array_absent = 0;
+    return 1;
+}
+
+/** Copy `n` bytes to the arena at offset `dst`, bringing in a wait's array
+ * that is not there; 0, or -EFAULT outside the arena. */
 int copy_to_user(void __user *dst, const void *src, size_t n)
 {
     uint32_t at = (uint32_t)(unsigned long)dst;
     const uint8_t *s = src;
     uint32_t i;
 
-    if (!user_range_ok(at, n)) {
+    if (!user_range_ok(at, n) ||
+        (at >= OUT_AT && array_absent && !vm_prefault_range(OUT_AT, EP_EVENT_SIZE, 1))) {
         return -EFAULT;
     }
     for (i = 0; i < n; i++) {
         arena[at + i] = s[i];
     }
     return 0;
+}
+
+/** `copy_to_user`, for a wait's array, which brings no page in: the bytes not
+ * copied. */
+size_t copy_to_buffer(void *dst, const void *src, size_t n, int fault)
+{
+    if (array_absent && fault == BUFFER_NOFAULT) {
+        return n;
+    }
+    return copy_to_user(dst, src, n) != 0 ? n : 0;
 }
 
 /** Zero the system call frame `params`. */
@@ -768,6 +803,33 @@ static void beside_a_batch(void)
     close_fd(ep);
 }
 
+/**
+ * A wait whose array's page is not there brings it in with the set's `mtx`
+ * free, looks at the set again and reports the event, an edge that is reported
+ * once. One whose page cannot be had is EFAULT, and the next wait reports the
+ * event.
+ */
+static void absent_array(void)
+{
+    static struct model m;
+    int ep = create();
+    int fd = open_model(&m, POLLIN);
+
+    brought_for = (struct epoll *)slot(ep)->priv;
+    brought = 0;
+    CHECK(add(ep, fd, EPOLLIN | EPOLLET) == 0, "an edge-triggered registration");
+    array_absent = 1;
+    CHECK(wait_set(ep) == 1 && brought == 1, "a wait brings its array in and reports the event");
+    CHECK(wait_set(ep) == 0, "an edge reported to an array that came in is reported once");
+    wq_wake(&m.wq, WQ_DATA);
+    array_absent = 2;
+    CHECK(wait_set(ep) == -EFAULT && brought == 2, "a wait whose array cannot be had is EFAULT");
+    array_absent = 0;
+    CHECK(wait_set(ep) == 1, "an event that could not be stored is reported by the next wait");
+    close_fd(fd);
+    close_fd(ep);
+}
+
 /* The model sleepers of epoll_wait on two sets, and the wakes of each. */
 static struct wq_waiter sleepers[2];
 static int sleeper_wakes[2];
@@ -864,6 +926,7 @@ int main(void)
     one_shot();
     large_set();
     beside_a_batch();
+    absent_array();
     exclusive();
     printf("epoll-hosttest: result: %s: %d failures\n", failures ? "fail" : "pass", failures);
     return failures ? 1 : 0;

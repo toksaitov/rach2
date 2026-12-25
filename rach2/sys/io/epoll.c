@@ -8,7 +8,8 @@
  * `ep_nest_mtx`, over the sets inside others (`holders`, `subs`), as
  * Linux's `epnested_mutex` (fs/eventpoll.c:392); a set's `mtx`, over its
  * registrations, their events and data, and the polls of a wait, as
- * `ep->mtx`; `ep_files_lock`, over each description's list of the
+ * `ep->mtx`, under which no page of a user comes in (`send_events`);
+ * `ep_files_lock`, over each description's list of the
  * registrations made of it, as Linux's `file->f_lock` over `f_ep`; and a
  * set's `lock`, a spinlock taken with interrupts off, over its ready list
  * and the state of each registration on it, as `ep->lock`. A wake takes
@@ -27,6 +28,7 @@
 #include "../proc/sched.h"
 #include "../proc/wait_queue.h"
 #include "../mm/kheap.h"
+#include "../mm/paging.h"
 #include "../mm/usercopy.h"
 #include "../arch/arch.h"
 #include "../lib/kerrno.h"
@@ -487,28 +489,20 @@ static int set_poll(struct epoll *ep, int depth)
 }
 
 /**
- * Report the events of the ready registrations of `ep`, at most `max`, to
- * the user array `uevents`, as Linux's `ep_send_events` and
- * `ep_deliver_event` (fs/eventpoll.c:1995-2101): the ready list is taken
- * as a batch under the set's `mtx`, each registration on it is polled
- * again, and one with an event is copied out at once. A level-triggered
- * registration goes back to the tail of the list, so the next wait asks it
- * again and waits with room for fewer events than are ready take them in
- * turn; an edge-triggered one leaves it until a wake puts it back, and a
- * one-shot one keeps its flags alone until EPOLL_CTL_MOD. A registration
- * whose copy faults goes back to the head of the list, and the call
- * returns the events copied before it, or -EFAULT when none. Returns the
- * events copied.
+ * One look of `send_events` at the ready list of `ep`, under its `mtx`: the
+ * events copied, with `*absent` 1 when a page of the array that was not there
+ * ended the copy, whose registration goes back to the head of the list.
  */
-static int32_t send_events(struct epoll *ep, uintptr_t uevents, uint32_t max)
+static uint32_t send_batch(struct epoll *ep, uintptr_t uevents, uint32_t max, int *absent)
 {
     struct ep_batch b;
     struct epitem *it;
-    int32_t res = 0;
+    uint32_t res = 0;
 
+    *absent = 0;
     mutex_lock(&ep->mtx);
     batch_take(ep, &b);
-    while ((uint32_t)res < max && (it = batch_next(&b)) != NULL) {
+    while (res < max && (it = batch_next(&b)) != NULL) {
         uint32_t ready = item_poll(it, 0, NULL), user[3];
 
         if (!ready) {
@@ -518,12 +512,10 @@ static int32_t send_events(struct epoll *ep, uintptr_t uevents, uint32_t max)
         user[0] = ready;
         user[1] = it->data[0];
         user[2] = it->data[1];
-        if (copy_to_user((void __user *)(uevents + (uint32_t)res * EP_EVENT_SIZE), user,
-                         EP_EVENT_SIZE) != 0) {
+        if (copy_to_buffer((void *)(uevents + res * EP_EVENT_SIZE), user, EP_EVENT_SIZE,
+                           BUFFER_NOFAULT) != 0) {
             batch_unget(&b, it);
-            if (res == 0) {
-                res = -EFAULT;
-            }
+            *absent = 1;
             break;
         }
         res++;
@@ -540,6 +532,39 @@ static int32_t send_events(struct epoll *ep, uintptr_t uevents, uint32_t max)
     batch_end(ep, &b);
     mutex_unlock(&ep->mtx);
     return res;
+}
+
+/**
+ * Report the events of the ready registrations of `ep`, at most `max`, to
+ * the user array `uevents`, which lies in user space, as Linux's
+ * `ep_send_events` and `ep_deliver_event` (fs/eventpoll.c:1995-2101): the
+ * ready list is taken as a batch under the set's `mtx`, each registration on
+ * it is polled again, and one with an event is copied out at once. A
+ * level-triggered registration goes back to the tail of the list, so the next
+ * wait asks it again and waits with room for fewer events than are ready take
+ * them in turn; an edge-triggered one leaves it until a wake puts it back, and
+ * a one-shot one keeps its flags alone until EPOLL_CTL_MOD.
+ *
+ * Where Linux faults the array in under the `mtx`, a page of it that is not
+ * there comes in with no lock held, since it may wait for a FUSE server for
+ * ever, and other programs wait for the `mtx`: an add of the set to another
+ * holds `ep_nest_mtx` meanwhile, and the worker of io_uring polls the set. The
+ * call then looks at the set again, or, with events copied before that page,
+ * returns those. Returns the events copied, or -EFAULT when the first one's
+ * page cannot be had.
+ */
+static int32_t send_events(struct epoll *ep, uintptr_t uevents, uint32_t max)
+{
+    uint32_t res;
+    int absent;
+
+    do {
+        res = send_batch(ep, uevents, max, &absent);
+        if (res != 0 || !absent) {
+            return (int32_t)res;
+        }
+    } while (vm_prefault_range(uevents, EP_EVENT_SIZE, 1));
+    return -EFAULT;
 }
 
 /**
