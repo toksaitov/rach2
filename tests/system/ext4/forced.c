@@ -171,15 +171,15 @@ static void build(size_t kind, unsigned id)
     if (kind == 0) {
         require(mkdir(path(id), 0755) == 0, path(id));
     } else if (kind == 3) {
-        target_of(buf, id, 3000);
+        target_of(buf, id, fits(3000));
         require(symlink(buf, path(id)) == 0, path(id));
     } else {
         fd = make(id, 0);
         for (i = 0; kind == 1 && i < 6; i++)
             put(fd, id, 1, (12LL + 2 * i) * CHUNK, CHUNK);
         if (kind == 2) {
-            value_of(buf, id, 3000);
-            require(fsetxattr(fd, "user.k0", buf, 3000, 0) == 0, path(id));
+            value_of(buf, id, fits(3000));
+            require(fsetxattr(fd, "user.k0", buf, (size_t)fits(3000), 0) == 0, path(id));
         }
         require(close(fd) == 0, path(id));
     }
@@ -961,7 +961,7 @@ static void check_turns(long t)
                     memcmp(have, want, 1000) == 0,
                 "a symbolic link's target");
         for (n = 0; n < 2; n++) {
-            long size = n ? 3000 : k < t - 1 ? 48 : 40;
+            long size = n ? fits(3000) : k < t - 1 ? 48 : 40;
 
             value_of(want, (unsigned)(TURN_NOTE + k), size);
             require(getxattr(path((unsigned)(TURN_NOTE + k)), n ? "user.k1" : "user.k0", have,
@@ -1040,8 +1040,9 @@ static void turn_load(void)
     id = (unsigned)(TURN_NOTE + t);
     fd = make(id, RECORD);
     for (k = 0; k < 2; k++) {
-        value_of(buf, id, k ? 3000 : 40);
-        require(fsetxattr(fd, k ? "user.k1" : "user.k0", buf, k ? 3000 : 40, 0) == 0, path(id));
+        n = k ? fits(3000) : 40;
+        value_of(buf, id, n);
+        require(fsetxattr(fd, k ? "user.k1" : "user.k0", buf, (size_t)n, 0) == 0, path(id));
     }
     tell(path(id), fd);
     require(close(fd) == 0, path(id));

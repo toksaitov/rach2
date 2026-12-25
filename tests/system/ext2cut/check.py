@@ -268,13 +268,13 @@ SHARED_VALUE = (b"shared " * 40)[:200]
 # The machine and its volume, as each case changes them: the guest's memory
 # in MiB and its processors; the virtio queue's size, or QEMU's; the disk's
 # bus, virtio or ahci; the volume's features, the root's, the data
-# partition's or SMALL, its size in MiB, its blocks to a group and its
-# inodes, or mke2fs's; how many files of /x share an attribute block; and
-# whether the volume has /trap, whose inode table block QEMU fails the first
-# read of, so that ops.c's `coda` stops the mount there (`make_trap`), on a
-# volume of 8192 inodes unless `inodes` says otherwise.
+# partition's or SMALL, its size in MiB, the bytes of its block, its blocks to
+# a group and its inodes, or mke2fs's; how many files of /x share an attribute
+# block; and whether the volume has /trap, whose inode table block QEMU fails
+# the first read of, so that ops.c's `coda` stops the mount there
+# (`make_trap`), on a volume of 8192 inodes unless `inodes` says otherwise.
 SHAPE = {"memory": 256, "cpus": 2, "queue": 0, "bus": "virtio", "volume": "root",
-         "mib": VOLUME_MIB, "group": 0, "inodes": 0, "share": 0, "trap": 0, "git": 0}
+         "mib": VOLUME_MIB, "block": 4096, "group": 0, "inodes": 0, "share": 0, "trap": 0, "git": 0}
 
 # The load of ops.c: four processes of 300 operations each, with 300 and 600
 # names more in two of its directories, which then take 2 and 3 blocks, and
@@ -376,8 +376,8 @@ def make_volume(work, path, shape):
     """Make at `path` the volume a case of `shape` starts from; return the
     first sector of /trap's inode table block when the shape has /trap, or
     None."""
-    argv = ["mke2fs", "-q", "-F", "-t", "ext2", "-b", "4096", "-I", "256", "-U", UUID,
-            "-E", "hash_seed=" + UUID]
+    argv = ["mke2fs", "-q", "-F", "-t", "ext2", "-b", str(shape["block"]), "-I", "256",
+            "-U", UUID, "-E", "hash_seed=" + UUID]
     if shape["volume"] == "data":
         argv += ["-O", DATA, "-i", "65536"]
     else:
@@ -390,8 +390,8 @@ def make_volume(work, path, shape):
         argv += ["-N", "8192"]
     run(argv + [path, "%dM" % shape["mib"]])
     if shape["share"]:
-        share_block(work, path, shape["share"])
-    return make_trap(work, path) if shape["trap"] else None
+        share_block(work, path, shape["share"], shape["block"])
+    return make_trap(work, path, shape) if shape["trap"] else None
 
 
 def make_git(path, mib):
@@ -412,7 +412,7 @@ def make_git(path, mib):
              PROFILE, "-d", top, path, "%dM" % mib])
 
 
-def make_trap(work, path):
+def make_trap(work, path, shape):
     """Give the volume at `path` the empty file /trap on its last inode and
     return the first sector of 512 bytes of its inode table block. The load
     must read that block first through /trap: the cache reads up to 32
@@ -436,13 +436,13 @@ def make_trap(work, path):
     at = re.search(r"located at block (\d+),", run(["debugfs", "-R", "imap <%d>" % ino, path]))
     if not at:
         raise Failed("debugfs does not place inode %d" % ino)
-    return int(at.group(1)) * 4096 // 512
+    return int(at.group(1)) * shape["block"] // 512
 
 
-def share_block(work, path, n):
+def share_block(work, path, n, size):
     """Give the volume at `path` the files /x/x.0 to /x/x.N-1, N being `n`
-    in hex, which share one attribute block, as Linux's ext2 shares the
-    blocks of equal attributes and Rach2's never does."""
+    in hex, which share one attribute block of `size` bytes, as Linux's ext2
+    shares the blocks of equal attributes and Rach2's never does."""
     value = os.path.join(work, "value")
     empty = os.path.join(work, "empty")
     with open(value, "wb") as f:
@@ -459,11 +459,11 @@ def share_block(work, path, n):
         raise Failed("debugfs gave /x/x.0 no attribute block")
     block = int(acl.group(1))
     with open(script, "w") as f:
-        f.write("".join("sif x/x.%x file_acl %d\nsif x/x.%x blocks 8\n" % (k, block, k)
-                        for k in range(1, n)))
+        f.write("".join("sif x/x.%x file_acl %d\nsif x/x.%x blocks %d\n" %
+                        (k, block, k, size // 512) for k in range(1, n)))
     run(["debugfs", "-w", "-f", script, path])
     with open(path, "r+b") as f:
-        f.seek(block * 4096 + 4)
+        f.seek(block * size + 4)
         f.write(struct.pack("<I", n))
     run(["e2fsck", "-fn", path])
     for name in (value, empty, script):

@@ -96,6 +96,8 @@ ext2cut = _ext2cut()
 Failed = ext2cut.Failed
 
 VOLUME_MIB = 64
+# The blocks of a journal, the fewest that mke2fs makes.
+JOURNAL = 1024
 UUID = "6988e2c0-7000-4000-8000-000000006988"
 # The features mke2fs gives each type by default, named so that no mke2fs.conf
 # of the host changes them.
@@ -106,17 +108,18 @@ FEATURES = {
              "flex_bg,metadata_csum_seed,sparse_super,large_file,huge_file,dir_nlink,extra_isize,"
              "metadata_csum"),
 }
-# The guest, its volume and the most cuts, as a case changes them. A `strict`
-# case asks that a file's data come before its size, synced or not, as Rach2's
-# driver has it: Linux's ext4 then mounts with STRICT, since by default it
-# chooses a file's blocks late and its commit does not wait for them. The free
-# blocks of an `old` case's volume hold OLD, the bytes of files long gone,
-# which no file may show; those of every volume that Rach2 writes do. With
-# `inner` the volume has another of the same type and that many MiB in its file
-# /inner.img, for a loop device of Rach2's. A `slow` case's disk writes that
-# many KiB in a second, so that a load can do something while it writes.
-SHAPE = {"memory": 256, "cpus": 2, "mib": VOLUME_MIB, "git": 0, "strict": 0, "old": 0,
-         "inner": 0, "slow": 0, "cuts": 1000}
+# The guest, its volume, the bytes of the volume's block and the most cuts, as a
+# case changes them. A `strict` case asks that a file's data come before its
+# size, synced or not, as Rach2's driver has it: Linux's ext4 then mounts with
+# STRICT, since by default it chooses a file's blocks late and its commit does
+# not wait for them. The free blocks of an `old` case's volume hold OLD, the
+# bytes of files long gone, which no file may show; those of every volume that
+# Rach2 writes do. With `inner` the volume has another of the same type and that
+# many MiB in its file /inner.img, for a loop device of Rach2's. A `slow` case's
+# disk writes that many KiB in a second, so that a load can do something while
+# it writes.
+SHAPE = {"memory": 256, "cpus": 2, "mib": VOLUME_MIB, "block": 4096, "git": 0, "strict": 0,
+         "old": 0, "inner": 0, "slow": 0, "cuts": 1000}
 STRICT = "nodelalloc,dioread_lock"
 OLD = (b"the bytes of a file that was removed long ago\n" * 90)[:4096]
 
@@ -188,12 +191,15 @@ RACH2 = ("rach2/kernel", "images/ext2cut-test.krffs")
 
 def make_volume(path, fs, shape):
     """Make at `path` the volume a case of `fs` and `shape` starts from."""
-    ext2cut.run(["mke2fs", "-q", "-F", "-t", fs, "-b", "4096", "-I", "256", "-U", UUID, "-O",
-                 FEATURES[fs]] + (["-J", "size=4"] if fs != "ext2" else []) + ["-E",
-                 "hash_seed=%s,root_owner=0:0,lazy_itable_init=0,lazy_journal_init=0" % UUID,
-                 "-m", "0", path, "%dM" % shape["mib"]])
+    block = shape["block"]
+    argv = ["mke2fs", "-q", "-F", "-t", fs, "-b", str(block), "-I", "256", "-U", UUID,
+            "-O", FEATURES[fs], "-m", "0", "-E",
+            "hash_seed=%s,root_owner=0:0,lazy_itable_init=0,lazy_journal_init=0" % UUID]
+    if fs != "ext2":
+        argv += ["-J", "size=%d" % (JOURNAL * block >> 20)]
+    ext2cut.run(argv + [path, "%dM" % shape["mib"]])
     if shape["inner"]:
-        make_volume(path + ".in", fs, dict(SHAPE, mib=shape["inner"], old=1))
+        make_volume(path + ".in", fs, dict(SHAPE, mib=shape["inner"], block=block, old=1))
         ext2cut.run(["debugfs", "-w", "-R", "write %s.in inner.img" % path, path])
         os.unlink(path + ".in")
     if shape["old"]:
@@ -201,8 +207,8 @@ def make_volume(path, fs, shape):
         with open(path, "r+b") as f:
             for part in re.findall(r"\d+(?:-\d+)?", " ".join(free)):
                 first, _, last = part.partition("-")
-                f.seek(int(first) * len(OLD))
-                f.write(OLD * (int(last or first) - int(first) + 1))
+                f.seek(int(first) * block)
+                f.write(OLD[:block] * (int(last or first) - int(first) + 1))
 
 
 def locks_judged(said):
