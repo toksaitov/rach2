@@ -2,8 +2,8 @@
  * bootslot_hosttest.c: the kernel checks and the fallback copy of
  * utils/bootslot.c: load address bounds, an x86-64 kernel's a.out kludge,
  * the multiboot2 header, the disk policy, a chain's cluster count, the
- * kernel slots' size, the sector the environment block's lines must fit, and
- * copy failures over resolved files.
+ * kernel slots' size, the sector the environment block's lines must fit, the
+ * menu slot at each cut of its write, and copy failures over resolved files.
  *
  * The sector model starts after FAT discovery, which bootctl_hosttest.c
  * tests. It drops a payload write beyond the 8192-byte header prefix, fails
@@ -26,10 +26,10 @@ static struct bootslot bs;
 static uint8_t disk[ENV_SECTOR + 2][BOOTSLOT_SECTOR];
 static uint8_t kernel[SLOT_BYTES];
 static char err[128];
-/* The faults of the model: the numbers, counted from 1, of the write to drop
-   and the write to tear, 0 for none, and the sector that fails to read, -1
-   for none. */
-static unsigned writes, drop_write, tear_write;
+/* The faults of the model: the numbers, counted from 1, of the write to drop,
+   the write to tear and the write before which the power goes, 0 for none,
+   and the sector that fails to read, -1 for none. */
+static unsigned writes, drop_write, tear_write, cut_write;
 static int bad_read;
 static int fails;
 
@@ -63,7 +63,8 @@ static int read_sector(void *ctx, uint32_t lba, uint32_t count, void *out)
 /** Write `count` sectors of the model from `lba`, counting each sector as
  *  one write, first to last. Write number `drop_write` is dropped and
  *  reported done; write number `tear_write` stores 16 bytes and fails the
- *  run there; others store the whole sector. Returns 0, or -1 for a torn
+ *  run there; write number `cut_write` and those after it store nothing and
+ *  fail; others store the whole sector. Returns 0, or -1 for a torn or cut
  *  write and for a sector past the model. */
 static int write_sector(void *ctx, uint32_t lba, uint32_t count, const void *in)
 {
@@ -75,6 +76,9 @@ static int write_sector(void *ctx, uint32_t lba, uint32_t count, const void *in)
             return -1;
         }
         writes++;
+        if (cut_write != 0 && writes >= cut_write) {
+            return -1;
+        }
         if (writes == drop_write) {
             continue;
         }
@@ -375,7 +379,7 @@ static void setup(void)
     memset(disk + ENV_SECTOR, '#', BOOTSLOT_ENV_BYTES);
     memcpy(disk[ENV_SECTOR], env, sizeof(env) - 1);
     memset(disk[SLOT_SECTORS + BAD_SECTOR], 0xEE, BOOTSLOT_SECTOR);
-    writes = drop_write = tear_write = 0;
+    writes = drop_write = tear_write = cut_write = 0;
     bad_read = -1;
 }
 
@@ -502,6 +506,93 @@ static void check_env(void)
           "a block another tool filled past it can lose a line");
 }
 
+#define MENU_SECTORS 16
+#define MENU_BYTES   (MENU_SECTORS * BOOTSLOT_SECTOR)
+
+/** Append to the text in `out`, `*n` bytes, a block as bootctl writes one,
+ *  named `name`: an `if`, `lines` lines and a `boot` in it, and its `fi`. */
+static void menu_add(char *out, uint32_t *n, const char *name, unsigned lines)
+{
+    unsigned i;
+
+    *n += (uint32_t)sprintf(out + *n, "if [ \"${next_entry}\" = \"%s\" ]; then\n", name);
+    for (i = 0; i < lines; i++) {
+        *n += (uint32_t)sprintf(out + *n, "    multiboot2 /boot/%s line=%u\n", name, i);
+    }
+    *n += (uint32_t)sprintf(out + *n, "    boot\nfi\n");
+}
+
+/** Whether the menu slot of the model, less the `#` at its end, is the
+ *  beginning of the `size` bytes at `text`. */
+static int menu_begins(const char *text, uint32_t size)
+{
+    const uint8_t *slot = disk[0];
+    uint32_t n = MENU_BYTES;
+
+    while (n > 0 && slot[n - 1] == '#') {
+        n--;
+    }
+    return n <= size && memcmp(slot, text, n) == 0;
+}
+
+/**
+ * Cut the write of the menu slot, sectors 0 to 15 of the model, before each of
+ * its sectors in turn, as a block goes, comes, and moves up and down over
+ * another. GRUB runs the slot as far as it reads, so what a cut leaves must be
+ * the old menu or the new one, whole or cut short: the end of a block behind
+ * the start of another text has its `boot` with no `if` before it. A write
+ * that is not cut leaves the new menu alone, and one of the menu that is there
+ * writes nothing.
+ */
+static void check_menu(void)
+{
+    static char menus[4][MENU_BYTES];
+    static const int moves[][2] = {{1, 0}, {0, 1}, {3, 2}, {2, 3}, {3, 0}, {1, 2}};
+    uint32_t size[4] = {0, 0, 0, 0}, i;
+    size_t m;
+    unsigned cut;
+    int rc, whole = 1, ended = 1, same = 1;
+
+    for (i = 0; i < 4; i++) {
+        size[i] = (uint32_t)sprintf(menus[i], "# a menu%0440d\n", 0);
+        if (i & 1) {
+            menu_add(menus[i], &size[i], "fsck", 30);
+        }
+        if (i & 2) {
+            menu_add(menus[i], &size[i], "trialroot", 60);
+        }
+    }
+    setup();
+    bs.have_menu = 1;
+    bs.menu.size = MENU_BYTES;
+    bs.menu.chain_len = MENU_SECTORS;
+    for (i = 0; i < MENU_SECTORS; i++) {
+        bs.menu.chain[i] = 2 + i;
+    }
+    for (m = 0; m < sizeof(moves) / sizeof(moves[0]); m++) {
+        const char *was = menus[moves[m][0]], *is = menus[moves[m][1]];
+        uint32_t was_size = size[moves[m][0]], is_size = size[moves[m][1]];
+
+        for (cut = 1, rc = -1; rc != 0 && cut <= 4 * MENU_SECTORS; cut++) {
+            memset(disk, '#', MENU_BYTES);
+            memcpy(disk, was, was_size);
+            writes = 0;
+            cut_write = cut;
+            rc = bootslot_write_menu(&bs, (const uint8_t *)is, is_size, err, sizeof(err));
+            whole &= menu_begins(was, was_size) || menu_begins(is, is_size);
+        }
+        ended &=
+            rc == 0 && menu_begins(is, is_size) && ((const uint8_t *)disk)[is_size - 1] == '\n';
+        writes = 0;
+        cut_write = 1;
+        same &= bootslot_write_menu(&bs, (const uint8_t *)is, is_size, err, sizeof(err)) == 0;
+    }
+    cut_write = 0;
+    check(whole, "a cut write of the menu leaves the old one or the new one, whole or cut short");
+    check(ended, "a write of the menu that is not cut leaves the new menu alone");
+    check(same, "a menu that is there already is not written");
+}
+
 /** Check an i386 load's memory end against the 32-bit address space: a load
  *  ending at 0xffffffff is taken from a 512-byte header prefix, and one
  *  ending at 4 GiB or crossing it is refused. */
@@ -557,6 +648,7 @@ int main(void)
 {
     check_fallback();
     check_env();
+    check_menu();
     check_bounds();
     check_policy();
     check_kludge();

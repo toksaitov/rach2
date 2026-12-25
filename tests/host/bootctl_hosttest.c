@@ -313,14 +313,14 @@ static int finish(void)
  *   `next_entry` is the marker GRUB leaves once a trial has booted, which
  *   `bootslot_commit` requires, so a cancel that wrote it would let a
  *   kernel that never ran become the default.
- * - The menu slot: a long menu and then a short one over it. Every sector is
- *   rewritten, so nothing of the long menu is left behind for GRUB, which
- *   reads the whole file. A menu over the slot's size is refused and one of
- *   exactly its size taken. A slot that is not a whole number of sectors
- *   cannot be rewritten whole, so it is refused when the volume is opened,
- *   not at a write that would half-succeed; one whose size does not match
- *   its chain is refused by the rule for every file. A disk with no menu
- *   slot opens, and only staging a menu on it fails.
+ * - The menu slot: a long menu and then a short one over it. Every sector that
+ *   differs is rewritten, so nothing of the long menu is left behind for GRUB,
+ *   which reads the whole file. A menu over the slot's size is refused and one
+ *   of exactly its size taken. A slot that is not a whole number of sectors
+ *   cannot be rewritten whole, so it is refused when the volume is opened, not
+ *   at a write that would half-succeed; one whose size does not match its chain
+ *   is refused by the rule for every file. A disk with no menu slot opens, and
+ *   only staging a menu on it fails.
  * - A key that only ends in `next_entry`, which the writer keeps as an
  *   unknown line, does not block a commit beside the consumed marker.
  * - A dropped environment sector, the install's first write, is caught by

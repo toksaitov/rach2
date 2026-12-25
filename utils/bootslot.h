@@ -206,17 +206,18 @@ int bootslot_fallback(struct bootslot *bs, char *err, size_t errlen);
  *
  * The slot is a fixed-size file preallocated at build time, so this overwrites
  * bytes in place and never extends a file or moves a cluster chain: the chain
- * was found once when the volume was opened and does not change. Every sector
- * is written whether the new text reaches it or not, so a shorter menu leaves
- * none of a longer one behind, and each is read back and compared before the
- * next, so a slot that does not take the write fails here and not at the
- * next boot. The padding is '#' rather than zeros because GRUB reads the
- * whole file, and to GRUB a tail of '#' is a comment.
+ * was found once when the volume was opened and does not change. A shorter menu
+ * leaves none of a longer one behind, and each sector that changes is read back
+ * and compared before the next, so a slot that does not take the write fails
+ * here and not at the next boot. The padding is '#' rather than zeros because
+ * GRUB reads the whole file, and to GRUB a tail of '#' is a comment.
  *
- * An interrupted write can leave a new prefix above an old tail. The stub
- * defines the required entries before sourcing this file. The file is
- * unrestricted GRUB script and can change the variables used to select the
- * default or boot a kernel directly.
+ * The sectors after the first that changes are filled with '#' from the last
+ * back, and the new text is then written in order, so a write that is cut off
+ * leaves the old menu or the new one, whole or cut short, and never the end of
+ * one block behind the start of another. The stub defines the required entries
+ * before sourcing this file. The file is unrestricted GRUB script and can
+ * change the variables used to select the default or boot a kernel directly.
  *
  * Fails with nothing written for text larger than the slot and for a volume
  * that has no slot at all.

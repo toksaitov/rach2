@@ -1015,14 +1015,59 @@ static int env_edit(struct bootslot *bs, const char *set_key, const char *set_va
     return bootslot_env_edit(bs, changes, n, err, errlen);
 }
 
+/** Fill `out` with sector `n` of a menu slot that holds the `size` bytes at
+ *  `text`: the text's bytes there, and `#` past its end. */
+static void menu_sector(const uint8_t *text, uint32_t size, uint32_t n, uint8_t *out)
+{
+    uint32_t from = n * BOOTSLOT_SECTOR, have;
+
+    have = from >= size ? 0 : size - from < BOOTSLOT_SECTOR ? size - from : BOOTSLOT_SECTOR;
+    if (have > 0) {
+        memcpy(out, text + from, have);
+    }
+    memset(out + have, '#', BOOTSLOT_SECTOR - have);
+}
+
+/** Make sector `n` of the menu slot the bytes at `want`, and read it back;
+ *  one that has them already is not written. Returns 0, or -1 with `err`
+ *  set. */
+static int menu_put(struct bootslot *bs, uint32_t n, const uint8_t *want, char *err, size_t errlen)
+{
+    static uint8_t back[BOOTSLOT_SECTOR];
+
+    if (file_read_sector(bs, &bs->menu, n, back) != 0) {
+        return fail(err, errlen, "the menu slot does not read");
+    }
+    if (memcmp(back, want, BOOTSLOT_SECTOR) == 0) {
+        return 0;
+    }
+    if (file_write_sector(bs, &bs->menu, n, want) != 0) {
+        return fail(err, errlen, "the menu slot did not write");
+    }
+    if (file_read_sector(bs, &bs->menu, n, back) != 0) {
+        return fail(err, errlen, "the menu slot did not read back");
+    }
+    if (memcmp(back, want, BOOTSLOT_SECTOR) != 0) {
+        return fail(err, errlen, "the menu slot did not read back what was written");
+    }
+    return 0;
+}
+
+/**
+ * GRUB runs each command of the slot as it reads it, and an `if` once it has
+ * read its `fi`. So the end of a block without its `if` is run at every start,
+ * its `boot` too, while a menu cut short anywhere runs nothing of the block it
+ * is cut in. The old menu is therefore cut short first, from its end back to
+ * the first sector that changes, and the new one then written from there on.
+ */
 int bootslot_write_menu(struct bootslot *bs, const uint8_t *text, uint32_t size, char *err,
                         size_t errlen)
 {
     static uint8_t sector[BOOTSLOT_SECTOR];
-    static uint8_t back[BOOTSLOT_SECTOR];
+    static uint8_t now[BOOTSLOT_SECTOR];
     uint32_t slot = bs->menu.size;
     uint32_t sectors = slot / BOOTSLOT_SECTOR;
-    uint32_t n, i;
+    uint32_t first, n;
 
     if (!bs->have_menu) {
         return fail(err, errlen, "this disk has no menu slot");
@@ -1031,22 +1076,25 @@ int bootslot_write_menu(struct bootslot *bs, const uint8_t *text, uint32_t size,
         return fail(err, errlen, "the menu does not fit the slot");
     }
 
-    for (n = 0; n < sectors; n++) {
-        for (i = 0; i < BOOTSLOT_SECTOR; i++) {
-            uint32_t at = n * BOOTSLOT_SECTOR + i;
-
-            sector[i] = (at < size) ? text[at] : (uint8_t)'#';
+    for (first = 0; first < sectors; first++) {
+        if (file_read_sector(bs, &bs->menu, first, now) != 0) {
+            return fail(err, errlen, "the menu slot does not read");
         }
-        if (file_write_sector(bs, &bs->menu, n, sector) != 0) {
-            return fail(err, errlen, "the menu slot did not write");
+        menu_sector(text, size, first, sector);
+        if (memcmp(now, sector, BOOTSLOT_SECTOR) != 0) {
+            break;
         }
-        if (file_read_sector(bs, &bs->menu, n, back) != 0) {
-            return fail(err, errlen, "the menu slot did not read back");
+    }
+    memset(sector, '#', sizeof(sector));
+    for (n = sectors; n > first + 1; n--) {
+        if (menu_put(bs, n - 1, sector, err, errlen) != 0) {
+            return -1;
         }
-        for (i = 0; i < BOOTSLOT_SECTOR; i++) {
-            if (back[i] != sector[i]) {
-                return fail(err, errlen, "the menu slot did not read back what was written");
-            }
+    }
+    for (n = first; n < sectors; n++) {
+        menu_sector(text, size, n, sector);
+        if (menu_put(bs, n, sector, err, errlen) != 0) {
+            return -1;
         }
     }
     return 0;
