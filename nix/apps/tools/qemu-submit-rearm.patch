@@ -1,0 +1,41 @@
+Submit the sqes that aio_poll() leaves behind while the main loop sleeps
+
+A vCPU thread that holds the BQL may run aio_poll() on the main AioContext, as
+virtio_blk_stop_ioeventfd() does. process_cqe_aio_handler() then takes the cqe
+of ctx->notifier and queues a new IORING_OP_POLL_ADD, which nobody submits: the
+main loop thread is asleep in ppoll() on the ring, and looks at an empty cq ring
+when the cqe wakes it. From then on aio_notify() writes to an eventfd that no
+request polls, and the main loop sleeps until something else wakes it.
+
+--- a/util/fdmon-io_uring.c
++++ b/util/fdmon-io_uring.c
+@@ -398,6 +398,7 @@
+     struct __kernel_timespec ts;
+     unsigned wait_nr = 1; /* block until at least one cqe is ready */
+     int ret;
++    int num_ready;
+ 
+     if (timeout == 0) {
+         wait_nr = 0; /* non-blocking */
+@@ -430,7 +431,20 @@
+ 
+     assert(ret >= 0);
+ 
+-    return process_cq_ring(ctx, ready_list);
++    num_ready = process_cq_ring(ctx, ready_list);
++
++    /*
++     * The GSource is between prepare and check: the main loop thread sleeps in
++     * ppoll() while this vCPU thread polls its AioContext. It submits nothing
++     * until it wakes, and it wakes only for requests that are submitted.
++     */
++    if ((qatomic_read(&ctx->notify_me) & 1) &&
++        io_uring_sq_ready(&ctx->fdmon_io_uring)) {
++        while (io_uring_submit(&ctx->fdmon_io_uring) == -EINTR) {
++            /* Keep trying if syscall was interrupted */
++        }
++    }
++    return num_ready;
+ }
+ 
+ static bool fdmon_io_uring_need_wait(AioContext *ctx)

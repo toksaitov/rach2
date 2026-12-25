@@ -8,7 +8,7 @@ let
   # a host that is not NixOS.
   qemu = pkgs.symlinkJoin {
     name = "qemu-egl";
-    paths = [ pkgs.qemu_kvm ];
+    paths = [ (import ../tools/qemu.nix { inherit pkgs; }) ];
     nativeBuildInputs = [ pkgs.makeWrapper ];
     postBuild = ''
       wrapProgram $out/bin/qemu-system-x86_64 \

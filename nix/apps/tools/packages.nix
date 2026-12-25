@@ -49,7 +49,7 @@ with pkgs;
   ])
   (only "ccmake" cmakeCurses [ "ccmake" ])
   nodejs_26
-  qemu_kvm
+  (import ./qemu.nix { inherit pkgs; })
 
   # Files and text: ripgrep, fd and ShellCheck are the agents layer's tools.
   vim
