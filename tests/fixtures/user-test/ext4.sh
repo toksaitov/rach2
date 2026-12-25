@@ -27,6 +27,8 @@
 # it in a second with what `make` left in DIR, another account's perhaps, on
 # which no machine may have been started: the USB disks are copied, and the
 # machine's disk and the stick, which are only read, are links to those in DIR.
+# It refuses a machine whose root does not take this clone's SSH key, since
+# each clone makes its own.
 # `start` starts the machine through ../../system/installed-desktop/run.sh and
 # returns at its login window; `prepare` then gives `desktop` a password, kept
 # in build/flow/user-test/passwords or the file that RACH2_PASSWORDS names,
@@ -251,6 +253,9 @@ do_take()
     from=$(cd "$1" && pwd) || fail "$1: not there"
     [ "$from" != "$dir" ] || fail "$dir is where the machine goes; name another in RACH2_USER_TEST_EXT4"
     [ ! -e "$from/machine/disk.qcow2" ] || fail "$from: its machine has been started; make another"
+    key=$(cut -d ' ' -f 2 "$top/krffs/rach2_demo_ed25519.pub") || fail "this clone has no SSH key yet; use make"
+    grep -qF "$key" "$from/system/etc/ssh/authorized_keys.d/root" ||
+        fail "$from: made with another clone's SSH key, so its root would refuse this one's; use make"
     mkdir -p "$RACH2_DESKTOP"
     for name in $disks; do
         cp --sparse=always "$from/$name.disk" "$dir/$name.disk"

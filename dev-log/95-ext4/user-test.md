@@ -25,7 +25,7 @@ sh $e start
 sh $e prepare
 ```
 
-`take` uses the machine that #7016 left ready, whose commit its last comment names. When the branch's head has changed the kernel, the system or the installer since, `sh $e make` in place of `take` makes the machine at the head, in one to five minutes. `start` returns at the login window, and `prepare` gives `desktop` a password, on the line `desktop` of `build/flow/user-test/passwords`, and puts `~/user-test` into its home. All of it is in memory, 8 GiB for the machine and some 5 more for what the hour writes, so look at `free -g` first. A round begins with the commit and with what `prepare` prints.
+`take` uses the machine that #7016 left ready, whose commit its last comment names, and only in the clone that made it, since root there takes that clone's SSH key alone. In another clone, or when the branch's head has changed the kernel, the system or the installer since, `sh $e make` in place of `take` makes the machine at the head, in one to five minutes. `start` returns at the login window, and `prepare` gives `desktop` a password, on the line `desktop` of `build/flow/user-test/passwords`, and puts `~/user-test` into its home. All of it is in memory, 8 GiB for the machine and some 5 more for what the hour writes, so look at `free -g` first. A round begins with the commit and with what `prepare` prints.
 
 There are two machines. The first is the installed system with the desktop: 4 processors, 8 GiB of memory, `/` and `/data` on ext4, a data partition of 16 GiB with 3.8 GiB free, and a USB port. The second is an empty disk of 8 GiB and the install stick.
 
