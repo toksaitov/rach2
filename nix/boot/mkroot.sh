@@ -8,9 +8,9 @@
 # file NIX-INIT, as /sbin/init; the record /etc/rach2/generation, which names
 # GENERATION, the store path of a generation's top level; and the directories
 # the kernel and nix-init mount on. NixOS's activation writes the rest at the
-# first boot. SIZE is mke2fs's, 4G by default, and the file is sparse, so it
-# takes of the data partition only what the system writes into it: /etc, /var
-# and /root, since the store and the homes are not in it.
+# first boot, in /etc, /var and /root, since the store and the homes are not in
+# the image. SIZE is mke2fs's, 4G by default. The file is sparse; what puts it
+# on a machine writes it in full (stage.sh, ../../tools/flow/nixstage.sh).
 #
 # NIX_ROOT_ZONE is the time zone whose time the system shows, a name of the
 # zone database such as Asia/Almaty, or empty for UTC. Unset, it is this

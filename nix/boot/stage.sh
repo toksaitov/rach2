@@ -17,6 +17,10 @@
 # root on an installed machine, unless NIX_ROOT_ZONE names another. What is
 # left is bootctl's part, which nix/Readme.md gives.
 #
+# mkroot.sh leaves holes in the image, and they are filled with zeros here: a
+# write into a hole needs a block of the data partition, and on a full one it
+# fails, which makes the running system's root read-only.
+#
 # The image is the installed system's state once it has booted, so a DATA that
 # has one already is refused. NIX_ROOT_SIZE is the image's size, 4G unless it
 # says otherwise. Needs Nix, and what mkroot.sh needs.
@@ -53,4 +57,9 @@ pins=$data/nix/var/nix/gcroots/rach2
 mkdir -p "$pins"
 ln -sfn "$generation" "$pins/running"
 sh "$here/mkroot.sh" "$init" "$generation" "$image" "${NIX_ROOT_SIZE:-4G}"
+said=$(dd if="$image" of="$image" bs=1M conv=notrunc,fsync 2>&1) || {
+    rm -f "$image"
+    echo "stage: $image: not written in full: $said" >&2
+    exit 1
+}
 echo "stage: $data: starts $generation"
