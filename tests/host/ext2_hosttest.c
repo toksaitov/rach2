@@ -11242,7 +11242,7 @@ static void stop_settle_row(void)
 
 /**
  * A bitmap check that stops the mount takes no block after it
- * (`group_take_block`). Under `errors=remount-ro`, /many/file0.txt and
+ * (`group_take_run`). Under `errors=remount-ro`, /many/file0.txt and
  * file1.txt share an attribute block, and the bit of the group's inode
  * table, below that block, is clear on a volume marked clean, so that no
  * check at the mount finds the bit first; a change of file0's attribute,
