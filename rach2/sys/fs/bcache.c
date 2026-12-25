@@ -176,7 +176,7 @@ int dirty_background_ratio = 10;
 unsigned long dirty_background_bytes;
 int vm_dirty_ratio = 20;
 unsigned long vm_dirty_bytes;
-static uint32_t clock_stamp;
+static uint32_t clock_stamp; /* counts the moves to the tail of the release order */
 static uint64_t stat_hits, stat_fills, stat_waits;
 /* Every buffer a walk of the cache's lists reads: the whole list, the release
  * order, the empties, a bucket of the index and a process's holds; and each
@@ -475,11 +475,14 @@ static struct bbuf *index_find(const block_device_t *dev, uint64_t blk)
  * The release order and the empties.
  *
  * A keyed buffer is on the release-order list from its keying until it is
- * emptied, moved to the tail at each release, so the least recently
- * released buffer is at the head and a victim search reads from there
- * instead of comparing every buffer's stamp. A buffer keyed to nothing is
- * on the empties list and is the first choice for a fill.
+ * emptied and goes to the tail when it is released (`lru_touch`), so the
+ * buffers released longest ago are at the head and a victim search reads from
+ * there instead of comparing every buffer's stamp. A buffer keyed to nothing
+ * is on the empties list and is the first choice for a fill.
  */
+
+/* A release leaves a buffer where it is among the last 1/LRU_NEAR of all. */
+#define LRU_NEAR 8u
 
 /** Take `b` off the release order; a buffer not on it is left alone. */
 static void lru_del(struct bbuf *b)
@@ -500,9 +503,12 @@ static void lru_del(struct bbuf *b)
     b->lru_next = 0;
 }
 
-/** Put `b` at the tail of the release order, the most recently released. */
+/** Put `b` at the tail of the release order, the most recently released. Its
+ * stamp counts such moves, so that at most `clock_stamp - b->stamp` buffers are
+ * behind it from then on. */
 static void lru_add_tail(struct bbuf *b)
 {
+    b->stamp = ++clock_stamp;
     b->lru_prev = lru_tail;
     b->lru_next = 0;
     if (lru_tail) {
@@ -511,6 +517,20 @@ static void lru_add_tail(struct bbuf *b)
         lru_head = b;
     }
     lru_tail = b;
+}
+
+/** Put `b`, which its holder or a reader has used, at the tail of the release
+ * order, unless it is near it already: the blocks that every call uses stay
+ * where they are, and no processor waits, with `cache_spin` held, for the lines
+ * of their neighbours, which another has just changed. Linux marks a page as
+ * used in the same way and moves it later (mm/swap.c, folio_mark_accessed). */
+static void lru_touch(struct bbuf *b)
+{
+    if ((b->lru_prev || lru_head == b) && clock_stamp - b->stamp <= nbufs / LRU_NEAR) {
+        return;
+    }
+    lru_del(b);
+    lru_add_tail(b);
 }
 
 /*
@@ -4470,12 +4490,11 @@ static int fill_run_checked(block_device_t *dev, uint64_t blk)
     return fill_run(dev, blk);
 }
 
-/* The stamp orders the buffers for the shrink; the release order is the
- * list. A discarded buffer is emptied, which drops a dirty one's mark and
- * so takes `wb_lock` first; while the caller holds the buffer only its own
- * mark makes it dirty, so a look under `cache_spin` that finds it clean
- * holds. One that a journal has a record in waits for the release after the
- * record's end. */
+/* A discarded buffer is emptied, which drops a dirty one's mark and so
+ * takes `wb_lock` first; while the caller holds the buffer only its own mark
+ * makes it dirty, so a look under `cache_spin` that finds it clean holds. One
+ * that a journal has a record in waits for the release after the record's
+ * end. */
 void bcache_release(struct bbuf *b)
 {
     uint64_t cpus = 0;
@@ -4495,12 +4514,10 @@ again:
         goto again;
     }
     unhold_wake(b, &cpus);
-    b->stamp = ++clock_stamp;
     if (b->discard && !pinned(b)) {
         make_empty(b);
     } else if (b->dev) {
-        lru_del(b);
-        lru_add_tail(b);
+        lru_touch(b);
     }
     cache_unlock(flags);
     if (wb) {
@@ -4528,9 +4545,7 @@ struct bbuf *bcache_share(block_device_t *dev, uint64_t blk)
         seen = b->readers;
     } while (arch_atomic_cmpxchg(&b->readers, seen, seen + 1) != seen);
     stat_hits++;
-    b->stamp = ++clock_stamp;
-    lru_del(b);
-    lru_add_tail(b);
+    lru_touch(b);
     cache_unlock(flags);
     return b;
 }
