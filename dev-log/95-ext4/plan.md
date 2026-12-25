@@ -25,7 +25,7 @@ Before it: "It is probably better to add ext3 and ext4 support, to be more robus
 * A volume of `mke2fs -t ext4` with its default features is written by Rach2 and by Linux in turn, five times each, and is clean after each turn.
 * Nine starts pass after a pulled plug: the system, the fallback, and recovery with its check, each with volumes of ext2, ext3 and ext4.
 * A mount after a cut takes under a second on a volume with 200,000 files in the guest. With today's check it took 559 ms, and Linux took 94 ms with 9 MiB of journal.
-* No start of the six programs is slower than on 7c843e1bb7, and `names-scale.c` shows `rename`, `unlink` and `rmdir` within twice Linux's ext4.
+* No start of the six programs is slower than on 06f1eddb77, and `names-scale.c` shows `rename`, `unlink` and `rmdir` within twice Linux's ext4.
 
 ## What is there
 
@@ -137,7 +137,7 @@ Stream C owns both forms and their calls, `ext2_orphan_add` and `_del`; the othe
 `data=ordered`, Linux's default, is the one mode: a file's new data is on the disk before the commit that names its blocks, so nobody sees another file's old bytes.
 
 * **`data=writeback`** may show one account's deleted bytes in another's file, and **`data=journal`** needs revokes for data. Both are refused by name as mount options. A volume whose superblock asks for one is mounted `ordered`, with a line in the log. What either left in a journal is replayed.
-* **Its price** is that one program's `fsync` waits for the new data of others in the transaction. Linux's ext4 softens it by choosing a file's blocks only when the data goes out. An `fsync` beside a copy of 4 GiB is measured as soon as the journal runs. If it waits longer than on 7c843e1bb7, the late choice of blocks is built before the release, by the stream of the files.
+* **Its price** is that one program's `fsync` waits for the new data of others in the transaction. Linux's ext4 softens it by choosing a file's blocks only when the data goes out. An `fsync` beside a copy of 4 GiB is measured as soon as the journal runs. If it waits longer than on 06f1eddb77, the late choice of blocks is built before the release, by the stream of the files.
 * A rename over a file writes the new file's data first, as `ext4_alloc_da_blocks` does (`namei.c:3878`).
 
 ### ext4's format
@@ -480,7 +480,7 @@ They run side by side, in memory, on volumes of 64 to 512 MiB, and each fault is
 
 ## The reviews
 
-Two reviews of 81c8181117 on 25 December gave 45 findings, put together as 34 points. Each was checked against the code. All are taken but for one claim in point 25.
+Two reviews of 81c8181117, on the branch `later/ext4-plan`, on 25 December gave 45 findings, put together as 34 points. Each was checked against the code. All are taken but for one claim in point 25.
 
 | Point | | Where |
 |---|---|---|
@@ -545,9 +545,9 @@ The review of 25 December 2026 read the branch from `c3f9fc4215` on, in 17 parts
 | Read ahead of parts 16 and 17 by the loops | 2 | 5 | 3 | 0 |
 | All | 44 | 31 | 32 | 2 |
 
-That is 109 found, 107 repaired and 2 refuted. Five of the repairs, in parts 2, 5, 6 and 15 and in what was read ahead, were not whole at first and were repaired again. The commits are on the two cards, and those of faults that the installed system has are in the tables of [the next section](#faults-of-the-installed-system).
+That is 109 found, 107 repaired and 2 refuted, and two of the 107 are refuted in part. Five of the repairs, in parts 2, 5, 6 and 15 and in what was read ahead, were not whole at first and were repaired again. Point 4 of part 16 and points 2 and 3 of part 17 took more than one commit too. The commits are on the two cards, and those of faults that the installed system has are in the tables of [the next section](#faults-of-the-installed-system).
 
-Loops that had not written the repairs read them again, on cards of their own. The faults those readings found are not in the counts. Their repairs are in the tables of the next section too, where the installed system has the fault.
+Loops that had not written the repairs read them again, on cards of their own. The faults those readings found, and those repaired off the list below, are not in the counts. On 25 December from 18:00 to 22:04 (UTC+6) they took 86 commits, beside 20 for the findings of parts 16 and 17 and 14 that change only tests, texts or what the check of a push asks for. Some of the 86 mend what an earlier repair of that day had left or brought. Their repairs are in the tables of the next section too, where the installed system has the fault.
 
 Refuted:
 
@@ -562,7 +562,7 @@ The end owed the fix-up of 23 and 24 December a review, and this was it. Its eig
 
 ### What stays
 
-No finding stays open. What was known before the review is in [its brief](review-brief.md#what-is-known-and-stays). These came up beside the findings. What of them is a fault of a file system or touches the safety of data is repaired before the release, by #7104, #7109 and #7110, and its line leaves the list with its repair. By reading, none of the others loses data without an error, stops the system or opens a hole. Most are a difference from Linux. A line says whether the installed system, `c6294dd20f`, has it.
+No finding stays open. What was known before the review is in [its brief](review-brief.md#what-is-known-and-stays). These came up beside the findings. What of them is a fault of a file system or touches the safety of data is repaired before the release, from #7104 on, and its line leaves the list with its repair. By reading, two of the others go further than an error or a wait: a SATA port whose command engine does not stop can stop the system, and the flush of a disk that started again by itself is answered as done, as on Linux. None of the rest loses data without an error, stops the system or opens a hole. Most are a difference from Linux. A line says whether the installed system, `c6294dd20f`, has it.
 
 Files and volumes:
 
@@ -614,7 +614,7 @@ Files and disks:
 | The first `fsync` on a USB stick that refuses to tell whether it is write-protected could be answered as done though the stick had not carried it out | The stick is asked why it refused before it is used, and a flush counts as done only by an answer of its own | `2e0c459fcb` |
 | A USB hard disk that had stopped its motor could fail each request until it ran again, and its volume became read-only with what was not yet written lost | A request waits 30 seconds for the disk to become ready, and a disk that waits to be started is started | `2e0c459fcb` |
 | `rach2-install --data`, given again, could make the data partition anew, and all of `/data` was gone | The volume there is checked and mended, and one that cannot be read or mended, that lost its superblock and has a backup of it, or that is too small to have one, ends the run with nothing written over it | `de1cd3b45f`, `7f4b7e6579`, `f8c447f4aa`, `7213b90229` |
-| The disk could be lost until the next start after one error of its link, also a sound one that needed more than five seconds to come back from the reset, and an `fsync` could then be answered with nothing flushed | The port comes back from its reset. A disk that needs longer is looked for each second and its link reset again, for a minute and a half, and what waits for it runs once it is back. One that stays away is switched off, and every request for it fails | `358e4b1ca8`, `52e80bd274`, `952b77eb56` |
+| The disk could be lost until the next start after one error of its link, also a sound one that needed more than five seconds to come back from the reset, and an `fsync` could then be answered with nothing flushed | The port comes back from its reset. A disk that needs longer is looked for each second and its link reset again, for a minute and a half, and what waits for it runs once it is back. One that stays away is switched off, and every request for it fails | `358e4b1ca8`, `52e80bd274`, `28707b0628`, `952b77eb56`, `f69ded4544`, `e6e78e4145`, `052e5f6e1e` |
 | After a loss of power a file that grew later could show old bytes of its own where zeros belong | The end of the last block is made zeros before the file grows, and in a page read ahead | `ce19317778`, `8dbf2c3bad` |
 | A file closed for the last time while its volume was shut down or remounted read-only could miss its last times, size or blocks | The last closes wait until the volume's writes have ended, or are stored with them | `79a745261d`, `6918da8d5d` |
 | A file on a damaged disk from elsewhere could lose blocks that it was to keep | A cut counts the blocks it keeps right for every size | `06eb762e17`, `66632a39a1` |
@@ -637,7 +637,7 @@ Files and disks:
 | A disk on the old ATA driver that had not answered a write for half a minute, and then went on, could take the next write at the first one's place, and that write was answered as good | A command that is given up is ended in the drive too, before the next one is sent | `874ea43dc4` |
 | A `sync` could be answered as good though a disk on the old ATA driver had failed to write out its cache | The failure reaches the `sync` | `02df59ba1a` |
 | A write to a disk on the old ATA driver that was gone, or a read of its last sector, could be answered as done | Only a disk that says it is ready has ended a command well | `c115f0536a`, `33f3d0dd60`, `ee51813f56` |
-| A write to a disk on the old ATA driver that started again by itself in the middle of it, as after a dip of its power, could be answered as done | The controller must say too that the disk has ended the transfer, or the write fails | `baa0117b8c`, `fe4f825bc3` |
+| A write to a disk on the old ATA driver that started again by itself in the middle of it, as after a dip of its power, could be answered as done | The controller must say too that the disk has ended the transfer, or the write fails | `baa0117b8c`, `fe4f825bc3`, `c6d4c4b126` |
 | On an old computer whose disk moves its data through the processor, a sector could be moved before the disk was ready for it | The disk has its time after each sector | `baa0117b8c` |
 | A write that a disk on the old ATA driver had done could be answered as failed, when a program's read of a bad place on the same disk failed in the same moment, and the volume became read-only | Each command is judged by its own end | `4310837a7d` |
 | The first `fsync` on a USB stick that has no cache, and counts the bytes of short answers wrongly, failed, and its volume became read-only | The stick's reason counts by the length it gives itself, as on Linux | `8b0e609ac1` |
