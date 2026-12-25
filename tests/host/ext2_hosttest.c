@@ -62,6 +62,7 @@
  */
 #include "../../rach2/sys/block/disk.h"
 #include "../../rach2/sys/fs/ext2.h"
+#include "../../rach2/sys/fs/ext2_internal.h"
 #include "../../rach2/sys/fs/ext2xattr.h"
 #include "../../rach2/sys/fs/bcache.h"
 #include "../../rach2/sys/fs/dcache.h"
@@ -1613,8 +1614,8 @@ static void read_rows(const char *img, uint64_t bytes, const char *what, int on_
 
 /**
  * Read the 1 KiB volume: a byte through each pointer level and a hole. The
- * volume mounts read-only, by name, since the driver writes in order only
- * with blocks of 4096 bytes.
+ * volume is written as a mount with `sync` is, since a buffer has several of
+ * its blocks and the cache could keep no order between them.
  */
 static void levels_rows(const char *img, uint64_t bytes)
 {
@@ -1623,9 +1624,8 @@ static void levels_rows(const char *img, uint64_t bytes)
 
     use_image(img, bytes);
     check(mount_image() == 0, "the 1 KiB volume mounts");
-    check((mnt.flags & VFS_MS_RDONLY) != 0 &&
-              memcmp(last_warn, "mounted read-only: a block size below 4096", 42) == 0,
-          "and read-only, since a block below 4096 cannot be written in order");
+    check((mnt.flags & VFS_MS_RDONLY) == 0 && ext2_em_strict(mnt.priv),
+          "and is written in the strict way");
     if (!mnt.root) {
         return;
     }
