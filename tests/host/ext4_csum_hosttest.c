@@ -827,6 +827,11 @@ static uint32_t file_ino(void)
     return ino;
 }
 
+/* The one reason for which a sound volume is only read here, since no journal
+ * is linked and the cache has no room for one: a volume has a reason of its own
+ * when the driver gives another. */
+#define NO_ROOM "mounted read-only: the cache has no room for its journal"
+
 /** One row of `breaks` on the disk, which has the volume whole; `ino` is the
  * inode of file 4. */
 static void broken_row(const struct broken *b, uint32_t ino)
@@ -853,7 +858,8 @@ static void broken_row(const struct broken *b, uint32_t ino)
     check(strstr(records, b->words) != 0, "%s: %s", b->name, records);
     check(b->comes == REFUSED || (other == 0 && file == (b->comes == FILE_BAD ? -EIO : 0)),
           "%s: files: %d and %d: %s", b->name, other, file, records);
-    check(b->comes != READ_ONLY || !em || em->mode == EXT2_MODE_RO, "%s: only read", b->name);
+    check(!em || (strstr(records, NO_ROOM) == 0) == (b->comes == READ_ONLY), "%s: only read: %s",
+          b->name, records);
     check(!em || em->r_blocks <= em->blocks, "%s: %lu blocks reserved", b->name,
           em ? (unsigned long)em->r_blocks : 0);
     disk_unmount();
