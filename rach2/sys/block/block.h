@@ -464,10 +464,11 @@ void block_partition_init(block_partition_t *partition, block_device_t *backing,
  * lands in the request's buffer and not in memory the caller reused. The
  * request is held by its caller and by its device and freed when both have
  * let go; one given up on is quarantined until the late completion, which
- * lets go for the device. Each request takes the next value of a counter as
- * its generation, so no two live requests share one, and a completion naming
- * a request that is no longer live, or a generation that is not its, is
- * dropped and logged.
+ * lets go for the device, and one that a device cannot be made to let go of
+ * leaves the pool with its buffer (`block_request_lost`). Each request takes
+ * the next value of a counter as its generation, so no two live requests share
+ * one, and a completion naming a request that is no longer live, or a
+ * generation that is not its, is dropped and logged.
  */
 struct wait_queue;
 
@@ -742,6 +743,19 @@ int block_request_ended(struct block_request *r, uint32_t generation, void *buff
  * device.
  */
 void block_request_complete(struct block_request *request, uint32_t generation, int status);
+
+/**
+ * End a request, named as in `block_request_complete`, with `-EIO` for its
+ * caller while the device may use its buffer for as long as the machine is up:
+ * a controller that its driver has given up and cannot stop.
+ *
+ * The caller wakes now. The request leaves the pool, so that the devices that
+ * answer have the whole of it, and its record, its buffer and its references on
+ * its frames are never given back: at most the device's share of the pool at
+ * once, 8 MiB. The driver completes the request no more and fails every later
+ * one itself.
+ */
+void block_request_lost(struct block_request *request, uint32_t generation);
 
 /**
  * How many requests are still the device's: in flight, or quarantined with

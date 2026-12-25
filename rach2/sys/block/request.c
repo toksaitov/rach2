@@ -13,7 +13,9 @@
  * on is quarantined with its buffer until the device answers late. The device
  * may still carry out a write it holds so, in any order with a newer one, and
  * no command takes it back: until the answer, `write_held` refuses the writes
- * that share a sector with it.
+ * that share a sector with it. A request whose driver has given its device up
+ * and cannot stop it ends for its caller and is the device's for good
+ * (`block_request_lost`).
  *
  * At most `rach2.blockpool=N` requests, sixteen unless set, are live at once,
  * and a caller that finds the limit reached waits; running out is not an
@@ -409,6 +411,28 @@ static void req_let_go(struct block_request *r, int caller)
     }
     if (!r->held_by_caller && !r->held_by_device) {
         req_drop(r);
+    }
+}
+
+/**
+ * `req_lock` held. Take `r`, which its device has for good, off the list, so
+ * that it counts against no limit; its record and its buffer, or its references
+ * on its frames, are never given back, since the device stays their holder. The
+ * reserved request goes the same way, and the next caller makes another
+ * (`reserve_make`).
+ */
+static void req_lose(struct block_request *r)
+{
+    struct block_request **link;
+
+    for (link = &reqs; *link != r; link = &(*link)->next) {
+    }
+    *link = r->next;
+    live--;
+    if (r == reserve_rec) {
+        reserve_rec = NULL;
+        reserve_page = NULL;
+        reserve_busy = 0;
     }
 }
 
@@ -2072,6 +2096,9 @@ int block_request_ended(struct block_request *r, uint32_t generation, void *buff
 }
 
 /**
+ * End `request`, of generation `generation`, with `status` for its caller. The
+ * device lets go of it, or with `lost` keeps it for good (`req_lose`).
+ *
  * A request freed since the device captured its address is not on the list,
  * and one made since at the same address has a generation of its own: the
  * completion is stale either way. A late answer to a quarantined request
@@ -2081,9 +2108,11 @@ int block_request_ended(struct block_request *r, uint32_t generation, void *buff
  * alone (`req_wake_caller`), and the waiters for room in the pool. The late
  * answer to a read started without a waiter calls no completion: the tick
  * claimed that call when it quarantined the read, and the caller's hold,
- * which the call lets go, keeps the request until then.
+ * which the call lets go, keeps the request until then. A lost request that was
+ * quarantined clears the stall too, since its driver answers for the device at
+ * once from then on.
  */
-void block_request_complete(struct block_request *request, uint32_t generation, int status)
+static void request_end(struct block_request *request, uint32_t generation, int status, int lost)
 {
     uint32_t flags = pool_lock();
     int answered = 0, async;
@@ -2104,10 +2133,16 @@ void block_request_complete(struct block_request *request, uint32_t generation, 
             answered = 1;
         }
         request->state = BLOCK_REQ_DONE;
-        req_let_go(request, 0);
+        if (lost) {
+            req_lose(request);
+        } else {
+            req_let_go(request, 0);
+        }
         pool_unlock(flags);
-        klog(KLOG_INFO, "block", "late completion: quarantined slot freed");
-        if (answered) {
+        if (!lost) {
+            klog(KLOG_INFO, "block", "late completion: quarantined slot freed");
+        }
+        if (answered && !lost) {
             klog(KLOG_INFO, "block", "device answered: stall cleared");
         }
         pool_wake();
@@ -2134,16 +2169,30 @@ void block_request_complete(struct block_request *request, uint32_t generation, 
     }
     overdue = request->overdue;
     async = request->done_fn != NULL;
-    req_let_go(request, 0);
+    if (lost) {
+        req_lose(request);
+    } else {
+        req_let_go(request, 0);
+    }
     pool_unlock(flags);
     sched_kick_cpus(cpus);
     if (async) {
         req_end_async(request, 0); /* the caller's hold keeps it */
     }
-    if (overdue) {
+    if (overdue && !lost) {
         klog(KLOG_INFO, "block", "late answer: taken after %d deadlines", (int)overdue);
     }
     pool_wake();
+}
+
+void block_request_complete(struct block_request *request, uint32_t generation, int status)
+{
+    request_end(request, generation, status, 0);
+}
+
+void block_request_lost(struct block_request *request, uint32_t generation)
+{
+    request_end(request, generation, -EIO, 1);
 }
 
 int block_device_holds(block_device_t *device)

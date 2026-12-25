@@ -1851,6 +1851,163 @@ static void late_tells(void)
           "the told device's rows leave no request behind");
 }
 
+/** The caller of a read into frames waits, and the driver tells the pool that
+ *  the controller keeps the request for good (`block_request_lost`). */
+static void lost_wait(wait_queue_t *wq, wq_cond_fn cond, void *arg)
+{
+    struct block_request *r = arg;
+    uint32_t flags = kirq_save();
+
+    last_woken = 0;
+    block_request_lost(r, r->generation);
+    kirq_restore(flags);
+    check(cond(arg) && last_woken == wq, "a lost request wakes its caller at once");
+}
+
+/** Whether the pool holds nothing of the lost request `r`, which its device
+ *  holds alone, and answers for it change nothing. */
+static int lost_for_good(struct block_request *r, uint32_t gen)
+{
+    int recs = record_count, pages = frame_count, held = list_count;
+
+    block_request_complete(r, gen, 0);
+    block_request_lost(r, gen);
+    return r->held_by_device && !r->held_by_caller && r->status == -EIO && live == 0 &&
+           quarantined_count == 0 && record_count == recs && frame_count == pages &&
+           list_count == held;
+}
+
+/** A read with a buffer, and one that was given up on before. Each ends for its
+ *  caller with -EIO, its record and its page are not given back or out again,
+ *  and the device's stall ends. */
+static void lost_buffers(void)
+{
+    struct block_request *r, *next;
+    uint32_t gen, gn;
+    int status;
+
+    other.deadline_ticks = 3;
+    other.deadline_limit = 2;
+    r = begin(&other, &gen);
+    block_request_lost(r, gen + 100);
+    check(r->state == BLOCK_REQ_IN_FLIGHT && live == 1, "a wrong generation loses no request");
+    block_request_lost(r, gen);
+    k_memset(output, 0x11, sizeof(output));
+    check(block_request_ended(r, gen, output, &status) && status == -EIO && output[0] == 0x11,
+          "a lost read ends with -EIO and copies no bytes");
+    check(lost_for_good(r, gen) && record_count == 1 && frame_count == 1,
+          "its record and its page stay the device's, whatever comes for it later");
+    next = begin(&other, &gn);
+    check(next != r && next->page != r->page, "the next read is given neither of them");
+    advance(6);
+    check(next->state == BLOCK_REQ_QUARANTINED && other.stalled, "a read is given up on");
+    check(block_request_ended(next, gn, output, &status) && status == -EIO,
+          "which its caller leaves");
+    block_request_lost(next, gn);
+    check(!other.stalled, "its loss ends the device's stall");
+    next->status = -EIO;
+    check(lost_for_good(next, gn) && record_count == 2 && frame_count == 2,
+          "and keeps its record and its page too");
+    kfree(r);
+    free_kernel_frame(r->page);
+    kfree(next);
+    free_kernel_frame(next->page);
+}
+
+/** Reads into frames, one with a waiter and one without: the caller is answered
+ *  once, and the request keeps its references, so that the frames are not free
+ *  once the caller has let go of them. */
+static void lost_frames(void)
+{
+    block_device_t dev;
+    uintptr_t want[2] = {PAGE_SIZE, 2 * PAGE_SIZE};
+    struct block_frames_done done;
+    process_t process;
+    int i;
+
+    async_device(&dev, 1000);
+    k_memset(&process, 0, sizeof(process));
+    process.in_syscall = 1;
+    cpu_table[0].current = &process;
+    frame_refs[0] = frame_refs[1] = 1;
+    dev.submit = frames_submit;
+    wait_step = lost_wait;
+    check(block_read_frames(&dev, 0, 16, want) == -EIO, "a lost read into frames fails");
+    wait_step = 0;
+    check(lost_for_good(frames_held, frames_generation) && frame_refs[0] == 2 &&
+              frame_refs[1] == 2 && list_count == 1 && record_count == 1,
+          "and keeps its references, its list and its record");
+
+    done.fn = async_done;
+    done.arg = &async_calls;
+    done.index = 5;
+    dev.submit = async_submit;
+    async_calls = 0;
+    check(block_read_frames_async(&dev, 0, 16, want, &done) == 16 && frame_refs[0] == 3,
+          "a read without a waiter is submitted holding its frames");
+    block_request_lost(async_held, async_generation);
+    check(async_calls == 1 && async_status == -EIO && async_pages == 2 && dev.stats.in_flight == 0,
+          "its loss calls its completion with -EIO, once");
+    check(lost_for_good(async_held, async_generation) && async_calls == 1 && frame_refs[0] == 3 &&
+              frame_refs[1] == 3,
+          "and it keeps its references too");
+    free_frame(want[0]);
+    free_frame(want[1]);
+    check(frame_refs[0] == 2 && frame_refs[1] == 2, "which hold the frames without the caller's");
+    for (i = 0; i < 2; i++) {
+        struct block_request *r = i ? async_held : frames_held;
+
+        frame_refs[0]--;
+        frame_refs[1]--;
+        kfree(r->frames);
+        kfree(r);
+    }
+    async_held = frames_held = 0;
+    cpu_table[0].current = 0;
+}
+
+/** The reserved request, lost: no caller waits for it to come back, and the
+ *  next request makes another. */
+static void lost_reserve(void)
+{
+    struct block_request *r, *was = reserve_rec;
+    uint8_t *page = reserve_page;
+    uint32_t gen;
+    int i, status, used[17];
+
+    for (i = 0; i < 17; i++) {
+        used[i] = frame_used[i];
+        frame_used[i] = 1;
+    }
+    r = block_request_begin(&other, 0, 8, &gen);
+    check(r && r == was && reserve_busy, "a page the DMA pool refuses takes the reserved request");
+    block_request_lost(r, gen);
+    check(block_request_ended(r, gen, big_output, &status) && status == -EIO &&
+              lost_for_good(r, gen),
+          "whose loss ends it like any other");
+    check(!reserve_rec && !reserve_page && reserve_ready(&other),
+          "the pool has no reserved request, and nobody waits for one");
+    for (i = 0; i < 17; i++) {
+        frame_used[i] = used[i];
+    }
+    r = begin(&other, &gen);
+    check(reserve_rec && reserve_rec != was && reserve_page != page && !reserve_busy && r != was,
+          "the next request makes another, of other memory");
+    block_request_complete(r, gen, 0);
+    check(block_request_ended(r, gen, output, &status) && status == 0, "and ends well");
+    record_count = frame_count = 0; /* the new reserve's stay taken, and the lost one's */
+}
+
+/** Check the requests that a driver has lost to a controller it cannot stop. */
+static void lost_requests(void)
+{
+    check(live == 0 && record_count == 0 && frame_count == 0, "the lost rows start with none");
+    other.stalled = 0;
+    lost_buffers();
+    lost_frames();
+    lost_reserve();
+}
+
 /** Install the fixture, run the lifecycle rows and check every release. */
 int main(void)
 {
@@ -1896,6 +2053,7 @@ int main(void)
     write_sets();
     late_writes();
     late_tells();
+    lost_requests();
     check(record_count == 0 && frame_count == 0 && heap_count == 0 && keep_count == 0 &&
               list_count == 0 && live == 0 && quarantined_count == 0,
           "every request, page and buffer is released at the end");
