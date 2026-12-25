@@ -1,11 +1,12 @@
 """The moves: a partition out to a file, a volume in a file back in, the
 second copy of its used blocks, and the boot block's state."""
 
+import contextlib
 import os
 import queue
 import threading
 
-from . import extfs
+from . import extfs, pack
 from .durable import (
     Record,
     Stopped,
@@ -14,6 +15,7 @@ from .durable import (
     forget,
     open_uncached,
     read_at,
+    replace,
     retire,
     write_at,
 )
@@ -36,6 +38,8 @@ from .image import (
 TOGETHER = 4  # pieces a file takes between two flushes
 ROUNDS = 3  # times a piece that reads back wrong is sent again
 SPARE = 1 << 30  # what a disk must keep free beside a copy
+# The installed system's bootctl is systemd's, and ours is rach2-bootctl there.
+BOOTCTL = "b=$(command -v rach2-bootctl || echo bootctl); $b "
 
 
 def head_of(target, direction, **more):
@@ -224,10 +228,15 @@ def differing(machine, record, size, progress, what, patch=None):
     return sorted(bad)
 
 
+def bootctl(machine, words):
+    """Run Rach2's bootctl there; its status and output."""
+    return machine.run(BOOTCTL + words)
+
+
 def boot_state(machine):
-    """What the boot block says: the saved default, and the entry armed for
-    one boot, None when there is none."""
-    status, out = machine.run("bootctl status")
+    """What the boot block says: the saved default, the entry armed for one
+    boot, None when there is none, and what the machine runs."""
+    status, out = bootctl(machine, "status")
     values = {}
     for line in out.splitlines():
         for name in ("saved_entry", "next_entry", "booted"):
@@ -236,18 +245,36 @@ def boot_state(machine):
     if status != 0 or len(values) != 3:
         raise Refused(f"bootctl status there ended with {status} and does not say what boots next")
     armed = values["next_entry"]
-    return values["saved_entry"], None if armed.startswith(("absent", "empty")) else armed, values
+    armed = None if armed.startswith(("absent", "empty")) else armed
+    return values["saved_entry"], armed, values["booted"]
 
 
-def judge_boot(machine):
-    """Refuse unless every start of the machine leads to recovery."""
-    saved, armed, values = boot_state(machine)
+def judge_starts(machine):
+    """Refuse unless every start of the machine leads to recovery. Returns what
+    it runs now."""
+    saved, armed, booted = boot_state(machine)
     if saved != "recovery" or armed is not None:
         raise Refused(
             f"the machine would not start recovery: saved_entry is {saved}, next_entry {armed}"
         )
-    if not values["booted"].startswith("recovery"):
-        raise Refused(f"the machine runs {values['booted']}, not recovery")
+    return booted
+
+
+def judge_boot(machine):
+    """Refuse unless the machine runs recovery and every start leads there."""
+    booted = judge_starts(machine)
+    if not booted.startswith("recovery"):
+        raise Refused(f"the machine runs {booted}, not recovery")
+
+
+def boot_recovery(machine):
+    """Have every start of the machine lead to recovery, whatever it runs now,
+    which is what is returned."""
+    for words in ("env saved_entry recovery", "cancel"):
+        status, _ = bootctl(machine, words)
+        if status != 0:
+            raise Stopped(f"`bootctl {words}` there ended with status {status}")
+    return judge_starts(machine)
 
 
 class Way:
@@ -404,7 +431,10 @@ class Way:
         with disk_of(self.image, f"piece {n}"):
             piece = read_at(self.fd, at, length)
         if digest(piece) != out.pieces[n]:
-            raise Refused(f"piece {n}: {self.image} is not what came out")
+            raise Refused(
+                f"piece {n}: {self.image} is not what came out. The volume is whole on the "
+                "partition; back -u ends without the free blocks, which a second copy lacks"
+            )
         runs = self.seal.runs.get(n, [])
         if n == 0:
             runs = sorted([*runs, THIRD])
@@ -436,6 +466,36 @@ def seal_image(image, path, progress):
     return seal
 
 
+def copy_old(image, copy, notes, progress):
+    """The second copy of step 2's volume, or the rest of it, and then the mark
+    that it has been compared: the sum of the seal it was compared with."""
+    seal, mark = Seal.load(notes("old.seal"), image), notes("copy.mark")
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(mark)
+    there = os.path.getsize(copy) if os.path.exists(copy) else 0
+    need_room(copy, max(seal.head["used"] * 4096 - there, 0), "the second copy")
+    length = pack.make_copy(image, seal, copy, progress)
+    replace(mark, f"{seal.sum}\n".encode())
+    return length
+
+
+def judge_copies(out, notes):
+    """Refuse unless the old volume is whole in two files: its image, sealed
+    with the sum of step 2, and the second copy, compared with that seal."""
+    path, mark = notes("old.seal"), notes("copy.mark")
+    if not os.path.exists(path):
+        raise Refused(f"{path} is not there: seal the old image first")
+    with open(path, "rb") as f:
+        seal = Seal.parse(f.read(), path)
+    if digest_all(seal.whole) != out.marks["whole"]:
+        raise Refused(f"{path} is of another image than the one that step 2 made")
+    if not os.path.exists(mark):
+        raise Refused(f"{mark} is not there: the second copy has not been made and compared")
+    with open(mark, encoding="ascii", errors="replace") as f:
+        if f.read() != f"{seal.sum}\n":
+            raise Refused(f"{mark}: the second copy is of another volume than {path}")
+
+
 def load_volume(target, path, image):
     """The seal of image, which must be the partition's size and have the UUID
     that the target names."""
@@ -454,6 +514,8 @@ def move_in(machine, target, image, notes, progress):
     returned = Record.peek(notes("back.record"))
     if returned is not None and "whole" not in returned:
         raise Refused("the way back has begun and is not at its end: end it first")
+    if "zeroing" not in (Record.peek(notes("in.record")) or {}):
+        judge_copies(out, notes)
     judge_boot(machine)
     head = head_of(target, "in", volume=seal.sum, before=out.marks["whole"])
     record = Record(notes("in.record"), head)

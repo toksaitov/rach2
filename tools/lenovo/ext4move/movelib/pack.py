@@ -160,18 +160,36 @@ def _seal_in(copy):
         return Seal.parse(f.read(int(words[2])), copy)
 
 
+def _open_making(making, seal):
+    """The file `making`, in which the volume of seal is made, and whether an
+    earlier start has begun it. Its third sector says of which volume it is; a
+    file that does not say so is made anew, all of it zeros."""
+    out = open_uncached(making, os.O_RDWR | os.O_CREAT)
+    name = f"volmove uncopy {seal.sum}\n".encode()
+    begun = os.fstat(out).st_size == seal.size and read_at(out, THIRD[0], len(name)) == name
+    if not begun:
+        os.ftruncate(out, 0)
+        os.ftruncate(out, seal.size)
+        write_at(out, THIRD[0], name)
+        flush(out)
+    return out, begun
+
+
 def open_copy(copy, image, progress):
     """Make image, the volume, from its copy: the used blocks, and zeros where
-    free ones were. The third sector comes last."""
+    free ones were. It has its name only once it is whole, and until then
+    another, with which the same call goes on after a stop. The third sector
+    comes last."""
     if os.path.exists(image):
         raise Refused(f"{image} is there already")
-    seal = _seal_in(copy)
+    seal, making = _seal_in(copy), image + ".making"
     judge_copy(copy, seal, progress)
     with disk_of(copy, "the copy"):
         source = open_uncached(copy, os.O_RDONLY)
     with disk_of(image, "the volume"):
-        out = open_uncached(image, os.O_RDWR | os.O_CREAT | os.O_EXCL)
-        os.ftruncate(out, seal.size)
+        out, begun = _open_making(making, seal)
+    if begun:
+        progress.say(f"{making} was begun before; the pieces it has are read back and stay")
     end, at = os.fstat(source).st_size, len(_head(seal))
     progress.begin("opening the copy", len(seal.used))
     for n in sorted(seal.used):
@@ -181,8 +199,9 @@ def open_copy(copy, image, progress):
         if data is None or frame[1] != seal.used[n]:
             raise Stopped(f"{copy}: piece {n} is missing or wrong")
         with disk_of(image, f"piece {n}"):
+            there = begun and gather(read_at(out, *span(n, seal.size)), seal.runs[n]) == data
             done = 0
-            for where, count in seal.runs[n]:
+            for where, count in () if there else seal.runs[n]:
                 write_at(out, n * PIECE + where, data[done : done + count])
                 done += count
         at = frame[2] + frame[3]
@@ -191,6 +210,8 @@ def open_copy(copy, image, progress):
         flush(out)
         write_at(out, THIRD[0], seal.third)
         flush(out)
-    os.close(out)
+        os.close(out)
+        os.rename(making, image)
+        flush_dir(image)
     os.close(source)
     progress.end()

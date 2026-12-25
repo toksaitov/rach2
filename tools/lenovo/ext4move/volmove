@@ -14,11 +14,13 @@ this file has the order of the commands.
 
   look                    what /proc/disk there says, to write `target` from
   boot                    what the machine starts next; refused unless recovery
-  boot recovery           make recovery the saved default, with nothing armed
+  boot recovery           make recovery the saved default, with nothing armed;
+                          the installed system may run
   out IMAGE               the partition into IMAGE, and a second read of it
   seal old|new IMAGE      read IMAGE whole and note what it is
   copy IMAGE COPY         old's used blocks, compressed, into COPY, compared
-  uncopy COPY IMAGE       the volume again from COPY alone; free blocks are zeros
+  uncopy COPY IMAGE       the volume again from COPY alone; free blocks are zeros,
+                          so its way into the partition is `back -u`
   sum                     whether the partition still has the sum of `out`
   in IMAGE                the volume in IMAGE, sealed as new, into the partition
   back [-u] IMAGE         the volume in IMAGE, sealed as old, into it again; -u
@@ -38,7 +40,6 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from movelib import pack, steps  # noqa: E402
 from movelib.durable import Stopped  # noqa: E402
 from movelib.extfs import Refused  # noqa: E402
-from movelib.image import Seal  # noqa: E402
 from movelib.link import Machine, Progress, keep_awake, load_target  # noqa: E402
 
 
@@ -71,10 +72,8 @@ def arguments():
 def boot(machine, entry):
     """Say, and with an entry set, what the machine starts next."""
     if entry:
-        for command in ("bootctl env saved_entry recovery", "bootctl cancel"):
-            status, _ = machine.run(command)
-            if status != 0:
-                raise Stopped(f"`{command}` there ended with status {status}")
+        booted = steps.boot_recovery(machine)
+        return f"every start of the machine leads to recovery; it runs {booted}"
     steps.judge_boot(machine)
     return "every start of the machine leads to recovery"
 
@@ -114,9 +113,8 @@ def run(args):
         seal = steps.seal_image(args.image, notes(f"{args.which}.seal"), progress)
         return f"sealed: {seal.sum}"
     if args.command == "copy":
-        seal = Seal.load(notes("old.seal"), args.image)
-        steps.need_room(args.copy, seal.head["used"] * 4096, "the second copy")
-        return f"the copy is whole: {pack.make_copy(args.image, seal, args.copy, progress)} bytes"
+        length = steps.copy_old(args.image, args.copy, notes, progress)
+        return f"the copy is whole: {length} bytes"
     if args.command == "uncopy":
         pack.open_copy(args.copy, args.image, progress)
         return f"{args.image} has every used block of the copy"

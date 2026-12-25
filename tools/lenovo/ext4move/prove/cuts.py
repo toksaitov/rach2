@@ -38,6 +38,15 @@ UUID = "3b0a5f0e-95e4-4d0e-9a55-0123456789ab"
 GUID = "1acef00d-95e4-4d0e-9a55-0123456789ab"
 THIRD = slice(1024, 1536)
 ZEROS = bytes(512)
+BOOTCTL = """#!/bin/sh
+cd STATE || exit 1
+case "$1 $2" in
+"status ") for n in saved_entry next_entry booted; do echo "bootctl: $n: $(cat $n)"; done ;;
+"env saved_entry") echo "$3" > saved_entry ;;
+"cancel ") echo absent > next_entry ;;
+*) exit 2 ;;
+esac
+"""
 
 
 def run(*argv, **more):
@@ -150,7 +159,6 @@ class Case:
         self.bench, self.dir = bench, f"{bench.top}/case.{name}"
         self.notes, self.said = f"{self.dir}/notes", ""
         os.makedirs(f"{self.dir}/room")
-        os.makedirs(f"{self.dir}/bin")
         write(f"{self.dir}/disk", disk)
         self.boots("recovery", "absent")
         self.proc()
@@ -179,13 +187,19 @@ class Case:
         )
 
     def boots(self, saved, armed, booted="recovery, from the recovery partition"):
-        path = f"{self.dir}/bin/bootctl"
-        write(
-            path,
-            f"#!/bin/sh\necho 'bootctl: saved_entry: {saved}'\n"
-            f"echo 'bootctl: next_entry: {armed}'\necho 'bootctl: booted: {booted}'\n",
-        )
-        os.chmod(path, 0o755)
+        """Start the machine: recovery, or the installed system, where the name
+        bootctl is systemd's program and Rach2's has another."""
+        state, bin_dir = f"{self.dir}/boot", f"{self.dir}/bin"
+        for where in (state, bin_dir):
+            shutil.rmtree(where, ignore_errors=True)
+            os.mkdir(where)
+        for name, value in (("saved_entry", saved), ("next_entry", armed), ("booted", booted)):
+            write(f"{state}/{name}", value)
+        ours = "bootctl" if booted.startswith("recovery") else "rach2-bootctl"
+        write(f"{bin_dir}/bootctl", "#!/bin/sh\necho \"Unknown command verb '$1'.\" >&2\nexit 1\n")
+        write(f"{bin_dir}/{ours}", BOOTCTL.replace("STATE", state))
+        for name in os.listdir(bin_dir):
+            os.chmod(f"{bin_dir}/{name}", 0o755)
 
     def move(self, *argv, **env):
         """Run volmove; its exit status. What it said is in `said`."""
@@ -374,6 +388,81 @@ def refusals(bench, _, __):
     case.end()
 
 
+def first_step(bench, _, __):
+    """Recovery is made the only start from the installed system, which still
+    runs then, and `boot` after the restart finds it so."""
+    case = Case(bench, "first-step", bench.old)
+    case.boots("candidate", "candidate", "candidate")
+    case.expect(3, "boot", says="would not start recovery: saved_entry is candidate")
+    case.ok("boot", "recovery", says="leads to recovery; it runs candidate")
+    case.expect(3, "boot", says="the machine runs candidate, not recovery")
+    case.expect(3, "in", bench.new_image, says="the machine runs candidate, not recovery")
+    case.boots("recovery", "absent")
+    case.ok("boot")
+    assert case.disk() == bench.old and not case.number("events"), "something was written"
+    case.end()
+
+
+def two_copies(bench, _, __):
+    """`in` does not begin without the old volume whole in two files, and goes
+    on without them once it has begun."""
+    case = Case(bench, "two-copies", bench.old)
+    into, copy = ("in", bench.new_image), f"{case.dir}/copy"
+    seal, mark = f"{case.notes}/old.seal", f"{case.notes}/copy.mark"
+    kept = read(seal)
+    case.expect(1, "copy", bench.old_image, copy, says="is gone or fails", LOSE_DISK=f"{copy}:40")
+    case.expect(3, *into, says="the second copy has not been made and compared")
+    case.ok("copy", bench.old_image, copy)
+    os.unlink(seal)
+    case.expect(3, *into, says="seal the old image first")
+    data = bytearray(bench.old)
+    data[77 << 20] ^= 1
+    write(f"{case.dir}/image", bytes(data))
+    case.ok("seal", "old", f"{case.dir}/image")
+    case.expect(3, *into, says="of another image than the one that step 2 made")
+    write(seal, kept)
+    write(mark, "0" * 64 + "\n")
+    case.expect(3, *into, says="is of another volume")
+    case.ok("copy", bench.old_image, copy)
+    assert not os.path.exists(f"{case.notes}/in.record"), "a refused move left a record"
+    assert case.disk() == bench.old and not case.number("events"), "something was written"
+    case.set("cut", 30)
+    case.expect(1, *into, patience="0")
+    case.set("cut", 0)
+    os.unlink(seal)
+    os.unlink(mark)
+    case.ok(*into)
+    assert case.disk() == bench.new
+    case.end()
+
+
+def second_copy(bench, _, __):
+    """The way back from the second copy alone, whose volume is made in more
+    than one start, and over a file that is not a part of it."""
+    case = Case(bench, "second-copy", bench.new)
+    copy, again = f"{bench.top}/copy", f"{case.dir}/again.img"
+    making = again + ".making"
+    write(making, b"\7" * SIZE)
+    for after, begun in ((60, False), (90, True)):
+        case.expect(1, "uncopy", copy, again, says="is gone or fails", LOSE_DISK=f"{making}:{after}")
+        assert ("was begun before" in case.said) == begun, case.said
+        assert not os.path.exists(again), "a part of the volume has its name"
+    data = bytearray(read(making))
+    data[bench.used(bench.old)[1][0]] ^= 1  # a piece that was made, and fails
+    write(making, bytes(data))
+    case.ok("uncopy", copy, again, says="was begun before")
+    want = bytearray(SIZE)
+    for at, count in bench.used(bench.old):
+        want[at : at + count] = bench.old[at : at + count]
+    assert read(again) == want and not os.path.exists(making)
+    case.expect(3, "uncopy", copy, again, says="is there already")
+    case.expect(3, "back", again, says="back -u ends without the free blocks")
+    case.ok("back", "-u", again)
+    disk = case.disk()
+    assert all(disk[a : a + n] == bench.old[a : a + n] for a, n in bench.used(bench.old))
+    case.end()
+
+
 def wrong_bytes(bench, _, __):
     """A wrong byte in the external disk's file, on the machine's disk while it
     is written, and there later; and a write that fails."""
@@ -475,6 +564,7 @@ def main():
         BENCH = Bench(os.path.realpath(args.directory))
         BENCH.prepare()
         jobs = [(refusals, "", 0), (wrong_bytes, "", 0), (records, "", 0)]
+        jobs += [(first_step, "", 0), (two_copies, "", 0), (second_copy, "", 0)]
         jobs += [(unplugged, n, k) for n in ("out", "seal", "copy", "in", "back") for k in (3, 90)]
         for name in ("in", "back"):
             events, messages = counts(BENCH, name)
