@@ -1089,10 +1089,11 @@ static int dshare_write_word(struct dshare *ds, uint32_t from, uint32_t end, uin
  * moves `clean` to its own start. A failed pass with no writable mapping
  * left drops the dirty bits (`dshare_drop`) when the device has gone.
  * Returns 0, also when the record has no writer, which leaves no page dirty,
- * or the first failure. The caller keeps `ds` in memory and its base mount,
- * and holds no file's lock. The pass gives way between words
- * (`sched_service_point`); nothing but the record of a failure allocates, and
- * a refusal of that is answered (`vfs_ino_err_set`).
+ * or the first failure. The caller keeps `ds` in memory and its base mount.
+ * It may hold this file's lock, as fallocate does, and those of the directories
+ * of a rename, which come before it, but no other file's. The pass gives way
+ * between words (`sched_service_point`); nothing but the record of a failure
+ * allocates, and a refusal of that is answered (`vfs_ino_err_set`).
  */
 static int dshare_pass(struct dshare *ds, uint32_t first, uint32_t end)
 {
