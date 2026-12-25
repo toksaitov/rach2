@@ -312,10 +312,33 @@ static int bits_set(struct ext2_mount *em, ext2_blk_t bitmap_block, uint32_t fro
     return rc != 0 ? rc : clear >= to;
 }
 
+/** Whether the block bitmap `bitmap` of group `g` marks used each block of that
+ * group that is the volume's own (`em->zones`), whichever group's table it
+ * holds: with `flex_bg` a group has the tables of its neighbours, or none. 1 or
+ * 0, or the errors of `bits_first_clear`. */
+static int tables_marked(struct ext2_mount *em, uint32_t g, ext2_blk_t bitmap)
+{
+    ext2_blk_t base = ext2_group_first(em, g), end = base + ext2_group_blocks(em, g);
+    const struct jbd2_run *zone;
+    int rc = 1;
+
+    while (rc == 1 && end > base && (zone = jbd2_table_find(&em->zones, end - 1)) != 0 &&
+           zone->phys + zone->count > base) {
+        ext2_blk_t from = zone->phys > base ? zone->phys : base;
+
+        if (zone->phys + zone->count < end) {
+            end = zone->phys + zone->count;
+        }
+        rc = bits_set(em, bitmap, (uint32_t)(from - base), (uint32_t)(end - base));
+        end = from;
+    }
+    return rc;
+}
+
 /**
  * Check group `g`'s block bitmap once a mount, at its first read, as Linux's
  * `read_block_bitmap` checks one it reads (fs/ext2/balloc.c:85-120): it must
- * mark used the group's block bitmap, inode bitmap and inode table. One
+ * mark used what the group holds of the volume's own (`tables_marked`). One
  * that does not is logged as `ext2: group G: block bitmap B does not mark
  * the group's tables used`, reported to the mount's policy
  * (`ext2_mark_error`), and used still, as Linux goes on with it
@@ -328,22 +351,13 @@ static int bits_set(struct ext2_mount *em, ext2_blk_t bitmap_block, uint32_t fro
 static int bitmap_check(struct ext2_mount *em, uint32_t g)
 {
     uint8_t *state = ext2_gd_state(em, g);
-    ext2_blk_t base = ext2_group_first(em, g), bitmap = ext2_gd_place(em, g, EXT2_BLOCK_BITMAP);
-    uint32_t bits = (uint32_t)(bitmap - base);
-    uint32_t nodes = (uint32_t)(ext2_gd_place(em, g, EXT2_INODE_BITMAP) - base);
-    uint32_t table = (uint32_t)(ext2_gd_place(em, g, EXT2_INODE_TABLE) - base);
+    ext2_blk_t bitmap = ext2_gd_place(em, g, EXT2_BLOCK_BITMAP);
     int rc;
 
     if (*state & EXT2_GROUP_CHECKED) {
         return 0;
     }
-    rc = bits_set(em, bitmap, bits, bits + 1);
-    if (rc == 1) {
-        rc = bits_set(em, bitmap, nodes, nodes + 1);
-    }
-    if (rc == 1) {
-        rc = bits_set(em, bitmap, table, table + ext2_inode_table_blocks(em));
-    }
+    rc = tables_marked(em, g, bitmap);
     if (rc < 0) {
         return rc;
     }
