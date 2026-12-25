@@ -45,41 +45,6 @@ void jbd2_wrote(void *arg, struct bbuf *b, uint32_t sectors, uint64_t version, i
     }
 }
 
-/** Whether the checkpoint of `tx` waits for a block of the held buffer `b` that
- * no younger transaction keeps from its place. */
-static int buffer_waits(struct jbd2 *j, const struct bbuf *b, const struct jbd2_tx *tx)
-{
-    uint32_t flags = spin_lock_irqsave(&j->lock);
-    const struct jbd2_block *jb = b->journal;
-
-    while (jb && !(jb->place_tx == tx && !jb->tx)) {
-        jb = jb->beside;
-    }
-    spin_unlock_irqrestore(&j->lock, flags);
-    return jb != 0;
-}
-
-/** Write buffer `blk` of the device in its place if `tx` still waits for it. A
- * younger transaction cannot take its blocks meanwhile, since it would need the
- * buffer. So the cache does not refuse the write as one of kept blocks alone,
- * and if it ever did, `tx_place` would see that nothing was gained. */
-static int buffer_place(struct jbd2 *j, const struct jbd2_tx *tx, uint64_t blk)
-{
-    struct bbuf *b;
-    int rc;
-
-    if (!bcache_cached(j->dev, blk)) {
-        return 0; /* it was written, and then given up */
-    }
-    b = bcache_get(j->dev, blk);
-    if (!b) {
-        return -EIO;
-    }
-    rc = buffer_waits(j, b, tx) ? bcache_write_unflushed(b) : 0;
-    bcache_release(b);
-    return rc == -EBUSY ? 0 : rc;
-}
-
 /** Put into `to` the numbers of the first BATCH buffers whose blocks `tx` waits
  * for, but for those that a younger transaction keeps. Returns how many such
  * blocks there are in all. */
@@ -117,14 +82,30 @@ static void batch_sort(uint64_t *v, uint32_t n)
     }
 }
 
+/** Leave each of the `n` sorted numbers once, since a buffer may have several
+ * blocks of the transaction. Returns how many are left. */
+static uint32_t batch_once(uint64_t *v, uint32_t n)
+{
+    uint32_t i, k = 1;
+
+    for (i = 1; i < n; i++) {
+        if (v[i] != v[k - 1]) {
+            v[k++] = v[i];
+        }
+    }
+    return k;
+}
+
 /** Write the blocks of `tx` to their places, but for those that a younger
- * transaction keeps, a batch at a time in rising order. Each batch leaves
- * fewer, since only a commit gives a transaction more of them; otherwise the
- * cache and the journal disagree on what was written, and the log must stay. */
+ * transaction keeps, a batch at a time in rising order. The transaction's
+ * commit is on the medium, so no order binds them, and the disk has several at
+ * once. Each batch leaves fewer, since only a commit gives a transaction more
+ * of them; otherwise the cache and the journal disagree on what was written,
+ * and the log must stay. */
 static int tx_place(struct jbd2 *j, const struct jbd2_tx *tx)
 {
     uint64_t *blk = (uint64_t *)(void *)((struct jbd2_commit *)j->commit)->page;
-    uint32_t left, last = ~0u, n, i;
+    uint32_t left, last = ~0u, n;
     int rc = j->error;
 
     while (rc == 0 && (left = batch_gather(j, tx, blk)) != 0) {
@@ -136,9 +117,7 @@ static int tx_place(struct jbd2 *j, const struct jbd2_tx *tx)
         last = left;
         n = left < BATCH ? left : BATCH;
         batch_sort(blk, n);
-        for (i = 0; i < n && rc == 0; i++) {
-            rc = i > 0 && blk[i] == blk[i - 1] ? 0 : buffer_place(j, tx, blk[i]);
-        }
+        rc = bcache_write_blocks(j->dev, blk, batch_once(blk, n));
         rc = rc ? rc : j->error;
         sched_service_point();
     }

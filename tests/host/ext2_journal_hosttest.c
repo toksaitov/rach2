@@ -105,8 +105,14 @@ extern void free(void *p);
 extern struct disk disks_one;             /* compat/disks_one.c */
 extern void (*blockmax_flush_hook)(void); /* called by the next `block_flush` */
 extern int blockmax_flush_rc;             /* what `block_flush` answers */
-extern long kheap_host_blocks;            /* the kernel's blocks in use */
-extern long kheap_host_fail_in;           /* the allocation that fails, from 1 */
+/* The cache's several writes at once: on, with answers in a random order; what
+ * is called for each as it is sent; the number of the one that is answered now,
+ * in the order they were sent, or 0; and those out. */
+extern void blockmax_several(uint32_t seed);
+extern void (*blockmax_sending)(uint64_t lba, uint32_t count);
+extern int blockmax_answering, blockmax_out;
+extern long kheap_host_blocks;  /* the kernel's blocks in use */
+extern long kheap_host_fail_in; /* the allocation that fails, from 1 */
 
 static int fails;
 static const char *row = "", *step = "";
@@ -200,10 +206,12 @@ int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
 #define EVENTS 4096
 
 /* A write of the row, its bytes from `memory`, or a flush, which has none, with
- * the step it came in. */
+ * the step it came in. `sent` is a write's number in the order they were sent,
+ * or 0 for one that had no other beside it. */
 struct event {
     uint64_t lba;
     uint32_t count;
+    int sent;
     uint8_t *bytes;
     const char *step;
 };
@@ -245,6 +253,7 @@ static void note(uint64_t lba, uint32_t count, const void *bytes)
     }
     e->lba = lba;
     e->count = count;
+    e->sent = blockmax_answering;
     e->step = step;
     e->bytes = bytes ? memory((unsigned long)count * 512) : 0;
     if (bytes) {
@@ -263,8 +272,18 @@ static int disk_read(block_device_t *d, uint64_t lba, uint32_t count, void *buf)
     return 0;
 }
 
-/** Write, never a sector that a transaction keeps, and once the mount has
- * failed only to the journal. */
+/** Stop at a write of `lba` sent once the mount has failed, but to the
+ * journal. */
+static void disk_sent(uint64_t lba, uint32_t count)
+{
+    (void)count;
+    check(!mnt.write_error || (in_journal && in_journal[lba]),
+          "a write at sector %lu after the mount failed", (unsigned long)lba);
+}
+
+/** Write, never a sector that a transaction keeps. The cache has several writes
+ * out, which are judged when they were sent (`disk_sent`): those out when one
+ * fails end as they will. */
 static int disk_write(block_device_t *d, uint64_t lba, uint32_t count, const void *buf)
 {
     if ((lba + count) * 512 > disk_bytes) {
@@ -277,8 +296,9 @@ static int disk_write(block_device_t *d, uint64_t lba, uint32_t count, const voi
         work();
     }
     bcache_journal_check(d, lba, count);
-    check(!mnt.write_error || (in_journal && in_journal[lba]),
-          "a write at sector %lu after the mount failed", (unsigned long)lba);
+    if (!blockmax_answering) {
+        disk_sent(lba, count);
+    }
     if (fails_now()) {
         return -EIO;
     }
@@ -294,6 +314,7 @@ static int disk_write(block_device_t *d, uint64_t lba, uint32_t count, const voi
 /** Answer the flush that asks this, and stay to answer the next. */
 static void disk_flush(void)
 {
+    check(blockmax_out == 0, "a flush begins with a write of the cache out");
     blockmax_flush_hook = disk_flush;
     blockmax_flush_rc = fails_now() ? -EIO : 0;
     if (blockmax_flush_rc == 0) {
@@ -1831,18 +1852,26 @@ static void again_rows(void)
     }
 }
 
-/** The writes of the replay the row has on record, up to its first flush: they
- * rise over the disk with no sector twice. The sectors they wrote. */
+static int ended_late; /* the pairs of a replay's writes that ended in the other order */
+
+/** The writes of the replay the row has on record, up to its first flush: in
+ * the order they were sent they rise over the disk with no sector twice. The
+ * sectors they wrote. */
 static uint32_t rising_judge(void)
 {
-    uint64_t after = 0;
     uint32_t sectors = 0;
-    int i;
+    int i, k;
 
     for (i = 0; i < events && past[i].bytes; i++) {
-        check(past[i].lba >= after, "sector %lu comes after sector %lu", (unsigned long)past[i].lba,
-              (unsigned long)after);
-        after = past[i].lba + past[i].count;
+        for (k = 0; k < i; k++) {
+            const struct event *a = past[k].sent < past[i].sent ? &past[k] : &past[i];
+            const struct event *b = a == &past[k] ? &past[i] : &past[k];
+
+            check(a->sent != b->sent && a->lba + a->count <= b->lba,
+                  "sector %lu is sent after sector %lu", (unsigned long)b->lba,
+                  (unsigned long)a->lba);
+            ended_late += a == &past[i];
+        }
         sectors += past[i].count;
     }
     check(i < events && i > 0, "%d writes, and no flush after them", i);
@@ -1907,6 +1936,7 @@ static void replay_rows(void)
         free(stopped);
         free(made);
     }
+    check(ended_late > 0, "void: every write ended in the order it was sent");
 }
 
 /* ---- the blocks held back ---- */
@@ -2371,6 +2401,8 @@ int main(int argc, char **argv)
     host_command_server();
     setenv("E2FSPROGS_FAKE_TIME", "1000000000", 1);
     blockmax_flush_hook = disk_flush;
+    blockmax_sending = disk_sent;
+    blockmax_several(1);
     bcache_set_limit(8192);
     for (i = 0; i < sizeof(groups) / sizeof(groups[0]); i++) {
         if (argc < 2 || strcmp(argv[1], groups[i].name) == 0) {
