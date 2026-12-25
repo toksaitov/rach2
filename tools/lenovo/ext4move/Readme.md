@@ -13,7 +13,7 @@ The testing PC makes the two things that the Mac cannot, and the Mac takes them 
     python3 tools/lenovo/ext4move/guest/mkguest aarch64-linux build/tmp/guest
     python3 tools/lenovo/ext4move/guest/mkguest rach2 build/tmp/guest-ours build/x86_64
 
-NOTES is a directory on the Mac's own disk with `volpeer`, `guest/`, `guest-ours/` and the file `target`, which `volmove look` helps to write from `/proc/disk` there:
+NOTES is a directory on the Mac's own disk with `volpeer`, `guest/`, `guest-ours/` and the file `target`, whose other lines `volmove look` helps to write once it has the first, by showing `/proc/disk` there:
 
     ssh = ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 root@LENOVO
     model = the model of `disk N`, as it stands there

@@ -417,6 +417,11 @@ def first_step(bench, _, __):
     """Recovery is made the only start from the installed system, which still
     runs then, and `boot` after the restart finds it so."""
     case = Case(bench, "first-step", bench.old)
+    whole = read(f"{case.notes}/target")
+    write(f"{case.notes}/target", whole.splitlines()[0])
+    case.ok("look", says="MADE UP SSD 1TB")
+    case.expect(3, "boot", says="missing ['model', 'serial', 'part'")
+    write(f"{case.notes}/target", whole)
     case.boots("candidate", "candidate", "candidate")
     case.expect(3, "boot", says="would not start recovery: saved_entry is candidate")
     case.ok("boot", "recovery", says="leads to recovery; it runs candidate")

@@ -28,8 +28,9 @@ class Lost(Exception):
     """The connection is gone; what was on its way is asked for again."""
 
 
-def load_target(path):
-    """The machine, its disk and the partition, from `name = value` lines."""
+def load_target(path, needed=FIELDS):
+    """The machine, its disk and the partition, from `name = value` lines, of
+    which those in needed must be there."""
     out = {}
     try:
         with open(path, encoding="utf-8") as f:
@@ -40,10 +41,12 @@ def load_target(path):
                     out[name.strip()] = value.strip()
     except FileNotFoundError:
         raise Refused(f"{path} is not there: it names the machine and the partition") from None
-    missing = [name for name in FIELDS if not out.get(name)]
+    missing = [name for name in needed if not out.get(name)]
     unknown = [name for name in out if name not in FIELDS]
     if missing or unknown:
         raise Refused(f"{path}: missing {missing or 'nothing'}, unknown {unknown or 'nothing'}")
+    if needed != FIELDS:
+        return {name: out[name] for name in needed}
     for name in ("part", "start", "sectors"):
         out[name] = int(out[name])
     out["bytes"] = out["sectors"] * 512

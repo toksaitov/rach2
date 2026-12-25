@@ -84,7 +84,7 @@ def boot(machine, entry):
 
 def with_machine(args, notes, progress):
     """The commands that need the machine; returns what to say at the end."""
-    target = load_target(notes("target"))
+    target = load_target(notes("target"), *([("ssh",)] if args.command == "look" else []))
     machine = Machine(target, args.peer or notes("volpeer"), args.room, progress, args.patience)
     try:
         if args.command == "look":
