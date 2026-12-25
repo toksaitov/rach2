@@ -49,6 +49,14 @@ esac
 """
 
 
+# The machine's mount, of a volume that has the case's root image, if any.
+MOUNT = """#!/bin/sh
+for where; do :; done
+[ ! -e CASE/root.img ] || { mkdir -p "$where/nixos" && cp CASE/root.img "$where/nixos/root.ext2"; }
+"""
+UMOUNT = "#!/bin/sh\nrm -rf \"$1/nixos\"\n"
+
+
 def run(*argv, **more):
     """Run a program that must succeed."""
     return subprocess.run(argv, check=True, stdout=subprocess.PIPE, **more).stdout
@@ -198,6 +206,8 @@ class Case:
         ours = "bootctl" if booted.startswith("recovery") else "rach2-bootctl"
         write(f"{bin_dir}/bootctl", "#!/bin/sh\necho \"Unknown command verb '$1'.\" >&2\nexit 1\n")
         write(f"{bin_dir}/{ours}", BOOTCTL.replace("STATE", state))
+        write(f"{bin_dir}/mount", MOUNT.replace("CASE", self.dir))
+        write(f"{bin_dir}/umount", UMOUNT)
         for name in os.listdir(bin_dir):
             os.chmod(f"{bin_dir}/{name}", 0o755)
 
@@ -403,6 +413,21 @@ def first_step(bench, _, __):
     case.end()
 
 
+def root_image(bench, _, __):
+    """`out` begins only when the root image inside the volume is clean: a
+    block that nothing has, as a loss of power leaves, refuses it."""
+    case = Case(bench, "root-image", bench.old, notes=None)
+    root, image = f"{case.dir}/root.img", f"{case.dir}/image"
+    run("mke2fs", "-q", "-F", "-t", "ext2", "-b", "4096", root, "8M")
+    run("debugfs", "-w", "-R", "setb 1999", root, stderr=subprocess.DEVNULL)
+    case.expect(3, "out", image, says="is not clean, e2fsck ends with 4")
+    assert not os.path.exists(image), "a refused move has begun"
+    run("debugfs", "-w", "-R", "freeb 1999", root, stderr=subprocess.DEVNULL)
+    case.ok("out", image)
+    assert read(image) == bench.old
+    case.end()
+
+
 def two_copies(bench, _, __):
     """`in` does not begin without the old volume whole in two files, and goes
     on without them once it has begun."""
@@ -564,7 +589,8 @@ def main():
         BENCH = Bench(os.path.realpath(args.directory))
         BENCH.prepare()
         jobs = [(refusals, "", 0), (wrong_bytes, "", 0), (records, "", 0)]
-        jobs += [(first_step, "", 0), (two_copies, "", 0), (second_copy, "", 0)]
+        jobs += [(first_step, "", 0), (root_image, "", 0)]
+        jobs += [(two_copies, "", 0), (second_copy, "", 0)]
         jobs += [(unplugged, n, k) for n in ("out", "seal", "copy", "in", "back") for k in (3, 90)]
         for name in ("in", "back"):
             events, messages = counts(BENCH, name)

@@ -38,6 +38,12 @@ from .image import (
 TOGETHER = 4  # pieces a file takes between two flushes
 ROUNDS = 3  # times a piece that reads back wrong is sent again
 SPARE = 1 << 30  # what a disk must keep free beside a copy
+ROOT = "/nixos/root.ext2"  # the root image's name in the volume
+# Recovery's e2fsck on that file of the volume, mounted read-only for it.
+IMAGE_CHECK = """d={room}/image; umount $d 2>/dev/null
+mkdir -p $d && mount -o ro UUID={uuid} $d || exit 64
+s=0; [ ! -f $d{root} ] || {{ e2fsck -fn $d{root} 2>&1; s=$?; }}
+umount $d || exit 65; exit $s"""
 # The installed system's bootctl is systemd's, and ours is rach2-bootctl there.
 BOOTCTL = "b=$(command -v rach2-bootctl || echo bootctl); $b "
 
@@ -164,11 +170,29 @@ def judge_super(machine, target):
         raise Refused(f"the partition holds the volume {sb.uuid_text()}, not {target['uuid']}")
 
 
+def judge_image(machine, target):
+    """Refuse a volume whose root image is not clean, which its own superblock
+    does not show and `volmake root` would find only once all of it is out."""
+    machine.drop()  # so that nothing else has the partition
+    status, out = machine.run(
+        IMAGE_CHECK.format(room=machine.room, uuid=target["uuid"], root=ROOT)
+    )
+    if status in (64, 65):
+        raise Refused("recovery cannot mount the volume to look at its root image")
+    if status != 0:
+        raise Refused(
+            f"the root image {ROOT} is not clean, e2fsck ends with {status}: {out.strip()[-600:]}\n"
+            "start the installed system, restart it once, which checks the image, and begin again"
+        )
+
+
 def move_out(machine, target, image, path, progress):
     """The whole partition to the file image, its record in path."""
     size = target["bytes"]
     judge_super(machine, target)
     record = Record(path, head_of(target, "out"))
+    if "begun" not in record.marks:
+        judge_image(machine, target)
     if "begun" not in record.marks and os.path.exists(image) and os.path.getsize(image):
         raise Refused(f"{image} is there already, and {path} is not its record")
     need_room(image, size - len(record.pieces) * PIECE, "the image")
