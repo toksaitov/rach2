@@ -4,7 +4,7 @@
  * its allocator holds back until a commit (ext2_alloc.c), under the whole ext2
  * driver with the real journal, on volumes that the host's mke2fs makes.
  *
- * host-tools: mke2fs e2fsck
+ * host-tools: mke2fs e2fsck debugfs
  * host-deps: tests/host/compat/command_host.c tests/host/compat/fixdir_host.c
  * host-deps: tools/etude/capture.c tools/etude/posix/exec.c
  * host-deps: tools/etude/posix/keeper.c tools/etude/posix/process.c
@@ -63,8 +63,8 @@
  *
  * The groups run alone with --NAME-only: life, life-orphan, again, held,
  * memory, abort, options, and of volumes with the features of ext4 four,
- * four-small, each and busy. The test includes no hosted header, as
- * ext2_hosttest.c does not.
+ * four-list, four-small, each, busy and sums. The test includes no hosted
+ * header, as ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/block/disk.h"
 #include "../../rach2/sys/fs/ext2.h"
@@ -431,12 +431,18 @@ static const struct shape plain[] = {{"4 KiB, no journal", 4096, 10, 0, &vfs_ext
 
 /* Volumes with the features of ext4: each alone, and all that mke2fs gives a
  * volume by default. */
-#define PLAIN "has_journal,ext_attr,dir_index,filetype,sparse_super,large_file"
-#define ALL   PLAIN ",extent,huge_file,flex_bg,64bit,dir_nlink,extra_isize,orphan_file"
+#define PLAIN   "has_journal,ext_attr,dir_index,filetype,sparse_super,large_file"
+#define SUMLESS PLAIN ",extent,huge_file,flex_bg,64bit,dir_nlink,extra_isize,orphan_file"
+#define ALL     SUMLESS ",metadata_csum,metadata_csum_seed"
 static const struct shape fours[] = {
     {"all", 4096, 16, ALL, &vfs_ext4_type, 512, 4},
     {"all, 1 KiB", 1024, 12, ALL ",resize_inode", &vfs_ext4_type, 1024, 4},
     {"all, 2 KiB", 2048, 12, ALL, &vfs_ext4_type, 1024, 2},
+    {"all but sums", 4096, 16, SUMLESS, &vfs_ext4_type, 512, 4},
+    {"all but sums, 1 KiB", 1024, 12, SUMLESS ",resize_inode", &vfs_ext4_type, 1024, 4},
+    {"metadata_csum", 4096, 16, PLAIN ",extent,metadata_csum", &vfs_ext4_type, 512, 0},
+    {"metadata_csum, pointers", 4096, 16, PLAIN ",metadata_csum", &vfs_ext4_type, 512, 0},
+    {"metadata_csum, 1 KiB", 1024, 12, PLAIN ",extent,metadata_csum", &vfs_ext4_type, 1024, 0},
     {"extent", 4096, 16, PLAIN ",extent", &vfs_ext4_type, 512, 0},
     {"64bit", 4096, 16, PLAIN ",64bit,extent", &vfs_ext4_type, 512, 0},
     {"64bit, 1 KiB", 1024, 12, PLAIN ",64bit,extent", &vfs_ext4_type, 1024, 0},
@@ -447,7 +453,8 @@ static const struct shape fours[] = {
     {"sparse_super2", 4096, 16, "has_journal,filetype,extent,sparse_super2", &vfs_ext4_type, 512,
      0},
 };
-#define FOURS ((int)(sizeof(fours) / sizeof(fours[0])))
+#define FOURS     ((int)(sizeof(fours) / sizeof(fours[0])))
+#define FOUR_LIST 5 /* "metadata_csum" */
 
 /** Read the file `path` whole into new memory, its length into `*bytes`. */
 static uint8_t *image_read(const char *path, uint64_t *bytes)
@@ -1156,6 +1163,12 @@ static void four_rows(void)
     life_stopped(&fours[0]);
 }
 
+/** The same with checksums and the list of orphans in place of their file. */
+static void four_list_rows(void)
+{
+    life_stopped(&fours[FOUR_LIST]);
+}
+
 /** The same with blocks of 1 KiB, where the superblock has a block of its own
  * and a buffer has four of the volume's. */
 static void four_small_rows(void)
@@ -1365,6 +1378,133 @@ static void busy_rows(void)
         recording = 0;
         busy(&fours[i]);
         free(made);
+    }
+}
+
+/* ---- volumes with checksums ---- */
+
+/** The attribute block of the file `name` in the root, or 0. */
+static uint64_t attrs_of(const char *name)
+{
+    void *node = 0;
+    uint64_t at = 0;
+    int rc = OPS->lookup(&mnt, mnt.root, name, &node);
+
+    went(rc, "a lookup");
+    if (rc == 0) {
+        at = ((struct ext2_node *)node)->file_acl;
+        OPS->put(&mnt, node);
+    }
+    return at;
+}
+
+/** Let the file `other` of the volume on the disk have the attribute block `at`
+ * of a second file, as Linux does with two files whose attributes are the same
+ * and this driver never does: debugfs names it there, and e2fsck counts who
+ * names it and gives the file's own block back. */
+static void attrs_share(const char *other, uint64_t at)
+{
+    const char *path = fix_path("judged.img");
+    char request[64], out[2048];
+    const char *argv[] = {host_tool_path("debugfs"), "-w", "-R", request, path, 0};
+    uint64_t size;
+    uint8_t *v;
+    int rc;
+
+    image_write(path, disk);
+    snprintf(request, sizeof(request), "sif /%s file_acl %lu", other, (unsigned long)at);
+    check(host_command(argv, 0, 0, out, sizeof(out)) == 0, "debugfs says %.200s", out);
+    v = image_read(path, &size);
+    (void)fsck(v, "-fy", &rc);
+    free(v);
+    check(rc == 1, "e2fsck repairs nothing: %d", rc);
+    v = image_read(path, &size);
+    disk_load(v);
+    free(v);
+}
+
+/** Two files with one attribute block on a volume of `s`. One of them goes, or
+ * with `change` gets another attribute: the count in the block goes down with
+ * its checksum made anew, and the other file has its attributes. Then that one
+ * goes too, with the block. */
+static void shared_row(const struct shape *s, int change)
+{
+    uint8_t *made = volume_make(s);
+    uint64_t at, blocks;
+
+    row_begin(made, s->name);
+    recording = 0;
+    step = change ? "shared, changed" : "shared, removed";
+    went(volume_mount(s->type, 0, ""), "the mount");
+    blocks = em->free_blocks;
+    name_make(mnt.root, "a", 100);
+    attr_give(mnt.root, "a", 600);
+    name_make(mnt.root, "b", 100);
+    attr_give(mnt.root, "b", 600);
+    at = attrs_of("a");
+    check(at != 0 && at != attrs_of("b"), "each file has a block");
+    went(volume_unmount(), "the unmount");
+    attrs_share("b", at);
+    at = at * (uint32_t)s->block + 4;
+    check(rd32(disk + at) == 2, "%u files share the block", rd32(disk + at));
+    went(volume_mount(s->type, 0, ""), "a mount");
+    if (change) {
+        attr_give(mnt.root, "b", 700);
+        check(attrs_of("b") != attrs_of("a"), "the changed file has a block of its own");
+    } else {
+        name_remove(mnt.root, "b", 0);
+    }
+    went(volume_unmount(), "its unmount");
+    check(rd32(disk + at) == 1, "%u files have the block", rd32(disk + at));
+    busy_judge("one file left");
+    went(volume_mount(s->type, 0, ""), "the last mount");
+    name_remove(mnt.root, "a", 0);
+    if (change) {
+        name_remove(mnt.root, "b", 0);
+    }
+    went(OPS->sync(&mnt), "a sync");
+    check(em->free_blocks == blocks, "%ld blocks are lost", (long)(blocks - em->free_blocks));
+    went(volume_unmount(), "its unmount");
+    busy_judge("none left");
+    free(made);
+}
+
+/** A remount to write of a volume whose descriptor was damaged since it was
+ * mounted to read stays read-only, and writes once `e2fsck` has repaired it. */
+static void damaged_later(const struct shape *s)
+{
+    uint8_t *made = volume_make(s), *gd;
+    int rc;
+
+    row_begin(made, s->name);
+    recording = 0;
+    step = "damaged later";
+    went(volume_mount(s->type, VFS_MS_RDONLY, ""), "a mount to read");
+    gd = disk + (s->block == 1024 ? 2048 : s->block);
+    gd[14] ^= 1; /* the free inodes of group 0 */
+    check(bcache_invalidate(&dev) == 0, "a buffer is held");
+    rc = OPS->remount(&mnt, 0, "");
+    check(rc == -EROFS && strstr(records, "stays read-only: a group descriptor is damaged") != 0,
+          "a remount writable: %d: %s", rc, records);
+    gd[14] ^= 1;
+    check(bcache_invalidate(&dev) == 0, "a buffer is held");
+    went(OPS->remount(&mnt, 0, ""), "a remount writable once repaired");
+    mnt.flags &= ~VFS_MS_RDONLY;
+    name_make(mnt.root, "a", 5000);
+    went(volume_unmount(), "the unmount");
+    busy_judge("written");
+    free(made);
+}
+
+/** What only a volume with checksums shows. */
+static void sums_rows(void)
+{
+    int i;
+
+    for (i = 0; i < 3; i++) {
+        shared_row(&fours[i], i & 1);
+        shared_row(&fours[i], !(i & 1));
+        damaged_later(&fours[i]);
     }
 }
 
@@ -1878,9 +2018,11 @@ int main(int argc, char **argv)
                   {"--abort-only", abort_rows},
                   {"--options-only", options_rows},
                   {"--four-only", four_rows},
+                  {"--four-list-only", four_list_rows},
                   {"--four-small-only", four_small_rows},
                   {"--each-only", each_rows},
-                  {"--busy-only", busy_rows}};
+                  {"--busy-only", busy_rows},
+                  {"--sums-only", sums_rows}};
     unsigned i, ran = 0;
 
     host_command_server();

@@ -672,6 +672,45 @@ A volume with a feature the type lacks is refused with the feature's name in
 the kernel's log, or, when the feature only matters to who writes, taken for
 .Dv MS_RDONLY .
 .Pp
+.Ql ext4
+writes every feature that
+.Ql mke2fs -t ext4
+gives a volume:
+.Ql extent ,
+.Ql 64bit ,
+.Ql flex_bg ,
+.Ql huge_file ,
+.Ql dir_nlink ,
+.Ql extra_isize ,
+.Ql dir_index ,
+.Ql orphan_file ,
+.Ql metadata_csum
+and
+.Ql metadata_csum_seed .
+It mounts read-only, and says why in the kernel's log, a volume without a
+journal that has features
+.Ql ext2
+does not write; one with
+.Ql uninit_bg ,
+.Ql bigalloc ,
+.Ql quota ,
+.Ql project
+or
+.Ql verity ;
+one of 2^32 blocks or more, which is 16 TiB in blocks of 4 KiB; and one with a
+damaged group descriptor, which
+.Xr e2fsck 8
+repairs.
+It refuses
+.Ql meta_bg ,
+.Ql mmp ,
+.Ql ea_inode ,
+.Ql inline_data ,
+.Ql large_dir ,
+.Ql casefold
+and
+.Ql encrypt .
+.Pp
 A journal that holds changes is replayed first, for a mount with
 .Dv MS_RDONLY
 too, so such a mount may write to its device.
