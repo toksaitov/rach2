@@ -60,7 +60,7 @@ awk '
     /^# ---- what it says it is/ { section = 0; ends++ }
     /^# ---- the disk, read/ { section = 1; starts++ }
     /^# Each invocation reads the running machine/ { section = 0; ends++ }
-    /^# ---- the ext2 root, once/ { section = 1; starts++ }
+    /^# ---- the ext root, once/ { section = 1; starts++ }
     /^note "scratch: / { section = 0; ends++ }
     section { print }
     END { if (starts != 3 || ends != 3 || section) exit 1 }
@@ -116,8 +116,8 @@ mcopy -n -o -i "$work/wrong-partition.disk.new@@1048576" ::/boot/grub/grub.cfg "
 sed 's/rach2.root=MBRID=1acef00d,3/rach2.root=MBRID=1acef00d,4/g' "$work/grub.cfg" > "$work/wrong.cfg"
 mcopy -o -i "$work/wrong-partition.disk.new@@1048576" "$work/wrong.cfg" ::/boot/grub/grub.cfg
 
-# The root with huge_file, a read-only-compatible feature the driver does
-# not know, so that it mounts the root read-only. The volume goes where the
+# The root with huge_file, a feature of ext4, whose volumes the driver mounts
+# read-only when they have no journal. The volume goes where the
 # third entry of the table puts the root, which mkdisk_grub.sh's sizes decide.
 cp "$work/candidate.disk.new" "$work/readonly.disk.new"
 cp "$volume" "$work/readonly.ext2"
