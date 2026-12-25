@@ -1294,8 +1294,8 @@ static int32_t ids_named(uint32_t *v, int n, int gid)
  * is secure (`secure`, AT_SECURE). A secure exec, or one that moved those ids
  * or grew the permitted set, clears the parent-death signal, as Linux's
  * `commit_creds` clears it; a secure exec lowers a soft RLIMIT_STACK above
- * 8 MiB to 8 MiB, under the list lock as `rlimit_set`, so that it writes over
- * no limit that another process sets meanwhile. The flag is set before the
+ * 8 MiB to 8 MiB, under the list lock as `rlimit_change`, so that it writes
+ * over no limit that another process sets meanwhile. The flag is set before the
  * address space is installed, so no other process sees the image dumpable
  * while it runs with new ids.
  */

@@ -1852,9 +1852,9 @@ static int32_t sem_set_perm(struct sem_set *set, const void __user *buf, int rec
  * semctl: the per-semaphore commands (`sem_ctl_one`), GETALL and SETALL
  * through the array `arg` points at, IPC_STAT, SEM_STAT and SEM_STAT_ANY
  * into the record it points at, the last two by place and returning the
- * id, IPC_SET and IPC_RMID (`sem_ctl_owner`), and IPC_INFO and SEM_INFO.
- * EINVAL for another command. The records have the layout of `version`
- * (`sysv_rec`).
+ * id, IPC_SET (`sem_set_perm`), IPC_RMID (`sysv_remove`), and IPC_INFO and
+ * SEM_INFO. EINVAL for another command. The records have the layout of
+ * `version` (`sysv_rec`).
  */
 static int32_t sem_ctl(int32_t id, int num, int cmd, uintptr_t arg, int version)
 {

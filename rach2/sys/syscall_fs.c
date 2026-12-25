@@ -12333,7 +12333,7 @@ static int synth_irq_stat(const struct vpath *vp, struct kstat *kst)
  * there, as on Linux, and one of no process, or the exe of a process with no
  * program, is not. Followed, /proc/self is the process's directory, a namespace
  * link is nsfs's file of the namespace, and a descriptor's link is the stat of
- * the file the descriptor is open on (`synth_fd_stat`).
+ * the file the descriptor is open on (`proc_fd_follow_stat`).
  *
  * A pty slave, /dev/pts/N, is a character device whose mode, owner and
  * group are kept on the pty, where the login server's chown and chmod put

@@ -2725,7 +2725,7 @@ static int walk_rest_kind(const struct vpath *vp, int rc, struct vfs_mount *mnt,
  * Whether the walk of `flags` under `rules` may go on as `walk_rest_kind`
  * said, `kind`, from the node of `vp`: 0, `walk_link_ok`'s refusal of a
  * link, or -ELOOP when the links are past VFS_LINK_MAX for the attempt,
- * counted in `*links` as a link `walk_link` follows is, so that one
+ * counted in `*links` as a link `walk_link_read` reads is, so that one
  * allowance covers every link a walk follows: a jump to the object or the
  * program of a link of /proc, the links of /sys the type went through
  * (`links` of the vpath), and a /proc/PID/fd/N at the end that the system
@@ -9877,7 +9877,7 @@ static int synth_child(struct vfs_mount *mnt, const void *node, const char *real
  * call, whose nodes are classifications that no lookup finds again, is taken
  * by its path, `real`, which must name the node (`synth_child`): so a devpts
  * is mounted at /dev/pts and a container's /proc/kcore hidden. The mount
- * there is nameless, and the walk enters it by that path (`mount_deep_at`),
+ * there is nameless, and the walk enters it by that path (`walk_named`),
  * and `*nameless` is set. A path that names some other place, as one
  * through /proc/PID/root does, is EINVAL.
  */

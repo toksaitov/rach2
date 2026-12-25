@@ -10505,7 +10505,7 @@ static int procfs_open_pcibar(const struct vpath *vp, int flags)
 
 /**
  * The address space a /proc/<pid>/mem descriptor may reach, with a user's
- * count taken for the caller, who drops it (`procfs_mm_put`), or NULL: the
+ * count taken for the caller, who drops it (`mm_put`), or NULL: the
  * one the open allowed, while anything still runs in it. The descriptor
  * keeps only its record (`mm_hold`), as Linux's file keeps the mm_struct
  * and a read takes mm_users only while it is not 0: the pages go when the

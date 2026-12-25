@@ -39,7 +39,7 @@ struct sock_dgram;
  *
  * An AF_INET6 raw socket receives the message alone, without the IPv6
  * header, as on Linux, with the source address and the interface it
- * came in on beside it (`raw_last_src6`). An ICMPv6 one's sends are summed
+ * came in on beside it (`struct sock_dgram`). An ICMPv6 one's sends are summed
  * by the kernel: Linux computes an ICMPv6 checksum whatever the caller
  * wrote, since its pseudo-header has the source address the kernel chooses.
  * One of another protocol is summed, and a message whose sum is wrong kept

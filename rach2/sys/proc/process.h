@@ -998,12 +998,12 @@ struct process {
     /* The loop devices' transfers this thread runs in its own call
      * (block/loop.c), each a write the device owes the cache above it: while
      * above 0, a file system under the device finishes a write that a pending
-     * SIGKILL would end (fs/ext2_batch.c's `write_killed`) and gives it the
-     * blocks it reserves for root (fs/ext2_alloc.c's `ext2_may_use_reserved`),
-     * and the name cache's deferred puts wait for another caller
-     * (`dcache_drain`), as Linux's loop runs its transfers on a worker that no
-     * signal reaches, that has the kernel's rights and that runs none of the
-     * submitter's work. */
+     * SIGKILL would end (fs/ext2_batch.c's `ext2_write_killed`) and gives it
+     * the blocks it reserves for root (fs/ext2_alloc.c's
+     * `ext2_may_use_reserved`), and the name cache's deferred puts wait for
+     * another caller (`dcache_drain`), as Linux's loop runs its transfers on
+     * a worker that no signal reaches, that has the kernel's rights and that
+     * runs none of the submitter's work. */
     uint32_t device_io;
     /* The name of the function its last sleep began in, a static string,
      * set before each block: /proc/PID/wchan gives it while the thread is

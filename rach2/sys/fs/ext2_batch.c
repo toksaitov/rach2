@@ -408,7 +408,7 @@ static int reserve_in(struct ext2_mount *em, struct ext2_write_plan *plan, uint3
 
 /**
  * Choose a free block for the piece being planned, the next of the
- * `plan->allocs` reservations, first-fit from the hint as `block_alloc`
+ * `plan->allocs` reservations, first-fit from the hint as `run_alloc`
  * searches, passing over the blocks the piece has chosen already, and take
  * the images of its bitmap and descriptor blocks. Each group is searched
  * under its lock, which the plan keeps for a group it reserves in until its
