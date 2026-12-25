@@ -218,6 +218,10 @@ static int log_find(struct ext2_mount *em, const struct jbd2_volume *vol, struct
         *why = "it is on a device of its own";
         return -EINVAL;
     }
+    if (number == EXT2_ROOT_INO || number == EXT2_RESIZE_INO || number == em->orphan_ino) {
+        *why = "its inode is one the volume has for something else";
+        return -EUCLEAN;
+    }
     n = ext2_node_make(em);
     if (!n) {
         return -ENOMEM;

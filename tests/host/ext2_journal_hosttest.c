@@ -62,10 +62,10 @@
  *   list neither it nor a mount goes by any more.
  *
  * The groups run alone with --NAME-only: life, life-orphan, again, replay,
- * held, late, near, moved, memory, abort, ends, half, options, and of volumes
- * with the features of ext4 four, four-list, four-small, each, tail, busy and
- * sums, and far on sparse ones of nearly 16 TiB and of more. The test includes
- * no hosted header, as ext2_hosttest.c does not.
+ * held, late, near, moved, taken, memory, abort, ends, half, options, and of
+ * volumes with the features of ext4 four, four-list, four-small, each, tail,
+ * busy and sums, and far on sparse ones of nearly 16 TiB and of more. The test
+ * includes no hosted header, as ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/block/disk.h"
 #include "../../rach2/sys/fs/ext2.h"
@@ -1893,6 +1893,8 @@ static void again_rows(void)
     }
 }
 
+static uint8_t *orphans_made(const struct shape *s);
+
 /**
  * A volume whose log gives the journal other blocks: its first two changed
  * places in each image of the inode in a transaction. The mount replays it and
@@ -1941,6 +1943,29 @@ static void moved_rows(void)
     }
     free(stopped);
     free(made);
+}
+
+/** A volume to replay whose superblock gives the journal the inode that keeps
+ * the blocks for later descriptors, here a copy of the journal's own: the mount
+ * is refused before a byte of the disk changes. */
+static void taken_rows(void)
+{
+    uint8_t *stopped = orphans_made(&shapes[0]);
+    int rc;
+
+    row = "taken";
+    step = "a journal in the inode of another";
+    memcpy(v_inode(stopped, 7), v_inode(stopped, 8), 256);
+    wr32(stopped + SB + 224, 7);
+    disk_load(stopped);
+    rc = volume_mount(&vfs_ext3_type, 0, "");
+    check(rc == -EUCLEAN && strstr(records, "its inode is one the volume has") != 0,
+          "the mount: %d: %.300s", rc, records);
+    check(memcmp(disk, stopped, disk_bytes) == 0, "the refused mount has written");
+    if (rc == 0) {
+        (void)volume_unmount();
+    }
+    free(stopped);
 }
 
 static int ended_late; /* the pairs of a replay's writes that ended in the other order */
@@ -2728,6 +2753,7 @@ int main(int argc, char **argv)
                   {"--late-only", late_rows},
                   {"--near-only", near_rows},
                   {"--moved-only", moved_rows},
+                  {"--taken-only", taken_rows},
                   {"--memory-only", memory_rows},
                   {"--abort-only", abort_rows},
                   {"--ends-only", ends_rows},
