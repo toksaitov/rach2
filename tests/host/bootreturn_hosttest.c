@@ -1,6 +1,7 @@
 /**
  * bootreturn_hosttest.c: `bootctl return` on the fallback after the
- * candidate's root image did not come up.
+ * candidate's root image did not come up, and the blocks `bootctl` puts in a
+ * menu that a loss of power cut short.
  *
  * host-tools: mkfatfixture
  * host-deps: tests/host/compat/command_host.c tools/etude/capture.c
@@ -96,6 +97,83 @@ static int run(const struct row *r)
     return bad;
 }
 
+/** The `if`s and entries that the first `len` bytes of `text`, lines as
+ *  `bootctl` writes them, leave open. */
+static int menu_open(const char *text, uint32_t len)
+{
+    const char *line, *end = text + len, *next;
+    int open = 0;
+
+    for (line = text; line < end; line = next) {
+        next = memchr(line, '\n', (size_t)(end - line));
+        next = next != NULL ? next + 1 : end;
+        open += next - line > 6 && memcmp(next - 6, " then\n", 6) == 0;
+        open += next - line > 3 && memcmp(next - 3, " {\n", 3) == 0;
+        open -= next - line == 3 && memcmp(line, "fi\n", 3) == 0;
+        open -= next - line == 2 && memcmp(line, "}\n", 2) == 0;
+    }
+    return open;
+}
+
+/** Put the trial root's block into `menu`'s slot, or with `check` that of
+ *  recovery's check, and read the menu back. Returns 0, or -1. */
+static int block_put(int check)
+{
+    static const char list[] = "01234567-89ab-cdef-0123-456789abcdef";
+    char tokens[400];
+
+    snprintf(tokens, sizeof(tokens), " %0*d", 380, 0);
+    if ((check ? write_fsck_menu("1766650000", "\"${next_entry}\" = \"fsck\"",
+                                 "next_entry=", "ABCD-1234", list, tokens)
+               : write_trial_menu("UUID=ABCD-1234:/root.img", "ABCD-1234", tokens)) != 0) {
+        return -1;
+    }
+    return menu_load();
+}
+
+/**
+ * Cut the menu with one of bootctl's two blocks, that of recovery's check with
+ * `check`, at every sector, as a loss of power in its write leaves it, and put
+ * the other block in: what is before that block must leave no `if` or entry
+ * open, since GRUB would then run nothing of it. A block cut short is none.
+ * Returns how many of the checks failed.
+ */
+static int cut_rows(int check)
+{
+    static const char user[] = "set timeout=5\n";
+    static uint8_t whole[MENU_MAX];
+    const char *argv[] = {host_tool_path("mkfatfixture"), boot_partition, NULL};
+    uint32_t len, cut, from, to;
+    int bad = 0, cuts = 0;
+
+    if (host_command(argv, NULL, NULL, NULL, 0) != 0 || open_slot() != 0 ||
+        bootslot_write_menu(&bs, (const uint8_t *)user, sizeof(user) - 1, errbuf, sizeof(errbuf)) !=
+            0 ||
+        menu_load() != 0 || block_put(check) != 0) {
+        fprintf(stderr, "bootreturn_hosttest: the menu was not made\n");
+        exit(1);
+    }
+    len = menu_len;
+    memcpy(whole, menu, len);
+    bad += menu_open((const char *)whole, len) != 0;
+    for (cut = BOOTSLOT_SECTOR; cut < len; cut += BOOTSLOT_SECTOR) {
+        cuts += menu_open((const char *)whole, cut) > 0;
+        bad += bootslot_write_menu(&bs, whole, cut, errbuf, sizeof(errbuf)) != 0;
+        bad += menu_load() != 0 || (check ? fsck_block(&from, &to) : trial_block(&from, &to));
+        bad += block_put(!check) != 0;
+        bad += !(check ? trial_block(&from, &to) : fsck_block(&from, &to)) || to != menu_len ||
+               menu_open((const char *)menu, from) != 0 || memcmp(menu, user, sizeof(user) - 1);
+    }
+    bad += cuts == 0;
+    close(devfd);
+    devfd = -1;
+    if (bad) {
+        fprintf(stderr, "  FAIL: a block behind %s that was cut short: %d\n",
+                check ? "recovery's check" : "a trial root", bad);
+    }
+    return bad;
+}
+
 /** Run the rows. Returns 1 when a check failed, else 0. */
 int main(void)
 {
@@ -106,6 +184,7 @@ int main(void)
     for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
         fails += run(&rows[i]);
     }
+    fails += cut_rows(0) + cut_rows(1);
     if (fails == 0) {
         fix_passed();
     }

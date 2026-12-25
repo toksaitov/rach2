@@ -632,9 +632,72 @@ static const char TRIAL_END[] = "# bootctl rootimage: end\n";
 static uint8_t menu[MENU_MAX];
 static uint32_t menu_len;
 
+/** The first line of `menu` from `from` on that is `line`, with its newline,
+ *  as an offset; `menu_len` when there is none. */
+static uint32_t menu_line(uint32_t from, const char *line)
+{
+    size_t n = strlen(line);
+    uint32_t at;
+
+    for (at = from; at + n <= menu_len; at++) {
+        if ((at == 0 || menu[at - 1] == '\n') && memcmp(menu + at, line, n) == 0) {
+            return at;
+        }
+    }
+    return menu_len;
+}
+
+/**
+ * Where the block that opens with a line beginning `begin` and closes with
+ * the line `end`, which `menu_read` leaves no block without, is in `menu`:
+ * `*from` its first byte and `*to` the byte past its end line. Returns 1, or 0
+ * when the menu has no such block.
+ */
+static int menu_block(const char *begin, const char *end, uint32_t *from, uint32_t *to)
+{
+    *from = menu_line(0, begin);
+    if (*from == menu_len) {
+        return 0;
+    }
+    *to = menu_line(*from, end) + (uint32_t)strlen(end);
+    return 1;
+}
+
+/** Where the trial root's block is in `menu`, as `menu_block` says. */
+static int trial_block(uint32_t *from, uint32_t *to)
+{
+    return menu_block(TRIAL_BEGIN, TRIAL_END, from, to);
+}
+
+/* The lines that open and close the block of recovery's check, the first
+ * followed by the time it was armed, in seconds since the epoch, or by words
+ * when the check waits for the next restart (`write_kept_menu`). */
+static const char FSCK_BEGIN[] = "# bootctl fsck: armed at ";
+static const char FSCK_END[] = "# bootctl fsck: end\n";
+
+/** Where the block of recovery's check is in `menu`, as `menu_block` says. */
+static int fsck_block(uint32_t *from, uint32_t *to)
+{
+    return menu_block(FSCK_BEGIN, FSCK_END, from, to);
+}
+
+/** End `menu` before the block that opens with a line beginning `begin`, when
+ *  the menu has it without its line `end`. */
+static void menu_uncut(const char *begin, const char *end)
+{
+    uint32_t from = menu_line(0, begin);
+
+    if (menu_line(from, end) == menu_len) {
+        menu_len = from;
+    }
+}
+
 /**
  * Read the menu slot of the open volume into `menu`, its length into
- * `menu_len`. Returns 0, or -1 with the reason in `errbuf`: the disk has no
+ * `menu_len`. A block that a loss of power cut short is left out, with whatever
+ * was written behind it since: its `if` or its entry is open, and GRUB takes
+ * all that follows for a part of it and runs none, as it would run no block
+ * put there now. Returns 0, or -1 with the reason in `errbuf`: the disk has no
  * slot, or it does not read.
  */
 static int menu_read(void)
@@ -655,6 +718,8 @@ static int menu_read(void)
     while (menu_len > 0 && menu[menu_len - 1] == '#') {
         menu_len--;
     }
+    menu_uncut(TRIAL_BEGIN, TRIAL_END);
+    menu_uncut(FSCK_BEGIN, FSCK_END);
     return 0;
 }
 
@@ -666,56 +731,6 @@ static int menu_load(void)
         return -1;
     }
     return 0;
-}
-
-/** The first line of `menu` from `from` on that is `line`, with its newline,
- *  as an offset; `menu_len` when there is none. */
-static uint32_t menu_line(uint32_t from, const char *line)
-{
-    size_t n = strlen(line);
-    uint32_t at;
-
-    for (at = from; at + n <= menu_len; at++) {
-        if ((at == 0 || menu[at - 1] == '\n') && memcmp(menu + at, line, n) == 0) {
-            return at;
-        }
-    }
-    return menu_len;
-}
-
-/**
- * Where the block that opens with a line beginning `begin` and closes with
- * the line `end` is in `menu`: `*from` its first byte and `*to` the byte past
- * its end line, or past the menu when a cut write lost that line. Returns 1,
- * or 0 when the menu has no such block.
- */
-static int menu_block(const char *begin, const char *end, uint32_t *from, uint32_t *to)
-{
-    *from = menu_line(0, begin);
-    if (*from == menu_len) {
-        return 0;
-    }
-    *to = menu_line(*from, end);
-    *to = *to == menu_len ? menu_len : *to + (uint32_t)strlen(end);
-    return 1;
-}
-
-/** Where the trial root's block is in `menu`, as `menu_block` says. */
-static int trial_block(uint32_t *from, uint32_t *to)
-{
-    return menu_block(TRIAL_BEGIN, TRIAL_END, from, to);
-}
-
-/* The lines that open and close the block of recovery's check, the first
- * followed by the time it was armed, in seconds since the epoch, or by words
- * when the check waits for the next restart (`write_kept_menu`). */
-static const char FSCK_BEGIN[] = "# bootctl fsck: armed at ";
-static const char FSCK_END[] = "# bootctl fsck: end\n";
-
-/** Where the block of recovery's check is in `menu`, as `menu_block` says. */
-static int fsck_block(uint32_t *from, uint32_t *to)
-{
-    return menu_block(FSCK_BEGIN, FSCK_END, from, to);
 }
 
 /** Write `menu` to the menu slot; 0, or -1 having said why not. */
