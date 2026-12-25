@@ -81,7 +81,9 @@ def _is_ended(fd, seal, at, end):
 
 
 def make_copy(image, seal, copy, progress):
-    """Write the used blocks of image to copy, or go on with it, and compare."""
+    """Write the used blocks of image to copy, or go on with it, and compare. A
+    copy that its disk gives back wrong is Stopped, since a new start writes it
+    anew from the frame that is wrong."""
     fresh = not os.path.exists(copy)
     with disk_of(copy, "the copy"):
         out = open_uncached(copy, os.O_RDWR | os.O_CREAT)
@@ -128,7 +130,10 @@ def make_copy(image, seal, copy, progress):
         flush(out)
     os.close(out)
     os.close(source)
-    return judge_copy(copy, seal, progress)
+    try:
+        return judge_copy(copy, seal, progress)
+    except Refused as e:
+        raise Stopped(str(e)) from e
 
 
 def judge_copy(copy, seal, progress):

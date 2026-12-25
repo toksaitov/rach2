@@ -32,7 +32,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 TOP = os.path.realpath(os.path.join(HERE, "../../../.."))
 sys.path.insert(0, os.path.dirname(HERE))
 
-from movelib import durable, extfs  # noqa: E402
+from movelib import durable, extfs, image, pack  # noqa: E402
 from movelib.durable import Record  # noqa: E402
 
 SIZE = 256 << 20
@@ -524,6 +524,31 @@ def second_copy(bench, _, __):
     case.end()
 
 
+def rotten_copy(bench, _, __):
+    """A second copy that has a wrong byte when it is compared stops `copy`,
+    and the same command then goes on from the frame that has it."""
+    copy, judge = f"{bench.top}/rotten", pack.judge_copy
+    seal, quiet = image.make_seal(bench.old_image, lambda _: None), unittest.mock.Mock()
+
+    def rot(path, *rest):
+        data = bytearray(read(path))
+        data[len(data) // 2] ^= 1
+        write(path, bytes(data))
+        return judge(path, *rest)
+
+    try:
+        with unittest.mock.patch.object(pack, "judge_copy", rot):
+            pack.make_copy(bench.old_image, seal, copy, quiet)
+        raise AssertionError("a copy with a wrong byte is taken for whole")
+    except durable.Stopped as e:
+        assert "missing or wrong" in str(e), e
+    except extfs.Refused as e:
+        raise AssertionError(f"refused, though the same command goes on: {e}") from e
+    pack.make_copy(bench.old_image, seal, copy, quiet)
+    judge(copy, seal, quiet)
+    os.unlink(copy)
+
+
 def wrong_bytes(bench, _, __):
     """A wrong byte in the external disk's file once the move has begun, on the
     machine's disk while it is written, and there later; and a write that
@@ -765,6 +790,7 @@ def main():
         jobs += [(copies_read, "", 0)]
         jobs += [(out_again, "", 0)]
         jobs += [(struck, "", 0)]
+        jobs += [(rotten_copy, "", 0)]
         jobs += [(torn_flush, "", 0)]
         jobs += [(unplugged, n, WRITING) for n in ("in", "back")]
         for name in ("in", "back"):
