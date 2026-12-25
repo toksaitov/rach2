@@ -187,9 +187,15 @@ def judge_image(machine, target):
         )
 
 
-def move_out(machine, target, image, path, progress):
-    """The whole partition to the file image, its record in path."""
-    size = target["bytes"]
+def move_out(machine, target, image, notes, progress):
+    """The whole partition to the file image."""
+    for way in ("in", "back"):
+        if "zeroing" in (Record.peek(notes(f"{way}.record")) or {}):
+            raise Refused(
+                f"`{way}` has begun on this partition, so {image} stays as it came out; "
+                "another move has notes and files of its own"
+            )
+    path, size = notes("out.record"), target["bytes"]
     judge_super(machine, target)
     record = Record(path, head_of(target, "out"))
     if "begun" not in record.marks:

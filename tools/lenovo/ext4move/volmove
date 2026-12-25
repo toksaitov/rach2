@@ -92,8 +92,7 @@ def with_machine(args, notes, progress):
         if args.command == "boot":
             return boot(machine, args.entry)
         if args.command == "out":
-            path = notes("out.record")
-            return f"out whole: {steps.move_out(machine, target, args.image, path, progress)}"
+            return f"out whole: {steps.move_out(machine, target, args.image, notes, progress)}"
         if args.command == "sum":
             return f"the partition has the sum {steps.judge_again(machine, target, notes, progress)}"
         if args.command == "in":

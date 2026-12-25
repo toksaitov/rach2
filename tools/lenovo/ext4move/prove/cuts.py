@@ -599,6 +599,20 @@ def copies_read(bench, _, __):
     case.end()
 
 
+def out_again(bench, _, __):
+    """`out` is refused once a way into the partition has begun, though its
+    image can be written: that is the old volume, and the partition is not."""
+    case = Case(bench, "out-again", bench.old)
+    path = f"{case.dir}/image"
+    write(path, bench.old)
+    for way_in in (("in", bench.new_image), ("back", bench.old_image)):
+        case.ok(*way_in)
+        said = [(case.move("out", path), case.said) for _ in range(2)]
+        assert read(path) == bench.old, "the image of the old volume was written"
+        assert all(status == 3 and "has begun" in text for status, text in said), said
+    case.end()
+
+
 def records(bench, _, __):
     """A record cut short at each byte of its last lines goes on; one that is
     damaged before them is refused; so is a file that changed since."""
@@ -673,6 +687,7 @@ def main():
         jobs += [(two_copies, "", 0), (second_copy, "", 0), (image_first, "", 0)]
         jobs += [(unplugged, n, k) for n in ("out", "seal", "copy", "in", "back") for k in (3, 90)]
         jobs += [(copies_read, "", 0)]
+        jobs += [(out_again, "", 0)]
         jobs += [(unplugged, n, WRITING) for n in ("in", "back")]
         for name in ("in", "back"):
             events, messages = counts(BENCH, name)
