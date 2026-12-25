@@ -4,6 +4,7 @@
  *
  * host-tools: setidcheck mke2fs debugfs dumpe2fs e2fsck
  * host-deps: tests/host/compat/socket_none.c
+ * host-deps: tests/host/compat/fown_none.c
  * host-deps: tests/host/compat/vfs_name_none.c rach2/sys/fs/dcache.c
  * host-deps: tests/host/compat/ext2_fixture.c tests/host/compat/command_host.c
  * host-deps: tools/etude/capture.c tools/etude/posix/exec.c

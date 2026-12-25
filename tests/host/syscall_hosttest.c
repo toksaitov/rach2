@@ -11,6 +11,7 @@
  * host-deps: rach2/sys/tick.c tests/host/compat/kheap_host.c
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/net_beside_none.c
+ * host-deps: tests/host/compat/fown_none.c
  * host-cflags: -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast
  * host-cflags: -DTICK_HZ=1000
  *
@@ -2329,6 +2330,13 @@ void socket_ref(struct socket *s)
     (void)s;
 }
 
+/** Nothing: no row gives a socket an owner. */
+void socket_set_owner(struct socket *s, struct fown *owner)
+{
+    (void)s;
+    (void)owner;
+}
+
 /** Nothing: a row's socket is not freed. */
 void socket_unref(struct socket *s)
 {
@@ -2496,13 +2504,13 @@ int packet_send(struct socket *s, int ifindex, struct packet_dest dst, uint16_t 
 }
 
 /* What `socket_tcp_send` answers to the calls of a row, the bytes sent or
- * -errno, and the calls made. */
+ * -errno, the calls made, and what each was told of its last byte. */
 static int32_t stream_answer[2];
-static int stream_sends;
+static int stream_sends, stream_urgent[2];
 
 /** Answer the row's next call from `stream_answer`, no more than `len`
  * bytes, and -EPIPE past its two. */
-int socket_tcp_send(struct socket *s, const uint8_t *buf, int len, uint64_t deadline)
+int socket_tcp_send(struct socket *s, const uint8_t *buf, int len, int urgent, uint64_t deadline)
 {
     int32_t answer;
 
@@ -2512,6 +2520,7 @@ int socket_tcp_send(struct socket *s, const uint8_t *buf, int len, uint64_t dead
     if (stream_sends >= 2) {
         return -EPIPE;
     }
+    stream_urgent[stream_sends] = urgent;
     answer = stream_answer[stream_sends++];
     return answer > len ? len : answer;
 }
@@ -2556,11 +2565,12 @@ static void stream_vector(const unsigned long *lens, uint32_t n)
  * EPIPE returns the first's count with no signal; one whose first fails
  * posts it, but under MSG_NOSIGNAL; and a vector with no byte, of empty
  * elements or of none, is a send of 0 bytes, which fails after a shutdown
- * as any send does, with the signal.
+ * as any send does, with the signal. MSG_OOB marks the last byte of the whole
+ * vector.
  */
 static void stream_sendmsg(void)
 {
-    static const unsigned long two[2] = {4, 4}, empty[2] = {0, 0};
+    static const unsigned long two[2] = {4, 4}, tail[2] = {4, 0}, empty[2] = {0, 0};
 
     sock.type = SOCK_STREAM;
     entry.type = FD_TYPE_SOCKET;
@@ -2581,6 +2591,21 @@ static void stream_sendmsg(void)
     stream_sends = 0;
     CHECK(sendmsg_stream(&entry, 512, 2, MSG_NOSIGNAL) == -EPIPE && sigpipes == 1,
           "and one under MSG_NOSIGNAL posts none");
+    stream_answer[0] = stream_answer[1] = 4;
+    stream_sends = 0;
+    CHECK(sendmsg_stream(&entry, 512, 2, 0) == 8 && stream_urgent[0] == TCP_SEND_PLAIN &&
+              stream_urgent[1] == TCP_SEND_PLAIN,
+          "a sendmsg without MSG_OOB sends no urgent byte");
+    stream_sends = 0;
+    CHECK(sendmsg_stream(&entry, 512, 2, MSG_OOB) == 8 &&
+              stream_urgent[0] == TCP_SEND_URGENT_SHORT && stream_urgent[1] == TCP_SEND_URGENT,
+          "one with it makes the last byte of the last element urgent");
+    stream_vector(tail, 2);
+    stream_sends = 0;
+    CHECK(sendmsg_stream(&entry, 512, 2, MSG_OOB) == 4 && stream_sends == 1 &&
+              stream_urgent[0] == TCP_SEND_URGENT,
+          "or of the last that is not empty");
+    stream_answer[0] = -EPIPE;
     stream_vector(empty, 2);
     stream_sends = 0;
     CHECK(sendmsg_stream(&entry, 512, 2, 0) == -EPIPE && stream_sends == 1 && sigpipes == 2,

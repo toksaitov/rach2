@@ -512,7 +512,7 @@ static void test_established(void)
     reset_all();
     conn = open_conn(&sock, 5000);
     CHECK("the connection is established", conn && conn->state == TCP_ESTABLISHED);
-    CHECK("eight bytes are sent", tcp_send(&sock, bytes, 8) == 8);
+    CHECK("eight bytes are sent", tcp_send(&sock, bytes, 8, TCP_SEND_PLAIN) == 8);
     una = conn->snd_una;
     CHECK("and are in flight", conn->snd_nxt == una + 8);
 
@@ -560,7 +560,7 @@ static void test_ipv6(void)
     peer_ip = net_addr6(peer6, 0);
     conn = open_conn(&sock, 5000);
     CHECK("an IPv6 connection is established", conn && conn->state == TCP_ESTABLISHED);
-    CHECK("and sends eight bytes", tcp_send(&sock, bytes, 8) == 8 && n_segs == 1);
+    CHECK("and sends eight bytes", tcp_send(&sock, bytes, 8, TCP_SEND_PLAIN) == 8 && n_segs == 1);
     una = conn->snd_una;
     tcp_icmp_error(self_ip, SELF_PORT, peer_ip, PEER_PORT, una, EHOSTUNREACH);
     CHECK("an ICMPv6 error about data in flight leaves it established",

@@ -311,8 +311,11 @@ static void raw_count_sent(const struct socket *sock, int r, const uint8_t *msg,
 
 /* recv flags honored beside MSG_PEEK and MSG_DONTWAIT (syscall_internal.h):
  * MSG_TRUNC has a receive on a datagram socket answer the datagram's whole
- * length, and MSG_WAITALL has a stream receive wait until its buffers are full
- * (`stream_readv`). */
+ * length, MSG_WAITALL has a stream receive wait until its buffers are full
+ * (`stream_readv`), and MSG_OOB has one read the peer's urgent byte alone
+ * (`stream_recv_oob`). A send on a stream with MSG_OOB makes the last byte of
+ * its message urgent (`stream_writev`). */
+#define MSG_OOB     0x1
 #define MSG_TRUNC   0x20
 #define MSG_WAITALL 0x100
 
@@ -1671,16 +1674,21 @@ int32_t socket_owner_ioctl(fd_entry_t *entry, uint32_t request, uintptr_t arg, i
  * wait for room or for the handshake, as Linux's tcp_sendmsg holds lock_sock
  * across the whole vector (net/ipv4/tcp.c:1419-1428 in 6.18), so the bytes of
  * two sends do not mix but at such a wait. SO_SNDTIMEO's time is taken once.
+ * With MSG_OOB the last byte of the whole message is the urgent one.
  */
 int32_t stream_writev(fd_entry_t *entry, const struct kernel_iovec *iov, uint32_t count, int flags)
 {
     struct socket *sock = entry->sock;
     int nonblock =
         (flags & MSG_DONTWAIT) || (entry->ofd && (entry->ofd->status_flags & OFD_NONBLOCK));
+    int urgent = TCP_SEND_PLAIN;
     uint64_t deadline;
     int32_t total = 0, rc = 0;
-    uint32_t i;
+    uint32_t i, last = 0;
 
+    for (i = 0; (flags & MSG_OOB) && i < count; i++) {
+        last = iov[i].iov_len != 0 ? i : last;
+    }
     socket_lock(sock);
     deadline = nonblock ? SOCK_TIMEO_NOW : socket_deadline(sock, 1);
     for (i = 0; i < count; i++) {
@@ -1689,7 +1697,10 @@ int32_t stream_writev(fd_entry_t *entry, const struct kernel_iovec *iov, uint32_
         if (len == 0) {
             continue;
         }
-        rc = socket_tcp_send(sock, (const uint8_t __user *)iov[i].iov_base, len, deadline);
+        if (flags & MSG_OOB) {
+            urgent = i == last ? TCP_SEND_URGENT : TCP_SEND_URGENT_SHORT;
+        }
+        rc = socket_tcp_send(sock, (const uint8_t __user *)iov[i].iov_base, len, urgent, deadline);
         if (rc < 0) {
             break;
         }
@@ -1699,7 +1710,7 @@ int32_t stream_writev(fd_entry_t *entry, const struct kernel_iovec *iov, uint32_
         }
     }
     if (total == 0 && rc == 0) {
-        rc = socket_tcp_send(sock, NULL, 0, deadline); /* the state alone answers */
+        rc = socket_tcp_send(sock, NULL, 0, urgent, deadline); /* the state alone answers */
     }
     socket_unlock(sock);
     if (total > 0) {
@@ -3873,6 +3884,9 @@ static int32_t sol_socket_set(struct socket *sock, int optname, uintptr_t optval
         }
         flags = net_lock();
         sock->sockflags = (uint16_t)(val ? sock->sockflags | bit : sock->sockflags & ~bit);
+        if (optname == SO_OOBINLINE) {
+            socket_publish(sock); /* an urgent byte alone is input or is none */
+        }
         if (optname == SO_PASSCRED && sock->family == AF_NETLINK) {
             sock->rxopt =
                 (uint8_t)(val ? sock->rxopt | SOCK_RX_CREDS : sock->rxopt & ~SOCK_RX_CREDS);
@@ -4871,8 +4885,9 @@ int32_t socket_gettstamp(struct socket *sock, uint32_t request, uintptr_t arg, i
 #define SOCK_SIOCOUTQNSD 0x894Bu
 
 /**
- * A stream's counts are TCP's (`tcp_queue_bytes`); no urgent data is ever
- * held, so SIOCATMARK is 0. A datagram socket's SIOCINQ is the length of
+ * A stream's counts are TCP's (`tcp_queue_bytes`), and SIOCATMARK is 1 when
+ * the next byte is the peer's urgent one, come or still to come, read by
+ * MSG_OOB or not. A datagram socket's SIOCINQ is the length of
  * the datagram a receive would take next, as Linux's udp_ioctl and
  * raw_ioctl give it, and its SIOCOUTQ is 0, since a send here has left the
  * socket by the time it returns; SIOCATMARK and SIOCOUTQNSD are not a
@@ -4893,15 +4908,17 @@ int32_t socket_queue_ioctl(struct socket *sock, uint32_t request, uintptr_t arg,
             request != SOCK_SIOCATMARK) {
             return 0;
         }
-        if (request != SOCK_SIOCATMARK) {
-            socket_lock(sock);
+        socket_lock(sock);
+        if (request == SOCK_SIOCATMARK) {
+            n = sock->tcb && tcp_mark_from(sock->tcb, sock->tcb->recv_head) == 0;
+        } else {
             rc = tcp_queue_bytes(sock,
                                  request == SOCK_FIONREAD   ? TCP_QUEUE_IN
                                  : request == SOCK_TIOCOUTQ ? TCP_QUEUE_OUT
                                                             : TCP_QUEUE_UNSENT,
                                  &n);
-            socket_unlock(sock);
         }
+        socket_unlock(sock);
     } else if (request == SOCK_FIONREAD) {
         flags = net_lock();
         n = sock->rq.head ? sock->rq.head->len : 0;
@@ -5263,6 +5280,59 @@ static int stream_copy(const struct socket *sock, const struct kernel_iovec *iov
     return 0;
 }
 
+/** The bytes from `from` past the next unread one of `sock` to the peer's
+ * urgent byte, or TCP_NO_MARK (tcp.h), also with no connection. */
+static uint32_t stream_mark(const struct socket *sock, uint32_t from)
+{
+    return sock->tcb ? tcp_mark_from(sock->tcb, sock->tcb->recv_head + from) : TCP_NO_MARK;
+}
+
+/** Whether a signal waits for a receive that has come up to the peer's urgent
+ * byte with nothing taken, SIGURG above all, whose handler is to look at the
+ * mark before a read goes past it: 0 for none, -EINTR, or -EAGAIN for a receive
+ * that does not wait, as Linux's tcp_recvmsg_locked answers. `deadline` is the
+ * receive's: with SO_RCVTIMEO set the call is not started again. */
+static int32_t mark_interrupted(int nonblock, uint64_t deadline)
+{
+    if (!signal_pending()) {
+        return 0;
+    }
+    if (nonblock || deadline == SOCK_TIMEO_NOW) {
+        return -EAGAIN;
+    }
+    if (deadline != 0) {
+        current_proc->restart_kind = RESTART_NONE;
+    }
+    return -EINTR;
+}
+
+/**
+ * Wait for a stream receive that has taken `copied` bytes and finds no byte at
+ * `from` past the next unread one, or tell why it ends there: at once when it
+ * does not wait, at the end of input and on an error. Returns 1 when there may
+ * be a byte now, 0, which the bytes taken or the end of input answer, or
+ * -errno. The caller has the socket, which is let go for the wait.
+ */
+static int32_t stream_wait(struct socket *sock, uint32_t from, uint32_t copied, int nonblock,
+                           uint64_t deadline)
+{
+    int32_t r;
+
+    if (copied > 0) {
+        if (nonblock) {
+            return 0;
+        }
+        tcp_window_update(sock);
+        return socket_tcp_wait_more(sock, from, deadline) > 0;
+    }
+    r = socket_tcp_empty(sock);
+    if (r != SOCK_EAGAIN || nonblock) {
+        return r;
+    }
+    r = from > 0 ? socket_tcp_wait_more(sock, from, deadline) : socket_tcp_wait(sock, deadline);
+    return r < 0 ? r : 1;
+}
+
 /**
  * The stream is read as Linux's tcp_recvmsg_locked reads it, one receive
  * buffer at a time (`socket_tcp_buffer`), until the vector is full or no
@@ -5280,6 +5350,12 @@ static int stream_copy(const struct socket *sock, const struct kernel_iovec *iov
  * peer is told of the room before a wait and at the end, as tcp_cleanup_rbuf
  * is called there (:2716, 2856).
  *
+ * The peer's urgent byte divides the stream. A receive that has taken bytes
+ * ends before it, MSG_WAITALL's too, so that the reader can find itself at the
+ * mark (SIOCATMARK); the next one begins past it, the byte itself being for
+ * MSG_OOB, or with it under SO_OOBINLINE (:2703-2712, 2810-2825). `hole` is 1
+ * once a receive with MSG_PEEK, which leaves the byte queued, has passed it.
+ *
  * The caller has the socket, which is let go only for a wait for data, as
  * Linux's sk_wait_data lets it go (net/core/sock.c); another reader may take
  * bytes during such a wait, so the end of input is judged again after it.
@@ -5287,7 +5363,7 @@ static int stream_copy(const struct socket *sock, const struct kernel_iovec *iov
 static int32_t stream_readv_locked(struct socket *sock, const struct kernel_iovec *iov,
                                    uint32_t iovlen, int flags, int nonblock)
 {
-    uint32_t i, n, want = 0, copied = 0, target;
+    uint32_t i, n, want = 0, copied = 0, target, from, mark, hole = 0;
     int peek = (flags & MSG_PEEK) != 0;
     uint64_t deadline = socket_deadline(sock, 0);
     int32_t r = 0;
@@ -5297,34 +5373,41 @@ static int32_t stream_readv_locked(struct socket *sock, const struct kernel_iove
     }
     target = (flags & MSG_WAITALL) && want > 0 ? want : 1u;
     for (;;) {
-        n = socket_tcp_buffer(sock, peek ? copied : 0);
-        if (n == 0 && copied > 0) {
-            if (copied >= target || nonblock) {
+        from = peek ? copied + hole : 0;
+        mark = stream_mark(sock, from);
+        if (mark == 0) {
+            r = copied > 0 ? 0 : mark_interrupted(nonblock, deadline);
+            if (copied > 0 || r != 0) {
                 break;
             }
-            tcp_window_update(sock);
-            if (socket_tcp_wait_more(sock, peek ? copied : 0, deadline) <= 0) {
-                break;
-            }
-            continue;
         }
+        n = socket_tcp_buffer(sock, from);
         if (n == 0) {
-            r = socket_tcp_empty(sock);
-            if (r == SOCK_EAGAIN && !nonblock) {
-                r = socket_tcp_wait(sock, deadline);
-                if (r == 0) {
-                    continue;
-                }
+            r = copied < target ? stream_wait(sock, from, copied, nonblock, deadline) : 0;
+            if (r <= 0) {
+                break;
             }
-            return r;
+            r = 0;
+            continue;
         }
         if (copied == want) {
             break;
         }
+        if (mark == 0 && !(sock->sockflags & SOCK_F_OOBINLINE)) {
+            if (peek) {
+                hole = 1;
+            } else {
+                socket_tcp_take(sock, 1);
+            }
+            continue;
+        }
+        if (mark != 0 && n > mark) {
+            n = mark;
+        }
         if (n > want - copied) {
             n = want - copied;
         }
-        r = stream_copy(sock, iov, iovlen, copied, peek ? copied : 0, n);
+        r = stream_copy(sock, iov, iovlen, copied, from, n);
         if (r != 0) {
             break;
         }
@@ -5340,8 +5423,58 @@ static int32_t stream_readv_locked(struct socket *sock, const struct kernel_iove
 }
 
 /**
+ * Receive with MSG_OOB in `flags` on the stream `sock`, which the caller has:
+ * the peer's urgent byte alone (`socket_tcp_oob`) into the first of the
+ * `iovlen` elements of `iov` that has room, and taken unless MSG_PEEK.
+ * MSG_TRUNC takes it without a copy. Never waits. Returns 1, 0 for a vector of
+ * no bytes or at the end of input, or -errno, -EFAULT with the byte taken; and
+ * in `*mflags` MSG_OOB with the byte, and MSG_TRUNC when it had no room, as
+ * Linux's tcp_recv_urg gives them.
+ */
+static int32_t stream_recv_oob(struct socket *sock, const struct kernel_iovec *iov, uint32_t iovlen,
+                               int flags, unsigned int *mflags)
+{
+    uint8_t byte = 0;
+    uint32_t i;
+    int32_t r = socket_tcp_oob(sock, (flags & MSG_PEEK) != 0, &byte);
+
+    *mflags = 0;
+    if (r <= 0) {
+        return r;
+    }
+    *mflags = MSG_OOB;
+    for (i = 0; i < iovlen; i++) {
+        if (iov[i].iov_len != 0) {
+            return !(flags & MSG_TRUNC) &&
+                           copy_to_user((void __user *)iov[i].iov_base, &byte, 1) != 0
+                       ? -EFAULT
+                       : 1;
+        }
+    }
+    *mflags |= MSG_TRUNC;
+    return 0;
+}
+
+/** `stream_readv`, with the MSG_ flags a recvmsg(2) reports in `*mflags`. */
+static int32_t stream_readv_flags(fd_entry_t *entry, const struct kernel_iovec *iov,
+                                  uint32_t iovlen, int flags, unsigned int *mflags)
+{
+    struct socket *sock = entry->sock;
+    int nonblock =
+        (flags & MSG_DONTWAIT) || (entry->ofd && (entry->ofd->status_flags & OFD_NONBLOCK));
+    int32_t r;
+
+    *mflags = 0;
+    socket_lock(sock);
+    r = (flags & MSG_OOB) ? stream_recv_oob(sock, iov, iovlen, flags, mflags)
+                          : stream_readv_locked(sock, iov, iovlen, flags, nonblock);
+    socket_unlock(sock);
+    return r;
+}
+
+/**
  * Read the stream socket of `entry` into the copied vector `iov` of
- * `iovlen` elements with MSG_PEEK, MSG_DONTWAIT and MSG_WAITALL from
+ * `iovlen` elements with MSG_PEEK, MSG_DONTWAIT, MSG_WAITALL and MSG_OOB from
  * `flags`, for read(2), readv(2), recv(2), recvfrom(2) and recvmsg(2):
  * `stream_readv_locked` in a call that has the socket, so that no second
  * reader takes a buffer while this one copies it, as Linux's tcp_recvmsg holds
@@ -5350,31 +5483,27 @@ static int32_t stream_readv_locked(struct socket *sock, const struct kernel_iove
  */
 int32_t stream_readv(fd_entry_t *entry, const struct kernel_iovec *iov, uint32_t iovlen, int flags)
 {
-    struct socket *sock = entry->sock;
-    int nonblock =
-        (flags & MSG_DONTWAIT) || (entry->ofd && (entry->ofd->status_flags & OFD_NONBLOCK));
-    int32_t r;
+    unsigned int mflags;
 
-    socket_lock(sock);
-    r = stream_readv_locked(sock, iov, iovlen, flags, nonblock);
-    socket_unlock(sock);
-    return r;
+    return stream_readv_flags(entry, iov, iovlen, flags, &mflags);
 }
 
 /**
  * recvmsg(2) on the stream socket `entry` with the header `hdr` read from
  * `msg_ptr`: the vector copied once, its ranges checked and its total cut
- * at MAX_RW_COUNT (`iov_import`), then read by `stream_readv`, and the
+ * at MAX_RW_COUNT (`iov_import`), then read by `stream_readv_flags`, and the
  * header written back with no address and no control data, `msg_flags`
- * keeping only MSG_CMSG_CLOEXEC, as Linux's do. The copy keeps an earlier
- * buffer that overlaps the vector list from replacing a later destination.
- * Returns the bytes read, or -errno, including -ENOMEM for the vector copy.
+ * keeping MSG_CMSG_CLOEXEC and telling of an urgent byte, as Linux's do. The
+ * copy keeps an earlier buffer that overlaps the vector list from replacing a
+ * later destination. Returns the bytes read, or -errno, including -ENOMEM for
+ * the vector copy.
  */
 static int32_t recvmsg_stream(fd_entry_t *entry, struct kernel_msghdr *hdr, uintptr_t msg_ptr,
                               int flags)
 {
     struct kernel_iovec local[8], *iov = local;
     uint32_t count = (uint32_t)hdr->msg_iovlen;
+    unsigned int mflags = 0;
     long checked;
     int32_t taken;
 
@@ -5385,7 +5514,7 @@ static int32_t recvmsg_stream(fd_entry_t *entry, struct kernel_msghdr *hdr, uint
         }
     }
     checked = iov_import(iov, hdr->msg_iov, (int)count, -1);
-    taken = checked < 0 ? (int32_t)checked : stream_readv(entry, iov, count, flags);
+    taken = checked < 0 ? (int32_t)checked : stream_readv_flags(entry, iov, count, flags, &mflags);
     if (iov != local) {
         kfree(iov);
     }
@@ -5394,7 +5523,7 @@ static int32_t recvmsg_stream(fd_entry_t *entry, struct kernel_msghdr *hdr, uint
     }
     hdr->msg_namelen = 0;
     hdr->msg_controllen = 0;
-    hdr->msg_flags = (unsigned int)flags & MSG_CMSG_CLOEXEC;
+    hdr->msg_flags = mflags | ((unsigned int)flags & MSG_CMSG_CLOEXEC);
     return msghdr_put(msg_ptr, hdr) != 0 ? -EFAULT : taken;
 }
 
@@ -5928,7 +6057,8 @@ static int32_t mmsg_send(unsigned long fd, uintptr_t vec, uint32_t vlen, unsigne
  * `vlen` headers at `vec`, at most MMSG_MAX, storing each message's count
  * in its header, as Linux's do_recvmmsg does. Each receive waits as the
  * socket's would, unless MSG_WAITFORONE, after which none waits once a
- * message has come. With the timeout `ts`, seconds and nanoseconds, the call
+ * message has come. A receive with MSG_OOB is the last, since one urgent byte
+ * is all there is. With the timeout `ts`, seconds and nanoseconds, the call
  * ends after the message during which it ran out, and `ts` is left the time
  * that remains, 0 once it has run out; as on Linux, it does not end a wait
  * for a message. Returns the messages received, the first error when none
@@ -5988,6 +6118,9 @@ static int32_t mmsg_recv(unsigned long fd, uintptr_t vec, uint32_t vlen, unsigne
             if (ts[0] == 0 && ts[1] == 0) {
                 break;
             }
+        }
+        if (flags & MSG_OOB) {
+            break;
         }
     }
     return done > 0 ? (int32_t)done : rc;
@@ -6271,12 +6404,14 @@ static int32_t socket_by_family(int call, fd_entry_t *e, const unsigned long *ar
  * a recv(2), or a recvfrom(2) with no address, that finds a TCP socket empty
  * and does not wait, by MSG_DONTWAIT or O_NONBLOCK: the answer is -EAGAIN.
  * Takes no lock. A range past user memory answers no, so that the call
- * itself fails it with -EFAULT first, as `do_recv` and `do_recvfrom` do.
+ * itself fails it with -EFAULT first, as `do_recv` and `do_recvfrom` do, and
+ * one with MSG_OOB does not look at the queue.
  */
 static int recv_finds_empty(int call, const unsigned long *args, const fd_entry_t *e)
 {
     if ((call != SC_RECV && (call != SC_RECVFROM || args[4] != 0)) || !e ||
-        e->type != FD_TYPE_SOCKET || !e->sock || !SOCKET_EMPTY(e->sock)) {
+        e->type != FD_TYPE_SOCKET || !e->sock || !SOCKET_EMPTY(e->sock) ||
+        ((int)args[3] & MSG_OOB)) {
         return 0;
     }
     return (((int)args[3] & MSG_DONTWAIT) || (e->ofd && (e->ofd->status_flags & OFD_NONBLOCK))) &&

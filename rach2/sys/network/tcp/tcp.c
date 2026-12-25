@@ -54,6 +54,7 @@
 #include "../../mm/usercopy.h"
 #include "../../panic.h"
 #include "../../proc/percpu.h"
+#include "../../fs/fowner.h"
 #include "../../timer.h"
 
 /*
@@ -1431,6 +1432,40 @@ static void tcp_count_end(int state)
     }
 }
 
+/** Whether `tcb` is in urgent mode: an urgent byte is queued or sent and not
+ * acknowledged, Linux's tcp_urg_mode. */
+static int tcp_urgent_mode(const struct tcb *tcb)
+{
+    return tcb->snd_una != tcb->snd_up;
+}
+
+/**
+ * Write the urgent pointer of the segment of `tcb` in `tcp_tx_buf` that starts
+ * at `seq`, once its flags are there, and set URG when it has one: in urgent
+ * mode, on every segment that starts before `snd_up`, one with no data among
+ * them, so that the peer hears of the byte though a closed window holds it
+ * back. The pointer is the distance to `snd_up`, the byte after the urgent one,
+ * as BSD and Linux count it and RFC 6093 has it, or, past the field's 16 bits,
+ * 0xFFFF while the segment is that near `snd_nxt`, as Linux's
+ * __tcp_transmit_skb.
+ */
+static void tcp_put_urgent(const struct tcb *tcb, uint32_t seq)
+{
+    uint32_t ahead = tcb->snd_up - seq, ptr = 0;
+
+    if (tcp_urgent_mode(tcb) && (int32_t)ahead > 0) {
+        if (ahead <= 0xFFFFu) {
+            ptr = ahead;
+        } else if ((int32_t)(seq + 0xFFFFu - tcb->snd_nxt) > 0) {
+            ptr = 0xFFFFu;
+        }
+    }
+    write16be(tcp_tx_buf + 18, (uint16_t)ptr);
+    if (ptr != 0) {
+        tcp_tx_buf[13] |= TCP_URG;
+    }
+}
+
 /**
  * Build and send a segment of `tcb` with no data, with the control `flags`
  * at sequence `seq`, without moving `snd_nxt` or arming a retransmission.
@@ -1459,7 +1494,7 @@ static int tcp_emit_flags(struct tcb *tcb, uint8_t flags, uint32_t seq)
     tcp_tx_buf[13] = flags;
     write16be(tcp_tx_buf + 14, tcp_wnd_field(tcb, flags));
     write16be(tcp_tx_buf + 16, 0);
-    write16be(tcp_tx_buf + 18, 0);
+    tcp_put_urgent(tcb, seq);
 
     if (flags & TCP_SYN) {
         tcp_tx_buf[20] = TCP_OPT_MSS;
@@ -1903,18 +1938,19 @@ static uint32_t tcp_pipe(const struct tcb *tcb)
  * turns it off, holds them while a short segment sent before is
  * unacknowledged, Minshall's form of the rule, which Linux's
  * tcp_minshall_check keeps (RFC 896; RFC 1122, 4.2.3.4). Nothing holds a
- * full segment, the data before a FIN, the data of a block with no socket,
- * or an output `push_once` allows. A cork with nothing in flight holds the
- * data for at most the larger of the retransmission timeout and 200 ms,
- * after which the timer sends it (`cork_due`), as Linux's zero-window probe
- * timer sends a corked segment, which tcp(7) calls the cork's ceiling.
+ * full segment, the data before a FIN, any data in urgent mode, the data of a
+ * block with no socket, or an output `push_once` allows. A cork with nothing in
+ * flight holds the data for at most the larger of the retransmission timeout
+ * and 200 ms, after which the timer sends it (`cork_due`), as Linux's
+ * zero-window probe timer sends a corked segment, which tcp(7) calls the cork's
+ * ceiling.
  */
 static int tcp_nagle_holds(struct tcb *tcb, uint32_t avail)
 {
     const struct socket *s = tcb->sock;
     uint32_t in_flight = tcb->snd_nxt - tcb->snd_una;
 
-    if (!s || avail >= tcb->snd_mss || tcb->fin_pending || tcb->push_once) {
+    if (!s || avail >= tcb->snd_mss || tcb->fin_pending || tcb->push_once || tcp_urgent_mode(tcb)) {
         return 0;
     }
     if (s->sockflags & SOCK_F_CORK) {
@@ -2008,7 +2044,7 @@ static int tcp_output(struct tcb *tcb)
         tcp_tx_buf[13] = TCP_ACK | TCP_PSH;
         write16be(tcp_tx_buf + 14, tcp_wnd_field(tcb, TCP_ACK));
         write16be(tcp_tx_buf + 16, 0);
-        write16be(tcp_tx_buf + 18, 0);
+        tcp_put_urgent(tcb, tcb->snd_nxt);
 
         ring_get(tcp_tx_buf + TCP_HDR_SIZE, tcb->send_buf, TCP_RING_SIZE, tcb->send_head, send_len);
 
@@ -2106,7 +2142,7 @@ static int tcp_resend(struct tcb *tcb, uint32_t seq, uint32_t most)
         tcp_tx_buf[13] = TCP_ACK | TCP_PSH;
         write16be(tcp_tx_buf + 14, tcp_wnd_field(tcb, TCP_ACK));
         write16be(tcp_tx_buf + 16, 0);
-        write16be(tcp_tx_buf + 18, 0);
+        tcp_put_urgent(tcb, seq);
 
         for (i = 0; i < send_len; i++) {
             tcp_tx_buf[TCP_HDR_SIZE + i] = tcb->send_buf[(from + i) & (TCP_RING_SIZE - 1)];
@@ -2446,7 +2482,7 @@ static uint32_t ring_from_user(struct tcb *tcb, uint32_t at, const uint8_t __use
 /** The bytes are copied before the bracket, since the copy may sleep for a
  * page: only the caller moves `send_tail`, and nobody reads the ring past
  * it. */
-int tcp_send(struct socket *sock, const uint8_t __user *buf, int len)
+int tcp_send(struct socket *sock, const uint8_t __user *buf, int len, int urgent)
 {
     struct tcb *tcb;
     uint32_t n, room, flags;
@@ -2471,6 +2507,9 @@ int tcp_send(struct socket *sock, const uint8_t __user *buf, int len)
     }
     flags = net_enter();
     tcb->send_tail += n;
+    if (urgent == TCP_SEND_URGENT || (urgent == TCP_SEND_URGENT_SHORT && n < (uint32_t)len)) {
+        tcb->snd_up = tcb->snd_nxt + (tcb->send_tail - tcb->send_head);
+    }
     tcp_output(tcb);
     socket_publish(sock);
     net_unlock(flags);
@@ -2934,7 +2973,7 @@ static int tcp_send_byte(struct tcb *tcb, uint32_t seq, uint32_t at)
     tcp_tx_buf[13] = TCP_ACK;
     write16be(tcp_tx_buf + 14, tcp_wnd_field(tcb, TCP_ACK));
     write16be(tcp_tx_buf + 16, 0);
-    write16be(tcp_tx_buf + 18, 0);
+    tcp_put_urgent(tcb, seq);
     tcp_tx_buf[TCP_HDR_SIZE] = tcb->send_buf[at & (TCP_RING_SIZE - 1)];
 
     write16be(tcp_tx_buf + 16, tcp_checksum(tcb->local_ip, tcb->remote_ip, tcp_tx_buf, seg_len));
@@ -2947,13 +2986,18 @@ static int tcp_send_byte(struct tcb *tcb, uint32_t seq, uint32_t at)
  * had, which it answers with its window whether or not that window would
  * take a byte. A probe that carried a byte at `snd_una` would be taken by a
  * receiver whose free space rounds down to a window of 0, and its answer,
- * past `snd_nxt`, would answer no probe. An empty ring sends nothing.
- * Returns what `tcp_emit_flags` returned, or 0 for nothing sent.
+ * past `snd_nxt`, would answer no probe. In urgent mode another goes first,
+ * at `snd_una`, as Linux's tcp_write_wakeup sends it: a peer that drops the
+ * old number unread still takes this one's urgent pointer. An empty ring sends
+ * nothing. Returns what `tcp_emit_flags` returned, or 0 for nothing sent.
  */
 static int tcp_send_zwp(struct tcb *tcb)
 {
     if (tcb->send_tail == tcb->send_ack)
         return 0;
+    if (tcp_urgent_mode(tcb) && tcb->snd_up - tcb->snd_una <= 0xFFFFu) {
+        (void)tcp_emit_flags(tcb, TCP_ACK, tcb->snd_una);
+    }
     return tcp_emit_flags(tcb, TCP_ACK, tcb->snd_una - 1u);
 }
 
@@ -3889,6 +3933,7 @@ int tcp_connect(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port)
     tcb->iss = tcp_isn(tcb);
     tcb->snd_nxt = tcb->iss;
     tcb->snd_una = tcb->iss;
+    tcb->snd_up = tcb->iss;
     tcb->recover = tcb->iss;
 
     sock->tcb = tcb;
@@ -4425,6 +4470,9 @@ int tcp_queue_bytes(struct socket *sock, int which, uint32_t *out)
     if (tcb && tcb->state != TCP_SYN_SENT && tcb->state != TCP_SYN_RCVD) {
         if (which == TCP_QUEUE_IN) {
             n = tcb->recv_buf ? tcb->recv_tail - tcb->recv_head : 0;
+            if (!(sock->sockflags & SOCK_F_OOBINLINE) && tcp_mark_from(tcb, tcb->recv_head) < n) {
+                n = tcp_mark_from(tcb, tcb->recv_head); /* a read stops there */
+            }
         } else if (tcb->state != TCP_CLOSED && tcb->state != TCP_TIME_WAIT) {
             /* A FIN is sent and unacknowledged in these three states. */
             fin = tcb->state == TCP_FIN_WAIT_1 || tcb->state == TCP_CLOSING ||
@@ -4611,6 +4659,9 @@ static void tcp_ack_data(struct tcb *tcb, uint32_t ack_num)
         if (tcb->retx_flags & TCP_SYN) {
             tcb->retx_flags = 0;
         }
+    }
+    if (tcb->snd_up - tcb->snd_una <= acked) {
+        tcb->snd_up = ack_num; /* the urgent byte is acknowledged */
     }
     tcb->snd_una = ack_num;
     tcp_sent_acked(tcb);
@@ -5539,6 +5590,7 @@ static void tcp_handshake_done(struct tcb *tcb, uint32_t ack_num, uint32_t windo
         return;
     }
     tcb->snd_una = ack_num;
+    tcb->snd_up = ack_num;
     tcb->snd_acked = !tcb->passive;
     tcb->retx_flags = 0;
     tcb->rto_due = 0;
@@ -5771,6 +5823,65 @@ static void tcp_take_peer_fin(struct tcb *tcb, uint32_t fin_seq)
 }
 
 /**
+ * Take the urgent pointer of a segment, which names the byte that stands at the
+ * count `at` in the receive ring of `tcb`, as Linux's tcp_check_urg. A byte
+ * before `recv_tail` came earlier, and a pointer to it says nothing new, nor
+ * does one no further on than the last. Any other is a new urgent byte, still
+ * to come, and the owner of the socket is owed a SIGURG for it at once, since
+ * its data may be held back by a closed window. An urgent byte before it, which
+ * the reader has come up to and not passed, leaves the stream here, so that the
+ * read which passes over the new one does not give the old one as data.
+ */
+static void tcp_urgent_pointer(struct tcb *tcb, uint32_t at)
+{
+    struct socket *sock = tcb->sock;
+
+    if ((int32_t)(at - tcb->recv_tail) < 0 ||
+        (tcb->urg_state != TCP_URG_NONE && (int32_t)(at - tcb->urg_at) <= 0)) {
+        return;
+    }
+    if (sock->owner) {
+        fown_owe_urgent(sock->owner);
+    }
+    if (tcb->urg_state != TCP_URG_NONE && tcb->urg_at == tcb->recv_head &&
+        !(sock->sockflags & SOCK_F_OOBINLINE) && tcb->recv_head != tcb->recv_tail) {
+        tcb->recv_head++;
+    }
+    tcb->urg_state = TCP_URG_AHEAD;
+    tcb->urg_at = at;
+}
+
+/**
+ * Take what the segment `data` of `len` bytes, `hdr_len` of them its header,
+ * says of urgent data on `tcb`, before its own data is queued, as Linux's
+ * tcp_urg does: its pointer, when it has URG, and the urgent byte an earlier or
+ * this pointer named, when the segment carries it, for MSG_OOB to read whether
+ * or not the ring has room for the segment. The pointer counts from the
+ * segment's start to the byte after the urgent one; 0 names the first byte.
+ */
+static void tcp_rx_urgent(struct tcb *tcb, const uint8_t *data, uint16_t hdr_len, uint16_t len)
+{
+    uint32_t ptr = read16be(data + 18), start, off;
+
+    if (!tcb->sock || (!(data[13] & TCP_URG) && tcb->urg_state != TCP_URG_AHEAD)) {
+        return;
+    }
+    /* where the segment's first byte stands in the ring */
+    start = tcb->recv_tail + (read32be(data + 4) - tcb->rcv_nxt);
+    if (data[13] & TCP_URG) {
+        tcp_urgent_pointer(tcb, start + ptr - (ptr != 0));
+    }
+    off = tcb->urg_at - start;
+    if (tcb->urg_state == TCP_URG_AHEAD && off < (uint32_t)(len - hdr_len)) {
+        tcb->urg_byte = data[hdr_len + off];
+        tcb->urg_state = TCP_URG_HERE;
+        socket_tcp_urgent(tcb->sock);
+    } else {
+        socket_publish(tcb->sock);
+    }
+}
+
+/**
  * Take a duplicate acknowledgement on `tcb`: in a fast recovery without
  * SACK ranges it adds a segment to the congestion window, for the one that
  * left the network (RFC 6582), and in either recovery lets the pump send;
@@ -5835,6 +5946,7 @@ static void tcp_rx_established(struct tcb *tcb, const uint8_t *data, uint16_t hd
         }
     }
 
+    tcp_rx_urgent(tcb, data, hdr_len, len);
     if (tcp_rx_closed_data(tcb, flags, seq, payload_len, ack_num)) {
         return;
     }
@@ -6162,6 +6274,7 @@ static void tcp_rx_syn(struct tcb *tcb, const struct tcp_seg *seg, uint32_t wind
     conn->iss = seg->reopens ? seg->isn : tcp_isn(conn);
     conn->snd_nxt = conn->iss;
     conn->snd_una = conn->iss;
+    conn->snd_up = conn->iss;
     conn->recover = conn->iss;
 
     sock->ns = tcb->ns;
@@ -6410,6 +6523,7 @@ static struct tcb *tcp_rx_tcb(struct tcb *tcb, struct tcp_seg *seg)
             }
         }
 
+        tcp_rx_urgent(tcb, data, hdr_len, len);
         if (tcp_rx_closed_data(tcb, flags, seq, payload_len, ack_num)) {
             break;
         }
@@ -6444,6 +6558,7 @@ static struct tcb *tcp_rx_tcb(struct tcb *tcb, struct tcp_seg *seg)
         const uint8_t *payload = data + hdr_len;
         int needs_ack = 0, queued = 1;
 
+        tcp_rx_urgent(tcb, data, hdr_len, len);
         if (tcp_rx_closed_data(tcb, flags, seq, payload_len, ack_num)) {
             break;
         }

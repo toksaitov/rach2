@@ -1059,10 +1059,11 @@ static int tcp_dead_error(struct tcb *tcb, int fallback)
  * (net/core/stream.c:63-67), and tcp_sendmsg_locked waits there in every
  * state but ESTABLISHED and CLOSE_WAIT (net/ipv4/tcp.c:1106-1111).
  */
-int socket_tcp_send(struct socket *sock, const uint8_t __user *buf, int len, uint64_t deadline)
+int socket_tcp_send(struct socket *sock, const uint8_t __user *buf, int len, int urgent,
+                    uint64_t deadline)
 {
     for (;;) {
-        int rc, sent = tcp_send(sock, buf, len);
+        int rc, sent = tcp_send(sock, buf, len, urgent);
 
         if (sent == TCP_SEND_CONNECTING) {
             if (sock->tcb->so_error != 0) {
@@ -1303,8 +1304,49 @@ int socket_tcp_copy(const struct socket *sock, uint32_t off, uint8_t __user *buf
 
 void socket_tcp_take(struct socket *sock, uint32_t n)
 {
-    sock->tcb->recv_head += n;
+    struct tcb *tcb = sock->tcb;
+
+    tcb->recv_head += n;
+    if (tcp_mark_from(tcb, tcb->recv_head) == TCP_NO_MARK) {
+        tcb->urg_state = TCP_URG_NONE; /* the read has passed the mark */
+    }
     socket_publish(sock);
+}
+
+void socket_tcp_urgent(struct socket *sock)
+{
+    socket_publish(sock);
+    wq_wake(&sock->waiters, WQ_DATA);
+}
+
+/** The order of the tests is Linux's tcp_recv_urg's, after tcp_recvmsg_locked's
+ * of a listener: with no urgent byte to read, -EINVAL comes before the end of
+ * the connection. */
+int socket_tcp_oob(struct socket *sock, int peek, uint8_t *byte)
+{
+    struct tcb *tcb = sock->tcb;
+
+    if (sock->listening) {
+        return -ENOTCONN;
+    }
+    if (!tcb || (sock->sockflags & SOCK_F_OOBINLINE) || tcb->urg_state == TCP_URG_NONE ||
+        tcb->urg_state == TCP_URG_TAKEN) {
+        return -EINVAL;
+    }
+    if (tcb->state == TCP_CLOSED && !tcb->fin_received) {
+        return -ENOTCONN;
+    }
+    if (tcb->urg_state == TCP_URG_HERE) {
+        *byte = tcb->urg_byte;
+        if (!peek) {
+            tcb->urg_state = TCP_URG_TAKEN;
+            socket_publish(sock);
+        }
+        return 1;
+    }
+    return tcb->state == TCP_CLOSED || tcb->fin_received || (sock->shutdown & SOCK_RCV_SHUTDOWN)
+               ? 0
+               : SOCK_EAGAIN;
 }
 
 /** A byte past every recorded end, which the table's invariant rules out, is
@@ -1404,10 +1446,22 @@ static short socket_dgram_poll(struct socket *sock, short events)
     return revents;
 }
 
+/** Whether the stream `sock` with a block has a byte that a read takes: an
+ * urgent byte alone at the head is none, which a read passes over and then
+ * waits, unless SO_OOBINLINE has it read with the others. */
+static int stream_has_input(const struct socket *sock)
+{
+    const struct tcb *tcb = sock->tcb;
+    uint32_t queued = tcb->recv_tail - tcb->recv_head;
+
+    return queued > 1u || (queued == 1u && ((sock->sockflags & SOCK_F_OOBINLINE) ||
+                                            tcp_mark_from(tcb, tcb->recv_head) != 0));
+}
+
 /**
  * What the stream `sock` answers a poll now, for its `ready`: every event it
- * is ready for among POLLIN, POLLRDHUP, POLLOUT, POLLHUP and POLLERR, and
- * SOCK_READY_EMPTY. The caller is one `ready_store` allows.
+ * is ready for among POLLIN, POLLPRI, POLLRDHUP, POLLOUT, POLLHUP and POLLERR,
+ * and SOCK_READY_EMPTY. The caller is one `ready_store` allows.
  *
  * A listener is ready for input when a connection waits to be accepted. A
  * stream with no block, never connected or disconnected by a shutdown in
@@ -1418,13 +1472,14 @@ static short socket_dgram_poll(struct socket *sock, short events)
  * as its sk_shutdown counts them: the receiving half by SHUT_RD or the
  * peer's FIN, both by a closed or reset connection. A receiving half shut adds
  * POLLIN and POLLRDHUP, since a receive answers at once, and both halves
- * shut, or a closed connection, add POLLHUP. Bytes buffered add POLLIN. A
- * sending half shut adds POLLOUT past the handshake, since a send fails at
- * once, and nothing in SYN_RCVD, whose send waits; otherwise
- * POLLOUT comes only in a sending state with send-ring room free, so a
- * poll-then-send loop blocks instead of spinning on a full ring. A
- * recorded error adds POLLERR and POLLOUT, so a non-blocking connect
- * polled for POLLOUT wakes and reads SO_ERROR.
+ * shut, or a closed connection, add POLLHUP. Bytes a read takes add POLLIN
+ * (`stream_has_input`). An urgent byte that has come and MSG_OOB has not taken
+ * adds POLLPRI until a read has passed its mark. A sending half shut adds
+ * POLLOUT past the handshake, since a send fails at once, and nothing in
+ * SYN_RCVD, whose send waits; otherwise POLLOUT comes only in a sending state
+ * with send-ring room free, so a poll-then-send loop blocks instead of spinning
+ * on a full ring. A recorded error adds POLLERR and POLLOUT, so a non-blocking
+ * connect polled for POLLOUT wakes and reads SO_ERROR.
  *
  * SOCK_READY_EMPTY is set where no byte is queued and `socket_tcp_empty`
  * answers SOCK_EAGAIN: the receiving half open and no error.
@@ -1460,9 +1515,14 @@ static uint32_t stream_ready(const struct socket *sock)
     if (shut & SOCK_RCV_SHUTDOWN) {
         ready |= POLLIN | POLLRDHUP;
     }
-    if (tcb->recv_tail != tcb->recv_head) {
+    if (stream_has_input(sock)) {
         ready |= POLLIN;
-    } else if (!(shut & SOCK_RCV_SHUTDOWN) && tcb->so_error == 0 && tcb->state != TCP_LISTEN) {
+    }
+    if (tcb->urg_state == TCP_URG_HERE) {
+        ready |= POLLPRI;
+    }
+    if (tcb->recv_tail == tcb->recv_head && !(shut & SOCK_RCV_SHUTDOWN) && tcb->so_error == 0 &&
+        tcb->state != TCP_LISTEN) {
         ready |= SOCK_READY_EMPTY;
     }
     if (shut & SOCK_SEND_SHUTDOWN) {

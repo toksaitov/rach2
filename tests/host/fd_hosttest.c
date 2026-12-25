@@ -6,6 +6,7 @@
  * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: tests/host/compat/vfs_name_none.c
  * host-deps: rach2/sys/fs/fd.c rach2/sys/lib/kstring.c
+ * host-deps: tests/host/compat/fown_none.c
  * host-deps: rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: rach2/sys/lib/rcu.c rach2/sys/lib/rbtree.c
