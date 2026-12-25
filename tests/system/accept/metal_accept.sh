@@ -320,13 +320,14 @@ CMDLINE=$(run 'cat /proc/cmdline')
 MOUNTS=$(run 'cat /proc/mounts')
 ROOT_TYPE=$(printf '%s\n' "$MOUNTS" | awk '$2 == "/" { print $3 }')
 case "$ROOT_TYPE" in
-    ext2|krffs) ;;
+    ext[234]|krffs) ;;
     *) echo 'metal-accept: the mount table has no supported root type' >&2; exit 1 ;;
 esac
+# The word ext2 names the driver, which mounts the type the volume is of.
 case " $CMDLINE " in
-    *' rach2.rootfstype=ext2 '*|*' rach2.root=ext2 '*)
-        [ "$ROOT_TYPE" = ext2 ] || {
-            echo 'metal-accept: the requested ext2 root is not mounted' >&2
+    *' rach2.rootfstype=ext'[234]' '*|*' rach2.root=ext2 '*)
+        [ "$ROOT_TYPE" != krffs ] || {
+            echo 'metal-accept: the requested ext2, ext3 or ext4 root is not mounted' >&2
             exit 1
         }
         ;;
@@ -669,29 +670,29 @@ else
     esac
 fi
 
-# ---- the ext2 root, once the installer has made it: the mount table has it
-#      writable on the third partition, the boot came from the candidate
-#      slot, the boot log shows either no check or a clean one, and the
-#      volume takes a write that survives a sync. A boot after a power cut
-#      checks the root and records `ext2: check: clean`; a check that found
-#      lost blocks, orphans or a fault is the failure. A krffs root in the
-#      mount table skips this row. ----
-if [ "$ROOT_TYPE" = ext2 ]; then
+# ---- the ext root, once the installer has made it: the mount table has it
+#      writable on the third partition as ext2, ext3 or ext4, the boot came
+#      from the candidate slot, the boot log shows either no check or a
+#      clean one, and the volume takes a write that survives a sync. A boot
+#      after a power cut checks a root without a journal and records `ext2:
+#      check: clean`; a check that found lost blocks, orphans or a fault is
+#      the failure. A krffs root in the mount table skips this row. ----
+if [ "$ROOT_TYPE" != krffs ]; then
     OUT="$MOUNTS"
     case "$OUT" in
-        *"/dev/disk0p3 / ext2 rw,relatime"*) note "the ext2 root is mounted writable from /dev/disk0p3" ;;
-        *) bad "the ext2 root is not the mounted root: $OUT" ;;
+        *"/dev/disk0p3 / $ROOT_TYPE rw,relatime"*) note "the $ROOT_TYPE root is mounted writable from /dev/disk0p3" ;;
+        *) bad "the $ROOT_TYPE root is not the mounted root: $OUT" ;;
     esac
     OUT="$(run 'bootctl status')"
     case "$OUT" in
-        *"booted: candidate"*) note "the ext2 root boot came from the candidate slot" ;;
-        *) bad "the ext2 root boot did not come from the candidate slot: $OUT" ;;
+        *"booted: candidate"*) note "the $ROOT_TYPE root boot came from the candidate slot" ;;
+        *) bad "the $ROOT_TYPE root boot did not come from the candidate slot: $OUT" ;;
     esac
     if [ -s "$BOOTLOG_OUT" ] && grep -q "ext2: check" "$BOOTLOG_OUT"; then
         if ! grep 'ext2: check' "$BOOTLOG_OUT" | grep -v 'ext2: check: clean$' >/dev/null; then
-            note "the ext2 root was checked at this boot and found clean; it was not unmounted the time before"
+            note "the $ROOT_TYPE root was checked at this boot and found clean; it was not unmounted the time before"
         else
-            bad "the ext2 root's check found a fault: $(grep 'ext2: check' "$BOOTLOG_OUT" | head -1)"
+            bad "the $ROOT_TYPE root's check found a fault: $(grep 'ext2: check' "$BOOTLOG_OUT" | head -1)"
         fi
     fi
     # The file is read back through the same cache; that the bytes reached
@@ -701,12 +702,12 @@ if [ "$ROOT_TYPE" = ext2 ]; then
     # shellcheck disable=SC2016 # the machine expands these, not this script
     OUT="$(run 'f=$(mktemp /root/accept.XXXXXX) && trap '"'"'rm -f "$f"'"'"' EXIT && echo accept > "$f" && sync && cat "$f"')"
     if [ "$OUT" = "accept" ]; then
-        note "the ext2 root takes a file and gives it back"
+        note "the $ROOT_TYPE root takes a file and gives it back"
     else
-        bad "the ext2 root did not take a write: $OUT"
+        bad "the $ROOT_TYPE root did not take a write: $OUT"
     fi
 else
-    note "the mount table identifies a krffs root; no ext2 root row"
+    note "the mount table identifies a krffs root; no ext root row"
 fi
 
 note "scratch: the image row uses a temporary file on the root"

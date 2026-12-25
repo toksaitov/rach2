@@ -1105,7 +1105,7 @@
     },
     {
       "case_id": "machine.metal.installed-readonly",
-      "behavior": "the rows of metal_accept.sh that read the command line, the disk and the ext2 root, run on a small installed disk: a root with huge_file, a read-only-compatible feature the driver does not know and so mounts read-only, fails the rows",
+      "behavior": "the rows of metal_accept.sh that read the command line, the disk and the ext2 root, run on a small installed disk: a root with huge_file and no journal, which is ext4 and mounted read-only, fails the rows",
       "units": ["metal", "tests/system/accept/installed_test.sh"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
@@ -1163,12 +1163,12 @@
         {"assertion_id": "no-diagnostic", "checks": "the console has no `rach2.diskdiag`", "source": "scenario"},
         {
           "assertion_id": "mounted",
-          "checks": "the mount table has `/dev/disk0p3 / ext2 ro,relatime`",
+          "checks": "the mount table has `/dev/disk0p3 / ext4 ro,relatime`",
           "source": "scenario"
         },
         {
           "assertion_id": "refused",
-          "checks": "the rows fail with `FAIL: the ext2 root is not the mounted root:`",
+          "checks": "the rows fail with `FAIL: the ext4 root is not the mounted root:`",
           "source": "scenario"
         }
       ],

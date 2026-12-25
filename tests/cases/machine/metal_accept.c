@@ -12,6 +12,7 @@
 #include "metal_accept.h"
 #include "fileio.h"
 #include "sha256.h"
+#include "../../../rach2/sys/fs/extsuper.h"
 #include <limits.h>
 #include <sys/stat.h>
 
@@ -343,14 +344,14 @@ static int root(struct acceptance *a)
             break;
         p++;
     }
-    if (strcmp(a->root_type, "ext2") != 0 && strcmp(a->root_type, "krffs") != 0) {
+    if (!extsuper_named(a->root_type) && strcmp(a->root_type, "krffs") != 0) {
         message(a, 1, "the mount table has no supported root type");
         return 0;
     }
-    if ((strstr(a->cmdline, "rach2.rootfstype=ext2") != NULL ||
+    if ((strstr(a->cmdline, "rach2.rootfstype=ext") != NULL ||
          strstr(a->cmdline, "rach2.root=ext2") != NULL) &&
-        strcmp(a->root_type, "ext2") != 0) {
-        message(a, 1, "the requested ext2 root is not mounted");
+        !extsuper_named(a->root_type)) {
+        message(a, 1, "the requested ext2, ext3 or ext4 root is not mounted");
         return 0;
     }
     for (i = 0; disk_options[i] != NULL; i++)
@@ -596,7 +597,7 @@ static void block_lag(struct acceptance *a)
     free(text);
 }
 
-/** Judge partition publication and an installed ext2 root. */
+/** Judge partition publication and an installed root of ext2, ext3 or ext4. */
 static void partitions(struct acceptance *a)
 {
     char *nodes, *slots, *text;
@@ -644,26 +645,29 @@ static void partitions(struct acceptance *a)
         block_lag(a);
     }
     free(nodes);
-    if (strcmp(a->root_type, "ext2") == 0) {
-        message(a, strstr(a->mounts, "/dev/disk0p3 / ext2 rw,relatime") == NULL,
-                "the ext2 root is mounted writable from /dev/disk0p3");
+    if (extsuper_named(a->root_type)) {
+        char mounted[80];
+
+        snprintf(mounted, sizeof(mounted), "/dev/disk0p3 / %s rw,relatime", a->root_type);
+        message(a, strstr(a->mounts, mounted) == NULL,
+                "the %s root is mounted writable from /dev/disk0p3", a->root_type);
         message(a, strstr(slots, "booted: candidate") == NULL,
-                "the ext2 root boot came from the candidate slot");
+                "the %s root boot came from the candidate slot", a->root_type);
         if (strstr(a->bootlog, "ext2: check") != NULL) {
             const char *p = a->bootlog;
             while ((p = strstr(p, "ext2: check")) != NULL) {
                 if (strncmp(p, "ext2: check: clean", 17) != 0)
-                    message(a, 1, "the ext2 root's check found a fault");
+                    message(a, 1, "the %s root's check found a fault", a->root_type);
                 p++;
             }
         }
         expect(a,
                "f=$(mktemp /root/accept.XXXXXX) && trap 'rm -f \"$f\"' EXIT && "
                "echo accept > \"$f\" && sync && cat \"$f\"",
-               "accept", "the ext2 root takes a file and gives it back",
-               "the ext2 root did not take a write");
+               "accept", "the root takes a file and gives it back",
+               "the root did not take a write");
     } else
-        message(a, 0, "the mount table identifies a krffs root; no ext2 root row");
+        message(a, 0, "the mount table identifies a krffs root; no ext root row");
     free(slots);
 }
 
