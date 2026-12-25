@@ -23540,7 +23540,9 @@ static int synth_sysvipc_dirent(int n, char *name, uint64_t *ino, uint8_t *dtype
  * as `synth_dirent_at` lists it: the named mounts on `dev`, the descriptors'
  * links, the directories of synthfs's table present now and the devices of
  * devfs. A fresh devtmpfs lists none of the system /dev's named mounts, as
- * its lookup (`vfs_leaf_mount`) finds none of them. */
+ * its lookup (`vfs_leaf_mount`) finds none of them. A mount may come or go
+ * between two looks at them, so they are counted only once the `n`th is not
+ * there, and no further than `n`. */
 static int synth_dev_dirent(const struct vfs_mount *dev, int n, char *name, uint64_t *ino,
                             uint8_t *dtype)
 {
@@ -23550,14 +23552,14 @@ static int synth_dev_dirent(const struct vfs_mount *dev, int n, char *name, uint
     uint64_t mino = 0;
     int i, named = 0;
 
-    while (dev && vfs_named_mount(dev, named, NULL, NULL)) {
-        named++;
-    }
-    if (n < named && vfs_named_mount(dev, n, dn, &mino)) {
+    if (dev && vfs_named_mount(dev, n, dn, &mino)) {
         synth_name_put(name, dn);
         *ino = mino;
         *dtype = DT_DIR;
         return 1;
+    }
+    while (dev && named < n && vfs_named_mount(dev, named, NULL, NULL)) {
+        named++;
     }
     n -= named;
     if (n < 4) {

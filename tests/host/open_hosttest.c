@@ -45,6 +45,9 @@
  *   the type's `readdir` for a failed mount's or a removed directory's
  *   error, and the seeks of such a directory up to its volume's largest
  *   file offset and past it;
+ * - a listing of /dev while a mount named on it goes, before any look the
+ *   listing takes at the mounts (`dev_listing_unmount`, which
+ *   `--dev-listing-only` runs alone);
  * - an open of /proc/PID/fd/N for a device opened through a device node of
  *   a mounted type while another thread closes descriptor N, the device's
  *   last;
@@ -2900,13 +2903,14 @@ static struct vfs_mount *cwd_mnt_recorded;
 static void *cwd_node_recorded;
 
 /** Close the descriptor of a /proc directory that the followed stat's row
- * closes as the stat runs; fail the row for any other lookup. */
+ * closes as the stat runs; nothing in the rows that follow a descriptor's link
+ * (`proc_links`); fail the row for any other lookup. */
 static void resolve_closes(const struct vpath *vp)
 {
     if (stat_closed_fd >= 0 && vp->kind == VNODE_PROC_FD_DIR) {
         stat_owner_closes();
     } else {
-        check(0, "unexpected /proc lookup");
+        check(proc_links, "unexpected /proc lookup");
     }
 }
 
@@ -4556,6 +4560,72 @@ static void dir_wide_rows(void)
     row_end();
 }
 
+/* The mounts named on /dev, and the looks at them before the last one goes,
+ * for `dev_listing_unmount`. */
+static int dev_mounts;
+static int dev_looks;
+
+/** vfs.c's: the `n`th mount named on /dev, each `shm`, the last of which goes
+ * once `dev_looks` looks have been taken. */
+int vfs_named_mount(const struct vfs_mount *parent, int n, char name[VFS_NAME_MAX + 1],
+                    uint64_t *ino)
+{
+    (void)parent;
+    if (dev_looks-- == 0) {
+        dev_mounts--;
+    }
+    if (n >= dev_mounts) {
+        return 0;
+    }
+    if (ino) {
+        k_strncpy(name, "shm", VFS_NAME_MAX);
+        *ino = 1;
+    }
+    return 1;
+}
+
+/** devfs.c's: no device to list. */
+int devfs_dirent(int n, char *name, uint32_t *ino)
+{
+    (void)n;
+    (void)name;
+    (void)ino;
+    return 0;
+}
+
+/** synthfs.c's: no directory in the table of /dev. */
+int synth_dev_dir_count(void)
+{
+    return 0;
+}
+
+/**
+ * The first and the second entry of /dev past "." and ".." with two mounts
+ * named on it, of which the last goes before the first look the listing takes
+ * at them, or before a later one: each entry is a mount or one of the
+ * descriptors' links, which follow the mounts, and never one before those.
+ */
+static void dev_listing_unmount(void)
+{
+    char name[SYNTH_DIRENT_NAME];
+    uint64_t ino;
+    uint8_t dtype;
+    int looks, n;
+
+    proc_links = 1;
+    for (looks = 0; looks < 8; looks++) {
+        for (n = 0; n < 2; n++) {
+            dev_mounts = 2;
+            dev_looks = looks;
+            check(synth_dev_dirent(&mount, n, name, &ino, &dtype) == 1 &&
+                      (__builtin_strcmp(name, "shm") == 0 ||
+                       (n == 1 && __builtin_strcmp(name, "fd") == 0)),
+                  "an entry of /dev while a mount goes is a mount or the first past them");
+        }
+    }
+    proc_links = 0;
+}
+
 /** The close of the device row's device, its description's last. */
 static void dev_close(fd_entry_t *e)
 {
@@ -6046,6 +6116,11 @@ int main(int argc, char **argv)
         printf("open-hosttest: mknod policy: %s\n", failures ? "fail" : "pass");
         return failures != 0;
     }
+    if (argc == 2 && __builtin_strcmp(argv[1], "--dev-listing-only") == 0) {
+        dev_listing_unmount();
+        printf("open-hosttest: listing of /dev: %s\n", failures ? "fail" : "pass");
+        return failures != 0;
+    }
     if (argc == 2 && __builtin_strcmp(argv[1], "--attribute-open-only") == 0) {
         truncation();
         read_only_order();
@@ -6067,6 +6142,7 @@ int main(int argc, char **argv)
     offset_seek_waits();
     log_seek_range();
     dir_wide_rows();
+    dev_listing_unmount();
     device_reopen_closed();
     file_locked_orders();
     file_locked_mount_rmdir();
