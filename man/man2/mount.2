@@ -726,7 +726,8 @@ without
 .Dv MS_RDONLY
 is
 .Er EINVAL
-on a volume with changes to replay, and else mounts it read-only.
+on a volume with changes to replay, and else mounts one with a journal
+read-only.
 .Pp
 A file's new data is on the disk before the commit that names its blocks,
 which Linux calls
