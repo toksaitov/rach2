@@ -617,15 +617,15 @@ static int map_zero(struct ext2_mount *em, const struct ext2_node *n, uint32_t b
             return ext2_write_owned(em, owner, off, 0, em->block_size,
                                     WRITE_LEVEL(level) | WRITE_THROUGH);
         }
-        rc = ext2_write_bytes(em, off, 0, em->block_size, 0);
-        return rc != 0 ? rc : ext2_write_bytes(em, off, head, sizeof(head), WRITE_THROUGH);
+        return ext2_write_headed(em, off, head, sizeof(head), WRITE_THROUGH);
     }
     if (em->dev->flags & BLOCK_WRITE_FAILED) {
         return -EROFS;
     }
-    rc = ext2_write_owned(em, owner, off, 0, em->block_size, level ? WRITE_KIND(READ_MAP) : 0);
-    if (rc == 0 && !level && !owner) {
-        rc = ext2_write_bytes(em, off, head, sizeof(head), 0);
+    if (level || owner) {
+        rc = ext2_write_owned(em, owner, off, 0, em->block_size, level ? WRITE_KIND(READ_MAP) : 0);
+    } else {
+        rc = ext2_write_headed(em, off, head, sizeof(head), 0);
     }
     for (blk = off >> BCACHE_BLOCK_SHIFT;
          rc == 0 && blk <= (off + em->block_size - 1) >> BCACHE_BLOCK_SHIFT; blk++) {

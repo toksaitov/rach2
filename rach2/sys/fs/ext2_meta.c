@@ -712,9 +712,28 @@ static int write_unsealed(const struct ext2_mount *em, int kind)
     return em->journal && em->csum.on && sealed[kind];
 }
 
+/* The bytes `write_run` has yet to write: `left` from `src`, then zeros. */
+struct write_bytes {
+    const uint8_t *src;
+    uint32_t left;
+};
+
+/** Move the next `len` bytes of `from` to `to`. */
+static void bytes_take(struct write_bytes *from, uint8_t *to, uint32_t len)
+{
+    uint32_t n = from->left < len ? from->left : len;
+
+    if (n > 0) {
+        k_memcpy(to, from->src, n);
+        from->src += n;
+        from->left -= n;
+    }
+    k_memset(to + n, 0, len - n);
+}
+
 /**
- * Copy `len` bytes from `src`, or zeros for NULL, to byte offset `off` of the
- * volume, written the way `sync` says (WRITE_THROUGH and the rest), or left
+ * Write the next `len` bytes of `from` to byte offset `off` of the volume,
+ * the way `sync` says (WRITE_THROUGH and the rest), or left
  * dirty with 0, tagged as a block of inode `owner` alone when that is nonzero
  * (`bcache_dirty_owned`), for a data or pointer block of a file, and as shared
  * otherwise, which clears a tag a freed block kept. A pointer block that gains
@@ -752,10 +771,9 @@ static int write_unsealed(const struct ext2_mount *em, int kind)
  * record (`write_unsealed`): it goes by `ext2_meta_get` and `ext2_meta_put`. 0,
  * or -errno.
  */
-int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const void *src,
+static int write_run(struct ext2_mount *em, uint32_t owner, uint64_t off, struct write_bytes *from,
                      uint32_t len, int sync)
 {
-    const uint8_t *in = src;
     int level = (sync >> 4) & 15, kind = (sync >> 8) & 15;
     int logged = em->journal && !file_data(owner, level, kind);
     int rc = 0;
@@ -802,12 +820,7 @@ int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const 
             bcache_release(b);
             break;
         }
-        if (in) {
-            k_memcpy(b->data + at, in, take);
-            in += take;
-        } else {
-            k_memset(b->data + at, 0, take);
-        }
+        bytes_take(from, b->data + at, take);
         b->checked &= ~checked_sectors(at, take);
         (void)ext2_writeback_copy(em, off, b->data + at, take, 1);
         later = sync == WRITE_DURABLE && !logged && !ext2_em_strict(em);
@@ -873,6 +886,34 @@ int ext2_write_unnamed(struct ext2_mount *em, uint64_t off, const void *src, uin
     }
     bcache_release(b);
     return rc;
+}
+
+/** Write `len` bytes from `src`, or zeros for NULL, to byte offset `off` of
+ * the volume for inode `owner`, or 0, the way `sync` says (`write_run`). */
+int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const void *src,
+                     uint32_t len, int sync)
+{
+    struct write_bytes from;
+
+    from.src = src;
+    from.left = src ? len : 0;
+    return write_run(em, owner, off, &from, len, sync);
+}
+
+/**
+ * Write the block at byte `off` of the volume, which no one file owns, whole:
+ * the `len` bytes at `head`, at most a block's, and zeros behind them, the way
+ * `sync` says (`write_run`). They go in while the buffer is held once, so that
+ * no write of it by another program takes the zeros without the head to the
+ * device, where a pointer may name the block already.
+ */
+int ext2_write_headed(struct ext2_mount *em, uint64_t off, const void *head, uint32_t len, int sync)
+{
+    struct write_bytes from;
+
+    from.src = head;
+    from.left = len;
+    return write_run(em, 0, off, &from, em->block_size, sync);
 }
 
 /** `ext2_write_owned` of a block no one file owns: an inode table, a bitmap, a

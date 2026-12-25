@@ -15,7 +15,8 @@
 # package that debs.sha256 there pins, in vendor/gnu/downloads, is checked
 # here, staged with the tree and unpacked by the job, since the machine runs
 # no builder guest to build it. GNU_XFW does the same for the rebuilt
-# libxfce4windowing (libxfce4windowing/Readme.md).
+# libxfce4windowing (libxfce4windowing/Readme.md). GNU_ROOT_TYPE is the type
+# of the image's file system, ext2 unless it is ext3 or ext4.
 # GNU_MANIFEST names the manifest the image is staged from,
 # krffs/manifests/os-real-gnu.manifest unless given; the gnu-test image's is
 # that one less /src, which mk/gnu-image.mk writes under build/. It stages the
@@ -366,6 +367,7 @@ GNU_DESKTOP_DEFAULT='${GNU_DESKTOP_DEFAULT:-}'
 GNU_DESKTOP_AUTOSTART='${GNU_DESKTOP_AUTOSTART:-}'
 GNU_PORTAL_WLR='${GNU_PORTAL_WLR:-}'
 GNU_XFW='${GNU_XFW:-}'
+GNU_ROOT_TYPE='${GNU_ROOT_TYPE:-ext2}'
 GNU_TEST_PRODUCTS='${GNU_TEST_PRODUCTS:+1}'
 RACH2_PATH_MAP='${RACH2_PATH_MAP:-}'
 MUSL_CRYPT_SRC='$MUSL_CRYPT_SRC'
