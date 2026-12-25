@@ -11743,6 +11743,7 @@ static const struct {
     {"--new-names-only", newname_rows},
     {"--links-crossed-only", async_links_crossed_row},
     {"--kept-names-only", kept_rows},
+    {"--lost-names-only", kept_lost_rows},
 };
 
 /* The rows that walk a stop after each write, which run the longest: about

@@ -12,14 +12,18 @@
 
 static unsigned char *newname_before; /* the medium when a capture began */
 static int newname_stops; /* judge what a stop of the kernel leaves, no cut of the power */
+static int newname_freed; /* a row takes a file's last name: allow the last two findings below */
 
 /* What e2fsck may repair after a cut: the counts and bitmaps, and an inode
  * without a name, which a make leaves whose inode is written first and a
- * removal whose name is. That a file keeps a name the rows look at. */
+ * removal whose name is. That a file keeps a name the rows look at. The last
+ * two are of a file whose names are gone: its pointers are cleared and
+ * `i_blocks` is not lowered yet, or its count is 0 and it is not freed yet. */
 static const char *const newname_findings[] = {
-    "Free inodes count wrong",  "Free blocks count wrong",  "Directories count wrong",
-    "Block bitmap differences", "Inode bitmap differences", "Inode # ref count is",
-    "Unattached inode",         "Unconnected directory",    "'..' in ...",
+    "Free inodes count wrong",  "Free blocks count wrong",        "Directories count wrong",
+    "Block bitmap differences", "Inode bitmap differences",       "Inode # ref count is",
+    "Unattached inode",         "Unconnected directory",          "'..' in ...",
+    "Inode #, i_blocks is",     "Deleted inode # has zero dtime",
 };
 
 /* What a stop leaves beside them: a file whose names are gone and whose
@@ -119,7 +123,8 @@ static int newname_state_ok(const unsigned char *m, int (*named)(void))
               ? findings_among(newname_stop_findings,
                                sizeof(newname_stop_findings) / sizeof(newname_stop_findings[0]))
               : findings_among(newname_findings,
-                               sizeof(newname_findings) / sizeof(newname_findings[0])));
+                               sizeof(newname_findings) / sizeof(newname_findings[0]) -
+                                   (newname_freed ? 0 : 2)));
     if (ok) {
         use_image(path, wbytes);
         ok = mount_ro() == 0 && named();

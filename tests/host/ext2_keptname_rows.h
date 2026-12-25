@@ -212,6 +212,115 @@ static int kept_apart(void)
     return rc;
 }
 
+/* How `kept_lost_row` takes a name of its file: its last one, by an unlink,
+ * by one while a description has it open, or by a rename over it; or one of
+ * two. */
+enum { LOST_LAST, LOST_OPEN, LOST_OVER, LOST_ONE };
+
+/** Whether "/a/x" is there and leads to the file that had the name or to the
+ * one renamed over it, whole. */
+static int kept_over(void)
+{
+    unsigned char first = 0;
+    int err, got;
+    void *n = walk("/a/x", &err);
+
+    got = n ? read_at(n, &first, 1, 0) : -1;
+    if (n) {
+        OPS->put(&mnt, n);
+    }
+    return got == 1 && (first == 'b' ? newname_is("/a/x", 1) : kept_whole());
+}
+
+/** Make the files of `kept_lost_row` in `a` and `b`, on the medium, with
+ * nothing left for a removal to wait for, and the inode of "x" in another
+ * table block than theirs, beside that of "log". 0, or an error. */
+static int kept_lost_files(void *a, void *b, uint32_t bytes, int how)
+{
+    int err, rc = a && b ? newname_file(a, "y", 1) : -EINVAL;
+    void *f;
+
+    rc = rc == 0 ? kept_apart() : rc;
+    rc = rc == 0 ? newname_file(a, "x", 0) : rc;
+    rc = rc == 0 ? newname_file(b, "log", 2) : rc;
+    f = rc == 0 ? walk("/a/x", &err) : 0;
+    rc = f ? write_at(f, kept_data(), bytes, 0) : -EINVAL;
+    newname_put_dir(f);
+    rc = rc == 0 && how == LOST_ONE ? newname_link("/a/x", b, "x") : rc;
+    rc = rc == 0 ? OPS->sync(&mnt) : rc;
+    rc = rc == 0 ? OPS->unlink(&mnt, mnt.root, "f0") : rc;
+    return rc == 0 ? OPS->sync(&mnt) : rc;
+}
+
+/**
+ * A file of `bytes` that loses a name as `how` says, and then a sync. With
+ * `pending` a byte written to it waits in the file-write batch meanwhile and a
+ * description has it open, and before the sync comes an fsync of the file
+ * beside it in the inode table, of which the mode alone has changed: it writes
+ * nothing before the table block that would have the disk flushed. No state
+ * has the name on a file cut short, on an inode freed or on one whose count is
+ * below its names.
+ */
+static void kept_lost_row(uint32_t bytes, int how, int pending, const char *what)
+{
+    void *a = 0, *b = 0, *f = 0, *g = 0, *h = 0, *y = 0;
+    struct vfs_stat st;
+    int rc, err;
+
+    kept_bytes = bytes;
+    newname_freed = 1;
+    if (flush_row_mount()) {
+        a = newname_dir(mnt.root, "a", "/a");
+        b = newname_dir(mnt.root, "b", "/b");
+        rc = kept_lost_files(a, b, bytes, how);
+        y = rc == 0 ? walk("/a/y", &err) : 0;
+        rc = y ? newname_fsync(y) : -EINVAL; /* so that a rename of it waits for nothing */
+        g = rc == 0 ? walk("/b/log", &err) : 0;
+        f = g && (pending || how == LOST_OPEN) ? walk("/a/x", &err) : 0;
+        rc = f ? OPS->open(&mnt, f, 1, &h) : rc;
+        check(g && rc == 0 && newname_capture(), "a file on the medium, about to lose a name");
+        if (pending) {
+            check(h && OPS->write(&mnt, h, kept_data(), 1, 0) == 1 &&
+                      ext2_writeback_holds(ext2_em_of(&mnt), f),
+                  "a byte written to it waits in the batch");
+        }
+        rc = !g                 ? -EINVAL
+             : how == LOST_OVER ? OPS->rename(&mnt, a, "y", a, "x")
+                                : OPS->unlink(&mnt, a, "x");
+        check(rc == 0, "the name goes");
+        if (h && !pending) {
+            OPS->release(&mnt, h);
+            newname_put_dir(f);
+            f = h = 0;
+        }
+        if (pending) {
+            memset(&st, 0, sizeof(st));
+            st.mode = 0600;
+            check(g && OPS->setattr(&mnt, g, VFS_SET_MODE, &st) == 0 && newname_fsync(g) == 0,
+                  "the file beside it changes its mode and is fsynced");
+        }
+        if (h) {
+            OPS->release(&mnt, h);
+        }
+        newname_put_dir(f);
+        newname_put_dir(g);
+        newname_put_dir(y);
+        check(OPS->sync(&mnt) == 0, "and the volume synced");
+        newname_put_dir(b);
+        newname_put_dir(a);
+    }
+    newname_judge(how == LOST_OVER ? kept_over : kept_whole, what);
+    newname_freed = 0;
+}
+
+/** The rows of a name that goes from a file the file-write batch holds. */
+static void kept_lost_rows(void)
+{
+    kept_lost_row(4096, LOST_OPEN, 1, "a file with a write in the batch is removed whole");
+    kept_lost_row(4096, LOST_OVER, 1, "and replaced whole while the batch has a write");
+    kept_lost_row(4096, LOST_ONE, 1, "and keeps a count for each name it has");
+}
+
 /**
  * An fsync of a file whose inode is in another table block, beside a removal
  * kept back: once it has returned, a power cut leaves no removed name, as
@@ -642,6 +751,7 @@ static void kept_rows(void)
     kept_links_row();
     kept_last_row(4096);
     kept_last_row(KEPT_BYTES);
+    kept_lost_rows();
     kept_count_row();
     kept_fsync_row();
     kept_crossed_row();

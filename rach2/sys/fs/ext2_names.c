@@ -580,9 +580,20 @@ static int child_unlinked(struct ext2_mount *em, struct ext2_node *c)
  * goes once the removals of its other names are written, which may have been
  * kept back (`ext2_removals_commit`), but where `follows` says that its table
  * block waits for them all and its free for that (`ext2_free_follows`).
+ *
+ * The store of a file the file-write batch holds is left to a drain
+ * (`ext2_writeback_keeps`), which may come once the operation and its orders
+ * have ended, so that the lower count could reach the medium ahead of the
+ * removal. The batch is therefore drained first, and the store here follows the
+ * removal as any other does; `c`'s lock keeps it out of the batch until then.
+ * When that drain fails the disk is flushed, which puts the removal on the
+ * medium: for such a file it is on the device by now.
  */
 static void child_drop_link(struct ext2_mount *em, struct ext2_node *c, int follows)
 {
+    if (ext2_writeback_keeps(em, c) && ext2_writeback_drain(em) != 0) {
+        (void)bcache_flush(em->dev);
+    }
     if (c->nlink > 0) {
         ext2_node_nlink_set(c, c->nlink - 1);
     }
@@ -897,8 +908,8 @@ int ext2_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
  * every name given before that is the only one of a file there
  * (`names_commit`), unless the device never had it (`ext2_name_noted`). The
  * removal is kept back in the cache (`removal_keep`), the last name's too where
- * the free may follow it (`ext2_free_follows`), but for a file whose lower
- * count the file-write batch would store later with no order after it. Once the
+ * the free may follow it (`ext2_free_follows`), but for a file the file-write
+ * batch holds, which is drained before the count falls. Once the
  * entry is gone the call has happened, and a failed store of the times or of
  * the count fails nothing (`child_drop_link`); that of a count to follow a
  * removal kept back has the removal put on the medium instead. The batch is
