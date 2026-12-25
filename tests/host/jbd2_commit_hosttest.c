@@ -1377,8 +1377,7 @@ static int end(void)
           kheap_host_blocks - heap_kept);
     if (rc == 0) {
         for (i = 0; i < BUFFERS; i++) {
-            CHECK((V->dirt[i] & ~V->bufs[i].kept) == 0 || !V->bufs[i].journal,
-                  "buffer %u is not in its place after a close", i);
+            CHECK(V->dirt[i] == 0, "buffer %u is not in its place after a close", i);
         }
         CHECK(big(super + JBD2_S_START, 4) == 0 && big(super + JBD2_S_ERRNO, 4) == 0 &&
                   big(super + JBD2_S_SEQUENCE, 4) == V->live_tid + 1,
