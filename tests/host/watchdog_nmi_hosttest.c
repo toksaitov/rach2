@@ -17,7 +17,8 @@
  * (arch/x86/kernel/nmi.c:404-405, 472-475), while one after a single source
  * is not. One row more runs the soft-lockup detector's timer past its
  * threshold with the host having stopped the guest and without
- * (`arch_guest_paused`).
+ * (`arch_guest_paused`), and one has the hung-task check meet a thread's
+ * record that nobody holds any more.
  *
  * Returns 0 when every row passes, 1 otherwise.
  */
@@ -37,6 +38,7 @@ static uint64_t cycles_now; /* the counter of 1 GHz, the detectors' clock */
 static int guest_paused;    /* what the host's stop of the guest reads as */
 static int paused_asked;    /* how often the timer asked for it */
 static int crit_logs;       /* records logged as KLOG_CRIT, a lockup's report */
+static int record_frees;    /* last holds of a thread's record let go */
 
 /** Record one failed contract. */
 static void check(int ok, const char *what)
@@ -144,12 +146,13 @@ process_t *get_process(uint32_t pid)
 
 void proc_ref_get(process_t *p)
 {
-    (void)p;
+    ref_get(&p->refs);
 }
 
+/** The last hold's end is counted where the kernel queues the free. */
 void proc_ref_put(process_t *p)
 {
-    (void)p;
+    record_frees += ref_put(&p->refs);
 }
 
 void idle_wait_irq_off(void)
@@ -464,12 +467,44 @@ static void paused_row(void)
     cycles_now = 0;
 }
 
+/**
+ * Three threads blocked past the hung-task timeout, the middle one's record
+ * with no holder left, as when it ended while the check looked at it: its free
+ * is queued and may not be queued again. The check passes over it, reports
+ * the other two and leaves every count as it was.
+ */
+static void hung_ended_row(void)
+{
+    static process_t t[3];
+    int i;
+
+    reset(0);
+    k_memset(t, 0, sizeof(t));
+    for (i = 0; i < 3; i++) {
+        t[i].state = PROC_BLOCKED;
+        t[i].uninterruptible = 1;
+        t[i].refs = i != 1;
+        t[i].nvcsw = t[i].last_switch_count = 1;
+        t[i].last_switch_time = (uint64_t)0 - (uint64_t)2 * TICK_HZ;
+        t[i].next = i < 2 ? &t[i + 1] : NULL;
+    }
+    proc_list = t;
+    record_frees = 0;
+    sysctl_hung_task_warnings = 10;
+    check_hung_uninterruptible_tasks(1);
+    check(record_frees == 0, "a record whose free is queued is not freed again");
+    check(sysctl_hung_task_warnings == 8, "the threads before and after it are reported");
+    check(t[0].refs == 1 && t[1].refs == 0 && t[2].refs == 1, "and every hold is given back");
+    proc_list = NULL;
+}
+
 int main(void)
 {
     order_row();
     swallow_row();
     single_row();
     paused_row();
+    hung_ended_row();
     if (failures) {
         printf("watchdog-nmi-hosttest: result: fail: %d checks\n", failures);
         return 1;

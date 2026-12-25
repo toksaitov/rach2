@@ -13,6 +13,7 @@
 #include "lib/kstd.h"
 #include "lib/kerrno.h"
 #include "lib/kstring.h"
+#include "lib/refcount.h"
 #include "mm/usercopy.h"
 #include "panic.h"
 #include "rtc.h"
@@ -1098,7 +1099,9 @@ static void hung_task_log(const struct hung_report *rep)
  * (`rcu_lock_break`, :40, :160-174, :201-205); this walk breaks it in the
  * same way after each report, which it logs then with interrupts on.
  * Without a report it does not break, since a walk of every thread's record
- * is short.
+ * is short. The hold is taken before the look, and a record whose last hold
+ * has gone, whose free may wait for this read section already, is passed over
+ * (`ref_get_live`).
  */
 static void check_hung_uninterruptible_tasks(unsigned long timeout)
 {
@@ -1115,10 +1118,13 @@ static void check_hung_uninterruptible_tasks(unsigned long timeout)
             break;
         }
         if (t->state != PROC_BLOCKED || !t->uninterruptible || t->killable ||
-            !check_hung_task(t, timeout, now, &rep)) {
+            !ref_get_live(&t->refs)) {
             continue;
         }
-        proc_ref_get(t);
+        if (!check_hung_task(t, timeout, now, &rep)) {
+            proc_ref_put(t);
+            continue;
+        }
         rcu_read_unlock();
         kirq_restore(flags);
         hung_task_log(&rep);
