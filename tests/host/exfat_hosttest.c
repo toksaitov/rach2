@@ -2539,11 +2539,13 @@ static void write_rows(void)
 /**
  * A directory moved to another parent, held through it: its `..` is the new
  * one, and the walks are told of the move once, while no lookup of the `..` can
- * run, and of no rename that leaves its parent.
+ * run, and of no rename that leaves its parent. Then a directory that nobody
+ * holds, moved while a walk that came down through it stands on the one below:
+ * two `..` from there climb to its new parent, so the walks are told of it too.
  */
 static void move_rows(void)
 {
-    void *a = 0, *b = 0, *up = 0;
+    void *a = 0, *b = 0, *d = 0, *up = 0;
 
     load("--junk");
     check(mount_rw() == 0, "a writable mount for the move rows");
@@ -2560,6 +2562,25 @@ static void move_rows(void)
     check(OPS->lookup(&mnt, b, "..", &up) == 0 && up == mnt.root, "its .. is its new parent");
     if (up) {
         OPS->put(&mnt, up);
+    }
+    check(OPS->mkdir(&mnt, b, "D", 0755) == 0 && OPS->lookup(&mnt, b, "D", &d) == 0,
+          "a directory below it");
+    if (b) {
+        OPS->put(&mnt, b);
+        b = 0;
+    }
+    dir_moves = 0;
+    check(OPS->rename(&mnt, mnt.root, "C", a, "B") == 0 && dir_moves == 1,
+          "the walks are told once of a directory that nobody holds");
+    up = 0;
+    check(d && OPS->lookup(&mnt, d, "..", &b) == 0 && OPS->lookup(&mnt, b, "..", &up) == 0 &&
+              up == a,
+          "and two .. from the one below it climb to its new parent");
+    if (up) {
+        OPS->put(&mnt, up);
+    }
+    if (d) {
+        OPS->put(&mnt, d);
     }
     if (b) {
         OPS->put(&mnt, b);
@@ -2914,6 +2935,14 @@ int main(int argc, char **argv)
         fill_pattern();
         mkdir_fail_row();
         printf("exfat_hosttest: %s\n", fails == 0 ? "OK" : "failed");
+        return fails != 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "--move-only") == 0) {
+        move_rows();
+        printf("exfat_hosttest: %s\n", fails == 0 ? "OK" : "failed");
+        if (fails == 0) {
+            fix_passed();
+        }
         return fails != 0;
     }
     well_formed_rows("", "the held up-case table");

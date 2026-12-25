@@ -3457,25 +3457,28 @@ static int rename_build(struct ex_mount *em, struct ex_node *d, const struct ex_
     return 0;
 }
 
-/** Give the node `n`, held by the caller or NULL, the place `index` of the
- * directory at `dir_cluster`, once its set is there and the old one is not, and
- * tell the walks of a directory with another parent (`vfs_seq_dir_moved`).
- * Under `names`. */
-static void node_moves(struct ex_mount *em, struct ex_node *n, uint32_t dir_cluster, uint32_t index)
+/** Move the node `n`, held by the caller or NULL, of a set that was in the
+ * directory at `from`, to the set at `index` of the one at `dir_cluster`, once
+ * its set is there and the old one is not, and tell the walks of a directory
+ * (`is_dir`) with another parent (`vfs_seq_dir_moved`), one with no node too,
+ * since a `..` from below finds it by its cluster (`lookup_up`). Under
+ * `names`. */
+static void node_moves(struct ex_mount *em, struct ex_node *n, int is_dir, uint32_t from,
+                       uint32_t dir_cluster, uint32_t index)
 {
-    uint32_t flags;
+    if (n) {
+        uint32_t flags = spin_lock_irqsave(&em->lock);
 
-    if (!n) {
-        return;
+        n->dir_cluster = dir_cluster;
+        n->index = index;
+        if (is_dir) {
+            n->parent = dir_cluster;
+        }
+        spin_unlock_irqrestore(&em->lock, flags);
     }
-    flags = spin_lock_irqsave(&em->lock);
-    n->dir_cluster = dir_cluster;
-    n->index = index;
-    if (n->is_dir && n->parent != dir_cluster) {
-        n->parent = dir_cluster;
+    if (is_dir && from != dir_cluster) {
         vfs_seq_dir_moved();
     }
-    spin_unlock_irqrestore(&em->lock, flags);
 }
 
 /**
@@ -3625,7 +3628,7 @@ static int rename_in(struct ex_mount *em, struct ex_node *od, const char *oldnam
             goto out;
         }
     }
-    node_moves(em, moved, nd_cluster, index);
+    node_moves(em, moved, is_dir, od_cluster, nd_cluster, index);
 out:
     if (moved) {
         ex_put(em->mnt, moved);
