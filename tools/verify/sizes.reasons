@@ -69,6 +69,7 @@ rach2/sys/audio/hda.c:hda_find_output nesting 6 a hardware sequence, the registe
 rach2/sys/block/ahci.c:ahci_build_command params 7 the parameters are the fields of one command; a struct for them would be filled and unpacked once
 rach2/sys/block/ahci.c:ahci_build_slot params 9 the parameters are the fields of one command and the slot and bounce pages it is built in; a struct for them would be filled and unpacked once
 rach2/sys/block/ahci.c:ahci_command_claimed params 8 the parameters are the fields of one command and the wait's bound, read before the claim masks interrupts; a struct for them would be filled and unpacked once
+rach2/sys/block/ahci.c:ahci_transfer_claimed params 8 the parameters are those of `ahci_command_claimed`, passed on
 rach2/sys/block/ahci.c:ahci_run_command params 7 the parameters are the fields of one command; a struct for them would be filled and unpacked once
 
 rach2/sys/block/gpt.c:gpt_parse_entries params 7 the parameters are the fields of one packet or descriptor; a struct for them would be filled and unpacked once

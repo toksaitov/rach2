@@ -1469,7 +1469,7 @@ static void nvme_unlock(struct nvme_ctrl *c, uint32_t flags)
  * buffer it was given again: the reset aborts every command in flight, and
  * none of them completes after. A controller that does not stop may still
  * write into those buffers once their owners have them back, so that is a
- * panic, with interrupts masked, as an AHCI engine that does not stop is.
+ * panic, with interrupts masked.
  * One that stops and does not come back is out of use, and every later
  * command answers EIO.
  *
