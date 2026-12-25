@@ -360,8 +360,9 @@ static uint32_t node_tid(struct ext2_mount *em, struct ext2_node *n, int data_on
  * on. The mapped pages of the file are in the cache already (`vfs_fsync`'s
  * callers). The caller has no handle and no buffer; it may hold `n`'s lock,
  * since no commit takes one. Once the journal has ended, with the mount's
- * writing, everything is on the medium. 0, or the error that aborted the
- * journal, or -errno.
+ * writing, everything is on the medium. A mount that a failed write stopped can
+ * tell the volume no fresh block, so a file that has some is -EIO each time.
+ * 0, or the error that aborted the journal, or -errno.
  */
 int ext2_node_commit(struct ext2_mount *em, struct ext2_node *n, int data_only)
 {
@@ -373,6 +374,9 @@ int ext2_node_commit(struct ext2_mount *em, struct ext2_node *n, int data_only)
         return em->mnt->write_error;
     }
     rc = *(const volatile int *)&j->error;
+    if (rc == 0 && n->fresh && !ext2_writes(em)) {
+        rc = -EIO;
+    }
     if (rc == 0 && (n->mode & S_IFMT_) == S_IFREG_) {
         rc = ext2_commit_data(em, n->ino, 0, ~(uint64_t)0);
     }
@@ -396,7 +400,8 @@ int ext2_node_commit(struct ext2_mount *em, struct ext2_node *n, int data_only)
  * superblock's counts are written at the unmount alone, since the journal's own
  * mark says that the volume needs its recovery. The journal is held from the
  * stores on, which wait for admission: one that has ended meanwhile, with the
- * mount's writing, left everything on the medium. 0 or -errno.
+ * mount's writing, left everything on the medium. A mount that a failed write
+ * stopped with fresh blocks left is -EIO (`ext2_node_commit`). 0 or -errno.
  */
 static int sync_logged(struct ext2_mount *em, int *settle, int owner)
 {
@@ -412,6 +417,9 @@ static int sync_logged(struct ext2_mount *em, int *settle, int owner)
         return em->mnt->write_error;
     }
     rc = *(const volatile int *)&j->error;
+    if (rc == 0 && em->fresh && !ext2_writes(em)) {
+        rc = -EIO;
+    }
     if (rc == 0) {
         rc = bcache_sync_unflushed(em->dev);
     }
