@@ -1,7 +1,7 @@
 /**
  * corefile_hosttest.c: the core file `fs_core_file` writes, its descriptor
- * and its limit, and a write that brings its buffer in again under the file's
- * write lock.
+ * and its limit, a write that brings its buffer in again under the file's
+ * write lock, and an fsync of a raw disk node.
  *
  * host-deps: tests/host/compat/vfs_name_none.c tests/host/compat/devtree_none.c
  * host-deps: tests/host/compat/filecap_none.c
@@ -50,6 +50,8 @@
  * lock is free, and otherwise when the writer gives it back. Neither
  * write's bytes may interleave, and a truncation must come wholly before or
  * after the write.
+ *
+ * `--sync-only` runs the row of the raw disk node's fsync alone.
  */
 #include "isr.h"
 #include "lib/kuser.h"
@@ -2347,6 +2349,17 @@ void pc_wait_release(uint32_t seen)
     (void)seen;
 }
 
+/* The syncs asked of a raw disk node, and what they answer. */
+static int node_syncs, node_answer;
+
+/** Count a sync of the raw disk node `e` is open on. */
+int devfs_fd_sync(struct fd_entry *e)
+{
+    check(e->type == FD_TYPE_DEVICE, "a device's descriptor alone is synced as one");
+    node_syncs++;
+    return node_answer;
+}
+
 /** The truncation of an open with O_TRUNC, which no row asks for: -EROFS. */
 int vfs_truncate(struct vfs_mount *mnt, void *at, uint64_t size, int stamp_times)
 {
@@ -2959,8 +2972,30 @@ void signal_post_thread(process_t *t, int signo, const struct k_siginfo *info)
  * Set up the dumping process and the process that shares its table, and run the
  * rows; 0 when every check passed, 1 otherwise.
  */
-int main(void)
+/** fsync and fdatasync of a raw disk node have the disk flush its cache, once
+ * each, and answer its failure. */
+static void node_synced(void)
 {
+    static struct open_file ofd;
+    fd_entry_t e;
+
+    k_memset(&e, 0, sizeof(e));
+    e.type = FD_TYPE_DEVICE;
+    e.ofd = &ofd;
+    node_syncs = node_answer = 0;
+    check(sync_entry(&e, vfs_fsync) == 0 && node_syncs == 1, "an fsync of a disk node flushes it");
+    node_answer = -EIO;
+    check(sync_entry(&e, vfs_fdatasync) == -EIO && node_syncs == 2,
+          "and an fdatasync, which answers a flush that failed");
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && __builtin_strcmp(argv[1], "--sync-only") == 0) {
+        node_synced();
+        printf("corefile-hosttest: a disk node's fsync: %s\n", failures ? "fail" : "pass");
+        return failures != 0;
+    }
     self.pid = self.tgid = 3;
     self_held.map.words = FD_TABLE_LIMIT / 32;
     sharer_held.map.words = FD_TABLE_LIMIT / 32;
@@ -2985,9 +3020,11 @@ int main(void)
     sharer_finds_no_descriptor();
     trailing_zero_limit();
     refault_rows();
+    node_synced();
     if (!failures) {
         printf("corefile-hosttest: result: pass: the core file's descriptor, its trailing "
-               "zero under the limit, and a write's refault under the file's write lock\n");
+               "zero under the limit, a write's refault under the file's write lock, and a "
+               "disk node's fsync\n");
     }
     return failures != 0;
 }

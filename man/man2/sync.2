@@ -119,6 +119,11 @@ system has no such operation.
 On success it also flushes the device.
 For a KRFFS boot-root file, or a descriptor without a mount, it flushes
 the entire page cache.
+For a descriptor of a disk's or partition's node
+.Pq Xr disk 4
+it then flushes the disk's own cache, and returns
+.Er EIO
+when that fails or the disk has gone.
 That flush does nothing on a direct RAM root.
 An in-flight page write keeps its slot and frame reserved.
 A competing page-cache flush sleeps until that write ends, however long

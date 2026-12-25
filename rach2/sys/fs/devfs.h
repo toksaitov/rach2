@@ -298,6 +298,18 @@ int devfs_fd_is_raw(struct fd_entry *e);
  */
 int devfs_fd_direct_misaligned(struct fd_entry *e, uintptr_t addr, uint32_t len, uint64_t off);
 
+/**
+ * The device's part of fsync, fdatasync and a write with RWF_DSYNC or RWF_SYNC
+ * through `e`: for a raw disk window (`/dev/bootpart`, `/dev/grubcore`, a
+ * whole-disk or partition node) a flush of the disk's cache, as Linux's
+ * `blkdev_fsync` makes (block/fops.c), which is what puts a raw write to a USB
+ * stick on its medium. Returns 0, at once for any other descriptor and for a
+ * disk with nothing unflushed, or -EIO for a flush that failed and for a
+ * window that has gone. A loop device's node needs none, since each write of
+ * it ends with the flush. Sleeps.
+ */
+int devfs_fd_sync(struct fd_entry *e);
+
 /** Whether `e` is open on `/dev/mem`, whose offsets are unsigned, as Linux's
  * FMODE_UNSIGNED_OFFSET makes them, so that no transfer is refused for
  * ending past 2^63-1: 1 or 0. */

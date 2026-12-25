@@ -349,16 +349,20 @@ int procfs_readlink_fd(int pid, int fd, char *buf, int cap)
     return -ENOENT;
 }
 
-/* The flushes asked for, and the device of the last. */
-static int flushes;
+/* The flushes asked for, the device of the last, and what they answer. */
+static int flushes, flush_answer;
 static const block_device_t *flushed;
+/* Set by the row that writes a window, whose sectors go nowhere: the sectors
+   written are counted in `sectors_written`. */
+static int writing;
+static uint32_t sectors_written;
 
-/** Count a flush of `device`, which succeeds. */
+/** Count a flush of `device`, which answers `flush_answer`. */
 int block_flush(block_device_t *device)
 {
     flushes++;
     flushed = device;
-    return 0;
+    return flush_answer;
 }
 
 /** No descriptor is open. */
@@ -404,6 +408,54 @@ static void eject_requests(struct disk *d)
 }
 
 /**
+ * An fsync of the whole-disk node of `d`, whose window is published, flushes
+ * the disk once and answers a flush that failed, or a window withdrawn, with
+ * -EIO, and one of a device that is no window does nothing. A raw write
+ * flushes the disk through a description with O_DSYNC alone, after its last
+ * sector, and a flush that fails there is the write's -EIO.
+ */
+static void node_syncs(struct disk *d)
+{
+    static const char sectors[2 * BLOCK_SECTOR_SIZE];
+    static struct open_file ofd;
+    int node = disk_node_count;
+    fd_entry_t e;
+
+    devfs_disk_nodes(d);
+    k_memset(&e, 0, sizeof(e));
+    e.type = FD_TYPE_DEVICE;
+    e.ofd = &ofd;
+    e.dev = &disk_nodes[node].entry;
+    flushes = 0;
+    check(devfs_fd_sync(&e) == 0 && flushes == 1 && flushed == &d->whole.part.device,
+          "an fsync of a disk node flushes the disk");
+    flush_answer = -EIO;
+    check(devfs_fd_sync(&e) == -EIO && flushes == 2, "and answers a flush that failed");
+    flush_answer = 0;
+    d->whole.present = 0;
+    check(devfs_fd_sync(&e) == -EIO && flushes == 2, "a withdrawn node's fsync is EIO");
+    d->whole.present = 1;
+    writing = 1;
+    check(raw_window_write(&d->whole, &e, sectors, sizeof(sectors), 1) ==
+                  (int32_t)sizeof(sectors) &&
+              sectors_written == 2 && flushes == 2,
+          "a raw write leaves the flush to an fsync");
+    ofd.status_flags = OFD_DSYNC;
+    check(raw_window_write(&d->whole, &e, sectors, sizeof(sectors), 1) ==
+                  (int32_t)sizeof(sectors) &&
+              sectors_written == 4 && flushes == 3,
+          "and one with O_DSYNC flushes the disk itself");
+    flush_answer = -EIO;
+    check(raw_window_write(&d->whole, &e, sectors, sizeof(sectors), 1) == -EIO && flushes == 4,
+          "and answers a flush that failed");
+    flush_answer = 0;
+    writing = 0;
+    e.dev = &dev_table[1];
+    check(devfs_fd_sync(&e) == 0 && flushes == 4, "a device that is no window has none");
+    disk_node_count = node;
+}
+
+/**
  * The whole-disk node of a disk past 2 TiB covers every sector, so that a
  * GUID table's backup at the disk's end can be written through it.
  */
@@ -422,6 +474,7 @@ static void whole_disk_window(void)
               d.whole.part.device.sector_count == 0x200000000ull,
           "a 4 TiB disk's whole-disk node covers all of its 2^33 sectors");
     eject_requests(&d);
+    node_syncs(&d);
     publishing = 0;
 }
 
@@ -799,11 +852,18 @@ static void distinct_inodes(void)
  * O_NONBLOCK, is EEXIST for a device and ENOENT for an absent one, and opens
  * no pty master and takes no descriptor. An open of ptmx with O_DIRECTORY
  * is ENOTDIR and opens nothing, and an ordinary open of ptmx opens a pty
- * master. Returns 0 when every check passed and 1 otherwise.
+ * master. `--sync-only` runs the rows of `whole_disk_window` alone. Returns 0
+ * when every check passed and 1 otherwise.
  */
-int main(void)
+int main(int argc, char **argv)
 {
     int acc, extra;
+
+    if (argc == 2 && __builtin_strcmp(argv[1], "--sync-only") == 0) {
+        whole_disk_window();
+        printf("devfs-hosttest: a disk node's fsync: %s\n", failures ? "fail" : "pass");
+        return failures != 0;
+    }
 
     for (acc = 0; acc < 3; acc++) {
         for (extra = 0; extra < 2; extra++) {
@@ -1134,7 +1194,7 @@ void dspdev_close(fd_entry_t *e)
 uint32_t block_max_sectors(block_device_t *dev)
 {
     (void)dev;
-    return (uint32_t)unexpected();
+    return writing ? 8u : (uint32_t)unexpected();
 }
 
 /** Cut a view as the block layer does, for the rows that publish a window. */
@@ -1165,21 +1225,24 @@ block_device_t *block_submitter(block_device_t *dev)
     return dev;
 }
 
-/** A block transfer, which no row makes. */
+/** A block transfer, which the row that writes a window alone makes. */
 int block_request(block_device_t *dev, int write, uint64_t lba, uint32_t count, void *buf)
 {
     (void)dev;
-    (void)write;
     (void)lba;
-    (void)count;
     (void)buf;
+    if (writing && write) {
+        sectors_written += count;
+        return 0;
+    }
     return unexpected();
 }
 
 /**
- * Fail a copy no row expects. The destination is cleared first: GCC 15
- * reads a caller through this stub, and a byte the stub leaves unwritten is
- * a byte it reports as read uninitialized, as in the screen log's write.
+ * Fail a copy no row expects, but for the row that writes a window. The
+ * destination is cleared first: GCC 15 reads a caller through this stub, and a
+ * byte the stub leaves unwritten is a byte it reports as read uninitialized, as
+ * in the screen log's write.
  */
 int copy_from_user(void *dst, const void __user *src, size_t size)
 {
@@ -1189,7 +1252,7 @@ int copy_from_user(void *dst, const void __user *src, size_t size)
     for (i = 0; i < size; ++i) {
         ((char *)dst)[i] = 0;
     }
-    return unexpected();
+    return writing ? 0 : unexpected();
 }
 
 /** Copy an ioctl's answer out in a row that publishes a window, and fail
@@ -1241,18 +1304,25 @@ int disk_rescan(struct disk *d)
 /** A page allocation, which no row makes. */
 void *kalloc_pages_try(uint32_t count, uintptr_t *phys)
 {
+    static char page[4096];
+
     (void)count;
     (void)phys;
+    if (writing) {
+        return page;
+    }
     unexpected();
     return NULL;
 }
 
-/** Free pages, which no row has. */
+/** Free pages, which the row that writes a window alone has. */
 void kfree_pages(void *ptr, uint32_t count)
 {
     (void)ptr;
     (void)count;
-    unexpected();
+    if (!writing) {
+        unexpected();
+    }
 }
 
 /** The kernel log: discarded in a row that publishes a window, and a

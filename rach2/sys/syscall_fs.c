@@ -8365,7 +8365,8 @@ long sys_close(isr_params_t *params)
  * Flush what the descriptor `e`, which the caller holds and has checked, is
  * open on, by `sync_op`, as `sync_fd` says: a file or directory of a mount
  * through its type, with the pages shared mappings of the file hold written
- * back first, and anything else by writing back the whole cache. Returns 0,
+ * back first, and anything else by writing back the whole cache and, for a raw
+ * disk node, flushing that disk's own cache (`devfs_fd_sync`). Returns 0,
  * -EIO, the type's error, a write-back error of the file system recorded since
  * the description's last sync looked, which `sync_op` reports once to each
  * description (`vfs_fsync`), or a failed write-back of the file's mapped pages
@@ -8393,7 +8394,7 @@ static long sync_entry(fd_entry_t *e,
         }
         return mapped;
     }
-    return pc_sync_wait() != 0 ? -EIO : 0;
+    return pc_sync_wait() != 0 ? -EIO : devfs_fd_sync(e);
 }
 
 /**
@@ -8405,8 +8406,10 @@ static long sync_entry(fd_entry_t *e,
  * `sync_op`. Any other writes back every dirty page of the disk-backed window
  * (`pc_sync_wait`): the whole cache and not one file's pages, which does more
  * than the call asks. When KRFFS is the RAM module the cache is empty, so that
- * flush does nothing and the call only checks the descriptor. Returns 0, -EBADF
- * for a bad descriptor, -EIO when a write-back fails, or the type's error.
+ * flush does nothing. A raw disk node's disk then flushes its own cache, as
+ * Linux's `blkdev_fsync` has it do. Returns 0, -EBADF
+ * for a bad descriptor, -EIO when a write-back or a flush fails, or the type's
+ * error.
  * Dropbear writes its host key with the open/write/fsync/rename idiom and
  * treats an fsync error as fatal, so the error must reach the program.
  *

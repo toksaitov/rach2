@@ -405,7 +405,8 @@ uint64_t devfs_raw_calls(void)
  * through a kernel buffer. A write is on the medium when it returns from an
  * ATA, AHCI or NVMe disk: the first two flush the drive's cache after each
  * write, and the NVMe driver writes with FUA. A USB stick may keep it in its
- * cache until a flush.
+ * cache until a flush, which an fsync of the descriptor makes
+ * (`devfs_fd_sync`), and each write of one open with O_DSYNC or O_SYNC.
  */
 static struct disk_window bootpart;
 
@@ -501,6 +502,9 @@ static int block_direct_misaligned(const fd_entry_t *e, uintptr_t addr, uint32_t
  * a part of a sector, -ENOSPC for a write that starts at or crosses the end,
  * then -EINVAL under O_DIRECT for a buffer off a sector
  * (`block_direct_misaligned`), or -EFAULT or -EIO when nothing was written.
+ * On a description with O_DSYNC, which O_SYNC includes, the device's cache is
+ * flushed after the last sector, as Linux's `generic_write_sync` ends a write
+ * of a block device, and -EIO answers a flush that failed, the offset moved.
  *
  * A boot window's whole request is judged before the first sector goes
  * down: a write that starts at or crosses the end writes nothing, because
@@ -603,6 +607,9 @@ static int32_t raw_window_write(struct disk_window *w, fd_entry_t *e, const char
         return -EIO;
     }
     e->ofd->raw_offset = off + (uint64_t)done * BLOCK_SECTOR_SIZE;
+    if ((e->ofd->status_flags & OFD_DSYNC) && block_flush(part) != 0) {
+        return -EIO;
+    }
     return (int32_t)(done * BLOCK_SECTOR_SIZE);
 }
 
@@ -4357,6 +4364,16 @@ int devfs_fd_direct_misaligned(struct fd_entry *e, uintptr_t addr, uint32_t len,
     return e && e->type == FD_TYPE_DEVICE && e->dev &&
            (e->dev->ops == &diskwin_ops || e->dev->ops == &loop_ops) &&
            block_direct_misaligned(e, addr, len, off);
+}
+
+int devfs_fd_sync(struct fd_entry *e)
+{
+    struct disk_window *w = e && e->type == FD_TYPE_DEVICE && e->dev ? raw_window_of(e->dev) : NULL;
+
+    if (!w) {
+        return 0;
+    }
+    return w->present && block_flush(&w->part.device) == 0 ? 0 : -EIO;
 }
 
 int devfs_fd_is_mem(struct fd_entry *e)
