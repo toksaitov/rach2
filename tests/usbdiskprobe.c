@@ -15,8 +15,9 @@
  *   the stick's own cache, which the stick's line in `/proc/usb` counts.
  * * `hold`: warm the FAT32 volume's caches, then signal the pull with
  *   `USBDISKPROBE HOLDING` and read the uncached disk until `EIO`. File
- *   access and cached lookup must then fail; the listings omit the disk and
- *   mount. Unmount is busy while files are open and succeeds after close.
+ *   access and cached lookup must then fail; the disk leaves its listing,
+ *   and the mount stays in its own until the unmount, which is busy while
+ *   files are open and succeeds after close.
  * * `holdnested` and `holdnestedexfat`: the same on the FAT32 or the exFAT
  *   volume, with the other volume mounted below it. The child must unmount
  *   before the parent can be released.

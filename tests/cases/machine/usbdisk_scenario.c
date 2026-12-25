@@ -286,7 +286,9 @@ static int written(struct usb_case *u)
 }
 
 /** The stick pulled while the probe part `command` holds a file open, then
- * plugged in again from the same copy. */
+ * plugged in again from the same copy. The names are counted once the kernel
+ * says that the first stick was reclaimed: its thread looks at a stick that
+ * was held ten times a second, so that comes after the probe's unmount. */
 static int held(struct usb_case *u, const char *command)
 {
     char image[PATH_MAX_LEN];
@@ -295,6 +297,7 @@ static int held(struct usb_case *u, const char *command)
 
     boot(u, &b, USB_SHELL);
     pulled(u, &b, "hold", command, "st0", "hold");
+    recorded(u, &b, "usbdisk: disk0: reclaimed", "reclaimed");
     free_names(u, &b, "free", "free");
     usb_step(u, "replug");
     keep_path(u, image, etude_private_copy(u->c, "stick"), "the stick's copy");
@@ -305,7 +308,6 @@ static int held(struct usb_case *u, const char *command)
     usb_probe(u, "replug", &r, PROBE);
     free(r.text);
     no_fail(u, &b);
-    recorded(u, &b, "usbdisk: disk0: reclaimed", "reclaimed");
     return usb_end(u);
 }
 

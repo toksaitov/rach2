@@ -388,17 +388,17 @@
           "does": "run usbdiskprobe holdnested and pull the stick at USBDISKPROBE HOLDING",
           "machine": "usbdisk"
         },
+        {
+          "step_id": "record",
+          "stage": "execute",
+          "does": "wait for the kernel's record that the first stick was reclaimed",
+          "machine": "usbdisk"
+        },
         {"step_id": "free", "stage": "execute", "does": "run usbdiskprobe free", "machine": "usbdisk"},
         {
           "step_id": "replug",
           "stage": "execute",
           "does": "make a medium of the same copy, plug a stick of it in and run usbdiskprobe replug",
-          "machine": "usbdisk"
-        },
-        {
-          "step_id": "record",
-          "stage": "execute",
-          "does": "wait for the kernel's record that the first stick was reclaimed",
           "machine": "usbdisk"
         }
       ],
@@ -433,6 +433,11 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "reclaimed",
+          "checks": "the console has the kernel's line usbdisk: disk0: reclaimed once the probe has unmounted the pulled stick's volumes",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "free",
           "checks": "usbdiskprobe free prints USBDISKPROBE FREE 8 and USBDISKPROBE OK and exits 0",
           "source": "scenario"
@@ -445,11 +450,6 @@
         {
           "assertion_id": "no-fail",
           "checks": "no line USBDISKPROBE FAIL appears on the console up to the end of the last probe's run",
-          "source": "scenario"
-        },
-        {
-          "assertion_id": "reclaimed",
-          "checks": "the console has the kernel's line usbdisk: disk0: reclaimed",
           "source": "scenario"
         }
       ],
@@ -511,17 +511,17 @@
           "does": "run usbdiskprobe holdnestedexfat and pull the stick at USBDISKPROBE HOLDING",
           "machine": "usbdisk"
         },
+        {
+          "step_id": "record",
+          "stage": "execute",
+          "does": "wait for the kernel's record that the first stick was reclaimed",
+          "machine": "usbdisk"
+        },
         {"step_id": "free", "stage": "execute", "does": "run usbdiskprobe free", "machine": "usbdisk"},
         {
           "step_id": "replug",
           "stage": "execute",
           "does": "make a medium of the same copy, plug a stick of it in and run usbdiskprobe replug",
-          "machine": "usbdisk"
-        },
-        {
-          "step_id": "record",
-          "stage": "execute",
-          "does": "wait for the kernel's record that the first stick was reclaimed",
           "machine": "usbdisk"
         }
       ],
@@ -556,6 +556,11 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "reclaimed",
+          "checks": "the console has the kernel's line usbdisk: disk0: reclaimed once the probe has unmounted the pulled stick's volumes",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "free",
           "checks": "usbdiskprobe free prints USBDISKPROBE FREE 8 and USBDISKPROBE OK and exits 0",
           "source": "scenario"
@@ -568,11 +573,6 @@
         {
           "assertion_id": "no-fail",
           "checks": "no line USBDISKPROBE FAIL appears on the console up to the end of the last probe's run",
-          "source": "scenario"
-        },
-        {
-          "assertion_id": "reclaimed",
-          "checks": "the console has the kernel's line usbdisk: disk0: reclaimed",
           "source": "scenario"
         }
       ],
