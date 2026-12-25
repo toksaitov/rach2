@@ -1018,8 +1018,7 @@ static int writes_nothing(uint32_t how)
  * when the mount may write nothing. */
 static void mounted_work(uint32_t how, int silent)
 {
-    int rc, writable =
-                !silent && !(how & (M_RO | M_PLAIN)) && !(rd32(given + SB + S_RO_COMPAT) & RO_SUMS);
+    int rc, writable = !silent && !(how & (M_RO | M_PLAIN));
 
     if (!harmed && !failed && writable != !(volume.flags & VFS_MS_RDONLY)) {
         broken(writable ? "a mount that may write only reads" : "a mount to read may write");

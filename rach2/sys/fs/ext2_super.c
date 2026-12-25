@@ -1368,9 +1368,6 @@ static const char *plain_why(const struct ext2_mount *em, int logged, int ext4)
 /** The reason to only read a volume whose journal is used, or NULL. */
 static const char *logged_why(const struct ext2_mount *em)
 {
-    if (em->csum.on) {
-        return "metadata_csum is only read so far";
-    }
     return em->blocks > 0xFFFFFFFFu ? "a volume of 2^32 blocks is only read so far" : 0;
 }
 
