@@ -17,6 +17,7 @@ The kinds of a request:
 
 import os
 import re
+import shutil
 import socket
 import struct
 import threading
@@ -38,9 +39,12 @@ KINDS = ("log", "head", "data", "place", "flush", "any", "gone", "none")
 
 class Disk:
     """The image at `path`, a volume `vol`, served on `path`.sock until
-    `close`. One connection is served, its requests in their order."""
+    `close`. One connection is served, its requests in their order. A file
+    `copy` gets the image as it is at the third `arm`, when a load of broken.c
+    has unmounted the volume that failed."""
 
-    def __init__(self, path, vol):
+    def __init__(self, path, vol, copy=None):
+        self.path, self.copy = path, copy
         self.fd = os.open(path, os.O_RDWR)
         self.size = os.fstat(self.fd).st_size
         self.vol = vol
@@ -71,6 +75,8 @@ class Disk:
             self.kind, self.left = kind, after
             self.bad.clear()
             self.arms.append(len(self.writes))
+            if self.copy and len(self.arms) == 3:
+                shutil.copyfile(self.path, self.copy)
             return fell
 
     def between(self, first, last):
