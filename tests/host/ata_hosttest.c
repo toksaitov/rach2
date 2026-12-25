@@ -304,6 +304,11 @@ static int drive_at_flush; /* the drive register's value at the last flush */
    sleeps. */
 static void (*on_sleep)(void);
 static int sleeps;
+/* The sleeper's condition, which a row tests at each tick as the driver's
+   wake does (`sleeper_looks`), and whether it has held. */
+static int (*sleeper_cond)(void *arg);
+static void *sleeper_arg;
+static int sleeper_done;
 static uint32_t reads_at_sleep;      /* the status reads when the owner came to sleep */
 static uint32_t reads_at_start;      /* the status reads when the engine was started */
 static uint16_t identify_words[256]; /* what the drive answers IDENTIFY with */
@@ -675,9 +680,18 @@ void ata_hosttest_paused(void)
     }
 }
 
+/** The sleeper's test of its condition after a wake, until it holds. */
+static void sleeper_looks(void)
+{
+    if (!sleeper_done) {
+        sleeper_done = sleeper_cond(sleeper_arg);
+    }
+}
+
 /**
  * The owner's sleep: `on_sleep` runs once, as the other process, and the
- * emulator then completes what is pending until `cond` holds.
+ * emulator then completes what is pending until `cond` holds, unless it held
+ * at a look the row made.
  *
  * Records the status reads at the sleep in `reads_at_sleep`, and fails the
  * test when `cond` does not hold within 1000 steps.
@@ -692,13 +706,16 @@ int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
         return 0;
     }
     sleeps++;
+    sleeper_cond = cond;
+    sleeper_arg = arg;
+    sleeper_done = 0;
     if (on_sleep) {
         void (*run)(void) = on_sleep;
 
         on_sleep = 0;
         run();
     }
-    while (!cond(arg)) {
+    while (!sleeper_done && !cond(arg)) {
         model_advance();
         if (++spins > 1000) {
             CHECK(0, "a sleeper's condition never held");
@@ -985,7 +1002,8 @@ static void held_lock_rows(void)
     params.vector = ATA_VECTOR_BASE + ATA_IRQ_PRIMARY;
     w.ch = ch;
     w.want = ATA_WANT_IDLE;
-    w.t0 = ata_clock(ch);
+    w.looked = ata_clock(ch);
+    w.waited = 0;
     w.rc = -EIO;
     spin_lock(&ch->lock);
     reads = status_reads;
@@ -1037,31 +1055,43 @@ static void ticks_while_asleep(void)
     tick(3);
 }
 
+/** `n` ticks while the owner sleeps, which looks at the drive at each. */
+static void ticks_with_looks(uint32_t n)
+{
+    while (n-- > 0) {
+        tick(1);
+        sleeper_looks();
+    }
+}
+
 /** Ten seconds of ticks while the owner sleeps, which a loaded host can
  *  take for one write. */
 static void ten_seconds_while_asleep(void)
 {
-    int i;
-
-    for (i = 0; i < (int)MS_TO_TICKS(10000); i++) {
-        tick(1);
-    }
+    ticks_with_looks(MS_TO_TICKS(10000));
 }
 
 /** One tick past thirty seconds while the owner sleeps. */
 static void thirty_seconds_while_asleep(void)
 {
-    int i;
+    ticks_with_looks(MS_TO_TICKS(30000) + 1);
+}
 
-    for (i = 0; i <= (int)MS_TO_TICKS(30000); i++) {
-        tick(1);
-    }
+/** An hour that the clock moves on by at once while the owner sleeps, as in a
+ *  guest whose host slept, and a second of ticks after it. */
+static void hour_at_once_while_asleep(void)
+{
+    tick(MS_TO_TICKS(3600000));
+    sleeper_looks();
+    ticks_with_looks(MS_TO_TICKS(1000));
 }
 
 /**
  * Check the sleeping wait's bound of thirty seconds of ticks: a DMA read
- * the drive ends after ten seconds is its answer, and one still running a
- * tick past thirty seconds is given up with `-EIO` and a record.
+ * the drive ends after ten seconds is its answer, one still running a tick
+ * past thirty seconds is given up with `-EIO` and a record, and one that the
+ * drive ends a second after the clock moved on by an hour at once is its answer
+ * too.
  */
 static void wait_bound_rows(struct ata_drive *d)
 {
@@ -1079,6 +1109,12 @@ static void wait_bound_rows(struct ata_drive *d)
     rc = ata_read(&d->dev, 100, 8, owner_buf);
     CHECK(rc == -EIO && records == 2 && contains(last_record, "kept a failed command"),
           "a DMA read still running after thirty seconds fails with its record and the reset's");
+    model_reset(2);
+    dma_on_reads = 0;
+    on_sleep = hour_at_once_while_asleep;
+    rc = ata_read(&d->dev, 100, 8, owner_buf);
+    CHECK(rc == 0 && sector_is(owner_buf, 100) && records == 0 && resets == 0,
+          "a DMA read in flight when the clock moves on by an hour at once is not given up");
 }
 
 static int bytes_equal(const uint8_t *a, const uint8_t *b, uint32_t count);

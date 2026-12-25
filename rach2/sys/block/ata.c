@@ -225,6 +225,12 @@ void ata_set_io(const struct ata_io *ops)
    host one write can take longer than five seconds. */
 #define ATA_WAIT_TICKS MS_TO_TICKS(30000)
 
+/* The most that one look at the drive counts toward the bound, a second.
+   The looks come with the ticks, but the clock of a guest that stood, or
+   whose host slept, moves on by minutes at once, in which the drive could
+   not answer. */
+#define ATA_LOOK_TICKS MS_TO_TICKS(1000)
+
 /* The channels' interrupt lines and the vectors the router gives them. */
 #define ATA_IRQ_PRIMARY   14
 #define ATA_IRQ_SECONDARY 15
@@ -277,12 +283,14 @@ struct ata_channel {
 #define ATA_END_FAILED 2
 
 /* A sleeping wait: the channel, what the status must show (`ATA_WANT_`),
-   the channel's clock (`ata_clock`) when the wait began, and its answer, 0
-   or `-EIO`. */
+   the channel's clock (`ata_clock`) at the last look at the drive, or when
+   the wait began, the ticks waited, of which a look counts `ATA_LOOK_TICKS`
+   at most, and the answer, 0 or `-EIO`. */
 struct ata_wait {
     struct ata_channel *ch;
     int want;
-    uint32_t t0;
+    uint32_t looked;
+    uint32_t waited;
     int rc;
 };
 
@@ -538,6 +546,7 @@ static int ata_wait_cond(void *arg)
     struct ata_wait *w = arg;
     struct ata_channel *ch = w->ch;
     uint32_t flags = kirq_save();
+    uint32_t now, passed;
     unsigned status, bm;
     int expired;
 
@@ -550,7 +559,11 @@ static int ata_wait_cond(void *arg)
         kirq_restore(flags);
         return 1;
     }
-    expired = (int32_t)(ata_clock(ch) - w->t0) > (int32_t)ATA_WAIT_TICKS;
+    now = ata_clock(ch);
+    passed = now - w->looked;
+    w->looked = now;
+    w->waited += passed < ATA_LOOK_TICKS ? passed : ATA_LOOK_TICKS;
+    expired = w->waited > ATA_WAIT_TICKS;
     status = expired ? (unsigned)ata_io->in8(ch->io + ATA_REG_STATUS) : 0u;
     bm = expired && ch->bm ? (unsigned)ata_io->in8(ch->bm + ATA_BM_STATUS) : 0u;
     spin_unlock(&ch->lock);
@@ -655,9 +668,10 @@ static int ata_wait_spun(struct ata_channel *ch, int want, int held, int spins)
     w.want = want;
     w.rc = -EIO;
     flags = spin_lock_irqsave(&ch->lock);
-    w.t0 = ata_clock(ch);
+    w.looked = ata_clock(ch);
+    w.waited = 0;
     if (ch->sleepers++ == 0) {
-        ch->sleep_from = w.t0;
+        ch->sleep_from = w.looked;
     }
     spin_unlock_irqrestore(&ch->lock, flags);
     wq_wait_event_nointr(&ch->wq, ata_wait_cond, &w);
