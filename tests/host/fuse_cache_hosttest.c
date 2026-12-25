@@ -19,7 +19,8 @@
  * A directory held by nothing but a name kept in it outlives neither its
  * removal nor an invalidation of that name. The walks are told of a directory
  * that has another parent, by a rename, an exchange or a LOOKUP that finds it
- * where the daemon has moved it. A write of part of a page that is
+ * where the daemon has moved it, one answered before the rename has returned
+ * too. A write of part of a page that is
  * not kept takes the page's other bytes from a READ, and reads again when the
  * page has changed meanwhile: cut by a truncation, written and sent by another
  * writer, or invalidated by the daemon. A change of another page costs no
@@ -77,7 +78,8 @@ static int sb_errors;
 /* The shrinker of the pages, `fuse_cache_register`'s. */
 static struct mem_shrinker *shrinker;
 
-/* What another thread does while the next READ is out, or NULL. */
+/* What another thread does while the next READ is out, or before the next
+ * rename returns, or NULL. */
 static void (*meanwhile)(void);
 
 static struct fuse_fs fs;
@@ -206,6 +208,17 @@ static void served_cut(uint64_t size)
     served_size = size;
 }
 
+/** Let the other thread of the row in, once. */
+static void let_in(void)
+{
+    void (*other)(void) = meanwhile;
+
+    meanwhile = NULL;
+    if (other) {
+        other();
+    }
+}
+
 /** The daemon's answer to one request: the bytes put in `args->out`. */
 int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fuse_args *args)
 {
@@ -247,6 +260,10 @@ int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fus
         taken[0] = args->data_len;
         k_memcpy(args->out, taken, sizeof(taken));
         return sizeof(taken);
+    case FUSE_RENAME:
+    case FUSE_RENAME2:
+        let_in();
+        return 0;
     default:
         return 0;
     }
@@ -277,14 +294,10 @@ int fuse_submit(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct f
 /** Let another thread in, then give the answer of the READ `request`. */
 int fuse_finish(struct fuse_conn *fc, struct fuse_request *request, const struct fuse_args *args)
 {
-    void (*other)(void) = meanwhile;
     int len = (int)request->len;
 
     (void)fc;
-    meanwhile = NULL;
-    if (other) {
-        other();
-    }
+    let_in();
     if (args) {
         k_memcpy(args->out, request->bytes, request->len);
     }
@@ -628,16 +641,71 @@ static void moved_directory(void)
     CHECK(root->refs == before, "each hold of a parent, once");
 }
 
+/* The directory a rename of `met_directory` moves "sub" to, and the one it
+ * moves it from. */
+static struct fuse_node *met_to, *met_from;
+
+/** Another thread finds the renamed directory at its new place. */
+static void meet_moved(void)
+{
+    fuse_put(&mnt, look_up(met_to, "sub", SUB_ID, 0));
+}
+
+/** Another thread finds both directories of an exchange at their new places. */
+static void meet_both(void)
+{
+    fuse_put(&mnt, look_up(met_from, "sub", DIR_ID, 0));
+    meet_moved();
+}
+
+/** Rename "sub" of `from` to "sub" of `to`, with `flags`, while another thread
+ * does `other` once the daemon has renamed it: the rename's answer. */
+static int rename_met(struct fuse_node *from, struct fuse_node *to, uint32_t flags,
+                      void (*other)(void))
+{
+    met_from = from;
+    met_to = to;
+    meanwhile = other;
+    return fuse_rename_flags(&mnt, from, "sub", to, "sub", flags);
+}
+
+/** A LOOKUP answered after the daemon has renamed a directory, and before the
+ * rename has returned, finds it at its new place: it stays there, two exchanged
+ * ones keep each other's, and one that was replaced has none. */
+static void met_directory(void)
+{
+    unsigned int before = root->refs;
+    struct fuse_node *to = look_up(root, "to", TWO_ID, 0);
+    struct fuse_node *sub = look_up(root, "sub", SUB_ID, 0);
+    struct fuse_node *other;
+
+    CHECK(rename_met(root, to, 0, meet_moved) == 0 && sub->parent == to,
+          "a renamed directory found before the rename returned");
+    other = look_up(root, "sub", DIR_ID, 0);
+    CHECK(rename_met(to, root, VFS_RENAME_EXCHANGE, meet_both) == 0 && sub->parent == root &&
+              other->parent == to,
+          "exchanged directories found before the exchange returned");
+    CHECK(rename_met(root, to, 0, meet_moved) == 0 && sub->parent == to && !other->parent,
+          "a directory replaced by one found before the rename returned");
+    fuse_put(&mnt, other);
+    fuse_put(&mnt, sub);
+    fuse_put(&mnt, to);
+    CHECK(root->refs == before, "each hold of a parent, once, after the renames met");
+}
+
 /** The daemon moves a directory by itself, and a LOOKUP finds it where it went:
- * the name kept for it in the old directory, whose time is not over, no longer
- * stands, and the daemon is asked. */
+ * the names kept for it in the old directory, whose time is not over, no longer
+ * stand, the one it had before a rename there among them, and the daemon is
+ * asked. */
 static void left_name(void)
 {
     struct fuse_node *to = look_up(root, "to", TWO_ID, 0);
     struct fuse_node *sub = look_up(root, "sub", SUB_ID, 60);
 
+    fuse_put(&mnt, look_up(root, "new", SUB_ID, 60));
     fuse_put(&mnt, look_up(to, "sub", SUB_ID, 60));
-    CHECK(!look_up(root, "sub", 0, 0), "a name the daemon's directory has left");
+    CHECK(!look_up(root, "new", 0, 0), "a name the daemon's directory has left");
+    CHECK(!look_up(root, "sub", 0, 0), "the name it had there before that one");
     fuse_put(&mnt, sub);
     fuse_put(&mnt, to);
     fuse_names_drop(&fs);
@@ -832,6 +900,7 @@ int main(void)
     removed_directory();
     invalidated_name();
     moved_directory();
+    met_directory();
     left_name();
 
     write_part(&parts[0]); /* which makes the table of pages, kept from then on */

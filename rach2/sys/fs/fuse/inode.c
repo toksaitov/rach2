@@ -141,20 +141,23 @@ void fuse_put(struct vfs_mount *mnt, void *node)
  * daemon reply introducing a loop in the parent references. The walks are told
  * of a directory with another parent (`vfs_seq_dir_moved`), which a rename has
  * moved, or the daemon itself, as a LOOKUP that finds it elsewhere shows. Its
- * old name, which may be kept in the cache then, is dropped, as Linux moves the
- * one dentry of a directory (`__d_unalias`, fs/dcache.c in 6.18), since a walk
- * that came by it would climb a `..` to another directory than it came from. */
+ * old name, which may be kept in the cache then, is dropped, one in the same
+ * directory too, as Linux moves the one dentry of a directory
+ * (`d_splice_alias`, fs/dcache.c in 6.18), since a walk that came by a name the
+ * directory has left would climb a `..` to another directory than it came
+ * from. */
 static int set_parent(struct vfs_mount *mnt, struct fuse_node *node, struct fuse_node *parent,
                       const char *name)
 {
     struct fuse_node *p, *old = node->parent;
+    int moves = old && parent && old != parent;
 
     for (p = parent; p; p = p->parent) {
         if (p == node) {
             return -EIO;
         }
     }
-    if (old && parent && old != parent) {
+    if (moves || (old && name && !same_name(node->name, name))) {
         fuse_name_drop(old, node->name);
     }
     if (parent) {
@@ -162,7 +165,7 @@ static int set_parent(struct vfs_mount *mnt, struct fuse_node *node, struct fuse
         k_strncpy(node->name, name, sizeof(node->name));
     }
     node->parent = parent;
-    if (old && parent && old != parent) {
+    if (moves) {
         vfs_seq_dir_moved();
     }
     fuse_put(mnt, old);
@@ -897,15 +900,23 @@ int fuse_readlink(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
     return rc;
 }
 
-/** Find a held directory by its current parent and name. */
-static struct fuse_node *find_dir(struct fuse_node *dir, const char *name)
+/** Whether the held directory `n` has the name `name` in `dir`. */
+static int dir_at(const struct fuse_node *n, const struct fuse_node *dir, const char *name)
+{
+    return n->parent == dir && same_name(n->name, name);
+}
+
+/** Find a held directory other than `but`, or NULL, by its current parent and
+ * name. */
+static struct fuse_node *find_dir(struct fuse_node *dir, const char *name,
+                                  const struct fuse_node *but)
 {
     struct fuse_node *n;
     uint32_t i;
 
     for (i = 0; i < FUSE_NODE_BUCKETS; i++) {
         for (n = dir->fs->nodes[i]; n; n = n->next) {
-            if (n->parent == dir && same_name(n->name, name)) {
+            if (n != but && dir_at(n, dir, name)) {
                 return n;
             }
         }
@@ -953,7 +964,7 @@ static int remove_name(struct vfs_mount *mnt, struct fuse_node *dir, const char 
     fuse_name_drop(dir, name);
     dir->attr_until = 0;
     if (rc == 0 && op == FUSE_RMDIR) {
-        n = find_dir(dir, name);
+        n = find_dir(dir, name, NULL);
         if (n) {
             fuse_hold(mnt, n);
             fuse_names_drop_dir(n);
@@ -975,24 +986,27 @@ int fuse_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
     return remove_name(mnt, dir ? dir : mnt->root, name, FUSE_RMDIR);
 }
 
-/** Update held directory paths after the daemon has committed a rename. */
-static void rename_paths(struct vfs_mount *mnt, struct fuse_node *old, const char *from,
-                         struct fuse_node *newdir, const char *to, uint32_t flags)
+/** Update held directory paths after the daemon has committed a rename. `over`
+ * is the directory, held, that the new name had before the request, or NULL: a
+ * LOOKUP answered between the rename and here has given either directory its
+ * new place already, where a search by name would take the one for the other.
+ * The mount is not needed, since no hold of a node reads it. */
+static void rename_paths(struct fuse_node *old, const char *from, struct fuse_node *newdir,
+                         const char *to, struct fuse_node *over, uint32_t flags)
 {
-    struct fuse_node *moved = find_dir(old, from);
-    struct fuse_node *over = find_dir(newdir, to);
+    struct fuse_node *moved = find_dir(old, from, over);
 
-    if (moved == over) {
-        return;
+    if (over && !dir_at(over, newdir, to)) {
+        over = NULL;
     }
     if (over && !(flags & VFS_RENAME_EXCHANGE)) {
-        set_parent(mnt, over, NULL, NULL);
+        set_parent(NULL, over, NULL, NULL);
     }
     if (moved) {
-        set_parent(mnt, moved, newdir, to);
+        set_parent(NULL, moved, newdir, to);
     }
     if (over && (flags & VFS_RENAME_EXCHANGE)) {
-        set_parent(mnt, over, old, from);
+        set_parent(NULL, over, old, from);
     }
 }
 
@@ -1004,7 +1018,7 @@ int fuse_rename_flags(struct vfs_mount *mnt, void *old, const char *from, void *
 {
     struct fuse_node *d = old ? old : mnt->root;
     struct fuse_node *target = newdir ? newdir : mnt->root;
-    struct fuse_node *moved, *over;
+    struct fuse_node *moved, *over, *replaced;
     char names[2 * (VFS_NAME_MAX + 1)];
     struct fuse_args args = {0};
     struct {
@@ -1033,6 +1047,10 @@ int fuse_rename_flags(struct vfs_mount *mnt, void *old, const char *from, void *
     args.data_len = first + second;
     moved = named(d, from);
     over = named(target, to);
+    replaced = find_dir(target, to, NULL);
+    if (replaced) {
+        fuse_hold(mnt, replaced);
+    }
     fuse_name_drop(d, from);
     fuse_name_drop(target, to);
     rc = fuse_call(d->fs->conn, flags ? FUSE_RENAME2 : FUSE_RENAME, d->id, &args);
@@ -1041,8 +1059,9 @@ int fuse_rename_flags(struct vfs_mount *mnt, void *old, const char *from, void *
     d->attr_until = 0;
     target->attr_until = 0;
     if (rc == 0) {
-        rename_paths(mnt, d, from, target, to, flags);
+        rename_paths(d, from, target, to, replaced, flags);
     }
+    fuse_put(mnt, replaced);
     named_changed(mnt, moved);
     named_changed(mnt, over);
     return rc;

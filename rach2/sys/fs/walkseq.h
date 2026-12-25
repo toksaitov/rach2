@@ -81,7 +81,8 @@ void vfs_seq_end_as(int kind);
  * its lookups take. A walk that finds the new parent then finds the sequence
  * moved too, and one that must stay below a directory (`walk_dotdot_ok`) does
  * not climb out of it, as Linux's `d_move` moves a dentry under `rename_lock`
- * (fs/dcache.c in 6.18). Any context, under a spinlock too.
+ * (fs/dcache.c in 6.18). Any context but an interrupt handler, under a spinlock
+ * too.
  */
 void vfs_seq_dir_moved(void);
 
