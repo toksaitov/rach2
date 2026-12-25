@@ -109,6 +109,9 @@ static void (*on_command_pending)(void); /* called once with PxCI still set */
 static int (*on_queued_issue)(uint32_t slot);
 static void (*on_sact_read)(void);
 static void (*on_comreset)(void); /* port 0's COMRESET, its DET 1 */
+/* Whether port 0 waits for its device's signature after a COMRESET, its
+   PxTFD busy, until PxSERR.DIAG.X is cleared with the link up. */
+static int signature_held;
 
 #define R_CAP  0x00
 #define R_GHC  0x04
@@ -137,6 +140,7 @@ static void (*on_comreset)(void); /* port 0's COMRESET, its DET 1 */
 #define CMD_FRE  0x0010u
 #define CMD_FR   0x4000u
 #define CMD_CR   0x8000u
+#define SERR_X   0x04000000u
 #define BOHC_BOS 0x0001u
 #define BOHC_OOS 0x0002u
 
@@ -247,7 +251,8 @@ static void model_issue(uint32_t base, uint32_t v)
  * the port is one of `empty_ports`, to DET 1 for one of `det_one_ports`, and
  * for port 0 at a steady speed (`link_steady`) to DET 3 at that speed. Port
  * 1's COMRESET is stamped in `p1_reset_at`, and port 0's are counted in
- * `p0_resets` and passed to `on_comreset`.
+ * `p0_resets` and passed to `on_comreset`. The device answers port 0's with
+ * COMINIT, PxSERR.DIAG.X, and its signature is held back (`signature_held`).
  */
 static void model_sctl(uint32_t base, uint32_t v)
 {
@@ -269,6 +274,25 @@ static void model_sctl(uint32_t base, uint32_t v)
         if (base == P0 && link_flaps && link_steady()) {
             reg[base + P_SSTS] = 0x103u | (v & 0xF0u);
         }
+        if (base == P0) {
+            reg[base + P_SERR] |= SERR_X;
+            reg[base + P_TFD] = 0x80;
+            signature_held = 1;
+        }
+    }
+}
+
+/** Clear the bits `v` of the model's register `off`, IS or a port's PxIS or
+ * PxSERR. */
+static void model_clear(uint32_t off, uint32_t v)
+{
+    reg[off] &= ~v;
+    if (off == R_IS) {
+        reg[R_IS] |= (reg[P0 + P_IS] ? 1u : 0u) | (reg[P1 + P_IS] ? 2u : 0u);
+    }
+    if (off == P0 + P_SERR && signature_held && !(reg[off] & SERR_X)) {
+        signature_held = 0;
+        reg[P0 + P_TFD] = 0x50;
     }
 }
 
@@ -284,7 +308,8 @@ static void model_sctl(uint32_t base, uint32_t v)
  * one only through a reset (`model_sctl`). PxCMD.CR and FR follow ST and
  * FRE, except that a stuck engine keeps CR; an engine that stops clears PxCI
  * and PxSACT. PxSACT is write-one-to-set.
- * IS, PxIS and PxSERR are write-one-to-clear, and a bit of IS cleared while
+ * IS, PxIS and PxSERR are write-one-to-clear; port 0's device posts its
+ * signature once PxSERR.DIAG.X is cleared. A bit of IS cleared while
  * its port's PxIS is still set comes back, since IS latches the ports' status
  * (AHCI 1.3.1, 10.6.2). A write of PxCI issues commands.
  */
@@ -336,10 +361,7 @@ static void model_w32(uint32_t off, uint32_t v)
         is_writes++;
     }
     if (off == R_IS || off == base + P_IS || off == base + P_SERR) {
-        reg[off] &= ~v;
-        if (off == R_IS) {
-            reg[R_IS] |= (reg[P0 + P_IS] ? 1u : 0u) | (reg[P1 + P_IS] ? 2u : 0u);
-        }
+        model_clear(off, v);
         return;
     }
     if (off == base + P_SACT) {
@@ -937,6 +959,7 @@ static void model_reset(void)
     on_queued_issue = 0;
     on_sact_read = 0;
     on_comreset = 0;
+    signature_held = 0;
     reset_completes = 1;
     handoff_answers = 1;
     link_comes_up = 1;
@@ -1818,11 +1841,10 @@ static void model_qemu_fail(int tag)
 }
 
 /** A COMRESET: the device drops every queued command, as QEMU's port reset
- *  ends each, and posts its signature. */
+ *  ends each. */
 static void ncq_comreset(void)
 {
     ncq_held = 0;
-    reg[P0 + P_TFD] = 0x50;
 }
 
 /** A read of PxSACT: the queued commands end at the `sact_end_after`th. */

@@ -113,6 +113,11 @@
 #define AHCI_SPD_SHIFT   4
 #define AHCI_SPD_MASK    0xFu
 
+/* SERR.DIAG.X: the device has sent COMINIT, as it does after a COMRESET. A
+   controller may hold the device's first FIS back, and leave PxTFD busy,
+   until the bit is cleared. */
+#define AHCI_SERR_DIAG_X 0x04000000u
+
 /* SCTL.DET: 1 requests a COMRESET, 0 lets the link come up again, and 4 takes
    the PHY offline. SCTL.SPD, at the bits of SSTS.SPD, is the fastest speed
    the link may negotiate, 0 for no limit. */
@@ -1860,10 +1865,30 @@ static void ahci_finish_queued(struct ahci_disk *d, uint32_t sact)
 }
 
 /**
+ * Whether `d`'s link is up after a COMRESET (SStatus DET 3) and its device has
+ * posted its signature (PxTFD with BSY and DRQ clear). PxSERR.DIAG.X is
+ * cleared at each look with the link up, since the signature may wait for that
+ * (`AHCI_SERR_DIAG_X`), as Linux's `sata_link_resume` clears SError before
+ * anything waits for the device (libata-sata.c:343-345). 1 or 0.
+ */
+static int ahci_port_back(const struct ahci_disk *d)
+{
+    uint32_t serr_off = ahci_port_off(d->port, AHCI_PxSERR);
+
+    if ((ahci_read32(ahci_port_off(d->port, AHCI_PxSSTS)) & AHCI_DET_MASK) != AHCI_DET_PRESENT) {
+        return 0;
+    }
+    if (ahci_read32(serr_off) & AHCI_SERR_DIAG_X) {
+        ahci_write32(serr_off, AHCI_SERR_DIAG_X);
+    }
+    return !(ahci_read32(ahci_port_off(d->port, AHCI_PxTFD)) & (AHCI_PxTFD_BSY | AHCI_PxTFD_DRQ));
+}
+
+/**
  * Reset `d`'s link at run time, so that the device holds no command: with
- * the command engine stopped, COMRESET for 2 ms, then wait for the link
- * (SStatus DET 3) and the device's signature (PxTFD with BSY and DRQ
- * clear), clear the errors the reset left and start the engine. This is
+ * the command engine stopped, COMRESET for 2 ms, then wait for the link and
+ * the device's signature (`ahci_port_back`), clear the errors the reset left
+ * and start the engine. This is
  * the hard reset libata's error handler gives a link whose error it cannot
  * pin on one command (`ata_eh_reset`, drivers/ata/libata-eh.c). QEMU runs
  * each queued command apart and goes on with the others when one fails;
@@ -1890,13 +1915,7 @@ static int ahci_port_reset(struct ahci_disk *d)
         ahci_poll_step();
     }
     ahci_write32(sctl_off, sctl | AHCI_SCTL_DET_NONE);
-    for (spin = AHCI_CMD_STEPS_MASKED; spin > 0; spin--) {
-        if ((ahci_read32(ahci_port_off(d->port, AHCI_PxSSTS)) & AHCI_DET_MASK) ==
-                AHCI_DET_PRESENT &&
-            !(ahci_read32(ahci_port_off(d->port, AHCI_PxTFD)) &
-              (AHCI_PxTFD_BSY | AHCI_PxTFD_DRQ))) {
-            break;
-        }
+    for (spin = AHCI_CMD_STEPS_MASKED; spin > 0 && !ahci_port_back(d); spin--) {
         ahci_poll_step();
     }
     ahci_write32(ahci_port_off(d->port, AHCI_PxSERR), 0xFFFFFFFFu);
