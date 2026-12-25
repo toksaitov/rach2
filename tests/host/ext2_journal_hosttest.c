@@ -2466,7 +2466,8 @@ static void abort_rows(void)
 
 /** Set the error bit in the superblock of the volume `v`, in its place, and
  * `count` errors with a first and a last one, each at a time, an inode, a block
- * and a line of its own. */
+ * and a line of its own. The last is past 2106, so that its time has a high
+ * byte, which lies apart from the rest. */
 static void debugfs_error(uint8_t *v, int count)
 {
     const char *path = fix_path("marked.img"), *asks = fix_path("marks");
@@ -2483,7 +2484,7 @@ static void debugfs_error(uint8_t *v, int count)
     snprintf(out, sizeof(out),
              "ssv state 3\nssv error_count %d\nssv first_error_time 20011122334455\n"
              "ssv first_error_ino 12\nssv first_error_block 3456\nssv first_error_line 78\n"
-             "ssv last_error_time 20021122334455\nssv last_error_ino 13\n"
+             "ssv last_error_time 21501122334455\nssv last_error_ino 13\n"
              "ssv last_error_block 6543\nssv last_error_line 87\n",
              count);
     fputs(out, f);
