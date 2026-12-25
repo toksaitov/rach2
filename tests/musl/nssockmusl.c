@@ -988,6 +988,22 @@ static int ping_request(int ns, int end, int seq)
     return -1;
 }
 
+/** Read all that is queued on the TUN `fd`: how many echo requests with the
+ * identifier `id` were there. The data of a ping's is the kernel's, so that
+ * `requests` passes over them. */
+static int pinged(int fd, int id)
+{
+    unsigned char d[2048];
+    const unsigned char *m;
+    int n, count = 0;
+
+    while ((n = (int)read(fd, d, sizeof(d))) > 0) {
+        m = request_in(d, n, "10.77.0.1", "fd77::1");
+        count += m && (m[4] << 8 | m[5]) == id;
+    }
+    return count;
+}
+
 /** Ping by `op` from the namespace `ns` in a child, answer its first request
  * in the other namespace, which ends nothing, and its second in its own. */
 static void ping_check(int op, int ns)
@@ -1024,7 +1040,7 @@ static void ping_check(int op, int ns)
     }
     close(end[0]);
     waitpid(pid, NULL, 0);
-    if (requests(tun[!ns], 0) != 0) {
+    if (id >= 0 && pinged(tun[!ns], id) != 0) {
         miss(whose, "a request left by the other namespace's TUN");
     }
 }
