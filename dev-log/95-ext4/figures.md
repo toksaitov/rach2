@@ -18,7 +18,7 @@ A volume of 8 GiB has 200,000 files in 2,000 directories. Four processes change 
 * A clean volume mounts in 7 to 10 ms, and in 62 to 70 on Linux.
 * After each mount every file of a sample could be read and `e2fsck -fn` found nothing.
 * **The cause of the miss:** the replay wrote each block of the log by a request of its own and waited for it, 0.13 ms apiece. The blocks now go into the buffer cache (`replay_write`), as in Linux's replay: one that several transactions changed is written once, and the writes rise over the disk with neighbours joined. The order that a cut relies on is the old one: the blocks, a flush, the empty log, a flush.
-* **What is left:** of 705 ms for 10,605 blocks, reading the log took 116 and the writes with their flush 577. The cache sends one request, waits, and sends the next, where Linux has many on the disk at once. That is so for every sync of the cache and for the journal's checkpoint, and several requests at once would serve all three.
+* **What was left:** of 705 ms for 10,605 blocks, reading the log took 116 and the writes with their flush 577, since the cache sent one request, waited, and sent the next. It now has several on the disk at once, in a replay, a checkpoint and every sync of a volume with a journal, and the mount takes a third of that ([several-writes.md](several-writes.md)).
 
 ## The names
 
