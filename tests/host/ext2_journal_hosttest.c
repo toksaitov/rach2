@@ -63,7 +63,8 @@
  *
  * The groups run alone with --NAME-only: life, life-orphan, again, held,
  * memory, abort, options, and of volumes with the features of ext4 four,
- * four-list, four-small, each, busy and sums, and far on one of nearly 16 TiB.
+ * four-list, four-small, each, busy and sums, and far on a sparse one of
+ * nearly 16 TiB.
  * The test includes no hosted header, as ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/block/disk.h"
@@ -215,6 +216,7 @@ static long asked;          /* the writes and flushes asked for */
 static long written;        /* the writes that were done */
 static long fail_at = -1;   /* the number of the one that fails, or -1 */
 static int failed;          /* that one came */
+static int power_off;       /* the writes from now on are lost, and nobody is told */
 static void (*in_commit)(void); /* the row's work inside a commit, at its first write to the log */
 
 static struct vfs_mount mnt;
@@ -279,6 +281,9 @@ static int disk_write(block_device_t *d, uint64_t lba, uint32_t count, const voi
     if (fails_now()) {
         return -EIO;
     }
+    if (power_off) {
+        return 0;
+    }
     written++;
     memcpy(disk + lba * 512, buf, (unsigned long)count * 512);
     note(lba, count, buf);
@@ -326,6 +331,13 @@ static uint32_t rd16(const uint8_t *p)
 static uint32_t rd32(const uint8_t *p)
 {
     return rd16(p) | rd16(p + 2) << 16;
+}
+
+/** Store `v` in the 16 bits at `p`. */
+static void wr16(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
 }
 
 /** Store `v` in the 32 bits at `p`. */
@@ -1546,10 +1558,9 @@ static void sums_rows(void)
 
 /* ---- a volume of nearly 16 TiB ---- */
 
-/* Its blocks, the most whose numbers the allocator gives out, and the place
- * from which on a file has its own by hand. */
-#define FAR_BLOCKS 0xFFFFFFFFul
-#define FAR_PLACE  (FAR_BLOCKS - 1000)
+/* The blocks that a volume has past the place where a file has its own by
+ * hand. */
+#define FAR_ROOM 1000
 
 /** The answer of the tool `argv`, with what it says in `said`, which has room
  * for 4,096 bytes. */
@@ -1559,9 +1570,9 @@ static int far_tool(const char *const argv[], char *said)
     return host_command(argv, 0, "/dev/null", said, 4096);
 }
 
-/** Move the bytes of file 0, one extent, to FAR_PLACE, and have e2fsck make
- * right what counts them, with the volume at `path`. */
-static void far_move(const char *path, uint32_t ino)
+/** Move the bytes of file 0, one extent, to block `place` and those after it,
+ * and have e2fsck make right what counts them, with the volume at `path`. */
+static void far_move(const char *path, uint32_t ino, uint64_t place)
 {
     const char *argv[] = {host_tool_path("e2fsck"), "-fy", path, 0};
     uint8_t *slot = v_inode(disk, ino);
@@ -1571,18 +1582,33 @@ static void far_move(const char *path, uint32_t ino)
 
     check(rd16(slot + 40) == 0xF30A && rd16(slot + 42) == 1 && count < 1000,
           "file 0 has %u extents", rd16(slot + 42));
-    memcpy(disk + FAR_PLACE * 4096, disk + from * 4096ul, count * 4096ul);
+    memcpy(disk + place * 4096, disk + from * 4096ul, count * 4096ul);
     memset(disk + from * 4096ul, 0xEE, count * 4096ul);
-    wr32(slot + 60, (uint32_t)FAR_PLACE);
+    wr32(slot + 60, (uint32_t)place);
+    wr16(slot + 58, (uint32_t)(place >> 32));
     check(bcache_invalidate(&dev) == 0, "a buffer is held");
     rc = far_tool(argv, said);
     check(rc == 1, "the moved file: e2fsck says %d: %.300s", rc, said);
 }
 
-/** Make a directory with two files on the mounted volume, and remove one. */
-static void far_names(void)
+/** Block `index` of the node `node` is at `place` or past it. */
+static void far_at(const void *node, uint32_t index, uint64_t place)
 {
-    void *dir;
+    struct ext2_run run = {0};
+
+    went(ext2_map_find(em, node, index, 1, &run), "a look-up of a block");
+    check(run.phys >= place && run.phys < em->blocks, "block %u is block %lu of the volume", index,
+          (unsigned long)run.phys);
+}
+
+/** Make the directory "d" on the mounted volume, with a file that has an
+ * attribute block and one that is removed, and a file of so many extents that
+ * its tree has a node. All but the attributes are at `place` or past it. */
+static void far_names(uint64_t place)
+{
+    void *dir, *node;
+    struct file f;
+    uint32_t i;
     int rc;
 
     OPS->lock_node(&mnt, mnt.root);
@@ -1590,23 +1616,49 @@ static void far_names(void)
     OPS->unlock_node(&mnt, mnt.root);
     rc = rc == 0 ? OPS->lookup(&mnt, mnt.root, "d", &dir) : rc;
     went(rc, "a mkdir");
-    if (rc == 0) {
-        name_make(dir, "a", 100000);
-        name_make(dir, "b", 100000);
-        name_remove(dir, "a", 0);
-        OPS->put(&mnt, dir);
+    if (rc != 0) {
+        return;
     }
+    far_at(dir, 0, place);
+    name_make(dir, "a", 100000);
+    name_make(dir, "b", 100000);
+    attr_give(dir, "b", 600);
+    name_remove(dir, "a", 0);
+    went(OPS->lookup(&mnt, dir, "b", &node), "a lookup");
+    far_at(node, 0, place);
+    OPS->put(&mnt, node);
+    OPS->put(&mnt, dir);
+    em->alloc_hint = place; /* the search for the attributes began at block 0 */
+    went(file_create(&f, FILES), "a create");
+    for (i = 0; i < 12; i++) {
+        went(file_write(&f, i * 8192, 4096), "a write with holes");
+    }
+    went(file_sync(&f, 11 * 8192 + 4096), "an fsync");
+    far_at(f.node, 22, place);
+    check(rd16((uint8_t *)((struct ext2_node *)f.node)->block + 6) == 1, "the tree has no node");
+    check((rd16((uint8_t *)((struct ext2_node *)f.node)->block + 20) != 0) == (place >> 32 != 0),
+          "the tree's node is not where the file is");
+    file_close(&f);
 }
 
-/**
- * Write to a sparse volume of every feature with FAR_BLOCKS blocks. A file at
- * its end grows there, and names come and go. `e2fsck` finds nothing then, and
- * the file has its bytes.
- */
-static void far_rows(void)
+/** Remove what `far_names` made. */
+static void far_empty(void)
+{
+    void *dir;
+
+    went(OPS->lookup(&mnt, mnt.root, "d", &dir), "a lookup");
+    name_remove(dir, "b", 0);
+    OPS->put(&mnt, dir);
+    name_remove(mnt.root, "d", 1);
+    went(file_remove(FILES), "a removal");
+}
+
+/** Make the disk a sparse volume of every feature with `blocks` blocks, whose
+ * path has room for `room` bytes at `path`. Whether this host can. */
+static int far_make(uint64_t blocks, char *path, uint32_t room)
 {
     static const char extended[] = "num_backup_sb=0,lazy_itable_init=1,lazy_journal_init=1";
-    char path[128], size[32], said[4096];
+    char size[32], said[4096];
     const char *make[] = {host_tool_path("mke2fs"),
                           "-qF",
                           "-text4",
@@ -1621,22 +1673,16 @@ static void far_rows(void)
                           path,
                           size,
                           0};
-    const char *judge[] = {host_tool_path("e2fsck"), "-fn", path, 0};
-    struct ext2_run run = {0};
-    struct file f;
-    uint32_t ino;
-    int rc;
 
     free(disk);
     free(in_journal);
     in_journal = 0;
-    disk_bytes = FAR_BLOCKS * 4096;
-    disk = sparse_make(disk_bytes, path, sizeof(path));
+    disk_bytes = blocks * 4096;
+    disk = sparse_make(disk_bytes, path, room);
     if (!disk) {
         printf("far: this host has no such file: left out\n");
-        return;
+        return 0;
     }
-    row = "far";
     step = "make";
     recording = 0;
     memset(known, 0, sizeof(known));
@@ -1644,36 +1690,82 @@ static void far_rows(void)
     dev.flags = BLOCK_FAULT_SAFE;
     dev.sector_count = disk_bytes / 512;
     check(bcache_invalidate(&dev) == 0, "a buffer is held");
-    snprintf(size, sizeof(size), "%luK", FAR_BLOCKS * 4);
+    snprintf(size, sizeof(size), "%luK", (unsigned long)blocks * 4);
     check(far_tool(make, said) == 0, "mke2fs says %.300s", said);
+    return 1;
+}
+
+/** Unmount, and hear what e2fsck says of the volume at `path`, which must be
+ * nothing. */
+static void far_judge(const char *path)
+{
+    const char *judge[] = {host_tool_path("e2fsck"), "-fn", path, 0};
+    char said[4096];
+    int rc;
+
+    went(volume_unmount(), "the unmount");
+    rc = far_tool(judge, said);
+    check(rc == 0, "e2fsck says %d: %.300s", rc, said);
+}
+
+/** Write to the sparse volume `name` of `blocks` blocks. A file at its end
+ * grows there, and names come; the power goes and the journal is replayed; and
+ * the names go. `e2fsck` finds nothing then, and the file has its bytes. */
+static void far_volume(const char *name, uint64_t blocks)
+{
+    const uint64_t place = blocks - FAR_ROOM;
+    char path[128];
+    struct file f;
+    uint32_t ino;
+
+    row = name;
+    if (!far_make(blocks, path, sizeof(path))) {
+        return;
+    }
     went(volume_mount(&vfs_ext4_type, 0, ""), "the mount");
+    if (em->mode != EXT2_MODE_RW) {
+        check(0, "the mode is %d: %s", em->mode, records);
+        went(volume_unmount(), "the unmount");
+        sparse_free(disk, disk_bytes);
+        disk = 0;
+        return;
+    }
     went(file_create(&f, 0), "a create");
     went(file_write(&f, 0, 60000), "a write");
     ino = ((struct ext2_node *)f.node)->ino;
     file_close(&f);
     went(volume_unmount(), "the unmount");
-    far_move(path, ino);
+    far_move(path, ino, place);
     step = "write";
     went(volume_mount(&vfs_ext4_type, 0, ""), "the second mount");
-    check(em->mode == EXT2_MODE_RW, "the mode is %d: %s", em->mode, records);
     went(OPS->lookup(&mnt, mnt.root, "f0", &f.node), "a lookup");
     went(OPS->open(&mnt, f.node, 0, &f.open), "an open");
     went(file_write(&f, 60000, 300000), "a write");
     went(file_sync(&f, 360000), "an fsync");
-    went(ext2_map_find(em, f.node, 359999 / 4096, 1, &run), "the last block");
-    check(run.phys > FAR_PLACE && run.phys < FAR_BLOCKS, "the file grew to block %lu",
-          (unsigned long)run.phys);
+    far_at(f.node, 359999 / 4096, place);
     file_close(&f);
-    far_names();
-    went(volume_unmount(), "its unmount");
-    rc = far_tool(judge, said);
-    check(rc == 0, "e2fsck says %d: %.300s", rc, said);
-    step = "read";
-    went(volume_mount(&vfs_ext4_type, VFS_MS_RDONLY, ""), "the third mount");
+    far_names(place);
+    power_off = 1;
+    went(volume_unmount(), "the unmount whose writes are lost");
+    power_off = 0;
+    check(v_needs(disk), "nothing is left to replay");
+    step = "replay";
+    went(volume_mount(&vfs_ext4_type, 0, ""), "the mount after the power went");
     files_judge(known, "after it");
-    went(volume_unmount(), "the last unmount");
+    far_judge(path);
+    step = "empty";
+    went(volume_mount(&vfs_ext4_type, 0, ""), "the last mount");
+    far_empty();
+    files_judge(known, "after the removals");
+    far_judge(path);
     sparse_free(disk, disk_bytes);
     disk = 0;
+}
+
+/** The largest volume whose blocks have numbers of 32 bits. */
+static void far_rows(void)
+{
+    far_volume("2^32 - 1 blocks", 0xFFFFFFFFul);
 }
 
 /**
