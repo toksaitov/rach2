@@ -352,7 +352,6 @@ class Bench:
             dig(self.old)
             self.step("seal", "old", self.old)
             self.step("copy", self.old, self.copy)
-            os.unlink(self.copy)  # it has been compared, and memory is short
         finally:
             m.cut()
         self.make_new()
@@ -486,7 +485,7 @@ class Bench:
             os.mkdir(self.notes)
             for name in ("target", "volpeer"):
                 shutil.copy(os.path.join(self.at("notes.1"), name), self.notes)
-            for path in (self.old, self.root, self.new):
+            for path in (self.old, self.copy, self.root, self.new):
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(path)
             self.do("out", self.old, status=3, says=", clean")
@@ -554,7 +553,6 @@ class Bench:
         self.do(*copy, status=1, says="is gone or fails", LOSE_DISK=f"{self.copy}:40")
         self.stop("the external disk goes during the second copy")
         self.do(*copy)
-        os.unlink(self.copy)
         self.killed(("list", self.old), "voljob: ")
         self.do("list", self.old)
         self.do("root", self.old, self.root)

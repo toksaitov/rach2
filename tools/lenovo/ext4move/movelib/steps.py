@@ -2,6 +2,7 @@
 second copy of its used blocks, and the boot block's state."""
 
 import contextlib
+import json
 import os
 import queue
 import threading
@@ -520,20 +521,36 @@ def seal_image(image, path, progress):
 
 def copy_old(image, copy, notes, progress):
     """The second copy of step 2's volume, or the rest of it, and then the mark
-    that it has been compared: the sum of the seal it was compared with."""
+    that it has been compared: the sum of the seal it was compared with, and
+    where the two files are."""
     seal, mark = Seal.load(notes("old.seal"), image), notes("copy.mark")
     with contextlib.suppress(FileNotFoundError):
         os.unlink(mark)
     there = os.path.getsize(copy) if os.path.exists(copy) else 0
     need_room(copy, max(seal.head["used"] * 4096 - there, 0), "the second copy")
     length = pack.make_copy(image, seal, copy, progress)
-    replace(mark, f"{seal.sum}\n".encode())
+    paths = {"image": os.path.abspath(image), "copy": os.path.abspath(copy)}
+    replace(mark, (json.dumps({"seal": seal.sum, **paths}) + "\n").encode())
     return length
 
 
-def judge_copies(out, notes):
-    """Refuse unless the old volume is whole in two files: its image, sealed
-    with the sum of step 2, and the second copy, compared with that seal."""
+def load_mark(mark):
+    """What copy_old left: the sum of the seal, the image and its copy."""
+    try:
+        with open(mark, encoding="ascii") as f:
+            values = json.load(f)
+        return values["seal"], values["image"], values["copy"]
+    except FileNotFoundError:
+        raise Refused(
+            f"{mark} is not there: the second copy has not been made and compared"
+        ) from None
+    except (ValueError, KeyError, TypeError):
+        raise Refused(f"{mark} is damaged: give `copy` again, which compares the copy") from None
+
+
+def judge_copies(out, notes, progress):
+    """Refuse unless the old volume is whole in two files, both read from their
+    disks: its image, sealed with the sum of step 2, and the second copy."""
     path, mark = notes("old.seal"), notes("copy.mark")
     if not os.path.exists(path):
         raise Refused(f"{path} is not there: seal the old image first")
@@ -541,11 +558,17 @@ def judge_copies(out, notes):
         seal = Seal.parse(f.read(), path)
     if digest_all(seal.whole) != out.marks["whole"]:
         raise Refused(f"{path} is of another image than the one that step 2 made")
-    if not os.path.exists(mark):
-        raise Refused(f"{mark} is not there: the second copy has not been made and compared")
-    with open(mark, encoding="ascii", errors="replace") as f:
-        if f.read() != f"{seal.sum}\n":
-            raise Refused(f"{mark}: the second copy is of another volume than {path}")
+    was, image, copy = load_mark(mark)
+    if was != seal.sum:
+        raise Refused(f"{mark}: the second copy is of another volume than {path}")
+    for file in (image, copy):
+        if not os.path.exists(file):
+            raise Refused(
+                f"{file} is not there, and the old volume must be whole in two files; "
+                "where one has another place now, give `copy` again with both"
+            )
+    judge_file(image, Seal.load(path, image), progress)
+    pack.judge_copy(copy, seal, progress)
 
 
 def load_volume(target, path, image):
@@ -567,11 +590,10 @@ def move_in(machine, target, image, notes, progress):
     if returned is not None and "whole" not in returned:
         raise Refused("the way back has begun and is not at its end: end it first")
     begun = "zeroing" in (Record.peek(notes("in.record")) or {})
-    if not begun:
-        judge_copies(out, notes)
     judge_boot(machine)
     if not begun:
         judge_kernel(machine)
+        judge_copies(out, notes, progress)
         judge_file(image, seal, progress)
     head = head_of(target, "in", volume=seal.sum, before=out.marks["whole"])
     record = Record(notes("in.record"), head)

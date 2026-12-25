@@ -144,7 +144,10 @@ def judge_copy(copy, seal, progress):
             progress.begin("comparing the copy", len(seal.used))
             done, at = _frames(fd, seal, end, progress)
             if done != len(seal.used) or not _is_ended(fd, seal, at, end):
-                raise Stopped(f"{copy} is not whole: its frame {done} is missing or wrong")
+                raise Refused(
+                    f"{copy} is not whole: its frame {done} is missing or wrong; "
+                    "`copy` writes it anew from there"
+                )
         finally:
             os.close(fd)
     progress.end()

@@ -17,6 +17,7 @@ the cases whose name has WORD.
 import argparse
 import contextlib
 import concurrent.futures
+import json
 import multiprocessing
 import os
 import random
@@ -461,8 +462,11 @@ def two_copies(bench, _, __):
     case.ok("seal", "old", f"{case.dir}/image")
     case.expect(3, *into, says="of another image than the one that step 2 made")
     write(seal, kept)
-    write(mark, "0" * 64 + "\n")
+    marked = json.loads(read(f"{bench.notes}/copy.mark"))
+    write(mark, json.dumps({**marked, "seal": "0" * 64}))
     case.expect(3, *into, says="is of another volume")
+    write(mark, json.dumps(marked)[:-9])
+    case.expect(3, *into, says="copy.mark is damaged")
     case.ok("copy", bench.old_image, copy)
     assert not os.path.exists(f"{case.notes}/in.record"), "a refused move left a record"
     assert case.disk() == bench.old and not case.number("events"), "something was written"
@@ -569,6 +573,32 @@ def image_first(bench, _, __):
     case.end()
 
 
+def copies_read(bench, _, __):
+    """`in` reads both files of the old volume before it writes: one that is
+    gone or has a wrong byte refuses it."""
+    case = Case(bench, "copies-read", bench.old)
+    into, path, copy = ("in", bench.new_image), f"{case.dir}/image", f"{case.dir}/copy"
+    write(path, bench.old)
+    case.ok("copy", path, copy)
+    whole = read(copy)
+    os.unlink(copy)
+    case.expect(3, *into, says=f"{copy} is not there")
+    half = len(whole) // 2
+    write(copy, whole[:half] + bytes(c ^ 255 for c in whole[half : half + 64]) + whole[half + 64 :])
+    case.expect(3, *into, says=f"{copy} is not whole")
+    case.ok("copy", path, copy)
+    spoiled(bench, path)
+    case.expect(3, *into, says=f"{path} is not what was sealed")
+    os.unlink(path)
+    case.expect(3, *into, says=f"{path} is not there")
+    assert not os.path.exists(f"{case.notes}/in.record"), "a refused move left a record"
+    assert case.disk() == bench.old and not case.number("events"), "something was written"
+    write(path, bench.old)
+    case.ok(*into)
+    assert case.disk() == bench.new
+    case.end()
+
+
 def records(bench, _, __):
     """A record cut short at each byte of its last lines goes on; one that is
     damaged before them is refused; so is a file that changed since."""
@@ -642,6 +672,7 @@ def main():
         jobs += [(first_step, "", 0), (root_image, "", 0)]
         jobs += [(two_copies, "", 0), (second_copy, "", 0), (image_first, "", 0)]
         jobs += [(unplugged, n, k) for n in ("out", "seal", "copy", "in", "back") for k in (3, 90)]
+        jobs += [(copies_read, "", 0)]
         jobs += [(unplugged, n, WRITING) for n in ("in", "back")]
         for name in ("in", "back"):
             events, messages = counts(BENCH, name)
