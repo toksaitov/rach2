@@ -2600,22 +2600,25 @@ static void swap_fault_drop(uintptr_t phys, int cached)
  * with the regions' lock let go when the caller allows it (`mmap_may_drop`),
  * as Linux lets mmap_lock go across the read, and the region is found again
  * after it; a fault that finds another's read under way waits for it and
- * resolves again. The entry is replaced only while it is still `pte`, under
- * the page-table lock. When no other entry names the slot after this one,
- * the frame leaves the cache (`swap_take`), and a write maps it writable at
- * once when no other reference holds the frame either (`frame_maps`): an
- * entry that shared the slot, the parent's or a child's after a fork, may
- * have mapped the cache's frame before this one, and a store through this
- * mapping would then change that process's page, so Linux's do_swap_page
- * maps a page writable only when its swap entry was exclusive or the
- * folio's count is its own (mm/memory.c). Otherwise the page is mapped
- * read-only, copy-on-write in a writable region, so that a shared frame is
- * never written. 1 when the page is mapped and allows the access; -1 to
- * resolve again: the entry changed, a read was waited for, or a write found
- * the page shared, whose copy the next try makes; 0 when no frame could be
- * had, or the read failed, which sets `bus_fault`, as Linux answers a page
- * it could not read with VM_FAULT_SIGBUS: a page is never zeroed in its
- * place.
+ * resolves again. The entry is replaced, and the frame marked anonymous,
+ * only while the entry is still `pte` and the cache still has the frame for
+ * the slot, under the page-table lock: an entry may name a slot again that
+ * was freed and taken for another page meanwhile, as Linux's do_swap_page
+ * looks at the folio's entry again (folio_matches_swap_entry). When no other
+ * entry names the slot after this one, the frame leaves the cache
+ * (`swap_take`), and a write maps it writable at once when no other
+ * reference holds the frame either (`frame_maps`): an entry that shared the
+ * slot, the parent's or a child's after a fork, may have mapped the cache's
+ * frame before this one, and a store through this mapping would then change
+ * that process's page, so Linux's do_swap_page maps a page writable only
+ * when its swap entry was exclusive or the folio's count is its own
+ * (mm/memory.c). Otherwise the page is mapped read-only, copy-on-write in a
+ * writable region, so that a shared frame is never written. 1 when the page
+ * is mapped and allows the access; -1 to resolve again: the entry or the
+ * slot's frame changed, a read was waited for, or a write found the page
+ * shared, whose copy the next try makes; 0 when no frame could be had, or
+ * the read failed, which sets `bus_fault`, as Linux answers a page it could
+ * not read with VM_FAULT_SIGBUS: a page is never zeroed in its place.
  */
 static int swap_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int write, pte_t pte)
 {
@@ -2680,14 +2683,14 @@ static int swap_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int write
         }
     }
     prot = vma->prot;
-    frame_make_anon(phys);
     lock = mm_ptl_lock(mm);
     e = user_pte(mm->dir, page);
-    if (!e || *e != pte) {
+    if (!e || *e != pte || !swap_cache_is(phys, slot)) {
         mm_ptl_unlock(mm, lock);
         swap_fault_drop(phys, 1);
         return -1;
     }
+    frame_make_anon(phys);
     alone = swap_take(slot, phys) && frame_maps(phys / PAGE_SIZE) == 1;
     flags = PTE_P | PTE_U | paging_prot_bits(prot);
     if (prot & VM_PROT_WRITE) {

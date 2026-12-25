@@ -93,6 +93,10 @@
  * but never stored to it; and a space on the list with no region of the
  * file left leaves the list.
  *
+ * Three rows give a swap entry's fault a slot that is freed and taken for
+ * another page before the entry's lock, which the fault must map nothing
+ * for, and one that keeps its frame.
+ *
  * Two rows give a /proc reader's `paging_access` with
  * PAGING_ACCESS_KILLABLE a page of a shared file that is not present,
  * whose share runs with the regions' lock let go while another thread
@@ -1432,6 +1436,92 @@ static void fault_race_rows(void)
     free(dir);
 }
 
+/* The model's swap cache (swap_none.c). */
+extern swap_slot_t host_swap_slot;
+extern uintptr_t host_swap_frame;
+extern int (*host_swap_get)(swap_slot_t s, uintptr_t *phys);
+
+/** The cache's frame for the row's slot, with a reference for the fault. */
+static int slot_frame_get(swap_slot_t s, uintptr_t *phys)
+{
+    (void)s;
+    frame_ref(host_swap_frame);
+    *phys = host_swap_frame;
+    return 1;
+}
+
+/** Another processor's turn before the fault takes the page-table lock: the
+ * slot is freed and taken for the page of the frame below. */
+static void slot_taken_again(struct mm *mm)
+{
+    (void)mm;
+    host_ptl_hook = NULL;
+    host_swap_frame = RACE_FRAME - PAGE_SIZE;
+}
+
+/**
+ * A swap entry's fault whose slot is given to another page while the fault
+ * holds the frame it found: the entry reads the same, and the fault maps
+ * nothing, gives the frame back without the anonymous mark and resolves
+ * again. With the cache's frame unchanged it maps the frame.
+ */
+static void slot_again_rows(void)
+{
+    static struct mm mm;
+    static vma_t vma;
+    static uint32_t marks[RACE_FRAME / PAGE_SIZE / 32u + 1u];
+    page_dir_t *dir = calloc(1, sizeof(*dir));
+    page_table_t *table = calloc(1, sizeof(*table));
+    uintptr_t addr = USER_ADDR_MIN + 0x400000u;
+    pte_t *e = &table->pages[MMU_INDEX(addr)];
+    pte_t entry = swap_pte(1);
+    uint32_t *had = _frames, *had_marks = _frame_anon;
+    size_t number = _frames_number;
+
+    _frames = race_frames;
+    _frames_number = RACE_FRAME / PAGE_SIZE + 1u;
+    _frame_anon = marks;
+    dir->logical_page_tables[(uint32_t)addr / PAGE_SIZE / 1024u] = table;
+    mm.dir = dir;
+    vma.start = addr;
+    vma.end = addr + PAGE_SIZE;
+    vma.prot = VM_PROT_READ | VM_PROT_WRITE;
+    mm.vm.first = mm.vm.last = &vma;
+    race_vma = &vma;
+    race_space = &mm.vm;
+    host_swap_slot = 1;
+    host_swap_get = slot_frame_get;
+    mmap_read_lock(&mm);
+
+    RACE_REFS = 1;
+    race_frames[RACE_FRAME / PAGE_SIZE - 1u] = 1;
+    host_swap_frame = RACE_FRAME;
+    host_ptl_hook = slot_taken_again;
+    *e = entry;
+    check(swap_fault(&mm, &vma, addr, 0, entry) == -1 && *e == entry && !host_ptl_hook,
+          "a swap entry whose slot was given to another page meanwhile maps no frame");
+    check(RACE_REFS == 1 && !frame_is_anon(RACE_FRAME),
+          "and the frame the fault held is given back as it was");
+    host_swap_frame = RACE_FRAME;
+    *e = entry;
+    check(swap_fault(&mm, &vma, addr, 0, entry) == 1 && PTE_ADDR(*e) == RACE_FRAME &&
+              frame_is_anon(RACE_FRAME),
+          "a swap entry whose slot has its frame still maps it");
+
+    mmap_unlock(&mm);
+    host_swap_slot = 0;
+    host_swap_get = NULL;
+    host_swap_frame = 0;
+    race_vma = 0;
+    race_space = 0;
+    _frames = had;
+    _frames_number = number;
+    _frame_anon = had_marks;
+    k_memset(race_frames, 0, sizeof(race_frames));
+    free(table);
+    free(dir);
+}
+
 /* ---- a killable access whose fault lets the regions' lock go ---- */
 
 /* What another thread does while the regions' lock is let go and while a
@@ -1606,6 +1696,7 @@ int main(void)
     recovered_rows();
     cow_race_rows();
     fault_race_rows();
+    slot_again_rows();
     killed_access_rows();
     give_way_rows();
     check(boot_carves == 0, "no row reached the boot allocator after the heap exists");

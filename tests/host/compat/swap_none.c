@@ -1,6 +1,9 @@
 /* Swap for a host test (mm/swap.h, mm/swapfile.h, mm/zswap.h) that has no
  * swap area: no entry ever names a slot, no slot is taken, swapon is
- * refused, and zswap's pool holds nothing. */
+ * refused, and zswap's pool holds nothing. A test of a swap entry's fault
+ * sets `host_swap_slot`, the slot every entry then names, `host_swap_frame`,
+ * the frame the cache has for it, and `host_swap_get`, its
+ * `swap_cache_get`. */
 #include "../../../rach2/sys/lib/kerrno.h"
 #include "../../../rach2/sys/mm/rmap.h"
 #include "../../../rach2/sys/mm/swap.h"
@@ -10,6 +13,10 @@
 int vm_swappiness = 60;
 int vm_page_cluster;
 
+swap_slot_t host_swap_slot;
+uintptr_t host_swap_frame;
+int (*host_swap_get)(swap_slot_t s, uintptr_t *phys);
+
 /** The entry of slot `s`: the mark alone, since no slot exists. */
 pte_t swap_pte(swap_slot_t s)
 {
@@ -17,11 +24,11 @@ pte_t swap_pte(swap_slot_t s)
     return PTE_SWAPMARK;
 }
 
-/** The slot of entry `e`: none. */
+/** The slot of entry `e`: the test's, or none. */
 swap_slot_t swap_slot_of(pte_t e)
 {
     (void)e;
-    return 0;
+    return host_swap_slot;
 }
 
 /** Whether swap takes pages: no. */
@@ -57,12 +64,10 @@ void swap_entry_free(pte_t e)
     (void)e;
 }
 
-/** The cache's frame for slot `s`: none. */
+/** The cache's frame for slot `s`: the test's, or none. */
 int swap_cache_get(swap_slot_t s, uintptr_t *phys)
 {
-    (void)s;
-    (void)phys;
-    return 0;
+    return host_swap_get ? host_swap_get(s, phys) : 0;
 }
 
 /** Nothing to wait for. */
@@ -118,12 +123,10 @@ int swap_cache_has(uintptr_t phys)
     return 0;
 }
 
-/** Whether the cache holds a frame for slot `s`: no. */
+/** Whether the cache holds frame `phys` for slot `s`: the test's, or no. */
 int swap_cache_is(uintptr_t phys, swap_slot_t s)
 {
-    (void)phys;
-    (void)s;
-    return 0;
+    return host_swap_slot != 0 && s == host_swap_slot && phys == host_swap_frame;
 }
 
 /** Nothing: no frame is in the cache. */
