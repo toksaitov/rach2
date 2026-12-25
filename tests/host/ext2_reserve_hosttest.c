@@ -82,7 +82,8 @@ static struct vfs_mount mount;
 static block_device_t device;
 /* The one group's descriptor, then its byte that marks its block bitmap
  * checked (`bitmap_check`), set so that the rows' reads are the plans'. */
-static uint8_t descriptors[33], payload[8192], result[8192];
+static uint8_t payload[8192], result[8192];
+static struct ext2_gd_page gd_pages[3], *gd_page_of[4]; /* 189 groups at the most */
 /* The process's thread group, whose pending signals a killable wait reads. */
 static struct tgroup group;
 static struct cred process_cred;
@@ -1043,6 +1044,7 @@ int bcache_flush(block_device_t *dev)
  */
 static void reset(uint32_t available)
 {
+    uint8_t *gd;
     uint32_t i;
 
     table_tracking = 0;
@@ -1063,8 +1065,6 @@ static void reset(uint32_t available)
     fetch_hook = 0;
     k_memset(&mount, 0, sizeof(mount));
     k_memset(&batch, 0, sizeof(batch));
-    k_memset(descriptors, 0, sizeof(descriptors));
-    descriptors[32] = 1;
     for (i = 0; i < TEST_BLOCKS; i++) {
         buffers[i].data = disk[i];
         buffers[i].bytes = 4096;
@@ -1073,11 +1073,19 @@ static void reset(uint32_t available)
             disk[2][i / 8] |= (uint8_t)(1u << (i % 8));
         }
     }
-    LE32_PUT(descriptors, 2);
-    LE32_PUT(descriptors + 4, 3);
-    LE32_PUT(descriptors + 8, 4);
-    LE16_PUT(descriptors + 12, available);
-    k_memcpy(disk[1], descriptors, 32);
+    k_memset(gd_pages, 0, sizeof(gd_pages));
+    for (i = 0; i < 3; i++) {
+        gd_page_of[i] = &gd_pages[i];
+    }
+    volume.gd = gd_page_of;
+    volume.desc_size = 32;
+    gd = ext2_gd(&volume, 0);
+    LE32_PUT(gd + EXT2_BLOCK_BITMAP, 2);
+    LE32_PUT(gd + EXT2_INODE_BITMAP, 3);
+    LE32_PUT(gd + EXT2_INODE_TABLE, 4);
+    ext2_gd_count_set(gd, EXT2_GD_FREE_BLOCKS, available);
+    *ext2_gd_state(&volume, 0) = EXT2_GROUP_CHECKED;
+    k_memcpy(disk[1], gd, 32);
     volume.dev = &device;
     volume.mnt = &mount;
     volume.block_size = 4096;
@@ -1087,7 +1095,6 @@ static void reset(uint32_t available)
     volume.ipg = volume.inodes = 32;
     volume.groups = 1;
     volume.inode_size = 128;
-    volume.gd = descriptors;
     volume.free_blocks = available;
     volume.r_blocks = 8;
     volume.mode = EXT2_MODE_RW;
@@ -1463,11 +1470,9 @@ static void overlap_punch_row(void)
           "the inodes go first and the bitmap and descriptor after");
 }
 
-/* The descriptors of `inode_rows`' volume: group 128's, the first with a free
- * inode, is in the second block of the table. After them, a byte a group,
- * each set as `descriptors` sets its own. */
+/* The groups of `inode_rows`' volume: the descriptor of group 128, the first
+ * with a free inode, is in the second block of the table. */
 #define WIDE_GROUPS 129u
-static uint8_t wide_descriptors[WIDE_GROUPS * 33];
 
 /**
  * Point the volume at `WIDE_GROUPS` groups of 32 inodes, of which only group
@@ -1476,13 +1481,18 @@ static uint8_t wide_descriptors[WIDE_GROUPS * 33];
  */
 static void wide_volume(void)
 {
+    uint8_t *gd;
+    uint32_t g;
+
     reset(20);
-    k_memset(wide_descriptors, 0, sizeof(wide_descriptors));
-    k_memset(wide_descriptors + WIDE_GROUPS * 32, 1, WIDE_GROUPS);
-    LE32_PUT(wide_descriptors + 128 * 32 + 4, 6);
-    LE32_PUT(wide_descriptors + 128 * 32 + 8, 7);
-    LE16_PUT(wide_descriptors + 128 * 32 + 14, 5);
-    volume.gd = wide_descriptors;
+    k_memset(gd_pages, 0, sizeof(gd_pages));
+    for (g = 0; g < WIDE_GROUPS; g++) {
+        *ext2_gd_state(&volume, g) = EXT2_GROUP_CHECKED;
+    }
+    gd = ext2_gd(&volume, 128);
+    LE32_PUT(gd + EXT2_INODE_BITMAP, 6);
+    LE32_PUT(gd + EXT2_INODE_TABLE, 7);
+    ext2_gd_count_set(gd, EXT2_GD_FREE_INODES, 5);
     volume.groups = WIDE_GROUPS;
     volume.ipg = 32;
     volume.inodes = WIDE_GROUPS * 32;

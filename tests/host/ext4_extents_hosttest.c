@@ -1016,29 +1016,19 @@ static void volume_sync(void)
     memcpy(disk + SB + S_COMPAT, features_kept, sizeof(features_kept));
 }
 
-/** Mount the volume with a model of a journal. The features that the mount does
- * not know are taken off while it looks, and it is told of them after. So it is
- * with the descriptors of groups whose bitmaps lie in another group. */
+/** Mount the volume with a model of a journal. The features that would have the
+ * mount look for a real one, or be read-only, are taken off while it looks, and
+ * it is told of them after. */
 static void volume_mount(void)
 {
-    static uint8_t kept[32 * 32];
     uint32_t compat = rd32(disk + SB + S_COMPAT), incompat = rd32(disk + SB + S_INCOMPAT);
-    uint32_t ro = rd32(disk + SB + S_ROCOMPAT), per = rd32(disk + SB + 32), g;
-    uint32_t groups = incompat & FLEX_BG ? (uint32_t)(disk_bytes / v_block() / per) : 0;
-    uint8_t *gd = disk + (rd32(disk + SB + 20) + 1) * v_block();
+    uint32_t ro = rd32(disk + SB + S_ROCOMPAT), g;
     int rc;
-
-    memcpy(kept, gd, groups * 32ul);
-    for (g = 1; g < groups; g++) {
-        for (rc = 0; rc < 3; rc++) {
-            wr32(gd + g * 32 + rc * 4, g * per + 2000 + (uint32_t)rc);
-        }
-    }
 
     records[0] = 0;
     memcpy(features_kept, disk + SB + S_COMPAT, sizeof(features_kept));
     wr32(disk + SB + S_COMPAT, compat & ~4u);
-    wr32(disk + SB + S_INCOMPAT, 2);
+    wr32(disk + SB + S_INCOMPAT, 2 | (incompat & FLEX_BG));
     wr32(disk + SB + S_ROCOMPAT, ro & 3);
     disk[SB + 58] |= 1; /* unmounted: a journal's volume is not checked */
     if (bcache_invalidate(&dev) != 0) {
@@ -1046,9 +1036,9 @@ static void volume_mount(void)
     }
     memset(&mnt, 0, sizeof(mnt));
     memset(&tx, 0, sizeof(tx));
-    mnt.type = &vfs_ext2_type;
+    mnt.type = incompat & FLEX_BG ? &vfs_ext4_type : &vfs_ext2_type;
     mnt.dev = &dev;
-    rc = vfs_ext2_type.mount(&mnt, &dev, 0, "errors=continue");
+    rc = mnt.type->mount(&mnt, &dev, 0, "errors=continue");
     if (rc != 0) {
         stop("a volume did not mount", records);
     }
@@ -1062,11 +1052,9 @@ static void volume_mount(void)
     em->csum.seed = slow_crc(~0u, disk + SB + 104, 16);
     em->journal = &journal;
     volume_sync();
-    memcpy(gd, kept, groups * 32ul);
-    memcpy(em->gd, kept, groups * 32ul);
-    memset(em->gd + em->groups * 32ul, 1, groups); /* bitmaps the driver takes for checked */
-    if (groups != 0 && bcache_invalidate(&dev) != 0) {
-        k_panic("the cache did not empty");
+    /* No check has read the bitmaps of a volume of ext4. */
+    for (g = 0; (incompat & FLEX_BG) && g < em->groups; g++) {
+        *ext2_gd_state(em, g) = EXT2_GROUP_CHECKED;
     }
     records[0] = 0;
 }

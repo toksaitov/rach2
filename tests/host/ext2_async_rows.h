@@ -526,6 +526,7 @@ static void async_late_gate_row(int syncing)
     struct vfs_statfs st;
     struct ext2_mount *em;
     uint64_t before = 0;
+    uint32_t bit;
     int rc, ready;
 
     if (flush_row_mount()) {
@@ -540,7 +541,8 @@ static void async_late_gate_row(int syncing)
             goto out;
         }
         before = st.bfree;
-        group_pause_block = ext2_le32(em->gd + (em->late[0] - em->first_data) / em->bpg * 32);
+        group_pause_block =
+            ext2_gd_place(em, ext2_group_of(em, em->late[0], &bit), EXT2_BLOCK_BITMAP);
         group_paused = 0;
         late_gate_rc = -1;
         read_pause = group_turn;
