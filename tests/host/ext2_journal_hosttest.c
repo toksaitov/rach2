@@ -1244,6 +1244,23 @@ static void name_make(void *dir, const char *name, uint32_t size)
     OPS->put(&mnt, node);
 }
 
+/** Move the directory `name` from `from` into `to`, which has none of that
+ * name. The walk that looks for `to` below it loads directories into nodes of
+ * its own stack. */
+static void dir_move(void *from, void *to, const char *name)
+{
+    int rc;
+
+    sleep_lock_take(&mnt.rename);
+    OPS->lock_node(&mnt, from);
+    OPS->lock_node(&mnt, to);
+    rc = OPS->rename(&mnt, from, name, to, name);
+    OPS->unlock_node(&mnt, to);
+    OPS->unlock_node(&mnt, from);
+    sleep_lock_give(&mnt.rename);
+    went(rc, "a move of a directory");
+}
+
 /** What e2fsck says of the volume on the disk, which must be nothing. */
 static void busy_judge(const char *when)
 {
@@ -1256,9 +1273,10 @@ static void busy_judge(const char *when)
 /**
  * A busy life of the volume: directories with files of many sizes in every
  * group, attributes in the inode and in a block, slow links, and a part of all
- * that removed, given other attributes and made anew; and then all of it
- * removed. `e2fsck` judges each of the two unmounts, and at the end the volume
- * has the free blocks and inodes it began with.
+ * that removed, given other attributes and made anew; a directory moved into
+ * others and back; and then all of it removed. `e2fsck` judges each of the two
+ * unmounts, and at the end the volume has the free blocks and inodes it began
+ * with.
  */
 static void busy(const struct shape *s)
 {
@@ -1303,6 +1321,9 @@ static void busy(const struct shape *s)
         }
         went(OPS->sync(&mnt), "a sync");
     }
+    dir_move(mnt.root, dirs[0], "d1");
+    dir_move(dirs[0], dirs[2], "d1");
+    dir_move(dirs[2], mnt.root, "d1");
     for (i = 0; i < DIRS; i++) {
         OPS->put(&mnt, dirs[i]);
     }

@@ -622,7 +622,9 @@ static int slot_read(struct ext2_mount *em, int kind, uint32_t ino, uint8_t *raw
  * holds the lock reports it (`ext2_stale`), as Linux's `ext2_lookup` does.
  * An orphan that the mount is ending (`ext2_orphan_ending`) loads without a
  * link, whatever stands in its deletion time, which is the next orphan's
- * number. 0, the read's -errno, -EIO, or -ESTALE.
+ * number. `n` may be a node on the caller's stack that nobody cleared, so what
+ * a look at the file's blocks trusts in it, the run kept last and the note of
+ * fresh blocks, starts empty. 0, the read's -errno, -EIO, or -ESTALE.
  */
 static int inode_load(struct ext2_mount *em, uint32_t ino, struct ext2_node *n, int report)
 {
@@ -634,6 +636,8 @@ static int inode_load(struct ext2_mount *em, uint32_t ino, struct ext2_node *n, 
         return rc;
     }
     n->ino = ino;
+    n->extent.count = 0;
+    n->fresh = 0;
     n->extra_isize = 0;
     if (em->inode_size > EXT2_GOOD_OLD) {
         n->extra_isize = ext2_le16(raw + EXT2_EXTRA_ISIZE);
