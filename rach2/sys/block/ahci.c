@@ -1482,7 +1482,8 @@ static void ahci_acknowledge(struct ahci_disk *d)
     ahci_write32(AHCI_IS, 1u << d->port);
 }
 
-static void ahci_drain(struct ahci_disk *d);
+static int ahci_drain(struct ahci_disk *d);
+static void ahci_start_over(struct ahci_disk *d);
 static void ahci_start_next(struct ahci_disk *d);
 static int ahci_flush(struct ahci_disk *d);
 
@@ -1761,20 +1762,25 @@ static int ahci_claim_sleep(struct ahci_disk *d, uint64_t *due, uint32_t *steps)
  * command waits (libata-core.c:1596, 1607-1616). Any other caller spins, a
  * step at a time (`ahci_poll_step`): a caller with interrupts off, whose
  * bound is five seconds, cannot spin for the thirty seconds and more of a
- * holder's with them on. Returns 0 with
- * the port claimed and `*steps` what is left, or `-EIO`, logged, with
- * nothing claimed and the port untouched, since its state is the holder's.
+ * holder's with them on. A command in flight that the drain may not take back
+ * is waited for within the same bound, five seconds at a time. Returns 0 with
+ * the port claimed and `*steps` what is left, or `-EIO`, logged, with nothing
+ * claimed and the port untouched, since its state is the holder's or that
+ * command's.
  */
 static int ahci_claim(struct ahci_disk *d, uint8_t command, uint32_t *steps)
 {
     uint32_t flags = spin_lock_irqsave(&d->lock);
     uint64_t due = 0;
 
-    while (d->polling) {
-        int expired;
+    while (d->polling || ahci_drain(d) != 0) {
+        int expired, held = d->polling;
 
         spin_unlock_irqrestore(&d->lock, flags);
-        if (ahci_can_sleep()) {
+        if (!held) {
+            expired = *steps <= AHCI_CMD_STEPS_MASKED;
+            *steps -= expired ? 0 : AHCI_CMD_STEPS_MASKED;
+        } else if (ahci_can_sleep()) {
             expired = ahci_claim_sleep(d, &due, steps) != 0;
         } else {
             expired = --*steps == 0;
@@ -1784,12 +1790,12 @@ static int ahci_claim(struct ahci_disk *d, uint8_t command, uint32_t *steps)
         }
         if (expired) {
             klog(KLOG_WARN, "ahci", "port %d: command 0x%X failed: %s", d->port, (unsigned)command,
-                 "another polled command held the port");
+                 held ? "another polled command held the port"
+                      : "a command in flight had no answer");
             return -EIO;
         }
         flags = spin_lock_irqsave(&d->lock);
     }
-    ahci_drain(d);
     d->polling = 1;
     spin_unlock_irqrestore(&d->lock, flags);
     return 0;
@@ -1898,6 +1904,7 @@ static int ahci_command_claimed(struct ahci_disk *d, uint8_t command, uint64_t l
         }
         ahci_poll_step();
     }
+    d->resets = 0;
     rc = ahci_judge_polled(d, bytes, write);
     ahci_acknowledge(d);
     return rc;
@@ -2160,14 +2167,13 @@ static int ahci_port_reset(struct ahci_disk *d)
 }
 
 /**
- * End every queued command of `d` with `EIO` after a failure that pins on
- * none of them, `why` saying how: the device's log names none, or they have
- * not all answered within a polled caller's bound. `is` is the port's
- * interrupt status. The port is reset first, so that none of them is still
- * in flight when its request and its buffer are given back: stopping the
- * engine ends no queued command (`ahci_port_reset`), and one the device
- * finished later would move its data through a freed buffer. Under the
- * port's lock with interrupts off.
+ * End every queued command of `d` with `EIO` after a failure that pins on none
+ * of them, `why` saying how the device's log names none. `is` is the port's
+ * interrupt status. The port is reset first, so that none of them is still in
+ * flight when its request and its buffer are given back: stopping the engine
+ * ends no queued command (`ahci_port_reset`), and one the device finished later
+ * would move its data through a freed buffer. Under the port's lock with
+ * interrupts off.
  */
 static void ahci_queued_reset(struct ahci_disk *d, uint32_t is, const char *why)
 {
@@ -2370,10 +2376,10 @@ static void ahci_start_next(struct ahci_disk *d)
  * and complete the tags that ended, as the interrupt does, until none is
  * left. A fatal error is answered as the interrupt answers it
  * (`ahci_queued_failed`), which ends the requests in flight or puts them
- * back on the queue; commands that have not all ended within five seconds
- * fail with `-EIO` after a port reset (`ahci_queued_reset`), as libata
- * resets a link whose command timed out (`ata_eh_link_autopsy`,
- * drivers/ata/libata-eh.c).
+ * back on the queue. When none has ended for five seconds the link is reset and
+ * all are taken back to run again (`ahci_start_over`): the disk may be a
+ * healthy one that is slow, and its writes are not failed for a caller that
+ * cannot wait. None has run twice before, since what is sent again runs alone.
  */
 static void ahci_drain_queued(struct ahci_disk *d)
 {
@@ -2401,7 +2407,7 @@ static void ahci_drain_queued(struct ahci_disk *d)
         if (is & AHCI_PxIS_FATAL) {
             ahci_queued_failed(d, is);
         } else if (spin == 0) {
-            ahci_queued_reset(d, is, "no answer in five seconds");
+            ahci_start_over(d);
         }
     }
 }
@@ -2411,13 +2417,16 @@ static void ahci_drain_queued(struct ahci_disk *d)
  * with interrupts masked, for a polled caller that needs the port at once
  * and may be unable to take an interrupt: the fault path with interrupts
  * off. Queued commands are finished first (`ahci_drain_queued`); then the
- * command that runs alone, a write's flush half too. A command that does
- * not leave the slot within five seconds has its request completed with
- * `-EIO` after the port's recovery. The interrupt that would have
- * completed the command finds nothing active. Each drain that finds a
- * command in flight is counted for `disk-drains` (`block_count_drain`).
+ * command that runs alone, a write's flush half too. A command that does not
+ * leave the slot within five seconds is taken back, once, to run again after
+ * the caller's (`ahci_start_over`). One that runs again already is left to the
+ * device, since to take it back would fail it: its request's periods bound it
+ * (`ahci_late`). The interrupt that would have completed a finished command
+ * finds nothing active. Each drain that finds a command in flight is counted
+ * for `disk-drains` (`block_count_drain`). Returns 0 with nothing in flight, or
+ * -1 with that command still out.
  */
-static void ahci_drain(struct ahci_disk *d)
+static int ahci_drain(struct ahci_disk *d)
 {
     uint32_t ci_off = ahci_port_off(d->port, AHCI_PxCI);
     uint32_t is_off = ahci_port_off(d->port, AHCI_PxIS);
@@ -2447,16 +2456,16 @@ static void ahci_drain(struct ahci_disk *d)
             }
             ahci_poll_step();
         }
+        if (spin == 0 && d->active->again) {
+            return -1;
+        }
         if (spin == 0) {
-            struct block_request *r = d->active;
-
-            (void)ahci_io_error(d);
-            d->active = 0;
-            block_request_complete(r, d->active_generation, -EIO);
+            ahci_start_over(d);
             break;
         }
         ahci_finish_active(d, 0, 0);
     }
+    return 0;
 }
 
 /** The device's `submit`: queue `r`, and start it when the port is idle,
@@ -2623,11 +2632,11 @@ static int ahci_take_back(struct ahci_disk *d, struct block_request *r, uint32_t
 
 /**
  * Take back every command in flight on `d`, which the device has not answered
- * in time, or reset the link of a port that is `down` again: stop the engine
- * and reset the link, so that the device holds none of them, as libata's error
- * handler does at a command's timeout (`ata_eh_reset`,
- * drivers/ata/libata-eh.c), and put their requests at the head of the queue,
- * the lowest tag first, to run again one at a time, each once
+ * in time or for which a polled caller cannot wait, or reset the link of a port
+ * that is `down` again: stop the engine and reset the link, so that the device
+ * holds none of them, as libata's error handler does at a command's timeout
+ * (`ata_eh_reset`, drivers/ata/libata-eh.c), and put their requests at the head
+ * of the queue, the lowest tag first, to run again one at a time, each once
  * (`ahci_take_back`). A write that the device had already done is done again
  * with the same bytes, and nothing newer is on its sectors, since no request
  * that shares one runs beside it and the request pool refuses a write over one
@@ -2685,11 +2694,13 @@ static void ahci_start_over(struct ahci_disk *d)
  * is looked at once and once more after a reset, since each look at a device
  * that is silent may take a second. A port that a polled command has claimed is
  * its caller's to recover. Returns whether the port was reset and is still in
- * use.
+ * use: now, or for a polled caller whose drain took back the command that runs
+ * or is the next to, when its request has not had its periods again.
  */
 static int ahci_late(block_device_t *device)
 {
     struct ahci_disk *d = (struct ahci_disk *)device->drvdata;
+    const struct block_request *r;
     uint32_t flags = spin_lock_irqsave(&d->lock);
     int reset = 0;
 
@@ -2709,7 +2720,8 @@ static int ahci_late(block_device_t *device)
             ahci_start_next(d);
         }
     }
-    reset = reset && !d->dead;
+    r = d->active ? d->active : d->queue_head;
+    reset = (reset || (r && r->again && !r->renewed)) && !d->dead;
     spin_unlock_irqrestore(&d->lock, flags);
     return reset;
 }

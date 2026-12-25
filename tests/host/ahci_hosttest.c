@@ -1060,11 +1060,10 @@ void k_panic(const char *s)
  * Make the command engine fail to stop in recovery path `path`, and require
  * the panic `k_panic` accepts.
  *
- * Path 0 is a fatal interrupt with the command outstanding, 1 a drain of the
- * queue, 2 a fatal interrupt after PxCI cleared, and 3 a failed polled
- * command with no request active. The row runs in a forked child, so that
- * after the panic nothing returns into code that could reuse the
- * controller's buffer.
+ * Path 0 is a fatal interrupt with the command outstanding, 1 a fatal
+ * interrupt after PxCI cleared, and 2 a failed polled command with no request
+ * active. The row runs in a forked child, so that after the panic nothing
+ * returns into code that could reuse the controller's buffer.
  */
 static void stuck_recovery(int path)
 {
@@ -1083,7 +1082,7 @@ static void stuck_recovery(int path)
             _exit(44);
         }
         expect_panic = 1;
-        expect_active = path != 3;
+        expect_active = path != 2;
         active_request.count = 1;
         active_request.page = (void *)0x1000;
         d->active = expect_active ? &active_request : 0;
@@ -1096,9 +1095,6 @@ static void stuck_recovery(int path)
             reg[R_IS] = 1;
             ahci_handler(0);
         } else if (path == 1) {
-            (void)spin_lock_irqsave(&d->lock);
-            ahci_drain(d);
-        } else if (path == 2) {
             reg[P0 + P_CI] = 0;
             reg[P0 + P_IS] = AHCI_PxIS_FATAL;
             reg[R_IS] = 1;
@@ -2346,12 +2342,25 @@ static void ncq_nolog_rows(void)
           ncq_held == 0x1u && d->sactive == 0x1u && alone_beside == 1 && ncq_bad == 0);
 }
 
+/** Check that the read and the write that `ncq_drain_rows` had taken back run
+ *  again on `d`, one at a time, and end well. */
+static void ncq_drained_again(const struct ahci_disk *d)
+{
+    CHECK("then they run again alone",
+          d->active == &ncq_req[3] && d->alone == 1 && alone_ops[3] == ATA_READ_DMA_EXT);
+    ahci_handler(0);
+    ahci_handler(0);
+    CHECK("and end well", ncq_answered(3, 0) && ncq_answered(4, 0) && completed == 5 &&
+                              alone_ops[4] == ATA_WRITE_DMA_EXT && d->dev.unflushed &&
+                              alone_beside == 0);
+}
+
 /**
  * Check a polled command on a disk with queued commands in flight: it
  * finishes them first, counted as a drain, then runs alone; and queued
- * commands that never end fail with EIO after the drain's five seconds,
- * logged, once the port is reset, which ends them in the device, so that
- * the polled command runs with none in flight.
+ * commands that have not ended after the drain's five seconds are taken back,
+ * once the link is reset, which ends them in the device, so that the polled
+ * command runs with none in flight, and then run again alone and end well.
  */
 static void ncq_drain_rows(void)
 {
@@ -2372,16 +2381,16 @@ static void ncq_drain_rows(void)
               ncq_answered(1, 0) && drains == 1 && d->sactive == 0 && alone_beside == 0 &&
               alone_count == 1 && alone_ops[0] == ATA_IDENTIFY);
     (void)ncq_submit(3, 400, 0, 0);
-    (void)ncq_submit(4, 500, 0, 0);
+    (void)ncq_submit(4, 500, 1, BLOCK_REQ_NOFLUSH);
     ahci_warnings = 0;
-    CHECK("queued commands that never end fail with EIO after the drain's bound",
-          ahci_run_command(d, ATA_IDENTIFY, 0, 0, buf, sizeof(buf), 0) == 0 &&
-              ncq_answered(3, -EIO) && ncq_answered(4, -EIO) && d->sactive == 0 &&
-              ahci_warnings == 1 && drains == 2);
-    CHECK("the port is reset before they fail, so none is in flight beside the polled command",
-          p0_resets == resets + 1 && ncq_held == 0 && alone_beside == 0 && alone_count == 3 &&
+    CHECK("queued commands still out after the drain's bound are taken back, not failed",
+          ahci_run_command(d, ATA_IDENTIFY, 0, 0, buf, sizeof(buf), 0) == 0 && completed == 3 &&
+              d->sactive == 0 && ahci_warnings == 1 && drains == 2);
+    CHECK("the link is reset first, so none is in flight beside the polled command",
+          p0_resets == resets + 1 && ncq_held == 0 && alone_beside == 0 && alone_count == 4 &&
               alone_ops[1] == ATA_IDENTIFY && alone_ops[2] == ATA_IDENTIFY &&
               (reg[P0 + P_CMD] & CMD_ST));
+    ncq_drained_again(d);
 }
 
 static uint8_t silent_page[512]; /* the late rows' buffer */
@@ -2732,6 +2741,62 @@ static void late_jump_rows(void)
 }
 
 /**
+ * Check a polled command on a port whose write a slow disk has not answered.
+ * After five seconds the write is taken back, the polled command runs, and the
+ * write runs again. A second polled command with interrupts off waits for it no
+ * longer than its own five seconds and fails, and the write, which could not be
+ * sent a third time, stays out. A third with interrupts on waits the twelve
+ * seconds more that the write takes, which ends well, and runs. With an engine
+ * that does not stop the port is given up, and the write is not completed.
+ */
+static void drain_slow_rows(void)
+{
+    static uint8_t buf[512];
+    struct ahci_disk *d = silent_port(1);
+
+    if (!d) {
+        return;
+    }
+    on_comreset = device_revived;
+    late_submit(d, 0);
+    CHECK("a polled command runs once a slow write is taken back",
+          ahci_run_command(d, ATA_IDENTIFY, 0, 0, buf, sizeof(buf), 0) == 0 && p0_resets == 1 &&
+              completed == 0 && d->resets == 0);
+    CHECK("and the write runs again after it",
+          d->active == &active_request && !d->polling && d->cmdtable[0][2] == ATA_WRITE_DMA_EXT);
+    reg[P0 + P_CI] = 1;
+    CHECK("for which the pool is told of the reset at the write's next period",
+          late_period(d, 1) == 1 && p0_resets == 1);
+    active_request.renewed = 1;
+    CHECK("and not once it has given the write its periods again", late_period(d, 2) == 0);
+    logged_why = NULL;
+    interrupts_masked = 1;
+    CHECK("a second one gives up at its own bound",
+          ahci_run_command(d, ATA_IDENTIFY, 0, 0, buf, sizeof(buf), 0) == -EIO && logged_why &&
+              same_text(logged_why, "a command in flight had no answer"));
+    interrupts_masked = 0;
+    CHECK("and leaves the write out, with no reset", p0_resets == 1 && completed == 0 &&
+                                                         d->active == &active_request &&
+                                                         !d->polling && !d->lock.locked);
+    pending_reads = 1200000;
+    CHECK("a third, with interrupts on, waits until the write has ended well, and runs",
+          ahci_run_command(d, ATA_IDENTIFY, 0, 0, buf, sizeof(buf), 0) == 0 && pending_reads == 0 &&
+              completed == 1 && last_status == 0 && !d->active && p0_resets == 1);
+
+    d = silent_port(1);
+    if (!d) {
+        return;
+    }
+    late_submit(d, 0);
+    engine_stuck = 1;
+    CHECK("an engine that does not stop gives the port up, and the write is not completed",
+          ahci_run_command(d, ATA_IDENTIFY, 0, 0, buf, sizeof(buf), 0) == -EIO && d->dead &&
+              completed == 0 && !d->active);
+    engine_stuck = 0;
+    d->dead = 0;
+}
+
+/**
  * Check queued commands the device does not answer: a tag that ended without
  * its interrupt ends well, the link is reset once the others have been out for
  * 89 seconds, and they run again alone, the lowest tag first, with none beside
@@ -2889,6 +2954,7 @@ static void interrupt_rows(void)
     late_away_rows();
     late_return_rows();
     late_jump_rows();
+    drain_slow_rows();
     polled_drain_counted();
     polled_flush_pending();
     port_lock_rows();
@@ -3065,7 +3131,6 @@ int main(void)
     stuck_recovery(0);
     stuck_recovery(1);
     stuck_recovery(2);
-    stuck_recovery(3);
 
     interrupt_rows();
     ncq_rows();
