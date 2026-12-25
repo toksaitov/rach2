@@ -180,7 +180,7 @@ The tables are pages of 4 KiB under two levels of pages of pointers, since a ker
 ## Limits
 
 * `jbd2_open` refuses blocks of more than 4 KiB, a page.
-* The checkpoint writes one buffer at a time and waits for each. What the cache has written on its own goes in runs.
+* The checkpoint writes one buffer at a time and waits for each. What the cache writes on its own, and what a replay leaves to it, goes in runs, with one request at a time on the disk where Linux keeps many in flight.
 * A journal with fast commits or asynchronous ones, with features it does not know or with more than one volume is refused whole, with the reason named, and nothing is written.
 * A journal on another device is not looked for.
 

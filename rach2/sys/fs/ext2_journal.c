@@ -151,6 +151,49 @@ static int past_flush(void *arg)
     return block_flush(((const struct ext2_mount *)arg)->dev);
 }
 
+/**
+ * The `write` of a replay, into the cache, as Linux's `do_one_pass` marks the
+ * block dirty: a block that several transactions changed is written once, and
+ * the next sync writes in the disk's order and joins neighbours, where a log
+ * has them in the order of its transactions. Past half the cache the blocks go
+ * to the disk, so that no victim is written alone. The replay reads nothing it
+ * has written, and its caller drops the cache's blocks after it.
+ */
+static int replay_write(void *arg, uint64_t blk, const uint8_t *from)
+{
+    struct ext2_mount *em = arg;
+    uint64_t at = blk << em->block_shift;
+    uint32_t left = em->block_size, in, n;
+    struct bbuf *b;
+    int rc;
+
+    while (left != 0) {
+        in = (uint32_t)at & (BCACHE_BLOCK_BYTES - 1);
+        n = BCACHE_BLOCK_BYTES - in < left ? BCACHE_BLOCK_BYTES - in : left;
+        b = bcache_get_status(em->dev, at / BCACHE_BLOCK_BYTES, n == BCACHE_BLOCK_BYTES, &rc);
+        if (!b) {
+            return rc;
+        }
+        k_memcpy(b->data + in, from, n);
+        bcache_dirty(b);
+        bcache_release(b);
+        from += n;
+        at += n;
+        left -= n;
+    }
+    return bcache_dirty_count() > bcache_capacity() / 2 ? bcache_sync_unflushed(em->dev) : 0;
+}
+
+/** The `flush` of a replay: what `replay_write` left in the cache, then the
+ * disk's own cache. */
+static int replay_flush(void *arg)
+{
+    block_device_t *dev = ((const struct ext2_mount *)arg)->dev;
+    int rc = bcache_sync_unflushed(dev), flushed = block_flush(dev);
+
+    return rc != 0 ? rc : flushed;
+}
+
 /** Find where the journal of `vol`, the volume of `em`, lies, into
  * `em->log.place`. 0, or -errno with the reason in `*why`. */
 static int log_find(struct ext2_mount *em, const struct jbd2_volume *vol, const char **why)
@@ -217,6 +260,10 @@ int ext2_log_load(struct ext2_mount *em, int how)
     int rc;
 
     log_volume(em, &vol);
+    if (how == JBD2_REPLAY) {
+        vol.write = replay_write;
+        vol.flush = replay_flush;
+    }
     jbd2_log_close(&em->log.place);
     rc = log_find(em, &vol, &why);
     if (rc == 0) {

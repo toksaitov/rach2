@@ -61,8 +61,8 @@
  *   volume's state, and `e2fsck` finds no fault then but the orphans, whose
  *   list neither it nor a mount goes by any more.
  *
- * The groups run alone with --NAME-only: life, life-orphan, again, held,
- * memory, abort, options, and of volumes with the features of ext4 four,
+ * The groups run alone with --NAME-only: life, life-orphan, again, replay,
+ * held, memory, abort, options, and of volumes with the features of ext4 four,
  * four-list, four-small, each, busy and sums, and far on sparse ones of nearly
  * 16 TiB and of more.
  * The test includes no hosted header, as ext2_hosttest.c does not.
@@ -79,6 +79,7 @@
 #include "work_one.h"
 
 extern int printf(const char *fmt, ...);
+extern int sscanf(const char *s, const char *fmt, ...);
 extern int snprintf(char *s, unsigned long n, const char *fmt, ...);
 extern int vsnprintf(char *s, unsigned long n, const char *fmt, __builtin_va_list ap);
 extern int remove(const char *path);
@@ -1830,6 +1831,84 @@ static void again_rows(void)
     }
 }
 
+/** The writes of the replay the row has on record, up to its first flush: they
+ * rise over the disk with no sector twice. The sectors they wrote. */
+static uint32_t rising_judge(void)
+{
+    uint64_t after = 0;
+    uint32_t sectors = 0;
+    int i;
+
+    for (i = 0; i < events && past[i].bytes; i++) {
+        check(past[i].lba >= after, "sector %lu comes after sector %lu", (unsigned long)past[i].lba,
+              (unsigned long)after);
+        after = past[i].lba + past[i].count;
+        sectors += past[i].count;
+    }
+    check(i < events && i > 0, "%d writes, and no flush after them", i);
+    return sectors;
+}
+
+/**
+ * The writes of a replay: a log of many transactions that change the same
+ * blocks is replayed by writes that rise over the disk and write each block
+ * once; and with a cache that has room for a part of the log at a time, the
+ * volume ends the same.
+ */
+static void replay_rows(void)
+{
+    static const struct shape *const kinds[] = {&shapes[0], &shapes[1], &fours[0], &fours[2]};
+    static const uint32_t limits[] = {8192, BCACHE_MIN_BUFFERS};
+    unsigned i, k;
+
+    for (i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+        const struct shape *s = kinds[i];
+        uint8_t *made = volume_make(s), *stopped = memory(disk_bytes), *whole = memory(disk_bytes);
+        struct file f;
+        int n;
+
+        row_begin(made, s->name);
+        step = "a life to stop";
+        went(volume_mount(s->type, 0, ""), "the mount");
+        for (n = 2; n < FILES; n++) {
+            went(file_create(&f, n), "a create");
+            went(file_write(&f, 0, 3000), "a write");
+            went(file_sync(&f, 3000), "an fsync");
+            file_close(&f);
+        }
+        memcpy(stopped, disk, disk_bytes);
+        (void)volume_unmount();
+        for (k = 0; k < 2; k++) {
+            unsigned transactions = 0, blocks = 0;
+            const char *said;
+
+            row_begin(stopped, s->name);
+            step = k ? "a replay in a small cache" : "a replay";
+            bcache_set_limit(limits[k]);
+            went(volume_mount(s->type, VFS_MS_RDONLY, ""), "the mount");
+            said = strstr(records, "journal: replayed: ");
+            if (!said || sscanf(said, "journal: replayed: %u transactions, %u blocks",
+                                &transactions, &blocks) != 2) {
+                said = 0;
+            }
+            check(said && transactions >= FILES - 2, "%u transactions: %s", transactions, records);
+            if (k == 0) {
+                n = (int)rising_judge();
+                check((uint32_t)n < blocks * (uint32_t)(s->block / 512),
+                      "%d sectors written for %u blocks of the log", n, blocks);
+                memcpy(whole, disk, disk_bytes);
+            } else {
+                check(memcmp(whole, disk, disk_bytes) == 0, "the volume is another");
+            }
+            went(volume_unmount(), "the unmount");
+            bcache_set_limit(8192);
+        }
+        free(whole);
+        free(stopped);
+        free(made);
+    }
+}
+
 /* ---- the blocks held back ---- */
 
 /** The blocks of the open file `f`, at most `most`, into `at`. Their number. */
@@ -2272,13 +2351,21 @@ int main(int argc, char **argv)
     static const struct {
         const char *name;
         void (*run)(void);
-    } groups[] = {{"--life-only", life_rows},           {"--life-orphan-only", life_orphan_rows},
-                  {"--again-only", again_rows},         {"--held-only", held_rows},
-                  {"--memory-only", memory_rows},       {"--abort-only", abort_rows},
-                  {"--options-only", options_rows},     {"--four-only", four_rows},
-                  {"--four-list-only", four_list_rows}, {"--four-small-only", four_small_rows},
-                  {"--each-only", each_rows},           {"--busy-only", busy_rows},
-                  {"--sums-only", sums_rows},           {"--far-only", far_rows}};
+    } groups[] = {{"--life-only", life_rows},
+                  {"--life-orphan-only", life_orphan_rows},
+                  {"--again-only", again_rows},
+                  {"--replay-only", replay_rows},
+                  {"--held-only", held_rows},
+                  {"--memory-only", memory_rows},
+                  {"--abort-only", abort_rows},
+                  {"--options-only", options_rows},
+                  {"--four-only", four_rows},
+                  {"--four-list-only", four_list_rows},
+                  {"--four-small-only", four_small_rows},
+                  {"--each-only", each_rows},
+                  {"--busy-only", busy_rows},
+                  {"--sums-only", sums_rows},
+                  {"--far-only", far_rows}};
     unsigned i, ran = 0;
 
     host_command_server();
