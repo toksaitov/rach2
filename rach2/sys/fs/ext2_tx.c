@@ -5,8 +5,6 @@
  */
 
 #include "ext2_internal.h"
-#include "../lib/kirq.h"
-#include "../mm/pressure.h"
 #include "jbd2.h"
 
 /** The caller's open handle on mount `em`, or NULL. A thread has one handle a
@@ -36,20 +34,12 @@ static struct ext2_tx *tx_need(const struct ext2_mount *em, const char *what)
 }
 
 /** Whether a call of the journal that answered `rc` is made again: after
- * -ENOMEM, once reclaim has had a turn, as `ext2_cache_get` waits for a buffer,
- * since an operation that ends half made in its handle would be committed so,
- * and the last put of a file, which stores it, has nobody to tell. Linux asks
- * its allocator for this memory with __GFP_NOFAIL. */
+ * -ENOMEM, once memory was waited for (`ext2_memory_wait`), since an operation
+ * that ends half made in its handle would be committed so, and the last put of
+ * a file, which stores it, has nobody to tell. */
 static int tx_again(const struct ext2_mount *em, int rc)
 {
-    if (rc != -ENOMEM || !kirq_enabled() || ext2_device_lost(em)) {
-        return 0;
-    }
-    if (!current_proc->reclaiming) {
-        mem_balance();
-    }
-    sched_give_way();
-    return 1;
+    return rc == -ENOMEM && ext2_memory_wait(em);
 }
 
 /** Open the handle of `tx`, which is closed, and make it the thread's. It

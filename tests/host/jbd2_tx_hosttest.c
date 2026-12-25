@@ -101,30 +101,11 @@ void sched_kick_cpus(uint64_t cpus)
     (void)cpus;
 }
 
-/** Interrupts are off, so that a refused allocation is answered at once and not
- * waited for (`tx_again`). */
-int kirq_enabled(void)
-{
-    return 0;
-}
-
-/** Not reached: nothing waits for memory. */
-void mem_balance(void)
-{
-    __builtin_trap();
-}
-
-/** Not reached, as `mem_balance`. */
-void sched_give_way(void)
-{
-    __builtin_trap();
-}
-
-/** Not reached, as `mem_balance`. */
-int ext2_device_lost(const struct ext2_mount *em)
+/** A refused allocation is answered at once and not waited for (`tx_again`). */
+int ext2_memory_wait(const struct ext2_mount *em)
 {
     (void)em;
-    __builtin_trap();
+    return 0;
 }
 
 int wq_active(const wait_queue_t *wq)

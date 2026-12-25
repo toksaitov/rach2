@@ -403,7 +403,9 @@ int ext2_orphan_file_empty(struct ext2_mount *em)
  * table block, and no buffer. 0, also without a journal, where the check of the
  * volume finds such files, and for a fenced node, which stays for e2fsck; or
  * -errno with no note, after which the caller stores `n` before its handle
- * ends, since its `i_dtime` may have changed.
+ * ends, since its `i_dtime` may have changed. Memory for the note is waited for
+ * (`ext2_memory_wait`), since a caller that has taken the last name goes on
+ * without it: -ENOMEM is for a device that has failed or gone.
  */
 int ext2_orphan_add(struct ext2_mount *em, struct ext2_node *n)
 {
@@ -414,7 +416,9 @@ int ext2_orphan_add(struct ext2_mount *em, struct ext2_node *n)
     if (!em->journal || n->fenced || ext2_orphan_noted(em, n->ino)) {
         return 0;
     }
-    o = kzalloc(sizeof(*o));
+    do {
+        o = kzalloc(sizeof(*o));
+    } while (!o && ext2_memory_wait(em));
     if (!o) {
         return -ENOMEM;
     }

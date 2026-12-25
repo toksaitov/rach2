@@ -1319,6 +1319,7 @@ int ext2_meta_get_node(struct ext2_mount *em, int kind, const struct ext2_node *
                        int use, struct ext2_meta *m);
 int ext2_meta_put(struct ext2_meta *m, int changed);
 int ext2_device_lost(const struct ext2_mount *em);
+int ext2_memory_wait(const struct ext2_mount *em);
 void ext2_plan_begin(struct ext2_mount *em, int tries);
 uint64_t ext2_plan_end(struct ext2_mount *em);
 int ext2_zone_check(struct ext2_mount *em, uint32_t ino, const char *what, ext2_blk_t b);
@@ -1328,13 +1329,12 @@ struct bbuf *ext2_block_share(struct ext2_mount *em, int kind, ext2_blk_t b, con
  * Cache block `blk` of the volume, held, as `bcache_get` gives it, or as
  * `bcache_get_blank` with `blank` set, waiting while the cache has no buffer
  * to give, as Linux's `__getblk_slow` waits for memory: reclaim and the
- * holders of the cache's buffers are given a turn (`mem_balance`,
- * `sched_give_way`) and the get is made again, the caller's locks and
- * buffers kept. A caller that is itself reclaiming does not enter reclaim
- * again. NULL with `*rc` -EIO for a failed read, a block outside the device,
- * or a refusal once the device has failed or gone, which no wait ends; or
- * -ENOMEM with interrupts off, where no wait may be made. A refusal is never
- * a fault of the volume: the callers report only -EIO.
+ * holders of the cache's buffers are given a turn (`ext2_memory_wait`) and the
+ * get is made again, the caller's locks and buffers kept. NULL with `*rc` -EIO
+ * for a failed read, a block outside the device, or a refusal once the device
+ * has failed or gone, which no wait ends; or -ENOMEM with interrupts off, where
+ * no wait may be made. A refusal is never a fault of the volume: the callers
+ * report only -EIO.
  */
 struct bbuf *ext2_cache_get(struct ext2_mount *em, uint64_t blk, int blank, int *rc);
 int ext2_plan_has(struct ext2_mount *em, uint64_t blk);

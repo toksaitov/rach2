@@ -1033,6 +1033,37 @@ static int marks_right(const struct file *f)
     return gone && failed;
 }
 
+/** Remove a file that is open on the volume `made` with each of the removal's
+ * allocations refused, one in a run, until reclaim is asked: either the call
+ * fails and the file has its name, or the volume names it as an orphan. */
+static void removal_rows(const uint8_t *made, const char *what)
+{
+    long at, asked, met = 0;
+
+    for (at = 0, asked = 1; asked > at; at++) {
+        struct file f;
+        int rc, listed;
+
+        (void)volume_mount(made, 1);
+        file_hold(&f, "f5");
+        ext2_node_lock(mnt.root);
+        heap_asked = 0;
+        heap_left = at;
+        rc = OPS->unlink(&mnt, mnt.root, f.name);
+        heap_left = -1;
+        asked = heap_asked;
+        met += asked > at;
+        ext2_node_unlock(mnt.root);
+        f.is = rc == 0 ? F_GONE : F_WHOLE;
+        check(named_right(&f, 1, &listed), "%s: a removal with allocation %ld refused: %d", what,
+              at, rc);
+        file_close(&f);
+        volume_unmount();
+        (void)sound(disk, what);
+    }
+    check(met > 0, "%s: a removal asks for no memory", what);
+}
+
 /** Memory and reads that fail while the orphans are ended, and at work. */
 static void faults_rows(void)
 {
@@ -1052,13 +1083,16 @@ static void faults_rows(void)
         }
         check(i > 3, "%s: %d reads", what, i);
 
+        removal_rows(made, what);
         (void)volume_mount(made, 1);
         file_hold(&files[0], "f1");
         file_hold(&files[1], "f5");
         file_hold(&files[2], "f9");
         heap_left = 0;
+        dev.flags |= BLOCK_WRITE_FAILED;
         check(ext2_orphan_add(em, files[0].n) == -ENOMEM && named_right(files, 3, &listed),
-              "%s: a note without memory", what);
+              "%s: a note without memory on a failed device", what);
+        dev.flags &= ~BLOCK_WRITE_FAILED;
         heap_left = -1;
         rc = file_halve(&files[0]);
         check(form || marks_right(&files[0]), "%s: a note that leaves its node unmarked", what);

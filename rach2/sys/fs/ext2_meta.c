@@ -56,27 +56,39 @@ int ext2_device_lost(const struct ext2_mount *em)
     return (em->dev->flags & (BLOCK_GONE | BLOCK_WRITE_FAILED)) != 0;
 }
 
+/**
+ * Give reclaim and the holders of memory a turn after a refusal, for a request
+ * on `em` that the caller makes again, since its operation can neither fail
+ * there nor go on without: Linux asks its allocator for such memory with
+ * __GFP_NOFAIL. A caller that is itself reclaiming does not enter reclaim
+ * again. The caller's locks are kept, and it holds no spinlock. 1, or 0 at once
+ * where no wait may be made, with interrupts off, or would help nobody, once
+ * the device has failed or gone.
+ */
+int ext2_memory_wait(const struct ext2_mount *em)
+{
+    if (!kirq_enabled() || ext2_device_lost(em)) {
+        return 0;
+    }
+    if (current_proc && !current_proc->reclaiming) {
+        mem_balance();
+    }
+    sched_give_way();
+    return 1;
+}
+
 struct bbuf *ext2_cache_get(struct ext2_mount *em, uint64_t blk, int blank, int *rc)
 {
     struct bbuf *b;
 
-    for (;;) {
+    do {
         b = bcache_get_status(em->dev, blk, blank, rc);
         if (b || *rc != -ENOMEM) {
             return b;
         }
-        if (ext2_device_lost(em)) {
-            *rc = -EIO;
-            return 0;
-        }
-        if (!kirq_enabled()) {
-            return 0;
-        }
-        if (current_proc && !current_proc->reclaiming) {
-            mem_balance();
-        }
-        sched_give_way();
-    }
+    } while (ext2_memory_wait(em));
+    *rc = ext2_device_lost(em) ? -EIO : -ENOMEM;
+    return 0;
 }
 
 /**

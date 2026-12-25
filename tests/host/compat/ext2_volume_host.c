@@ -297,8 +297,11 @@ void sched_service_point(void)
 void sched_give_way(void)
 {}
 
+/** A reclaim finds memory: what `heap_left` refuses ends. */
 void mem_balance(void)
-{}
+{
+    heap_left = heap_left == 0 ? -1 : heap_left;
+}
 
 uint32_t mem_reclaim_room(size_t frames)
 {
