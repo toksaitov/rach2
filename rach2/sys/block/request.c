@@ -880,6 +880,7 @@ static void req_start(struct block_request *r, block_device_t *device, block_dev
     r->taken_tick = req_clock();
     r->deadline = r->taken_tick + req_period(device);
     r->overdue = 0;
+    r->periods = 0;
     r->late = 0;
     r->again = 0;
     r->renewed = 0;
@@ -2223,14 +2224,16 @@ uint32_t block_release_tick(void)
 }
 
 /** `req_lock` held. Whether a period of `r`'s deadline is over, in which case
- * the next begins now and a device with a `late` is to be told, counted in
- * `*late`. A request given up on has periods too, until its answer. */
+ * it is counted, the next begins now, and a device with a `late` is to be told,
+ * counted in `*late`. A request given up on has periods too, until its answer.
+ */
 static int period_over(struct block_request *r, int *late)
 {
     if ((int32_t)(req_ticks - r->deadline) < 0) {
         return 0;
     }
     r->deadline = req_ticks + req_period(r->device);
+    r->periods++;
     if (r->owner->late) {
         r->late = 1;
         ++*late;

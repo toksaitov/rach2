@@ -523,6 +523,8 @@ struct block_request {
     uint32_t deadline;   /* tick at which the next period ends */
     uint32_t taken_tick; /* the deadlines' clock when it was taken */
     uint32_t overdue;    /* periods passed unanswered */
+    uint32_t periods;    /* as many, but counted on after a reset of its device
+                          * and once it is given up on */
     int late;            /* a period passed, and the device is yet to be told */
     int again;           /* the driver took its command back from a silent device
                           * and sends it a second and last time */

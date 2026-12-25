@@ -1738,6 +1738,7 @@ static void late_renews(struct block_writes *set)
     late_resets = 1;
     advance(1);
     check(late_told == 4 && quarantined_count == 2, "a second reset gives them no more");
+    check(late_held[0]->periods == 4, "and the count of all their periods went on");
     late_resets = 0;
     for (i = 0; i < 2; i++) {
         check(block_writes_end(set, 0, &status) >= 0 && status == -EIO, "each fails, once");
@@ -1798,7 +1799,8 @@ static void late_tells(void)
     check(late_told == 2 && quarantined_count == 1 && own.stalled,
           "and the last period, in which the device answers one of them");
     advance(8);
-    check(late_told == 4, "a request given up on tells it at each period");
+    check(late_told == 4 && late_held[1]->periods == 4,
+          "a request given up on tells it at each period, and counts them on");
     check(block_writes_end(&set, 0, &first_status) >= 0 && block_writes_end(&set, 0, &status) >= 0,
           "both have ended");
     check(first_status + status == -EIO && first_status * status == 0,
