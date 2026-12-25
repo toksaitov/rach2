@@ -6663,9 +6663,11 @@ static struct tcb *tcp_seg_find(const struct tcp_seg *seg)
     return tcp_find(seg->dst_ip, seg->dst_port, seg->src_ip, seg->src_port);
 }
 
-/** Take the segment of `late` in the call that had its socket. What the first
- * block does not end, because the block is gone or a listener takes it after a
- * TIME_WAIT, goes on as a segment that has just come. */
+/** Take the segment of `late` in the call that had its socket, and what a
+ * listener takes after a TIME_WAIT as a segment that has just come. One whose
+ * block was freed meanwhile is dropped, as Linux's tcp_rcv_state_process drops
+ * it in TCP_CLOSE: a block out of the tables names a namespace that may have
+ * ended (`tcp_ns_gone`), and the peer sends the segment again. */
 static void tcp_rx_late(struct sock_lock *l, struct sock_late *late)
 {
     struct tcp_late_seg *s = (struct tcp_late_seg *)late; /* its first member */
@@ -6675,21 +6677,20 @@ static void tcp_rx_late(struct sock_lock *l, struct sock_late *late)
     int ifindex = ip_rx_ifindex;
 
     (void)l;
-    ip_ns = tcb->ns;
-    ip_rx_ifindex = s->ifindex;
-    ip_rx_mark = s->mark;
-    if (!tcb->in_use) {
-        tcp_rx_blocks(&s->seg, tcp_seg_find(&s->seg));
-    } else {
-        struct tcb *listener = tcp_rx_tcb(tcb, &s->seg);
+    if (tcb->in_use) {
+        struct tcb *listener;
 
+        ip_ns = tcb->ns;
+        ip_rx_ifindex = s->ifindex;
+        ip_rx_mark = s->mark;
+        listener = tcp_rx_tcb(tcb, &s->seg);
         if (listener) {
             tcp_rx_blocks(&s->seg, listener);
         }
+        ip_ns = ns;
+        ip_rx_ifindex = ifindex;
+        ip_rx_mark = mark;
     }
-    ip_ns = ns;
-    ip_rx_ifindex = ifindex;
-    ip_rx_mark = mark;
     net_unlock(flags);
     tcb_put(tcb);
     kfree(s);

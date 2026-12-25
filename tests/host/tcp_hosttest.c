@@ -60,8 +60,9 @@ static struct {
     uint8_t proto;
     uint16_t len;
     uint8_t data[128];
-} segs[MAX_SEGS];       /* the first MAX_SEGS segments ip_tx sent */
-static unsigned n_segs; /* the segments sent, MAX_SEGS and past it */
+} segs[MAX_SEGS];                  /* the first MAX_SEGS segments ip_tx sent */
+static unsigned n_segs;            /* the segments sent, MAX_SEGS and past it */
+static const struct netns *seg_ns; /* the namespace the last was sent in */
 
 static unsigned cb_connected, cb_fin, cb_writable, cb_deliver, cb_accept;
 static unsigned delivered_bytes; /* delivered in order or released */
@@ -121,6 +122,7 @@ int ip_tx(uint32_t dst, uint8_t proto, const uint8_t *payload, uint16_t len, uin
         }
     }
     n_segs++;
+    seg_ns = ip_ns;
     return 0;
 }
 
@@ -651,6 +653,55 @@ static void test_send_owned(void)
     CHECK("the call's end takes the data and then the reset",
           conn->rcv_nxt == peer_seq + sizeof(data) && sock.tcb == conn &&
               conn->state == TCP_CLOSED && conn->so_error == ECONNRESET);
+    reset_all();
+}
+
+/**
+ * A network namespace that ends between a socket's close and what was left for
+ * the socket is named by nothing after it. A segment left for a connection the
+ * close has freed, as one with data unread is, ends there, with no answer, as
+ * Linux drops what waited for a socket in TCP_CLOSE; one left for a connection
+ * that finishes its close is taken in the namespace the block was moved to.
+ */
+static void test_late_ns_gone(void)
+{
+    static const char gone; /* stands for the namespace sockets are moved to */
+    const struct netns *to = (const struct netns *)&gone;
+    int unread;
+
+    for (unread = 0; unread <= 1; unread++) {
+        struct socket sock;
+        struct netns *ns = kmalloc(64);
+        struct tcb *conn;
+        uint32_t peer_seq = 5000;
+        uint16_t lport;
+
+        reset_all();
+        conn = open_conn(&sock, 80, &peer_seq, &lport);
+        tcb_hold(conn);
+        conn->ns = ns;
+        conn->recv_tail = conn->recv_head + 4u * (uint32_t)unread;
+        ip_ns = ns;
+        model_owned = 1;
+        rx(80, lport, peer_seq, conn->snd_nxt, (uint8_t)(F_FIN | F_ACK), 65535, NULL, 0);
+        ip_ns = NULL;
+        CHECK("the peer's FIN waits for the close", conn->state == TCP_ESTABLISHED && n_segs == 0);
+        tcp_close(&sock);
+        CHECK("which frees the block when data is unread and else keeps it",
+              conn->in_use == !unread && n_segs == 1 && seg_ns == ns);
+        tcp_ns_gone(ns, to);
+        n_segs = 0;
+        seg_ns = NULL;
+        model_release(&sock);
+        if (unread) {
+            CHECK("a segment left for a freed block draws nothing", n_segs == 0 && !seg_ns);
+        } else {
+            CHECK("one left for a block that stays is answered in the block's new namespace",
+                  conn->state == TCP_CLOSING && n_segs == 1 && seg_ns == to);
+        }
+        kfree(ns);
+        tcb_put(conn);
+    }
     reset_all();
 }
 
@@ -3990,6 +4041,7 @@ int main(void)
     tcp_init();
     test_send_checks();
     test_send_owned();
+    test_late_ns_gone();
     reset_all();
     t = 0;
     for (i = 0; i < 40; i++) {
