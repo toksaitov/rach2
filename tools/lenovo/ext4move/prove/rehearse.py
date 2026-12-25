@@ -319,6 +319,21 @@ class Bench:
             m.cut()
             m.cache.stop()
 
+    def mend(self):
+        """After a loss of power: the start repairs the volume, or recovery
+        does on its way, and the restart has recovery check the root image,
+        which it does only while the system is the saved default."""
+        m = self.installed()
+        try:
+            m.reboot()
+            m.up()
+            m.login()
+            m.checked()
+            m.off()
+        finally:
+            m.cut()
+            m.cache.stop()
+
     def linux_list(self, name):
         """What Linux finds on the partition: clean, and the list."""
         job = {"job": "partition", "program": "partition", "list": name}
@@ -477,6 +492,7 @@ class Bench:
             self.do("out", self.old, status=3, says=", clean")
             self.normal(m)
             m.cut()
+            self.timed("the system starts and is restarted once", self.mend)
             self.timed("1: again, from the system", self.to_recovery)
             m = self.booted()
             self.stop("the volume is not clean")
