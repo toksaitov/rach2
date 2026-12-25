@@ -657,11 +657,14 @@ static uint32_t root_name(uint8_t *v, const char *name)
 static int acl_shared;
 
 /** A volume of `mib` MiB with blocks of `block` bytes whose attributes debugfs
- * wrote, and what its files have into `*m`. */
+ * wrote, and what its files have into `*m`. The feature `ext_attr` is named,
+ * since not every mke2fs.conf gives it, and without it debugfs writes no
+ * attribute and reports nothing. A volume that is not as `*m` says ends the
+ * test, whose rows would all fail on it. */
 static uint8_t *base_make(int block, int mib, struct model *m)
 {
     static const struct model none;
-    uint8_t *v = volume_make(block, "^orphan_file", 0, mib);
+    uint8_t *v = volume_make(block, "ext_attr,^orphan_file", 0, mib);
     const char *path = fix_path("base.img");
     uint8_t *slot, *twin;
     uint64_t bytes;
@@ -704,8 +707,11 @@ static uint8_t *base_make(int block, int mib, struct model *m)
     wr32(twin + 28, rd32(twin + 28) + (uint32_t)block / 512);
     wr32(v + (uint64_t)rd32(slot + 104) * (uint32_t)block + 4, 2);
     memcpy(m->f[OTHER].a, m->f[SHARER].a, sizeof(m->f[OTHER].a));
-    check(volume_is(v, m, "the volume", "as debugfs wrote it") && sound(v, "the volume"),
-          "the volume of blocks of %d is not what the rows begin with", block);
+    if (!volume_is(v, m, "the volume", "as debugfs wrote it") || !sound(v, "the volume")) {
+        printf("ext2_attrs_hosttest: the volume of blocks of %d is not what the rows begin with\n",
+               block);
+        exit(1);
+    }
     return v;
 }
 
