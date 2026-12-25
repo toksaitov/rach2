@@ -2761,7 +2761,10 @@ make_data() { # make_data N START
     diskctl data "/dev/disk$1" "$2" ||
         die "the data partition was not made in /dev/disk$1's table"
     [ -e "/dev/disk$1p6" ] || die "/dev/disk$1p6 did not appear after the table was read"
-    if [ "$(dd if="/dev/disk$1p6" bs=1 skip=1080 count=2 2>/dev/null | od -An -tx1 | tr -d ' \n')" = 53ef ]; then
+    magic=$(dd if="/dev/disk$1p6" bs=1 skip=1080 count=2 2>/dev/null | od -An -tx1 | tr -d ' \n')
+    [ -n "$magic" ] || [ -z "$data_disk" ] ||
+        die "/dev/disk$1p6 could not be read, and nothing was made over it"
+    if [ "$magic" = 53ef ]; then
         if [ -n "$data_disk" ]; then
             say "checking the file system that /dev/disk$1p6 has"
             e2fsck -fp "/dev/disk$1p6"

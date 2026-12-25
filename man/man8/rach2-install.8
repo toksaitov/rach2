@@ -921,7 +921,8 @@ named
 is kept with its file system, which is checked with
 .Ql e2fsck -fp
 as the root is.
-One that this does not mend ends the run with nothing made over it:
+A partition that cannot be read, or a file system that this does not mend, ends
+the run with nothing made over it:
 .Dl rach2-install: /dev/diskNp6 did not check clean, and nothing was made over it; run e2fsck -f on it first
 .Pp
 With
