@@ -36,6 +36,7 @@
 #include "paging.h"
 #include "psi.h"
 #include "regions.h"
+#include "shmem.h"
 #include "swap.h"
 #include "zswap.h"
 
@@ -971,13 +972,13 @@ static size_t cache_pages(int i)
  * kswapd's turn has just freed among them, which only kswapd's call of the
  * heap's shrinker gives back, as Linux's allocator drains its per-CPU lists
  * (drain_all_pages) before it judges zone_reclaimable_pages against min. The
- * pages of mapped files that no entry maps are on no list: those the files hold
- * beyond what the lists do are counted when the rest is short, since that count
- * is a walk (`filemap_resident`). */
+ * pages of mapped files that no entry maps are on no list: what the files hold
+ * (`shmem_counts`) beyond the pages of files that the lists have. */
 static size_t reclaimable_frames(void)
 {
     struct lru_counts c;
-    size_t n, listed, held;
+    struct shmem_counts files;
+    size_t n, listed;
     int i;
 
     lru_counts(&c);
@@ -989,11 +990,8 @@ static size_t reclaimable_frames(void)
     for (i = 0; i < CACHE_SOURCES; i++) {
         n += cache_pages(i);
     }
-    if (n < wmark_high) {
-        held = filemap_resident();
-        n += held > listed ? held - listed : 0;
-    }
-    return n;
+    shmem_counts(&files);
+    return n + (files.disk > listed ? files.disk - listed : 0);
 }
 
 /* What each source of the file side owes of a frame from the batches before,

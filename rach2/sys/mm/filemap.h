@@ -158,11 +158,6 @@ int filemap_reclaim(uintptr_t phys, int *freed);
  * boot, after `lru_init`. */
 void filemap_init(void);
 
-/** The frames that ext2 files' pages in memory hold, mapped or not. A walk of
- * every such file, for reclaim's rare question what it could still give back.
- * Any context. */
-size_t filemap_resident(void);
-
 /** Whether the file `ino` of `mnt` has resident pages for any private or shared
  * mapping, or dirty pages its last mapping left, which descriptor writes must
  * update and fsync writes (`filemap_sync_file`). Asked under the file's lock

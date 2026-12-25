@@ -370,10 +370,12 @@ int shmem_swap_setup(size_t frames);
 int shmem_swap_unuse(int area);
 
 /* What /proc/meminfo counts: the frames tables that are `swap` hold,
- * Linux's Shmem, and their entries in swap. */
+ * Linux's Shmem, and their entries in swap; and what reclaim asks for, the
+ * frames the tables of disk files (`disk`) hold, mapped or not. */
 struct shmem_counts {
     size_t resident;
     size_t swapped;
+    size_t disk;
 };
 
 /** Read the counts. Any context. */

@@ -61,6 +61,7 @@
 #include "fs/procfs.h"
 #include "fs/synthfs.h"
 #include "mm/lru.h"
+#include "mm/shmem.h"
 #include "proc/ns.h"
 #include "proc/sched.h"
 #include "proc/tgroup.h"
@@ -183,9 +184,9 @@ void lru_counts(struct lru_counts *c)
 }
 
 /** No file has pages in memory. */
-size_t filemap_resident(void)
+void shmem_counts(struct shmem_counts *c)
 {
-    return 0;
+    k_memset(c, 0, sizeof(*c));
 }
 
 /** Nothing, from empty lists. */

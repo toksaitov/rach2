@@ -47,6 +47,10 @@ static size_t _owner_frames;
  * atomic steps (`count_add`). */
 static size_t _resident, _swapped;
 
+/* The frames that the tables of disk files hold (`disk`), changed in the same
+ * way: once for a run of pages, since the fault that adds one is hot. */
+static size_t _disk;
+
 /* The number of the table made last, which starts at 0 and never wraps, under
  * a lock of its own, since i686 cannot count 64 bits in one step. */
 static uint64_t _last_id;
@@ -65,6 +69,15 @@ static void count_add(size_t *p, long delta)
     do {
         old = *at;
     } while (arch_atomic_cmpxchg_ptr(at, old, old + (uintptr_t)delta) != old);
+}
+
+/** Count `pages` frames more, or fewer when negative, that the table of `sh`
+ * holds, when it is a disk file's. No lock is needed. */
+static void disk_add(const struct shmem *sh, long pages)
+{
+    if (sh->disk && pages != 0) {
+        count_add(&_disk, pages);
+    }
 }
 
 void shmem_init(struct shmem *sh)
@@ -796,6 +809,7 @@ static int cut_step(struct shmem *sh, uint32_t keep, uint32_t *leaf, uint32_t *i
     }
     spin_unlock_irqrestore(&sh->lock, flags);
     uncharge(sh, pages);
+    disk_add(sh, -(long)n);
     while (n > 0) {
         free_frame(gone[--n]);
     }
@@ -993,6 +1007,7 @@ uint32_t shmem_adopt_run(struct shmem *sh, uint32_t first, uint32_t which, uintp
 {
     uintptr_t *e, old;
     uint32_t i, got = 0, flags;
+    long joined = 0;
 
     for (i = 0; i < 32u && which >> i != 0; i++) {
         if (!(which & (1u << i))) {
@@ -1024,6 +1039,7 @@ uint32_t shmem_adopt_run(struct shmem *sh, uint32_t first, uint32_t which, uintp
                 vm_commit_add(1);
             }
             fill_entry(sh, e, first + i, old);
+            joined++;
             old = 0;
         }
         if (e) {
@@ -1035,6 +1051,7 @@ uint32_t shmem_adopt_run(struct shmem *sh, uint32_t first, uint32_t which, uintp
         }
         got |= (uint32_t)(phys[i] != 0) << i;
     }
+    disk_add(sh, joined);
     return got;
 }
 
@@ -1057,6 +1074,7 @@ int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
     spin_unlock_irqrestore(&sh->lock, flags);
     if (took) {
         uncharge(sh, 1);
+        disk_add(sh, -1);
     }
     return took;
 }
@@ -1160,6 +1178,7 @@ static int punch_page(struct shmem *sh, uint32_t i, uint32_t from, uint32_t to, 
         uncharge(sh, 1);
     }
     if (gone) {
+        disk_add(sh, -1);
         free_frame(gone);
     }
     return rc;
@@ -1504,4 +1523,5 @@ void shmem_counts(struct shmem_counts *c)
 {
     c->resident = _resident;
     c->swapped = _swapped;
+    c->disk = _disk;
 }

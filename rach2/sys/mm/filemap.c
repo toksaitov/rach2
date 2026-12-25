@@ -2583,21 +2583,6 @@ void filemap_init(void)
     mem_shrinker_register(&idle_shrinker);
 }
 
-size_t filemap_resident(void)
-{
-    const struct dshare *ds;
-    uint32_t i, flags = spin_lock_irqsave(&dshare_lock);
-    size_t n = 0;
-
-    for (i = 0; i < DSHARE_BUCKETS; i++) {
-        for (ds = dshares[i]; ds; ds = ds->next) {
-            n += *(const volatile uint32_t *)&ds->sh.held;
-        }
-    }
-    spin_unlock_irqrestore(&dshare_lock, flags);
-    return n;
-}
-
 int filemap_sync_mount(struct vfs_mount *mnt)
 {
     struct dshare_walk w = DSHARE_WALK_ALL;

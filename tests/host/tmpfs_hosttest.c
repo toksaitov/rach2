@@ -1856,6 +1856,58 @@ static void next_frame(void)
     CHECK(frames_in_use() == 0);
 }
 
+/** The frames that the tables of disk files hold, as reclaim asks for them. */
+static size_t disk_frames(void)
+{
+    struct shmem_counts c;
+
+    shmem_counts(&c);
+    return c.disk;
+}
+
+/**
+ * The count of the frames that disk files' tables hold follows each way a page
+ * joins or leaves one, a run, a page alone, reclaim, a punch, a truncation and
+ * the table's end, and another table's pages are not in it.
+ */
+static void disk_count(void)
+{
+    struct shmem file, other;
+    uintptr_t phys[4], more = alloc_user_frame(), apart = alloc_user_frame();
+    uint32_t i;
+
+    k_memset(&file, 0, sizeof(file));
+    k_memset(&other, 0, sizeof(other));
+    shmem_init(&file);
+    shmem_init(&other);
+    file.disk = 1;
+    for (i = 0; i < 4; i++) {
+        phys[i] = alloc_user_frame();
+    }
+    frame_ref_some(phys, 0xFu, 1);
+    CHECK(shmem_adopt_run(&file, 0, 0xFu, phys) == 0xFu && disk_frames() == 4);
+    CHECK(shmem_adopt(&file, 0, more) == phys[0] && disk_frames() == 4);
+    free_frame(phys[0]); /* the reference that the page there was given with */
+    more = alloc_user_frame();
+    CHECK(shmem_adopt(&file, 9, more) == more && disk_frames() == 5);
+    CHECK(shmem_adopt(&other, 0, apart) == apart && disk_frames() == 5);
+    CHECK(shmem_take(&file, 1, phys[1]) && disk_frames() == 4);
+    CHECK(!shmem_take(&file, 1, phys[1]) && disk_frames() == 4);
+    shmem_size_set(&file, 10 * PAGE_SIZE);
+    CHECK(shmem_punch(&file, 2 * PAGE_SIZE, PAGE_SIZE) == 0 && disk_frames() == 3);
+    CHECK(shmem_truncate(&file, PAGE_SIZE) == 0 && disk_frames() == 1);
+    shmem_free(&file);
+    CHECK(disk_frames() == 0);
+    shmem_free(&other);
+    for (i = 0; i < 4; i++) {
+        free_frame(phys[i]);
+    }
+    free_frame(phys[1]); /* the table's, which `shmem_take` gave the caller */
+    free_frame(more);
+    free_frame(apart);
+    CHECK(frames_in_use() == 0);
+}
+
 /**
  * Mount with mode= and size= and check the root's mode and links, mount
  * again with no options, whose root is 01777, and run the rows on that
@@ -1868,6 +1920,7 @@ int main(void)
 
     adopted_run();
     next_frame();
+    disk_count();
     CHECK(tmpfs_mount(&mnt, NULL, 0, "size=1m,mode=0755") == 0);
     CHECK(tmpfs_getattr(&mnt, mnt.root, &st) == 0 && st.mode == (T_IFDIR | 0755u) && st.nlink == 2);
     tmpfs_unmount(&mnt);

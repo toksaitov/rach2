@@ -1993,10 +1993,9 @@ static void idle_rows(void)
     idle_walk_rows();
     idle_place_row(f);
     idle_rest_rows(f);
-    check(filemap_resident() == 1, "and the pages the files hold are counted");
     model_page = 0;
     f->release(f);
-    check(filemap_resident() == 0 && dshare_count == 0, "the release leaves no record");
+    check(dshare_count == 0, "the release leaves no record");
 }
 
 /** The last mapping of a file goes while a truncation of it sleeps in its
