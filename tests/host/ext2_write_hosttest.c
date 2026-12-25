@@ -1745,7 +1745,9 @@ static void full_rows(void)
 }
 
 /** A write to free blocks that lie by themselves in many groups, whose handle
- * outgrows its first room, or ends where it gets no more. */
+ * outgrows its first room, or ends where it gets no more. The commit after the
+ * cut lets the write have them before the blocks kept for nodes, which are one
+ * run. */
 static void wide_rows(void)
 {
     static const int large[] = {2, 4, 5};
@@ -1764,6 +1766,7 @@ static void wide_rows(void)
         }
         check(rc == -ENOSPC, "the volume did not fill: %d", rc);
         check(file_truncate(&files[0], 0) == 0, "the cut");
+        commit_judged();
         commit_each = 1;
         more_says = k;
         widest = 0;
