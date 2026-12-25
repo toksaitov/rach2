@@ -1525,6 +1525,7 @@ int ext2_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap);
 
 /* ext2_order.c */
 void ext2_newdir_drop(struct ext2_mount *em, uint32_t ino);
+void ext2_newdir_named(struct ext2_mount *em, uint32_t ino, uint32_t dir, uint64_t blk);
 void ext2_newdirs_free(struct ext2_mount *em);
 int ext2_removals_commit(struct ext2_mount *em);
 void ext2_name_lost(struct ext2_mount *em, const struct ext2_node *n);

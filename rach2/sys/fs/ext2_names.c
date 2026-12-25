@@ -1416,6 +1416,50 @@ struct ext2_rename_names {
     uint32_t nat, nprev;
 };
 
+/** Report that a rename which failed could not take back the new name of inode
+ * `ino`, to the mount's policy, so that a check of the volume finds both. */
+static void rename_left(struct ext2_mount *em, uint32_t ino)
+{
+    klog(KLOG_CRIT, "ext2", "inode %d: a failed rename left it two names", (int)ino);
+    ext2_mark_error(em);
+}
+
+/**
+ * Take back the new name that `rename_dir` gave directory `n`, after a failure
+ * to take the old one, which stands where `rename_find` found it: `..` names
+ * the old parent again when it was `pointed` at the new one, then the new entry
+ * goes, after the old one and its path (`ext2_path_commit`), and then the new
+ * parent's count falls, which was raised for `n` when the parents differ. A
+ * failure here leaves both names and the higher count, and is reported
+ * (`rename_left`). The victim of the rename is gone and stays so.
+ */
+static void rename_dir_back(const struct ext2_rename_names *r, struct ext2_node *n, int pointed)
+{
+    struct ext2_mount *em = r->em;
+    struct ext2_scan sc;
+    uint32_t at, prev;
+    uint64_t off;
+    int rc = ext2_dir_block_at(em, r->od, r->oat, &off);
+
+    if (rc == 0) {
+        ext2_newdir_named(em, n->ino, r->od->ino, off >> BCACHE_BLOCK_SHIFT);
+        rc = ext2_path_commit(em, n);
+    }
+    if (rc == 0 && pointed) {
+        rc = ext2_dir_set_dotdot(em, n, r->od->ino);
+    }
+    if (rc == 0) {
+        rc = ext2_dir_find(em, r->nd, r->newname, &at, &prev, &sc);
+        rc = rc > 0 ? ext2_dir_remove_at(em, r->nd, at, prev, &sc, 0) : -EIO;
+    }
+    if (rc != 0) {
+        rename_left(em, n->ino);
+        return;
+    }
+    dir_lose_parent(em, r->nd, r->od != r->nd);
+    removal_secure(em, r->nd, r->nd->unstored);
+}
+
 /**
  * The rename of directory `n` from `r->oldname` in `r->od` to `r->newname`
  * in `r->nd`, over the empty directory `victim` at `nsc`, `nat` and `nprev`
@@ -1441,12 +1485,11 @@ struct ext2_rename_names {
  * of a count or of times after an entry change is on the device fails nothing:
  * the node keeps its mark, which its next store settles, and the change goes on
  * the medium (`removal_secure`). Memory short fails nothing once the new entry
- * is written (`write_run`), so a failure after it, which leaves `n` two names,
- * is one of the device or of a block that cannot be read, reported where it
- * arose: the next writable mount checks the volume. 0, -ENOENT, -EMLINK when
- * the parents differ, there is no victim and the new parent's count would pass
- * 65000, as Linux tests it only when the new name is no directory
- * (fs/namei.c:5090-5093), or -errno.
+ * is written (`write_run`); a block that cannot be read may, and the new name
+ * is then taken back (`rename_dir_back`). 0, -ENOENT, -EMLINK when the parents
+ * differ, there is no victim and the new parent's count would pass 65000, as
+ * Linux tests it only when the new name is no directory (fs/namei.c:5090-5093),
+ * or -errno.
  */
 static int rename_dir(const struct ext2_rename_names *r, struct ext2_node *n,
                       struct ext2_node *victim, const struct ext2_scan *nsc, uint32_t nat,
@@ -1457,7 +1500,7 @@ static int rename_dir(const struct ext2_rename_names *r, struct ext2_node *n,
     struct ext2_node *nd = r->nd;
     struct ext2_scan osc;
     uint32_t oat, oprev;
-    int rc;
+    int rc, pointed = 0;
 
     if (od != nd && !victim && dir_full(em, nd)) {
         return -EMLINK;
@@ -1496,21 +1539,19 @@ static int rename_dir(const struct ext2_rename_names *r, struct ext2_node *n,
         if (rc == 0) {
             rc = ext2_dir_set_dotdot(em, n, nd->ino);
         }
-        if (rc != 0) {
-            ext2_node_nlink_set(nd, nd->nlink - 1);
-            return rc;
-        }
+        pointed = rc == 0;
     }
-    rc = ext2_dir_find(em, od, r->oldname, &oat, &oprev, &osc);
-    if (rc <= 0) {
-        return rc < 0 ? rc : -ENOENT;
-    }
-    rc = ext2_dir_remove_at(em, od, oat, oprev, &osc, 0);
     if (rc == 0) {
-        dir_lose_parent(em, od, od != nd);
-        removal_secure(em, od, od->unstored);
+        rc = ext2_dir_find(em, od, r->oldname, &oat, &oprev, &osc);
+        rc = rc > 0 ? ext2_dir_remove_at(em, od, oat, oprev, &osc, 0) : rc < 0 ? rc : -ENOENT;
     }
-    return rc;
+    if (rc != 0) {
+        rename_dir_back(r, n, pointed);
+        return rc;
+    }
+    dir_lose_parent(em, od, od != nd);
+    removal_secure(em, od, od->unstored);
+    return 0;
 }
 
 /**
@@ -1639,8 +1680,7 @@ static void rename_back(const struct ext2_rename_names *r)
         rc = rc > 0 ? ext2_dir_remove_at(r->em, r->nd, at, prev, &sc, 0) : -EIO;
     }
     if (rc != 0) {
-        klog(KLOG_CRIT, "ext2", "inode %d: a failed rename left it two names", (int)r->n->ino);
-        ext2_mark_error(r->em);
+        rename_left(r->em, r->n->ino);
     }
 }
 

@@ -1,7 +1,8 @@
 /*
- * ext2_refused_rows.h: rows of ext2_hosttest.c, which includes this file
- * after ext2_keptname_rows.h, for an operation on names that the heap refuses
- * an allocation: it is done whole or not at all, and loses no block.
+ * ext2_refused_rows.h: rows of ext2_hosttest.c, which includes this file after
+ * ext2_keptname_rows.h, for an operation on names that the heap refuses an
+ * allocation, or a directory's rename that finds a block unreadable half way:
+ * it is done whole or not at all, and loses no block.
  */
 #ifndef EXT2_REFUSED_ROWS_H_
 #define EXT2_REFUSED_ROWS_H_
@@ -89,7 +90,7 @@ static int refused_once(const struct refused_op *op, void *a, void *b, int k)
 /** Each operation of `refused_ops`, once for each allocation it makes, which
  * the heap refuses: the names are all as before it or all as after it, and
  * e2fsck finds no fault on the volume, with no error bit set. */
-static void refused_rows(void)
+static void refused_heap_rows(void)
 {
     const struct refused_op *op;
     void *a, *b;
@@ -113,6 +114,80 @@ static void refused_rows(void)
         newname_put_dir(a);
         flush_row_end();
     }
+}
+
+static void *unread_dir;      /* the new parent of `unread_move_row` */
+static uint64_t unread_moved; /* and the inode of the directory it moves */
+
+/** Give back every clean buffer once a move has written its new name, "to", at
+ * the next take of the lock the name is noted under, and have the reads of
+ * `fail_read_block` fail from there on. */
+static void unread_evict(struct spinlock *lock)
+{
+    uint32_t freed = 0;
+
+    if (lock != &ext2_em_of(&mnt)->newdir_lock) {
+        return;
+    }
+    host_spin_hook = 0;
+    if (refused_ino(unread_dir, "to") != unread_moved) {
+        host_spin_hook = unread_evict;
+        return;
+    }
+    (void)bcache_shrink(bcache_resident(), 0, &freed);
+    read_pause = fail_block_reads;
+}
+
+/**
+ * A directory's move to another parent, to a free name or `over` an empty
+ * directory, that cannot read a block once the new name is written: that of
+ * the old name, or with `own` the directory's own. The move fails with the
+ * read's error and takes the new name back, so the directory has its old name
+ * alone, its `..` names the old parent and e2fsck finds each count right.
+ */
+static void unread_move_row(int over, int own)
+{
+    static const char what[] = "a move that cannot read a block takes the new name back";
+    void *a, *b;
+    int rc;
+
+    if (!flush_row_mount()) {
+        return;
+    }
+    a = newname_dir(mnt.root, "a", "/a");
+    b = newname_dir(mnt.root, "b", "/b");
+    rc = a && b ? refused_make(a, "from", 1) : -EINVAL;
+    rc = rc == 0 && over ? refused_make(b, "to", 1) : rc;
+    check(rc == 0 && OPS->sync(&mnt) == 0, "a directory to move, on the medium");
+    if (rc == 0) {
+        unread_dir = b;
+        unread_moved = refused_ino(a, "from");
+        fail_read_block = order_inode_word(own ? unread_moved : lock_ino(a), 0);
+        fail_read_hits = 0;
+        host_spin_hook = unread_evict;
+        rc = OPS->rename(&mnt, a, "from", b, "to");
+        host_spin_hook = 0;
+        read_pause = 0;
+        read_fails = 0;
+        fail_read_block = -1;
+        check(rc == -EIO && fail_read_hits > 0 && refused_ino(a, "from") == unread_moved &&
+                  refused_ino(b, "to") == 0,
+              what);
+    }
+    newname_put_dir(b);
+    newname_put_dir(a);
+    flush_row_end();
+}
+
+/** The rows of this file: `refused_heap_rows`, then `unread_move_row` for each
+ * block, to a free name and over a directory. */
+static void refused_rows(void)
+{
+    refused_heap_rows();
+    unread_move_row(0, 0);
+    unread_move_row(0, 1);
+    unread_move_row(1, 0);
+    unread_move_row(1, 1);
 }
 
 #endif /* EXT2_REFUSED_ROWS_H_ */

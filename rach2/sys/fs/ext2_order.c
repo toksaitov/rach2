@@ -209,8 +209,8 @@ void ext2_newdirs_free(struct ext2_mount *em)
 }
 
 /** Record directory `ino`, which has no record: with `at` ~0 a new one, not
- * named yet, whose name `newdir_named` notes once it is written, and with 0
- * one whose name the medium has. Nothing on a strict mount, which writes each
+ * named yet, whose name `ext2_newdir_named` notes once it is written, and with
+ * 0 one whose name the medium has. Nothing on a strict mount, which writes each
  * name through, and with a journal. 0, or -ENOMEM. */
 int ext2_newdir_add(struct ext2_mount *em, uint32_t ino, uint64_t at)
 {
@@ -240,10 +240,10 @@ int ext2_newdir_add(struct ext2_mount *em, uint32_t ino, uint64_t at)
 }
 
 /** Note that directory `ino`, when it has a record, is now named in directory
- * `dir` by an entry in the cache block `blk`, just written there. A renamed
- * directory with no record needs none: its old path is on the medium and goes
- * after the new one. */
-static void newdir_named(struct ext2_mount *em, uint32_t ino, uint32_t dir, uint64_t blk)
+ * `dir` by an entry in the cache block `blk`, just written there, or there
+ * still when a rename has failed. A renamed directory with no record needs
+ * none: its old path is on the medium and goes after the new one. */
+void ext2_newdir_named(struct ext2_mount *em, uint32_t ino, uint32_t dir, uint64_t blk)
 {
     uint64_t at = bcache_marks();
     uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
@@ -1008,7 +1008,7 @@ int ext2_name_commit(struct ext2_mount *em, struct ext2_node *d, struct ext2_nod
         name_only(em, d, n, off >> BCACHE_BLOCK_SHIFT, end);
     }
     if (rc == 0 && (n->mode & S_IFMT_) == S_IFDIR_) {
-        newdir_named(em, n->ino, d->ino, off >> BCACHE_BLOCK_SHIFT);
+        ext2_newdir_named(em, n->ino, d->ino, off >> BCACHE_BLOCK_SHIFT);
     }
     return rc;
 }
