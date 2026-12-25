@@ -165,7 +165,7 @@ static int check_mount(const char *source, const char *target, const char *type,
     return strcmp(source, "/dev/disk0p5") == 0 && strcmp(target, "/tmp/data") == 0 ? 0 : -1;
 }
 
-/** init's umount, which does nothing, as `check_mount`. */
+/** init's umount: `check_mount` mounted nothing. */
 static int check_umount(const char *target)
 {
     (void)target;

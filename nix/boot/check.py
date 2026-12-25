@@ -1036,14 +1036,20 @@ def erred(volume):
     run("tune2fs", "-E", "force_fsck", volume)
 
 
-def misread(m, volume):
-    """Make the directory /etc/cold of the ext4 volume `volume` fail its
-    checksum, which e2fsck mends by itself."""
-    debugfs(m, volume, "mkdir /etc/cold")
-    block = int(debugfs(m, volume, "blocks /etc/cold", write=False).split()[-1])
+def spoil(m, volume, path):
+    """Make the directory `path` of the ext4 volume `volume`, of one block, fail
+    its checksum, which e2fsck mends by itself with every name in it."""
+    block = int(debugfs(m, volume, "blocks " + path, write=False).split()[-1])
     with open(volume, "r+b") as f:
         f.seek(block * 4096 + 4092)
         f.write(b"cold")
+
+
+def misread(m, volume):
+    """Make a directory /etc/cold on the ext4 volume `volume` that cannot be
+    read."""
+    debugfs(m, volume, "mkdir /etc/cold")
+    spoil(m, volume, "/etc/cold")
 
 
 def faults(m):
@@ -1216,6 +1222,168 @@ def torn(m):
         said = debugfs(m, m.root(), "cat /etc/saved", write=False)
         if len(re.findall(r"(?m)^line \d+$", said)) != 2000:
             raise Failed("the metal root's saved file changed")
+
+
+def hidden(m, *more):
+    """With the machine off, make the directory of the data partition that has
+    the root image fail its checksum, have debugfs do the lines `more` there,
+    and switch on."""
+    m.cut()
+    part = m.get_data()
+    if more:
+        debugfs(m, part, *more)
+    spoil(m, part, os.path.dirname(IMAGE))
+    m.put_data(part)
+    m.start()
+
+
+def sent_back(m, time):
+    """See the image not come up for a fault of the data partition, which the
+    kernel mounts writable all the same, and the fallback restart through
+    recovery's check for the `time`-th time."""
+    m.expect("root image did not come up; restarting", never="nix-init: ")
+    m.expect("the candidate's root image did not come up; its mark stays")
+    m.expect(AGAIN, never="init: fsck|login: ")
+    m.expect("bootctl: return: the candidate boots its root image again after the check, "
+             "time %d of 3\n" % time, never="login: ")
+    m.expect("init: return: restarting", never="login: ")
+
+
+def stays(m, armed):
+    """See the image not come up once more and the fallback stay, for a person,
+    with recovery's check armed for the next restart or not."""
+    m.expect("root image did not come up; restarting", never="nix-init: ")
+    if armed:
+        m.expect(AGAIN)
+    m.expect("bootctl: return: the root image did not come up, and .*; the fallback stays",
+             never="init: return" if armed else "init: return|" + AGAIN)
+    m.login()
+
+
+def by_hand(m):
+    """Start the image from the fallback's prompt, as a person does once the
+    data partition is mended, and see it judged as any boot that came up."""
+    m.type("bootctl trial candidate; reboot")
+    m.up("g1", never="init: e2fsck")
+    m.healthy("g1")
+    said = m.do("bootctl status")
+    for line in ("rach2_returns: absent", "recordfail: absent"):
+        if line not in said:
+            raise Failed("no '%s' in: %s" % (line, said))
+    if "rach2_fsck" in said or "left faults" in said:
+        raise Failed("something of the check stayed: " + said)
+    whole(m, m.do, "/data")
+
+
+def install_saved(m):
+    """Install the image, save a file on each volume and switch off."""
+    m.install()
+    m.do("for i in $(seq 2000); do echo \"line $i\"; done > /data%s; "
+         "cp /data%s /etc/saved" % (SAVED, SAVED))
+    m.off()
+
+
+@volumes_of("ext4")
+def case_return(m):
+    """A fault of a data partition with a journal, mounted writable, that keeps
+    the root image from coming up is mended by the fallback's restart through
+    recovery's check, with nobody there."""
+    install_saved(m)
+    hidden(m)
+    sent_back(m, 1)
+    mended(m, lambda: m.up("g1", never="ext2: check|init: e2fsck"), ["/dev/disk0p5"])
+    m.healthy("g1")
+    said = m.do("bootctl status")
+    if "rach2_returns: absent" not in said or "recordfail: absent" not in said:
+        raise Failed("the count of returns or the mark stayed: " + said)
+    whole(m, m.do, "/data")
+    m.off()
+    fsck_clean(m)
+
+
+@volumes_of("ext4")
+def case_return_again(m):
+    """Such a fault that comes back after each check leaves the machine on the
+    fallback after three."""
+    install_saved(m)
+    for time_ in (1, 2, 3):
+        hidden(m)
+        sent_back(m, time_)
+        m.expect("init: e2fsck: .*: checked; restarting")
+    hidden(m)
+    stays(m, armed=True)
+    m.type("reboot")
+    mended(m, m.login, ["/dev/disk0p5"])
+    by_hand(m)
+    m.off()
+    fsck_clean(m)
+
+
+def recovery_e2fsck(m, broken):
+    """Have a signal end recovery's e2fsck at its first instruction, one that
+    no processor has, or give it back its own."""
+    with open(E2FSCK, "rb") as f:
+        program = f.read()
+    entry = int.from_bytes(program[24:32], "little")
+    for i in range(int.from_bytes(program[56:58], "little")):
+        head = program[64 + 56 * i:64 + 56 * (i + 1)]
+        offset, address = (int.from_bytes(head[n:n + 8], "little") for n in (8, 16))
+        size = int.from_bytes(head[32:40], "little")
+        if head[:4] == b"\1\0\0\0" and address <= entry < address + size:
+            place = offset + entry - address
+    with open(m.disk, "r+b") as f:
+        at = f.read(m.root_at()).index(program[:4096])
+        f.seek(at + place)
+        f.write(b"\x0f\x0b" if broken else program[place:place + 2])
+
+
+def by_e2fsck(m):
+    """Have a person's e2fsck -f -y mend the data partition, and start the
+    fallback and then the image from it."""
+    m.cut()
+    part = m.get_data()
+    subprocess.run(["e2fsck", "-fy", part], check=False, stdout=subprocess.DEVNULL)
+    m.put_data(part)
+    m.start()
+    m.login(never="left faults|%s|init: e2fsck" % AGAIN)
+    by_hand(m)
+    m.off()
+    fsck_clean(m)
+
+
+@volumes_of("ext4")
+def case_return_killed(m):
+    """Three runs of recovery's check that a signal ends leave the machine on
+    the fallback, and none of them takes the volume for one left with faults."""
+    install_saved(m)
+    recovery_e2fsck(m, True)
+    hidden(m)
+    for time_ in (1, 2, 3):
+        sent_back(m, time_)
+        m.expect("init: e2fsck: /dev/disk0p5: ended by signal", never="disk0p5: status")
+        m.expect("init: e2fsck: .*: not every volume mended; restarting all the same",
+                 never="bootctl: checked")
+    m.expect("bootctl: recovery's check of .* did not end 3 times; it is not armed again",
+             never="init: return")
+    m.expect("the fallback stays", never="init: return|" + AGAIN)
+    m.login()
+    recovery_e2fsck(m, False)
+    by_e2fsck(m)
+
+
+@volumes_of("ext4")
+def case_return_refused(m):
+    """A fault that e2fsck -p leaves for a person costs one run of the check,
+    and the machine stays on the fallback."""
+    install_saved(m)
+    # Only a person may have e2fsck make the resize inode again.
+    hidden(m, "clri <7>")
+    sent_back(m, 1)
+    m.expect("init: e2fsck: /dev/disk0p5: status 4\n")
+    m.expect("bootctl: checked: e2fsck -p left faults on ")
+    m.expect("init: e2fsck: .*: not every volume mended; restarting all the same")
+    stays(m, armed=False)
+    by_e2fsck(m)
 
 
 def env_block(m):
