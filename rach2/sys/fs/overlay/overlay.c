@@ -267,6 +267,7 @@ static int open_real(struct ovl_file *f, struct ovl_node *n, int flags)
     f->behind.ofd = real;
     rc = vfs_getattr(real->vmnt, real->vnode, &st);
     real->ino = rc ? 0 : st.ino;
+    real->ino_seen = vfs_ino_err_sample(real->vmnt, real->ino);
     return rc ? rc : vfs_open_node(real->vmnt, real->vnode, flags, &real->fhandle);
 }
 
@@ -436,14 +437,16 @@ static int ovl_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int 
 
 /** Sync the backing file of this open, with no lock of the file's, as the
  * layers' own fsync is called, so that a write does not wait for the disk. A
- * write-back error of the backing file system is told once to each open, by
- * the cursor of the backing description. */
+ * write-back error of the backing file system, or of the backing file alone, is
+ * told once to each open, by the cursors of the backing description. */
 static int ovl_fsync(struct vfs_mount *mnt, void *handle)
 {
-    struct ovl_file *f = handle;
+    struct open_file *real = &((struct ovl_file *)handle)->real;
+    int rc = vfs_fsync(real->vmnt, real->fhandle, &real->wb_seen);
+    int kept = vfs_ino_err_check(real->vmnt, real->ino, &real->ino_seen);
 
     (void)mnt;
-    return vfs_fsync(f->real.vmnt, f->real.fhandle, &f->real.wb_seen);
+    return rc != 0 ? rc : kept;
 }
 
 /** Sync the backing file system that holds all changes to the overlay. */
