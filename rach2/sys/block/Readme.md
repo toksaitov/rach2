@@ -211,6 +211,7 @@ Beside the authority is the writer reservation, `writer_held` in `struct disk`: 
 `tests/run host` compiles the layer's pure code and its drivers natively under AddressSanitizer and UndefinedBehaviorSanitizer; [tests/host/Readme.md](../../../tests/host/Readme.md) lists each test's rows. These compile `block/` sources:
 
 * `block_hosttest.c`: partition views and their bounds.
+* `request_hosttest.c`: the request pool under answers the test gives by hand, as [The lag device](#the-lag-device) says, with the sets of several writes, clocks that skip ticks, the kept buffers and the reserved request, reads ended by a completion, and the sectors of a write given up on.
 * `lag_hosttest.c`: the lag wrapper's queue under a transfer that sleeps.
 * `mbr_hosttest.c`, `gpt_hosttest.c`, `partition_hosttest.c`: the MBR judgements, every GUID header rule, and the partition service over disks in memory, with logical partitions, a GUID table from either header, `part_gpt_as_mbr` and `part_bios_boot`.
 * `ata_hosttest.c`, `ahci_hosttest.c`, `nvme_hosttest.c`, `virtio_blk_hosttest.c`: each driver against a model of its hardware, with waits, resets and commands that never end, sector sizes other than 512, and recovery; virtio-blk's model is a device behind the virtio core's table, with its features, queues, cache modes, flushes, a polled disk's flush, writes that fail after a part reached the cache, discards, `size_max` through indirect tables, capacity changes, sizes read between the halves of a change and during the window's publication, a bind after the boot, a removal with the disk held and the machine's stop.
@@ -220,8 +221,6 @@ Beside the authority is the writer reservation, `writer_held` in `struct disk`: 
 * `loop_attach_hosttest.c`, `open_hosttest.c`: loop attachment across a KRFFS relocation, its sector phase, and a loop device on a loop device, refused when the one under it has a phase or the volume between them is KRFFS, and attached otherwise.
 * `devfs_hosttest.c`: where `/dev/grubcore` is published.
 * `bcache_hosttest.c`, `bcache_cost_hosttest.c`, `fat32_hosttest.c`, `exfat_hosttest.c`, `ext2_hosttest.c`: link `chain.c`.
-
-`request.c` has no host test; the suites reach it.
 
 `tests/run NAME` runs a system suite under QEMU, `RACH2_WORKERS=4 tests/run A B C` several, and `ARCH=x86_64` the other architecture; [tests/system/suites.md](../../../tests/system/suites.md) gives each suite's tier and needs. Those that cover this layer:
 
