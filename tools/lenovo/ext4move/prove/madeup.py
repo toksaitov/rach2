@@ -167,11 +167,14 @@ def times(top):
 
 
 def flags(top):
-    """Each flag that ext2 lets a user set, on a file and on a directory."""
+    """Each flag that ext2 lets a user set, on a file and on a directory. Two
+    of them refuse any later change of the file, which has two names here."""
     for bit, letter in voljob.vollist.LETTERS.items():
         for path in (f"{top}/file-{letter}", f"{top}/dir-{letter}"):
             if path.startswith(f"{top}/file"):
                 write(path, letter.encode())
+                if letter in "ia":
+                    os.link(path, path + "-again")
             else:
                 os.mkdir(path)
                 write(path + "/inside", b"inside")
