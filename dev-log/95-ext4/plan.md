@@ -566,11 +566,8 @@ No finding stays open. What was known before the review is in [its brief](review
 
 Files and volumes:
 
-* A second stop between the end of a replay and the first store of the superblock loses the mark that the volume had an error. Linux has the same gap. The installed system has no journal, and so not this.
-* The fields that say when and where a volume's first and last errors were are not kept over a replay. `e2fsck` does nothing to the files by them.
-* A change of a name and `truncate` by a path are not counted among a mount's writers, so one that has passed its check can still end just after a bind was made read-only.
 * The last put of a removed file asks for what its mappings left a few instructions before it drops the count. A page mapped in between is left to the flusher's next pass, which gives it back. The installed system has the whole fault that is in the table below.
-* A loop device and a core file on a mount with `sync` do not sync each write, as they do on Linux.
+* A loop device whose file is on a mount with `sync` does not sync each write, as it does on Linux.
 * When the user's own part of the boot menu is cut short by a loss of power, `bootctl config` has to be run again.
 
 Disks:
@@ -585,7 +582,6 @@ Memory and FUSE:
 
 * A file whose lock somebody else has counts as passed over in the walk for unmapped pages, so a turn of `kswapd` can end early. A write-back rests for reclaim meanwhile. The installed system has no such walk.
 * `memory.high` and `memory.max` do not ask for the pages of a mapped file that no program has in its tables. The installed system has it, and there nothing else asks for them either.
-* Passthrough: an open for writing does not count as a writer of the backing file. The installed system has it.
 * The kernel's lock checker takes the locks of two FUSE mounts, one of which passes through to the other, for one lock taken twice. No lock is wrong there, since a mount passes through only to one that is less deep. The installed system's source has it, but its kernel is built without the checker.
 
 ## Faults of the installed system
@@ -640,6 +636,9 @@ Files and disks:
 | Files written to a volume in a loop device just after it was mounted could be gone at the next mount | A mount that is refused has let go of the device before another can begin | `156478ccbc` |
 | The end of an image written to a USB stick from recovery could be missing after an `fsync`, or after a power off with no `fsync` | Both wait until the stick has the data on its medium | `c2a2108a03`, `a4abd2b5cd` |
 | On a volume without a journal that was mounted with `sync`, a write to a file, there, through an overlay over it or through a FUSE mount that passes through to that overlay, was answered while its bytes were in memory alone | The write waits until the disk has them on its medium | `2b90ed0523`, `b5b6e79350`, `11c2f1b1ca` |
+| On a volume mounted with `sync`, a program that crashed was reported as ended while its core file was in memory alone | The core file is on the disk's medium first | `5e509574a5` |
+| A file could be made, renamed or removed through a mount just after `mount` had made that mount read-only, when the change had begun a moment before | `mount` says that the mount is busy, or the change is refused | `cf4630171c` |
+| A file system could be made read-only while a program had a file there open to write through an overlay, or through a FUSE mount that passes files through to it, so that what the program wrote next was refused, and that file could be run as a program meanwhile | `mount` says that the file system is busy, and the file does not run | `aeb1c819a9`, `d7e26aec5d` |
 | A USB stick of ext2 mounted with `sync` or `dirsync` and pulled after a change could pass for one unmounted cleanly, and so not be checked at the next mount | The mark that it is in use is on the stick's medium before the first change | `efb3f04064` |
 | `syncfs` could say that a KRFFS volume was saved though the volume had stopped at an error | It answers with the error | `262969cf78` |
 | A volume in a file of a FUSE mount could be damaged with no error reported, when the program that serves the mount had failed a write | The next flush of the volume answers with the error | `76034d7b0d` |
