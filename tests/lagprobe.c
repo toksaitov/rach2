@@ -930,12 +930,14 @@ static void run_mounted(void)
 
     mount_beside_rmdir();
 
-    /* Two readers of one cold block: the cache counts the second's wait. */
+    /* Two readers of one cold block: the cache counts the second's wait. The
+     * data of hello.txt is in the block of the directory, which a lookup reads
+     * under the volume's lock, so the block is again.bin's. */
     before = disk_counter("waits");
     pid = syscall1(SYS_FORK, 0);
     pid2 = pid == 0 ? 0 : syscall1(SYS_FORK, 0);
     if (pid == 0 || pid2 == 0) {
-        fd = syscall3(SYS_OPEN, (long)"/lm/hello.txt", O_RDONLY, 0);
+        fd = syscall3(SYS_OPEN, (long)"/lm/again.bin", O_RDONLY, 0);
         if (fd < 0 || syscall3(SYS_READ, fd, (long)sector_buf, 512) <= 0) {
             sys_exit(4);
         }
