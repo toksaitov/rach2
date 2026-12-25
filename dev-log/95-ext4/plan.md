@@ -550,6 +550,7 @@ Files and disks:
 | A write that a disk on the old ATA driver had done could be answered as failed, when a program's read of a bad place on the same disk failed in the same moment, and the volume became read-only | Each command is judged by its own end | `4310837a7d` |
 | A USB stick that needed more than ten seconds for one write was given up, and its volume became read-only with what was not yet written lost | A read or a write has 30 seconds and a flush 60, as on Linux | `fbc8d80e51` |
 | A loop device over a volume that had failed could not be detached, so that the volume stayed mounted until the next start | The detach goes on, and the failure is in the log | `3ab717acb9` |
+| After a USB stick was pulled, its volume could stay mounted though the loop device over a file on it had been unmounted, until the next command to a loop device | The last unmount lets go of the file, and the volume can be unmounted | `41e7df9a2f` |
 | When the volume under a loop device was lost, a USB stick pulled, say, and another file was attached to the same device at once, an old block could in a rare moment be written into the new file | The device, like the number of a disk that went, is given to nothing else until the last such write has ended | `1cc109f5f6`, `0896c9dccc` |
 | In a virtual machine whose disk had stopped answering, a page of memory could in a rare moment be written over after another program had been given it | A read or a write that is given up returns only once the disk is stopped | `cd25f59e97` |
 | An `fsync` through an overlay could report an old error again at each call | Each open file hears of an error once | `3a6271e7dc` |
@@ -583,7 +584,7 @@ Waits, and calls that answered wrong:
 | A removal through an overlay could wait for ever while root remounted the volume below | The removal waits outside the volume, and the remount goes on | `debb39fbce` |
 | Taking the Intel card from its driver could wait until a restart, and a device given to a virtual machine could stay held after its last close | Both end | `b927d40e18`, `033a132d0d`, `4d15dc0e8d` |
 | After a USB device was refused or pulled in the middle of a request, the devices plugged in after it could be refused too, until the next start | Each device begins with its control endpoint ready, whatever the one before it left | `33fcb06040` |
-| An open that asked to stay below a directory could, in a rare moment, open a file outside it, on an overlay, a FUSE mount or a FAT32 or exFAT volume | Such an open stays below the directory, or finds no file | `36768328e7`, `111f321c89`, `471ed45cae` |
+| An open that asked to stay below a directory could, in a rare moment, open a file outside it, on an overlay, a FUSE mount or a FAT32 or exFAT volume | Such an open stays below the directory, or finds no file | `36768328e7`, `111f321c89`, `471ed45cae`, `ed02719fbd` |
 | A semaphore could have a wrong value after a program that had asked for its changes to be undone | The undo is the sum of the changes, and a call that would pass its bound is `ERANGE` | `b5024dcf2e` |
 | mount(8) said that `/proc/mounts` leaves out a file system's own options | The page has what is shown | `0211d06244` |
 
