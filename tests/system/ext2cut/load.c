@@ -1922,8 +1922,10 @@ int main(void)
     if (strstr(cmdline, "cut.check") != NULL)
         check_mount();
     /* A line of the kernel would part a line the host waits for: it shows its
-     * warnings alone (SYSLOG_ACTION_CONSOLE_LEVEL). */
-    require(klogctl(8, NULL, 5) == 0, "the console's level");
+     * warnings alone (SYSLOG_ACTION_CONSOLE_LEVEL), and Linux, which warns of a
+     * busy host too, its errors. */
+    require(klogctl(8, NULL, strstr(cmdline, "cut.linux") != NULL ? 4 : 5) == 0,
+            "the console's level");
     n = opt("cut.n=", 1000);
     rounds = opt("cut.rounds=", 2);
     every = opt("cut.every=", 50);

@@ -2150,25 +2150,27 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # another's; the same judge held against four built-in faults, a revoke
 # ignored, a transaction taken without its commit and each of a checkpoint's
 # two flushes lost, all of which it must find; an ext2 volume, an ext3 one and
-# an ext4 one written by Linux and by Rach2 in turn; volumes of ext2, ext3 and
-# ext4, with each feature of ext4 alone among them, that one of the two fills,
-# cuts and empties and in which both must see the same after each, among them a
-# directory of 65,301 others and a volume of 20 TiB with files and swap files
-# past block 2^32; small volumes of ext4, each broken in one place with right
-# checksums behind it, which Rach2 must refuse, only read, or serve but for the
-# broken file; and the loads written by Rach2 on ext3 and on ext4 over the
-# bytes of an old file, judged the same way, with files written in part that
-# another user reads meanwhile, who must see no byte of another file, six files
-# saved by renames of which the last alone is synced, every operation once more
-# while memory is short, a volume with a journal in a file of another one,
-# while memory is short too, and a disk that fails one request, of a writer,
-# whom it must be told, and of each of the mounts of a volume that was cut; and
-# on ext4 files that are written at the flusher's turns and closed, that get a
-# name while they are written, and whose note of fresh blocks is full; and some
-# of these loads on ext3 and on ext4 with blocks of 1 and 2 KiB. They are
-# the cases of tests/cases/host.ext4cut.json, each a case of
-# tests/system/ext4/check.py, whose Linux guest and replay are made below and
-# whose Rach2 guest is ext2cut's.
+# an ext4 one written by Linux and by Rach2 in turn; an ext3 one and an ext4
+# one written so with the plug pulled in each turn, where each system must find
+# the files that e2fsprogs' replay of the other's journal gives; volumes of
+# ext2, ext3 and ext4, with each feature of ext4 alone among them, that one of
+# the two fills, cuts and empties and in which both must see the same after
+# each, among them a directory of 65,301 others and a volume of 20 TiB with
+# files and swap files past block 2^32; small volumes of ext4, each broken in
+# one place with right checksums behind it, which Rach2 must refuse, only read,
+# or serve but for the broken file; and the loads written by Rach2 on ext3 and
+# on ext4 over the bytes of an old file, judged the same way, with files
+# written in part that another user reads meanwhile, who must see no byte of
+# another file, six files saved by renames of which the last alone is synced,
+# every operation once more while memory is short, a volume with a journal in a
+# file of another one, while memory is short too, and a disk that fails one
+# request, of a writer, whom it must be told, and of each of the mounts of a
+# volume that was cut; and on ext4 files that are written at the flusher's
+# turns and closed, that get a name while they are written, and whose note of
+# fresh blocks is full; and some of these loads on ext3 and on ext4 with blocks
+# of 1 and 2 KiB. They are the cases of tests/cases/host.ext4cut.json, each a
+# case of tests/system/ext4/check.py, whose Linux guest and replay are made
+# below and whose Rach2 guest is ext2cut's.
 #
 # `tests/run ahcisafe`: the data a disk on QEMU's AHCI controller keeps while
 # eight writers, half through the page cache with an fdatasync after every
