@@ -771,6 +771,9 @@ struct ext2_mount {
     uint32_t compat, incompat, ro_compat;
     uint32_t new_extra; /* the i_extra_isize of an inode made here, 0 on 128-byte inodes */
     uint32_t state;     /* s_state: EXT2_VALID_FS and EXT2_ERROR_FS */
+    /* With a journal, `state` as the superblock was last read or stored: an
+     * error bit that this lacks is known in memory alone. */
+    uint32_t state_stored;
     volatile unsigned int dir_check_epoch; /* odd during a check, even between checks */
     /* What a fault met at run time does, an EXT2_ERRORS_ value: s_errors,
      * or `errors=` of the mount's or a remount's options; 0 only before

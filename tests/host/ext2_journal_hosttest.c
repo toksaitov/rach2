@@ -63,10 +63,10 @@
  *
  * The groups run alone with --NAME-only: life, life-orphan, again, replay,
  * held, late, near, moved, taken, first, memory, abort, ends, half, error,
- * options, and of volumes with the features of ext4 four, four-list,
- * four-small, each, tail, busy and sums, and far on sparse ones of nearly 16
- * TiB and of more. The test includes no hosted header, as ext2_hosttest.c does
- * not.
+ * error-again, options, and of volumes with the features of ext4 four,
+ * four-list, four-small, each, tail, busy and sums, and far on sparse ones of
+ * nearly 16 TiB and of more. The test includes no hosted header, as
+ * ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/block/disk.h"
 #include "../../rach2/sys/fs/ext2.h"
@@ -2792,6 +2792,42 @@ static void error_rows(void)
     }
 }
 
+/**
+ * Damage that a mount to read meets is on the disk once a remount has made it
+ * writable. A check of the volume by e2fsck in between, which clears the bit
+ * the disk had when it was mounted, is not undone.
+ */
+static void error_again_rows(void)
+{
+    uint8_t *made = volume_make(&shapes[0]);
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        memset(known, 0, sizeof(known));
+        row_begin(made, i ? "an error e2fsck cleared" : "an error met by a mount to read");
+        recording = 0;
+        step = "a mount to read";
+        if (i) {
+            disk[SB + 58] |= 2;
+        }
+        went(volume_mount(&vfs_ext3_type, VFS_MS_RDONLY, ""), "the mount");
+        if (i) {
+            disk[SB + 58] &= (uint8_t)~2u;
+        } else {
+            ext2_mark_error(em);
+            work_one_run();
+            check(!v_error(disk), "void: a mount to read has written the error");
+        }
+        step = "remount writable";
+        went(OPS->remount(&mnt, 0, ""), "the remount");
+        mnt.flags &= ~VFS_MS_RDONLY;
+        check(v_error(disk) == !i, "the error on the disk is %d", v_error(disk));
+        went(volume_unmount(), "the unmount");
+        check(v_error(disk) == !i, "the error after the unmount is %d", v_error(disk));
+    }
+    free(made);
+}
+
 /** Every way to ask for a volume with a journal, and what it answers. */
 static void options_rows(void)
 {
@@ -2885,6 +2921,7 @@ int main(int argc, char **argv)
                   {"--ends-only", ends_rows},
                   {"--half-only", half_rows},
                   {"--error-only", error_rows},
+                  {"--error-again-only", error_again_rows},
                   {"--options-only", options_rows},
                   {"--four-only", four_rows},
                   {"--four-list-only", four_list_rows},
