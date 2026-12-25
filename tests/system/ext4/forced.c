@@ -191,20 +191,47 @@ static void drop(size_t kind, unsigned id)
     require((kind == 0 ? rmdir(path(id)) : unlink(path(id))) == 0, path(id));
 }
 
+/** Have file `id`, open as `fd` with a block already, take every free block it
+ * can get. */
+static void take_all(unsigned id, int fd)
+{
+    struct statvfs sv;
+    long long at;
+    int tries;
+
+    for (at = CHUNK, tries = 0; tries < 3;) {
+        require(statvfs(VOLUME, &sv) == 0, "statvfs");
+        if (sv.f_bfree == 0)
+            break;
+        if (put_records(fd, id, 1, at, CHUNK)) {
+            at += CHUNK;
+        } else {
+            sync();
+            tries++;
+        }
+    }
+}
+
 /**
  * On a volume with ROOM blocks free, for each kind of block that is metadata:
  * a transaction writes one, the next frees it, and the third gives it to a
- * file, which takes every free block, is filled and synced. Then the file goes
- * and directories take the same blocks, so that they are metadata again.
- * `cut.kinds=` names the kinds by the bits of a number, all four without it.
+ * file, which takes every free block it can get, is filled and synced. Then the
+ * file goes and directories take the same blocks, so that they are metadata
+ * again. Rach2 keeps some blocks of an ext4 volume for the nodes of extent
+ * trees alone, so there the file cannot have them all, and the search for a
+ * free one goes on behind the last taken: so the file has a block right before
+ * the freed one, from which it grows into it, and so has another file, which
+ * grows by a block before the directories come. `cut.kinds=` names the kinds
+ * by the bits of a number, all four without it.
  */
 static void revoke_load(void)
 {
-    struct statvfs sv;
-    size_t kind;
-    unsigned id, first;
-    long long at;
-    int fd, tries;
+    /* A block for attributes is looked for from the volume's start on, where
+     * those of the other kinds are free once they have had their turn. */
+    static const size_t order[KINDS] = {2, 0, 1, 3};
+    size_t i, kind;
+    unsigned before, id, first;
+    int fd, back;
 
     begin(0);
     if (word("cut.linux") != NULL)
@@ -212,39 +239,36 @@ static void revoke_load(void)
     sync_names();
     fill_to(ROOM);
     sync();
-    for (kind = 0; kind < KINDS; kind++) {
+    for (i = 0; i < KINDS; i++) {
+        kind = order[i];
         if ((opt("cut.kinds=", 15) >> kind & 1) == 0)
             continue;
+        before = next++;
+        back = make(before, CHUNK);
+        require(fsync(back) == 0, path(before));
+        id = next++;
+        fd = make(id, CHUNK);
+        require(fsync(fd) == 0, path(id));
         say("ext2cut: did revoke %s\n", KIND[kind]);
-        id = next++;
-        build(kind, id);
+        build(kind, next);
         sync();
-        drop(kind, id);
+        drop(kind, next++);
         sync();
-        id = next++;
-        fd = make(id, 0);
-        for (at = 0, tries = 0; tries < 3;) {
-            require(statvfs(VOLUME, &sv) == 0, "statvfs");
-            if (sv.f_bfree == 0)
-                break;
-            if (put_records(fd, id, 1, at, CHUNK)) {
-                at += CHUNK;
-            } else {
-                sync();
-                tries++;
-            }
-        }
+        take_all(id, fd);
         keep(id, fd);
         require(close(fd) == 0, path(id));
         change(path(id));
         require(unlink(path(id)) == 0, path(id));
         sync();
+        put(back, before, 1, CHUNK, CHUNK);
+        require(fsync(back) == 0, path(before));
         first = next;
         while (next - first < ROOM && mkdir(path(next), 0755) == 0)
             next++;
         sync();
         while (first < next)
             require(rmdir(path(first)) == 0, path(first)), first++;
+        require(close(back) == 0 && unlink(path(before)) == 0, path(before));
         sync();
     }
     say("ext2cut: did revoke end\n");
