@@ -198,7 +198,7 @@ def move_out(machine, target, image, notes, progress):
     path, size = notes("out.record"), target["bytes"]
     judge_super(machine, target)
     record = Record(path, head_of(target, "out"))
-    if "begun" not in record.marks:
+    if "whole" not in record.marks:
         judge_image(machine, target)
     if "begun" not in record.marks and os.path.exists(image) and os.path.getsize(image):
         raise Refused(f"{image} is there already, and {path} is not its record")

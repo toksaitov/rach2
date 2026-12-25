@@ -437,13 +437,18 @@ def first_step(bench, _, __):
 
 def root_image(bench, _, __):
     """`out` begins only when the root image inside the volume is clean: a
-    block that nothing has, as a loss of power leaves, refuses it."""
+    block that nothing has, as a loss of power leaves, refuses it, and so it
+    does an `out` that goes on."""
     case = Case(bench, "root-image", bench.old, notes=None)
     root, image = f"{case.dir}/root.img", f"{case.dir}/image"
     run("mke2fs", "-q", "-F", "-t", "ext2", "-b", "4096", root, "8M")
     run("debugfs", "-w", "-R", "setb 1999", root, stderr=subprocess.DEVNULL)
     case.expect(3, "out", image, says="is not clean, e2fsck ends with 4")
     assert not os.path.exists(image), "a refused move has begun"
+    run("debugfs", "-w", "-R", "freeb 1999", root, stderr=subprocess.DEVNULL)
+    case.expect(1, "out", image, says="is gone or fails", LOSE_DISK=f"{image}:90")
+    run("debugfs", "-w", "-R", "setb 1999", root, stderr=subprocess.DEVNULL)
+    case.expect(3, "out", image, says="is not clean, e2fsck ends with 4")
     run("debugfs", "-w", "-R", "freeb 1999", root, stderr=subprocess.DEVNULL)
     case.ok("out", image)
     assert read(image) == bench.old
