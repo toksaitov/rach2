@@ -603,6 +603,7 @@ Memory and FUSE:
 * The marks of the pages of a mapped disk file that a program has stored into have a directory in one piece, which doubles with the place in the file, where Linux keeps the mark in the tree of the file's pages. When the kernel finds no such piece, the store waits for memory as at any shortage. The installed system has it.
 * A write to a file in memory for which the kernel has no memory left gets `ENOSPC`, and a store into its mapping `SIGBUS`, where Linux gives `ENOMEM` and waits. The installed system has it.
 * A signal that a program handles ends its call on a FUSE mount with `EINTR`, a `stat` too, when the program that serves the mount has not yet read the request. On Linux only a signal that ends the program does. The installed system has it.
+* On a machine of 1 GiB the kernel's heap has 256 MiB of addresses, of which the cache of the disks keeps at least 64. Once the rest is taken, by some 147 MiB of data that waits in local sockets for instance, a send gets `ENOBUFS` with most of the memory free, where Linux takes any free page. The installed system has it.
 
 The debug shell:
 
@@ -612,6 +613,11 @@ Calls and `/proc`:
 
 * `getdents64` looks at the whole of the memory it is given first, and answers `EFAULT` when the later part cannot be written, where Linux gives the names before that part. The installed system has it.
 * A TCP connection whose socket was closed keeps the socket's number in `/proc/net/tcp` until it ends, where Linux shows 0. The installed system has it.
+
+Paths and other programs:
+
+* `getcwd` in a `/proc` or a `/dev/pts` that is mounted at no path, as `fsmount` leaves it until `move_mount`, gives `/` or `/dev/pts` before the path, where Linux says `(unreachable)`. The installed system has it.
+* TinyCC does not look whether its writes succeed. On a full disk it left two programs cut short and ended with status 0 ([upstream.md](upstream.md#tinycc-reports-success-for-a-program-it-could-not-write)). The installed system has it.
 
 ## Faults of the installed system
 

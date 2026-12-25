@@ -144,3 +144,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: `ext2_attrs_hosttest.c` names `ext_attr` for its volumes, and ends when a volume does not have what debugfs was told to write.
 * Status: unreported.
 * Next: `xattrs.c` on the branch master, read on 2026-12-25 at `76b5934a82da`, is that of 1.47.4; look through the list's archive, then report it to linux-ext4 with the steps.
+
+## TinyCC reports success for a program it could not write
+
+* Project: TinyCC 0.9.27, `vendor/tcc/tcc-0.9.27.tar.bz2` with SHA-256 `de23af78...ceb9c`.
+* Fails: on a full disk the compiler leaves a program or an object cut short and ends with status 0. `tcc_write_elf_file` calls `fclose` and returns 0 without a look at its result (`tccelf.c:2007`), and `tcc_output_elf` passes over that of each `fwrite` and `fputc` (`tccelf.c:1930` to `1972`). `make` then takes the file for made, and the program fails when it is run.
+* Found: 2026-12-26 on the testing PC, milestone 95, task #7146: the x86-64 case `machine.tcc.compile` built its programs on a disk of 48 MiB with 116 KiB free. Two of them had about 1 KiB and would not run.
+* Reproduction: fill a small file system to some KiB, then `tcc -o /mnt/p p.c; echo $?; ls -l /mnt/p`.
+* Evidence: the case's record of that run, which no commit keeps, and the source of 0.9.27.
+* Rach2: nothing in TinyCC. The disk of the case has 60 MiB since `105bb0c143`.
+* Status: unreported.
+* Next: read `tcc_write_elf_file` on the project's branch mob, which was not done, then report it or send a patch that gives an error when a write or the close fails and removes the file.

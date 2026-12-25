@@ -316,3 +316,4 @@ The bullets state only what the records show. A fact the records do not hold, su
 | Thunar stays in the folder of a disk that was pulled out | Thunar 4.20.10 | 95 | unreported | [95-ext4/upstream.md](95-ext4/upstream.md#thunar-stays-in-the-folder-of-a-disk-that-was-pulled-out) |
 | findmnt --verify warns of a list of types that fstab may have | util-linux 2.42.4 | 95 | unreported | [95-ext4/upstream.md](95-ext4/upstream.md#findmnt---verify-warns-of-a-list-of-types-that-fstab-may-have) |
 | debugfs drops an attribute without a word on a volume that lacks the feature | e2fsprogs 1.47.4 | 95 | unreported | [95-ext4/upstream.md](95-ext4/upstream.md#debugfs-drops-an-attribute-without-a-word-on-a-volume-that-lacks-the-feature) |
+| TinyCC reports success for a program it could not write | TinyCC 0.9.27 | 95 | unreported | [95-ext4/upstream.md](95-ext4/upstream.md#tinycc-reports-success-for-a-program-it-could-not-write) |
