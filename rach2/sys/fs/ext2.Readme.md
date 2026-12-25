@@ -482,6 +482,7 @@ On a volume with a journal a freed block is not given out before the commit of t
 * After a stop a file with an extent tree that was open and being written has what the flusher's last turn told, 5 s before the last commit at most, and not the bytes written since. The blocks taken for those stay the file's, unwritten, behind its end, as on Linux; they show nothing of what was in them, and a write there uses them and a truncation frees them.
 * The attributes of an inode are `user.`, `security.`, `trusted.` and POSIX ACLs, and those outside it fit one block (`ENOSPC`). Listing `trusted.` names requires CAP_SYS_ADMIN in the first user namespace. A value in an inode of its own, ext4's `ea_inode`, is malformed here.
 * Nodes in memory and mounts come from the heap without a fixed count (`ENOMEM`). There are no quotas.
+* On i686 a message names a block past 2^32 by the low 32 bits of its number. The checks behind the messages take the whole number.
 
 ## Tests
 
