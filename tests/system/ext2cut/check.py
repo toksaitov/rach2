@@ -213,6 +213,7 @@ itself and to every program it starts, by replay.py's refuse_uring, so that
 each machine runs QEMU's main loop on epoll in a run by hand as under etude.
 """
 
+import errno
 import lzma
 import os
 import re
@@ -1086,6 +1087,34 @@ def free():
     return min(left.f_bavail * left.f_frsize >> 20, available >> 10)
 
 
+def copy_data(source, target):
+    """Copy the file `source` to `target` as shutil.copy2 does, with its holes
+    left out: a volume of 20 TiB holds some hundred MiB, and its zeros would
+    fill any disk."""
+    with open(source, "rb") as src, open(target, "wb") as dst:
+        size = os.fstat(src.fileno()).st_size
+        dst.truncate(size)
+        at = 0
+        while at < size:
+            try:
+                at = os.lseek(src.fileno(), at, os.SEEK_DATA)
+            except OSError as why:
+                if why.errno != errno.ENXIO:
+                    raise
+                break
+            end = os.lseek(src.fileno(), at, os.SEEK_HOLE)
+            src.seek(at)
+            dst.seek(at)
+            while at < end:
+                data = src.read(min(end - at, 1 << 20))
+                if not data:
+                    raise OSError(errno.EIO, "a file that got shorter", source)
+                dst.write(data)
+                at += len(data)
+    shutil.copystat(source, target)
+    return target
+
+
 def keep_work(name, work, scratch):
     """Move `work`, the directory of case `name`, to a directory of `scratch`
     and print its name there; the volumes of the replay's processes, which one
@@ -1093,7 +1122,7 @@ def keep_work(name, work, scratch):
     stays where it is."""
     kept = tempfile.mkdtemp(prefix="rach2-ext2cut-%s." % name, dir=scratch)
     try:
-        shutil.copytree(work, kept, dirs_exist_ok=True,
+        shutil.copytree(work, kept, dirs_exist_ok=True, copy_function=copy_data,
                         ignore=shutil.ignore_patterns("cut.*.img", "mount.*.img"))
         shutil.rmtree(work)
     except OSError as why:
