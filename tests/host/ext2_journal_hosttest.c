@@ -2728,8 +2728,12 @@ static uint32_t name_block(void *dir, const char *name)
     return at >> em->block_shift;
 }
 
-/* What the renames of `unread_rename` cannot read. */
+/* What the renames of `unread_rename` cannot read, and the volume for each. */
 enum { UNREAD_BLOCK, UNREAD_INDEX, UNREAD_MAP };
+static const struct shape unread_kinds[] = {
+    {"no index", 4096, 10, "^resize_inode,^dir_index", &vfs_ext3_type},
+    {"an index", 4096, 10, "^resize_inode", &vfs_ext3_type},
+    {"a pointer block", 4096, 10, "^resize_inode,^dir_index", &vfs_ext3_type}};
 
 /** Put "from" and a file or a directory of the name returned in two blocks of
  * `dir`, beside the names of `node`: the first two, two leaves of an index, or
@@ -2769,6 +2773,54 @@ static void unread_choose(void *dir, int what)
     unread_next[1] *= em->block_size / 512;
 }
 
+/** Mount a volume made for `what` with the names of `unread_names` in its
+ * directory "d", held as `*dir`, beside those of `*node`, held too. Returns the
+ * name beside "from", and the volume in `*made`. */
+static const char *unread_begin(int what, int is_dir, uint8_t **made, void **dir, void **node)
+{
+    *made = volume_make(&unread_kinds[what]);
+    memset(known, 0, sizeof(known));
+    row_begin(*made, unread_kinds[what].name);
+    recording = 0;
+    went(volume_mount(unread_kinds[what].type, 0, ""), "the mount");
+    unread_make(mnt.root, "d", 1);
+    unread_make(mnt.root, "f", 0);
+    went(OPS->lookup(&mnt, mnt.root, "d", dir), "a lookup");
+    went(OPS->lookup(&mnt, mnt.root, "f", node), "a lookup");
+    return unread_names(*dir, *node, what, is_dir);
+}
+
+/** Give back what `unread_begin` gave and judge the volume. */
+static void unread_end(uint8_t *made, void *dir, void *node)
+{
+    OPS->put(&mnt, node);
+    OPS->put(&mnt, dir);
+    went(volume_unmount(), "the unmount");
+    busy_judge("the end");
+    free(made);
+}
+
+/** Rename "from" in `dir` to `name`, or exchange the two with `swap`, while
+ * what `what` names cannot be read from take `k` of a lock on. All is on the
+ * disk before. The rename's answer. */
+static int unread_try(void *dir, const char *name, int what, int swap, int k)
+{
+    int rc;
+
+    went(OPS->sync(&mnt), "a sync");
+    went(bcache_sync(&dev), "a write-back");
+    unread_choose(dir, what);
+    unread_in = k;
+    host_spin_hook = unread_turn;
+    OPS->lock_node(&mnt, dir);
+    rc = swap ? OPS->rename_flags(&mnt, dir, "from", dir, name, VFS_RENAME_EXCHANGE)
+              : OPS->rename(&mnt, dir, "from", dir, name);
+    OPS->unlock_node(&mnt, dir);
+    host_spin_hook = 0;
+    memset(unread, 0, sizeof(unread));
+    return rc;
+}
+
 /**
  * Rename "from", a directory with `is_dir`, to a name in another block of its
  * directory, and `over` another of that name. What `what` names cannot be read
@@ -2780,26 +2832,14 @@ static void unread_choose(void *dir, int what)
  */
 static void unread_rename(int what, int is_dir, int over)
 {
-    static const struct shape kinds[] = {
-        {"no index", 4096, 10, "^resize_inode,^dir_index", &vfs_ext3_type},
-        {"an index", 4096, 10, "^resize_inode", &vfs_ext3_type},
-        {"a pointer block", 4096, 10, "^resize_inode,^dir_index", &vfs_ext3_type}};
-    uint8_t *made = volume_make(&kinds[what]);
     uint32_t was, other, from, to, links, had;
     int k, rc = -EIO, back = 0;
     const char *name;
+    uint8_t *made;
     void *dir = 0, *node = 0;
 
-    memset(known, 0, sizeof(known));
-    row_begin(made, kinds[what].name);
-    recording = 0;
     step = is_dir ? "a directory's rename" : "a file's rename";
-    went(volume_mount(kinds[what].type, 0, ""), "the mount");
-    unread_make(mnt.root, "d", 1);
-    unread_make(mnt.root, "f", 0);
-    went(OPS->lookup(&mnt, mnt.root, "d", &dir), "a lookup");
-    went(OPS->lookup(&mnt, mnt.root, "f", &node), "a lookup");
-    name = unread_names(dir, node, what, is_dir);
+    name = unread_begin(what, is_dir, &made, &dir, &node);
     if (!over) {
         name_remove(dir, name, is_dir);
     }
@@ -2808,16 +2848,7 @@ static void unread_rename(int what, int is_dir, int over)
     for (k = 1; rc != 0 && k < 4000; k++) {
         long before;
 
-        went(OPS->sync(&mnt), "a sync");
-        went(bcache_sync(&dev), "a write-back");
-        unread_choose(dir, what);
-        unread_in = k;
-        host_spin_hook = unread_turn;
-        OPS->lock_node(&mnt, dir);
-        rc = OPS->rename(&mnt, dir, "from", dir, name);
-        OPS->unlock_node(&mnt, dir);
-        host_spin_hook = 0;
-        memset(unread, 0, sizeof(unread));
+        rc = unread_try(dir, name, what, 0, k);
         before = written;
         went(OPS->sync(&mnt), "a sync");
         back += rc != 0 && written != before;
@@ -2834,11 +2865,58 @@ static void unread_rename(int what, int is_dir, int over)
               "turn %d: rc %d, inode %u under the old name, %u under the new", k, rc, from, to);
     }
     check(rc == 0 && back > 0, "rc %d after %d turns, %d with the new name written", rc, k, back);
-    OPS->put(&mnt, node);
-    OPS->put(&mnt, dir);
-    went(volume_unmount(), "the unmount");
-    busy_judge("the end");
-    free(made);
+    unread_end(made, dir, node);
+}
+
+/**
+ * Exchange "from" with the file of another block of its directory, as
+ * `unread_rename` renames it. The exchange is done, or fails with the read's
+ * error and leaves each name as it was. Where the pointer block cannot be read
+ * the name written first may not be pointed back: "from"'s file then has both
+ * with a count of two, and the other file has none and keeps its count, which
+ * the row lowers, as e2fsck would, to give it its name again.
+ */
+static void unread_exchange(int what)
+{
+    uint32_t was, other, from, to, links, had;
+    int k, rc = -EIO, twice = 0;
+    const char *name;
+    uint8_t *made;
+    void *dir = 0, *node = 0, *victim = 0;
+
+    step = "an exchange";
+    name = unread_begin(what, 0, &made, &dir, &node);
+    was = name_ino(dir, "from", &had);
+    other = name_ino(dir, name, &links);
+    went(OPS->lookup(&mnt, dir, name, &victim), "a lookup");
+    OPS->lock_node(&mnt, dir);
+    went(OPS->link(&mnt, dir, "kept", victim), "a link");
+    OPS->unlock_node(&mnt, dir);
+    for (k = 1; rc != 0 && k < 4000; k++) {
+        rc = unread_try(dir, name, what, 1, k);
+        from = name_ino(dir, "from", &links);
+        to = name_ino(dir, name, &links);
+        if (what == UNREAD_MAP && rc == -EIO && from == was && to == was) {
+            twice++;
+            check(links == had + 1, "turn %d: two names and a count of %u", k, links);
+            name_remove(dir, name, 0);
+            from = name_ino(dir, "from", &links);
+            check(links == had, "turn %d: one name and a count of %u", k, links);
+            check(((struct ext2_node *)victim)->nlink == 2, "turn %d: the other file's count", k);
+            ext2_node_nlink_set(victim, 1);
+            OPS->lock_node(&mnt, dir);
+            went(OPS->link(&mnt, dir, name, victim), "a link");
+            OPS->unlock_node(&mnt, dir);
+            to = name_ino(dir, name, &links);
+        }
+        check(rc == 0 ? from == other && to == was : rc == -EIO && from == was && to == other,
+              "turn %d: rc %d, inode %u under the first name, %u under the second", k, rc, from,
+              to);
+    }
+    check(rc == 0 && (what != UNREAD_MAP || twice > 0),
+          "rc %d after %d turns, %d with both names one file's", rc, k, twice);
+    OPS->put(&mnt, victim);
+    unread_end(made, dir, node);
 }
 
 /** Rename each of many long names of a file in one directory with an index,
@@ -2883,7 +2961,8 @@ static void split_renames(void)
 
 /** `unread_rename` of a file and of a directory, to a free name and over
  * another, in a directory without an index and in one with it; of a file to a
- * free name where the pointer block goes; and `split_renames`. */
+ * free name where the pointer block goes; `unread_exchange` in each of the
+ * three; and `split_renames`. */
 static void unread_rows(void)
 {
     int i;
@@ -2892,6 +2971,9 @@ static void unread_rows(void)
         unread_rename(i >> 2, i & 1, i >> 1 & 1);
     }
     unread_rename(UNREAD_MAP, 0, 0);
+    for (i = UNREAD_BLOCK; i <= UNREAD_MAP; i++) {
+        unread_exchange(i);
+    }
     split_renames();
 }
 
