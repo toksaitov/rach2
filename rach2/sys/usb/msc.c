@@ -1587,18 +1587,27 @@ struct msc_sense {
 /**
  * Read into `s` the answer to REQUEST SENSE, which ended with `status`. A stick
  * may give fewer bytes than were asked for, or fill the rest up and count it in
- * the wrapper's residue: what it gave counts, by Linux's
- * `scsi_normalize_sense` (drivers/scsi/scsi_common.c). That takes the format of
- * descriptors too, which a bridge may answer in though it was not asked for.
+ * the wrapper's residue. Some count bytes there that they gave, after short
+ * commands, for which Linux takes the length that the sense has in its byte 7
+ * and not the residue (`usb_stor_invoke_transport`,
+ * drivers/usb/storage/transport.c, and `scsi_normalize_sense`,
+ * drivers/scsi/scsi_common.c). Here what either of the two says was given
+ * counts, as far as it moved. The format of descriptors is taken too, which a
+ * bridge may answer in though it was not asked for.
  */
 static void sense_read(const struct msc_device *m, int status, struct msc_sense *s)
 {
+    uint32_t moved = status == CSW_GOOD ? m->data_moved : 0;
     uint32_t given = status == CSW_GOOD ? m->data_length - m->residue : 0;
     int code = m->scratch[0] & 0x7F;
     int descriptor = code == SENSE_CURRENT_DESCRIPTOR || code == SENSE_DEFERRED_DESCRIPTOR;
     uint32_t key = descriptor ? 1 : 2, asc = descriptor ? 2 : 12;
 
-    given = given < m->data_moved ? given : m->data_moved;
+    if (moved > 7 && code >= SENSE_CURRENT && code <= SENSE_DEFERRED_DESCRIPTOR &&
+        given < m->scratch[7] + 8u) {
+        given = m->scratch[7] + 8u;
+    }
+    given = given < moved ? given : moved;
     s->key = given > key ? (m->scratch[key] & 0x0F) : -1;
     s->asc = given > asc ? m->scratch[asc] : 0;
     s->ascq = given > asc + 1 ? m->scratch[asc + 1] : 0;

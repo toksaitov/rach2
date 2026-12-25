@@ -127,6 +127,9 @@ static struct {
     int sense_asc;      /* and its additional sense code */
     int sense_short;    /* how many of the 18 bytes it leaves out */
     int sense_padded;   /* it sends zeros for them, which the wrapper takes off */
+    int sense_length;   /* the length in its byte 7, or 0; with one it sends all 18
+                         * bytes, whatever the wrapper takes off */
+    int sense_claimed;  /* the wrapper after a sense takes nothing off */
     int sense_deferred; /* the sense is about an earlier command */
     /* The senses that the next commands to read, write, flush, start, ask for
      * the unit's modes or ask whether it is ready meet, one each, and how many
@@ -563,6 +566,10 @@ static void scsi_data_in(unsigned char *buffer, uint32_t length)
         for (i = length - cmd.residue; dev.sense_padded && i < length; i++) {
             buffer[i] = 0;
         }
+        if (dev.sense_length != 0) {
+            buffer[7] = (unsigned char)dev.sense_length;
+        }
+        csw_residue_zero |= dev.sense_claimed;
         dev.failed = 0;
         return;
     case 0x25:                      /* READ CAPACITY */
@@ -619,7 +626,8 @@ static void scsi_data_out(const unsigned char *buffer, uint32_t length)
 
 /** How many of the `length` bytes of the command in flight its data stage
  * moves, the rest being its residue: all but a residue set for one command, and
- * of REQUEST SENSE all but what the drive leaves out, unless it pads that. */
+ * of REQUEST SENSE all but what the drive leaves out, unless it pads that or
+ * counts it wrongly. */
 static uint32_t data_moves(uint32_t length)
 {
     uint32_t left = (uint32_t)dev.residue;
@@ -631,7 +639,7 @@ static uint32_t data_moves(uint32_t length)
     if (left != 0) {
         cmd.residue = left;
     }
-    if (cmd.cdb[0] == 0x03 && dev.sense_padded) {
+    if (cmd.cdb[0] == 0x03 && (dev.sense_padded || dev.sense_length != 0)) {
         left = 0;
     }
     return length > left ? length - left : 0;
@@ -1564,6 +1572,38 @@ static void odd_sense_rows(void)
           write_answered(0, 0x06, 0x29, 10) == 0 && write_arrived() && drops == 0);
     CHECK("but not one after a write not flushed",
           write_answered(0, 0x06, 0x29, 10) == -EIO && drops == 1);
+}
+
+/** A stick whose wrapper says that none of a sense moved, though all of it did:
+ * the sense counts by its own length. */
+static void miscounted_sense_rows(void)
+{
+    static unsigned char nothing[SECTOR];
+
+    model_reset();
+    dev.max_lun = 1;
+    dev.lun_no_medium[1] = 1;
+    dev.sense_short = 18;
+    dev.sense_length = 10;
+    CHECK("a reader that counts its sense wrongly is taken",
+          msc_attach(0, 1, 0, EP_IN, EP_OUT) == 0);
+    if (!run_until_settled(200) || drops != 0 || sticks[0].ready_luns != 1) {
+        CHECK("and comes up with a card in one of its two units", 0);
+        return;
+    }
+    CHECK("a write that met a reset is sent again",
+          write_answered(0, 0x06, 0x29, 18) == 0 && write_arrived());
+    dev.sense_key = 0;
+    dev.sync_illegal = 1;
+    CHECK("and a flush, which it has no cache for, is done",
+          served(0, make_request(0, 0, 0, nothing), 1) == 0);
+    CHECK("and nothing is sent to a card that was changed",
+          write_answered(0, 0x06, 0x28, 18) == -EIO && drops == 1);
+
+    attach_units(1);
+    dev.sense_claimed = 1;
+    CHECK("nor after 8 bytes that the wrapper gives for 18, by a code that did not move",
+          write_answered(0, 0x06, 0x29, 10) == -EIO && drops == 1 && !write_arrived());
 }
 
 /** Hand the first stick a write, or a flush, hold back the answer to its
@@ -2544,6 +2584,7 @@ int main(void)
     slow_stick_rows();
     fixed_disk_rows();
     odd_sense_rows();
+    miscounted_sense_rows();
     deferred_sense_rows();
     sense_table_rows();
     sense_order_rows();
