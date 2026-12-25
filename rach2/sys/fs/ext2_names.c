@@ -1416,11 +1416,12 @@ struct ext2_rename_names {
     uint32_t nat, nprev;
 };
 
-/** Report that a rename which failed could not take back the new name of inode
- * `ino`, to the mount's policy, so that a check of the volume finds both. */
-static void rename_left(struct ext2_mount *em, uint32_t ino)
+/** Report that a rename which failed left inode `ino` with `what`, a second
+ * name or a wrong parent, to the mount's policy, so that a check of the volume
+ * mends it. */
+static void rename_left(struct ext2_mount *em, uint32_t ino, const char *what)
 {
-    klog(KLOG_CRIT, "ext2", "inode %d: a failed rename left it two names", (int)ino);
+    klog(KLOG_CRIT, "ext2", "inode %d: a failed rename left it %s", (int)ino, what);
     ext2_mark_error(em);
 }
 
@@ -1454,7 +1455,7 @@ static void rename_dir_back(const struct ext2_rename_names *r, struct ext2_node 
         rc = rc > 0 ? ext2_dir_remove_at(em, r->nd, at, prev, &sc, 0) : -EIO;
     }
     if (rc != 0) {
-        rename_left(em, n->ino);
+        rename_left(em, n->ino, "two names");
         return;
     }
     dir_lose_parent(em, r->nd, r->od != r->nd);
@@ -1665,8 +1666,10 @@ static int is_dir_node(const struct ext2_node *n)
  * Take back the new name of `r->n`, which `rename_entries` gave it in the
  * caller's handle, after a failure to take the old one: the entry points at the
  * victim again or goes. The blocks it changes are the handle's already, so only
- * damage can stop it. Then the file has two names and a count for one, which is
- * reported to the mount's policy.
+ * damage can stop it, or a block of the directory's map that cannot be read.
+ * Then both names stay, which is reported to the mount's policy, and a file's
+ * count is raised for the second, so that a removal of one leaves the file to
+ * the other.
  */
 static void rename_back(const struct ext2_rename_names *r)
 {
@@ -1681,8 +1684,12 @@ static void rename_back(const struct ext2_rename_names *r)
         rc = ext2_dir_find_from(r->em, r->nd, r->newname, &at, &prev, &sc);
         rc = rc > 0 ? ext2_dir_remove_at(r->em, r->nd, at, prev, &sc, 0) : -EIO;
     }
+    if (rc != 0 && !is_dir_node(r->n)) {
+        ext2_node_nlink_set(r->n, r->n->nlink + 1);
+        name_store(r->em, r->n);
+    }
     if (rc != 0) {
-        rename_left(r->em, r->n->ino);
+        rename_left(r->em, r->n->ino, "two names");
     }
 }
 
@@ -1719,8 +1726,8 @@ static int rename_entries(const struct ext2_rename_names *r, int moves, struct e
             rename_back(r);
         }
     }
-    if (rc != 0 && moves) {
-        (void)ext2_dir_set_dotdot(em, r->n, r->od->ino);
+    if (rc != 0 && moves && ext2_dir_set_dotdot(em, r->n, r->od->ino) != 0) {
+        rename_left(em, r->n->ino, "a wrong '..'");
     }
     return rc;
 }
