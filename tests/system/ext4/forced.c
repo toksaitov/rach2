@@ -1044,6 +1044,9 @@ static void check_turns(long t)
                          sizeof(have)) == n &&
                     memcmp(have, want, (size_t)n) == 0,
                 "an ACL");
+        require(stat(path((unsigned)(TURN_ACL + k)), &st) == 0 && st.st_uid == 3 &&
+                    st.st_gid == 4 && (st.st_mode & 07777) == (k < t - 1 ? 0770 : 0777),
+                "an owner or a mode");
         require(!may_read(1, path((unsigned)(TURN_ACL + k))), "an ACL that does not hold");
         require(may_read(2, path((unsigned)(TURN_ACL + k))) == (k == t - 1), "an ACL's others");
     }
@@ -1053,9 +1056,9 @@ static void check_turns(long t)
  * Turn `t` of a volume that two systems write one after the other: check all
  * that the turns before it left, change what the last one made, and make as
  * much anew: files, a directory of many names, a symbolic link with a block, a
- * file with attributes in its inode and in a block, one with an ACL in its
- * inode that shuts one user out, and one whose map has a block. The host is
- * told what each file holds.
+ * file with attributes in its inode and in a block, one of another owner with
+ * an ACL in its inode that shuts one user out, and one whose map has a block.
+ * The host is told what each file holds.
  */
 static void take_turn(long t)
 {
@@ -1120,6 +1123,7 @@ static void take_turn(long t)
     require(close(fd) == 0, path(id));
     id = (unsigned)(TURN_ACL + t);
     fd = make(id, RECORD);
+    require(fchown(fd, 3, 4) == 0, path(id));
     n = (long)acl_of((unsigned char *)buf, 7);
     require(fsetxattr(fd, "system.posix_acl_access", buf, (size_t)n, 0) == 0, path(id));
     tell(path(id), fd);
@@ -1190,8 +1194,8 @@ static int clear(const char *p, const struct stat *st, int kind, struct FTW *at)
  * tell the host every name there is and its bytes; remove what the last turn
  * was doing when it was cut; take the turn (`take_turn`) with every file synced
  * before the host is told of it, and sync the volume. Then go on with what the
- * host cuts, the load that `cut.then=` names: `ops`, `half` or `revoke`. With
- * `cut.look` the turn ends once all is checked.
+ * host cuts, the load that `cut.then=` names: `ops`, `half`, `rest` or
+ * `revoke`. With `cut.look` the turn ends once all is checked.
  */
 static void pulled_load(void)
 {
@@ -1222,6 +1226,8 @@ static void pulled_load(void)
     say("ext2cut: did pulled work\n");
     if (strcmp(then, "half") == 0)
         half_load();
+    else if (strcmp(then, "rest") == 0)
+        rest_load();
     else if (strcmp(then, "revoke") == 0)
         revoke_load();
     else

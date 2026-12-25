@@ -757,6 +757,9 @@ class Pulled(Check):
         super().__init__(run)
         # The zeros of Rach2's reserved blocks are there in Linux's turns too.
         self.zeroed = "cut.fs=ext3" in run.words
+        # A file that the turn found may be synced with all its blocks
+        # unwritten, and zeros in a file of records are no fault of any.
+        self.late = False
 
     def needed(self):
         """Cuts all through the mount, which replays the journal that the other
