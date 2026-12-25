@@ -2,7 +2,7 @@
 
 These programs make a volume of an installed machine anew as ext4 on another disk, prove it there, and only then move it into the volume's own partition. The machine runs its recovery system the whole time and is reached over ssh; the other computer, the Mac, holds the disk with the images and the notes. `volmove` moves a volume between the partition and a file, piece by piece, and goes on after any cut; `volmake` lists the old volume and makes the new one, in a small Linux in QEMU that has no network. Until the new volume is whole and has the old one's list, the partition is only read, and after that the old volume's image leads back to it at any moment.
 
-Nothing here has touched a real volume: what is proven is proven on made-up ones, as [Tests](#tests) says.
+Nothing here has touched a real volume: what is proven is proven on made-up ones, the whole move at the full size of the LENOVO's `/data` among it, as [Results](#results) says.
 
 ## Use
 
@@ -27,7 +27,7 @@ NOTES is a directory on the Mac's own disk with `volpeer`, `guest/`, `guest-ours
 OLD, ROOT and NEW are files on the external disk, COPY one on the Mac's. Each line below ends with 0 or is not followed by the next. The same command goes on after a stop.
 
     volmove -n NOTES boot recovery        # on the installed system; then restart it
-    volmove -n NOTES boot
+    volmove -n NOTES boot                 # recovery runs, and its kernel reads ext4
     volmove -n NOTES out OLD
     volmove -n NOTES seal old OLD
     volmove -n NOTES copy OLD COPY
@@ -101,8 +101,7 @@ ssh's cipher is what limits QEMU's network here. Each phase ended as it should: 
 * Nothing that remembers inode numbers was found. The attributes on an installed system are systemd's alone, `user.crtime_usec` on a journal and `user.random-seed-creditable`, and are copied. Rach2's overlay marks opaque directories and whiteouts and writes no `origin`; the containers here keep their layers as plain directories; the database of Nix knows paths and sums. git and ccache keep a file's number beside its times, see that it changed, and read the file once more. No mail store, no file index and no backup program that keeps numbers is part of the system.
 * A directory's size is its file system's own and is not compared.
 * A flag that ext4 does not let a user set would be in the old list and not in the new, and `new` then fails; ext2 volumes of Rach2 have none.
-* Our kernel must read ext4 before the new volume can start, in a guest or on the machine.
-* On a volume that Linux wrote, `ours` names two things that our kernel does not show yet: the attributes and ACLs that Linux keeps inside the inode, and the flag `P` of a directory, by which its files take its project.
+* The installed kernels, in both slots and the fallback's, must read ext4 before `in`. `boot` and `in` ask recovery's alone, and `ours` and `start` try the one in `guest-ours`.
 
 ## Tests
 

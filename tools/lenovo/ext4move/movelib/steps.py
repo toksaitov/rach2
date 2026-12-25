@@ -291,6 +291,14 @@ def judge_boot(machine):
         raise Refused(f"the machine runs {booted}, not recovery")
 
 
+def judge_kernel(machine):
+    """Refuse a recovery whose kernel does not read ext4: a system of the same
+    release would not start from the new volume."""
+    status, _ = machine.run("grep -q 'ext4$' /proc/filesystems")
+    if status != 0:
+        raise Refused("recovery's kernel does not read ext4: install a release that does first")
+
+
 def boot_recovery(machine):
     """Have every start of the machine lead to recovery, whatever it runs now,
     which is what is returned."""
@@ -538,9 +546,12 @@ def move_in(machine, target, image, notes, progress):
     returned = Record.peek(notes("back.record"))
     if returned is not None and "whole" not in returned:
         raise Refused("the way back has begun and is not at its end: end it first")
-    if "zeroing" not in (Record.peek(notes("in.record")) or {}):
+    begun = "zeroing" in (Record.peek(notes("in.record")) or {})
+    if not begun:
         judge_copies(out, notes)
     judge_boot(machine)
+    if not begun:
+        judge_kernel(machine)
     head = head_of(target, "in", volume=seal.sum, before=out.marks["whole"])
     record = Record(notes("in.record"), head)
     if "whole" in record.marks:
