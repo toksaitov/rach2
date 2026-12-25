@@ -630,7 +630,8 @@ int socket_stream_wait(struct socket *sock, int (*cond)(void *), void *arg, uint
  * data, its FIN goes after the queued data and the close waits until the
  * peer has acknowledged it, the time runs out or a signal comes. Then drop
  * the reference (`socket_unref`). A process that is exiting does not wait,
- * as Linux skips the wait for PF_EXITING.
+ * as Linux skips the wait for PF_EXITING, and neither does a kernel thread,
+ * which closes for a program that has gone on and serves others besides.
  */
 void socket_close(struct socket *sock);
 

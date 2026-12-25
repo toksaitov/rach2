@@ -33,8 +33,9 @@
  * and polls POLLIN and POLLRDHUP, and POLLHUP shut both ways, as
  * datagram_poll; a receive with a time limit whose datagram another receive
  * took waits on for the next; and a closing listener resets each queued
- * connection before releasing it, as inet_csk_listen_stop. The protocol layers
- * are substitutes.
+ * connection before releasing it, as inet_csk_listen_stop. A close with
+ * SO_LINGER waits for the peer in a program's thread, and not in a kernel
+ * thread. The protocol layers are substitutes.
  *
  * The word a poll reads, `ready`, is checked through a stream's life, and at
  * every wake: a stream's word must already say what its state answers when
@@ -323,13 +324,25 @@ uint32_t tcp_send_room(const struct tcb *tcb)
     return TCP_RING_SIZE - (tcb->send_tail - tcb->send_ack);
 }
 
-/** Shut a stream down: a no-op, since no socket here lingers. */
+static int lingers; /* the closes that sent a FIN to wait for its answer */
+
+/** Count a close that lingers, whose FIN the peer acknowledges at once. */
 int tcp_shutdown(struct socket *sock, int rd, int wr)
 {
-    (void)sock;
     (void)rd;
     (void)wr;
+    lingers++;
+    sock->tcb->state = TCP_FIN_WAIT_2;
     return 0;
+}
+
+static int kernel_thread; /* whether the thread that closes is the kernel's */
+
+/** Whether the row's thread is a kernel thread. */
+int proc_is_kthread(const process_t *p)
+{
+    (void)p;
+    return kernel_thread;
 }
 
 /* The model's processors, which run no process: no wait here has a time
@@ -686,6 +699,35 @@ static void ready_rows(void)
     socket_unref(sock);
 }
 
+/** The close of a connection with SO_LINGER of 5 s, by a program's thread and
+ * by a kernel thread, such as the one that lets go of what io_uring held. */
+static void linger_rows(void)
+{
+    static process_t closer;
+    static struct tcb block;
+    struct socket *sock = socket_alloc(SOCK_STREAM);
+
+    CHECK(sock, "a stream can be made");
+    if (!sock) {
+        return;
+    }
+    sock->tcb = &block;
+    sock->linger_on = 1;
+    sock->linger = 5;
+    current_proc = &closer;
+    block.state = TCP_ESTABLISHED;
+    stream_linger(sock);
+    CHECK(lingers == 1, "a close by a program's thread lingers");
+    block.state = TCP_ESTABLISHED;
+    kernel_thread = 1;
+    stream_linger(sock);
+    CHECK(lingers == 1, "a close by a kernel thread does not");
+    kernel_thread = 0;
+    current_proc = NULL;
+    sock->tcb = NULL;
+    socket_unref(sock);
+}
+
 /** Run the rows; return 0 when every one passes and 1 otherwise. */
 int main(void)
 {
@@ -732,6 +774,7 @@ int main(void)
     gram_taken();
     shutdown_rows();
     ready_rows();
+    linger_rows();
     printf("socket-wake-hosttest: result: %s: %d failures\n", failures ? "fail" : "pass", failures);
     return failures ? 1 : 0;
 }

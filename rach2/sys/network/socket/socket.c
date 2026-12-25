@@ -644,7 +644,7 @@ static void stream_linger(struct socket *sock)
     }
     if (sock->linger == 0) {
         tcp_forget_queued(sock);
-    } else if (!current_proc->exit_begun &&
+    } else if (!current_proc->exit_begun && !proc_is_kthread(current_proc) &&
                (tcb->state == TCP_ESTABLISHED || tcb->state == TCP_CLOSE_WAIT)) {
         uint64_t deadline = tick_count() + tick_span((int64_t)sock->linger, 0) + 1u;
 
