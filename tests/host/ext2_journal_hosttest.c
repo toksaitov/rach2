@@ -2285,9 +2285,9 @@ static void mount_row(const struct mounted *r, const uint8_t *clean, const uint8
               "the mount's flags are %x", mnt.flags);
         if (r->mode == EXT2_MODE_RW) {
             marks_judge(1);
-            check(!(r->volume & V_ERRNO) || (v_error(disk) && rd32(v_journal(disk) + 32) == 0),
-                  "the journal's error is not in the state alone");
         }
+        check(!(r->volume & V_ERRNO) || (v_error(disk) && rd32(v_journal(disk) + 32) == 0),
+              "the journal's error is not in the state alone");
         if (r->again <= 0) {
             step = "remount writable";
             rc = OPS->remount(&mnt, 0, "");
@@ -2403,7 +2403,9 @@ static void options_rows(void)
          "its journal cannot be used", 0, -EROFS},
         {"no journal's inode, to replay", V_BROKEN | V_STOPPED, &vfs_ext3_type, 0, "", -EUCLEAN, 0,
          "journal: cannot be used", 0, 1},
-        {"a small cache", V_SMALL, &vfs_ext3_type, 0, "", 0, EXT2_MODE_RO, "no room", 0, 1}};
+        {"a small cache", V_SMALL, &vfs_ext3_type, 0, "", 0, EXT2_MODE_RO, "no room", 0, 1},
+        {"a small cache, the journal's error, to replay", V_SMALL | V_STOPPED | V_ERRNO,
+         &vfs_ext3_type, 0, "", 0, EXT2_MODE_RO, "no room", 1, 1}};
     uint8_t *clean = volume_make(&shapes[0]), *stopped = memory(disk_bytes);
     struct file f;
     long before = 0;

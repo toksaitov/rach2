@@ -63,8 +63,10 @@ int ext2_log_load(struct ext2_mount *em, int how);
  * `orphan_present`, and with them the error bit for an error that an earlier
  * mount left in the journal, open the journal that `ext2_log_load` found, and
  * end the orphans a stop left. The caller has set `em->opening`, lets no writer
- * in, and sets the mode after it. 0; or, with the journal closed again, 1 for a
- * volume that is to be read only, with the reason in `*why`, or -errno.
+ * in, and sets the mode after it. 0; or, with no journal open, -errno, or 1 for
+ * a volume that is to be read only, with the reason in `*why`. One whose marks
+ * a replay has left is then the caller's to clear (`ext2_log_leave`), which
+ * finds the journal by its place still.
  */
 int ext2_log_begin(struct ext2_mount *em, const char **why);
 

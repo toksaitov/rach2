@@ -991,7 +991,10 @@ static int replay_super(struct replay *r, uint64_t *phys)
 {
     int rc;
 
-    (void)jbd2_log_block(r->log, 0, phys);
+    if (jbd2_log_block(r->log, 0, phys) == 0) {
+        r->out->why = "a journal of no blocks";
+        return -EUCLEAN;
+    }
     rc = r->vol->read(r->vol->arg, *phys, 1, r->head);
     if (rc != 0) {
         r->out->why = "a journal superblock that cannot be read";

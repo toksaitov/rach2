@@ -533,7 +533,9 @@ int ext2_log_begin(struct ext2_mount *em, const char **why)
     }
     if (rc != 0) {
         ext2_orphan_close(em);
-        jbd2_log_close(&em->log.place);
+        if (rc < 0) {
+            jbd2_log_close(&em->log.place);
+        }
         return rc;
     }
     return log_orphans(em, why);
