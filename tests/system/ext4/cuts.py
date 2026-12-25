@@ -12,8 +12,10 @@ replay, a program that --replay names, or without it by the model of
 journal.py. The two volumes must then be equal, byte by byte, but for the
 fields of the two superblocks that FREE names. e2fsck ends the volume's
 orphans in the same run, so where there are some debugfs replays in its
-place, by the same code of e2fsprogs. A sample of the cuts, one in SAMPLE, is
-mounted by Linux too and unmounted.
+place, by the same code of e2fsprogs. Samples of the cuts, one in SAMPLE and
+one in OWN_SAMPLE, are mounted by Linux and by Rach2 too, and unmounted: the
+program has Rach2's replay alone, and its kernel the cache behind it and the
+end of the orphans.
 
 What e2fsck left is judged by what the log says and by no replay's word:
 
@@ -28,8 +30,8 @@ What e2fsck left is judged by what the log says and by no replay's word:
   a block that a map names as written holds what was written to it.
 * What the case itself asks (cases.py).
 
-One kind of orphan e2fsck cannot end, `half_cut` below; Linux ends those, and
-what it leaves is judged by the same rules.
+One kind of orphan e2fsck cannot end, `half_cut` below; Linux and Rach2 end
+those, and what each leaves is judged by the same rules.
 
 A cut inside a replay is judged in the same way: the writes of the model's
 replay, or those the program says it made, are cut in turn, with the writes
@@ -38,7 +40,7 @@ volume.
 
 Usage: python3 -I cuts.py [--seed S] [--jobs N] [--cuts N] [--most M]
            [--replay PROGRAM] [--fault FAULT] [--linux KERNEL INITRD]
-           [--patient] DIR
+           [--rach2 QEMU KERNEL INITRD] [--patient] DIR
 
 --fault makes the model's replay, or the disk, wrong in one way (journal.py's
 FAULTS), so that the judge can be seen to find it. The last line is `cuts:
@@ -76,9 +78,11 @@ CUTS = 2000
 PART = 50
 # The cuts at a write, each with another part of those since the last flush.
 TURNS = 5
-# One cut in SAMPLE is mounted by Linux, MOUNTS volumes to a guest; and in one
-# in INSIDE, at most, the replay itself is cut, at INNER points.
+# One cut in SAMPLE is mounted by Linux and one in OWN_SAMPLE by Rach2, MOUNTS
+# volumes to a guest; and in one in INSIDE, at most, the replay itself is cut,
+# at INNER points.
 SAMPLE = 50
+OWN_SAMPLE = 10
 MOUNTS = 8
 INSIDE = 50
 INNER = 24
@@ -352,19 +356,19 @@ class Judge:
         for f in self.files:
             f.close()
 
-    def judge(self, kept, cut, deep=False, sampled=False, copy=None):
+    def judge(self, kept, cut, deep=False, copy=None):
         """The faults of the volume at cut `cut` with the writes `kept` after
-        the image's; with `deep` its replay is cut too. With `sampled`, and
-        where Linux must end its orphans, `copy` is given the volume's file,
-        before any replay, and the files that were found, or None."""
+        the image's; with `deep` its replay is cut too. `copy` is given the
+        file of a volume without a fault, before any replay, and the files that
+        were found, or None where a kernel must end its orphans."""
         undo = [(k, self.image.write(k)) for k in kept]
         try:
-            return self.replays(kept, cut, deep, sampled, copy)
+            return self.replays(kept, cut, deep, copy)
         finally:
             for k, old in reversed(undo):
                 os.pwrite(self.image.fd, old, self.run.entries[k].disk)
 
-    def replays(self, kept, cut, deep, sampled, copy):
+    def replays(self, kept, cut, deep, copy):
         run = self.run
         theirs, own, _ = self.files
         head = run.history.map[0] * run.vol.bsize
@@ -384,7 +388,7 @@ class Judge:
             faults += self.inside(writes, cut)
         found, bad = self.files_of(theirs, cut, want)
         faults += bad
-        if copy is not None and not faults and (sampled or found is None):
+        if copy is not None and not faults:
             copy(self.image.fd, found)
         return faults
 
@@ -493,7 +497,7 @@ class Judge:
     def files_of(self, file, cut, want):
         """End the orphans of the replayed volume `file` by e2fsck -f and read
         its files; return them, by path, and the faults. The files are None
-        for a volume that Linux has to end (`half_cut`)."""
+        for a volume that a kernel has to end (`half_cut`)."""
         run = self.run
         reader = run.check.reader(file.map)
         faults = []
@@ -558,7 +562,7 @@ class Judge:
 def half_cut(reader, ino):
     """Whether orphan `ino` is a file with a name that a truncation was taking
     the end from, and one that e2fsprogs 1.47.4 damages when it ends it
-    (dev-log/95-ext4/upstream.md), so that the truncation is Linux's to end:
+    (dev-log/95-ext4/upstream.md), so that the truncation is a kernel's to end:
     a file with a block of attributes, which it takes from the file, or one
     whose extents fill blocks of their own, where it stops at such a block
     once it has freed it, when there are several."""
@@ -590,27 +594,28 @@ def read_files(run, img, cut, want):
 
 class How:
     """How the volumes are replayed: Rach2's program, or None for the model
-    with its fault; and the kernel and the initrd of the Linux that mounts the
-    sample, or None."""
+    with its fault; and the systems that mount a sample each, by name: the
+    program of the machine, the kernel, the initrd, and one cut in how many."""
 
-    def __init__(self, program, fault, linux):
+    def __init__(self, program, fault, systems):
         self.program = program
         self.fault = fault if fault in ("revoke", "commit") else None
-        self.linux = linux
+        self.systems = systems
         self.name = "Rach2's" if program else "the model's"
 
 
-class Linux:
-    """The mounts of a sample of the cuts by Linux: up to MOUNTS volumes wait
-    in files, and one guest mounts each writable in turn, which replays its
-    journal and ends its orphans, and unmounts it. e2fsck -fn must then find
-    each clean, with the files, sizes and bytes that e2fsck's replay left. The
-    volumes whose orphans e2fsck cannot end wait here too, and are judged by
-    the cut's own rules."""
+class Mounts:
+    """The mounts of a sample of the cuts by `system`, one of `how`'s: up to
+    MOUNTS volumes wait in files, and one guest mounts each writable in turn,
+    which replays its journal and ends its orphans, and unmounts it. e2fsck -fn
+    must then find each clean, with the files, sizes and bytes that e2fsck's
+    replay left. The volumes whose orphans e2fsck cannot end wait here too, and
+    are judged by the cut's own rules."""
 
-    def __init__(self, run, path, how):
+    def __init__(self, run, path, system, how):
         self.run = run
         self.path = path
+        self.system = system
         self.how = how
         self.waiting = []
         self.mounted = 0
@@ -619,7 +624,7 @@ class Linux:
     def add(self, cut, fd, found):
         """Take the volume of the file `fd` of `cut`, whose files are
         `found`."""
-        path = "%s.linux.%d" % (self.path, len(self.waiting))
+        path = "%s.%s.%d" % (self.path, self.system.lower(), len(self.waiting))
         size = len(self.run.base)
         with open(path, "wb") as f:
             f.truncate(size)
@@ -638,13 +643,14 @@ class Linux:
         fail, each with its faults."""
         if not self.waiting:
             return []
-        kernel, initrd = self.how.linux
+        machine, kernel, initrd, _ = self.how
         fs = re.search(r"\bcut\.fs=(\S+)", self.run.words)
-        argv = ["qemu-system-x86_64", "-accel", replay.accel(), "-cpu", "max", "-m", "256",
+        argv = [machine, "-accel", replay.accel(), "-cpu", "max", "-m", "256",
                 "-smp", "1", "-nodefaults", "-display", "none", "-no-reboot", "-serial", "stdio",
                 "-monitor", "none", "-kernel", kernel, "-initrd", initrd, "-append",
-                "console=ttyS0 quiet panic=-1 cut.linux cut.check cut.disks=%d cut.fs=%s"
-                % (len(self.waiting), fs.group(1) if fs else "ext4")]
+                "console=ttyS0 panic=-1 %scut.check cut.disks=%d cut.fs=%s"
+                % ("quiet cut.linux " if self.system == "Linux" else "", len(self.waiting),
+                   fs.group(1) if fs else "ext4")]
         for n, (_, path, _) in enumerate(self.waiting):
             argv += ["-blockdev", "driver=file,filename=%s,node-name=m%d" % (path, n),
                      "-device", "virtio-blk-pci,drive=m%d" % n]
@@ -666,12 +672,18 @@ class Linux:
                     p.kill()
         text = said.decode("latin-1")
         failed = []
+        checker = re.search(r"^ext2cut: checker (?!0 on )(.*?)\s*$", text, re.M)
+        if checker:
+            failed.append((self.waiting[0][0], ["%s: the lock checker's reports, its state and the "
+                                                "handles: %s" % (self.system, checker.group(1))]))
         for n, (cut, path, found) in enumerate(self.waiting):
             lines = re.findall(r"^ext2cut: disk %d .*?: (.*?)\s*$" % n, text, re.M)
             if lines != ["mounted writable", "unmounted"]:
-                faults = ["Linux: %s: %s" % (lines or "said nothing of it", text.strip()[-300:])]
+                faults = ["%s: %s: %s" % (self.system, lines or "said nothing of it",
+                                          text.strip()[-300:])]
             else:
-                faults = ["after Linux's mount: " + x for x in self.judge(cut, path, found)]
+                faults = ["after %s's mount: %s" % (self.system, x)
+                          for x in self.judge(cut, path, found)]
             if faults:
                 failed.append((cut, faults))
             os.unlink(path)
@@ -680,7 +692,7 @@ class Linux:
         return failed
 
     def judge(self, cut, path, found):
-        """The faults of the volume `path` that Linux unmounted."""
+        """The faults of the volume `path` that the system unmounted."""
         status, said = tool("e2fsck", "-fn", "-E", "no_optimize_extents", path)
         faults = ["e2fsck: " + line for line in said.splitlines() if not QUIET.fullmatch(line)]
         if status != 0:
@@ -707,16 +719,16 @@ RUN = None
 def work_on(job):
     """Judge the cuts of one part, `job` being (index, cuts, most, how), each
     cut with its number; return the first `most` that fail, the synced files
-    kept, the volumes Linux mounted and the cuts inside replays."""
+    kept, the volumes that each system mounted and the cuts inside replays."""
     index, cuts, most, how = job
     run = RUN
     path = os.path.join(run.work, "part.%d" % index)
     judge = Judge(run, path, how)
-    linux = Linux(run, path, how) if how.linux else None
+    mounts = [Mounts(run, path, name, system) for name, system in how.systems.items()]
     failed = []
 
-    def mount():
-        for cut, faults in linux.mount():
+    def mount(system):
+        for cut, faults in system.mount():
             failed.append(cut + (faults,))
 
     try:
@@ -724,21 +736,26 @@ def work_on(job):
             if len(failed) >= most:
                 break
             judge.advance(f)
-            copy = None
-            if linux:
-                cut = (c, f, kept)
-                copy = lambda fd, found, cut=cut: linux.add(cut, fd, found)  # noqa: E731
-            faults = judge.judge(kept, c, n % INSIDE == INSIDE // 2, n % SAMPLE == 0, copy)
+
+            def copy(fd, found, n=n, cut=(c, f, kept)):
+                for system in mounts:
+                    if found is None or n % system.how[3] == 0:
+                        system.add(cut, fd, found)
+
+            faults = judge.judge(kept, c, n % INSIDE == INSIDE // 2, copy)
             if faults:
                 failed.append((c, f, kept, faults))
-            if linux and linux.full():
-                mount()
-        if linux and len(failed) < most:
-            mount()
+            for system in mounts:
+                if system.full():
+                    mount(system)
+        for system in mounts:
+            if len(failed) < most:
+                mount(system)
     finally:
         judge.close()
-    return (failed, judge.synced + (linux.synced if linux else 0), linux.mounted if linux else 0,
-            judge.inner)
+    # A volume e2fsck cannot end is judged by each system that ends it.
+    return (failed, judge.synced + max([system.synced for system in mounts], default=0),
+            [system.mounted for system in mounts], judge.inner)
 
 
 def describe(run, k):
@@ -769,7 +786,8 @@ def describe(run, k):
 def main(argv):
     global RUN, SILENCE  # pylint: disable=global-statement
     seed, jobs, most, budget = 6315, 4, 3, CUTS
-    program = fault = linux = None
+    program = fault = None
+    systems = {}
     args = list(argv)
     while args and args[0].startswith("--"):
         opt = args.pop(0)
@@ -786,19 +804,24 @@ def main(argv):
         elif opt == "--fault" and args and args[0] in journal.FAULTS:
             fault = args.pop(0)
         elif opt == "--linux" and len(args) >= 2:
-            linux = tuple(os.path.abspath(a) for a in args[:2])
+            systems["Linux"] = ("qemu-system-x86_64",) + tuple(map(os.path.abspath, args[:2])) \
+                + (SAMPLE,)
             del args[:2]
+        elif opt == "--rach2" and len(args) >= 3:
+            systems["Rach2"] = (args[0],) + tuple(map(os.path.abspath, args[1:3])) + (OWN_SAMPLE,)
+            del args[:3]
         elif opt == "--patient":
             SILENCE = None
         else:
             args = []
     if len(args) != 1 or program and fault in ("revoke", "commit"):
         print("usage: cuts.py [--seed S] [--jobs N] [--cuts N] [--most M] [--replay PROGRAM]\n"
-              "               [--fault FAULT] [--linux KERNEL INITRD] [--patient] DIR",
+              "               [--fault FAULT] [--linux KERNEL INITRD]\n"
+              "               [--rach2 QEMU KERNEL INITRD] [--patient] DIR",
               file=sys.stderr)
         return 2
     began = time.monotonic()
-    how = How(program, fault, linux)
+    how = How(program, fault, systems)
     run = Run(args[0], seed, fault)
     history = run.history
     flushes = sum(1 for e in run.entries if e.flush)
@@ -822,10 +845,11 @@ def main(argv):
     with multiprocessing.get_context("fork").Pool(jobs, maxtasksperchild=1) as pool:
         done = pool.map(work_on, parts, chunksize=1)
     failed = sorted((x for part, _, _, _ in done for x in part), key=lambda x: x[:2])
-    print("cuts: %d cuts at %d writes, %d synced files kept in them, %d mounted by Linux, %d more "
-          "inside replays; %.0f s"
-          % (len(cuts), run.writes, sum(d[1] for d in done), sum(d[2] for d in done),
-             sum(d[3] for d in done), time.monotonic() - began))
+    mounted = "".join(", %d mounted by %s" % (sum(d[2][k] for d in done), name)
+                      for k, name in enumerate(systems))
+    print("cuts: %d cuts at %d writes, %d synced files kept in them%s, %d more inside replays; "
+          "%.0f s" % (len(cuts), run.writes, sum(d[1] for d in done), mounted,
+                      sum(d[3] for d in done), time.monotonic() - began))
     void = run.check.void_after(cuts)
     if void:
         print("cuts: void: %s" % void)
@@ -841,7 +865,8 @@ def main(argv):
     c, f, kept, faults = failed[0]
     replay.keep_cut(run, c, f, kept, os.path.join(run.work, "cut-%d.img" % c))
     print("cuts: the first failed cut's volume is kept beside its log: cut-%d.img" % c)
-    if not faults[0].startswith(("after Linux's mount", "Linux: ")):
+    if not faults[0].startswith(tuple(x for name in systems
+                                      for x in ("after %s's mount" % name, "%s: " % name))):
         keep, needed, _ = replay.narrow(run, c, f, kept, faults[0],
                                         lambda r, path: Judge(r, path, how))
         for k in keep[:12]:
