@@ -4042,7 +4042,7 @@ struct victim_search {
  * write is barred is not progress, since no search takes it. A turn in
  * which no such buffer was let go is counted, and is retried SEARCH_TURNS
  * times in a row before the search ends. A miss then waits for a dirty
- * buffer another caller holds when the hold order permits (`victim_busy`):
+ * buffer that others hold or read when the hold order permits (`victim_busy`):
  * scans without a release do not prove that outstanding I/O cannot finish.
  * Linux's __bread_gfp uses __GFP_NOFAIL for its buffer allocation
  * (fs/buffer.c), rather than giving up on a count of scans.
@@ -4085,44 +4085,63 @@ static struct bbuf *victim_any(block_device_t *filling, struct victim_search *s,
 }
 
 /**
- * A dirty buffer another caller holds, or has its turn at, whose release can
- * let reclaim proceed, or NULL. Failed writes, devices this miss may not
- * write and buffers a journal keeps are left. The buffer must follow every
- * buffer the caller holds in the hold order, so waiting cannot make a cycle
- * with its holder. The caller holds
- * `wb_lock` and `cache_spin`, taken with `*flags`; the walk gives the
- * spinlock up every WALK_BATCH buffers. A returned buffer stays so under
- * that lock until the caller files its wait with `wait_unheld`.
+ * Whether a miss for a block of `filling` that found nothing to take may wait
+ * for `b`: it is dirty, another caller holds it, has its turn at it or reads it
+ * in place, and the end of that lets reclaim proceed, with `b` itself or with
+ * the buffers that wait for its write. One that a journal keeps, or whose write
+ * is barred, stays unfit after it. The buffer must follow every buffer
+ * the caller holds in the hold order, and its device must be one the caller may
+ * write (`victim_may_be_written`), whose holders want no lock the caller has,
+ * so that the wait cannot make a cycle. `wb_lock` and `cache_spin` are held.
+ */
+static int busy_ends(struct bbuf *b, block_device_t *filling)
+{
+    const struct bbuf *held;
+
+    if (!b->dirty || b->kept || b->holder == caller_pid() || !barred(b) || write_barred(b) ||
+        !victim_may_be_written(b->dev, filling)) {
+        return 0;
+    }
+    for (held = *held_list(); held; held = held->hold_next) {
+        stat_visits++;
+        if (held->dev &&
+            (held->dev == b->dev ? held->blk >= b->blk : !block_is_below(b->dev, held->dev))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/**
+ * A dirty buffer whose holder, turn or readers a miss with nothing to take
+ * waits for (`busy_ends`), or NULL: one of the list of all buffers, or an older
+ * image of one, which is not on that list and may be all that the rest of the
+ * cache waits for. The caller holds `wb_lock`, which keeps the images of a
+ * block, and `cache_spin`, taken with `*flags`; the walk gives the spinlock up
+ * every WALK_BATCH buffers. A returned buffer stays so under that lock until
+ * the caller files its wait with `wait_unheld`.
  */
 static struct bbuf *victim_busy(block_device_t *filling, uint32_t *flags)
 {
-    struct bbuf *b;
-    const struct bbuf *held;
+    struct bbuf *b, *v;
     uint32_t n = 0;
 
     for (b = bufs; b; b = bufs_next(b, &n, flags)) {
-        stat_visits++;
-        if (!b->dirty || b->kept || b->holder == caller_pid() ||
-            (b->holder == -1 && !turn_of_other(b)) || write_barred(b) ||
-            !victim_may_be_written(b->dev, filling)) {
-            continue;
-        }
-        for (held = *held_list(); held; held = held->hold_next) {
+        for (v = b; v; v = v->older) {
             stat_visits++;
-            if (held->dev &&
-                (held->dev == b->dev ? held->blk >= b->blk : !block_is_below(b->dev, held->dev))) {
-                break;
+            if (busy_ends(v, filling)) {
+                return v;
             }
-        }
-        if (!held) {
-            return b;
+            if (v->older && ++n % WALK_BATCH == 0) {
+                *flags = walk_pause(b, 0, *flags);
+            }
         }
     }
     return 0;
 }
 
 /**
- * Retry an exhausted search `s` after a dirty holder's release, or a
+ * Retry an exhausted search `s` after the end of a hold or a share, or a
  * release during the look for one. The caller holds `cache_spin`, taken
  * with `*flags`, and `wb_lock` unless `s->clean` forbids sleeping. Returns
  * 1 with the spinlock given up and the search reset, or 0 with it still

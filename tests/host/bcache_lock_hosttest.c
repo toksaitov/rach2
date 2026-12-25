@@ -44,6 +44,10 @@
  * held until that write has ended, since its record then serves another. So
  * must a device with a write that began while the count's walk paused.
  *
+ * Two rows leave a miss nothing to take but what waits for a dirty block that
+ * is read in place, or for an older image on its way to the device: the miss
+ * must wait for that and not fail.
+ *
  * Before those, one thread plays a rival that takes a block again the moment it
  * lets it go, or changes what a block waits for at each write of it: a get, a
  * sync and a write of one block must end after a few of its turns.
@@ -136,6 +140,7 @@ static void rival_changes(void);
 static int drop_on, drop_write, drop_waits, drop_ended;
 static process_t drop_proc;
 static void drop_meets_write(void);
+static void busy_progress(void);
 
 /** The kernel's panic: print the text and stop. */
 void k_panic(const char *s)
@@ -278,6 +283,7 @@ int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
     }
     while (!cond(arg)) {
         delayed_progress();
+        busy_progress();
         rival_again();
         sched_yield();
     }
@@ -307,6 +313,7 @@ void sched_service_point(void)
 void sched_give_way(void)
 {
     delayed_progress();
+    busy_progress();
     sched_yield();
 }
 
@@ -1788,6 +1795,133 @@ static void drop_rows(void)
     begun_row();
 }
 
+/* What a search with nothing to take waits for in `busy_row`: a dirty block
+ * that a reader has in place, or an older image of a block, on its way to the
+ * device. Every other buffer of the cache waits for its write. */
+#define BUSY_READ  0
+#define BUSY_IMAGE 1
+#define BUSY_MOST  64        /* the yields after which it ends */
+static struct bbuf *busy_on; /* or NULL once it has */
+static int busy_kind, busy_turns;
+
+/** End what the row's search waits for, at its BUSY_MOST-th yield or sleep:
+ * more than the turns a search makes with nothing to show, and counted, so that
+ * no clock and no other thread has a part in the row. */
+static void busy_progress(void)
+{
+    process_t *was = thread_proc;
+    struct bbuf *b = busy_on;
+
+    if (!b || ++busy_turns < BUSY_MOST) {
+        return;
+    }
+    busy_on = 0;
+    thread_proc = &drop_proc;
+    if (busy_kind == BUSY_READ) {
+        bcache_unshare(b);
+    } else {
+        wb_take();
+        CHECK(write_buffer_flags(b, 0) == 0, "the image's write ends");
+        let_go(b);
+        wb_give();
+    }
+    thread_proc = was;
+}
+
+/** Bring in `n` blocks that wait for the state block DROP_BLK has now, by an
+ * order when `by_order` and else as pointer blocks do. */
+static void busy_fill(unsigned n, int by_order)
+{
+    struct bbuf *b;
+    unsigned i;
+
+    for (i = 0; i < n; i++) {
+        if (by_order) {
+            CHECK(bcache_order_after(&disk, DROP_BLK) == 0, "an order on the block is kept");
+            drop_entry(100 + i, 1);
+            bcache_order_end();
+            continue;
+        }
+        b = bcache_get_blank(&disk, 100 + i);
+        CHECK(b != 0, "the row fills the cache");
+        if (!b) {
+            return;
+        }
+        bcache_dirty_pointer(b, 1, 1);
+        bcache_release(b);
+    }
+}
+
+/** Make ready what the row of `kind` waits for. */
+static void busy_ready(int kind)
+{
+    struct bbuf *b;
+
+    if (kind == BUSY_READ) {
+        b = bcache_get_blank(&disk, DROP_BLK);
+        CHECK(b != 0, "the row gets the block to be read");
+        if (b) {
+            bcache_dirty(b);
+            bcache_release(b);
+            busy_fill(BCACHE_MIN_BUFFERS - 1, 0);
+            busy_on = bcache_share(&disk, DROP_BLK);
+        }
+        CHECK(busy_on != 0, "a reader has the dirty block in place");
+        return;
+    }
+    drop_ready(DROP_IMAGE);
+    CHECK(bcache_sync_block(&disk, DROP_FIRST) == 0, "the newer state may follow the older");
+    busy_fill(BCACHE_MIN_BUFFERS - 2, 1); /* the last takes the synced block's buffer */
+    b = index_find(&disk, DROP_BLK);
+    CHECK(b && b->older, "the block's older image is not yet written");
+    if (b && b->older) {
+        busy_on = b->older;
+        write_begin(busy_on);
+    }
+}
+
+/**
+ * A miss meets a cache with nothing to take, where all waits for something that
+ * ends by itself. It must have its buffer once that has ended, and not fail for
+ * having looked a count of times.
+ */
+static void busy_row(int kind)
+{
+    static const char *const kinds[] = {"a block being read", "an image being written"};
+    uint32_t written = 0;
+    struct bbuf *b;
+
+    CHECK(bcache_invalidate(&disk) == 0, "the row of a busy cache starts with no buffers");
+    (void)bcache_shrink(100000, 0, &written);
+    bcache_sync_last(&disk, 0, 0, 0);
+    bcache_set_limit(BCACHE_MIN_BUFFERS);
+    drop_proc.pid = 72;
+    busy_turns = 0;
+    busy_kind = kind;
+    busy_ready(kind);
+    b = bcache_get_blank(&disk, 200);
+    CHECK(b != 0, "a miss waits for what the whole cache waits for");
+    printf("bcache_lock_hosttest: busy cache, %s: %d yields, buffer %d\n", kinds[kind], busy_turns,
+           b != 0);
+    if (b) {
+        bcache_release(b);
+    }
+    while (busy_on) {
+        busy_progress();
+    }
+    CHECK(bcache_sync(&disk) == 0, "the busy cache syncs");
+    CHECK(bcache_invalidate(&disk) == 0, "and leaves no buffers");
+    __builtin_memset(on_disk, 0, sizeof(on_disk));
+    bcache_set_limit(48);
+}
+
+/** The rows of a busy cache, which `--busy-only` runs alone. */
+static void busy_rows(void)
+{
+    busy_row(BUSY_READ);
+    busy_row(BUSY_IMAGE);
+}
+
 int main(int argc, char **argv)
 {
     static const int dirty_and_sync[6] = {ROLE_WRITER, ROLE_WRITER, ROLE_WRITER,
@@ -1814,6 +1948,11 @@ int main(int argc, char **argv)
         printf("bcache_lock_hosttest: drops: %s\n", fails ? "fail" : "pass");
         return fails != 0;
     }
+    if (argc > 1 && __builtin_strcmp(argv[1], "--busy-only") == 0) {
+        busy_rows();
+        printf("bcache_lock_hosttest: busy cache: %s\n", fails ? "fail" : "pass");
+        return fails != 0;
+    }
     release_reclaim_rows();
     delayed_first_row(0);
     delayed_first_row(1);
@@ -1829,6 +1968,7 @@ int main(int argc, char **argv)
     rival_way_row(1);
     left_turn_row();
     drop_rows();
+    busy_rows();
     CHECK(bcache_invalidate(&disk) == 0, "the rival's rows leave no disk buffers");
     __builtin_memset(image, 0, sizeof(image));
     bcache_sync_last(&disk, yield_last, 0, 0);
