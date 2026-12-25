@@ -58,7 +58,7 @@ struct fuse_fs {
      * node changed here takes the next count, and a reply to a request
      * sent before that change does not replace its attributes. */
     uint64_t attr_version;
-    /* The latest change among the nodes whose attributes have gone, with the
+    /* The count when the attributes of a node changed here last went, with the
      * node or with its last holder (`fuse_take_entry`). */
     uint64_t ended_version;
     /* The cache of names: LOOKUP's answers, a node or none, each until its

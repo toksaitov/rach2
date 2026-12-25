@@ -33,8 +33,10 @@
  * named. Nor does one whose identity the daemon gives to another file keep that
  * file out, or one whose RELEASE is still out at the unmount stay behind. A
  * LOOKUP that the last close of its file overtakes leaves the file no older
- * size. A read past the last page that an index names keeps none of those bytes
- * as pages of the file's start.
+ * size, nor one that another LOOKUP overtakes too any older attributes, and no
+ * GETATTR that the daemon took before a chmod or a link brings back those of
+ * before. A read past the last page that an index names keeps none of those
+ * bytes as pages of the file's start.
  */
 #include "fs/fuse/control.h"
 #include "fs/fuse/device.h"
@@ -89,15 +91,25 @@ static int refusal;
 static uint64_t file_ino = FILE_ID;
 static int sb_errors;
 
-/* The links it counts of its file, and the generation it gives a node. */
-static uint32_t links = 1;
+/* The links it counts of its file, the file's mode, and the generation it gives
+ * a node. */
+static uint32_t links = 1, mode = 0644;
 static uint64_t generation;
+
+/* The attributes of the file that a GETATTR just before the last SETATTR or
+ * LINK got, and the count of changes when it was sent. */
+static struct fuse_attr early;
+static uint64_t early_version;
+
+/* Whether a signal ends the wait for the next SETATTR, which the daemon carries
+ * out. */
+static int set_cut;
 
 /* The shrinker of the pages, `fuse_cache_register`'s. */
 static struct mem_shrinker *shrinker;
 
-/* What another thread does while the next READ is out, or before the next
- * rename returns, or NULL. */
+/* What another thread does while the next READ or WRITE is out, or before the
+ * next rename returns, or NULL. */
 static void (*meanwhile)(void);
 
 /* What another thread does once the daemon has answered the next LOOKUP, and
@@ -220,7 +232,7 @@ static void served_attr(uint64_t id, struct fuse_attr *attr)
     k_memset(attr, 0, sizeof(*attr));
     attr->ino = id == FILE_ID ? file_ino : id;
     attr->nlink = id == FILE_ID ? links : 1;
-    attr->mode = id == FILE_ID ? FUSE_MODE_REG | 0644u : FUSE_MODE_DIR | 0755u;
+    attr->mode = id == FILE_ID ? FUSE_MODE_REG | mode : FUSE_MODE_DIR | 0755u;
     attr->size = id == FILE_ID ? served_from + served_size : 0;
 }
 
@@ -244,6 +256,19 @@ static void let_in(void)
     }
 }
 
+/** Answer another thread's GETATTR of the file, before what comes next. */
+static void ask_early(void)
+{
+    served_attr(FILE_ID, &early);
+    early_version = fs.attr_version;
+}
+
+/** Use the answer of that GETATTR, good for a minute, only now. */
+static void use_early(void)
+{
+    CHECK(fuse_attr_take(file, &early, 60, 0, early_version, NULL) == 0, "a GETATTR's answer");
+}
+
 /** The daemon's answer to one request: the bytes put in `args->out`. */
 int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fuse_args *args)
 {
@@ -262,13 +287,28 @@ int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fus
             other();
         }
         return sizeof(entry);
+    case FUSE_LINK:
+        ask_early();
+        links++;
+        served_attr(FILE_ID, &entry.attr);
+        k_memcpy(args->out, &entry, sizeof(entry));
+        return sizeof(entry);
     case FUSE_TMPFILE:
         k_memset(args->out, 0, args->max);
         k_memcpy(args->out, &entry, sizeof(entry));
         return (int)args->max;
     case FUSE_SETATTR:
+        ask_early();
         if (set->valid & FUSE_ATTR_SIZE) {
             served_cut(set->size);
+        }
+        if (set->valid & FUSE_ATTR_MODE) {
+            mode = set->mode & 07777u;
+        }
+        if (set_cut) {
+            set_cut = 0;
+            use_early();
+            return -EINTR;
         }
         /* fall through */
     case FUSE_GETATTR:
@@ -293,6 +333,7 @@ int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fus
         }
         taken[0] = args->data_len;
         k_memcpy(args->out, taken, sizeof(taken));
+        let_in();
         return sizeof(taken);
     case FUSE_RENAME:
     case FUSE_RENAME2:
@@ -1262,21 +1303,89 @@ static void close_file(void)
 
 /** The daemon answers a LOOKUP with the file as it is before its last close,
  * which has written it back and ended its node when the answer is used: the
- * size is the one the close gave, and not the older one for good. */
-static void overtaken_lookup(void)
+ * size is the one the close gave, and not the older one for good. With `late`
+ * the close sends bytes alone, whose times an earlier write-back has given the
+ * daemon with those of the first page. */
+static void overtaken_lookup(int late)
 {
     static const char page[FUSE_PAGE];
+    uint64_t size = late ? 2 * FUSE_PAGE : FUSE_PAGE;
     struct vfs_stat st;
 
     begin(0);
     CHECK(fuse_wb_write(&writer, page, sizeof(page), 0) == (int32_t)sizeof(page),
           "a write kept in its page");
+    if (late) {
+        meanwhile = write_beside;
+        CHECK(fuse_writeback(file, &writer, 1) == 0 && file->dirty_count == 1 && !file->times_dirty,
+              "a page written during a write-back, whose times that one sends");
+    }
     overtaking = close_file;
     file = look_up(root, "f", FILE_ID, 0);
-    CHECK(!overtaking && file && fuse_getattr(&mnt, file, &st) == 0 && st.size == FUSE_PAGE &&
-              file->attr.size == FUSE_PAGE,
-          "a LOOKUP that a close overtook leaves no older size");
+    ask_early();
+    invalidate();
+    use_early();
+    CHECK(file->attr_known && !fuse_fresh(file->attr_until),
+          "the first attributes, though older than a change, which are asked for again");
+    CHECK(!overtaking && file && fuse_getattr(&mnt, file, &st) == 0 && st.size == size &&
+              file->attr.size == size,
+          late ? "nor does one that such a page's close overtook"
+               : "a LOOKUP that a close overtook leaves no older size");
     fuse_put(&mnt, file);
+}
+
+/* The file as `close_and_find` finds it. */
+static struct fuse_node *found_new;
+
+/** Another thread closes the file, which gets a second link, and finds it. */
+static void close_and_find(void)
+{
+    close_file();
+    links = 2;
+    found_new = look_up(root, "f", FILE_ID, 0);
+}
+
+/** A LOOKUP answered before the last close of its file and used after another
+ * has found the file anew: what that one found stays. */
+static void overtaken_twice(void)
+{
+    begin(0);
+    CHECK(fuse_wb_write(&writer, "xyz", 3, 0) == 3, "a write before the close");
+    overtaking = close_and_find;
+    file = look_up(root, "f", FILE_ID, 0);
+    CHECK(file == found_new && file->attr_known && file->attr.nlink == 2,
+          "a LOOKUP older than the node leaves it no older attributes");
+    links = 1;
+    fuse_put(&mnt, found_new);
+    fuse_put(&mnt, file);
+}
+
+/** The daemon answers a GETATTR before it carries out a chmod or a link, and
+ * the answer is used after that call's: the attributes stay the newer ones. So
+ * they do when a signal ends the wait for the chmod, whose answer never comes,
+ * and the GETATTR's is used before. */
+static void overtaken_getattr(void)
+{
+    struct vfs_stat st;
+
+    begin(0);
+    k_memset(&st, 0, sizeof(st));
+    st.mode = 0600;
+    CHECK(fuse_set_attrs(file, NULL, VFS_SET_MODE, &st) == 0, "a chmod");
+    use_early();
+    CHECK((file->attr.mode & 07777u) == 0600, "a GETATTR from before a chmod is not used after it");
+    serve_entry(FILE_ID, 0);
+    CHECK(fuse_link(&mnt, root, "g", file) == 0, "a link");
+    use_early();
+    CHECK(file->attr.nlink == 2, "nor is one from before a link");
+    st.mode = 0640;
+    set_cut = 1;
+    CHECK(fuse_set_attrs(file, NULL, VFS_SET_MODE, &st) == -EINTR, "a chmod that a signal ends");
+    CHECK(fuse_getattr(&mnt, file, &st) == 0 && (st.mode & 07777u) == 0640,
+          "is asked for, whatever a GETATTR from before it said");
+    links = 1;
+    mode = 0644;
+    end();
 }
 
 /** The unmount comes while the daemon has yet to answer the RELEASE of a file
@@ -1347,7 +1456,10 @@ int main(void)
     refused_then_expired();
     refused_with_no_name();
     refused_then_replaced();
-    overtaken_lookup();
+    overtaken_lookup(0);
+    overtaken_lookup(1);
+    overtaken_twice();
+    overtaken_getattr();
     unmounted_before_release();
     read_far();
     CHECK(kheap_host_blocks == blocks, "every block given back");

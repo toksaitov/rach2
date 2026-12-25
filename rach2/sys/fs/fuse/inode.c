@@ -2,13 +2,13 @@
 
 #include "fusefs.h"
 
-#include "../walkseq.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../lib/rcu.h"
 #include "../../lib/refcount.h"
 #include "../../mm/kheap.h"
 #include "../../proc/ns.h"
+#include "../walkseq.h"
 
 /* The most nodes a mount keeps for the failures they have to tell. */
 #define FUSE_KEPT_MOST 256u
@@ -107,13 +107,14 @@ static void node_free(struct rcu_head *head)
     kfree(head);
 }
 
-/** Note, as the attributes of `n` go, when they last changed here: an entry
- * asked for before that may be older than what the daemon has
- * (`fuse_take_entry`). */
+/** Count a change as the attributes of `n` go, if any was made here: an entry
+ * asked for before this may be older than what the daemon has
+ * (`entry_attrs`). The node's own last count does not tell that, since the
+ * last bytes of a file may reach the daemon after it. */
 static void attrs_end(const struct fuse_node *n)
 {
-    if (n->attr_version > n->fs->ended_version) {
-        n->fs->ended_version = n->attr_version;
+    if (n->attr_version) {
+        n->fs->ended_version = ++n->fs->attr_version;
     }
 }
 
@@ -289,21 +290,39 @@ static int type_valid(uint32_t type)
            type == FUSE_MODE_REG || type == FUSE_MODE_LINK || type == 0140000u;
 }
 
+/** Take the attributes of the entry `out` of `n`, of a request sent at
+ * attribute count `version`: 0 or `fuse_attr_take`'s error. When the attributes
+ * of a node changed here have gone since the request, that node may have been
+ * this file's, and the entry older than its last WRITE. A node that has
+ * attributes then keeps them, and one that has none, a new one or one kept for
+ * its failure, is asked for them again before their first use, since with the
+ * writeback cache the size is the kernel's from then on. Linux counts its
+ * evictions for this (`evict_ctr` of struct fuse_conn). */
+static int entry_attrs(struct fuse_node *n, const struct fuse_entry_out *out, uint64_t version)
+{
+    int old = version < n->fs->ended_version;
+    int rc;
+
+    if (n->attr_known && old) {
+        return 0;
+    }
+    rc = fuse_attr_take(n, &out->attr, out->attr_valid, out->attr_valid_nsec, version, NULL);
+    if (old) {
+        n->attr_known = 0;
+    }
+    return rc;
+}
+
 /** Convert a LOOKUP, creation or READDIRPLUS entry, of a request sent at
  * attribute count `version`, into one live node and wire hold, with the
- * node's attributes taken from it. A node that had none, a new one or one kept
- * for its failure, is asked for them again before their first use when a node
- * whose attributes have gone was changed since the request, as by the last
- * WRITE before a close: it may have been this file's, and with the writeback
- * cache the size is the kernel's from then on. Linux counts its evictions for
- * this (`evict_ctr` of struct fuse_conn). */
+ * node's attributes taken from it (`entry_attrs`). */
 int fuse_take_entry(struct vfs_mount *mnt, struct fuse_node *dir, const char *name,
                     const struct fuse_entry_out *out, uint64_t version, void **node)
 {
     struct fuse_fs *fs = dir->fs;
     struct fuse_node *n;
     uint32_t type = out->attr.mode & FUSE_MODE_TYPE;
-    int rc = 0, known;
+    int rc = 0;
 
     if (!out->nodeid) {
         return -ENOENT;
@@ -327,11 +346,7 @@ int fuse_take_entry(struct vfs_mount *mnt, struct fuse_node *dir, const char *na
         n->lookups++;
         n->removed = 0;
         n->generation = out->generation;
-        known = n->attr_known;
-        rc = fuse_attr_take(n, &out->attr, out->attr_valid, out->attr_valid_nsec, version, NULL);
-        if (!known && version < fs->ended_version) {
-            n->attr_known = 0;
-        }
+        rc = entry_attrs(n, out, version);
         if (rc == 0 && type == FUSE_MODE_DIR && n->id != FUSE_ROOT && !same_name(name, "..")) {
             rc = set_parent(mnt, n, dir, name);
         }
@@ -609,17 +624,33 @@ static int attr_get(struct fuse_node *n, struct vfs_stat *st)
     return attr_call(n, FUSE_GETATTR, &args, st, n->fs->attr_version);
 }
 
+/** Count the end of a change of `n` that began with `fuse_attr_changed` and
+ * whose answer was `rc`: a reply to a request that the daemon took before the
+ * change, and that comes after it, does not replace the attributes, as Linux
+ * counts each it takes (`fuse_change_attributes_common`). After a failure they
+ * are asked for, since the daemon may have made the change. */
+static void attr_change_end(struct fuse_node *n, int rc)
+{
+    n->attr_version = ++n->fs->attr_version;
+    if (rc != 0) {
+        n->attr_until = 0;
+    }
+}
+
 /** Set the attributes of `n` that `in` names with SETATTR, waiting as `wait`
- * says. */
+ * says, after `fuse_attr_changed`. */
 static int attr_set(struct fuse_node *n, const struct fuse_setattr_in *in, struct vfs_stat *st,
                     enum fuse_wait wait)
 {
     struct fuse_args args = {0};
+    int rc;
 
     args.in = in;
     args.len = sizeof(*in);
     args.wait = wait;
-    return attr_call(n, FUSE_SETATTR, &args, st, n->attr_version);
+    rc = attr_call(n, FUSE_SETATTR, &args, st, n->attr_version);
+    attr_change_end(n, rc);
+    return rc;
 }
 
 int fuse_attr_update(struct fuse_node *n)
@@ -977,6 +1008,7 @@ int fuse_link(struct vfs_mount *mnt, void *dir, const char *name, void *node)
     struct fuse_node *d = dir ? dir : mnt->root;
     struct fuse_node *n = node;
     struct fuse_args args = {0};
+    int rc;
 
     args.in = &n->id;
     args.len = sizeof(n->id);
@@ -984,7 +1016,9 @@ int fuse_link(struct vfs_mount *mnt, void *dir, const char *name, void *node)
     args.data_len = (uint32_t)k_strlen(name) + 1;
     fuse_name_drop(d, name);
     fuse_attr_changed(n);
-    return entry_call(mnt, d, FUSE_LINK, &args, name, NULL);
+    rc = entry_call(mnt, d, FUSE_LINK, &args, name, NULL);
+    attr_change_end(n, rc);
+    return rc;
 }
 
 /** Read a link's target, from the node when the daemon took

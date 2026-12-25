@@ -626,8 +626,8 @@ int fuse_fallocate(struct vfs_mount *mnt, void *handle, uint32_t mode, uint64_t 
     in.mode = mode;
     args.in = &in;
     args.len = sizeof(in);
-    fuse_attr_changed(n);
     rc = fuse_call(n->fs->conn, FUSE_FALLOCATE, n->id, &args);
+    fuse_attr_changed(n); /* after it, for a GETATTR the daemon took before */
     if (rc == -ENOSYS) {
         n->fs->no_fallocate = 1;
         return -EOPNOTSUPP;

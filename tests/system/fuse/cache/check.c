@@ -98,6 +98,7 @@ static void attrs(uint64_t id, struct fuse_attr *a)
     } else {
         a->mode = 0100644;
         a->size = id == NODE_G ? 4 : 0;
+        a->ctime = id == NODE_G ? sh->changes : 0;
     }
 }
 
@@ -437,6 +438,9 @@ static void serve(void)
         if (in->opcode == FUSE_RELEASE && sh->hold_release) {
             held_release = *in;
             sh->hold_release = 0;
+            continue;
+        }
+        if (attrs_hold(in)) {
             continue;
         }
         switch (in->opcode) {

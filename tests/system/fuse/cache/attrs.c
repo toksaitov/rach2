@@ -2,7 +2,9 @@
  * The attributes part of the boot of the FUSE caches: the daemon keeps
  * extended attributes and an ACL, takes a change of owner, FALLOCATE,
  * TMPFILE and MKDIR, and init checks them, the ACL from two users and from
- * a user namespace, before and after the file's owner changes.
+ * a user namespace, before and after the file's owner changes. It answers a
+ * GETATTR with the attributes from before a change that it then carries out,
+ * after it has answered the change.
  */
 
 #define _GNU_SOURCE
@@ -247,6 +249,41 @@ int attrs_serve(const struct fuse_in *in)
     }
 }
 
+int attrs_hold(const struct fuse_in *in)
+{
+    static union {
+        struct fuse_in in;
+        char wire[256];
+    } change;
+    static struct fuse_in asked;
+    static struct fuse_attr_out before;
+    struct fuse_entry_out e;
+
+    if (asked.unique) {
+        answer(&asked, 0, &before, sizeof(before));
+        asked.unique = 0;
+    }
+    if (sh->hold_change && in->opcode == sh->hold_change) {
+        require(in->nodeid == NODE_G && in->len <= sizeof(change), "a change of g to hold");
+        memcpy(change.wire, in, in->len);
+        sh->hold_change = 0;
+        sh->change_held = 1;
+        return 1;
+    }
+    if (change.in.unique && in->opcode == FUSE_GETATTR) {
+        asked = *in;
+        memset(&before, 0, sizeof(before));
+        before.valid = LONG_VALID;
+        entry(NODE_G, &e);
+        before.attr = e.attr;
+        sh->changes++;
+        require(attrs_serve(&change.in), "the change that was held");
+        change.in.unique = 0;
+        return 1;
+    }
+    return 0;
+}
+
 /** Run `body` in a child as user `uid`, in a user namespace of its own
  * that maps it to root when `nested`, and require that it exits 0. */
 static void as_user(uint32_t uid, int nested, int (*body)(void), const char *name)
@@ -461,10 +498,51 @@ static void check_files(void)
     dprintf(1, "fuse cache: O_TMPFILE, the umask and fallocate passed\n");
 }
 
+/** Have another process ask for the attributes of "g", open as `fd`, while
+ * the daemon has yet to carry out a change of the kind `op`, fallocate's or
+ * setxattr's, and get the answer after the change's: fstat then gives the
+ * attributes the change left. */
+static void changed_beside(int fd, uint32_t op, const char *name)
+{
+    struct stat st;
+    int status, rc;
+    pid_t child;
+
+    sh->change_held = 0;
+    sh->hold_change = op;
+    child = fork();
+    require(child >= 0, "fork a process that asks");
+    if (!child) {
+        while (!sh->change_held) {
+            usleep(1000);
+        }
+        _exit(fstat(fd, &st) == 0 ? 0 : 1);
+    }
+    rc = op == FUSE_FALLOCATE ? fallocate(fd, 0, 0, 4) : fsetxattr(fd, "user.late", "x", 1, 0);
+    require(rc == 0, name);
+    settle();
+    require(waitpid(child, &status, 0) == child && status == 0, "the fstat beside a change");
+    require(fstat(fd, &st) == 0 && st.st_ctime == (time_t)sh->changes, name);
+}
+
+/** An answer of GETATTR that the daemon gave before a change and that comes
+ * after the change's own does not replace the attributes. */
+static void check_older(void)
+{
+    int fd = open(PLACE "/g", O_RDWR);
+
+    require(fd >= 0, "open g to change it");
+    changed_beside(fd, FUSE_FALLOCATE, "the attributes after a fallocate");
+    changed_beside(fd, FUSE_SETXATTR, "the attributes after a setxattr");
+    close(fd);
+    dprintf(1, "fuse cache: attributes from before a change passed\n");
+}
+
 void check_attrs(void)
 {
     check_xattrs();
     check_acl();
     check_files();
     check_created();
+    check_older();
 }

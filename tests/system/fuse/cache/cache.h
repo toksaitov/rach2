@@ -90,6 +90,9 @@ struct shared {
     uint32_t write_flags;    /* the open flags the last WRITE carried */
     uint32_t write_handle;   /* the handle it went through */
     uint32_t writes;         /* the WRITEs of "f" logged below, up to 8 */
+    uint32_t hold_change;    /* hold the next request of this opcode for a GETATTR */
+    uint32_t change_held;    /* it is held */
+    uint32_t changes;        /* the held ones carried out, the change time of "g" */
     uint32_t write_at[8];    /* each one's offset */
     uint32_t write_len[8];   /* and length */
     unsigned char content[FILE_SIZE];
@@ -126,8 +129,14 @@ uint64_t attrs_named(const char *name);
 /** Serve a request of attrs.c's: 1, or 0 for one it does not take. */
 int attrs_serve(const struct fuse_in *in);
 
+/** Hold a change of "g" that init has asked for (`hold_change`) until the next
+ * GETATTR, whose answer, good for long, has the attributes of before it and
+ * goes out only with the request after: 1 when `in` was held, or 0. */
+int attrs_hold(const struct fuse_in *in);
+
 /** Check extended attributes, ACLs from two users and a user namespace
- * across a change of owner, O_TMPFILE, the umask and fallocate. */
+ * across a change of owner, O_TMPFILE, the umask, fallocate and answers of
+ * GETATTR older than a change. */
 void check_attrs(void);
 
 #endif

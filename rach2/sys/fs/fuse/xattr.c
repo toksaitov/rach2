@@ -127,8 +127,8 @@ static int xattr_write(struct fuse_node *n, const char *name, const void *value,
         args.in = name;
         args.len = len;
     }
-    fuse_attr_changed(n);
     rc = fuse_call(fs->conn, value ? FUSE_SETXATTR : FUSE_REMOVEXATTR, n->id, &args);
+    fuse_attr_changed(n); /* after it, for a GETATTR the daemon took before */
     kfree(body);
     if (rc == -ENOSYS) {
         *none = 1;
