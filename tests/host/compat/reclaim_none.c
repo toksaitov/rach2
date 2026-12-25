@@ -128,6 +128,41 @@ __attribute__((weak)) int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t
     return 0;
 }
 
+/** A table's walk finds no page. */
+__attribute__((weak)) uintptr_t shmem_next(struct shmem *sh, uint32_t *pgoff, uint32_t *looks)
+{
+    (void)sh;
+    (void)pgoff;
+    (void)looks;
+    return 0;
+}
+
+/** No entry maps the frame. */
+__attribute__((weak)) int rmap_mapped(uintptr_t phys)
+{
+    (void)phys;
+    return 0;
+}
+
+/** No list has a page, and none lost its last entry. */
+__attribute__((weak)) void lru_counts(struct lru_counts *c)
+{
+    c->unmapped = 0;
+}
+
+/** No group's memory is kept from reclaim. */
+__attribute__((weak)) int mem_frame_protected(uintptr_t phys)
+{
+    (void)phys;
+    return 0;
+}
+
+/** Nothing asks a shrinker. */
+__attribute__((weak)) void mem_shrinker_register(struct mem_shrinker *s)
+{
+    (void)s;
+}
+
 /** No region. */
 __attribute__((weak)) vma_t *vm_find(vm_space_t *vm, uintptr_t addr)
 {

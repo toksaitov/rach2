@@ -969,20 +969,28 @@ static size_t cache_pages(int i)
  * freed objects left mapped (`kheap_reclaimable`), the frames of the buffers
  * kswapd's turn has just freed among them, which only kswapd's call of the
  * heap's shrinker gives back, as Linux's allocator drains its per-CPU lists
- * (drain_all_pages) before it judges zone_reclaimable_pages against min. */
+ * (drain_all_pages) before it judges zone_reclaimable_pages against min. The
+ * pages of mapped files that no entry maps are on no list: those the files hold
+ * beyond what the lists do are counted when the rest is short, since that count
+ * is a walk (`filemap_resident`). */
 static size_t reclaimable_frames(void)
 {
     struct lru_counts c;
-    size_t n;
+    size_t n, listed, held;
     int i;
 
     lru_counts(&c);
     n = c.pages[LRU_INACTIVE_FILE] + c.pages[LRU_ACTIVE_FILE] + kheap_reclaimable();
+    listed = c.pages[LRU_INACTIVE_FILE] + c.pages[LRU_ACTIVE_FILE] + c.pages[LRU_UNEVICTABLE];
     if (lru_anon_reclaimable()) {
         n += c.pages[LRU_INACTIVE_ANON] + c.pages[LRU_ACTIVE_ANON];
     }
     for (i = 0; i < CACHE_SOURCES; i++) {
         n += cache_pages(i);
+    }
+    if (n < wmark_high) {
+        held = filemap_resident();
+        n += held > listed ? held - listed : 0;
     }
     return n;
 }

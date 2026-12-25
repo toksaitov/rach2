@@ -69,7 +69,10 @@
  * Reclaim takes a page out of the file's pages only when nothing but them
  * and the file cache holds its frame once every entry is gone. A page that a
  * fault found and has yet to map stays, so that a write of the file reaches
- * the mapping the fault then makes.
+ * the mapping the fault then makes. A page no entry maps, which the page lists
+ * do not have, leaves through the shrinker of its own: under the file's lock,
+ * taken only when free, and never one that an entry maps, a fault or a device
+ * holds, or a store made dirty until a pass has written it.
  *
  * A pass cleans a page as Linux's write-back does, while a writable mapping
  * lives: it takes write access from the shared mapping's entry, and not a
@@ -335,6 +338,42 @@ int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
     }
     model_page = 0;
     return 1;
+}
+
+/** The walk of a table, whose first page alone the model has: one look at it,
+ * under the file's lock. */
+uintptr_t shmem_next(struct shmem *sh, uint32_t *pgoff, uint32_t *looks)
+{
+    (void)sh;
+    check(file_locked > 0, "a table is walked under the file's lock");
+    if (*pgoff != 0 || *looks == 0 || model_page == 0) {
+        return 0;
+    }
+    --*looks;
+    return model_page;
+}
+
+/** Whether an entry maps the model frame. */
+int rmap_mapped(uintptr_t phys)
+{
+    (void)phys;
+    return reclaim_entries != 0;
+}
+
+/* The frames whose last entry went, and the shrinker that filemap.c made. */
+static uint64_t reclaim_unmapped;
+static struct mem_shrinker *reclaim_shrinker;
+
+/** The lists' events, of which the walk reads one. */
+void lru_counts(struct lru_counts *c)
+{
+    c->unmapped = reclaim_unmapped;
+}
+
+/** Keep the shrinker for the rows. */
+void mem_shrinker_register(struct mem_shrinker *s)
+{
+    reclaim_shrinker = s;
 }
 
 /** Count an eviction remembered. */
@@ -1748,6 +1787,115 @@ static void reclaim_rows(void)
     model_page = 0;
     f->release(f);
     check(maps == NULL && dshare_count == 0, "the release leaves no mapping");
+}
+
+static struct vm_file *writeback_file(struct vfs_mount *mnt, struct open_file *ofd);
+
+/** Have the shrinker look for pages no entry maps, `scan` entries at most, with
+ * the model frame in the file's pages and `held` holders of it besides them:
+ * the frames that came back. */
+static uint32_t idle_gives(uint32_t scan, uint32_t held, int cached, int *same)
+{
+    struct mem_shrink_control sc;
+    uint32_t freed;
+
+    k_memset(&sc, 0, sizeof(sc));
+    sc.want = 32;
+    sc.scan = scan;
+    model_page = MODEL_FRAME;
+    reclaim_cached = cached;
+    reclaim_refs = 1u + reclaim_entries + held + (cached ? 1u : 0u);
+    reclaim_remembered = 0;
+    freed = reclaim_shrinker->scan(reclaim_shrinker, &sc);
+    *same = sc.same;
+    return freed;
+}
+
+/**
+ * The pages no entry maps, in the pages of a file that `f`, a writable shared
+ * mapping of it, still maps elsewhere, as after the unmap of a window over it:
+ * they go back, and each kind that must stay does.
+ */
+static void idle_page_rows(struct vm_file *f)
+{
+    struct dshare *ds = ((struct filemap *)f)->ds;
+    int same;
+
+    ds->sh.held = 1;
+    reclaim_entries = 0;
+    check(idle_gives(16, 0, 0, &same) == 1 && model_page == 0 && reclaim_remembered == 1 && !same &&
+              file_locked == 0 && f->refs == 1,
+          "a page no entry maps goes back while another mapping of its file lives");
+    check(idle_gives(16, 0, 1, &same) == 0 && model_page == 0 && reclaim_refs == 1,
+          "one the file cache holds too stays the cache's alone");
+    reclaim_entries = 1;
+    check(idle_gives(16, 0, 0, &same) == 0 && model_page != 0 && same,
+          "one an entry maps is left to the page lists, and nothing is left to look at");
+    reclaim_entries = 0;
+    check(idle_gives(16, 1, 0, &same) == 0 && model_page != 0,
+          "one a fault found and has yet to map stays");
+    model_pinned = 1;
+    check(idle_gives(16, 0, 0, &same) == 0 && model_page != 0 && !same,
+          "one a device holds stays and is looked at again");
+    model_pinned = 0;
+    file_locked = 1;
+    check(idle_gives(16, 0, 0, &same) == 0 && model_page != 0 && !same && file_locked == 1,
+          "a file whose lock is held is passed over and looked at again");
+    file_locked = 0;
+    check(f->mkwrite(f, 0, MODEL_FRAME) == 0 && dshare_dirty(ds) == 1, "a store marks the page");
+    check(idle_gives(16, 0, 0, &same) == 0 && model_page != 0 && !same && dshare_dirty(ds) == 1,
+          "a dirty page stays until it is written");
+    check(filemap_msync(f, 0) == 0 && dshare_dirty(ds) == 0 && idle_gives(16, 0, 0, &same) == 1 &&
+              model_page == 0,
+          "and goes back once a pass has written it");
+    f->refs = 0;
+    check(idle_gives(16, 0, 0, &same) == 0 && model_page != 0 && f->refs == 0,
+          "a mapping whose last hold has gone is not taken again");
+    f->refs = 1;
+}
+
+/** A walk that stops for its budget goes on from there, and a round is said to
+ * leave nothing to look at only when no page lost its last entry in it. */
+static void idle_walk_rows(void)
+{
+    int same;
+
+    reclaim_entries = 1;
+    (void)idle_gives(16, 0, 0, &same);
+    check(idle_gives(1, 0, 0, &same) == 0 && !same && idle_gives(16, 0, 0, &same) == 0 && same,
+          "a round over two passes ends once every record was looked at");
+    (void)idle_gives(1, 0, 0, &same);
+    reclaim_unmapped++;
+    check(idle_gives(16, 0, 0, &same) == 0 && !same,
+          "one during which a page lost its last entry asks for another");
+    check(idle_gives(16, 0, 0, &same) == 0 && same, "which finds nothing");
+    reclaim_entries = 0;
+    check(idle_gives(1, 0, 0, &same) == 0 && idle_gives(16, 0, 0, &same) == 1,
+          "a pass whose looks run out in a file has the next one go on there");
+}
+
+/** The rows of the shrinker of the pages that no entry maps. */
+static void idle_rows(void)
+{
+    struct vfs_mount disk;
+    struct open_file ofd;
+    struct vm_file *f;
+
+    filemap_init();
+    k_memset(&ofd, 0, sizeof(ofd));
+    model_mount(&disk);
+    f = writeback_file(&disk, &ofd);
+    if (!f || !reclaim_shrinker) {
+        check(0, "reclaim has a shrinker for the pages no entry maps");
+        return;
+    }
+    check(filemap_msync(f, 0) == 0, "the mapping's first store is written");
+    idle_page_rows(f);
+    idle_walk_rows();
+    check(filemap_resident() == 1, "and the pages the files hold are counted");
+    model_page = 0;
+    f->release(f);
+    check(filemap_resident() == 0 && dshare_count == 0, "the release leaves no record");
 }
 
 /** The last mapping of a file goes while a truncation of it sleeps in its
@@ -3231,6 +3379,7 @@ int main(int argc, char **argv)
     disk_fault_rows();
     wait_rows();
     reclaim_rows();
+    idle_rows();
     truncated_record_row();
     writeback_retry_rows();
     writeback_release_rows();

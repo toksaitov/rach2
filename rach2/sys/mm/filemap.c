@@ -200,6 +200,9 @@ struct dshare {
     void *wr_node;
     void *wr_handle;
     uint32_t passes; /* the passes using `wr_handle` now, under `dshare_lock` */
+    /* Its mappings, by their `next`, through one of which reclaim reaches the
+     * file (`idle_record`). Under `dshare_lock`. */
+    struct filemap *first;
     /* The address spaces that may hold writable entries of its pages, the
      * write-back list (`wb_spaces`) of each shared mapping of it through a
      * description open for writing, which a store's fault joins before its
@@ -223,8 +226,8 @@ struct filemap {
      * knows them: `entry`, or the one behind an overlay's file
      * (`overlay_behind`), which the description of `entry` keeps. */
     fd_entry_t *real;
-    struct filemap *next;   /* the next on `maps` */
-    struct filemap **pprev; /* the link on `maps` that points here; NULL off it */
+    struct filemap *next;   /* the next on `maps`, or of the record's (`first`) */
+    struct filemap **pprev; /* the link there that points here; NULL off both */
     struct shmem *sh;
     struct shmem own;
     struct rcu_head rcu; /* frees a record with pages of its own (shmem.h) */
@@ -247,25 +250,20 @@ struct filemap {
 static struct filemap *maps;
 static struct spinlock maps_lock = SPINLOCK_INIT_NAMED("filemap.maps");
 
-/** Put `m` at the head of `maps`. */
-static void maps_add(struct filemap *m)
+/** Put `m` at the head of the list `*head`, under the list's lock. */
+static void link_add(struct filemap **head, struct filemap *m)
 {
-    uint32_t flags = spin_lock_irqsave(&maps_lock);
-
-    m->next = maps;
-    if (maps) {
-        maps->pprev = &m->next;
+    m->next = *head;
+    if (m->next) {
+        m->next->pprev = &m->next;
     }
-    maps = m;
-    m->pprev = &maps;
-    spin_unlock_irqrestore(&maps_lock, flags);
+    *head = m;
+    m->pprev = head;
 }
 
-/** Take `m` off `maps`, if it is on it. */
-static void maps_del(struct filemap *m)
+/** Take `m` off the list it is on, if any, under the list's lock. */
+static void link_del(struct filemap *m)
 {
-    uint32_t flags = spin_lock_irqsave(&maps_lock);
-
     if (m->pprev) {
         *m->pprev = m->next;
         if (m->next) {
@@ -274,6 +272,23 @@ static void maps_del(struct filemap *m)
         m->next = NULL;
         m->pprev = NULL;
     }
+}
+
+/** Put `m` at the head of `maps`. */
+static void maps_add(struct filemap *m)
+{
+    uint32_t flags = spin_lock_irqsave(&maps_lock);
+
+    link_add(&maps, m);
+    spin_unlock_irqrestore(&maps_lock, flags);
+}
+
+/** Take `m` off `maps`, if it is on it. */
+static void maps_del(struct filemap *m)
+{
+    uint32_t flags = spin_lock_irqsave(&maps_lock);
+
+    link_del(m);
     spin_unlock_irqrestore(&maps_lock, flags);
 }
 
@@ -1619,6 +1634,7 @@ static void filemap_release(struct vm_file *f)
                  m->vf.path ? m->vf.path : "a file", rc);
         }
         flags = spin_lock_irqsave(&dshare_lock);
+        link_del(m);
         ds->sh.maps--;
         ds->shared -= m->shared != 0;
         spin_unlock_irqrestore(&dshare_lock, flags);
@@ -1876,6 +1892,7 @@ static struct vm_file *filemap_disk_map(const fd_entry_t *e, int shared)
     struct vfs_mount *base = file->vmnt->bind_of ? file->vmnt->bind_of : file->vmnt;
     int writes = shared && (e->flags & FD_FLAG_WRITE);
     struct filemap *m = filemap_make(e);
+    uint32_t flags;
 
     if (!m) {
         return NULL;
@@ -1896,6 +1913,9 @@ static struct vm_file *filemap_disk_map(const fd_entry_t *e, int shared)
         filemap_release(&m->vf);
         return NULL;
     }
+    flags = spin_lock_irqsave(&dshare_lock);
+    link_add(&m->ds->first, m); /* last, since reclaim may hold it from here on */
+    spin_unlock_irqrestore(&dshare_lock, flags);
     return &m->vf;
 }
 
@@ -2111,6 +2131,21 @@ static int dshare_alone(const struct filemap *m, uint32_t pgoff, uintptr_t phys)
            (refs == 2 && filecache_holds(vfs_mount_base(real->vmnt), real->ino, pgoff, phys));
 }
 
+/** Take the frame `phys`, page `pgoff` of the disk file of `m`, which no entry
+ * maps, out of the file's pages, when nothing but them and the file cache holds
+ * it (`dshare_alone`), and remember its eviction with the marks `bits`: 1 when
+ * the frame went back to the allocator. The caller holds the file's lock and
+ * has found the page clean and not pinned. */
+static int disk_give(struct filemap *m, uint32_t pgoff, uintptr_t phys, uint32_t bits)
+{
+    if (!dshare_alone(m, pgoff, phys) || !shmem_take(&m->ds->sh, pgoff, phys) ||
+        paging_unref_left(phys) != 0) {
+        return 0;
+    }
+    lru_remember(dshare_key(m), pgoff, bits);
+    return 1;
+}
+
 /** `filemap_reclaim` of the frame `phys`, which the first of its entries
  * maps as page `pgoff` of the disk file of `m`, a mapping the caller holds. */
 static int disk_reclaim(struct filemap *m, uint32_t pgoff, uintptr_t phys, int *freed)
@@ -2133,12 +2168,8 @@ static int disk_reclaim(struct filemap *m, uint32_t pgoff, uintptr_t phys, int *
     }
     bits = lru_shadow_bits(phys);
     rc = rmap_unmap_as(phys, paging_take_disk, NULL, held ? NULL : freed);
-    if (rc == RMAP_UNMAPPED && held && dshare_alone(m, pgoff, phys) &&
-        shmem_take(&ds->sh, pgoff, phys)) {
-        if (paging_unref_left(phys) == 0) {
-            lru_remember(dshare_key(m), pgoff, bits);
-            *freed = 1;
-        }
+    if (rc == RMAP_UNMAPPED && held && disk_give(m, pgoff, phys, bits)) {
+        *freed = 1;
     }
     vfs_node_untry(&m->file);
     return rc;
@@ -2355,6 +2386,159 @@ static struct dshare *dshare_walk_next(struct dshare_walk *w)
     }
     spin_unlock_irqrestore(&dshare_lock, flags);
     return ds;
+}
+
+/*
+ * The pages of a disk file that no entry maps any more stay in the file's table
+ * while another mapping of the file lives, as after the unmap of a window over
+ * a large file, or the end of one of the processes that map a library. They are
+ * on none of the page lists, which hold what an entry maps (lru.h), so that
+ * `filemap_reclaim` never sees them, where Linux's page cache has them on its
+ * lists as any other folio. A shrinker of their own walks the tables for them.
+ */
+
+/* Where the walk goes on. Under `dshare_lock`, for a pass at its start and its
+ * end; of two passes at once the later end stands. */
+struct idle_walk {
+    struct dshare_walk records; /* the records still to come */
+    uint64_t made;              /* the number of the one it is in */
+    uint32_t page;              /* and the page there it goes on from */
+    uint32_t left;              /* the frames there still to come */
+    int found;                  /* this round over the records took a page or had to leave one */
+    uint64_t begun;             /* `idle_changes` at the round's start */
+};
+static struct idle_walk idle_next = {DSHARE_WALK_ALL, 0, 0, 0, 1, 0};
+
+/** The frames whose last entry went: without a new one no page has become one
+ * that no entry maps. */
+static uint64_t idle_changes(struct mem_shrinker *s)
+{
+    struct lru_counts c;
+
+    (void)s;
+    lru_counts(&c);
+    return c.unmapped;
+}
+
+/** Take the clean pages no entry maps out of the pages of the disk file of `m`,
+ * whose lock the caller holds, from page `w->page` on, until `want` frames came
+ * back or `*looks` entries were looked at. A dirty one is left to the flusher.
+ * Returns the frames that came back. */
+static uint32_t idle_pages(struct filemap *m, struct idle_walk *w, uint32_t want, uint32_t *looks)
+{
+    uint32_t freed = 0;
+    uintptr_t phys;
+
+    while (freed < want && w->left != 0 && (phys = shmem_next(&m->ds->sh, &w->page, looks)) != 0) {
+        if (rmap_mapped(phys)) {
+            /* the page lists have it */
+        } else if (dshare_stored(m->ds, w->page)) {
+            w->found = 1;
+            writeback_kick_mapped();
+        } else if (frame_pinned(phys) || mem_frame_protected(phys)) {
+            w->found = 1;
+        } else if (disk_give(m, w->page, phys, lru_shadow_bits(phys))) {
+            w->found = 1;
+            freed++;
+        }
+        w->left--;
+        w->page++;
+    }
+    return freed;
+}
+
+/**
+ * `idle_pages` of the record `ds`, through one of its mappings, which this
+ * holds meanwhile, as `filemap_reclaim` does, since it keeps the file's node,
+ * and under the file's lock, taken only when free. A record with no mapping has
+ * the dirty pages its last one left, and goes with them.
+ */
+static uint32_t idle_record(struct dshare *ds, struct idle_walk *w, uint32_t want, uint32_t *looks)
+{
+    struct filemap *m;
+    uint32_t freed = 0, flags;
+
+    flags = spin_lock_irqsave(&dshare_lock);
+    for (m = ds->first; m && !vm_file_tryget(&m->vf); m = m->next) {
+    }
+    spin_unlock_irqrestore(&dshare_lock, flags);
+    if (!m) {
+        return 0;
+    }
+    if (vfs_node_trylock(&m->file)) {
+        freed = idle_pages(m, w, want, looks);
+        vfs_node_untry(&m->file);
+    } else {
+        w->found = 1;
+    }
+    mm_file_put_async(&m->vf);
+    return freed;
+}
+
+/** The shrinker's `scan`: one pass, from where the last one ended, over at most
+ * `sc->scan` entries and records. `sc->same` is set by the pass that ends a
+ * round which found nothing to take and during which no page lost its last
+ * entry. Neither sleeps nor waits for a lock. */
+static uint32_t idle_scan(struct mem_shrinker *s, struct mem_shrink_control *sc)
+{
+    static const struct dshare_walk all = DSHARE_WALK_ALL;
+    uint32_t looks = sc->scan, freed = 0, flags;
+    struct idle_walk w;
+    struct dshare *ds;
+
+    flags = spin_lock_irqsave(&dshare_lock);
+    w = idle_next;
+    spin_unlock_irqrestore(&dshare_lock, flags);
+    while (freed < sc->want && looks != 0) {
+        ds = dshare_walk_next(&w.records);
+        if (!ds) {
+            sc->same = !w.found && w.begun == idle_changes(s);
+            w.records = all;
+            w.made = 0;
+            w.found = 0;
+            w.begun = idle_changes(s);
+            break;
+        }
+        looks--;
+        if (ds->made != w.made) {
+            w.made = ds->made;
+            w.page = 0;
+            w.left = ds->sh.held;
+        }
+        freed += idle_record(ds, &w, sc->want - freed, &looks);
+        if (freed >= sc->want || looks == 0) {
+            w.records.below = ds->made + 1u; /* the rest of its table */
+        }
+        dshare_unref(ds);
+    }
+    flags = spin_lock_irqsave(&dshare_lock);
+    idle_next = w;
+    spin_unlock_irqrestore(&dshare_lock, flags);
+    sc->scanned = sc->scan - looks;
+    return freed;
+}
+
+static struct mem_shrinker idle_shrinker =
+    MEM_SHRINKER_INIT("unmapped", NULL, idle_scan, idle_changes);
+
+void filemap_init(void)
+{
+    mem_shrinker_register(&idle_shrinker);
+}
+
+size_t filemap_resident(void)
+{
+    const struct dshare *ds;
+    uint32_t i, flags = spin_lock_irqsave(&dshare_lock);
+    size_t n = 0;
+
+    for (i = 0; i < DSHARE_BUCKETS; i++) {
+        for (ds = dshares[i]; ds; ds = ds->next) {
+            n += *(const volatile uint32_t *)&ds->sh.held;
+        }
+    }
+    spin_unlock_irqrestore(&dshare_lock, flags);
+    return n;
 }
 
 int filemap_sync_mount(struct vfs_mount *mnt)

@@ -182,6 +182,12 @@ void lru_counts(struct lru_counts *c)
     k_memset(c, 0, sizeof(*c));
 }
 
+/** No file has pages in memory. */
+size_t filemap_resident(void)
+{
+    return 0;
+}
+
 /** Nothing, from empty lists. */
 uint32_t lru_shrink(uint32_t want, uint32_t file, uint32_t scan, int give_way, uint32_t *scanned)
 {

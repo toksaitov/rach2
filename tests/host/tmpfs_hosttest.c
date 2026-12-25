@@ -1827,6 +1827,36 @@ static void adopted_run(void)
 }
 
 /**
+ * The walk of the pages a table holds (`shmem_next`) finds each with a frame,
+ * passes a leaf the table lacks with one look, stops at the page it goes on
+ * from when it has no look left, and answers 0 with looks left at the table's
+ * end.
+ */
+static void next_frame(void)
+{
+    struct shmem sh;
+    uintptr_t near = alloc_user_frame(), far = alloc_user_frame();
+    uint32_t at = 0, looks = 4, last = 3u * SHMEM_LEAF + 1u;
+
+    k_memset(&sh, 0, sizeof(sh));
+    shmem_init(&sh);
+    CHECK(shmem_next(&sh, &at, &looks) == 0 && at == 0 && looks == 4);
+    CHECK(shmem_adopt(&sh, 2, near) == near && shmem_adopt(&sh, last, far) == far);
+    CHECK(shmem_next(&sh, &at, &looks) == near && at == 2 && looks == 1);
+    at++;
+    CHECK(shmem_next(&sh, &at, &looks) == 0 && at == 4 && looks == 0);
+    looks = 2u * SHMEM_LEAF;
+    CHECK(shmem_next(&sh, &at, &looks) == far && at == last);
+    CHECK(looks == 2u * SHMEM_LEAF - (SHMEM_LEAF - 4u) - 2u - 2u);
+    at++;
+    CHECK(shmem_next(&sh, &at, &looks) == 0 && at == sh.npages && looks != 0);
+    free_frame(near);
+    free_frame(far);
+    shmem_free(&sh);
+    CHECK(frames_in_use() == 0);
+}
+
+/**
  * Mount with mode= and size= and check the root's mode and links, mount
  * again with no options, whose root is 01777, and run the rows on that
  * mount, but for the last, whose names need a mount of more inodes. Returns
@@ -1837,6 +1867,7 @@ int main(void)
     struct vfs_stat st;
 
     adopted_run();
+    next_frame();
     CHECK(tmpfs_mount(&mnt, NULL, 0, "size=1m,mode=0755") == 0);
     CHECK(tmpfs_getattr(&mnt, mnt.root, &st) == 0 && st.mode == (T_IFDIR | 0755u) && st.nlink == 2);
     tmpfs_unmount(&mnt);

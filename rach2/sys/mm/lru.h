@@ -4,12 +4,13 @@
  * ones least used.
  *
  * A frame joins a list when a user entry first maps it, by way of its
- * processor's batch (`lru_add`), and leaves when the last one goes (rmap.h),
- * but for a page of a file in memory that may go to
- * swap, which is on a list while its file holds it (`lru_hold`): a
- * swap-backed frame, anonymous memory, a private
- * copy or a page of a file in memory, joins the inactive anonymous list,
- * and a page of a file on a disk the inactive file list, as Linux 6.12
+ * processor's batch (`lru_add`), and leaves when the last one goes (rmap.h).
+ * A page of a file in memory that may go to swap is on a list while its file
+ * holds it (`lru_hold`), and a page of an ext2 file that no entry maps is on
+ * none, but goes back by a shrinker of filemap.c's (`filemap_init`). A
+ * swap-backed frame, anonymous memory, a private copy or a page of a file in
+ * memory, joins the inactive anonymous list, and a page of a file on a disk the
+ * inactive file list, as Linux 6.12
  * adds a new folio to its inactive list. A frame that becomes a private copy
  * where it stands moves to the anonymous list of the same age.
  *

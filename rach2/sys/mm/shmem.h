@@ -287,6 +287,15 @@ uint32_t shmem_adopt_run(struct shmem *sh, uint32_t first, uint32_t which, uintp
  */
 int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t phys);
 
+/**
+ * Find the first page from `*pgoff` on that has a frame, for a walk of the
+ * table of a disk file, whose lock the caller holds: the frame, with the page
+ * in `*pgoff`, or 0 at the table's end or once `*looks` entries were looked at.
+ * Each entry, or leaf the table lacks, takes one off `*looks`, and `*pgoff` is
+ * where the walk goes on.
+ */
+uintptr_t shmem_next(struct shmem *sh, uint32_t *pgoff, uint32_t *looks);
+
 /** Give every page of [off, off + len) a frame, zeroed where there was none,
  * as fallocate(2) does, and leave the size as it is, giving way after every
  * SHMEM_LEAF pages; 0, or -ENOSPC when a

@@ -1061,6 +1061,24 @@ int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
     return took;
 }
 
+uintptr_t shmem_next(struct shmem *sh, uint32_t *pgoff, uint32_t *looks)
+{
+    uint32_t flags = spin_lock_irqsave(&sh->lock);
+    uintptr_t phys = 0;
+
+    while (phys == 0 && *looks != 0 && *pgoff < sh->npages) {
+        const uintptr_t *e = slot(sh, *pgoff);
+
+        phys = e && !IS_SWAP(*e) ? *e : 0;
+        if (phys == 0) {
+            *pgoff = e ? *pgoff + 1u : (*pgoff | (SHMEM_LEAF - 1u)) + 1u;
+        }
+        --*looks;
+    }
+    spin_unlock_irqrestore(&sh->lock, flags);
+    return phys;
+}
+
 int shmem_allocate(struct shmem *sh, uint64_t off, uint64_t len)
 {
     uint32_t i, last;

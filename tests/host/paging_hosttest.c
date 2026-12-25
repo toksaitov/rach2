@@ -702,6 +702,10 @@ void lru_init(size_t frames)
     (void)frames;
 }
 
+/** Nothing: the test keeps no file's pages. */
+void filemap_init(void)
+{}
+
 /** Nothing: the test keeps no page lists. */
 void lru_make_anon(uintptr_t phys)
 {

@@ -151,6 +151,18 @@ int filemap_disk_pages(const struct vm_file *f);
  */
 int filemap_reclaim(uintptr_t phys, int *freed);
 
+/** Have reclaim ask the ext2 files' pages in memory for those that no entry
+ * maps any more, which the page lists do not hold (lru.h), before it asks the
+ * lists: the shrinker `unmapped`, which takes such a page out of the file's
+ * pages, once clean, under the same rules as `filemap_reclaim`. Called once at
+ * boot, after `lru_init`. */
+void filemap_init(void);
+
+/** The frames that ext2 files' pages in memory hold, mapped or not. A walk of
+ * every such file, for reclaim's rare question what it could still give back.
+ * Any context. */
+size_t filemap_resident(void);
+
 /** Whether the file `ino` of `mnt` has resident pages for any private or shared
  * mapping, or dirty pages its last mapping left, which descriptor writes must
  * update and fsync writes (`filemap_sync_file`). Asked under the file's lock
