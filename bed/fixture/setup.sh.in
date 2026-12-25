@@ -4,8 +4,9 @@
 # @SNAPSHOT@, the package list in place of @PACKAGES@ and the guest's vtest
 # port in place of @PORT@. It points apt at Debian's snapshot of that date,
 # installs the packages, adds the services that serve vtest over TCP from
-# every later boot, turns cloud-init off so that every later boot is the
-# same, and reports on the serial console, which vtest-guest.sh reads.
+# every later boot, takes systemd's time limits away, turns cloud-init off so
+# that every later boot is the same, and reports on the serial console, which
+# vtest-guest.sh reads.
 set -eu
 
 say()
@@ -142,6 +143,16 @@ ExecStart=/usr/local/sbin/vtest-ready
 WantedBy=multi-user.target
 UNIT
 systemctl enable vtest-server.service vtest-tcp.service vtest-ready.service
+
+# Under Rach2's KVM on a loaded host the disk of /boot/efi can come later than
+# the 90 s systemd waits for a device by default, and Debian then stops in
+# emergency mode, waiting for a key.
+mkdir -p /etc/systemd/system.conf.d
+cat > /etc/systemd/system.conf.d/rach2.conf <<'CONF'
+[Manager]
+DefaultTimeoutStartSec=infinity
+DefaultDeviceTimeoutSec=infinity
+CONF
 
 touch /etc/cloud/cloud-init.disabled
 for p in virgl-server libgl1-mesa-dri socat; do
