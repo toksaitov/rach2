@@ -247,7 +247,8 @@ class Image:
             struct.pack_into(">IIII", block, 12, target & 0xFFFFFFFF, flags, target >> 32, crc)
         else:
             struct.pack_into(">IHHI", block, 12, target & 0xFFFFFFFF, 0, flags, target >> 32)
-        block[12 + (16 if self.sealed else 12):][:16] = uuid
+        at = 12 + (16 if self.sealed else 12)
+        block[at:at + 16] = uuid
         blocks += [seal(block, BLOCK - 4)] + [bytes(data)] * (1 + more) + [seal(head(2), 16)]
         for k, block in enumerate(blocks):
             at = self.block(JOURNAL, 1 + k)
