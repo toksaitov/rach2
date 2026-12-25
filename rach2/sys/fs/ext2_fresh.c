@@ -394,17 +394,19 @@ int ext2_fresh_end(struct ext2_mount *em, struct ext2_node *n)
 }
 
 /** `ext2_fresh_end` for a caller that is not admitted yet and holds no handle,
- * before it names `n` anew. The caller may hold `n`'s lock. A failure is left
- * for the file's next `fsync` to meet. */
-void ext2_fresh_place(struct ext2_mount *em, struct ext2_node *n)
+ * before it names `n` anew, which it does not after an error: the name could be
+ * on the disk without the data. The caller may hold `n`'s lock. 0, also on a
+ * mount that does not write, where no name changes; or -errno. */
+int ext2_fresh_place(struct ext2_mount *em, struct ext2_node *n)
 {
+    int rc = 0;
+
     if (n->fresh) {
         ext2_em_enter_node(em, n);
-        if (ext2_writes(em)) {
-            (void)ext2_fresh_end(em, n);
-        }
+        rc = ext2_writes(em) ? ext2_fresh_end(em, n) : 0;
         ext2_em_finish_node(em, n);
     }
+    return rc;
 }
 
 /**

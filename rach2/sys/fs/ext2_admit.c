@@ -455,9 +455,11 @@ static int admit_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
 static int admit_rename(struct vfs_mount *mnt, void *olddir, const char *oldname, void *newdir,
                         const char *newname)
 {
-    int tries = 0, rc;
+    int tries = 0, rc = ext2_rename_place(mnt, olddir, oldname, newdir, newname, 0);
 
-    ext2_rename_place(mnt, olddir, oldname, newdir, newname);
+    if (rc != 0) {
+        return rc;
+    }
     names_begin(ext2_em_of(mnt));
     do {
         rc = ext2_rename(mnt, olddir, oldname, newdir, newname);
@@ -471,10 +473,10 @@ static int admit_rename(struct vfs_mount *mnt, void *olddir, const char *oldname
 static int admit_rename_flags(struct vfs_mount *mnt, void *olddir, const char *oldname,
                               void *newdir, const char *newname, uint32_t flags)
 {
-    int tries = 0, rc;
+    int tries = 0, rc = ext2_rename_place(mnt, olddir, oldname, newdir, newname, flags);
 
-    if (!(flags & VFS_RENAME_EXCHANGE)) {
-        ext2_rename_place(mnt, olddir, oldname, newdir, newname);
+    if (rc != 0) {
+        return rc;
     }
     names_begin(ext2_em_of(mnt));
     do {
@@ -485,12 +487,15 @@ static int admit_rename_flags(struct vfs_mount *mnt, void *olddir, const char *o
 }
 
 /** The `link` of `vfs_ops`: `ext2_link`, admitted (`names_begin`), after the
- * file's fresh blocks, so that no commit has the name without its data. */
+ * file's fresh blocks, so that no commit has the name without its data. It
+ * fails when they are not told (`ext2_fresh_place`). */
 static int admit_link(struct vfs_mount *mnt, void *dir, const char *name, void *node)
 {
-    int tries = 0, rc;
+    int tries = 0, rc = ext2_fresh_place(ext2_em_of(mnt), node);
 
-    ext2_fresh_place(ext2_em_of(mnt), node);
+    if (rc != 0) {
+        return rc;
+    }
     names_begin(ext2_em_of(mnt));
     do {
         rc = ext2_link(mnt, dir, name, node);
