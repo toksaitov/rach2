@@ -1137,6 +1137,8 @@ int ext2_dir_find(struct ext2_mount *em, struct ext2_node *d, const char *name, 
 
     m.name = name;
     m.room = 0;
+    m.at = 0;
+    m.prev = 0;
     return dir_found(&m, dir_search(em, d, 0, &m), at, prev_at, sc);
 }
 
@@ -1156,6 +1158,8 @@ int ext2_dir_find_from(struct ext2_mount *em, struct ext2_node *d, const char *n
 
     m.name = name;
     m.room = 0;
+    m.at = 0;
+    m.prev = 0;
     if (ext4_dir_indexed(em, d)) {
         ext2_window_open(&w, WINDOW_SHARE | WINDOW_COPY);
         got = dir_find_block(em, d, &w, 0, start, &m);
