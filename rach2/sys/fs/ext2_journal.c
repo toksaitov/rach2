@@ -154,10 +154,11 @@ static int past_flush(void *arg)
 /**
  * The `write` of a replay, into the cache, as Linux's `do_one_pass` marks the
  * block dirty: a block that several transactions changed is written once, and
- * the next sync writes in the disk's order and joins neighbours, where a log
- * has them in the order of its transactions. Past half the cache the blocks go
- * to the disk, so that no victim is written alone. The replay reads nothing it
- * has written, and its caller drops the cache's blocks after it.
+ * the next sync writes in the disk's order, several writes at once, and joins
+ * neighbours, where a log has them in the order of its transactions. Past half
+ * the cache the blocks go to the disk, so that no victim is written alone. The
+ * replay reads nothing it has written, and its caller drops the cache's blocks
+ * after it.
  */
 static int replay_write(void *arg, uint64_t blk, const uint8_t *from)
 {
@@ -181,7 +182,7 @@ static int replay_write(void *arg, uint64_t blk, const uint8_t *from)
         at += n;
         left -= n;
     }
-    return bcache_dirty_count() > bcache_capacity() / 2 ? bcache_sync_unflushed(em->dev) : 0;
+    return bcache_dirty_count() > bcache_capacity() / 2 ? bcache_sync_several(em->dev) : 0;
 }
 
 /** The `flush` of a replay: what `replay_write` left in the cache, then the
@@ -189,7 +190,7 @@ static int replay_write(void *arg, uint64_t blk, const uint8_t *from)
 static int replay_flush(void *arg)
 {
     block_device_t *dev = ((const struct ext2_mount *)arg)->dev;
-    int rc = bcache_sync_unflushed(dev), flushed = block_flush(dev);
+    int rc = bcache_sync_several(dev), flushed = block_flush(dev);
 
     return rc != 0 ? rc : flushed;
 }
