@@ -2148,10 +2148,10 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # finds clean and in which every synced file has its bytes and no file
 # another's; the same judge held against four built-in faults, a revoke
 # ignored, a transaction taken without its commit and each of a checkpoint's
-# two flushes lost, all of which it must find; an ext2 volume and an ext3 one
-# written by Linux and by Rach2 in turn; volumes of ext2, ext3 and ext4, with
-# each feature of ext4 alone among them, that one of the two fills, cuts and
-# empties and in which both must see the same after each, among them a
+# two flushes lost, all of which it must find; an ext2 volume, an ext3 one and
+# an ext4 one written by Linux and by Rach2 in turn; volumes of ext2, ext3 and
+# ext4, with each feature of ext4 alone among them, that one of the two fills,
+# cuts and empties and in which both must see the same after each, among them a
 # directory of 65,301 others and a volume of 20 TiB with files and swap files
 # past block 2^32; small volumes of ext4, each broken in one place with right
 # checksums behind it, which Rach2 must refuse, only read, or serve but for the
