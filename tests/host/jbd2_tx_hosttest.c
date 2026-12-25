@@ -980,6 +980,12 @@ static void room_row(void)
     start(&h, most, 0);
     CHECK(J.most == 20, "half of the new share is %u", (unsigned)J.most);
     jbd2_stop(&h);
+    (void)commit();
+    cache_share = 80; /* and unmounted */
+    CHECK(jbd2_start(&J, &h, 30, 0) == 0, "a handle that fits a share that has grown again");
+    if (h.tx) {
+        jbd2_stop(&h);
+    }
     end();
 
     begin(1024, 256, 1024, BLOCKS);

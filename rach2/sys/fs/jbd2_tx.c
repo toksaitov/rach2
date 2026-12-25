@@ -367,17 +367,23 @@ static void handle_fault(const struct jbd2_handle *h, const char *what)
 #endif
 }
 
-/** A record for a new transaction of `j`, or NULL, with `j->most` read again
- * for it: the journal's share of the cache shrinks when another volume with a
- * journal is mounted. The cache is asked before `j->lock`, which comes after
- * its locks. */
-static struct jbd2_tx *spare_tx(struct jbd2 *j)
+/** Set `j->most` again: the journal's share of the cache shrinks when another
+ * volume with a journal is mounted, and grows when one is unmounted. The cache
+ * is asked before `j->lock`, which comes after its locks. */
+static void most_again(struct jbd2 *j)
 {
     uint32_t share = bcache_journal_share();
     uint32_t flags = spin_lock_irqsave(&j->lock);
 
     most_set(j, share);
     spin_unlock_irqrestore(&j->lock, flags);
+}
+
+/** A record for a new transaction of `j`, or NULL, with `j->most` set again for
+ * it. */
+static struct jbd2_tx *spare_tx(struct jbd2 *j)
+{
+    most_again(j);
     return kzalloc(sizeof(struct jbd2_tx));
 }
 
@@ -397,6 +403,9 @@ int jbd2_start(struct jbd2 *j, struct jbd2_handle *h, uint32_t blocks, uint32_t 
 
     k_memset(h, 0, sizeof(*h));
     h->j = j;
+    if (jbd2_tx_cost(j, blocks, revokes) > j->most) {
+        most_again(j);
+    }
     if (jbd2_tx_cost(j, blocks, revokes) > j->most) {
         return too_large(j, blocks, revokes);
     }

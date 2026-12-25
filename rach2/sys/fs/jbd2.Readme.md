@@ -72,7 +72,7 @@ A metadata block that is freed may next be a file's data, which no log has. A re
 
 Two rules are kept when a handle opens, so that nothing has to be waited for later:
 
-* **A transaction fits in the log and in the cache.** It takes at most a quarter of the journal, and at most half of the buffers the journal may keep, since the committing and the running one keep theirs at once. The journal asks for its share again at each new transaction (`bcache_journal_share`), since a third volume with a journal takes a part of it. The descriptors, the revoke blocks and the commit block count.
+* **A transaction fits in the log and in the cache.** It takes at most a quarter of the journal, and at most half of the buffers the journal may keep, since the committing and the running one keep theirs at once. The journal asks for its share again at each new transaction, and before it refuses a handle as too large (`bcache_journal_share`), since a third volume with a journal takes a part of it and gives that back at its unmount. The descriptors, the revoke blocks and the commit block count.
 * **A commit finds its blocks of the log free.** A handle opens only when the free part of the log holds all that the running transaction may come to, and what the committing one has yet to take. A commit that had to wait for a checkpoint might wait for ever, since a block that a younger transaction has changed goes to its place only after that one's commit.
 
 `jbd2_start` waits for both: it asks for the commit of a full transaction, or for free blocks of the log. A handle that is open may not wait for a commit, which waits for it, and so `jbd2_extend` never does.
