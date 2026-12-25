@@ -404,8 +404,7 @@ static int new_make(struct ext2_mount *em, const struct ext2_node *dir, int stor
             new_tree(em, n);
         }
         rc = store ? ext2_inode_write(em, n, 1, WRITE_THROUGH)
-                   : ext2_write_bytes(em, ext2_inode_offset(em, n->ino), 0, em->inode_size,
-                                      WRITE_THROUGH | WRITE_KIND(READ_SLOT));
+                   : ext2_slot_clear(em, n->ino, 0, WRITE_THROUGH);
         if (rc != 0) {
             ext2_inode_bit_free(em, n->ino, is_dir);
         }

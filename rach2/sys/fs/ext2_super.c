@@ -1358,6 +1358,15 @@ static const char *plain_why(const struct ext2_mount *em, int logged, int ext4)
     return em->block_size != 4096 ? "a block size below 4096 cannot be written in order" : 0;
 }
 
+/** The reason to only read a volume whose journal is used, or NULL. */
+static const char *logged_why(const struct ext2_mount *em)
+{
+    if (em->csum.on) {
+        return "metadata_csum is only read so far";
+    }
+    return em->blocks > 0xFFFFFFFFu ? "a volume of 2^32 blocks is only read so far" : 0;
+}
+
 /**
  * Judge the features of the superblock `sb` for the type of the mount, asked
  * for with `flags`, and set whether it goes by the volume's journal
@@ -1403,10 +1412,8 @@ static int features_judge(struct ext2_mount *em, const uint8_t *sb, uint32_t fla
         features_name(sb, 0, ro_compat, names);
         klog(KLOG_WARN, "ext2", "features that are read and not written: %s", names);
         *why = "a feature that is read and not written";
-    } else if (!em->log.used) {
-        *why = plain_why(em, logged, ext4);
-    } else if (ext4) {
-        *why = "ext4 is only read so far";
+    } else {
+        *why = em->log.used ? logged_why(em) : plain_why(em, logged, ext4);
     }
     return 0;
 }

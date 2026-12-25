@@ -60,8 +60,9 @@
  *   volume's state, and `e2fsck` finds no fault then but the orphans, whose
  *   list neither it nor a mount goes by any more.
  *
- * The groups run alone with --NAME-only: life, again, held, abort and options.
- * The test includes no hosted header, as ext2_hosttest.c does not.
+ * The groups run alone with --NAME-only: life, life-orphan, again, held, abort,
+ * options, and of volumes with the features of ext4 four, four-small, each and
+ * busy. The test includes no hosted header, as ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/block/disk.h"
 #include "../../rach2/sys/fs/ext2.h"
@@ -342,18 +343,41 @@ static uint32_t v_block(const uint8_t *v)
 static uint8_t *v_inode(uint8_t *v, uint32_t ino)
 {
     uint32_t bs = v_block(v), ipg = rd32(v + SB + 40), g = (ino - 1) / ipg;
-    const uint8_t *gd = v + (uint64_t)(rd32(v + SB + 20) + 1) * bs + g * 32;
+    uint32_t wide = rd32(v + SB + 96) & 0x80 ? rd16(v + SB + 254) : 32;
+    const uint8_t *gd = v + (uint64_t)(rd32(v + SB + 20) + 1) * bs + g * wide;
 
     return v + (uint64_t)rd32(gd + 8) * bs + (uint64_t)((ino - 1) % ipg) * rd16(v + SB + 88);
 }
 
-/** The block of the volume `v` that has block `i` of inode `ino`, through the
- * inode, one pointer block or two; 0 for a hole. */
+/** The block of the volume `v` that has block `i` of the extent tree whose node
+ * is at `node`; 0 for a hole. */
+static uint32_t v_extent(const uint8_t *v, const uint8_t *node, uint32_t i)
+{
+    const uint8_t *e = 0;
+    uint32_t k, depth = rd16(node + 6);
+
+    for (k = 0; k < rd16(node + 2) && rd32(node + 12 + k * 12) <= i; k++) {
+        e = node + 12 + k * 12;
+    }
+    if (!e) {
+        return 0;
+    }
+    if (depth > 0) {
+        return v_extent(v, v + (uint64_t)rd32(e + 4) * v_block(v), i);
+    }
+    return i - rd32(e) < rd16(e + 4) ? rd32(e + 8) + (i - rd32(e)) : 0;
+}
+
+/** The block of the volume `v` that has block `i` of inode `ino`, by its tree,
+ * or through the inode, one pointer block or two; 0 for a hole. */
 static uint32_t v_map(uint8_t *v, uint32_t ino, uint32_t i)
 {
     const uint8_t *slot = v_inode(v, ino) + 40;
     uint32_t bs = v_block(v), per = bs / 4, map;
 
+    if (rd32(slot - 8) & 0x80000) {
+        return v_extent(v, slot, i);
+    }
     if (i < 12) {
         return rd32(slot + i * 4);
     }
@@ -382,12 +406,15 @@ static int v_needs(const uint8_t *v)
 
 /* ---- volumes ---- */
 
-/* The kinds of volume the rows run on. */
+/* The kinds of volume the rows run on. One with `group`, the blocks of a group,
+ * has the `features` and no others, and with `flex` as many groups in a
+ * flexible one; the others have those of ext3 or ext2, and `features` more. */
 struct shape {
     const char *name;
     int block, mib;
     const char *features;
     const struct vfs_type *type;
+    int group, flex;
 };
 static const struct shape shapes[] = {
     {"1 KiB", 1024, 8, "^resize_inode", &vfs_ext3_type},
@@ -398,6 +425,26 @@ static const struct shape shapes[] = {
 #define SHAPES 4 /* those with a journal */
 static const struct shape plain[] = {{"4 KiB, no journal", 4096, 10, 0, &vfs_ext2_type},
                                      {"4 KiB, no journal, as ext4", 4096, 10, 0, &vfs_ext4_type}};
+
+/* Volumes with the features of ext4: each alone, and all that mke2fs gives a
+ * volume by default. */
+#define PLAIN "has_journal,ext_attr,dir_index,filetype,sparse_super,large_file"
+#define ALL   PLAIN ",extent,huge_file,flex_bg,64bit,dir_nlink,extra_isize,orphan_file"
+static const struct shape fours[] = {
+    {"all", 4096, 16, ALL, &vfs_ext4_type, 512, 4},
+    {"all, 1 KiB", 1024, 12, ALL ",resize_inode", &vfs_ext4_type, 1024, 4},
+    {"all, 2 KiB", 2048, 12, ALL, &vfs_ext4_type, 1024, 2},
+    {"extent", 4096, 16, PLAIN ",extent", &vfs_ext4_type, 512, 0},
+    {"64bit", 4096, 16, PLAIN ",64bit,extent", &vfs_ext4_type, 512, 0},
+    {"64bit, 1 KiB", 1024, 12, PLAIN ",64bit,extent", &vfs_ext4_type, 1024, 0},
+    {"flex_bg", 4096, 16, PLAIN ",flex_bg", &vfs_ext4_type, 512, 4},
+    {"flex_bg, 1 KiB", 1024, 12, PLAIN ",flex_bg,resize_inode", &vfs_ext4_type, 1024, 2},
+    {"huge_file", 4096, 16, PLAIN ",huge_file", &vfs_ext4_type, 512, 0},
+    {"extra_isize", 4096, 16, PLAIN ",extra_isize,dir_nlink", &vfs_ext4_type, 512, 0},
+    {"sparse_super2", 4096, 16, "has_journal,filetype,extent,sparse_super2", &vfs_ext4_type, 512,
+     0},
+};
+#define FOURS ((int)(sizeof(fours) / sizeof(fours[0])))
 
 /** Read the file `path` whole into new memory, its length into `*bytes`. */
 static uint8_t *image_read(const char *path, uint64_t *bytes)
@@ -456,37 +503,45 @@ static const char *fsck(const uint8_t *v, const char *how, int *rc)
 static uint8_t *volume_make(const struct shape *s)
 {
     const char *path = fix_path("made.img");
-    char bs[16], size[16], out[2048];
-    const char *argv[] = {host_tool_path("mke2fs"),
-                          "-q",
-                          "-F",
-                          "-t",
-                          s->features ? "ext3" : "ext2",
-                          "-b",
-                          bs,
-                          "-O",
-                          s->features ? s->features : "^resize_inode",
-                          "-I",
-                          "256",
-                          "-N",
-                          "128",
-                          "-m",
-                          "0",
-                          s->features ? "-J" : "-q",
-                          !s->features       ? "-q"
-                          : s->block == 1024 ? "size=1"
-                                             : "size=4",
-                          path,
-                          size,
-                          0};
+    char bs[16], size[16], group[16], flex[16], features[256], out[2048];
+    const char *argv[32];
     uint8_t *v;
     uint32_t i, k, sectors = (uint32_t)s->block / 512;
+    int n = 0;
 
     snprintf(bs, sizeof(bs), "%d", s->block);
     snprintf(size, sizeof(size), "%dM", s->mib);
+    snprintf(group, sizeof(group), "%d", s->group);
+    snprintf(flex, sizeof(flex), "%d", s->flex);
+    snprintf(features, sizeof(features), "%s%s", s->group ? "none," : "",
+             s->features ? s->features : "^resize_inode");
+    argv[n++] = host_tool_path("mke2fs");
+    argv[n++] = "-qF";
+    argv[n++] = s->group ? "-text4" : s->features ? "-text3" : "-text2";
+    argv[n++] = "-b";
+    argv[n++] = bs;
+    argv[n++] = "-O";
+    argv[n++] = features;
+    argv[n++] = "-I256";
+    argv[n++] = s->group ? "-N512" : "-N128";
+    argv[n++] = "-m0";
+    if (s->features) {
+        argv[n++] = s->block == 1024 ? "-Jsize=1" : s->block == 2048 ? "-Jsize=2" : "-Jsize=4";
+    }
+    if (s->group) {
+        argv[n++] = "-g";
+        argv[n++] = group;
+    }
+    if (s->flex) {
+        argv[n++] = "-G";
+        argv[n++] = flex;
+    }
+    argv[n++] = path;
+    argv[n++] = size;
+    argv[n] = 0;
     remove(path);
     if (host_command(argv, 0, 0, out, sizeof(out)) != 0) {
-        printf("ext2_journal_hosttest: mke2fs failed: %s\n", out);
+        printf("ext2_journal_hosttest: mke2fs failed for %s: %s\n", s->name, out);
         exit(1);
     }
     v = image_read(path, &disk_bytes);
@@ -1042,7 +1097,19 @@ static void life(const struct vfs_type *type)
     }
 }
 
-/** A life on each shape, with a stop at each of its writes, and on a volume
+/** A life on the shape `s`, with a stop at each of its writes. */
+static void life_stopped(const struct shape *s)
+{
+    uint8_t *made = volume_make(s);
+
+    memset(known, 0, sizeof(known));
+    row_begin(made, s->name);
+    life(s->type);
+    past_judge(made);
+    free(made);
+}
+
+/** A life with its stops on the shapes without an orphan file, and on a volume
  * with no journal, whose stops are ext2_hosttest.c's, one that ends well. */
 static void life_rows(void)
 {
@@ -1063,14 +1130,216 @@ static void life_rows(void)
         went(volume_unmount(), "its unmount");
         free(made);
     }
+    for (i = 0; i < 2; i++) {
+        life_stopped(&shapes[i]);
+    }
+}
 
-    for (i = 0; i < SHAPES; i++) {
-        uint8_t *made = volume_make(&shapes[i]);
+/** The same on the shapes with an orphan file. */
+static void life_orphan_rows(void)
+{
+    int i;
+
+    for (i = 2; i < SHAPES; i++) {
+        life_stopped(&shapes[i]);
+    }
+}
+
+/* ---- volumes with the features of ext4 ---- */
+
+/** A life with its stops on a volume with every feature, of 4 KiB blocks. */
+static void four_rows(void)
+{
+    life_stopped(&fours[0]);
+}
+
+/** The same with blocks of 1 KiB, where the superblock has a block of its own
+ * and a buffer has four of the volume's. */
+static void four_small_rows(void)
+{
+    life_stopped(&fours[1]);
+}
+
+/** A life without stops on each of the other shapes. */
+static void each_rows(void)
+{
+    int i, rc;
+
+    for (i = 2; i < FOURS; i++) {
+        uint8_t *made = volume_make(&fours[i]);
+        const char *said;
 
         memset(known, 0, sizeof(known));
-        row_begin(made, shapes[i].name);
-        life(shapes[i].type);
-        past_judge(made);
+        row_begin(made, fours[i].name);
+        recording = 0;
+        life(fours[i].type);
+        said = fsck(disk, "-fn", &rc);
+        check(rc == 0, "e2fsck says %d: %.250s", rc, said);
+        free(made);
+    }
+}
+
+#define DIRS      6
+#define BUSY      150   /* the files a busy life makes */
+#define BUSY_MOST 90000 /* the bytes of the largest */
+
+/** Give the node of `name` in the directory `dir` an attribute of `size` bytes:
+ * inside the inode a short one, and in a block one that has no room there. */
+static void attr_give(void *dir, const char *name, uint32_t size)
+{
+    struct vfs_xattr arg = {VFS_XATTR_SET, "user.a", bytes, 0, 0};
+    void *node;
+    int rc = OPS->lookup(&mnt, dir, name, &node);
+
+    arg.size = size;
+    if (rc == 0) {
+        OPS->lock_node(&mnt, node);
+        rc = OPS->xattr(&mnt, node, &arg);
+        OPS->unlock_node(&mnt, node);
+        OPS->put(&mnt, node);
+    }
+    went(rc, "an attribute");
+}
+
+/** Remove `name`, a file, or a directory with `is_dir`, from the directory
+ * `dir`. */
+static void name_remove(void *dir, const char *name, int is_dir)
+{
+    void *node;
+    int rc = OPS->lookup(&mnt, dir, name, &node);
+
+    if (rc == 0) {
+        OPS->lock_node(&mnt, dir);
+        OPS->lock_node(&mnt, node);
+        rc = is_dir ? OPS->rmdir(&mnt, dir, name) : OPS->unlink(&mnt, dir, name);
+        OPS->unlock_node(&mnt, node);
+        OPS->unlock_node(&mnt, dir);
+        OPS->put(&mnt, node);
+    }
+    went(rc, "a removal");
+}
+
+/** Make the file `name` in the directory `dir`, of `size` bytes. */
+static void name_make(void *dir, const char *name, uint32_t size)
+{
+    void *node = 0, *open = 0;
+    int rc;
+
+    OPS->lock_node(&mnt, dir);
+    rc = OPS->create(&mnt, dir, name, 0644, &node);
+    OPS->unlock_node(&mnt, dir);
+    went(rc, "a create");
+    if (rc != 0) {
+        return;
+    }
+    if (OPS->open(&mnt, node, 0, &open) == 0) {
+        OPS->lock_node(&mnt, node);
+        went(OPS->write(&mnt, open, bytes, size, 0), "a write");
+        OPS->unlock_node(&mnt, node);
+        OPS->release(&mnt, open);
+    }
+    OPS->put(&mnt, node);
+}
+
+/** What e2fsck says of the volume on the disk, which must be nothing. */
+static void busy_judge(const char *when)
+{
+    int rc;
+    const char *said = fsck(disk, "-fn", &rc);
+
+    check(rc == 0, "%s: e2fsck says %d: %.300s", when, rc, said);
+}
+
+/**
+ * A busy life of the volume: directories with files of many sizes in every
+ * group, attributes in the inode and in a block, slow links, and a part of all
+ * that removed, given other attributes and made anew; and then all of it
+ * removed. `e2fsck` judges each of the two unmounts, and at the end the volume
+ * has the free blocks and inodes it began with.
+ */
+static void busy(const struct shape *s)
+{
+    void *dirs[DIRS];
+    char name[16], target[200];
+    uint64_t blocks, inodes;
+    int i, pass;
+
+    went(volume_mount(s->type, 0, ""), "the mount");
+    if (!em) {
+        return;
+    }
+    blocks = em->free_blocks;
+    inodes = em->free_inodes;
+    memset(target, 't', sizeof(target));
+    target[sizeof(target) - 1] = 0;
+    step = "fill";
+    for (i = 0; i < DIRS; i++) {
+        snprintf(name, sizeof(name), "d%d", i);
+        OPS->lock_node(&mnt, mnt.root);
+        went(OPS->mkdir(&mnt, mnt.root, name, 0755), "a mkdir");
+        OPS->unlock_node(&mnt, mnt.root);
+        went(OPS->lookup(&mnt, mnt.root, name, &dirs[i]), "a lookup");
+        OPS->lock_node(&mnt, dirs[i]);
+        went(OPS->symlink(&mnt, dirs[i], "slow", target), "a symlink");
+        OPS->unlock_node(&mnt, dirs[i]);
+    }
+    for (pass = 0; pass < 2; pass++) {
+        for (i = pass; i < BUSY; i += 1 + pass) {
+            snprintf(name, sizeof(name), "f%d", i);
+            name_make(dirs[i % DIRS], name, roll(8) ? roll(20000) : roll(BUSY_MOST));
+            if (i % 3 != 0) {
+                attr_give(dirs[i % DIRS], name, i % 3 == 1 ? 40 : 600);
+            }
+        }
+        for (i = 1; i < BUSY && pass == 0; i += 2) {
+            snprintf(name, sizeof(name), "f%d", i);
+            if (i % 3 != 0) {
+                attr_give(dirs[i % DIRS], name, i % 3 == 1 ? 700 : 30);
+            }
+            name_remove(dirs[i % DIRS], name, 0);
+        }
+        went(OPS->sync(&mnt), "a sync");
+    }
+    for (i = 0; i < DIRS; i++) {
+        OPS->put(&mnt, dirs[i]);
+    }
+    went(volume_unmount(), "the unmount");
+    busy_judge("filled");
+    step = "empty";
+    went(volume_mount(s->type, 0, ""), "the second mount");
+    for (i = 0; i < DIRS; i++) {
+        snprintf(name, sizeof(name), "d%d", i);
+        went(OPS->lookup(&mnt, mnt.root, name, &dirs[i]), "a lookup");
+        name_remove(dirs[i], "slow", 0);
+    }
+    for (i = 0; i < BUSY; i++) {
+        snprintf(name, sizeof(name), "f%d", i);
+        name_remove(dirs[i % DIRS], name, 0);
+    }
+    for (i = 0; i < DIRS; i++) {
+        OPS->put(&mnt, dirs[i]);
+        snprintf(name, sizeof(name), "d%d", i);
+        name_remove(mnt.root, name, 1);
+    }
+    went(OPS->sync(&mnt), "a sync");
+    check(em->free_blocks == blocks && em->free_inodes == inodes,
+          "%ld blocks and %ld inodes are lost", (long)(blocks - em->free_blocks),
+          (long)(inodes - em->free_inodes));
+    went(volume_unmount(), "the second unmount");
+    busy_judge("emptied");
+}
+
+/** A busy life on each shape. */
+static void busy_rows(void)
+{
+    int i;
+
+    for (i = 0; i < FOURS; i++) {
+        uint8_t *made = volume_make(&fours[i]);
+
+        row_begin(made, fours[i].name);
+        recording = 0;
+        busy(&fours[i]);
         free(made);
     }
 }
@@ -1550,11 +1819,11 @@ int main(int argc, char **argv)
     static const struct {
         const char *name;
         void (*run)(void);
-    } groups[] = {{"--life-only", life_rows},
-                  {"--again-only", again_rows},
-                  {"--held-only", held_rows},
-                  {"--abort-only", abort_rows},
-                  {"--options-only", options_rows}};
+    } groups[] = {{"--life-only", life_rows},   {"--life-orphan-only", life_orphan_rows},
+                  {"--again-only", again_rows}, {"--held-only", held_rows},
+                  {"--abort-only", abort_rows}, {"--options-only", options_rows},
+                  {"--four-only", four_rows},   {"--four-small-only", four_small_rows},
+                  {"--each-only", each_rows},   {"--busy-only", busy_rows}};
     unsigned i, ran = 0;
 
     host_command_server();

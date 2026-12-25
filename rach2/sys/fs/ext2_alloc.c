@@ -1269,6 +1269,45 @@ int ext2_inode_bit_free(struct ext2_mount *em, uint32_t ino, int was_dir)
 }
 
 /**
+ * `ext2_attr_release` of block `b` on a volume with a journal, in the caller's
+ * handle: the count lowered and the block's checksum made anew, or the block
+ * freed for the last inode that names it. The caller holds the lock of the
+ * block's group. 0, also for a block that is damaged or cannot be read, which
+ * is reported and left as it is, or -errno.
+ */
+static int attr_let_logged(struct ext2_mount *em, uint32_t ino, ext2_blk_t b)
+{
+    struct ext2_meta m;
+    uint32_t refs = 0;
+    int rc = ext2_meta_get(em, META_ATTR, ino, b, META_READ, &m);
+
+    if (rc == 0) {
+        refs = ext2_le32(m.data + 4);
+        if (ext2_le32(m.data) != EXT2_XATTR_MAGIC || ext2_le32(m.data + 8) != 1) {
+            rc = -EUCLEAN;
+        }
+        (void)ext2_meta_put(&m, 0);
+    }
+    if (rc == -EUCLEAN || rc == -EIO) {
+        klog(KLOG_WARN, "ext2", "inode %d: attribute block %lu %s", (int)ino, (unsigned long)b,
+             rc == -EIO ? "cannot be read" : "has no valid header");
+        ext2_mark_error(em);
+        return 0;
+    }
+    if (rc == 0 && refs > 1) {
+        rc = ext2_meta_get(em, META_ATTR, ino, b, META_CHANGE, &m);
+        if (rc == 0) {
+            LE32_PUT(m.data + 4, refs - 1);
+            rc = ext2_meta_put(&m, 1);
+        }
+    } else if (rc == 0) {
+        rc = ext2_tx_forget(em, b);
+        rc = rc == 0 ? block_free(em, b) : rc;
+    }
+    return rc;
+}
+
+/**
  * Drop inode `ino`'s reference to its extended-attribute block `b`, once the
  * inode was written freed: the block is freed when the reference count in
  * its header is 1, and the count lowered otherwise, as Linux's
@@ -1289,8 +1328,9 @@ int ext2_inode_bit_free(struct ext2_mount *em, uint32_t ino, int was_dir)
  * cache before it frees the block, with no lock held, since the next owner
  * of the block would find it dirty as an `after`, which no pointer to it
  * waits for. A block that cannot be read again for the write of the count,
- * which the write reported (READ_ATTR_FREE), is left as it is. 0, or the
- * -errno of a failed device.
+ * which the write reported (READ_ATTR_FREE), is left as it is. A journal keeps
+ * all of that order by itself (`attr_let_logged`). 0, or the -errno of a failed
+ * device.
  */
 int ext2_attr_release(struct ext2_mount *em, uint32_t ino, ext2_blk_t b)
 {
@@ -1303,6 +1343,12 @@ int ext2_attr_release(struct ext2_mount *em, uint32_t ino, ext2_blk_t b)
         return 0;
     }
     g = ext2_group_of(em, b, &i);
+    if (em->journal) {
+        ext2_group_lock(em, g);
+        rc = attr_let_logged(em, ino, b);
+        ext2_group_unlock(em, g);
+        return rc;
+    }
     for (;;) {
         rc = bit_lock(em, g, EXT2_BLOCK_BITMAP, i, 0);
         if (rc != 0) {
@@ -1335,10 +1381,7 @@ int ext2_attr_release(struct ext2_mount *em, uint32_t ino, ext2_blk_t b)
             rc = 0;
         }
     } else if (rc == 0) {
-        rc = ext2_tx_forget(em, b);
-        if (rc == 0) {
-            rc = block_free(em, b);
-        }
+        rc = block_free(em, b);
     }
     ext2_group_unlock(em, g);
     return rc;
