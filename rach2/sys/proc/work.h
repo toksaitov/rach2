@@ -25,6 +25,9 @@ struct workq;
  *   - `fn` may queue its own work again, and may free the record it is in:
  *     the thread does not read it after the call.
  *   - Whatever the caller wrote before it queued the work, `fn` sees.
+ *   - A `fn` that may reach a disk, as the close of a file may, sets its
+ *     thread's `in_syscall` for that time: a disk that sleeps its caller, a
+ *     stick or a loop device, stops the kernel at a thread outside a call.
  *
  * Nobody queues a work that memory waits for, one that writes a page out or
  * frees frames, on a queue that is not WORKQ_ORDERED, since the queue may

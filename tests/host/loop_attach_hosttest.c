@@ -5,6 +5,7 @@
  * host-deps: rach2/sys/block/chain.c rach2/sys/lib/kstring.c
  * host-deps: rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/nodelock_none.c
+ * host-deps: tests/host/compat/atomic_host.c
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/devkick_none.c tests/host/compat/work_host.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
@@ -64,9 +65,10 @@ const struct vfs_type vfs_krffs_volume_type = {"krffs", 0, &root_ops};
 /* A type that keeps its files in whole blocks, as ext2 does. */
 static const struct vfs_ops block_ops = {0};
 static const struct vfs_type block_type = {"ext2", 0, &block_ops};
-/* No processor runs a thread: the rows call no transfer, whose count of
- * loop transfers is the only reader of `current_proc` here. */
-struct percpu cpu_table[NR_CPUS];
+/* The one thread, which runs the kernel's works too, and whether it does. */
+static process_t thread;
+struct percpu cpu_table[NR_CPUS] = {{.current = &thread}};
+static int in_works;
 static struct file_record *image_file;
 static uint64_t original;
 /* What runs while the attachment waits for the namespace lock. */
@@ -297,10 +299,13 @@ int vfs_ino_err_check(struct vfs_mount *mnt, uint64_t ino, uint32_t *seen)
     return rc;
 }
 
-/** Close the published description. */
+/** Close the published description. The last put of a removed file asks its
+ * disk for blocks, and one that sleeps its caller takes only a thread in a
+ * call, which a work's is while it is marked so. */
 void vfs_desc_close(struct vfs_mount *mnt, void *node, void *handle)
 {
     (void)node;
+    check(!in_works || thread.in_syscall, "late: a work lets the file go as a thread in a call");
     vfs_release(mnt, handle);
     refs--;
 }
@@ -880,11 +885,20 @@ static int let_go(void)
     return !loops[0].used && !depth && !opened && !refs && !active;
 }
 
+/** Run the works that are due, whose thread is in no call before or after. */
+static void run_works(void)
+{
+    in_works = 1;
+    works_pass();
+    in_works = 0;
+    check(!thread.in_syscall, "late: the thread of the works is in no call after them");
+}
+
 /** The last mount ends while the cache's farewell to the device, or a transfer
  * inside the file, is still under way, which keeps the device then: the end of
  * that has the kernel's work let the file go, with no control command. So it is
  * for a device that nothing held as its medium went. The file is not let go
- * while the transfer runs, and once only. */
+ * while the transfer runs, and once only, by a thread marked as in a call. */
 static void gone_late_row(void)
 {
     block_device_t *loop;
@@ -894,7 +908,7 @@ static void gone_late_row(void)
     in_farewell = last_mount_ends;
     loop_device_gone(&disk);
     check(loops[0].mounts == 0, "late: the mount ends during the farewell");
-    works_pass();
+    run_works();
     check(let_go(), "late: the end of the farewell lets the file go and frees the slot");
     reset();
     check(loop_attach(0, "/image", 1) == 0, "late: the image attaches for a transfer");
@@ -902,13 +916,13 @@ static void gone_late_row(void)
     in_read = medium_and_mount_go;
     check(loop && loop->read(loop, 0, 1, output) == 0 && opened == 1 && refs == 1,
           "late: the file is there until the transfer inside it ends");
-    works_pass();
+    run_works();
     check(let_go(), "late: the end of the transfer lets the file go and frees the slot");
-    works_pass();
+    run_works();
     reset();
     check(loop_attach(0, "/image", 1) == 0, "late: the image attaches with no mount");
     loop_device_gone(&disk);
-    works_pass();
+    run_works();
     check(let_go(), "late: a device that nothing holds lets its file go by itself");
 }
 

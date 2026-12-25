@@ -60,6 +60,7 @@
 #include "../lib/spinlock.h"
 #include "../mm/usercopy.h"
 #include "../proc/process.h"
+#include "../proc/sched.h"
 #include "../proc/work.h"
 
 /* How far a reader of a file's write-back errors has read them, as a
@@ -591,11 +592,17 @@ static void loop_settle(void)
     }
 }
 
-/** `loop_work`'s function. */
+/** `loop_work`'s function. The thread is marked as in a call meanwhile, since
+ * the last put of a removed file, or the end of its volume, may ask the disk
+ * for a block, and a disk that sleeps its caller takes no other thread. */
 static void loop_work_run(struct work *work)
 {
     (void)work;
+    current_proc->in_syscall = 1;
+    sched_mb();
     loop_settle();
+    current_proc->in_syscall = 0;
+    sched_mb();
 }
 
 /**
