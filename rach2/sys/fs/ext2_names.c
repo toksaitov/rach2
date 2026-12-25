@@ -1101,6 +1101,24 @@ int ext2_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
 }
 
 /**
+ * Whether directory `n`, whose lock the caller holds, may lose the name an
+ * rmdir or a rename over it takes: 0; -ENOTEMPTY; -EIO for one that a failed
+ * rename left with two names, since the removal of one would free it under the
+ * other; or the errors of `ext2_dir_is_empty`. The count of an empty directory
+ * tells of the second name (`rename_twice`), and is believed on a volume marked
+ * for a check alone, where e2fsck takes one name away.
+ */
+static int dir_removable(struct ext2_mount *em, const struct ext2_node *n)
+{
+    int empty, rc = ext2_dir_is_empty(em, n, &empty);
+
+    if (rc != 0 || !empty) {
+        return rc != 0 ? rc : -ENOTEMPTY;
+    }
+    return n->nlink > 2 && (em->state & EXT2_ERROR_FS) ? -EIO : 0;
+}
+
+/**
  * The `rmdir` of `vfs_ops`: the empty directory `name` in `dir` removed: the
  * entry, then the parent's count lowered, then the inode freed. The
  * directory's own lock is held from the check that it is empty until it is
@@ -1118,8 +1136,8 @@ int ext2_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
  * drains the batch first. With a journal `remove_logged` makes the changes in
  * one handle, and the inode goes at its last put. The caller holds the parent's
  * lock. 0, 1 with nothing changed and the directory's node in `*held` for the
- * caller to lock (`child_take`), -ENOENT, -ENOTDIR, -ENOTEMPTY, -EROFS, or
- * -errno.
+ * caller to lock (`child_take`), -ENOENT, -ENOTDIR, -ENOTEMPTY, -EROFS, -EIO
+ * for a directory with two names (`dir_removable`), or -errno.
  */
 int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name, struct ext2_node **held)
 {
@@ -1128,7 +1146,7 @@ int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name, struct ext2_n
     struct ext2_node *c = 0;
     struct ext2_scan sc;
     uint32_t at, prev;
-    int rc, empty = 0, keep = 0;
+    int rc, keep = 0;
 
     rc = ext2_assert_writable(mnt, em);
     if (rc != 0) {
@@ -1146,10 +1164,7 @@ int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name, struct ext2_n
     if (rc != 0) {
         return rc;
     }
-    rc = (c->mode & S_IFMT_) != S_IFDIR_ ? -ENOTDIR : ext2_dir_is_empty(em, c, &empty);
-    if (rc == 0 && !empty) {
-        rc = -ENOTEMPTY;
-    }
+    rc = (c->mode & S_IFMT_) != S_IFDIR_ ? -ENOTDIR : dir_removable(em, c);
     if (rc == 0 && em->journal) {
         rc = remove_logged(em, d, c, at, prev, &sc);
         ext2_child_give(em, c);
@@ -1432,14 +1447,17 @@ static int is_dir_node(const struct ext2_node *n)
 }
 
 /** Report that a rename which failed left `n` with both names (`rename_left`),
- * once a file's count is raised for the second in the caller's handle, so that
- * a removal of one leaves the file to the other. */
+ * once its count is raised for the second, in the caller's handle where there
+ * is a journal, so that a removal of one leaves a file to the other, and a
+ * directory has neither removed (`dir_removable`). */
 static void rename_twice(struct ext2_mount *em, struct ext2_node *n)
 {
-    if (!is_dir_node(n)) {
+    if (is_dir_node(n)) {
+        dir_gains(n);
+    } else {
         ext2_node_nlink_set(n, n->nlink + 1);
-        name_store(em, n);
     }
+    name_store(em, n);
     rename_left(em, n->ino, "with two names");
 }
 
@@ -1450,7 +1468,7 @@ static void rename_twice(struct ext2_mount *em, struct ext2_node *n)
  * at the new one, then the new entry goes, after the old one and its path
  * (`ext2_path_commit`), and then the new parent's count falls, which was raised
  * for `n` when the parents differ. A failure here leaves both names and the
- * higher count, and is reported (`rename_left`). The victim of the rename is
+ * higher count, and is reported (`rename_twice`). The victim of the rename is
  * gone and stays so.
  */
 static void rename_dir_back(const struct ext2_rename_names *r, struct ext2_node *n, uint64_t was,
@@ -1472,7 +1490,7 @@ static void rename_dir_back(const struct ext2_rename_names *r, struct ext2_node 
         rc = rc > 0 ? ext2_dir_remove_at(em, r->nd, at, prev, &sc, 0) : -EIO;
     }
     if (rc != 0) {
-        rename_left(em, n->ino, "with two names");
+        rename_twice(em, n);
         return;
     }
     dir_lose_parent(em, r->nd, r->od != r->nd);
@@ -2039,15 +2057,15 @@ static int exchange_check(const struct ext2_rename_names *r)
 static int rename_locked(const struct ext2_rename_names *r, uint32_t flags)
 {
     struct ext2_node *n = r->n, *victim = r->victim;
-    int swap = (flags & VFS_RENAME_EXCHANGE) != 0, empty = 1, dirs, rc = 0;
+    int swap = (flags & VFS_RENAME_EXCHANGE) != 0, dirs, rc = 0;
 
     if (n->fenced || (victim && victim->fenced)) {
         return -EIO;
     }
     if (!swap && victim && is_dir_node(victim)) {
-        rc = ext2_dir_is_empty(r->em, victim, &empty);
-        if (rc != 0 || !empty) {
-            return rc != 0 ? rc : -ENOTEMPTY;
+        rc = dir_removable(r->em, victim);
+        if (rc != 0) {
+            return rc;
         }
     }
     dirs = is_dir_node(n) || (swap && is_dir_node(victim));
@@ -2192,7 +2210,8 @@ int ext2_rename_place(struct vfs_mount *mnt, void *olddir, const char *oldname, 
  * for a directory moved below itself, found by a walk up `..` before any
  * write; -EMLINK; -ENAMETOOLONG; -EROFS; -ENOSPC; -EIO, with nothing
  * written, when either directory, the inode moved or the one it replaces is
- * fenced (`n->fenced`); or -errno.
+ * fenced (`n->fenced`), or that one is a directory with two names
+ * (`dir_removable`); or -errno.
  */
 int ext2_rename(struct vfs_mount *mnt, void *olddir, const char *oldname, void *newdir,
                 const char *newname)

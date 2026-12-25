@@ -241,6 +241,55 @@ static void unread_rename_row(void)
     flush_row_end();
 }
 
+/**
+ * A directory's rename in a directory whose pointer block, which maps the
+ * blocks of both names, cannot be read once the new one is written. Neither
+ * name can be taken, so both stay, with a count for each, and the volume is
+ * marked for a check. A removal of one, by an rmdir or by a rename over it,
+ * would free the directory under the other, and is refused. The check of the
+ * next mount takes one name away, and the directory can then be removed.
+ */
+static void unread_twice_row(void)
+{
+    void *a, *n = 0;
+    int rc;
+
+    if (!flush_row_mount()) {
+        return;
+    }
+    a = newname_dir(mnt.root, "a", "/a");
+    rc = a ? newname_file(mnt.root, "f", 0) : -EINVAL;
+    rc = rc == 0 ? unread_grow(a, "/f", 13) : rc;
+    rc = rc == 0 ? refused_make(a, "from", 1) : rc;
+    rc = rc == 0 ? refused_make(a, "other", 1) : rc;
+    check(rc == 0 && OPS->sync(&mnt) == 0, "a directory to rename, on the medium");
+    if (rc == 0) {
+        rc = unread_move(a, a, order_inode_word(lock_ino(a), 12));
+        check(rc == -EIO && refused_ino(a, "from") == unread_moved &&
+                  refused_ino(a, "to") == unread_moved &&
+                  (ext2_em_of(&mnt)->state & EXT2_ERROR_FS) != 0,
+              "a rename that can take neither name leaves both and an error");
+        check(OPS->lookup(&mnt, a, "to", &n) == 0 && ((struct ext2_node *)n)->nlink == 3,
+              "and a count for each");
+        check(OPS->rmdir(&mnt, a, "from") == -EIO && OPS->rmdir(&mnt, a, "to") == -EIO &&
+                  OPS->rename(&mnt, a, "other", a, "to") == -EIO &&
+                  refused_ino(a, "from") == unread_moved && refused_ino(a, "to") == unread_moved,
+              "neither of a directory's two names is removed");
+        if (n) {
+            OPS->put(&mnt, n);
+        }
+        newname_put_dir(a);
+        a = 0;
+        check(unmount_rw() == 0 && mount_flags(0) == 0 && OPS->lookup(&mnt, mnt.root, "a", &a) == 0,
+              "the volume mounts again");
+        check(!refused_ino(a, "from") != !refused_ino(a, "to") &&
+                  OPS->rmdir(&mnt, a, refused_ino(a, "from") ? "from" : "to") == 0,
+              "with one name, which is removed");
+    }
+    newname_put_dir(a);
+    flush_row_end();
+}
+
 /** Whether the file of `unread_cut_row` has one of its names. */
 static int unread_named(void)
 {
@@ -279,8 +328,8 @@ static void unread_cut_row(void)
 }
 
 /** The rows of this file: `refused_heap_rows`, then `unread_move_row` for each
- * block, to a free name and over a directory, `unread_rename_row` and
- * `unread_cut_row`. */
+ * block, to a free name and over a directory, `unread_rename_row`,
+ * `unread_twice_row` and `unread_cut_row`. */
 static void refused_rows(void)
 {
     int i;
@@ -291,6 +340,7 @@ static void refused_rows(void)
         unread_move_row(1, i);
     }
     unread_rename_row();
+    unread_twice_row();
     unread_cut_row();
 }
 

@@ -238,6 +238,10 @@ obtained.
 .It Bq Er EIO
 The backing device was removed, or file system metadata could not be
 read or written.
+.Fn rmdir
+also reports with this error a directory that a failed rename left with
+two names on ext2, ext3 or ext4, until a check of the volume has taken
+one away.
 .It Bq Er ELOOP
 Path resolution would follow more than 40 symbolic links.
 .It Bq Er EMLINK

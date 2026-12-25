@@ -302,6 +302,9 @@ device was removed.
 KRFFS also reports a rename its core fails after every other check with
 this error, and one whose every order of writes would show, after a power
 cut, a name another file already has.
+A rename over a directory that a failed rename left with two names on
+ext2, ext3 or ext4 is refused with it until a check of the volume has
+taken one away.
 .It Er EISDIR
 A nondirectory would replace a directory on KRFFS, ext2, FAT32, or
 exFAT.

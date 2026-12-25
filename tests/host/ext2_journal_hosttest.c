@@ -1304,9 +1304,8 @@ static void attr_give(void *dir, const char *name, uint32_t size)
     went(rc, "an attribute");
 }
 
-/** Remove `name`, a file, or a directory with `is_dir`, from the directory
- * `dir`. */
-static void name_remove(void *dir, const char *name, int is_dir)
+/** Remove `name` in `dir`, a directory with `is_dir`; the removal's answer. */
+static int name_removal(void *dir, const char *name, int is_dir)
 {
     void *node;
     int rc = OPS->lookup(&mnt, dir, name, &node);
@@ -1319,7 +1318,14 @@ static void name_remove(void *dir, const char *name, int is_dir)
         OPS->unlock_node(&mnt, dir);
         OPS->put(&mnt, node);
     }
-    went(rc, "a removal");
+    return rc;
+}
+
+/** Remove `name`, a file, or a directory with `is_dir`, from the directory
+ * `dir`. */
+static void name_remove(void *dir, const char *name, int is_dir)
+{
+    went(name_removal(dir, name, is_dir), "a removal");
 }
 
 /** Make the file `name` in the directory `dir`, of `size` bytes. */
@@ -2821,6 +2827,29 @@ static int unread_try(void *dir, const char *name, int what, int swap, int k)
     return rc;
 }
 
+/** Take from `dir` the name `name` of a directory that has another, and lower
+ * its count, as e2fsck would. */
+static void unread_mend(void *dir, const char *name)
+{
+    struct ext2_node *node = 0;
+    struct ext2_scan sc;
+    struct ext2_tx tx;
+    uint32_t at, prev;
+
+    went(OPS->lookup(&mnt, dir, name, (void **)&node), "a lookup");
+    OPS->lock_node(&mnt, dir);
+    OPS->lock_node(&mnt, node);
+    check(ext2_dir_find(em, dir, name, &at, &prev, &sc) == 1, "%s is not there", name);
+    went(ext2_tx_begin(em, &tx, 8, 0), "a handle");
+    went(ext2_dir_remove_at(em, dir, at, prev, &sc, 0), "a removal");
+    ext2_node_nlink_set(node, node->nlink - 1);
+    went(ext2_inode_store(em, node), "a store");
+    ext2_tx_end(&tx);
+    OPS->unlock_node(&mnt, node);
+    OPS->unlock_node(&mnt, dir);
+    OPS->put(&mnt, node);
+}
+
 /**
  * Rename "from", a directory with `is_dir`, to a name in another block of its
  * directory, and `over` another of that name. What `what` names cannot be read
@@ -2828,12 +2857,13 @@ static int unread_try(void *dir, const char *name, int what, int swap, int k)
  * with the read's error and leaves each name as it was; some fail with the new
  * name written, which the next commit shows, since it has their two changes of
  * that name's block. Where the pointer block cannot be read the new name cannot
- * be taken back, and the file has both with a count of two.
+ * be taken back, and both stay with a count for each: a removal of one leaves a
+ * file to the other, and a directory has neither removed.
  */
 static void unread_rename(int what, int is_dir, int over)
 {
     uint32_t was, other, from, to, links, had;
-    int k, rc = -EIO, back = 0;
+    int k, rc = -EIO, back = 0, twice = 0;
     const char *name;
     uint8_t *made;
     void *dir = 0, *node = 0;
@@ -2856,7 +2886,16 @@ static void unread_rename(int what, int is_dir, int over)
         to = name_ino(dir, name, &links);
         if (what == UNREAD_MAP && rc == -EIO && from == was && to == was) {
             check(links == had + 1, "turn %d: two names and a count of %u", k, links);
-            name_remove(dir, name, 0);
+            twice++;
+            if (is_dir) {
+                rc = name_removal(dir, name, 1);
+                check(rc == -EIO && name_ino(dir, "from", &links) == was,
+                      "turn %d: rc %d for an rmdir of one of two names", k, rc);
+                unread_mend(dir, name);
+                rc = -EIO;
+            } else {
+                name_remove(dir, name, 0);
+            }
             to = name_ino(dir, name, &links);
             from = name_ino(dir, "from", &links);
             check(links == had, "turn %d: one name and a count of %u", k, links);
@@ -2864,7 +2903,8 @@ static void unread_rename(int what, int is_dir, int over)
         check(rc == 0 ? from == 0 && to == was : rc == -EIO && from == was && to == other,
               "turn %d: rc %d, inode %u under the old name, %u under the new", k, rc, from, to);
     }
-    check(rc == 0 && back > 0, "rc %d after %d turns, %d with the new name written", rc, k, back);
+    check(rc == 0 && back > 0 && (what != UNREAD_MAP || twice > 0),
+          "rc %d after %d turns, %d with the new name written, %d with both", rc, k, back, twice);
     unread_end(made, dir, node);
 }
 
@@ -2960,9 +3000,9 @@ static void split_renames(void)
 }
 
 /** `unread_rename` of a file and of a directory, to a free name and over
- * another, in a directory without an index and in one with it; of a file to a
- * free name where the pointer block goes; `unread_exchange` in each of the
- * three; and `split_renames`. */
+ * another, in a directory without an index and in one with it, and to a free
+ * name where the pointer block goes; `unread_exchange` in each of the three;
+ * and `split_renames`. */
 static void unread_rows(void)
 {
     int i;
@@ -2971,6 +3011,7 @@ static void unread_rows(void)
         unread_rename(i >> 2, i & 1, i >> 1 & 1);
     }
     unread_rename(UNREAD_MAP, 0, 0);
+    unread_rename(UNREAD_MAP, 1, 0);
     for (i = UNREAD_BLOCK; i <= UNREAD_MAP; i++) {
         unread_exchange(i);
     }
