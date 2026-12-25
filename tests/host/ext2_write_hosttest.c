@@ -3004,6 +3004,33 @@ static void ahead_steps(const uint8_t *made)
     volume_unmount();
 }
 
+/** An fsync that cannot read the file's tree gives none of the blocks ahead
+ * back and leaves them noted, so that the next one does. The file then has one
+ * block beside those with its data, the tree's node. */
+static void ahead_unread(const uint8_t *made)
+{
+    struct file *f = &files[0];
+    uint32_t had;
+    int rc;
+
+    volume_mount(made, "blocks ahead without the tree");
+    rest_extents(f);
+    ahead_grow(f);
+    commit_judged();
+    had = f->n->fresh->ahead.count;
+    check(bcache_sync(&dev) == 0 && bcache_invalidate(&dev) == 0, "the cache does not empty");
+    unread = 1;
+    rc = OPS->fsync(&mnt, f->open);
+    unread = 0;
+    check(rc == -EIO && journal.error == 0, "an fsync without the tree: %d", rc);
+    check(f->n->fresh && f->n->fresh->ahead.count == had, "the blocks ahead are forgotten");
+    rc = OPS->fsync(&mnt, f->open);
+    check(rc == 0 && file_equal(medium, f), "the next fsync: %d", rc);
+    rc = ahead_behind(medium, f);
+    check(rc == 1, "%d blocks beside the file's own", rc);
+    volume_unmount();
+}
+
 /** Do write `k` to a file that has blocks ahead. */
 static void ahead_write(struct file *f, int k)
 {
@@ -3340,6 +3367,7 @@ static void ahead_rows(void)
         ahead_edge(made);
         ahead_call(made);
         ahead_beside(made);
+        ahead_unread(made);
         ahead_writes(made);
         ahead_told(made);
         ahead_given(made);

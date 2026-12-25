@@ -1067,20 +1067,27 @@ static int tree_cut_more(struct tree_change *c, uint32_t from, uint32_t *to, str
 
 /** Take out the leaf that the way of `c` led to, which has no entry: nothing
  * here leaves one, but Linux reads a file that has. `*to` goes down to the
- * first block that the leaf would have mapped, or to `from`. 0 or -errno. */
+ * first block that the leaf would have mapped, or to `from`. 0, or -errno with
+ * `*to` as it was. */
 static int tree_cut_empty(struct tree_change *c, uint32_t from, uint32_t *to)
 {
     uint32_t first = c->path.step[c->path.depth].first;
+    int rc;
 
-    *to = first > from && first < *to ? first : from;
+    first = first > from && first < *to ? first : from;
     tree_edit_make(c, 0, 0, 0);
-    return tree_change(c, 0);
+    rc = tree_change(c, 0);
+    if (rc == 0) {
+        *to = first;
+    }
+    return rc;
 }
 
 /** Release the last blocks that `n` has in [`from`, `*to`), as many as one
  * round does, and bring `*to` down to the first of them, or to `from` when
  * there are none left. With `unused` they are blocks of a regular file that
- * nothing was put into. 0 or -errno. */
+ * nothing was put into. 0, or -errno with `*to` at the end of what `n` still
+ * has there. */
 static int tree_cut(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t *to,
                     int unused)
 {
@@ -1125,12 +1132,12 @@ static int tree_cut(struct ext2_mount *em, struct ext2_node *n, uint32_t from, u
         put[i++].count = last - end;
     }
     tree_edit_make(&c, put, i, 1);
-    *to = first;
-    rc = i == 0 ? tree_cut_more(&c, from, to, &f) : 0;
+    rc = i == 0 ? tree_cut_more(&c, from, &first, &f) : 0;
     rc = rc == 0 ? tree_change(&c, ext2_alloc_hint(em)) : rc;
     if (rc != 0) {
         return rc;
     }
+    *to = first;
     for (k = 0; k < f.count; k++) {
         ext2_blk_t phys = f.run[k].phys;
 
@@ -1177,10 +1184,10 @@ static int tree_narrow(struct ext2_mount *em, struct ext2_node *n)
     return rc != 0 ? rc : 1;
 }
 
-/** `ext4_extent_unmap`, and with `unused` `ext4_extent_trim`. An empty range
- * ends it at once: only the look for a range's end judges the root, which
- * `tree_narrow` trusts. */
-static int tree_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t to,
+/** `ext4_extent_unmap`, and with `unused` `ext4_extent_trim`, with `*to` as
+ * `tree_cut` leaves it. An empty range ends it at once: only the look for a
+ * range's end judges the root, which `tree_narrow` trusts. */
+static int tree_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t *to,
                       int unused)
 {
     struct ext2_tx tx;
@@ -1189,7 +1196,7 @@ static int tree_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from,
     if (!em->journal) {
         return -EROFS;
     }
-    if (from >= to) {
+    if (from >= *to) {
         return 0;
     }
     rc = ext2_tx_begin(em, &tx, UNMAP_ROOM, UNMAP_REVOKES);
@@ -1203,8 +1210,8 @@ static int tree_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from,
         if (rc < 0) {
             break;
         }
-        if (from < to) {
-            rc = tree_cut(em, n, from, &to, unused);
+        if (from < *to) {
+            rc = tree_cut(em, n, from, to, unused);
         } else {
             do {
                 rc = tree_narrow(em, n);
@@ -1226,10 +1233,10 @@ static int tree_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from,
 int ext4_extent_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t to)
 {
     ext2_assert_node_locked(n);
-    return tree_unmap(em, n, from, to, 0);
+    return tree_unmap(em, n, from, &to, 0);
 }
 
-int ext4_extent_trim(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t to)
+int ext4_extent_trim(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t *to)
 {
     return tree_unmap(em, n, from, to, 1);
 }

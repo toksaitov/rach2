@@ -374,19 +374,26 @@ void ext2_ahead_use(struct ext2_node *n, uint32_t count)
 /**
  * Give back the blocks taken ahead for `n`, in handles of their own. The caller
  * holds `n`'s lock, or the mount's gate, is admitted and has no handle. 0, also
- * with none; or -errno, after which those left are unwritten blocks behind the
- * file's end that nobody has noted, as a stop leaves them.
+ * with none; or -errno, after which those left are still noted, for the next
+ * call to give back, unless the node is fenced.
  */
 int ext2_ahead_back(struct ext2_mount *em, struct ext2_node *n)
 {
     struct ext2_ahead was;
+    uint32_t end;
+    int rc;
 
     if (!n->fresh) {
         return 0;
     }
     was = n->fresh->ahead;
+    end = was.first + was.count;
     k_memset(&n->fresh->ahead, 0, sizeof(n->fresh->ahead));
-    return was.count > 0 ? ext4_extent_trim(em, n, was.first, was.first + was.count) : 0;
+    rc = was.count > 0 ? ext4_extent_trim(em, n, was.first, &end) : 0;
+    if (rc != 0 && end > was.first && !n->fenced) {
+        ext2_ahead_keep(n, was.first, was.phys, end - was.first);
+    }
+    return rc;
 }
 
 /** The next file with blocks ahead that the call-back of number `call` has not
