@@ -62,10 +62,11 @@
  *   list neither it nor a mount goes by any more.
  *
  * The groups run alone with --NAME-only: life, life-orphan, again, replay,
- * held, late, near, moved, taken, first, memory, abort, ends, half, options,
- * and of volumes with the features of ext4 four, four-list, four-small, each,
- * tail, busy and sums, and far on sparse ones of nearly 16 TiB and of more. The
- * test includes no hosted header, as ext2_hosttest.c does not.
+ * held, late, near, moved, taken, first, memory, abort, ends, half, error,
+ * options, and of volumes with the features of ext4 four, four-list,
+ * four-small, each, tail, busy and sums, and far on sparse ones of nearly 16
+ * TiB and of more. The test includes no hosted header, as ext2_hosttest.c does
+ * not.
  */
 #include "../../rach2/sys/block/disk.h"
 #include "../../rach2/sys/fs/ext2.h"
@@ -2453,6 +2454,25 @@ static void abort_rows(void)
     check(stops > 40, "only %d failures left a journal to replay", stops);
 }
 
+/** Set the error bit in the superblock of the volume `v`, in its place. */
+static void debugfs_error(uint8_t *v)
+{
+    const char *path = fix_path("marked.img");
+    const char *argv[] = {host_tool_path("debugfs"), "-w", "-R", "ssv state 3", path, 0};
+    char out[1024];
+    uint64_t bytes;
+    uint8_t *made;
+
+    image_write(path, v);
+    if (host_command(argv, 0, "/dev/null", out, sizeof(out)) != 0) {
+        printf("ext2_journal_hosttest: debugfs failed: %s\n", out);
+        exit(1);
+    }
+    made = image_read(path, &bytes);
+    memcpy(v, made, disk_bytes);
+    free(made);
+}
+
 extern void (*rtc_hook)(void); /* called by the next `rtc_realtime` */
 
 /** A volume of the shape `s` that stopped with files 0 and 1 removed and open,
@@ -2741,6 +2761,37 @@ static void policy_rows(const uint8_t *clean)
     free(v);
 }
 
+/**
+ * The error bit of a superblock that was written in its place, as Linux and
+ * debugfs write it, on a volume whose log has an older image of the block: the
+ * replay takes the bit off the disk, and the mount puts it back, to write and
+ * to read, so that e2fsck checks the volume.
+ */
+static void error_rows(void)
+{
+    int i;
+
+    for (i = 0; i < 4; i++) {
+        const struct shape *s = i < 2 ? &shapes[0] : &fours[FOUR_LIST];
+        uint8_t *stopped = orphans_made(s);
+        int reads = i % 2;
+
+        row = s->name;
+        step = reads ? "a mount to read" : "a mount to write";
+        check(v_needs(stopped) && !v_error(stopped), "void: no volume to replay without an error");
+        debugfs_error(stopped);
+        disk_load(stopped);
+        went(volume_mount(s->type, reads ? VFS_MS_RDONLY : 0, ""), "the mount");
+        check(strstr(records, "journal: replayed: ") != 0, "no replay: %.300s", records);
+        check(strstr(records, "the volume has errors: run e2fsck") != 0, "nothing says so: %.300s",
+              records);
+        check(v_error(disk), "the disk has lost the error");
+        went(volume_unmount(), "the unmount");
+        check(v_error(disk), "the disk has lost the error after the unmount");
+        free(stopped);
+    }
+}
+
 /** Every way to ask for a volume with a journal, and what it answers. */
 static void options_rows(void)
 {
@@ -2833,6 +2884,7 @@ int main(int argc, char **argv)
                   {"--abort-only", abort_rows},
                   {"--ends-only", ends_rows},
                   {"--half-only", half_rows},
+                  {"--error-only", error_rows},
                   {"--options-only", options_rows},
                   {"--four-only", four_rows},
                   {"--four-list-only", four_list_rows},

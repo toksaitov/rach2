@@ -1830,16 +1830,20 @@ static int volume_again(struct ext2_mount *em, const char **why)
  * mount asked for with `flags` (`jbd2_mount_choice`): a journal that is not
  * empty is replayed, for a read-only mount too, and the volume then read again
  * from the disk alone, since what the cache has of it is older, and refused
- * when the replay moved the journal (`ext2_log_again`). A journal that cannot
- * be used is a reason to only read the volume, in `*why`, unless it holds
- * changes that the volume lacks. 0; -EROFS, logged, for one to replay on a
- * device that takes no write; or -errno.
+ * when the replay moved the journal (`ext2_log_again`). An error bit that the
+ * superblock had before the replay stays in the state, as in Linux's
+ * `ext4_load_journal`, for the store that ends the mount's opening: it may have
+ * been written in its place, and the log then has an older image without it. A
+ * journal that cannot be used is a reason to only read the volume, in `*why`,
+ * unless it holds changes that the volume lacks. 0; -EROFS, logged, for one to
+ * replay on a device that takes no write; or -errno.
  */
 static int journal_mount(struct ext2_mount *em, uint32_t flags, const char **why)
 {
     int how = jbd2_mount_choice((em->incompat & EXT2_INCOMPAT_RECOVER) != 0,
                                 (flags & VFS_MS_RDONLY) || *why,
                                 (em->dev->flags & BLOCK_READ_ONLY) != 0, 0);
+    uint32_t error = em->state & EXT2_ERROR_FS;
     int rc, given;
 
     if (how == -EROFS) {
@@ -1863,6 +1867,7 @@ static int journal_mount(struct ext2_mount *em, uint32_t flags, const char **why
              given);
     }
     rc = volume_read(em, flags, why);
+    em->state |= error;
     return rc == 0 && em->log.used ? ext2_log_again(em) : rc;
 }
 
