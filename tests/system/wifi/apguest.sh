@@ -143,7 +143,9 @@ mkdir -p "${TMPDIR:-/tmp}"
 work="$(mktemp -d "${TMPDIR:-/tmp}/rach2-apguest.XXXXXX")"
 log="$work/apguest.log"
 
-append="console=ttyS0 panic=-1 quiet wifiap.profile=$PROFILE wifiap.run=$MODE"
+# no_timer_check: Linux's boot check of the IO-APIC timer waits a fixed time for
+# ticks, which QEMU without KVM on a loaded host delivers late.
+append="console=ttyS0 panic=-1 quiet no_timer_check wifiap.profile=$PROFILE wifiap.run=$MODE"
 [ -z "$PEER" ] || append="$append wifiap.peer=$((BASE + 1))"
 # shellcheck disable=SC2086 # one -accel option for each accelerator
 set -- $accel -cpu max -m 512 -smp 2 -no-reboot -display none \

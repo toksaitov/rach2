@@ -30,7 +30,7 @@ The trace boot, three joins in a row, takes 40 s on the testing host and 42 s on
 
 ## Interfaces
 
-The kernel's command line sets the guest: `wifiap.profile=PROFILE`, `wifiap.run=shell|check|trace` and `wifiap.peer=PORT`, as `root/sbin/wifiap` says. A profile is network A's security: `open`, `tkip` (WPA), `wpa2`, `sae` (WPA3 with management-frame protection required), `transition` (WPA2 and WPA3, protection optional), `enterprise` (WPA2-Enterprise against `server.pem`) and `enterprise2` (the same against `server2.pem`).
+The kernel's command line sets the guest: `wifiap.profile=PROFILE`, `wifiap.run=shell|check|trace` and `wifiap.peer=PORT`, as `root/sbin/wifiap` says. A profile is network A's security: `open`, `tkip` (WPA), `wpa2`, `sae` (WPA3 with management-frame protection required), `transition` (WPA2 and WPA3, protection optional), `enterprise` (WPA2-Enterprise against `server.pem`) and `enterprise2` (the same against `server2.pem`). `no_timer_check` leaves out Linux's boot check of the IO-APIC timer, which waits a fixed time for ticks and panics when QEMU without KVM on a loaded host delivers them late; under KVM Linux leaves it out by itself.
 
 | Radio | Channel | BSSID | Network |
 |---|---|---|---|

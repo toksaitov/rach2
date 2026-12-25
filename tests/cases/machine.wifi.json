@@ -125,6 +125,7 @@
               "console=ttyS0",
               "panic=-1",
               "quiet",
+              "no_timer_check",
               "wifiap.profile=wpa2",
               "wifiap.run=shell"
             ]
@@ -481,6 +482,7 @@
               "console=ttyS0",
               "panic=-1",
               "quiet",
+              "no_timer_check",
               "wifiap.profile=wpa2",
               "wifiap.run=shell"
             ]
@@ -808,6 +810,7 @@
               "console=ttyS0",
               "panic=-1",
               "quiet",
+              "no_timer_check",
               "wifiap.profile=wpa2",
               "wifiap.run=shell"
             ]
@@ -1215,6 +1218,7 @@
               "console=ttyS0",
               "panic=-1",
               "quiet",
+              "no_timer_check",
               "wifiap.profile=wpa2",
               "wifiap.run=shell"
             ]
@@ -1618,6 +1622,7 @@
               "console=ttyS0",
               "panic=-1",
               "quiet",
+              "no_timer_check",
               "wifiap.profile=wpa2",
               "wifiap.run=shell"
             ]
