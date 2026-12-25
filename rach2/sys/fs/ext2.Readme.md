@@ -444,7 +444,7 @@ A writable mount of a volume without a journal clears the valid bit of `s_state`
 
 ### Orphans
 
-On a volume with a journal an open file may lose its last name, and a long truncation takes several transactions. After a stop such a file has no name, or blocks past its size, and nothing but a note on the volume says so. `ext2_orphan_add` makes the note in the transaction that takes the name or stores the new size, and `ext2_orphan_del` takes it back in the one that frees the inode or ends the cut. A mount that is to write ends what is still noted (`ext2_orphan_end`): it removes a file without a link and cuts one with links to its size. A volume without a journal has no notes, and the check finds such files.
+On a volume with a journal an open file may lose its last name, and a long truncation takes several transactions. After a stop such a file has no name, or blocks past its size, and nothing but a note on the volume says so. `ext2_orphan_add` makes the note in the transaction that takes the name or stores the new size, and `ext2_orphan_del` takes it back in the one that frees the inode or ends the cut. A note that finds no memory waits for it (`ext2_memory_wait`), as each request inside a transaction does, since the name is gone by then. A mount that is to write ends what is still noted (`ext2_orphan_end`): it removes a file without a link and cuts one with links to its size. A volume without a journal has no notes, and the check finds such files.
 
 ext4 has two forms of the note, and the driver keeps both:
 
