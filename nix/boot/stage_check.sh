@@ -2,7 +2,8 @@
 # stage_check.sh: run stage.sh, or SCRIPT, on a data directory made in scratch,
 # with a stand-in nix that copies nothing: stopped before the image's holes are
 # filled, it must leave no root.ext2, and run again it must pass, with an image
-# of no holes.
+# of no holes; and a system profile that is there must keep its links, which
+# lead to a store that is not at /nix.
 #
 # Usage: sh nix/boot/stage_check.sh [SCRIPT], with what mkroot.sh needs. Exit 0
 # when each case passes.
@@ -14,7 +15,7 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-mkdir -p "$d/bin" "$d/cut" "$d/data" || exit 2
+mkdir -p "$d/bin" "$d/cut" "$d/data/nix/store" "$d/data/nix/var/nix/profiles" || exit 2
 echo init > "$d/init"
 cat > "$d/bin/nix" << 'END'
 #!/bin/sh
@@ -29,7 +30,11 @@ kill -9 "\$(cat "$d/pid")"
 END
 chmod +x "$d/bin/nix" "$d/cut/dd"
 new=/nix/store/00000000000000000000000000000000-new
+old=/nix/store/11111111111111111111111111111111-old
+profiles=$d/data/nix/var/nix/profiles
 image=$d/data/nixos/root.ext2
+ln -s "$old" "$profiles/system-1-link"
+ln -s system-1-link "$profiles/system"
 export NIX_ROOT_SIZE=2M NIX_ROOT_ZONE= TMPDIR="$d"
 status=0
 
@@ -56,5 +61,12 @@ elif [ "$(du -k "$image" | cut -f 1)" -lt 2048 ]; then
     status=1
 else
     echo "stage_check: again: pass"
+fi
+
+if [ "$(readlink "$profiles/system-1-link")" = "$old" ]; then
+    echo "stage_check: profile: pass"
+else
+    echo "stage_check: profile: fail: system-1-link is $(readlink "$profiles/system-1-link")"
+    status=1
 fi
 exit $status

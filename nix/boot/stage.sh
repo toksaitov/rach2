@@ -48,7 +48,8 @@ nix --extra-experimental-features nix-command copy --to "local?root=$data" "$@" 
 # An installed system's accounts of Nix read the store's directories.
 chmod 1775 "$data/nix/store"
 profiles=$data/nix/var/nix/profiles
-[ -e "$profiles/system" ] || {
+# The store is not at /nix here, so a profile's links lead nowhere.
+[ -e "$profiles/system" ] || [ -L "$profiles/system" ] || {
     ln -sfn "$generation" "$profiles/system-1-link"
     ln -sfn system-1-link "$profiles/system"
 }
