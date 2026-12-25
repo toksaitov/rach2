@@ -3164,6 +3164,66 @@ static void given_rows(void)
     given_leaf(1);
 }
 
+/* ---- the first file of 2 GiB ---- */
+
+/** The first write past 2 GiB on a volume without `large_file`, into a file
+ * whose one leaf is full, with each read failed in turn and no memory for what
+ * the handle does not keep: the block is written, or the volume stays as it
+ * was. */
+static void large_rows(void)
+{
+    static uint8_t some[4096];
+    struct ext2_node *n = file_begin(4096, "", 16);
+    uint32_t i, ino = n->ino, bs = 4096;
+    uint8_t *kept, *was;
+    int k, rc, met = 1, failed = 0;
+    struct ext2_tx t;
+
+    for (i = 0; i < 340; i++) {
+        range_make(n, i * 2, i * 2 + 1, 1, EXT2_MAP_RESERVE);
+    }
+    (void)ext2_tx_begin(em, &t, 2, 0);
+    ext2_node_size_set(n, (uint64_t)1 << 30);
+    check(ext2_inode_store(em, n) == 0, "the size is not stored");
+    ext2_tx_end(&t);
+    ext2_node_unlock(n);
+    node_drop(n);
+    volume_unmount();
+    wr32(disk + SB + S_ROCOMPAT, rd32(disk + SB + S_ROCOMPAT) & ~(uint32_t)EXT2_RO_LARGE_FILE);
+    v_super_seal();
+    kept = memory(malloc(disk_bytes));
+    was = memory(malloc(sizeof(table)));
+    memcpy(kept, disk, disk_bytes);
+    memcpy(was, &table, sizeof(table));
+    volume_mount();
+    n = node_hold(ino);
+    ext2_node_lock(n);
+    for (k = 0; k < 100 && met; k++) {
+        n = file_kept(n, kept);
+        memcpy(&table, was, sizeof(table));
+        ext2_node_unlock(n);
+        reads_left = k;
+        tx_poor = 1;
+        rc = ext2_write(&mnt, n, some, bs, (uint64_t)2 << 30);
+        tx_poor = 0;
+        met = reads_left < 0;
+        reads_left = -1;
+        ext2_node_lock(n);
+        check((rc == (int)bs || (met && rc == -EIO)) && !n->fenced, "read %d of a large file: %d",
+              k, rc);
+        if (rc < 0) {
+            failed++;
+            table_judge(n, "a large file refused");
+        }
+    }
+    check(!met && failed > 0, "%d writes of a large file, %d refused", k, failed);
+    volume_sync();
+    check(rd32(disk + SB + S_ROCOMPAT) & EXT2_RO_LARGE_FILE, "a large file and no flag for it");
+    free(kept);
+    free(was);
+    file_end(n, "a large file");
+}
+
 /* ---- block numbers past 2^32 ---- */
 
 /* The volume of these rows is a sparse file of 20 TiB, of which mke2fs and the
@@ -3465,7 +3525,8 @@ int main(int argc, char **argv)
         {"random", random_rows},     {"joins", joins_rows},   {"deep", deep_rows},
         {"failures", failures_rows}, {"stops", stops_rows},   {"directory", directory_rows},
         {"bytes", bytes_rows},       {"moves", moves_rows},   {"ranges", ranges_rows},
-        {"wide", wide_rows},         {"far", far_rows},       {"given", given_rows}};
+        {"wide", wide_rows},         {"far", far_rows},       {"given", given_rows},
+        {"large", large_rows}};
     char flag[32];
     unsigned i;
 

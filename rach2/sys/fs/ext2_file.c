@@ -1301,7 +1301,8 @@ static int32_t piece_write(struct ext2_piece *p)
     if (rc != 0) {
         return rc;
     }
-    rc = piece_fill(p);
+    rc = ext2_large_ready(p->em, p->n, p->at + p->len);
+    rc = rc == 0 ? piece_fill(p) : rc;
     err = piece_store(p, &cut);
     ext2_tx_end(&tx);
     if (cut) {

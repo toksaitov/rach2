@@ -1819,12 +1819,39 @@ int ext2_inode_encode(struct ext2_mount *em, struct ext2_node *n, uint8_t *raw, 
     return 0;
 }
 
-/** Whether the inode of `n` needs the superblock's `large_file` flag, which
- * does not have it (`large_file_flag`). */
-static int large_file_new(const struct ext2_mount *em, const struct ext2_node *n)
+/** Whether the inode of `n` with a size of `size` bytes needs the superblock's
+ * `large_file` flag, which does not have it (`large_file_flag`). */
+static int large_file_new(const struct ext2_mount *em, const struct ext2_node *n, uint64_t size)
 {
-    return (n->mode & S_IFMT_) == S_IFREG_ && n->size >= 0x80000000u &&
+    return (n->mode & S_IFMT_) == S_IFREG_ && size >= 0x80000000u &&
            !(em->ro_compat & EXT2_RO_LARGE_FILE);
+}
+
+/** Set the superblock's `large_file` flag when `n`, on a volume with a journal,
+ * needs it for the size `size` that the caller's handle gives it: before the
+ * handle's first change, since a read of the superblock that failed at the
+ * store would leave the change in the handle without the inode. 0 or -errno. */
+int ext2_large_ready(struct ext2_mount *em, const struct ext2_node *n, uint64_t size)
+{
+    return em->journal && large_file_new(em, n, size) ? large_file_flag(em) : 0;
+}
+
+/** Have all that the store of `n` with the size `size` changes, before the
+ * first change of the caller's handle that the inode leads to: the leave for
+ * its table block, which keeps the block in the cache, and the `large_file`
+ * flag (`ext2_large_ready`). Only an aborted journal fails the store then. The
+ * caller holds `n`'s lock and no buffer. 0 or -errno. */
+int ext2_inode_ready(struct ext2_mount *em, const struct ext2_node *n, uint64_t size)
+{
+    struct ext2_meta m;
+    uint64_t at;
+    int rc = ext2_slot_at(em, READ_SLOT, n->ino, &at);
+
+    rc = rc == 0 ? ext2_large_ready(em, n, size) : rc;
+    if (rc == 0) {
+        rc = ext2_meta_get(em, META_INODE, n->ino, at >> em->block_shift, META_CHANGE, &m);
+    }
+    return rc != 0 ? rc : ext2_meta_put(&m, 0);
 }
 
 /** The store of `n` found a field changed in memory without the mark: log it,
@@ -1878,7 +1905,7 @@ static int inode_change(struct ext2_mount *em, struct ext2_node *n, uint64_t at,
 {
     uint8_t was[EXT2_SLOT], *raw;
     struct ext2_meta m;
-    int rc = large_file_new(em, n) ? large_file_flag(em) : 0, changed, unmarked;
+    int rc = ext2_large_ready(em, n, n->size), changed, unmarked;
 
     if (rc == 0) {
         rc = ext2_meta_get(em, META_INODE, n->ino, at >> em->block_shift, META_CHANGE, &m);
@@ -2000,7 +2027,7 @@ static int inode_write(struct ext2_mount *em, struct ext2_node *n, int fresh, in
             return inode_unmarked(em, n);
         }
     }
-    if (large_file_new(em, n)) {
+    if (large_file_new(em, n, n->size)) {
         ext2_node_share(em, n, 0);
         rc = large_file_flag(em);
         if (rc != 0) {
