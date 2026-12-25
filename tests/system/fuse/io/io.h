@@ -81,6 +81,7 @@ struct shared {
     uint32_t small_pipe;    /* splice the next request into one page */
     uint32_t splice_eio;    /* splices refused with EIO */
     uint32_t pass;          /* OPEN of "p" answers FOPEN_PASSTHROUGH */
+    uint32_t attrs_stand;   /* the attributes given stand for a day */
     int32_t backing_id;     /* with the backing file of this identity */
     uint32_t wb_offered;    /* INIT offered FUSE_WRITEBACK_CACHE */
     uint32_t wb_writes;     /* WRITEs of "w" that carry FUSE_WRITE_CACHE */

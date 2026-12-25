@@ -290,6 +290,7 @@ static void do_attr(const struct fuse_in *in)
         }
     }
     memset(&out, 0, sizeof(out));
+    out.valid = sh->attrs_stand ? 86400 : 0;
     attrs(in->nodeid, &out.attr);
     answer(in, 0, &out, sizeof(out));
 }
@@ -491,9 +492,40 @@ static void check_registration(void)
     dprintf(1, "fuse io: what registration refuses passed\n");
 }
 
+/** An append to "p" through passthrough, whose backing file another has made
+ * longer while the kernel still takes the daemon's word for the size: it goes
+ * after the other's bytes, by write(2) and by a vector, as an append to the
+ * file itself, and the offset and the size follow. */
+static void check_append(int fd)
+{
+    struct iovec parts[2] = {{(void *)(uintptr_t)"two", 3}, {(void *)(uintptr_t)"three", 5}};
+    char got[32];
+    struct stat st;
+    int add = open(PLACE "/p", O_WRONLY | O_APPEND);
+    off_t end;
+
+    sh->attrs_stand = 1;
+    require(add >= 0 && fstat(fd, &st) == 0, "open p to append, with its size known");
+    sh->attrs_stand = 0;
+    end = st.st_size;
+    require(pwrite(p_fd, "other", 5, end) == 5, "the backing file grows by itself");
+    require(write(add, "one", 3) == 3 && pread(p_fd, got, sizeof(got), end) == 8 &&
+                !memcmp(got, "otherone", 8),
+            "an append goes after what another wrote to the backing file");
+    require(lseek(add, 0, SEEK_CUR) == end + 8 && fstat(fd, &st) == 0 && st.st_size == end + 8,
+            "and the offset and the size follow it");
+    require(writev(add, parts, 2) == 8 && pread(p_fd, got, sizeof(got), end) == 16 &&
+                !memcmp(got, "otheronetwothree", 16),
+            "a vector appends each part after the one before");
+    require(close(add) == 0 && ftruncate(p_fd, end) == 0 && fstat(fd, &st) == 0 &&
+                st.st_size == end,
+            "cut the backing file back");
+}
+
 /** Passthrough: reads, writes, a shared mapping and a splice of "p" reach
- * its backing file with no READ or WRITE; an open that the node's mode
- * refuses is EIO; a closed registration leaves its open files working. */
+ * its backing file with no READ or WRITE, and an append its end; an open that
+ * the node's mode refuses is EIO; a closed registration leaves its open files
+ * working. */
 static void check_passthrough(void)
 {
     static unsigned char buf[P_SIZE];
@@ -531,6 +563,7 @@ static void check_passthrough(void)
             "a splice of p gives the backing file's bytes");
     close(pp[0]);
     close(pp[1]);
+    check_append(fd);
     require(sh->ops[FUSE_READ] == reads && sh->ops[FUSE_WRITE] == writes,
             "passthrough sends no READ or WRITE");
     sh->pass = 0;

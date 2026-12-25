@@ -1,7 +1,7 @@
 /*
  * fsize.c: the RLIMIT_FSIZE checks of a write, a truncation and an
- * allocation (`vfs_fsize_refused` and `vfs_newsize_ok` in vfs.h), apart from
- * vfs.c so that a host test of a caller can link them.
+ * allocation (`vfs_fsize_refused`, `vfs_fsize_fit` and `vfs_newsize_ok` in
+ * vfs.h), apart from vfs.c so that a host test of a caller can link them.
  */
 
 #include "vfs.h"
@@ -30,6 +30,19 @@ int32_t vfs_fsize_refused(uint64_t end)
     info.uid = current_proc->cred->ruid;
     signal_post_thread(current_proc, SIGXFSZ, &info);
     return -EFBIG;
+}
+
+uint32_t vfs_fsize_fit(uint64_t pos, uint32_t count)
+{
+    unsigned long limit = current_proc ? current_proc->rlim[RLIM_FSIZE].cur : RLIM_INFINITY;
+
+    if (limit == RLIM_INFINITY) {
+        return count;
+    }
+    if (pos >= limit) {
+        return 0;
+    }
+    return (uint64_t)count > limit - pos ? (uint32_t)(limit - pos) : count;
 }
 
 /** `vfs_fsize_refused` of `end` when it grows a file of `size` bytes, else

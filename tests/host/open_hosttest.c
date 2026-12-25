@@ -1913,6 +1913,18 @@ int32_t vfs_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count,
     return (int32_t)count;
 }
 
+/** No type here finds the end of an append itself. */
+int32_t vfs_append(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
+                   uint64_t *end)
+{
+    (void)mnt;
+    (void)handle;
+    (void)buf;
+    (void)count;
+    (void)end;
+    return -EOPNOTSUPP;
+}
+
 /** Fail the row: no row writes a mapped file. */
 int32_t vfs_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
                   uint64_t offset)

@@ -283,6 +283,12 @@ static int direct_settle(struct fuse_file *f)
     return fuse_wb_on(f->node) ? fuse_writeback(f->node, f, 0) : 0;
 }
 
+/** Whether the file open as `f` reads and writes its backing file. */
+static int passes(const struct fuse_file *f)
+{
+    return f->backing && !(f->daemon_flags & FUSE_OPEN_DIRECT);
+}
+
 /** Read through the cache of pages, straight from the daemon for a file
  * that moves its bytes past it, or from the backing file of a passthrough
  * file, as Linux's `fuse_file_read_iter`: FOPEN_DIRECT_IO before
@@ -297,7 +303,7 @@ int32_t fuse_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count
     if (!count) {
         return 0;
     }
-    if (f->backing && !(f->daemon_flags & FUSE_OPEN_DIRECT)) {
+    if (passes(f)) {
         return fuse_backing_read(f, buf, count, offset);
     }
     if (direct(f) || f->node->type != FUSE_MODE_REG) {
@@ -405,8 +411,8 @@ int32_t fuse_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_
     int rc;
 
     (void)mnt;
-    if (f->backing && !(f->daemon_flags & FUSE_OPEN_DIRECT)) {
-        return fuse_backing_write(f, buf, count, offset);
+    if (passes(f)) {
+        return count ? fuse_backing_write(f, buf, count, &offset, 0) : 0;
     }
     if (fuse_wb_on(f->node)) {
         if (!direct(f)) {
@@ -418,6 +424,18 @@ int32_t fuse_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_
         }
     }
     return fuse_write_through(f, buf, count, offset);
+}
+
+int32_t fuse_append(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
+                    uint64_t *end)
+{
+    struct fuse_file *f = handle;
+
+    (void)mnt;
+    if (!passes(f)) {
+        return -EOPNOTSUPP;
+    }
+    return count ? fuse_backing_write(f, buf, count, end, 1) : 0;
 }
 
 int fuse_open_cut(void *handle)
@@ -487,10 +505,14 @@ int fuse_flush(struct vfs_mount *mnt, void *handle, const void *owner)
     return rc;
 }
 
-/** Send FSYNC or FSYNCDIR, with the data-only bit for fdatasync; with the
- * writeback cache, after the node's dirty pages and times have gone, whose
- * failure since this handle last asked is the answer (`fuse_wb_sync`), as in
- * Linux's `fuse_fsync`. */
+/** Send FSYNC or FSYNCDIR, with the data-only bit for fdatasync, after what
+ * the kernel wrote of the file itself: with the writeback cache its dirty pages
+ * and times, whose failure since this handle last asked is the answer
+ * (`fuse_wb_sync`), as in Linux's `fuse_fsync`, and through passthrough the
+ * bytes in the backing file, since a daemon may leave FSYNC out, or answer it
+ * with nothing done, for writes it never saw. Linux syncs that file for a write
+ * with O_SYNC, O_DSYNC or their flags of pwritev2(2), which come here too, and
+ * leaves fsync(2) to the daemon. */
 static int sync_handle(struct fuse_file *f, uint32_t datasync)
 {
     struct fuse_args args = {0};
@@ -500,16 +522,16 @@ static int sync_handle(struct fuse_file *f, uint32_t datasync)
     } in;
     int dir = f->node->type == FUSE_MODE_DIR;
     int *none = dir ? &f->node->fs->no_fsyncdir : &f->node->fs->no_fsync;
-    int rc;
+    int rc = 0;
 
     if (!dir && fuse_wb_on(f->node)) {
         rc = fuse_wb_sync(f);
-        if (rc != 0) {
-            return rc;
-        }
     }
-    if (*none) {
-        return 0;
+    if (rc == 0 && f->backing) {
+        rc = fuse_backing_sync(f, (int)datasync);
+    }
+    if (rc != 0 || *none) {
+        return rc;
     }
     in.fh = f->fh;
     in.flags = datasync;

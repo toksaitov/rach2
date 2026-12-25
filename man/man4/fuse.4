@@ -286,7 +286,14 @@ backing file, past the daemon and its pages.
 Every open of a node passes through to the same backing file while any is
 open; an open of the node that does not, or one that names another file,
 is
-.Er EIO .
+.Er EIO ,
+and so is an open for writing when the backing file is immutable, or is
+append-only and the open has no
+.Dv O_APPEND .
+An append goes to the end the backing file has.
+.Xr fsync 2
+writes the backing file to its disk before the daemon gets
+.Dv FUSE_FSYNC .
 .Dv FUSE_DEV_IOC_BACKING_CLOSE
 drops an identity; the opens already made keep the file.
 Both ioctls are

@@ -1,0 +1,672 @@
+/**
+ * fuse_passthrough_hosttest.c: the reads and writes of a FUSE file that passes
+ * through to a backing file, rach2/sys/fs/fuse/passthrough.c, beside what
+ * others do to that file meanwhile.
+ *
+ * host-deps: rach2/sys/fs/fuse/passthrough.c rach2/sys/fs/fsize.c
+ * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
+ * host-deps: tests/host/compat/kheap_host.c
+ *
+ * The backing file is a model of one of ext2: its bytes, its two locks, which
+ * every write needs and none of which may be held while a page of the caller's
+ * is brought in, and the pages a mapping holds, whose bytes the file has only
+ * after a write-back. One page of the caller's memory may be absent, where a
+ * copy ends as the kernel's does under a file's lock. What another thread does
+ * runs as that page is brought in, or as the file is read, so that each race
+ * is certain.
+ *
+ * An append goes to the end the backing file has, past what another wrote
+ * there, and is cut at RLIMIT_FSIZE there. A write goes on past an absent page,
+ * into the pages of a mapping made meanwhile, and ends where a loop device was
+ * attached. A read takes each page from the mapping that began to store while
+ * it slept. A sync writes the pages of the mappings and then the file, and a
+ * write on a mount with `sync` ends with one. A file that is immutable or
+ * append-only refuses the opens and the writes that chattr(1) says.
+ */
+#include "block/loop.h"
+#include "fs/fd.h"
+#include "fs/fuse/device.h"
+#include "fs/fuse/fusefs.h"
+#include "fs/overlay/overlay.h"
+#include "lib/kerrno.h"
+#include "lib/kstring.h"
+#include "mm/filemap.h"
+#include "mm/kheap.h"
+#include "mm/paging.h"
+#include "mm/usercopy.h"
+#include "proc/percpu.h"
+#include "proc/process.h"
+
+extern int dprintf(int fd, const char *format, ...);
+extern long kheap_host_blocks; /* the blocks of the heap in use */
+
+#define CHECK(c, detail)                                                 \
+    do {                                                                 \
+        if (!(c)) {                                                      \
+            dprintf(2, "fuse-passthrough-hosttest: fail: %s\n", detail); \
+            failures++;                                                  \
+        }                                                                \
+    } while (0)
+
+#define PAGES 4u
+#define BYTES (PAGES * PAGE_SIZE)
+
+/* The number of the backing file, and what `vfs_open_node` gives for it. */
+#define FILE_INO 7u
+static char opened;
+
+struct percpu cpu_table[NR_CPUS];
+unsigned int host_cpu;
+
+static int failures;
+
+/* The backing file: its bytes, its size and flags, and its locks. */
+static char bytes[BYTES];
+static uint64_t size;
+static uint32_t file_flags;
+static int write_held, node_held;
+
+/* The pages a mapping holds: whether there are any, whether it stores, and
+ * what it has stored. */
+static int mapped, stores;
+static char pages[BYTES];
+
+/* A loop device stands on the file. */
+static int looped;
+
+/* The syncs asked, in order: 'p' for the pages of the mappings, 'd' for
+ * fdatasync, 's' for fsync; and what the next one answers. */
+static char syncs[8];
+static uint32_t synced;
+static int sync_error;
+
+/* The caller's memory, its page that is absent, or PAGES for none, and
+ * whether it can be brought in. */
+static char user[BYTES] __attribute__((aligned(PAGE_SIZE)));
+static uint32_t absent;
+static int unreachable;
+
+/* What another thread does while a page is brought in, or while the file is
+ * read, or NULL. */
+static void (*meanwhile)(void);
+
+/* The signals sent to the caller for the size limit. */
+static int limit_signals;
+
+static struct vfs_ops ext2_ops;
+const struct vfs_type vfs_ext2_type = {.ops = &ext2_ops};
+const struct vfs_type vfs_overlay_type;
+static struct vfs_mount disk = {.type = &vfs_ext2_type};
+static struct open_file daemon_ofd;
+static struct process caller;
+static struct cred caller_cred;
+
+static struct fuse_fs fs;
+static struct fuse_node node;
+static struct fuse_file file;
+static void *table;
+
+/** Let the other thread in, once. */
+static void let_in(void)
+{
+    void (*other)(void) = meanwhile;
+
+    meanwhile = NULL;
+    if (other) {
+        other();
+    }
+}
+
+/* ---- The connection ---- */
+
+/** The lock of one thread: nothing to take. */
+void fuse_conn_enter(struct fuse_conn *fc)
+{
+    (void)fc;
+}
+
+/** Nothing to give back. */
+void fuse_conn_leave(struct fuse_conn *fc)
+{
+    (void)fc;
+}
+
+/** Never held. */
+int fuse_conn_pause(struct fuse_conn *fc)
+{
+    (void)fc;
+    return 0;
+}
+
+/** Nothing to take again. */
+void fuse_conn_resume(struct fuse_conn *fc, int depth)
+{
+    (void)fc;
+    (void)depth;
+}
+
+/** One table of backing files. */
+void **fuse_conn_backing(struct fuse_conn *fc)
+{
+    (void)fc;
+    return &table;
+}
+
+/** A connection with passthrough. */
+uint32_t fuse_conn_stack_depth(const struct fuse_conn *fc)
+{
+    (void)fc;
+    return 1;
+}
+
+/** The disk is no FUSE mount. */
+int fuse_mount_is(const struct vfs_mount *base)
+{
+    (void)base;
+    return 0;
+}
+
+/** No page of the node is kept. */
+void fuse_cache_drop(struct fuse_node *n, uint64_t from, uint64_t to)
+{
+    (void)n;
+    CHECK(from < to && to <= n->attr.size + BYTES, "the pages a write drops");
+}
+
+/** The attributes expire. */
+void fuse_attr_changed(struct fuse_node *n)
+{
+    n->attr_until = 0;
+}
+
+/* ---- The daemon's descriptor ---- */
+
+/** The one descriptor. */
+fd_entry_t *fd_get(fd_table_t *fds, int fd)
+{
+    static fd_entry_t entry;
+
+    (void)fds;
+    entry.ofd = &daemon_ofd;
+    return fd == 0 ? &entry : NULL;
+}
+
+/** One more reference. */
+void fd_ofd_ref(struct open_file *ofd)
+{
+    ofd->refcount++;
+}
+
+/** One reference less; the description is static. */
+void fd_ofd_unref(struct open_file *ofd)
+{
+    ofd->refcount--;
+}
+
+/** SIGXFSZ is the only signal sent here. */
+void signal_post_thread(process_t *t, int signo, const struct k_siginfo *info)
+{
+    (void)t;
+    (void)info;
+    limit_signals += signo == SIGXFSZ;
+}
+
+/* ---- The caller's memory ---- */
+
+/** Whether `addr` is in `user`. */
+int buffer_is_user(uintptr_t addr)
+{
+    return addr - (uintptr_t)user < sizeof(user);
+}
+
+/** Copy to where the absent page begins, and return the bytes left. */
+size_t copy_from_buffer(void *dst, const void *src, size_t n, int fault)
+{
+    uintptr_t hole = (uintptr_t)user + absent * PAGE_SIZE, at = (uintptr_t)src;
+    size_t whole = n;
+
+    CHECK(fault == BUFFER_NOFAULT, "a copy under the file's lock takes no fault");
+    if (buffer_is_user(at) && absent < PAGES && at + n > hole && at < hole + PAGE_SIZE) {
+        n = at < hole ? hole - at : 0;
+    }
+    k_memcpy(dst, src, n);
+    return whole - n;
+}
+
+/** Bring the absent page in, which may wait for another file's lock. */
+int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
+{
+    CHECK(buffer_is_user(addr) && len > 0 && !write, "the memory brought in");
+    CHECK(write_held && !node_held, "a fault with the node lock let go and the write lock held");
+    if (unreachable) {
+        return 0;
+    }
+    absent = PAGES;
+    let_in();
+    return 1;
+}
+
+/* ---- The backing file ---- */
+
+/** The mount is its own base. */
+const struct vfs_mount *vfs_mount_base(const struct vfs_mount *mnt)
+{
+    return mnt;
+}
+
+/** Each file has its locks. */
+int vfs_file_locked(const struct vfs_mount *mnt)
+{
+    (void)mnt;
+    return 1;
+}
+
+/** Take the write lock, which comes before the node lock. */
+void vfs_write_lock(const struct vfs_ref *ref)
+{
+    (void)ref;
+    CHECK(!write_held && !node_held, "the write lock first");
+    write_held = 1;
+}
+
+/** Give the write lock back. */
+void vfs_write_unlock(const struct vfs_ref *ref)
+{
+    (void)ref;
+    CHECK(write_held && !node_held, "the write lock last");
+    write_held = 0;
+}
+
+/** Take the node lock. */
+void vfs_node_lock(const struct vfs_ref *ref)
+{
+    (void)ref;
+    CHECK(!node_held, "the node lock once");
+    node_held = 1;
+}
+
+/** Give the node lock back. */
+void vfs_node_unlock(const struct vfs_ref *ref)
+{
+    (void)ref;
+    CHECK(node_held, "the node lock held");
+    node_held = 0;
+}
+
+/** The size and the flags of the file. */
+int vfs_getattr(struct vfs_mount *mnt, void *of, struct vfs_stat *st)
+{
+    (void)mnt;
+    (void)of;
+    k_memset(st, 0, sizeof(*st));
+    st->mode = FUSE_MODE_REG | 0644u;
+    st->size = size;
+    st->flags = file_flags;
+    st->flags_known = 1;
+    return 0;
+}
+
+/** Open the file, which any caller may. */
+int vfs_open_node(struct vfs_mount *mnt, void *of, int flags, void **handle)
+{
+    (void)mnt;
+    (void)of;
+    (void)flags;
+    *handle = &opened;
+    return 0;
+}
+
+/** Nothing to release. */
+void vfs_release(struct vfs_mount *mnt, void *handle)
+{
+    (void)mnt;
+    CHECK(handle == &opened, "the handle released");
+}
+
+/** Read the bytes the file has, a page at the most, as a write-back or another
+ * writer has left them, while another thread runs. */
+int32_t vfs_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count, uint64_t offset)
+{
+    (void)mnt;
+    (void)handle;
+    if (offset >= size) {
+        return 0;
+    }
+    if (count > size - offset) {
+        count = (uint32_t)(size - offset);
+    }
+    k_memcpy(buf, bytes + offset, count);
+    let_in();
+    return (int32_t)count;
+}
+
+/** Write under both locks, up to the caller's page that is absent. */
+int32_t vfs_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
+                  uint64_t offset)
+{
+    (void)mnt;
+    (void)handle;
+    CHECK(write_held && node_held, "a write under the file's locks");
+    CHECK(!looped, "a write under a loop device");
+    CHECK(offset + count <= BYTES, "a write the file can hold");
+    count -= (uint32_t)copy_from_buffer(bytes + offset, buf, count, BUFFER_NOFAULT);
+    if (count > 0 && offset + count > size) {
+        size = offset + count;
+    }
+    return (int32_t)count;
+}
+
+/** Note a sync of the kind `c`, and give its answer. */
+static int sync_noted(char c)
+{
+    CHECK(!write_held && !node_held, "a sync with no lock of the file's");
+    if (synced < sizeof(syncs) - 1u) {
+        syncs[synced++] = c;
+    }
+    return c == 'p' ? 0 : sync_error;
+}
+
+/** Note an fsync. */
+int vfs_fsync(struct vfs_mount *mnt, void *handle, uint32_t *seen)
+{
+    (void)mnt;
+    CHECK(handle == &opened && seen == &file.backing_seen, "an fsync through the file's own open");
+    return sync_noted('s');
+}
+
+/** Note an fdatasync. */
+int vfs_fdatasync(struct vfs_mount *mnt, void *handle, uint32_t *seen)
+{
+    (void)mnt;
+    CHECK(handle == &opened && seen == &file.backing_seen, "an fdatasync through its own open");
+    return sync_noted('d');
+}
+
+/** No write-back has failed. */
+void vfs_wb_err_sample(struct vfs_mount *mnt, uint32_t *of_file, uint32_t *of_fs)
+{
+    (void)mnt;
+    *of_file = *of_fs = 0;
+}
+
+/** Whether a loop device stands on the file. */
+int loop_backs(struct vfs_mount *mnt, void *of)
+{
+    (void)mnt;
+    (void)of;
+    return looped;
+}
+
+/* ---- The mapping ---- */
+
+/** Whether a mapping holds pages of the file. */
+int filemap_disk_mapped(const struct vfs_mount *mnt, uint64_t ino)
+{
+    (void)mnt;
+    CHECK(ino == FILE_INO, "the backing file's number");
+    return mapped;
+}
+
+/** Whether the mapping may have stored into them. */
+int filemap_disk_stores(const struct vfs_mount *mnt, uint64_t ino)
+{
+    (void)mnt;
+    CHECK(ino == FILE_INO, "the backing file's number");
+    return stores;
+}
+
+/** Every page is in memory once the mapping stores. */
+int32_t filemap_read_resident(const struct open_file *ofd, uint64_t pos, char *buf, uint32_t len)
+{
+    (void)ofd;
+    CHECK(stores && pos % PAGE_SIZE + len <= PAGE_SIZE, "a read of one page of the mapping");
+    k_memcpy(buf, pages + pos, len);
+    return (int32_t)len;
+}
+
+/** The pages take what a write put in the file, under the same locks. */
+void filemap_disk_written(const struct vfs_mount *mnt, uint64_t ino, uint64_t pos, const void *src,
+                          uint32_t len)
+{
+    (void)mnt;
+    (void)ino;
+    CHECK(mapped && node_held, "the pages take a write under the file's lock");
+    k_memcpy(pages + pos, src, len);
+}
+
+/** No row stores behind the end. */
+void filemap_file_grows(struct vfs_mount *mnt, void *of, uint64_t from)
+{
+    (void)mnt;
+    (void)of;
+    (void)from;
+    CHECK(node_held, "the bytes behind the end go under the file's lock");
+}
+
+/** Note the write-back of the pages. */
+int filemap_write_file(const struct vfs_mount *mnt, uint64_t ino)
+{
+    (void)mnt;
+    CHECK(ino == FILE_INO, "the backing file's number");
+    return sync_noted('p');
+}
+
+/* ---- The rows ---- */
+
+/** Whether the `len` bytes at `p` are all `c`. */
+static int all(const char *p, char c, uint32_t len)
+{
+    while (len && *p == c) {
+        p++;
+        len--;
+    }
+    return len == 0;
+}
+
+/** Begin a row: a backing file of `len` bytes 'a', the caller's memory full of
+ * 'b', and a file opened with `flags` that passes through to it, whose size the
+ * kernel keeps as it is now. The open's answer. */
+static int begin(uint32_t len, uint32_t flags)
+{
+    struct fuse_backing_map map = {0, 0, 0};
+    int id;
+
+    k_memset(bytes, 0, sizeof(bytes));
+    k_memset(bytes, 'a', len);
+    k_memset(pages, 0, sizeof(pages));
+    k_memset(user, 'b', sizeof(user));
+    k_memset(syncs, 0, sizeof(syncs));
+    size = len;
+    absent = PAGES;
+    mapped = stores = looped = unreachable = sync_error = 0;
+    synced = 0;
+    disk.flags = 0;
+    caller.rlim[RLIM_FSIZE].cur = RLIM_INFINITY;
+    caller.sig_pending = 0;
+    k_memset(&node, 0, sizeof(node));
+    k_memset(&file, 0, sizeof(file));
+    node.fs = &fs;
+    node.type = FUSE_MODE_REG;
+    node.attr.size = len;
+    file.node = &node;
+    file.flags = flags;
+    file.daemon_flags = FUSE_OPEN_PASSTHROUGH;
+    id = fuse_backing_open(NULL, &map);
+    CHECK(id > 0, "the daemon registers its file");
+    file.backing_id = id;
+    return fuse_file_io_open(&file);
+}
+
+/** End the row: every hold and lock given back. */
+static void end(void)
+{
+    fuse_file_io_release(&file);
+    CHECK(!node.backing && !node.backing_opens, "the node leaves passthrough");
+    CHECK(fuse_backing_close(NULL, file.backing_id) == 0, "the daemon takes its file back");
+    fuse_backing_table_free(table);
+    table = NULL;
+    file_flags = 0;
+    CHECK(daemon_ofd.refcount == 1 && kheap_host_blocks == 0, "each hold given back once");
+    CHECK(!write_held && !node_held && !meanwhile, "each lock given back");
+}
+
+/** Another writer has made the backing file longer than the size kept: an
+ * append goes after its bytes, and is cut, or refused with SIGXFSZ, where the
+ * limit meets that end and not the size kept. */
+static void append_row(void)
+{
+    uint64_t at = 100;
+
+    CHECK(begin(100, OFD_APPEND | 1u) == 0, "a file opened to append");
+    k_memset(bytes + 100, 'c', 50);
+    size = 150;
+    CHECK(fuse_backing_write(&file, user, 20, &at, 1) == 20, "an append");
+    CHECK(all(bytes + 100, 'c', 50) && all(bytes + 150, 'b', 20) && size == 170,
+          "goes after the bytes another wrote");
+    CHECK(at == 170 && node.attr.size == 170, "and the size kept is the file's");
+    caller.rlim[RLIM_FSIZE].cur = 175;
+    CHECK(fuse_backing_write(&file, user, 20, &at, 1) == 5 && size == 175,
+          "an append is cut at the limit");
+    limit_signals = 0;
+    CHECK(fuse_backing_write(&file, user, 20, &at, 1) == -EFBIG && limit_signals == 1 &&
+              size == 175,
+          "and refused from there on");
+    end();
+}
+
+/** Another thread maps the file. */
+static void map_file(void)
+{
+    mapped = 1;
+    k_memcpy(pages, bytes, sizeof(pages));
+}
+
+/** Another thread attaches the file to a loop device. */
+static void attach(void)
+{
+    looped = 1;
+}
+
+/** A page of the caller's memory is absent when the write comes to it. */
+static void absent_row(void)
+{
+    uint64_t at = 10;
+
+    CHECK(begin(100, 2u) == 0, "a file opened to write");
+    absent = 1;
+    CHECK(fuse_backing_write(&file, user, 3 * PAGE_SIZE, &at, 0) == 3 * PAGE_SIZE &&
+              all(bytes + 10, 'b', 3 * PAGE_SIZE) && at == 10 + 3 * PAGE_SIZE,
+          "a write goes on past an absent page");
+    end();
+    at = 0;
+    (void)begin(100, 2u);
+    absent = 0;
+    meanwhile = map_file;
+    CHECK(fuse_backing_write(&file, user, 3 * PAGE_SIZE, &at, 0) == 3 * PAGE_SIZE &&
+              all(bytes, 'b', 3 * PAGE_SIZE) && all(pages, 'b', 3 * PAGE_SIZE),
+          "into the pages of a mapping made while it was brought in");
+    end();
+    at = 0;
+    (void)begin(100, 2u);
+    absent = 1;
+    meanwhile = attach;
+    CHECK(fuse_backing_write(&file, user, 3 * PAGE_SIZE, &at, 0) == PAGE_SIZE && at == PAGE_SIZE,
+          "and ends where a loop device was attached meanwhile");
+    end();
+    at = 0;
+    (void)begin(100, 2u);
+    absent = 0;
+    unreachable = 1;
+    CHECK(fuse_backing_write(&file, user, PAGE_SIZE, &at, 0) == -EFAULT && at == 0,
+          "memory that cannot be had is EFAULT");
+    unreachable = 0;
+    caller.sig_pending = KSIG_BIT(SIGKILL);
+    CHECK(fuse_backing_write(&file, user, PAGE_SIZE, &at, 0) == -EINTR,
+          "and SIGKILL ends the write");
+    end();
+}
+
+/** Another thread's mapping stores into every page. */
+static void store_all(void)
+{
+    mapped = stores = 1;
+    k_memset(pages, 'm', sizeof(pages));
+}
+
+/** A mapping begins to store while a read sleeps on its first page. */
+static void read_row(void)
+{
+    static char got[BYTES];
+
+    CHECK(begin(3 * PAGE_SIZE, 0) == 0, "a file opened to read");
+    meanwhile = store_all;
+    CHECK(fuse_backing_read(&file, got, sizeof(got), 0) == 3 * PAGE_SIZE &&
+              all(got, 'a', PAGE_SIZE) && all(got + PAGE_SIZE, 'm', 2 * PAGE_SIZE),
+          "a read takes each page from where its newest bytes are");
+    end();
+}
+
+/** What a sync asks of the backing file, and a write on a mount with `sync`. */
+static void sync_row(void)
+{
+    uint64_t at = 0;
+
+    CHECK(begin(100, 2u) == 0, "a file opened to write");
+    CHECK(fuse_backing_sync(&file, 0) == 0 && k_bytes_same(syncs, "ps", 3),
+          "a sync writes the pages of the mappings and then the file");
+    CHECK(fuse_backing_sync(&file, 1) == 0 && k_bytes_same(syncs, "pspd", 5),
+          "or the file's data alone");
+    CHECK(fuse_backing_write(&file, user, 10, &at, 0) == 10 && synced == 4,
+          "a write syncs nothing");
+    disk.flags = VFS_MS_SYNCHRONOUS;
+    CHECK(fuse_backing_write(&file, user, 10, &at, 0) == 10 && k_bytes_same(syncs, "pspdpd", 7),
+          "but on a mount with sync");
+    sync_error = -EIO;
+    CHECK(fuse_backing_write(&file, user, 10, &at, 0) == -EIO && at == 30,
+          "whose failure is the write's");
+    end();
+}
+
+/** The flags of chattr(1) on the backing file, which the daemon's attributes do
+ * not show. */
+static void flags_row(void)
+{
+    uint64_t at = 0;
+
+    file_flags = VFS_FL_IMMUTABLE;
+    CHECK(begin(100, 2u) == -EIO, "an immutable file opens for no write");
+    end();
+    file_flags = VFS_FL_IMMUTABLE;
+    CHECK(begin(100, 0) == 0, "but to read");
+    end();
+    file_flags = VFS_FL_APPEND;
+    CHECK(begin(100, 1u) == -EIO, "an append-only file opens for no write in place");
+    end();
+    file_flags = VFS_FL_APPEND;
+    CHECK(begin(100, OFD_APPEND | 1u) == 0, "but to append");
+    CHECK(fuse_backing_write(&file, user, 10, &at, 0) == -EPERM && all(bytes, 'a', 100),
+          "and takes none once F_SETFL cleared O_APPEND");
+    CHECK(fuse_backing_write(&file, user, 10, &at, 1) == 10 && at == 110, "only an append");
+    end();
+}
+
+/** Run every row. */
+int main(void)
+{
+    k_memset(caller_cred.cap_eff, 0xff, sizeof(caller_cred.cap_eff)); /* the daemon is root */
+    caller.cred = &caller_cred;
+    cpu_table[0].current = &caller;
+    daemon_ofd.refcount = 1;
+    daemon_ofd.vmnt = &disk;
+    daemon_ofd.vnode = bytes;
+    daemon_ofd.ino = FILE_INO;
+    append_row();
+    absent_row();
+    read_row();
+    sync_row();
+    flags_row();
+    if (failures == 0) {
+        dprintf(1, "fuse-passthrough-hosttest: PASS\n");
+    }
+    return failures != 0;
+}

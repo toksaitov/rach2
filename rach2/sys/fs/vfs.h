@@ -598,6 +598,15 @@ struct vfs_ops {
      * which `getattr` tells it: no other name, and a size or a link's target
      * (`vfs_removal_waits`). */
     int (*removal_takes)(struct vfs_mount *mnt, void *dir, void *node);
+    /* Write at the end of the file open as `handle`, for a type with files
+     * that grow without it, whose end only the write itself finds, as one that
+     * passes through to a file of another mount: the bytes written, with
+     * `*end` past the last, cut at the caller's RLIMIT_FSIZE, or -errno. A
+     * `count` of 0 writes nothing and is 0; -EOPNOTSUPP, with nothing done,
+     * for a file whose size the type knows, at which the caller writes. NULL
+     * for a type with no other. */
+    int32_t (*append)(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
+                      uint64_t *end);
 };
 
 /* `lookup_name`'s answer for a node whose name the name cache may not keep. */
@@ -2570,6 +2579,11 @@ int32_t vfs_read_frames(struct vfs_mount *mnt, void *handle, uint32_t first, uin
  * than that buffer is several of the type's. */
 int32_t vfs_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
                   uint64_t offset);
+/** The type's append: the bytes written, with `*end` past the last,
+ * -EOPNOTSUPP for a type or a file without one, where the caller writes at the
+ * file's size, -EROFS, or the type's error. A `count` of 0 only asks. */
+int32_t vfs_append(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
+                   uint64_t *end);
 /** Truncate through `handle`, the handle of an open of the file: 0, -EBUSY for
  * a file that backs a loop device, -EROFS for a type without `truncate`, or the
  * type's error. */
@@ -2593,6 +2607,9 @@ int vfs_fallocate(struct vfs_mount *mnt, void *handle, uint32_t mode, uint64_t o
  * at the limit and a truncation past it. 0 outside a process.
  */
 int32_t vfs_fsize_refused(uint64_t end);
+/** The part of `count` bytes written at `pos` that the caller's RLIMIT_FSIZE
+ * lets the file take: `count`, less, or 0 from the limit on. */
+uint32_t vfs_fsize_fit(uint64_t pos, uint32_t count);
 /**
  * Whether the caller's RLIMIT_FSIZE lets a file of `size` bytes be set to
  * or allocated up to `end`, the growth half of Linux's inode_newsize_ok

@@ -5489,6 +5489,27 @@ int32_t vfs_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t
     return n;
 }
 
+int32_t vfs_append(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
+                   uint64_t *end)
+{
+    int32_t n;
+
+    if (!mnt->type->ops->append) {
+        return -EOPNOTSUPP;
+    }
+    if (vfs_mount_gone(mnt)) {
+        return -EIO;
+    }
+    if (mount_rdonly(mnt)) {
+        return -EROFS;
+    }
+    n = mnt->type->ops->append(mount_base(mnt), handle, buf, count, end);
+    if (n > 0) {
+        filecache_forget(mnt, handle_node(mnt, handle));
+    }
+    return n;
+}
+
 int vfs_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_times)
 {
     struct filecache_was was;
@@ -8962,6 +8983,7 @@ static const struct vfs_ops devfs_vops = {
     dev_lookup_name,
     0, /* give */
     0, /* removal_takes */
+    0, /* append */
 };
 
 static const struct vfs_ops procfs_vops = {
@@ -9032,6 +9054,7 @@ static const struct vfs_ops procfs_vops = {
     proc_lookup_name,
     0, /* give */
     0, /* removal_takes */
+    0, /* append */
 };
 
 static const struct vfs_ops sysfs_vops = {
@@ -9102,6 +9125,7 @@ static const struct vfs_ops sysfs_vops = {
     sysfs_lookup_name,
     0, /* give */
     0, /* removal_takes */
+    0, /* append */
 };
 
 /** The constructor of a synthetic mount: its root is a node of the directory

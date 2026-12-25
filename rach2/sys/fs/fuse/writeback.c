@@ -15,9 +15,6 @@
  * cache and not from a writer's own call. */
 #define FUSE_WRITE_CACHE 1u
 
-/* The access bits of the open flags; a handle with either may write. */
-#define FUSE_O_ACCMODE 3u
-
 int fuse_wb_on(const struct fuse_node *n)
 {
     return n->type == FUSE_MODE_REG &&

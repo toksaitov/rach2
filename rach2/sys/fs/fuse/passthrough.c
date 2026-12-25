@@ -4,6 +4,7 @@
 #include "device.h"
 #include "fusefs.h"
 
+#include "../ext2.h"
 #include "../fd.h"
 #include "../overlay/overlay.h"
 #include "../../block/loop.h"
@@ -11,6 +12,7 @@
 #include "../../lib/refcount.h"
 #include "../../mm/filemap.h"
 #include "../../mm/kheap.h"
+#include "../../mm/paging.h"
 #include "../../mm/usercopy.h"
 #include "../../proc/process.h"
 
@@ -238,6 +240,30 @@ static void backing_leave(struct fuse_node *n, struct fuse_backing *b)
     backing_put(n->fs->conn, b);
 }
 
+/** Whether the file open as `ofd` has the attribute `flag` of chattr(1),
+ * VFS_FL_IMMUTABLE or VFS_FL_APPEND, on a type that knows such flags. */
+static int backing_flagged(const struct open_file *ofd, uint32_t flag)
+{
+    struct vfs_stat st;
+
+    return vfs_getattr(ofd->vmnt, ofd->vnode, &st) == 0 && st.flags_known && (st.flags & flag) != 0;
+}
+
+/** Open the file of `ofd` with `flags` for a passthrough file, as Linux's
+ * `backing_file_open`: 0 with the handle in `*handle`, or the open's error.
+ * The caller's open was judged by the attributes the daemon gives, so an open
+ * for writing of a file that is immutable, or of an append-only one without
+ * O_APPEND, is -EPERM here. */
+static int backing_file_open(const struct open_file *ofd, uint32_t flags, void **handle)
+{
+    if ((flags & FUSE_O_ACCMODE) &&
+        (backing_flagged(ofd, VFS_FL_IMMUTABLE) ||
+         (!(flags & OFD_APPEND) && backing_flagged(ofd, VFS_FL_APPEND)))) {
+        return -EPERM;
+    }
+    return vfs_open_node(ofd->vmnt, ofd->vnode, (int)flags, handle);
+}
+
 /** Pass the file `f` through to the backing file `f->backing_id` names, as
  * Linux's `fuse_file_passthrough_open`: one backing file for every open of
  * the node, and no open of it through the cache. The node is in passthrough
@@ -249,6 +275,7 @@ static int passthrough_open(struct fuse_file *f)
     struct fuse_node *n = f->node;
     struct fuse_conn *fc = n->fs->conn;
     struct fuse_backing *b;
+    uint32_t unused;
     int rc, depth;
 
     if (f->backing_id <= 0) {
@@ -268,7 +295,8 @@ static int passthrough_open(struct fuse_file *f)
     }
     n->backing_opens++;
     depth = fuse_conn_pause(fc);
-    rc = vfs_open_node(b->ofd->vmnt, b->ofd->vnode, (int)f->flags, &f->backing_handle);
+    vfs_wb_err_sample(b->ofd->vmnt, &f->backing_seen, &unused);
+    rc = backing_file_open(b->ofd, f->flags, &f->backing_handle);
     fuse_conn_resume(fc, depth);
     if (rc != 0) {
         backing_leave(n, b);
@@ -336,31 +364,36 @@ struct open_file *fuse_map_backing(const fd_entry_t *e)
 
 /**
  * Read `count` bytes at `offset` of the backing file of `f` into `buf`, as
- * read(2) reads the file through a descriptor of its own: once a shared mapping
- * may have stored into its pages (`filemap_disk_stores`), a page at a time up
- * to the file's end, each from the one in memory when there is one, since the
- * file has a store only after a write-back. The bytes read, which stop at the
- * first page that fails after some were read, 0 at the end, or the backing
- * file's error. The caller holds no lock of the connection's or of the file's;
- * this may sleep.
+ * read(2) reads the file through a descriptor of its own (`file_read_plain`):
+ * a page at a time from ext2, the one type a shared mapping keeps pages in
+ * memory of, and once such a mapping may have stored into them
+ * (`filemap_disk_stores`), which it may begin to do while the read sleeps, up
+ * to the file's end and each page from the one in memory when there is one,
+ * since the file has a store only after a write-back. The bytes read, which
+ * stop at the first page that fails after some were read, 0 at the end, or the
+ * backing file's error. The caller holds no lock of the connection's or of the
+ * file's; this may sleep.
  */
 static int32_t backing_read(const struct fuse_file *f, char *buf, uint32_t count, uint64_t offset)
 {
     const struct open_file *ofd = f->backing->ofd;
+    int paged = ext2_drives(vfs_mount_base(ofd->vmnt)->type);
     struct vfs_stat st;
-    uint32_t done = 0, piece;
+    uint32_t done = 0, piece, page;
     int32_t rc = 0;
 
     do {
         piece = count - done;
+        page = PAGE_SIZE - (uint32_t)((offset + done) % PAGE_SIZE);
+        if (paged && piece > page) {
+            piece = page;
+        }
         if (filemap_disk_stores(ofd->vmnt, ofd->ino)) {
             rc = vfs_getattr(ofd->vmnt, ofd->vnode, &st);
             if (rc != 0 || offset + done >= st.size) {
                 break;
             }
-            if (piece > PAGE_SIZE - (uint32_t)((offset + done) % PAGE_SIZE)) {
-                piece = PAGE_SIZE - (uint32_t)((offset + done) % PAGE_SIZE);
-            }
+            piece = piece > page ? page : piece;
             if (piece > st.size - (offset + done)) {
                 piece = (uint32_t)(st.size - (offset + done));
             }
@@ -380,18 +413,17 @@ static int32_t backing_read(const struct fuse_file *f, char *buf, uint32_t count
 }
 
 /**
- * Write `count` bytes of `buf` at `offset` into the backing file of `f`, whose
- * write lock and node lock the caller holds, as write(2) writes the file
- * through a descriptor of its own (`file_write_piece`). When mappings hold
- * pages of the file, it is written from a kernel copy, at most a page at a
- * time, and the pages take the same bytes under the same hold of the lock, so
- * that every mapping shows them and no write-back of a page puts older ones
- * over them. The bytes written, which end at the first page of `buf` that is
- * not there or at the first write that falls short; the backing file's error
- * when there are none; or -EBUSY for a file that a loop device stands on.
+ * Write `count` bytes of `buf` at `offset` into the backing file of `f`, in one
+ * hold of its node lock, for `backing_write`. When mappings hold pages of the
+ * file, it is written from a kernel copy, at most a page at a time, and the
+ * pages take the same bytes under the same hold of the lock, so that every
+ * mapping shows them and no write-back of a page puts older ones over them.
+ * The bytes written, which end at the first page of `buf` that is not there or
+ * at the first write that falls short; the backing file's error when there are
+ * none; or -EBUSY for a file that a loop device stands on.
  */
-static int32_t backing_write(const struct fuse_file *f, const char *buf, uint32_t count,
-                             uint64_t offset)
+static int32_t backing_write_held(const struct fuse_file *f, const char *buf, uint32_t count,
+                                  uint64_t offset)
 {
     const struct open_file *ofd = f->backing->ofd;
     char small[256];
@@ -422,6 +454,47 @@ static int32_t backing_write(const struct fuse_file *f, const char *buf, uint32_
     return done > 0 ? (int32_t)done : rc;
 }
 
+/**
+ * Write `count` bytes of `buf` at `offset` into the backing file `file` of `f`,
+ * whose write lock and node lock the caller holds, as write(2) writes the file
+ * through a descriptor of its own (`file_write_pieces`). A type whose writes
+ * run under those locks ends short at the first page of the caller's memory
+ * that is not there, with 0 bytes when that is the first. The node lock is then
+ * let go while the rest is brought in, and the write goes on under its write
+ * lock, which keeps every other write and truncation of the file out. The bytes
+ * written, or when there are none the backing file's error, -EFAULT for memory
+ * that cannot be had, or -EINTR for a caller that SIGKILL ends.
+ */
+static int32_t backing_write(const struct fuse_file *f, const struct vfs_ref *file, const char *buf,
+                             uint32_t count, uint64_t offset)
+{
+    int goes_on = buffer_is_user((uintptr_t)buf) &&
+                  (vfs_file_locked(file->mnt) || vfs_mount_base(file->mnt)->type->ops->lock_write);
+    uint32_t done = 0;
+    int32_t rc;
+
+    for (;;) {
+        rc = backing_write_held(f, buf + done, count - done, offset + done);
+        if (rc > 0) {
+            done += (uint32_t)rc;
+        }
+        if (rc < 0 || done == count || !goes_on) {
+            break;
+        }
+        if (current_proc->sig_pending & KSIG_BIT(SIGKILL)) {
+            rc = -EINTR;
+            break;
+        }
+        vfs_node_unlock(file);
+        rc = vm_prefault_range((uintptr_t)buf + done, count - done, 0) ? 0 : -EFAULT;
+        vfs_node_lock(file);
+        if (rc != 0) {
+            break;
+        }
+    }
+    return done > 0 ? (int32_t)done : rc;
+}
+
 int32_t fuse_backing_read(struct fuse_file *f, void *buf, uint32_t count, uint64_t offset)
 {
     struct fuse_conn *fc = f->node->fs->conn;
@@ -432,29 +505,74 @@ int32_t fuse_backing_read(struct fuse_file *f, void *buf, uint32_t count, uint64
     return rc;
 }
 
-int32_t fuse_backing_write(struct fuse_file *f, const void *buf, uint32_t count, uint64_t offset)
+/** Where an append of `*count` bytes to the backing file `file` goes: its end,
+ * in `*offset`, under the locks of the file, which the caller holds, with
+ * `*count` cut at the caller's RLIMIT_FSIZE. 0; -EFBIG, with SIGXFSZ sent, for
+ * an end at the limit or past it; or the error of the size's read. */
+static int backing_end(const struct vfs_ref *file, uint32_t *count, uint64_t *offset)
+{
+    struct vfs_stat st;
+    int rc = vfs_getattr(file->mnt, file->node, &st);
+
+    if (rc == 0) {
+        *offset = st.size;
+        rc = vfs_fsize_refused(st.size + 1u);
+        *count = vfs_fsize_fit(st.size, *count);
+    }
+    return rc;
+}
+
+int fuse_backing_sync(struct fuse_file *f, int data_only)
+{
+    struct fuse_conn *fc = f->node->fs->conn;
+    const struct open_file *ofd = f->backing->ofd;
+    int depth = fuse_conn_pause(fc);
+    int pages = filemap_write_file(ofd->vmnt, ofd->ino);
+    int rc = data_only ? vfs_fdatasync(ofd->vmnt, f->backing_handle, &f->backing_seen)
+                       : vfs_fsync(ofd->vmnt, f->backing_handle, &f->backing_seen);
+
+    fuse_conn_resume(fc, depth);
+    return pages != 0 ? pages : rc;
+}
+
+int32_t fuse_backing_write(struct fuse_file *f, const void *buf, uint32_t count, uint64_t *offset,
+                           int append)
 {
     struct fuse_node *n = f->node;
     struct fuse_conn *fc = n->fs->conn;
     struct vfs_ref file;
-    int32_t rc;
-    int depth;
+    int32_t rc = 0;
+    int depth, synced = 0;
 
     file.mnt = f->backing->ofd->vmnt;
     file.node = f->backing->ofd->vnode;
     depth = fuse_conn_pause(fc);
+    if (!append && (f->flags & OFD_APPEND) && backing_flagged(f->backing->ofd, VFS_FL_APPEND)) {
+        fuse_conn_resume(fc, depth);
+        return -EPERM; /* F_SETFL, which took O_APPEND away, asked the daemon's file alone */
+    }
     vfs_write_lock(&file);
     vfs_node_lock(&file);
-    rc = backing_write(f, buf, count, offset);
+    if (append) {
+        rc = backing_end(&file, &count, offset);
+    }
+    if (rc == 0) {
+        rc = backing_write(f, &file, buf, count, *offset);
+    }
     vfs_node_unlock(&file);
     vfs_write_unlock(&file);
     fuse_conn_resume(fc, depth);
-    if (rc > 0) {
-        if (offset + (uint32_t)rc > n->attr.size) {
-            n->attr.size = offset + (uint32_t)rc;
-        }
-        fuse_cache_drop(n, offset, offset + (uint32_t)rc);
-        fuse_attr_changed(n);
+    if (rc <= 0) {
+        return rc;
     }
-    return rc;
+    fuse_cache_drop(n, *offset, *offset + (uint32_t)rc);
+    *offset += (uint32_t)rc;
+    if (*offset > n->attr.size) {
+        n->attr.size = *offset;
+    }
+    fuse_attr_changed(n);
+    if (vfs_mount_base(file.mnt)->flags & VFS_MS_SYNCHRONOUS) {
+        synced = fuse_backing_sync(f, 1);
+    }
+    return synced != 0 ? synced : rc;
 }

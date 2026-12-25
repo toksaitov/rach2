@@ -857,6 +857,18 @@ void vfs_desc_close(struct vfs_mount *mnt, void *node, void *handle)
     releases++;
 }
 
+/** No type here finds the end of an append itself. */
+int32_t vfs_append(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
+                   uint64_t *end)
+{
+    (void)mnt;
+    (void)handle;
+    (void)buf;
+    (void)count;
+    (void)end;
+    return -EOPNOTSUPP;
+}
+
 /** Keep the dump's bytes at their place in `file`, and count a write of the
  * process that shares the table without keeping it. Returns `count`, or
  * -EFBIG past the end of `file`. */

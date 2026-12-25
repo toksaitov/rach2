@@ -75,6 +75,17 @@ static int32_t op_write(struct vfs_mount *mnt, void *handle, const void *buf, ui
     return rc;
 }
 
+/** Append through a handle. */
+static int32_t op_append(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
+                         uint64_t *end)
+{
+    struct fuse_conn *fc = enter(mnt);
+    int32_t rc = fuse_append(mnt, handle, buf, count, end);
+
+    fuse_conn_leave(fc);
+    return rc;
+}
+
 /** Set a file's length through a handle. */
 static int op_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_times)
 {
@@ -342,6 +353,7 @@ void fuse_ops_fill(struct vfs_ops *ops)
     ops->open = op_open;
     ops->read = op_read;
     ops->write = op_write;
+    ops->append = op_append;
     ops->truncate = op_truncate;
     ops->fsync = op_fsync;
     ops->fdatasync = op_fdatasync;

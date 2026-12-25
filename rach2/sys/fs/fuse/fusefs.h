@@ -160,14 +160,20 @@ struct fuse_file {
     uint64_t next_read; /* where a sequential read goes on, for readahead */
     int32_t backing_id; /* OPEN's or CREATE's, with FUSE_OPEN_PASSTHROUGH */
     /* The I/O mode the open took (`fuse_file_io_open`): the backing file it
-     * passes through to, held, with a handle of its own opened on it, or
-     * `cached` for an open counted among its node's `cached_opens`. */
+     * passes through to, held, with a handle of its own opened on it and a
+     * cursor into the write-back errors of its file system
+     * (`vfs_wb_err_sample`), or `cached` for an open counted among its node's
+     * `cached_opens`. */
     struct fuse_backing *backing;
     void *backing_handle;
+    uint32_t backing_seen;
     int cached;
     uint32_t wb_seen;              /* the node's `wb_fails` when an fsync here last asked */
     struct fuse_file *next_writer; /* the node's `writers`, while on it */
 };
+
+/* The access bits of the open flags; a handle with either may write. */
+#define FUSE_O_ACCMODE 3u
 
 /* The open flag that asks for direct I/O, O_DIRECT in x86's numbering. */
 #define FUSE_O_DIRECT 040000u
@@ -260,6 +266,11 @@ int fuse_open_cut(void *handle);
 int32_t fuse_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count, uint64_t offset);
 int32_t fuse_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
                    uint64_t offset);
+
+/** Write at the end of the backing file of a passthrough file (vfs_ops'
+ * `append`): -EOPNOTSUPP for any other file, whose end is the size kept. */
+int32_t fuse_append(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
+                    uint64_t *end);
 
 /** Set the length through the open handle, but for the cut of an O_TRUNC
  * that OPEN made (`fuse_open_cut`), which the first call takes as done. */
@@ -483,23 +494,41 @@ int fuse_backing_close(struct fuse_conn *fc, int32_t id);
  * unless FUSE_OPEN_DIRECT puts it past both. An open the daemon answered
  * without a handle has no mode. A node is in one mode while it is open, and
  * every passthrough open of it names one backing file: an open that breaks
- * this, or names no backing file, is -EIO, which open(2) returns, as Linux
- * calls it the daemon's mistake. 0, or -EIO with nothing taken. May sleep.
+ * this, or names no backing file, or one that its own attributes keep from
+ * such an open, immutable or append-only, is -EIO, which open(2) returns, as
+ * Linux calls it the daemon's mistake. 0, or -EIO with nothing taken. May
+ * sleep.
  */
 int fuse_file_io_open(struct fuse_file *f);
 
 /** Give up what `fuse_file_io_open` took for `f`. May sleep. */
 void fuse_file_io_release(struct fuse_file *f);
 
-/** Read or write through the backing file of the passthrough file `f`, as
- * Linux's `fuse_passthrough_read_iter` and `fuse_passthrough_write_iter`:
- * the bytes moved or the backing file's error, -EBUSY for a write of one that
- * a loop device stands on. A read sees what mappings of the backing file have
- * stored, and a write goes into the pages they hold too. A write extends the
- * size kept of the node, expires its attributes and drops the pages it covers.
- * May sleep. */
+/** Read `count` bytes at `offset` of the backing file of the passthrough file
+ * `f` into `buf`, as Linux's `fuse_passthrough_read_iter`, with what mappings
+ * of that file have stored: the bytes read or the file's error. May sleep. */
 int32_t fuse_backing_read(struct fuse_file *f, void *buf, uint32_t count, uint64_t offset);
-int32_t fuse_backing_write(struct fuse_file *f, const void *buf, uint32_t count, uint64_t offset);
+
+/**
+ * Write `count` bytes, one at the least, of `buf` into the backing file of the
+ * passthrough file `f`, as Linux's `fuse_passthrough_write_iter`: at `*offset`,
+ * or with `append` at the end the file has under its own locks, which another
+ * may have written past the size kept of the node, cut there at the caller's
+ * RLIMIT_FSIZE. The bytes go into the pages mappings hold too. `*offset` moves
+ * past the bytes written, the size kept grows to it, the attributes expire and
+ * the pages the write covers go. On a backing mount with `sync` the write ends
+ * with that file's sync. The bytes written, or the backing file's error,
+ * -EBUSY for one that a loop device stands on, -EFBIG for an append at the
+ * limit, and -EPERM for a write in place of a file that is append-only. May
+ * sleep.
+ */
+int32_t fuse_backing_write(struct fuse_file *f, const void *buf, uint32_t count, uint64_t *offset,
+                           int append);
+
+/** Sync the backing file of the passthrough file `f`, with the pages its
+ * mappings hold, or its data alone for `data_only`: 0, the sync's error, or one
+ * of a write-back since the file last asked. May sleep. */
+int fuse_backing_sync(struct fuse_file *f, int data_only);
 
 /** The depth of file systems stacked under the mount `mnt`, as Linux keeps
  * a superblock's `s_stack_depth`: a FUSE mount with passthrough counts its

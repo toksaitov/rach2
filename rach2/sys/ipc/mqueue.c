@@ -1885,6 +1885,7 @@ static const struct vfs_ops mqfs_ops = {
     0, /* lookup_name */
     0, /* give */
     0, /* removal_takes */
+    0, /* append */
 };
 
 const struct vfs_type vfs_mqueue_type = {"mqueue", mqfs_mount, &mqfs_ops,       1,           0,

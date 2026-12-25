@@ -4062,6 +4062,7 @@ static const struct vfs_ops vfat_ops = {
     0, /* lookup_name */
     0, /* give */
     0, /* removal_takes */
+    0, /* append */
 };
 
 const struct vfs_type vfs_vfat_type = {"vfat", fat_mount, &vfat_ops,         0, VFS_NAMES_ASKED,

@@ -606,21 +606,6 @@ static int32_t fsize_growth_refused(const struct open_file *ofd, uint64_t end)
     return vfs_newsize_ok(st.size, end);
 }
 
-/** The part of `count` bytes written at `pos` that the caller's
- * RLIMIT_FSIZE lets the file take: `count`, less, or 0 from the limit on. */
-static uint32_t fsize_fit(uint64_t pos, uint32_t count)
-{
-    unsigned long limit = current_proc->rlim[RLIM_FSIZE].cur;
-
-    if (limit == RLIM_INFINITY) {
-        return count;
-    }
-    if (pos >= limit) {
-        return 0;
-    }
-    return (uint64_t)count > limit - pos ? (uint32_t)(limit - pos) : count;
-}
-
 /**
  * Whether a change of a file on `mnt` takes the file's lock
  * (`vfs_node_lock`) of its own: on a type that locks each file
@@ -963,6 +948,33 @@ static int32_t file_write_pieces(fd_entry_t *entry, struct file_write_state *sta
 }
 
 /**
+ * Append `count` bytes of `buf` to a file whose end its type finds as it writes
+ * (`vfs_append`), after the clear of its set-id bits (`write_kill_setid`), with
+ * the locks of `file_write_locked` held: the bytes written, with `*end` past
+ * the last, or an error, -EFBIG at the caller's RLIMIT_FSIZE among them; or
+ * -EOPNOTSUPP, with nothing done, for any other file, whose size is the end.
+ */
+static int32_t file_append(struct open_file *ofd, const char __user *buf, uint32_t count,
+                           uint64_t *end)
+{
+    int32_t rc = vfs_append(ofd->vmnt, ofd->fhandle, NULL, 0, end);
+
+    if (rc == 0 && count != 0) {
+        rc = write_kill_setid(ofd);
+        rc = rc != 0 ? rc
+                     : vfs_append(ofd->vmnt, ofd->fhandle, (const char __force *)buf, count, end);
+    }
+    return rc;
+}
+
+/** Widen the range `state` records by the `written` bytes that end at `end`. */
+static void write_noted(struct file_write_state *state, uint32_t written, uint64_t end)
+{
+    state->lo = end - written < state->lo ? end - written : state->lo;
+    state->hi = end > state->hi ? end : state->hi;
+}
+
+/**
  * Write with the description and the locks in `state` already held. Its
  * `own` says the type uses a file lock; `append` is the operation's final
  * end-placement choice, independent of the shared O_APPEND flag. The caller
@@ -984,7 +996,8 @@ static int32_t file_write_pieces(fd_entry_t *entry, struct file_write_state *sta
  * written: another open's append then waits and finds the new end. A caller
  * that SIGKILL kept from the lock writes nothing (-EINTR), since the end it
  * read could be another's by the time its bytes come there. The type's own
- * write takes the same lock again, which its holder may.
+ * write takes the same lock again, which its holder may. A file that grows
+ * without its type has its end found by the append itself (`file_append`).
  */
 static int32_t file_write_locked(fd_entry_t *entry, const char __user *buf, uint32_t count,
                                  const uint64_t *at, struct file_write_state *state)
@@ -992,7 +1005,7 @@ static int32_t file_write_locked(fd_entry_t *entry, const char __user *buf, uint
     struct open_file *ofd = entry->ofd;
     int append = state->append;
     int held = !state->own && (append || filemap_disk_mapped(ofd->vmnt, ofd->ino));
-    uint64_t pos, start;
+    uint64_t pos;
     int32_t written;
 
     if (held && vfs_node_lock_killable(&state->file) != 0) {
@@ -1001,8 +1014,13 @@ static int32_t file_write_locked(fd_entry_t *entry, const char __user *buf, uint
     pos = at ? *at : ofd->offset;
     if (append) {
         struct vfs_stat vst;
-        int rc = vfs_getattr(ofd->vmnt, ofd->vnode, &vst);
+        int rc;
 
+        written = file_append(ofd, buf, count, &pos);
+        if (written != -EOPNOTSUPP) {
+            goto out;
+        }
+        rc = vfs_getattr(ofd->vmnt, ofd->vnode, &vst);
         if (rc != 0) {
             written = rc;
             goto out;
@@ -1013,23 +1031,21 @@ static int32_t file_write_locked(fd_entry_t *entry, const char __user *buf, uint
         written = -EFBIG;
         goto out;
     }
-    count = fsize_fit(pos, count);
+    count = vfs_fsize_fit(pos, count);
     if (direct_misaligned(ofd, (__force uintptr_t)buf, count, pos)) {
         written = -EINVAL;
         goto out;
     }
-    start = pos;
     written = count != 0 ? write_kill_setid(ofd) : 0;
     if (written == 0) {
         written = file_write_pieces(entry, state, buf, count, &pos);
     }
-    if (written > 0) {
-        state->lo = start < state->lo ? start : state->lo;
-        state->hi = start + (uint64_t)written > state->hi ? start + (uint64_t)written : state->hi;
-    }
 out:
     if (held) {
         vfs_node_unlock(&state->file);
+    }
+    if (written > 0) {
+        write_noted(state, (uint32_t)written, pos);
     }
     if (written > 0 && !at) {
         ofd->offset = pos;

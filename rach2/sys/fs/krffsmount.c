@@ -1728,6 +1728,7 @@ static const struct vfs_ops krffs_volume_ops = {
     0, /* lookup_name */
     0, /* give */
     0, /* removal_takes */
+    0, /* append */
 };
 
 /** A volume in memory for the mount `mnt` of the region `fs`, or of its own
