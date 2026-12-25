@@ -21,7 +21,7 @@ import zlib
 PAPER = 64
 # A volume of so many MiB is a sparse file, of which so many are written.
 LARGE = 1024
-WRITTEN = 600
+WRITTEN = 900
 SECTOR = 512
 OLD = (b"the bytes of a file that was removed long ago\n" * 90)[:4096]
 
@@ -291,7 +291,7 @@ class Trees:
             path = "%s/%s" % (self.high[0], name)
             said = self.run(["debugfs", "-R", "stat " + path, at]).split("EXTENTS:")[1]
             runs = [(int(a), int(b or a)) for a, b in
-                    re.findall(r"\(\d+(?:-\d+)?\)(?:\[u\])?:(\d+)(?:-(\d+))?", said)]
+                    re.findall(r"\(\d+(?:-\d+)?(?:\[u\])?\):(\d+)(?:-(\d+))?", said)]
             full = 0
             with open(self.disk, "rb") as f:
                 for first, last in runs:

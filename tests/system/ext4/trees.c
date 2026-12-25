@@ -53,6 +53,8 @@
 #define DESK      "/desk"
 #define PIECE     65536
 #define PATHS     8192
+/* The file that holds the blocks below 2^32 (`claim_low`). */
+#define LOW       VOLUME "/low"
 /* A file longer than this is read at its ends and at `far_at` alone. */
 #define LONG_FILE (64LL << 20)
 /* The names of the directory `names` and of `long`, whose names take a block
@@ -828,9 +830,34 @@ static void crowd(void)
             "move a directory into a crowd");
 }
 
-/** Make WIDE directories in the root, which both systems spread over all of a
- * volume, each with a file, one of many runs, one that is claimed, a block of
- * attributes, a link with a block and a directory with an index. */
+/** Claim, for a file LOW, the free blocks of a volume below 2^32, unless there
+ * is that file, so that what is made next lies past them. Rach2 fills a volume
+ * from the front. `free_low` gives them back, a step later: that reads a bitmap
+ * for each 128 MiB. */
+void claim_low(void)
+{
+    struct statvfs sv;
+    int fd;
+
+    if (access(LOW, F_OK) == 0)
+        return;
+    fd = open(LOW, O_CREAT | O_EXCL | O_RDWR, 0600);
+    require(fd >= 0 && fstatvfs(fd, &sv) == 0, LOW);
+    require(fallocate(fd, 0, 0, ((1LL << 32) - 2) * (long long)sv.f_bsize) == 0 && close(fd) == 0,
+            "claim the blocks below 2^32");
+}
+
+/** Give back what `claim_low` took. */
+void free_low(void)
+{
+    require(unlink(LOW) == 0, "remove " LOW);
+}
+
+/** Make WIDE directories in the root, over all of a volume, each with a file,
+ * one of many runs, one that is claimed, a block of attributes, a link with a
+ * block and a directory with an index. Linux spreads them by itself; on Rach2
+ * the first half lies below block 2^32 and the second past it, and what the
+ * first left there stays claimed. */
 static void wide(void)
 {
     char target[200], dir[64];
@@ -840,6 +867,8 @@ static void wide(void)
     memset(target, 't', sizeof(target) - 1);
     target[sizeof(target) - 1] = '\0';
     for (k = 0; k < WIDE; k++) {
+        if (k == WIDE / 2 && word("cut.linux") == NULL)
+            claim_low();
         snprintf(dir, sizeof(dir), "w.%ld", k);
         directory(dir);
         make_whole(in(dir, "whole"), 5 * bs + k);

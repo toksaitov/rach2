@@ -58,6 +58,8 @@ void runs_load(void);
 void stranger_load(void);
 void trees_load(void);
 void damage_load(void);
+void claim_low(void);
+void free_low(void);
 void swaps(void);
 void ops_load(void);
 void truncs_load(void);
