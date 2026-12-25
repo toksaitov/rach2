@@ -81,7 +81,8 @@
  * direct-access device is a disk; anything else on a LUN is passed over. */
 #define SCSI_TYPE_DISK 0x00
 
-/* Sense keys, of which this driver acts on three. */
+/* Sense keys, of which this driver acts on four. */
+#define SENSE_RECOVERED_ERROR 0x01
 #define SENSE_NOT_READY       0x02
 #define SENSE_ILLEGAL_REQUEST 0x05
 #define SENSE_UNIT_ATTENTION  0x06
@@ -277,6 +278,7 @@ struct msc_device {
     int quiescing;       /* a timeout's stop: 1 bulk IN in progress, 2 bulk OUT */
     int finish_status;   /* the status the request is completed with once its transfer is retired */
     int finish_then;     /* 1: REQUEST SENSE follows the retirement, before the completion */
+    int whole;           /* the request that its sense decides moved every byte, or has none */
     int finish_command;  /* 1: the command's end is acted on after the retirement */
     struct block_request *queue[MSC_QUEUE];
     int queue_flush[MSC_QUEUE];
@@ -1554,23 +1556,31 @@ static void unit_lost(struct msc_device *m)
 /**
  * Act on the REQUEST SENSE that followed the check condition of the request
  * being served, which ended with `status`: end the request, or send its command
- * once more (`step_command_done`).
+ * once more (`step_command_done`). A stick may give fewer bytes than were asked
+ * for. What it gave counts, as in Linux's `scsi_normalize_sense`
+ * (drivers/scsi/scsi_common.c), but a unit attention without its additional
+ * code sends nothing again, since another medium may be in the unit.
  */
 static void sense_done(struct msc_device *m, int status)
 {
-    int key = (status == CSW_GOOD && m->residue == 0) ? (m->scratch[2] & 0x0F) : -1;
+    uint32_t given = status == CSW_GOOD ? m->data_moved : 0;
+    int key = given > 2 ? (m->scratch[2] & 0x0F) : -1;
 
     m->sensing = 0;
     m->sense_key = key < 0 ? 0 : key;
+    if (key == SENSE_RECOVERED_ERROR && m->whole) {
+        serve_end(m, 0);
+        return;
+    }
     if (key == SENSE_ILLEGAL_REQUEST && m->flushing) {
         serve_end(m, 0);
         return;
     }
-    if (status == CSW_GOOD && (m->scratch[2] & 0x0F) == SENSE_UNIT_ATTENTION && medium_lost(m)) {
+    if (key == SENSE_UNIT_ATTENTION && medium_lost(m)) {
         unit_lost(m);
         return;
     }
-    if (key == SENSE_UNIT_ATTENTION && !m->retried) {
+    if (key == SENSE_UNIT_ATTENTION && given > 12 && !m->retried) {
         m->retried = 1;
         if ((m->flushing ? send_synchronize(m) : send_read_write(m, m->request)) == 0) {
             return;
@@ -1600,16 +1610,16 @@ static void sense_done(struct msc_device *m, int status)
  * transfer is retired, by REQUEST SENSE, since the stick takes no next command
  * until it has been asked, and the outcome depends on the sense key: ILLEGAL
  * REQUEST for a SYNCHRONIZE CACHE is a stick with no cache and not a failure,
- * UNIT ATTENTION says the stick was reset and the command is sent once more,
- * unless its medium changed or lost writes (`unit_lost`), and anything else
- * fails the request. A request
- * is good only when the wrapper says so and the data stage moved every byte,
- * since a wrapper claiming no residue over a short data stage is not a whole
- * read.
+ * RECOVERED ERROR says that the drive has done the command after all, UNIT
+ * ATTENTION says the stick was reset and the command is sent once more, unless
+ * its medium changed or lost writes (`unit_lost`), and anything else fails the
+ * request. A request is good only when the wrapper or that sense says so and
+ * the data stage moved every byte, since a wrapper claiming no residue over a
+ * short data stage is not a whole read.
  */
 static void step_command_done(struct msc_device *m)
 {
-    int status = m->status;
+    int status = m->status, whole;
 
     m->stage = STAGE_IDLE;
 
@@ -1737,16 +1747,13 @@ static void step_command_done(struct msc_device *m)
             sense_done(m, status);
             return;
         }
+        whole = m->flushing || (m->residue == 0 && m->data_moved == m->data_length);
         if (status == CSW_FAILED) {
+            m->whole = whole;
             serve_finish(m, -EIO, 1);
             return;
         }
-        serve_finish(m,
-                     (status == CSW_GOOD &&
-                      (m->flushing || (m->residue == 0 && m->data_moved == m->data_length)))
-                         ? 0
-                         : -EIO,
-                     0);
+        serve_finish(m, status == CSW_GOOD && whole ? 0 : -EIO, 0);
         return;
 
     default:

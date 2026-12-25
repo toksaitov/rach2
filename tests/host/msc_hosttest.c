@@ -114,6 +114,7 @@ static struct {
     int vanish_at;       /* the stage at which the device stops answering */
     int sense_key;       /* what the next REQUEST SENSE answers with, or 0 */
     int sense_asc;       /* and its additional sense code */
+    int sense_short;     /* how many of the 18 bytes it leaves out */
     int failed;          /* a command failed and its sense is owed */
     int senses;          /* REQUEST SENSE commands seen */
     uint32_t last_tag;   /* the tag of the last wrapper taken */
@@ -556,6 +557,23 @@ static void scsi_data_out(const unsigned char *buffer, uint32_t length)
     }
 }
 
+/** How many of the `length` bytes of the command in flight its data stage
+ * moves, the rest being its residue: all but a residue set for one command, and
+ * of REQUEST SENSE all but what the drive leaves out. */
+static uint32_t data_moves(uint32_t length)
+{
+    uint32_t left = (uint32_t)dev.residue;
+
+    if (left == 0 && cmd.cdb[0] == 0x03) {
+        left = (uint32_t)dev.sense_short;
+    }
+    dev.residue = 0;
+    if (left != 0) {
+        cmd.residue = left;
+    }
+    return length > left ? length - left : 0;
+}
+
 /** Return the status the wrapper of the command in flight will give: 0 for
  * success, 1 for a failed command, whose sense is then owed. */
 static int scsi_status(void)
@@ -726,13 +744,8 @@ int xhci_submit(struct xhci_ctrl *hc, int device, int endpoint, const struct usb
     }
 
     if (stage == 2) { /* the data stage */
-        uint32_t moved = transfer->length;
+        uint32_t moved = data_moves(transfer->length);
 
-        if (dev.residue != 0) {
-            moved = (transfer->length > dev.residue) ? transfer->length - dev.residue : 0;
-            cmd.residue = dev.residue;
-            dev.residue = 0;
-        }
         if (cmd.data_in) {
             scsi_data_in(transfer->buffer, moved);
         } else {
@@ -982,6 +995,7 @@ static void model_reset(void)
         dev.medium[i] = (unsigned char)(i & 0xFF);
     }
     dev.sense_key = 0;
+    dev.sense_short = 0;
     dev.failed = 0;
     dev.senses = 0;
     dev.last_tag = 0;
@@ -1299,6 +1313,51 @@ static void fixed_disk_rows(void)
           write_after(0, 3, 0x5A, 1, 0x28) == 0 && dev.medium[3 * SECTOR] == 0x5A && drops == 0);
     CHECK("and one after a write not flushed fails",
           write_after(0, 4, 0x5B, 1, 0x28) == -EIO && drops == 1);
+}
+
+/** Write a sector of `fill` at `lba` of a new stick, which moves all of it but
+ * `lost` bytes and then fails the command with the sense `key` and `asc`, given
+ * without its last `left` bytes: the status. */
+static int write_sensed(uint32_t lba, int fill, int lost, int key, int asc, int left)
+{
+    static unsigned char page[SECTOR];
+    int i;
+
+    attach_units(1);
+    for (i = 0; i < SECTOR; i++) {
+        page[i] = (unsigned char)fill;
+    }
+    dev.fail_next_data = 1;
+    dev.residue = lost;
+    dev.sense_key = key;
+    dev.sense_asc = asc;
+    dev.sense_short = left;
+    return served(0, make_request(1, lba, 1, page), 0);
+}
+
+/** A sense that says the drive has recovered, by which the command is done when
+ * all its bytes moved, and one shorter than was asked for, whose bytes count as
+ * far as they go. A unit attention that ends before its additional code could
+ * be that of another card, so nothing is sent again after it. */
+static void odd_sense_rows(void)
+{
+    static unsigned char nothing[SECTOR];
+
+    CHECK("a write that the drive recovered is done",
+          write_sensed(3, 0x5A, 0, 0x01, 0x17, 0) == 0 && dev.senses == 1);
+    CHECK("and is to be flushed", msc_block_device(0)->unflushed);
+    dev.sync_fails = 1;
+    CHECK("by a flush that may be recovered too",
+          served(0, make_request(0, 0, 0, nothing), 1) == 0 && !msc_block_device(0)->unflushed);
+    CHECK("one that moved a part of its bytes is not",
+          write_sensed(3, 0x5A, 100, 0x01, 0x17, 0) == -EIO);
+    CHECK("8 bytes of sense say that the drive recovered",
+          write_sensed(3, 0x5A, 0, 0x01, 0x17, 10) == 0);
+    CHECK("13 bytes that it was reset, and the write is sent again",
+          write_sensed(3, 0x5A, 0, 0x06, 0x29, 5) == 0 && dev.medium[3 * SECTOR] == 0x5A);
+    CHECK("8 bytes do not say what the attention is for",
+          write_sensed(3, 0x5A, 0, 0x06, 0x28, 10) == -EIO);
+    CHECK("and nothing is sent again", dev.senses == 1 && drops == 0);
 }
 
 /** Hand the first stick a write, or a flush, hold back the answer to its
@@ -1905,6 +1964,7 @@ int main(void)
     changed_medium_rows();
     slow_stick_rows();
     fixed_disk_rows();
+    odd_sense_rows();
 
     /* The flush's three answers. */
     model_reset();
