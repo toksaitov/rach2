@@ -557,7 +557,8 @@ the UUID of the data partition
 .Pq Xr recovery 7 .
 Recovery ends the run with
 .Cm checked .
-A run the power cut off leaves
+A run that the power cut off, or whose e2fsck was not started or was ended by
+a signal, leaves
 .Ql ran-N ,
 and the next boot arms run
 .Ar N No + 1 ;

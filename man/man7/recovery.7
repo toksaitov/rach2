@@ -161,7 +161,8 @@ A volume
 .Ql e2fsck -p
 refuses is not checked again until a person has run
 .Ql e2fsck -f -y
-on it here, and a check cut off three times in a row is not armed again;
+on it here, and a check that a loss of power or a signal cut off three times
+in a row is not armed again;
 .Xr bootctl 8
 says so at each boot.
 Without either token a recovery boot repairs nothing.

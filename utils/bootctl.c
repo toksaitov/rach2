@@ -2396,12 +2396,12 @@ static int write_kept_menu(const struct kept *k, int run)
  *
  * A run that ended has removed CHECK_KEY (`cmd_checked`), so each stop of the
  * machine costs one run at most, and a volume that a run left with faults is
- * in the menu's line of them and costs no more. A run the power cut off left
- * `ran-N`, and the next is armed as N + 1; after CHECKS_MAX of them the
- * volumes are left like those, so that a check that never ends cannot make
- * every restart a long one. When the line has no room for one of them, the
- * last `ran-N` stays, which has the same effect. A disk with no menu slot gets
- * no check.
+ * in the menu's line of them and costs no more. A run that the power cut off,
+ * or whose e2fsck was not started or was ended by a signal, left `ran-N`, and
+ * the next is armed as N + 1; after CHECKS_MAX of them the volumes are left
+ * like those, so that a check that never ends cannot make every restart a long
+ * one. When the line has no room for one of them, the last `ran-N` stays, which
+ * has the same effect. A disk with no menu slot gets no check.
  */
 static void arm_kept(const uint8_t *env)
 {

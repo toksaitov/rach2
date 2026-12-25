@@ -1832,11 +1832,12 @@ static int uuid_place(const char *list, const char *uuid)
 }
 
 /**
- * Run `e2fsck -p` on the partition node `node`, wait for it and say its
- * status on the console. Returns the status, 8 for a check that was not
- * waited for or did not exit, or -1 when no fork succeeded: a fork that fails
- * is retried up to five times a second apart, because a check skipped is a
- * repair not made.
+ * Run `e2fsck -p` on the partition node or image file `node`, wait for it and
+ * say its status on the console. Returns the status, or -1, having said why,
+ * when the check did not run to its end, which says nothing of the volume:
+ * no fork succeeded, the program could not be started, or a signal ended it.
+ * A fork that fails is retried up to five times a second apart, because a
+ * check skipped is a repair not made.
  */
 static int run_e2fsck(char *node)
 {
@@ -1854,7 +1855,7 @@ static int run_e2fsck(char *node)
         argv[2] = node;
         argv[3] = 0;
         execve("/sbin/e2fsck", argv, environ);
-        _exit(127);
+        _exit(127); /* no status of e2fsck's own */
     }
     if (pid < 0) {
         fprintf(stderr, "init: e2fsck: %s: fork failed\n", node);
@@ -1862,13 +1863,20 @@ static int run_e2fsck(char *node)
     }
     while (waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR) {
-            status = 8 << 8; /* not waited for: reported as e2fsck's own error */
-            break;
+            fprintf(stderr, "init: e2fsck: %s: not waited for: %s\n", node, strerror(errno));
+            return -1;
         }
     }
-    status = WIFEXITED(status) ? WEXITSTATUS(status) : 8;
-    fprintf(stderr, "init: e2fsck: %s: status %d\n", node, status);
-    return status;
+    if (!WIFEXITED(status)) {
+        fprintf(stderr, "init: e2fsck: %s: ended by signal %d\n", node, WTERMSIG(status));
+        return -1;
+    }
+    if (WEXITSTATUS(status) == 127) {
+        fprintf(stderr, "init: e2fsck: %s: not started\n", node);
+        return -1;
+    }
+    fprintf(stderr, "init: e2fsck: %s: status %d\n", node, WEXITSTATUS(status));
+    return WEXITSTATUS(status);
 }
 
 /**
@@ -1910,16 +1918,17 @@ static int report_unseen(const char *list, unsigned long seen)
  * `e2fsck -p` repairs what needs no question and leaves the rest for a
  * person; its status is the record, on the console and so in the boot log: 0
  * clean, 1 repaired, 2 repaired and a reboot wanted, 4 left with faults, 8 an
- * error (`run_e2fsck`). Returns 0 when every volume `only` names was found
- * and each check ended with a status below 4, and -1 otherwise, having said
- * which volume was not checked so. `*left` gets a bit, by its place in
- * `only`, for each volume whose check ended with another status.
+ * error. Returns 0 when every volume `only` names was found and each check
+ * ended with a status below 4, and -1 otherwise, having said which volume was
+ * not checked so. `*mended` gets a bit, by its place in `only`, for each volume
+ * whose check ended so, and `*left` for each whose check ended with another
+ * status; one whose check did not run to its end (`run_e2fsck`) gets neither.
  */
-static int check_partitions(const char *only, unsigned long *left)
+static int check_partitions(const char *only, unsigned long *mended, unsigned long *left)
 {
-    unsigned long seen = 0;
     int i, status, ok = 1;
 
+    *mended = 0;
     *left = 0;
     if (access("/sbin/e2fsck", X_OK) != 0) {
         if (only) {
@@ -1950,10 +1959,10 @@ static int check_partitions(const char *only, unsigned long *left)
                 *left |= 1ul << place;
             }
         } else if (place >= 0 && place < 32) {
-            seen |= 1ul << place;
+            *mended |= 1ul << place;
         }
     }
-    if (only && report_unseen(only, seen) != 0) {
+    if (only && report_unseen(only, *mended) != 0) {
         ok = 0;
     }
     return ok ? 0 : -1;
@@ -2043,7 +2052,8 @@ static int boot_line_value(const char *name, char *value, size_t size)
  * or ext4, which a check has just left clean. The volume is mounted for it, and
  * nothing else of it is touched. Returns 0, or -1 having said why the image
  * was not checked or is left with faults; `uuid` then has the image's UUID,
- * or is empty when the image could not be read.
+ * or is empty when the image could not be read or its check did not run to
+ * its end.
  */
 static int check_root_image(const char *spec, char uuid[37])
 {
@@ -2074,8 +2084,10 @@ static int check_root_image(const char *spec, char uuid[37])
         return -1;
     }
     if (volume_type(path, sb)) {
-        extsuper_uuid(sb, uuid);
         status = run_e2fsck(path);
+        if (status >= 0) {
+            extsuper_uuid(sb, uuid);
+        }
     } else {
         fprintf(stderr, "init: e2fsck: %s: no ext2, ext3 or ext4 file system\n", path);
     }
@@ -2114,8 +2126,9 @@ static void record_check(char *list)
 
 /**
  * Check the volumes the boot line names with `rach2.fsck=UUID,...`, then the
- * root image it names with `rach2.fsckimage=UUID:/PATH`, and restart the
- * machine, so that its next boot takes the saved default.
+ * root image it names with `rach2.fsckimage=UUID:/PATH`, unless the volume it
+ * is on was not mended, and restart the machine, so that its next boot takes
+ * the saved default.
  *
  * `bootctl` writes that line on a one-boot entry of the installed system's
  * menu. `bootctl fsck` does for volumes the kernel left read-only for
@@ -2126,22 +2139,22 @@ static void record_check(char *list)
  * with something kept for e2fsck. The system runs on those as they are, so
  * that check restarts whatever it found, having recorded the volumes it left
  * with faults, for which it is not run again (`record_check`). One that could
- * not read what it was to check records nothing, and counts for `bootctl` as
- * one that the power cut off.
+ * not read what it was to check, or whose e2fsck did not run to its end,
+ * records nothing, and counts for `bootctl` as one that the power cut off.
  */
 static void check_named_volumes(void)
 {
     char list[512], image[256], uuid[37], named[512 + 37];
-    unsigned long left;
+    unsigned long mended, left;
     const char *p;
     size_t used = 0;
-    int i, ok;
+    int i, ok, place;
 
     if (!boot_line_value("rach2.fsck", list, sizeof(list))) {
         return;
     }
     fprintf(stderr, "init: e2fsck: %s: checking after an unclean stop, then restarting\n", list);
-    ok = check_partitions(list, &left) == 0;
+    ok = check_partitions(list, &mended, &left) == 0;
     named[0] = '\0';
     for (p = list, i = 0; p != NULL && i < 32; p = strchr(p, ','), i++) {
         p += *p == ',';
@@ -2149,10 +2162,13 @@ static void check_named_volumes(void)
             used += (size_t)sprintf(named + used, "%s%.36s", used > 0 ? "," : "", p);
         }
     }
-    if (boot_line_value("rach2.fsckimage", image, sizeof(image)) && strlen(image) > 37 &&
-        uuid_place(named, image) < 0 && check_root_image(image, uuid) != 0) {
-        ok = 0;
-        sprintf(named + used, "%s%s", used > 0 && uuid[0] != '\0' ? "," : "", uuid);
+    if (boot_line_value("rach2.fsckimage", image, sizeof(image)) && strlen(image) > 37) {
+        place = uuid_place(list, image);
+        if ((place < 0 || (mended & ~left & (1ul << place))) &&
+            check_root_image(image, uuid) != 0) {
+            ok = 0;
+            sprintf(named + used, "%s%s", used > 0 && uuid[0] != '\0' ? "," : "", uuid);
+        }
     }
     if (boot_line_has("rach2.fsckreturn")) {
         if (ok || named[0] != '\0') {
@@ -4566,9 +4582,9 @@ static void set_up(void)
 #endif
 #ifdef INIT_METAL
     if (boot_line_has("rach2.fsck")) {
-        unsigned long left;
+        unsigned long mended, left;
 
-        (void)check_partitions(NULL, &left);
+        (void)check_partitions(NULL, &mended, &left);
     }
 #endif
 #if defined(INIT_METAL) && !defined(INIT_RECOVERY)

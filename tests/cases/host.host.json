@@ -911,6 +911,11 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "initcheck",
+          "checks": "tests/host/initcheck_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "initpolicy",
           "checks": "tests/host/initpolicy_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
           "source": "scenario"

@@ -239,8 +239,8 @@ it stays up.
 writes that token on a one-boot entry, as below.
 With
 .Ql rach2.fsckimage= Ns Ar UUID : Ns Ar /PATH
-it then mounts the partition of that UUID, unless its check left faults,
-on
+it then mounts the partition of that UUID, unless its check left faults or
+did not end, on
 .Pa /tmp/data
 and runs
 .Ql e2fsck -p
@@ -256,7 +256,8 @@ e2fsck, it runs
 .Ql bootctl checked
 with the volumes left at status 4 or above, or with none, and restarts the
 machine whatever the checks found; a check that could not find or read a
-volume records nothing, and counts as a run the power cut off.
+volume, or whose e2fsck was not started or was ended by a signal, records
+nothing, and counts as a run the power cut off.
 Its console session is a shell without a login, since the image has no
 accounts of the machine's; see
 .Xr recovery 7 .
@@ -891,6 +892,13 @@ leaves the levels alone, with:
 .Pp
 The recovery file system check reports its status as:
 .Dl init: e2fsck: /dev/diskNpM: status S
+and a check that did not run to its end as one of:
+.Bd -literal -offset indent
+init: e2fsck: /dev/diskNpM: fork failed
+init: e2fsck: /dev/diskNpM: not started
+init: e2fsck: /dev/diskNpM: ended by signal N
+init: e2fsck: /dev/diskNpM: not waited for: ERROR
+.Ed
 .Pp
 Recovery's check of the volumes
 .Ql rach2.fsck=
