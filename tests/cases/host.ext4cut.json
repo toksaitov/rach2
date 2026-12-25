@@ -830,6 +830,122 @@
       "native": {"plan": "host"}
     },
     {
+      "case_id": "host.ext4cut.ext4-crowd",
+      "behavior": "Linux makes 65,301 directories in one, and as many as 65,000 links allow without dir_nlink, thins the crowd and empties the volume, and Rach2 reads the same each time",
+      "units": ["ext4", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_dir.c", "rach2/sys/fs/ext2_xattr_ops.c", "rach2/sys/fs/ext4_extents.c", "rach2/sys/fs/ext4_htree.c", "rach2/sys/fs/ext4_csum.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "tests/system/ext4/check.py", "tests/system/ext4/trees.py", "tests/system/ext4/trees.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "ext4-crowd"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: the crowded directory of a volume with dir_nlink has 65,301 directories and a count of 1, and that of one without has 64,998 and a count of 65,000; after the making, the thinning and the emptying every name is the same text in the writer's look and in the other system's, and e2fsck -fn finds the volume clean", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "gap": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2147483648, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext4cut.rach2-ext4-crowd",
+      "behavior": "Rach2 makes 65,301 directories in one, and as many as 65,000 links allow without dir_nlink, thins the crowd and empties the volume, and Linux reads the same each time",
+      "units": ["ext4", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_dir.c", "rach2/sys/fs/ext2_xattr_ops.c", "rach2/sys/fs/ext4_extents.c", "rach2/sys/fs/ext4_htree.c", "rach2/sys/fs/ext4_csum.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "tests/system/ext4/check.py", "tests/system/ext4/trees.py", "tests/system/ext4/trees.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "rach2-ext4-crowd"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: the crowded directory of a volume with dir_nlink has 65,301 directories and a count of 1, and that of one without has 64,998 and a count of 65,000; after the making, the thinning and the emptying every name is the same text in the writer's look and in the other system's, and e2fsck -fn finds the volume clean", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "gap": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2147483648, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext4cut.ext4-wide",
+      "behavior": "Linux puts files, attributes, links, directories and tree nodes past block 2^32 of a volume of 20 TiB, Rach2 swaps to two files there, and Rach2 reads the same each time",
+      "units": ["ext4", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_dir.c", "rach2/sys/fs/ext2_xattr_ops.c", "rach2/sys/fs/ext4_extents.c", "rach2/sys/fs/ext4_htree.c", "rach2/sys/fs/ext4_csum.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "tests/system/ext4/check.py", "tests/system/ext4/trees.py", "tests/system/ext4/trees.c", "tests/system/ext4/swaps.c", "rach2/sys/mm/swapfile.c", "rach2/sys/fs/ext2_alloc.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "ext4-wide"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: debugfs finds a file, a block of attributes, a link, a directory and a node of a tree past block 2^32; the memory of a process of Rach2 that went to the two swap files, written and claimed, comes back as it was, and their pages past block 2^32 of the disk were written; after each step every name is the same text in the writer's looks and in the other system's, and e2fsck -fn finds the volume clean", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "gap": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2147483648, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext4cut.rach2-ext4-wide",
+      "behavior": "Rach2 puts files, attributes, links, directories and tree nodes past block 2^32 of a volume of 20 TiB, Rach2 swaps to two files there, and Linux reads the same each time",
+      "units": ["ext4", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_dir.c", "rach2/sys/fs/ext2_xattr_ops.c", "rach2/sys/fs/ext4_extents.c", "rach2/sys/fs/ext4_htree.c", "rach2/sys/fs/ext4_csum.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "tests/system/ext4/check.py", "tests/system/ext4/trees.py", "tests/system/ext4/trees.c", "tests/system/ext4/swaps.c", "rach2/sys/mm/swapfile.c", "rach2/sys/fs/ext2_alloc.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "rach2-ext4-wide"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: debugfs finds a file, a block of attributes, a link, a directory and a node of a tree past block 2^32; the memory of a process of Rach2 that went to the two swap files, written and claimed, comes back as it was, and their pages past block 2^32 of the disk were written; after each step every name is the same text in the writer's looks and in the other system's, and e2fsck -fn finds the volume clean", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "gap": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2147483648, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
       "case_id": "host.ext4cut.rach2-ext4-damage",
       "behavior": "Rach2 mounts, reads and writes small ext4 volumes that are broken by hand, one for each check of what a disk says, with right checksums behind the broken place",
       "units": ["ext4", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_dir.c", "rach2/sys/fs/ext2_xattr_ops.c", "rach2/sys/fs/ext4_extents.c", "rach2/sys/fs/ext4_htree.c", "rach2/sys/fs/ext4_csum.c", "rach2/sys/fs/ext2_super.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/jbd2_recover.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "tests/system/ext4/check.py", "tests/system/ext4/damage.py", "tests/system/ext4/damage.c"],

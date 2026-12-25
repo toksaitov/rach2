@@ -23,26 +23,27 @@ Usage: python3 -I tests/system/ext4/check.py --list
 A case is FS-LOAD, as ext4-runtime; or FS-faults, which shows that the judge
 finds each of the faults that journal.py and cuts.py can build in: the log of
 the load that forces a fault must pass without it and fail with it; or
-rach2-FS-fails-KIND, in which the disk fails one request of that kind of disk.py's
-under a writer, who must be told, must write nothing in place from then on and
-must keep each file it had synced, and without its -KIND stands for them all;
-or rach2-FS-mounts, in which it fails one request
-after the other of the mounts of a volume that was cut, and of their ends; or
-FS-turns, FS being ext2 too, in which Linux and Rach2 write one volume TURNS
-times each, one after the other: each checks what is there before it changes
-it, and after each the host reads every file and e2fsck -fn is clean; or
-FS-trees and rach2-FS-trees, in which Linux or Rach2 fills, cuts and empties
-the volumes of trees.py, or those that --only names, and both must see the
-same on them each time; or rach2-ext4-damage, in which Rach2 mounts, reads and
-writes the volumes of damage.py, each broken in one place, or those that --only
-names. A name without its file system, as runtime or
-rach2-runtime, is the case on ext3 and then on ext4. A case works in a directory of the host's
-memory, /dev/shm, as ../ext2cut/check.py does; `room` says how much it may
-take, and a case for which the memory has no room fails before it starts.
-Each case prints `ext4: CASE: pass` or `ext4: CASE: fail: WHY`, and the status
-is 0 when all passed. The directory of a failed case is moved to TMPDIR and
-kept, with the log, the volumes, the notes and the console, from which
-`cuts.py --seed S DIR` cuts again.
+rach2-FS-fails-KIND, in which the disk fails one request of that kind of
+disk.py's under a writer, who must be told, must write nothing in place from
+then on and must keep each file it had synced, and without its -KIND stands
+for them all; or rach2-FS-mounts, in which it fails one request after the
+other of the mounts of a volume that was cut, and of their ends; or FS-turns,
+FS being ext2 too, in which Linux and Rach2 write one volume TURNS times each,
+one after the other: each checks what is there before it changes it, and after
+each the host reads every file and e2fsck -fn is clean; or FS-trees and
+rach2-FS-trees, in which Linux or Rach2 fills, cuts and empties the volumes of
+trees.py, or those that --only names, and both must see the same on them each
+time, FS-crowd, with a directory of 65,301 others, and FS-wide, on a volume of
+20 TiB; or rach2-ext4-damage, in which Rach2 mounts, reads and writes the
+volumes of damage.py, each broken in one place, or those that --only names. A
+name without its file system, as runtime or rach2-runtime, is the case on ext3
+and then on ext4. A case works in a directory of the host's memory, /dev/shm,
+as ../ext2cut/check.py does; `room` says how much it may take, and a case for
+which the memory has no room fails before it starts. Each case prints `ext4:
+CASE: pass` or `ext4: CASE: fail: WHY`, and the status is 0 when all passed.
+The directory of a failed case is moved to TMPDIR and kept, with the log, the
+volumes, the notes and the console, from which `cuts.py --seed S DIR` cuts
+again.
 
 A load is cut at up to 1000 points, `runtime` at 6000, or at --cuts of them.
 --replay names the program that replays each cut beside e2fsprogs, in place of

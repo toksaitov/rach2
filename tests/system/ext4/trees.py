@@ -1,14 +1,13 @@
 """trees.py: the cases of check.py in which one system writes volumes of every
 shape and both read them, with no power cut.
 
-A guest has several volumes, each on a partition of its first disk, and
-writes what it finds on them, a line for each name, to a file on its second
-(trees.c).
-The writer fills each volume, looks at it, mounts it again and looks once
-more; then the other system looks; then the same after the writer cut what it
-had made, and after it removed everything. All looks at a volume must be the
-same text, but for what a look at a mounted volume cannot know yet, and e2fsck
--fn must find the volume clean each time.
+A guest has several volumes, each on a partition of its first disk, and writes
+what it finds on them, a line for each name, to a file on its second (trees.c).
+The writer fills each volume and looks at it; then the other system looks; then
+the same after the writer cut what it had made, and after it removed
+everything. KINDS has what is written, and how often each looks. All looks at a
+volume must be the same text, but for what a look at a mounted volume cannot
+know yet, and e2fsck -fn must find the volume clean each time.
 """
 
 import concurrent.futures
