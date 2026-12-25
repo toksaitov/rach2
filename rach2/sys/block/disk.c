@@ -260,6 +260,22 @@ int disk_count(void)
     return ndisks;
 }
 
+void disks_flush(void)
+{
+    int n;
+
+    for (n = 0; n < DISK_MAX; n++) {
+        uint32_t flags = disks_lock();
+        const struct disk *d = disk_at(n);
+        block_device_t *dev = d && d->present ? d->dev : 0;
+
+        disks_unlock(flags);
+        if (dev && block_flush(dev) != 0) {
+            klog(KLOG_WARN, "disk", "disk%d: the flush of its cache failed", n);
+        }
+    }
+}
+
 /** The `part_read_fn` of a scan: read through the device `ctx`. */
 static int read_backing(void *ctx, uint64_t lba, uint32_t count, void *buf)
 {

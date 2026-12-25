@@ -153,6 +153,15 @@ struct disk *disk_of(block_device_t *dev);
 int disk_count(void);
 
 /**
+ * Flush the cache of every disk that is present, one after another, before the
+ * power goes, as Linux's `sd_shutdown` does (drivers/scsi/sd.c): the raw writes
+ * of a stick that nobody synced may be in its cache alone. A flush that fails
+ * is logged and the next disk taken; a disk that never answers costs the
+ * deadline of its request. The caller is in a system call and holds no lock.
+ */
+void disks_flush(void);
+
+/**
  * Read `d`'s partition table and publish its partition views over
  * `backing`, which is `d->dev` or the lag device wrapping it.
  *

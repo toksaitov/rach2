@@ -2484,6 +2484,11 @@ static void shutdown_others(uint64_t deadline)
  * have put the cleared flag on the medium, so the next boot may or may not ask
  * for `fsck.krffs`.
  *
+ * The cache of every disk is flushed after the file systems (`disks_flush`),
+ * for what was written to a disk's node and never synced; a boot that falls
+ * back before its first process has written none, and is in no call that could
+ * wait for a stick.
+ *
  * Scheduling is disabled then, so that nothing else runs on this processor:
  * the timer does not switch away from a system call (`in_syscall`), and
  * `sched_disable` covers the debug shell and the kernel threads, where it
@@ -2547,6 +2552,9 @@ void kernel_shutdown(int how)
     }
     if (!_krffs_on_disk && !root) {
         (void)pc_sync();
+    }
+    if (proc_in_syscall()) {
+        disks_flush();
     }
     usb_thread_park();
     virtio_blk_park();

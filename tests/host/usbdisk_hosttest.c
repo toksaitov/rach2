@@ -17,7 +17,7 @@
  * while its table is being read is reclaimed too; a plug after a pull takes
  * the number back; two units of one device are two disks; and the stack's
  * step only notes what the thread's pass then does. One row checks disk.c's
- * limit on a device's size.
+ * limit on a device's size, and one its flush of every disk at a power off.
  */
 extern int printf(const char *fmt, ...);
 extern void *memset(void *p, int c, unsigned long n);
@@ -183,6 +183,21 @@ int block_request(block_device_t *device, int write, uint64_t lba, uint32_t coun
         out[i] = medium[device - &unit[0][0]][lba * SECTOR + i];
     }
     return 0;
+}
+
+/* The flushes asked of the units of device 0, and the answer of unit 0's. */
+static int flushes[MSC_MAX_LUNS];
+static int flush_answer;
+
+/** Count a flush of the unit `device` is on device 0; unit 0's answer is
+ *  `flush_answer`, and any other's 0. */
+int block_flush(block_device_t *device)
+{
+    if (device < &unit[0][0] || device >= &unit[0][MSC_MAX_LUNS]) {
+        return -5;
+    }
+    flushes[device - &unit[0][0]]++;
+    return device == &unit[0][0] ? flush_answer : 0;
 }
 
 /** A millisecond between two looks passes at once. */
@@ -645,6 +660,33 @@ static void during_rows(void)
 }
 
 /**
+ * Check the flush of a power off: every disk is flushed once, those after one
+ * whose flush fails too, and a stick that was pulled, which a mount still
+ * holds, is not asked.
+ */
+static void flush_rows(void)
+{
+    mbr_medium(0);
+    mbr_medium(1);
+    plug(0, 0);
+    plug(0, 1);
+    (void)usbdisk_service();
+    disks_flush();
+    CHECK("a power off flushes every disk once", flushes[0] == 1 && flushes[1] == 1);
+    flush_answer = -5;
+    disks_flush();
+    CHECK("and those after one that fails", flushes[0] == 2 && flushes[1] == 2);
+    flush_answer = 0;
+    mount_holds = 1;
+    usbdisk_left(0);
+    (void)usbdisk_service();
+    disks_flush();
+    CHECK("and none that has gone", disk_at(0) != 0 && flushes[0] == 2 && flushes[1] == 2);
+    mount_holds = 0;
+    (void)usbdisk_service();
+}
+
+/**
  * Check the registry's size limit: a device whose bytes 64 bits cannot count
  * is refused, and one sector fewer is not.
  */
@@ -670,7 +712,7 @@ static void size_rows(void)
  * takes several requests. Ten plugs and pulls of a stick nobody holds leave
  * every record free, one registry record serving them all. Then the rows of
  * two units, of what the step leaves to the pass, of what it brings while a
- * pass reads, and of the registry's size limit.
+ * pass reads, of the flush at a power off, and of the registry's size limit.
  */
 int main(void)
 {
@@ -733,6 +775,7 @@ int main(void)
     two_unit_rows();
     step_rows();
     during_rows();
+    flush_rows();
     size_rows();
 
     if (fails == 0) {
