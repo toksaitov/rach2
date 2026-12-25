@@ -18,10 +18,15 @@
 # kept. The others must fit with RESERVE left free. Each is written under a
 # name of its own, checked by its digest as the partition gives it back, and
 # then renamed, so that a copy cut short leaves no file that a case would
-# take. No other file of the partition is written.
+# take. The partition's directory native, which is also the target of the
+# native cases on the installed system, is made when it is absent, and gets
+# the mode 0711 that native-deploy asks of a target, which refuses another
+# only once that system runs. One that root does not own is refused. No other
+# file of the partition is written.
 #
-# It prints `keptcopy: NAME: kept` or `keptcopy: NAME: copied` for each file
-# and ends 0 when every file is in place. A failure is named on stderr as
+# It prints `keptcopy: NAME: kept` or `keptcopy: NAME: copied` for each file,
+# and `keptcopy: native: MODE, now 711` for a mode it changed, and ends 0 when
+# every file is in place. A failure is named on stderr as
 # `keptcopy: refused: WHY`, with exit status 1, or 2 for a usage error.
 set -eu
 
@@ -99,6 +104,13 @@ if [ -z "$at" ]; then
 fi
 case $at in *[!A-Za-z0-9._/-]*) refuse "$data is mounted on $at" ;; esac
 
+machine "n=$at/native
+    [ -e \$n ] || [ -L \$n ] || mkdir -m 0711 \$n || exit 1
+    [ -d \$n ] && [ ! -L \$n ] && is=\$(stat -c %u:%a \$n) || exit 1
+    [ \"\$is\" != 0:711 ] || exit 0
+    [ \"\${is%:*}\" = 0 ] && chmod 0711 \$n && echo \"keptcopy: native: \${is#*:}, now 711\"" < /dev/null ||
+    refuse "$at/native is not a directory of root's, or could not be given the mode 0711"
+
 have=$(machine "cd $at && for n in $names; do [ ! -f \$n ] || sha256sum \$n; done" < /dev/null) ||
     refuse "the files on the machine could not be read"
 missing='' need=0
@@ -119,9 +131,6 @@ free=$(machine "df -Pk $at | awk 'NR == 2 { print \$4 }'" < /dev/null)
 [ "${free:-0}" -gt "$((need + RESERVE))" ] ||
     refuse "the partition has ${free:-0} KiB free, and the files take $need with $RESERVE kept free"
 
-# native keeps the mode that native-deploy asks of a target directory.
-machine "[ -d $at/native ] || mkdir -m 0711 $at/native" < /dev/null ||
-    refuse "no directory native could be made on the machine"
 for name in $missing; do
     want=$(echo "$list" | sed -n "s|^\([0-9a-f]*\) $name\$|\1|p")
     partial=$at/$name.new
