@@ -546,6 +546,10 @@ Files and disks:
 | A loss of power while the menu's changing part was written, at an update or when a check was armed, could have every start after it go to recovery or to a trial, with no menu shown | The old menu is cut short from its end before the new one is written, so the disk has one of the two, whole or cut short, and GRUB runs nothing of a block that is cut short | `abea1a4818` |
 | On a USB stick a loss of power while a partition grew, or while a new kernel or boot loader was put in place, could leave neither copy of the partition table, or a boot loader in part | Each such write is on the stick before the next one begins | `a11b96e247` |
 | An `fsync` through an overlay could report an old error again at each call | Each open file hears of an error once | `3a6271e7dc` |
+| Files written to a volume in a loop device just after it was mounted could be gone at the next mount | A mount that is refused has let go of the device before another can begin | `156478ccbc` |
+| The end of an image written to a USB stick from recovery could be missing after an `fsync`, or after a power off with no `fsync` | Both wait until the stick has the data on its medium | `c2a2108a03`, `a4abd2b5cd` |
+| `syncfs` could say that a KRFFS volume was saved though the volume had stopped at an error | It answers with the error | `262969cf78` |
+| A volume in a file of a FUSE mount could be damaged with no error reported, when the program that serves the mount had failed a write | The next flush of the volume answers with the error | `76034d7b0d` |
 
 Memory:
 
@@ -565,6 +569,7 @@ Waits, and calls that answered wrong:
 | A mount could stay busy, so that it was never unmounted | Each lookup leaves the mount it entered | `86e595d724`, `6737d36304` |
 | A removal through an overlay could wait for ever while root remounted the volume below | The removal waits outside the volume, and the remount goes on | `debb39fbce` |
 | Taking the Intel card from its driver could wait until a restart, and a device given to a virtual machine could stay held after its last close | Both end | `b927d40e18`, `033a132d0d`, `4d15dc0e8d` |
+| An open that asked to stay below a directory could, in a rare moment, open a file outside it, on an overlay, a FUSE mount or a FAT32 or exFAT volume | Such an open stays below the directory, or finds no file | `36768328e7`, `111f321c89` |
 | A semaphore could have a wrong value after a program that had asked for its changes to be undone | The undo is the sum of the changes, and a call that would pass its bound is `ERANGE` | `b5024dcf2e` |
 | mount(8) said that `/proc/mounts` leaves out a file system's own options | The page has what is shown | `0211d06244` |
 
