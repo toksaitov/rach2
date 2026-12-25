@@ -6,8 +6,10 @@
  * (`BLOCK_WRITE_THROUGH`) and its flush is a sync of the file, so a write
  * the buffer cache sends without `BLOCK_REQ_NOFLUSH`, and every durable sync
  * of the cache, ends with the file synced, while the cache's other writes
- * leave the sync to the next flush. That is what lets a file system be in a
- * file: an image on a disk, on a stick, or on a root that is only memory.
+ * leave the sync to the next flush. Each write to a file on a mount with
+ * `sync` ends with the file's fdatasync, as any write there does. That is what
+ * lets a file system be in a file: an image on a disk, on a stick, or on a
+ * root that is only memory.
  *
  * The device sleeps its caller and answers in the same call
  * (`BLOCK_CALLER_SYNC`): it takes no request of the pool, because the device
@@ -324,9 +326,30 @@ static int loop_read(block_device_t *device, uint64_t lba, uint32_t count, void 
 }
 
 /**
- * Write whole sectors into the file and sync it, since the buffer cache
- * takes a written block to be on the device; `-EROFS` on a read-only
- * attachment, `-EIO` for a short write or a failed sync.
+ * Sync the file `ino` of `mnt`, open as `handle`, by `sync`, `vfs_fsync` or
+ * `vfs_fdatasync`: 0, the sync's error, or a write-back error recorded since
+ * `*seen` looked, which moves past it, as Linux's loop syncs through its own
+ * open of the file (`lo_req_flush`, drivers/block/loop.c). The file's own
+ * errors are asked for beside the file system's, since a failed write-back of
+ * a mapping's pages is recorded there alone, and a sync after it may find
+ * nothing that fails.
+ */
+static int loop_sync_file(struct vfs_mount *mnt, void *handle, uint64_t ino, struct loop_seen *seen,
+                          int (*sync)(struct vfs_mount *mnt, void *handle, uint32_t *seen))
+{
+    int rc = sync(mnt, handle, &seen->fs);
+    int kept = vfs_ino_err_check(mnt, ino, &seen->file);
+
+    return rc != 0 ? rc : kept;
+}
+
+/**
+ * Write whole sectors into the file: 0; `-EROFS` on a read-only attachment, or
+ * `-EIO` for a short write or a failed sync. On a mount with `sync`
+ * (`vfs_write_syncs`) the write ends with the file's fdatasync, as Linux's
+ * worker's does in `generic_write_sync` (include/linux/fs.h), and otherwise the
+ * bytes are on the medium after the next flush. The device stays marked
+ * unflushed in either case, so that flush syncs the file whole.
  */
 static int loop_write(block_device_t *device, uint64_t lba, uint32_t count, const void *buffer)
 {
@@ -335,6 +358,7 @@ static int loop_write(block_device_t *device, uint64_t lba, uint32_t count, cons
     struct loop_file f;
     struct vfs_ref file;
     int32_t wrote;
+    int synced = 0;
 
     if (!loop_count_ok(count) || loop_begin(loop, lba, count, &f) != 0) {
         return -EIO;
@@ -352,6 +376,9 @@ static int loop_write(block_device_t *device, uint64_t lba, uint32_t count, cons
         filemap_disk_written(f.mnt, f.ino, lba * BLOCK_SECTOR_SIZE, buffer, (uint32_t)wrote);
     }
     vfs_node_unlock(&file);
+    if (wrote > 0 && vfs_write_syncs(f.mnt, f.handle)) {
+        synced = loop_sync_file(f.mnt, f.handle, f.ino, &loop->seen, vfs_fdatasync);
+    }
     loop_fs_exit();
     loop_end(loop, &f, 1, 0);
     if (wrote < 0 || (uint32_t)wrote != bytes) {
@@ -359,23 +386,12 @@ static int loop_write(block_device_t *device, uint64_t lba, uint32_t count, cons
              (int)(bytes - (wrote < 0 ? 0 : (uint32_t)wrote)));
         return -EIO;
     }
+    if (synced != 0) {
+        klog(KLOG_WARN, "loop", "write: loop%d: sector %u: the sync failed: %d", loop->index,
+             (uint32_t)lba, synced);
+        return -EIO;
+    }
     return 0;
-}
-
-/**
- * Sync the file `ino` of `mnt`, open as `handle`: 0, the sync's error, or a
- * write-back error recorded since `*seen` looked, which moves past it, as
- * Linux's loop syncs through its own open of the file (`lo_req_flush`,
- * drivers/block/loop.c). The file's own errors are asked for beside the file
- * system's, since a failed write-back of a mapping's pages is recorded there
- * alone, and a sync after it may find nothing that fails.
- */
-static int loop_sync_file(struct vfs_mount *mnt, void *handle, uint64_t ino, struct loop_seen *seen)
-{
-    int rc = vfs_fsync(mnt, handle, &seen->fs);
-    int kept = vfs_ino_err_check(mnt, ino, &seen->file);
-
-    return rc != 0 ? rc : kept;
 }
 
 /**
@@ -394,7 +410,7 @@ static int loop_flush(block_device_t *device, struct block_request *request)
         return -EIO;
     }
     loop_fs_enter();
-    rc = loop_sync_file(f.mnt, f.handle, f.ino, &loop->seen);
+    rc = loop_sync_file(f.mnt, f.handle, f.ino, &loop->seen, vfs_fsync);
     loop_fs_exit();
     loop_end(loop, &f, 0, rc == 0);
     return rc == 0 ? 0 : -EIO;
@@ -849,7 +865,7 @@ static int loop_take_desc(const struct open_file *ofd, struct vfs_ref *ref)
 static int loop_prepare(struct vfs_ref *ref, void *handle, struct vfs_stat *st,
                         struct loop_seen *seen)
 {
-    int rc = loop_sync_file(ref->mnt, handle, st->ino, seen);
+    int rc = loop_sync_file(ref->mnt, handle, st->ino, seen, vfs_fsync);
 
     if (rc == 0) {
         rc = vfs_getattr(ref->mnt, ref->node, st);

@@ -358,6 +358,29 @@ int vfs_fsync(struct vfs_mount *mnt, void *handle, uint32_t *seen)
     return sync_error;
 }
 
+/* The file is on a mount with `sync`, and the fdatasyncs it was asked for. */
+static int mount_syncs, data_syncs;
+
+/** Whether a write to the file ends with its fdatasync. */
+int vfs_write_syncs(const struct vfs_mount *mnt, void *handle)
+{
+    (void)mnt;
+    (void)handle;
+    return mount_syncs;
+}
+
+/** Count the fdatasync of the backing file, with no lock of it held, and
+ * return `sync_error`. */
+int vfs_fdatasync(struct vfs_mount *mnt, void *handle, uint32_t *seen)
+{
+    (void)mnt;
+    (void)handle;
+    (void)seen;
+    check(depth == 0, "the file is synced with its lock let go");
+    data_syncs++;
+    return sync_error;
+}
+
 /** Report whether a shared mapping has the file's pages in memory. */
 int filemap_disk_shared_mapped(const struct vfs_mount *mnt, uint64_t ino)
 {
@@ -534,6 +557,7 @@ static void reset(void)
     depth = opened = refs = active = busy = resolves = 0;
     open_error = sync_error = switch_mount = missing = mapped = map_in_sync = 0;
     file_errors = file_reported = 0;
+    mount_syncs = data_syncs = 0;
     waiting = in_read = in_farewell = NULL;
     works_pass();
 }
@@ -750,6 +774,35 @@ static void flush_row(void)
           "flush: the attachment detaches whole");
 }
 
+/** A write to a device over a file on a mount with `sync` is answered once the
+ * file's fdatasync has ended, and with an error when that or a write-back
+ * before it failed; one on another mount leaves the sync to the flush. */
+static void sync_mount_row(void)
+{
+    static uint8_t sector[BLOCK_SECTOR_SIZE];
+    block_device_t *loop;
+
+    reset();
+    check(loop_attach(0, "/image", 1) == 0, "sync mount: the image attaches");
+    loop = loop_attached_at(0);
+    check(loop && loop->write(loop, 0, 1, sector) == 0 && data_syncs == 0 && loop->unflushed,
+          "sync mount: a write on another mount leaves the sync to the flush");
+    mount_syncs = 1;
+    check(loop && loop->write(loop, 0, 1, sector) == 0 && data_syncs == 1,
+          "sync mount: a write ends with the file's fdatasync");
+    file_errors++;
+    check(loop && loop->write(loop, 0, 1, sector) == -EIO && data_syncs == 2,
+          "sync mount: a write-back that failed fails the write after it");
+    sync_error = -ENOSPC;
+    check(loop && loop->write(loop, 0, 1, sector) == -EIO && data_syncs == 3,
+          "sync mount: a sync that fails fails the write");
+    sync_error = 0;
+    check(loop && loop->write(loop, 0, 1, sector) == 0 && loops[0].in_flight == 0,
+          "sync mount: the write after it is answered");
+    check(loop_detach(0) == 0 && !depth && !opened && !refs && !active,
+          "sync mount: the attachment detaches whole");
+}
+
 /** A device over a file whose syncs have come to fail, as those of a volume
  * that stopped at an error do for good, is detached all the same, and lets go
  * of the file. */
@@ -945,9 +998,9 @@ int copy_to_user(void __user *dst, const void *src, size_t n)
 }
 
 /** Run the relocation row, the phase and nested rows, the moved path's
- *  row, the error rows, the flush's, the failed file's, the three of a held
- *  block and the two of a gone medium under a mount, and return 1 when any
- *  check failed. */
+ *  row, the error rows, the flush's, the sync mount's, the failed file's, the
+ *  three of a held block and the two of a gone medium under a mount, and
+ *  return 1 when any check failed. */
 int main(void)
 {
     relocation_row();
@@ -956,6 +1009,7 @@ int main(void)
     moved_row();
     error_rows();
     flush_row();
+    sync_mount_row();
     failed_file_row();
     held_gone_row();
     held_detach_row();
