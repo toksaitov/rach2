@@ -208,16 +208,19 @@ static void loop_end(struct loop_device *loop, const struct loop_file *f, int wr
 /**
  * Enter the file system a transfer's file is on: count it in the caller's
  * `device_io`, so that a SIGKILL pending for the caller does not end the
- * transfer's write there and the name cache's deferred puts are not run by the
- * write's unlock of the file (`dcache_drain`).
+ * transfer's write there, a write into a hole of the file may take the blocks
+ * that file system reserves, whoever the caller is (`ext2_may_use_reserved`),
+ * and the name cache's deferred puts are not run by the write's unlock of the
+ * file (`dcache_drain`).
  *
  * The transfer runs in whatever thread reached the device: one that writes
  * back the cache of the file system on the device as it dies, from its exit
  * or with its process killed during a write, too. Linux's loop runs it on
  * a worker that no signal reaches (`loop_queue_work`,
- * drivers/block/loop.c:776-869), and so must this: a write refused for the
- * caller's signal is a failed write of the device, which the file system
- * above it records and answers by going read-only.
+ * drivers/block/loop.c:776-869) and that has the kernel's rights, and so must
+ * this: a write refused for the caller's signal or the caller's rights is a
+ * failed write of the device, which the file system above it records and
+ * answers by going read-only.
  */
 static void loop_fs_enter(void)
 {

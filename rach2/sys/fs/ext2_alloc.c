@@ -920,10 +920,15 @@ static int inode_open(struct ext2_mount *em, uint32_t g, uint32_t i)
 /* ---- blocks and inodes taken and given back ---- */
 
 /** Whether the caller may take the blocks the superblock reserves: a
- * process holding CAP_SYS_RESOURCE, as Linux's ext2_has_free_blocks asks. */
+ * process holding CAP_SYS_RESOURCE, as Linux's ext2_has_free_blocks asks, or
+ * any thread inside a loop device's transfer (`device_io`), which Linux runs on
+ * a worker with the kernel's own rights. Such a write is the device's: refused
+ * for the rights of whoever wrote the cache back, it would make the file system
+ * on the device read-only as soon as users had filled the volume under it. */
 int ext2_may_use_reserved(void)
 {
-    return current_proc && proc_capable(current_proc, CAP_SYS_RESOURCE);
+    return current_proc &&
+           (current_proc->device_io > 0 || proc_capable(current_proc, CAP_SYS_RESOURCE));
 }
 
 /** The free blocks of the volume that only a node of an extent tree may take:
