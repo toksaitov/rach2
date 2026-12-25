@@ -674,7 +674,8 @@ static int change_run(struct vfs_mount *mnt, struct ext2_node *n, int acl, int i
 }
 
 /** The extended attribute operation. Kernel buffers only. Regular files and
- * directories take user., security. and trusted. attributes. POSIX ACLs,
+ * directories take user. attributes, and every type takes security. and
+ * trusted. ones, as Linux's `xattr_permission` has it. POSIX ACLs,
  * system.posix_acl_access and system.posix_acl_default, of every type but a
  * symbolic link where the mount keeps them (`ext2_acl_xattr`). Other names
  * return -EOPNOTSUPP. A change takes the node's lock, which its caller may
@@ -702,7 +703,7 @@ int ext2_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
             return -EOPNOTSUPP;
         if (!*name)
             return -EINVAL;
-        if (type != S_IFREG_ && type != S_IFDIR_)
+        if (index == EXT2_XATTR_USER && type != S_IFREG_ && type != S_IFDIR_)
             return change ? -EPERM : -ENODATA;
     }
     if (!change)
