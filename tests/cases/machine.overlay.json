@@ -27,7 +27,7 @@
         {"assertion_id": "failed-copy", "checks": "a copy that finds the upper file system full fails and leaves the lower file visible, and succeeds once there is room; and the upper file system is not made read-only before a copy has ended", "source": "scenario"},
         {"assertion_id": "whiteouts", "checks": "removed, renamed and replaced names stay so across a remount", "source": "scenario"},
         {"assertion_id": "climbs", "checks": "an open with RESOLVE_BENEATH that climbs out of a directory while another process moves it away and back never opens a file outside its own", "source": "scenario"},
-        {"assertion_id": "unmount", "checks": "the overlay and the file system under it are unmounted", "source": "scenario"},
+        {"assertion_id": "unmount", "checks": "the overlay and the file system under it are unmounted, that one made read-only first, so that no change through the overlay still counts among its writers and no file removed through it is kept", "source": "scenario"},
         {"assertion_id": "power-off", "checks": "process 1 powers the machine off after its last check", "source": "scenario"}
       ],
       "branches": [],
@@ -68,7 +68,7 @@
         {"assertion_id": "whiteouts", "checks": "removed, renamed and replaced names stay so across a remount", "source": "scenario"},
         {"assertion_id": "climbs", "checks": "an open with RESOLVE_BENEATH that climbs out of a directory while another process moves it away and back never opens a file outside its own", "source": "scenario"},
         {"assertion_id": "recovery", "checks": "a whiteout that a crash left pending hides its name from lookup and listing on a read-only mount, and on a writable one a directory takes the name and is removed", "source": "scenario"},
-        {"assertion_id": "unmount", "checks": "the overlay and the file system under it are unmounted", "source": "scenario"},
+        {"assertion_id": "unmount", "checks": "the overlay and the file system under it are unmounted, that one made read-only first, so that no change through the overlay still counts among its writers and no file removed through it is kept", "source": "scenario"},
         {"assertion_id": "power-off", "checks": "process 1 powers the machine off after its last check", "source": "scenario"}
       ],
       "branches": [],
@@ -110,7 +110,7 @@
         {"assertion_id": "whiteouts", "checks": "removed, renamed and replaced names stay so across a remount", "source": "scenario"},
         {"assertion_id": "climbs", "checks": "an open with RESOLVE_BENEATH that climbs out of a directory while another process moves it away and back never opens a file outside its own", "source": "scenario"},
         {"assertion_id": "recovery", "checks": "a whiteout that a crash left pending hides its name from lookup and listing on a read-only mount, and on a writable one a directory takes the name and is removed", "source": "scenario"},
-        {"assertion_id": "unmount", "checks": "the overlay and the file system under it are unmounted", "source": "scenario"},
+        {"assertion_id": "unmount", "checks": "the overlay and the file system under it are unmounted, that one made read-only first, so that no change through the overlay still counts among its writers and no file removed through it is kept", "source": "scenario"},
         {"assertion_id": "power-off", "checks": "process 1 powers the machine off after its last check", "source": "scenario"}
       ],
       "branches": [],

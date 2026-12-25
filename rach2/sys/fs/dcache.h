@@ -232,7 +232,9 @@ void dcache_forget_mount(struct vfs_mount *mnt);
 /**
  * Put the entries given back while their caller held a lock that kept
  * their puts for later, as far as the caller's own locks let it; the VFS
- * calls it when a caller gives back its last file lock. May sleep.
+ * calls it when a caller gives back its last file lock, and when
+ * `vfs_node_unlock` or `vfs_rename_unlock` gives back a namespace lock. May
+ * sleep.
  *
  * A thread inside a loop device's transfer (`device_io`, block/loop.c)
  * puts none: it gives back its last file lock when it lets go of the file

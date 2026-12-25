@@ -464,6 +464,9 @@ static void interrupted_copy(void)
     require(retry >= 0 && fstat(retry, &st) == 0 && st.st_size == 32 * (off_t)sizeof(bytes) &&
                 close(retry) == 0,
             "copy file again after remount");
+    require(chmod("/merged/large", 0640) == 0 && stat("/back/upper/large", &st) == 0 &&
+                (st.st_mode & 07777) == 0640,
+            "change the mode of the copy");
     puts("overlay: failed copy leaves the lower file visible");
 }
 
@@ -626,6 +629,10 @@ int main(int argc, char **argv)
     if (disk) {
         pending_whiteout();
     }
+    /* no change, done or failed, counts as a writer any more, and every file
+     * removed through the overlay is gone */
+    require(mount(NULL, "/back", NULL, MS_REMOUNT | MS_RDONLY, NULL) == 0,
+            "make the disk read-only after every change");
     require(umount("/back") == 0, "unmount backing layers");
     puts("OVERLAY OK");
     reboot(RB_POWER_OFF);

@@ -68,20 +68,21 @@ int vfs_node_lock_killable(const struct vfs_ref *ref)
     return vfs_served(base) && !sleep_lock_held(&base->ns) ? -EINTR : 0;
 }
 
-/** The name cache puts what it was given back under a file lock once the
- * caller holds none (`dcache_drain`), so that a removed file whose last
- * hold was a name's is freed at the end of the call that removed it. */
+/** The name cache puts what it was given back under a file lock or a namespace
+ * lock once the caller holds none (`dcache_drain`), so that a removed file
+ * whose last hold was a name's is freed at the end of the call that removed it:
+ * an overlay's namespace lock is held over the removal in its layer. */
 void vfs_node_unlock(const struct vfs_ref *ref)
 {
     struct vfs_mount *base = base_of(ref->mnt);
 
     if (base->type->file_locked) {
         base->type->ops->unlock_node(base, ref_node(ref));
-        if (current_proc && current_proc->file_locks == 0) {
-            dcache_drain();
-        }
     } else {
         vfs_ns_unlock(ref->mnt);
+    }
+    if (current_proc && current_proc->file_locks == 0) {
+        dcache_drain();
     }
 }
 
@@ -445,7 +446,7 @@ void vfs_rename_unlock(struct vfs_rename_hold *h)
         vfs_places_renamed(base_of(h->dir[0].mnt));
     }
     if (!vfs_file_locked(h->dir[0].mnt)) {
-        vfs_ns_unlock(h->dir[0].mnt);
+        vfs_node_unlock(&h->dir[0]);
     }
     if (h->renaming) {
         sleep_lock_give(&h->renaming->rename);
