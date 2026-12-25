@@ -726,7 +726,7 @@
     },
     {
       "case_id": "machine.stall.capacity-swap",
-      "behavior": "A holder marked with oom_score_adj 500 grows past memory's capacity beside the load; the kernel ends the holder alone while sshd answers every probe, memory.high holds its group near the limit and memory.low keeps its program's pages with a 1 GiB swap partition, the guest's memory, enabled",
+      "behavior": "A holder marked with oom_score_adj 500 grows past the capacity of memory and a 1 GiB swap partition, the guest's memory, beside the load, with pages that do not compress; the kernel ends the holder alone while sshd answers every probe, memory.high holds its group near the limit and memory.low keeps its program's pages",
       "units": [
         "tests/kvm/stall-load.c",
         "tests/kvm/stall-load-init.sh",
