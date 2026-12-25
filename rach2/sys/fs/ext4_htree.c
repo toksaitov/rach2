@@ -71,7 +71,9 @@ static uint32_t index_first(const uint8_t *data, uint32_t size)
  * The checksum that belongs in the directory block of `m` into `*sum`, and the
  * byte of the block where it is, or 0 for a block that has no place for one. It
  * begins with the inode's number and generation, and leaves out what an index
- * block has behind its last entry.
+ * block has behind its last entry. Whether it is an index block its records
+ * say, and not its end, where Linux leaves the tail of the block of names that
+ * it was: on a volume with checksums no record of names reaches so far.
  */
 static uint32_t dir_sum(const struct ext2_meta *m, uint32_t *sum)
 {
@@ -82,15 +84,17 @@ static uint32_t dir_sum(const struct ext2_meta *m, uint32_t *sum)
     LE32_PUT(raw, m->ino);
     LE32_PUT(raw + 4, m->generation);
     crc = crc32c(m->em->csum.seed, raw, sizeof(raw));
-    if (ext2_le32(m->data + tail) == 0 &&
-        ext2_le32(m->data + tail + 4) == (EXT2_TAIL | EXT2_FT_TAIL << 24)) {
-        *sum = crc32c(crc, m->data, tail);
-        return size - 4;
-    }
     first = index_first(m->data, size);
+    if (first == 0) {
+        *sum = crc32c(crc, m->data, tail);
+        return ext2_le32(m->data + tail) == 0 &&
+                       ext2_le32(m->data + tail + 4) == (EXT2_TAIL | EXT2_FT_TAIL << 24)
+                   ? size - 4
+                   : 0;
+    }
     room = ext2_le16(m->data + first) * ENTRY;
     count = ext2_le16(m->data + first + 2) * ENTRY;
-    if (first == 0 || count > room || first + room + INDEX_TAIL > size) {
+    if (count > room || first + room + INDEX_TAIL > size) {
         return 0;
     }
     crc = crc32c(crc, m->data, first + count);
