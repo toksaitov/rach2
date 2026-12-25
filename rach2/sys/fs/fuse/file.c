@@ -8,6 +8,7 @@
 #include "../../mm/vm.h"
 #include "../../mm/usercopy.h"
 #include "../../rtc.h"
+#include "../../syscall_internal.h"
 
 /* The open flags OPEN does not carry, O_CREAT, O_EXCL and O_NOCTTY in x86's
  * numbering, and O_TRUNC, which it carries with FUSE_ATOMIC_O_TRUNC. */
@@ -408,11 +409,14 @@ int32_t fuse_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_
                    uint64_t offset)
 {
     struct fuse_file *f = handle;
+    struct kernel_iovec one;
     int rc;
 
     (void)mnt;
     if (passes(f)) {
-        return count ? fuse_backing_write(f, buf, count, &offset, 0) : 0;
+        one.iov_base = (uintptr_t)buf;
+        one.iov_len = count;
+        return count ? fuse_backing_write(f, &one, 1, &offset, 0) : 0;
     }
     if (fuse_wb_on(f->node)) {
         if (!direct(f)) {
@@ -426,7 +430,7 @@ int32_t fuse_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_
     return fuse_write_through(f, buf, count, offset);
 }
 
-int32_t fuse_append(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
+int32_t fuse_append(struct vfs_mount *mnt, void *handle, const struct kernel_iovec *iov, int count,
                     uint64_t *end)
 {
     struct fuse_file *f = handle;
@@ -435,7 +439,7 @@ int32_t fuse_append(struct vfs_mount *mnt, void *handle, const void *buf, uint32
     if (!passes(f)) {
         return -EOPNOTSUPP;
     }
-    return count ? fuse_backing_write(f, buf, count, end, 1) : 0;
+    return count ? fuse_backing_write(f, iov, count, end, 1) : 0;
 }
 
 int fuse_open_cut(void *handle)

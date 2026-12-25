@@ -75,12 +75,12 @@ static int32_t op_write(struct vfs_mount *mnt, void *handle, const void *buf, ui
     return rc;
 }
 
-/** Append through a handle. */
-static int32_t op_append(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
-                         uint64_t *end)
+/** Append a vector through a handle. */
+static int32_t op_append(struct vfs_mount *mnt, void *handle, const struct kernel_iovec *iov,
+                         int count, uint64_t *end)
 {
     struct fuse_conn *fc = enter(mnt);
-    int32_t rc = fuse_append(mnt, handle, buf, count, end);
+    int32_t rc = fuse_append(mnt, handle, iov, count, end);
 
     fuse_conn_leave(fc);
     return rc;

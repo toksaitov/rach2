@@ -267,9 +267,10 @@ int32_t fuse_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count
 int32_t fuse_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
                    uint64_t offset);
 
-/** Write at the end of the backing file of a passthrough file (vfs_ops'
- * `append`): -EOPNOTSUPP for any other file, whose end is the size kept. */
-int32_t fuse_append(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
+/** Write a vector at the end of the backing file of a passthrough file
+ * (vfs_ops' `append`): -EOPNOTSUPP for any other file, whose end is the size
+ * kept. */
+int32_t fuse_append(struct vfs_mount *mnt, void *handle, const struct kernel_iovec *iov, int count,
                     uint64_t *end);
 
 /** Set the length through the open handle, but for the cut of an O_TRUNC
@@ -510,20 +511,22 @@ void fuse_file_io_release(struct fuse_file *f);
 int32_t fuse_backing_read(struct fuse_file *f, void *buf, uint32_t count, uint64_t offset);
 
 /**
- * Write `count` bytes, one at the least, of `buf` into the backing file of the
- * passthrough file `f`, as Linux's `fuse_passthrough_write_iter`: at `*offset`,
- * or with `append` at the end the file has under its own locks, which another
- * may have written past the size kept of the node, cut there at the caller's
- * RLIMIT_FSIZE. The bytes go into the pages mappings hold too. `*offset` moves
- * past the bytes written, the size kept grows to it, the attributes expire and
- * the pages the write covers go. On a backing mount with `sync` the write ends
+ * Write the `count` elements at `iov`, of one byte at the least and less than
+ * 2 GiB together, into the backing file of the passthrough file `f`, as Linux's
+ * `fuse_passthrough_write_iter`: at `*offset`, or with `append` at the end the
+ * file has under its own locks, which another may have written past the size
+ * kept of the node, cut there at the caller's RLIMIT_FSIZE. The locks are held
+ * from before that end is read to after the last element. The bytes go into the
+ * pages mappings hold too. `*offset` moves past the bytes written, the size
+ * kept grows to it, the attributes expire and the pages the write covers go. On
+ * a backing mount with `sync` the write ends
  * with that file's sync. The bytes written, or the backing file's error,
  * -EBUSY for one that a loop device stands on, -EFBIG for an append at the
  * limit, and -EPERM for a write in place of a file that is append-only. May
  * sleep.
  */
-int32_t fuse_backing_write(struct fuse_file *f, const void *buf, uint32_t count, uint64_t *offset,
-                           int append);
+int32_t fuse_backing_write(struct fuse_file *f, const struct kernel_iovec *iov, int count,
+                           uint64_t *offset, int append);
 
 /** Sync the backing file of the passthrough file `f`, with the pages its
  * mappings hold, or its data alone for `data_only`: 0, the sync's error, or one

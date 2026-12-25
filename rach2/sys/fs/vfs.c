@@ -5489,7 +5489,7 @@ int32_t vfs_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t
     return n;
 }
 
-int32_t vfs_append(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
+int32_t vfs_append(struct vfs_mount *mnt, void *handle, const struct kernel_iovec *iov, int count,
                    uint64_t *end)
 {
     int32_t n;
@@ -5503,7 +5503,7 @@ int32_t vfs_append(struct vfs_mount *mnt, void *handle, const void *buf, uint32_
     if (mount_rdonly(mnt)) {
         return -EROFS;
     }
-    n = mnt->type->ops->append(mount_base(mnt), handle, buf, count, end);
+    n = mnt->type->ops->append(mount_base(mnt), handle, iov, count, end);
     if (n > 0) {
         filecache_forget(mnt, handle_node(mnt, handle));
     }

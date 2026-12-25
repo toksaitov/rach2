@@ -15,6 +15,7 @@
 #include "../../mm/paging.h"
 #include "../../mm/usercopy.h"
 #include "../../proc/process.h"
+#include "../../syscall_internal.h"
 
 /* The largest identity before the next wraps to 1, as Linux's
  * `idr_alloc_cyclic` gives them. */
@@ -495,6 +496,27 @@ static int32_t backing_write(const struct fuse_file *f, const struct vfs_ref *fi
     return done > 0 ? (int32_t)done : rc;
 }
 
+/** Write the first `left` bytes of the `count` elements at `iov` into the
+ * backing file `file` of `f` from `offset` on, each after the one before it, in
+ * one hold of the locks `backing_write` needs, which the caller has: the bytes
+ * written, which end where an element's write falls short, or when there are
+ * none its error. */
+static int32_t backing_write_vector(const struct fuse_file *f, const struct vfs_ref *file,
+                                    const struct kernel_iovec *iov, int count, uint32_t left,
+                                    uint64_t offset)
+{
+    uint32_t done = 0, len = 0;
+    int32_t rc = 0;
+    int i;
+
+    for (i = 0; i < count && rc == (int32_t)len; i++) {
+        len = iov[i].iov_len < left - done ? (uint32_t)iov[i].iov_len : left - done;
+        rc = len ? backing_write(f, file, (const char *)iov[i].iov_base, len, offset + done) : 0;
+        done += rc > 0 ? (uint32_t)rc : 0u;
+    }
+    return done > 0 ? (int32_t)done : rc;
+}
+
 int32_t fuse_backing_read(struct fuse_file *f, void *buf, uint32_t count, uint64_t offset)
 {
     struct fuse_conn *fc = f->node->fs->conn;
@@ -535,15 +557,19 @@ int fuse_backing_sync(struct fuse_file *f, int data_only)
     return pages != 0 ? pages : rc;
 }
 
-int32_t fuse_backing_write(struct fuse_file *f, const void *buf, uint32_t count, uint64_t *offset,
-                           int append)
+int32_t fuse_backing_write(struct fuse_file *f, const struct kernel_iovec *iov, int count,
+                           uint64_t *offset, int append)
 {
     struct fuse_node *n = f->node;
     struct fuse_conn *fc = n->fs->conn;
     struct vfs_ref file;
+    uint32_t bytes = 0;
     int32_t rc = 0;
-    int depth, synced = 0;
+    int depth, i, synced = 0;
 
+    for (i = 0; i < count; i++) {
+        bytes += (uint32_t)iov[i].iov_len;
+    }
     file.mnt = f->backing->ofd->vmnt;
     file.node = f->backing->ofd->vnode;
     depth = fuse_conn_pause(fc);
@@ -554,10 +580,10 @@ int32_t fuse_backing_write(struct fuse_file *f, const void *buf, uint32_t count,
     vfs_write_lock(&file);
     vfs_node_lock(&file);
     if (append) {
-        rc = backing_end(&file, &count, offset);
+        rc = backing_end(&file, &bytes, offset);
     }
     if (rc == 0) {
-        rc = backing_write(f, &file, buf, count, *offset);
+        rc = backing_write_vector(f, &file, iov, count, bytes, *offset);
     }
     vfs_node_unlock(&file);
     vfs_write_unlock(&file);

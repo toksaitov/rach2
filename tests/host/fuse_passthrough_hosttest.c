@@ -16,7 +16,8 @@
  * is certain.
  *
  * An append goes to the end the backing file has, past what another wrote
- * there, and is cut at RLIMIT_FSIZE there. A write goes on past an absent page,
+ * there, with the parts of a vector as one, and is cut at RLIMIT_FSIZE there. A
+ * write goes on past an absent page,
  * into the pages of a mapping made meanwhile, and ends where a loop device was
  * attached. A read takes each page from the mapping that began to store while
  * it slept. A sync writes the pages of the mappings and then the file, and a
@@ -37,6 +38,7 @@
 #include "mm/usercopy.h"
 #include "proc/percpu.h"
 #include "proc/process.h"
+#include "syscall_internal.h"
 
 extern int dprintf(int fd, const char *format, ...);
 extern long kheap_host_blocks; /* the blocks of the heap in use */
@@ -90,6 +92,9 @@ static int unreachable;
 /* What another thread does while a page is brought in, or while the file is
  * read, or NULL. */
 static void (*meanwhile)(void);
+
+/* What another writer does that waits for the file's write lock, or NULL. */
+static void (*waiting)(void);
 
 /* The signals sent to the caller for the size limit. */
 static int limit_signals;
@@ -276,6 +281,10 @@ void vfs_write_unlock(const struct vfs_ref *ref)
     (void)ref;
     CHECK(write_held && !node_held, "the write lock last");
     write_held = 0;
+    if (waiting) {
+        waiting();
+        waiting = NULL;
+    }
 }
 
 /** Take the node lock. */
@@ -522,6 +531,51 @@ static void end(void)
     CHECK(!write_held && !node_held && !meanwhile, "each lock given back");
 }
 
+/** `fuse_backing_write` of the first `count` bytes of the caller's memory. */
+static int32_t write_user(uint32_t count, uint64_t *at, int append)
+{
+    struct kernel_iovec all_of;
+
+    all_of.iov_base = (uintptr_t)user;
+    all_of.iov_len = count;
+    return fuse_backing_write(&file, &all_of, 1, at, append);
+}
+
+/** Another writer has the write lock at last, and appends 10 bytes 'w'. */
+static void other_appends(void)
+{
+    k_memset(bytes + size, 'w', 10);
+    size += 10;
+}
+
+/** An append of three parts, one of them empty, beside a writer that waits for
+ * the file: its bytes come after the last part and not between two, and the
+ * limit cuts the parts as one. */
+static void vector_row(void)
+{
+    struct kernel_iovec parts[3];
+    uint64_t at = 100;
+
+    CHECK(begin(100, OFD_APPEND | 1u) == 0, "a file opened to append by a vector");
+    parts[0].iov_base = parts[1].iov_base = (uintptr_t)user;
+    parts[2].iov_base = (uintptr_t)user + PAGE_SIZE;
+    parts[0].iov_len = 20;
+    parts[1].iov_len = 0;
+    parts[2].iov_len = 30;
+    k_memset(user + PAGE_SIZE, 'd', 30);
+    waiting = other_appends;
+    absent = 1;
+    CHECK(fuse_backing_write(&file, parts, 3, &at, 1) == 50 && at == 150, "an append of a vector");
+    CHECK(all(bytes + 100, 'b', 20) && all(bytes + 120, 'd', 30) && all(bytes + 150, 'w', 10) &&
+              size == 160,
+          "lets no other writer in between two parts");
+    caller.rlim[RLIM_FSIZE].cur = 185;
+    CHECK(fuse_backing_write(&file, parts, 3, &at, 1) == 25 && at == 185 && size == 185 &&
+              all(bytes + 160, 'b', 20) && all(bytes + 180, 'd', 5),
+          "and is cut at the limit within a part");
+    end();
+}
+
 /** Another writer has made the backing file longer than the size kept: an
  * append goes after its bytes, and is cut, or refused with SIGXFSZ, where the
  * limit meets that end and not the size kept. */
@@ -532,16 +586,14 @@ static void append_row(void)
     CHECK(begin(100, OFD_APPEND | 1u) == 0, "a file opened to append");
     k_memset(bytes + 100, 'c', 50);
     size = 150;
-    CHECK(fuse_backing_write(&file, user, 20, &at, 1) == 20, "an append");
+    CHECK(write_user(20, &at, 1) == 20, "an append");
     CHECK(all(bytes + 100, 'c', 50) && all(bytes + 150, 'b', 20) && size == 170,
           "goes after the bytes another wrote");
     CHECK(at == 170 && node.attr.size == 170, "and the size kept is the file's");
     caller.rlim[RLIM_FSIZE].cur = 175;
-    CHECK(fuse_backing_write(&file, user, 20, &at, 1) == 5 && size == 175,
-          "an append is cut at the limit");
+    CHECK(write_user(20, &at, 1) == 5 && size == 175, "an append is cut at the limit");
     limit_signals = 0;
-    CHECK(fuse_backing_write(&file, user, 20, &at, 1) == -EFBIG && limit_signals == 1 &&
-              size == 175,
+    CHECK(write_user(20, &at, 1) == -EFBIG && limit_signals == 1 && size == 175,
           "and refused from there on");
     end();
 }
@@ -566,7 +618,7 @@ static void absent_row(void)
 
     CHECK(begin(100, 2u) == 0, "a file opened to write");
     absent = 1;
-    CHECK(fuse_backing_write(&file, user, 3 * PAGE_SIZE, &at, 0) == 3 * PAGE_SIZE &&
+    CHECK(write_user(3 * PAGE_SIZE, &at, 0) == 3 * PAGE_SIZE &&
               all(bytes + 10, 'b', 3 * PAGE_SIZE) && at == 10 + 3 * PAGE_SIZE,
           "a write goes on past an absent page");
     end();
@@ -574,27 +626,26 @@ static void absent_row(void)
     (void)begin(100, 2u);
     absent = 0;
     meanwhile = map_file;
-    CHECK(fuse_backing_write(&file, user, 3 * PAGE_SIZE, &at, 0) == 3 * PAGE_SIZE &&
-              all(bytes, 'b', 3 * PAGE_SIZE) && all(pages, 'b', 3 * PAGE_SIZE),
+    CHECK(write_user(3 * PAGE_SIZE, &at, 0) == 3 * PAGE_SIZE && all(bytes, 'b', 3 * PAGE_SIZE) &&
+              all(pages, 'b', 3 * PAGE_SIZE),
           "into the pages of a mapping made while it was brought in");
     end();
     at = 0;
     (void)begin(100, 2u);
     absent = 1;
     meanwhile = attach;
-    CHECK(fuse_backing_write(&file, user, 3 * PAGE_SIZE, &at, 0) == PAGE_SIZE && at == PAGE_SIZE,
+    CHECK(write_user(3 * PAGE_SIZE, &at, 0) == PAGE_SIZE && at == PAGE_SIZE,
           "and ends where a loop device was attached meanwhile");
     end();
     at = 0;
     (void)begin(100, 2u);
     absent = 0;
     unreachable = 1;
-    CHECK(fuse_backing_write(&file, user, PAGE_SIZE, &at, 0) == -EFAULT && at == 0,
+    CHECK(write_user(PAGE_SIZE, &at, 0) == -EFAULT && at == 0,
           "memory that cannot be had is EFAULT");
     unreachable = 0;
     caller.sig_pending = KSIG_BIT(SIGKILL);
-    CHECK(fuse_backing_write(&file, user, PAGE_SIZE, &at, 0) == -EINTR,
-          "and SIGKILL ends the write");
+    CHECK(write_user(PAGE_SIZE, &at, 0) == -EINTR, "and SIGKILL ends the write");
     end();
 }
 
@@ -628,20 +679,18 @@ static void sync_row(void)
           "a sync writes the pages of the mappings and then the file");
     CHECK(fuse_backing_sync(&file, 1) == 0 && k_bytes_same(syncs, "pspd", 5),
           "or the file's data alone");
-    CHECK(fuse_backing_write(&file, user, 10, &at, 0) == 10 && synced == 4,
-          "a write syncs nothing");
+    CHECK(write_user(10, &at, 0) == 10 && synced == 4, "a write syncs nothing");
     disk.flags = VFS_MS_SYNCHRONOUS;
-    CHECK(fuse_backing_write(&file, user, 10, &at, 0) == 10 && k_bytes_same(syncs, "pspdpd", 7),
+    CHECK(write_user(10, &at, 0) == 10 && k_bytes_same(syncs, "pspdpd", 7),
           "but on a mount with sync");
     disk.flags = 0;
     upper_syncs = 1;
-    CHECK(fuse_backing_write(&file, user, 10, &at, 0) == 10 && k_bytes_same(syncs, "pspdpdpd", 9),
+    CHECK(write_user(10, &at, 0) == 10 && k_bytes_same(syncs, "pspdpdpd", 9),
           "or to an overlay whose upper layer is on one");
     upper_syncs = 0;
     disk.flags = VFS_MS_SYNCHRONOUS;
     sync_error = -EIO;
-    CHECK(fuse_backing_write(&file, user, 10, &at, 0) == -EIO && at == 40,
-          "whose failure is the write's");
+    CHECK(write_user(10, &at, 0) == -EIO && at == 40, "whose failure is the write's");
     end();
 }
 
@@ -662,9 +711,9 @@ static void flags_row(void)
     end();
     file_flags = VFS_FL_APPEND;
     CHECK(begin(100, OFD_APPEND | 1u) == 0, "but to append");
-    CHECK(fuse_backing_write(&file, user, 10, &at, 0) == -EPERM && all(bytes, 'a', 100),
+    CHECK(write_user(10, &at, 0) == -EPERM && all(bytes, 'a', 100),
           "and takes none once F_SETFL cleared O_APPEND");
-    CHECK(fuse_backing_write(&file, user, 10, &at, 1) == 10 && at == 110, "only an append");
+    CHECK(write_user(10, &at, 1) == 10 && at == 110, "only an append");
     end();
 }
 
@@ -679,6 +728,7 @@ int main(void)
     daemon_ofd.vnode = bytes;
     daemon_ofd.ino = FILE_INO;
     append_row();
+    vector_row();
     absent_row();
     read_row();
     sync_row();

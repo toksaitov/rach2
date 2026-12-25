@@ -1914,12 +1914,12 @@ int32_t vfs_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count,
 }
 
 /** No type here finds the end of an append itself. */
-int32_t vfs_append(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
+int32_t vfs_append(struct vfs_mount *mnt, void *handle, const struct kernel_iovec *iov, int count,
                    uint64_t *end)
 {
     (void)mnt;
     (void)handle;
-    (void)buf;
+    (void)iov;
     (void)count;
     (void)end;
     return -EOPNOTSUPP;

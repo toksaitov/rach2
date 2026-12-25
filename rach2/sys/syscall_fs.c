@@ -948,21 +948,21 @@ static int32_t file_write_pieces(fd_entry_t *entry, struct file_write_state *sta
 }
 
 /**
- * Append `count` bytes of `buf` to a file whose end its type finds as it writes
- * (`vfs_append`), after the clear of its set-id bits (`write_kill_setid`), with
- * the locks of `file_write_locked` held: the bytes written, with `*end` past
- * the last, or an error, -EFBIG at the caller's RLIMIT_FSIZE among them; or
- * -EOPNOTSUPP, with nothing done, for any other file, whose size is the end.
+ * Append the `count` elements at `iov`, as one, to a file whose end its type
+ * finds as it writes (`vfs_append`), after the clear of its set-id bits
+ * (`write_kill_setid`), with the locks of `file_write_locked` held: the bytes
+ * written, with `*end` past the last, or an error, -EFBIG at the caller's
+ * RLIMIT_FSIZE among them; or -EOPNOTSUPP, with nothing done, for any other
+ * file, whose size is the end.
  */
-static int32_t file_append(struct open_file *ofd, const char __user *buf, uint32_t count,
+static int32_t file_append(struct open_file *ofd, const struct kernel_iovec *iov, int count,
                            uint64_t *end)
 {
     int32_t rc = vfs_append(ofd->vmnt, ofd->fhandle, NULL, 0, end);
 
     if (rc == 0 && count != 0) {
         rc = write_kill_setid(ofd);
-        rc = rc != 0 ? rc
-                     : vfs_append(ofd->vmnt, ofd->fhandle, (const char __force *)buf, count, end);
+        rc = rc != 0 ? rc : vfs_append(ofd->vmnt, ofd->fhandle, iov, count, end);
     }
     return rc;
 }
@@ -1013,10 +1013,13 @@ static int32_t file_write_locked(fd_entry_t *entry, const char __user *buf, uint
     }
     pos = at ? *at : ofd->offset;
     if (append) {
+        struct kernel_iovec one;
         struct vfs_stat vst;
         int rc;
 
-        written = file_append(ofd, buf, count, &pos);
+        one.iov_base = (__force uintptr_t)buf;
+        one.iov_len = count;
+        written = file_append(ofd, &one, count != 0, &pos);
         if (written != -EOPNOTSUPP) {
             goto out;
         }
@@ -18784,7 +18787,9 @@ static void iov_trim(struct kernel_iovec *iov, int count, uint32_t room)
 
 /** Write the imported vector with the description and file locks in
  * `state` held. An explicit `pos` advances only within this call; -1
- * advances the shared offset. Return the bytes written before a short
+ * advances the shared offset. An append whose end the type finds goes to it
+ * whole (`file_append`), since those locks keep no other writer of that file
+ * out between two elements. Return the bytes written before a short
  * write or error, or the first error when no byte was written. */
 static long iov_file_elements(fd_entry_t *entry, const struct kernel_iovec *iov, int count,
                               long long pos, struct file_write_state *state)
@@ -18793,6 +18798,16 @@ static long iov_file_elements(fd_entry_t *entry, const struct kernel_iovec *iov,
     long total = 0, rc = 0;
     int i;
 
+    if (state->append) {
+        rc = file_append(entry->ofd, iov, count, &at);
+        if (rc > 0) {
+            write_noted(state, (uint32_t)rc, at);
+            entry->ofd->offset = pos == -1 ? at : entry->ofd->offset;
+        }
+        if (rc != -EOPNOTSUPP) {
+            return rc;
+        }
+    }
     for (i = 0; i < count; i++) {
         if (!iov[i].iov_len) {
             continue;

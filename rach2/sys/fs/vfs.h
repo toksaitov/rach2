@@ -136,6 +136,7 @@ struct fc_inode;
 struct vfs_ino_err;
 struct vfs_name;
 struct block_frames_done;
+struct kernel_iovec;
 
 /* What getattr reports and setattr changes. Times are seconds and
  * nanoseconds; `mode` includes the S_IF type bits. `blocks` is the 512-byte
@@ -598,15 +599,16 @@ struct vfs_ops {
      * which `getattr` tells it: no other name, and a size or a link's target
      * (`vfs_removal_waits`). */
     int (*removal_takes)(struct vfs_mount *mnt, void *dir, void *node);
-    /* Write at the end of the file open as `handle`, for a type with files
-     * that grow without it, whose end only the write itself finds, as one that
-     * passes through to a file of another mount: the bytes written, with
-     * `*end` past the last, cut at the caller's RLIMIT_FSIZE, or -errno. A
-     * `count` of 0 writes nothing and is 0; -EOPNOTSUPP, with nothing done,
-     * for a file whose size the type knows, at which the caller writes. NULL
-     * for a type with no other. */
-    int32_t (*append)(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
-                      uint64_t *end);
+    /* Write the `count` elements at `iov`, less than 2 GiB, at the end of the
+     * file open as `handle`, for a type with files that grow without it, whose
+     * end only the write itself finds, as one that passes through to a file of
+     * another mount. They go there as one, with no other write of the file
+     * between two of them: the bytes written, with `*end` past the last, cut at
+     * the caller's RLIMIT_FSIZE, or -errno. A `count` of 0 writes nothing and
+     * is 0; -EOPNOTSUPP, with nothing done, for a file whose size the type
+     * knows, at which the caller writes. NULL for a type with no other. */
+    int32_t (*append)(struct vfs_mount *mnt, void *handle, const struct kernel_iovec *iov,
+                      int count, uint64_t *end);
 };
 
 /* `lookup_name`'s answer for a node whose name the name cache may not keep. */
@@ -2579,10 +2581,10 @@ int32_t vfs_read_frames(struct vfs_mount *mnt, void *handle, uint32_t first, uin
  * than that buffer is several of the type's. */
 int32_t vfs_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
                   uint64_t offset);
-/** The type's append: the bytes written, with `*end` past the last,
+/** The type's append of a vector: the bytes written, with `*end` past the last,
  * -EOPNOTSUPP for a type or a file without one, where the caller writes at the
  * file's size, -EROFS, or the type's error. A `count` of 0 only asks. */
-int32_t vfs_append(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
+int32_t vfs_append(struct vfs_mount *mnt, void *handle, const struct kernel_iovec *iov, int count,
                    uint64_t *end);
 /** Truncate through `handle`, the handle of an open of the file: 0, -EBUSY for
  * a file that backs a loop device, -EROFS for a type without `truncate`, or the

@@ -1,7 +1,8 @@
 /**
  * corefile_hosttest.c: the core file `fs_core_file` writes, its descriptor
  * and its limit, a write that brings its buffer in again under the file's
- * write lock, the sync that ends a write, and an fsync of a raw disk node.
+ * write lock, an append of a vector to a type that finds the file's end, the
+ * sync that ends a write, and an fsync of a raw disk node.
  *
  * host-deps: tests/host/compat/vfs_name_none.c tests/host/compat/devtree_none.c
  * host-deps: tests/host/compat/filecap_none.c
@@ -860,16 +861,31 @@ void vfs_desc_close(struct vfs_mount *mnt, void *node, void *handle)
     releases++;
 }
 
-/** No type here finds the end of an append itself. */
-int32_t vfs_append(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
+/* The end the type finds for an append, or 0 for a type that finds none, and
+ * the appends of a byte or more that it was asked for. */
+static uint64_t append_end;
+static int append_calls;
+
+/** Take every element of a vector at `append_end`, or refuse it as a type that
+ * finds no end does. */
+int32_t vfs_append(struct vfs_mount *mnt, void *handle, const struct kernel_iovec *iov, int count,
                    uint64_t *end)
 {
+    int32_t taken = 0;
+    int i;
+
     (void)mnt;
     (void)handle;
-    (void)buf;
-    (void)count;
-    (void)end;
-    return -EOPNOTSUPP;
+    if (append_end == 0) {
+        return -EOPNOTSUPP;
+    }
+    for (i = 0; i < count; i++) {
+        taken += (int32_t)iov[i].iov_len;
+    }
+    append_calls += count > 0;
+    append_end += (uint64_t)taken;
+    *end = count > 0 ? append_end : *end;
+    return taken;
 }
 
 /** Keep the dump's bytes at their place in `file`, and count a write of the
@@ -2825,6 +2841,42 @@ static int file_is(uint32_t from, uint32_t len, int c)
     return 1;
 }
 
+/** An append of two elements goes whole to a type that finds the file's end,
+ * so that no other writer comes between them, and the offset follows it at -1
+ * alone. */
+static void append_vector_row(void)
+{
+    static char buf[12];
+    struct kernel_iovec parts[2];
+    struct file_write_state state;
+    struct open_file ofd;
+    fd_entry_t entry;
+
+    k_memset(&ofd, 0, sizeof(ofd));
+    k_memset(&entry, 0, sizeof(entry));
+    k_memset(&state, 0, sizeof(state));
+    ofd.vmnt = &mount;
+    ofd.vnode = &core_node;
+    ofd.fhandle = &core_node;
+    entry.ofd = &ofd;
+    parts[0].iov_base = (uintptr_t)buf;
+    parts[0].iov_len = 5;
+    parts[1].iov_base = (uintptr_t)buf + 5;
+    parts[1].iov_len = 7;
+    state.append = 1;
+    state.lo = ~(uint64_t)0;
+    append_end = 100;
+    append_calls = 0;
+    check(iov_file_elements(&entry, parts, 2, -1, &state) == 12 && append_calls == 1,
+          "a vector is one append of the type");
+    check(ofd.offset == 112 && state.lo == 100 && state.hi == 112,
+          "the offset and the range written follow it");
+    check(iov_file_elements(&entry, parts, 2, 3, &state) == 12 && append_calls == 2 &&
+              ofd.offset == 112 && state.hi == 124,
+          "and with a position the offset stays");
+    append_end = 0;
+}
+
 /**
  * Write 32 bytes of 'A' as write(2) does on a type that sets `file_locked`,
  * through `file_lock` and `file_write_locked`: at the file's end with
@@ -3106,6 +3158,7 @@ int main(int argc, char **argv)
     sharer_finds_no_descriptor();
     trailing_zero_limit();
     refault_rows();
+    append_vector_row();
     write_synced_rows();
     node_synced();
     if (!failures) {
