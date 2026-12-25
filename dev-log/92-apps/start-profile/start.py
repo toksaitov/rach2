@@ -165,11 +165,11 @@ def counters(profile):
     file `profile` of bkl/ holds when it is named."""
     c = {"t": time.monotonic()}
     c["cpu"] = [int(x) / HZ for x in text("/proc/stat").split("\n", maxsplit=1)[0].split()[1:9]]
-    disk = [0] * 4
+    disk = [0] * 5  # reads, their sectors and milliseconds, sectors written, writes
     for line in text("/proc/diskstats").splitlines():
         w = line.split()
         if re.fullmatch(r"disk\d+|sd[a-z]", w[2]):
-            disk = [x + int(w[n]) for x, n in zip(disk, (3, 5, 6, 7 + 2))]
+            disk = [x + int(w[n]) for x, n in zip(disk, (3, 5, 6, 9, 7))]
     c["disk"] = disk
     c["vm"] = {k: int(v) for k, v in (x.split() for x in text("/proc/vmstat").splitlines())}
     for what in ("cpu", "io", "memory"):
