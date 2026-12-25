@@ -10359,7 +10359,10 @@ static void mount_lock_layer(struct vfs_mount *m)
 #endif
 
 /** Run the constructor of the mount `m`, a record of `mount_sourced`: 0, or
- * an errno with `m` let go of. */
+ * an errno with `m` let go of. The record stays in the table until the cache of
+ * the device is empty (`mount_refused`), as an unmount's does: it is what keeps
+ * another mount off a loop device, which has no sectors to claim
+ * (`device_mounted`), and whose blocks would be dropped with this one's. */
 static int mount_construct(struct vfs_mount *m, uint32_t flags, const char *options)
 {
     int rc;
@@ -10381,8 +10384,8 @@ static int mount_construct(struct vfs_mount *m, uint32_t flags, const char *opti
         block_device_t *dev = m->dev;
         int claim = m->claim;
 
-        mount_remove(m);
         mount_refused(dev);
+        mount_remove(m);
         devfs_window_release(dev, claim);
         vfs_reap_detached();
         return rc;
