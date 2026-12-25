@@ -40,7 +40,7 @@ OLD, ROOT and NEW are files on the external disk, COPY one on the Mac's. Each li
     volmake -n NOTES start NEW
     volmove -n NOTES in NEW
 
-`start OLD` proves the way back before it is needed, `start NEW` the new volume before anything is written. `out` refuses a volume that is not clean, as after a loss of power. `e2fsck` by hand is not enough then, since the root image inside the volume is not clean either: set the saved default back with `bootctl env saved_entry candidate`, let the system start, which repairs both, and begin again with the first line.
+`start OLD` proves the way back before it is needed, `start NEW` the new volume before anything is written. `out` refuses a volume that is not clean, as after a loss of power, and one whose root image is not, which `e2fsck` of the volume does not show. Set the saved default back then with `bootctl env saved_entry candidate`, let the system start and pass its checks, restart it once, and begin again with the first line. The start leaves lost blocks as they are and arms recovery's check for the next restart, which does not run while recovery is the saved default.
 
 `in` begins only when the old volume is whole in two files: OLD, sealed with the sum of `out`, and COPY, compared with that seal. Once it has begun it asks for neither.
 

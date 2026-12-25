@@ -41,7 +41,7 @@ from movelib.durable import Stopped, disk_of, flush, flush_dir
 from movelib.extfs import Refused
 from movelib.image import look
 from movelib.link import load_target
-from movelib.steps import need_room
+from movelib.steps import ROOT, need_room
 
 sys.path.insert(0, guest.HERE)
 import vollist  # noqa: E402
@@ -54,7 +54,7 @@ def arguments():
     parser.add_argument("-h", action="help")
     parser.add_argument("-n", dest="notes", default=".")
     parser.add_argument("-g", dest="guest")
-    parser.add_argument("-r", dest="root", default="/nixos/root.ext2")
+    parser.add_argument("-r", dest="root", default=ROOT)
     parser.add_argument("--extra", type=json.loads, help=argparse.SUPPRESS)
     commands = parser.add_subparsers(dest="command", required=True)
     for name, files in (("list", ("old",)), ("root", ("old", "made")), ("new", ("old", "image", "made"))):

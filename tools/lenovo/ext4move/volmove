@@ -16,7 +16,9 @@ this file has the order of the commands.
   boot                    what the machine starts next; refused unless recovery
   boot recovery           make recovery the saved default, with nothing armed;
                           the installed system may run
-  out IMAGE               the partition into IMAGE, and a second read of it
+  out IMAGE               the partition into IMAGE, and a second read of it;
+                          refused unless the volume and the root image in it
+                          are clean
   seal old|new IMAGE      read IMAGE whole and note what it is
   copy IMAGE COPY         old's used blocks, compressed, into COPY, compared
   uncopy COPY IMAGE       the volume again from COPY alone; free blocks are zeros,
