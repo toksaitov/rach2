@@ -77,6 +77,12 @@ void *k_memset(void *dst, int value, size_t length)
 #define MEDIUM_SECTORS 2048u
 #define SECTOR         512u
 
+/* A sense that a command is to meet: its response code, its key, and its
+ * additional code with the qualifier. */
+struct met {
+    int code, key, asc, ascq;
+};
+
 /* What the model answers, one knob per case a row needs. */
 static struct {
     int attached; /* the device is on the bus */
@@ -111,14 +117,28 @@ static struct {
      * where 13 were asked for. */
     int phase_error;
     int short_status;
-    int residue_over;    /* a residue larger than the transfer */
-    int residue;         /* a residue this many bytes on the next command */
-    int vanish_at;       /* the stage at which the device stops answering */
-    int sense_key;       /* what the next REQUEST SENSE answers with, or 0 */
-    int sense_asc;       /* and its additional sense code */
-    int sense_short;     /* how many of the 18 bytes it leaves out */
-    int sense_padded;    /* it sends zeros for them, which the wrapper takes off */
-    int sense_deferred;  /* the sense is about an earlier command */
+    int residue_over;   /* a residue larger than the transfer */
+    int residue;        /* a residue this many bytes on the next command */
+    int vanish_at;      /* the stage at which the device stops answering */
+    int sense_key;      /* what the next REQUEST SENSE answers with, or 0 */
+    int sense_asc;      /* and its additional sense code */
+    int sense_short;    /* how many of the 18 bytes it leaves out */
+    int sense_padded;   /* it sends zeros for them, which the wrapper takes off */
+    int sense_deferred; /* the sense is about an earlier command */
+    /* The senses that the next commands to read, write, flush, start, ask for
+     * the unit's modes or ask whether it is ready meet, one each, and how many
+     * there are and have been met. `met_always` has every command meet the
+     * first. */
+    struct met meets[8];
+    int meet, met, met_always;
+    int meeting;    /* the command in flight met one */
+    int stopped;    /* the unit does nothing before START STOP UNIT */
+    int starts;     /* START STOP UNIT commands carried out */
+    int sent;       /* commands to read, write or flush seen */
+    int mode_fails; /* MODE SENSE is refused */
+    int modes;      /* and how often it was asked */
+    /* A command after one whose sense nobody asked for meets that sense. */
+    int strict, owed;
     int failed;          /* a command failed and its sense is owed */
     int senses;          /* REQUEST SENSE commands seen */
     uint32_t last_tag;   /* the tag of the last wrapper taken */
@@ -460,6 +480,28 @@ static int stage_of(int endpoint, const struct usb_transfer *t)
  * would end with a residue. */
 static int command_mismatches;
 
+/** Write the sense that the last command met into `buffer`, in the format its
+ * response code names, and go on to the next. */
+static void sense_met(unsigned char *buffer)
+{
+    const struct met *m = &dev.meets[dev.met];
+
+    buffer[0] = (unsigned char)m->code;
+    if (m->code >= 0x72) {
+        buffer[1] = (unsigned char)m->key;
+        buffer[2] = (unsigned char)m->asc;
+        buffer[3] = (unsigned char)m->ascq;
+    } else {
+        buffer[2] = (unsigned char)m->key;
+        buffer[12] = (unsigned char)m->asc;
+        buffer[13] = (unsigned char)m->ascq;
+    }
+    dev.meeting = 0;
+    if (!dev.met_always) {
+        dev.met++;
+    }
+}
+
 /** Answer the data stage of the command in flight with `length` bytes into
  * `buffer`, as a SCSI target would. */
 static void scsi_data_in(unsigned char *buffer, uint32_t length)
@@ -491,8 +533,15 @@ static void scsi_data_in(unsigned char *buffer, uint32_t length)
         return;
     case 0x03: /* REQUEST SENSE */
         dev.senses++;
+        dev.owed = 0;
         buffer[0] = dev.sense_deferred ? 0x71 : 0x70;
-        if (dev.lun_no_medium[cmd.lun]) {
+        if (dev.meeting) {
+            sense_met(buffer);
+        } else if (dev.stopped) {
+            buffer[2] = 0x02;
+            buffer[12] = 0x04; /* not ready, initializing command required */
+            buffer[13] = 0x02;
+        } else if (dev.lun_no_medium[cmd.lun]) {
             buffer[2] = 0x02;  /* not ready */
             buffer[12] = 0x3A; /* medium not present */
         } else if (dev.sense_key != 0) {
@@ -549,7 +598,8 @@ static void scsi_data_in(unsigned char *buffer, uint32_t length)
  * failure. */
 static void scsi_data_out(const unsigned char *buffer, uint32_t length)
 {
-    if (cmd.cdb[0] == 0x2A && dev.fail_next_data == 0) { /* WRITE(10) */
+    if (cmd.cdb[0] == 0x2A && dev.fail_next_data == 0 && dev.met >= dev.meet &&
+        !dev.stopped) { /* WRITE(10) */
         uint32_t lba = rd32_be(&cmd.cdb[2]);
         uint32_t n = length / SECTOR;
         uint32_t i;
@@ -584,11 +634,47 @@ static uint32_t data_moves(uint32_t length)
     return length > left ? length - left : 0;
 }
 
-/** Return the status the wrapper of the command in flight will give: 0 for
- * success, 1 for a failed command, whose sense is then owed. */
-static int scsi_status(void)
+/** Whether the command in flight fails for what the unit has to say, or, on a
+ * strict one, for a sense that nobody asked for. */
+static int command_meets(void)
 {
     switch (cmd.cdb[0]) {
+    case 0x28:
+    case 0x2A:
+    case 0x35:
+        dev.sent++;
+        break;
+    case 0x00: /* TEST UNIT READY */
+    case 0x1B: /* START STOP UNIT */
+        break;
+    case 0x1A: /* MODE SENSE(6) */
+        dev.modes++;
+        break;
+    default:
+        return 0;
+    }
+    if (dev.strict && dev.owed) {
+        return 1;
+    }
+    dev.meeting = dev.met < dev.meet;
+    return dev.meeting || (dev.stopped && cmd.cdb[0] != 0x1B);
+}
+
+/** Return the status of the command in flight, which met nothing: 0 for
+ * success, 1 for a failed command. */
+static int scsi_carried_out(void)
+{
+    switch (cmd.cdb[0]) {
+    case 0x1B: /* START STOP UNIT */
+        dev.starts++;
+        dev.stopped = 0;
+        return 0;
+    case 0x1A: /* MODE SENSE(6) */
+        if (dev.mode_fails) {
+            dev.sense_key = 0x05; /* illegal request */
+            return 1;
+        }
+        return 0;
     case 0x12: /* INQUIRY, whose serial page a stick may not have */
         if ((cmd.cdb[1] & 1) && dev.no_serial_page) {
             dev.sense_key = 0x05; /* illegal request */
@@ -620,6 +706,18 @@ static int scsi_status(void)
     default:
         return 0;
     }
+}
+
+/** Return the status the wrapper of the command in flight will give: 0 for
+ * success, 1 for a failed command, whose sense is then owed. */
+static int scsi_status(void)
+{
+    int status = command_meets() || scsi_carried_out();
+
+    if (status != 0) {
+        dev.owed = 1;
+    }
+    return status;
 }
 
 /* The one controller. The model stands for the driver, so its record is a
@@ -1226,6 +1324,8 @@ static void initialization_deadline(void)
     CHECK("interrupt pumps do not consume elapsed time", msc_ready(0) && drops == 0);
 }
 
+static int served_turns; /* the passes that the last `served` took */
+
 /** Give unit `lun` of the first stick the request `r`, a flush or not, and make
  * passes until it is answered: its status, or 1 when it never is. */
 static int served(int lun, struct block_request *r, int flush)
@@ -1237,9 +1337,10 @@ static int served(int lun, struct block_request *r, int flush)
     if (rc != 0) {
         return rc;
     }
-    for (i = 0; i < 40 && block.completions == 0; i++) {
+    for (i = 0; i < 1000 && block.completions == 0; i++) {
         pump(1);
     }
+    served_turns = i;
     return block.completions == 1 ? block.last_status : 1;
 }
 
@@ -1389,8 +1490,8 @@ static void deferred_sense_rows(void)
     CHECK("a read that met one with every write flushed is sent again",
           served(0, make_request(0, 4, 1, page), 0) == 0 && page[0] == 0x5B);
     CHECK("and fails no flush", served(0, make_request(0, 0, 0, page), 1) == 0);
-    dev.fail_next_data = 2;
-    CHECK("a command that meets two fails",
+    dev.fail_next_data = 6;
+    CHECK("a command that meets six fails",
           served(0, make_request(0, 4, 1, page), 0) == -EIO && drops == 0);
 
     attach_units(1);
@@ -1492,8 +1593,8 @@ static void slow_stick_rows(void)
           served_late(1, STAGE_CSW, 61) == -EIO && dev.resets == 2 && msc_ready(0));
 }
 
-/** A read answered with a UNIT ATTENTION that says no more is sent once
- * again, and fails with a second one. */
+/** A read answered with the UNIT ATTENTION of a reset is sent once again, and
+ * fails with the sixth in a row. */
 static void unit_attention_rows(void)
 {
     static unsigned char page[SECTOR];
@@ -1511,6 +1612,7 @@ static void unit_attention_rows(void)
         block.completions = 0;
         dev.fail_next_data = 1;
         dev.sense_key = 0x06; /* unit attention */
+        dev.sense_asc = 0x29; /* reset */
         CHECK("a read is taken", msc_block_device(0)->submit(msc_block_device(0), r) == 0);
         for (i = 0; i < 40 && block.completions == 0; i++) {
             pump(1);
@@ -1520,15 +1622,296 @@ static void unit_attention_rows(void)
         CHECK("with the sector from the second attempt",
               page[5] == dev.medium[3 * SECTOR + 5] && dev.senses == 1);
         block.completions = 0;
-        dev.fail_next_data = 2;
+        dev.fail_next_data = 6;
         r = make_request(0, 0, 1, page);
         CHECK("a read is taken", msc_block_device(0)->submit(msc_block_device(0), r) == 0);
-        for (i = 0; i < 40 && block.completions == 0; i++) {
+        for (i = 0; i < 100 && block.completions == 0; i++) {
             pump(1);
         }
-        CHECK("and a unit attention on the second attempt fails it",
-              block.completions == 1 && block.last_status == -EIO && dev.senses == 3);
+        CHECK("and a unit attention on the sixth attempt fails it",
+              block.completions == 1 && block.last_status == -EIO && dev.senses == 7);
     }
+}
+
+/** Have the next command of the unit meet the sense `code`, `key`, `asc` and
+ * `ascq`, after those it is to meet already. */
+static void meet(int code, int key, int asc, int ascq)
+{
+    struct met *m = &dev.meets[dev.meet++];
+
+    m->code = code;
+    m->key = key;
+    m->asc = asc;
+    m->ascq = ascq;
+}
+
+/** Serve the first stick a read, a write or a flush, by `kind`, 0, 1 or 2, of
+ * sector 9: the status. */
+static int served_kind(int kind)
+{
+    static unsigned char page[SECTOR];
+    int i;
+
+    for (i = 0; i < SECTOR; i++) {
+        page[i] = 0x5A;
+    }
+    return served(0, make_request(kind == 1, kind == 2 ? 0 : 9, kind == 2 ? 0 : 1, page),
+                  kind == 2);
+}
+
+/**
+ * What a command of `kind` that meets the sense `m`, without its last `left`
+ * bytes, comes to on a new stick, a `fixed` one or not, that has a write to
+ * flush when `dirty`:
+ *
+ *   d  done, by the sense     a  done, sent again at once
+ *   f  failed                 w  done, sent again after a pause
+ *   e  failed, sent again     s  done, sent again after START STOP UNIT
+ *   l  failed, and the unit served no more
+ *   n  failed, and the unit asked for its medium first from then on
+ *
+ * or ? for anything else, such as a write that is done and not on the medium,
+ * or one that failed and is.
+ */
+static char outcome(const struct met *m, int left, int kind, int fixed, int dirty)
+{
+    int rc, wrote;
+
+    model_reset();
+    dev.fixed = fixed;
+    if (msc_attach(0, 1, 0, EP_IN, EP_OUT) != 0 || !run_until_settled(200) ||
+        (dirty && write_after(0, 4, 0x5B, 0, 0) != 0)) {
+        return '?';
+    }
+    dev.sent = 0;
+    dev.sense_short = left;
+    meet(m->code, m->key, m->asc, m->ascq);
+    rc = served_kind(kind);
+    wrote = dev.medium[9 * SECTOR] == 0x5A;
+    if (dev.senses != 1 || (rc != 0 && rc != -EIO) || (rc != 0 && dev.sent == 1 && wrote)) {
+        return '?';
+    }
+    if (rc != 0) {
+        return drops != 0 ? 'l' : sticks[0].luns[0].absent ? 'n' : dev.sent == 2 ? 'e' : 'f';
+    }
+    if (dev.sent == 1) {
+        return 'd';
+    }
+    if (dev.sent != 2 || (kind == 1 && !wrote) || (kind == 2 && dev.syncs != 1)) {
+        return '?';
+    }
+    return dev.starts != 0 ? 's' : served_turns >= 100 ? 'w' : 'a';
+}
+
+/**
+ * Every kind of sense by every kind of command. Each group of three letters is
+ * what a read, a write and a flush come to (`outcome`): of a stick with nothing
+ * to flush, of one with a write to flush, and of a hard disk in either state.
+ */
+static void sense_table_rows(void)
+{
+    static const struct {
+        const char *what;
+        struct met met;
+        int left;
+        const char *want;
+    } table[] = {
+        {"no sense", {0x70, 0x00, 0x00, 0}, 0, "aaa aaa aaa aaa"},
+        {"a sense that did not come", {0x70, 0x06, 0x28, 0}, 18, "fff fff fff fff"},
+        {"recovered", {0x70, 0x01, 0x17, 0}, 0, "ddd ddd ddd ddd"},
+        {"recovered, in descriptors", {0x72, 0x01, 0x17, 0}, 0, "ddd ddd ddd ddd"},
+        {"recovered, in no known format", {0x00, 0x01, 0x17, 0}, 0, "fff fff fff fff"},
+        {"an attention of a reset", {0x70, 0x06, 0x29, 0}, 0, "aaa lll aaa lll"},
+        {"of another medium", {0x70, 0x06, 0x28, 0}, 0, "lll lll aaa lll"},
+        {"of changed parameters", {0x70, 0x06, 0x2A, 1}, 0, "lll lll aaa aaa"},
+        {"of nothing", {0x70, 0x06, 0x00, 0}, 0, "lll lll aaa lll"},
+        {"cut short", {0x70, 0x06, 0x29, 0}, 10, "lll lll aaa lll"},
+        {"of a reset, in descriptors", {0x72, 0x06, 0x29, 0}, 0, "aaa lll aaa lll"},
+        {"a deferred recovery", {0x71, 0x01, 0x17, 0}, 0, "aaa aaa aaa aaa"},
+        {"a deferred write error", {0x71, 0x03, 0x0C, 0}, 0, "aaa aae aaa aae"},
+        {"the same in descriptors", {0x73, 0x03, 0x0C, 0}, 0, "aaa aae aaa aae"},
+        {"a deferred refusal", {0x71, 0x05, 0x20, 0}, 0, "aaa aaa aaa aaa"},
+        {"a deferred reset", {0x71, 0x06, 0x29, 0}, 0, "aaa lll aaa lll"},
+        {"becoming ready", {0x70, 0x02, 0x04, 1}, 0, "www www www www"},
+        {"waiting for a start", {0x70, 0x02, 0x04, 2}, 0, "sss sss sss sss"},
+        {"waiting for a person", {0x70, 0x02, 0x04, 3}, 0, "fff fff fff fff"},
+        {"no medium", {0x70, 0x02, 0x3A, 0}, 0, "nnn nnn nnn nnn"},
+        {"a medium error", {0x70, 0x03, 0x11, 0}, 0, "fff fff fff fff"},
+        {"a hardware error", {0x70, 0x04, 0x44, 0}, 0, "fff fff fff fff"},
+        {"one with a code of 0x15, in descriptors", {0x72, 0x04, 0x15, 0}, 0, "fff fff fff fff"},
+        {"a refusal", {0x70, 0x05, 0x20, 0}, 0, "ffd ffd ffd ffd"},
+        {"write protection", {0x70, 0x07, 0x27, 0}, 0, "fff fff fff fff"},
+        {"an aborted command", {0x70, 0x0B, 0x47, 3}, 0, "aaa aaa aaa aaa"},
+    };
+    unsigned r;
+    int i;
+
+    for (r = 0; r < sizeof(table) / sizeof(table[0]); r++) {
+        for (i = 0; i < 15; i++) {
+            char got = ' ';
+
+            if (i % 4 != 3) {
+                got = outcome(&table[r].met, table[r].left, i % 4, i / 4 >= 2, (i / 4) % 2);
+            }
+            if (got != table[r].want[i]) {
+                printf("  FAIL: %s: command %d of group %d: %c in place of %c\n", table[r].what,
+                       i % 4, i / 4, got, table[r].want[i]);
+                fails++;
+            }
+        }
+    }
+}
+
+/** Senses one after another, and those of START STOP UNIT, which say nothing
+ * of the request's own command. */
+static void sense_order_rows(void)
+{
+    int i;
+
+    attach_units(1);
+    for (i = 0; i < 5; i++) {
+        meet(0x70, 0x06, 0x29, 0);
+    }
+    CHECK("a write that meets five attentions is done",
+          served_kind(1) == 0 && dev.medium[9 * SECTOR] == 0x5A && dev.senses == 5);
+
+    attach_units(1);
+    meet(0x70, 0x0B, 0x47, 0);
+    meet(0x71, 0x05, 0x20, 0);
+    CHECK("a flush sent again that meets an earlier command's refusal is sent once more",
+          served_kind(2) == 0 && dev.syncs == 1);
+
+    attach_units(1);
+    meet(0x71, 0x01, 0x17, 0);
+    CHECK("a write that meets an earlier command's recovery is done", served_kind(1) == 0);
+    meet(0x71, 0x01, 0x17, 0);
+    dev.sense_short = 18;
+    dev.sent = 0;
+    CHECK("and one whose sense does not come is not judged by that one",
+          served_kind(1) == -EIO && dev.sent == 1);
+
+    attach_units(1);
+    meet(0x70, 0x02, 0x04, 1);
+    meet(0x70, 0x06, 0x28, 0);
+    CHECK("a write to a card that became ready does not reach it",
+          served_kind(1) == -EIO && dev.medium[9 * SECTOR] != 0x5A && drops == 1);
+
+    attach_units(1);
+    meet(0x70, 0x02, 0x04, 2);
+    meet(0x70, 0x05, 0x20, 0);
+    CHECK("a flush of a unit that refuses to start fails",
+          served_kind(2) == -EIO && dev.syncs == 0 && dev.starts == 0);
+    CHECK("and the next is carried out", served_kind(2) == 0 && dev.syncs == 1);
+
+    attach_units(1);
+    meet(0x70, 0x02, 0x04, 2);
+    meet(0x70, 0x01, 0x17, 0);
+    CHECK("a write to one that started with an error it mended is not taken as done",
+          served_kind(1) == -EIO && dev.medium[9 * SECTOR] != 0x5A && drops == 0);
+
+    attach_units(1);
+    meet(0x70, 0x02, 0x04, 2);
+    meet(0x70, 0x06, 0x28, 0);
+    CHECK("a write to one whose card was changed before it started does not reach the card",
+          served_kind(1) == -EIO && dev.medium[9 * SECTOR] != 0x5A && drops == 1);
+}
+
+/** Pass the time a tenth of a second at a time, `tenths` of them, while the
+ * stick's request is out; whether it is still out. */
+static int still_out(int tenths)
+{
+    while (tenths-- > 0 && block.completions == 0) {
+        pump(100);
+    }
+    return block.completions == 0;
+}
+
+/** A hard disk that starts its motor: a request waits for it 30 seconds, and
+ * its volume does not hear of it. One that has stopped is started. */
+static void motor_rows(void)
+{
+    static unsigned char page[SECTOR];
+    block_device_t *device;
+
+    model_reset();
+    dev.fixed = 1;
+    dev.stopped = 1;
+    CHECK("a disk that waits to be started is taken", msc_attach(0, 1, 0, EP_IN, EP_OUT) == 0);
+    if (!run_until_settled(1000) || dev.starts != 1) {
+        CHECK("and is started, and comes up", 0);
+        return;
+    }
+    dev.stopped = 1;
+    CHECK("and is started again for a write", served_kind(1) == 0 && dev.starts == 2);
+    CHECK("which it has", dev.medium[9 * SECTOR] == 0x5A);
+
+    device = msc_block_device(0);
+    meet(0x70, 0x02, 0x04, 1);
+    dev.met_always = 1;
+    block.completions = 0;
+    CHECK("a flush is taken", device->flush(device, make_request(0, 0, 0, page)) == 0);
+    CHECK("and waits 25 seconds for a disk that becomes ready", still_out(250));
+    dev.met = dev.meet;
+    CHECK("and is carried out", !still_out(50) && block.last_status == 0 && dev.syncs == 1);
+
+    dev.met = dev.meet = 0;
+    meet(0x70, 0x02, 0x04, 1);
+    block.completions = 0;
+    CHECK("a write is taken", device->submit(device, make_request(1, 7, 1, page)) == 0);
+    CHECK("and fails when it does not become ready in 30 seconds",
+          still_out(250) && !still_out(100) && block.last_status == -EIO && drops == 0);
+    dev.met = dev.meet;
+    CHECK("and the next one is done", served_kind(1) == 0);
+}
+
+/** A card taken out while something asked for it: what is in the reader when it
+ * has a medium again may be another card, whether or not the reader says so. */
+static void absent_medium_rows(void)
+{
+    attach_units(1);
+    meet(0x70, 0x02, 0x3A, 0);
+    meet(0x70, 0x02, 0x3A, 0);
+    meet(0x70, 0x02, 0x04, 1);
+    CHECK("a write to a reader with no card fails", served_kind(1) == -EIO && drops == 0);
+    CHECK("and so does the next, unsent", served_kind(1) == -EIO && drops == 0 && dev.sent == 1);
+    CHECK("and one while a card becomes ready",
+          served_kind(1) == -EIO && drops == 0 && dev.sent == 1);
+    CHECK("and one when it is ready", served_kind(1) == -EIO && dev.sent == 1);
+    CHECK("and the reader's port is enumerated again", drops == 1);
+    CHECK("and the card was not written", dev.medium[9 * SECTOR] != 0x5A);
+
+    attach_units(1);
+    meet(0x70, 0x02, 0x3A, 0);
+    meet(0x70, 0x06, 0x28, 0);
+    CHECK("a flush with no card fails", served_kind(2) == -EIO && drops == 0);
+    CHECK("and the next is told of the new one", served_kind(2) == -EIO && drops == 1);
+}
+
+/** A stick that refuses MODE SENSE, and takes no next command until it has been
+ * asked why, as many do; and one whose card is changed just then. */
+static void mode_refused_rows(void)
+{
+    model_reset();
+    dev.strict = 1;
+    dev.mode_fails = 1;
+    CHECK("a stick that refuses MODE SENSE is taken", msc_attach(0, 1, 0, EP_IN, EP_OUT) == 0);
+    CHECK("and comes up", run_until_settled(200));
+    CHECK("and its first flush is carried out", served_kind(2) == 0 && dev.syncs == 1);
+
+    model_reset();
+    dev.tests_seen[0] = 0;
+    CHECK("a reader is taken", msc_attach(0, 1, 0, EP_IN, EP_OUT) == 0);
+    while (sticks[0].state != MSC_STATE_CAPACITY) {
+        pump(1);
+    }
+    meet(0x70, 0x06, 0x28, 0);
+    pump(1);
+    pump(1);
+    pump(1);
+    dev.last_block = MEDIUM_SECTORS / 2 - 1;
+    CHECK("and comes up", run_until_settled(200) && dev.modes == 2);
+    CHECK("with the size of the card that is in it now",
+          msc_block_device(0)->sector_count == MEDIUM_SECTORS / 2);
 }
 
 /**
@@ -2045,6 +2428,11 @@ int main(void)
     fixed_disk_rows();
     odd_sense_rows();
     deferred_sense_rows();
+    sense_table_rows();
+    sense_order_rows();
+    motor_rows();
+    absent_medium_rows();
+    mode_refused_rows();
 
     /* The flush's three answers. */
     model_reset();

@@ -68,6 +68,7 @@
 #define SCSI_REQUEST_SENSE   0x03
 #define SCSI_INQUIRY         0x12
 #define SCSI_MODE_SENSE_6    0x1A
+#define SCSI_START_STOP      0x1B
 #define SCSI_READ_CAPACITY   0x25
 #define SCSI_READ_10         0x28
 #define SCSI_WRITE_10        0x2A
@@ -81,26 +82,34 @@
  * direct-access device is a disk; anything else on a LUN is passed over. */
 #define SCSI_TYPE_DISK 0x00
 
-/* The response code of a sense in the fixed format that is about the command it
- * follows, and that of a deferred one, which is about an earlier command: the
- * one it follows was not carried out. */
-#define SENSE_CURRENT  0x70
-#define SENSE_DEFERRED 0x71
+/* The response codes of a sense (SPC-4, 4.5): in the fixed format and in that
+ * of descriptors, each about the command it follows, or deferred, about an
+ * earlier command: the one it follows was not carried out. */
+#define SENSE_CURRENT             0x70
+#define SENSE_DEFERRED            0x71
+#define SENSE_CURRENT_DESCRIPTOR  0x72
+#define SENSE_DEFERRED_DESCRIPTOR 0x73
 
-/* Sense keys, of which this driver acts on four. */
+/* The sense keys that this driver acts on. */
+#define SENSE_NONE            0x00
 #define SENSE_RECOVERED_ERROR 0x01
 #define SENSE_NOT_READY       0x02
 #define SENSE_ILLEGAL_REQUEST 0x05
 #define SENSE_UNIT_ATTENTION  0x06
+#define SENSE_ABORTED_COMMAND 0x0B
 
 /* The bit of the second byte of INQUIRY's standard answer that a unit whose
  * medium can be taken out sets (SPC-4, 6.4.2). */
 #define INQUIRY_REMOVABLE 0x80
 
-/* The additional sense codes of a UNIT ATTENTION that this driver acts on
- * (SPC-4, table 56), in byte 12 of the sense. */
-#define ASC_MEDIUM_CHANGED 0x28 /* another medium may be in the unit */
-#define ASC_RESET          0x29 /* a power on or a reset, which empties a cache */
+/* The additional sense codes that this driver acts on (SPC-4, table 56): two of
+ * a UNIT ATTENTION, and two of NOT READY, the first of them with the qualifier
+ * that asks for START STOP UNIT. */
+#define ASC_MEDIUM_CHANGED  0x28 /* another medium may be in the unit */
+#define ASC_RESET           0x29 /* a power on or a reset, which empties a cache */
+#define ASC_NOT_READY       0x04
+#define ASC_NO_MEDIUM       0x3A
+#define ASCQ_START_REQUIRED 0x02
 
 /* The stages of one command. */
 #define STAGE_IDLE    0
@@ -127,6 +136,8 @@
 #define MSC_STATE_GONE       9
 #define MSC_STATE_CAPACITY16 10 /* the ten-byte answer was all ones */
 #define MSC_STATE_SERIAL     11 /* INQUIRY's unit serial page, asked once */
+#define MSC_STATE_START      12 /* a unit that waits to be told to start */
+#define MSC_STATE_MODE_SENSE 13 /* the sense of a MODE SENSE that failed */
 
 /*
  * Recovery, which the class defines as three things in this order: the reset
@@ -166,8 +177,12 @@
 #define MSC_FLUSH_MS    60000u
 /* How long each logical unit may take to initialize, in ms. */
 #define MSC_READY_MS    10000u
-/* The pause before TEST UNIT READY is sent again, in ms. */
+/* The pause before TEST UNIT READY, or the command of a request that met a unit
+ * not ready, is sent again, in ms. */
 #define MSC_TEST_GAP_MS 100u
+/* How many times a request's command is sent again for its sense, Linux's
+ * `SD_MAX_RETRIES`. */
+#define MSC_TRIES       5
 
 /* The most this driver moves in one command: 512 KiB, whose 129 pieces at
  * most fit the endpoint ring beside the command's wrapper, where the block
@@ -193,6 +208,8 @@ struct msc_lun {
     int fixed;       /* its medium cannot be taken out, by INQUIRY's RMB bit */
     int lost;        /* its medium is no longer the one it was published with
                       * (`unit_lost`): every request for it fails */
+    int absent;      /* it said that it has no medium (`sense_done`): the next
+                      * request only asks whether one is in it */
     int write_lost;  /* a write answered as done has failed since
                       * (`deferred_noted`): the next flush fails */
     char serial[64]; /* the unit's serial page, or empty when it has none */
@@ -230,7 +247,8 @@ struct msc_device {
     uint32_t tag;
     uint32_t deadline;
     uint32_t ready_left; /* milliseconds left to initialize the current unit */
-    uint32_t test_gap;   /* milliseconds until the next TEST UNIT READY */
+    uint32_t test_gap;   /* milliseconds until the next TEST UNIT READY, or
+                          * until the request's command is sent again */
 
     /* The command in flight, its wrappers and its data. */
     uint8_t cbw[CBW_BYTES];
@@ -240,11 +258,17 @@ struct msc_device {
     uint32_t data_length;
     int data_in;
     uint32_t residue;
-    int status; /* the status byte of the wrapper that ended the command */
-    int sense_key;
-    int retried;     /* the request in flight has been sent a second time */
+    int status;      /* the status byte of the wrapper that ended the command */
     int csw_retried; /* the command in flight had its status wrapper cleared once */
     int sensing;     /* the command in flight is the REQUEST SENSE for the request */
+    /* The request in flight: how often its command was sent again, of
+     * `MSC_TRIES`; the milliseconds since it was first sent; that its unit is
+     * to be told to start before it is sent again, or is being told; and that
+     * the last sense of its flush was a deferred refusal. */
+    int tries;
+    uint32_t spent;
+    int starting;
+    int refused;
 
     /* What the stick is, once it is up. INQUIRY's two strings are kept
      * because `scratch` is the next command's buffer as well. */
@@ -474,7 +498,7 @@ static uint32_t transfer_ms(const struct msc_device *m)
     if (m->state != MSC_STATE_READY) {
         return MSC_STEP_MS;
     }
-    return m->flushing ? MSC_FLUSH_MS : MSC_SERVE_MS;
+    return m->flushing && !m->starting ? MSC_FLUSH_MS : MSC_SERVE_MS;
 }
 
 /**
@@ -1384,6 +1408,19 @@ static int send_read_write(struct msc_device *m, struct block_request *r)
     return command_begin(m, cdb, 10, r->page, r->count * MSC_SECTOR_SIZE, !r->write);
 }
 
+/** Send START STOP UNIT, which starts a unit that said it waits for that, and
+ * returns before it is ready. */
+static int send_start(struct msc_device *m)
+{
+    uint8_t cdb[6];
+
+    cdb_clear(cdb, 6);
+    cdb[0] = SCSI_START_STOP;
+    cdb[1] = 1; /* IMMED */
+    cdb[4] = 1; /* START */
+    return command_begin(m, cdb, 6, 0, 0, 0);
+}
+
 /** Send SYNCHRONIZE CACHE(10) for the whole unit. */
 static int send_synchronize(struct msc_device *m)
 {
@@ -1392,6 +1429,17 @@ static int send_synchronize(struct msc_device *m)
     cdb_clear(cdb, 10);
     cdb[0] = SCSI_SYNCHRONIZE;
     return command_begin(m, cdb, 10, 0, 0, 0);
+}
+
+/** Send the command of the request being served, or, to a unit that had no
+ * medium (`absent`), TEST UNIT READY in its place: the medium in it now may be
+ * another, and nothing is written to that. */
+static int send_served(struct msc_device *m)
+{
+    if (m->luns[m->lun].absent) {
+        return send_test_unit_ready(m);
+    }
+    return m->flushing ? send_synchronize(m) : send_read_write(m, m->request);
 }
 
 /**
@@ -1520,29 +1568,72 @@ static void serve_end(struct msc_device *m, int status)
         m->luns[m->lun].block.unflushed = 1;
     }
     m->flushing = 0;
-    m->retried = 0;
     m->sensing = 0;
+    m->starting = 0;
     request_end(m, status);
 }
 
+/* What a sense says, in either of its formats. */
+struct msc_sense {
+    int key;      /* the sense key, or -1 when it did not arrive */
+    int asc;      /* the additional sense code, 0 when it was not given */
+    int ascq;     /* and its qualifier */
+    int current;  /* it is about the command it follows */
+    int deferred; /* it is about an earlier one */
+};
+
 /**
- * Whether the sense in `scratch`, `given` bytes whose key is UNIT ATTENTION,
- * says that the medium of the unit served is no longer the one its holders
- * wrote: another one may be in it, or a reset has emptied a cache with writes
- * that no flush had followed. One too short for its additional code may mean
- * either, and is taken for a change. A hard disk, whose medium cannot be taken
- * out (`fixed`), gives the code of a change after a reset too, so there it says
- * no more than that.
+ * Read into `s` the answer to REQUEST SENSE, which ended with `status`. A stick
+ * may give fewer bytes than were asked for, or fill the rest up and count it in
+ * the wrapper's residue: what it gave counts, by Linux's
+ * `scsi_normalize_sense` (drivers/scsi/scsi_common.c). That takes the format of
+ * descriptors too, which a bridge may answer in though it was not asked for.
  */
-static int medium_lost(const struct msc_device *m, uint32_t given)
+static void sense_read(const struct msc_device *m, int status, struct msc_sense *s)
+{
+    uint32_t given = status == CSW_GOOD ? m->data_length - m->residue : 0;
+    int code = m->scratch[0] & 0x7F;
+    int descriptor = code == SENSE_CURRENT_DESCRIPTOR || code == SENSE_DEFERRED_DESCRIPTOR;
+    uint32_t key = descriptor ? 1 : 2, asc = descriptor ? 2 : 12;
+
+    given = given < m->data_moved ? given : m->data_moved;
+    s->key = given > key ? (m->scratch[key] & 0x0F) : -1;
+    s->asc = given > asc ? m->scratch[asc] : 0;
+    s->ascq = given > asc + 1 ? m->scratch[asc + 1] : 0;
+    s->current = s->key >= 0 && (code == SENSE_CURRENT || code == SENSE_CURRENT_DESCRIPTOR);
+    s->deferred = s->key >= 0 && (code == SENSE_DEFERRED || code == SENSE_DEFERRED_DESCRIPTOR);
+}
+
+/** Whether `s` says that the unit has no medium in it. */
+static int sense_no_medium(const struct msc_sense *s)
+{
+    return s->key == SENSE_NOT_READY && s->asc == ASC_NO_MEDIUM;
+}
+
+/** Whether `s` says that the unit does nothing before START STOP UNIT. */
+static int sense_wants_start(const struct msc_sense *s)
+{
+    return s->key == SENSE_NOT_READY && s->asc == ASC_NOT_READY && s->ascq == ASCQ_START_REQUIRED;
+}
+
+/**
+ * Whether a UNIT ATTENTION with the additional code `asc` says that the medium
+ * of the unit served is no longer the one its holders wrote: another one may be
+ * in it, or a reset has emptied a cache with writes that no flush had followed.
+ * Of a unit whose medium can be taken out, every attention but that of a reset
+ * is taken for a change, as Linux takes them all, and so is one without a code,
+ * 0. A hard disk, whose medium cannot be taken out (`fixed`), gives the code of
+ * a change after a reset too, so there each of the three says no more than
+ * that.
+ */
+static int medium_lost(const struct msc_device *m, int asc)
 {
     const struct msc_lun *u = &m->luns[m->lun];
-    int asc = given > 12 ? m->scratch[12] : ASC_MEDIUM_CHANGED;
 
-    if (asc == ASC_MEDIUM_CHANGED && !u->fixed) {
+    if (asc != ASC_RESET && !u->fixed) {
         return 1;
     }
-    return (asc == ASC_MEDIUM_CHANGED || asc == ASC_RESET) && u->block.unflushed;
+    return (asc == 0 || asc == ASC_MEDIUM_CHANGED || asc == ASC_RESET) && u->block.unflushed;
 }
 
 /**
@@ -1589,47 +1680,145 @@ static void deferred_noted(struct msc_device *m, int key)
 }
 
 /**
+ * Whether a unit that answered NOT READY with the qualifier `ascq` of
+ * ASC_NOT_READY becomes ready by itself, or once it is told to start: the ones
+ * for which Linux sends the command again later (`scsi_io_completion_action`,
+ * drivers/scsi/scsi_lib.c, and `scsi_check_sense` with `allow_restart`, which
+ * usb-storage sets, since some disks stop by themselves).
+ */
+static int becomes_ready(int ascq)
+{
+    static const uint8_t passing[] = {
+        0x01, ASCQ_START_REQUIRED, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x11, 0x14, 0x1A, 0x1B,
+        0x1D};
+    unsigned i;
+
+    for (i = 0; i < sizeof(passing); i++) {
+        if (ascq == passing[i]) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/**
+ * Send the command of the request being served once more when its sense `s`
+ * leaves that open: 0 when it was sent, or will be after a pause. It is sent
+ * after a sense about an earlier command, an attention that lost nothing, a
+ * command that the drive gave up, and a sense with nothing in it, `MSC_TRIES`
+ * times, as Linux has it (`scsi_check_sense`, drivers/scsi/scsi_error.c, and
+ * `usb_stor_invoke_transport`, drivers/usb/storage/transport.c). A unit that is
+ * becoming ready, as a hard disk that starts its motor, is waited for. Once the
+ * request has had the time of one transfer nothing more is sent but the first
+ * of those tries, so that the block layer does not give the request up
+ * meanwhile.
+ */
+static int serve_again(struct msc_device *m, const struct msc_sense *s)
+{
+    if (s->key == SENSE_NOT_READY && s->asc == ASC_NOT_READY && becomes_ready(s->ascq)) {
+        if (m->spent >= MSC_SERVE_MS) {
+            return -1;
+        }
+        m->starting = sense_wants_start(s);
+        m->test_gap = MSC_TEST_GAP_MS;
+        return 0;
+    }
+    if (!s->deferred && s->key != SENSE_NONE && s->key != SENSE_UNIT_ATTENTION &&
+        s->key != SENSE_ABORTED_COMMAND) {
+        return -1;
+    }
+    if (m->tries == MSC_TRIES || (m->tries != 0 && m->spent >= transfer_ms(m))) {
+        return -1;
+    }
+    m->tries++;
+    return send_served(m);
+}
+
+/**
  * Act on the REQUEST SENSE that followed the check condition of the request
  * being served, which ended with `status`: end the request, or send its command
- * once more (`step_command_done`). A stick may give fewer bytes than were asked
- * for, or fill the rest up and count it in the wrapper's residue. What it gave
- * counts, as in Linux's `scsi_normalize_sense` (drivers/scsi/scsi_common.c).
- * The command that met a deferred sense is sent once more, as Linux's
- * `scsi_check_sense` has it (drivers/scsi/scsi_error.c), so a stick that calls
- * each sense deferred is known by its second answer to have no cache.
+ * once more (`step_command_done`, `serve_again`). A stick that calls each sense
+ * deferred is known to have no cache by two such refusals of one flush in a
+ * row. What follows START STOP UNIT is about that command, so it says that
+ * nothing was done. A unit that has no medium keeps its request's error and is
+ * asked by the next one whether a medium is in it; whatever is there then may
+ * be another than the one its holders know.
  */
 static void sense_done(struct msc_device *m, int status)
 {
-    uint32_t given = status == CSW_GOOD ? m->data_length - m->residue : 0;
-    int key, deferred;
+    struct msc_lun *u = &m->luns[m->lun];
+    struct msc_sense s;
+    int refused = m->refused, own = !m->starting;
 
-    given = given < m->data_moved ? given : m->data_moved;
-    key = given > 2 ? (m->scratch[2] & 0x0F) : -1;
-    deferred = key >= 0 && (m->scratch[0] & 0x7F) == SENSE_DEFERRED;
+    sense_read(m, status, &s);
     m->sensing = 0;
-    m->sense_key = key < 0 ? 0 : key;
-    if (key == SENSE_RECOVERED_ERROR && (m->scratch[0] & 0x7F) == SENSE_CURRENT && m->whole) {
+    m->starting = 0;
+    m->refused = s.key == SENSE_ILLEGAL_REQUEST && s.deferred;
+    if (sense_no_medium(&s)) {
+        klog(KLOG_WARN, "usbdisk", "device %d: lun %d: its medium is gone", m->device, m->lun);
+        u->absent = 1;
+        serve_end(m, -EIO);
+        return;
+    }
+    if (u->absent) {
+        if (s.key < 0 || s.key == SENSE_NOT_READY) {
+            serve_end(m, -EIO);
+        } else {
+            unit_lost(m);
+        }
+        return;
+    }
+    if (own && s.key == SENSE_RECOVERED_ERROR && s.current && m->whole) {
         serve_end(m, 0);
         return;
     }
-    if (key == SENSE_ILLEGAL_REQUEST && m->flushing && (!deferred || m->retried)) {
+    if (own && s.key == SENSE_ILLEGAL_REQUEST && m->flushing && (!s.deferred || refused)) {
         serve_end(m, 0);
         return;
     }
-    if (key == SENSE_UNIT_ATTENTION && medium_lost(m, given)) {
+    if (s.key == SENSE_UNIT_ATTENTION && medium_lost(m, s.asc)) {
         unit_lost(m);
         return;
     }
-    if (deferred) {
-        deferred_noted(m, key);
+    if (s.deferred) {
+        deferred_noted(m, s.key);
     }
-    if ((key == SENSE_UNIT_ATTENTION || deferred) && !m->retried) {
-        m->retried = 1;
-        if ((m->flushing ? send_synchronize(m) : send_read_write(m, m->request)) == 0) {
-            return;
-        }
+    if (serve_again(m, &s) != 0) {
+        serve_end(m, -EIO);
     }
-    serve_end(m, -EIO);
+}
+
+/**
+ * Act on a command of the request being served that has ended with `status`,
+ * by the rules of `step_command_done`.
+ */
+static void served_done(struct msc_device *m, int status)
+{
+    int whole;
+
+    if (m->request == 0) {
+        return;
+    }
+    if (m->sensing) {
+        sense_done(m, status);
+        return;
+    }
+    if (status == CSW_GOOD && m->luns[m->lun].absent) {
+        unit_lost(m);
+        return;
+    }
+    if (status == CSW_GOOD && m->starting) {
+        m->starting = 0;
+        m->test_gap = MSC_TEST_GAP_MS;
+        return;
+    }
+    whole = m->flushing || (m->residue == 0 && m->data_moved == m->data_length);
+    if (status == CSW_FAILED) {
+        m->whole = whole;
+        serve_finish(m, -EIO, 1);
+        return;
+    }
+    serve_finish(m, status == CSW_GOOD && whole ? 0 : -EIO, 0);
 }
 
 /**
@@ -1642,28 +1831,34 @@ static void sense_done(struct msc_device *m, int status)
  * passed over; one that will not report its capacity refuses the stick. A
  * drive answers a failed TEST UNIT READY with a sense that says why, and
  * takes no next command until it has been asked for it; a unit with no
- * medium in it (NOT READY, additional sense code 0x3A) is passed over, and
- * any other sense has TEST UNIT READY sent again after MSC_TEST_GAP_MS, until
- * the unit's time runs out. A unit without the serial page answers with a
- * failure, whose sense is read in the same way. A drive that refuses the MODE
- * SENSE page has no write protection to report, which is the ordinary answer
- * and not a failure.
+ * medium in it (NOT READY, additional sense code 0x3A) is passed over, one
+ * that waits for START STOP UNIT is sent it, and any other sense has TEST UNIT
+ * READY sent again after MSC_TEST_GAP_MS, until the unit's time runs out. A
+ * unit without the serial page answers with a failure, whose sense is read in
+ * the same way. A drive that refuses the MODE SENSE page has no write
+ * protection to report, which is the ordinary answer and not a failure. Its
+ * sense is asked for all the same, since the first flush would meet it
+ * otherwise and be taken for refused; an attention there sends the unit back to
+ * TEST UNIT READY, since its size may be another medium's.
  *
  * For a served request, a check condition is followed, once the request's
  * transfer is retired, by REQUEST SENSE, since the stick takes no next command
- * until it has been asked, and the outcome depends on the sense key: ILLEGAL
- * REQUEST for a SYNCHRONIZE CACHE is a stick with no cache and not a failure,
- * RECOVERED ERROR says that the drive has done the command after all, UNIT
- * ATTENTION says the stick was reset and the command is sent once more, unless
- * its medium changed or lost writes (`unit_lost`), a deferred sense, which is
- * about an earlier command, has it sent once more too, and anything else fails
- * the request. A request is good only when the wrapper or that sense says so
- * and the data stage moved every byte, since a wrapper claiming no residue over
- * a short data stage is not a whole read.
+ * until it has been asked, and the outcome depends on the sense key
+ * (`sense_done`): ILLEGAL REQUEST for a SYNCHRONIZE CACHE is a stick with no
+ * cache and not a failure, RECOVERED ERROR says that the drive has done the
+ * command after all, UNIT ATTENTION says the stick was reset and the command is
+ * sent once more, unless its medium changed or lost writes (`unit_lost`), a
+ * unit that is becoming ready is waited for, a deferred sense, which is about
+ * an earlier command, an aborted command and a sense that says nothing have it
+ * sent once more too, and anything else fails the request. A request is good
+ * only when the wrapper or that sense says so and the data stage moved every
+ * byte, since a wrapper claiming no residue over a short data stage is not a
+ * whole read.
  */
 static void step_command_done(struct msc_device *m)
 {
-    int status = m->status, whole;
+    int status = m->status;
+    struct msc_sense s;
 
     m->stage = STAGE_IDLE;
 
@@ -1721,13 +1916,17 @@ static void step_command_done(struct msc_device *m)
         return;
 
     case MSC_STATE_SENSE:
-        m->sense_key = (status == CSW_GOOD) ? (m->scratch[2] & 0x0F) : 0;
-        if (m->sense_key == SENSE_NOT_READY && m->scratch[12] == 0x3A) {
+        sense_read(m, status, &s);
+        if (sense_no_medium(&s)) {
             next_lun(m, "there is no medium in it");
             return;
         }
         m->test_gap = MSC_TEST_GAP_MS;
-        m->state = MSC_STATE_TEST;
+        m->state = sense_wants_start(&s) ? MSC_STATE_START : MSC_STATE_TEST;
+        return;
+
+    case MSC_STATE_START:
+        m->state = status == CSW_GOOD ? MSC_STATE_TEST : MSC_STATE_SENSE;
         return;
 
     case MSC_STATE_CAPACITY:
@@ -1780,24 +1979,24 @@ static void step_command_done(struct msc_device *m)
 
     case MSC_STATE_MODE:
         m->write_protect = (status == CSW_GOOD) && (m->scratch[2] & 0x80) != 0;
+        if (status != CSW_GOOD) {
+            m->state = MSC_STATE_MODE_SENSE;
+            return;
+        }
+        lun_ready(m);
+        return;
+
+    case MSC_STATE_MODE_SENSE:
+        sense_read(m, status, &s);
+        if (s.key == SENSE_UNIT_ATTENTION) {
+            m->state = MSC_STATE_TEST;
+            return;
+        }
         lun_ready(m);
         return;
 
     case MSC_STATE_READY:
-        if (m->request == 0) {
-            return;
-        }
-        if (m->sensing) {
-            sense_done(m, status);
-            return;
-        }
-        whole = m->flushing || (m->residue == 0 && m->data_moved == m->data_length);
-        if (status == CSW_FAILED) {
-            m->whole = whole;
-            serve_finish(m, -EIO, 1);
-            return;
-        }
-        serve_finish(m, status == CSW_GOOD && whole ? 0 : -EIO, 0);
+        served_done(m, status);
         return;
 
     default:
@@ -1805,8 +2004,8 @@ static void step_command_done(struct msc_device *m)
     }
 }
 
-/** Send the command this stick's state calls for; one that cannot be sent is
- * tried again on the next pass. */
+/** Send the command this stick's state calls for; one of the bring-up that
+ * cannot be sent is tried again on the next pass. */
 static void step_idle(struct msc_device *m)
 {
     switch (m->state) {
@@ -1830,7 +2029,12 @@ static void step_idle(struct msc_device *m)
         return;
 
     case MSC_STATE_SENSE:
+    case MSC_STATE_MODE_SENSE:
         (void)send_request_sense(m);
+        return;
+
+    case MSC_STATE_START:
+        (void)send_start(m);
         return;
 
     case MSC_STATE_CAPACITY:
@@ -1846,12 +2050,10 @@ static void step_idle(struct msc_device *m)
         return;
 
     case MSC_STATE_READY:
-        if (m->request != 0) {
-            if (m->flushing) {
-                (void)send_synchronize(m);
-            } else {
-                (void)send_read_write(m, m->request);
-            }
+        /* The request's command once more, after its pause (`serve_again`). */
+        if (m->request != 0 && m->test_gap == 0 &&
+            (m->starting ? send_start(m) : send_served(m)) != 0) {
+            serve_end(m, -EIO);
         }
         return;
 
@@ -1921,7 +2123,10 @@ static void msc_start_next(struct msc_device *m)
     next = queue_take(m, &flush);
     m->request = next;
     m->flushing = flush;
-    if (m->luns[m->lun].lost || (flush ? send_synchronize(m) : send_read_write(m, next)) != 0) {
+    m->tries = 0;
+    m->spent = 0;
+    m->refused = 0;
+    if (m->luns[m->lun].lost || send_served(m) != 0) {
         serve_end(m, -EIO);
     }
 }
@@ -1985,6 +2190,7 @@ void msc_step(uint32_t elapsed_ms)
         if (m->test_gap != 0) {
             m->test_gap = (m->test_gap > elapsed_ms) ? m->test_gap - elapsed_ms : 0;
         }
+        m->spent += elapsed_ms;
         if (initialization_expired(m, elapsed_ms)) {
             continue;
         }
