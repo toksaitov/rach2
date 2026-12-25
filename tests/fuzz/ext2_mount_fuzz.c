@@ -21,8 +21,8 @@
  * A volume that mounts is worked on, remounted both ways and unmounted, as the
  * input's last bytes say, on a disk that may fail one write. The rules:
  *
- * - A mount that may not write, by its type, `noload` or the device, writes
- *   nothing.
+ * - A mount that may not write, by the device, or by its type or `noload` where
+ *   there is a journal, writes nothing.
  * - A volume that no step changed mounts, every call on it succeeds, and no
  *   fault is found in it; the transaction in its log is replayed.
  * - After an unmount that succeeded the volume asks for no replay and its log
@@ -1024,19 +1024,23 @@ static int mounts(uint32_t how)
     return how & M_NOLOAD ? (how & (M_RO | M_DEVICE)) != 0 : !(how & M_DEVICE);
 }
 
-/** Whether a mount as `how` says may write nothing, the replay included. One of
- * a volume with ext4's features and no journal only reads. */
+/** Whether a mount as `how` says may write nothing, the replay included: on a
+ * device that takes no write, of a volume with a journal that the type or
+ * `noload` passes by, and of one with ext4's features and no journal. */
 static int writes_nothing(uint32_t how)
 {
-    return (how & (M_NOLOAD | M_DEVICE)) != 0 || (on == &fourth && (how & M_PLAIN) && !harmed) ||
-           (types[how & M_TYPE] == &vfs_ext2_type && (rd32(given + SB + S_COMPAT) & 4));
+    int logged = (rd32(given + SB + S_COMPAT) & 4) != 0;
+
+    return (how & M_DEVICE) != 0 ||
+           (logged && ((how & M_NOLOAD) || types[how & M_TYPE] == &vfs_ext2_type)) ||
+           (on == &fourth && (how & M_PLAIN) && !harmed);
 }
 
 /** Work on the volume that `how` has mounted, unmount it and judge it; `silent`
  * when the mount may write nothing. */
 static void mounted_work(uint32_t how, int silent)
 {
-    int rc, writable = !silent && !(how & (M_RO | M_PLAIN));
+    int rc, writable = !silent && !(how & M_RO);
 
     if (!harmed && !failed && writable != !(volume.flags & VFS_MS_RDONLY)) {
         broken(writable ? "a mount that may write only reads" : "a mount to read may write");
