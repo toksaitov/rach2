@@ -60,6 +60,16 @@ void ext2_log_init(struct ext2_mount *em);
 int ext2_log_load(struct ext2_mount *em, int how);
 
 /**
+ * Look, once the volume is read again after a replay, that the journal lies
+ * where `ext2_log_load` found it: a transaction may have changed its inode, or
+ * its number in the superblock, and the driver would then write a log to blocks
+ * that are a file's or free. No sound volume has one that did. 0; or -errno,
+ * -EUCLEAN for a journal that has moved or is none any more, logged, for the
+ * mount to refuse the volume.
+ */
+int ext2_log_again(struct ext2_mount *em);
+
+/**
  * Make the mount one that writes: read where the orphans are, put the marks of
  * a volume in use on the medium, `needs_recovery` and with an orphan file
  * `orphan_present`, and with them the error bit for an error that an earlier

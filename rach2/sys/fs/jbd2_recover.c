@@ -122,6 +122,18 @@ int jbd2_table_add(struct jbd2_table *t, const struct jbd2_run *run, uint32_t mo
     return 0;
 }
 
+int jbd2_table_same(const struct jbd2_table *a, const struct jbd2_table *b)
+{
+    uint32_t i, same = a->count == b->count;
+
+    for (i = 0; same && i < a->count; i++) {
+        const struct jbd2_run *p = jbd2_table_at(a, i), *q = jbd2_table_at(b, i);
+
+        same = p->phys == q->phys && p->count == q->count && p->block == q->block;
+    }
+    return (int)same;
+}
+
 void jbd2_table_free(struct jbd2_table *t)
 {
     uint32_t i, k;

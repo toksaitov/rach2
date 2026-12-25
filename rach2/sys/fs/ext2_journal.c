@@ -195,9 +195,10 @@ static int replay_flush(void *arg)
     return rc != 0 ? rc : flushed;
 }
 
-/** Find where the journal of `vol`, the volume of `em`, lies, into
- * `em->log.place`. 0, or -errno with the reason in `*why`. */
-static int log_find(struct ext2_mount *em, const struct jbd2_volume *vol, const char **why)
+/** Find where the journal of `vol`, the volume of `em`, lies, into the empty
+ * `*place`. 0, or -errno with the reason in `*why`. */
+static int log_find(struct ext2_mount *em, const struct jbd2_volume *vol, struct jbd2_log *place,
+                    const char **why)
 {
     struct jbd2_inode ino;
     struct log_file file;
@@ -233,7 +234,7 @@ static int log_find(struct ext2_mount *em, const struct jbd2_volume *vol, const 
         ino.mode = n->mode;
         ino.links = n->nlink;
         ino.flags = n->flags;
-        rc = jbd2_log_open(&em->log.place, vol, &ino, why);
+        rc = jbd2_log_open(place, vol, &ino, why);
     }
     ext2_node_unlock(n);
     kfree(n);
@@ -266,7 +267,7 @@ int ext2_log_load(struct ext2_mount *em, int how)
         vol.flush = replay_flush;
     }
     jbd2_log_close(&em->log.place);
-    rc = log_find(em, &vol, &why);
+    rc = log_find(em, &vol, &em->log.place, &why);
     if (rc == 0) {
         why = "the cache cannot be written before it";
         rc = bcache_sync(em->dev);
@@ -291,6 +292,29 @@ int ext2_log_load(struct ext2_mount *em, int how)
         klog(KLOG_WARN, "ext2", "journal: an earlier mount stopped with error %d", em->log.error);
     }
     return 0;
+}
+
+int ext2_log_again(struct ext2_mount *em)
+{
+    struct jbd2_volume vol;
+    struct jbd2_log now;
+    const char *why;
+    int rc;
+
+    log_volume(em, &vol);
+    k_memset(&now, 0, sizeof(now));
+    rc = log_find(em, &vol, &now, &why);
+    if (rc == 0 && (now.blocks != em->log.place.blocks ||
+                    !jbd2_table_same(&now.by_block, &em->log.place.by_block))) {
+        why = "it has other blocks";
+        rc = -EUCLEAN;
+    }
+    jbd2_log_close(&now);
+    if (rc != 0) {
+        klog(KLOG_ERR, "ext2", "journal: cannot be used after its replay: %s (%d)", why, rc);
+        jbd2_log_close(&em->log.place);
+    }
+    return rc;
 }
 
 /* ---- the marks of a volume in use ---- */

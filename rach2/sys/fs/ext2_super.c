@@ -1707,15 +1707,13 @@ static int volume_read(struct ext2_mount *em, uint32_t flags, const char **why)
  * same tables and the same blocks for them. */
 static int volume_same(const struct ext2_mount *a, const struct ext2_mount *b)
 {
-    const struct jbd2_run *was, *is;
     uint32_t g, i;
 
     if (a->blocks != b->blocks || a->inodes != b->inodes || a->block_size != b->block_size ||
         a->bpg != b->bpg || a->ipg != b->ipg || a->inode_size != b->inode_size ||
         a->first_ino != b->first_ino || a->first_data != b->first_data ||
         a->desc_size != b->desc_size || a->journal_ino != b->journal_ino ||
-        a->orphan_ino != b->orphan_ino || a->zones.count != b->zones.count ||
-        a->log.used != b->log.used) {
+        a->orphan_ino != b->orphan_ino || a->log.used != b->log.used) {
         return 0;
     }
     for (g = 0; g < a->groups; g++) {
@@ -1725,14 +1723,7 @@ static int volume_same(const struct ext2_mount *a, const struct ext2_mount *b)
             }
         }
     }
-    for (i = 0; i < a->zones.count; i++) {
-        was = jbd2_table_at(&a->zones, i);
-        is = jbd2_table_at(&b->zones, i);
-        if (was->phys != is->phys || was->count != is->count || was->block != is->block) {
-            return 0;
-        }
-    }
-    return 1;
+    return jbd2_table_same(&a->zones, &b->zones);
 }
 
 /** Free `em`, a record that only reads a volume (`volume_again`). */
@@ -1836,10 +1827,11 @@ static int volume_again(struct ext2_mount *em, const char **why)
  * Do about the journal of the volume just read into `em` what Linux does at a
  * mount asked for with `flags` (`jbd2_mount_choice`): a journal that is not
  * empty is replayed, for a read-only mount too, and the volume then read again
- * from the disk alone, since what the cache has of it is older. A journal that
- * cannot be used is a reason to only read the volume, in `*why`, unless it
- * holds changes that the volume lacks. 0; -EROFS, logged, for one to replay on
- * a device that takes no write; or -errno.
+ * from the disk alone, since what the cache has of it is older, and refused
+ * when the replay moved the journal (`ext2_log_again`). A journal that cannot
+ * be used is a reason to only read the volume, in `*why`, unless it holds
+ * changes that the volume lacks. 0; -EROFS, logged, for one to replay on a
+ * device that takes no write; or -errno.
  */
 static int journal_mount(struct ext2_mount *em, uint32_t flags, const char **why)
 {
@@ -1868,7 +1860,8 @@ static int journal_mount(struct ext2_mount *em, uint32_t flags, const char **why
         klog(KLOG_WARN, "ext2", "journal: %d blocks another wrote during the replay are lost",
              given);
     }
-    return volume_read(em, flags, why);
+    rc = volume_read(em, flags, why);
+    return rc == 0 && em->log.used ? ext2_log_again(em) : rc;
 }
 
 /** Log a volume whose superblock asks for another order of its files' data than

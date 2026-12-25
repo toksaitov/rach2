@@ -62,10 +62,10 @@
  *   list neither it nor a mount goes by any more.
  *
  * The groups run alone with --NAME-only: life, life-orphan, again, replay,
- * held, late, near, memory, abort, half, options, and of volumes with the
- * features of ext4 four, four-list, four-small, each, busy and sums, and far on
- * sparse ones of nearly 16 TiB and of more. The test includes no hosted header,
- * as ext2_hosttest.c does not.
+ * held, late, near, moved, memory, abort, half, options, and of volumes with
+ * the features of ext4 four, four-list, four-small, each, busy and sums, and
+ * far on sparse ones of nearly 16 TiB and of more. The test includes no hosted
+ * header, as ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/block/disk.h"
 #include "../../rach2/sys/fs/ext2.h"
@@ -1863,6 +1863,56 @@ static void again_rows(void)
     }
 }
 
+/**
+ * A volume whose log gives the journal other blocks: its first two changed
+ * places in each image of the inode in a transaction. The mount replays it and
+ * is refused, to write and to read, since the log it knows is no longer the
+ * journal's.
+ */
+static void moved_rows(void)
+{
+    uint8_t *made = volume_make(&shapes[1]), *stopped = memory(disk_bytes);
+    uint32_t at, i, n = 0, bs = v_block(made);
+    struct file f;
+    int rc;
+
+    memset(known, 0, sizeof(known));
+    row_begin(made, "moved");
+    recording = 0;
+    step = "a life to stop";
+    went(volume_mount(&vfs_ext4_type, 0, ""), "the mount");
+    went(file_create(&f, 0), "a create");
+    went(file_write(&f, 0, 9000), "a write");
+    went(file_sync(&f, 9000), "an fsync");
+    memcpy(stopped, disk, disk_bytes);
+    file_close(&f);
+    went(volume_unmount(), "the unmount");
+    at = (uint32_t)(v_inode(stopped, 8) - stopped) % bs;
+    for (i = 1; v_map(stopped, 8, i) != 0; i++) {
+        uint8_t *image = stopped + (uint64_t)v_map(stopped, 8, i) * bs + at, first[4];
+
+        if (memcmp(image, v_inode(stopped, 8), 128) == 0) {
+            memcpy(first, image + 40, 4);
+            memcpy(image + 40, image + 44, 4);
+            memcpy(image + 44, first, 4);
+            n++;
+        }
+    }
+    check(n > 0, "no transaction has the journal's inode");
+    step = "a mount of it";
+    for (i = 0; i < 2; i++) {
+        disk_load(stopped);
+        rc = volume_mount(&vfs_ext4_type, i ? VFS_MS_RDONLY : 0, "");
+        check(rc == -EUCLEAN && strstr(records, "after its replay: it has other blocks") != 0,
+              "the mount %s: %d: %s", i ? "to read" : "to write", rc, records);
+        if (rc == 0) {
+            (void)volume_unmount();
+        }
+    }
+    free(stopped);
+    free(made);
+}
+
 static int ended_late; /* the pairs of a replay's writes that ended in the other order */
 
 /** The writes of the replay the row has on record, up to its first flush: in
@@ -2557,15 +2607,25 @@ int main(int argc, char **argv)
     static const struct {
         const char *name;
         void (*run)(void);
-    } groups[] = {{"--life-only", life_rows},           {"--life-orphan-only", life_orphan_rows},
-                  {"--again-only", again_rows},         {"--replay-only", replay_rows},
-                  {"--held-only", held_rows},           {"--late-only", late_rows},
-                  {"--near-only", near_rows},           {"--memory-only", memory_rows},
-                  {"--abort-only", abort_rows},         {"--half-only", half_rows},
-                  {"--options-only", options_rows},     {"--four-only", four_rows},
-                  {"--four-list-only", four_list_rows}, {"--four-small-only", four_small_rows},
-                  {"--each-only", each_rows},           {"--busy-only", busy_rows},
-                  {"--sums-only", sums_rows},           {"--far-only", far_rows}};
+    } groups[] = {{"--life-only", life_rows},
+                  {"--life-orphan-only", life_orphan_rows},
+                  {"--again-only", again_rows},
+                  {"--replay-only", replay_rows},
+                  {"--held-only", held_rows},
+                  {"--late-only", late_rows},
+                  {"--near-only", near_rows},
+                  {"--moved-only", moved_rows},
+                  {"--memory-only", memory_rows},
+                  {"--abort-only", abort_rows},
+                  {"--half-only", half_rows},
+                  {"--options-only", options_rows},
+                  {"--four-only", four_rows},
+                  {"--four-list-only", four_list_rows},
+                  {"--four-small-only", four_small_rows},
+                  {"--each-only", each_rows},
+                  {"--busy-only", busy_rows},
+                  {"--sums-only", sums_rows},
+                  {"--far-only", far_rows}};
     unsigned i, ran = 0;
 
     host_command_server();

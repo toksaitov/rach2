@@ -155,6 +155,9 @@ void jbd2_table_sort(struct jbd2_table *t);
  * NULL. */
 struct jbd2_run *jbd2_table_find(const struct jbd2_table *t, uint64_t phys);
 
+/** Whether two tables have the same records in the same order. */
+int jbd2_table_same(const struct jbd2_table *a, const struct jbd2_table *b);
+
 /** Give back the table's pages and leave it empty. */
 void jbd2_table_free(struct jbd2_table *t);
 
