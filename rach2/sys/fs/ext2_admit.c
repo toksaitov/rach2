@@ -107,13 +107,17 @@ static int em_settled(void *arg)
 }
 
 /** The wait condition of `ext2_em_hold`: every final put under way on the mount
- * `arg` has ended, its writers being the dying nodes held on `reap`, each
- * read as one word. */
+ * `arg` has ended, its writers being the dying nodes held on `reap`. Both
+ * counts are of one hold of `em->admit_lock`: a put held back between two reads
+ * would hide one under way. */
 static int em_held(void *arg)
 {
-    const volatile struct ext2_mount *em = arg;
+    struct ext2_mount *em = arg;
+    uint32_t flags = spin_lock_irqsave(&em->admit_lock);
+    int held = em->writers == em->reap_count;
 
-    return em->writers == em->reap_count;
+    spin_unlock_irqrestore(&em->admit_lock, flags);
+    return held;
 }
 
 /**
