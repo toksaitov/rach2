@@ -24207,19 +24207,57 @@ static int dirent_batch_put(void *arg, const struct vfs_dirent *de, uint32_t nex
 }
 
 /**
+ * Copy the records of the batch `b` out to the user's `buf` and move `*offset`
+ * past the last one that is there whole: the bytes of those, which are all of
+ * the batch's but for a page of `buf` that cannot be written. The records
+ * before such a page count, as Linux's filldir copies each by itself and
+ * getdents returns those before a fault (fs/readdir.c).
+ */
+static uint32_t dirent_batch_copy(char *buf, const struct dirent_batch *b, uint64_t *offset)
+{
+    uint32_t got = b->used - (uint32_t)copy_to_user_left((void __user *)buf, b->bytes, b->used);
+    uint32_t done = 0, word;
+
+    if (got == b->used) {
+        *offset = b->here;
+        return got;
+    }
+    while (b->format != DIRENT_OLD && done < got) {
+        const void *rec = b->bytes + done;
+        uint64_t next;
+        uint16_t len;
+
+        if (b->format == DIRENT_NATIVE) {
+            len = ((const struct linux_dirent64 *)rec)->d_reclen;
+            next = (uint64_t)((const struct linux_dirent64 *)rec)->d_off;
+        } else {
+            k_memcpy(&len, b->bytes + done + 8, sizeof(len));
+            k_memcpy(&word, b->bytes + done + 4, sizeof(word));
+            next = word;
+        }
+        if (len > got - done) {
+            break;
+        }
+        *offset = next;
+        done += len;
+    }
+    return done;
+}
+
+/**
  * The listing of `getdents` for the mounted directory `ofd` is open on, into
  * the user's `buf` of `count` bytes: the bytes written, 1 for old readdir's one
  * record, 0 at the end, or, with nothing written, a negative errno. The file
  * system gives the entries of a batch in one call (`vfs_iterate`), under its
  * lock if it has one, and the batch is copied out after it, since a fault on
  * the user's buffer may itself need a file system. The description's offset
- * moves with each batch copied. With no memory for a batch each has one record.
- * The caller holds the description's lock.
+ * moves with the records copied (`dirent_batch_copy`). With no memory for a
+ * batch each has one record. The caller holds the description's lock.
  */
 static long getdents_fill(struct open_file *ofd, char *buf, uint32_t count, int format)
 {
     union dirent_record one;
-    uint32_t cursor = (uint32_t)ofd->offset, written = 0, most, left;
+    uint32_t cursor = (uint32_t)ofd->offset, written = 0, most, left, done;
     struct dirent_batch b;
     void *page;
     long rc;
@@ -24238,12 +24276,12 @@ static long getdents_fill(struct open_file *ofd, char *buf, uint32_t count, int 
         b.used = 0;
         b.made = 0;
         rc = vfs_iterate(ofd->vmnt, ofd->fhandle, &cursor, dirent_batch_put, &b);
-        if (b.used > 0 && copy_to_user((void __user *)(buf + written), b.bytes, b.used) != 0) {
+        done = dirent_batch_copy(buf + written, &b, &ofd->offset);
+        written += done;
+        if (done < b.used) {
             rc = -EFAULT;
             break;
         }
-        written += b.used;
-        ofd->offset = b.here;
         rc = rc == 0 && b.made < 0 ? b.made : rc;
     } while (b.made < 0 && b.used > 0 && left > most);
     kfree(page);
