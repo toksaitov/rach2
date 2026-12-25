@@ -1396,9 +1396,21 @@ static int tree_part(struct ext2_mount *em, struct ext2_node *n, uint32_t at)
     return tree_change(&c, ext2_alloc_hint(em));
 }
 
+/** The block of the file behind all that the tree has, whose last leaf `path`
+ * leads to. A disk may have one without an extent, whose first block then is
+ * the last number in the tree. */
+static uint32_t tree_tail(const struct tree_path *path)
+{
+    if (path->here.count != 0) {
+        return path->here.index + path->here.count;
+    }
+    return path->depth > 0 ? path->step[path->depth].first + 1 : 0;
+}
+
 /** See that what `n` has can move up by `by` blocks from its block `from` on:
- * no block passes the last one a file may have, and an extent begins at `from`
- * or none goes across it. In handles of its own. 0; -EINVAL; or -errno. */
+ * no number of the tree passes the last block a file may have, and an extent
+ * begins at `from` or none goes across it. In handles of its own. 0; -EINVAL;
+ * or -errno. */
 static int shift_part(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t by)
 {
     struct tree_path path;
@@ -1408,7 +1420,7 @@ static int shift_part(struct ext2_mount *em, struct ext2_node *n, uint32_t from,
     if (rc != 0) {
         return rc;
     }
-    if (path.here.count != 0 && by > TREE_END - (path.here.index + path.here.count)) {
+    if (by > TREE_END - tree_tail(&path)) {
         return -EINVAL;
     }
     rc = ext2_tx_begin(em, &tx, EXT2_MAP_ROOM + 2, 0);
