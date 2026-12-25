@@ -295,11 +295,13 @@ static uint32_t dma_writes, flushes, pio_write_sectors;
 /* Whether interrupts were masked at the DMA command, at the engine's start,
    at the PIO command and at the last PIO sector written; -1 for not yet. */
 static int masked_at_dma_cmd, masked_at_start, masked_at_pio_cmd, masked_at_last_data;
-static int resets;         /* the software resets the driver made */
-static int dma_fails;      /* the running DMA ends in ERR */
-static int pio_fails;      /* the next PIO read ends in ERR with no data */
-static int error_pending;  /* ERR shows in the status until the next command */
-static int leaves;         /* the drive goes: 1 at the next command, 2 at a port write's end */
+static int resets;        /* the software resets the driver made */
+static int dma_fails;     /* the running DMA ends in ERR */
+static int pio_fails;     /* the next PIO read ends in ERR with no data */
+static int error_pending; /* ERR shows in the status until the next command */
+/* The drive goes: 1 at the next command, 2 at a port write's end, 3 as the last
+   sector of a port read is moved. */
+static int leaves;
 static int gone;           /* it has gone, and the status reads as 0 */
 static int drive_at_flush; /* the drive register's value at the last flush */
 /* What runs once while the owner sleeps, as the other process, and the
@@ -606,6 +608,10 @@ static void model_ins16(uint16_t port, void *buffer, uint32_t words)
     k_memcpy(out, disk[cmd_lba % SECTORS], words * 2);
     cmd_lba++;
     sectors_left--;
+    if (leaves == 3 && sectors_left == 0) {
+        gone = 1;
+        k_memset(out, 0, words * 2);
+    }
     phase = sectors_left ? PIO_READ_BUSY : IDLE;
     reads_in_phase = 0;
 }
@@ -1466,9 +1472,9 @@ static void failed_read_rows(struct ata_drive *d)
 }
 
 /** Check that a flush and a read of a drive that goes at the command, whose
- * status then reads as 0 with no error bit in it, fail, and so do the flush and
- * the write of a caller without the channel, which moves its sectors through
- * the data port, when the drive goes as it takes the last one. */
+ * status then reads as 0 with no error bit in it, fail, and so do the flush,
+ * the write and the read of a caller without the channel, which moves its
+ * sectors through the data port, when the drive goes at the last one. */
 static void gone_rows(struct ata_drive *d)
 {
     int rc;
@@ -1495,8 +1501,14 @@ static void gone_rows(struct ata_drive *d)
     scheduler_on = 0;
     leaves = 2;
     rc = ata_write_cached(&d->dev, 100, 2, owner_buf);
-    channels[0].owner = 0;
     CHECK(rc == -EIO && pio_write_sectors == 2, "and a write through the data port");
+
+    model_reset(2);
+    scheduler_on = 0;
+    leaves = 3;
+    rc = ata_read(&d->dev, 100, 2, owner_buf);
+    channels[0].owner = 0;
+    CHECK(rc == -EIO && sectors_left == 0, "and a read, whose last sector it did not give");
     model_reset(2);
 }
 

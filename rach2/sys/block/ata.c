@@ -1032,7 +1032,10 @@ static int ata_dma_transfer(struct ata_drive *d, uint64_t lba, uint32_t count, c
  * The data port's sequence runs under the channel's lock, whoever the
  * caller is, from the idle drive `ata_lock_idle` finds to its last sector:
  * a command left in its data phase while another caller ran, on this
- * processor or another, would hand that caller its sectors.
+ * processor or another, would hand that caller its sectors. The status is read
+ * once more after the last sector, as libata reads it at the end of every
+ * command (`ata_sff_hsm_move`, drivers/ata/libata-sff.c), since a drive that
+ * went while the sector was moved left the bus's own value in its place.
  */
 static int ata_read_on(struct ata_drive *d, uint64_t lba, uint32_t count, void *buffer, int owned)
 {
@@ -1043,10 +1046,10 @@ static int ata_read_on(struct ata_drive *d, uint64_t lba, uint32_t count, void *
     while (count > 0) {
         uint32_t chunk = count > ATA_CMD_SECTORS ? ATA_CMD_SECTORS : count;
         uint32_t i;
+        int rc = 0;
 
         if (d->dma && owned) {
-            int rc = ata_dma_transfer(d, lba, chunk, NULL, out);
-
+            rc = ata_dma_transfer(d, lba, chunk, NULL, out);
             if (rc != 0) {
                 return rc;
             }
@@ -1063,16 +1066,24 @@ static int ata_read_on(struct ata_drive *d, uint64_t lba, uint32_t count, void *
             return -EIO;
         }
         ata_settle(ch);
-        for (i = 0; i < chunk; ++i) {
-            if (ata_wait_data(ch, 1) != 0) {
-                (void)ata_give_up(ch, 1);
-                ata_unlock(ch, flags);
-                return -EIO;
+        for (i = 0; i < chunk && rc == 0; ++i) {
+            rc = ata_wait_data(ch, 1);
+            if (rc == 0) {
+                ata_io->ins16(ch->io + ATA_REG_DATA, out, ATA_WORDS_PER_SECTOR);
+                out += BLOCK_SECTOR_SIZE;
             }
-            ata_io->ins16(ch->io + ATA_REG_DATA, out, ATA_WORDS_PER_SECTOR);
-            out += BLOCK_SECTOR_SIZE;
+        }
+        if (rc == 0) {
+            ata_settle(ch);
+            rc = ata_wait_ready(ch, 1);
+        }
+        if (rc != 0) {
+            rc = ata_give_up(ch, 1);
         }
         ata_unlock(ch, flags);
+        if (rc != 0) {
+            return rc;
+        }
         lba += chunk;
         count -= chunk;
     }
