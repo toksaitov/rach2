@@ -33,6 +33,8 @@ for p; do
         firefox) one "$p" -s 3 -t Firefox ;;
         code) one "$p" -s 4 -t 'Visual|[Cc]ode' ;;
         idea) one "$p" -s 4 -w 120 ;;
+        chromium) one "$p" -s 4 -t 'chromium$' ;;
+        blender) one "$p" -s 4 ;;
         *) echo "in: $p: no such program" >&2 && exit 2 ;;
     esac
 done
