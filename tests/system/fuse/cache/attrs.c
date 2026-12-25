@@ -5,7 +5,7 @@
  * a user namespace, before and after the file's owner changes. It answers a
  * GETATTR with the attributes from before a change that it then carries out,
  * after it has answered the change, and signals a process whose open makes a
- * file.
+ * file, or leaves the open without an answer.
  */
 
 #define _GNU_SOURCE
@@ -199,7 +199,9 @@ static void do_fallocate(const struct fuse_in *in)
 
 /** CREATE, TMPFILE and MKDIR: record the mode, the umask and the open flags
  * asked, and answer with the new node, CREATE and TMPFILE with an open
- * handle too. CREATE of "signal" sends the process one first. */
+ * handle too. CREATE of "signal" sends the process one first. CREATE of
+ * "node" is ENOSYS, which stands for the rest of the mount, and MKNOD, whose
+ * input begins as CREATE's does, sends the signal. */
 static void do_make(const struct fuse_in *in)
 {
     const uint32_t *body = (const uint32_t *)(in + 1);
@@ -209,6 +211,16 @@ static void do_make(const struct fuse_in *in)
     } out;
 
     memset(&out, 0, sizeof(out));
+    if (in->opcode == FUSE_CREATE && !strcmp((const char *)(body + 4), "node")) {
+        answer(in, -ENOSYS, NULL, 0);
+        return;
+    }
+    if (in->opcode == FUSE_MKNOD) {
+        entry(NODE_S, &out.entry);
+        require(kill((pid_t)in->pid, SIGUSR1) == 0, "signal the process that makes a node");
+        answer(in, 0, &out.entry, sizeof(out.entry));
+        return;
+    }
     if (in->opcode != FUSE_MKDIR) {
         sh->made_flags = body[0];
         sh->made_mode = body[1];
@@ -217,6 +229,8 @@ static void do_make(const struct fuse_in *in)
         if (in->opcode == FUSE_CREATE && !strcmp((const char *)(body + 4), "signal")) {
             entry(NODE_S, &out.entry);
             require(kill((pid_t)in->pid, SIGUSR1) == 0, "signal the process that makes a file");
+        } else if (in->opcode == FUSE_CREATE && !strcmp((const char *)(body + 4), "mute")) {
+            entry(NODE_U, &out.entry);
         }
         out.open.fh = MADE_HANDLE;
         answer(in, 0, &out, sizeof(out));
@@ -248,6 +262,7 @@ int attrs_serve(const struct fuse_in *in)
     case FUSE_CREATE:
     case FUSE_TMPFILE:
     case FUSE_MKDIR:
+    case FUSE_MKNOD:
         do_make(in);
         return 1;
     default:
@@ -265,6 +280,10 @@ int attrs_hold(const struct fuse_in *in)
     static struct fuse_attr_out before;
     struct fuse_entry_out e;
 
+    if (in->opcode == FUSE_GETATTR && in->nodeid == NODE_U) {
+        sh->muted = 1;
+        return 1;
+    }
     if (asked.unique) {
         answer(&asked, 0, &before, sizeof(before));
         asked.unique = 0;
@@ -553,21 +572,54 @@ static void on_signal(int number)
     signals++;
 }
 
-/** A signal that comes while an open makes its file does not fail the open,
- * though the file's attributes are to be asked for each time: the caller could
- * not make it again with O_EXCL. */
+/** An open that makes the file `path` as a signal comes succeeds: the caller
+ * could not make it again with O_EXCL. */
+static void made_signalled(const char *path, const char *name)
+{
+    int fd;
+
+    signals = 0;
+    fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    require(fd >= 0, name);
+    require(signals == 1, "the signal came");
+    close(fd);
+}
+
+/** An open that has made its file and waits for the attributes, which the
+ * daemon never gives, goes on past a signal with a handler and ends by
+ * SIGKILL. */
+static void made_killed(void)
+{
+    int status;
+    pid_t child = fork();
+
+    require(child >= 0, "fork a process that makes a file");
+    if (!child) {
+        (void)open(PLACE "/mute", O_CREAT | O_EXCL | O_WRONLY, 0600);
+        _exit(2);
+    }
+    while (!sh->muted) {
+        usleep(1000);
+    }
+    require(kill(child, SIGUSR1) == 0, "signal a process whose open waits");
+    settle();
+    require(kill(child, SIGKILL) == 0 && waitpid(child, &status, 0) == child, "kill it");
+    require(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL, "SIGKILL ends the open's wait");
+}
+
+/** No signal but SIGKILL ends an open that has made its file, though the file's
+ * attributes are to be asked for each time, with CREATE and, last here since a
+ * daemon without CREATE is asked for none again, with MKNOD and OPEN. */
 static void check_signalled(void)
 {
     struct sigaction act;
-    int fd;
 
     memset(&act, 0, sizeof(act));
     act.sa_handler = on_signal;
     require(sigaction(SIGUSR1, &act, NULL) == 0, "take a signal");
-    fd = open(PLACE "/signal", O_CREAT | O_EXCL | O_WRONLY, 0600);
-    require(fd >= 0, "an open that a signal meets makes its file");
-    require(signals == 1, "the signal came");
-    close(fd);
+    made_signalled(PLACE "/signal", "an open that a signal meets makes its file");
+    made_killed();
+    made_signalled(PLACE "/node", "an open that a signal meets makes its file with MKNOD");
     dprintf(1, "fuse cache: a signal while an open makes its file passed\n");
 }
 

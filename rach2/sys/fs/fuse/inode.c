@@ -612,11 +612,9 @@ static int attr_call(struct fuse_node *n, uint32_t op, const struct fuse_args *a
     return rc < 0 ? rc : fuse_attr_take(n, &out.attr, out.valid, out.valid_nsec, version, st);
 }
 
-/** Whether the calling thread's open has made `n` and has yet to take its
- * handle (`fuse_made_keep`). */
-static int making(const struct fuse_node *n)
+int fuse_making(const struct fuse_node *n)
 {
-    return n->made && current_proc && n->made_by == current_proc->serial;
+    return current_proc && n->made_by == current_proc->serial;
 }
 
 /** Ask for the attributes of `n` with GETATTR, which has no body before
@@ -634,7 +632,7 @@ static int attr_get(struct fuse_node *n, struct vfs_stat *st)
     }
     args.in = in;
     args.len = fuse_conn_minor(n->fs->conn) < 9 ? 0 : sizeof(in);
-    args.wait = making(n) ? FUSE_WAIT_KILL : FUSE_WAIT_SIGNAL;
+    args.wait = fuse_making(n) ? FUSE_WAIT_KILL : FUSE_WAIT_SIGNAL;
     return attr_call(n, FUSE_GETATTR, &args, st, n->fs->attr_version);
 }
 
@@ -962,7 +960,8 @@ int fuse_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mod
  * Make a regular file with CREATE, which opens it too, as Linux does when
  * an open makes a file; once the daemon has answered ENOSYS, or before
  * minor 12, with MKNOD, as Linux falls back in `fuse_create_open`, and the
- * open that follows sends OPEN. O_TMPFILE is TMPFILE, as Linux's
+ * open that follows sends OPEN, which no signal but SIGKILL ends
+ * (`fuse_making`). O_TMPFILE is TMPFILE, as Linux's
  * `fuse_tmpfile`: EOPNOTSUPP once the daemon has answered ENOSYS. Whether a
  * link may name that file is the daemon's to judge, by O_EXCL.
  */
@@ -987,7 +986,11 @@ int fuse_create_open(struct vfs_mount *mnt, void *dir, const char *name, uint32_
         }
         *none = 1;
     }
-    return name ? fuse_create(mnt, dir, name, mode, node) : -EOPNOTSUPP;
+    rc = name ? fuse_create(mnt, dir, name, mode, node) : -EOPNOTSUPP;
+    if (rc == 0 && current_proc) {
+        ((struct fuse_node *)*node)->made_by = current_proc->serial;
+    }
+    return rc;
 }
 
 int fuse_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode)

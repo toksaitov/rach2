@@ -47,7 +47,7 @@ static struct fuse_file *made_take(struct fuse_node *n, int flags)
 {
     struct fuse_file *f = n->made;
 
-    if (!f || !current_proc || n->made_by != current_proc->serial) {
+    if (!f || !fuse_making(n)) {
         return NULL;
     }
     if (f->flags != fuse_handle_flags(flags)) {
@@ -55,6 +55,7 @@ static struct fuse_file *made_take(struct fuse_node *n, int flags)
         return NULL;
     }
     n->made = NULL;
+    n->made_by = 0;
     return f;
 }
 
@@ -69,8 +70,9 @@ static struct fuse_file *made_take(struct fuse_node *n, int flags)
  * with O_TRUNC, so the file is empty here from then on, and the open's
  * truncation that follows sends no SETATTR (`fuse_truncate`). With the
  * writeback cache the cut drops the node's dirty pages and keeps write-backs
- * out until it has, as `fuse_set_attrs` does for a truncation. 0 or a
- * negative errno. May sleep.
+ * out until it has, as `fuse_set_attrs` does for a truncation. No signal but
+ * SIGKILL ends the OPEN of a file that this open has just made with MKNOD
+ * (`fuse_making`). 0 or a negative errno. May sleep.
  */
 static int open_send(struct fuse_file *f, struct fuse_node *n, int flags)
 {
@@ -96,7 +98,11 @@ static int open_send(struct fuse_file *f, struct fuse_node *n, int flags)
         args.out = &out;
         args.min = sizeof(out);
         args.max = sizeof(out);
+        args.wait = fuse_making(n) ? FUSE_WAIT_KILL : FUSE_WAIT_SIGNAL;
         rc = fuse_call(fs->conn, dir ? FUSE_OPENDIR : FUSE_OPEN, n->id, &args);
+    }
+    if (fuse_making(n)) {
+        n->made_by = 0;
     }
     if (rc == -ENOSYS) {
         *none = 1;

@@ -40,7 +40,8 @@
 /* The nodes: the file "f" kept long, the file "g" kept never, the
  * directory "d" of ENTRIES files "e000" on, the link "l" to "f", the file
  * "acl" with an ACL, the file O_TMPFILE makes, the directory "m" and the
- * file "new" CREATE makes, and "signal", which it makes as a signal comes. */
+ * file "new" CREATE makes, "signal", which it makes as a signal comes, as MKNOD
+ * makes "node", and "mute", whose attributes the daemon never gives. */
 #define NODE_F     2u
 #define NODE_G     3u
 #define NODE_D     4u
@@ -50,6 +51,7 @@
 #define NODE_M     8u
 #define NODE_N     9u
 #define NODE_S     10u
+#define NODE_U     11u
 #define NODE_E     16u
 #define ENTRIES    300u
 #define NODES      (NODE_E + ENTRIES)
@@ -94,6 +96,7 @@ struct shared {
     uint32_t hold_change;    /* hold the next request of this opcode for a GETATTR */
     uint32_t change_held;    /* it is held */
     uint32_t changes;        /* the held ones carried out, the change time of "g" */
+    uint32_t muted;          /* the attributes of "mute" were asked for */
     uint32_t write_at[8];    /* each one's offset */
     uint32_t write_len[8];   /* and length */
     unsigned char content[FILE_SIZE];
@@ -132,13 +135,14 @@ int attrs_serve(const struct fuse_in *in);
 
 /** Hold a change of "g" that init has asked for (`hold_change`) until the next
  * GETATTR, whose answer, good for long, has the attributes of before it and
- * goes out only with the request after: 1 when `in` was held, or 0. */
+ * goes out only with the request after; and a GETATTR of "mute" for good: 1
+ * when `in` was held, or 0. */
 int attrs_hold(const struct fuse_in *in);
 
 /** Check extended attributes, ACLs from two users and a user namespace
  * across a change of owner, O_TMPFILE, the umask, fallocate, answers of
  * GETATTR older than a change, and an open that makes its file as a signal
- * comes. */
+ * or SIGKILL comes. */
 void check_attrs(void);
 
 #endif

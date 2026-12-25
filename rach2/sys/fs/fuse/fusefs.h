@@ -112,10 +112,11 @@ struct fuse_node {
     volatile unsigned int refs;
     uint32_t type;
     struct fuse_node *parent; /* held, and set only for a named directory */
-    /* The handle CREATE or TMPFILE opened, for the open that made the file,
-     * and the thread of that open, by its record's `serial`. */
-    struct fuse_file *made;
+    /* The thread whose open made the file and has yet to open it, by its
+     * record's `serial`, or 0 (`fuse_making`), and the handle CREATE or TMPFILE
+     * opened for it, NULL after MKNOD. */
     uint64_t made_by;
+    struct fuse_file *made;
     /* The attributes the daemon last gave, kept until `attr_until`, a
      * monotonic time in nanoseconds; `attr_known` is 0 before the first.
      * `attr.size` is the size reads go up to, which a write extends. */
@@ -348,6 +349,12 @@ int fuse_made_keep(struct fuse_node *n, int flags, const struct fuse_open_out *o
 /** Release the handle CREATE opened on `n` that no open took, when the
  * node's last hold goes. */
 void fuse_made_drop(struct fuse_node *n);
+
+/** Whether the calling thread's open has made `n`, with CREATE, TMPFILE or
+ * MKNOD, and has yet to open it. No signal but SIGKILL then ends its requests
+ * for the attributes and for a handle: the open would fail with the file there,
+ * and the caller's next try with O_EXCL would find it. */
+int fuse_making(const struct fuse_node *n);
 
 /** Send RELEASE of the handle `fh` of the node `id`, opened with the open
  * flags `flags`, which no file holds, without waiting: a daemon's reply to

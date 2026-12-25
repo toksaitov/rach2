@@ -37,8 +37,8 @@
  * GETATTR that the daemon took before a chmod or a link brings back those of
  * before, nor does one answered while the chmod or the link is out, whatever
  * else is counted meanwhile. No signal ends the GETATTR of an open that has
- * just made its file. A read past the last page that an index names keeps none
- * of those bytes as pages of the file's start.
+ * just made its file, by CREATE or by MKNOD. A read past the last page that an
+ * index names keeps none of those bytes as pages of the file's start.
  */
 #include "fs/fuse/control.h"
 #include "fs/fuse/device.h"
@@ -104,8 +104,8 @@ static struct fuse_attr early;
 static uint64_t early_version;
 
 /* Whether a signal ends the wait for the next SETATTR, which the daemon carries
- * out, and those for a GETATTR. */
-static int set_cut, signalled;
+ * out, and those for a GETATTR; and whether the daemon has no CREATE. */
+static int set_cut, signalled, no_create;
 
 /* The shrinker of the pages, `fuse_cache_register`'s. */
 static struct mem_shrinker *shrinker;
@@ -297,7 +297,14 @@ int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fus
         k_memcpy(args->out, &entry, sizeof(entry));
         let_in();
         return sizeof(entry);
+    case FUSE_MKNOD:
+        k_memcpy(args->out, &entry, sizeof(entry));
+        return sizeof(entry);
     case FUSE_CREATE:
+        if (no_create) {
+            return -ENOSYS;
+        }
+        /* fall through */
     case FUSE_TMPFILE:
         k_memset(args->out, 0, args->max);
         k_memcpy(args->out, &entry, sizeof(entry));
@@ -1494,28 +1501,38 @@ static void overtaken_answer(void)
     end();
 }
 
-/** A signal comes while an open makes its file, whose attributes have no time:
- * the open gets them all the same, and a later stat is ended by the signal. */
-static void signalled_creation(void)
+/** A signal comes while an open makes its file, whose attributes have no time,
+ * with CREATE, or with MKNOD for a daemon that has none: the open gets them all
+ * the same, and a stat after the open is ended by the signal. */
+static void signalled_creation(int by_mknod)
 {
     static process_t maker;
+    struct fuse_node *n;
     struct vfs_stat st;
     void *made = NULL;
 
     maker.serial = 1;
     fs.allow_other = 1;
     this_cpu()->current = &maker;
+    no_create = by_mknod;
     served_cut(0);
     serve_entry(FILE_ID, 0);
     CHECK(fuse_create_open(&mnt, root, "f", 0600, 2, &made) == 0, "a file made by an open");
+    n = made;
+    CHECK(!n->made == by_mknod, "the handle that comes with CREATE alone");
     signalled = 1;
-    CHECK(fuse_getattr(&mnt, made, &st) == 0, "a signal does not fail the open that made it");
-    fuse_made_drop(made);
-    CHECK(fuse_getattr(&mnt, made, &st) == -EINTR, "but a stat after the open");
+    CHECK(fuse_getattr(&mnt, n, &st) == 0,
+          by_mknod ? "nor the open that made it with MKNOD"
+                   : "a signal does not fail the open that made the file");
+    fuse_made_drop(n);
+    n->made_by = 0; /* as the open leaves it */
+    CHECK(fuse_getattr(&mnt, n, &st) == -EINTR, "but a stat after the open");
     signalled = 0;
+    no_create = 0;
+    fs.no_create = 0;
     this_cpu()->current = NULL;
     fs.allow_other = 0;
-    fuse_put(&mnt, made);
+    fuse_put(&mnt, n);
 }
 
 /** The unmount comes while the daemon has yet to answer the RELEASE of a file
@@ -1592,7 +1609,8 @@ int main(void)
     overtaken_kept();
     overtaken_getattr();
     overtaken_answer();
-    signalled_creation();
+    signalled_creation(0);
+    signalled_creation(1);
     unmounted_before_release();
     read_far();
     CHECK(kheap_host_blocks == blocks, "every block given back");
