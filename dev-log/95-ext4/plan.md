@@ -357,7 +357,7 @@ On the testing PC, in memory, with made-up files. No byte of the owner's goes th
 
 ### The root image
 
-It is a journal upon a journal. Its flush becomes an `fsync` of a file, which writes the file's bytes, commits `/data`'s journal when that has changed, and flushes; the order holds, at a cost. The start of the desktop is measured with it in a guest at meeting 4. The image keeps its journal, since ext4 without one is not written. If the cost shows, it is the outer `fsync` that is made cheaper: the image is allocated and written in full, so its overwrites change no block map.
+It is a journal upon a journal. Its flush becomes an `fsync` of a file, which writes the file's bytes, commits `/data`'s journal when that has changed, and flushes; the order holds, at a cost. The start of the desktop was measured with it in a guest, and the cost does not show ([starts.md](starts.md)). The image keeps its journal, since ext4 without one is not written. If the cost shows, it is the outer `fsync` that is made cheaper: the image is allocated and written in full, so its overwrites change no block map.
 
 A new installation gets its `/data` as ext4 from the installer. The two root images, the GNU root's and the installed system's, stay ext2 in this release, which tests and installs the same files, and partition 3 is ext2 until the volumes are changed. They become ext4 in the release after that, by `GNU_ROOT_TYPE` and `NIX_ROOT_TYPE`.
 
