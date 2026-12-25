@@ -1233,13 +1233,13 @@ static int range_collapse(const struct file_range *r)
  * blocks or one that begins at the end or past it; -EFBIG; or -errno. */
 static int range_insert(const struct file_range *r)
 {
-    uint64_t by = r->end - r->at;
+    uint64_t by = r->end - r->at, limit = ext2_size_limit(r->em, r->n);
     int rc, tries = 0;
 
     if ((((uint32_t)r->at | (uint32_t)r->end) & (r->em->block_size - 1)) != 0) {
         return -EINVAL;
     }
-    if (by > ext2_size_limit(r->em, r->n) - r->n->size) {
+    if (r->n->size > limit || by > limit - r->n->size) {
         return -EFBIG;
     }
     if (r->at >= r->n->size) {

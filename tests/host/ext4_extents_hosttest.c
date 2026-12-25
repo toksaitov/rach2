@@ -3248,10 +3248,34 @@ static void ends_release(void)
     file_end(n, "a release of nothing");
 }
 
+/** No range is put into a file whose size, from a foreign disk, is past the
+ * largest one: it would grow further, or come round to nothing. */
+static void ends_insert(void)
+{
+    static const uint64_t sizes[] = {(uint64_t)3 << 40, 0xFFFFFFFFFFFFFC00ull};
+    struct ext2_node *n = file_begin(1024, "", 16);
+    unsigned i;
+    int rc;
+
+    range_make(n, 0, 10, 10, EXT2_MAP_RESERVE);
+    for (i = 0; i < 2; i++) {
+        ext2_node_size_set(n, sizes[i]);
+        ext2_node_unlock(n);
+        rc = ext2_fallocate(&mnt, n, INSERT, 0, 1024);
+        ext2_node_lock(n);
+        check(rc == -EFBIG && n->size == sizes[i], "a range into a file past the limit: %d, %lu",
+              rc, (unsigned long)n->size);
+    }
+    ext2_node_size_set(n, 10 * 1024);
+    table_judge(n, "a file past the limit");
+    file_end(n, "a file past the limit");
+}
+
 /** Counts and sizes where 32 or 64 bits end. */
 static void ends_rows(void)
 {
     ends_release();
+    ends_insert();
 }
 
 /* ---- block numbers past 2^32 ---- */
