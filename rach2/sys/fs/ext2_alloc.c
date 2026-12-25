@@ -1117,6 +1117,24 @@ static int group_take_run(struct ext2_mount *em, uint32_t g, struct group_run *r
 /* The block numbers that a pointer of 32 bits can name lie below this one. */
 #define LOW_BLOCKS ((ext2_blk_t)1 << 32)
 
+/** The end of the blocks that may be taken for `what` (EXT2_ALLOC_). */
+static ext2_blk_t blocks_end(const struct ext2_mount *em, int what)
+{
+    return (what & EXT2_ALLOC_LOW) && em->blocks > LOW_BLOCKS ? LOW_BLOCKS : em->blocks;
+}
+
+/** Whether a run that ends before block `b` may go on there for `what`: in the
+ * same group, below the end. */
+static int run_goes_on(const struct ext2_mount *em, ext2_blk_t b, int what)
+{
+    uint32_t bit = 0;
+
+    if (b >= em->first_data && b < blocks_end(em, what)) {
+        (void)ext2_group_of(em, b, &bit);
+    }
+    return bit != 0;
+}
+
 /**
  * Take up to `most` free blocks that lie together in one group, from the first
  * free one on, first-fit from `hint`: every group from the hint's on, wrapping,
@@ -1139,7 +1157,7 @@ static int group_take_run(struct ext2_mount *em, uint32_t g, struct group_run *r
 static int run_alloc(struct ext2_mount *em, ext2_blk_t hint, int what, uint32_t most,
                      ext2_blk_t *first)
 {
-    ext2_blk_t limit = (what & EXT2_ALLOC_LOW) && em->blocks > LOW_BLOCKS ? LOW_BLOCKS : em->blocks;
+    ext2_blk_t limit = blocks_end(em, what);
     int any = blocks_spare(em, what & EXT2_ALLOC_NODE) != 0;
     uint32_t start, groups, g0, last, tried;
     int rc;
@@ -1826,12 +1844,9 @@ int ext2_alloc_run(struct ext2_mount *em, ext2_blk_t hint, int what, uint32_t mo
                    ext2_blk_t *first)
 {
     uint64_t missed;
-    uint32_t bit;
     int tries, rc;
 
-    if ((what & EXT2_ALLOC_HERE) && (hint < em->first_data || hint >= em->blocks ||
-                                     ((what & EXT2_ALLOC_LOW) && hint >= LOW_BLOCKS) ||
-                                     (ext2_group_of(em, hint, &bit), bit == 0))) {
+    if ((what & EXT2_ALLOC_HERE) && !run_goes_on(em, hint, what)) {
         return 0;
     }
     ext2_group_fetch(em, hint);
@@ -2164,7 +2179,8 @@ int ext2_block_free(struct ext2_mount *em, struct ext2_node *n, ext2_blk_t blk, 
             run = count < run ? count : run;
             run = ext2_data_run_ok(em, blk, run) ? run : 1;
         }
-        for (i = 0, err = 0; meta && err == 0 && i < run; i++) {
+        err = 0;
+        for (i = 0; meta && err == 0 && i < run; i++) {
             err = ext2_tx_forget(em, blk + i);
         }
         if (err == 0) {
