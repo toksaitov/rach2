@@ -2833,7 +2833,7 @@ make_data() { # make_data N START
         [ -z "$other" ] ||
             die "/dev/disk$1p6 has something else on it, and nothing was made over it: $other"
         [ -z "$data_was" ] || [ "$(echo "$data_was" | head -1 | cut -d' ' -f5)" -ge 264192 ] ||
-            die "/dev/disk$1p6 is too small for a backup superblock, so a file system that lost its own would not be known, and nothing was made over it; run mke2fs -t ext4 -T huge /dev/disk$1p6 if it has nothing to keep"
+            die "/dev/disk$1p6 is too small for a backup superblock, so a file system that lost its own would not be known, and nothing was made over it; run mke2fs -t ${data_type:-ext4} -T huge -L 'Rach2 data' /dev/disk$1p6 if it has nothing to keep"
     fi
     say "making the data partition's file system on /dev/disk$1p6, ${data_type:-ext4}"
     mke2fs -q -t "${data_type:-ext4}" -T huge -L "Rach2 data" "/dev/disk$1p6" ||

@@ -935,10 +935,13 @@ the run as well.
 writes no backup on a volume of less than 129 MiB, so an entry 6 that small
 ends the run too when it was there before and nothing is known in it, also when
 a run stopped before it made the file system:
-.Dl rach2-install: /dev/diskNp6 is too small for a backup superblock, so a file system that lost its own would not be known, and nothing was made over it; run mke2fs -t ext4 -T huge /dev/diskNp6 if it has nothing to keep
+.Dl rach2-install: /dev/diskNp6 is too small for a backup superblock, so a file system that lost its own would not be known, and nothing was made over it; run mke2fs -t ext4 -T huge -L 'Rach2 data' /dev/diskNp6 if it has nothing to keep
 To give up what such a partition has, make a file system on it with
 .Xr mke2fs 8 ,
-which the next run keeps.
+which the next run keeps, and label it
+.Ql Rach2 data ,
+by which the system finds the volume it mounts at
+.Pa /data .
 .Pp
 With
 .Fl -slots Ar DISK ,
