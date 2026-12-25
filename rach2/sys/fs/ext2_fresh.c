@@ -29,10 +29,16 @@
  * commits leaves the file shorter and not with zeros for its data.
  *
  * No block has to be had for this. An extent with a fresh block has no others
- * (`fresh_fits`), so the whole of it is marked written where it stands. Only
- * the second way may mark a part of one, which can split a node of the tree. It
- * falls back on the first when the volume has no block for that, or the note no
- * room for what is left of a run on both sides (`fresh_splits`).
+ * (`fresh_fits`) but those taken ahead, which the first way gives back before
+ * it, so the whole of it is marked written where it stands. Only the second way
+ * may mark a part of one, which can split a node of the tree. It falls back on
+ * the first when the volume has no block for that, or the note no room for what
+ * is left of a run on both sides (`fresh_splits`).
+ *
+ * A file that grows by small writes gets blocks ahead of them, behind its end,
+ * so that most of its writes find their blocks there and change nothing on the
+ * volume (`ext2_ahead_most`). To the volume they are unwritten blocks behind
+ * the size, as `fallocate` leaves them, and a stop leaves them so.
  */
 
 /** Give `n`, whose lock the caller holds, a note of fresh blocks, with none in
@@ -180,8 +186,9 @@ int ext2_fresh_ready(struct ext2_mount *em, struct ext2_node *n, uint64_t at, ui
 }
 
 /** Note the `count` blocks of `n` from `index` on as fresh, which none of them
- * is: taken unwritten in the caller's handle, their data in the cache.
- * `ext2_fresh_ready` found room for them. The caller holds `n`'s lock. */
+ * is: taken unwritten in the caller's handle, or ahead, their data in the
+ * cache. `ext2_fresh_ready` found room for them. The caller holds `n`'s lock.
+ */
 void ext2_fresh_add(struct ext2_node *n, uint32_t index, uint32_t count)
 {
     struct ext2_fresh *f = n->fresh;
@@ -189,6 +196,8 @@ void ext2_fresh_add(struct ext2_node *n, uint32_t index, uint32_t count)
     int before = i > 0 && f->run[i - 1].first + f->run[i - 1].count == index;
     int behind = i < f->count && index + count == f->run[i].first;
 
+    f->grown = (index == f->tail ? f->grown : 0) + count;
+    f->tail = index + count;
     if (before) {
         f->run[i - 1].count += count;
         if (behind) {
@@ -256,6 +265,7 @@ void ext2_fresh_cut(struct ext2_mount *em, struct ext2_node *n, uint32_t from)
         return;
     }
     (void)fresh_out(f, from, 0xFFFFFFFFu);
+    k_memset(&f->ahead, 0, sizeof(f->ahead));
     if (f->size > n->size) {
         ext2_node_dirty(n);
         f->size = n->size;
@@ -264,6 +274,116 @@ void ext2_fresh_cut(struct ext2_mount *em, struct ext2_node *n, uint32_t from)
     f->serial = ++em->fresh_serial;
     spin_unlock_irqrestore(&em->fresh_lock, flags);
 }
+
+/* ---- the blocks taken ahead ---- */
+
+/* The blocks that a file must have got one after the other before it gets any
+ * ahead, the most it has at once, and the part of the volume's free blocks that
+ * they may be, so that none are taken where the last blocks are given out. */
+#define AHEAD_FROM  8u
+#define AHEAD_MOST  256u
+#define AHEAD_SHARE 1024u
+
+/**
+ * How many blocks a write at the end of `n` takes behind the `need` it lacks
+ * from block `index` on: as many as the file got in one row so far, up to
+ * AHEAD_MOST, so that a small file gives few back. None for a write that is no
+ * small part of them, which gains nothing, nor for a file that has blocks
+ * behind there, whose extent they could join. The caller holds `n`'s lock and
+ * its note is open.
+ */
+uint32_t ext2_ahead_most(struct ext2_mount *em, const struct ext2_node *n, uint32_t index,
+                         uint32_t need)
+{
+    const struct ext2_fresh *f = n->fresh;
+    uint32_t most = f->grown < AHEAD_MOST ? f->grown : AHEAD_MOST, all;
+    uint64_t share = ext2_free_blocks(em) / AHEAD_SHARE;
+    struct ext2_run run;
+
+    most = most < share ? most : (uint32_t)share;
+    if (index != f->tail || most < AHEAD_FROM || need > most / 4) {
+        return 0;
+    }
+    all = need + most + 1;
+    if (index > 0xFFFFFFFFu - all || ext2_map_find(em, n, index, all, &run) != 0 ||
+        !(run.state & EXT2_RUN_HOLE) || run.count < all) {
+        return 0;
+    }
+    return most;
+}
+
+/** Note the `count` blocks at `phys`, which `n` has behind its last from
+ * `index` on, as taken ahead; 0 for the place alone. The caller holds `n`'s
+ * lock and gives the file the size that ends before them. */
+void ext2_ahead_keep(struct ext2_node *n, uint32_t index, ext2_blk_t phys, uint32_t count)
+{
+    struct ext2_ahead *a = &n->fresh->ahead;
+
+    a->phys = phys;
+    a->first = index;
+    a->count = count;
+    n->fresh->idle = 0;
+}
+
+/**
+ * How many of the `len` bytes that a write has for `n` from byte `at` on go
+ * behind the file's end into its last block and those taken ahead, so that the
+ * volume need not change for them. 0 when the write is not at the end or there
+ * is no such block, and when it needs more than the last block and none was
+ * taken ahead. The caller holds `n`'s lock.
+ */
+uint32_t ext2_ahead_reach(const struct ext2_mount *em, const struct ext2_node *n, uint64_t at,
+                          uint32_t len)
+{
+    const struct ext2_fresh *f = n->fresh;
+    uint64_t end, room;
+
+    if (!f || f->ahead.phys == 0 || at != n->size || ext2_em_strict(em)) {
+        return 0;
+    }
+    end = (uint64_t)f->ahead.first << em->block_shift;
+    if (at > end || end - at >= em->block_size) {
+        return 0;
+    }
+    room = end - at + ((uint64_t)f->ahead.count << em->block_shift);
+    if (len <= room) {
+        return len;
+    }
+    return f->ahead.count > 0 ? (uint32_t)room : 0;
+}
+
+/** The first `count` blocks taken ahead for `n` have data in the cache now:
+ * they are fresh. The caller holds `n`'s lock. */
+void ext2_ahead_use(struct ext2_node *n, uint32_t count)
+{
+    struct ext2_ahead *a = &n->fresh->ahead;
+
+    ext2_fresh_add(n, a->first, count);
+    a->first += count;
+    a->phys += count;
+    a->count -= count;
+    n->fresh->idle = 0;
+}
+
+/**
+ * Give back the blocks taken ahead for `n`, in handles of their own. The caller
+ * holds `n`'s lock, or the mount's gate, is admitted and has no handle. 0, also
+ * with none; or -errno, after which those left are unwritten blocks behind the
+ * file's end that nobody has noted, as a stop leaves them.
+ */
+int ext2_ahead_back(struct ext2_mount *em, struct ext2_node *n)
+{
+    struct ext2_ahead was;
+
+    if (!n->fresh) {
+        return 0;
+    }
+    was = n->fresh->ahead;
+    k_memset(&n->fresh->ahead, 0, sizeof(n->fresh->ahead));
+    return was.count > 0 ? ext4_extent_unmap(em, n, was.first, was.first + was.count) : 0;
+}
+
+/* ---- the fresh blocks told to the volume ---- */
 
 /* The room of one change of the map with the inode's store. */
 #define FRESH_ROOM (EXT2_MAP_ROOM + EXT2_STORE_ROOM)
@@ -350,7 +470,7 @@ static int fresh_mark(struct ext2_mount *em, struct ext2_node *n, uint32_t index
 
 /** Give the inode of `n` the size `size` on the disk, unless it has a larger
  * one there, in the caller's handle, and forget the note once nothing is left
- * to tell. 0 or -errno. */
+ * to tell and no block is ahead. 0 or -errno. */
 static int fresh_size(struct ext2_mount *em, struct ext2_node *n, uint64_t size)
 {
     struct ext2_fresh *f = n->fresh;
@@ -358,18 +478,19 @@ static int fresh_size(struct ext2_mount *em, struct ext2_node *n, uint64_t size)
 
     fresh_reach(n, size);
     rc = ext2_inode_store(em, n);
-    if (rc == 0 && f->count == 0 && f->size >= n->size) {
+    if (rc == 0 && f->count == 0 && f->size >= n->size && f->ahead.count == 0) {
         ext2_fresh_drop(em, n);
     }
     return rc;
 }
 
 /**
- * Tell the volume all the fresh blocks of `n` and its size. The first handle
- * names the file's data, all of it, so the commit of that one, which comes
- * before those of any others, has it on the disk first. The caller holds `n`'s
- * lock, or the mount's gate, is admitted and has no handle. 0, also with
- * nothing to tell; or -errno, with what is not told still fresh.
+ * Tell the volume all the fresh blocks of `n` and its size, once those taken
+ * ahead are given back. The first handle with a fresh block names the file's
+ * data, all of it, so the commit of that one, which comes before those of any
+ * others, has it on the disk first. The caller holds `n`'s lock, or the mount's
+ * gate, is admitted and has no handle. 0, also with nothing to tell; or -errno,
+ * with what is not told still fresh.
  */
 int ext2_fresh_end(struct ext2_mount *em, struct ext2_node *n)
 {
@@ -382,7 +503,8 @@ int ext2_fresh_end(struct ext2_mount *em, struct ext2_node *n)
     if (n->fenced) {
         return -EIO;
     }
-    rc = ext2_tx_begin(em, &tx, FRESH_ROOM, 0);
+    rc = ext2_ahead_back(em, n);
+    rc = rc == 0 ? ext2_tx_begin(em, &tx, FRESH_ROOM, 0) : rc;
     if (rc != 0) {
         return rc;
     }
@@ -480,7 +602,8 @@ static int fresh_mark_seen(struct ext2_mount *em, struct ext2_node *n,
  * the blocks that had it. The file's writer goes on meanwhile: the data goes
  * out with no lock held, and what is written after the look is the next turn's.
  * Without a block for the split of an extent, or room in the note for that of a
- * run, all of the file's is told, with the commit waiting for it.
+ * run, all of the file's is told, with the commit waiting for it. A file that
+ * did not grow since the turn before gives back the blocks it has ahead.
  */
 static void fresh_write(struct ext2_mount *em, struct ext2_node *n)
 {
@@ -492,8 +615,11 @@ static void fresh_write(struct ext2_mount *em, struct ext2_node *n)
         return;
     }
     size = n->size;
-    there = n->fresh && !n->fenced && (!n->unlinked || n->linkable);
+    there = n->fresh && !n->fenced && ext2_writes(em) &&
+            (!n->fresh->idle || ext2_ahead_back(em, n) == 0);
     if (there) {
+        n->fresh->idle = 1;
+        there = !n->unlinked || n->linkable;
         seen = *n->fresh;
     }
     ext2_em_finish_node(em, n);

@@ -59,8 +59,8 @@
  * The groups run alone with --NAME-only: life, beside, shared, uncut, fault,
  * full, wide, sync, place, grow and stop on ext3, of which life, fault, full,
  * wide and stop run on ext4 too, alone with --NAME4-only, and late, told,
- * turn, room, lost and rest on ext4. The test includes no hosted header, as
- * ext2_hosttest.c does not.
+ * turn, room, lost, rest and ahead on ext4. The test includes no hosted header,
+ * as ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/fs/ext2_internal.h"
 #include "../../rach2/sys/fs/ext4_extents.h"
@@ -896,8 +896,32 @@ int jbd2_close(struct jbd2 *j)
     return -EIO;
 }
 
+/** The blocks that file `i`, with the note `f`, has ahead are behind its fresh
+ * ones, unwritten, and where the note says, with a hole behind them. */
+static void ahead_right(int i, const struct ext2_fresh *f)
+{
+    const struct ext2_ahead *a = &f->ahead;
+    struct ext2_run run;
+    uint32_t at;
+
+    check(a->count == 0 || f->count == 0 ||
+              a->first >= f->run[f->count - 1].first + f->run[f->count - 1].count,
+          "file %d: a block ahead is a fresh one", i);
+    for (at = 0; at < a->count; at += run.count) {
+        if (ext4_extent_find(em, f->node, a->first + at, a->count - at, &run) != 0 ||
+            run.count == 0 || !(run.state & EXT2_RUN_UNWRITTEN) || run.phys != a->phys + at) {
+            check(0, "file %d: block %u is not ahead", i, a->first + at);
+            break;
+        }
+    }
+    check(a->count == 0 || (ext4_extent_find(em, f->node, a->first + a->count, 1, &run) == 0 &&
+                            (run.state & EXT2_RUN_HOLE)),
+          "file %d: the blocks ahead join others", i);
+}
+
 /** Between two handles each file's note of fresh blocks has its runs in order,
- * none beside another, and the volume has all of their blocks unwritten. */
+ * none beside another, and the volume has all of their blocks unwritten, and
+ * those ahead. */
 static void notes_right(void)
 {
     int i;
@@ -909,6 +933,9 @@ static void notes_right(void)
 
         while (f && f->node != n) {
             f = f->next;
+        }
+        if (f) {
+            ahead_right(i, f);
         }
         for (k = 0; f && k < f->count; k++) {
             check(k == 0 || f->run[k].first > end, "file %d: run %u of its note is not in order", i,
@@ -1450,13 +1477,35 @@ static void life_write(struct file *f)
     check(rc == (int)len, "a write of %u bytes at %u: %d", len, at, rc);
 }
 
+/** Appends of a random length each, a few or many, all of them small. */
+static void life_grow(struct file *f)
+{
+    uint32_t i, len, most = roll(2) ? 300 : 6000;
+
+    for (i = 5 + roll(40); i > 0 && f->size + most < FILE_MOST; i--) {
+        len = 1 + roll(most);
+        user_fill(len);
+        absent[0] = roll(9) == 0;
+        leaves_in = roll(9) == 0 ? 1 + (int)roll(3) : 0;
+        check(file_write(f, f->size, len) == (int)len, "a small append of %u bytes", len);
+        leaves_in = 0;
+        memset(absent, 0, sizeof(absent));
+    }
+}
+
 static void life_inside(void);
 
 /** A random call of those that ext4 alone has: a turn of the flusher, with a
- * call of any kind inside, a hole, or a close and an open. 0 or -errno. */
+ * call of any kind inside, small appends, which get blocks ahead there, a hole,
+ * or a close and an open. 0 or -errno. */
 static int life_tree(struct file *f)
 {
-    uint32_t act = roll(4);
+    uint32_t act = roll(7);
+
+    if (act >= 4) {
+        life_grow(f);
+        return 0;
+    }
 
     if (act < 2) {
         meanwhile = meanwhile || roll(4) == 0 ? 0 : life_inside;
@@ -1476,7 +1525,7 @@ static int life_tree(struct file *f)
 static void life_step(int step)
 {
     struct file *f = &files[roll(FILES)];
-    uint32_t act = roll(on_ext4 ? 20 : 16);
+    uint32_t act = roll(on_ext4 ? 23 : 16);
     int i, rc = 0;
 
     if (act >= 16) {
@@ -1514,7 +1563,7 @@ static void life_rows(void)
     static const struct {
         int block, mib;
         const char *name;
-    } forms[] = {{4096, 40, "life, 4 KiB"}, {1024, 40, "life, 1 KiB"}};
+    } forms[] = {{4096, 44, "life, 4 KiB"}, {1024, 40, "life, 1 KiB"}};
     int k, step;
     uint32_t seed;
 
@@ -2227,10 +2276,29 @@ static void inside_over(void)
     inside_rc = file_write(&files[0], 5000, 20000) - 20000;
 }
 
+/** The MiB of a volume of blocks of `block` bytes with so many free that a file
+ * gets some ahead. */
+static int ahead_mib(int block)
+{
+    return block == 4096 ? 44 : 24;
+}
+
+/** Append a block at a time to the file until it has three or more ahead. */
+static void ahead_grow(struct file *f)
+{
+    int i;
+
+    for (i = 0; i < 100 && (i < 12 || f->n->fresh->ahead.count < 3); i++) {
+        file_append(f, em->block_size);
+    }
+    check(f->n->fresh && f->n->fresh->ahead.count >= 3, "the file has no blocks ahead");
+}
+
 /** A file that changes inside a turn, whose blocks are looked at before their
  * data goes out and marked behind it: a stop after the turn's commit finds no
- * other bytes, and the next sync has all of them. */
-static void turn_rows(void)
+ * other bytes, and the next sync has all of them. With `ahead` the file has
+ * blocks ahead at the turn. */
+static void turn_deeds(int ahead)
 {
     static const struct {
         const char *name;
@@ -2249,11 +2317,14 @@ static void turn_rows(void)
     int k, i;
 
     for (k = 0; k < 2; k++) {
-        uint8_t *made = volume_make(blocks[k], 24);
+        uint8_t *made = volume_make(blocks[k], ahead ? ahead_mib(blocks[k]) : 24);
 
         for (i = 0; i < 18; i++) {
             volume_mount(made, deeds[i / 2].name);
             file_append(&files[0], 300000);
+            if (ahead) {
+                ahead_grow(&files[0]);
+            }
             commit_judged();
             meanwhile = deeds[i / 2].work;
             meanwhile_early = i % 2;
@@ -2271,6 +2342,12 @@ static void turn_rows(void)
         }
         free(made);
     }
+}
+
+/** The same without blocks ahead. */
+static void turn_rows(void)
+{
+    turn_deeds(0);
 }
 
 /* The blocks taken from those that a volume keeps for the nodes of trees. */
@@ -2728,6 +2805,262 @@ static void rest_rows(void)
     free(made);
 }
 
+/* ---- the blocks taken ahead ---- */
+
+/** The blocks the volume `v` has for the file beside those with its data. */
+static int ahead_behind(const uint8_t *v, const struct file *f)
+{
+    uint32_t bs = v_block(v), i;
+    int left = (int)(rd32(v_inode(v, f->ino) + 28) / (bs / 512));
+
+    for (i = 0; i < (f->size + bs - 1) / bs; i++) {
+        left -= v_data(v, f->ino, i) != 0;
+    }
+    return left;
+}
+
+/** Sync the file and find all of it on the medium, with no block beside. */
+static void ahead_none(struct file *f, const char *what)
+{
+    int rc = OPS->fsync(&mnt, f->open), left;
+
+    check(rc == 0 && file_equal(medium, f), "%s: the fsync: %d", what, rc);
+    left = ahead_behind(medium, f);
+    check(left == 0, "%s: %d blocks beside the file's own", what, left);
+}
+
+/** A file that grows up to the blocks that `fallocate` left behind its end, and
+ * into them, gets none ahead beside those. */
+static void ahead_beside(const uint8_t *made)
+{
+    struct file *f = &files[0];
+    uint32_t bs, i;
+
+    volume_mount(made, "blocks ahead beside fallocate's");
+    commit_each = 1;
+    bs = em->block_size;
+    check(OPS->fallocate(&mnt, f->open, 1, 20 * bs, 4 * bs) == 0, "fallocate");
+    for (i = 0; i < 30; i++) {
+        file_append(f, bs);
+    }
+    check(file_reads(f), "the bytes read back");
+    ahead_grow(f);
+    ahead_none(f, "the end");
+    volume_unmount();
+}
+
+/** A file that grows by small writes: most of them take no handle, no commit
+ * waits for one, the turns tell them, and a turn that finds the file no longer
+ * than the one before gives back what it has ahead, as a close does. */
+static void ahead_steps(const uint8_t *made)
+{
+    struct file *f = &files[0];
+    uint32_t bs, had, i;
+    long before;
+
+    volume_mount(made, "blocks ahead");
+    bs = em->block_size;
+    had = blocks_free();
+    before = handles;
+    for (i = 0; i < 100; i++) {
+        file_append(f, bs);
+    }
+    check(handles - before < 25, "%ld handles for 100 appends", handles - before);
+    ahead_grow(f);
+    commit_late(f, 0, "small appends");
+    late_read(f);
+    before = handles;
+    file_append(f, bs / 2);
+    file_append(f, bs / 4);
+    file_append(f, bs);
+    check(handles == before, "%ld handles for appends that have their blocks", handles - before);
+    check(had - blocks_free() > (f->size + bs - 1) / bs, "the blocks ahead are free");
+    turn();
+    commit_late(f, f->size, "a turn");
+    check(ahead_behind(medium, f) > 0 && f->n->fresh, "a turn took the blocks ahead");
+    file_append(f, bs);
+    turn();
+    commit_late(f, f->size, "a turn after an append");
+    check(f->n->fresh && f->n->fresh->ahead.count > 0, "a turn took them from a file that grows");
+    turn();
+    commit_late(f, f->size, "a turn after none");
+    check(!f->n->fresh && ahead_behind(medium, f) == 0, "the blocks ahead stay with an idle file");
+    check(had - blocks_free() == (f->size + bs - 1) / bs, "%u blocks are free of %u", blocks_free(),
+          had);
+    ahead_grow(f);
+    inside_close();
+    commit_whole(f, "a close");
+    check(ahead_behind(medium, f) == 0, "a close leaves blocks ahead");
+    check(had - blocks_free() == (f->size + bs - 1) / bs, "%u blocks are free of %u", blocks_free(),
+          had);
+    volume_unmount();
+}
+
+/** Do write `k` to a file that has blocks ahead. */
+static void ahead_write(struct file *f, int k)
+{
+    uint32_t bs = em->block_size, at = f->size, len = 2 * bs;
+    int rc;
+
+    switch (k) {
+    case 0: /* behind a hole */
+        at += 5 * bs;
+        break;
+    case 1: /* in the block behind the end, but not at the end */
+        at += 7;
+        break;
+    case 2: /* over the end */
+        at -= 2 * bs + 10;
+        len = 5 * bs;
+        break;
+    case 3: /* inside the file */
+        at = bs + 5;
+        break;
+    case 4: /* longer than what is ahead */
+        len = 90 * bs + 3;
+        break;
+    case 5: /* a page leaves before its copy */
+        leaves_in = 1;
+        break;
+    case 6: /* one leaves later */
+        leaves_in = 2;
+        break;
+    case 7: /* one leaves in the write that takes the next blocks ahead */
+    case 8:
+        while (f->n->fresh->ahead.count > 0) {
+            file_append(f, bs);
+        }
+        at = f->size;
+        leaves_in = k - 6;
+        commit_each = 1;
+        break;
+    default: /* the buffer ends */
+        len = 2 * 4096;
+        bad_page = 1;
+        absent[1] = 1;
+    }
+    user_fill(len);
+    rc = file_write(f, at, len);
+    check(rc == (bad_page < 0 ? (int)len : 4096), "a write of %u bytes at %u: %d", len, at, rc);
+    leaves_in = 0;
+    bad_page = -1;
+    absent[1] = 0;
+    commit_each = 0;
+}
+
+/** Each kind of write to a file with blocks ahead, and small appends behind it,
+ * with a stop after each, before the volume is told and after. */
+static void ahead_writes(const uint8_t *made)
+{
+    static const char *const how[] = {"a write behind a hole", "a write 7 bytes off",
+                                      "a write over the end",  "a write inside",
+                                      "a long append",         "a page that leaves",
+                                      "a later page",          "a page at the next blocks",
+                                      "a later one there",     "a buffer that ends early"};
+    struct file *f = &files[0];
+    int k;
+
+    for (k = 0; k < 20; k++) {
+        volume_mount(made, how[k / 2]);
+        if (k % 2) {
+            file_append(f, 100);
+        }
+        ahead_grow(f);
+        ahead_write(f, k / 2);
+        check(file_reads(f), "the bytes read back");
+        commit_late(f, 0, "a stop behind the write");
+        ahead_grow(f);
+        check(file_reads(f), "the bytes read back after more");
+        turn();
+        commit_late(f, f->size, "a stop behind a turn");
+        ahead_none(f, "the end");
+        volume_unmount();
+    }
+}
+
+/** Every call that has the volume told of the file gives back the blocks ahead,
+ * and what a stop leaves of them is no harm to the next mount. */
+static void ahead_told(const uint8_t *made)
+{
+    struct file *f = &files[0];
+    uint8_t *left = memory(disk_bytes);
+    int k, rc;
+
+    for (k = 0; k < 12; k++) {
+        volume_mount(made, "a call with blocks ahead");
+        file_append(f, 200000);
+        ahead_grow(f);
+        commit_late(f, 0, "before");
+        memcpy(left, medium, disk_bytes);
+        rc = told_by(k, f);
+        check(rc == 0, "call %d: %d", k, rc);
+        commit_whole(f, "after");
+        check(k == 7 || ahead_behind(medium, f) == 0, "call %d left blocks behind the end", k);
+        ahead_grow(f);
+        check(k == 7 || OPS->fsync(&mnt, f->open) == 0, "an fsync after call %d", k);
+        volume_unmount();
+    }
+    rest_behind(left, 0);
+    rest_behind(left, 100000);
+    rest_behind(left, 400000);
+    free(left);
+}
+
+/** A volume that fills up gives a file nothing ahead, and what one had before
+ * is free for others once it stands idle. */
+static void ahead_full(const uint8_t *made)
+{
+    uint32_t had, bs, keep;
+    int i, rc = 0;
+
+    volume_mount(made, "blocks ahead on a full volume");
+    bs = em->block_size;
+    keep = ext2_node_spare(em) + 300;
+    ahead_grow(&files[0]);
+    had = files[0].n->fresh->ahead.count;
+    for (i = 0; rc == 0 && blocks_free() > keep + 100; i++) {
+        uint64_t len = (uint64_t)(blocks_free() - keep) * bs;
+
+        rc = OPS->fallocate(&mnt, files[3].open, 1, (uint64_t)files[3].size + 8 * bs, len);
+    }
+    check(rc == 0, "the volume does not fill: %d", rc);
+    for (i = 0; rc >= 0 && i < 4000; i++) {
+        user_fill(bs);
+        rc = file_write(&files[1], files[1].size, bs);
+        check(files[1].n->fresh->ahead.count == 0, "blocks ahead on a volume that is full");
+    }
+    check(rc == -ENOSPC, "the volume did not fill: %d", rc);
+    turn();
+    turn();
+    commit_judged();
+    for (i = 0; (uint32_t)i < had; i++) {
+        user_fill(bs);
+        rc = file_write(&files[1], files[1].size, bs);
+        check(rc == (int)bs, "block %d of the %u that were ahead: %d", i, had, rc);
+    }
+    check(OPS->fsync(&mnt, files[1].open) == 0 && file_equal(medium, &files[1]), "the fsync");
+    volume_unmount();
+}
+
+/** Blocks taken ahead of a file's writes. */
+static void ahead_rows(void)
+{
+    static const int blocks[] = {4096, 1024};
+    int k;
+
+    for (k = 0; k < 2; k++) {
+        uint8_t *made = volume_make(blocks[k], ahead_mib(blocks[k]));
+
+        ahead_steps(made);
+        ahead_beside(made);
+        ahead_writes(made);
+        ahead_told(made);
+        ahead_full(made);
+        free(made);
+    }
+    turn_deeds(1);
+}
+
 /** Run the groups, or with --NAME-only the one of that name. */
 int main(int argc, char **argv)
 {
@@ -2740,7 +3073,7 @@ int main(int argc, char **argv)
                   {"full", full_rows, 3},   {"sync", sync_rows, 1},     {"place", place_rows, 1},
                   {"grow", grow_rows, 1},   {"stop", stop_rows, 3},     {"late", late_rows, 2},
                   {"told", told_rows, 2},   {"turn", turn_rows, 2},     {"room", room_rows, 2},
-                  {"lost", lost_rows, 2},   {"rest", rest_rows, 2}};
+                  {"lost", lost_rows, 2},   {"rest", rest_rows, 2},     {"ahead", ahead_rows, 2}};
     unsigned i, ran = 0;
     char only[32];
 

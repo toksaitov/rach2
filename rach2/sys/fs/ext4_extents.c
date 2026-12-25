@@ -1168,7 +1168,6 @@ int ext4_extent_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from,
     struct ext2_tx tx;
     int rc, err;
 
-    ext2_assert_node_locked(n);
     if (!em->journal) {
         return -EROFS;
     }

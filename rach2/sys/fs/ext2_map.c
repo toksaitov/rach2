@@ -1032,6 +1032,7 @@ int ext2_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32
 {
     int rc;
 
+    ext2_assert_node_locked(n);
     if (to == 0xFFFFFFFFu) {
         return ext2_punch(em, n, from);
     }

@@ -350,8 +350,9 @@ struct ext2_time {
 
 /* What a file on ext4 has in memory and not yet on its volume (ext2_fresh.c):
  * the blocks that writes took and that the volume has as unwritten, in order
- * and none beside another, and its size there. All but the list under the
- * node's lock. */
+ * and none beside another, and its size there; and the blocks behind its end
+ * that it has for the writes to come. All but the list under the node's lock.
+ */
 struct ext2_fresh {
     struct ext2_node *node;
     struct ext2_fresh *next, **link; /* the mount's list, under `em->fresh_lock` */
@@ -362,6 +363,18 @@ struct ext2_fresh {
     struct ext2_fresh_run {
         uint32_t first, count;
     } run[EXT2_FRESH_RUNS];
+    /* The blocks taken ahead, unwritten ones without data: `count` of them from
+     * block `first` of the file on, the one behind its last. `phys` is the
+     * place of the first on the volume, one behind that of the file's last
+     * block, also with none left; 0 when that place is not known. */
+    struct ext2_ahead {
+        ext2_blk_t phys;
+        uint32_t first, count;
+    } ahead;
+    /* The block behind the last fresh ones noted, and how many came before it
+     * one after the other. */
+    uint32_t tail, grown;
+    int idle; /* the file has not grown into `ahead` since the flusher's last turn */
 };
 
 /* Every open holds its node. A non-directory needs no other state. */
@@ -1374,6 +1387,13 @@ void ext2_fresh_add(struct ext2_node *n, uint32_t index, uint32_t count);
 void ext2_fresh_cut(struct ext2_mount *em, struct ext2_node *n, uint32_t from);
 int ext2_fresh_end(struct ext2_mount *em, struct ext2_node *n);
 int ext2_fresh_place(struct ext2_mount *em, struct ext2_node *n);
+uint32_t ext2_ahead_most(struct ext2_mount *em, const struct ext2_node *n, uint32_t index,
+                         uint32_t need);
+void ext2_ahead_keep(struct ext2_node *n, uint32_t index, ext2_blk_t phys, uint32_t count);
+uint32_t ext2_ahead_reach(const struct ext2_mount *em, const struct ext2_node *n, uint64_t at,
+                          uint32_t len);
+void ext2_ahead_use(struct ext2_node *n, uint32_t count);
+int ext2_ahead_back(struct ext2_mount *em, struct ext2_node *n);
 void ext2_fresh_close(struct ext2_mount *em, struct ext2_node *n);
 void ext2_fresh_turn(struct ext2_mount *em);
 
