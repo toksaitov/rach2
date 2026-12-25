@@ -860,6 +860,10 @@ def main(args):
             subprocess.run(["sh", RUN, "shot", os.path.join(work, "last.png")], env=m.env,
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, check=False)
+        except Exception:
+            why = "an error of this program"
+            print("desktop: %s: %s (%s)" % (name, why, work), flush=True)
+            raise
         finally:
             # The overlay goes with the case, so the machine needs no shutdown.
             try:

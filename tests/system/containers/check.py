@@ -122,6 +122,10 @@ def main(args):
             run_case(sd, m, name, work)
         except sd.Failed as e:
             why = str(e)
+        except Exception:
+            why = "an error of this program"
+            print("containers: %s: %s (%s)" % (name, why, work), flush=True)
+            raise
         finally:
             if m:
                 m.cut()

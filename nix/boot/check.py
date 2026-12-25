@@ -1695,6 +1695,10 @@ def main(args):
             cases[name](m)
         except Failed as e:
             why = str(e)
+        except Exception:
+            why = "an error of this program"
+            print("check: %s: %s (%s)" % (name, why, work), flush=True)
+            raise
         finally:
             if m:
                 m.cut()
