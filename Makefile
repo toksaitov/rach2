@@ -779,8 +779,11 @@ host-sanitizer-force:
 build/tests/host-suite/sanitizer/tools.json: host-sanitizer-force | $(ETUDE)
 	$(ETUDE) prepare -H --only sanitizer tools $(@D)
 
-build/tests/host-suite/scripts.inventory.json: build/tests/system/fakeapi_test
-build/tests/host-suite/etude.inventory.json: $(ETUDE) build/tests/cases/host/host
+# Programs an inventory names, one for both architectures.
+build/tests/host-suite/scripts.inventory.json \
+build/x86_64/tests/host-suite/scripts.inventory.json: build/tests/system/fakeapi_test
+build/tests/host-suite/etude.inventory.json \
+build/x86_64/tests/host-suite/etude.inventory.json: $(ETUDE) build/tests/cases/host/host
 
 # The libtsm and term host tests, and the compilation database that lists
 # them, compile the host build's patched libtsm tree. Windows runs those
