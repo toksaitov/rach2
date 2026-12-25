@@ -81,6 +81,11 @@
  * direct-access device is a disk; anything else on a LUN is passed over. */
 #define SCSI_TYPE_DISK 0x00
 
+/* The response code of a sense in the fixed format that is about the command it
+ * follows. A deferred one, 0x71, is about an earlier command, and the one it
+ * follows was not carried out. */
+#define SENSE_CURRENT 0x70
+
 /* Sense keys, of which this driver acts on four. */
 #define SENSE_RECOVERED_ERROR 0x01
 #define SENSE_NOT_READY       0x02
@@ -1513,16 +1518,18 @@ static void serve_end(struct msc_device *m, int status)
 }
 
 /**
- * Whether the sense in `scratch`, whose key is UNIT ATTENTION, says that the
- * medium of the unit served is no longer the one its holders wrote: another one
- * may be in it, or a reset has emptied a cache with writes that no flush had
- * followed. A hard disk, whose medium cannot be taken out (`fixed`), gives the
- * code of a change after a reset too, so there it says no more than that.
+ * Whether the sense in `scratch`, `given` bytes whose key is UNIT ATTENTION,
+ * says that the medium of the unit served is no longer the one its holders
+ * wrote: another one may be in it, or a reset has emptied a cache with writes
+ * that no flush had followed. One too short for its additional code may mean
+ * either, and is taken for a change. A hard disk, whose medium cannot be taken
+ * out (`fixed`), gives the code of a change after a reset too, so there it says
+ * no more than that.
  */
-static int medium_lost(const struct msc_device *m)
+static int medium_lost(const struct msc_device *m, uint32_t given)
 {
     const struct msc_lun *u = &m->luns[m->lun];
-    int asc = m->data_moved > 12 ? m->scratch[12] : 0;
+    int asc = given > 12 ? m->scratch[12] : ASC_MEDIUM_CHANGED;
 
     if (asc == ASC_MEDIUM_CHANGED && !u->fixed) {
         return 1;
@@ -1557,18 +1564,20 @@ static void unit_lost(struct msc_device *m)
  * Act on the REQUEST SENSE that followed the check condition of the request
  * being served, which ended with `status`: end the request, or send its command
  * once more (`step_command_done`). A stick may give fewer bytes than were asked
- * for. What it gave counts, as in Linux's `scsi_normalize_sense`
- * (drivers/scsi/scsi_common.c), but a unit attention without its additional
- * code sends nothing again, since another medium may be in the unit.
+ * for, or fill the rest up and count it in the wrapper's residue. What it gave
+ * counts, as in Linux's `scsi_normalize_sense` (drivers/scsi/scsi_common.c),
+ * but a unit attention without its additional code sends nothing again.
  */
 static void sense_done(struct msc_device *m, int status)
 {
-    uint32_t given = status == CSW_GOOD ? m->data_moved : 0;
-    int key = given > 2 ? (m->scratch[2] & 0x0F) : -1;
+    uint32_t given = status == CSW_GOOD ? m->data_length - m->residue : 0;
+    int key;
 
+    given = given < m->data_moved ? given : m->data_moved;
+    key = given > 2 ? (m->scratch[2] & 0x0F) : -1;
     m->sensing = 0;
     m->sense_key = key < 0 ? 0 : key;
-    if (key == SENSE_RECOVERED_ERROR && m->whole) {
+    if (key == SENSE_RECOVERED_ERROR && (m->scratch[0] & 0x7F) == SENSE_CURRENT && m->whole) {
         serve_end(m, 0);
         return;
     }
@@ -1576,7 +1585,7 @@ static void sense_done(struct msc_device *m, int status)
         serve_end(m, 0);
         return;
     }
-    if (key == SENSE_UNIT_ATTENTION && medium_lost(m)) {
+    if (key == SENSE_UNIT_ATTENTION && medium_lost(m, given)) {
         unit_lost(m);
         return;
     }
