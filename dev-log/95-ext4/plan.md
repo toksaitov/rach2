@@ -523,7 +523,7 @@ Two reviews of 81c8181117 on 25 December gave 45 findings, put together as 34 po
 
 The end review reads this milestone together with the fix-up it stands on, so some of what it found is in the installed system too, `c6294dd20f`. This is the list of those faults, with what goes wrong for a user, what holds now and the commit. The installed system has them until this milestone is released and installed. The first findings, in swap, in merged fences and in FUSE, are not here, since their repairs went into `c6294dd20f` before its install.
 
-All of them were found by reading the code, and none was seen on the LENOVO. Most need a rare moment, a disk that fails or a damaged one. Most were then forced in a host test, whose row fails without the repair; the other repairs are proved by reading alone.
+All of them were found by reading the code, and none is known to have been met on the LENOVO. Most need a rare moment, a disk that fails or a damaged one. Most were then forced in a host test, whose row fails without the repair; the other repairs are proved by reading alone.
 
 Files and disks:
 
@@ -533,7 +533,7 @@ Files and disks:
 | An `fsync` could be answered though a USB stick had lost the data | The stick's requests fail, the program hears of it, and the stick comes as a new disk | `4d08a4f543` |
 | `rach2-install --data`, given again, could make the data partition anew, and all of `/data` was gone | The volume there is checked and mended, and one that cannot be mended ends the run with nothing written over it | `de1cd3b45f` |
 | The disk could be lost until the next start after one error of its link, and an `fsync` could then be answered with nothing flushed | The port comes back from its reset; one that does not is switched off, and every request for its disk fails at once | `358e4b1ca8`, `52e80bd274` |
-| After a loss of power a file that grew later could show old bytes of its own where zeros belong | The end of the last block is made zeros before the file grows, and in the pages read ahead | `ce19317778` |
+| After a loss of power a file that grew later could show old bytes of its own where zeros belong | The end of the last block is made zeros before the file grows | `ce19317778` |
 | A file closed for the last time while its volume was shut down or remounted read-only could miss its last times, size or blocks | The last closes wait until the volume's writes have ended, or are stored with them | `79a745261d` |
 | A file on a damaged disk from elsewhere could lose blocks that it was to keep | A cut counts the blocks it keeps right for every size | `06eb762e17`, `66632a39a1` |
 | A sound volume could be reported as damaged, and so be checked at the next start or become read-only | The search for a file's name goes on at a whole entry after a change of the directory | `ed7b9dfd5f` |
