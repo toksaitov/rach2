@@ -645,8 +645,9 @@ class Writing(Fresh):
 
 class Growing(Fresh):
     """Files that get blocks ahead of their small writes: they are the file's
-    while it grows, and none is left behind the end of a file that was closed
-    or stood idle for some turns of the flusher."""
+    while it grows, and none is left behind the end of a file that was closed,
+    stood idle for some turns of the flusher or was open when the volume got
+    full."""
 
     @staticmethod
     def behind(runs, size, bsize):

@@ -278,8 +278,9 @@ void ext2_fresh_cut(struct ext2_mount *em, struct ext2_node *n, uint32_t from)
 /* ---- the blocks taken ahead ---- */
 
 /* The blocks that a file must have got one after the other before it gets any
- * ahead, the most it has at once, and the part of the volume's free blocks that
- * they may be, so that none are taken where the last blocks are given out. */
+ * ahead, the most it has at once, and the part they may be of the free blocks
+ * that its writer may take, so that none are taken where the last blocks are
+ * given out. */
 #define AHEAD_FROM  16u
 #define AHEAD_MOST  256u
 #define AHEAD_SHARE 1024u
@@ -298,7 +299,7 @@ uint32_t ext2_ahead_most(struct ext2_mount *em, const struct ext2_node *n, uint3
 {
     const struct ext2_fresh *f = n->fresh;
     uint32_t most = f->grown < AHEAD_MOST ? f->grown : AHEAD_MOST, all;
-    uint64_t share = ext2_free_blocks(em) / AHEAD_SHARE;
+    uint64_t share = ext2_blocks_spare(em, 0) / AHEAD_SHARE;
     struct ext2_run run;
 
     most = most < share ? most : (uint32_t)share;
@@ -331,7 +332,7 @@ void ext2_ahead_keep(struct ext2_node *n, uint32_t index, ext2_blk_t phys, uint3
  * behind the file's end into its last block and those taken ahead, so that the
  * volume need not change for them. 0 when the write is not at the end or there
  * is no such block, and when it needs more than the last block and none was
- * taken ahead. The caller holds `n`'s lock.
+ * taken ahead or the note has no room for them. The caller holds `n`'s lock.
  */
 uint32_t ext2_ahead_reach(const struct ext2_mount *em, const struct ext2_node *n, uint64_t at,
                           uint32_t len)
@@ -344,6 +345,10 @@ uint32_t ext2_ahead_reach(const struct ext2_mount *em, const struct ext2_node *n
     }
     end = (uint64_t)f->ahead.first << em->block_shift;
     if (at > end || end - at >= em->block_size) {
+        return 0;
+    }
+    if (len > end - at && f->count == EXT2_FRESH_RUNS &&
+        f->run[f->count - 1].first + f->run[f->count - 1].count != f->ahead.first) {
         return 0;
     }
     room = end - at + ((uint64_t)f->ahead.count << em->block_shift);
@@ -382,6 +387,55 @@ int ext2_ahead_back(struct ext2_mount *em, struct ext2_node *n)
     was = n->fresh->ahead;
     k_memset(&n->fresh->ahead, 0, sizeof(n->fresh->ahead));
     return was.count > 0 ? ext4_extent_trim(em, n, was.first, was.first + was.count) : 0;
+}
+
+/** The next file with blocks ahead that the call-back of number `call` has not
+ * had, held for the caller, or NULL. Their count is read without the file's
+ * lock and may be an old one. */
+static struct ext2_node *ahead_next(struct ext2_mount *em, uint32_t call)
+{
+    uint32_t flags = spin_lock_irqsave(&em->fresh_lock);
+    struct ext2_node *n = 0;
+    struct ext2_fresh *f;
+
+    for (f = em->fresh; f && !n; f = f->next) {
+        if ((int32_t)(call - f->call) > 0 && *(volatile uint32_t *)&f->ahead.count > 0) {
+            f->call = call;
+            n = ext2_node_hold_live(f->node) ? f->node : 0;
+        }
+    }
+    spin_unlock_irqrestore(&em->fresh_lock, flags);
+    return n;
+}
+
+/**
+ * Have the files of the mount give back what they have ahead, for a caller that
+ * found no block: 1 when some came back, which it may take at once, or 0. A
+ * file whose lock another thread has is passed over, since the caller holds
+ * locks of files or directories, one at least, and may wait for no other. It is
+ * admitted and has no handle.
+ */
+int ext2_ahead_call(struct ext2_mount *em)
+{
+    uint32_t flags = spin_lock_irqsave(&em->fresh_lock), call = ++em->fresh_call;
+    struct ext2_node *n;
+    int back = 0;
+
+    spin_unlock_irqrestore(&em->fresh_lock, flags);
+    while ((n = ahead_next(em, call)) != 0) {
+        int mine = sleep_lock_held(&n->lock);
+
+        if (mine || sleep_lock_try_seen(&n->lock)) {
+            int some = n->fresh && n->fresh->ahead.count > 0 && !n->fenced;
+
+            back |= some && ext2_ahead_back(em, n) == 0;
+            if (!mine) {
+                ext2_node_unlock(n);
+            }
+        }
+        ext2_put(em->mnt, n);
+    }
+    return back;
 }
 
 /* ---- the fresh blocks told to the volume ---- */

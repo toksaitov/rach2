@@ -670,6 +670,19 @@ int sleep_lock_try(struct sleep_lock *l)
     return 1;
 }
 
+int sleep_lock_try_seen(struct sleep_lock *l)
+{
+    int held = sleep_lock_try(l);
+
+#ifdef RACH2_LOCKDEP
+    if (held) {
+        l->dep_tried = 0;
+        lockdep_acquire(&l->dep, 0, LOCKDEP_SLEEP_TRY, DEP_CALLER);
+    }
+#endif
+    return held;
+}
+
 /** Count the hold of `l` that is ending in its record when it was timed
  * and its holder finished a disk wait during it, under the records' lock,
  * since every lock of a kind shares its record. A hold stamped by the

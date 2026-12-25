@@ -1334,11 +1334,12 @@ static int piece_refault(struct ext2_node *n, const uint8_t *src, uint32_t len)
  * two of them no handle is open, and there the pages of `buf` come in, dirty
  * data is written back when there is much of it, and SIGKILL ends the write.
  * ENOSPC is met at the block that is not to be had, and the write ends short
- * there, as Linux's ext4 does; blocks freed since the last commit are not given
- * out before it, so the first time a commit is waited for and the piece tried
- * again. The blocks a file with an extent tree gets are told to the volume once
- * their data is on the disk (ext2_fresh.c). On a strict mount the bytes and the
- * inode are on the medium at the return. The bytes written, or -errno for none.
+ * there, as Linux's ext4 does; other files may have blocks ahead, and blocks
+ * freed since the last commit are not given out before it, so the first time
+ * those are called back, a commit is waited for and the piece tried again. The
+ * blocks a file with an extent tree gets are told to the volume once their data
+ * is on the disk (ext2_fresh.c). On a strict mount the bytes and the inode are
+ * on the medium at the return. The bytes written, or -errno for none.
  */
 static int32_t write_logged(struct ext2_mount *em, struct ext2_node *n, const uint8_t *buf,
                             uint32_t count, uint64_t offset)
@@ -1382,6 +1383,7 @@ static int32_t write_logged(struct ext2_mount *em, struct ext2_node *n, const ui
             }
             rc = rc == 1 ? 0 : rc;
         } else if (got == -ENOSPC && commits++ == 0) {
+            (void)ext2_ahead_call(em);
             rc = ext2_commit_all(em);
         } else {
             rc = got;

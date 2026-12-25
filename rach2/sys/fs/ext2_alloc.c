@@ -955,7 +955,7 @@ static uint64_t blocks_kept(const struct ext2_mount *em, int node)
 }
 
 /** The free blocks that the caller may take (`blocks_kept`). */
-static uint64_t blocks_spare(struct ext2_mount *em, int node)
+uint64_t ext2_blocks_spare(struct ext2_mount *em, int node)
 {
     uint64_t kept = blocks_kept(em, node), free = ext2_free_blocks(em);
 
@@ -1167,7 +1167,7 @@ static int run_alloc(struct ext2_mount *em, ext2_blk_t hint, int what, uint32_t 
                      ext2_blk_t *first)
 {
     ext2_blk_t limit = blocks_end(em, what);
-    int any = blocks_spare(em, what & EXT2_ALLOC_NODE) != 0;
+    int any = ext2_blocks_spare(em, what & EXT2_ALLOC_NODE) != 0;
     uint32_t start, groups, g0, last, tried;
     int rc;
 
@@ -2076,17 +2076,17 @@ int ext2_late_old(struct ext2_mount *em, uint64_t before)
 }
 
 /**
- * Whether the caller may take `need` blocks (`blocks_spare`), for a decision of
- * ENOSPC before any block
- * is taken: when they do not, the kept frees are made (`ext2_late_free`)
- * and the count read again. The caller holds no group's lock.
+ * Whether the caller may take `need` blocks (`ext2_blocks_spare`), for a
+ * decision of ENOSPC before any block is taken: when they do not, the kept
+ * frees are made (`ext2_late_free`) and the count read again. The caller holds
+ * no group's lock.
  */
 int ext2_blocks_fit(struct ext2_mount *em, uint64_t need)
 {
     int tries;
 
     for (tries = 0; tries < 2; tries++) {
-        if (need == 0 || blocks_spare(em, 0) >= need) {
+        if (need == 0 || ext2_blocks_spare(em, 0) >= need) {
             return 1;
         }
         if (tries == 0 && ext2_late_free(em) <= 0) {

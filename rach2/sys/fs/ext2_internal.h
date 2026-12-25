@@ -357,6 +357,7 @@ struct ext2_fresh {
     struct ext2_node *node;
     struct ext2_fresh *next, **link; /* the mount's list, under `em->fresh_lock` */
     uint32_t turn;                   /* the flusher's last turn that had the file, under it too */
+    uint32_t call;                   /* the last call-back that had it (`ext2_ahead_call`), too */
     uint32_t serial;                 /* another for each note, and after each cut of the file */
     uint64_t size;                   /* the size the volume has, unless the file's is smaller */
     uint32_t count;
@@ -823,10 +824,11 @@ struct ext2_mount {
     uint32_t held_all_tid;
     struct spinlock held_lock;
     /* The notes of the files with fresh blocks, the last serial given to one,
-     * and the count of the flusher's turns, all under `fresh_lock`, inside
-     * which nothing but a node's count is touched. */
+     * and the counts of the flusher's turns and of the call-backs of blocks
+     * ahead, all under `fresh_lock`, inside which nothing but a node's count is
+     * touched. */
     struct ext2_fresh *fresh;
-    uint32_t fresh_serial, fresh_turn;
+    uint32_t fresh_serial, fresh_turn, fresh_call;
     struct spinlock fresh_lock;
     /* The file-write batch, set up when a mount without a journal becomes
      * writable. */
@@ -1394,6 +1396,7 @@ uint32_t ext2_ahead_reach(const struct ext2_mount *em, const struct ext2_node *n
                           uint32_t len);
 void ext2_ahead_use(struct ext2_node *n, uint32_t count);
 int ext2_ahead_back(struct ext2_mount *em, struct ext2_node *n);
+int ext2_ahead_call(struct ext2_mount *em);
 void ext2_fresh_close(struct ext2_mount *em, struct ext2_node *n);
 void ext2_fresh_turn(struct ext2_mount *em);
 
@@ -1552,6 +1555,7 @@ int ext2_alloc_node(struct ext2_mount *em, ext2_blk_t hint, ext2_blk_t *out);
 int ext2_alloc_run(struct ext2_mount *em, ext2_blk_t hint, int what, uint32_t most,
                    ext2_blk_t *first);
 uint32_t ext2_node_spare(const struct ext2_mount *em);
+uint64_t ext2_blocks_spare(struct ext2_mount *em, int node);
 void ext2_block_unwind(struct ext2_mount *em, ext2_blk_t b);
 /* What `ext2_block_free` is told of the blocks: they held metadata, which the
  * journal forgets; or they are unwritten ones that nothing was ever put into,

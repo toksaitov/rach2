@@ -142,6 +142,7 @@ static uint32_t roll(uint32_t n)
 
 static struct tgroup group;
 static const struct cred root_cred = {.refs = 1, .id = 1};
+static const struct cred plain_cred = {.refs = 1, .id = 2, .euid = 1000}; /* an ordinary user */
 static struct fs_struct proc_fs; /* a creation takes its umask, 0 */
 static process_t proc = {.tg = &group, .cred = &root_cred, .fs = &proc_fs};
 struct percpu cpu_table[NR_CPUS] = {{.current = &proc}};
@@ -3010,7 +3011,7 @@ static void ahead_told(const uint8_t *made)
  * gap between the two. A stop with the second's bytes in them, before a commit
  * that has the give-back, leaves the first with nothing of these: not at its
  * end, nor when it grows over the blocks it has there. */
-static void ahead_next(const uint8_t *made)
+static void ahead_given(const uint8_t *made)
 {
     struct file *f = &files[0], *next = &files[1];
     uint8_t *left = memory(disk_bytes);
@@ -3077,18 +3078,128 @@ static void ahead_cut(const uint8_t *made)
     volume_unmount();
 }
 
-/** A volume that fills up gives a file nothing ahead, and what one had before
- * is free for others once it stands idle. */
+/** Each hole that a file with blocks ahead has filled takes a run of the note.
+ * With the note full and the file's end told by a turn, an append into the
+ * blocks ahead has no room there. */
+static void ahead_note(const uint8_t *made)
+{
+    struct file *f = &files[0];
+    uint32_t bs, i;
+
+    volume_mount(made, "blocks ahead with the note full");
+    bs = em->block_size;
+    user_fill(bs);
+    check(file_write(f, 200 * bs, bs) == (int)bs, "the write behind the holes");
+    ahead_grow(f);
+    turn();
+    check(f->n->fresh && f->n->fresh->ahead.count > 0, "a turn took the blocks ahead");
+    for (i = 0; i < EXT2_FRESH_RUNS; i++) {
+        user_fill(bs);
+        check(file_write(f, 3 * i * bs, bs) == (int)bs, "the write in a hole");
+    }
+    check(f->n->fresh->count == EXT2_FRESH_RUNS, "the note has %u runs", f->n->fresh->count);
+    for (i = 0; i < 4; i++) {
+        file_append(f, bs);
+        check(!f->n->fresh || f->n->fresh->count <= EXT2_FRESH_RUNS, "the note is too long");
+    }
+    check(file_reads(f), "the bytes read back");
+    check(OPS->fsync(&mnt, f->open) == 0 && file_equal(medium, f), "the fsync");
+    check(ahead_behind(medium, f) == 1, "more than the tree's node is beside the file's own");
+    volume_unmount();
+}
+
+/** What the superblock keeps from an ordinary user counts for nothing: one who
+ * may take 60 blocks more gets none ahead, and has all 60 for data. */
+static void ahead_edge(const uint8_t *made)
+{
+    struct file *f = &files[0];
+    uint32_t bs, left;
+    int rc = 0, i;
+
+    volume_mount(made, "blocks ahead at the reserve");
+    proc.cred = &plain_cred;
+    bs = em->block_size;
+    em->r_blocks = blocks_free() - ext2_node_spare(em) - 60;
+    for (i = 0; i < 20; i++) {
+        file_append(f, bs);
+    }
+    left = f->n->fresh->ahead.count;
+    for (i = 0; rc >= 0 && i < 100; i++) {
+        user_fill(bs);
+        rc = file_write(&files[1], files[1].size, bs);
+    }
+    check(rc == -ENOSPC && left == 0 && i > 40, "%d blocks of 40, with %u ahead: %d", i - 1, left,
+          rc);
+    proc.cred = &root_cred;
+    volume_unmount();
+}
+
+/** Take the lock of the file as another process, or with `give` give it back.
+ */
+static void other_locks(struct file *f, int give)
+{
+    static process_t other = {.pid = 2, .tg = &group, .cred = &root_cred, .fs = &proc_fs};
+
+    cpu_table[0].current = &other;
+    if (give) {
+        sleep_lock_give(&f->n->lock);
+    } else {
+        sleep_lock_take(&f->n->lock);
+    }
+    cpu_table[0].current = &proc;
+}
+
+/** Who finds no block gets those that other files have ahead: a write, and a
+ * change of names. One that another process works on is passed over, with no
+ * wait for it. */
+static void ahead_call(const uint8_t *made)
+{
+    struct file *f = &files[0], *next = &files[1];
+    uint32_t bs, had;
+    int k, rc;
+
+    for (k = 0; k < 3; k++) {
+        volume_mount(made, k == 0   ? "blocks called back for a write"
+                           : k == 1 ? "blocks called back for a directory"
+                                    : "blocks ahead of a file at work");
+        bs = em->block_size;
+        ahead_grow(f);
+        ahead_grow(&files[2]);
+        had = f->n->fresh->ahead.count;
+        em->r_blocks = blocks_free() - ext2_node_spare(em);
+        proc.cred = &plain_cred;
+        user_fill(bs);
+        if (k == 2) {
+            other_locks(f, 0);
+        }
+        ext2_node_lock(mnt.root);
+        rc = k == 1 ? OPS->mkdir(&mnt, mnt.root, "called", 0755) : file_write(next, next->size, bs);
+        ext2_node_unlock(mnt.root);
+        check(rc == (k == 1 ? 0 : (int)bs), "no room beside %u blocks ahead: %d", had, rc);
+        check(!files[2].n->fresh || files[2].n->fresh->ahead.count == 0, "some stay with a file");
+        check((f->n->fresh->ahead.count == 0) == (k != 2), "%u of %u stay ahead",
+              f->n->fresh->ahead.count, had);
+        if (k == 2) {
+            other_locks(f, 1);
+        }
+        proc.cred = &root_cred;
+        file_append(f, bs);
+        ahead_none(f, "the end");
+        volume_unmount();
+    }
+}
+
+/** A volume that fills up gives a file nothing ahead, and has no block left at
+ * the write that finds none, not even one that another file had ahead. */
 static void ahead_full(const uint8_t *made)
 {
-    uint32_t had, bs, keep;
+    uint32_t bs, keep;
     int i, rc = 0;
 
     volume_mount(made, "blocks ahead on a full volume");
     bs = em->block_size;
     keep = ext2_node_spare(em) + 300;
     ahead_grow(&files[0]);
-    had = files[0].n->fresh->ahead.count;
     for (i = 0; rc == 0 && blocks_free() > keep + 100; i++) {
         uint64_t len = (uint64_t)(blocks_free() - keep) * bs;
 
@@ -3101,14 +3212,9 @@ static void ahead_full(const uint8_t *made)
         check(files[1].n->fresh->ahead.count == 0, "blocks ahead on a volume that is full");
     }
     check(rc == -ENOSPC, "the volume did not fill: %d", rc);
-    turn();
-    turn();
-    commit_judged();
-    for (i = 0; (uint32_t)i < had; i++) {
-        user_fill(bs);
-        rc = file_write(&files[1], files[1].size, bs);
-        check(rc == (int)bs, "block %d of the %u that were ahead: %d", i, had, rc);
-    }
+    check(files[0].n->fresh->ahead.count == 0 && blocks_free() == ext2_node_spare(em),
+          "%u blocks are free of a full volume, with %u ahead", blocks_free(),
+          files[0].n->fresh->ahead.count);
     check(OPS->fsync(&mnt, files[1].open) == 0 && file_equal(medium, &files[1]), "the fsync");
     volume_unmount();
 }
@@ -3123,10 +3229,13 @@ static void ahead_rows(void)
         uint8_t *made = volume_make(blocks[k], ahead_mib(blocks[k]));
 
         ahead_steps(made);
+        ahead_note(made);
+        ahead_edge(made);
+        ahead_call(made);
         ahead_beside(made);
         ahead_writes(made);
         ahead_told(made);
-        ahead_next(made);
+        ahead_given(made);
         ahead_cut(made);
         ahead_full(made);
         free(made);

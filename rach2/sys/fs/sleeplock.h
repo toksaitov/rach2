@@ -231,6 +231,13 @@ int sleep_lock_take_until(struct sleep_lock *l, uint64_t until);
 int sleep_lock_try(struct sleep_lock *l);
 
 /**
+ * `sleep_lock_try` for a caller that sleeps and takes other locks with `l`
+ * held, by the order that a holder of `l` keeps: the lock checker sees the
+ * hold, and the take, which waited for nobody, adds no order.
+ */
+int sleep_lock_try_seen(struct sleep_lock *l);
+
+/**
  * Give back one take of `l`. The last wakes the first waiter, and when
  * the hold was timed (`sleep_lock_stat`) and crossed a disk wait, counts it
  * in the lock's record and keeps it there if it was the longest. Panics

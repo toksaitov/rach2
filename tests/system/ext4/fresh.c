@@ -189,13 +189,35 @@ static void grow(struct file f[ENDS], unsigned gen, long steps)
     commit();
 }
 
+/** Have the volume full while the files `f` have blocks ahead, the flusher
+ * asleep: one more file takes all that is free, for which they give theirs
+ * back. The host is told so, they are closed, and that one is removed. */
+static void called_back(struct file f[ENDS], unsigned id)
+{
+    struct file all = make(id, "");
+    long i;
+
+    require(fallocate(all.fd, FALLOC_FL_KEEP_SIZE, 0, 1LL << 30) != 0 && errno == ENOSPC,
+            "a volume that gets full");
+    commit();
+    for (i = 0; i < ENDS; i++) {
+        require(!has_ahead(&f[i]), "blocks ahead on a full volume");
+        say("ext2cut: did idle %s %lu %ld\n", f[i].name, inode(&f[i]), f[i].size);
+    }
+    for (i = 0; i < ENDS; i++)
+        finish(&f[i]);
+    require(unlink(all.name) == 0 && close(all.fd) == 0, all.name);
+    commit();
+}
+
 /**
  * Four files grow side by side by small writes, so that each has blocks that it
  * did not write yet, and come to their end in one way each: closed; left alone
  * until the flusher has given those blocks back, which the host is told of, and
  * then closed; cut in the middle; and synced. The last two grow again before
  * their close. The flusher wakes every 50 ms, in every other of the
- * `cut.rounds=` rounds of files not before a file is to stand idle.
+ * `cut.rounds=` rounds of files not before a file is to stand idle. In a round
+ * more the volume gets full while the four have such blocks (`called_back`).
  */
 void growing_load(void)
 {
@@ -224,6 +246,11 @@ void growing_load(void)
         for (i = IDLE; i < ENDS; i++)
             finish(&f[i]);
     }
+    sysctl(TURN, "0");
+    for (i = 0; i < ENDS; i++)
+        f[i] = make((unsigned)(2 + ENDS * r + i), "");
+    grow(f, 1, 40);
+    called_back(f, (unsigned)(2 + ENDS * r + ENDS));
     end();
 }
 
