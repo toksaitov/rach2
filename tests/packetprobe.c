@@ -724,9 +724,9 @@ static void native_rows(int fd)
  * solicitation for fe80::2, the address of QEMU's user network, to that
  * address's solicited-node group, ff02::1:ff00:2, at 33:33:ff:00:00:02,
  * with a hop limit of 255 and its station address as an option (RFC 4861,
- * 4.3), and waits for the advertisement that answers it. The kernel has no
- * neighbour discovery to send one of its own, so the frame read can only be
- * the answer to this one.
+ * 4.3), and waits for a frame. That is the advertisement that answers it, or
+ * another that comes first, as a router's advertisement that the kernel asked
+ * for; the row judges only that it is IPv6, so either proves the socket.
  */
 static void ipv6_frame(void)
 {
