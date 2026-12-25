@@ -209,6 +209,10 @@ struct block_device {
     uint64_t writes_unflushed;
     uint64_t writes_flushed;
     uint64_t writes_lost;
+    /* The buffers that a write of the cache's holds, from before its request
+     * until after the answer, under the cache's lock too. An older image of a
+     * block that a write had when the device went is counted here alone. */
+    uint32_t writes_out;
     /* Odd while `block_set_sectors` sets `sector_count`; moved on by each
      * change. */
     volatile uint32_t size_seq;

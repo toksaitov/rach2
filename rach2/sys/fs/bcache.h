@@ -902,12 +902,13 @@ void bcache_journal_check(block_device_t *dev, uint64_t lba, uint64_t count);
 
 /**
  * Drop `dev`'s buffers at unmount and clear its failed-write mark. -EBUSY,
- * with nothing dropped, when a first walk of the buffers finds one of
- * `dev`'s held, dirty or in a journal's transaction; 0 otherwise. Both walks
- * let the cache's lock go between batches, so a buffer of `dev` taken behind
- * the first walk may be held or dirty when the second reaches it: a held one
- * is dropped at its release, and a dirty one is left for its write. The caller
- * has stopped every use of `dev`, so that neither comes but by a race.
+ * with nothing dropped, when a first walk of the buffers finds one of `dev`'s
+ * held, dirty or in a journal's transaction, or while a write of an older image
+ * of one is out; 0 otherwise. Both walks let the cache's lock go between
+ * batches, so a buffer of `dev` taken behind the first walk may be held or
+ * dirty when the second reaches it: a held one is dropped at its release, and a
+ * dirty one is left for its write. The caller has stopped every use of `dev`,
+ * so that neither comes but by a race.
  */
 int bcache_invalidate(block_device_t *dev);
 
@@ -958,9 +959,12 @@ void bcache_recovering(block_device_t *dev, int active);
  */
 void bcache_device_gone(block_device_t *dev);
 
-/** How many of `dev`'s buffers are held, each counted as a walk of the
- * buffers reaches it: the walk lets the cache's lock go between batches,
- * so one taken behind it is not counted, and one let go once counted is. */
+/** How many of `dev`'s buffers are held, older images that a write has among
+ * them, also once `dev` has gone: while it is not 0 the record of `dev` may
+ * serve no other device. Those a write has are counted at the start, and each
+ * other one as a walk of the buffers reaches it: the walk lets the cache's lock
+ * go between batches, so one taken behind it is not counted, and one let go
+ * once counted is. */
 int bcache_device_holds(block_device_t *dev);
 
 /**

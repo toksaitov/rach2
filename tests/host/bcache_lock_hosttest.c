@@ -38,7 +38,9 @@
  *
  * Four rows drop a halted device's buffers, as its unmount does, while a write
  * chosen before the halt is on its way, and then write its block as the next
- * mount's replay would: the older bytes must not come after those.
+ * mount's replay would: the older bytes must not come after those. One more has
+ * the device go while an older image is on its way: the device must count as
+ * held until that write has ended, since its record then serves another.
  *
  * Before those, one thread plays a rival that takes a block again the moment it
  * lets it go, or changes what a block waits for at each write of it: a get, a
@@ -1637,7 +1639,71 @@ static void several_row(void)
     bcache_set_limit(48);
 }
 
-/** The drop beside a write of each kind, which `--drop-only` runs alone. */
+/* What the cache said of the device in `gone_farewell`: its held buffers, and
+ * whether it would let the device's record go. */
+static int gone_holds, gone_let_go;
+
+/** Once a reclaim's write of an older image is in the device, the device goes,
+ * and the driver asks whether its record may serve another. */
+static void gone_farewell(void)
+{
+    drop_proc.pid = 72;
+    thread_proc = &drop_proc;
+    while (!__atomic_load_n(&drop_write, __ATOMIC_SEQ_CST)) {
+        sched_yield();
+    }
+    bcache_device_gone(&disk);
+    gone_holds = bcache_device_holds(&disk);
+    gone_let_go = bcache_invalidate(&disk) == 0;
+    __atomic_store_n(&drop_ended, 1, __ATOMIC_SEQ_CST);
+}
+
+/** A thread of the row of a device that goes: the write, or with NULL the
+ * farewell. */
+static void *gone_run(void *arg)
+{
+    const int *kind = arg;
+
+    if (kind) {
+        drop_writes(*kind);
+    } else {
+        gone_farewell();
+    }
+    return 0;
+}
+
+/**
+ * The device goes while a reclaim's write of an older image, which is then on
+ * no chain, is on its way. A loop device's record that served another file then
+ * would have the image land in that file.
+ */
+static void gone_row(void)
+{
+    static int kind = DROP_IMAGE;
+    void *args[2] = {&kind, 0};
+    uint32_t written = 0;
+    int failures = device_failures;
+
+    CHECK(bcache_invalidate(&disk) == 0, "the row of a device that goes starts with no buffers");
+    (void)bcache_shrink(100000, 0, &written);
+    drop_ready(kind);
+    drop_write = drop_waits = drop_ended = 0;
+    drop_on = 1;
+    CHECK(host_threads_run(2, gone_run, args) == 0, "the row's two threads run");
+    drop_on = 0;
+    CHECK(gone_holds == 1 && !gone_let_go,
+          "a device that went counts as held while an older image is being written to it");
+    CHECK(bcache_device_holds(&disk) == 0 && bcache_invalidate(&disk) == 0,
+          "and is free once that write has ended");
+    disk.flags &= ~(uint32_t)BLOCK_GONE;
+    device_failures = failures; /* the loss is recorded as one */
+    lists_whole("a device that goes beside a write");
+    __builtin_memset(on_disk, 0, sizeof(on_disk));
+    printf("bcache_lock_hosttest: gone beside a write: %d held\n", gone_holds);
+}
+
+/** The drop beside a write of each kind, and the loss of the device beside one,
+ * which `--drop-only` runs alone. */
 static void drop_rows(void)
 {
     bcache_set_limit(48);
@@ -1645,6 +1711,7 @@ static void drop_rows(void)
     drop_row(DROP_IMAGE);
     drop_row(DROP_PARTS);
     drop_row(DROP_SEVERAL);
+    gone_row();
 }
 
 int main(int argc, char **argv)

@@ -1075,12 +1075,20 @@ static void hold(struct bbuf *b)
     *head = b;
 }
 
+/** Mark `b`, which the caller holds, held for a write-out, and count it in its
+ * device (`writes_out`) until `unhold`; `cache_spin` is held. */
+static void mark_writing(struct bbuf *b)
+{
+    b->writing = 1;
+    b->dev->writes_out++;
+}
+
 /** `hold` for a write-out, which stores nothing in `b` until it lets it go,
  * so that readers may share it meanwhile; `cache_spin` is held. */
 static void hold_writing(struct bbuf *b)
 {
     hold(b);
-    b->writing = 1;
+    mark_writing(b);
 }
 
 static int write_barred(const struct bbuf *b);
@@ -1200,7 +1208,10 @@ static void unhold(struct bbuf *b)
     }
     b->hold_next = 0;
     b->holder = -1;
-    b->writing = 0;
+    if (b->writing) {
+        b->writing = 0;
+        b->dev->writes_out--;
+    }
     b->releases++;
 }
 
@@ -3725,7 +3736,7 @@ static int several_send(struct sync_several *out, const struct sync_write *w, ui
 static void several_hold(struct sync_write *w, struct bbuf *last, struct bbuf *b)
 {
     b->holder = caller_pid();
-    b->writing = 1;
+    mark_writing(b);
     b->hold_next = 0;
     if (last) {
         last->hold_next = b;
@@ -7413,16 +7424,18 @@ void bcache_device_gone(block_device_t *dev)
 }
 
 /* The walk lets `cache_spin` go every WALK_BATCH buffers (`bufs_next`),
- * so the count is of each buffer as the walk reaches it. */
+ * so the count is of each buffer as the walk reaches it. Those a write holds
+ * are the device's own count, since an older image that was being written when
+ * the device went is on no chain the walk could come by (`versions_drop`). */
 int bcache_device_holds(block_device_t *dev)
 {
     struct bbuf *b;
     uint32_t flags = cache_lock(), n = 0;
-    int held = 0;
+    int held = (int)dev->writes_out;
 
     for (b = bufs; b; b = bufs_next(b, &n, &flags)) {
         stat_visits++;
-        if (b->dev == dev && (b->holder != -1 || b->readers != 0)) {
+        if (b->dev == dev && !b->writing && (b->holder != -1 || b->readers != 0)) {
             held++;
         }
     }
@@ -7848,13 +7861,19 @@ int bcache_drop(block_device_t *dev)
  * its release, as at a device's loss, and one dirtied meanwhile is left
  * for its write. The callers have stopped every use of `dev` before: a loop
  * device's detach, and a disk whose partition table is set or read again
- * (`disk_scan`). The failed-write mark is cleared under
- * `cache_spin`, as every change of it is made. */
+ * (`disk_scan`). A write that is still out keeps `dev`, whatever the walk
+ * finds: it may hold an older image that the device's loss took off its chain.
+ * The failed-write mark is cleared under `cache_spin`, as every change of it is
+ * made. */
 int bcache_invalidate(block_device_t *dev)
 {
     struct bbuf *b;
     uint32_t flags = cache_lock(), n = 0;
 
+    if (dev->writes_out != 0) {
+        cache_unlock(flags);
+        return -EBUSY;
+    }
     for (b = bufs; b; b = bufs_next(b, &n, &flags)) {
         stat_visits++;
         if (b->dev == dev && (b->holder != -1 || b->readers != 0 || b->dirty || pinned(b))) {
