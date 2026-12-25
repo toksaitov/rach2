@@ -3873,6 +3873,11 @@
           "per_architecture": false
         },
         {
+          "name": "host-source-extprofile",
+          "node": "tests/host-suite/sources/tools/image/extprofile.sh",
+          "per_architecture": false
+        },
+        {
           "name": "host-source-e2fs-path",
           "node": "tests/host-suite/sources/tools/setup/e2fsprogs_path.sh",
           "per_architecture": false

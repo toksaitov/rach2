@@ -15,6 +15,7 @@ static int prepare(struct image_check *t)
         if (!image_directory(t, dirs[i], 0))
             return 0;
     if (!image_source(t, "tools/image/mkext2.sh", "tree/tools/image/mkext2.sh") ||
+        !image_source(t, "tools/image/extprofile.sh", "tree/tools/image/extprofile.sh") ||
         !image_source(t, "tools/setup/e2fsprogs_path.sh", "tree/tools/setup/e2fsprogs_path.sh") ||
         !image_text(t, "tree/Makefile", "build/tools/inspect/setidcheck:\n") ||
         !image_text(t, "tree/tools/inspect/setid.allow",

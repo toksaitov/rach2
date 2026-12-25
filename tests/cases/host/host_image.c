@@ -91,6 +91,7 @@ int image_source(struct image_check *t, const char *source, const char *relative
     } sources[] = {{"utils/rach2-install", "host-source-installer"},
                    {"krffs/mkimage.sh", "host-source-mkimage"},
                    {"tools/image/mkext2.sh", "host-source-mkext2"},
+                   {"tools/image/extprofile.sh", "host-source-extprofile"},
                    {"tools/setup/e2fsprogs_path.sh", "host-source-e2fs-path"},
                    {"vendor/gnu/tooling_image.sh", "host-source-tooling-image"},
                    {"vendor/gnu/arch.sh", "host-source-gnu-arch"},
