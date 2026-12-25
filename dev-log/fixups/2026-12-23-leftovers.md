@@ -1,6 +1,6 @@
 # Fix-up 2026-12-23-leftovers
 
-This fix-up of the release 5abdd7f231 repaired what the release had left over, brought the starts of programs near Linux's, and took the one big lock out of the kernel. It reached the LENOVO in eighteen installs on 23 and 24 December 2026, numbered to the nineteenth, since the sixth was never installed. This file is the record of the whole: what changed, what was tested and what was not. Each install has a record with its whole digests, its checks and who read it, and each piece of the lock's removal has a page in [94-big-lock](../94-big-lock/plan.md). Times are UTC+6.
+This fix-up of the release 5abdd7f231 repaired what the release had left over, brought the starts of programs near Linux's, and took the one big lock out of the kernel. It reached the LENOVO in eighteen installs on 23 and 24 December 2026, numbered to the nineteenth, since the sixth was never installed, and in one more on 25 December, the twenty-first, since the twentieth was built and not installed. This file is the record of the whole: what changed, what was tested and what was not. Each install has a record with its whole digests, its checks and who read it, and each piece of the lock's removal has a page in [94-big-lock](../94-big-lock/plan.md). Times are UTC+6.
 
 No suite and no review has run on any of it, by the rule for a fix-up. The section [Not checked](#not-checked-owed-to-the-next-end) is what the next end owes.
 
@@ -28,6 +28,7 @@ BASE is `c3f9fc4215`, master after the release. From there to `7c843e1bb7` there
 | [seventeenth](2026-12-24-nineteenth.md#the-seventeenth-and-the-eighteenth-install) | 10:52 | `5c358cd652` | `b2c8beb03d` | `26902403799b` | `k5hvs62b` |
 | [eighteenth](2026-12-24-nineteenth.md#the-seventeenth-and-the-eighteenth-install) | 12:05 | `1772d1a360` | `767e3375c2` | `b0e315086792` | `847qziig` |
 | [nineteenth](2026-12-24-nineteenth.md) | 21:47 | `7c843e1bb7` | `06f1eddb77` | `51d73722785a` | `z3c1raab` |
+| [twenty-first](#the-second-round) | 25 December, 14:21 | `c6294dd20f` | the same | `57689818e194` | `ryz3106h` |
 
 * The sixth was a kernel tried for one start.
 * The fourth and every later part is a kernel alone, but for one program, `rach2-read-ahead`, in the eighth.
@@ -155,7 +156,83 @@ Stops and waits without an end:
 | * A read of a wired card's counts beside its unbind called address 0. The eighteenth has it | `c24fe8b716` | nineteenth |
 | A power off waited for ever for a lock that a stopped processor held; forced, not met | `b043fff30b` | nineteenth |
 
+## The second round
+
+The twenty-first install, on 25 December, repairs most of what the nineteenth left open, and adds three things a user meets. It is `aa7334cee3..c6294dd20f` of master, 50 commits. Its values, its walk and its way back, the nineteenth's system, are in [release-system.md](../92-apps/release-system.md#the-twenty-first-install).
+
+New for a user:
+
+* Unity lists VS Code and Rider as its external editors: `b989950d1f`.
+* The lock screen shows the desktop's wallpaper: `d6d403622a`. A display without a setting of its own shows Rach2's: `66e0dac390`.
+* A USB camera that streams over a bulk endpoint goes on: `ce923ba135`.
+
+Repaired, of what the nineteenth's list named:
+
+| What could happen | Repaired by |
+|---|---|
+| A record of `/dev/vhost-net` was used after it was freed | `b9723a76e9` |
+| A disk was let go of only at the next change of the mounts, and a `sync` that waited for a FUSE server held an unmount for good | `ab4ed3aa6d`, `2ffaef86b7` |
+| A `creat`, `sync` or `fsync` waited for seconds beside a program that changes sizes without a pause | `5afbd05912`, `4471eac228`, `4517eae38d` |
+| A name below a bind mount was not found, or `getcwd` gave the old path, after a rename above it | `a193e343ca`, `2ad2b55444`, `ce3b342e5e` |
+| A link whose text ends in a slash opened a plain file | `68f223174a` |
+| The record of a boot in pstore was left garbled or empty | `2d32056634` |
+| A timer aimed at a thread that had ended signalled the process | `d18a8b74b9` |
+| `PTRACE_INTERRUPT` of an ended thread answered `ESRCH`, and `epoll_wait` with no time to wait missed ready events | `1799c2504b`, `fdb4416819` |
+| `ping` failed in a container, since raw, ping and packet sockets did not go by their own network namespace | `588b52f9ef`, `5eee5c8078` |
+| A page directory walked the table of frames three times | `49dd0a22cf` |
+| The record of a CONNECT was freed twice, a reset of the ath9k was lost, and two rare faults of the i915's batches | `e2ec784029`, `88978e8e91`, `5b4083fc32`, `e99b966993` |
+
+The end review of milestone 95 reads this fix-up too, and found faults in memory that a program or a file could lose data by. These went into the kernel before the install:
+
+| What could happen | Repaired by |
+|---|---|
+| Reclaim, with swap on, kept a page that its owner had freed, which another program could have by then. The nineteenth has it, and the eighteenth has not | `ff8d026b0a`, `c6294dd20f` |
+| A page came back from swap with older bytes | `4ff1f0e49d` |
+| A merged fence, or a part of one, was used after it was freed | `b69d5df55a`, `01b3e15fcd` |
+| The removal of a directory on a FUSE mount damaged the kernel's memory, and a partial write there brought old bytes back | `2518d5da10`, `7aa8ce3818`, `6511a1ef22` |
+
+Checked:
+
+* The host tests of `swap.c` and of the fences have rows that fail without these repairs and pass with them. The kernels for x86-64, i686 and the lock checker link.
+* The installation was walked whole by UEFI in a guest with this kernel, and `e2fsck` found nothing on either volume.
+* The repairs of swap had a second reader each. The first of them was found wanting so, and `c6294dd20f` completes it.
+* On the LENOVO, by the manager: the trial start, the start after the install and the last one passed all checks of `rach2-health`, `e2fsck -fn` found nothing on `/data` and the root's volume, no unit failed, and the root image has no hole.
+
+Not checked: the suites; the desktop of the installed system after a sign-in, its lock screen among it; `try` and `untry`; the 19 power cuts of the install; and any long load on the LENOVO, swap under a shortage of memory among them.
+
+### Open in the installed system
+
+As of `c6294dd20f`. A commit named here is on `milestone/95-ext4` and goes out with that milestone.
+
+Files and disks:
+
+* **Two cases of `git` and a power cut** stay as the list [below](#found-and-not-repaired-here) has them, and so does the deleted file above 48 KiB that may be back cut short.
+* **A directory above 48 KiB that grows just before a power cut** can keep a block of zeros past its end. No name is lost. The check at the start after next then stops, `/data` is mounted read-only, and `e2fsck -f -y` from recovery mends it. By reading; repaired by `1eada00b51`.
+* **A file closed for the last time while its volume is shut down or remounted read-only** can miss its last times, size or blocks. By reading; `79a745261d`.
+* **A swap file on ext2,** not a swap partition, can have old bytes put over a page when the file's blocks are smaller than a page; `7e6ba102a3`.
+* **Access lists (ACLs) on ext2 are ignored,** and `setfacl` fails: a list that Linux gave a file does not shut out whom it names; `9435b305b1`.
+* **A full `/data` can make the root read-only** where the root image has holes. The LENOVO's has none; `2a295ab6da`, `ded0472ed8`.
+* **A damaged disk from elsewhere** that gives a file an impossible size can lose blocks when the file is cut; `06eb762e17`, `66632a39a1`.
+* **An `fsync` through an overlay** can report again an error that was reported before, and the record of a FUSE mount can go too early at its unmount; `3a6271e7dc`, `85996306fb`.
+
+Waits and stops, none of which mixes or damages a file:
+
+* A removal through an overlay while root remounts the volume below it can wait for ever; `debb39fbce`.
+* In rare moments a listing of `/dev`, a wait on an epoll set and a close by io_uring's worker can hold up other programs or the machine, and two mounts can stay busy; `4d894b2247`, `651e6e3ae6`, `ca48dd457c`, `86e595d724`, `6737d36304`.
+* Taking the Intel card from its driver, which only root does, can wait until a restart, and a VFIO device can stay held after its last close; `b927d40e18`, `033a132d0d`, `4d15dc0e8d`.
+* Two faults of the threads' records need a processor that stands still at one place, as a virtual machine's may; `85751fca2a`, `51fe25682f`.
+* A core dump of a program with a very large mapping holds a processor for minutes; `be513a747a`.
+* QEMU's poll of a signalfd by io_uring is refused, so that it asks again without end; `d67612a557`. This is the likely cause of the two guests that stopped on 23 December (#6923), which is not proved.
+
+Memory and the rest:
+
+* In a rare case a page that many share can be written for all of them, or be given back too early; `499604ecd5`.
+* The undo of several operations of one `semop` on one semaphore can come out wrong; `b5024dcf2e`.
+* TCP does not report urgent data.
+
 ## Checked
+
+This section and the two after it are of the nineteenth install. What the second round changed of them is [above](#the-second-round).
 
 On the last head, `7c843e1bb7`, and those just below it. Between `334f344b5` and it only `i915_handoff.c`, `netdev.c`, `syscall_net.c`, tests and text change.
 
@@ -191,7 +268,7 @@ Over the whole fix-up:
 
 ## Found and not repaired here
 
-As of `7c843e1bb7`. The first four matter most.
+As of `7c843e1bb7`. The first four matter most. The second round repaired all but the guests that stopped, the two cases of `git`, the file above 48 KiB and TCP's urgent data.
 
 * **A record of `/dev/vhost-net` can be used after it is freed,** which can stop the kernel. A local program can reach it; no ordinary use of virtual machines does. Found by reading (loop v, #6975) and forced on the three kernels, wrong without the repair and right with it: `00668ee605` on `later/tap-gone`, the first commit of the next version.
 * **A guest on the testing host stopped twice on 23 December,** at 19:20 and 21:47, and nobody knows why (#6923). The likelier cause is QEMU, which can sleep over a request of its guest; that is not proved. The one hang found in the kernel, at a power off, was forced and is repaired by `b043fff30b`, but neither guest could well reach it ([power-off-stop.md](../94-big-lock/power-off-stop.md)).
@@ -228,7 +305,6 @@ None of these is in `later/lock-out`.
 
 | Branch or commit | What it has |
 |---|---|
-| `later/tap-gone`, `00668ee605` | the repair of vhost-net's record, above |
 | `later/fourth-tests`, `b30b622d7e` to `182789a36d` | four sets of ext2cut cases, on backups, replaced directories, deep directories and saved names, and the random operations on names in the host test of ext2. Its other test commit, the limit of `places`, is in |
 | `later/failed-mark`, `cb99b20d5` | the host test's row that forces the loss by the mark of a failed write |
 | `later/umount-busy`, `c4da59bcf6` | `rach2-gnu` unmounts partition 3 lazily, since a service may hold its copy of the mount for a moment |
