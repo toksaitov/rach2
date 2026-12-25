@@ -189,7 +189,7 @@ No saved file was lost or changed. The plug was pulled six times, and each start
 | Inkscape refused | | 24 s |
 
 * The start of 15.6 s fell in a minute when the host's load was 20 on its 10 processors. The kernel had replayed 343 and 49 transactions by 0.8 s, and the login window was up at 6.0 s of the boot.
-* The first cut of E4 came with no copy under way, by the tester's mistake, and the step was done again. The cut in the copy left nothing of it; the one in the installation came when 15 of 26 packages were there, the second try fetched the other 12, and all 225 paths of the account's profile have the contents that Nix has on record.
+* The first cut of E4 came with no copy under way, by the tester's mistake, and the step was done again. The cut in the copy left nothing of it; the one in the installation came when Nix counted 15 of 26 packages as copied. The second try found 14 of them and fetched the other 12, and all 225 paths of the account's profile have the contents that Nix has on record.
 * The thorough check was not timed, since it waited for the answer.
 * Two things are the programs' own and no fault of the system: Thunar's progress window covers half of its question about the space, and Mousepad's error window has no button and closes with Escape.
 
