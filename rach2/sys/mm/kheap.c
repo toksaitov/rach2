@@ -83,7 +83,8 @@ static uint32_t *page_bits;
 static uint32_t low_free;
 static uint32_t high_free;
 static uint32_t pages_held;
-static size_t large_bytes;                  /* asked for by the large objects in use */
+static volatile int refused; /* a request found no run since `kheap_refused` cleared it */
+static size_t large_bytes;   /* asked for by the large objects in use */
 static uint32_t class_pages[KHEAP_CLASSES]; /* pages carved into each class */
 static uint32_t class_out[KHEAP_CLASSES];   /* blocks off their pages: in use or on a stack */
 /* A class's pages with no block in use, which stay on its list of pages
@@ -348,6 +349,17 @@ static void hold_pages(uint32_t count)
     }
 }
 
+/** Note that the region has no run for a request, and have kswapd's watch look
+ * at the next tick, which takes buffers back from the cache for it
+ * (`kheap_refused`). `heap_lock` is held. */
+static void run_refused(void)
+{
+    if (!refused) {
+        refused = 1;
+        mem_watch_low();
+    }
+}
+
 /** Map `count` fresh frames at the run starting at `page` and mark them
  * taken: 0, or -1 when the frames ran out, with what was mapped unmapped
  * again. `heap_lock` is held. */
@@ -465,6 +477,7 @@ void kheap_init(size_t bytes)
     k_memset(kept_runs, 0, sizeof(kept_runs));
     lazy_runs = 0;
     lazy_pages = 0;
+    refused = 0;
     k_memset(class_pages, 0, sizeof(class_pages));
     k_memset(class_out, 0, sizeof(class_out));
     k_memset(class_spare, 0, sizeof(class_spare));
@@ -479,6 +492,16 @@ void kheap_init(size_t bytes)
 uint32_t kheap_region_pages(void)
 {
     return heap_pages;
+}
+
+int kheap_refused(int clear)
+{
+    int was = refused;
+
+    if (clear) {
+        refused = 0;
+    }
+    return was;
 }
 
 uint32_t kheap_lacks(uint32_t share)
@@ -789,6 +812,9 @@ static void *pages_or_null(uint32_t count, uintptr_t *phys, int quiet)
     }
     page = take_pages(count);
     if (page >= heap_pages) {
+        if (!quiet && find_run(count) >= heap_pages) {
+            run_refused();
+        }
         spin_unlock_irqrestore(&heap_lock, flags);
         if (!quiet && short_may_log(&st)) {
             klog(KLOG_ERR, "kheap", "%d pages: no room or no frame" HEAP_STATE_FMT, (int)count,
@@ -971,6 +997,9 @@ void *kalloc_guarded(uint32_t count)
         guard = guarded_take(count);
     }
     if (guard >= heap_pages) {
+        if (find_run(count + 1u) >= heap_pages) {
+            run_refused();
+        }
         spin_unlock_irqrestore(&heap_lock, flags);
         if (short_may_log(&st)) {
             klog(KLOG_ERR, "kheap", "%d pages and a guard: no room or no frame" HEAP_STATE_FMT,

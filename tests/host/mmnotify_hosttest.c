@@ -140,6 +140,13 @@ uint32_t kheap_lacks(uint32_t share)
     return 0;
 }
 
+/** The heap has refused nothing. */
+int kheap_refused(int clear)
+{
+    (void)clear;
+    return 0;
+}
+
 /** Nothing, from a cache that holds no page. */
 uint32_t filecache_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *same)
 {

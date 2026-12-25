@@ -82,6 +82,12 @@ uint32_t kheap_region_pages(void);
  * from any context. */
 uint32_t kheap_lacks(uint32_t share);
 
+/** Whether the region has refused a request for want of a run of free pages
+ * since this was last asked with `clear`, which forgets it: the pages free may
+ * be many and none beside another. A reading without the heap's lock, from any
+ * context. */
+int kheap_refused(int clear);
+
 /** Give back what `kmalloc` or `kzalloc` returned; NULL is accepted and
  * ignored. A pointer outside the region, in a page without the header or
  * into the middle of a block, and a block that is free already, is logged

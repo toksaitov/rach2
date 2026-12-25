@@ -763,6 +763,44 @@ static void watch_rows(void)
     CHECK(watch_asks == 4, "a page given back asks for none");
 }
 
+/** A region with many pages free and no three beside each other: a request of
+ * three is refused and notes it for kswapd, with one look asked for until the
+ * note is taken, and so is a kernel stack's. One that asks quietly, one the
+ * region has a run for and no frames, and one that is met note nothing. */
+static void refused_rows(void)
+{
+    unsigned n, i;
+    void *run;
+
+    kheap_init(SMALL_REGION);
+    n = take_singles();
+    for (i = 0; i < n; i += 2) {
+        kfree_pages(singles[i], 1);
+    }
+    CHECK(kheap_refused(1), "a region filled to its last page notes the refusal");
+    watch_asks = 0;
+    CHECK(kheap_lacks(KHEAP_LOW_SHARE) == 0 && kalloc_pages_try(3, 0) == 0 && !kheap_refused(0) &&
+              watch_asks == 0,
+          "a quiet request that finds no run in a half empty region notes nothing");
+    CHECK(kalloc_pages(3, 0) == 0 && kheap_refused(0) && watch_asks == 1,
+          "a request of three pages notes that there is no run");
+    CHECK(kmalloc(2 * PAGE_SIZE) == 0 && watch_asks == 1, "a second asks for no other look");
+    CHECK(kheap_refused(1) && !kheap_refused(0), "and the note is taken once");
+    CHECK(kalloc_guarded(4) == 0 && kheap_refused(1) && watch_asks == 2,
+          "a kernel stack that finds no run notes it");
+    for (i = 1; i < n; i += 2) {
+        kfree_pages(singles[i], 1);
+    }
+    settle();
+    run = kalloc_pages(3, 0);
+    CHECK(run != 0 && !kheap_refused(0), "a run that is had notes nothing");
+    kfree_pages(run, 3);
+    settle();
+    frame_limit = frames_out + 2;
+    CHECK(kalloc_pages(3, 0) == 0 && !kheap_refused(0), "and neither does a want of frames");
+    frame_limit = 0xffffffffu;
+}
+
 #define MASS_BLOCKS 240000u
 
 /** Free every other block first, so many pages have free blocks when the
@@ -1129,6 +1167,7 @@ int main(int argc, char **argv)
     size_rows();
     region_rows();
     watch_rows();
+    refused_rows();
     stack_rows();
     last_block_rows();
     mark_rows();

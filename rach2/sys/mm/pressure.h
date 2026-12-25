@@ -462,6 +462,17 @@ void mem_high_return(void);
  */
 uint32_t mem_reclaim_cache(uint32_t want);
 
+/**
+ * Take a batch of clean buffers back from the buffer cache, whose pages are
+ * the kernel heap's, for a caller whose request the heap has just refused and
+ * who asks again after it, as Linux's allocator reclaims directly before it
+ * fails. The heap itself never does, since a request may come under any lock.
+ * Returns the buffers given back, 0 when the cache has none past those it
+ * keeps (`bcache_heap_spare`). Writes nothing and does not sleep. With no
+ * spinlock held.
+ */
+uint32_t mem_heap_room(void);
+
 /** Register the controller's charges at boot, and make the frame
  * allocator's table of the charge of each frame. Returns 0 or -ENOMEM. */
 int mem_charge_register(const struct mem_charge_ops *ops);

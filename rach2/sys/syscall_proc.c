@@ -114,12 +114,16 @@ extern char stack[];
  * QEMU can retain code translations in reused frames. Clear every page
  * so translations outside the used part of the stack cannot keep stack
  * stores on its slow write path. Clearing also leaves the child nothing
- * of the stack's previous owner.
+ * of the stack's previous owner. A heap with no run for a stack is asked again
+ * after each batch of clean buffers given back (`mem_heap_room`).
  */
 uintptr_t kstack_alloc(void)
 {
-    void *base = kalloc_guarded(KERNEL_STACK_SIZE / PAGE_SIZE);
+    void *base;
 
+    do {
+        base = kalloc_guarded(KERNEL_STACK_SIZE / PAGE_SIZE);
+    } while (base == NULL && mem_heap_room() != 0);
     if (base != NULL) {
         k_memset(base, 0, KERNEL_STACK_SIZE);
     }

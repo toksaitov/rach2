@@ -49,6 +49,7 @@ void *kalloc_pages(uint32_t count, uintptr_t *phys);
 void kfree_pages(void *pages, uint32_t count);
 void *kalloc_guarded(uint32_t count);
 void kfree_guarded(void *pages, uint32_t count);
+uint32_t mem_heap_room(void);
 void *k_memset(void *dst, int c, size_t n);
 int kstack_overrun_pid(uintptr_t addr);
 int k_panic_reading(void);
@@ -65,6 +66,10 @@ int k_panic_reading(void)
 #include "kstack.inc"
 
 char stack[KERNEL_STACK_SIZE];
+
+/* The batches of buffers the cache can give an empty heap, after the last of
+ * which the heap has pages again. */
+static uint32_t rooms;
 
 static int fails, heap_empty;
 /* The page counts of the last plain and guarded allocations and guarded
@@ -121,6 +126,16 @@ void *kalloc_guarded(uint32_t count)
 {
     guarded_asked = count;
     return code_pages(count);
+}
+
+/** A batch of the buffer cache's pages for the heap, while `rooms` has one. */
+uint32_t mem_heap_room(void)
+{
+    if (rooms == 0) {
+        return 0;
+    }
+    heap_empty = --rooms != 0;
+    return 1;
 }
 
 /** Record a free whatever it names, and free only the pages the heap gave
@@ -205,6 +220,13 @@ int main(void)
           "the boot stack's top gives nothing back");
     heap_empty = 1;
     check(kstack_alloc() == 0, "a heap with no pages gives no stack");
+    rooms = 2;
+    base = kstack_alloc();
+    check(base != 0 && rooms == 0 && dirty_bytes(base) == 0,
+          "one whose pages the buffer cache gives back a batch at a time does");
+    if (base != 0) {
+        kstack_free(base + KERNEL_STACK_SIZE);
+    }
     overrun_rows();
     if (fails) {
         printf("kstack: result: fail: %d rows\n", fails);

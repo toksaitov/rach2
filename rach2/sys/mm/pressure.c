@@ -1754,8 +1754,9 @@ static uint64_t reclaim_churn(struct churn_seen *seen)
 #define HEAP_TICKS (TICK_HZ / 10u)
 static uint64_t heap_next;
 
-/** Whether the kernel heap's region is nearly full while the buffer cache,
- * whose pages come from it, has some to give. The free frames say nothing of
+/** Whether the kernel heap's region is nearly full, or has refused a run of
+ * pages (`kheap_refused`), while the buffer cache, whose pages come from it,
+ * has some to give. The free frames say nothing of
  * it: the region is an eighth of memory, and the cache may hold half of it
  * while a request of the heap is refused. With nothing past what the cache
  * keeps (`bcache_heap_spare`) no wake of kswapd helps the heap, and kswapd,
@@ -1764,7 +1765,7 @@ static uint64_t heap_next;
  * where it otherwise sleeps. */
 static int heap_short(void)
 {
-    return kheap_lacks(KHEAP_LOW_SHARE) != 0 && bcache_heap_spare() != 0;
+    return (kheap_lacks(KHEAP_LOW_SHARE) != 0 || kheap_refused(0)) && bcache_heap_spare() != 0;
 }
 
 /** Wake kswapd for the kernel heap when it is short. Whether it was, which
@@ -1802,6 +1803,7 @@ static void heap_balance(void)
     if (!heap_short()) {
         return;
     }
+    (void)kheap_refused(1);
     k_memset(&ask, 0, sizeof(ask));
     ask.can_write = 1;
     while ((want = kheap_lacks(KHEAP_ROOM_SHARE)) != 0 && (spare = bcache_heap_spare()) != 0) {
@@ -1815,6 +1817,25 @@ static void heap_balance(void)
         }
         sched_give_way();
     }
+}
+
+/* The buffers `mem_heap_room` asks for at a time. */
+#define HEAP_ROOM_BATCH 128u
+
+uint32_t mem_heap_room(void)
+{
+    struct reclaim_ask ask;
+    uint32_t spare = bcache_heap_spare(), freed;
+
+    if (spare == 0) {
+        return 0;
+    }
+    k_memset(&ask, 0, sizeof(ask));
+    ask.scan = bcache_resident();
+    freed =
+        source_ask(&cache_sources[0], spare < HEAP_ROOM_BATCH ? spare : HEAP_ROOM_BATCH, 0, &ask);
+    batch_count(0, freed, ask.scanned);
+    return freed;
 }
 
 static void stall_act(void);
