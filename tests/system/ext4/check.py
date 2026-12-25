@@ -4,15 +4,16 @@ or ext4, each replayed three ways and judged, and volumes that Linux and Rach2
 write and read in turn.
 
 A case boots Linux, or Rach2 when its name begins with `rach2-`, with the
-program of the ext2cut suite as process 1 and a fresh volume of 64 MiB behind QEMU's
-blklogwrites driver, which logs each write and each flush. The program runs
+program of the ext2cut suite as process 1 and a fresh volume of 64 MiB behind
+QEMU's blklogwrites driver, which logs each write and each flush. The program runs
 one of its loads, names on the console what it has synced and what it is about
 to change, unmounts the volume and powers off. e2fsck -fn must then find the
 volume clean, and cuts.py cuts the log and judges each cut.
 
 The volumes have the features that mke2fs gives ext3 and ext4 by default, with
-blocks of 4 KiB, inodes of 256 bytes and a journal of 1024 blocks, the
-smallest, so that a load of a few seconds fills it and goes round it.
+blocks of 4 KiB, or of 1 or 2 KiB in a case whose name ends in -1k or -2k,
+inodes of 256 bytes and a journal of 1024 blocks, the smallest, so that a load
+of a few seconds fills it and goes round it.
 
 Usage: python3 -I tests/system/ext4/check.py --list
        python3 -I tests/system/ext4/check.py [--keep] [--patient]
@@ -46,7 +47,8 @@ volumes, the notes and the console, from which `cuts.py --seed S DIR` cuts
 again.
 
 A run whose log does not show what its case forces is made again, TRIES in all.
-A load is cut at up to 1000 points, `runtime` at 6000, or at --cuts of them.
+A load is cut at up to 1000 points, `runtime` at 6000, one on small blocks at
+SMALL_CUTS, or at --cuts of them.
 --replay names the program that replays each cut beside e2fsprogs, in place of
 Rach2's own, the host test of its replay; `model` is the model of journal.py,
 in which the faults are built.
@@ -167,6 +169,17 @@ LOADS = {
 OURS = ("upon", "ops-pressure", "writing", "naming", "runs", "stranger")
 # Those of them that need a file with an extent tree.
 TREES = ("writing", "naming", "runs")
+# The bytes of a block that the end of a case's name asks for, where they are
+# not 4096, and the loads that are cut so, up to SMALL_CUTS times each: those
+# that change every kind of block and those that force what a journal does with
+# one, and of Linux's the ones whose journal holds the most for Rach2's replay.
+SMALL = {"-1k": 1024, "-2k": 2048}
+SMALL_CUTS = 400
+PARTS = {
+    "linux": ("ops-1k", "revoke-1k", "full-1k"),
+    "rach2": ("again-1k", "ops-1k", "revoke-1k", "full-1k", "half-1k", "tail-1k", "rest-1k",
+              "writing-1k", "naming-1k", "ops-2k", "revoke-2k", "full-2k"),
+}
 # The loads that force the faults of `faults`, each with those it forces.
 FAULTY = {"revoke": ("revoke",), "full": ("commit", "flush1", "flush2")}
 # The kinds of a request that FS-fails-KIND fails, each with the number of
@@ -272,17 +285,26 @@ def boot(work, how, writer, words, shape, disk=None):
 
 
 def parts(name):
-    """The system that writes in case `name`, its file system and its load."""
+    """The system that writes in case `name`, its file system and its load,
+    without what the name says of the blocks."""
     writer = "rach2" if name.startswith("rach2-") else "linux"
     fs, load = name[len("rach2-") if writer == "rach2" else 0:].split("-", 1)
-    return writer, fs, load
+    return writer, fs, load[:-3] if load[-3:] in SMALL else load
+
+
+def shape_of(name):
+    """The shape of case `name`: SHAPE, what its load changes of it, and the
+    blocks that the end of its name asks for."""
+    shape = dict(SHAPE, **LOADS.get(parts(name)[2], ("", {}))[1])
+    if name[-3:] in SMALL:
+        shape.update(block=SMALL[name[-3:]], cuts=min(shape["cuts"], SMALL_CUTS))
+    return shape
 
 
 def record(name, work, how):
     """Make the volume of case `name` in `work` and run its load on it."""
     writer, fs, load = parts(name)
-    words, own = LOADS[load]
-    shape = dict(SHAPE, **own)
+    words, shape = LOADS[load][0], shape_of(name)
     if writer == "rach2":
         shape["old"] = 1
     words += " cut.fs=%s cut.seed=%d" % (fs, how["seed"])
@@ -355,7 +377,7 @@ def run_faults(name, work, how):
     for load, faults in FAULTY.items():
         part = os.path.join(work, load)
         os.mkdir(part)
-        cuts = budget(load, how)
+        cuts = how["cuts"] or SHAPE["cuts"]
         status, last = attempt(name[:-len("faults")] + load, part, how, cuts)
         if status != 0:
             raise Failed("%s, with no fault: %s" % (load, last))
@@ -517,14 +539,9 @@ def run_case(name, work, how):
     if name.endswith("-mounts"):
         run_mounts(name, work, how)
         return
-    status, last = attempt(name, work, how, budget(parts(name)[2], how), how["fault"])
+    status, last = attempt(name, work, how, how["cuts"] or shape_of(name)["cuts"], how["fault"])
     if status != 0:
         raise Failed(re.sub(r"^cuts: (fail: )?", "", last))
-
-
-def budget(load, how):
-    """The most cuts of `load`: those that --cuts asks for, or its own."""
-    return how["cuts"] or dict(SHAPE, **LOADS[load][1])["cuts"]
 
 
 def room(name, jobs):
@@ -536,7 +553,7 @@ def room(name, jobs):
         return trees.room(name)
     if name.endswith("-damage"):
         return damage.room()
-    mib = dict(SHAPE, **LOADS.get(parts(name)[2], ("", {}))[1])["mib"]
+    mib = shape_of(name)["mib"]
     return mib * 3 + ext2cut.LOG_MIB + jobs * mib * (VOLUMES + WAITING)
 
 
@@ -554,7 +571,10 @@ def names():
     grown = [who + "%s-trees" % fs for fs in trees.SHAPES for who in ("", "rach2-")]
     grown += ["ext4-crowd", "rach2-ext4-crowd", "ext4-wide", "rach2-ext4-wide",
               "rach2-ext4-damage"]
-    return own + faults + turns + grown + ["rach2-" + name for name in own] + ours
+    small = ["%s%s-%s" % (who, fs, load) for who, system in (("", "linux"), ("rach2-", "rach2"))
+             for load in PARTS[system] for fs in ("ext3", "ext4")
+             if fs == "ext4" or load[:-3] not in TREES]
+    return own + faults + turns + grown + ["rach2-" + name for name in own] + ours + small
 
 
 def members(name):

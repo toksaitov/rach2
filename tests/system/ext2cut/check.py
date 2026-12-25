@@ -278,9 +278,10 @@ SHAPE = {"memory": 256, "cpus": 2, "queue": 0, "bus": "virtio", "volume": "root"
 
 # The load of ops.c: four processes of 300 operations each, with 300 and 600
 # names more in two of its directories, which then take 2 and 3 blocks, and
-# the frees ext2 keeps at its end (`coda`); and the same processes moving
-# synced files alone.
+# the frees ext2 keeps at its end (`coda`); fewer of all of them; and the same
+# processes moving synced files alone.
 OPS = "cut.load=ops cut.procs=4 cut.ops=300 cut.fill0=300 cut.fill1=600 cut.coda"
+FEW_OPS = "cut.load=ops cut.procs=4 cut.ops=20 cut.fill0=60 cut.fill1=120 cut.coda"
 MOVES = ("cut.load=ops cut.procs=4 cut.ops=200 cut.only=create,fsync,movenew,link,unlink,"
          "replace,rename,overdir,mkdir,rmdir,sync")
 
@@ -317,6 +318,16 @@ CASES = {
                {"mib": 16, "memory": 96, "cpus": 4}, True),
     "renames-beside": ("cut.load=renames cut.rounds=4 cut.beside=2", {"mib": 16, "cpus": 4},
                        "every"),
+    # On blocks smaller than a buffer of the cache, where each change goes to
+    # the medium by itself: loads made shorter, since each has a flush.
+    "ops-1k": (FEW_OPS, {"volume": "data", "share": 4, "block": 1024}, True),
+    "ops-2k": (FEW_OPS, {"volume": "data", "share": 4, "block": 2048}, True),
+    "closed-1k": ("cut.closed=48", {"mib": 16, "block": 1024}, True),
+    "commits-1k": ("cut.commits=3", {"mib": 16, "git": 32, "block": 1024}, True),
+    "again-1k": ("cut.again=4", {"mib": 16, "block": 1024}, "every"),
+    "truncs-1k": ("cut.load=truncs cut.files=1 cut.room=400", {"mib": 16, "block": 1024}, True),
+    "mapped-1k": ("cut.load=mapped cut.rounds=2 cut.steps=20 cut.leave=512 cut.high=512 "
+                  "cut.taken=50", {"mib": 16, "memory": 96, "cpus": 4, "block": 1024}, True),
 }
 
 # Each case of a volume a cut left: its image beside this script, compressed
