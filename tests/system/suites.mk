@@ -2141,7 +2141,7 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # beside a large copy, a file cut and made longer again and a reserved block
 # written in part on a disk of old bytes, the mark of a journal to replay
 # through mounts and remounts, one process's names in the order of its calls,
-# and a lock wanted inside a transaction in each of 14 ways; written by Linux on
+# and a lock wanted inside a transaction in each of 18 ways; written by Linux on
 # a volume whose writes and flushes QEMU logs, cut at its writes with those
 # after the last flush kept in part, and each cut replayed by Rach2's replay, by
 # e2fsprogs and, one in fifty, by Linux and, one in ten, by Rach2's kernel, and
