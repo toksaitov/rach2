@@ -397,6 +397,8 @@ The search at 771a25e6f9, once all three types were written, found the last ones
 | The installed root and `/data`, judged by the release's acceptance, which refused a root of another type than ext2 or krffs | `tests/system/accept/metal_accept.sh`, its C twin `tests/cases/machine/metal_accept.c` and `tests/system/metal_installed_disks.sh` |
 | `/data` of the LENOVO, mounted or looked for by four checks run there | `tests/native/crysis.sh`, `display.sh`, `gpuvideo.sh` and `keptcopy.sh` |
 | The volumes of the check of the real system, always ext2 | `tests/system/generations/check.py`; they are ext4 now, but for the trial's |
+| The disk of the user test's installed machine, always ext2 | `tests/fixtures/user-test/disk.py`; it is ext4 now |
+| Programs that take ext2's number in `statfs` for ext2's ways. `direntmusl`, `mapmusl`, `tmpfilemusl`, `statxmusl`, `dirprobe`, `mvtest` and `vfsprobe` were run on an ext4 root | `vfsprobe` refused the root, and `direntmusl` asked a directory listed by hashes for byte places |
 
 A list in place of a type, `ext4,ext3,ext2`, is what a shell script and an fstab say. `auto` would have util-linux's `mount` ask `blkid`, and a kernel without ext4 refuse our ext2 volumes.
 
