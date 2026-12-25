@@ -379,7 +379,9 @@ void intel_pps_vdd_work_fn(struct drm_work *work)
     struct drm_i915_private *i915 = to_i915(work->dev);
     struct intel_pps *pps = &i915->display.dp.pps;
 
-    drm_modeset_lock_nointr(work->dev);
+    if (drm_modeset_lock_plugged(work->dev) != 0) {
+        return;
+    }
     intel_pps_vdd_work(i915);
     if (pps->ready && !pps->want_vdd && pps->vdd_off_due != 0) {
         vdd_schedule_off(i915);

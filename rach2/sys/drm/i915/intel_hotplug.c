@@ -399,9 +399,10 @@ void intel_hotplug_work(struct drm_work *work)
     /* The probes reach the device, so the work wakes it, as Linux's poll
      * of a runtime-suspended device does through its detect. */
     i915_rpm_get(i915);
-    drm_modeset_lock_nointr(work->dev);
-    hotplug_work_locked(work);
-    drm_modeset_unlock(work->dev);
+    if (drm_modeset_lock_plugged(work->dev) == 0) {
+        hotplug_work_locked(work);
+        drm_modeset_unlock(work->dev);
+    }
     i915_rpm_put(i915);
 }
 

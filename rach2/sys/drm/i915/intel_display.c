@@ -567,21 +567,19 @@ static void cursor_retire(struct intel_crtc *c)
     }
 }
 
-/** Run cursor_retire until the list is empty, every millisecond. Runs in
- * a driver's work; the commit lock protects the list against cursor
- * updates and teardown. */
+/** Run cursor_retire until the list is empty, every millisecond, or until the
+ * device is unplugged, whose teardown frees the rest. Runs in a driver's work;
+ * the commit lock protects the list against cursor updates and teardown. */
 static void cursor_retire_work(struct drm_work *work)
 {
     struct intel_crtc *c =
         (struct intel_crtc *)((uintptr_t)work - offsetof(struct intel_crtc, cursor_work));
 
-    drm_modeset_lock_nointr(&c->i915->drm);
-    if (c->i915->drm.unplugged) {
-        drm_modeset_unlock(&c->i915->drm);
+    if (drm_modeset_lock_plugged(&c->i915->drm) != 0) {
         return;
     }
     cursor_retire(c);
-    if (c->cursor_retired && !c->i915->drm.unplugged) {
+    if (c->cursor_retired) {
         drm_dev_work_later_ms(&c->i915->drm, work, 1);
     }
     drm_modeset_unlock(&c->i915->drm);

@@ -62,7 +62,8 @@
  * register written under its lock, the display taken down in Linux's
  * order, the commit lock held from the commit to the unplug against a
  * master's commit that waits on it, the GPU reset under the GEM lock
- * before the rings' pages go back, the registers, the GTT and the
+ * before the rings' pages go back, the display works under way ended
+ * without the commit lock, the registers, the GTT and the
  * aperture unmapped before either lock is given back, each ring's status page
  * masked before its page goes, every interrupt masked and the message
  * off, bus mastering off, the function without an owner, the console told
@@ -1183,6 +1184,35 @@ static void (*lock_waiter)(void);
 
 static int gem_depth; /* the GEM lock's takes not yet given back */
 
+/* The display works that end during an unplug, which a row asks for, and how
+ * many of them have. */
+static int works_due, works_ended;
+
+/** Run the display works of `dev`, which has been marked unplugged, each as the
+ * late works' thread that began it before the mark. The commit lock is with
+ * the unplug's thread, and a take that would wait for it stops the test
+ * (mutex_none.c), as the unplug, which waits for the works, would never go
+ * on. */
+static void works_end(struct drm_device *dev)
+{
+    struct drm_i915_private *i915 = to_i915(dev);
+    struct drm_work *works[3];
+    uintptr_t owner = dev->mode_lock.owner;
+    int i;
+
+    works[0] = &i915->display.hotplug.work;
+    works[1] = &i915->display.dp.pps.vdd_work;
+    works[2] = &i915->display.crtc[0].cursor_work;
+    works[2]->fn = cursor_retire_work;
+    dev->mode_lock.owner = 1;
+    for (i = 0; i < works_due; i++) {
+        works[i]->dev = dev;
+        works[i]->fn(works[i]);
+        works_ended++;
+    }
+    dev->mode_lock.owner = owner;
+}
+
 /** As drm.c's, less the nodes and entries this kernel has not: the flag set
  * under the commit lock, the console leaves, the vblanks' waiters go, and
  * the driver's unplug runs. */
@@ -1205,6 +1235,7 @@ void drm_dev_unplug(struct drm_device *dev)
     if (was) {
         return;
     }
+    works_end(dev);
     unplug_begun = 1;
     unplug_gem_held = gem_depth > 0;
     maps_due = unplug_gem_held ? dev : NULL;
@@ -2247,7 +2278,11 @@ static void row_release(void)
     drm_dev_get(held);
     console_clear();
     marks_take(i915);
+    works_due = 3;
     CHECK(driver_write("unbind", CHIP "\n") == 13, "release: unbind taken");
+    CHECK(works_ended == works_due,
+          "release: the display works under way end while the release has the commit lock");
+    works_due = 0;
     CHECK(down_in_order(),
           "release: the backlight, the transcoder, the DDI and the panel's power off in that "
           "order, then the GPU reset");

@@ -46,8 +46,8 @@ void drm_modeset_lock_nointr(struct drm_device *dev)
     mutex_lock(&dev->mode_lock);
 }
 
-/* The readers and writers of a connector's files that wait for the commit
- * lock, each to its next look. */
+/* The readers and writers of a connector's files and the drivers' works that
+ * wait for the commit lock, each to its next look. */
 static wait_queue_t plugged_wq;
 
 /** Whether the tick in `*arg` has come. */

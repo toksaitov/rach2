@@ -1777,11 +1777,11 @@ void drm_modeset_lock_nointr(struct drm_device *dev);
 /**
  * Take the commit lock with signals ignored for a caller that whoever
  * unplugs `dev` waits for, a file of /sys being read or written
- * (`sysfs_remove`): the unplug may run under the lock (`handoff_release`), so
- * the wait ends once `dev` is unplugged. It looks for the lock at each tick,
- * since a mutex's own wait ends only with the mutex. 0, or -ENODEV with the
- * lock not taken for a device that is unplugged, which stays plugged in while
- * the lock is held.
+ * (`sysfs_remove`) or a driver's work (`drm_dev_works_flush`): the unplug may
+ * run under the lock (`handoff_release`), so the wait ends once `dev` is
+ * unplugged. It looks for the lock at each tick, since a mutex's own wait ends
+ * only with the mutex. 0, or -ENODEV with the lock not taken for a device that
+ * is unplugged, which stays plugged in while the lock is held.
  */
 int32_t drm_modeset_lock_plugged(struct drm_device *dev);
 /** Let the commit lock go once, and at the holder's last take wake the
@@ -2003,7 +2003,8 @@ int drm_dev_work_cancel_sync(struct drm_work *work);
 /** Wait until no other thread runs a work of `dev`, which has been marked
  * unplugged, so that none begins after it: for the unplug, whose driver then
  * takes down what the works use, as Linux's drivers cancel each of theirs. The
- * caller holds no lock a work takes. May sleep. */
+ * caller holds no lock a work takes but the commit lock, which a work takes by
+ * `drm_modeset_lock_plugged`. May sleep. */
 void drm_dev_works_flush(struct drm_device *dev);
 
 /* ---- Vblanks, their events and CRCs, in drm_vblank.c ---- */
