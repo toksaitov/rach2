@@ -78,11 +78,13 @@ struct attr {
 };
 
 /* The assertions, a check each, in the order the program makes them. */
-static const char *const assertion_id[] = {
-    "context",         "options",      "create",         "write-unplaced", "read-only",
-    "move-into-place", "open-tree",    "clone",          "recursive",      "move-placed",
-    "setattr",         "setattr-tree", "setattr-busy",   "pick",           "proc",
-    "symlinks",        "mount-root",   "user-namespace", "unprivileged",   "refused"};
+static const char *const assertion_id[] = {"context",        "options",      "create",
+                                           "write-unplaced", "read-only",    "move-into-place",
+                                           "open-tree",      "clone",        "recursive",
+                                           "move-placed",    "setattr",      "setattr-tree",
+                                           "setattr-busy",   "pick",         "proc-unplaced",
+                                           "proc",           "symlinks",     "mount-root",
+                                           "user-namespace", "unprivileged", "refused"};
 
 /** Report one failed check, end the report there, and return 1. */
 static int fail(const char *what)
@@ -525,6 +527,79 @@ static int attributes(void)
     return one_changed() || tree_changed() || picked();
 }
 
+/** Whether `name`, looked up from the directory `dir` opened on the mount
+ * `mnt`, is the file that the path of both gives from the mount's root. */
+static int same_below(int mnt, const char *dir, const char *name)
+{
+    struct stat whole, got;
+    char path[96];
+    int at = openat(mnt, dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int fd = at < 0 ? -1 : openat(at, name, O_PATH | O_CLOEXEC);
+    int same;
+
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    same = fd >= 0 && fstat(fd, &got) == 0 && fstatat(mnt, path, &whole, 0) == 0 &&
+           got.st_ino == whole.st_ino && got.st_mode == whole.st_mode;
+    if (fd >= 0) {
+        close(fd);
+    }
+    if (at >= 0) {
+        close(at);
+    }
+    return same;
+}
+
+/** Whether a file of the proc `mnt`, held by an O_PATH descriptor, opens to be
+ * read by the descriptor's name in that proc, as runc reads the stat of a
+ * container's process. */
+static int opens_again(int mnt)
+{
+    char name[16], got[4] = "";
+    int held = openat(mnt, "1/stat", O_PATH | O_CLOEXEC);
+    int self = openat(mnt, "thread-self", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    int fds = self < 0 ? -1 : openat(self, "fd", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    int fd, read_it;
+
+    snprintf(name, sizeof(name), "%d", held);
+    fd = held < 0 || fds < 0 ? -1 : openat(fds, name, O_RDONLY | O_CLOEXEC);
+    read_it = fd >= 0 && read(fd, got, 3) == 3 && strcmp(got, "1 (") == 0;
+    if (fd >= 0) {
+        close(fd);
+    }
+    if (fds >= 0) {
+        close(fds);
+    }
+    if (self >= 0) {
+        close(self);
+    }
+    if (held >= 0) {
+        close(held);
+    }
+    return read_it;
+}
+
+/** Look names up from the directories of a proc and a sysfs that have no place:
+ * of one letter and of more, below the root, a directory and one in that. */
+static int unplaced(int proc)
+{
+    int fs = fs_open("sysfs", 1), sys;
+    int all = same_below(proc, ".", "uptime") && same_below(proc, "1", "stat") &&
+              same_below(proc, "1/task", "1") && same_below(proc, "1/task/1", "fd") &&
+              same_below(proc, "sys/kernel", "ostype") && opens_again(proc);
+
+    if (fs < 0 || fs_config(fs, CREATE, NULL, NULL, 0) != 0 || (sys = fs_mount(fs, 1, 0)) < 0) {
+        return fail("a sysfs of its own");
+    }
+    all = all && same_below(sys, ".", "kernel") && same_below(sys, "kernel", "mm");
+    close(sys);
+    close(fs);
+    if (!all) {
+        return fail("a name below a directory of a mount with no place");
+    }
+    report_held();
+    return 0;
+}
+
 /** Give a root a proc of its own, as systemd does for a service. */
 static int procs(void)
 {
@@ -533,12 +608,17 @@ static int procs(void)
     if (fs < 0 || !refused(fs_config(fs, SET_STRING, "nosuch", "1", 0), EINVAL) ||
         fs_config(fs, CREATE, NULL, NULL, 0) != 0 ||
         (mnt = fs_mount(fs, 1, ATTR_NOSUID | ATTR_NODEV | ATTR_NOEXEC)) < 0 ||
-        faccessat(mnt, "self/status", R_OK, 0) != 0 || faccessat(mnt, "sys/kernel", R_OK, 0) != 0 ||
-        mkdir(TOP "/proc", 0755) != 0 ||
+        faccessat(mnt, "self/status", R_OK, 0) != 0 || faccessat(mnt, "sys/kernel", R_OK, 0) != 0) {
+        return fail("a proc of its own");
+    }
+    if (unplaced(mnt)) {
+        return 1;
+    }
+    if (mkdir(TOP "/proc", 0755) != 0 ||
         move_mount_to(mnt, "", AT_FDCWD, TOP "/proc", F_EMPTY) != 0 ||
         access(TOP "/proc/self/status", R_OK) != 0 || !shows(TOP "/proc", " - proc ") ||
         close(mnt) != 0 || umount(TOP "/proc") != 0) {
-        return fail("a proc of its own");
+        return fail("a proc of its own in its place");
     }
     close(fs);
     report_held();

@@ -2165,7 +2165,9 @@ static int cwd_outside(const char *cwd)
     return cwd[0] == '/' && cwd[1] == '/';
 }
 
-/** Rebuild a synthetic directory's path on its held mount. */
+/** Rebuild a synthetic directory's path on its held mount, with one slash
+ * before its names below a mount at "/", as one that stands nowhere is: the
+ * caller counts the path's bytes to find the name it puts after them. */
 static int fd_synth_dir_path(fd_entry_t *entry, char *out, uint32_t cap, int *outside)
 {
     struct synth_dir *sd = (struct synth_dir *)entry->priv;
@@ -2177,20 +2179,25 @@ static int fd_synth_dir_path(fd_entry_t *entry, char *out, uint32_t cap, int *ou
     }
     if (sd->view.pidns_ino && entry->ofd && entry->ofd->synth_mnt) {
         struct vfs_mount *mnt = entry->ofd->synth_mnt;
-        const char *place = rcu_dereference(const char, mnt->covered_path);
-        uint32_t prefix = (uint32_t)k_strlen(place);
+        const char *place;
+        uint32_t prefix;
 
+        rcu_read_lock(); /* a move gives the mount another place */
+        place = rcu_dereference(const char, mnt->covered_path);
+        prefix = place[1] == '\0' ? 0 : (uint32_t)k_strlen(place);
         if (prefix + 2 >= cap) {
+            rcu_read_unlock();
             return -ENAMETOOLONG;
         }
         k_memcpy(out, place, prefix);
+        rcu_read_unlock();
         out[prefix] = '/';
         r = procfs_dir_relative(sd, mnt, out + prefix + 1, (int)(cap - prefix - 1));
         if (r < 0) {
             return r;
         }
         if (r == 1 && out[prefix + 1] == '.')
-            out[prefix] = '\0';
+            out[prefix != 0 ? prefix : 1] = '\0';
         return path_in_root_at(out, outside);
     }
     if (procfs_dir_coords(sd, &pid, &tid) != 0)

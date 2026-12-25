@@ -7422,6 +7422,7 @@
         {"assertion_id": "setattr-tree", "checks": "with AT_RECURSIVE every mount of the tree changes its flags and its propagation, and back", "source": "program"},
         {"assertion_id": "setattr-busy", "checks": "a mount open for writing makes the whole change EBUSY and leaves the others as they were", "source": "program"},
         {"assertion_id": "pick", "checks": "fspick changes the size of a mounted tmpfs, leaves the mount's own flags, and does not keep it from its unmount", "source": "program"},
+        {"assertion_id": "proc-unplaced", "checks": "a name of one letter or more, looked up from a directory opened on a proc or a sysfs with no place, is the file its whole path gives, and a file held by O_PATH opens by its descriptor's name in that proc", "source": "program"},
         {"assertion_id": "proc", "checks": "a proc made and read before it has a place serves a root of its own", "source": "program"},
         {"assertion_id": "symlinks", "checks": "a mount with nosymfollow answers ELOOP for a link in the middle and at the end of a path, and readlink reads it", "source": "program"},
         {"assertion_id": "mount-root", "checks": "statx marks the root of a mount, /proc's among them, and no directory below it", "source": "program"},

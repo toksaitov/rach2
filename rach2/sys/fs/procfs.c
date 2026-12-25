@@ -1281,22 +1281,26 @@ static const char *proc_dir_suffix(const struct vfs_mount *mnt, const char *path
 int procfs_dir_name(const struct vfs_mount *mnt, char *path, int cap)
 {
     const char *s = proc_dir_suffix(mnt, path);
-    const char *place = rcu_dereference(const char, mnt->covered_path);
-    size_t base = k_strlen(place), len;
+    const char *place;
+    size_t base, len;
+    int rc = 0;
 
     if (!s) {
         return -ENOENT;
     }
     len = k_strlen(s);
-    if (base + (len != 0) + len >= (size_t)cap) {
-        return -ENAMETOOLONG;
+    rcu_read_lock(); /* a move gives the mount another place */
+    place = rcu_dereference(const char, mnt->covered_path);
+    base = place[1] == '\0' ? 0 : k_strlen(place);
+    if (base + 1 + len >= (size_t)cap) {
+        rc = -ENAMETOOLONG;
+    } else {
+        k_memmove(path + base + 1, s, len + 1);
+        k_memcpy(path, place, base);
+        path[base] = len != 0 || base == 0 ? '/' : '\0';
     }
-    k_memmove(path + base + (len != 0), s, len + 1);
-    k_memcpy(path, place, base);
-    if (len) {
-        path[base] = '/';
-    }
-    return 0;
+    rcu_read_unlock();
+    return rc;
 }
 
 int procfs_dir_relative(const struct synth_dir *sd, const struct vfs_mount *mnt, char *buf, int cap)
