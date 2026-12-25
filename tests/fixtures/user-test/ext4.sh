@@ -5,6 +5,7 @@
 # that the installer fills, and the USB disks that Linux makes and reads back.
 #
 # Usage: ext4.sh make
+#        ext4.sh take DIR
 #        ext4.sh start
 #        ext4.sh prepare
 #        ext4.sh run COMMAND [ARG...]
@@ -22,8 +23,11 @@
 # `make` builds this tree's kernel and system with machine/ext4.nix, makes the
 # machine's disk with disk.py, whose data partition of 16 GiB, root image and
 # fallback are ext4, and the four USB disks, whose volumes and files a small
-# Linux writes (linux/). What an earlier machine wrote is dropped. `start`
-# starts the machine through ../../system/installed-desktop/run.sh and
+# Linux writes (linux/). What an earlier machine wrote is dropped. `take` does
+# it in a second with what `make` left in DIR, another account's perhaps, on
+# which no machine may have been started: the USB disks are copied, and the
+# machine's disk and the stick, which are only read, are links to those in DIR.
+# `start` starts the machine through ../../system/installed-desktop/run.sh and
 # returns at its login window; `prepare` then gives `desktop` a password, kept
 # in build/flow/user-test/passwords or the file that RACH2_PASSWORDS names,
 # and the files of the steps in its home. `run` gives the machine one of
@@ -64,7 +68,7 @@ export RACH2_DESKTOP RACH2_DESKTOP_INSTALLED
 pictures=$top/build/user-test/${RACH2_USER_TEST_ROUND:-round-1}/ext4
 passwords=${RACH2_PASSWORDS:-$top/build/flow/user-test/passwords}
 new=$dir/new
-stick=$top/build/x86_64/images/install-test-stick.img
+stick=$dir/stick.img
 disks="ext2 ext3 ext4 small"
 
 usage()
@@ -211,6 +215,8 @@ do_make()
         build/x86_64/images/installer-test.disk build/x86_64/images/installer-root.ext4 \
         build/x86_64/vendor/e2fsprogs/e2fsck build/x86_64/images/install-test-stick.img \
         krffs/test_authorized_keys
+    rm -f "$stick"
+    cp --sparse=always "$top/build/x86_64/images/install-test-stick.img" "$stick"
     say "build: the system with machine/ext4.nix, and the small Linux"
     nix-build "$top/nix/system" -A toplevel --arg modules "[ $here/machine/ext4.nix ]" \
         -o "$dir/system"
@@ -227,9 +233,34 @@ do_make()
     linux make $disks > /dev/null || fail "Linux made no disks; see $dir/linux.log"
     say "disk: the installed machine"
     RACH2_QEMU_ACCEL=kvm python3 -I "$here/disk.py" -s "$dir/system" -m 16384 "$RACH2_DESKTOP"
+    fresh
+    say "made: start it with: sh $0 start"
+}
+
+# fresh: drop what earlier machines wrote.
+fresh()
+{
     rm -f "${RACH2_DESKTOP:?}/disk.qcow2" "${RACH2_DESKTOP:?}/backing"
     rm -rf "${dir:?}/new"
-    say "made: start it with: sh $0 start"
+}
+
+do_take()
+{
+    ! alive "$RACH2_DESKTOP" || fail "the machine runs; stop it first"
+    ! alive "$new" || fail "the new machine runs; cut it first"
+    from=$(cd "$1" && pwd) || fail "$1: not there"
+    [ "$from" != "$dir" ] || fail "$dir is where the machine goes; name another in RACH2_USER_TEST_EXT4"
+    [ ! -e "$from/machine/disk.qcow2" ] || fail "$from: its machine has been started; make another"
+    mkdir -p "$RACH2_DESKTOP"
+    for name in $disks; do
+        cp --sparse=always "$from/$name.disk" "$dir/$name.disk"
+    done
+    for name in stick.img linux system machine/installed.disk; do
+        [ -e "$from/$name" ] || fail "$from/$name: not made"
+        ln -sfn "$from/$name" "$dir/$name"
+    done
+    fresh
+    say "taken: start it with: sh $0 start"
 }
 
 do_prepare()
@@ -302,12 +333,15 @@ command=${1:-}
 [ "$#" -eq 0 ] || shift
 case $command in
     make | start | prepare | cut | stop) [ $# -eq 0 ] || usage ;;
-    shot | plug | unplug) [ $# -eq 1 ] || usage ;;
+    take | shot | plug | unplug) [ $# -eq 1 ] || usage ;;
     run | look) [ $# -ge 1 ] || usage ;;
 esac
 case $command in
     make)
         do_make
+        ;;
+    take)
+        do_take "$1"
         ;;
     start)
         [ -f "$RACH2_DESKTOP_INSTALLED" ] || fail "no machine in $RACH2_DESKTOP; make one first"
