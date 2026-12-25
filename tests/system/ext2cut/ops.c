@@ -896,17 +896,25 @@ static void op_unlink_link(void)
     obj[k].kind = 0;
 }
 
+/** The bytes of the volume's block. */
+long block_bytes(void)
+{
+    static long bytes;
+    struct statvfs sv;
+
+    if (bytes == 0) {
+        require(statvfs(VOLUME, &sv) == 0, "statvfs");
+        bytes = (long)sv.f_bsize;
+    }
+    return bytes;
+}
+
 /** `len`, or fewer bytes when a link or an attribute of `len` would not fit in
  * one block of the volume beside what else the block holds. */
 long fits(long len)
 {
-    static long most;
-    struct statvfs sv;
+    long most = block_bytes() - 128;
 
-    if (most == 0) {
-        require(statvfs(VOLUME, &sv) == 0, "statvfs");
-        most = (long)sv.f_bsize - 128;
-    }
     return len < most ? len : most;
 }
 

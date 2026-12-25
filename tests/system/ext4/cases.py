@@ -135,7 +135,9 @@ class Revoke(Check):
 
     def windows(self):
         """For each kind of block, the cuts, from and to, at which the old
-        metadata is in the journal and the file's bytes are on the disk."""
+        metadata is in the journal and the file's bytes are on the disk: they
+        end when the block is metadata again, or when the journal's tail
+        passes the transaction that wrote the old."""
         run, history = self.run, self.run.history
         marks = self.told("revoke")
         out = {}
@@ -153,9 +155,11 @@ class Revoke(Check):
                     if not old or not again or not given:
                         continue
                     first = next(k for k in range(given[0], end) if run.entries[k].flush) + 1
-                    last = history.txs[again[0]].commit
-                    if first < last and self.tail(last) is not None and \
-                            self.tail(last) <= history.txs[old[0]].seq:
+                    last = min([history.txs[again[0]].commit] +
+                               [k for k, seq, start in history.tails
+                                if k > tx.commit and
+                                (start == 0 or seq > history.txs[old[-1]].seq)])
+                    if first < last:
                         out[kind].append((first, last))
         return out
 
