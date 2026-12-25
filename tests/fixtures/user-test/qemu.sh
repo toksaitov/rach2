@@ -117,7 +117,8 @@ do_make()
 {
     say "build: the kernel, the system and the disks' parts"
     make -C "$top" ARCH=x86_64 nix-system nix-init rach2 \
-        build/x86_64/images/installer-test.disk build/x86_64/vendor/e2fsprogs/e2fsck \
+        build/x86_64/images/installer-test.disk build/x86_64/images/installer-root.ext4 \
+        build/x86_64/vendor/e2fsprogs/e2fsck \
         build/tests/system/tailscale/tailnet
     say "build: the systems of machine/systems.nix"
     mkdir -p "$top/build/user-test"
