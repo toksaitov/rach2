@@ -26,12 +26,13 @@ import shutil
 import signal
 import subprocess
 import sys
+import unittest.mock
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 TOP = os.path.realpath(os.path.join(HERE, "../../../.."))
 sys.path.insert(0, os.path.dirname(HERE))
 
-from movelib import extfs  # noqa: E402
+from movelib import durable, extfs  # noqa: E402
 from movelib.durable import Record  # noqa: E402
 
 SIZE = 256 << 20
@@ -631,6 +632,34 @@ def struck(bench, _, __):
     case.end()
 
 
+def torn_flush(bench, _, __):
+    """A record of many pieces noted at once goes on after a cut in any of its
+    flushes, whose first page the disk then lacks."""
+    path, head, sizes = f"{bench.top}/torn.record", {"direction": "back"}, []
+    flush = durable.flush
+
+    def seen(fd):
+        flush(fd)
+        sizes.append(os.fstat(fd).st_size)
+
+    with unittest.mock.patch.object(durable, "flush", seen):
+        record = Record(path, head)
+        record.mark("zeroed")
+        record.note({n: f"{n:064x}" for n in range(500)})
+        record.strike(range(500))
+    record.close()
+    raw = read(path)
+    for before, end in zip(sizes, sizes[1:]):
+        if end > before:
+            write(path, raw[:before] + bytes(min(4096, end - before)) + raw[before + 4096 : end])
+            try:
+                Record(path, head).close()
+            except extfs.Refused as e:
+                raise AssertionError(f"a flush of {end - before} bytes: {e}") from e
+            assert read(path) == raw[:before], "the record lost more than its last flush"
+    os.unlink(path)
+
+
 def records(bench, _, __):
     """A record cut short at each byte of its last lines goes on; one that is
     damaged before them is refused; so is a file that changed since."""
@@ -707,6 +736,7 @@ def main():
         jobs += [(copies_read, "", 0)]
         jobs += [(out_again, "", 0)]
         jobs += [(struck, "", 0)]
+        jobs += [(torn_flush, "", 0)]
         jobs += [(unplugged, n, WRITING) for n in ("in", "back")]
         for name in ("in", "back"):
             events, messages = counts(BENCH, name)

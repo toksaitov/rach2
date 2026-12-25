@@ -132,12 +132,12 @@ class Record:
     """What a move has done, on the disk before the next thing is begun.
 
     The first line says what the record is of. Each flush ends before the next
-    lines are written, so a cut can damage the last few alone: what follows
-    the last good line is dropped when it is that short, and any other damage
-    refuses the record.
+    lines are written and has TAIL bytes at most, so a cut can damage the last
+    few lines alone: what follows the last good line is dropped when it is that
+    short, and any other damage refuses the record.
     """
 
-    TAIL = 4096  # more than the lines of one flush
+    TAIL = 4096  # bytes of one flush, at most
 
     def __init__(self, path, head):
         self.path, self.lines, self.pieces, self.marks = path, Lines(), {}, {}
@@ -193,8 +193,17 @@ class Record:
             self.marks[word] = rest
 
     def _add(self, *texts):
+        data = b""
+        for line in (self.lines.seal(text).encode() for text in texts):
+            if len(data) + len(line) > self.TAIL:
+                self._write(data)
+                data = b""
+            data += line
+        self._write(data)
+
+    def _write(self, data):
+        """Append data and flush it."""
         with disk_of(self.path, "the record"):
-            data = "".join(self.lines.seal(t) for t in texts).encode()
             while data:
                 data = data[os.write(self.fd, data) :]
             flush(self.fd)

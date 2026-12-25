@@ -88,7 +88,7 @@ The rehearsal of `/data` at its full size, on 25 December 2026: 137 GiB with 1,4
 ## Interfaces
 
 * **Exit status** of `volmove` and `volmake`: 0 done, 1 stopped, 2 usage, 3 refused.
-* **`out.record`, `in.record`, `back.record`:** a head that names the direction, the source's sum, the disk's serial, the partition's GUID, first sector and length and the number of pieces; then a line for each piece with its sum, once it is on its disk and has been read back, and a mark for each step around them. Every line ends with a sum over all before it, so a torn end is dropped and a changed line is refused.
+* **`out.record`, `in.record`, `back.record`:** a head that names the direction, the source's sum, the disk's serial, the partition's GUID, first sector and length and the number of pieces; then a line for each piece with its sum, once it is on its disk and has been read back, and a mark for each step around them. Every line ends with a sum over all before it, so a torn end, which is 4,096 bytes at most, the length of one flush, is dropped, and a changed line before it is refused.
 * **`copy.mark`:** a JSON object, there once the comparison has ended well: `seal`, the sum of the `old.seal` with which the second copy was compared, and `image` and `copy`, the full names of the two files, which `in` reads again.
 * **`old.seal`, `new.seal`:** what an image is: the sum of each piece, the runs of blocks in use, by the volume's own bitmaps, the sum of those, and the third sector.
 * **`lists/`:** `old.list`, `new.list`, `root-old.list` and `root-new.list`, in `vollist`'s form, one line for each name. They hold every name of the volume and stay in NOTES.
