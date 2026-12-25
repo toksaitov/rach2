@@ -583,6 +583,7 @@ Memory and FUSE:
 
 * A file whose lock somebody else has counts as passed over in the walk for unmapped pages, so a turn of `kswapd` can end early. A write-back rests for reclaim meanwhile. The installed system has no such walk.
 * `memory.high` and `memory.max` do not ask for the pages of a mapped file that no program has in its tables. The installed system has it, and there nothing else asks for them either.
+* A program that serves a FUSE mount and gives the identity of a file still in use there to a new file, with another generation, gets EIO for each look at the new one until the old one is closed. Linux keeps the two apart. The installed system has it.
 * The kernel's lock checker takes the locks of two FUSE mounts, one of which passes through to the other, for one lock taken twice. No lock is wrong there, since a mount passes through only to one that is less deep. The installed system's source has it, but its kernel is built without the checker.
 
 ## Faults of the installed system
@@ -645,7 +646,8 @@ Files and disks:
 | A volume in a file of a FUSE mount could be damaged with no error reported, when the program that serves the mount had failed a write | The next flush of the volume answers with the error | `76034d7b0d` |
 | An append to a file that a FUSE mount passes through to a file below could go over what another program had just added there, also when that file passes through to another in its turn, a write through it could be undone by an older page of a mapping, and an `fsync` could be answered with the bytes in memory alone, or after the disk had refused them | The append goes to the end that the last file below has, all parts of a `writev` as one, the mappings take the write, and the `fsync` puts that file on its disk and tells a failure from before | `5fca88a6c0`, `0324188584`, `ac77a4cae3`, `a1f46b0156` |
 | A program that watched a file heard nothing of what was read and written there through a FUSE mount that passes files through to it | It hears of both | `180b93e219` |
-| After the program that serves a FUSE mount had refused bytes kept in memory for it, the `fsync` of their file could be answered as good, and that of another file fail | The error stays with its file, also when no program has it open, and each open file hears of it once | `8abcf437e4`, `17c4846da8` |
+| After the program that serves a FUSE mount had refused bytes kept in memory for it, the `fsync` of their file could be answered as good, and that of another file fail | The error stays with its file, also when no program has it open, and each open file hears of it once | `8abcf437e4`, `17c4846da8`, `6efe64a8ee`, `e6d4ec16e2` |
+| On a FUSE mount that keeps writes in memory, a file that one program looked up in the moment another closed it could keep an older size, so that its last bytes were hidden and an append went over them | The size is asked for again before the file is used | `b7b9d07fbd` |
 | After a direct read or write on a FUSE mount had told a program that bytes kept in memory were refused, `close` told it again | It is told once | `63f0b78f3d` |
 | A long write at 16 TiB or past it could fail on a FUSE mount that keeps writes in memory | It goes to the program in pieces that it can take | `53814544ac` |
 | After a read across 16 TiB of a file on a FUSE mount, bytes from there could be read as the file's first ones, and a write beside them could put them into the file | Nothing from past 16 TiB is kept in memory | `c8d2d26f81` |
