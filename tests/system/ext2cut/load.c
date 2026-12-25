@@ -1792,32 +1792,56 @@ static void large(void)
     require(close(fd) == 0 && close(other) == 0, "close the large files");
 }
 
+/** Run `tails` of `n` files and then `large`, in a directory of their own. */
+static void sizes(long n)
+{
+    require(mkdir(VOLUME "/size", 0755) == 0, "mkdir");
+    tails(n);
+    large();
+}
+
 /**
- * Run on the mounted volume the load of files that the kernel's arguments
- * name: with `cut.moves=` it is `moves` of that many things; with
- * `cut.places=` it is `places` of that many files; with
- * `cut.closed=` it is `closed` of that many files; with
- * `cut.commits=` it is `commits` of that many commits; with
- * `cut.runtime=` it is `runtime` of that many rounds; with `cut.again=` it
- * is `again` of that many names; with `cut.sizes=` it is `tails` of that
- * many files and `large`; with `cut.saves=` it is `saves` of that many
- * files; with `cut.copy=` it is `copies` with that many saves beside the
- * copy; else `n` directories a round for `rounds` rounds, with `every`
- * between synced files, `per` directories to the directory above, removed
- * from the last back when `cut.back` is given, the files behind lock files in
- * place of the directories when `cut.locks` is, and the temporary files beside
- * them when `cut.mix` is.
+ * Run on the mounted volume each load of files that the kernel's arguments
+ * ask for, `cut.NAME=` with a count, and return how many there were. The host
+ * is told each name first, as in `named_load`.
+ */
+static int counted_loads(void)
+{
+    static const struct {
+        const char *name;
+        void (*run)(long count);
+    } loads[] = {{"moves", moves},     {"places", places},   {"closed", closed},
+                 {"commits", commits}, {"runtime", runtime}, {"again", again},
+                 {"sizes", sizes},     {"saves", saves},     {"copy", copies}};
+    char key[32];
+    long count;
+    size_t i;
+    int ran = 0;
+
+    for (i = 0; i < sizeof(loads) / sizeof(loads[0]); i++) {
+        snprintf(key, sizeof(key), "cut.%s=", loads[i].name);
+        count = opt(key, 0);
+        if (count > 0) {
+            say("ext2cut: load %s\n", loads[i].name);
+            loads[i].run(count);
+            ran++;
+        }
+    }
+    return ran;
+}
+
+/**
+ * Run on the mounted volume the loads of files that the kernel's arguments
+ * name with a count (`counted_loads`); without one, `tree`: `n` directories a
+ * round for `rounds` rounds, with `every` between synced files, `per`
+ * directories to the directory above, removed from the last back when
+ * `cut.back` is given; or `locks`, the files behind lock files in place of the
+ * directories, when `cut.locks` is. The temporary files are beside them when
+ * `cut.mix` is given.
  */
 static void file_load(long n, long rounds, long every, long per)
 {
-    long moved = opt("cut.moves=", 0) + opt("cut.places=", 0);
-    long sized = opt("cut.sizes=", 0);
-    long saved = opt("cut.saves=", 0);
-    long copied = opt("cut.copy=", 0);
-    long set_up = opt("cut.runtime=", 0);
-    long shut = opt("cut.closed=", 0);
-    long committed = opt("cut.commits=", 0);
-    long given = opt("cut.again=", 0);
+    void (*run)(long, long, long, long, int) = tree;
     pid_t mix = -1;
     long r;
 
@@ -1830,33 +1854,12 @@ static void file_load(long n, long rounds, long every, long per)
         if (mix == 0)
             temporary();
     }
-    if (opt("cut.moves=", 0) > 0)
-        moves(moved);
-    if (opt("cut.places=", 0) > 0)
-        places(moved);
-    if (shut > 0)
-        closed(shut);
-    if (committed > 0)
-        commits(committed);
-    if (set_up > 0)
-        runtime(set_up);
-    if (given > 0)
-        again(given);
-    if (sized > 0) {
-        require(mkdir(VOLUME "/size", 0755) == 0, "mkdir");
-        tails(sized);
-        large();
-    }
-    if (saved > 0)
-        saves(saved);
-    if (copied > 0)
-        copies(copied);
-    moved += sized + saved + copied + set_up + shut + committed + given;
-    for (r = 0; moved == 0 && r < rounds; r++) {
+    if (counted_loads() == 0) {
         if (strstr(cmdline, "cut.locks") != NULL)
-            locks(r, n, every, per, strstr(cmdline, "cut.back") != NULL);
-        else
-            tree(r, n, every, per, strstr(cmdline, "cut.back") != NULL);
+            run = locks;
+        say("ext2cut: load %s\n", run == locks ? "locks" : "tree");
+        for (r = 0; r < rounds; r++)
+            run(r, n, every, per, strstr(cmdline, "cut.back") != NULL);
     }
     if (mix > 0)
         end_process(mix, "end the loop");

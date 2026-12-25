@@ -340,6 +340,10 @@ IMAGES = {
     "mount": ("cut-6315-2255.img.xz", 500),
 }
 
+# The loads of files that a case asks for by a count, `cut.NAME=`, as load.c's
+# `counted_loads` has them.
+COUNTED = ("moves", "places", "closed", "commits", "runtime", "again", "sizes", "saves", "copy")
+
 # Each case of a directory's rename cut short: its architecture.
 RENAMES = {"rename_i686": "i686", "rename_x86_64": "x86_64"}
 # The volumes a stop in a rename or in nested mkdirs left, with the damage
@@ -619,6 +623,22 @@ def move_flushes(work):
     return len(at), sum(1 for e in entries[first:last] if e.flush)
 
 
+def require_loads(words, said):
+    """Raise Failed unless the guest that said the lines `said` told the name
+    of each load that the kernel's arguments `words` ask for: a program built
+    before a load was written runs another in its place. The last of several
+    counts holds, as in load.c."""
+    args = dict(word.partition("=")[::2] for word in words.split())
+    if "cut.load" in args:
+        asked = [args["cut.load"]]
+    else:
+        asked = [name for name in COUNTED if int(args.get("cut." + name) or 0) > 0]
+    for name in asked or ["locks" if "cut.locks" in args else "tree"]:
+        if "ext2cut: load " + name not in said:
+            raise Failed("the guest did not run the load %s: its image is older than the case"
+                         % name)
+
+
 def run_case(name, work, kernel, seed, patient, more, changes, jobs, kills, arch="x86_64"):
     """Run case `name` in the directory `work` on `arch`, with the kernel's
     arguments `more` added and the shape's `changes` made; raise Failed on a
@@ -643,10 +663,7 @@ def run_case(name, work, kernel, seed, patient, more, changes, jobs, kills, arch
         make_git(os.path.join(work, "git.img"), shape["git"])
     shutil.copyfile(base, os.path.join(work, "disk.img"))
     said = boot(work, kernel, words, shape, patient, arch=arch, trap=trap)
-    load = re.search(r"\bcut\.load=(\S+)", words)
-    if load and "ext2cut: load " + load.group(1) not in said:
-        raise Failed("the guest did not run the load %s: its image is older than the case"
-                     % load.group(1))
+    require_loads(words, said)
     if "cut.copy=" in words:
         judge_copies(work, said)
     for line in said:

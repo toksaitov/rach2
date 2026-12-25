@@ -340,10 +340,7 @@ def record(name, work, how):
         ext2cut.make_git(os.path.join(work, "git.img"), shape["git"])
     shutil.copyfile(base, os.path.join(work, "disk.img"))
     said = boot(work, how, writer, words, shape)
-    asked = re.search(r"\bcut\.load=(\S+)", words)
-    if asked and "ext2cut: load " + asked.group(1) not in said:
-        raise Failed("the guest did not run the load %s: its image is older than the case"
-                     % asked.group(1))
+    ext2cut.require_loads(words, said)
     ext2cut.run(["e2fsck", "-fn", os.path.join(work, "disk.img")])
 
 
