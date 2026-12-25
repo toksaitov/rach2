@@ -1540,6 +1540,10 @@ OS_REAL_MIB = 47
 endif
 OS_REAL_FREE_KIB = 512
 OS_REAL_WAD_KIB = 4100
+# The sizes in MiB of a disk of os-real and of its partition, for mkdisk.sh: the
+# tree takes 46 MiB on i686 and 48 on x86-64, and the cases that compile and
+# build on such a disk write a few more.
+OS_REAL_DISK_MIB = 64 60
 $(OS_REAL_IMAGE): $(DEMO_CREDS) krffs/manifests/os-real.manifest $(MANIFEST_DEPS_os_real) $(IMAGE_TOOLS) $(MAN_ALL) | preflight krffs rach2 $(MANIFEST_PARTS_os_real)
 	$(MKIMAGE) krffs/manifests/os-real.manifest $@ $(OS_REAL_MIB) $$(($(OS_REAL_FREE_KIB)$(if $(wildcard ports/doom/doom1.wad),, + $(OS_REAL_WAD_KIB))))
 
@@ -1667,11 +1671,11 @@ $(IMAGES_DIR)/etude-recovery.krffs: $(RECOVERY_IMAGE)
 	cp $< $@.tmp && mv $@.tmp $@
 
 # The os-real disk: the same os-real tree, but on a real disk image instead of a
-# RAM-disk module: a 64 MB disk with a 48 MB KRFFS partition at LBA 2048. The
+# RAM-disk module: a 64 MB disk with a 60 MB KRFFS partition at LBA 2048. The
 # partition is larger than the page cache's 16 MiB, so the file system on it is
 # bigger than what the kernel holds in RAM at once.
 os-real-disk: krffs rach2 $(MANIFEST_PARTS_os_real)
-	$(MKDISK) krffs/manifests/os-real.manifest $(OS_REAL_DISK) 64 48
+	$(MKDISK) krffs/manifests/os-real.manifest $(OS_REAL_DISK) $(OS_REAL_DISK_MIB)
 
 # `make rach2-sealed-disk`: the disk the installer writes to a machine and the
 # machine boots from. Its geometry is a contract the builder checks against the

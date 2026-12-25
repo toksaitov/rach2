@@ -148,7 +148,7 @@ ETUDEEXEC_FILES = $(shell find tools/etude tests/native -type d -name __pycache_
                   tests/cases/guest.fpu.json tests/cases/machine.shutdown.json
 $(ETUDEEXEC_DISK): $(DEMO_CREDS) krffs/manifests/os-real.manifest $(MANIFEST_DEPS_os_real) \
                    $(IMAGE_TOOLS) $(MAN_ALL) | preflight krffs rach2 $(MANIFEST_PARTS_os_real)
-	$(MKDISK) krffs/manifests/os-real.manifest $@ 64 48
+	$(MKDISK) krffs/manifests/os-real.manifest $@ $(OS_REAL_DISK_MIB)
 $(ETUDEEXEC_ARCHIVE): $(ETUDEEXEC_FILES)
 	@mkdir -p $(@D)
 	rm -rf $@.d $@.list && mkdir $@.d
@@ -1729,7 +1729,7 @@ $(DOOM_TEST_DISK): krffs/manifests/doom-test.manifest $(MANIFEST_DEPS_doom_test)
 $(IMAGES_DIR)/tcc-test.disk $(IMAGES_DIR)/make-test.disk: $(DEMO_CREDS) krffs/manifests/os-real.manifest \
                              $(MANIFEST_DEPS_os_real) $(IMAGE_TOOLS) $(MAN_ALL) \
                              | preflight krffs rach2 $(MANIFEST_PARTS_os_real)
-	$(MKDISK) krffs/manifests/os-real.manifest $@ 64 48
+	$(MKDISK) krffs/manifests/os-real.manifest $@ $(OS_REAL_DISK_MIB)
 # `tests/run clock`: the guest's monotonic and real clocks keeping the host's
 # time within 250 ms, including reference uncertainty, across thirty stops of
 # the machine's QEMU, once under the site's accelerator (see
@@ -1745,7 +1745,7 @@ $(IMAGES_DIR)/tcc-test.disk $(IMAGES_DIR)/make-test.disk: $(DEMO_CREDS) krffs/ma
 # build case boots a private copy of this disk of os-real.
 $(IMAGES_DIR)/smp-test.disk: $(DEMO_CREDS) krffs/manifests/os-real.manifest $(MANIFEST_DEPS_os_real) \
                              $(IMAGE_TOOLS) $(MAN_ALL) | preflight krffs rach2 $(MANIFEST_PARTS_os_real)
-	$(MKDISK) krffs/manifests/os-real.manifest $@ 64 48
+	$(MKDISK) krffs/manifests/os-real.manifest $@ $(OS_REAL_DISK_MIB)
 # `tests/run selfbuild`: the machine builds its own kernel, utilities and
 # shell with the staged TinyCC and pdpmake, and what it built runs. It is the
 # cases of tests/cases/machine.selfbuild.json, which etude runs, and has no
@@ -1767,7 +1767,7 @@ $(IMAGES_DIR)/smp-test.disk: $(DEMO_CREDS) krffs/manifests/os-real.manifest $(MA
 # 2048, of which each KRFFS case boots a private copy, and SELFBUILD_EXT2_DISK
 # the same system as an ext2 volume of 160 MiB on a partition at the same LBA:
 # the copied tree, its objects and the kernel set aside take some 68 MiB on
-# x86-64, more than os-real's 48 MiB root has free. The kernel the
+# x86-64, more than os-real's 60 MiB root has free. The kernel the
 # machine builds is no artifact, so it boots from a disk that GRUB starts, whose
 # kernel the scenario writes. SELFBUILD_GRUB has a placeholder that cannot boot
 # in the slots of its candidate and recovery entries: the candidate entry boots
@@ -1866,7 +1866,7 @@ endif
 # copy.
 $(IMAGES_DIR)/ssh-test.disk: $(DEMO_CREDS) krffs/manifests/os-real.manifest $(MANIFEST_DEPS_os_real) \
                              $(IMAGE_TOOLS) $(MAN_ALL) | preflight krffs rach2 $(MANIFEST_PARTS_os_real)
-	$(MKDISK) krffs/manifests/os-real.manifest $@ 64 48
+	$(MKDISK) krffs/manifests/os-real.manifest $@ $(OS_REAL_DISK_MIB)
 
 # The pressure case boots a small, writable RAM root with a dedicated init
 # and Dropbear, so it can measure the available frames and still reach PID 1.
@@ -2391,7 +2391,7 @@ build/tests/cases/host/nixcheck: tests/cases/host/nixcheck.c \
 # disk of os-real, of which the case boots one private copy twice.
 $(IMAGES_DIR)/dhcp-test.disk: $(DEMO_CREDS) krffs/manifests/os-real.manifest $(MANIFEST_DEPS_os_real) \
                               $(IMAGE_TOOLS) $(MAN_ALL) | preflight krffs rach2 $(MANIFEST_PARTS_os_real)
-	$(MKDISK) krffs/manifests/os-real.manifest $@ 64 48
+	$(MKDISK) krffs/manifests/os-real.manifest $@ $(OS_REAL_DISK_MIB)
 
 # `tests/run shutdown`: userland stopping the machine, on a disk fixture, with
 # every claim of a stop asserted on QEMU's event, and every claim of a halt on
@@ -2733,7 +2733,7 @@ $(CRED_PERSIST_DISK): $(ARCH_BUILD)/tests/musl/creddisk krffs/manifests/cred-per
 	$(MKDISK) krffs/manifests/cred-persist-test.manifest $@ 64 48
 
 $(ACCOUNT_TEST_DISK): $(DEMO_CREDS) krffs/manifests/os-real.manifest $(MANIFEST_DEPS_os_real) $(MKDISK) $(IMAGE_TOOLS) | preflight rach2 krffs $(MANIFEST_PARTS_os_real)
-	$(MKDISK) krffs/manifests/os-real.manifest $@ 64 48
+	$(MKDISK) krffs/manifests/os-real.manifest $@ $(OS_REAL_DISK_MIB)
 
 $(LOGIN_TEST_STRICT): $(DEMO_CREDS) $(ARCH_BUILD)/utils/sbin/init-login krffs/manifests/login-test-strict.manifest $(IMAGE_TOOLS) | preflight utils busybox krffs
 	$(MKIMAGE) krffs/manifests/login-test-strict.manifest $@ 10
