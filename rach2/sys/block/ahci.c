@@ -299,10 +299,10 @@ struct ahci_disk {
      * reads, no queued request starts, and a second polled caller waits
      * for the claim to end (`ahci_claim`). */
     int polling;
-    /* The port did not come back from a reset (`ahci_port_reset`), or came
-     * back with another disk (`ahci_port_up`): its engine is stopped and its
-     * interrupts are off until the next boot, and every command for it is
-     * `-EIO`, sent nowhere, so that a FIS the device posts late is not taken
+    /* The port is given up until the next boot: its resets did not help or its
+     * engine does not stop (`ahci_start_over`), or it came back with another
+     * disk (`ahci_port_up`). Its interrupts are off, and every command for it
+     * is `-EIO`, sent nowhere, so that a FIS the device posts late is not taken
      * for the end of one. */
     int dead;
     /* The link was reset and the device has not been seen to come back: the
@@ -1223,7 +1223,7 @@ static void ahci_engine_start(const struct ahci_disk *d)
     ahci_write32(cmd_off, ahci_read32(cmd_off) | AHCI_PxCMD_ST);
 }
 
-static int ahci_link_reset(struct ahci_disk *d, uint32_t steps);
+static int ahci_link_reset(struct ahci_disk *d);
 
 /**
  * Recover the port after a failed or timed-out command. Returns `-EIO`.
@@ -1255,7 +1255,7 @@ static int ahci_io_error(struct ahci_disk *d)
         k_panic("ahci: recovery: command engine did not stop; DMA buffer still owned");
     }
     if (held || (tfd & (AHCI_PxTFD_BSY | AHCI_PxTFD_DRQ))) {
-        (void)ahci_link_reset(d, AHCI_LINK_STEPS);
+        (void)ahci_link_reset(d);
     } else {
         ahci_engine_start(d);
     }
@@ -1637,19 +1637,19 @@ static int ahci_port_wait(struct ahci_disk *d, uint32_t *steps)
 
 /**
  * Reset the link of `d`'s port at run time, its command engine stopped, so that
- * the device holds no command: COMRESET for 2 ms, then `steps` for the link and
- * the device's signature (`ahci_port_wait`). This is the hard reset libata's
- * error handler gives a link whose error it cannot pin on one command
- * (`ata_eh_reset`, drivers/ata/libata-eh.c). Returns 0 with the engine started,
- * or -1 with the port `down`, or `dead` when another disk answers. The status
- * the wait left is cleared, so that a signature that comes later interrupts.
- * Under the port's lock or a polled claim, with interrupts off.
+ * the device holds no command: COMRESET for 2 ms, then `AHCI_LINK_STEPS` for
+ * the link and the device's signature (`ahci_port_wait`). This is the hard
+ * reset libata's error handler gives a link whose error it cannot pin on one
+ * command (`ata_eh_reset`, drivers/ata/libata-eh.c). Returns 0 with the engine
+ * started, or -1 with the port `down`, or `dead` when another disk answers. The
+ * status the wait left is cleared, so that a signature that comes later
+ * interrupts. Under the port's lock or a polled claim, with interrupts off.
  */
-static int ahci_link_reset(struct ahci_disk *d, uint32_t steps)
+static int ahci_link_reset(struct ahci_disk *d)
 {
     uint32_t sctl_off = ahci_port_off(d->port, AHCI_PxSCTL);
     uint32_t sctl = ahci_read32(sctl_off) & ~AHCI_SCTL_DET_MASK;
-    uint32_t spin;
+    uint32_t steps = AHCI_LINK_STEPS, spin;
 
     d->down = 1;
     ahci_write32(sctl_off, sctl | AHCI_SCTL_DET_INIT);
@@ -2144,26 +2144,21 @@ static void ahci_finish_queued(struct ahci_disk *d, uint32_t sact)
 
 /**
  * Reset `d`'s port under commands in flight, so that the device holds none:
- * stop the command engine and reset the link (`ahci_link_reset`), with five
- * seconds for the device to come back. QEMU runs each queued command apart
- * and goes on with the others when one fails; stopping the engine does not
- * end them, and only this reset does, waiting for each (`ahci_reset_port`,
- * hw/ide/ahci.c). Returns 0, or -1 when the device has not come back, which
- * leaves the port `dead`, so that every later command ends with `EIO`, as
- * libata disables a device its resets do not bring back (`ata_dev_disable`,
- * drivers/ata/libata-eh.c). Under the port's lock with interrupts off; every
- * wait is bounded.
+ * stop the command engine and reset the link (`ahci_link_reset`). QEMU runs
+ * each queued command apart and goes on with the others when one fails;
+ * stopping the engine does not end them, and only this reset does, waiting for
+ * each (`ahci_reset_port`, hw/ide/ahci.c). Returns 0, or -1 when the device has
+ * not come back within a second: the port is then `down`, and is looked at and
+ * reset again while requests wait, as after any other reset (`ahci_late`),
+ * since a sound disk may need longer to start. Under the port's lock with
+ * interrupts off; every wait is bounded.
  */
 static int ahci_port_reset(struct ahci_disk *d)
 {
     if (ahci_engine_stop(d) != 0) {
         k_panic("ahci: recovery: command engine did not stop; DMA buffer still owned");
     }
-    if (ahci_link_reset(d, AHCI_CMD_STEPS_MASKED) != 0) {
-        ahci_port_end(d);
-        return -1;
-    }
-    return 0;
+    return ahci_link_reset(d);
 }
 
 /**
@@ -2191,7 +2186,8 @@ static void ahci_queued_reset(struct ahci_disk *d, uint32_t is, const char *why)
     }
     d->sactive = 0;
     klog(KLOG_WARN, "ahci", "port %d: queued commands failed: status 0x%X, %s; %s, and %d failed",
-         d->port, is, why, rc == 0 ? "the port was reset" : "the port did not come back", n);
+         d->port, is, why,
+         rc == 0 ? "the link was reset" : "the link was reset, and the device is not back", n);
 }
 
 /** Put `r`, whose command the device no longer holds, back at the head of `d`'s
@@ -2663,7 +2659,7 @@ static void ahci_start_over(struct ahci_disk *d)
              "its command engine did not stop");
         return;
     }
-    rc = ahci_link_reset(d, AHCI_LINK_STEPS);
+    rc = ahci_link_reset(d);
     if (r) {
         d->active = 0;
         n = ahci_take_back(d, r, d->active_generation);

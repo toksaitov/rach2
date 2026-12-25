@@ -57,8 +57,10 @@ since a mount would go on with another card's blocks or without the lost ones.
 A reader or a stick with no other unit in use then comes back as a new disk by
 itself; one with others has to be plugged in again, and an old mount is
 unmounted first.
-An AHCI disk whose port does not come back from a reset fails every transfer
-with
+An AHCI disk that is away after a reset of its port is waited for, and the port
+is reset again up to three times, about 30 seconds apart.
+When none brings the disk back, or another disk answers in its place, every
+transfer fails with
 .Er EIO
 until the next boot.
 A write that a disk has not answered in two minutes, or in four when its port

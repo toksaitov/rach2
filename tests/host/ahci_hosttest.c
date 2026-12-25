@@ -2907,45 +2907,88 @@ static void ncq_late_order_rows(void)
     ticks_now = 0;
 }
 
-/**
- * Check a port whose link does not come up again after a reset: a flush
- * submitted then ends with EIO, also when the device posts its signature
- * late, and the disk stays unflushed; a read behind it and a polled flush end
- * with EIO too; and no command is issued.
- */
-static void ncq_dead_rows(void)
+/** Fail a queued read of a new port with no log, its link staying down after
+ *  the reset, and submit a flush, request 1, which is owed. NULL when the port
+ *  does not start. */
+static struct ahci_disk *ncq_lost_port(void)
 {
     struct ahci_disk *d = ncq_port();
     struct block_request *r;
-    unsigned before;
 
-    CHECK("the dead row starts a port", d != 0);
+    CHECK("the lost row starts a port", d != 0);
     if (!d) {
-        return;
+        return NULL;
     }
+    ticks_now = 1000;
     d->dev.unflushed = 1;
     (void)ncq_submit(0, 100, 0, 0);
     link_comes_up = 0;
     model_qemu_fail(0);
     ahci_handler(0);
-    CHECK("a port that does not come back from its reset ends what it had",
+    CHECK("a device that is away after the reset of a failure ends what it had",
           ncq_answered(0, -EIO) && !(reg[P0 + P_CMD] & CMD_ST));
-    before = issued;
     r = ncq_request(1, 0, 0, 0);
     r->count = 1;
+    issued = 0;
+    look_in = 0;
     (void)ahci_flush_submit(&d->dev, r);
+    CHECK("a flush of it waits, looked for each second, with nothing issued",
+          !ncq_answered(1, -EIO) && !d->active && d->queue_head == r && d->dev.unflushed &&
+              look_in == TICK_HZ && issued == 0);
+    return d;
+}
+
+/**
+ * Check a port whose link does not come up within the second after the reset
+ * of a failure that no log names. A sound disk may need longer to start: its
+ * signature, seconds later, answers no request, and starts the flush that
+ * waited, once the disk has said which it is. For a disk that stays away the
+ * link is reset again at each period, and at the third the port is given up:
+ * the flush ends with EIO, and so do a read and a polled flush after it, the
+ * disk stays unflushed, and no command is issued.
+ */
+static void ncq_dead_rows(void)
+{
+    struct ahci_disk *d = ncq_lost_port();
+    unsigned resets, i;
+
+    if (!d) {
+        return;
+    }
     d->recv_fis[AHCI_RFIS_STATUS] = 0x50;
+    reg[P0 + P_SSTS] = 0x123;
     reg[P0 + P_TFD] = 0x50;
     reg[P0 + P_IS] |= AHCI_PxIS_DHRS;
     reg[R_IS] |= 1u;
+    alone_count = 0;
     ahci_handler(0);
-    CHECK("a flush of it is not answered by the signature that comes late",
-          ncq_answered(1, -EIO) && d->dev.unflushed);
+    CHECK("the signature that comes late starts the flush and does not answer it",
+          !d->down && !d->dead && d->active == &ncq_req[1] && d->dev.unflushed &&
+              alone_count == 2 && alone_ops[0] == ATA_IDENTIFY && alone_ops[1] == ATA_FLUSH_EXT);
+    ahci_handler(0);
+    CHECK("which ends well, and the disk queues again", ncq_answered(1, 0) && !d->dev.unflushed &&
+                                                            ncq_submit(2, 200, 0, 0) == 0 &&
+                                                            ncq_held == 0x1u && ncq_bad == 0);
+
+    d = ncq_lost_port();
+    if (!d) {
+        return;
+    }
+    resets = p0_resets;
+    for (i = 1; i <= 3; i++) {
+        CHECK("until the third reset the flush waits", d->queue_head == &ncq_req[1] && !d->dead);
+        ticks_now += 30 * TICK_HZ;
+        ncq_req[1].periods = i;
+        (void)ahci_late(&d->dev);
+    }
+    CHECK("which gives the port up, and the flush ends with EIO",
+          p0_resets == resets + 3 && d->dead && ncq_answered(1, -EIO) && d->dev.unflushed);
     (void)ncq_submit(2, 200, 0, 0);
     CHECK("a read ends with EIO at once", ncq_answered(2, -EIO) && !d->active && !d->queue_head);
     CHECK("so does a polled flush, and no command was issued",
-          ahci_flush(d) == -EIO && d->dev.unflushed && issued == before);
+          ahci_flush(d) == -EIO && d->dev.unflushed && issued == 0);
     d->dead = 0;
+    ticks_now = 0;
 }
 
 /** Check native command queuing. */
