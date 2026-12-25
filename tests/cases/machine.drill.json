@@ -9,7 +9,7 @@
       "units": ["drill"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
-      "workload": {"arguments": [], "inputs": {"root_mib": 16, "recovery_mib": 8, "boot_mib": 16}, "repetitions": 1, "seed": null},
+      "workload": {"arguments": [], "inputs": {"root_mib": 16, "recovery_mib": 20, "boot_mib": 40}, "repetitions": 1, "seed": null},
       "requirements": {"host_api": "c", "tools": [], "features": {}},
       "execution": {
         "program": "drill_scenario", "stdin": null, "role": "ordinary", "privileges": "an ordinary user",
