@@ -4067,8 +4067,8 @@ send_closure()
 # room_for: fail unless the data partition can take all that the install will
 # write there at once: the store paths of STATE/closure.need, the files that go
 # with them, Nix's database of them with its write-ahead log, a new root image
-# when the machine gets one, all of it, since the system fills its holes later,
-# and the native cases' payload, its archive beside the tree.
+# when the machine gets one, every block of it, and the native cases' payload,
+# its archive beside the tree.
 room_for()
 {
     # shellcheck disable=SC2046 # the words are the numbers of the line

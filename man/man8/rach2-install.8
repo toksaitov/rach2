@@ -1060,7 +1060,11 @@ collector, and builds the image
 .Pa /data/nixos/root.ext2
 that starts it, with the nix-init program that
 .Ql make ARCH=x86_64 nix-init
-builds:
+builds.
+Every block of the image, 4 GiB unless
+.Ev NIX_ROOT_SIZE
+says otherwise, is written, so that the system's root needs none of a full
+data partition:
 .Bd -literal -offset indent
 sh nix/boot/stage.sh nix-init GENERATION /data --from http://MAC:8093
 .Ed
