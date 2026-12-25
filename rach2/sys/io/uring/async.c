@@ -11,17 +11,18 @@
 #include "../../proc/process.h"
 #include "../../proc/proc_hooks.h"
 #include "../../proc/sched.h"
+#include "../../proc/tgroup.h"
 #include "../../proc/wait_queue.h"
 #include "../../rtc.h"
 #include "../../syscall.h"
-#include "../eventfd.h"
 #include "../poll.h"
 #include "internal.h"
 
 #define URING_PENDING_MAX 1024u
 
 /* A request that waits. It has a reference to its ring, and names the thread
- * that made it, which cancels it as it ends or runs another program. While it
+ * that made it, which cancels it as it ends or runs another program, and to
+ * that thread's process, whose queue its record may be on. While it
  * is `listed` it is on `pending`, which holds it, and whoever takes it off is
  * the one that completes it. The worker also holds the one it looks at, which
  * another may take off meanwhile, and the last hold frees it. `listed`,
@@ -34,6 +35,7 @@ struct uring_pending {
     uint32_t pass; /* the worker's last scan that came to it */
     struct uring *ring;
     process_t *owner;
+    struct tgroup *tg;
     struct fd_kept *kept;
     fd_entry_t *entry;
     struct wq_waiter waiter;
@@ -69,19 +71,26 @@ static int poll_wake(struct wq_waiter *w, uint32_t kinds, unsigned int nest, uin
     return 1;
 }
 
-/** Report readiness on the held description and arm its queue if necessary.
- * Only the submitter, before it lists the request, and then the worker call
- * it, with no spinlock, since a poll may sleep (`poll_fd`). */
+/** Report readiness on the held description, as the submitter would find it,
+ * and arm its queue if necessary. Only the submitter, before it lists the
+ * request, and then the worker call it, with no spinlock, since a poll may
+ * sleep (`poll_fd`). */
 static int poll_pending(struct uring_pending *req)
 {
     struct wait_queue *source = NULL;
-    short events = poll_fd(req->entry, req->events, &source);
+    struct poll_for whom;
+    short events;
 
+    whom.thread = req->owner;
+    whom.tg = req->tg;
+    current_proc->poll_for = &whom;
+    events = poll_fd(req->entry, req->events, &source);
     if (!events && source && source != req->waiter.wq) {
         wq_entry_remove(&req->waiter);
         wq_entry_add(source, &req->waiter);
         events = poll_fd(req->entry, req->events, &source);
     }
+    current_proc->poll_for = NULL;
     if (!events && !source) {
         return -EOPNOTSUPP;
     }
@@ -103,6 +112,7 @@ static void pending_put(struct uring_pending *req)
         wq_entry_remove(&req->waiter);
         fd_unkeep(req->kept);
         uring_put(req->ring);
+        tgroup_put(req->tg);
         kfree(req);
     }
 }
@@ -350,10 +360,10 @@ void uring_async_close(struct uring *ring)
     pending_put_all(pending_take_all(ring, NULL));
 }
 
-/** Hold a supported poll target and arm or report its one-shot readiness. */
+/** Hold the poll target, any open descriptor, and arm or report its one-shot
+ * readiness. */
 static int32_t prepare_poll(struct uring_pending *req, const struct uring_sqe *sqe)
 {
-    struct eventfd *event;
     int32_t rc;
 
     req->kept = fd_keep(current_proc, sqe->fd, &req->entry, &rc);
@@ -362,14 +372,6 @@ static int32_t prepare_poll(struct uring_pending *req, const struct uring_sqe *s
     }
     if (req->entry->flags & FD_FLAG_PATH) {
         return -EBADF;
-    }
-    if (req->entry->type != FD_TYPE_FILE && req->entry->type != FD_TYPE_PIPE &&
-        req->entry->type != FD_TYPE_SOCKET) {
-        event = eventfd_entry_get(req->entry, &rc);
-        if (!event) {
-            return -EOPNOTSUPP;
-        }
-        eventfd_put(event);
     }
     req->events = (short)(sqe->op_flags | POLLERR | POLLHUP);
     req->waiter.func = poll_wake;
@@ -414,6 +416,8 @@ static struct uring_pending *pending_new(struct uring *ring, const struct uring_
     req->refs = 1;
     req->ring = ring;
     req->owner = current_proc;
+    req->tg = current_proc->tg;
+    tgroup_get(req->tg);
     req->data = sqe->user_data;
     req->opcode = sqe->opcode;
     return req;

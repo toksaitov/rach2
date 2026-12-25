@@ -154,6 +154,7 @@ static const struct sole {
       {"files", "uring: files and registration passed"},
       {"probe", "uring: probe passed"},
       {"asynchronous", "uring: poll, cancel and timeout passed"},
+      {"signals", "uring: polls of signals and a timer passed"},
       {"exit", "uring: submitter's exit passed"},
       {"wait-timeout", "uring: wait with a timeout passed"},
       {"memory", "uring: result: pass"}}},

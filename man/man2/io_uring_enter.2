@@ -68,8 +68,12 @@ commands on rings created with
 The target can be a registered file slot.
 .Pp
 .Dv IORING_OP_POLL_ADD
-returns one readiness result from a regular file, pipe, Internet socket
-or eventfd.
+returns one readiness result from any open descriptor that is not
+.Dv O_PATH .
+A
+.Xr signalfd 2
+is ready for the signals of the thread that submitted the entry and of
+its process.
 .Dv IORING_OP_TIMEOUT
 with a count of zero expires after a relative monotonic interval and
 completes with

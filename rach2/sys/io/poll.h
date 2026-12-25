@@ -54,6 +54,16 @@ struct isr_params;
 struct wait_queue;
 struct fd_entry;
 struct process;
+struct tgroup;
+
+/* Whom a kernel thread polls for, while its record's `poll_for` points here:
+ * the answer of a signalfd depends on the poller, as Linux's does, which runs
+ * io_uring's polls in the thread that made them. The caller keeps the process
+ * `tg`; `thread` may have ended, so it is only compared with those of `tg`. */
+struct poll_for {
+    const struct process *thread;
+    struct tgroup *tg;
+};
 
 /** The readiness of one descriptor: a subset of `events` for POLLIN and
  * POLLOUT, with POLLHUP and POLLERR always reported, and in `*wq` the wait
