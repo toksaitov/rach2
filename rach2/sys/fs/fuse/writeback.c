@@ -252,23 +252,39 @@ int fuse_writeback_all(struct fuse_fs *fs)
  * past the end of the file, whose bytes read as zeros, as Linux's
  * `fuse_write_begin` judges; or a negative errno. A daemon reads through a
  * handle opened for writing alone, as Linux asks of it.
+ *
+ * Nothing holds the page while the READ is out, as Linux's folio lock does,
+ * so a truncation, another writer or the daemon may change it: the answer may
+ * then be of the page as it was, and the page is looked at and read again.
+ * Only a change of this page asks for that, so that writers elsewhere in the
+ * file cannot hold this one.
  */
 static int page_base(struct fuse_file *f, uint32_t index, uint32_t in, uint32_t len, char **base)
 {
     struct fuse_node *n = f->node;
     uint64_t pos = (uint64_t)index * FUSE_PAGE;
+    struct fuse_base reading, **at;
     int32_t got;
 
-    if (fuse_cache_has(n, index) || (in == 0 && len == FUSE_PAGE) || pos >= n->attr.size) {
-        return 0;
-    }
-    if (!*base && !(*base = kmalloc(FUSE_PAGE))) {
-        return -ENOMEM;
-    }
-    got = fuse_direct_read(f, *base, FUSE_PAGE, pos, 0);
-    if (got < 0) {
-        return got;
-    }
+    do {
+        if (fuse_cache_has(n, index) || (in == 0 && len == FUSE_PAGE) || pos >= n->attr.size) {
+            return 0;
+        }
+        if (!*base && !(*base = kmalloc(FUSE_PAGE))) {
+            return -ENOMEM;
+        }
+        reading.index = index;
+        reading.stale = 0;
+        reading.next = n->bases;
+        n->bases = &reading;
+        got = fuse_direct_read(f, *base, FUSE_PAGE, pos, 0);
+        for (at = &n->bases; *at != &reading; at = &(*at)->next) {
+        }
+        *at = reading.next;
+        if (got < 0) {
+            return got;
+        }
+    } while (reading.stale);
     k_memset(*base + got, 0, FUSE_PAGE - (uint32_t)got);
     return 1;
 }

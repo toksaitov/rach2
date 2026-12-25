@@ -577,13 +577,27 @@ static struct fuse_page *page_keep(struct fuse_node *n, uint32_t index, const vo
     return p;
 }
 
+/** Count a change of the pages of `n` from page `first` to page `last`, kept
+ * or not, and tell the writers that are reading one of them. */
+static void pages_changed(struct fuse_node *n, uint64_t first, uint64_t last)
+{
+    struct fuse_base *b;
+
+    n->pages_epoch++;
+    for (b = n->bases; b; b = b->next) {
+        if (b->index >= first && b->index <= last) {
+            b->stale = 1;
+        }
+    }
+}
+
 /** Drop the clean pages of `n` from page `first` to page `last`, and every
  * other one too when `dirty` is set, and count a change of the pages. */
 static void pages_drop(struct fuse_node *n, uint64_t first, uint64_t last, int dirty)
 {
     struct fuse_page *p, *sibling;
 
-    n->pages_epoch++;
+    pages_changed(n, first, last);
     for (p = n->pages; p && last >= first; p = sibling) {
         sibling = p->sibling;
         if (p->index >= first && p->index <= last && (dirty || page_clean(p))) {
@@ -606,6 +620,7 @@ void fuse_cache_cut(struct fuse_node *n, uint64_t size)
     struct fuse_page *p;
     uint32_t at = (uint32_t)size & FUSE_PAGE_MASK;
 
+    pages_changed(n, size / FUSE_PAGE, ~0ull);
     pages_drop(n, (size + FUSE_PAGE_MASK) / FUSE_PAGE, ~0ull, 1);
     if (at && size / FUSE_PAGE <= 0xffffffffull &&
         (p = page_find(n, (uint32_t)(size / FUSE_PAGE))) != NULL) {
@@ -630,7 +645,7 @@ int fuse_cache_dirty(struct fuse_node *n, uint32_t index, uint32_t at, const voi
 {
     struct fuse_page *p = page_find(n, index);
 
-    n->pages_epoch++;
+    pages_changed(n, index, index);
     if (!p) {
         p = page_keep(n, index, base, base ? FUSE_PAGE : 0u);
         if (!p) {
@@ -778,7 +793,10 @@ void fuse_cache_written(struct fuse_node *n, const void *buf, uint32_t len, uint
     const char *src = buf;
     uint64_t end = off + len;
 
-    n->pages_epoch++;
+    if (!len) {
+        return;
+    }
+    pages_changed(n, off / FUSE_PAGE, (end - 1u) / FUSE_PAGE);
     while (off < end) {
         uint32_t index = (uint32_t)(off / FUSE_PAGE), at = (uint32_t)off & FUSE_PAGE_MASK;
         uint32_t part = end - off < FUSE_PAGE - at ? (uint32_t)(end - off) : FUSE_PAGE - at;
@@ -1178,7 +1196,9 @@ static int store(struct fuse_fs *fs, const struct fuse_notify_store_out *o)
         n->attr.size = end;
         fuse_attr_changed(n);
     }
-    n->pages_epoch++;
+    if (off < end) {
+        pages_changed(n, off / FUSE_PAGE, (end - 1u) / FUSE_PAGE);
+    }
     while (off < end && off / FUSE_PAGE <= 0xffffffffull) {
         uint32_t index = (uint32_t)(off / FUSE_PAGE), at = (uint32_t)off & FUSE_PAGE_MASK;
         uint32_t part = end - off < FUSE_PAGE - at ? (uint32_t)(end - off) : FUSE_PAGE - at;

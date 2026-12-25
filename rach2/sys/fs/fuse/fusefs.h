@@ -84,6 +84,14 @@ struct fuse_fs {
 struct fuse_page;
 struct fuse_backing;
 
+/* A page read from the daemon for a write into part of it, for as long as the
+ * READ is out, on the writer's stack. */
+struct fuse_base {
+    struct fuse_base *next; /* the node's `bases` */
+    uint32_t index;
+    int stale; /* the page has changed since the READ was sent */
+};
+
 struct fuse_node {
     struct rcu_head rcu; /* first, for the free after a grace period */
     struct fuse_fs *fs;
@@ -114,7 +122,8 @@ struct fuse_node {
     struct fuse_page *pages;
     uint32_t page_count;
     uint32_t pages_epoch;
-    char *link_target; /* a symbolic link's target, with FUSE_CACHE_SYMLINKS */
+    struct fuse_base *bases; /* the pages writers are reading (writeback.c) */
+    char *link_target;       /* a symbolic link's target, with FUSE_CACHE_SYMLINKS */
     /* The I/O mode of a regular file, as Linux's `fuse_inode` keeps it: the
      * backing file every open of it passes through to, held, and the count
      * of those opens; or the count of opens through the cache. One of the

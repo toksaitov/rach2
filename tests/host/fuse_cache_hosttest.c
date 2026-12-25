@@ -17,7 +17,11 @@
  * address sanitizer sees any later use of it.
  *
  * A directory held by nothing but a name kept in it outlives neither its
- * removal nor an invalidation of that name.
+ * removal nor an invalidation of that name. A write of part of a page that is
+ * not kept takes the page's other bytes from a READ, and reads again when the
+ * page has changed meanwhile: cut by a truncation, written and sent by another
+ * writer, or invalidated by the daemon. A change of another page costs no
+ * second READ.
  */
 #include "fs/fuse/fusefs.h"
 #include "lib/kerrno.h"
@@ -29,6 +33,7 @@
 extern int dprintf(int fd, const char *format, ...);
 extern int posix_memalign(void **p, unsigned long align, unsigned long size);
 extern void free(void *p);
+extern long kheap_host_blocks; /* the blocks of the heap in use */
 
 #define CHECK(c, detail)                                           \
     do {                                                           \
@@ -65,7 +70,8 @@ static void (*meanwhile)(void);
 
 static struct fuse_fs fs;
 static struct vfs_mount mnt;
-static struct fuse_node *root;
+static struct fuse_node *root, *file;
+static struct fuse_file writer;
 
 /* A READ on its way: the answer as the daemon had it when it was asked. */
 struct fuse_request {
@@ -476,6 +482,16 @@ int64_t ns_gid_to_kernel(const struct userns *ns, uint32_t id)
 
 /* ---- The rows ---- */
 
+/** Whether the `len` bytes at `p` are all `c`. */
+static int all(const char *p, char c, uint32_t len)
+{
+    while (len && *p == c) {
+        p++;
+        len--;
+    }
+    return len == 0;
+}
+
 /** Look `name` up in `dir`, which the daemon answers with the node `id` for
  * `seconds`, 0 for a name that is absent: the node, held, or NULL. */
 static struct fuse_node *look_up(struct fuse_node *dir, const char *name, uint64_t id,
@@ -552,9 +568,132 @@ static void invalidated_name(void)
     CHECK(root->refs == before, "each directory's hold of its parent, once");
 }
 
+/** Begin a row of a write: the daemon's file is `pages` pages of 'a', open
+ * for writing here with none of them kept. */
+static void begin(uint32_t pages)
+{
+    served_cut(0);
+    k_memset(served, 'a', pages * FUSE_PAGE);
+    served_size = pages * FUSE_PAGE;
+    file = look_up(root, "f", FILE_ID, 0);
+    k_memset(&writer, 0, sizeof(writer));
+    writer.node = file;
+    writer.flags = 2; /* O_RDWR */
+    fuse_wb_open(&writer);
+    reads = 0;
+}
+
+/** End the row: send what is dirty and let the file go. */
+static void end(void)
+{
+    CHECK(!meanwhile, "a READ the other thread met");
+    CHECK(fuse_writeback(file, &writer, 1) == 0, "the write-back");
+    fuse_wb_release(&writer);
+    fuse_put(&mnt, file);
+    CHECK(!fuse_node_find(&fs, FILE_ID), "the file has gone");
+}
+
+/** Another thread cuts the file to nothing. */
+static void cut_all(void)
+{
+    struct vfs_stat st;
+
+    k_memset(&st, 0, sizeof(st));
+    CHECK(fuse_set_attrs(file, NULL, VFS_SET_SIZE, &st) == 0, "the truncation");
+}
+
+/** Another thread cuts the file inside the page being read. */
+static void cut_inside(void)
+{
+    struct vfs_stat st;
+
+    k_memset(&st, 0, sizeof(st));
+    st.size = 50;
+    CHECK(fuse_set_attrs(file, NULL, VFS_SET_SIZE, &st) == 0, "the truncation");
+}
+
+/** Another writer fills the first page and sends it, and reclaim drops it. */
+static void write_and_drop(void)
+{
+    static char page[FUSE_PAGE];
+
+    k_memset(page, 'b', sizeof(page));
+    CHECK(fuse_wb_write(&writer, page, sizeof(page), 0) == (int32_t)sizeof(page), "its write");
+    CHECK(fuse_writeback(file, &writer, 0) == 0, "its write-back");
+    CHECK(shrinker->shrink(shrinker, 1, 1) == 1, "the reclaim of its page");
+}
+
+/** The same of the second page. */
+static void write_beside(void)
+{
+    static char page[FUSE_PAGE];
+
+    k_memset(page, 'b', sizeof(page));
+    CHECK(fuse_wb_write(&writer, page, sizeof(page), FUSE_PAGE) == (int32_t)sizeof(page),
+          "a write beside");
+}
+
+/** The daemon's file changes by itself, and the daemon says so. */
+static void invalidate(void)
+{
+    struct fuse_notify_inval_inode_out out;
+
+    k_memset(served, 'c', FUSE_PAGE);
+    k_memset(&out, 0, sizeof(out));
+    out.ino = FILE_ID;
+    CHECK(fuse_notify(&fs, FUSE_NOTIFY_INVAL_INODE, &out, sizeof(out)) == 0, "INVAL_INODE");
+}
+
+/* A write of "xyz" at byte 100 of the first page, and what it leaves. */
+struct part {
+    const char *detail;
+    void (*other)(void); /* what runs beside the READ of the page */
+    char low;            /* the bytes up to 50 after it */
+    char high;           /* those from there to the write */
+    char after;          /* those behind it */
+    uint32_t size;       /* the file's */
+    int asked;           /* the READs of the page */
+};
+
+static const struct part parts[] = {
+    {"a write alone", NULL, 'a', 'a', 'a', 2 * FUSE_PAGE, 1},
+    {"a write beside another page's", write_beside, 'a', 'a', 'a', 2 * FUSE_PAGE, 1},
+    {"a write beside a truncation to nothing", cut_all, 0, 0, 0, 103, 1},
+    {"a write beside a truncation in its page", cut_inside, 'a', 0, 0, 103, 2},
+    {"two writers of one page", write_and_drop, 'b', 'b', 'b', 2 * FUSE_PAGE, 2},
+    {"a write beside an invalidation", invalidate, 'c', 'c', 'c', 2 * FUSE_PAGE, 2},
+};
+
+/** Do the write `row`, and check the page's bytes here and, once they are
+ * sent and the page is dropped, at the daemon. */
+static void write_part(const struct part *row)
+{
+    static char got[FUSE_PAGE];
+    uint32_t len = row->size < FUSE_PAGE ? row->size : FUSE_PAGE;
+    int k;
+
+    begin(2);
+    meanwhile = row->other;
+    CHECK(fuse_wb_write(&writer, "xyz", 3, 100) == 3, row->detail);
+    CHECK(reads == row->asked, row->detail);
+    for (k = 0; k < 2; k++) {
+        k_memset(got, 0x5a, sizeof(got));
+        CHECK(fuse_cache_read(&writer, got, FUSE_PAGE, 0, 0) == (int32_t)len, row->detail);
+        CHECK(all(got, row->low, 50) && all(got + 50, row->high, 50), row->detail);
+        CHECK(got[100] == 'x' && got[101] == 'y' && got[102] == 'z', row->detail);
+        CHECK(all(got + 103, row->after, len - 103), row->detail);
+        CHECK(fuse_writeback(file, &writer, 1) == 0 && served_size == row->size, row->detail);
+        fuse_cache_drop(file, 0, 0);
+    }
+    end();
+}
+
 /** Run every row on one mount, and check at the end that nothing is left. */
 int main(void)
 {
+    long blocks;
+    unsigned int k;
+
     fs.conn = (struct fuse_conn *)&fs; /* never looked into */
     fs.max_read = 4 * FUSE_PAGE;
     fs.mnt = &mnt;
@@ -565,6 +704,13 @@ int main(void)
 
     removed_directory();
     invalidated_name();
+
+    write_part(&parts[0]); /* which makes the table of pages, kept from then on */
+    blocks = kheap_host_blocks;
+    for (k = 1; k < sizeof(parts) / sizeof(parts[0]); k++) {
+        write_part(&parts[k]);
+    }
+    CHECK(kheap_host_blocks == blocks, "every block given back");
 
     fuse_put(&mnt, root);
     CHECK(!fuse_node_find(&fs, FUSE_ROOT), "the root has gone");
