@@ -169,15 +169,16 @@ LOADS = {
               {"mib": 112, "inner": 60, "journal": 7168, "memory": 64, "cuts": 300}),
     # Those of fresh.c.
     "writing": ("cut.load=writing", {}),
+    "growing": ("cut.load=growing", {}),
     "naming": ("cut.load=naming", {"cuts": 2000}),
     "runs": ("cut.load=runs", {"slow": 512}),
     "stranger": ("cut.load=stranger", {}),
     # Those of ops.c with memory short.
     "ops-pressure": (OPS + " cut.spare=1024 cut.taken=1000 cut.flusher", {"memory": 96}),
 }
-OURS = ("upon", "tight", "ops-pressure", "writing", "naming", "runs", "stranger")
+OURS = ("upon", "tight", "ops-pressure", "writing", "growing", "naming", "runs", "stranger")
 # Those of them that need a file with an extent tree.
-TREES = ("writing", "naming", "runs")
+TREES = ("writing", "growing", "naming", "runs")
 # The bytes of a block that the end of a case's name asks for, where they are
 # not 4096, and the loads that are cut so, up to SMALL_CUTS times each: those
 # that change every kind of block and those that force what a journal does with
@@ -187,7 +188,7 @@ SMALL_CUTS = 400
 PARTS = {
     "linux": ("ops-1k", "revoke-1k", "full-1k"),
     "rach2": ("again-1k", "ops-1k", "revoke-1k", "full-1k", "half-1k", "tail-1k", "rest-1k",
-              "writing-1k", "naming-1k", "ops-2k", "revoke-2k", "full-2k"),
+              "writing-1k", "growing-1k", "naming-1k", "ops-2k", "revoke-2k", "full-2k"),
 }
 # The loads that force the faults of `faults`, each with those it forces.
 FAULTY = {"revoke": ("revoke",), "full": ("commit", "flush1", "flush2")}

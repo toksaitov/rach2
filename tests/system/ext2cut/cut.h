@@ -56,6 +56,7 @@ void last_load(void);
 void upon_load(void);
 void tight_load(void);
 void writing_load(void);
+void growing_load(void);
 void naming_load(void);
 void runs_load(void);
 void stranger_load(void);

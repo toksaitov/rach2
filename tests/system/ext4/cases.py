@@ -643,6 +643,40 @@ class Writing(Fresh):
         return None
 
 
+class Growing(Fresh):
+    """Files that get blocks ahead of their small writes: they are the file's
+    while it grows, and none is left behind the end of a file that was closed
+    or stood idle for some turns of the flusher."""
+
+    @staticmethod
+    def behind(runs, size, bsize):
+        """How many blocks a file of `size` bytes with the runs `runs` has
+        behind its end."""
+        return max((first + count for first, _, count, _ in runs), default=0) - -(-size // bsize)
+
+    def void(self):
+        ahead = self.told("ahead")
+        commits = [tx.commit for tx in self.run.history.txs]
+        had = 0
+        for at, (_, ino, size) in ahead:
+            last = bisect.bisect_left(commits, at)
+            runs = [runs for n, _, runs in self.states(int(ino)) if n <= last]
+            had += bool(runs) and self.behind(runs[-1], int(size), self.run.vol.bsize) > 0
+        if not ahead or had * 2 < len(ahead):
+            return "of %d files %d had blocks ahead in a commit" % (len(ahead), had)
+        return None
+
+    def after(self, reader, found, cut, want):
+        out = super().after(reader, found, cut, want)
+        for at, (path, ino, size) in self.told("closed") + self.told("idle"):
+            if at <= cut:
+                left = self.behind(reader.runs(reader.inode(int(ino))[3]), int(size),
+                                   self.run.vol.bsize)
+                if left > 0:
+                    out.append("%s has %d blocks behind its end" % (path, left))
+        return out
+
+
 class Naming(Fresh):
     """Files that get a name while they are written: whatever name leads to
     one has all that was written before it got the name, and after the next
@@ -827,7 +861,7 @@ class Pulled(Check):
             yield c, f, kept
 
 
-CASES = {"pulled": Pulled, "stranger": Stranger, "writing": Writing, "naming": Naming, "runs": Runs, "last": Last, "upon": Upon, "tight": Tight, "revoke": Revoke, "full": Full, "largest": Largest,
+CASES = {"pulled": Pulled, "stranger": Stranger, "writing": Writing, "growing": Growing, "naming": Naming, "runs": Runs, "last": Last, "upon": Upon, "tight": Tight, "revoke": Revoke, "full": Full, "largest": Largest,
          "held": Held, "half": Half, "beside": Beside, "tail": Tail, "rest": Rest,
          "marks": Marks, "calls": Calls, "locks": Locks}
 

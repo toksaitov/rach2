@@ -2,10 +2,11 @@
  * fresh.c: the loads of the ext4 suite for the fresh blocks of a file, which a
  * write takes as unwritten ones and which the volume is told of later
  * (rach2/sys/fs/ext2_fresh.c): files still being written at the flusher's turns
- * and then closed, files that get a name while they are written, and files
- * whose note of fresh blocks is full. None of them is synced but where a load
- * says so. And one for the bytes of old files: another user reads files whose
- * blocks nobody has written whole. What a cut may leave of them, cases.py says.
+ * and then closed, files that get a name while they are written, files that get
+ * blocks ahead of their writes, and files whose note of fresh blocks is full.
+ * None of them is synced but where a load says so. And one for the bytes of old
+ * files: another user reads files whose blocks nobody has written whole. What a
+ * cut may leave of them, cases.py says.
  */
 
 #define _GNU_SOURCE
@@ -147,6 +148,81 @@ void writing_load(void)
         append(&f[1], 1, 200);
         usleep(120000);
         finish(&f[1]);
+    }
+    end();
+}
+
+/* The files of `growing` that grow at once, one for each way in which a file
+ * comes to its end there. */
+enum end { CLOSED, IDLE, CUT, SYNCED, ENDS };
+
+/** Whether `f` has two blocks or more behind its end, beside a node of its
+ * tree. */
+static int has_ahead(const struct file *f)
+{
+    struct stat st;
+    long bs;
+
+    require(fstat(f->fd, &st) == 0, f->name);
+    bs = (long)st.st_blksize;
+    return st.st_blocks * 512L >= (f->size + bs - 1) / bs * bs + 3 * bs;
+}
+
+/** Append to each of the files `f` by turns, a few records at a time, until all
+ * have grown `steps` times and have blocks ahead, and have the journal commit
+ * now and then and at the end, when the host is told so. */
+static void grow(struct file f[ENDS], unsigned gen, long steps)
+{
+    long k, i, all = 0;
+
+    for (k = 0; k < 400 && (k < steps || all < ENDS); k++) {
+        for (i = 0; i < ENDS; i++)
+            append(&f[i], gen, 1 + chance(60));
+        for (i = all = 0; i < ENDS; i++)
+            all += has_ahead(&f[i]);
+        if (k % 30 == 29)
+            commit();
+    }
+    require(all == ENDS, "blocks ahead for every file");
+    for (i = 0; i < ENDS; i++)
+        say("ext2cut: did ahead %s %lu %ld\n", f[i].name, inode(&f[i]), f[i].size);
+    commit();
+}
+
+/**
+ * Four files grow side by side by small writes, so that each has blocks that it
+ * did not write yet, and come to their end in one way each: closed; left alone
+ * until the flusher has given those blocks back, which the host is told of, and
+ * then closed; cut in the middle; and synced. The last two grow again before
+ * their close. The flusher wakes every 50 ms, in every other of the
+ * `cut.rounds=` rounds of files not before a file is to stand idle.
+ */
+void growing_load(void)
+{
+    long rounds = opt("cut.rounds=", 4), r, i;
+    struct file f[ENDS];
+
+    begin();
+    for (r = 0; r < rounds; r++) {
+        sysctl(TURN, r % 2 ? "5" : "0");
+        for (i = 0; i < ENDS; i++)
+            f[i] = make((unsigned)(2 + ENDS * r + i), "");
+        grow(f, 1, 40);
+        finish(&f[CLOSED]);
+        f[CUT].size = f[CUT].size / RECORD / 2 * RECORD;
+        require(ftruncate(f[CUT].fd, f[CUT].size) == 0, "ftruncate");
+        require(fsync(f[SYNCED].fd) == 0, "fsync");
+        for (i = 0; i < 40; i++) {
+            append(&f[CUT], 2, 1 + chance(60));
+            append(&f[SYNCED], 2, 1 + chance(60));
+        }
+        commit();
+        sysctl(TURN, "5");
+        usleep(300000);
+        commit();
+        say("ext2cut: did idle %s %lu %ld\n", f[IDLE].name, inode(&f[IDLE]), f[IDLE].size);
+        for (i = IDLE; i < ENDS; i++)
+            finish(&f[i]);
     }
     end();
 }
