@@ -5394,7 +5394,11 @@ static int32_t read_bounced(struct vfs_mount *mnt, void *handle, uint8_t *buf, u
 /** `vfs_write` of `buf`, `count` bytes of the caller's memory, for a type that
  * takes kernel buffers alone. The caller holds the file's locks, so no page of
  * `buf` is brought in: it gets the bytes before the first that is not there, 0
- * when that is the first, as from a type that takes user buffers. */
+ * when that is the first, as from a type that takes user buffers. A piece the
+ * volume has no room for is tried again at half its length, down to a page,
+ * so that a volume about full takes what fits, as Linux's
+ * `generic_perform_write` gives it page by page; and a SIGKILL ends the write
+ * after the piece under way. */
 static int32_t write_bounced(struct vfs_mount *mnt, void *handle, const uint8_t *buf,
                              uint32_t count, uint64_t offset)
 {
@@ -5409,10 +5413,15 @@ static int32_t write_bounced(struct vfs_mount *mnt, void *handle, const uint8_t 
         take -= left;
         n = take == 0 ? 0
                       : mnt->type->ops->write(mount_base(mnt), handle, b.at, take, offset + done);
+        while (n == -ENOSPC && take > PAGE_SIZE) {
+            take = (take / 2u + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u);
+            b.size = take;
+            n = mnt->type->ops->write(mount_base(mnt), handle, b.at, take, offset + done);
+        }
         if (n > 0) {
             done += (uint32_t)n;
         }
-    } while (n == (int32_t)take && left == 0 && done < count);
+    } while (n == (int32_t)take && left == 0 && done < count && !signal_kill_pending());
     bounce_put(&b);
     return done > 0 ? (int32_t)done : n;
 }
