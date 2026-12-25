@@ -89,13 +89,16 @@ The types
 .Ql small
 and
 .Ql floppy ,
-which upstream gives 1 KiB blocks, keep 4 KiB blocks here for the same
-reason.
+which upstream gives 1 KiB blocks, keep 4 KiB blocks here, on which the kernel
+writes an ext2 volume the fastest.
 .Pp
 Which features the kernel writes, which make a volume read-only and which it
 refuses is in
 .Xr mount 2 .
-A volume without a journal with a block size below 4096 it mounts read-only.
+On a volume without a journal with a block size below 4096 it puts each change
+on the disk before the next, as on a mount with
+.Ql sync ,
+so that work with many small files is slow there.
 On a volume with a journal and
 .Ql dir_index
 it uses the index of a directory and keeps it, and gives one to a directory
