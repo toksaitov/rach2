@@ -224,7 +224,7 @@ file 0755 /sbin/zzz krffs/zzz
 dir 0755 /etc/zzz.d
 file 0755 /etc/zzz.d/wifi krffs/zzz-wifi
 # The one keymap init loads here, `us` and the two files it includes: this
-# root has no /etc/vconsole.conf, so init loads `us` (init(8)), and its 10 MiB
+# root has no /etc/vconsole.conf, so init loads `us` (init(8)), and its 11 MiB
 # must keep 512 KiB free, which the other layouts' 150 KiB would take
 # (vendor/keymaps/Readme.md).
 dir 0755 /usr/share/kbd
@@ -263,7 +263,7 @@ dir 0700:1000:1000 /home/test
 
 # The kbd tools that init's console settings run (vendor/kbd/Readme.md).
 # dumpkeys, showkey and kbd_mode, which only inspect the keyboard, stay off
-# this root, whose 10 MiB must keep 512 KiB free.
+# this root, whose 11 MiB must keep 512 KiB free.
 file 0755 /bin/loadkeys build/vendor/kbd/loadkeys
 file 0755 /bin/setleds build/vendor/kbd/setleds
 file 0755 /bin/kbdrate build/vendor/kbd/kbdrate
