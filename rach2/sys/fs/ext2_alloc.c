@@ -11,12 +11,11 @@
  * errors of `ext2_meta_get`. */
 static int gd_get(struct ext2_mount *em, uint32_t g, struct ext2_meta *m, uint8_t **gd)
 {
-    uint32_t at = g * 32;
-    int rc = ext2_meta_get(em, META_DESC, g, em->first_data + 1 + (at >> em->block_shift),
-                           META_CHANGE, m);
+    uint64_t at = ext2_gd_at(em, g);
+    int rc = ext2_meta_get(em, META_DESC, g, at >> em->block_shift, META_CHANGE, m);
 
     if (rc == 0) {
-        *gd = m->data + (at & (em->block_size - 1));
+        *gd = m->data + ((uint32_t)at & (em->block_size - 1));
     }
     return rc;
 }
@@ -24,21 +23,22 @@ static int gd_get(struct ext2_mount *em, uint32_t g, struct ext2_meta *m, uint8_
 /** Write the primary descriptor of group `g`, with a journal in the caller's
  * handle and otherwise in the way `how` says; the backup tables are not
  * written. The caller holds the group's lock, so that no other change of its
- * 32 bytes comes between their copy and their write. 0, or -errno. */
+ * bytes comes between their copy and their write. 0, or -errno. */
 static int gd_write(struct ext2_mount *em, uint32_t g, int how)
 {
-    uint64_t at = (uint64_t)(em->first_data + 1) * em->block_size + (uint64_t)g * 32;
+    uint32_t len = em->desc_size < EXT2_GD_BYTES ? em->desc_size : EXT2_GD_BYTES;
     struct ext2_meta m;
     uint8_t *gd;
     int rc;
 
     ext2_assert_group_locked(em, g);
     if (!em->journal) {
-        return ext2_write_bytes(em, at, em->gd + g * 32, 32, how | WRITE_KIND(READ_DESC));
+        return ext2_write_bytes(em, ext2_gd_at(em, g), ext2_gd(em, g), len,
+                                how | WRITE_KIND(READ_DESC));
     }
     rc = gd_get(em, g, &m, &gd);
     if (rc == 0) {
-        k_memcpy(gd, em->gd + g * 32, 32);
+        k_memcpy(gd, ext2_gd(em, g), len);
         rc = ext2_meta_put(&m, 1);
     }
     return rc;
@@ -63,8 +63,7 @@ static int gd_ready(struct ext2_mount *em, uint32_t g)
 /** The block of the cache that holds group `g`'s descriptor. */
 static uint32_t gd_cache_block(const struct ext2_mount *em, uint32_t g)
 {
-    return (uint32_t)(((uint64_t)(em->first_data + 1) * em->block_size + (uint64_t)g * 32) >>
-                      BCACHE_BLOCK_SHIFT);
+    return (uint32_t)(ext2_gd_at(em, g) >> BCACHE_BLOCK_SHIFT);
 }
 
 /**
@@ -262,7 +261,7 @@ void ext2_held_end(struct ext2_mount *em)
  * read 64 bytes at a time. The caller holds the group's lock. 0, or the errors
  * of the read primitive, a failed read reported (READ_BITMAP).
  */
-static int bits_first_clear(struct ext2_mount *em, uint32_t bitmap_block, uint32_t from,
+static int bits_first_clear(struct ext2_mount *em, ext2_blk_t bitmap_block, uint32_t from,
                             uint32_t count, uint32_t *out)
 {
     uint8_t chunk[64];
@@ -305,7 +304,7 @@ static int bits_first_clear(struct ext2_mount *em, uint32_t bitmap_block, uint32
 
 /** Whether bits `from` to before `to` of the bitmap in block `bitmap_block`
  * are all set: 1 or 0, or the errors of `bits_first_clear`. */
-static int bits_set(struct ext2_mount *em, uint32_t bitmap_block, uint32_t from, uint32_t to)
+static int bits_set(struct ext2_mount *em, ext2_blk_t bitmap_block, uint32_t from, uint32_t to)
 {
     uint32_t clear;
     int rc = bits_first_clear(em, bitmap_block, from, to, &clear);
@@ -321,25 +320,26 @@ static int bits_set(struct ext2_mount *em, uint32_t bitmap_block, uint32_t from,
  * the group's tables used`, reported to the mount's policy
  * (`ext2_mark_error`), and used still, as Linux goes on with it
  * (fs/ext2/balloc.c:155-163); the allocators refuse a block of those tables
- * all the same (`ext2_block_refused`). The group's byte after the
- * descriptors (`em->gd`) records the check once it has read the bits; one
+ * all the same (`ext2_block_refused`). The group's state
+ * (EXT2_GROUP_CHECKED) records the check once it has read the bits; one
  * read that fails is checked again at the next. The caller holds the
  * group's lock and no buffer. 0, or the errors of the read primitive.
  */
 static int bitmap_check(struct ext2_mount *em, uint32_t g)
 {
-    uint8_t *done = em->gd + em->groups * 32 + g;
-    const uint8_t *gd = em->gd + g * 32;
-    uint32_t base = em->first_data + g * em->bpg;
-    uint32_t bitmap = ext2_le32(gd + 0), table = ext2_le32(gd + 8) - base;
+    uint8_t *state = ext2_gd_state(em, g);
+    ext2_blk_t base = ext2_group_first(em, g), bitmap = ext2_gd_place(em, g, EXT2_BLOCK_BITMAP);
+    uint32_t bits = (uint32_t)(bitmap - base);
+    uint32_t nodes = (uint32_t)(ext2_gd_place(em, g, EXT2_INODE_BITMAP) - base);
+    uint32_t table = (uint32_t)(ext2_gd_place(em, g, EXT2_INODE_TABLE) - base);
     int rc;
 
-    if (*done) {
+    if (*state & EXT2_GROUP_CHECKED) {
         return 0;
     }
-    rc = bits_set(em, bitmap, bitmap - base, bitmap - base + 1);
+    rc = bits_set(em, bitmap, bits, bits + 1);
     if (rc == 1) {
-        rc = bits_set(em, bitmap, ext2_le32(gd + 4) - base, ext2_le32(gd + 4) - base + 1);
+        rc = bits_set(em, bitmap, nodes, nodes + 1);
     }
     if (rc == 1) {
         rc = bits_set(em, bitmap, table, table + ext2_inode_table_blocks(em));
@@ -347,10 +347,10 @@ static int bitmap_check(struct ext2_mount *em, uint32_t g)
     if (rc < 0) {
         return rc;
     }
-    *done = 1;
+    *state |= EXT2_GROUP_CHECKED;
     if (rc == 0) {
-        klog(KLOG_WARN, "ext2", "group %d: block bitmap %d does not mark the group's tables used",
-             (int)g, (int)bitmap);
+        klog(KLOG_WARN, "ext2", "group %d: block bitmap %lu does not mark the group's tables used",
+             (int)g, (unsigned long)bitmap);
         ext2_mark_error(em);
     }
     return 0;
@@ -362,9 +362,9 @@ static int bitmap_check(struct ext2_mount *em, uint32_t g)
  * (`bitmap_check`). 0, or the errors of that check. The caller holds the
  * group's lock.
  */
-static int bitmap_of(struct ext2_mount *em, uint32_t g, int which, uint32_t *block)
+static int bitmap_of(struct ext2_mount *em, uint32_t g, int which, ext2_blk_t *block)
 {
-    *block = ext2_le32(em->gd + g * 32 + which);
+    *block = ext2_gd_place(em, g, which);
     return which == EXT2_BLOCK_BITMAP ? bitmap_check(em, g) : 0;
 }
 
@@ -379,7 +379,8 @@ static int bitmap_of(struct ext2_mount *em, uint32_t g, int which, uint32_t *blo
 int ext2_bit_first_clear(struct ext2_mount *em, uint32_t g, int which, uint32_t from,
                          uint32_t count, uint32_t *out)
 {
-    uint32_t bitmap, at;
+    ext2_blk_t bitmap;
+    uint32_t at;
     int rc = bitmap_of(em, g, which, &bitmap);
 
     while (rc == 0) {
@@ -401,8 +402,8 @@ int ext2_bit_first_clear(struct ext2_mount *em, uint32_t g, int which, uint32_t 
 
 /** `bit_write` on a volume with a journal, in the caller's handle: the block of
  * the bitmap is held from the look at the bit to its change. */
-static int bit_change(struct ext2_mount *em, uint32_t g, int which, uint32_t bitmap, uint32_t index,
-                      int value)
+static int bit_change(struct ext2_mount *em, uint32_t g, int which, ext2_blk_t bitmap,
+                      uint32_t index, int value)
 {
     struct ext2_meta m;
     uint32_t bit = 1u << (index % 8);
@@ -431,7 +432,7 @@ static int bit_change(struct ext2_mount *em, uint32_t g, int which, uint32_t bit
 static int bit_write(struct ext2_mount *em, uint32_t g, int which, uint32_t index, int value,
                      int how)
 {
-    uint32_t bitmap;
+    ext2_blk_t bitmap;
     uint64_t at;
     uint8_t byte;
     int rc = bitmap_of(em, g, which, &bitmap);
@@ -505,7 +506,7 @@ static int gd_write_freed(struct ext2_mount *em, uint32_t g, int how)
  * group's lock. */
 static int bitmap_reclaim(struct ext2_mount *em, uint32_t g, int which)
 {
-    uint32_t bitmap;
+    ext2_blk_t bitmap;
     uint8_t byte;
     int rc = bitmap_of(em, g, which, &bitmap);
 
@@ -534,7 +535,7 @@ static int free_ready(struct ext2_mount *em, uint32_t g, int which)
  * `index`. */
 static uint32_t bitmap_cache_block(struct ext2_mount *em, uint32_t g, int which, uint32_t index)
 {
-    uint64_t at = (uint64_t)ext2_le32(em->gd + g * 32 + which) * em->block_size;
+    uint64_t at = ext2_gd_place(em, g, which) * em->block_size;
 
     return (uint32_t)((at + index / 8) >> BCACHE_BLOCK_SHIFT);
 }
@@ -633,12 +634,10 @@ int ext2_may_use_reserved(void)
  * block to give for it. 0 on a volume without such trees. */
 uint32_t ext2_node_spare(const struct ext2_mount *em)
 {
-    uint32_t part = em->blocks / 50;
-
     if (!(em->incompat & EXT4_INCOMPAT_EXTENTS)) {
         return 0;
     }
-    return part < 4096 ? part : 4096;
+    return em->blocks < 4096 * 50 ? (uint32_t)em->blocks / 50 : 4096;
 }
 
 /** Whether the volume has `need` free blocks for the caller: past those the
@@ -667,7 +666,7 @@ static int blocks_there(struct ext2_mount *em, uint64_t need, int node)
  */
 int ext2_block_refused(struct ext2_mount *em, uint32_t g, uint32_t bit)
 {
-    uint32_t b = em->first_data + g * em->bpg + bit;
+    ext2_blk_t b = ext2_group_first(em, g) + bit;
     int rc;
 
     if (ext2_data_block_ok(em, b)) {
@@ -677,7 +676,8 @@ int ext2_block_refused(struct ext2_mount *em, uint32_t g, uint32_t bit)
     if (rc != 0) {
         return rc;
     }
-    klog(KLOG_WARN, "ext2", "block %d is free in its bitmap but holds the volume's tables", (int)b);
+    klog(KLOG_WARN, "ext2", "block %lu is free in its bitmap but holds the volume's tables",
+         (unsigned long)b);
     ext2_mark_error(em);
     return 1;
 }
@@ -701,11 +701,11 @@ int ext2_block_refused(struct ext2_mount *em, uint32_t g, uint32_t bit)
 static int group_take_block(struct ext2_mount *em, uint32_t g, uint32_t from, uint32_t count,
                             uint32_t *bit, uint32_t *turn)
 {
-    uint8_t *gd = em->gd + g * 32;
+    uint8_t *gd = ext2_gd(em, g);
     uint32_t i;
     int rc;
 
-    if (ext2_le16(gd + 12) == 0) {
+    if (ext2_gd_count(gd, EXT2_GD_FREE_BLOCKS) == 0) {
         return -ENOSPC;
     }
     for (;;) {
@@ -745,12 +745,12 @@ static int group_take_block(struct ext2_mount *em, uint32_t g, uint32_t from, ui
     if (em->journal) {
         (void)ext2_plan_end(em);
     }
-    LE16_PUT(gd + 12, ext2_le16(gd + 12) - 1);
+    ext2_gd_count_set(gd, EXT2_GD_FREE_BLOCKS, ext2_gd_count(gd, EXT2_GD_FREE_BLOCKS) - 1);
     rc = ext2_gd_store(em, g);
     if (rc != 0) {
         return rc;
     }
-    ext2_count_blocks(em, -1, em->first_data + g * em->bpg + i + 1);
+    ext2_count_blocks(em, -1, ext2_group_first(em, g) + i + 1);
     *bit = i;
     return 0;
 }
@@ -773,7 +773,7 @@ static int group_take_block(struct ext2_mount *em, uint32_t g, uint32_t from, ui
  * (`bit_turn`), so that what names the new block waits for its bit. The
  * caller holds no group's lock.
  */
-static int block_alloc(struct ext2_mount *em, uint32_t hint, int node, uint32_t *out)
+static int block_alloc(struct ext2_mount *em, ext2_blk_t hint, int node, uint32_t *out)
 {
     uint32_t g0, g, tried, turn = 0;
     uint32_t start_in;
@@ -787,22 +787,18 @@ static int block_alloc(struct ext2_mount *em, uint32_t hint, int node, uint32_t 
     if (hint < em->first_data || hint >= em->blocks) {
         hint = em->first_data;
     }
-    g0 = (hint - em->first_data) / em->bpg;
-    start_in = (hint - em->first_data) % em->bpg;
+    g0 = ext2_group_of(em, hint, &start_in);
     for (tried = 0; tried <= em->groups;) {
-        uint32_t i, count, base, from;
-        uint8_t *gd;
+        uint32_t i, count, from;
         int rc;
 
         g = (g0 + tried) % em->groups;
-        gd = em->gd + g * 32;
-        base = em->first_data + g * em->bpg;
-        count = em->blocks - base < em->bpg ? em->blocks - base : em->bpg;
+        count = ext2_group_blocks(em, g);
         from = tried == 0 ? start_in : 0;
         if (tried == em->groups) {
             count = start_in < count ? start_in : count;
         }
-        if (ext2_le16(gd + 12) == 0) {
+        if (ext2_gd_count(ext2_gd(em, g), EXT2_GD_FREE_BLOCKS) == 0) {
             tried++;
             continue;
         }
@@ -810,8 +806,7 @@ static int block_alloc(struct ext2_mount *em, uint32_t hint, int node, uint32_t 
         rc = group_take_block(em, g, from, count, &i, &turn);
         ext2_group_unlock(em, g);
         if (rc == 0) {
-            *out = base + i;
-            return 0;
+            return ext2_blk32(ext2_group_first(em, g) + i, out);
         }
         if (rc == 1) {
             rc = bcache_sync_block(em->dev, turn);
@@ -834,13 +829,10 @@ static int block_alloc(struct ext2_mount *em, uint32_t hint, int node, uint32_t 
  * `cleared`. Logged and reported to the mount's policy (`ext2_mark_error`);
  * the caller frees nothing and counts nothing for it. The caller holds no
  * buffer. */
-static void block_free_refused(struct ext2_mount *em, uint32_t b, int cleared)
+static void block_free_refused(struct ext2_mount *em, ext2_blk_t b, int cleared)
 {
-    if (cleared) {
-        klog(KLOG_WARN, "ext2", "free of block %d, whose bit is clear", (int)b);
-    } else {
-        klog(KLOG_WARN, "ext2", "free of block %d, which is out of range", (int)b);
-    }
+    klog(KLOG_WARN, "ext2", "free of block %lu, %s", (unsigned long)b,
+         cleared ? "whose bit is clear" : "which is out of range");
     ext2_mark_error(em);
 }
 
@@ -859,7 +851,7 @@ static void block_free_refused(struct ext2_mount *em, uint32_t b, int cleared)
  * read reported. 0, -EIO for a block out of range, or the -errno of a
  * failed device or of the journal.
  */
-static int block_free(struct ext2_mount *em, uint32_t b)
+static int block_free(struct ext2_mount *em, ext2_blk_t b)
 {
     int how = ext2_em_strict(em) ? WRITE_THROUGH : WRITE_AFTER;
     uint32_t g, i;
@@ -870,9 +862,8 @@ static int block_free(struct ext2_mount *em, uint32_t b)
         block_free_refused(em, b, 0);
         return -EIO;
     }
-    g = (b - em->first_data) / em->bpg;
-    i = (b - em->first_data) % em->bpg;
-    gd = em->gd + g * 32;
+    g = ext2_group_of(em, b, &i);
+    gd = ext2_gd(em, g);
     if (ext2_group_held(em, g)) {
         ext2_group_lock(em, g);
     } else {
@@ -895,7 +886,7 @@ static int block_free(struct ext2_mount *em, uint32_t b)
         return 0;
     }
     if (rc == 0) {
-        LE16_PUT(gd + 12, ext2_le16(gd + 12) + 1);
+        ext2_gd_count_set(gd, EXT2_GD_FREE_BLOCKS, ext2_gd_count(gd, EXT2_GD_FREE_BLOCKS) + 1);
         rc = gd_write_freed(em, g, how);
     }
     if (rc == 0) {
@@ -1081,11 +1072,11 @@ static int group_find_inode(struct ext2_mount *em, uint32_t g, uint32_t from, ui
 static int group_take_inode(struct ext2_mount *em, uint32_t g, int is_dir, struct ext2_node *n,
                             uint32_t *turn)
 {
-    uint8_t *gd = em->gd + g * 32;
+    uint8_t *gd = ext2_gd(em, g);
     uint32_t base = g * em->ipg, from = 0, limit = em->ipg, i, back;
     int rc;
 
-    if (ext2_le16(gd + 14) == 0) {
+    if (ext2_gd_count(gd, EXT2_GD_FREE_INODES) == 0) {
         return -ENOSPC;
     }
     if (base + 1 < em->first_ino) {
@@ -1123,9 +1114,9 @@ static int group_take_inode(struct ext2_mount *em, uint32_t g, int is_dir, struc
     if (back != 0) {
         turn_settle(em, back);
     }
-    LE16_PUT(gd + 14, ext2_le16(gd + 14) - 1);
+    ext2_gd_count_set(gd, EXT2_GD_FREE_INODES, ext2_gd_count(gd, EXT2_GD_FREE_INODES) - 1);
     if (is_dir) {
-        LE16_PUT(gd + 16, ext2_le16(gd + 16) + 1);
+        ext2_gd_count_set(gd, EXT2_GD_DIRS, ext2_gd_count(gd, EXT2_GD_DIRS) + 1);
     }
     rc = ext2_gd_store(em, g);
     if (rc != 0) {
@@ -1172,10 +1163,10 @@ int ext2_inode_alloc(struct ext2_mount *em, uint32_t parent_ino, int is_dir, str
     }
     for (tried = 0; tried < em->groups;) {
         uint32_t g = (g0 + tried) % em->groups, turn = 0;
-        uint8_t *gd = em->gd + g * 32;
         int rc = -ENOSPC;
 
-        if (ext2_le16(gd + 14) != 0 && g * em->ipg < em->inodes) {
+        if (ext2_gd_count(ext2_gd(em, g), EXT2_GD_FREE_INODES) != 0 &&
+            (uint64_t)g * em->ipg < em->inodes) {
             ext2_group_lock(em, g);
             rc = group_take_inode(em, g, is_dir, n, &turn);
             ext2_group_unlock(em, g);
@@ -1215,7 +1206,7 @@ int ext2_inode_bit_free(struct ext2_mount *em, uint32_t ino, int was_dir)
 {
     uint32_t g = (ino - 1) / em->ipg;
     uint32_t i = (ino - 1) % em->ipg;
-    uint8_t *gd = em->gd + g * 32;
+    uint8_t *gd;
     int rc, fresh, noted = !em->journal && !ext2_em_strict(em);
 
     if (ino < em->first_ino || ino > em->inodes) {
@@ -1223,6 +1214,7 @@ int ext2_inode_bit_free(struct ext2_mount *em, uint32_t ino, int was_dir)
         ext2_mark_error(em);
         return 0;
     }
+    gd = ext2_gd(em, g);
     rc = bit_lock(em, g, EXT2_INODE_BITMAP, i, 0);
     if (rc != 0) {
         return rc;
@@ -1247,9 +1239,11 @@ int ext2_inode_bit_free(struct ext2_mount *em, uint32_t ino, int was_dir)
         return 0;
     }
     if (rc == 0) {
-        LE16_PUT(gd + 14, ext2_le16(gd + 14) + 1);
-        if (was_dir && ext2_le16(gd + 16) > 0) {
-            LE16_PUT(gd + 16, ext2_le16(gd + 16) - 1);
+        uint32_t dirs = ext2_gd_count(gd, EXT2_GD_DIRS);
+
+        ext2_gd_count_set(gd, EXT2_GD_FREE_INODES, ext2_gd_count(gd, EXT2_GD_FREE_INODES) + 1);
+        if (was_dir && dirs > 0) {
+            ext2_gd_count_set(gd, EXT2_GD_DIRS, dirs - 1);
         }
         rc = gd_write_freed(em, g, WRITE_THROUGH);
     }
@@ -1284,19 +1278,19 @@ int ext2_inode_bit_free(struct ext2_mount *em, uint32_t ino, int was_dir)
  * which the write reported (READ_ATTR_FREE), is left as it is. 0, or the
  * -errno of a failed device.
  */
-int ext2_attr_release(struct ext2_mount *em, uint32_t ino, uint32_t b)
+int ext2_attr_release(struct ext2_mount *em, uint32_t ino, ext2_blk_t b)
 {
-    uint64_t at = (uint64_t)b * em->block_size;
+    uint64_t at = b * em->block_size;
     uint8_t raw[12];
-    uint32_t refs, g;
+    uint32_t refs, g, i;
     int rc;
 
     if (ext2_zone_check(em, ino, "attribute block", b) != 0) {
         return 0;
     }
-    g = (b - em->first_data) / em->bpg;
+    g = ext2_group_of(em, b, &i);
     for (;;) {
-        rc = bit_lock(em, g, EXT2_BLOCK_BITMAP, (b - em->first_data) % em->bpg, 0);
+        rc = bit_lock(em, g, EXT2_BLOCK_BITMAP, i, 0);
         if (rc != 0) {
             return rc;
         }
@@ -1314,8 +1308,8 @@ int ext2_attr_release(struct ext2_mount *em, uint32_t ino, uint32_t b)
     if (rc == 1) {
         rc = 0;
     } else if (rc == 0 && (ext2_le32(raw) != EXT2_XATTR_MAGIC || ext2_le32(raw + 8) != 1)) {
-        klog(KLOG_WARN, "ext2", "inode %d: attribute block %d has no valid header", (int)ino,
-             (int)b);
+        klog(KLOG_WARN, "ext2", "inode %d: attribute block %lu has no valid header", (int)ino,
+             (unsigned long)b);
         ext2_mark_error(em);
     } else if (rc == 0 && ext2_le32(raw + 4) > 1) {
         refs = ext2_le32(raw + 4);
@@ -1341,15 +1335,15 @@ int ext2_attr_release(struct ext2_mount *em, uint32_t ino, uint32_t b)
  * descriptor block of the group that holds block `hint`, which an
  * allocation from that hint reads first.
  */
-void ext2_group_fetch(struct ext2_mount *em, uint32_t hint)
+void ext2_group_fetch(struct ext2_mount *em, ext2_blk_t hint)
 {
-    uint32_t g;
+    uint32_t g, bit;
 
     if (hint < em->first_data || hint >= em->blocks) {
         hint = em->first_data;
     }
-    g = (hint - em->first_data) / em->bpg;
-    ext2_block_fetch(em, (uint64_t)ext2_le32(em->gd + g * 32) * em->block_size);
+    g = ext2_group_of(em, hint, &bit);
+    ext2_block_fetch(em, ext2_gd_place(em, g, EXT2_BLOCK_BITMAP) * em->block_size);
     ext2_gd_fetch(em, g);
 }
 
@@ -1397,9 +1391,9 @@ void ext2_block_unwind(struct ext2_mount *em, uint32_t b)
  * holds the lock of the inode it allocates for and no group's lock. 0, or
  * the errors of `block_alloc`.
  */
-static int block_find(struct ext2_mount *em, uint32_t hint, int node, uint32_t *out)
+static int block_find(struct ext2_mount *em, ext2_blk_t hint, int node, uint32_t *out)
 {
-    uint32_t missed;
+    uint64_t missed;
     int tries, rc;
 
     ext2_group_fetch(em, hint);
@@ -1418,14 +1412,14 @@ static int block_find(struct ext2_mount *em, uint32_t hint, int node, uint32_t *
 }
 
 /** Allocate one block from `hint` into `*out` (`block_find`). */
-int ext2_alloc_block(struct ext2_mount *em, uint32_t hint, uint32_t *out)
+int ext2_alloc_block(struct ext2_mount *em, ext2_blk_t hint, uint32_t *out)
 {
     return block_find(em, hint, 0, out);
 }
 
 /** `ext2_alloc_block` for a node of an extent tree, which may also be one of
  * the blocks kept for that (`ext2_node_spare`). */
-int ext2_alloc_node(struct ext2_mount *em, uint32_t hint, uint32_t *out)
+int ext2_alloc_node(struct ext2_mount *em, ext2_blk_t hint, uint32_t *out)
 {
     return block_find(em, hint, 1, out);
 }
@@ -1457,7 +1451,7 @@ static int punch_free_now(struct ext2_mount *em, struct ext2_node *n, struct pun
     int rc = 0, i;
 
     while (list->count > 0) {
-        uint32_t g, first = list->blocks[0];
+        uint32_t g, bit, first = list->blocks[0];
         uint8_t *gd;
         int freed = 0, left = 0, skip, err;
 
@@ -1466,10 +1460,10 @@ static int punch_free_now(struct ext2_mount *em, struct ext2_node *n, struct pun
             list->blocks[0] = list->blocks[--list->count];
             continue;
         }
-        g = (first - em->first_data) / em->bpg;
-        gd = em->gd + g * 32;
+        g = ext2_group_of(em, first, &bit);
+        gd = ext2_gd(em, g);
         ext2_group_fetch(em, first);
-        err = bit_lock(em, g, EXT2_BLOCK_BITMAP, (first - em->first_data) % em->bpg, 0);
+        err = bit_lock(em, g, EXT2_BLOCK_BITMAP, bit, 0);
         if (err != 0) {
             return rc != 0 ? rc : err;
         }
@@ -1481,14 +1475,14 @@ static int punch_free_now(struct ext2_mount *em, struct ext2_node *n, struct pun
         for (i = 0; i < list->count; i++) {
             uint32_t b = list->blocks[i];
 
-            if (!ext2_data_block_ok(em, b) || (b - em->first_data) / em->bpg != g) {
+            if (!ext2_data_block_ok(em, b) || ext2_group_of(em, b, &bit) != g) {
                 list->blocks[left++] = b;
                 continue;
             }
             if (skip) {
                 continue;
             }
-            err = bit_clear(em, g, EXT2_BLOCK_BITMAP, (b - em->first_data) % em->bpg, WRITE_AFTER);
+            err = bit_clear(em, g, EXT2_BLOCK_BITMAP, bit, WRITE_AFTER);
             if (err == 1) {
                 block_free_refused(em, b, 1);
             }
@@ -1499,7 +1493,7 @@ static int punch_free_now(struct ext2_mount *em, struct ext2_node *n, struct pun
                 rc = rc != 0 ? rc : err;
                 continue;
             }
-            LE16_PUT(gd + 12, ext2_le16(gd + 12) + 1);
+            ext2_gd_count_set(gd, EXT2_GD_FREE_BLOCKS, ext2_gd_count(gd, EXT2_GD_FREE_BLOCKS) + 1);
             freed++;
         }
         list->count = left;
@@ -1539,7 +1533,7 @@ static int late_keep(struct ext2_mount *em, struct punch_list *list)
         return 0;
     }
     flags = spin_lock_irqsave(&em->count_lock);
-    if (em->free_blocks > (uint64_t)em->r_blocks + EXT2_LATE_ROOM) {
+    if (em->free_blocks > em->r_blocks + EXT2_LATE_ROOM) {
         kept = -1;
     }
     if (kept && em->lates + (uint32_t)list->count <= EXT2_LATE) {
@@ -1698,5 +1692,5 @@ int ext2_block_free(struct ext2_mount *em, struct ext2_node *n, ext2_blk_t blk, 
  * `ext2_gd_store` writes in part and so reads first. */
 void ext2_gd_fetch(struct ext2_mount *em, uint32_t g)
 {
-    ext2_block_fetch(em, (uint64_t)(em->first_data + 1) * em->block_size + (uint64_t)g * 32);
+    ext2_block_fetch(em, ext2_gd_at(em, g));
 }

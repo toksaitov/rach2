@@ -314,7 +314,7 @@ static int new_ready(struct ext2_mount *em, struct ext2_node *dir, uint32_t mode
     sleep_lock_subclass(4);
     ext2_node_lock(w->n);
     sleep_lock_subclass(0);
-    ext2_block_fetch(em, (uint64_t)ext2_le32(em->gd + g * 32 + 4) * em->block_size);
+    ext2_block_fetch(em, ext2_gd_place(em, g, EXT2_INODE_BITMAP) * em->block_size);
     ext2_gd_fetch(em, g);
     return 0;
 }
@@ -367,7 +367,7 @@ static int new_make(struct ext2_mount *em, const struct ext2_node *dir, int stor
 {
     int is_dir = (w->mode & S_IFMT_) == S_IFDIR_;
     struct ext2_node *n = w->n;
-    uint32_t missed;
+    uint64_t missed;
     int tries, rc;
 
     for (tries = 0;; tries++) {

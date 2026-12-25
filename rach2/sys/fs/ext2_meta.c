@@ -24,7 +24,7 @@ void ext2_plan_begin(struct ext2_mount *em, int tries)
 }
 
 /** End the caller's plan; returns the block its last -EAGAIN asked for. */
-uint32_t ext2_plan_end(struct ext2_mount *em)
+uint64_t ext2_plan_end(struct ext2_mount *em)
 {
     (void)em;
     if (!current_proc) {
@@ -91,7 +91,7 @@ struct bbuf *ext2_cache_get(struct ext2_mount *em, uint64_t blk, int blank, int 
 static struct bbuf *volume_get(struct ext2_mount *em, uint64_t blk, int *rc)
 {
     if (planning(em) && plan_lacks(em, blk)) {
-        current_proc->fs_missed = (uint32_t)blk;
+        current_proc->fs_missed = blk;
         *rc = -EAGAIN;
         return 0;
     }
@@ -102,10 +102,10 @@ static struct bbuf *volume_get(struct ext2_mount *em, uint64_t blk, int *rc)
  * cache block `blk` in the thread's `fs_missed`, under a plan, when neither the
  * cache nor the batch has it or another process holds it in the cache, and 0
  * otherwise. */
-int ext2_plan_has(struct ext2_mount *em, uint32_t blk)
+int ext2_plan_has(struct ext2_mount *em, uint64_t blk)
 {
     if (planning(em) && plan_lacks(em, blk) &&
-        (!ext2_writeback_has(em, blk) || bcache_busy(em->dev, blk))) {
+        (!ext2_writeback_has(em, (uint32_t)blk) || bcache_busy(em->dev, blk))) {
         current_proc->fs_missed = blk;
         return -EAGAIN;
     }
@@ -163,15 +163,15 @@ static const struct read_rule {
 };
 
 /**
- * Refuse block `b`, which inode `ino` names as `what`, when it may not hold
- * data (`ext2_data_block_ok`): logged as `ext2: inode N: WHAT B is out of
+ * Refuse block `b`, which inode `ino` names as `what`, when it may not be that
+ * inode's (`ext2_run_ok`): logged as `ext2: inode N: WHAT B is out of
  * range`, reported to the mount's policy (`ext2_mark_error`) and -EIO, as
  * Linux's `ext2_error` reports a block outside the data zone. 0 for a block
  * that may hold data. The caller holds no buffer.
  */
 int ext2_zone_check(struct ext2_mount *em, uint32_t ino, const char *what, ext2_blk_t b)
 {
-    if (ext2_data_block_ok(em, b)) {
+    if (ext2_run_ok(em, ino, b, 1)) {
         return 0;
     }
     klog(KLOG_WARN, "ext2", "inode %d: %s %lu is out of range", (int)ino, what, (unsigned long)b);
@@ -364,12 +364,19 @@ static int is_power(uint32_t g, uint32_t base)
     return g == 1;
 }
 
-/** Whether group `g` keeps a copy of the superblock and the descriptors: with
- * `sparse_super`, groups 0 and 1 and the powers of 3, 5 and 7, each power
- * of one base alone, so 15 has none; without it, every group. */
+/** Whether group `g` keeps a copy of the superblock and the descriptors: group
+ * 0 always; with `sparse_super2` the two the superblock names; with
+ * `sparse_super`, group 1 and the powers of 3, 5 and 7, each power of one base
+ * alone, so 15 has none; and with neither every group. */
 int ext2_has_super(const struct ext2_mount *em, uint32_t g)
 {
-    if (!(em->ro_compat & EXT2_RO_SPARSE_SUPER) || g <= 1) {
+    if (g == 0) {
+        return 1;
+    }
+    if (em->compat & EXT2_COMPAT_SPARSE_SUPER2) {
+        return g == em->backup[0] || g == em->backup[1];
+    }
+    if (!(em->ro_compat & EXT2_RO_SPARSE_SUPER) || g == 1) {
         return 1;
     }
     return is_power(g, 3) || is_power(g, 5) || is_power(g, 7);
@@ -378,7 +385,9 @@ int ext2_has_super(const struct ext2_mount *em, uint32_t g)
 /** The blocks of the descriptor table, which follows each superblock copy. */
 uint32_t ext2_gd_blocks(const struct ext2_mount *em)
 {
-    return (em->groups * 32 + em->block_size - 1) / em->block_size;
+    uint32_t per = em->block_size / em->desc_size;
+
+    return (em->groups + per - 1) / per;
 }
 
 /** The blocks of a group's inode table. */
@@ -387,37 +396,202 @@ uint32_t ext2_inode_table_blocks(const struct ext2_mount *em)
     return (em->ipg * em->inode_size + em->block_size - 1) / em->block_size;
 }
 
-/**
- * Whether every block of the run of `count` from `blk` on, at least one, may
- * hold data: inside the volume, past the boot block, and none a superblock's, a
- * descriptor table's, a bitmap's or an inode table's. The constructor requires
- * each group's tables to lie in that group, so the groups the run touches are
- * the ones whose descriptors are consulted.
- */
-int ext2_data_run_ok(const struct ext2_mount *em, ext2_blk_t blk, uint32_t count)
-{
-    uint32_t first, last, g;
+/* ---- the group descriptors in memory ---- */
 
-    /* Block 0 is the boot block, or has the superblock at 4 KiB blocks. */
-    if (blk < em->first_data || blk == 0 || count == 0 || blk + count > em->blocks) {
+int ext2_gds_make(struct ext2_mount *em)
+{
+    uint32_t pages = (em->groups + EXT2_GD_PAGE - 1) / EXT2_GD_PAGE, i;
+
+    ext2_gds_free(em);
+    em->gd = kzalloc((pages + 1) * (uint32_t)sizeof(em->gd[0])); /* a NULL ends it */
+    for (i = 0; em->gd && i < pages; i++) {
+        em->gd[i] = kzalloc(sizeof(struct ext2_gd_page));
+        if (!em->gd[i]) {
+            ext2_gds_free(em);
+        }
+    }
+    return em->gd ? 0 : -ENOMEM;
+}
+
+void ext2_gds_free(struct ext2_mount *em)
+{
+    uint32_t i;
+
+    for (i = 0; em->gd && em->gd[i]; i++) {
+        kfree(em->gd[i]);
+    }
+    kfree(em->gd);
+    em->gd = 0;
+}
+
+uint8_t *ext2_gd(const struct ext2_mount *em, uint32_t g)
+{
+    return em->gd[g / EXT2_GD_PAGE]->raw[g % EXT2_GD_PAGE];
+}
+
+uint8_t *ext2_gd_state(const struct ext2_mount *em, uint32_t g)
+{
+    return &em->gd[g / EXT2_GD_PAGE]->state[g % EXT2_GD_PAGE];
+}
+
+ext2_blk_t ext2_gd_place(const struct ext2_mount *em, uint32_t g, int which)
+{
+    const uint8_t *gd = ext2_gd(em, g) + which;
+
+    return ext2_le32(gd) | (ext2_blk_t)ext2_le32(gd + 32) << 32;
+}
+
+/** Where the high half of the count `which` of a descriptor stands. */
+static int gd_high(int which)
+{
+    return which == EXT2_GD_UNUSED ? 50 : which + 32;
+}
+
+uint32_t ext2_gd_count(const uint8_t *gd, int which)
+{
+    return ext2_le16(gd + which) | ext2_le16(gd + gd_high(which)) << 16;
+}
+
+void ext2_gd_count_set(uint8_t *gd, int which, uint32_t count)
+{
+    uint8_t *high = gd + gd_high(which);
+
+    LE16_PUT(gd + which, count);
+    LE16_PUT(high, count >> 16);
+}
+
+uint64_t ext2_gd_at(const struct ext2_mount *em, uint32_t g)
+{
+    return (uint64_t)(em->first_data + 1) * em->block_size + (uint64_t)g * em->desc_size;
+}
+
+/* ---- the groups ---- */
+
+uint32_t ext2_group_of(const struct ext2_mount *em, ext2_blk_t blk, uint32_t *bit)
+{
+    ext2_blk_t at = blk - em->first_data;
+    uint32_t g = 0;
+    int i;
+
+    if (at <= 0xFFFFFFFFu) {
+        *bit = (uint32_t)at % em->bpg;
+        return (uint32_t)at / em->bpg;
+    }
+    /* A long division, since i686 has none of 64 bits here. The groups are
+     * fewer than 2^32. */
+    for (i = 31; i >= 0; i--) {
+        if (at >> i >= em->bpg) {
+            at -= (ext2_blk_t)em->bpg << i;
+            g |= (uint32_t)1 << i;
+        }
+    }
+    *bit = (uint32_t)at;
+    return g;
+}
+
+ext2_blk_t ext2_group_first(const struct ext2_mount *em, uint32_t g)
+{
+    return em->first_data + (ext2_blk_t)g * em->bpg;
+}
+
+/** The blocks of group `g`, of which the last group may have fewer. */
+uint32_t ext2_group_blocks(const struct ext2_mount *em, uint32_t g)
+{
+    ext2_blk_t left = em->blocks - ext2_group_first(em, g);
+
+    return left < em->bpg ? (uint32_t)left : em->bpg;
+}
+
+/* ---- the map of the volume's own blocks ---- */
+
+/**
+ * Add the `count` blocks from `first` on, which the caller has found inside the
+ * volume, to the map of the volume's own (`em->zones`), as those of inode `ino`
+ * or EXT2_ZONE_TABLE. A run that goes on where the last one added ended joins
+ * it, so the caller adds what lies together one after the other. Until
+ * `ext2_zones_settle` the map answers nothing. 0, -EFBIG for more runs than the
+ * map may have, or -ENOMEM.
+ */
+int ext2_zone_add(struct ext2_mount *em, ext2_blk_t first, uint32_t count, uint32_t ino)
+{
+    struct jbd2_table *t = &em->zones;
+    struct jbd2_run *last = t->count != 0 ? jbd2_table_at(t, t->count - 1) : 0;
+    struct jbd2_run run;
+
+    if (last && last->block == ino && last->phys + last->count == first &&
+        last->count <= 0xFFFFFFFFu - count) {
+        last->count += count;
         return 0;
     }
-    first = (uint32_t)blk;
-    last = first + count - 1;
-    for (g = (first - em->first_data) / em->bpg; g <= (last - em->first_data) / em->bpg; g++) {
-        uint32_t base = em->first_data + g * em->bpg, from = first > base ? first - base : 0;
-        const uint8_t *gd = em->gd + g * 32;
-        uint32_t bits = ext2_le32(gd + 0), nodes = ext2_le32(gd + 4), table = ext2_le32(gd + 8);
+    run.phys = first;
+    run.block = ino;
+    run.count = count;
+    return jbd2_table_add(t, &run, EXT2_ZONE_PAGES);
+}
 
-        if (ext2_has_super(em, g) && from <= ext2_gd_blocks(em)) {
+/**
+ * Make the map ready for `ext2_run_ok`: sorted, and neighbours of one owner
+ * joined. 0, or -EUCLEAN, logged, for a block that two of the
+ * volume's own structures have.
+ */
+int ext2_zones_settle(struct ext2_mount *em)
+{
+    struct jbd2_table *t = &em->zones;
+    struct jbd2_run *last = 0, run;
+    uint32_t i, kept = 0;
+
+    jbd2_table_sort(t);
+    for (i = 0; i < t->count; i++) {
+        run = *jbd2_table_at(t, i);
+        if (last && run.phys - last->phys < last->count) {
+            klog(KLOG_WARN, "ext2", "block %lu is in two of the volume's own tables",
+                 (unsigned long)run.phys);
+            return -EUCLEAN;
+        }
+        if (last && last->block == run.block && last->phys + last->count == run.phys &&
+            last->count <= 0xFFFFFFFFu - run.count) {
+            last->count += run.count;
+            continue;
+        }
+        last = jbd2_table_at(t, kept++);
+        *last = run;
+    }
+    t->count = kept;
+    return 0;
+}
+
+/**
+ * Whether every block of the run of `count` from `blk` on, at least one, may be
+ * inode `ino`'s: inside the volume, past the boot block, and none of the
+ * volume's own (`em->zones`) but those that are that inode's, the journal's or
+ * the orphan file's, as Linux's `ext4_inode_block_valid` judges. An `ino` of 0
+ * is nobody's.
+ */
+int ext2_run_ok(const struct ext2_mount *em, uint32_t ino, ext2_blk_t blk, uint32_t count)
+{
+    const struct jbd2_run *zone;
+    ext2_blk_t end = blk + count;
+
+    /* Block 0 is the boot block, or has the superblock at 4 KiB blocks. */
+    if (blk < em->first_data || blk == 0 || count == 0 || blk >= em->blocks ||
+        count > em->blocks - blk) {
+        return 0;
+    }
+    while (end > blk && (zone = jbd2_table_find(&em->zones, end - 1)) != 0 &&
+           zone->phys + zone->count > blk) {
+        if (ino == 0 || zone->block != ino) {
             return 0;
         }
-        if ((bits >= first && bits <= last) || (nodes >= first && nodes <= last) ||
-            (table <= last && first < table + ext2_inode_table_blocks(em))) {
-            return 0;
-        }
+        end = zone->phys;
     }
     return 1;
+}
+
+/** Whether the blocks of a run may hold data of a file that is nothing special
+ * to the volume (`ext2_run_ok`). */
+int ext2_data_run_ok(const struct ext2_mount *em, ext2_blk_t blk, uint32_t count)
+{
+    return ext2_run_ok(em, 0, blk, count);
 }
 
 /** Whether block `b` may hold data (`ext2_data_run_ok`). */
@@ -576,7 +750,7 @@ int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const 
         b = ext2_cache_get(em, blk, take == BCACHE_BLOCK_BYTES, &rc);
         if (!b) {
             if (take < BCACHE_BLOCK_BYTES) {
-                (void)read_failed(em, kind, 0, (uint32_t)(off >> em->block_shift), rc);
+                (void)read_failed(em, kind, 0, off >> em->block_shift, rc);
             }
             break;
         }
@@ -702,15 +876,16 @@ static const struct meta_rule {
     void (*seal)(struct ext2_meta *m);
 } meta_rules[META_KINDS] = {
 
-    {READ_SUPER, 0, 0},  /* META_SUPER */
-    {READ_DESC, 0, 0},   /* META_DESC */
-    {READ_BITMAP, 0, 0}, /* META_BLOCK_BITMAP */
-    {READ_BITMAP, 0, 0}, /* META_INODE_BITMAP */
-    {READ_SLOT, 0, 0},   /* META_INODE */
+    {READ_SUPER, 0, ext4_super_seal}, /* META_SUPER */
+    {READ_DESC, 0, ext4_desc_seal},   /* META_DESC */
+    {READ_BITMAP, 0, 0},              /* META_BLOCK_BITMAP */
+    {READ_BITMAP, 0, 0},              /* META_INODE_BITMAP */
+    {READ_SLOT, 0, ext4_inode_seal},  /* META_INODE */
     /* META_DIR */
     {READ_DATA, ext2_dir_check, ext2_dir_seal},
-    {READ_ATTR, 0, 0}, /* META_ATTR */
-    {READ_MAP, 0, 0},  /* META_POINTERS */
+    /* META_ATTR */
+    {READ_ATTR, ext4_attr_check, ext4_attr_seal},
+    {READ_MAP, 0, 0}, /* META_POINTERS */
     /* META_EXTENT */
     {READ_MAP, ext4_extent_check, ext4_extent_seal},
     /* META_ORPHAN */
@@ -735,11 +910,15 @@ int ext2_meta_sound(const struct ext2_mount *em, const struct bbuf *b, uint32_t 
 }
 
 /** Note that the block of `m` is sound as one of its kind (`ext2_meta_sound`).
- */
+ * One of the journal's map or of the orphan file's is not noted: it may name
+ * blocks that no other inode may (`ext2_run_ok`). */
 static void meta_checked_set(struct ext2_meta *m)
 {
     uint32_t shift = CHECKED_KIND_SHIFT(m->at);
 
+    if (m->kind == META_EXTENT && (m->ino == m->em->journal_ino || m->ino == m->em->orphan_ino)) {
+        return;
+    }
     m->b->checked = (m->b->checked & ~(15u << shift)) | (uint32_t)m->kind << shift |
                     checked_sectors(m->at, m->em->block_size);
 }

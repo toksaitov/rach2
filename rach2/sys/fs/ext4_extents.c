@@ -168,9 +168,10 @@ static const char *tree_head_fault(const uint8_t *p, uint32_t most)
     return 0;
 }
 
-/** What is wrong with the entries of node `p`, whose header is sound, or NULL:
- * each begins behind the one before it, and what it names may hold data. */
-static const char *tree_entries_fault(const struct ext2_mount *em, const uint8_t *p)
+/** What is wrong with the entries of node `p` of inode `ino`'s tree, whose
+ * header is sound, or NULL: each begins behind the one before it, and what it
+ * names may be that inode's. */
+static const char *tree_entries_fault(const struct ext2_mount *em, uint32_t ino, const uint8_t *p)
 {
     uint32_t i, count = tree_count(p);
     uint64_t free = 0; /* the first block of the file no entry so far maps */
@@ -195,7 +196,7 @@ static const char *tree_entries_fault(const struct ext2_mount *em, const uint8_t
         if (free > TREE_END) {
             return "blocks past a file's end";
         }
-        if (!ext2_data_run_ok(em, e.phys, e.count)) {
+        if (!ext2_run_ok(em, ino, e.phys, e.count)) {
             return "a block out of range";
         }
     }
@@ -222,7 +223,7 @@ int ext4_extent_check(const struct ext2_meta *m)
         why = "a bad checksum";
     }
     if (!why) {
-        why = tree_entries_fault(m->em, p);
+        why = tree_entries_fault(m->em, m->ino, p);
     }
     if (why) {
         klog(KLOG_WARN, "ext2", "inode %d: extent block %lu has %s", (int)m->ino,
@@ -330,7 +331,7 @@ static int tree_find(struct ext2_mount *em, const struct ext2_node *n, uint32_t 
     path->end = TREE_END;
     path->depth = why ? 0 : (int)tree_height(p);
     if (!why) {
-        why = tree_entries_fault(em, p);
+        why = tree_entries_fault(em, n->ino, p);
     }
     while (!why) {
         struct tree_step *step = &path->step[level];
@@ -562,7 +563,7 @@ static int tree_leave(struct tree_change *c, ext2_blk_t blk, int use)
 /** Take a block for a new node of the change `c`, from `hint` on. A bitmap that
  * is damaged may give one that is on the way already, which is -EIO, reported:
  * the change would be made in a node that it had emptied. 0 or -errno. */
-static int tree_block_take(struct tree_change *c, uint32_t hint)
+static int tree_block_take(struct tree_change *c, ext2_blk_t hint)
 {
     uint32_t *blk = &c->blk[c->fresh];
     int rc = ext2_alloc_node(c->em, hint, blk), level;
@@ -603,7 +604,7 @@ static int inode_leave(struct ext2_mount *em, const struct ext2_node *n)
  * a tree of too many levels or more nodes than `i_blocks` can count; or -errno,
  * with nothing changed and nothing kept.
  */
-static int tree_prepare(struct tree_change *c, uint32_t hint)
+static int tree_prepare(struct tree_change *c, ext2_blk_t hint)
 {
     const struct tree_path *path = &c->path;
     uint32_t want, i;
@@ -795,7 +796,7 @@ static int tree_half(struct ext2_mount *em, struct ext2_node *n, int rc)
  * fenced. 0; or -errno, with the tree as it was unless the node is fenced or
  * the release of an empty node failed, whose block then stays taken.
  */
-static int tree_change(struct tree_change *c, uint32_t hint)
+static int tree_change(struct tree_change *c, ext2_blk_t hint)
 {
     uint32_t sectors = c->em->block_size / 512, fresh;
     int rc = tree_prepare(c, hint), level;
@@ -884,7 +885,7 @@ static int tree_take(struct ext2_mount *em, struct ext2_node *n, uint32_t index,
     if (most == 0) {
         return -EFBIG;
     }
-    got = ext2_map_take(em, (uint32_t)goal, 0, most, &first);
+    got = ext2_map_take(em, goal, 0, most, &first);
     if (got < 0) {
         return got;
     }
@@ -895,7 +896,7 @@ static int tree_take(struct ext2_mount *em, struct ext2_node *n, uint32_t index,
     tree_edit_make(&c, &e, 1, 0);
     ext2_node_blocks_add(n, (uint32_t)got * (em->block_size / 512));
     rc = names ? tree_leave_names(em, n, first) : 0;
-    rc = rc == 0 ? tree_change(&c, first + (uint32_t)got) : rc;
+    rc = rc == 0 ? tree_change(&c, (ext2_blk_t)first + (uint32_t)got) : rc;
     if (rc != 0) {
         ext2_node_blocks_sub(n, (uint32_t)got * (em->block_size / 512));
         while (got > 0) {
@@ -1010,14 +1011,12 @@ static void freed_add(struct tree_freed *f, ext2_blk_t phys, uint32_t count)
 }
 
 /** The first of the `count` blocks that end before block `end` of the volume
- * which is in the group of the last. The rest of the long division is found in
- * two steps, since the number has 48 bits and that of a group's blocks 16. */
+ * which is in the group of the last. */
 static ext2_blk_t freed_from(const struct ext2_mount *em, ext2_blk_t end, uint32_t count)
 {
-    ext2_blk_t last = end - 1 - em->first_data;
-    uint32_t in = (uint32_t)(last >> 16) % em->bpg;
+    uint32_t in;
 
-    in = (in << 16 | ((uint32_t)last & 0xFFFFu)) % em->bpg;
+    (void)ext2_group_of(em, end - 1, &in);
     return in < count - 1 ? end - 1 - in : end - count;
 }
 

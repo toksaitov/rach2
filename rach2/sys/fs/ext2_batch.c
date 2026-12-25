@@ -336,11 +336,10 @@ static int reserve_in(struct ext2_mount *em, struct ext2_write_plan *plan, uint3
                       uint32_t from, uint32_t end)
 {
     struct ext2_reservation *list = plan->reservations, *r = &list[plan->allocs];
-    uint8_t *gd = em->gd + g * 32;
     uint32_t bit, block;
     int i, rc;
 
-    if (ext2_le16(gd + 12) == 0) {
+    if (ext2_gd_count(ext2_gd(em, g), EXT2_GD_FREE_BLOCKS) == 0) {
         return -ENOSPC;
     }
     for (bit = from; bit < end; bit++) {
@@ -351,7 +350,7 @@ static int reserve_in(struct ext2_mount *em, struct ext2_write_plan *plan, uint3
         if (bit >= end) {
             break;
         }
-        block = em->first_data + g * em->bpg + bit;
+        block = (uint32_t)ext2_group_first(em, g) + bit;
         for (i = 0; i < plan->allocs && list[i].block != block; i++) {
         }
         if (i != plan->allocs) {
@@ -367,12 +366,13 @@ static int reserve_in(struct ext2_mount *em, struct ext2_write_plan *plan, uint3
         if (rc < 0) {
             return rc;
         }
-        r->bitmap = writeback_meta(em, READ_BITMAP, 0, ext2_le32(gd), WB_ALLOC, &rc);
+        r->bitmap = writeback_meta(
+            em, READ_BITMAP, 0, (uint32_t)ext2_gd_place(em, g, EXT2_BLOCK_BITMAP), WB_ALLOC, &rc);
         if (!r->bitmap) {
             return rc;
         }
-        r->descriptor =
-            writeback_meta(em, READ_DESC, 0, em->first_data + 1 + (g * 32) / 4096, WB_ALLOC, &rc);
+        r->descriptor = writeback_meta(
+            em, READ_DESC, 0, (uint32_t)(ext2_gd_at(em, g) >> BCACHE_BLOCK_SHIFT), WB_ALLOC, &rc);
         if (!r->descriptor) {
             return rc;
         }
@@ -401,9 +401,9 @@ static int reserve_in(struct ext2_mount *em, struct ext2_write_plan *plan, uint3
  */
 static int writeback_reserve(struct ext2_mount *em, struct ext2_write_plan *plan)
 {
-    uint32_t start = ext2_alloc_hint(em);
+    ext2_blk_t start = ext2_alloc_hint(em);
     uint64_t free = ext2_free_blocks(em);
-    uint32_t g0, tried, g;
+    uint32_t g0, in, tried, g;
     int count = plan->allocs, rc;
 
     if (!ext2_allocates(em)) {
@@ -416,22 +416,19 @@ static int writeback_reserve(struct ext2_mount *em, struct ext2_write_plan *plan
     if (start >= em->blocks) {
         start = em->first_data;
     }
-    g0 = (start - em->first_data) / em->bpg;
+    g0 = ext2_group_of(em, start, &in);
     for (tried = 0; tried <= em->groups; tried++) {
         uint32_t from, end;
         int took;
 
         g = (g0 + tried) % em->groups;
-        if (ext2_le16(em->gd + g * 32 + 12) == 0) {
+        if (ext2_gd_count(ext2_gd(em, g), EXT2_GD_FREE_BLOCKS) == 0) {
             continue;
         }
-        from = tried == 0 ? (start - em->first_data) % em->bpg : 0;
-        end = em->blocks - (em->first_data + g * em->bpg);
-        if (end > em->bpg) {
-            end = em->bpg;
-        }
-        if (tried == em->groups && end > (start - em->first_data) % em->bpg) {
-            end = (start - em->first_data) % em->bpg;
+        from = tried == 0 ? in : 0;
+        end = ext2_group_blocks(em, g);
+        if (tried == em->groups && end > in) {
+            end = in;
         }
         took = plan_group_lock(em, plan, g);
         rc = reserve_in(em, plan, g, from, end);
@@ -653,12 +650,13 @@ static void writeback_commit(struct ext2_mount *em, struct ext2_node *n, uint64_
     }
     for (i = 0; i < plan->allocs; i++) {
         struct ext2_reservation *r = &plan->reservations[i];
-        uint8_t *gd = em->gd + r->group * 32;
+        uint8_t *gd = ext2_gd(em, r->group);
 
         r->bitmap->data[r->bit / 8] |= (uint8_t)(1u << (r->bit % 8));
         r->bitmap->dirty = 1;
-        LE16_PUT(gd + 12, ext2_le16(gd + 12) - 1);
-        k_memcpy(r->descriptor->data + (r->group * 32) % 4096, gd, 32);
+        ext2_gd_count_set(gd, EXT2_GD_FREE_BLOCKS, ext2_gd_count(gd, EXT2_GD_FREE_BLOCKS) - 1);
+        k_memcpy(r->descriptor->data + (ext2_gd_at(em, r->group) & (BCACHE_BLOCK_BYTES - 1)), gd,
+                 em->desc_size);
         r->descriptor->dirty = 1;
         ext2_node_share_group(em, n, r->group, 0);
         ext2_count_blocks(em, -1, r->block + 1);
@@ -848,13 +846,13 @@ static void drain_mark(struct bbuf *b, const struct ext2_image *im)
  * checks. */
 static uint32_t drain_bitmap_group(const struct ext2_mount *em, const struct ext2_image *im)
 {
-    uint32_t g;
+    uint32_t g, bit;
 
-    if (im->stage != WB_ALLOC || im->block < em->first_data) {
+    if (im->stage != WB_ALLOC || im->block < em->first_data || im->block >= em->blocks) {
         return em->groups;
     }
-    g = (im->block - em->first_data) / em->bpg;
-    return g < em->groups && ext2_le32(em->gd + g * 32) == im->block ? g : em->groups;
+    g = ext2_group_of(em, im->block, &bit);
+    return ext2_gd_place(em, g, EXT2_BLOCK_BITMAP) == im->block ? g : em->groups;
 }
 
 /** Whether SIGKILL may end the calling thread's write: it has a process
@@ -1380,7 +1378,7 @@ int32_t ext2_writeback_fit(struct ext2_mount *em, struct ext2_node *n, uint64_t 
                            const uint8_t *src, uint32_t len)
 {
     struct ext2_node *held[EXT2_WB_NODES];
-    uint32_t missed;
+    uint64_t missed;
     int32_t rc;
     int tries, count;
 

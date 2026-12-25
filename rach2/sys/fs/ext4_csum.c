@@ -3,3 +3,177 @@
  * and for the superblock, the group descriptors and the inodes.
  */
 #include "ext2_internal.h"
+#include "crc32c.h"
+
+/*
+ * Each is a CRC-32C, stored little-endian. The superblock's begins at ~0. The
+ * others begin at the volume's seed, carried over what names the block, so that
+ * one written in another's place is found out: a descriptor's over its group's
+ * number, an inode's over its number and its generation, an attribute block's
+ * over its place on the volume. The bytes of the sum itself count as zeros. A
+ * field with room for 16 bits has the low ones.
+ */
+#define SB_CREATOR_OS    72
+#define SB_UUID          104
+#define SB_CSUM_TYPE     373
+#define SB_CSUM_SEED     624
+#define SB_CSUM          1020
+#define SB_CSUM_CRC32C   1
+#define DESC_CSUM        30
+#define INODE_GENERATION 100
+#define INODE_CSUM       124
+#define INODE_CSUM_HIGH  130
+#define ATTR_CSUM        16
+
+/** Carry `crc` over `bytes` zeros, 4 at most, a sum's own place. */
+static uint32_t sum_zeros(uint32_t crc, uint32_t bytes)
+{
+    static const uint8_t none[4];
+
+    return crc32c(crc, none, bytes);
+}
+
+/** The volume's seed carried over the 32 bits of `a`. */
+static uint32_t sum_from(const struct ext2_mount *em, uint32_t a)
+{
+    uint8_t le[4];
+
+    LE32_PUT(le, a);
+    return crc32c(em->csum.seed, le, sizeof(le));
+}
+
+const char *ext4_csum_take(struct ext2_mount *em, const uint8_t *sb)
+{
+    em->csum.on = (em->ro_compat & EXT2_RO_METADATA_CSUM) != 0;
+    em->csum.inodes = em->csum.on && ext2_le32(sb + SB_CREATOR_OS) == 0;
+    em->csum.seed = (em->incompat & EXT2_INCOMPAT_CSUM_SEED) ? ext2_le32(sb + SB_CSUM_SEED)
+                                                             : crc32c(~0u, sb + SB_UUID, 16);
+    if (em->csum.on && sb[SB_CSUM_TYPE] != SB_CSUM_CRC32C) {
+        return "checksums of an unknown kind";
+    }
+    if (em->csum.on && ext2_le32(sb + SB_CSUM) != crc32c(~0u, sb, SB_CSUM)) {
+        return "the superblock's checksum";
+    }
+    return 0;
+}
+
+void ext4_super_seal(struct ext2_meta *m)
+{
+    uint8_t *sb = m->data + (1024u & (m->em->block_size - 1));
+    uint32_t sum;
+
+    if (m->em->csum.on) {
+        sum = crc32c(~0u, sb, SB_CSUM);
+        LE32_PUT(sb + SB_CSUM, sum);
+    }
+}
+
+/** The checksum of the descriptor `raw` of group `g`. */
+static uint32_t desc_sum(const struct ext2_mount *em, uint32_t g, const uint8_t *raw)
+{
+    uint32_t crc = sum_zeros(crc32c(sum_from(em, g), raw, DESC_CSUM), 2);
+
+    return crc32c(crc, raw + DESC_CSUM + 2, em->desc_size - DESC_CSUM - 2) & 0xFFFFu;
+}
+
+int ext4_desc_sound(const struct ext2_mount *em, uint32_t g, const uint8_t *raw)
+{
+    return !em->csum.on || ext2_le16(raw + DESC_CSUM) == desc_sum(em, g, raw);
+}
+
+void ext4_desc_seal(struct ext2_meta *m)
+{
+    const struct ext2_mount *em = m->em;
+    uint8_t *raw = m->data + ((uint32_t)ext2_gd_at(em, m->ino) & (em->block_size - 1));
+
+    if (em->csum.on) {
+        LE16_PUT(raw + DESC_CSUM, desc_sum(em, m->ino, raw));
+    }
+}
+
+/** Whether the slot `raw` has the high half of its checksum. */
+static int inode_sum_wide(const struct ext2_mount *em, const uint8_t *raw)
+{
+    return em->inode_size > EXT2_GOOD_OLD &&
+           EXT2_GOOD_OLD + ext2_le16(raw + EXT2_EXTRA_ISIZE) >= INODE_CSUM_HIGH + 2u;
+}
+
+/** The checksum of the slot `raw` of inode `ino`, 32 bits of it. */
+static uint32_t inode_sum(const struct ext2_mount *em, uint32_t ino, const uint8_t *raw)
+{
+    uint32_t at = INODE_CSUM + 2;
+    uint32_t crc = crc32c(sum_from(em, ino), raw + INODE_GENERATION, 4);
+
+    crc = sum_zeros(crc32c(crc, raw, INODE_CSUM), 2);
+    if (inode_sum_wide(em, raw)) {
+        crc = sum_zeros(crc32c(crc, raw + at, INODE_CSUM_HIGH - at), 2);
+        at = INODE_CSUM_HIGH + 2;
+    }
+    return crc32c(crc, raw + at, em->inode_size - at);
+}
+
+int ext4_inode_sound(const struct ext2_mount *em, uint32_t ino, const uint8_t *raw)
+{
+    uint32_t sum, i;
+
+    if (!em->csum.inodes) {
+        return 1;
+    }
+    sum = inode_sum(em, ino, raw);
+    if (ext2_le16(raw + INODE_CSUM) == (sum & 0xFFFFu) &&
+        (!inode_sum_wide(em, raw) || ext2_le16(raw + INODE_CSUM_HIGH) == sum >> 16)) {
+        return 1;
+    }
+    for (i = 0; i < em->inode_size && raw[i] == 0; i++) {
+    }
+    return i == em->inode_size;
+}
+
+void ext4_inode_seal(struct ext2_meta *m)
+{
+    const struct ext2_mount *em = m->em;
+    uint8_t *raw = m->data + ((uint32_t)ext2_inode_offset(em, m->ino) & (em->block_size - 1));
+    uint32_t sum;
+
+    if (!em->csum.inodes) {
+        return;
+    }
+    sum = inode_sum(em, m->ino, raw);
+    LE16_PUT(raw + INODE_CSUM, sum);
+    if (inode_sum_wide(em, raw)) {
+        LE16_PUT(raw + INODE_CSUM_HIGH, sum >> 16);
+    }
+}
+
+/** The checksum of the attribute block `m`. */
+static uint32_t attr_sum(const struct ext2_meta *m)
+{
+    uint8_t le[8];
+    uint32_t crc;
+
+    LE32_PUT(le, (uint32_t)m->blk);
+    LE32_PUT(le + 4, (uint32_t)(m->blk >> 32));
+    crc = crc32c(crc32c(m->em->csum.seed, le, sizeof(le)), m->data, ATTR_CSUM);
+    crc = sum_zeros(crc, 4);
+    return crc32c(crc, m->data + ATTR_CSUM + 4, m->em->block_size - ATTR_CSUM - 4);
+}
+
+int ext4_attr_check(const struct ext2_meta *m)
+{
+    if (m->em->csum.on && ext2_le32(m->data + ATTR_CSUM) != attr_sum(m)) {
+        klog(KLOG_WARN, "ext2", "inode %d: attribute block %lu has a bad checksum", (int)m->ino,
+             (unsigned long)m->blk);
+        return -EUCLEAN;
+    }
+    return 0;
+}
+
+void ext4_attr_seal(struct ext2_meta *m)
+{
+    uint32_t sum;
+
+    if (m->em->csum.on) {
+        sum = attr_sum(m);
+        LE32_PUT(m->data + ATTR_CSUM, sum);
+    }
+}

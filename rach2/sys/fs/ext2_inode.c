@@ -4,6 +4,7 @@
  */
 
 #include "ext2_internal.h"
+#include "ext4_csum.h"
 #include "walkseq.h"
 #include "../lib/kirq.h"
 #include "../mm/filemap.h"
@@ -562,7 +563,8 @@ int ext2_fast_link(const struct ext2_mount *em, const struct ext2_node *n)
  * once its number passes Linux's check for a slot of kind `kind`
  * (fs/ext2/inode.c:1322). A READ_SLOT, the slot of a file met at run time,
  * must be the root's or at least `s_first_ino`, and within the count; a
- * number below that names a reserved inode no entry may name, and is
+ * number below that, or that of the journal or the orphan file wherever the
+ * superblock puts them, names a reserved inode no entry may name, and is
  * logged as `ext2: inode N: bad inode number`, reported to the mount's
  * policy (`ext2_mark_error`) and -EIO, as Linux's `ext2_get_inode` reports
  * it. READ_QUIET, the check's, which reads the reserved inodes too, asks
@@ -574,7 +576,8 @@ int ext2_slot_at(struct ext2_mount *em, int kind, uint32_t ino, uint64_t *at)
 {
     if (ino == 0 || ino > em->inodes) {
         klog(KLOG_WARN, "ext2", "inode %d is past the count %d", (int)ino, (int)em->inodes);
-    } else if (kind != READ_QUIET && ino != EXT2_ROOT_INO && ino < em->first_ino) {
+    } else if (kind != READ_QUIET && ino != EXT2_ROOT_INO &&
+               (ino < em->first_ino || ino == em->journal_ino || ino == em->orphan_ino)) {
         klog(KLOG_WARN, "ext2", "inode %d: bad inode number", (int)ino);
     } else {
         *at = ext2_inode_offset(em, ino);
@@ -604,7 +607,8 @@ static int slot_read(struct ext2_mount *em, int kind, uint32_t ino, uint8_t *raw
  * the owner and group have their high halves at bytes 120 and 122, and a
  * regular file's size has its high word at byte 108. An `i_extra_isize`
  * that is not a multiple of 4 or passes the slot is logged and -EIO, as
- * Linux's ext4 `__ext4_iget` refuses it, and with `report` set is reported
+ * Linux's ext4 `__ext4_iget` refuses it, and so is a slot whose checksum is
+ * wrong (`ext4_inode_sound`); with `report` set both are reported
  * to the mount's policy (`ext2_mark_error`). With `report` set, the loader
  * of a file met at run time, three more are refused as Linux's
  * `ext2_get_inode` and `ext2_iget` refuse them (fs/ext2/inode.c:1348, 1436,
@@ -638,6 +642,10 @@ static int inode_load(struct ext2_mount *em, uint32_t ino, struct ext2_node *n, 
             goto damaged;
         }
     }
+    if (!ext4_inode_sound(em, ino, raw)) {
+        klog(KLOG_WARN, "ext2", "inode %d: its checksum is wrong", (int)ino);
+        goto damaged;
+    }
     n->mode = ext2_le16(raw + 0);
     n->uid = ext2_le16(raw + 2) | (ext2_le16(raw + 120) << 16);
     n->gid = ext2_le16(raw + 24) | (ext2_le16(raw + 122) << 16);
@@ -661,8 +669,11 @@ static int inode_load(struct ext2_mount *em, uint32_t ino, struct ext2_node *n, 
     }
     n->flags = ext2_le32(raw + 32);
     n->blocks = blocks_get(em, n, raw);
-    n->generation = ext2_le32(raw + 100);
     n->file_acl = ext2_le32(raw + 104);
+    if (em->incompat & EXT2_INCOMPAT_64BIT) {
+        n->file_acl |= (ext2_blk_t)ext2_le16(raw + EXT2_ACL_HIGH) << 32;
+    }
+    n->generation = ext2_le32(raw + 100);
     if (report && n->file_acl != 0 && ext2_zone_check(em, ino, "attribute block", n->file_acl)) {
         return -EIO;
     }
@@ -1612,9 +1623,9 @@ uint64_t ext2_inode_offset(const struct ext2_mount *em, uint32_t ino)
 {
     uint32_t g = (ino - 1) / em->ipg;
     uint32_t index = (ino - 1) % em->ipg;
-    uint32_t table = ext2_le32(em->gd + g * 32 + 8);
 
-    return (uint64_t)table * em->block_size + (uint64_t)index * em->inode_size;
+    return ext2_gd_place(em, g, EXT2_INODE_TABLE) * em->block_size +
+           (uint64_t)index * em->inode_size;
 }
 
 /**
@@ -1680,7 +1691,10 @@ static void inode_encode(struct ext2_mount *em, const struct ext2_node *n, uint8
         LE32_PUT(raw + 40 + i * 4, n->block[i]);
     }
     LE32_PUT(raw + 100, n->generation);
-    LE32_PUT(raw + 104, n->file_acl);
+    LE32_PUT(raw + 104, (uint32_t)n->file_acl);
+    if (em->incompat & EXT2_INCOMPAT_64BIT) {
+        LE16_PUT(raw + EXT2_ACL_HIGH, (uint32_t)(n->file_acl >> 32));
+    }
     LE16_PUT(raw + 120, (n->uid >> 16) & 0xFFFFu);
     LE16_PUT(raw + 122, (n->gid >> 16) & 0xFFFFu);
     if ((n->mode & S_IFMT_) == S_IFREG_) {
@@ -2001,14 +2015,14 @@ void ext2_block_fetch(struct ext2_mount *em, uint64_t at)
  * block's bitmap. */
 static void inode_blocks_fetch(struct ext2_mount *em, const struct ext2_node *n)
 {
-    uint32_t g = (n->ino - 1) / em->ipg;
+    uint32_t g = (n->ino - 1) / em->ipg, bit;
 
-    ext2_block_fetch(em, (uint64_t)ext2_le32(em->gd + g * 32 + 4) * em->block_size);
+    ext2_block_fetch(em, ext2_gd_place(em, g, EXT2_INODE_BITMAP) * em->block_size);
     ext2_gd_fetch(em, g);
     if (n->file_acl != 0 && ext2_data_block_ok(em, n->file_acl)) {
-        g = (n->file_acl - em->first_data) / em->bpg;
-        ext2_block_fetch(em, (uint64_t)n->file_acl * em->block_size);
-        ext2_block_fetch(em, (uint64_t)ext2_le32(em->gd + g * 32) * em->block_size);
+        g = ext2_group_of(em, n->file_acl, &bit);
+        ext2_block_fetch(em, n->file_acl * em->block_size);
+        ext2_block_fetch(em, ext2_gd_place(em, g, EXT2_BLOCK_BITMAP) * em->block_size);
     }
 }
 

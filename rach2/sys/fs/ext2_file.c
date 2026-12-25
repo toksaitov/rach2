@@ -118,7 +118,7 @@ static int read_missing(struct ext2_mount *em, const struct ext2_node *n, uint64
                         uint64_t *blk)
 {
     ext2_blk_t b = 0;
-    uint32_t missed;
+    uint64_t missed;
     int rc;
 
     ext2_plan_begin(em, 0);

@@ -17,7 +17,7 @@ struct map_slot {
                        * pointer block that is not there */
     uint32_t left;    /* the blocks of the file from this one on whose pointers
                        * follow it there, or that are missing with it */
-    uint32_t hint;    /* where to look for a free block for it (`map_reach`) */
+    ext2_blk_t hint;  /* where to look for a free block for it (`map_reach`) */
 };
 
 /** The height of the tree of pointers that block `*index` of a file's data
@@ -201,7 +201,7 @@ static int punch_fits(struct punch_walk *w, uint64_t slot_at, int level, uint32_
 {
     struct ext2_mount *em = w->em;
     uint64_t at = slot_at >> em->block_shift;
-    uint32_t g = b != 0 ? (b - em->first_data) / em->bpg : 0, i = 0;
+    uint32_t bit, g = b != 0 ? ext2_group_of(em, b, &bit) : 0, i = 0;
     int slot = slot_at != 0 && w->last[level] != at;
 
     if (!em->journal) {
@@ -638,16 +638,16 @@ static int map_zero(struct ext2_mount *em, const struct ext2_node *n, uint32_t b
  * holds `n`'s lock. 0, or -errno.
  */
 static int map_branch(struct ext2_mount *em, struct ext2_node *n, uint32_t *slot, uint64_t slot_at,
-                      int level, uint32_t hint)
+                      int level, ext2_blk_t hint)
 {
     uint32_t owner = (n->mode & S_IFMT_) == S_IFREG_ ? n->ino : 0;
-    uint32_t b;
+    uint32_t b, bit;
     int rc = ext2_alloc_block(em, hint, &b);
 
     if (rc != 0) {
         return rc;
     }
-    ext2_node_share_group(em, n, (b - em->first_data) / em->bpg, 0);
+    ext2_node_share_group(em, n, ext2_group_of(em, b, &bit), EXT2_BLOCK_BITMAP);
     rc = map_zero(em, n, b, level);
     if (rc != 0) {
         ext2_block_unwind(em, b);
@@ -772,7 +772,7 @@ int ext2_map_alloc(struct ext2_mount *em, struct ext2_node *n, uint32_t index, u
 {
     uint32_t sectors = em->block_size / 512;
     uint32_t owner = (n->mode & S_IFMT_) == S_IFREG_ ? n->ino : 0;
-    uint32_t b;
+    uint32_t b, bit;
     struct map_slot s;
     int rc;
 
@@ -792,7 +792,7 @@ int ext2_map_alloc(struct ext2_mount *em, struct ext2_node *n, uint32_t index, u
         if (rc != 0) {
             return rc;
         }
-        ext2_node_share_group(em, n, (b - em->first_data) / em->bpg, 0);
+        ext2_node_share_group(em, n, ext2_group_of(em, b, &bit), EXT2_BLOCK_BITMAP);
         ext2_node_blocks_add(n, sectors);
         if (s.slot_at != 0) {
             rc = map_zero(em, n, b, 0);
@@ -886,21 +886,26 @@ int ext2_map_find(struct ext2_mount *em, const struct ext2_node *n, uint32_t ind
 
 /** Whether block `b` of the volume is free and in the group of the block before
  * it, for a run that goes on there. */
-static int map_next_free(struct ext2_mount *em, uint32_t b)
+static int map_next_free(struct ext2_mount *em, ext2_blk_t b)
 {
-    uint32_t g = (b - em->first_data) / em->bpg, i = (b - em->first_data) % em->bpg, clear = i + 1;
+    uint32_t g, i, clear;
     int rc;
 
-    if (b >= em->blocks || i == 0) {
+    if (b < em->first_data || b >= em->blocks) {
         return 0;
     }
+    g = ext2_group_of(em, b, &i);
+    if (i == 0) {
+        return 0;
+    }
+    clear = i + 1;
     ext2_group_lock(em, g);
     rc = ext2_bit_first_clear(em, g, EXT2_BLOCK_BITMAP, i, i + 1, &clear);
     ext2_group_unlock(em, g);
     return rc == 0 && clear == i;
 }
 
-int ext2_map_take(struct ext2_mount *em, uint32_t hint, int there, uint32_t most, uint32_t *first)
+int ext2_map_take(struct ext2_mount *em, ext2_blk_t hint, int there, uint32_t most, uint32_t *first)
 {
     uint32_t count = 0, b;
     int rc = 0;
@@ -917,7 +922,7 @@ int ext2_map_take(struct ext2_mount *em, uint32_t hint, int there, uint32_t most
         if (count++ == 0) {
             *first = b;
         }
-        hint = b + 1;
+        hint = (ext2_blk_t)b + 1;
     }
     return count > 0 ? (int)count : rc;
 }
@@ -934,7 +939,8 @@ static int map_step(struct ext2_mount *em, struct ext2_node *n, uint32_t index,
                     const struct map_slot *s, uint32_t most, struct ext2_run *run)
 {
     uint8_t raw[MAP_STEP * 4];
-    uint32_t hint = run->count ? (uint32_t)run->phys + run->count : s->hint, next = 0, count, i = 0;
+    ext2_blk_t hint = run->count ? run->phys + run->count : s->hint;
+    uint32_t next = 0, count, i = 0;
     int rc = ext2_map_take(em, hint, run->count != 0, most < MAP_STEP ? most : MAP_STEP, &next);
 
     if (rc <= 0) {

@@ -153,6 +153,7 @@ static __inline__ void extsuper_features(const unsigned char *sb, char out[EXTSU
     } names[] = {{EXTSUPER_COMPAT, 0x4ul, "has_journal"},
                  {EXTSUPER_COMPAT, 0x400ul, "fast_commit"},
                  {EXTSUPER_COMPAT, 0x1000ul, "orphan_file"},
+                 {EXTSUPER_INCOMPAT, 0x1ul, "compression"},
                  {EXTSUPER_INCOMPAT, 0x4ul, "needs_recovery"},
                  {EXTSUPER_INCOMPAT, 0x8ul, "journal_dev"},
                  {EXTSUPER_INCOMPAT, 0x10ul, "meta_bg"},
@@ -161,6 +162,7 @@ static __inline__ void extsuper_features(const unsigned char *sb, char out[EXTSU
                  {EXTSUPER_INCOMPAT, 0x100ul, "mmp"},
                  {EXTSUPER_INCOMPAT, 0x200ul, "flex_bg"},
                  {EXTSUPER_INCOMPAT, 0x400ul, "ea_inode"},
+                 {EXTSUPER_INCOMPAT, 0x1000ul, "dirdata"},
                  {EXTSUPER_INCOMPAT, 0x2000ul, "metadata_csum_seed"},
                  {EXTSUPER_INCOMPAT, 0x4000ul, "large_dir"},
                  {EXTSUPER_INCOMPAT, 0x8000ul, "inline_data"},
@@ -172,7 +174,10 @@ static __inline__ void extsuper_features(const unsigned char *sb, char out[EXTSU
                  {EXTSUPER_RO_COMPAT, 0x100ul, "quota"},
                  {EXTSUPER_RO_COMPAT, 0x200ul, "bigalloc"},
                  {EXTSUPER_RO_COMPAT, 0x400ul, "metadata_csum"},
+                 {EXTSUPER_RO_COMPAT, 0x800ul, "replica"},
+                 {EXTSUPER_RO_COMPAT, 0x1000ul, "read-only"},
                  {EXTSUPER_RO_COMPAT, 0x2000ul, "project"},
+                 {EXTSUPER_RO_COMPAT, 0x4000ul, "shared_blocks"},
                  {EXTSUPER_RO_COMPAT, 0x8000ul, "verity"},
                  {EXTSUPER_RO_COMPAT, 0x10000ul, "orphan_present"}};
     unsigned long incompat = extsuper_flags(sb, EXTSUPER_INCOMPAT) & ~(unsigned long)0x2u;

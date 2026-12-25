@@ -986,7 +986,7 @@ struct process {
      * (fs/ext2_meta.c's `volume_get`). Kept by the thread, so that plans in
      * two groups of one mount run at once. */
     void *fs_plan;
-    uint32_t fs_missed;
+    uint64_t fs_missed;
     /* The handles this thread has open on the journals of ext3 and ext4
      * mounts, the innermost first, one a mount, each on the stack of the call
      * that opened it (fs/ext2_tx.c), as Linux keeps `journal_info`. */

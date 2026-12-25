@@ -601,8 +601,8 @@ void ext2_node_share(struct ext2_mount *em, struct ext2_node *n, uint32_t block)
  * for blocks and 4 for inodes, and the block of that descriptor. */
 void ext2_node_share_group(struct ext2_mount *em, struct ext2_node *n, uint32_t g, uint32_t bitmap)
 {
-    ext2_node_share(em, n, ext2_le32(em->gd + g * 32 + bitmap));
-    ext2_node_share(em, n, em->first_data + 1 + (g * 32) / BCACHE_BLOCK_BYTES);
+    ext2_node_share(em, n, (uint32_t)ext2_gd_place(em, g, (int)bitmap));
+    ext2_node_share(em, n, (uint32_t)(ext2_gd_at(em, g) >> BCACHE_BLOCK_SHIFT));
 }
 
 /* The rounds an `fsync` makes before it writes the whole device instead,

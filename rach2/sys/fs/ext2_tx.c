@@ -299,7 +299,7 @@ int ext2_tx_forget(struct ext2_mount *em, ext2_blk_t blk)
     if (blk > 0xFFFFFFFFu) {
         return -EFBIG;
     }
-    if (!ext2_data_block_ok(em, (uint32_t)blk)) {
+    if (!ext2_data_block_ok(em, blk)) {
         return 0;
     }
     do {
