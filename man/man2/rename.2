@@ -1,4 +1,4 @@
-.Dd November 19, 2026
+.Dd December 25, 2026
 .Dt RENAME 2
 .Os
 .Sh NAME
@@ -165,6 +165,8 @@ One in use, which a descriptor or a working directory refers to, is
 replaced, as on Linux.
 A directory cannot be moved into itself or below itself.
 A directory and a nondirectory cannot replace each other.
+FAT32 and exFAT find a name whatever the case of its letters, and a name that
+is replaced keeps the spelling it has, as on Linux's vfat.
 .Pp
 The root itself,
 .Pa / ,

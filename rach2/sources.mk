@@ -93,6 +93,7 @@ C_SRC_SHARED = kernel.c \
     sys/fs/dpath.c \
     sys/fs/fat32.c \
     sys/fs/fat32name.c \
+    sys/fs/fatchange.c \
     sys/fs/fatcommon.c \
     sys/fs/exfat.c \
     sys/fs/ext2.c \

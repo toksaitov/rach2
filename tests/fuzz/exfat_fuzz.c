@@ -9,7 +9,7 @@
  * those three reaches it whatever the checksum says.
  *
  * fuzz-deps: rach2/sys/fs/exfat.c rach2/sys/fs/bcache.c rach2/sys/block/chain.c
- * fuzz-deps: rach2/sys/fs/fatcommon.c
+ * fuzz-deps: rach2/sys/fs/fatcommon.c rach2/sys/fs/fatchange.c
  * fuzz-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * fuzz-deps: tests/host/compat/kheap_host.c tests/host/compat/blockmax_host.c
  * fuzz-deps: tests/host/compat/pressure_host.c tests/host/mkexfatfixture.c

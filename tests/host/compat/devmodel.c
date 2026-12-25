@@ -76,6 +76,8 @@ void devmodel_load(struct devmodel *m)
     m->failed = 0;
     m->writes = 0;
     m->stopped = 0;
+    m->bad_in = 0;
+    m->bad = 0;
     devmodel_copy(m->durable, m->visible, m->bytes);
 }
 
@@ -99,6 +101,13 @@ int devmodel_write(struct devmodel *m, uint64_t lba, uint32_t count, const void 
     if (m->stopped || (m->cut_at > 0 && m->writes >= m->cut_at)) {
         m->stopped = 1;
         return -5; /* the machine stopped: this write and the rest never land */
+    }
+    if (m->bad_in > 0 && --m->bad_in == 0) {
+        m->bad = 1;
+        m->bad_lba = lba;
+    }
+    if (m->bad && lba <= m->bad_lba && lba + count > m->bad_lba) {
+        return -5;
     }
     if (m->npending == DEVMODEL_PENDING_MAX) {
         m->overflow = 1;

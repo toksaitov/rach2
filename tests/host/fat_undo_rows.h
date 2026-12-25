@@ -1,34 +1,58 @@
 /*
  * fat_undo_rows.h: rows of fat32_hosttest.c and exfat_hosttest.c, which include
- * this file, for a rename, an unlink and an rmdir that fail part of the way.
- * Each write and each flush of a change fails in turn, and for a rename to a
- * free name each write is followed by the loss of the block that the new name
- * goes to. Whatever fails, the change is whole or undone: a file has one of its
- * two names with its bytes, a file that was to be replaced is there with its
- * own bytes unless it was replaced, and a lookup finds the nodes that are held;
- * and the medium says the same once a sync has run and it is mounted again. The
- * file that includes this one gives `write_fail_in`, `write_hook`, `bad_block`,
- * `undo_mount` and `undo_check`.
+ * this file, for a change of a name that fails part of the way: a rename, an
+ * unlink, an rmdir, a create and a mkdir. Each write and each flush of a change
+ * fails in turn, a write once or with every later one of its block, and for a
+ * rename to a free name each write is followed by the loss of the block that
+ * the new name goes to. Whatever fails, the change is whole or undone: a file
+ * has one of its two names with its bytes, a file that was to be replaced is
+ * there with its own bytes unless it was replaced, and a lookup finds the nodes
+ * that are held. The medium says the same at once, since a stick may be pulled
+ * after the error, and when a sync has run, and a change undone leaves no
+ * cluster lost, but for a block that stays bad. A rename over a file is also
+ * stopped after each of its writes, and the name it replaces is there with the
+ * old bytes or the new ones. The file that includes this one gives
+ * `write_fail_in`, `write_hook`, `bad_block`, `undo_mount` and `undo_check`.
  */
 #ifndef FAT_UNDO_ROWS_H_
 #define FAT_UNDO_ROWS_H_
 
-#define UNDO_OLD "the old name.txt"
-#define UNDO_NEW "another and longer name.bin"
+#define UNDO_OLD  "the old name.txt"
+#define UNDO_NEW  "another and longer name.bin"
+#define UNDO_NEAR "the new name.txt"
 
-/* The changes. The first three are renames from the directory SRC to the root:
- * of a file over a file, of a file to a free name, and of a directory over an
- * empty one. The last two are removals from SRC. */
-enum undo_kind { UNDO_OVER, UNDO_FREE, UNDO_DIR, UNDO_UNLINK, UNDO_RMDIR, UNDO_KINDS };
+/* The changes. The first three are renames of SRC/UNDO_OLD to UNDO_NEW in the
+ * root: of a file over a file, of a file to a free name, and of a directory
+ * over an empty one. They are on the medium when they return, and the rest need
+ * not be: a file's rename to UNDO_NEAR in its directory, a name of as many
+ * entries; the two removals of SRC/UNDO_OLD; and a file and a directory made as
+ * UNDO_NEW in the root. */
+enum undo_kind {
+    UNDO_OVER,
+    UNDO_FREE,
+    UNDO_DIR,
+    UNDO_HERE,
+    UNDO_UNLINK,
+    UNDO_RMDIR,
+    UNDO_CREATE,
+    UNDO_MKDIR,
+    UNDO_KINDS
+};
 
-static const char *const undo_names[UNDO_KINDS] = {
-    "a rename over a file", "a rename to a free name", "a directory's rename over an empty one",
-    "an unlink", "an rmdir"};
+static const char *const undo_names[UNDO_KINDS] = {"a rename over a file",
+                                                   "a rename to a free name",
+                                                   "a directory's rename over an empty one",
+                                                   "a rename in place",
+                                                   "an unlink",
+                                                   "an rmdir",
+                                                   "a create",
+                                                   "a mkdir"};
 
 /* What fails in a run of a change. */
-enum undo_fault { UNDO_WRITE, UNDO_FLUSH, UNDO_READ };
+enum undo_fault { UNDO_WRITE, UNDO_BAD, UNDO_FLUSH, UNDO_READ };
 
-static const char *const undo_faults[] = {"write", "flush", "write, behind which a block is lost,"};
+static const char *const undo_faults[] = {"write", "write, whose block stays bad,", "flush",
+                                          "write, behind which a block is lost,"};
 
 /* The state of the names: neither, as before the change, or as after it. */
 enum undo_state { UNDO_TORN, UNDO_BEFORE, UNDO_AFTER };
@@ -39,11 +63,25 @@ static void *undo_src, *undo_old, *undo_new;
  * the writes left before it is lost. */
 static uint64_t undo_block;
 static int undo_lose_in;
+/* The medium right after a change, and once a sync has run. */
+static unsigned char undo_now[IMG_BYTES], undo_synced[IMG_BYTES];
 
-/** Whether the change moves or removes a directory. */
+/** Whether the change moves, removes or makes a directory. */
 static int undo_is_dir(int kind)
 {
-    return kind == UNDO_DIR || kind == UNDO_RMDIR;
+    return kind == UNDO_DIR || kind == UNDO_RMDIR || kind == UNDO_MKDIR;
+}
+
+/** Whether the change moves the old name's file to the new name. */
+static int undo_moves(int kind)
+{
+    return kind <= UNDO_HERE;
+}
+
+/** Whether the change makes the new name, with the old one left as it is. */
+static int undo_makes(int kind)
+{
+    return kind >= UNDO_CREATE;
 }
 
 /** Make `name` in `dir`, a directory or a file with the bytes `text`: its node
@@ -64,17 +102,32 @@ static void *undo_make(void *dir, const char *name, int is_dir, const char *text
     return n;
 }
 
+/** Make the file `name` of two cache blocks in the root, so that what is made
+ * before it and after it is in different blocks: whether it was made. */
+static int undo_fill(const char *name)
+{
+    static const unsigned char filler[2 * BCACHE_BLOCK_BYTES];
+    void *f = make_file(mnt.root, name);
+    int ok = f && write_at(f, filler, sizeof(filler), 0) == 0;
+
+    if (f) {
+        OPS->put(&mnt, f);
+    }
+    return ok;
+}
+
 /** Load a volume, mount it and make the names of `kind`, all on the medium:
- * whether they were. */
+ * whether they were. The root, SRC and what the old name names are in different
+ * blocks, so that a bad one takes one of them. */
 static int undo_setup(int kind)
 {
     undo_src = undo_old = undo_new = 0;
     load("--junk");
-    if (undo_mount(0) != 0) {
+    if (undo_mount(0) != 0 || !undo_fill("FILLER1.BIN")) {
         return 0;
     }
     undo_src = undo_make(mnt.root, "SRC", 1, "");
-    if (undo_src) {
+    if (undo_src && undo_fill("FILLER2.BIN")) {
         undo_old = undo_make(undo_src, UNDO_OLD, undo_is_dir(kind), "one");
     }
     if (kind == UNDO_OVER || kind == UNDO_DIR) {
@@ -97,6 +150,15 @@ static int undo_change(int kind)
     if (kind == UNDO_RMDIR) {
         return OPS->rmdir(&mnt, undo_src, UNDO_OLD);
     }
+    if (kind == UNDO_HERE) {
+        return OPS->rename(&mnt, undo_src, UNDO_OLD, undo_src, UNDO_NEAR);
+    }
+    if (kind == UNDO_MKDIR) {
+        return OPS->mkdir(&mnt, mnt.root, UNDO_NEW, 0755);
+    }
+    if (kind == UNDO_CREATE) {
+        return OPS->create(&mnt, mnt.root, UNDO_NEW, 0644, &undo_new);
+    }
     return OPS->rename(&mnt, undo_src, UNDO_OLD, mnt.root, UNDO_NEW);
 }
 
@@ -117,15 +179,18 @@ static void *undo_find(void *dir, const char *name)
 /** What the lookups find on the mount after a change of `kind`. */
 static enum undo_state undo_found(int kind)
 {
-    void *old = undo_find(undo_src, UNDO_OLD), *new = undo_find(mnt.root, UNDO_NEW);
-    void *up = undo_is_dir(kind) && kind != UNDO_RMDIR ? undo_find(undo_old, "..") : 0;
+    void *old = undo_find(undo_src, UNDO_OLD);
+    void *new = kind == UNDO_HERE ? undo_find(undo_src, UNDO_NEAR) : undo_find(mnt.root, UNDO_NEW);
+    void *up = kind == UNDO_DIR ? undo_find(undo_old, "..") : 0;
 
+    if (undo_makes(kind)) {
+        return old != undo_old || new == mnt.root ? UNDO_TORN : new ? UNDO_AFTER : UNDO_BEFORE;
+    }
     if (old == undo_old && new == undo_new && (!up || up == undo_src)) {
         return UNDO_BEFORE;
     }
-    return !old && new == (kind < UNDO_UNLINK ? undo_old : 0) && (!up || up == mnt.root)
-               ? UNDO_AFTER
-               : UNDO_TORN;
+    return !old && new == (undo_moves(kind) ? undo_old : 0) && (!up || up == mnt.root) ? UNDO_AFTER
+                                                                                       : UNDO_TORN;
 }
 
 /** Whether `path` on the mount is a file with the bytes `text`, or with NULL
@@ -146,13 +211,10 @@ static int undo_reads(const char *path, const char *text)
     return ok;
 }
 
-/** Put the nodes, sync and unmount, then mount the medium again from itself
- * alone: whether its names and bytes are those of `state`. */
-static int undo_on_medium(int kind, enum undo_state state)
+/** Put the nodes and unmount, with a sync that fails for a bad block, which is
+ * good again afterwards. */
+static void undo_end(void)
 {
-    int dirs = undo_is_dir(kind), over = kind == UNDO_OVER || kind == UNDO_DIR, ok;
-    const char *one = dirs ? "" : "one", *two = dirs ? "" : "two";
-
     if (undo_new) {
         OPS->put(&mnt, undo_new);
     }
@@ -166,17 +228,31 @@ static int undo_on_medium(int kind, enum undo_state state)
     unmount_image();
     bcache_sync(&dev);
     settle();
-    if (bcache_invalidate(&dev) != 0 || undo_mount(1) != 0) {
-        return 0;
+    model.bad = 0;
+}
+
+/** Mount the medium `what` from itself alone: which of the two states its names
+ * and bytes are those of. */
+static enum undo_state undo_on(const unsigned char *what, int kind)
+{
+    int dirs = undo_is_dir(kind), over = kind == UNDO_OVER || kind == UNDO_DIR;
+    const char *one = dirs ? "" : "one", *two = dirs ? "" : "two";
+    const char *new = kind == UNDO_HERE ? "/SRC/" UNDO_NEAR : "/" UNDO_NEW;
+    enum undo_state state = UNDO_TORN;
+
+    load_snapshot(what);
+    if (undo_mount(1) != 0) {
+        return UNDO_TORN;
     }
-    if (state == UNDO_BEFORE) {
-        ok = undo_reads("/SRC/" UNDO_OLD, one) && undo_reads("/" UNDO_NEW, over ? two : 0);
-    } else {
-        ok = undo_reads("/SRC/" UNDO_OLD, 0) &&
-             undo_reads("/" UNDO_NEW, kind < UNDO_UNLINK ? one : 0);
+    if (undo_reads("/SRC/" UNDO_OLD, one) && undo_reads(new, over ? two : 0)) {
+        state = UNDO_BEFORE;
+    } else if (undo_makes(kind) ? undo_reads("/SRC/" UNDO_OLD, one) && undo_reads(new, "")
+                                : undo_reads("/SRC/" UNDO_OLD, 0) &&
+                                      undo_reads(new, undo_moves(kind) ? one : 0)) {
+        state = UNDO_AFTER;
     }
     unmount_image();
-    return ok;
+    return state;
 }
 
 /** Find the block of the image that holds the new name, by its first five
@@ -214,10 +290,11 @@ static void undo_lose(void)
 }
 
 /** Run the change `kind` with the fault `fault` at its write or flush `k`, and
- * judge what is left. */
+ * judge what is left. The changes from UNDO_HERE on may end with no flush, so
+ * the medium may have either state until the next one. */
 static void undo_run(int kind, enum undo_fault fault, int k)
 {
-    enum undo_state state;
+    enum undo_state state, now;
     char what[200];
     int rc;
 
@@ -227,6 +304,8 @@ static void undo_run(int kind, enum undo_fault fault, int k)
     }
     if (fault == UNDO_WRITE) {
         write_fail_in = k;
+    } else if (fault == UNDO_BAD) {
+        model.bad_in = k;
     } else if (fault == UNDO_FLUSH) {
         model.fail_barrier = model.barriers + k;
     } else {
@@ -242,14 +321,65 @@ static void undo_run(int kind, enum undo_fault fault, int k)
     snprintf(what, sizeof(what), "%s with a fault at %s %d is whole or undone (%d)",
              undo_names[kind], undo_faults[fault], k, rc);
     check(rc == 0 ? state == UNDO_AFTER : state != UNDO_TORN, what);
-    snprintf(what, sizeof(what), "and so it is on the medium (%s, %s %d)", undo_names[kind],
+    devmodel_snapshot(&model, DEVMODEL_KEEP_NONE, undo_now);
+    undo_end();
+    devmodel_copy(undo_synced, image, IMG_BYTES);
+    now = undo_on(undo_now, kind);
+    snprintf(what, sizeof(what), "and so it is on the medium at once (%s, %s %d)", undo_names[kind],
              undo_faults[fault], k);
-    check(undo_on_medium(kind, state), what);
+    check(kind >= UNDO_HERE ? now != UNDO_TORN : now == state, what);
     undo_check(what);
+    snprintf(what, sizeof(what), "and after a sync (%s, %s %d)", undo_names[kind],
+             undo_faults[fault], k);
+    check(undo_on(undo_synced, kind) == state, what);
+    undo_check(what);
+    check(state == UNDO_AFTER || fault == UNDO_BAD || !strstr(check_out, "check: lost: "),
+          "and no cluster is lost by a change that was undone");
+}
+
+/** Stop the change `kind`, a rename over a name, after its write `k`: in every
+ * state the medium can be in, the name that is replaced is there. */
+static void undo_stop(int kind, int k)
+{
+    int keep, keeps, there;
+    char what[200];
+
+    if (!undo_setup(kind)) {
+        check(0, "the names of the undo rows are made");
+        return;
+    }
+    stop_after = writes_made + k;
+    (void)undo_change(kind);
+    keeps = model.npending < DEVMODEL_KEEP_MOST ? model.npending : DEVMODEL_KEEP_MOST;
+    for (keep = 0; keep <= keeps; keep++) {
+        devmodel_snapshot(&model, keep, snaps[keep]);
+    }
+    undo_end();
+    for (keep = 0; keep <= keeps; keep++) {
+        load_snapshot(snaps[keep]);
+        there = undo_mount(1) == 0 && (undo_is_dir(kind) ? undo_reads("/" UNDO_NEW, "")
+                                                         : undo_reads("/" UNDO_NEW, "one") ||
+                                                               undo_reads("/" UNDO_NEW, "two"));
+        unmount_image();
+        snprintf(what, sizeof(what),
+                 "%s stopped after write %d, with %d of the pending ones kept, has the new name",
+                 undo_names[kind], k, keep);
+        check(there, what);
+        undo_check(what);
+    }
+}
+
+/** The inode number of the held node `n`, or 0. */
+static uint64_t undo_ino(void *n)
+{
+    struct vfs_stat st;
+
+    return n && OPS->getattr(&mnt, n, &st) == 0 ? st.ino : 0;
 }
 
 /** Every change, whole at first, for the count of its writes and flushes, and
- * then with each fault at each of them. */
+ * then with each fault at each of them. A replaced file that is held and the
+ * file now under its name have different inode numbers. */
 static void undo_rows(void)
 {
     int kind, k, writes, flushes;
@@ -262,17 +392,28 @@ static void undo_rows(void)
         writes = writes_made;
         flushes = model.barriers;
         check(undo_change(kind) == 0 && undo_found(kind) == UNDO_AFTER, undo_names[kind]);
+        check(kind != UNDO_OVER || undo_ino(undo_old) != undo_ino(undo_new),
+              "a replaced file and the new one have different numbers");
         writes = writes_made - writes;
         flushes = model.barriers - flushes;
-        check(undo_on_medium(kind, UNDO_AFTER), "and on the medium");
-        check(writes >= 1, "it writes");
+        devmodel_snapshot(&model, DEVMODEL_KEEP_NONE, undo_now);
+        undo_end();
         if (kind == UNDO_OVER) {
             undo_find_block();
         }
+        devmodel_copy(undo_synced, image, IMG_BYTES);
+        check(kind >= UNDO_HERE || undo_on(undo_now, kind) == UNDO_AFTER,
+              "and on the medium when it returns");
+        check(undo_on(undo_synced, kind) == UNDO_AFTER, "and on the medium after a sync");
+        check(writes >= 1, "it writes");
         for (k = 1; k <= writes; k++) {
             undo_run(kind, UNDO_WRITE, k);
+            undo_run(kind, UNDO_BAD, k);
             if (kind == UNDO_FREE && undo_block != 0) {
                 undo_run(kind, UNDO_READ, k);
+            }
+            if (kind == UNDO_OVER || kind == UNDO_DIR) {
+                undo_stop(kind, k);
             }
         }
         for (k = 1; k <= flushes; k++) {

@@ -9,7 +9,7 @@
  * host-deps: tools/etude/posix/process.c
  * host-cflags: -I tools/etude/include
  * host-deps: rach2/sys/fs/exfat.c rach2/sys/fs/bcache.c rach2/sys/block/chain.c
- * host-deps: rach2/sys/fs/fatcommon.c
+ * host-deps: rach2/sys/fs/fatcommon.c rach2/sys/fs/fatchange.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/devmodel.c
  * host-deps: tests/host/compat/pressure_host.c tests/host/compat/fixdir_host.c
@@ -227,7 +227,8 @@ static uint32_t rd32(const unsigned char *p)
 
 /* The set fault: while `set_fail_armed`, the first write that puts a name
    entry, 0xC1, of `SET_FAIL_NAME` where the device holds no such entry
-   fails with -5 (EIO), once, and is counted in `set_failed`. */
+   fails with -5 (EIO) and is counted in `set_failed`: once, or at 2 with every
+   later write of its first sector. */
 #define SET_FAIL_NAME "mkdir fail"
 static int set_fail_armed;
 static int set_failed;
@@ -324,6 +325,8 @@ static int img_write(block_device_t *d, uint64_t lba, uint32_t count, const void
         return -5;
     }
     if (set_fail_armed && writes_set_name(lba, count, buf)) {
+        model.bad = set_fail_armed == 2;
+        model.bad_lba = lba;
         set_fail_armed = 0;
         set_failed++;
         return -5;
@@ -2100,17 +2103,17 @@ static void join_fail_rows(void)
 }
 
 /**
- * A mkdir whose write of the set naming its new directory fails. The failed
- * write through leaves the set published in the cache, dirty, and a later
- * sync writes it, so the directory's cluster must stay allocated unless the
- * set is written retired again; here every write through after the failure
- * is refused, as on a device whose write failed, so it is not. The mkdir
- * must fail, and once the unmount drains the cache the walk must find no
- * set that names a free cluster, with more clusters in use than before.
+ * A mkdir whose write of the set naming its new directory fails, once or, with
+ * `bad`, with every later write of its block. The mkdir must fail, the name
+ * must not be there, and once the unmount has drained the cache the walk must
+ * find no set that names a free cluster. The directory's cluster is free again,
+ * unless the medium could not be given the old entries: then it stays
+ * allocated, since the medium may have the set.
  */
-static void mkdir_fail_row(void)
+static void mkdir_fail_row(int bad)
 {
     uint32_t used;
+    void *n = 0;
     int rc;
 
     load("--junk");
@@ -2122,14 +2125,17 @@ static void mkdir_fail_row(void)
     settle();
     used = used_clusters(image);
     set_failed = 0;
-    set_fail_armed = 1;
+    set_fail_armed = bad ? 2 : 1;
     rc = OPS->mkdir(&mnt, mnt.root, SET_FAIL_NAME, 0755);
     set_fail_armed = 0;
     check(set_failed == 1 && rc != 0, "a mkdir whose set's write fails fails");
+    check(OPS->lookup(&mnt, mnt.root, SET_FAIL_NAME, &n) == -ENOENT, "and makes no name");
     unmount_image();
+    model.bad = 0;
     bcache_sync(&dev);
     check_consistent("and the volume holds no set that names a free cluster", 1);
-    check(used_clusters(image) > used, "and the directory's cluster stays allocated");
+    check(bad ? used_clusters(image) > used : used_clusters(image) == used,
+          bad ? "and the directory's cluster stays allocated" : "and its cluster is free again");
 }
 
 /** Mount the volume of the undo rows, read-only with `readonly`. */
@@ -2145,6 +2151,76 @@ static void undo_check(const char *what)
 }
 
 #include "fat_undo_rows.h"
+
+/** Whether the file `name` of the root is on the mount with `size` bytes. */
+static int sized(const char *name, uint64_t size)
+{
+    struct vfs_stat st;
+    void *n = 0;
+    int ok = OPS->lookup(&mnt, mnt.root, name, &n) == 0 && OPS->getattr(&mnt, n, &st) == 0 &&
+             st.size == size;
+
+    if (n) {
+        OPS->put(&mnt, n);
+    }
+    return ok;
+}
+
+/** Whether the mount has the new file of `replace_row` under its own name and
+ * the fixture's `name` with its `size` bytes, as before the rename, or with
+ * `renamed` the new file under `name` and nothing under its own. */
+static int replaced_is(const char *name, uint64_t size, int renamed)
+{
+    void *n = 0;
+
+    return renamed ? sized(name, 3) && OPS->lookup(&mnt, mnt.root, "new.txt", &n) == -ENOENT
+                   : sized(name, size) && sized("new.txt", 3);
+}
+
+/**
+ * A rename of a new file over the fixture's `name`, of `size` bytes, whose set
+ * another writer made, with an entry past the name or with its two first
+ * entries in two sectors, so that no one write gives it another file. Whole at
+ * first, and then with each of its writes failing in turn: whatever it answers,
+ * both files are as before or the rename is done, in the cache and on the
+ * medium.
+ */
+static void replace_row(const char *name, uint64_t size)
+{
+    int k, writes = 1, rc, renamed;
+    char what[160];
+
+    for (k = 0; k <= writes; k++) {
+        load("--junk");
+        if (mount_rw() != 0 || !undo_make(mnt.root, "new.txt", 0, "one")) {
+            check(0, "the replace row's volume and file");
+            return;
+        }
+        bcache_sync(&dev);
+        settle();
+        rc = writes_made;
+        write_fail_in = k;
+        renamed = OPS->rename(&mnt, mnt.root, "new.txt", mnt.root, name) == 0;
+        write_fail_in = 0;
+        if (k == 0) {
+            writes = writes_made - rc;
+            check(renamed, "a rename over a set that is not replaced in place");
+        }
+        snprintf(what, sizeof(what), "a rename over %s is whole or undone at write %d of %d", name,
+                 k, writes);
+        renamed = renamed || !sized("new.txt", 3);
+        check(replaced_is(name, size, renamed), what);
+        devmodel_snapshot(&model, DEVMODEL_KEEP_NONE, undo_now);
+        unmount_image();
+        bcache_sync(&dev);
+        settle();
+        load_snapshot(undo_now);
+        check(mount_image(VFS_MS_RDONLY, "") == 0 && replaced_is(name, size, renamed),
+              "and so it is on the medium at once");
+        unmount_image();
+        check_consistent(what, 1);
+    }
+}
 
 /**
  * What an unlink promises of the clusters it frees. exfat.Readme.md has a
@@ -2652,11 +2728,9 @@ static void move_rows(void)
 }
 
 /**
- * A directory that nobody holds, moved to another parent by a rename whose
- * last write, the one that publishes the new set, fails. The rename fails, and
- * the write through leaves the new set in the cache, so two `..` from the
- * directory below climb to the new parent, as after a rename that succeeds:
- * the walks must be told of it here too.
+ * A directory that nobody holds, moved to another parent by a rename whose last
+ * write, the one that publishes the new set, fails. The rename fails and is
+ * undone, so two `..` from the directory below climb to the parent it had.
  */
 static void move_fail_row(void)
 {
@@ -2681,9 +2755,9 @@ static void move_fail_row(void)
     publish_fail_armed = 0;
     check(publish_failed == 1 && rc != 0, "a rename whose publication's write fails fails");
     check(d && OPS->lookup(&mnt, d, "..", &c) == 0 && OPS->lookup(&mnt, c, "..", &up) == 0 &&
-              up == a,
-          "and two .. from below the directory climb to the parent it did not reach on the disk");
-    check(dir_moves == 1, "so the walks are told of that move too, once");
+              up == mnt.root,
+          "and two .. from below the directory climb to the parent it had");
+    check(dir_moves == 0, "and the walks are told of no move");
     if (up) {
         OPS->put(&mnt, up);
     }
@@ -2703,10 +2777,10 @@ static void move_fail_row(void)
 
 /**
  * A held directory, or with `file` a held file, moved to the root by a rename
- * whose last write fails. A lookup finds it under its new name, in the cache,
- * and must find the node that is held: a file with two nodes has two lengths
- * and two first clusters. The `..` of the directory is the parent it is found
- * in.
+ * whose last write fails. A lookup finds it under its old name and not under
+ * the new one, and must find the node that is held: a file with two nodes has
+ * two lengths and two first clusters. The `..` of the directory is the parent
+ * it is found in.
  */
 static void move_fail_held_row(int file)
 {
@@ -2727,10 +2801,11 @@ static void move_fail_held_row(int file)
     rc = OPS->rename(&mnt, a, "B", mnt.root, "C");
     publish_fail_armed = 0;
     check(publish_failed == 1 && rc != 0, "the last write of its rename fails, and the rename");
-    check(OPS->lookup(&mnt, mnt.root, "C", &found) == 0 && found == held,
-          file ? "a lookup finds the held file under its new name, and no second node of it"
-               : "a lookup finds the held directory under its new name");
-    check(file || (held && OPS->lookup(&mnt, held, "..", &up) == 0 && up == mnt.root),
+    check(OPS->lookup(&mnt, mnt.root, "C", &found) == -ENOENT, "nothing has the new name");
+    check(OPS->lookup(&mnt, a, "B", &found) == 0 && found == held,
+          file ? "a lookup finds the held file under its old name, and no second node of it"
+               : "a lookup finds the held directory under its old name");
+    check(file || (held && OPS->lookup(&mnt, held, "..", &up) == 0 && up == a),
           "the directory's .. is the parent it is found in");
     if (up) {
         OPS->put(&mnt, up);
@@ -3087,12 +3162,15 @@ int main(int argc, char **argv)
     devmodel_init(&model, medium, image, IMG_BYTES);
     if (argc > 1 && strcmp(argv[1], "--publish-only") == 0) {
         fill_pattern();
-        mkdir_fail_row();
+        mkdir_fail_row(0);
+        mkdir_fail_row(1);
         printf("exfat_hosttest: %s\n", fails == 0 ? "OK" : "failed");
         return fails != 0;
     }
     if (argc > 1 && strcmp(argv[1], "--undo-only") == 0) {
         undo_rows();
+        replace_row("vendor.txt", 7);
+        replace_row("straddle.txt", 9);
         printf("exfat_hosttest: %s\n", fails == 0 ? "OK" : "failed");
         return fails != 0;
     }
@@ -3118,8 +3196,11 @@ int main(int argc, char **argv)
     move_fail_held_row(0);
     move_fail_held_row(1);
     join_fail_rows();
-    mkdir_fail_row();
+    mkdir_fail_row(0);
+    mkdir_fail_row(1);
     undo_rows();
+    replace_row("vendor.txt", 7);
+    replace_row("straddle.txt", 9);
     full_set_rows();
     scan_cost_rows();
     durability_rows();

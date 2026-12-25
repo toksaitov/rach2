@@ -48,6 +48,9 @@ struct devmodel {
     int cut_at;       /* the write that is refused, and every one after; 0 for none */
     int stopped;      /* the machine stopped: no write or barrier lands after */
     int failed_at;    /* the count of writes when a barrier failed */
+    int bad_in;       /* counts down at each write to the one whose block goes bad, or 0 */
+    int bad;          /* whether one did: it fails, and so does each later write of it */
+    uint64_t bad_lba; /* the first sector of that write */
 };
 
 /* The model `block_flush` reaches. */
@@ -67,7 +70,8 @@ void devmodel_init(struct devmodel *m, unsigned char *durable, unsigned char *vi
                    uint64_t bytes);
 
 /** Start again: the visible image copied to the medium, nothing pending, the
- * counts at 0 and the model running; `fail_barrier` and `cut_at` stay. */
+ * counts at 0, no block bad and the model running; `fail_barrier` and `cut_at`
+ * stay. */
 void devmodel_load(struct devmodel *m);
 
 /** Read `count` sectors at `lba` from the visible image: 0, or -5 (EIO)
@@ -75,8 +79,8 @@ void devmodel_load(struct devmodel *m);
 int devmodel_read(struct devmodel *m, uint64_t lba, uint32_t count, void *buf);
 
 /** Write `count` sectors at `lba` into the visible image and the pending
- * list: 0, or -5 (EIO) past the end, at or after the cut, when the list is
- * full, or when the copy cannot be allocated. */
+ * list: 0, or -5 (EIO) past the end, at or after the cut, over the bad block,
+ * when the list is full, or when the copy cannot be allocated. */
 int devmodel_write(struct devmodel *m, uint64_t lba, uint32_t count, const void *buf);
 
 /** The barrier: 0 when the pending writes reach the medium; -5 (EIO) at or

@@ -12,6 +12,7 @@
  * host-cflags: -I tools/etude/include
  * host-deps: rach2/sys/fs/fat32.c rach2/sys/fs/bcache.c rach2/sys/block/chain.c
  * host-deps: rach2/sys/fs/fat32name.c rach2/sys/fs/fatcommon.c
+ * host-deps: rach2/sys/fs/fatchange.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/devmodel.c
  * host-deps: tests/host/compat/pressure_host.c tests/host/compat/fixdir_host.c
@@ -268,8 +269,8 @@ static uint64_t join_in(int copy, uint64_t lba, uint32_t count, const unsigned c
 
 /* The entry fault: while `entry_fail_armed`, the first write that puts a
    directory's short entry whose name begins `ENTRY_FAIL_ALIAS` where the
-   device holds no such entry fails with -5 (EIO), once, and counts in
-   `faults_fired`. */
+   device holds no such entry fails with -5 (EIO), and counts in
+   `faults_fired`: once, or at 2 with every later write of its first sector. */
 #define ENTRY_FAIL_NAME  "mkdir fail"
 #define ENTRY_FAIL_ALIAS "MKDIRF"
 static int entry_fail_armed;
@@ -326,6 +327,8 @@ static int img_write(block_device_t *d, uint64_t lba, uint32_t count, const void
         return -5;
     }
     if (entry_fail_armed && writes_entry(lba, count, buf)) {
+        model.bad = entry_fail_armed == 2;
+        model.bad_lba = lba;
         entry_fail_armed = 0;
         faults_fired++;
         return -5;
@@ -3338,17 +3341,17 @@ static uint32_t used_clusters(void)
 }
 
 /**
- * A mkdir whose write of the short entry naming its new directory fails.
- * The failed write through leaves the entry in the cache, dirty, and a later
- * sync writes it, so the directory's cluster must stay allocated unless the
- * entries are written free again; the failed write marks the device failed,
- * so they are not. The mkdir must fail, and once a sync writes the cache's
- * blocks the check must find no entry that names a free cluster, with more
- * clusters in use than before.
+ * A mkdir whose write of the short entry naming its new directory fails, once
+ * or, with `bad`, with every later write of its block. The mkdir must fail, the
+ * name must not be there, and once a sync has written the cache's blocks the
+ * check must find no entry that names a free cluster. The directory's cluster
+ * is free again, unless the medium could not be given the old entry: then it
+ * stays allocated, since the medium may have the new one.
  */
-static void mkdir_fail_row(void)
+static void mkdir_fail_row(int bad)
 {
     uint32_t used;
+    void *n = 0;
     int rc;
 
     load("--junk");
@@ -3360,10 +3363,13 @@ static void mkdir_fail_row(void)
     settle();
     used = used_clusters();
     faults_fired = 0;
-    entry_fail_armed = 1;
+    entry_fail_armed = bad ? 2 : 1;
     rc = OPS->mkdir(&mnt, mnt.root, ENTRY_FAIL_NAME, 0755);
     entry_fail_armed = 0;
     check(rc != 0 && faults_fired == 1, "a mkdir whose entry's write fails fails");
+    check(OPS->lookup(&mnt, mnt.root, ENTRY_FAIL_NAME, &n) == -ENOENT, "and makes no name");
+    bcache_sync(&dev);
+    model.bad = 0;
     bcache_sync(&dev);
     OPS->put(&mnt, mnt.root);
     OPS->unmount(&mnt);
@@ -3374,7 +3380,8 @@ static void mkdir_fail_row(void)
     if (!findings_allowed(check_out)) {
         printf("fat32_hosttest: the check said:\n%s", check_out);
     }
-    check(used_clusters() > used, "and the directory's cluster stays allocated");
+    check(bad ? used_clusters() > used : used_clusters() == used,
+          bad ? "and the directory's cluster stays allocated" : "and its cluster is free again");
 }
 
 /** Mount the volume of the undo rows, read-only with `readonly`. */
@@ -3684,7 +3691,8 @@ int main(int argc, char **argv)
     proc_a.pid = 1;
     devmodel_init(&model, medium, image, IMG_BYTES);
     if (argc > 1 && streq(argv[1], "--publish-only")) {
-        mkdir_fail_row();
+        mkdir_fail_row(0);
+        mkdir_fail_row(1);
         printf("fat32_hosttest: %s\n", fails == 0 ? "OK" : "failed");
         return fails != 0;
     }
@@ -3718,7 +3726,8 @@ int main(int argc, char **argv)
     durability_rows();
     neighbour_rows();
     join_rows();
-    mkdir_fail_row();
+    mkdir_fail_row(0);
+    mkdir_fail_row(1);
     undo_rows();
     check(sleep_locks_held == 0, "every lock is given back");
     if (fails == 0) {
