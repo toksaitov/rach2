@@ -26,8 +26,8 @@
  * processor reads the clock before it lets each sleep begin and again once
  * it sees the sleep end, since a clock read wrong on the last processor
  * would time its own sleeps wrong too, and each must last its request less
- * the slack of the clock's reading. A sleep ends at a tick, so each begins
- * after a spin of its own length, at a different place in the tick.
+ * the slack of the clock's reading. Each begins after a spin of its own
+ * length, at a different place in the tick.
  *
  * Prints "SMPMUSL OK (N processors)", or "(1 processor)", on success and
  * "SMPMUSL FAIL (detail)" otherwise. The number is the one argument without

@@ -464,7 +464,7 @@
         },
         {
           "assertion_id": "df-size",
-          "checks": "df reports the root as os-real's independently known size, 20480 KiB on i686 and 22528 KiB on x86-64",
+          "checks": "df reports the root as the image's independently known size, the length of its file in KiB, which the case gives the probe",
           "source": "scenario"
         },
         {

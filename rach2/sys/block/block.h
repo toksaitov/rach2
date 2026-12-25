@@ -375,8 +375,9 @@ void block_count_wait_ticks(uint32_t n);
 
 /**
  * The queued commands a polled command found active on its port and finished
- * first by polling, since boot (`ahci_drain`): each is a page fault's command
- * meeting the queue of the same disk. `/proc/disk` prints the count as
+ * first by polling, since boot (`ahci_drain`): each is a command of the page
+ * cache under a KRFFS root, or of a caller that may not sleep, meeting the
+ * queue of the same disk. `/proc/disk` prints the count as
  * `disk-drains`, so a test can require the meeting and not a number of
  * transfers made beside it.
  */

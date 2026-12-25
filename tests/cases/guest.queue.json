@@ -35,7 +35,7 @@
     },
     {
       "case_id": "guest.queue.fault",
-      "behavior": "page faults of a KRFFS root on a port of an AHCI controller, from blockprobe, complete beside raw reads of a second partition of the same disk, and a fault's polled command finishes a queued read it finds active",
+      "behavior": "the page cache's reads and writes of a KRFFS root on a port of an AHCI controller, from blockprobe, complete beside raw reads of a second partition of the same disk, and one of their polled commands finishes a queued read it finds active",
       "units": ["queue", "ahciprobe"],
       "domain": "guest",
       "architectures": ["i686", "x86_64"],
@@ -46,7 +46,7 @@
         {"assertion_id": "counter", "checks": "/proc/disk has the count disk-drains", "source": "program"},
         {"assertion_id": "raw-reads", "checks": "every read of /dev/disk0p2 in chunks of 1 MiB while blockprobe runs succeeds", "source": "program"},
         {"assertion_id": "blockprobe", "checks": "blockprobe, run on the root beside the raw reads up to three times until disk-drains has risen, exits normally with status 0 each time", "source": "program"},
-        {"assertion_id": "drained", "checks": "disk-drains has risen: a fault's polled command found a raw read active on the port and finished it first", "source": "program"}
+        {"assertion_id": "drained", "checks": "disk-drains has risen: a polled command of the root's found a raw read active on the port and finished it first", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},

@@ -2610,9 +2610,10 @@ $(BUS_ROOTS): $(ARCH_CASE_DIR)/bus/%.disk: krffs/manifests/disk-test.manifest \
 # device's reset at a restart from the debug shell. It is the cases of
 # tests/cases/guest.vblk.json, which etude runs, and has no target here; its
 # disks are empty files of the attempt.
-# `tests/run queue`: real AHCI reads, interrupts and fallback root faults
-# beside raw reads; controlled host models test deadlines. It is the cases of
-# tests/cases/guest.queue.json, which etude runs, and has no target here.
+# `tests/run queue`: real AHCI reads, interrupts and a KRFFS root's polled
+# commands beside raw reads; controlled host models test deadlines. It is the
+# cases of tests/cases/guest.queue.json, which etude runs, and has no target
+# here.
 # Their disks are two of 8 MiB with a FAT32 partition each, and a copy of
 # etude's disk with a FAT32 partition after its KRFFS one, which is the root.
 QUEUE_DIR = $(IMAGES_DIR)/queue

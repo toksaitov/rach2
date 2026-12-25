@@ -1,5 +1,5 @@
-/* Read real AHCI disks, count their interrupts, and run root faults beside
- * raw reads. Deadline and completion order use the host models.
+/* Read real AHCI disks, count their interrupts, and read and write the root
+ * beside raw reads. Deadline and completion order use the host models.
  *
  * Writes etude's report records (probe_report.h) for the case ETUDE_CASE
  * names, or without it guest.queue.read or guest.queue.fault by the mode;
@@ -260,20 +260,21 @@ static long disk_drains(void)
 /**
  * The `fault` mode: blockprobe on the root in a child, and raw reads of the
  * disk's second partition beside it until the child exits. The child must
- * pass, and `disk-drains` must have risen: a page fault's polled command
- * found a raw read active on the port and finished it first, the meeting of
- * the fault path and the queue that the row is for.
+ * pass, and `disk-drains` must have risen: a polled command of the page
+ * cache, which reads, writes and flushes the root by the driver's polled
+ * calls, found a raw read active on the port and finished it first, the
+ * meeting of the polled path and the queue that the row is for.
  *
  * A raw read's completion switches to this process at once while blockprobe
  * runs in user mode, so blockprobe computes there while a raw read is in
  * flight. A meeting needs that read to be still active when blockprobe's
- * next call reaches its first polled command, as at the first fault of a
- * write to a new file; a run has a few dozen such calls, and whether the read
- * outlasts the call's start depends on the host's speed. Reads of a
- * mebibyte, the most that devfs gives one command, keep each read active
- * longest. blockprobe runs again, up to FAULT_RUNS times, until the count has
- * risen, though a later run finds most of its pages cached and faults less.
- * How many raw reads and runs that took is printed, not judged.
+ * next call reaches its first polled command, as in the fsync of a new file;
+ * a run has a few dozen such calls, and whether the read outlasts the call's
+ * start depends on the host's speed. Reads of a mebibyte, the most that devfs
+ * gives one command, keep each read active longest. blockprobe runs again, up
+ * to FAULT_RUNS times, until the count has risen, though a later run finds
+ * most of its pages cached and reads less. How many raw reads and runs that
+ * took is printed, not judged.
  *
  * Its assertions are `counter`, /proc/disk's `disk-drains`; `raw-reads`,
  * every raw read beside the runs; `blockprobe`, each run's exit with status
@@ -345,14 +346,14 @@ static void fault_row(void)
     puts("AHCIPROBE READ runs of blockprobe:");
     putnum(runs);
     puts("");
-    puts("AHCIPROBE READ raw reads beside the faults:");
+    puts("AHCIPROBE READ raw reads beside the root's commands:");
     putnum(reads);
     puts("");
-    puts("AHCIPROBE READ queued reads the faults finished first:");
+    puts("AHCIPROBE READ queued reads the root's commands finished first:");
     putnum((int)(after - before));
     puts("");
     if (after <= before) {
-        fail("no fault's command found a raw read active on the port");
+        fail("no polled command of the root's found a raw read active on the port");
     }
     report_held();
     report_end();
