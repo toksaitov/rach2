@@ -2,10 +2,9 @@
 
 [The plan](plan.md#the-proof) lists 19 proofs of ext4. This is each of them, clause by clause, with the run that proves it, as it stood on 25 December 2026 before the review. A clause counts as proven by a run whose output or report was read, and never by a case that exists. [Issue #7017](https://github.com/toksaitov/rach2/issues/7017) asked for it, and ran what no card had shown.
 
-No run for this record found a fault of the driver. Four things are open:
+No run for this record found a fault of the driver. Three things are open, and none of them can cost data:
 
-* **The three starts on ext2 with this driver.** `starts_ext2` of `nix/boot/check.py` last ran at 2d509ed156, before the journal. The installed system's volumes are ext2 until they are changed, so the release's run of that suite has to show it. The starts on ext3 and ext4 have run, and the cuts of ext2 volumes have run on this driver.
-* **The writes of a start of Steam,** in the guest and on the LENOVO. No card counted them on ext4. It is a cost and no danger. The guest's count belongs to the rounds of the starts on ext4 disks, which are under way on #7006, and the LENOVO's to its trial start.
+* **The writes of a start of Steam,** in the guest and on the LENOVO. No card counted them on ext4, and nobody timed that start or Chromium's: [starts.md](starts.md) has the other four of the plan's six programs, the boot and the login. A count in the guest needs a home into which Steam has loaded its client, and none is left on the testing host. The LENOVO's belongs to its trial start.
 * **The change of the volumes at full size,** under way on #7009. The rehearsal on 6 GiB has passed whole.
 * **Each protection taken out on i686.** Only the lock order was forced with and without its protection on both architectures. The other protections were taken out one by one on x86-64 alone. On i686 the same tests pass with every protection in place.
 
@@ -44,10 +43,12 @@ The writes of the replay are cut in turn in every case above, and the next repla
 
 ## A start after a cut
 
-* **The nine starts:** `starts_ext3` and `starts_ext4`, three each, at d3e9cd1cb7 (#7006). `starts_ext2` is open, as said above.
-* **The installed system with all three volumes on ext4,** a journal to replay on the image, on `/data`, on the fallback's root, and on all three: the case `replay` of `nix-generations` (#7006).
+Cases of `tests/run nix-boot` but for the second. They had run on #7006, but for `starts_ext2`, whose last run was before the driver had a journal (#6990). All ran once more for this record on the merged branch, where the replay goes through the cache, and passed.
+
+* **The nine starts:** `starts_ext2`, `starts_ext3` and `starts_ext4`, three each.
+* **The installed system with all three volumes on ext4,** a journal to replay on the image, on `/data`, on the fallback's root, and on all three: the case `replay` of `nix-generations`, on #7006 alone.
 * **The fallback on ext4 with `/data` on ext2, and back:** `starts_root4` and `starts_data4`, three cuts each.
-* **An error bit and a failed replay go to `e2fsck`:** `faults_ext3` and `faults_ext4`, on `/data`, the image and the metal root; `faults_ext4` again with 92dce753a9, the repair of a panic that a damaged root image could bring.
+* **An error bit and a failed replay go to `e2fsck`:** `faults_ext3` and `faults_ext4`, on `/data`, the image and the metal root, and `refused`. `faults_ext4` also forces the panic that a damaged root image could bring until 92dce753a9.
 
 ## A disk that loses its cache
 
@@ -111,7 +112,7 @@ The rehearsal on 6 GiB passed whole, with its cuts and the way back (#6989, #700
 
 ## What it costs
 
-* **The starts:** on ext2 before and after, three rounds, no difference (#7006). On ext4 under way there.
+* **The starts:** [starts.md](starts.md), on ext2 before and after, and on ext2 and ext4 with one kernel, three rounds each (#7006). The boot is faster on ext4, and none of the four programs starts slower.
 * **`names-scale.c` and the mount after a cut:** [figures.md](figures.md), both goals met (#7015).
 * **Small writes without the batch, and an `fsync` beside a copy:** [write-cost.md](write-cost.md) (#7003, #7012).
 * **The writes of a start of Steam:** open, as said above.
