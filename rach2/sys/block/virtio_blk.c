@@ -830,6 +830,10 @@ static int vblk_polled_end(struct vblk_queue *q, struct vblk_slot *s, const stru
  * not answered within the bound, or a queue with no room for that long,
  * takes the disk out of use (`vblk_kill`): Linux's virtio_blk has no
  * timeout and waits for ever, which a caller with interrupts off cannot.
+ * A caller whose command the device still has returns only once the device
+ * is stopped, by its own kill or by that of the caller on another processor
+ * that took the disk out of use first and is still resetting it, so that
+ * the device writes into no buffer after its caller has it back.
  * The caller is counted in the device (`vblk_poller_in`).
  */
 static int vblk_polled_counted(struct vblk *vb, const struct vblk_cmd *c)
@@ -885,8 +889,8 @@ static int vblk_polled_counted(struct vblk *vb, const struct vblk_cmd *c)
          kirq_enabled() ? "no answer in thirty seconds"
                         : "no answer in five seconds with interrupts off");
     vblk_kill(vb, "a command was not answered");
-    if (!vblk_polled_end(q, s, c, &rc)) {
-        rc = -EIO; /* not reached: the kill marks every polled slot done */
+    while (!vblk_polled_end(q, s, c, &rc)) {
+        vblk_poll_step(); /* another processor's kill has yet to stop the device */
     }
     return rc;
 }

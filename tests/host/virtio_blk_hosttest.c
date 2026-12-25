@@ -116,10 +116,16 @@ static void log_clear(void)
     logbuf[0] = 0;
 }
 
+/* What a row has another processor do at a count of delays. */
+static void (*delay_hook)(void);
+
 void k_udelay(uint32_t us)
 {
     (void)us;
     delays++;
+    if (delay_hook) {
+        delay_hook();
+    }
 }
 
 void arch_dma_fence(void)
@@ -1384,6 +1390,54 @@ static void unanswered(void)
     m->status = 0;
 }
 
+static int other_halted; /* the other processor has stopped the device */
+
+/** The other processor of `second_timeout`: it takes disk 0 out of use at
+ * this caller's last step, and has the device stopped a hundred steps
+ * later, as a kill does whose reset takes that long. */
+static void other_kill(void)
+{
+    if (delays == VBLK_CMD_STEPS_MASKED) {
+        (void)vblk_mark_dead(&vblks[0]);
+    } else if (delays == VBLK_CMD_STEPS_MASKED + 100u) {
+        other_halted = 1;
+        (void)vblk_halt(&vblks[0], 0);
+    }
+}
+
+/**
+ * Two polled commands that the device does not answer end together. The
+ * first to end takes the disk out of use and resets the device; the second,
+ * whose bound ends while that reset runs, finds the disk out of use already.
+ * It returns only once the device is stopped, since until then the device
+ * may write into its buffer, and its slot is free.
+ */
+static void second_timeout(void)
+{
+    static uint8_t buf[512];
+    struct model *m = &models[0];
+    int k, used = 0, resets;
+
+    model_reset(1);
+    (void)virtio_blk_init();
+    virtio_blk_start();
+    m->hold = 1;
+    resets = m->resets;
+    other_halted = 0;
+    irq_on = 0;
+    delays = 0;
+    delay_hook = other_kill;
+    check(disk0()->read(disk0(), 0, 1, buf) == -EIO, "the second unanswered polled read fails");
+    delay_hook = 0;
+    irq_on = 1;
+    check(other_halted && m->resets > resets && m->status == 0,
+          "and returns only once the first one's kill has reset the device");
+    for (k = 0; k < VBLK_SLOTS; k++) {
+        used += vblks[0].q[0].slots[k].state != VBLK_FREE;
+    }
+    check(used == 0, "with its slot free");
+}
+
 /**
  * A capacity change, read apart from any request as Linux's configuration
  * work reads it: in the configuration's interrupt, into the disk and into
@@ -2005,6 +2059,7 @@ int main(void)
     discard();
     errors();
     unanswered();
+    second_timeout();
     capacity();
     removal();
     held_removal();
