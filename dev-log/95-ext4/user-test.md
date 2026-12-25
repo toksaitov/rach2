@@ -25,7 +25,7 @@ sh $e start
 sh $e prepare
 ```
 
-`take` uses the machine that #7016 left ready, whose commit its last comment names. When the branch's head has changed the kernel, the system or the installer since, `sh $e make` in place of `take` makes the machine at the head, in three to five minutes. `start` returns at the login window, and `prepare` gives `desktop` a password, on the line `desktop` of `build/flow/user-test/passwords`, and puts `~/user-test` into its home. All of it is in memory, 8 GiB for the machine and some 5 more for what the hour writes, so look at `free -g` first. A round begins with the commit and with what `prepare` prints.
+`take` uses the machine that #7016 left ready, whose commit its last comment names. When the branch's head has changed the kernel, the system or the installer since, `sh $e make` in place of `take` makes the machine at the head, in one to five minutes. `start` returns at the login window, and `prepare` gives `desktop` a password, on the line `desktop` of `build/flow/user-test/passwords`, and puts `~/user-test` into its home. All of it is in memory, 8 GiB for the machine and some 5 more for what the hour writes, so look at `free -g` first. A round begins with the commit and with what `prepare` prints.
 
 There are two machines. The first is the installed system with the desktop: 4 processors, 8 GiB of memory, `/` and `/data` on ext4, a data partition of 16 GiB with 3.8 GiB free, and a USB port. The second is an empty disk of 8 GiB and the install stick.
 
@@ -132,8 +132,8 @@ The journal's line `corrupted or uncleanly shut down, renaming and replacing` is
 
 * Steps:
   1. `sh $e plug small`, a disk with 6 MiB free. In its window copy `An old film.bin` and paste it there. Read the message, and choose Copy Anyway. Remove the part that was copied, eject, `sh $e unplug small`, `sh $e look small`.
-  2. In the terminal `df -h ~`, then `fallocate -l 2G ~/big`, or more, until less than 1.5 GiB is free, and `rach2-profile add nixpkgs#inkscape`.
-  3. Fill the rest: `dd if=/dev/zero of=~/rest bs=1M`. Open `~/user-test/note.txt` in Mousepad, add a line, and save it with Ctrl+S. Close the message, and read the file in the terminal, `cat ~/user-test/note.txt`.
+  2. In the terminal `df -h ~`, then `fallocate -l 2G ~/big`, or as much as leaves 1 GiB free, and `rach2-profile add nixpkgs#inkscape`.
+  3. Fill the rest: `dd if=/dev/zero of=~/rest bs=64k`. Open `~/user-test/note.txt` in Mousepad, add a line, and save it with Ctrl+S. Close the message, and read the file in the terminal, `cat ~/user-test/note.txt`.
   4. Restart with the disk full, and log in.
   5. `rm ~/big ~/rest`, `df -h ~`. Open the text, add the line again, and save it.
 * Sees: the file manager says before it copies that there is not enough space, and when it is told to go on, `No space left on device`. Linux finds the small disk whole. The package is refused in seconds and before anything is downloaded, with what it needs, the reserve and what is free. Mousepad says `Failed to save the document` and why, and keeps the text in its window; the file has its old text. The machine starts with the full disk as with an empty one: the login window comes, the password is taken, the desktop is drawn, and `/` is `rw`. What is removed is free at once, and the text saves.
