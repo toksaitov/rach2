@@ -452,9 +452,9 @@ static int field(const char *text, const char *key, const char *value)
  * Report assertion `id`: the state field of the first partition's
  * superblock on the root disk's copy is `want`.
  */
-static void state(struct lc *l, const char *id, int want)
+static void state(struct lc *l, const char *disk, const char *id, int want)
 {
-    const char *copy = etude_private_copy(l->c, "root-disk");
+    const char *copy = etude_private_copy(l->c, disk);
     FILE *f = copy != NULL ? fopen(copy, "rb") : NULL;
     unsigned char b[2];
     char why[96];
@@ -673,6 +673,51 @@ static void fixture(struct lc *l, const char *mode)
         free(w);
     }
     lc_quit(l, m, NULL);
+}
+
+/** The assertions of case `name`, one of the three that `midwrite` runs. */
+static const char *const *midwrite_ids(const char *name)
+{
+    static const char *const file[] = {"exit",      "said-ok", "wrote", "stopped",
+                                       "unmounted", "valid",   NULL};
+    static const char *const other[] = {"exit", "said-ok", "stopped", "unmounted", "valid", NULL};
+
+    return strcmp(name, "midwrite-file") == 0 ? file : other;
+}
+
+/**
+ * Run case `midwrite`, `midwrite-file` or `midwrite-lag`: ext2probe leaves the
+ * fixture mounted and the flusher in the middle of a write to it, and the debug
+ * shell's `poweroff` must still end the machine, on an IDE disk and, for
+ * `midwrite-lag`, on one that cannot be polled, where the probe dirties only
+ * as many blocks as such a disk writes in two seconds. `midwrite-file` first
+ * has the shell's `write` replace the file the flusher is writing. The
+ * assertions are `midwrite_ids`.
+ */
+static void midwrite(struct lc *l, const char *name)
+{
+    static const char ok[] = "EXT2PROBE OK (midwrite)";
+    struct etude_case_machine *m;
+    struct etude_termination end;
+    uint64_t at;
+    char *w;
+
+    if ((m = lc_shell(l, "probe", "fixture", &at)) == NULL)
+        return;
+    w = lc_run(l, m, "fixture",
+               strcmp(name, "midwrite-lag") == 0 ? "exec /ext2probe midwrite 32\r"
+                                                 : "exec /ext2probe midwrite\r",
+               &at, "exit");
+    seen(l, w, "said-ok", ok);
+    free(w);
+    if (strcmp(name, "midwrite-file") == 0 && lc_step(l, "write") &&
+        lc_type(l, m, "write /e2/midwrite x\r"))
+        (void)lc_wait(l, m, "Wrote 1 bytes to /e2/midwrite", &at, "wrote");
+    if (lc_step(l, "poweroff") && lc_type(l, m, "poweroff\r") && lc_end(l, m, &end)) {
+        lc_assert(l, "stopped", end.end == ETUDE_END_SHUTDOWN, "the machine did not power off");
+        lc_find(l, m, "unmounted", "shutdown: /dev/disk0p1: unmounted", 0, 1);
+        state(l, "fixture-disk", "valid", 1);
+    }
 }
 
 /**
@@ -898,7 +943,7 @@ static void dirty(struct lc *l)
 
     if (!lc_step(l, "dirty"))
         return;
-    state(l, "killed-dirty", 0);
+    state(l, "root-disk", "killed-dirty", 0);
     if (!start(l, "root", 3, &b))
         return;
     expect(l, &b, "echo GOT=$(cat /root/first); echo GOT\"\"END\r", "GOTEND", "dirty-kept",
@@ -908,7 +953,7 @@ static void dirty(struct lc *l)
     seen(l, w, "dirty-unmounted", "shutdown: root: unmounted");
     free(w);
     lc_find(l, b.m, "dirty-checked", "ext2: check: clean", 0, 1);
-    state(l, "dirty-valid", 1);
+    state(l, "root-disk", "dirty-valid", 1);
     fsck_status(l, "dirty-e2fsck", e2fsck(l, PART1, "dirty.e2fsck", NULL, NULL), 0);
 }
 
@@ -934,7 +979,7 @@ static void lost(struct lc *l)
     free(poweroff(l, &b));
     lc_find(l, b.m, "lost-record", "ext2: check: 1 lost blocks, 0 orphan inodes, kept for e2fsck",
             0, 1);
-    state(l, "lost-error-bit", 2);
+    state(l, "root-disk", "lost-error-bit", 2);
     status = e2fsck(l, PART1, "lost.e2fsck", "Block bitmap differences", &said);
     fsck_status(l, "lost-e2fsck", status, 4);
     if (status != -2)
@@ -988,7 +1033,7 @@ static void fault(struct lc *l)
               "the kernel did not name the reached inode the bitmap calls free");
     seen(l, w, "fault-reason", "ext2: /dev/disk0p1: read-only with errors, run e2fsck");
     free(w);
-    state(l, "fault-error-bit", 2);
+    state(l, "root-disk", "fault-error-bit", 2);
 }
 
 /**
@@ -1059,7 +1104,7 @@ static void recover(struct lc *l)
     lc_find(l, b.m, "repair-second", "init: e2fsck: /dev/disk0p2: status 0", 0, 1);
     lc_find(l, b.m, "repair-copy", "init: e2fsck: /dev/disk1p1: status 1", 0, 1);
     fsck_status(l, "repair-e2fsck", e2fsck(l, PART1, "repair.e2fsck", NULL, NULL), 0);
-    state(l, "repair-valid", 1);
+    state(l, "root-disk", "repair-valid", 1);
     if (digest(l, &after))
         lc_assert(l, "repair-changed", after != before, "the repair changed nothing on the disk");
     kept(l);
@@ -1126,6 +1171,11 @@ int etude_scenario(struct etude_case *c)
         strcmp(name, "lookup") == 0 || strcmp(name, "xattr") == 0 || strcmp(name, "direct") == 0) {
         lc_begin(&l, c, strcmp(name, "links") == 0 ? links_ids : cost_ids);
         fixture(&l, name);
+        return lc_finish(&l);
+    }
+    if (strncmp(name, "midwrite", 8) == 0) {
+        lc_begin(&l, c, midwrite_ids(name));
+        midwrite(&l, name);
         return lc_finish(&l);
     }
     for (i = 0; i < sizeof(counts) / sizeof(counts[0]); i++)
