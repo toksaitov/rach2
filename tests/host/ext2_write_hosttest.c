@@ -18,7 +18,7 @@
  * host-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
  * host-deps: rach2/sys/fs/ext2_path.c rach2/sys/fs/ext2_super.c
  * host-deps: rach2/sys/fs/ext2_journal.c rach2/sys/fs/jbd2_recover.c
- * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_none.c
+ * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_one.c
  * host-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
  * host-deps: rach2/sys/fs/ext2_orphan.c rach2/sys/fs/crc32c.c
  * host-deps: rach2/sys/fs/ext4_extents.c rach2/sys/fs/ext4_htree.c
@@ -68,6 +68,7 @@
 #include "../../rach2/sys/mm/usercopy.h"
 #include "../../rach2/sys/proc/tgroup.h"
 #include "command_host.h"
+#include "ext2_journal_model.h"
 #include "fixdir_host.h"
 
 extern int printf(const char *fmt, ...);
@@ -1232,7 +1233,7 @@ static void volume_mount(const uint8_t *made, const char *name)
     }
     em = mnt.priv;
     if (em->mode != EXT2_MODE_RW) {
-        em->mode = EXT2_MODE_RW; /* blocks of 1 KiB */
+        em->mode = EXT2_MODE_RW; /* refused by the check of a mount without one */
         mnt.flags &= ~VFS_MS_RDONLY;
     }
     em->incompat |= on_ext4 ? EXTENTS : 0;
@@ -1243,7 +1244,7 @@ static void volume_mount(const uint8_t *made, const char *name)
     journal.done_tid = 99;
     journal.running = &running_tx;
     rc = bcache_journal(&dev, wrote, 0);
-    em->journal = &journal;
+    ext2_journal_model(em, &journal);
     rc = rc != 0 ? rc : ext2_orphan_open(em);
     check(rc == 0, "the journal's start: %d", rc);
     for (i = 0; i < FILES; i++) {
@@ -1294,7 +1295,7 @@ static void volume_leave(void)
     if (running.n > 0) {
         commit_judged();
     }
-    em->journal = 0;
+    ext2_journal_model(em, 0);
     (void)bcache_journal(&dev, 0, 0);
     (void)OPS->prepare_unmount(&mnt);
     OPS->put(&mnt, mnt.root);

@@ -19,7 +19,7 @@
  * host-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
  * host-deps: rach2/sys/fs/ext2_path.c rach2/sys/fs/ext2_super.c
  * host-deps: rach2/sys/fs/ext2_journal.c rach2/sys/fs/jbd2_recover.c
- * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_none.c
+ * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_one.c
  * host-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
  * host-deps: rach2/sys/fs/ext2_orphan.c rach2/sys/fs/crc32c.c
  * host-deps: rach2/sys/fs/ext4_extents.c rach2/sys/fs/ext4_htree.c
@@ -561,7 +561,7 @@ static void plain_row(void)
     struct file f[5];
     int i, rc = volume_mount(made, 1);
 
-    em->journal = 0;
+    ext2_journal_model(em, 0);
     for (i = 0; i < 5; i++) {
         file_hold(&f[i], names[i]);
         rc |= file_unlink(&f[i]);
@@ -1087,14 +1087,14 @@ static void faults_rows(void)
         rc = file_cut(&files[0]) | file_cut(&files[1]);
         check(rc == 0 && em->orphans.noted == 0, "%s: none is left: %d", what, rc);
 
-        em->journal = 0;
+        ext2_journal_model(em, 0);
         ext2_node_lock(files[0].n);
         rc = ext2_orphan_add(em, files[0].n) | ext2_orphan_del(em, files[0].n);
         ext2_node_unlock(files[0].n);
         check(rc == 0 && em->orphans.noted == 0 && ext2_orphan_end(em) == 0 &&
                   !ext2_orphan_ending(em, files[0].n->ino),
               "%s: without a journal nothing is noted", what);
-        em->journal = &journal;
+        ext2_journal_model(em, &journal);
         for (i = 0; i < 3; i++) {
             file_close(&files[i]);
         }

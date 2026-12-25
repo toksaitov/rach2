@@ -18,7 +18,7 @@
  * host-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
  * host-deps: rach2/sys/fs/ext2_path.c rach2/sys/fs/ext2_super.c
  * host-deps: rach2/sys/fs/ext2_journal.c rach2/sys/fs/jbd2_recover.c
- * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_none.c
+ * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_one.c
  * host-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
  * host-deps: rach2/sys/fs/ext2_orphan.c rach2/sys/fs/crc32c.c
  * host-deps: rach2/sys/fs/ext4_extents.c rach2/sys/fs/ext4_htree.c
@@ -52,6 +52,7 @@
 #include "../../rach2/sys/fs/ext2_internal.h"
 #include "../../rach2/sys/proc/tgroup.h"
 #include "command_host.h"
+#include "ext2_journal_model.h"
 #include "fixdir_host.h"
 #include "sparse_host.h"
 
@@ -1085,7 +1086,7 @@ static void volume_mount(void)
     em = mnt.priv;
     em->mode = EXT2_MODE_RW; /* ext4 without a journal is only read */
     mnt.flags &= ~VFS_MS_RDONLY;
-    em->journal = &journal;
+    ext2_journal_model(em, &journal);
     volume_sync();
     records[0] = 0;
 }
@@ -1093,7 +1094,7 @@ static void volume_mount(void)
 /** Unmount, all files closed. */
 static void volume_unmount(void)
 {
-    em->journal = 0;
+    ext2_journal_model(em, 0);
     (void)mnt.type->ops->prepare_unmount(&mnt);
     mnt.type->ops->put(&mnt, mnt.root);
     mnt.type->ops->unmount(&mnt);
@@ -1509,9 +1510,9 @@ static void kinds_rows(void)
               "a tree's block without its node: %.120s", records);
 
         /* Written through another file's map, it is checked again. */
-        em->journal = 0;
+        ext2_journal_model(em, 0);
         check(ext2_write_bytes(em, (uint64_t)blk * bs, junk, 2, 0) == 0, "a write");
-        em->journal = &journal;
+        ext2_journal_model(em, &journal);
         check(as_extents(n, blk) == -EUCLEAN, "a block written since its check");
         node_drop(n);
         volume_unmount();
@@ -3043,7 +3044,7 @@ static void wide_full(uint32_t bs, int pointers, int logged)
     ext2_node_lock(n);
     n = count_set(n, full - each, 0, 0);
     ext2_node_unlock(n);
-    em->journal = logged ? &journal : 0;
+    ext2_journal_model(em, logged ? &journal : 0);
     rc = ext2_write(&mnt, n, some, bs, 0);
     check(rc == (int)bs && n->blocks == full, "%d%d: the last block counted: %d, %lu sectors",
           pointers, logged, rc, (unsigned long)n->blocks);
@@ -3058,7 +3059,7 @@ static void wide_full(uint32_t bs, int pointers, int logged)
     ext2_node_lock(n);
     check(logged || ext2_map(em, n, 5, 1, EXT2_MAP_TAKE, &run) == -EFBIG, "a block without one");
     ext2_node_unlock(n);
-    em->journal = &journal;
+    ext2_journal_model(em, &journal);
     ext2_node_lock(n);
     n = count_set(n, each, 0, 0);
     file_end(n, "a full count");

@@ -19,7 +19,7 @@
  * host-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
  * host-deps: rach2/sys/fs/ext2_path.c rach2/sys/fs/ext2_super.c
  * host-deps: rach2/sys/fs/ext2_journal.c rach2/sys/fs/jbd2_recover.c
- * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_none.c
+ * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_one.c
  * host-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
  * host-deps: rach2/sys/fs/ext2_orphan.c rach2/sys/fs/crc32c.c
  * host-deps: rach2/sys/fs/ext4_extents.c rach2/sys/fs/ext4_htree.c
@@ -855,7 +855,7 @@ static void acls_give(const struct tree *t, int acls)
         wr32(acl + 8 + x * 8, k == 1 ? 999u + (uint32_t)x : ~0u);
     }
     set.size = 4 + 8 * ((uint32_t)users + 4);
-    em->journal = 0;
+    ext2_journal_model(em, 0);
     for (x = ROOT; x <= BIG; x++) {
         struct ext2_node *n = node_of(t, x);
         int rc;
@@ -868,7 +868,7 @@ static void acls_give(const struct tree *t, int acls)
     }
     (void)OPS->sync(&mnt);
     bcache_sync(&dev);
-    em->journal = &journal;
+    ext2_journal_model(em, &journal);
 }
 
 /* ---- the rows, a change each ---- */
