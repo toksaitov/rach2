@@ -116,6 +116,7 @@
 
 /* Status register bits. */
 #define ATA_SR_BSY 0x80 /* busy */
+#define ATA_SR_RDY 0x40 /* the drive takes commands (DRDY) */
 #define ATA_SR_DF  0x20 /* device fault */
 #define ATA_SR_DRQ 0x08 /* data request ready */
 #define ATA_SR_ERR 0x01 /* error */
@@ -371,13 +372,16 @@ static void ata_settle(const struct ata_channel *ch)
  * error bits an idle drive shows do not fail that wait: the first look after
  * the owner's command notes them in `end` for the owner, since the command
  * written next clears them and may leave its own. A wait for the owner's end
- * answers what that look noted, or is that look. The channel's lock is held,
- * but at the probe.
+ * answers what that look noted, or is that look. A command has ended well only
+ * with DRDY set, as libata's `ata_ok` asks (include/linux/libata.h): a drive
+ * that has gone leaves a bus that can read as 0, with no error bit. The
+ * channel's lock is held, but at the probe.
  */
 static int ata_status_done(struct ata_channel *ch, int want, int *rc)
 {
     uint8_t status = ata_io->in8(ch->io + ATA_REG_STATUS);
     int failed = (status & (ATA_SR_ERR | ATA_SR_DF)) != 0;
+    int good = !failed && (status & ATA_SR_RDY);
 
     block_count_poll();
     if (status & ATA_SR_BSY) {
@@ -392,7 +396,7 @@ static int ata_status_done(struct ata_channel *ch, int want, int *rc)
             return 0;
         }
         if (ch->end == ATA_END_NONE) {
-            ch->end = failed ? ATA_END_FAILED : ATA_END_GOOD;
+            ch->end = good ? ATA_END_GOOD : ATA_END_FAILED;
         }
         *rc = want == ATA_WANT_END && ch->end == ATA_END_FAILED ? -EIO : 0;
         return 1;

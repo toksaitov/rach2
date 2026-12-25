@@ -299,6 +299,8 @@ static int resets;         /* the software resets the driver made */
 static int dma_fails;      /* the running DMA ends in ERR */
 static int pio_fails;      /* the next PIO read ends in ERR with no data */
 static int error_pending;  /* ERR shows in the status until the next command */
+static int leaves;         /* the drive goes at the next command */
+static int gone;           /* it has gone, and the status reads as 0 */
 static int drive_at_flush; /* the drive register's value at the last flush */
 /* What runs once while the owner sleeps, as the other process, and the
    sleeps. */
@@ -319,9 +321,13 @@ static int identifying;              /* the data phase is IDENTIFY's, not a sect
 static uint8_t *model_bounce(void);
 
 /** The status register for the phase: DRDY and DSC when idle, with ERR
- *  while an error is pending; BSY in a busy phase; DRQ in a data phase. */
+ *  while an error is pending; BSY in a busy phase; DRQ in a data phase; 0
+ *  from a drive that has gone. */
 static uint8_t model_status(void)
 {
+    if (gone) {
+        return 0;
+    }
     switch (phase) {
     case IDLE:
         return (uint8_t)(0x50 | (error_pending ? 0x01 : 0));
@@ -449,6 +455,7 @@ static void model_command(uint8_t command)
     }
     commands++;
     error_pending = 0;
+    gone = leaves;
     if (command == 0xE7 || command == 0xEA) {
         drive_at_flush = cur[6];
         flushes++;
@@ -795,6 +802,7 @@ static void model_reset(int answer)
     resets = 0;
     flush_fails = 0;
     error_pending = 0;
+    leaves = gone = 0;
     drive_at_flush = -1;
     scheduler_on = 1;
     wait_ticks = 0;
@@ -1456,6 +1464,24 @@ static void failed_read_rows(struct ata_drive *d)
     CHECK(rc == -EIO && polled_rc == -EIO, "a failed DMA read before them is reported failed");
 }
 
+/** Check that a flush and a read of a drive that goes at the command, whose
+ * status then reads as 0 with no error bit in it, fail. */
+static void gone_rows(struct ata_drive *d)
+{
+    int rc;
+
+    model_reset(2);
+    leaves = 1;
+    rc = ata_flush_now(&d->dev);
+    CHECK(rc == -EIO, "a flush that the drive left with a status of 0 fails");
+
+    model_reset(2);
+    leaves = 1;
+    dma_on_reads = 0;
+    rc = ata_read(&d->dev, 100, 8, owner_buf);
+    CHECK(rc == -EIO, "and so does a DMA read");
+}
+
 /** Run the rows that follow the numbered ones of `main`, in order. */
 static void later_rows(struct ata_drive *d)
 {
@@ -1464,6 +1490,7 @@ static void later_rows(struct ata_drive *d)
     give_up_rows(d);
     failed_flush_rows(d);
     failed_read_rows(d);
+    gone_rows(d);
     wait_tick_rows(d);
     write_rate_rows(d);
     durability_rows(d);
