@@ -1840,7 +1840,7 @@ static int named_load(void)
                  {"mapped", mapped_load}, {"first", first_load},   {"broken", broken_load},
                  {"mounts", mounts_load}, {"last", last_load},     {"upon", upon_load},
                  {"trees", trees_load},   {"damage", damage_load}, {"writing", writing_load},
-                 {"naming", naming_load}, {"runs", runs_load}};
+                 {"naming", naming_load}, {"runs", runs_load},     {"stranger", stranger_load}};
     char name[32];
     size_t i;
 

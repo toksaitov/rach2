@@ -4,7 +4,8 @@
  * (rach2/sys/fs/ext2_fresh.c): files still being written at the flusher's turns
  * and then closed, files that get a name while they are written, and files
  * whose note of fresh blocks is full. None of them is synced but where a load
- * says so. What a cut may leave of them, cases.py says.
+ * says so. And one for the bytes of old files: another user reads files whose
+ * blocks nobody has written whole. What a cut may leave of them, cases.py says.
  */
 
 #define _GNU_SOURCE
@@ -13,14 +14,25 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../ext2cut/cut.h"
 
 #ifndef RENAME_EXCHANGE
 #define RENAME_EXCHANGE 2
+#endif
+#ifndef FALLOC_FL_KEEP_SIZE
+#define FALLOC_FL_KEEP_SIZE 1
+#endif
+#ifndef FALLOC_FL_PUNCH_HOLE
+#define FALLOC_FL_PUNCH_HOLE 2
+#endif
+#ifndef FALLOC_FL_ZERO_RANGE
+#define FALLOC_FL_ZERO_RANGE 16
 #endif
 
 #define DIR   VOLUME "/p0"
@@ -290,5 +302,236 @@ void runs_load(void)
         say("ext2cut: did turned %s\n", f.name);
         finish(&f);
     }
+    end();
+}
+
+/* The files of `stranger`, the most chunks of one and the user who reads them.
+ */
+#define STRANGE  45
+#define WIDE     12
+#define STRANGER 1000
+
+/* What the writer and the reader of `stranger` share: the last file made, and
+ * how often the reader has read the newest files through. */
+struct look {
+    volatile unsigned last;
+    volatile unsigned long done;
+};
+
+/** Read `len` bytes of the file `name` into `buf` in the way `way`: through the
+ * cache, past it, or its first page by a mapping; return the bytes had. The
+ * page goes through a pipe, which says EFAULT where a truncation has just taken
+ * it away. */
+static long look_at(const char *name, int way, char *buf, long len)
+{
+    int fd = open(name, O_RDONLY | (way == 1 ? O_DIRECT : 0)), p[2];
+    char *page;
+    long n;
+
+    if (fd < 0)
+        return 0;
+    if (way < 2) {
+        n = pread(fd, buf, (size_t)len, 0);
+        require(n >= 0 || way == 1, "read as another user");
+    } else {
+        page = mmap(NULL, CHUNK, PROT_READ, MAP_SHARED, fd, 0);
+        require(page != MAP_FAILED && pipe(p) == 0, "map as another user");
+        n = write(p[1], page, CHUNK);
+        require(n < 0 ? errno == EFAULT : read(p[0], buf, CHUNK) == n, "read a mapped page");
+        require(munmap(page, CHUNK) == 0 && close(p[0]) == 0 && close(p[1]) == 0, "unmap");
+    }
+    require(close(fd) == 0, name);
+    return n < 0 ? 0 : n;
+}
+
+/** Fail unless each record of the `n` bytes `buf` of file `id` is its own or
+ * zeros. */
+static void own_only(const char *buf, long n, unsigned id, const char *name, int way)
+{
+    static const char zeros[RECORD];
+    char own[16];
+    long at;
+
+    snprintf(own, sizeof(own), "a.%06x ", id);
+    for (at = 0; at + RECORD <= n; at += RECORD) {
+        if (memcmp(buf + at, zeros, RECORD) != 0 && memcmp(buf + at, own, strlen(own)) != 0)
+            fail("%s shows another user bytes not its own at %ld, read by way %d: %.31s", name, at,
+                 way, buf + at);
+    }
+}
+
+/** As STRANGER, read the newest files in each way, without end. */
+static void stranger(struct look *look)
+{
+    static char buf[WIDE * CHUNK] __attribute__((aligned(CHUNK)));
+    char name[48];
+    unsigned id, k;
+    int way;
+
+    require(setgid(STRANGER) == 0 && setuid(STRANGER) == 0, "become another user");
+    for (;; look->done++) {
+        for (k = 0; k < 2; k++) {
+            id = look->last > k ? look->last - k : 0;
+            snprintf(name, sizeof(name), DIR "/a.%x", id);
+            for (way = 0; id >= 2 && way < 3; way++)
+                own_only(buf, look_at(name, way, buf, sizeof(buf)), id, name, way);
+        }
+    }
+}
+
+/** Wait until the stranger has read the files through as they are now, and have
+ * the journal commit. */
+static void looked(const struct look *look)
+{
+    const struct timespec nap = {0, 100000};
+    unsigned long from = look->done;
+
+    while (look->done < from + 2)
+        nanosleep(&nap, NULL);
+    commit();
+}
+
+/** Write `n` records at record `r` of chunk `c` of `f`. */
+static void some(const struct file *f, long c, long r, long n)
+{
+    require(put_records(f->fd, f->id, 1, (long long)c * CHUNK + r * RECORD, n * RECORD),
+            "a record: the volume is full");
+}
+
+/** Change the blocks of `f` by fallocate(2) with the flags `mode`, from record
+ * `r` of chunk `c` on for `n` chunks, where its map has that mode. */
+static void blocks(const struct file *f, int mode, long c, long r, long n)
+{
+    require(fallocate(f->fd, mode, (long long)c * CHUNK + r * RECORD, n * CHUNK) == 0 ||
+                errno == EOPNOTSUPP,
+            "fallocate");
+}
+
+/** Store a record into page `c` of `f` through a mapping. */
+static void store(const struct file *f, long c)
+{
+    char *page = mmap(NULL, CHUNK, PROT_READ | PROT_WRITE, MAP_SHARED, f->fd, c * CHUNK);
+
+    require(page != MAP_FAILED, "map a file");
+    records(page + 17 * RECORD, f->id, 1, c * CHUNK + 17 * RECORD, RECORD);
+    require(munmap(page, CHUNK) == 0, "unmap a file");
+}
+
+/** Do step `step`, 0 to 2, of the file `f`, one of nine kinds by its number:
+ * each leaves a part of a block that no write has filled. */
+static void strange_step(const struct file *f, int step)
+{
+    switch (f->id % 9 * 3 + (unsigned)step) {
+    case 0: /* reserved blocks, one of them written in part */
+        blocks(f, 0, 0, 0, WIDE);
+        break;
+    case 1:
+        some(f, 3, 5, 7);
+        break;
+    case 2:
+        some(f, 7, 100, 28);
+        break;
+    case 3: /* cut inside a block and made longer again */
+        some(f, 0, 0, 6 * 128 + 50);
+        break;
+    case 4:
+        require(ftruncate(f->fd, 2 * CHUNK + 9 * RECORD) == 0, f->name);
+        break;
+    case 5:
+        require(ftruncate(f->fd, WIDE * CHUNK) == 0, f->name);
+        break;
+    case 6: /* written behind a gap */
+        some(f, 3, 100, 10);
+        break;
+    case 7:
+        some(f, 5, 1, 1);
+        break;
+    case 9: /* the end of the last block passed over */
+        some(f, 0, 0, 2 * 128 - 64);
+        break;
+    case 10:
+        some(f, 2, 10, 118);
+        break;
+    case 12: /* a hole that begins and ends inside a block */
+    case 15: /* the same of a range zeroed */
+        some(f, 0, 0, 8 * 128);
+        break;
+    case 13:
+        blocks(f, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 1, 20, 3);
+        break;
+    case 16:
+        blocks(f, FALLOC_FL_ZERO_RANGE, 1, 20, 3);
+        break;
+    case 14:
+    case 17:
+        some(f, 2, 30, 3);
+        break;
+    case 18: /* stores into the pages of a hole */
+        require(ftruncate(f->fd, WIDE * CHUNK) == 0, f->name);
+        break;
+    case 19:
+        store(f, 2);
+        break;
+    case 20:
+        store(f, 0);
+        break;
+    case 21: /* reserved blocks behind the end, which then passes them */
+        some(f, 0, 0, 128 + 3);
+        break;
+    case 22:
+        blocks(f, FALLOC_FL_KEEP_SIZE, 0, 0, WIDE);
+        break;
+    case 23:
+        require(ftruncate(f->fd, 9 * CHUNK) == 0, f->name);
+        break;
+    case 24: /* cut to nothing, and one record behind a gap */
+        some(f, 0, 0, 8 * 128);
+        break;
+    case 25:
+        require(ftruncate(f->fd, 0) == 0, f->name);
+        break;
+    case 26:
+        some(f, 4, 60, 1);
+        break;
+    default:
+        break;
+    }
+}
+
+/**
+ * On a disk whose free blocks hold the bytes of old files, make files with
+ * blocks that are written in part or not at all, `cut.files=` of them, each in
+ * three steps, while another user reads the two newest all the time, through
+ * the cache, past it and by a mapping, and must find zeros where nobody wrote.
+ * After each step the reader has read them through and the journal commits.
+ * The flusher wakes every 50 ms.
+ */
+void stranger_load(void)
+{
+    long files = opt("cut.files=", STRANGE), i;
+    struct look *look =
+        mmap(NULL, sizeof(*look), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    struct file f;
+    pid_t pid;
+    int step;
+
+    require(look != MAP_FAILED, "memory to share");
+    begin();
+    sysctl(TURN, "5");
+    pid = fork();
+    require(pid >= 0, "fork");
+    if (pid == 0)
+        stranger(look);
+    for (i = 0; i < files; i++) {
+        f = make((unsigned)(2 + i), "");
+        look->last = f.id;
+        for (step = 0; step < 3; step++) {
+            strange_step(&f, step);
+            looked(look);
+        }
+        require(close(f.fd) == 0, f.name);
+    }
+    say("ext2cut: did looked %ld files %lu times\n", files, look->done);
+    end_process(pid, "end the reader");
     end();
 }

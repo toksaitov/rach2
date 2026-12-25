@@ -55,6 +55,7 @@ void upon_load(void);
 void writing_load(void);
 void naming_load(void);
 void runs_load(void);
+void stranger_load(void);
 void trees_load(void);
 void damage_load(void);
 void swaps(void);
