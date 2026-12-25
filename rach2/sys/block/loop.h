@@ -45,7 +45,8 @@ block_device_t *loop_mount_hold(int index);
 
 /** The mount that held `device` by `loop_mount_hold` is gone, or was not made:
  * a loop device set to clear itself that nothing else holds is detached, as
- * Linux does at the last release, which may sleep. Nothing for a device that is
+ * Linux does at the last release, and one whose medium went lets its file go
+ * with its last mount, either of which may sleep. Nothing for a device that is
  * no loop device. */
 void loop_mount_drop(block_device_t *device);
 
@@ -92,10 +93,11 @@ int loop_backs(struct vfs_mount *mnt, void *node);
  * can reach its file again, so the loop device is marked `BLOCK_GONE` with
  * it, the buffer cache is told, and a mount above it can be taken down
  * without writing. The slot stays taken, since a mount may still stand on
- * the device; the file's description is released later, by `loop_detach` or
- * by the next control command, ioctl, or read of /proc/loop or
- * /sys/block/loopN/loop once nothing holds the device, since this may be
- * called where a mount's lock cannot be taken.
+ * the device; the file's description is released later, since this may be
+ * called where a mount's lock cannot be taken: by the end of the device's last
+ * mount or a close of its node, or, once nothing holds the device, by
+ * `loop_detach` or the next control command, ioctl, or read of /proc/loop or
+ * /sys/block/loopN/loop.
  */
 void loop_device_gone(block_device_t *device);
 
@@ -196,7 +198,8 @@ int32_t loop_ioctl(int index, int privileged, uint32_t request, uintptr_t arg);
 int32_t loop_control_ioctl(uint32_t request, uintptr_t arg);
 
 /** A description of device `index`'s node was opened, or its last
- * reference closed; a close may clear a device set to clear itself. */
+ * reference closed; a close may clear a device set to clear itself, or
+ * release one whose medium went. */
 void loop_node_opened(int index);
 void loop_node_closed(int index);
 

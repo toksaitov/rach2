@@ -809,6 +809,33 @@ static void held_behind_row(void)
     check(!depth && !opened && !refs && !active, "held: nothing is left of the attachments");
 }
 
+/** A device whose medium went under a mount lets its file go with the last
+ * mount, and one whose node alone is open with the close, each with no control
+ * command between: the file's own mount cannot end while the file is held. */
+static void gone_mount_row(void)
+{
+    block_device_t *loop;
+
+    reset();
+    check(loop_attach(0, "/image", 1) == 0, "gone: the image attaches");
+    loop = loop_mount_hold(0);
+    check(loop && loop_mount_hold(0) == loop, "gone: two mounts hold the device");
+    loop_device_gone(&disk);
+    check(loops[0].used && opened && refs, "gone: the device keeps its file under the mounts");
+    loop_mount_drop(loop);
+    check(loops[0].used && opened && refs, "gone: it keeps the file under the mount that is left");
+    loop_mount_drop(loop);
+    check(!loops[0].used && !depth && !opened && !refs && !active,
+          "gone: the end of the last mount lets the file go and frees the slot");
+    reset();
+    check(loop_attach(0, "/image", 1) == 0, "gone: the image attaches again");
+    loop_node_opened(0);
+    loop_device_gone(&disk);
+    loop_node_closed(0);
+    check(!loops[0].used && !depth && !opened && !refs && !active,
+          "gone: the close of the node lets the file go and frees the slot");
+}
+
 /** Copy a loop ioctl's status block in, which fails: no row issues one. */
 int copy_from_user(void *dst, const void __user *src, size_t n)
 {
@@ -828,8 +855,9 @@ int copy_to_user(void __user *dst, const void *src, size_t n)
 }
 
 /** Run the relocation row, the phase and nested rows, the moved path's
- *  row, the error rows, the flush's, the failed file's and the three of a
- *  held block, and return 1 when any check failed. */
+ *  row, the error rows, the flush's, the failed file's, the three of a held
+ *  block and the one of a gone medium under a mount, and return 1 when any
+ *  check failed. */
 int main(void)
 {
     relocation_row();
@@ -842,6 +870,7 @@ int main(void)
     held_gone_row();
     held_detach_row();
     held_behind_row();
+    gone_mount_row();
     if (!failures) {
         printf("loop-attach-hosttest: result: pass: relocation, reuse and cleanup\n");
     }

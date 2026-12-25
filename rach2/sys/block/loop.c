@@ -555,7 +555,8 @@ static int loop_release_take(struct loop_device *loop)
  * with it (`loop_device_gone`). A slot that a release kept for a held buffer
  * is looked at again here, and is free once the buffer is let go. It runs from
  * system calls: the control node's commands and ioctls, a device's ioctls, and
- * the reads of /proc/loop and /sys/block/loopN/loop.
+ * the reads of /proc/loop and /sys/block/loopN/loop. The end of the last mount
+ * on a device releases that one itself (`loop_autoclear`).
  */
 static void loop_settle(void)
 {
@@ -1333,9 +1334,11 @@ int loop_attach_file(int index, const struct open_file *ofd, const char *path, i
     return rc < 0 ? rc : 0;
 }
 
-/** Detach `loop` when it is set to clear itself and nothing holds it: no
- * description of its node and no mount. A device whose medium went is left to
- * `loop_settle`. */
+/** What the end of a mount on `loop`, or of a description of its node, leaves
+ * to do. A device set to clear itself that nothing holds is detached: no
+ * description of its node and no mount. One whose medium went is released once
+ * no mount holds it, set so or not: its file keeps the mount it is on from
+ * ending. */
 static void loop_autoclear(struct loop_device *loop)
 {
     uint32_t flags = spin_lock_irqsave(&loop_lock);
@@ -1344,6 +1347,8 @@ static void loop_autoclear(struct loop_device *loop)
     spin_unlock_irqrestore(&loop_lock, flags);
     if (clear) {
         (void)loop_detach_from(loop, 1);
+    } else if (loop_release_take(loop)) {
+        (void)loop_release(loop);
     }
 }
 
