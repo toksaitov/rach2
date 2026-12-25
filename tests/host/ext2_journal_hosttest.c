@@ -62,11 +62,11 @@
  *   list neither it nor a mount goes by any more.
  *
  * The groups run alone with --NAME-only: life, life-orphan, again, replay,
- * held, late, near, moved, taken, first, memory, abort, ends, half, error,
- * error-again, damage, panic, options, and of volumes with the features of ext4
- * four, four-list, four-small, each, tail, busy and sums, and far on sparse
- * ones of nearly 16 TiB and of more. The test includes no hosted header, as
- * ext2_hosttest.c does not.
+ * held, late, near, moved, taken, first, memory, abort, ends, half, unread,
+ * error, error-again, damage, panic, options, and of volumes with the features
+ * of ext4 four, four-list, four-small, each, tail, busy and sums, and far on
+ * sparse ones of nearly 16 TiB and of more. The test includes no hosted header,
+ * as ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/block/disk.h"
 #include "../../rach2/sys/fs/ext2.h"
@@ -238,6 +238,7 @@ static long written;        /* the writes that were done */
 static long fail_at = -1;   /* the number of the one that fails, or -1 */
 static int failed;          /* that one came */
 static int power_off;       /* the writes from now on are lost, and nobody is told */
+static uint64_t unread;     /* the sector whose reads fail, or 0 */
 static void (*in_commit)(void); /* the row's work inside a commit, at its first write to the log */
 
 static struct vfs_mount mnt;
@@ -277,7 +278,7 @@ static void note(uint64_t lba, uint32_t count, const void *bytes)
 static int disk_read(block_device_t *d, uint64_t lba, uint32_t count, void *buf)
 {
     (void)d;
-    if ((lba + count) * 512 > disk_bytes) {
+    if ((lba + count) * 512 > disk_bytes || (unread && unread - lba < count)) {
         return -EIO;
     }
     memcpy(buf, disk + lba * 512, (unsigned long)count * 512);
@@ -2645,6 +2646,127 @@ static void half_rows(void)
     }
 }
 
+extern void (*host_spin_hook)(struct spinlock *lock); /* called before each take of a lock */
+extern int host_spin_held;                            /* the locks held now */
+
+static uint64_t unread_next; /* the sector `unread_turn` makes unreadable */
+static int unread_in;        /* the takes of a lock until it does */
+
+/** Give every clean buffer back at the take of a lock whose turn it is, and
+ * have the reads of `unread_next` fail from there on. */
+static void unread_turn(struct spinlock *lock)
+{
+    uint32_t freed = 0;
+
+    (void)lock;
+    if (host_spin_held || --unread_in > 0) {
+        return;
+    }
+    host_spin_hook = 0;
+    (void)bcache_shrink(bcache_resident(), 0, &freed);
+    unread = unread_next;
+}
+
+/** The inode `name` in `dir` leads to, or 0 for none. */
+static uint32_t name_ino(void *dir, const char *name)
+{
+    void *node = 0;
+    uint32_t ino = 0;
+
+    if (OPS->lookup(&mnt, dir, name, &node) == 0 && node) {
+        ino = ((struct ext2_node *)node)->ino;
+        OPS->put(&mnt, node);
+    }
+    return ino;
+}
+
+/** Make `name` in `dir`, an empty file or a directory with `is_dir`. */
+static void unread_make(void *dir, const char *name, int is_dir)
+{
+    if (is_dir) {
+        OPS->lock_node(&mnt, dir);
+        went(OPS->mkdir(&mnt, dir, name, 0755), "a mkdir");
+        OPS->unlock_node(&mnt, dir);
+    } else {
+        name_make(dir, name, 0);
+    }
+}
+
+/**
+ * Rename "from", a directory with `is_dir`, to "to" in a directory of two
+ * blocks without an index, and `over` another of that name. The first block,
+ * which has the old name, cannot be read from one take of a lock on, each in
+ * its turn. The rename is done, or fails with the read's error and leaves each
+ * name as it was; some fail with the new name written, which the next commit
+ * shows, since it has their two changes of the second block.
+ */
+static void unread_rename(int is_dir, int over)
+{
+    static const struct shape s = {"no index", 4096, 10, "^resize_inode,^dir_index",
+                                   &vfs_ext3_type};
+    uint8_t *made = volume_make(&s);
+    char name[204];
+    uint32_t was, other;
+    int i, k, rc = -EIO, back = 0;
+    void *dir = 0;
+
+    memset(known, 0, sizeof(known));
+    row_begin(made, is_dir ? "unread, a directory" : "unread, a file");
+    recording = 0;
+    step = over ? "a rename over another" : "a rename";
+    went(volume_mount(s.type, 0, ""), "the mount");
+    unread_make(mnt.root, "d", 1);
+    went(OPS->lookup(&mnt, mnt.root, "d", &dir), "a lookup");
+    memset(name, 'n', sizeof(name) - 1);
+    name[sizeof(name) - 1] = 0;
+    for (i = 0; i < 40 && ((struct ext2_node *)dir)->size <= 4096; i++) {
+        name[0] = (char)('A' + i);
+        unread_make(dir, i ? name : "from", is_dir);
+    }
+    if (over) {
+        unread_make(dir, "to", is_dir);
+    }
+    was = name_ino(dir, "from");
+    other = name_ino(dir, "to");
+    for (k = 1; rc != 0 && k < 2000; k++) {
+        long before;
+
+        went(OPS->sync(&mnt), "a sync");
+        went(bcache_sync(&dev), "a write-back");
+        unread_next = (uint64_t)v_map(disk, ((struct ext2_node *)dir)->ino, 0) * (4096 / 512);
+        unread_in = k;
+        host_spin_hook = unread_turn;
+        OPS->lock_node(&mnt, dir);
+        rc = OPS->rename(&mnt, dir, "from", dir, "to");
+        OPS->unlock_node(&mnt, dir);
+        host_spin_hook = 0;
+        unread = 0;
+        before = written;
+        went(OPS->sync(&mnt), "a sync");
+        back += rc != 0 && written != before;
+        check(rc == 0 ? name_ino(dir, "from") == 0 && name_ino(dir, "to") == was
+                      : rc == -EIO && name_ino(dir, "from") == was && name_ino(dir, "to") == other,
+              "turn %d: rc %d, inode %u under the old name, %u under the new", k, rc,
+              name_ino(dir, "from"), name_ino(dir, "to"));
+    }
+    check(rc == 0 && back > 0, "rc %d after %d turns, %d with the new name written", rc, k, back);
+    OPS->put(&mnt, dir);
+    went(volume_unmount(), "the unmount");
+    busy_judge("the end");
+    free(made);
+}
+
+/** `unread_rename` of a file and of a directory, to a free name and over
+ * another. */
+static void unread_rows(void)
+{
+    int i;
+
+    for (i = 0; i < 4; i++) {
+        unread_rename(i & 1, i >> 1);
+    }
+}
+
 /* ---- the types, the options and the marks a mount meets ---- */
 
 /* The volume a row mounts, and what is changed on it before. */
@@ -3117,6 +3239,7 @@ int main(int argc, char **argv)
                   {"--abort-only", abort_rows},
                   {"--ends-only", ends_rows},
                   {"--half-only", half_rows},
+                  {"--unread-only", unread_rows},
                   {"--error-only", error_rows},
                   {"--error-again-only", error_again_rows},
                   {"--damage-only", damage_rows},

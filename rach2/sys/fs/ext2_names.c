@@ -1449,7 +1449,8 @@ static void rename_dir_back(const struct ext2_rename_names *r, struct ext2_node 
         rc = ext2_dir_set_dotdot(em, n, r->od->ino);
     }
     if (rc == 0) {
-        rc = ext2_dir_find(em, r->nd, r->newname, &at, &prev, &sc);
+        at = r->nd->add_from;
+        rc = ext2_dir_find_from(em, r->nd, r->newname, &at, &prev, &sc);
         rc = rc > 0 ? ext2_dir_remove_at(em, r->nd, at, prev, &sc, 0) : -EIO;
     }
     if (rc != 0) {
@@ -1499,7 +1500,7 @@ static int rename_dir(const struct ext2_rename_names *r, struct ext2_node *n,
     struct ext2_node *od = r->od;
     struct ext2_node *nd = r->nd;
     struct ext2_scan osc;
-    uint32_t oat, oprev;
+    uint32_t oat = r->oat, oprev;
     int rc, pointed = 0;
 
     if (od != nd && !victim && dir_full(em, nd)) {
@@ -1542,7 +1543,7 @@ static int rename_dir(const struct ext2_rename_names *r, struct ext2_node *n,
         pointed = rc == 0;
     }
     if (rc == 0) {
-        rc = ext2_dir_find(em, od, r->oldname, &oat, &oprev, &osc);
+        rc = ext2_dir_find_from(em, od, r->oldname, &oat, &oprev, &osc);
         rc = rc > 0 ? ext2_dir_remove_at(em, od, oat, oprev, &osc, 0) : rc < 0 ? rc : -ENOENT;
     }
     if (rc != 0) {
@@ -1594,7 +1595,7 @@ static int rename_file(const struct ext2_rename_names *r, struct ext2_node *n,
     struct ext2_node *od = r->od;
     struct ext2_node *nd = r->nd;
     struct ext2_scan osc;
-    uint32_t oat, oprev;
+    uint32_t oat = r->oat, oprev;
     int move = !victim && od == nd;
     int together, rc;
 
@@ -1623,7 +1624,7 @@ static int rename_file(const struct ext2_rename_names *r, struct ext2_node *n,
     if (rc != 0) {
         return rc;
     }
-    rc = ext2_dir_find(em, od, r->oldname, &oat, &oprev, &osc);
+    rc = ext2_dir_find_from(em, od, r->oldname, &oat, &oprev, &osc);
     if (rc <= 0) {
         return rc < 0 ? rc : -ENOENT;
     }
@@ -1676,7 +1677,8 @@ static void rename_back(const struct ext2_rename_names *r)
     if (r->victim) {
         rc = ext2_dir_replace(r->em, r->nd, r->nat, &r->nsc, r->victim);
     } else {
-        rc = ext2_dir_find(r->em, r->nd, r->newname, &at, &prev, &sc);
+        at = r->nd->add_from;
+        rc = ext2_dir_find_from(r->em, r->nd, r->newname, &at, &prev, &sc);
         rc = rc > 0 ? ext2_dir_remove_at(r->em, r->nd, at, prev, &sc, 0) : -EIO;
     }
     if (rc != 0) {
@@ -1705,7 +1707,8 @@ static int rename_entries(const struct ext2_rename_names *r, int moves, struct e
     rc = r->victim ? ext2_dir_replace(em, r->nd, r->nat, &r->nsc, r->n)
                    : ext2_dir_add(em, r->nd, r->newname, r->n, DIR_BACK, NULL);
     if (rc == 0) {
-        rc = ext2_dir_find(em, r->od, r->oldname, &at, &prev, &sc);
+        at = r->oat;
+        rc = ext2_dir_find_from(em, r->od, r->oldname, &at, &prev, &sc);
         if (rc > 0) {
             rc = device ? ext2_dir_replace(em, r->od, at, &sc, device)
                         : ext2_dir_remove_at(em, r->od, at, prev, &sc, 0);

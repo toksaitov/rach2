@@ -1116,22 +1116,34 @@ uint32_t ext2_ftype_of(uint32_t mode)
 
 /** Find `name` in `d`: 1 with the entry in `sc`, its position in `*at` and
  * its predecessor's in the same block in `*prev_at`, or the position itself
- * when it is first in its block; 0 when absent, or -EIO. */
-int ext2_dir_find(struct ext2_mount *em, struct ext2_node *d, const char *name, uint32_t *at,
-                  uint32_t *prev_at, struct ext2_scan *sc)
+ * when it is first in its block; 0 when absent, or -EIO. The search begins at
+ * the block of the byte that `*at` has at the call and wraps around to it, so
+ * that a caller that knows where the name stands reads no other block, which
+ * may be unreadable by then; an index gives the block itself. */
+int ext2_dir_find_from(struct ext2_mount *em, struct ext2_node *d, const char *name, uint32_t *at,
+                       uint32_t *prev_at, struct ext2_scan *sc)
 {
     struct ext2_match m;
     int got;
 
     m.name = name;
     m.room = 0;
-    got = dir_search(em, d, 0, &m);
+    got = dir_search(em, d, *at < d->size ? *at & ~(em->block_size - 1u) : 0, &m);
     if (got > 0) {
         *at = m.at;
         *prev_at = m.prev;
         *sc = m.entry;
     }
     return got;
+}
+
+/** `ext2_dir_find_from` the start of `d`, for a name whose place is not known.
+ */
+int ext2_dir_find(struct ext2_mount *em, struct ext2_node *d, const char *name, uint32_t *at,
+                  uint32_t *prev_at, struct ext2_scan *sc)
+{
+    *at = 0;
+    return ext2_dir_find_from(em, d, name, at, prev_at, sc);
 }
 
 /**

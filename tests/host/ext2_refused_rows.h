@@ -179,8 +179,51 @@ static void unread_move_row(int over, int own)
     flush_row_end();
 }
 
+/**
+ * A directory's rename in a directory of two blocks, whose first, with the old
+ * name, cannot be read once the new name is in the second. The search for the
+ * new name begins in its own block, so the rename takes it back all the same.
+ */
+static void unread_rename_row(void)
+{
+    char name[204];
+    void *a;
+    int i, rc;
+
+    if (!flush_row_mount()) {
+        return;
+    }
+    a = newname_dir(mnt.root, "a", "/a");
+    rc = a ? refused_make(a, "from", 1) : -EINVAL;
+    memset(name, 'n', sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+    for (i = 0; rc == 0 && ((struct ext2_node *)a)->size <= 4096 && i < 40; i++) {
+        name[0] = (char)('A' + i);
+        rc = refused_make(a, name, 1);
+    }
+    check(rc == 0 && ((struct ext2_node *)a)->size == 8192 && OPS->sync(&mnt) == 0,
+          "a directory of two blocks, on the medium");
+    if (rc == 0) {
+        unread_dir = a;
+        unread_moved = refused_ino(a, "from");
+        fail_read_block = order_inode_word(lock_ino(a), 0);
+        fail_read_hits = 0;
+        host_spin_hook = unread_evict;
+        rc = OPS->rename(&mnt, a, "from", a, "to");
+        host_spin_hook = 0;
+        read_pause = 0;
+        read_fails = 0;
+        fail_read_block = -1;
+        check(rc == -EIO && fail_read_hits > 0 && refused_ino(a, "from") == unread_moved &&
+                  refused_ino(a, "to") == 0,
+              "a rename that cannot read the old name's block takes the new name back");
+    }
+    newname_put_dir(a);
+    flush_row_end();
+}
+
 /** The rows of this file: `refused_heap_rows`, then `unread_move_row` for each
- * block, to a free name and over a directory. */
+ * block, to a free name and over a directory, and `unread_rename_row`. */
 static void refused_rows(void)
 {
     refused_heap_rows();
@@ -188,6 +231,7 @@ static void refused_rows(void)
     unread_move_row(0, 1);
     unread_move_row(1, 0);
     unread_move_row(1, 1);
+    unread_rename_row();
 }
 
 #endif /* EXT2_REFUSED_ROWS_H_ */

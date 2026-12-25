@@ -1478,6 +1478,8 @@ uint32_t ext2_dirent_room(const struct ext2_scan *sc);
 void ext2_dir_hint_removed(struct ext2_mount *em, struct ext2_node *d, uint32_t at, uint32_t room);
 int ext2_dir_find(struct ext2_mount *em, struct ext2_node *d, const char *name, uint32_t *at,
                   uint32_t *prev_at, struct ext2_scan *sc);
+int ext2_dir_find_from(struct ext2_mount *em, struct ext2_node *d, const char *name, uint32_t *at,
+                       uint32_t *prev_at, struct ext2_scan *sc);
 int ext2_dir_find_room(struct ext2_mount *em, struct ext2_node *d, const char *name,
                        uint32_t name_len, struct ext2_room *room);
 int ext2_dir_block_at(struct ext2_mount *em, const struct ext2_node *d, uint32_t at, uint64_t *off);
