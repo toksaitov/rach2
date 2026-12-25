@@ -1745,7 +1745,8 @@ static void most_bytes_set(struct ext2_mount *em)
 /** Take over what `now`, a later reading of the volume of `em`, may have that
  * `em` has not (`volume_again`): the counts and the superblock's fields in one
  * step under `em->count_lock`, since `statfs` reads them, and each descriptor
- * under its group's lock. No writer is in. */
+ * under its group's lock with the group's state, which has no bitmap checked or
+ * damaged, so that each is judged by what the disk has now. No writer is in. */
 static void volume_take(struct ext2_mount *em, const struct ext2_mount *now)
 {
     uint32_t flags = spin_lock_irqsave(&em->count_lock), g;
@@ -1766,6 +1767,7 @@ static void volume_take(struct ext2_mount *em, const struct ext2_mount *now)
     for (g = 0; g < em->groups; g++) {
         ext2_group_lock(em, g);
         k_memcpy(ext2_gd(em, g), ext2_gd(now, g), ext2_gd_bytes(em));
+        *ext2_gd_state(em, g) = *ext2_gd_state(now, g);
         ext2_group_unlock(em, g);
     }
     most_bytes_set(em);

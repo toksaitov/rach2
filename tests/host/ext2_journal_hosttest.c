@@ -1573,6 +1573,53 @@ static void damaged_later(const struct shape *s)
     free(made);
 }
 
+/** A bitmap of the first group damaged on the disk, the one of blocks or with
+ * `inodes` of inodes, takes the group out of use, and once `e2fsck` has mended
+ * the volume under a mount to read, a remount to write has it in use again: the
+ * next file is in it, and the removal of one there gives back what it had. */
+static void damaged_mended(const struct shape *s, int inodes)
+{
+    uint8_t *made = volume_make(s), *mended, *gd;
+    int count = inodes ? EXT2_GD_FREE_INODES : EXT2_GD_FREE_BLOCKS, rc;
+    uint32_t had, bits;
+
+    row_begin(made, s->name);
+    recording = 0;
+    step = inodes ? "inode bitmap mended" : "block bitmap mended";
+    went(volume_mount(s->type, 0, ""), "the mount");
+    name_make(mnt.root, "a", 50000);
+    went(volume_unmount(), "the unmount");
+    gd = disk + (s->block == 1024 ? 2048 : s->block);
+    bits = inodes ? rd32(disk + SB + 40) : (uint32_t)s->group;
+    disk[(unsigned long)rd32(gd + (inodes ? 4 : 0)) * s->block + bits / 8 - 1] ^= 0x80;
+    went(volume_mount(s->type, 0, "errors=continue"), "a mount");
+    had = ext2_gd_count(ext2_gd(em, 0), count);
+    name_make(mnt.root, "b", 5000);
+    check(strstr(records, inodes ? "inode bitmap" : "block bitmap") != 0, "nothing is said: %s",
+          records);
+    check(ext2_gd_count(ext2_gd(em, 0), count) == had, "the damaged group is in use");
+    went(OPS->remount(&mnt, VFS_MS_RDONLY, ""), "a remount to read");
+    mnt.flags |= VFS_MS_RDONLY;
+    (void)fsck(disk, "-fy", &rc);
+    check(rc == 1, "e2fsck -fy says %d", rc);
+    mended = image_read(fix_path("judged.img"), &disk_bytes);
+    memcpy(disk, mended, disk_bytes);
+    free(mended);
+    records[0] = 0;
+    went(OPS->remount(&mnt, 0, ""), "a remount to write");
+    mnt.flags &= ~VFS_MS_RDONLY;
+    em->alloc_hint = em->first_data;
+    had = ext2_gd_count(ext2_gd(em, 0), count);
+    name_make(mnt.root, "c", 5000);
+    check(ext2_gd_count(ext2_gd(em, 0), count) < had, "the mended group is not in use");
+    had = ext2_gd_count(ext2_gd(em, 0), count);
+    name_remove(mnt.root, "a", 0);
+    check(ext2_gd_count(ext2_gd(em, 0), count) > had, "a removal gives nothing back");
+    went(volume_unmount(), "the last unmount");
+    busy_judge("mended");
+    free(made);
+}
+
 /** A volume whose descriptors say that every block and inode of a group is
  * free, more than there are: a removal counts none past the group's size, so
  * that the volume mounts again, and marks it for `e2fsck`. */
@@ -1615,6 +1662,8 @@ static void sums_rows(void)
         shared_row(&fours[i], i & 1);
         shared_row(&fours[i], !(i & 1));
         damaged_later(&fours[i]);
+        damaged_mended(&fours[i], 0);
+        damaged_mended(&fours[i], 1);
     }
     counts_wrong(&fours[FOUR_SUMLESS]);
 }
