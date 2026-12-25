@@ -1,4 +1,4 @@
-.Dd October 3, 2026
+.Dd December 25, 2026
 .Dt LOOP 4
 .Os
 .Sh NAME
@@ -45,7 +45,10 @@ read-only.
 Every mount of this device is read-only, regardless of the requested options.
 .It Ql detach N
 Detach device
-.Ar N .
+.Ar N ,
+or, while its node is open, have it detach itself at the last close.
+Until then it stays attached, so that what its holders write goes to its file
+and not to one attached after it.
 .El
 .Pp
 Device numbers range from 0 through 3.

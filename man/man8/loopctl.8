@@ -1,4 +1,4 @@
-.Dd October 1, 2026
+.Dd December 25, 2026
 .Dt LOOPCTL 8
 .Os
 .Sh NAME
@@ -54,7 +54,8 @@ option makes the device read-only.
 Every mount of that device is read-only, regardless of the requested options.
 .It Cm detach Ar N
 Detach device
-.Ar N .
+.Ar N ,
+or, while a program has its node open, have it detach itself at the last close.
 .El
 .Pp
 Only root can attach files.

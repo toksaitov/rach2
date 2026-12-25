@@ -310,9 +310,9 @@ void vfs_desc_close(struct vfs_mount *mnt, void *node, void *handle)
     refs--;
 }
 
-/* What another thread does while a read of the file sleeps, and while the
- * cache's farewell to the device does, once each. */
-static void (*in_read)(void), (*in_farewell)(void);
+/* What another thread does while a read of the file sleeps, while a sync of it
+ * does, and while the cache's farewell to the device does, once each. */
+static void (*in_read)(void), (*in_sync)(void), (*in_farewell)(void);
 
 /** Run what `*hook` names, once. */
 static void run_hook(void (**hook)(void))
@@ -355,6 +355,7 @@ int vfs_fsync(struct vfs_mount *mnt, void *handle, uint32_t *seen)
     if (map_in_sync) {
         mapped = 1;
     }
+    run_hook(&in_sync);
     return sync_error;
 }
 
@@ -558,7 +559,7 @@ static void reset(void)
     open_error = sync_error = switch_mount = missing = mapped = map_in_sync = 0;
     file_errors = file_reported = 0;
     mount_syncs = data_syncs = 0;
-    waiting = in_read = in_farewell = NULL;
+    waiting = in_read = in_sync = in_farewell = NULL;
     works_pass();
 }
 
@@ -919,6 +920,67 @@ static void gone_mount_row(void)
           "gone: the close of the node lets the file go and frees the slot");
 }
 
+/** Another program opens the node of the first device. */
+static void node_opens(void)
+{
+    loop_node_opened(0);
+}
+
+/** A detach by hand of a device whose node a program has open, or opens while
+ * the detach syncs it, is answered and left to the program's close: what the
+ * program writes until then goes into its file, no file is attached there
+ * meanwhile, and the close lets the file go. LOOP_CLR_FD is left to the last
+ * close of others than its caller alone, and a mount refuses the detach. */
+static void open_node_row(void)
+{
+    struct file_record *blocker;
+    block_device_t *loop;
+    int late;
+
+    for (late = 0; late < 2; late++) {
+        reset();
+        blocker = record_of("/blocker");
+        check(loop_attach(0, "/image", 1) == 0, "open node: the image attaches");
+        loop = loop_attached_at(0);
+        if (late) {
+            check(loop && loop->write(loop, 0, 1, payload) == 0, "open node: a write to sync");
+            in_sync = node_opens;
+        } else {
+            loop_node_opened(0);
+        }
+        check(loop_detach(0) == 0 && loops[0].opens == 1 && loop_attached_at(0) && opened && refs,
+              "open node: a detach keeps the device that a program has open");
+        check(loop_attach(0, "/blocker", 1) == -EBUSY, "open node: no file is attached there");
+        k_memset(output, 0x55, sizeof(output));
+        check(loop && loop->write(loop, 0, 1, output) == 0 &&
+                  vfs_read(&mount, blocker, output, 512, 0) == 512 &&
+                  memcmp(output, replacement, 512) == 0,
+              "open node: the program writes into its own file");
+        loop_node_closed(0);
+        check(!loops[0].used && !depth && !opened && !refs && !active,
+              "open node: the last close lets the file go and frees the slot");
+    }
+    reset();
+    check(loop_attach(0, "/image", 1) == 0, "open node: the image attaches for LOOP_CLR_FD");
+    loop_node_opened(0);
+    loop_node_opened(0);
+    check(loop_ioctl(0, 1, LOOP_CLR_FD, 0) == 0 && loop_attached_at(0),
+          "open node: LOOP_CLR_FD is left to the other's close");
+    loop_node_closed(0);
+    check(loop_ioctl(0, 1, LOOP_CLR_FD, 0) == 0 && !loop_attached_at(0) && !loops[0].used,
+          "open node: LOOP_CLR_FD of the only holder detaches at once");
+    loop_node_closed(0);
+    check(loop_attach(0, "/image", 1) == 0, "open node: the image attaches for a mount");
+    loop = loop_mount_hold(0);
+    loop_node_opened(0);
+    check(loop && loop_detach(0) == -EBUSY && !loops[0].autoclear,
+          "open node: a detach of a mounted device is refused, and left to nobody");
+    loop_mount_drop(loop);
+    loop_node_closed(0);
+    check(loop_attached_at(0) && loop_detach(0) == 0 && !loops[0].used && !opened && !refs,
+          "open node: the device detaches once it is unmounted");
+}
+
 /** The end of the one mount of the first device. */
 static void last_mount_ends(void)
 {
@@ -999,8 +1061,8 @@ int copy_to_user(void __user *dst, const void *src, size_t n)
 
 /** Run the relocation row, the phase and nested rows, the moved path's
  *  row, the error rows, the flush's, the sync mount's, the failed file's, the
- *  three of a held block and the two of a gone medium under a mount, and
- *  return 1 when any check failed. */
+ *  three of a held block, the two of a gone medium under a mount and the open
+ *  node's, and return 1 when any check failed. */
 int main(void)
 {
     relocation_row();
@@ -1016,6 +1078,7 @@ int main(void)
     held_behind_row();
     gone_mount_row();
     gone_late_row();
+    open_node_row();
     if (!failures) {
         printf("loop-attach-hosttest: result: pass: relocation, reuse and cleanup\n");
     }

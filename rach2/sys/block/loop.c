@@ -29,11 +29,12 @@
  * marks the device `LO_FLAGS_AUTOCLEAR`, and `Lo_rundown` as well for a sole
  * opener (loop.c:1187-1189); with other openers the device stays `Lo_bound`
  * until `lo_release`, at the last close, marks it `Lo_rundown` and lets the
- * file go (loop.c:1707-1715), when no I/O can be in flight. Here a detach does
- * it at once and answers `EBUSY` while a transfer is in flight. The transfer
- * then runs in the caller, which is this device's worker, where Linux's runs on
- * its work queue (loop.c:776-869), under the locks of the file system the file
- * is on.
+ * file go (loop.c:1707-1715), when no I/O can be in flight. Here a detach too
+ * is left to the last close while somebody else has the node open, and
+ * otherwise lets the file go at once and answers `EBUSY` while a transfer is
+ * in flight. The transfer then runs in the caller, which is this device's
+ * worker, where Linux's runs on its work queue (loop.c:776-869), under the
+ * locks of the file system the file is on.
  *
  * Each step of attaching and detaching that decides something is one hold of
  * `loop_lock`, where Linux holds `lo_mutex` (loop.c:77) across them, and what
@@ -1170,8 +1171,64 @@ static int loop_detachable(const struct loop_device *loop, int clearing)
 }
 
 /**
- * Detach `loop`, for `loop_detach` and, with `clearing`, for a device set to
- * clear itself that its last holder left (`loop_autoclear`).
+ * Begin to let go of `loop` for the detach `loop_detach_from` describes, with
+ * its `clearing` and `own`: what `loop_detachable` answers, or 1 when the
+ * detach is left to the last close of the node, which somebody has open beside
+ * the caller. The device is then set to clear itself, so that what they write
+ * until they close goes to the file they opened the device for, and to no file
+ * attached there after it. On 0 the caller has the release of a device that is
+ * not attached, or, with `last`, of any, which is unpublished here. Under
+ * `loop_lock`.
+ */
+static int loop_detach_begin(struct loop_device *loop, int clearing, int own, int last)
+{
+    int rc;
+
+    if (!clearing && loop->attached && loop->mounts == 0 && loop->opens > own) {
+        loop->autoclear = 1;
+        return 1;
+    }
+    rc = loop_detachable(loop, clearing);
+    if (rc == 0 && (last || !loop->attached)) {
+        loop->attached = 0;
+        loop->releasing = 1;
+    }
+    return rc;
+}
+
+/**
+ * Write out the buffers of `loop`'s device for a detach and drop them: 0;
+ * -EBUSY while one is held; or -ENXIO when the slot does not hold the claim
+ * `claim` any more, since another detach let it go while the sync slept. May
+ * sleep; no lock is held.
+ */
+static int loop_detach_sync(struct loop_device *loop, uint32_t claim)
+{
+    uint32_t flags;
+    int gone;
+
+    if (bcache_device_holds(&loop->dev)) {
+        return -EBUSY;
+    }
+    if (bcache_sync(&loop->dev) != 0) {
+        klog(KLOG_WARN, "loop", "loop%d: the last flush of its file failed", loop->index);
+    }
+    flags = spin_lock_irqsave(&loop_lock);
+    gone = !loop->used || loop->attaching || loop->releasing || loop->claim != claim;
+    spin_unlock_irqrestore(&loop_lock, flags);
+    if (gone) {
+        return -ENXIO;
+    }
+    return bcache_invalidate(&loop->dev) != 0 ? -EBUSY : 0;
+}
+
+/**
+ * Detach `loop`, for a caller that has its node open `own` times and, with
+ * `clearing`, for a device set to clear itself that its last holder left
+ * (`loop_autoclear`). While others have the node open the detach is left to
+ * the last close (`loop_detach_begin`), and the answer is 0, as Linux's
+ * `loop_clr_fd` answers; it is asked again in the hold that unpublishes the
+ * device, for an open made while the sync slept.
  *
  * A slot claimed by an attachment still inside the steps that sleep is
  * refused: releasing it would free a claim about to publish itself, and the
@@ -1194,40 +1251,25 @@ static int loop_detachable(const struct loop_device *loop, int clearing)
  * callers had their answer, and once the file system under the file has stopped
  * at an error every flush fails, which would keep its volume mounted for good.
  */
-static int loop_detach_from(struct loop_device *loop, int clearing)
+static int loop_detach_from(struct loop_device *loop, int clearing, int own)
 {
     uint32_t flags = spin_lock_irqsave(&loop_lock), claim = loop->claim;
-    int rc = loop_detachable(loop, clearing), attached = loop->attached;
+    int attached = loop->attached;
+    int rc = loop_detach_begin(loop, clearing, own, 0);
 
-    if (rc == 0 && !attached) {
-        loop->releasing = 1;
-    }
     spin_unlock_irqrestore(&loop_lock, flags);
     if (rc == 0 && attached) {
-        if (bcache_device_holds(&loop->dev)) {
-            return -EBUSY; /* a buffer of it is held */
-        }
-        if (bcache_sync(&loop->dev) != 0) {
-            klog(KLOG_WARN, "loop", "loop%d: the last flush of its file failed", loop->index);
-        }
-        flags = spin_lock_irqsave(&loop_lock);
-        if (!loop->used || loop->attaching || loop->releasing || loop->claim != claim) {
-            rc = -ENXIO; /* another detach let it go while the sync slept */
-        }
-        spin_unlock_irqrestore(&loop_lock, flags);
-        if (rc == 0 && bcache_invalidate(&loop->dev) != 0) {
-            rc = -EBUSY;
-        }
+        rc = loop_detach_sync(loop, claim);
         if (rc != 0) {
             return rc;
         }
         flags = spin_lock_irqsave(&loop_lock);
-        rc = loop->claim != claim ? -ENXIO : loop_detachable(loop, clearing);
-        if (rc == 0) {
-            loop->attached = 0;
-            loop->releasing = 1;
-        }
+        rc = loop->claim != claim ? -ENXIO : loop_detach_begin(loop, clearing, own, 1);
         spin_unlock_irqrestore(&loop_lock, flags);
+    }
+    if (rc > 0) {
+        klog(KLOG_INFO, "loop", "loop%d: open elsewhere: detached at the last close", loop->index);
+        return 0;
     }
     if (rc == 0) {
         if (loop_release(loop) || attached) {
@@ -1241,7 +1283,7 @@ static int loop_detach_from(struct loop_device *loop, int clearing)
 
 int loop_detach(int index)
 {
-    return index < 0 || index >= LOOP_DEVICES ? -EINVAL : loop_detach_from(&loops[index], 0);
+    return index < 0 || index >= LOOP_DEVICES ? -EINVAL : loop_detach_from(&loops[index], 0, 0);
 }
 
 /**
@@ -1404,7 +1446,7 @@ static void loop_autoclear(struct loop_device *loop)
 
     spin_unlock_irqrestore(&loop_lock, flags);
     if (clear) {
-        (void)loop_detach_from(loop, 1);
+        (void)loop_detach_from(loop, 1, 0);
     } else if (loop_release_take(loop)) {
         (void)loop_release(loop);
     }
@@ -1467,23 +1509,24 @@ static int32_t loop_status_set(struct loop_device *loop, const void __user *in)
     return attached ? 0 : -ENXIO;
 }
 
-/** LOOP_CLR_FD of device `index`: detached now (`loop_detach`), or, while a
- * mount or another open node holds it, by the last of them. */
+/** LOOP_CLR_FD of device `index`, on a description of its node: detached now
+ * (`loop_detach_from`), or, while a mount or another open node holds it, by the
+ * last of them. */
 static int32_t loop_clear(int index)
 {
     struct loop_device *loop = &loops[index];
     uint32_t irq = spin_lock_irqsave(&loop_lock);
     int attached = loop->attached;
-    int held = loop->mounts != 0 || loop->opens > 1;
+    int mounted = attached && loop->mounts != 0;
 
-    if (attached && held) {
+    if (mounted) {
         loop->autoclear = 1;
     }
     spin_unlock_irqrestore(&loop_lock, irq);
     if (!attached) {
         return -ENXIO;
     }
-    return held ? 0 : loop_detach(index);
+    return mounted ? 0 : loop_detach_from(loop, 0, 1);
 }
 
 /**

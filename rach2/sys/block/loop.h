@@ -72,7 +72,9 @@ void loop_mount_drop(block_device_t *device);
 int loop_attach(int index, const char *path, int writable);
 
 /**
- * Detach loop device `index`. `EINVAL` for an index past the devices,
+ * Detach loop device `index`, or, while a description of its node is open,
+ * have it detach itself at the last close and answer 0, as LOOP_CLR_FD does
+ * while another one is. `EINVAL` for an index past the devices,
  * `ENOENT` when nothing is attached, `ENXIO` when another detach lets it go
  * first, and `EBUSY` while an attachment is still being made, anything is
  * mounted on the device, a buffer of it is held, or a transfer is inside the
