@@ -316,7 +316,7 @@ On the reference, `compat/example.nix` works: Debian's xterm 398-1 for amd64, st
 * Window Manager's theme and buttons are those of the frames that labwc draws. A window that draws its own title bar, as Xfce's dialogs and the Settings Manager do, keeps GTK's buttons on the right and its colours from Appearance.
 * labwc tells a client the layout only when it changes or the keyboard's modifiers do, so a panel started again in the middle of a session shows the first layout until a key such as Shift is pressed at the machine.
 * The hashes of the development passwords, from `krffs/shadow`, are in the store, which every account reads.
-* The installed system's switches, power cuts and checks have run together in QEMU, with the console's system of `systemd/console.nix`, but not yet on the Lenovo.
+* The installed system's power cuts have run in QEMU alone, together with its switches and checks. On the Lenovo each release makes a switch, a trial boot and the checks (`tools/flow/release.sh`), and nobody has cut its power on purpose.
 * A health check that fails while somebody is signed in, or while logind does not say who is, leaves the machine up, marked as failed; its next boot starts what ran before.
 
 ## Tests
