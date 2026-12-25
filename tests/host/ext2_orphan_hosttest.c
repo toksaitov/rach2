@@ -489,7 +489,8 @@ static uint32_t attributes(uint8_t *v, uint32_t refs)
  * blocks lie in all of them, with a block of attributes each, one of these
  * shared with a third. Cut in half and freed, by a mount and at work, with a
  * stop after each handle. `metadata` is the number of pointer, attribute and
- * link blocks the two passes release. */
+ * link blocks the two passes release. With `spread`, `features` names ext_attr,
+ * without which e2fsck takes the blocks of attributes from the files. */
 static void long_run(const char *features, int spread, const int metadata[2], const char *what)
 {
     static const char *const names[] = {"wide", "f1", "f5", "f9", "slow"};
@@ -502,20 +503,23 @@ static void long_run(const char *features, int spread, const int metadata[2], co
     made = volume_make(spread ? 1024 : 4096, features, 2, 12);
     group_blocks = 0;
     if (spread) {
-        uint32_t two = attributes(made, 2);
+        uint32_t two = attributes(made, 2), ino[4];
+        int kept = 1;
 
         for (i = 1; i <= 3; i++) {
-            uint32_t ino;
-
             (void)volume_mount(made, 1);
             file_hold(&f[i], names[i]);
-            ino = f[i].n->ino;
+            ino[i] = f[i].n->ino;
             file_close(&f[i]);
             volume_unmount();
-            scatter(made, v_inode(made, ino), i == 1 ? attributes(made, 1) : two);
+            scatter(made, v_inode(made, ino[i]), i == 1 ? attributes(made, 1) : two);
         }
         rc = fsck(made, "-fy", said, sizeof(said), 1);
-        check(rc <= 1 && sound(made, what), "%s: the volume was not made: %d", what, rc);
+        for (i = 1; i <= 3; i++) {
+            kept &= rd32(v_inode(made, ino[i]) + 104) != 0;
+        }
+        check(rc <= 1 && kept && sound(made, what), "%s: the volume was not made: %d, %s", what, rc,
+              kept ? "with its attributes" : "e2fsck took its attributes");
     }
     for (pass = 0; pass < 2; pass++) {
         rc = volume_mount(made, 1);
@@ -580,7 +584,7 @@ static void long_rows(void)
     static const int one[] = {43, 64}, many[] = {46, 68};
 
     long_run("^orphan_file", 0, one, "long, the list");
-    long_run("orphan_file,^resize_inode", 1, many, "long, the file");
+    long_run("ext_attr,orphan_file,^resize_inode", 1, many, "long, the file");
     plain_row();
 }
 
