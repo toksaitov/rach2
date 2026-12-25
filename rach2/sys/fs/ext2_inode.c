@@ -2026,6 +2026,32 @@ static void inode_blocks_fetch(struct ext2_mount *em, const struct ext2_node *n)
     }
 }
 
+/**
+ * Write the whole slot of inode `ino`, which holds nothing any more or nothing
+ * yet, zeroed with the deletion time `dtime`: on a volume with a journal in the
+ * caller's handle, with the slot's checksum, and else in the way `how` says. 0,
+ * or -errno.
+ */
+int ext2_slot_clear(struct ext2_mount *em, uint32_t ino, uint32_t dtime, int how)
+{
+    uint8_t raw[EXT2_SLOT];
+    uint64_t at = ext2_inode_offset(em, ino);
+    struct ext2_meta m;
+    int rc;
+
+    k_memset(raw, 0, sizeof(raw));
+    LE32_PUT(raw + 20, dtime); /* i_dtime */
+    if (!em->journal) {
+        return ext2_write_bytes(em, at, raw, em->inode_size, how | WRITE_KIND(READ_SLOT));
+    }
+    rc = ext2_meta_get(em, META_INODE, ino, at >> em->block_shift, META_CHANGE, &m);
+    if (rc == 0) {
+        k_memcpy(m.data + ((uint32_t)at & (em->block_size - 1)), raw, em->inode_size);
+        rc = ext2_meta_put(&m, 1);
+    }
+    return rc;
+}
+
 /* The room of the handle that gives an inode back: its table block, the
  * superblock, the bitmap and the descriptor of its group, the same two of its
  * attribute block's group, or that block alone, and what its note takes. */
@@ -2041,17 +2067,12 @@ static void inode_blocks_fetch(struct ext2_mount *em, const struct ext2_node *n)
  */
 static int inode_give(struct ext2_mount *em, struct ext2_node *n, int was_dir)
 {
-    uint8_t raw[EXT2_SLOT];
     int rc = ext2_orphan_del(em, n);
 
-    if (rc != 0) {
-        return rc;
+    if (rc == 0) {
+        rc = ext2_slot_clear(em, n->ino, ext2_now_seconds(),
+                             ext2_em_strict(em) ? WRITE_THROUGH : WRITE_FIRST);
     }
-    k_memset(raw, 0, sizeof(raw));
-    LE32_PUT(raw + 20, ext2_now_seconds()); /* i_dtime */
-    rc = ext2_write_bytes(em, ext2_inode_offset(em, n->ino), raw, em->inode_size,
-                          (ext2_em_strict(em) ? WRITE_THROUGH : WRITE_FIRST) |
-                              WRITE_KIND(READ_SLOT));
     if (rc != 0) {
         return rc;
     }

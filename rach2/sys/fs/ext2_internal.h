@@ -1196,6 +1196,7 @@ void ext2_stamp(struct ext2_node *n, int which);
 void ext2_stamp_batch(struct ext2_node *n, int which);
 uint64_t ext2_inode_offset(const struct ext2_mount *em, uint32_t ino);
 int ext2_slot_at(struct ext2_mount *em, int kind, uint32_t ino, uint64_t *at);
+int ext2_slot_clear(struct ext2_mount *em, uint32_t ino, uint32_t dtime, int how);
 void ext2_node_meta_dirty(struct ext2_mount *em, struct ext2_node *n);
 int ext2_inode_encode(struct ext2_mount *em, struct ext2_node *n, uint8_t *raw, uint32_t len);
 int ext2_inode_write(struct ext2_mount *em, struct ext2_node *n, int fresh, int how);

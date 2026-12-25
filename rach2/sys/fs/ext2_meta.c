@@ -685,6 +685,18 @@ static uint32_t checked_sectors(uint32_t at, uint32_t len)
     return ((2u << ((at + len - 1) / BLOCK_SECTOR_SIZE - first)) - 1u) << first;
 }
 
+/** Whether a write of kind `kind` past `ext2_meta_put`, on a volume with a
+ * journal, would leave a block's checksum as it was: such a block has the sum
+ * of its old bytes, and the next to read it finds it damaged. The rows of
+ * `meta_rules` with a seal, but for the directories, whose kind the target of a
+ * symbolic link has too. */
+static int write_unsealed(const struct ext2_mount *em, int kind)
+{
+    static const uint8_t sealed[READ_KINDS] = {0, 0, 1, 1, 1, 1, 0, 0, 1, 1};
+
+    return em->journal && em->csum.on && sealed[kind];
+}
+
 /**
  * Copy `len` bytes from `src`, or zeros for NULL, to byte offset `off` of the
  * volume, written the way `sync` says (WRITE_THROUGH and the rest), or left
@@ -721,7 +733,9 @@ static uint32_t checked_sectors(uint32_t at, uint32_t len)
  * is asked before the first byte (`ext2_tx_access`), and the block goes to its
  * place after the commit, whatever `sync` says of an order. A file's data
  * (`file_data`) goes by the cache alone, and the caller has the commit wait for
- * it (`ext2_tx_data`). 0, or -errno.
+ * it (`ext2_tx_data`). A block with a checksum is refused with -EIO and a
+ * record (`write_unsealed`): it goes by `ext2_meta_get` and `ext2_meta_put`. 0,
+ * or -errno.
  */
 int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const void *src,
                      uint32_t len, int sync)
@@ -735,6 +749,11 @@ int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const 
         klog(KLOG_WARN, "ext2", "write refused: the mount is read-only: block %d",
              (int)(off >> em->block_shift));
         return -EROFS;
+    }
+    if (write_unsealed(em, kind)) {
+        klog(KLOG_CRIT, "ext2", "block %lu is written without its checksum: refused",
+             (unsigned long)(off >> em->block_shift));
+        return -EIO;
     }
     sync &= WRITE_WAY;
     while (rc == 0 && len > 0) {
