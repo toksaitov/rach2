@@ -153,7 +153,8 @@ class Revoke(Check):
                     given = [k for k in range(tx.commit, end) if run.writes_block(k, b)]
                     if not old or not again or not given:
                         continue
-                    first = next(k for k in range(given[0], end) if run.entries[k].flush) + 1
+                    # With no flush after it the write opens no window.
+                    first = next((k for k in range(given[0], end) if run.entries[k].flush), end) + 1
                     last = min([history.txs[again[0]].commit] +
                                [k for k, seq, start in history.tails
                                 if k > tx.commit and
