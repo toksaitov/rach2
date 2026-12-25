@@ -21,7 +21,7 @@ The eighth system is a kernel alone, over the seventh, 39723e030. It has two hea
 
 ## A guest that stopped, once
 
-At 21:47:34 a guest of head B began `timer-races.c`'s last row but two, which sets the real-time clock beside a timer, in 2,500 rounds. The work takes 11 s. After 60 s the guest had not ended, and it was killed. Its console went with it, and its registers were not read. **The cause is not known.**
+At 21:47:34 a guest of head B began `timer-races.c`'s last row but two, which sets the real-time clock beside a timer, in 2,500 rounds. The work takes 11 s. After 60 s the guest had not ended, and it was killed. Its console went with it, and its registers were not read. **The likely cause is QEMU, which sleeps over a request of its guest; it is not shown** ([power-off-stop.md](power-off-stop.md)).
 
 * **By number:** the same program ended 173 times after it on the same kernel, and some 900 other guests of head B did.
 * **By force:** kernels of both heads that wait 200 us at 13 places of that path (`eighth/hold.py`), each a thousand times a run. All 25 guests ended, and no timer was lost.
@@ -30,7 +30,7 @@ At 21:47:34 a guest of head B began `timer-races.c`'s last row but two, which se
 * **Loop v's run of 19:20** (`writes.md`, chapter 2) stopped the same way on a kernel without these timers.
 * **The stop of the other processors at the power off** can hang this kernel when it is forced, but this guest could hardly reach it (`power-off-stop.md`).
 
-`eighth/stopped.py` runs a guest so that the next stop tells more.
+`tests/system/guest_limit.py` runs a guest so that the next stop tells more. `eighth/stopped.py` did so before it.
 
 ## Faults of the probe
 
