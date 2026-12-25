@@ -594,7 +594,7 @@ Files and disks:
 
 | What could go wrong | What holds now | Commits |
 |---|---|---|
-| The card in a USB reader could be written over with another card's data | A unit whose card was changed takes no more reads and writes, and the new card comes as a new disk. A hard disk behind USB goes on | `8ce67a8459`, `4d1c2e3c0b`, `76663f6c02` |
+| The card in a USB reader could be written over with another card's data | A unit whose card was changed takes no more reads and writes, and the new card comes as a new disk. A hard disk behind USB goes on | `8ce67a8459`, `4d1c2e3c0b`, `76663f6c02`, `eae2b5b5e2` |
 | An `fsync` could be answered though a USB stick had lost the data | The stick's requests fail, the program hears of it, and the stick comes as a new disk | `4d08a4f543` |
 | `rach2-install --data`, given again, could make the data partition anew, and all of `/data` was gone | The volume there is checked and mended, and one that cannot be read or mended, that lost its superblock and has a backup of it, or that is too small to have one, ends the run with nothing written over it | `de1cd3b45f`, `7f4b7e6579`, `f8c447f4aa`, `7213b90229` |
 | The disk could be lost until the next start after one error of its link, and an `fsync` could then be answered with nothing flushed | The port comes back from its reset; one that does not is switched off, and every request for its disk fails at once | `358e4b1ca8`, `52e80bd274` |
@@ -613,7 +613,7 @@ Files and disks:
 | On a USB stick a loss of power while a partition grew, or while a new kernel or boot loader was put in place, could leave neither copy of the partition table, or a boot loader in part | Each such write is on the stick before the next one begins | `a11b96e247` |
 | A disk on the old ATA driver that had not answered a write for half a minute, and then went on, could take the next write at the first one's place, and that write was answered as good | A command that is given up is ended in the drive too, before the next one is sent | `874ea43dc4` |
 | A `sync` could be answered as good though a disk on the old ATA driver had failed to write out its cache | The failure reaches the `sync` | `02df59ba1a` |
-| A write to a disk on the old ATA driver that was gone could be answered as done | Only a disk that says it is ready has ended a command well | `c115f0536a` |
+| A write to a disk on the old ATA driver that was gone could be answered as done | Only a disk that says it is ready has ended a command well | `c115f0536a`, `33f3d0dd60` |
 | A write that a disk on the old ATA driver had done could be answered as failed, when a program's read of a bad place on the same disk failed in the same moment, and the volume became read-only | Each command is judged by its own end | `4310837a7d` |
 | A USB stick that needed more than ten seconds for one write was given up, and its volume became read-only with what was not yet written lost | A read or a write has 30 seconds and a flush 60, as on Linux | `fbc8d80e51` |
 | A write that a USB stick had done, after it had mended an error by itself, was answered as failed, and the volume could become read-only | The write is good when all its bytes have moved | `b14188abc0` |
