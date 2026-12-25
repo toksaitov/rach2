@@ -608,8 +608,17 @@ static int attr_call(struct fuse_node *n, uint32_t op, const struct fuse_args *a
     return rc < 0 ? rc : fuse_attr_take(n, &out.attr, out.valid, out.valid_nsec, version, st);
 }
 
+/** Whether the calling thread's open has made `n` and has yet to take its
+ * handle (`fuse_made_keep`). */
+static int making(const struct fuse_node *n)
+{
+    return n->made && current_proc && n->made_by == current_proc->serial;
+}
+
 /** Ask for the attributes of `n` with GETATTR, which has no body before
- * minor 9. */
+ * minor 9. No signal but SIGKILL ends the wait of the open that has just made
+ * the file, which would fail with the file there: the caller's next try with
+ * O_EXCL would find it. */
 static int attr_get(struct fuse_node *n, struct vfs_stat *st)
 {
     struct fuse_args args = {0};
@@ -621,6 +630,7 @@ static int attr_get(struct fuse_node *n, struct vfs_stat *st)
     }
     args.in = in;
     args.len = fuse_conn_minor(n->fs->conn) < 9 ? 0 : sizeof(in);
+    args.wait = making(n) ? FUSE_WAIT_KILL : FUSE_WAIT_SIGNAL;
     return attr_call(n, FUSE_GETATTR, &args, st, n->fs->attr_version);
 }
 

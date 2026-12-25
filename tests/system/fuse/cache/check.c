@@ -105,7 +105,7 @@ static void attrs(uint64_t id, struct fuse_attr *a)
 /** The validity, in seconds, of node `id`'s name and attributes. */
 static uint64_t valid(uint64_t id)
 {
-    return id == NODE_G ? 0 : LONG_VALID;
+    return id == NODE_G || id == NODE_S ? 0 : LONG_VALID;
 }
 
 /** Fill `e` with the entry of node `id`, or of an absent name for 0. */

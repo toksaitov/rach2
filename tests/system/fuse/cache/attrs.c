@@ -4,13 +4,15 @@
  * TMPFILE and MKDIR, and init checks them, the ACL from two users and from
  * a user namespace, before and after the file's owner changes. It answers a
  * GETATTR with the attributes from before a change that it then carries out,
- * after it has answered the change.
+ * after it has answered the change, and signals a process whose open makes a
+ * file.
  */
 
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -197,7 +199,7 @@ static void do_fallocate(const struct fuse_in *in)
 
 /** CREATE, TMPFILE and MKDIR: record the mode, the umask and the open flags
  * asked, and answer with the new node, CREATE and TMPFILE with an open
- * handle too. */
+ * handle too. CREATE of "signal" sends the process one first. */
 static void do_make(const struct fuse_in *in)
 {
     const uint32_t *body = (const uint32_t *)(in + 1);
@@ -212,6 +214,10 @@ static void do_make(const struct fuse_in *in)
         sh->made_mode = body[1];
         sh->made_umask = body[2];
         entry(in->opcode == FUSE_TMPFILE ? NODE_T : NODE_N, &out.entry);
+        if (in->opcode == FUSE_CREATE && !strcmp((const char *)(body + 4), "signal")) {
+            entry(NODE_S, &out.entry);
+            require(kill((pid_t)in->pid, SIGUSR1) == 0, "signal the process that makes a file");
+        }
         out.open.fh = MADE_HANDLE;
         answer(in, 0, &out, sizeof(out));
         return;
@@ -538,6 +544,33 @@ static void check_older(void)
     dprintf(1, "fuse cache: attributes from before a change passed\n");
 }
 
+static volatile sig_atomic_t signals;
+
+/** Count a signal. */
+static void on_signal(int number)
+{
+    (void)number;
+    signals++;
+}
+
+/** A signal that comes while an open makes its file does not fail the open,
+ * though the file's attributes are to be asked for each time: the caller could
+ * not make it again with O_EXCL. */
+static void check_signalled(void)
+{
+    struct sigaction act;
+    int fd;
+
+    memset(&act, 0, sizeof(act));
+    act.sa_handler = on_signal;
+    require(sigaction(SIGUSR1, &act, NULL) == 0, "take a signal");
+    fd = open(PLACE "/signal", O_CREAT | O_EXCL | O_WRONLY, 0600);
+    require(fd >= 0, "an open that a signal meets makes its file");
+    require(signals == 1, "the signal came");
+    close(fd);
+    dprintf(1, "fuse cache: a signal while an open makes its file passed\n");
+}
+
 void check_attrs(void)
 {
     check_xattrs();
@@ -545,4 +578,5 @@ void check_attrs(void)
     check_files();
     check_created();
     check_older();
+    check_signalled();
 }

@@ -40,7 +40,7 @@
 /* The nodes: the file "f" kept long, the file "g" kept never, the
  * directory "d" of ENTRIES files "e000" on, the link "l" to "f", the file
  * "acl" with an ACL, the file O_TMPFILE makes, the directory "m" and the
- * file "new" CREATE makes. */
+ * file "new" CREATE makes, and "signal", which it makes as a signal comes. */
 #define NODE_F     2u
 #define NODE_G     3u
 #define NODE_D     4u
@@ -49,6 +49,7 @@
 #define NODE_T     7u
 #define NODE_M     8u
 #define NODE_N     9u
+#define NODE_S     10u
 #define NODE_E     16u
 #define ENTRIES    300u
 #define NODES      (NODE_E + ENTRIES)
@@ -135,8 +136,9 @@ int attrs_serve(const struct fuse_in *in);
 int attrs_hold(const struct fuse_in *in);
 
 /** Check extended attributes, ACLs from two users and a user namespace
- * across a change of owner, O_TMPFILE, the umask, fallocate and answers of
- * GETATTR older than a change. */
+ * across a change of owner, O_TMPFILE, the umask, fallocate, answers of
+ * GETATTR older than a change, and an open that makes its file as a signal
+ * comes. */
 void check_attrs(void);
 
 #endif
