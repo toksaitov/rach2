@@ -1114,40 +1114,22 @@ uint32_t ext2_ftype_of(uint32_t mode)
     }
 }
 
-/** Give what the search `m` found, when `got` says so, for `ext2_dir_find`, and
- * return `got`. */
-static int dir_found(const struct ext2_match *m, int got, uint32_t *at, uint32_t *prev_at,
-                     struct ext2_scan *sc)
-{
-    if (got > 0) {
-        *at = m->at;
-        *prev_at = m->prev;
-        *sc = m->entry;
-    }
-    return got;
-}
-
 /** Find `name` in `d`: 1 with the entry in `sc`, its position in `*at` and
  * its predecessor's in the same block in `*prev_at`, or the position itself
  * when it is first in its block; 0 when absent, or -EIO. */
 int ext2_dir_find(struct ext2_mount *em, struct ext2_node *d, const char *name, uint32_t *at,
                   uint32_t *prev_at, struct ext2_scan *sc)
 {
-    struct ext2_match m;
-
-    m.name = name;
-    m.room = 0;
-    m.at = 0;
-    m.prev = 0;
-    return dir_found(&m, dir_search(em, d, 0, &m), at, prev_at, sc);
+    *at = 0;
+    return ext2_dir_find_from(em, d, name, at, prev_at, sc);
 }
 
 /** `ext2_dir_find` for a caller that has found or written `name` at byte `*at`
  * under the lock it holds still. The block of that byte is read first, and no
  * other when the name is there, since another may be unreadable by then, the
- * root of an index among them. A name that a split of the block has moved since
- * is found through the index, and one of a directory without an index from that
- * block on, around to it. */
+ * root of an index among them, which has no names of its own. A name that a
+ * split of the block has moved since is found through the index, and one of a
+ * directory without an index from that block on, around to it. */
 int ext2_dir_find_from(struct ext2_mount *em, struct ext2_node *d, const char *name, uint32_t *at,
                        uint32_t *prev_at, struct ext2_scan *sc)
 {
@@ -1158,9 +1140,7 @@ int ext2_dir_find_from(struct ext2_mount *em, struct ext2_node *d, const char *n
 
     m.name = name;
     m.room = 0;
-    m.at = 0;
-    m.prev = 0;
-    if (ext4_dir_indexed(em, d)) {
+    if (start != 0 && ext4_dir_indexed(em, d)) {
         ext2_window_open(&w, WINDOW_SHARE | WINDOW_COPY);
         got = dir_find_block(em, d, &w, 0, start, &m);
         ext2_window_close(&w);
@@ -1168,7 +1148,12 @@ int ext2_dir_find_from(struct ext2_mount *em, struct ext2_node *d, const char *n
     if (got <= 0) {
         got = dir_search(em, d, start, &m);
     }
-    return dir_found(&m, got, at, prev_at, sc);
+    if (got > 0) {
+        *at = m.at;
+        *prev_at = m.prev;
+        *sc = m.entry;
+    }
+    return got;
 }
 
 /**
