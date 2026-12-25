@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """check.py: run a case of the ext4 suite: power cuts under a writer of ext3
-or ext4, each replayed three ways and judged.
+or ext4, each replayed three ways and judged, and volumes that Linux and Rach2
+write and read in turn.
 
 A case boots Linux, or Rach2 when its name begins with `rach2-`, with the
 program of the ext2cut suite as process 1 and a fresh volume of 64 MiB behind QEMU's
@@ -17,7 +18,7 @@ Usage: python3 -I tests/system/ext4/check.py --list
        python3 -I tests/system/ext4/check.py [--keep] [--patient]
            [--kernel FILE] [--guest DIR] [--seed S] [--jobs N] [--cuts N]
            [--replay PROGRAM] [--fault FAULT] [--words WORDS] [--arch ARCH]
-           CASE ...
+           [--only NAME,NAME] CASE ...
 
 A case is FS-LOAD, as ext4-runtime; or FS-faults, which shows that the judge
 finds each of the faults that journal.py and cuts.py can build in: the log of
@@ -29,9 +30,11 @@ or rach2-FS-mounts, in which it fails one request
 after the other of the mounts of a volume that was cut, and of their ends; or
 FS-turns, FS being ext2 too, in which Linux and Rach2 write one volume TURNS
 times each, one after the other: each checks what is there before it changes
-it, and after each the host reads every file and e2fsck -fn is clean. A name
-without its file system, as runtime or rach2-runtime, is the case on ext3 and
-then on ext4. A case works in a directory of the host's
+it, and after each the host reads every file and e2fsck -fn is clean; or
+FS-trees and rach2-FS-trees, in which Linux or Rach2 fills, cuts and empties
+the volumes of trees.py, or those that --only names, and both must see the
+same on them each time. A name without its file system, as runtime or
+rach2-runtime, is the case on ext3 and then on ext4. A case works in a directory of the host's
 memory, /dev/shm, as ../ext2cut/check.py does; `room` says how much it may
 take, and a case for which the memory has no room fails before it starts.
 Each case prints `ext4: CASE: pass` or `ext4: CASE: fail: WHY`, and the status
@@ -68,6 +71,7 @@ sys.path.insert(1, os.path.join(os.path.dirname(HERE), "ext2cut"))
 import cuts  # noqa: E402  pylint: disable=wrong-import-position
 import disk as failing  # noqa: E402  pylint: disable=wrong-import-position
 import replay  # noqa: E402  pylint: disable=wrong-import-position
+import trees  # noqa: E402  pylint: disable=wrong-import-position
 import volume  # noqa: E402  pylint: disable=wrong-import-position
 
 
@@ -182,6 +186,19 @@ def make_volume(path, fs, shape):
                 first, _, last = part.partition("-")
                 f.seek(int(first) * len(OLD))
                 f.write(OLD * (int(last or first) - int(first) + 1))
+
+
+def boot_trees(work, how, system, words, disks):
+    """Boot the load `trees` on `system` with the raw disks `disks`, whose
+    writes nobody logs; return what it said."""
+    open(os.path.join(work, "log"), "wb").close()
+    argv = [how["qemu"] if system == "rach2" else "qemu-system-x86_64", "-accel", ext2cut.accel(),
+            "-cpu", "max", "-m", "512", "-smp", "2", "-nodefaults", "-display", "none",
+            "-no-reboot", "-serial", "stdio", "-monitor", "none", "-kernel", how[system][0],
+            "-initrd", how[system][1], "-append", "console=ttyS0 panic=-1 " + words]
+    for disk in disks:
+        argv += ["-drive", "file=%s,format=raw,if=virtio,cache=unsafe" % disk]
+    return ext2cut.talk(work, argv, how["patient"])
 
 
 def boot(work, how, writer, words, shape, disk=None):
@@ -437,6 +454,9 @@ def run_case(name, work, how):
     if name.endswith("-turns"):
         run_turns(name, work, how)
         return
+    if name.endswith("-trees"):
+        trees.run_trees(name, work, how, boot_trees, ext2cut.run, Failed, UUID)
+        return
     if "-fails-" in name:
         run_fails(name, work, how)
         return
@@ -458,7 +478,9 @@ def room(name, jobs):
     """The most MiB the directory of case `name` takes: the volume before the
     load and after it and one for what a failure keeps, the log, and for each
     of the `jobs` processes the VOLUMES it works on and those that wait for
-    Linux."""
+    Linux. The case of a tree has its volumes alone."""
+    if name.endswith("-trees"):
+        return trees.room(name)
     mib = dict(SHAPE, **LOADS.get(parts(name)[2], ("", {}))[1])["mib"]
     return mib * 3 + ext2cut.LOG_MIB + jobs * mib * (VOLUMES + WAITING)
 
@@ -469,7 +491,9 @@ def names():
     own = ["%s-%s" % (fs, load) for load in both for fs in ("ext3", "ext4")]
     broken = list(OURS) + ["mounts"] + ["fails-" + kind for kind in FAILS]
     ours = ["rach2-%s-%s" % (fs, load) for load in broken for fs in ("ext3", "ext4")]
-    return own + ["%s-turns" % fs for fs in FEATURES] + ["rach2-" + name for name in own] + ours
+    turns = ["%s-turns" % fs for fs in FEATURES]
+    grown = [who + "%s-trees" % fs for fs in trees.SHAPES for who in ("", "rach2-")]
+    return own + turns + grown + ["rach2-" + name for name in own] + ours
 
 
 def members(name):
@@ -488,7 +512,7 @@ def main(argv):
     signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))
     how = {"kernel": None, "guest": os.path.join(REPO, LINUX), "seed": 6988,
            "jobs": 4, "cuts": None, "replay": os.path.join(REPO, REPLAY),
-           "fault": None, "words": "", "patient": False, "arch": "x86_64"}
+           "fault": None, "words": "", "patient": False, "arch": "x86_64", "only": ""}
     keep = False
     args = list(argv)
     while args and args[0].startswith("--"):
@@ -506,20 +530,21 @@ def main(argv):
             how["words"] += " " + args.pop(0)
         elif opt == "arch" and args and args[0] in ext2cut.ARCHES:
             how[opt] = args.pop(0)
-        elif opt in ("kernel", "guest", "replay", "fault") and args:
+        elif opt in ("kernel", "guest", "replay", "fault", "only") and args:
             how[opt] = args.pop(0)
         else:
             args = []
     if not args or not all(members(a) for a in args):
         print("usage: check.py [--keep] [--patient] [--kernel FILE] [--guest DIR] [--seed S]\n"
               "                [--jobs N] [--cuts N] [--replay PROGRAM] [--fault FAULT]\n"
-              "                [--words WORDS] [--arch ARCH] CASE ...", file=sys.stderr)
+              "                [--words WORDS] [--arch ARCH] [--only NAME,NAME] CASE ...",
+              file=sys.stderr)
         return 2
     how["linux"] = [os.path.join(how["guest"], n) for n in ("vmlinuz", "initrd")]
     build, how["qemu"] = ext2cut.ARCHES[how["arch"]]
     how["rach2"] = [os.path.join(REPO, build, part) for part in RACH2]
     how["rach2"][0] = how["kernel"] or how["rach2"][0]
-    ours = any(a.startswith("rach2-") or a.endswith("turns") for a in args)
+    ours = any(a.startswith("rach2-") or a.endswith(("turns", "trees")) for a in args)
     for path in how["linux"] + (how["rach2"] if ours else []) \
             + ([how["replay"]] if how["replay"] != "model" else []):
         if not os.path.isfile(path):
