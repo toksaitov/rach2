@@ -5270,22 +5270,57 @@ void vfs_desc_close(struct vfs_mount *mnt, void *node, void *handle)
 /* The default-answer wrappers. */
 
 /* The most bytes a read or a write of the caller's memory moves by one call
- * of a type that takes kernel buffers alone (`bounce_get`). */
-#define VFS_BOUNCE_BYTES (16u * PAGE_SIZE)
+ * of a type that takes kernel buffers alone (`bounce_get`), and the most of a
+ * write that has one of the VFS_BOUNCE_LARGE_POOL large buffers. A write gets
+ * the more, since each call of FAT32's and exFAT's that makes a file longer
+ * writes its table and its entry and flushes the disk: a program's call of
+ * 1 MiB stays one, where pieces of 64 KiB made it sixteen. */
+#define VFS_BOUNCE_BYTES      (16u * PAGE_SIZE)
+#define VFS_BOUNCE_LARGE      (256u * PAGE_SIZE)
+#define VFS_BOUNCE_LARGE_POOL 4u
+
+/* The large buffers in use, under `bounce_lock`. They are few, since a write
+ * has its buffer while it waits for the volume's locks, and many that wait
+ * would empty the kernel's heap. */
+static struct spinlock bounce_lock = SPINLOCK_INIT_NAMED("vfs.bounce");
+static uint32_t bounce_large;
 
 /* A kernel buffer that stands for the caller's memory in a type's read or
  * write (`user_buffers`). */
 struct bounce {
     uint8_t *at;
     uint32_t size;
+    uint32_t pages;     /* the pages of a large buffer, 0 for any other */
     uint8_t small[256]; /* the buffer when the heap has no room */
 };
+
+/** Count one large buffer more, when fewer than VFS_BOUNCE_LARGE_POOL are in
+ * use: 1, or 0 for none to be had. */
+static int bounce_large_take(void)
+{
+    uint32_t flags = spin_lock_irqsave(&bounce_lock);
+    int taken = bounce_large < VFS_BOUNCE_LARGE_POOL;
+
+    bounce_large += (uint32_t)taken;
+    spin_unlock_irqrestore(&bounce_lock, flags);
+    return taken;
+}
+
+/** Count one large buffer less. */
+static void bounce_large_give(void)
+{
+    uint32_t flags = spin_lock_irqsave(&bounce_lock);
+
+    bounce_large--;
+    spin_unlock_irqrestore(&bounce_lock, flags);
+}
 
 /** Have a buffer for a move of `count` bytes: as many, VFS_BOUNCE_BYTES at
  * most, or a page, or the bytes in `b` itself, so that a full heap makes a
  * move slow and never fails it. `bounce_put` gives it back. */
 static void bounce_get(struct bounce *b, uint32_t count)
 {
+    b->pages = 0;
     b->size = count < VFS_BOUNCE_BYTES ? count : VFS_BOUNCE_BYTES;
     b->at = b->size > sizeof(b->small) ? kmalloc(b->size) : NULL;
     if (!b->at && b->size > PAGE_SIZE) {
@@ -5298,10 +5333,35 @@ static void bounce_get(struct bounce *b, uint32_t count)
     }
 }
 
-/** Give back the buffer of `bounce_get`. */
+/** `bounce_get` for a write, with a large buffer for more than
+ * VFS_BOUNCE_BYTES: of VFS_BOUNCE_LARGE at most, or of the half, the quarter
+ * and so on when the heap has no such run. */
+static void bounce_get_write(struct bounce *b, uint32_t count)
+{
+    uint32_t want = count < VFS_BOUNCE_LARGE ? count : VFS_BOUNCE_LARGE;
+    uint32_t pages = (want + PAGE_SIZE - 1u) / PAGE_SIZE;
+
+    if (want > VFS_BOUNCE_BYTES && bounce_large_take()) {
+        for (; pages * PAGE_SIZE > VFS_BOUNCE_BYTES; pages /= 2u) {
+            b->at = kalloc_pages_try(pages, 0);
+            if (b->at) {
+                b->pages = pages;
+                b->size = want < pages * PAGE_SIZE ? want : pages * PAGE_SIZE;
+                return;
+            }
+        }
+        bounce_large_give();
+    }
+    bounce_get(b, count);
+}
+
+/** Give back the buffer of `bounce_get` or `bounce_get_write`. */
 static void bounce_put(struct bounce *b)
 {
-    if (b->at != b->small) {
+    if (b->pages != 0) {
+        kfree_pages(b->at, b->pages);
+        bounce_large_give();
+    } else if (b->at != b->small) {
         kfree(b->at);
     }
 }
@@ -5342,7 +5402,7 @@ static int32_t write_bounced(struct vfs_mount *mnt, void *handle, const uint8_t 
     uint32_t done = 0, take, left;
     int32_t n;
 
-    bounce_get(&b, count);
+    bounce_get_write(&b, count);
     do {
         take = count - done < b.size ? count - done : b.size;
         left = (uint32_t)copy_from_buffer(b.at, buf + done, take, BUFFER_NOFAULT);
