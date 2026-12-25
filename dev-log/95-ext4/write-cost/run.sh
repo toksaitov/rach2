@@ -10,8 +10,9 @@
 # ext4, is a new one of 7 GiB; its disk moves 500 MB a second and takes 1 ms for
 # a flush, whatever the host's own does (rename-wait/flushcost.c). The guest has
 # 4 processors and 4 GiB of memory given at its start. OUT gets the console's
-# text. Each WORD goes on the kernel's line (writecost.c). The scratch, in
-# /dev/shm, is removed at the end.
+# text. Each WORD goes on the kernel's line (writecost.c). WC_FEATURES in the
+# environment gives the volume those features of mke2fs's -O in place of the
+# type's own. The scratch, in /dev/shm, is removed at the end.
 set -eu
 kind=${1:?usage: run.sh rach2|linux KERNEL TYPE OUT [WORD...]} kernel=$2 type=$3 out=$4
 shift 4
@@ -25,7 +26,7 @@ RACH2_ARCH=x86_64 vendor/musl/muslgcc -std=gnu99 -O2 -static -o "$work/init" $he
 cc -shared -fPIC -O2 -o "$work/flushcost.so" dev-log/92-apps/rename-wait/flushcost.c
 echo 1000 > "$work/flush"
 truncate -s 7G "$work/disk"
-mke2fs -q -F -t "$type" -b 4096 -I 256 -E lazy_itable_init=0,lazy_journal_init=0 "$work/disk"
+mke2fs -q -F -t "$type" ${WC_FEATURES:+-O "$WC_FEATURES"} -b 4096 -I 256 -E lazy_itable_init=0,lazy_journal_init=0 "$work/disk"
 line="console=ttyS0 quiet panic=-1 wc.type=$type $*"
 if [ "$kind" = linux ]; then
     mkdir "$work/root"

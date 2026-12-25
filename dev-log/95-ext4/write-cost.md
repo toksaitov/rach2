@@ -30,3 +30,21 @@ A volume with a journal leaves the batch of file writes out, and its commit writ
 | Linux, ext4 | 32 ms | 745 ms | 776 ms | 6.7 s |
 
 The copy is as fast as before. Linux's ext4, which chooses a file's blocks only when its data goes out, has a shorter median than ours and by far the longer waits.
+
+**On ext4 that `fsync` waits for the copy no more.** A file with an extent tree gets its blocks unwritten, and they are made written once their data is on the disk, so a commit has none of a copy's data to wait for ([ext2.Readme.md](../../rach2/sys/fs/ext2.Readme.md#the-fresh-blocks-of-a-file-with-an-extent-tree)). The same program ran once with each of two kernels, one after the other: 8b699eada4, which has extent trees and names the data to the commit, and 21202b7e59, which has the change. Neither mounts a volume with the feature `extent` yet, so both were built with that feature let through, and the volume had it and no other of ext4's (`WC_FEATURES=none,filetype,extent,has_journal,sparse_super,large_file`).
+
+| | Median | Nine of ten within | The longest | `fsync`s | The copy |
+|---|---:|---:|---:|---:|---:|
+| ext4, the data named to the commit | 62 ms | 105 ms | 115 ms | 96 | 7.6 s |
+| ext4, its blocks marked after it | 13 ms | 21 ms | 29 ms | 241 | 8.2 s |
+
+The copy took 0.6 s longer, with two and a half times as many `fsync`s beside it, each with two flushes of 1 ms. The small writes cost no more than before, as means of three rounds:
+
+| Case | the data named | marked after it |
+|---|---:|---:|
+| 100,000 appends of 100 bytes: one write | 0.98 us | 0.87 us |
+| the same with the sync | 115 ms | 102 ms |
+| 4,000 new files of 3,000 bytes with the sync | 84 ms | 72 ms |
+| 20,000 writes of 4 KiB over a file, with the sync | 806 ms | 679 ms |
+
+Other work ran on the host, so differences as small as these say nothing. `e2fsck -fn` found both volumes clean.
