@@ -66,6 +66,7 @@ static int64_t now = SECOND;
  * renames it has answered. */
 static char served[4 * FUSE_PAGE];
 static uint64_t served_size;
+static uint64_t served_from; /* where in the file `served` begins, a hole before it */
 static struct fuse_entry_out entry;
 static int reads, renames;
 
@@ -196,7 +197,7 @@ static void served_attr(uint64_t id, struct fuse_attr *attr)
     attr->ino = id == FILE_ID ? file_ino : id;
     attr->nlink = 1;
     attr->mode = id == FILE_ID ? FUSE_MODE_REG | 0644u : FUSE_MODE_DIR | 0755u;
-    attr->size = id == FILE_ID ? served_size : 0;
+    attr->size = id == FILE_ID ? served_from + served_size : 0;
 }
 
 /** Set the size of the daemon's file; what it gains reads as zeros. */
@@ -276,16 +277,16 @@ int fuse_submit(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct f
 {
     const struct fuse_io_in *in = args->in;
     struct fuse_request *r = kzalloc(sizeof(*r));
+    uint64_t at = in->offset - served_from;
 
     (void)fc;
     CHECK(op == FUSE_READ && node == FILE_ID, "a request other than a READ of the file");
     if (!r) {
         return -ENOMEM;
     }
-    if (in->offset < served_size) {
-        r->len =
-            served_size - in->offset < in->size ? (uint32_t)(served_size - in->offset) : in->size;
-        k_memcpy(r->bytes, served + in->offset, r->len);
+    if (at < served_size) {
+        r->len = served_size - at < in->size ? (uint32_t)(served_size - at) : in->size;
+        k_memcpy(r->bytes, served + at, r->len);
     }
     reads++;
     *request = r;
@@ -912,6 +913,29 @@ static void refused_write_back(void)
     end();
 }
 
+/** A read across the last page that an index names, of a file longer than
+ * 16 TiB: the bytes are the file's, and those past that page are kept as no
+ * page of its start. */
+static void read_far(void)
+{
+    static char got[4 * FUSE_PAGE];
+    uint32_t k;
+
+    served_from = 0xfffffffeull * FUSE_PAGE;
+    begin(4);
+    for (k = 0; k < 4; k++) {
+        k_memset(served + k * FUSE_PAGE, (int)('a' + k), FUSE_PAGE);
+    }
+    CHECK(fuse_cache_read(&writer, got, sizeof(got), served_from, 0) == (int32_t)sizeof(got) &&
+              k_bytes_same(got, served, sizeof(got)),
+          "a read across the last page kept");
+    CHECK(fuse_cache_has(file, 0xfffffffeu) && fuse_cache_has(file, 0xffffffffu) &&
+              !fuse_cache_has(file, 0) && !fuse_cache_has(file, 1),
+          "whose far bytes are no page of the file's start");
+    end();
+    served_from = 0;
+}
+
 /** Run every row on one mount, and check at the end that nothing is left. */
 int main(void)
 {
@@ -938,6 +962,7 @@ int main(void)
         write_part(&parts[k]);
     }
     refused_write_back();
+    read_far();
     CHECK(kheap_host_blocks == blocks, "every block given back");
 
     fuse_put(&mnt, root);

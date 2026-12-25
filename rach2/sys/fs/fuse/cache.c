@@ -26,6 +26,10 @@
 #define FUSE_FILL_MOST 64u
 #define FUSE_FILL_REQS 8u
 
+/* The pages of a file that an index names, up to 16 TiB; bytes past them go to
+ * and from the daemon and are not kept. */
+#define FUSE_PAGES_NAMED 0x100000000ull
+
 int64_t fuse_expiry(uint64_t sec, uint32_t nsec)
 {
     if (!sec && !nsec) {
@@ -960,7 +964,8 @@ static int32_t bytes_out(struct fuse_conn *fc, char *dst, const char *src, int32
  * Read the page `first` of the file open as `f`, at which `want` bytes of
  * the caller's read begin `in` bytes into the page, and the pages after it
  * that a readahead window and the read itself take, up to the first page
- * kept and the end of the file, into the cache; copy the caller's part to
+ * kept, the end of the file and the last page an index names, past which an
+ * index is of the file's start, into the cache; copy the caller's part to
  * `dst`. Returns the bytes copied, 0 at the end of the file, or a negative
  * errno; without heap for the pages, the caller's part is read past the
  * cache, up to the first page kept, which may hold bytes the daemon has yet
@@ -990,6 +995,9 @@ static int32_t cache_fill(struct fuse_file *f, uint32_t first, uint32_t in, uint
     }
     if ((size - pos + FUSE_PAGE_MASK) / FUSE_PAGE < pages) {
         pages = (uint32_t)((size - pos + FUSE_PAGE_MASK) / FUSE_PAGE);
+    }
+    if (pages > FUSE_PAGES_NAMED - first) {
+        pages = (uint32_t)(FUSE_PAGES_NAMED - first);
     }
     for (k = 1; k < pages; k++) {
         if (page_find(n, first + k)) {
