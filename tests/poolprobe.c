@@ -22,9 +22,14 @@
  * process that reads the probe's output wakes on its timer, and a frame may
  * arrive. So the probe writes nothing between the first reading and the
  * last, the readings may differ by less than a leak could, and each kind
- * has three tries, while a leak of each object shows in every try. A try
- * also reads HeapUsed after every hundred objects and stops once it has
- * grown that much, so that a leak cannot take the heap the report needs.
+ * has three tries, while a leak of each object shows in every try. A pty's
+ * record is freed by a callback after a grace period of RCU, so each reading
+ * waits until RcuPending is 0 (`probe_meminfo_settled`). A try also reads
+ * HeapUsed after every eight objects, as many freed runs of a length as the
+ * heap keeps for the next object (rach2/sys/mm/kheap.c), so that no more
+ * wait for their callbacks at once and HeapPages stays where it was, and
+ * stops once HeapUsed has grown that much, so that a leak cannot take the
+ * heap the report needs.
  *
  * Writes etude's report records (probe_report.h) for the case ETUDE_CASE
  * names, guest.pools.live or guest.pools.heap without it, and beside them
@@ -41,7 +46,7 @@
 #define O_RDWR     2
 
 #define CYCLES     1000 /* objects of a kind made and closed in one try */
-#define LOOK_EVERY 100  /* objects between two looks at HeapUsed in a try */
+#define LOOK_EVERY 8    /* objects between two looks at HeapUsed in a try */
 /* The bytes HeapUsed may move in a try: half of what a leak of the heap's
  * smallest block, 16 bytes, once a cycle would add. */
 #define HEAP_SLACK (CYCLES * 16 / 2)
@@ -234,8 +239,9 @@ static void crossed(int kind, int per_child, const char *what)
 /**
  * Make and close up to `count` objects of `kind` (0 a pipe, written a byte
  * first, 1 a pty master, 2 a socket), and stop early when HeapUsed, read
- * after every LOOK_EVERY objects, has reached `most`. A leak then ends its
- * try before it can take the heap the report needs.
+ * after every LOOK_EVERY objects once no callback is pending, has reached
+ * `most`. A leak then ends its try before it can take the heap the report
+ * needs.
  *
  * @return the count made and closed, or -1 when one could not be made or a
  * pipe not written.
@@ -245,7 +251,7 @@ static int make_close(int kind, int count, unsigned most)
     int i;
 
     for (i = 0; i < count; i++) {
-        if (i > 0 && i % LOOK_EVERY == 0 && probe_meminfo("HeapUsed:") >= most) {
+        if (i > 0 && i % LOOK_EVERY == 0 && probe_meminfo_settled("HeapUsed:") >= most) {
             return i;
         }
         if (kind == 0) {
@@ -289,14 +295,14 @@ static int cycle(int kind)
     int tries;
 
     for (tries = 0; tries < 3; tries++) {
-        used_before = probe_meminfo("HeapUsed:");
+        used_before = probe_meminfo_settled("HeapUsed:");
         pages_before = probe_meminfo("HeapPages:");
         made = make_close(kind, CYCLES, used_before + HEAP_SLACK);
         made_all = made >= 0;
         if (!made_all) {
             return 0;
         }
-        used_after = probe_meminfo("HeapUsed:");
+        used_after = probe_meminfo_settled("HeapUsed:");
         pages_after = probe_meminfo("HeapPages:");
         if (made == CYCLES && used_after < used_before + HEAP_SLACK &&
             used_before < used_after + HEAP_SLACK && pages_after + 2 >= pages_before &&
@@ -355,7 +361,7 @@ static void live(void)
 static void heap(const char *case_id)
 {
     static const char *const kinds[] = {"pipes", "ptys", "sockets"};
-    int meminfo = probe_meminfo("HeapUsed:") != 0xFFFFFFFFu;
+    int meminfo = probe_meminfo_settled("HeapUsed:") != 0xFFFFFFFFu;
     int warm =
         meminfo && make_close(0, 1, 0) == 1 && make_close(1, 1, 0) == 1 && make_close(2, 1, 0) == 1;
     int held = 0, kind;
@@ -369,7 +375,7 @@ static void heap(const char *case_id)
     report_plan("pty-heap");
     report_plan("socket-heap");
     if (!meminfo) {
-        fail("HeapUsed in /proc/meminfo");
+        fail("HeapUsed and RcuPending in /proc/meminfo");
     }
     report_held();
     if (!warm) {

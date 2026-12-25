@@ -60,9 +60,9 @@
         "isolation": [], "children": "none", "cleanup": "nothing to remove; each object is closed before the next is made"
       },
       "assertions": [
-        {"assertion_id": "meminfo", "checks": "/proc/meminfo gives HeapUsed", "source": "program"},
+        {"assertion_id": "meminfo", "checks": "/proc/meminfo gives HeapUsed and RcuPending", "source": "program"},
         {"assertion_id": "pipe-heap", "checks": "a thousand pipes made, written a byte and closed leave HeapUsed within 8000 bytes and HeapPages within two pages, in one of three tries", "source": "program"},
-        {"assertion_id": "pty-heap", "checks": "a thousand pty masters opened and closed leave HeapUsed within 8000 bytes and HeapPages within two pages, in one of three tries", "source": "program"},
+        {"assertion_id": "pty-heap", "checks": "a thousand pty masters opened and closed leave HeapUsed within 8000 bytes and HeapPages within two pages once RcuPending is 0, in one of three tries", "source": "program"},
         {"assertion_id": "socket-heap", "checks": "a thousand datagram sockets made and closed leave HeapUsed within 8000 bytes and HeapPages within two pages, in one of three tries", "source": "program"}
       ],
       "branches": [],
