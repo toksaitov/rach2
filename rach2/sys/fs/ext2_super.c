@@ -1103,7 +1103,11 @@ static int sb_put(struct ext2_mount *em)
 /** Write the superblock's free counts and its state as `ext2_write_bytes` does
  * with `sync`, whose `WRITE_KIND` names the rule of a failed read of the
  * block, under `em->super`, read in one step under `em->count_lock` after it
- * is taken, so that the last write carries the latest values; 0, or -errno. */
+ * is taken, so that the last write carries the latest values. With
+ * WRITE_DURABLE the state is on the medium when it returns: a strict mount's
+ * write through may still be in the cache of a USB stick, which is flushed, as
+ * Linux's `ext4_commit_super` writes the block with REQ_FUA
+ * (fs/ext4/super.c:6274 in 6.18). 0, or -errno. */
 static int sb_write(struct ext2_mount *em, int sync)
 {
     uint8_t raw[8], state[2];
@@ -1119,6 +1123,9 @@ static int sb_write(struct ext2_mount *em, int sync)
     rc = ext2_write_bytes(em, 1024 + 12, raw, 8, sync);
     if (rc == 0) {
         rc = ext2_write_bytes(em, 1024 + 58, state, 2, sync);
+    }
+    if (rc == 0 && (sync & WRITE_WAY) == WRITE_DURABLE && ext2_em_strict(em)) {
+        rc = bcache_flush(em->dev);
     }
     ext2_super_unlock(em);
     return rc;

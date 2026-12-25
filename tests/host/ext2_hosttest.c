@@ -3703,6 +3703,57 @@ static void default_mount_row(void)
     check(unmount_rw() == 0 && e2fsck_clean(wimg), "and the volume unmounts clean");
 }
 
+/** Whether the last captured write of the superblock's block, on a volume of
+ * 16 MiB and in a buffer of 4 KiB, has the valid bit as `valid` and is
+ * followed by a flush, with none of the captured writes after it. */
+static int state_flushed(int valid)
+{
+    int at = last_write_of(0);
+    const unsigned char *sb;
+
+    if (at < 0 || at != wlog_n - 1 || wlog_lba[at] != 0 || !wlog_data[at] || wlog_overflow) {
+        return 0;
+    }
+    sb = wlog_data[at] + 1024;
+    return (sb[58] & 1) == valid && flush_n > 0 && flush_log[flush_n - 1] == wlog_n;
+}
+
+/**
+ * The superblock's state on a strict mount of a disk that answers a write from
+ * its own cache and is not write-through, as a USB stick: the valid bit is off
+ * the medium before the mount takes its first change, so that a stick pulled
+ * after one is checked at its next mount, and the bit set again at the unmount
+ * is on it when the unmount's first step returns. On a volume of 4 KiB blocks
+ * with `sync` and on one of 1 KiB blocks, which is strict without it.
+ */
+static void strict_state_row(void)
+{
+    static const struct {
+        int block;
+        uint32_t flags;
+    } vols[] = {{4096, VFS_MS_SYNCHRONOUS}, {1024, 0}};
+    unsigned i;
+    int rc;
+
+    for (i = 0; i < sizeof(vols) / sizeof(vols[0]); i++) {
+        wbytes = build_image(wimg, vols[i].block, 128, PROFILE, 16, "tree");
+        use_image(wimg, wbytes);
+        wlog_reset();
+        wlog_capture = 1;
+        rc = mount_flags(vols[i].flags);
+        check(rc == 0 && ext2_em_strict(mnt.priv), "the strict volume mounts");
+        if (rc == 0) {
+            check(state_flushed(0), "the cleared valid bit is flushed before the mount returns");
+            wlog_reset();
+            check(OPS->prepare_unmount(&mnt) == 0 && state_flushed(1),
+                  "and the bit set at the unmount is flushed when its first step returns");
+        }
+        wlog_capture = 0;
+        wlog_reset();
+        check(unmount_rw() == 0 && e2fsck_clean(wimg), "and the volume unmounts clean");
+    }
+}
+
 /**
  * An rmdir of a directory a holder has: the name goes at once, a listing of
  * the directory and a directory made in it are -ENOENT, and the inode goes
@@ -5111,6 +5162,7 @@ static void batch_rows(void)
     order_row_under(512, 1, 1035);
     order_row_under(512, 1, 2059);
     default_mount_row();
+    strict_state_row();
     held_rmdir_row();
     dir_index_row();
     dir_index_failed_store_row();
@@ -11498,6 +11550,7 @@ static const struct {
     {"--hardlinks-only", hardlink_check_rows},
     {"--node-only", node_rows},
     {"--fsync-only", fsync_rows},
+    {"--state-only", strict_state_row},
     {"--order-only", writeback_order_rows},
     {"--pairs-only", pair_rows},
     {"--service-only", service_rows},
