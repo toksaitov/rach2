@@ -548,6 +548,8 @@ Files and disks:
 | An `fsync` through an overlay could report an old error again at each call | Each open file hears of an error once | `3a6271e7dc` |
 | Files written to a volume in a loop device just after it was mounted could be gone at the next mount | A mount that is refused has let go of the device before another can begin | `156478ccbc` |
 | The end of an image written to a USB stick from recovery could be missing after an `fsync`, or after a power off with no `fsync` | Both wait until the stick has the data on its medium | `c2a2108a03`, `a4abd2b5cd` |
+| On a volume without a journal that was mounted with `sync`, a write to a file was answered while its bytes were in memory alone | The write waits until the disk has them on its medium | `2b90ed0523` |
+| A USB stick of ext2 mounted with `sync` or `dirsync` and pulled after a change could pass for one unmounted cleanly, and so not be checked at the next mount | The mark that it is in use is on the stick's medium before the first change | `efb3f04064` |
 | `syncfs` could say that a KRFFS volume was saved though the volume had stopped at an error | It answers with the error | `262969cf78` |
 | A volume in a file of a FUSE mount could be damaged with no error reported, when the program that serves the mount had failed a write | The next flush of the volume answers with the error | `76034d7b0d` |
 
