@@ -81,6 +81,8 @@
 
 /* FS_IOC_GETVERSION of <linux/fs.h>, which musl lacks: the generation of an
  * inode, which the kernel writes as an int. */
+#define FS_IOC_GETVERSION _IOR('v', 1, long)
+
 /* `closed`: the files of a batch; the empty files made between a batch's
  * directories and its files, whose inodes fill a table block; those of the
  * one batch with more files than ext2 keeps the lists of, 512; the names
@@ -93,8 +95,6 @@
 #define CLOSED_NAMES 70000
 #define CLOSED_LOGS  4
 #define LOG_BYTES    1000
-
-#define FS_IOC_GETVERSION _IOR('v', 1, long)
 
 /* `commits`: where the disk with the host's git and its libraries goes, the
  * repository, the files each commit changes, and the write-back's times in
