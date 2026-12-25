@@ -24,6 +24,8 @@ NOTES is a directory on the Mac's own disk with `volpeer`, `guest/`, `guest-ours
     guid = its GUID
     uuid = the volume's own UUID
 
+Before the first line, restart the installed system once and let it pass its checks, whatever state it is in. After a loss of power the system runs on and arms recovery's check of its root image for the next restart, which mends what the loss left there; without that restart `out` refuses the image.
+
 OLD, ROOT and NEW are files on the external disk, COPY one on the Mac's. Each line below ends with 0 or is not followed by the next. The same command goes on after a stop.
 
     volmove -n NOTES boot recovery        # on the installed system; then restart it
@@ -40,7 +42,7 @@ OLD, ROOT and NEW are files on the external disk, COPY one on the Mac's. Each li
     volmake -n NOTES start NEW
     volmove -n NOTES in NEW
 
-`start OLD` proves the way back before it is needed, `start NEW` the new volume before anything is written. `out` refuses a volume that is not clean, as after a loss of power, and one whose root image is not, which `e2fsck` of the volume does not show. Set the saved default back then with `bootctl env saved_entry candidate`, let the system start and pass its checks, restart it once, and begin again with the first line. The start leaves lost blocks as they are and arms recovery's check for the next restart, which does not run while recovery is the saved default.
+`start OLD` proves the way back before it is needed, `start NEW` the new volume before anything is written. `out` refuses a volume that is not clean, as after a loss of power, and one whose root image is not, which `e2fsck` of the volume does not show. Set the saved default back then with `bootctl env saved_entry candidate`, let the system start and pass its checks, and begin again with the restart before the first line, since the armed check does not run while recovery is the saved default.
 
 `in` begins only when the old volume is whole in two files: OLD, sealed with the sum of `out`, and COPY, compared with that seal. Once it has begun it asks for neither.
 
@@ -55,21 +57,32 @@ IMAGE has every used block of the old volume and zeros in the free ones, so with
 
 ## Results
 
-The rehearsal at 6 GiB, 182,000 names and 2.6 GiB in use, with a machine in QEMU on a testing PC that five other loops load, on 25 December 2026:
+The rehearsal of `/data` at its full size, on 25 December 2026: 137 GiB with 1,474,282 names, 1.40 of 2.24 million inodes in use and a root image of 4 GiB, with a machine in QEMU on a testing PC that other loops load.
 
 | Step | Seconds | What decides it |
-|---|---|---|
-| 2, `out` | 97 | the partition's length, twice: ssh gave 65 MiB/s, the second read on the machine 500 |
-| 2, `seal` and `copy` | 10 | what is in use |
-| 3, `list` | 45 | the names, 4,000 a second, and what is in use |
-| 4 and 5, `root` and `new` | 103 | the names, 1,800 a second: a copy, a list and `e2fsck` |
-| 6, `start` | 36 | the system; 45 by emulation, as the Mac must do it |
-| 7, `in` | 108 | the partition's length once, then what is in use: 45 MiB/s, and read back |
-| 7, `e2fsck -fn` | 11 | the inodes |
-| the way back | 156 | what is in use, and the partition's length twice for its free blocks |
-| 8, the trial start, and recovery again | 28 | the system |
+|---|---:|---|
+| 1, the restart into recovery | 15 | the system |
+| 2, `out` | 1,868 | the partition's length, twice: 88 MiB/s over ssh, the second read on the machine 530 |
+| 2, `seal` and `copy` | 42 | the bytes in use |
+| 3, `list` | 172 | the names, 8,600 a second, and the bytes in use |
+| 4, `root` | 2 | the root image's 240 names |
+| 5, `new` | 464 | the names: a copy of 294 s, a list and `e2fsck` |
+| 5, `seal` | 25 | the bytes in use |
+| 6, `start OLD` and `start NEW` | 36 and 35 | the system; 46 by emulation, as the Mac must do it |
+| 6, `ours` | 34 | the names, 43,000 a second; 459 by emulation, and 101 with `-b`, which reads every byte too |
+| 7, `in` | 863 | the partition's length once, then the bytes in use: 36 MiB/s, and read back |
+| 7, `e2fsck -fn` | 31 | the inodes |
+| 8, the trial start, and recovery again | 29 | the system |
+| 9, the normal start | 15 | the system |
+| **All nine** | **3,631** | |
+| the way back | 989 | the bytes in use, the free blocks, and the partition's length for its sum |
+| steps 1 to 7 again, with 20 stops | 4,178 | the same, and what a stop has read or made again |
+| the trial start, and an upgrade of the system | 57 | the system |
 
-ssh's cipher is what limits QEMU's network here. Each phase ended as it should: the new volume in its partition is clean and has the old one's list, with no stop and with 20; the way back leaves the partition with the sum of `out`; and the system starts from it and takes an upgrade. The starts from the new volume and the full shape have not run yet, since both need a kernel that reads ext4.
+* **Every phase ended as it should.** The new volume in its partition is clean and has the old one's list, with no stop and with 20. Our kernel sees in it every name and every byte that Linux does. Its system starts from the image and from the partition, takes an upgrade, whose start finds the root image under its old name, and leaves a clean volume. The way back leaves the partition with the sum of `out`, and the old system starts from it.
+* **The bytes in use are fewer than the LENOVO's:** 12.6 GiB, and 18.1 on the new volume with its inode tables, its journal and the root image in full, where `/data` there has 106. What goes by the length or the names is at its real size, and what goes by the bytes in use is not.
+* **All of it lay in memory.** On the Mac the external disk's speed joins each step from 2 to 7. Beside the two moves the bytes in use pass over it seven times: in the seal of each volume, in the second copy, in the first list, and three times in `new`, which reads them, writes them and lists them again.
+* ssh's cipher is what limits QEMU's network here.
 
 ## Interfaces
 
@@ -118,9 +131,9 @@ All of them run on made-up volumes, in memory, and remove what they make. They n
 * `makes.py` makes up a volume with every kind of name, type, right, owner, time, attribute, flag, link and hole, and has `volmake` list and make it. It then spoils one thing of each kind on a copy, 17 in all, and the comparison must name each and nothing else. Last, each disk goes away at several places of each step, and `volmake` is killed: no file may have its final name, and the same command must then end well.
 * `rehearse.py` does the whole move with a machine in QEMU: an installed disk with the real loader, recovery and a small NixOS on Rach2, whose data partition it fills with made-up files. `volume` makes the disk with its files, on which no kernel of ours has worked, so that it can be made before the kernel is final, and `machine` gives it the loader, the kernels, recovery and the fallback of the tree and installs the system. The rest takes the steps in their order, the first by `volmove boot recovery` to the installed system, then the way back with the trial start and the normal one of the installed system, then the steps again with 20 stops, and last an upgrade of the system. The stops are the power gone at the end of step 1, before the first piece and at the last one, on both sides of the third sector's two writes, and with a byte of the disk changed meanwhile; `volmove` and `volmake` killed; the network and the external disk gone; a wrong byte in the new volume's file; a partition that changed after `out`, and one that is not clean. After each loss of power the machine starts recovery by itself. It needs `tests/system/generations`' inputs, a recovery that lets the tree's key in, which `make recovery-key` before the build gives it, and `guest-ours` beside the guest, and keeps its state and each step's seconds in the directory, which is yours to remove. `-g`, `-f` and `-m` set the partition's size, the number of files and their mean size, `-r` the root image's size and `-i` the KiB of the partition for each inode; `-4` has our kernel read ext4 too, and starts the system from the new volume, in its file and in the partition.
 
-The full shape, 137 GiB with 1.26 million made-up files of 8 GiB, 1.40 of 2.24 million inodes in use and a root image of 4 GiB, needs a kernel that reads ext4 and begins with
+The full shape, 137 GiB with 1.26 million made-up files of 8 GiB beside the system's own and a root image of 4 GiB, which [Results](#results) has, is
 
     python3 tools/lenovo/ext4move/prove/rehearse.py -4 -z 75 -r 4 -i 64 -l 16 \
         build/tmp/guest /dev/shm/rehearsal volume machine out in back stops upgrade
 
-It takes some 28 GiB of memory, by the sizes measured at 6 GiB with 20,000 and with 100,000 files: 8 for each of the disk, the old volume and the new one, and 4 for the guests. By the speeds above it runs for about three and a half hours, of which the two times that the partition comes out take 80 minutes. `-z 75` makes the files of 75 directories in a hundred zeros, which take no memory and are listed, copied and sent as the others are, and `-l 16` ends the run when the computer has less than 16 GiB left. A phase that failed is given again once its fault is mended; the phases before it are not.
+It takes up to 27 GiB of `/dev/shm` and 4 GiB for each guest, and runs for two and a half hours. `-z 75` makes the files of 75 directories in a hundred zeros, which take no memory and are listed, copied and sent as the others are, and `-l 16` ends the run when the computer has less than 16 GiB left. A phase that failed is given again once its fault is mended; the phases before it are not.

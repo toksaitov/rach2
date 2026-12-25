@@ -336,6 +336,7 @@ Measured on 25 December: 256 MiB from the LENOVO to the external disk in 3.1 s, 
 
 **Some 3.5 to 4 hours for `/data`, and one to 1.5 for partition 3.** The machine is needed for the whole of it. The rehearsal replaces the guesses, and the owner gets the hours before a time is named.
 
+* **The rehearsal at the full size has replaced the guesses,** on the same day; [its times](../../tools/lenovo/ext4move/Readme.md#results) are in the tools' Readme. The names cost 11 minutes, 3 for the list and 8 for the new volume, and our kernel's list and the two starts 10 by emulation. Its bytes lay in memory, so the external disk's share is still reckoned: seven passes over 106 GiB, 5 minutes each at 360 MiB/s. With the network's 28 and 22 minutes and the partition's own reads, `/data` takes some two to two and a half hours.
 * **It writes 106 GiB once on the LENOVO's disk** for `/data` and what partition 3 holds, and is therefore done once.
 
 ### The rehearsal

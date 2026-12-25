@@ -2,10 +2,9 @@
 
 [The plan](plan.md#the-proof) lists 19 proofs of ext4. This is each of them, clause by clause, with the run that proves it, as it stood on 25 December 2026 before the review. A clause counts as proven by a run whose output or report was read, and never by a case that exists. [Issue #7017](https://github.com/toksaitov/rach2/issues/7017) asked for it, and ran what no card had shown.
 
-No run for this record found a fault of the driver. Three things are open, and none of them can cost data:
+No run for this record found a fault of the driver. Two things are open, and neither can cost data:
 
 * **The start of Steam on ext4, and what it writes.** The plan's figure is that none of six programs starts slower. [starts.md](starts.md) has the other five, Firefox, Chromium, VS Code, IDEA and Blender, with Thunar, the boot and the login, and none is slower. Steam in the guest needs a home into which it has loaded its client, and none is left on the testing host. The LENOVO's trial start can show it.
-* **The change of the volumes at full size,** under way on #7009. The rehearsal on 6 GiB has passed whole.
 * **Each protection taken out on i686.** Only the lock order was forced with and without its protection on both architectures. The other protections were taken out one by one on x86-64 alone. On i686 the same tests pass with every protection in place.
 
 A run is on x86-64 where nothing else is said. A case without a suite's name is one of `tests/run ext4cut`, whose loads Linux writes, or Rach2 with `rach2-` before the name; "both types" are ext3 and ext4 with the features `mke2fs` gives them. A host test is a file of `tests/host`.
@@ -110,7 +109,7 @@ Cases of `tests/run nix-boot` but for the second. They had run on #7006, but for
 
 ## The change of the volumes
 
-The rehearsal on 6 GiB passed whole, with its cuts and the way back (#6989, #7009). The one at full size is under way.
+The rehearsal passed whole on 6 GiB (#6989, #7009) and then at the full size of `/data`, 137 GiB with 1,474,282 names, on cc9f5c075e: the nine steps, the starts from ext4 among them, the way back, the steps again with 20 stops, and an upgrade. [Its times](../../tools/lenovo/ext4move/Readme.md#results) are in the tools' Readme.
 
 ## What it costs
 
