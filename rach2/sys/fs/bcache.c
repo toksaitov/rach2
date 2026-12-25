@@ -3534,10 +3534,11 @@ static int write_run(struct bbuf *first, uint64_t *last, uint32_t flags,
  * answers the first error.
  */
 
-/* The buffers held for writes that are out past which a sync sends no more
- * before one has ended: 1 MiB. A large copy goes as fast as with twice that,
- * and an fsync beside it, which waits for what the disk was sent before its own
- * writes, waits a fifth less (dev-log/95-ext4/figures.md). */
+/* The most buffers held for writes that are out: 1 MiB, as much as one run of a
+ * sync has alone. The longest run is half of that, so that a large copy has two
+ * out. With more, an fsync beside the copy, which waits for what the disk was
+ * sent before its own writes, would take longer than with one run at a time
+ * (dev-log/95-ext4/several-writes.md). */
 #define SEVERAL_BLOCKS 256u
 
 /* A write that is out. */
@@ -3555,9 +3556,10 @@ struct sync_several {
     struct sync_write write[BLOCK_WRITES_MOST];
     const struct bbuf *parted; /* a buffer of which more is yet to be sent, or NULL */
     uint32_t flags;            /* the request flags of each */
-    uint32_t blocks;           /* the buffers held for them */
-    uint32_t most;             /* the longest run, less than the device's once the heap
-                                * had no memory for one */
+    uint32_t blocks;           /* the buffers held for them, */
+    uint32_t room;             /* and the most that may be */
+    uint32_t most;             /* the longest run, shorter once the heap had no memory
+                                * for one */
     int on;                    /* the device and the caller can have several out */
     int rc;                    /* the first failure */
 };
@@ -3570,7 +3572,8 @@ static void several_open(struct sync_several *out, block_device_t *dev,
 
     k_memset(out, 0, sizeof(*out));
     out->flags = scope->flags;
-    out->most = most < quarter ? most : quarter;
+    out->room = quarter < SEVERAL_BLOCKS ? quarter : SEVERAL_BLOCKS;
+    out->most = most < out->room / 2u ? most : out->room / 2u;
     out->on = block_writes_open(&out->set, dev) && (dev->journal_wrote || scope->several);
 }
 
@@ -3821,7 +3824,6 @@ static int several_run(struct sync_several *out, struct bbuf *first, uint64_t *l
 static int several_next(struct sync_several *out, struct bbuf *b, int image, uint32_t most,
                         const struct sync_scope *scope, uint64_t *last)
 {
-    uint32_t quarter = bcache_limit() / 4u;
     int rc;
 
     if (!out->on) {
@@ -3839,8 +3841,7 @@ static int several_next(struct sync_several *out, struct bbuf *b, int image, uin
         rc = several_drain(out);
         return rc != 0 ? rc : SEVERAL_LOOK;
     }
-    if (out->set.n == BLOCK_WRITES_MOST ||
-        out->blocks >= (quarter < SEVERAL_BLOCKS ? quarter : SEVERAL_BLOCKS)) {
+    if (out->set.n == BLOCK_WRITES_MOST || out->blocks + out->most > out->room) {
         several_end(out, 1);
         return SEVERAL_LOOK;
     }
