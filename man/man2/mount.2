@@ -88,12 +88,19 @@ makes an open of a device node on the mount return
 .Dv MS_SYNCHRONOUS
 and
 .Dv MS_DIRSYNC
-have a call that changes an ext2, ext3 or ext4 volume return once the change
-is on the medium.
-With a journal the call waits for the commit that has it.
-Without one each metadata write is on the medium before the next, with a flush
-of the disk's cache, in an order that a stop between two writes leaves
-repairable without losing a file's data.
+have a call that changes the names, attributes or size of a file on an ext2,
+ext3 or ext4 volume return once the disk has the change.
+With a journal the call waits for the commit that has it, which is on the
+medium.
+Without one each metadata write goes to the disk before the next, in an order
+that a stop between two writes leaves repairable without losing a file's data.
+A disk other than a USB stick has each on its medium then.
+A stick answers a write from its own cache, which such a call does not flush,
+as on Linux: the change is on the medium after the next
+.Xr fsync 2 ,
+.Xr sync 2
+or unmount, and a stick pulled before that can have kept a later change and
+lost an earlier one.
 With
 .Dv MS_SYNCHRONOUS
 a write to a file, on a mount of any type, also ends as one through a

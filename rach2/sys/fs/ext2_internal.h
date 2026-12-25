@@ -583,12 +583,13 @@ struct ext2_dir_handle {
     struct ext4_dir_list *list; /* a listing in the order of the hashes, or NULL */
 };
 
-/* `ext2_write_bytes`'s ways to write on a mount with `sync` or `dirsync`
- * (`ext2_em_strict`): through to the medium; through to the device without its
- * flush, which a later flush covers; and to the medium on any mount before
- * the call returns, for the superblock's counts and state and an attribute's
- * block and inode, on a mount that writes back after what the block waits
- * for in the cache (`durable_write`). 0, and the first two on any
+/* `ext2_write_bytes`'s ways to write on a strict mount (`ext2_em_strict`):
+ * through to the device, with the flush of a write-through disk; through
+ * without that flush, which a later flush covers; and, for the superblock's
+ * counts and state and an attribute's block and inode, on a strict mount as
+ * the first, the state then flushed on any disk (`sb_write`), and on a mount
+ * that writes back to the medium before the call returns, after what the block
+ * waits for in the cache (`durable_write`). 0, and the first two on any
  * other mount, leave the bytes dirty in the cache for `sync`. On any mount
  * WRITE_FIRST and WRITE_AFTER leave them dirty in the cache's two classes,
  * a `first` block reaching the device before any `after` one (bcache.h):
@@ -993,9 +994,9 @@ struct ext2_mount {
 /* ---- the writer ---- */
 
 /*
- * The order of writes, from ext2.Readme.md, which a mount with `sync` or
- * `dirsync` keeps on the medium (`ext2_em_strict`) and any other mount leaves
- * to the cache: an inode is freed by writing it zeroed with its deletion time
+ * The order of writes, from ext2.Readme.md, in which a strict mount writes to
+ * the device (`ext2_em_strict`) and which any other mount leaves to the
+ * cache: an inode is freed by writing it zeroed with its deletion time
  * before its bitmap bit clears, and allocated by setting its bit before it
  * is written and named; a block is allocated in its bitmap before a pointer
  * names it, a pointer block is written before the pointer to it, and

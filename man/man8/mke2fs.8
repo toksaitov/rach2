@@ -97,7 +97,7 @@ refuses is in
 .Xr mount 2 .
 On a volume without a journal with a block size below 4096 it puts each change
 on the disk before the next, as on a mount with
-.Ql sync ,
+.Ql dirsync ,
 so that work with many small files is slow there.
 On a volume with a journal and
 .Ql dir_index

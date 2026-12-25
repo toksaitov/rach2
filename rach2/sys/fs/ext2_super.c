@@ -852,17 +852,23 @@ void ext2_unmount(struct vfs_mount *mnt)
 }
 
 /**
- * Whether the mount puts each metadata write, and each stage of a file's
- * write, on the medium before the next, in the order this driver keeps, as
- * a mount with `sync` or `dirsync` requires. So does one without a journal
- * whose blocks are smaller than the cache's: a write of a buffer takes every
- * block in it along, and two of them may each have to come before the other, so
- * the cache could keep no order between them. Any other mount writes back as
- * Linux's ext2 does: what an operation changes stays dirty in the buffer
- * cache, and reaches the disk, in no promised order, at `sync`, `fsync`,
- * `syncfs`, unmount, the periodic sync of `update` and the cache's eviction;
- * a stop of the kernel or of the power before then can leave the volume in
- * a state the order does not promise, which `e2fsck` repairs.
+ * Whether the mount gives the device each metadata write, and each stage of a
+ * file's write, before the next, in the order this driver keeps, as a mount
+ * with `sync` or `dirsync` requires. A write-through disk has each on its
+ * medium then; a USB stick answers from its own cache and may lose one and
+ * keep a later one when it is pulled, since only the stages of a drain and
+ * the superblock's state are flushed there, as Linux's ext2 flushes none of
+ * these writes (`sync_dirty_buffer`).
+ *
+ * Strict too is a mount without a journal whose blocks are smaller than the
+ * cache's: a write of a buffer takes every block in it along, and two of them
+ * may each have to come before the other, so the cache could keep no order
+ * between them. Any other mount writes back as Linux's ext2 does: what an
+ * operation changes stays dirty in the buffer cache, and reaches the disk, in
+ * no promised order, at `sync`, `fsync`, `syncfs`, unmount, the periodic sync
+ * of `update` and the cache's eviction; a stop of the kernel or of the power
+ * before then can leave the volume in a state the order does not promise,
+ * which `e2fsck` repairs.
  */
 int ext2_em_strict(const struct ext2_mount *em)
 {
@@ -871,8 +877,9 @@ int ext2_em_strict(const struct ext2_mount *em)
 }
 
 /** A barrier of the order: `bcache_sync` of the mount's device on a strict
- * mount, and nothing on one that writes back, whose order is `sync`'s. 0,
- * or -errno. */
+ * mount, which leaves a disk that is not write-through its cache
+ * (`ext2_em_strict`), and nothing on a mount that writes back, whose order is
+ * `sync`'s. 0, or -errno. */
 int ext2_em_sync(struct ext2_mount *em)
 {
     return ext2_em_strict(em) ? bcache_sync(em->dev) : 0;

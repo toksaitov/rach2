@@ -21,7 +21,7 @@
  * wrong checksum of the superblock too, and the mount read-only for good; and
  * `data=ordered`, the one order of a file's data there is. It reads three mount
  * flags: VFS_MS_RDONLY, and VFS_MS_SYNCHRONOUS and VFS_MS_DIRSYNC, either of
- * which puts each metadata write on the medium before the next.
+ * which gives the device each metadata write before the next.
  *
  * A journal that holds changes is replayed first, for a read-only mount too. A
  * volume with a journal is then written through it alone, and one without is
@@ -42,7 +42,7 @@
  * one with a journal whose valid bit is clear. A remount to writable of a
  * volume that its features or its journal keep read-only is -EROFS. A volume
  * without a journal that has blocks below 4096 bytes is written as on a mount
- * with `sync`, each change on the medium before the next.
+ * with `dirsync`, each change on the device before the next.
  *
  * `file_locked` is set: the operations lock each inode on its own
  * (`node_lock`), the mount's allocator apart, and the VFS
