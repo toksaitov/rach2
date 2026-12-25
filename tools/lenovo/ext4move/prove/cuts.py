@@ -55,6 +55,11 @@ for where; do :; done
 [ ! -e CASE/root.img ] || { mkdir -p "$where/nixos" && cp CASE/root.img "$where/nixos/root.ext2"; }
 """
 UMOUNT = "#!/bin/sh\nrm -rf \"$1/nixos\"\n"
+# Its grep, which finds in /proc/filesystems the types that STATE/types has.
+GREP = """#!/bin/sh
+[ "$3" != /proc/filesystems ] || set -- "$1" "$2" STATE/types
+exec PROGRAM "$@"
+"""
 
 
 def run(*argv, **more):
@@ -194,15 +199,18 @@ class Case:
             f"part 0 6 2048 {SIZE // 512} {GUID} Rach2 data\n{more}",
         )
 
-    def boots(self, saved, armed, booted="recovery, from the recovery partition"):
+    def boots(self, saved, armed, booted="recovery, from the recovery partition", types="ext4"):
         """Start the machine: recovery, or the installed system, where the name
-        bootctl is systemd's program and Rach2's has another."""
+        bootctl is systemd's program and Rach2's has another. Its kernel knows
+        the file systems `types`."""
         state, bin_dir = f"{self.dir}/boot", f"{self.dir}/bin"
         for where in (state, bin_dir):
             shutil.rmtree(where, ignore_errors=True)
             os.mkdir(where)
         for name, value in (("saved_entry", saved), ("next_entry", armed), ("booted", booted)):
             write(f"{state}/{name}", value)
+        write(f"{state}/types", f"nodev\tproc\n\t{types}\n")
+        write(f"{bin_dir}/grep", GREP.replace("STATE", state).replace("PROGRAM", shutil.which("grep")))
         ours = "bootctl" if booted.startswith("recovery") else "rach2-bootctl"
         write(f"{bin_dir}/bootctl", "#!/bin/sh\necho \"Unknown command verb '$1'.\" >&2\nexit 1\n")
         write(f"{bin_dir}/{ours}", BOOTCTL.replace("STATE", state))
@@ -384,6 +392,8 @@ def refusals(bench, _, __):
         refuse("would not start recovery")
     case.boots("recovery", "empty (a trial was consumed)", "candidate")
     refuse("not recovery")
+    case.boots("recovery", "absent", types="ext2")
+    refuse("does not read ext4")
     case.boots("recovery", "empty (a trial was consumed)")
     refuse("is not the volume", "in", bench.old_image)
     assert case.disk() == bench.old and not case.number("events"), "something was written"
@@ -407,6 +417,8 @@ def first_step(bench, _, __):
     case.ok("boot", "recovery", says="leads to recovery; it runs candidate")
     case.expect(3, "boot", says="the machine runs candidate, not recovery")
     case.expect(3, "in", bench.new_image, says="the machine runs candidate, not recovery")
+    case.boots("recovery", "absent", types="ext2")
+    case.expect(3, "boot", says="recovery's kernel does not read ext4")
     case.boots("recovery", "absent")
     case.ok("boot")
     assert case.disk() == bench.old and not case.number("events"), "something was written"
