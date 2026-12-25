@@ -1585,8 +1585,11 @@ static void ahci_ask(struct ahci_disk *d)
  * with those the port was brought up with, as Linux's `ata_dev_same_device`
  * does after a reset (drivers/ata/libata-core.c), since another disk may be on
  * the cable by then. A fatal error leaves the command in its slot, and ends it.
+ * So does a COMINIT since the question, which PxSERR.DIAG.X tells: the device
+ * that is there now was not asked, though the one before may have answered.
  * Returns 1 for the same disk, or for any while bring-up has identified none, 0
- * for another, -1 for a refusal or no good answer, and -2 for none yet.
+ * for another, -1 for a refusal, no good answer or a device that is to be asked
+ * anew, and -2 for no answer yet.
  */
 static int ahci_same_disk(const struct ahci_disk *d)
 {
@@ -1595,7 +1598,8 @@ static int ahci_same_disk(const struct ahci_disk *d)
     const volatile uint16_t *w = (const volatile uint16_t *)(const volatile void *)d->logbuf;
     uint32_t i;
 
-    if (d->asked == AHCI_ASK_REFUSED) {
+    if (d->asked == AHCI_ASK_REFUSED ||
+        (ahci_read32(ahci_port_off(d->port, AHCI_PxSERR)) & AHCI_SERR_DIAG_X)) {
         return -1;
     }
     if (ahci_read32(ahci_port_off(d->port, AHCI_PxCI)) & (1u << AHCI_SLOT)) {
@@ -1672,12 +1676,16 @@ static int ahci_port_up(struct ahci_disk *d)
 
 /** Wait for `d`'s port to come back from a reset and its device to say which
  * disk it is, for `*steps` at most, of which at least one is left
- * (`ahci_port_up`). A refusal ends the wait. Returns 0, or -1 with the port
- * `down` or `dead`. */
+ * (`ahci_port_up`). A refusal ends the wait, but for one of a question from
+ * before it, which may be old: the device is asked again. Returns 0, or -1 with
+ * the port `down` or `dead`. */
 static int ahci_port_wait(struct ahci_disk *d, uint32_t *steps)
 {
-    int up = ahci_port_up(d);
+    int before = d->asked, up = ahci_port_up(d);
 
+    if (up < 0 && before) {
+        up = ahci_port_up(d);
+    }
     while (up == 0 && *steps > 1u) {
         --*steps;
         ahci_poll_step();

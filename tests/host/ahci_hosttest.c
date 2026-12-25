@@ -2940,6 +2940,74 @@ static void polled_identify_rows(void)
               p0_resets == 1);
 }
 
+/** Port 0 `down` after a polled command's reset, its IDENTIFY out for a device
+ *  that is mute and no request waiting; NULL when it does not start. */
+static struct ahci_disk *idle_asked_port(uint8_t *buf)
+{
+    struct ahci_disk *d = silent_port(1);
+
+    if (!d) {
+        return NULL;
+    }
+    d->dev.late = ahci_late;
+    on_comreset = device_mute;
+    (void)ahci_run_command(d, ATA_READ_DMA_EXT, 0, 1, buf, 512, 0);
+    CHECK("the reset under a polled command leaves the question out",
+          d->down && d->asked == AHCI_ASK_OUT && p0_resets == 1 && !d->queue_head);
+    issued = 0;
+    return d;
+}
+
+/**
+ * Check a question that was left out while no request waited, so that no look
+ * came. An answer the port's disk gave before another came to the port, which
+ * its COMINIT tells, is not taken for the other's: that one is asked, and
+ * written nothing. A question lost to a disk that began its start anew is asked
+ * again with no reset. A refusal noted long ago does not fail the next polled
+ * command: the disk is asked again and the command runs.
+ */
+static void old_question_rows(void)
+{
+    static uint8_t buf[512];
+    struct ahci_disk *d = idle_asked_port(buf);
+
+    if (!d) {
+        return;
+    }
+    identify_answered();
+    reg[P0 + P_SERR] |= SERR_X;
+    on_command_issued = another_disk;
+    CHECK("the answer of the disk before is not taken for that of another on the port",
+          ahci_run_command(d, ATA_WRITE_DMA_EXT, 0, 1, buf, sizeof(buf), 1) == -EIO && d->dead &&
+              issued == 1 && d->cmdtable[0][2] == ATA_IDENTIFY);
+    d->dead = 0;
+    d->logbuf[2 * AHCI_IDENT_SERIAL] = 0;
+
+    d = idle_asked_port(buf);
+    if (!d) {
+        return;
+    }
+    reg[P0 + P_SERR] |= SERR_X;
+    command_completes = 1;
+    CHECK("a disk that began its start anew is asked again, and the command runs",
+          ahci_run_command(d, ATA_WRITE_DMA_EXT, 0, 1, buf, sizeof(buf), 1) == 0 && !d->down &&
+              issued == 2 && p0_resets == 1 && busy_starts == 0);
+
+    d = idle_asked_port(buf);
+    if (!d) {
+        return;
+    }
+    reg[P0 + P_TFD] = 0x41;
+    reg[P0 + P_IS] |= AHCI_PxIS_TFES;
+    reg[R_IS] |= 1u;
+    ahci_handler(0);
+    command_completes = 1;
+    reg[P0 + P_TFD] = 0x50;
+    CHECK("a refusal of long ago does not fail a command, whose disk is asked again",
+          ahci_run_command(d, ATA_WRITE_DMA_EXT, 0, 1, buf, sizeof(buf), 1) == 0 && !d->down &&
+              issued == 2 && p0_resets == 1);
+}
+
 /**
  * Check a clock that moves on by ten minutes at once, as in a guest whose host
  * slept: the write that was out is given two periods more before the link of a
@@ -3242,6 +3310,7 @@ static void interrupt_rows(void)
     late_refusal_rows();
     late_mute_rows();
     polled_identify_rows();
+    old_question_rows();
     late_jump_rows();
     drain_slow_rows();
     drain_stuck_rows();
