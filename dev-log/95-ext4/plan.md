@@ -610,6 +610,10 @@ Paths and other programs:
 * `getcwd` in a `/proc` or a `/dev/pts` that is mounted at no path, as `fsmount` leaves it until `move_mount`, gives `/` or `/dev/pts` before the path, where Linux says `(unreachable)`. The installed system has it.
 * TinyCC does not look whether its writes succeed. On a full disk it left two programs cut short and ended with status 0 ([upstream.md](upstream.md#tinycc-reports-success-for-a-program-it-could-not-write)). The installed system has it.
 
+KVM:
+
+* When Rach2 is itself a guest on a PC whose processors' time counters disagree, as the testing PC's do by half a microsecond, and its start finds them in step by chance, its KVM calls the clock stable, and the clock of a guest of its own can run back by as much between two processors. Linux does the same. Where its start finds them out of step, a guest is no longer told so. The installed system has both, but it is no guest.
+
 The debug shell:
 
 * `exec` of the debug shell loads a program without its dynamic linker, so a dynamically linked one ends at once with a fault at address 0; a static one, as `/sbin/init` and BusyBox are, runs, and starts any other. The installed system has it.
