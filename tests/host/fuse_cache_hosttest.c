@@ -1232,6 +1232,17 @@ static void refused_with_no_name(void)
     CHECK(fs.kept == file, "takes no name from it");
     fuse_kept_drop(&fs);
 
+    begin(0);
+    serve_entry(TWO_ID, 60);
+    entry.attr.mode = FUSE_MODE_REG | 0644u;
+    CHECK(fuse_lookup(&mnt, root, "g", &made) == 0, "another file");
+    fuse_put(&mnt, made);
+    serve_entry(FILE_ID, 0);
+    CHECK(fuse_rename(&mnt, root, "g", root, "f") == 0, "whose rename to the first's name");
+    refused_at_last();
+    CHECK(file_gone(), "leaves that one none");
+    made = NULL;
+
     links = 2;
     begin(0);
     fuse_put(&mnt, look_up(root, "f", FILE_ID, 60));
