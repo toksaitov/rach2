@@ -132,8 +132,8 @@ int ext2_node_there(struct ext2_mount *em, uint32_t ino)
  * with no lock (`ext2_put_unless_last`), so every change of the count is
  * atomic. The marks beside the count in its word stay (EXT2_REF_MARKS). The
  * caller holds `n` already, or has `n->state_lock`, under which alone the
- * count reaches 0 (`node_unref`) and leaves it (`node_revive`), as Linux's
- * `i_lock` keeps the last count (fs/inode.c:1945).
+ * count reaches 0 (`node_unref_from`) and leaves it (`node_revive`), as
+ * Linux's `i_lock` keeps the last count (fs/inode.c:1945).
  */
 uint32_t ext2_node_ref(struct ext2_node *n, int delta)
 {
@@ -508,14 +508,14 @@ void ext2_node_drop(struct ext2_mount *em, struct ext2_node *n)
     wq_wake_all(&em->node_wq);
 }
 
-static void node_unref(struct ext2_mount *em, struct ext2_node *n, int failed);
+static void node_put(struct ext2_mount *em, struct ext2_node *n, int failed);
 
-/** Drop a hold on `n` that no other holder's unlinked inode depends on, and
- * end the node with the last (`node_unref`): a load that failed, a new
- * inode's, or a hold an operation on names took. */
+/** Drop a hold on `n` as `ext2_put` does, but end no other node that waits on
+ * `em->reap`: a load that failed, a new inode's, or a hold an operation on
+ * names took. */
 void ext2_node_unhold(struct ext2_mount *em, struct ext2_node *n)
 {
-    node_unref(em, n, 0);
+    node_put(em, n, 0);
 }
 
 /** End the N_LOADING of node `n`, held by the caller: N_LIVE for an `rc` of
@@ -1082,7 +1082,9 @@ static int node_store_last(struct ext2_mount *em, struct ext2_node *n)
  * admission. The closer is a writer as that one is, admitted once it has the
  * lock (`ext2_em_enter_node`), and no remount waits for it before; one that ran
  * meanwhile may have stored the node (`ext2_nodes_settle`), so the mark is read
- * then. The caller holds no file lock and is not the gate's owner.
+ * then. Another caller may have removed the file meanwhile too, so the hold
+ * goes as any other does (`node_put`). The caller holds no file lock and is
+ * not the gate's owner.
  */
 static void node_closed_store(struct ext2_mount *em, struct ext2_node *n)
 {
@@ -1098,7 +1100,7 @@ static void node_closed_store(struct ext2_mount *em, struct ext2_node *n)
     if (rc != 0) {
         klog(KLOG_WARN, "ext2", "inode %d: not stored at its last close", (int)n->ino);
     }
-    node_unref(em, n, rc != 0);
+    node_put(em, n, rc != 0);
 }
 
 /**
@@ -1296,11 +1298,36 @@ static int node_unref_from(struct ext2_mount *em, struct ext2_node *n, unsigned 
     return 1;
 }
 
-/** `node_unref_from` whatever the count is. */
-static void node_unref(struct ext2_mount *em, struct ext2_node *n, int failed)
+/**
+ * Drop a hold on `n` whatever the count is, `failed` as for
+ * `node_unref_from`. Every put but the one with no lock ends here.
+ *
+ * The record of a file's shared mappings holds the node twice while it has a
+ * writer, and lets it go at the put that leaves only those two
+ * (`filemap_evict_unlinked`). So a removed file's count is lowered in one step
+ * from the word this put looked at, which says that the file is removed
+ * (EXT2_REF_UNLINKED), and looked at again when it has changed, by a put
+ * beside this one, by the record's or by the call that removes the last name:
+ * of any puts at the same time one finds itself the third. The batch is
+ * drained before that look, since the drain sleeps: a record made meanwhile,
+ * with two other holds given back, leaves the word as it was, and a look from
+ * before the drain would lower it with the record not asked.
+ */
+static void node_put(struct ext2_mount *em, struct ext2_node *n, int failed)
 {
-    while (!node_unref_from(em, n, *(volatile unsigned int *)&n->refs, failed)) {
-    }
+    volatile unsigned int *p = (volatile unsigned int *)&n->refs;
+    unsigned int seen;
+
+    do {
+        seen = *p;
+        if ((seen & EXT2_REF_UNLINKED) && !ext2_file_locks_held() && em->wb && em->wb->count) {
+            (void)ext2_writeback_drain(em);
+            seen = *p;
+        }
+        if ((seen & EXT2_REF_UNLINKED) && (seen & EXT2_REF_HOLDS) == 3) {
+            filemap_evict_unlinked(em->mnt, n->ino, n);
+        }
+    } while (!node_unref_from(em, n, seen, failed));
 }
 
 /**
@@ -1388,38 +1415,15 @@ void ext2_em_reap(struct ext2_mount *em)
  * e2fsck. The last put of a linked inode with a change not yet stored stores
  * it the same way before the node goes, and so does the last but those that
  * only keep the inode's name in memory (`node_closed`).
- *
- * The record of a file's shared mappings holds the node twice while it has a
- * writer, and lets it go at the put that leaves only those two
- * (`filemap_evict_unlinked`). So a removed file's count is lowered in one step
- * from the word this put looked at, which says that the file is removed
- * (EXT2_REF_UNLINKED), and looked at again when it has changed, by a put
- * beside this one, by the record's or by the call that removes the last name:
- * of any puts at the same time one finds itself the third.
  */
 void ext2_put(struct vfs_mount *mnt, void *node)
 {
-    struct ext2_node *n = node;
     struct ext2_mount *em = ext2_em_of(mnt);
-    unsigned int seen;
-    int unlinked;
 
     if (ext2_put_unless_last(mnt, node)) {
         return;
     }
-    for (;;) {
-        seen = *(volatile unsigned int *)&n->refs;
-        unlinked = (seen & EXT2_REF_UNLINKED) != 0;
-        if (unlinked && (seen & EXT2_REF_HOLDS) == 3) {
-            filemap_evict_unlinked(mnt, n->ino, n);
-        }
-        if (unlinked && !ext2_file_locks_held() && em->wb && em->wb->count) {
-            (void)ext2_writeback_drain(em);
-        }
-        if (node_unref_from(em, n, seen, 0)) {
-            break;
-        }
-    }
+    node_put(em, node, 0);
     ext2_em_reap(em);
 }
 

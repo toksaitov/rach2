@@ -10882,12 +10882,160 @@ static void raced_closed_row(void)
           "and the unmount leaves a volume e2fsck finds whole, the directory as memory had it");
 }
 
+/** Give the record of `raced_node`'s mappings a writer, as a shared mapping
+ * does: a handle and a hold of its own, which `filemap_evict_unlinked` lets
+ * go. */
+static void raced_record(struct ext2_node *n)
+{
+    evict_handle = 0;
+    raced_rc = OPS->open(&mnt, n, 2, &evict_handle);
+    OPS->hold(&mnt, n);
+    evict_node = n;
+    evict_calls = 0;
+}
+
+/** Let go of the record `raced_record` made, if no put has, so that a row
+ * that fails unmounts. */
+static void raced_record_end(void)
+{
+    if (evict_handle) {
+        OPS->release(&mnt, evict_handle);
+        OPS->put(&mnt, evict_node);
+        evict_handle = 0;
+    }
+    evict_node = 0;
+}
+
+/**
+ * The last close of a file with a change not stored, made under a directory's
+ * lock, which leaves the file on `em->reap` with the closer's hold. Before that
+ * lock goes another holder maps the file, removes its one name and goes, so the
+ * closer's hold is the third from last when the reap gives it back
+ * (`node_closed_store`), and must let the record go as any put does, or the
+ * file keeps its inode and its block.
+ */
+static void reaped_record_row(void)
+{
+    struct vfs_statfs before, after;
+    struct vfs_stat set;
+    unsigned char data[4096];
+    struct ext2_node *n;
+    int rc;
+
+    wbytes = build_image(wimg, 4096, 128, PROFILE, 16, "tree");
+    use_image(wimg, wbytes);
+    stop_after = -1;
+    n = mount_rw() == 0 && OPS->statfs(&mnt, &before) == 0 ? make_file(mnt.root, "reaped", &rc) : 0;
+    memset(data, 0x3C, sizeof(data));
+    if (!n || write_at(n, data, sizeof(data), 0) != 0 || OPS->sync(&mnt) != 0 ||
+        bcache_invalidate(&dev) != 0) {
+        check(0, "the reaped close's file is made and written, and the cache emptied");
+        unmount_image();
+        return;
+    }
+    memset(&set, 0, sizeof(set));
+    set.mtime_sec = 1000000000;
+    read_fails = 1;
+    rc = OPS->setattr(&mnt, n, VFS_SET_MTIME, &set);
+    read_fails = 0;
+    check(rc != 0 && n->unstored, "a change of the file's times is not stored");
+    OPS->hold(&mnt, n);
+    ext2_name_held(n, 1, 1);
+    OPS->lock_node(&mnt, mnt.root);
+    OPS->put(&mnt, n);
+    check(ext2_em_of(&mnt)->reap == n && (n->refs & EXT2_REF_HOLDS) == 2,
+          "the last close under a directory's lock leaves the file to be stored, still held");
+    OPS->hold(&mnt, n);
+    raced_record(n);
+    ext2_name_held(n, -1, 0);
+    OPS->put(&mnt, n);
+    rc = OPS->unlink(&mnt, mnt.root, "reaped");
+    OPS->put(&mnt, n);
+    check(raced_rc == 0 && rc == 0 && evict_calls == 0 && (n->refs & EXT2_REF_HOLDS) == 3,
+          "the file is mapped and removed, and the closer's hold is left beside the record's two");
+    OPS->unlock_node(&mnt, mnt.root);
+    check(evict_calls == 1 && !evict_handle, "the reap of the closer's hold lets the record go");
+    check(OPS->statfs(&mnt, &after) == 0 && after.bfree == before.bfree &&
+              after.ffree == before.ffree,
+          "so that the file's block and its inode are free at once");
+    raced_record_end();
+    check(unmount_rw() == 0, "and the volume unmounts");
+}
+
+/* The removed file of `drained_record_row`, which two others hold too. */
+static struct ext2_node *drained;
+
+/** The rival of `drained_record_row`, inside the drain of a put of `drained`:
+ * one of its two other holders maps the file, and both give their holds back,
+ * under a directory's lock, so that their puts wait for no drain. */
+static void raced_map(void)
+{
+    raced_record(drained);
+    OPS->lock_node(&mnt, mnt.root);
+    OPS->put(&mnt, drained);
+    OPS->put(&mnt, drained);
+    OPS->unlock_node(&mnt, mnt.root);
+}
+
+/**
+ * A put of a removed file that three hold, with a write of another file, open
+ * still, in the batch: while the put drains that, the removed file gets a
+ * record of its mappings and loses its two other holders. The count is three
+ * again, as before the drain, and the put must look for the record after it.
+ * The rival runs at the drain's own put of the file it wrote.
+ */
+static void drained_record_row(void)
+{
+    struct vfs_statfs before, after;
+    unsigned char data[4096];
+    void *other = 0, *open = 0;
+    int rc;
+
+    wbytes = build_image(wimg, 4096, 128, PROFILE, 16, "tree");
+    use_image(wimg, wbytes);
+    stop_after = -1;
+    drained = mount_options(0, "") == 0 ? make_file(mnt.root, "drained", &rc) : 0;
+    other = drained ? make_file(mnt.root, "other", &rc) : 0;
+    memset(data, 0x3C, sizeof(data));
+    if (!other || OPS->sync(&mnt) != 0 || OPS->statfs(&mnt, &before) != 0 ||
+        write_at(drained, data, sizeof(data), 0) != 0 || OPS->sync(&mnt) != 0 ||
+        OPS->open(&mnt, other, 2, &open) != 0) {
+        check(0, "the drained put's files are made and one is written");
+        unmount_image();
+        return;
+    }
+    OPS->hold(&mnt, drained);
+    OPS->hold(&mnt, drained);
+    evict_handle = 0;
+    check(OPS->unlink(&mnt, mnt.root, "drained") == 0 &&
+              OPS->write(&mnt, open, data, sizeof(data), 0) == sizeof(data) &&
+              ext2_batch_pending(ext2_em_of(&mnt)) && (drained->refs & EXT2_REF_HOLDS) == 3,
+          "a removed file has three holders, and the batch a write of another");
+    raced_node = other;
+    raced_rival = raced_map;
+    atomic_host_before = raced_before;
+    OPS->put(&mnt, drained);
+    atomic_host_before = 0;
+    check(!raced_rival && raced_rc == 0, "the file is mapped, and the others go, inside the drain");
+    check(evict_calls == 1 && !evict_handle, "and the put lets the record go all the same");
+    raced_rival = 0;
+    raced_record_end();
+    check(OPS->statfs(&mnt, &after) == 0 && after.bfree + 1 == before.bfree,
+          "so that the other file's block alone is taken");
+    OPS->release(&mnt, open);
+    OPS->put(&mnt, other);
+    check(unmount_rw() == 0 && e2fsck_clean(wimg), "and the volume is clean");
+}
+
 /** The rows of a put whose count another holder changed and put back between
- * the put's look and its step. */
+ * the put's look and its step, and of the puts that must look for the record
+ * of a removed file's mappings after others went. */
 static void raced_put_rows(void)
 {
     raced_record_row();
     raced_closed_row();
+    reaped_record_row();
+    drained_record_row();
 }
 
 /**
