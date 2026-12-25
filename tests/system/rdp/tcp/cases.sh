@@ -150,6 +150,7 @@ PASS_A=rdp-test-$$-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
 # to LINK changes the link, as rdp-relay.c lists.
 slow_link() {
     LINK=$C/link
+    : >"$C/relay.log"
     "$BIN/rdp-relay" "$PORT" "$1" "$2" "$LINK" ${3:+"$3"} 2>"$C/relay.log" &
     RELAY=$!
     i=0
@@ -212,8 +213,11 @@ cred() {
 
 # start_server: rdpd on the loopback, or at HOST in the network namespace
 # SERVER_NS, at a port the kernel chooses, with the case's run directory RUN,
-# and with UDP and the clipboard's ways as the case wants them.
+# and with UDP and the clipboard's ways as the case wants them. The log is
+# emptied before the start, so that the port is never read from the lines of
+# the case's server before.
 start_server() {
+    : >"$C/rdpd.log"
     # shellcheck disable=SC2086
     ${SERVER_NS:+ip netns exec $SERVER_NS} env -u HOME "$BIN/rdpd" -c "$W/cert.pem" \
         -k "$W/key.pem" -a "$HOST" -p 0 -f "$C/creds" -r "$RUN" -P "$C/rdpd.pid" -U "$UDP" \
@@ -612,9 +616,12 @@ case_suspended_acks() {
     fi
 }
 
+# The click after the keys shows that the desktop has them: a connection's
+# process killed before it read them all would take the rest with it.
 case_reconnect_automatic() {
     serve || return 1
     probe auto.log /auto-reconnect -e "frame" -e "key 0x25 0x12 0x12 0x19" \
+        -e "click 300 300" -e "pixel 300 300 e03030" \
         -e "run kill -9 \$(sed -n 's/^rdpd: connection \([0-9]*\): from.*/\1/p' $C/rdpd.log | tail -1)" \
         -e "reconnected 30000" -e "frame" -e "$CTRL_C" -e "expect-clip keep" ||
         why "the client did not come back to its work; see auto.log" || return 1
@@ -657,9 +664,12 @@ case_logout() {
     [ "$(sessions | wc -l)" -eq 2 ] || why "no second session was started"
 }
 
+# The key has reached the desktop before the kill, as in
+# case_reconnect_automatic.
 case_connection_killed() {
     serve || return 1
     probe killed.log "" -e "frame" -e "key 0x1e" \
+        -e "click 300 300" -e "pixel 300 300 e03030" \
         -e "run kill -9 \$(sed -n 's/^rdpd: connection \([0-9]*\): from.*/\1/p' $C/rdpd.log | tail -1)" \
         -e "end" || why "the client did not see its connection end; see killed.log" || return 1
     kill -0 "$RDPD" 2>/dev/null || why "rdpd died with the connection" || return 1
