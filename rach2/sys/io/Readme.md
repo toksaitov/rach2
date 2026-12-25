@@ -114,7 +114,7 @@ A device is known by the node it was opened through (`inotify_desc_file`), in `/
 
 * Five backings report `POLLPRI`: a TCP socket with urgent data; a table of mounts in `/proc` (`/proc/mounts`, `/proc/PID/mounts` and `/proc/PID/mountinfo`) once its namespace's mounts change, as Linux's mounts_poll does; `/dev/kmsg` when the kernel log has passed its reader; a pseudoterminal master in packet mode with status pending; and a V4L2 device once it is gone. On any other file a wait for `POLLPRI` alone ends only at its timeout or a signal.
 * A node of `/proc` or `/sys` can be watched with inotify and reports nothing, and a device node reports only its opens and closes.
-* A watch added to a removed file, through a descriptor still open on it, ends at the last close on ext2 alone. On a tmpfs, which gives no inode number twice, it stays and reports nothing more. FAT, exFAT and KRFFS number a file by its place on the volume, and there it reports on the next file that gets the place.
+* A watch added to a removed file, through a descriptor still open on it, ends at the last close on ext2 alone. On a tmpfs, which gives no inode number twice, and on FAT and exFAT, which give a removed file that is open a number of its own, it stays and reports nothing more. KRFFS numbers a file by its place on the volume, and there it reports on the next file that gets the place.
 
 ## Tests
 
