@@ -835,7 +835,10 @@ int swap_reclaim(uintptr_t phys, int *freed)
  * as `reclaim_settle` settles it, one an entry still maps as
  * `swap_cache_exclusive` leaves it, and a page of a file in memory goes to
  * the writer (`swap_unmapped`). One whose slot no entry names leaves the
- * cache.
+ * cache. The entry that reclaim left may have gone since, in an exit or an
+ * munmap, whose `swap_unmapped` passes a marked frame over, so the reverse
+ * map is asked again once the mark is gone, under the same hold of the lock:
+ * on no page list and not on the ring, the frame would stay until a fault.
  */
 uint32_t swap_unmap_flushed(uintptr_t phys, int unmapped)
 {
@@ -850,6 +853,7 @@ uint32_t swap_unmap_flushed(uintptr_t phys, int unmapped)
     s = _cache_slot[f];
     if (s) {
         _cache_state[f] &= (uint8_t)~SC_READING;
+        unmapped = unmapped || !rmap_mapped(phys);
         if (_cache_state[f] & SC_DROP) {
             cache_remove(f);
             drop = 1;

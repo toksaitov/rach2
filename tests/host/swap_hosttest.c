@@ -22,7 +22,9 @@
  * read from swap, which is about to put it in the cache for another slot. Each
  * time the frame must stay out of the cache with its slot free, and the new
  * owner must keep its one reference. A page nobody touches meanwhile is
- * freed, with its slot in use until its entry goes.
+ * freed, with its slot in use until its entry goes. So is a page that two
+ * programs map when the one whose entry reclaim could not take ends before
+ * the batch's flush, and one that it still maps stays in the cache.
  *
  * Returns 0 when every row passes, 1 otherwise.
  */
@@ -48,6 +50,7 @@ static int failures;
 static uint32_t refs[FRAMES];
 static uint16_t map[SLOTS];
 static int entry;       /* the page's entry maps it */
+static int kept;        /* a second entry maps it, which reclaim cannot take */
 static int batched;     /* reclaim has an unmap batch open */
 static int entry_goes;  /* the entry that names the slot goes as soon as it does */
 static int flush_goes;  /* or as the flush's settling wakes the faults that wait */
@@ -170,13 +173,26 @@ int rmap_unmap_as(uintptr_t phys,
     } else {
         frame_give();
     }
-    return RMAP_UNMAPPED;
+    return kept ? RMAP_BUSY : RMAP_UNMAPPED;
 }
 
 uint32_t rmap_mapcount(uintptr_t phys)
 {
     (void)phys;
-    return (uint32_t)entry;
+    return (uint32_t)(entry + kept);
+}
+
+int rmap_mapped(uintptr_t phys)
+{
+    return rmap_mapcount(phys) != 0;
+}
+
+/** The program whose entry reclaim could not take ends. */
+static void kept_goes(void)
+{
+    kept = 0;
+    swap_unmapped(PHYS); /* as the reverse map does with the last entry */
+    frame_unref(PHYS);
 }
 
 int unmap_batch_room(void)
@@ -255,7 +271,7 @@ static void row(void)
     refs[PAGE] = 1;
     entry = anon = 1;
     out = 0;
-    batched = entry_goes = flush_goes = given = 0;
+    kept = batched = entry_goes = flush_goes = given = 0;
     host_spin_hook = NULL;
 }
 
@@ -308,6 +324,25 @@ int main(void)
     check(swap_unmap_flushed(PHYS, 1) == 0,
           "one whose entry goes as the flush is done is not freed twice");
     check_given();
+
+    row();
+    batched = kept = 1;
+    refs[PAGE] = 2;
+    check(swap_reclaim(PHYS, &freed) == RMAP_BUSY && freed == 0 && swap_cache_has(PHYS),
+          "a page that a second program maps waits in the cache for the flush");
+    kept_goes();
+    check(swap_unmap_flushed(PHYS, 0) == 1 && refs[PAGE] == 0 && !swap_cache_has(PHYS),
+          "and is freed at the flush when that program has ended by then");
+    check(out != 0 && swap_areas[0].inuse == 1, "with its slot in use, which its entry names");
+    entry_free();
+    check(swap_areas[0].inuse == 0, "until that entry goes too");
+
+    row();
+    batched = kept = 1;
+    refs[PAGE] = 2;
+    (void)swap_reclaim(PHYS, &freed);
+    check(swap_unmap_flushed(PHYS, 0) == 0 && refs[PAGE] == 2 && swap_cache_has(PHYS),
+          "and stays in the cache while the second program still maps it");
 
     if (failures) {
         dprintf(2, "swap-hosttest: result: fail: %d rows\n", failures);

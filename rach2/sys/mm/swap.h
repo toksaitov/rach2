@@ -218,7 +218,8 @@ int swap_cache_add(uintptr_t phys, swap_slot_t *s, int batched);
  * Settle the frame `phys` of the swap cache, which a reclaim marked while
  * its entries went and added to its unmap batch (paging.h), once the batch's
  * flush has dropped every processor's translations of it: `unmapped` is 1
- * when no entry maps it after. The mark goes and a fault waiting for it
+ * when reclaim left no entry that maps it, and one that it left and that has
+ * gone since makes no difference. The mark goes and a fault waiting for it
  * goes on. Returns 1 when the frame was freed. The caller has no batch open.
  */
 uint32_t swap_unmap_flushed(uintptr_t phys, int unmapped);
