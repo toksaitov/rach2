@@ -271,7 +271,7 @@ components: harness-kernel busybox check-busybox check-dropbearmulti check-libc 
 # runs, and have no target here. The case of 8 MiB boots the recovery kernel
 # with an image of its own: the recovery manifest less the Wi-Fi programs,
 # mke2fs and resize2fs, none of which runs before the kernel refuses the
-# machine, in 5 MiB. Both kernels end past 8 MiB, so the loader's entry
+# machine, in 6 MiB. Both kernels end past 8 MiB, so the loader's entry
 # refuses the machine; a kernel that ended below it would leave the image past
 # the end of memory and less than the 1 MiB the memory report requires the
 # kernel to manage. The copy keeps the manifest's name, by which
@@ -283,7 +283,7 @@ $(IMAGES_DIR)/memory-test.recovery.krffs: $(RECOVERY_IMAGE) krffs/manifests/rach
 	    -e '/ build\/vendor\/libnl\//d' -e '/ build\/vendor\/openssl\//d' \
 	    -e '/ build\/vendor\/e2fsprogs\/mke2fs$$/d' -e '/ build\/vendor\/e2fsprogs\/resize2fs$$/d' \
 	    krffs/manifests/rach2-recovery.manifest > $(@D)/memory-test/rach2-recovery.manifest
-	$(MKIMAGE) $(@D)/memory-test/rach2-recovery.manifest $@ 5
+	$(MKIMAGE) $(@D)/memory-test/rach2-recovery.manifest $@ 6
 # `tests/run pools`: many pipes, ptys, sockets and processes live at once,
 # and the kernel heap back where it started after a thousand each of pipes,
 # ptys and sockets (see tests/poolprobe.c), and sockets beside a read tree
