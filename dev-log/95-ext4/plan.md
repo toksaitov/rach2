@@ -599,7 +599,7 @@ Files and disks:
 
 | What could go wrong | What holds now | Commits |
 |---|---|---|
-| The card in a USB reader could be written over with another card's data | A unit whose card was changed, or taken out, takes no more reads and writes, and the new card comes as a new disk. A hard disk behind USB goes on | `8ce67a8459`, `4d1c2e3c0b`, `76663f6c02`, `eae2b5b5e2`, `2e0c459fcb` |
+| The card in a USB reader could be written over with another card's data | A unit whose card was changed, or taken out, takes no more reads and writes, also when the answer that told of it was lost in the transfer, and the new card comes as a new disk. A hard disk behind USB goes on | `8ce67a8459`, `4d1c2e3c0b`, `76663f6c02`, `eae2b5b5e2`, `2e0c459fcb`, `13a26b651c` |
 | An `fsync` could be answered though a USB stick had lost the data | The stick's requests fail, the program hears of it, and the stick comes as a new disk. When the stick tells of the loss only later, with another command, the next `fsync` fails | `4d08a4f543`, `4b29a1fbc1` |
 | The first `fsync` on a USB stick that refuses to tell whether it is write-protected could be answered as done though the stick had not carried it out | The stick is asked why it refused before it is used, and a flush counts as done only by an answer of its own | `2e0c459fcb` |
 | A USB hard disk that had stopped its motor could fail each request until it ran again, and its volume became read-only with what was not yet written lost | A request waits 30 seconds for the disk to become ready, and a disk that waits to be started is started | `2e0c459fcb` |
