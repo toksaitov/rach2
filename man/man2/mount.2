@@ -72,7 +72,7 @@ and
 .Cm workdir=
 with separate directories on one writable mount.
 A mount with only lower directories is read-only.
-The upper and work directories must be on ext2 or tmpfs.
+The upper and work directories must be on ext2, ext3, ext4 or tmpfs.
 A file is copied into the upper layer before a write, and a whiteout
 hides the same name in lower layers.
 .Pp
@@ -88,11 +88,13 @@ makes an open of a device node on the mount return
 .Dv MS_SYNCHRONOUS
 and
 .Dv MS_DIRSYNC
-make ext2 put each metadata write on the medium before the next, with a
-flush of the disk's cache, in an order that a stop between two writes
-leaves repairable without losing a file's data; without them ext2 writes
-back as Linux's does.
-A change of a directory's entries, and a block a directory or a symbolic
+make ext2, ext3 and ext4 put each metadata write on the medium before the
+next, with a flush of the disk's cache, in an order that a stop between two
+writes leaves repairable without losing a file's data.
+Without them a volume with a journal keeps what the calls of some five seconds
+change together, and a stop leaves all of it or nothing.
+A volume without a journal then writes back as Linux's ext2 does.
+There a change of a directory's entries, and a block a directory or a symbolic
 link takes, are written to the device during the call that makes them, as
 is the directory's inode where the call's next step depends on it, such
 as a rename's new name in a block the directory just took: the device has

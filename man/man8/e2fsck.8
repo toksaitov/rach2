@@ -160,7 +160,8 @@ An option's argument follows an equals sign.
 Require extended attribute block version 1 or 2; the default is 2.
 .It Ql journal_only
 Replay the journal if needed, without further checks or repairs.
-An ext2 volume has no journal.
+An ext2 volume has no journal; on one of ext3 or ext4 this is what a mount
+does first.
 .It Ql fragcheck
 Report discontiguous file blocks during pass 1.
 .It Ql discard
