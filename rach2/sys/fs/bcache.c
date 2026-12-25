@@ -740,6 +740,7 @@ static void set_clean(struct bbuf *b)
     b->need = 0;
     b->mixed = 0;
     b->owed = 0;
+    b->after_names = 0;
     waits_clear(b);
     ndirty--;
     dirty_unlink(b);
@@ -1818,10 +1819,11 @@ static int follows_classes(const struct bbuf *b)
 }
 
 /** Whether `b` may wait by orders (`bcache_order_after`): an older image of
- * its block is not yet written, or it keeps waits, met or not. */
+ * its block is not yet written, or it keeps waits, met or not, or is to follow
+ * the directories' blocks the disk has answered (`bcache_after_names`). */
 static int ordered(const struct bbuf *b)
 {
-    return b->older != 0 || (b->waits && b->waits->n > 0);
+    return b->older != 0 || b->after_names || (b->waits && b->waits->n > 0);
 }
 
 /** Whether `b` may wait for other dirty blocks before its write, by the
@@ -2619,7 +2621,9 @@ static int firsts_only(struct bbuf *const *run, int n)
  * before `b` (`class_precedes`), or went dirty at or before `b`'s last
  * mark in writes of more than one class, or one of `b`'s orders names it
  * at a count no earlier than the least mark at which `e`'s writes went
- * dirty. An earlier write of `b`'s own block is not needed: `b`'s write
+ * dirty, or it is a directory's, or was in one of its writes, and `b` is to
+ * follow those that went dirty before its last mark (`bcache_after_names`).
+ * An earlier write of `b`'s own block is not needed: `b`'s write
  * takes its place. Nor is a write that went dirty after the count an order
  * names: the block as it stood at that count went to the device in an earlier
  * write, which a flush has covered, or which is in the list with that write's
@@ -2635,6 +2639,9 @@ static int needs_unflushed(const struct bbuf *b, const struct unflushed *e)
     }
     if (follows_classes(b) &&
         (e->mixed ? e->c.dirtied <= b->touched : class_precedes(&e->c, b, block_last(b)))) {
+        return 1;
+    }
+    if (b->after_names && (e->mixed || e->c.entry) && e->c.dirtied <= b->touched) {
         return 1;
     }
     for (i = 0; b->waits && i < b->waits->n; i++) {
@@ -5113,6 +5120,23 @@ void bcache_dirty_entry(struct bbuf *b)
     wb_give();
 }
 
+/* A release reads the mark under `cache_spin` alone (`write_barred`), so it is
+ * set under both locks, as `set_clean` clears it. */
+void bcache_after_names(struct bbuf *b)
+{
+    uint32_t flags;
+
+    if (!b || b->holder != caller_pid()) {
+        k_panic("bcache: hold rule: an order of a buffer by a process that does not hold it");
+        return;
+    }
+    wb_take();
+    flags = cache_lock();
+    b->after_names = b->dirty;
+    cache_unlock(flags);
+    wb_give();
+}
+
 /* The mark is `wb_lock`'s, and the dirty bit both locks', as in `mark`.
  * Nothing waits for an `after` by the classes, and a block that orders
  * name, or that keeps an image, is left, so no wait is cut short. */
@@ -5288,6 +5312,7 @@ static void version_keep(struct bbuf *b, struct bbuf *v)
     v->level = b->level;
     v->entry = b->entry;
     v->only = b->only;
+    v->after_names = b->after_names;
     v->dirtied = b->dirtied;
     v->touched = b->touched;
     v->waits = b->waits;

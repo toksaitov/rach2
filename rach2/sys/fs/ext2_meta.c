@@ -775,7 +775,7 @@ static void bytes_take(struct write_bytes *from, uint8_t *to, uint32_t len)
 static int write_run(struct ext2_mount *em, uint32_t owner, uint64_t off, struct write_bytes *from,
                      uint32_t len, int sync)
 {
-    int level = (sync >> 4) & 15, kind = (sync >> 8) & 15;
+    int level = (sync >> 4) & 15, kind = (sync >> 8) & 15, names = sync & WRITE_AFTER_NAMES;
     int logged = em->journal && !file_data(owner, level, kind);
     int rc = 0;
 
@@ -831,6 +831,9 @@ static int write_run(struct ext2_mount *em, uint32_t owner, uint64_t off, struct
             ext2_data_mark(em, b, at, take, owner);
         } else {
             rc = write_mark(em, b, owner, sync, level, kind);
+            if (names) {
+                bcache_after_names(b);
+            }
         }
         bcache_release(b);
         if (rc == 0 && later) {

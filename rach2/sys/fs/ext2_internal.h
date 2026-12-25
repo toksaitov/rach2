@@ -625,6 +625,10 @@ struct ext2_dir_handle {
  * kind's rule (`read_failed`), so that a failed read is logged and reported
  * as the read primitive's of that kind is. */
 #define WRITE_KIND(kind)   ((kind) << 8)
+/* Added to the above for a pointer block of a file that has lost its last name,
+ * on a mount that writes back: the block goes to the medium after the removal,
+ * which is on the device by then (`bcache_after_names`). */
+#define WRITE_AFTER_NAMES  (1 << 12)
 
 /*
  * The file-write batch's limits: the bytes it takes, its data and metadata

@@ -225,14 +225,20 @@ static int punch_fits(struct punch_walk *w, uint64_t slot_at, int level, uint32_
     return 1;
 }
 
-/** Clear the pointer at byte `slot_at` of a pointer block of inode `ino`,
- * dirtied `first`: 0, PUNCH_STUCK when the block cannot be read again for the
- * clear on a mount that has not failed, which the write funnel reported
- * (READ_RECLAIM), or -errno. */
-static int punch_clear(struct ext2_mount *em, uint32_t ino, uint64_t slot_at)
+/** Clear the pointer at byte `slot_at` of a pointer block of `n`, dirtied
+ * `first`. When `n` has lost its last name on a mount that writes back, the
+ * removal goes to the medium before the block (WRITE_AFTER_NAMES), so that a
+ * loss of power never leaves the name on a file whose pointers are gone:
+ * Linux's `ext2_free_branches` clears them in memory alone and forgets the
+ * block (fs/ext2/inode.c:1146-1162 in Linux 6.18.67). 0, PUNCH_STUCK when the
+ * block cannot be read again for the clear on a mount that has not failed,
+ * which the write funnel reported (READ_RECLAIM), or -errno. */
+static int punch_clear(struct ext2_mount *em, const struct ext2_node *n, uint64_t slot_at)
 {
     uint8_t zero[4] = {0, 0, 0, 0};
-    int rc = ext2_write_owned(em, ino, slot_at, zero, 4, WRITE_FIRST | WRITE_KIND(READ_RECLAIM));
+    int names = n->unlinked && !ext2_em_strict(em) ? WRITE_AFTER_NAMES : 0;
+    int rc = ext2_write_owned(em, n->ino, slot_at, zero, 4,
+                              WRITE_FIRST | WRITE_KIND(READ_RECLAIM) | names);
 
     return rc == -EIO && !ext2_failed(em) ? PUNCH_STUCK : rc;
 }
@@ -264,7 +270,7 @@ static int punch_refused(struct punch_walk *w, uint32_t *slot, uint64_t slot_at,
     if (!punch_fits(w, slot_at, level, 0)) {
         return PUNCH_FULL;
     }
-    rc = slot_at != 0 ? punch_clear(w->em, w->n->ino, slot_at) : 0;
+    rc = slot_at != 0 ? punch_clear(w->em, w->n, slot_at) : 0;
     if (rc != 0) {
         return rc;
     }
@@ -368,7 +374,7 @@ static int punch_level(struct punch_walk *w, uint32_t *slot, uint64_t slot_at, i
     if (list->count == list->cap || !punch_fits(w, slot_at, level, b)) {
         return PUNCH_FULL;
     }
-    rc = slot_at != 0 ? punch_clear(em, n->ino, slot_at) : 0;
+    rc = slot_at != 0 ? punch_clear(em, n, slot_at) : 0;
     if (rc != 0) {
         return rc;
     }

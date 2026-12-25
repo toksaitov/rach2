@@ -133,6 +133,10 @@ struct bbuf {
     uint64_t need;              /* the latest mark an order waits for in this
                                  * buffer's bytes, or 0 (`bcache_change`) */
     struct bcache_waits *waits; /* the orders it waits for, or NULL */
+    int after_names;            /* the disk is flushed before it while the disk
+                                 * alone has a directory's block written before
+                                 * its last mark (`bcache_after_names`); clear
+                                 * while clean */
     uint32_t seen;              /* the last look along a block's way that met
                                  * it (bcache.c, `way_level`) */
     uint32_t kept;              /* the sectors, a bit each from the lowest, that
@@ -465,6 +469,19 @@ int bcache_order_slot(block_device_t *dev, uint64_t blk, uint64_t owner);
 /** End the orders the caller's operation asked for (`bcache_order_after`):
  * its later changes wait for none of them. The waits already made stay. */
 void bcache_order_end(void);
+
+/**
+ * Have the held, dirty `b` reach the medium after every change of a directory
+ * that the device has: before a write of `b`, by any path, a disk that keeps a
+ * cache is flushed while it has there a directory's block
+ * (`bcache_dirty_entry`) that went dirty before `b`'s last mark. For a pointer
+ * block that a file system clears once `bcache_sync_block_ordered` has put the
+ * removal of the file's name on the device: such a block takes no order, since
+ * the blocks that name it wait for it. This asks for no write of another block,
+ * so no two blocks can wait for each other by it. It ends with the write of
+ * `b`. Nothing for a clean buffer. Panics when the caller does not hold `b`.
+ */
+void bcache_after_names(struct bbuf *b);
 
 /**
  * Make ready the held buffer `b`, of a block that carries orders, for a

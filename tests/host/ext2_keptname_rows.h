@@ -135,17 +135,16 @@ static int kept_whole(void)
  * and the second its last, kept back too but for a file with a pointer
  * block, and a new file that takes its inode and blocks: no
  * state has a name on the inode cleared, on the new file or on a file cut
- * short. One with a pointer block is judged at stops of the kernel alone: its
- * pointers are cleared after the names' removals with no flush between, so a
- * power cut may leave a name and the pointers cleared, kept back or not.
+ * short. With `stops` the states are those of a stop of the kernel.
  */
-static void kept_last_row(uint32_t bytes)
+static void kept_last_row(uint32_t bytes, int stops)
 {
     void *a = 0, *b = 0, *f = 0;
-    int rc, made, err;
+    int rc, made, err, pointers = bytes > 12 * 4096;
 
     kept_bytes = bytes;
-    newname_stops = bytes > 12 * 4096;
+    newname_stops = stops;
+    newname_freed = pointers;
     if (flush_row_mount()) {
         a = newname_dir(mnt.root, "a", "/a");
         b = newname_dir(mnt.root, "b", "/b");
@@ -161,15 +160,17 @@ static void kept_last_row(uint32_t bytes)
         check(rc == 0 && OPS->unlink(&mnt, a, "x") == 0 && writes_made == made,
               "the removal of one writes nothing");
         check(rc == 0 && OPS->unlink(&mnt, b, "x") == 0 &&
-                  (newname_stops ? writes_made >= made + 2 : writes_made == made),
+                  (pointers ? writes_made >= made + 2 : writes_made == made),
               "that of its last writes both, or nothing where the free follows it");
         check(newname_file(b, "new", 1) == 0 && OPS->sync(&mnt) == 0, "a new file made and synced");
         newname_put_dir(b);
         newname_put_dir(a);
     }
-    newname_judge(kept_whole, newname_stops ? "no stop leaves a name on a file cut short"
-                                            : "no state has a name on a freed or a later inode");
+    newname_judge(kept_whole, stops      ? "no stop leaves a name on a file cut short"
+                              : pointers ? "no state has a name on a file cut short"
+                                         : "no state has a name on a freed or a later inode");
     newname_stops = 0;
+    newname_freed = 0;
 }
 
 /**
@@ -313,9 +314,14 @@ static void kept_lost_row(uint32_t bytes, int how, int pending, const char *what
     newname_freed = 0;
 }
 
-/** The rows of a name that goes from a file the file-write batch holds. */
+/** The rows of a name that goes from a file with a pointer block, and from one
+ * the file-write batch holds. */
 static void kept_lost_rows(void)
 {
+    kept_last_row(KEPT_BYTES, 0);
+    kept_lost_row(KEPT_BYTES, LOST_LAST, 0, "a file with a pointer block is removed whole");
+    kept_lost_row(KEPT_BYTES, LOST_OPEN, 0, "and so when it is closed after its removal");
+    kept_lost_row(KEPT_BYTES, LOST_OVER, 0, "and replaced whole");
     kept_lost_row(4096, LOST_OPEN, 1, "a file with a write in the batch is removed whole");
     kept_lost_row(4096, LOST_OVER, 1, "and replaced whole while the batch has a write");
     kept_lost_row(4096, LOST_ONE, 1, "and keeps a count for each name it has");
@@ -749,8 +755,8 @@ static void kept_other_block_row(void)
 static void kept_rows(void)
 {
     kept_links_row();
-    kept_last_row(4096);
-    kept_last_row(KEPT_BYTES);
+    kept_last_row(4096, 0);
+    kept_last_row(KEPT_BYTES, 1);
     kept_lost_rows();
     kept_count_row();
     kept_fsync_row();

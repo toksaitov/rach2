@@ -830,6 +830,12 @@ void bcache_dirty_entry(struct bbuf *buffer)
     bcache_dirty(buffer);
 }
 
+/** Nothing: the model writes nothing to a device, so every order holds. */
+void bcache_after_names(struct bbuf *buffer)
+{
+    (void)buffer;
+}
+
 /** Keep the order: the model writes nothing to a device, so every order
  * holds. */
 int bcache_order_after(block_device_t *dev, uint64_t blk)
