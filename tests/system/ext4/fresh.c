@@ -17,6 +17,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -344,17 +345,17 @@ static long look_at(const char *name, int way, char *buf, long len)
     return n < 0 ? 0 : n;
 }
 
-/** Fail unless each record of the `n` bytes `buf` of file `id` is its own or
- * zeros. */
+/** Fail unless each of the `n` bytes `buf` of file `id` is zero or the one its
+ * record has there. A store into a mapped page is seen as it goes on, so a
+ * record may have come in part. */
 static void own_only(const char *buf, long n, unsigned id, const char *name, int way)
 {
-    static const char zeros[RECORD];
-    char own[16];
+    static char own[WIDE * CHUNK];
     long at;
 
-    snprintf(own, sizeof(own), "a.%06x ", id);
-    for (at = 0; at + RECORD <= n; at += RECORD) {
-        if (memcmp(buf + at, zeros, RECORD) != 0 && memcmp(buf + at, own, strlen(own)) != 0)
+    records(own, id, 1, 0, sizeof(own));
+    for (at = 0; at < n; at++) {
+        if (buf[at] != 0 && buf[at] != own[at])
             fail("%s shows another user bytes not its own at %ld, read by way %d: %.31s", name, at,
                  way, buf + at);
     }
@@ -379,15 +380,19 @@ static void stranger(struct look *look)
     }
 }
 
-/** Wait until the stranger has read the files through as they are now, and have
- * the journal commit. */
-static void looked(const struct look *look)
+/** Wait until the stranger `pid` has read the files through as they are now,
+ * and have the journal commit. The stranger may not power the guest off, so
+ * what it finds ends the run here. */
+static void looked(const struct look *look, pid_t pid)
 {
     const struct timespec nap = {0, 100000};
     unsigned long from = look->done;
 
-    while (look->done < from + 2)
+    while (look->done < from + 2) {
+        if (waitpid(pid, NULL, WNOHANG) != 0)
+            fail("the reader has ended");
         nanosleep(&nap, NULL);
+    }
     commit();
 }
 
@@ -527,7 +532,7 @@ void stranger_load(void)
         look->last = f.id;
         for (step = 0; step < 3; step++) {
             strange_step(&f, step);
-            looked(look);
+            looked(look, pid);
         }
         require(close(f.fd) == 0, f.name);
     }
