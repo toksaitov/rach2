@@ -374,7 +374,7 @@ static void ata_settle(const struct ata_channel *ch)
  * the owner's command notes them in `end` for the owner, since the command
  * written next clears them and may leave its own. A wait for the owner's end
  * answers what that look noted, or is that look. A command has ended well only
- * with DRDY set, as libata's `ata_ok` asks (include/linux/libata.h): a drive
+ * with DRDY set, as libata's `ata_ok` asks (include/linux/ata.h): a drive
  * that has gone leaves a bus that can read as 0, with no error bit. The
  * channel's lock is held, but at the probe.
  */
