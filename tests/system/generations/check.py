@@ -5,7 +5,8 @@ The cases run the real system of default.nix, with systemd as process 1, on a
 disposable installed machine in QEMU: a copy of the installer's test disk,
 which has GRUB, the recovery system and the small metal root that stands in
 for the GNU root, with a data partition after it that holds the store with the
-generation g1, its profile, the homes and the root image. A case installs the
+generation g1, its profile, the homes and the root image. The three volumes are
+ext4, but for the trial's, which are ext2. A case installs the
 image from the metal root as nix/Readme.md tells a person to, fetches the other
 generations from a binary cache that tools/nix/server.py serves on this host,
 and switches, rolls back and cuts the power at the console, as a person would.
@@ -65,6 +66,9 @@ import server  # noqa: E402  pylint: disable=wrong-import-position
 e2fsprogs_path.add()
 BUILD = os.path.join(REPO, "build/x86_64")
 BASE_DISK = os.path.join(BUILD, "images/installer-test.disk")
+# The disk's metal root, which is ext2 there, as ext4.
+METAL_ROOT = os.path.join(BUILD, "images/installer-root.ext4")
+EXTPROFILE = os.path.join(REPO, "tools/image/extprofile.sh")
 NIX_INIT = os.path.join(BUILD, "nix-init/nix-init")
 E2FSCK = os.path.join(BUILD, "vendor/e2fsprogs/e2fsck")
 E2FSCK_CONF = os.path.join(REPO, "vendor/e2fsprogs/e2fsck.conf")
@@ -72,9 +76,8 @@ PASSWORD = os.path.join(REPO, "krffs/rach2_demo_password")
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The files that a disk is made from or by, beside its generation, and the
 # file of a prepared directory, written last, that says what it holds.
-INPUTS = (BASE_DISK, NIX_INIT, E2FSCK, E2FSCK_CONF, os.path.join(REPO, "nix/boot/stage.sh"),
-          os.path.join(REPO, "nix/boot/mkroot.sh"),
-          os.path.join(REPO, "tools/image/extprofile.sh"), os.path.abspath(__file__))
+INPUTS = (BASE_DISK, METAL_ROOT, NIX_INIT, E2FSCK, E2FSCK_CONF, os.path.join(REPO, "nix/boot/stage.sh"),
+          os.path.join(REPO, "nix/boot/mkroot.sh"), EXTPROFILE, os.path.abspath(__file__))
 RECORD = "generations.json"
 
 # Seconds without a byte on the console after which a machine counts as
@@ -84,6 +87,10 @@ SILENCE = 150
 MIB = 1024 * 1024
 SPEC = "GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5"
 IMAGE = "/nixos/root.ext2"
+# The blocks of the metal root and of the root image, which tell their volumes
+# in the kernel's log from each other and from the data partition.
+METAL_BLOCKS = 16384
+IMAGE_BLOCKS = 262144
 # The free space the data partition has beyond what the install puts there.
 SPARE_MIB = 1024
 NAMES = ("g1", "g2", "g3", "g4", "l1", "l3")
@@ -101,12 +108,6 @@ RUNNING = "systemctl is-system-running --wait || { systemctl --failed --no-legen
 # The red line of a unit that failed to start, stop or unmount, with or without
 # the colour around its word.
 UNIT_FAILED = r"FAILED(?:\x1b\[[0-9;]*m)?\] .*"
-
-# The features of the ext2 volumes this kernel writes (tools/image/mkext2.sh).
-PROFILE = (
-    "sparse_super,large_file,filetype,^dir_index,resize_inode,^ext_attr,^has_journal,^extent,"
-    "^64bit,^flex_bg,^metadata_csum,^huge_file,^dir_nlink,extra_isize"
-)
 
 # Typed once at a root shell: `cut N COMMAND...` runs COMMAND with the machine
 # stopped before the N-th step that reaches the disk, a sync or a call of
@@ -940,6 +941,123 @@ def case_cut_healthy(m):
     m.off()
 
 
+# A load that changes names and lengths in each directory of DIRS until the
+# power goes.
+CHURN = ("for d in DIRS; do ( i=0; while :; do i=$((i + 1)); "
+         "dd if=/dev/zero of=$d/churn$((i % 8)) bs=1k count=$((i % 90)) 2> /dev/null; "
+         "mv $d/churn$((i % 8)) $d/moved$((i % 5)); rm -f $d/moved$((i % 3)); done ) & "
+         "done; sleep 2")
+
+
+def churn(m, do, dirs):
+    """Save a file in each of `dirs`, by `do`, and cut the power under a load
+    that changes others there."""
+    do("for d in %s; do seq 2000 > $d/saved; done; sync" % dirs)
+    do(CHURN.replace("DIRS", dirs))
+    m.cut()
+
+
+def replayed(do, dirs):
+    """Return the names of the volumes whose journals the running kernel has
+    replayed something of, by its log, once the files that `churn` saved in
+    `dirs` have their bytes."""
+    want = hashlib.sha256("".join("%d\n" % i for i in range(1, 2001)).encode()).hexdigest()
+    said = do("for d in %s; do sha256sum < $d/saved; done" % dirs)
+    if len(re.findall("(?m)^" + want, said)) != len(dirs.split()):
+        raise Failed("a saved file changed: " + said)
+    found, last = set(), 0
+    for line in do("dmesg | grep 'ext2: '").split("\n"):
+        took = re.search(r"ext2: journal: replayed: (\d+) transactions", line)
+        size = re.search(r"ext2: mounted: (\d+) blocks", line)
+        if took:
+            last = int(took.group(1))
+        if size:
+            if last:
+                found.add({METAL_BLOCKS: "root", IMAGE_BLOCKS: "image"}.get(
+                    int(size.group(1)), "data"))
+            last = 0
+    return found
+
+
+def case_replay(m):
+    """The system and the fallback start with a journal to replay on the
+    image, on the data partition and on the fallback's root, on each alone and
+    on all at once, and with no check, and lose none of what was synced."""
+    def judge(do, dirs, *want):
+        found = replayed(do, dirs)
+        if found != set(want):
+            raise Failed("the journals replayed are those of %s and not of %s"
+                         % (sorted(found), sorted(want)))
+
+    def fallback():
+        m.start()
+        m.metal()
+
+    def system():
+        if m.up(never="init: e2fsck") != "g1":
+            raise Failed("the system did not start")
+        m.login()
+        m.checked()
+        m.whole()
+
+    m.install()
+    # The cut leaves both of the system's volumes to replay. The fallback
+    # replays the data partition, and leaves the image alone to the system.
+    m.do("rach2-bootctl trial fallback")
+    churn(m, m.do, "/etc /data/home")
+    fallback()
+    judge(m.do_metal, "/data/home", "data")
+    m.type("reboot")
+    system()
+    judge(m.do, "/etc /data/home", "image")
+    # The data partition alone, under a root that takes no write.
+    m.do("rach2-bootctl trial fallback")
+    m.reboot()
+    m.metal()
+    m.do_metal("mount -o remount,ro /")
+    churn(m, m.do_metal, "/data/home")
+    m.start()
+    system()
+    judge(m.do, "/etc /data/home", "data")
+    # The fallback's root alone.
+    m.do("rach2-bootctl trial fallback")
+    m.reboot()
+    m.metal()
+    m.do_metal("bootctl trial fallback; umount /data")
+    churn(m, m.do_metal, "/etc")
+    fallback()
+    judge(m.do_metal, "/etc", "root")
+    m.type("reboot")
+    system()
+    judge(m.do, "/etc /data/home")
+    # All three.
+    m.do("mkdir -p /mnt && mount -t ext4 /dev/disk0p3 /mnt")
+    churn(m, m.do, "/etc /data/home /mnt/etc")
+    m.start()
+    system()
+    judge(m.do, "/etc /data/home", "image", "data")
+    m.do("rach2-bootctl trial fallback")
+    m.reboot()
+    m.metal()
+    judge(m.do_metal, "/etc /data/home", "root")
+    m.type("poweroff")
+    m.ended()
+    clean(m)
+
+
+def clean(m):
+    """Fail unless e2fsck finds nothing to mend on the disk's three volumes."""
+    disk, image = os.path.join(m.work, "disk"), os.path.join(m.work, "image")
+    run("qemu-img", "convert", "-O", "raw", m.disk, disk)
+    data = re.search(r"(?m)^\S+disk5 : start= *(\d+)", run("sfdisk", "-d", disk))
+    data = "%s?offset=%d" % (disk, int(data.group(1)) * 512)
+    run("debugfs", "-R", "dump %s %s" % (IMAGE, image), data)
+    for volume in ("%s?offset=%d" % (disk, metal_root(disk)), data, image):
+        run("e2fsck", "-fn", volume)
+    os.unlink(disk)
+    os.unlink(image)
+
+
 def case_trial(m):
     """The Lenovo's trial as its step runs it, with nothing committed and the
     fallback system the default: l1 boots once, passes and goes back by
@@ -998,17 +1116,27 @@ def build_generations(work):
     return gens
 
 
-def build_disk(work, gens, first="g1", more=(), base=BASE_DISK, root="1G", size=None):
+def metal_root(disk):
+    """The byte of `disk` where the metal root's partition begins."""
+    start = re.search(r"(?m)^\S+disk3 : start= *(\d+)", run("sfdisk", "-d", disk))
+    return int(start.group(1)) * 512
+
+
+def build_disk(work, gens, first="g1", more=(), base=BASE_DISK, root="1G", size=None,
+               kind="ext2"):
     """Build the installed machine's disk with generation `first` staged on it
     and the closures of `more` in its store; returns its file. `base` is the
     disk it copies, `root` the root image's size, and `size` the data
-    partition's in MiB, without which it has SPARE_MIB free."""
-    data = os.path.join(work, "data-" + first)
+    partition's in MiB, without which it has SPARE_MIB free. The data partition
+    and the image are of the type `kind`, and with ext4 the metal root is too."""
+    # Nix takes no store below a symbolic link.
+    data = os.path.join(os.path.realpath(work), "data-" + first)
     disk = os.path.join(work, first + ".disk")
     os.makedirs(os.path.join(data, "home/alice"))
     run("sh", os.path.join(REPO, "nix/boot/stage.sh"), NIX_INIT, gens[first], data,
         "--no-check-sigs",
-        env=dict(os.environ, TMPDIR=work, NIX_ROOT_SIZE=root, NIX_ROOT_ZONE=ZONE))
+        env=dict(os.environ, TMPDIR=work, NIX_ROOT_SIZE=root, NIX_ROOT_ZONE=ZONE,
+                 NIX_ROOT_TYPE=kind))
     for name in more:
         run("nix", "--extra-experimental-features", "nix-command", "copy", "--no-check-sigs",
             "--to", "local?root=" + data, gens[name])
@@ -1021,16 +1149,19 @@ def build_disk(work, gens, first="g1", more=(), base=BASE_DISK, root="1G", size=
     run("sfdisk", "-q", "--relocate", "gpt-bak-std", disk)
     run("sfdisk", "-q", "-N", "5", disk, input=b"start=%d, size=%d, type=linux\n"
         % (start // 512, size * 2048))
-    run("unshare", "-r", "mke2fs", "-q", "-F", "-t", "ext2", "-b", "4096", "-I", "256",
-        "-L", "Rach2 data", "-O", PROFILE, "-E", "root_owner=0:0,offset=%d" % start,
-        "-d", data, disk, "%dM" % size)
+    profile = run("sh", "-c", '. "$1" && ext_profile "$2"', "sh", EXTPROFILE, kind).split()
+    run("unshare", "-r", "mke2fs", "-q", "-F", *profile, "-L", "Rach2 data",
+        "-E", "root_owner=0:0,offset=%d" % start, "-d", data, disk, "%dM" % size)
     subprocess.run(["chmod", "-R", "u+w", data], check=False)
     shutil.rmtree(data)
     # The GNU root, which is the fallback of an installed machine, has
     # e2fsck and its configuration, and the small metal root that stands in
     # for it here not.
-    root = re.search(r"(?m)^\S+disk3 : start= *(\d+)", run("sfdisk", "-d", disk))
-    at = "%s?offset=%d" % (disk, int(root.group(1)) * 512)
+    if kind == "ext4":
+        with open(METAL_ROOT, "rb") as f, open(disk, "r+b") as out:
+            out.seek(metal_root(disk))
+            shutil.copyfileobj(f, out)
+    at = "%s?offset=%d" % (disk, metal_root(disk))
     run("debugfs", "-w", "-R", "write %s /sbin/e2fsck" % E2FSCK, at)
     run("debugfs", "-w", "-R", "sif /sbin/e2fsck mode 0100755", at)
     run("debugfs", "-w", "-R", "write %s /etc/e2fsck.conf" % E2FSCK_CONF, at)
@@ -1085,7 +1216,7 @@ def prepare(top):
     if prepared(top, made, ("g1", "l1")):
         print("generations: prepared: unchanged")
         return
-    build_disk(top, made["generations"])
+    build_disk(top, made["generations"], kind="ext4")
     build_disk(top, made["generations"], "l1", ("l3",))
     made["public"], made["missing"] = build_cache(top, made["generations"])
     write_record(top, made)
