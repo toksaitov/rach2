@@ -550,14 +550,17 @@ Files and disks:
 | A write that a disk on the old ATA driver had done could be answered as failed, when a program's read of a bad place on the same disk failed in the same moment, and the volume became read-only | Each command is judged by its own end | `4310837a7d` |
 | A USB stick that needed more than ten seconds for one write was given up, and its volume became read-only with what was not yet written lost | A read or a write has 30 seconds and a flush 60, as on Linux | `fbc8d80e51` |
 | A loop device over a volume that had failed could not be detached, so that the volume stayed mounted until the next start | The detach goes on, and the failure is in the log | `3ab717acb9` |
-| After a USB stick was pulled, its volume could stay mounted though the loop device over a file on it had been unmounted, until the next command to a loop device | The last unmount lets go of the file, and the volume can be unmounted | `41e7df9a2f` |
-| When the volume under a loop device was lost, a USB stick pulled, say, and another file was attached to the same device at once, an old block could in a rare moment be written into the new file | The device, like the number of a disk that went, is given to nothing else until the last such write has ended | `1cc109f5f6`, `0896c9dccc` |
+| After a USB stick was pulled, its volume could stay mounted though the loop device over a file on it had been unmounted, until the next command to a loop device | The last unmount lets go of the file, or the end of what was still under way on the device then, and the volume can be unmounted | `41e7df9a2f`, `e9f1c3dce0` |
+| When the volume under a loop device was lost, a USB stick pulled, say, and another file was attached to the same device at once, an old block could in a rare moment be written into the new file | The device, like the number of a disk that went, is given to nothing else until the last such write has ended | `1cc109f5f6`, `0896c9dccc`, `1cae6c9353` |
+| When a volume that had stopped at an error was unmounted and mounted again at once, an older block could in a rare moment be written over what the new mount had mended | The unmount ends only once every write to the volume has ended | `245b1035a4` |
 | In a virtual machine whose disk had stopped answering, a page of memory could in a rare moment be written over after another program had been given it | A read or a write that is given up returns only once the disk is stopped | `cd25f59e97` |
 | An `fsync` through an overlay could report an old error again at each call | Each open file hears of an error once | `3a6271e7dc` |
 | After a read of the disk had failed at a change of an open file, a loss of power could leave blocks written to that file later with what the disk had held there before | The file's inode waits for its data, as any other file's does | `5b0d4d4619` |
 | After a loss of power a file just removed, or replaced by a rename, could still have its name, with zeros in place of all its bytes past the first 48 KiB | The disk has the removal before the file's list of blocks is cleared there | `e9ae1844cf` |
 | After a loss of power a name just removed, or given to another file by a rename, could lead to an inode already freed, or a file could count fewer names than it had, when the file had been written a moment before or memory was short | The disk has the removal before the lower count | `cd0f762c67`, `6fbcb14a34` |
 | A file that programs had mapped and then removed could, in a rare moment, keep its space on the disk after its last user had gone, and a change that a failed read had kept in memory could miss its store at the file's last close | Each close goes by the count as it is in that step, and the last asks for what the mappings left | `c8cf81336a`, `6a33ca745d` |
+| After a loss of power a file whose owner or mode had just been changed could have a part of the old one beside the new | The disk gets the owner, the group and the mode as one change left them | `c59c65d4bd` |
+| After a move on an exFAT volume whose last write failed, the `..` of the moved directory could lead to the directory it had left | It leads to the one where the directory is found | `65b439147f` |
 | Files written to a volume in a loop device just after it was mounted could be gone at the next mount | A mount that is refused has let go of the device before another can begin | `156478ccbc` |
 | The end of an image written to a USB stick from recovery could be missing after an `fsync`, or after a power off with no `fsync` | Both wait until the stick has the data on its medium | `c2a2108a03`, `a4abd2b5cd` |
 | On a volume without a journal that was mounted with `sync`, a write to a file was answered while its bytes were in memory alone | The write waits until the disk has them on its medium | `2b90ed0523` |
@@ -574,9 +577,9 @@ Memory:
 |---|---|---|
 | A program's change to its private copy of a file could reach the file and every other program that has it | The copy is made whenever a file or another program may have the page | `499604ecd5` |
 | With swap on, some memory was not given back until the programs that had it ended, so that short memory got shorter | It is given back as other swapped memory is | `c14121b372` |
-| Programs could be ended for want of memory while the pages of large files that they had mapped stayed in memory unused | Such pages are given back while the file is still mapped, also behind many that a program has locked | `e8eb1e759a`, `a7c0d4d9a1` |
+| Programs could be ended for want of memory while the pages of large files that they had mapped stayed in memory unused | Such pages are given back while the file is still mapped, also behind many that a program has locked | `e8eb1e759a`, `a7c0d4d9a1`, `c6914a9cc1` |
 | A program could be ended for want of memory while a large file that was mapped was being written to the disk, though most of the file's pages could have been given back | The writing rests now and then, so that such pages are given back meanwhile | `401f9db316` |
-| The kernel could use the record of a thread or of a FUSE mount that was already freed, which can stop the machine | Each record stays until its last reader is done | `85751fca2a`, `51fe25682f`, `85996306fb` |
+| The kernel could use the record of a thread, of a FUSE mount or of a network namespace that was already freed, which can stop the machine | Each record stays until its last reader is done, and nothing is looked for in a namespace that has ended | `85751fca2a`, `51fe25682f`, `85996306fb`, `bb6b532ad1` |
 
 Waits, and calls that answered wrong:
 
@@ -591,6 +594,14 @@ Waits, and calls that answered wrong:
 | An open that asked to stay below a directory could, in a rare moment, open a file outside it, on an overlay, a FUSE mount or a FAT32 or exFAT volume | Such an open stays below the directory, or finds no file | `36768328e7`, `111f321c89`, `471ed45cae`, `ed02719fbd` |
 | A semaphore could have a wrong value after a program that had asked for its changes to be undone | The undo is the sum of the changes, and a call that would pass its bound is `ERANGE` | `b5024dcf2e` |
 | mount(8) said that `/proc/mounts` leaves out a file system's own options | The page has what is shown | `0211d06244` |
+
+The review did not find these three, which came up while the milestone's systems were used on 25 December:
+
+| What could go wrong | What holds now | Commits |
+|---|---|---|
+| With `/data` full the system could become read-only, at once and at every start | The system's image has all its blocks from the first, and a write into a hole of an image may take the blocks kept for root | `2a295ab6da`, `ded0472ed8` |
+| The eject button of the file manager unmounted a USB disk and then showed an error | The disk is flushed and the button succeeds | `df55c3c6a8` |
+| A USB stick that was pulled without an eject did not open when it was plugged in again | The desktop finds the old mount and takes it away, and the stick opens | `9436c1ba66` |
 
 One stays as it is, since Linux does the same harm there and only a person's own command reaches it: who runs `e2fsck` on the file of an ext2 image while the image is mounted to read, and then makes that mount writable, has older blocks written over the repair. The Readme of ext2 says so since `a0d93c4fc1`.
 
