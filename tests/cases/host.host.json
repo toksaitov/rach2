@@ -2082,7 +2082,7 @@
           "witness_id": "checks",
           "kind": "counter",
           "means": "a check of the case has ended, passed or failed",
-          "limit": 396
+          "limit": 404
         }
       ],
       "bounds": {
@@ -3341,7 +3341,7 @@
           "witness_id": "checks",
           "kind": "counter",
           "means": "a check of the case has ended, passed or failed",
-          "limit": 17
+          "limit": 19
         }
       ],
       "bounds": {
