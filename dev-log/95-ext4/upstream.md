@@ -89,3 +89,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: `tests/system/ext4/check.py` and `tests/system/ext2cut/check.py` give the disk `request-merging=off`. A guest's own request has 254 pieces at most.
 * Status: unreported.
 * Next: `block/blklogwrites.c` on the branch master, read on 2026-12-25, has the same lines; have its `bdrv_refresh_limits` take two from `max_iov`, try that, and send it to qemu-block.
+
+## GLib empties the file it replaces when the disk is full
+
+* Project: GLib 2.90.1, `glib-2.90.1.tar.xz`, SHA-256 `93c941aa17d5eb1d53fe838365f29a8b4e539c222a256d974ec8f30fc413e396`, which the pinned nixpkgs of `nix/lock` builds.
+* Fails: `g_file_replace_contents` writes a temporary file and renames it over the old one, so that a failure leaves the old one whole. After a failed write it closes the stream as after a good one (`gio/gfile.c:8610`), and the close of a local file does the rename (`gio/glocalfileoutputstream.c:421`). The old contents are gone, and the file has what was written, which on a full volume is nothing. The function without a wait, `g_file_replace_contents_async`, does the same.
+* Found: 2026-12-25 on the testing PC, milestone 95, task #7016, in the trial of the user test's step with a full `/data`: Mousepad 0.7.0 saved a changed text over its file, said `Error writing to file: No space left on device`, and left the file with 0 bytes.
+* Reproduction: fill the volume of the home as an ordinary user, open a text of that volume in Mousepad, type a word and press Ctrl+S.
+* Evidence: `strace` of the save has `write(12, ..., 26) = -1 ENOSPC`, `fsync(12) = 0` and `rename(".../.goutputstream-DIWU03", ".../note.txt") = 0`, in that order.
+* Rach2: nothing; the kernel's answers are Linux's. The text stays in Mousepad's window, and once there is room a second save writes it. A patch of GLib would build almost every program of the desktop anew.
+* Status: fixed upstream in 2.91.1, commit fd3c6a067d843771643bfcc2b581680319ce233a of 2026-12-15. The branch `glib-2-90` did not have it on 2026-12-25, at 2.90.3.
+* Next: take it with the next pin of nixpkgs that has it; if that stays on 2.90, ask for the commit on `glib-2-90`.
