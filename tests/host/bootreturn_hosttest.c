@@ -366,6 +366,8 @@ static const struct {
      TEXT(USER MINE ROOT_IF ROOT_END)},
     {"a last line that has no newline", TEXT(USER ROOT_HEAD "# bootctl rootimage: end"),
      TEXT(USER ROOT_HEAD "# bootctl rootimage: end")},
+    {"a line joined to a whole block", TEXT(USER "echo a \\\n" ROOT),
+     TEXT(USER "echo a \\\n" ROOT)},
     {"a line joined to a block without its last line",
      TEXT(USER "echo a \\\n" FSCK_HEAD IF_FSCK "    boot\nfi\n"), TEXT(USER)},
 };
@@ -380,6 +382,19 @@ static int menu_count(const char *line)
         n++;
     }
     return n;
+}
+
+/** Whether no command is open in `menu` before its first line that begins with
+ *  `line`, so that GRUB runs what stands there. */
+static int menu_clear(const char *line)
+{
+    uint32_t len = menu_len, at = menu_line(0, line);
+    int clear;
+
+    menu_len = at;
+    clear = script_read(0, 0) == at;
+    menu_len = len;
+    return clear;
 }
 
 /** Read each menu of `left_rows` from the slot, and put both of bootctl's
@@ -406,7 +421,8 @@ static int read_rows(void)
         if (menu_len != left_rows[i].left_len || memcmp(menu, left_rows[i].left, menu_len) != 0 ||
             block_put(0) != 0 || block_put(1) != 0 || menu_count(TRIAL_BEGIN) != 1 ||
             menu_count(TRIAL_END) != trial || menu_count(FSCK_BEGIN) != 1 ||
-            menu_count(FSCK_END) != check || menu_open((const char *)menu, menu_len) != 0) {
+            menu_count(FSCK_END) != check || !menu_clear(TRIAL_BEGIN) || !menu_clear(FSCK_BEGIN) ||
+            menu_open((const char *)menu, menu_len) != 0) {
             fprintf(stderr, "  FAIL: %s\n", left_rows[i].name);
             bad++;
         }

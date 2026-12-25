@@ -715,21 +715,6 @@ static void menu_take(uint32_t from, uint32_t to)
     menu_len -= to - from;
 }
 
-/** Take every block out of `menu` that opens with a line beginning `begin` and
- *  closes with the line `end`, since GRUB would run an older one of two first.
- *  Returns whether there was one. */
-static int menu_drop(const char *begin, const char *end)
-{
-    uint32_t from, to;
-    int had = 0;
-
-    while (menu_block(begin, end, &from, &to)) {
-        menu_take(from, to);
-        had = 1;
-    }
-    return had;
-}
-
 /* What GRUB's lexer makes of the menu: a character or a `$` that no command
  * takes, the end of a line, `;`, `{` and `}`, and the words, of which a NAME
  * has letters, digits and `_` alone. Those from SCRIPT_IF on are more than an
@@ -1256,6 +1241,24 @@ static int menu_read(void)
         menu_uncut();
     } while (menu_len < len);
     return 0;
+}
+
+/** Take every block out of `menu` that opens with a line beginning `begin` and
+ *  closes with the line `end`, since GRUB would run an older one of two first,
+ *  and then a command that is open at the end, such as a line whose `\` had
+ *  joined the block to it, since the next block would join it too. Returns
+ *  whether there was a block. */
+static int menu_drop(const char *begin, const char *end)
+{
+    uint32_t from, to;
+    int had = 0;
+
+    while (menu_block(begin, end, &from, &to)) {
+        menu_take(from, to);
+        had = 1;
+    }
+    menu_len = script_read(0, 0);
+    return had;
 }
 
 /** `menu_read`, having said why when it fails. */
