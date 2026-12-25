@@ -83,8 +83,6 @@ in a run by hand as under etude.
 """
 
 import bisect
-import ctypes
-import errno
 import mmap
 import multiprocessing
 import os
@@ -102,7 +100,10 @@ sys.dont_write_bytecode = True
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__)))))
 sys.path.insert(0, os.path.join(REPO, "tools/setup"))
+sys.path.insert(1, os.path.join(REPO, "tests/system"))
 import e2fsprogs_path  # noqa: E402  pylint: disable=wrong-import-position
+import guest_limit  # noqa: E402  pylint: disable=wrong-import-position
+from guest_limit import refuse_uring  # noqa: E402  pylint: disable=wrong-import-position
 
 e2fsprogs_path.add()
 LOG_FLUSH = 1
@@ -1533,18 +1534,20 @@ class Mounter:
         return "m%03d.%d" % (self.index, n)
 
     def boot(self, argv):
-        """Run the guest `argv` to its end and return what it said. QEMU 10.2
-        may lose the wake-up of a power off and run on; the guest is ended
-        once, its volumes unmounted, it says that it asks again, or once it
-        says nothing for SILENCE seconds."""
+        """Run the guest `argv` to its end and return what it said. The guest
+        is ended once, its volumes unmounted, it says that it asks for the power
+        off again, or once it says nothing for SILENCE seconds, when it is read
+        first."""
         said = bytearray()
-        with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT) as p:
+        with guest_limit.start(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT) as p:
             try:
                 while b"did not power off yet; asking again" not in said:
                     ready, _, _ = select.select([p.stdout], [], [], SILENCE)
                     if not ready:
-                        said += b"\nthe guest said nothing for %d s" % SILENCE
+                        found = guest_limit.stopped(p, os.path.join(
+                            self.run.work, "stopped.%d" % self.index))
+                        said += b"\nthe guest said nothing for %d s; %s" % (SILENCE, found.encode())
                         break
                     chunk = os.read(p.stdout.fileno(), 65536)
                     if not chunk:
@@ -1839,42 +1842,6 @@ def describe(run, k):
         if vol.role(b) not in roles:
             roles.append(vol.role(b))
     return "entry %d, %s, %s" % (k, blocks, " and ".join(roles))
-
-
-class SockFilter(ctypes.Structure):
-    """Linux's struct sock_filter, one instruction of a classic BPF program."""
-    _fields_ = [("code", ctypes.c_uint16), ("jt", ctypes.c_uint8), ("jf", ctypes.c_uint8),
-                ("k", ctypes.c_uint32)]
-
-
-class SockFprog(ctypes.Structure):
-    """Linux's struct sock_fprog, a program of `len` instructions."""
-    _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.POINTER(SockFilter))]
-
-
-def refuse_uring():
-    """Refuse io_uring_setup(2) to this process and every program it starts,
-    with EPERM, as etude does to the cases it runs (posix_refuse_uring), so
-    that each QEMU started here runs its main loop on epoll: on io_uring the
-    loop of QEMU 10.2.1 can lose the wake-up of a guest's power off, and the
-    machine runs on (dev-log/92-apps/upstream.md). It sets no_new_privs, under
-    which a set-user-ID program runs as its caller. Do nothing on a system
-    other than Linux; raise OSError when Linux takes no filter."""
-    if not sys.platform.startswith("linux"):
-        return
-    libc = ctypes.CDLL(None, use_errno=True)
-    # Load the call's number; io_uring_setup is 425 on i686 and x86-64 alike.
-    code = (SockFilter * 4)(SockFilter(0x20, 0, 0, 0),
-                            SockFilter(0x15, 0, 1, 425),
-                            SockFilter(0x06, 0, 0, 0x00050000 | errno.EPERM),
-                            SockFilter(0x06, 0, 0, 0x7fff0000))
-    prog = SockFprog(len(code), code)
-    one, zero = ctypes.c_ulong(1), ctypes.c_ulong(0)
-    # PR_SET_NO_NEW_PRIVS is 38; PR_SET_SECCOMP 22 with SECCOMP_MODE_FILTER 2.
-    if (libc.prctl(38, one, zero, zero, zero) != 0 or
-            libc.prctl(22, ctypes.c_ulong(2), ctypes.byref(prog), zero, zero) != 0):
-        e = ctypes.get_errno()
-        raise OSError(e, "cannot refuse io_uring: %s" % os.strerror(e))
 
 
 def main(argv):

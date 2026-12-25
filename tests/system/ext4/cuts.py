@@ -63,7 +63,9 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(1, os.path.join(os.path.dirname(HERE), "ext2cut"))
+sys.path.insert(2, os.path.dirname(HERE))
 import cases  # noqa: E402  pylint: disable=wrong-import-position
+import guest_limit  # noqa: E402  pylint: disable=wrong-import-position
 import journal  # noqa: E402  pylint: disable=wrong-import-position
 import replay  # noqa: E402  pylint: disable=wrong-import-position
 import volume  # noqa: E402  pylint: disable=wrong-import-position
@@ -643,12 +645,13 @@ class Linux:
             argv += ["-blockdev", "driver=file,filename=%s,node-name=m%d" % (path, n),
                      "-device", "virtio-blk-pci,drive=m%d" % n]
         said = bytearray()
-        with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT) as p:
+        with guest_limit.start(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT) as p:
             try:
                 while True:
                     if not select.select([p.stdout], [], [], SILENCE)[0]:
-                        said += b"\nthe guest said nothing for %d s" % SILENCE
+                        found = guest_limit.stopped(p, self.path + ".stopped")
+                        said += b"\nthe guest said nothing for %d s; %s" % (SILENCE, found.encode())
                         break
                     chunk = os.read(p.stdout.fileno(), 65536)
                     if not chunk:

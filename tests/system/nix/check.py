@@ -47,6 +47,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(REPO, "tools/nix"))
 sys.path.insert(1, os.path.dirname(HERE))
 from console_reply import read_reply  # noqa: E402  pylint: disable=wrong-import-position
+import guest_limit  # noqa: E402  pylint: disable=wrong-import-position
 import server  # noqa: E402  pylint: disable=wrong-import-position
 
 KERNEL = os.path.join(REPO, "build/x86_64/rach2/kernel")
@@ -205,7 +206,7 @@ class Machine:
         """Boot."""
         accel = os.environ.get("RACH2_QEMU_ACCEL") or \
             ("kvm" if os.access("/dev/kvm", os.W_OK) else "tcg")
-        self.qemu = subprocess.Popen(
+        self.qemu = guest_limit.start(
             ["qemu-system-x86_64", "-nodefaults", "-no-reboot", "-display", "none",
              "-accel", accel, "-cpu", "host" if accel == "kvm" else "max", "-m", "6G",
              "-smp", "4", "-kernel", KERNEL, "-append", ROOT,
@@ -234,6 +235,13 @@ class Machine:
                 self.text += got
                 self.heard = time.monotonic()
 
+    def gave_up(self, before):
+        """The failure of a machine that was silent before `before`: read it
+        first, into `stopped` beside the console, and say what was found."""
+        found = guest_limit.stopped(self.qemu, os.path.join(self.work, "stopped"),
+                                    lambda: len(self.text))
+        return Failed("%d s of silence before %s; %s" % (self.silence, before, found))
+
     def expect(self, want):
         """Wait for the regular expression `want` past what was matched before,
         and return its match."""
@@ -246,7 +254,7 @@ class Machine:
             if ended:
                 raise Failed("the machine ended before '%s'" % want)
             if self.stuck():
-                raise Failed("%d s of silence before '%s'" % (self.silence, want))
+                raise self.gave_up("'%s'" % want)
             time.sleep(0.05)
 
     def type(self, line):
@@ -314,7 +322,7 @@ class Machine:
         """Wait until the machine has switched itself off."""
         while self.qemu.poll() is None:
             if self.stuck():
-                raise Failed("%d s of silence before the power went off" % self.silence)
+                raise self.gave_up("the power went off")
             time.sleep(0.05)
 
     def cut(self):
