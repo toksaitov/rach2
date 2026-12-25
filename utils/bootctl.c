@@ -1744,7 +1744,9 @@ static int menu_lines_ok(const char *name, const uint8_t *text, size_t size)
 /**
  * Read and check a menu, and stage it in the rewritable slot if requested.
  * Check mode accepts stdin as `-` and needs no boot partition. Staging also
- * requires a menu slot large enough to hold the file. Returns 0, or 1 with
+ * requires a menu slot large enough to hold the file. A last line that has no
+ * newline is given one, since the slot's padding would join its last word, a
+ * `fi` or a `}`, and GRUB would drop the command it ends. Returns 0, or 1 with
  * a diagnostic. This does not check GRUB script syntax or completeness.
  */
 static int cmd_config(const char *path, int check)
@@ -1796,6 +1798,9 @@ static int cmd_config(const char *path, int check)
         fprintf(stderr, "bootctl: '%s' is %u bytes and the menu slot has %u\n", path,
                 (unsigned)size, (unsigned)bs.menu.size);
         return 1;
+    }
+    if (text[size - 1] != '\n' && size < bs.menu.size && size < sizeof(text)) {
+        text[size++] = '\n';
     }
     if (bootslot_write_menu(&bs, text, (uint32_t)size, errbuf, sizeof(errbuf)) != 0) {
         fprintf(stderr, "bootctl: %s\n", errbuf);

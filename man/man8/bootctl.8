@@ -297,6 +297,7 @@ to the next.
 It is taken out from its first word on, with all that follows it.
 A faulty line that is not the file's unended last one stays, since GRUB
 drops it and goes on at the next.
+A last line without a newline is given one, unless the file fills the slot.
 An empty file, a file larger than the slot, or a disk without a menu
 slot is refused.
 The command also checks the boot lines as

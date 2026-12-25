@@ -2,7 +2,7 @@
  * bootreturn_hosttest.c: `bootctl return` on the fallback after the
  * candidate's root image did not come up, and the blocks `bootctl` puts in a
  * menu that a loss of power cut short, in a block of its own or in a command of
- * the user's.
+ * the user's, and the end `bootctl config` gives a menu.
  *
  * host-tools: mkfatfixture
  * host-deps: tests/host/compat/command_host.c tools/etude/capture.c
@@ -304,6 +304,38 @@ static int user_rows(const char *marked, int cr)
     return bad;
 }
 
+/** `bootctl config` of a menu whose last line has no newline: one is added
+ * between its last word and the slot's padding, and a menu that fills the slot,
+ * behind which there is no padding, is written as it is. Returns how many
+ * checks failed. */
+static int config_rows(void)
+{
+    static const char text[] = "if true; then\n  set a=1\nfi";
+    static uint8_t full[MENU_MAX];
+    const char *path = fix_path("menu.cfg");
+    size_t len = sizeof(text) - 1, size, put;
+    int whole, bad = 0;
+    FILE *f;
+
+    memset(full, 'x', sizeof(full));
+    for (whole = 0; whole < 2; whole++) {
+        size = whole ? bs.menu.size : len;
+        f = fopen(path, "wb");
+        put = f ? fwrite(whole ? (const char *)full : text, 1, size, f) : 0;
+        if (!f || fclose(f) != 0 || put != size || cmd_config(path, 0) != 0 ||
+            bootslot_read_menu(&bs, menu, errbuf, sizeof(errbuf)) != 0 ||
+            memcmp(menu, whole ? (const char *)full : text, size) != 0 ||
+            (!whole && (menu[len] != '\n' || menu[len + 1] != '#'))) {
+            fprintf(stderr, "  FAIL: config of a menu %s\n",
+                    whole ? "that fills the slot" : "without a last newline");
+            bad++;
+        }
+        close(devfd);
+        devfd = -1;
+    }
+    return bad;
+}
+
 /** Run the rows. Returns 1 when a check failed, else 0. */
 int main(void)
 {
@@ -318,6 +350,7 @@ int main(void)
     for (i = 0; i < 4; i++) {
         fails += user_rows(marked_menus[i / 2], (int)(i % 2));
     }
+    fails += config_rows();
     if (fails == 0) {
         fix_passed();
     }
