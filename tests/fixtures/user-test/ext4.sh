@@ -20,7 +20,7 @@
 #        ext4.sh new cut
 #
 # `make` builds this tree's kernel and system with machine/ext4.nix, makes the
-# machine's disk with disk.py, whose data partition of 12 GiB, root image and
+# machine's disk with disk.py, whose data partition of 16 GiB, root image and
 # fallback are ext4, and the four USB disks, whose volumes and files a small
 # Linux writes (linux/). What an earlier machine wrote is dropped. `start`
 # starts the machine through ../../system/installed-desktop/run.sh and
@@ -226,7 +226,7 @@ do_make()
     # shellcheck disable=SC2086 # the disks are words
     linux make $disks > /dev/null || fail "Linux made no disks; see $dir/linux.log"
     say "disk: the installed machine"
-    RACH2_QEMU_ACCEL=kvm python3 -I "$here/disk.py" -s "$dir/system" -m 12288 "$RACH2_DESKTOP"
+    RACH2_QEMU_ACCEL=kvm python3 -I "$here/disk.py" -s "$dir/system" -m 16384 "$RACH2_DESKTOP"
     rm -f "${RACH2_DESKTOP:?}/disk.qcow2" "${RACH2_DESKTOP:?}/backing"
     rm -rf "${dir:?}/new"
     say "made: start it with: sh $0 start"
@@ -311,7 +311,7 @@ case $command in
         ;;
     start)
         [ -f "$RACH2_DESKTOP_INSTALLED" ] || fail "no machine in $RACH2_DESKTOP; make one first"
-        RACH2_DESKTOP_SOUND=none machine start "$@"
+        RACH2_DESKTOP_SOUND=none machine start
         ;;
     prepare)
         do_prepare

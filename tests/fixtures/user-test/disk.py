@@ -8,16 +8,16 @@ the menu of a machine whose GNU root offers Xfce, with the recovery system and
 the small metal root that stands in for the GNU root as the fallback, and after
 them a data partition of DATA_MIB, or of MIB, with the installed system
 build/nix/system, or the one that the link SYSTEM leads to, put there by
-nix/boot/stage.sh. The metal root, the data partition and
-the root image are ext4 volumes. The script starts it once and does what
-nix/Readme.md tells a person to do under "On a machine": from the metal root it
-gives the candidate the root image, boots the new system, waits for its checks
-and commits it. What that start writes is in DIR/console. The disk is made
-anew by each run, in some three minutes. Each PATH, a path of this computer's
-store, is put into the machine's with all it needs, so that prepare.sh has not
-to fetch or build it there: the systems that `nix-build
-tests/fixtures/user-test/machine/systems.nix` builds save it the programs and
-the builds of U3 and U4.
+nix/boot/stage.sh. The metal root, the data partition and the root image are
+ext4 volumes, and the image has every block of its 4 GiB, as on a machine. The
+script starts it once and does what nix/Readme.md tells a person to do under
+"On a machine": from the metal root it gives the candidate the root image,
+boots the new system, waits for its checks and commits it. What that start
+writes is in DIR/console. The disk is made anew by each run, in some three
+minutes. Each PATH, a path of this computer's store, is put into the machine's
+with all it needs, so that prepare.sh has not to fetch or build it there: the
+systems that `nix-build tests/fixtures/user-test/machine/systems.nix` builds
+save it the programs and the builds of U3 and U4.
 
 It needs `make ARCH=x86_64 nix-system nix-init rach2
 build/x86_64/images/installer-test.disk build/x86_64/images/installer-root.ext4
@@ -32,6 +32,7 @@ then starts a machine that writes to an overlay of it.
 """
 
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -76,6 +77,15 @@ def recovery():
     raise generations.Failed("%s has no recovery image" % IMAGES)
 
 
+def fill(disk):
+    """Give the root image on the data partition of `disk` every block of its
+    4 GiB, as nix/boot/stage.sh leaves it: the mke2fs that made the partition
+    from a directory left its zeros as holes."""
+    start = re.search(r"(?m)^\S+disk5 : start= *(\d+)", generations.run("sfdisk", "-d", disk))
+    generations.run("debugfs", "-w", "-R", "fallocate %s 0 %d" % (generations.IMAGE, 2 ** 20 - 1),
+                    "%s?offset=%d" % (disk, int(start.group(1)) * 512))
+
+
 def install(work, disk, system):
     """Start `disk`, make `system`'s root image the candidate's, boot it and
     commit it, and write the result to `disk`."""
@@ -115,6 +125,7 @@ def main(args):
         more = [os.path.realpath(path) for path in args[1:]]
         made = generations.build_disk(work, {"system": system, **{path: path for path in more}},
                                       "system", more, menu(work), "4G", int(given["-m"]), "ext4")
+        fill(made)
         install(work, made, system)
         os.replace(made, disk)
     except (generations.Failed, OSError) as e:
