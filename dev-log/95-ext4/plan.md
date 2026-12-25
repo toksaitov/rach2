@@ -583,6 +583,7 @@ Disks:
 * The flush of a disk on the old ATA driver that started again by itself in the middle of it is answered as done, though what was in the disk's cache is gone. Linux sends the flush again, which then succeeds, and tells nothing either. The installed system has it.
 * After a stick's reset the controller's data toggle is not reset with the stick's, so one more request can fail. A repair needs a new command to the controller and a real stick to prove it. The program hears of the error. The installed system has it.
 * A stick whose status counts bytes of a read or a write as not moved, though all were, has that request failed. Linux learns from the answers to `INQUIRY` and `READ CAPACITY` that such a stick counts wrongly, and goes by what moved. The program hears of the error. The installed system has it.
+* When every block that the kernel has in memory for the disks is held by somebody and unchanged, one more read or write on FAT32, exFAT or KRFFS fails, where Linux waits. It takes as many readers at the same moment as there are blocks, for which the kernel may use an eighth of the memory. The installed system has it.
 * A dead disk with data still to write holds up a restart for some minutes in the unmount. The installed system has it.
 
 The boot menu:
@@ -611,7 +612,7 @@ The debug shell:
 
 The end review reads this milestone together with the fix-up it stands on, so some of what it found is in the installed system too, `c6294dd20f`. This is the list of those faults, with what goes wrong for a user, what holds now and the commit. The installed system has them until this milestone is released and installed. The first findings, in swap, in merged fences and in FUSE, are not here, since their repairs went into `c6294dd20f` before its install.
 
-All but one were found by reading the code; the refusals of memory while most of it was free came up when this milestone's release was prepared. None is known to have been met on the LENOVO. Most need a rare moment, a disk that fails or a damaged one. Most were then forced in a host test, whose row fails without the repair; the other repairs are proved by reading alone.
+All but two were found by reading the code; the refusals of memory while most of it was free, and a read or a write that failed while every block in memory waited for one in use, came up when this milestone's release was prepared. None is known to have been met on the LENOVO. Most need a rare moment, a disk that fails or a damaged one. Most were then forced in a host test, whose row fails without the repair; the other repairs are proved by reading alone.
 
 Files and disks:
 
@@ -654,6 +655,7 @@ Files and disks:
 | The first `fsync` on a USB stick that has no cache, and counts the bytes of short answers wrongly, failed, and its volume became read-only | The stick's reason counts by the length it gives itself, as on Linux | `5de6772912` |
 | A USB stick that needed more than ten seconds for one write was given up, and its volume became read-only with what was not yet written lost | A read or a write has 30 seconds and a flush 60, as on Linux | `1d63352ba8` |
 | A write that a USB stick had done, after it had mended an error by itself, was answered as failed, and the volume could become read-only | The write is good when all its bytes have moved | `c145b829cf` |
+| A read or a write on FAT32, exFAT or KRFFS could be answered as failed, with nothing wrong on the disk, when every block that the kernel had in memory for the disks was changed and waited for one that was being read or written in that moment. A rename on FAT32 or exFAT that failed so half way left the file with no name, and a KRFFS volume on a disk could turn read-only and lose what was written since its last sync. ext2 tried again | The read or the write waits for that block | `a841fec0df` |
 | A loop device over a volume that had failed could not be detached, so that the volume stayed mounted until the next start | The detach goes on, and the failure is in the log | `a33968a81b` |
 | What a program wrote to a loop device after it was detached, or after the USB stick with its file was pulled, could go into the file attached there next | The device is given to no other file before its last close | `903e2c0837`, `f9724abda6` |
 | After a USB stick was pulled, its volume could stay mounted though the loop device over a file on it had been unmounted, until the next command to a loop device | The last unmount lets go of the file, or the end of what was still under way on the device then, and the volume can be unmounted | `56cb9d6bcf`, `1fa5717fe5`, `c1f1580366` |
