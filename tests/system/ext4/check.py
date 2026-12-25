@@ -13,7 +13,8 @@ volume clean, and cuts.py cuts the log and judges each cut.
 The volumes have the features that mke2fs gives ext3 and ext4 by default, with
 blocks of 4 KiB, or of 1 or 2 KiB in a case whose name ends in -1k or -2k,
 inodes of 256 bytes and a journal of 1024 blocks, the smallest, so that a load
-of a few seconds fills it and goes round it.
+of a few seconds fills it and goes round it. Those of the load `tight` alone are
+larger, with journals of 7168 blocks.
 
 Usage: python3 -I tests/system/ext4/check.py --list
        python3 -I tests/system/ext4/check.py [--keep] [--patient]
@@ -126,7 +127,7 @@ FEATURES = {
 # disk writes that many KiB in a second, so that a load can do something while
 # it writes.
 SHAPE = {"memory": 256, "cpus": 2, "mib": VOLUME_MIB, "block": 4096, "git": 0, "strict": 0,
-         "old": 0, "inner": 0, "slow": 0, "cuts": 1000}
+         "old": 0, "inner": 0, "slow": 0, "cuts": 1000, "journal": JOURNAL}
 STRICT = "nodelalloc,dioread_lock"
 OLD = (b"the bytes of a file that was removed long ago\n" * 90)[:4096]
 
@@ -163,6 +164,9 @@ LOADS = {
     # Those of saves.c.
     "last": ("cut.load=last cut.rounds=5", {"strict": 1}),
     "upon": ("cut.load=upon cut.spare=1024 cut.taken=1000", {"inner": 20, "memory": 96, "cuts": 300}),
+    # A quarter of its journals is more blocks than the cache has buffers.
+    "tight": ("cut.load=tight cut.rounds=8 cut.spare=1024 cut.taken=1000",
+              {"mib": 112, "inner": 60, "journal": 7168, "memory": 64, "cuts": 300}),
     # Those of fresh.c.
     "writing": ("cut.load=writing", {}),
     "naming": ("cut.load=naming", {"cuts": 2000}),
@@ -171,7 +175,7 @@ LOADS = {
     # Those of ops.c with memory short.
     "ops-pressure": (OPS + " cut.spare=1024 cut.taken=1000 cut.flusher", {"memory": 96}),
 }
-OURS = ("upon", "ops-pressure", "writing", "naming", "runs", "stranger")
+OURS = ("upon", "tight", "ops-pressure", "writing", "naming", "runs", "stranger")
 # Those of them that need a file with an extent tree.
 TREES = ("writing", "naming", "runs")
 # The bytes of a block that the end of a case's name asks for, where they are
@@ -220,10 +224,11 @@ def make_volume(path, fs, shape):
             "-O", FEATURES[fs], "-m", "0", "-E",
             "hash_seed=%s,root_owner=0:0,lazy_itable_init=0,lazy_journal_init=0" % UUID]
     if fs != "ext2":
-        argv += ["-J", "size=%d" % (JOURNAL * block >> 20)]
+        argv += ["-J", "size=%d" % (shape["journal"] * block >> 20)]
     ext2cut.run(argv + [path, "%dM" % shape["mib"]])
     if shape["inner"]:
-        make_volume(path + ".in", fs, dict(SHAPE, mib=shape["inner"], block=block, old=1))
+        make_volume(path + ".in", fs, dict(SHAPE, mib=shape["inner"], block=block, old=1,
+                                           journal=shape["journal"]))
         ext2cut.run(["debugfs", "-w", "-R", "write %s.in inner.img" % path, path])
         os.unlink(path + ".in")
     if shape["old"]:
