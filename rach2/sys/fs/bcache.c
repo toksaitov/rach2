@@ -7451,12 +7451,14 @@ void bcache_device_gone(block_device_t *dev)
 /* The walk lets `cache_spin` go every WALK_BATCH buffers (`bufs_next`),
  * so the count is of each buffer as the walk reaches it. Those a write holds
  * are the device's own count, since an older image that was being written when
- * the device went is on no chain the walk could come by (`versions_drop`). */
+ * the device went is on no chain the walk could come by (`versions_drop`). It
+ * is read after the walk, which passes over a buffer whose write began in one
+ * of its pauses. */
 int bcache_device_holds(block_device_t *dev)
 {
     struct bbuf *b;
     uint32_t flags = cache_lock(), n = 0;
-    int held = (int)dev->writes_out;
+    int held = 0;
 
     for (b = bufs; b; b = bufs_next(b, &n, &flags)) {
         stat_visits++;
@@ -7464,6 +7466,7 @@ int bcache_device_holds(block_device_t *dev)
             held++;
         }
     }
+    held += (int)dev->writes_out;
     cache_unlock(flags);
     return held;
 }

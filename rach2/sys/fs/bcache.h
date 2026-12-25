@@ -978,10 +978,10 @@ void bcache_device_gone(block_device_t *dev);
 
 /** How many of `dev`'s buffers are held, older images that a write has among
  * them, also once `dev` has gone: while it is not 0 the record of `dev` may
- * serve no other device. Those a write has are counted at the start, and each
- * other one as a walk of the buffers reaches it: the walk lets the cache's lock
- * go between batches, so one taken behind it is not counted, and one let go
- * once counted is. */
+ * serve no other device. Each is counted as a walk of the buffers reaches it,
+ * and those a write has at the walk's end: the walk lets the cache's lock go
+ * between batches, so one taken behind it for anything but a write is not
+ * counted, and one let go once counted is. */
 int bcache_device_holds(block_device_t *dev);
 
 /**

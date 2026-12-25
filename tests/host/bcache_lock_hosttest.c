@@ -40,7 +40,8 @@
  * chosen before the halt is on its way, and then write its block as the next
  * mount's replay would: the older bytes must not come after those. One more has
  * the device go while an older image is on its way: the device must count as
- * held until that write has ended, since its record then serves another.
+ * held until that write has ended, since its record then serves another. So
+ * must a device with a write that began while the count's walk paused.
  *
  * Before those, one thread plays a rival that takes a block again the moment it
  * lets it go, or changes what a block waits for at each write of it: a get, a
@@ -93,6 +94,11 @@ static int no_wb;
 static struct bbuf *reclaim_target;
 static uint32_t release_reclaims;
 static int release_hooks;
+
+/* A buffer whose write another process begins when the cache's lock is next let
+ * go, as at a pause of a walk (`begun_row`). */
+static struct bbuf *write_begins;
+static void write_begin(struct bbuf *b);
 
 /* A first held by another process until the victim search has given way
  * sixty-four times, including the modeled sleep; every other buffer is
@@ -161,10 +167,14 @@ void spin_unlock_irqrestore(struct spinlock *lock, uint32_t flags)
 {
     int reclaim = lock == &cache_spin && reclaim_target && reclaim_target->holder == -1 &&
                   !reclaim_target->dirty;
+    struct bbuf *begins = lock == &cache_spin ? write_begins : 0;
 
     (void)flags;
     if (reclaim) {
         reclaim_target = 0;
+    }
+    if (begins) {
+        write_begins = 0;
     }
     __atomic_store_n(&lock->locked, 0u, __ATOMIC_RELEASE);
     if (reclaim) {
@@ -172,6 +182,9 @@ void spin_unlock_irqrestore(struct spinlock *lock, uint32_t flags)
 
         release_hooks++;
         release_reclaims += bcache_shrink(100000, 0, &written);
+    }
+    if (begins) {
+        write_begin(begins);
     }
 }
 
@@ -1702,8 +1715,52 @@ static void gone_row(void)
     printf("bcache_lock_hosttest: gone beside a write: %d held\n", gone_holds);
 }
 
-/** The drop beside a write of each kind, and the loss of the device beside one,
- * which `--drop-only` runs alone. */
+/** Hold `b` for a write by the process of the drop's rows. */
+static void write_begin(struct bbuf *b)
+{
+    process_t *was = thread_proc;
+
+    thread_proc = &drop_proc;
+    CHECK(try_hold_writing(b), "a write takes its buffer in the walk's pause");
+    thread_proc = was;
+}
+
+/** The count of the device's held buffers has a write that began while the walk
+ * had let the cache's lock go, on a buffer the walk had yet to reach. */
+static void begun_row(void)
+{
+    process_t *was = thread_proc;
+    struct bbuf *b, *first = 0;
+    uint32_t written = 0;
+    unsigned i;
+    int held;
+
+    CHECK(bcache_invalidate(&disk) == 0, "the row of a write begun starts with no buffers");
+    (void)bcache_shrink(100000, 0, &written);
+    for (i = 0; i < WALK_BATCH + 8u; i++) {
+        b = bcache_get_blank(&disk, i);
+        CHECK(b != 0, "the row fills more than a batch of the walk");
+        if (!b) {
+            return;
+        }
+        first = first ? first : b; /* the last that the walk reaches */
+        bcache_release(b);
+    }
+    drop_proc.pid = 72;
+    write_begins = first;
+    held = bcache_device_holds(&disk);
+    CHECK(held == 1 && !write_begins, "a write begun in the walk's pause is counted");
+    thread_proc = &drop_proc;
+    wb_take();
+    let_go(first);
+    wb_give();
+    thread_proc = was;
+    CHECK(bcache_device_holds(&disk) == 0, "and is not once it has ended");
+    printf("bcache_lock_hosttest: a write begun in a pause: %d held\n", held);
+}
+
+/** The drop beside a write of each kind, the loss of the device beside one and
+ * the count beside one that begins, which `--drop-only` runs alone. */
 static void drop_rows(void)
 {
     bcache_set_limit(48);
@@ -1712,6 +1769,7 @@ static void drop_rows(void)
     drop_row(DROP_PARTS);
     drop_row(DROP_SEVERAL);
     gone_row();
+    begun_row();
 }
 
 int main(int argc, char **argv)
