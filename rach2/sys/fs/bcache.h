@@ -913,7 +913,9 @@ int bcache_invalidate(block_device_t *dev);
 
 /**
  * Drop every buffer of `dev` at the end of an unmount, whatever its state,
- * and clear the device's failed-write and halt marks: a dirty one's write
+ * and clear the device's failed-write and halt marks: a write on its way is
+ * waited for, since the device may be mounted again at once and the older
+ * bytes would land on what that mount's replay wrote, a dirty buffer's write
  * is given up, a held one is dropped at its release, and the rest at once,
  * as Linux's `kill_block_super` goes on past a failed `sync_blockdev` and
  * `invalidate_bdev` passes over a busy page (fs/super.c:1722). The count of
@@ -925,19 +927,22 @@ int bcache_invalidate(block_device_t *dev);
 int bcache_drop(block_device_t *dev);
 
 /**
- * A file system on `dev` halted after an error: write none of the device's
- * blocks from now on (BLOCK_WRITES_HALTED). A sync answers -EIO, and an
- * eviction, a shrink and the flusher pass the dirty blocks over, which stay
- * dirty until the unmount drops them (`bcache_drop`), so that the medium
- * keeps what the last sync before the halt wrote. Waits for nothing, and may be
- * called under the cache's write lock, as by a journal that a failed write
- * aborts (`bcache_journal`).
+ * A file system on `dev` halted after an error: choose none of the device's
+ * blocks for a write from now on (BLOCK_WRITES_HALTED). A sync answers -EIO,
+ * and an eviction, a shrink and the flusher pass the dirty blocks over, which
+ * stay dirty until the unmount drops them (`bcache_drop`). A write chosen
+ * before the halt may still reach the device, whether the disk has it or it
+ * waits for a request: all that must come before it is there, so the medium is
+ * as after a halt a moment later. Waits for nothing, and may be called under
+ * the cache's write lock, as by a journal that a failed write aborts
+ * (`bcache_journal`).
  */
 void bcache_halt_writes(block_device_t *dev);
 
 /** Enter or leave metadata recovery under the mount lock. A write error
  * during recovery, including reclaim in a cache miss, halts the device
- * before another buffer is submitted. Leaving recovery keeps the halt. */
+ * before another buffer is chosen for a write. Leaving recovery keeps the
+ * halt. */
 void bcache_recovering(block_device_t *dev, int active);
 
 /**

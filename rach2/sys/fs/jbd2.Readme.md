@@ -125,7 +125,7 @@ A failed write that no commit and no checkpoint waits for, such as one of a file
 After an abort:
 
 * No handle opens, no change is given leave, and no transaction commits.
-* The cache writes nothing of the volume to its place any more (`bcache_halt_writes`).
+* The cache chooses no block of the volume for a write to its place any more (`bcache_halt_writes`). A write chosen before may still go there; its transaction is in the log, which the next mount replays, and the unmount waits for it.
 * The log's start stays, so that the next mount replays what was committed.
 * Everybody who waits wakes with the error.
 

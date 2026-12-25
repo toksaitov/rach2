@@ -7771,12 +7771,41 @@ uint32_t bcache_reserve(block_device_t *dev, uint32_t n)
     return ready;
 }
 
-/* The walk of `bcache_device_gone` without the device's loss: it lets
- * `cache_spin` go every WALK_BATCH buffers (`bufs_next`), and `wb_lock`,
- * held throughout, keeps every dirty mark, so a mark a holder makes waits
- * for the walk's end and the buffer is then dropped at its release. The
- * failed-write mark is cleared under `cache_spin`, as `bcache_invalidate`
- * clears it. */
+/** Wait for the end of every write of a buffer of `dev`, or of an image of
+ * one, that is on its way: a reclaim writes a block with no use of the mount,
+ * and may still wait for a request. A write is chosen under `wb_lock`, which is
+ * held at the return, so none begins after the last look. `wb_lock` is held,
+ * and given up for each wait. */
+static void writes_wait(block_device_t *dev)
+{
+    uint32_t flags = cache_lock(), n = 0;
+    struct bbuf *b = bufs;
+
+    while (b) {
+        struct bbuf *v = b->dev == dev ? b : 0;
+
+        stat_visits++;
+        while (v && !v->writing) {
+            v = v->older;
+        }
+        if (v) {
+            wait_unheld(v, flags);
+            flags = cache_lock();
+            n = 0;
+            b = bufs;
+        } else {
+            b = bufs_next(b, &n, &flags);
+        }
+    }
+    cache_unlock(flags);
+}
+
+/* The walk of `bcache_device_gone` without the device's loss, once no write
+ * is on its way (`writes_wait`): it lets `cache_spin` go every WALK_BATCH
+ * buffers (`bufs_next`), and `wb_lock`, held throughout, keeps every dirty
+ * mark, so a mark a holder makes waits for the walk's end and the buffer is
+ * then dropped at its release. The failed-write mark is cleared under
+ * `cache_spin`, as `bcache_invalidate` clears it. */
 int bcache_drop(block_device_t *dev)
 {
     struct bbuf *b, *reap = 0;
@@ -7784,6 +7813,7 @@ int bcache_drop(block_device_t *dev)
     int dropped = 0;
 
     wb_take();
+    writes_wait(dev);
     flags = cache_lock();
     slot_forget(dev);
     for (b = bufs; b; b = bufs_next(b, &n, &flags)) {

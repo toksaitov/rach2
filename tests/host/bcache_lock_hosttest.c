@@ -36,6 +36,10 @@
  * those writes, where a sync may fail, but one that answers 0 has still left
  * every version let go before it began.
  *
+ * Four rows drop a halted device's buffers, as its unmount does, while a write
+ * chosen before the halt is on its way, and then write its block as the next
+ * mount's replay would: the older bytes must not come after those.
+ *
  * Before those, one thread plays a rival that takes a block again the moment it
  * lets it go, or changes what a block waits for at each write of it: a get, a
  * sync and a write of one block must end after a few of its turns.
@@ -116,6 +120,13 @@ static struct bbuf *rival_held;
 static int rival_on, rival_way, rival_takes;
 static void rival_again(void);
 static void rival_changes(void);
+
+/* The rows of a drop beside a write (`drop_row`): set while one runs; a write
+ * has come to the device, which keeps it there until the thread that drops the
+ * buffers waits or has ended; and that thread's process. */
+static int drop_on, drop_write, drop_waits, drop_ended;
+static process_t drop_proc;
+static void drop_meets_write(void);
 
 /** The kernel's panic: print the text and stop. */
 void k_panic(const char *s)
@@ -245,6 +256,9 @@ int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
             reuse_held = 0;
             thread_proc = was;
         }
+    }
+    if (thread_proc == &drop_proc) {
+        __atomic_store_n(&drop_waits, 1, __ATOMIC_SEQ_CST);
     }
     while (!cond(arg)) {
         delayed_progress();
@@ -453,6 +467,7 @@ static int disk_write(block_device_t *d, uint64_t lba, uint32_t count, const voi
     (void)d;
     sched_yield();
     rival_changes();
+    drop_meets_write();
     for (i = 0; i < count / BCACHE_BLOCK_SECTORS; i++) {
         uint64_t v = version_of(p + (size_t)i * BCACHE_BLOCK_BYTES);
         uint64_t blk = lba / BCACHE_BLOCK_SECTORS + i;
@@ -1443,6 +1458,160 @@ static void left_turn_row(void)
     bcache_set_limit(48);
 }
 
+/* The write that `drop_row` has on its way: a reclaim's of a block, a reclaim's
+ * of an older image of a block that nobody holds, a sync's of a block in two
+ * parts, around a sector that a journal keeps, and one of a sync's several. */
+#define DROP_BLOCK   0
+#define DROP_IMAGE   1
+#define DROP_PARTS   2
+#define DROP_SEVERAL 3
+#define DROP_BLK     9u  /* the block written */
+#define DROP_WAITER  8u  /* a block that waits for it, for DROP_IMAGE */
+#define DROP_FIRST   40u /* one that its newer state waits for */
+
+/** Keep a write of the drop's row in the device until the drop waits for it or
+ * has ended. */
+static void drop_meets_write(void)
+{
+    if (!drop_on) {
+        return;
+    }
+    __atomic_store_n(&drop_write, 1, __ATOMIC_SEQ_CST);
+    while (!__atomic_load_n(&drop_waits, __ATOMIC_SEQ_CST) &&
+           !__atomic_load_n(&drop_ended, __ATOMIC_SEQ_CST)) {
+        sched_yield();
+    }
+}
+
+/** Store version `v` in block `blk` as a directory's entries, under the
+ * caller's orders. */
+static void drop_entry(uint64_t blk, uint64_t v)
+{
+    struct bbuf *b = bcache_get(&disk, blk);
+
+    CHECK(b != 0 && bcache_change(b) == 0, "the drop's row changes a block of entries");
+    if (b) {
+        version_put(b->data, v);
+        bcache_dirty_entry(b);
+        bcache_release(b);
+    }
+}
+
+/** Make the block of the drop's row dirty, and what `kind` asks for beside it.
+ */
+static void drop_ready(int kind)
+{
+    struct bbuf *b;
+
+    if (kind == DROP_IMAGE) {
+        drop_entry(DROP_BLK, 1);
+        CHECK(bcache_order_after(&disk, DROP_BLK) == 0, "an order on the block is kept");
+        drop_entry(DROP_WAITER, 1);
+        bcache_order_end();
+        drop_entry(DROP_FIRST, 1);
+        CHECK(bcache_order_after(&disk, DROP_FIRST) == 0, "and one on another block");
+        drop_entry(DROP_BLK, 2);
+        bcache_order_end();
+        b = index_find(&disk, DROP_BLK);
+        CHECK(b && b->older && b->older->dirty, "the block has an older image, not yet written");
+        return;
+    }
+    b = bcache_get_blank(&disk, DROP_BLK);
+    CHECK(b != 0, "the drop's row gets its block");
+    if (!b) {
+        return;
+    }
+    version_put(b->data, 1);
+    bcache_dirty(b);
+    if (kind == DROP_PARTS) {
+        bcache_journal_hold(b, 2 * BLOCK_SECTOR_SIZE, BLOCK_SECTOR_SIZE);
+    }
+    bcache_release(b);
+}
+
+/** Write the block of the drop's row, as `kind` says. */
+static void drop_writes(int kind)
+{
+    static process_t writer;
+    uint32_t written = 0;
+
+    writer.pid = 71;
+    thread_proc = &writer;
+    if (kind == DROP_BLOCK || kind == DROP_IMAGE) {
+        (void)bcache_shrink(1, 1, &written);
+    } else {
+        (void)bcache_sync_several(&disk);
+    }
+}
+
+/** Once a write is in the device, halt it, drop its buffers and end its
+ * journal, as the unmount of a volume that stopped does, and store other bytes
+ * in the block, as the replay of the next mount does. */
+static void drop_unmounts(void)
+{
+    drop_proc.pid = 72;
+    thread_proc = &drop_proc;
+    while (!__atomic_load_n(&drop_write, __ATOMIC_SEQ_CST)) {
+        sched_yield();
+    }
+    bcache_halt_writes(&disk);
+    (void)bcache_drop(&disk);
+    (void)bcache_journal(&disk, 0, 0);
+    __builtin_memset(image + DROP_BLK * BCACHE_BLOCK_BYTES, 0xEE, BCACHE_BLOCK_BYTES);
+    __atomic_store_n(&drop_ended, 1, __ATOMIC_SEQ_CST);
+}
+
+/** A thread of the drop's row: the write of the kind at `arg`, or with NULL the
+ * unmount. */
+static void *drop_run(void *arg)
+{
+    const int *kind = arg;
+
+    if (kind) {
+        drop_writes(*kind);
+    } else {
+        drop_unmounts();
+    }
+    return 0;
+}
+
+/**
+ * Halt the device and drop its buffers while a write of `kind`, chosen before
+ * the halt, is in the device. The drop must end after the write, since the
+ * device may be mounted again at once, and older bytes that landed then would
+ * be under a block that the journal's replay had written.
+ */
+static void drop_row(int kind)
+{
+    void *args[2];
+    uint32_t i, other = 0, written = 0;
+
+    CHECK(bcache_invalidate(&disk) == 0, "the drop's row starts with no disk buffers");
+    (void)bcache_shrink(100000, 0, &written);
+    bcache_sync_last(&disk, 0, 0, 0);
+    if (kind == DROP_PARTS || kind == DROP_SEVERAL) {
+        CHECK(bcache_journal(&disk, journal_wrote, 0) == 0, "the device takes a journal");
+        journal_row = kind == DROP_SEVERAL;
+    }
+    drop_ready(kind);
+    drop_write = drop_waits = drop_ended = 0;
+    drop_on = 1;
+    args[0] = &kind;
+    args[1] = 0;
+    CHECK(host_threads_run(2, drop_run, args) == 0, "the drop's two threads run");
+    drop_on = journal_row = 0;
+    for (i = 0; i < BCACHE_BLOCK_BYTES; i++) {
+        other += image[DROP_BLK * BCACHE_BLOCK_BYTES + i] != 0xEE;
+    }
+    CHECK(other == 0, "no byte of a write chosen before the halt lands after the drop");
+    CHECK(!(disk.flags & BLOCK_WRITES_HALTED) && ndirty == 0 && !index_find(&disk, DROP_BLK),
+          "and the drop leaves neither the halt nor a block");
+    lists_whole("a drop beside a write");
+    __builtin_memset(on_disk, 0, sizeof(on_disk));
+    printf("bcache_lock_hosttest: drop beside a write, kind %d: %u bytes came after it\n", kind,
+           (unsigned)other);
+}
+
 /**
  * Threads that dirty, sync, checkpoint and reclaim the blocks of a device with
  * a journal, whose syncs have several writes out at once (`sync_several`),
@@ -1468,6 +1637,16 @@ static void several_row(void)
     bcache_set_limit(48);
 }
 
+/** The drop beside a write of each kind, which `--drop-only` runs alone. */
+static void drop_rows(void)
+{
+    bcache_set_limit(48);
+    drop_row(DROP_BLOCK);
+    drop_row(DROP_IMAGE);
+    drop_row(DROP_PARTS);
+    drop_row(DROP_SEVERAL);
+}
+
 int main(int argc, char **argv)
 {
     static const int dirty_and_sync[6] = {ROLE_WRITER, ROLE_WRITER, ROLE_WRITER,
@@ -1489,6 +1668,11 @@ int main(int argc, char **argv)
         printf("bcache_lock_hosttest: several writes: %s\n", fails ? "fail" : "pass");
         return fails != 0;
     }
+    if (argc > 1 && __builtin_strcmp(argv[1], "--drop-only") == 0) {
+        drop_rows();
+        printf("bcache_lock_hosttest: drops: %s\n", fails ? "fail" : "pass");
+        return fails != 0;
+    }
     release_reclaim_rows();
     delayed_first_row(0);
     delayed_first_row(1);
@@ -1503,6 +1687,7 @@ int main(int argc, char **argv)
     rival_way_row(0);
     rival_way_row(1);
     left_turn_row();
+    drop_rows();
     CHECK(bcache_invalidate(&disk) == 0, "the rival's rows leave no disk buffers");
     __builtin_memset(image, 0, sizeof(image));
     bcache_sync_last(&disk, yield_last, 0, 0);
