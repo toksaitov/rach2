@@ -314,3 +314,4 @@ The bullets state only what the records show. A fact the records do not hold, su
 | QEMU's write log fails a joined request of as many pieces as the host takes | QEMU 10.2.1 | 95 | unreported | [95-ext4/upstream.md](95-ext4/upstream.md#qemus-write-log-fails-a-joined-request-of-as-many-pieces-as-the-host-takes) |
 | GLib empties the file it replaces when the disk is full | GLib 2.90.1 | 95 | fixed upstream in 2.91.1 | [95-ext4/upstream.md](95-ext4/upstream.md#glib-empties-the-file-it-replaces-when-the-disk-is-full) |
 | Thunar stays in the folder of a disk that was pulled out | Thunar 4.20.10 | 95 | unreported | [95-ext4/upstream.md](95-ext4/upstream.md#thunar-stays-in-the-folder-of-a-disk-that-was-pulled-out) |
+| findmnt --verify warns of a list of types that fstab may have | util-linux 2.42.4 | 95 | unreported | [95-ext4/upstream.md](95-ext4/upstream.md#findmnt---verify-warns-of-a-list-of-types-that-fstab-may-have) |
