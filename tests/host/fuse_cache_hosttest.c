@@ -16,8 +16,8 @@
  * race is certain. A node is freed the moment its last hold goes, where the
  * address sanitizer sees any later use of it.
  *
- * A directory held by nothing but a name kept in it is removed: the removal
- * uses it after the name has gone.
+ * A directory held by nothing but a name kept in it outlives neither its
+ * removal nor an invalidation of that name.
  */
 #include "fs/fuse/fusefs.h"
 #include "lib/kerrno.h"
@@ -518,6 +518,40 @@ static void removed_directory(void)
     CHECK(root->refs == before, "the removed directory's hold of its parent, once");
 }
 
+/** The daemon invalidates a name whose time has passed and which alone holds
+ * its directory, for INVAL_ENTRY and for DELETE. */
+static void invalidated_name(void)
+{
+    unsigned int before = root->refs;
+    struct {
+        struct fuse_notify_inval_entry_out out;
+        char name[8];
+    } inval;
+    struct {
+        struct fuse_notify_delete_out out;
+        char name[8];
+    } gone;
+
+    k_memset(&inval, 0, sizeof(inval));
+    inval.out.parent = DIR_ID;
+    inval.out.namelen = 4;
+    k_strncpy((char *)(&inval.out + 1), "gone", sizeof(inval.name));
+    lone_directory("d", 1);
+    now += 2 * SECOND;
+    CHECK(fuse_notify(&fs, FUSE_NOTIFY_INVAL_ENTRY, &inval, sizeof(inval)) == 0, "INVAL_ENTRY");
+    CHECK(!fuse_node_find(&fs, DIR_ID), "the directory of an invalidated name has gone");
+
+    k_memset(&gone, 0, sizeof(gone));
+    gone.out.parent = DIR_ID;
+    gone.out.namelen = 4;
+    k_strncpy((char *)(&gone.out + 1), "gone", sizeof(gone.name));
+    lone_directory("d", 1);
+    now += 2 * SECOND;
+    CHECK(fuse_notify(&fs, FUSE_NOTIFY_DELETE, &gone, sizeof(gone)) == 0, "DELETE");
+    CHECK(!fuse_node_find(&fs, DIR_ID), "the directory of a deleted name has gone");
+    CHECK(root->refs == before, "each directory's hold of its parent, once");
+}
+
 /** Run every row on one mount, and check at the end that nothing is left. */
 int main(void)
 {
@@ -530,6 +564,7 @@ int main(void)
     mnt.priv = &fs;
 
     removed_directory();
+    invalidated_name();
 
     fuse_put(&mnt, root);
     CHECK(!fuse_node_find(&fs, FUSE_ROOT), "the root has gone");

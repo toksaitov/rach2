@@ -1128,30 +1128,32 @@ static int inval_inode(struct fuse_fs *fs, const struct fuse_notify_inval_inode_
  * INVAL_ENTRY and DELETE: the parent's attributes expire and the name goes
  * from the cache; DELETE's child, when the name names it, has its
  * attributes expire too, and a name of another node is -ENOENT, as Linux's
- * `fuse_reverse_inval_entry`. A parent the mount does not keep is -ENOENT.
+ * `fuse_reverse_inval_entry`. A parent the mount does not keep is -ENOENT,
+ * and one that only the name held goes with it.
  */
 static int inval_entry(struct fuse_fs *fs, uint64_t parent, uint64_t child, const char *name)
 {
     struct fuse_node *dir = fuse_node_find(fs, parent), *n = NULL;
-    int found;
+    int rc = 0;
 
     if (!dir) {
         return -ENOENT;
     }
-    found = fuse_name_find(dir, name, &n);
-    if (found > 0) {
+    fuse_hold(NULL, dir);
+    if (fuse_name_find(dir, name, &n) > 0) {
         if (child && n->id != child) {
-            fuse_put(NULL, n);
-            return -ENOENT;
-        }
-        if (child) {
+            rc = -ENOENT;
+        } else if (child) {
             fuse_attr_changed(n);
         }
         fuse_put(NULL, n);
     }
-    dir->attr_until = 0;
-    fuse_name_drop(dir, name);
-    return 0;
+    if (rc == 0) {
+        dir->attr_until = 0;
+        fuse_name_drop(dir, name);
+    }
+    fuse_put(NULL, dir);
+    return rc;
 }
 
 /**
