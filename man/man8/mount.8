@@ -88,6 +88,10 @@ first, and so writes to the device, with
 too.
 .Fl o Cm ro,noload
 looks at a volume and changes nothing.
+Without
+.Fl t
+the kernel is asked for ext4, ext3 and ext2 in this order, so a disk that
+Linux made needs no type named.
 .Pp
 The kernel honours or records only
 .Ql ro ,
@@ -99,7 +103,14 @@ The kernel honours or records only
 .Ql relatime ,
 and
 .Ql silent
-flags.
+flags,
+and the options of the file system itself, such as
+.Ql noload
+and
+.Ql errors=remount-ro
+of ext2, ext3 and ext4, which
+.Xr mount 2
+lists.
 .Ql remount
 changes those flags on a mount, as
 .Xr mount 2
@@ -233,6 +244,10 @@ Current mounts and their options.
 .Sh EXAMPLES
 .Dl mount -t vfat /dev/disk0p1 /mnt
 .Dl umount /mnt
+A disk that Linux made, ext2, ext3 or ext4, and the same without a change to
+it:
+.Dl mount /dev/disk1p1 /mnt
+.Dl mount -t ext4 -o ro,noload /dev/disk1p1 /mnt
 After attaching an ext2 image to loop device 0:
 .Dl mount -t ext2 /dev/loop0 /mnt
 .Dl umount /mnt
