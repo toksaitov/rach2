@@ -693,11 +693,11 @@ uint32_t procfs_mount_dev(int i, const struct vfs_mount *m)
     return 0x10u + (uint32_t)i;
 }
 
-/** The clock, which no row reads. */
 /** Nothing: no other processor asks this one for work. */
 void smp_service(void)
 {}
 
+/** The clock, which no row reads. */
 void rtc_realtime(int64_t *seconds, int64_t *nanoseconds)
 {
     *seconds = 0;
