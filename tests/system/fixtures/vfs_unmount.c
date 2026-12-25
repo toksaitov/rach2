@@ -90,7 +90,7 @@ struct vfs_mount {
     struct vfs_type *type;
     struct vfs_mount *parent;
     void *root, *covered;
-    const char *covered_path;
+    const char *covered_path, *source;
     int state, inprogress, draining, claim;
     uint32_t own_visits; /* of `inprogress`, the kernel's own */
     uint32_t refs, drain_since;
@@ -126,6 +126,7 @@ struct process {
     uint64_t wakeup_tick;
 };
 static struct vfs_mount records[6], *mounts[6];
+static struct vfs_mount *root_record = &records[0]; /* the machine's root */
 static struct block_device disks[6];
 static int mount_slots = 6;
 static int lookup_error, resolve_calls, syncs, prepares, flushes, invalidates;
