@@ -14,8 +14,9 @@
  * the processor time of all of them in the kernel, WAITS how often they slept,
  * then what the disk was given before the last call ended, and the time of the
  * `sync` after it. `nd.only=BLOCK,PROCESSES` takes one case alone, `nd.type=` a
- * volume of another type, and `nd.profile=1` has our kernel sample itself
- * during the calls and prints the samples after the lines.
+ * volume of another type, and `nd.file=KIB` files of that size, one after the
+ * other, whose making and close are then timed too. `nd.profile=1` has our
+ * kernel sample itself during the calls and prints the samples after the lines.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -44,7 +45,7 @@ struct shared {
 };
 static struct shared *shared;
 static char block[1 << 20] __attribute__((aligned(4096)));
-static long mib = 256, rounds = 3, only_block, only_all, profiled;
+static long mib = 256, rounds = 3, only_block, only_all, profiled, file_kib;
 
 static double now(void)
 {
@@ -94,23 +95,47 @@ static void sample(int start)
     need(fclose(f) == 0, SAMPLER);
 }
 
+/** The bytes of each file of a process that writes `share`, and in `*count` how
+ * many it has. */
+static long file_bytes(long share, long *count)
+{
+    long bytes = file_kib ? file_kib << 10 : share;
+
+    *count = share / bytes;
+    return bytes;
+}
+
+/** Make file `n` of process `me`, or remove it. */
+static int file_made(int me, long n, int gone)
+{
+    char path[64];
+    int fd;
+
+    snprintf(path, sizeof(path), "/mnt/new%d.%ld", me, n);
+    fd = gone ? unlink(path) : open(path, O_CREAT | O_EXCL | O_WRONLY, 0644);
+    need(fd >= 0, path);
+    return fd;
+}
+
 /** Process `me` of `all`: its share of the data, in calls of `size` bytes. */
 static void work(int me, int all, long size)
 {
-    char path[64];
-    long left = (mib << 20) / all;
-    int fd;
+    long count, n, left, bytes = file_bytes((mib << 20) / all, &count);
+    int fd = file_made(me, 0, 0);
 
-    snprintf(path, sizeof(path), "/mnt/new%d", me);
-    fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0644);
-    need(fd >= 0, path);
     __sync_fetch_and_add(&shared->ready, 1);
     while (!__sync_fetch_and_add(&shared->go, 0)) {
         sched_yield();
     }
     shared->from[me] = now();
-    for (; left > 0; left -= size) {
-        need(write(fd, block, size) == size, "write");
+    for (n = 0; n < count; n++) {
+        fd = n ? file_made(me, n, 0) : fd;
+        for (left = bytes; left > 0; left -= size) {
+            long len = left < size ? left : size;
+
+            need(write(fd, block, len) == len, "write");
+        }
+        need(!file_kib || close(fd) == 0, "close");
     }
     shared->to[me] = now();
     _exit(0);
@@ -119,8 +144,7 @@ static void work(int me, int all, long size)
 static void round_of(long size, int all, int number)
 {
     struct rusage before, after;
-    long from[2], to[2];
-    char path[64];
+    long from[2], to[2], count, n;
     double first, last, at;
     int me;
 
@@ -157,9 +181,9 @@ static void round_of(long size, int all, int number)
                (after.ru_stime.tv_usec - before.ru_stime.tv_usec) / 1e3,
            after.ru_nvcsw - before.ru_nvcsw, (to[1] - from[1]) / 2048.0, to[0] - from[0],
            now() - at);
-    for (me = 0; me < all; me++) {
-        snprintf(path, sizeof(path), "/mnt/new%d", me);
-        need(unlink(path) == 0, path);
+    (void)file_bytes((mib << 20) / all, &count);
+    for (n = 0; n < count * all; n++) {
+        (void)file_made(n % all, n / all, 1);
     }
     sync();
 }
@@ -188,6 +212,7 @@ int main(void)
         sscanf(word, "nd.mib=%ld", &mib);
         sscanf(word, "nd.rounds=%ld", &rounds);
         sscanf(word, "nd.profile=%ld", &profiled);
+        sscanf(word, "nd.file=%ld", &file_kib);
         sscanf(word, "nd.only=%ld,%ld", &only_block, &only_all);
     }
     fd = open("/m/0.ko", O_RDONLY);
