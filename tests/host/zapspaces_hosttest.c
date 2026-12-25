@@ -101,7 +101,7 @@ static struct vm_spaces *part_spaces(void *data)
     return &owner(data)->spaces;
 }
 
-static const struct vm_device_ops part_ops = {part_page, part_put, NULL, 0, part_spaces, 0};
+static const struct vm_device_ops part_ops = {part_page, part_put, NULL, 0, part_spaces};
 
 /** Map four pages of part `part` of the object at `va` in `mm`: 0 or -1. */
 static int map_part(struct mm *mm, uintptr_t va, int *part)
@@ -329,7 +329,7 @@ static struct vm_spaces *tspaces(void *data)
     return &towner(data)->spaces;
 }
 
-static const struct vm_device_ops t_ops = {tpage, part_put, NULL, 0, tspaces, 0};
+static const struct vm_device_ops t_ops = {tpage, part_put, NULL, 0, tspaces};
 
 struct host_timespec {
     long tv_sec;

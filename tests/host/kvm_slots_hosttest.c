@@ -1830,7 +1830,7 @@ static void gp_rows(void)
     CHECK(host_threads_run(3, gp_thread, args) == 0, "the replacements' threads");
     gp_threads = 0;
     CHECK(vm.srcu_readers[0] == 0 && vm.srcu_readers[1] == 0 && vm.srcu_waiting == 0 &&
-              vm.srcu_gp_lock.owner == NULL,
+              vm.srcu_gp_lock.owner == 0,
           "the read side idle after both");
 }
 
