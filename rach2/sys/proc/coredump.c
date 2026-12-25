@@ -8,6 +8,7 @@
 #include "elf.h"
 #include "../fpu.h"
 #include "process.h"
+#include "sched.h"
 #include "tgroup.h"
 #include "wait_queue.h"
 #include "../lib/kerrno.h"
@@ -575,16 +576,37 @@ static uintptr_t region_file_size(const struct core_region *r)
                : 0u;
 }
 
-/** Whether `mm` has a page at `addr`, in memory or in swap
- * (`paging_user_backed`). */
-static int page_had(struct mm *mm, uintptr_t addr)
-{
-    int had;
+/* The most of a hole the writer gets at once, 1 GiB, so that a dump of
+ * terabytes of holes sees a SIGKILL and gives way in between. */
+#define CORE_HOLE_MAX 0x40000000u
 
+/**
+ * The end of the hole that begins at `addr` in anonymous memory of `mm`: `addr`
+ * itself when the process has a page there, in memory or in swap
+ * (`paging_user_backed`), otherwise the next page, or where the page tables the
+ * process lacks around `addr` end (`mmu_user_skip`), so that a region of
+ * terabytes with few pages takes few steps. At most `end`, and at most
+ * CORE_HOLE_MAX past `addr`.
+ */
+static uintptr_t hole_end(struct mm *mm, uintptr_t addr, uintptr_t end)
+{
+    uintptr_t next = addr;
+
+    if (end - addr > CORE_HOLE_MAX) {
+        end = addr + CORE_HOLE_MAX;
+    }
     mm_read_begin(mm);
-    had = paging_user_backed(mm->dir, addr);
+    if (!paging_user_backed(mm->dir, addr)) {
+        next = mmu_user_skip(mm->dir, addr, end);
+        if (next == addr) {
+            next += PAGE_SIZE;
+        }
+        if (next > end || next < addr) {
+            next = end;
+        }
+    }
     mm_read_end(mm);
-    return had;
+    return next;
 }
 
 /**
@@ -592,29 +614,37 @@ static int page_had(struct mm *mm, uintptr_t addr)
  * swap, read through its address space; a page of a file it never touched,
  * brought in from the file as a read of /proc/PID/mem brings it, as Linux's
  * dump brings it, since a debugger reads the file's bytes from the core,
- * among them the version of libc that libthread_db checks; and a hole for a
- * page of anonymous memory it never touched. Each page is looked up in the
+ * among them the version of libc that libthread_db checks; and a hole for
+ * anonymous memory it never touched. Each page is looked up in the
  * address space as it is read, so a page another process sharing the space
  * has unmapped since the regions were taken is a hole. The vDSO's data page is
  * a hole, as Linux leaves it, since Linux's dump cannot take a page of that
  * mapping; it holds the kernel's clock, which says nothing of the process.
+ * The dump gives way after each page and each hole, as Linux's
+ * `dump_user_range` does.
  */
 static void region_write(struct core_out *o, struct mm *mm, const struct core_region *r)
 {
     uint8_t *page = kmalloc(PAGE_SIZE);
-    uintptr_t addr;
+    uintptr_t addr, next;
 
     if (!page) {
         o->err = -ENOMEM;
         return;
     }
-    for (addr = r->start; addr < r->end && o->err == 0; addr += PAGE_SIZE) {
-        if (r->holes || (!r->of_file && !page_had(mm, addr)) ||
-            paging_access(mm, addr, page, PAGE_SIZE, 0) != 0) {
-            (void)out(o, NULL, PAGE_SIZE);
+    for (addr = r->start; addr < r->end && o->err == 0; addr = next) {
+        next = r->of_file ? addr : hole_end(mm, addr, r->end);
+        if (next != addr) {
+            (void)out(o, NULL, (uint32_t)(next - addr));
         } else {
-            (void)out(o, page, PAGE_SIZE);
+            next = addr + PAGE_SIZE;
+            if (r->holes || paging_access(mm, addr, page, PAGE_SIZE, 0) != 0) {
+                (void)out(o, NULL, PAGE_SIZE);
+            } else {
+                (void)out(o, page, PAGE_SIZE);
+            }
         }
+        sched_give_way();
     }
     kfree(page);
 }

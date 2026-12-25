@@ -26,7 +26,10 @@
  * and the wait goes on until the core is written.
  *
  * A page of a mapped file the process never touched is read for the file,
- * where one of anonymous memory is a hole.
+ * where one of anonymous memory is a hole. A hole goes on past the page
+ * tables the process lacks, in pieces of at most 1 GiB, and ends where a table
+ * begins, so that a region of 2.5 GiB with two pages takes few writes, and the
+ * dump gives way after each.
  *
  * A process of 65533 inaccessible regions has 65534 program headers, which
  * the header's 16-bit field holds; one of 65534 or 65535 regions has
@@ -63,7 +66,12 @@ process_t *proc_list = &self;
 static uint8_t *file;
 static uint32_t file_len, file_cap;
 /* Calls of put, the call that grows the regions (0 for none), and counts. */
-static int writes, grow_at, waits, wakes, fpu_saves, failures;
+static int writes, grow_at, waits, wakes, fpu_saves, give_ways, failures;
+/* A region of the sparse row: its pages are `sparse_page`'s two, and the
+ * page tables those have are all the process has. 0 in the other rows. */
+static uintptr_t sparse;
+#define SPARSE_SIZE 0xA0000000u /* 2.5 GiB */
+#define SPARSE_LAST (SPARSE_SIZE - 3u * PAGE_SIZE)
 
 /** Count and print a failure when `c` is false. */
 #define CHECK(c, detail)                                 \
@@ -138,14 +146,40 @@ int vdso_is_data(const struct vm_file *f)
     return 0;
 }
 
+/** Count a point where the dump gives way. */
+void sched_give_way(void)
+{
+    give_ways++;
+}
+
+/** The end of the span around `va` whose page tables the process lacks, a
+ * table at a time; `va` where it has one, as it has everywhere but in the
+ * sparse region. */
+uintptr_t mmu_user_skip(page_dir_t *dir, uintptr_t va, uintptr_t end)
+{
+    uintptr_t table = va & ~(MMU_TABLE_SPAN - 1);
+
+    (void)dir;
+    while (sparse && va < end && table != sparse &&
+           table != ((sparse + SPARSE_LAST) & ~(MMU_TABLE_SPAN - 1))) {
+        table += MMU_TABLE_SPAN;
+        va = table;
+    }
+    return va;
+}
+
 /** Whether the process has the page at `addr`: 1 for every page of a region
  * but the second page of a longer one, and 0 for that page and outside every
- * region. */
+ * region; in the sparse region, 1 for its first page and that at
+ * SPARSE_LAST. */
 int paging_user_backed(page_dir_t *dir, uintptr_t addr)
 {
     uint32_t i;
 
     (void)dir;
+    if (sparse) {
+        return addr == sparse || addr == sparse + SPARSE_LAST;
+    }
     for (i = 0; i < space.vm.count; i++) {
         if (addr >= model_regions[i].start && addr < model_regions[i].end) {
             return addr - model_regions[i].start != PAGE_SIZE;
@@ -349,6 +383,56 @@ static void file_pages_read(void)
           "a page of a mapped file the process never touched is read from the file");
 }
 
+/* What `put_sparse` has seen: the bytes so far, the largest hole, the
+ * places of the last pages written, and how many. */
+static uint64_t sparse_len, sparse_at[8];
+static uint32_t sparse_hole;
+static int sparse_pages;
+
+/** A writer that keeps no bytes: the place of each whole page written and
+ * the largest hole. */
+static int32_t put_sparse(void *ctx, const void *buf, uint32_t len)
+{
+    (void)ctx;
+    writes++;
+    if (!buf && len > sparse_hole) {
+        sparse_hole = len;
+    }
+    if (buf && len == PAGE_SIZE) {
+        sparse_at[sparse_pages++ & 7] = sparse_len;
+    }
+    sparse_len += len;
+    return 0;
+}
+
+/**
+ * A region of 2.5 GiB with a page at its start and one near its end is
+ * written with a step for each page of those two pages' tables and one for each
+ * 1 GiB of the rest, the pages at their places and the length whole, and
+ * the dump gives way after each step.
+ */
+static void sparse_region_steps(void)
+{
+    static const uint8_t notes[20] = {5};
+    uint32_t tables = 2u * (uint32_t)(MMU_TABLE_SPAN / PAGE_SIZE);
+
+    regions_set(1);
+    sparse = 0x10000000u;
+    model_regions[0].start = sparse;
+    model_regions[0].end = sparse + SPARSE_SIZE;
+    writes = give_ways = 0;
+    CHECK(core_write(put_sparse, NULL, notes, sizeof(notes), 0xFFFFFFFFu) == 0,
+          "the file of a sparse region is written");
+    CHECK(sparse_len == 4096u + (uint64_t)SPARSE_SIZE, "and has the region's whole length");
+    CHECK(sparse_pages == 2 && sparse_at[0] == 4096u && sparse_at[1] == 4096u + SPARSE_LAST,
+          "with the pages it has at their places");
+    CHECK(writes < (int)tables + 16, "missing page tables are passed in few steps");
+    CHECK(sparse_hole == CORE_HOLE_MAX, "a hole is written in pieces of at most 1 GiB");
+    CHECK(give_ways >= writes - 5 && give_ways <= writes,
+          "and the dump gives way after each page and each hole");
+    sparse = 0;
+}
+
 /**
  * The notes are built after the other threads park: the wait comes first,
  * the notes have a status for the parked thread, and a region it mapped
@@ -461,6 +545,7 @@ int main(void)
     sibling.tg = &group;
     regions_taken_once();
     file_pages_read();
+    sparse_region_steps();
     threads_park_first();
     thread_parks();
     numbering(65533);
@@ -471,7 +556,8 @@ int main(void)
     if (failures) {
         return 1;
     }
-    printf("coredump-test: pass: the regions taken once, the pages of a mapped file, the wait "
-           "for the threads to park, a thread's parking and the extended numbering\n");
+    printf("coredump-test: pass: the regions taken once, the pages of a mapped file, the "
+           "steps over a sparse region, the wait for the threads to park, a thread's parking and "
+           "the extended numbering\n");
     return 0;
 }
