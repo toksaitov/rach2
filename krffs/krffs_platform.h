@@ -147,8 +147,18 @@ void *krffs_map_file_readonly(int file_descriptor, off_t offset, size_t size);
  * Windows. `msync` takes only an address that is a multiple of the page size,
  * so on Unix the write starts at the page that holds `address`, which lies in
  * the mapping because a mapping starts on a page. Returns 0, or -1 on failure.
+ * After `krffs_defer_syncs(1)` it writes nothing and returns 0.
  */
 int krffs_sync_mapping(void *address, size_t size);
+
+/**
+ * Has `krffs_sync_mapping` do nothing while `deferred` is not 0, for a program
+ * that fills a new file which nobody reads before its end; it then ends the
+ * mode with 0 and syncs the whole mapping once. The allocator syncs each node
+ * it changes, os-real's image some 9,000 times, and on ext4 each of these
+ * writes the whole folio that has the node, 1 MiB in a file that `dd` wrote.
+ */
+void krffs_defer_syncs(int deferred);
 
 /**
  * Writes what the file `file_descriptor` holds in the system's cache to
