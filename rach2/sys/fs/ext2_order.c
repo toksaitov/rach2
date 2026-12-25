@@ -601,11 +601,12 @@ static int name_keeps_bytes(struct ext2_mount *em, const struct ext2_node *n)
  * Note the name of `n` just written in directory `d`, in the cache blocks
  * `blk` to `end`, when a later removal of a file's last name is to wait for it
  * (`names_commit`): in those blocks and in each that names a directory of its
- * path the medium may lack (`bcache_entry_only`), up to the first with the note
- * already, since the path above that one had it before. While the medium may
- * lack a name of a file whose node has left memory, every file counts as that
- * one. With a journal the commits keep this volume's names in their order, and
- * the name counts only for a removal on another volume (`vfs_given`). The
+ * path the medium may lack (`bcache_entry_only`), up to the root. A block with
+ * the note already does not end the walk, since the call that gave it may be on
+ * another processor and not yet have reached the blocks above. While the medium
+ * may lack a name of a file whose node has left memory, every file counts as
+ * that one. With a journal the commits keep this volume's names in their order,
+ * and the name counts only for a removal on another volume (`vfs_given`). The
  * caller holds the locks of `d` and `n`, and a mount that writes back.
  */
 static void name_only(struct ext2_mount *em, const struct ext2_node *d, struct ext2_node *n,
@@ -633,9 +634,9 @@ static void name_only(struct ext2_mount *em, const struct ext2_node *d, struct e
     n->made_here |= first;
     n->named_at = bcache_marks();
     for (; blk <= end; blk++) {
-        noted = bcache_entry_only(em->dev, blk);
+        (void)bcache_entry_only(em->dev, blk);
     }
-    for (depth = 0; !noted && depth < PATH_DEPTH; depth++) {
+    for (depth = 0; depth < PATH_DEPTH; depth++) {
         const struct ext2_newdir *e;
 
         flags = spin_lock_irqsave(&em->newdir_lock);
@@ -646,7 +647,7 @@ static void name_only(struct ext2_mount *em, const struct ext2_node *d, struct e
         if (ino == 0) {
             break;
         }
-        noted = bcache_entry_only(em->dev, blk);
+        (void)bcache_entry_only(em->dev, blk);
     }
     at = bcache_marks();
     flags = spin_lock_irqsave(&em->newdir_lock);

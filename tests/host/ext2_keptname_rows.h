@@ -537,6 +537,72 @@ static void kept_tied_row(void)
     flush_row_end();
 }
 
+/** Process B's turn ends once it has noted the block that names its directory
+ * and not yet the one above: the first take of the lock of the names' marks
+ * with a note on another block than its own. */
+static void kept_path_stop(struct spinlock *lock)
+{
+    if (lock == &ext2_em_of(&mnt)->newdir_lock &&
+        bcache_only_pending(&dev, bcache_marks(), crossed.first)) {
+        host_spin_hook = 0;
+        pass_turn();
+    }
+}
+
+/** Process B: the name "new" given in the first directory. */
+static void kept_path_body(void)
+{
+    host_spin_hook = kept_path_stop;
+    missed_rc = OPS->symlink(&mnt, crossed.dir, "new", "x");
+}
+
+/**
+ * Two names given on two processors in two directories of one new tree, the
+ * second while the first is on its way up their common path (`name_only`): the
+ * second has its whole path noted when its call returns, so that a power cut
+ * after a removal leaves it where it was given.
+ */
+static void kept_path_row(void)
+{
+    void *p = 0, *q = 0, *d[2] = {0, 0}, *f = 0;
+    int rc, err;
+
+    if (!flush_row_mount()) {
+        return;
+    }
+    rc = newname_file(mnt.root, "old", 0);
+    f = rc == 0 ? walk("/old", &err) : 0;
+    rc = f ? write_at(f, kept_data(), KEPT_BYTES, 0) : -EINVAL;
+    newname_put_dir(f);
+    check(rc == 0 && OPS->sync(&mnt) == 0 && OPS->give(&mnt) == 0,
+          "a file with a pointer block, synced");
+    p = newname_dir(mnt.root, "p", "/p");
+    q = p ? newname_dir(p, "q", "/p/q") : 0;
+    d[0] = q ? newname_dir(q, "a", "/p/q/a") : 0;
+    d[1] = q ? newname_dir(q, "b", "/p/q/b") : 0;
+    crossed.dir = d[0];
+    crossed.first = d[0] ? ((const struct ext2_node *)d[0])->block[0] : 0;
+    missed_rc = 1;
+    if (d[0] && d[1]) {
+        start_turns(kept_path_body);
+        pass_turn();
+        rc = missed_rc == 1 ? OPS->symlink(&mnt, d[1], "new", "x") : -EINVAL;
+        rc = rc == 0 ? OPS->unlink(&mnt, mnt.root, "old") : rc;
+        check(rc == 0 && turns_active() && !host_spin_hook,
+              "a name given and the file removed while another name is given");
+        finish_turns();
+    }
+    newname_put_dir(d[1]);
+    newname_put_dir(d[0]);
+    newname_put_dir(q);
+    newname_put_dir(p);
+    drop_as_crash();
+    check(mount_ro() == 0 && newname_absent("/old") && !newname_absent("/p/q/b/new"),
+          "a power cut after the removal leaves the name and its path");
+    unmount_image();
+    flush_row_end();
+}
+
 /**
  * A removal in one block of a directory after one in another that an fsync has
  * written: it leaves the other block alone, where a new name waits that must
@@ -582,6 +648,7 @@ static void kept_rows(void)
     kept_missed_row();
     kept_swept_row();
     kept_tied_row();
+    kept_path_row();
     kept_other_block_row();
     async_reuse_row("a new file takes a name kept back", REUSE_CREATE, REUSE_REMOVED | REUSE_TWO);
     async_reuse_row("a link takes a name kept back", REUSE_LINK,
