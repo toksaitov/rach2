@@ -371,6 +371,9 @@ static void fs_free(struct rcu_head *head)
  * fuseblk mount then sends DESTROY and waits for its answer, as Linux's
  * `fuse_send_destroy` does, so that a daemon such as ntfs-3g has written
  * its volume back before the unmount returns. Only SIGKILL ends that wait.
+ * The nodes kept for their failures go with the names, and again after the
+ * connection's end, which ends each RELEASE still out and with it perhaps the
+ * last hold of another such node (`fuse_put`).
  * A walk without locks may still be at a node of the mount, whose connection
  * it asks about ACLs (`fuse_check_acl`), so the mount's record goes after a
  * grace period, as the nodes and the connection's do.
@@ -390,6 +393,9 @@ static void fuse_unmount(struct vfs_mount *mnt)
         fuse_call(fs->conn, FUSE_DESTROY, 0, &args);
     }
     fuse_conn_abort(fs->conn);
+    fuse_conn_enter(fs->conn);
+    fuse_kept_drop(fs);
+    fuse_conn_leave(fs->conn);
     fuse_control_remove(fs->ctl);
     fuse_conn_put(fs->conn);
     call_rcu(&fs->rcu, fs_free);

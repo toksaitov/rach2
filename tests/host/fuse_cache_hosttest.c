@@ -1,11 +1,11 @@
 /**
  * fuse_cache_hosttest.c: what the kernel keeps over a FUSE daemon, the nodes
- * and names of rach2/sys/fs/fuse/inode.c, the pages of cache.c and
- * writeback.c, while the daemon's answers and other threads
+ * and names of rach2/sys/fs/fuse/inode.c, the pages of cache.c and writeback.c
+ * and the unmount of mount.c, while the daemon's answers and other threads
  * change it.
  *
  * host-deps: rach2/sys/fs/fuse/inode.c rach2/sys/fs/fuse/cache.c
- * host-deps: rach2/sys/fs/fuse/writeback.c
+ * host-deps: rach2/sys/fs/fuse/writeback.c rach2/sys/fs/fuse/mount.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/rcu_none.c tests/host/compat/kirq_none.c
@@ -31,17 +31,22 @@
  * file, and by the close. A file with no name left is not kept for that: one
  * removed while it was open, by the last of its names, by the daemon or never
  * named. Nor does one whose identity the daemon gives to another file keep that
- * file out. A
+ * file out, or one whose RELEASE is still out at the unmount stay behind. A
  * LOOKUP that the last close of its file overtakes leaves the file no older
  * size. A read past the last page that an index names keeps none of those bytes
  * as pages of the file's start.
  */
+#include "fs/fuse/control.h"
+#include "fs/fuse/device.h"
 #include "fs/fuse/fusefs.h"
+#include "fs/vfs_tree.h"
 #include "lib/kerrno.h"
 #include "lib/kstring.h"
 #include "mm/kheap.h"
 #include "mm/pressure.h"
+#include "proc/ns.h"
 #include "proc/percpu.h"
+#include "proc/process.h"
 
 extern int dprintf(int fd, const char *format, ...);
 extern int posix_memalign(void **p, unsigned long align, unsigned long size);
@@ -98,6 +103,9 @@ static void (*meanwhile)(void);
 /* What another thread does once the daemon has answered the next LOOKUP, and
  * before the answer is used, or NULL. */
 static void (*overtaking)(void);
+
+/* The node of a RELEASE that the daemon has yet to answer, held, or NULL. */
+static struct fuse_node *releasing;
 
 static struct fuse_fs fs;
 static struct vfs_mount mnt;
@@ -353,12 +361,78 @@ int fuse_send_as(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct 
     return 0;
 }
 
+/** INIT is sent. */
+int fuse_conn_start(struct fuse_conn *fc)
+{
+    (void)fc;
+    return 0;
+}
+
+/** The connection's end ends the RELEASE still out, and with it the hold of its
+ * node. */
+void fuse_conn_abort(struct fuse_conn *fc)
+{
+    (void)fc;
+    fuse_put(NULL, releasing);
+    releasing = NULL;
+}
+
+/** Not counted. */
+void fuse_conn_get(struct fuse_conn *fc)
+{
+    (void)fc;
+}
+
+/** The same. */
+void fuse_conn_put(struct fuse_conn *fc)
+{
+    (void)fc;
+}
+
+/** The rows give the notifications themselves. */
+void fuse_conn_set_notify(struct fuse_conn *fc, fuse_notify_fn fn, void *argument)
+{
+    (void)fc;
+    (void)fn;
+    (void)argument;
+}
+
 /* ---- The other files of the file system ---- */
 
-/** Everyone may. */
-int fuse_permission(struct fuse_fs *of)
+/** No row opens the device. */
+struct fuse_conn *fuse_device_conn(int fd)
+{
+    (void)fd;
+    return NULL;
+}
+
+/** No connection is shown. */
+int fuse_control_add(struct vfs_mount *of, struct fuse_fs *with)
 {
     (void)of;
+    (void)with;
+    return 0;
+}
+
+/** The same. */
+void fuse_control_remove(struct fuse_ctl *ctl)
+{
+    (void)ctl;
+}
+
+/** The rows call the bodies of the operations. */
+void fuse_ops_fill(struct vfs_ops *ops)
+{
+    (void)ops;
+}
+
+/** No row asks. */
+int fuse_may_access(struct vfs_mount *of, void *node, int want, int use_real)
+{
+    (void)of;
+    (void)node;
+    (void)want;
+    (void)use_real;
     return 0;
 }
 
@@ -512,6 +586,46 @@ void vfs_seq_dir_moved(void)
 void wq_wake_all(wait_queue_t *q)
 {
     (void)q;
+}
+
+/** The same. */
+void wait_queue_init(wait_queue_t *q)
+{
+    (void)q;
+}
+
+/** Nobody mounts by name. */
+int vfs_register_type(const struct vfs_type *type)
+{
+    (void)type;
+    return 0;
+}
+
+/** Nor with a subtype. */
+const char *vfs_text_copy(const char *text)
+{
+    (void)text;
+    return NULL;
+}
+
+/** The same. */
+void vfs_text_free(const char *text)
+{
+    (void)text;
+}
+
+/** No process calls. */
+int proc_is_kthread(const process_t *p)
+{
+    (void)p;
+    return 0;
+}
+
+/** The same. */
+struct userns *proc_userns(const process_t *p)
+{
+    (void)p;
+    return NULL;
 }
 
 /** The first user namespace's numbers are the kernel's. */
@@ -1165,6 +1279,22 @@ static void overtaken_lookup(void)
     fuse_put(&mnt, file);
 }
 
+/** The unmount comes while the daemon has yet to answer the RELEASE of a file
+ * with a failure to tell, which the connection's end then ends: the node goes
+ * with the mount. */
+static void unmounted_before_release(void)
+{
+    static struct vfs_mount other;
+    long before = kheap_host_blocks;
+
+    CHECK(fuse_mount_conn(&other, fs.conn) == 0, "another mount");
+    releasing = look_up(other.root, "f", FILE_ID, 0);
+    releasing->wb_fails = 1;
+    fuse_put(&other, other.root);
+    fuse_mount_ops()->unmount(&other);
+    CHECK(!releasing && kheap_host_blocks == before, "an unmount leaves no node behind");
+}
+
 /** A read across the last page that an index names, of a file longer than
  * 16 TiB: the bytes are the file's, and those past that page are kept as no
  * page of its start. */
@@ -1198,7 +1328,7 @@ int main(void)
     fs.max_read = 4 * FUSE_PAGE;
     fs.mnt = &mnt;
     root = fuse_root(&fs);
-    fuse_cache_register();
+    CHECK(fuse_mount_register() == 0, "the types and the shrinker of the pages");
     mnt.root = root;
     mnt.priv = &fs;
 
@@ -1218,6 +1348,7 @@ int main(void)
     refused_with_no_name();
     refused_then_replaced();
     overtaken_lookup();
+    unmounted_before_release();
     read_far();
     CHECK(kheap_host_blocks == blocks, "every block given back");
 
