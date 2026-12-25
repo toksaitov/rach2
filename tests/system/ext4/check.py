@@ -45,6 +45,7 @@ The directory of a failed case is moved to TMPDIR and kept, with the log, the
 volumes, the notes and the console, from which `cuts.py --seed S DIR` cuts
 again.
 
+A run whose log does not show what its case forces is made again, TRIES in all.
 A load is cut at up to 1000 points, `runtime` at 6000, or at --cuts of them.
 --replay names the program that replays each cut beside e2fsprogs, in place of
 Rach2's own, the host test of its replay; `model` is the model of journal.py,
