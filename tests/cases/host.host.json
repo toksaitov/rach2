@@ -561,6 +561,11 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "ext4_groups",
+          "checks": "tests/host/ext4_groups_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "ext4_htree",
           "checks": "tests/host/ext4_htree_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
           "source": "scenario"
