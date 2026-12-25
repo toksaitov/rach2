@@ -56,6 +56,10 @@
  * failures: the first file of a group is made while one allocation, one read or
  * one leave of the journal fails, each in turn.
  *
+ * runs: the allocator asked for runs of blocks and given them back, by itself:
+ * around a group's tables, up to its edge, beside blocks held back until a
+ * commit, where the volume has few to spare, and where it contradicts itself.
+ *
  * Each group runs alone with --NAME-only. The test includes no hosted header,
  * as ext2_hosttest.c does not.
  */
@@ -65,8 +69,10 @@
 
 /* ---- the volumes ---- */
 
-/* What mke2fs makes: the block size, the features beside FEATURES, the blocks
- * of a group, the groups of a flexible one, or 0, and the inodes. */
+/* What mke2fs makes, with the tables of each group sixteen blocks further on in
+ * it than in the one before, where `flex_bg` does not move them: the block
+ * size, the features beside FEATURES, the blocks of a group, the groups of a
+ * flexible one, or 0, and the inodes. */
 struct shape {
     const char *name;
     int block;
@@ -203,7 +209,7 @@ static uint8_t *made(const struct shape *s)
                           "-text4",
                           "-I256",
                           "-Jsize=4",
-                          "-Elazy_itable_init=1,root_owner=0:0",
+                          "-Elazy_itable_init=1,root_owner=0:0,stride=16",
                           "-b",
                           bs,
                           "-g",
@@ -628,10 +634,22 @@ static void damage_rows(void)
 
 /* ---- failures ---- */
 
+/** The free blocks of the mounted volume by its groups' descriptors. */
+static uint64_t groups_free(void)
+{
+    uint64_t n = 0;
+    uint32_t g;
+
+    for (g = 0; g < em->groups; g++) {
+        n += ext2_gd_count(ext2_gd(em, g), EXT2_GD_FREE_BLOCKS);
+    }
+    return n;
+}
+
 /** The first file of a group, with one byte or a few, on the volume `v`, while
  * the allocation, the read or the leave number `at` fails, by `kind`: whether
- * there was one of that number. The volume must be sound, and take the file at
- * the second try. */
+ * there was one of that number. The volume's count must be that of its groups,
+ * and the volume sound, and take the file at the second try. */
 static int failure_row(const uint8_t *v, const char *name, int kind, long at)
 {
     static const char *const kinds[] = {"allocation", "read", "leave"};
@@ -645,6 +663,8 @@ static int failure_row(const uint8_t *v, const char *name, int kind, long at)
     met = (kind == 0 ? heap_left : kind == 1 ? reads_left : leaves_left) <= 0;
     heap_left = reads_left = leaves_left = -1;
     check(rc == 0 || rc == -ENOMEM || rc == -EIO, "%s: %d", what, rc);
+    check(ext2_free_blocks(em) == groups_free(), "%s: %d blocks free, %d by the groups", what,
+          (int)ext2_free_blocks(em), (int)groups_free());
     if (rc != 0) {
         rc = file_make(701, 5000);
         check(rc == 0, "%s: the second try: %d: %.160s", what, rc, records);
@@ -686,6 +706,176 @@ static void failures_rows(void)
     failures_shape(shape_named("1K, flexible"));
 }
 
+/* ---- runs ---- */
+
+/** Take up to `most` blocks from `hint` on for `what` (EXT2_ALLOC_), in a
+ * handle of its own: how many, with the first in `*first`. */
+static int run_take(ext2_blk_t hint, int what, uint32_t most, ext2_blk_t *first)
+{
+    struct ext2_tx t;
+    int rc;
+
+    (void)ext2_tx_begin(em, &t, 3, 0);
+    rc = ext2_alloc_run(em, hint, what, most, first);
+    ext2_tx_end(&t);
+    return rc;
+}
+
+/** Give back the `count` blocks from `first` on, `meta` or not, in a handle of
+ * its own: how many the volume counts free more. */
+static int run_give(ext2_blk_t first, uint32_t count, int meta)
+{
+    uint64_t had = ext2_free_blocks(em);
+    struct ext2_tx t;
+
+    (void)ext2_tx_begin(em, &t, 6, meta ? count : 0);
+    check(ext2_block_free(em, 0, first, count, meta) == 0, "a run is not freed: %.120s", records);
+    ext2_tx_end(&t);
+    return (int)(ext2_free_blocks(em) - had);
+}
+
+/** Runs around the tables that the third group of a volume without `flex_bg`
+ * has in its middle, and up to its end. */
+static void run_edges(void)
+{
+    ext2_blk_t tables = ext2_gd_place(em, 2, EXT2_BLOCK_BITMAP), end = ext2_group_first(em, 3), b;
+
+    check(run_take(tables - 10, 0, 50, &b) == 10 && b == tables - 10, "a run up to the tables");
+    check(ext2_alloc_hint(em) == tables, "the hint is not the block after the run");
+    check(run_take(tables, 0, 20, &b) == 20 && b == tables + 2, "a run behind the tables");
+    check(run_take(b + 20, EXT2_ALLOC_HERE, 5, &b) == 5 && b == tables + 22, "it goes on");
+    check(run_take(tables + 2, EXT2_ALLOC_HERE, 5, &b) == 0, "a run goes on in a taken block");
+    check(run_take(tables + 1, EXT2_ALLOC_HERE, 5, &b) == 0, "a run goes on in a table");
+    check(run_take(end - 4, 0, 50, &b) == 4 && b == end - 4, "a run up to the group's end");
+    records[0] = 0;
+    check(run_give(tables - 10, 32, 0) == 30 && times("out of range") == 2,
+          "a run with the tables in it is freed: %.200s", records);
+    check(run_give(tables + 22, 5, 0) == 5 && run_give(end - 4, 4, 0) == 4, "the rest is freed");
+}
+
+/** Blocks freed in a transaction that has not committed are not given out, and
+ * end the run before them; a commit gives them back. */
+static void run_held(ext2_blk_t at)
+{
+    ext2_blk_t b;
+
+    tx_holds = 1;
+    check(run_take(at, 0, 10, &b) == 10 && b == at && run_give(at, 10, 0) == 10, "ten blocks");
+    check(run_take(at - 5, 0, 20, &b) == 5 && b == at - 5, "a run up to blocks held back");
+    check(run_take(at, 0, 3, &b) == 3 && b == at + 10, "a run behind blocks held back");
+    check(run_give(at - 5, 5, 0) == 5 && run_give(at + 10, 3, 0) == 3 && ext2_held_any(em),
+          "nothing is held back");
+    (void)ext2_tx_wait(em, 0);
+    check(!ext2_held_any(em), "a commit leaves something held back");
+    check(run_take(at - 5, 0, 18, &b) == 18 && b == at - 5, "all of them after a commit");
+    tx_holds = 0;
+    tx_forgot = 0;
+    check(run_give(at - 5, 18, 1) == 18 && tx_forgot == 18, "%d blocks of 18 are forgotten",
+          tx_forgot);
+}
+
+/** Blocks freed twice, and a group whose count is lower than its bitmap has. */
+static void run_damage(ext2_blk_t at)
+{
+    uint32_t bit, g = ext2_group_of(em, at, &bit), was;
+    ext2_blk_t b;
+
+    check(run_take(at, 0, 10, &b) == 10 && run_give(at + 5, 5, 0) == 5, "half of ten blocks");
+    records[0] = 0;
+    check(run_give(at, 10, 0) == 5 && times("5 of them free already") == 1 &&
+              (em->state & EXT2_ERROR_FS),
+          "ten blocks, of which five are free: %.160s", records);
+    em->state &= (uint16_t)~EXT2_ERROR_FS;
+    was = ext2_gd_count(ext2_gd(em, g), EXT2_GD_FREE_BLOCKS);
+    ext2_gd_count_set(ext2_gd(em, g), EXT2_GD_FREE_BLOCKS, 3);
+    check(run_take(at, 0, 50, &b) == 3, "more blocks than the group counts free");
+    ext2_gd_count_set(ext2_gd(em, g), EXT2_GD_FREE_BLOCKS, was - 3);
+    check(run_give(b, 3, 0) == 3, "the three");
+}
+
+/** A run is no longer than what the volume's count leaves beside the blocks
+ * kept for the nodes of trees, of which a node takes one still. */
+static void run_spare(ext2_blk_t at)
+{
+    uint64_t was = ext2_free_blocks(em);
+    ext2_blk_t b, node;
+
+    ext2_count_blocks(em, (int)(ext2_node_spare(em) + 3) - (int)was, 0);
+    check(run_take(at, 0, 50, &b) == 3 && b == at, "more blocks than the volume has to spare");
+    check(run_take(at, 0, 1, &node) == -ENOSPC, "a block kept for nodes is given to a file");
+    check(run_take(at, EXT2_ALLOC_NODE, 1, &node) == 1 && node == at + 3, "a node gets none");
+    ext2_count_blocks(em, (int)was - (int)ext2_free_blocks(em) - 4, 0);
+    check(run_give(at, 4, 0) == 4 && ext2_free_blocks(em) == was, "the four");
+}
+
+/** The blocks of a file with pointers: a run ends at a block that is taken,
+ * though it is longer than one step of the map. */
+static void run_pointers(ext2_blk_t at)
+{
+    struct ext2_node *n;
+    struct ext2_run run;
+    struct ext2_tx t;
+    ext2_blk_t b;
+    void *made = 0;
+
+    OPS->lock_node(&mnt, mnt.root);
+    check(OPS->create(&mnt, mnt.root, "pointers", 0644, &made) == 0, "a file: %.120s", records);
+    OPS->unlock_node(&mnt, mnt.root);
+    n = made;
+    check(run_take(at + 65, 0, 1, &b) == 1 && b == at + 65, "a block in the way");
+    ext2_count_blocks(em, 0, at);
+    ext2_node_lock(n);
+    (void)ext2_tx_begin(em, &t, EXT2_MAP_ROOM + 2, 0);
+    n->flags &= ~(uint32_t)EXT4_EXTENTS_FL;
+    memset(n->block, 0, sizeof(n->block));
+    ext2_node_size_set(n, 76ull * em->block_size);
+    check(ext2_map(em, n, 12, 200, EXT2_MAP_TAKE, &run) == 0 && run.phys == at + 1 &&
+              run.count == 64,
+          "a run of pointers of %u blocks", run.count);
+    check(ext2_block_at(em, n, 75, &b) == 0 && b == at + 64, "its last block");
+    check(ext2_inode_store(em, n) == 0, "its inode");
+    ext2_tx_end(&t);
+    ext2_node_unlock(n);
+    OPS->put(&mnt, n);
+    check(run_give(at + 65, 1, 0) == 1, "the block in the way");
+}
+
+/** The runs of a volume without `flex_bg`, and of one whose third group begins
+ * with free blocks: one goes over the group's edge only when it is freed. */
+static void runs_rows(void)
+{
+    uint8_t *v = made(shape_named("4K"));
+    ext2_blk_t third, b;
+    uint32_t had[2];
+
+    (void)volume_mount(v, 1);
+    third = ext2_group_first(em, 2);
+    run_edges();
+    run_held(third + 200);
+    run_damage(third + 300);
+    run_spare(third + 400);
+    run_pointers(third + 100);
+    judged("4K", "with runs taken and freed");
+    volume_unmount();
+    free(v);
+
+    v = made(shape_named("1K, flexible"));
+    (void)volume_mount(v, 1);
+    third = ext2_group_first(em, 2);
+    had[0] = ext2_gd_count(ext2_gd(em, 1), EXT2_GD_FREE_BLOCKS);
+    had[1] = ext2_gd_count(ext2_gd(em, 2), EXT2_GD_FREE_BLOCKS);
+    check(run_take(third - 20, 0, 40, &b) == 20 && b == third - 20, "a run up to the third group");
+    check(run_take(third, EXT2_ALLOC_HERE, 20, &b) == 0, "a run goes on in the next group");
+    check(run_take(third, 0, 20, &b) == 20 && b == third, "a run from the third group on");
+    check(run_give(third - 20, 40, 0) == 40 &&
+              had[0] == ext2_gd_count(ext2_gd(em, 1), EXT2_GD_FREE_BLOCKS) &&
+              had[1] == ext2_gd_count(ext2_gd(em, 2), EXT2_GD_FREE_BLOCKS),
+          "both freed at once");
+    judged("1K, flexible", "with a run freed over a group's edge");
+    volume_unmount();
+    free(v);
+}
+
 int main(int argc, char **argv)
 {
     static const struct {
@@ -694,7 +884,8 @@ int main(int argc, char **argv)
     } groups[] = {{"fill", fill_rows},
                   {"marks", marks_rows},
                   {"damage", damage_rows},
-                  {"failures", failures_rows}};
+                  {"failures", failures_rows},
+                  {"runs", runs_rows}};
     char flag[32];
     unsigned i;
 

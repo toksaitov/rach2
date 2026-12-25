@@ -3,6 +3,7 @@
  * under the ext2 driver, on volumes of ext4 that the host's mke2fs makes.
  *
  * host-tools: mke2fs debugfs e2fsck
+ * host-deps: tests/host/compat/sparse_host.c
  * host-deps: tests/host/compat/command_host.c tests/host/compat/fixdir_host.c
  * host-deps: tools/etude/capture.c tools/etude/posix/exec.c
  * host-deps: tools/etude/posix/keeper.c tools/etude/posix/process.c
@@ -41,8 +42,7 @@
  * work on the bytes the driver does. A reader of the test's own, which shares
  * no code with the driver, makes a plain table of each file's extents and
  * judges the form of the tree on the way; the driver must say of every block
- * what that table says. The mount is given a volume without the features it
- * does not know, and told of them afterwards.
+ * what that table says. One volume has 20 TiB, in a file with holes.
  *
  * The changes run under a model of the journal's handles, which counts the
  * blocks each one changes against the room it asked for. The groups, which
@@ -53,6 +53,7 @@
 #include "../../rach2/sys/proc/tgroup.h"
 #include "command_host.h"
 #include "fixdir_host.h"
+#include "sparse_host.h"
 
 extern int printf(const char *fmt, ...);
 extern int snprintf(char *s, unsigned long n, const char *fmt, ...);
@@ -650,7 +651,6 @@ int ext2_tx_wait(struct ext2_mount *em, uint32_t tid)
 
 #define EXTENTS   0x40 /* the features of the second and the third word */
 #define BITS64    0x80
-#define FLEX_BG   0x200
 #define SUMS      0x400
 #define TREE_FLAG 0x80000 /* an inode's */
 
@@ -728,9 +728,8 @@ struct ref {
 };
 
 /* Where the reader counts the blocks of the trees it reads, a byte for each, or
- * NULL, and whether they have checksums on a volume without the feature. */
+ * NULL. */
 static uint8_t *ref_seen;
-static int ref_sums;
 
 /** Set the fault of `r`, unless it has one. */
 static void ref_fault(struct ref *r, int bad, const char *what)
@@ -763,7 +762,7 @@ static void ref_node(struct ref *r, const uint8_t *p, uint32_t most, uint32_t he
             }
             ref_fault(r, rd32(c + 12) != rd32(e), "a child's first block");
             ref_fault(r,
-                      (ref_sums || (rd32(disk + SB + S_ROCOMPAT) & SUMS)) &&
+                      (rd32(disk + SB + S_ROCOMPAT) & SUMS) &&
                           slow_crc(seed, c, 12 + (bs - 12) / 12 * 12) !=
                               rd32(c + 12 + (bs - 12) / 12 * 12),
                       "checksum");
@@ -836,15 +835,18 @@ static struct ext2_run ref_run(const struct ref *r, uint32_t index)
     return run;
 }
 
-/** The inode of the name `name` of the root directory, which has a tree. */
+/** The inode of the name `name` of the root directory, which has a tree, or
+ * on a volume of ext2 one block. */
 static uint32_t v_find(const char *name)
 {
     uint32_t bs = v_block(), i, at, len = (uint32_t)strlen(name), found = 0;
+    int tree = (rd32(disk + SB + S_INCOMPAT) & EXTENTS) != 0;
     struct ref r;
 
     ref_read(&r, 2);
-    for (i = 0; i < r.end && !r.fault; i++) {
-        const uint8_t *p = disk + ref_run(&r, i).phys * bs;
+    for (i = 0; tree ? i < r.end && !r.fault : i == 0; i++) {
+        uint64_t blk = tree ? ref_run(&r, i).phys : rd32(v_inode(2) + 40);
+        const uint8_t *p = disk + blk * bs;
 
         for (at = 0; at + 8 <= bs && rd16(p + at + 4) >= 8; at += rd16(p + at + 4)) {
             if (rd32(p + at) != 0 && p[at + 6] == len && memcmp(p + at + 8, name, len) == 0) {
@@ -924,6 +926,16 @@ static void tree_make(uint32_t bs)
     }
 }
 
+/* The path of the volume's file when it is a sparse one, which is mapped from
+ * its making on (`far_rows`). */
+static char sparse_path[64];
+
+/** The path of the volume's file. */
+static const char *image(void)
+{
+    return sparse_path[0] ? sparse_path : fix_path("volume.img");
+}
+
 /** Take the volume's file into memory. */
 static void volume_map(void)
 {
@@ -945,8 +957,8 @@ static void volume_map(void)
  * and the features `features` beside extents. It is the disk. */
 static void volume_make(uint32_t bs, const char *features, int mib, int tree)
 {
-    const char *path = fix_path("volume.img");
-    char block[16], size[16], names[96], out[2048];
+    const char *path = image();
+    char block[16], size[16], names[160], out[2048];
     const char *argv[] = {host_tool_path("mke2fs"),
                           "-q",
                           "-F",
@@ -961,7 +973,8 @@ static void volume_make(uint32_t bs, const char *features, int mib, int tree)
                           "-O",
                           names,
                           "-E",
-                          "lazy_itable_init=0,root_owner=0:0",
+                          sparse_path[0] ? "lazy_itable_init=1,root_owner=0:0"
+                                         : "lazy_itable_init=0,root_owner=0:0",
                           tree ? "-d" : "-q",
                           tree ? fix_path("tree") : "-q",
                           path,
@@ -972,19 +985,22 @@ static void volume_make(uint32_t bs, const char *features, int mib, int tree)
     snprintf(size, sizeof(size), "%dM", mib);
     snprintf(names, sizeof(names), "none,filetype,extent,has_journal,sparse_super,large_file%s",
              features);
-    remove(path);
+    if (!sparse_path[0]) {
+        remove(path);
+    }
     if (host_command(argv, 0, 0, out, sizeof(out)) != 0) {
         stop("mke2fs", out);
     }
-    volume_map();
+    if (!sparse_path[0]) {
+        volume_map();
+    }
 }
 
 /** Run debugfs with the request `request`, which may write. */
 static void debugfs(const char *request)
 {
     char out[4096];
-    const char *argv[] = {host_tool_path("debugfs"), "-w", "-R", request,
-                          fix_path("volume.img"),    0};
+    const char *argv[] = {host_tool_path("debugfs"), "-w", "-R", request, image(), 0};
 
     if (host_command(argv, 0, "/dev/null", out, sizeof(out)) != 0) {
         stop(request, out);
@@ -995,88 +1011,82 @@ static void debugfs(const char *request)
 static int sound(const char *what)
 {
     char said[4096];
-    const char *argv[] = {host_tool_path("e2fsck"), "-fn", fix_path("volume.img"), 0};
+    const char *argv[] = {host_tool_path("e2fsck"), "-fn", image(), 0};
     int rc = host_command(argv, 0, "/dev/null", said, sizeof(said));
 
     check(rc == 0, "%s: e2fsck -fn says %d: %.180s", what, rc, said);
     return rc == 0;
 }
 
+/** Make the checksum of the superblock right, on a volume with checksums. */
+static void v_super_seal(void)
+{
+    if (rd32(disk + SB + S_ROCOMPAT) & SUMS) {
+        wr32(disk + SB + 1020, slow_crc(~0u, disk + SB, 1020));
+    }
+}
+
+/** Make the checksum of inode `ino` right, on a volume with checksums. */
+static void v_inode_seal(uint32_t ino)
+{
+    uint8_t *slot = v_inode(ino), number[4];
+    uint32_t sum = slow_crc(~0u, disk + SB + 104, 16);
+
+    if (!(rd32(disk + SB + S_ROCOMPAT) & SUMS)) {
+        return;
+    }
+    wr32(number, ino);
+    wr16(slot + 124, 0);
+    wr16(slot + 130, 0);
+    sum = slow_crc(slow_crc(sum, number, 4), slot + 100, 4);
+    sum = slow_crc(sum, slot, 256);
+    wr16(slot + 124, sum);
+    wr16(slot + 130, sum >> 16);
+}
+
 /* ---- a mount ---- */
+
+/** Set or clear the volume's `has_journal`, when it has one. */
+static void journal_named(int has)
+{
+    has = has && rd32(disk + SB + 224) != 0;
+    wr32(disk + SB + S_COMPAT, (rd32(disk + SB + S_COMPAT) & ~4u) | (has ? 4u : 0));
+    v_super_seal();
+}
 
 static struct vfs_mount mnt;
 static struct ext2_mount *em;
 static struct jbd2 journal; /* its address alone counts here */
-static uint8_t features_kept[12];
 
-/** Write the cache to the volume, whose superblock there has no feature that
- * the mount did not know: they are put back. */
+/** Write the cache to the volume, whose superblock there hides the journal from
+ * the mount: it names it again. */
 static void volume_sync(void)
 {
     bcache_sync(&dev);
-    memcpy(disk + SB + S_COMPAT, features_kept, sizeof(features_kept));
+    journal_named(1);
 }
 
-/** Give the mounted volume, which mke2fs made without checksums, those of the
- * bitmaps of each group. */
-static void bitmaps_sum(void)
-{
-    static const int which[2] = {EXT2_BLOCK_BITMAP, EXT2_INODE_BITMAP};
-    uint32_t g, k;
-
-    for (g = 0; g < em->groups; g++) {
-        for (k = 0; k < 2; k++) {
-            const uint8_t *bits = disk + ext2_gd_place(em, g, which[k]) * em->block_size;
-            uint32_t sum = slow_crc(em->csum.seed, bits, (k == 0 ? em->bpg : em->ipg) / 8);
-
-            LE16_PUT(ext2_gd(em, g) + 24 + 2 * k, sum);
-        }
-    }
-}
-
-/** Mount the volume with a model of a journal. The features that would have the
- * mount look for a real one, or be read-only, are taken off while it looks, and
- * it is told of them after. */
+/** Mount the volume with a model of its journal, writable. */
 static void volume_mount(void)
 {
-    uint32_t compat = rd32(disk + SB + S_COMPAT), incompat = rd32(disk + SB + S_INCOMPAT);
-    uint32_t ro = rd32(disk + SB + S_ROCOMPAT), g;
-    int rc;
-
     records[0] = 0;
-    memcpy(features_kept, disk + SB + S_COMPAT, sizeof(features_kept));
-    wr32(disk + SB + S_COMPAT, compat & ~4u);
-    wr32(disk + SB + S_INCOMPAT, 2 | (incompat & FLEX_BG));
-    wr32(disk + SB + S_ROCOMPAT, ro & 3);
     disk[SB + 58] |= 1; /* unmounted: a journal's volume is not checked */
+    journal_named(0);
     if (bcache_invalidate(&dev) != 0) {
         k_panic("the cache did not empty");
     }
     memset(&mnt, 0, sizeof(mnt));
     memset(&tx, 0, sizeof(tx));
-    mnt.type = incompat & FLEX_BG ? &vfs_ext4_type : &vfs_ext2_type;
+    mnt.type = &vfs_ext4_type;
     mnt.dev = &dev;
-    rc = mnt.type->mount(&mnt, &dev, 0, "errors=continue");
-    if (rc != 0) {
+    if (mnt.type->mount(&mnt, &dev, 0, "errors=continue") != 0) {
         stop("a volume did not mount", records);
     }
     em = mnt.priv;
-    em->mode = EXT2_MODE_RW;
+    em->mode = EXT2_MODE_RW; /* ext4 without a journal is only read */
     mnt.flags &= ~VFS_MS_RDONLY;
-    em->incompat = incompat;
-    em->ro_compat |= ro & EXT2_RO_HUGE_FILE;
-    em->file_limit = ext2_file_limit(em->block_shift, (ro & EXT2_RO_HUGE_FILE) != 0);
-    em->csum.on = ref_sums || (ro & SUMS) != 0;
-    em->csum.seed = slow_crc(~0u, disk + SB + 104, 16);
     em->journal = &journal;
     volume_sync();
-    if (em->csum.on && !(ro & SUMS)) {
-        bitmaps_sum();
-    }
-    /* No check has read the bitmaps of a volume of ext4. */
-    for (g = 0; (incompat & FLEX_BG) && g < em->groups; g++) {
-        *ext2_gd_state(em, g) = EXT2_GROUP_CHECKED;
-    }
     records[0] = 0;
 }
 
@@ -1084,9 +1094,9 @@ static void volume_mount(void)
 static void volume_unmount(void)
 {
     em->journal = 0;
-    (void)vfs_ext2_type.ops->prepare_unmount(&mnt);
-    vfs_ext2_type.ops->put(&mnt, mnt.root);
-    vfs_ext2_type.ops->unmount(&mnt);
+    (void)mnt.type->ops->prepare_unmount(&mnt);
+    mnt.type->ops->put(&mnt, mnt.root);
+    mnt.type->ops->unmount(&mnt);
     volume_sync();
     em = 0;
 }
@@ -1371,6 +1381,7 @@ static void refused(uint32_t ino, const char *said, int row)
     struct ext2_run run;
     int rc;
 
+    v_inode_seal(ino);
     volume_mount();
     n = node_hold(ino);
     rc = ext4_extent_find(em, n, 0, 1, &run);
@@ -1532,13 +1543,14 @@ static void kinds_rows(void)
 #define SLOTS       (LOW_BLOCKS + HIGH_BLOCKS)
 
 static struct {
-    uint32_t phys[SLOTS];
+    uint64_t phys[SLOTS];
     uint8_t unwritten[SLOTS];
     uint32_t taken; /* the slots that have a block */
 } table;
 
 /* The blocks of the volume in use, a byte each: at the mount, and by the last
- * file that `ref_read` read, its tree's among them. */
+ * file that `ref_read` read, its tree's among them. NULL on a sparse volume,
+ * whose bitmaps e2fsck judges. */
 static uint8_t *used_first, *used_now;
 
 /** The block of the file that slot `s` of the table is. */
@@ -1553,18 +1565,27 @@ static uint32_t slot_left(uint32_t s)
     return (s < LOW_BLOCKS ? LOW_BLOCKS : SLOTS) - s;
 }
 
-/** Read the volume's bitmaps of blocks into `to`, a byte for each block. */
+/** Read the volume's bitmaps of blocks into `to`, a byte for each block. A
+ * group whose bitmap nobody has written has its own tables alone. */
 static void bitmaps_read(uint8_t *to)
 {
-    uint32_t bs = v_block(), first = rd32(disk + SB + 20), per = rd32(disk + SB + 32), b;
-    uint32_t blocks = rd32(disk + SB + 4);
+    uint32_t bs = v_block(), first = rd32(disk + SB + 20), per = rd32(disk + SB + 32), b, k;
+    uint32_t blocks = rd32(disk + SB + 4), table = rd32(disk + SB + 40) * 256 / bs;
 
     memset(to, 0, blocks);
     for (b = first; b < blocks; b++) {
-        uint32_t g = (b - first) / per, i = (b - first) % per;
-        const uint8_t *map = disk + (uint64_t)rd32(disk + (first + 1) * bs + g * 32) * bs;
+        uint32_t i = (b - first) % per;
+        const uint8_t *gd = disk + (first + 1) * bs + (b - first) / per * 32;
+        const uint8_t *map = disk + (uint64_t)rd32(gd) * bs;
 
-        to[b] = map[i / 8] >> (i % 8) & 1;
+        if (!(rd16(gd + 18) & 2)) {
+            to[b] = map[i / 8] >> (i % 8) & 1;
+        } else if (i == 0) {
+            to[rd32(gd)] = to[rd32(gd + 4)] = 1;
+            for (k = 0; k < table; k++) {
+                to[rd32(gd + 8) + k] = 1;
+            }
+        }
     }
 }
 
@@ -1577,7 +1598,9 @@ static void table_judge(struct ext2_node *n, const char *what)
     struct ref r;
 
     volume_sync();
-    memset(used_now, 0, blocks);
+    if (used_now) {
+        memset(used_now, 0, blocks);
+    }
     ref_seen = used_now;
     ref_read(&r, n->ino);
     ref_seen = 0;
@@ -1590,7 +1613,9 @@ static void table_judge(struct ext2_node *n, const char *what)
         for (k = 0; k < e->count; k++) {
             wrong += s + k >= SLOTS || table.phys[s + k] != e->phys + k ||
                      table.unwritten[s + k] != e->unwritten;
-            used_now[e->phys + k]++;
+            if (used_now) {
+                used_now[e->phys + k]++;
+            }
         }
         seen += e->count;
     }
@@ -1601,6 +1626,9 @@ static void table_judge(struct ext2_node *n, const char *what)
           seen, r.nodes);
     ref_free(&r);
 
+    if (!used_now) {
+        return;
+    }
     bitmaps_read(used_now + blocks);
     for (i = wrong = 0; i < blocks; i++) {
         wrong += used_now[blocks + i] != used_first[i] + used_now[i];
@@ -1619,9 +1647,12 @@ static struct ext2_node *table_begin(uint32_t ino)
     memset(&table, 0, sizeof(table));
     free(used_first);
     free(used_now);
-    used_first = memory(malloc(blocks));
-    used_now = memory(malloc(2ul * blocks));
-    bitmaps_read(used_first);
+    used_first = used_now = 0;
+    if (!sparse_path[0]) {
+        used_first = memory(malloc(blocks));
+        used_now = memory(malloc(2ul * blocks));
+        bitmaps_read(used_first);
+    }
     ext2_node_lock(n);
     (void)ext2_tx_begin(em, &t, 2, 0);
     ext2_node_size_set(n, (uint64_t)0xFFFFFFFFu * v_block());
@@ -1666,7 +1697,7 @@ static void map_note(uint32_t s, uint32_t most, int how, const struct ext2_run *
           "slot %u, %u blocks, %d: a run of %u in state %d for %d", s, most, how, run->count,
           run->state, want);
     for (i = 0; i < run->count && i < most; i++) {
-        uint32_t phys = want & EXT2_RUN_HOLE ? 0 : (uint32_t)run->phys + i;
+        uint64_t phys = want & EXT2_RUN_HOLE ? 0 : run->phys + i;
 
         if (want & EXT2_RUN_NEW) {
             wrong += table.phys[s + i] != 0 || phys == 0;
@@ -1741,7 +1772,7 @@ static void debugfs_judge(uint32_t ino, const char *what)
 {
     static char said[4000000];
     char request[40];
-    const char *argv[] = {host_tool_path("debugfs"), "-R", request, fix_path("volume.img"), 0};
+    const char *argv[] = {host_tool_path("debugfs"), "-R", request, image(), 0};
     uint32_t seen = 0, wrong = 0, k;
     const char *p;
 
@@ -1753,7 +1784,8 @@ static void debugfs_judge(uint32_t ino, const char *what)
     p = strstr(said, "\n");
     while (p && p[1]) {
         const char *end = strstr(p + 1, "\n"), *uninit = strstr(p + 1, "Uninit");
-        uint32_t v[9], i, s;
+        uint64_t v[9];
+        uint32_t i, s;
 
         for (i = 0; i < 9; i++) {
             for (p++; *p && (*p < '0' || *p > '9'); p++) {
@@ -1763,12 +1795,13 @@ static void debugfs_judge(uint32_t ino, const char *what)
             }
             p--;
         }
-        s = v[4] < LOW_BLOCKS ? v[4] : v[4] - slot_index(LOW_BLOCKS) + LOW_BLOCKS;
+        s = (uint32_t)v[4];
+        s = s < LOW_BLOCKS ? s : s - slot_index(LOW_BLOCKS) + LOW_BLOCKS;
         for (k = 0; k < v[8]; k++) {
             wrong += s + k >= SLOTS || table.phys[s + k] != v[6] + k ||
                      table.unwritten[s + k] != (uninit != 0 && uninit < end);
         }
-        seen += v[8];
+        seen += (uint32_t)v[8];
         p = end;
     }
     check(wrong == 0 && seen == table.taken, "%s: debugfs prints %u blocks wrong, %u for %u", what,
@@ -1787,9 +1820,8 @@ static void random_volume(uint32_t bs, int mib, uint32_t steps, uint32_t reach, 
     char what[80];
 
     tree_make(1024);
-    volume_make(bs, "", mib, 0);
+    volume_make(bs, ",metadata_csum", mib, 0);
     debugfs("write /dev/null file");
-    ref_sums = 1;
     ino = v_find("file");
     volume_mount();
     n = table_begin(ino);
@@ -1816,13 +1848,13 @@ static void random_volume(uint32_t bs, int mib, uint32_t steps, uint32_t reach, 
     table_judge(n, "all released");
     check(n->blocks == 0 && n->block[1] >> 16 == 0, "an empty file has %lu sectors",
           (unsigned long)n->blocks);
+    check(most > 1000 && full < steps / 2, "%u blocks at most, %u times full", most, full);
     printf("%u bytes, %d MiB: %u changes, %u levels, %u blocks at most, %u times full\n", bs, mib,
            steps, deep, most, full);
     ext2_node_unlock(n);
     node_drop(n);
     volume_unmount();
     (void)sound("all released");
-    ref_sums = 0;
 }
 
 /** 100,000 changes by chance, on volumes with room and one that fills up. */
@@ -1838,9 +1870,11 @@ static void random_rows(void)
  * trees and an empty file, and begin the file's table. */
 static struct ext2_node *file_begin(uint32_t bs, const char *features, int mib)
 {
-    volume_make(bs, features, mib, 0);
+    char names[160];
+
+    snprintf(names, sizeof(names), ",metadata_csum%s", features);
+    volume_make(bs, names, mib, 0);
     debugfs("write /dev/null file");
-    ref_sums = 1;
     volume_mount();
     return table_begin(v_find("file"));
 }
@@ -1866,7 +1900,6 @@ static void file_end(struct ext2_node *n, const char *what)
     node_drop(n);
     volume_unmount();
     (void)sound(what);
-    ref_sums = 0;
 }
 
 /** Bring all slots [`from`, `to`) into the state `how` asks for, at most `most`
@@ -2079,6 +2112,7 @@ static struct ext2_node *deep_make(struct ext2_node *n, int depth, int at)
     wr16(root + 2, 4);
     wr16(root + 6, (uint32_t)depth);
     wr32(slot + 28, crafts.next * (v_block() / 512));
+    v_inode_seal(n->ino);
     n->block[1] = 0;
     memcpy(n->block, root, 60);
     n->blocks = rd32(slot + 28);
@@ -2306,7 +2340,6 @@ static void failures_rows(void)
     ext2_node_unlock(n);
     node_drop(n);
     volume_unmount();
-    ref_sums = 0;
 }
 
 /** A release that stops after each of its handles: the tree is whole there, the
@@ -2370,7 +2403,8 @@ static uint32_t table_end(void)
  * had them in, and none at another place than before the move or after it. */
 static void table_stopped(struct ext2_node *n, uint32_t by, int down)
 {
-    static uint32_t phys[LOW_BLOCKS], index[LOW_BLOCKS];
+    static uint64_t phys[LOW_BLOCKS];
+    static uint32_t index[LOW_BLOCKS];
     uint32_t had = 0, i, k, wrong = 0;
     struct ref r;
 
@@ -2390,7 +2424,7 @@ static void table_stopped(struct ext2_node *n, uint32_t by, int down)
 
             wrong += was >= had || phys[was] != r.e[i].phys + k ||
                      (index[was] != at && index[was] != (down ? at + by : at - by));
-            table.phys[at] = (uint32_t)r.e[i].phys + k;
+            table.phys[at] = r.e[i].phys + k;
             table.unwritten[at] = (uint8_t)r.e[i].unwritten;
         }
     }
@@ -2510,12 +2544,12 @@ static void directory_rows(void)
 {
     uint32_t ino, i, b, k, wrong = 0, had;
     struct ext2_node *n;
+    struct ext2_meta m;
+    struct ext2_run run;
     struct ext2_tx t;
-    int fresh;
 
-    volume_make(1024, "", 16, 0);
+    volume_make(1024, ",metadata_csum", 16, 0);
     debugfs("mkdir dir");
-    ref_sums = 1;
     ino = v_find("dir");
     memset(disk + 9000 * 1024, 0xA5, 6000 * 1024); /* what others left */
     volume_mount();
@@ -2523,8 +2557,15 @@ static void directory_rows(void)
     ext2_node_lock(n);
     for (i = 2; i < 1500; i += (i < 500 && i % 3 == 0) || (i < 900 && i % 60 == 0) ? 2 : 1) {
         (void)ext2_tx_begin(em, &t, EXT2_MAP_ROOM + 2, 0);
-        check(ext2_map_alloc(em, n, i, &b, &fresh) == 0 && fresh, "block %u of a directory", i);
-        check(ext2_map_alloc(em, n, i, &k, &fresh) == 0 && !fresh && k == b, "and again");
+        check(ext2_map(em, n, i, 1, EXT2_MAP_TAKE, &run) == 0 && (run.state & EXT2_RUN_NEW),
+              "block %u of a directory", i);
+        b = (uint32_t)run.phys;
+        check(ext2_map(em, n, i, 1, EXT2_MAP_TAKE, &run) == 0 && !(run.state & EXT2_RUN_NEW) &&
+                  run.phys == b,
+              "and again");
+        check(ext2_meta_get_node(em, META_DIR, n, b, META_NEW, &m) == 0 &&
+                  ext2_meta_put(&m, 1) == 0,
+              "block %u of a directory made", i);
         ext2_node_dirty(n);
         check(ext2_inode_store(em, n) == 0, "the directory's inode");
         ext2_tx_end(&t);
@@ -2548,7 +2589,6 @@ static void directory_rows(void)
     ext2_node_unlock(n);
     node_drop(n);
     volume_unmount();
-    ref_sums = 0;
 }
 
 /* ---- bytes ---- */
@@ -2925,9 +2965,7 @@ static void wide_end(uint32_t bs, const char *features, int pointers, uint64_t m
 }
 
 /** Give the file `n` on the volume the count of blocks `low` and `high`, in
- * blocks of the volume with `whole`, and hold it again after a new mount. The
- * count is set between the mounts, since an unmount stores the inode of a file
- * that was written. */
+ * blocks of the volume with `whole`, and hold it again after a new mount. */
 static struct ext2_node *count_set(struct ext2_node *n, uint32_t low, uint32_t high, int whole)
 {
     uint32_t ino = n->ino;
@@ -2939,6 +2977,7 @@ static struct ext2_node *count_set(struct ext2_node *n, uint32_t low, uint32_t h
     wr32(slot + 28, low);
     wr16(slot + 116, high);
     wr32(slot + 32, (rd32(slot + 32) & ~EXT2_HUGE_FILE_FL) | (whole ? EXT2_HUGE_FILE_FL : 0));
+    v_inode_seal(ino);
     volume_mount();
     n = node_hold(ino);
     ext2_node_lock(n);
@@ -2981,14 +3020,15 @@ static void wide_count(int huge, int whole)
     file_end(n, "a wide count");
 }
 
+#define PLAIN ",^metadata_csum,^extent,^has_journal" /* a volume of ext2 */
+
 /** A file whose count of blocks has room for one more gets one, by either map,
  * and the next is -EFBIG, with nothing taken. Not `logged` is a volume without
- * a journal, whose writes go through the batch, in blocks of 4 KiB alone, and
- * which is only read when it has checksums. */
+ * a journal, whose writes go through the batch, in blocks of 4 KiB alone. */
 static void wide_full(uint32_t bs, int pointers, int logged)
 {
     static uint8_t some[4096];
-    struct ext2_node *n = file_begin(bs, "", 16);
+    struct ext2_node *n = file_begin(bs, logged ? "" : PLAIN, 16);
     uint32_t each = bs / 512, full = 0xFFFFFFFFu - (each - 1), at;
     struct ext2_run run;
     uint64_t left;
@@ -3004,7 +3044,6 @@ static void wide_full(uint32_t bs, int pointers, int logged)
     n = count_set(n, full - each, 0, 0);
     ext2_node_unlock(n);
     em->journal = logged ? &journal : 0;
-    em->csum.on = logged;
     rc = ext2_write(&mnt, n, some, bs, 0);
     check(rc == (int)bs && n->blocks == full, "%d%d: the last block counted: %d, %lu sectors",
           pointers, logged, rc, (unsigned long)n->blocks);
@@ -3044,6 +3083,292 @@ static void wide_rows(void)
     wide_full(4096, 1, 0);
 }
 
+/* ---- block numbers past 2^32 ---- */
+
+/* The volume of these rows is a sparse file of 20 TiB, of which mke2fs and the
+ * driver write some 300 MiB. Its group FAR_GROUP begins at block FAR. */
+#define FAR       ((uint64_t)1 << 32)
+#define FAR_GROUP 131072u
+#define FAR_BYTES (20ull << 40)
+
+#define OPS (mnt.type->ops)
+
+/** Have the allocator look for the next free block from `b` on. */
+static void far_from(uint64_t b)
+{
+    ext2_count_blocks(em, 0, b);
+}
+
+/** Have the groups before FAR look full to the mount, or show them `again`. */
+static void low_groups(int again)
+{
+    static uint32_t kept[FAR_GROUP][2];
+    static const int which[2] = {EXT2_GD_FREE_BLOCKS, EXT2_GD_FREE_INODES};
+    uint32_t g, i;
+
+    for (g = 0; g < FAR_GROUP; g++) {
+        for (i = 0; i < 2; i++) {
+            if (!again) {
+                kept[g][i] = ext2_gd_count(ext2_gd(em, g), which[i]);
+            }
+            ext2_gd_count_set(ext2_gd(em, g), which[i], again ? kept[g][i] : 0);
+        }
+    }
+}
+
+/** Take up to `most` blocks for slot `s` of `n`: the run, which the table has
+ * then. */
+static struct ext2_run far_take(struct ext2_node *n, uint32_t s, uint32_t most, int how)
+{
+    struct ext2_run run;
+    int rc = map_call(n, s, most, how, &run);
+
+    check(rc == 0, "slot %u past 2^32: %d: %.120s", s, rc, records);
+    if (rc == 0) {
+        map_note(s, most, how, &run);
+    }
+    return run;
+}
+
+/** Unmount, have e2fsck judge the volume, and mount it again. */
+static void far_again(const char *what)
+{
+    check(!(em->state & EXT2_ERROR_FS), "%s: damage was reported: %.160s", what, records);
+    ext2_orphan_close(em);
+    volume_unmount();
+    (void)sound(what);
+    volume_mount();
+    check(ext2_orphan_open(em) == 0, "%s: the orphans", what);
+}
+
+/** A file with a tree whose blocks and nodes lie on both sides of block 2^32,
+ * changed by chance, judged by the table and by debugfs, written, read and
+ * released. */
+static void far_tree(uint32_t ino)
+{
+    static uint8_t out[3 * 4096], in[3 * 4096];
+    struct ext2_node *n = table_begin(ino);
+    const uint8_t *root = v_inode(ino) + 40;
+    struct ext2_run run;
+    uint32_t i;
+
+    far_from(FAR - 10);
+    run = far_take(n, 0, 64, EXT2_MAP_TAKE);
+    check(run.phys == FAR - 10 && run.count == 10, "a run to 2^32: %u blocks", run.count);
+    run = far_take(n, 10, 64, EXT2_MAP_TAKE);
+    check(run.phys > FAR && run.phys < FAR + 32768 && run.count == 64, "a run past 2^32: %u blocks",
+          run.count);
+    run = far_take(n, 2000, 30000, EXT2_MAP_RESERVE);
+    check(run.phys > FAR && run.count > 20000, "a long run past 2^32: %u blocks", run.count);
+    (void)far_take(n, 2100, 7, EXT2_MAP_WRITTEN);
+    for (i = 100; i < 1700; i += 2) {
+        (void)far_take(n, i, 1, EXT2_MAP_TAKE);
+    }
+    table_judge(n, "a comb past 2^32");
+    for (i = 0; i < rd16(root + 2) && rd16(root + 6) > 0; i++) {
+        check(rd16(root + 12 + i * 12 + 8) == 1, "node %u lies below 2^32", i);
+    }
+    check(rd16(root + 6) > 0, "a comb without a node");
+    far_from(FAR - 3000);
+    for (i = 1; i <= 6000 && fails < 20; i++) {
+        (void)change_make(n, 60, i % 2000 < 1300 ? 20 : 60);
+        if (i % 1000 == 0) {
+            table_judge(n, "changes by chance past 2^32");
+        }
+    }
+    ext2_node_unlock(n);
+    node_drop(n);
+    far_again("a file past 2^32");
+    debugfs_judge(ino, "a file past 2^32");
+
+    n = node_hold(ino);
+    for (i = 0; i < sizeof(out); i++) {
+        out[i] = (uint8_t)(i * 7 + i / 4096 + 1);
+    }
+    low_groups(0);
+    check(ext2_write(&mnt, n, out, sizeof(out), 105000ull * 4096) == (int)sizeof(out),
+          "a write past 2^32: %.120s", records);
+    low_groups(1);
+    check(ext2_map_find(em, n, 105000, 3, &run) == 0 && run.phys >= FAR, "its blocks");
+    check(ext2_fsync(&mnt, n) == 0, "its fsync");
+    volume_sync();
+    check(memcmp(disk + run.phys * 4096, out, 4096) == 0, "its bytes on the disk");
+    check(ext2_read(&mnt, n, in, sizeof(in), 105000ull * 4096) == (int)sizeof(in) &&
+              memcmp(in, out, sizeof(in)) == 0,
+          "its bytes read");
+    ext2_node_lock(n);
+    check(ext2_unmap(em, n, 0, ~0u) == 0 && n->blocks == 0, "its release: %.120s", records);
+    ext2_node_unlock(n);
+    node_drop(n);
+}
+
+/** A file with pointers, which have 32 bits, gets its blocks and its pointer
+ * blocks below 2^32, and none when only others are free. */
+static void far_pointers(uint32_t ino)
+{
+    static const uint32_t slots[] = {0, 12, 12 + 1024 + 5, 12 + 1024 + 1024 * 1024 + 7};
+    struct ext2_node *n = node_hold(ino);
+    struct ext2_run run;
+    struct ext2_tx t;
+    ext2_blk_t b;
+    unsigned i;
+    int rc;
+
+    ext2_node_lock(n);
+    n->flags &= ~(uint32_t)TREE_FLAG;
+    memset(n->block, 0, sizeof(n->block));
+    ext2_node_size_set(n, (uint64_t)(slots[3] + 4) * 4096);
+    ext2_node_dirty(n);
+    for (i = 0; i < 4; i++) {
+        (void)ext2_tx_begin(em, &t, EXT2_MAP_ROOM + 2, 0);
+        far_from(FAR + 5000);
+        rc = ext2_map(em, n, slots[i], 4, EXT2_MAP_TAKE, &run);
+        check(rc == 0 && run.phys != 0 && run.phys + run.count <= FAR && run.count == 4,
+              "slot %u of a file with pointers: %d", slots[i], rc);
+        check(ext2_inode_store(em, n) == 0, "its inode");
+        ext2_tx_end(&t);
+    }
+    (void)ext2_tx_begin(em, &t, EXT2_MAP_ROOM + 2, 0);
+    low_groups(0);
+    rc = ext2_map(em, n, 8, 1, EXT2_MAP_TAKE, &run);
+    check(rc == -ENOSPC, "a file with pointers and no block below 2^32: %d", rc);
+    check(ext2_alloc_run(em, FAR + 40000, EXT2_ALLOC_LOW | EXT2_ALLOC_HERE, 1, &b) == 0,
+          "a run of low blocks goes on past 2^32");
+    low_groups(1);
+    ext2_tx_end(&t);
+    ext2_node_unlock(n);
+    node_drop(n);
+}
+
+/** Find `name` in the directory `dir`, or stop. */
+static struct ext2_node *far_look(struct ext2_node *dir, const char *name)
+{
+    void *n = 0;
+
+    OPS->lock_node(&mnt, dir);
+    if (OPS->lookup(&mnt, dir, name, &n) != 0) {
+        stop(name, records);
+    }
+    OPS->unlock_node(&mnt, dir);
+    return n;
+}
+
+/** A directory with files, a long link and attributes in a block, whose inodes
+ * and blocks all lie past 2^32, or with `again` as a new mount finds them and
+ * removes them. */
+static void far_names(int again)
+{
+    static char value[3000], back[3000], target[600];
+    struct vfs_xattr attr = {VFS_XATTR_SET, "user.long", value, sizeof(value), 0};
+    struct ext2_node *d, *n;
+    uint32_t i, far = FAR_GROUP * em->ipg;
+    ext2_blk_t blk = 0;
+    char name[120];
+    void *made = 0;
+
+    memset(value, 'v', sizeof(value));
+    memset(target, 't', sizeof(target) - 1);
+    if (!again) {
+        low_groups(0);
+        far_from(FAR + 100000);
+        OPS->lock_node(&mnt, mnt.root);
+        check(OPS->mkdir(&mnt, mnt.root, "dir", 0755) == 0, "mkdir past 2^32: %.120s", records);
+        OPS->unlock_node(&mnt, mnt.root);
+    }
+    d = far_look(mnt.root, "dir");
+    check(d->ino > far && ext2_block_at(em, d, 2, &blk) == 0 && (blk >= FAR || !again),
+          "the directory %u, whose third block is %lu", d->ino, (unsigned long)blk);
+    for (i = 0; i < 200; i++) {
+        snprintf(name, sizeof(name), "%0100u", i);
+        if (again) {
+            n = far_look(d, name);
+            check(n->ino > far, "file %u is inode %u", i, n->ino);
+            node_drop(n);
+        }
+        OPS->lock_node(&mnt, d);
+        check((again ? OPS->unlink(&mnt, d, name) : OPS->create(&mnt, d, name, 0644, &made)) == 0,
+              "file %u: %.120s", i, records);
+        OPS->unlock_node(&mnt, d);
+        if (!again) {
+            node_drop(made);
+        }
+    }
+    if (!again) {
+        OPS->lock_node(&mnt, d);
+        check(OPS->symlink(&mnt, d, "link", target) == 0, "a long link: %.120s", records);
+        OPS->unlock_node(&mnt, d);
+    }
+    n = far_look(d, "link");
+    memset(back, 0, sizeof(back));
+    check(OPS->readlink(&mnt, n, back, sizeof(back)) == (int)sizeof(target) - 1 &&
+              strcmp(back, target) == 0 && ext2_block_at(em, n, 0, &blk) == 0 && blk >= FAR,
+          "the long link reads \"%.20s\"", back);
+    node_drop(n);
+    if (!again) {
+        check(OPS->xattr(&mnt, d, &attr) == 0, "a long attribute: %.120s", records);
+    }
+    attr.op = VFS_XATTR_GET;
+    attr.value = back;
+    check(OPS->xattr(&mnt, d, &attr) == (int)sizeof(value) &&
+              memcmp(back, value, sizeof(value)) == 0 && d->file_acl >= FAR,
+          "the attribute in block %lu", (unsigned long)d->file_acl);
+    if (again) {
+        OPS->lock_node(&mnt, d);
+        check(OPS->unlink(&mnt, d, "link") == 0, "the link removed");
+        OPS->unlock_node(&mnt, d);
+    }
+    node_drop(d);
+    if (again) {
+        OPS->lock_node(&mnt, mnt.root);
+        check(OPS->rmdir(&mnt, mnt.root, "dir") == 0, "the directory removed: %.120s", records);
+        OPS->unlock_node(&mnt, mnt.root);
+    } else {
+        low_groups(1);
+    }
+}
+
+/** A volume of 20 TiB, where Linux needs all 48 bits of a block's number. */
+static void far_rows(void)
+{
+    uint32_t file, low;
+    uint64_t blocks, inodes;
+
+    if (disk) {
+        munmap(disk, disk_bytes);
+    }
+    disk = sparse_make(FAR_BYTES, sparse_path, sizeof(sparse_path));
+    if (!disk) {
+        printf("far: this host has no file of 20 TiB: left out\n");
+        return;
+    }
+    disk_bytes = FAR_BYTES;
+    dev.sector_count = disk_bytes / 512;
+    volume_make(4096, ",metadata_csum,64bit,flex_bg,huge_file", 20 << 20, 0);
+    debugfs("write /dev/null file");
+    debugfs("write /dev/null low");
+    file = v_find("file");
+    low = v_find("low");
+    volume_mount();
+    check(ext2_orphan_open(em) == 0, "the orphans");
+    blocks = ext2_free_blocks(em);
+    inodes = ext2_free_inodes(em);
+    far_tree(file);
+    check(ext2_free_blocks(em) == blocks, "%d blocks are lost",
+          (int)(blocks - ext2_free_blocks(em)));
+    far_pointers(low);
+    far_names(0);
+    far_again("names past 2^32");
+    far_names(1);
+    check(ext2_free_inodes(em) == inodes, "%d inodes are lost",
+          (int)(inodes - ext2_free_inodes(em)));
+    far_again("the names removed");
+    ext2_orphan_close(em);
+    volume_unmount();
+    sparse_free(disk, disk_bytes);
+    disk = 0;
+    sparse_path[0] = 0;
+}
+
 int main(int argc, char **argv)
 {
     static const struct {
@@ -3054,7 +3379,7 @@ int main(int argc, char **argv)
         {"random", random_rows},     {"joins", joins_rows},   {"deep", deep_rows},
         {"failures", failures_rows}, {"stops", stops_rows},   {"directory", directory_rows},
         {"bytes", bytes_rows},       {"moves", moves_rows},   {"ranges", ranges_rows},
-        {"wide", wide_rows}};
+        {"wide", wide_rows},         {"far", far_rows}};
     char flag[32];
     unsigned i;
 
