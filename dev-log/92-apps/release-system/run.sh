@@ -1,6 +1,6 @@
 #!/bin/sh
 #
-# run.sh: the twentieth install on the LENOVO in its verbs, by install.sh,
+# run.sh: the twenty-first install on the LENOVO in its verbs, by install.sh,
 # trykernel.sh and step.sh beside it, which hold the values and the steps, and
 # after it the starts of one kernel alone on the system that it left.
 #
@@ -40,7 +40,7 @@ cd "$(dirname "$0")"
 wsl=${WSL:-WSL}
 lenovo=${LENOVO:-LENOVO}
 # The files on the testing host: the kernel, and the export of each system.
-FILES=/tmp/rach2-6993-system
+FILES=/tmp/rach2-7042-system
 
 fail()
 {
@@ -83,7 +83,7 @@ load()
 
 case ${1:-} in
     load | trial | commit | back | try)
-        [ -n "$new" ] || fail "the twentieth install has no system yet" ;;
+        [ -n "$new" ] || fail "the twenty-first install has no system yet" ;;
 esac
 
 export NEW_KERNEL="$want"
