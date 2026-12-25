@@ -496,6 +496,13 @@ void arch_aes_encrypt4(const uint8_t *ek, uint8_t *b);
 /** Decrypt the four blocks at `b` with the round keys `dk`. */
 void arch_aes_decrypt4(const uint8_t *dk, uint8_t *b);
 
+/** Whether the processor has the CRC32 instruction: SSE4.2 on a PC. */
+int arch_crc32c_has(void);
+
+/** `crc32c` of fs/crc32c.h by that instruction, where `arch_crc32c_has` allows
+ * it (x86/crc32c.c). It touches no SSE register and runs in any context. */
+uint32_t arch_crc32c(uint32_t crc, const void *bytes, uint32_t len);
+
 /**
  * Copy `n` bytes from `src` to `dst`, one of them a user address, by the
  * processor's string moves, and return the bytes not copied, 0 when all

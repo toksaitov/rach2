@@ -1,6 +1,6 @@
 # The journal
 
-ext3 and ext4 write each change of their metadata to a journal, a file of the volume, before they write it to its place, so that a machine that lost power finds either all of a change or none. The format is that of Linux's jbd2. `jbd2_tx.c` and `jbd2_revoke.c` join the changes of a mounted volume into transactions. `jbd2_commit.c` writes each transaction to the log, and `jbd2_checkpoint.c` brings its blocks to their places and gives its room in the log back. `jbd2_recover.c` replays such a journal at a mount: it finds the whole transactions in the log, copies their blocks to their places and marks the log empty. `crc32c.c` is the checksum the journal and ext4's metadata carry.
+ext3 and ext4 write each change of their metadata to a journal, a file of the volume, before they write it to its place, so that a machine that lost power finds either all of a change or none. The format is that of Linux's jbd2. `jbd2_tx.c` and `jbd2_revoke.c` join the changes of a mounted volume into transactions. `jbd2_commit.c` writes each transaction to the log, and `jbd2_checkpoint.c` brings its blocks to their places and gives its room in the log back. `jbd2_recover.c` replays such a journal at a mount: it finds the whole transactions in the log, copies their blocks to their places and marks the log empty. `crc32c.c` is the checksum the journal and ext4's metadata carry, by the processor's CRC32 instruction where it has one.
 
 ## Interfaces
 

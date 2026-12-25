@@ -35,6 +35,7 @@
 #include "sys/mm/thp.h"
 #include "sys/block/mbr.h"
 #include "sys/block/loop.h"
+#include "sys/fs/crc32c.h"
 #include "sys/fs/debugfs.h"
 #include "sys/lib/lockdep.h"
 #include "sys/fs/devfs.h"
@@ -5114,6 +5115,9 @@ void kernel_main(const struct boot_info *boot)
     klog(KLOG_DEBUG, "boot", "Initializing system components");
 
     platform_cpu_init((uintptr_t)stack + KERNEL_STACK_SIZE);
+    if (arch_crc32c_has()) {
+        crc32c_use(arch_crc32c);
+    }
 
     fpu_init();
     block_request_init();

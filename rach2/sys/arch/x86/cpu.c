@@ -386,8 +386,9 @@ int arch_random(uint32_t *out, int seed)
     return 1;
 }
 
-/* Leaf 1's ECX bit for the AES instructions. */
-#define CPUID1_ECX_AES (1u << 25)
+/* Leaf 1's ECX bits for the AES instructions and for SSE4.2. */
+#define CPUID1_ECX_AES   (1u << 25)
+#define CPUID1_ECX_SSE42 (1u << 20)
 
 int arch_aes_ni(void)
 {
@@ -399,6 +400,18 @@ int arch_aes_ni(void)
         kcpu_id(1, &a, &b, &c, &d);
     }
     return (c & CPUID1_ECX_AES) && fpu_has_sse() && !kcmdline_has("rach2.noaesni");
+}
+
+int arch_crc32c_has(void)
+{
+    uint32_t max = 0, a, b, c = 0, d;
+
+    kcpu_id(0, &max, &b, &c, &d);
+    c = 0;
+    if (max >= 1) {
+        kcpu_id(1, &a, &b, &c, &d);
+    }
+    return (c & CPUID1_ECX_SSE42) != 0;
 }
 
 /* Whether the processor has CLFLUSH (CPUID leaf 1, EDX bit 19), -1 until
