@@ -5765,6 +5765,51 @@ int vfs_mount_stop(struct vfs_mount *base, int error)
     return wrote;
 }
 
+/** The name of the mount `m` in a record of its end, by `log_path`: its place,
+ * or its source when that is `/` and the mount is not the machine's root. The
+ * base of a file system that fsopen(2) made has no other place, nor has the
+ * root of a mount namespace. */
+static const char *log_name(const struct vfs_mount *m)
+{
+    return log_path(streq(m->covered_path, "/") && m != root_record ? m->source : m->covered_path);
+}
+
+/** Whether the fault that stops the file system of the base mount `base` is
+ * its first, which alone has a record in the log: a volume that has gone fails
+ * each write that is still to come. */
+static int stop_first(struct vfs_mount *base)
+{
+    return arch_atomic_xchg((volatile unsigned int *)(void *)&base->stop_told, 1) == 0;
+}
+
+/** The name of the file system of the base mount `base` in a record of the
+ * log: the place of a mount of it that the first mount namespace sees, or else
+ * one that another sees, but not `/`, which there is the root of a container or
+ * of a tree with no place. When there is none, as after a lazy unmount of the
+ * last or for a base of fsopen(2) that is not mounted yet, its source. In a
+ * read section of RCU, for as long as which the name is good. */
+static const char *volume_name(const struct vfs_mount *base)
+{
+    const char *path, *name = NULL;
+    int i;
+
+    for (i = 0; i < vfs_mount_slots(); i++) {
+        const struct vfs_mount *m = vfs_mount_at(i);
+
+        if (!m || vfs_mount_base(m) != base || vfs_mount_unseen(m)) {
+            continue;
+        }
+        path = rcu_dereference(const char, m->covered_path);
+        if (idset_has(&m->ns_seen, init_mntns.id)) {
+            return path;
+        }
+        if (!name && !streq(path, "/")) {
+            name = path;
+        }
+    }
+    return name ? name : rcu_dereference(const char, base->source);
+}
+
 /* A bind is in the table no longer than its base, which records the failure
  * for both. */
 void vfs_device_failed(block_device_t *dev, uint64_t lba, int rc)
@@ -5776,15 +5821,15 @@ void vfs_device_failed(block_device_t *dev, uint64_t lba, int rc)
     for (i = 0; i < vfs_mount_slots(); i++) {
         struct vfs_mount *m = vfs_mount_at(i);
 
-        if (!m || rcu_dereference(block_device_t, m->dev) != dev) {
+        if (!m || mount_base(m) != m || rcu_dereference(block_device_t, m->dev) != dev) {
             continue;
         }
-        if (mount_base(m) == m) {
-            vfs_wb_err_set(m, rc);
+        vfs_wb_err_set(m, rc);
+        (void)vfs_mount_stop(m, rc); /* the file system's, as SB_RDONLY */
+        if (stop_first(m)) {
+            klog(KLOG_WARN, "vfs", "read-only: %s: write of sector %d failed (%d)",
+                 log_path(volume_name(m)), (int)lba, rc);
         }
-        (void)vfs_mount_stop(mount_base(m), rc); /* the file system's, as SB_RDONLY */
-        klog(KLOG_WARN, "vfs", "read-only: %s: write of sector %d failed (%d)",
-             log_path(rcu_dereference(const char, m->covered_path)), (int)lba, rc);
     }
     rcu_read_unlock();
     vfs_seq_end();
@@ -5792,19 +5837,12 @@ void vfs_device_failed(block_device_t *dev, uint64_t lba, int rc)
 
 void vfs_mount_halted(struct vfs_mount *base)
 {
-    int i;
-
     vfs_seq_begin();
     rcu_read_lock();
-    for (i = 0; i < vfs_mount_slots(); i++) {
-        const struct vfs_mount *m = vfs_mount_at(i);
-
-        if (!m || vfs_mount_base(m) != base) {
-            continue;
-        }
-        (void)vfs_mount_stop(base, 0); /* the file system's, as SB_RDONLY */
+    (void)vfs_mount_stop(base, 0); /* the file system's, as SB_RDONLY */
+    if (stop_first(base)) {
         klog(KLOG_WARN, "vfs", "read-only: %s: the file system halted",
-             log_path(rcu_dereference(const char, m->covered_path)));
+             log_path(volume_name(base)));
     }
     rcu_read_unlock();
     vfs_seq_end();
@@ -12258,7 +12296,7 @@ static int detach_locked(struct vfs_mount *m, int how, uint32_t *nr, struct vfs_
     if (!m->parent && (m == root || !vfs_mount_within(root, m))) {
         return -EINVAL;
     }
-    klog(KLOG_INFO, "vfs", "detached: %s", log_path(m->covered_path));
+    klog(KLOG_INFO, "vfs", "detached: %s", log_name(m));
     *nr = ++unmount_number;
     detach_mark(m, root, !m->parent, *nr);
     *off = vfs_umount_take();
@@ -12714,8 +12752,8 @@ static void unmount_bind(struct vfs_mount *m)
     opens = lines_sum(m, offsetof(struct vfs_visits, opens));
     releases = lines_sum(m, offsetof(struct vfs_visits, releases));
     if (opens != releases) {
-        klog(KLOG_INFO, "vfs", "unmounted %s: %d opens, %d releases", log_path(m->covered_path),
-             (int)opens, (int)releases);
+        klog(KLOG_INFO, "vfs", "unmounted %s: %d opens, %d releases", log_name(m), (int)opens,
+             (int)releases);
     }
     mount_remove(m);
 }
@@ -12945,13 +12983,12 @@ static void unmount_whole(struct vfs_mount *m)
         dropped = bcache_drop(dev);
     }
     if (rc != 0) {
-        klog(KLOG_WARN, "vfs", "unmount: %s: %s failed (%d): %d dirty buffers dropped",
-             log_path(m->covered_path), what, rc, dropped);
+        klog(KLOG_WARN, "vfs", "unmount: %s: %s failed (%d): %d dirty buffers dropped", log_name(m),
+             what, rc, dropped);
     } else if (dropped > 0) {
-        klog(KLOG_WARN, "vfs", "unmount: %s: %d dirty buffers dropped", log_path(m->covered_path),
-             dropped);
+        klog(KLOG_WARN, "vfs", "unmount: %s: %d dirty buffers dropped", log_name(m), dropped);
     }
-    klog(KLOG_INFO, "vfs", "unmounted %s: %d opens, %d releases", log_path(m->covered_path),
+    klog(KLOG_INFO, "vfs", "unmounted %s: %d opens, %d releases", log_name(m),
          (int)lines_sum(m, offsetof(struct vfs_visits, opens)),
          (int)lines_sum(m, offsetof(struct vfs_visits, releases)));
     if (m->type->ops->put) {
