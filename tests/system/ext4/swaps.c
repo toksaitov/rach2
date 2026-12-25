@@ -84,7 +84,8 @@ static long counted(const char *key)
     long n = -1;
     FILE *f = fopen("/proc/vmstat", "r");
 
-    require(f != NULL, "/proc/vmstat");
+    if (f == NULL)
+        fail("/proc/vmstat does not open");
     while (fgets(line, sizeof(line), f) != NULL)
         if (strncmp(line, key, strlen(key)) == 0)
             n = atol(line + strlen(key));
