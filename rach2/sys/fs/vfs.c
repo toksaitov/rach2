@@ -15,6 +15,7 @@
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "../mm/pagecache.h"
+#include "../mm/paging.h"
 #include "../panic.h"
 #include "../proc/process.h"
 #include "../proc/ns.h"
@@ -171,6 +172,17 @@ static void mount_array_free(struct rcu_head *head)
     kfree(head);
 }
 
+/** The heap's pages the name cache is sized by: the region's, which are an
+ * eighth of the memory, and that eighth where the region is KHEAP_FLOOR,
+ * which is more than a small machine has. */
+static uint32_t name_cache_pages(void)
+{
+    uint32_t region = kheap_region_pages();
+    size_t eighth = frame_total_count() / 8u;
+
+    return eighth < region ? (uint32_t)eighth : region;
+}
+
 /** Make the array of eight slots, once: both root installers of the boot,
  * `vfs_init` and `vfs_init_root`, need it, and either can run first. Panics
  * when the heap has no room. */
@@ -184,7 +196,7 @@ static void mount_table_init(void)
     if (!mounts) {
         k_panic("vfs: no memory for the mount table");
     }
-    dcache_init(kheap_region_pages());
+    dcache_init(name_cache_pages());
     vfs_names_init();
 }
 
