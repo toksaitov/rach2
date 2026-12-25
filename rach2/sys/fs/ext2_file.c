@@ -616,6 +616,31 @@ int32_t ext2_read_frames(struct vfs_mount *mnt, void *handle, uint32_t first, ui
 #define SETATTR_ROOM 8
 
 /**
+ * Give the access ACL of `n` the bits of its mode once more, in a handle of its
+ * own, when the change of the mode got `rc` for it: a block that other files
+ * share needs a new one in its place, which the next commit may give back
+ * (`ext2_space_again`), as Linux's `ext4_set_acl` tries again. The caller holds
+ * `n`'s lock and no handle. 0 or -errno.
+ */
+static int setattr_acl_again(struct vfs_mount *mnt, struct ext2_node *n, int rc)
+{
+    struct ext2_mount *em = ext2_em_of(mnt);
+    struct ext2_tx tx;
+    int tries = 0;
+
+    if (!ext2_space_again(em, rc, &tries)) {
+        return rc;
+    }
+    rc = ext2_tx_begin(em, &tx, SETATTR_ROOM, 1);
+    if (rc == 0) {
+        rc = ext2_acl_chmod(mnt, n);
+        ext2_tx_note(em, n, 0);
+        ext2_tx_end(&tx);
+    }
+    return rc;
+}
+
+/**
  * The `setattr` of `vfs_ops`: the permission bits, the owner, the group, the
  * access and modification times and the flags chattr may change, as `what`
  * selects, with the change time set to the present and the inode stored.
@@ -623,8 +648,10 @@ int32_t ext2_read_frames(struct vfs_mount *mnt, void *handle, uint32_t first, ui
  * and a failure there is the call's, with the mode changed, as Linux's
  * `ext2_setattr` answers. A strict mount drains the batch first
  * (`ext2_assert_writable`). On a volume with a journal the inode and the ACL
- * change in one handle, which a strict mount commits. Takes the node's lock,
- * which the caller may hold already, and is admitted. 0, -EROFS, or -errno.
+ * change in one handle, but for an ACL that has to wait for a block
+ * (`setattr_acl_again`), and a strict mount commits them. Takes the node's
+ * lock, which the caller may hold already, and is admitted. 0, -EROFS, or
+ * -errno.
  */
 int ext2_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st)
 {
@@ -664,8 +691,9 @@ int ext2_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_s
     ext2_tx_note(em, n, 0);
     own = tx.em != 0;
     ext2_tx_end(&tx);
-    if (rc == 0 && own && ext2_em_strict(em)) {
-        rc = ext2_node_commit(em, n, 0);
+    if (rc == 0 && own) {
+        acl = setattr_acl_again(mnt, n, acl);
+        rc = ext2_em_strict(em) ? ext2_node_commit(em, n, 0) : 0;
     }
     ext2_node_unlock(n);
     return rc != 0 ? rc : acl;

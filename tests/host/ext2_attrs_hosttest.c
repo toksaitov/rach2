@@ -652,6 +652,10 @@ static uint32_t root_name(uint8_t *v, const char *name)
     exit(1);
 }
 
+/* Whether the block that two files have together holds their ACL too, which has
+ * no room inside beside another attribute. */
+static int acl_shared;
+
 /** A volume of `mib` MiB with blocks of `block` bytes whose attributes debugfs
  * wrote, and what its files have into `*m`. */
 static uint8_t *base_make(int block, int mib, struct model *m)
@@ -680,6 +684,10 @@ static uint8_t *base_make(int block, int mib, struct model *m)
     given(m, DIRECTORY, K_B, 3, 4);
     given(m, SHARER, K_B, 300, 5);
     given(m, SHARER, K_SECURITY, 90, 6);
+    if (acl_shared) {
+        given(m, SHARER, K_A, 60, 7);
+        given(m, SHARER, K_ACCESS, 0, 045647);
+    }
     file_write(path, v, disk_bytes);
     debugfs_run(path, script, 1);
     free(v);
@@ -688,6 +696,11 @@ static uint8_t *base_make(int block, int mib, struct model *m)
     slot = v_inode(v, m->f[SHARER].ino);
     twin = v_inode(v, m->f[OTHER].ino);
     memcpy(twin + 104, slot + 104, 4);
+    if (acl_shared) {
+        memcpy(twin, slot, 2);
+        memcpy(twin + 128, slot + 128, 128);
+        m->f[OTHER].mode = m->f[SHARER].mode;
+    }
     wr32(twin + 28, rd32(twin + 28) + (uint32_t)block / 512);
     wr32(v + (uint64_t)rd32(slot + 104) * (uint32_t)block + 4, 2);
     memcpy(m->f[OTHER].a, m->f[SHARER].a, sizeof(m->f[OTHER].a));
@@ -1272,7 +1285,7 @@ static void volume_fill(int held, const char *what)
 /** Make the change of row `r` on a full volume, or with `held` on one whose
  * only block waits for a commit. A change that needs a block, for which the
  * answer is 1, is refused, with everything as it was, or made after one wait;
- * any other is made at once. */
+ * any other is made at once. A mode changes without its ACL, as on Linux. */
 static int full_run(const uint8_t *made, const struct model *first, const struct row *r, int held,
                     int needs)
 {
@@ -1287,6 +1300,9 @@ static int full_run(const uint8_t *made, const struct model *first, const struct
     shots_of = 1;
     rc = change_make(&m, &r->o, &want, &after);
     shots_of = tx_holds = 0;
+    if (r->o.what == O_CHMOD) {
+        was.f[r->o.f].mode = m.f[r->o.f].mode = after.f[r->o.f].mode;
+    }
     check(held ? rc == 0 && tx_waits == needs : (rc == 0 || rc == -ENOSPC) && tx_waits == 0,
           "%s, %d blocks held back: %d after %d waits", r->what, held, rc, tx_waits);
     check(!(em->state & EXT2_ERROR_FS), "%s: damage: %.160s", r->what, records);
@@ -1306,9 +1322,14 @@ static int full_run(const uint8_t *made, const struct model *first, const struct
 }
 
 /** Changes on a volume without a free block, and with one that a commit gives
- * back. A block of its own changes in place; else the change takes one. */
+ * back. A block of its own changes in place; else the change takes one, and so
+ * does a change of the mode whose ACL is in a block that two files have. */
 static void full_rows(void)
 {
+    static const struct row mode = {"a change of the mode with an ACL that two files have",
+                                    {{0}},
+                                    {O_CHMOD, SHARER, 0, 0, 0711, 0},
+                                    1};
     struct model first;
     uint8_t *made = base_make(1024, mib_of(1024), &first);
     int i, refused = 0;
@@ -1320,6 +1341,12 @@ static void full_rows(void)
         refused += needs;
     }
     check(refused > 8 && refused < ROWS - 8, "%d changes needed a block", refused);
+    free(made);
+    acl_shared = 1;
+    made = base_make(1024, mib_of(1024), &first);
+    acl_shared = 0;
+    check(full_run(made, &first, &mode, 0, 0) == 1, "the mode's change needed no block");
+    (void)full_run(made, &first, &mode, 1, 1);
     free(made);
 }
 
