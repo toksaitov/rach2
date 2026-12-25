@@ -450,7 +450,7 @@ static int field(const char *text, const char *key, const char *value)
 
 /**
  * Report assertion `id`: the state field of the first partition's
- * superblock on the root disk's copy is `want`.
+ * superblock on the case's copy of `disk` is `want`.
  */
 static void state(struct lc *l, const char *disk, const char *id, int want)
 {
