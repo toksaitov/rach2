@@ -37,10 +37,13 @@ struct ext2_orphan {
 
 /*
  * What a mount knows of its orphans, the files the next mount ends after a stop
- * (ext2_orphan.c). `lock` keeps all of it and orders the changes on the volume;
- * it is taken inside a handle, and before `em->super` and any buffer. The
- * chains, `noted` and each `next` change under `look` too, which the encoder of
- * an inode takes with a buffer held.
+ * (ext2_orphan.c). `lock` orders the changes of the list, on the volume and in
+ * memory, and keeps the notes that are on it; it is taken inside a handle, and
+ * before `em->super` and any buffer. `look`, a spinlock, keeps the chains,
+ * `noted`, each `next` and `room`; the encoder of an inode takes it with a
+ * buffer held. A note in the orphan file needs no `lock`: whoever adds one
+ * takes a place off `room` first, finds it under the hold of its block, and
+ * alone may take the note back, since it has the lock of the note's file.
  */
 struct ext2_orphans {
     struct sleep_lock lock;
@@ -54,9 +57,8 @@ struct ext2_orphans {
     uint32_t seed;        /* what the checksums of its blocks begin with */
     uint32_t count;       /* its blocks */
     uint32_t per;         /* the numbers each has room for */
-    uint32_t at;          /* the block looked at first for a free place */
     uint64_t *blocks;     /* where they lie on the volume, a page */
-    uint16_t *room;       /* the free places in each */
+    uint16_t *room;       /* the free places in each that nobody has taken off */
 };
 
 /** Make the locks of `em`'s orphans, before anything else uses the record. */

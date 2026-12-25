@@ -45,7 +45,7 @@ void ext2_orphans_init(struct ext2_mount *em)
 /* ---- the orphans in memory ---- */
 
 /** The orphan `ino` of `all`, or NULL; none has the number 0. The caller holds
- * `all->lock` or `all->look`. */
+ * `all->look`. */
 static struct ext2_orphan *orphan_find(const struct ext2_orphans *all, uint32_t ino)
 {
     struct ext2_orphan *o = all->chains[ino & (EXT2_ORPHAN_CHAINS - 1)];
@@ -56,7 +56,18 @@ static struct ext2_orphan *orphan_find(const struct ext2_orphans *all, uint32_t 
     return o;
 }
 
-/** Put `o` in its chain. The caller holds `all->lock`. */
+/** `orphan_find` under `all->look`. The note stays while the caller holds what
+ * keeps it: `all->lock` for one on the list, its file's lock for any. */
+static struct ext2_orphan *orphan_look(struct ext2_orphans *all, uint32_t ino)
+{
+    uint32_t flags = spin_lock_irqsave(&all->look);
+    struct ext2_orphan *o = orphan_find(all, ino);
+
+    spin_unlock_irqrestore(&all->look, flags);
+    return o;
+}
+
+/** Put `o` in its chain. The caller holds `all->lock` for one on the list. */
 static void orphan_keep(struct ext2_orphans *all, struct ext2_orphan *o)
 {
     struct ext2_orphan **chain = &all->chains[o->ino & (EXT2_ORPHAN_CHAINS - 1)];
@@ -68,7 +79,8 @@ static void orphan_keep(struct ext2_orphans *all, struct ext2_orphan *o)
     spin_unlock_irqrestore(&all->look, flags);
 }
 
-/** Take `o` out of its chain and free it. The caller holds `all->lock`. */
+/** Take `o` out of its chain and free it. The caller holds `all->lock` for one
+ * on the list. */
 static void orphan_drop(struct ext2_orphans *all, struct ext2_orphan *o)
 {
     struct ext2_orphan **link = &all->chains[o->ino & (EXT2_ORPHAN_CHAINS - 1)];
@@ -185,7 +197,7 @@ static int orphan_next_put(struct ext2_mount *em, uint32_t ino, struct ext2_orph
 static int orphan_list_add(struct ext2_mount *em, struct ext2_orphan *o)
 {
     struct ext2_orphans *all = &em->orphans;
-    struct ext2_orphan *after = orphan_find(all, all->head);
+    struct ext2_orphan *after = orphan_look(all, all->head);
     int rc = orphan_next_put(em, o->ino, 0, all->head);
 
     o->next = all->head;
@@ -202,7 +214,7 @@ static int orphan_list_add(struct ext2_mount *em, struct ext2_orphan *o)
  * `i_dtime` is the caller's to store. 0 or -errno with nothing changed. */
 static int orphan_list_del(struct ext2_mount *em, const struct ext2_orphan *o)
 {
-    struct ext2_orphan *after = orphan_find(&em->orphans, o->next);
+    struct ext2_orphan *after = orphan_look(&em->orphans, o->next);
     int rc = o->before ? orphan_next_put(em, o->before->ino, o->before, o->next)
                        : orphan_head_put(em, o->next);
 
@@ -278,43 +290,71 @@ static uint32_t orphan_place(const struct ext2_meta *m, uint32_t from, int taken
     return from;
 }
 
-/** Put `o` in a free place of the orphan file, looked for from the block where
- * the last one was found or given back, so that short-lived orphans change one
- * block. 0; 1 when the file is full, or there is none, for the list to take it;
- * or -errno. */
-static int orphan_file_add(struct ext2_mount *em, struct ext2_orphan *o)
+/** Take a free place of the orphan file off its block's count, looked for from
+ * the block of the running processor on, so that processors change blocks of
+ * their own and short-lived orphans one block, as in Linux's
+ * `ext4_orphan_file_add`. The block's number in the file, or `all->count` when
+ * no block has a place. */
+static uint32_t orphan_room_take(struct ext2_orphans *all)
 {
-    struct ext2_orphans *all = &em->orphans;
-    struct ext2_meta m;
-    uint32_t i = all->at, tried, place;
-    int rc;
+    uint32_t flags = spin_lock_irqsave(&all->look);
+    uint32_t i = all->count != 0 ? (uint32_t)arch_cpu_id() % all->count : 0, tried;
 
     for (tried = 0; tried < all->count && all->room[i] == 0; tried++) {
         i = i + 1 < all->count ? i + 1 : 0;
     }
     if (tried == all->count) {
+        i = all->count;
+    } else {
+        all->room[i]--;
+    }
+    spin_unlock_irqrestore(&all->look, flags);
+    return i;
+}
+
+/** Count a place of block `i` of the orphan file as free. */
+static void orphan_room_give(struct ext2_orphans *all, uint32_t i)
+{
+    uint32_t flags = spin_lock_irqsave(&all->look);
+
+    all->room[i]++;
+    spin_unlock_irqrestore(&all->look, flags);
+}
+
+/** Put `o` in a free place of the orphan file. 0; 1 when the file is full, or
+ * there is none, for the list to take it; or -errno. A block without the place
+ * its count promised, which is reported, is not looked at again for it. */
+static int orphan_file_add(struct ext2_mount *em, struct ext2_orphan *o)
+{
+    struct ext2_orphans *all = &em->orphans;
+    struct ext2_meta m;
+    uint32_t i = orphan_room_take(all), place;
+    int rc;
+
+    if (i == all->count) {
         return 1;
     }
     rc = orphan_block_get(em, i, META_CHANGE, &m);
     if (rc != 0) {
+        orphan_room_give(all, i);
         return rc;
     }
     place = orphan_place(&m, 0, 0);
     if (place == all->per) {
         (void)ext2_meta_put(&m, 0);
-        klog(KLOG_WARN, "ext2", "orphan file: block %d is full, with %d places counted free",
-             (int)all->blocks[i], (int)all->room[i]);
+        klog(KLOG_WARN, "ext2", "orphan file: block %d is full, with a place counted free",
+             (int)all->blocks[i]);
         ext2_mark_error(em);
         return -EIO;
     }
     LE32_PUT(m.data + place * 4, o->ino);
     rc = ext2_meta_put(&m, 1);
-    if (rc == 0) {
-        all->room[i]--;
-        all->at = i;
-        o->slot = i * all->per + place + 1;
+    if (rc != 0) {
+        orphan_room_give(all, i);
+        return rc;
     }
-    return rc;
+    o->slot = i * all->per + place + 1;
+    return 0;
 }
 
 /** Free the place of `o` in the orphan file. 0 or -errno. */
@@ -331,8 +371,7 @@ static int orphan_file_del(struct ext2_mount *em, const struct ext2_orphan *o)
     LE32_PUT(m.data + (o->slot - 1) % all->per * 4, 0);
     rc = ext2_meta_put(&m, 1);
     if (rc == 0) {
-        all->room[i]++;
-        all->at = i;
+        orphan_room_give(all, i);
     }
     return rc;
 }
@@ -340,13 +379,13 @@ static int orphan_file_del(struct ext2_mount *em, const struct ext2_orphan *o)
 int ext2_orphan_file_empty(struct ext2_mount *em)
 {
     struct ext2_orphans *all = &em->orphans;
+    uint32_t flags = spin_lock_irqsave(&all->look);
     uint32_t i;
 
-    sleep_lock_take(&all->lock);
     for (i = 0; i < all->count && all->room[i] == all->per; i++) {
     }
     i = i == all->count;
-    sleep_lock_give(&all->lock);
+    spin_unlock_irqrestore(&all->look, flags);
     return (int)i;
 }
 
@@ -380,15 +419,17 @@ int ext2_orphan_add(struct ext2_mount *em, struct ext2_node *n)
         return -ENOMEM;
     }
     o->ino = n->ino;
-    sleep_lock_take(&all->lock);
     rc = orphan_file_add(em, o);
-    if (rc > 0) {
-        rc = orphan_list_add(em, o);
-    }
     if (rc == 0) {
         orphan_keep(all, o);
+    } else if (rc > 0) {
+        sleep_lock_take(&all->lock);
+        rc = orphan_list_add(em, o);
+        if (rc == 0) {
+            orphan_keep(all, o);
+        }
+        sleep_lock_give(&all->lock);
     }
-    sleep_lock_give(&all->lock);
     if (rc != 0) {
         ext2_node_dirty(n);
         kfree(o);
@@ -409,20 +450,22 @@ int ext2_orphan_add(struct ext2_mount *em, struct ext2_node *n)
 int ext2_orphan_del(struct ext2_mount *em, struct ext2_node *n)
 {
     struct ext2_orphans *all = &em->orphans;
-    struct ext2_orphan *o;
-    int rc = 0;
+    struct ext2_orphan *o = em->journal ? orphan_look(all, n->ino) : NULL;
+    int rc;
 
-    if (!em->journal || !ext2_orphan_noted(em, n->ino)) {
+    if (!o) {
         return 0;
     }
-    sleep_lock_take(&all->lock);
-    o = orphan_find(all, n->ino);
     if (o->slot) {
         rc = orphan_file_del(em, o);
-    } else {
-        rc = orphan_list_del(em, o);
-        ext2_node_dirty(n);
+        if (rc == 0) {
+            orphan_drop(all, o);
+        }
+        return rc;
     }
+    sleep_lock_take(&all->lock);
+    rc = orphan_list_del(em, o);
+    ext2_node_dirty(n);
     if (rc == 0) {
         orphan_drop(all, o);
     }
@@ -493,7 +536,6 @@ void ext2_orphan_close(struct ext2_mount *em)
     all->blocks = 0;
     all->room = 0;
     all->count = 0;
-    all->at = 0;
     all->file_ino = 0;
     all->journal_ino = 0;
     all->head = 0;
@@ -762,7 +804,7 @@ static int orphan_end(struct ext2_mount *em, uint32_t ino, uint32_t slot,
         rc = orphan_bad(em, ino, "is no file", tally);
     }
     sleep_lock_take(&all->lock);
-    o = orphan_find(all, ino);
+    o = orphan_look(all, ino);
     if (o) {
         orphan_drop(all, o);
     }
