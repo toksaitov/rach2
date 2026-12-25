@@ -536,6 +536,23 @@ static void log_lay(void)
     wr32be(log + (2 + LOG_COPIES) * SIZE + 8, 5);
 }
 
+/** Mark the groups of `given` behind the first as ones whose inodes nobody has
+ * used, as mke2fs leaves them on a volume with checksums: their bitmaps of
+ * inodes and their tables hold what the disk had before. */
+static void inodes_unused(void)
+{
+    uint32_t g, blocks = on->inodes_per / 4;
+
+    for (g = 1; g < on->groups; g++) {
+        uint8_t *desc = given + GROUP + g * on->desc;
+
+        wr16(desc + 18, 1); /* the bitmap of inodes is not made */
+        wr16(desc + 28, on->inodes_per);
+        memset(given + (on->inode_map + g) * SIZE, 0xA5, SIZE);
+        memset(given + (on->table + g * blocks) * SIZE, 0xA5, blocks * SIZE);
+    }
+}
+
 /* ---- its checksums ---- */
 
 /** Block `b` of `given`, or with `copies` its copy in the log, or NULL when the
@@ -957,6 +974,7 @@ static void volume_make(uint32_t how, uint32_t steps, uint32_t kind)
     image_copy(given, on->bytes);
     if (kind >= 2) {
         wr32(given + SB + S_RO_COMPAT, rd32(given + SB + S_RO_COMPAT) | RO_SUMS);
+        inodes_unused();
     }
     if (kind == 3) {
         wr32(given + SB + S_INCOMPAT, rd32(given + SB + S_INCOMPAT) | SEED_WORD);
