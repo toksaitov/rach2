@@ -585,6 +585,7 @@ Memory and FUSE:
 * A program that serves a FUSE mount and gives the identity of a file still in use there to a new file, with another generation, gets EIO for each look at the new one until the old one is closed. Linux keeps the two apart. The installed system has it.
 * A file on a FUSE mount that has two names can count as one with none, when one name is removed while another program asks for its attributes, or when the program that serves the mount tells of a removal that was made here. If bytes kept for it are refused then, and only `close` tells it, the next open doesn't hear of it. The installed system never tells the next open.
 * The kernel's lock checker takes the locks of two FUSE mounts, one of which passes through to the other, for one lock taken twice. No lock is wrong there, since a mount passes through only to one that is less deep. The installed system's source has it, but its kernel is built without the checker.
+* A signal that a program handles ends its call on a FUSE mount with `EINTR`, a `stat` too, when the program that serves the mount has not yet read the request. On Linux only a signal that ends the program does. The installed system has it.
 
 ## Faults of the installed system
 
@@ -663,8 +664,8 @@ Files and disks:
 | A program that watched a file heard nothing of what was read and written there through a FUSE mount that passes files through to it | It hears of both | `180b93e219` |
 | After the program that serves a FUSE mount had refused bytes kept in memory for it, the `fsync` of their file could be answered as good, and that of another file fail | The error stays with its file, also when no program has it open, and each open file hears of it once | `8abcf437e4`, `17c4846da8`, `6efe64a8ee`, `e6d4ec16e2` |
 | On a FUSE mount that keeps writes in memory, a file that one program looked up in the moment another closed it could keep an older size, so that its last bytes were hidden and an append went over them | The size is asked for again before the file is used | `b7b9d07fbd`, `4672e9723d` |
-| On a FUSE mount a program that asked for a file's attributes in the moment another cut the file, changed its mode, reserved space in it or gave it a link could bring the old ones back for as long as the program that serves the mount lets them be kept, so that an append went to the old end | What the change left stays | `4672e9723d` |
-| On a FUSE mount an `open` that made its file could fail with `EINTR` when a signal came meanwhile, with the file there, so that the next try with `O_EXCL` found it | The open succeeds | `6b09ef4370` |
+| On a FUSE mount a program that asked for a file's attributes in the moment another cut the file, changed its mode, reserved space in it or gave it a link could bring the old ones back for as long as the program that serves the mount lets them be kept, so that an append went to the old end | What the change left stays | `4672e9723d`, `da21028909` |
+| On a FUSE mount an `open` that made its file could fail with `EINTR` when a signal came meanwhile, with the file there, so that the next try with `O_EXCL` found it | The open succeeds | `6b09ef4370`, `891707080e` |
 | After a direct read or write on a FUSE mount had told a program that bytes kept in memory were refused, `close` told it again | It is told once | `63f0b78f3d` |
 | A long write at 16 TiB or past it could fail on a FUSE mount that keeps writes in memory | It goes to the program in pieces that it can take | `53814544ac` |
 | After a read across 16 TiB of a file on a FUSE mount, bytes from there could be read as the file's first ones, and a write beside them could put them into the file | Nothing from past 16 TiB is kept in memory | `c8d2d26f81` |
