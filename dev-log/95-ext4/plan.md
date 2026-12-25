@@ -589,7 +589,8 @@ Memory and FUSE:
 
 * A file whose lock somebody else has counts as passed over in the walk for unmapped pages, so a turn of `kswapd` can end early. A write-back rests for reclaim meanwhile.
 * `memory.high` and `memory.max` do not ask for the pages of a mapped file that no program has in its tables.
-* Passthrough: an open for writing does not count as a writer of the backing file, a watch on that file hears nothing of a write through the mount, the bytes of another writer may come between two parts of one append by `writev`, and an append over another passthrough mount, or an overlay on one, goes to the size kept.
+* Passthrough: an open for writing does not count as a writer of the backing file, a watch on that file hears nothing of a write through the mount, the bytes of another writer may come between two parts of one append by `writev`, and an append over another passthrough mount, or an overlay on one, goes to the size kept. A write whose backing file is an overlay's does not ask the mount of the upper layer for `sync`.
+* On a FUSE mount whose program takes names without regard to case, a rename that changes the case of a directory's name alone can leave the directory without its place, so that `..` fails in it until the next look.
 * A direct write that ends with the error of the write-back before it leaves that error for `close` too.
 
 ## Faults of the installed system
@@ -645,6 +646,7 @@ Files and disks:
 | An append to a file that a FUSE mount passes through to a file below could go over what another program had just added there, a write through it could be undone by an older page of a mapping, and an `fsync` could be answered with the bytes in memory alone | The append goes to the end that the file below has, the mappings take the write, and the `fsync` puts that file on its disk | `5fca88a6c0`, `0324188584` |
 | After the program that serves a FUSE mount had refused bytes kept in memory for it, the `fsync` of their file could be answered as good, and that of another file fail | The error stays with its file, and each open file hears of it once | `8abcf437e4` |
 | A long write at 16 TiB or past it could fail on a FUSE mount that keeps writes in memory | It goes to the program in pieces that it can take | `53814544ac` |
+| A file on a FUSE mount that was renamed to its own name could be removed, when the program that serves the mount renames by a copy and a removal | The name is looked up, and the program hears nothing of the rename | `7c32e2de40` |
 
 Memory:
 
