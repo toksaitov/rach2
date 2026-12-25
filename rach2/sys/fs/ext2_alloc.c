@@ -958,20 +958,16 @@ static uint64_t blocks_spare(struct ext2_mount *em, int node)
 }
 
 /** Take up to `count` blocks from the volume's free count for the caller, who
- * has found them free, and make `hint` the block to look from next: how many.
- * One step under the counts' lock, so that two callers never take more
- * together than `blocks_kept` leaves. */
-static uint32_t blocks_claim(struct ext2_mount *em, int node, uint32_t count, ext2_blk_t hint)
+ * has found them free: how many. One step under the counts' lock, so that two
+ * callers never take more together than `blocks_kept` leaves. */
+static uint32_t blocks_claim(struct ext2_mount *em, int node, uint32_t count)
 {
     uint64_t kept = blocks_kept(em, node), spare;
     uint32_t flags = spin_lock_irqsave(&em->count_lock);
 
     spare = em->free_blocks > kept ? em->free_blocks - kept : 0;
     count = spare < count ? (uint32_t)spare : count;
-    if (count != 0) {
-        em->free_blocks -= count;
-        em->alloc_hint = hint + count;
-    }
+    em->free_blocks -= count;
     spin_unlock_irqrestore(&em->count_lock, flags);
     return count;
 }
@@ -1055,20 +1051,20 @@ static int run_measure(struct ext2_mount *em, uint32_t g, struct group_run *r)
 
 /**
  * Take the first free blocks of group `g` that `r` asks for, as many as the
- * volume's free count gives (`blocks_claim`): their bits set and the group's
- * count lowered and written. A clear bit on a block that may not hold data is
- * refused (`ext2_block_refused`) and the search goes on past it, unless the
- * fault stopped the mount's allocations (`ext2_allocates`), which is asked
- * again before the bit is set, since the bitmap's check (`bitmap_check`) may
- * have stopped them and found a block all the same. With a journal the
- * descriptor's block joins the caller's handle before the bits do, and a plan
- * ends with them, since the store of the counts then finds its block in the
- * cache or waits for it. A group that nobody has used gets its bitmap first
- * (`bitmap_make`). 0 with the run in `r`; -ENOSPC when the group has none, or
- * the volume none for the caller; -EUCLEAN when its bitmap is damaged
- * (`bitmap_of`); -EROFS; 1 with nothing taken and the bitmap's cache block in
- * `r->turn` when the bit must wait for that block's write (`bit_turn`); or
- * -errno. The caller holds the group's lock.
+ * volume's free count gives (`blocks_claim`): their bits set, the group's count
+ * lowered and written, and the block after them made the mount's hint. A clear
+ * bit on a block that may not hold data is refused (`ext2_block_refused`) and
+ * the search goes on past it, unless the fault stopped the mount's allocations
+ * (`ext2_allocates`), which is asked again before the bit is set, since the
+ * bitmap's check (`bitmap_check`) may have stopped them and found a block all
+ * the same. With a journal the descriptor's block joins the caller's handle
+ * before the bits do, and a plan ends with them, since the store of the counts
+ * then finds its block in the cache or waits for it. A group that nobody has
+ * used gets its bitmap first (`bitmap_make`). 0 with the run in `r`; -ENOSPC
+ * when the group has none, or the volume none for the caller; -EUCLEAN when its
+ * bitmap is damaged (`bitmap_of`); -EROFS; 1 with nothing taken and the
+ * bitmap's cache block in `r->turn` when the bit must wait for that block's
+ * write (`bit_turn`); or -errno. The caller holds the group's lock.
  */
 static int group_take_run(struct ext2_mount *em, uint32_t g, struct group_run *r)
 {
@@ -1101,7 +1097,7 @@ static int group_take_run(struct ext2_mount *em, uint32_t g, struct group_run *r
     if (rc != 0) {
         return rc;
     }
-    r->count = blocks_claim(em, r->node, r->count, ext2_group_first(em, g) + r->bit);
+    r->count = blocks_claim(em, r->node, r->count);
     if (r->count == 0) {
         return -ENOSPC;
     }
@@ -1115,7 +1111,11 @@ static int group_take_run(struct ext2_mount *em, uint32_t g, struct group_run *r
         (void)ext2_plan_end(em);
     }
     ext2_gd_count_set(gd, EXT2_GD_FREE_BLOCKS, ext2_gd_count(gd, EXT2_GD_FREE_BLOCKS) - r->count);
-    return ext2_gd_store(em, g);
+    rc = ext2_gd_store(em, g);
+    if (rc == 0) {
+        ext2_count_blocks(em, 0, ext2_group_first(em, g) + r->bit + r->count);
+    }
+    return rc;
 }
 
 /* The block numbers that a pointer of 32 bits can name lie below this one. */
