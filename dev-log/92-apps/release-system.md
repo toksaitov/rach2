@@ -638,6 +638,32 @@ A walk before that one stood still in recovery, which refused the login: the gue
 
 The 19 power cuts and `try` and `untry` with these values did not run, nor `run.sh` on the LENOVO.
 
+## The twenty-first install
+
+Task 7042 took seven repairs of 2026-12-25, and an eighth that a second reading of them asked for, onto `later/next` after the twentieth system was built, which was not installed. This install has its place: the system is the same, and the kernel is that of c6294dd20.
+
+| | |
+|---|---|
+| System | `/nix/store/ryz3106hidcks2cijd8pka3wg8i9s9k8-nixos-system-rach2-27.05pre-git` |
+| Kernel, x86-64 | `57689818e1948e45d2ed91996da63cc19d330827b8c77771a715929951a0ff07` |
+| Store paths that `z3c1raab` lacks | 32: the twentieth's export, byte for byte |
+
+The repairs, all in the kernel:
+
+* FUSE, 2518d5da1, 7aa8ce381 and 6511a1ef2: the holds of a directory at its removal and at a daemon's notification, and the page of a partial write.
+* Merged fences, b69d5df55 and 01b3e15fc: a reference for each callback, and one for each leaf until the merge has its own.
+* Swap, ff8d026b0, c6294dd20 and 4ff1f0e49: reclaim leaves alone a frame that its owner has freed, whether it is free or given out again, and a swap entry's fault maps a frame only while the swap cache has it for that slot.
+
+7cd2689cf beside them moves a count out of a `for`, whose comma operator the push check refuses, and changes nothing that runs.
+
+The way back is the nineteenth's system, `z3c1raab` with `51d73722785a`, as for the twentieth, and what `undo` needs goes to `/data/nixos/fixup-7c843e1bb7-21/`. The twin for `try` and `untry` is the twentieth's, `d5rps4vb`. No script changed but in its values.
+
+The host test of `swap.c` fails in 6 rows without ff8d026b0 and in one without c6294dd20, and passes with them.
+
+On 2026-12-25 `run.sh` ran in the UEFI guest, all in memory, and passed, from the nineteenth's system with the eighteenth's as the fallback of the record: `load` in 6 s, `trial` in 28 s, `commit` in 124 s and `back` in 24 s. `commit` ended with `volumes`, `e2fsck` found nothing on either volume, and after `back` the slots, the block, the menu, the profile and the record were as before, and `grub.cfg` was the old one byte for byte. The four stops that are timed took 0.8 to 1.1 s each. The same walk passed before it on the kernel without c6294dd20, and on that one alone, in a second guest, 20,000 opens each of seven paths left no more of the kernel's heap in use than before them.
+
+`added` passed on the trial and on the committed system; its three forced faults, the 19 power cuts, and `try` and `untry` with these values did not run, nor `run.sh` on the LENOVO.
+
 ## The lock's trial
 
 [lockcheck.py](release-system/lockcheck.py) locks a remote desktop on a machine reached by SSH, in an account and by a listener that it makes and removes, and has clients of other sizes see the prompt. Its header has the steps and the status of each end. On the LENOVO, just before the release, it is one command from the testing host, which makes the client, takes the LENOVO's lock and starts only on the kernel and the system that the script names:
