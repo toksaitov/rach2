@@ -771,8 +771,10 @@ class Pulled(Check):
         commit  a transaction whole in the journal but for its commit block;
         orphan  a removed file that was open, on the volume's list of orphans;
         half    a truncation not at its end, whose file is on that list;
-        place   some of a checkpoint's blocks in their places and some not;
-        part    a part of the writes since the last flush, two lost at least.
+        revoke  a block that a file has now, with its bytes on the disk, whose
+                old ones as metadata are still in the journal;
+        place   some of a checkpoint's blocks in their places and some not, and
+                two at least of the writes since the last flush lost.
 
         Each leaves a journal that is not empty."""
         run, history = self.run, self.run.history
@@ -786,16 +788,21 @@ class Pulled(Check):
             for n in self.orphans(state == "half"):
                 last = txs[n + 1].commit if n + 1 < len(txs) else end
                 cuts.update(range(txs[n].commit + 1, last + 1))
+        elif state == "revoke":
+            # The load's file has the block from its sync to its removal.
+            live = [w[5:7] for w in run.synced if w[5] > begin and w[3] > replay.CHUNK]
+            for first, last in (span for spans in Revoke(run).windows().values() for span in spans):
+                for need, until in live:
+                    cuts.update(range(max(first, need), min(last, until) + 1))
         else:
-            cuts = {k + 1 for k, e in enumerate(run.entries)
-                    if not e.flush and (state == "part" or run.metadata_write(k))}
+            cuts = {k + 1 for k in range(len(run.entries)) if run.metadata_write(k)}
         cuts = sorted(c for c in cuts if begin < c <= end and self.tail(c) is not None)
         rng.shuffle(cuts)
         for c in cuts:
             n = bisect.bisect_left(flushes, c)
             f = flushes[n - 1] if n else -1
             kept = list(range(f + 1, c))
-            if state in ("place", "part"):
+            if state == "place":
                 if len(kept) < 4:
                     continue
                 kept = sorted(rng.sample(kept[:-1], rng.randint(1, len(kept) - 3)) + kept[-1:])

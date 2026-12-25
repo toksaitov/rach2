@@ -1147,7 +1147,8 @@ static void turn_load(void)
 }
 
 /** Tell the host of the file or symbolic link at `p` as it is there: what a
- * mount finds after a cut is on the disk. */
+ * mount finds after a cut is on the disk. The ballast of a full volume has no
+ * bytes that say whose they are. */
 static int see(const char *p, const struct stat *st, int kind, struct FTW *at)
 {
     static char target[CHUNK];
@@ -1160,7 +1161,7 @@ static int see(const char *p, const struct stat *st, int kind, struct FTW *at)
         n = readlink(p, target, sizeof(target));
         require(n > 0, p);
         say("ext2cut: synced l %s %ld %08lx\n", p, n, crc32(0, target, (unsigned long)n));
-    } else if (!S_ISDIR(st->st_mode)) {
+    } else if (!S_ISDIR(st->st_mode) && strcmp(p, VOLUME "/ballast") != 0) {
         fd = open(p, O_RDONLY);
         require(fd >= 0, p);
         tell(p, fd);
@@ -1189,17 +1190,18 @@ static int clear(const char *p, const struct stat *st, int kind, struct FTW *at)
  * tell the host every name there is and its bytes; remove what the last turn
  * was doing when it was cut; take the turn (`take_turn`) with every file synced
  * before the host is told of it, and sync the volume. Then go on with what the
- * host cuts: `half` with `cut.halves`, or else `ops`. With `cut.look` the turn
- * ends once all is checked.
+ * host cuts, the load that `cut.then=` names: `ops`, `half` or `revoke`. With
+ * `cut.look` the turn ends once all is checked.
  */
 static void pulled_load(void)
 {
-    static const char *const doing[] = {"s0", "s1", "p0", "p1", "p2", "p3", "fill"};
+    static const char *const doing[] = {"s0", "s1", "p0", "p1", "p2", "p3", "fill", "ballast"};
     long t = opt("cut.turn=", 1);
     struct stat st;
-    char p[32];
+    char p[32], then[16];
     size_t i;
 
+    argument("cut.then=", "ops", then, sizeof(then));
     require(nftw(VOLUME, see, 16, FTW_PHYS) == 0, "list the volume");
     say("ext2cut: did pulled seen\n");
     begin(7);
@@ -1218,8 +1220,10 @@ static void pulled_load(void)
     take_turn(t);
     sync();
     say("ext2cut: did pulled work\n");
-    if (strstr(cmdline, "cut.halves") != NULL)
+    if (strcmp(then, "half") == 0)
         half_load();
+    else if (strcmp(then, "revoke") == 0)
+        revoke_load();
     else
         ops_load();
     say("ext2cut: did pulled end\n");
