@@ -188,6 +188,7 @@ class Record:
             self.pieces[int(n)] = digest
         elif word == "again":
             self.pieces.pop(int(rest), None)
+            self.marks.pop("whole", None)
         else:
             self.marks[word] = rest
 
@@ -204,10 +205,12 @@ class Record:
         self._add(*(f"piece {n} {digest}" for n, digest in sorted(pieces.items())))
 
     def strike(self, pieces):
-        """Note that pieces are to be done again."""
+        """Note that pieces are to be done again, which takes back the mark
+        that all are done."""
         for n in pieces:
             self.pieces.pop(n, None)
         if pieces:
+            self.marks.pop("whole", None)
             self._add(*(f"again {n}" for n in sorted(pieces)))
 
     def mark(self, word, rest=""):
@@ -232,6 +235,8 @@ class Record:
             if text is None:
                 break
             word, _, rest = text.partition(" ")
+            if word == "again":
+                marks.pop("whole", None)
             marks[word] = rest
         return marks
 

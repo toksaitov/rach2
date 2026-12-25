@@ -613,6 +613,24 @@ def out_again(bench, _, __):
     case.end()
 
 
+def struck(bench, _, __):
+    """A partition that changed after `out` is not out whole any more, until
+    `out` has read it again."""
+    case = Case(bench, "struck", bench.old)
+    path = f"{case.dir}/image"
+    write(path, bench.old)
+    changed = bytearray(bench.old)
+    changed[200 << 20] ^= 1
+    write(f"{case.dir}/disk", bytes(changed))
+    case.expect(1, "out", path, says="changed while it was read, first in piece 50")
+    for command in (("sum",), ("in", bench.new_image), ("back", bench.old_image)):
+        case.expect(3, *command, says="the partition is not out whole")
+    case.ok("out", path)
+    assert read(path) == bytes(changed)
+    case.ok("sum")
+    case.end()
+
+
 def records(bench, _, __):
     """A record cut short at each byte of its last lines goes on; one that is
     damaged before them is refused; so is a file that changed since."""
@@ -688,6 +706,7 @@ def main():
         jobs += [(unplugged, n, k) for n in ("out", "seal", "copy", "in", "back") for k in (3, 90)]
         jobs += [(copies_read, "", 0)]
         jobs += [(out_again, "", 0)]
+        jobs += [(struck, "", 0)]
         jobs += [(unplugged, n, WRITING) for n in ("in", "back")]
         for name in ("in", "back"):
             events, messages = counts(BENCH, name)
