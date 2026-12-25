@@ -84,7 +84,7 @@ After an O_DIRECT read or write, `ex_uncache` drops from the buffer cache the cl
 
 A writable mount sets `VolumeDirty` in the main boot sector, and it stays set for the mount's life, as Linux's driver keeps it. The mount, each `sync` and the clean unmount also write `PercentInUse`, or `0xFF` while the free count is not known. The clean unmount runs `sync_disk`, writes the percent, and clears the bit last, so a failure before leaves the volume marked dirty, as does a mount that a failed write made read-only. On such a mount, the file system's `sync` and unmount preparation skip their metadata writes, so the mount can be unmounted without clearing `VolumeDirty`. The backup boot region is never written.
 
-Before the first change in a directory, the driver reads the directory to its end, and one with a critical entry this driver does not know is frozen: a create, `mkdir`, unlink, `rmdir` or rename in it is `EROFS`, it cannot itself be removed or renamed, and the record `exfat: directory cluster C frozen` gives the entry.
+Before the first change in a directory, the driver reads the directory to its end, and one with a critical entry this driver does not know is frozen: a create, `mkdir`, unlink, `rmdir` or rename in it is `EROFS`, it cannot itself be removed, renamed or replaced by a rename, and the record `exfat: directory cluster C frozen` gives the entry.
 
 ### The check of a dirty volume
 

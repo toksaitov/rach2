@@ -2315,8 +2315,44 @@ static void create_no_memory_row(void)
     check_consistent("and the volume walks clean", 0);
 }
 
+/** An empty directory with a critical entry this driver does not know is
+ * removed neither by an rmdir nor by a rename over it. */
+static void frozen_replace_row(void)
+{
+    struct vfs_stat st;
+    void *n = 0;
+    uint64_t at = 0;
+
+    load("--junk");
+    check(mount_rw() == 0 && OPS->mkdir(&mnt, mnt.root, "frozen", 0755) == 0 &&
+              OPS->mkdir(&mnt, mnt.root, "other", 0755) == 0 &&
+              OPS->lookup(&mnt, mnt.root, "frozen", &n) == 0 && OPS->getattr(&mnt, n, &st) == 0,
+          "two empty directories");
+    if (n) {
+        OPS->put(&mnt, n);
+        at = (rd32(image + 88) + ((st.ino - 2) << image[109])) * 512;
+    }
+    check(OPS->prepare_unmount(&mnt) == 0, "and a clean unmount");
+    unmount_image();
+    settle();
+    devmodel_copy(undo_now, image, IMG_BYTES);
+    undo_now[at] = 0x84;
+    load_snapshot(undo_now);
+    check(at != 0 && mount_rw() == 0, "one of them has an unknown critical entry");
+    check(OPS->rmdir(&mnt, mnt.root, "frozen") == -EROFS, "an rmdir of it is EROFS");
+    check(OPS->rename(&mnt, mnt.root, "other", mnt.root, "frozen") == -EROFS,
+          "and so is a rename over it");
+    n = 0;
+    check(OPS->lookup(&mnt, mnt.root, "frozen", &n) == 0, "and it is there");
+    if (n) {
+        OPS->put(&mnt, n);
+    }
+    unmount_image();
+}
+
 /** The rows of a rename over a set that another writer made, whole, failed and
- * stopped, and of a create with no memory. */
+ * stopped, and over a directory that may not go, and of a create with no
+ * memory. */
 static void replace_rows(void)
 {
     replace_row("vendor.txt", 7);
@@ -2324,6 +2360,7 @@ static void replace_rows(void)
     replace_stop_row("vendor.txt", 7, 0);
     replace_stop_row("straddle.txt", 9, 1);
     create_no_memory_row();
+    frozen_replace_row();
 }
 
 /**

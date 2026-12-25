@@ -3802,6 +3802,10 @@ static int rename_in(struct ex_mount *em, struct ex_node *od, const char *oldnam
             if (has) {
                 return -ENOTEMPTY;
             }
+            rc = dir_changes(em, &sub);
+            if (rc != 0) {
+                return rc;
+            }
         }
     }
     if (is_dir) {
