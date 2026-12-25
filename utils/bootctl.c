@@ -634,12 +634,13 @@ static uint8_t menu[MENU_MAX];
 static uint32_t menu_len;
 
 /** Whether `line` is at `at` in `menu`. A carriage return before its newline
- *  is passed over, as GRUB passes over all of them. */
+ *  is passed over, as GRUB passes over all of them, and the menu's end will do
+ *  for the newline. */
 static int menu_at(uint32_t at, const char *line)
 {
     for (; *line != '\0'; at++) {
         if (at >= menu_len) {
-            return 0;
+            return *line == '\n';
         }
         if (*line == '\n' && menu[at] == '\r') {
             continue;
@@ -729,75 +730,6 @@ static int menu_drop(const char *begin, const char *end)
     return had;
 }
 
-/** Whether the line at `at` in `menu` begins a command of a block, or is as
- *  much of that command's first line as a cut write left. */
-static int menu_own(uint32_t at)
-{
-    static const char *const heads[] = {
-        "menuentry \"Rach2 once from the root image ",
-        "if [ \"${next_entry}\" = \"trialroot\" ]; then",
-        "if [ \"${next_entry}\" = \"fsck\" ]; then",
-        "if [ \"${" CHECK_KEY "}\" = \"armed-",
-    };
-    uint32_t i, n;
-
-    for (i = 0; i < sizeof(heads) / sizeof(heads[0]); i++) {
-        for (n = 0; heads[i][n] != '\0' && at + n < menu_len; n++) {
-            if (menu[at + n] != (uint8_t)heads[i][n]) {
-                break;
-            }
-        }
-        if (n > 0 && (heads[i][n] == '\0' || at + n == menu_len || menu[at + n] == '\n' ||
-                      menu[at + n] == '\r')) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-/** Whether the line at `at` in `menu` ends in the `{` or the `then` behind
- *  which the lines of a block's command stand. */
-static int menu_opens(uint32_t at)
-{
-    for (; at < menu_len && menu[at] != '\n'; at++) {
-        if (menu_at(at, " {\n") || menu_at(at, " then\n")) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-/**
- * Take each block out of `menu` that opens with a line beginning `begin` and
- * has lost its line `end`: the first line and the commands behind it that are
- * the block's own. GRUB runs what else stands there, such as an entry that a
- * person has put behind the block, and it stays. `script_whole` has left no
- * command open, so that the lines inside one, each with its indent, end with
- * the one that closes it.
- */
-static void menu_uncut(const char *begin, const char *end)
-{
-    uint32_t from = menu_line(0, begin), to;
-
-    while (from < menu_len) {
-        to = menu_next(from);
-        if (menu_line(to, end) >= menu_line(to, begin)) {
-            while (menu_own(to)) {
-                int opens = menu_opens(to);
-
-                to = menu_next(to);
-                while (opens && menu_at(to, "    ")) {
-                    to = menu_next(to);
-                }
-                to = opens ? menu_next(to) : to;
-            }
-            menu_take(from, to);
-            to = from;
-        }
-        from = menu_line(to, begin);
-    }
-}
-
 /* What GRUB's lexer makes of the menu: a character or a `$` that no command
  * takes, the end of a line, `;`, `{` and `}`, and the words, of which a NAME
  * has letters, digits and `_` alone. Those from SCRIPT_IF on are more than an
@@ -843,7 +775,7 @@ enum {
     AT_BODY      /* and the name behind it, where `{` must come */
 };
 
-/* How deep `script_whole` follows commands inside commands. */
+/* How deep `script_read` follows commands inside commands. */
 #define SCRIPT_DEPTH 32
 
 /** A place in a script: the parts that are open there, the innermost last in
@@ -855,19 +787,19 @@ struct script {
 };
 
 /**
- * Copy `menu` to `text` as GRUB's reader of lines hands it to the parser:
- * without carriage returns, with a NUL as the end of its line, whose rest is
- * left out, and without the lines that begin with `#`, which it leaves out
- * inside a command and inside quotes too. At most `most` bytes are copied,
- * `*len` of them. Returns the place in `menu` of the next one it would have
- * copied, or `menu_len`.
+ * Copy `menu` from the line of `from` on to `text` as GRUB's reader of lines
+ * hands it to the parser: without carriage returns, with a NUL as the end of
+ * its line, whose rest is left out, and without the lines that begin with `#`,
+ * which it leaves out inside a command and inside quotes too. At most `most`
+ * bytes are copied, `*len` of them. Returns the place in `menu` of the next one
+ * it would have copied, or `menu_len`.
  */
-static uint32_t script_text(uint8_t *text, uint32_t most, uint32_t *len)
+static uint32_t script_text(uint32_t from, uint8_t *text, uint32_t most, uint32_t *len)
 {
     uint32_t at, n = 0;
     int begins = 1, skip = 0; /* the line begins here, or is left out from here on */
 
-    for (at = 0; at < menu_len; at++) {
+    for (at = from; at < menu_len; at++) {
         if (menu[at] == '\r') {
             continue;
         }
@@ -1137,9 +1069,19 @@ static uint32_t script_line(const uint8_t *text, uint32_t at)
     return at;
 }
 
+/** The place in `menu` past the newline or the `;` that is byte `at` - 1 of
+ *  `text`, which `script_text` made of `menu` from `from` on. */
+static uint32_t script_past(uint32_t from, uint8_t *text, uint32_t at)
+{
+    uint32_t len, last = script_text(from, text, at - 1, &len);
+
+    return text[at - 1] == ';' ? last + 1 : menu_next(last);
+}
+
 /**
- * How much of `menu` GRUB is through with at its end: all of it, or as far as
- * the outermost command that is still open there, an `if`, a loop, an entry, a
+ * Read `menu` from the line of `from` on, where a command may begin, and return
+ * how much of it GRUB is through with at its end: all of it, or as far as the
+ * outermost command that is still open there, an `if`, a loop, an entry, a
  * function, quoted text or a line that a `\` joins to the next. GRUB reads on
  * for the end of such a command and takes what comes behind it for a part of
  * it. The text is read by the rules of GRUB's lexer and parser
@@ -1148,16 +1090,18 @@ static uint32_t script_line(const uint8_t *text, uint32_t at)
  * open parts and all, with the rest of the line, and begins anew at the next.
  * When that line is the last and has no newline, the power cut it off, and the
  * dropped command is taken for open too. A text too deep to follow is taken for
- * whole.
+ * whole. With `one`, stop where GRUB is through with the first command, which
+ * it runs or drops, and return the place past it, or `from` when it has no end
+ * or is too deep to follow.
  */
-static uint32_t script_whole(void)
+static uint32_t script_read(uint32_t from, int one)
 {
     static uint8_t text[MENU_MAX + 1];
     struct script s = {0, AT_FIRST, {0}};
     uint32_t at = 0, begin = 0, len;
     int cut;
 
-    (void)script_text(text, menu_len, &len);
+    (void)script_text(from, text, menu_len, &len);
     cut = len > 0 && text[len - 1] != '\n';
     if (cut) {
         text[len++] = '\n';
@@ -1179,28 +1123,117 @@ static uint32_t script_whole(void)
         token = script_token(text, len, &at);
         rc = at > len ? 0 : script_step(&s, token);
         if (rc == -2) {
-            return menu_len;
+            return one ? from : menu_len;
         }
         if (rc != 0) {
             at = token == SCRIPT_LINE ? at : script_line(text, at) + 1;
             s.depth = cut && at == len ? s.depth : 0;
             s.at = AT_FIRST;
         }
+        if (one && at <= len && s.depth == 0 && (s.at == AT_FIRST || s.at == AT_NEXT)) {
+            return script_past(from, text, at);
+        }
     }
-    return s.depth > 0 || at > len ? script_text(text, begin, &len) : menu_len;
+    if (one) {
+        return from;
+    }
+    return s.depth > 0 || at > len ? script_text(from, text, begin, &len) : menu_len;
+}
+
+/** Whether the line at `at` in `menu` begins as a command of a block does, or
+ *  is, at the menu's end, as much of that as a cut write left. */
+static int menu_own(uint32_t at)
+{
+    static const char *const heads[] = {
+        "menuentry \"Rach2 once from the root image ",
+        "if [ \"${next_entry}\" = \"trialroot\" ]; then",
+        "if [ \"${next_entry}\" = \"fsck\" ]; then",
+        "if [ \"${" CHECK_KEY "}\" = \"armed-",
+    };
+    uint32_t i, n;
+
+    for (i = 0; i < sizeof(heads) / sizeof(heads[0]); i++) {
+        for (n = 0; heads[i][n] != '\0' && at + n < menu_len; n++) {
+            if (menu[at + n] != (uint8_t)heads[i][n]) {
+                break;
+            }
+        }
+        if (heads[i][n] == '\0' || (n > 0 && at + n == menu_len)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** The first line of `menu` from `from` on that begins with `trial` or with
+ *  `check`, as an offset; `menu_len` when there is none. */
+static uint32_t menu_mark(uint32_t from, const char *trial, const char *check)
+{
+    uint32_t a = menu_line(from, trial), b = menu_line(from, check);
+
+    return a < b ? a : b;
+}
+
+/** Whether an entry that is not a block's begins in `menu` from the line of
+ *  `from` on and before `to`. */
+static int menu_foreign(uint32_t from, uint32_t to)
+{
+    for (; from < to; from = menu_next(from)) {
+        if ((menu_at(from, "menuentry ") || menu_at(from, "submenu ")) && !menu_own(from)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/**
+ * Take each block out of `menu` that has lost its last line: its first line and
+ * its own commands behind that, each as far as GRUB reads it, since what stayed
+ * of one would be run at every start. GRUB runs what else stands there, such as
+ * an entry that a person has put behind the block, and it stays. An older
+ * `bootctl` wrote a menu over the one before it, and a cut there puts the end
+ * of one block behind the start of the other: when the next of the four lines
+ * is the other block's last one, all up to it goes, unless a person's entry is
+ * in it.
+ */
+static void menu_uncut(void)
+{
+    uint32_t at = 0, from, to, end, next;
+
+    while ((from = menu_mark(at, TRIAL_BEGIN, FSCK_BEGIN)) < menu_len) {
+        to = menu_next(from);
+        end = menu_mark(to, TRIAL_END, FSCK_END);
+        if (end >= menu_mark(to, TRIAL_BEGIN, FSCK_BEGIN)) {
+            end = menu_len;
+        }
+        at = menu_next(end);
+        if (end < menu_len && menu_at(end, menu_at(from, TRIAL_BEGIN) ? TRIAL_END : FSCK_END)) {
+            continue;
+        }
+        if (end < menu_len && !menu_foreign(to, end)) {
+            to = at;
+        }
+        while (menu_own(to) && (next = script_read(to, 1)) > to) {
+            to = next;
+        }
+        menu_take(from, to);
+        at = from;
+    }
 }
 
 /**
  * Read the menu slot of the open volume into `menu`, its length into
  * `menu_len`. What a loss of power cut short is left out. A command that has no
  * end, the user's or a block's, goes with all that was written behind it since
- * (`script_whole`): GRUB takes that for a part of the open command and runs
+ * (`script_read`): GRUB takes that for a part of the open command and runs
  * none of it, as it would run no block put there now. A block that has lost its
  * last line, there or before, goes alone (`menu_uncut`). Returns 0, or -1 with
  * the reason in `errbuf`: the disk has no slot, or it does not read.
  */
 static int menu_read(void)
 {
+    uint32_t len;
+
     if (!bs.have_menu) {
         snprintf(errbuf, sizeof(errbuf),
                  "this disk has no menu slot; it was built before one existed");
@@ -1217,9 +1250,11 @@ static int menu_read(void)
     while (menu_len > 0 && menu[menu_len - 1] == '#') {
         menu_len--;
     }
-    menu_len = script_whole();
-    menu_uncut(TRIAL_BEGIN, TRIAL_END);
-    menu_uncut(FSCK_BEGIN, FSCK_END);
+    do {
+        len = menu_len;
+        menu_len = script_read(0, 0);
+        menu_uncut();
+    } while (menu_len < len);
     return 0;
 }
 

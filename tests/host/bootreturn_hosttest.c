@@ -270,9 +270,9 @@ static int user_rows(const char *marked, int cr)
         (void)user_text(marked, cr, text, cut, &whole);
         memcpy(menu, text, cut);
         menu_len = cut;
-        if (script_whole() != whole) {
+        if (script_read(0, 0) != whole) {
             fprintf(stderr, "  FAIL: a user's menu cut at %u is whole to %u, not %u\n",
-                    (unsigned)cut, (unsigned)script_whole(), (unsigned)whole);
+                    (unsigned)cut, (unsigned)script_read(0, 0), (unsigned)whole);
             bad++;
         }
     }
@@ -318,8 +318,10 @@ static int user_rows(const char *marked, int cr)
     "menuentry \"Rach2 once from the root image A\" --id t {\n" \
     "    boot\n"                                                \
     "}\n"
-#define ROOT_IF "if [ \"${next_entry}\" = \"trialroot\" ]; then\n    boot\nfi\n"
-#define ROOT    ROOT_HEAD ROOT_IF "# bootctl rootimage: end\n"
+#define ROOT_IF  "if [ \"${next_entry}\" = \"trialroot\" ]; then\n    boot\nfi\n"
+#define ROOT_END "# bootctl rootimage: end\n"
+#define ROOT     ROOT_HEAD ROOT_IF ROOT_END
+#define MINE_IF  "if\n    true; then\n    boot\nfi\n"
 
 /* Menus as a write that was cut off, or a person, may have left them in the
  * slot, and what is read of each. */
@@ -345,6 +347,27 @@ static const struct {
     {"a quote behind a NUL", TEXT("echo it\0's\n" USER), TEXT("echo it\0's\n" USER)},
     {"an if whose line a NUL ends", TEXT(USER "if true; then\0; fi\n" MINE), TEXT(USER)},
     {"a line of NULs behind a backslash", TEXT("echo a \\\n\0\0\0"), TEXT("echo a \\\n\0\0\0")},
+    {"a line with no indent in a block without its last line",
+     TEXT(USER FSCK_HEAD IF_FSCK "arch a\n    multiboot2 /boot/recovery\n    boot\nfi\n" MINE),
+     TEXT(USER MINE)},
+    {"a person's if, alone on its line, behind a block without its last line",
+     TEXT(USER ROOT_HEAD ROOT_IF MINE_IF), TEXT(USER MINE_IF)},
+    {"a person's comment behind a block without its last line",
+     TEXT(USER ROOT_HEAD ROOT_IF "# mine\n" MINE), TEXT(USER "# mine\n" MINE)},
+    {"a command behind the last one of a block without its last line",
+     TEXT(USER ROOT_HEAD "if [ \"${next_entry}\" = \"trialroot\" ]; then\n    boot\nfi; echo b\n"),
+     TEXT(USER " echo b\n")},
+    {"the start of one block and the end of the other",
+     TEXT(USER FSCK_HEAD IF_FSCK
+          "    save_env nepayload=auto; fi\n    boot\n}\n" ROOT_IF ROOT_END MINE),
+     TEXT(USER MINE)},
+    {"a person's entry between the two",
+     TEXT(USER FSCK_HEAD IF_FSCK "    boot\nfi\n" MINE ROOT_IF ROOT_END),
+     TEXT(USER MINE ROOT_IF ROOT_END)},
+    {"a last line that has no newline", TEXT(USER ROOT_HEAD "# bootctl rootimage: end"),
+     TEXT(USER ROOT_HEAD "# bootctl rootimage: end")},
+    {"a line joined to a block without its last line",
+     TEXT(USER "echo a \\\n" FSCK_HEAD IF_FSCK "    boot\nfi\n"), TEXT(USER)},
 };
 
 /** How many lines of `menu` begin with `line`. */
@@ -360,12 +383,12 @@ static int menu_count(const char *line)
 }
 
 /** Read each menu of `left_rows` from the slot, and put both of bootctl's
- *  blocks in, of which the menu then has one each, whatever it had before.
- *  Returns how many rows failed. */
+ *  blocks in, of which the menu then has one each, whatever it had before, and
+ *  the last lines that had no block. Returns how many rows failed. */
 static int read_rows(void)
 {
     uint32_t i;
-    int bad = 0;
+    int bad = 0, trial, check;
 
     if (open_slot() != 0) {
         return 1;
@@ -373,11 +396,17 @@ static int read_rows(void)
     for (i = 0; i < sizeof(left_rows) / sizeof(left_rows[0]); i++) {
         if (bootslot_write_menu(&bs, (const uint8_t *)left_rows[i].text, left_rows[i].len, errbuf,
                                 sizeof(errbuf)) != 0 ||
-            menu_load() != 0 || menu_len != left_rows[i].left_len ||
-            memcmp(menu, left_rows[i].left, menu_len) != 0 || block_put(0) != 0 ||
-            block_put(1) != 0 || menu_count(TRIAL_BEGIN) != 1 || menu_count(TRIAL_END) != 1 ||
-            menu_count(FSCK_BEGIN) != 1 || menu_count(FSCK_END) != 1 ||
-            menu_open((const char *)menu, menu_len) != 0) {
+            menu_load() != 0) {
+            fprintf(stderr, "  FAIL: %s: the menu was not read\n", left_rows[i].name);
+            bad++;
+            continue;
+        }
+        trial = 1 + menu_count(TRIAL_END) - menu_count(TRIAL_BEGIN);
+        check = 1 + menu_count(FSCK_END) - menu_count(FSCK_BEGIN);
+        if (menu_len != left_rows[i].left_len || memcmp(menu, left_rows[i].left, menu_len) != 0 ||
+            block_put(0) != 0 || block_put(1) != 0 || menu_count(TRIAL_BEGIN) != 1 ||
+            menu_count(TRIAL_END) != trial || menu_count(FSCK_BEGIN) != 1 ||
+            menu_count(FSCK_END) != check || menu_open((const char *)menu, menu_len) != 0) {
             fprintf(stderr, "  FAIL: %s\n", left_rows[i].name);
             bad++;
         }
