@@ -127,7 +127,7 @@ wpa_supplicant joins a Wi-Fi network through the kernel's nl80211: WPA, WPA2 and
 
 ### The root image
 
-[`mk/gnu-image.mk`](../../mk/gnu-image.mk) runs `tools/image/mkext2.sh --overlay vendor/gnu/install_root.sh` on [`os-real-gnu.manifest`](../../krffs/manifests/os-real-gnu.manifest). The manifest stages the musl system with OpenSSH's accounts and directories, bash as the login shell, glibc's `/etc` files and the set-id programs from `setid/`. [`tools/Readme.md`](../../tools/Readme.md) describes how `mkext2.sh` stages, formats and checks the volume.
+[`mk/gnu-image.mk`](../../mk/gnu-image.mk) runs `tools/image/mkext2.sh --overlay vendor/gnu/install_root.sh` on [`os-real-gnu.manifest`](../../krffs/manifests/os-real-gnu.manifest). The manifest stages the musl system with OpenSSH's accounts and directories, bash as the login shell, glibc's `/etc` files and the set-id programs from `setid/`. [`tools/Readme.md`](../../tools/Readme.md) describes how `mkext2.sh` stages, formats and checks the volume. `GNU_ROOT_TYPE` in the fragment is the type of `os-real-gnu.ext2`, ext2 today, and the file keeps its name with another. It becomes ext4 in the release after the one in which partition 3 of the installed machine is made an ext4 volume; until then an update, which writes the image over that partition, leaves it ext2.
 
 [`install_root.sh`](install_root.sh) refuses to replace a file the staged tree has, except the runtime's `libstdc++.so.6`, which the native compiler's copy replaces. It installs:
 
