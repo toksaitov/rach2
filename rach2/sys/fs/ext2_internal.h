@@ -1412,6 +1412,7 @@ int ext2_dir_find_room(struct ext2_mount *em, struct ext2_node *d, const char *n
 int ext2_dir_block_at(struct ext2_mount *em, const struct ext2_node *d, uint32_t at, uint64_t *off);
 int ext2_shared_block_new(struct ext2_mount *em, uint64_t off, const void *head, uint32_t len,
                           int how);
+void ext2_dir_blank(const struct ext2_mount *em, uint8_t head[8]);
 void ext2_dir_block_note(struct ext2_mount *em, uint64_t off);
 int ext2_dir_settle(struct ext2_mount *em, struct ext2_node *d);
 int ext2_name_settle(struct ext2_mount *em, struct ext2_node *d, struct ext2_node *n);
