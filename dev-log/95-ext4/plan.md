@@ -605,6 +605,11 @@ Memory and FUSE:
 * A signal that a program handles ends its call on a FUSE mount with `EINTR`, a `stat` too, when the program that serves the mount has not yet read the request. On Linux only a signal that ends the program does. The installed system has it.
 * On a machine of 1 GiB the kernel's heap has 256 MiB of addresses, of which the cache of the disks keeps at least 64. Once the rest is taken, by some 147 MiB of data that waits in local sockets for instance, a send gets `ENOBUFS` with most of the memory free, where Linux takes any free page. The installed system has it.
 
+Paths and other programs:
+
+* `getcwd` in a `/proc` or a `/dev/pts` that is mounted at no path, as `fsmount` leaves it until `move_mount`, gives `/` or `/dev/pts` before the path, where Linux says `(unreachable)`. The installed system has it.
+* TinyCC does not look whether its writes succeed. On a full disk it left two programs cut short and ended with status 0 ([upstream.md](upstream.md#tinycc-reports-success-for-a-program-it-could-not-write)). The installed system has it.
+
 The debug shell:
 
 * `exec` of the debug shell loads a program without its dynamic linker, so a dynamically linked one ends at once with a fault at address 0; a static one, as `/sbin/init` and BusyBox are, runs, and starts any other. The installed system has it.
@@ -613,11 +618,6 @@ Calls and `/proc`:
 
 * `getdents64` looks at the whole of the memory it is given first, and answers `EFAULT` when the later part cannot be written, where Linux gives the names before that part. The installed system has it.
 * A TCP connection whose socket was closed keeps the socket's number in `/proc/net/tcp` until it ends, where Linux shows 0. The installed system has it.
-
-Paths and other programs:
-
-* `getcwd` in a `/proc` or a `/dev/pts` that is mounted at no path, as `fsmount` leaves it until `move_mount`, gives `/` or `/dev/pts` before the path, where Linux says `(unreachable)`. The installed system has it.
-* TinyCC does not look whether its writes succeed. On a full disk it left two programs cut short and ended with status 0 ([upstream.md](upstream.md#tinycc-reports-success-for-a-program-it-could-not-write)). The installed system has it.
 
 ## Faults of the installed system
 
@@ -735,6 +735,7 @@ Waits, and calls that answered wrong:
 | Taking the Intel card from its driver could wait until a restart, and a device given to a virtual machine could stay held after its last close | Both end | `76c5f8a830`, `70e3e4c299`, `eee8c344fc` |
 | After a USB device was refused or pulled in the middle of a request, the devices plugged in after it could be refused too, until the next start | Each device begins with its control endpoint ready, whatever the one before it left | `854d73e6a2` |
 | An open that asked to stay below a directory could, in a rare moment, open a file outside it, on an overlay, a FUSE mount or a FAT32 or exFAT volume | Such an open stays below the directory, or finds no file | `222fdd65fc`, `54a11103c6`, `a947e38ffd`, `0e8b04c384`, `14c588f435` |
+| `runc start` refused every container that `runc create` had made, as one that had stopped, since a name below a directory of a `/proc` that is mounted at no path was looked up without its first letter | The whole name is looked up | `f20249f823` |
 | On a FUSE mount a directory that one program looked up in the moment another renamed it could lose its place, so that `..` and the current directory failed in it until the next look | It stays where the look found it | `14c588f435` |
 | On a FUSE mount whose program takes names without regard to case, a directory renamed to its own name in another case could lose its place, so that `..` and the current directory failed in it until the next look | It is known for the directory renamed, and keeps its place | `e6567395fb` |
 | A semaphore could have a wrong value after a program that had asked for its changes to be undone | The undo is the sum of the changes, and a call that would pass its bound is `ERANGE` | `927e790ed2` |
