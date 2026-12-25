@@ -89,7 +89,8 @@ int ext2_orphan_open(struct ext2_mount *em);
  * the list emptied, since nothing behind it can be trusted, and in the file it
  * is passed over and stays for e2fsck, as in Linux. On a volume with
  * EXT2_ERROR_FS nothing is ended: the list is emptied and e2fsck finds what was
- * on it. 0, also after damage; -ENOMEM; or the error of the journal.
+ * on it. 0, also after damage; -ENOMEM; or the error of the journal, whatever
+ * the policy for errors, since the mount cannot write.
  */
 int ext2_orphan_end(struct ext2_mount *em);
 

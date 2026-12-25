@@ -62,10 +62,10 @@
  *   list neither it nor a mount goes by any more.
  *
  * The groups run alone with --NAME-only: life, life-orphan, again, replay,
- * held, late, near, moved, memory, abort, half, options, and of volumes with
- * the features of ext4 four, four-list, four-small, each, busy and sums, and
- * far on sparse ones of nearly 16 TiB and of more. The test includes no hosted
- * header, as ext2_hosttest.c does not.
+ * held, late, near, moved, memory, abort, ends, half, options, and of volumes
+ * with the features of ext4 four, four-list, four-small, each, busy and sums,
+ * and far on sparse ones of nearly 16 TiB and of more. The test includes no
+ * hosted header, as ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/block/disk.h"
 #include "../../rach2/sys/fs/ext2.h"
@@ -2326,6 +2326,89 @@ static void abort_rows(void)
 
 extern void (*rtc_hook)(void); /* called by the next `rtc_realtime` */
 
+/** A volume of the shape `s` that stopped with files 0 and 1 removed and open,
+ * two orphans. The disk has its size. */
+static uint8_t *orphans_made(const struct shape *s)
+{
+    uint8_t *made = volume_make(s), *stopped = memory(disk_bytes);
+    struct file f[2];
+    int i;
+
+    memset(known, 0, sizeof(known));
+    row_begin(made, s->name);
+    recording = 0;
+    step = "a life to stop";
+    went(volume_mount(s->type, 0, ""), "the mount");
+    for (i = 0; i < 2; i++) {
+        went(file_create(&f[i], i), "a create");
+        went(file_write(&f[i], 0, 90000), "a write");
+        went(file_sync(&f[i], 90000), "an fsync");
+        went(file_remove(i), "an unlink");
+        known[i].may = 0;
+    }
+    went(OPS->sync(&mnt), "a sync");
+    memcpy(stopped, disk, disk_bytes);
+    file_close(&f[0]);
+    file_close(&f[1]);
+    went(volume_unmount(), "the unmount");
+    free(made);
+    return stopped;
+}
+
+static int abort_in; /* the removals of a mount up to the one inside which its journal stops */
+
+/** Stop the journal, as its thread does after a commit that failed. The clock
+ * is read for the time an inode is deleted at. */
+static void ends_abort(void)
+{
+    struct ext2_mount *now = mnt.priv;
+
+    if (now && now->journal && --abort_in == 0) {
+        jbd2_abort(now->journal, -EIO);
+    } else {
+        rtc_hook = ends_abort;
+    }
+}
+
+/**
+ * A mount under `errors=continue` whose journal stops while it ends one orphan
+ * or the other is refused, with no orphan called damaged for it, and never
+ * answers 0 for a mount that has failed. The next mount writes.
+ */
+static void ends_failed(const struct shape *s)
+{
+    uint8_t *stopped = orphans_made(s);
+    int i, rc;
+
+    for (i = 1; i <= 2; i++) {
+        row = s->name;
+        step = "a mount that ends orphans";
+        disk_load(stopped);
+        abort_in = i;
+        rtc_hook = ends_abort;
+        rc = volume_mount(s->type, 0, "errors=continue");
+        check(abort_in == 0, "the journal did not stop");
+        check(rc == -EIO, "the mount: %d: %.300s", rc, records);
+        check(!strstr(records, "orphan inode"), "an orphan is called bad: %.300s", records);
+        rtc_hook = 0;
+        if (rc == 0) {
+            (void)volume_unmount();
+        }
+        step = "the next mount";
+        went(volume_mount(s->type, 0, ""), "the mount");
+        check(em->mode == EXT2_MODE_RW, "it does not write: %.300s", records);
+        went(volume_unmount(), "its unmount");
+    }
+    free(stopped);
+}
+
+/** The orphans of a stop, ended by a mount that meets a failure. */
+static void ends_rows(void)
+{
+    ends_failed(&shapes[0]);
+    ends_failed(&shapes[2]);
+}
+
 static struct file beside_fails; /* the file whose bytes cannot be written */
 
 /** The write-back of another file's bytes, which the disk refuses once. */
@@ -2607,25 +2690,16 @@ int main(int argc, char **argv)
     static const struct {
         const char *name;
         void (*run)(void);
-    } groups[] = {{"--life-only", life_rows},
-                  {"--life-orphan-only", life_orphan_rows},
-                  {"--again-only", again_rows},
-                  {"--replay-only", replay_rows},
-                  {"--held-only", held_rows},
-                  {"--late-only", late_rows},
-                  {"--near-only", near_rows},
-                  {"--moved-only", moved_rows},
-                  {"--memory-only", memory_rows},
-                  {"--abort-only", abort_rows},
-                  {"--half-only", half_rows},
-                  {"--options-only", options_rows},
-                  {"--four-only", four_rows},
-                  {"--four-list-only", four_list_rows},
-                  {"--four-small-only", four_small_rows},
-                  {"--each-only", each_rows},
-                  {"--busy-only", busy_rows},
-                  {"--sums-only", sums_rows},
-                  {"--far-only", far_rows}};
+    } groups[] = {{"--life-only", life_rows},           {"--life-orphan-only", life_orphan_rows},
+                  {"--again-only", again_rows},         {"--replay-only", replay_rows},
+                  {"--held-only", held_rows},           {"--late-only", late_rows},
+                  {"--near-only", near_rows},           {"--moved-only", moved_rows},
+                  {"--memory-only", memory_rows},       {"--abort-only", abort_rows},
+                  {"--ends-only", ends_rows},           {"--half-only", half_rows},
+                  {"--options-only", options_rows},     {"--four-only", four_rows},
+                  {"--four-list-only", four_list_rows}, {"--four-small-only", four_small_rows},
+                  {"--each-only", each_rows},           {"--busy-only", busy_rows},
+                  {"--sums-only", sums_rows},           {"--far-only", far_rows}};
     unsigned i, ran = 0;
 
     host_command_server();

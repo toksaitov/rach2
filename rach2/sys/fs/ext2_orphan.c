@@ -698,6 +698,15 @@ static int orphan_next_read(struct ext2_mount *em, uint32_t ino, uint32_t *next)
     return rc;
 }
 
+/** The error that has stopped every write of the mount while its orphans are
+ * ended, the journal's, or 0. */
+static int orphans_stopped(const struct ext2_mount *em)
+{
+    int error = *(const volatile int *)&em->journal->error;
+
+    return error != 0 ? error : ext2_failed(em) ? -EIO : 0;
+}
+
 /** Report that the volume names inode `ino` as an orphan and it is none, for
  * the reason `why`; the first one alone, since a damaged file may name
  * thousands. Returns 1. */
@@ -741,7 +750,8 @@ static int orphan_judge(struct ext2_mount *em, struct ext2_orphan *o, struct orp
 
 /** End the loaded orphan `n`, whose hold this gives back: free it, or cut it to
  * its size. 0; 1 for one that is no orphan or could not be ended, reported; or
- * -errno. */
+ * -errno, among them the error that has stopped the journal, which says nothing
+ * of the orphan. */
 static int orphan_finish(struct ext2_mount *em, struct ext2_node *n, struct orphan_tally *tally)
 {
     uint32_t ino = n->ino, type = n->mode & S_IFMT_, *done = &tally->cut;
@@ -763,7 +773,8 @@ static int orphan_finish(struct ext2_mount *em, struct ext2_node *n, struct orph
         rc = -EIO;
     }
     if (rc < 0 && rc != -ENOMEM) {
-        rc = orphan_bad(em, ino, "could not be ended", tally);
+        rc = orphans_stopped(em);
+        rc = rc != 0 ? rc : orphan_bad(em, ino, "could not be ended", tally);
     }
     *done += rc == 0;
     return rc;
@@ -889,5 +900,5 @@ int ext2_orphan_end(struct ext2_mount *em)
         klog(KLOG_INFO, "ext2", "orphans: %u removed, %u cut to their size, %u bad",
              (unsigned)tally.removed, (unsigned)tally.cut, (unsigned)tally.bad);
     }
-    return rc;
+    return rc != 0 ? rc : orphans_stopped(em);
 }
