@@ -1,6 +1,6 @@
 /*
  * swaps.c: the step `swap` of the load `trees`: two swap files in one directory
- * of the volume, which trees.py chooses for its place past block 2^32, and a
+ * of the volume, past block 2^32 on one that has as many (`claim_low`), and a
  * process whose memory goes through both and comes back.
  */
 
@@ -14,6 +14,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/swap.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -98,8 +99,9 @@ void swaps(void)
 {
     static const char *const names[] = {"swap.written", "swap.claimed"};
     char path[2][PATH_MAX], dir[64], most[32];
+    struct statvfs sv;
     long before;
-    int i, status;
+    int i, status, wide;
     pid_t child;
 
     argument("cut.dir=", ".", dir, sizeof(dir));
@@ -115,11 +117,16 @@ void swaps(void)
     require(mkdir(GROUP, 0755) == 0, "make a group");
     snprintf(most, sizeof(most), "%ld", MOST);
     sysctl(GROUP "/memory.high", most);
+    wide = statvfs(VOLUME, &sv) == 0 && (unsigned long long)sv.f_blocks >> 32 != 0;
+    if (wide)
+        claim_low();
     for (i = 0; i < 2; i++) {
         snprintf(path[i], sizeof(path[i]), VOLUME "/%s/%s", dir, names[i]);
         make_swap(path[i], i);
         require(swapon(path[i], 0) == 0, path[i]);
     }
+    if (wide)
+        free_low();
     before = counted("pswpout ");
     child = fork();
     require(child >= 0, "fork");
