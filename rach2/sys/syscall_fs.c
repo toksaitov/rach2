@@ -22425,11 +22425,11 @@ long sys_renameat(isr_params_t *params)
 /**
  * renameat2(2): renameat's arguments and the flags. RENAME_NOREPLACE
  * refuses a new name that exists with -EEXIST, RENAME_EXCHANGE swaps two
- * names that exist, and RENAME_WHITEOUT leaves a whiteout at the old name,
- * on a type that takes them, which tmpfs alone does, as Linux's ext2 takes
- * neither (`do_rename`). Any other flag, and RENAME_EXCHANGE with either of
- * the others, is -EINVAL before a path is read, as Linux's `do_renameat2`
- * answers it.
+ * names that exist, and RENAME_WHITEOUT leaves a whiteout at the old name, on
+ * a mount that takes them (`vfs_renames_flags`), as ext2 does with a journal
+ * and, like Linux's, not without (`do_rename`). Any other flag, and
+ * RENAME_EXCHANGE with either of the others, is -EINVAL before a path is
+ * read, as Linux's `do_renameat2` answers it.
  */
 long sys_renameat2(isr_params_t *params)
 {
