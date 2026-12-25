@@ -710,7 +710,7 @@ static int readers;
 static void (*pending)(void);
 static int other_waited, other_ran, other_found;
 static uintptr_t other_size;
-static int big_lock, reaps, unmaps, notices;
+static int reaps, unmaps, notices;
 /* The file whose references `unmap_user_range` reads, and what it read. */
 static struct vm_file *unmapped_file;
 static uint32_t refs_at_unmap;
@@ -859,17 +859,17 @@ static void replace_against(void (*work)(void))
     other_work = work;
     other_waited = other_ran = other_found = 0;
     other_size = 0;
-    big_lock = reaps = unmaps = notices = 0;
+    reaps = unmaps = notices = 0;
 
     mm = regions_begin();
-    CHECK(mm == &space && big_lock == 0);
+    CHECK(mm == &space);
     CHECK(vm_reserve(&mm->vm, 2) == 0);
     CHECK(regions_unmap(mm, 0x50000, 0x54000) == 0);
     CHECK(vm_insert(&mm->vm, 0x50000, 0x54000, VM_PROT_READ, VM_ANON) == 0);
     regions_end(mm);
     other_work = NULL;
 
-    CHECK(unmaps == 1 && notices == 1 && reaps == 1 && big_lock == 0);
+    CHECK(unmaps == 1 && notices == 1 && reaps == 1);
     CHECK(writer == NULL && readers == 0 && pending == NULL);
     CHECK(other_waited && other_ran); /* it waited for the change and then ran */
     cpu_table[0].current = NULL;
@@ -904,7 +904,7 @@ static void unmap_rows(void)
     changer.mm = &space;
     cpu_table[0].current = &changer;
     other_work = NULL;
-    big_lock = reaps = unmaps = notices = 0;
+    reaps = unmaps = notices = 0;
     unmapped_file = &file;
     refs_at_unmap = 0;
 
