@@ -3540,6 +3540,76 @@ static void halt_rows(void)
     }
 }
 
+/** Give the device of slot one up and take the slot again for the next
+ * device on the port, as a controller that gives out its lowest free slot
+ * does: 1 when the slot came back addressed. */
+static int slot_one_again(void)
+{
+    struct usb_location where = root_at(0);
+    struct usb_command_result result;
+    int ok = xhci_device_close(hc, 1) == 0;
+
+    xhci_events(hc);
+    ok = ok && xhci_command_done(hc, &result) == 1;
+    xhci_device_closed(hc, 1);
+    model_next_slot = 1;
+    model_ep_dequeue[1][1] = 0;
+    model_ep_cycle[1][1] = TRB_CYCLE;
+    ok = ok && xhci_device_open(hc, &where, USB_SPEED_HIGH) == 0;
+    xhci_events(hc);
+    ok = ok && xhci_command_done(hc, &result) == 1 && result.device == 1;
+    ok = ok && xhci_device_address(hc, 1) == 0;
+    xhci_events(hc);
+    return ok && xhci_command_done(hc, &result) == 1;
+}
+
+/**
+ * A slot given out a second time. The device before refused a request on
+ * its control endpoint, which halted, and went before the endpoint was
+ * reset; the one after it went while a stop of its control endpoint waited
+ * for the command ring. The next device's control endpoint carries its
+ * first request each time.
+ */
+static void slot_again_rows(void)
+{
+    static const uint8_t setup[8] = {0x80, 6, 0, 1, 0, 0, 8, 0};
+    static uint8_t answer[8];
+    struct usb_transfer transfer;
+    struct usb_completion completion;
+
+    bulk_pair_up();
+    virt_map = 0;
+    transfer.setup = setup;
+    transfer.buffer = answer;
+    transfer.length = 8;
+    transfer.direction = USB_DIR_IN;
+    transfer.generation = 0x201;
+    transfer_code = TRB_COMPLETION_STALL;
+    CHECK("slot again: a request is queued", xhci_submit(hc, 1, 1, &transfer) == 0);
+    xhci_events(hc);
+    CHECK("slot again: the device refuses it",
+          xhci_poll(hc, &completion) == 1 && completion.status == USB_XFER_STALLED);
+    CHECK("slot again: its control endpoint is halted",
+          xhci_endpoint_state(hc, 1, 1) == XHCI_EP_HALTED);
+    transfer_code = TRB_COMPLETION_SUCCESS;
+    CHECK("slot again: the slot is given to the next device", slot_one_again());
+    transfer.generation = 0x202;
+    CHECK("slot again: whose first request is queued", xhci_submit(hc, 1, 1, &transfer) == 0);
+    xhci_events(hc);
+    CHECK("slot again: and answered", xhci_poll(hc, &completion) == 1 &&
+                                          completion.status == USB_XFER_OK &&
+                                          completion.generation == 0x202);
+    xhci_endpoint_quiescing(hc, 1, 1, 1);
+    CHECK("slot again: a device that went before its stop gives the slot back", slot_one_again());
+    transfer.generation = 0x203;
+    CHECK("slot again: and the next one's first request is queued",
+          xhci_submit(hc, 1, 1, &transfer) == 0);
+    xhci_events(hc);
+    CHECK("slot again: and answered", xhci_poll(hc, &completion) == 1 &&
+                                          completion.status == USB_XFER_OK &&
+                                          completion.generation == 0x203);
+}
+
 /** Run every row, or with `--iso-only` the isochronous rows alone, or with
  * `--iso=NAME` the one named. */
 int main(int argc, char **argv)
@@ -4905,6 +4975,7 @@ int main(int argc, char **argv)
 
     short_rows();
     halt_rows();
+    slot_again_rows();
 
     /* A failed translation, and a third transfer with no record free. */
     {

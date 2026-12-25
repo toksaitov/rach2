@@ -2816,7 +2816,10 @@ static void slot_pages_free(struct xhci_ctrl *hc, struct xhci_slot *s)
  * cleared before the controller is given them, since a slot reused for a
  * second device would otherwise hand it the first device's blocks, which have
  * the cycle value the controller looks for and addresses that are no longer
- * anybody's.
+ * anybody's. Endpoint zero begins as `ep_start` begins any other: running,
+ * not being stopped and with its records free, whatever the slot's last
+ * device left. A halt that device never had reset, or a stop it went before,
+ * would otherwise refuse this one's first request.
  */
 static int device_address(struct xhci_ctrl *hc, int device)
 {
@@ -2825,6 +2828,7 @@ static int device_address(struct xhci_ctrl *hc, int device)
     uint32_t *ep0;
     struct xhci_slot *s;
     uint32_t i;
+    int k;
 
     if (device <= 0 || device > (int)hc->nslots || !hc->slots[device].used) {
         return -1;
@@ -2858,6 +2862,11 @@ static int device_address(struct xhci_ctrl *hc, int device)
         context_clear(hc, s->ctx, i);
     }
     s->open[1] = 1;
+    s->ep_state[1] = XHCI_EP_RUNNING;
+    s->quiescing[1] = 0;
+    for (k = 0; s->td[1] && k < td_count(s, 1); k++) {
+        s->td[1][k].used = 0;
+    }
 
     hc->dcbaa[device] = (uint64_t)s->ctx_phys;
     xhci_barrier();
