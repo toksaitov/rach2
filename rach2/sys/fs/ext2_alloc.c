@@ -1553,7 +1553,8 @@ static int group_take_inode(struct ext2_mount *em, uint32_t g, int is_dir, struc
  * under its lock, one at a time, as Linux's `ext2_new_inode` sets the bit under
  * `sb_bgl_lock`. 0, -ENOSPC, -EROFS once a fault stopped the mount's
  * allocations (`ext2_allocates`), or -errno, with `n->ino` nonzero when `n` was
- * published. The caller holds no group's lock.
+ * published, which ends the search whatever the error, since a node is in the
+ * table once. The caller holds no group's lock.
  */
 int ext2_inode_alloc(struct ext2_mount *em, uint32_t parent_ino, int is_dir, struct ext2_node *n)
 {
@@ -1585,7 +1586,7 @@ int ext2_inode_alloc(struct ext2_mount *em, uint32_t parent_ino, int is_dir, str
         if (rc == -EUCLEAN && !ext2_allocates(em)) {
             return -EROFS;
         }
-        if (rc != -ENOSPC && rc != -EUCLEAN) {
+        if ((rc != -ENOSPC && rc != -EUCLEAN) || n->ino != 0) {
             return rc;
         }
         tried++;

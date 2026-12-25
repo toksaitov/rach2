@@ -647,22 +647,26 @@ static uint64_t groups_free(void)
 }
 
 /** The first file of a group, with one byte or a few, on the volume `v`, while
- * the allocation, the read or the leave number `at` fails, by `kind`: whether
- * there was one of that number. The volume's count must be that of its groups,
+ * the allocation, the read or the leave number `at` fails, by `kind`, the last
+ * for want of memory or of room in the handle: whether there was one of that
+ * number. The volume's count must be that of its groups,
  * and the volume sound, and take the file at the second try. */
 static int failure_row(const uint8_t *v, const char *name, int kind, long at)
 {
-    static const char *const kinds[] = {"allocation", "read", "leave"};
+    static const char *const kinds[] = {"allocation", "read", "leave", "room"};
     char what[96];
     int rc, met;
 
     snprintf(what, sizeof(what), "%s, %s %ld fails", name, kinds[kind], at);
     (void)volume_mount(v, 1);
     (void)(kind == 0 ? (heap_left = at) : kind == 1 ? (reads_left = at) : (leaves_left = at));
+    leaves_error = kind == 3 ? -ENOSPC : -ENOMEM;
     rc = file_make(700, 5000);
     met = (kind == 0 ? heap_left : kind == 1 ? reads_left : leaves_left) <= 0;
     heap_left = reads_left = leaves_left = -1;
-    check(rc == 0 || rc == -ENOMEM || rc == -EIO, "%s: %d", what, rc);
+    leaves_error = -ENOMEM;
+    check(rc == 0 || rc == -ENOMEM || rc == -EIO || (kind == 3 && rc == -ENOSPC), "%s: %d", what,
+          rc);
     check(ext2_free_blocks(em) == groups_free(), "%s: %d blocks free, %d by the groups", what,
           (int)ext2_free_blocks(em), (int)groups_free());
     if (rc != 0) {
@@ -679,7 +683,7 @@ static int failure_row(const uint8_t *v, const char *name, int kind, long at)
 static void failures_shape(const struct shape *s)
 {
     uint8_t *v = made(s), *with;
-    long at[3];
+    long at[4];
     int kind;
 
     (void)v_spoil(v);
@@ -689,12 +693,13 @@ static void failures_shape(const struct shape *s)
     with = memory(disk_bytes);
     memcpy(with, disk, disk_bytes);
     leaves_new = 1;
-    for (kind = 0; kind < 3; kind++) {
+    for (kind = 0; kind < 4; kind++) {
         for (at[kind] = 0; failure_row(with, s->name, kind, at[kind]); at[kind]++) {
         }
     }
     leaves_new = 0;
-    printf("%s: %ld allocations, %ld reads and %ld leaves failed\n", s->name, at[0], at[1], at[2]);
+    printf("%s: %ld allocations, %ld reads and %ld leaves failed, %ld for want of room\n", s->name,
+           at[0], at[1], at[2], at[3]);
     free(with);
     free(v);
 }

@@ -91,12 +91,13 @@ extern struct tx_model tx;
 extern int tx_ended, tx_short, tx_none, tx_refused, tx_forgot, data_told;
 
 /* The leaves to change a block that may still be had, or -1 for all, and those
- * asked. One is refused with ENOMEM, as a journal refuses it that has no memory
- * for a frozen copy, and the next ones are not. With `leaves_new` a block that
- * the handle has leave for already is neither counted nor refused, as the
- * journal gives it without asking for memory. */
+ * asked. One is refused with `leaves_error`: ENOMEM, as a journal refuses it
+ * that has no memory for a frozen copy, unless a test sets another. The next
+ * ones are not refused. With `leaves_new` a block that the handle has leave
+ * for already is neither counted nor refused, as the journal gives it without
+ * asking for memory. */
 extern long leaves_left, leaves_asked;
-extern int leaves_new;
+extern int leaves_new, leaves_error;
 
 /* The calls that note a handle in a node and those that wait for a commit. The
  * ID a node is given is the number of its handle, of all since the start. */

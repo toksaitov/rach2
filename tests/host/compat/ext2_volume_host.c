@@ -375,7 +375,7 @@ uint8_t *disk_copy(void)
 
 struct tx_model tx;
 long leaves_left = -1, leaves_asked;
-int leaves_new;
+int leaves_new, leaves_error = -ENOMEM;
 int tx_ended, tx_short, tx_none, tx_refused, tx_forgot, data_told;
 int tx_loose, tx_noted, tx_waits, tx_holds;
 static uint32_t tx_serial; /* the handles ended, never set back */
@@ -507,7 +507,7 @@ int ext2_tx_access(struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t 
         leaves_asked++;
         if (leaves_left == 0) {
             leaves_left = -1;
-            return -ENOMEM;
+            return leaves_error;
         }
         leaves_left -= leaves_left > 0;
     }
