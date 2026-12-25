@@ -359,14 +359,14 @@ A handle asks for the most blocks its call can change, each counted once. No cha
 
 | Call | Blocks asked for | Most measured |
 |---|---:|---:|
-| `create`, `mknod` | 62 | 13 |
-| `mkdir` | 65 | 15 |
-| `symlink` | 61 | 13 |
-| `O_TMPFILE` | 8 | 6 |
+| `create`, `mknod` | 63 | 13 |
+| `mkdir` | 66 | 15 |
+| `symlink` | 62 | 13 |
+| `O_TMPFILE` | 9 | 6 |
 | `link`, also of an `O_TMPFILE` | 56 | 9 |
 | `unlink`, `rmdir` | 4 | 4 |
 | `rename` | 60 | 12 |
-| `rename` with a whiteout | 68 | 17 |
+| `rename` with a whiteout | 69 | 17 |
 | exchange | 8 | 8 |
 | `setxattr`, `removexattr`, on any file | 6 | 6 |
 
