@@ -13,6 +13,7 @@ from .durable import (
     Stopped,
     disk_of,
     flush,
+    flush_dir,
     forget,
     open_uncached,
     read_at,
@@ -532,6 +533,7 @@ def copy_old(image, copy, notes, progress):
     seal, mark = Seal.load(notes("old.seal"), image), notes("copy.mark")
     with contextlib.suppress(FileNotFoundError):
         os.unlink(mark)
+        flush_dir(mark)
     there = os.path.getsize(copy) if os.path.exists(copy) else 0
     need_room(copy, max(seal.head["used"] * 4096 - there, 0), "the second copy")
     length = pack.make_copy(image, seal, copy, progress)
