@@ -1712,9 +1712,10 @@ static int volume_same(const struct ext2_mount *a, const struct ext2_mount *b)
 
     if (a->blocks != b->blocks || a->inodes != b->inodes || a->block_size != b->block_size ||
         a->bpg != b->bpg || a->ipg != b->ipg || a->inode_size != b->inode_size ||
-        a->first_data != b->first_data || a->desc_size != b->desc_size ||
-        a->journal_ino != b->journal_ino || a->orphan_ino != b->orphan_ino ||
-        a->zones.count != b->zones.count || a->log.used != b->log.used) {
+        a->first_ino != b->first_ino || a->first_data != b->first_data ||
+        a->desc_size != b->desc_size || a->journal_ino != b->journal_ino ||
+        a->orphan_ino != b->orphan_ino || a->zones.count != b->zones.count ||
+        a->log.used != b->log.used) {
         return 0;
     }
     for (g = 0; g < a->groups; g++) {
@@ -1742,20 +1743,61 @@ static void reading_free(struct ext2_mount *em)
     kfree(em);
 }
 
+/** Set the largest size a file of the volume `em` may have, by the features it
+ * has, for the VFS (`mnt->max_bytes`). */
+static void most_bytes_set(struct ext2_mount *em)
+{
+    em->mnt->max_bytes =
+        em->incompat & EXT4_INCOMPAT_EXTENTS ? ext4_extent_limit(em) : em->file_limit;
+}
+
+/** Take over what `now`, a later reading of the volume of `em`, may have that
+ * `em` has not (`volume_again`): the counts and the superblock's fields in one
+ * step under `em->count_lock`, since `statfs` reads them, and each descriptor
+ * under its group's lock. No writer is in. */
+static void volume_take(struct ext2_mount *em, const struct ext2_mount *now)
+{
+    uint32_t flags = spin_lock_irqsave(&em->count_lock), g;
+
+    em->state = now->state;
+    em->compat = now->compat;
+    em->incompat = now->incompat;
+    em->ro_compat = now->ro_compat;
+    em->free_blocks = now->free_blocks;
+    em->free_inodes = now->free_inodes;
+    em->r_blocks = now->r_blocks;
+    em->overhead = now->overhead;
+    em->new_extra = now->new_extra;
+    em->file_limit = now->file_limit;
+    em->hash = now->hash;
+    em->csum = now->csum;
+    spin_unlock_irqrestore(&em->count_lock, flags);
+    for (g = 0; g < em->groups; g++) {
+        ext2_group_lock(em, g);
+        k_memcpy(ext2_gd(em, g), ext2_gd(now, g), ext2_gd_bytes(em));
+        ext2_group_unlock(em, g);
+    }
+    most_bytes_set(em);
+}
+
 /**
  * Read again what a volume with a journal has of its state, its features and
  * its free counts, for a mount that has only read it and is to write: an
- * `e2fsck` of a root mounted read-only may have changed them. The volume is
- * read into a record of its own, and what may differ copied from it, since
- * readers use the one there is, whose tables stand where they stood. 0, with a
- * reason to go on reading only in `*why`, or NULL; -EUCLEAN, logged, for
- * another volume than the one that was mounted, or one with a journal to
- * replay, which cannot be done under the nodes in memory; or -errno.
+ * `e2fsck` of a root mounted read-only may have changed them. The cache drops
+ * what it has of the volume first, and the names of the mount are forgotten,
+ * since either may be older than the disk. The inodes in memory stay as they
+ * are, as on Linux: while a volume is mounted nobody writes to its device, but
+ * to the file under a loop device. The volume is read into a record of its own,
+ * and what may differ copied from it (`volume_take`), since readers use the one
+ * there is, whose tables stand where they stood. 0, with a reason to go on
+ * reading only in `*why`, or NULL; -EUCLEAN, logged, for another volume than
+ * the one that was mounted, or one with a journal to replay, which cannot be
+ * done under the nodes in memory; or -errno. But for 0 without a reason the
+ * mount is as it was.
  */
 static int volume_again(struct ext2_mount *em, const char **why)
 {
     struct ext2_mount *now = kzalloc(sizeof(*now));
-    uint32_t i;
     int rc;
 
     if (!now) {
@@ -1768,7 +1810,14 @@ static int volume_again(struct ext2_mount *em, const char **why)
     now->dev = em->dev;
     now->mnt = em->mnt;
     now->errors = em->errors;
-    rc = volume_read(now, 0, why);
+    rc = bcache_sync(em->dev);
+    if (rc == 0) {
+        (void)bcache_drop(em->dev);
+        vfs_seq_begin();
+        dcache_forget_mount(em->mnt);
+        vfs_seq_end();
+        rc = volume_read(now, 0, why);
+    }
     if (rc == 0) {
         rc = zones_inodes(now, why);
     }
@@ -1776,17 +1825,8 @@ static int volume_again(struct ext2_mount *em, const char **why)
         klog(KLOG_WARN, "ext2", "remount: the volume changed since it was mounted");
         rc = -EUCLEAN;
     }
-    if (rc == 0) {
-        em->state = now->state;
-        em->compat = now->compat;
-        em->incompat = now->incompat;
-        em->ro_compat = now->ro_compat;
-        em->free_blocks = now->free_blocks;
-        em->free_inodes = now->free_inodes;
-        em->csum = now->csum;
-        for (i = 0; em->gd[i]; i++) {
-            k_memcpy(em->gd[i], now->gd[i], sizeof(*em->gd[i]));
-        }
+    if (rc == 0 && !*why) {
+        volume_take(em, now);
     }
     reading_free(now);
     return rc;
@@ -1960,7 +2000,7 @@ static int ext2_mount_on(struct ext2_mount *em, struct vfs_mount *mnt, block_dev
     if (rc != 0) {
         return rc;
     }
-    mnt->max_bytes = em->incompat & EXT4_INCOMPAT_EXTENTS ? ext4_extent_limit(em) : em->file_limit;
+    most_bytes_set(em);
     em->alloc_hint = em->first_data;
     root = ext2_node_for(em, EXT2_ROOT_INO, &rc);
     if (!root) {

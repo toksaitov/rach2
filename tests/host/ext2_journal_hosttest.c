@@ -1515,24 +1515,26 @@ static void shared_row(const struct shape *s, int change)
 }
 
 /** A remount to write of a volume whose descriptor was damaged since it was
- * mounted to read stays read-only, and writes once `e2fsck` has repaired it. */
+ * mounted to read, on the disk and not in the cache, stays read-only with the
+ * counts it had, and writes once `e2fsck` has repaired it. */
 static void damaged_later(const struct shape *s)
 {
     uint8_t *made = volume_make(s), *gd;
+    uint32_t inodes;
     int rc;
 
     row_begin(made, s->name);
     recording = 0;
     step = "damaged later";
     went(volume_mount(s->type, VFS_MS_RDONLY, ""), "a mount to read");
+    inodes = em->free_inodes;
     gd = disk + (s->block == 1024 ? 2048 : s->block);
     gd[14] ^= 1; /* the free inodes of group 0 */
-    check(bcache_invalidate(&dev) == 0, "a buffer is held");
     rc = OPS->remount(&mnt, 0, "");
     check(rc == -EROFS && strstr(records, "stays read-only: a group descriptor is damaged") != 0,
           "a remount writable: %d: %s", rc, records);
+    check(em->free_inodes == inodes, "a refused remount changed the count of free inodes");
     gd[14] ^= 1;
-    check(bcache_invalidate(&dev) == 0, "a buffer is held");
     went(OPS->remount(&mnt, 0, ""), "a remount writable once repaired");
     mnt.flags &= ~VFS_MS_RDONLY;
     name_make(mnt.root, "a", 5000);
