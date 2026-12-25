@@ -140,6 +140,15 @@ void rtc_realtime(int64_t *seconds, int64_t *nanoseconds)
     *nanoseconds = 0;
 }
 
+/* The directories the driver told the walks of with its lock of names held. */
+static unsigned int dir_moves;
+
+/** Count a directory that has another parent now. */
+void vfs_seq_dir_moved(void)
+{
+    dir_moves += sleep_locks_held > 0;
+}
+
 /** Whether the caller holds a mount's namespace lock: 0 here. */
 int vfs_ns_held_by_caller(void)
 {
@@ -2528,6 +2537,42 @@ static void write_rows(void)
 }
 
 /**
+ * A directory moved to another parent, held through it: its `..` is the new
+ * one, and the walks are told of the move once, while no lookup of the `..` can
+ * run, and of no rename that leaves its parent.
+ */
+static void move_rows(void)
+{
+    void *a = 0, *b = 0, *up = 0;
+
+    load("--junk");
+    check(mount_rw() == 0, "a writable mount for the move rows");
+    check(OPS->mkdir(&mnt, mnt.root, "A", 0755) == 0 && OPS->lookup(&mnt, mnt.root, "A", &a) == 0 &&
+              OPS->mkdir(&mnt, a, "B", 0755) == 0 && OPS->lookup(&mnt, a, "B", &b) == 0,
+          "a tree A/B");
+    dir_moves = 0;
+    check(OPS->rename(&mnt, a, "B", a, "a name of three entries, not one") == 0 &&
+              OPS->rename(&mnt, a, "a name of three entries, not one", a, "B") == 0 &&
+              dir_moves == 0,
+          "a directory renamed within its parent has not moved");
+    check(OPS->rename(&mnt, a, "B", mnt.root, "C") == 0, "a held directory is renamed away");
+    check(dir_moves == 1, "and the walks are told once, under the lock of the names");
+    check(OPS->lookup(&mnt, b, "..", &up) == 0 && up == mnt.root, "its .. is its new parent");
+    if (up) {
+        OPS->put(&mnt, up);
+    }
+    if (b) {
+        OPS->put(&mnt, b);
+    }
+    if (a) {
+        OPS->put(&mnt, a);
+    }
+    check(OPS->prepare_unmount(&mnt) == 0, "the move rows' clean unmount");
+    unmount_image();
+    check_consistent("and the tree walks clean", 0);
+}
+
+/**
  * The interruption matrix. Each sequence runs once for the count of its
  * writes and barriers; the mount's own write of the dirty bit is not
  * counted. The sequence is then stopped after each of its writes, and
@@ -2877,6 +2922,7 @@ int main(int argc, char **argv)
     damaged_rows();
     external_rows();
     write_rows();
+    move_rows();
     join_fail_rows();
     mkdir_fail_row();
     full_set_rows();

@@ -999,7 +999,9 @@ struct vfs_mount {
      * lookups wait for a rename only on the directories' `i_rwsem`; FAT32 and
      * exFAT, whose calls and lookups take a lock of the volume; and tmpfs,
      * whose lookups take the directories' too, and which needs the change of no
-     * other record. Nonzero, or VFS_NAMES_SERVED. */
+     * other record. Such a type whose lookup of `..` takes no lock that the
+     * caller of a rename holds tells the walks of a directory with another
+     * parent itself (`vfs_seq_dir_moved`). Nonzero, or VFS_NAMES_SERVED. */
     int names_after_call;
     /* On a base mount with no device, which syncs run the type's `sync`, a
      * VFS_NODEV_ value the type's mount sets. */

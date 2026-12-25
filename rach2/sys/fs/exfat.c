@@ -18,6 +18,7 @@
 #include "../panic.h"
 #include "../proc/process.h"
 #include "sleeplock.h"
+#include "walkseq.h"
 
 #define EX_S_IFDIR 0040000u
 #define EX_S_IFREG 0100000u
@@ -3457,7 +3458,9 @@ static int rename_build(struct ex_mount *em, struct ex_node *d, const struct ex_
 }
 
 /** Give the node `n`, held by the caller or NULL, the place `index` of the
- * directory at `dir_cluster`, once its set is there. */
+ * directory at `dir_cluster`, once its set is there and the old one is not, and
+ * tell the walks of a directory with another parent (`vfs_seq_dir_moved`).
+ * Under `names`. */
 static void node_moves(struct ex_mount *em, struct ex_node *n, uint32_t dir_cluster, uint32_t index)
 {
     uint32_t flags;
@@ -3468,8 +3471,9 @@ static void node_moves(struct ex_mount *em, struct ex_node *n, uint32_t dir_clus
     flags = spin_lock_irqsave(&em->lock);
     n->dir_cluster = dir_cluster;
     n->index = index;
-    if (n->is_dir) {
+    if (n->is_dir && n->parent != dir_cluster) {
         n->parent = dir_cluster;
+        vfs_seq_dir_moved();
     }
     spin_unlock_irqrestore(&em->lock, flags);
 }

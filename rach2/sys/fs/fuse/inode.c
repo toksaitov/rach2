@@ -2,6 +2,7 @@
 
 #include "fusefs.h"
 
+#include "../walkseq.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../lib/rcu.h"
@@ -137,7 +138,9 @@ void fuse_put(struct vfs_mount *mnt, void *node)
 }
 
 /** Update a held directory's path component, guarding against an invalid
- * daemon reply introducing a loop in the parent references. */
+ * daemon reply introducing a loop in the parent references. The walks are told
+ * of a directory with another parent (`vfs_seq_dir_moved`), which a rename has
+ * moved, or the daemon itself, as a LOOKUP that finds it elsewhere shows. */
 static int set_parent(struct vfs_mount *mnt, struct fuse_node *node, struct fuse_node *parent,
                       const char *name)
 {
@@ -153,6 +156,9 @@ static int set_parent(struct vfs_mount *mnt, struct fuse_node *node, struct fuse
         k_strncpy(node->name, name, sizeof(node->name));
     }
     node->parent = parent;
+    if (old && parent && old != parent) {
+        vfs_seq_dir_moved();
+    }
     fuse_put(mnt, old);
     return 0;
 }
@@ -973,7 +979,7 @@ static void rename_paths(struct vfs_mount *mnt, struct fuse_node *old, const cha
     if (moved == over) {
         return;
     }
-    if (over) {
+    if (over && !(flags & VFS_RENAME_EXCHANGE)) {
         set_parent(mnt, over, NULL, NULL);
     }
     if (moved) {

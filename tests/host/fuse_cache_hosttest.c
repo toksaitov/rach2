@@ -17,7 +17,9 @@
  * address sanitizer sees any later use of it.
  *
  * A directory held by nothing but a name kept in it outlives neither its
- * removal nor an invalidation of that name. A write of part of a page that is
+ * removal nor an invalidation of that name. The walks are told of a directory
+ * that has another parent, by a rename, an exchange or a LOOKUP that finds it
+ * where the daemon has moved it. A write of part of a page that is
  * not kept takes the page's other bytes from a READ, and reads again when the
  * page has changed meanwhile: cut by a truncation, written and sent by another
  * writer, or invalidated by the daemon. A change of another page costs no
@@ -48,6 +50,8 @@ extern long kheap_host_blocks; /* the blocks of the heap in use */
 /* The identities of the daemon's nodes. */
 #define DIR_ID  2u
 #define FILE_ID 3u
+#define TWO_ID  4u
+#define SUB_ID  5u
 
 struct percpu cpu_table[NR_CPUS];
 unsigned int host_cpu;
@@ -446,6 +450,15 @@ void vfs_ino_err_set(struct vfs_mount *on, uint64_t ino, int err)
     CHECK(0, "a write-back that failed");
 }
 
+/* The directories the mount told the walks of. */
+static unsigned int dir_moves;
+
+/** Count a directory that has another parent now. */
+void vfs_seq_dir_moved(void)
+{
+    dir_moves++;
+}
+
 /** Nobody waits. */
 void wq_wake_all(wait_queue_t *q)
 {
@@ -566,6 +579,44 @@ static void invalidated_name(void)
     CHECK(fuse_notify(&fs, FUSE_NOTIFY_DELETE, &gone, sizeof(gone)) == 0, "DELETE");
     CHECK(!fuse_node_find(&fs, DIR_ID), "the directory of a deleted name has gone");
     CHECK(root->refs == before, "each directory's hold of its parent, once");
+}
+
+/** Whether the `..` of `d` is `parent`. */
+static int parent_is(struct fuse_node *d, struct fuse_node *parent)
+{
+    void *up = NULL;
+    int rc = fuse_lookup(&mnt, d, "..", &up);
+
+    if (rc == 0) {
+        fuse_put(&mnt, up);
+    }
+    return rc == 0 && up == parent;
+}
+
+/** A directory moves from the root to another and back, by a rename, by an
+ * exchange with a directory this side knows while it does not know the one that
+ * takes its place, and by the daemon itself: the walks are told each time, and
+ * not of a rename or a LOOKUP that leaves the parent. */
+static void moved_directory(void)
+{
+    unsigned int before = root->refs;
+    struct fuse_node *to = look_up(root, "to", TWO_ID, 0);
+    struct fuse_node *sub = look_up(root, "sub", SUB_ID, 0);
+
+    dir_moves = 0;
+    fuse_put(&mnt, look_up(root, "sub", SUB_ID, 0));
+    CHECK(fuse_rename(&mnt, root, "sub", root, "new") == 0, "a rename in one directory");
+    CHECK(dir_moves == 0 && parent_is(sub, root), "a directory that stays");
+    CHECK(fuse_rename(&mnt, root, "new", to, "sub") == 0, "a rename to another directory");
+    CHECK(dir_moves == 1 && parent_is(sub, to), "a directory a rename moves");
+    CHECK(fuse_rename_flags(&mnt, root, "unknown", to, "sub", VFS_RENAME_EXCHANGE) == 0,
+          "an exchange");
+    CHECK(dir_moves == 2 && parent_is(sub, root), "a directory an exchange moves");
+    fuse_put(&mnt, look_up(to, "sub", SUB_ID, 0));
+    CHECK(dir_moves == 3 && parent_is(sub, to), "a directory the daemon has moved");
+    fuse_put(&mnt, sub);
+    fuse_put(&mnt, to);
+    CHECK(root->refs == before, "each hold of a parent, once");
 }
 
 /** Begin a row of a write: the daemon's file is `pages` pages of 'a', open
@@ -704,6 +755,7 @@ int main(void)
 
     removed_directory();
     invalidated_name();
+    moved_directory();
 
     write_part(&parts[0]); /* which makes the table of pages, kept from then on */
     blocks = kheap_host_blocks;

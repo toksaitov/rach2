@@ -18,9 +18,20 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
-#define MAPPED 9000 /* bytes of the lower file that is mapped, in three pages */
-#define LISTED 60   /* names that each layer has of the directory `many` */
-#define SHARED 20   /* those of them that both have */
+#define MAPPED 9000   /* bytes of the lower file that is mapped, in three pages */
+#define LISTED 60     /* names that each layer has of the directory `many` */
+#define SHARED 20     /* those of them that both have */
+#define CLIMBS 200000 /* the opens of `climbs` */
+
+/* openat2's argument, and its rule that a walk stays below its directory. */
+struct open_how {
+    unsigned long long flags, mode, resolve;
+};
+
+#define BENEATH 0x08
+#ifndef SYS_openat2
+#define SYS_openat2 437
+#endif
 
 /** Report a failed operation and power off the guest. */
 static void require(int ok, const char *what)
@@ -405,6 +416,66 @@ static void names(void)
     puts("overlay: whiteouts across a remount");
 }
 
+/** Move `stay/dir` to `away` and back until `*stop` is set, and end: 0, or 1
+ * after a rename that failed. */
+static int mover(const volatile int *stop)
+{
+    while (!*stop) {
+        if (rename("/merged/stay/dir", "/merged/away/dir") != 0 ||
+            rename("/merged/away/dir", "/merged/stay/dir") != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** Open `dir/../file` from `stay` with RESOLVE_BENEATH while another process
+ * moves `dir` to `away` and back: each open that succeeds has the file of
+ * `stay`, never that of `away`, and some do. */
+static void climbs(void)
+{
+    struct open_how how = {O_RDONLY, 0, BENEATH};
+    volatile int *stop =
+        mmap(NULL, sizeof(*stop), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    int stay, fd, i, status, in = 0, out = 0;
+    struct stat home, st;
+    pid_t pid;
+
+    mount_view();
+    require(stop != MAP_FAILED, "map the stop flag");
+    require(mkdir("/merged/stay", 0755) == 0 && mkdir("/merged/away", 0755) == 0 &&
+                mkdir("/merged/stay/dir", 0755) == 0,
+            "make the directories to climb in");
+    make_file("/merged/stay/file", "in");
+    make_file("/merged/away/file", "out");
+    stay = open("/merged/stay", O_RDONLY | O_DIRECTORY);
+    require(stay >= 0 && stat("/merged/stay/file", &home) == 0, "open the directory to stay in");
+    pid = fork();
+    require(pid >= 0, "fork the mover");
+    if (pid == 0) {
+        _exit(mover(stop));
+    }
+    for (i = 0; i < CLIMBS; i++) {
+        fd = (int)syscall(SYS_openat2, stay, "dir/../file", &how, sizeof(how));
+        if (fd >= 0) {
+            require(fstat(fd, &st) == 0 && close(fd) == 0, "stat an opened file");
+            *(st.st_ino == home.st_ino ? &in : &out) += 1;
+        } else {
+            require(errno == ENOENT || errno == EAGAIN, "open beside a rename");
+        }
+    }
+    *stop = 1;
+    require(waitpid(pid, &status, 0) == pid && status == 0, "the mover's renames");
+    if (out) {
+        fprintf(stderr, "overlay: %d of %d opens left their directory\n", out, in + out);
+        errno = 0;
+    }
+    require(in > 0 && out == 0, "a walk stays below its directory");
+    require(close(stay) == 0 && munmap((void *)stop, sizeof(*stop)) == 0 && umount("/merged") == 0,
+            "unmount overlay after the climbs");
+    puts("overlay: climbs beside a rename stay below their directory");
+}
+
 /** Mount a backing tree left between a pending whiteout and its settlement. */
 static void pending_whiteout(void)
 {
@@ -448,6 +519,7 @@ int main(int argc, char **argv)
     mappings();
     interrupted_copy();
     names();
+    climbs();
     if (disk) {
         pending_whiteout();
     }

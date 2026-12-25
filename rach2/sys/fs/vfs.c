@@ -6565,9 +6565,11 @@ static int names_kind(struct vfs_mount *mnt, int kind)
  * the call, and a walk that spans the call sees the sequence move; during the
  * call the directories' locks, or the volume's on FAT32 and exFAT, which the
  * call holds and the type's lookups take, keep a lookup there from its
- * intermediate states. Each wrapper calls it once with `first` set and once
- * without, and ends the change with `names_end`; `kind` is WALK_COUNTED or
- * WALK_RENAME.
+ * intermediate states. A type whose lookup of `..` waits only for a lock of its
+ * own shows a directory's new parent before the change begins here, and tells
+ * the walks itself (`vfs_seq_dir_moved`). Each wrapper calls it once with
+ * `first` set and once without, and ends the change with `names_end`; `kind` is
+ * WALK_COUNTED or WALK_RENAME.
  */
 static void names_begin(struct vfs_mount *mnt, int first, int kind)
 {

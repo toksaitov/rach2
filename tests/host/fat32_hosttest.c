@@ -74,6 +74,15 @@ void k_panic(const char *s)
     exit(3);
 }
 
+/* The directories the driver told the walks of with its lock of names held. */
+static unsigned int dir_moves;
+
+/** Count a directory that has another parent now. */
+void vfs_seq_dir_moved(void)
+{
+    dir_moves += sleep_locks_held > 0;
+}
+
 static char last_log[128];
 extern int vsnprintf(char *s, unsigned long n, const char *fmt, __builtin_va_list ap);
 
@@ -1913,11 +1922,12 @@ static uint32_t free_in_fat(void)
  * The directory tree under rename: a directory cannot move into itself,
  * and a held directory follows its move, so that a setattr through the
  * held node writes the entry where it now is, as a later mount reads it
- * from the disk.
+ * from the disk. The walks are told of the move while no lookup of the
+ * directory's `..` can run, and of no rename that leaves its parent.
  */
 static void tree_rows(void)
 {
-    void *a = 0, *b = 0, *c = 0;
+    void *a = 0, *b = 0, *c = 0, *up = 0;
     struct vfs_stat st;
 
     load("--junk");
@@ -1928,7 +1938,16 @@ static void tree_rows(void)
     check(OPS->rename(&mnt, mnt.root, "A", b, "X") == -EINVAL,
           "a directory renamed under itself is EINVAL");
     check(OPS->rename(&mnt, mnt.root, "A", a, "X") == -EINVAL, "and into itself");
+    dir_moves = 0;
+    check(OPS->rename(&mnt, a, "B", a, "a longer name") == 0 &&
+              OPS->rename(&mnt, a, "a longer name", a, "B") == 0 && dir_moves == 0,
+          "a directory renamed within its parent has not moved");
     check(OPS->rename(&mnt, a, "B", mnt.root, "C") == 0, "a held directory is renamed away");
+    check(dir_moves == 1, "and the walks are told once, under the lock of the names");
+    check(OPS->lookup(&mnt, b, "..", &up) == 0 && up == mnt.root, "its .. is its new parent");
+    if (up) {
+        OPS->put(&mnt, up);
+    }
     st.mode = 0555;
     check(OPS->setattr(&mnt, b, VFS_SET_MODE, &st) == 0, "and set through its held node");
     if (b) {
@@ -1951,11 +1970,11 @@ static void tree_rows(void)
 
 /**
  * renameat2's RENAME_EXCHANGE, as Linux's vfat makes it: two files in two
- * directories swap the files their names reach, a held node follows its
- * file, a directory swapped with a file across directories moves with its
- * `..` rewritten, a directory swapped below itself is EINVAL, and so is
- * RENAME_WHITEOUT; a later mount reads every name where the exchanges put
- * it, and the volume walks clean.
+ * directories swap the files their names reach, a held node follows its file, a
+ * directory swapped with a file across directories moves with its `..`
+ * rewritten, of which the walks are told, a directory swapped below itself is
+ * EINVAL, and so is RENAME_WHITEOUT; a later mount reads every name where the
+ * exchanges put it, and the volume walks clean.
  */
 static void exchange_rows(void)
 {
@@ -1978,6 +1997,7 @@ static void exchange_rows(void)
     check(f && g && write_at(f, "one", 3, 0) == 0 && write_at(g, "second", 6, 0) == 0,
           "a file in the root and one in A");
     check(OPS->mkdir(&mnt, mnt.root, "D", 0755) == 0, "a directory D in the root");
+    dir_moves = 0;
     check(OPS->rename_flags(&mnt, mnt.root, "ONE.TXT", a, "Second Name.txt", VFS_RENAME_EXCHANGE) ==
               0,
           "two files in two directories are exchanged");
@@ -1996,6 +2016,7 @@ static void exchange_rows(void)
     }
     check(OPS->rename_flags(&mnt, mnt.root, "D", a, "Second Name.txt", VFS_RENAME_EXCHANGE) == 0,
           "a directory and a file across directories are exchanged");
+    check(dir_moves == 1, "and the walks are told of the directory and not of the files before");
     check(OPS->rename_flags(&mnt, mnt.root, "A", a, "Second Name.txt", VFS_RENAME_EXCHANGE) ==
               -EINVAL,
           "a directory exchanged below itself is EINVAL");

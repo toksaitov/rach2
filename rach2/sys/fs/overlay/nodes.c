@@ -4,6 +4,7 @@
 #include "overlay.h"
 
 #include "../ext2.h"
+#include "../walkseq.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../lib/refcount.h"
@@ -236,6 +237,9 @@ void ovl_node_move(struct ovl_node *node, struct ovl_node *dir, char *name)
     node->parent = dir;
     node->name = name;
     name_in(node);
+    if (old != dir) {
+        vfs_seq_dir_moved();
+    }
     spin_unlock_irqrestore(&fs->lock, flags);
     name_free(node, was);
     drop(old);

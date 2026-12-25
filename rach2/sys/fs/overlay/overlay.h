@@ -59,7 +59,8 @@ struct ovl_fs {
      * and outside the layers' locks. */
     struct rwsem tree;
     /* Keeps `names`, with each node's `next`, `prev`, `parent`, `name` and
-     * `hash`. Taken under the name cache's lock; no lock is taken under it. */
+     * `hash`. Taken under the name cache's lock; the walk sequence's alone is
+     * taken under it (`vfs_seq_dir_moved`). */
     struct spinlock lock;
     struct ovl_node *names[OVL_CHAINS]; /* the names in use, without the root */
 };
@@ -135,7 +136,8 @@ struct ovl_node *ovl_node_add(struct ovl_node *node);
 void ovl_forget(struct ovl_node *node);
 
 /** Give the node in the table the name `name` in `dir`, both held by the
- * caller. `name`, from the heap, is the node's from now on. */
+ * caller, and tell the walks when `dir` is another directory than before
+ * (`vfs_seq_dir_moved`). `name`, from the heap, is the node's from now on. */
 void ovl_node_move(struct ovl_node *node, struct ovl_node *dir, char *name);
 
 /** The `hold` of the overlay: one more hold on a node that the caller holds. */

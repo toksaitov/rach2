@@ -201,6 +201,18 @@ void vfs_seq_end(void)
     vfs_seq_end_as(WALK_PLACES);
 }
 
+void vfs_seq_dir_moved(void)
+{
+    uint32_t flags = spin_lock_irqsave(&seq_lock);
+
+    seq_step(&parts[PART_RENAMES].now);
+    seq_step(&seq_now);
+    spin_unlock_irqrestore(&seq_lock, flags);
+    if (current_proc) {
+        current_proc->walk_moves++;
+    }
+}
+
 int vfs_seq_mine(void)
 {
     return current_proc && current_proc->walk_tokens > 0;

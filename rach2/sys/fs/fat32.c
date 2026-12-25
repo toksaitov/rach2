@@ -29,6 +29,7 @@
 #include "fat32name.h"
 #include "fatcommon.h"
 #include "sleeplock.h"
+#include "walkseq.h"
 
 #define FAT_S_IFDIR 0040000u
 #define FAT_S_IFREG 0100000u
@@ -2770,8 +2771,10 @@ static int is_under(struct fat_mount *fm, uint32_t dir, uint32_t anc)
     return 0;
 }
 
-/** Point the `..` entry of the directory whose chain starts at `c` at the
- * directory at cluster `parent`, 0 for the root, written through. */
+/** Point the `..` entry of the directory whose chain starts at `c`, whose old
+ * name is gone, at the directory at cluster `parent`, 0 for the root, written
+ * through, and tell the walks (`vfs_seq_dir_moved`), after a failed write too,
+ * which may have left the new entry in the cache. Under `names`. */
 static int set_dotdot(struct fat_mount *fm, uint32_t c, uint32_t parent)
 {
     uint8_t dotdot[32];
@@ -2781,6 +2784,7 @@ static int set_dotdot(struct fat_mount *fm, uint32_t c, uint32_t parent)
         put16(dotdot + 20, parent >> 16);
         put16(dotdot + 26, parent & 0xFFFFu);
         rc = fat_put_bytes(fm, cluster_offset(fm, c) + 32, dotdot, 32, FAT_THROUGH);
+        vfs_seq_dir_moved();
     }
     return rc;
 }
@@ -3110,13 +3114,13 @@ static void exchange_undo(struct fat_mount *fm, const struct exchange *xc, int d
 /**
  * Write the exchange of `a` and `b`: each short entry keeps its name and
  * takes the other's file, a directory that changes parent has its `..`
- * rewritten, and the writes are flushed. Every place is read before a byte
- * changes, so that a block that cannot be read then fails the exchange with
- * nothing written. One block is held at a time, so that a write through a
- * loop device leaves the file system under it the holds its own write takes
- * (`BCACHE_HOLD_MAX`). A place whose block cannot be read again, a write or
- * the flush that fails has the places changed so far undone
- * (`exchange_undo`). 0 or the first error.
+ * rewritten, of which the walks are told (`vfs_seq_dir_moved`), and the writes
+ * are flushed. Every place is read before a byte changes, so that a block that
+ * cannot be read then fails the exchange with nothing written. One block is
+ * held at a time, so that a write through a loop device leaves the file system
+ * under it the holds its own write takes (`BCACHE_HOLD_MAX`). A place whose
+ * block cannot be read again, a write or the flush that fails has the places
+ * changed so far undone (`exchange_undo`). 0 or the first error.
  */
 static int exchange_write(struct fat_mount *fm, const struct fat_side *a, const struct fat_side *b)
 {
@@ -3165,6 +3169,9 @@ static int exchange_write(struct fat_mount *fm, const struct fat_side *a, const 
     }
     if (rc != 0) {
         exchange_undo(fm, &xc, done);
+    }
+    if (xc.n > 2) {
+        vfs_seq_dir_moved();
     }
     return rc;
 }

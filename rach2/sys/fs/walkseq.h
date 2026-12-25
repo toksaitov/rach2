@@ -73,6 +73,19 @@ void vfs_seq_begin_as(int kind);
 void vfs_seq_end_as(int kind);
 
 /**
+ * Tell every walk that a directory has moved to another parent: one move of the
+ * sequence and of the renames', with no change left under way. A type whose
+ * names change before the VFS's change begins (`names_after_call`), and whose
+ * `lookup` of `..` does not wait for the VFS's lock of the directory, calls it
+ * once the old name is gone and the new parent stored, before it gives the lock
+ * its lookups take. A walk that finds the new parent then finds the sequence
+ * moved too, and one that must stay below a directory (`walk_dotdot_ok`) does
+ * not climb out of it, as Linux's `d_move` moves a dentry under `rename_lock`
+ * (fs/dcache.c in 6.18). Any context, under a spinlock too.
+ */
+void vfs_seq_dir_moved(void);
+
+/**
  * The tables' sequence into `*seq`, before the tables of /sys and /dev are
  * read: 1, or 0 with a change of one under way. A name of them that the name
  * cache keeps (`lookup_name` in vfs.h) stands while no table has changed since
