@@ -1073,7 +1073,8 @@ static int piece_name(struct ext2_piece *p)
  * has the commit wait for the piece's data, and so has a block to be written
  * for the first time. With its last blocks a late piece that makes the file
  * longer may take some for the writes behind it (`ext2_ahead_most`). 0; 1 when
- * the handle has no room for one more change of the map; or -errno.
+ * the handle has no room for one more change of the map, or the tree's leaf has
+ * none for one more extent of a late piece (`fresh_fits`); or -errno.
  */
 static int piece_map(struct ext2_piece *p, uint32_t index, uint32_t most, struct ext2_run *run)
 {
@@ -1083,7 +1084,7 @@ static int piece_map(struct ext2_piece *p, uint32_t index, uint32_t most, struct
     if (rc != 0 || !(run->state & (EXT2_RUN_HOLE | EXT2_RUN_UNWRITTEN))) {
         return rc;
     }
-    rc = p->late ? 0 : piece_name(p);
+    rc = p->late ? ext4_extent_full(p->em, p->n, index, 1) : piece_name(p);
     if (rc == 0 && p->mapped) {
         rc = ext2_tx_more(p->em, EXT2_MAP_ROOM, 0);
     }
