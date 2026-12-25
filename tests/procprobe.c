@@ -998,39 +998,6 @@ static int line_field(const char *b, int n, const char *needle, int idx, char *o
     return -1;
 }
 
-/** Whether every row's inode is nonzero. */
-static int no_row_has_zero_inode(const char *b, int n)
-{
-    const char *tail = " 1 0000000000000000 100 0 0 10 0 wnd=";
-    int taillen = (int)strlen(tail);
-    int i, j;
-
-    for (i = 0; i + taillen <= n; i++) {
-        int end, start, v = 0;
-
-        for (j = 0; j < taillen && b[i + j] == tail[j]; j++) {
-        }
-        if (j != taillen) {
-            continue;
-        }
-        end = i;
-        while (end > 0 && b[end - 1] == ' ') {
-            end--;
-        }
-        start = end;
-        while (start > 0 && b[start - 1] >= '0' && b[start - 1] <= '9') {
-            start--;
-        }
-        for (j = start; j < end; j++) {
-            v = v * 10 + (b[j] - '0');
-        }
-        if (start == end || v == 0) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
 /** 1 if the two NUL-terminated strings are equal. */
 static int same_str(const char *a, const char *b)
 {
@@ -3162,10 +3129,14 @@ static void snapshot_rows(void)
  * A closed connection stays in the table while it finishes closing, and its
  * socket is detached the moment the descriptor goes, so the row must still
  * have its owner and its inode, which reading them through the socket could
- * not give.
+ * not give. The connection that the child has not accepted has the inode 0
+ * throughout, since a socket is numbered at accept(2), as on Linux.
  */
 static void connection_owner_rows(void)
 {
+    static const char peer[] = " 0100007F:1F91 "; /* 127.0.0.1:8081 */
+    char row[40], was[16], now[16];
+    int len, had;
     unsigned long args[6];
     unsigned char sa[16];
     struct handshake h;
@@ -3239,10 +3210,17 @@ static void connection_owner_rows(void)
                   ends_with(buf, n, "\n") && contains(buf, n, " 100 0 0 10 0 wnd="),
                   "a table with several rows still ends with a whole row");
 
+    /* The connecting socket's row is the established one to port 8081. */
+    len = line_field(buf, n, ":1F91 01 ", 1, row, (int)(sizeof(row) - sizeof(peer)));
+    had = len > 0 && line_field(buf, n, ":1F91 01 ", 9, was, (int)sizeof(was)) > 0;
+    for (i = 0; had && i < (int)sizeof(peer); i++) {
+        row[len + i] = peer[i];
+    }
     syscall1(SYS_CLOSE, cfd);
-    /* A closing row keeps its inode after its socket is detached. */
     n = slurp("/proc/net/tcp", buf, (int)sizeof(buf));
-    check("owner-detached-inode", n > 0 && no_row_has_zero_inode(buf, n),
+    check("owner-detached-inode",
+          had && !same_str(was, "0") && line_field(buf, n, row, 9, now, (int)sizeof(now)) > 0 &&
+              same_str(was, now),
           "a row whose socket is detached still reports its inode");
     handshake_release(&h);
     check("owner-child-exit",
