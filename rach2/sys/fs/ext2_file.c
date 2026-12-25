@@ -861,18 +861,18 @@ int ext2_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_
     if (em->journal) {
         rc = n->fenced ? -EIO : truncate_logged(em, n, size, stamp_times);
     } else if (size < n->size) {
-        uint32_t keep = (uint32_t)((size + em->block_size - 1) >> em->block_shift);
+        uint32_t in = (uint32_t)size & (em->block_size - 1);
+        uint64_t last = size >> em->block_shift, keep = last + (in != 0);
         uint64_t old = n->size;
 
         ext2_node_size_set(n, size);
         ext2_stamp(n, T_MTIME | T_CTIME);
         rc = ext2_inode_store(em, n);
-        if (rc == 0 && ((uint32_t)size & (em->block_size - 1)) != 0) {
+        if (rc == 0 && in != 0 && last < 0xFFFFFFFFu) {
             ext2_blk_t b;
 
-            rc = ext2_block_at(em, n, (uint32_t)(size >> em->block_shift), &b);
+            rc = ext2_block_at(em, n, (uint32_t)last, &b);
             if (rc == 0 && b != 0) {
-                uint32_t in = (uint32_t)size & (em->block_size - 1);
                 uint64_t at = (uint64_t)b * em->block_size;
 
                 rc = ext2_write_owned(em, n->ino, at + in, 0, em->block_size - in,
@@ -881,8 +881,8 @@ int ext2_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_
                 ext2_node_share(em, n, (uint32_t)(at >> BCACHE_BLOCK_SHIFT));
             }
         }
-        if (rc == 0) {
-            rc = ext2_punch(em, n, keep);
+        if (rc == 0 && keep < 0xFFFFFFFFu) {
+            rc = ext2_punch(em, n, (uint32_t)keep);
         }
         if (rc != 0) {
             ext2_node_size_set(n, old);

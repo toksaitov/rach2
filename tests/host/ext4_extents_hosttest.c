@@ -3271,11 +3271,56 @@ static void ends_insert(void)
     file_end(n, "a file past the limit");
 }
 
+/** A file with pointers whose size is past what 32 bits count of its blocks, on
+ * a volume without a journal or with one: cut to a size that is large still, it
+ * keeps its blocks and their bytes. */
+static void ends_cut(int logged)
+{
+    static const uint64_t sizes[] = {
+        ((uint64_t)16 << 40) + 100,
+        (uint64_t)16 << 40,
+        ((uint64_t)16 << 40) - 4096,
+        (uint64_t)12 << 40,
+    };
+    static uint8_t some[20 * 4096], back[sizeof(some)];
+    struct ext2_node *n = file_begin(4096, logged ? "" : PLAIN, 16);
+    uint64_t had;
+    unsigned i;
+    int rc;
+
+    n->flags &= ~(uint32_t)TREE_FLAG;
+    memset(n->block, 0, sizeof(n->block));
+    ext2_node_unlock(n);
+    check(ext2_truncate(&mnt, n, 0, 1) == 0, "the cut to nothing");
+    ext2_journal_model(em, logged ? &journal : 0);
+    memset(some, 7, sizeof(some));
+    check(ext2_write(&mnt, n, some, sizeof(some), 0) == (int)sizeof(some), "twenty blocks");
+    had = n->blocks;
+    ext2_node_size_set(n, (uint64_t)20 << 40);
+    for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        rc = ext2_truncate(&mnt, n, sizes[i], 1);
+        check(rc == 0 && n->size == sizes[i] && n->blocks == had,
+              "%d: cut %u of a file past the limit: %d, %lu sectors of %lu", logged, i, rc,
+              (unsigned long)n->blocks, (unsigned long)had);
+        rc = ext2_read(&mnt, n, back, sizeof(back), 0);
+        check(rc == (int)sizeof(back) && memcmp(some, back, sizeof(back)) == 0,
+              "%d: cut %u of a file past the limit: its bytes are changed", logged, i);
+    }
+    check(ext2_truncate(&mnt, n, 4096, 1) == 0 && n->blocks == 8, "%d: %lu sectors in one block",
+          logged, (unsigned long)n->blocks);
+    check(logged || ext2_writeback_drain(em) == 0, "the batch written");
+    ext2_journal_model(em, &journal);
+    ext2_node_lock(n);
+    file_end(n, "a cut past the limit");
+}
+
 /** Counts and sizes where 32 or 64 bits end. */
 static void ends_rows(void)
 {
     ends_release();
     ends_insert();
+    ends_cut(0);
+    ends_cut(1);
 }
 
 /* ---- block numbers past 2^32 ---- */

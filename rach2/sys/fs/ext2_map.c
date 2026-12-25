@@ -414,7 +414,7 @@ static int punch_from(struct ext2_mount *em, struct ext2_node *n, uint32_t keep,
             }
         }
     }
-    for (i = (int)EXT2_NDIR - 1; i >= (int)keep && i >= 0; i--) {
+    for (i = (int)EXT2_NDIR - 1; i >= 0 && (uint32_t)i >= keep; i--) {
         if (n->block[i] != 0) {
             rc = punch_level(&w, &n->block[i], 0, 0, (uint32_t)i, &gone);
             if (rc != 0) {
