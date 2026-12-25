@@ -1017,6 +1017,23 @@ static void volume_sync(void)
     memcpy(disk + SB + S_COMPAT, features_kept, sizeof(features_kept));
 }
 
+/** Give the mounted volume, which mke2fs made without checksums, those of the
+ * bitmaps of each group. */
+static void bitmaps_sum(void)
+{
+    static const int which[2] = {EXT2_BLOCK_BITMAP, EXT2_INODE_BITMAP};
+    uint32_t g, k;
+
+    for (g = 0; g < em->groups; g++) {
+        for (k = 0; k < 2; k++) {
+            const uint8_t *bits = disk + ext2_gd_place(em, g, which[k]) * em->block_size;
+            uint32_t sum = slow_crc(em->csum.seed, bits, (k == 0 ? em->bpg : em->ipg) / 8);
+
+            LE16_PUT(ext2_gd(em, g) + 24 + 2 * k, sum);
+        }
+    }
+}
+
 /** Mount the volume with a model of a journal. The features that would have the
  * mount look for a real one, or be read-only, are taken off while it looks, and
  * it is told of them after. */
@@ -1053,6 +1070,9 @@ static void volume_mount(void)
     em->csum.seed = slow_crc(~0u, disk + SB + 104, 16);
     em->journal = &journal;
     volume_sync();
+    if (em->csum.on && !(ro & SUMS)) {
+        bitmaps_sum();
+    }
     /* No check has read the bitmaps of a volume of ext4. */
     for (g = 0; (incompat & FLEX_BG) && g < em->groups; g++) {
         *ext2_gd_state(em, g) = EXT2_GROUP_CHECKED;
@@ -2905,16 +2925,24 @@ static void wide_end(uint32_t bs, const char *features, int pointers, uint64_t m
 }
 
 /** Give the file `n` on the volume the count of blocks `low` and `high`, in
- * blocks of the volume with `whole`, and hold it again after a new mount. */
+ * blocks of the volume with `whole`, and hold it again after a new mount. The
+ * count is set between the mounts, since an unmount stores the inode of a file
+ * that was written. */
 static struct ext2_node *count_set(struct ext2_node *n, uint32_t low, uint32_t high, int whole)
 {
-    uint8_t *slot = v_inode(n->ino);
+    uint32_t ino = n->ino;
+    uint8_t *slot = v_inode(ino);
 
-    volume_sync();
+    ext2_node_unlock(n);
+    node_drop(n);
+    volume_unmount();
     wr32(slot + 28, low);
     wr16(slot + 116, high);
     wr32(slot + 32, (rd32(slot + 32) & ~EXT2_HUGE_FILE_FL) | (whole ? EXT2_HUGE_FILE_FL : 0));
-    return file_again(n);
+    volume_mount();
+    n = node_hold(ino);
+    ext2_node_lock(n);
+    return n;
 }
 
 /** The count of a file's blocks past 32 bits, in both of its units, and the 16
@@ -2955,7 +2983,8 @@ static void wide_count(int huge, int whole)
 
 /** A file whose count of blocks has room for one more gets one, by either map,
  * and the next is -EFBIG, with nothing taken. Not `logged` is a volume without
- * a journal, whose writes go through the batch, in blocks of 4 KiB alone. */
+ * a journal, whose writes go through the batch, in blocks of 4 KiB alone, and
+ * which is only read when it has checksums. */
 static void wide_full(uint32_t bs, int pointers, int logged)
 {
     static uint8_t some[4096];
@@ -2975,6 +3004,7 @@ static void wide_full(uint32_t bs, int pointers, int logged)
     n = count_set(n, full - each, 0, 0);
     ext2_node_unlock(n);
     em->journal = logged ? &journal : 0;
+    em->csum.on = logged;
     rc = ext2_write(&mnt, n, some, bs, 0);
     check(rc == (int)bs && n->blocks == full, "%d%d: the last block counted: %d, %lu sectors",
           pointers, logged, rc, (unsigned long)n->blocks);
