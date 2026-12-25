@@ -221,6 +221,7 @@ enum { LOST_LAST, LOST_OPEN, LOST_OVER, LOST_ONE };
 extern long kheap_host_fail_in; /* compat/kheap_host.c */
 static long kept_refuse; /* the allocation that fails while `kept_lost_row` takes the name, or 0 */
 static int kept_refused; /* whether the operation came to it */
+static int kept_unread;  /* the file's inode table block cannot be read while it takes the name */
 
 /** Whether "/a/x" is there and leads to the file that had the name or to the
  * one renamed over it, whole. */
@@ -264,7 +265,9 @@ static int kept_lost_files(void *a, void *b, uint32_t bytes, int how)
  * beside it in the inode table, of which the mode alone has changed: it writes
  * nothing before the table block that would have the disk flushed. With
  * `kept_refuse` that allocation of the operation fails, which may fail the
- * operation, and the file, open meanwhile, is fsynced and closed before that.
+ * operation, and with `kept_unread` each read of the table block of the file's
+ * inode, so that its lower count is not stored; the file, open meanwhile, is
+ * fsynced and closed before that other fsync.
  * No state has the name on a file cut short, on an inode freed or on one whose
  * count is below its names.
  */
@@ -273,7 +276,7 @@ static void kept_lost_row(uint32_t bytes, int how, int pending, const char *what
     void *a = 0, *b = 0, *f = 0, *g = 0, *h = 0, *y = 0;
     struct vfs_stat st;
     uint32_t freed = 0;
-    int rc, err;
+    int rc, err, faulty = kept_refuse != 0 || kept_unread;
 
     kept_bytes = bytes;
     newname_freed = 1;
@@ -284,9 +287,9 @@ static void kept_lost_row(uint32_t bytes, int how, int pending, const char *what
         y = rc == 0 ? walk("/a/y", &err) : 0;
         rc = y ? newname_fsync(y) : -EINVAL; /* so that a rename of it waits for nothing */
         g = rc == 0 ? walk("/b/log", &err) : 0;
-        f = g && (pending || kept_refuse || how == LOST_OPEN) ? walk("/a/x", &err) : 0;
+        f = g && (pending || faulty || how == LOST_OPEN) ? walk("/a/x", &err) : 0;
         rc = f ? OPS->open(&mnt, f, 1, &h) : rc;
-        if (rc == 0 && kept_refuse) {
+        if (rc == 0 && faulty) {
             (void)bcache_shrink(bcache_resident(), 0, &freed); /* no buffer has room for waits */
         }
         check(g && rc == 0 && newname_capture(), "a file on the medium, about to lose a name");
@@ -295,20 +298,29 @@ static void kept_lost_row(uint32_t bytes, int how, int pending, const char *what
                       ext2_writeback_holds(ext2_em_of(&mnt), f),
                   "a byte written to it waits in the batch");
         }
+        if (kept_unread) {
+            fail_read_block = inode_block_of(wimg, "/a/x");
+            fail_read_hits = 0;
+            read_pause = fail_block_reads;
+        }
         kheap_host_fail_in = kept_refuse;
         rc = !g                 ? -EINVAL
              : how == LOST_OVER ? OPS->rename(&mnt, a, "y", a, "x")
                                 : OPS->unlink(&mnt, a, "x");
         kept_refused = kept_refuse != 0 && kheap_host_fail_in == 0;
         kheap_host_fail_in = 0;
+        read_pause = 0;
+        read_fails = 0;
+        fail_read_block = -1;
         check(rc == 0 || (kept_refused && rc == -ENOMEM), "the name goes");
-        check(!kept_refuse || newname_fsync(f) == 0, "the open file is fsynced");
+        check(!kept_unread || fail_read_hits > 0, "with its inode's table block unread");
+        check(!faulty || newname_fsync(f) == 0, "the open file is fsynced");
         if (h && !pending) {
             OPS->release(&mnt, h);
             newname_put_dir(f);
             f = h = 0;
         }
-        if (pending || kept_refuse) {
+        if (pending || faulty) {
             memset(&st, 0, sizeof(st));
             st.mode = 0600;
             check(g && OPS->setattr(&mnt, g, VFS_SET_MODE, &st) == 0 && newname_fsync(g) == 0,
@@ -351,6 +363,10 @@ static void kept_lost_rows(void)
     kept_lost_row(4096, LOST_OVER, 1, "and replaced whole while the batch has a write");
     kept_lost_row(4096, LOST_ONE, 1, "and keeps a count for each name it has");
     kept_refused_rows(LOST_OVER, "and replaced whole though an allocation fails");
+    kept_unread = 1;
+    kept_lost_row(4096, LOST_OPEN, 0, "and removed whole though its inode cannot be stored");
+    kept_lost_row(4096, LOST_ONE, 0, "and keeps a count for each name though it cannot be stored");
+    kept_unread = 0;
 }
 
 /**

@@ -471,6 +471,17 @@ int bcache_order_slot(block_device_t *dev, uint64_t blk, uint64_t owner);
 void bcache_order_end(void);
 
 /**
+ * Put on the medium each block of `dev` that the caller's operation keeps an
+ * order on, with what it waits for before it, and end those orders: the later
+ * changes of the operation then need none. For a caller that has no memory for
+ * the waits of a change (`bcache_change`). It takes none from the heap. The
+ * caller holds no buffer, as for `bcache_sync`.
+ *
+ * @return 0; or the -errno of a failed write or flush, with the orders kept.
+ */
+int bcache_order_meet(block_device_t *dev);
+
+/**
  * Have the held, dirty `b` reach the medium after every change of a directory
  * that the device has: before a write of `b`, by any path, a disk that keeps a
  * cache is flushed while it has there a directory's block
@@ -491,8 +502,9 @@ void bcache_after_names(struct bbuf *b);
  * block when an order waits for them and the change carries an order of
  * its own (`bcache_order_after`). A change with no order is not asked.
  *
- * @return 0, or -ENOMEM with nothing changed, for the caller to fail the
- *         write before it changes a byte.
+ * @return 0, or -ENOMEM with nothing changed, for a caller that changes no
+ *         byte then, lets `b` go, has its orders met (`bcache_order_meet`) and
+ *         begins again.
  */
 int bcache_change(struct bbuf *b);
 

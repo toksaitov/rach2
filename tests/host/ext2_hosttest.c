@@ -11835,6 +11835,7 @@ static void time_rows(void)
 #include "ext2_async_rows.h"
 #include "ext2_newname_rows.h"
 #include "ext2_keptname_rows.h"
+#include "ext2_refused_rows.h"
 #include "ext2_dir_hint_rows.h"
 #include "ext2_dir_room_rows.h"
 #include "ext2_dir_share_rows.h"
@@ -11892,6 +11893,7 @@ static const struct {
     {"--links-crossed-only", async_links_crossed_row},
     {"--kept-names-only", kept_rows},
     {"--lost-names-only", kept_lost_rows},
+    {"--refused-names-only", refused_rows},
 };
 
 /* The rows that walk a stop after each write, which run the longest: about
@@ -12063,6 +12065,7 @@ int main(int argc, char **argv)
     fence_rows();
     newname_rows();
     kept_rows();
+    refused_rows();
     long_finish(pids);
 
 finish:

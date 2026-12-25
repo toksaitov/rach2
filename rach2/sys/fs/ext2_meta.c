@@ -750,11 +750,13 @@ static void bytes_take(struct write_bytes *from, uint8_t *to, uint32_t len)
  * sees each write whole; the cache's write lock keeps the marks and writes
  * (bcache.h). A block of an inode table, or of a directory's entries or a
  * symlink's target, waits from the change on for the orders the caller's
- * operation keeps (`bcache_change`, `bcache_order_after`), a failure of which
- * is -ENOMEM before a byte changes; and a directory's block is marked as
- * entries (`bcache_dirty_entry`), which only an order waits for. This is the
- * write funnel: a mount that does not write (`ext2_writes`), read-only outside
- * the check and the opening of a writable mount or remount, or failed, writes
+ * operation keeps (`bcache_change`, `bcache_order_after`), or, when the heap
+ * has no memory for its waits, is changed once those orders are met on the
+ * medium (`bcache_order_meet`), so that no operation on names fails between two
+ * of its steps for that; and a directory's block is marked as entries
+ * (`bcache_dirty_entry`), which only an order waits for. This is the write
+ * funnel: a mount that does not write (`ext2_writes`), read-only outside the
+ * check and the opening of a writable mount or remount, or failed, writes
  * nothing: -EROFS, logged as `ext2: write refused: the mount is read-only:
  * block B`. A part of a block the cache lacks is read first, the only read a
  * write makes, under the kind `sync` names (`WRITE_KIND`): a failed read is
@@ -816,6 +818,11 @@ static int write_run(struct ext2_mount *em, uint32_t owner, uint64_t off, struct
             rc = ext2_tx_access(em, b, at, take, 0);
         } else if (owner == 0 && (kind == READ_SLOT || kind == READ_DATA) && level == 0) {
             rc = bcache_change(b);
+            if (rc == -ENOMEM) {
+                bcache_release(b);
+                rc = bcache_order_meet(em->dev);
+                continue;
+            }
         }
         if (rc != 0) {
             bcache_release(b);
@@ -880,7 +887,7 @@ int ext2_write_unnamed(struct ext2_mount *em, uint64_t off, const void *src, uin
         return 1;
     }
     rc = at + len > b->bytes || !name_unhad(b, dirtied) ? 1 : bcache_change(b);
-    if (rc == 0 && !name_unhad(b, dirtied)) {
+    if (rc == -ENOMEM || (rc == 0 && !name_unhad(b, dirtied))) {
         rc = 1;
     }
     if (rc == 0) {

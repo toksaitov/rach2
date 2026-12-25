@@ -5290,6 +5290,36 @@ void bcache_order_end(void)
     cache_unlock(flags);
 }
 
+/* The orders are the caller's alone, so none comes or goes while it sleeps
+ * in the writes. */
+int bcache_order_meet(block_device_t *dev)
+{
+    struct process *p = current_proc;
+    uint32_t flags, i, kept = 0;
+    int rc = 0;
+
+    for (i = 0; p && rc == 0 && i < p->bcache_ntokens; i++) {
+        if (p->bcache_tokens[i].dev == dev) {
+            rc = bcache_sync_block_ordered(dev, p->bcache_tokens[i].blk);
+        }
+    }
+    rc = rc == 0 ? bcache_flush(dev) : rc;
+    if (rc != 0 || !p) {
+        return rc;
+    }
+    flags = cache_lock();
+    for (i = 0; i < p->bcache_ntokens; i++) {
+        if (p->bcache_tokens[i].dev != dev) {
+            p->bcache_tokens[kept++] = p->bcache_tokens[i];
+        } else if (p->bcache_tokens[i].t) {
+            p->bcache_tokens[i].t->waiters--;
+        }
+    }
+    p->bcache_ntokens = kept;
+    cache_unlock(flags);
+    return 0;
+}
+
 /**
  * Keep the bytes of the held, dirty `b` in an image (`version`), before a
  * change, into `v`, a buffer from the heap with its page: the image takes

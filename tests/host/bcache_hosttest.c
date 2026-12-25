@@ -298,6 +298,7 @@ static uint64_t watch_blk;
 static uint32_t watch_flags;
 extern uint32_t blockmax_last_flags;
 extern int blockmax_flushes, blockmax_flush_rc;
+extern long kheap_host_fail_in; /* of kheap_host.c: the allocation that fails */
 extern void (*blockmax_flush_hook)(void);
 /* What the cache recorded against the device. */
 static block_device_t *failed_dev;
@@ -2209,6 +2210,49 @@ static void met_order_rows(void)
     bcache_invalidate(&wide);
 }
 
+/**
+ * Check `bcache_order_meet`, for a change the heap has no memory for: the
+ * change is refused with nothing changed; the block its order names is then
+ * written and the disk flushed; and the change made again keeps no wait. An
+ * order on another device stays, and is a wait of the next change there.
+ */
+static void order_meet_rows(void)
+{
+    uint32_t written;
+
+    bcache_invalidate(&wide);
+    bcache_invalidate(&vast);
+    (void)bcache_shrink(bcache_resident(), 0, &written); /* no buffer has room for waits */
+    bcache_set_limit(300);
+    dirty_for(&wide, 40, 0, 0);
+    dirty_for(&wide, 42, 0, 0);
+    dirty_for(&vast, 70, 0, 0);
+    check(!dirty_now(&wide, 41) && bcache_order_after(&wide, 40) == 0 &&
+              bcache_order_after(&vast, 70) == 0,
+          "a clean block in the cache, and an order on a block of each of two devices");
+    kheap_host_fail_in = 1;
+    check(change_entry(&wide, 41, 0x37) == -ENOMEM && !dirty_now(&wide, 41),
+          "a change the heap has no memory for is refused before it is made");
+    kheap_host_fail_in = 0;
+    writes_made = 0;
+    blockmax_flushes = 0;
+    check(bcache_order_meet(&wide) == 0 && writes_made == 1 && writes_lba[0] == 40 * 8 &&
+              blockmax_flushes == 1,
+          "its device's order is met by one write and a flush");
+    check(change_entry(&wide, 41, 0x37) == 0 && bcache_sync_waiting(&wide, 40) == 0 &&
+              dirty_now(&wide, 41) && dirty_now(&wide, 42),
+          "after which the change waits for nothing");
+    writes_made = 0;
+    check(change_entry(&vast, 71, 0x38) == 0 && bcache_sync_block(&vast, 71) == 0 &&
+              writes_made == 2 && writes_lba[0] == 70 * 8 && writes_lba[1] == 71 * 8,
+          "and the other device's order is kept");
+    bcache_order_end();
+    bcache_sync(&wide);
+    bcache_sync(&vast);
+    bcache_invalidate(&wide);
+    bcache_invalidate(&vast);
+}
+
 /** Change entry block `blk` of `wide` after table block `table`, dirty. */
 static int entry_after(uint64_t blk, uint64_t table)
 {
@@ -2774,6 +2818,7 @@ static void writeback_rows(void)
     run_flush_rows();
     sort_rows();
     met_order_rows();
+    order_meet_rows();
     only_rows();
     gone_order_rows();
     gone_shared_rows();

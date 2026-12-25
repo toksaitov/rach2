@@ -849,6 +849,13 @@ int bcache_order_after(block_device_t *dev, uint64_t blk)
 void bcache_order_end(void)
 {}
 
+/** Succeed: the model keeps no orders to meet. */
+int bcache_order_meet(block_device_t *dev)
+{
+    (void)dev;
+    return 0;
+}
+
 /** Succeed: the model keeps no orders, so a change needs no image. */
 int bcache_change(struct bbuf *b)
 {
