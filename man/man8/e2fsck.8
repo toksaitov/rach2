@@ -91,6 +91,15 @@ too:
 Without this port's patch
 .Fl p
 ends with status 8 there, and the other modes go on from a backup.
+.Pp
+A file may have blocks behind its size that are marked unwritten, as a power
+cut under a program that writes it leaves them.
+Without this port's patch a full check refuses a file with so many pieces
+that a whole leaf of its extent tree lies there,
+.Dl end of extent exceeds allowed value
+and with
+.Fl y
+takes blocks from it that it needs.
 .Ss Use by recovery programs
 When the boot line includes
 .Ql rach2.fsck ,

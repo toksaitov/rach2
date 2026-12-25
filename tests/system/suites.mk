@@ -2159,19 +2159,20 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # them a directory of 65,301 others and a volume of 20 TiB with files and swap
 # files past block 2^32; small volumes of ext4, each broken in one place with
 # right checksums behind it, which Rach2 must refuse, only read, or serve but
-# for the broken file; and the loads written by Rach2 on ext3 and on ext4 over
-# the bytes of an old file, judged the same way, with files written in part that
-# another user reads meanwhile, who must see no byte of another file, six files
-# saved by renames of which the last alone is synced, every operation once more
-# while memory is short, a volume with a journal in a file of another one, while
-# memory is short too, and again with a cache smaller than a quarter of either
-# journal and the outer volume full, and a disk that fails one request, of a
-# writer, whom it must be told and whose synced files Linux must find behind the
-# failure, and of each of the mounts of a volume that was cut; and on ext4 files
-# that are written at the flusher's turns and closed, that get a name while they
-# are written, and whose note of fresh blocks is full; and some of these loads
-# on ext3 and on ext4 with blocks of 1 and 2 KiB. They are the cases of
-# tests/cases/host.ext4cut.json, each a case of tests/system/ext4/check.py,
+# for the broken file; two whose file goes on behind its size, which the images'
+# e2fsck must take or refuse; and the loads written by Rach2 on ext3 and on ext4
+# over the bytes of an old file, judged the same way, with files written in part
+# that another user reads meanwhile, who must see no byte of another file, six
+# files saved by renames of which the last alone is synced, every operation once
+# more while memory is short, a volume with a journal in a file of another one,
+# while memory is short too, and again with a cache smaller than a quarter of
+# either journal and the outer volume full, and a disk that fails one request,
+# of a writer, whom it must be told and whose synced files Linux must find
+# behind the failure, and of each of the mounts of a volume that was cut; and on
+# ext4 files that are written at the flusher's turns and closed, that get a name
+# while they are written, and whose note of fresh blocks is full; and some of
+# these loads on ext3 and on ext4 with blocks of 1 and 2 KiB. They are the cases
+# of tests/cases/host.ext4cut.json, each a case of tests/system/ext4/check.py,
 # whose Linux guest and replay are made below and whose Rach2 guest is
 # ext2cut's.
 #

@@ -309,6 +309,7 @@ The bullets state only what the records show. A fact the records do not hold, su
 | e2fsck leaves blocks of a cut file mapped in clusters it freed | e2fsprogs 1.47.4 | 95 | unreported | [95-ext4/upstream.md](95-ext4/upstream.md#e2fsck-leaves-blocks-of-a-cut-file-mapped-in-clusters-it-freed) |
 | e2fsck takes the attributes of a file whose truncation it ends | e2fsprogs 1.47.4 | 95 | unreported | [95-ext4/upstream.md](95-ext4/upstream.md#e2fsck-takes-the-attributes-of-a-file-whose-truncation-it-ends) |
 | e2fsck -p gives up on a superblock that a power cut tore | e2fsprogs 1.47.4 | 95 | unreported | [95-ext4/upstream.md](95-ext4/upstream.md#e2fsck--p-gives-up-on-a-superblock-that-a-power-cut-tore) |
+| e2fsck clears a leaf of an extent tree that lies behind the size | e2fsprogs 1.47.4 | 95 | unreported | [95-ext4/upstream.md](95-ext4/upstream.md#e2fsck-clears-a-leaf-of-an-extent-tree-that-lies-behind-the-size) |
 | Linux's ext4 lists a block again when its last names go | Linux 6.12.107 | 95 | unreported | [95-ext4/upstream.md](95-ext4/upstream.md#linuxs-ext4-lists-a-block-again-when-its-last-names-go) |
 | Linux shows a direct read the old bytes of a block just given on ext3 | Linux 6.12.107 | 95 | unreported | [95-ext4/upstream.md](95-ext4/upstream.md#linux-shows-a-direct-read-the-old-bytes-of-a-block-just-given-on-ext3) |
 | QEMU's write log fails a joined request of as many pieces as the host takes | QEMU 10.2.1 | 95 | unreported | [95-ext4/upstream.md](95-ext4/upstream.md#qemus-write-log-fails-a-joined-request-of-as-many-pieces-as-the-host-takes) |

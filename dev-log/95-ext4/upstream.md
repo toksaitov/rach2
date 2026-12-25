@@ -9,7 +9,7 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Found: 2026-12-24 on the testing PC, milestone 95, task #6988: a power cut inside Linux's truncation of a file of thousands of extents, in the case `half` of `tests/run ext4cut`. `e2fsck -fn` accepted the volume as the cut left it.
 * Reproduction: on an ext4 volume of 4 KiB blocks without `orphan_file`, write with `debugfs` a file of 341 blocks, each followed by a hole of one; set its size to 0 with `sif` and make it the orphan with `ssv last_orphan`; run `e2fsck -fy`. With 340 blocks the same steps end well.
 * Evidence: the steps above gave the message with 341, 700, 1,360, 1,500 and 3,000 blocks and size 0, and not with 100 and 340 blocks, nor where the new size left the first extent block in use. gdb shows the two visits of block 2070, first from `ext2fs_extent_delete` and then from `ext2fs_block_iterate3`. With the patch, truncations of files of 340 to 30,000 extents to nothing, to a half and to a part of a block end with the right size, bytes and blocks and an `e2fsck -fn` that finds nothing; and of 600 cuts of the case `ext4-half`, 422 with such a file, e2fsck ends every one, and the 150 volumes of the 600 that Linux mounted too have the same files after both, where without the patch the case fails.
-* Rach2: `orphan-truncate.patch` of `vendor/e2fsprogs` takes the extents from the file's end (`truncate_extents`), with each block checked as before, so that a block that is illegal or free still ends in a full check. The judge of `tests/run ext4cut` runs the host's e2fsck, and gives such a volume to Linux 6.12.107 alone (`half_cut` in `tests/system/ext4/cuts.py`), which ends the truncation and leaves a volume that `e2fsck -fn` finds clean.
+* Rach2: `orphan-truncate.patch` of `vendor/e2fsprogs` takes the extents from the file's end (`truncate_extents`), with each block checked as before, so that a block that is illegal or free still ends in a full check. The judge of `tests/run ext4cut` gives such a volume to Linux 6.12.107 alone (`half_cut` in `tests/system/ext4/cuts.py`), which ends the truncation and leaves a volume that `e2fsck -fn` finds clean.
 * Status: unreported.
 * Next: `super.c` and `block.c` on the branch master, read on 2026-12-25 at `76b5934a82da`, are those of 1.47.4, and `extent.c` differs in debugging code alone; look through the list's archive, then report it to linux-ext4 with the steps.
 
@@ -67,6 +67,17 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: `torn-super.patch` of `vendor/e2fsprogs` mends the checksum when the superblock agrees with the checksummed descriptors of all groups, the root's inode and the first sound backup, or for a volume of one group the size of its device. The kernel refuses such a volume as Linux does, and init and bootctl send it to that e2fsck.
 * Status: unreported.
 * Next: look at `unix.c` on the branch master and through the list's archive, then report it to linux-ext4 with the steps.
+
+## e2fsck clears a leaf of an extent tree that lies behind the size
+
+* Project: e2fsprogs 1.47.4, as above; Ubuntu's 1.47.2 does the same.
+* Fails: `e2fsck -fn` calls a sound volume wrong, with `end of extent exceeds allowed value` for two index entries of a file, when the file's extent tree has two levels of index blocks and one of its leaves lies whole behind the file's size. `-f -p` stops there with `UNEXPECTED INCONSISTENCY; RUN fsck MANUALLY` and status 4, and `-f -y` clears both entries, with the blocks below the size that the first of them maps. An entry of a leaf may lie behind the size when it is unwritten (`e2fsck/pass1.c:2993`), but an index entry has no such mark and is refused. libext2fs takes the end of the last index entry from the size (`lib/ext2fs/extent.c:566`), so that one which begins behind it has the length 4,294,963,244.
+* Found: 2026-12-26 on the testing PC, milestone 95, task #7145: a power cut on Rach2 between the mapping of a block and the size, in the case `rach2-half-1k` of `tests/run ext4cut`.
+* Reproduction: on an ext4 volume of 1 KiB blocks write 400 blocks, each followed by a hole of one, then give the file 100 more such blocks behind its size, by `fallocate` with `FALLOC_FL_KEEP_SIZE` or by that command of `debugfs`; run `e2fsck -fn`.
+* Evidence: Linux 6.12.107 made the volume so by `fallocate`, and 1.47.4 and 1.47.2 both refused it. On the volume of the cut `e2fsck -p` replays the journal and says `clean`, as it does with the patch, since it makes no full check; `-f -y` takes 87 of 24,104 blocks in use, and with the patch none.
+* Rach2: `leaf-behind-size.patch` of `vendor/e2fsprogs` lets an index entry end behind the size and holds the entries below it against the size, so that a block there that is marked written is still a fault. The case `ext4-behind` of `tests/run ext4cut` has a volume of each kind, and the judge of that suite runs the patched program.
+* Status: unreported.
+* Next: read `pass1.c` and `extent.c` on the branch master, look through the list's archive, then report it to linux-ext4 with the steps.
 
 ## Linux's ext4 lists a block again when its last names go
 

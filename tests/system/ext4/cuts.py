@@ -382,7 +382,7 @@ class Judge:
             status, said = volume.tool("debugfs", "-n", "-w", "-R", "journal_run", file.path)
             lines = said.splitlines()[1:]
         else:
-            status, said = volume.tool("e2fsck", "-y", "-E", "journal_only", file.path)
+            status, said = volume.tool(volume.E2FSCK, "-y", "-E", "journal_only", file.path)
             lines = [line for line in said.splitlines() if not volume.QUIET.fullmatch(line)]
         faults = ["e2fsprogs' replay: " + line for line in lines]
         if status not in (0, 1):
@@ -667,7 +667,7 @@ class Mounts:
 
     def judge(self, cut, path, found):
         """The faults of the volume `path` that the system unmounted."""
-        status, said = volume.tool("e2fsck", "-fn", "-E", "no_optimize_extents", path)
+        status, said = volume.tool(volume.E2FSCK, "-fn", "-E", "no_optimize_extents", path)
         faults = ["e2fsck: " + line for line in said.splitlines()
                   if not volume.QUIET.fullmatch(line)]
         if status != 0:

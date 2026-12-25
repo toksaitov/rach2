@@ -22,7 +22,7 @@ import struct
 import subprocess
 
 from trees import partitions
-from volume import crc32c
+from volume import E2FSCK, crc32c
 
 MIB = 16
 SIZE = MIB << 20
@@ -517,11 +517,11 @@ def make_base(run, work, sealed, uuid):
     run(["debugfs", "-w", "-R", "ea_set /attrs user.small little", path])
     run(["debugfs", "-w", "-R", "ea_set /attrs user.other another", path])
     run(["debugfs", "-w", "-R", "ea_set -f %s /attrs user.large" % large, path])
-    said = subprocess.run(["e2fsck", "-fyD", path], stdout=subprocess.PIPE, check=False,
+    said = subprocess.run([E2FSCK, "-fyD", path], stdout=subprocess.PIPE, check=False,
                           stderr=subprocess.STDOUT, env=dict(os.environ, LC_ALL="C"))
     if said.returncode > 1:
         raise ValueError(said.stdout.decode("latin-1"))
-    run(["e2fsck", "-fn", path])
+    run([E2FSCK, "-fn", path])
     ino = {}
     for name in ("/whole", "/whole/one", "/whole/large", "/whole/below", "/whole/below/holes",
                  "/flat", "/tree", "/attrs", NAMES):

@@ -34,21 +34,22 @@ a volume that was cut, and of their ends; or FS-turns, FS being ext2 too, in
 which Linux and Rach2 write one volume TURNS times each, one after the other:
 each checks what is there before it changes it, and after each the host reads
 every file and e2fsck -fn is clean; or FS-pulled, FS being ext3 or ext4, in
-which they do so and each turn ends with a pulled plug, so that each replays
-the journal of the other: what it then finds must be what e2fsprogs' replay of
-the same cut leaves; or FS-trees and rach2-FS-trees, in which Linux or Rach2
-fills, cuts and empties the volumes of trees.py, or those that --only names,
-and both must see the same on them each time, FS-crowd, with a directory of
-65,301 others, and FS-wide, on a volume of 20 TiB; or rach2-ext4-damage, in
-which Rach2 mounts, reads and writes the volumes of damage.py, each broken in
-one place, or those that --only names. A name without its file system, as
-runtime or rach2-runtime, is the case on ext3 and then on ext4. A case works in
-a directory of the host's memory, /dev/shm, as ../ext2cut/check.py does; `room`
-says how much it may take, and a case for which the memory has no room fails
-before it starts. Each case prints `ext4: CASE: pass` or `ext4: CASE: fail:
-WHY`, and the status is 0 when all passed. The directory of a failed case is
-moved to TMPDIR and kept, with the log, the volumes, the notes and the console,
-from which `cuts.py --seed S DIR` cuts again.
+which they do so and each turn ends with a pulled plug, so that each replays the
+journal of the other: what it then finds must be what e2fsprogs' replay of the
+same cut leaves; or FS-trees and rach2-FS-trees, in which Linux or Rach2 fills,
+cuts and empties the volumes of trees.py, or those that --only names, and both
+must see the same on them each time, FS-crowd, with a directory of 65,301
+others, and FS-wide, on a volume of 20 TiB; or rach2-ext4-damage, in which Rach2
+mounts, reads and writes the volumes of damage.py, each broken in one place, or
+those that --only names; or ext4-behind, in which e2fsck checks the two volumes
+of behind.py and no system runs. A name without its file system, as runtime or
+rach2-runtime, is the case on ext3 and then on ext4. A case works in a directory
+of the host's memory, /dev/shm, as ../ext2cut/check.py does; `room` says how
+much it may take, and a case for which the memory has no room fails before it
+starts. Each case prints `ext4: CASE: pass` or `ext4: CASE: fail: WHY`, and the
+status is 0 when all passed. The directory of a failed case is moved to TMPDIR
+and kept, with the log, the volumes, the notes and the console, from which
+`cuts.py --seed S DIR` cuts again.
 
 A run whose log does not show what its case forces is made again, TRIES in all.
 A load is cut at up to 1000 points, `runtime` at 6000, one on small blocks at
@@ -81,6 +82,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 sys.path.insert(0, HERE)
 sys.path.insert(1, os.path.join(os.path.dirname(HERE), "ext2cut"))
+import behind  # noqa: E402  pylint: disable=wrong-import-position
 import cuts  # noqa: E402  pylint: disable=wrong-import-position
 import damage  # noqa: E402  pylint: disable=wrong-import-position
 import disk as failing  # noqa: E402  pylint: disable=wrong-import-position
@@ -341,7 +343,7 @@ def record(name, work, how):
     shutil.copyfile(base, os.path.join(work, "disk.img"))
     said = boot(work, how, writer, words, shape)
     ext2cut.require_loads(words, said)
-    ext2cut.run(["e2fsck", "-fn", os.path.join(work, "disk.img")])
+    ext2cut.run([volume.E2FSCK, "-fn", os.path.join(work, "disk.img")])
 
 
 def judge(work, how, cuts, fault=None):
@@ -413,7 +415,7 @@ def told(said):
 def lost(path, files):
     """What is wrong with the volume at `path`, which e2fsck must find clean
     and which must have `files`, or None."""
-    ext2cut.run(["e2fsck", "-fn", path])
+    ext2cut.run([volume.E2FSCK, "-fn", path])
     with open(path, "rb") as f:
         img = f.read()
     reader = volume.Reader(img, volume.Volume(img), zeroed=True)
@@ -470,7 +472,7 @@ def run_fails(name, work, how):
     before = list(files.items())[:None if kind == "gone" else -1]
     found_by_linux(work, how, fs, after, dict(before))
     if kind == "gone":
-        ext2cut.run(["e2fsck", "-y", "-E", "journal_only", path])
+        ext2cut.run([volume.E2FSCK, "-y", "-E", "journal_only", path])
     why = lost(path, files)
     if why:
         raise Failed(why)
@@ -535,7 +537,7 @@ def run_turns(name, work, how):
                 files[ext2cut.inside(word[3])] = files.pop(ext2cut.inside(word[2]))
         if len(files) < EACH:
             raise Failed("turn %d, %s, told of %d files" % (turn, writer, len(files)))
-        ext2cut.run(["e2fsck", "-fn", disk])
+        ext2cut.run([volume.E2FSCK, "-fn", disk])
         with open(disk, "rb") as f:
             img = f.read()
         reader = volume.Reader(img, volume.Volume(img))
@@ -666,7 +668,7 @@ def run_pulled(name, work, how):
                 shutil.copyfile(left, os.path.join(part, image))
             try:
                 same_seen(boot(part, how, writer, words, SHAPE), files)
-                ext2cut.run(["e2fsck", "-fn", os.path.join(part, "disk.img")])
+                ext2cut.run([volume.E2FSCK, "-fn", os.path.join(part, "disk.img")])
                 status, last = judge(part, dict(how, seed=seed), how["cuts"] or PULLED_CUTS)
                 if status != 0:
                     raise Failed(last)
@@ -691,7 +693,7 @@ def run_pulled(name, work, how):
         try:
             same_seen(boot(part, how, writer, pulled_words(fs, 2 * TURNS + 1, writer, how) +
                            " cut.look", SHAPE), files)
-            ext2cut.run(["e2fsck", "-fn", os.path.join(part, "disk.img")])
+            ext2cut.run([volume.E2FSCK, "-fn", os.path.join(part, "disk.img")])
         except Failed as why:
             raise Failed("the last look, %s: %s" % (writer, why)) from why
 
@@ -713,6 +715,9 @@ def run_case(name, work, how):
     if name.endswith("-damage"):
         damage.run_damage(work, how, boot_trees, ext2cut.run, Failed, UUID)
         return
+    if name.endswith("-behind"):
+        behind.run_behind(work, FEATURES["ext4"], ext2cut.run, Failed)
+        return
     if "-fails-" in name:
         run_fails(name, work, how)
         return
@@ -733,6 +738,8 @@ def room(name, jobs):
         return trees.room(name)
     if name.endswith("-damage"):
         return damage.room()
+    if name.endswith("-behind"):
+        return VOLUME_MIB
     mib = shape_of(name)["mib"]
     return mib * 3 + ext2cut.LOG_MIB + jobs * mib * (VOLUMES + WAITING)
 
@@ -751,7 +758,7 @@ def names():
     turns = ["%s-turns" % fs for fs in FEATURES] + ["ext3-pulled", "ext4-pulled"]
     grown = [who + "%s-trees" % fs for fs in trees.SHAPES for who in ("", "rach2-")]
     grown += ["ext4-crowd", "rach2-ext4-crowd", "ext4-wide", "rach2-ext4-wide",
-              "rach2-ext4-damage"]
+              "rach2-ext4-damage", "ext4-behind"]
     small = ["%s%s-%s" % (who, fs, load) for who, system in (("", "linux"), ("rach2-", "rach2"))
              for load in PARTS[system] for fs in ("ext3", "ext4")
              if fs == "ext4" or load[:-3] not in TREES]
@@ -811,7 +818,8 @@ def main(argv):
     build, how["qemu"] = ext2cut.ARCHES[how["arch"]]
     how["rach2"] = [os.path.join(REPO, build, part) for part in RACH2]
     how["rach2"][0] = how["kernel"] or how["rach2"][0]
-    for path in how["linux"] + how["rach2"] + ([how["replay"]] if how["replay"] != "model" else []):
+    parts = how["linux"] + how["rach2"] + [volume.E2FSCK]
+    for path in parts + ([how["replay"]] if how["replay"] != "model" else []):
         if not os.path.isfile(path):
             print("ext4: fail: %s is not built" % path)
             return 1

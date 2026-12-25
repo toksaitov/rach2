@@ -39,6 +39,10 @@ QUIET = re.compile(r"|e2fsck 1\..*|Pass \d.*|\S+: recovering journal|"
                    r"\S+: \*+ FILE SYSTEM WAS MODIFIED \*+|\S+: clean, .*")
 TOTALS = re.compile(r"^Free (?:blocks|inodes) count wrong \(\d+, counted=\d+\)\.\nFix\? yes\n",
                     re.M)
+# e2fsck is the one that the images hold, since the hosts' has the faults that
+# vendor/e2fsprogs/patches mends.
+E2FSCK = os.path.join(os.path.abspath(__file__).rsplit(os.sep, 4)[0],
+                      "build/x86_64/vendor/e2fsprogs/e2fsck")
 ORPHAN = re.compile(r"(?:\S+: )?(?:Clearing|Truncating) orphaned inode (\d+) \(.*\)")
 
 
@@ -55,7 +59,7 @@ def mended(path, orphans):
     e2fsck -f; return the faults, each line in which it mends anything else but
     the superblock's two totals. Its status alone would not tell, and with -p
     it mends a bitmap without a word."""
-    status, said = tool("e2fsck", "-fy", "-E", "no_optimize_extents", path)
+    status, said = tool(E2FSCK, "-fy", "-E", "no_optimize_extents", path)
     faults = []
     for line in TOTALS.sub("", said).splitlines():
         m = ORPHAN.fullmatch(line)

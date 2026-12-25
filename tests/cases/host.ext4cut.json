@@ -26,6 +26,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -55,6 +56,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -84,6 +86,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -113,6 +116,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -142,6 +146,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -171,6 +176,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -200,6 +206,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -229,6 +236,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -258,6 +266,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -287,6 +296,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -316,6 +326,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -345,6 +356,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -374,6 +386,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -403,6 +416,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -432,6 +446,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -461,6 +476,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -490,6 +506,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -519,6 +536,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -548,6 +566,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -577,6 +596,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -606,6 +626,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -634,7 +655,8 @@
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
-        {"name": "replay", "node": "ext4/replay", "per_architecture": true}
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true}
       ],
       "timing": [],
       "native": {"plan": "host"}
@@ -662,6 +684,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -691,6 +714,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -720,6 +744,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -749,6 +774,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -778,6 +804,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -807,6 +834,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -836,6 +864,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -865,6 +894,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -894,6 +924,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -923,6 +954,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -952,6 +984,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -981,6 +1014,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1010,6 +1044,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1039,6 +1074,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1068,6 +1104,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1097,6 +1134,37 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext4cut.ext4-behind",
+      "behavior": "the e2fsck of the images checks and may repair a volume of ext4 on which whole leaves of a file's extent tree lie behind its size, once with every block there marked unwritten and once with one marked written",
+      "units": ["ext4", "vendor/e2fsprogs/patches/leaf-behind-size.patch", "tests/system/ext4/check.py", "tests/system/ext4/behind.py", "tests/system/ext4/volume.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "ext4-behind"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script removes its directory on every exit but a failure, whose directory the program keeps with the two volumes"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: e2fsck -fn, -fp and -fy find nothing on a volume whose file has 400 blocks below its size and 100 unwritten ones behind it, with whole leaves of its tree there, and the file has the same blocks afterwards; and where one of those behind the size is marked written, e2fsck -fn names its extent as past the end, and no other", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "gap": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 536870912, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1126,6 +1194,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1155,6 +1224,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1184,6 +1254,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1213,6 +1284,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1242,6 +1314,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1271,6 +1344,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1300,6 +1374,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1329,6 +1404,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1358,6 +1434,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1387,6 +1464,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1416,6 +1494,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1445,6 +1524,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1474,6 +1554,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1503,6 +1584,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1532,6 +1614,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1561,6 +1644,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1590,6 +1674,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1619,6 +1704,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1648,6 +1734,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1677,6 +1764,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1706,6 +1794,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1735,6 +1824,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1764,6 +1854,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1793,6 +1884,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1822,6 +1914,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1851,6 +1944,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1880,6 +1974,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1909,6 +2004,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1938,6 +2034,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1967,6 +2064,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -1996,6 +2094,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2025,6 +2124,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2054,6 +2154,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2083,6 +2184,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2112,6 +2214,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2141,6 +2244,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2170,6 +2274,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2199,6 +2304,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2228,6 +2334,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2257,6 +2364,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2286,6 +2394,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2315,6 +2424,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2344,6 +2454,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2373,6 +2484,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2402,6 +2514,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2431,6 +2544,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2460,6 +2574,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2489,6 +2604,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2518,6 +2634,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2547,6 +2664,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2576,6 +2694,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2605,6 +2724,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2634,6 +2754,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2663,6 +2784,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2692,6 +2814,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2721,6 +2844,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2750,6 +2874,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2779,6 +2904,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2808,6 +2934,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2837,6 +2964,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2866,6 +2994,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2895,6 +3024,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2924,6 +3054,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2953,6 +3084,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -2982,6 +3114,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -3011,6 +3144,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -3040,6 +3174,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -3069,6 +3204,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -3098,6 +3234,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -3127,6 +3264,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -3156,6 +3294,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -3185,6 +3324,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -3214,6 +3354,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -3243,6 +3384,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -3272,6 +3414,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -3301,6 +3444,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],
@@ -3330,6 +3474,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
         {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
       ],

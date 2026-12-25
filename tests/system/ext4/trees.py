@@ -17,6 +17,8 @@ import struct
 import time
 import zlib
 
+from volume import E2FSCK
+
 # The lines of a guest have PAPER MiB.
 PAPER = 64
 # A volume of so many MiB is a sparse file, of which so many are written.
@@ -237,7 +239,7 @@ class Trees:
                                        % (shape[0], stage, title, first, why))
             at = "%s?offset=%d" % (self.disk, (1 + k * self.mib) << 20)
             try:
-                self.run(["e2fsck", "-fn", at])
+                self.run([E2FSCK, "-fn", at])
             except self.failed as why:
                 wrong.add(shape[0])
                 self.faults.append("%s, %s: %s" % (shape[0], stage, why))

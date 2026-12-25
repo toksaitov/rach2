@@ -539,7 +539,7 @@ class Upon(Files):
     def inner(self, path, cut):
         """The faults of the inner volume, whose bytes are the file `path`.
         e2fsck's replay ends the orphans too, so that none is left."""
-        status, said = volume.tool("e2fsck", "-y", "-E", "journal_only", path)
+        status, said = volume.tool(volume.E2FSCK, "-y", "-E", "journal_only", path)
         faults = ["the replay: " + line for line in said.splitlines()
                   if not (volume.QUIET.fullmatch(line) or volume.ORPHAN.fullmatch(line))]
         if status not in (0, 1):
