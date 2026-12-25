@@ -5,7 +5,7 @@
   "cases": [
     {
       "case_id": "guest.disk-q35.blockprobe",
-      "behavior": "files written through the page cache of a KRFFS root mounted from a disk on the q35 machine's own AHCI controller at 0:31.2, larger together than the cache, synced and read back, keep every byte",
+      "behavior": "files written through the page cache of a KRFFS root mounted from a disk on the q35 machine's own AHCI controller at 0:31.2, synced and read back, keep every byte",
       "units": ["disk-q35", "blockprobe"],
       "domain": "guest",
       "architectures": ["i686", "x86_64"],
