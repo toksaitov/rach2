@@ -21,7 +21,9 @@
  * (blockmax_host.c) asks the test which write the disk answers next, and only
  * then gives its bytes to the device. While the cache waits for an answer
  * another process has its turn: it may store in any block that nobody holds,
- * and finds held every block that a write out has.
+ * and finds held every block that a write out has. Some rounds halt the
+ * device's writes at such a wait, as a journal's abort does, or end the
+ * journal.
  *
  * With -m, ROUNDS random rounds from SEED, and nothing else.
  */
@@ -39,7 +41,7 @@ extern int fflush(void *stream);
 extern int (*blockmax_answers)(int n, int wait);
 extern int (*blockmax_room)(int n);
 extern uint32_t blockmax_longest;
-extern int blockmax_out, blockmax_out_most, blockmax_sent;
+extern int blockmax_out, blockmax_out_most, blockmax_sent, blockmax_answering;
 extern int blockmax_flushes_early, blockmax_flushes;
 
 process_t proc_a, proc_b;
@@ -143,9 +145,15 @@ static uint32_t numbers;               /* the last number given to a sector */
 static int journal;                    /* the device has one */
 static uint32_t writes, fail_at; /* the requests of the call; the one that fails, from 1, or 0 */
 static uint32_t fail_most;       /* how many fail from there on */
-static int failed;               /* those that did */
+static int failed;               /* those that did, */
+static int failed_once;          /* in either call of the round */
 static int sent;                 /* the writes sent when the first failed */
 static struct bbuf *other;       /* the block the other process holds, or NULL */
+static uint32_t waits;           /* the call's waits for an answer */
+static uint32_t halt_at,
+    end_at;             /* that at which the writes are halted, or the journal ends, or 0 */
+static int halted;      /* the device's writes are, */
+static int sent_before; /* after so many were sent */
 
 /** Fill a sector's bytes with `n`. */
 static void fill(unsigned char *at, uint32_t n)
@@ -188,10 +196,13 @@ static int medium_write(block_device_t *d, uint64_t lba, uint32_t count, const v
     uint32_t i;
 
     bcache_journal_check(d, lba, count);
+    check((!halted && !failed) || blockmax_answering,
+          "a write that goes alone after a halt or a failure");
     writes++;
     if (fail_at && writes >= fail_at && writes < fail_at + fail_most) {
         sent = failed ? sent : blockmax_sent;
         failed++;
+        failed_once = 1;
         return -EIO;
     }
     for (i = 0; i < count; i++) {
@@ -224,6 +235,7 @@ static void wrote(void *arg, struct bbuf *b, uint32_t sectors, uint64_t version,
     uint32_t i;
 
     (void)arg;
+    check(journal, "a journal that has ended is told of a write");
     check(b->holder == (int)proc_a.pid, "the journal is told of a buffer that is not held");
     check(version == b->touched, "the journal is told of an old version");
     for (i = 0; i < 8; i++) {
@@ -281,12 +293,44 @@ static void turn_other(void)
     current_proc = &proc_a;
 }
 
-/** The disk's next answer, of `n` writes out. */
+/** Halt the device's writes, or end its journal when that keeps nothing, if
+ * this wait is the one the round has chosen for it. */
+static void turn_ends(void)
+{
+    uint32_t s = 0;
+
+    waits++;
+    if (waits == halt_at) {
+        bcache_halt_writes(&disk);
+        halted = 1;
+        sent_before = blockmax_sent;
+    }
+    while (s < SECTORS && !kept[s]) {
+        s++;
+    }
+    if (journal && waits == end_at && s == SECTORS) {
+        current_proc = &proc_b;
+        (void)bcache_journal(&disk, 0, 0);
+        current_proc = &proc_a;
+        journal = 0;
+    }
+}
+
+/** The disk's next answer, of `n` writes out. Those that ended before it have
+ * left dirty what the disk does not have yet, which `bcache_dirtied` says of a
+ * block whose last write has not failed. */
 static int answers(int n, int wait)
 {
+    uint32_t s;
+
+    for (s = 0; s < SECTORS && !failed_once; s++) {
+        check(!owed[s] || bcache_dirtied(&disk, s / 8) != 0,
+              "a block taken for clean with a sector yet to be written");
+    }
     if (!wait) {
         return roll(4) == 0 ? (int)roll((uint32_t)n) : -1;
     }
+    turn_ends();
     if (roll(3) == 0) {
         turn_other();
     }
@@ -333,8 +377,10 @@ static void call_begin(void)
     __builtin_memset(stored, 0, sizeof(stored));
     __builtin_memset(written, 0, sizeof(written));
     writes = 0;
+    waits = 0;
     failed = 0;
     recorded = 0;
+    halted = 0;
 }
 
 /** Judge the memory, the medium and the cache's dirty mark of every sector
@@ -345,8 +391,11 @@ static void call_end(int rc, const unsigned char *mine)
 
     check(blockmax_out == 0, "a call returns with a write out");
     check(blockmax_flushes_early == 0, "a flush begins with a write out");
-    check((rc != 0) == (failed != 0), "a failed write is answered, and nothing else");
-    check(recorded == failed, "each failed write is recorded once");
+    check(rc != 0 || !failed, "a failed write is answered");
+    check(rc == 0 || failed || halted, "a call fails without a cause");
+    check(!halted || blockmax_sent == sent_before, "a write sent after the halt");
+    /* A block refused after the halt is recorded too. */
+    check(halted ? recorded >= failed : recorded == failed, "each failed write is recorded once");
     check(!failed || sent == blockmax_sent, "a write sent after one had failed");
     if (other) {
         current_proc = &proc_b;
@@ -450,13 +499,14 @@ static void a_round(void)
     }
     fail_at = roll(3) == 0 ? 1 + roll(12) : 0;
     fail_most = 1 + roll(3);
+    failed_once = 0;
+    halt_at = roll(6) == 0 ? 1 + roll(8) : 0;
+    end_at = roll(6) == 0 ? 1 + roll(8) : 0;
     call_begin();
     rc = (uint32_t)call(way, list, n);
     call_end((int)rc, mine);
-    fail_at = 0;
-    if (rc != 0) {
-        disk.flags &= ~BLOCK_WRITE_FAILED;
-    }
+    fail_at = halt_at = end_at = 0;
+    disk.flags &= ~(BLOCK_WRITE_FAILED | BLOCK_WRITES_HALTED);
     commit();
     call_begin();
     way = journal ? 0 : 4;
@@ -504,21 +554,25 @@ static void width_row(uint32_t way)
 
 int main(int argc, char **argv)
 {
-    uint32_t rounds = 4000, way;
+    uint32_t rounds = 1000, seeds = 6, way;
 
     proc_a.pid = 9;
     proc_b.pid = 10;
     if (argc == 4 && argv[1][1] == 'm') {
         seed = (uint32_t)atoi(argv[2]);
         rounds = (uint32_t)atoi(argv[3]);
+        seeds = 1;
     } else {
         for (way = 0; way < 5; way++) {
             width_row(way);
         }
     }
-    state = seed * 7919u + 1u;
-    for (round_no = 1; round_no <= rounds && fails == 0; round_no++) {
-        a_round();
+    while (seeds-- > 0 && fails == 0) {
+        state = seed * 7919u + 1u;
+        for (round_no = 1; round_no <= rounds && fails == 0; round_no++) {
+            a_round();
+        }
+        seed++;
     }
     if (fails == 0) {
         printf("bcache_several_hosttest: OK\n");

@@ -3596,7 +3596,9 @@ static void several_let_go(struct sync_several *out, struct bbuf *b)
 }
 
 /** End the write `w` of `out`, which is in no place any more, with `rc`, as
- * `write_run_met` ends a run. `wb_lock` is held. */
+ * `write_run_met` ends a run and `write_owed` a stretch, which leaves the rest
+ * of its buffer dirty though the journal has ended meanwhile. `wb_lock` is
+ * held. */
 static void several_ended(struct sync_several *out, const struct sync_write *w, int rc)
 {
     block_device_t *dev = w->held->dev;
@@ -3620,7 +3622,7 @@ static void several_ended(struct sync_several *out, const struct sync_write *w, 
         if (rc == 0) {
             count_written(dev, &b, 1, out->flags);
         }
-        if (dev->journal_wrote) {
+        if (dev->journal_wrote || w->sectors != WHOLE_BUFFER) {
             sectors_written(b, w->sectors & valid_sectors(b),
                             b->touched <= w->mark ? b->touched : 0, rc);
         } else if (rc == 0) {
@@ -3669,17 +3671,22 @@ static int several_drain(struct sync_several *out)
  *
  * @return 0 with the write out, or ended with its failure in `out->rc`; or with
  *         the buffers still held and nothing sent, -EIO when another write has
- *         failed meanwhile, and -ENOMEM, with none out, when the heap has no
- *         memory for a request longer than a page.
+ *         failed or the device's writes were halted (`bcache_halt_writes`), be
+ *         it during a wait here, and -ENOMEM, with none out, when the heap has
+ *         no memory for a request longer than a page.
  */
 static int several_send(struct sync_several *out, const struct sync_write *w, uint32_t at)
 {
     int place, rc = 0;
 
     for (;;) {
-        int held = wb_out();
         uint8_t *to;
+        int held;
 
+        if (out->rc != 0 || (w->held->dev->flags & BLOCK_WRITES_HALTED)) {
+            return -EIO;
+        }
+        held = wb_out();
         place = block_writes_begin(&out->set, w->lba, w->count, &to);
         if (place >= 0) {
             uint32_t left = w->count * BLOCK_SECTOR_SIZE;
@@ -3700,9 +3707,6 @@ static int several_send(struct sync_several *out, const struct sync_write *w, ui
             break;
         }
         several_end(out, 1);
-        if (out->rc != 0) {
-            return -EIO;
-        }
     }
     if (place == -ENOMEM && w->count > BLOCK_REQ_SECTORS) {
         return place;
@@ -3732,12 +3736,14 @@ static void several_hold(struct sync_write *w, struct bbuf *last, struct bbuf *b
 }
 
 /** Send the sectors that `b` owes, some of them alone (`goes_in_part`), in a
- * write for each stretch, and hold `b` until the last has ended. 0, or 1 when
- * another holds it. */
+ * write for each stretch, and hold `b` until the last has ended. 0; or 1 when
+ * another holds it, or when some were not sent, since a write has failed or
+ * the device's writes were halted. */
 static int several_parts(struct sync_several *out, struct bbuf *b)
 {
     struct sync_write w;
     uint32_t flags = cache_lock(), left = b->owed;
+    int rc = 0;
 
     if (b->holder != -1) {
         cache_unlock(flags);
@@ -3747,17 +3753,17 @@ static int several_parts(struct sync_several *out, struct bbuf *b)
     cache_unlock(flags);
     out->blocks++;
     out->parted = b;
-    while (left && out->rc == 0) {
+    while (left && rc == 0) {
         uint32_t at;
 
         w.count = stretch_take(&left, &at);
         w.lba = b->blk * BCACHE_BLOCK_SECTORS + at;
         w.sectors = ((1u << w.count) - 1u) << at;
-        (void)several_send(out, &w, at * BLOCK_SECTOR_SIZE);
+        rc = several_send(out, &w, at * BLOCK_SECTOR_SIZE);
     }
     out->parted = 0;
     several_let_go(out, b);
-    return 0;
+    return rc != 0;
 }
 
 /**
@@ -3765,8 +3771,9 @@ static int several_parts(struct sync_several *out, struct bbuf *b)
  * that a run of `scope` takes (`run_takes`), `most` at most, as `run_gather`
  * takes them but for the staging buffer, since the request has one of its own.
  * `*last` receives the last block sent. 0; or 1 with nothing sent, when another
- * holds `first`, when another write has failed, or when the heap has no memory
- * for so long a run and the next is to be half as long.
+ * holds `first`, when another write has failed or the device's writes were
+ * halted, or when the heap has no memory for so long a run and the next is to
+ * be half as long.
  */
 static int several_run(struct sync_several *out, struct bbuf *first, uint64_t *last, uint32_t most,
                        const struct sync_scope *scope)
@@ -3851,7 +3858,11 @@ static int several_next(struct sync_several *out, struct bbuf *b, int image, uin
     } else {
         rc = several_run(out, b, last, most < out->most ? most : out->most, scope);
     }
-    return rc != 0 ? SEVERAL_LOOK : SEVERAL_SENT;
+    if (rc == 0) {
+        return SEVERAL_SENT;
+    }
+    rc = several_drain(out); /* a stretch of `b` may be out */
+    return rc != 0 ? rc : SEVERAL_LOOK;
 }
 
 /** The valid byte count of block `blk`: whole, or the device's short tail. */
