@@ -246,8 +246,8 @@ void ata_set_io(const struct ata_io *ops)
 
 /*
  * `lock` covers the channel's registers, command and control block and bus
- * master alike, and `owner`, `sleepers`, `sleep_from`, `end`, `ticks`,
- * `seen` and `irqs`; the descriptor and the bounce buffer are the
+ * master alike, and `owner`, `sleepers`, `sleep_from`, `end`, `moving`,
+ * `ticks`, `seen` and `irqs`; the descriptor and the bounce buffer are the
  * owner's. It comes before any wait queue's lock, as proc/Readme.md's row
  * 10 puts a device's spinlock before row 11's, and is never taken under
  * one: `wq_wait` tests a sleeper's condition after it lets its queue's lock
@@ -268,6 +268,7 @@ struct ata_channel {
     int sleepers;            /* callers asleep for a command, for the tick's count */
     uint32_t sleep_from;     /* `ata_clock` when `sleepers` last rose from 0 */
     int end;                 /* how the owner's last command ended (`ATA_END_`) */
+    int moving;              /* 1 from the bus master's start for it to its end */
     uint16_t bm;             /* the bus master's first port, or 0 for none */
     /* The descriptor, aligned to its size, and the bounce buffer, aligned
        to its own so it lies in one 64 KiB region; both in the image's .bss,
@@ -277,8 +278,9 @@ struct ata_channel {
 };
 
 /* What the first look at the idle drive after the owner's command found: none
-   yet, or that it ended well, or with ERR or DF. The bits a later look finds
-   may be those of a command that a caller without the channel ran since. */
+   yet, or that it ended well, or with ERR, DF or the bus master's error. The
+   bits a later look finds may be those of a command that a caller without the
+   channel ran since. */
 #define ATA_END_NONE   0
 #define ATA_END_GOOD   1
 #define ATA_END_FAILED 2
@@ -375,8 +377,12 @@ static void ata_settle(const struct ata_channel *ch)
  * written next clears them and may leave its own. A wait for the owner's end
  * answers what that look noted, or is that look. A command has ended well only
  * with DRDY set, as libata's `ata_ok` asks (include/linux/ata.h): a drive
- * that has gone leaves a bus that can read as 0, with no error bit. The
- * channel's lock is held, but at the probe.
+ * that has gone leaves a bus that can read as 0, with no error bit. A transfer
+ * of the bus master's has ended well only with the interrupt noted there too,
+ * as `ata_bmdma_port_intr` asks (drivers/ata/libata-sff.c): that bit says that
+ * the drive ended it and that all of it is in memory, where a drive that
+ * started again by itself is idle and ready with nothing moved. The channel's
+ * lock is held, but at the probe.
  */
 static int ata_status_done(struct ata_channel *ch, int want, int *rc)
 {
@@ -397,7 +403,12 @@ static int ata_status_done(struct ata_channel *ch, int want, int *rc)
             return 0;
         }
         if (ch->end == ATA_END_NONE) {
-            ch->end = good ? ATA_END_GOOD : ATA_END_FAILED;
+            uint8_t bm = ch->moving ? ata_io->in8(ch->bm + ATA_BM_STATUS) : ATA_BM_INTR;
+
+            if (good && !(bm & (ATA_BM_INTR | ATA_BM_ERROR))) {
+                return 0;
+            }
+            ch->end = good && !(bm & ATA_BM_ERROR) ? ATA_END_GOOD : ATA_END_FAILED;
         }
         *rc = want == ATA_WANT_END && ch->end == ATA_END_FAILED ? -EIO : 0;
         return 1;
@@ -980,7 +991,6 @@ static int ata_dma_transfer(struct ata_drive *d, uint64_t lba, uint32_t count, c
     struct ata_channel *ch = d->channel;
     uint32_t bytes = count * BLOCK_SECTOR_SIZE;
     uint32_t flags;
-    uint8_t status;
     int rc;
 
     if (count > ATA_CMD_SECTORS) {
@@ -1006,13 +1016,14 @@ static int ata_dma_transfer(struct ata_drive *d, uint64_t lba, uint32_t count, c
     }
     ata_settle(ch);
     ata_io->out8(ch->bm + ATA_BM_CMD, (uint8_t)((write ? 0 : ATA_BM_READ) | ATA_BM_START));
+    ch->moving = 1;
     spin_unlock_irqrestore(&ch->lock, flags);
     rc = ata_wait_irq(ch);
     flags = spin_lock_irqsave(&ch->lock);
-    status = ata_io->in8(ch->bm + ATA_BM_STATUS);
+    ch->moving = 0;
     ata_io->out8(ch->bm + ATA_BM_CMD, 0);
     ata_io->out8(ch->bm + ATA_BM_STATUS, ATA_BM_ERROR | ATA_BM_INTR);
-    rc = ata_owner_end(ch, (status & ATA_BM_ERROR) ? -EIO : rc);
+    rc = ata_owner_end(ch, rc);
     spin_unlock_irqrestore(&ch->lock, flags);
     if (rc != 0) {
         return rc;
@@ -1032,7 +1043,10 @@ static int ata_dma_transfer(struct ata_drive *d, uint64_t lba, uint32_t count, c
  * The data port's sequence runs under the channel's lock, whoever the
  * caller is, from the idle drive `ata_lock_idle` finds to its last sector:
  * a command left in its data phase while another caller ran, on this
- * processor or another, would hand that caller its sectors. The status is read
+ * processor or another, would hand that caller its sectors. After each sector
+ * the drive has its 400 ns (`ata_settle`), as after a command: until then the
+ * status may still show the DRQ of the sector just moved, and the next one
+ * would be read, or written, before the drive has it ready. The status is read
  * once more after the last sector, as libata reads it at the end of every
  * command (`ata_sff_hsm_move`, drivers/ata/libata-sff.c), since a drive that
  * went while the sector was moved left the bus's own value in its place.
@@ -1070,11 +1084,11 @@ static int ata_read_on(struct ata_drive *d, uint64_t lba, uint32_t count, void *
             rc = ata_wait_data(ch, 1);
             if (rc == 0) {
                 ata_io->ins16(ch->io + ATA_REG_DATA, out, ATA_WORDS_PER_SECTOR);
+                ata_settle(ch);
                 out += BLOCK_SECTOR_SIZE;
             }
         }
         if (rc == 0) {
-            ata_settle(ch);
             rc = ata_wait_ready(ch, 1);
         }
         if (rc != 0) {
@@ -1216,6 +1230,7 @@ static int ata_write_on(struct ata_drive *d, uint64_t lba, uint32_t count, const
                     return -EIO;
                 }
                 ata_io->outs16(ch->io + ATA_REG_DATA, in, ATA_WORDS_PER_SECTOR);
+                ata_settle(ch);
                 in += BLOCK_SECTOR_SIZE;
             }
             if (ata_wait_ready(ch, 1) != 0) {

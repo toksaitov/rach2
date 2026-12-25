@@ -285,7 +285,7 @@ static uint8_t cur[8], prev[8];
 static uint64_t cmd_lba;
 static uint32_t sectors_left;
 static int cmd_write;
-static int bm_active, bm_intr;
+static int bm_active, bm_intr, bm_error;
 /* The drive's volatile image, and the media, which a flush makes equal. */
 static uint8_t disk[SECTORS][SECTOR];
 static uint8_t durable[SECTORS][SECTOR];
@@ -302,7 +302,12 @@ static int error_pending; /* ERR shows in the status until the next command */
 /* The drive goes: 1 at the next command, 2 at a port write's end, 3 as the last
    sector of a port read is moved. */
 static int leaves;
-static int gone;           /* it has gone, and the status reads as 0 */
+static int gone;     /* it has gone, and the status reads as 0 */
+static int bm_fails; /* the running DMA ends with the bus master's error */
+/* A sector was moved through the data port and the control block's status not
+   read since, and the reads of the status that came so: the drive may still
+   show that sector's DRQ. */
+static int unsettled, too_soon;
 static int drive_at_flush; /* the drive register's value at the last flush */
 /* What runs once while the owner sleeps, as the other process, and the
    sleeps. */
@@ -400,6 +405,7 @@ static void model_advance(void)
         phase = IDLE;
         bm_active = 0;
         bm_intr = 1;
+        bm_error = bm_fails;
         break;
     default:
         break;
@@ -410,10 +416,11 @@ static void model_advance(void)
 /**
  * Read port `port` of the model.
  *
- * A status read is counted, and after `answer_after` reads in a busy phase,
- * or in a running DMA when `dma_on_reads`, it moves the phase on; with -1 it
- * never does. The alternate status reads the status uncounted, the bus
- * master's status gives its active and interrupt bits, and a task-file
+ * A status read is counted, also in `too_soon` when the control block's status
+ * was not read since a sector was moved, and after `answer_after` reads in a
+ * busy phase, or in a running DMA when `dma_on_reads`, it moves the phase on;
+ * with -1 it never does. The alternate status reads the status uncounted, the
+ * bus master's status gives its active and interrupt bits, and a task-file
  * register reads back what was written.
  */
 static uint8_t model_in8(uint16_t port)
@@ -422,6 +429,7 @@ static uint8_t model_in8(uint16_t port)
         uint8_t status = model_status();
 
         status_reads++;
+        too_soon += unsettled;
         if (answer_after >= 0 && ((status & 0x80) != 0 || (phase == DMA_RUN && dma_on_reads)) &&
             ++reads_in_phase >= answer_after) {
             model_advance();
@@ -429,10 +437,11 @@ static uint8_t model_in8(uint16_t port)
         return status;
     }
     if (port == CTRL) {
+        unsettled = 0;
         return model_status();
     }
     if (port == BM + 2) {
-        return (uint8_t)((bm_active ? 1 : 0) | (bm_intr ? 4 : 0));
+        return (uint8_t)((bm_active ? 1 : 0) | (bm_error ? 2 : 0) | (bm_intr ? 4 : 0));
     }
     if (port >= IO && port < IO + 8) {
         return cur[port - IO];
@@ -579,6 +588,9 @@ static void model_out8(uint16_t port, uint8_t value)
         if (value & 4) {
             bm_intr = 0;
         }
+        if (value & 2) {
+            bm_error = 0;
+        }
     }
 }
 
@@ -606,6 +618,7 @@ static void model_ins16(uint16_t port, void *buffer, uint32_t words)
         return;
     }
     k_memcpy(out, disk[cmd_lba % SECTORS], words * 2);
+    unsettled = 1;
     cmd_lba++;
     sectors_left--;
     if (leaves == 3 && sectors_left == 0) {
@@ -626,6 +639,7 @@ static void model_outs16(uint16_t port, const void *buffer, uint32_t words)
         return;
     }
     k_memcpy(disk[cmd_lba % SECTORS], buffer, words * 2);
+    unsettled = 1;
     pio_write_sectors++;
     cmd_lba++;
     sectors_left--;
@@ -801,6 +815,8 @@ static void model_reset(int answer)
     pauses = 0;
     bm_active = 0;
     bm_intr = 0;
+    bm_error = bm_fails = 0;
+    unsettled = too_soon = 0;
     status_reads = refused = garbage_reads = garbage_writes = commands = 0;
     dma_writes = flushes = pio_write_sectors = 0;
     masked_at_dma_cmd = masked_at_start = masked_at_pio_cmd = masked_at_last_data = -1;
@@ -1512,6 +1528,83 @@ static void gone_rows(struct ata_drive *d)
     model_reset(2);
 }
 
+/** The drive starts again by itself while the owner sleeps for its DMA: it is
+ * idle and ready, with no error, and has moved nothing. The interrupt of the
+ * bus master, whose engine still runs, never comes. */
+static void drive_restarts_while_asleep(void)
+{
+    phase = IDLE;
+    thirty_seconds_while_asleep();
+}
+
+/** The same, and a page fault reads a sector before the owner looks. */
+static void drive_restarts_and_is_read(void)
+{
+    phase = IDLE;
+    polled_read_while_owner_sleeps();
+    thirty_seconds_while_asleep();
+}
+
+/** The drive is idle a moment before the bus master notes its interrupt. */
+static void interrupt_after_idle(void)
+{
+    model_advance();
+    bm_intr = 0;
+    sleeper_looks();
+    CHECK(!sleeper_done, "a drive idle before the bus master's interrupt has not ended the DMA");
+    bm_intr = 1;
+    sleeper_looks();
+}
+
+/** Check that a DMA has ended well only with the bus master's word for it, and
+ * that the status is read after a sector of the data port only once the drive
+ * has had its 400 ns. */
+static void ended_rows(struct ata_drive *d)
+{
+    static uint8_t sectors[4 * SECTOR];
+    int rc;
+
+    k_memset(sectors, 0xC3, sizeof(sectors));
+    model_reset(2);
+    dma_on_reads = 0;
+    on_sleep = drive_restarts_while_asleep;
+    rc = ata_write_cached(&d->dev, 100, 4, sectors);
+    CHECK(rc == -EIO && sector_is(disk[100], 100),
+          "a DMA write of a drive that started again without it fails");
+    rc = ata_write_cached(&d->dev, 100, 4, sectors);
+    CHECK(rc == 0 && bytes_equal(disk[100], sectors, sizeof(sectors)), "and the next one is done");
+
+    model_reset(2);
+    dma_on_reads = 0;
+    on_sleep = drive_restarts_and_is_read;
+    rc = ata_write_cached(&d->dev, 100, 4, sectors);
+    CHECK(rc == -EIO && sector_is(disk[100], 100),
+          "and so does one with a page fault's read behind it");
+
+    model_reset(2);
+    dma_on_reads = 0;
+    on_sleep = interrupt_after_idle;
+    rc = ata_read(&d->dev, 100, 4, owner_buf);
+    CHECK(rc == 0 && sector_is(owner_buf + 3 * SECTOR, 103), "and with the interrupt it has");
+
+    model_reset(2);
+    dma_on_reads = 0;
+    bm_fails = 1;
+    rc = ata_read(&d->dev, 100, 4, owner_buf);
+    CHECK(rc == -EIO, "a DMA that ends with the bus master's error fails");
+
+    model_reset(2);
+    d->dma = 0;
+    rc = ata_write_cached(&d->dev, 100, 4, sectors);
+    CHECK(rc == 0 && pio_write_sectors == 4 && too_soon == 0,
+          "a write through the data port gives the drive its time after each sector");
+    rc = ata_read(&d->dev, 100, 4, owner_buf);
+    CHECK(rc == 0 && bytes_equal(owner_buf, sectors, sizeof(sectors)) && too_soon == 0,
+          "and so does a read");
+    d->dma = 1;
+    model_reset(2);
+}
+
 /** Run the rows that follow the numbered ones of `main`, in order. */
 static void later_rows(struct ata_drive *d)
 {
@@ -1521,6 +1614,7 @@ static void later_rows(struct ata_drive *d)
     failed_flush_rows(d);
     failed_read_rows(d);
     gone_rows(d);
+    ended_rows(d);
     wait_tick_rows(d);
     write_rate_rows(d);
     durability_rows(d);
@@ -1560,9 +1654,9 @@ static void later_rows(struct ata_drive *d)
  *
  * Then the rows of IDENTIFY, of the sleeping wait's bound, of a command
  * given up, of a failed flush, of a polled read that failed after the owner's
- * command, of the write rate and of durability, of the
- * paths that find the channel's lock held, and of the interrupt's
- * registration.
+ * command, of a drive that has gone or started again, of the write rate and of
+ * durability, of the paths that find the channel's lock held, and of the
+ * interrupt's registration.
  */
 int main(void)
 {
