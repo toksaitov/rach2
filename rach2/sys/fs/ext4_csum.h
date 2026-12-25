@@ -1,14 +1,44 @@
-/* ext4_csum.h: the checksums' part of a mount, which ext2_internal.h takes
- * in. */
+/* ext4_csum.h: the checksums' part of a mount, which ext2_internal.h takes in,
+ * and the checksum of each kind of metadata that has no file of its own:
+ * directories have theirs in ext4_htree.c, extents in ext4_extents.c and the
+ * orphan file in ext2_orphan.c. */
 #ifndef _EXT4_CSUM_H_
 #define _EXT4_CSUM_H_
 
 #include "../lib/kint.h"
 
+struct ext2_meta;
+struct ext2_mount;
+
 /* What the checksums of a mount's metadata begin with (ext4_csum.c). */
 struct ext4_csum_seed {
     int on;        /* the volume has `metadata_csum` */
     uint32_t seed; /* the sum of its UUID, or the superblock's own seed */
+    int inodes;    /* and its inodes have sums, as Linux gives them to its own volumes */
 };
+
+/** Take into `em->csum` what the superblock `sb`, 1,024 bytes, says of the
+ * checksums, `em`'s features read already. NULL, or what is wrong with it, for
+ * the refusal of the mount. */
+const char *ext4_csum_take(struct ext2_mount *em, const uint8_t *sb);
+
+/** Whether the descriptor `raw` of group `g`, `em->desc_size` bytes as the disk
+ * has them, has the right checksum, or the volume none. */
+int ext4_desc_sound(const struct ext2_mount *em, uint32_t g, const uint8_t *raw);
+
+/** Whether the slot `raw` of inode `ino`, `em->inode_size` bytes, has the right
+ * checksum, or none is due: a slot of zeros was never used. */
+int ext4_inode_sound(const struct ext2_mount *em, uint32_t ino, const uint8_t *raw);
+
+/* The checks and the seals of `meta_rules`: a check gives 0, or -EUCLEAN with
+ * the damage logged, and a seal puts the checksum into the changed block, both
+ * nothing on a volume without checksums. */
+void ext4_super_seal(struct ext2_meta *m);
+/** The descriptor of group `m->ino` alone. */
+void ext4_desc_seal(struct ext2_meta *m);
+/** The slot of inode `m->ino` alone. */
+void ext4_inode_seal(struct ext2_meta *m);
+int ext4_attr_check(const struct ext2_meta *m);
+void ext4_attr_seal(struct ext2_meta *m);
 
 #endif

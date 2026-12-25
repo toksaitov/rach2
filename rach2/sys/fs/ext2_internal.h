@@ -105,19 +105,26 @@
 #define EXT2_INDEX_FL           0x00001000u /* a hashed index lies behind the entries */
 #define EXT2_HUGE_FILE_FL       0x00040000u /* i_blocks counts blocks of the volume */
 
-#define EXT2_COMPAT_HAS_JOURNAL  0x0004u
-#define EXT2_COMPAT_EXT_ATTR     0x0008u
-#define EXT2_COMPAT_RESIZE_INODE 0x0010u
-#define EXT2_COMPAT_DIR_INDEX    0x0020u
-#define EXT2_COMPAT_ORPHAN_FILE  0x1000u
-#define EXT2_RO_SPARSE_SUPER     0x0001u
-#define EXT2_RO_LARGE_FILE       0x0002u
-#define EXT2_RO_HUGE_FILE        0x0008u /* i_blocks has 48 bits (`blocks_get`) */
-#define EXT2_RO_DIR_NLINK        0x0020u
-#define EXT2_RO_EXTRA_ISIZE      0x0040u
-#define EXT2_RO_ORPHAN_PRESENT   0x10000u /* the orphan file may have an orphan */
-#define EXT2_INCOMPAT_FILETYPE   0x0002u
-#define EXT2_INCOMPAT_RECOVER    0x0004u /* needs_recovery: the journal is not empty */
+#define EXT2_COMPAT_HAS_JOURNAL   0x0004u
+#define EXT2_COMPAT_EXT_ATTR      0x0008u
+#define EXT2_COMPAT_RESIZE_INODE  0x0010u
+#define EXT2_COMPAT_DIR_INDEX     0x0020u
+#define EXT2_COMPAT_SPARSE_SUPER2 0x0200u /* two groups alone keep a copy, by number */
+#define EXT2_COMPAT_ORPHAN_FILE   0x1000u
+#define EXT2_RO_SPARSE_SUPER      0x0001u
+#define EXT2_RO_LARGE_FILE        0x0002u
+#define EXT2_RO_HUGE_FILE         0x0008u /* i_blocks has 48 bits (`blocks_get`) */
+#define EXT2_RO_UNINIT_BG         0x0010u /* the older checksum of descriptors */
+#define EXT2_RO_DIR_NLINK         0x0020u
+#define EXT2_RO_EXTRA_ISIZE       0x0040u
+#define EXT2_RO_BIGALLOC          0x0200u /* the bitmaps count clusters of blocks */
+#define EXT2_RO_METADATA_CSUM     0x0400u
+#define EXT2_RO_ORPHAN_PRESENT    0x10000u /* the orphan file may have an orphan */
+#define EXT2_INCOMPAT_FILETYPE    0x0002u
+#define EXT2_INCOMPAT_RECOVER     0x0004u /* needs_recovery: the journal is not empty */
+#define EXT2_INCOMPAT_64BIT       0x0080u
+#define EXT2_INCOMPAT_FLEX_BG     0x0200u /* a group's tables may lie in another */
+#define EXT2_INCOMPAT_CSUM_SEED   0x2000u /* the superblock has the checksums' seed */
 
 #define EXT2_VALID_FS 0x0001u
 #define EXT2_ERROR_FS 0x0002u
@@ -160,6 +167,7 @@
  */
 #define EXT2_GOOD_OLD     128u
 #define EXT2_BLOCKS_HIGH  116u /* the high 16 bits of i_blocks, with `huge_file` */
+#define EXT2_ACL_HIGH     118u /* the high 16 bits of i_file_acl, with `64bit` */
 #define EXT2_EXTRA_ISIZE  128u
 #define EXT2_CTIME_EXTRA  132u
 #define EXT2_MTIME_EXTRA  136u
@@ -240,9 +248,55 @@ struct ext2_run {
  * a directory the new block itself. */
 #define EXT2_MAP_ROOM 24
 
-/* The bitmaps of a group, by the byte of its descriptor that names each. */
+/* The tables of a group, by the byte of its descriptor that names each. */
 #define EXT2_BLOCK_BITMAP 0
 #define EXT2_INODE_BITMAP 4
+#define EXT2_INODE_TABLE  8
+
+/* The counts of a group, by the byte of its descriptor that has the low half of
+ * each: its free blocks, free inodes and directories, and with checksums the
+ * inodes at the end of its table that nobody has used, whose slots may hold
+ * anything (`ext2_gd_count`). */
+#define EXT2_GD_FREE_BLOCKS 12
+#define EXT2_GD_FREE_INODES 14
+#define EXT2_GD_DIRS        16
+#define EXT2_GD_UNUSED      28
+
+/* The flags of a group, the 16 bits at byte 18 of its descriptor, which mean
+ * something on a volume with checksums: its inode bitmap or its block bitmap
+ * was never written, and its inode table was zeroed. */
+#define EXT2_GD_FLAGS        18
+#define EXT2_GD_INODE_UNINIT 1u
+#define EXT2_GD_BLOCK_UNINIT 2u
+#define EXT2_GD_INODE_ZEROED 4u
+
+/*
+ * The group descriptors of a mount in memory: EXT2_GD_PAGE of them in a page of
+ * the heap, since a heap that has run for long has free pages and no long run
+ * of them. Of each the first EXT2_GD_BYTES are kept, which have every field
+ * there is; one of 32 bytes on the disk has zeros behind it here, so that the
+ * high half of each field may be read whatever the size. `state` has the
+ * EXT2_GROUP_ bits.
+ */
+#define EXT2_GD_BYTES 64u
+#define EXT2_GD_PAGE  63u
+struct ext2_gd_page {
+    uint8_t raw[EXT2_GD_PAGE][EXT2_GD_BYTES];
+    uint8_t state[EXT2_GD_PAGE];
+};
+#define EXT2_GROUP_CHECKED 1u /* its block bitmap has been checked (`bitmap_check`) */
+
+/* The most groups of a volume, 64 TiB of blocks of 4 KiB: their descriptors
+ * take 33 MiB and the map of the volume's own blocks 16 at most. */
+#define EXT2_GROUPS_MOST (1u << 19)
+
+/* The most pages of that map (`ext2_zone_add`), and the owners in it beside the
+ * inodes of the journal and of the orphan file: nobody, for the superblocks,
+ * the descriptors, the bitmaps and the inode tables, and the inode that keeps
+ * blocks for descriptors to come. */
+#define EXT2_ZONE_PAGES 4096u
+#define EXT2_ZONE_TABLE 0u
+#define EXT2_RESIZE_INO 7u
 
 /* A time of an inode: seconds, and nanoseconds where the inode keeps them. */
 struct ext2_time {
@@ -325,7 +379,7 @@ struct ext2_node {
     struct ext2_time crtime; /* i_crtime, kept where `extra_isize` covers it */
     uint32_t extra_isize;    /* i_extra_isize; 0 for a 128-byte inode */
     uint32_t generation;     /* i_generation, new for each inode made */
-    uint32_t file_acl;       /* i_file_acl: the extended-attribute block, or 0 */
+    ext2_blk_t file_acl;     /* i_file_acl: the extended-attribute block, or 0 */
     /* A fast link, its target in `block`: decided once, when the inode is
      * read or the link made, as Linux sets `i_link` (`readlink_cached`). */
     int fast_target;
@@ -654,11 +708,18 @@ struct ext2_mount {
     uint32_t block_size;
     uint32_t block_shift; /* log2 of the block size: the kernel has no 64-bit division */
     uint64_t file_limit;  /* the largest regular file with pointers (`ext2_file_limit`) */
-    /* The superblock's block and inode counts, first data block, blocks and
-     * inodes per group, inode size and first unreserved inode; the groups. */
-    uint32_t blocks, inodes, first_data, bpg, ipg, groups, inode_size, first_ino;
-    uint32_t reserved_gdt; /* blocks kept after each descriptor table for a grow */
-    uint32_t r_blocks;     /* blocks only a privileged caller may take */
+    ext2_blk_t blocks;    /* the superblock's count */
+    /* Its inode count, first data block, blocks and inodes per group, inode
+     * size and first unreserved inode; the groups. */
+    uint32_t inodes, first_data, bpg, ipg, groups, inode_size, first_ino;
+    uint32_t desc_size;     /* the bytes of a group descriptor on the disk */
+    uint32_t cluster_shift; /* log2 of the blocks a bit of a block bitmap stands for */
+    uint32_t reserved_gdt;  /* blocks kept after each descriptor table for a grow */
+    uint32_t backup[2];     /* with `sparse_super2`, the groups with a copy, or 0 */
+    ext2_blk_t r_blocks;    /* blocks only a privileged caller may take */
+    /* The inodes of the journal and of the orphan file, or 0, whose blocks are
+     * the volume's own. */
+    uint32_t journal_ino, orphan_ino;
     uint32_t compat, incompat, ro_compat;
     uint32_t new_extra; /* the i_extra_isize of an inode made here, 0 on 128-byte inodes */
     uint32_t state;     /* s_state: EXT2_VALID_FS and EXT2_ERROR_FS */
@@ -725,11 +786,13 @@ struct ext2_mount {
     /* The file-write batch, set up when a mount without a journal becomes
      * writable. */
     struct ext2_writeback *wb;
-    uint32_t alloc_hint; /* the block after the last one given out */
-    /* The group descriptors, `groups * 32` bytes from the heap, and after
-     * them a byte per group, set once its block bitmap has been checked
-     * (`bitmap_check` in ext2_alloc.c). */
-    uint8_t *gd;
+    ext2_blk_t alloc_hint;    /* the block after the last one given out */
+    struct ext2_gd_page **gd; /* the group descriptors, by page (`ext2_gd`) */
+    /* The map of the volume's own blocks, sorted, `block` of each run the inode
+     * that has them or EXT2_ZONE_TABLE. Nothing changes it once the volume is
+     * mounted. */
+    struct jbd2_table zones;
+    uint64_t overhead;       /* the blocks `statfs` leaves out of the volume's size */
     struct ext2_node *nodes; /* the nodes in memory, from the heap, linked both ways */
     /* Those of them with a list of shared blocks or a mark of one, the only
      * ones a write of the whole device changes (`ext2_device_write_begin`):
@@ -1066,11 +1129,11 @@ void ext2_unmount(struct vfs_mount *mnt);
 int ext2_sb_note(struct ext2_mount *em);
 int ext2_super_get(struct ext2_mount *em, int use, struct ext2_meta *m, uint8_t **sb);
 uint64_t ext2_file_limit(uint32_t block_shift, int huge);
-void ext2_count_blocks(struct ext2_mount *em, int delta, uint32_t hint);
+void ext2_count_blocks(struct ext2_mount *em, int delta, ext2_blk_t hint);
 void ext2_count_inodes(struct ext2_mount *em, int delta);
 uint64_t ext2_free_blocks(struct ext2_mount *em);
 uint64_t ext2_free_inodes(struct ext2_mount *em);
-uint32_t ext2_alloc_hint(struct ext2_mount *em);
+ext2_blk_t ext2_alloc_hint(struct ext2_mount *em);
 uint32_t ext2_generation_next(struct ext2_mount *em);
 uint32_t ext2_state_change(struct ext2_mount *em, uint32_t set, uint32_t clear);
 uint32_t ext2_feature_add(struct ext2_mount *em, uint32_t *word, uint32_t bits);
@@ -1168,7 +1231,7 @@ int ext2_meta_get_node(struct ext2_mount *em, int kind, const struct ext2_node *
 int ext2_meta_put(struct ext2_meta *m, int changed);
 int ext2_device_lost(const struct ext2_mount *em);
 void ext2_plan_begin(struct ext2_mount *em, int tries);
-uint32_t ext2_plan_end(struct ext2_mount *em);
+uint64_t ext2_plan_end(struct ext2_mount *em);
 int ext2_zone_check(struct ext2_mount *em, uint32_t ino, const char *what, ext2_blk_t b);
 struct bbuf *ext2_block_get(struct ext2_mount *em, int kind, uint32_t ino, uint64_t blk, int *rc);
 struct bbuf *ext2_block_share(struct ext2_mount *em, int kind, ext2_blk_t b, const uint8_t **data);
@@ -1185,15 +1248,40 @@ struct bbuf *ext2_block_share(struct ext2_mount *em, int kind, ext2_blk_t b, con
  * a fault of the volume: the callers report only -EIO.
  */
 struct bbuf *ext2_cache_get(struct ext2_mount *em, uint64_t blk, int blank, int *rc);
-int ext2_plan_has(struct ext2_mount *em, uint32_t blk);
+int ext2_plan_has(struct ext2_mount *em, uint64_t blk);
 void ext2_volume_fetch(struct ext2_mount *em, uint64_t blk);
 int ext2_read_bytes(struct ext2_mount *em, int kind, uint32_t ino, uint64_t off, void *dst,
                     uint32_t len);
 int ext2_read_reclaim(struct ext2_mount *em, int kind, uint32_t ino, uint64_t off, void *dst,
                       uint32_t len);
+/** The descriptor of group `g` in memory, EXT2_GD_BYTES of it. */
+uint8_t *ext2_gd(const struct ext2_mount *em, uint32_t g);
+/** The EXT2_GROUP_ bits of group `g`, which its lock keeps. */
+uint8_t *ext2_gd_state(const struct ext2_mount *em, uint32_t g);
+/** The first block of the table of group `g` that `which` names,
+ * EXT2_BLOCK_BITMAP, EXT2_INODE_BITMAP or EXT2_INODE_TABLE. */
+ext2_blk_t ext2_gd_place(const struct ext2_mount *em, uint32_t g, int which);
+/** The count `which` of the descriptor `gd` in memory, an EXT2_GD_ offset, and
+ * its store. */
+uint32_t ext2_gd_count(const uint8_t *gd, int which);
+void ext2_gd_count_set(uint8_t *gd, int which, uint32_t count);
+/** The byte of the volume where the first copy of group `g`'s descriptor is. */
+uint64_t ext2_gd_at(const struct ext2_mount *em, uint32_t g);
+/** Take memory for the descriptors of `em->groups` groups, zeroed, or give it
+ * back. 0 or -ENOMEM, with nothing taken. */
+int ext2_gds_make(struct ext2_mount *em);
+void ext2_gds_free(struct ext2_mount *em);
+/** The group of block `blk`, which is in the volume, with the block's bit there
+ * in `*bit`; and the first block of group `g`. */
+uint32_t ext2_group_of(const struct ext2_mount *em, ext2_blk_t blk, uint32_t *bit);
+ext2_blk_t ext2_group_first(const struct ext2_mount *em, uint32_t g);
+uint32_t ext2_group_blocks(const struct ext2_mount *em, uint32_t g);
 int ext2_has_super(const struct ext2_mount *em, uint32_t g);
 uint32_t ext2_gd_blocks(const struct ext2_mount *em);
 uint32_t ext2_inode_table_blocks(const struct ext2_mount *em);
+int ext2_zone_add(struct ext2_mount *em, ext2_blk_t first, uint32_t count, uint32_t ino);
+int ext2_zones_settle(struct ext2_mount *em);
+int ext2_run_ok(const struct ext2_mount *em, uint32_t ino, ext2_blk_t blk, uint32_t count);
 int ext2_data_run_ok(const struct ext2_mount *em, ext2_blk_t blk, uint32_t count);
 int ext2_data_block_ok(const struct ext2_mount *em, ext2_blk_t b);
 int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const void *src,
@@ -1215,7 +1303,8 @@ int ext2_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32
  * that goes on. In the caller's handle, for a map that will name them. The
  * blocks taken, with the first in `*first`; 0 when `hint` is not free; or
  * -errno with none taken. */
-int ext2_map_take(struct ext2_mount *em, uint32_t hint, int there, uint32_t most, uint32_t *first);
+int ext2_map_take(struct ext2_mount *em, ext2_blk_t hint, int there, uint32_t most,
+                  uint32_t *first);
 int ext2_block_at(struct ext2_mount *em, const struct ext2_node *n, uint32_t index,
                   ext2_blk_t *out);
 uint32_t ext2_pointer_levels(const struct ext2_mount *em, uint32_t index);
@@ -1390,11 +1479,11 @@ int ext2_may_use_reserved(void);
 int ext2_block_refused(struct ext2_mount *em, uint32_t g, uint32_t bit);
 int ext2_inode_alloc(struct ext2_mount *em, uint32_t parent_ino, int is_dir, struct ext2_node *n);
 int ext2_inode_bit_free(struct ext2_mount *em, uint32_t ino, int was_dir);
-int ext2_attr_release(struct ext2_mount *em, uint32_t ino, uint32_t b);
+int ext2_attr_release(struct ext2_mount *em, uint32_t ino, ext2_blk_t b);
 int ext2_bitmap_turn(struct ext2_mount *em, uint32_t g);
-void ext2_group_fetch(struct ext2_mount *em, uint32_t hint);
-int ext2_alloc_block(struct ext2_mount *em, uint32_t hint, uint32_t *out);
-int ext2_alloc_node(struct ext2_mount *em, uint32_t hint, uint32_t *out);
+void ext2_group_fetch(struct ext2_mount *em, ext2_blk_t hint);
+int ext2_alloc_block(struct ext2_mount *em, ext2_blk_t hint, uint32_t *out);
+int ext2_alloc_node(struct ext2_mount *em, ext2_blk_t hint, uint32_t *out);
 uint32_t ext2_node_spare(const struct ext2_mount *em);
 void ext2_block_unwind(struct ext2_mount *em, uint32_t b);
 int ext2_block_free(struct ext2_mount *em, struct ext2_node *n, ext2_blk_t blk, uint32_t count,

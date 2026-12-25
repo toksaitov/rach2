@@ -9,10 +9,27 @@
 #include "dcache.h"
 #include "extsuper.h"
 
+/* Fields of the superblock beside those of extsuper.h, by their offsets. */
+#define SB_LOG_CLUSTER   28
+#define SB_RESERVED_GDT  206
+#define SB_JOURNAL_INO   224
+#define SB_DESC_SIZE     254
+#define SB_BLOCKS_HIGH   336
+#define SB_RESERVED_HIGH 340
+#define SB_FREE_HIGH     344
+#define SB_BACKUPS       588
+#define SB_ORPHAN_INO    640
+
+/* The features a volume without a journal may not have to be written, and those
+ * whose volumes this driver writes with one beside ext3's. */
+#define EXT4_INCOMPAT \
+    (EXT4_INCOMPAT_EXTENTS | EXT2_INCOMPAT_64BIT | EXT2_INCOMPAT_FLEX_BG | EXT2_INCOMPAT_CSUM_SEED)
+#define EXT4_RO_COMPAT (EXT2_RO_HUGE_FILE | EXT2_RO_DIR_NLINK | EXT2_RO_METADATA_CSUM)
+
 /** Change the free block count by `delta` and, when `hint` is not 0, make it
  * the allocation hint, under `em->count_lock`. The caller holds the lock of
  * the group whose descriptor changed with the count. */
-void ext2_count_blocks(struct ext2_mount *em, int delta, uint32_t hint)
+void ext2_count_blocks(struct ext2_mount *em, int delta, ext2_blk_t hint)
 {
     uint32_t flags = spin_lock_irqsave(&em->count_lock);
 
@@ -54,10 +71,10 @@ uint64_t ext2_free_inodes(struct ext2_mount *em)
 }
 
 /** The block after the last one given out, where a search starts. */
-uint32_t ext2_alloc_hint(struct ext2_mount *em)
+ext2_blk_t ext2_alloc_hint(struct ext2_mount *em)
 {
     uint32_t flags = spin_lock_irqsave(&em->count_lock);
-    uint32_t v = em->alloc_hint;
+    ext2_blk_t v = em->alloc_hint;
 
     spin_unlock_irqrestore(&em->count_lock, flags);
     return v;
@@ -116,40 +133,23 @@ uint32_t ext2_feature_drop(struct ext2_mount *em, uint32_t *word, uint32_t bits)
     return v;
 }
 
-/** The blocks the volume's own structures take: those before the first
- * group, each superblock copy and descriptor table, and each group's two
- * bitmaps and inode table, as Linux's ext2 counts them. */
-static uint32_t overhead_blocks(const struct ext2_mount *em)
-{
-    uint32_t n = em->first_data + em->groups * (2 + ext2_inode_table_blocks(em));
-    uint32_t g;
-
-    for (g = 0; g < em->groups; g++) {
-        if (ext2_has_super(em, g)) {
-            n += 1 + ext2_gd_blocks(em);
-        }
-    }
-    return n;
-}
-
-/** The `statfs` of `vfs_ops`: the volume's size, free and reserved blocks and
+/**
+ * The `statfs` of `vfs_ops`: the volume's size, free and reserved blocks and
  * inodes, those kept for the nodes of extent trees among the reserved
  * (`ext2_node_spare`) and the kept frees among the free (`ext2_late_free`),
  * read as one
  * word with no lock. The size leaves out the blocks of the volume's own
- * structures (`overhead_blocks`), as Linux's ext2 does under its default
- * `bsddf`, so `df` counts as used only what files and directories take, as
- * `du` does. Always 0.
+ * structures (`em->overhead`), as Linux does under its default `bsddf`, so `df`
+ * counts as used only what files and directories take, as `du` does. Always 0.
  */
 int ext2_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
 {
     struct ext2_mount *em = ext2_em_of(mnt);
-    uint32_t overhead = overhead_blocks(em);
 
     st->magic = EXT2_SUPER_MAGIC;
     st->bsize = em->block_size;
-    st->blocks = em->blocks > overhead ? em->blocks - overhead : 0;
-    st->bfree = ext2_free_blocks(em) + em->lates;
+    st->blocks = em->blocks > em->overhead ? em->blocks - em->overhead : 0;
+    st->bfree = (ext2_free_blocks(em) + em->lates) << em->cluster_shift;
     st->reserved = em->r_blocks + ext2_node_spare(em);
     st->files = em->inodes;
     st->ffree = ext2_free_inodes(em);
@@ -731,19 +731,13 @@ static int block_in_table(void *arg, uint64_t blk)
 {
     const struct ext2_mount *em = arg;
     uint64_t table;
-    uint32_t g;
+    uint32_t bit;
 
     if (blk < em->first_data || blk >= em->blocks) {
         return 0;
     }
-    g = ((uint32_t)blk - em->first_data) / em->bpg;
-    if (g >= em->groups) {
-        return 0;
-    }
-    table = ext2_le32(em->gd + g * 32 + 8);
-    return blk >= table &&
-           blk < table + ((uint64_t)em->ipg * em->inode_size + BCACHE_BLOCK_BYTES - 1) /
-                             BCACHE_BLOCK_BYTES;
+    table = ext2_gd_place(em, ext2_group_of(em, blk, &bit), EXT2_INODE_TABLE);
+    return blk >= table && blk < table + ext2_inode_table_blocks(em);
 }
 
 /** Whether node `m` has blocks listed or under write that the device may
@@ -805,13 +799,13 @@ static int table_owners(void *arg, uint64_t blk, uint64_t *first, uint64_t *coun
 {
     const struct ext2_mount *em = arg;
     uint64_t per = BCACHE_BLOCK_BYTES / em->inode_size, at;
-    uint32_t g;
+    uint32_t g, bit;
 
     if (!block_in_table(arg, blk)) {
         return 0;
     }
-    g = ((uint32_t)blk - em->first_data) / em->bpg;
-    at = (blk - ext2_le32(em->gd + g * 32 + 8)) * per;
+    g = ext2_group_of(em, blk, &bit);
+    at = (blk - ext2_gd_place(em, g, EXT2_INODE_TABLE)) * per;
     *first = (uint64_t)g * em->ipg + at + 1;
     *count = at + per <= em->ipg ? per : em->ipg - at;
     return 1;
@@ -827,7 +821,8 @@ static void record_free(struct ext2_mount *em)
     ext2_orphan_close(em);
     ext2_held_end(em);
     ext2_writeback_free(em->wb);
-    kfree(em->gd);
+    ext2_gds_free(em);
+    jbd2_table_free(&em->zones);
     kfree(em);
 }
 
@@ -1072,6 +1067,9 @@ static int sb_put(struct ext2_mount *em)
     }
     flags = spin_lock_irqsave(&em->count_lock);
     LE32_PUT(sb + 12, (uint32_t)em->free_blocks);
+    if (em->incompat & EXT2_INCOMPAT_64BIT) {
+        LE32_PUT(sb + SB_FREE_HIGH, (uint32_t)(em->free_blocks >> 32));
+    }
     LE32_PUT(sb + 16, (uint32_t)em->free_inodes);
     LE16_PUT(sb + 58, em->state);
     LE32_PUT(sb + EXTSUPER_COMPAT, em->compat);
@@ -1199,6 +1197,20 @@ static int refuse(const char *field)
     return -EINVAL;
 }
 
+/** The names of the features `incompat` and `ro_compat` of the superblock `sb`
+ * into `names`. */
+static void features_name(const uint8_t *sb, uint32_t incompat, uint32_t ro_compat,
+                          char names[EXTSUPER_FEATURES_MAX])
+{
+    uint8_t only[EXTSUPER_RO_COMPAT + 4];
+
+    k_memcpy(only, sb, sizeof(only));
+    LE32_PUT(only + EXTSUPER_COMPAT, 0);
+    LE32_PUT(only + EXTSUPER_INCOMPAT, incompat);
+    LE32_PUT(only + EXTSUPER_RO_COMPAT, ro_compat);
+    extsuper_features(only, names);
+}
+
 /** Refuse a volume with features that the type it is mounted as lacks, or for
  * ext4 this kernel, the bits `incompat` and `ro_compat` of the superblock `sb`,
  * logged by their names. Returns -EINVAL. */
@@ -1206,14 +1218,9 @@ static int refuse_features(const struct ext2_mount *em, const uint8_t *sb, uint3
                            uint32_t ro_compat)
 {
     const struct vfs_type *type = em->mnt->type;
-    uint8_t only[EXTSUPER_RO_COMPAT + 4];
     char names[EXTSUPER_FEATURES_MAX];
 
-    k_memcpy(only, sb, sizeof(only));
-    LE32_PUT(only + EXTSUPER_COMPAT, 0);
-    LE32_PUT(only + EXTSUPER_INCOMPAT, incompat);
-    LE32_PUT(only + EXTSUPER_RO_COMPAT, ro_compat);
-    extsuper_features(only, names);
+    features_name(sb, incompat, ro_compat, names);
     klog(KLOG_WARN, "ext2", "refused: %s: %s",
          type == &vfs_ext2_type   ? "features ext2 lacks"
          : type == &vfs_ext3_type ? "features ext3 lacks"
@@ -1222,72 +1229,133 @@ static int refuse_features(const struct ext2_mount *em, const uint8_t *sb, uint3
     return -EINVAL;
 }
 
-/**
- * Take the sizes, the counts and the features of the superblock `sb`, and the
- * place of the group descriptors, into `em`, each checked against the others
- * and the device. 0, or -EINVAL, logged.
- */
-static int geometry_take(struct ext2_mount *em, const uint8_t *sb)
+/** Take the numbers and the features of the superblock `sb` into `em` as they
+ * stand, none judged but the block size. The high halves of the block counts,
+ * and a descriptor of another size than 32 bytes, come with `64bit` alone. */
+static void numbers_take(struct ext2_mount *em, const uint8_t *sb)
 {
-    uint32_t log_size = ext2_le32(sb + 24), rev = ext2_le32(sb + 76);
+    uint32_t log_size = ext2_le32(sb + 24);
 
-    if (ext2_le16(sb + 56) != EXT2_SUPER_MAGIC) {
-        return refuse("magic");
-    }
-    if (rev > 1) {
-        return refuse("revision");
-    }
-    if (log_size > 2) {
-        return refuse("block size");
-    }
     em->block_size = 1024u << log_size;
     em->block_shift = 10 + log_size;
-    em->file_limit = ext2_file_limit(em->block_shift, (em->ro_compat & EXT2_RO_HUGE_FILE) != 0);
-    em->reserved_gdt = 0;
     em->inodes = ext2_le32(sb + 0);
     em->blocks = ext2_le32(sb + 4);
     em->r_blocks = ext2_le32(sb + 8);
     em->first_data = ext2_le32(sb + 20);
     em->bpg = ext2_le32(sb + 32);
     em->ipg = ext2_le32(sb + 40);
-    if (rev == 0) {
-        em->inode_size = 128;
-        em->first_ino = 11;
-        em->compat = em->incompat = em->ro_compat = 0;
-    } else {
+    em->inode_size = 128;
+    em->first_ino = 11;
+    em->desc_size = 32;
+    em->compat = em->incompat = em->ro_compat = 0;
+    em->reserved_gdt = em->cluster_shift = em->journal_ino = em->orphan_ino = 0;
+    if (ext2_le32(sb + 76) != 0) { /* s_rev_level */
         em->first_ino = ext2_le32(sb + 84);
         em->inode_size = ext2_le16(sb + 88);
         em->compat = ext2_le32(sb + EXTSUPER_COMPAT);
         em->incompat = ext2_le32(sb + EXTSUPER_INCOMPAT);
         em->ro_compat = ext2_le32(sb + EXTSUPER_RO_COMPAT);
         ext4_hash_seed_read(&em->hash, sb);
-        if (em->compat & EXT2_COMPAT_RESIZE_INODE) {
-            em->reserved_gdt = ext2_le16(sb + 206);
-        }
     }
+    if (em->compat & EXT2_COMPAT_RESIZE_INODE) {
+        em->reserved_gdt = ext2_le16(sb + SB_RESERVED_GDT);
+    }
+    if (em->compat & EXT2_COMPAT_HAS_JOURNAL) {
+        em->journal_ino = ext2_le32(sb + SB_JOURNAL_INO);
+    }
+    if (em->compat & EXT2_COMPAT_ORPHAN_FILE) {
+        em->orphan_ino = ext2_le32(sb + SB_ORPHAN_INO);
+    }
+    em->backup[0] = ext2_le32(sb + SB_BACKUPS);
+    em->backup[1] = ext2_le32(sb + SB_BACKUPS + 4);
+    if (em->incompat & EXT2_INCOMPAT_64BIT) {
+        em->blocks |= (ext2_blk_t)ext2_le32(sb + SB_BLOCKS_HIGH) << 32;
+        em->r_blocks |= (ext2_blk_t)ext2_le32(sb + SB_RESERVED_HIGH) << 32;
+        em->desc_size = ext2_le16(sb + SB_DESC_SIZE);
+    }
+    if (em->ro_compat & EXT2_RO_BIGALLOC) {
+        em->cluster_shift = ext2_le32(sb + SB_LOG_CLUSTER) - log_size;
+    }
+    em->file_limit = ext2_file_limit(em->block_shift, (em->ro_compat & EXT2_RO_HUGE_FILE) != 0);
+}
+
+/**
+ * Judge the numbers `numbers_take` took, each against the others and the
+ * device, and count the groups: no product or sum of them passes its type after
+ * this. 0, or -EINVAL, logged.
+ */
+static int numbers_judge(struct ext2_mount *em)
+{
+    uint32_t bit;
+
     if (em->inode_size != 128 && em->inode_size != 256) {
         return refuse("inode size");
     }
-    if (em->first_data != (log_size == 0 ? 1u : 0u)) {
+    if (em->desc_size != 32 && (em->desc_size < EXT2_GD_BYTES || em->desc_size > 1024 ||
+                                (em->desc_size & (em->desc_size - 1)) != 0)) {
+        return refuse("descriptor size");
+    }
+    if (em->cluster_shift > 16) {
+        return refuse("cluster size");
+    }
+    if (em->first_data != (em->block_size == 1024 ? 1u : 0u)) {
         return refuse("first data block");
     }
-    if (em->blocks == 0 || em->bpg == 0 || em->ipg == 0 || em->inodes == 0 ||
-        em->bpg > em->block_size * 8 || em->ipg > em->block_size * 8 || em->first_ino < 2 ||
-        em->first_ino > em->inodes) {
+    if (em->blocks <= em->first_data || em->bpg == 0 || em->ipg == 0 || em->inodes == 0 ||
+        em->bpg > (em->block_size * 8) << em->cluster_shift || em->ipg > em->block_size * 8 ||
+        em->first_ino < 2 || em->first_ino > em->inodes) {
         return refuse("counts");
     }
-    if ((uint64_t)em->blocks * em->block_size >
-        em->dev->sector_count * (uint64_t)em->dev->sector_size) {
+    if (em->blocks > (em->dev->sector_count * (uint64_t)em->dev->sector_size) >> em->block_shift) {
         return refuse("block count past the device");
     }
-    em->groups = (em->blocks - em->first_data + em->bpg - 1) / em->bpg;
+    if (em->blocks - em->first_data > (uint64_t)EXT2_GROUPS_MOST * em->bpg) {
+        return refuse("more groups than this kernel keeps");
+    }
+    em->groups = ext2_group_of(em, em->blocks - 1, &bit) + 1;
     if ((uint64_t)em->groups * em->ipg < em->inodes) {
         return refuse("inodes past the groups");
     }
-    if ((uint64_t)em->first_data + 1 + ext2_gd_blocks(em) + em->reserved_gdt > em->blocks) {
+    if (em->reserved_gdt > em->block_size / 4 ||
+        (uint64_t)em->first_data + 1 + ext2_gd_blocks(em) + em->reserved_gdt > em->blocks) {
         return refuse("descriptor table past the volume");
     }
     return 0;
+}
+
+/** Take the sizes, the counts, the features and the checksums' seed of the
+ * superblock `sb` into `em`, each checked. 0, or -EINVAL, logged. */
+static int geometry_take(struct ext2_mount *em, const uint8_t *sb)
+{
+    const char *wrong;
+
+    if (ext2_le16(sb + 56) != EXT2_SUPER_MAGIC) {
+        return refuse("magic");
+    }
+    if (ext2_le32(sb + 76) > 1) {
+        return refuse("revision");
+    }
+    if (ext2_le32(sb + 24) > 2) {
+        return refuse("block size");
+    }
+    numbers_take(em, sb);
+    wrong = ext4_csum_take(em, sb);
+    return wrong ? refuse(wrong) : numbers_judge(em);
+}
+
+/** Why a volume without a journal, or one whose journal the mount passes by, is
+ * only read, or NULL. `ext4` says that it has a feature of ext4. */
+static const char *plain_why(const struct ext2_mount *em, int logged, int ext4)
+{
+    if (logged) {
+        return em->log.noload
+                   ? "noload"
+                   : "it has a journal, which ext2 does not write: mount it as ext3 or ext4";
+    }
+    if (ext4) {
+        return "ext4 without a journal is not written";
+    }
+    return em->block_size != 4096 ? "a block size below 4096 cannot be written in order" : 0;
 }
 
 /**
@@ -1295,9 +1363,10 @@ static int geometry_take(struct ext2_mount *em, const uint8_t *sb)
  * for with `flags`, and set whether it goes by the volume's journal
  * (`em->log.used`). As in Linux, ext3 is a volume with a journal, and a type is
  * refused a volume with features it lacks, but may read one with those that a
- * reader need not know; and `noload` alone does not hide that a journal waits
- * for its replay (`jbd2_mount_choice`). `*why` is a reason for which the volume
- * is only read, or left as it is. 0, or -EINVAL, logged.
+ * reader need not know, which are logged by name; and `noload` alone does not
+ * hide that a journal waits for its replay (`jbd2_mount_choice`). `*why` is a
+ * reason for which the volume is only read, or left as it is. 0, or -EINVAL,
+ * logged.
  */
 static int features_judge(struct ext2_mount *em, const uint8_t *sb, uint32_t flags,
                           const char **why)
@@ -1305,9 +1374,13 @@ static int features_judge(struct ext2_mount *em, const uint8_t *sb, uint32_t fla
     int plain = em->mnt->type == &vfs_ext2_type, third = em->mnt->type == &vfs_ext3_type;
     int logged = (em->compat & EXT2_COMPAT_HAS_JOURNAL) != 0;
     uint32_t incompat =
-        em->incompat & ~(EXT2_INCOMPAT_FILETYPE | (plain ? 0u : EXT2_INCOMPAT_RECOVER));
+        em->incompat & ~(EXT2_INCOMPAT_FILETYPE | (plain ? 0u : EXT2_INCOMPAT_RECOVER) |
+                         (plain || third ? 0u : (uint32_t)EXT4_INCOMPAT));
     uint32_t ro_compat = em->ro_compat & ~((uint32_t)EXTSUPER_RO_EXT2 |
-                                           (logged && !plain ? EXT2_RO_ORPHAN_PRESENT : 0u));
+                                           (logged && !plain ? EXT2_RO_ORPHAN_PRESENT : 0u) |
+                                           (plain || third ? 0u : (uint32_t)EXT4_RO_COMPAT));
+    int ext4 = (em->incompat & EXT4_INCOMPAT) || (em->ro_compat & EXT4_RO_COMPAT);
+    char names[EXTSUPER_FEATURES_MAX];
 
     if (incompat != 0) {
         return refuse_features(em, sb, incompat, 0);
@@ -1327,13 +1400,13 @@ static int features_judge(struct ext2_mount *em, const uint8_t *sb, uint32_t fla
     }
     em->log.used = logged && !plain && !em->log.noload;
     if (ro_compat != 0) {
-        *why = "unknown read-only-compatible feature";
-    } else if (logged && plain) {
-        *why = "it has a journal, which ext2 does not write: mount it as ext3 or ext4";
-    } else if (logged && em->log.noload) {
-        *why = "noload";
-    } else if (!logged && em->block_size != 4096) {
-        *why = "a block size below 4096 cannot be written in order";
+        features_name(sb, 0, ro_compat, names);
+        klog(KLOG_WARN, "ext2", "features that are read and not written: %s", names);
+        *why = "a feature that is read and not written";
+    } else if (!em->log.used) {
+        *why = plain_why(em, logged, ext4);
+    } else if (ext4) {
+        *why = "ext4 is only read so far";
     }
     return 0;
 }
@@ -1365,73 +1438,216 @@ static void extra_take(struct ext2_mount *em, const uint8_t *sb, const char **wh
 }
 
 /**
- * Judge the descriptor of group `g`. Its two bitmaps and its inode table must
- * lie in that group, past its superblock copy and descriptors when it has them,
- * and apart from each other; that is where `ext2_data_block_ok` looks for them.
- * Its free counts are against the group's own size, since the last group is
- * often short. 0, or -EINVAL, logged.
+ * Judge the descriptor of group `g`, read into memory. Its two bitmaps and its
+ * inode table must lie inside the volume, and without `flex_bg` in that group;
+ * that nothing else of the volume's own lies there is found once the map of all
+ * is made (`ext2_zones_settle`). Its counts are against the group's own size,
+ * since the last group is often short. 0, or -EINVAL, logged.
  */
 static int group_judge(const struct ext2_mount *em, uint32_t g)
 {
-    const uint8_t *gd = em->gd + g * 32;
-    uint32_t bb = ext2_le32(gd + 0), ib = ext2_le32(gd + 4), it = ext2_le32(gd + 8);
-    uint32_t start = em->first_data + g * em->bpg, lo = start, hi = start + em->bpg;
-    uint32_t tables = ext2_inode_table_blocks(em);
+    const uint8_t *gd = ext2_gd(em, g);
+    ext2_blk_t bb = ext2_gd_place(em, g, EXT2_BLOCK_BITMAP);
+    ext2_blk_t ib = ext2_gd_place(em, g, EXT2_INODE_BITMAP);
+    ext2_blk_t it = ext2_gd_place(em, g, EXT2_INODE_TABLE);
+    ext2_blk_t lo = em->first_data + 1, hi = em->blocks;
+    uint32_t tables = ext2_inode_table_blocks(em), inodes = em->inodes - g * em->ipg;
 
-    if (hi > em->blocks) {
-        hi = em->blocks;
+    if (!(em->incompat & EXT2_INCOMPAT_FLEX_BG)) {
+        lo = ext2_group_first(em, g);
+        hi = lo + ext2_group_blocks(em, g);
     }
-    if (ext2_has_super(em, g)) {
-        lo += 1 + ext2_gd_blocks(em);
-    }
-    if (bb < lo || bb >= hi || ib < lo || ib >= hi || it < lo || tables == 0 ||
-        (uint64_t)it + tables > hi || bb == ib || (bb >= it && bb < it + tables) ||
-        (ib >= it && ib < it + tables)) {
+    if (bb < lo || bb >= hi || ib < lo || ib >= hi || it < lo || it >= hi || tables > hi - it) {
         klog(KLOG_WARN, "ext2",
-             "refused: group %d: bitmaps at %d and %d, table at %d, "
-             "in blocks %d to %d",
-             (int)g, (int)bb, (int)ib, (int)it, (int)lo, (int)hi);
+             "refused: group %d: bitmaps at %lu and %lu, table at %lu, "
+             "in blocks %lu to %lu",
+             (int)g, (unsigned long)bb, (unsigned long)ib, (unsigned long)it, (unsigned long)lo,
+             (unsigned long)hi);
         return -EINVAL;
     }
-    if (ext2_le16(gd + 12) > hi - start ||
-        ext2_le16(gd + 14) > (g == em->groups - 1 ? em->inodes - g * em->ipg : em->ipg)) {
+    if (g * (uint64_t)em->ipg >= em->inodes) {
+        inodes = 0;
+    } else if (inodes > em->ipg) {
+        inodes = em->ipg;
+    }
+    if (ext2_gd_count(gd, EXT2_GD_FREE_BLOCKS) > ext2_group_blocks(em, g) ||
+        ext2_gd_count(gd, EXT2_GD_FREE_INODES) > inodes ||
+        (em->csum.on && ext2_gd_count(gd, EXT2_GD_UNUSED) > em->ipg)) {
         return refuse("group free count");
     }
     return 0;
 }
 
 /**
- * Read the group descriptors into `em->gd`, judge each and sum their free
- * counts. A group count whose descriptor table, 32 bytes a group, would
- * overflow the size asked of the heap or not fit the volume is refused, since
- * the product would wrap and the checks after it read past what was allocated.
- * 0 or -errno.
+ * Take the descriptor `raw` of group `g`, as the disk has it, into memory and
+ * judge it. One with a bad checksum, or one that says that nobody has written a
+ * bitmap of the first group, which always has files, is a reason, in `*why`, to
+ * only read the volume, as Linux refuses such a volume for writing. 0, or
+ * -EINVAL, logged.
  */
-static int groups_read(struct ext2_mount *em)
+static int group_take(struct ext2_mount *em, uint32_t g, const uint8_t *raw, const char **why)
 {
-    uint32_t g;
-    int rc;
+    uint32_t keep = em->desc_size < EXT2_GD_BYTES ? em->desc_size : EXT2_GD_BYTES;
 
-    if (em->groups == 0 || em->groups > 0xFFFFFFFFu / 33 || em->blocks <= em->first_data ||
-        (em->groups * 32 + em->block_size - 1) / em->block_size > em->blocks - em->first_data - 1) {
-        klog(KLOG_WARN, "ext2", "refused: %d groups do not fit a table on %d blocks",
-             (int)em->groups, (int)em->blocks);
-        return -EINVAL;
+    k_memcpy(ext2_gd(em, g), raw, keep);
+    if (!ext4_desc_sound(em, g, raw)) {
+        klog(KLOG_WARN, "ext2", "group %d: its descriptor has a bad checksum", (int)g);
+        *why = "a group descriptor is damaged: run e2fsck";
+    } else if (g == 0 && em->csum.on &&
+               (ext2_le16(raw + EXT2_GD_FLAGS) & (EXT2_GD_INODE_UNINIT | EXT2_GD_BLOCK_UNINIT))) {
+        klog(KLOG_WARN, "ext2", "group 0: its bitmaps are marked as never written");
+        *why = "a group descriptor is damaged: run e2fsck";
     }
-    kfree(em->gd);
-    em->gd = kzalloc(em->groups * 33); /* and a byte per group (`bitmap_check`) */
-    if (!em->gd) {
-        return -ENOMEM;
+    em->free_blocks += ext2_gd_count(ext2_gd(em, g), EXT2_GD_FREE_BLOCKS);
+    em->free_inodes += ext2_gd_count(ext2_gd(em, g), EXT2_GD_FREE_INODES);
+    return group_judge(em, g);
+}
+
+/**
+ * Make the map of the volume's own blocks from the descriptors: each copy of
+ * the superblock with the descriptors behind it and the blocks kept for more of
+ * them, and each group's bitmaps and inode table; and count what `statfs`
+ * leaves out, as Linux's ext2 and ext4 each do. The blocks of the journal and
+ * of the orphan file come later (`zones_inodes`), since their inodes are read
+ * by this map. What lies together on the volume, a group's tables or with
+ * `flex_bg` those of one kind, is added in that order, so that it is one run.
+ * 0, -EINVAL, logged, or -ENOMEM.
+ */
+static int zones_make(struct ext2_mount *em)
+{
+    static const int kinds[3] = {EXT2_BLOCK_BITMAP, EXT2_INODE_BITMAP, EXT2_INODE_TABLE};
+    uint32_t base = 1 + ext2_gd_blocks(em), tables = ext2_inode_table_blocks(em), g, k, i;
+    int flex = (em->incompat & EXT2_INCOMPAT_FLEX_BG) != 0, rc = 0;
+
+    jbd2_table_free(&em->zones);
+    em->overhead = em->first_data + (uint64_t)em->groups * (2 + tables);
+    for (g = 0; g < em->groups && rc == 0; g++) {
+        if (!ext2_has_super(em, g)) {
+            continue;
+        }
+        em->overhead += base + (em->mnt->type == &vfs_ext2_type ? 0 : em->reserved_gdt);
+        rc = ext2_zone_add(em, ext2_group_first(em, g), base, EXT2_ZONE_TABLE);
+        if (rc == 0 && em->reserved_gdt != 0) {
+            rc = ext2_zone_add(em, ext2_group_first(em, g) + base, em->reserved_gdt,
+                               EXT2_RESIZE_INO);
+        }
     }
-    rc = ext2_read_bytes(em, READ_QUIET, 0, (uint64_t)(em->first_data + 1) * em->block_size, em->gd,
-                         em->groups * 32);
+    for (i = 0; i < 3 * em->groups && rc == 0; i++) {
+        g = flex ? i % em->groups : i / 3;
+        k = flex ? i / em->groups : i % 3;
+        rc =
+            ext2_zone_add(em, ext2_gd_place(em, g, kinds[k]), k == 2 ? tables : 1, EXT2_ZONE_TABLE);
+    }
+    if (rc == 0) {
+        rc = ext2_zones_settle(em);
+    }
+    if (rc == -EFBIG) {
+        return refuse("its tables lie in too many places");
+    }
+    return rc == -EUCLEAN ? refuse("two tables in one block") : rc;
+}
+
+/**
+ * Read the group descriptors into memory, a block of them at a time, judge each
+ * and sum their free counts, and make the map of the volume's own blocks. All
+ * are read at the mount, since that map has the tables of all. 0, with a reason
+ * to only read the volume in `*why` or as it was, or -errno.
+ */
+static int groups_read(struct ext2_mount *em, const char **why)
+{
+    uint32_t per = em->block_size / em->desc_size, g;
+    uint8_t *raw = kzalloc(em->block_size);
+    int rc = raw ? ext2_gds_make(em) : -ENOMEM;
+
     em->free_blocks = em->free_inodes = 0;
     for (g = 0; rc == 0 && g < em->groups; g++) {
-        rc = group_judge(em, g);
-        em->free_blocks += ext2_le16(em->gd + g * 32 + 12);
-        em->free_inodes += ext2_le16(em->gd + g * 32 + 14);
+        if (g % per == 0) {
+            rc = ext2_read_bytes(em, READ_QUIET, 0, ext2_gd_at(em, g), raw, em->block_size);
+        }
+        if (rc == 0) {
+            rc = group_take(em, g, raw + g % per * em->desc_size, why);
+        }
     }
+    kfree(raw);
+    return rc != 0 ? rc : zones_make(em);
+}
+
+/** Add the blocks of inode `ino`, the journal's or the orphan file's, to the
+ * map of the volume's own, and their number to `*blocks`. 0; -EUCLEAN for an
+ * inode that is no such file, with a hole or a block of the volume's tables;
+ * or -errno. Runs added before a failure are in the map still. */
+static int zone_inode(struct ext2_mount *em, uint32_t ino, uint32_t *blocks)
+{
+    struct ext2_node *n = ext2_node_make(em);
+    struct ext2_run run;
+    uint32_t at = 0, count = 0;
+    int rc;
+
+    if (!n) {
+        return -ENOMEM;
+    }
+    ext2_node_lock(n);
+    rc = ino == EXT2_ROOT_INO || ino == EXT2_RESIZE_INO ? -EUCLEAN
+                                                        : ext2_inode_check_load(em, ino, n);
+    if (rc == 0 && ((n->mode & S_IFMT_) != S_IFREG_ || n->size > ext2_size_limit(em, n))) {
+        rc = -EUCLEAN;
+    }
+    if (rc == 0) {
+        count = (uint32_t)((n->size + em->block_size - 1) >> em->block_shift);
+    }
+    while (rc == 0 && at < count) {
+        rc = ext2_map_find(em, n, at, count - at, &run);
+        if (rc == 0 && (run.state & (EXT2_RUN_HOLE | EXT2_RUN_UNWRITTEN))) {
+            rc = -EUCLEAN;
+        }
+        if (rc == 0 && !ext2_data_run_ok(em, run.phys, run.count)) {
+            rc = -EUCLEAN;
+        }
+        if (rc == 0) {
+            rc = ext2_zone_add(em, run.phys, run.count, ino);
+            at += run.count;
+        }
+    }
+    ext2_node_unlock(n);
+    kfree(n);
+    *blocks = at;
     return rc;
+}
+
+/**
+ * Add the blocks of the journal and of the orphan file to the map, once the
+ * journal is replayed and before any other inode is read. With one of them
+ * damaged the volume is only read, by the reason in `*why`, where nothing leads
+ * a write to its blocks. 0, -EINVAL, logged, or -ENOMEM.
+ */
+static int zones_inodes(struct ext2_mount *em, const char **why)
+{
+    uint32_t inos[2], was, blocks, i;
+    int rc = 0;
+
+    inos[0] = em->journal_ino;
+    inos[1] = em->orphan_ino;
+    for (i = 0; i < 2 && rc == 0; i++) {
+        if (inos[i] == 0) {
+            continue;
+        }
+        was = em->zones.count;
+        rc = zone_inode(em, inos[i], &blocks);
+        if (rc == 0 && i == 0 && em->mnt->type != &vfs_ext2_type) {
+            em->overhead += blocks;
+        }
+        if (rc != 0 && rc != -ENOMEM) {
+            klog(KLOG_WARN, "ext2", "inode %d: the blocks of the %s cannot be found (%d)",
+                 (int)inos[i], i == 0 ? "journal" : "orphan file", rc);
+            em->zones.count = was;
+            *why = i == 0 ? "its journal cannot be used" : "its orphan file is damaged: run e2fsck";
+            rc = 0;
+        }
+    }
+    if (rc == 0) {
+        rc = ext2_zones_settle(em);
+    }
+    return rc == -EUCLEAN ? refuse("the journal or the orphan file has a block twice") : rc;
 }
 
 /**
@@ -1456,7 +1672,7 @@ static int volume_read(struct ext2_mount *em, uint32_t flags, const char **why)
     }
     if (rc == 0) {
         extra_take(em, sb, why);
-        rc = groups_read(em);
+        rc = groups_read(em, why);
     }
     return rc;
 }
@@ -1465,28 +1681,47 @@ static int volume_read(struct ext2_mount *em, uint32_t flags, const char **why)
  * same tables and the same blocks for them. */
 static int volume_same(const struct ext2_mount *a, const struct ext2_mount *b)
 {
+    const struct jbd2_run *was, *is;
     uint32_t g, i;
 
     if (a->blocks != b->blocks || a->inodes != b->inodes || a->block_size != b->block_size ||
         a->bpg != b->bpg || a->ipg != b->ipg || a->inode_size != b->inode_size ||
-        a->first_data != b->first_data || a->groups != b->groups || a->log.used != b->log.used) {
+        a->first_data != b->first_data || a->desc_size != b->desc_size ||
+        a->journal_ino != b->journal_ino || a->orphan_ino != b->orphan_ino ||
+        a->zones.count != b->zones.count || a->log.used != b->log.used) {
         return 0;
     }
     for (g = 0; g < a->groups; g++) {
-        for (i = 0; i < 12; i += 4) {
-            if (ext2_le32(a->gd + g * 32 + i) != ext2_le32(b->gd + g * 32 + i)) {
+        for (i = EXT2_BLOCK_BITMAP; i <= EXT2_INODE_TABLE; i += 4) {
+            if (ext2_gd_place(a, g, (int)i) != ext2_gd_place(b, g, (int)i)) {
                 return 0;
             }
         }
     }
+    for (i = 0; i < a->zones.count; i++) {
+        was = jbd2_table_at(&a->zones, i);
+        is = jbd2_table_at(&b->zones, i);
+        if (was->phys != is->phys || was->count != is->count || was->block != is->block) {
+            return 0;
+        }
+    }
     return 1;
+}
+
+/** Free `em`, a record that only reads a volume (`volume_again`). */
+static void reading_free(struct ext2_mount *em)
+{
+    ext2_gds_free(em);
+    jbd2_table_free(&em->zones);
+    kfree(em);
 }
 
 /**
  * Read again what a volume with a journal has of its state, its features and
  * its free counts, for a mount that has only read it and is to write: an
  * `e2fsck` of a root mounted read-only may have changed them. The volume is
- * read into a record of its own, since readers use the one there is. 0, with a
+ * read into a record of its own, and what may differ copied from it, since
+ * readers use the one there is, whose tables stand where they stood. 0, with a
  * reason to go on reading only in `*why`, or NULL; -EUCLEAN, logged, for
  * another volume than the one that was mounted, or one with a journal to
  * replay, which cannot be done under the nodes in memory; or -errno.
@@ -1494,16 +1729,23 @@ static int volume_same(const struct ext2_mount *a, const struct ext2_mount *b)
 static int volume_again(struct ext2_mount *em, const char **why)
 {
     struct ext2_mount *now = kzalloc(sizeof(*now));
+    uint32_t i;
     int rc;
 
     if (!now) {
         return -ENOMEM;
     }
+#ifdef RACH2_LOCKDEP
+    now->lockdep_depth = em->lockdep_depth;
+#endif
     ext2_em_locks_init(now);
     now->dev = em->dev;
     now->mnt = em->mnt;
     now->errors = em->errors;
     rc = volume_read(now, 0, why);
+    if (rc == 0) {
+        rc = zones_inodes(now, why);
+    }
     if (rc == 0 && (!volume_same(em, now) || (now->incompat & EXT2_INCOMPAT_RECOVER))) {
         klog(KLOG_WARN, "ext2", "remount: the volume changed since it was mounted");
         rc = -EUCLEAN;
@@ -1515,10 +1757,12 @@ static int volume_again(struct ext2_mount *em, const char **why)
         em->ro_compat = now->ro_compat;
         em->free_blocks = now->free_blocks;
         em->free_inodes = now->free_inodes;
-        k_memcpy(em->gd, now->gd, em->groups * 33);
+        em->csum = now->csum;
+        for (i = 0; em->gd[i]; i++) {
+            k_memcpy(em->gd[i], now->gd[i], sizeof(*em->gd[i]));
+        }
     }
-    kfree(now->gd);
-    kfree(now);
+    reading_free(now);
     return rc;
 }
 
@@ -1684,6 +1928,9 @@ static int ext2_mount_on(struct ext2_mount *em, struct vfs_mount *mnt, block_dev
     if (rc == 0 && em->log.used) {
         rc = journal_mount(em, flags, &why);
     }
+    if (rc == 0) {
+        rc = zones_inodes(em, &why);
+    }
     if (rc != 0) {
         return rc;
     }
@@ -1706,8 +1953,8 @@ static int ext2_mount_on(struct ext2_mount *em, struct vfs_mount *mnt, block_dev
     }
     mnt->root = root;
     mnt->sb_renames = em->log.used ? VFS_RENAMES_WHOLE : VFS_RENAMES_PLAIN;
-    klog(KLOG_INFO, "ext2", "mounted: %d blocks of %d, %d inodes, %d groups%s", (int)em->blocks,
-         (int)em->block_size, (int)em->inodes, (int)em->groups,
+    klog(KLOG_INFO, "ext2", "mounted: %lu blocks of %d, %d inodes, %d groups%s",
+         (unsigned long)em->blocks, (int)em->block_size, (int)em->inodes, (int)em->groups,
          em->mode == EXT2_MODE_RW ? "" : ", read-only");
     return 0;
 }

@@ -117,18 +117,12 @@ static int log_map(void *arg, uint32_t block, uint64_t *phys, uint32_t *count)
 }
 
 /** The `owned` of `struct jbd2_inode`: whether a table of the volume lies in
- * the `count` blocks from `phys` on, all below 2^32. */
+ * the `count` blocks from `phys` on. */
 static int log_owned(void *arg, uint64_t phys, uint32_t count)
 {
     const struct log_file *file = arg;
-    uint32_t i;
 
-    for (i = 0; i < count; i++) {
-        if (!ext2_data_block_ok(file->em, (uint32_t)phys + i)) {
-            return 1;
-        }
-    }
-    return 0;
+    return !ext2_run_ok(file->em, file->n->ino, phys, count);
 }
 
 /** The `read` of `struct jbd2_volume`, past the cache. */

@@ -61,20 +61,19 @@ static uint32_t sum_without(uint32_t seed, const uint8_t *p, uint32_t size, uint
 /* ---- tables ---- */
 
 /** The page of records that holds record `i`, whose page is there. */
-static struct jbd2_run *table_leaf(const struct jbd2_table *t, uint32_t i)
+static struct jbd2_run *run_leaf(const struct jbd2_table *t, uint32_t i)
 {
     return t->root[i / TABLE_RUNS / TABLE_LEAVES][i / TABLE_RUNS % TABLE_LEAVES];
 }
 
-/** Record `i` of the table, below its count. */
-static struct jbd2_run *table_at(const struct jbd2_table *t, uint32_t i)
+struct jbd2_run *jbd2_table_at(const struct jbd2_table *t, uint32_t i)
 {
-    return &table_leaf(t, i)[i % TABLE_RUNS];
+    return &run_leaf(t, i)[i % TABLE_RUNS];
 }
 
 /** A page of zeros for the table while it has fewer than `most`: 0, -EFBIG or
  * -ENOMEM. */
-static int table_page(struct jbd2_table *t, uint32_t most, void **page)
+static int run_page(struct jbd2_table *t, uint32_t most, void **page)
 {
     if (t->pages >= most) {
         return -EFBIG;
@@ -88,9 +87,7 @@ static int table_page(struct jbd2_table *t, uint32_t most, void **page)
     return 0;
 }
 
-/** Add a record at the end of a table of at most `most` pages: 0, -EFBIG when
- * it is full, or -ENOMEM. */
-static int table_add(struct jbd2_table *t, const struct jbd2_run *run, uint32_t most)
+int jbd2_table_add(struct jbd2_table *t, const struct jbd2_run *run, uint32_t most)
 {
     uint32_t leaf = t->count / TABLE_RUNS;
     void *page;
@@ -100,33 +97,32 @@ static int table_add(struct jbd2_table *t, const struct jbd2_run *run, uint32_t 
         return -EFBIG;
     }
     if (t->root == NULL) {
-        rc = table_page(t, most, &page);
+        rc = run_page(t, most, &page);
         if (rc != 0) {
             return rc;
         }
         t->root = page;
     }
     if (t->root[leaf / TABLE_LEAVES] == NULL) {
-        rc = table_page(t, most, &page);
+        rc = run_page(t, most, &page);
         if (rc != 0) {
             return rc;
         }
         t->root[leaf / TABLE_LEAVES] = page;
     }
     if (t->root[leaf / TABLE_LEAVES][leaf % TABLE_LEAVES] == NULL) {
-        rc = table_page(t, most, &page);
+        rc = run_page(t, most, &page);
         if (rc != 0) {
             return rc;
         }
         t->root[leaf / TABLE_LEAVES][leaf % TABLE_LEAVES] = page;
     }
-    *table_at(t, t->count) = *run;
+    *jbd2_table_at(t, t->count) = *run;
     t->count++;
     return 0;
 }
 
-/** Give back the table's pages and leave it empty. */
-static void table_free(struct jbd2_table *t)
+void jbd2_table_free(struct jbd2_table *t)
 {
     uint32_t i, k;
 
@@ -152,31 +148,30 @@ static int run_before(const struct jbd2_run *a, const struct jbd2_run *b)
  * of its children comes after it. */
 static void table_sift(struct jbd2_table *t, uint32_t i, uint32_t count)
 {
-    struct jbd2_run moved = *table_at(t, i);
+    struct jbd2_run moved = *jbd2_table_at(t, i);
     uint32_t child;
 
     while (i < count / 2) {
         child = 2 * i + 1;
-        if (child + 1 < count && run_before(table_at(t, child), table_at(t, child + 1))) {
+        if (child + 1 < count && run_before(jbd2_table_at(t, child), jbd2_table_at(t, child + 1))) {
             child++;
         }
-        if (!run_before(&moved, table_at(t, child))) {
+        if (!run_before(&moved, jbd2_table_at(t, child))) {
             break;
         }
-        *table_at(t, i) = *table_at(t, child);
+        *jbd2_table_at(t, i) = *jbd2_table_at(t, child);
         i = child;
     }
-    *table_at(t, i) = moved;
+    *jbd2_table_at(t, i) = moved;
 }
 
-/** Sort the table by place, then by block. A heap sort needs no memory, and no
- * order a disk can choose makes it slow. */
-static void table_sort(struct jbd2_table *t)
+/* A heap sort, which no order a disk can choose makes slow. */
+void jbd2_table_sort(struct jbd2_table *t)
 {
     struct jbd2_run last;
     uint32_t i;
 
-    for (i = 1; i < t->count && !run_before(table_at(t, i), table_at(t, i - 1)); i++) {
+    for (i = 1; i < t->count && !run_before(jbd2_table_at(t, i), jbd2_table_at(t, i - 1)); i++) {
     }
     if (i >= t->count) {
         return;
@@ -185,28 +180,26 @@ static void table_sort(struct jbd2_table *t)
         table_sift(t, i, t->count);
     }
     for (i = t->count; i-- > 1;) {
-        last = *table_at(t, i);
-        *table_at(t, i) = *table_at(t, 0);
-        *table_at(t, 0) = last;
+        last = *jbd2_table_at(t, i);
+        *jbd2_table_at(t, i) = *jbd2_table_at(t, 0);
+        *jbd2_table_at(t, 0) = last;
         table_sift(t, 0, i);
     }
 }
 
-/** The last record of a table sorted by place that lies at `phys` or before
- * it, or NULL. */
-static struct jbd2_run *table_find(const struct jbd2_table *t, uint64_t phys)
+struct jbd2_run *jbd2_table_find(const struct jbd2_table *t, uint64_t phys)
 {
     uint32_t low = 0, high = t->count, mid;
 
     while (low < high) {
         mid = low + (high - low) / 2;
-        if (table_at(t, mid)->phys <= phys) {
+        if (jbd2_table_at(t, mid)->phys <= phys) {
             low = mid + 1;
         } else {
             high = mid;
         }
     }
-    return low == 0 ? NULL : table_at(t, low - 1);
+    return low == 0 ? NULL : jbd2_table_at(t, low - 1);
 }
 
 /* ---- the journal's blocks ---- */
@@ -276,12 +269,12 @@ static int log_read_runs(struct jbd2_log *log, const struct jbd2_volume *vol,
         run.phys = phys;
         run.block = at;
         run.count = count;
-        rc = table_add(&log->by_block, &run, vol->pages / 2);
+        rc = jbd2_table_add(&log->by_block, &run, vol->pages / 2);
         if (rc != 0) {
             *why = "a journal in too many pieces";
             return rc;
         }
-        last = table_at(&log->by_block, log->by_block.count - 1);
+        last = jbd2_table_at(&log->by_block, log->by_block.count - 1);
     }
     return 0;
 }
@@ -294,16 +287,16 @@ static int log_sort_runs(struct jbd2_log *log, const struct jbd2_volume *vol, co
     int rc;
 
     for (i = 0; i < log->by_block.count; i++) {
-        rc = table_add(&log->by_phys, table_at(&log->by_block, i), vol->pages / 2);
+        rc = jbd2_table_add(&log->by_phys, jbd2_table_at(&log->by_block, i), vol->pages / 2);
         if (rc != 0) {
             *why = "a journal in too many pieces";
             return rc;
         }
     }
-    table_sort(&log->by_phys);
+    jbd2_table_sort(&log->by_phys);
     for (i = 1; i < log->by_phys.count; i++) {
-        last = table_at(&log->by_phys, i - 1);
-        run = table_at(&log->by_phys, i);
+        last = jbd2_table_at(&log->by_phys, i - 1);
+        run = jbd2_table_at(&log->by_phys, i);
         if (run->phys - last->phys < last->count) {
             *why = "a journal with a block twice";
             return -EUCLEAN;
@@ -348,8 +341,8 @@ int jbd2_log_open(struct jbd2_log *log, const struct jbd2_volume *vol, const str
 /** Give back the log's tables. */
 void jbd2_log_close(struct jbd2_log *log)
 {
-    table_free(&log->by_block);
-    table_free(&log->by_phys);
+    jbd2_table_free(&log->by_block);
+    jbd2_table_free(&log->by_phys);
     log->blocks = 0;
 }
 
@@ -364,13 +357,13 @@ uint32_t jbd2_log_block(const struct jbd2_log *log, uint32_t block, uint64_t *ph
     }
     while (high - low > 1) {
         mid = low + (high - low) / 2;
-        if (table_at(&log->by_block, mid)->block <= block) {
+        if (jbd2_table_at(&log->by_block, mid)->block <= block) {
             low = mid;
         } else {
             high = mid;
         }
     }
-    run = table_at(&log->by_block, low);
+    run = jbd2_table_at(&log->by_block, low);
     *phys = run->phys + (block - run->block);
     return run->count - (block - run->block);
 }
@@ -378,7 +371,7 @@ uint32_t jbd2_log_block(const struct jbd2_log *log, uint32_t block, uint64_t *ph
 /** Whether block `phys` of the volume is one of the journal's. */
 int jbd2_log_holds(const struct jbd2_log *log, uint64_t phys)
 {
-    const struct jbd2_run *run = table_find(&log->by_phys, phys);
+    const struct jbd2_run *run = jbd2_table_find(&log->by_phys, phys);
 
     return run != NULL && phys - run->phys < run->count;
 }
@@ -782,12 +775,12 @@ static void revokes_settle(struct jbd2_table *t)
 {
     uint32_t i, kept = 0;
 
-    table_sort(t);
+    jbd2_table_sort(t);
     for (i = 0; i < t->count; i++) {
-        if (kept > 0 && table_at(t, kept - 1)->phys == table_at(t, i)->phys) {
+        if (kept > 0 && jbd2_table_at(t, kept - 1)->phys == jbd2_table_at(t, i)->phys) {
             kept--;
         }
-        *table_at(t, kept) = *table_at(t, i);
+        *jbd2_table_at(t, kept) = *jbd2_table_at(t, i);
         kept++;
     }
     t->count = kept;
@@ -815,14 +808,14 @@ static int revokes_add(struct replay *r, uint32_t n)
         if (run.phys < r->vol->first || run.phys >= r->vol->blocks) {
             continue;
         }
-        rc = table_add(&r->revokes, &run, most);
+        rc = jbd2_table_add(&r->revokes, &run, most);
         if (rc == -EFBIG) {
             /* The room is used again only when half of it comes free, so
              * that the sorting stays in proportion to the records. */
             before = r->revokes.count;
             revokes_settle(&r->revokes);
             if (before > 0 && r->revokes.count <= before / 2) {
-                rc = table_add(&r->revokes, &run, most);
+                rc = jbd2_table_add(&r->revokes, &run, most);
             }
         }
         if (rc != 0) {
@@ -837,7 +830,7 @@ static int revokes_add(struct replay *r, uint32_t n)
  * one. */
 static int revoked(const struct replay *r, uint64_t blk, uint32_t n)
 {
-    const struct jbd2_run *run = table_find(&r->revokes, blk);
+    const struct jbd2_run *run = jbd2_table_find(&r->revokes, blk);
 
     return run != NULL && run->phys == blk && run->block >= n;
 }
@@ -990,7 +983,7 @@ static void replay_free(struct replay *r)
         kfree_pages(r->window, r->window_pages);
     }
     kfree(r->crc_table);
-    table_free(&r->revokes);
+    jbd2_table_free(&r->revokes);
     kfree(r);
 }
 

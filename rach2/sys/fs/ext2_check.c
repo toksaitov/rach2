@@ -216,7 +216,7 @@ static uint32_t check_seen_bytes(const struct ext2_mount *em)
 /** The pages of the walk bitmap for the blocks of `em`. */
 static uint32_t check_walk_pages(const struct ext2_mount *em)
 {
-    return (fat_walk_bytes(em->blocks) + PAGE_SIZE - 1u) / PAGE_SIZE;
+    return (fat_walk_bytes((uint32_t)em->blocks) + PAGE_SIZE - 1u) / PAGE_SIZE;
 }
 
 /** `size` bytes from the heap, zeroed, waited for while the heap refuses
@@ -242,7 +242,7 @@ static int check_walk_take(const struct ext2_mount *em, int *said)
 {
     int rc;
 
-    while (fat_walk_acquire(em->blocks) != 0) {
+    while (fat_walk_acquire((uint32_t)em->blocks) != 0) {
         rc = check_memory_wait(check_walk_pages(em), said);
         if (rc != 0) {
             return rc;
@@ -515,7 +515,7 @@ static int check_level(struct ext2_check *c, uint32_t ino, uint32_t b, int level
 static int check_attr(struct ext2_check *c, const struct ext2_node *n)
 {
     struct ext2_mount *em = c->em;
-    uint32_t b = n->file_acl, refs, i;
+    uint32_t b = (uint32_t)n->file_acl, refs, i;
     uint8_t raw[12];
     int rc;
 
@@ -747,9 +747,8 @@ static int check_unused(struct ext2_check *c, const struct ext2_node *n, int *un
         *unused = 1;
         return 0;
     }
-    rc =
-        ext2_read_bytes(em, READ_QUIET, 0,
-                        (uint64_t)ext2_le32(em->gd + g * 32 + 4) * em->block_size + at / 8, raw, 1);
+    rc = ext2_read_bytes(em, READ_QUIET, 0,
+                         ext2_gd_place(em, g, EXT2_INODE_BITMAP) * em->block_size + at / 8, raw, 1);
     if (rc != 0) {
         return rc;
     }
@@ -1301,9 +1300,9 @@ static int check_block_bitmaps(struct ext2_check *c, int repair)
         em->free_blocks = 0;
     }
     for (g = 0; g < em->groups; g++) {
-        uint8_t *gd = em->gd + g * 32;
-        uint64_t at = (uint64_t)ext2_le32(gd + 0) * em->block_size;
-        uint32_t lo = em->first_data + g * em->bpg;
+        uint8_t *gd = ext2_gd(em, g);
+        uint64_t at = ext2_gd_place(em, g, EXT2_BLOCK_BITMAP) * em->block_size;
+        uint32_t lo = (uint32_t)ext2_group_first(em, g);
         uint32_t free = 0;
         int changed = 0;
 
@@ -1344,7 +1343,7 @@ static int check_block_bitmaps(struct ext2_check *c, int repair)
                 return rc;
             }
         }
-        LE16_PUT(gd + 12, free);
+        ext2_gd_count_set(gd, EXT2_GD_FREE_BLOCKS, free);
         em->free_blocks += free;
     }
     return 0;
@@ -1404,11 +1403,12 @@ static int check_inodes(struct ext2_check *c)
 
     em->free_inodes = 0;
     for (g = 0; g < em->groups; g++) {
-        uint8_t *gd = em->gd + g * 32;
+        uint8_t *gd = ext2_gd(em, g);
         uint32_t free = 0;
 
-        rc = ext2_read_bytes(em, READ_QUIET, 0, (uint64_t)ext2_le32(gd + 4) * em->block_size,
-                             c->bitmap, em->block_size);
+        rc = ext2_read_bytes(em, READ_QUIET, 0,
+                             ext2_gd_place(em, g, EXT2_INODE_BITMAP) * em->block_size, c->bitmap,
+                             em->block_size);
         if (rc != 0) {
             return rc;
         }
@@ -1440,7 +1440,7 @@ static int check_inodes(struct ext2_check *c)
                 free++;
             }
         }
-        LE16_PUT(gd + 14, free);
+        ext2_gd_count_set(gd, EXT2_GD_FREE_INODES, free);
         em->free_inodes += free;
     }
     return 0;
@@ -1608,16 +1608,16 @@ static int check_inode_bits(struct ext2_check *c)
             g = (link->ino - 1) / em->ipg;
             at = (link->ino - 1) % em->ipg;
             rc = ext2_read_bytes(em, READ_QUIET, 0,
-                                 (uint64_t)ext2_le32(em->gd + g * 32 + 4) * em->block_size + at / 8,
+                                 ext2_gd_place(em, g, EXT2_INODE_BITMAP) * em->block_size + at / 8,
                                  &byte, 1);
             if (rc != 0) {
                 return rc;
             }
             byte = (uint8_t)(byte | (1u << (at & 7)));
             ext2_group_lock(em, g);
-            rc = ext2_write_bytes(
-                em, (uint64_t)ext2_le32(em->gd + g * 32 + 4) * em->block_size + at / 8, &byte, 1,
-                WRITE_THROUGH | WRITE_KIND(READ_BITMAP));
+            rc = ext2_write_bytes(em,
+                                  ext2_gd_place(em, g, EXT2_INODE_BITMAP) * em->block_size + at / 8,
+                                  &byte, 1, WRITE_THROUGH | WRITE_KIND(READ_BITMAP));
             ext2_group_unlock(em, g);
             if (rc != 0) {
                 return rc;
@@ -1818,14 +1818,16 @@ static int check_stopped(struct ext2_check *c, uint64_t free_blocks, uint64_t fr
 {
     struct ext2_mount *em = c->em;
     uint8_t state[2];
+    uint32_t g;
     int rc;
 
     em->free_blocks = free_blocks;
     em->free_inodes = free_inodes;
-    rc = ext2_read_bytes(em, READ_QUIET, 0, (uint64_t)(em->first_data + 1) * em->block_size, em->gd,
-                         em->groups * 32);
-    if (rc != 0) {
-        return rc;
+    for (g = 0; g < em->groups; g++) {
+        rc = ext2_read_bytes(em, READ_QUIET, 0, ext2_gd_at(em, g), ext2_gd(em, g), em->desc_size);
+        if (rc != 0) {
+            return rc;
+        }
     }
     if (c->fault_ino != 0) {
         klog(KLOG_WARN, "ext2", "check: inode %d: %s", (int)c->fault_ino, c->fault);
@@ -1858,18 +1860,17 @@ static int check_tree(struct ext2_check *c)
     int rc;
 
     for (g = 0; g < em->groups; g++) {
-        const uint8_t *gd = em->gd + g * 32;
-        uint32_t lo = em->first_data + g * em->bpg, b;
+        uint32_t lo = (uint32_t)ext2_group_first(em, g), b;
 
         if (ext2_has_super(em, g)) {
             for (b = lo; b <= lo + ext2_gd_blocks(em); b++) {
                 fat_walk_test_set(b);
             }
         }
-        fat_walk_test_set(ext2_le32(gd + 0));
-        fat_walk_test_set(ext2_le32(gd + 4));
+        fat_walk_test_set((uint32_t)ext2_gd_place(em, g, EXT2_BLOCK_BITMAP));
+        fat_walk_test_set((uint32_t)ext2_gd_place(em, g, EXT2_INODE_BITMAP));
         for (b = 0; b < ext2_inode_table_blocks(em); b++) {
-            fat_walk_test_set(ext2_le32(gd + 8) + b);
+            fat_walk_test_set((uint32_t)ext2_gd_place(em, g, EXT2_INODE_TABLE) + b);
         }
     }
     rc = 0;

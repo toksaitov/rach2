@@ -137,6 +137,24 @@ struct jbd2_table {
     uint32_t pages; /* the pages taken, those of pointers among them */
 };
 
+/** Record `i` of table `t`, below its count. */
+struct jbd2_run *jbd2_table_at(const struct jbd2_table *t, uint32_t i);
+
+/** Add a record at the end of a table of at most `most` pages: 0, -EFBIG when
+ * it is full, or -ENOMEM. */
+int jbd2_table_add(struct jbd2_table *t, const struct jbd2_run *run, uint32_t most);
+
+/** Sort the table by `phys`, then by `block`, whatever order the disk gave it,
+ * in time of `count` times its logarithm and with no memory. */
+void jbd2_table_sort(struct jbd2_table *t);
+
+/** The last record of a table so sorted that lies at `phys` or before it, or
+ * NULL. */
+struct jbd2_run *jbd2_table_find(const struct jbd2_table *t, uint64_t phys);
+
+/** Give back the table's pages and leave it empty. */
+void jbd2_table_free(struct jbd2_table *t);
+
 /* Where the journal lies: its runs in the file's order and in the disk's. */
 struct jbd2_log {
     struct jbd2_table by_block;

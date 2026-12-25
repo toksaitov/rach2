@@ -73,7 +73,7 @@ static int inside_read(struct ext2_mount *em, const struct ext2_node *n, int cha
 /** Hold the attribute block `b` of `n` for `use` into `m`, on a volume with a
  * journal (`ext2_meta_get_node`), with the damage its check found reported. 0
  * or -errno. */
-static int block_hold(struct ext2_mount *em, const struct ext2_node *n, uint32_t b, int use,
+static int block_hold(struct ext2_mount *em, const struct ext2_node *n, ext2_blk_t b, int use,
                       struct ext2_meta *m)
 {
     int rc = ext2_meta_get_node(em, META_ATTR, n, b, use, m);
@@ -109,7 +109,7 @@ static int block_read(struct ext2_mount *em, const struct ext2_node *n, struct a
             rc = ext2_meta_put(&m, 0);
         }
     } else {
-        rc = ext2_read_bytes(em, READ_ATTR, n->ino, (uint64_t)n->file_acl * em->block_size, p->raw,
+        rc = ext2_read_bytes(em, READ_ATTR, n->ino, n->file_acl * em->block_size, p->raw,
                              em->block_size);
     }
     if (rc == 0) {
@@ -130,8 +130,8 @@ static int place_judged(struct ext2_mount *em, const struct ext2_node *n,
     if (at->inside) {
         klog(KLOG_WARN, "ext2", "inode %d: the attributes inside it are malformed", (int)n->ino);
     } else {
-        klog(KLOG_WARN, "ext2", "inode %d: attribute block %d is malformed", (int)n->ino,
-             (int)n->file_acl);
+        klog(KLOG_WARN, "ext2", "inode %d: attribute block %lu is malformed", (int)n->ino,
+             (unsigned long)n->file_acl);
     }
     ext2_mark_error(em);
     return rc;
@@ -301,10 +301,11 @@ static int inside_write(struct ext2_mount *em, const struct ext2_node *n, const 
  * with the count of its blocks and, by what `c` made of the place inside, the
  * word that says whether attributes are there; its change time is the present.
  */
-static void change_note(const struct attr_change *c, uint32_t now)
+static void change_note(const struct attr_change *c, ext2_blk_t now)
 {
     struct ext2_node *n = c->n;
-    uint32_t each = c->em->block_size / 512, old = n->file_acl;
+    uint32_t each = c->em->block_size / 512;
+    ext2_blk_t old = n->file_acl;
 
     if (now != old) {
         EXT2_NODE_SET(n, file_acl, now);
@@ -348,7 +349,7 @@ static int feature_log(struct ext2_mount *em)
 
 /** Fill the attribute block `b` of `n` with `raw`, in the caller's handle, for
  * the use META_CHANGE or META_NEW. 0 or -errno. */
-static int block_log(struct ext2_mount *em, const struct ext2_node *n, uint32_t b,
+static int block_log(struct ext2_mount *em, const struct ext2_node *n, ext2_blk_t b,
                      const uint8_t *raw, int use)
 {
     struct ext2_meta m;
@@ -365,10 +366,11 @@ static int block_log(struct ext2_mount *em, const struct ext2_node *n, uint32_t 
  * in `*now` the block the inode is to name: the same when it is the inode's
  * alone, and else a new one or none, with the inode's reference to the old one
  * given back. 0, or -errno with nothing changed. */
-static int outside_log(const struct attr_change *c, uint32_t *now)
+static int outside_log(const struct attr_change *c, ext2_blk_t *now)
 {
     struct ext2_mount *em = c->em;
     const struct ext2_node *n = c->n;
+    uint32_t fresh = 0;
     int rc = 0;
 
     if (c->block == 1 && block_alone(&c->was)) {
@@ -376,10 +378,11 @@ static int outside_log(const struct attr_change *c, uint32_t *now)
     }
     *now = 0;
     if (c->block == 1) {
-        rc = ext2_alloc_block(em, n->file_acl, now);
+        rc = ext2_alloc_block(em, n->file_acl, &fresh);
         if (rc != 0) {
             return rc;
         }
+        *now = fresh;
         rc = block_log(em, n, *now, c->raw, META_NEW);
     }
     if (rc == 0 && n->file_acl) {
@@ -389,7 +392,7 @@ static int outside_log(const struct attr_change *c, uint32_t *now)
         }
     }
     if (rc != 0 && *now != 0) {
-        ext2_block_unwind(em, *now);
+        ext2_block_unwind(em, fresh);
     }
     return rc;
 }
@@ -405,7 +408,7 @@ static int change_log(const struct attr_change *c)
 {
     struct ext2_mount *em = c->em;
     struct ext2_node *n = c->n;
-    uint32_t now = n->file_acl;
+    ext2_blk_t now = n->file_acl;
     int rc;
 
     if (!ext2_admits(em)) {
@@ -471,10 +474,10 @@ static int attr_feature(struct ext2_mount *em)
  * of another inode writes their block out between the two: the block is named
  * first, so that a value on its way there is then still inside too, where a
  * read finds it first. 0, or -errno with the node as it was. */
-static int change_store(const struct attr_change *c, uint32_t now)
+static int change_store(const struct attr_change *c, ext2_blk_t now)
 {
     struct ext2_node *n = c->n;
-    uint32_t old = n->file_acl;
+    ext2_blk_t old = n->file_acl;
     uint64_t blocks = n->blocks;
     int inside = n->attrs_inside, rc;
 
@@ -503,8 +506,8 @@ static int change_inplace(const struct attr_change *c)
     if (!rc)
         rc = attr_feature(em);
     if (!rc && c->block == 1)
-        rc = ext2_write_owned(em, n->ino, (uint64_t)n->file_acl * em->block_size, c->raw,
-                              em->block_size, WRITE_DURABLE | WRITE_KIND(READ_ATTR));
+        rc = ext2_write_owned(em, n->ino, n->file_acl * em->block_size, c->raw, em->block_size,
+                              WRITE_DURABLE | WRITE_KIND(READ_ATTR));
     return rc ? rc : change_store(c, n->file_acl);
 }
 
@@ -525,7 +528,8 @@ static int change_order(const struct attr_change *c)
 {
     struct ext2_mount *em = c->em;
     struct ext2_node *n = c->n;
-    uint32_t old = n->file_acl, fresh = 0;
+    ext2_blk_t old = n->file_acl;
+    uint32_t fresh = 0;
     int rc = ext2_assert_writable(em->mnt, em);
 
     if (!rc)
@@ -549,12 +553,11 @@ static int change_order(const struct attr_change *c)
         return rc;
     }
     if (old) {
-        uint32_t g = (old - em->first_data) / em->bpg;
+        uint32_t bit, g = ext2_group_of(em, old, &bit);
         ext2_group_fetch(em, old);
-        ext2_block_fetch(em, (uint64_t)old * em->block_size);
+        ext2_block_fetch(em, old * em->block_size);
         rc = ext2_attr_release(em, n->ino, old);
-        ext2_node_share(em, n, ext2_le32(em->gd + g * 32));
-        ext2_node_share(em, n, em->first_data + 1 + (g * 32) / em->block_size);
+        ext2_node_share_group(em, n, g, EXT2_BLOCK_BITMAP);
     }
     if (!rc)
         rc = ext2_em_write_out(em->mnt);
@@ -657,7 +660,7 @@ static int change_run(struct vfs_mount *mnt, struct ext2_node *n, int acl, int i
     if (em->journal) {
         ext2_block_fetch(em, ext2_inode_offset(em, n->ino));
         if (n->file_acl) {
-            ext2_block_fetch(em, (uint64_t)n->file_acl * em->block_size);
+            ext2_block_fetch(em, n->file_acl * em->block_size);
         }
     }
     rc = ext2_tx_begin(em, &tx, ATTR_ROOM, 1);
