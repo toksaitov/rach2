@@ -81,7 +81,7 @@ rm -rf clips data kit rach2 ref
 mkdir -p data clips
 from=$(awk -v d="$data" '$1 == d { print $2; exit }' /proc/mounts)
 if [ -z "$from" ]; then
-    mount -t ext2 -o ro "$data" data || fail "$data would not mount read-only"
+    mount -t ext4,ext3,ext2 -o ro "$data" data || fail "$data would not mount read-only"
     mounted=$here/data
     from=$here/data
 fi

@@ -93,7 +93,7 @@ at=$(machine "awk -v d=$data '{
         if (\$(i + 2) == d && \$4 == \"/\" && \$6 ~ /^rw/) { print \$5; exit }
     }' /proc/self/mountinfo" < /dev/null) || refuse "the machine does not answer"
 if [ -z "$at" ]; then
-    machine "mkdir -p $own && { mount -t ext2 $data $own || { rmdir $own; exit 1; }; }" < /dev/null ||
+    machine "mkdir -p $own && { mount -t ext4,ext3,ext2 $data $own || { rmdir $own; exit 1; }; }" < /dev/null ||
         refuse "$data is not mounted for writing on the machine and would not mount"
     mounted=1 at=$own
 fi

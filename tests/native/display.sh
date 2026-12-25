@@ -189,7 +189,7 @@ case $check in
         from=$(awk -v d="$data" '$1 == d { print $2; exit }' /proc/mounts)
         if [ -z "$from" ]; then
             mkdir -p data
-            mount -t ext2 -o ro "$data" data || fail "$data would not mount read-only"
+            mount -t ext4,ext3,ext2 -o ro "$data" data || fail "$data would not mount read-only"
             mounted=$PWD/data from=$PWD/data
         fi
         [ -f "$from/kept" ] || fail "no kept file on $data"

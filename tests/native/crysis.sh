@@ -126,12 +126,12 @@ rw=$here/partition rw_made=0 rw_bound=0 probe_home='' probe_part='' part_rel=''
 say() { echo "crysis-case: $*"; }
 
 # mounted_at DIR MODE: whether /proc/mounts has a mount on DIR whose options
-# begin with MODE, rw or ro, and, for rw, whose type is ext2, as crysis.sh
-# of the root requires of /data.
+# begin with MODE, rw or ro, and, for rw, whose type is ext2, ext3 or ext4, as
+# crysis.sh of the root requires of /data.
 mounted_at()
 {
     awk -v dir="$1" -v mode="$2" '$2 == dir && $4 ~ "^" mode "(,|$)" &&
-        (mode == "ro" || $3 == "ext2") { ok = 1 } END { exit !ok }' /proc/mounts
+        (mode == "ro" || $3 ~ /^ext[234]$/) { ok = 1 } END { exit !ok }' /proc/mounts
 }
 
 # desktop_turn: the number of the last turn rach2-desktop's loop has
@@ -777,7 +777,7 @@ if [ "$ondata" = 1 ]; then
         fail "cannot read the first process's mount namespace"
     [ "$current_mountns" != "$parent_mountns" ] || fail "no private mount namespace"
     mount --make-rprivate / || fail "the namespace's mounts would not turn private"
-    awk -v dev="$data" '$1 == dev && $2 == "/data" && $3 == "ext2" && $4 ~ /(^|,)rw(,|$)/ {
+    awk -v dev="$data" '$1 == dev && $2 == "/data" && $3 ~ /^ext[234]$/ && $4 ~ /(^|,)rw(,|$)/ {
         ok = 1
     } END { exit !ok }' /proc/mounts || fail "$data is not mounted on /data"
     [ "$(stat -c %d "$private")" != "$(stat -c %d /data)" ] ||
@@ -815,9 +815,9 @@ bound=1
 # The workspace is root's and closed; the desktop account, which runs the
 # game, must pass through /data to reach /data/crysis.
 chmod 0755 /data || fail "/data would not open to the desktop account"
-mounted_at /data rw || fail "the workspace is not a writable ext2 file system"
+mounted_at /data rw || fail "the workspace is not on a writable ext2, ext3 or ext4 file system"
 if [ "$ondata" = 0 ]; then
-    mount -t ext2 -o ro "$data" "$owner" || fail "$data would not mount read-only on $owner"
+    mount -t ext4,ext3,ext2 -o ro "$data" "$owner" || fail "$data would not mount read-only on $owner"
     mounted=1
 fi
 mounted_at "$owner" ro || fail "$owner is not read-only"
