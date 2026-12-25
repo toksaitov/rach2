@@ -20,6 +20,7 @@
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../fuse/core/wire.h"
@@ -717,10 +718,21 @@ static void retire(const char *path)
     check(rmdir(path) == 0, path);
 }
 
+/** The number of periods in which the group ran its whole cpu.max. */
+static long long throttles(const char *path)
+{
+    char file[256];
+
+    snprintf(file, sizeof(file), "%s/cpu.stat", path);
+    return number(file, "nr_throttled ");
+}
+
 /** Run a spinner in each of two groups, once both say they are placed,
- * until the second has run `usec` by the kernel's count, and return the
- * first's run time then; both must spin until the SIGKILL that ends them. */
-static long long race(const char *a, long cpu_a, const char *b, long cpu_b, long long usec)
+ * until the second has run `usec` by the kernel's count and, when `capped`
+ * is set, the first has been throttled, and return the first's run time
+ * then; both must spin until the SIGKILL that ends them. */
+static long long race(const char *a, long cpu_a, const char *b, long cpu_b, long long usec,
+                      int capped)
 {
     pid_t pa, pb, ids[2];
     long long ua;
@@ -733,7 +745,7 @@ static long long race(const char *a, long cpu_a, const char *b, long cpu_b, long
     close(ready[1]);
     ready_fd = -1;
     wait_ready(ready[0], ids, 2, "both spinners say they are placed");
-    while (usage(b) < usec) {
+    while (usage(b) < usec || (capped && throttles(a) == 0)) {
         usleep(20000);
     }
     ua = usage(a);
@@ -749,11 +761,15 @@ static long long race(const char *a, long cpu_a, const char *b, long cpu_b, long
 }
 
 /** The CPU controller takes its settings, shares a processor by
- * cpu.weight and cpu.idle, and caps a group's time by cpu.max. */
+ * cpu.weight and cpu.idle, and caps a group's time by cpu.max. The cap is
+ * judged by the periods the kernel counted and not by the time of the group
+ * beside it, which a busy host takes from that group alone: what the host
+ * takes of a capped group's processor, the group makes up from its quota. */
 static void check_cpu(void)
 {
     char buf[64];
-    long long a, b;
+    long long a, b, periods, throttled;
+    struct timespec t0, t1;
 
     group(CG "/c1");
     get(CG "/c1/cpu.weight", buf, sizeof(buf));
@@ -775,7 +791,7 @@ static void check_cpu(void)
 
     group_with(CG "/w1", "cpu.weight", "100\n");
     group_with(CG "/w3", "cpu.weight", "300\n");
-    a = race(CG "/w1", 0, CG "/w3", 0, 1500000);
+    a = race(CG "/w1", 0, CG "/w3", 0, 1500000, 0);
     b = usage(CG "/w3");
     check(a * 2 < b && a * 9 > b * 2, "weight 300 runs three times as long as weight 100");
     retire(CG "/w1");
@@ -784,7 +800,7 @@ static void check_cpu(void)
 
     group_with(CG "/idle", "cpu.idle", "1\n");
     group(CG "/busy");
-    a = race(CG "/idle", 0, CG "/busy", 0, 1000000);
+    a = race(CG "/idle", 0, CG "/busy", 0, 1000000, 0);
     b = usage(CG "/busy");
     check(a * 10 < b, "an idle group yields the processor");
     retire(CG "/idle");
@@ -793,12 +809,23 @@ static void check_cpu(void)
 
     group_with(CG "/cap", "cpu.max", "20000 100000\n");
     group(CG "/free");
-    a = race(CG "/cap", -1, CG "/free", -1, 1000000);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    race(CG "/cap", -1, CG "/free", -1, 1000000, 1);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    a = usage(CG "/cap");
     b = usage(CG "/free");
-    check(a * 10 < b * 4 && a * 10 > b, "cpu.max holds a group to a fifth of a processor");
+    periods = number(CG "/cap/cpu.stat", "nr_periods ");
+    throttled = throttles(CG "/cap");
+    dprintf(1, "limits: cpu.max %lld:%lld, %lld periods, %lld throttled\n", a, b, periods,
+            throttled);
+    check(a * 10 > b && a >= throttled * 20000, "a capped group gets its quota");
+    /* One more period is under way, and a tick overruns its quota. */
+    check(a <= (periods + 2) * 20000, "cpu.max holds a group to its quota in each period");
+    check((periods - 2) * 100000 <=
+              (t1.tv_sec - t0.tv_sec) * 1000000LL + (t1.tv_nsec - t0.tv_nsec) / 1000,
+          "a period of cpu.max is as long as it was set");
     retire(CG "/cap");
     retire(CG "/free");
-    dprintf(1, "limits: cpu.max %lld:%lld\n", a, b);
 }
 
 /** Take a signal: count it. */
