@@ -434,6 +434,15 @@ uint64_t bcache_dirtied(block_device_t *dev, uint64_t block)
     return 0;
 }
 
+/** Return 0, left as it is: no block waits to be written, as
+ * `bcache_dirtied` says. */
+int bcache_settle(struct bbuf *b, uint64_t dirtied)
+{
+    (void)b;
+    (void)dirtied;
+    return 0;
+}
+
 /** Return 0: the device has every name, as `bcache_dirtied` says. */
 uint64_t bcache_entry_pending(block_device_t *dev, uint64_t upto, uint64_t *block)
 {
