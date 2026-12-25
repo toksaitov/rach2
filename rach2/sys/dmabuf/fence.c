@@ -361,15 +361,14 @@ struct fence_array {
     struct array_cb *callbacks;
 };
 
-/** Release an array, withdrawing callbacks before freeing their storage. */
+/** Release an array. None of its callbacks is linked or runs, since each
+ * has a reference until its end (`array_done`). */
 static void array_release(struct dma_fence *f)
 {
     struct fence_array *a = (struct fence_array *)f;
     uint32_t i;
-    for (i = 0; i < a->count; i++) {
-        dma_fence_remove_callback(a->fences[i], &a->callbacks[i].cb);
+    for (i = 0; i < a->count; i++)
         dma_fence_put(a->fences[i]);
-    }
     kfree(a->callbacks);
     kfree(a->fences);
     kfree(a);
@@ -390,7 +389,8 @@ static const char *array_timeline_name(struct dma_fence *f)
 }
 
 /** Carry a child's error and complete the array after its last child,
- * whose callbacks may run on several processors at once. */
+ * whose callbacks may run on several processors at once, and let go of the
+ * callback's reference to the array, which may free it with `cb`. */
 static void array_done(struct dma_fence *f, struct dma_fence_cb *cb)
 {
     struct fence_array *a = ((struct array_cb *)cb)->array;
@@ -398,14 +398,16 @@ static void array_done(struct dma_fence *f, struct dma_fence_cb *cb)
         dma_fence_set_error(&a->base, f->error);
     if (fence_ref_put(&a->pending))
         dma_fence_signal(&a->base);
+    dma_fence_put(&a->base);
 }
 
 /**
  * Add a callback to each fence of the array, the first time its signal is
  * asked for, as Linux's dma_fence_array_enable_signaling
  * (dma-fence-array.c:70-87): an array made and only queried, or dropped,
- * enables none of its fences. Returns 1; the last fence found signalled
- * signals the array.
+ * enables none of its fences. Each callback has a reference to the array,
+ * as there, so that an array its holders let go lasts until its fences have
+ * signalled. Returns 1; the last fence found signalled signals the array.
  */
 static int array_enable_signaling(struct dma_fence *f)
 {
@@ -414,6 +416,7 @@ static int array_enable_signaling(struct dma_fence *f)
     a->pending = a->count;
     for (i = 0; i < a->count; i++) {
         a->callbacks[i].array = a;
+        dma_fence_get(f);
         if (dma_fence_add_callback(a->fences[i], &a->callbacks[i].cb, array_done))
             array_done(a->fences[i], &a->callbacks[i].cb);
     }

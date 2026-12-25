@@ -386,6 +386,58 @@ static void enable_cases(void)
     dma_fence_put(setup_gpu);
     setup_gpu = NULL;
 }
+/* The spinlocks' hook (compat/spinlock_host.c): another processor's turn just
+ * before a lock is taken. */
+extern void (*host_spin_hook)(struct spinlock *lock);
+/* The array that `let_go` has the other processor put. */
+static struct dma_fence *held_array;
+
+/** The array's last holder on another processor lets it go as the last
+ * child's callback comes to signal it. */
+static void let_go(struct spinlock *lock)
+{
+    if (lock != &held_array->lock)
+        return;
+    host_spin_hook = NULL;
+    CHECK(held_array->refs == 2, "a callback under way holds its array");
+    if (held_array->refs == 2)
+        dma_fence_put(held_array);
+}
+
+/**
+ * An array whose last holder lets it go while the last child's callback is
+ * between its count and the array's signal lasts until that callback's end,
+ * and is freed once: the callback has a reference, as Linux's. One that is
+ * let go before its children have signalled is freed by the last of them.
+ */
+static void held_cases(void)
+{
+    uint64_t context = dma_fence_context_alloc(2);
+    struct dma_fence *x = new_fence(context, 1), *y = new_fence(context + 1, 1), *inputs[2];
+    inputs[0] = x;
+    inputs[1] = y;
+    held_array = dma_fence_merge(inputs, 2);
+    dma_fence_enable_sw_signaling(held_array);
+    dma_fence_signal(x);
+    host_spin_hook = let_go;
+    dma_fence_signal(y);
+    CHECK(!host_spin_hook, "the array's holder let it go before its signal");
+    CHECK(x->refs == 1 && y->refs == 1, "the array is freed once, with its children's references");
+    dma_fence_put(x);
+    dma_fence_put(y);
+    inputs[0] = x = new_fence(context, 2);
+    inputs[1] = y = new_fence(context + 1, 2);
+    held_array = dma_fence_merge(inputs, 2);
+    dma_fence_enable_sw_signaling(held_array);
+    dma_fence_put(held_array);
+    dma_fence_signal(y);
+    CHECK(x->refs == 2 && y->refs == 2, "an array let go lasts while a child is pending");
+    dma_fence_signal(x);
+    CHECK(x->refs == 1 && y->refs == 1, "the last child frees it");
+    dma_fence_put(x);
+    dma_fence_put(y);
+    held_array = NULL;
+}
 /** Test merge flattening, duplicate timelines, errors and callback teardown. */
 static void merge_cases(void)
 {
@@ -827,6 +879,7 @@ int main(int argc, char **argv)
     fence_cases();
     interrupt_cases();
     enable_cases();
+    held_cases();
     merge_cases();
     buffer_cases();
     sync_cases();
