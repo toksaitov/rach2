@@ -62,6 +62,7 @@ The programs os-simple or the recovery image stages that os-real does not, with 
 | `cp` | [busybox-coreutils(1)](man1/busybox-coreutils.1) | in-house |  |
 | `dhcpc` | [dhcpc(8)](man8/dhcpc.8) | in-house |  |
 | `diskctl` | [diskctl(8)](man8/diskctl.8) | in-house | in-house |
+| `dumpe2fs` | [dumpe2fs(8)](man8/dumpe2fs.8) |  | e2fsprogs |
 | `e2fsck` | [e2fsck(8)](man8/e2fsck.8) |  | e2fsprogs |
 | `echo` | [busybox-coreutils(1)](man1/busybox-coreutils.1) | in-house |  |
 | `false` | [busybox-coreutils(1)](man1/busybox-coreutils.1) | in-house |  |
@@ -88,6 +89,7 @@ The programs os-simple or the recovery image stages that os-real does not, with 
 | `rm` | [busybox-coreutils(1)](man1/busybox-coreutils.1) | in-house |  |
 | `touch` | [busybox-coreutils(1)](man1/busybox-coreutils.1) | in-house |  |
 | `true` | [busybox-coreutils(1)](man1/busybox-coreutils.1) | in-house |  |
+| `tune2fs` | [tune2fs(8)](man8/tune2fs.8) |  | e2fsprogs |
 | `yes` | [busybox-coreutils(1)](man1/busybox-coreutils.1) | in-house |  |
 
 ### BusyBox applets
