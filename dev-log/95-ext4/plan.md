@@ -607,6 +607,7 @@ Memory and FUSE:
 * A write to a file in memory for which the kernel has no memory left gets `ENOSPC`, and a store into its mapping `SIGBUS`, where Linux gives `ENOMEM` and waits. The installed system has it.
 * A signal that a program handles ends its call on a FUSE mount with `EINTR`, a `stat` too, when the program that serves the mount has not yet read the request. On Linux only a signal that ends the program does. The installed system has it.
 * On a machine of 1 GiB the kernel's heap has 256 MiB of addresses, of which the cache of the disks keeps at least 64. Once the rest is taken, by some 147 MiB of data that waits in local sockets for instance, a send gets `ENOBUFS` with most of the memory free, where Linux takes any free page. The installed system has it.
+* The rule that ends a program once swap is nearly full, at 90% of its slots, takes the free count under a watermark in the same second as the sign that memory is short, where `systemd-oomd`, whose limit it follows, asks for 90% of the memory used as well. The installed system has it.
 
 Paths and other programs:
 
