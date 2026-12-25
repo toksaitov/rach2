@@ -17,7 +17,9 @@
  * device before the sync but what an eviction or a removal writes, so the
  * stops fall among the sync's writes, in the order the cache keeps; no
  * stop must keep a name, since a name is owed only once a sync or an
- * fsync ends.
+ * fsync ends. Every sequence changes blocks that wait for others, so its
+ * sync makes two writes or more, and one with fewer has no stop between
+ * them to judge and fails.
  */
 static void async_matrix_rows(void)
 {
@@ -38,6 +40,10 @@ static void async_matrix_rows(void)
         check(sequences[i].run() == 0 && OPS->sync(&mnt) == 0,
               "a sequence of the write-back matrix runs and syncs");
         n = writes_made;
+        if (n < 2) {
+            printf("  '%s' made %d writes\n", sequences[i].name, n);
+        }
+        check(n >= 2, "with writes to stop between");
         check(unmount_rw() == 0 && e2fsck_clean(wimg),
               "and its volume unmounts clean on a mount that writes back");
         for (k = 1; k <= n; k++) {
@@ -191,8 +197,9 @@ static void flush_row_end(void)
  * The flushes of a sync of 64 directories and 64 files made in the root: one
  * between each two levels of the orders the operations made, the new
  * directories' blocks, the root's inode, the new inodes and the root's
- * entries, and one at its end, 4 in all, where a flush for each block that
- * waits makes 197. Linux's ext4 driver, mounting the volume without a
+ * entries, and one at its end, 4 in all. A flush for each block that waits
+ * makes 197, and fewer than 4 leave a level written before the one it waits
+ * for is on the medium. Linux's ext4 driver, mounting the volume without a
  * journal, sends one flush for the sync and keeps no order across a crash.
  * The flushes are printed, as `ext2-flush: result:`.
  */
@@ -212,7 +219,7 @@ static void async_flush_row(void)
         check(rc == 0 && OPS->sync(&mnt) == 0, "64 mkdirs and 64 creates sync");
         sent = flushes_sent - sent;
         printf("ext2-flush: result: the sync of 64 mkdirs and 64 creates sent %d flushes\n", sent);
-        check(sent <= 4,
+        check(sent == 4,
               "and the sync sends one flush for each level of its orders and one at its end");
     }
     flush_row_end();
