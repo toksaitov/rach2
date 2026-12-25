@@ -13,6 +13,7 @@
  * host-deps: tests/host/compat/fd_flat.c
  * host-deps: rach2/sys/network/socket/sockfilter.c rach2/sys/tick.c
  * host-deps: tests/host/compat/ip_tx_none.c
+ * host-deps: tests/host/compat/fown_none.c
  * host-cflags: -Wno-int-to-pointer-cast
  *
  * User pointers are offsets in an arena, preserving the 32-bit syscall ABI
@@ -364,6 +365,29 @@ void socket_unlock(struct socket *s)
     (void)s;
     CHECK(owner == thread, "a call lets go of a socket it does not have");
     owner = 0;
+}
+
+/** Fail the row: none reads a stream with MSG_OOB. */
+int socket_tcp_oob(struct socket *s, int peek, uint8_t *byte)
+{
+    (void)s;
+    (void)peek;
+    (void)byte;
+    CHECK(0, "no row reads an urgent byte");
+    return -EINVAL;
+}
+
+/** No stream here has an urgent byte, at which a signal is looked for. */
+int signal_pending(void)
+{
+    return 0;
+}
+
+/** Nothing: no row gives a socket an owner. */
+void socket_set_owner(struct socket *s, struct fown *owner)
+{
+    (void)s;
+    (void)owner;
 }
 
 /** Answer that a stream has nothing queued. */

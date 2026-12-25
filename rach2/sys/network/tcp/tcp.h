@@ -24,6 +24,15 @@
 #define TCP_ACK 0x10
 #define TCP_URG 0x20
 
+/* The states of the peer's urgent byte (`urg_state` in struct tcb), Linux's
+ * TCP_URG_NOTYET, TCP_URG_VALID and TCP_URG_READ: none, or none the reader has
+ * not passed; named by a pointer and still to come; here, for MSG_OOB; and
+ * taken by MSG_OOB, its place in the stream still ahead of the reader. */
+#define TCP_URG_NONE  0
+#define TCP_URG_AHEAD 1
+#define TCP_URG_HERE  2
+#define TCP_URG_TAKEN 3
+
 /* The header without options, and the largest segment either side sends:
  * a card's largest MTU, 1500 bytes, less 40 bytes of IPv4 and TCP headers.
  * A SYN offers its interface's MTU less the headers, at most this, and a
@@ -289,6 +298,11 @@ struct tcb {
     uint32_t iss;
     uint32_t snd_una; /* oldest unacknowledged sequence number  */
     uint32_t snd_nxt; /* next sequence number to send           */
+    /* The number after the last urgent byte sent or queued, Linux's snd_up.
+     * It equals `snd_una` when nothing urgent is unacknowledged, and moves
+     * with it then; otherwise the connection is in urgent mode, and each
+     * segment that starts before it says so (`tcp_put_urgent`). */
+    uint32_t snd_up;
     uint32_t snd_wnd; /* remote's receive window, in bytes      */
     /* The largest window the remote has offered, as Linux's max_window. */
     uint32_t snd_wnd_max;
@@ -382,6 +396,16 @@ struct tcb {
     uint32_t recv_seg_cap;   /* entries of `recv_seg_heap`; 0 while unused */
     uint32_t *recv_seg_heap; /* the table on the heap, or NULL */
     uint32_t recv_seg_end[TCP_RECV_SEGS];
+
+    /* The peer's urgent byte, one at most, the last its urgent pointers
+     * named: `urg_state`, a TCP_URG_ state, where the byte stands in the
+     * receive ring, a count like `recv_tail` and past it until its data
+     * comes, and, once it has come, its value. The byte stays in the ring
+     * among the others, and a read passes over it there (`stream_readv`).
+     * Linux's urg_seq and urg_data. */
+    uint8_t urg_state;
+    uint8_t urg_byte;
+    uint32_t urg_at;
 
     int fin_received; /* the peer's FIN was taken: a read sees the end */
     int fin_pending;  /* a close or shutdown asked for a FIN after the data */
@@ -598,6 +622,20 @@ struct tcb {
     uint32_t inode;
 };
 
+/* `tcp_mark_from`'s answer for no mark, past every count of queued bytes. */
+#define TCP_NO_MARK 0xFFFFFFFFu
+
+/** The bytes from the count `at` in the receive ring of `tcb`, its `recv_head`
+ * or one past it, to the peer's urgent byte, whose place in the stream is the
+ * mark: 0 when `at` is at the mark, TCP_NO_MARK when no urgent byte is there or
+ * further on. The caller has the socket. */
+static __inline__ uint32_t tcp_mark_from(const struct tcb *tcb, uint32_t at)
+{
+    uint32_t ahead = tcb->urg_at - at;
+
+    return tcb->urg_state != TCP_URG_NONE && (int32_t)ahead >= 0 ? ahead : TCP_NO_MARK;
+}
+
 /*
  * The /proc/sys/net/ipv4 settings: tcp_keepalive_time and
  * tcp_keepalive_intvl in seconds, of either sign, a time of 0 or less
@@ -769,17 +807,29 @@ int tcp_connect(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port);
  * SYN_RCVD, which can send once it is established. */
 #define TCP_SEND_CONNECTING (-2)
 
+/* What a send makes of its last byte (`tcp_send`): nothing; the urgent one,
+ * for the end of a message sent with MSG_OOB; or the urgent one only when the
+ * send queues less than it was given, for an earlier part of such a message,
+ * whose end is then where the send stopped, as Linux's tcp_push marks what a
+ * send has queued when it must wait or return. */
+#define TCP_SEND_PLAIN        0
+#define TCP_SEND_URGENT       1
+#define TCP_SEND_URGENT_SHORT 2
+
 /**
  * Queue up to `len` bytes of the user buffer `buf` on the send ring of `sock`'s
  * connection, and send what the windows allow; the bytes stay in the ring until
- * they are acknowledged. Returns the bytes queued, fewer when the ring has less
- * room or a page of `buf` cannot be read, 0 when the ring is full,
- * TCP_SEND_CONNECTING for a connection in SYN_SENT or SYN_RCVD, -EFAULT when no
- * byte of `buf` can be read, or -1 for a socket with no connection, a negative
- * `len`, or a connection in another state than ESTABLISHED or CLOSE_WAIT or
- * whose sending half is shut. The caller may sleep.
+ * they are acknowledged. `urgent`, a TCP_SEND_ value, says whether the last
+ * byte queued is the urgent one, which the segments then point at
+ * (`tcp_put_urgent`) and Nagle's algorithm and a cork do not hold. Returns the
+ * bytes queued, fewer when the ring has less room or a page of `buf` cannot be
+ * read, 0 when the ring is full, TCP_SEND_CONNECTING for a connection in
+ * SYN_SENT or SYN_RCVD, -EFAULT when no byte of `buf` can be read, or -1 for a
+ * socket with no connection, a negative `len`, or a connection in another state
+ * than ESTABLISHED or CLOSE_WAIT or whose sending half is shut. The caller may
+ * sleep.
  */
-int tcp_send(struct socket *sock, const uint8_t __user *buf, int len);
+int tcp_send(struct socket *sock, const uint8_t __user *buf, int len, int urgent);
 
 /**
  * Detach `sock` from its connection and begin closing it. A connection
@@ -837,7 +887,7 @@ void tcp_forget_queued(struct socket *sock);
 int tcp_is_connected(struct socket *sock);
 
 /* What `tcp_queue_bytes` counts. */
-#define TCP_QUEUE_IN     0 /* bytes a read would take now: SIOCINQ */
+#define TCP_QUEUE_IN     0 /* bytes a read would take now, up to the mark: SIOCINQ */
 #define TCP_QUEUE_OUT    1 /* bytes the peer has not acknowledged: SIOCOUTQ */
 #define TCP_QUEUE_UNSENT 2 /* bytes not yet sent: SIOCOUTQNSD */
 

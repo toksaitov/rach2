@@ -8,6 +8,7 @@
  * host-deps: tests/host/compat/filecap_none.c
  * host-deps: tests/host/compat/overlay_none.c
  * host-deps: rach2/sys/fs/fd.c rach2/sys/lib/kstring.c
+ * host-deps: tests/host/compat/fown_none.c
  * host-deps: rach2/sys/lib/kctypes.c tests/host/compat/park_host.c
  * host-deps: rach2/sys/fs/nodelock.c rach2/sys/mm/notify.c
  * host-deps: tests/host/compat/spinlock_host.c

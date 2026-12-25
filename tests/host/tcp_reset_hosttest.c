@@ -592,7 +592,7 @@ static void test_data_after_close(void)
     nxt = conn->rcv_nxt;
     rx_win(SELF_PORT, nxt, conn->snd_nxt, F_ACK, 0, 0);
     CHECK("the peer's window closes and data waits behind it",
-          conn->snd_wnd == 0 && tcp_send(&sock, bytes, 8) == 8 && n_segs == 0);
+          conn->snd_wnd == 0 && tcp_send(&sock, bytes, 8, TCP_SEND_PLAIN) == 8 && n_segs == 0);
     tcp_close(&sock);
     CHECK("a close queues the FIN behind the data and stays in ESTABLISHED",
           tcbs == conn && conn->state == TCP_ESTABLISHED && conn->fin_pending == 1);
@@ -777,11 +777,11 @@ static void test_shutdown_states(void)
               sock.shutdown == (SOCK_RCV_SHUTDOWN | SOCK_SEND_SHUTDOWN) &&
               conn->state == TCP_SYN_RCVD && conn->fin_pending == 0 && n_segs == 0);
     CHECK("a send there waits for the handshake",
-          tcp_send(&sock, bytes, sizeof(bytes)) == TCP_SEND_CONNECTING);
+          tcp_send(&sock, bytes, sizeof(bytes), TCP_SEND_PLAIN) == TCP_SEND_CONNECTING);
     rx(SELF_PORT, 7001, iss + 1, F_ACK);
     CHECK("whose end sends no FIN", conn->state == TCP_ESTABLISHED && conn->fin_pending == 0 &&
                                         (n_segs == 0 || !(segs[0].flags & F_FIN)));
-    CHECK("and the send then fails", tcp_send(&sock, bytes, sizeof(bytes)) == -1);
+    CHECK("and the send then fails", tcp_send(&sock, bytes, sizeof(bytes), TCP_SEND_PLAIN) == -1);
     tcp_close(&sock);
 
     reset_all();

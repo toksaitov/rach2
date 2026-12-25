@@ -861,10 +861,11 @@ void socket_tcp_writable(struct socket *sock);
  * SYN_SENT left with none, and -EPIPE for one past its handshake and no longer
  * in a sending state or shut for sending. `buf` is a user buffer, from which
  * what can be read is sent, or -EFAULT returned when its first byte cannot, as
- * Linux's tcp_sendmsg does. The caller has the socket, which is let go for the
- * waits.
+ * Linux's tcp_sendmsg does. `urgent` is `tcp_send`'s, a TCP_SEND_ value
+ * (tcp.h). The caller has the socket, which is let go for the waits.
  */
-int socket_tcp_send(struct socket *sock, const uint8_t __user *buf, int len, uint64_t deadline);
+int socket_tcp_send(struct socket *sock, const uint8_t __user *buf, int len, int urgent,
+                    uint64_t deadline);
 /** Copy in-order stream bytes into the receive ring and wake a reader;
  * returns the count taken, less than `len` when the ring was nearly full, so
  * that the caller advances `rcv_nxt` by only what fit and the peer sends the
@@ -893,10 +894,23 @@ int socket_tcp_wait(struct socket *sock, uint64_t deadline);
  * `buf` cannot be written whole. The caller has seen that they are queued
  * (`socket_tcp_buffer`) since it took the socket. */
 int socket_tcp_copy(const struct socket *sock, uint32_t off, uint8_t __user *buf, uint32_t len);
-/** Take the `n` bytes just copied off the receive queue of `sock`. The caller
+/** Take the `n` bytes just copied, or the urgent byte passed over, off the
+ * receive queue of `sock`, and forget the mark once it is behind. The caller
  * then tells the peer of the room (`tcp_window_update`) before it waits or
  * returns. */
 void socket_tcp_take(struct socket *sock, uint32_t n);
+/** Publish `sock`, whose peer's urgent byte has come, and wake its readers and
+ * whoever polls it for POLLPRI. */
+void socket_tcp_urgent(struct socket *sock);
+/**
+ * Read the peer's urgent byte into `*byte`, for a receive with MSG_OOB, which
+ * never waits; with `peek` it may be read again. Its place among the queued
+ * bytes stays (`tcp_mark_from`). Returns 1; -EINVAL when there is none, it was
+ * read already or SO_OOBINLINE leaves it to the other reads; SOCK_EAGAIN when
+ * its pointer came before it; 0 then at the end of input; or -ENOTCONN for a
+ * listener, and for a connection that has ended with no FIN from the peer.
+ */
+int socket_tcp_oob(struct socket *sock, int peek, uint8_t *byte);
 /** The bytes from `off` past the next unread one of `sock` to the end of the
  * receive buffer they lie in, the most a stream receive takes from there
  * as one copy, as Linux's tcp_recvmsg_locked copies one sk_buff at a time;

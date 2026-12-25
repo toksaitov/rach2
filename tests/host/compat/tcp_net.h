@@ -3,6 +3,7 @@
 #ifndef RACH2_HOST_TCP_NET_H
 #define RACH2_HOST_TCP_NET_H
 
+#include "fs/fowner.h"
 #include "network/ip6/ip6.h"
 #include "network/driver/netdev.h"
 #include "network/socket/sockfilter.h"
@@ -123,6 +124,24 @@ size_t copy_from_user_left(void *dst, const void __user *src, size_t n)
 {
     k_memcpy(dst, (const void *)src, n);
     return 0;
+}
+
+/* The signals owed to a socket's owner for urgent data, and the urgent bytes
+ * whose coming woke its readers. */
+static __attribute__((unused)) int urgent_owed, urgent_woken;
+
+/** Count a signal owed. */
+void fown_owe_urgent(struct fown *f)
+{
+    (void)f;
+    urgent_owed++;
+}
+
+/** Count an urgent byte that came. */
+void socket_tcp_urgent(struct socket *sock)
+{
+    (void)sock;
+    urgent_woken++;
 }
 
 /** Nothing: a row's sockets are its own records, which outlive no row. */

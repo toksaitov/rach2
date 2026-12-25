@@ -10,6 +10,7 @@
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
  * host-deps: rach2/sys/network/socket/socklock.c
  * host-deps: tests/host/compat/net_beside_none.c
+ * host-deps: tests/host/compat/fown_none.c
  *
  * A datagram delivered to a UDP socket, and data delivered to a TCP
  * connection, wake the socket's queue for data alone, and data a full TCP
@@ -293,10 +294,11 @@ void raw_unregister(struct socket *sock)
 
 /** Return -1 for a socket with no block, as the kernel's does; fail the row
  * otherwise, since no row sends on a connection. */
-int tcp_send(struct socket *sock, const uint8_t __user *buf, int len)
+int tcp_send(struct socket *sock, const uint8_t __user *buf, int len, int urgent)
 {
     (void)buf;
     (void)len;
+    (void)urgent;
     if (!sock->tcb) {
         return -1;
     }
@@ -558,9 +560,10 @@ static void shutdown_rows(void)
     tcp.shutdown = 0;
     tcp.so_error = ECONNRESET;
     socket_lock(&tcp);
-    CHECK(socket_tcp_send(&tcp, bytes, sizeof(bytes), 0) == -ECONNRESET,
+    CHECK(socket_tcp_send(&tcp, bytes, sizeof(bytes), TCP_SEND_PLAIN, 0) == -ECONNRESET,
           "a send after a shutdown in SYN_SENT gives the recorded ECONNRESET");
-    CHECK(socket_tcp_send(&tcp, bytes, sizeof(bytes), 0) == -EPIPE, "and then EPIPE");
+    CHECK(socket_tcp_send(&tcp, bytes, sizeof(bytes), TCP_SEND_PLAIN, 0) == -EPIPE,
+          "and then EPIPE");
     socket_unlock(&tcp);
 
     k_memset(&tcp, 0, sizeof(tcp));

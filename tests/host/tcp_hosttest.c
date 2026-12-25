@@ -395,6 +395,7 @@ static int fails;
 #define F_RST 0x04
 #define F_PSH 0x08
 #define F_ACK 0x10
+#define F_URG 0x20
 
 /** Free every control block, forget every segment and callback, set the
  * clock to tick 1000, and have every segment acknowledged at once, which
@@ -428,6 +429,8 @@ static int peer_nops = 0;
    at most three, as a peer that holds data past a hole reports it. */
 static uint32_t peer_sacks[6];
 static unsigned peer_sack_n = 0;
+/* The urgent pointer of a segment with F_URG. */
+static uint16_t peer_urg = 0;
 
 /**
  * Give this stack a segment from the peer's port `sport` to `dport`, with the
@@ -435,7 +438,8 @@ static unsigned peer_sack_n = 0;
  * A SYN has the MSS option of `peer_mss`, the window scale of `peer_wscale`
  * unless it is -1, and the SACK-permitted option when `peer_sack` is set;
  * any other segment has `peer_nops` words of NOP options, then the
- * `peer_sack_n` SACK blocks of `peer_sacks` behind two NOPs.
+ * `peer_sack_n` SACK blocks of `peer_sacks` behind two NOPs. F_URG gives it
+ * the urgent pointer `peer_urg`.
  *
  * The checksum is computed as the sender computes it: the receiver verifies it
  * and drops a segment with a wrong one, and every case would then be checking
@@ -456,7 +460,7 @@ static void rx(uint16_t sport, uint16_t dport, uint32_t seq, uint32_t ack, uint8
     seg[13] = flags;
     write16be(seg + 14, window);
     write16be(seg + 16, 0);
-    write16be(seg + 18, 0); /* the urgent pointer */
+    write16be(seg + 18, (flags & F_URG) ? peer_urg : 0);
     if (flags & F_SYN) {
         seg[12] = 0x60;
         seg[20] = 2;
@@ -555,7 +559,7 @@ static void grow_window(struct socket *sock, struct tcb *conn, uint16_t port, ui
 
     n_segs = 0;
     CHECK("the ring takes 40000 bytes to grow the window",
-          tcp_send(sock, bytes, (int)sizeof(bytes)) == (int)sizeof(bytes));
+          tcp_send(sock, bytes, (int)sizeof(bytes), TCP_SEND_PLAIN) == (int)sizeof(bytes));
     while (conn->cwnd < want && k < n_segs && k < MAX_SEGS) {
         uint32_t end = read32be(segs[k].data + 4) + (segs[k].len - TCP_HDR_SIZE);
 
@@ -591,27 +595,28 @@ static void test_send_checks(void)
 
         irq_enabled = enabled;
         k_memset(&empty, 0, sizeof(empty));
-        CHECK("send rejects a missing socket", tcp_send(NULL, &byte, 1) == -1);
+        CHECK("send rejects a missing socket", tcp_send(NULL, &byte, 1, TCP_SEND_PLAIN) == -1);
         CHECK("missing socket restores interrupt state", irq_enabled == enabled);
-        CHECK("send rejects a missing connection", tcp_send(&empty, &byte, 1) == -1);
+        CHECK("send rejects a missing connection",
+              tcp_send(&empty, &byte, 1, TCP_SEND_PLAIN) == -1);
         CHECK("missing connection restores interrupt state", irq_enabled == enabled);
-        CHECK("send rejects a negative length", tcp_send(&sock, &byte, -1) == -1);
+        CHECK("send rejects a negative length", tcp_send(&sock, &byte, -1, TCP_SEND_PLAIN) == -1);
         CHECK("negative length restores interrupt state", irq_enabled == enabled);
         conn->state = TCP_CLOSED;
-        CHECK("send rejects a closed connection", tcp_send(&sock, &byte, 1) == -1);
+        CHECK("send rejects a closed connection", tcp_send(&sock, &byte, 1, TCP_SEND_PLAIN) == -1);
         CHECK("closed connection restores interrupt state", irq_enabled == enabled);
         conn->state = TCP_ESTABLISHED;
-        CHECK("send accepts zero bytes", tcp_send(&sock, &byte, 0) == 0);
+        CHECK("send accepts zero bytes", tcp_send(&sock, &byte, 0, TCP_SEND_PLAIN) == 0);
         CHECK("zero length restores interrupt state", irq_enabled == enabled);
         conn->send_tail = conn->send_ack + TCP_RING_SIZE;
-        CHECK("send returns zero for a full ring", tcp_send(&sock, &byte, 1) == 0);
+        CHECK("send returns zero for a full ring", tcp_send(&sock, &byte, 1, TCP_SEND_PLAIN) == 0);
         CHECK("full ring restores interrupt state", irq_enabled == enabled);
         conn->send_tail = conn->send_ack;
-        CHECK("send accepts established data", tcp_send(&sock, &byte, 1) == 1);
+        CHECK("send accepts established data", tcp_send(&sock, &byte, 1, TCP_SEND_PLAIN) == 1);
         CHECK("established send restores interrupt state", irq_enabled == enabled);
         rx(80, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, NULL, 0);
         conn->state = TCP_CLOSE_WAIT;
-        CHECK("send accepts close-wait data", tcp_send(&sock, &byte, 1) == 1);
+        CHECK("send accepts close-wait data", tcp_send(&sock, &byte, 1, TCP_SEND_PLAIN) == 1);
         CHECK("close-wait send restores interrupt state", irq_enabled == enabled);
         rx(80, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, NULL, 0);
         conn->state = TCP_ESTABLISHED;
@@ -640,7 +645,8 @@ static void test_send_owned(void)
     rx(80, lport, peer_seq + sizeof(data), conn->snd_nxt, F_RST, 65535, NULL, 0);
     CHECK("what comes for a socket a call has waits",
           conn->state == TCP_ESTABLISHED && conn->rcv_nxt == peer_seq && n_segs == 0);
-    CHECK("the call's own send goes out", tcp_send(&sock, &byte, 1) == 1 && n_segs == 1);
+    CHECK("the call's own send goes out",
+          tcp_send(&sock, &byte, 1, TCP_SEND_PLAIN) == 1 && n_segs == 1);
     model_release(&sock);
     CHECK("the call's end takes the data and then the reset",
           conn->rcv_nxt == peer_seq + sizeof(data) && sock.tcb == conn &&
@@ -710,7 +716,8 @@ static void peer_mss_row(void)
     rx((uint16_t)87, lport, peer_seq, iss + 1, (uint8_t)(F_SYN | F_ACK), 65535, (const char *)0, 0);
     peer_mss = TCP_MSS;
     n_segs = 0;
-    CHECK("the ring takes 8000 bytes", tcp_send(&sock, bytes, (int)sizeof(bytes)) == 8000);
+    CHECK("the ring takes 8000 bytes",
+          tcp_send(&sock, bytes, (int)sizeof(bytes), TCP_SEND_PLAIN) == 8000);
     for (j = 0; j < n_segs && j < MAX_SEGS; j++) {
         if (segs[j].len - TCP_HDR_SIZE > 1400) {
             oversize++;
@@ -742,7 +749,8 @@ static void path_mtu_row(void)
     lport = read16be(segs[0].data + 0);
     rx((uint16_t)89, lport, 5000, iss + 1, (uint8_t)(F_SYN | F_ACK), 65535, (const char *)0, 0);
     n_segs = 0;
-    CHECK("it sends 4000 bytes", tcp_send(&sock, bytes, (int)sizeof(bytes)) == 4000);
+    CHECK("it sends 4000 bytes",
+          tcp_send(&sock, bytes, (int)sizeof(bytes), TCP_SEND_PLAIN) == 4000);
     CHECK("in segments of 1460", n_segs >= 1 && segs[0].len - TCP_HDR_SIZE == TCP_MSS);
     CHECK("a sequence past what was sent is not in flight",
           !tcp_in_flight(net_addr4(net_ip_addr), lport, net_addr4(PEER), 89, iss + 1 + 8000u));
@@ -995,7 +1003,8 @@ static void sack_recovery_rows(void)
     grow_window(&sock, conn, 96, lport, peer_seq, 12 * TCP_MSS);
     s0 = conn->snd_una;
     CHECK("a burst of ten segments goes out whole",
-          tcp_send(&sock, bytes, (int)sizeof(bytes)) == (int)sizeof(bytes) && n_segs == 10);
+          tcp_send(&sock, bytes, (int)sizeof(bytes), TCP_SEND_PLAIN) == (int)sizeof(bytes) &&
+              n_segs == 10);
     rx(96, lport, peer_seq, s0 + TCP_MSS, F_ACK, 65535, (const char *)0, 0);
     sack_was = net_mib.tcp_sack_recovery;
     reno_was = net_mib.tcp_reno_recovery;
@@ -1063,7 +1072,8 @@ static void sack_data_row(void)
     grow_window(&sock, conn, 98, lport, peer_seq, 12 * TCP_MSS);
     s0 = conn->snd_una;
     CHECK("ten segments go out before a loss",
-          conn->sack_ok && tcp_send(&sock, bytes, (int)sizeof(bytes)) == (int)sizeof(bytes) &&
+          conn->sack_ok &&
+              tcp_send(&sock, bytes, (int)sizeof(bytes), TCP_SEND_PLAIN) == (int)sizeof(bytes) &&
               n_segs == 10);
     rx(98, lport, peer_seq, s0 + TCP_MSS, F_ACK, 65535, (const char *)0, 0);
     n_segs = 0;
@@ -1110,7 +1120,8 @@ static void sack_refused_row(void)
     grow_window(&sock, conn, 97, lport, peer_seq, 12 * TCP_MSS);
     s0 = conn->snd_una;
     CHECK("ten segments go out to a peer that permits SACK",
-          conn->sack_ok && tcp_send(&sock, bytes, (int)sizeof(bytes)) == (int)sizeof(bytes) &&
+          conn->sack_ok &&
+              tcp_send(&sock, bytes, (int)sizeof(bytes), TCP_SEND_PLAIN) == (int)sizeof(bytes) &&
               n_segs == 10);
     rx(97, lport, peer_seq, s0 + TCP_MSS, F_ACK, 65535, (const char *)0, 0);
     fast_was = net_mib.tcp_fast_retrans;
@@ -1167,9 +1178,9 @@ static void nagle_rows(void)
     reset_all();
     conn = open_conn(&sock, 97, &peer_seq, &lport);
     CHECK("a short write with nothing in flight goes at once",
-          tcp_send(&sock, (const uint8_t *)"a", 1) == 1 && n_segs == 1);
+          tcp_send(&sock, (const uint8_t *)"a", 1, TCP_SEND_PLAIN) == 1 && n_segs == 1);
     CHECK("a second waits while the first is unacknowledged",
-          tcp_send(&sock, (const uint8_t *)"b", 1) == 1 && n_segs == 1);
+          tcp_send(&sock, (const uint8_t *)"b", 1, TCP_SEND_PLAIN) == 1 && n_segs == 1);
     rx(97, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
     CHECK("and the acknowledgement sends it", n_segs >= 2 && sent_payload(n_segs - 1) == 1 &&
                                                   segs[n_segs - 1].data[TCP_HDR_SIZE] == 'b');
@@ -1177,14 +1188,14 @@ static void nagle_rows(void)
     n_segs = 0;
     sock.sockflags |= SOCK_F_NODELAY;
     CHECK("with TCP_NODELAY two short writes go at once",
-          tcp_send(&sock, (const uint8_t *)"c", 1) == 1 &&
-              tcp_send(&sock, (const uint8_t *)"d", 1) == 1 && n_segs == 2);
+          tcp_send(&sock, (const uint8_t *)"c", 1, TCP_SEND_PLAIN) == 1 &&
+              tcp_send(&sock, (const uint8_t *)"d", 1, TCP_SEND_PLAIN) == 1 && n_segs == 2);
     rx(97, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
     n_segs = 0;
     sock.sockflags = SOCK_F_CORK;
     CHECK("under TCP_CORK short writes wait with nothing in flight",
-          tcp_send(&sock, (const uint8_t *)"e", 1) == 1 &&
-              tcp_send(&sock, (const uint8_t *)"f", 1) == 1 && n_segs == 0);
+          tcp_send(&sock, (const uint8_t *)"e", 1, TCP_SEND_PLAIN) == 1 &&
+              tcp_send(&sock, (const uint8_t *)"f", 1, TCP_SEND_PLAIN) == 1 && n_segs == 0);
     sock.sockflags = 0;
     tcp_push(&sock, 0);
     CHECK("and the push once the cork is off sends them as one segment",
@@ -1193,11 +1204,11 @@ static void nagle_rows(void)
     n_segs = 0;
     sock.sockflags = SOCK_F_CORK;
     CHECK("a full segment goes at once under the cork",
-          tcp_send(&sock, full, TCP_MSS) == TCP_MSS && n_segs == 1);
+          tcp_send(&sock, full, TCP_MSS, TCP_SEND_PLAIN) == TCP_MSS && n_segs == 1);
     rx(97, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
     n_segs = 0;
     CHECK("a short write under the cork waits",
-          tcp_send(&sock, (const uint8_t *)"g", 1) == 1 && n_segs == 0);
+          tcp_send(&sock, (const uint8_t *)"g", 1, TCP_SEND_PLAIN) == 1 && n_segs == 0);
     waited = tick_until_sent(0, 10 * TCP_RTO_MIN);
     CHECK("until the tick sends it once the cork's ceiling has passed",
           n_segs == 1 && waited >= TCP_RTO_MIN && waited >= conn->rto && waited <= conn->rto + 1);
@@ -1761,7 +1772,8 @@ static void timer_rows(void)
 
     a->rto = 2 * TCP_RTO_MIN;
     b->rto = TCP_RTO_MIN;
-    CHECK("each sends", tcp_send(&sa, bytes, 100) == 100 && tcp_send(&sb, bytes, 100) == 100);
+    CHECK("each sends", tcp_send(&sa, bytes, 100, TCP_SEND_PLAIN) == 100 &&
+                            tcp_send(&sb, bytes, 100, TCP_SEND_PLAIN) == 100);
     n_segs = 0;
     CHECK("the one with the shorter timeout sends again first, in one run",
           passes_for(TCP_RTO_MIN) == 1 && n_segs == 1 && read16be(segs[0].data + 2) == 141);
@@ -1775,7 +1787,7 @@ static void timer_rows(void)
     drains = loop_drains;
     svc_host_net_drain = count_drain;
     for (i = 0; i < (int)(4 * TCP_RTO_MIN); i++) {
-        (void)tcp_send(&sa, bytes, 100);
+        (void)tcp_send(&sa, bytes, 100, TCP_SEND_PLAIN);
         runs += passes_for(1);
         rx(140, port_a, seq_a, a->snd_nxt, F_ACK, 65535, (const char *)0, 0);
     }
@@ -1834,7 +1846,7 @@ static void timer_owed_rows(void)
     conn = open_conn(&sock, 143, &peer_seq, &lport);
     sock.sockflags = SOCK_F_CORK;
     CHECK("a cork holds 100 bytes",
-          tcp_send(&sock, bytes, 100) == 100 && n_segs == 0 && conn->cork_due != 0);
+          tcp_send(&sock, bytes, 100, TCP_SEND_PLAIN) == 100 && n_segs == 0 && conn->cork_due != 0);
     rx(143, lport, peer_seq, conn->snd_nxt, F_RST, 65535, (const char *)0, 0);
     (void)passes_for(2 * TICK_HZ);
     CHECK("a reset connection never sends them", conn->state == TCP_CLOSED && n_segs == 0);
@@ -1842,8 +1854,8 @@ static void timer_owed_rows(void)
     reset_all();
     conn = open_conn(&sock, 144, &peer_seq, &lport);
     ip_tx_refuse = 1;
-    CHECK("the driver refuses 100 bytes",
-          tcp_send(&sock, bytes, 100) == 100 && n_segs == 0 && tcp_owed_first == conn);
+    CHECK("the driver refuses 100 bytes", tcp_send(&sock, bytes, 100, TCP_SEND_PLAIN) == 100 &&
+                                              n_segs == 0 && tcp_owed_first == conn);
     reset_all();
     (void)passes_for(1);
     CHECK("which go with their block", n_segs == 0 && !tcp_owed_first && tcp_owed_count == 0);
@@ -1853,7 +1865,7 @@ static void timer_owed_rows(void)
     }
     ip_tx_refuse = 6;
     for (i = 0; i < 6; i++) {
-        (void)tcp_send(&six[i], bytes, 100);
+        (void)tcp_send(&six[i], bytes, 100, TCP_SEND_PLAIN);
     }
     CHECK("the driver refuses the data of six connections", n_segs == 0 && tcp_owed_count == 6);
     (void)passes_for(1);
@@ -1879,7 +1891,7 @@ static void timer_limit_rows(void)
 
     reset_all();
     (void)open_conn(&sock, 147, &peer_seq, &lport);
-    (void)tcp_send(&sock, bytes, 100);
+    (void)tcp_send(&sock, bytes, 100, TCP_SEND_PLAIN);
     tcp_close(&sock);
     (void)passes_for(TCP_ORPHAN_TICKS - 1);
     CHECK("a detached block nobody answers stays until its limit", tcbs != 0);
@@ -1938,7 +1950,7 @@ static void keepalive_timer_rows(void)
           tick_until_sent(0, 3 * TICK_HZ) == 2 * TICK_HZ + 1 && conn->ka_probes == 1);
     rx(145, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
 
-    CHECK("100 bytes go", tcp_send(&sock, bytes, 100) == 100);
+    CHECK("100 bytes go", tcp_send(&sock, bytes, 100, TCP_SEND_PLAIN) == 100);
     (void)passes_for(5 * TICK_HZ);
     CHECK("no probe goes while they are in flight", conn->ka_probes == 0 && conn->retransmits > 0);
     rx(145, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
@@ -2042,7 +2054,8 @@ static void skipped_tick_rows(void)
     reset_all();
     conn = open_conn(&sock, 99, &peer_seq, &lport);
     n_segs = 0;
-    CHECK("skipped ticks: data goes out", tcp_send(&sock, bytes, 100) == 100 && n_segs == 1);
+    CHECK("skipped ticks: data goes out",
+          tcp_send(&sock, bytes, 100, TCP_SEND_PLAIN) == 100 && n_segs == 1);
     sent = (uint32_t)kernel_ticks;
     rto = conn->rto;
     n_segs = 0;
@@ -2070,7 +2083,7 @@ static struct tcb *zero_window_conn(struct socket *sock, uint16_t port, uint32_t
     conn = open_conn(sock, port, peer_seq, lport);
     rx(port, *lport, *peer_seq, conn->snd_nxt, F_ACK, 0, (const char *)0, 0);
     CHECK("zero window: 100 bytes are queued behind it",
-          tcp_send(sock, bytes, 100) == 100 && n_segs == 0 && conn->zwp_due != 0);
+          tcp_send(sock, bytes, 100, TCP_SEND_PLAIN) == 100 && n_segs == 0 && conn->zwp_due != 0);
     return conn;
 }
 
@@ -2200,7 +2213,8 @@ static struct tcb *zero_window_flight(struct socket *sock, uint16_t port, uint32
 
     reset_all();
     conn = open_conn(sock, port, peer_seq, lport);
-    CHECK("closed over data in flight: 100 bytes go", tcp_send(sock, bytes, 100) == 100);
+    CHECK("closed over data in flight: 100 bytes go",
+          tcp_send(sock, bytes, 100, TCP_SEND_PLAIN) == 100);
     rx(port, *lport, *peer_seq, conn->snd_una + 50u, F_ACK, 0, (const char *)0, 0);
     CHECK("and 50 of them are acknowledged with the window closed",
           conn->snd_wnd == 0 && conn->snd_nxt - conn->snd_una == 50u);
@@ -2296,7 +2310,8 @@ static void first_probe_rows(void)
     sock.sockflags |= SOCK_F_NODELAY;
     conn->rto = TCP_MS(6000);
     first = (uint32_t)kernel_ticks;
-    CHECK("first probe: 100 bytes go at 0", tcp_send(&sock, bytes, 100) == 100 && n_segs == 1);
+    CHECK("first probe: 100 bytes go at 0",
+          tcp_send(&sock, bytes, 100, TCP_SEND_PLAIN) == 100 && n_segs == 1);
     while (kernel_ticks - first < TCP_MS(4900)) {
         kernel_ticks++;
         svc_timers_pass();
@@ -2320,12 +2335,13 @@ static void first_probe_rows(void)
     sock.sockflags |= SOCK_F_NODELAY;
     conn->rto = TCP_MS(6000);
     first = (uint32_t)kernel_ticks;
-    CHECK("first probe: 50 bytes go at 0", tcp_send(&sock, bytes, 50) == 50 && n_segs == 1);
+    CHECK("first probe: 50 bytes go at 0",
+          tcp_send(&sock, bytes, 50, TCP_SEND_PLAIN) == 50 && n_segs == 1);
     while (kernel_ticks - first < TCP_MS(4000)) {
         kernel_ticks++;
         svc_timers_pass();
     }
-    CHECK("and 50 more at 4 s", tcp_send(&sock, bytes, 50) == 50 && n_segs == 2);
+    CHECK("and 50 more at 4 s", tcp_send(&sock, bytes, 50, TCP_SEND_PLAIN) == 50 && n_segs == 2);
     while (kernel_ticks - first < TCP_MS(4900)) {
         kernel_ticks++;
         svc_timers_pass();
@@ -2365,7 +2381,8 @@ static void out_of_window_rows(void)
     reset_all();
     conn = open_conn(&sock, 112, &peer_seq, &lport);
     CHECK("out of window: four segments go",
-          tcp_send(&sock, bytes, (int)sizeof(bytes)) == (int)sizeof(bytes) && n_segs == 4);
+          tcp_send(&sock, bytes, (int)sizeof(bytes), TCP_SEND_PLAIN) == (int)sizeof(bytes) &&
+              n_segs == 4);
     una = conn->snd_una;
     wnd = conn->snd_wnd;
     skipped = net_mib.tcp_ack_skipped_seq;
@@ -2424,7 +2441,8 @@ static void refused_ack_rows(void)
     conn = open_conn(&sock, 115, &peer_seq, &lport);
     got = delivered_bytes;
     CHECK("refused acknowledgements: four segments go",
-          tcp_send(&sock, bytes, (int)sizeof(bytes)) == (int)sizeof(bytes) && n_segs == 4);
+          tcp_send(&sock, bytes, (int)sizeof(bytes), TCP_SEND_PLAIN) == (int)sizeof(bytes) &&
+              n_segs == 4);
     una = conn->snd_una;
     wnd = conn->snd_wnd;
     n_segs = 0;
@@ -2496,7 +2514,7 @@ static void keepalive_refused_rows(void)
 
     reset_all();
     conn = open_conn(&sock, 116, &peer_seq, &lport);
-    CHECK("keepalive refusals: 100 bytes go", tcp_send(&sock, bytes, 100) == 100);
+    CHECK("keepalive refusals: 100 bytes go", tcp_send(&sock, bytes, 100, TCP_SEND_PLAIN) == 100);
     rx(116, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
     una = conn->snd_una;
     keep_alive(&sock);
@@ -2612,7 +2630,7 @@ static void sent_history_rows(void)
             kernel_ticks++;
             svc_timers_pass();
         }
-        ok &= tcp_send(&sock, bytes, 5) == 5;
+        ok &= tcp_send(&sock, bytes, 5, TCP_SEND_PLAIN) == 5;
     }
     CHECK("send history: seventeen sends keep seventeen runs, past the block's sixteen",
           ok && n_segs == 17 && conn->sent_runs == 17 && conn->sent_more != 0);
@@ -2676,9 +2694,10 @@ static void old_ack_bound_rows(void)
           conn->snd_acked == 1u && conn->snd_una == conn->snd_nxt && n_segs == 0 &&
               net_mib.tcp_challenge_ack == challenges && conn->oow_stamp == stamp &&
               conn->rcv_nxt == peer_seq);
-    CHECK("1000 bytes go into a window of 1000", tcp_send(&sock, bytes, 1000) == 1000);
+    CHECK("1000 bytes go into a window of 1000",
+          tcp_send(&sock, bytes, 1000, TCP_SEND_PLAIN) == 1000);
     rx(119, lport, peer_seq, conn->snd_nxt, F_ACK, 1000, (const char *)0, 0);
-    CHECK("and 1000 more", tcp_send(&sock, bytes, 1000) == 1000);
+    CHECK("and 1000 more", tcp_send(&sock, bytes, 1000, TCP_SEND_PLAIN) == 1000);
     rx(119, lport, peer_seq, conn->snd_nxt, F_ACK, 1000, (const char *)0, 0);
     CHECK("the peer acknowledged 2001 with a largest window of 1000",
           conn->snd_acked == 2001u && conn->snd_wnd_max == 1000u && conn->snd_una == iss + 2001u);
@@ -2693,7 +2712,7 @@ static void old_ack_bound_rows(void)
     reset_all();
     peer_seq = 33500;
     conn = open_conn(&sock, 120, &peer_seq, &lport);
-    CHECK("a wrapped stream: 100 bytes go", tcp_send(&sock, bytes, 100) == 100);
+    CHECK("a wrapped stream: 100 bytes go", tcp_send(&sock, bytes, 100, TCP_SEND_PLAIN) == 100);
     conn->snd_acked = 0xFFFFFFF0u;
     rx(120, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
     CHECK("the count of bytes acknowledged stops at 0xFFFFFFFF", conn->snd_acked == 0xFFFFFFFFu);
@@ -2754,7 +2773,7 @@ static void sent_refused_rows(void)
             kernel_ticks++;
             svc_timers_pass();
         }
-        ok &= tcp_send(&sock, bytes, 5) == 5;
+        ok &= tcp_send(&sock, bytes, 5, TCP_SEND_PLAIN) == 5;
     }
     CHECK("refused history: fifteen sends keep fifteen runs in the block",
           ok && n_segs == 15 && conn->sent_runs == 15 && conn->sent_more == 0);
@@ -2764,7 +2783,7 @@ static void sent_refused_rows(void)
     }
     kheap_host_largest = 1;
     CHECK("a sixteenth send, with the heap refusing the history, is queued and not sent",
-          tcp_send(&sock, bytes, 5) == 5 && n_segs == 15 && conn->sent_runs == 15);
+          tcp_send(&sock, bytes, 5, TCP_SEND_PLAIN) == 5 && n_segs == 15 && conn->sent_runs == 15);
     while (kernel_ticks - first < TCP_MS(2000)) {
         kernel_ticks++;
         svc_timers_pass();
@@ -2813,7 +2832,7 @@ static void overlap_fin_rows(void)
 
     reset_all();
     conn = open_conn(&sock, 124, &peer_seq, &lport);
-    CHECK("overlap and FIN: 100 bytes go", tcp_send(&sock, bytes, 100) == 100);
+    CHECK("overlap and FIN: 100 bytes go", tcp_send(&sock, bytes, 100, TCP_SEND_PLAIN) == 100);
     rx(124, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
     una = conn->snd_una;
     keep_alive(&sock);
@@ -2924,7 +2943,8 @@ static void giveup_rows(void)
 
     reset_all();
     conn = open_conn(&sock, 98, &peer_seq, &lport);
-    CHECK("data goes to a peer that will answer nothing", tcp_send(&sock, bytes, 100) == 100);
+    CHECK("data goes to a peer that will answer nothing",
+          tcp_send(&sock, bytes, 100, TCP_SEND_PLAIN) == 100);
     n_segs = 0;
     (void)tick_until_sent(0, 2 * TCP_RTO_MAX);
     first = (uint32_t)kernel_ticks;
@@ -2942,7 +2962,7 @@ static void giveup_rows(void)
     reset_all();
     conn = open_conn(&sock, 99, &peer_seq, &lport);
     sock.user_timeout = 5000;
-    CHECK("data goes under a user timeout", tcp_send(&sock, bytes, 100) == 100);
+    CHECK("data goes under a user timeout", tcp_send(&sock, bytes, 100, TCP_SEND_PLAIN) == 100);
     n_segs = 0;
     (void)tick_until_sent(0, 2 * TCP_RTO_MAX);
     first = (uint32_t)kernel_ticks;
@@ -2958,7 +2978,8 @@ static void giveup_rows(void)
     conn = open_conn(&sock, 105, &peer_seq, &lport);
     sock.user_timeout = 5000;
     CHECK("four segments go under a user timeout",
-          tcp_send(&sock, burst, (int)sizeof(burst)) == (int)sizeof(burst) && n_segs == 4);
+          tcp_send(&sock, burst, (int)sizeof(burst), TCP_SEND_PLAIN) == (int)sizeof(burst) &&
+              n_segs == 4);
     hole = read32be(segs[1].data + 4);
     rx(105, lport, peer_seq, hole, F_ACK, 65535, (const char *)0, 0);
     n_segs = 0;
@@ -2981,7 +3002,8 @@ static void giveup_rows(void)
     conn = open_conn(&sock, 100, &peer_seq, &lport);
     link_down = 1;
     ip_tx_refuse = 1000000;
-    CHECK("data is taken with the link down", tcp_send(&sock, bytes, 100) == 100 && n_segs == 0);
+    CHECK("data is taken with the link down",
+          tcp_send(&sock, bytes, 100, TCP_SEND_PLAIN) == 100 && n_segs == 0);
     for (j = 0; j < 60u * TICK_HZ; j++) {
         kernel_ticks++;
         svc_timers_pass();
@@ -3019,7 +3041,7 @@ static void blackhole_rows(void)
     CHECK("no detection by default", TCP_MTU_PROBING_DEFAULT == 0);
     tcp_mtu_probing = 0;
     conn = open_conn(&sock, 101, &peer_seq, &lport);
-    CHECK("4000 bytes go", tcp_send(&sock, bytes, 4000) == 4000);
+    CHECK("4000 bytes go", tcp_send(&sock, bytes, 4000, TCP_SEND_PLAIN) == 4000);
     for (k = 0; k < 5; k++) {
         (void)tick_until_sent(n_segs, 70u * TICK_HZ);
     }
@@ -3028,7 +3050,7 @@ static void blackhole_rows(void)
 
     reset_all();
     conn = open_conn(&sock, 102, &peer_seq, &lport);
-    CHECK("4000 bytes go into a black hole", tcp_send(&sock, bytes, 4000) == 4000);
+    CHECK("4000 bytes go into a black hole", tcp_send(&sock, bytes, 4000, TCP_SEND_PLAIN) == 4000);
     (void)tick_until_sent(n_segs, 70u * TICK_HZ);
     (void)tick_until_sent(n_segs, 70u * TICK_HZ);
     CHECK("two timeouts leave the size", conn->snd_mss == TCP_MSS);
@@ -3048,7 +3070,7 @@ static void blackhole_rows(void)
     conn->cwnd = 20 * TCP_MSS;
     conn->ssthresh = 65535;
     n_segs = 0;
-    CHECK("8000 bytes go after the interval", tcp_send(&sock, bytes, 8000) == 8000);
+    CHECK("8000 bytes go after the interval", tcp_send(&sock, bytes, 8000, TCP_SEND_PLAIN) == 8000);
     CHECK("the first a probe halfway to 1460",
           n_segs >= 1 && segs[0].len == TCP_HDR_SIZE + 998 && conn->probe_size == 998);
     CHECK("the rest at the floor", n_segs >= 2 && segs[1].len == TCP_HDR_SIZE + TCP_MSS_DEFAULT);
@@ -3060,7 +3082,7 @@ static void blackhole_rows(void)
 
     conn->cwnd = 20 * TCP_MSS;
     n_segs = 0;
-    CHECK("8000 bytes more go", tcp_send(&sock, bytes, 8000) == 8000);
+    CHECK("8000 bytes more go", tcp_send(&sock, bytes, 8000, TCP_SEND_PLAIN) == 8000);
     CHECK("led by the next probe, of 1229",
           n_segs >= 1 && segs[0].len == TCP_HDR_SIZE + 1229 && conn->probe_size == 1229);
     (void)tick_until_sent(n_segs, 70u * TICK_HZ);
@@ -3329,7 +3351,7 @@ static void delack_rows(void)
     n_segs = 0;
     rx_data(conn, 120, lport, &peer_seq, F_ACK, TCP_MSS);
     CHECK("data sent carries a held acknowledgement, with no segment of its own",
-          tcp_send(&sock, (const uint8_t *)"reply", 5) == 5 && n_segs == 1 &&
+          tcp_send(&sock, (const uint8_t *)"reply", 5, TCP_SEND_PLAIN) == 5 && n_segs == 1 &&
               segs[0].len == TCP_HDR_SIZE + 5 && last_ack() == peer_seq && conn->delack_due == 0);
     rx(120, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
 
@@ -3454,7 +3476,8 @@ static void pingpong_rows(struct socket *sock, struct tcb *conn, uint16_t lport,
     n_segs = 0;
     rx_queued(conn, 122, lport, &peer_seq, (uint8_t)(F_ACK | F_PSH), 1);
     CHECK("an answer sent within 40 ms of the data carries the acknowledgement",
-          tcp_send(sock, (const uint8_t *)"a", 1) == 1 && n_segs == 1 && last_ack() == peer_seq);
+          tcp_send(sock, (const uint8_t *)"a", 1, TCP_SEND_PLAIN) == 1 && n_segs == 1 &&
+              last_ack() == peer_seq);
     CHECK("and puts the connection in ping-pong mode", conn->pingpong == 1);
     read_bytes(sock, conn, 1);
     n_segs = 0;
@@ -3480,7 +3503,7 @@ static void pingpong_rows(struct socket *sock, struct tcb *conn, uint16_t lport,
     kernel_ticks += 2u * TCP_DELACK_TICKS;
     n_segs = 0;
     CHECK("data sent 40 ms or more after data came is no answer",
-          tcp_send(sock, (const uint8_t *)"b", 1) == 1 && conn->pingpong == 0);
+          tcp_send(sock, (const uint8_t *)"b", 1, TCP_SEND_PLAIN) == 1 && conn->pingpong == 0);
 
     tcp_quickack_set(sock, 0);
     CHECK("TCP_QUICKACK 0 puts the connection in ping-pong mode",
@@ -3593,7 +3616,7 @@ static void window_update_rows(void)
     read_bytes(&sock, conn, 3000);
     CHECK("a read that does not double it is quiet", n_segs == 2);
     CHECK("but data sent offers the window as it stands",
-          tcp_send(&sock, (const uint8_t *)"x", 1) == 1 && n_segs == 3 &&
+          tcp_send(&sock, (const uint8_t *)"x", 1, TCP_SEND_PLAIN) == 1 && n_segs == 3 &&
               segs[2].len == TCP_HDR_SIZE + 1 && read16be(segs[2].data + 14) == 7096u);
     reset_all();
 }
@@ -3800,6 +3823,165 @@ static void ack_rows(void)
     batch_rows();
 }
 
+/** The urgent pointer of the segment this stack sent last, or -1. */
+static int last_urgent(void)
+{
+    return last_flags() & F_URG ? (int)read16be(segs[n_segs - 1].data + 18) : -1;
+}
+
+/**
+ * Check the sender's half of urgent data, by Linux's __tcp_transmit_skb: the
+ * segments that start before the byte after the urgent one point at it, the
+ * one a timeout sends again among them, and no later one does; nothing is held
+ * for Nagle's algorithm until the byte is acknowledged; and while the peer's
+ * window is closed the probe that points at the byte goes first.
+ */
+static void urgent_send_rows(void)
+{
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t peer_seq = 45000, first;
+    uint16_t lport;
+    unsigned ticks = 0;
+
+    reset_all();
+    conn = open_conn(&sock, 125, &peer_seq, &lport);
+    first = conn->snd_nxt;
+    CHECK("urgent: three bytes sent with MSG_OOB point past the third",
+          tcp_send(&sock, (const uint8_t *)"abc", 3, TCP_SEND_URGENT) == 3 && n_segs == 1 &&
+              last_urgent() == 3);
+    CHECK("a byte sent after them goes at once and has no pointer",
+          tcp_send(&sock, (const uint8_t *)"d", 1, TCP_SEND_PLAIN) == 1 && n_segs == 2 &&
+              last_urgent() == -1);
+    n_segs = 0;
+    while (n_segs == 0 && ticks++ < 2 * TCP_RTO_MAX) {
+        kernel_ticks++;
+        svc_timers_pass();
+    }
+    CHECK("the segment a timeout sends again points at the byte still",
+          n_segs == 1 && read32be(segs[0].data + 4) == first && last_urgent() == 3);
+    rx(125, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
+    n_segs = 0;
+    CHECK("with the urgent byte acknowledged Nagle's algorithm holds a second short segment",
+          tcp_send(&sock, (const uint8_t *)"e", 1, TCP_SEND_PLAIN) == 1 &&
+              tcp_send(&sock, (const uint8_t *)"f", 1, TCP_SEND_PLAIN) == 1 && n_segs == 1 &&
+              last_urgent() == -1);
+    rx(125, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
+    rx(125, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
+    CHECK("a part of a message that goes whole is not marked",
+          tcp_send(&sock, (const uint8_t *)"g", 1, TCP_SEND_URGENT_SHORT) == 1 &&
+              last_urgent() == -1 && conn->snd_up == conn->snd_una);
+    rx(125, lport, peer_seq, conn->snd_nxt, F_ACK, 0, (const char *)0, 0);
+
+    n_segs = 0;
+    first = conn->snd_nxt;
+    CHECK("into a closed window an urgent byte is queued and not sent",
+          tcp_send(&sock, (const uint8_t *)"h", 1, TCP_SEND_URGENT) == 1 && n_segs == 0);
+    for (ticks = 0; n_segs == 0 && ticks < 2 * TCP_RTO_MAX; ticks++) {
+        kernel_ticks++;
+        svc_timers_pass();
+    }
+    CHECK("the probe of the window at the oldest byte goes first and points at the urgent one",
+          n_segs == 2 && read32be(segs[0].data + 4) == first && (segs[0].data[13] & F_URG) &&
+              read16be(segs[0].data + 18) == 1 && segs[0].len == TCP_HDR_SIZE);
+    CHECK("and the one before it as well",
+          read32be(segs[1].data + 4) == first - 1u && last_urgent() == 2);
+    n_segs = 0;
+    rx(125, lport, peer_seq, first, F_ACK, 65535, (const char *)0, 0);
+    CHECK("the window open, the byte goes with its pointer", n_segs == 1 && last_urgent() == 1);
+    rx(125, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
+    CHECK("and its acknowledgement ends urgent mode", conn->snd_up == conn->snd_una);
+}
+
+/**
+ * Check the receiver's half, by Linux's tcp_check_urg and tcp_urg: a pointer
+ * signals the owner once, before its byte or with it; the byte is kept as it
+ * comes; a pointer to a byte already here says nothing; and one to a further
+ * byte moves the mark, a reader who stands at the last passing that byte.
+ */
+static void urgent_receive_rows(void)
+{
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t peer_seq = 46000, base;
+    uint16_t lport;
+
+    reset_all();
+    conn = open_conn(&sock, 126, &peer_seq, &lport);
+    sock.owner = (struct fown *)&sock;
+    urgent_owed = urgent_woken = 0;
+    base = conn->recv_tail;
+    peer_urg = 3;
+    rx(126, lport, peer_seq, conn->snd_nxt, (uint8_t)(F_ACK | F_URG), 65535, "abc", 3);
+    CHECK("urgent: a pointer past the third byte gives it and one signal",
+          conn->urg_state == TCP_URG_HERE && conn->urg_byte == 'c' && conn->urg_at == base + 2 &&
+              urgent_owed == 1 && urgent_woken == 1);
+    conn->recv_tail += 3;
+    peer_seq += 3;
+    CHECK("the mark is two bytes from the reader", tcp_mark_from(conn, conn->recv_head) == 2);
+
+    conn->urg_state = TCP_URG_TAKEN;
+    peer_urg = 1;
+    rx(126, lport, peer_seq - 1u, conn->snd_nxt, (uint8_t)(F_ACK | F_URG), 65535, "c", 1);
+    CHECK("the byte sent again is not urgent again",
+          conn->urg_state == TCP_URG_TAKEN && urgent_owed == 1 && urgent_woken == 1);
+
+    conn->recv_head = conn->urg_at;
+    peer_urg = 2;
+    rx(126, lport, peer_seq, conn->snd_nxt, (uint8_t)(F_ACK | F_URG), 65535, (const char *)0, 0);
+    CHECK("a pointer with no data names a byte still to come, and signals",
+          conn->urg_state == TCP_URG_AHEAD && conn->urg_at == conn->recv_tail + 1 &&
+              urgent_owed == 2 && urgent_woken == 1);
+    CHECK("the reader at the old mark is past its byte", conn->recv_head == conn->recv_tail);
+    rx(126, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, "xyz", 3);
+    CHECK("the byte comes with a segment that has no pointer",
+          conn->urg_state == TCP_URG_HERE && conn->urg_byte == 'y' && urgent_owed == 2 &&
+              urgent_woken == 2);
+    conn->recv_tail += 3;
+    peer_seq += 3;
+
+    conn->recv_head = conn->recv_tail;
+    conn->urg_state = TCP_URG_NONE;
+    peer_urg = 0;
+    rx(126, lport, peer_seq, conn->snd_nxt, (uint8_t)(F_ACK | F_URG), 65535, "q", 1);
+    CHECK("a pointer of 0 names the segment's first byte",
+          conn->urg_state == TCP_URG_HERE && conn->urg_byte == 'q' && urgent_owed == 3);
+    sock.owner = NULL;
+    reset_all();
+}
+
+/** Check that a round trip is measured on one segment at a time, whose own
+ * acknowledgement ends the sample and an earlier one does not. */
+static void rtt_sample_rows(void)
+{
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t peer_seq = 15000, a_end, b_end;
+    uint16_t lport;
+    static uint8_t bytes[2920];
+
+    reset_all();
+    conn = open_conn(&sock, 87, &peer_seq, &lport);
+    CHECK("two segments go out",
+          tcp_send(&sock, bytes, 2920, TCP_SEND_PLAIN) == 2920 && n_segs == 2);
+    a_end = read32be(segs[0].data + 4) + TCP_MSS;
+    b_end = a_end + TCP_MSS;
+    CHECK("the sample is on the first", conn->rtt_start != 0 && conn->rtt_seq == a_end);
+    kernel_ticks++;
+    rx(87, lport, peer_seq, a_end, F_ACK, 65535, (const char *)0, 0);
+    CHECK("and its acknowledgement ends the sample", conn->rtt_start == 0);
+    n_segs = 0;
+    CHECK("a third segment goes out",
+          tcp_send(&sock, bytes, 1460, TCP_SEND_PLAIN) == 1460 && n_segs == 1);
+    CHECK("with a sample on it", conn->rtt_start != 0 && conn->rtt_seq == b_end + TCP_MSS);
+    kernel_ticks++;
+    rx(87, lport, peer_seq, b_end, F_ACK, 65535, (const char *)0, 0);
+    CHECK("the acknowledgement of the second does not end it", conn->rtt_start != 0);
+    kernel_ticks += 9;
+    rx(87, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
+    CHECK("the acknowledgement of the third does", conn->rtt_start == 0);
+}
+
 int main(void)
 {
     struct tcb *t;
@@ -3868,7 +4050,7 @@ int main(void)
         CHECK("a zero window is taken", conn->snd_wnd == 0);
         n_segs = 0;
         CHECK("data can be offered while the window is closed",
-              tcp_send(&sock, (const uint8_t *)"payload!", 8) == 8);
+              tcp_send(&sock, (const uint8_t *)"payload!", 8, TCP_SEND_PLAIN) == 8);
         CHECK("and none of it goes out", n_segs == 0);
         rx((uint16_t)80, lport, peer_seq, iss + 1, F_ACK, 2048, (const char *)0, 0);
         CHECK("a reopened window is taken", conn->snd_wnd == 2048);
@@ -3908,7 +4090,7 @@ int main(void)
         stream_base = iss + 1;
         stream_on = 1;
         CHECK("the ring takes 60000 bytes in one call",
-              tcp_send(&sock, big, (int)sizeof(big)) == (int)sizeof(big));
+              tcp_send(&sock, big, (int)sizeof(big), TCP_SEND_PLAIN) == (int)sizeof(big));
         CHECK("and the first burst is the initial congestion window",
               n_segs == TCP_INIT_CWND / TCP_MSS);
         while (conn->send_head != conn->send_tail && rounds < 40) {
@@ -3934,7 +4116,8 @@ int main(void)
         {
             unsigned wrong = 0, seen = 0;
 
-            CHECK("the ring takes 20000 more bytes", tcp_send(&sock, big, 20000) == 20000);
+            CHECK("the ring takes 20000 more bytes",
+                  tcp_send(&sock, big, 20000, TCP_SEND_PLAIN) == 20000);
             rounds = 0;
             for (;;) {
                 for (j = 0; j < n_segs && j < MAX_SEGS; j++) {
@@ -3972,7 +4155,8 @@ int main(void)
 
         n_segs = 0;
         ip_tx_refuse = 1;
-        CHECK("data is taken while the driver refuses", tcp_send(&sock, big, 3000) == 3000);
+        CHECK("data is taken while the driver refuses",
+              tcp_send(&sock, big, 3000, TCP_SEND_PLAIN) == 3000);
         CHECK("and nothing is counted as sent", n_segs == 0 && conn->send_head == conn->send_ack);
         CHECK("and the refusal is counted", conn->tx_refused == 1);
         kernel_ticks++;
@@ -3985,7 +4169,7 @@ int main(void)
         ip_tx_accept = 1;
         ip_tx_refuse = 1;
         CHECK("data is taken when the driver refuses the second segment",
-              tcp_send(&sock, big, 4000) == 4000);
+              tcp_send(&sock, big, 4000, TCP_SEND_PLAIN) == 4000);
         CHECK("the first segment went and the rest waits",
               n_segs == 1 && conn->send_head == conn->send_ack + TCP_MSS);
         n_segs = 0;
@@ -3997,7 +4181,8 @@ int main(void)
         n_segs = 0;
         ip_tx_refuse = 1;
         ip_tx_refuse_err = -ENETUNREACH;
-        CHECK("data is taken under a permanent error", tcp_send(&sock, big, 100) == 100);
+        CHECK("data is taken under a permanent error",
+              tcp_send(&sock, big, 100, TCP_SEND_PLAIN) == 100);
         CHECK("and counted as sent, for the retransmission timer",
               conn->send_head == conn->send_tail && conn->rto_due != 0);
         ip_tx_refuse_err = -ENOBUFS;
@@ -4006,7 +4191,8 @@ int main(void)
         n_segs = 0;
         cb_fin = 0;
         ip_tx_refuse = 1000000;
-        CHECK("data is taken while the driver refuses for good", tcp_send(&sock, big, 100) == 100);
+        CHECK("data is taken while the driver refuses for good",
+              tcp_send(&sock, big, 100, TCP_SEND_PLAIN) == 100);
         for (j = 0; j < TCP_REFUSE_GIVEUP_TICKS + 2 && conn->state == TCP_ESTABLISHED; j++) {
             kernel_ticks++;
             svc_timers_pass();
@@ -4043,6 +4229,8 @@ int main(void)
     giveup_rows();
     blackhole_rows();
     ack_rows();
+    urgent_send_rows();
+    urgent_receive_rows();
 
     {
         struct socket socks[6];
@@ -4068,7 +4256,7 @@ int main(void)
         n_segs = 0;
         ip_tx_refuse = 1;
         CHECK("the newest connection's data is refused once",
-              tcp_send(&socks[5], bytes, 100) == 100 && n_segs == 0);
+              tcp_send(&socks[5], bytes, 100, TCP_SEND_PLAIN) == 100 && n_segs == 0);
         rx((uint16_t)95, lports[5], peer_seq, conns[5]->snd_nxt, F_ACK, 0, (const char *)0, 0);
         CHECK("then the peer closes its window over the refused segment", conns[5]->snd_wnd == 0);
         for (j = 0; j < TCP_REFUSE_GIVEUP_TICKS + 10; j++) {
@@ -4085,15 +4273,16 @@ int main(void)
         for (c = 1; c < 5; c++) {
             rx((uint16_t)(90 + c), lports[c], peer_seq, conns[c]->snd_nxt, F_ACK, 0,
                (const char *)0, 0);
-            CHECK("a held connection takes data", tcp_send(&socks[c], bytes, 100) == 100);
+            CHECK("a held connection takes data",
+                  tcp_send(&socks[c], bytes, 100, TCP_SEND_PLAIN) == 100);
         }
         rx((uint16_t)95, lports[5], peer_seq, conns[5]->snd_nxt, F_ACK, 0, (const char *)0, 0);
         CHECK("and the newest takes data behind a closed window too",
-              conns[5]->snd_wnd == 0 && tcp_send(&socks[5], bytes, 100) == 100);
+              conns[5]->snd_wnd == 0 && tcp_send(&socks[5], bytes, 100, TCP_SEND_PLAIN) == 100);
         n_segs = 0;
         ip_tx_refuse = 1;
         CHECK("the oldest connection's data is refused once",
-              tcp_send(&socks[0], bytes, 100) == 100 && n_segs == 0);
+              tcp_send(&socks[0], bytes, 100, TCP_SEND_PLAIN) == 100 && n_segs == 0);
         kernel_ticks++;
         svc_timers_pass();
         kernel_ticks++;
@@ -4118,7 +4307,8 @@ int main(void)
             bytes[j] = (uint8_t)(j * 7 + 1);
         }
         rto_before = conn->rto;
-        CHECK("a burst of 24000 bytes is taken", tcp_send(&sock, bytes, 24000) == 24000);
+        CHECK("a burst of 24000 bytes is taken",
+              tcp_send(&sock, bytes, 24000, TCP_SEND_PLAIN) == 24000);
         CHECK("and goes out whole, seventeen segments",
               n_segs == 17 && conn->send_head == conn->send_tail);
         lost_from = conn->snd_una;
@@ -4172,7 +4362,8 @@ int main(void)
         CHECK("with the window grown a segment per acknowledgement, under the threshold",
               conn->cwnd == 7 * TCP_MSS && conn->cwnd <= conn->ssthresh);
         n_segs = 0;
-        CHECK("new data is taken after the recovery", tcp_send(&sock, bytes, 100) == 100);
+        CHECK("new data is taken after the recovery",
+              tcp_send(&sock, bytes, 100, TCP_SEND_PLAIN) == 100);
         CHECK("and goes out at once", n_segs == 1);
         kernel_ticks += 2;
         rx(83, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
@@ -4197,7 +4388,7 @@ int main(void)
             }
         }
         CHECK("a burst of ten segments is taken",
-              tcp_send(&sock, bytes, 14600) == 14600 && n_segs == 10);
+              tcp_send(&sock, bytes, 14600, TCP_SEND_PLAIN) == 14600 && n_segs == 10);
         hole = read32be(segs[1].data + 4);
         hole_len = segs[1].len - TCP_HDR_SIZE;
         sent_end = conn->snd_nxt;
@@ -4252,7 +4443,7 @@ int main(void)
         conn = open_conn(&sock, 85, &peer_seq, &lport);
         grow_window(&sock, conn, 85, lport, peer_seq, 12 * TCP_MSS);
         CHECK("a burst of ten segments is taken",
-              tcp_send(&sock, bytes, 14600) == 14600 && n_segs == 10);
+              tcp_send(&sock, bytes, 14600, TCP_SEND_PLAIN) == 14600 && n_segs == 10);
         hole1 = read32be(segs[1].data + 4);
         hole2 = read32be(segs[4].data + 4);
         sent_end = conn->snd_nxt;
@@ -4286,7 +4477,7 @@ int main(void)
         conn = open_conn(&sock, 86, &peer_seq, &lport);
         grow_window(&sock, conn, 86, lport, peer_seq, 12 * TCP_MSS);
         CHECK("a burst of six segments is taken",
-              tcp_send(&sock, bytes, 8760) == 8760 && n_segs == 6);
+              tcp_send(&sock, bytes, 8760, TCP_SEND_PLAIN) == 8760 && n_segs == 6);
         lost_from = conn->snd_una;
         lost_to = conn->snd_nxt;
         n_segs = 0;
@@ -4335,7 +4526,7 @@ int main(void)
         conn = open_conn(&sock, 88, &peer_seq, &lport);
         grow_window(&sock, conn, 88, lport, peer_seq, 12 * TCP_MSS);
         CHECK("a burst of six segments is taken",
-              tcp_send(&sock, bytes, 8760) == 8760 && n_segs == 6);
+              tcp_send(&sock, bytes, 8760, TCP_SEND_PLAIN) == 8760 && n_segs == 6);
         lost_from = conn->snd_una;
         lost_to = conn->snd_nxt;
         n_segs = 0;
@@ -4386,7 +4577,7 @@ int main(void)
         conn = open_conn(&sock, 89, &peer_seq, &lport);
         grow_window(&sock, conn, 89, lport, peer_seq, 12 * TCP_MSS);
         CHECK("a burst of ten segments is taken",
-              tcp_send(&sock, bytes, 14600) == 14600 && n_segs == 10);
+              tcp_send(&sock, bytes, 14600, TCP_SEND_PLAIN) == 14600 && n_segs == 10);
         hole = read32be(segs[1].data + 4);
         sent_end = conn->snd_nxt;
         rx(89, lport, peer_seq, hole, F_ACK, 65535, (const char *)0, 0);
@@ -4419,7 +4610,7 @@ int main(void)
         conn = open_conn(&sock, 90, &peer_seq, &lport);
         grow_window(&sock, conn, 90, lport, peer_seq, 12 * TCP_MSS);
         CHECK("a burst of six segments is taken",
-              tcp_send(&sock, bytes, 8760) == 8760 && n_segs == 6);
+              tcp_send(&sock, bytes, 8760, TCP_SEND_PLAIN) == 8760 && n_segs == 6);
         lost_from = conn->snd_una;
         lost_to = conn->snd_nxt;
         rx(90, lport, peer_seq, lost_from, (uint8_t)(F_ACK | F_FIN), 65535, (const char *)0, 0);
@@ -4441,32 +4632,7 @@ int main(void)
               conn->recovering == 0 && conn->snd_una == lost_to);
     }
 
-    {
-        struct socket sock;
-        struct tcb *conn;
-        uint32_t peer_seq = 15000, a_end, b_end;
-        uint16_t lport;
-        static uint8_t bytes[2920];
-
-        reset_all();
-        conn = open_conn(&sock, 87, &peer_seq, &lport);
-        CHECK("two segments go out", tcp_send(&sock, bytes, 2920) == 2920 && n_segs == 2);
-        a_end = read32be(segs[0].data + 4) + TCP_MSS;
-        b_end = a_end + TCP_MSS;
-        CHECK("the sample is on the first", conn->rtt_start != 0 && conn->rtt_seq == a_end);
-        kernel_ticks++;
-        rx(87, lport, peer_seq, a_end, F_ACK, 65535, (const char *)0, 0);
-        CHECK("and its acknowledgement ends the sample", conn->rtt_start == 0);
-        n_segs = 0;
-        CHECK("a third segment goes out", tcp_send(&sock, bytes, 1460) == 1460 && n_segs == 1);
-        CHECK("with a sample on it", conn->rtt_start != 0 && conn->rtt_seq == b_end + TCP_MSS);
-        kernel_ticks++;
-        rx(87, lport, peer_seq, b_end, F_ACK, 65535, (const char *)0, 0);
-        CHECK("the acknowledgement of the second does not end it", conn->rtt_start != 0);
-        kernel_ticks += 9;
-        rx(87, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
-        CHECK("the acknowledgement of the third does", conn->rtt_start == 0);
-    }
+    rtt_sample_rows();
 
     {
         struct socket sock;
