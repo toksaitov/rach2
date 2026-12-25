@@ -1534,10 +1534,10 @@ static int medium_lost(const struct msc_device *m)
  * (`medium_lost`): a write sent again would go over another volume. Linux
  * refuses a removable disk from then on in the same way, and sends the command
  * to a fixed one again (`changed`, scsi_io_completion_action,
- * drivers/scsi/scsi_lib.c). A device with no other
- * unit in service is handed to the core, whose port reset brings the medium
- * back as a new disk; one with others keeps them, and this unit returns when
- * the device is plugged in again.
+ * drivers/scsi/scsi_lib.c). A device with no other unit in service is handed to
+ * the core, whose port reset brings each medium back as a new disk; one with
+ * others keeps them, and this unit returns once they are lost too or the device
+ * is plugged in again.
  */
 static void unit_lost(struct msc_device *m)
 {
