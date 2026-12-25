@@ -272,43 +272,52 @@ static int check_header(const uint8_t *h, uint64_t have, uint32_t *pages)
 typedef int (*bmap_fn)(struct vfs_mount *mnt, void *node, uint32_t index, uint64_t *block,
                        uint32_t *size);
 
-/**
- * The first sector of page `page` of the file `node`, whose blocks are `bs`
- * bytes, into `*lba`, 0 for a hole: 0, 1 when the blocks of the page are not
- * neighbours on the device, or `bmap`'s error.
- */
-static int page_sector(bmap_fn bmap, struct vfs_mount *mnt, void *node, uint32_t page, uint32_t bs,
-                       uint64_t *lba)
-{
-    uint64_t first = 0, b = 0;
-    uint32_t j, per;
-    int rc, apart = 0;
+/* A swap file's blocks, as `page_find` goes through them. */
+struct file_blocks {
+    bmap_fn bmap;
+    struct vfs_mount *mnt;
+    void *node;
+    uint32_t bs;  /* a block's bytes, at most a page's */
+    uint32_t at;  /* the file's next block */
+    uint32_t end; /* the block behind its last */
+};
 
-    if (bs > PAGE_SIZE) {
-        per = bs / PAGE_SIZE;
-        rc = bmap(mnt, node, page / per, &first, &bs);
-        *lba = first ? first * (bs / BLOCK_SECTOR_SIZE) +
-                           (uint64_t)(page % per) * (PAGE_SIZE / BLOCK_SECTOR_SIZE)
-                     : 0;
-        return rc;
-    }
-    per = PAGE_SIZE / bs;
-    for (j = 0; j < per; j++) {
-        rc = bmap(mnt, node, page * per + j, &b, &bs);
-        if (rc != 0) {
-            return rc;
+/**
+ * Find the next page of swap in the file `f`, from its block `at` on: blocks
+ * in a row that begin at a multiple of a page on the device. The buffer cache
+ * writes a page there whole, so a block of another file in the same one would
+ * take old bytes over what swap has written past the cache. 0 with the first
+ * sector in `*lba` and `at` behind the page; 1 when the file has no more;
+ * -EINVAL for a hole; or `bmap`'s error.
+ */
+static int page_find(struct file_blocks *f, uint64_t *lba)
+{
+    uint32_t per = PAGE_SIZE / f->bs, got = 0;
+    uint64_t first = 0, b = 0;
+
+    while (got < per) {
+        int rc;
+
+        if (f->end - f->at < per) {
+            return 1;
         }
-        if (j == 0) {
+        rc = f->bmap(f->mnt, f->node, f->at + got, &b, &f->bs);
+        if (rc != 0 || b == 0) {
+            return rc != 0 ? rc : -EINVAL;
+        }
+        if (got == 0 && (b & (per - 1u)) == 0) {
             first = b;
+            got = 1;
+        } else if (got != 0 && b == first + got) {
+            got++;
+        } else {
+            f->at += got != 0 ? got : 1u;
+            got = 0;
         }
-        if (b == 0) {
-            *lba = 0;
-            return 0;
-        }
-        apart |= b != first + j;
     }
-    *lba = first * (bs / BLOCK_SECTOR_SIZE);
-    return apart;
+    f->at += per;
+    *lba = first * (f->bs / BLOCK_SECTOR_SIZE);
+    return 0;
 }
 
 /** Add page `page`, at sector `lba`, to the runs of `a`, which has room for
@@ -344,35 +353,43 @@ static int runs_add(struct swap_area *a, uint32_t *cap, uint32_t page, uint64_t 
 }
 
 /**
- * Map each page of the swap file `sf` to its sectors through its file
- * system's map of blocks (`bmap`), as Linux's generic_swapfile_activate,
- * into the runs of `a`, marking in `a->map` a page whose blocks are not
- * neighbours on the device, which swap then never uses. 0, -EINVAL for a
- * file with a hole, or -ENOMEM; on an error the runs are the caller's to
+ * Map the pages of `a` to the sectors of the swap file `sf`, of `bytes` bytes,
+ * through its file system's map of blocks (`bmap`), into the runs of `a`, as
+ * Linux's generic_swapfile_activate does: each page takes the next blocks of
+ * the file that serve (`page_find`), so that where some do not, a page lies
+ * further on in the file than its number says. The first gets the place of the
+ * header's page or one behind it, and is not used. The pages for which no
+ * blocks are left are marked in `a->map`, and swap never uses them. 0, -EINVAL
+ * for a file with a hole, or -ENOMEM; on an error the runs are the caller's to
  * free with the area.
  */
-static int map_file(const struct swap_file *sf, struct swap_area *a)
+static int map_file(const struct swap_file *sf, struct swap_area *a, uint64_t bytes)
 {
-    struct vfs_mount *mnt = sf->mnt->bind_of ? sf->mnt->bind_of : sf->mnt;
-    bmap_fn bmap = mnt->type->ops->bmap;
-    uint32_t cap = 0, page, bs = 0;
-    uint64_t b;
-    int rc = bmap(mnt, sf->node, 0, &b, &bs);
+    struct file_blocks f = {0, 0, 0, 0, 0, 0};
+    uint32_t cap = 0, page;
+    uint64_t b, lba = 0, blocks;
+    int rc;
 
-    if (rc == 0 && (bs < BLOCK_SECTOR_SIZE || (bs & (bs - 1u)) != 0)) {
-        rc = -EINVAL;
+    f.mnt = sf->mnt->bind_of ? sf->mnt->bind_of : sf->mnt;
+    f.bmap = f.mnt->type->ops->bmap;
+    f.node = sf->node;
+    rc = f.bmap(f.mnt, f.node, 0, &b, &f.bs);
+    if (rc != 0) {
+        return rc;
     }
+    if (f.bs < BLOCK_SECTOR_SIZE || f.bs > PAGE_SIZE || (f.bs & (f.bs - 1u)) != 0) {
+        return -EINVAL;
+    }
+    blocks = bytes / PAGE_SIZE * (PAGE_SIZE / f.bs);
+    f.end = blocks < 0xFFFFFFFFu ? (uint32_t)blocks : 0xFFFFFFFFu;
     for (page = 0; rc == 0 && page < a->pages; page++) {
-        uint64_t lba = 0;
-
-        rc = page_sector(bmap, mnt, sf->node, page, bs, &lba);
-        if (rc == 0 && lba == 0) {
+        rc = page_find(&f, &lba);
+        if (rc == -EINVAL) {
             klog(KLOG_ERR, "swap", "on: %s: the file has holes", sf->path);
-            rc = -EINVAL;
         } else if (rc == 1) {
-            a->map[page] = SWAP_MAP_BAD; /* not one run of sectors */
+            a->map[page] = SWAP_MAP_BAD;
             rc = 0;
-        } else if (rc == 0 && page > 0 && a->map[page] != SWAP_MAP_BAD) {
+        } else if (rc == 0 && a->map[page] != SWAP_MAP_BAD) {
             rc = runs_add(a, &cap, page, lba);
         }
     }
@@ -569,7 +586,7 @@ static int area_make(int index, const struct swap_file *sf, const uint8_t *h, ui
         a.extent_count = 1;
         a.dev = sf->view;
     } else {
-        rc = map_file(sf, &a);
+        rc = map_file(sf, &a, bytes);
         if (rc != 0) {
             area_free(&a);
             return rc;

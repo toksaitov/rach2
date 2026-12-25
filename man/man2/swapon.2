@@ -45,8 +45,11 @@ from
 .Pa /dev/zero
 leaves it.
 Swap reads and writes the file's sectors directly, through the map of its
-blocks taken when the area is added; a page whose blocks are not
-neighbours on the device is left unused.
+blocks taken when the area is added.
+On a file system with blocks smaller than a page, each page of the area
+takes the next blocks of the file that are neighbours on the device and
+begin at a page's boundary there; the blocks passed over are left unused,
+and the area is smaller by them.
 While the area is on, the file cannot be opened for writing, which answers
 .Er ETXTBSY ,
 and its mount cannot be made read-only, which answers
