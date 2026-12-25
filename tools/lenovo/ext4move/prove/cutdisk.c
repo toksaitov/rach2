@@ -8,9 +8,10 @@
  * event, counted in `events`. At the event that `cut` names the power goes:
  * of the writes since the last flush, that event's own among them, each
  * sector has reached the disk or has not, as `seed` draws it; what the
- * machine had in memory, volpeer too, is gone. `rot` names an event whose
- * write leaves one wrong byte, `bad` one that answers with EIO. The numbers
- * are in files, not in the environment, so that a run can change them.
+ * machine had in memory, volpeer too, is gone. `rot` names an event from
+ * which on the first write leaves one wrong byte, `bad` one that answers with
+ * EIO. The numbers are in files, not in the environment, so that a run can
+ * change them.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -149,9 +150,10 @@ ssize_t pwrite(int fd, const void *buf, size_t n, off_t at)
     }
     keep(n, at);
     done = real_pwrite(fd, buf, n, at);
-    if (now == number("rot")) {
+    if (number("rot") != 0 && now >= number("rot")) {
         char byte = (char)(((const char *)buf)[n / 2] ^ 1);
 
+        (void)unlink(in_dir("rot"));
         (void)!real_pwrite(openat(AT_FDCWD, in_dir("disk"), O_WRONLY), &byte, 1,
                            at + (off_t)(n / 2));
     }
