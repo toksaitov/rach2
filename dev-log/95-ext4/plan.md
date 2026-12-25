@@ -539,6 +539,8 @@ Files and disks:
 | After a loss of power a name removed before an `fsync` could be back, or a file moved into a new directory could be without a path | A removal and a new directory's name stay noted until the disk has them | `208b4591ab` |
 | After a loss of power a removed file could be gone while a name given just before it, or a directory above that name, was not there: a branch that `git gc` had packed, say | The names are counted, and a removal waits for each of them and for the directories above it | `584ae3af05`, `ab6e5b7ada` |
 | A file that grew could take in what a program had stored through a mapping behind its old end, where zeros belong | The rest of the last page is made zeros before the file grows | `68a3a7365a` |
+| On a disk that had not answered for minutes, older data could come back over newer, in a file or in the memory of a program that had been swapped out | The place of a write without an answer takes no other write until the disk has answered it, and the program or the volume hears of an error | `c6253bd890` |
+| A guest whose host had slept could have its root read-only until the next start, though its disk was sound | The sleep costs one of the four waits of 30 seconds that a disk is given, and not all of them | `b1cabd5461` |
 | A sound volume could be reported as damaged, and so be checked at the next start or become read-only | The search for a file's name goes on at a whole entry after a change of the directory | `ed7b9dfd5f` |
 | An `fsync` through an overlay could report an old error again at each call | Each open file hears of an error once | `3a6271e7dc` |
 
@@ -548,6 +550,7 @@ Memory:
 |---|---|---|
 | A program's change to its private copy of a file could reach the file and every other program that has it | The copy is made whenever a file or another program may have the page | `499604ecd5` |
 | With swap on, some memory was not given back until the programs that had it ended, so that short memory got shorter | It is given back as other swapped memory is | `c14121b372` |
+| Programs could be ended for want of memory while the pages of large files that they had mapped stayed in memory unused | Such pages are given back while the file is still mapped | `e8eb1e759a` |
 | The kernel could use the record of a thread or of a FUSE mount that was already freed, which can stop the machine | Each record stays until its last reader is done | `85751fca2a`, `51fe25682f`, `85996306fb` |
 
 Waits, and calls that answered wrong:
