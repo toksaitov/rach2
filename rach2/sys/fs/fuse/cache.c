@@ -415,11 +415,11 @@ static uint32_t pages_unlink(uint32_t want, struct fuse_page **list)
 {
     struct fuse_page *p, *newer;
     struct fuse_conn *fc;
-    uint32_t flags, looked, taken = 0;
+    uint32_t flags, looked = 0, taken = 0;
 
     rcu_read_lock();
     flags = spin_lock_irqsave(&page_lock);
-    for (p = page_oldest, looked = 0; p && taken < want && looked < FUSE_TAKE_LOOKS; looked++) {
+    for (p = page_oldest; p && taken < want && looked < FUSE_TAKE_LOOKS; looked++) {
         newer = p->newer;
         fc = p->node->fs->conn;
         if (page_clean(p) && fuse_conn_enter_now(fc)) {
