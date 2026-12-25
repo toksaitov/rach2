@@ -439,7 +439,7 @@ int main(int argc, char **argv)
         return 2;
     }
     writing = shrinking || data || strcmp(argv[1], "relocate") == 0 || strcmp(argv[1], "esp") == 0;
-    fd = open(argv[2], writing ? O_RDWR : O_RDONLY);
+    fd = open(argv[2], writing ? O_RDWR | O_DSYNC : O_RDONLY);
     if (fd < 0) {
         fprintf(stderr, "diskctl: cannot open %s: %s\n", argv[2], strerror(errno));
         return 1;

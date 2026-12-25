@@ -478,11 +478,16 @@ static void slot_unread(void)
     }
 }
 
-/** Open the boot partition for a command that may write it, and validate its
- *  volume into `bs`. Returns 0, or -1 having said why. */
+/**
+ * Open the boot partition for a command that may write it, and validate its
+ * volume into `bs`. A verb puts one write before another so that a loss of
+ * power between them leaves a disk that boots, and a USB stick may keep the
+ * two in its cache in any order, so each write is on the medium when it
+ * returns (O_DSYNC). Returns 0, or -1 having said why.
+ */
 static int open_slot(void)
 {
-    if (open_partition(O_RDWR) != 0) {
+    if (open_partition(O_RDWR | O_DSYNC) != 0) {
         return -1;
     }
     if (slot_read() != 0) {
@@ -2813,7 +2818,8 @@ static int cmd_grub(const char *path)
         return 1;
     }
 
-    g.fd = open("/dev/grubcore", O_RDWR);
+    /* The tail slot is on the medium before the entry sector names it. */
+    g.fd = open("/dev/grubcore", O_RDWR | O_DSYNC);
     if (g.fd < 0) {
         fprintf(stderr, "bootctl: this machine has no boot loader window (no /dev/grubcore)\n");
         return 1;

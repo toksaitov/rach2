@@ -29,14 +29,17 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-static int busy, rereads;
+static int busy, rereads, cached;
 static char image_path[4096], esp_path[4096];
 
 #define DISK 4096u /* the sectors of disk 0, the GUID table's image */
 
-/** Open `path`, with `/dev/disk0` standing for the GUID table's image. */
+/** Open `path`, with `/dev/disk0` standing for the GUID table's image, and
+ *  count in `cached` an open for writing without O_DSYNC, whose writes a
+ *  stick may put on its medium in any order. */
 static int image_open(const char *path, int flags)
 {
+    cached += flags != O_RDONLY && !(flags & O_DSYNC);
     return open(strcmp(path, "/dev/disk0") == 0 ? image_path : path, flags);
 }
 
@@ -369,6 +372,7 @@ int main(void)
     close(fd);
     unlink(esp_path);
     check_shrink();
+    CHECK("each write is on the medium before the next", cached == 0);
 
     if (fails == 0) {
         printf("diskctl_hosttest: PASS\n");

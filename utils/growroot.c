@@ -375,7 +375,7 @@ static int grow_mbr(int disk, int entry, unsigned long want_id, const struct par
         return 0;
     }
     printf("growroot: entry: %s from %llu to %llu sectors\n", part_node, p->count, new_count);
-    fd = open(dev, O_RDWR);
+    fd = open(dev, O_RDWR | O_DSYNC);
     if (fd < 0) {
         return fail(dev, strerror(errno));
     }
@@ -493,7 +493,7 @@ static int grow_gpt(int disk, int entry, const unsigned char *want_guid, const s
 
     snprintf(dev, sizeof(dev), "/dev/disk%d", disk);
     snprintf(part_node, sizeof(part_node), "/dev/disk%dp%d", disk, entry);
-    fd = open(dev, O_RDWR);
+    fd = open(dev, O_RDWR | O_DSYNC);
     if (fd < 0) {
         return fail(dev, strerror(errno));
     }

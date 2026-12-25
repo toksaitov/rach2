@@ -72,12 +72,15 @@ static FILE *fake_fopen(const char *path, const char *mode)
 
 /** Open a device as a descriptor the replacements know: 10 for the disk
  *  read during discovery, 12 for the disk opened to write, and 11 for the
- *  root partition, read for its ext2 magic. Counts open descriptors. */
+ *  root partition, read for its ext2 magic. The writer's has O_DSYNC, so that
+ *  each write is on the medium before the next. Counts open descriptors. */
 static int fake_open(const char *path, int flags, ...)
 {
     opens++;
     if (strcmp(path, "/dev/disk0") == 0) {
-        return flags == O_RDWR ? 12 : 10;
+        CHECK(flags == O_RDONLY || flags == (O_RDWR | O_DSYNC),
+              "the disk is opened to read, or to write with O_DSYNC");
+        return flags == O_RDONLY ? 10 : 12;
     }
     CHECK(strcmp(path, "/dev/disk0p1") == 0 && flags == O_RDONLY,
           "the ext2 magic is read from the selected partition");

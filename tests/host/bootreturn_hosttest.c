@@ -81,12 +81,14 @@ static int run(const struct row *r)
         exit(1);
     }
     close(devfd);
+    devfd = -1;
     rc = cmd_return();
     bad = (rc == 0) != r->restarts;
     bad += !env_is("recordfail", r->restarts ? NULL : r->mark);
     bad += !env_is(RETURNS_KEY, r->then);
     bad += !env_is(CHECK_KEY, r->check);
     bad += !env_is("saved_entry", "candidate");
+    bad += (fcntl(devfd, F_GETFL) & O_DSYNC) == 0; /* no write waits in a cache */
     close(devfd);
     if (bad) {
         fprintf(stderr, "  FAIL: %s: return answers %d\n", r->name, rc);
