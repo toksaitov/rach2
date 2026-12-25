@@ -133,14 +133,12 @@ The journal's line `corrupted or uncleanly shut down, renaming and replacing` is
 * Steps:
   1. `sh $e plug small`, a disk with 6 MiB free. In its window copy `An old film.bin` and paste it there. Read the message, and choose Copy Anyway. Remove the part that was copied, eject, `sh $e unplug small`, `sh $e look small`.
   2. In the terminal `df -h ~`, then `fallocate -l 2G ~/big`, or more, until less than 1.5 GiB is free, and `rach2-profile add nixpkgs#inkscape`.
-  3. Fill the rest: `dd if=/dev/zero of=~/rest bs=1M`. Open `~/user-test/text.utf8` in Mousepad, and save it under a new name with Ctrl+Shift+S.
+  3. Fill the rest: `dd if=/dev/zero of=~/rest bs=1M`. Open `~/user-test/note.txt` in Mousepad, add a line, and save it with Ctrl+S. Close the message, and read the file in the terminal, `cat ~/user-test/note.txt`.
   4. Restart with the disk full, and log in.
-  5. `rm ~/big ~/rest`, `df -h ~`, and save the text again.
-* Sees: the file manager says before it copies that there is not enough space, and when it is told to go on, `No space left on device`. Linux finds the small disk whole. The package is refused in seconds and before anything is downloaded, with what it needs, the reserve and what is free. Mousepad says `Failed to save the document` and why, and keeps the text in its window. The machine starts with the full disk as with an empty one: the login window comes, the password is taken, the desktop is drawn, and `/` is `rw`. What is removed is free at once, and the text saves.
-* A failure looks like: a copy that ends without a word and is shorter than its file; a login that is refused, or a system that is read-only after the restart; space that does not come back.
+  5. `rm ~/big ~/rest`, `df -h ~`. Open the text, add the line again, and save it.
+* Sees: the file manager says before it copies that there is not enough space, and when it is told to go on, `No space left on device`. Linux finds the small disk whole. The package is refused in seconds and before anything is downloaded, with what it needs, the reserve and what is free. Mousepad says `Failed to save the document` and why, and keeps the text in its window; the file has its old text. The machine starts with the full disk as with an empty one: the login window comes, the password is taken, the desktop is drawn, and `/` is `rw`. What is removed is free at once, and the text saves.
+* A failure looks like: a copy that ends without a word and is shorter than its file; a text that is empty or cut after the save that failed; a login that is refused, or a system that is read-only after the restart; space that does not come back.
 * Pictures: `e6-warning`, `e6-refused`, `e6-not-saved`, `e6-full-login`, `e6-freed`.
-
-One fault is known here and needs no card: a text that Mousepad saves over its old file, and not under a new name, leaves that file empty when the disk is full. It is [GLib's](upstream.md#glib-empties-the-file-it-replaces-when-the-disk-is-full), the same on Linux, and repaired upstream. The text is still in the window, and saving it once there is room writes it.
 
 ## What the test leaves out
 

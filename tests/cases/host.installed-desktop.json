@@ -104,6 +104,31 @@
       "native": {"plan": "host"}
     },
     {
+      "case_id": "host.installed-desktop.full",
+      "behavior": "a text saved over its file on a full volume leaves the file as it was, and is written once there is room",
+      "units": ["nix/desktop", "nix-init", "tests/system/installed-desktop/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["installed-desktop", "full"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3", "ssh"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, whose directory it keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "Mousepad says that the save failed; the file then has its old text, with nothing beside it but the file that fills the volume; and after that one's removal the same save writes the new text", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "desktop-check-disk", "node": "nix/desktop-check.disk", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
       "case_id": "host.installed-desktop.accounts",
       "behavior": "two accounts have a graphical session each",
       "units": ["nix/desktop", "nix-init", "tests/system/installed-desktop/check.py"],
