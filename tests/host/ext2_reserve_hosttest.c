@@ -602,6 +602,18 @@ int bcache_drop(block_device_t *dev)
     return 0;
 }
 
+/** Nothing is dirty: only a replay asks, and no row has a journal. */
+uint32_t bcache_dirty_count(void)
+{
+    return 0;
+}
+
+/** As `bcache_dirty_count`. */
+uint32_t bcache_capacity(void)
+{
+    return BCACHE_MIN_BUFFERS;
+}
+
 /** `bcache_wait_unheld`, which no row kills. */
 int bcache_wait_unheld_killable(block_device_t *dev, uint64_t block)
 {
