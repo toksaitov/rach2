@@ -40,7 +40,8 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 mkdir -p "$(dirname "$disk")"
-beside=$(cd "$(dirname "$disk")" && pwd)
+# Nix takes no store below a symbolic link.
+beside=$(cd "$(dirname "$disk")" && pwd -P)
 work=$(mktemp -d "$beside/rach2-mkdisk.XXXXXX")
 
 mkdir -p "$work/data/nixos" "$work/data/home"

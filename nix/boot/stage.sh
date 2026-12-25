@@ -31,11 +31,9 @@ umask 022
 here=$(cd "$(dirname "$0")" && pwd)
 init=$1 generation=$2 data=$3
 shift 3
-case $data in
-    /*) ;;
-    *) data=$(pwd)/$data ;;
-esac
 [ -d "$data" ] || { echo "stage: $data is not a directory" >&2; exit 1; }
+# Nix takes no store below a symbolic link.
+data=$(cd "$data" && pwd -P)
 image=$data/nixos/root.ext2
 [ ! -e "$image" ] || { echo "stage: $image is there already" >&2; exit 1; }
 
