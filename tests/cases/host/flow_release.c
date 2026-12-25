@@ -625,6 +625,31 @@ static int commit_mock(const char *command)
     }
     return -1;
 }
+/**
+ * Answer the looks that release.sh takes at what would boot next: at a file,
+ * which is absent; at the slot that `bootctl config` writes, which holds what
+ * RELEASE_TEST_CONFIG says; and at the trial, of which none is armed. Return
+ * -1 for any other command.
+ */
+static int look_mock(const char *command)
+{
+    static const char slot[] = "d=/dev/disk0p1\n";
+    if (!strncmp(command, "test -f ", 8)) {
+        append(ev("RELEASE_TEST_CALLS"), "machine read\n");
+        return 1;
+    }
+    if (!strncmp(command, slot, strlen(slot)) && strstr(command, "/boot/boot.cfg")) {
+        append(ev("RELEASE_TEST_CALLS"), "machine read boot.cfg\n");
+        puts(*ev("RELEASE_TEST_CONFIG") ? ev("RELEASE_TEST_CONFIG") : "empty");
+        return 0;
+    }
+    if (!strcmp(command, ANY_BOOTCTL " status")) {
+        append(ev("RELEASE_TEST_CALLS"), "machine read\n");
+        puts("bootctl: next_entry: empty");
+        return 0;
+    }
+    return -1;
+}
 static int ssh_mock(int argc, char **argv)
 {
     const char *host = argc > 2 ? argv[argc - 2] : "", *command = argc > 1 ? argv[argc - 1] : "";
@@ -648,10 +673,8 @@ static int ssh_mock(int argc, char **argv)
                                                : "root=/dev/disk0p3 rach2.slot=candidate");
         return 0;
     }
-    if (!strncmp(command, "test -f ", 8)) {
-        append(ev("RELEASE_TEST_CALLS"), "machine read\n");
-        return 1;
-    }
+    if ((status = look_mock(command)) >= 0)
+        return status;
     /* bootscreen.sh on the trial boot: term's lit login, or with
      * RELEASE_TEST_SCREEN=dark a session that holds the console. */
     if (!strcmp(command, "sh -s")) {
@@ -691,11 +714,6 @@ static int ssh_mock(int argc, char **argv)
         }
         if (!strcmp(ev("RELEASE_TEST_BOOT"), "same"))
             append(ev("RELEASE_TEST_CALLS"), "machine write hup 4812\n");
-        return 0;
-    }
-    if (!strcmp(command, ANY_BOOTCTL " status")) {
-        append(ev("RELEASE_TEST_CALLS"), "machine read\n");
-        puts("bootctl: next_entry: empty");
         return 0;
     }
     if (!strcmp(command, "cat /etc/rach2/release 2> /dev/null; echo answered")) {
@@ -951,6 +969,7 @@ struct release_row {
     const char *record, *sha, *writes, *runs, *git, *accept, *machines, *windows, *native,
         *failures, *milestone, *ancestor, *master, *push, *lenovo, *prepare, *hold, *testing,
         *cmdline, *open, *slots;
+    const char *config; /* what the slot of bootctl config holds, or NULL, empty */
     const char *screen; /* "dark" fails the trial, "no-login" fails the final check */
     const char *detach; /* the Mac's run waits until the release has ended */
     const char *again;  /* the machine of -a, or NULL for a release */
@@ -1084,6 +1103,7 @@ static void run(struct release *r, const struct release_row *spec)
     spec_env("RELEASE_TEST_CMDLINE", spec->cmdline);
     spec_env("RELEASE_TEST_OPEN", spec->open);
     spec_env("RELEASE_TEST_SLOTS", spec->slots);
+    spec_env("RELEASE_TEST_CONFIG", spec->config);
     spec_env("RELEASE_TEST_SCREEN", spec->screen);
     spec_env("RELEASE_TEST_DETACH", spec->detach);
     if (spec->native) {
@@ -1701,12 +1721,40 @@ static int build_rows(struct release *r)
                "the build sums and fetches its bootctl, which the recovery trial may need") &&
            ok;
 }
+/**
+ * A boot entry left in the slot that `bootctl config` writes, which GRUB
+ * reads before the trial's, stops the release before its build and before
+ * anything is written on the machine, until the trial has passed.
+ */
+static int config_rows(struct release *r)
+{
+    struct fixture *f = r->f;
+    char native[6000];
+    int ok;
+    run(r, &(struct release_row){.record = r->head, .git = "yes", .config = "a boot entry"});
+    ok = check(r,
+               f->status == 1 && called(r, "^machine read boot.cfg$") &&
+                   fx_has(record(r), "\nfailed preflight: the slot bootctl config writes: a boot "
+                                     "entry; ") &&
+                   !called(r, "^(testing|machine write)"),
+               "a boot entry in the slot of bootctl config stops the release before the build");
+    snprintf(native, sizeof(native), "%slenovo done %s run l\n", r->tried, T);
+    run(r, &(struct release_row){.record = native,
+                                 .git = "yes",
+                                 .writes = "yes",
+                                 .accept = "pass",
+                                 .machines = LENOVO,
+                                 .config = "a boot entry"});
+    return check(r, !f->status && !called(r, "^machine read boot.cfg$"),
+                 "the slot of bootctl config is not read once the trial has passed") &&
+           ok;
+}
 /** The trial boot goes on only with the slot and the console it was given. */
 static int trial_rows(struct release *r)
 {
     struct fixture *f = r->f;
     char installed[6000];
-    int ok = 1;
+    int ok = config_rows(r);
     snprintf(installed, sizeof(installed), "%sinstall done %s root r\n", r->installing, T);
     run(r, &(struct release_row){.record = installed,
                                  .git = "yes",
