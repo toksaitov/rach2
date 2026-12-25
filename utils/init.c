@@ -1798,7 +1798,8 @@ static void add_to_check(const char *uuid)
 /** What the EXTSUPER_ bits `unclean` say of a volume, the gravest first. */
 static const char *unclean_words(unsigned unclean)
 {
-    return (unclean & EXTSUPER_ERRORS)    ? "with errors"
+    return (unclean & EXTSUPER_TORN)      ? "with a wrong checksum in its superblock"
+           : (unclean & EXTSUPER_ERRORS)  ? "with errors"
            : (unclean & EXTSUPER_JOURNAL) ? "with its journal not replayed"
                                           : "not clean";
 }
@@ -3816,8 +3817,9 @@ static long fstab_options(char *options, char *data, size_t size, int *nofail)
  * Say why the partition node `node` was not mounted on `point`, from the
  * `error` of mount(2), and keep the volume's UUID for `check_unclean_volumes`
  * when its superblock says that it waits for a check: a volume whose journal
- * the kernel could not replay stands in no mount table, where that function
- * looks for the others. One that says it is whole is left to a person, since
+ * the kernel could not replay, or whose superblock a power cut left with a
+ * wrong checksum, stands in no mount table, where that function looks for the
+ * others. One that says it is whole is left to a person, since
  * `e2fsck -p` would pass over it.
  */
 static void note_refused(const char *node, const char *point, int error)
@@ -4309,8 +4311,8 @@ static void clear_recordfail(void)
 /**
  * Whether the volume on the partition node `node`, mounted read-only on
  * `point`, needs e2fsck: its superblock's valid bit is clear, its error bit
- * set, or its journal not replayed (`extsuper_unclean`). Puts its UUID in
- * `uuid` and says so on the console when it does.
+ * set, its checksum wrong, or its journal not replayed (`extsuper_unclean`).
+ * Puts its UUID in `uuid` and says so on the console when it does.
  *
  * A read-only mount writes nothing but a journal's replay, which clears its
  * mark, so the state on the disk is the one the kernel found at the mount,
@@ -4351,8 +4353,9 @@ static int left_unreplayed(const char *options)
  * The kernel checks a volume not cleanly unmounted when it mounts it, and when
  * its check stops at a fault or at its own limit, it mounts the volume
  * read-only and frees nothing on it, so that a damaged volume would lose space
- * until e2fsck ran. A volume whose journal does not replay is refused, but for
- * the root, which is then mounted read-only with `noload`. This kernel takes
+ * until e2fsck ran. A volume whose journal does not replay, or whose
+ * superblock has a wrong checksum, is refused, but for the root, which is then
+ * mounted read-only with `noload`. This kernel takes
  * no raw write of a partition, so e2fsck runs in the recovery system: each
  * volume `mount_fstab` was refused (`note_refused`), and each mount of a
  * `/dev/diskNpM` that /proc/mounts lists as `ro` and whose superblock says it

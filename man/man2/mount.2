@@ -726,6 +726,12 @@ and
 .Ql noload ,
 which leaves the journal alone; what the journal holds is then missing from
 the files seen, and the mount cannot be made writable.
+It also shows the files of a volume whose superblock has a wrong checksum,
+which is
+.Er EINVAL
+otherwise and which
+.Xr e2fsck 8
+mends.
 .Ql noload
 without
 .Dv MS_RDONLY

@@ -650,7 +650,8 @@ the saved default is
 no trial is armed, and the file system in the image, at
 .Pa /data/PATH ,
 has its error bit set, as the kernel leaves one whose check at the mount
-stopped at a fault, or a journal still to be replayed, as it stays when the
+stopped at a fault, a superblock with a wrong checksum, as a power cut in its
+write leaves it, or a journal still to be replayed, as it stays when the
 replay fails.
 It runs
 .Ql /sbin/e2fsck -p
