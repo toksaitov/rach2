@@ -133,3 +133,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: nothing to work around. The row `utillinux` of `tests/system/gnu_rows.sh` expects the warning, `8ef6f83097`.
 * Status: unreported.
 * Next: the function on the branch master, read on 2026-12-25 at `1bd40cb3c9d8`, still compares the whole field; look through the project's issues, then report it with the two runs.
+
+## debugfs drops an attribute without a word on a volume that lacks the feature
+
+* Project: e2fsprogs 1.47.4, `e2fsprogs-1.47.4.tar.gz` with SHA-256 `da274408...3b96`, which `vendor/e2fsprogs` pins; Ubuntu's 1.47.2 does the same.
+* Fails: on a volume without the feature `ext_attr`, `ea_set`, `ea_get`, `ea_rm` and `ea_list` of `debugfs` do nothing, print nothing and end with status 0. `ext2fs_xattrs_open` refuses such a volume with `EXT2_ET_MISSING_EA_FEATURE` (`lib/ext2fs/ext_attr.c:1753`), and each of the four commands returns past its message (`debugfs/xattrs.c:100`, `200`, `290` and `348`).
+* Found: 2026-12-25 on the testing PC, milestone 95, task #7137: `ext2_attrs_hosttest` failed 26,360 rows in the Rach2 guest and none on Linux. The guest has no `/etc/mke2fs.conf`, and the defaults compiled into our `mke2fs` leave `ext_attr` out.
+* Reproduction: `mke2fs -t ext4 -O ^ext_attr v.img 8M`; `debugfs -w -R 'write FILE f' v.img`; `debugfs -w -R 'ea_set /f user.a 1' v.img`; `debugfs -R 'ea_get /f user.a' v.img`. With `ext_attr` the last prints `user.a (1) = "1"`.
+* Evidence: both runs on Ubuntu with 1.47.2 on 2026-12-25, and the test's volume with 1.47.4.
+* Rach2: `ext2_attrs_hosttest.c` names `ext_attr` for its volumes, and ends when a volume does not have what debugfs was told to write.
+* Status: unreported.
+* Next: `xattrs.c` on the branch master, read on 2026-12-25 at `76b5934a82da`, is that of 1.47.4; look through the list's archive, then report it to linux-ext4 with the steps.
