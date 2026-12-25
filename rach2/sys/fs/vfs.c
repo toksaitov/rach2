@@ -10356,7 +10356,7 @@ static int mount_made(void *arg)
  * up, as Linux puts the later of two mounts on the earlier (`lock_mount`,
  * fs/namespace.c), and set it to 0; or, for a 0 there, count a loss
  * (`walk_lost`). 1, or -EINTR for a thread that is to end. The caller holds no
- * lock but the big one. Sleeps. */
+ * lock. Sleeps. */
 static int walk_again(uint32_t *making, int *lost)
 {
     if (!*making) {

@@ -1083,6 +1083,44 @@ static void message_enter(uint32_t vector, int timer)
     }
 }
 
+/** Count the start of a device's or the timer's interrupt, with interrupts
+ * off: the outermost one notes the cycle count. */
+static void irq_time_enter(struct percpu *cpu)
+{
+    if (cpu->irq_depth++ == 0) {
+        cpu->irq_entry_cycles = arch_cycles();
+    }
+}
+
+/**
+ * Count the end of an interrupt's handler, before any switch it asks for:
+ * the outermost one adds its cycles to `irq_cycles`, which the scheduler's
+ * task clock leaves out (`sched_clock_task`), as Linux's irqtime_account_irq
+ * adds a hard interrupt's time at its exit (kernel/sched/cputime.c:50-77).
+ * A reader on another processor reads the count within `irq_seq`.
+ */
+static void irq_time_exit(struct percpu *cpu)
+{
+    if (--cpu->irq_depth == 0) {
+        cpu->irq_seq++;
+        cpu->irq_cycles += arch_cycles() - cpu->irq_entry_cycles;
+        cpu->irq_seq++;
+    }
+}
+
+/** End an interrupt that went through its chain: close its time, put back the
+ * mark `mark` of the entry it interrupted (`callstat_enter`), then take the
+ * switch a wake or the tick asked for (`sched_irq_exit`), which none does out
+ * of the idle task's halt, whose quiescent state goes on (`rcu_irq_exit`) when
+ * `halted` says that the interrupt came in one. */
+static void irq_leave_chain(struct percpu *cpu, uint32_t mark, int halted)
+{
+    irq_time_exit(cpu);
+    callstat_leave(mark);
+    sched_irq_exit();
+    rcu_irq_exit(halted);
+}
+
 /**
  * Count a device's interrupt, run its vector's chain and end it at the
  * controller it came through.
@@ -1160,44 +1198,6 @@ static void message_enter(uint32_t vector, int timer)
  * quiescent state of RCU, which the interrupt leaves before its handlers read
  * anything (`rcu_irq_enter`).
  */
-/** Count the start of a device's or the timer's interrupt, with interrupts
- * off: the outermost one notes the cycle count. */
-static void irq_time_enter(struct percpu *cpu)
-{
-    if (cpu->irq_depth++ == 0) {
-        cpu->irq_entry_cycles = arch_cycles();
-    }
-}
-
-/**
- * Count the end of an interrupt's handler, before any switch it asks for:
- * the outermost one adds its cycles to `irq_cycles`, which the scheduler's
- * task clock leaves out (`sched_clock_task`), as Linux's irqtime_account_irq
- * adds a hard interrupt's time at its exit (kernel/sched/cputime.c:50-77).
- * A reader on another processor reads the count within `irq_seq`.
- */
-static void irq_time_exit(struct percpu *cpu)
-{
-    if (--cpu->irq_depth == 0) {
-        cpu->irq_seq++;
-        cpu->irq_cycles += arch_cycles() - cpu->irq_entry_cycles;
-        cpu->irq_seq++;
-    }
-}
-
-/** End an interrupt that went through its chain: close its time, put back the
- * mark `mark` of the entry it interrupted (`callstat_enter`), then take the
- * switch a wake or the tick asked for (`sched_irq_exit`), which none does out
- * of the idle task's halt, whose quiescent state goes on (`rcu_irq_exit`) when
- * `halted` says that the interrupt came in one. */
-static void irq_leave_chain(struct percpu *cpu, uint32_t mark, int halted)
-{
-    irq_time_exit(cpu);
-    callstat_leave(mark);
-    sched_irq_exit();
-    rcu_irq_exit(halted);
-}
-
 void _irq_router(isr_params_t *params)
 {
     int eoi_word_set = lapic_eoi_enter();

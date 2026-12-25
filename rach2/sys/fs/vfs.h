@@ -1725,8 +1725,7 @@ void vfs_leave_own(struct vfs_mount *mnt);
 /** Wait until the unmount that `vfs_enter_sync` met has ended, with all it had
  * to write on the medium, or is refused: 0, and the caller looks for the mount
  * again; or -EINTR for a thread that is to end. The unmount may
- * need any lock, so the caller holds none but the big one, which the sleep
- * gives back, and is on no mount. */
+ * need any lock, so the caller holds none, and is on no mount. */
 int vfs_ending_wait(struct vfs_ending *end);
 /** For a power off, wait until no mount of a disk is being unmounted, until the
  * tick `deadline` at most. 1, or 0 when that has come. Called as

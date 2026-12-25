@@ -353,6 +353,22 @@ static uintptr_t frame_prev_free(uintptr_t floor, uintptr_t from)
     return floor - 1u;
 }
 
+/** Count the frames the allocator manages, the free ones above the boot's
+ * reservations, and those of them in the window, once at boot. */
+static void frame_count_managed(void)
+{
+    uintptr_t frame;
+
+    _managed_frames = 0;
+    _managed_window_frames = 0;
+    for (frame = _user_frames_start; frame < _frames_number; frame++) {
+        if (_frames[frame] == 0) {
+            _managed_frames++;
+            _managed_window_frames += frame < _window_frames;
+        }
+    }
+}
+
 /**
  * The architecture places the frame table (`mmu_frame_table`): below the
  * window with the other boot tables on i686, at the top of memory on
@@ -374,22 +390,6 @@ static uintptr_t frame_prev_free(uintptr_t floor, uintptr_t from)
  * HARD_MEMORY_LIMIT and PAGE_SIZE again, so that frame.c compiles on the
  * host, and the boot stops if the two copies differ.
  */
-/** Count the frames the allocator manages, the free ones above the boot's
- * reservations, and those of them in the window, once at boot. */
-static void frame_count_managed(void)
-{
-    uintptr_t frame;
-
-    _managed_frames = 0;
-    _managed_window_frames = 0;
-    for (frame = _user_frames_start; frame < _frames_number; frame++) {
-        if (_frames[frame] == 0) {
-            _managed_frames++;
-            _managed_window_frames += frame < _window_frames;
-        }
-    }
-}
-
 void init_paging(struct frame_map *map)
 {
     uintptr_t frame, first, last;

@@ -299,7 +299,7 @@ void timer_service_ipi(void);
 
 /** Compare the services' next times with the boot processor's event and
  * kick it when an earlier one was added. Another processor's, with
- * interrupts off and no lock but the big one held. */
+ * interrupts off and no lock held. */
 void timer_idle_notify(void);
 
 /** Catch up the global clock when the boot processor leaves idle. No lock is

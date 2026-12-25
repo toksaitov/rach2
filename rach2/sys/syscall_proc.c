@@ -9691,6 +9691,36 @@ static long mprotect_refused(const struct mm *mm, uintptr_t addr, uintptr_t leng
 }
 
 /**
+ * Where mprotect's change of [addr, stop) to the access bits `prot` stops
+ * for the overcommit policy: the start, `addr` at the least, of the first
+ * region that the change charges (`vm_protect_charges`) and whose charge
+ * the policy refuses beside those of the regions before it, with `*why` -1,
+ * as Linux's mprotect_fixup answers ENOMEM for that region after it changed
+ * those before; `stop` when every charge fits.
+ */
+static uintptr_t mprotect_commit_stop(const vm_space_t *vm, uintptr_t addr, uintptr_t stop,
+                                      uint32_t prot, int *why)
+{
+    uintptr_t pending = 0;
+    const vma_t *r;
+
+    for (r = vm_lower(vm, addr); r && r->start < stop; r = vm_next(r)) {
+        uintptr_t s = r->start > addr ? r->start : addr;
+        uintptr_t e = r->end < stop ? r->end : stop;
+
+        if (!vm_protect_charges(r, prot)) {
+            continue;
+        }
+        if (commit_check(vm, (e - s) / PAGE_SIZE, (long)(pending / PAGE_SIZE)) != 0) {
+            *why = -1;
+            return s;
+        }
+        pending += e - s;
+    }
+    return stop;
+}
+
+/**
  * Change the protection of a range under the protection key `key`, or -1
  * for mprotect's: the core of mprotect(2) and pkey_mprotect(2). Its
  * arguments are addr (page aligned), length and prot. The checks run in
@@ -9722,36 +9752,6 @@ static long mprotect_refused(const struct mm *mm, uintptr_t addr, uintptr_t leng
  * arch_override_mprotect_pkey chooses. The caller holds the regions' lock
  * to write.
  */
-/**
- * Where mprotect's change of [addr, stop) to the access bits `prot` stops
- * for the overcommit policy: the start, `addr` at the least, of the first
- * region that the change charges (`vm_protect_charges`) and whose charge
- * the policy refuses beside those of the regions before it, with `*why` -1,
- * as Linux's mprotect_fixup answers ENOMEM for that region after it changed
- * those before; `stop` when every charge fits.
- */
-static uintptr_t mprotect_commit_stop(const vm_space_t *vm, uintptr_t addr, uintptr_t stop,
-                                      uint32_t prot, int *why)
-{
-    uintptr_t pending = 0;
-    const vma_t *r;
-
-    for (r = vm_lower(vm, addr); r && r->start < stop; r = vm_next(r)) {
-        uintptr_t s = r->start > addr ? r->start : addr;
-        uintptr_t e = r->end < stop ? r->end : stop;
-
-        if (!vm_protect_charges(r, prot)) {
-            continue;
-        }
-        if (commit_check(vm, (e - s) / PAGE_SIZE, (long)(pending / PAGE_SIZE)) != 0) {
-            *why = -1;
-            return s;
-        }
-        pending += e - s;
-    }
-    return stop;
-}
-
 static long mprotect_key_locked(isr_params_t *params, int key)
 {
     uintptr_t addr = SC_ARG(params, 0);

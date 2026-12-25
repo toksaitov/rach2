@@ -80,7 +80,7 @@ extern struct workq *const work_shared;
  * other, in up to WORKQ_THREADS threads (work.c), which the queue starts as
  * it needs them and then keeps: once so many works sleep, the next one waits.
  * NULL when memory for the queue or its first thread cannot be had. The queue
- * stays for good. Process context; no lock held but the big one.
+ * stays for good. Process context; no lock held.
  *
  * Before the first program starts there are no threads, since init is process
  * 1: a queue made then gets its thread from `work_threads_start`, and the

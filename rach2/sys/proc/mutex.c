@@ -633,12 +633,6 @@ static int write_take(struct rwsem *s)
     return 0;
 }
 
-/**
- * A free lock is taken by one exchange. Otherwise the writer counts itself
- * waiting, under the spinlock, for its whole wait, a spin or a sleep, so that
- * readers that come meanwhile queue behind it (RWSEM_WAITING), and the last
- * waiting writer to take the lock clears the bit.
- */
 /** Take `s` to write for `down_write` or `down_write_nested`, which have told
  * the lock checker. */
 static void write_lock_held(struct rwsem *s)
@@ -666,6 +660,12 @@ static void write_lock_held(struct rwsem *s)
     spin_unlock_irqrestore(&s->spin, flags);
 }
 
+/**
+ * A free lock is taken by one exchange. Otherwise the writer counts itself
+ * waiting, under the spinlock, for its whole wait, a spin or a sleep, so that
+ * readers that come meanwhile queue behind it (RWSEM_WAITING), and the last
+ * waiting writer to take the lock clears the bit.
+ */
 void down_write(struct rwsem *s)
 {
     DEP_ACQUIRE(&s->dep);

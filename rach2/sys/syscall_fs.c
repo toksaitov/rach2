@@ -4229,29 +4229,6 @@ static int32_t synth_open_root(const struct vpath *vp, int flags, uint32_t mode,
     return rc != 0 ? rc : procfs_open(vp, flags);
 }
 
-/**
- * Open with `flags` the node of /dev, /proc or /sys that a path classified
- * as `vp`, and return the descriptor or a negative errno. Nothing is created
- * there, and no name falls through to KRFFS: a name the class does not know
- * is -ENOENT.
- *
- * A device of /dev binds its file operations (`devfs_open`) after the
- * nine-bit check against the mode its entry reports, every entry owned by
- * root: the 0666 devices open for anyone, and the raw boot-partition window,
- * 0600, for root alone. /dev/pts/N is the slave end of pty N, checked
- * against the pty's owner, group and mode in the step that finds the pair, so
- * that one user cannot open another's terminal; `pty_open_slave` takes the
- * descriptor itself and fails on a pair not allocated or locked.
- *
- * A file of /proc or /sys snapshots its text at the open (`procfs_open`),
- * but for oom_score_adj and mem, which reach the process at each read.
- * /proc/disk opens for root alone: it has the drive's serial number, and an
- * image that has the file also has an unprivileged account. A directory gets
- * a synthetic directory descriptor (`synth_open_dir`), /proc/PID/fd/N
- * follows its link (`proc_fd_open`), /proc/PID/fdinfo/N opens for a caller
- * that may read the process, and a namespace link opens its namespace
- * (`procfs_open_ns`).
- */
 /** Open the ptmx of the instance `pts` of devpts, once the caller's access
  * to its node is judged: the master's descriptor, the refusal of the device
  * policy for 5:2, or `pty_open_master`'s error. */
@@ -4300,9 +4277,29 @@ static int32_t synth_open_made(const struct vpath *vp, int flags)
     return rc != 0 ? rc : synth_open_dir(vp, flags, NULL);
 }
 
-/** Open the synthetic node at `ref`, using `vp` for its kind and device
- * name. Device nodes authorize the open on the mount the walk reached.
- * Returns a descriptor or a negative errno. */
+/**
+ * Open with `flags` the node of /dev, /proc or /sys at `ref`, which a path
+ * classified as `vp`, and return the descriptor or a negative errno. Nothing
+ * is created there, and no name falls through to KRFFS: a name the class does
+ * not know is -ENOENT.
+ *
+ * A device of /dev binds its file operations (`devfs_open`) once its node on
+ * the mount the walk reached lets the caller in (`cred_access_ref`): until a
+ * chmod or a chown the 0666 devices open for anyone, and the raw
+ * boot-partition window, 0600, for root alone. /dev/pts/N is the slave end of
+ * pty N, checked against the pty's owner, group and mode in the step that finds
+ * the pair, so that one user cannot open another's terminal; `pty_open_slave`
+ * takes the descriptor itself and fails on a pair not allocated or locked.
+ *
+ * A file of /proc or /sys snapshots its text at the open (`procfs_open`),
+ * but for oom_score_adj and mem, which reach the process at each read.
+ * /proc/disk opens for root alone: it has the drive's serial number, and an
+ * image that has the file also has an unprivileged account. A directory gets
+ * a synthetic directory descriptor (`synth_open_dir`), /proc/PID/fd/N
+ * follows its link (`proc_fd_open`), /proc/PID/fdinfo/N opens for a caller
+ * that may read the process, and a namespace link opens its namespace
+ * (`procfs_open_ns`).
+ */
 static int32_t synth_open(const struct vfs_ref *ref, const struct vpath *vp, int flags)
 {
     int may;
