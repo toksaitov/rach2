@@ -44,6 +44,8 @@
 /* The chunks `revoke` leaves free: a file takes them all, so it gets every
  * block that was freed. */
 #define ROOM      12
+/* The blocks of a file that an inode of ext3 points to by itself. */
+#define DIRECT    12
 /* The sets of directories of `full`, more than the transactions of a set each
  * that a journal of 1024 blocks holds, so that a block a transaction wrote is
  * in no later one when its room is taken back. */
@@ -203,15 +205,15 @@ static void drop(size_t kind, unsigned id)
     require((kind == 0 ? rmdir(path(id)) : unlink(path(id))) == 0, path(id));
 }
 
-/** Have file `id`, open as `fd` with a block already, take every free block it
- * can get. */
+/** Have file `id`, open as `fd`, take every free block it can get, from its end
+ * on. */
 static void take_all(unsigned id, int fd)
 {
     struct statvfs sv;
-    long long at;
-    int tries;
+    long long at = lseek(fd, 0, SEEK_END);
+    int tries = 0;
 
-    for (at = CHUNK, tries = 0; tries < 3;) {
+    while (tries < 3) {
         require(statvfs(VOLUME, &sv) == 0, "statvfs");
         if (sv.f_bfree == 0)
             break;
@@ -233,8 +235,10 @@ static void take_all(unsigned id, int fd)
  * trees alone, so there the file cannot have them all, and the search for a
  * free one goes on behind the last taken: so the file has a block right before
  * the freed one, from which it grows into it, and so has another file, which
- * grows by a block before the directories come. `cut.kinds=` names the kinds
- * by the bits of a number, all four without it.
+ * grows by a block before the directories come. The file begins behind its
+ * DIRECT pointers, so that on ext3 it has its pointer block from the start and
+ * does not make one of the freed block. `cut.kinds=` names the kinds by the
+ * bits of a number, all four without it.
  */
 static void revoke_load(void)
 {
@@ -260,7 +264,8 @@ static void revoke_load(void)
         back = make(before, CHUNK);
         require(fsync(back) == 0, path(before));
         id = next++;
-        fd = make(id, CHUNK);
+        fd = make(id, 0);
+        put(fd, id, 1, DIRECT * block_bytes(), CHUNK);
         require(fsync(fd) == 0, path(id));
         say("ext2cut: did revoke %s\n", KIND[kind]);
         build(kind, next);
