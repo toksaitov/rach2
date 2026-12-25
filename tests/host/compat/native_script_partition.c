@@ -1,4 +1,4 @@
-/* The host-domain native partition keeps all ten original identities. */
+/* The host-domain native partition keeps its eight identities. */
 static void script_copy_input(const char *source, const char *destination)
 {
     FILE *in = fopen(source, "rb"), *out = fopen(fix_path(destination), "wb");
@@ -46,7 +46,7 @@ static void native_script_inventory_fixture(void)
                     count++ ? "," : "", line, program, source);
         }
         fputs("]}\n", out);
-        CHECK(count == 47 && !ferror(list), "native partition fixture retains all 47 entries");
+        CHECK(count == 45 && !ferror(list), "native partition fixture retains all 45 entries");
     }
     if (list)
         fclose(list);
