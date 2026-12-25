@@ -56,7 +56,10 @@ const char *ext4_csum_take(struct ext2_mount *em, const uint8_t *sb)
         return "checksums of an unknown kind";
     }
     if (em->csum.on && ext2_le32(sb + SB_CSUM) != crc32c(~0u, sb, SB_CSUM)) {
-        return "the superblock's checksum";
+        if (!em->log.noload) {
+            return "the superblock's checksum";
+        }
+        klog(KLOG_WARN, "ext2", "the superblock's checksum is wrong; only read, as noload asks");
     }
     return 0;
 }

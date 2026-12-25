@@ -19,7 +19,9 @@ struct ext4_csum_seed {
 
 /** Take into `em->csum` what the superblock `sb`, 1,024 bytes, says of the
  * checksums, `em`'s features read already. NULL, or what is wrong with it, for
- * the refusal of the mount. */
+ * the refusal of the mount. With `noload`, which never lets a volume with
+ * checksums be written, a wrong one of the superblock is only logged, since a
+ * power cut in its write leaves that and the files can still be looked at. */
 const char *ext4_csum_take(struct ext2_mount *em, const uint8_t *sb);
 
 /** Whether the descriptor `raw` of group `g`, `em->desc_size` bytes as the disk

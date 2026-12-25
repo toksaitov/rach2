@@ -11,7 +11,7 @@
 
 /* Where the superblock begins on the volume, and how much of it is read. */
 #define EXTSUPER_AT    1024
-#define EXTSUPER_BYTES 512
+#define EXTSUPER_BYTES 1024
 
 /* The room for the names `extsuper_features` writes. */
 #define EXTSUPER_FEATURES_MAX 256
@@ -20,6 +20,7 @@
 #define EXTSUPER_OPEN    1u /* the valid bit is clear: a stop came before the unmount */
 #define EXTSUPER_ERRORS  2u /* the error bit is set: a fault was met */
 #define EXTSUPER_JOURNAL 4u /* the journal holds changes that are not in their places */
+#define EXTSUPER_TORN    8u /* the superblock's checksum is wrong */
 
 /* The feature words, by their offsets in the superblock, and the features
  * that choose the type. */
@@ -27,11 +28,15 @@
 #define EXTSUPER_INCOMPAT  96
 #define EXTSUPER_RO_COMPAT 100
 
-#define EXTSUPER_HAS_JOURNAL    0x4u  /* compatible */
-#define EXTSUPER_FILETYPE       0x2u  /* incompatible */
-#define EXTSUPER_NEEDS_RECOVERY 0x4u  /* incompatible */
-#define EXTSUPER_JOURNAL_DEV    0x8u  /* incompatible: a journal's own device, no volume */
-#define EXTSUPER_RO_EXT2        0x47u /* sparse_super, large_file, btree_dir, extra_isize */
+#define EXTSUPER_HAS_JOURNAL    0x4u   /* compatible */
+#define EXTSUPER_FILETYPE       0x2u   /* incompatible */
+#define EXTSUPER_NEEDS_RECOVERY 0x4u   /* incompatible */
+#define EXTSUPER_JOURNAL_DEV    0x8u   /* incompatible: a journal's own device, no volume */
+#define EXTSUPER_RO_EXT2        0x47u  /* sparse_super, large_file, btree_dir, extra_isize */
+#define EXTSUPER_METADATA_CSUM  0x400u /* read-only compatible */
+
+/* Where the superblock's own checksum stands, that of all bytes before it. */
+#define EXTSUPER_CSUM 1020
 
 /** The little-endian 32-bit word at `p`. */
 static __inline__ unsigned long extsuper_word(const unsigned char *p)
@@ -48,11 +53,11 @@ static __inline__ unsigned long extsuper_flags(const unsigned char *sb, int word
 }
 
 /**
- * The type of the volume whose superblock begins with the EXTSUPER_BYTES at
- * `sb`: "ext4" when it has a feature that ext3 lacks, "ext3" when it has a
- * journal, "ext2" otherwise, and NULL when it has no ext superblock or is
- * a journal's own device. It is the choice of Linux's blkid(8), but for
- * extra_isize, which Rach2's ext2 volumes have and blkid takes for ext4's.
+ * The type of the volume whose superblock is the EXTSUPER_BYTES at `sb`: "ext4"
+ * when it has a feature that ext3 lacks, "ext3" when it has a journal, "ext2"
+ * otherwise, and NULL when it has no ext superblock or is a journal's own
+ * device. It is the choice of Linux's blkid(8), but for extra_isize, which
+ * Rach2's ext2 volumes have and blkid takes for ext4's.
  */
 static __inline__ const char *extsuper_type(const unsigned char *sb)
 {
@@ -85,6 +90,29 @@ static __inline__ int extsuper_named(const char *type)
 }
 
 /**
+ * Whether the superblock `sb` has a checksum and it is wrong. The checksum, a
+ * CRC-32C, is its last word, and what a mount changes stands in its first 512
+ * bytes, so a power cut between the two sectors of its write leaves the
+ * checksum alone wrong. The sum is taken bit by bit, once for a volume.
+ */
+static __inline__ int extsuper_torn(const unsigned char *sb)
+{
+    unsigned long crc = 0xFFFFFFFFul;
+    int i, bit;
+
+    if (!(extsuper_flags(sb, EXTSUPER_RO_COMPAT) & EXTSUPER_METADATA_CSUM)) {
+        return 0;
+    }
+    for (i = 0; i < EXTSUPER_CSUM; i++) {
+        crc ^= sb[i];
+        for (bit = 0; bit < 8; bit++) {
+            crc = (crc >> 1) ^ ((crc & 1u) ? 0x82F63B78ul : 0);
+        }
+    }
+    return crc != extsuper_word(sb + EXTSUPER_CSUM);
+}
+
+/**
  * Why the volume of the superblock `sb` waits for a check or a replay, as
  * EXTSUPER_ bits, or 0 for one that was unmounted whole. A volume that is
  * mounted for writing has EXTSUPER_JOURNAL with a journal and EXTSUPER_OPEN
@@ -97,7 +125,8 @@ static __inline__ unsigned extsuper_unclean(const unsigned char *sb)
 
     return ((state & 1u) ? 0 : EXTSUPER_OPEN) | ((state & 2u) ? EXTSUPER_ERRORS : 0) |
            ((extsuper_flags(sb, EXTSUPER_INCOMPAT) & EXTSUPER_NEEDS_RECOVERY) ? EXTSUPER_JOURNAL
-                                                                              : 0);
+                                                                              : 0) |
+           (extsuper_torn(sb) ? EXTSUPER_TORN : 0);
 }
 
 /** Put the UUID of the superblock `sb` in `uuid`, as blkid(8) prints it. */

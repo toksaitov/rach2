@@ -17,11 +17,11 @@
  * The constructor takes these options and ignores the others:
  * `errors=continue`, `errors=remount-ro` or `errors=panic`, which overrides the
  * superblock's s_errors, of which a panic counts only on a disk that is not
- * removable; `noload`, or `norecovery`, which leaves the journal alone and the
- * mount read-only for good; and `data=ordered`, the one order of a file's data
- * there is. It reads three mount flags: VFS_MS_RDONLY, and VFS_MS_SYNCHRONOUS
- * and VFS_MS_DIRSYNC, either of which puts each metadata write on the medium
- * before the next.
+ * removable; `noload`, or `norecovery`, which leaves the journal alone, and a
+ * wrong checksum of the superblock too, and the mount read-only for good; and
+ * `data=ordered`, the one order of a file's data there is. It reads three mount
+ * flags: VFS_MS_RDONLY, and VFS_MS_SYNCHRONOUS and VFS_MS_DIRSYNC, either of
+ * which puts each metadata write on the medium before the next.
  *
  * A journal that holds changes is replayed first, for a read-only mount too. A
  * volume with a journal is then written through it alone, and one without is

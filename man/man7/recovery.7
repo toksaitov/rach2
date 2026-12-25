@@ -135,7 +135,7 @@ status below 4; otherwise recovery stays up for a person.
 The installed system arms that boot with
 .Ql bootctl fsck
 when its kernel leaves a volume read-only for e2fsck, or refuses one whose
-journal is not replayed; see
+journal is not replayed or whose superblock was cut short in its write; see
 .Xr init 8 .
 .Pp
 On a volume without a journal, such as one of ext2, a power cut can also
