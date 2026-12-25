@@ -1283,13 +1283,12 @@ int ext2_symlink(struct vfs_mount *mnt, void *dir, const char *name, const char 
         }
         w.n->fast_target = 1;
     } else {
-        uint32_t b;
-        int fresh;
+        struct ext2_run run;
 
         new_tree(em, w.n);
-        rc = ext2_map_alloc(em, w.n, 0, &b, &fresh);
+        rc = ext2_map(em, w.n, 0, 1, EXT2_MAP_TAKE, &run);
         if (rc == 0) {
-            rc = ext2_shared_block_new(em, (uint64_t)b * em->block_size, target, tlen, DIR_ORDER);
+            rc = ext2_shared_block_new(em, run.phys * em->block_size, target, tlen, DIR_ORDER);
         }
     }
     if (rc == 0) {

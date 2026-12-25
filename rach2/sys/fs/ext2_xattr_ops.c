@@ -370,7 +370,7 @@ static int outside_log(const struct attr_change *c, ext2_blk_t *now)
 {
     struct ext2_mount *em = c->em;
     const struct ext2_node *n = c->n;
-    uint32_t fresh = 0;
+    ext2_blk_t fresh = 0;
     int rc = 0;
 
     if (c->block == 1 && block_alone(&c->was)) {
@@ -378,8 +378,8 @@ static int outside_log(const struct attr_change *c, ext2_blk_t *now)
     }
     *now = 0;
     if (c->block == 1) {
-        rc = ext2_alloc_block(em, n->file_acl, &fresh);
-        if (rc != 0) {
+        rc = ext2_alloc_run(em, n->file_acl, 0, 1, &fresh);
+        if (rc < 0) {
             return rc;
         }
         *now = fresh;

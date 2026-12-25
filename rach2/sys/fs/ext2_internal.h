@@ -1330,13 +1330,6 @@ int ext2_map_find(struct ext2_mount *em, const struct ext2_node *n, uint32_t ind
 int ext2_map(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_t most, int how,
              struct ext2_run *run);
 int ext2_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t to);
-/** Take a run of free blocks in one group, `most` at most, that begins at the
- * first free block from `hint` on or, with `there`, at `hint` alone, for a run
- * that goes on. In the caller's handle, for a map that will name them. The
- * blocks taken, with the first in `*first`; 0 when `hint` is not free; or
- * -errno with none taken. */
-int ext2_map_take(struct ext2_mount *em, ext2_blk_t hint, int there, uint32_t most,
-                  uint32_t *first);
 int ext2_block_at(struct ext2_mount *em, const struct ext2_node *n, uint32_t index,
                   ext2_blk_t *out);
 uint32_t ext2_pointer_levels(const struct ext2_mount *em, uint32_t index);
@@ -1512,7 +1505,10 @@ uint64_t ext2_data_at(struct vfs_mount *mnt, void *node, uint64_t offset, uint64
 void ext2_cachestat(struct vfs_mount *mnt, void *node, uint64_t first, uint64_t last,
                     struct vfs_cachestat *cs);
 
-/* ext2_alloc.c */
+/* ext2_alloc.c. What the blocks are for that `ext2_alloc_run` takes. */
+#define EXT2_ALLOC_NODE 1 /* a node of an extent tree: one of those kept for that will do */
+#define EXT2_ALLOC_LOW  2 /* a pointer of 32 bits */
+#define EXT2_ALLOC_HERE 4 /* a run that goes on at the hint, or nothing */
 int ext2_held_any(const struct ext2_mount *em);
 void ext2_held_drop(struct ext2_mount *em, uint32_t tid);
 void ext2_held_end(struct ext2_mount *em);
@@ -1527,9 +1523,11 @@ int ext2_attr_release(struct ext2_mount *em, uint32_t ino, ext2_blk_t b);
 int ext2_bitmap_turn(struct ext2_mount *em, uint32_t g);
 void ext2_group_fetch(struct ext2_mount *em, ext2_blk_t hint);
 int ext2_alloc_block(struct ext2_mount *em, ext2_blk_t hint, uint32_t *out);
-int ext2_alloc_node(struct ext2_mount *em, ext2_blk_t hint, uint32_t *out);
+int ext2_alloc_node(struct ext2_mount *em, ext2_blk_t hint, ext2_blk_t *out);
+int ext2_alloc_run(struct ext2_mount *em, ext2_blk_t hint, int what, uint32_t most,
+                   ext2_blk_t *first);
 uint32_t ext2_node_spare(const struct ext2_mount *em);
-void ext2_block_unwind(struct ext2_mount *em, uint32_t b);
+void ext2_block_unwind(struct ext2_mount *em, ext2_blk_t b);
 int ext2_block_free(struct ext2_mount *em, struct ext2_node *n, ext2_blk_t blk, uint32_t count,
                     int meta);
 int ext2_punch_free(struct ext2_mount *em, struct ext2_node *n, struct punch_list *list);
