@@ -13,4 +13,4 @@ Each group has one inode for its directory and one for each control file. The fi
 ## Tests
 
 * `tests/run cgroup2` boots [the check](../../../../tests/cases/machine/cgroup2_guest.c) as process 1 of a RAM root in QEMU, on two processors of either architecture. It is the case of [`machine.cgroup2.json`](../../../../tests/cases/machine.cgroup2.json).
-* The case uses `clone3` to place a service in a new cgroup. It reads the worker and thread IDs after the launcher exits, moves the process, checks population changes through inotify, and kills the service subtree while a sibling process survives. A delegated user moves its own process and is refused a move of another user's process in the same subtree.
+* The case uses `clone3` to place a service in a new cgroup. It reads the worker and thread IDs after the launcher exits, moves the process, removes a killed group as soon as its list reads empty, checks population changes through inotify, and kills the service subtree while a sibling process survives. A delegated user moves its own process and is refused a move of another user's process in the same subtree.

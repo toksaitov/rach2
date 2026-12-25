@@ -56,8 +56,8 @@ struct cgroup {
     struct cgroup *dead_next;    /* The next group to free (`dead_lock`). */
     struct cgroup *changed_next; /* The next group whose events changed. */
     int changed;                 /* It is on that list, which holds it. */
-    unsigned int threads;        /* Live threads directly in this group. */
-    unsigned int populated;      /* Live threads here and below. */
+    unsigned int threads;        /* Threads here, by `cgroup_counted`. */
+    unsigned int populated;      /* Those here and below. */
     unsigned int subdirs;        /* Direct children. */
     unsigned int descendants;    /* Direct and indirect children. */
     unsigned int dying;          /* Removed descendants still being held. */
@@ -152,8 +152,19 @@ struct cgroup *cgroup_ns_root(const struct process *thread);
  * caller holds the group, and `css_set_lock`. */
 int cgroup_path(struct cgroup *group, struct cgroup *root, char *buf, uint32_t cap);
 
-/** Return nonzero if the thread appears in a membership list. */
+/** Whether the thread is a user's and has not begun to end, so that a move, a
+ * freeze or a kill of its group is for it. */
 int cgroup_live(const struct process *thread);
+
+/** Whether the thread is a user's and still in the count of its group, which
+ * it leaves late in its end, once its memory and files are gone
+ * (`group_exit`). cgroup.threads lists it until then. */
+int cgroup_counted(const struct process *thread);
+
+/** Whether a thread of the process of `p` is still in the count of `group`.
+ * cgroup.procs lists the process as long, so that a group whose list has
+ * been read empty can be removed. The caller holds the list lock. */
+int cgroup_counts_process(const struct cgroup *group, const struct process *p);
 
 /** The first live thread (`cgroup_live`) of the process of `p`, or NULL
  * after its last exit. The caller holds the list lock or is in a read section

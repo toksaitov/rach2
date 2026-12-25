@@ -643,10 +643,28 @@ static void population_add(struct cgroup *group, struct cgroup *stop, int n)
     }
 }
 
+int cgroup_counted(const struct process *thread)
+{
+    return thread->state != PROC_UNUSED && thread->state != PROC_ZOMBIE && !thread->cgroup_left &&
+           !proc_is_kthread(thread) && thread->pid != 0;
+}
+
 int cgroup_live(const struct process *thread)
 {
-    return thread->state != PROC_UNUSED && thread->state != PROC_ZOMBIE && !thread->exit_begun &&
-           !proc_is_kthread(thread) && thread->pid != 0;
+    return cgroup_counted(thread) && !thread->exit_begun;
+}
+
+int cgroup_counts_process(const struct cgroup *group, const struct process *p)
+{
+    const struct process *t;
+
+    tgroup_for_each(t, p->tg)
+    {
+        if (cgroup_counted(t) && cgroup_member(t) == group) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 struct process *cgroup_live_thread(const struct process *p)
@@ -889,8 +907,10 @@ static void group_fork(struct process *parent, struct process *child, uint32_t c
     cgroup_events_tell();
 }
 
-/** Uncount the exiting thread, retaining its group until it is reaped. No
- * migration moves it since it began to end (`cgroup_change_begin`). */
+/** Uncount the exiting thread and take it out of the group's lists, in one
+ * hold of `css_set_lock`, as Linux's cgroup_exit does, retaining its group
+ * until it is reaped. No migration moves it since it began to end
+ * (`cgroup_change_begin`). */
 static void group_exit(struct process *thread)
 {
     uint32_t flags = css_set_lock_take();
@@ -902,6 +922,7 @@ static void group_exit(struct process *thread)
             controllers[i]->exit(group, thread);
         }
     }
+    thread->cgroup_left = 1;
     if (group != &root) {
         group->threads--;
         population_add(group, &root, -1);

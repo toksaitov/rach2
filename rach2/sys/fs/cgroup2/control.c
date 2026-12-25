@@ -60,13 +60,16 @@ static void text_num(struct read_text *out, uint64_t n)
     text_put(out, buf + i);
 }
 
-/** Generate a process or thread view using the reader's PID namespace. The
- * list's lock keeps the group of every thread on it: a thread moves under that
- * lock, and gives its group back once it has left the list. */
+/** Generate a process or thread view using the reader's PID namespace: every
+ * thread in the group's count, or every process that has one there, so that
+ * the view is empty only once the group can be removed. The list's lock keeps
+ * the group of every thread on it: a thread moves under that lock, and gives
+ * its group back once it has left the list. */
 static void members(struct read_text *out, const struct cgroup *group, int threads)
 {
-    struct process *p, *t;
+    struct process *p;
     uint32_t id, flags = tasklist_read_lock();
+    int in;
 
     proc_for_each(p)
     {
@@ -74,14 +77,11 @@ static void members(struct read_text *out, const struct cgroup *group, int threa
             break;
         }
         if (threads) {
-            t = cgroup_live(p) ? p : NULL;
+            in = cgroup_counted(p) && cgroup_member(p) == group;
         } else {
-            t = signal_process_target(p) ? cgroup_live_thread(p) : NULL;
+            in = signal_process_target(p) && cgroup_counts_process(group, p);
         }
-        if (!t || cgroup_member(t) != group) {
-            continue;
-        }
-        id = pid_seen(threads ? t->pid : t->tgid);
+        id = in ? pid_seen(p->pid) : 0;
         if (id) {
             text_num(out, id);
         }
@@ -248,6 +248,20 @@ static struct process *migrated(const struct cgroup_node *node, uint32_t id)
     return p;
 }
 
+/** Whether `id` names a user's thread that has ended or begun to end and is
+ * not yet reaped. */
+static int ending(uint32_t id)
+{
+    const struct process *p;
+    int rc;
+
+    rcu_read_lock();
+    p = proc_named(id);
+    rc = p && p->state != PROC_UNUSED && !proc_is_kthread(p);
+    rcu_read_unlock();
+    return rc;
+}
+
 /** Move the process of `p`, or check a thread write within its domain, for a
  * write to `node`. The caller holds `p`. */
 static int migrate_thread(struct vfs_mount *mnt, struct cgroup_node *node, struct process *p)
@@ -268,8 +282,10 @@ static int migrate_thread(struct vfs_mount *mnt, struct cgroup_node *node, struc
 }
 
 /** Resolve the process or the thread the `len` bytes at `buf` name, and move
- * it (`migrate_thread`), while no thread of it is made or begins to end.
- * Under `cgroup_mutex`. */
+ * it (`migrate_thread`), while no thread of it is made or begins to end. An
+ * ending thread, or a process with no other, stays where it is and the write
+ * succeeds, since the lists may show it still, as on Linux, whose
+ * cgroup_migrate_add_task passes over such a task. Under `cgroup_mutex`. */
 static int migrate(struct vfs_mount *mnt, struct cgroup_node *node, const char *buf, uint32_t len)
 {
     struct process *p;
@@ -284,6 +300,8 @@ static int migrate(struct vfs_mount *mnt, struct cgroup_node *node, const char *
     if (p) {
         rc = migrate_thread(mnt, node, p);
         proc_ref_put(p);
+    } else if (ending((uint32_t)id)) {
+        rc = 0;
     }
     cgroup_attach_unlock();
     return rc;

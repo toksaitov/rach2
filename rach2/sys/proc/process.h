@@ -842,6 +842,10 @@ struct process {
     volatile uint8_t cgroup_throttle;
     /* 1 while the thread waits in the freezer's park (freezer.c). */
     volatile uint8_t cgroup_parked;
+    /* 1 once the thread's end has taken it off the count of its cgroup,
+     * whose lists show it until then (`cgroup_counted`); set in the same
+     * hold of `css_set_lock` as the count. */
+    volatile uint8_t cgroup_left;
     /* The set of cgroups the thread is in, which proc/cgroup/ keeps through
      * its hooks (proc_hooks.h); NULL until that part sets it, as in a
      * record a fork has just built. */

@@ -29,6 +29,11 @@ starts a process in the cgroup its directory descriptor names.
 One process ID per line, in the reader's PID namespace.
 Write a process or thread ID to move the whole process into the cgroup.
 Zero names the caller.
+A process that is ending stays in the list until it has released its memory
+and files, and a cgroup whose list is empty and which has no children can be
+removed.
+Writing the ID of a process that is ending or awaits its parent succeeds and
+moves nothing.
 .It Pa cgroup.threads
 One thread ID per line, in the reader's PID namespace.
 A write naming a thread already in the cgroup succeeds.

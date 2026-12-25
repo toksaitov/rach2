@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
@@ -26,6 +27,7 @@
 #define OTHER                  CG "/other"
 #define MOVED                  SERVICE "/moved"
 #define CLONE_INTO_CGROUP_FLAG (1ull << 33)
+#define DOOMED_BYTES           (16u << 20)
 
 /** Print the first error and stop the machine, or fail a child. */
 static void fail(const char *what)
@@ -219,6 +221,81 @@ static void check_migration(pid_t worker, pid_t tid)
     check(rmdir(MOVED) == 0, "remove migration destination");
 }
 
+/** Wait for the group kill. */
+static void *waiting_thread(void *arg)
+{
+    for (;;) {
+        pause();
+    }
+    return arg;
+}
+
+/** Fill memory whose release takes a while, start `threads` threads, say so on
+ * `ready` and wait for the kill. When there are other threads the first ends
+ * before them. */
+static void doomed(int threads, int ready)
+{
+    size_t i;
+    char *memory =
+        mmap(NULL, DOOMED_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    pthread_t thread;
+
+    if (memory == MAP_FAILED) {
+        _exit(1);
+    }
+    for (i = 0; i < DOOMED_BYTES; i += 4096) {
+        memory[i] = 1;
+    }
+    for (i = 0; i < (size_t)threads; i++) {
+        if (pthread_create(&thread, NULL, waiting_thread, NULL) != 0) {
+            _exit(1);
+        }
+    }
+    if (write(ready, "r", 1) != 1) {
+        _exit(1);
+    }
+    if (threads) {
+        pthread_exit(NULL);
+    }
+    (void)waiting_thread(NULL);
+}
+
+/** Kill a group, read its list `file` until it is empty and remove it at once,
+ * as Nix does after each build: the removal must not find a thread that the
+ * list no longer shows. A process that has ended and is not yet reaped may be
+ * written to another group, which moves nothing. */
+static void check_removal(int threads, const char *file)
+{
+    char list[256], path[64];
+    int round, ready[2];
+    siginfo_t info;
+    pid_t pid;
+
+    snprintf(path, sizeof(path), MOVED "/%s", file);
+    for (round = 0; round < 20; round++) {
+        check(mkdir(MOVED, 0755) == 0 && pipe(ready) == 0, "make a group to empty");
+        pid = fork();
+        check(pid >= 0, "fork a process to end");
+        if (pid == 0) {
+            doomed(threads, ready[1]);
+        }
+        close(ready[1]);
+        check(read(ready[0], list, 1) == 1, "the process to end is ready");
+        close(ready[0]);
+        check(move(MOVED "/cgroup.procs", pid) > 0, "move the process to end");
+        check(write_control(MOVED "/cgroup.kill", "1\n") == 2, "kill the group");
+        do {
+            read_control(path, list, sizeof(list));
+        } while (*list);
+        check(rmdir(MOVED) == 0, "remove the group whose list is empty");
+        check(waitid(P_PID, (id_t)pid, &info, WEXITED | WNOWAIT) == 0, "wait for the end");
+        check(move(OTHER "/cgroup.procs", pid) > 0, "write the id of an ended process");
+        read_control(OTHER "/cgroup.procs", list, sizeof(list));
+        check(!*list, "an ended process is moved nowhere");
+        (void)reap(pid);
+    }
+}
+
 /** Check which migrations a delegated user can make. */
 static void check_delegation(pid_t other_user)
 {
@@ -282,6 +359,9 @@ int main(void)
     check_migration(worker, tid);
     errno = 0;
     check(rmdir(LEAF) < 0 && errno == EBUSY, "refuse removal of populated group");
+    check_removal(0, "cgroup.procs");
+    check_removal(2, "cgroup.procs");
+    check_removal(2, "cgroup.threads");
     dprintf(1, "cgroup2: membership and manager restart passed\n");
 
     sibling = fork();
