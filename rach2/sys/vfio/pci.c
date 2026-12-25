@@ -62,8 +62,10 @@ int vfio_device_file_is_valid(const struct fd_entry *e)
  * group may leave its container, so that the reset runs with the device
  * still in its domain. The locks are Linux's of vfio_df_group_close, the
  * group's and then the opens'. An open may have come in while this waited for
- * them, and the reference is then not the last; under them no other comes,
- * since a mapping is made through a descriptor, which has one of its own.
+ * them, so whether the reference is the last is settled again under them, in
+ * one step with its drop. No other comes to a device whose last one this
+ * holds, since a mapping is made through a descriptor, which has one of its
+ * own.
  */
 static void device_put(struct vfio_device *d)
 {
@@ -74,12 +76,12 @@ static void device_put(struct vfio_device *d)
     }
     mutex_lock(&g->lock);
     mutex_lock(&d->open_lock);
-    if (d->refs == 1) {
+    if (!ref_put_unless_last(&d->refs)) {
         device_release(d);
         g->dev_open--;
         vfio_count(VFIO_COUNT_DEVICES, -1);
+        (void)ref_put(&d->refs);
     }
-    (void)ref_put(&d->refs);
     mutex_unlock(&d->open_lock);
     vfio_group_drop(g);
     mutex_unlock(&g->lock);
