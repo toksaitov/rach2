@@ -390,8 +390,11 @@ static int volume_sync(void *ctx)
  * The cache writes none of a volume's blocks after this
  * (`bcache_halt_writes`), for a sync, an eviction or the flusher, so the
  * medium keeps what the last sync point wrote, the dirty flag the mount set
- * among it, and the unmount drops what is left dirty. The boot root's disk
- * takes no write then either (`krffs_disk_write` in kernel.c).
+ * among it, and the unmount drops what is left dirty: a loss, recorded as EIO
+ * for each description's next fsync and syncfs (`vfs_wb_err_set`), since the
+ * cache reports no failed write for it. The boot root's disk takes no write
+ * then either (`krffs_disk_write` in kernel.c), and its page cache records
+ * each page it could not write (`page_failed`).
  */
 static void kv_halted(krffs_mount_t *fs)
 {
@@ -399,6 +402,7 @@ static void kv_halted(krffs_mount_t *fs)
 
     if (!is_boot_root(vol)) {
         bcache_halt_writes(vol->dev);
+        vfs_wb_err_set(vol->mnt, -EIO);
     }
     vfs_mount_halted(vol->mnt);
 }

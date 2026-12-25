@@ -179,11 +179,15 @@ void pc_on_failure(void (*failed)(int rc))
     (void)failed;
 }
 
-/** The same: the page cache alone records an error here. */
+/* The write-back errors recorded, and the last. */
+static int errors_kept, error_kept;
+
+/** Count the error `err`, recorded for the syncs of `mnt` to report. */
 void vfs_wb_err_set(struct vfs_mount *mnt, int err)
 {
     (void)mnt;
-    (void)err;
+    errors_kept++;
+    error_kept = err;
 }
 
 /* How many times the volume reported a halt. */
@@ -1275,7 +1279,8 @@ static void refused_rename_keeps_destination(void)
  * takes no change through the adapter until the next mount: an unlink of an
  * open file and a rename answer EROFS, and an fsync EIO, since the copy may
  * still be on the medium beside the file; and the halt stops the cache's
- * writes of the volume, so that a sync answers EIO.
+ * writes of the volume, so that a sync answers EIO, and records one EIO, which
+ * syncfs reports.
  */
 static void halted_refusals(void)
 {
@@ -1294,9 +1299,11 @@ static void halted_refusals(void)
           "and answers EROFS to a device node before EPERM");
     vfs_ns_unlock(&mount);
     halts = 0;
+    errors_kept = 0;
     vol_of(&mount)->fs->on_halt(vol_of(&mount)->fs);
     check(halts == 1 && (mount.flags & VFS_MS_RDONLY) && writes_halted,
           "a halt turns the mounts that show the volume read-only and halts its writes");
+    check(errors_kept == 1 && error_kept == -EIO, "and records the blocks it keeps from the disk");
     check(kv_sync(&mount) == -EIO, "and the volume writes nothing back");
     mount.flags &= ~(uint32_t)VFS_MS_RDONLY;
     vol_of(&mount)->fs->halted = 0;

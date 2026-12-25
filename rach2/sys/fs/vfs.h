@@ -2351,7 +2351,8 @@ int vfs_mount_stop(struct vfs_mount *base, int error);
  * `base` and every bind of it go read-only for the rest of their lives, with
  * one record in the kernel log, as Linux's ext4 does after an error
  * (errors=remount-ro). Nothing is recorded for the syncs to report, since no
- * write of the device failed.
+ * write of the device failed: a type whose halt keeps dirty blocks from the
+ * device records that itself (`vfs_wb_err_set`).
  */
 void vfs_mount_halted(struct vfs_mount *base);
 
