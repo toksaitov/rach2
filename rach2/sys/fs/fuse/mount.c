@@ -358,6 +358,12 @@ static void fuse_umount_begin(struct vfs_mount *mnt)
     fuse_conn_abort(fs->conn);
 }
 
+/** Free the record of a mount at `head`, once no walk can read it. */
+static void fs_free(struct rcu_head *head)
+{
+    kfree(head);
+}
+
 /**
  * End the mounted use of the connection, after the VFS has put its root. The
  * names kept go first, which returns the daemon its lookup references with
@@ -365,6 +371,9 @@ static void fuse_umount_begin(struct vfs_mount *mnt)
  * fuseblk mount then sends DESTROY and waits for its answer, as Linux's
  * `fuse_send_destroy` does, so that a daemon such as ntfs-3g has written
  * its volume back before the unmount returns. Only SIGKILL ends that wait.
+ * A walk without locks may still be at a node of the mount, whose connection
+ * it asks about ACLs (`fuse_check_acl`), so the mount's record goes after a
+ * grace period, as the nodes and the connection's do.
  */
 static void fuse_unmount(struct vfs_mount *mnt)
 {
@@ -382,7 +391,7 @@ static void fuse_unmount(struct vfs_mount *mnt)
     fuse_conn_abort(fs->conn);
     fuse_control_remove(fs->ctl);
     fuse_conn_put(fs->conn);
-    kfree(fs);
+    call_rcu(&fs->rcu, fs_free);
 }
 
 /** Obtain file-system statistics without exposing fields past the reply. */

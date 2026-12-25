@@ -36,7 +36,8 @@
 struct fuse_entry;
 
 struct fuse_fs {
-    struct fuse_conn *conn;
+    struct rcu_head rcu;    /* first, for the free after a grace period */
+    struct fuse_conn *conn; /* its record lasts as long (`fuse_conn_put`) */
     struct fuse_ctl *ctl;
     struct fuse_node *nodes[FUSE_NODE_BUCKETS]; /* by identity */
     uint32_t max_read;
