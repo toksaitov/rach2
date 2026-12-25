@@ -504,39 +504,63 @@ static void check_truncation(void)
     dprintf(1, "fuse io: a truncation of dirty pages passed\n");
 }
 
-/** The number in KiB after `key` in /proc/meminfo, or -1. */
-static long meminfo_kb(const char *key)
+/** The `nth` number after `key` in the kernel's file `path`, or -1. */
+static long kernel_count(const char *path, const char *key, int nth)
 {
-    char text[512], *at;
-    int fd = open("/proc/meminfo", O_RDONLY);
-    ssize_t n = fd >= 0 ? read(fd, text, sizeof(text) - 1) : -1;
+    static char text[8192];
+    int fd = open(path, O_RDONLY);
+    size_t len = 0;
+    ssize_t n = fd >= 0 ? 1 : -1;
+    char *at, *end;
+    long value = -1;
 
+    memset(text, 0, sizeof(text));
+    while (n > 0 && len < sizeof(text) - 1) {
+        n = read(fd, text + len, sizeof(text) - 1 - len);
+        len += n > 0 ? (size_t)n : 0;
+    }
     if (fd >= 0) {
         close(fd);
     }
-    if (n <= 0) {
+    at = strstr(text, key);
+    if (!at) {
         return -1;
     }
-    text[n] = '\0';
-    at = strstr(text, key);
-    return at ? strtol(at + strlen(key), NULL, 10) : -1;
+    for (at += strlen(key); nth > 0; nth--, at = end) {
+        value = strtol(at, &end, 10);
+        if (end == at) {
+            return -1;
+        }
+    }
+    return value;
 }
 
-/** The minimum watermark, in KiB, or -1, with room for the last fault and the
- * probe's own calls. On Rach2 the reserve is a 32nd of managed memory,
- * capped at 64 MiB, and min_free_kbytes is added to it. */
+/** MemFree, in KiB, or -1. */
+static long free_kib(void)
+{
+    return kernel_count("/proc/meminfo", "MemFree:", 1);
+}
+
+/** The turns of kswapd that have ended since boot, or -1. */
+static long kswapd_turns(void)
+{
+    return kernel_count("/proc/vmstat", "\npageoutrun ", 1);
+}
+
+/** The passes of reclaim over FUSE's pages since boot that took none, or -1. */
+static long fuse_bare(void)
+{
+    return kernel_count("/sys/kernel/debug/reclaim", "\nfuse ", 5);
+}
+
+/** The minimum watermark, in KiB, or -1, with room for the probe's own calls.
+ * On Rach2 the reserve is a 32nd of managed memory, capped at 64 MiB, and
+ * min_free_kbytes is added to it. */
 static long pressure_floor(void)
 {
-    long reserve = meminfo_kb("MemTotal:") / 32, min;
-    FILE *f = fopen("/proc/sys/vm/min_free_kbytes", "r");
+    long reserve = kernel_count("/proc/meminfo", "MemTotal:", 1) / 32;
+    long min = kernel_count("/proc/sys/vm/min_free_kbytes", "", 1);
 
-    if (!f) {
-        return -1;
-    }
-    if (fscanf(f, "%ld", &min) != 1) {
-        min = -1;
-    }
-    fclose(f);
     if (reserve <= 0 || min <= 0) {
         return -1;
     }
@@ -547,14 +571,56 @@ static long pressure_floor(void)
 }
 
 /**
- * Fork a child that, once a byte comes on `*go`, takes MemAvailable less a
- * 64th for its page tables and reverse map records. Then take a page at a
- * time toward the minimum watermark, giving kswapd a turn to take the
- * clean FUSE pages, which MemAvailable does not count. Stop above the
- * minimum, hold the memory until reclaim has freed some, which may not have
- * run yet, and give it back on exit, with status 0 when the reading that
- * ended the load was at the floor. Fork before the part opens its files,
- * since each close of an inherited descriptor flushes the file's pages.
+ * Take half of the memory above `floor`, a page at least, whenever MemFree is
+ * above it, and hold it, until a pass of reclaim over FUSE's pages has taken
+ * none: every clean page is gone then, and the pass found the dirty ones.
+ * Returns the KiB taken, or -1 when kswapd passes FUSE's pages by.
+ *
+ * The end comes by itself. Free memory at the floor is below the low
+ * watermark, so kswapd is woken at the next tick; it gives back frames, which
+ * are taken again, or its turn ends with every source asked for more than it
+ * had. MemFree may stand at the floor meanwhile, when kswapd took the last
+ * clean page before the load came there, and says nothing.
+ *
+ * The frames are taken inside a call, since the kernel has root reclaim for
+ * itself in a fault from user mode alone: such a pass never looks at FUSE's
+ * pages and counts as one that took none.
+ */
+static long press_until_bare(long floor)
+{
+    long bare = fuse_bare(), taken = 0, turns = -1, now, free_kb, pages;
+
+    require(bare >= 0 && kswapd_turns() >= 0, "read what the kernel counts of reclaim");
+    for (;;) {
+        now = kswapd_turns();
+        if (fuse_bare() != bare) {
+            return taken;
+        }
+        free_kb = free_kib();
+        require(free_kb >= 0, "read MemFree");
+        if (free_kb > floor) {
+            pages = (free_kb - floor) / 8 > 0 ? (free_kb - floor) / 8 : 1;
+            require(mmap(NULL, (size_t)pages * 4096, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0) != MAP_FAILED,
+                    "map the memory for pressure");
+            taken += pages * 4;
+            turns = -1;
+        } else if (turns < 0) {
+            turns = now;
+        } else if (now - turns >= 2) {
+            /* The second of them began and ended with memory at the floor. */
+            return -1;
+        }
+        sched_yield();
+    }
+}
+
+/**
+ * Fork a child that, once a byte comes on `*go`, uses memory down to the
+ * minimum watermark until reclaim has found only dirty pages of FUSE's
+ * (`press_until_bare`), and gives it back on exit, with status 0. Fork before
+ * the part opens its files, since each close of an inherited descriptor
+ * flushes the file's pages.
  */
 static pid_t memory_child(int *go)
 {
@@ -566,36 +632,21 @@ static pid_t memory_child(int *go)
     child = fork();
     require(child >= 0, "fork a child to use memory");
     if (!child) {
-        long avail, floor, free_kb, now_kb;
-        size_t take, most, off;
-        volatile char *p;
+        long floor, taken;
 
         close(pp[1]);
         require(read(pp[0], &byte, 1) == 1, "the memory child's start");
         floor = pressure_floor();
         require(floor > 0, "read the minimum watermark");
-        avail = meminfo_kb("MemAvailable:");
-        require(avail > 0, "the memory available before the pressure");
-        take = (size_t)(avail - avail / 64) * 1024;
-        most = (size_t)avail * 1024 + B_SIZE + W_SIZE;
-        p = mmap(NULL, most, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        require(p != MAP_FAILED, "map the memory for pressure");
-        for (off = 0; off < take; off += 4096) {
-            p[off] = 1;
+        taken = press_until_bare(floor);
+        if (taken < 0) {
+            dprintf(1, "fuse io: kswapd passed FUSE's pages by, %ld KiB free, floor %ld KiB\n",
+                    free_kib(), floor);
+            _exit(1);
         }
-        free_kb = meminfo_kb("MemFree:");
-        while (off < most && free_kb > floor) {
-            p[off] = 1;
-            off += 4096;
-            sched_yield();
-            free_kb = meminfo_kb("MemFree:");
-        }
-        dprintf(1, "fuse io: pressure took %zu KiB, %ld KiB free, floor %ld KiB\n", off / 1024,
-                free_kb, floor);
-        for (now_kb = free_kb; now_kb >= 0 && now_kb <= floor; now_kb = meminfo_kb("MemFree:")) {
-            sched_yield();
-        }
-        _exit(free_kb >= 0 && free_kb <= floor ? 0 : 1);
+        dprintf(1, "fuse io: pressure took %ld KiB, %ld KiB free, floor %ld KiB\n", taken,
+                free_kib(), floor);
+        _exit(0);
     }
     close(pp[0]);
     *go = pp[1];
@@ -610,7 +661,7 @@ static void use_memory(pid_t child, int go)
     require(write(go, "g", 1) == 1, "start the memory child");
     close(go);
     require(waitpid(child, &status, 0) == child && status == 0,
-            "use memory to the minimum watermark");
+            "with memory short, reclaim asks FUSE until it has only dirty pages");
 }
 
 /**
