@@ -1012,13 +1012,17 @@ static void rename_paths(struct fuse_node *old, const char *from, struct fuse_no
 
 /** Rename with RENAME, or RENAME2 for flags. Both names leave the cache
  * before the request and after it, and the attributes of both directories
- * and of the two nodes the names named expire. */
+ * and of the two nodes the names named expire. A name renamed to itself is
+ * looked up and no more, as Linux's `vfs_rename` returns for a source that is
+ * its own target before the daemon hears of it: a directory would lose its
+ * place as one that was replaced. */
 int fuse_rename_flags(struct vfs_mount *mnt, void *old, const char *from, void *newdir,
                       const char *to, uint32_t flags)
 {
     struct fuse_node *d = old ? old : mnt->root;
     struct fuse_node *target = newdir ? newdir : mnt->root;
     struct fuse_node *moved, *over, *replaced;
+    void *itself = NULL;
     char names[2 * (VFS_NAME_MAX + 1)];
     struct fuse_args args = {0};
     struct {
@@ -1035,6 +1039,11 @@ int fuse_rename_flags(struct vfs_mount *mnt, void *old, const char *from, void *
     rc = fuse_conn_ready(d->fs->conn);
     if (rc != 0 || (flags && fuse_conn_minor(d->fs->conn) < 23)) {
         return rc ? rc : -EINVAL;
+    }
+    if (d == target && same_name(from, to)) {
+        rc = fuse_lookup(mnt, d, from, &itself);
+        fuse_put(mnt, itself);
+        return rc;
     }
     in.dir = target->id;
     in.flags = flags;

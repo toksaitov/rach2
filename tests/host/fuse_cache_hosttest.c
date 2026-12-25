@@ -62,12 +62,12 @@ unsigned int host_cpu;
 static int failures;
 static int64_t now = SECOND;
 
-/* The daemon: its file, the entry of the next LOOKUP, and the READs it has
- * answered. */
+/* The daemon: its file, the entry of the next LOOKUP, and the READs and the
+ * renames it has answered. */
 static char served[4 * FUSE_PAGE];
 static uint64_t served_size;
 static struct fuse_entry_out entry;
-static int reads;
+static int reads, renames;
 
 /* What the daemon answers a WRITE with in place of taking it, or 0; the inode
  * number it gives its file; and the failures recorded for syncfs. */
@@ -262,6 +262,7 @@ int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fus
         return sizeof(taken);
     case FUSE_RENAME:
     case FUSE_RENAME2:
+        renames++;
         let_in();
         return 0;
     default:
@@ -618,7 +619,8 @@ static int parent_is(struct fuse_node *d, struct fuse_node *parent)
 /** A directory moves from the root to another and back, by a rename, by an
  * exchange with a directory this side knows while it does not know the one that
  * takes its place, and by the daemon itself: the walks are told each time, and
- * not of a rename or a LOOKUP that leaves the parent. */
+ * not of a rename or a LOOKUP that leaves the parent. One renamed to its own
+ * name keeps its place. */
 static void moved_directory(void)
 {
     unsigned int before = root->refs;
@@ -629,6 +631,13 @@ static void moved_directory(void)
     fuse_put(&mnt, look_up(root, "sub", SUB_ID, 0));
     CHECK(fuse_rename(&mnt, root, "sub", root, "new") == 0, "a rename in one directory");
     CHECK(dir_moves == 0 && parent_is(sub, root), "a directory that stays");
+    renames = 0;
+    CHECK(fuse_rename(&mnt, root, "new", root, "new") == 0, "a rename to the same name");
+    CHECK(dir_moves == 0 && parent_is(sub, root), "a directory renamed to its own name");
+    CHECK(renames == 0, "the daemon hears nothing of that");
+    k_memset(&entry, 0, sizeof(entry));
+    CHECK(fuse_rename(&mnt, root, "none", root, "none") == -ENOENT && renames == 0,
+          "a name that is not there renamed to itself");
     CHECK(fuse_rename(&mnt, root, "new", to, "sub") == 0, "a rename to another directory");
     CHECK(dir_moves == 1 && parent_is(sub, to), "a directory a rename moves");
     CHECK(fuse_rename_flags(&mnt, root, "unknown", to, "sub", VFS_RENAME_EXCHANGE) == 0,
