@@ -3033,37 +3033,78 @@ static int find_set(struct ex_mount *em, struct ex_node *d, const char *name, st
     }
 }
 
+/** Write the entry `raw` at `index` of `d` as `dir_write` does, and when that
+ * fails leave it in the cache, marked for a later sync: a device that has
+ * failed takes no write, and a buffer changed for one is not marked by it.
+ * `*rc` is `dir_write`'s answer. Whether the cache or the disk has the entry
+ * now, which it has not only when its block could not be read. */
+static int entry_put(struct ex_mount *em, struct ex_node *d, uint32_t index, const uint8_t *raw,
+                     int *rc)
+{
+    uint32_t per = cluster_bytes(em) / 32;
+    uint32_t c;
+
+    *rc = dir_write(em, d, index, raw, 1);
+    return *rc == 0 || (chain_at(em, d, d->first, d->nofat, d->length, index / per, &c) == 0 &&
+                        ex_write_bytes(em, cluster_offset(em, c) + (uint64_t)(index % per) * 32,
+                                       raw, 32, FAT_OWNER_SHARED) == 0);
+}
+
+/** Take the file entry `file`, which is at `index` of `d`, out of use there,
+ * which unpublishes its set. 0, or -errno with the entry put back. */
+static int entry_retire(struct ex_mount *em, struct ex_node *d, uint32_t index, const uint8_t *file)
+{
+    uint8_t raw[32];
+    int rc, back;
+
+    k_memcpy(raw, file, 32);
+    raw[0] &= 0x7F;
+    rc = dir_write(em, d, index, raw, 1);
+    if (rc != 0) {
+        (void)entry_put(em, d, index, file, &back);
+    }
+    return rc;
+}
+
 /**
- * Unpublish the set of `count` entries at entry `index` of `d`: the file
- * entry written inactive first, then the secondaries. When a secondary lies
- * in another sector than the file entry, a flush comes between them: a
- * drive that holds writes may put sectors on the medium in any order, so
- * without it a secondary's change could land first, under a file entry
- * still in use. 0, or -errno.
+ * Unpublish the set of `count` entries at entry `index` of `d`: its file
+ * entry is written inactive. When a secondary lies in another sector, a flush
+ * comes after that, before `secondaries_retire`: a drive that holds writes may
+ * put sectors on the medium in any order, so without it a secondary's change
+ * could land first, under a file entry still in use. 0, or -errno with the set
+ * as it was.
  */
 static int set_retire(struct ex_mount *em, struct ex_node *d, uint32_t index, uint32_t count)
 {
     uint32_t per_sector = BLOCK_SECTOR_SIZE / 32;
-    uint32_t k;
-    uint8_t raw[32];
-    int rc = dir_entry(em, d, index, raw);
+    uint8_t file[32];
+    int back, rc = dir_entry(em, d, index, file);
 
     if (rc <= 0) {
         return rc == 0 ? -EIO : rc;
     }
-    raw[0] &= 0x7F;
-    rc = dir_write(em, d, index, raw, 1);
-    if (rc != 0) {
-        return rc;
-    }
-    if ((index + count - 1) / per_sector != index / per_sector) {
+    rc = entry_retire(em, d, index, file);
+    if (rc == 0 && (index + count - 1) / per_sector != index / per_sector) {
         rc = bcache_flush(em->dev);
         if (rc != 0) {
-            return rc;
+            (void)entry_put(em, d, index, file, &back);
         }
     }
+    return rc;
+}
+
+/** Write the secondaries of the set of `count` entries at `index` of `d`
+ * inactive, once its file entry is so on the medium. 0, or -errno with some of
+ * them left, which name nothing and which readers pass over. */
+static int secondaries_retire(struct ex_mount *em, struct ex_node *d, uint32_t index,
+                              uint32_t count)
+{
+    uint32_t k;
+
     for (k = 1; k < count; k++) {
-        rc = dir_entry(em, d, index + k, raw);
+        uint8_t raw[32];
+        int rc = dir_entry(em, d, index + k, raw);
+
         if (rc <= 0) {
             return rc == 0 ? -EIO : rc;
         }
@@ -3210,8 +3251,8 @@ static int ex_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_
  * the set's write frees the cluster. A failed write of the set may leave it
  * published in the cache, dirty (`bcache_write`), for a later sync to put on
  * the disk, so the cluster is then freed only once `set_retire` has written the
- * set retired again; otherwise it stays allocated, lost clusters the mount's
- * check counts, or the directory itself when the set reaches the disk.
+ * set retired again; otherwise it stays allocated, the directory's own when the
+ * set reaches the disk, or a lost cluster that the mount's check counts.
  */
 static int mkdir_in(struct ex_mount *em, struct ex_node *d, const char *name)
 {
@@ -3239,6 +3280,7 @@ static int mkdir_in(struct ex_mount *em, struct ex_node *d, const char *name)
     }
     rc = set_store(em, d, index, count, 1);
     if (rc != 0 && set_retire(em, d, index, count) == 0) {
+        (void)secondaries_retire(em, d, index, count);
         free_chain(em, c, 0, 0);
     }
     return rc;
@@ -3258,42 +3300,48 @@ static int ex_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t
 }
 
 /**
- * Free the clusters of set `set` of `d`, which is going. A vendor
+ * Clear what is left of set `set` of `d`, which `set_retire` or a rename has
+ * unpublished: its secondaries, and its clusters. A vendor
  * allocation's are freed at once, since they go with the set whoever wrote
  * it and nothing else would ever free them. The stream's are freed at once
  * too, unless its node is in memory, which is then marked unlinked and frees
- * them at its last put. 0, or -errno.
+ * them at its last put. A step that fails leaves entries that name nothing or
+ * clusters that nothing names, and the others are done all the same, the mark
+ * above all: a node without it would store its lengths where its entries were,
+ * which may be another file's by then. 0, or the first -errno.
  */
-static int retire_chain(struct ex_mount *em, struct ex_node *d, const struct ex_set *set)
+static int set_clear(struct ex_mount *em, struct ex_node *d, const struct ex_set *set)
 {
     uint32_t dir_cluster = d->first == em->root ? 0 : d->first;
     int is_dir = (le16(set->file + 4) & ATTR_DIRECTORY) != 0;
     uint32_t first = le32(set->stream + 20);
+    int rc, first_rc = secondaries_retire(em, d, set->index, set->entries);
     uint32_t k;
 
     for (k = 2; k < set->entries; k++) {
         uint8_t e[32];
-        int rc = dir_entry(em, d, set->index + k, e);
 
-        if (rc < 0) {
-            return rc;
-        }
+        rc = dir_entry(em, d, set->index + k, e);
         if (rc == 0) {
             break;
         }
-        if ((e[0] & 0x7F) == 0x61 && (e[1] & FLAG_ALLOC_POSSIBLE) && le32(e + 20) != 0) {
-            rc = free_chain(em, le32(e + 20), (e[1] & FLAG_NO_FAT_CHAIN) != 0, le64(e + 24));
-            if (rc != 0) {
-                return rc;
-            }
+        if (rc > 0) {
+            rc = (e[0] & 0x7F) == 0x61 && (e[1] & FLAG_ALLOC_POSSIBLE) && le32(e + 20) != 0
+                     ? free_chain(em, le32(e + 20), (e[1] & FLAG_NO_FAT_CHAIN) != 0, le64(e + 24))
+                     : 0;
+        }
+        if (first_rc == 0) {
+            first_rc = rc;
         }
     }
-    if (node_unlinks(em, is_dir, dir_cluster, set->index, first, d)) {
-        return 0;
+    if (!node_unlinks(em, is_dir, dir_cluster, set->index, first, d) && first) {
+        rc = free_chain(em, first, (set->stream[1] & FLAG_NO_FAT_CHAIN) != 0,
+                        le64(set->stream + 24));
+        if (first_rc == 0) {
+            first_rc = rc;
+        }
     }
-    return first ? free_chain(em, first, (set->stream[1] & FLAG_NO_FAT_CHAIN) != 0,
-                              le64(set->stream + 24))
-                 : 0;
+    return first_rc;
 }
 
 /** `ex_unlink` in `d`, under `names`. */
@@ -3309,12 +3357,12 @@ static int unlink_in(struct ex_mount *em, struct ex_node *d, const char *name)
         return -EISDIR;
     }
     rc = set_retire(em, d, set.index, set.entries);
-    return rc != 0 ? rc : retire_chain(em, d, &set);
+    return rc != 0 ? rc : set_clear(em, d, &set);
 }
 
 /**
  * The `unlink` of `vfs_ops`: the file `name` in `dir`, the root for NULL,
- * unpublished by `set_retire` and its clusters freed by `retire_chain`. The
+ * unpublished by `set_retire` and its clusters freed by `set_clear`. The
  * caller holds the mount's namespace lock. 0, -ENOENT, -EISDIR, -EROFS, or
  * -errno.
  */
@@ -3352,7 +3400,7 @@ static int rmdir_in(struct ex_mount *em, struct ex_node *d, const char *name)
     if (rc == 0) {
         rc = set_retire(em, d, set.index, set.entries);
     }
-    return rc != 0 ? rc : retire_chain(em, d, &set);
+    return rc != 0 ? rc : set_clear(em, d, &set);
 }
 
 /**
@@ -3457,44 +3505,99 @@ static int rename_build(struct ex_mount *em, struct ex_node *d, const struct ex_
     return 0;
 }
 
+/* A rename that writes a set of its own. */
+struct ex_move {
+    struct ex_node *od, *nd;        /* the old directory and the new one */
+    const struct ex_set *src, *dst; /* the source's set in `od`, and the replaced one in `nd`
+                                       or NULL */
+    struct ex_node *node;           /* the source's node, held by the caller, or NULL */
+    int is_dir;                     /* whether the source is a directory */
+    uint32_t index, count;          /* the new set's entries, in `nd` */
+};
+
 /**
- * The end of a rename: publish the set in `setbuf`, whose entries are at
- * `index` of the directory `nd` with the file entry inactive, once the old set
- * is retired, and move the source's node `n`, held by the caller or NULL, to
- * it. 0, or `dir_write`'s error, after which the node has moved all the same:
- * the write may have left the new set in the cache, where a lookup finds it and
- * would make a second node of a file whose first one stood elsewhere, and
- * nothing is left at the old place.
+ * Publish the set in `setbuf`, whose entries are where `m` says with the file
+ * entry inactive, once the old set is unpublished, and move the source's node
+ * to it. Whether the new set is published. `*rc` is the write's answer: one
+ * that failed leaves the set published in the cache for a later sync, where a
+ * lookup finds it and would make a second node of a file whose first one stood
+ * elsewhere, so the node moves then too. Only when the entry's block could not
+ * be read is nothing published, and nothing moves.
  *
- * The walks are told (`vfs_seq_dir_moved`) of a directory (`is_dir`) that was
- * in another one, at the cluster `from`, in either case, and of one with no
- * node too, since a `..` from below finds it by its cluster (`lookup_up`).
- * Under `names`.
+ * The walks are told (`vfs_seq_dir_moved`) of a directory that was in another
+ * one, in either case, and of one with no node too, since a `..` from below
+ * finds it by its cluster (`lookup_up`). Under `names`.
  */
-static int set_moves(struct ex_mount *em, struct ex_node *n, int is_dir, uint32_t from,
-                     struct ex_node *nd, uint32_t index)
+static int set_moves(struct ex_mount *em, const struct ex_move *m, int *rc)
 {
-    uint32_t dir_cluster = nd->first == em->root ? 0 : nd->first;
+    uint32_t dir_cluster = m->nd->first == em->root ? 0 : m->nd->first;
+    struct ex_node *n = m->node;
     uint8_t raw[32];
-    int rc;
 
     k_memcpy(raw, em->setbuf, 32);
     raw[0] = 0x85;
-    rc = dir_write(em, nd, index, raw, 1);
+    if (!entry_put(em, m->nd, m->index, raw, rc)) {
+        return 0;
+    }
     if (n) {
         uint32_t flags = spin_lock_irqsave(&em->lock);
 
         n->dir_cluster = dir_cluster;
-        n->index = index;
-        if (is_dir) {
+        n->index = m->index;
+        if (m->is_dir) {
             n->parent = dir_cluster;
         }
         spin_unlock_irqrestore(&em->lock, flags);
     }
-    if (is_dir && from != dir_cluster) {
+    if (m->is_dir && m->od->first != m->nd->first) {
         vfs_seq_dir_moved();
     }
-    return rc;
+    return 1;
+}
+
+/**
+ * Make the rename `m`, whose new set is in `setbuf` and has its room: write the
+ * set with its file entry inactive; take the file entries of the replaced set
+ * and of the source out of use; flush, so that a drive that keeps writes
+ * pending cannot put the publication first; publish the new file entry; and
+ * then clear the two old sets. A step that fails before the publication puts
+ * the file entries back, so that both files keep their names and their bytes;
+ * one that fails after it is answered, with the rename done. 0, or the first
+ * -errno.
+ */
+static int rename_moves(struct ex_mount *em, const struct ex_move *m)
+{
+    const struct ex_set *src = m->src, *dst = m->dst;
+    int late, published = 0, rc = set_store(em, m->nd, m->index, m->count, 0);
+
+    if (rc == 0 && dst) {
+        rc = entry_retire(em, m->nd, dst->index, dst->file);
+    }
+    if (rc == 0) {
+        rc = entry_retire(em, m->od, src->index, src->file);
+        if (rc == 0) {
+            rc = bcache_flush(em->dev);
+            if (rc == 0) {
+                published = set_moves(em, m, &rc);
+            }
+            if (!published) {
+                (void)entry_put(em, m->od, src->index, src->file, &late);
+            }
+        }
+        if (!published && dst) {
+            (void)entry_put(em, m->nd, dst->index, dst->file, &late);
+        }
+    }
+    if (!published) {
+        (void)secondaries_retire(em, m->nd, m->index, m->count);
+        return rc;
+    }
+    if (dst) {
+        late = set_clear(em, m->nd, dst);
+        rc = rc != 0 ? rc : late;
+    }
+    late = secondaries_retire(em, m->od, src->index, src->entries);
+    return rc != 0 ? rc : late;
 }
 
 /**
@@ -3506,14 +3609,11 @@ static int set_moves(struct ex_mount *em, struct ex_node *n, int is_dir, uint32_
  * name no other set has and with as many entries as before, whose file,
  * stream and name entries lie in one sector (`fits_in_place`), rewrites
  * those entries in one write by `set_store`. Any other finds room at the
- * destination first, so that -ENOSPC changes nothing; writes the new set
- * with its file entry inactive; retires a replaced destination, whose
- * clusters wait for its holders as on an unlink, and then the source;
- * flushes, so that a drive that keeps writes pending cannot put the
- * publication first; and publishes the new file entry. A crash between the
- * source's retirement and the publication leaves the chain with no name,
- * as lost clusters, where the other order could leave two names on one
- * chain.
+ * destination first, so that -ENOSPC changes nothing, and makes a set there
+ * (`rename_moves`), a replaced destination's clusters waiting for its holders
+ * as on an unlink. A crash between the source's retirement and the publication
+ * leaves the chain with no name, as lost clusters, where the other order could
+ * leave two names on one chain.
  *
  * The new set has the source's file and stream entries, so the times, the
  * chain and the flags stay, and its benign secondaries, a vendor allocation
@@ -3534,6 +3634,7 @@ static int rename_in(struct ex_mount *em, struct ex_node *od, const char *oldnam
     uint32_t nd_cluster = nd->first == em->root ? 0 : nd->first;
     struct ex_set src, dst;
     struct ex_node *moved;
+    struct ex_move m;
     uint32_t count, index;
     int is_dir, dst_exists, rc = dir_changes(em, nd);
 
@@ -3614,26 +3715,15 @@ static int rename_in(struct ex_mount *em, struct ex_node *od, const char *oldnam
         rc = -EIO;
         goto out;
     }
-    rc = set_store(em, nd, index, count, 0);
-    if (rc != 0) {
-        goto out;
-    }
-    if (dst_exists) {
-        rc = set_retire(em, nd, dst.index, dst.entries);
-        if (rc == 0) {
-            rc = retire_chain(em, nd, &dst);
-        }
-        if (rc != 0) {
-            goto out;
-        }
-    }
-    rc = set_retire(em, od, src.index, src.entries);
-    if (rc == 0) {
-        rc = bcache_flush(em->dev);
-    }
-    if (rc == 0) {
-        rc = set_moves(em, moved, is_dir, od_cluster, nd, index);
-    }
+    m.od = od;
+    m.nd = nd;
+    m.src = &src;
+    m.dst = dst_exists ? &dst : NULL;
+    m.node = moved;
+    m.is_dir = is_dir;
+    m.index = index;
+    m.count = count;
+    rc = rename_moves(em, &m);
 out:
     if (moved) {
         ex_put(em->mnt, moved);

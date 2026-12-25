@@ -189,11 +189,18 @@ static unsigned char snaps[DEVMODEL_KEEP_MOST + 2][IMG_BYTES];
 static struct devmodel model;
 static uint64_t image_sectors;
 
+/* The cache block that every read of fails, or 0 for none. */
+static uint64_t bad_block;
+
 /** The device's read, through the model: what the device answers. Returns
- *  0, or -5 (EIO) past the image. */
+ *  0, or -5 (EIO) past the image and in `bad_block`. */
 static int img_read(block_device_t *d, uint64_t lba, uint32_t count, void *buf)
 {
     (void)d;
+    if (bad_block != 0 && lba < (bad_block + 1) * BCACHE_BLOCK_SECTORS &&
+        lba + count > bad_block * BCACHE_BLOCK_SECTORS) {
+        return -5;
+    }
     if (lba + count > image_sectors) {
         return -5;
     }
@@ -290,6 +297,12 @@ static int joins_chain(uint64_t lba, uint32_t count, const unsigned char *buf)
     return 0;
 }
 
+/* The write fault of the undo rows: while `write_fail_in` is above 0 it counts
+   down at each write, and the write that brings it to 0 fails with -5 (EIO). */
+static int write_fail_in;
+/* What a row does after each write that lands, or NULL. */
+static void (*write_hook)(void);
+
 /** The device's write: to the model, pending until the driver's next
  *  barrier. `stop_after` is the interruption matrix's crash: the writes
  *  after that many fail with -5 (EIO), and what the crash leaves is the
@@ -320,8 +333,14 @@ static int img_write(block_device_t *d, uint64_t lba, uint32_t count, const void
         publish_failed++;
         return -5;
     }
+    if (write_fail_in > 0 && --write_fail_in == 0) {
+        return -5;
+    }
     writes_made++;
     rc = devmodel_write(&model, lba, count, buf);
+    if (write_hook) {
+        write_hook();
+    }
     if (stop_after >= 0 && writes_made >= stop_after) {
         model.stopped = 1; /* the Nth write is the last thing that lands */
     }
@@ -2113,6 +2132,20 @@ static void mkdir_fail_row(void)
     check(used_clusters(image) > used, "and the directory's cluster stays allocated");
 }
 
+/** Mount the volume of the undo rows, read-only with `readonly`. */
+static int undo_mount(int readonly)
+{
+    return readonly ? mount_image(VFS_MS_RDONLY, "") : mount_rw();
+}
+
+/** Require of the medium what a stop may leave, and no more. */
+static void undo_check(const char *what)
+{
+    check_consistent(what, 1);
+}
+
+#include "fat_undo_rows.h"
+
 /**
  * What an unlink promises of the clusters it frees. exfat.Readme.md has a
  * freed chain's bitmap bits and FAT entries reach the disk at the sync that
@@ -3058,6 +3091,11 @@ int main(int argc, char **argv)
         printf("exfat_hosttest: %s\n", fails == 0 ? "OK" : "failed");
         return fails != 0;
     }
+    if (argc > 1 && strcmp(argv[1], "--undo-only") == 0) {
+        undo_rows();
+        printf("exfat_hosttest: %s\n", fails == 0 ? "OK" : "failed");
+        return fails != 0;
+    }
     if (argc > 1 && strcmp(argv[1], "--move-only") == 0) {
         move_rows();
         move_fail_row();
@@ -3081,6 +3119,7 @@ int main(int argc, char **argv)
     move_fail_held_row(1);
     join_fail_rows();
     mkdir_fail_row();
+    undo_rows();
     full_set_rows();
     scan_cost_rows();
     durability_rows();

@@ -109,7 +109,6 @@ rach2/sys/fs/exfat.c:ex_write complexity 36 one file system operation over the o
 rach2/sys/fs/exfat.c:ex_write lines 124 one file system operation over the on-disk format, each step a rule of the format
 rach2/sys/fs/exfat.c:free_slots nesting 6 one file system operation over the on-disk format, each step a rule of the format
 rach2/sys/fs/exfat.c:rename_in complexity 38 one file system operation over the on-disk format, each step a rule of the format
-rach2/sys/fs/exfat.c:rename_in lines 120 one file system operation over the on-disk format, each step a rule of the format
 rach2/sys/fs/exfat.c:set_read complexity 50 one file system operation over the on-disk format, each step a rule of the format
 rach2/sys/fs/exfat.c:set_read lines 139 one file system operation over the on-disk format, each step a rule of the format
 rach2/sys/fs/exfat.c:upcase_check complexity 28 one file system operation over the on-disk format, each step a rule of the format
