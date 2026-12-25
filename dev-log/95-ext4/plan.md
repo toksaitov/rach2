@@ -599,6 +599,8 @@ Memory and FUSE:
 * A program that serves a FUSE mount and gives the identity of a file still in use there to a new file, with another generation, gets EIO for each look at the new one until the old one is closed. Linux keeps the two apart. The installed system has it.
 * A file on a FUSE mount that has two names can count as one with none, when one name is removed while another program asks for its attributes, or when the program that serves the mount tells of a removal that was made here. If bytes kept for it are refused then, and only `close` tells it, the next open doesn't hear of it. The installed system never tells the next open.
 * The kernel's lock checker takes the locks of two FUSE mounts, one of which passes through to the other, for one lock taken twice. No lock is wrong there, since a mount passes through only to one that is less deep. The installed system's source has it, but its kernel is built without the checker.
+* The marks of the pages of a mapped disk file that a program has stored into have a directory in one piece, which doubles with the place in the file, where Linux keeps the mark in the tree of the file's pages. When the kernel finds no such piece, the store waits for memory as at any shortage. The installed system has it.
+* A write to a file in memory for which the kernel has no memory left gets `ENOSPC`, and a store into its mapping `SIGBUS`, where Linux gives `ENOMEM` and waits. The installed system has it.
 * A signal that a program handles ends its call on a FUSE mount with `EINTR`, a `stat` too, when the program that serves the mount has not yet read the request. On Linux only a signal that ends the program does. The installed system has it.
 
 The debug shell:
@@ -609,7 +611,7 @@ The debug shell:
 
 The end review reads this milestone together with the fix-up it stands on, so some of what it found is in the installed system too, `c6294dd20f`. This is the list of those faults, with what goes wrong for a user, what holds now and the commit. The installed system has them until this milestone is released and installed. The first findings, in swap, in merged fences and in FUSE, are not here, since their repairs went into `c6294dd20f` before its install.
 
-All of them were found by reading the code, and none is known to have been met on the LENOVO. Most need a rare moment, a disk that fails or a damaged one. Most were then forced in a host test, whose row fails without the repair; the other repairs are proved by reading alone.
+All but one were found by reading the code; the refusals of memory while most of it was free came up when this milestone's release was prepared. None is known to have been met on the LENOVO. Most need a rare moment, a disk that fails or a damaged one. Most were then forced in a host test, whose row fails without the repair; the other repairs are proved by reading alone.
 
 Files and disks:
 
@@ -703,6 +705,7 @@ Memory:
 | With swap on, some memory was not given back until the programs that had it ended, so that short memory got shorter | It is given back as other swapped memory is | `1450e466f3` |
 | Programs could be ended for want of memory while the pages of large files that they had mapped stayed in memory unused | Such pages are given back while the file is still mapped, also behind many that a program has locked | `65a78a1e66`, `97d4c36c04`, `044d6611f3` |
 | A program could be ended for want of memory while a large file that was mapped was being written to the disk, though most of the file's pages could have been given back | The writing rests now and then, so that such pages are given back meanwhile | `1a0a99914b` |
+| A new process, or a write to a file in memory, could be refused though most of the memory was free | A file in memory asks for small pieces alone, and the kernel takes back memory that it keeps for the disks before it refuses | `7ec4da6256`, `84e94e07d5` |
 | The kernel could use the record of a thread, of a FUSE mount or of a network namespace that was already freed, which can stop the machine | Each record stays until its last reader is done, and nothing is looked for in a namespace that has ended | `fa3adcacd3`, `507a329626`, `13c440efb4`, `79cf515443` |
 
 Waits, and calls that answered wrong:
