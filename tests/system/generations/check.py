@@ -1154,13 +1154,18 @@ def build_disk(work, gens, first="g1", more=(), base=BASE_DISK, root="1G", size=
         "-E", "root_owner=0:0,offset=%d" % start, "-d", data, disk, "%dM" % size)
     subprocess.run(["chmod", "-R", "u+w", data], check=False)
     shutil.rmtree(data)
-    # The GNU root, which is the fallback of an installed machine, has
-    # e2fsck and its configuration, and the small metal root that stands in
-    # for it here not.
     if kind == "ext4":
         with open(METAL_ROOT, "rb") as f, open(disk, "r+b") as out:
             out.seek(metal_root(disk))
             shutil.copyfileobj(f, out)
+    put_e2fsck(disk)
+    return disk
+
+
+def put_e2fsck(disk):
+    """Give the metal root of `disk` e2fsck and its configuration, which the
+    GNU root, the fallback of an installed machine, has, and the small root
+    that stands in for it here not."""
     at = "%s?offset=%d" % (disk, metal_root(disk))
     run("debugfs", "-w", "-R", "write %s /sbin/e2fsck" % E2FSCK, at)
     run("debugfs", "-w", "-R", "sif /sbin/e2fsck mode 0100755", at)
@@ -1168,7 +1173,6 @@ def build_disk(work, gens, first="g1", more=(), base=BASE_DISK, root="1G", size=
     for path in ("/sbin/e2fsck", "/etc/e2fsck.conf"):
         for field in ("uid", "gid"):
             run("debugfs", "-w", "-R", "sif %s %s 0" % (path, field), at)
-    return disk
 
 
 def prepared(top, made, disks):

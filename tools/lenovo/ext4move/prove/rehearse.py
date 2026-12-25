@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
 """rehearse: the whole move, step by step, with a guest as the machine.
 
-Usage: rehearse.py [-g GIB] [-f FILES] [-m MEAN] [-z ZEROS] [-l LEAST] [-4]
-                   GUEST DIRECTORY PHASE ...
+Usage: rehearse.py [-g GIB] [-f FILES] [-m MEAN] [-z ZEROS] [-r ROOT] [-i KIB]
+                   [-l LEAST] [-4] GUEST DIRECTORY PHASE ...
 
 DIRECTORY, in memory, keeps the state from one phase to the next:
 
-  machine   an installed machine with a small NixOS on Rach2 in a data
-            partition of GIB GiB, and FILES made-up names there with a mean
-            size of MEAN bytes, those of ZEROS directories in a hundred of
-            zeros, which take no memory
+  volume    the disk of a machine with a data partition of GIB GiB, which has
+            one inode for KIB KiB, a small NixOS on Rach2 with a root image of
+            ROOT GiB, and FILES made-up names with a mean size of MEAN bytes,
+            those of ZEROS directories in a hundred of zeros, which take no
+            memory. No kernel of ours has a part in it
+  machine   the loader, both kernels, recovery and the fallback of this tree
+            on that disk, and its system installed, started and proved
   out       steps 1 to 6: recovery the only start, the partition out, the
             second copy, the list, the root image, the new volume, and the
             start of both from their images
-  in        step 7, and Linux's judgement of the partition
-  back      the way back: the old volume's bytes, and steps 8 and 9, its
-            system's trial start and the normal one
+  in        step 7, Linux's judgement of the partition and, with -4, steps 8
+            and 9 from it, the system's trial start and the normal one
+  back      the way back, from recovery: the old volume's bytes, and steps 8
+            and 9 from those
   stops     steps 1 to 7 again with 20 stops at chosen places
   upgrade   the system on the partition starts, by step 8 first if it is not
             the default yet, fetches another generation and starts that
@@ -23,7 +27,7 @@ DIRECTORY, in memory, keeps the state from one phase to the next:
 `back` comes before `stops`, which finds the partition changed by the start of
 its system, and after it unless -4 is given. With -4 our kernel is asked to read
 ext4 too: it lists and starts the new volume before `in`, and starts it on the
-partition for `upgrade`. GUEST is the guest's directory, with our kernel's
+partition after `in` and for `upgrade`. GUEST is the guest's directory, with our kernel's
 beside it, GUEST-ours. Each step's seconds go to DIRECTORY/times.
 
 Exits 1 at the first thing that is not as it should be, and 143 when the
@@ -32,6 +36,7 @@ computer has less than LEAST GiB of memory left, which other work may need.
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import shutil
@@ -50,9 +55,7 @@ from movelib import guest  # noqa: E402
 from movelib.image import PIECE, Seal, pieces_of  # noqa: E402
 
 PART = 5
-PHASES = ("machine", "out", "in", "back", "stops", "upgrade")
-ROOT = "/nixos/root.ext2"
-HEALTHY = "rach2-generation: healthy"
+PHASES = ("volume", "machine", "out", "in", "back", "stops", "upgrade")
 generations.NAMES, generations.SERVED = ("g1", "g2"), ("g2",)
 
 
@@ -78,10 +81,22 @@ class Installed(generations.Machine):
         self.heard = time.monotonic()
         threading.Thread(target=self.listen, args=(self.qemu,), daemon=True).start()
 
-    def recovery(self):
-        """Wait until the recovery system answers over ssh."""
+    def answers(self, asks="bootctl status"):
+        """Wait until the system that runs answers over ssh; `asks` ends well
+        in recovery alone, whose bootctl is ours."""
         self.plain.qemu = self.qemu
-        self.plain.answers()
+        self.plain.answers(asks=asks)
+
+    def quiet(self):
+        """Fail when the kernel has complained of a file system or its cache."""
+        if wrong := guest.WRONG.search(self.do("dmesg -r")):
+            raise Wrong(f"the system's kernel says: {wrong[0]}")
+
+
+def dig(path):
+    """Make holes of a file's zeros, which else take the memory of bytes: QEMU
+    leaves out only a whole request of them."""
+    machine.run("fallocate", "--dig-holes", path)
 
 
 def end(process):
@@ -89,6 +104,12 @@ def end(process):
     if process.poll() is None:
         os.killpg(process.pid, signal.SIGKILL)
         process.wait()
+
+
+def sum_of(path):
+    """The SHA-256 of a file."""
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 def flip(path, at):
@@ -167,13 +188,54 @@ class Bench:
 
     # The machine.
 
-    def make_machine(self):
-        """Install the small system and make the files up beside it."""
+    def make_volume(self):
+        """Stage the small system on a disk and make the files up beside it."""
         gens = generations.build_generations(self.top)
         public, missing = generations.build_cache(self.top, gens)
-        self.made = {"generations": gens, "public": public, "missing": missing}
-        disk = generations.build_disk(self.top, gens, size=self.args.gib * 1024)
+        made = {"generations": gens, "public": public, "missing": missing}
+        made["init"] = sum_of(generations.NIX_INIT)
+        with open(self.at("mke2fs.conf"), "w", encoding="ascii") as f:
+            print(f"[defaults]\ninode_ratio = {self.args.kib * 1024}\n[fs_types]\next2 = {{\n}}", file=f)
+        os.environ["MKE2FS_CONFIG"] = self.at("mke2fs.conf")
+        size, root = self.args.gib * 1024, f"{self.args.root}G"
+        disk = generations.build_disk(self.top, gens, size=size, root=root)
         os.replace(disk, self.at("disk"))
+        job = {"job": "madeup", "program": "madeup", "files": self.args.files}
+        job.update(mean=self.args.mean, zeros=self.args.zeros)
+        guest.start(
+            *(self.guest, self.top, {**job, "far_mib": 5120}, [("old", self.at("disk"), True)]),
+            extra={"old": self.partition()},
+            programs=(HERE + "/madeup.py",),
+        )
+        dig(self.at("disk"))
+        self.made = made
+        with open(self.at("made.json"), "w", encoding="ascii") as f:
+            json.dump(self.made, f)
+
+    def renew(self):
+        """Put what this tree starts a machine with on the disk: every
+        partition but the data's, as the installer's disk has it."""
+        base = self.at("base.disk")
+        shutil.copyfile(generations.BASE_DISK, base)
+        generations.put_e2fsck(base)
+        mine, there = machine.partitions(base), machine.partitions(self.at("disk"))
+        with open(base, "rb") as f, open(self.at("disk"), "r+b") as disk:
+            for number, (start, sectors, guid) in mine.items():
+                if there.get(number) != (start, sectors, guid):
+                    raise Wrong(f"partition {number} is not where this tree puts it")
+                f.seek(start * 512)
+                disk.seek(start * 512)
+                disk.write(f.read(sectors * 512))
+        os.unlink(base)
+
+    def make_machine(self):
+        """Install the volume's system with this tree's kernels."""
+        gens = generations.build_generations(self.top)
+        if self.made is None:
+            raise Wrong("there is no volume: the phase `volume` comes first")
+        if gens != self.made["generations"] or sum_of(generations.NIX_INIT) != self.made["init"]:
+            raise Wrong("this tree's system is not the volume's: make the volume anew")
+        self.renew()
         cache = generations.Cache(self.top, self.made, self.top)
         cache.start()
         m = Installed(self, gens, cache)
@@ -183,15 +245,6 @@ class Bench:
         finally:
             m.cut()
             cache.stop()
-        with open(self.at("made.json"), "w", encoding="ascii") as f:
-            json.dump(self.made, f)
-        job = {"job": "madeup", "program": "madeup", "files": self.args.files}
-        job.update(mean=self.args.mean, zeros=self.args.zeros)
-        guest.start(
-            *(self.guest, self.top, {**job, "far_mib": 5120}, [("old", self.at("disk"), True)]),
-            extra={"old": self.partition()},
-            programs=(HERE + "/madeup.py",),
-        )
         self.write_target()
 
     def partition(self):
@@ -246,15 +299,21 @@ class Bench:
 
     # The steps.
 
+    def order_recovery(self, m):
+        """The procedure's first line, on the installed system over ssh."""
+        self.aim(m.plain)
+        m.answers("true")
+        self.do("boot", "recovery", says="it runs candidate")
+
     def to_recovery(self):
         """Step 1, from the installed system."""
         if machine.saved_entry(self.at("disk")) == "recovery":
             return
         m = self.installed()
         try:
-            m.do("rach2-bootctl env saved_entry recovery && rach2-bootctl cancel")
+            self.order_recovery(m)
             m.type("systemctl reboot")
-            m.recovery()
+            m.answers()
             m.plain.run("sync")
         finally:
             m.cut()
@@ -275,6 +334,7 @@ class Bench:
         try:
             self.step("boot")
             self.step("out", self.old)
+            dig(self.old)
             self.step("seal", "old", self.old)
             self.step("copy", self.old, self.copy)
             os.unlink(self.copy)  # it has been compared, and memory is short
@@ -286,6 +346,7 @@ class Bench:
         self.step("list", self.old)
         self.step("root", self.old, self.root)
         self.step("new", self.old, self.root, self.new)
+        dig(self.new)
         self.step("seal", "new", self.new)
         self.step("start", self.old)
         if self.args.ext4:
@@ -300,16 +361,24 @@ class Bench:
         finally:
             m.cut()
         self.timed("Linux judges the partition", lambda: self.linux_list("new.list"))
+        if self.args.ext4:
+            self.starts()
+
+    def starts(self):
+        """Steps 8 and 9, and that Linux finds the volume clean after them."""
+        self.timed("8: a trial start of the system, and recovery again", self.trial)
+        self.timed("9: the installed system starts", self.start_and_end)
+        self.timed("Linux judges it after its system has run", lambda: self.linux_list(None))
 
     def back(self):
+        self.timed("recovery is the only start", self.to_recovery)
         m = self.booted()
         try:
             self.step("back", self.old)
         finally:
             m.cut()
         self.timed("Linux judges the partition", lambda: self.linux_list("old.list"))
-        self.timed("8: a trial start of the system, and recovery again", self.trial)
-        self.timed("9: the installed system starts", self.start_and_end)
+        self.starts()
 
     def trial(self):
         """Step 8: the system starts once, with recovery the saved default
@@ -321,8 +390,9 @@ class Bench:
             m.cut()
         m = self.installed()
         try:
+            m.quiet()
             m.type("systemctl reboot")
-            m.recovery()
+            m.answers()
             self.normal(m.plain)
         finally:
             m.cut()
@@ -332,6 +402,7 @@ class Bench:
         """Step 9."""
         m = self.installed()
         try:
+            m.quiet()
             m.off()
         finally:
             m.cut()
@@ -382,7 +453,7 @@ class Bench:
         """Step 1, and the power goes before the system has ended."""
         m = self.installed()
         try:
-            m.do("rach2-bootctl env saved_entry recovery && rach2-bootctl cancel")
+            self.order_recovery(m)
         finally:
             m.cut()
             m.cache.stop()
@@ -449,6 +520,7 @@ class Bench:
                 self.stop("the power goes at the last piece")
             finally:
                 end(process)
+        dig(self.old)
 
     def killed(self, command, text):
         """Kill a command once it has said something."""
@@ -472,6 +544,7 @@ class Bench:
         self.do("root", self.old, self.root)
         self.killed(("new", self.old, self.root, self.new), "copied: ")
         self.do("new", self.old, self.root, self.new)
+        dig(self.new)
         self.do("seal", "new", self.new)
 
     def stop_in(self, m):
@@ -534,6 +607,7 @@ class Bench:
             m.checked()
             m.status(running="g2", candidate="none", fallback="g1")
             m.whole()
+            m.quiet()
             m.off()
         finally:
             m.cut()
@@ -558,6 +632,8 @@ def main():
     parser.add_argument("-f", dest="files", type=int, default=1_260_000)
     parser.add_argument("-m", dest="mean", type=int, default=6800)
     parser.add_argument("-z", dest="zeros", type=int, default=0)
+    parser.add_argument("-r", dest="root", type=int, default=1)
+    parser.add_argument("-i", dest="kib", type=int, default=16)
     parser.add_argument("-l", dest="least", type=int, default=0)
     parser.add_argument("-4", dest="ext4", action="store_true")
     parser.add_argument("guest")
@@ -567,12 +643,12 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so that all is ended
     threading.Thread(target=watch_memory, args=(args.least,), daemon=True).start()
     bench = Bench(args)
-    acts = (bench.make_machine, bench.out, bench.move_in, bench.back, bench.stops, bench.upgrade)
-    phases = dict(zip(PHASES, acts))
+    acts = (bench.make_volume, bench.make_machine, bench.out, bench.move_in, bench.back)
+    phases = dict(zip(PHASES, (*acts, bench.stops, bench.upgrade)))
     try:
         for phase in args.phase:
-            if phase == "machine":
-                bench.timed("the machine", phases[phase])
+            if phase in ("volume", "machine"):
+                bench.timed(f"the {phase}", phases[phase])
             else:
                 phases[phase]()
     except (Wrong, generations.Failed, guest.Stopped, guest.Refused, RuntimeError) as e:
