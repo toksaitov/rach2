@@ -1,4 +1,4 @@
-.Dd October 2, 2026
+.Dd December 25, 2026
 .Dt TUNE2FS 8
 .Os
 .Sh NAME
@@ -58,20 +58,16 @@ reads
 .Pa /proc/mounts
 to find whether the volume is mounted.
 .Pp
-The kernel mounts read-only a volume with a read-only-compatible feature
-it does not know, refuses one with an incompatible feature other than
-.Ql filetype ,
-and ignores compatible features but the journal's and, with a journal,
-.Ql dir_index ;
-see
-.Xr mke2fs 8 .
+Which features the kernel writes, which make a volume read-only and which it
+refuses is in
+.Xr mount 2 .
 So
 .Fl O Cm dir_index
 leaves a volume the kernel mounts writable: with a journal it keeps the
 indexes of the directories, and without one it clears a directory's index flag
 at the first change of its entries;
 .Fl j
-one it mounts writable as
+leaves one it mounts writable as
 .Ql ext3
 or
 .Ql ext4
@@ -79,7 +75,9 @@ and no longer as
 .Ql ext2 ;
 and
 .Fl O Cm extent
-one it does not mount.
+one that only
+.Ql ext4
+mounts, writable with a journal and read-only without.
 The kernel keeps no mount count and no time of the last check, so
 .Fl c ,
 .Fl C ,
@@ -103,8 +101,14 @@ What a kernel does on finding an error:
 .Cm continue ,
 .Cm remount-ro
 or
-.Cm panic ;
-this kernel does not read it.
+.Cm panic .
+The kernel does as it says unless the mount has
+.Ql errors= ,
+takes a value it does not know for
+.Cm remount-ro ,
+and takes
+.Cm panic
+for it too on a removable disk or a loop device.
 .It Fl E Ar extended-options
 Upstream's extended options, comma-separated, such as
 .Cm stride= Ns Ar n
@@ -178,6 +182,7 @@ Label a volume in a file and read the label back:
 data
 .Ed
 .Sh SEE ALSO
+.Xr mount 2 ,
 .Xr loop 4 ,
 .Xr dumpe2fs 8 ,
 .Xr e2fsck 8 ,
