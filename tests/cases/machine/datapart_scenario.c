@@ -81,7 +81,7 @@ static void install_keep(struct drive *d, struct etude_case *c)
     drive_send(d, "%s", "grep '^part 0 6 ' /proc/disk | sed s/^/DATA=/; echo LISTED\"\"DATA");
     drive_expect(d, "LISTEDDATA");
     drive_send(d,
-               "mkdir -p /d && mount -t ext2 /dev/disk0p6 /d && mkdir -p /d/trial && "
+               "mkdir -p /d && mount -t ext4 /dev/disk0p6 /d && mkdir -p /d/trial && "
                "echo kept-across-the-update > /d/kept && cp /m/%s /d%s && "
                "dd if=/dev/zero of=/d%s bs=1048576 count=4 2>/dev/null && mkdir -p /d/home && "
                "echo partition > /d%s && umount /d && echo DATA\"\"WRITTEN",
@@ -90,7 +90,7 @@ static void install_keep(struct drive *d, struct etude_case *c)
     drive_send(d, "rach2-install --update /m/%s /dev/disk0", REPAIR_ROOT_NAME);
     drive_expect(d, "updated:");
     drive_send(d, "%s",
-               "grep '^part 0 6 ' /proc/disk | sed s/^/AFTER=/; mount -t ext2 -o ro /dev/disk0p6 "
+               "grep '^part 0 6 ' /proc/disk | sed s/^/AFTER=/; mount -t ext4 -o ro /dev/disk0p6 "
                "/d && cat /d/kept && umount /d && /sbin/e2fsck -fn /dev/disk0p6 > /dev/null && "
                "echo DATA\"\"CLEAN");
     drive_expect(d, "kept-across-the-update");
@@ -217,7 +217,7 @@ static void boot_good(struct drive *d, struct etude_case *c, const char *passwor
     drive_send(d, "%s", "grep -q rach2.slot=trialroot /proc/cmdline && echo TRIAL\"\"LINE");
     drive_expect(d, "TRIALLINE");
     drive_send(d, "%s",
-               "echo MOUNTS=$(grep -c -e '^/dev/loop0 / ext2' -e '^/dev/disk0p6 /data ext2' "
+               "echo MOUNTS=$(grep -c -e '^/dev/loop0 / ext2' -e '^/dev/disk0p6 /data ext4' "
                "/proc/mounts)");
     drive_expect(d, "MOUNTS=2");
     mount_numbers(d);
@@ -267,7 +267,7 @@ static void room_boots(struct drive *d, struct etude_case *c)
 {
     repair_login(d, c, "room-installed", REPAIR_NEWPASS);
     drive_send(d, "%s",
-               "grep -q '^/dev/disk0p6 /data ext2 rw' /proc/mounts && echo here > /data/f && "
+               "grep -q '^/dev/disk0p6 /data ext4 rw' /proc/mounts && echo here > /data/f && "
                "echo ROOM\"\"MOUNTED");
     drive_expect(d, "ROOMMOUNTED");
 }
