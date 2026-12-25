@@ -1,4 +1,4 @@
-.Dd November 10, 2026
+.Dd December 25, 2026
 .Dt MOUNT 8
 .Os
 .Sh NAME
@@ -101,6 +101,9 @@ The kernel honours or records only
 .Ql noatime ,
 .Ql nodiratime ,
 .Ql relatime ,
+.Ql nosymfollow ,
+.Ql sync ,
+.Ql dirsync
 and
 .Ql silent
 flags,
@@ -149,13 +152,16 @@ records each mount with six fields in fstab format, its options
 or
 .Ql rw
 and whichever of
+.Ql sync ,
+.Ql dirsync ,
 .Ql nosuid ,
 .Ql nodev ,
 .Ql noexec ,
 .Ql noatime ,
-.Ql nodiratime
-and
+.Ql nodiratime ,
 .Ql relatime
+and
+.Ql nosymfollow
 are set;
 .Ql silent
 and the file system's own options are not shown.
@@ -204,6 +210,7 @@ mount only file systems with the specified option.
 Specify mount options.
 BusyBox recognizes
 .Ql sync ,
+.Ql dirsync ,
 .Ql async ,
 .Ql atime ,
 .Ql noatime ,
@@ -211,6 +218,8 @@ BusyBox recognizes
 .Ql nodiratime ,
 .Ql relatime ,
 .Ql norelatime ,
+.Ql strictatime ,
+.Ql nosymfollow ,
 .Ql dev ,
 .Ql nodev ,
 .Ql exec ,

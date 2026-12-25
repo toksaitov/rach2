@@ -1,4 +1,4 @@
-.Dd November 10, 2026
+.Dd December 25, 2026
 .Dt SYMLINK 2
 .Os
 .Sh NAME
@@ -169,7 +169,7 @@ prefix and terminating null byte, must fit 4096 bytes.
 and
 .Fn symlinkat
 copy at most 4095 target bytes; ext2 stores at most a block less one
-byte, 4095 on the volumes this kernel writes, and tmpfs keeps a target
+byte, so 1023 on a volume with blocks of 1024 bytes, and tmpfs keeps a target
 of any of those lengths in kernel memory.
 A target combined with the remaining path during resolution must also
 fit 4095 bytes, excluding the terminator; Linux has no such bound on the

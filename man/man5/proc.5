@@ -1,4 +1,4 @@
-.Dd December 24, 2026
+.Dd December 25, 2026
 .Dt PROC 5
 .Os
 .Sh NAME
@@ -2321,7 +2321,12 @@ boot.
 .It Li namecache_misses
 Lookups the name cache passed to the file system, each a read of the
 directory, since boot.
-Only ext2's names are kept.
+The cache keeps the names of ext2, ext3, ext4 and the overlay, and those of the
+tables of
+.Pa /proc ,
+.Pa /sys
+and
+.Pa /dev .
 .It Li namecache_entries
 Names the cache keeps now, at most 8192 on a machine with up to 512 MiB of
 memory, and with more one for each 64 KiB of it, up to 262144; those above
