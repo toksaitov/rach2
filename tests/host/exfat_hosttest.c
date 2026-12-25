@@ -247,6 +247,26 @@ static int writes_set_name(uint64_t lba, uint32_t count, const unsigned char *bu
     return 0;
 }
 
+/* The publication fault: while `publish_fail_armed`, the first write that
+   turns a set's file entry from retired, 0x05, to in use, 0x85, fails with
+   -5 (EIO), once, and is counted in `publish_failed`. */
+static int publish_fail_armed;
+static int publish_failed;
+
+/** Whether the write of `count` sectors of `buf` at `lba` publishes a set
+ *  that the image has with its file entry retired. */
+static int publishes_set(uint64_t lba, uint32_t count, const unsigned char *buf)
+{
+    uint32_t o;
+
+    for (o = 0; o + 32 <= count * 512; o += 32) {
+        if (buf[o] == 0x85 && image[lba * 512 + o] == 0x05) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /** Whether the write of `count` sectors of `buf` at `lba` joins a chain:
  *  an entry of the active FAT the device answers as the end becomes a
  *  cluster of the heap. */
@@ -293,6 +313,11 @@ static int img_write(block_device_t *d, uint64_t lba, uint32_t count, const void
     if (set_fail_armed && writes_set_name(lba, count, buf)) {
         set_fail_armed = 0;
         set_failed++;
+        return -5;
+    }
+    if (publish_fail_armed && publishes_set(lba, count, buf)) {
+        publish_fail_armed = 0;
+        publish_failed++;
         return -5;
     }
     writes_made++;
@@ -2594,6 +2619,56 @@ static void move_rows(void)
 }
 
 /**
+ * A directory that nobody holds, moved to another parent by a rename whose
+ * last write, the one that publishes the new set, fails. The rename fails, and
+ * the write through leaves the new set in the cache, so two `..` from the
+ * directory below climb to the new parent, as after a rename that succeeds:
+ * the walks must be told of it here too.
+ */
+static void move_fail_row(void)
+{
+    void *a = 0, *c = 0, *d = 0, *up = 0;
+    int rc;
+
+    load("--junk");
+    check(mount_rw() == 0, "a writable mount for the failed move");
+    check(OPS->mkdir(&mnt, mnt.root, "A", 0755) == 0 && OPS->lookup(&mnt, mnt.root, "A", &a) == 0 &&
+              OPS->mkdir(&mnt, mnt.root, "C", 0755) == 0 &&
+              OPS->lookup(&mnt, mnt.root, "C", &c) == 0 && OPS->mkdir(&mnt, c, "D", 0755) == 0 &&
+              OPS->lookup(&mnt, c, "D", &d) == 0,
+          "a directory A beside a tree C/D");
+    if (c) {
+        OPS->put(&mnt, c);
+        c = 0;
+    }
+    dir_moves = 0;
+    publish_failed = 0;
+    publish_fail_armed = 1;
+    rc = OPS->rename(&mnt, mnt.root, "C", a, "B");
+    publish_fail_armed = 0;
+    check(publish_failed == 1 && rc != 0, "a rename whose publication's write fails fails");
+    check(d && OPS->lookup(&mnt, d, "..", &c) == 0 && OPS->lookup(&mnt, c, "..", &up) == 0 &&
+              up == a,
+          "and two .. from below the directory climb to the parent it did not reach on the disk");
+    check(dir_moves == 1, "so the walks are told of that move too, once");
+    if (up) {
+        OPS->put(&mnt, up);
+    }
+    if (c) {
+        OPS->put(&mnt, c);
+    }
+    if (d) {
+        OPS->put(&mnt, d);
+    }
+    if (a) {
+        OPS->put(&mnt, a);
+    }
+    unmount_image();
+    bcache_sync(&dev);
+    check_consistent("and the tree of the failed move walks clean", 1);
+}
+
+/**
  * The interruption matrix. Each sequence runs once for the count of its
  * writes and barriers; the mount's own write of the dirty bit is not
  * counted. The sequence is then stopped after each of its writes, and
@@ -2939,6 +3014,7 @@ int main(int argc, char **argv)
     }
     if (argc > 1 && strcmp(argv[1], "--move-only") == 0) {
         move_rows();
+        move_fail_row();
         printf("exfat_hosttest: %s\n", fails == 0 ? "OK" : "failed");
         if (fails == 0) {
             fix_passed();
@@ -2952,6 +3028,7 @@ int main(int argc, char **argv)
     external_rows();
     write_rows();
     move_rows();
+    move_fail_row();
     join_fail_rows();
     mkdir_fail_row();
     full_set_rows();

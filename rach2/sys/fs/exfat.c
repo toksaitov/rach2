@@ -3457,16 +3457,28 @@ static int rename_build(struct ex_mount *em, struct ex_node *d, const struct ex_
     return 0;
 }
 
-/** Move the node `n`, held by the caller or NULL, of a set that was in the
- * directory at `from`, to the set at `index` of the one at `dir_cluster`, once
- * its set is there and the old one is not, and tell the walks of a directory
- * (`is_dir`) with another parent (`vfs_seq_dir_moved`), one with no node too,
- * since a `..` from below finds it by its cluster (`lookup_up`). Under
- * `names`. */
-static void node_moves(struct ex_mount *em, struct ex_node *n, int is_dir, uint32_t from,
-                       uint32_t dir_cluster, uint32_t index)
+/**
+ * The end of a rename: publish the set in `setbuf`, whose entries are at
+ * `index` of the directory `nd` with the file entry inactive, once the old set
+ * is retired, and move the source's node `n`, held by the caller or NULL, to
+ * it. 0, or `dir_write`'s error with the node left as it was.
+ *
+ * The walks are told (`vfs_seq_dir_moved`) of a directory (`is_dir`) that was
+ * in another one, at the cluster `from`: one with no node too, since a `..`
+ * from below finds it by its cluster (`lookup_up`), and after a write that
+ * failed too, which may have left the new set in the cache. Under `names`.
+ */
+static int set_moves(struct ex_mount *em, struct ex_node *n, int is_dir, uint32_t from,
+                     struct ex_node *nd, uint32_t index)
 {
-    if (n) {
+    uint32_t dir_cluster = nd->first == em->root ? 0 : nd->first;
+    uint8_t raw[32];
+    int rc;
+
+    k_memcpy(raw, em->setbuf, 32);
+    raw[0] = 0x85;
+    rc = dir_write(em, nd, index, raw, 1);
+    if (rc == 0 && n) {
         uint32_t flags = spin_lock_irqsave(&em->lock);
 
         n->dir_cluster = dir_cluster;
@@ -3479,6 +3491,7 @@ static void node_moves(struct ex_mount *em, struct ex_node *n, int is_dir, uint3
     if (is_dir && from != dir_cluster) {
         vfs_seq_dir_moved();
     }
+    return rc;
 }
 
 /**
@@ -3615,20 +3628,9 @@ static int rename_in(struct ex_mount *em, struct ex_node *od, const char *oldnam
     if (rc == 0) {
         rc = bcache_flush(em->dev);
     }
-    if (rc != 0) {
-        goto out;
+    if (rc == 0) {
+        rc = set_moves(em, moved, is_dir, od_cluster, nd, index);
     }
-    {
-        uint8_t raw[32];
-
-        k_memcpy(raw, em->setbuf, 32);
-        raw[0] = 0x85;
-        rc = dir_write(em, nd, index, raw, 1);
-        if (rc != 0) {
-            goto out;
-        }
-    }
-    node_moves(em, moved, is_dir, od_cluster, nd_cluster, index);
 out:
     if (moved) {
         ex_put(em->mnt, moved);
