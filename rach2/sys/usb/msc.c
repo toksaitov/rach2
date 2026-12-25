@@ -1755,7 +1755,9 @@ static void sense_done(struct msc_device *m, int status)
     m->starting = 0;
     m->refused = s.key == SENSE_ILLEGAL_REQUEST && s.deferred;
     if (sense_no_medium(&s)) {
-        klog(KLOG_WARN, "usbdisk", "device %d: lun %d: its medium is gone", m->device, m->lun);
+        if (!u->absent) {
+            klog(KLOG_WARN, "usbdisk", "device %d: lun %d: its medium is gone", m->device, m->lun);
+        }
         u->absent = 1;
         serve_end(m, -EIO);
         return;
