@@ -1,4 +1,4 @@
-.Dd December 23, 2026
+.Dd December 25, 2026
 .Dt RACH2-READ-AHEAD 8
 .Os
 .Sh NAME
@@ -65,7 +65,9 @@ The list may begin with a comment reporting the files left out at build time.
 The system's lists are part of the system and name files of its store and of
 the GNU root alone.
 None names a file of an account.
-The accounts' services share a lock, and one that finds it taken ends at once.
+The accounts' services share a lock,
+.Pa /run/rach2-read-ahead.lock ,
+and one that finds it taken ends at once.
 .Sh CONFIGURATION
 In
 .Pa /etc/nixos/configuration.nix ,
@@ -75,6 +77,8 @@ In
 turns the service off at the next switch.
 .Sh ENVIRONMENT
 .Bl -tag -width RACH2_READ_AHEAD_TRACE
+.It Ev RACH2_READ_AHEAD_LOCK
+When set, as the service sets it, take the lock first, without waiting for it.
 .It Ev RACH2_READ_AHEAD_TRACE
 When set, print the disk counts and elapsed time at the look that begins each
 pause and after each rest that is not quiet.
@@ -83,8 +87,8 @@ The counts are in sectors of 512 bytes, with read and write counts separate.
 .Sh EXIT STATUS
 0 when the lists were gone through, or the memory or the two minutes ended the
 reading, or another account's service holds the lock; 1 when a list or the disk
-counts could not be read, or a list names pages that its file does not have; 2
-for a wrong usage.
+counts could not be read, the lock could not be opened, or a list names pages
+that its file does not have; 2 for a wrong usage.
 A disk's error is not reported here, since the requests are not waited for; the
 program that reads the page meets it.
 .Sh EXAMPLES
@@ -104,6 +108,12 @@ The rest was not read.
 The rest was not read.
 .It read-ahead: LIST: REASON
 The list could not be opened.
+.It read-ahead: LIST: cannot finish reading list
+A read of the list failed, and the rest of it was left out.
+.It read-ahead: another reader is running
+Another account's service holds the lock, and nothing was read.
+.It read-ahead: lock: REASON
+The lock could not be opened or taken, and nothing was read.
 .It read-ahead: LIST: N files left out at build time
 The build could not match these files to the system's store.
 .It read-ahead: stopped: cannot read disk counts
