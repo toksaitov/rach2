@@ -510,7 +510,13 @@ static void part_keep(void)
 
 /** Check what a pulled volume leaves at MNT until its unmount: a mount that is
  * listed and whose root has its attributes, as `realpath` and the listing ask
- * of it, but does not open, and names below it that answer EIO. */
+ * of it, but does not open, and names below it that answer EIO.
+ *
+ * The read that met the pull may answer before the kernel's thread has taken
+ * the stick out of `/proc/disk`, as on Linux, where `usb_stor_disconnect` ends
+ * the commands first and removes the disk after them. So the probe looks at the
+ * list until the stick has left it, yielding between looks, and counts none of
+ * them: the suite's wait for its word bounds a stick that stays. */
 static void check_pulled(void)
 {
     char buf[512];
@@ -525,8 +531,10 @@ static void check_pulled(void)
     if (syscall2(SYS_STAT, (long)MNT "/held.txt", (long)buf) != -EIO) {
         fail("a name on the removed mount still resolves");
     }
-    if (slurp("/proc/disk") < 0 || contains(text, "disk 0 ") || contains(text, "identity 0 ") ||
-        contains(text, "part 0 ")) {
+    while (slurp("/proc/disk") >= 0 && contains(text, "disk 0 ")) {
+        yield();
+    }
+    if (slurp("/proc/disk") < 0 || contains(text, "identity 0 ") || contains(text, "part 0 ")) {
         fail("the removed stick is still listed as a disk");
     }
     if (slurp("/proc/mounts") < 0 || !contains(text, " " MNT " ")) {
