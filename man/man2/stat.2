@@ -616,7 +616,8 @@ sync flags or
 .Dv STATX__RESERVED
 in its mask were, or required attributes cannot be obtained.
 .It Bq Er EIO
-File-system metadata or I/O failed, or a mount's device was removed.
+File-system metadata or I/O failed, or a mount's device was removed; the
+mount point itself still has the attributes of the mount's root.
 This includes an attribute read through a followed
 .Pa /proc/PID/fd/N
 link.

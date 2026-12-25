@@ -13304,7 +13304,7 @@ static int32_t do_readlink(const char *name, char __user *ubuf, uint32_t bufsiz,
     if (!ubuf || bufsiz == 0) {
         return -EINVAL;
     }
-    kind = (int)resolve_named(name, VFS_WALK_NOFOLLOW, dir, &ref);
+    kind = (int)resolve_named(name, VFS_WALK_NOFOLLOW | VFS_WALK_GONE, dir, &ref);
     if (kind != 0) {
         return kind;
     }
@@ -13577,7 +13577,7 @@ static int32_t stat64_locked(const char *pathbuf, int dir, int follow, struct ks
 
     follow |= dir;
     k_memset(kst, 0, sizeof(*kst));
-    rc = vfs_resolve(0, pathbuf, follow ? 0 : VFS_WALK_NOFOLLOW, &ref, 0, 0);
+    rc = vfs_resolve(0, pathbuf, VFS_WALK_GONE | (follow ? 0 : VFS_WALK_NOFOLLOW), &ref, 0, 0);
     if (rc != 0) {
         return rc;
     }
@@ -14597,7 +14597,7 @@ static int32_t fstatat_path(const char *path, int follow, struct kstat *kst)
     int32_t rc;
 
     k_memset(kst, 0, sizeof(*kst));
-    rc = resolve_named(path, follow ? 0 : VFS_WALK_NOFOLLOW, 0, &ref);
+    rc = resolve_named(path, VFS_WALK_GONE | (follow ? 0 : VFS_WALK_NOFOLLOW), 0, &ref);
     if (rc != 0) {
         return rc;
     }
@@ -15602,8 +15602,10 @@ static int32_t do_access(const char *name, int mode, int dir, int flags)
     if (mode & ~(R_OK | W_OK | X_OK)) {
         return -EINVAL;
     }
-    werr = resolve_named(
-        name, (real ? VFS_WALK_REAL_IDS : 0) | (follow || dir ? 0 : VFS_WALK_NOFOLLOW), 0, &ref);
+    werr = resolve_named(name,
+                         VFS_WALK_GONE | (real ? VFS_WALK_REAL_IDS : 0) |
+                             (follow || dir ? 0 : VFS_WALK_NOFOLLOW),
+                         0, &ref);
     if (werr != 0) {
         return werr;
     }

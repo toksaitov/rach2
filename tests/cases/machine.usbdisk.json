@@ -429,7 +429,7 @@
       "assertions": [
         {
           "assertion_id": "hold",
-          "checks": "usbdiskprobe holdnested, the stick pulled after USBDISKPROBE HOLDING, finds the read in flight answer EIO and the held file, the listings and the mounts as a pulled stick leaves them, the child mount unmounted before the parent and umount2 EBUSY until the file is closed, prints USBDISKPROBE OK and exits 0",
+          "checks": "usbdiskprobe holdnested, the stick pulled after USBDISKPROBE HOLDING, finds the read in flight answer EIO and the held file, the listings and the mounts as a pulled stick leaves them, the mount listed and its root's attributes there until the unmount, the child mount unmounted before the parent and umount2 EBUSY until the file is closed, prints USBDISKPROBE OK and exits 0",
           "source": "scenario"
         },
         {
@@ -552,7 +552,7 @@
       "assertions": [
         {
           "assertion_id": "hold",
-          "checks": "usbdiskprobe holdnestedexfat, the stick pulled after USBDISKPROBE HOLDING, finds the read in flight answer EIO and the held file, the listings and the mounts as a pulled stick leaves them, the child mount unmounted before the parent and umount2 EBUSY until the file is closed, prints USBDISKPROBE OK and exits 0",
+          "checks": "usbdiskprobe holdnestedexfat, the stick pulled after USBDISKPROBE HOLDING, finds the read in flight answer EIO and the held file, the listings and the mounts as a pulled stick leaves them, the mount listed and its root's attributes there until the unmount, the child mount unmounted before the parent and umount2 EBUSY until the file is closed, prints USBDISKPROBE OK and exits 0",
           "source": "scenario"
         },
         {

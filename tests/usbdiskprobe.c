@@ -58,8 +58,9 @@
 #define WIFEXITED(s)   (((s) & 0x7F) == 0)
 #define WEXITSTATUS(s) (((s) >> 8) & 0xFF)
 
-#define EIO   5
-#define EBUSY 16
+#define EIO    5
+#define EBUSY  16
+#define EINVAL 22
 
 #define MNT "/mnt"
 
@@ -484,6 +485,32 @@ static void part_keep(void)
     ok();
 }
 
+/** Check what a pulled volume leaves at MNT until its unmount: a mount that is
+ * listed and whose root has its attributes, as `realpath` and the listing ask
+ * of it, but does not open, and names below it that answer EIO. */
+static void check_pulled(void)
+{
+    char buf[512];
+
+    if (syscall3(SYS_OPEN, (long)MNT, O_RDONLY, 0) != -EIO) {
+        fail("the removed mount still opens");
+    }
+    if (syscall2(SYS_STAT, (long)MNT, (long)buf) != 0 ||
+        syscall3(SYS_READLINK, (long)MNT, (long)buf, (int)sizeof(buf)) != -EINVAL) {
+        fail("the root of the removed mount has no attributes");
+    }
+    if (syscall2(SYS_STAT, (long)MNT "/held.txt", (long)buf) != -EIO) {
+        fail("a name on the removed mount still resolves");
+    }
+    if (slurp("/proc/disk") < 0 || contains(text, "disk 0 ") || contains(text, "identity 0 ") ||
+        contains(text, "part 0 ")) {
+        fail("the removed stick is still listed as a disk");
+    }
+    if (slurp("/proc/mounts") < 0 || !contains(text, " " MNT " ")) {
+        fail("the removed volume is not listed until it is unmounted");
+    }
+}
+
 /** `hold` and its forms: keep file and directory cache entries of the volume
  * `source` of `type` across a pull, with the other volume mounted below it
  * when `children` is set. `USBDISKPROBE HOLDING` is printed after the first
@@ -567,17 +594,7 @@ static void part_hold(const char *source, const char *type, int children)
     if (syscall3(SYS_GETDENTS64, dir, (long)buf, (int)sizeof(buf)) != -EIO) {
         fail("a cached directory listed after removal");
     }
-    if (syscall3(SYS_OPEN, (long)MNT, O_RDONLY, 0) != -EIO ||
-        syscall2(SYS_STAT, (long)MNT, (long)buf) != -EIO) {
-        fail("the removed mount still resolves");
-    }
-    if (slurp("/proc/disk") < 0 || contains(text, "disk 0 ") || contains(text, "identity 0 ") ||
-        contains(text, "part 0 ")) {
-        fail("the removed stick is still listed as a disk");
-    }
-    if (slurp("/proc/mounts") < 0 || contains(text, " " MNT " ")) {
-        fail("the removed volume is still listed as mounted");
-    }
+    check_pulled();
     if (syscall3(SYS_READ, fd, (long)buf, (int)sizeof(buf)) != -EIO) {
         fail("a read of the mounted file after the pull did not answer EIO");
     }
@@ -610,6 +627,9 @@ static void part_hold(const char *source, const char *type, int children)
     }
     if (syscall2(SYS_UMOUNT2, (long)MNT, 0) != 0) {
         fail("the mount would not unmount after its files were closed");
+    }
+    if (slurp("/proc/mounts") < 0 || contains(text, " " MNT " ")) {
+        fail("the removed volume is still listed after its unmount");
     }
     ok();
 }
