@@ -746,11 +746,11 @@ static void set_clean(struct bbuf *b)
 }
 
 /*
- * The sectors of a buffer whose device has a journal (bcache.h): `kept`, which
- * no write takes, and `owed`, which one may take now. They have none in common,
- * and the buffer is dirty while it has any of the second. Only its holder
- * changes them, or the loss of its device, so a write, which holds the buffer,
- * finds at its end those it began with.
+ * The sectors of a buffer whose device has a journal, or of which a part alone
+ * was marked (bcache.h): `kept`, which no write takes, and `owed`, which one
+ * may take now. They have none in common, and the buffer is dirty while it has
+ * any of the second. Only its holder changes them, or the loss of its device,
+ * so a write, which holds the buffer, finds at its end those it began with.
  */
 
 /* The sectors of a mark or a write of the whole buffer, however many it has. */
@@ -780,7 +780,7 @@ static int journal_bars(const struct bbuf *b)
 }
 
 /** Whether the changes of `b` are told by the sector: its device has a journal,
- * or had one when `b` went dirty. */
+ * or had one when `b` went dirty, or `b` went dirty by a mark of a part. */
 static int in_sectors(const struct bbuf *b)
 {
     return b->dev->journal_wrote || b->owed;
@@ -788,10 +788,10 @@ static int in_sectors(const struct bbuf *b)
 
 /** Mark `sectors` of `b` changed, and `b` dirty, unless its device's journal
  * keeps all of them; `wb_lock` and `cache_spin` are held. On a device without a
- * journal the whole buffer is dirty. */
+ * journal a buffer that is dirty as a whole stays so. */
 static void sectors_dirty(struct bbuf *b, uint32_t sectors)
 {
-    if (in_sectors(b)) {
+    if (in_sectors(b) || (!b->dirty && sectors != WHOLE_BUFFER)) {
         b->owed |= sectors & valid_sectors(b) & ~b->kept;
         if (!b->owed) {
             b->touched = ++marks;
@@ -4999,15 +4999,11 @@ static int mark(struct bbuf *b, uint32_t sectors, int tag, uint64_t owner, int l
     flags = cache_lock();
     first = ndirty == 0;
     was = b->dirty;
-    if (!in_sectors(b)) {
-        set_dirty(b);
-    } else {
-        sectors_dirty(b, sectors);
-        if (!b->dirty) {
-            cache_unlock(flags);
-            wb_give();
-            return 0;
-        }
+    sectors_dirty(b, sectors);
+    if (!b->dirty) {
+        cache_unlock(flags);
+        wb_give();
+        return 0;
     }
     first = first && ndirty > 0;
     if (tag) {
@@ -6337,7 +6333,7 @@ static int journal_begin(block_device_t *dev,
         }
         if (b->older) {
             rc = -EBUSY;
-        } else if (b->dirty) {
+        } else if (b->dirty && !b->owed) {
             b->owed = valid_sectors(b);
         }
     }

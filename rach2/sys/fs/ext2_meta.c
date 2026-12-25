@@ -1115,9 +1115,12 @@ int ext2_meta_get(struct ext2_mount *em, int kind, uint32_t ino, ext2_blk_t blk,
 /**
  * Give back the block of `m`. With `changed` its checksum is made and it goes
  * to the disk with the caller's transaction (`ext2_tx_dirty`), or on a mount
- * without a journal as `ext2_write_bytes` would write it with WRITE_THROUGH. A
- * block taken for META_CHANGE and not changed is given back with 0. 0, or the
- * -errno of a write through.
+ * without a journal as `ext2_write_bytes` would write it with WRITE_THROUGH.
+ * While a volume's journal is not open, before its start and after its end, the
+ * block alone is left dirty for the caller to sync (`sb_put`): the rest of its
+ * buffer may be the journal's, which is written past the cache. A block taken
+ * for META_CHANGE and not changed is given back with 0. 0, or the -errno of a
+ * write through.
  */
 int ext2_meta_put(struct ext2_meta *m, int changed)
 {
@@ -1128,7 +1131,9 @@ int ext2_meta_put(struct ext2_meta *m, int changed)
         if (meta_rules[m->kind].seal) {
             meta_rules[m->kind].seal(m);
         }
-        if (!ext2_tx_dirty(em, m->b, m->at, em->block_size)) {
+        if (em->log.used && !em->journal) {
+            ext2_data_mark(em, m->b, m->at, em->block_size, 0);
+        } else if (!ext2_tx_dirty(em, m->b, m->at, em->block_size)) {
             rc = write_mark(em, m->b, 0, WRITE_THROUGH, 0, meta_rules[m->kind].read);
         }
     }

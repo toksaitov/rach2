@@ -62,10 +62,10 @@
  *   list neither it nor a mount goes by any more.
  *
  * The groups run alone with --NAME-only: life, life-orphan, again, replay,
- * held, late, memory, abort, half, options, and of volumes with the features of
- * ext4 four, four-list, four-small, each, busy and sums, and far on sparse ones
- * of nearly 16 TiB and of more. The test includes no hosted header, as
- * ext2_hosttest.c does not.
+ * held, late, near, memory, abort, half, options, and of volumes with the
+ * features of ext4 four, four-list, four-small, each, busy and sums, and far on
+ * sparse ones of nearly 16 TiB and of more. The test includes no hosted header,
+ * as ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/block/disk.h"
 #include "../../rach2/sys/fs/ext2.h"
@@ -547,6 +547,20 @@ static const char *fsck(const uint8_t *v, const char *how, int *rc)
     return said;
 }
 
+/** Note which sectors of the volume `v` its journal has. */
+static void journal_find(uint8_t *v)
+{
+    uint32_t i, k, sectors = v_block(v) / 512;
+
+    free(in_journal);
+    in_journal = memory(disk_bytes / 512);
+    for (i = 0; i < rd32(v_inode(v, 8) + 4) / v_block(v); i++) {
+        for (k = 0; k < sectors; k++) {
+            in_journal[v_map(v, 8, i) * sectors + k] = 1;
+        }
+    }
+}
+
 /** Make a volume of `s`, which becomes the size of the disk. */
 static uint8_t *volume_make(const struct shape *s)
 {
@@ -554,7 +568,6 @@ static uint8_t *volume_make(const struct shape *s)
     char bs[16], size[16], group[16], flex[16], features[256], out[2048];
     const char *argv[32];
     uint8_t *v;
-    uint32_t i, k, sectors = (uint32_t)s->block / 512;
     int n = 0;
 
     snprintf(bs, sizeof(bs), "%d", s->block);
@@ -594,15 +607,9 @@ static uint8_t *volume_make(const struct shape *s)
     }
     v = image_read(path, &disk_bytes);
     free(disk);
-    free(in_journal);
     disk = memory(disk_bytes);
-    in_journal = memory(disk_bytes / 512);
-    for (i = 0; i < rd32(v_inode(v, 8) + 4) / (uint32_t)s->block; i++) {
-        for (k = 0; k < sectors; k++) {
-            in_journal[v_map(v, 8, i) * sectors + k] = 1;
-        }
-    }
     dev.sector_count = disk_bytes / 512;
+    journal_find(v);
     return v;
 }
 
@@ -2090,6 +2097,47 @@ static void held_rows(void)
     free(made);
 }
 
+/** Change the places of the first block of the journal and of the block bitmap
+ * of the first group, which is at `to`, in the volume `v` of 1 KiB blocks. */
+static void journal_move(uint8_t *v, uint32_t to)
+{
+    uint8_t *gd = v + (uint64_t)(rd32(v + SB + 20) + 1) * 1024, keep[1024];
+    uint32_t from = v_map(v, 8, 0);
+
+    check(rd32(gd) == to, "the bitmap is at %u", rd32(gd));
+    memcpy(keep, v + (uint64_t)from * 1024, 1024);
+    memcpy(v + (uint64_t)from * 1024, v + (uint64_t)to * 1024, 1024);
+    memcpy(v + (uint64_t)to * 1024, keep, 1024);
+    wr32(gd, from);
+    wr32(v_inode(v, 8) + 40, to);
+    journal_find(v);
+}
+
+/**
+ * A life with its stops on a volume of 1 KiB blocks whose journal begins in
+ * the cache's buffer of the superblock, which writes it past the cache: no
+ * write of the superblock puts back what the buffer has of the journal's own.
+ */
+static void near_rows(void)
+{
+    uint8_t *made = volume_make(&shapes[0]), was[4];
+    const char *said;
+    int rc;
+
+    journal_move(made, 3);
+    row = "near";
+    said = fsck(made, "-fn", &rc);
+    check(rc == 0, "e2fsck says %d: %.250s", rc, said);
+    memcpy(was, v_journal(made) + 24, 4);
+    memset(known, 0, sizeof(known));
+    row_begin(made, "near");
+    life(&vfs_ext3_type);
+    check(memcmp(v_journal(disk) + 24, was, 4) != 0,
+          "the log begins again at the number it had, which its old blocks have");
+    past_judge(made);
+    free(made);
+}
+
 static struct file late; /* closed by `late_close` */
 
 /** The last close of a removed file by another process, while the journal
@@ -2507,23 +2555,15 @@ int main(int argc, char **argv)
     static const struct {
         const char *name;
         void (*run)(void);
-    } groups[] = {{"--life-only", life_rows},
-                  {"--life-orphan-only", life_orphan_rows},
-                  {"--again-only", again_rows},
-                  {"--replay-only", replay_rows},
-                  {"--held-only", held_rows},
-                  {"--late-only", late_rows},
-                  {"--memory-only", memory_rows},
-                  {"--abort-only", abort_rows},
-                  {"--half-only", half_rows},
-                  {"--options-only", options_rows},
-                  {"--four-only", four_rows},
-                  {"--four-list-only", four_list_rows},
-                  {"--four-small-only", four_small_rows},
-                  {"--each-only", each_rows},
-                  {"--busy-only", busy_rows},
-                  {"--sums-only", sums_rows},
-                  {"--far-only", far_rows}};
+    } groups[] = {{"--life-only", life_rows},           {"--life-orphan-only", life_orphan_rows},
+                  {"--again-only", again_rows},         {"--replay-only", replay_rows},
+                  {"--held-only", held_rows},           {"--late-only", late_rows},
+                  {"--near-only", near_rows},           {"--memory-only", memory_rows},
+                  {"--abort-only", abort_rows},         {"--half-only", half_rows},
+                  {"--options-only", options_rows},     {"--four-only", four_rows},
+                  {"--four-list-only", four_list_rows}, {"--four-small-only", four_small_rows},
+                  {"--each-only", each_rows},           {"--busy-only", busy_rows},
+                  {"--sums-only", sums_rows},           {"--far-only", far_rows}};
     unsigned i, ran = 0;
 
     host_command_server();

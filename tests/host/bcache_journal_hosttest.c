@@ -914,6 +914,13 @@ static void through_row(void)
     struct bbuf *b;
 
     begin("write through", 64);
+    b = bcache_get(&plain, 5);
+    __builtin_memset(b->data, 0xDA, 4096);
+    bcache_dirty_part(b, 1024, 1024, 0);
+    bcache_release(b);
+    check(bcache_sync(&plain) == 0 && on_disk(&plain, 5, 1024, 1024, 0xDA) &&
+              on_disk(&plain, 5, 0, 1024, OLD) && on_disk(&plain, 5, 2048, 2048, OLD),
+          "a part marked in a clean buffer goes alone without a journal too");
     tx_change(&disk, 5, 1024, 1024, 0x5A);
     b = bcache_get(&disk, 5);
     __builtin_memset(b->data, 0xDA, 1024);

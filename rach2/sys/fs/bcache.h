@@ -139,9 +139,10 @@ struct bbuf {
                                  * the device's journal keeps from their places
                                  * (`bcache_journal_hold`) */
     uint32_t owed;              /* the sectors changed since they were written
-                                 * that may go now, on a device with a journal,
-                                 * none of them in `kept`; 0 in a dirty buffer
-                                 * stands for all it has */
+                                 * that may go now, on a device with a journal
+                                 * or after a mark of a part, none of them in
+                                 * `kept`; 0 in a dirty buffer stands for all
+                                 * it has */
     uint32_t checked;           /* the sectors whose content the file system has
                                  * found sound since they were read, for its
                                  * use; clear in a buffer just given a block.
@@ -286,9 +287,10 @@ void bcache_dirty_owned(struct bbuf *b, uint64_t owner);
  * `owner`: what a file system whose blocks are smaller than a buffer calls for
  * them. A part marked while another part of the buffer is dirty for another
  * owner makes the buffer one of several files' (`mixed`), shared to the order
- * of the writes and written by a sync of any owner. On a device with a journal
- * only these sectors are to be written, so that a neighbour which a transaction
- * changed and then freed does not go with them. The range is no longer
+ * of the writes and written by a sync of any owner. On a device with a journal,
+ * and in a buffer that was clean, only these sectors are to be written, so that
+ * a neighbour which a transaction changed and then freed, or which the journal
+ * wrote past the cache, does not go with them. The range is no longer
  * `checked`, since a file may put any bytes there. For the whole of the buffer
  * it is `bcache_dirty_owned`.
  */
@@ -847,7 +849,7 @@ int bcache_write_blocks(block_device_t *dev, const uint64_t *blk, uint32_t n);
  * each write of a buffer of the device to its place, with the buffer, which the
  * writer still holds, the sectors written, the version they had when the write
  * began and 0 or the write's -errno. It runs under the cache's write lock and
- * must not sleep. Buffers dirty already are written whole as before. NULL ends
+ * must not sleep. Buffers dirty already are written as before. NULL ends
  * it, once no sector of the device is kept and no buffer has a record: what is
  * kept still goes nowhere, and is logged. 0, or -EBUSY for a device that has a
  * journal, or an image of a block not yet written (`bcache_change`).
