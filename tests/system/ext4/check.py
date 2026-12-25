@@ -196,9 +196,10 @@ HAVE = 12
 # makes.
 TURNS, EACH = 5, 240
 # What the cut of each two turns of FS-pulled, one of either system, leaves for
-# the next one, by cases.py's names, and the cuts of each turn that are judged
-# and thrown away beside it.
-PULLED = ("commit", "orphan", "half", "place", "part")
+# the next one, by cases.py's names, with the load that it falls in; and the
+# cuts of each turn that are judged and thrown away beside it.
+PULLED = (("commit", OPS), ("orphan", OPS), ("half", "cut.load=half cut.rounds=2"),
+          ("revoke", "cut.load=revoke"), ("place", OPS))
 PULLED_CUTS = 60
 # How often a case is run whose log does not show what it forces.
 TRIES = 4
@@ -548,6 +549,16 @@ def same_seen(said, want):
                      % (len(faults), faults[0]))
 
 
+def written(img, history, fault=None):
+    """The blocks, each with its bytes, that the model's replay of the volume
+    `img`, with `fault` built in, writes from the journal and that the volume
+    does not have so."""
+    vol = volume.Volume(img)
+    writes = journal.Replay(img, vol, history.map, fault).writes
+    return {b: data for b, data in writes[:writes.index(None) if writes else 0]
+            if img[b * vol.bsize:(b + 1) * vol.bsize] != data}
+
+
 def pull(work, how, state, seed, target):
     """Choose a cut of the run in `work` that leaves `state`, judge it, and
     make the volume it leaves at `target`. Return its files and links, each
@@ -566,20 +577,21 @@ def pull(work, how, state, seed, target):
                              % (c, f, kept, faults[0]))
             reader = volume.Reader(judge_.files[0].map, volume.Volume(judge_.files[0].map),
                                    zeroed=True)
-            files = {p: found[1:3] for p, found in reader.walk().items()}
+            found = reader.walk()
+            nodes = [reader.inode(ino) for ino in {file[0] for file in found.values()}]
+            held = {b for node in nodes if node[0] & 0xF000 == 0x8000
+                    for b in reader.mapped(node[3], node[1]).values()}
             for k in kept:
                 judge_.image.write(k)
-            img = judge_.image.map
-            writes = journal.Replay(img, volume.Volume(img), run.history.map).writes
-            bs = run.vol.bsize
-            owed = sum(1 for w in writes[:writes.index(None)]
-                       if img[w[0] * bs:(w[0] + 1) * bs] != w[1]) if writes else 0
-            if owed:
+            owed = written(judge_.image.map, run.history)
+            saved = held & (set(written(judge_.image.map, run.history, "revoke")) - set(owed))
+            if saved if state == "revoke" else owed:
                 shutil.copyfile(judge_.image.path, target)
                 last = run.history.txs[run.history.last(f, kept)].seq
-                return files, "%s: transactions %d to %d to replay, %d blocks not in their " \
-                    "places, %d of %d writes since the flush kept" \
-                    % (state, run.check.tail(c), last, owed, len(kept), c - f - 1)
+                return {p: file[1:3] for p, file in found.items()}, \
+                    "%s: transactions %d to %d to replay, %d blocks not in their places, %d of " \
+                    "files that a revoke keeps, %d of %d writes since the flush kept" \
+                    % (state, run.check.tail(c), last, len(owed), len(saved), len(kept), c - f - 1)
         finally:
             judge_.close()
     return None
@@ -594,10 +606,10 @@ def run_pulled(name, work, how):
     make_volume(left, fs, dict(SHAPE, old=1))
     files = {}
     for turn in range(1, 2 * TURNS + 1):
-        writer, state = "linux" if turn % 2 else "rach2", PULLED[(turn - 1) // 2]
+        writer, (state, then) = "linux" if turn % 2 else "rach2", PULLED[(turn - 1) // 2]
         seed = how["seed"] + turn
-        words = pulled_words(fs, turn, writer, how)
-        words += " cut.halves cut.rounds=2" if state == "half" else " " + OPS.split(" ", 1)[1]
+        words = "%s %s" % (then.replace("cut.load=", "cut.then="),
+                           pulled_words(fs, turn, writer, how))
         part, after = os.path.join(work, "turn"), os.path.join(work, "after.img")
         for _ in range(TRIES):
             shutil.rmtree(part, ignore_errors=True)
