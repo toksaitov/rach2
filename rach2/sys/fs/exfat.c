@@ -3265,7 +3265,8 @@ static int dir_has_entries(struct ex_mount *em, struct ex_node *d, int *has)
 
 /* ---- the mutating operations ---- */
 
-/** `ex_create` in `d`, under `names`. */
+/** `ex_create` in `d`, under `names`. A set whose node the heap has no room for
+ * is taken out of use again. */
 static int create_in(struct ex_mount *em, struct ex_node *d, const char *name, void **node)
 {
     struct ex_set set;
@@ -3297,6 +3298,9 @@ static int create_in(struct ex_mount *em, struct ex_node *d, const char *name, v
     set.entries = count;
     n = node_for(em, d, &set);
     if (!n) {
+        if (set_retire(em, d, index, count) == 0) {
+            (void)secondaries_retire(em, d, index, count);
+        }
         return -ENOMEM;
     }
     *node = n;

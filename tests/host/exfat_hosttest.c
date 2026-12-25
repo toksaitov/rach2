@@ -65,6 +65,8 @@ extern unsigned long fwrite(const void *buf, unsigned long size, unsigned long n
 
 /* The takes of sleeping locks not given back (compat/sleeplock_none.c). */
 extern int sleep_locks_held;
+/* The heap's call that fails, counted down (compat/kheap_host.c). */
+extern long kheap_host_fail_in;
 
 static process_t proc_a;
 struct percpu cpu_table[NR_CPUS] = {{.current = &proc_a}};
@@ -2287,14 +2289,41 @@ static void replace_stop_row(const char *name, uint64_t size, int kept)
     }
 }
 
+/** A create for whose node the heap has no memory answers -ENOMEM and leaves no
+ * name, whichever of its allocations fails. */
+static void create_no_memory_row(void)
+{
+    void *n = 0, *found = 0;
+    int k, rc = -ENOMEM;
+
+    load("--junk");
+    check(mount_rw() == 0, "a writable mount for the create with no memory");
+    for (k = 1; k < 16 && rc == -ENOMEM; k++) {
+        kheap_host_fail_in = k;
+        rc = OPS->create(&mnt, mnt.root, "none.txt", 0644, &n);
+        kheap_host_fail_in = 0;
+        check(rc == 0 ||
+                  (rc == -ENOMEM && OPS->lookup(&mnt, mnt.root, "none.txt", &found) == -ENOENT),
+              "a create that fails for memory leaves no name");
+    }
+    check(rc == 0 && k > 2, "and one with memory makes the file");
+    if (n) {
+        OPS->put(&mnt, n);
+    }
+    check(OPS->prepare_unmount(&mnt) == 0, "the clean unmount after it");
+    unmount_image();
+    check_consistent("and the volume walks clean", 0);
+}
+
 /** The rows of a rename over a set that another writer made, whole, failed and
- * stopped. */
+ * stopped, and of a create with no memory. */
 static void replace_rows(void)
 {
     replace_row("vendor.txt", 7);
     replace_row("straddle.txt", 9);
     replace_stop_row("vendor.txt", 7, 0);
     replace_stop_row("straddle.txt", 9, 1);
+    create_no_memory_row();
 }
 
 /**
