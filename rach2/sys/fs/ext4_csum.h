@@ -24,6 +24,13 @@ struct ext4_csum_seed {
  * power cut in its write leaves that and the files can still be looked at. */
 const char *ext4_csum_take(struct ext2_mount *em, const uint8_t *sb);
 
+/** Whether the superblock `sb`, 1,024 bytes, has the right checksum, or the
+ * volume of `em` none. */
+int ext4_super_sound(const struct ext2_mount *em, const uint8_t *sb);
+
+/** Put the checksum into the superblock `sb`, on a volume that has them. */
+void ext4_super_sum(const struct ext2_mount *em, uint8_t *sb);
+
 /** Whether the descriptor `raw` of group `g`, `em->desc_size` bytes as the disk
  * has them, has the right checksum, or the volume none. */
 int ext4_desc_sound(const struct ext2_mount *em, uint32_t g, const uint8_t *raw);

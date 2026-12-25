@@ -24,6 +24,14 @@ struct jbd2;
  * a block of metadata freed since the last checkpoint. */
 #define EXT2_LOG_PAGES 2048u
 
+/* What the superblock says of the volume's errors, by its offsets: their
+ * count, then the time, inode, block, function and line of the first and of
+ * the last; and in four bytes further on the high parts of the two times and
+ * the two errnos. */
+#define EXT2_SB_ERRORS       404
+#define EXT2_SB_ERRORS_BYTES 108
+#define EXT2_SB_ERRORS_MORE  632
+
 /*
  * What a mount keeps of its volume's journal beside `em->journal`, which is the
  * open one. `users` and `ending` are under `em->admit_lock`, and so is a change
@@ -40,6 +48,11 @@ struct ext2_log {
     int error;      /* the errno an earlier mount left in it, or 0 */
     uint32_t users; /* the calls that hold it open (`ext2_journal_hold`) */
     int ending;     /* it is being closed; who wants to hold it waits */
+    /* What the superblock had of errors before a replay, which puts it into the
+     * older images of that block that the log has (`errors_put`): the bit in
+     * `s_state`, and the bytes at EXT2_SB_ERRORS and EXT2_SB_ERRORS_MORE. */
+    uint32_t error_bit;
+    uint8_t errors[EXT2_SB_ERRORS_BYTES + 4];
     /* Stores the superblock after an error met where that cannot be done
      * (`ext2_mark_error`). */
     struct work error_work;
@@ -52,10 +65,11 @@ void ext2_log_init(struct ext2_mount *em);
  * Find the journal of the volume of `em`, whose superblock and descriptors are
  * read, judge its inode, and do what `how`, JBD2_REPLAY or JBD2_WIPE, says
  * (`jbd2_recover`), past the cache, whose dirty blocks of the device are
- * written first. After a replay the caller drops the cache's blocks and reads
- * the volume again. No journal is open. 0, with the place kept for
- * `ext2_log_begin`; or -errno, logged with its reason, with the volume
- * unchanged but for blocks a replay put in their places.
+ * written first. A replay leaves the superblock the errors it had. After one
+ * the caller drops the cache's blocks and reads the volume again. No journal
+ * is open. 0, with the place kept for `ext2_log_begin`; or -errno, logged with
+ * its reason, with the volume unchanged but for blocks a replay put in their
+ * places.
  */
 int ext2_log_load(struct ext2_mount *em, int how);
 

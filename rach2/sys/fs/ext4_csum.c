@@ -46,6 +46,21 @@ static uint32_t sum_from(const struct ext2_mount *em, uint32_t a)
     return crc32c(em->csum.seed, le, sizeof(le));
 }
 
+int ext4_super_sound(const struct ext2_mount *em, const uint8_t *sb)
+{
+    return !em->csum.on || ext2_le32(sb + SB_CSUM) == crc32c(~0u, sb, SB_CSUM);
+}
+
+void ext4_super_sum(const struct ext2_mount *em, uint8_t *sb)
+{
+    uint32_t sum;
+
+    if (em->csum.on) {
+        sum = crc32c(~0u, sb, SB_CSUM);
+        LE32_PUT(sb + SB_CSUM, sum);
+    }
+}
+
 const char *ext4_csum_take(struct ext2_mount *em, const uint8_t *sb)
 {
     em->csum.on = (em->ro_compat & EXT2_RO_METADATA_CSUM) != 0;
@@ -55,7 +70,7 @@ const char *ext4_csum_take(struct ext2_mount *em, const uint8_t *sb)
     if (em->csum.on && sb[SB_CSUM_TYPE] != SB_CSUM_CRC32C) {
         return "checksums of an unknown kind";
     }
-    if (em->csum.on && ext2_le32(sb + SB_CSUM) != crc32c(~0u, sb, SB_CSUM)) {
+    if (!ext4_super_sound(em, sb)) {
         if (!em->log.noload) {
             return "the superblock's checksum";
         }
@@ -66,13 +81,7 @@ const char *ext4_csum_take(struct ext2_mount *em, const uint8_t *sb)
 
 void ext4_super_seal(struct ext2_meta *m)
 {
-    uint8_t *sb = m->data + (1024u & (m->em->block_size - 1));
-    uint32_t sum;
-
-    if (m->em->csum.on) {
-        sum = crc32c(~0u, sb, SB_CSUM);
-        LE32_PUT(sb + SB_CSUM, sum);
-    }
+    ext4_super_sum(m->em, m->data + (1024u & (m->em->block_size - 1)));
 }
 
 /** The checksum of the descriptor `raw` of group `g`. */

@@ -151,6 +151,48 @@ static int past_flush(void *arg)
     return block_flush(((const struct ext2_mount *)arg)->dev);
 }
 
+/** Note what the superblock of `em` says of errors, for `errors_put`. 0 or
+ * -errno. */
+static int errors_note(struct ext2_mount *em)
+{
+    struct ext2_meta m;
+    uint8_t *sb;
+    int rc = ext2_super_get(em, META_READ, &m, &sb);
+
+    if (rc == 0) {
+        em->log.error_bit = ext2_le16(sb + 58) & EXT2_ERROR_FS;
+        k_memcpy(em->log.errors, sb + EXT2_SB_ERRORS, EXT2_SB_ERRORS_BYTES);
+        k_memcpy(em->log.errors + EXT2_SB_ERRORS_BYTES, sb + EXT2_SB_ERRORS_MORE, 4);
+        (void)ext2_meta_put(&m, 0);
+    }
+    return rc;
+}
+
+/**
+ * Put what `errors_note` noted into the superblock `sb`, an image from the log
+ * on its way to the block's place. An error is written there past the log, by
+ * Linux's `ext4_commit_super` once its journal has stopped or by debugfs(8), so
+ * an image may be older. Linux puts the same back into memory after the replay,
+ * and stores it (`ext4_load_journal`, fs/ext4/super.c:6094 in 6.18); here no
+ * write of the block is without it, so a second stop cannot lose it. An image
+ * that counts as many errors or more keeps its own. One with a wrong checksum
+ * is left as it is, for the mount to refuse.
+ */
+static void errors_put(const struct ext2_mount *em, uint8_t *sb)
+{
+    const uint8_t *errors = em->log.errors;
+
+    if (!ext4_super_sound(em, sb)) {
+        return;
+    }
+    LE16_PUT(sb + 58, ext2_le16(sb + 58) | em->log.error_bit);
+    if (ext2_le32(errors) > ext2_le32(sb + EXT2_SB_ERRORS)) {
+        k_memcpy(sb + EXT2_SB_ERRORS, errors, EXT2_SB_ERRORS_BYTES);
+        k_memcpy(sb + EXT2_SB_ERRORS_MORE, errors + EXT2_SB_ERRORS_BYTES, 4);
+    }
+    ext4_super_sum(em, sb);
+}
+
 /**
  * The `write` of a replay, into the cache, as Linux's `do_one_pass` marks the
  * block dirty: a block that several transactions changed is written once, and
@@ -158,7 +200,7 @@ static int past_flush(void *arg)
  * neighbours, where a log has them in the order of its transactions. Past half
  * the cache the blocks go to the disk, so that no victim is written alone. The
  * replay reads nothing it has written, and its caller drops the cache's blocks
- * after it.
+ * after it. The superblock keeps its errors (`errors_put`).
  */
 static int replay_write(void *arg, uint64_t blk, const uint8_t *from)
 {
@@ -176,6 +218,9 @@ static int replay_write(void *arg, uint64_t blk, const uint8_t *from)
             return rc;
         }
         k_memcpy(b->data + in, from, n);
+        if (at <= 1024 && at + n >= 2048) {
+            errors_put(em, b->data + 1024);
+        }
         bcache_dirty(b);
         bcache_release(b);
         from += n;
@@ -275,6 +320,10 @@ int ext2_log_load(struct ext2_mount *em, int how)
     if (rc == 0) {
         why = "the cache cannot be written before it";
         rc = bcache_sync(em->dev);
+    }
+    if (rc == 0 && how == JBD2_REPLAY) {
+        why = "the superblock cannot be read";
+        rc = errors_note(em);
     }
     if (rc == 0) {
         k_memset(&found, 0, sizeof(found));

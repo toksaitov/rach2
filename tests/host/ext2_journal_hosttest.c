@@ -92,6 +92,7 @@ extern long ftell(void *f);
 extern unsigned long fread(void *buf, unsigned long size, unsigned long n, void *f);
 extern unsigned long fwrite(const void *buf, unsigned long size, unsigned long n, void *f);
 extern int fclose(void *f);
+extern int fputs(const char *s, void *f);
 extern int fflush(void *f);
 extern char *strstr(const char *s, const char *needle);
 extern unsigned long strlen(const char *s);
@@ -2462,15 +2463,30 @@ static void abort_rows(void)
     check(stops > 40, "only %d failures left a journal to replay", stops);
 }
 
-/** Set the error bit in the superblock of the volume `v`, in its place. */
-static void debugfs_error(uint8_t *v)
+/** Set the error bit in the superblock of the volume `v`, in its place, and
+ * `count` errors with a first and a last one, each at a time, an inode, a block
+ * and a line of its own. */
+static void debugfs_error(uint8_t *v, int count)
 {
-    const char *path = fix_path("marked.img");
-    const char *argv[] = {host_tool_path("debugfs"), "-w", "-R", "ssv state 3", path, 0};
-    char out[1024];
+    const char *path = fix_path("marked.img"), *asks = fix_path("marks");
+    const char *argv[] = {host_tool_path("debugfs"), "-w", "-f", asks, path, 0};
+    static char out[4096];
     uint64_t bytes;
     uint8_t *made;
+    void *f = fopen(asks, "w");
 
+    if (!f) {
+        printf("ext2_journal_hosttest: %s did not open\n", asks);
+        exit(1);
+    }
+    snprintf(out, sizeof(out),
+             "ssv state 3\nssv error_count %d\nssv first_error_time 20011122334455\n"
+             "ssv first_error_ino 12\nssv first_error_block 3456\nssv first_error_line 78\n"
+             "ssv last_error_time 20021122334455\nssv last_error_ino 13\n"
+             "ssv last_error_block 6543\nssv last_error_line 87\n",
+             count);
+    fputs(out, f);
+    fclose(f);
     image_write(path, v);
     if (host_command(argv, 0, "/dev/null", out, sizeof(out)) != 0) {
         printf("ext2_journal_hosttest: debugfs failed: %s\n", out);
@@ -2483,11 +2499,12 @@ static void debugfs_error(uint8_t *v)
 
 extern void (*rtc_hook)(void); /* called by the next `rtc_realtime` */
 
-/** A volume of the shape `s` that stopped with files 0 and 1 removed and open,
- * two orphans. The disk has its size. */
-static uint8_t *orphans_made(const struct shape *s)
+/** The volume `made` of the shape `s`, which is freed, as it is once it has
+ * stopped with files 0 and 1 removed and open, two orphans. The disk has its
+ * size. */
+static uint8_t *orphans_left(uint8_t *made, const struct shape *s)
 {
-    uint8_t *made = volume_make(s), *stopped = memory(disk_bytes);
+    uint8_t *stopped = memory(disk_bytes);
     struct file f[2];
     int i;
 
@@ -2510,6 +2527,12 @@ static uint8_t *orphans_made(const struct shape *s)
     went(volume_unmount(), "the unmount");
     free(made);
     return stopped;
+}
+
+/** `orphans_left` of a new volume. */
+static uint8_t *orphans_made(const struct shape *s)
+{
+    return orphans_left(volume_make(s), s);
 }
 
 static int abort_in; /* the removals of a mount up to the one inside which its journal stops */
@@ -2769,33 +2792,67 @@ static void policy_rows(const uint8_t *clean)
     free(v);
 }
 
+/** Whether the superblocks `a` and `b` say the same of the volume's errors but
+ * for the bit: their count, the first and the last. */
+static int errors_same(const uint8_t *a, const uint8_t *b)
+{
+    return memcmp(a + EXT2_SB_ERRORS, b + EXT2_SB_ERRORS, EXT2_SB_ERRORS_BYTES) == 0 &&
+           memcmp(a + EXT2_SB_ERRORS_MORE, b + EXT2_SB_ERRORS_MORE, 4) == 0;
+}
+
 /**
- * The error bit of a superblock that was written in its place, as Linux and
- * debugfs write it, on a volume whose log has an older image of the block: the
- * replay takes the bit off the disk, and the mount puts it back, to write and
- * to read, so that e2fsck checks the volume.
+ * The errors of a superblock that was written in its place, as Linux and
+ * debugfs write them, on a volume whose log has an older image of the block:
+ * the bit, and the count with what is known of the first and the last. No write
+ * of the block by the replay, nor by the mount after it, to write or to read,
+ * is without them, so that no second stop loses them and e2fsck checks the
+ * volume. An image that counts more errors than the disk keeps its own.
  */
 static void error_rows(void)
 {
-    int i;
+    int i, k;
 
-    for (i = 0; i < 4; i++) {
-        const struct shape *s = i < 2 ? &shapes[0] : &fours[FOUR_LIST];
-        uint8_t *stopped = orphans_made(s);
-        int reads = i % 2;
+    for (i = 0; i < 8; i++) {
+        const struct shape *s = i % 4 < 2 ? &shapes[0] : &fours[FOUR_LIST];
+        int reads = i % 2, more = i >= 4, seen = 0;
+        uint8_t *made = volume_make(s), *stopped, sb[1024];
 
+        if (more) {
+            debugfs_error(made, 5);
+            memcpy(sb, made + SB, sizeof(sb));
+        }
+        stopped = orphans_left(made, s);
         row = s->name;
-        step = reads ? "a mount to read" : "a mount to write";
-        check(v_needs(stopped) && !v_error(stopped), "void: no volume to replay without an error");
-        debugfs_error(stopped);
+        step = more ? "a log with more errors" : reads ? "a mount to read" : "a mount to write";
+        check(v_needs(stopped) && v_error(stopped) == more,
+              "void: no volume to replay, or one with an error");
+        debugfs_error(stopped, 3);
+        if (!more) {
+            memcpy(sb, stopped + SB, sizeof(sb));
+        }
+        check(rd32(sb + EXT2_SB_ERRORS) == (more ? 5 : 3), "void: debugfs set no count");
         disk_load(stopped);
+        recording = 1;
         went(volume_mount(s->type, reads ? VFS_MS_RDONLY : 0, ""), "the mount");
+        recording = 0;
         check(strstr(records, "journal: replayed: ") != 0, "no replay: %.300s", records);
         check(strstr(records, "the volume has errors: run e2fsck") != 0, "nothing says so: %.300s",
               records);
-        check(v_error(disk), "the disk has lost the error");
+        for (k = 0; k < events; k++) {
+            const uint8_t *at = past[k].bytes + SB - past[k].lba * 512;
+
+            if (past[k].bytes && past[k].lba * 512 <= SB &&
+                (past[k].lba + past[k].count) * 512 >= SB + sizeof(sb)) {
+                seen++;
+                check((rd16(at + 58) & 2) != 0, "write %d of the superblock has no error", seen);
+                check(errors_same(at, sb), "write %d of the superblock counts %u errors", seen,
+                      (unsigned)rd32(at + EXT2_SB_ERRORS));
+            }
+        }
+        check(seen >= 2, "void: the superblock was written %d times", seen);
         went(volume_unmount(), "the unmount");
-        check(v_error(disk), "the disk has lost the error after the unmount");
+        check(v_error(disk) && errors_same(disk + SB, sb),
+              "the disk has lost the errors after the unmount");
         free(stopped);
     }
 }
