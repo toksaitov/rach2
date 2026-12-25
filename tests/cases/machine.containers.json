@@ -31,7 +31,7 @@
         {"assertion_id": "seccomp", "checks": "mkdir fails with the policy's errno 42, a call of sync kills the process, and /proc/self/status shows Seccomp: 2", "source": "scenario"},
         {"assertion_id": "devices", "checks": "with CAP_MKNOD the process makes nodes of /dev/mem, a disk and /dev/null; the device program refuses to open the first two and lets the third through", "source": "scenario"},
         {"assertion_id": "refused", "checks": "a host process cannot be signalled, traced or seen, a host file cannot be opened from the root or above it, and open_by_handle_at, chroot, pivot_root, unshare, setns, reboot, settimeofday, bpf, the module calls, kexec_load, swapon, acct and the I/O port calls are refused", "source": "scenario"},
-        {"assertion_id": "cleanup", "checks": "runc list, the state directory and the rach2-runtime cgroup are empty, and the host has the processes and mounts it began with", "source": "scenario"},
+        {"assertion_id": "cleanup", "checks": "runc list, the state directory and the rach2-runtime cgroup are empty, and the host has the processes, kernel threads aside, and the mounts it began with", "source": "scenario"},
         {"assertion_id": "power-off", "checks": "process 1 powers the machine off after its last check", "source": "scenario"}
       ],
       "branches": [],

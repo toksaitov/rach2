@@ -33,7 +33,7 @@ Each part writes a bundle under `/run/bundles` from the configuration `runc spec
 * seccomp: a policy that fails `mkdir` with errno 42 and kills a process that calls `sync`; `/proc/self/status` shows `Seccomp: 2`.
 * devices: given `CAP_MKNOD`, the process makes nodes of `/dev/mem`'s number, a disk's and `/dev/null`'s; runc's device program refuses the first two at the open and lets the third through.
 * refused: a host process cannot be signalled, traced or seen in `/proc`, a host file cannot be opened from the root or above it, and `open_by_handle_at`, `chroot`, `pivot_root`, `unshare`, `setns`, `reboot`, `settimeofday`, the module, `kexec_load`, `swapon`, `acct`, I/O port and `bpf` calls are refused.
-* cleanup: `runc list` shows nothing, the state directory and the `rach2-runtime` cgroup are empty, and the processes and mounts of the start are all that is left.
+* cleanup: `runc list` shows nothing, the state directory and the `rach2-runtime` cgroup are empty, and the processes and mounts of the start are all that is left, the kernel's threads aside, since a work queue makes and keeps one more as it needs it.
 
 After each container the check also finds its state directory and its cgroup gone.
 

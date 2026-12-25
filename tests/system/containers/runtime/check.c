@@ -284,7 +284,30 @@ static int host_mounts(void)
     return count;
 }
 
-/** The number of processes /proc lists, once every exited child is reaped. */
+/** Whether `pid`, a name in /proc, is a kernel thread, by the flag
+ * PF_KTHREAD of its stat file; 0 for a process that has gone. */
+static int kernel_thread(const char *pid)
+{
+    char path[300], stat[512], *end;
+    unsigned int flags = 0;
+    ssize_t n;
+    int fd;
+
+    snprintf(path, sizeof path, "/proc/%s/stat", pid);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    n = fd < 0 ? -1 : read(fd, stat, sizeof stat - 1);
+    if (fd >= 0) {
+        close(fd);
+    }
+    stat[n > 0 ? n : 0] = 0;
+    end = strrchr(stat, ')');
+    return end && sscanf(end, ") %*c %*d %*d %*d %*d %*d %u", &flags) == 1 &&
+           (flags & 0x00200000u) != 0;
+}
+
+/** The number of processes /proc lists, once every exited child is reaped,
+ * less the kernel's threads: a work queue makes one more for a work that
+ * frees a container's program or mount, and keeps it, as Linux's do. */
 static int host_processes(void)
 {
     DIR *d;
@@ -296,7 +319,7 @@ static int host_processes(void)
     d = opendir("/proc");
     check(d != NULL, "opendir /proc");
     while ((e = readdir(d)) != NULL) {
-        count += e->d_name[0] >= '1' && e->d_name[0] <= '9';
+        count += e->d_name[0] >= '1' && e->d_name[0] <= '9' && !kernel_thread(e->d_name);
     }
     closedir(d);
     return count;
