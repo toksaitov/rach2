@@ -30,6 +30,7 @@
 #include "fs/fuse/device.h"
 #include "fs/fuse/fusefs.h"
 #include "fs/overlay/overlay.h"
+#include "io/inotify.h"
 #include "lib/kerrno.h"
 #include "lib/kstring.h"
 #include "mm/filemap.h"
@@ -95,6 +96,10 @@ static void (*meanwhile)(void);
 
 /* What another writer does that waits for the file's write lock, or NULL. */
 static void (*waiting)(void);
+
+/* The events a watch on the backing file asks for, and those it has had: 1 for
+ * a read and 2 for a write, each a hexadecimal digit, the last lowest. */
+static uint32_t watched, events;
 
 /* The signals sent to the caller for the size limit. */
 static int limit_signals;
@@ -464,6 +469,19 @@ void filemap_file_grows(struct vfs_mount *mnt, void *of, uint64_t from)
     CHECK(node_held, "the bytes behind the end go under the file's lock");
 }
 
+/** A watch asks for `watched`. */
+int inotify_desc_wanted(const struct open_file *ofd, uint32_t mask)
+{
+    return ofd == &daemon_ofd && (watched & mask) != 0;
+}
+
+/** Note the event, which no lock of the file is held for. */
+void inotify_desc(struct open_file *ofd, uint32_t mask)
+{
+    CHECK(ofd == &daemon_ofd && !write_held && !node_held, "an event of the backing file");
+    events = events * 16 + (mask == IN_ACCESS ? 1u : mask == IN_MODIFY ? 2u : 15u);
+}
+
 /** Note the write-back of the pages. */
 int filemap_write_file(const struct vfs_mount *mnt, uint64_t ino)
 {
@@ -598,6 +616,28 @@ static void append_row(void)
     end();
 }
 
+/** A watch on the backing file hears of a read and a write that move a byte,
+ * and of nothing else. */
+static void watch_row(void)
+{
+    char got[10];
+    uint64_t at = 0;
+
+    CHECK(begin(100, 2u) == 0, "a file opened under a watch");
+    watched = IN_ACCESS | IN_MODIFY;
+    events = 0;
+    CHECK(fuse_backing_read(&file, got, 10, 0) == 10 && write_user(10, &at, 0) == 10 &&
+              events == 0x12,
+          "a watch on the backing file hears of a read and a write");
+    looped = 1;
+    CHECK(fuse_backing_read(&file, got, 10, 100) == 0 && write_user(10, &at, 0) == -EBUSY &&
+              events == 0x12,
+          "and of none that moved nothing");
+    looped = 0;
+    watched = 0;
+    end();
+}
+
 /** Another thread maps the file. */
 static void map_file(void)
 {
@@ -729,6 +769,7 @@ int main(void)
     daemon_ofd.ino = FILE_INO;
     append_row();
     vector_row();
+    watch_row();
     absent_row();
     read_row();
     sync_row();

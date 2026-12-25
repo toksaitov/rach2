@@ -8,6 +8,7 @@
 #include "../fd.h"
 #include "../overlay/overlay.h"
 #include "../../block/loop.h"
+#include "../../io/inotify.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/refcount.h"
 #include "../../mm/filemap.h"
@@ -517,12 +518,25 @@ static int32_t backing_write_vector(const struct fuse_file *f, const struct vfs_
     return done > 0 ? (int32_t)done : rc;
 }
 
+/** Report a transfer of `moved` bytes, or its error, to the watches that ask
+ * for `mask` on the backing file `ofd` or its directory, as read(2) and
+ * write(2) of the file do, and as Linux's `vfs_iocb_iter_read` and
+ * `vfs_iocb_iter_write` do for a backing file. The caller holds no lock of the
+ * file's. */
+static void backing_told(struct open_file *ofd, int32_t moved, uint32_t mask)
+{
+    if (moved > 0 && inotify_desc_wanted(ofd, mask)) {
+        inotify_desc(ofd, mask);
+    }
+}
+
 int32_t fuse_backing_read(struct fuse_file *f, void *buf, uint32_t count, uint64_t offset)
 {
     struct fuse_conn *fc = f->node->fs->conn;
     int depth = fuse_conn_pause(fc);
     int32_t rc = backing_read(f, buf, count, offset);
 
+    backing_told(f->backing->ofd, rc, IN_ACCESS);
     fuse_conn_resume(fc, depth);
     return rc;
 }
@@ -587,6 +601,7 @@ int32_t fuse_backing_write(struct fuse_file *f, const struct kernel_iovec *iov, 
     }
     vfs_node_unlock(&file);
     vfs_write_unlock(&file);
+    backing_told(f->backing->ofd, rc, IN_MODIFY);
     fuse_conn_resume(fc, depth);
     if (rc <= 0) {
         return rc;

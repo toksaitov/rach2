@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
@@ -522,6 +523,27 @@ static void check_append(int fd)
             "cut the backing file back");
 }
 
+/** A watch on the backing file of "p" hears of a write and a read of `fd`,
+ * which passes through to it, as it does of its own. */
+static void check_watch(int fd)
+{
+    struct inotify_event got[2];
+    int watch = inotify_init1(IN_NONBLOCK);
+    int wd = inotify_add_watch(watch, BACKING "/p", IN_MODIFY | IN_ACCESS);
+    char byte;
+
+    require(watch >= 0 && wd >= 0, "watch the backing file");
+    require(pread(p_fd, &byte, 1, 0) == 1 && pwrite(p_fd, &byte, 1, 0) == 1 &&
+                read(watch, got, sizeof(got)) == sizeof(got) && got[0].mask == IN_ACCESS &&
+                got[1].mask == IN_MODIFY,
+            "a read and a write of the file itself are events");
+    require(pread(fd, &byte, 1, 0) == 1 && pwrite(fd, &byte, 1, 0) == 1 &&
+                read(watch, got, sizeof(got)) == sizeof(got) && got[0].mask == IN_ACCESS &&
+                got[0].wd == wd && got[1].mask == IN_MODIFY && got[1].wd == wd,
+            "and so are those of a file that passes through to it");
+    require(close(watch) == 0, "end the watch");
+}
+
 /** Passthrough: reads, writes, a shared mapping and a splice of "p" reach
  * its backing file with no READ or WRITE, and an append its end; an open that
  * the node's mode refuses is EIO; a closed registration leaves its open files
@@ -564,6 +586,7 @@ static void check_passthrough(void)
     close(pp[0]);
     close(pp[1]);
     check_append(fd);
+    check_watch(fd);
     require(sh->ops[FUSE_READ] == reads && sh->ops[FUSE_WRITE] == writes,
             "passthrough sends no READ or WRITE");
     sh->pass = 0;
