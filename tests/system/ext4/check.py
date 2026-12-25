@@ -457,7 +457,7 @@ def run_case(name, work, how):
     if name.endswith("-turns"):
         run_turns(name, work, how)
         return
-    if name.endswith("-trees"):
+    if name.endswith(trees.CASES):
         trees.run_trees(name, work, how, boot_trees, ext2cut.run, Failed, UUID)
         return
     if name.endswith("-damage"):
@@ -485,7 +485,7 @@ def room(name, jobs):
     load and after it and one for what a failure keeps, the log, and for each
     of the `jobs` processes the VOLUMES it works on and those that wait for
     Linux. The case of a tree has its volumes alone."""
-    if name.endswith("-trees"):
+    if name.endswith(trees.CASES):
         return trees.room(name)
     if name.endswith("-damage"):
         return damage.room()
@@ -501,7 +501,9 @@ def names():
     ours = ["rach2-%s-%s" % (fs, load) for load in broken for fs in ("ext3", "ext4")]
     turns = ["%s-turns" % fs for fs in FEATURES]
     grown = [who + "%s-trees" % fs for fs in trees.SHAPES for who in ("", "rach2-")]
-    return own + turns + grown + ["rach2-ext4-damage"] + ["rach2-" + name for name in own] + ours
+    grown += ["ext4-crowd", "rach2-ext4-crowd", "ext4-wide", "rach2-ext4-wide",
+              "rach2-ext4-damage"]
+    return own + turns + grown + ["rach2-" + name for name in own] + ours
 
 
 def members(name):
@@ -552,7 +554,7 @@ def main(argv):
     build, how["qemu"] = ext2cut.ARCHES[how["arch"]]
     how["rach2"] = [os.path.join(REPO, build, part) for part in RACH2]
     how["rach2"][0] = how["kernel"] or how["rach2"][0]
-    ours = any(a.startswith("rach2-") or a.endswith(("turns", "trees")) for a in args)
+    ours = any(a.startswith("rach2-") or a.endswith(("-turns",) + trees.CASES) for a in args)
     for path in how["linux"] + (how["rach2"] if ours else []) \
             + ([how["replay"]] if how["replay"] != "model" else []):
         if not os.path.isfile(path):

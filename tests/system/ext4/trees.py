@@ -18,11 +18,11 @@ import struct
 import time
 import zlib
 
-# Each volume is MIB large and begins at a whole MiB; the lines have PAPER.
-MIB = 64
+# The lines of a guest have PAPER MiB.
 PAPER = 64
-# The volumes a guest has at most.
-SHARE = 4
+# A volume of so many MiB is a sparse file, of which so many are written.
+LARGE = 1024
+WRITTEN = 600
 SECTOR = 512
 OLD = (b"the bytes of a file that was removed long ago\n" * 90)[:4096]
 
@@ -48,22 +48,22 @@ SHAPES = {
         ("small-groups", EXT3, 4096, 256, "-g 1024", True),
     ],
     "ext4": [
-        ("defaults", EXT4, 4096, 256, "", False),
+        ("defaults", EXT4, 4096, 256, "", True),
         ("no-checksums", EXT4.replace(",metadata_csum_seed", "").replace(",metadata_csum", ""),
          4096, 256, "", True),
-        ("lazy", EXT4, 4096, 256, "-g 1024 -G 4 -E lazy_itable_init=1", False),
-        ("blocks-1k", EXT4, 1024, 256, "", False),
-        ("blocks-2k", EXT4, 2048, 256, "", False),
-        ("inodes-128", EXT4, 4096, 128, "", False),
-        ("descriptors-128", EXT4, 4096, 256, "-E desc-size=128", False),
+        ("lazy", EXT4, 4096, 256, "-g 1024 -G 4 -E lazy_itable_init=1", True),
+        ("blocks-1k", EXT4, 1024, 256, "", True),
+        ("blocks-2k", EXT4, 2048, 256, "", True),
+        ("inodes-128", EXT4, 4096, 128, "", True),
+        ("descriptors-128", EXT4, 4096, 256, "-E desc-size=128", True),
         ("extent", BASE + ",extent", 4096, 256, "", True),
         ("64bit", BASE + ",extent,64bit", 4096, 256, "", True),
         ("flex_bg", BASE + ",flex_bg", 4096, 256, "-g 1024 -G 4", True),
         ("huge_file", BASE + ",huge_file", 4096, 256, "", True),
         ("dir_nlink", BASE + ",dir_nlink", 4096, 256, "", True),
         ("extra_isize", BASE + ",extra_isize", 4096, 256, "", True),
-        ("metadata_csum", BASE + ",metadata_csum", 4096, 256, "", False),
-        ("csum_seed", BASE + ",metadata_csum,metadata_csum_seed", 4096, 256, "", False),
+        ("metadata_csum", BASE + ",metadata_csum", 4096, 256, "", True),
+        ("csum_seed", BASE + ",metadata_csum,metadata_csum_seed", 4096, 256, "", True),
         ("orphan_file", BASE + ",orphan_file", 4096, 256, "", True),
         ("dir_index", EXT3, 4096, 256, "", True),
         ("sparse_super2", BASE.replace("resize_inode,", "").replace("super", "super2") + ",extent",
@@ -73,6 +73,27 @@ SHAPES = {
          "", False),
     ],
 }
+# The volumes for a directory of more directories than it can count.
+CROWDS = {
+    "ext4": [
+        ("many", EXT4, 1024, 256, "", True),
+        ("no-dir_nlink", EXT4.replace(",dir_nlink", ""), 1024, 256, "", True),
+    ],
+}
+# A volume of 20 TiB, whose last blocks have numbers past 2^32. With the
+# inodes that mke2fs would give it, the tables alone would have 300 GiB.
+WIDES = {"ext4": [("20-TiB", EXT4.replace(",resize_inode", ""), 4096, 256,
+                   "-E lazy_itable_init=1", True)]}
+# What the cases of each kind do: their volumes, the MiB and the inodes of
+# each, the volumes a guest has at most, the steps that write, the writer's
+# looks behind each, and the other system's.
+KINDS = {
+    "trees": (SHAPES, 64, 6000, 4, ("fill", "cut", "empty"), ".live.look", "look.read"),
+    "wide": (WIDES, 20 << 20, 200000, 1, ("wide", "swap", "cut", "empty"), ".look", "look.read"),
+    "crowd": (CROWDS, 128, 70000, 1, ("crowd", "thin", "empty"), ".look", "read"),
+}
+# How the names of these cases end.
+CASES = tuple("-" + kind for kind in KINDS)
 # The fields of a line, in trees.c's order.
 FIELDS = ("mode", "names", "owner", "group", "size", "blocks", "inode", "generation", "flags",
           "numbers", "read", "changed", "touched", "bytes", "somebody may", "path")
@@ -103,23 +124,24 @@ def partitions(path, count, mib):
         f.write(entries + header(size - 1, 1, size - 33))
 
 
-def make_volumes(run, path, shapes, uuid):
-    """Make at `path` the disk with a volume for each of `shapes`, whose free
-    blocks and tables nobody has written hold OLD."""
+def make_volumes(run, path, shapes, uuid, mib, inodes):
+    """Make at `path` the disk with a volume of `mib` MiB for each of `shapes`,
+    whose free blocks and tables nobody has written hold OLD, or zeros when
+    the volume is larger than any memory."""
     with open(path, "wb") as f:
-        f.truncate((2 + len(shapes) * MIB) << 20)
+        f.truncate((2 + len(shapes) * mib) << 20)
         f.seek(1 << 20)
-        for _ in shapes:
-            f.write(OLD * (MIB * 256))
-    partitions(path, len(shapes), MIB)
+        for _ in shapes if mib < LARGE else ():
+            f.write(OLD * (mib * 256))
+    partitions(path, len(shapes), mib)
     for k, (_, features, block, inode, more, _) in enumerate(shapes):
         own = re.search(r"-E (\S+)", more)
-        extended = "offset=%d,nodiscard,root_owner=0:0,hash_seed=%s" % ((1 + k * MIB) << 20, uuid)
+        extended = "offset=%d,nodiscard,root_owner=0:0,hash_seed=%s" % ((1 + k * mib) << 20, uuid)
         extended += "," + own.group(1) if own else ",lazy_itable_init=0"
         journal = ["-J", "size=4"] if "has_journal" in features else []
         run(["mke2fs", "-q", "-F", "-t", "ext4", "-O", features, "-b", str(block), "-I",
-             str(inode), "-N", "6000", "-m", "0", "-U", uuid, "-E", extended] + journal +
-            re.sub(r"-E \S+", "", more).split() + [path, "%dM" % MIB])
+             str(inode), "-N", str(inodes), "-m", "0", "-U", uuid, "-E", extended] + journal +
+            re.sub(r"-E \S+", "", more).split() + [path, "%dM" % mib])
 
 
 def read_looks(text, count):
@@ -176,11 +198,13 @@ def difference(one, other):
 class Trees:
     """One guest's volumes and all that was seen on them."""
 
-    def __init__(self, work, shapes, how, boot, run, failed):
+    def __init__(self, work, kind, shapes, how, boot, run, failed):
+        _, self.mib, self.inodes, _, self.stages, self.own, self.others = KINDS[kind]
         self.work, self.shapes, self.how = work, shapes, how
         self.boot, self.run, self.failed = boot, run, failed
         self.disk = os.path.join(work, "disk.img")
         self.faults = []
+        self.high = []
 
     def step(self, fs, system, steps):
         """Boot `system` for `steps`; return its looks."""
@@ -192,6 +216,8 @@ class Trees:
         words = "cut.load=trees cut.volumes=%d cut.steps=%s cut.fs=%s cut.seed=%d%s%s" \
             % (len(self.shapes), steps, fs, self.how["seed"],
                " quiet cut.linux" if system == "linux" else "", self.how["words"])
+        if self.high:
+            words += " cut.dir=" + self.high[0][1:]
         self.boot(self.work, self.how, system, words, (self.disk, paper))
         return read_looks(self.run(["debugfs", "-R", "cat look", paper]), len(self.shapes))
 
@@ -210,7 +236,7 @@ class Trees:
                     wrong.add(shape[0])
                     self.faults.append("%s, %s: %s sees other than %s: %s"
                                        % (shape[0], stage, title, first, why))
-            at = "%s?offset=%d" % (self.disk, (1 + k * MIB) << 20)
+            at = "%s?offset=%d" % (self.disk, (1 + k * self.mib) << 20)
             try:
                 self.run(["e2fsck", "-fn", at])
             except self.failed as why:
@@ -221,37 +247,103 @@ class Trees:
                      ", which differ" if shape[0] in wrong else ""), flush=True)
         return len(wrong)
 
+    def count(self, looks):
+        """Hold the links of the crowded directory against what they must be:
+        1 for one that cannot count them, or the most with nothing beyond."""
+        for shape, look in zip(self.shapes, looks):
+            names = sum(path.startswith("/many/") for path in look[0][2])
+            links = int(look[0][2]["/many"].split(" ")[1])
+            if (links, names) != ((1, 65301) if "dir_nlink" in shape[1] else (65000, 64998)):
+                self.faults.append("%s: %d links and %d directories" % (shape[0], links, names))
+
+    def far(self, look):
+        """Count what the names of `look` have past block 2^32, by debugfs, and
+        keep the directories there for the swap file; each kind must be
+        there."""
+        at = "%s?offset=%d" % (self.disk, 1 << 20)
+        asked = os.path.join(self.work, "asked")
+        with open(asked, "w", encoding="ascii") as f:
+            f.writelines("stat %s\n" % path for path in look)
+        said = self.run(["debugfs", "-f", asked, at]).split("debugfs: stat ")[1:]
+        found = dict.fromkeys(("files", "attributes", "links", "directories", "nodes"), 0)
+        self.high = []
+        for part in said:
+            path = part.split("\n", 1)[0]
+            kind = re.search(r"Type: (\S+)", part)[1]
+            blocks = part.split("EXTENTS:")[-1] if "EXTENTS:" in part else ""
+            node = re.search(r"\(ETB\d+\):(\d+)", blocks)
+            data = re.search(r"\(\d+(?:-\d+)?\):(\d+)", blocks)
+            found["attributes"] += int(re.search(r"File ACL: (\d+)", part)[1]) >> 32 != 0
+            found["nodes"] += node is not None and int(node[1]) >> 32 != 0
+            if data and int(data[1]) >> 32:
+                found[{"regular": "files", "symlink": "links"}.get(kind, "directories")] += 1
+                if kind == "directory" and re.fullmatch(r"/w\.\d+", path):
+                    self.high.append(path)
+        print("  ext4: past block 2^32: %s" % ", ".join("%d %s" % (n, what)
+                                                       for what, n in found.items()), flush=True)
+        if not all(found.values()):
+            self.faults.append("nothing of some kind is past block 2^32: %s" % found)
+
+    def swapped(self):
+        """Hold that both swap files lie past block 2^32 and that their pages
+        were written there."""
+        at = "%s?offset=%d" % (self.disk, 1 << 20)
+        for name in ("swap.written", "swap.claimed"):
+            path = "%s/%s" % (self.high[0], name)
+            said = self.run(["debugfs", "-R", "stat " + path, at]).split("EXTENTS:")[1]
+            runs = [(int(a), int(b or a)) for a, b in
+                    re.findall(r"\(\d+(?:-\d+)?\)(?:\[u\])?:(\d+)(?:-(\d+))?", said)]
+            full = 0
+            with open(self.disk, "rb") as f:
+                for first, last in runs:
+                    f.seek((1 << 20) + first * 4096)
+                    data = f.read((last + 1 - first) * 4096)
+                    full += sum(any(data[k:k + 4096]) for k in range(0, len(data), 4096))
+            print("  ext4: %s: %d runs from block %d, %d pages written"
+                  % (path, len(runs), min(runs)[0], full), flush=True)
+            if min(runs)[0] >> 32 == 0 or full < 1000:
+                self.faults.append("%s is not past block 2^32, or has no pages" % path)
+
     def go(self, fs, writer, uuid):
-        """Fill, cut and empty the volumes as `writer`, with the other system
-        behind it each time, and return the faults. A volume that differs is
-        not written again."""
-        make_volumes(self.run, self.disk, self.shapes, uuid)
-        reader = "rach2" if writer == "linux" else "linux"
-        for stage in ("fill", "cut", "empty"):
+        """Take the volumes through their stages as `writer`, with the other
+        system behind it each time, and return the faults. A volume that
+        differs is not written again."""
+        make_volumes(self.run, self.disk, self.shapes, uuid, self.mib, self.inodes)
+        for stage in self.stages:
+            # The swap is Rach2's, whoever writes the rest.
+            who = "rach2" if stage == "swap" else writer
+            reader = "rach2" if who == "linux" else "linux"
             began = time.monotonic()
-            wrote = self.step(fs, writer, stage + ".live.look")
+            wrote = self.step(fs, who, stage + self.own)
             half = time.monotonic()
-            read = self.step(fs, reader, "look.read")
+            read = self.step(fs, reader, self.others)
             print("  ext4: %s: %s %.1f s, %s %.1f s"
-                  % (stage, writer, half - began, reader, time.monotonic() - half), flush=True)
-            if self.judge(stage, [(writer, wrote), (reader, read)]):
+                  % (stage, who, half - began, reader, time.monotonic() - half), flush=True)
+            if self.judge(stage, [(who, wrote), (reader, read)]):
                 break
+            if stage == "crowd":
+                self.count(wrote)
+            if stage == "wide":
+                self.far(wrote[0][0][2])
+            if stage == "swap":
+                self.swapped()
         return self.faults
 
 
 def shapes_of(name, only=""):
     """The shapes of the case `name`, or those of them that `only` names."""
-    return [s for s in SHAPES[name.split("-")[-2]]
+    return [s for s in KINDS[name.split("-")[-1]][0][name.split("-")[-2]]
             if (s[5] or not name.startswith("rach2-")) and (not only or s[0] in only.split(","))]
 
 
 def room(name):
     """The most MiB the directory of the case `name` takes."""
-    return (MIB + PAPER) * len(shapes_of(name))
+    mib = KINDS[name.split("-")[-1]][1]
+    return ((mib if mib < LARGE else WRITTEN) + PAPER) * len(shapes_of(name))
 
 
 def run_trees(name, work, how, boot, run, failed, uuid):
-    """Run the case `name`, FS-trees or rach2-FS-trees, in the directory
+    """Run the case `name`, FS-KIND or rach2-FS-KIND, in the directory
     `work`: `boot` starts a guest, `run` a program, and `failed` is what is
     raised for a fault."""
     writer = "rach2" if name.startswith("rach2-") else "linux"
@@ -259,13 +351,14 @@ def run_trees(name, work, how, boot, run, failed, uuid):
     shapes = shapes_of(name, how["only"])
     if not shapes:
         raise failed("%s has no volume named %s" % (name, how["only"]))
-    parts = [shapes[k::(len(shapes) + SHARE - 1) // SHARE]
-             for k in range((len(shapes) + SHARE - 1) // SHARE)]
+    kind = name.split("-")[-1]
+    count = -(-len(shapes) // KINDS[kind][3])
+    parts = [shapes[k::count] for k in range(count)]
     guests = []
     for k, part in enumerate(parts):
         own = os.path.join(work, "guest%d" % k)
         os.mkdir(own)
-        guests.append(Trees(own, part, how, boot, run, failed))
+        guests.append(Trees(own, kind, part, how, boot, run, failed))
     with concurrent.futures.ThreadPoolExecutor(max(1, how["jobs"])) as pool:
         ends = [pool.submit(g.go, fs, writer, uuid) for g in guests]
         faults = []
