@@ -3313,6 +3313,24 @@ static void ends_cut(int logged)
     file_end(n, "a cut past the limit");
 }
 
+/** A file whose inode is stored and whose blocks are not yet told to the
+ * volume: its last put would open a handle, so reclaim leaves its name. */
+static void ends_put(void)
+{
+    static uint8_t some[4096];
+    struct ext2_node *n = file_begin(4096, "", 16);
+
+    ext2_node_unlock(n);
+    check(ext2_truncate(&mnt, n, 0, 1) == 0, "the cut to nothing");
+    check(ext2_write(&mnt, n, some, sizeof(some), 0) == (int)sizeof(some), "a block");
+    check(n->fresh && !n->unstored, "a block that is not fresh");
+    check(!ext2_put_writes_nothing(&mnt, n), "the put of a file with fresh blocks writes nothing");
+    check(ext2_fsync(&mnt, n) == 0 && !n->fresh && ext2_put_writes_nothing(&mnt, n),
+          "the put of a file on the disk writes");
+    ext2_node_lock(n);
+    file_end(n, "a put");
+}
+
 /** Counts and sizes where 32 or 64 bits end. */
 static void ends_rows(void)
 {
@@ -3320,6 +3338,7 @@ static void ends_rows(void)
     ends_insert();
     ends_cut(0);
     ends_cut(1);
+    ends_put();
 }
 
 /* ---- block numbers past 2^32 ---- */

@@ -1415,8 +1415,8 @@ int ext2_put_writes_nothing(const struct vfs_mount *mnt, const void *node)
     const struct ext2_mount *em = mnt->priv;
     const struct ext2_node *n = node;
 
-    return !em->reap && !n->unlinked && !n->unstored && !n->fenced && !n->nshared &&
-           !n->shared_over && !n->unlisted;
+    return !em->reap && !n->unlinked && !ext2_node_owes(n) && !n->nshared && !n->shared_over &&
+           !n->unlisted;
 }
 
 /* ---- attributes ---- */
