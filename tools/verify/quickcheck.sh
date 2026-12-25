@@ -337,7 +337,7 @@ added() {
 # that name the forbidden words, and the dev log's own quotations, are left
 # out; so are the host tests' reports and the vendored trees.
 wording() {
-    grep -vE '^(tools/verify/(prose|quickcheck)|tests/system/style_hooks_test|AGENTS\.md|CLAUDE\.md|dev-log/|vendor/|ports/doom/src/)' \
+    grep -avE '^(tools/verify/(prose|quickcheck)|tests/system/style_hooks_test|AGENTS\.md|CLAUDE\.md|dev-log/|vendor/|ports/doom/src/)' \
         "$WORK/added" | LC_ALL=C awk -F'\t' '
         {
             text = $0
