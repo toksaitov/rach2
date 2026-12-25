@@ -6,7 +6,7 @@
  * host-deps: rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/nodelock_none.c
  * host-deps: tests/host/compat/spinlock_host.c
- * host-deps: tests/host/compat/devkick_none.c
+ * host-deps: tests/host/compat/devkick_none.c tests/host/compat/work_host.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
  * The test includes the kernel's krffs.c and loop.c. A file is known by a
@@ -18,6 +18,7 @@
  */
 #include "fs/krffs.c"
 #include "block/loop.c"
+#include "compat/work_host.h"
 
 extern int printf(const char *format, ...);
 extern int memcmp(const void *a, const void *b, unsigned long size);
@@ -304,10 +305,26 @@ void vfs_desc_close(struct vfs_mount *mnt, void *node, void *handle)
     refs--;
 }
 
+/* What another thread does while a read of the file sleeps, and while the
+ * cache's farewell to the device does, once each. */
+static void (*in_read)(void), (*in_farewell)(void);
+
+/** Run what `*hook` names, once. */
+static void run_hook(void (**hook)(void))
+{
+    void (*run)(void) = *hook;
+
+    *hook = NULL;
+    if (run) {
+        run();
+    }
+}
+
 /** Read through the production interface. */
 int32_t vfs_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count, uint64_t offset)
 {
     (void)mnt;
+    run_hook(&in_read);
     return krffs_read_at(krffs_root_region(), ((struct file_record *)handle)->at, buf, count,
                          (uint32_t)offset);
 }
@@ -465,11 +482,18 @@ int bcache_drop(block_device_t *dev)
     return dropped;
 }
 
-/** The cache's farewell to a device: a buffer that a thread holds stays
- * until its release, and no row has a dirty one then. */
+/** The cache's farewell to a device, which sleeps: a buffer that a thread holds
+ * stays until its release, and no row has a dirty one then. */
 void bcache_device_gone(block_device_t *dev)
 {
     (void)dev;
+    run_hook(&in_farewell);
+}
+
+/** The clock of the works, which stands still: none waits for a time. */
+uint64_t rtc_ticks_now(void)
+{
+    return 0;
 }
 
 /** Make an image file followed by a file that prevents in-place growth. */
@@ -505,7 +529,8 @@ static void reset(void)
     depth = opened = refs = active = busy = resolves = 0;
     open_error = sync_error = switch_mount = missing = mapped = map_in_sync = 0;
     file_errors = file_reported = 0;
-    waiting = NULL;
+    waiting = in_read = in_farewell = NULL;
+    works_pass();
 }
 
 /** Complete relocation while attachment waits, then release the writer. */
@@ -836,6 +861,57 @@ static void gone_mount_row(void)
           "gone: the close of the node lets the file go and frees the slot");
 }
 
+/** The end of the one mount of the first device. */
+static void last_mount_ends(void)
+{
+    loop_mount_drop(&loops[0].dev);
+}
+
+/** The medium goes and the mount of the first device ends. */
+static void medium_and_mount_go(void)
+{
+    loop_device_gone(&disk);
+    last_mount_ends();
+}
+
+/** Whether the first device has let its file go and its slot is free. */
+static int let_go(void)
+{
+    return !loops[0].used && !depth && !opened && !refs && !active;
+}
+
+/** The last mount ends while the cache's farewell to the device, or a transfer
+ * inside the file, is still under way, which keeps the device then: the end of
+ * that has the kernel's work let the file go, with no control command. So it is
+ * for a device that nothing held as its medium went. The file is not let go
+ * while the transfer runs, and once only. */
+static void gone_late_row(void)
+{
+    block_device_t *loop;
+
+    reset();
+    check(loop_attach(0, "/image", 1) == 0 && loop_mount_hold(0), "late: the image is mounted");
+    in_farewell = last_mount_ends;
+    loop_device_gone(&disk);
+    check(loops[0].mounts == 0, "late: the mount ends during the farewell");
+    works_pass();
+    check(let_go(), "late: the end of the farewell lets the file go and frees the slot");
+    reset();
+    check(loop_attach(0, "/image", 1) == 0, "late: the image attaches for a transfer");
+    loop = loop_mount_hold(0);
+    in_read = medium_and_mount_go;
+    check(loop && loop->read(loop, 0, 1, output) == 0 && opened == 1 && refs == 1,
+          "late: the file is there until the transfer inside it ends");
+    works_pass();
+    check(let_go(), "late: the end of the transfer lets the file go and frees the slot");
+    works_pass();
+    reset();
+    check(loop_attach(0, "/image", 1) == 0, "late: the image attaches with no mount");
+    loop_device_gone(&disk);
+    works_pass();
+    check(let_go(), "late: a device that nothing holds lets its file go by itself");
+}
+
 /** Copy a loop ioctl's status block in, which fails: no row issues one. */
 int copy_from_user(void *dst, const void __user *src, size_t n)
 {
@@ -856,7 +932,7 @@ int copy_to_user(void __user *dst, const void *src, size_t n)
 
 /** Run the relocation row, the phase and nested rows, the moved path's
  *  row, the error rows, the flush's, the failed file's, the three of a held
- *  block and the one of a gone medium under a mount, and return 1 when any
+ *  block and the two of a gone medium under a mount, and return 1 when any
  *  check failed. */
 int main(void)
 {
@@ -871,6 +947,7 @@ int main(void)
     held_detach_row();
     held_behind_row();
     gone_mount_row();
+    gone_late_row();
     if (!failures) {
         printf("loop-attach-hosttest: result: pass: relocation, reuse and cleanup\n");
     }

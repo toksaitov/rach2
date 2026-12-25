@@ -60,6 +60,7 @@
 #include "../lib/spinlock.h"
 #include "../mm/usercopy.h"
 #include "../proc/process.h"
+#include "../proc/work.h"
 
 /* How far a reader of a file's write-back errors has read them, as a
  * description's `wb_seen` and `ino_seen`: those of the file system it is on
@@ -118,6 +119,13 @@ static struct loop_device loops[LOOP_DEVICES];
  * transfer is in flight, and so a transfer reads them once it is counted. Taken
  * with interrupts off; it is a leaf. */
 static struct spinlock loop_lock = SPINLOCK_INIT_NAMED("loop_lock");
+
+/* Makes the releases owed (`loop_settle`) once a transfer or a farewell that
+ * the last mount or the last close of a node did not wait for has ended, with
+ * no lock held, since a transfer ends under the locks of the file system above
+ * the device. */
+static void loop_work_run(struct work *work);
+static struct work loop_work = WORK_INIT(loop_work_run);
 
 /** What a transfer reads of the attachment when it begins. */
 struct loop_file {
@@ -192,15 +200,32 @@ static uint32_t loop_phase(const struct vfs_ref *ref, void *handle)
     return mnt->dev ? mnt->dev->sector_phase : 0;
 }
 
+/** Whether nothing keeps `loop` from being let go: no transfer inside the file
+ * system the file is on, no mount, no thread that lets go of it already, and no
+ * farewell of its medium under way (`loop_device_gone`). Under `loop_lock`. */
+static int loop_idle(const struct loop_device *loop)
+{
+    return loop->in_flight == 0 && loop->mounts == 0 && !loop->releasing && !loop->leaving;
+}
+
+/** Whether `loop` owes a release that nothing holds up. Under `loop_lock`. */
+static int loop_owes(const struct loop_device *loop)
+{
+    return loop->release_due && loop_idle(loop);
+}
+
 /**
  * End a transfer that `loop_begin` began, under `loop_lock`: a write
  * (`wrote`) counts and marks the device unflushed, a sync that succeeded
  * (`synced`) counts and clears the mark unless a write was answered while
- * it ran, since the sync may not have covered it.
+ * it ran, since the sync may not have covered it. The last transfer of a device
+ * whose medium went and whose mounts have ended leaves its release to
+ * `loop_work`.
  */
 static void loop_end(struct loop_device *loop, const struct loop_file *f, int wrote, int synced)
 {
     uint32_t flags = spin_lock_irqsave(&loop_lock);
+    int owes;
 
     if (wrote) {
         loop->writes++;
@@ -213,7 +238,11 @@ static void loop_end(struct loop_device *loop, const struct loop_file *f, int wr
         }
     }
     loop->in_flight--;
+    owes = loop_owes(loop);
     spin_unlock_irqrestore(&loop_lock, flags);
+    if (owes) {
+        (void)work_queue(work_shared, &loop_work);
+    }
 }
 
 /**
@@ -246,14 +275,6 @@ static void loop_fs_exit(void)
     if (current_proc) {
         current_proc->device_io--;
     }
-}
-
-/** Whether nothing keeps `loop` from being let go: no transfer inside the file
- * system the file is on, no mount, no thread that lets go of it already, and no
- * farewell of its medium under way (`loop_device_gone`). Under `loop_lock`. */
-static int loop_idle(const struct loop_device *loop)
-{
-    return loop->in_flight == 0 && loop->mounts == 0 && !loop->releasing && !loop->leaving;
 }
 
 /**
@@ -536,7 +557,7 @@ static void loop_unclaim(struct loop_device *loop)
 static int loop_release_take(struct loop_device *loop)
 {
     uint32_t flags = spin_lock_irqsave(&loop_lock);
-    int ours = loop->release_due && loop_idle(loop);
+    int ours = loop_owes(loop);
 
     if (ours) {
         loop->releasing = 1;
@@ -555,8 +576,9 @@ static int loop_release_take(struct loop_device *loop)
  * with it (`loop_device_gone`). A slot that a release kept for a held buffer
  * is looked at again here, and is free once the buffer is let go. It runs from
  * system calls: the control node's commands and ioctls, a device's ioctls, and
- * the reads of /proc/loop and /sys/block/loopN/loop. The end of the last mount
- * on a device releases that one itself (`loop_autoclear`).
+ * the reads of /proc/loop and /sys/block/loopN/loop; and from `loop_work` at
+ * the end of a farewell or of the last transfer. The end of the last mount on a
+ * device releases that one itself (`loop_autoclear`).
  */
 static void loop_settle(void)
 {
@@ -569,6 +591,13 @@ static void loop_settle(void)
     }
 }
 
+/** `loop_work`'s function. */
+static void loop_work_run(struct work *work)
+{
+    (void)work;
+    loop_settle();
+}
+
 /**
  * The cache's farewell to a loop device may sleep (`bcache_device_gone`). The
  * slot stays taken until it is done (`leaving`), or a detach and a new attach
@@ -577,12 +606,14 @@ static void loop_settle(void)
  * its buffers written, and is left to it, and a slot kept with no file has had
  * its farewell. `device` is marked in the first hold, so that an attachment
  * that publishes after it finds its medium gone (`loop_publish`), and one that
- * published before it is found here.
+ * published before it is found here. A device that nothing holds once its
+ * farewell is done, its last mount ended meanwhile or it never had one, is
+ * released by `loop_work`, since the caller may hold a lock of its driver.
  */
 void loop_device_gone(block_device_t *device)
 {
     uint32_t flags = spin_lock_irqsave(&loop_lock);
-    int i, ours;
+    int i, ours, owes;
 
     device->flags |= BLOCK_GONE;
     spin_unlock_irqrestore(&loop_lock, flags);
@@ -605,7 +636,11 @@ void loop_device_gone(block_device_t *device)
         bcache_device_gone(&loops[i].dev);
         flags = spin_lock_irqsave(&loop_lock);
         loops[i].leaving = 0;
+        owes = loop_owes(&loops[i]);
         spin_unlock_irqrestore(&loop_lock, flags);
+        if (owes) {
+            (void)work_queue(work_shared, &loop_work);
+        }
     }
 }
 

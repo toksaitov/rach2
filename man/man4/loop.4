@@ -177,7 +177,8 @@ buffers.
 A detach flushes the file; a failure there is logged and does not keep the
 device attached.
 Removing a medium marks the loop devices attached to files on it as gone;
-one with a mount or a transfer in progress is released when that ends.
+one with a mount or a transfer in progress is released when that ends, and
+any other at once, so that the volume of the file can be unmounted.
 A device whose file is let go while a thread still holds a block of it in
 the buffer cache keeps its number until the block is let go, so that the
 block is not written into the file attached next: an attach to that device

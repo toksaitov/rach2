@@ -95,9 +95,10 @@ int loop_backs(struct vfs_mount *mnt, void *node);
  * without writing. The slot stays taken, since a mount may still stand on
  * the device; the file's description is released later, since this may be
  * called where a mount's lock cannot be taken: by the end of the device's last
- * mount or a close of its node, or, once nothing holds the device, by
- * `loop_detach` or the next control command, ioctl, or read of /proc/loop or
- * /sys/block/loopN/loop.
+ * mount or a close of its node, or, when a transfer or this call is still on
+ * the device then or nothing held it, by a work of the kernel after that. A
+ * `loop_detach`, a control command, an ioctl, or a read of /proc/loop or
+ * /sys/block/loopN/loop that comes first makes the release itself.
  */
 void loop_device_gone(block_device_t *device);
 

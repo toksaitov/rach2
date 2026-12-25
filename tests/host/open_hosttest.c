@@ -19,7 +19,7 @@
  * host-deps: tests/host/compat/tasklist_none.c
  * host-deps: tests/host/compat/dir_held_host.c
  * host-deps: tests/host/compat/devkick_none.c tests/host/compat/mutex_none.c
- * host-deps: tests/host/compat/mm_hold_none.c
+ * host-deps: tests/host/compat/mm_hold_none.c tests/host/compat/work_host.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
  * The rows check:
@@ -4797,6 +4797,12 @@ int vfs_mount_rdonly(const struct vfs_mount *m)
 int bcache_sync(block_device_t *dev)
 {
     (void)dev;
+    return 0;
+}
+
+/** The clock of the works, which no row has run. */
+uint64_t rtc_ticks_now(void)
+{
     return 0;
 }
 
