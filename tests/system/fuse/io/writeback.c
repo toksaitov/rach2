@@ -80,7 +80,7 @@ static void wanswer(const struct fuse_in *in, int error, const void *body, uint3
 static void wattrs(uint64_t id, struct fuse_attr *a)
 {
     memset(a, 0, sizeof(*a));
-    a->ino = id;
+    a->ino = sh->wb_ino && id != FUSE_ROOT ? sh->wb_ino : id;
     a->nlink = 1;
     a->blksize = 4096;
     a->mode = 0100644;
@@ -350,11 +350,15 @@ static void check_kept(void)
 
 /** A write-back the daemon refuses: fsync reports it once to each
  * description, and close reports a later one, once, which fsync of each
- * other description reports too, as Linux's error sequence does. */
+ * other description reports too, as Linux's error sequence does. The error is
+ * the file's and not its inode number's: fsync reports it once the daemon has
+ * given the file another number, and not for another file that the daemon gives
+ * the same one. */
 static void check_errors(void)
 {
     static unsigned char page[4096];
-    int fd = open(WPLACE "/w", O_RDWR), other = open(WPLACE "/w", O_RDWR);
+    struct stat st;
+    int fd = open(WPLACE "/w", O_RDWR), other = open(WPLACE "/w", O_RDWR), big;
 
     require(fd >= 0 && other >= 0, "open w twice");
     memset(page, 'C', sizeof(page));
@@ -368,7 +372,19 @@ static void check_errors(void)
     require(close(fd) == -1 && errno == EIO, "close reports the failed write-back");
     sh->wb_fail = 0;
     require(fsync(other) == -1 && errno == EIO, "which fsync of another description sees");
-    require(close(other) == 0, "close reports it once");
+    fd = open(WPLACE "/w", O_RDWR);
+    sh->wb_ino = 77;
+    require(fd >= 0 && fstat(fd, &st) == 0 && st.st_ino == 77, "w has another inode number");
+    sh->wb_fail = 1;
+    require(pwrite(fd, page, sizeof(page), 0) == sizeof(page) && close(fd) == -1 && errno == EIO,
+            "close reports a failed write-back under it");
+    sh->wb_fail = 0;
+    big = open(WPLACE "/big", O_RDWR);
+    require(big >= 0 && fstat(big, &st) == 0 && st.st_ino == 77 && fsync(big) == 0,
+            "which fsync of another file of that number does not");
+    require(fsync(other) == -1 && errno == EIO, "and fsync of the file does");
+    sh->wb_ino = 0;
+    require(close(other) == 0 && close(big) == 0, "close reports it once");
     dprintf(1, "fuse io: a failed write-back reported once passed\n");
 }
 
@@ -419,7 +435,8 @@ static void check_direct(void)
 }
 
 /** Times the daemon refuses: fsync and close report it, and the next fsync
- * sends them again. */
+ * sends them again. An fsync of a description opened after that close reports
+ * it too, once, since no fsync has yet. */
 static void check_times(void)
 {
     static unsigned char page[4096];
@@ -440,6 +457,9 @@ static void check_times(void)
     sh->wb_fail_times = 0;
     fd = open(WPLACE "/w", O_RDONLY);
     require(fd >= 0 && close(fd) == 0, "which no later close does");
+    fd = open(WPLACE "/w", O_RDWR);
+    require(fd >= 0 && fsync(fd) == -1 && errno == EIO, "but the first fsync after it does");
+    require(fsync(fd) == 0 && close(fd) == 0, "once");
     dprintf(1, "fuse io: times sent again after a failure passed\n");
 }
 

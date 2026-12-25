@@ -2369,6 +2369,10 @@ void vfs_mount_halted(struct vfs_mount *base);
  */
 void vfs_wb_err_set(struct vfs_mount *mnt, int rc);
 
+/** Record the write-back error `rc` for syncfs alone (`sb_wb_err`), for a type
+ * that keeps each file's own errors with the file. As `vfs_wb_err_set`. */
+void vfs_sb_err_set(struct vfs_mount *mnt, int rc);
+
 /**
  * Record the failure `rc` of a write-back of the shared mappings' pages of
  * the file `ino` of the file system `mnt` shows, or of new blocks that its

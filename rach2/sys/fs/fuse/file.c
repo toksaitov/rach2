@@ -125,8 +125,9 @@ static int open_send(struct fuse_file *f, struct fuse_node *n, int flags)
  *
  * A regular file takes its I/O mode (`fuse_file_io_open`), as Linux's
  * `fuse_finish_open` does; an open that the mode refuses is -EIO, and its
- * handle is released without a wait. With the writeback cache, a handle
- * that may write joins the node's writers (`fuse_wb_open`).
+ * handle is released without a wait. With the writeback cache, the handle
+ * starts at the errors an fsync has told, and one that may write joins the
+ * node's writers (`fuse_wb_open`).
  */
 int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
 {
@@ -487,11 +488,9 @@ int fuse_flush(struct vfs_mount *mnt, void *handle, const void *owner)
 }
 
 /** Send FSYNC or FSYNCDIR, with the data-only bit for fdatasync; with the
- * writeback cache, after the node's dirty pages and times have gone, as
- * Linux's `fuse_fsync` writes them, a failure of that write-back being the
- * answer. The report clears the error close would give, as Linux's
- * `file_check_and_advance_wb_err` does; the VFS reports the file's error
- * sequence to each description once. */
+ * writeback cache, after the node's dirty pages and times have gone, whose
+ * failure since this handle last asked is the answer (`fuse_wb_sync`), as in
+ * Linux's `fuse_fsync`. */
 static int sync_handle(struct fuse_file *f, uint32_t datasync)
 {
     struct fuse_args args = {0};
@@ -504,8 +503,7 @@ static int sync_handle(struct fuse_file *f, uint32_t datasync)
     int rc;
 
     if (!dir && fuse_wb_on(f->node)) {
-        rc = fuse_writeback(f->node, f, 1);
-        f->node->wb_error = 0;
+        rc = fuse_wb_sync(f);
         if (rc != 0) {
             return rc;
         }

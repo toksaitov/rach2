@@ -87,6 +87,7 @@ struct shared {
     uint32_t wb_plain;      /* WRITEs of "w" that do not */
     uint32_t wb_reads;      /* READs of "w" */
     uint32_t wb_fail;       /* answer WRITEs of "w" with EIO */
+    uint32_t wb_ino;        /* the inode number of "w" and "big", 0 for their own */
     uint32_t wb_fail_times; /* answer SETATTRs of its times with EIO */
     uint32_t wb_slow;       /* leave each request queued a few milliseconds */
     uint32_t wb_hold;       /* keep the answer to a WRITE of "w" while set */

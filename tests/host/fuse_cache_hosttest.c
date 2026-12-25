@@ -23,7 +23,9 @@
  * not kept takes the page's other bytes from a READ, and reads again when the
  * page has changed meanwhile: cut by a truncation, written and sent by another
  * writer, or invalidated by the daemon. A change of another page costs no
- * second READ.
+ * second READ. A write-back the daemon refuses is told once by the fsync of
+ * each open handle, whatever inode number the daemon gives meanwhile, by that
+ * of the next open when none has told it, and by the close.
  */
 #include "fs/fuse/fusefs.h"
 #include "lib/kerrno.h"
@@ -65,6 +67,12 @@ static char served[4 * FUSE_PAGE];
 static uint64_t served_size;
 static struct fuse_entry_out entry;
 static int reads;
+
+/* What the daemon answers a WRITE with in place of taking it, or 0; the inode
+ * number it gives its file; and the failures recorded for syncfs. */
+static int refusal;
+static uint64_t file_ino = FILE_ID;
+static int sb_errors;
 
 /* The shrinker of the pages, `fuse_cache_register`'s. */
 static struct mem_shrinker *shrinker;
@@ -183,7 +191,7 @@ int fuse_conn_wait(struct fuse_conn *fc, struct wait_queue *wq, int (*cond)(void
 static void served_attr(uint64_t id, struct fuse_attr *attr)
 {
     k_memset(attr, 0, sizeof(*attr));
-    attr->ino = id;
+    attr->ino = id == FILE_ID ? file_ino : id;
     attr->nlink = 1;
     attr->mode = id == FILE_ID ? FUSE_MODE_REG | 0644u : FUSE_MODE_DIR | 0755u;
     attr->size = id == FILE_ID ? served_size : 0;
@@ -222,6 +230,9 @@ int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fus
         k_memcpy(args->out, &attr, sizeof(attr));
         return sizeof(attr);
     case FUSE_WRITE:
+        if (refusal) {
+            return refusal;
+        }
         if (io->offset + args->data_len > sizeof(served)) {
             return -EFBIG;
         }
@@ -441,13 +452,11 @@ void rtc_realtime(int64_t *sec, int64_t *nsec)
     *nsec = now % SECOND;
 }
 
-/** No write-back fails here. */
-void vfs_ino_err_set(struct vfs_mount *on, uint64_t ino, int err)
+/** Count a failure recorded for syncfs. */
+void vfs_sb_err_set(struct vfs_mount *on, int rc)
 {
-    (void)on;
-    (void)ino;
-    (void)err;
-    CHECK(0, "a write-back that failed");
+    CHECK(on == &mnt && rc == refusal, "the write-back's failure on its mount");
+    sb_errors++;
 }
 
 /* The directories the mount told the walks of. */
@@ -754,6 +763,58 @@ static void write_part(const struct part *row)
     end();
 }
 
+/** Write a page that the daemon refuses with `err`. */
+static void refused_write(int err)
+{
+    static const char page[FUSE_PAGE];
+
+    CHECK(fuse_wb_write(&writer, page, sizeof(page), 0) == (int32_t)sizeof(page),
+          "a write kept in its page");
+    refusal = err;
+}
+
+/** Write-backs the daemon refuses, one that an fsync makes and one that comes
+ * before any, with another inode number given to the file between: the fsync of
+ * each handle tells each failure once, an open after that has none to tell, an
+ * open before it has, and the close tells what no fsync has. */
+static void refused_write_back(void)
+{
+    struct fuse_file other, later;
+    struct vfs_stat st;
+
+    begin(1);
+    k_memset(&other, 0, sizeof(other));
+    other.node = file;
+    later = other;
+    fuse_wb_open(&other);
+    sb_errors = 0;
+    refused_write(-ENOSPC);
+    CHECK(fuse_wb_sync(&writer) == -ENOSPC && fuse_wb_sync(&writer) == 0,
+          "the fsync that makes it tells a failure once");
+    CHECK(fuse_wb_sync(&other) == -ENOSPC && fuse_wb_sync(&other) == 0,
+          "and so does that of another handle");
+    CHECK(sb_errors == 1 && fuse_wb_report(file) == 0, "syncfs has it, and the close no more");
+    fuse_wb_open(&later);
+    CHECK(fuse_wb_sync(&later) == 0, "a later open has nothing to tell");
+    file_ino = 77;
+    fuse_attr_changed(file);
+    CHECK(fuse_getattr(&mnt, file, &st) == 0 && st.ino == 77, "the daemon gives another number");
+    refused_write(-EIO);
+    CHECK(fuse_writeback(file, NULL, 0) == -EIO, "a write-back that no fsync makes");
+    fuse_wb_open(&later);
+    CHECK(fuse_wb_sync(&later) == -EIO && fuse_wb_sync(&later) == 0,
+          "an open before any fsync has it to tell");
+    CHECK(fuse_wb_sync(&other) == -EIO && fuse_wb_sync(&writer) == -EIO,
+          "and so has each handle of before");
+    refused_write(-EIO);
+    (void)fuse_writeback(file, NULL, 0);
+    CHECK(fuse_wb_report(file) == -EIO && fuse_wb_report(file) == 0,
+          "the close tells what no fsync has, once");
+    refusal = 0;
+    file_ino = FILE_ID;
+    end();
+}
+
 /** Run every row on one mount, and check at the end that nothing is left. */
 int main(void)
 {
@@ -778,6 +839,7 @@ int main(void)
     for (k = 1; k < sizeof(parts) / sizeof(parts[0]); k++) {
         write_part(&parts[k]);
     }
+    refused_write_back();
     CHECK(kheap_host_blocks == blocks, "every block given back");
 
     fuse_put(&mnt, root);

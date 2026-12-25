@@ -5598,7 +5598,9 @@ static int wb_err_check(uint32_t *seq, uint32_t *seen)
     return -(int)(*seq & WB_ERR_MASK);
 }
 
-void vfs_wb_err_set(struct vfs_mount *mnt, int rc)
+/** Record `rc`, or EIO for one that is no errno, in the sequence for syncfs of
+ * the file system `mnt` shows, and with `files` in that for its files. */
+static void wb_err_set(struct vfs_mount *mnt, int rc, int files)
 {
     struct vfs_mount *base = mount_base(mnt);
     uint32_t flags;
@@ -5607,9 +5609,21 @@ void vfs_wb_err_set(struct vfs_mount *mnt, int rc)
         rc = -EIO;
     }
     flags = spin_lock_irqsave(&wb_err_lock);
-    wb_err_record(&base->wb_err, rc);
+    if (files) {
+        wb_err_record(&base->wb_err, rc);
+    }
     wb_err_record(&base->sb_wb_err, rc);
     spin_unlock_irqrestore(&wb_err_lock, flags);
+}
+
+void vfs_wb_err_set(struct vfs_mount *mnt, int rc)
+{
+    wb_err_set(mnt, rc, 1);
+}
+
+void vfs_sb_err_set(struct vfs_mount *mnt, int rc)
+{
+    wb_err_set(mnt, rc, 0);
 }
 
 /* The write-back error sequence of one file, as Linux keeps one in the

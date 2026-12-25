@@ -366,8 +366,8 @@ static int loop_write(block_device_t *device, uint64_t lba, uint32_t count, cons
  * write-back error recorded since `*seen` looked, which moves past it, as
  * Linux's loop syncs through its own open of the file (`lo_req_flush`,
  * drivers/block/loop.c). The file's own errors are asked for beside the file
- * system's, since a type may keep no page whose write-back failed, as FUSE
- * does, and the next sync then finds nothing that fails.
+ * system's, since a failed write-back of a mapping's pages is recorded there
+ * alone, and a sync after it may find nothing that fails.
  */
 static int loop_sync_file(struct vfs_mount *mnt, void *handle, uint64_t ino, struct loop_seen *seen)
 {

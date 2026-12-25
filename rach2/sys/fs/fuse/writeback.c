@@ -48,14 +48,19 @@ void fuse_wb_unlock(struct fuse_node *n)
 
 /** Record the failure `rc` of a write-back of `n`: for close, ENOSPC over
  * EIO, which stands for any other, as Linux's `mapping_set_error` sets its
- * two bits; for fsync, the error itself in the file's error sequence. */
+ * two bits; for the fsync of each handle, the error itself, in the node, since
+ * the inode number the daemon gives may change or be another file's too; and
+ * for syncfs. */
 static void wb_failed(struct fuse_node *n, int rc)
 {
     if (rc == -ENOSPC || !n->wb_error) {
         n->wb_error = rc == -ENOSPC ? -ENOSPC : -EIO;
     }
+    n->wb_fails++;
+    n->wb_last = rc;
+    n->wb_told = 0;
     if (n->fs->mnt) {
-        vfs_ino_err_set(n->fs->mnt, n->attr.ino, rc);
+        vfs_sb_err_set(n->fs->mnt, rc);
     }
 }
 
@@ -64,6 +69,20 @@ int fuse_wb_report(struct fuse_node *n)
     int rc = n->wb_error;
 
     n->wb_error = 0;
+    return rc;
+}
+
+int fuse_wb_sync(struct fuse_file *f)
+{
+    struct fuse_node *n = f->node;
+    int rc = fuse_writeback(n, f, 1);
+
+    n->wb_error = 0;
+    if (f->wb_seen != n->wb_fails) {
+        f->wb_seen = n->wb_fails;
+        n->wb_told = 1;
+        rc = rc ? rc : n->wb_last;
+    }
     return rc;
 }
 
@@ -396,6 +415,7 @@ void fuse_wb_open(struct fuse_file *f)
 {
     struct fuse_node *n = f->node;
 
+    f->wb_seen = n->wb_told ? n->wb_fails : 0u;
     if (fuse_wb_on(n) && (f->flags & FUSE_O_ACCMODE)) {
         f->next_writer = n->writers;
         n->writers = f;

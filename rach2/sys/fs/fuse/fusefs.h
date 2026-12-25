@@ -72,7 +72,7 @@ struct fuse_fs {
     /* Where a write-back or a truncation waits for another of the same
      * file (writeback.c). */
     wait_queue_t wb_wait;
-    struct vfs_mount *mnt; /* the base mount, which a write-back error is recorded on */
+    struct vfs_mount *mnt; /* the base mount, which syncfs has write-back errors from */
 };
 
 /* The open flags that make a file, in x86's numbering: O_CREAT and O_EXCL,
@@ -134,12 +134,16 @@ struct fuse_node {
     /* With the writeback cache (writeback.c): the open handles that may
      * write, through which a write-back goes; the pages kept dirty; a
      * write-back or truncation under way; the first error of a write-back
-     * since close or fsync last reported one; and the times a write set
-     * here, which the daemon has yet to take. */
+     * since close or fsync last reported one; the write-backs that failed,
+     * with the last one's error and whether an fsync has told it, which each
+     * handle hears once (`wb_seen`), as Linux's errseq_t of the mapping; and
+     * the times a write set here, which the daemon has yet to take. */
     struct fuse_file *writers;
     uint32_t dirty_count;
     int wb_busy;
     int wb_error;
+    uint32_t wb_fails;
+    int wb_last, wb_told;
     int times_dirty;
     int dir_busy;    /* a lookup or a read of this directory is under way */
     int advise_plus; /* a lookup has missed here since the last READDIRPLUS */
@@ -161,6 +165,7 @@ struct fuse_file {
     struct fuse_backing *backing;
     void *backing_handle;
     int cached;
+    uint32_t wb_seen;              /* the node's `wb_fails` when an fsync here last asked */
     struct fuse_file *next_writer; /* the node's `writers`, while on it */
 };
 
@@ -527,8 +532,8 @@ int32_t fuse_wb_write(struct fuse_file *f, const void *buf, uint32_t count, uint
  * it may write and otherwise the first of the node's writers, after any
  * other write-back or truncation of the node has ended, and with `times`
  * then the times writes set, by SETATTR. No signal ends the call, and it
- * needs no heap. A failure goes in `n->wb_error` and the file's error
- * sequence, which fsync reports to each description; the pages it covered
+ * needs no heap. A failure is kept for close (`fuse_wb_report`), for the
+ * fsync of each handle (`fuse_wb_sync`) and for syncfs; the pages it covered
  * stay clean, as Linux leaves them, and times that failed are sent again by
  * the next call that asks. 0, or the first failure. May sleep.
  */
@@ -546,14 +551,22 @@ int fuse_writeback_all(struct fuse_fs *fs);
  * `filemap_check_errors`; it is reported once. */
 int fuse_wb_report(struct fuse_node *n);
 
+/** Write back the file open as `f` with its times, for fsync: 0, this
+ * write-back's failure, or the last of an earlier one that no fsync through `f`
+ * has told, which an open finds told once another handle's fsync has, as
+ * Linux's `file_check_and_advance_wb_err`. Close then has none to tell. May
+ * sleep. */
+int fuse_wb_sync(struct fuse_file *f);
+
 /** Take the truncation lock of `n`, which keeps write-backs out, as Linux's
  * `fuse_set_nowrite`; `fuse_wb_unlock` gives it back. May sleep. */
 void fuse_wb_lock(struct fuse_node *n);
 void fuse_wb_unlock(struct fuse_node *n);
 
-/** Put the file `f`, just opened, among its node's writers when it may write
- * a file of the writeback cache; `fuse_wb_release` writes the node back
- * when it goes, and takes it off before another write-back may choose it. */
+/** Start the file `f`, just opened, at the write-back errors its node's fsyncs
+ * have told, and put it among the node's writers when it may write a file of
+ * the writeback cache; `fuse_wb_release` writes the node back when it goes, and
+ * takes it off before another write-back may choose it. */
 void fuse_wb_open(struct fuse_file *f);
 void fuse_wb_release(struct fuse_file *f);
 
