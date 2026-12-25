@@ -51,6 +51,13 @@ void fown_put(struct fown *f);
  */
 void fown_owe_urgent(struct fown *f);
 
+/** Wait until every signal owed to `f` has been posted, for a reader that has
+ * come up to the urgent byte and is to be stopped by its signal: the segment's
+ * processor lets the socket go before it posts, a moment later and with
+ * interrupts off all the while. The caller has the socket, so that no segment
+ * owes another meanwhile, holds no lock and has interrupts on. */
+void fown_wait_sent(const struct fown *f);
+
 /** Send SIGURG to each owner on `owed`, a list the processor's record had, and
  * drop the list's references. The caller has interrupts off and holds none of
  * the network's locks and none that comes after the process list's. */

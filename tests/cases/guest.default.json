@@ -8964,6 +8964,37 @@
       }
     },
     {
+      "case_id": "guest.default.urgmusl",
+      "behavior": "TCP's urgent data on a loopback connection is Linux 6.18's: MSG_OOB on a send and a receive, the mark at which a receive ends and SIOCATMARK answers, SO_OOBINLINE, POLLPRI by poll, select and epoll, and SIGURG to the owner that fcntl or ioctl set, whose handler finds a stopped receive at the mark",
+      "units": ["default", "musl/urgmusl"],
+      "domain": "guest",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}, "qemu": {"kernel": "kernel", "initrd": "test-image", "disks": [], "cpu": "max", "processors": 2, "memory_bytes": 134217728, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": []}},
+      "execution": {"program": "urgmusl", "stdin": null, "role": "ordinary", "privileges": "any", "isolation": [], "children": "reaped", "cleanup": "the program joins its threads and closes its sockets"},
+      "assertions": [
+        {"assertion_id": "byte", "checks": "a send of 3 bytes with MSG_OOB makes the last urgent: poll answers POLLIN and POLLPRI, FIONREAD 2 and SIOCATMARK 0; recv with MSG_OOB gives the byte with MSG_PEEK and again without, then EINVAL, and POLLPRI ends", "source": "program"},
+        {"assertion_id": "mark", "checks": "a recv with MSG_WAITALL ends before the urgent byte, where SIOCATMARK is 1, FIONREAD 0 and poll answers no POLLIN; the next recv gives the bytes past it, and one with MSG_PEEK leaves the mark", "source": "program"},
+        {"assertion_id": "inline", "checks": "with SO_OOBINLINE a recv ends before the urgent byte, the next begins with it, and MSG_OOB is EINVAL; poll answers POLLIN at the mark with the option and not without", "source": "program"},
+        {"assertion_id": "two", "checks": "an urgent byte sent after another takes its place, whether the reader stands at the first, is past it or has it still ahead, when the first is read as data", "source": "program"},
+        {"assertion_id": "flags", "checks": "recvmsg with MSG_OOB sets MSG_OOB in msg_flags, and MSG_TRUNC as well when it was given no room; a sendmsg of three buffers, the last empty, makes the last byte of the second urgent", "source": "program"},
+        {"assertion_id": "end", "checks": "an urgent byte before a FIN is read with MSG_OOB, and a recv then passes it and gives the end of input", "source": "program"},
+        {"assertion_id": "select", "checks": "select's exception set and an epoll interest in EPOLLPRI, edge-triggered, answer for an urgent byte, and no more once it is read", "source": "program"},
+        {"assertion_id": "owner", "checks": "F_SETOWN, F_SETOWN_EX, FIOSETOWN and SIOCSPGRP set a process, a group and a thread, and F_GETOWN, F_GETOWN_EX, FIOGETOWN and SIOCGPGRP read them back; no owner reads 0, a number of nothing is ESRCH, INT_MIN and a type of 3 are EINVAL, and a refused call leaves the owner", "source": "program"},
+        {"assertion_id": "signal", "checks": "an urgent byte sends one SIGURG to the owner, a process, a group or the thread named, and none to a socket that has no owner", "source": "program"},
+        {"assertion_id": "closed", "checks": "an urgent byte sent behind a closed window sends SIGURG while MSG_OOB is EAGAIN; the bytes before it are read to the last before the mark, and then the byte", "source": "program"},
+        {"assertion_id": "stop", "checks": "in each of 4000 rounds SIGURG stops a recv that waits with EINTR, and its handler finds SIOCATMARK 1, with the sender on another processor", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 120000000, "ceiling_us": 600000000}, "stages": {"boot": {"floor_us": 1000000, "initial_us": 60000000, "ceiling_us": 300000000}}},
+      "resources": {"cpu_millis": 2000, "cpu_ceiling_millis": 2000, "memory_bytes": 268435456, "disk_bytes": 0, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [{"name": "urgmusl", "node": "tests/musl/urgmusl", "per_architecture": true}, {"name": "kernel", "node": "rach2/kernel", "per_architecture": true}, {"name": "etude-guest", "node": "tools/etude/guest/etude-guest", "per_architecture": true}, {"name": "test-image", "node": "images/test.krffs", "per_architecture": true}],
+      "timing": [],
+      "native": {"plan": "native", "fixtures": [{"fixture": "workspace"}]}
+    },
+    {
       "case_id": "guest.default.privatefilemusl",
       "behavior": "Clean private tmpfs pages see shared stores and descriptor writes; private writes and fork copies stay isolated, truncation removes copies past EOF with SIGBUS, and mappings survive close and unlink.",
       "units": ["default", "musl/privatefilemusl"],

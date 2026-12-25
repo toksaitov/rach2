@@ -38,6 +38,12 @@ void fown_owe_urgent(struct fown *f)
     (void)f;
 }
 
+/** No signal is owed: nothing to wait for. */
+void fown_wait_sent(const struct fown *f)
+{
+    (void)f;
+}
+
 /** No signal is owed. */
 void fown_post(struct fown *owed)
 {
