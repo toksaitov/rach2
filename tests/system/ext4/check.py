@@ -155,7 +155,7 @@ LOADS = {
     # Those of fresh.c.
     "writing": ("cut.load=writing", {}),
     "naming": ("cut.load=naming", {"cuts": 2000}),
-    "runs": ("cut.load=runs", {"slow": 2048}),
+    "runs": ("cut.load=runs", {"slow": 512}),
     # Those of ops.c with memory short.
     "ops-pressure": (OPS + " cut.spare=1024 cut.taken=1000 cut.flusher", {"memory": 96}),
 }
