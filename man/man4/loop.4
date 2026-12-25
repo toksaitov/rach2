@@ -115,6 +115,7 @@ or clears it.
 .It Dv LOOP_CLR_FD
 Detaches the device, or, while a file system is mounted on it or another
 description of its node is open, sets it to clear itself.
+The device takes another file once the caller's own description is closed.
 .It Dv LOOP_SET_DIRECT_IO , Dv LOOP_SET_BLOCK_SIZE , Dv LOOP_SET_CAPACITY
 Take 0, 512 and any value, which change nothing, and
 .Er EINVAL
@@ -183,9 +184,9 @@ Removing a medium marks the loop devices attached to files on it as gone;
 one with a mount or a transfer in progress is released when that ends, and
 any other at once, so that the volume of the file can be unmounted.
 A device whose file is let go while a thread still holds a block of it in
-the buffer cache keeps its number until the block is let go, so that the
-block is not written into the file attached next: an attach to that device
-and a detach of it fail with
+the buffer cache, or a program has its node open, keeps its number until the
+block is let go and the node closed, so that neither writes into the file
+attached next: an attach to that device and a detach of it fail with
 .Er EBUSY
 meanwhile.
 .Pp
@@ -195,7 +196,7 @@ whether it accepts writes, its write and sync counts, and the first 63
 bytes of the path used to attach it, or
 .Ql (gone)
 for a retained device whose medium was removed or whose number is kept
-for a held block.
+for a held block or an open node.
 .Sh FILES
 .Bl -tag -width /dev/loop-control
 .It Pa /dev/loop0 No through Pa /dev/loop3

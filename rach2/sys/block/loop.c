@@ -43,9 +43,10 @@
  * device, whose detach then runs inside this one's. A slot goes from free to
  * `used` and `attaching`, to `attached`, to `releasing`, which one thread sets
  * and which nothing but that thread's `loop_release` ends, and is free again,
- * unless a thread still holds a buffer of the device in the cache: the slot
- * then stays taken with no file, and the release is owed until that buffer is
- * let go (`release_due`).
+ * unless a thread still holds a buffer of the device in the cache or a program
+ * has its node open: the slot then stays taken with no file, and the release is
+ * owed until that buffer is let go and the node closed (`release_due`), as
+ * Linux's device is `Lo_rundown` until its last close.
  */
 
 #include "loop.h"
@@ -104,7 +105,7 @@ struct loop_device {
     uint32_t syncs;
     /* A release is owed, which `loop_settle` or a detach makes: the medium
      * went, or the file is let go already and the slot is kept for a buffer
-     * of the device that a thread held then. */
+     * of the device that a thread held then, or for an open node. */
     int release_due;
     int leaving;              /* `loop_device_gone` works on it: the slot is not let go */
     char path[LOOP_PATH_MAX]; /* what it was called when it was attached */
@@ -212,10 +213,11 @@ static int loop_idle(const struct loop_device *loop)
     return loop->in_flight == 0 && loop->mounts == 0 && !loop->releasing && !loop->leaving;
 }
 
-/** Whether `loop` owes a release that nothing holds up. Under `loop_lock`. */
+/** Whether `loop` owes a release that nothing holds up: an open node does not
+ * hold up the file's, but that of a slot kept with none. Under `loop_lock`. */
 static int loop_owes(const struct loop_device *loop)
 {
-    return loop->release_due && loop_idle(loop);
+    return loop->release_due && loop_idle(loop) && (loop->mnt || loop->opens == 0);
 }
 
 /**
@@ -520,9 +522,11 @@ static int loop_buffers_stay(struct loop_device *loop)
  * buffer of this one across the release would read or write the next
  * attachment's file with it. So while the cache has such a buffer
  * (`loop_buffers_stay`) the slot stays taken, with no file and the release
- * owed (`release_due`), and the next settle or detach looks again. The file is
- * let go in either case, since no transfer begins on a device that is not
- * attached, and is closed last.
+ * owed (`release_due`), and the next settle or detach looks again. It stays so
+ * while a program has the node open, too, whose next write would go into the
+ * next attachment's file, until the last close. The file is let go in any case,
+ * since no transfer begins on a device that is not attached, and is closed
+ * last.
  */
 static int loop_release(struct loop_device *loop)
 {
@@ -533,6 +537,7 @@ static int loop_release(struct loop_device *loop)
     int stay = loop_buffers_stay(loop);
 
     flags = spin_lock_irqsave(&loop_lock);
+    stay = stay || loop->opens != 0;
     mnt = loop->mnt;
     node = loop->node;
     handle = loop->handle;
@@ -569,9 +574,9 @@ static void loop_unclaim(struct loop_device *loop)
     spin_unlock_irqrestore(&loop_lock, flags);
 }
 
-/** Take for this thread the release that `loop` owes, since its medium went
- * or a buffer of it was held when its file was let go, when nothing holds the
- * device: whether it is the caller's. */
+/** Take for this thread the release that `loop` owes, since its medium went,
+ * or a buffer of it was held or its node open when its file was let go, when
+ * nothing holds the device: whether it is the caller's. */
 static int loop_release_take(struct loop_device *loop)
 {
     uint32_t flags = spin_lock_irqsave(&loop_lock);
@@ -592,7 +597,8 @@ static int loop_release_take(struct loop_device *loop)
  * So the going only marks the device, and this releases each marked device
  * with no transfer in flight that nothing holds, once the farewell is done
  * with it (`loop_device_gone`). A slot that a release kept for a held buffer
- * is looked at again here, and is free once the buffer is let go. It runs from
+ * is looked at again here, and is free once the buffer is let go; one kept for
+ * an open node is freed by the last close (`loop_autoclear`). It runs from
  * system calls: the control node's commands and ioctls, a device's ioctls, and
  * the reads of /proc/loop and /sys/block/loopN/loop; and from `loop_work` at
  * the end of a farewell or of the last transfer. The end of the last mount on a
@@ -1243,8 +1249,9 @@ static int loop_detach_sync(struct loop_device *loop, uint32_t claim)
  * or a transfer begun, answers `EBUSY`, and one that comes after finds no
  * device. When the medium went meanwhile, the release it owes is this caller's.
  * A detach of a device with no file, whose medium went or whose slot a release
- * kept for a held buffer, answers `EBUSY` while the slot is kept; one that lets
- * the file go answers 0 though the slot is kept, since the device is detached.
+ * kept for a held buffer or an open node, answers `EBUSY` while the slot is
+ * kept; one that lets the file go answers 0 though the slot is kept, since the
+ * device is detached.
  *
  * A sync that fails is logged and does not keep the device: no buffer of a
  * device without a mount is dirty, so what failed is the flush of writes whose
@@ -1275,7 +1282,7 @@ static int loop_detach_from(struct loop_device *loop, int clearing, int own)
         if (loop_release(loop) || attached) {
             klog(KLOG_INFO, "loop", "loop%d: detached", loop->index);
         } else {
-            rc = -EBUSY; /* a buffer of it is held */
+            rc = -EBUSY; /* a buffer of it is held, or its node open */
         }
     }
     return rc == -ENOENT && attached ? -ENXIO : rc;
@@ -1438,7 +1445,8 @@ int loop_attach_file(int index, const struct open_file *ofd, const char *path, i
  * to do. A device set to clear itself that nothing holds is detached: no
  * description of its node and no mount. One whose medium went is released once
  * no mount holds it, set so or not: its file keeps the mount it is on from
- * ending. */
+ * ending. A slot kept with no file for its open node is freed with the last
+ * description. */
 static void loop_autoclear(struct loop_device *loop)
 {
     uint32_t flags = spin_lock_irqsave(&loop_lock);
@@ -1510,8 +1518,8 @@ static int32_t loop_status_set(struct loop_device *loop, const void __user *in)
 }
 
 /** LOOP_CLR_FD of device `index`, on a description of its node: detached now
- * (`loop_detach_from`), or, while a mount or another open node holds it, by the
- * last of them. */
+ * (`loop_detach_from`), its slot free once that description is closed, or,
+ * while a mount or another open node holds it, by the last of them. */
 static int32_t loop_clear(int index)
 {
     struct loop_device *loop = &loops[index];

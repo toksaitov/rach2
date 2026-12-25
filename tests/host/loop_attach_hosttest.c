@@ -894,8 +894,9 @@ static void held_behind_row(void)
 }
 
 /** A device whose medium went under a mount lets its file go with the last
- * mount, and one whose node alone is open with the close, each with no control
- * command between: the file's own mount cannot end while the file is held. */
+ * mount, and one whose node alone is open with the close or a work before it,
+ * each with no control command between: the file's own mount cannot end while
+ * the file is held. The slot takes no other file while the node is open. */
 static void gone_mount_row(void)
 {
     block_device_t *loop;
@@ -918,6 +919,17 @@ static void gone_mount_row(void)
     loop_node_closed(0);
     check(!loops[0].used && !depth && !opened && !refs && !active,
           "gone: the close of the node lets the file go and frees the slot");
+    reset();
+    check(loop_attach(0, "/image", 1) == 0, "gone: the image attaches a third time");
+    loop_node_opened(0);
+    loop_device_gone(&disk);
+    works_pass();
+    check(loops[0].used && !opened && !refs && !active,
+          "gone: the file is let go with the node open, and the slot kept");
+    check(loop_attach(0, "/blocker", 1) == -EBUSY && loop_detach(0) == -EBUSY,
+          "gone: no file is attached there while the node is open");
+    loop_node_closed(0);
+    check(!loops[0].used, "gone: the close of the node frees the slot");
 }
 
 /** Another program opens the node of the first device. */
@@ -929,8 +941,7 @@ static void node_opens(void)
 /** A detach by hand of a device whose node a program has open, or opens while
  * the detach syncs it, is answered and left to the program's close: what the
  * program writes until then goes into its file, no file is attached there
- * meanwhile, and the close lets the file go. LOOP_CLR_FD is left to the last
- * close of others than its caller alone, and a mount refuses the detach. */
+ * meanwhile, and the close lets the file go. */
 static void open_node_row(void)
 {
     struct file_record *blocker;
@@ -960,6 +971,15 @@ static void open_node_row(void)
         check(!loops[0].used && !depth && !opened && !refs && !active,
               "open node: the last close lets the file go and frees the slot");
     }
+}
+
+/** LOOP_CLR_FD is left to the last close of others than its caller. Of its only
+ * holder it lets the file go at once, and no other is attached there until the
+ * holder closes the node. A mount refuses a detach by hand. */
+static void clear_node_row(void)
+{
+    block_device_t *loop;
+
     reset();
     check(loop_attach(0, "/image", 1) == 0, "open node: the image attaches for LOOP_CLR_FD");
     loop_node_opened(0);
@@ -967,9 +987,15 @@ static void open_node_row(void)
     check(loop_ioctl(0, 1, LOOP_CLR_FD, 0) == 0 && loop_attached_at(0),
           "open node: LOOP_CLR_FD is left to the other's close");
     loop_node_closed(0);
-    check(loop_ioctl(0, 1, LOOP_CLR_FD, 0) == 0 && !loop_attached_at(0) && !loops[0].used,
+    check(loop_ioctl(0, 1, LOOP_CLR_FD, 0) == 0 && !loop_attached_at(0) && !opened && !refs,
           "open node: LOOP_CLR_FD of the only holder detaches at once");
+    check(loop_ioctl(0, 1, LOOP_CLR_FD, 0) == -ENXIO &&
+              loop_control_ioctl(LOOP_CTL_GET_FREE, 0) == 1 &&
+              loop_attach(0, "/blocker", 1) == -EBUSY,
+          "open node: no file is attached there while the holder has it open");
     loop_node_closed(0);
+    check(!loops[0].used && loop_control_ioctl(LOOP_CTL_GET_FREE, 0) == 0,
+          "open node: the holder's close frees the slot");
     check(loop_attach(0, "/image", 1) == 0, "open node: the image attaches for a mount");
     loop = loop_mount_hold(0);
     loop_node_opened(0);
@@ -1079,6 +1105,7 @@ int main(void)
     gone_mount_row();
     gone_late_row();
     open_node_row();
+    clear_node_row();
     if (!failures) {
         printf("loop-attach-hosttest: result: pass: relocation, reuse and cleanup\n");
     }

@@ -78,9 +78,10 @@ int loop_attach(int index, const char *path, int writable);
  * `ENOENT` when nothing is attached, `ENXIO` when another detach lets it go
  * first, and `EBUSY` while an attachment is still being made, anything is
  * mounted on the device, a buffer of it is held, or a transfer is inside the
- * file system the file is on; `EIO` when its dirty buffers would not write.
- * Otherwise the buffers are written and dropped and the file is released. A
- * device whose medium went has nothing to write and is only released.
+ * file system the file is on. Otherwise the buffers are written and dropped and
+ * the file is released; dirty ones that would not write are logged and given
+ * up. A device whose medium went has nothing to write and is only released, and
+ * its slot is kept, with `EBUSY`, while a description of its node is open.
  */
 int loop_detach(int index);
 
@@ -201,8 +202,9 @@ int32_t loop_ioctl(int index, int privileged, uint32_t request, uintptr_t arg);
 int32_t loop_control_ioctl(uint32_t request, uintptr_t arg);
 
 /** A description of device `index`'s node was opened, or its last
- * reference closed; a close may clear a device set to clear itself, or
- * release one whose medium went. */
+ * reference closed; a close may clear a device set to clear itself, release
+ * one whose medium went, or free a slot whose file was let go before: no file
+ * is attached to it while a description from then is open. */
 void loop_node_opened(int index);
 void loop_node_closed(int index);
 
