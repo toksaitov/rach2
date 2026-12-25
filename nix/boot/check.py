@@ -122,12 +122,14 @@ def profile(kind):
 
 
 class Machine:
-    """One disk and the QEMU that boots it. Its data partition, the root image
-    there and the metal root have file systems of `kind`."""
+    """One disk and the QEMU that boots it. Its data partition and the root
+    image there have file systems of `kind`, and its metal root has one of
+    `root_kind`, `kind` too unless given."""
 
-    def __init__(self, work, silence, kind="ext2"):
+    def __init__(self, work, silence, kind="ext2", root_kind=None):
         self.work = work
         self.kind = kind
+        self.root_kind = root_kind or kind
         self.silence = silence
         self.disk = os.path.join(work, "disk")
         self.log = os.path.join(work, "console")
@@ -175,8 +177,8 @@ class Machine:
         run("sfdisk", "-q", "-N", "5", self.disk, input=b"start=%d, size=%d, type=linux\n"
             % (start // 512, DATA_MIB * 2048))
         self.data_at = start
-        if self.kind != "ext2":
-            with open(METAL_ROOT + self.kind, "rb") as f, open(self.disk, "r+b") as out:
+        if self.root_kind != "ext2":
+            with open(METAL_ROOT + self.root_kind, "rb") as f, open(self.disk, "r+b") as out:
                 out.seek(self.root_at())
                 shutil.copyfileobj(f, out)
         # The GNU root, which is the fallback of an installed machine, has
@@ -540,15 +542,20 @@ def case_powercut_candidate(m):
     m.off()
 
 
-def damage_image(m, part):
-    """Give the root image in the data partition `part` a fault of its own."""
+def change_image(m, part, change):
+    """Have `change` work on the root image in the data partition `part`."""
     image = os.path.join(m.work, "image")
     run("debugfs", "-R", "dump %s %s" % (IMAGE, image), part)
-    damage(image, "/etc/rach2")
+    change(image)
     run("debugfs", "-w", "-R", "rm " + IMAGE, part)
     run("debugfs", "-w", "-R", "write %s %s" % (image, IMAGE), part)
     # debugfs leaves the counts of the volume as they were.
     subprocess.run(["e2fsck", "-fp", part], check=False, stdout=subprocess.DEVNULL)
+
+
+def damage_image(m, part):
+    """Give the root image in the data partition `part` a fault of its own."""
+    change_image(m, part, lambda image: damage(image, "/etc/rach2"))
 
 
 def case_powercut_rollback(m):
@@ -652,12 +659,13 @@ def hold(m, do, data, count=1):
        "done; done; sleep 3; sync" % (count, data))
 
 
-def mended(m, wait, volumes):
+def mended(m, wait, volumes, status="1"):
     """See recovery check `volumes` once, mend them and restart, and the
-    system, which `wait` waits for, start with no check."""
+    system, which `wait` waits for, start with no check. e2fsck ends with
+    `status`, which is 0 when nothing but an error bit was wrong."""
     m.expect("init: e2fsck: .*: checking after an unclean stop, then restarting")
     for v in volumes:
-        m.expect("init: e2fsck: %s: status 1\n" % v)
+        m.expect("init: e2fsck: %s: status %s\n" % (v, status))
     m.expect("bootctl: checked: every volume is mended")
     m.expect("init: e2fsck: .*: checked; restarting")
     wait()
@@ -885,10 +893,11 @@ def case_refused(m):
             raise Failed("the journal's block did not reach its place")
 
 
-def volumes_of(kind):
-    """Have a case's machine made with volumes of `kind`."""
+def volumes_of(kind, root_kind=None):
+    """Have a case's machine made with volumes of `kind`, and with a metal root
+    of `root_kind` when that is given."""
     def mark(case):
-        case.kind = kind
+        case.kinds = (kind, root_kind or kind)
         return case
     return mark
 
@@ -900,14 +909,14 @@ CHURN = ("for d in %s/home /etc; do ( i=0; while :; do i=$((i + 1)); "
          "done; sleep 2")
 
 
-def save(m, do, data):
+def save(m, do, data, root):
     """Save a file on the data partition, mounted on `data`, and one on the
-    root, both of the machine's kind, and cut the power under a load on both."""
+    root, which is of the type `root`, and cut the power under a load on both."""
     said = do("cat /proc/mounts")
-    for at in ("/", data):
+    for at, want in (("/", root), (data, m.kind)):
         kinds = re.findall(r"(?m)^\S+ %s (ext[234]) " % at, said)
-        if kinds != [m.kind]:
-            raise Failed("%s is mounted as %s and not %s: %s" % (at, kinds, m.kind, said))
+        if kinds != [want]:
+            raise Failed("%s is mounted as %s and not %s: %s" % (at, kinds, want, said))
     do("rm -f %s%s /etc/saved; for i in $(seq 2000); do echo \"line $i\"; done > %s%s; "
        "cp %s%s /etc/saved; sync" % ((data, SAVED) * 3))
     do(CHURN % data)
@@ -916,7 +925,7 @@ def save(m, do, data):
 
 def starts(m):
     """Recovery's check, the installed root and a system from its image each
-    start after a power cut from volumes of the machine's kind, and lose none
+    start after a power cut from volumes of the machine's kinds, and lose none
     of what was synced."""
     def metal(line):
         return shell(m, line)
@@ -931,7 +940,7 @@ def starts(m):
     said = metal("bootctl fsck %s; echo status=$?" % ",".join(ids))
     if len(ids) != 2 or "status=0" not in said:
         raise Failed("the check of %s was not armed: %s" % (ids, said))
-    save(m, metal, "/data")
+    save(m, metal, "/data", m.root_kind)
     m.start()
     m.expect("init: e2fsck: .*: checking after an unclean stop, then restarting")
     for v in ("/dev/disk0p3", "/dev/disk0p5"):
@@ -939,16 +948,16 @@ def starts(m):
     m.expect("init: e2fsck: .*: checked; restarting")
     m.login()
     whole(m, metal, "/data")
-    save(m, metal, "/data")
+    save(m, metal, "/data", m.root_kind)
     m.start()
     m.login(never="init: e2fsck")
     # An ext2 volume keeps the blocks a cut lost until e2fsck runs, before the
     # next start.
-    whole(m, metal, "/data", armed=m.kind == "ext2")
+    whole(m, metal, "/data", armed="ext2" in (m.kind, m.root_kind))
     m.type("bootctl image %s:%s; reboot" % (SPEC, IMAGE))
     m.up("g1")
     m.healthy("g1")
-    save(m, m.do, "/data")
+    save(m, m.do, "/data", m.kind)
     m.start()
     m.up("g1", never="init: e2fsck")
     whole(m, m.do, "/data")
@@ -972,6 +981,161 @@ def case_starts_ext3(m):
 def case_starts_ext4(m):
     """The three starts, each after a power cut, with volumes of ext4."""
     starts(m)
+
+
+@volumes_of("ext2", "ext4")
+def case_starts_root4(m):
+    """The three starts, each after a power cut, with a metal root of ext4
+    beside a data partition and an image of ext2."""
+    starts(m)
+
+
+@volumes_of("ext4", "ext2")
+def case_starts_data4(m):
+    """The three starts, each after a power cut, with a metal root of ext2
+    beside a data partition and an image of ext4."""
+    starts(m)
+
+
+def debugfs(m, volume, *lines, write=True):
+    """Have debugfs do `lines` on `volume`; returns what it printed."""
+    script = os.path.join(m.work, "script")
+    with open(script, "w", encoding="ascii") as f:
+        f.write("\n".join(lines) + "\n")
+    return run("debugfs", *(["-w"] if write else []), "-f", script, volume)
+
+
+def unreplayed(m, volume, kind):
+    """Leave in the journal of `volume`, of the type `kind`, whose file may
+    have an offset as e2fsprogs' programs take it, a transaction for a free
+    block, and a fault that no replay gets past: a wrong byte in the block's
+    copy, which the journal of an ext4 volume has a checksum of, or on ext3,
+    which has none, no magic number in the journal's superblock."""
+    block, log = os.path.join(m.work, "block"), os.path.join(m.work, "log")
+    copy = b"Journal " * 512
+    with open(block, "wb") as f:
+        f.write(copy)
+    free = re.search(r"Free blocks found: (\d+)", debugfs(m, volume, "ffb 1 9000", write=False))
+    debugfs(m, volume, "jo -c -v 3" if kind == "ext4" else "jo",
+            "jw -b %s %s" % (free.group(1), block), "jc")
+    at = 0
+    if kind == "ext4":
+        debugfs(m, volume, "dump <8> " + log, write=False)
+        with open(log, "rb") as f:
+            at = f.read().index(copy)
+        os.remove(log)
+    place = re.search(r"(?m)^(\d+)$", debugfs(m, volume, "bmap <8> %d" % (at // 4096), write=False))
+    name, _, offset = volume.partition("?offset=")
+    with open(name, "r+b") as f:
+        f.seek(int(offset or 0) + int(place.group(1)) * 4096)
+        f.write(b"\0" * 4)
+
+
+def erred(volume):
+    """Set the error bit of `volume`."""
+    run("tune2fs", "-E", "force_fsck", volume)
+
+
+def faults(m):
+    """The error bit, and then a journal that does not replay, on the data
+    partition, on the root image and on the metal root: recovery's e2fsck, or
+    the fallback's for an image that is refused, mends each once, with nobody
+    there, and no saved file is lost."""
+    def metal(line):
+        return shell(m, line)
+
+    def fallback():
+        """Switch off, with the metal root to start next."""
+        m.do("bootctl trial fallback")
+        m.off()
+
+    m.install()
+    m.do("for i in $(seq 2000); do echo \"line $i\"; done > /data%s; "
+         "cp /data%s /etc/saved" % (SAVED, SAVED))
+    m.off()
+    # The bit on both of the system's volumes: they are written all the same,
+    # and the next restart goes through recovery.
+    part = m.get_data()
+    change_image(m, part, erred)
+    erred(part)
+    m.put_data(part)
+    m.start()
+    m.up("g1", never="init: e2fsck")
+    if AGAIN not in m.do("tool healthy"):
+        raise Failed("the check was not armed")
+    m.reboot()
+    mended(m, lambda: m.up("g1", never="ext2: check|init: e2fsck"), VOLUMES, "[01]")
+    if AGAIN in m.do("tool healthy"):
+        raise Failed("the check was armed for a mended volume")
+    whole(m, m.do, "/data")
+    # The bit on the metal root, whose init arms the check.
+    fallback()
+    erred(m.root())
+    m.start()
+    m.expect(AGAIN, never="init: e2fsck")
+    m.login()
+    m.type("reboot")
+    mended(m, lambda: m.up("g1", never="ext2: check|init: e2fsck"), ["/dev/disk0p3"], "[01]")
+    m.healthy("g1")
+    m.off()
+    # A journal that does not replay, on the data partition, which is refused.
+    part = m.get_data()
+    unreplayed(m, part, m.kind)
+    m.put_data(part)
+    m.start()
+    m.expect("root image did not come up; restarting")
+    m.expect("init: fsck: /dev/disk0p5 for /data: refused and with its journal not replayed")
+    m.expect("init: fsck: restarting into recovery's e2fsck -p")
+    m.expect("init: e2fsck: /dev/disk0p5: status 1\n")
+    m.expect("init: e2fsck: .*: checked; restarting")
+    m.up("g1", never="init: e2fsck")
+    m.healthy("g1")
+    whole(m, m.do, "/data")
+    m.off()
+    # On the image, which the kernel refuses and the fallback mends.
+    part = m.get_data()
+    change_image(m, part, lambda image: unreplayed(m, image, m.kind))
+    m.put_data(part)
+    m.start()
+    m.expect("root image did not come up; restarting", never="nix-init: ")
+    m.expect("bootctl: return: /data%s is mended" % re.escape(IMAGE), never="init: e2fsck")
+    m.up("g1")
+    m.healthy("g1")
+    whole(m, m.do, "/data")
+    # On the metal root, which is then mounted without it and only read.
+    fallback()
+    unreplayed(m, m.root(), m.root_kind)
+    m.start()
+    m.expect("root: /dev/disk0p3: refused: -[0-9]+, with a journal to replay; read-only without it")
+    m.expect("init: fsck: /dev/disk0p3 on /: read-only and with its journal not replayed")
+    m.expect("init: fsck: restarting into recovery's e2fsck -p", never="login: ")
+    m.expect("init: e2fsck: /dev/disk0p3: status 1\n")
+    m.expect("init: e2fsck: .*: checked; restarting")
+    m.up("g1", never="init: e2fsck")
+    m.healthy("g1")
+    m.do("bootctl trial fallback")
+    m.reboot()
+    m.login(never="init: fsck|init: e2fsck")
+    if not re.search(r"(?m)^\S+ / %s rw" % m.root_kind, metal("cat /proc/mounts")):
+        raise Failed("the metal root is not writable")
+    m.type("poweroff")
+    m.qemu.wait()
+    run("e2fsck", "-fn", m.root())
+    fsck_clean(m)
+
+
+@volumes_of("ext3")
+def case_faults_ext3(m):
+    """Volumes of ext3 with the error bit set or an unusable journal are
+    mended with nobody there."""
+    faults(m)
+
+
+@volumes_of("ext4")
+def case_faults_ext4(m):
+    """Volumes of ext4 with the error bit set or a journal of a wrong checksum
+    are mended with nobody there."""
+    faults(m)
 
 
 def env_block(m):
@@ -1265,7 +1429,8 @@ def main(args):
     if [n for n in names if n not in cases]:
         print("usage: check.py [--keep] [--patient] [--list | CASE ...]", file=sys.stderr)
         return 2
-    kinds = {getattr(cases[name], "kind", "ext2") for name in names or cases} - {"ext2"}
+    plain = ("ext2", "ext2")
+    kinds = {getattr(cases[name], "kinds", plain)[1] for name in names or cases} - {"ext2"}
     for f in (BASE_DISK, NIX_INIT, BUSYBOX, BOOTCTL, E2FSCK, PASSWORD,
               *(METAL_ROOT + kind for kind in kinds)):
         if not os.path.exists(f):
@@ -1278,7 +1443,7 @@ def main(args):
         m = None
         begun = time.monotonic()
         try:
-            m = Machine(work, silence, getattr(cases[name], "kind", "ext2"))
+            m = Machine(work, silence, *getattr(cases[name], "kinds", plain))
             cases[name](m)
         except Failed as e:
             why = str(e)
