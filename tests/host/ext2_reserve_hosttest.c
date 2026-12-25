@@ -5,9 +5,9 @@
  * what the batch and the allocators read and write under their locks,
  * `em->batch` and the groups'; and that a
  * change of a file is admitted only once it has the file's lock; a sync
- * between an inode encode and store, and an interrupt at its odd size count;
- * and a loop device's write, which a SIGKILL pending for its caller does not
- * end.
+ * between an inode encode and store, an interrupt at its odd size count, and
+ * a change of the owner while a drain encodes the inode; and a loop device's
+ * write, which a SIGKILL pending for its caller does not end.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/fs/sleeplock.c rach2/sys/fs/ext2xattr.c
@@ -34,6 +34,7 @@
 #include "proc/tgroup.h"
 
 static unsigned int row_xchg(volatile unsigned int *p, unsigned int value);
+static void row_barrier(void);
 #include "fs/ext2.c"
 #include "fs/ext2_alloc.c"
 #include "fs/ext2_batch.c"
@@ -43,6 +44,8 @@ static unsigned int row_xchg(volatile unsigned int *p, unsigned int value);
 #include "fs/ext2_fresh.c"
 #include "fs/ext2_admit.c"
 #define arch_atomic_xchg row_xchg
+#undef k_barrier
+#define k_barrier() row_barrier()
 #include "fs/ext2_inode.c"
 #undef arch_atomic_xchg
 #include "fs/ext2_journal.c"
@@ -103,6 +106,12 @@ static uint8_t durable_table[4096];
  * ever on an odd sequence. An unsafe attempt is counted in its place. */
 static int irq_on = 1, size_irq, irq_pending, irq_blocked, irq_readers;
 static uint64_t irq_size;
+
+/* The barriers still to pass, in ext2_inode.c and the files after it, before
+ * another process changes the mode, the owner and the group of the file to
+ * `rights_new`; 0 for no change to come. */
+static int rights_in;
+static const struct vfs_stat rights_new = {.mode = 0600, .uid = 0x30007, .gid = 0x40008};
 
 /* The cache model's state: whether each block is missing from the cache, and
  * how many more reads leave it missing; the misses plans met; whether each
@@ -1720,6 +1729,57 @@ static void inode_store_sync_row(void)
     table_tracking = 0;
 }
 
+/** The compiler barrier, where a reader without the node's lock may meet a
+ * change: the armed one is made here, whole, as `ext2_setattr` on another
+ * processor makes it. */
+static void row_barrier(void)
+{
+    __asm__ __volatile__("" : : : "memory");
+    if (rights_in > 0 && --rights_in == 0) {
+        ext2_node_rights_set(&file, VFS_SET_MODE | VFS_SET_UID | VFS_SET_GID, &rights_new);
+    }
+}
+
+/** Whether the slot of the file in the cached inode table has the permission
+ * bits, the owner and the group of `st`. */
+static int slot_has_rights(const struct vfs_stat *st)
+{
+    const uint8_t *raw = disk[4] + ((uint32_t)ext2_inode_offset(&volume, file.ino) & 4095u);
+
+    return ext2_le16(raw) == (S_IFREG_ | st->mode) &&
+           (ext2_le16(raw + 2) | ext2_le16(raw + 120) << 16) == st->uid &&
+           (ext2_le16(raw + 24) | ext2_le16(raw + 122) << 16) == st->gid;
+}
+
+/** Change the mode, the owner and the group of a file the batch holds at each
+ * barrier in turn of the drain that encodes it, which has no lock of the
+ * file: the table block gets all of the change or none, and the change's own
+ * store, which follows the drain, puts the new ones there. */
+static void drain_rights_row(void)
+{
+    static const struct vfs_stat old = {.mode = 0640, .uid = 0x10005, .gid = 0x20006};
+    int at, came, met = 0;
+
+    for (at = 1, came = 1; came; at++) {
+        reset(56);
+        ext2_node_rights_set(&file, VFS_SET_MODE | VFS_SET_UID | VFS_SET_GID, &old);
+        check(ext2_write(&mount, &file, payload, 4096, 0) == 4096 && batch.count == 1,
+              "the batch holds the file");
+        rights_in = at;
+        check(ext2_writeback_drain(&volume) == 0 && batch.count == 0, "the drain writes it out");
+        came = rights_in == 0;
+        rights_in = 0;
+        met += slot_has_rights(&rights_new);
+        check(slot_has_rights(&old) || slot_has_rights(&rights_new),
+              "a drain beside a change of the owner encodes all of the change or none");
+        ext2_node_lock(&file);
+        check(ext2_inode_store(&volume, &file) == 0 && slot_has_rights(came ? &rights_new : &old),
+              "and the store that ends the change has the table block follow");
+        ext2_node_unlock(&file);
+    }
+    check(met > 0 && at > 3, "the change came before the drain's look and after it");
+}
+
 /** Force a device interrupt at the odd size sequence, with interrupts
  * initially on and off; only the even sequence may restore admission. */
 static void inode_size_irq_row(void)
@@ -1808,6 +1868,10 @@ int main(int argc, char **argv)
         pressure_row();
         return failures != 0;
     }
+    if (argc == 2 && strcmp(argv[1], "--rights-only") == 0) {
+        drain_rights_row();
+        return failures != 0;
+    }
     boundary_rows();
     existing_rows();
     reservation_rows();
@@ -1822,12 +1886,14 @@ int main(int argc, char **argv)
     admission_rows();
     inode_store_sync_row();
     inode_size_irq_row();
+    drain_rights_row();
     killed_rows();
     device_reserve_rows();
     if (!failures) {
         printf("ext2-reserve-hosttest: result: pass: boundaries, reservation quotas, plans and "
-               "frees under their locks, admission, inode stores, size interrupts and a loop "
-               "device's write with SIGKILL pending and into the reserved blocks\n");
+               "frees under their locks, admission, inode stores, size interrupts, a change of the "
+               "owner beside a drain and a loop device's write with SIGKILL pending and into the "
+               "reserved blocks\n");
     }
     return failures != 0;
 }

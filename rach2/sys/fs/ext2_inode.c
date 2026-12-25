@@ -164,7 +164,7 @@ int ext2_node_hold_live(struct ext2_node *n)
 }
 
 /** Begin a change of `n`, whose lock the caller holds, that a reader without
- * the lock must see whole (`node_wide`, `ext2_walk_attrs`): `n->seq` is odd
+ * the lock must see whole (`node_wide`, `node_rights_read`): `n->seq` is odd
  * until `node_seq_end`, as Linux's `i_size_write` keeps a sequence around the
  * size of a 32-bit kernel (include/linux/fs.h:976-981). Interrupts stay off
  * while the count is odd, since a reader spins until it is even. The interrupt
@@ -227,7 +227,7 @@ void ext2_node_size_batch(struct ext2_node *n, uint64_t size)
  * Set those of the mode's permission bits, the owner and the group of `n`,
  * whose lock the caller holds, that `what` selects (VFS_SET_ bits) from `st`,
  * and mark the node (`ext2_node_dirty`). A reader without the lock sees all of
- * the change or none (`ext2_walk_attrs`): a chown of a set-id program clears
+ * the change or none (`node_rights_read`): a chown of a set-id program clears
  * the bit and gives the file to its new owner, and an exec that saw the old
  * mode with the new owner would run it as that owner. Linux reads the three
  * under the inode's lock there (`bprm_fill_uid`, fs/exec.c).
@@ -274,6 +274,25 @@ static uint64_t node_wide(const struct ext2_node *n, const uint64_t *wide)
         value = *(const volatile uint64_t *)wide;
     } while (node_seq_passed(n, at));
     return value;
+}
+
+/* The type and permission bits, the owner and the group of a node. */
+struct node_rights {
+    uint32_t mode, uid, gid;
+};
+
+/** Read into `r` the mode, the owner and the group of `n` as one change left
+ * them (`ext2_node_rights_set`), without its lock. */
+static void node_rights_read(const struct ext2_node *n, struct node_rights *r)
+{
+    uint32_t at;
+
+    do {
+        at = node_seq_read(n);
+        r->mode = n->mode;
+        r->uid = n->uid;
+        r->gid = n->gid;
+    } while (node_seq_passed(n, at));
 }
 
 /** A new node for `em`, zeroed, N_LOADING and held once by the caller,
@@ -1439,18 +1458,16 @@ int ext2_put_writes_nothing(const struct vfs_mount *mnt, const void *node)
 /** Read the held inode's type, permissions, owner IDs and the flags lsattr
  * sees, of which a regular file has no EXT2_PROJINHERIT_FL, for a path walk
  * and the guards of a change (`walk_attrs`), with no lock: the first three as
- * one change left them (`ext2_node_rights_set`). */
+ * one change left them (`node_rights_read`). */
 void ext2_walk_attrs(void *node, struct vfs_stat *st)
 {
     const struct ext2_node *n = node;
-    uint32_t at;
+    struct node_rights r;
 
-    do {
-        at = node_seq_read(n);
-        st->mode = n->mode;
-        st->uid = n->uid;
-        st->gid = n->gid;
-    } while (node_seq_passed(n, at));
+    node_rights_read(n, &r);
+    st->mode = r.mode;
+    st->uid = r.uid;
+    st->gid = r.gid;
     st->flags = n->flags & EXT2_FL_USER_VISIBLE;
     if ((st->mode & S_IFMT_) == S_IFREG_) {
         st->flags &= ~EXT2_PROJINHERIT_FL;
@@ -1720,26 +1737,31 @@ static int large_file_flag(struct ext2_mount *em)
  * other bytes as they are; the deletion time is cleared, or has the next
  * orphan's number for a file on that list (`ext2_orphan_next`). On a volume of
  * large inodes `raw` has EXT2_LARGE bytes or more, and the extra size and the
- * extra fields it covers are written too. The size and the blocks are read
- * whole (`node_wide`), since a drain encodes a node another process may be
- * resizing under its own lock.
+ * extra fields it covers are written too. A drain encodes a node that another
+ * process may be changing under the node's lock, so the size and the blocks are
+ * each read whole (`node_wide`), and the mode, the owner and the group as one
+ * change left them (`node_rights_read`). The times are read a word at a time,
+ * as Linux's `__ext2_write_inode` reads them: whoever changes them stores the
+ * node again once the drain has ended (`ext2_writeback_keeps`).
  */
 static void inode_encode(struct ext2_mount *em, const struct ext2_node *n, uint8_t *raw)
 {
     uint64_t size = node_wide(n, &n->size);
+    struct node_rights r;
     int i;
 
+    node_rights_read(n, &r);
     if (n->fresh && n->fresh->size < size) {
         size = n->fresh->size;
     }
-    LE16_PUT(raw + 0, n->mode);
-    LE16_PUT(raw + 2, n->uid & 0xFFFFu);
+    LE16_PUT(raw + 0, r.mode);
+    LE16_PUT(raw + 2, r.uid & 0xFFFFu);
     LE32_PUT(raw + 4, (uint32_t)size);
     time_put(n, raw, 8, EXT2_ATIME_EXTRA, n->atime);
     time_put(n, raw, 12, EXT2_CTIME_EXTRA, n->ctime);
     time_put(n, raw, 16, EXT2_MTIME_EXTRA, n->mtime);
     LE32_PUT(raw + 20, ext2_orphan_next(em, n->ino)); /* i_dtime, which a live inode has none of */
-    LE16_PUT(raw + 24, n->gid & 0xFFFFu);
+    LE16_PUT(raw + 24, r.gid & 0xFFFFu);
     LE16_PUT(raw + 26, n->nlink);
     blocks_put(em, n, raw);
     LE32_PUT(raw + 32, n->flags);
@@ -1751,9 +1773,9 @@ static void inode_encode(struct ext2_mount *em, const struct ext2_node *n, uint8
     if (em->incompat & EXT2_INCOMPAT_64BIT) {
         LE16_PUT(raw + EXT2_ACL_HIGH, (uint32_t)(n->file_acl >> 32));
     }
-    LE16_PUT(raw + 120, (n->uid >> 16) & 0xFFFFu);
-    LE16_PUT(raw + 122, (n->gid >> 16) & 0xFFFFu);
-    if ((n->mode & S_IFMT_) == S_IFREG_) {
+    LE16_PUT(raw + 120, (r.uid >> 16) & 0xFFFFu);
+    LE16_PUT(raw + 122, (r.gid >> 16) & 0xFFFFu);
+    if ((r.mode & S_IFMT_) == S_IFREG_) {
         LE32_PUT(raw + 108, (uint32_t)(size >> 32));
     }
     if (em->inode_size > EXT2_GOOD_OLD) {
