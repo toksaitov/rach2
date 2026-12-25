@@ -1886,7 +1886,6 @@ static int check_tree(struct ext2_check *c)
         }
     }
     if (rc == 0) {
-        seen_set(c, EXT2_ROOT_INO); /* not below first_ino on every volume */
         rc = ext2_inode_check_load(em, EXT2_ROOT_INO, &c->node[0]);
     }
     if (rc == 0) {

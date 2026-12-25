@@ -62,10 +62,10 @@
  *   list neither it nor a mount goes by any more.
  *
  * The groups run alone with --NAME-only: life, life-orphan, again, replay,
- * held, late, near, moved, taken, memory, abort, ends, half, options, and of
- * volumes with the features of ext4 four, four-list, four-small, each, tail,
- * busy and sums, and far on sparse ones of nearly 16 TiB and of more. The test
- * includes no hosted header, as ext2_hosttest.c does not.
+ * held, late, near, moved, taken, first, memory, abort, ends, half, options,
+ * and of volumes with the features of ext4 four, four-list, four-small, each,
+ * tail, busy and sums, and far on sparse ones of nearly 16 TiB and of more. The
+ * test includes no hosted header, as ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/block/disk.h"
 #include "../../rach2/sys/fs/ext2.h"
@@ -1968,6 +1968,31 @@ static void taken_rows(void)
     free(stopped);
 }
 
+/** A volume whose superblock has files begin at the root's inode, which is then
+ * named as an orphan of no bytes: the mount is refused before a byte of the
+ * disk changes, and does not cut the root directory. */
+static void first_rows(void)
+{
+    uint8_t *made = volume_make(&shapes[0]);
+    int rc;
+
+    row = "first";
+    step = "files that begin at the root";
+    wr32(made + SB + 84, 2);
+    wr32(made + SB + 232, 2);
+    wr32(v_inode(made, 2) + 4, 0);
+    disk_load(made);
+    rc = volume_mount(&vfs_ext3_type, 0, "");
+    check(rc == -EINVAL && strstr(records, "refused: counts") != 0, "the mount: %d: %.300s", rc,
+          records);
+    if (rc == 0) {
+        (void)volume_unmount();
+    }
+    check(memcmp(disk, made, disk_bytes) == 0, "the mount has written");
+    check(v_map(disk, 2, 0) != 0, "the root directory has lost its block");
+    free(made);
+}
+
 static int ended_late; /* the pairs of a replay's writes that ended in the other order */
 
 /** The writes of the replay the row has on record, up to its first flush: in
@@ -2754,6 +2779,7 @@ int main(int argc, char **argv)
                   {"--near-only", near_rows},
                   {"--moved-only", moved_rows},
                   {"--taken-only", taken_rows},
+                  {"--first-only", first_rows},
                   {"--memory-only", memory_rows},
                   {"--abort-only", abort_rows},
                   {"--ends-only", ends_rows},

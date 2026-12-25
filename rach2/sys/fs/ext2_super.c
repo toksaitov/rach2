@@ -1256,7 +1256,7 @@ static void numbers_take(struct ext2_mount *em, const uint8_t *sb)
     em->bpg = ext2_le32(sb + 32);
     em->ipg = ext2_le32(sb + 40);
     em->inode_size = 128;
-    em->first_ino = 11;
+    em->first_ino = EXT2_FIRST_INO;
     em->desc_size = 32;
     em->compat = em->incompat = em->ro_compat = 0;
     em->reserved_gdt = em->cluster_shift = em->journal_ino = em->orphan_ino = 0;
@@ -1315,7 +1315,7 @@ static int numbers_judge(struct ext2_mount *em)
     }
     if (em->blocks <= em->first_data || em->bpg == 0 || em->ipg == 0 || em->inodes == 0 ||
         em->bpg > (em->block_size * 8) << em->cluster_shift || em->ipg > em->block_size * 8 ||
-        em->first_ino < 2 || em->first_ino > em->inodes) {
+        em->first_ino < EXT2_FIRST_INO || em->first_ino > em->inodes) {
         return refuse("counts");
     }
     if (em->blocks > (em->dev->sector_count * (uint64_t)em->dev->sector_size) >> em->block_shift) {

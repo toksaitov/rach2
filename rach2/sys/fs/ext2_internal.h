@@ -302,6 +302,11 @@ struct ext2_gd_page {
 #define EXT2_ZONE_TABLE 0u
 #define EXT2_RESIZE_INO 7u
 
+/* The first inode a file may have on a volume of revision 0. Those below it,
+ * the root's among them, are the volume's own, and a superblock of revision 1
+ * may name a later one alone, as in Linux's ext4. */
+#define EXT2_FIRST_INO 11u
+
 /* A time of an inode: seconds, and nanoseconds where the inode keeps them. */
 struct ext2_time {
     int64_t sec;
