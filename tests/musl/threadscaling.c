@@ -140,6 +140,21 @@ static int selections(unsigned int n)
     return failed ? -1 : 0;
 }
 
+/** The most regions the searches for n threads' stacks may look at. Each search
+ * climbs from the highest region to the root of the address space's AVL tree
+ * and comes down to a hole, so it looks at no more than twice the tree's
+ * height, which is under 3/2 of the logarithm of the regions: a stack and its
+ * guard for each thread, and fewer than 64 others. */
+static uint32_t gap_bound(unsigned int n)
+{
+    unsigned int log = 0;
+
+    while ((1u << log) < 2u * n + 64u) {
+        log++;
+    }
+    return (3u * log + 1u) * n + 64u;
+}
+
 /** Count process and VMA work with n blocked threads, then the selection work
  * beside them (`selections`). Release and join all created threads on success
  * or failure. Name each failure on stderr. Return -1 when creation, joining or
@@ -185,7 +200,7 @@ static int batch(unsigned int n)
         uids = after[UID_STEPS] - before[UID_STEPS];
         gaps = after[GAP_STEPS] - before[GAP_STEPS];
         printf("threadscaling: held %u: pid %u uid %u gaps %u\n", made, pids, uids, gaps);
-        if (pids > 32u * n + 64u || uids > 8u * n + 64u || gaps > 8u * n + 64u) {
+        if (pids > 32u * n + 64u || uids > 8u * n + 64u || gaps > gap_bound(n)) {
             fprintf(stderr, "threadscaling: held %u: process or gap work over the bound\n", n);
             failed = 1;
         }
