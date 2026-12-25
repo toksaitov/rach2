@@ -36,7 +36,9 @@
 # tested system's for the user test's C project and the memory acceptance's
 # load. The host has none of them and no build compiles the program, so no
 # command of the host describes it; such a source passes when the script or
-# Readme named for its directory below compiles it.
+# Readme named for its directory below compiles it. So do the machine's half
+# of the move of a volume to ext4 and the two programs of its rehearsal, which
+# the move's own scripts compile when they run.
 #
 # The Windows scenario actor uses the native host preparation adapter.
 # The native mandoc build copies its entry and mapping adapter to
@@ -174,6 +176,13 @@ guest() {
             # Built on the tested machine by the memory acceptance's setup.
             # shellcheck disable=SC2016 # the script's own words, unexpanded
             grep -qF '"$cc" -O2 -o "$ML" "$DIR/memload.c"' tools/lenovo/memaccept/target.sh ;;
+        tools/lenovo/ext4move/volpeer.c)
+            # Built against the tree's musl for the machine that is moved.
+            # shellcheck disable=SC2016 # the script's own words, unexpanded
+            grep -qF '"$here/volpeer.c"' tools/lenovo/ext4move/mkpeer.sh ;;
+        tools/lenovo/ext4move/prove/*.c)
+            # Built where the move is rehearsed, by the program that cuts it.
+            grep -qF "{HERE}/$base" tools/lenovo/ext4move/prove/cuts.py ;;
         *) return 1 ;;
     esac
 }
