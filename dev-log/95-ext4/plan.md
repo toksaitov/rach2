@@ -552,6 +552,7 @@ Files and disks:
 | A loop device over a volume that had failed could not be detached, so that the volume stayed mounted until the next start | The detach goes on, and the failure is in the log | `3ab717acb9` |
 | In a virtual machine whose disk had stopped answering, a page of memory could in a rare moment be written over after another program had been given it | A read or a write that is given up returns only once the disk is stopped | `cd25f59e97` |
 | An `fsync` through an overlay could report an old error again at each call | Each open file hears of an error once | `3a6271e7dc` |
+| After a read of the disk had failed at a change of an open file, a loss of power could leave blocks written to that file later with what the disk had held there before | The file's inode waits for its data, as any other file's does | `5b0d4d4619` |
 | Files written to a volume in a loop device just after it was mounted could be gone at the next mount | A mount that is refused has let go of the device before another can begin | `156478ccbc` |
 | The end of an image written to a USB stick from recovery could be missing after an `fsync`, or after a power off with no `fsync` | Both wait until the stick has the data on its medium | `c2a2108a03`, `a4abd2b5cd` |
 | On a volume without a journal that was mounted with `sync`, a write to a file was answered while its bytes were in memory alone | The write waits until the disk has them on its medium | `2b90ed0523` |
