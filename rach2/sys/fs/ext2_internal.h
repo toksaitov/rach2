@@ -1318,6 +1318,8 @@ int ext2_data_block_ok(const struct ext2_mount *em, ext2_blk_t b);
 int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const void *src,
                      uint32_t len, int sync);
 int ext2_write_bytes(struct ext2_mount *em, uint64_t off, const void *src, uint32_t len, int sync);
+int ext2_write_headed(struct ext2_mount *em, uint64_t off, const void *head, uint32_t len,
+                      int sync);
 void ext2_data_mark(const struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t len,
                     uint32_t owner);
 int ext2_write_unnamed(struct ext2_mount *em, uint64_t off, const void *src, uint32_t len,

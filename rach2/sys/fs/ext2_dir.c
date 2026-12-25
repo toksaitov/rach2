@@ -1381,13 +1381,14 @@ static int dirent_split(struct ext2_mount *em, const struct ext2_node *d, uint64
 
 /**
  * Write the new block at byte `off` of the volume, a directory's or a
- * symlink's target's, zeroed, with `head`, its first `len` bytes, over the
- * zeros, and on a mount that writes back keep it before what names it, as
- * `how` says (`ext2_dir_commit`): DIR_ORDER when the inode names it, whose
- * table block the operation changes next, and DIR_NOW when a pointer block
- * does, since a pointer block's rules (`bcache_dirty_pointer`) do not wait
- * for a directory's entries and the block is in place there already. The
- * zeros take no
+ * symlink's target's, `head`, its first `len` bytes, and zeros behind it, and
+ * on a mount that writes back keep it before what names it, as `how` says
+ * (`ext2_dir_commit`): DIR_ORDER when the inode names it, whose table block
+ * the operation changes next, and DIR_NOW when a pointer block does, since a
+ * pointer block's rules (`bcache_dirty_pointer`) do not wait for a directory's
+ * entries. That pointer may be on the device by now, over the empty entry
+ * `map_zero` has written there, so the block changes in one step
+ * (`ext2_write_headed`) and no stop leaves it zeros alone. The write takes no
  * `after` mark: a block freed and taken again cannot be overwritten on the
  * medium while an old pointer there still names it, since the allocator
  * sets no bit in a bitmap block that holds a free's cleared bits not yet
@@ -1399,15 +1400,9 @@ static int dirent_split(struct ext2_mount *em, const struct ext2_node *d, uint64
 int ext2_shared_block_new(struct ext2_mount *em, uint64_t off, const void *head, uint32_t len,
                           int how)
 {
-    int rc = ext2_write_bytes(em, off, 0, em->block_size, 0);
+    int rc = ext2_write_headed(em, off, head, len, WRITE_THROUGH | WRITE_KIND(READ_DATA));
 
-    if (rc == 0) {
-        rc = ext2_write_bytes(em, off, head, len, WRITE_THROUGH | WRITE_KIND(READ_DATA));
-    }
-    if (rc == 0) {
-        rc = ext2_dir_commit(em, off, em->block_size, how);
-    }
-    return rc;
+    return rc != 0 ? rc : ext2_dir_commit(em, off, em->block_size, how);
 }
 
 /** Encode at `head` the first 8 bytes of a directory's block without a name,
