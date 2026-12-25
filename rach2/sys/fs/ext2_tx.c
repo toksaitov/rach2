@@ -287,7 +287,7 @@ int ext2_tx_dirty(struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t l
  * `ext4_free_blocks` judges a number before `ext4_forget`: the changes other
  * files have there would be lost, from this transaction and from a replay of
  * older ones. The free that follows refuses it and reports it. 0, also then and
- * without a journal; -EFBIG for a number no pointer holds; or -errno.
+ * without a journal, or -errno.
  */
 int ext2_tx_forget(struct ext2_mount *em, ext2_blk_t blk)
 {
@@ -300,9 +300,6 @@ int ext2_tx_forget(struct ext2_mount *em, ext2_blk_t blk)
     tx = tx_need(em, "the release of a block");
     if (!tx) {
         return -EIO;
-    }
-    if (blk > 0xFFFFFFFFu) {
-        return -EFBIG;
     }
     if (!ext2_data_block_ok(em, blk)) {
         return 0;

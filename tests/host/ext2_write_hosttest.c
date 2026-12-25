@@ -2268,7 +2268,7 @@ static void turn_rows(void)
 }
 
 /* The blocks taken from those that a volume keeps for the nodes of trees. */
-static uint32_t room_taken[1024];
+static ext2_blk_t room_taken[1024];
 static uint32_t room_count;
 
 /** Take every block kept for nodes, or with `back` give them back, in a handle

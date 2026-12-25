@@ -730,42 +730,25 @@ static void map_slot_set(struct ext2_node *n, uint32_t index, struct map_slot *s
     s->block = b;
 }
 
-/** `ext2_map_alloc` of a file with an extent tree, in the caller's handle. */
-static int map_alloc_tree(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_t *out,
-                          int *fresh)
-{
-    struct ext2_run run;
-    int rc = ext4_extent_map(em, n, index, 1, EXT2_MAP_TAKE, &run);
-
-    if (rc == 0) {
-        rc = ext2_blk32(run.phys, out);
-    }
-    if (rc == 0 && (run.state & EXT2_RUN_NEW)) {
-        *fresh = 1;
-        rc = (n->mode & S_IFMT_) == S_IFDIR_ ? map_zero(em, n, *out, 0) : 0;
-    }
-    return rc;
-}
-
 /**
- * The block for data index `index` of `n`, allocated when missing, into `*out`,
- * with `*fresh` set for a new data block. A missing pointer block is allocated
- * and its zeros written before the pointer to it (`map_zero`), so that the
- * pointer cannot reach the disk over what the block held before; an inode that
- * has that pointer is stored at once. So is a new data block that a pointer
- * block names; one the inode names directly is the caller's to write, before it
- * stores the inode. A data block's pointer is written after the block is in the
- * bitmap, and a pointer block's after the block's zeros. Each pointer block is
- * marked at its level (`WRITE_LEVEL`), so that a mount that writes back keeps
- * that order too. A directory's blocks are shared, as its entries are, and a
- * regular file's are its own. `n->blocks` and the inode's own pointers change
- * in memory, each change marking the node, after a store of a new indirect
- * pointer that cleared the mark too (`ext2_node_blocks_add`,
- * `ext2_node_slot_set`); the caller stores the inode with them, and holds `n`'s
- * lock and not `em->batch`. A block taken that a failure leaves unnamed is
- * freed again and `n->blocks` lowered, in memory and with no store
- * (`map_branch`). 0, -EFBIG past the triple indirect's reach or what `i_blocks`
- * can count, -ENOSPC, -EIO for a block out of range, reported
+ * The block for data index `index` of `n`, a file with pointers, allocated when
+ * missing, into `*out`, with `*fresh` set for a new data block. A missing
+ * pointer block is allocated and its zeros written before the pointer to it
+ * (`map_zero`), so that the pointer cannot reach the disk over what the block
+ * held before; an inode that has that pointer is stored at once. So is a new
+ * data block that a pointer block names; one the inode names directly is the
+ * caller's to write, before it stores the inode. A data block's pointer is
+ * written after the block is in the bitmap, and a pointer block's after the
+ * block's zeros. Each pointer block is marked at its level (`WRITE_LEVEL`), so
+ * that a mount that writes back keeps that order too. A directory's blocks are
+ * shared, as its entries are, and a regular file's are its own. `n->blocks` and
+ * the inode's own pointers change in memory, each change marking the node,
+ * after a store of a new indirect pointer that cleared the mark too
+ * (`ext2_node_blocks_add`, `ext2_node_slot_set`); the caller stores the inode
+ * with them, and holds `n`'s lock and not `em->batch`. A block taken that a
+ * failure leaves unnamed is freed again and `n->blocks` lowered, in memory and
+ * with no store (`map_branch`). 0, -EFBIG past the triple indirect's reach or
+ * what `i_blocks` can count, -ENOSPC, -EIO for a block out of range, reported
  * (`ext2_zone_check`), or -errno.
  */
 int ext2_map_alloc(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_t *out,
@@ -778,9 +761,6 @@ int ext2_map_alloc(struct ext2_mount *em, struct ext2_node *n, uint32_t index, u
     int rc;
 
     *fresh = 0;
-    if (ext4_has_tree(em, n)) {
-        return map_alloc_tree(em, n, index, out, fresh);
-    }
     rc = map_reach(em, n, index, &s);
     if (rc != 0) {
         return rc;
@@ -889,49 +869,6 @@ int ext2_map_find(struct ext2_mount *em, const struct ext2_node *n, uint32_t ind
     return 0;
 }
 
-/** Whether block `b` of the volume is free and in the group of the block before
- * it, for a run that goes on there. */
-static int map_next_free(struct ext2_mount *em, ext2_blk_t b)
-{
-    uint32_t g, i, clear;
-    int rc;
-
-    if (b < em->first_data || b >= em->blocks) {
-        return 0;
-    }
-    g = ext2_group_of(em, b, &i);
-    if (i == 0) {
-        return 0;
-    }
-    clear = i + 1;
-    ext2_group_lock(em, g);
-    rc = ext2_bit_first_clear(em, g, EXT2_BLOCK_BITMAP, i, i + 1, &clear);
-    ext2_group_unlock(em, g);
-    return rc == 0 && clear == i;
-}
-
-int ext2_map_take(struct ext2_mount *em, ext2_blk_t hint, int there, uint32_t most, uint32_t *first)
-{
-    uint32_t count = 0, b;
-    int rc = 0;
-
-    while (count < most && ((count == 0 && !there) || map_next_free(em, hint))) {
-        rc = ext2_alloc_block(em, hint, &b);
-        if (rc != 0) {
-            break;
-        }
-        if (b != hint && (count > 0 || there)) {
-            ext2_block_unwind(em, b);
-            break;
-        }
-        if (count++ == 0) {
-            *first = b;
-        }
-        hint = (ext2_blk_t)b + 1;
-    }
-    return count > 0 ? (int)count : rc;
-}
-
 /**
  * Add to `run`, new blocks of `n`'s data from block `index` on, up to `most`
  * more and at most MAP_STEP that follow it on the volume, or for an empty run
@@ -945,15 +882,17 @@ static int map_step(struct ext2_mount *em, struct ext2_node *n, uint32_t index,
 {
     uint8_t raw[MAP_STEP * 4];
     ext2_blk_t hint = run->count ? run->phys + run->count : s->hint;
-    uint32_t next = 0, count, i = 0;
-    int rc = ext2_map_take(em, hint, run->count != 0, most < MAP_STEP ? most : MAP_STEP, &next);
+    ext2_blk_t next = 0;
+    uint32_t count, i = 0;
+    int rc = ext2_alloc_run(em, hint, EXT2_ALLOC_LOW | (run->count ? EXT2_ALLOC_HERE : 0),
+                            most < MAP_STEP ? most : MAP_STEP, &next);
 
     if (rc <= 0) {
         return rc;
     }
     count = (uint32_t)rc;
     do {
-        LE32_PUT(raw + i * 4, next + i);
+        LE32_PUT(raw + i * 4, (uint32_t)next + i);
     } while (++i < count);
     if (s->slot_at != 0) {
         rc = ext2_write_owned(em, n->ino, s->slot_at + (uint64_t)run->count * 4, raw, count * 4,
@@ -966,7 +905,7 @@ static int map_step(struct ext2_mount *em, struct ext2_node *n, uint32_t index,
         }
     } else {
         for (i = 0; i < count; i++) {
-            ext2_node_slot_set(n, &n->block[index + run->count + i], 0, next + i);
+            ext2_node_slot_set(n, &n->block[index + run->count + i], 0, (uint32_t)next + i);
         }
     }
     ext2_node_blocks_add(n, count * (em->block_size / 512));

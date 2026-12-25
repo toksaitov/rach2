@@ -446,7 +446,7 @@ struct tree_change {
     struct tree_path path;
     struct tree_edit edit; /* of the leaf, and then of the node above, in turn */
     uint32_t fresh;        /* the new blocks for nodes that are not used yet */
-    uint32_t blk[TREE_DEPTH + 1];
+    ext2_blk_t blk[TREE_DEPTH + 1];
     uint8_t *copy; /* room for a node as it was, or NULL when none splits */
     int gone;      /* the nodes that the change left without an entry */
     ext2_blk_t dead[TREE_DEPTH];
@@ -565,7 +565,7 @@ static int tree_leave(struct tree_change *c, ext2_blk_t blk, int use)
  * the change would be made in a node that it had emptied. 0 or -errno. */
 static int tree_block_take(struct tree_change *c, ext2_blk_t hint)
 {
-    uint32_t *blk = &c->blk[c->fresh];
+    ext2_blk_t *blk = &c->blk[c->fresh];
     int rc = ext2_alloc_node(c->em, hint, blk), level;
 
     if (rc != 0) {
@@ -574,8 +574,8 @@ static int tree_block_take(struct tree_change *c, ext2_blk_t hint)
     c->fresh++;
     for (level = 1; level <= c->path.depth; level++) {
         if (c->path.step[level].blk == *blk) {
-            klog(KLOG_WARN, "ext2", "inode %d: extent block %d is free in the bitmap",
-                 (int)c->n->ino, (int)*blk);
+            klog(KLOG_WARN, "ext2", "inode %d: extent block %lu is free in the bitmap",
+                 (int)c->n->ino, (unsigned long)*blk);
             ext2_mark_error(c->em);
             return -EIO;
         }
@@ -678,7 +678,7 @@ static void tree_fill(const struct tree_change *c, uint8_t *p, uint32_t from, ui
 static int tree_node_new(struct tree_change *c, uint32_t height, uint32_t from, uint32_t to,
                          uint8_t *raw)
 {
-    uint32_t blk = c->blk[--c->fresh];
+    ext2_blk_t blk = c->blk[--c->fresh];
     struct ext2_meta m;
     int rc = tree_get(c->em, c->n, blk, META_NEW, &m);
 
@@ -850,7 +850,7 @@ static void tree_keep(struct ext2_node *n, const struct tree_extent *e)
 /** Have the leave of the caller's handle for block `blk`, a new one of the
  * directory `n`, before the tree names it. The caller then holds it for its
  * names, which only an aborted journal refuses. 0 or -errno. */
-static int tree_leave_names(struct ext2_mount *em, const struct ext2_node *n, uint32_t blk)
+static int tree_leave_names(struct ext2_mount *em, const struct ext2_node *n, ext2_blk_t blk)
 {
     struct ext2_meta m;
     int rc = ext2_meta_get_node(em, META_DIR, n, blk, META_NEW, &m);
@@ -864,8 +864,8 @@ static int tree_leave_names(struct ext2_mount *em, const struct ext2_node *n, ui
 static int tree_take(struct ext2_mount *em, struct ext2_node *n, uint32_t index, int unwritten,
                      struct ext2_run *run)
 {
-    uint32_t most = run->count, room = ext2_node_blocks_room(em, n), first;
-    ext2_blk_t goal = 0;
+    uint32_t most = run->count, room = ext2_node_blocks_room(em, n);
+    ext2_blk_t goal = 0, first = 0;
     struct tree_change c;
     struct tree_extent e;
     int rc = tree_start(&c, em, n, index), names = (n->mode & S_IFMT_) == S_IFDIR_, got;
@@ -885,7 +885,7 @@ static int tree_take(struct ext2_mount *em, struct ext2_node *n, uint32_t index,
     if (most == 0) {
         return -EFBIG;
     }
-    got = ext2_map_take(em, goal, 0, most, &first);
+    got = ext2_alloc_run(em, goal, 0, most, &first);
     if (got < 0) {
         return got;
     }
@@ -896,7 +896,7 @@ static int tree_take(struct ext2_mount *em, struct ext2_node *n, uint32_t index,
     tree_edit_make(&c, &e, 1, 0);
     ext2_node_blocks_add(n, (uint32_t)got * (em->block_size / 512));
     rc = names ? tree_leave_names(em, n, first) : 0;
-    rc = rc == 0 ? tree_change(&c, (ext2_blk_t)first + (uint32_t)got) : rc;
+    rc = rc == 0 ? tree_change(&c, first + (uint32_t)got) : rc;
     if (rc != 0) {
         ext2_node_blocks_sub(n, (uint32_t)got * (em->block_size / 512));
         while (got > 0) {
