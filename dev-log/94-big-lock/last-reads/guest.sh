@@ -11,11 +11,13 @@
 # BESIDE a program of Python that runs beside each guest with its QMP socket.
 # SHARES=N gives each guest N directories by VIRTIOFSD, a virtiofsd, under the
 # tags share0 and on, at 00:10.0 and on, whose `file` holds the tag. KEEP=1 leaves
-# the disk of each guest, for its caller to look at and remove.
+# the disk of each guest, for its caller to look at and remove. A guest that
+# passes LIMIT is read into $W/r/PROG-TAG-KIND.stopped before it is ended.
 S=$(cd "$(dirname "$0")" && pwd)
 W=${W:-/tmp/last-reads}
 P=${PROGS:-$S}
-R=${SRC:-$(git -C "$S" rev-parse --show-toplevel)}
+top=$(git -C "$S" rev-parse --show-toplevel)
+R=${SRC:-$top}
 T=${TREE:-$R}
 MKE2FS=${MKE2FS:-/usr/sbin/mke2fs}
 prog=$1 tag=$2
@@ -46,7 +48,7 @@ run() {
     mix) bits=32 ;;
     dep) k=dep ;;
     esac
-    rm -f "$o.disk" && truncate -s 64M "$o.disk" && "$MKE2FS" -q -t ext2 -b 4096 -F "$o.disk"
+    rm -f "$o.disk" "$o.stopped" && truncate -s 64M "$o.disk" && "$MKE2FS" -q -t ext2 -b 4096 -F "$o.disk"
     qmp=
     [ -z "$BESIDE" ] || { qmp="-qmp unix:$o.qmp,server=on,wait=off"; python3 -I "$BESIDE" "$o.qmp" & }
     shares='' n=0
@@ -60,11 +62,11 @@ run() {
     done
     [ -z "$shares" ] || shares="-object memory-backend-memfd,id=mem,size=${MEM:-512}M,share=on -machine memory-backend=mem $shares"
     # shellcheck disable=SC2086
-    timeout "${LIMIT:-80}" $q -nodefaults -accel kvm -cpu max -smp "${CPUS:-4}" -m "${MEM:-512}" \
+    python3 "$top/tests/system/guest_limit.py" "${LIMIT:-80}" "$o.stopped" $q -nodefaults -accel kvm -cpu max -smp "${CPUS:-4}" -m "${MEM:-512}" \
         -kernel "$W/k/$tag$k" -append "$WORDS" -initrd "$W/r/$prog-$bits.root" \
         -drive "file=$o.disk,format=raw,if=virtio,cache=unsafe" $(printf %s "$DEVICES" | sed "s|@O@|$o|g") $shares $qmp \
         -vga none -display none -serial "file:$o.log" -no-reboot < /dev/null > "$o.qemu" 2>&1 ||
-        echo "guest: $prog on $tag, $1: qemu ended $?"
+        echo "guest: $prog on $tag, $1: qemu ended $?: $(tail -n 1 "$o.qemu")"
     tr -d '\r' < "$o.log" | grep -aE "^($prog|site|row|races)|panic:|lockdep:|BUG" > "$o"
     rm -rf "$o.qmp" "$o".d[0-9] "$o".s[0-9]*
     [ -n "$KEEP" ] || rm -f "$o.disk"

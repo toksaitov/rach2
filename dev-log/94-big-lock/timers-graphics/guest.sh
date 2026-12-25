@@ -1,7 +1,8 @@
 #!/bin/sh
 # guest.sh KERNEL PROGRAM OUT com1|none: PROGRAM as process 1 on KERNEL, with a
 # serial port or without. OUT gets what the program wrote to /out on its disk,
-# or to the console with com1. The disk is in TMPDIR and goes at the end.
+# or to the console with com1. The disk is in TMPDIR and goes at the end. A
+# guest that has not ended after 60 s is read into OUT.stopped.
 top=$(git rev-parse --show-toplevel)
 krffs=${KRFFS:-$top/build/krffs}
 t=$(mktemp -d "${TMPDIR:-/tmp}/guest.XXXXXX") || exit 1
@@ -15,7 +16,8 @@ com1) serial=file:$t/console ;;
 none) serial=none ;;
 *) echo "guest.sh: com1 or none" >&2; exit 2 ;;
 esac
-timeout 60 qemu-system-x86_64 -nodefaults -enable-kvm -cpu host -smp 4 -m 512 -kernel "$1" \
+python3 "$top/tests/system/guest_limit.py" 60 "$3.stopped" \
+    qemu-system-x86_64 -nodefaults -enable-kvm -cpu host -smp 4 -m 512 -kernel "$1" \
     -initrd "$t/root" -drive "file=$t/disk,format=raw,if=virtio" -serial "$serial" \
     -display none -no-reboot </dev/null || exit 1
 debugfs -R "cat /out" "$t/disk" 2>/dev/null >"$3"
