@@ -12,9 +12,11 @@
 struct ext2_mount;
 struct jbd2;
 
-/* The blocks the largest call of the driver changes in one handle, for
- * `bcache_journal_room`: a step of a release takes 58 (`PUNCH_ROOM`). */
-#define EXT2_LOG_CALL 64u
+/* The blocks the largest call of the driver takes in one handle, for
+ * `bcache_journal_room`: a rename that leaves a whiteout changes 69
+ * (`RENAME_ROOM`, `WHITEOUT_ROOM`), which take 72 of a log with blocks of
+ * 1 KiB. */
+#define EXT2_LOG_CALL 72u
 
 /* The most pages of 4 KiB that the replay's maps of the journal may take, and
  * as many again for its revokes (`struct jbd2_volume`): 8 MiB each, which keep

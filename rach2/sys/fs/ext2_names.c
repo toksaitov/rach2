@@ -229,6 +229,11 @@ struct ext2_new {
 #define WHITEOUT_ROOM (NEW_ROOM + ACLS_ROOM)                  /* beside RENAME_ROOM */
 #define EXCHANGE_ROOM (2 * EDIT_ROOM + 4) /* 4: each inode moved, and its `..` */
 
+/* The two largest are within what a mount asks the cache for, with the two
+ * descriptors and the commit block of a log with blocks of 1 KiB. */
+typedef char names_fit_a_call
+    [RENAME_ROOM + WHITEOUT_ROOM + 3 <= EXT2_LOG_CALL && MKDIR_ROOM + 3 <= EXT2_LOG_CALL ? 1 : -1];
+
 /**
  * End the handle `tx` of a change of names in directory `d`, whose lock the
  * caller holds, with `d` stored if it is not yet: one that grew for a name a
