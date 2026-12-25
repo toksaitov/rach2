@@ -156,8 +156,9 @@ struct block_device {
     int (*sync_owners)(void *arg, uint64_t blk, uint64_t *first, uint64_t *count);
     void *sync_last_arg;
     uint32_t sync_slot;
-    /* A `BLOCK_WRITE_THROUGH` disk answered a write without its flush, and
-     * no flush has reached the disk since. Set and cleared by its driver. */
+    /* A `BLOCK_WRITE_THROUGH` disk answered a write without its flush, or a
+     * USB stick any write, and no flush has reached the disk since. Set and
+     * cleared by its driver. */
     volatile int unflushed;
     /* The device stopped answering: every slot of the request pool it held
      * went through its deadline periods unanswered. Its waiters were

@@ -1267,8 +1267,12 @@ static void changed_medium_rows(void)
           served(0, make_request(0, 0, 0, page), 1) == -EIO && drops == 1);
 
     attach_units(1);
-    CHECK("a write is answered", write_after(0, 3, 0x5A, 0, 0) == 0);
-    CHECK("and flushed", served(0, make_request(0, 0, 0, page), 1) == 0);
+    CHECK("a stick that was only read has nothing to flush",
+          served(0, make_request(0, 0, 1, page), 0) == 0 && !msc_block_device(0)->unflushed);
+    CHECK("a write is answered, and is to be flushed",
+          write_after(0, 3, 0x5A, 0, 0) == 0 && msc_block_device(0)->unflushed);
+    CHECK("and flushed",
+          served(0, make_request(0, 0, 0, page), 1) == 0 && !msc_block_device(0)->unflushed);
     CHECK("and a restart after the flush loses nothing",
           write_after(0, 4, 0x5B, 1, 0x29) == 0 && drops == 0);
 

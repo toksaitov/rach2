@@ -153,11 +153,14 @@ struct disk *disk_of(block_device_t *dev);
 int disk_count(void);
 
 /**
- * Flush the cache of every disk that is present, one after another, before the
- * power goes, as Linux's `sd_shutdown` does (drivers/scsi/sd.c): the raw writes
- * of a stick that nobody synced may be in its cache alone. A flush that fails
- * is logged and the next disk taken; a disk that never answers costs the
- * deadline of its request. The caller is in a system call and holds no lock.
+ * Flush the cache of every disk that is present and has answered a write since
+ * its last flush (`unflushed`), one after another, before the power goes, as
+ * Linux's `sd_shutdown` does (drivers/scsi/sd.c): the raw writes of a stick
+ * that nobody synced may be in its cache alone. A flush that fails is logged
+ * and the next disk taken. A disk that no longer answers holds the machine up
+ * for two minutes at most, the deadline of its request, and one with nothing to
+ * flush, such as a stick that was only read, not at all. The caller is in a
+ * system call and holds no lock.
  */
 void disks_flush(void);
 

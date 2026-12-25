@@ -48,8 +48,9 @@ first and the root last, and marks it unmounted cleanly, as an unmount does;
 Linux's
 .Fn reboot
 writes nothing, and its callers sync and unmount first.
-After them it flushes the cache of every disk, so that what was written to a
-disk's node and never synced is on the medium.
+After them it flushes the cache of every disk written since its last flush, so
+that what was written to a disk's node and never synced is on the medium.
+A disk that no longer answers holds this up for two minutes at most.
 A file system with a writer still inside after ten seconds, or with a
 file removed but still open, is left marked in use, and its next writable
 mount checks it.

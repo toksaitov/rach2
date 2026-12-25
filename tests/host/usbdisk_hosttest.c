@@ -660,9 +660,10 @@ static void during_rows(void)
 }
 
 /**
- * Check the flush of a power off: every disk is flushed once, those after one
- * whose flush fails too, and a stick that was pulled, which a mount still
- * holds, is not asked.
+ * Check the flush of a power off: every disk with a write that no flush has
+ * followed is flushed once, those after one whose flush fails too, and neither
+ * a stick with none nor one that was pulled, which a mount still holds, is
+ * asked.
  */
 static void flush_rows(void)
 {
@@ -672,7 +673,11 @@ static void flush_rows(void)
     plug(0, 1);
     (void)usbdisk_service();
     disks_flush();
-    CHECK("a power off flushes every disk once", flushes[0] == 1 && flushes[1] == 1);
+    CHECK("a power off asks nothing of a disk with nothing to flush",
+          flushes[0] == 0 && flushes[1] == 0);
+    unit[0][0].unflushed = unit[0][1].unflushed = 1;
+    disks_flush();
+    CHECK("and flushes every other once", flushes[0] == 1 && flushes[1] == 1);
     flush_answer = -5;
     disks_flush();
     CHECK("and those after one that fails", flushes[0] == 2 && flushes[1] == 2);
@@ -684,6 +689,7 @@ static void flush_rows(void)
     CHECK("and none that has gone", disk_at(0) != 0 && flushes[0] == 2 && flushes[1] == 2);
     mount_holds = 0;
     (void)usbdisk_service();
+    unit[0][0].unflushed = unit[0][1].unflushed = 0;
 }
 
 /**

@@ -184,7 +184,6 @@ struct msc_lun {
     uint32_t block_size;
     int write_protect;
     int fixed;       /* its medium cannot be taken out, by INQUIRY's RMB bit */
-    int unflushed;   /* a write was answered since the last flush that ended well */
     int lost;        /* its medium is no longer the one it was published with
                       * (`unit_lost`): every request for it fails */
     char serial[64]; /* the unit's serial page, or empty when it has none */
@@ -1501,9 +1500,9 @@ static void serve_end(struct msc_device *m, int status)
     if (status == 0 && m->flushing) {
         m->flushes++;
         block_count_flush(); /* reported by /proc/disk beside the disk's own */
-        m->luns[m->lun].unflushed = 0;
+        m->luns[m->lun].block.unflushed = 0;
     } else if (status == 0 && m->request != 0 && m->request->write) {
-        m->luns[m->lun].unflushed = 1;
+        m->luns[m->lun].block.unflushed = 1;
     }
     m->flushing = 0;
     m->retried = 0;
@@ -1526,7 +1525,7 @@ static int medium_lost(const struct msc_device *m)
     if (asc == ASC_MEDIUM_CHANGED && !u->fixed) {
         return 1;
     }
-    return (asc == ASC_MEDIUM_CHANGED || asc == ASC_RESET) && u->unflushed;
+    return (asc == ASC_MEDIUM_CHANGED || asc == ASC_RESET) && u->block.unflushed;
 }
 
 /**

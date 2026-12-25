@@ -270,7 +270,7 @@ void disks_flush(void)
         block_device_t *dev = d && d->present ? d->dev : 0;
 
         disks_unlock(flags);
-        if (dev && block_flush(dev) != 0) {
+        if (dev && dev->unflushed && block_flush(dev) != 0) {
             klog(KLOG_WARN, "disk", "disk%d: the flush of its cache failed", n);
         }
     }
