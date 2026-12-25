@@ -698,6 +698,12 @@ int fd_entry_open(const fd_entry_t *e);
  * or -1 for none or no table; its table's lock is taken. */
 int fd_next_open(const struct process *p, int from);
 
+/** Mark each open descriptor of `table` from `first` to `last` close-on-exec,
+ * under the lock and with none held for the call, as Linux's
+ * `__range_cloexec`, so that a close by another sharer beside it ends the
+ * file. */
+void fd_set_cloexec(fd_table_t *table, uint32_t first, uint32_t last);
+
 /** Change the flags of `e`, a slot of `table`: clear `clear`, then set
  * `set`, under the lock, so that no close's mark is lost. */
 void fd_set_flags(fd_table_t *table, fd_entry_t *e, uint32_t clear, uint32_t set);

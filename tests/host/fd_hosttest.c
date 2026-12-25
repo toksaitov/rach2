@@ -1231,6 +1231,46 @@ static void count_takes(struct spinlock *lock)
 }
 
 /**
+ * `fd_set_cloexec` marks the open descriptors of its range alone, past the
+ * table's end too, in one take of the lock for each 1024, and holds none: a
+ * close by the other sharer during the call has the entry to release at once.
+ */
+static void a_range_is_marked_and_not_held(void)
+{
+    fd_entry_t *claimed = 0, taken;
+    fd_table_t *table;
+    int pending, last;
+
+    check(race_setup() == 0, "two sharers for the marks of a range");
+    table = race_second->fds;
+    pending = fd_alloc(table);
+    check(pending > race_fd && fd_table_fit(table, 4096) == 0, "a reservation and a large table");
+    host_spin_hook = count_takes;
+    table_takes = 0;
+    fd_set_cloexec(table, (uint32_t)race_fd, ~0u);
+    host_spin_hook = 0;
+    last = fd_table_cap(table) - race_fd;
+    check(table_takes == (last + 1023) / 1024, "each 1024 descriptors take the lock once");
+    check((fd_slot(table, race_fd)->flags & FD_FLAG_CLOEXEC) &&
+              !(fd_slot(table, FD_STDERR)->flags & FD_FLAG_CLOEXEC) &&
+              !(fd_slot(table, pending)->flags & FD_FLAG_CLOEXEC),
+          "the open descriptors of the range are marked, and no other");
+    fd_set_cloexec(table, 5000, ~0u);
+    fd_set_cloexec(table, FD_STDIN, FD_STDIN);
+    check((fd_slot(table, FD_STDIN)->flags & FD_FLAG_CLOEXEC) &&
+              !(fd_slot(table, FD_STDOUT)->flags & FD_FLAG_CLOEXEC),
+          "a range of one marks one, and one past the table none");
+    current_proc = race_first;
+    check(fd_close_take(table, race_fd, &taken, &claimed) == 1 && claimed == &taken,
+          "a close beside the marking call has the entry at once");
+    current_proc = race_second;
+    check(fd_holds_claim(pending + 1, &claimed) == -1, "the marking call has nothing to release");
+    fd_ofd_unref(taken.ofd);
+    fd_free(table, pending);
+    race_teardown("the marks of a range leave nothing allocated");
+}
+
+/**
  * An open takes the table's lock once, to reserve its number, and a close
  * once: the entry is then the caller's copy and the number free. An entry
  * another sharer's call holds stays in its slot, as `fd_close_claim` leaves it.
@@ -1896,6 +1936,7 @@ int main(void)
     lookup_races_close();
     numbers_given_back();
     open_and_close_take_the_lock_twice();
+    a_range_is_marked_and_not_held();
     lookup_races_dup2();
     lookup_holds_during_dup2();
     lookup_races_growth();

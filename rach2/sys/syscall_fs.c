@@ -8357,16 +8357,17 @@ void fd_holds_release(void)
  * `first` to `last`, or with CLOSE_RANGE_CLOEXEC marks each close-on-exec
  * instead; CLOSE_RANGE_UNSHARE first gives a caller that shares its table a
  * copy of its own. A number past the table is no descriptor. 0, or -EINVAL for
- * a flag it does not take or `first` past `last`, or -ENOMEM. Each entry is
- * held from its lookup (`fd_get`), so that one that another sharer closes or
- * replaces meanwhile stays until this call ends.
+ * a flag it does not take or `first` past `last`, or -ENOMEM. No descriptor is
+ * held for the call, as in Linux's, since another sharer's close of a held one
+ * answers 0 and leaves its file open until the call that holds it ends. One
+ * that such a close takes first is that close's.
  */
 long sys_close_range(isr_params_t *params)
 {
     uint32_t first = (uint32_t)SC_ARG(params, 0);
     uint32_t last = (uint32_t)SC_ARG(params, 1);
     uint32_t flags = (uint32_t)SC_ARG(params, 2);
-    uint32_t fd;
+    int fd;
 
     if ((flags & ~(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC)) != 0 || first > last) {
         return -EINVAL;
@@ -8374,14 +8375,13 @@ long sys_close_range(isr_params_t *params)
     if ((flags & CLOSE_RANGE_UNSHARE) && proc_files_unshare() != 0) {
         return -ENOMEM;
     }
-    for (fd = first; fd <= last && fd < (uint32_t)fd_table_cap(current_proc->fds); fd++) {
-        fd_entry_t *e = fd_get(current_proc->fds, (int)fd);
-
-        if (e && (flags & CLOSE_RANGE_CLOEXEC)) {
-            fd_set_flags(current_proc->fds, e, 0, FD_FLAG_CLOEXEC);
-        } else if (e) {
-            (void)close_fd((int)fd);
-        }
+    if (flags & CLOSE_RANGE_CLOEXEC) {
+        fd_set_cloexec(current_proc->fds, first, last);
+        return 0;
+    }
+    while ((fd = fd_next_open(current_proc, (int)first)) >= 0 && (uint32_t)fd <= last) {
+        (void)close_fd(fd);
+        first = (uint32_t)fd + 1;
     }
     return 0;
 }

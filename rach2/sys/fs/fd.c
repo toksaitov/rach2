@@ -2385,6 +2385,33 @@ int fd_next_open(const struct process *p, int from)
     return found;
 }
 
+/** The descriptors `fd_set_cloexec` looks at in one hold of the lock, with
+ * interrupts off. */
+#define CLOEXEC_BATCH 1024u
+
+void fd_set_cloexec(fd_table_t *table, uint32_t first, uint32_t last)
+{
+    uint32_t fd = first, end, flags;
+    int more = 1;
+
+    while (more) {
+        flags = fd_table_lock(table);
+        end = last < (uint32_t)table->cap ? last + 1 : (uint32_t)table->cap;
+        more = fd < end && end - fd > CLOEXEC_BATCH;
+        if (more) {
+            end = fd + CLOEXEC_BATCH;
+        }
+        for (; fd < end; fd++) {
+            fd_entry_t *e = fd_table_entry(table, (int)fd);
+
+            if (fd_entry_open(e)) {
+                e->flags |= FD_FLAG_CLOEXEC;
+            }
+        }
+        fd_table_unlock(table, flags);
+    }
+}
+
 void fd_set_flags(fd_table_t *table, fd_entry_t *e, uint32_t clear, uint32_t set)
 {
     uint32_t flags = fd_table_lock(table);
