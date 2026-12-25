@@ -7,7 +7,6 @@ import bisect
 import os
 import re
 import struct
-import subprocess
 
 import replay
 import volume
@@ -537,13 +536,16 @@ class Upon(Files):
             os.unlink(path)
 
     def inner(self, path, cut):
-        """The faults of the inner volume, whose bytes are the file `path`."""
-        for how in (["-y", "-E", "journal_only"], ["-fp"], ["-fn"]):
-            p = subprocess.run(["e2fsck"] + how + [path], stdin=subprocess.DEVNULL,
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
-            if p.returncode not in ((0,) if how == ["-fn"] else (0, 1)):
-                return ["the inner volume: e2fsck %s exits %d: %s"
-                        % (how[0], p.returncode, p.stdout.decode("latin-1").strip()[-200:])]
+        """The faults of the inner volume, whose bytes are the file `path`.
+        e2fsck's replay ends the orphans too, so that none is left."""
+        status, said = volume.tool("e2fsck", "-y", "-E", "journal_only", path)
+        faults = ["the replay: " + line for line in said.splitlines()
+                  if not (volume.QUIET.fullmatch(line) or volume.ORPHAN.fullmatch(line))]
+        if status not in (0, 1):
+            faults.append("the replay exits %d" % status)
+        faults += volume.mended(path, ())
+        if faults:
+            return ["the inner volume: " + x for x in faults]
         with open(path, "rb") as f:
             img = f.read()
         reader = volume.Reader(img, volume.Volume(img), self.run.group, zeroed=self.zeroed)

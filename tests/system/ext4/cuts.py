@@ -107,17 +107,6 @@ BESIDE = dict(FREE, s_free_blocks_count=(12, 4), s_free_inodes_count=(16, 4), s_
               s_mnt_count=(52, 2), s_state=(58, 2), s_feature_incompat=(96, 4),
               s_feature_ro_compat=(100, 4), s_last_mounted=(136, 64),
               s_free_blocks_hi=(344, 4), s_mtime_hi=(629, 1))
-# The lines of e2fsck that say no fault, and those that end an orphan. The
-# clock of a guest begins at a whole second and may be ahead of the host's by
-# less than one, so that a mount just made lies in the future.
-QUIET = re.compile(r"|e2fsck 1\..*|Pass \d.*|\S+: recovering journal|"
-                   r"Superblock last (?:mount|write) time is in the future\.|"
-                   r"\t\(by less than a day, .*\)|"
-                   r"\S+: \d+/\d+ files \(.*\), \d+/\d+ blocks|"
-                   r"\S+: \*+ FILE SYSTEM WAS MODIFIED \*+|\S+: clean, .*")
-TOTALS = re.compile(r"^Free (?:blocks|inodes) count wrong \(\d+, counted=\d+\)\.\nFix\? yes\n",
-                    re.M)
-ORPHAN = re.compile(r"(?:\S+: )?(?:Clearing|Truncating) orphaned inode (\d+) \(.*\)")
 MEMCMP = ctypes.CDLL(None).memcmp
 MEMCMP.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
 
@@ -327,14 +316,6 @@ class File:
         os.unlink(self.path)
 
 
-def tool(*argv):
-    """Run a program of e2fsprogs; its status and output."""
-    env = dict(os.environ, LC_ALL="C", E2FSCK_CONFIG="/dev/null")
-    p = subprocess.run(argv, stdin=subprocess.DEVNULL,
-                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, check=False)
-    return p.returncode, p.stdout.decode("latin-1")
-
-
 class Judge:
     """What one process of the pool needs to judge cuts: the image that the
     cuts go onto, and a file for each replay."""
@@ -398,11 +379,11 @@ class Judge:
         file.take(self.image.fd)
         if orphans:
             # -n, since it reads the bitmaps before the replay has mended them.
-            status, said = tool("debugfs", "-n", "-w", "-R", "journal_run", file.path)
+            status, said = volume.tool("debugfs", "-n", "-w", "-R", "journal_run", file.path)
             lines = said.splitlines()[1:]
         else:
-            status, said = tool("e2fsck", "-y", "-E", "journal_only", file.path)
-            lines = [line for line in said.splitlines() if not QUIET.fullmatch(line)]
+            status, said = volume.tool("e2fsck", "-y", "-E", "journal_only", file.path)
+            lines = [line for line in said.splitlines() if not volume.QUIET.fullmatch(line)]
         faults = ["e2fsprogs' replay: " + line for line in lines]
         if status not in (0, 1):
             faults.append("e2fsprogs' replay exits %d" % status)
@@ -510,14 +491,7 @@ class Judge:
         faults += run.check.before(reader, cut, want, orphans)
         if half:
             return None, faults
-        status, said = tool("e2fsck", "-fy", "-E", "no_optimize_extents", file.path)
-        for line in TOTALS.sub("", said).splitlines():
-            m = ORPHAN.fullmatch(line)
-            if m and int(m.group(1)) in orphans or QUIET.fullmatch(line):
-                continue
-            faults.append("e2fsck: " + line)
-        if status not in (0, 1):
-            faults.append("e2fsck -fy exits %d" % status)
+        faults += volume.mended(file.path, orphans)
         found, bad, kept = read_files(run, file.map, cut, want)
         self.synced += kept
         return found, faults + bad
@@ -693,8 +667,9 @@ class Mounts:
 
     def judge(self, cut, path, found):
         """The faults of the volume `path` that the system unmounted."""
-        status, said = tool("e2fsck", "-fn", "-E", "no_optimize_extents", path)
-        faults = ["e2fsck: " + line for line in said.splitlines() if not QUIET.fullmatch(line)]
+        status, said = volume.tool("e2fsck", "-fn", "-E", "no_optimize_extents", path)
+        faults = ["e2fsck: " + line for line in said.splitlines()
+                  if not volume.QUIET.fullmatch(line)]
         if status != 0:
             faults.append("e2fsck -fn exits %d" % status)
         with open(path, "rb") as f:

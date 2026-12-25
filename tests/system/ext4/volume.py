@@ -4,10 +4,14 @@ The reader is ../ext2cut/replay.py's, which knows the files of the loads, with
 what ext4 adds: descriptors of 64 bytes, block numbers past 32 bits, extent
 trees with unwritten extents, attributes inside the inode, and the two forms
 of the list of orphans. A hashed directory is read as the plain one its
-blocks also are. Nothing here writes a volume.
+blocks also are. The reader writes nothing; `mended` has e2fsck end a volume's
+orphans and says what else it had to mend.
 """
 
+import os
+import re
 import struct
+import subprocess
 
 import replay
 
@@ -25,6 +29,41 @@ EXTENT_MAGIC = 0xF30A
 EXTENT_MOST = 32768
 ATTRIBUTES = 0xEA020000
 ORPHAN_MAGIC = 0x0B10CA04
+# The lines of e2fsck that say no fault, and those that end an orphan. The
+# clock of a guest begins at a whole second and may be ahead of the host's by
+# less than one, so that a mount just made lies in the future.
+QUIET = re.compile(r"|e2fsck 1\..*|Pass \d.*|\S+: recovering journal|"
+                   r"Superblock last (?:mount|write) time is in the future\.|"
+                   r"\t\(by less than a day, .*\)|"
+                   r"\S+: \d+/\d+ files \(.*\), \d+/\d+ blocks|"
+                   r"\S+: \*+ FILE SYSTEM WAS MODIFIED \*+|\S+: clean, .*")
+TOTALS = re.compile(r"^Free (?:blocks|inodes) count wrong \(\d+, counted=\d+\)\.\nFix\? yes\n",
+                    re.M)
+ORPHAN = re.compile(r"(?:\S+: )?(?:Clearing|Truncating) orphaned inode (\d+) \(.*\)")
+
+
+def tool(*argv):
+    """Run a program of e2fsprogs; its status and output."""
+    env = dict(os.environ, LC_ALL="C", E2FSCK_CONFIG="/dev/null")
+    p = subprocess.run(argv, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, check=False)
+    return p.returncode, p.stdout.decode("latin-1")
+
+
+def mended(path, orphans):
+    """End the inodes `orphans` of the replayed volume in the file `path` by
+    e2fsck -f; return the faults, each line in which it mends anything else but
+    the superblock's two totals. Its status alone would not tell, and with -p
+    it mends a bitmap without a word."""
+    status, said = tool("e2fsck", "-fy", "-E", "no_optimize_extents", path)
+    faults = []
+    for line in TOTALS.sub("", said).splitlines():
+        m = ORPHAN.fullmatch(line)
+        if not (m and int(m.group(1)) in orphans or QUIET.fullmatch(line)):
+            faults.append("e2fsck: " + line)
+    if status not in (0, 1):
+        faults.append("e2fsck -fy exits %d" % status)
+    return faults
 
 
 def crc32c(crc, data):
