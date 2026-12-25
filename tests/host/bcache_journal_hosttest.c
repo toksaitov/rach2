@@ -219,12 +219,27 @@ static int above_write(block_device_t *d, uint64_t lba, uint32_t count, const vo
     return image_write(d, lba, count, buf);
 }
 
-static block_device_t disk = {
-    512, SECTORS, BLOCK_FAULT_SAFE, 0, 0, 64, image_read, disk_write, 0, 0, 0, 0, 0, image_disk};
-static block_device_t above = {
-    512, SECTORS, BLOCK_FAULT_SAFE, 0, 0, 64, image_read, above_write, 0, 0, 0, 0, 0, image_above};
-static block_device_t plain = {
-    512, SECTORS, BLOCK_FAULT_SAFE, 0, 0, 64, image_read, image_write, 0, 0, 0, 0, 0, image_plain};
+static block_device_t disk = {.sector_size = 512,
+                              .sector_count = SECTORS,
+                              .flags = BLOCK_FAULT_SAFE,
+                              .max_sectors = 64,
+                              .read = image_read,
+                              .write = disk_write,
+                              .drvdata = image_disk};
+static block_device_t above = {.sector_size = 512,
+                               .sector_count = SECTORS,
+                               .flags = BLOCK_FAULT_SAFE,
+                               .max_sectors = 64,
+                               .read = image_read,
+                               .write = above_write,
+                               .drvdata = image_above};
+static block_device_t plain = {.sector_size = 512,
+                               .sector_count = SECTORS,
+                               .flags = BLOCK_FAULT_SAFE,
+                               .max_sectors = 64,
+                               .read = image_read,
+                               .write = image_write,
+                               .drvdata = image_plain};
 
 /** A block request, made by the device's own read or write. */
 int block_request(block_device_t *device, int write, uint64_t lba, uint32_t count, void *data)
