@@ -192,6 +192,17 @@ def make_volume(path, fs, shape):
                 f.write(OLD * (int(last or first) - int(first) + 1))
 
 
+def locks_judged(said):
+    """Print what the lock checker of a guest that has one counted, by the lines
+    `said`, and raise Failed for a report."""
+    for _, word, reports, state, handles in (line.split() for line in said
+                                             if line.startswith("ext2cut: checker ")):
+        print("  ext4: the lock %s: %s reports, %s, a journal's handle named %s times"
+              % (word, reports, state, handles), flush=True)
+        if reports != "0" or state != "on":
+            raise Failed("the lock checker made %s reports and is %s" % (reports, state))
+
+
 def boot_trees(work, how, system, words, disks):
     """Boot the load `trees` on `system` with the raw disks `disks`, whose
     writes nobody logs; return what it said."""
@@ -202,7 +213,9 @@ def boot_trees(work, how, system, words, disks):
             "-initrd", how[system][1], "-append", "console=ttyS0 panic=-1 " + words]
     for disk in disks:
         argv += ["-drive", "file=%s,format=raw,if=virtio,cache=unsafe" % disk]
-    return ext2cut.talk(work, argv, how["patient"])
+    said = ext2cut.talk(work, argv, how["patient"])
+    locks_judged(said)
+    return said
 
 
 def boot(work, how, writer, words, shape, disk=None):
@@ -229,12 +242,7 @@ def boot(work, how, writer, words, shape, disk=None):
                  % os.path.join(work, "git.img"), "-device", "virtio-blk-pci,drive=git"]
     said = ext2cut.talk(work, argv, how["patient"],
                         disk and (lambda w: "y" if disk.arm(w[0], int(w[1])) else "n"))
-    for _, word, reports, state, handles in (line.split() for line in said
-                                             if line.startswith("ext2cut: checker ")):
-        print("  ext4: the lock %s: %s reports, %s, a journal's handle named %s times"
-              % (word, reports, state, handles), flush=True)
-        if reports != "0" or state != "on":
-            raise Failed("the lock checker made %s reports and is %s" % (reports, state))
+    locks_judged(said)
     return said
 
 
