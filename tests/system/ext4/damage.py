@@ -583,13 +583,12 @@ class Row:
     def judge(self, whole, after):
         """The faults of the row: `whole` is the row nothing was broken in, and
         `after` the bytes of the volume that the guest left."""
-        state, usual = self.state("first"), whole.state("first")
-        want = usual if self.wants == "writable" else self.wants
-        if state != want:
-            return ["the mount is %s and not %s: %s" % (state, want, self.said.strip()[-300:])]
+        state = self.state("first")
+        if state != self.wants:
+            return ["the mount is %s and not %s: %s"
+                    % (state, self.wants, self.said.strip()[-300:])]
         faults = []
-        # A volume that the driver only reads for its features has other words.
-        if usual == "writable" and self.words not in self.said:
+        if self.words not in self.said:
             faults.append("the driver does not say %r: %s"
                           % (self.words, self.said.strip()[-300:]))
         if state != REFUSED:
