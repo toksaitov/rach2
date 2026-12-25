@@ -159,7 +159,7 @@ def run(args):
     else:
         if image_size(lists, args.root) != size_of(args.image):
             raise Refused(f"{args.image} has not the size of {args.root}")
-        room = used_of(args.old) + ADDED
+        room = used_of(args.old) + size_of(args.image) + ADDED  # whose holes are filled
         disks = [old, ("root", args.image, False)]
         with file_to_be(args.made, size_of(args.old), room) as making:
             guest.start(where, lists, job, [*disks, ("new", making, True)], args.extra)
