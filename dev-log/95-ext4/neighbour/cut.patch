@@ -1,0 +1,51 @@
+diff --git a/rach2/sys/fs/ext2_dir.c b/rach2/sys/fs/ext2_dir.c
+index f154fcab30..bad3f7b7bf 100644
+--- a/rach2/sys/fs/ext2_dir.c
++++ b/rach2/sys/fs/ext2_dir.c
+@@ -4,6 +4,18 @@
+  */
+ 
+ #include "ext2_internal.h"
++#include "../cmdline.h"
++#include "../arch/x86/portio.h"
++
++/* End QEMU by its isa-debug-exit, which takes a moment, and run no further. */
++#define STOP(w)                      \
++    do {                             \
++        __asm__ volatile("cli");     \
++        outb(0xf4, w);               \
++        for (;;) {                   \
++            __asm__ volatile("hlt"); \
++        }                            \
++    } while (0)
+ 
+ /* ---- directories ---- */
+ 
+@@ -1400,8 +1412,26 @@ static int dirent_split(struct ext2_mount *em, const struct ext2_node *d, uint64
+ int ext2_shared_block_new(struct ext2_mount *em, uint64_t off, const void *head, uint32_t len,
+                           int how)
+ {
+-    int rc = ext2_write_headed(em, off, head, len, WRITE_THROUGH | WRITE_KIND(READ_DATA));
++    char way[4];
++    int cut = 0, rc;
+ 
++    if (how == DIR_NOW && kcmdline_value("cut", way, sizeof(way))) {
++        cut = way[0] - '0';
++    }
++    if (cut == 2) {
++        klog(KLOG_WARN, "cut", "2: sync %d", bcache_sync(em->dev));
++        STOP(2);
++    }
++    if (cut == 1) {
++        rc = ext2_write_bytes(em, off, 0, em->block_size, 0);
++        klog(KLOG_WARN, "cut", "1: %d sync %d", rc, bcache_sync(em->dev));
++        STOP(1);
++    }
++    rc = ext2_write_headed(em, off, head, len, WRITE_THROUGH | WRITE_KIND(READ_DATA));
++    if (cut == 3) {
++        klog(KLOG_WARN, "cut", "3: %d sync %d", rc, bcache_sync(em->dev));
++        STOP(3);
++    }
+     return rc != 0 ? rc : ext2_dir_commit(em, off, em->block_size, how);
+ }
+ 
