@@ -27,7 +27,8 @@ It starts a shell on the console without a login: the image has no
 accounts of the machine's to check against.
 Before the console prompt and at an SSH login, the shell displays
 .Pa /etc/motd
-with commands to check and repair Rach2's installed system, its root, with
+with commands to check and repair Rach2's installed system, its root, and
+its data partition with
 .Xr e2fsck 8 ,
 rewrite a disk from the install stick with
 .Xr rach2-install 8 ,
@@ -38,6 +39,9 @@ when the boot line identifies one disk and the partition table has a root
 entry.
 Recovery looks for partition 3 on a GUID disk or the only partition of type
 83 on an MBR disk.
+The data partition is the one of that disk whose volume has the label
+.Ql Rach2 data ,
+and without one the greeting leaves its line out.
 Use
 .Xr rach2-recover 8
 to list the disks and partitions when the greeting cannot name the root.
@@ -134,7 +138,8 @@ when its kernel leaves a volume read-only for e2fsck, or refuses one whose
 journal is not replayed; see
 .Xr init 8 .
 .Pp
-A power cut can also leave orphan inodes and lost blocks, which the
+On a volume without a journal, such as one of ext2, a power cut can also
+leave orphan inodes and lost blocks, which the
 kernel's check keeps for e2fsck: it mounts the volume writable with its
 error bit set, so the system runs, but the space stays taken and every
 mount checks the whole volume again.
