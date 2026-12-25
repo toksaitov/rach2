@@ -6,7 +6,7 @@ No call may wait for a node's lock with a handle open: the lock's holder may wai
 * **[`wrong.patch`](lock-order/wrong.patch)** makes a test kernel of the checker's (`make rach2-lockdep`). For the process named by `wrong=` it opens the handle too early: where the VFS takes the node's lock, or where the driver admits a call whose child it locks itself.
 * **[`order.py`](lock-order/order.py)** boots each way once, some 15 seconds for all.
 
-On 25 December, dea39b6bd3 with the patch, on x86-64 and i686 alike:
+On 25 December, 5fbbc29caf with the patch, on x86-64 and i686 alike:
 
 | Way | The handle opened | The checker | The guest |
 |---|---|---|---|

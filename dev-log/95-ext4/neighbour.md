@@ -1,10 +1,10 @@
 # Two faults beside a block of the disk
 
-Both were found in the second reading of 19de648f0d and 392952048e. Each case runs in seconds under KVM, with [`run.sh`](neighbour/run.sh).
+Both were found in the second reading of e4f7756df7 and 38fa256109. Each case runs in seconds under KVM, with [`run.sh`](neighbour/run.sh).
 
 ## Swap beside a file's block
 
-The buffer cache writes whole pages of the device, and a swap file is written past it. `swapon` took any four neighbouring blocks of 1 KiB as a page, also where they lay across a page's boundary. Since 392952048e ext2 with blocks below 4 KiB is written, so a write of the file's block beside them took the old bytes of the whole page with it, over a swapped page. Nothing reported it.
+The buffer cache writes whole pages of the device, and a swap file is written past it. `swapon` took any four neighbouring blocks of 1 KiB as a page, also where they lay across a page's boundary. Since 38fa256109 ext2 with blocks below 4 KiB is written, so a write of the file's block beside them took the old bytes of the whole page with it, over a swapped page. Nothing reported it.
 
 **[`swapedge.c`](neighbour/swapedge.c)** is process 1. One file has every tenth block, so that the swap file's runs end beside its blocks. A process's 10 MiB go to swap, the other file is written over and synced, and the memory is compared. On 25 December, on x86-64, pages of 2,560 that came back with other bytes:
 

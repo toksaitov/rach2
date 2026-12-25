@@ -11,10 +11,10 @@ A run is on x86-64 where nothing else is said. A case without a suite's name is 
 
 ## Cuts of our writes
 
-* **At each write, the same files, the same bytes, `e2fsck -fn` clean:** on ext3 `rach2-ext3-runtime` with 6,000 cuts and 1,872 inside replays, and `packs`, `moves`, `places`, `commits`, `again` with 6,000 each, `last` and `closed` with 4,500 (#7003, up to 46a5c06033). On ext4 `rach2-ext4-runtime` with 6,000 cuts and 1,973 inside replays, `packs` and `moves` with 6,000, `last` with 4,500, seven loads with 1,000 and 17 with 200 to 300 (#7005, 9ed0843d51 to 1f93ce448a). With blocks of 1 and 2 KiB, 28 loads of up to 400 cuts on both types and 7 on ext2, and 7 of them on i686 (#7004, 812c11a07c).
+* **At each write, the same files, the same bytes, `e2fsck -fn` clean:** on ext3 `rach2-ext3-runtime` with 6,000 cuts and 1,872 inside replays, and `packs`, `moves`, `places`, `commits`, `again` with 6,000 each, `last` and `closed` with 4,500 (#7003, up to 76cc90fea5). On ext4 `rach2-ext4-runtime` with 6,000 cuts and 1,973 inside replays, `packs` and `moves` with 6,000, `last` with 4,500, seven loads with 1,000 and 17 with 200 to 300 (#7005, d80a4020d5 to 3a7f6153ba). With blocks of 1 and 2 KiB, 28 loads of up to 400 cuts on both types and 7 on ext2, and 7 of them on i686 (#7004, 456ca373ab).
 * **`e2fsck -E journal_only` replays one:** every cut of these.
 * **Linux mounts one at a sample:** one cut in 50 of these.
-* **Rach2 mounts one:** Rach2's replay ran at every cut, but as a program of the host, which has the code of `jbd2_recover.c` and none of the mount's. Since 0444d51fe9 a mount's replay goes through the buffer cache, and the end of the orphans was never the program's. So Rach2's kernel now mounts one cut in ten, and `e2fsck` and the judge read what it leaves. 28 loads with 300 to 500 cuts each, on both types and with blocks of 1, 2 and 4 KiB, passed; six of them on i686. They have files cut in half, files held open, freed blocks given out again, transactions of the largest size and first commits.
+* **Rach2 mounts one:** Rach2's replay ran at every cut, but as a program of the host, which has the code of `jbd2_recover.c` and none of the mount's. Since 8f4e519b16 a mount's replay goes through the buffer cache, and the end of the orphans was never the program's. So Rach2's kernel now mounts one cut in ten, and `e2fsck` and the judge read what it leaves. 28 loads with 300 to 500 cuts each, on both types and with blocks of 1, 2 and 4 KiB, passed; six of them on i686. They have files cut in half, files held open, freed blocks given out again, transactions of the largest size and first commits.
 
 ## What a cut may leave
 
@@ -28,15 +28,15 @@ A run is on x86-64 where nothing else is said. A case without a suite's name is 
 
 ## Cuts of Linux's writes
 
-`ext3-runtime` and `ext4-runtime` with 6,000 cuts each, 4,116 more inside replays and 120 of each mounted by Linux, and the other loads with 300 each (#6988, f19050af68). The replay alone had 3,200 cuts with 1,511 inside before, 180 of them with blocks of 1 KiB, and the older checksum of a commit (#6987). Rach2's kernel mounted a sample of `half`, `held`, `revoke` and `ops` of both types, `ops` with 1 KiB too, and of `ext4-ops` and `ext3-held` on i686.
+`ext3-runtime` and `ext4-runtime` with 6,000 cuts each, 4,116 more inside replays and 120 of each mounted by Linux, and the other loads with 300 each (#6988, 1206c58571). The replay alone had 3,200 cuts with 1,511 inside before, 180 of them with blocks of 1 KiB, and the older checksum of a commit (#6987). Rach2's kernel mounted a sample of `half`, `held`, `revoke` and `ops` of both types, `ops` with 1 KiB too, and of `ext4-ops` and `ext3-held` on i686.
 
 ## A cut during the replay
 
-The writes of the replay are cut in turn in every case above, and the next replay ends in the same volume. `jbd2_recover_hosttest` cuts at each write and each flush of a replay in 11 formats of a journal. `ext2_journal_hosttest --replay-only` does it for the replay through the cache (0444d51fe9).
+The writes of the replay are cut in turn in every case above, and the next replay ends in the same volume. `jbd2_recover_hosttest` cuts at each write and each flush of a replay in 11 formats of a journal. `ext2_journal_hosttest --replay-only` does it for the replay through the cache (8f4e519b16).
 
 ## The marks of a mount
 
-* **A cut at each write of a mount, a first commit, a remount and an unmount:** `marks` on both types, 1,000 cuts each, and `ext2_journal_hosttest`, which stops at each of 829 moments and fails each of 260 writes and flushes (#6999, d0186904d9). `rach2-ext3-mounts` and `rach2-ext4-mounts` fail each request of a mount with a replay, of an unmount and of a remount, on both architectures.
+* **A cut at each write of a mount, a first commit, a remount and an unmount:** `marks` on both types, 1,000 cuts each, and `ext2_journal_hosttest`, which stops at each of 829 moments and fails each of 260 writes and flushes (#6999, 9303423085). `rach2-ext3-mounts` and `rach2-ext4-mounts` fail each request of a mount with a replay, of an unmount and of a remount, on both architectures.
 * **An abort:** `jbd2_commit_hosttest` aborts a journal at each of its writes and flushes and takes the power away at each one after it.
 * **Linux finds every commit that was answered for:** at the cuts of `marks`, one in 50. After an abort nobody had looked. `rach2-ext3-fails` and `rach2-ext4-fails` now have Linux mount what each of the six failures left, as it stood after the unmount: it finds every file synced before, from 3 to 132 of them.
 
@@ -47,7 +47,7 @@ Cases of `tests/run nix-boot` but for the second. They had run on #7006, but for
 * **The nine starts:** `starts_ext2`, `starts_ext3` and `starts_ext4`, three each.
 * **The installed system with all three volumes on ext4,** a journal to replay on the image, on `/data`, on the fallback's root, and on all three: the case `replay` of `nix-generations`, on #7006 alone.
 * **The fallback on ext4 with `/data` on ext2, and back:** `starts_root4` and `starts_data4`, three cuts each.
-* **An error bit and a failed replay go to `e2fsck`:** `faults_ext3` and `faults_ext4`, on `/data`, the image and the metal root, and `refused`. `faults_ext4` also forces the panic that a damaged root image could bring until 92dce753a9.
+* **An error bit and a failed replay go to `e2fsck`:** `faults_ext3` and `faults_ext4`, on `/data`, the image and the metal root, and `refused`. `faults_ext4` also forces the panic that a damaged root image could bring until 1f139a24b0.
 
 * **A superblock torn between its two sectors,** as a disk with sectors of 512 bytes can leave it: the first new, the second, which has the checksum, old. Nobody had tried it before #7023. On copies of the made-up machine with all volumes on ext4 the superblock of `/data`, of the root image and of the fallback's root was torn, each with a journal to replay and without. The second sectors differed in the checksum alone. Our mount refuses such a volume with `ext2: refused: the superblock's checksum`, and Linux 6.18.67 with `invalid superblock checksum. Run e2fsck?`, both before the journal. None of the six starts came back by itself: `e2fsck -p` ended with status 8, and without a journal to replay nothing sent the machine to the check; `/data` or the image torn left it on the fallback or in recovery, and the fallback's root torn stopped the kernel. Since then the kernel, `init` and `bootctl` know the wrong checksum as a reason for the check, the fallback's root is mounted to read, and our `e2fsck -p` mends it. The end of `faults_ext4` tears all three at once, with journals to replay and without: both times the machine is back in its system with nobody there and every synced file.
 
@@ -58,7 +58,7 @@ Cases of `tests/run nix-boot` but for the second. They had run on #7006, but for
 
 ## Revokes
 
-`revoke` on both types with 1,000 cuts each, and with blocks of 1, 2 and 4 KiB (#7003 at 9b229acdf8, #7005, #7004). It frees a directory's block, a map's, which is a pointer block on ext3 and a leaf on ext4, an attribute's and a long link's, and has each made metadata again. The case is void unless the first transaction is still in the journal.
+`revoke` on both types with 1,000 cuts each, and with blocks of 1, 2 and 4 KiB (#7003 at 8de93d95ef, #7005, #7004). It frees a directory's block, a map's, which is a pointer block on ext3 and a leaf on ext4, an attribute's and a long link's, and has each made metadata again. The case is void unless the first transaction is still in the journal.
 
 ## The journal's edges
 
@@ -79,12 +79,12 @@ Cases of `tests/run nix-boot` but for the second. They had run on #7006, but for
 ## A hostile disk
 
 * **The fuzzers, 60 s each with right checksums:** `ext2`, `ext2_mount`, `ext2_orphan`, `ext4_extents`, `ext4_htree` and `jbd2_recover`, at the streams' meetings, on #7005, and once more on the merged branch with #7015. No fault.
-* **One volume for each line of the table of checks:** `rach2-ext4-damage`, 66 volumes with checksums and 66 without, the checksums right behind each damage (#7004, efe1476f5c). Four lines are rows of host tests: the checksum of the orphan file's block (`ext2_orphan_hosttest`), 0x8000 as the length of a written extent (`ext4_extents_hosttest`), names that share a hash over several blocks (`ext4_htree_hosttest`), and a removable disk that asks for a panic (`ext2_hosttest`). Attributes inside the inode are the seed `inside` of the fuzzer `ext2`.
+* **One volume for each line of the table of checks:** `rach2-ext4-damage`, 66 volumes with checksums and 66 without, the checksums right behind each damage (#7004, 1389711aad). Four lines are rows of host tests: the checksum of the orphan file's block (`ext2_orphan_hosttest`), 0x8000 as the length of a written extent (`ext4_extents_hosttest`), names that share a hash over several blocks (`ext4_htree_hosttest`), and a removable disk that asks for a panic (`ext2_hosttest`). Attributes inside the inode are the seed `inside` of the fuzzer `ext2`.
 
 ## Errors of the disk
 
 * **A failed write or flush** in the journal, in its superblock, in the data and in place, and a disk that is gone: the six kinds of `rach2-ext3-fails` and `rach2-ext4-fails`. Nothing is written in place after it. In a replay: `rach2-ext3-mounts` and `rach2-ext4-mounts`, on both architectures.
-* **A disk pulled out:** sticks of ext3 and ext4 pulled during writes and plugged again (#7006, 9436c1ba66).
+* **A disk pulled out:** sticks of ext3 and ext4 pulled during writes and plugged again (#7006, 60562e6a5e).
 
 ## Memory
 
@@ -94,22 +94,22 @@ Cases of `tests/run nix-boot` but for the second. They had run on #7006, but for
 
 ## High block numbers
 
-`ext4-wide` and `rach2-ext4-wide`: a sparse volume of 20 TiB with files and swap files past block 2^32, which both systems read alike (#7005, 3fcf6f1ea6). On i686 again on the merged branch.
+`ext4-wide` and `rach2-ext4-wide`: a sparse volume of 20 TiB with files and swap files past block 2^32, which both systems read alike (#7005, 3762a57f8e). On i686 again on the merged branch.
 
 ## Volumes without a journal
 
-`ext2cut`'s `runtime`: 6,052 cuts after the split at hour zero (a2368cd0a8), 6,028 at 46a5c06033 and 5,977 at 5e4ace952a.
+`ext2cut`'s `runtime`: 6,052 cuts after the split at hour zero (b368ded17d), 6,028 at 76cc90fea5 and 5,977 at 1ca29500b0.
 
 ## Turns with Linux
 
 * **Attributes and ACLs in the inode, groups never used:** the volumes of `ext3-trees`, `ext4-trees` and their `rach2-` forms, on both architectures, which one system fills and both read.
 * **Directories of 65,000 and more:** `ext4-crowd` and `rach2-ext4-crowd`, 65,301 of them.
-* **ext3 with and without a pulled plug:** `ext3-turns` and `ext3-pulled`, and the same for ext4 (cc9f5c075e), the pulled ones once more on the merged branch.
+* **ext3 with and without a pulled plug:** `ext3-turns` and `ext3-pulled`, and the same for ext4 (d360c7a642), the pulled ones once more on the merged branch.
 * **Mounted with a type and without:** six volumes, ext2, ext3 and ext4, the last two also with a journal to replay, and ext4 without a journal, by each of the three names, to write and to read, and by none as BusyBox's `mount` does it. Rach2 and Linux 6.12 refuse and take the same, but for two cases that Rach2 only reads: ext4 without a journal, which the plan leaves out, and ext3 mounted as ext2, whose journal that type does not write. Without a type Rach2 takes all as ext4, the first name in its `/proc/filesystems`, and Linux takes each by its own.
 
 ## The change of the volumes
 
-The rehearsal passed whole on 6 GiB (#6989, #7009) and then at the full size of `/data`, 137 GiB with 1,474,282 names, on cc9f5c075e: the nine steps, the starts from ext4 among them, the way back, the steps again with 20 stops, and an upgrade. [Its times](../../tools/lenovo/ext4move/Readme.md#results) are in the tools' Readme.
+The rehearsal passed whole on 6 GiB (#6989, #7009) and then at the full size of `/data`, 137 GiB with 1,474,282 names, on d360c7a642: the nine steps, the starts from ext4 among them, the way back, the steps again with 20 stops, and an upgrade. [Its times](../../tools/lenovo/ext4move/Readme.md#results) are in the tools' Readme.
 
 ## What it costs
 
@@ -120,5 +120,5 @@ The rehearsal passed whole on 6 GiB (#6989, #7009) and then at the full size of 
 
 ## What was found on the way
 
-* `jbd2_tx_hosttest` had failed since 323037610e, unseen, since nobody ran it after that commit: a row still wanted the driver to refuse the release of a block past 2^32, which a volume of ext4 has. The row was wrong and is corrected. All 19 host tests of the driver, the journal and the cache pass on the merged branch.
+* `jbd2_tx_hosttest` had failed since 1e74b4ceb3, unseen, since nobody ran it after that commit: a row still wanted the driver to refuse the release of a block past 2^32, which a volume of ext4 has. The row was wrong and is corrected. All 19 host tests of the driver, the journal and the cache pass on the merged branch.
 * The order of #7015's replay, its cache, its orphans' block and its checksum by the processor's instruction were read by a second reader, with no fault found.

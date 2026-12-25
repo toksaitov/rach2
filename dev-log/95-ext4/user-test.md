@@ -160,7 +160,7 @@ With the pictures the chat sends three things to try on the ready machine, some 
 
 ### Round 1, 2026-12-25, 11:05 to 11:29
 
-At b1132f0558, by loop d, on a machine that `make` made in 2 min. Nothing that the machine runs differs from 7a7cd887ea.
+At 2f323a43f5, by loop d, on a machine that `make` made in 2 min. Nothing that the machine runs differs from 8f186c4035.
 
 No saved file was lost or changed. The plug was pulled six times, and each start came back by itself, to `rw` volumes. Linux read the USB disks seven times and each time found every file and nothing to mend.
 
@@ -195,7 +195,7 @@ No saved file was lost or changed. The plug was pulled six times, and each start
 
 ### Round 2, 2026-12-25, 11:45 to 11:54
 
-At e914d9e125, by loop d, on a new machine that `make` made in 2.5 min. Only what round 1 failed was done again, and both steps passed.
+At 08ef8f1880, by loop d, on a new machine that `make` made in 2.5 min. Only what round 1 failed was done again, and both steps passed.
 
 | Step | Result |
 |---|---|
@@ -207,7 +207,7 @@ At e914d9e125, by loop d, on a new machine that `make` made in 2.5 min. Only wha
 
 ### Round 3, 2026-12-25, 13:15 to 13:26
 
-At 31b09c1ae1, by loop d, on a new machine that `make` made in 2.2 min, once several writes at once (#7018) and the blocks taken ahead (#7019) were on the branch. E2's steps 4 and 5 and E4 were done again, with the installation of Geany before them, and all of it passed. No saved file was lost or changed.
+At a2ce296344, by loop d, on a new machine that `make` made in 2.2 min, once several writes at once (#7018) and the blocks taken ahead (#7019) were on the branch. E2's steps 4 and 5 and E4 were done again, with the installation of Geany before them, and all of it passed. No saved file was lost or changed.
 
 | Step | Result |
 |---|---|
@@ -228,6 +228,6 @@ At 31b09c1ae1, by loop d, on a new machine that `make` made in 2.2 min, once sev
 * The 12 packages that Nix had counted and the machine had lost were younger than the five seconds that the plan allows: Nix registered the first of the 26 at 13:24:44, those of that second were kept, and the plug was pulled at 13:24:47.7.
 * The plug was pulled three times and not twice. The first cut of step 4 came 1.9 s after the command, while it still counted, by the tester's mistake, and the step was done again.
 * The start after the cut in the installation replayed 1,012 transactions, 7,803 blocks, on the data partition, and the volume was mounted 0.33 s after the kernel's start.
-* What reached the branch after 31b09c1ae1 was not in this round.
+* What reached the branch after a2ce296344 was not in this round.
 
 Nothing is left of this half of the test.

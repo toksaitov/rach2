@@ -4,7 +4,7 @@ A `write` of new data into a file on ext4 took about four times as long as on Li
 
 ## Where the time went
 
-Found with `new-data/newdata.c`, which times the `write` calls and, apart from them, the `sync` behind them, and has the kernel sample itself; `new-data/run.sh` starts it on one of our kernels or on Linux 6.12.107. The kernel was 0651b71b64, before the cache had several writes on the disk at once ([several-writes.md](several-writes.md)).
+Found with `new-data/newdata.c`, which times the `write` calls and, apart from them, the `sync` behind them, and has the kernel sample itself; `new-data/run.sh` starts it on one of our kernels or on Linux 6.12.107. The kernel was 7ae9a5119d, before the cache had several writes on the disk at once ([several-writes.md](several-writes.md)).
 
 * **Calls of 4 KiB.** Each took its block on its own: a handle, the bitmap with its checksum, the group's descriptor, the tree and the inode. With one writer that was two fifths of the time. Four writers slept 16,000 times in 256 MiB and spent 1.2 s of processor time where Linux spends 0.07, since each call takes the same group's lock.
 * **The writer writes to the disk itself** once a fifth of the cache is unwritten: 208 of 240 writes of a round were the writer's own. That is all of the difference that calls of 64 KiB and 1 MiB have left, for under that limit they are as fast as Linux's.
@@ -17,7 +17,7 @@ Found with `new-data/newdata.c`, which times the `write` calls and, apart from t
 
 ## What it gains
 
-Medians on 25 December 2026 on the testing PC, in QEMU with KVM, one guest at a time with 4 processors, the disk a file in memory. "Before" is the milestone's branch at 9467ba8d3f, with the cache's several writes, and "after" the same with this change. Each case ran alone, in three guests for each kernel in turn, 45 rounds of 40 MiB or 24 of 256 MiB, with the host's load between 6 and 11. Milliseconds of the `write` calls, and in brackets of the `sync` behind them:
+Medians on 25 December 2026 on the testing PC, in QEMU with KVM, one guest at a time with 4 processors, the disk a file in memory. "Before" is the milestone's branch at 556309dde6, with the cache's several writes, and "after" the same with this change. Each case ran alone, in three guests for each kernel in turn, 45 rounds of 40 MiB or 24 of 256 MiB, with the host's load between 6 and 11. Milliseconds of the `write` calls, and in brackets of the `sync` behind them:
 
 | | Before | After | Linux |
 |---|---:|---:|---:|

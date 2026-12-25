@@ -1,6 +1,6 @@
 # 95 ext4: the brief of the review
 
-What the one review of `milestone/95-ext4` has to read, with the rules that must hold in each part. It says where to look and not what to find. Written on 25 December 2026 at 845c638a8a (#7021).
+What the one review of `milestone/95-ext4` has to read, with the rules that must hold in each part. It says where to look and not what to find. Written on 25 December 2026 at da2c4f8866 (#7021).
 
 ## The goal
 
@@ -9,13 +9,13 @@ The installed system, its root image and `/data` run on ext4. A power cut leaves
 ## How to read the diff
 
 * `git diff origin/master...HEAD` is 642 files, 98,480 lines in and 14,097 out, in 365 commits. A third of the lines in are the kernel's, and half are tests.
-* **`ext2.c`, `ext2_dir.c` and `ext2_file.c` were split into a file for each part,** by one commit that changes no line, 7bd503ad58, "Move the functions of ext2.c, ext2_dir.c and ext2_file.c". Read the driver from there: `git diff 7bd503ad58 HEAD -- rach2/sys/fs`. That is 10,887 lines in and 2,178 out for `ext2*`, where the diff from master shows the old files whole. After a rebase the commit is found by its subject.
+* **`ext2.c`, `ext2_dir.c` and `ext2_file.c` were split into a file for each part,** by one commit that changes no line, bf4907495c, "Move the functions of ext2.c, ext2_dir.c and ext2_file.c". Read the driver from there: `git diff bf4907495c HEAD -- rach2/sys/fs`. That is 10,887 lines in and 2,178 out for `ext2*`, where the diff from master shows the old files whole. After a rebase the commit is found by its subject.
 * The contracts are in [ext2.Readme.md](../../rach2/sys/fs/ext2.Readme.md), [jbd2.Readme.md](../../rach2/sys/fs/jbd2.Readme.md) and [vfs.Readme.md](../../rach2/sys/fs/vfs.Readme.md#a-device-with-a-journal). Each names the places where Rach2 differs from Linux on purpose.
 * Two changes came last. Files that grow by small writes have blocks taken ahead of them (`ext2_ahead_*` in `ext2_fresh.c`), and [new-data.md](new-data.md) has their proof. Several writes on the disk at once in the cache (#7018) are in, from the block layer (`block/writes.h`, `request.c`) to the checkpoint and the replay, and [several-writes.md](several-writes.md) has their proof.
 
 ## The parts and their rules
 
-The sizes are from 7bd503ad58 on. Four commits before it gave the cache its queue of turns, which the table leaves out.
+The sizes are from bf4907495c on. Four commits before it gave the cache its queue of turns, which the table leaves out.
 
 | Part | Files in `rach2/sys/fs` | In | Out |
 |---|---|---:|---:|

@@ -6,7 +6,7 @@ Taken on 2026-12-25 on the testing PC in QEMU with KVM, by [`starts/starts.sh`](
 
 ## ext2 and ext4
 
-One kernel, 75baaeb528, three rounds on each disk. On the ext4 disk both `/data` and the root image are ext4, so the image's journal stands on that of `/data`. Seconds are the middle (least to most); the reads' milliseconds, the writes and the MiB written are the middle ones.
+One kernel, 634d9bedc9, three rounds on each disk. On the ext4 disk both `/data` and the root image are ext4, so the image's journal stands on that of `/data`. Seconds are the middle (least to most); the reads' milliseconds, the writes and the MiB written are the middle ones.
 
 | | ext2 | ext4 |
 |---|---:|---:|
@@ -25,7 +25,7 @@ One kernel, 75baaeb528, three rounds on each disk. On the ext4 disk both `/data`
 
 ## Chromium and Blender
 
-The kernel is eb7b67a665, three rounds on each disk in turn. Chromium is the GNU root's, which the installed system runs from partition 3, and that partition is of the disk's type too. It has the 1.9 GiB of the GNU root that Chromium needs. Blender draws by the processor here.
+The kernel is 0b89699487, three rounds on each disk in turn. Chromium is the GNU root's, which the installed system runs from partition 3, and that partition is of the disk's type too. It has the 1.9 GiB of the GNU root that Chromium needs. Blender draws by the processor here.
 
 | | ext2 | ext4 |
 |---|---:|---:|
@@ -41,9 +41,9 @@ The kernel is eb7b67a665, three rounds on each disk in turn. Chromium is the GNU
 
 ## This kernel and the last release's
 
-Before that, be513a747a and 7c843e1bb7 on one ext2 disk, three rounds each in turn. The account had logged in before, so the login writes less.
+Before that, bea7ff3a62 and 7c843e1bb7 on one ext2 disk, three rounds each in turn. The account had logged in before, so the login writes less.
 
-| | 7c843e1bb7 | be513a747a |
+| | 7c843e1bb7 | bea7ff3a62 |
 |---|---:|---:|
 | boot | 3.38 (3.29 to 3.42) | 3.29 (2.91 to 3.46) |
 | login | 1.03 (0.94 to 1.12) | 1.03 (0.98 to 1.12) |
@@ -56,7 +56,7 @@ The disk read the same. The programs of ext2 have not become slower by the journ
 
 ## A full `/data`
 
-The root image was made with holes, and a write into a hole needs a block of `/data`. With `/data` full it failed, the root went read-only, and the next removal of a file by the same session answered EIO, once, since it waits for what that session wrote on the other volume (`vfs_given_write`). It is so with an image of either type; on ext4 it came within seconds, as the image's journal had never been written. `machine.nix-generations`' `nocache` met it. The image is now written in full where it is put on a machine (2a295ab6da), and then:
+The root image was made with holes, and a write into a hole needs a block of `/data`. With `/data` full it failed, the root went read-only, and the next removal of a file by the same session answered EIO, once, since it waits for what that session wrote on the other volume (`vfs_given_write`). It is so with an image of either type; on ext4 it came within seconds, as the image's journal had never been written. `machine.nix-generations`' `nocache` met it. The image is now written in full where it is put on a machine (606c45a862), and then:
 
 * **The system goes on** with `/data` full to the last block root may take: the root is written and synced, the log too, and once a file is removed everything works as before.
 * **A program is told** `No space left on device`. The file manager's status line shows 0 bytes free. Firefox, whose profile cannot be made, says that the profile is missing.
