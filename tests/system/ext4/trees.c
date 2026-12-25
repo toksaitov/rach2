@@ -870,7 +870,7 @@ static unsigned long sum(int fd, const char *path, unsigned long crc, long long 
  * too. */
 static unsigned long sum_of(int fd, const char *path, long long size)
 {
-    unsigned long crc = 0;
+    unsigned long crc;
     void *map;
     int k;
 
@@ -902,7 +902,7 @@ static void look_at(const char *path, const struct stat *st, long k)
     static char names[PIECE], value[PIECE];
     char line[400], *at[512];
     unsigned long crc = 0;
-    int fd = -1, flags = 0, gen = 0, n, i;
+    int fd, flags = 0, gen = 0, n, i;
     ssize_t len;
 
     (void)k;
