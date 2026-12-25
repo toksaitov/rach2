@@ -200,7 +200,8 @@ let
   # everywhere, the remote desktop's and the login window's too. wlroots
   # 0.20.3 needs wlroots-queued-events.patch alone.
   # xfce4-session, which also takes NixOS's place everywhere, gives the
-  # programs it starts no protection either.
+  # programs it starts no protection either, and Mousepad, the text editor,
+  # leaves a file as it was when a save fails, as on a full disk.
   labwcPatched = final: prev: {
     labwc = (prev.labwc.override {
       wlroots_0_20 = prev.wlroots_0_20.overrideAttrs (old: {
@@ -222,6 +223,10 @@ let
     xfce4-session = prev.xfce4-session.overrideAttrs (old: {
       pname = "rach2-xfce4-session";
       patches = (old.patches or [ ]) ++ [ ./session-oom.patch ];
+    });
+    mousepad = prev.mousepad.overrideAttrs (old: {
+      pname = "rach2-mousepad";
+      patches = (old.patches or [ ]) ++ [ ./mousepad-failed-save.patch ];
     });
   };
 
