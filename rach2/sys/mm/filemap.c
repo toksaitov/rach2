@@ -2449,8 +2449,8 @@ static struct dshare *dshare_walk_next(struct dshare_walk *w)
  * walks the tables (`filemap_scan`).
  */
 
-/* Where the walk goes on. Under `dshare_lock`, for a pass at its start and its
- * end; of two passes at once the later end stands. */
+/* Where the walk goes on, for the one pass that is under way (`idle_walking`)
+ * or the next. */
 struct idle_walk {
     struct dshare_walk records; /* the records still to come */
     uint64_t made;              /* the number of the one it is in */
@@ -2458,6 +2458,7 @@ struct idle_walk {
     uint64_t begun;             /* `idle_changes` at the round's start */
 };
 static struct idle_walk idle_next = {DSHARE_WALK_ALL, 0, 1, 0};
+static int idle_walking; /* a pass is under way; under `dshare_lock` */
 
 /** The frames whose last entry went: without a new one no page has become one
  * that no entry maps. */
@@ -2535,9 +2536,15 @@ static uint32_t idle_record(struct dshare *ds, struct idle_walk *w, uint32_t wan
     return freed;
 }
 
-/** One pass, from where the last one ended. `*ended` is set by the pass that
+/**
+ * One pass, from where the last one ended. `*ended` is set by the pass that
  * ends a round over the records, and `*same` when that round found nothing to
- * take and no page lost its last entry during it. */
+ * take and no page lost its last entry during it. Passes go one at a time, and
+ * one that finds another under way ends at once. Of two in one file the second
+ * would find the file's lock held, pass the file over and end the round, and
+ * kswapd's turn, which counts the rounds, would end before the clean pages
+ * behind a long run of locked ones.
+ */
 uint32_t filemap_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *ended, int *same)
 {
     static const struct dshare_walk all = DSHARE_WALK_ALL;
@@ -2549,6 +2556,12 @@ uint32_t filemap_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *ende
     *ended = 0;
     *same = 0;
     flags = spin_lock_irqsave(&dshare_lock);
+    if (idle_walking) {
+        spin_unlock_irqrestore(&dshare_lock, flags);
+        *scanned = 1;
+        return 0;
+    }
+    idle_walking = 1;
     w = idle_next;
     spin_unlock_irqrestore(&dshare_lock, flags);
     while (freed < want && looks != 0) {
@@ -2571,6 +2584,7 @@ uint32_t filemap_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *ende
     }
     flags = spin_lock_irqsave(&dshare_lock);
     idle_next = w;
+    idle_walking = 0;
     spin_unlock_irqrestore(&dshare_lock, flags);
     *scanned = scan - looks;
     return freed;

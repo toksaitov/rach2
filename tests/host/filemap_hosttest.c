@@ -74,7 +74,8 @@
  * taken only when free, and never one that an entry maps, a fault or a device
  * holds, or a store made dirty until a pass has written it. Its walk of a
  * file's pages goes on where it ended, also past a try of the lock that failed,
- * and a write-back pass rests with the lock let go once such a try has. With
+ * and a write-back pass rests with the lock let go once such a try has. One
+ * pass of the walk goes at a time, and another beside it ends no round. With
  * --idle-only the rows of that walk run alone.
  *
  * A pass cleans a page as Linux's write-back does, while a writable mapping
@@ -370,10 +371,19 @@ uintptr_t shmem_next(struct shmem *sh, uint32_t *pgoff, uint32_t *looks)
     return 0;
 }
 
+/* What another processor does while a pass of the walk is in the file, once. */
+static void (*model_walk_hook)(void);
+
 /** Whether an entry maps the model frame. */
 int rmap_mapped(uintptr_t phys)
 {
+    void (*hook)(void) = model_walk_hook;
+
     (void)phys;
+    model_walk_hook = NULL;
+    if (hook) {
+        hook();
+    }
     return reclaim_entries != 0;
 }
 
@@ -1867,8 +1877,20 @@ static void idle_dirty_rows(struct vm_file *f)
     f->refs = 1;
 }
 
+/** Another thread's pass while one is in the file, whose lock that one has. */
+static void idle_beside(void)
+{
+    uint32_t scanned = 0;
+    int ended, same;
+
+    check(filemap_scan(32, 16, &scanned, &ended, &same) == 0 && scanned == 1 && !same,
+          "a pass beside another takes nothing");
+    check(!ended, "and does not end the round that the other is in");
+}
+
 /** A walk that stops for its budget goes on from there, and a round is said to
- * leave nothing to look at only when no page lost its last entry in it. */
+ * leave nothing to look at only when no page lost its last entry in it. A round
+ * is ended by the pass that came through it, and by no other. */
 static void idle_walk_rows(void)
 {
     int same;
@@ -1883,6 +1905,9 @@ static void idle_walk_rows(void)
     check(idle_gives(16, 0, 0, &same) == 0 && !same,
           "one during which a page lost its last entry asks for another");
     check(idle_gives(16, 0, 0, &same) == 0 && same, "which finds nothing");
+    model_walk_hook = idle_beside;
+    check(idle_gives(16, 0, 0, &same) == 0 && same && idle_ended && !model_walk_hook,
+          "a pass beside which another came ends its round itself");
     reclaim_entries = 0;
 }
 

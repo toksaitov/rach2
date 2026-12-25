@@ -159,9 +159,10 @@ int filemap_reclaim(uintptr_t phys, int *freed);
  * left to the flusher. `*scanned` is set to the entries looked at, `*ended`
  * when the pass came to the end of the last file, after which the next begins
  * with the first again, and `*same` when a pass made at once would find nothing
- * either, until an entry goes (`lru_counts`' `unmapped`). Returns the frames
- * that came back. Neither sleeps nor waits for a file's lock. Reclaim's, as
- * `filecache_scan` is.
+ * either, until an entry goes (`lru_counts`' `unmapped`). One pass goes at a
+ * time: a call beside another's has one look, takes nothing and ends no round.
+ * Returns the frames that came back. Neither sleeps nor waits for the lock of
+ * a file. Reclaim's, as `filecache_scan` is.
  */
 uint32_t filemap_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *ended, int *same);
 
