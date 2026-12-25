@@ -58,6 +58,14 @@
 #include "../mm/usercopy.h"
 #include "../proc/process.h"
 
+/* How far a reader of a file's write-back errors has read them, as a
+ * description's `wb_seen` and `ino_seen`: those of the file system it is on
+ * (`vfs_fsync`) and its own (`vfs_ino_err_check`). */
+struct loop_seen {
+    uint32_t fs;
+    uint32_t file;
+};
+
 struct loop_device {
     block_device_t dev; /* first: a device pointer is a loop pointer */
     int used;           /* the slot is taken, whether or not it is attached */
@@ -73,10 +81,7 @@ struct loop_device {
     const struct vfs_mount *base;
     void *node;
     void *handle;
-    /* The attachment's cursor into the write-back errors of the file
-     * system the file is on, which the flush reports from (`vfs_fsync`),
-     * as Linux's loop syncs through its own open of the file. */
-    uint32_t wb_seen;
+    struct loop_seen seen; /* the attachment's place in the write-back errors */
     int writable;
     /* A writable attachment's reservation of the file for writing through
      * `mnt` (`fd_ofd_access`), as Linux's loop holds its file open for
@@ -92,7 +97,7 @@ struct loop_device {
     int release_due;          /* the medium went during a transfer: the last one out releases */
     int leaving;              /* `loop_device_gone` works on it: the slot is not let go */
     char path[LOOP_PATH_MAX]; /* what it was called when it was attached */
-    uint32_t ino;             /* the file's inode number, which LOOP_GET_STATUS64 reports */
+    uint64_t ino;             /* the file's inode number, which LOOP_GET_STATUS64 reports */
     int autoclear;            /* detach when the last description and mount have gone */
     int opens;                /* descriptions open on the node, attached or not */
     int mounts;               /* the mounts of the device, from before the record of one has
@@ -101,7 +106,7 @@ struct loop_device {
 
 static struct loop_device loops[LOOP_DEVICES];
 
-/* Everything a slot says but what its attachment alone reads: `wb_seen`, which
+/* Everything a slot says but what its attachment alone reads: `seen`, which
  * the flushes use, and `wres`. The file (`mnt`, `node`, `handle`) and the
  * device's size and flags change only while the slot is not attached and no
  * transfer is in flight, and so a transfer reads them once it is counted. Taken
@@ -113,7 +118,7 @@ struct loop_file {
     struct vfs_mount *mnt;
     void *node;
     void *handle;
-    uint32_t ino;
+    uint64_t ino;
     int writable;
     uint32_t writes; /* `writes` as the transfer began, for the flush */
 };
@@ -330,6 +335,22 @@ static int loop_write(block_device_t *device, uint64_t lba, uint32_t count, cons
 }
 
 /**
+ * Sync the file `ino` of `mnt`, open as `handle`: 0, the sync's error, or a
+ * write-back error recorded since `*seen` looked, which moves past it, as
+ * Linux's loop syncs through its own open of the file (`lo_req_flush`,
+ * drivers/block/loop.c). The file's own errors are asked for beside the file
+ * system's, since a type may keep no page whose write-back failed, as FUSE
+ * does, and the next sync then finds nothing that fails.
+ */
+static int loop_sync_file(struct vfs_mount *mnt, void *handle, uint64_t ino, struct loop_seen *seen)
+{
+    int rc = vfs_fsync(mnt, handle, &seen->fs);
+    int kept = vfs_ino_err_check(mnt, ino, &seen->file);
+
+    return rc != 0 ? rc : kept;
+}
+
+/**
  * Sync the file, in the call; `request` is always NULL for this device. The
  * device is marked flushed only when no write was answered while the sync
  * slept, since the sync may not have covered it.
@@ -345,7 +366,7 @@ static int loop_flush(block_device_t *device, struct block_request *request)
         return -EIO;
     }
     loop_fs_enter();
-    rc = vfs_fsync(f.mnt, f.handle, &loop->wb_seen);
+    rc = loop_sync_file(f.mnt, f.handle, f.ino, &loop->seen);
     loop_fs_exit();
     loop_end(loop, &f, 0, rc == 0);
     return rc == 0 ? 0 : -EIO;
@@ -727,8 +748,8 @@ static int loop_take_desc(const struct open_file *ofd, struct vfs_ref *ref)
 }
 
 /**
- * Sync the file just opened as `handle`, through the attachment's cursor
- * `seen` into its file system's write-back errors, then check again, under
+ * Sync the file just opened as `handle`, through the attachment's place
+ * `seen` in its write-back errors, then check again, under
  * the mount's namespace lock, that its length is whole sectors and that it
  * is not open elsewhere, attached, or mapped shared: on disk at all, and in
  * memory (tmpfs) through a descriptor open for writing, whose stores reach
@@ -740,9 +761,10 @@ static int loop_take_desc(const struct open_file *ofd, struct vfs_ref *ref)
  * here too: a disk file's looks for a device under the lock the caller keeps,
  * and `loop_publish` looks for one of a file in memory again.
  */
-static int loop_prepare(struct vfs_ref *ref, void *handle, struct vfs_stat *st, uint32_t *seen)
+static int loop_prepare(struct vfs_ref *ref, void *handle, struct vfs_stat *st,
+                        struct loop_seen *seen)
 {
-    int rc = vfs_fsync(ref->mnt, handle, seen);
+    int rc = loop_sync_file(ref->mnt, handle, st->ino, seen);
 
     if (rc == 0) {
         rc = vfs_getattr(ref->mnt, ref->node, st);
@@ -764,8 +786,8 @@ struct loop_new {
     void *node;
     void *handle;
     struct open_file *wres; /* NULL for a read-only device */
-    uint32_t seen;          /* the cursor into the write-back errors */
-    uint32_t ino;
+    struct loop_seen seen;  /* the place in the write-back errors */
+    uint64_t ino;
     uint64_t size;  /* in bytes, whole sectors */
     uint32_t phase; /* where the first byte lies in a sector of the medium */
     const char *path;
@@ -806,7 +828,7 @@ static int loop_publish(struct loop_device *loop, const struct loop_new *f)
         loop->node = f->node;
         loop->handle = f->handle;
         loop->wres = f->wres;
-        loop->wb_seen = f->seen;
+        loop->seen = f->seen;
         loop->writable = f->wres != NULL;
         loop->ino = f->ino;
         k_strncpy(loop->path, f->path, sizeof(loop->path));
@@ -965,7 +987,8 @@ static int loop_attach_from(int index, const char *path, const struct open_file 
         rc = vfs_open_node(ref.mnt, ref.node, writable ? 2 : 0, &f.handle);
     }
     if (rc == 0) {
-        vfs_wb_err_sample(ref.mnt, &f.seen, &seen_fs);
+        vfs_wb_err_sample(ref.mnt, &f.seen.fs, &seen_fs);
+        f.seen.file = vfs_ino_err_sample(ref.mnt, st.ino);
         rc = loop_prepare(&ref, f.handle, &st, &f.seen);
         if (rc != 0) {
             vfs_release(ref.mnt, f.handle);
@@ -983,7 +1006,7 @@ static int loop_attach_from(int index, const char *path, const struct open_file 
     vfs_leave(ref.mnt);
     f.mnt = ref.mnt;
     f.node = ref.node;
-    f.ino = (uint32_t)st.ino;
+    f.ino = st.ino;
     f.size = st.size;
     f.phase = loop_phase(&ref, f.handle);
     f.path = path;
@@ -1278,7 +1301,7 @@ static void loop_info_fill(const struct loop_device *loop, uint8_t *info)
         (loop->writable ? 0u : LO_FLAGS_READ_ONLY) | (loop->autoclear ? LO_FLAGS_AUTOCLEAR : 0u);
 
     k_memset(info, 0, INFO_SIZE);
-    k_memcpy(info + INFO_INODE, &loop->ino, 4);
+    k_memcpy(info + INFO_INODE, &loop->ino, 8);
     k_memcpy(info + INFO_NUMBER, &number, 4);
     k_memcpy(info + INFO_FLAGS, &flags, 4);
     k_strncpy((char *)info + INFO_NAME, loop->path, INFO_NAME_SIZE - 1);

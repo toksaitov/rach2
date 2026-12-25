@@ -78,6 +78,10 @@ static int failures, depth, opened, refs, active, busy, resolves;
    on another mount, a missing path, a shared mapping of the file, and a
    shared mapping made during the sync. */
 static int open_error, sync_error, switch_mount, missing, mapped, map_in_sync;
+/* The failed write-backs of the file, and those a sync has reported. */
+static uint32_t file_errors, file_reported;
+/* The file's inode number, past 32 bits as a FUSE daemon may give one. */
+#define FILE_INO (((uint64_t)7 << 32) | 5u)
 static char payload[4096], replacement[512], output[512];
 /* The walk sequence, which each modelled change of what a path names moves. */
 static uint64_t seq_now;
@@ -229,6 +233,7 @@ int vfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
     }
     st->mode = KRFFS_IS_DIR(head.mode) ? 0040000u : 0100000u;
     st->size = head.data_size;
+    st->ino = FILE_INO;
     return 0;
 }
 
@@ -269,6 +274,26 @@ void vfs_wb_err_sample(struct vfs_mount *mnt, uint32_t *file, uint32_t *fs)
     (void)mnt;
     *file = 0;
     *fs = 0;
+}
+
+/** Start a cursor into the file's own write-back errors at the last one that
+ * a sync has reported. */
+uint32_t vfs_ino_err_sample(struct vfs_mount *mnt, uint64_t ino)
+{
+    (void)mnt;
+    check(ino == FILE_INO, "the cursor is the attached file's");
+    return file_reported;
+}
+
+/** Report a failed write-back of the file that `*seen` has not seen, once. */
+int vfs_ino_err_check(struct vfs_mount *mnt, uint64_t ino, uint32_t *seen)
+{
+    int rc = *seen != file_errors ? -ENOSPC : 0;
+
+    (void)mnt;
+    check(ino == FILE_INO, "the errors asked for are the attached file's");
+    *seen = file_reported = file_errors;
+    return rc;
 }
 
 /** Close the published description. */
@@ -450,6 +475,7 @@ static void reset(void)
     mount.dev = &disk;
     depth = opened = refs = active = busy = resolves = 0;
     open_error = sync_error = switch_mount = missing = mapped = map_in_sync = 0;
+    file_errors = file_reported = 0;
     waiting = NULL;
 }
 
@@ -643,6 +669,28 @@ static void error_rows(void)
     }
 }
 
+/** A write-back of the file that failed, and whose pages were not kept, as on
+ * FUSE, fails the next flush of the device alone, though the sync itself has
+ * nothing left that fails; one that nobody was told of before the attachment
+ * fails that, and one already told does not. */
+static void flush_row(void)
+{
+    block_device_t *loop;
+
+    reset();
+    file_errors = 1;
+    check(loop_attach(0, "/image", 1) == -ENOSPC && !loops[0].used && !opened && !refs,
+          "flush: a lost write nobody was told of fails the attachment");
+    check(loop_attach(0, "/image", 1) == 0, "flush: a lost write told before does not");
+    loop = loop_attached_at(0);
+    check(loop && loop->flush(loop, NULL) == 0, "flush: a flush with nothing lost succeeds");
+    file_errors++;
+    check(loop && loop->flush(loop, NULL) == -EIO, "flush: a lost write of the file fails a flush");
+    check(loop && loop->flush(loop, NULL) == 0, "flush: the flush after it succeeds");
+    check(loops[0].in_flight == 0 && loop_detach(0) == 0 && !depth && !opened && !refs && !active,
+          "flush: the attachment detaches whole");
+}
+
 /** Copy a loop ioctl's status block in, which fails: no row issues one. */
 int copy_from_user(void *dst, const void __user *src, size_t n)
 {
@@ -662,7 +710,7 @@ int copy_to_user(void __user *dst, const void *src, size_t n)
 }
 
 /** Run the relocation row, the phase and nested rows, the moved path's
- *  row and the error rows, and return 1 when any check failed. */
+ *  row, the error rows and the flush's, and return 1 when any check failed. */
 int main(void)
 {
     relocation_row();
@@ -670,6 +718,7 @@ int main(void)
     nested_row();
     moved_row();
     error_rows();
+    flush_row();
     if (!failures) {
         printf("loop-attach-hosttest: result: pass: relocation, reuse and cleanup\n");
     }
