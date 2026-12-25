@@ -2588,7 +2588,7 @@ $(BUS_ROOTS): $(ARCH_CASE_DIR)/bus/%.disk: krffs/manifests/disk-test.manifest \
 # `tests/run ext2stop`: an ext2 volume stopped under writes, judged by Rach2's
 # next writable mount and its check first, then the host's e2fsck -fn and the
 # sentinel files, against the same volume powered off in order; and one
-# stopped at the end of an rm -rf of a tree, which the check must mount
+# stopped after an rm -rf of a tree, which the check must mount
 # writable and e2fsck -fy repair clean; and init's shutdown on a slow disk,
 # under a program that saves a file at SIGTERM and under processes that hold
 # removed files, and on a disk whose writes never return. They are the machine

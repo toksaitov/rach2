@@ -2,10 +2,11 @@
  * ext2stop_scenario.c: the scenario of machine.ext2stop, an ext2 volume
  * stopped under writes and judged against an orderly shutdown: Rach2's next
  * writable mount and its check first, then the host's e2fsck -fn, then the
- * sentinel files; of its case rmtree, a volume stopped at the end of an
- * rm -rf of a tree, judged by the next mount's check and by e2fsck; and of
- * the cases save, holders and dead, which shut a machine down on a disk made
- * slow, or one whose writes never return.
+ * sentinel files; of its case rmtree, a volume stopped once the names an
+ * rm -rf of a tree removed are off the disk and the removed directories'
+ * counts of 0 are not on it, judged by the next mount's check and by e2fsck;
+ * and of the cases save, holders and dead, which shut a machine down on a disk
+ * made slow, or one whose writes never return.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -97,24 +98,30 @@ static const char umount_line[] = "umount /mnt/s && echo UMOUNT\"\"OK; echo UMOU
 
 /* The tree of the case rmtree: /mnt/s/tree, three directories under it, three
  * under each, and two under each of those, 31 directories in all (TREE_DIRS),
- * with 54 files, written and synced, each of the 54 then fsynced, since the
- * fsync reports a failed writeback of the file and sync(2) does not, and
- * each directory printed as `DIR=INODE:LINKS`; TREEOK only when every step
- * succeeded. A directory's entries reach the disk before its mkdir or
- * create returns, which fails when they do not. */
+ * with 54 files, then 16 files beside it, written and synced, each of the 54
+ * then fsynced, since the fsync reports a failed writeback of the file and
+ * sync(2) does not, and each directory printed as `DIR=INODE:LINKS`; TREEOK
+ * only when every step succeeded. Inodes are given in order and a block of the
+ * table has 16, so the last of the 16 files, z15, is in a block with none of
+ * the tree's. */
 #define TREE_DIRS 31
 static const char tree_line[] =
     "ok=1; for a in 0 1 2; do for b in 0 1 2; do d=/mnt/s/tree/a$a/b$b; mkdir -p $d/c0 $d/c1 "
     "|| ok=0; for f in 0 1 2; do echo x$a$b$f > $d/f$f || ok=0; head -c 9000 /dev/zero > "
-    "$d/c0/g$f || ok=0; done; done; done; sync; t=$(find /mnt/s/tree -type f) || ok=0; set -- "
-    "$t; [ $# -eq 54 ] || ok=0; busybox fsync $t || ok=0; t=$(find /mnt/s/tree -type d) || ok=0; "
-    "for d in $t; do stat -c DIR=%i:%h $d || ok=0; done; [ $ok -eq 1 ] && echo TREE\"\"OK; "
-    "echo TREE\"\"END\r";
+    "$d/c0/g$f || ok=0; done; done; done; i=0; while [ $i -lt 16 ]; do echo z > /mnt/s/z$i || "
+    "ok=0; i=$((i+1)); done; sync; t=$(find /mnt/s/tree -type f) || ok=0; set -- $t; [ $# -eq 54 ] "
+    "|| ok=0; busybox fsync $t || ok=0; t=$(find /mnt/s/tree -type d) || ok=0; for d in $t; do "
+    "stat -c DIR=%i:%h $d || ok=0; done; [ $ok -eq 1 ] && echo TREE\"\"OK; echo TREE\"\"END\r";
 
 /* The removal of the case rmtree: the flusher's turns off, so that nothing the
- * removal leaves dirty reaches the disk before the stop, then rm -rf. */
+ * removal leaves dirty reaches the disk by itself before the stop, then rm -rf,
+ * and an fsync of z15. A removed name may wait in the cache until any file's
+ * fsync, which writes every name removed before it. z15 is on the disk already
+ * and shares no block of the table with the tree, so the removed directories'
+ * counts, which follow their names, stay in the cache. */
 static const char rm_line[] = "echo 0 > /proc/sys/vm/dirty_writeback_centisecs && "
-                              "rm -rf /mnt/s/tree && echo RM\"\"OK; echo RM\"\"END\r";
+                              "rm -rf /mnt/s/tree && busybox fsync /mnt/s/z15 && "
+                              "echo RM\"\"OK; echo RM\"\"END\r";
 static const char gone_line[] = "[ -e /mnt/s/tree ] || echo TREE\"\"GONE; echo GONE\"\"END\r";
 
 /* One boot of a machine, as the scenario drives it. */
@@ -571,14 +578,13 @@ static const char *check_counts(const char *w, struct counted *k, char *bad, siz
  * its check against `checked`, a check expected or not, and run the checks
  * of the boot after a stop. A checked volume must keep the HELD inodes as
  * orphans, and may keep more: the files a writer removed whose inode or bit
- * the stop kept from the disk, after the entry that named them, which the
- * removal writes at once. It may also keep files whose size or i_blocks is
- * behind their pointers, which a stop leaves when a pointer block reached
- * the disk before the inode, but sets the bit of no block a file names,
- * since each bit reaches the disk before any pointer to its block. What it
- * counted goes in `*k`, whose orphans are -1 when there
- * is no record of that form. Assertions PREFIX-writable, PREFIX-check,
- * PREFIX-same, PREFIX-wrote and PREFIX-umount.
+ * the stop kept from the disk, after the entry that named them, whose removal
+ * goes before both. It may also keep files whose size or i_blocks is behind
+ * their pointers, which a stop leaves when a pointer block reached the disk
+ * before the inode, but sets the bit of no block a file names, since each bit
+ * reaches the disk before any pointer to its block. What it counted goes in
+ * `*k`, whose orphans are -1 when there is no record of that form. Assertions
+ * PREFIX-writable, PREFIX-check, PREFIX-same, PREFIX-wrote and PREFIX-umount.
  */
 static void mount_after(struct lc *l, struct boot *b, const char *dev, const char *prefix,
                         int checked, struct counted *k)
@@ -786,9 +792,9 @@ static int allowed_text(char *text, const long held[HELD], struct tally *t)
  * each bit reaches the disk before any pointer to its block. The inodes no
  * name reaches and the files kept are counted in `*t`.
  *
- * Beyond the held inodes, those are the files a writer removed: the removal
- * writes the entry to the disk at once, so that no name there names a freed
- * inode, and leaves the inode's free to write back, its cleared pointers
+ * Beyond the held inodes, those are the files a writer removed: the removed
+ * entry reaches the disk before the inode's free, so that no name there names
+ * a freed inode, and the free is left to write back, its cleared pointers
  * first, then its zeroed slot and its bits. A stop before all of it is on
  * the disk leaves the inode unattached, or deleted with a zero deletion
  * time, or zeroed with its bit set.
@@ -1049,11 +1055,12 @@ static void rmtree_check(struct lc *l, struct cut *k)
 
 /**
  * The case rmtree: a volume made as the others, the tree written and synced,
- * the flusher's turns off and the tree removed by rm -rf, and QEMU ended by
- * QMP's quit at once, which leaves the disk as a panic would, every
- * removed entry on it and none of the removed directories' counts. The next
- * boot's check must set those counts to 0 and mount the volume writable, and
- * e2fsck -fy must leave a volume e2fsck -fn calls clean.
+ * the flusher's turns off, the tree removed by rm -rf and a file beside it
+ * fsynced, and QEMU ended by QMP's quit at once, which leaves the disk as a
+ * panic would, every removed entry off it and none of the removed directories'
+ * counts of 0 on it. The next boot's check must set those counts to 0 and mount
+ * the volume writable, and e2fsck -fy must leave a volume e2fsck -fn calls
+ * clean.
  */
 static int rmtree(struct etude_case *c)
 {

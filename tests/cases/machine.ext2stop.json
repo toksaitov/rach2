@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "family_id": "machine.ext2stop",
-  "summary": "An ext2 volume stopped under writes, judged by Rach2's next writable mount and its check first, then the host's e2fsck -fn and the sentinel files, against the same volume powered off in order, and one stopped at the end of an rm -rf of a tree, judged by the next mount's check and e2fsck; and a power off on a slow disk, under a program that saves a file at SIGTERM and under processes that hold removed files, and on a disk whose writes never return; the program is tests/cases/machine/ext2stop_scenario.c",
+  "summary": "An ext2 volume stopped under writes, judged by Rach2's next writable mount and its check first, then the host's e2fsck -fn and the sentinel files, against the same volume powered off in order, and one stopped once the names an rm -rf of a tree removed are off the disk, judged by the next mount's check and e2fsck; and a power off on a slow disk, under a program that saves a file at SIGTERM and under processes that hold removed files, and on a disk whose writes never return; the program is tests/cases/machine/ext2stop_scenario.c",
   "cases": [
     {
       "case_id": "machine.ext2stop.writes",
@@ -443,7 +443,7 @@
     },
     {
       "case_id": "machine.ext2stop.rmtree",
-      "behavior": "An ext2 volume that QEMU's quit stops at the end of an rm -rf of a synced tree of 31 directories and 54 files, with the flusher's turns off, so that every removed entry is on the disk and no removed directory's count of 0 is, mounts writable at the next boot, its check setting the count of each removed directory it finds to 0 and keeping them with the files for e2fsck, the tree gone; and e2fsck -fy leaves a volume e2fsck -fn calls clean",
+      "behavior": "An ext2 volume that QEMU's quit stops after an rm -rf of a synced tree of 31 directories and 54 files and an fsync of a file beside it, with the flusher's turns off, so that every name is off the disk and no removed directory's count of 0 is on it, mounts writable at the next boot, its check setting the count of each removed directory it finds to 0 and keeping them with the files for e2fsck, the tree gone; and e2fsck -fy leaves a volume e2fsck -fn calls clean",
       "units": [
         "ext2",
         "rach2/sys/fs/ext2.c",
@@ -517,7 +517,7 @@
           "step_id": "stop",
           "stage": "execute",
           "machine": "stop",
-          "does": "boot os-real from its RAM image, log in as root, mount the volume, write and sync the tree, set /proc/sys/vm/dirty_writeback_centisecs to 0, remove the tree with rm -rf and end the machine with QMP's quit at once"
+          "does": "boot os-real from its RAM image, log in as root, mount the volume, write and sync the tree and 16 files beside it, set /proc/sys/vm/dirty_writeback_centisecs to 0, remove the tree with rm -rf, fsync the last of the 16, whose inode is in a block of the table with none of the tree's, and end the machine with QMP's quit at once"
         },
         {
           "step_id": "check",
@@ -622,7 +622,7 @@
         },
         {
           "assertion_id": "rmtree-removed",
-          "checks": "the flusher's turns are set off and rm -rf removes the tree",
+          "checks": "the flusher's turns are set off, rm -rf removes the tree and the fsync of the file beside it succeeds",
           "source": "scenario"
         },
         {
