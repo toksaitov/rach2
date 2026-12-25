@@ -5,7 +5,7 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/host_threads.c tests/host/compat/psi_none.c
- * host-deps: tests/host/compat/atomic_host.c tests/host/compat/writes_none.c
+ * host-deps: tests/host/compat/atomic_host.c
  * host-cflags: -pthread
  *
  * The test includes rach2/sys/fs/bcache.c whole, with `current_proc` a
@@ -29,6 +29,13 @@
  * sync leaves every block's last version on the device and the dirty lists
  * empty and whole.
  *
+ * One row gives the device a journal, with which a sync has several writes on
+ * the disk at once, each ended later in any order, and has a quarter of the
+ * blocks kept from their places by a transaction and let go by turns: no kept
+ * version may reach the device. It runs again with a device that fails some of
+ * those writes, where a sync may fail, but one that answers 0 has still left
+ * every version let go before it began.
+ *
  * Before those, one thread plays a rival that takes a block again the moment it
  * lets it go, or changes what a block waits for at each write of it: a get, a
  * sync and a write of one block must end after a few of its turns.
@@ -50,6 +57,7 @@ static __thread process_t *thread_proc;
 #define current_proc thread_proc
 
 #include "fs/bcache.c"
+#include "block/writes.h"
 #include "host_threads.h"
 
 extern int printf(const char *format, ...);
@@ -384,6 +392,15 @@ static uint64_t stored[BLOCKS];
 static uint64_t released[BLOCKS];
 /* Writes of a block whose bytes were not one version. */
 static int torn_writes;
+/* The journal's row: set while it runs; the version a transaction keeps each
+ * block at, or 0, which changes only under the block's hold; and the writes of
+ * a kept version, the journal's own ends of a write, and the most writes one
+ * sync had out. */
+static int journal_row;
+/* Set while the device fails one in sixteen of the several writes. */
+static int failing;
+static uint64_t kept_at[BLOCKS];
+static int kept_writes, journal_ends, most_out;
 
 /** The version the block at `p` holds, or ~0 when its bytes are not one
  * version: its first and last words differ, or a byte between is not the
@@ -444,6 +461,9 @@ static int disk_write(block_device_t *d, uint64_t lba, uint32_t count, const voi
             __atomic_add_fetch(&torn_writes, 1, __ATOMIC_SEQ_CST);
             continue;
         }
+        if (v != 0 && v == __atomic_load_n(&kept_at[blk], __ATOMIC_SEQ_CST)) {
+            __atomic_add_fetch(&kept_writes, 1, __ATOMIC_SEQ_CST);
+        }
         __atomic_store_n(&on_disk[blk], v, __ATOMIC_SEQ_CST);
     }
     __builtin_memcpy(image + lba * 512u, buf, (size_t)count * 512u);
@@ -490,6 +510,86 @@ int block_request_flags(block_device_t *device, int write, uint64_t lba, uint32_
 {
     (void)flags;
     return block_request(device, write, lba, count, data);
+}
+
+/* The calling thread's own dice for the ends of its writes. */
+static __thread uint32_t dice;
+
+/** The next throw, below `n`. */
+static uint32_t throw_dice(uint32_t n)
+{
+    dice = dice * 1664525u + 1013904223u;
+    return (dice >> 8) % n;
+}
+
+/** Several writes at once (block/writes.h), which the journal's row alone has.
+ */
+int block_writes_open(struct block_writes *set, block_device_t *device)
+{
+    __builtin_memset(set, 0, sizeof(*set));
+    set->device = device;
+    return journal_row;
+}
+
+/** A place and its buffer; now and then the pool has no room beside a write
+ * that is out, or the heap no memory for a long one. */
+int block_writes_begin(struct block_writes *set, uint64_t lba, uint32_t count, uint8_t **data)
+{
+    struct block_request *r;
+    int place = 0;
+
+    if (set->n == BLOCK_WRITES_MOST || (set->n && throw_dice(8) == 0)) {
+        return -EAGAIN;
+    }
+    if (set->n == 0 && count > BLOCK_REQ_SECTORS && throw_dice(8) == 0) {
+        return -ENOMEM;
+    }
+    while (set->out[place]) {
+        place++;
+    }
+    r = calloc(1, sizeof(*r));
+    r->page = malloc((size_t)count * BLOCK_SECTOR_SIZE);
+    r->lba = lba;
+    r->count = count;
+    set->out[place] = r;
+    set->n++;
+    *data = r->page;
+    sched_yield();
+    return place;
+}
+
+/** Send the write, which the device takes when it ends. */
+int block_writes_send(struct block_writes *set, int place, uint32_t flags)
+{
+    set->out[place]->flags = flags;
+    if (set->n > __atomic_load_n(&most_out, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&most_out, set->n, __ATOMIC_SEQ_CST);
+    }
+    return 0;
+}
+
+/** End one write of the set, any of them, or none yet when the caller does not
+ * wait; the device has its bytes from here on. */
+int block_writes_end(struct block_writes *set, int wait, int *status)
+{
+    int place;
+
+    if (set->n == 0 || (!wait && throw_dice(4) != 0)) {
+        return -1;
+    }
+    CHECK(!wait || !mutex_held(&wb_lock), "a wait for an answer gives the write lock up");
+    do {
+        place = (int)throw_dice(BLOCK_WRITES_MOST);
+    } while (!set->out[place]);
+    *status = failing && throw_dice(16) == 0
+                  ? -EIO
+                  : block_request(set->device, 1, set->out[place]->lba, set->out[place]->count,
+                                  set->out[place]->page);
+    free(set->out[place]->page);
+    free(set->out[place]);
+    set->out[place] = 0;
+    set->n--;
+    return place;
 }
 
 /** The device's flush, which has nothing to do. */
@@ -552,6 +652,49 @@ static void raise_to(uint64_t *at, uint64_t v)
     }
 }
 
+/** The journal's end of a write (`bcache_journal`): the caller still holds the
+ * buffer, whose bytes are those of `version`. */
+static void journal_wrote(void *arg, struct bbuf *b, uint32_t sectors, uint64_t version, int rc)
+{
+    (void)arg;
+    CHECK((rc == 0 || failing) && sectors != 0 && b->holder != -1 &&
+              (version == 0 || version == b->touched),
+          "the journal is told of a write whose buffer is held as it was sent");
+    __atomic_add_fetch(&journal_ends, 1, __ATOMIC_SEQ_CST);
+}
+
+/** Whether block `blk` is one the journal's row changes in transactions. */
+static int journal_block(uint64_t blk)
+{
+    return journal_row && blk % 4 == 3;
+}
+
+/** One step of a writer on a transaction's block: keep a new version of it from
+ * its place, or let the one it keeps go there. */
+static void journal_step(uint64_t blk)
+{
+    struct bbuf *b = bcache_get(&disk, blk);
+    uint64_t v;
+
+    CHECK(b != 0 || failing, "a transaction's get finds a buffer");
+    if (!b) {
+        return;
+    }
+    CHECK(version_of(b->data) == __atomic_load_n(&stored[blk], __ATOMIC_SEQ_CST),
+          "a transaction's block holds the version its last holder stored");
+    if (kept_at[blk]) {
+        __atomic_store_n(&kept_at[blk], 0, __ATOMIC_SEQ_CST);
+        (void)bcache_journal_let(b, 0, BCACHE_BLOCK_BYTES);
+    } else {
+        v = __atomic_add_fetch(&next_version, 1, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&kept_at[blk], v, __ATOMIC_SEQ_CST);
+        version_put(b->data, v);
+        __atomic_store_n(&stored[blk], v, __ATOMIC_SEQ_CST);
+        bcache_journal_hold(b, 0, BCACHE_BLOCK_BYTES);
+    }
+    bcache_release(b);
+}
+
 /**
  * One step of a writer: take a block of its own, check that it holds the
  * version its last holder stored, store a new one and mark it, in one of
@@ -560,11 +703,17 @@ static void raise_to(uint64_t *at, uint64_t v)
 static void write_step(struct worker *w)
 {
     uint64_t blk = w->first + choose(w, w->count);
-    struct bbuf *b = bcache_get(&disk, blk);
     int how = (int)choose(w, 6);
+    struct bbuf *b;
     uint64_t v;
 
-    CHECK(b != 0, "a writer's get finds a buffer");
+    if (journal_block(blk)) {
+        journal_step(blk);
+        return;
+    }
+    how = journal_row && (how == 1 || how == 3) ? 2 : how; /* its commits keep the order */
+    b = bcache_get(&disk, blk);
+    CHECK(b != 0 || failing, "a writer's get finds a buffer");
     if (!b) {
         return;
     }
@@ -573,6 +722,9 @@ static void write_step(struct worker *w)
           "a block holds the version its last holder stored, through its writes and evictions");
     version_put(b->data, v);
     __atomic_store_n(&stored[blk], v, __ATOMIC_SEQ_CST);
+    if (journal_row && how >= 4) {
+        bcache_dirty(b); /* a write through takes the marked sectors alone there */
+    }
     switch (how) {
     case 0:
         bcache_dirty(b);
@@ -587,10 +739,10 @@ static void write_step(struct worker *w)
         bcache_dirty_pointer(b, 1 + blk % 4, 1 + (int)(blk % 2));
         break;
     case 4:
-        CHECK(bcache_write(b) == 0, "a write through succeeds");
+        CHECK(bcache_write(b) == 0 || failing, "a write through succeeds");
         break;
     default:
-        CHECK(bcache_write_unflushed(b) == 0, "an unflushed write through succeeds");
+        CHECK(bcache_write_unflushed(b) == 0 || failing, "an unflushed write through succeeds");
         break;
     }
     bcache_release(b);
@@ -611,8 +763,10 @@ static void read_step(struct worker *w)
 
     if (!b) {
         b = bcache_get(&disk, blk);
-        CHECK(b != 0, "a reader's get finds a buffer");
-        bcache_release(b);
+        CHECK(b != 0 || failing, "a reader's get finds a buffer");
+        if (b) {
+            bcache_release(b);
+        }
         return;
     }
     v = version_of(b->data);
@@ -625,6 +779,40 @@ static void read_step(struct worker *w)
           "and keeps it, and its key, until it is given back");
     bcache_unshare(b);
     __atomic_add_fetch(&shares, 1, __ATOMIC_SEQ_CST);
+}
+
+/** Whether the device has of each block the version `before` has or a later
+ * one, but for a transaction's blocks, whose log has it. */
+static int disk_has(const uint64_t *before)
+{
+    uint32_t i;
+
+    for (i = 0; i < BLOCKS; i++) {
+        if (!journal_block(i) && __atomic_load_n(&on_disk[i], __ATOMIC_SEQ_CST) < before[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/** A sync of the journal's row by the ways its volume has beside the others: a
+ * checkpoint's of a list of blocks, or the flusher's. */
+static void journal_sync(struct worker *w, const uint64_t *before)
+{
+    static __thread uint64_t list[BLOCKS];
+    uint32_t i, n = 0;
+    int rc;
+
+    if (choose(w, 2)) {
+        CHECK(bcache_writeback(&disk, bcache_marks()) >= 0 || failing, "a write-back succeeds");
+        return;
+    }
+    for (i = 0; i < BLOCKS; i++) {
+        list[n++] = i;
+    }
+    rc = bcache_write_blocks(&disk, list, n);
+    CHECK(rc == 0 || failing, "a checkpoint's writes succeed");
+    CHECK(rc != 0 || disk_has(before), "and leave every version let go before it began");
 }
 
 /**
@@ -642,26 +830,28 @@ static void sync_step(struct worker *w)
     for (i = 0; i < BLOCKS; i++) {
         before[i] = __atomic_load_n(&released[i], __ATOMIC_SEQ_CST);
     }
+    if (failing) {
+        __atomic_and_fetch(&disk.flags, ~(uint32_t)BLOCK_WRITE_FAILED, __ATOMIC_SEQ_CST);
+    }
+    if (journal_row && choose(w, 2)) {
+        journal_sync(w, before);
+        return;
+    }
     if (way <= 1) {
         rc = way ? bcache_sync_unflushed(&disk) : bcache_sync(&disk);
-        CHECK(rc == 0, "a sync succeeds");
-        for (i = 0; i < BLOCKS; i++) {
-            if (__atomic_load_n(&on_disk[i], __ATOMIC_SEQ_CST) < before[i]) {
-                CHECK(0, "a sync leaves on the device every version let go before it began");
-                break;
-            }
-        }
+        CHECK(rc == 0 || failing, "a sync succeeds");
+        CHECK(rc != 0 || disk_has(before),
+              "a sync leaves on the device every version let go before it began");
     } else if (way == 2) {
-        CHECK(bcache_sync_owned(&disk, 0) == 0, "a sync of every owner succeeds");
-        for (i = 0; i < BLOCKS; i++) {
-            if (__atomic_load_n(&on_disk[i], __ATOMIC_SEQ_CST) < before[i]) {
-                CHECK(0, "a sync of every owner leaves every version let go before it began");
-                break;
-            }
-        }
+        rc = bcache_sync_owned(&disk, 0);
+        CHECK(rc == 0 || failing, "a sync of every owner succeeds");
+        CHECK(rc != 0 || disk_has(before),
+              "a sync of every owner leaves every version let go before it began");
     } else {
-        CHECK(bcache_sync_block(&disk, blk) == 0, "a sync of one block succeeds");
-        CHECK(__atomic_load_n(&on_disk[blk], __ATOMIC_SEQ_CST) >= before[blk],
+        rc = bcache_sync_block(&disk, blk);
+        CHECK(rc == 0 || failing, "a sync of one block succeeds");
+        CHECK(rc != 0 || journal_block(blk) ||
+                  __atomic_load_n(&on_disk[blk], __ATOMIC_SEQ_CST) >= before[blk],
               "a sync of one block leaves the version let go before it began");
     }
 }
@@ -691,6 +881,7 @@ static void *worker_run(void *arg)
     int i;
 
     thread_proc = &w->proc;
+    dice = w->seed;
     for (i = 0; i < w->steps; i++) {
         walked = 0;
         if (w->role == ROLE_WRITER) {
@@ -766,6 +957,15 @@ static void run_row(const char *row, int n, const int *roles, uint32_t first, ui
     CHECK(host_threads_run(n, worker_run, args) == 0,
           "every thread of the row starts and is joined");
     thread_proc = &workers[0].proc;
+    CHECK(failing ? device_failures > 100 : device_failures == 0,
+          "writes fail in the row that has them fail, and in no other");
+    failing = device_failures = 0;
+    disk.flags &= ~(uint32_t)BLOCK_WRITE_FAILED;
+    for (i = 0; i < BLOCKS; i++) {
+        if (kept_at[i]) {
+            journal_step(i);
+        }
+    }
     CHECK(bcache_sync(&disk) == 0, row);
     for (i = 0; i < BLOCKS; i++) {
         if (on_disk[i] != stored[i]) {
@@ -776,7 +976,7 @@ static void run_row(const char *row, int n, const int *roles, uint32_t first, ui
     lists_whole(row);
     CHECK(ndirty == 0, "and the last sync leaves nothing dirty");
     CHECK(torn_writes == 0, "no write carries a block being changed");
-    CHECK(device_failures == 0, "no step fails a write");
+    CHECK(device_failures == 0, "the last sync fails no write");
     printf("bcache_lock_hosttest: %s: %d threads, %d steps each\n", row, n, steps);
 }
 
@@ -1243,7 +1443,32 @@ static void left_turn_row(void)
     bcache_set_limit(48);
 }
 
-int main(void)
+/**
+ * Threads that dirty, sync, checkpoint and reclaim the blocks of a device with
+ * a journal, whose syncs have several writes out at once (`sync_several`),
+ * beside transactions that keep every fourth block from its place and let it
+ * go.
+ */
+static void several_row(void)
+{
+    static const int roles[7] = {ROLE_WRITER, ROLE_WRITER, ROLE_WRITER, ROLE_SYNCER,
+                                 ROLE_SYNCER, ROLE_SHRINK, ROLE_READER};
+
+    bcache_sync_last(&disk, 0, 0, 0);
+    bcache_set_limit(160);
+    journal_row = 1;
+    CHECK(bcache_journal(&disk, journal_wrote, 0) == 0, "the device takes a journal");
+    run_row("several writes", 7, roles, 0, BLOCKS, 20000);
+    failing = 1;
+    run_row("several writes, some of which fail", 7, roles, 0, BLOCKS, 20000);
+    CHECK(kept_writes == 0, "no version a transaction keeps reaches the device");
+    CHECK(journal_ends > 1000 && most_out > 2, "and the syncs had several writes out");
+    CHECK(bcache_journal(&disk, 0, 0) == 0, "the device's journal ends");
+    journal_row = 0;
+    bcache_set_limit(48);
+}
+
+int main(int argc, char **argv)
 {
     static const int dirty_and_sync[6] = {ROLE_WRITER, ROLE_WRITER, ROLE_WRITER,
                                           ROLE_WRITER, ROLE_SYNCER, ROLE_SYNCER};
@@ -1259,6 +1484,11 @@ int main(void)
     no_wb = getenv("RACH2_BCACHE_NO_WB") != 0;
     main_proc.pid = 1;
     thread_proc = &main_proc;
+    if (argc > 1 && __builtin_strcmp(argv[1], "--several-only") == 0) {
+        several_row();
+        printf("bcache_lock_hosttest: several writes: %s\n", fails ? "fail" : "pass");
+        return fails != 0;
+    }
     release_reclaim_rows();
     delayed_first_row(0);
     delayed_first_row(1);
@@ -1292,6 +1522,10 @@ int main(void)
     run_row("readers", 6, readers, 0, BLOCKS, 20000);
     run_row("readers of two", 6, readers, 7, 2, 20000);
     CHECK(shares > 1000, "and the readers had blocks in place");
+
+    /* The device has a journal, and each sync several writes out. */
+    CHECK(bcache_invalidate(&disk) == 0, "the readers' rows leave no disk buffers");
+    several_row();
 
     if (fails) {
         printf("bcache_lock_hosttest: %d failures\n", fails);
