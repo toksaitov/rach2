@@ -759,7 +759,7 @@ static int orphan_finish(struct ext2_mount *em, struct ext2_node *n, struct orph
 
     ext2_node_lock(n);
     if (n->nlink == 0) {
-        n->unlinked = 1;
+        ext2_node_unlinked_set(n, 1);
         done = &tally->removed;
     } else if (type == S_IFREG_ || type == S_IFDIR_ ||
                (type == S_IFLNK_ && !ext2_fast_link(em, n))) {

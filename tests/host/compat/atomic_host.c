@@ -12,6 +12,12 @@ uintptr_t arch_atomic_cmpxchg_ptr(volatile uintptr_t *p, uintptr_t old, uintptr_
 void arch_store_u8(volatile unsigned char *p, unsigned char value);
 void arch_store_u16(volatile unsigned short *p, unsigned short value);
 
+/* What a test has run before each exchange of a word against its old value,
+ * with the word's address, or NULL: a row puts there what another processor
+ * does between a caller's look at the word and its exchange. */
+extern void (*atomic_host_before)(volatile unsigned int *p);
+void (*atomic_host_before)(volatile unsigned int *p);
+
 /** Store `value` at `*p` and return what was there. */
 unsigned int arch_atomic_xchg(volatile unsigned int *p, unsigned int value)
 {
@@ -28,6 +34,9 @@ uintptr_t arch_atomic_xchg_ptr(volatile uintptr_t *p, uintptr_t value)
 /** Store `value` at `*p` if `*p` is `old`, and return what was there. */
 unsigned int arch_atomic_cmpxchg(volatile unsigned int *p, unsigned int old, unsigned int value)
 {
+    if (atomic_host_before) {
+        atomic_host_before(p);
+    }
     __atomic_compare_exchange_n(p, &old, value, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     return old;
 }

@@ -10722,7 +10722,7 @@ static void mark_closed_row(int how)
     mark_fail_table(how == 2 ? table : -1);
     OPS->put(&mnt, dst);
     mark_fail_table(-1);
-    check(n->refs == 1 && n->names == 1 && !n->unstored == (how == 0),
+    check((n->refs & EXT2_REF_HOLDS) == 1 && n->names == 1 && !n->unstored == (how == 0),
           how == 0   ? "the last close of an inode whose name a call put in the cache stores it, "
                        "and the cache holds it still"
           : how == 1 ? "a close beside a name a lookup put in the cache stores nothing"
@@ -10739,6 +10739,155 @@ static void mark_closed_row(int how)
     fflush(image);
     check(rc == 0 && fsck_judged(wimg) >= 0 && findings_among(0, 0) && mark_grown(wimg, 1),
           "and the unmount leaves a volume e2fsck finds whole, the directory as memory had it");
+}
+
+/* The node whose count a raced put lowers, what its rival does once before
+ * the put's exchange (`raced_before`), and what the rival's calls returned. */
+extern void (*atomic_host_before)(volatile unsigned int *p);
+static struct ext2_node *raced_node;
+static void (*raced_rival)(void);
+static int raced_rc;
+
+/** Run the rival before the first exchange of the count of `raced_node`, as
+ * another processor runs between a put's look at the count and its
+ * exchange. */
+static void raced_before(volatile unsigned int *p)
+{
+    void (*rival)(void) = raced_rival;
+
+    if (rival && p == (volatile unsigned int *)&raced_node->refs) {
+        raced_rival = 0;
+        rival();
+    }
+}
+
+/** Put the caller's hold on `n` with `rival` run between the put's look at
+ * the count and its exchange. Whether the rival ran. */
+static int raced_put(struct ext2_node *n, void (*rival)(void))
+{
+    raced_node = n;
+    raced_rival = rival;
+    raced_rc = 0;
+    atomic_host_before = raced_before;
+    OPS->put(&mnt, n);
+    atomic_host_before = 0;
+    return raced_rival == 0;
+}
+
+/** The rival of `raced_record_row`: a second holder of /raced removes its
+ * name and gives its hold back, which is not the third from last. */
+static void raced_unlink(void)
+{
+    void *n = 0;
+
+    raced_rc = OPS->lookup(&mnt, mnt.root, "raced", &n);
+    if (raced_rc == 0) {
+        OPS->lock_node(&mnt, mnt.root);
+        raced_rc = OPS->unlink(&mnt, mnt.root, "raced");
+        OPS->unlock_node(&mnt, mnt.root);
+        OPS->put(&mnt, n);
+    }
+}
+
+/**
+ * A put with no lock that looked at the count of a linked file, held beside
+ * it by the record of its mappings alone, while another holder removes the
+ * name and goes before the put's exchange: the count is three again, as the
+ * put read it, and the put must still find itself the third from last and
+ * let the record go (`filemap_evict_unlinked`), or the file keeps its inode
+ * and its blocks until the unmount.
+ */
+static void raced_record_row(void)
+{
+    struct vfs_statfs before, after;
+    unsigned char data[4096];
+    void *node, *handle = 0;
+    int rc, ran;
+
+    wbytes = build_image(wimg, 4096, 128, PROFILE, 16, "tree");
+    use_image(wimg, wbytes);
+    stop_after = -1;
+    node = mount_rw() == 0 ? make_file(mnt.root, "raced", &rc) : 0;
+    evict_handle = 0;
+    memset(data, 0x3C, sizeof(data));
+    if (!node || OPS->statfs(&mnt, &before) != 0 || OPS->open(&mnt, node, 2, &handle) != 0 ||
+        OPS->write(&mnt, handle, data, sizeof(data), 0) != sizeof(data) || OPS->sync(&mnt) != 0) {
+        check(0, "the raced put's file is made, written and held by a record's writer");
+        unmount_image();
+        return;
+    }
+    OPS->hold(&mnt, node);
+    evict_handle = handle;
+    evict_node = node;
+    evict_calls = 0;
+    ran = raced_put(node, raced_unlink);
+    check(ran && raced_rc == 0, "the name goes between the put's look at the count and its step");
+    check(evict_calls == 1 && !evict_handle,
+          "and the put lets the record of the removed file go all the same");
+    check(OPS->statfs(&mnt, &after) == 0 && after.bfree == before.bfree,
+          "so that the file's block is free at once");
+    if (evict_handle) {
+        OPS->release(&mnt, evict_handle);
+        OPS->put(&mnt, node);
+        evict_handle = 0;
+    }
+    evict_node = 0;
+    check(unmount_rw() == 0 && e2fsck_clean(wimg), "and the volume is clean");
+}
+
+/** The rival of `raced_closed_row`: a second holder moves the one name the
+ * cache has of the node, as a rename does, and gives its hold back, which
+ * leaves the count as it was with a name a call made. */
+static void raced_move(void)
+{
+    OPS->hold(&mnt, raced_node);
+    ext2_name_held(raced_node, -1, 0);
+    OPS->put(&mnt, raced_node);
+    OPS->hold(&mnt, raced_node);
+    ext2_name_held(raced_node, 1, 1);
+    OPS->put(&mnt, raced_node);
+}
+
+/**
+ * A put with no lock that looked at the count of /dst, marked by the failed
+ * rename of `mark_store_row` and held beside it by a name a lookup put in the
+ * cache, while another holder moves that name and goes before the put's
+ * exchange: the count is two again, as the put read it, and the put is the
+ * last close beside a name a call made, which must store the inode.
+ */
+static void raced_closed_row(void)
+{
+    int64_t table = -1;
+    struct ext2_node *n;
+    void *dst;
+    int rc, ran;
+
+    if (retry_mount(1, &table) != 0 || retry_fail(table, 1, &dst) != 1) {
+        unmount_image();
+        check(0, "the directory of the raced last close's row is held and marked");
+        return;
+    }
+    n = dst;
+    OPS->hold(&mnt, dst);
+    ext2_name_held(dst, 1, 0);
+    ran = raced_put(n, raced_move);
+    check(ran, "the name moves between the put's look at the count and its step");
+    check((n->refs & EXT2_REF_HOLDS) == 1 && n->names == 1 && !n->unstored,
+          "and the put is the last close all the same, which stores the inode");
+    ext2_name_held(dst, -1, 0);
+    OPS->put(&mnt, dst);
+    rc = unmount_rw();
+    fflush(image);
+    check(rc == 0 && fsck_judged(wimg) >= 0 && findings_among(0, 0) && mark_grown(wimg, 1),
+          "and the unmount leaves a volume e2fsck finds whole, the directory as memory had it");
+}
+
+/** The rows of a put whose count another holder changed and put back between
+ * the put's look and its step. */
+static void raced_put_rows(void)
+{
+    raced_record_row();
+    raced_closed_row();
 }
 
 /**
@@ -11060,6 +11209,7 @@ static void mark_rows(void)
     for (how = 0; how < 3; how++) {
         mark_closed_row(how);
     }
+    raced_put_rows();
     truncate_retry_row();
     abandon_row();
     map_row();
@@ -11580,6 +11730,7 @@ static const struct {
     {"--tmpfile-stop-only", tmpfile_stop_rows},
     {"--dir-commit-only", dir_commit_rows},
     {"--mark-only", mark_rows},
+    {"--raced-put-only", raced_put_rows},
     {"--twice-only", twice_rows},
     {"--stop-only", stop_rows},
     {"--fence-only", fence_rows},

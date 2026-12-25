@@ -462,7 +462,7 @@ static int new_begin(struct ext2_mount *em, struct ext2_node *dir, uint32_t mode
 static void new_abandon(struct ext2_mount *em, struct ext2_node *n)
 {
     ext2_node_nlink_set(n, 0);
-    n->unlinked = 1;
+    ext2_node_unlinked_set(n, 1);
     if (em->journal) {
         (void)ext2_orphan_add(em, n);
         name_store(em, n);
@@ -562,7 +562,7 @@ static int child_take(struct ext2_mount *em, uint32_t ino, struct ext2_node **he
 static int child_unlinked(struct ext2_mount *em, struct ext2_node *c)
 {
     ext2_stamp(c, T_CTIME);
-    c->unlinked = 1;
+    ext2_node_unlinked_set(c, 1);
     return ext2_node_claim(c) ? ext2_release_inode(em, c) : ext2_inode_store(em, c);
 }
 
@@ -659,7 +659,7 @@ static void name_lost(struct ext2_mount *em, struct ext2_node *n)
     ext2_node_nlink_set(n, is_dir || n->nlink == 0 ? 0 : n->nlink - 1);
     ext2_stamp(n, T_CTIME);
     if (n->nlink == 0) {
-        n->unlinked = 1;
+        ext2_node_unlinked_set(n, 1);
         (void)ext2_orphan_add(em, n);
     }
     name_store(em, n);
@@ -806,7 +806,7 @@ int ext2_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int linkable, 
         return rc;
     }
     ext2_node_nlink_set(w.n, 0);
-    w.n->unlinked = 1;
+    ext2_node_unlinked_set(w.n, 1);
     rc = ext2_orphan_add(em, w.n);
     if (rc == 0) {
         rc = ext2_inode_store(em, w.n);
@@ -1142,7 +1142,7 @@ int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name, struct ext2_n
     }
     if (rc == 0) {
         ext2_node_nlink_set(c, 0);
-        c->unlinked = 1;
+        ext2_node_unlinked_set(c, 1);
         dir_lose_parent(em, d, 1);
         (void)child_unlinked(em, c);
         if (keep && (d->unstored || c->unstored) && ext2_removal_settle(em, d->ino) == 0) {
@@ -1171,7 +1171,7 @@ static int link_add(struct ext2_mount *em, struct ext2_node *d, const char *name
     int rc;
 
     ext2_node_nlink_set(n, n->nlink + 1);
-    n->unlinked = 0;
+    ext2_node_unlinked_set(n, 0);
     ext2_stamp(n, T_CTIME);
     rc = first ? ext2_orphan_del(em, n) : 0;
     if (rc == 0) {
@@ -1183,7 +1183,7 @@ static int link_add(struct ext2_mount *em, struct ext2_node *d, const char *name
     }
     if (rc != 0) {
         ext2_node_nlink_set(n, n->nlink - 1);
-        n->unlinked = first;
+        ext2_node_unlinked_set(n, first);
         if (em->journal) {
             if (first) {
                 (void)ext2_orphan_add(em, n);
@@ -1446,7 +1446,7 @@ static int rename_dir(const struct ext2_rename_names *r, struct ext2_node *n,
             return rc;
         }
         ext2_node_nlink_set(victim, 0);
-        victim->unlinked = 1;
+        ext2_node_unlinked_set(victim, 1);
         dir_lose_parent(em, nd, 1);
         (void)child_unlinked(em, victim);
     }

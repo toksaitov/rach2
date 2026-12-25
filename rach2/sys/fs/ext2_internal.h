@@ -391,13 +391,27 @@ struct ext2_handle {
     struct ext2_node *node;
 };
 
+/* The word `refs` of a node: its holds in the low bits, and above them three
+ * marks, each the copy of a field of the node. A put with no lock lowers the
+ * count only from a word with no mark (`ext2_put_unless_last`), and a mark
+ * changes in an atomic step of the word, so a put that read the word before
+ * the change does not lower the count after it. */
+#define EXT2_REF_HOLDS    0x1FFFFFFFu
+#define EXT2_REF_KEPT     0x20000000u /* `kept` is not 0 */
+#define EXT2_REF_MADE     0x40000000u /* `name_made` */
+#define EXT2_REF_UNLINKED 0x80000000u /* `unlinked` */
+#define EXT2_REF_MARKS    (EXT2_REF_KEPT | EXT2_REF_MADE | EXT2_REF_UNLINKED)
+
 /* An inode in memory, from the heap, on its mount's list and in its hash. */
 struct ext2_node {
     struct rcu_head rcu;     /* first, so that the callback's head is the block */
     struct ext2_node *next;  /* the mount's list of nodes in memory */
     struct ext2_node *prev;  /* the node before it on that list, or NULL */
     struct ext2_node *hnext; /* the next node in its bucket of the mount's hash */
-    uint32_t refs; /* holds, changed atomically (`ext2_node_ref`); the last put frees it */
+    /* The holds, EXT2_REF_HOLDS, of which the last put frees the node, and
+     * the marks, EXT2_REF_MARKS, changed atomically (`ext2_node_ref`,
+     * `node_mark`). */
+    uint32_t refs;
     /* Those of `refs` that entries of the name cache have, and whether one was
      * put there by the call that made or moved a name of this inode since
      * the inode's last close (`ext2_name_held`, `node_closed`). */
@@ -492,7 +506,9 @@ struct ext2_node {
      * (`ext2_node_owes`) until it is dropped, at its last put without a store
      * or a free, even when unlinked. No store clears it. */
     int fenced;
-    int unlinked;           /* no name left; the inode and its blocks go at the last put */
+    /* No name left; the inode and its blocks go at the last put. Set and
+     * cleared with its mark in `refs` (`ext2_node_unlinked_set`). */
+    int unlinked;
     int linkable;           /* nameless from O_TMPFILE, and a link may name it */
     int state;              /* N_LOADING, N_LIVE, N_DYING or N_FAILED */
     int load_error;         /* the -errno of a load that failed */
@@ -1229,6 +1245,7 @@ void ext2_table_unlock(struct ext2_mount *em, uint32_t flags);
 struct ext2_node *ext2_node_find(struct ext2_mount *em, uint32_t ino);
 int ext2_node_there(struct ext2_mount *em, uint32_t ino);
 uint32_t ext2_node_ref(struct ext2_node *n, int delta);
+void ext2_node_unlinked_set(struct ext2_node *n, int on);
 int ext2_node_hold_live(struct ext2_node *n);
 int ext2_node_take_owed(struct ext2_mount *em, struct ext2_node *n);
 int ext2_node_claim(struct ext2_node *n);

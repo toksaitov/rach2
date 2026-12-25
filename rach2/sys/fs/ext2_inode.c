@@ -130,9 +130,10 @@ int ext2_node_there(struct ext2_mount *em, uint32_t ino)
  * count, as Linux counts an inode's holders in `i_count`. A walk takes a hold
  * on a node a name cache entry holds and gives back one that is not the last
  * with no lock (`ext2_put_unless_last`), so every change of the count is
- * atomic. The caller holds `n` already, or has `n->state_lock`, under which
- * alone the count reaches 0 (`node_unref`) and leaves it (`node_revive`), as
- * Linux's `i_lock` keeps the last count (fs/inode.c:1945).
+ * atomic. The marks beside the count in its word stay (EXT2_REF_MARKS). The
+ * caller holds `n` already, or has `n->state_lock`, under which alone the
+ * count reaches 0 (`node_unref`) and leaves it (`node_revive`), as Linux's
+ * `i_lock` keeps the last count (fs/inode.c:1945).
  */
 uint32_t ext2_node_ref(struct ext2_node *n, int delta)
 {
@@ -142,7 +143,39 @@ uint32_t ext2_node_ref(struct ext2_node *n, int delta)
     do {
         old = *p;
     } while (arch_atomic_cmpxchg(p, old, old + (unsigned int)delta) != old);
-    return old + (unsigned int)delta;
+    return (old + (unsigned int)delta) & EXT2_REF_HOLDS;
+}
+
+/**
+ * Set the mark `bit` of EXT2_REF_MARKS in the word of the count of `n`, or
+ * with `on` 0 clear it, in one atomic step, which changes the word only when
+ * the mark changes. A put that read the word before the step and would lower
+ * the count from that value after it then fails and reads again, whatever
+ * the count has done meanwhile: the count alone may be the same again once
+ * another caller has taken a hold, set a mark and given the hold back. The
+ * caller holds `n`, or has `n->state_lock`.
+ */
+static void node_mark(struct ext2_node *n, unsigned int bit, int on)
+{
+    volatile unsigned int *p = (volatile unsigned int *)&n->refs;
+    unsigned int old, word;
+
+    do {
+        old = *p;
+        word = on ? old | bit : old & ~bit;
+    } while (word != old && arch_atomic_cmpxchg(p, old, word) != old);
+}
+
+/**
+ * Say that the inode of `n` has lost its last name, or with `on` 0 that it
+ * has one again or is freed: `n->unlinked`, and its copy in the word of the
+ * count (EXT2_REF_UNLINKED), by which every put of a removed file takes the
+ * path that may free it (`ext2_put`). The caller holds `n` and its lock.
+ */
+void ext2_node_unlinked_set(struct ext2_node *n, int on)
+{
+    n->unlinked = on;
+    node_mark(n, EXT2_REF_UNLINKED, on);
 }
 
 /** Take a hold on `n`, which the caller found and need not hold, unless its
@@ -156,7 +189,7 @@ int ext2_node_hold_live(struct ext2_node *n)
 
     do {
         old = *p;
-        if (old == 0) {
+        if ((old & EXT2_REF_HOLDS) == 0) {
             return 0;
         }
     } while (arch_atomic_cmpxchg(p, old, old + 1u) != old);
@@ -1164,9 +1197,9 @@ static enum node_end node_leave(struct ext2_mount *em, struct ext2_node *n)
 }
 
 /**
- * Whether the put that finds the count of `n` at `seen` is its last close:
- * only entries of the name cache and overlays that keep a name of it
- * (`n->kept`) hold the live, linked node beside it, and of such entries, if
+ * Whether the put that finds the word of the count of `n` at `seen` is its
+ * last close: only entries of the name cache and overlays that keep a name of
+ * it (`n->kept`) hold the live, linked node beside it, and of such entries, if
  * there are any, one was put there by a call that made or moved the name
  * (`n->name_made`). What the last put of a node that nothing keeps does is
  * then done now, so that a name's stay in memory does not put off what the
@@ -1178,8 +1211,8 @@ static int node_closed(const struct ext2_node *n, unsigned int seen)
 {
     unsigned int idle = n->names + n->kept;
 
-    return idle > 0 && seen == idle + 1 && (n->name_made || n->names == 0) && n->state == N_LIVE &&
-           !n->unlinked;
+    return idle > 0 && (seen & EXT2_REF_HOLDS) == idle + 1 && (n->name_made || n->names == 0) &&
+           n->state == N_LIVE && !(seen & EXT2_REF_UNLINKED);
 }
 
 /**
@@ -1210,9 +1243,10 @@ static enum node_end node_last(struct ext2_mount *em, struct ext2_node *n)
 }
 
 /**
- * Drop a hold on `n`, whose count the caller has seen at `seen`, and end the
- * node with the last: 1, or 0 with nothing done when the count is another by
- * now. The count reaches 0 and `node_last` decides in one hold of
+ * Drop a hold on `n`, the word of whose count the caller has seen at `seen`,
+ * and end the node with the last: 1, or 0 with nothing done when the count or
+ * a mark beside it is another by now. The count reaches 0 and `node_last`
+ * decides in one hold of
  * `n->state_lock`, so that a lookup finds the node held, or on its way out, and
  * never between the two, as Linux's `iput` takes `i_lock` for the last count
  * and sets I_FREEING under it (fs/inode.c:1945). The hold of a last close
@@ -1226,18 +1260,20 @@ static int node_unref_from(struct ext2_mount *em, struct ext2_node *n, unsigned 
     volatile unsigned int *p = (volatile unsigned int *)&n->refs;
     uint32_t flags = spin_lock_irqsave(&n->state_lock);
     int closed = !failed && node_closed(n, seen);
+    unsigned int left = closed ? (seen - 1u) & ~EXT2_REF_MADE : seen - 1u;
     enum node_end end;
 
-    if (seen == 0) {
+    if ((seen & EXT2_REF_HOLDS) == 0) {
         k_panic("ext2: a put of an inode that nobody holds");
     }
     if (closed && *p == seen && ext2_node_behind(n) && !n->fenced && ext2_writes(em)) {
         n->name_made = 0;
+        node_mark(n, EXT2_REF_MADE, 0);
         end = node_leave(em, n);
-    } else if (arch_atomic_cmpxchg(p, seen, seen - 1u) != seen) {
+    } else if (arch_atomic_cmpxchg(p, seen, left) != seen) {
         spin_unlock_irqrestore(&n->state_lock, flags);
         return 0;
-    } else if (seen > 1) {
+    } else if ((seen & EXT2_REF_HOLDS) > 1) {
         if (closed) {
             n->name_made = 0;
             node_list_lost(em, n);
@@ -1277,7 +1313,7 @@ static void node_unref(struct ext2_mount *em, struct ext2_node *n, int failed)
 int ext2_node_claim(struct ext2_node *n)
 {
     uint32_t flags = spin_lock_irqsave(&n->state_lock);
-    int alone = n->refs == 1;
+    int alone = (n->refs & EXT2_REF_HOLDS) == 1;
 
     n->ending = alone;
     spin_unlock_irqrestore(&n->state_lock, flags);
@@ -1356,25 +1392,28 @@ void ext2_em_reap(struct ext2_mount *em)
  * The record of a file's shared mappings holds the node twice while it has a
  * writer, and lets it go at the put that leaves only those two
  * (`filemap_evict_unlinked`). So a removed file's count is lowered in one step
- * from the value this put looked at, and looked at again when it has changed,
- * by a put beside this one or by the record's: of any puts at the same time one
- * finds itself the third.
+ * from the word this put looked at, which says that the file is removed
+ * (EXT2_REF_UNLINKED), and looked at again when it has changed, by a put
+ * beside this one, by the record's or by the call that removes the last name:
+ * of any puts at the same time one finds itself the third.
  */
 void ext2_put(struct vfs_mount *mnt, void *node)
 {
     struct ext2_node *n = node;
     struct ext2_mount *em = ext2_em_of(mnt);
     unsigned int seen;
+    int unlinked;
 
     if (ext2_put_unless_last(mnt, node)) {
         return;
     }
     for (;;) {
         seen = *(volatile unsigned int *)&n->refs;
-        if (n->unlinked && seen == 3) {
+        unlinked = (seen & EXT2_REF_UNLINKED) != 0;
+        if (unlinked && (seen & EXT2_REF_HOLDS) == 3) {
             filemap_evict_unlinked(mnt, n->ino, n);
         }
-        if (n->unlinked && !ext2_file_locks_held() && em->wb && em->wb->count) {
+        if (unlinked && !ext2_file_locks_held() && em->wb && em->wb->count) {
             (void)ext2_writeback_drain(em);
         }
         if (node_unref_from(em, n, seen, 0)) {
@@ -1390,22 +1429,25 @@ void ext2_put(struct vfs_mount *mnt, void *node)
  * drops a count above one without `i_lock` (fs/inode.c:1964). 1 when it did;
  * 0 with nothing changed when the caller must `put`, for the last hold, for an
  * unlinked inode's, whose put drains the batch and may free blocks, or for
- * one that may be a last close (`node_closed`). The mark and the overlays'
- * holds are read after the count, so the last of several closers finds them if
- * a call set them before.
+ * one that may be a last close (`node_closed`): a call left a name of the
+ * inode in the name cache, or an overlay keeps one.
+ *
+ * The three are marks in the word of the count (EXT2_REF_MARKS), so the step
+ * that lowers the count is the one that finds none of them set: a caller that
+ * takes a hold, sets a mark and gives the hold back between this put's look
+ * and its step leaves the count as it was read, and a mark read from a field
+ * of its own would pass for clear.
  */
 int ext2_put_unless_last(struct vfs_mount *mnt, void *node)
 {
     struct ext2_node *n = node;
     volatile unsigned int *p = (volatile unsigned int *)&n->refs;
-    unsigned int old, kept;
+    unsigned int old;
 
     (void)mnt;
     do {
         old = *p;
-        kept = *(volatile uint32_t *)&n->kept;
-        if (old < 2 || n->unlinked || *(volatile int *)&n->name_made ||
-            (kept && old <= kept + *(volatile uint32_t *)&n->names + 1u)) {
+        if (old < 2 || old > EXT2_REF_HOLDS) {
             return 0;
         }
     } while (arch_atomic_cmpxchg(p, old, old - 1u) != old);
@@ -1427,7 +1469,8 @@ void ext2_name_held(void *node, int delta, int made)
 
     n->names += (uint32_t)delta;
     if (made || n->names == 0) {
-        *(volatile int *)&n->name_made = made;
+        n->name_made = made;
+        node_mark(n, EXT2_REF_MADE, made);
     }
     spin_unlock_irqrestore(&n->state_lock, flags);
 }
@@ -1440,7 +1483,8 @@ void ext2_kept(void *node, int delta)
     if (delta > 0) {
         ext2_node_ref(n, 1);
     }
-    *(volatile uint32_t *)&n->kept += (uint32_t)delta;
+    n->kept += (uint32_t)delta;
+    node_mark(n, EXT2_REF_KEPT, n->kept != 0);
     spin_unlock_irqrestore(&n->state_lock, flags);
 }
 
@@ -2187,7 +2231,7 @@ static int inode_give(struct ext2_mount *em, struct ext2_node *n, int was_dir)
         rc = ext2_attr_release(em, n->ino, n->file_acl);
     }
     if (rc == 0) {
-        n->unlinked = 0;
+        ext2_node_unlinked_set(n, 0);
         rc = ext2_inode_bit_free(em, n->ino, was_dir);
     }
     return rc;
