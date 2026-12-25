@@ -309,6 +309,31 @@ def boot_recovery(machine):
     return judge_starts(machine)
 
 
+def load_used(fd, image, seal, n):
+    """The used bytes of piece n of image, judged by its seal."""
+    at, length = span(n, seal.size)
+    with disk_of(image, f"piece {n}"):
+        data = gather(read_at(fd, at, length), seal.runs[n])
+    if digest(data) != seal.used[n]:
+        raise Refused(f"piece {n}: {image} is not what was sealed")
+    return data
+
+
+def judge_file(image, seal, progress):
+    """Refuse image unless every used block is on its disk as it was sealed.
+    A move that found that out on its way would leave the partition no volume."""
+    with disk_of(image, "the volume"):
+        fd = open_uncached(image, os.O_RDONLY)
+    try:
+        forget(fd, 0, 0)
+        progress.begin(f"reading {image} before the first write", len(seal.used))
+        for n, _ in in_order(lambda n: len(load_used(fd, image, seal, n)), sorted(seal.used)):
+            progress.step(n)
+    finally:
+        os.close(fd)
+    progress.end()
+
+
 class Way:
     """A volume's way into the partition: in, the new one, or back, the old.
 
@@ -359,12 +384,7 @@ class Way:
 
     def load(self, n):
         """The used bytes of piece n, judged by the seal."""
-        at, length = span(n, self.size)
-        with disk_of(self.image, f"piece {n}"):
-            data = gather(read_at(self.fd, at, length), self.seal.runs[n])
-        if digest(data) != self.seal.used[n]:
-            raise Refused(f"piece {n}: {self.image} is not what was sealed")
-        return data
+        return load_used(self.fd, self.image, self.seal, n)
 
     def judge_used(self, numbers, what):
         """Those of the pieces whose used bytes on the disk are not the seal's."""
@@ -552,6 +572,7 @@ def move_in(machine, target, image, notes, progress):
     judge_boot(machine)
     if not begun:
         judge_kernel(machine)
+        judge_file(image, seal, progress)
     head = head_of(target, "in", volume=seal.sum, before=out.marks["whole"])
     record = Record(notes("in.record"), head)
     if "whole" in record.marks:
@@ -586,6 +607,8 @@ def move_back(machine, target, image, notes, progress, used_only):
     if digest_all(seal.whole) != out.marks["whole"]:
         raise Refused(f"{image} is not the image that step 2 made")
     judge_boot(machine)
+    if "zeroing" not in (Record.peek(notes("back.record")) or {}):
+        judge_file(image, seal, progress)
     head = head_of(target, "back", volume=seal.sum, before=out.marks["whole"])
     record = Record(notes("back.record"), head)
     retire(notes("in.record"))

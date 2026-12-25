@@ -38,6 +38,7 @@ UUID = "3b0a5f0e-95e4-4d0e-9a55-0123456789ab"
 GUID = "1acef00d-95e4-4d0e-9a55-0123456789ab"
 THIRD = slice(1024, 1536)
 ZEROS = bytes(512)
+WRITING = 180  # reads of the image after which a way writes its pieces
 BOOTCTL = """#!/bin/sh
 cd STATE || exit 1
 case "$1 $2" in
@@ -347,6 +348,8 @@ def unplugged(bench, name, after):
     command = [{"IMAGE": path, "COPY": f"{case.dir}/copy"}.get(word, word) for word in command]
     case.expect(1, *command, says="is gone or fails", LOSE_DISK=f"{path}:{after}")
     assert re.search(r"piece \d+|the (volume|image)", case.said), case.said
+    if name in ("in", "back"):
+        assert (case.disk()[THIRD] == ZEROS) == (after == WRITING), "stopped at another place"
     case.ok(*command)
     if name in ("in", "back"):
         assert case.disk() == (bench.new if name == "in" else bench.old)
@@ -501,15 +504,20 @@ def second_copy(bench, _, __):
 
 
 def wrong_bytes(bench, _, __):
-    """A wrong byte in the external disk's file, on the machine's disk while it
-    is written, and there later; and a write that fails."""
+    """A wrong byte in the external disk's file once the move has begun, on the
+    machine's disk while it is written, and there later; and a write that
+    fails."""
     case = Case(bench, "wrong", bench.old)
     path = f"{case.dir}/image"
     data = bytearray(read(bench.new_image))
     at = next(at + count - 9 for at, count in bench.used(bytes(data)) if at > 100 << 20)
     data[at] ^= 4
     write(path, bytes(data))
+    case.set("cut", 5)
+    case.expect(1, "in", bench.new_image, patience="0")
+    case.set("cut", 0)
     case.expect(3, "in", path, says="is not what was sealed")
+    assert case.disk()[THIRD] == ZEROS, "a move that did not end has left a volume"
     case.end()
     case = Case(bench, "wrong", bench.old)
     for fault, says in (("rot", "gives back other bytes"), ("bad", "failed at byte")):
@@ -528,6 +536,36 @@ def wrong_bytes(bench, _, __):
     disk[1100] ^= 1
     write(f"{case.dir}/disk", bytes(disk))
     case.expect(3, "back", bench.old_image, says="has been written since")
+    case.end()
+
+
+def spoiled(bench, path):
+    """Write to path the old image with a wrong byte in its last used block."""
+    data = bytearray(bench.old)
+    at, count = bench.used(bench.old)[-1]
+    data[at + count - 9] ^= 4
+    write(path, bytes(data))
+
+
+def image_first(bench, _, __):
+    """A wrong byte in the image refuses `in` and `back` before they write, so
+    that the partition keeps the volume it has."""
+    case = Case(bench, "image-first", bench.old)
+    path = f"{case.dir}/image"
+    data = bytearray(read(bench.new_image))
+    at, count = bench.used(bytes(data))[-1]
+    data[at + count - 9] ^= 4
+    write(path, bytes(data))
+    case.expect(3, "in", path, says="is not what was sealed")
+    assert case.disk() == bench.old and not case.number("events"), "something was written"
+    case.ok("in", bench.new_image)
+    before = case.number("events")
+    spoiled(bench, path)
+    case.expect(3, "back", path, says="is not what was sealed")
+    assert case.disk() == bench.new and case.number("events") == before, "something was written"
+    case.ok("in", bench.new_image, says="nothing is written")
+    case.ok("back", bench.old_image)
+    assert case.disk() == bench.old
     case.end()
 
 
@@ -602,8 +640,9 @@ def main():
         BENCH.prepare()
         jobs = [(refusals, "", 0), (wrong_bytes, "", 0), (records, "", 0)]
         jobs += [(first_step, "", 0), (root_image, "", 0)]
-        jobs += [(two_copies, "", 0), (second_copy, "", 0)]
+        jobs += [(two_copies, "", 0), (second_copy, "", 0), (image_first, "", 0)]
         jobs += [(unplugged, n, k) for n in ("out", "seal", "copy", "in", "back") for k in (3, 90)]
+        jobs += [(unplugged, n, WRITING) for n in ("in", "back")]
         for name in ("in", "back"):
             events, messages = counts(BENCH, name)
             print(f"cuts: {name}: {events} events, {messages} messages", flush=True)
