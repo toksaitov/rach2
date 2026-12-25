@@ -518,3 +518,45 @@ Two reviews of 81c8181117 on 25 December gave 45 findings, put together as 34 po
 | 32 The streams | taken, in a table of our own | Streams |
 | 33 The hours | taken | The hours |
 | 34 Two exceptions from the rules | taken | What approval covers |
+
+## Faults of the installed system
+
+The end review reads this milestone together with the fix-up it stands on, so some of what it found is in the installed system too, `c6294dd20f`. This is the list of those faults, with what goes wrong for a user, what holds now and the commit. The installed system has them until this milestone is released and installed. The first findings, in swap, in merged fences and in FUSE, are not here, since their repairs went into `c6294dd20f` before its install.
+
+All of them were found by reading the code, and none was seen on the LENOVO. Most need a rare moment, a disk that fails or a damaged one. Most were then forced in a host test, whose row fails without the repair; the other repairs are proved by reading alone.
+
+Files and disks:
+
+| What could go wrong | What holds now | Commits |
+|---|---|---|
+| The card in a USB reader could be written over with another card's data | A unit whose card was changed takes no more reads and writes, and the new card comes as a new disk. A hard disk behind USB goes on | `8ce67a8459`, `4d1c2e3c0b`, `76663f6c02` |
+| An `fsync` could be answered though a USB stick had lost the data | The stick's requests fail, the program hears of it, and the stick comes as a new disk | `4d08a4f543` |
+| `rach2-install --data`, given again, could make the data partition anew, and all of `/data` was gone | The volume there is checked and mended, and one that cannot be mended ends the run with nothing written over it | `de1cd3b45f` |
+| The disk could be lost until the next start after one error of its link, and an `fsync` could then be answered with nothing flushed | The port comes back from its reset; one that does not is switched off, and every request for its disk fails at once | `358e4b1ca8`, `52e80bd274` |
+| After a loss of power a file that grew later could show old bytes of its own where zeros belong | The end of the last block is made zeros before the file grows, and in the pages read ahead | `ce19317778` |
+| A file closed for the last time while its volume was shut down or remounted read-only could miss its last times, size or blocks | The last closes wait until the volume's writes have ended, or are stored with them | `79a745261d` |
+| A file on a damaged disk from elsewhere could lose blocks that it was to keep | A cut counts the blocks it keeps right for every size | `06eb762e17`, `66632a39a1` |
+| A sound volume could be reported as damaged, and so be checked at the next start or become read-only | The search for a file's name goes on at a whole entry after a change of the directory | `ed7b9dfd5f` |
+| An `fsync` through an overlay could report an old error again at each call | Each open file hears of an error once | `3a6271e7dc` |
+
+Memory:
+
+| What could go wrong | What holds now | Commits |
+|---|---|---|
+| A program's change to its private copy of a file could reach the file and every other program that has it | The copy is made whenever a file or another program may have the page | `499604ecd5` |
+| With swap on, some memory was not given back until the programs that had it ended, so that short memory got shorter | It is given back as other swapped memory is | `c14121b372` |
+| The kernel could use the record of a thread or of a FUSE mount that was already freed, which can stop the machine | Each record stays until its last reader is done | `85751fca2a`, `51fe25682f`, `85996306fb` |
+
+Waits, and calls that answered wrong:
+
+| What could go wrong | What holds now | Commits |
+|---|---|---|
+| In a rare moment a listing of `/dev` could stop the machine | The listing goes on with the next name | `4d894b2247` |
+| One program could hold up every other that waits by `epoll` or `io_uring` | Neither waits for one program's memory or sockets any more | `651e6e3ae6`, `ca48dd457c` |
+| A mount could stay busy, so that it was never unmounted | Each lookup leaves the mount it entered | `86e595d724`, `6737d36304` |
+| A removal through an overlay could wait for ever while root remounted the volume below | The removal waits outside the volume, and the remount goes on | `debb39fbce` |
+| Taking the Intel card from its driver could wait until a restart, and a device given to a virtual machine could stay held after its last close | Both end | `b927d40e18`, `033a132d0d`, `4d15dc0e8d` |
+| A semaphore could have a wrong value after a program that had asked for its changes to be undone | The undo is the sum of the changes, and a call that would pass its bound is `ERANGE` | `b5024dcf2e` |
+| mount(8) said that `/proc/mounts` leaves out a file system's own options | The page has what is shown | `0211d06244` |
+
+Two more are in comments of the kernel alone, `3a6cbcafd6`. What the installed system has open besides, not found by this review, is in the record of the fix-up, [2026-12-23-leftovers.md](../fixups/2026-12-23-leftovers.md).
