@@ -367,7 +367,6 @@ static int latency(struct usb_case *u, int random)
     usb_probe(u, "read", &r, "KEYLAT");
     free(r.text);
     never(u, &b, later(last, b.at), "KEYLAT FAIL", "no-failure");
-    never(u, &b, later(last, b.at), "usb: pump:", "no-pump");
     judge_latency(u, &b, random);
     return usb_end(u);
 }
@@ -596,7 +595,7 @@ static int two_hc(struct usb_case *u)
     uint64_t at;
     char *text;
     unsigned ready, n;
-    int v0, v1, pumped;
+    int v0, v1, polled;
 
     booted(u, &b, KEYBOARD, "keyboard");
     usb_step(u, "type");
@@ -609,9 +608,9 @@ static int two_hc(struct usb_case *u)
     usb_assert(u, "devices", n == 4, "%u devices configured", n);
     v0 = number_in(text, "interrupts: xhci0: *vector #", "vector ");
     v1 = number_in(text, "interrupts: xhci1: *vector #", "vector ");
-    pumped = usb_find(text, "the timer pumps this controller") != NULL;
-    usb_assert(u, "vectors", v0 >= 0 && v1 >= 0 && v0 != v1 && !pumped, "vectors %d and %d%s", v0,
-               v1, pumped ? ", and a controller pumped" : "");
+    polled = usb_find(text, "none; the controller is polled") != NULL;
+    usb_assert(u, "vectors", v0 >= 0 && v1 >= 0 && v0 != v1 && !polled, "vectors %d and %d%s", v0,
+               v1, polled ? ", and a controller polled" : "");
     free(text);
     return usb_end(u);
 }

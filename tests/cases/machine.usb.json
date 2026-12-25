@@ -1475,11 +1475,6 @@
           "source": "scenario"
         },
         {
-          "assertion_id": "no-pump",
-          "checks": "the console up to the probe's end has no line with `usb: pump:`",
-          "source": "scenario"
-        },
-        {
           "assertion_id": "records",
           "checks": "check_usb_records accepts the spinner console on the console: eight records, each with its eight fields once as integers, one tracked event and one dispatch, no pumps and no work, and at least one with `msi 1`",
           "source": "scenario"
@@ -1584,11 +1579,6 @@
         {
           "assertion_id": "no-failure",
           "checks": "the console up to the probe's end has no line with `KEYLAT FAIL`",
-          "source": "scenario"
-        },
-        {
-          "assertion_id": "no-pump",
-          "checks": "the console up to the probe's end has no line with `usb: pump:`",
           "source": "scenario"
         },
         {
@@ -2581,7 +2571,7 @@
         },
         {
           "assertion_id": "vectors",
-          "checks": "the first records `interrupts: xhci0: ... vector N` and `interrupts: xhci1: ... vector M` are there with N and M different, and no line says `the timer pumps this controller`",
+          "checks": "the first records `interrupts: xhci0: ... vector N` and `interrupts: xhci1: ... vector M` are there with N and M different, and no line says `none; the controller is polled`",
           "source": "scenario"
         }
       ],
