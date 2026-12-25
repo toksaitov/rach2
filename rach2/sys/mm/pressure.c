@@ -852,11 +852,22 @@ static uint64_t pagecache_source_changes(struct mem_shrinker *s)
     return pc_changes();
 }
 
+/* The rounds over the files' tables that the walk of their unmapped pages has
+ * ended, by any thread. */
+static volatile uint32_t unmapped_rounds;
+
 /** The pages of mapped ext2 files that no entry maps, as a source. */
 static uint32_t unmapped_source(struct mem_shrinker *s, struct mem_shrink_control *sc)
 {
+    uint32_t freed;
+    int ended;
+
     (void)s;
-    return filemap_scan(sc->want, sc->scan, &sc->scanned, &sc->same);
+    freed = filemap_scan(sc->want, sc->scan, &sc->scanned, &ended, &sc->same);
+    if (ended) {
+        (void)ref_add(&unmapped_rounds, 1u);
+    }
+    return freed;
 }
 
 /** The count of the frames whose last user entry went, which such a page
@@ -1102,10 +1113,12 @@ static void names_ask(void)
  * anonymous lists, so that every source of the file side turns over at one
  * rate, as Linux's page cache and its buffers age on the same file lists. Were
  * the unmapped pages asked for all of `want`, a file that a program reads
- * through a moving window would go while cold anonymous pages stood. Otherwise
- * the four are asked in their order for all of `want`, then the page lists'
- * file lists, since nothing is weighed against them. The name cache is asked
- * first in a round that may write, kswapd's (`names_ask`).
+ * through a moving window would go while cold anonymous pages stood; after a
+ * batch that gave nothing they are asked for one frame at the least, since
+ * kswapd's turn waits for their walk to come round. Otherwise the four are
+ * asked in their order for all of `want`, then the page lists' file lists,
+ * since nothing is weighed against them. The name cache is asked first in a
+ * round that may write, kswapd's (`names_ask`).
  */
 static uint32_t sources_round(uint32_t want, struct reclaim_ask *a)
 {
@@ -1135,6 +1148,9 @@ static uint32_t sources_round(uint32_t want, struct reclaim_ask *a)
         spin_unlock_irqrestore(&counts_lock, flags);
         for (i = 0; i < CACHE_SOURCES; i++) {
             part = owed[i] < want - got ? owed[i] : want - got;
+            if (i == UNMAPPED_SOURCE && part == 0 && a->equal && got < want) {
+                part = 1;
+            }
             if (part != 0) {
                 got += source_ask(&cache_sources[i], part, 0, a);
             }
@@ -1170,17 +1186,44 @@ static uint64_t protect_scan(uint32_t scan)
 }
 
 /* The counts of the inactive lists' scans at which a turn of kswapd has
- * looked at each page of the lists twice (`reclaim_depth`). */
+ * looked at each page of the lists twice, and that of the rounds of the walk of
+ * mapped files' unmapped pages as it stood (`reclaim_depth`). */
 struct reclaim_depth {
     uint64_t file, anon;
+    uint32_t rounds;
 };
+
+/** Whether the walk of mapped files' unmapped pages has nothing more to show a
+ * turn whose depth is `d`: it ended the round it was in and a whole one after
+ * it, no file has a page, or its last writing pass found nothing to take and
+ * nothing has changed since, after which it is not asked (`source_skipped`).
+ * Rounds are counted and not entries, since a file whose lock is held is passed
+ * over at one look, however many pages it has. */
+static int unmapped_walked(const struct reclaim_depth *d)
+{
+    struct mem_shrinker *s = &cache_sources[UNMAPPED_SOURCE];
+    struct shmem_counts files;
+    uint64_t changes = s->changes(s);
+    uint32_t flags;
+    int idle;
+
+    shmem_counts(&files);
+    flags = spin_lock_irqsave(&counts_lock);
+    idle = s->idle[1] && s->idle_at[1] == changes;
+    spin_unlock_irqrestore(&counts_lock, flags);
+    return files.disk == 0 || idle || unmapped_rounds - d->rounds >= 2u;
+}
 
 /**
  * Set `d` from the lists as they stand: twice the pages of each kind, past
  * the scans so far, since a page an entry reached is judged again before it
  * goes, and a page reaches its second look only once the whole list has
  * turned. Anonymous pages count only while swap has a free slot, as Linux
- * scans them only then (can_reclaim_anon_pages).
+ * scans them only then (can_reclaim_anon_pages). The lists say nothing of the
+ * pages of mapped files that no entry maps, which the walk of the files' tables
+ * may come to only behind a long run of locked ones, on no list that is
+ * scanned: by the lists alone each turn ended after two batches, and the OOM
+ * killer ended a program while 100 MiB of clean pages stood behind 280 locked.
  */
 static void reclaim_depth(struct reclaim_depth *d)
 {
@@ -1194,6 +1237,7 @@ static void reclaim_depth(struct reclaim_depth *d)
     if (swap_active() && s.free != 0) {
         d->anon += 2u * ((uint64_t)c.pages[LRU_INACTIVE_ANON] + c.pages[LRU_ACTIVE_ANON]);
     }
+    d->rounds = unmapped_rounds;
 }
 
 /** Whether the scans since `reclaim_depth` set `d` reached it. */
@@ -1202,7 +1246,7 @@ static int reclaim_depth_reached(const struct reclaim_depth *d)
     struct lru_counts c;
 
     lru_counts(&c);
-    return c.scan_file >= d->file && c.scan_anon >= d->anon;
+    return c.scan_file >= d->file && c.scan_anon >= d->anon && unmapped_walked(d);
 }
 
 /**
@@ -1456,11 +1500,12 @@ static void batch_count(int is_kswapd, uint32_t freed, uint64_t scanned)
  * meanwhile (psi.h).
  *
  * kswapd goes on past a batch that gave nothing until the lists have been
- * looked at twice (`reclaim_depth`), as Linux's balance_pgdat lowers its
- * priority to whole lists before it counts a failure: a page a program has
- * touched once goes only at its second look, so a runaway's pages give
- * nothing until the list has turned. Each batch after one that gave
- * nothing divides its frames between the kinds by their sizes alone
+ * looked at twice and the walk of mapped files' unmapped pages has come round
+ * (`reclaim_depth`), as Linux's balance_pgdat lowers its priority to whole
+ * lists before it counts a failure: a page a program has touched once goes only
+ * at its second look, so a runaway's pages give nothing until the list has
+ * turned. Each batch after one that gave nothing divides its frames between the
+ * kinds by their sizes alone
  * (`lru_file_share`'s `equal`), as Linux scans at its last priority, until
  * a batch gives frames again. A batch that gave nothing while pages wait
  * for the swap writer waits for its next run instead (Linux's

@@ -156,12 +156,14 @@ int filemap_reclaim(uintptr_t phys, int *freed);
  * maps any more, which the page lists do not hold (lru.h), looking at no more
  * than `scan` entries of the files' tables: a clean one is taken out of the
  * file's pages under the same rules as `filemap_reclaim`, and a dirty one is
- * left to the flusher. `*scanned` is set to the entries looked at, and `*same`
- * when a pass made at once would find nothing either, until an entry goes
- * (`lru_counts`' `unmapped`). Returns the frames that came back. Neither sleeps
- * nor waits for a file's lock. Reclaim's, as `filecache_scan` is.
+ * left to the flusher. `*scanned` is set to the entries looked at, `*ended`
+ * when the pass came to the end of the last file, after which the next begins
+ * with the first again, and `*same` when a pass made at once would find nothing
+ * either, until an entry goes (`lru_counts`' `unmapped`). Returns the frames
+ * that came back. Neither sleeps nor waits for a file's lock. Reclaim's, as
+ * `filecache_scan` is.
  */
-uint32_t filemap_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *same);
+uint32_t filemap_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *ended, int *same);
 
 /** Whether the file `ino` of `mnt` has resident pages for any private or shared
  * mapping, or dirty pages its last mapping left, which descriptor writes must

@@ -1795,6 +1795,9 @@ static void reclaim_rows(void)
 
 static struct vm_file *writeback_file(struct vfs_mount *mnt, struct open_file *ofd);
 
+/* Whether `idle_gives`' pass ended a round over the files. */
+static int idle_ended;
+
 /** Have reclaim look for pages no entry maps, `scan` entries at most, with
  * the model frame in the file's pages and `held` holders of it besides them:
  * the frames that came back. */
@@ -1806,8 +1809,9 @@ static uint32_t idle_gives(uint32_t scan, uint32_t held, int cached, int *same)
     reclaim_cached = cached;
     reclaim_refs = 1u + reclaim_entries + held + (cached ? 1u : 0u);
     reclaim_remembered = 0;
-    freed = filemap_scan(32, scan, &scanned, same);
+    freed = filemap_scan(32, scan, &scanned, &idle_ended, same);
     check(scanned <= scan, "a pass looks at no more than it was let");
+    check(idle_ended || !*same, "only one that ends a round says that the next would find nothing");
     return freed;
 }
 
@@ -1871,7 +1875,8 @@ static void idle_walk_rows(void)
 
     reclaim_entries = 1;
     (void)idle_gives(16, 0, 0, &same);
-    check(idle_gives(1, 0, 0, &same) == 0 && !same && idle_gives(16, 0, 0, &same) == 0 && same,
+    check(idle_gives(1, 0, 0, &same) == 0 && !same && !idle_ended &&
+              idle_gives(16, 0, 0, &same) == 0 && same && idle_ended,
           "a round over two passes ends once every record was looked at");
     (void)idle_gives(1, 0, 0, &same);
     reclaim_unmapped++;

@@ -2535,10 +2535,10 @@ static uint32_t idle_record(struct dshare *ds, struct idle_walk *w, uint32_t wan
     return freed;
 }
 
-/** One pass, from where the last one ended. `*same` is set by the pass that
- * ends a round over the records which found nothing to take and during which no
- * page lost its last entry. */
-uint32_t filemap_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *same)
+/** One pass, from where the last one ended. `*ended` is set by the pass that
+ * ends a round over the records, and `*same` when that round found nothing to
+ * take and no page lost its last entry during it. */
+uint32_t filemap_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *ended, int *same)
 {
     static const struct dshare_walk all = DSHARE_WALK_ALL;
     uint32_t looks = scan, freed = 0, flags;
@@ -2546,6 +2546,7 @@ uint32_t filemap_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *same
     struct dshare *ds;
     int more;
 
+    *ended = 0;
     *same = 0;
     flags = spin_lock_irqsave(&dshare_lock);
     w = idle_next;
@@ -2553,6 +2554,7 @@ uint32_t filemap_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *same
     while (freed < want && looks != 0) {
         ds = dshare_walk_next(&w.records);
         if (!ds) {
+            *ended = 1;
             *same = !w.found && w.begun == idle_changes();
             w.records = all;
             w.made = 0;

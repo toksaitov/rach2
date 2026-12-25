@@ -38,7 +38,10 @@
  * mark, direct reclaim asks the shrinkers, the last registered first, for
  * what the caches did not give, one batch of 32 frames at most, and lets none
  * sleep; above it no one is asked. The unmapped pages of mapped files are asked
- * for their part of a batch while swap takes the rest. Two faults of one page
+ * for their part of a batch while swap takes the rest, and a turn of kswapd
+ * that gets nothing goes on until their walk has come round: past a run of
+ * locked pages to the clean ones behind it, with a share that comes to nothing
+ * too, and no longer when a file's lock is held. Two faults of one page
  * interleaved across a file's fill, which lets the regions' lock go, map it
  * once, and a device's page taken back during the device's call is asked for
  * again. The first fault of an object that asks it maps its whole region, up to
@@ -57,6 +60,8 @@
 
 #define MM_MODEL_PRESSURE
 #include "mm_model.h"
+
+#include <setjmp.h>
 
 #include "fs/debugfs.h"
 #include "fs/procfs.h"
@@ -179,11 +184,21 @@ uint32_t pc_changes(void)
 }
 
 /* The pages on the file lists, the frames that mapped files hold, whether the
- * anonymous lists can be reclaimed, and the frames that the files' unmapped
- * pages were last asked for. */
+ * anonymous lists can be reclaimed, the file side's share of a batch, and the
+ * frames that the files' unmapped pages were last asked for. */
 static size_t listed_files, held_files;
 static int swap_on;
+static uint32_t file_share = LRU_SHARE_ONE / 2u;
 static uint32_t unmapped_asked;
+
+/* The table that the walk of unmapped pages goes over: a run of locked pages
+ * and the clean ones behind it, which are frames the walk gives back; whether
+ * the file's lock is held; the entry the walk is at and its passes. */
+static struct {
+    uint32_t locked, clean, at, passes;
+    uintptr_t *frames;
+    int held;
+} walk;
 
 /** `listed_files` pages on the inactive file list, and no other. */
 void lru_counts(struct lru_counts *c)
@@ -199,14 +214,34 @@ void shmem_counts(struct shmem_counts *c)
     c->disk = held_files;
 }
 
-/** Nothing, and what it was asked for. */
-uint32_t filemap_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *same)
+/** The clean pages of `walk` that the pass comes to, and what it was asked
+ * for. A file whose lock is held is passed over at one look. */
+uint32_t filemap_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *ended, int *same)
 {
-    (void)scan;
-    *scanned = 0;
-    *same = 0;
+    uint32_t freed = 0, looks = 0;
+
     unmapped_asked = want;
-    return 0;
+    walk.passes++;
+    if (walk.held) {
+        looks = 1;
+        walk.at = walk.locked + walk.clean;
+    }
+    while (freed < want && looks < scan && walk.at < walk.locked + walk.clean) {
+        looks++;
+        if (walk.at < walk.locked) {
+            walk.at++;
+        } else {
+            free_frame(walk.frames[--walk.clean]);
+            freed++;
+        }
+    }
+    *scanned = looks;
+    *ended = looks < scan && freed < want;
+    *same = 0;
+    if (*ended) {
+        walk.at = 0;
+    }
+    return freed;
 }
 
 /** Nothing, from empty lists. */
@@ -227,14 +262,14 @@ int lru_anon_reclaimable(void)
     return swap_on;
 }
 
-/** Half of the batch to the file side; not reached while
+/** `file_share` of the batch to the file side; not reached while
  * `lru_anon_reclaimable` says no. */
 uint32_t lru_file_share(size_t caches, int equal, size_t *lists)
 {
     (void)caches;
     (void)equal;
     *lists = listed_files;
-    return LRU_SHARE_ONE / 2u;
+    return file_share;
 }
 
 /** No working set to read back. */
@@ -243,12 +278,20 @@ void lru_snapshot_refaults(void)
 
 /* ---- the kernel's services reclaim starts with: none runs ---- */
 
-/** No kswapd: the rows reclaim in the caller alone. */
+/* The process that runs kswapd in its rows, its entry, whether it has taken its
+ * wake, and where its next wait goes. */
+static process_t *kswapd_proc;
+static void (*kswapd_entry)(void);
+static int kswapd_ran;
+static jmp_buf kswapd_waits;
+
+/** `kswapd_proc`, which is none but in kswapd's rows: the others reclaim in the
+ * caller alone. */
 process_t *kthread_create(const char *name, void (*entry)(void))
 {
     (void)name;
-    (void)entry;
-    return NULL;
+    kswapd_entry = entry;
+    return kswapd_proc;
 }
 
 /** Nothing: sysctl is not part of the model. */
@@ -313,12 +356,17 @@ int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
     return 0;
 }
 
-/** No wait. */
+/** kswapd's wait for a wake: none before its turn, and after it the way back to
+ * the row. */
 int wq_wait_event_idle(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 {
     (void)wq;
     (void)cond;
     (void)arg;
+    if (kswapd_ran) {
+        longjmp(kswapd_waits, 1);
+    }
+    kswapd_ran = 1;
     return 0;
 }
 
@@ -720,6 +768,91 @@ static void unmapped_rows(void)
     held_files = listed_files = 0;
     swap_on = irq_on = in_call = 0;
     proc_a_cred.euid = 0;
+    for (i = 0; i < n; i++) {
+        free_frame(taken[i]);
+    }
+}
+
+/* The looks that `anon_scan` still takes, one a call. */
+static uint32_t anon_looks;
+
+/** Nothing, from anonymous lists whose pages all stay. */
+static uint32_t anon_scan(struct mem_shrinker *s, struct mem_shrink_control *sc)
+{
+    (void)s;
+    sc->scanned = anon_looks != 0;
+    anon_looks -= anon_looks != 0;
+    return 0;
+}
+
+/** One turn of kswapd over a table of `locked` locked pages and, behind them,
+ * `clean` of the `n` frames of `taken`, the file's lock held with `held`: the
+ * frames it gave back, with the passes of the walk in `walk`. */
+static uint32_t kswapd_turn(uint32_t locked, uint32_t clean, uintptr_t *taken, uint32_t n, int held)
+{
+    process_t *p = current_proc;
+
+    k_memset(&walk, 0, sizeof(walk));
+    walk.locked = locked;
+    walk.clean = clean;
+    walk.frames = taken + n - clean;
+    walk.held = held;
+    held_files = locked + clean;
+    current_proc = kswapd_proc;
+    kswapd_ran = 0;
+    if (setjmp(kswapd_waits) == 0) {
+        kswapd_entry();
+    }
+    current_proc = p;
+    held_files = 0;
+    return clean - walk.clean;
+}
+
+/* The locked pages of kswapd's rows: sixteen of its batches of 512 entries, the
+ * last one not full, come over them. */
+#define LOCKED 8000u
+
+/** kswapd's turn goes on past the batches that give nothing to the clean pages
+ * behind a run of locked ones, on lists that hold no page; it asks for them too
+ * when the file side's share is nothing, and it ends when there are none or
+ * none can be reached. */
+static void kswapd_rows(void)
+{
+    static uintptr_t taken[FRAMES];
+    static struct mem_shrinker anon = MEM_SHRINKER_INIT("anon", NULL, anon_scan, NULL);
+    static process_t thread;
+    uint32_t n, want, got, i;
+
+    n = drain(taken, FRAMES);
+    irq_on = 1;
+    kswapd_proc = &thread;
+    mem_start();
+    want = (uint32_t)(mem_wmark_high() - frame_free_count());
+    got = kswapd_turn(LOCKED, want, taken, n, 0);
+    n -= got;
+    check(got == want && frame_free_count() == mem_wmark_high(),
+          "kswapd's turn goes past a run of locked pages to the clean ones behind it");
+    n += drain(taken + n, FRAMES - n);
+    want = (uint32_t)(mem_wmark_high() - frame_free_count());
+    swap_on = 1;
+    file_share = 0;
+    anon_looks = 1000;
+    mem_shrinker_register(&anon);
+    got = kswapd_turn(LOCKED, want, taken, n, 0);
+    n -= got;
+    check(got == want, "and does so when the files' share of a batch comes to nothing");
+    swap_on = 0;
+    mem_shrinker_unregister(&anon);
+    file_share = LRU_SHARE_ONE / 2u;
+    n += drain(taken + n, FRAMES - n);
+    check(kswapd_turn(LOCKED, 0, taken, n, 0) == 0 && walk.passes == 32,
+          "with none behind it the turn ends once the walk has come round");
+    check(kswapd_turn(LOCKED, 1, taken, n, 1) == 0 && walk.passes == 3,
+          "and after a few passes over a file whose lock is held");
+    kswapd_proc = NULL;
+    mem_start();
+    irq_on = 0;
+    k_memset(&walk, 0, sizeof(walk));
     for (i = 0; i < n; i++) {
         free_frame(taken[i]);
     }
@@ -1204,6 +1337,7 @@ int main(int argc, char **argv)
     paging_rows();
     shrinker_rows();
     unmapped_rows();
+    kswapd_rows();
     lock_rows();
     whole_rows();
     walk_rows();
