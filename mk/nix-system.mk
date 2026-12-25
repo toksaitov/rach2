@@ -111,7 +111,8 @@ $(NIX_DISKS): %.disk: ask-the-sub-make $(NIX_DISK_INPUTS) | krffs/test_authorize
 	    sh tests/system/systemd/mkdisk.sh $(NIXINIT_BIN) "$$new" $@ && echo "$$made" > $*.made; }
 
 $(NIX_GENERATIONS)/generations.json: ask-the-sub-make $(NIXINIT_BIN) $(E2FSCK_BIN) \
-                                     $(IMAGES_DIR)/installer-test.disk | krffs/test_authorized_keys
+                                     $(IMAGES_DIR)/installer-test.disk \
+                                     $(IMAGES_DIR)/installer-root.ext4 | krffs/test_authorized_keys
 	python3 -I tests/system/generations/check.py --prepare $(@D)
 $(NIX_GENERATIONS)/g1.disk $(NIX_GENERATIONS)/l1.disk: $(NIX_GENERATIONS)/generations.json ;
 

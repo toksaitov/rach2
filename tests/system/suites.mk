@@ -2271,9 +2271,11 @@ $(IMAGES_DIR)/nix-init/%.disk: tests/system/nixinit_disk.sh $(NIXINIT_BIN) $(BUS
 # root image or both left unfit, with removed files held open, which the next
 # restart mends through recovery, and before each step of a publication, a
 # rollback and a health record, with what may then start and stand on the
-# disk; the hour between two checks and the volumes a check left; a record
-# that is not written and a boot line that does not read; and a root in
-# memory. They are the cases of tests/cases/host.nix-boot.json, each a case of
+# disk; power cut under a load on volumes of ext2, ext3, ext4 and a mix of
+# them, and volumes with the error bit set or a journal that does not replay;
+# the hour between two checks and the volumes a check left; a record that is
+# not written and a boot line that does not read; and a root in memory. They
+# are the cases of tests/cases/host.nix-boot.json, each a case of
 # nix/boot/check.py.
 
 # `tests/run nix-release`: the step of a release that installs the NixOS system
@@ -2306,7 +2308,8 @@ $(IMAGES_DIR)/nix-init/%.disk: tests/system/nixinit_disk.sh $(NIXINIT_BIN) $(BUS
 # say who is, and by a check that never ends; one damaged on the disk, a cache
 # out of reach and a full disk; a root in memory; the power cut in a transfer,
 # before each step of a publication and of a health record and at points of a
-# first boot; and the Lenovo's trial. They are the cases of
+# first boot; a journal to replay on each of its ext4 volumes and on all of
+# them; and the Lenovo's trial. They are the cases of
 # tests/cases/host.nix-generations.json, each a case of
 # tests/system/generations/check.py on what mk/nix-system.mk has it prepare.
 
