@@ -1297,6 +1297,59 @@ static void fixed_disk_rows(void)
           write_after(0, 4, 0x5B, 1, 0x28) == -EIO && drops == 1);
 }
 
+/** Hand the first stick a write, or a flush, hold back the answer to its
+ * stage `stage` for `seconds`, and make passes until the request ends: its
+ * status, or 1 when it never ends. */
+static int served_late(int flush, int stage, int seconds)
+{
+    static unsigned char page[SECTOR];
+    block_device_t *device = msc_block_device(0);
+    struct block_request *r = make_request(1, 6, 1, page);
+    int i;
+
+    block.completions = 0;
+    if ((flush ? device->flush(device, r) : device->submit(device, r)) != 0) {
+        return 1;
+    }
+    for (i = 0; i < 20 && sticks[0].stage != stage; i++) {
+        pump(1);
+    }
+    if (sticks[0].stage != stage || !wire.pending) {
+        return 1;
+    }
+    for (i = 0; i < seconds; i++) {
+        msc_step(1000);
+    }
+    for (i = 0; i < 40 && block.completions == 0; i++) {
+        pump(1);
+    }
+    return block.completions == 1 ? block.last_status : 1;
+}
+
+/** A stick that answers late: a write's data or status after 29 seconds and a
+ * flush's status after 59 are answers, with no recovery; past 30 and 60
+ * seconds the command is given up and the stick recovered. The block layer's
+ * own deadline is its default, two minutes, so that it does not give up
+ * first. */
+static void slow_stick_rows(void)
+{
+    model_reset();
+    CHECK("a stick is taken", msc_attach(0, 1, 0, EP_IN, EP_OUT) == 0);
+    CHECK("and comes up", run_until_settled(200));
+    CHECK("the block layer keeps its own deadline for it",
+          msc_block_device(0)->deadline_ticks == 0);
+    CHECK("a write whose data is taken after 29 seconds succeeds",
+          served_late(0, STAGE_DATA, 29) == 0 && dev.resets == 0);
+    CHECK("and one whose status comes after 29 seconds",
+          served_late(0, STAGE_CSW, 29) == 0 && dev.resets == 0);
+    CHECK("and a flush whose status comes after 59 seconds",
+          served_late(1, STAGE_CSW, 59) == 0 && dev.resets == 0);
+    CHECK("a write with no status in 31 seconds fails after a recovery",
+          served_late(0, STAGE_CSW, 31) == -EIO && dev.resets == 1);
+    CHECK("and so does a flush with none in 61",
+          served_late(1, STAGE_CSW, 61) == -EIO && dev.resets == 2 && msc_ready(0));
+}
+
 /** A read answered with a UNIT ATTENTION that says no more is sent once
  * again, and fails with a second one. */
 static void unit_attention_rows(void)
@@ -1846,6 +1899,7 @@ int main(void)
     }
     unit_attention_rows();
     changed_medium_rows();
+    slow_stick_rows();
     fixed_disk_rows();
 
     /* The flush's three answers. */
@@ -1890,7 +1944,7 @@ int main(void)
         dev.resets = 0;
         dev.vanish_at = 2; /* the data stage is never answered */
         CHECK("a read is taken", msc_block_device(0)->submit(msc_block_device(0), r) == 0);
-        for (i = 0; i < 900; i++) {
+        for (i = 0; i < (int)MSC_SERVE_MS / 10 - 100; i++) {
             pump(10);
         }
         CHECK("a transfer that never answers is not completed before its deadline",
@@ -1918,7 +1972,7 @@ int main(void)
         dev.vanish_at = 2;   /* the data stage is never answered */
         dev.reset_never = 1; /* nor the class reset that follows */
         CHECK("a read is taken", msc_block_device(0)->submit(msc_block_device(0), r) == 0);
-        for (i = 0; i < 3000 && drops == 0; i++) {
+        for (i = 0; i < (int)(MSC_SERVE_MS + 2 * MSC_STEP_MS) / 10 && drops == 0; i++) {
             pump(10);
         }
         CHECK("a recovery that never answers refuses the stick with the request kept",

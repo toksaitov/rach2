@@ -33,7 +33,6 @@
 #include "../klog.h"
 #include "../lib/kerrno.h"
 #include "../lib/spinlock.h"
-#include "../timer.h"
 #include "../lib/kstring.h"
 #include "core.h"
 #include "hcd.h"
@@ -148,9 +147,16 @@
 #define RECOVER_CLEAR_OUT_DEV 7
 #define RECOVER_CLEAR_ONE_DEV 8
 
-/* How long one transfer, one recovery step or one stop of the endpoints may
- * take, in ms. */
+/* How long one transfer of the bring-up, one recovery step or one stop of
+ * the endpoints may take, in ms. */
 #define MSC_STEP_MS     10000u
+/* How long one transfer of a served command may take, in ms, and one of a
+ * flush: Linux's limits for a disk's command (`SD_TIMEOUT` and
+ * `SD_FLUSH_TIMEOUT_MULTIPLIER`, drivers/scsi/sd.h). A stick that moves its
+ * flash blocks about, or writes out its cache, answers nothing for many
+ * seconds, and a write given up makes the mount read-only. */
+#define MSC_SERVE_MS    30000u
+#define MSC_FLUSH_MS    60000u
 /* How long each logical unit may take to initialize, in ms. */
 #define MSC_READY_MS    10000u
 /* The pause before TEST UNIT READY is sent again, in ms. */
@@ -166,11 +172,6 @@
  * sixteen requests live (`REQ_LIMIT`), so a queue of sixteen cannot
  * overflow. */
 #define MSC_QUEUE 16
-
-/* How long a request has before the block layer gives up on it, in ticks.
- * Ten seconds, because a stick may have a controller of its own to wake
- * up. */
-#define MSC_DEADLINE_TICKS MS_TO_TICKS(10000)
 
 struct msc_device;
 
@@ -457,6 +458,16 @@ static void write32_be(uint8_t *p, uint32_t v)
     p[3] = (uint8_t)v;
 }
 
+/** How long the next transfer of the command in flight may take, in ms: by
+ * whether it belongs to the bring-up, to a served request or to a flush. */
+static uint32_t transfer_ms(const struct msc_device *m)
+{
+    if (m->state != MSC_STATE_READY) {
+        return MSC_STEP_MS;
+    }
+    return m->flushing ? MSC_FLUSH_MS : MSC_SERVE_MS;
+}
+
 /**
  * Start one SCSI command to unit `m->lun`: build its wrapper under a new tag
  * and submit it.
@@ -505,7 +516,7 @@ static int command_begin(struct msc_device *m, const uint8_t *cdb, int cdb_lengt
         return -1;
     }
     m->stage = STAGE_CBW;
-    m->deadline = MSC_STEP_MS;
+    m->deadline = transfer_ms(m);
     return 0;
 }
 
@@ -531,7 +542,7 @@ static int data_begin(struct msc_device *m)
     m->data_gen = transfer.generation;
     m->owned = xhci_td_hold(m->hc, m->device, m->data_gen) == 0;
     m->stage = STAGE_DATA;
-    m->deadline = MSC_STEP_MS;
+    m->deadline = transfer_ms(m);
     return 0;
 }
 
@@ -553,7 +564,7 @@ static int status_begin(struct msc_device *m)
         return -1;
     }
     m->stage = STAGE_CSW;
-    m->deadline = MSC_STEP_MS;
+    m->deadline = transfer_ms(m);
     return 0;
 }
 
@@ -2092,7 +2103,7 @@ static void publish(struct msc_device *m, int lun)
     u->block.sector_size = u->block_size;
     u->block.sector_count = u->blocks;
     u->block.flags = u->write_protect ? BLOCK_READ_ONLY : 0u;
-    u->block.deadline_ticks = MSC_DEADLINE_TICKS;
+    u->block.deadline_ticks = 0;            /* the default, past this driver's own limits */
     u->block.max_sectors = MSC_REQ_SECTORS; /* a 512 KiB request as one command */
     u->block.read = 0;
     u->block.write = 0;
