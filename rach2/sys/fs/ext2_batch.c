@@ -23,9 +23,21 @@ void ext2_writeback_free(struct ext2_writeback *wb)
     kfree(wb);
 }
 
-/** The batch's image of block `block`, metadata or data, or NULL; the cache
- * is neither read nor changed. The caller holds `em->batch` or `wb->lock`,
- * which keep the lists. */
+/** The cache's block that holds block `block` of the volume. */
+static uint64_t cache_block(const struct ext2_mount *em, uint32_t block)
+{
+    return ((uint64_t)block << em->block_shift) >> BCACHE_BLOCK_SHIFT;
+}
+
+/** Where block `block` of the volume begins in its block of the cache. */
+static uint32_t cache_at(const struct ext2_mount *em, uint32_t block)
+{
+    return (uint32_t)((uint64_t)block << em->block_shift) & (BCACHE_BLOCK_BYTES - 1);
+}
+
+/** The batch's image of the volume's block `block`, metadata or data, or NULL;
+ * the cache is neither read nor changed. The caller holds `em->batch` or
+ * `wb->lock`, which keep the lists. */
 static struct ext2_image *writeback_find(struct ext2_writeback *wb, uint32_t block)
 {
     int i;
@@ -43,10 +55,9 @@ static struct ext2_image *writeback_find(struct ext2_writeback *wb, uint32_t blo
     return 0;
 }
 
-/** Whether the batch has an image of block `block`: 0 for none, 1 for an
- * image the batch has not changed, 2 for one it has, looked up under
- * `wb->lock`. A caller without `em->batch` learns what was so at the
- * look. */
+/** Whether the batch has an image of the volume's block `block`: 0 for none, 1
+ * for an image the batch has not changed, 2 for one it has, looked up under
+ * `wb->lock`. A caller without `em->batch` learns what was so at the look. */
 int ext2_writeback_has(struct ext2_mount *em, uint32_t block)
 {
     struct ext2_writeback *wb = em->wb;
@@ -67,38 +78,49 @@ int ext2_writeback_has(struct ext2_mount *em, uint32_t block)
 }
 
 /**
- * Copy `len` bytes at byte `at` of the batch's image of block `block` into
- * `buf`, or from `buf` into the image when `into` is set, in one step under
- * `wb->lock`, so that a drain that empties the lists or a plan that gives
- * back its images does not reuse the page under the copy. Returns 1, or 0
- * when the batch has no image of the block. The bytes copied are kept by
- * the caller's own lock: a node's, a group's or `em->super`.
+ * Copy the `len` bytes at byte `off` of the volume from the batch's image of
+ * their block into `buf`, or from `buf` into the images of the blocks they lie
+ * in when `into` is set, in one step under `wb->lock`, so that a drain that
+ * empties the lists or a plan that gives back its images does not reuse the
+ * page under the copy. Bytes to be read lie in one block. Returns 1, or 0 when
+ * the batch has no image of any of it. The bytes copied are kept by the
+ * caller's own lock: a node's, a group's or `em->super`.
  */
-int ext2_writeback_copy(struct ext2_mount *em, uint32_t block, uint32_t at, void *buf, uint32_t len,
-                        int into)
+int ext2_writeback_copy(struct ext2_mount *em, uint64_t off, void *buf, uint32_t len, int into)
 {
     struct ext2_writeback *wb = em->wb;
-    struct ext2_image *im;
-    uint32_t flags;
+    uint32_t mask = em->block_size - 1, flags;
+    uint8_t *bytes = buf;
+    int had = 0;
 
     if (!wb) {
         return 0;
     }
     flags = spin_lock_irqsave(&wb->lock);
-    im = writeback_find(wb, block);
-    if (im && into) {
-        k_memcpy(im->data + at, buf, len);
-    } else if (im) {
-        k_memcpy(buf, im->data + at, len);
+    while (len > 0) {
+        uint32_t at = (uint32_t)off & mask, take = em->block_size - at;
+        struct ext2_image *im = writeback_find(wb, (uint32_t)(off >> em->block_shift));
+
+        take = take < len ? take : len;
+        if (im && into) {
+            k_memcpy(im->data + at, bytes, take);
+        } else if (im) {
+            k_memcpy(bytes, im->data + at, take);
+        }
+        had |= im != 0;
+        off += take;
+        bytes += take;
+        len -= take;
     }
     spin_unlock_irqrestore(&wb->lock, flags);
-    return im != 0;
+    return had;
 }
 
 /**
- * `ext2_writeback_copy` out of the image into `dst`, a buffer a file is
- * read into, which may be the caller's memory: `*len` is the bytes to copy
- * and then those copied, fewer when a page of `dst` is not there
+ * `ext2_writeback_copy` out of the image of block `block`, from its byte `at`
+ * on, into `dst`, a buffer a file is read into, which may be the caller's
+ * memory: `*len` is the bytes to copy, which lie in the block, and then those
+ * copied, fewer when a page of `dst` is not there
  * (`copy_to_buffer`), since nothing comes in under a spinlock. Returns 1,
  * or 0 when the batch has no image of the block.
  */
@@ -223,9 +245,9 @@ static struct ext2_image *meta_find(struct ext2_mount *em, uint32_t block, int s
 }
 
 /**
- * The batch's image of metadata block `block` at stage `stage`
- * (`meta_find`), a new one a copy of the cache's block read as a block of
- * kind `kind` of inode `ino` (`ext2_block_get`), listed before the cache's
+ * The batch's image of the volume's metadata block `block` at stage `stage`
+ * (`meta_find`), a new one a copy of what the cache has of it, read as a block
+ * of kind `kind` of inode `ino` (`ext2_block_get`), listed before the cache's
  * buffer goes, so that a write through the cache to the block from then on
  * finds the image (`ext2_write_owned`). NULL with `*rc` set: the errors of
  * `meta_find`, -EIO for a block the kind refuses or a failed read, each
@@ -248,7 +270,7 @@ static struct ext2_image *writeback_meta(struct ext2_mount *em, int kind, uint32
     if (!b) {
         return 0;
     }
-    k_memcpy(im->data, b->data, BCACHE_BLOCK_BYTES);
+    k_memcpy(im->data, b->data + cache_at(em, block), em->block_size);
     writeback_list(em->wb, im, block, stage, &em->wb->metas);
     bcache_release(b);
     return im;
@@ -264,7 +286,7 @@ static struct ext2_image *writeback_blank(struct ext2_mount *em, uint32_t block,
 
     im = meta_find(em, block, stage, &fresh, rc);
     if (im && fresh) {
-        k_memset(im->data, 0, BCACHE_BLOCK_BYTES);
+        k_memset(im->data, 0, em->block_size);
         writeback_list(em->wb, im, block, stage, &em->wb->metas);
     }
     return im;
@@ -372,7 +394,7 @@ static int reserve_in(struct ext2_mount *em, struct ext2_write_plan *plan, uint3
             return rc;
         }
         r->descriptor = writeback_meta(
-            em, READ_DESC, 0, (uint32_t)(ext2_gd_at(em, g) >> BCACHE_BLOCK_SHIFT), WB_ALLOC, &rc);
+            em, READ_DESC, 0, (uint32_t)(ext2_gd_at(em, g) >> em->block_shift), WB_ALLOC, &rc);
         if (!r->descriptor) {
             return rc;
         }
@@ -447,15 +469,14 @@ static int writeback_reserve(struct ext2_mount *em, struct ext2_write_plan *plan
  * Plan the pointer path and the data block of data index `index` of `n`
  * into `plan`: the image of each pointer block on the path, a missing one
  * reserved and blank, and a missing data block reserved, nothing yet taken.
- * The arithmetic is for 4 KiB blocks of 1024 pointers, which a writable
- * mount has. 0, -EIO for a block out of range, reported
+ * 0, -EIO for a block out of range, reported
  * (`ext2_zone_check`, READ_MAP), or the errors of `writeback_reserve` and
  * `writeback_meta`.
  */
 static int writeback_plan_map(struct ext2_mount *em, struct ext2_node *n, uint32_t index,
                               struct ext2_write_plan *plan)
 {
-    uint32_t rest = index, div, block;
+    uint32_t rest = index, per = em->block_size / 4, div, block;
     int depth = (int)ext2_pointer_levels(em, index), level, rc = 0;
 
     plan->root_slot = depth ? EXT2_NDIR + depth - 1 : index;
@@ -463,10 +484,10 @@ static int writeback_plan_map(struct ext2_mount *em, struct ext2_node *n, uint32
     if (depth) {
         rest -= EXT2_NDIR;
         if (depth >= 2) {
-            rest -= 1024;
+            rest -= per;
         }
         if (depth == 3) {
-            rest -= 1024u * 1024u;
+            rest -= per * per;
         }
     }
     block = plan->root;
@@ -492,7 +513,7 @@ static int writeback_plan_map(struct ext2_mount *em, struct ext2_node *n, uint32
             return rc;
         }
         parent->owner = n->ino;
-        div = level == 3 ? 1024u * 1024u : (level == 2 ? 1024u : 1u);
+        div = level == 3 ? per * per : (level == 2 ? per : 1u);
         plan->slots[plan->paths] = (rest / div) * 4;
         plan->parents[plan->paths] = parent;
         block = ext2_le32(parent->data + plan->slots[plan->paths]);
@@ -544,17 +565,19 @@ static int writeback_plan(struct ext2_mount *em, struct ext2_node *n, uint64_t o
     if (rc != 0) {
         return rc;
     }
-    plan->table = writeback_meta(em, READ_SLOT, n->ino, (uint32_t)(at >> 12), WB_INODE, &rc);
+    plan->table =
+        writeback_meta(em, READ_SLOT, n->ino, (uint32_t)(at >> em->block_shift), WB_INODE, &rc);
     if (!plan->table) {
         return rc;
     }
     if (offset + len >= 0x80000000u && !(em->ro_compat & EXT2_RO_LARGE_FILE)) {
-        plan->feature = writeback_meta(em, READ_SUPER, 0, 0, WB_FEATURE, &rc);
+        plan->feature =
+            writeback_meta(em, READ_SUPER, 0, 1024u >> em->block_shift, WB_FEATURE, &rc);
         if (!plan->feature) {
             return rc;
         }
     }
-    rc = writeback_plan_map(em, n, (uint32_t)(offset >> 12), plan);
+    rc = writeback_plan_map(em, n, (uint32_t)(offset >> em->block_shift), plan);
     return rc == 0 && (uint32_t)plan->allocs > ext2_node_blocks_room(em, n) ? -EFBIG : rc;
 }
 
@@ -581,16 +604,16 @@ static int writeback_prepare_data(struct ext2_mount *em, uint32_t owner, uint32_
         data = &wb->data[i];
         data->data = wb->slot[i];
         data->dirty = 0;
-        if (!plan->fresh && len != BCACHE_BLOCK_BYTES) {
+        if (!plan->fresh && len != em->block_size) {
             b = ext2_block_get(em, READ_DATA, owner, plan->block, &rc);
             if (!b) {
                 return rc;
             }
-            k_memcpy(wb->slot[i], b->data, BCACHE_BLOCK_BYTES);
+            k_memcpy(wb->slot[i], b->data + cache_at(em, plan->block), em->block_size);
             writeback_list(wb, data, plan->block, WB_DATA, &wb->datas);
             bcache_release(b);
         } else {
-            k_memset(wb->slot[i], 0, BCACHE_BLOCK_BYTES);
+            k_memset(wb->slot[i], 0, em->block_size);
             writeback_list(wb, data, plan->block, WB_DATA, &wb->datas);
             plan->blank = !plan->fresh;
         }
@@ -610,10 +633,10 @@ static int writeback_prepare_data(struct ext2_mount *em, uint32_t owner, uint32_
  * blank and would lose the block's bytes after them; the image is then as
  * it was, or one the caller gives back.
  */
-static uint32_t writeback_take(const struct ext2_write_plan *plan, uint64_t offset,
-                               const uint8_t *src, uint32_t len)
+static uint32_t writeback_take(const struct ext2_mount *em, const struct ext2_write_plan *plan,
+                               uint64_t offset, const uint8_t *src, uint32_t len)
 {
-    uint8_t *to = plan->data->data + ((uint32_t)offset & 4095u);
+    uint8_t *to = plan->data->data + ((uint32_t)offset & (em->block_size - 1));
     uint32_t left = (uint32_t)copy_from_buffer(to, src, len, BUFFER_NOFAULT);
 
     return left != 0 && plan->blank ? 0 : len - left;
@@ -655,7 +678,7 @@ static void writeback_commit(struct ext2_mount *em, struct ext2_node *n, uint64_
         r->bitmap->data[r->bit / 8] |= (uint8_t)(1u << (r->bit % 8));
         r->bitmap->dirty = 1;
         ext2_gd_count_set(gd, EXT2_GD_FREE_BLOCKS, ext2_gd_count(gd, EXT2_GD_FREE_BLOCKS) - 1);
-        k_memcpy(r->descriptor->data + (ext2_gd_at(em, r->group) & (BCACHE_BLOCK_BYTES - 1)), gd,
+        k_memcpy(r->descriptor->data + (ext2_gd_at(em, r->group) & (em->block_size - 1)), gd,
                  ext2_gd_bytes(em));
         r->descriptor->dirty = 1;
         ext2_node_share_group(em, n, r->group, 0);
@@ -669,11 +692,12 @@ static void writeback_commit(struct ext2_mount *em, struct ext2_node *n, uint64_
     }
     if (plan->feature) {
         ext2_node_share(em, n, 0);
-        LE32_PUT(plan->feature->data + 1024 + 100, em->ro_compat | EXT2_RO_LARGE_FILE);
+        LE32_PUT(plan->feature->data + (1024u & (em->block_size - 1)) + 100,
+                 em->ro_compat | EXT2_RO_LARGE_FILE);
         plan->feature->dirty = 1;
     }
     n->block[plan->root_slot] = plan->root;
-    ext2_node_blocks_batch(n, n->blocks + (uint32_t)plan->allocs * 8);
+    ext2_node_blocks_batch(n, n->blocks + (uint32_t)plan->allocs * (em->block_size / 512));
     plan->data->dirty = 1;
     if (offset + len > n->size) {
         ext2_node_size_batch(n, offset + len);
@@ -704,9 +728,9 @@ static void writeback_fetch(struct ext2_mount *em, struct ext2_node *n, uint64_t
     ext2_blk_t block = 0;
 
     ext2_volume_fetch(em, ext2_inode_offset(em, n->ino) >> BCACHE_BLOCK_SHIFT);
-    if (ext2_block_at(em, n, (uint32_t)(offset >> 12), &block) == 0 && block != 0 &&
+    if (ext2_block_at(em, n, (uint32_t)(offset >> em->block_shift), &block) == 0 && block != 0 &&
         len != BCACHE_BLOCK_BYTES) {
-        ext2_volume_fetch(em, block);
+        ext2_volume_fetch(em, cache_block(em, (uint32_t)block));
     }
     ext2_group_fetch(em, ext2_alloc_hint(em));
     if (offset + len >= 0x80000000u && !(em->ro_compat & EXT2_RO_LARGE_FILE)) {
@@ -756,7 +780,7 @@ static int32_t writeback_try(struct ext2_mount *em, struct ext2_node *n, uint64_
         rc = -EROFS;
         goto fail;
     }
-    took = writeback_take(&plan, offset, src, len);
+    took = writeback_take(em, &plan, offset, src, len);
     if (took == 0) {
         rc = -EFAULT;
         goto fail;
@@ -828,10 +852,12 @@ static uint32_t writeback_dirty(const struct ext2_writeback *wb)
 
 /** Mark dirty the held buffer `b` that a drain copied image `im` into: a
  * pointer block at the level its stage is for, a block of its file, or a
- * shared block, which clears a tag a freed block kept. */
-static void drain_mark(struct bbuf *b, const struct ext2_image *im)
+ * shared block, which clears a tag a freed block kept. A buffer of several
+ * blocks has no level, since the others' bytes are no pointers: such a mount is
+ * strict, and what the block names is on the medium already. */
+static void drain_mark(const struct ext2_mount *em, struct bbuf *b, const struct ext2_image *im)
 {
-    if (im->stage >= WB_LEAF && im->stage < WB_FEATURE) {
+    if (em->block_size == BCACHE_BLOCK_BYTES && im->stage >= WB_LEAF && im->stage < WB_FEATURE) {
         bcache_dirty_pointer(b, im->owner, im->stage - WB_LEAF + 1);
     } else if (im->owner || b->owner) {
         bcache_dirty_owned(b, im->owner);
@@ -908,8 +934,9 @@ static int drain_busy(struct ext2_mount *em, uint32_t *blk)
 
     for (i = 0; i < wb->datas + wb->metas; i++) {
         im = i < wb->datas ? &wb->data[i] : &wb->meta[i - wb->datas];
-        if (im->dirty && im->stage >= wb->stage && bcache_busy(em->dev, im->block)) {
-            *blk = im->block;
+        if (im->dirty && im->stage >= wb->stage &&
+            bcache_busy(em->dev, cache_block(em, im->block))) {
+            *blk = (uint32_t)cache_block(em, im->block);
             return 1;
         }
     }
@@ -964,11 +991,27 @@ static void drain_inode_marks(struct ext2_mount *em, const struct ext2_image *im
         struct ext2_node *n = wb->nodes[i];
 
         if ((wb->inode_dirty & (1u << i)) &&
-            ext2_inode_offset(em, n->ino) >> BCACHE_BLOCK_SHIFT == im->block) {
+            ext2_inode_offset(em, n->ino) >> em->block_shift == im->block) {
             ext2_node_meta_dirty(em, n);
             wb->inode_dirty &= ~(1u << i);
         }
     }
+}
+
+/** The cache's buffer for a drain to copy the image of block `block` into,
+ * held, which is read first when the block is a part of it; NULL with `*rc`
+ * set, as `ext2_cache_get` gives it, or -EIO for a block past the device. */
+static struct bbuf *drain_buffer(struct ext2_mount *em, uint32_t block, int *rc)
+{
+    struct bbuf *b =
+        ext2_cache_get(em, cache_block(em, block), em->block_size == BCACHE_BLOCK_BYTES, rc);
+
+    if (b && cache_at(em, block) + em->block_size > b->bytes) {
+        bcache_release(b);
+        *rc = -EIO;
+        return 0;
+    }
+    return b;
 }
 
 /**
@@ -1021,9 +1064,9 @@ static int drain_stages(struct ext2_mount *em, struct ext2_node **held, int *hel
     for (i = 0; i < wb->count; i++) {
         struct ext2_node *n = wb->nodes[i];
         uint64_t at = ext2_inode_offset(em, n->ino);
-        struct ext2_image *im = writeback_find(wb, (uint32_t)(at >> 12));
+        struct ext2_image *im = writeback_find(wb, (uint32_t)(at >> em->block_shift));
 
-        if (ext2_inode_encode(em, n, im->data + ((uint32_t)at & 4095u),
+        if (ext2_inode_encode(em, n, im->data + ((uint32_t)at & (em->block_size - 1)),
                               em->inode_size > EXT2_GOOD_OLD ? EXT2_LARGE : EXT2_GOOD_OLD)) {
             wb->inode_dirty |= 1u << i;
         }
@@ -1051,15 +1094,15 @@ static int drain_stages(struct ext2_mount *em, struct ext2_node **held, int *hel
                     goto fail;
                 }
             }
-            b = ext2_cache_get(em, im->block, 1, &rc);
+            b = drain_buffer(em, im->block, &rc);
             if (!b) {
                 if (g != em->groups) {
                     ext2_group_unlock(em, g);
                 }
                 goto fail;
             }
-            k_memcpy(b->data, im->data, BCACHE_BLOCK_BYTES);
-            drain_mark(b, im);
+            k_memcpy(b->data + cache_at(em, im->block), im->data, em->block_size);
+            drain_mark(em, b, im);
             drain_inode_marks(em, im);
             bcache_release(b);
             if (g != em->groups) {
@@ -1207,11 +1250,11 @@ int ext2_writeback_contiguous(struct ext2_mount *em, struct ext2_node *n, uint64
     if (offset > n->size || (offset < n->size && count > n->size - offset)) {
         return 0;
     }
-    if (offset == n->size && !(offset & 4095u)) {
+    if (offset == n->size && !((uint32_t)offset & (em->block_size - 1))) {
         return 1;
     }
-    first = (uint32_t)(offset >> 12);
-    last = offset == n->size ? first : (uint32_t)((offset + count - 1) >> 12);
+    first = (uint32_t)(offset >> em->block_shift);
+    last = offset == n->size ? first : (uint32_t)((offset + count - 1) >> em->block_shift);
     for (i = first; i <= last; i++) {
         rc = ext2_block_at(em, n, i, &block);
         if (rc != 0) {

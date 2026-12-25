@@ -15,6 +15,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,9 +41,11 @@
 #define PIECE     65536
 /* The most chunks of a file that a digest is made of. */
 #define MOST      4096
-/* The blocks `revoke` leaves free: a file takes them all, so it gets every
+/* The chunks `revoke` leaves free: a file takes them all, so it gets every
  * block that was freed. */
 #define ROOM      12
+/* The blocks of a file that an inode of ext3 points to by itself. */
+#define DIRECT    12
 /* The sets of directories of `full`, more than the transactions of a set each
  * that a journal of 1024 blocks holds, so that a block a transaction wrote is
  * in no later one when its room is taken back. */
@@ -51,9 +54,12 @@
  * extent, of its own: STRIDE is one more than a pointer block's pointers. */
 #define SCATTERED 1500
 #define STRIDE    1025
-/* The blocks reserved behind each of them where the file system can, a block
- * apart: an extent takes no longer to free than a block, and these are many. */
-#define RESERVED  6
+/* The chunks behind each of them of which every other block is reserved where
+ * the file system can: an extent takes no longer to free than a block, and
+ * these are many. */
+#define RESERVED  12
+/* The truncations of `half` that a sync must fall into, at the least. */
+#define HALVES    1
 
 static long me;
 static unsigned next = 1;
@@ -158,6 +164,14 @@ static pid_t syncs(void)
     return pid;
 }
 
+/** Have the syncs of `syncs` counted from here on, each of a change of BEAT. */
+static void count_syncs(void)
+{
+    require(close(open(BEAT, O_CREAT | O_EXCL | O_WRONLY, 0600)) == 0, BEAT);
+    beats = mmap(NULL, sizeof(*beats), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    require(beats != MAP_FAILED, "memory to share");
+}
+
 static const char *const KIND[] = {"directory", "map", "attribute", "link"};
 #define KINDS (sizeof(KIND) / sizeof(KIND[0]))
 
@@ -171,15 +185,15 @@ static void build(size_t kind, unsigned id)
     if (kind == 0) {
         require(mkdir(path(id), 0755) == 0, path(id));
     } else if (kind == 3) {
-        target_of(buf, id, 3000);
+        target_of(buf, id, fits(3000));
         require(symlink(buf, path(id)) == 0, path(id));
     } else {
         fd = make(id, 0);
         for (i = 0; kind == 1 && i < 6; i++)
             put(fd, id, 1, (12LL + 2 * i) * CHUNK, CHUNK);
         if (kind == 2) {
-            value_of(buf, id, 3000);
-            require(fsetxattr(fd, "user.k0", buf, 3000, 0) == 0, path(id));
+            value_of(buf, id, fits(3000));
+            require(fsetxattr(fd, "user.k0", buf, (size_t)fits(3000), 0) == 0, path(id));
         }
         require(close(fd) == 0, path(id));
     }
@@ -191,20 +205,20 @@ static void drop(size_t kind, unsigned id)
     require((kind == 0 ? rmdir(path(id)) : unlink(path(id))) == 0, path(id));
 }
 
-/** Have file `id`, open as `fd` with a block already, take every free block it
- * can get. */
+/** Have file `id`, open as `fd`, take every free block it can get, from its end
+ * on. */
 static void take_all(unsigned id, int fd)
 {
     struct statvfs sv;
-    long long at;
-    int tries;
+    long long at = lseek(fd, 0, SEEK_END);
+    int tries = 0;
 
-    for (at = CHUNK, tries = 0; tries < 3;) {
+    while (tries < 3) {
         require(statvfs(VOLUME, &sv) == 0, "statvfs");
         if (sv.f_bfree == 0)
             break;
-        if (put_records(fd, id, 1, at, CHUNK)) {
-            at += CHUNK;
+        if (put_records(fd, id, 1, at, block_bytes())) {
+            at += block_bytes();
         } else {
             sync();
             tries++;
@@ -213,7 +227,7 @@ static void take_all(unsigned id, int fd)
 }
 
 /**
- * On a volume with ROOM blocks free, for each kind of block that is metadata:
+ * On a volume with ROOM chunks free, for each kind of block that is metadata:
  * a transaction writes one, the next frees it, and the third gives it to a
  * file, which takes every free block it can get, is filled and synced. Then the
  * file goes and directories take the same blocks, so that they are metadata
@@ -221,8 +235,10 @@ static void take_all(unsigned id, int fd)
  * trees alone, so there the file cannot have them all, and the search for a
  * free one goes on behind the last taken: so the file has a block right before
  * the freed one, from which it grows into it, and so has another file, which
- * grows by a block before the directories come. `cut.kinds=` names the kinds
- * by the bits of a number, all four without it.
+ * grows by a block before the directories come. The file begins behind its
+ * DIRECT pointers, so that on ext3 it has its pointer block from the start and
+ * does not make one of the freed block. `cut.kinds=` names the kinds by the
+ * bits of a number, all four without it.
  */
 static void revoke_load(void)
 {
@@ -230,14 +246,15 @@ static void revoke_load(void)
      * those of the other kinds are free once they have had their turn. */
     static const size_t order[KINDS] = {2, 0, 1, 3};
     size_t i, kind;
-    unsigned before, id, first;
+    unsigned before, id, first, room;
     int fd, back;
 
     begin(0);
+    room = (unsigned)(ROOM * CHUNK / block_bytes());
     if (word("cut.linux") != NULL)
         sysctl("/sys/fs/ext4/vda/reserved_clusters", "0");
     sync_names();
-    fill_to(ROOM);
+    fill_to(room);
     sync();
     for (i = 0; i < KINDS; i++) {
         kind = order[i];
@@ -247,7 +264,8 @@ static void revoke_load(void)
         back = make(before, CHUNK);
         require(fsync(back) == 0, path(before));
         id = next++;
-        fd = make(id, CHUNK);
+        fd = make(id, 0);
+        put(fd, id, 1, DIRECT * block_bytes(), CHUNK);
         require(fsync(fd) == 0, path(id));
         say("ext2cut: did revoke %s\n", KIND[kind]);
         build(kind, next);
@@ -263,7 +281,7 @@ static void revoke_load(void)
         put(back, before, 1, CHUNK, CHUNK);
         require(fsync(back) == 0, path(before));
         first = next;
-        while (next - first < ROOM && mkdir(path(next), 0755) == 0)
+        while (next - first < room && mkdir(path(next), 0755) == 0)
             next++;
         sync();
         while (first < next)
@@ -375,42 +393,59 @@ static void held_load(void)
     }
 }
 
+/** Cut the file of `fd` to `size` beside a process that syncs. Returns whether
+ * a sync began and ended meanwhile, and so left the file half cut on the
+ * disk. */
+static int cut_beside(int fd, long long size)
+{
+    pid_t pid;
+    long was;
+
+    *beats = 0;
+    pid = syncs();
+    while (*beats == 0)
+        sched_yield();
+    was = *beats;
+    require(ftruncate(fd, size) == 0, "truncate");
+    was = *beats - was;
+    end_process(pid, "end the syncs");
+    return was >= 2;
+}
+
 /**
  * Cut a file of SCATTERED blocks, each with a pointer block or an extent of
  * its own, to a half and then to nothing beside a process that syncs, for
- * `cut.rounds=` rounds: each truncation then takes several transactions, and
- * the volume must know at each of them that it is not done.
+ * `cut.rounds=` rounds and until HALVES of the truncations have had a sync
+ * inside: each of those takes several transactions, and the volume must know at
+ * each of them that it is not done.
  */
 static void half_load(void)
 {
-    long rounds = opt("cut.rounds=", 4), r, i, k;
+    long rounds = opt("cut.rounds=", 2), r, i, k, bs;
     unsigned id;
-    pid_t pid;
-    int fd, can = 1;
+    int fd, can = 1, halves = 0;
 
     begin(0);
-    for (r = 0; r < rounds; r++) {
+    bs = block_bytes();
+    count_syncs();
+    for (r = 0; r < rounds || (halves < HALVES && r < 4 * rounds); r++) {
         id = next++;
         fd = make(id, 0);
         for (i = 0; i < SCATTERED; i++) {
             put(fd, id, 1, (long long)i * STRIDE * CHUNK, CHUNK);
-            for (k = 1; can && k <= RESERVED; k++)
-                can = fallocate(fd, 0, ((long long)i * STRIDE + 2 * k) * CHUNK, CHUNK) == 0;
+            for (k = CHUNK / bs; can && k < RESERVED * CHUNK / bs; k += 2)
+                can = fallocate(fd, 0, (long long)i * STRIDE * CHUNK + (k + 1) * bs, bs) == 0;
             require(can || errno == EOPNOTSUPP, "fallocate");
         }
         require(fsync(fd) == 0, path(id));
         sync_names();
         told(id, fd, STRIDE);
         change(path(id));
-        pid = syncs();
-        require(ftruncate(fd, (long long)SCATTERED / 2 * STRIDE * CHUNK + RECORD) == 0, path(id));
-        end_process(pid, "end the syncs");
+        halves += cut_beside(fd, (long long)SCATTERED / 2 * STRIDE * CHUNK + RECORD);
         require(fsync(fd) == 0, path(id));
         told(id, fd, STRIDE);
         change(path(id));
-        pid = syncs();
-        require(ftruncate(fd, 0) == 0, path(id));
-        end_process(pid, "end the syncs");
+        halves += cut_beside(fd, 0);
         require(close(fd) == 0, path(id));
     }
 }
@@ -799,9 +834,7 @@ static void locks_load(void)
     other = open(SECOND, O_CREAT | O_EXCL | O_RDWR, 0644);
     require(other >= 0 && mkdir(DIR, 0755) == 0, "make the files");
     put(other, 1, 1, 0, CHUNK * 2);
-    require(close(open(BEAT, O_CREAT | O_EXCL | O_WRONLY, 0600)) == 0, BEAT);
-    beats = mmap(NULL, sizeof(*beats), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    require(beats != MAP_FAILED, "memory to share");
+    count_syncs();
     for (op = 0; op < (int)(sizeof(WAY) / sizeof(WAY[0])); op++) {
         if (only >= 0 && op != only)
             continue;
@@ -961,7 +994,7 @@ static void check_turns(long t)
                     memcmp(have, want, 1000) == 0,
                 "a symbolic link's target");
         for (n = 0; n < 2; n++) {
-            long size = n ? 3000 : k < t - 1 ? 48 : 40;
+            long size = n ? fits(3000) : k < t - 1 ? 48 : 40;
 
             value_of(want, (unsigned)(TURN_NOTE + k), size);
             require(getxattr(path((unsigned)(TURN_NOTE + k)), n ? "user.k1" : "user.k0", have,
@@ -1040,8 +1073,9 @@ static void turn_load(void)
     id = (unsigned)(TURN_NOTE + t);
     fd = make(id, RECORD);
     for (k = 0; k < 2; k++) {
-        value_of(buf, id, k ? 3000 : 40);
-        require(fsetxattr(fd, k ? "user.k1" : "user.k0", buf, k ? 3000 : 40, 0) == 0, path(id));
+        n = k ? fits(3000) : 40;
+        value_of(buf, id, n);
+        require(fsetxattr(fd, k ? "user.k1" : "user.k0", buf, (size_t)n, 0) == 0, path(id));
     }
     tell(path(id), fd);
     require(close(fd) == 0, path(id));

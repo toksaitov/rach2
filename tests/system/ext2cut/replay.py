@@ -195,6 +195,10 @@ LOG_BYTES = 1000
 # synced before it.
 COMMITS = re.compile(r"/git(/.*)?")
 COMMITS_READY = "/ready"
+# The link by which git asks at its start whether the volume has such, and what
+# it leads to; it is removed at once, so a mount that writes back never has it
+# on the disk.
+COMMITS_LINK = (re.compile(r"/git/\.git/t\w{6}"), b"testing")
 
 
 # The file of maps.c's load, whose every sector is a slot of one of its
@@ -402,8 +406,8 @@ def prefix(entries, size):
 
 
 class Volume:
-    """The geometry of an ext2 volume with 4 KiB blocks, read from its
-    superblock and descriptors, enough to read the load's files."""
+    """The geometry of an ext2 volume, read from its superblock and
+    descriptors, enough to read the load's files."""
 
     def __init__(self, img):
         sb = img[1024:2048]
@@ -485,8 +489,8 @@ class Reader:
         self.faults = []
         self.seen = set()
         self.slots = None
-        if vol.bsize != CHUNK:
-            raise ValueError("the volume's block is %d bytes, not %d" % (vol.bsize, CHUNK))
+        if vol.bsize > CHUNK:
+            raise ValueError("the volume's block is %d bytes, above %d" % (vol.bsize, CHUNK))
 
     def inode(self, ino):
         """The mode, size, links, block pointers, i_blocks and attribute
@@ -552,14 +556,17 @@ class Reader:
         bs = self.vol.bsize
         blocks = self.mapped(ptrs, size)
         need = (size + bs - 1) // bs
-        if need > 4096:
+        if need * bs > 4096 * CHUNK:
             raise ValueError("a file of %d bytes is read whole" % size)
         return b"".join(self.block(blocks.get(n, 0)) for n in range(need))[:size]
 
     def chunks(self, ptrs, size):
-        """The blocks a file names below its size, by number, with their
-        bytes."""
-        return {n: self.block(b) for n, b in self.mapped(ptrs, size).items()}
+        """The chunks of a file that have a block below its size, by number,
+        with their bytes, zeros where smaller blocks leave a hole."""
+        per = CHUNK // self.vol.bsize
+        blocks = self.mapped(ptrs, size)
+        return {c: b"".join(self.block(blocks.get(c * per + k, 0)) for k in range(per))
+                for c in {n // per for n in blocks}}
 
     def entries(self, ino):
         """The names of directory `ino`, as (name, inode) pairs."""
@@ -712,7 +719,7 @@ class Reader:
             if k not in blocks:
                 return "%s, inode %d of %d bytes, has no block %d" % (path, child, size, k)
             got = self.block(blocks[k])[:n]
-            if got != copy_block(c, k)[:n]:
+            if got != copy_block(c, k * bs // CHUNK)[k * bs % CHUNK:][:n]:
                 return ("%s, inode %d of %d bytes, holds in its block %d, block %d of the volume, "
                         "bytes that are not its own: %r" % (path, child, size, k, blocks[k], got[:24]))
         return None
@@ -724,10 +731,10 @@ class Reader:
         and so is one of the tail that holds bytes the ender never stored. A
         writer's sector holds its number, or the first words of one and the
         rest of the number before."""
-        blocks = self.mapped(ptrs, size)
+        chunks = self.chunks(ptrs, size)
         slots = {}
         for page in range((size + CHUNK - 1) // CHUNK):
-            data = self.block(blocks.get(page, 0))
+            data = chunks.get(page, bytes(CHUNK))
             tail = page >= SLOT_PAGES
             known = PAGES_READ.get((page, data))
             if known is None:
@@ -740,9 +747,8 @@ class Reader:
                     break
                 if got is None or not tail and got[0] - got[1] > 1:
                     at = s * SECTOR
-                    self.faults.append("%s, inode %d: sector %d of page %d, block %d, is not whole: "
-                                       "%r" % (path, child, s, page, blocks.get(page, 0),
-                                               data[at:at + 16]))
+                    self.faults.append("%s, inode %d: sector %d of page %d is not whole: %r"
+                                       % (path, child, s, page, data[at:at + 16]))
                 elif not tail:
                     slots[(s, page)] = got[1]
         self.slots = (size, slots)
@@ -892,6 +898,9 @@ class Reader:
                     self.check_attributes(p, child, acl, shared.group(1) if shared else None)
                 found[p] = (child, size, digest_of({0: got}, size) if size <= CHUNK else None,
                             got == want)
+            elif kind == 0xA000 and COMMITS_LINK[0].fullmatch(p):
+                if self.target(node) != COMMITS_LINK[1]:
+                    self.faults.append("%s links to what git never names" % p)
             elif kind == 0xA000:
                 m = re.fullmatch(OPS_DIRS + "/" + OPS_NAME.pattern, p)
                 if not m:

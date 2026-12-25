@@ -2119,16 +2119,17 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # check at its mount; stores of eight processes through shared mappings of one
 # file beside its syncs, its unmaps, a moving end and the reclaim of its pages,
 # after which every sector must be whole and as new as the last sync that
-# returned; and the next mount and a fill of a volume one such cut
-# left, which the kernel's check must repair; and on both architectures the
-# next mount of volumes that a stop in a directory's rename left with both its
-# names, or with the new name and the old `..`, also in a directory no name
-# reaches, that nested mkdirs left with a directory no name reaches, and of a
-# directory named below itself, which the check must settle with all they
-# reached, again after a kill in its repair, and of two volumes of damage, at
-# which it must stop. They are the cases of tests/cases/host.ext2cut.json, each
-# a case of tests/system/ext2cut/check.py, whose guest boots the RAM root made
-# below.
+# returned; shorter loads of these kinds on volumes with blocks of 1 and 2 KiB,
+# where each change is on the disk before the next; and the next mount and a
+# fill of a volume one such cut left, which the kernel's check must repair; and
+# on both architectures the next mount of volumes that a stop in a directory's
+# rename left with both its names, or with the new name and the old `..`, also
+# in a directory no name reaches, that nested mkdirs left with a directory no
+# name reaches, and of a directory named below itself, which the check must
+# settle with all they reached, again after a kill in its repair, and of two
+# volumes of damage, at which it must stop. They are the cases of
+# tests/cases/host.ext2cut.json, each a case of tests/system/ext2cut/check.py,
+# whose guest boots the RAM root made below.
 #
 # `tests/run ext4cut`: ext3 and ext4 through power cuts that lose what the disk
 # had not flushed: the loads of ext2cut that need no second disk, and loads
@@ -2163,7 +2164,8 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # while memory is short too, and a disk that fails one request, of a writer,
 # whom it must be told, and of each of the mounts of a volume that was cut; and
 # on ext4 files that are written at the flusher's turns and closed, that get a
-# name while they are written, and whose note of fresh blocks is full. They are
+# name while they are written, and whose note of fresh blocks is full; and some
+# of these loads on ext3 and on ext4 with blocks of 1 and 2 KiB. They are
 # the cases of tests/cases/host.ext4cut.json, each a case of
 # tests/system/ext4/check.py, whose Linux guest and replay are made below and
 # whose Rach2 guest is ext2cut's.

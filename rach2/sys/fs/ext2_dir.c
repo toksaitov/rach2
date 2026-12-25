@@ -1410,6 +1410,16 @@ int ext2_shared_block_new(struct ext2_mount *em, uint64_t off, const void *head,
     return rc;
 }
 
+/** Encode at `head` the first 8 bytes of a directory's block without a name,
+ * one empty entry that spans it. */
+void ext2_dir_blank(const struct ext2_mount *em, uint8_t head[8])
+{
+    LE32_PUT(head, 0);
+    LE16_PUT(head + 4, em->block_size);
+    head[6] = 0;
+    head[7] = 0;
+}
+
 /**
  * Note that the directory block at byte `off` of the volume, which
  * `ext2_shared_block_new` has just made, holds no name, so that the removal of
@@ -1562,10 +1572,7 @@ static int dir_grow(struct ext2_mount *em, struct ext2_node *d, const char *name
         return rc;
     }
     off = (uint64_t)b * em->block_size;
-    LE32_PUT(head, 0);
-    LE16_PUT(head + 4, em->block_size);
-    head[6] = 0;
-    head[7] = 0;
+    ext2_dir_blank(em, head);
     rc = ext2_shared_block_new(em, off, head, 8, index < EXT2_NDIR ? DIR_ORDER : DIR_NOW);
     if (rc != 0) {
         return rc;

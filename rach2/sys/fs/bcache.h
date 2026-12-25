@@ -479,7 +479,8 @@ int bcache_change(struct bbuf *b);
 
 /**
  * Write a held buffer through to the device now, in the caller's order: no
- * block it would wait for in a sync is written first.
+ * block it would wait for in a sync is written first. The whole buffer goes,
+ * marked or not, but for a device with a journal, where the marked sectors do.
  *
  * @return 0 with the buffer clean; the write's -errno with it dirty and the
  *         failure recorded; or -EROFS without a write once a write on the
@@ -807,8 +808,10 @@ int bcache_sync_unflushed(block_device_t *dev);
  *
  * The orders of the cache (`bcache_dirty_ordered`, `bcache_order_after`) are
  * not kept on such a device: they ask for nothing there, since a commit is
- * whole or absent. A write through the cache (`bcache_write`) writes what is
- * not kept, and answers -EBUSY when that is nothing.
+ * whole or absent. A write through the cache (`bcache_write`) writes what is in
+ * `owed`, and answers -EBUSY when all that has changed is kept. No write takes
+ * a sector that is in neither set: the buffer may have old bytes there, since
+ * the journal writes the blocks of its log past the cache.
  *
  * Every call but `bcache_journal` names a range [`at`, `at` + `len`) of whole
  * sectors.

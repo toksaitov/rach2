@@ -5152,7 +5152,10 @@ int bcache_change(struct bbuf *b)
 
 /** The two writes through, `bcache_write` and `bcache_write_unflushed`: a
  * held buffer, with the request `flags`, under `wb_lock`, which the request
- * gives up. -EBUSY for one a journal keeps whole. */
+ * gives up. On a device with a journal only what is marked goes, since a
+ * neighbour of it may be a block of the log, which is written past the cache:
+ * the buffer has its old bytes. -EBUSY for one of which a journal keeps all
+ * that has changed. */
 static int write_held(struct bbuf *b, uint32_t flags)
 {
     uint32_t spin;
@@ -5167,10 +5170,12 @@ static int write_held(struct bbuf *b, uint32_t flags)
         wb_give();
         return -EROFS;
     }
-    spin = cache_lock();
-    sectors_dirty(b, WHOLE_BUFFER);
-    cache_unlock(spin);
-    rc = b->dirty ? write_buffer_flags(b, flags) : -EBUSY;
+    if (!b->dev->journal_wrote) {
+        spin = cache_lock();
+        sectors_dirty(b, WHOLE_BUFFER);
+        cache_unlock(spin);
+    }
+    rc = b->dirty ? write_buffer_flags(b, flags) : b->kept ? -EBUSY : 0;
     wb_give();
     return rc;
 }

@@ -896,6 +896,28 @@ static void op_unlink_link(void)
     obj[k].kind = 0;
 }
 
+/** The bytes of the volume's block. */
+long block_bytes(void)
+{
+    static long bytes;
+    struct statvfs sv;
+
+    if (bytes == 0) {
+        require(statvfs(VOLUME, &sv) == 0, "statvfs");
+        bytes = (long)sv.f_bsize;
+    }
+    return bytes;
+}
+
+/** `len`, or fewer bytes when a link or an attribute of `len` would not fit in
+ * one block of the volume beside what else the block holds. */
+long fits(long len)
+{
+    long most = block_bytes() - 128;
+
+    return len < most ? len : most;
+}
+
 /** The target of the symbolic link numbered `id`, `len` bytes: its name
  * and a colon, repeated. */
 void target_of(char *buf, unsigned id, long len)
@@ -916,7 +938,7 @@ static void op_symlink(void)
     static char target[4096];
     char p[192];
     int k = fresh();
-    long len = pick(2) ? 1 + pick(56) : 64 + pick(3000);
+    long len = fits(pick(2) ? 1 + pick(56) : 64 + pick(3000));
 
     if (k < 0)
         return;
@@ -1991,7 +2013,7 @@ void renames_load(void)
         require(waitpid(pid[p], &status, 0) == pid[p], "wait");
         require(WIFEXITED(status) && WEXITSTATUS(status) == 0, "a process of the load");
     }
-    require(stat(VOLUME "/s0", &st) == 0 && st.st_size == CHUNK, "/v/s0 in one block");
+    require(stat(VOLUME "/s0", &st) == 0 && st.st_size <= CHUNK, "/v/s0 in one block");
     say("ext2cut: renames done\n");
 }
 

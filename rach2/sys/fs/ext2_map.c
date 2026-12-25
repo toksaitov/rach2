@@ -577,8 +577,10 @@ static int map_fresh(struct ext2_mount *em, const struct ext2_node *n, uint32_t 
 /**
  * Write block `b`, just allocated in the tree of `n` for a pointer block at
  * `level` or, at 0, a data block, zeroed before anything points at it, as a
- * block of `owner`, the file or 0 for what files share. On a
- * strict mount the zeros are written through. On a mount that writes back
+ * block of `owner`, the file or 0 for what files share. A directory's data
+ * block has an empty entry over the whole of it: a stop may leave the pointer
+ * with the size below it, and e2fsck reads the blocks past the size as well. On
+ * a strict mount the block is written through. On a mount that writes back
  * they are written to the device now, without the disk's flush, so that
  * they are there before the pointer to the block whatever the order of
  * writing back. They take no `after` mark: a block freed and taken again
@@ -600,6 +602,7 @@ static int map_zero(struct ext2_mount *em, const struct ext2_node *n, uint32_t b
     uint32_t owner = (n->mode & S_IFMT_) == S_IFREG_ ? n->ino : 0;
     uint64_t off = (uint64_t)b * em->block_size;
     uint64_t blk;
+    uint8_t head[8];
     int rc;
 
     if (em->journal && level) {
@@ -608,14 +611,22 @@ static int map_zero(struct ext2_mount *em, const struct ext2_node *n, uint32_t b
     if (em->journal) {
         return owner ? 0 : map_fresh(em, n, b, META_DIR);
     }
+    ext2_dir_blank(em, head);
     if (ext2_em_strict(em)) {
-        return ext2_write_owned(em, owner, off, 0, em->block_size,
-                                WRITE_LEVEL(level) | WRITE_THROUGH);
+        if (level || owner) {
+            return ext2_write_owned(em, owner, off, 0, em->block_size,
+                                    WRITE_LEVEL(level) | WRITE_THROUGH);
+        }
+        rc = ext2_write_bytes(em, off, 0, em->block_size, 0);
+        return rc != 0 ? rc : ext2_write_bytes(em, off, head, sizeof(head), WRITE_THROUGH);
     }
     if (em->dev->flags & BLOCK_WRITE_FAILED) {
         return -EROFS;
     }
     rc = ext2_write_owned(em, owner, off, 0, em->block_size, level ? WRITE_KIND(READ_MAP) : 0);
+    if (rc == 0 && !level && !owner) {
+        rc = ext2_write_bytes(em, off, head, sizeof(head), 0);
+    }
     for (blk = off >> BCACHE_BLOCK_SHIFT;
          rc == 0 && blk <= (off + em->block_size - 1) >> BCACHE_BLOCK_SHIFT; blk++) {
         rc = bcache_sync_block(em->dev, blk);

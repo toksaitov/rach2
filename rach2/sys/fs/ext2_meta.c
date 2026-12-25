@@ -98,14 +98,20 @@ static struct bbuf *volume_get(struct ext2_mount *em, uint64_t blk, int *rc)
     return ext2_cache_get(em, blk, 0, rc);
 }
 
+/** Whether the batch has all of cache block `blk`: where the volume's blocks
+ * are smaller it may have a part, and the rest is still to be read. */
+static int batch_has(struct ext2_mount *em, uint64_t blk)
+{
+    return em->block_size == BCACHE_BLOCK_BYTES && ext2_writeback_has(em, (uint32_t)blk);
+}
+
 /** Whether a plan may go on to write a block it read none of: -EAGAIN with
  * cache block `blk` in the thread's `fs_missed`, under a plan, when neither the
  * cache nor the batch has it or another process holds it in the cache, and 0
  * otherwise. */
 int ext2_plan_has(struct ext2_mount *em, uint64_t blk)
 {
-    if (planning(em) && plan_lacks(em, blk) &&
-        (!ext2_writeback_has(em, (uint32_t)blk) || bcache_busy(em->dev, blk))) {
+    if (planning(em) && plan_lacks(em, blk) && (!batch_has(em, blk) || bcache_busy(em->dev, blk))) {
         current_proc->fs_missed = blk;
         return -EAGAIN;
     }
@@ -126,7 +132,7 @@ void ext2_volume_fetch(struct ext2_mount *em, uint64_t blk)
         return;
     }
     bcache_wait_unheld(em->dev, blk);
-    if (ext2_writeback_has(em, (uint32_t)blk) || bcache_cached(em->dev, blk)) {
+    if (batch_has(em, blk) || bcache_cached(em->dev, blk)) {
         return;
     }
     b = ext2_cache_get(em, blk, 0, &rc);
@@ -206,23 +212,27 @@ static int read_failed(struct ext2_mount *em, int kind, uint32_t ino, ext2_blk_t
 }
 
 /**
- * Cache block `blk` of the volume, held, read as a block of kind `kind` of
- * inode `ino`, or of no inode at 0: the kind's rules before and after the
- * read (`read_rules`), then `volume_get`. The rules judge the first of the
- * volume's blocks in it, which is the caller's on blocks of 4 KiB; whoever has
- * smaller ones asks `ext2_meta_get`. NULL with `*rc` set: -EIO for a block
- * refused or a failed read, or -EAGAIN under a plan.
+ * The cache's block that holds block `b` of the volume, held, read as a block
+ * of kind `kind` of inode `ino`, or of no inode at 0: the kind's rules before
+ * and after the read (`read_rules`), then `volume_get`. NULL with `*rc` set:
+ * -EIO for a block refused, one past the device or a failed read, or -EAGAIN
+ * under a plan.
  */
-struct bbuf *ext2_block_get(struct ext2_mount *em, int kind, uint32_t ino, uint64_t blk, int *rc)
+struct bbuf *ext2_block_get(struct ext2_mount *em, int kind, uint32_t ino, ext2_blk_t b, int *rc)
 {
-    ext2_blk_t b = (blk << BCACHE_BLOCK_SHIFT) >> em->block_shift;
+    uint64_t off = (uint64_t)b << em->block_shift;
     struct bbuf *buf;
 
     *rc = read_before(em, kind, ino, b);
     if (*rc != 0) {
         return 0;
     }
-    buf = volume_get(em, blk, rc);
+    buf = volume_get(em, off >> BCACHE_BLOCK_SHIFT, rc);
+    if (buf && ((uint32_t)off & (BCACHE_BLOCK_BYTES - 1)) + em->block_size > buf->bytes) {
+        bcache_release(buf);
+        buf = 0;
+        *rc = -EIO;
+    }
     if (!buf) {
         (void)read_failed(em, kind, ino, b, *rc);
     }
@@ -262,7 +272,7 @@ struct bbuf *ext2_block_share(struct ext2_mount *em, int kind, ext2_blk_t b, con
     uint32_t in = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
     struct bbuf *buf;
 
-    if (ext2_writeback_has(em, (uint32_t)(off >> BCACHE_BLOCK_SHIFT))) {
+    if (ext2_writeback_has(em, (uint32_t)b)) {
         return 0;
     }
     buf = cache_share(em, kind, off >> BCACHE_BLOCK_SHIFT);
@@ -279,7 +289,7 @@ struct bbuf *ext2_block_share(struct ext2_mount *em, int kind, ext2_blk_t b, con
 /**
  * The read primitive: copy `len` bytes at byte offset `off` of the volume
  * into `dst`, read as a block of kind `kind` of inode `ino`, or of no inode
- * at 0, under the kind's rules (`read_rules`), one cache block at a time,
+ * at 0, under the kind's rules (`read_rules`), one of its blocks at a time,
  * from the batch's image of a block when it has one, since the batch's
  * writes are not in the cache yet, and else from the block's buffer, shared
  * with other readers when it can be (`cache_share`) and held otherwise. The
@@ -300,13 +310,13 @@ int ext2_read_bytes(struct ext2_mount *em, int kind, uint32_t ino, uint64_t off,
     while (len > 0) {
         uint64_t blk = off >> BCACHE_BLOCK_SHIFT;
         uint32_t in = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
-        uint32_t take = BCACHE_BLOCK_BYTES - in;
+        uint32_t take = em->block_size - ((uint32_t)off & (em->block_size - 1));
         struct bbuf *b;
 
         if (take > len) {
             take = len;
         }
-        if (!ext2_writeback_copy(em, (uint32_t)blk, in, out, take, 0)) {
+        if (!ext2_writeback_copy(em, off, out, take, 0)) {
             int shared = (b = cache_share(em, kind, blk)) != 0, whole;
 
             if (!shared) {
@@ -799,7 +809,7 @@ int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const 
             k_memset(b->data + at, 0, take);
         }
         b->checked &= ~checked_sectors(at, take);
-        (void)ext2_writeback_copy(em, (uint32_t)blk, at, b->data + at, take, 1);
+        (void)ext2_writeback_copy(em, off, b->data + at, take, 1);
         later = sync == WRITE_DURABLE && !logged && !ext2_em_strict(em);
         if (logged) {
             (void)ext2_tx_dirty(em, b, at, take);
@@ -858,7 +868,7 @@ int ext2_write_unnamed(struct ext2_mount *em, uint64_t off, const void *src, uin
     }
     if (rc == 0) {
         k_memcpy(b->data + at, src, len);
-        (void)ext2_writeback_copy(em, (uint32_t)blk, at, b->data + at, len, 1);
+        (void)ext2_writeback_copy(em, off, b->data + at, len, 1);
         rc = write_mark(em, b, 0, WRITE_THROUGH, 0, READ_DATA);
     }
     bcache_release(b);
@@ -980,7 +990,7 @@ static int meta_hold(struct ext2_mount *em, int kind, ext2_blk_t blk, int use, s
              (unsigned long)blk);
         return -EROFS;
     }
-    if (ext2_writeback_has(em, (uint32_t)cached)) {
+    if (ext2_writeback_has(em, (uint32_t)blk)) {
         klog(KLOG_WARN, "ext2", "block %lu is in the write batch", (unsigned long)blk);
         return -EIO;
     }

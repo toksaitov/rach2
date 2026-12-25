@@ -38,10 +38,11 @@
  * on a device that takes no write; -EIO when the device fails a read or a
  * write; the errors of a replay (`jbd2_recover`), logged with the reason; and
  * -ENOMEM. It mounts read-only, with the reason recorded, a volume with an
- * unknown read-only-compatible feature, one without a journal that has blocks
- * below 4096 bytes, one whose journal cannot be used, and one with a journal
- * whose valid bit is clear. A remount to writable of a volume that its features
- * or its journal keep read-only is -EROFS.
+ * unknown read-only-compatible feature, one whose journal cannot be used, and
+ * one with a journal whose valid bit is clear. A remount to writable of a
+ * volume that its features or its journal keep read-only is -EROFS. A volume
+ * without a journal that has blocks below 4096 bytes is written as on a mount
+ * with `sync`, each change on the medium before the next.
  *
  * `file_locked` is set: the operations lock each inode on its own
  * (`node_lock`), the mount's allocator apart, and the VFS

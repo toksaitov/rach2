@@ -499,9 +499,9 @@ static void way_invalidate(void)
 
 /* The ways. `writes` is the sectors one writes of a buffer whose third and
  * fourth are kept and whose first two are a file's data: reclaim leaves the
- * buffer, since it could not take it after, and a write through takes all it
- * may. `places` says that the way writes the whole buffer once nothing is
- * kept. */
+ * buffer, since it could not take it after, and none takes the four that nobody
+ * changed, which may be the log's. `places` says that the way writes what was
+ * kept once nothing is. */
 static const struct way {
     const char *name;
     void (*fn)(void);
@@ -514,7 +514,7 @@ static const struct way {
     {"sync_block", way_block, 0x03, 1},
     {"sync_ordered", way_ordered, 0x03, 1},
     {"sync_slot", way_slot, 0x03, 1},
-    {"write", way_through, 0xF3, 1},
+    {"write", way_through, 0x03, 1},
     {"evict", way_evict, 0, 1},
     {"clean victims", way_clean, 0, 0},
     {"shrink", way_shrink, 0, 1},
@@ -905,7 +905,10 @@ static void part_row(block_device_t *d)
           "a whole buffer is its last owner's alone");
 }
 
-/** A write through writes what is not kept, and says when that is nothing. */
+/** A write through writes what is marked and not kept, says when all of that is
+ * kept, and leaves alone what nobody marked: the journal writes the blocks of
+ * its log past the cache, and a buffer that has one beside a block of the
+ * volume has its old bytes. */
 static void through_row(void)
 {
     struct bbuf *b;
@@ -914,9 +917,14 @@ static void through_row(void)
     tx_change(&disk, 5, 1024, 1024, 0x5A);
     b = bcache_get(&disk, 5);
     __builtin_memset(b->data, 0xDA, 1024);
+    bcache_dirty_part(b, 0, 1024, 7);
+    __builtin_memset(b->data + 2048, 0xDB, 1024);
     check(bcache_write(b) == 0 && on_disk(&disk, 5, 0, 1024, 0xDA) &&
               on_disk(&disk, 5, 1024, 1024, OLD),
           "a write through leaves out what is kept");
+    check(on_disk(&disk, 5, 2048, 2048, OLD), "and what is not marked");
+    disk_writes = 0;
+    check(bcache_write(b) == -EBUSY && disk_writes == 0, "then nothing of it may go");
     bcache_release(b);
     tx_change(&disk, 6, 0, 4096, 0x5A);
     b = bcache_get(&disk, 6);

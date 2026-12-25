@@ -109,9 +109,13 @@ the same beside two processes that make and remove files in that block. Those
 three, `again` and `saves-copy` are cut at every write, with each write since
 the last flush lost in turn, and each volume a cut leaves that e2fsck -fn
 passes is then mounted, as the installed system mounts it, so that the kernel's
-check repairs it, and judged again. Each case has a shape of the machine and
-the volume (SHAPE): the guest's memory and processors, the disk's bus and
-queue, and the volume's features, size, groups and inodes.
+check repairs it, and judged again. The cases whose names end in -1k or -2k
+run shorter loads of the same kinds on a volume with blocks of 1 or 2 KiB,
+which ext2 writes as on a mount with `sync`, each change on the medium before
+the next, since a buffer of its cache has several of their blocks. Each case
+has a shape of the machine and the volume (SHAPE): the guest's memory and
+processors, the disk's bus and queue, and the volume's features, size, blocks,
+groups and inodes.
 
 Each time the guest names a synced file, with its size and the digest of its
 bytes, and before it changes one or moves it to another name, which waits for
@@ -268,19 +272,20 @@ SHARED_VALUE = (b"shared " * 40)[:200]
 # The machine and its volume, as each case changes them: the guest's memory
 # in MiB and its processors; the virtio queue's size, or QEMU's; the disk's
 # bus, virtio or ahci; the volume's features, the root's, the data
-# partition's or SMALL, its size in MiB, its blocks to a group and its
-# inodes, or mke2fs's; how many files of /x share an attribute block; and
-# whether the volume has /trap, whose inode table block QEMU fails the first
-# read of, so that ops.c's `coda` stops the mount there (`make_trap`), on a
-# volume of 8192 inodes unless `inodes` says otherwise.
+# partition's or SMALL, its size in MiB, the bytes of its block, its blocks to
+# a group and its inodes, or mke2fs's; how many files of /x share an attribute
+# block; and whether the volume has /trap, whose inode table block QEMU fails
+# the first read of, so that ops.c's `coda` stops the mount there
+# (`make_trap`), on a volume of 8192 inodes unless `inodes` says otherwise.
 SHAPE = {"memory": 256, "cpus": 2, "queue": 0, "bus": "virtio", "volume": "root",
-         "mib": VOLUME_MIB, "group": 0, "inodes": 0, "share": 0, "trap": 0, "git": 0}
+         "mib": VOLUME_MIB, "block": 4096, "group": 0, "inodes": 0, "share": 0, "trap": 0, "git": 0}
 
 # The load of ops.c: four processes of 300 operations each, with 300 and 600
 # names more in two of its directories, which then take 2 and 3 blocks, and
-# the frees ext2 keeps at its end (`coda`); and the same processes moving
-# synced files alone.
+# the frees ext2 keeps at its end (`coda`); fewer of all of them; and the same
+# processes moving synced files alone.
 OPS = "cut.load=ops cut.procs=4 cut.ops=300 cut.fill0=300 cut.fill1=600 cut.coda"
+FEW_OPS = "cut.load=ops cut.procs=4 cut.ops=20 cut.fill0=60 cut.fill1=120 cut.coda"
 MOVES = ("cut.load=ops cut.procs=4 cut.ops=200 cut.only=create,fsync,movenew,link,unlink,"
          "replace,rename,overdir,mkdir,rmdir,sync")
 
@@ -317,6 +322,16 @@ CASES = {
                {"mib": 16, "memory": 96, "cpus": 4}, True),
     "renames-beside": ("cut.load=renames cut.rounds=4 cut.beside=2", {"mib": 16, "cpus": 4},
                        "every"),
+    # On blocks smaller than a buffer of the cache, where each change goes to
+    # the medium by itself: loads made shorter, since each has a flush.
+    "ops-1k": (FEW_OPS, {"volume": "data", "share": 4, "block": 1024}, True),
+    "ops-2k": (FEW_OPS, {"volume": "data", "share": 4, "block": 2048}, True),
+    "closed-1k": ("cut.closed=48", {"mib": 16, "block": 1024}, True),
+    "commits-1k": ("cut.commits=3", {"mib": 16, "git": 32, "block": 1024}, True),
+    "again-1k": ("cut.again=4", {"mib": 16, "block": 1024}, "every"),
+    "truncs-1k": ("cut.load=truncs cut.files=1 cut.room=400", {"mib": 16, "block": 1024}, True),
+    "mapped-1k": ("cut.load=mapped cut.rounds=2 cut.steps=20 cut.leave=512 cut.high=512 "
+                  "cut.taken=50", {"mib": 16, "memory": 96, "cpus": 4, "block": 1024}, True),
 }
 
 # Each case of a volume a cut left: its image beside this script, compressed
@@ -376,8 +391,8 @@ def make_volume(work, path, shape):
     """Make at `path` the volume a case of `shape` starts from; return the
     first sector of /trap's inode table block when the shape has /trap, or
     None."""
-    argv = ["mke2fs", "-q", "-F", "-t", "ext2", "-b", "4096", "-I", "256", "-U", UUID,
-            "-E", "hash_seed=" + UUID]
+    argv = ["mke2fs", "-q", "-F", "-t", "ext2", "-b", str(shape["block"]), "-I", "256",
+            "-U", UUID, "-E", "hash_seed=" + UUID]
     if shape["volume"] == "data":
         argv += ["-O", DATA, "-i", "65536"]
     else:
@@ -390,8 +405,8 @@ def make_volume(work, path, shape):
         argv += ["-N", "8192"]
     run(argv + [path, "%dM" % shape["mib"]])
     if shape["share"]:
-        share_block(work, path, shape["share"])
-    return make_trap(work, path) if shape["trap"] else None
+        share_block(work, path, shape["share"], shape["block"])
+    return make_trap(work, path, shape) if shape["trap"] else None
 
 
 def make_git(path, mib):
@@ -412,7 +427,7 @@ def make_git(path, mib):
              PROFILE, "-d", top, path, "%dM" % mib])
 
 
-def make_trap(work, path):
+def make_trap(work, path, shape):
     """Give the volume at `path` the empty file /trap on its last inode and
     return the first sector of 512 bytes of its inode table block. The load
     must read that block first through /trap: the cache reads up to 32
@@ -436,13 +451,13 @@ def make_trap(work, path):
     at = re.search(r"located at block (\d+),", run(["debugfs", "-R", "imap <%d>" % ino, path]))
     if not at:
         raise Failed("debugfs does not place inode %d" % ino)
-    return int(at.group(1)) * 4096 // 512
+    return int(at.group(1)) * shape["block"] // 512
 
 
-def share_block(work, path, n):
+def share_block(work, path, n, size):
     """Give the volume at `path` the files /x/x.0 to /x/x.N-1, N being `n`
-    in hex, which share one attribute block, as Linux's ext2 shares the
-    blocks of equal attributes and Rach2's never does."""
+    in hex, which share one attribute block of `size` bytes, as Linux's ext2
+    shares the blocks of equal attributes and Rach2's never does."""
     value = os.path.join(work, "value")
     empty = os.path.join(work, "empty")
     with open(value, "wb") as f:
@@ -459,11 +474,11 @@ def share_block(work, path, n):
         raise Failed("debugfs gave /x/x.0 no attribute block")
     block = int(acl.group(1))
     with open(script, "w") as f:
-        f.write("".join("sif x/x.%x file_acl %d\nsif x/x.%x blocks 8\n" % (k, block, k)
-                        for k in range(1, n)))
+        f.write("".join("sif x/x.%x file_acl %d\nsif x/x.%x blocks %d\n" %
+                        (k, block, k, size // 512) for k in range(1, n)))
     run(["debugfs", "-w", "-f", script, path])
     with open(path, "r+b") as f:
-        f.seek(block * 4096 + 4)
+        f.seek(block * size + 4)
         f.write(struct.pack("<I", n))
     run(["e2fsck", "-fn", path])
     for name in (value, empty, script):

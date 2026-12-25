@@ -1265,7 +1265,7 @@ int ext2_device_lost(const struct ext2_mount *em);
 void ext2_plan_begin(struct ext2_mount *em, int tries);
 uint64_t ext2_plan_end(struct ext2_mount *em);
 int ext2_zone_check(struct ext2_mount *em, uint32_t ino, const char *what, ext2_blk_t b);
-struct bbuf *ext2_block_get(struct ext2_mount *em, int kind, uint32_t ino, uint64_t blk, int *rc);
+struct bbuf *ext2_block_get(struct ext2_mount *em, int kind, uint32_t ino, ext2_blk_t b, int *rc);
 struct bbuf *ext2_block_share(struct ext2_mount *em, int kind, ext2_blk_t b, const uint8_t **data);
 /**
  * Cache block `blk` of the volume, held, as `bcache_get` gives it, or as
@@ -1414,6 +1414,7 @@ int ext2_dir_find_room(struct ext2_mount *em, struct ext2_node *d, const char *n
 int ext2_dir_block_at(struct ext2_mount *em, const struct ext2_node *d, uint32_t at, uint64_t *off);
 int ext2_shared_block_new(struct ext2_mount *em, uint64_t off, const void *head, uint32_t len,
                           int how);
+void ext2_dir_blank(const struct ext2_mount *em, uint8_t head[8]);
 void ext2_dir_block_note(struct ext2_mount *em, uint64_t off);
 int ext2_dir_settle(struct ext2_mount *em, struct ext2_node *d);
 int ext2_name_settle(struct ext2_mount *em, struct ext2_node *d, struct ext2_node *n);
@@ -1541,8 +1542,7 @@ void ext2_gd_fetch(struct ext2_mount *em, uint32_t g);
 /* ext2_batch.c */
 void ext2_writeback_free(struct ext2_writeback *wb);
 int ext2_writeback_has(struct ext2_mount *em, uint32_t block);
-int ext2_writeback_copy(struct ext2_mount *em, uint32_t block, uint32_t at, void *buf, uint32_t len,
-                        int into);
+int ext2_writeback_copy(struct ext2_mount *em, uint64_t off, void *buf, uint32_t len, int into);
 int ext2_writeback_give(struct ext2_mount *em, uint32_t block, uint32_t at, uint8_t *dst,
                         uint32_t *len);
 int ext2_batch_pending(const struct ext2_mount *em);

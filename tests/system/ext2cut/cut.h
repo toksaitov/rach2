@@ -40,6 +40,8 @@ long chance(long n);
 void enter(long seed, long p);
 void records(char *buf, unsigned id, unsigned gen, long long at, long len);
 int put_records(int fd, unsigned id, unsigned gen, long long at, long len);
+long block_bytes(void);
+long fits(long len);
 void target_of(char *buf, unsigned id, long len);
 void value_of(char *buf, unsigned id, long len);
 void sync_path(const char *p);
