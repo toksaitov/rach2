@@ -211,6 +211,8 @@ struct i915_gpu_error *i915_gpu_coredump(struct drm_i915_private *i915, uint32_t
     err->done_reg = i915_uncore_read(i915, DONE_REG);
     err->err_int = i915_uncore_read(i915, GEN7_ERR_INT);
     err->derrmr = i915_uncore_read(i915, DERRMR);
+    err->rawclk = i915_read(&i915->hw, PCH_RAWCLK_FREQ) & RAWCLK_FREQ_MASK;
+    i915_sseu_init(i915);
     for (i = 0; i < I915_NUM_ENGINES; i++) {
         if (i915->gt.engine[i].running) {
             capture_engine(i915, i, &err->engine[i]);

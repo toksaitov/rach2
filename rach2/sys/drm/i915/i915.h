@@ -4924,8 +4924,8 @@ struct i915_error_engine {
  * which engines hung, why, the message Linux logs ("GPU HANG: ecode
  * 7:M:E", with the first hung request's process), empty for a state not
  * kept, the whole GPU's resets so far, whether the GT was awake, the
- * parameters in force, the GT's error and interrupt registers, the fences,
- * and each engine's state.
+ * parameters in force, the GT's error and interrupt registers, the PCH's
+ * raw clock in MHz, the fences, and each engine's state.
  */
 struct i915_gpu_error {
     volatile uint32_t refs; /* the maker's, the device's and each reader's */
@@ -4938,6 +4938,7 @@ struct i915_gpu_error {
     struct i915_params params;
     uint32_t eir, pgtbl_er, error_gen6, done_reg;
     uint32_t gtier, forcewake, err_int, derrmr;
+    uint32_t rawclk;
     uint64_t fence[I915_NUM_FENCES];
     struct i915_error_engine engine[I915_NUM_ENGINES];
 };
@@ -4946,8 +4947,10 @@ struct i915_gpu_error {
  * Capture the GPU's state now, as Linux's i915_gpu_coredump, with the
  * engines of `engine_mask` that have an incomplete request on the chip
  * marked hung and `reason` kept, but no message
- * made and nothing kept by the device. The caller has the state's one
- * reference and drops it with `i915_gpu_error_put`.
+ * made and nothing kept by the device. The topology is read here too, so
+ * that a state's text is made from memory alone, with no lock and with the
+ * device gone. The caller holds the GEM lock and the device awake; it has
+ * the state's one reference and drops it with `i915_gpu_error_put`.
  *
  * @return the state, or NULL when memory is short.
  */

@@ -1,15 +1,17 @@
 /**
  * i915_reset_hosttest.c: the Intel graphics driver's recovery from a hang,
  * i915_hangcheck.c, i915_reset.c and i915_gpu_error.c with the contexts'
- * hang counts of i915_gem_context.c, against the host model of the
- * Lenovo's HD 4400, whose rings run the requests' commands from memory and
- * whose GEN6_GDRST resets them.
+ * hang counts of i915_gem_context.c and the error state's text of
+ * i915_debugfs.c, against the host model of the Lenovo's HD 4400, whose
+ * rings run the requests' commands from memory and whose GEN6_GDRST resets
+ * them.
  *
  * host-deps: tests/host/compat/i915_time_host.c
  * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: rach2/sys/drm/i915/i915_hangcheck.c
  * host-deps: rach2/sys/drm/i915/i915_reset.c
  * host-deps: rach2/sys/drm/i915/i915_gpu_error.c
+ * host-deps: rach2/sys/drm/i915/i915_debugfs.c
  * host-deps: rach2/sys/drm/i915/i915_gem_context.c
  * host-deps: rach2/sys/drm/i915/i915_user_extensions.c
  * host-deps: rach2/sys/drm/i915/i915_request.c
@@ -36,7 +38,8 @@
  * test's, which counts their restoring.
  *
  * The rows, after 78-6a's subtasks: the heartbeat, the engine's reset and
- * the error state it captures; a reset of the whole GPU when the engine's
+ * the error state it captures, with its text in /sys, which is made of the
+ * state alone, without the GEM lock; a reset of the whole GPU when the engine's
  * does not finish; a wedge when that does not either, and the reset that
  * ends it; the guilty context's bans and counts. One row is 78-6c.1's: the
  * GT's and the render engine's workarounds, written at the start and again
@@ -54,6 +57,9 @@
 #include "drm/i915/i915_drm.h"
 #include "drm/i915/i915_reg.h"
 #include "dmabuf/dmabuf.h"
+#include "fs/debugfs.h"
+#include "fs/sysfs.h"
+#include "iommu.h"
 #include "lib/kerrno.h"
 #include "lib/kirq.h"
 #include "mm/kheap.h"
@@ -462,6 +468,148 @@ uint32_t i915_gem_pool_trim(struct drm_i915_private *i915, int how)
 void i915_vma_revoke_mmap(struct i915_vma *vma)
 {
     (void)vma;
+}
+
+/* What i915_debugfs.c uses of the kernel and of the driver's other files.
+ * The rows read only the attribute it adds to the card's directory in /sys,
+ * which is kept; its files in debugfs go nowhere. */
+static const struct sysfs_attr *error_attr;
+const struct drm_gem_object_funcs i915_gem_object_funcs;
+const struct debugfs_text_ops i915_runtime_pm_status_ops;
+
+int32_t debugfs_create_file(const char *path, uint32_t mode, const struct file_ops *ops,
+                            debugfs_open_fn open, void *data)
+{
+    (void)path;
+    (void)mode;
+    (void)ops;
+    (void)open;
+    (void)data;
+    return 0;
+}
+
+int32_t debugfs_create_text(const char *path, uint32_t mode, const struct debugfs_text_ops *ops,
+                            void *data)
+{
+    (void)path;
+    (void)mode;
+    (void)ops;
+    (void)data;
+    return 0;
+}
+
+void drm_debugfs_path(const struct drm_device *d, const char *name, char *path, uint32_t cap)
+{
+    (void)d;
+    (void)name;
+    (void)cap;
+    path[0] = 0;
+}
+
+int drm_sysfs_card_dir(const struct drm_device *d)
+{
+    (void)d;
+    return 1;
+}
+
+int sysfs_add_attr(int parent, const struct sysfs_attr *attr, void *obj, int arg)
+{
+    (void)parent;
+    (void)obj;
+    (void)arg;
+    error_attr = attr;
+    return 2;
+}
+
+void drm_dev_get(struct drm_device *d)
+{
+    (void)d;
+}
+
+void drm_dev_put(struct drm_device *d)
+{
+    (void)d;
+}
+
+int32_t drm_modeset_lock(struct drm_device *d)
+{
+    (void)d;
+    return 0;
+}
+
+void drm_modeset_lock_nointr(struct drm_device *d)
+{
+    (void)d;
+}
+
+void drm_modeset_unlock(struct drm_device *d)
+{
+    (void)d;
+}
+
+int32_t i915_display_status_sample(struct drm_i915_private *i915, enum i915_display_status file,
+                                   char *buf, uint32_t cap)
+{
+    (void)i915;
+    (void)file;
+    (void)buf;
+    (void)cap;
+    return 0;
+}
+
+void intel_fifo_underrun_reporting(struct intel_crtc *c, int on)
+{
+    (void)c;
+    (void)on;
+}
+
+uint32_t intel_max_dotclock(struct drm_i915_private *i915)
+{
+    (void)i915;
+    return 0;
+}
+
+int i915_gem_object_has_pages(const struct drm_i915_gem_object *obj)
+{
+    (void)obj;
+    return 0;
+}
+
+uint32_t i915_gem_shrink_flags(struct drm_i915_private *i915, uint32_t want, uint32_t flags)
+{
+    (void)i915;
+    (void)want;
+    (void)flags;
+    return 0;
+}
+
+uint32_t i915_rps_read_actual_mhz(struct drm_i915_private *i915)
+{
+    (void)i915;
+    return 0;
+}
+
+int iommu_present(void)
+{
+    return 0;
+}
+
+int iommu_unit_of(uint8_t b, uint8_t devfn)
+{
+    (void)b;
+    (void)devfn;
+    return -1;
+}
+
+int kcmdline_param_int(const char *key, int dflt)
+{
+    (void)key;
+    return dflt;
+}
+
+void rtc_realtime(int64_t *sec, int64_t *nsec)
+{
+    rtc_monotonic(sec, nsec);
 }
 
 /* The id table: the Lenovo's chip alone. */
@@ -1007,6 +1155,36 @@ static void check_error_state(struct i915_model *m, const struct i915_gpu_error 
           ee->ring[0] == rcs->ring[(ee->head & HEAD_ADDR) / 4u]);
 }
 
+/* The takes of the GEM lock while `count_take` is the lock's hook. */
+extern void (*i915_gem_lock_host_hook)(void);
+static int gem_takes;
+
+/** The GEM lock's hook: count a take. */
+static void count_take(void)
+{
+    gem_takes++;
+}
+
+/** Check the kept state's text in /sys: the raw clock and the topology as
+ * the capture read them, and no take of the GEM lock. */
+static void check_error_text(struct i915_model *m, struct drm_i915_private *i915)
+{
+    static char text[1u << 18];
+    int32_t n;
+
+    i915->drm.debugfs = 1;
+    i915_debugfs_register(i915);
+    i915->drm.debugfs = 0;
+    i915_model_poke(m, PCH_RAWCLK_FREQ, 0);
+    gem_takes = 0;
+    i915_gem_lock_host_hook = count_take;
+    n = error_attr ? error_attr->show(i915, 0, text, sizeof(text)) : 0;
+    i915_gem_lock_host_hook = 0;
+    CHECK("error: the text in /sys is made without the GEM lock", n > 0 && gem_takes == 0);
+    CHECK("error: the text's raw clock and topology are the capture's",
+          strstr(text, "\nrawclk rate: 24000 kHz\n") && strstr(text, "\nsubslice total: 2\n"));
+}
+
 /** 78-6a.4: the state of a hang captured before the reset, the registers
  * cleared after it, and the first state kept until it is cleared. */
 static void row_error_state(void)
@@ -1020,6 +1198,7 @@ static void row_error_state(void)
     struct i915_request *rq, *rqa, *rqb;
     const struct i915_gpu_error *err;
 
+    i915_model_poke(&m, PCH_RAWCLK_FREQ, 24);
     i915_model_poke(&m, PGTBL_ER, 0x10u);
     i915_model_poke(&m, RING_FAULT_REG_RCS, 0x1000u | RING_FAULT_VALID);
     rr->stuck = 1;
@@ -1030,6 +1209,7 @@ static void row_error_state(void)
     CHECK("error: the state kept", hung == 1u && err != 0 && rqa && rqb);
     if (err && rqa && rqb) {
         check_error_state(&m, err, rqa, rqb);
+        check_error_text(&m, i915);
     }
     run_ms(1);
     i915_request_put(rqa);

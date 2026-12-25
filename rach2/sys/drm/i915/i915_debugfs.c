@@ -487,16 +487,17 @@ static void error_engine(struct emit *e, struct drm_i915_private *i915,
  * rings: its message when it is kept, the times, the processes of the
  * engines that had work on the chip, the GT's registers and fences, those
  * engines' parts, and the device's information and parameters. Its
- * wall-clock time is the clock's now less the state's age. The raw clock's
- * rate is read from the chip, and is 0 once the device is unplugged.
+ * wall-clock time is the clock's now less the state's age. It reads nothing
+ * of the chip and takes no lock of the driver, so that a read of the state
+ * never holds up the device's removal.
  */
 static void error_text(struct emit *e, struct drm_i915_private *i915,
                        const struct i915_gpu_error *err)
 {
     uint64_t now = rtc_ticks_now(), age = ticks_ms(now - err->ticks);
     int64_t sec, nsec;
-    uint32_t sub, rawclk = 0;
-    int i, taken;
+    uint32_t sub;
+    int i;
 
     rtc_realtime(&sec, &nsec);
     if (err->msg[0]) {
@@ -541,14 +542,7 @@ static void error_text(struct emit *e, struct drm_i915_private *i915,
     driver_caps(e);
     emit_params(e, &err->params);
     emit_lines(e, display_info, NELEM(display_info));
-    i915_rpm_get(i915);
-    taken = i915_gem_lock(i915);
-    if (!gone(i915)) {
-        rawclk = i915_read(&i915->hw, PCH_RAWCLK_FREQ) & RAWCLK_FREQ_MASK;
-    }
-    i915_gem_unlock(i915, taken);
-    i915_rpm_put(i915);
-    emitf(e, "rawclk rate: %u kHz\n", rawclk * 1000u);
+    emitf(e, "rawclk rate: %u kHz\n", err->rawclk * 1000u);
     emit_lines(e, display_params, NELEM(display_params));
     emitf(e, "DERRMR: 0x%08x\n", err->derrmr);
 }
@@ -724,10 +718,12 @@ static int32_t state_open(fd_entry_t *e, int fresh)
     if (fresh) {
         /* The unplug takes the GEM lock after it marks the device, so a
          * look under the lock keeps the capture off a device torn down. */
+        i915_rpm_get(i915);
         taken = i915_gem_lock(i915);
         rc = gone(i915);
         err = rc == 0 ? i915_gpu_coredump(i915, (1u << I915_NUM_ENGINES) - 1u, 0) : 0;
         i915_gem_unlock(i915, taken);
+        i915_rpm_put(i915);
         if (rc == 0) {
             rc = err ? state_text_make(t, err) : -ENOMEM;
         }
