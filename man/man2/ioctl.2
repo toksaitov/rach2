@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 25, 2026
 .Dt IOCTL 2
 .Os
 .Sh NAME
@@ -1056,8 +1056,10 @@ as Linux's TCP and UDP answer them.
 .Bl -tag -width SIOCOUTQNSD
 .It Dv FIONREAD , SIOCINQ
 The bytes a read would take now: on a TCP socket the unread bytes
-received in order, on a datagram socket the length of the datagram a
-receive would take next, 0 with none.
+received in order, only those before an urgent byte unless
+.Dv SO_OOBINLINE
+is set, on a datagram socket the length of the datagram a receive would
+take next, 0 with none.
 Java's
 .Fn available
 and .NET's
@@ -1070,8 +1072,12 @@ returns.
 .It Dv SIOCOUTQNSD
 On a TCP socket the bytes written and not yet sent.
 .It Dv SIOCATMARK
-On a TCP socket whether the next byte to read is urgent data: always 0,
-since none is kept.
+On a TCP socket 1 when the next byte to read is the peer's urgent one,
+whether it has come or not and whether
+.Dv MSG_OOB
+has read it or not
+.Pq Xr tcp 7 ,
+and otherwise 0.
 .El
 .Pp
 The TCP counts are 0 for a socket with no connection or one in its
@@ -1080,6 +1086,27 @@ a FIN that a shutdown or close queued counts as one byte until it is
 acknowledged, or sent, as Linux counts it.
 A listening socket fails them with
 .Er EINVAL .
+.Ss Socket owner
+On any socket, an
+.Dv AF_UNIX
+one among them, these name the owner whom
+.Dv SIGURG
+is sent to, as
+.Xr fcntl 2 Ns 's
+.Dv F_SETOWN
+and
+.Dv F_GETOWN
+do.
+.Bl -tag -width SIOCSPGRP
+.It Dv FIOSETOWN , SIOCSPGRP
+Set the owner from the
+.Vt int
+at
+.Fa arg :
+a process, a group as its negative, or 0 for none.
+.It Dv FIOGETOWN , SIOCGPGRP
+Write the owner in the same form.
+.El
 .Ss Socket timestamps
 .Bl -tag -width SIOCGSTAMPNS_NEW
 .It Dv SIOCGSTAMP , SIOCGSTAMPNS

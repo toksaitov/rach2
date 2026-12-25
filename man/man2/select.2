@@ -1,4 +1,4 @@
-.Dd November 11, 2026
+.Dd December 25, 2026
 .Dt SELECT 2
 .Os
 .Sh NAME
@@ -58,8 +58,11 @@ attached.
 Output can proceed, or the descriptor reports an error.
 A hangup alone does not count as writable.
 .It Fa exceptfds
-Exceptional input is requested.
-No descriptor currently reports this condition.
+An exceptional condition is there, what
+.Xr poll 2
+reports as
+.Dv POLLPRI ,
+a TCP socket's urgent data among them.
 .El
 .Pp
 Regular files and directories report requested read and write readiness

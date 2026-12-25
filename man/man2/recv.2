@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 25, 2026
 .Dt RECV 2
 .Os
 .Sh NAME
@@ -90,7 +90,27 @@ makes a stream receive wait until its buffers are full, as Linux's does;
 it returns less at the end of input, on an error or a signal, which ends
 the wait with the bytes already taken, or when nonblocking and no more has
 come.
-A datagram socket ignores it, and other flag bits are ignored.
+A datagram socket ignores it.
+.Dv MSG_OOB
+on a TCP socket takes the peer's urgent byte alone and never waits
+.Pq Xr tcp 7 :
+it returns 1, or 0 at the end of input, and fails with
+.Er EINVAL
+when there is no such byte or it was read, or
+.Dv SO_OOBINLINE
+is set, and with
+.Er EAGAIN
+when the byte was announced and has not come.
+.Dv MSG_PEEK
+leaves it to be read again.
+Without
+.Dv MSG_OOB
+a receive that has taken bytes ends before the urgent byte,
+.Dv MSG_WAITALL Ns 's
+too, and one that begins there passes over it, unless a signal is pending,
+which ends the receive with
+.Er EINTR .
+Other flag bits are ignored.
 .Pp
 A datagram socket queues what it receives within its receive budget,
 .Dv SO_RCVBUF ,
@@ -285,9 +305,13 @@ and
 .Fa msg Ns ->msg_controllen
 are set to zero, and
 .Fa msg Ns ->msg_flags
-holds only
+holds
 .Dv MSG_CMSG_CLOEXEC
-when the call passed it, as on Linux.
+when the call passed it, and with an urgent byte
+.Dv MSG_OOB ,
+and
+.Dv MSG_TRUNC
+when the buffers had no room for it, as on Linux.
 QEMU reads its socket channels, its monitor over TCP among them, this way.
 .Pp
 Among Internet and packet sockets,
@@ -587,7 +611,9 @@ was given an address and a null length pointer.
 A signal interrupted the wait.
 .It Er EINVAL
 .Fa msg Ns ->msg_iovlen
-exceeds 1024, or a buffer's length is negative as a signed size.
+exceeds 1024, or a buffer's length is negative as a signed size; or
+.Dv MSG_OOB
+found no urgent byte to read.
 .It Er ENETUNREACH
 A stream connection timed out while its local address was gone.
 .It Er ENOTSOCK
@@ -605,4 +631,5 @@ A stream connection timed out.
 .Xr read 2 ,
 .Xr send 2 ,
 .Xr socket 2 ,
-.Xr socketcall 2
+.Xr socketcall 2 ,
+.Xr tcp 7

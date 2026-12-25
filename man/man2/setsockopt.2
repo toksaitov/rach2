@@ -1,4 +1,4 @@
-.Dd December 24, 2026
+.Dd December 25, 2026
 .Dt SETSOCKOPT 2
 .Os
 .Sh NAME
@@ -106,9 +106,11 @@ and fails with
 .Er EACCES
 without it.
 .It Dv SO_OOBINLINE
-Set or get a boolean.
-TCP here leaves urgent data in the stream, as the option asks, whether it
-is set or not.
+Set or get a boolean, which on a TCP socket has the peer's urgent byte
+read as part of the stream and not by
+.Dv MSG_OOB
+.Pq Xr tcp 7 .
+A receive still ends before it.
 .It Dv SO_PASSCRED
 Set or get whether a netlink socket's receives give each datagram's
 sender's credentials as

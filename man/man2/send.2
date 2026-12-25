@@ -1,4 +1,4 @@
-.Dd December 24, 2026
+.Dd December 25, 2026
 .Dt SEND 2
 .Os
 .Sh NAME
@@ -168,6 +168,10 @@ when it has one, after which the send returns the bytes it queued, or
 fails with
 .Er EAGAIN
 when it queued none.
+.Dv MSG_OOB
+makes the last byte of the message urgent, which
+.Xr tcp 7
+describes.
 Other flag bits are ignored.
 A signal can interrupt the wait.
 When the bytes leave is

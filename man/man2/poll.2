@@ -1,4 +1,4 @@
-.Dd November 11, 2026
+.Dd December 25, 2026
 .Dt POLL 2
 .Os
 .Sh NAME
@@ -48,7 +48,19 @@ A listening socket is readable when a connection is queued for acceptance.
 .It Dv POLLOUT
 Output can proceed without waiting.
 .It Dv POLLPRI
-Accepted, but no descriptor reports this condition.
+A TCP socket has urgent data that
+.Dv MSG_OOB
+has not read and no read has passed
+.Pq Xr tcp 7 ;
+a table of mounts in
+.Pa /proc
+has changed
+.Pq Xr proc 5 ;
+the kernel log has passed a reader of
+.Pa /dev/kmsg ;
+a pseudoterminal's master in packet mode has a status byte
+.Pq Xr ioctl 2 ;
+or a video device is gone.
 .It Dv POLLERR
 An error condition exists.
 .It Dv POLLHUP
@@ -284,4 +296,5 @@ There is no current process.
 .Xr read 2 ,
 .Xr select 2 ,
 .Xr socket 2 ,
-.Xr write 2
+.Xr write 2 ,
+.Xr tcp 7

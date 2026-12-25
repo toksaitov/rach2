@@ -1,4 +1,4 @@
-.Dd November 19, 2026
+.Dd December 25, 2026
 .Dt FCNTL 2
 .Os
 .Sh NAME
@@ -106,6 +106,49 @@ An end of a pipe or a FIFO takes
 which makes its writes packets, as
 .Xr pipe 2
 describes.
+.It Dv F_SETOWN
+Make the process whose ID is the integer argument, or the process group
+whose ID is its negative, the owner of the open file description, or 0 to
+leave it none.
+The owner is sent
+.Dv SIGURG
+when urgent data comes to the TCP socket
+.Fa fd
+is
+.Pq Xr tcp 7 ,
+if the caller's real or effective user is the receiver's real or saved
+one, or the caller was root, as on Linux.
+Any descriptor takes an owner, and nothing else is signalled for one:
+.Dv O_ASYNC
+is ignored, no
+.Dv SIGIO
+is sent, and
+.Dv F_SETSIG
+is no command here.
+.It Dv F_GETOWN
+Return the owner that
+.Dv F_SETOWN
+or
+.Dv F_SETOWN_EX
+set, a group's ID as its negative, or 0 when there is none, it has ended,
+or the caller's PID namespace does not have it.
+.It Dv F_SETOWN_EX , F_GETOWN_EX
+Set or read the owner as the pointed-to
+.Vt struct f_owner_ex ,
+whose
+.Va type
+is
+.Dv F_OWNER_TID
+for one thread,
+.Dv F_OWNER_PID
+for a process or
+.Dv F_OWNER_PGRP
+for a group, and whose
+.Va pid
+is its ID.
+A description that never had an owner reads as
+.Dv F_OWNER_TID
+and 0.
 .It Dv F_SETLK , F_SETLK64
 Set or remove the record lock the pointed-to
 .Vt struct flock
@@ -351,7 +394,9 @@ the seals and
 .Dv F_GETPIPE_SZ
 and
 .Dv F_SETPIPE_SZ
-the capacity.
+the capacity, and
+.Dv F_GETOWN
+the owner.
 The other supported commands return 0.
 When a set lock command fails, no lock has changed, but for one whose
 descriptor another thread closed during the call: that close drops the
@@ -360,12 +405,7 @@ let go too.
 On failure,
 .Fn fcntl
 returns -1 and sets
-.Va errno ,
-except that musl's
-.Dv F_GETOWN
-fallback returns the raw -22 of
-.Er EINVAL
-for an open descriptor without setting it.
+.Va errno .
 The kernel interface returns the negative error number.
 .Sh EXAMPLES
 .Pa tests/musl/lockmusl.c
@@ -438,7 +478,11 @@ or a page that a device holds; no seal is added.
 .Dv F_SETLKW
 would wait in a cycle of lock owners waiting for each other's locks.
 .It Bq Er EFAULT
-A lock command cannot read or write the lock structure.
+A lock command cannot read or write the lock structure, or
+.Dv F_SETOWN_EX
+or
+.Dv F_GETOWN_EX
+the owner's.
 .It Bq Er EINTR
 A signal ended a lock wait.
 .It Bq Er EINVAL
@@ -456,11 +500,15 @@ asked about
 an open file description lock command has a nonzero
 .Va l_pid ;
 .Dv F_SETPIPE_SZ
-asked for more than 2^31 bytes; or
+asked for more than 2^31 bytes;
 .Dv F_SETFL
 would change
 .Dv O_DIRECT
-of a file that cannot have it.
+of a file that cannot have it;
+.Dv F_SETOWN_EX
+was given a type that is none of the three; or
+.Dv F_SETOWN
+was given -2^31.
 .It Bq Er EIO
 A lock command's
 .Va l_whence
@@ -475,7 +523,11 @@ the limit.
 The kernel heap has no room for a lock.
 .It Bq Er ENOMEM
 .Dv F_SETPIPE_SZ
-found the kernel heap with no room for the new buffer.
+found the kernel heap with no room for the new buffer, or
+.Dv F_SETOWN
+or
+.Dv F_SETOWN_EX
+with none for the owner's record.
 A duplication command found the kernel heap with no room for a larger
 descriptor table, as on Linux, or for the open file description it makes
 for the new descriptor and drops at once to share the old one's, which
@@ -497,7 +549,10 @@ A lock's range passes the largest offset, or
 .Dv F_GETLK
 with the 32-bit structure found a lock it cannot describe.
 .It Bq Er ESRCH
-There is no current process.
+.Dv F_SETOWN
+or
+.Dv F_SETOWN_EX
+named no thread, process or group there is, or there is no current process.
 .El
 .Sh SEE ALSO
 .Xr dup 2 ,
@@ -506,4 +561,5 @@ There is no current process.
 .Xr fork 2 ,
 .Xr memfd_create 2 ,
 .Xr open 2 ,
-.Xr prlimit64 2
+.Xr prlimit64 2 ,
+.Xr tcp 7
