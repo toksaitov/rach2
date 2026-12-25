@@ -228,7 +228,7 @@ struct ahci_bounce;
  * `lock` is the port's lock, as libata's `ap->lock` (drivers/ata/
  * libata-core.c:5567), taken with interrupts off by `submit`, the interrupt
  * and a polled command's claim. It covers the command slot and its tables,
- * `active`, `active_generation`, `flushing`, `polling`, the queue, the
+ * `active`, `active_generation`, `flushing`, `polling`, `dead`, the queue, the
  * bounce pages and the device's `unflushed`. Libata's is the host's lock,
  * one for all of a controller's ports; here each port has its own, since
  * ports share no state but the controller's interrupt status, whose bits
@@ -258,6 +258,11 @@ struct ahci_disk {
      * reads, no queued request starts, and a second polled caller waits
      * for the claim to end (`ahci_claim`). */
     int polling;
+    /* The port did not come back from a reset (`ahci_port_reset`): its engine
+     * is stopped and its interrupts are off until the next boot, and every
+     * command for it is `-EIO`, sent nowhere, so that a FIS the device posts
+     * late is not taken for the end of one. */
+    int dead;
     /* The callers that sleep for the claim to end, which its release
      * wakes. */
     wait_queue_t claim_wq;
@@ -1583,9 +1588,9 @@ static int ahci_polled_failed(struct ahci_disk *d, uint8_t command, const char *
  * for an entry that needs one (`ahci_piece`), so it may be called with
  * interrupts off, which the page-cache window's fault needs.
  *
- * Returns 0 on success, `-EIO` on an error or an expiry, and -1 when the
- * command could not be built: a command the disk policy does not allow, or a
- * buffer the table cannot describe.
+ * Returns 0 on success, `-EIO` on an error, an expiry or a port that is
+ * `dead`, and -1 when the command could not be built: a command the disk
+ * policy does not allow, or a buffer the table cannot describe.
  */
 static int ahci_command_claimed(struct ahci_disk *d, uint8_t command, uint64_t lba, uint32_t count,
                                 volatile uint8_t *buf, uint32_t bytes, int write, uint32_t steps)
@@ -1596,6 +1601,9 @@ static int ahci_command_claimed(struct ahci_disk *d, uint8_t command, uint64_t l
     uint32_t spin, polls = 0;
     int rc;
 
+    if (d->dead) {
+        return -EIO;
+    }
     if (ahci_build_command(d, command, lba, count, buf, bytes, write) != 0) {
         return -1;
     }
@@ -1895,7 +1903,9 @@ static int ahci_port_back(const struct ahci_disk *d)
  * stopping the engine does not end them, and only this reset does, waiting
  * for each (`ahci_reset_port`, hw/ide/ahci.c). Returns 0, or -1 when the
  * link or the device has not come back within five seconds, which leaves
- * the engine stopped, so that every later request waits out its deadline.
+ * the engine stopped and the port `dead`, so that every later command ends
+ * with `EIO`, as libata disables a device its resets do not bring back
+ * (`ata_dev_disable`, drivers/ata/libata-eh.c).
  * Under the port's lock with interrupts off; every wait is bounded.
  */
 static int ahci_port_reset(struct ahci_disk *d)
@@ -1921,6 +1931,8 @@ static int ahci_port_reset(struct ahci_disk *d)
     ahci_write32(ahci_port_off(d->port, AHCI_PxSERR), 0xFFFFFFFFu);
     ahci_write32(ahci_port_off(d->port, AHCI_PxIS), 0xFFFFFFFFu);
     if (spin == 0) {
+        ahci_write32(ahci_port_off(d->port, AHCI_PxIE), 0);
+        d->dead = 1;
         return -1;
     }
     ahci_write32(cmd_off, ahci_read32(cmd_off) | AHCI_PxCMD_ST);
@@ -2067,7 +2079,8 @@ static void ahci_finish_active(struct ahci_disk *d, int irq, uint32_t is)
  * the port: the head as a queued command while a tag is free and it shares
  * no sector with a write in flight (`ahci_overlaps`), or alone once nothing
  * runs; until the head must wait, or none is left. A request whose command
- * cannot be built is completed with `-EIO`.
+ * cannot be built, and each one of a port that is `dead`, is completed with
+ * `-EIO`.
  *
  * The port's lock is held across the whole of it. Taking a request off the
  * queue makes it the active one before its command is issued, and an
@@ -2098,7 +2111,9 @@ static void ahci_start_next(struct ahci_disk *d)
         if (d->alone > 0) {
             d->alone--;
         }
-        rc = tag < 0 ? ahci_start_request(d, r) : ahci_start_queued(d, r, (uint32_t)tag);
+        rc = d->dead   ? -1
+             : tag < 0 ? ahci_start_request(d, r)
+                       : ahci_start_queued(d, r, (uint32_t)tag);
         if (rc != 0) {
             block_request_complete(r, r->generation, -EIO);
         }
@@ -2663,6 +2678,7 @@ int ahci_init(void)
 
         spin_lock_init(&d->lock, "ahci_port");
         d->polling = 0;
+        d->dead = 0;
         d->active = 0;
         d->queue_head = d->queue_tail = 0;
         d->depth = 0;

@@ -311,7 +311,8 @@ static void model_clear(uint32_t off, uint32_t v)
  * IS, PxIS and PxSERR are write-one-to-clear; port 0's device posts its
  * signature once PxSERR.DIAG.X is cleared. A bit of IS cleared while
  * its port's PxIS is still set comes back, since IS latches the ports' status
- * (AHCI 1.3.1, 10.6.2). A write of PxCI issues commands.
+ * (AHCI 1.3.1, 10.6.2). A write of PxCI issues commands, and is lost while
+ * the port's engine is stopped.
  */
 static void model_w32(uint32_t off, uint32_t v)
 {
@@ -366,6 +367,9 @@ static void model_w32(uint32_t off, uint32_t v)
     }
     if (off == base + P_SACT) {
         reg[off] |= v;
+        return;
+    }
+    if (off == base + P_CI && !(reg[base + P_CMD] & CMD_ST)) {
         return;
     }
     if (off == base + P_CI) {
@@ -949,6 +953,7 @@ static void model_reset(void)
     reg[P0 + P_SSTS] = 0x123u;     /* DET 3, IPM 1, SPD 2: a live link */
     reg[P0 + P_SIG] = 0x00000101u; /* a disk, not an ATAPI device */
     reg[P0 + P_TFD] = 0;
+    reg[P0 + P_CMD] = CMD_ST | CMD_CR; /* running, as firmware leaves it */
     ci_reads = 0;
     complete_after = 0;
     pending_reads = 0;
@@ -1923,6 +1928,7 @@ static struct ahci_disk *ncq_port(void)
     d->active = 0;
     d->flushing = 0;
     d->polling = 0;
+    d->dead = 0;
     d->queue_head = d->queue_tail = 0;
     return d;
 }
@@ -2227,6 +2233,47 @@ static void ncq_drain_rows(void)
               alone_ops[1] == ATA_IDENTIFY && (reg[P0 + P_CMD] & CMD_ST));
 }
 
+/**
+ * Check a port whose link does not come up again after a reset: a flush
+ * submitted then ends with EIO, also when the device posts its signature
+ * late, and the disk stays unflushed; a read behind it and a polled flush end
+ * with EIO too; and no command is issued.
+ */
+static void ncq_dead_rows(void)
+{
+    struct ahci_disk *d = ncq_port();
+    struct block_request *r;
+    unsigned before;
+
+    CHECK("the dead row starts a port", d != 0);
+    if (!d) {
+        return;
+    }
+    d->dev.unflushed = 1;
+    (void)ncq_submit(0, 100, 0, 0);
+    link_comes_up = 0;
+    model_qemu_fail(0);
+    ahci_handler(0);
+    CHECK("a port that does not come back from its reset ends what it had",
+          ncq_answered(0, -EIO) && !(reg[P0 + P_CMD] & CMD_ST));
+    before = issued;
+    r = ncq_request(1, 0, 0, 0);
+    r->count = 1;
+    (void)ahci_flush_submit(&d->dev, r);
+    d->recv_fis[AHCI_RFIS_STATUS] = 0x50;
+    reg[P0 + P_TFD] = 0x50;
+    reg[P0 + P_IS] |= AHCI_PxIS_DHRS;
+    reg[R_IS] |= 1u;
+    ahci_handler(0);
+    CHECK("a flush of it is not answered by the signature that comes late",
+          ncq_answered(1, -EIO) && d->dev.unflushed);
+    (void)ncq_submit(2, 200, 0, 0);
+    CHECK("a read ends with EIO at once", ncq_answered(2, -EIO) && !d->active && !d->queue_head);
+    CHECK("so does a polled flush, and no command was issued",
+          ahci_flush(d) == -EIO && d->dev.unflushed && issued == before);
+    d->dead = 0;
+}
+
 /** Check native command queuing. */
 static void ncq_rows(void)
 {
@@ -2237,6 +2284,7 @@ static void ncq_rows(void)
     ncq_error_rows();
     ncq_nolog_rows();
     ncq_drain_rows();
+    ncq_dead_rows();
 }
 
 /** Check queued completions, independent ports and restart after polling. */
