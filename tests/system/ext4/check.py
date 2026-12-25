@@ -33,7 +33,9 @@ times each, one after the other: each checks what is there before it changes
 it, and after each the host reads every file and e2fsck -fn is clean; or
 FS-trees and rach2-FS-trees, in which Linux or Rach2 fills, cuts and empties
 the volumes of trees.py, or those that --only names, and both must see the
-same on them each time. A name without its file system, as runtime or
+same on them each time; or rach2-ext4-damage, in which Rach2 mounts, reads and
+writes the volumes of damage.py, each broken in one place, or those that --only
+names. A name without its file system, as runtime or
 rach2-runtime, is the case on ext3 and then on ext4. A case works in a directory of the host's
 memory, /dev/shm, as ../ext2cut/check.py does; `room` says how much it may
 take, and a case for which the memory has no room fails before it starts.
@@ -69,6 +71,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 sys.path.insert(0, HERE)
 sys.path.insert(1, os.path.join(os.path.dirname(HERE), "ext2cut"))
 import cuts  # noqa: E402  pylint: disable=wrong-import-position
+import damage  # noqa: E402  pylint: disable=wrong-import-position
 import disk as failing  # noqa: E402  pylint: disable=wrong-import-position
 import replay  # noqa: E402  pylint: disable=wrong-import-position
 import trees  # noqa: E402  pylint: disable=wrong-import-position
@@ -457,6 +460,9 @@ def run_case(name, work, how):
     if name.endswith("-trees"):
         trees.run_trees(name, work, how, boot_trees, ext2cut.run, Failed, UUID)
         return
+    if name.endswith("-damage"):
+        damage.run_damage(work, how, boot_trees, ext2cut.run, Failed, UUID)
+        return
     if "-fails-" in name:
         run_fails(name, work, how)
         return
@@ -481,6 +487,8 @@ def room(name, jobs):
     Linux. The case of a tree has its volumes alone."""
     if name.endswith("-trees"):
         return trees.room(name)
+    if name.endswith("-damage"):
+        return damage.room()
     mib = dict(SHAPE, **LOADS.get(parts(name)[2], ("", {}))[1])["mib"]
     return mib * 3 + ext2cut.LOG_MIB + jobs * mib * (VOLUMES + WAITING)
 
@@ -493,7 +501,7 @@ def names():
     ours = ["rach2-%s-%s" % (fs, load) for load in broken for fs in ("ext3", "ext4")]
     turns = ["%s-turns" % fs for fs in FEATURES]
     grown = [who + "%s-trees" % fs for fs in trees.SHAPES for who in ("", "rach2-")]
-    return own + turns + grown + ["rach2-" + name for name in own] + ours
+    return own + turns + grown + ["rach2-ext4-damage"] + ["rach2-" + name for name in own] + ours
 
 
 def members(name):

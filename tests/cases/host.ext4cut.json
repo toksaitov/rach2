@@ -830,6 +830,35 @@
       "native": {"plan": "host"}
     },
     {
+      "case_id": "host.ext4cut.rach2-ext4-damage",
+      "behavior": "Rach2 mounts, reads and writes small ext4 volumes that are broken by hand, one for each check of what a disk says, with right checksums behind the broken place",
+      "units": ["ext4", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_dir.c", "rach2/sys/fs/ext2_xattr_ops.c", "rach2/sys/fs/ext4_extents.c", "rach2/sys/fs/ext4_htree.c", "rach2/sys/fs/ext4_csum.c", "rach2/sys/fs/ext2_super.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/jbd2_recover.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "tests/system/ext4/check.py", "tests/system/ext4/damage.py", "tests/system/ext4/damage.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "rach2-ext4-damage"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: of each volume of damage.py, with metadata_csum and without, comes what its row says, a mount that is refused, a volume that is only read or an error of one path, with the driver's words for it; every other path is whole and takes the work; the whole files are the same on a second mount; no block of the volume's own tables or of a whole file is given back or written, and none at all on a volume that is refused or only read; and the kernel lives to the end", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "gap": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4294967296, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
       "case_id": "host.ext4cut.last",
       "behavior": "six files are saved again and again, each by a new file renamed over it, and the last alone is synced, with a synced file of up to 5 MiB removed behind each round, on ext3 and on ext4 written by Linux",
       "units": ["ext3", "ext4", "rach2/sys/fs/jbd2_recover.c", "tests/host/jbd2_recover_hosttest.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/saves.c"],

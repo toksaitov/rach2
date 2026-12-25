@@ -1839,7 +1839,7 @@ static int named_load(void)
     } loads[] = {{"ops", ops_load},       {"truncs", truncs_load}, {"renames", renames_load},
                  {"mapped", mapped_load}, {"first", first_load},   {"broken", broken_load},
                  {"mounts", mounts_load}, {"last", last_load},     {"upon", upon_load},
-                 {"trees", trees_load}};
+                 {"trees", trees_load},   {"damage", damage_load}};
     char name[32];
     size_t i;
 
@@ -1933,9 +1933,10 @@ int main(void)
         tcsetattr(0, TCSANOW, &tty);
     }
     require(mkdir(VOLUME, 0755) == 0, "mkdir the mount point");
-    /* Two loads mount their volumes themselves. */
+    /* Three loads mount their volumes themselves. */
     require(strstr(cmdline, "cut.load=mounts") != NULL ||
-                strstr(cmdline, "cut.load=trees") != NULL || mount_volume("/dev/disk0", 0) == 0,
+                strstr(cmdline, "cut.load=trees") != NULL ||
+                strstr(cmdline, "cut.load=damage") != NULL || mount_volume("/dev/disk0", 0) == 0,
             "mount the volume");
     if (!named_load())
         file_load(n, rounds, every, per);
