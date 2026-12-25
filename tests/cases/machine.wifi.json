@@ -80,7 +80,7 @@
           "step_id": "tools",
           "stage": "execute",
           "machine": "station",
-          "does": "read iw dev, iw phy, iw dev wlan0 scan (retry an aborted or incomplete scan while the joined BSS is present), iw dev wlan0 link, /proc/net/wireless and wpa_cli status"
+          "does": "read iw dev, iw phy, iw dev wlan0 scan (retry an aborted, refused or incomplete scan while the joined BSS is present), iw dev wlan0 link, /proc/net/wireless and wpa_cli status"
         }
       ],
       "machines": [
@@ -238,7 +238,7 @@
         },
         {
           "assertion_id": "iw-scan",
-          "checks": "a completed iw dev wlan0 scan shows the three BSSIDs, rach2-net associated and rach2-other; after an abort its dump still shows the joined BSS",
+          "checks": "a completed iw dev wlan0 scan shows the three BSSIDs, rach2-net associated and rach2-other; after an abort its dump still shows the joined BSS; iw event heard the end of each scan before the next began",
           "source": "scenario"
         },
         {

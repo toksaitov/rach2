@@ -575,14 +575,34 @@ static int scan_pair(struct wifi *w, char **text)
     }
 }
 
+/* The station's command that scans with iw and gives what it printed and its
+ * status. iw 6.17 starts the scan before it listens for its end, as its
+ * scan.c warns, so on a slow machine it can miss the end of a scan that
+ * aborts at once and wait for ever; the end of any later scan wakes it. A
+ * scan is asked for each second until iw ends, and is refused while one
+ * runs. */
+#define IW_SCAN                                          \
+    "iw dev wlan0 scan > /tmp/scan 2>&1 & p=$!; "        \
+    "while sleep 1; kill -0 $p 2> /dev/null; do "        \
+    "iw dev wlan0 scan trigger > /dev/null 2>&1; done; " \
+    "wait $p; s=$?; cat /tmp/scan; (exit $s)"
+
+/* The station's command that prints LOST=, the scans whose start the kernel
+ * announced to `iw event` with no end before the next one's start. */
+#define SCANS_LOST                                   \
+    "awk '/: scan started/ { n += open; open = 1 } " \
+    "/: scan (aborted|finished)/ { open = 0 } "      \
+    "END { print \"LOST=\" n + 0 }' /tmp/events"
+
 /**
  * Check the three BSSs in iw's scan while associated. iw 6.17 prints
  * "scan aborted!" and exits 0 without dumping the table on SCAN_ABORTED.
  * A scan may abort when its power-save null frame does not finish, or
- * complete without hearing every AP. Try again, but require the joined
- * BSS in the dump even after an abort. A command error, a completed scan
- * missing the joined BSS or an extra BSS fails; the case's bound ends a
- * wait for a completed scan that hears all three.
+ * complete without hearing every AP, and is refused with -EBUSY while
+ * another runs. Try again, but require the joined BSS in the dump even
+ * after an abort. Another command error, a completed scan missing the joined
+ * BSS or an extra BSS fails; the case's bound ends a wait for a completed
+ * scan that hears all three.
  */
 static int iw_scan(struct wifi *w, char **text)
 {
@@ -593,8 +613,11 @@ static int iw_scan(struct wifi *w, char **text)
     for (;;) {
         free(*text);
         *text = NULL;
-        if (sta(w, text, "iw dev wlan0 scan") != 0)
+        if (sta(w, text, IW_SCAN) != 0) {
+            if (has(*text, "(-16)"))
+                continue;
             return 0;
+        }
         if (has(*text, "scan aborted!")) {
             joined = sta(w, &bss, "iw dev wlan0 scan dump") == 0 && has(bss, " -- associated") &&
                      has(bss, "SSID: " NET_A);
@@ -653,7 +676,7 @@ static void wrong_passphrase(struct wifi *w)
 
 static void case_wpa2(struct wifi *w)
 {
-    char *text = NULL, buf[64];
+    char *text = NULL, *lost = NULL, buf[64];
     int ok;
 
     begin(w, "wpa2", NULL);
@@ -703,8 +726,12 @@ static void case_wpa2(struct wifi *w)
                "iw phy said: %s", text != NULL ? text : "");
     free(text);
     text = NULL;
+    sta(w, NULL, "iw event > /tmp/events 2>&1 & e=$!");
     ok = iw_scan(w, &text);
-    net_assert(&w->u, "iw-scan", ok, "iw dev wlan0 scan said: %s", text != NULL ? text : "");
+    ok = sta(w, &lost, "kill $e; " SCANS_LOST) == 0 && net_number_after(lost, "LOST=") == 0 && ok;
+    net_assert(&w->u, "iw-scan", ok, "iw dev wlan0 scan said: %s%s", text != NULL ? text : "",
+               lost != NULL ? lost : "");
+    free(lost);
     free(text);
     text = NULL;
     net_assert(&w->u, "iw-link",
