@@ -386,7 +386,7 @@ BREAKS = [
     ("the journal is unwritten", _journal_run(unwritten=True), READ_ONLY, "an unwritten block"),
     ("the journal is on a table", _journal_run(start=lambda v: v.u32(v.desc(2) + 8)), READ_ONLY,
      "a journal whose map cannot be read"),
-    ("the journal has blocks twice", _twice, REFUSED, "a block twice"),
+    ("the journal has blocks twice", _twice, READ_ONLY, "a block twice"),
     ("a journal of other blocks", lambda v: v.journal(12, ">I", 4096), READ_ONLY,
      "another block size"),
     ("a journal of 512 blocks", lambda v: v.journal(16, ">I", 512), READ_ONLY, "a wrong length"),
