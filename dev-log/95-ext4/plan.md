@@ -589,8 +589,7 @@ Memory and FUSE:
 
 * A file whose lock somebody else has counts as passed over in the walk for unmapped pages, so a turn of `kswapd` can end early. A write-back rests for reclaim meanwhile.
 * `memory.high` and `memory.max` do not ask for the pages of a mapped file that no program has in its tables.
-* Passthrough: an open for writing does not count as a writer of the backing file, a watch on that file hears nothing of a write through the mount, the bytes of another writer may come between two parts of one append by `writev`, and an append over another passthrough mount, or an overlay on one, goes to the size kept. A write whose backing file is an overlay's does not ask the mount of the upper layer for `sync`.
-* On a FUSE mount whose program takes names without regard to case, a rename that changes the case of a directory's name alone can leave the directory without its place, so that `..` fails in it until the next look.
+* Passthrough: an open for writing does not count as a writer of the backing file, a watch on that file hears nothing of a write through the mount, the bytes of another writer may come between two parts of one append by `writev`, and an append over another passthrough mount, or an overlay on one, goes to the size kept.
 * A direct write that ends with the error of the write-back before it leaves that error for `close` too.
 
 ## Faults of the installed system
@@ -639,7 +638,7 @@ Files and disks:
 | After a move on an exFAT volume whose last write failed, the `..` of the moved directory could lead to the directory it had left | It leads to the one where the directory is found | `65b439147f` |
 | Files written to a volume in a loop device just after it was mounted could be gone at the next mount | A mount that is refused has let go of the device before another can begin | `156478ccbc` |
 | The end of an image written to a USB stick from recovery could be missing after an `fsync`, or after a power off with no `fsync` | Both wait until the stick has the data on its medium | `c2a2108a03`, `a4abd2b5cd` |
-| On a volume without a journal that was mounted with `sync`, a write to a file, there or through an overlay over it, was answered while its bytes were in memory alone | The write waits until the disk has them on its medium | `2b90ed0523`, `b5b6e79350` |
+| On a volume without a journal that was mounted with `sync`, a write to a file, there, through an overlay over it or through a FUSE mount that passes through to that overlay, was answered while its bytes were in memory alone | The write waits until the disk has them on its medium | `2b90ed0523`, `b5b6e79350`, `11c2f1b1ca` |
 | A USB stick of ext2 mounted with `sync` or `dirsync` and pulled after a change could pass for one unmounted cleanly, and so not be checked at the next mount | The mark that it is in use is on the stick's medium before the first change | `efb3f04064` |
 | `syncfs` could say that a KRFFS volume was saved though the volume had stopped at an error | It answers with the error | `262969cf78` |
 | A volume in a file of a FUSE mount could be damaged with no error reported, when the program that serves the mount had failed a write | The next flush of the volume answers with the error | `76034d7b0d` |
@@ -670,6 +669,7 @@ Waits, and calls that answered wrong:
 | After a USB device was refused or pulled in the middle of a request, the devices plugged in after it could be refused too, until the next start | Each device begins with its control endpoint ready, whatever the one before it left | `33fcb06040` |
 | An open that asked to stay below a directory could, in a rare moment, open a file outside it, on an overlay, a FUSE mount or a FAT32 or exFAT volume | Such an open stays below the directory, or finds no file | `36768328e7`, `111f321c89`, `471ed45cae`, `ed02719fbd`, `ae22522dc7` |
 | On a FUSE mount a directory that one program looked up in the moment another renamed it could lose its place, so that `..` and the current directory failed in it until the next look | It stays where the look found it | `ae22522dc7` |
+| On a FUSE mount whose program takes names without regard to case, a directory renamed to its own name in another case could lose its place, so that `..` and the current directory failed in it until the next look | It is known for the directory renamed, and keeps its place | `e5be783e3f` |
 | A semaphore could have a wrong value after a program that had asked for its changes to be undone | The undo is the sum of the changes, and a call that would pass its bound is `ERANGE` | `b5024dcf2e` |
 | mount(8) said that `/proc/mounts` leaves out a file system's own options | The page has what is shown | `0211d06244` |
 
