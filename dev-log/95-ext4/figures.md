@@ -1,6 +1,6 @@
 # The two open figures: the mount after a cut, and the names
 
-Both of the plan's figures are met on volumes with the features and the journal of 64 MiB that `mke2fs -t ext4` gives by default, checksums among them. Taken on 2026-12-25 on the testing PC in QEMU with KVM, 4 processors, volumes in memory, one guest at a time, while other loops kept 4 to 6 of the host's 16 processors busy. The kernel of the first readings is that of 64550c69c2 and that of the last d63810ce7b. Linux is Debian's 6.12.107 of `tests/system/ext4/mklinux.sh`.
+Both of the plan's figures are met on volumes with the features and the journal of 64 MiB that `mke2fs -t ext4` gives by default, checksums among them. Taken on 2026-12-25 on the testing PC in QEMU with KVM, 4 processors, volumes in memory, one guest at a time, while other loops kept 4 to 6 of the host's 16 processors busy. The kernel of the first readings is that of 64550c69c2 and that of the last 0444d51fe9. Linux is Debian's 6.12.107 of `tests/system/ext4/mklinux.sh`.
 
 ## The mount after a cut
 
