@@ -4,7 +4,7 @@
 
 No run for this record found a fault of the driver. Three things are open, and none of them can cost data:
 
-* **The writes of a start of Steam,** in the guest and on the LENOVO. No card counted them on ext4, and nobody timed that start or Chromium's: [starts.md](starts.md) has the other four of the plan's six programs, the boot and the login. A count in the guest needs a home into which Steam has loaded its client, and none is left on the testing host. The LENOVO's belongs to its trial start.
+* **The starts of Steam, Chromium and Blender on ext4, and what Steam's writes.** The plan's figure is that none of six programs starts slower. [starts.md](starts.md) has the other three, Firefox, VS Code and IDEA, with Thunar, the boot and the login, and none is slower. Steam in the guest needs a home into which it has loaded its client, and none is left on the testing host. The LENOVO's trial start can show all three.
 * **The change of the volumes at full size,** under way on #7009. The rehearsal on 6 GiB has passed whole.
 * **Each protection taken out on i686.** Only the lock order was forced with and without its protection on both architectures. The other protections were taken out one by one on x86-64 alone. On i686 the same tests pass with every protection in place.
 
@@ -112,10 +112,10 @@ The rehearsal on 6 GiB passed whole, with its cuts and the way back (#6989, #700
 
 ## What it costs
 
-* **The starts:** [starts.md](starts.md), on ext2 before and after, and on ext2 and ext4 with one kernel, three rounds each (#7006). The boot is faster on ext4, and none of the four programs starts slower.
+* **The starts:** [starts.md](starts.md), on ext2 before and after, and on ext2 and ext4 with one kernel, three rounds each (#7006). The boot is faster on ext4, and Firefox, VS Code, IDEA and Thunar start no slower. Chromium, Blender and Steam are open, as said above.
 * **`names-scale.c` and the mount after a cut:** [figures.md](figures.md), both goals met (#7015).
 * **Small writes without the batch, and an `fsync` beside a copy:** [write-cost.md](write-cost.md) (#7003, #7012).
-* **The writes of a start of Steam:** open, as said above.
+* **The writes of a start of Steam:** open too.
 
 ## What was found on the way
 
