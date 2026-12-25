@@ -647,7 +647,8 @@ static void check_external_tools(const char *tree, const struct json *record,
 }
 
 /** Check that a declared external tool must be a prepared native program,
- * and that its copy and provenance are recorded. */
+ * that its copy and provenance are recorded, and that a check with a tool of
+ * mtools is left to the GNU preparation, which needs the tool. */
 static void external_git_preparation(void)
 {
     static const char *const names[] = {"git", "tar", NULL};
@@ -655,8 +656,9 @@ static void external_git_preparation(void)
     const char *unset[] = {"HOST_TEST_PREPARED_TOOLS", NULL};
     char prepared[PF_PATH], setting[PF_PATH + 32], found[2][PF_PATH];
     char copies[2][PF_PATH], suffixed[2][PF_PATH];
-    const char *env[] = {setting, NULL};
+    const char *env[] = {setting, NULL}, *gnu[] = {"--gnu", NULL}, *route;
     const char *plain[] = {copies[0], copies[1], NULL}, *exe[] = {suffixed[0], suffixed[1], NULL};
+    const struct json *checks;
     struct json *record = NULL;
     size_t i;
 
@@ -687,7 +689,12 @@ static void external_git_preparation(void)
              "external tools: not a program");
     json_free(pf_native_prepare(tree, "tests", NULL, env, 1, NULL));
     pf_native_source(tree, "probe_hosttest.c", "host-tools: mdir\n", NULL);
-    json_free(pf_native_prepare(tree, "tests", NULL, unset, 1, NULL));
+    json_free(pf_native_prepare(tree, "tests", gnu, unset, 1, NULL));
+    record = pf_native_prepare(tree, "tests", NULL, unset, 0, NULL);
+    checks = json_member(record, "checks");
+    route = checks && checks->count == 1 ? json_text(checks->item[0], "backend") : NULL;
+    PF_CHECK(route && !strcmp(route, "gnu"), "external tools: mdir's check is the GNU helper's");
+    json_free(record);
     pf_cleanup(tree);
 }
 

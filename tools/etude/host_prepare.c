@@ -557,7 +557,8 @@ static int interpreter(const char *text, const char *path)
 
 /**
  * Name the backend of `check`: "native" for etude's own native checks, else
- * "gnu" for the GNU preparation, Windows, the checks that need the GNU root
+ * "gnu" for the GNU preparation, Windows, the checks that need the GNU root,
+ * those that name a tool of mtools or e2fsprogs, which no desktop has to have,
  * and those whose sources need an interpreter, else "native".
  */
 static const char *backend(struct hp_context *c, struct hp_check *check)
@@ -571,6 +572,9 @@ static const char *backend(struct hp_context *c, struct hp_check *check)
     if (c->gnu || hp_windows_host() ||
         member("ext2 fat32 etude_volume etude_compare etude_step etude_native doom_platform", id))
         return "gnu";
+    for (size_t i = 0; i < check->tools.n; i++)
+        if (member("mdir mcopy mke2fs debugfs dumpe2fs e2fsck", check->tools.v[i]))
+            return "gnu";
     for (size_t i = 0; i < check->sources.n; i++) {
         if (!suffix(check->sources.v[i], ".c"))
             continue;
