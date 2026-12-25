@@ -2186,7 +2186,32 @@ static void turn_rows(void)
     }
 }
 
-/** Append one block after another to file 5 until the volume has none. */
+/* The blocks taken from those that a volume keeps for the nodes of trees. */
+static uint32_t room_taken[1024];
+static uint32_t room_count;
+
+/** Take every block kept for nodes, or with `back` give them back, in a handle
+ * for each. */
+static void room_nodes(int back)
+{
+    struct ext2_tx tx;
+    int rc = 0;
+
+    while (rc == 0 && (back ? room_count > 0 : room_count < 1024)) {
+        rc = ext2_tx_begin(em, &tx, 4, 0);
+        if (rc == 0 && back) {
+            rc = ext2_block_free(em, 0, room_taken[--room_count], 1, 0);
+        } else if (rc == 0) {
+            rc = ext2_alloc_node(em, ext2_alloc_hint(em), &room_taken[room_count]);
+            room_count += rc == 0;
+        }
+        ext2_tx_end(&tx);
+    }
+    check(rc == (back ? 0 : -ENOSPC), "the blocks for nodes: %d with %u taken", rc, room_count);
+}
+
+/** Append one block after another to file 5 until the volume has none, not one
+ * for a node either. `room_nodes` gives those back, before the next commit. */
 static void room_fill(void)
 {
     uint32_t bs = em->block_size;
@@ -2197,6 +2222,7 @@ static void room_fill(void)
         rc = file_write(&files[5], files[5].size, bs);
     } while (rc > 0);
     check(rc == -ENOSPC, "the volume did not fill: %d", rc);
+    room_nodes(0);
 }
 
 /** The blocks from block 6 of file 0 on that are one run, all with data. */
@@ -2217,7 +2243,8 @@ static void room_inside(void)
 }
 
 /** Mount the volume `made` with file 0 of three extents, one fewer than its
- * inode has room for, and some 20 blocks free. */
+ * inode has room for, and one stretch of free blocks, 19 more than are kept for
+ * nodes: the end of file 2, cut on a volume without any other. */
 static void room_mount(const uint8_t *made, const char *name)
 {
     struct file *f = &files[0];
@@ -2232,7 +2259,8 @@ static void room_mount(const uint8_t *made, const char *name)
     }
     check(OPS->fsync(&mnt, f->open) == 0, "the first three");
     full_fill();
-    rc = file_truncate(&files[2], (files[2].size / bs - 20) * bs);
+    room_fill();
+    rc = file_truncate(&files[2], (files[2].size / bs - 19 - ext2_node_spare(em)) * bs);
     check(rc == 0, "the room: %d", rc);
     commit_judged();
 }
@@ -2251,8 +2279,12 @@ static void room_beside(const uint8_t *made)
     user_fill(4 * bs);
     check(rc == 0 && file_write(f, 10 * bs, 4 * bs) == 4 * (int)bs, "the write: %d", rc);
     room_fill();
-    rc = OPS->fsync(&mnt, f->open);
-    check(rc == 0 && file_equal(medium, f), "the fsync on a full volume: %d", rc);
+    ext2_node_lock(f->n);
+    rc = ext2_fresh_end(em, f->n);
+    ext2_node_unlock(f->n);
+    room_nodes(1);
+    check(rc == 0, "the marks on a full volume: %d", rc);
+    check(OPS->fsync(&mnt, f->open) == 0 && file_equal(medium, f), "the fsync");
     volume_unmount();
 }
 
@@ -2274,6 +2306,7 @@ static void room_split(const uint8_t *made)
     inside_rc = -1;
     turn();
     check(inside_rc == 0, "nothing was done inside the turn");
+    room_nodes(1);
     commit_judged();
     check(commit_named(f), "the turn had a block for the split");
     check(file_equal(medium, f), "the turn left the file behind");
