@@ -1522,6 +1522,75 @@ static void slot_again_rows(void)
     free(dir);
 }
 
+/**
+ * A file's page whose references reach a pin's worth reads as one mapping
+ * with a pin (`frame_maps`). A private entry of it is never stored into in
+ * place all the same: with no frame to be had for a copy, `cow_fault` and
+ * `page_private` refuse and leave the entry and the count as they were, and
+ * mprotect gives the entry its copy-on-write mark and no write access. An
+ * anonymous page with one mapping and a pin is written where it stands.
+ */
+static void lent_page_rows(void)
+{
+    static struct mm mm;
+    static vma_t vma;
+    static struct vm_file file;
+    static uint32_t marks[RACE_FRAME / PAGE_SIZE / 32u + 1u];
+    page_dir_t *dir = calloc(1, sizeof(*dir));
+    page_table_t *table = calloc(1, sizeof(*table));
+    uintptr_t addr = USER_ADDR_MIN + 0x400000u;
+    pte_t *e = &table->pages[MMU_INDEX(addr)];
+    pte_t lent = (pte_t)RACE_FRAME | PTE_P | PTE_U;
+    uint32_t *had = _frames, *had_marks = _frame_anon;
+    size_t number = _frames_number, i;
+    struct flush_batch b;
+
+    for (i = 0; i < RACE_FRAME / PAGE_SIZE; i++) {
+        race_frames[i] = 1; /* no frame is free */
+    }
+    _frames = race_frames;
+    _frames_number = RACE_FRAME / PAGE_SIZE + 1u;
+    _frame_anon = marks;
+    dir->logical_page_tables[(uint32_t)addr / PAGE_SIZE / 1024u] = table;
+    mm.dir = dir;
+    file.share = race_share;
+    vma.start = addr;
+    vma.end = addr + PAGE_SIZE;
+    vma.prot = VM_PROT_READ | VM_PROT_WRITE;
+    vma.type = VM_FILE;
+    vma.file = &file;
+    mm.vm.first = mm.vm.last = &vma;
+    race_vma = &vma;
+    race_space = &mm.vm;
+    mmap_read_lock(&mm);
+
+    RACE_REFS = FRAME_PIN_BIAS + 1u;
+    *e = lent | PTE_COW;
+    check(cow_fault(&mm, addr) == 0 && *e == (lent | PTE_COW) && RACE_REFS == FRAME_PIN_BIAS + 1u,
+          "a store to a file's page with a pin's worth of mappings is given no write access to it");
+    *e = lent;
+    check(page_private(&mm, addr, 0) == -ENOMEM && *e == lent && RACE_REFS == FRAME_PIN_BIAS + 1u,
+          "and the kernel's own store to it is given no frame");
+    batch_start(&b, dir);
+    protect_page(&b, e, addr, vma.prot);
+    check((*e & (PTE_W | PTE_COW)) == PTE_COW, "and mprotect leaves it to a store's copy");
+    (void)anon_mark(RACE_FRAME / PAGE_SIZE, 1);
+    *e = lent | PTE_COW;
+    check(cow_fault(&mm, addr) == 1 && (*e & (PTE_W | PTE_COW)) == PTE_W &&
+              PTE_ADDR(*e) == RACE_FRAME,
+          "an anonymous page with one mapping and a pin is written where it stands");
+
+    mmap_unlock(&mm);
+    race_vma = 0;
+    race_space = 0;
+    _frames = had;
+    _frames_number = number;
+    _frame_anon = had_marks;
+    k_memset(race_frames, 0, sizeof(race_frames));
+    free(table);
+    free(dir);
+}
+
 /* ---- a killable access whose fault lets the regions' lock go ---- */
 
 /* What another thread does while the regions' lock is let go and while a
@@ -1697,6 +1766,7 @@ int main(void)
     cow_race_rows();
     fault_race_rows();
     slot_again_rows();
+    lent_page_rows();
     killed_access_rows();
     give_way_rows();
     check(boot_carves == 0, "no row reached the boot allocator after the heap exists");

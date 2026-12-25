@@ -1117,12 +1117,12 @@ extern page_dir_t *_kernel_dir;
  * (`frame_pin`) adds `FRAME_PIN_BIAS` and not 1, as Linux's
  * GUP_PIN_COUNTING_BIAS, so the word tells a pinned frame apart and its
  * mappings are the word modulo the bias: copy-on-write and fork read the
- * mappings, and a frame pinned and mapped once is still this address
- * space's alone. The count of a frame in use changes by atomic steps, as a
- * folio's in Linux, and a word goes to and from 0 under the pool's lock. The
- * words at and above `FRAME_REF_MAX` are states and not counts: a frame the
- * map does not offer, and a free one that a processor keeps on its own list
- * or is about to free.
+ * mappings, and a frame pinned and mapped once is still this address space's
+ * alone, unless a file lends it (`frame_own` in paging.c). The count of a frame
+ * in use changes by atomic steps, as a folio's in Linux, and a word goes to and
+ * from 0 under the pool's lock. The words at and above `FRAME_REF_MAX` are
+ * states and not counts: a frame the map does not offer, and a free one that a
+ * processor keeps on its own list or is about to free.
  */
 #define FRAME_REF_MAX  0xFFFFFF00u
 #define FRAME_LISTED   0xFFFFFFFEu

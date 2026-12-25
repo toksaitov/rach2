@@ -511,6 +511,7 @@ static volatile unsigned int late_batches;
 static int cow_fault(struct mm *mm, uintptr_t addr);
 static int page_private(struct mm *mm, uintptr_t addr, int writable);
 static uint32_t frame_maps(uintptr_t frame);
+static int frame_own(const vma_t *r, uintptr_t phys);
 static int frame_hold(uintptr_t frame, uint32_t n);
 static uint32_t refs_word(uintptr_t frame);
 static void frame_unref_run(const uintptr_t *phys, uint32_t n);
@@ -2022,7 +2023,7 @@ static uint32_t huge_zero_shrink(void)
     uintptr_t base = _huge_zero;
 
     for (i = 0; base && i < HUGE_PAGES; i++) {
-        if (frame_maps((base + (uintptr_t)i * PAGE_SIZE) / PAGE_SIZE) != 1) {
+        if (refs_word((base + (uintptr_t)i * PAGE_SIZE) / PAGE_SIZE) != 1) {
             base = 0;
         }
     }
@@ -3142,8 +3143,7 @@ static int pin_resolve(struct mm *mm, uintptr_t page, int write, uintptr_t as_li
 static int entry_own(const vma_t *vma, pte_t pte)
 {
     return vma->type == VM_SHARED ||
-           (!(pte & (PTE_COW | PTE_ZEROFILL)) &&
-            ((pte & PTE_W) || frame_maps(PTE_ADDR(pte) / PAGE_SIZE) <= 1));
+           (!(pte & (PTE_COW | PTE_ZEROFILL)) && ((pte & PTE_W) || frame_own(vma, PTE_ADDR(pte))));
 }
 
 /**
@@ -3434,9 +3434,7 @@ static int huge_reuse(struct mm *mm, uintptr_t addr)
     table = mmu_user_table(dir, addr, 0);
     base = PTE_ADDR(leaf);
     if (leaf && table && (leaf & (PTE_COW | PTE_ZEROFILL)) == PTE_COW) {
-        for (i = 0;
-             i < HUGE_PAGES && frame_maps((base + (uintptr_t)i * PAGE_SIZE) / PAGE_SIZE) == 1;
-             i++) {
+        for (i = 0; i < HUGE_PAGES && frame_own(r, base + (uintptr_t)i * PAGE_SIZE); i++) {
         }
         ok = i == HUGE_PAGES;
     }
@@ -3496,7 +3494,7 @@ static int cow_fault(struct mm *mm, uintptr_t addr)
     struct page_change c;
     struct cow_copy copy;
     pte_t pte;
-    uintptr_t old_phys, frame;
+    uintptr_t old_phys;
     uintptr_t new_phys = 0;
     int rc = 1, kind;
 
@@ -3515,10 +3513,9 @@ static int cow_fault(struct mm *mm, uintptr_t addr)
         return 0;
     }
     old_phys = PTE_ADDR(pte);
-    kind = rss_kind(r, old_phys); /* before the frame is marked */
-    frame = old_phys / PAGE_SIZE;
+    kind = rss_kind(r, old_phys);         /* before the frame is marked */
     (void)swap_cache_exclusive(old_phys); /* its reference, when its slot is no entry's */
-    if (frame < _frames_number && frame_maps(frame) > 1) {
+    if (!frame_own(r, old_phys)) {
         rc = cow_source_get(mm, e, pte);
         if (rc <= 0) {
             return rc;
@@ -3633,7 +3630,7 @@ static int page_private(struct mm *mm, uintptr_t addr, int writable)
         new_phys = old_phys;
         kind = rss_kind(r, old_phys); /* before the frame is marked */
         (void)swap_cache_exclusive(old_phys);
-        if (!(pte & PTE_W) && frame_maps(old_phys / PAGE_SIZE) > 1) {
+        if (!(pte & PTE_W) && !frame_own(r, old_phys)) {
             rc = cow_source_get(mm, e, pte);
             if (rc < 0) {
                 continue;
@@ -6515,6 +6512,22 @@ static uint32_t frame_maps(uintptr_t frame)
     return word >= FRAME_REF_MAX ? 0 : word % FRAME_PIN_BIAS;
 }
 
+/**
+ * Whether the frame at `phys`, which a private entry of the region `r` maps,
+ * may be stored into where it stands: no other mapping has it, whatever pins
+ * it has. A page that its file lends (`share`) and that is no private copy is
+ * the entry's own only when its word is that one reference, since the
+ * mappings of a file's page have no bound below FRAME_PIN_BIAS and may read
+ * as pins (`frame_maps`), as Linux reuses only an anonymous page.
+ */
+static int frame_own(const vma_t *r, uintptr_t phys)
+{
+    if (frame_maps(phys / PAGE_SIZE) > 1) {
+        return 0;
+    }
+    return !r || !r->file || !r->file->share || !frame_pinned(phys) || frame_is_anon(phys);
+}
+
 int frame_pinned(uintptr_t phys)
 {
     uintptr_t frame = phys / PAGE_SIZE;
@@ -7514,8 +7527,9 @@ again:
             pte |= (prot & VM_PROT_MKWRITE) ? 0 : PTE_W; /* else at its write fault */
         } else if (pte & PTE_COW) {
             /* Still shared: the first write copies or takes it. */
-        } else if (frame_maps(frame) > 1) {
-            pte = (pte & ~(pte_t)PTE_W) | PTE_COW;
+        } else if (frame_maps(frame) > 1 ||
+                   (frame_pinned(PTE_ADDR(pte)) && !frame_is_anon(PTE_ADDR(pte)))) {
+            pte = (pte & ~(pte_t)PTE_W) | PTE_COW; /* a file's may be: `frame_own` */
         } else {
             pte |= PTE_W;
         }
