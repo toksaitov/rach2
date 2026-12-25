@@ -874,17 +874,6 @@ int ext2_write_bytes(struct ext2_mount *em, uint64_t off, const void *src, uint3
 
 /* ---- one load and one store for each kind of block ---- */
 
-/** Block number `blk` as the 32 bits of an ext2 pointer into `*out`: 0, or
- * -EFBIG for one past them, which no field of that size may be given. */
-int ext2_blk32(ext2_blk_t blk, uint32_t *out)
-{
-    if (blk > 0xFFFFFFFFu) {
-        return -EFBIG;
-    }
-    *out = (uint32_t)blk;
-    return 0;
-}
-
 /*
  * What the load and the store of each kind do (META_ in ext2_internal.h): the
  * rules of the read primitive it is read under; the check of its content, 0 or

@@ -199,8 +199,8 @@
 #define EXT2_MODE_STOPPED 2
 
 /* The number of a block of the volume. ext2 and ext3 have 32 bits of it and
- * ext4 48; whatever takes a number from the disk or gives one to a field of 32
- * bits does it by `ext2_blk32`. */
+ * ext4 48. A block for a pointer of 32 bits is asked for with
+ * EXT2_ALLOC_LOW. */
 typedef uint64_t ext2_blk_t;
 
 /* A handle on the mount's journal, on the stack of the operation that opened it
@@ -1253,7 +1253,6 @@ int ext2_orphan_add(struct ext2_mount *em, struct ext2_node *n);
 int ext2_orphan_del(struct ext2_mount *em, struct ext2_node *n);
 
 /* ext2_meta.c */
-int ext2_blk32(ext2_blk_t blk, uint32_t *out);
 int ext2_meta_sound(const struct ext2_mount *em, const struct bbuf *b, uint32_t at, int kind);
 int ext2_meta_get(struct ext2_mount *em, int kind, uint32_t ino, ext2_blk_t blk, int use,
                   struct ext2_meta *m);
