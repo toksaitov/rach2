@@ -11,3 +11,7 @@
 #define DROPBEAR_SVR_PASSWORD_AUTH 1
 #define DROPBEAR_ED25519 1
 #define DO_MOTD 0
+/* How much a sender may have under way on a channel. With upstream's 24 KiB
+ * it waits for an answer after each 24 KiB, so any delay of the line makes an
+ * upload slow. The memory is taken only while bytes wait here. */
+#define DEFAULT_RECV_WINDOW 1048576
