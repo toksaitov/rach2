@@ -623,7 +623,7 @@ Calls and `/proc`:
 
 The end review reads this milestone together with the fix-up it stands on, so some of what it found is in the installed system too, `c6294dd20f`. This is the list of those faults, with what goes wrong for a user, what holds now and the commit. The installed system has them until this milestone is released and installed. The first findings, in swap, in merged fences and in FUSE, are not here, since their repairs went into `c6294dd20f` before its install.
 
-All but four were found by reading the code; the refusals of memory while most of it was free, a read or a write that failed while every block in memory waited for one in use, the table of mounts of a program that has ended, and the listing by a 32-bit program came up when this milestone's release was prepared. None is known to have been met on the LENOVO. Most need a rare moment, a disk that fails or a damaged one. Most were then forced in a host test, whose row fails without the repair; the other repairs are proved by reading alone.
+All but six were found by reading the code; the refusals of memory while most of it was free, a read or a write that failed while every block in memory waited for one in use, the table of mounts of a program that has ended, the listing by a 32-bit program, the name below a `/proc` that is mounted at no path, and the close beside `close_range` came up when this milestone's release was prepared. None is known to have been met on the LENOVO. Most need a rare moment, a disk that fails or a damaged one. Most were then forced in a host test, whose row fails without the repair; the other repairs are proved by reading alone.
 
 Files and disks:
 
@@ -735,12 +735,13 @@ Waits, and calls that answered wrong:
 | Taking the Intel card from its driver could wait until a restart, and a device given to a virtual machine could stay held after its last close | Both end | `76c5f8a830`, `70e3e4c299`, `eee8c344fc` |
 | After a USB device was refused or pulled in the middle of a request, the devices plugged in after it could be refused too, until the next start | Each device begins with its control endpoint ready, whatever the one before it left | `854d73e6a2` |
 | An open that asked to stay below a directory could, in a rare moment, open a file outside it, on an overlay, a FUSE mount or a FAT32 or exFAT volume | Such an open stays below the directory, or finds no file | `222fdd65fc`, `54a11103c6`, `a947e38ffd`, `0e8b04c384`, `14c588f435` |
-| `runc start` refused every container that `runc create` had made, as one that had stopped, since a name below a directory of a `/proc` that is mounted at no path was looked up without its first letter | The whole name is looked up | `f20249f823` |
+| `runc start` refused every container that `runc create` had made, as one that had stopped, since a name below a directory of a `/proc` that is mounted at no path was looked up without its first letter | The whole name is looked up | `6c0097247a` |
 | On a FUSE mount a directory that one program looked up in the moment another renamed it could lose its place, so that `..` and the current directory failed in it until the next look | It stays where the look found it | `14c588f435` |
 | On a FUSE mount whose program takes names without regard to case, a directory renamed to its own name in another case could lose its place, so that `..` and the current directory failed in it until the next look | It is known for the directory renamed, and keeps its place | `e6567395fb` |
 | A semaphore could have a wrong value after a program that had asked for its changes to be undone | The undo is the sum of the changes, and a call that would pass its bound is `ERANGE` | `927e790ed2` |
-| A program that had the table of mounts of another program open could not read it any more once that program had ended | The table is read on, since the open holds what it shows | `e511fdb6d2` |
-| A 32-bit program that listed a directory into memory of which it may not write the later part got an error in place of the names before that part | It gets those names, and the next listing goes on behind them | `cc9c13eb19` |
+| A program that had the table of mounts of another program open could not read it any more once that program had ended | The table is read on, since the open holds what it shows | `b7309d2c48` |
+| A 32-bit program that listed a directory into memory of which it may not write the later part got an error in place of the names before that part | It gets those names, and the next listing goes on behind them | `15a1d57bfc` |
+| A file that one thread closed while another thread of the program called `close_range` could stay open until that call ended, so that a program just written and closed could not be executed at once | `close_range` holds none of the descriptors it closes or marks, and the close ends the file's use | `0046972252` |
 | mount(8) said that `/proc/mounts` leaves out a file system's own options | The page has what is shown | `c0b680ba89` |
 
 The review did not find these three, which came up while the milestone's systems were used on 25 December:
