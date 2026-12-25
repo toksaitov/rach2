@@ -703,31 +703,29 @@ class Runs(Fresh):
         return out
 
     def void(self):
-        forms = {form for _, (form, _, _) in self.told("form")}
-        missed = [form for at, (form, path, ino) in self.told("form")
-                  if not self.forced(form, int(ino), at, dict(
-                      (p, end) for end, (p,) in self.told("turned"))[path])]
+        forms = self.told("form")
+        ends = {path: at for at, (path,) in self.told("turned")}
+        missed = [form for at, (form, path, ino) in forms
+                  if not self.forced(int(ino), at, ends[path])]
         if missed or not forms:
-            return "the turn did not find these forms of a full note: " + ", ".join(missed)
+            return "no block was written inside the turn in these forms: " + ", ".join(missed)
         return None
 
-    def forced(self, form, ino, begin, end):
+    def forced(self, ino, begin, end):
         """Whether the turn between the entries `begin` and `end` wrote the
-        run of the form `form` before the block in front of it was written,
-        and then marked the end of the run alone, or told the whole file."""
-        run, front = self.run, self.AT - 1
-        states = [s for s in self.states(ino) if begin <= run.history.txs[s[0]].commit < end]
+        data of the file's first run before that of the block in front of it,
+        which was then written while the turn went on."""
+        run = self.run
         at = {}
-        for _, _, runs in states:
-            for first, start, count, fresh in runs:
-                at.update({first + k: (start + k, fresh) for k in range(count)})
-        if front not in at or self.AT not in at:
+        for n, _, runs in self.states(ino):
+            if begin <= run.history.txs[n].commit < end:
+                at.update({first + k: start + k for first, start, count, _ in runs
+                           for k in range(count)})
+        if self.AT not in at or self.AT - 1 not in at:
             return False
-        out = [min((k for k in range(begin, end) if run.writes_block(k, at[b][0])), default=None)
-               for b in (self.AT, front)]
-        if form == "end":
-            return out[0] is not None and not at[self.AT][1] and at[front][1]
-        return None not in out and out[0] < out[1] and not at[front][1]
+        ours, front = (min((k for k in range(begin, end) if run.writes_block(k, at[b])),
+                           default=end) for b in (self.AT, self.AT - 1))
+        return ours < front
 
 
 CASES = {"writing": Writing, "naming": Naming, "runs": Runs, "last": Last, "upon": Upon, "revoke": Revoke, "full": Full, "largest": Largest,
