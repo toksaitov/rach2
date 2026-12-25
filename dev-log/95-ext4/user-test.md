@@ -124,7 +124,7 @@ The journal's line `corrupted or uncleanly shut down, renaming and replacing` is
   3. Type the two commands that it names, one for the installed system and one for its data partition. Then the thorough check, `/sbin/e2fsck -f /dev/disk0p5`.
   4. `mount -r /dev/disk0p5 /mnt`, `ls /mnt/home/desktop`, `umount /mnt`.
   5. `reboot`, touch nothing, and log in to the desktop.
-* Sees: the menu's words say what each entry is for. The fallback starts in 7 s, with `/` and `/data` on ext4 and the user's files there. Recovery starts from memory, says that it leaves the disk unmounted, and names the partitions by their devices. Both checks say `clean`; the thorough one takes some 20 s, says nothing for most of that, and mends nothing. The files are there to read, and the desktop starts afterwards as before.
+* Sees: the menu's words say what each entry is for. The fallback starts in 7 s, with `/` and `/data` on ext4 and the user's files there. Recovery starts from memory, says that it leaves the disk unmounted, and names the partitions by their devices. Both checks say `clean`; the thorough one takes some 20 s, says nothing for most of that, asks nothing and finds no fault. On this machine it says `Pass 3A: Optimizing directories` and `FILE SYSTEM WAS MODIFIED` the first time, since the `mke2fs` that made the disk gave its large directories no index, and `e2fsck -f` gives them one. The files are there to read, and the desktop starts afterwards as before.
 * A failure looks like: an entry that does not start; a command of the greeting that is not found or names another partition; `e2fsck` that finds something, or refuses the volume for a feature it does not know.
 * Pictures: `e5-menu`, `e5-fallback`, `e5-recovery`, `e5-checked`.
 
