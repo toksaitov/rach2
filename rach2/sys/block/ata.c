@@ -763,7 +763,7 @@ static int ata_give_up(struct ata_channel *ch, int held)
 }
 
 /**
- * Take `ch`'s lock with the drive idle, for a data port sequence. Returns 0
+ * Take `ch`'s lock with the drive idle, for the next command. Returns 0
  * with the lock held and the state `ata_unlock` puts back in `*flags`, or
  * `-EIO`, without the lock, for a drive that never goes idle.
  *
@@ -870,6 +870,19 @@ void ata_tick(void)
 }
 
 /**
+ * Judge the end of the owner's command, whose wait answered `rc`, with the
+ * channel's lock held since the owner woke: 0, or `-EIO`, with a command that
+ * failed ended (`ata_give_up`). A caller without the channel may have run a
+ * command of its own while the owner slept, which cleared the error bits of
+ * this one, so an error that it saw first (`error_seen`, clear when this
+ * command was issued) is this command's failure.
+ */
+static int ata_owner_end(struct ata_channel *ch, int rc)
+{
+    return rc != 0 || ch->error_seen ? ata_give_up(ch, 1) : 0;
+}
+
+/**
  * Select `d` and program `count` sectors from `lba`, in the 28-bit form
  * when the range lies below 2^28 and the 48-bit form otherwise. Returns
  * the read or write command to issue for that form, 0 or 1 for `write`,
@@ -925,13 +938,10 @@ static uint8_t ata_program(const struct ata_drive *d, uint64_t lba, uint32_t cou
  * under the channel's lock: a drive that has the command and not the engine
  * shows DRQ and waits, and a caller that cannot sleep, arriving between the
  * two, on this processor or another, would wait for that DRQ to clear until
- * its bound and then fail. A caller without the channel may have run a
- * command of its own while this one slept, and the status it found first
- * was this command's: an error it saw (`error_seen`) is this command's
- * failure. The wait before the command is for the idle drive, DRQ clear as
- * well as BSY, and a command that failed is ended before the lock is given
- * back (`ata_give_up`), since a drive still in an older command's data phase
- * would move this one's bytes to that one's sectors.
+ * its bound and then fail. The drive is found idle in the same hold, DRQ clear
+ * as well as BSY (`ata_lock_idle`), and a command that failed is ended before
+ * the lock is given back (`ata_owner_end`), since a drive still in an older
+ * command's data phase would move this one's bytes to that one's sectors.
  */
 static int ata_dma_transfer(struct ata_drive *d, uint64_t lba, uint32_t count, const void *src,
                             void *dst)
@@ -952,10 +962,9 @@ static int ata_dma_transfer(struct ata_drive *d, uint64_t lba, uint32_t count, c
     ch->prd.phys = (uint32_t)virt_to_phys(ch->bounce);
     ch->prd.bytes = (uint16_t)bytes;
     ch->prd.flags = ATA_PRD_EOT;
-    if (ata_wait_idle(ch, 0) != 0) {
+    if (ata_lock_idle(ch, &flags) != 0) {
         return ata_give_up(ch, 0);
     }
-    flags = spin_lock_irqsave(&ch->lock);
     ata_io->out8(ch->bm + ATA_BM_CMD, 0);
     ata_io->out8(ch->bm + ATA_BM_STATUS, ATA_BM_ERROR | ATA_BM_INTR);
     ata_io->out32(ch->bm + ATA_BM_PRD, (uint32_t)virt_to_phys(&ch->prd));
@@ -973,12 +982,7 @@ static int ata_dma_transfer(struct ata_drive *d, uint64_t lba, uint32_t count, c
     status = ata_io->in8(ch->bm + ATA_BM_STATUS);
     ata_io->out8(ch->bm + ATA_BM_CMD, 0);
     ata_io->out8(ch->bm + ATA_BM_STATUS, ATA_BM_ERROR | ATA_BM_INTR);
-    if (ch->error_seen || (status & ATA_BM_ERROR)) {
-        rc = -EIO;
-    }
-    if (rc != 0) {
-        rc = ata_give_up(ch, 1);
-    }
+    rc = ata_owner_end(ch, (status & ATA_BM_ERROR) ? -EIO : rc);
     spin_unlock_irqrestore(&ch->lock, flags);
     if (rc != 0) {
         return rc;
@@ -1084,12 +1088,11 @@ static int ata_flush_issue(struct ata_drive *d)
 }
 
 /**
- * Flush `d`'s cache, behind any command on its channel: the owner (`owned`)
- * waits for the idle drive and for the flush without the channel's lock,
- * and issues it under the lock; a caller without the channel waits for the
- * idle drive as a data port sequence does (`ata_lock_idle`) and holds the
- * lock from there to the flush's end. Returns 0, `-EIO`, or `-EPERM` when
- * the disk policy does not allow the flush.
+ * Flush `d`'s cache, behind any command on its channel, once the drive is
+ * found idle (`ata_lock_idle`): the owner (`owned`) lets the channel's lock go
+ * for the wait and judges the end as a DMA command's (`ata_owner_end`); a
+ * caller without the channel holds the lock to the flush's end. Returns 0,
+ * `-EIO`, or `-EPERM` when the disk policy does not allow the flush.
  */
 static int ata_flush_on(struct ata_drive *d, int owned)
 {
@@ -1098,16 +1101,20 @@ static int ata_flush_on(struct ata_drive *d, int owned)
     int rc;
 
     if (owned) {
-        if (ata_wait_idle(ch, 0) != 0) {
+        if (ata_lock_idle(ch, &flags) != 0) {
             return ata_give_up(ch, 0);
         }
-        flags = ata_lock(ch);
+        ch->error_seen = 0;
         rc = ata_flush_issue(d);
         ata_unlock(ch, flags);
         if (rc != 0) {
             return rc;
         }
-        return ata_wait_irq(ch) != 0 ? ata_give_up(ch, 0) : 0;
+        rc = ata_wait_irq(ch);
+        flags = ata_lock(ch);
+        rc = ata_owner_end(ch, rc);
+        ata_unlock(ch, flags);
+        return rc;
     }
     if (ata_lock_idle(ch, &flags) != 0) {
         return -EIO;

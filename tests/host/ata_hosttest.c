@@ -888,6 +888,25 @@ static void three_ticks_while_asleep(void)
     tick(3);
 }
 
+/** The other process: a page fault's read of a drive that never answers it,
+ *  which gives its command up, once the owner's DMA has ended. */
+static void polled_read_never_answered(void)
+{
+    int was_masked = masked;
+    int was_in_syscall = in_syscall;
+
+    while (phase != IDLE) {
+        model_advance();
+    }
+    masked = 1;
+    in_syscall = 0;
+    answer_after = -1;
+    polled_rc = ata_read(&drives[0].dev, 200, 1, polled_buf);
+    answer_after = 2;
+    masked = was_masked;
+    in_syscall = was_in_syscall;
+}
+
 /** One tick and a call, then two ticks the tick has not counted when the
  *  owner wakes. */
 static void ticks_left_at_wake(void)
@@ -1063,13 +1082,14 @@ static int bytes_equal(const uint8_t *a, const uint8_t *b, uint32_t count);
  * Check that a command given up is out of the drive before the next: after a
  * DMA write that was still running at thirty seconds, a write elsewhere
  * reaches its own sectors and none of the first one's; after a flush and a
- * data-port read that never ended, the next read returns its sectors; and a
- * command the drive itself failed, or one that another caller waits for and
- * did not issue, makes no reset.
+ * data-port read that never ended, the next read returns its sectors; the
+ * owner's next command waits for the end of a reset that another caller made;
+ * and a command the drive itself failed, or one that another caller waits for
+ * and did not issue, makes no reset.
  */
 static void give_up_rows(struct ata_drive *d)
 {
-    static uint8_t first[8 * SECTOR], second[8 * SECTOR];
+    static uint8_t first[8 * SECTOR], second[8 * SECTOR], wide_buf[72 * SECTOR];
     int rc;
 
     k_memset(first, 0xA1, sizeof(first));
@@ -1111,6 +1131,15 @@ static void give_up_rows(struct ata_drive *d)
     dma_fails = 1;
     rc = ata_read(&d->dev, 100, 8, owner_buf);
     CHECK(rc == -EIO && resets == 0, "a DMA the drive failed itself makes no reset");
+
+    model_reset(2);
+    dma_on_reads = 0;
+    on_sleep = polled_read_never_answered;
+    rc = ata_read(&d->dev, 100, 72, wide_buf);
+    CHECK(rc == 0 && polled_rc == -EIO && resets == 1,
+          "a polled read given up between the owner's two commands leaves both to succeed");
+    CHECK(refused == 0 && sector_is(wide_buf, 100) && sector_is(wide_buf + 71 * SECTOR, 171),
+          "and the owner's second waits for the reset to end");
 
     model_reset(2);
     dma_on_reads = 0;
@@ -1313,12 +1342,35 @@ static void identify_rows(void)
           "bit 12 of word 106 without its valid bit says nothing of the sector");
 }
 
+/**
+ * Check that a flush the drive failed is the owner's failure although a polled
+ * read ran before the owner woke, whose command clears the drive's error bits,
+ * and that the next flush succeeds.
+ */
+static void failed_flush_rows(struct ata_drive *d)
+{
+    int rc;
+
+    model_reset(2);
+    flush_fails = 1;
+    on_sleep = polled_read_while_owner_sleeps;
+    polled_rc = -1;
+    rc = ata_flush_now(&d->dev);
+    CHECK(rc == -EIO, "a failed flush is reported failed although a polled command followed it");
+    CHECK(polled_rc == 0 && sector_is(polled_buf, 200) && resets == 0,
+          "and the polled read inside it still succeeds");
+    model_reset(2);
+    rc = ata_flush_now(&d->dev);
+    CHECK(rc == 0, "and the next flush succeeds");
+}
+
 /** Run the rows that follow the numbered ones of `main`, in order. */
 static void later_rows(struct ata_drive *d)
 {
     identify_rows();
     wait_bound_rows(d);
     give_up_rows(d);
+    failed_flush_rows(d);
     wait_tick_rows(d);
     write_rate_rows(d);
     durability_rows(d);
@@ -1357,8 +1409,9 @@ static void later_rows(struct ata_drive *d)
  *    three of them counted by one call, are four in `disk-wait-ticks`.
  *
  * Then the rows of IDENTIFY, of the sleeping wait's bound, of a command
- * given up, of the write rate and of durability, of the paths that find the
- * channel's lock held, and of the interrupt's registration.
+ * given up, of a failed flush, of the write rate and of durability, of the
+ * paths that find the channel's lock held, and of the interrupt's
+ * registration.
  */
 int main(void)
 {
