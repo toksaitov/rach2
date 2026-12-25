@@ -5,7 +5,7 @@
   "cases": [
     {
       "case_id": "machine.datapart.keep",
-      "behavior": "a new install with a root of 96 MiB makes the data partition after it, and a file on it is kept across an update of the root with its entry unchanged; a broken root image armed with bootctl rootimage is refused and the boot after it takes the installed root, a good one boots once from the data partition with the partition at /data, where each mount has one number and a path from the root reads and writes the image's file and not the partition's of the same name, and a disk installed whole gains the data partition from rach2-install --data, run twice, and boots",
+      "behavior": "a new install with a root of 96 MiB makes the data partition after it, and a file on it is kept across an update of the root with its entry unchanged; a broken root image armed with bootctl rootimage is refused and the boot after it takes the installed root, a good one boots once from the data partition with the partition at /data, where each mount has one number and a path from the root reads and writes the image's file and not the partition's of the same name, and a disk installed whole gains the data partition from rach2-install --data, whose later runs keep it, and boots",
       "units": ["datapart", "`utils/rach2-install`'s data partition, its root size question and `--data`", "`utils/diskctl.c`'s `data`", "`utils/bootctl.c`'s `rootimage`", "`rach2.rootimage=` in `rach2/kernel.c`", "`vfs_root_over_image` in `rach2/sys/fs/vfs.c`"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
@@ -21,7 +21,7 @@
         {"step_id": "arm-good", "stage": "execute", "does": "boot the disk and arm the good trial root", "machine": "installed"},
         {"step_id": "good", "stage": "execute", "does": "boot the disk into the trial root and read its line, its mounts and their numbers, the file of one name that the image and the partition have, and bootctl's status", "machine": "installed"},
         {"step_id": "once", "stage": "execute", "does": "boot the disk, log in to the installed root again and power off", "machine": "installed"},
-        {"step_id": "room", "stage": "execute", "does": "boot the stick beside the spare disk, install with the root grown whole, and run rach2-install --data twice", "machine": "room"},
+        {"step_id": "room", "stage": "execute", "does": "boot the stick beside the spare disk, install with the root grown whole, and run rach2-install --data three times, the last after a file and a torn superblock on the data partition", "machine": "room"},
         {"step_id": "room-boots", "stage": "execute", "does": "boot the spare disk and write a file on its data partition", "machine": "room-installed"}
       ],
       "machines": [
@@ -40,7 +40,7 @@
         {"assertion_id": "armed-good", "checks": "bootctl rootimage arms the good image", "source": "scenario"},
         {"assertion_id": "trial-boots", "checks": "the next boot logs in to the image's root with the image's password, its line has rach2.slot=trialroot, a loop device is its root and the data partition is at /data, the number that a descriptor of each gives is that of its line in /proc/self/mountinfo, a file made, read, written and removed by its path from the root after a look at the partition's of the same name is the image's and leaves the partition's as it was, a file that the partition alone has is not found there, and bootctl says it booted trialroot", "source": "scenario"},
         {"assertion_id": "trial-once", "checks": "the boot after it starts the installed root from the candidate's line again", "source": "scenario"},
-        {"assertion_id": "room-made", "checks": "a disk installed with the root grown whole has no entry 6; rach2-install --data shrinks the root to 96 MiB and makes the data partition and its file system, a second run finds each step done, and both file systems check clean", "source": "scenario"},
+        {"assertion_id": "room-made", "checks": "a disk installed with the root grown whole has no entry 6; rach2-install --data shrinks the root to 96 MiB and makes the data partition and its file system, a second run finds each step done, a third one mends the data partition's torn superblock and keeps its file, and both file systems check clean", "source": "scenario"},
         {"assertion_id": "room-boots", "checks": "the disk boots its shrunk root, init mounts its data partition at /data by /etc/fstab, and it takes a file", "source": "scenario"}
       ],
       "branches": [],

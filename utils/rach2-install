@@ -2747,19 +2747,31 @@ data_start() { # data_start N ENTRY WANT
 
 # Makes entry 6 of disk N the data partition from sector START to the next
 # partition or the table's end, with `diskctl data`, and its file system, of
-# the type --data-type gives or else ext4, labelled `Rach2 data`, unless it has one that
-# checks, which a run stopped after mke2fs leaves. Nothing of the disk may be
-# mounted. `-T huge` gives an inode to each 64 KiB, which a volume of large
-# files and caches needs, and keeps the inode tables mke2fs writes to a quarter
-# of its default's. A failure ends the run.
+# the type --data-type gives or else ext4, labelled `Rach2 data`, unless it has
+# one already. Nothing of the disk may be mounted. `-T huge` gives an inode to
+# each 64 KiB, which a volume of large files and caches needs, and keeps the
+# inode tables mke2fs writes to a quarter of its default's. A failure ends the
+# run.
+#
+# With --data the disk is a machine's, and a file system in entry 6 may be in
+# use: it is checked and mended as the root is, and one that this does not mend
+# ends the run, so that nothing is ever made over it. A new install erases the
+# disk, and keeps only one that checks, which a run stopped after mke2fs leaves.
 make_data() { # make_data N START
     diskctl data "/dev/disk$1" "$2" ||
         die "the data partition was not made in /dev/disk$1's table"
     [ -e "/dev/disk$1p6" ] || die "/dev/disk$1p6 did not appear after the table was read"
-    if [ "$(dd if="/dev/disk$1p6" bs=1 skip=1080 count=2 2>/dev/null | od -An -tx1 | tr -d ' \n')" = 53ef ] &&
-        e2fsck -fn "/dev/disk$1p6" > /dev/null 2>&1; then
-        say "/dev/disk$1p6 has its file system already"
-        return 0
+    if [ "$(dd if="/dev/disk$1p6" bs=1 skip=1080 count=2 2>/dev/null | od -An -tx1 | tr -d ' \n')" = 53ef ]; then
+        if [ -n "$data_disk" ]; then
+            say "checking the file system that /dev/disk$1p6 has"
+            e2fsck -fp "/dev/disk$1p6"
+            [ $? -le 1 ] ||
+                die "/dev/disk$1p6 did not check clean, and nothing was made over it; run e2fsck -f on it first"
+        fi
+        if [ -n "$data_disk" ] || e2fsck -fn "/dev/disk$1p6" > /dev/null 2>&1; then
+            say "/dev/disk$1p6 has its file system already"
+            return 0
+        fi
     fi
     say "making the data partition's file system on /dev/disk$1p6, ${data_type:-ext4}"
     mke2fs -q -t "${data_type:-ext4}" -T huge -L "Rach2 data" "/dev/disk$1p6" ||

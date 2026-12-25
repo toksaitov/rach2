@@ -918,7 +918,11 @@ at
 is not moved, an entry already that length is not written, and an entry 6
 named
 .Ql Rach2 data
-whose file system checks is kept.
+is kept with its file system, which is checked with
+.Ql e2fsck -fp
+as the root is.
+One that this does not mend ends the run with nothing made over it:
+.Dl rach2-install: /dev/diskNp6 did not check clean, and nothing was made over it; run e2fsck -f on it first
 .Pp
 With
 .Fl -slots Ar DISK ,

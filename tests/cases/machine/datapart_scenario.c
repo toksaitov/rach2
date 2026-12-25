@@ -229,9 +229,33 @@ static void boot_good(struct drive *d, struct etude_case *c, const char *passwor
 }
 
 /**
+ * Put a file on the data partition, give its superblock a mount count that its
+ * checksum does not cover, as a power cut between the two sectors of its write
+ * leaves one, and run `rach2-install --data` again: it mends the volume and
+ * makes none over it, and the file is there.
+ */
+static void room_kept(struct drive *d)
+{
+    drive_send(d, "%s",
+               "mkdir -p /d && mount -t ext4 /dev/disk0p6 /d && echo kept-by-the-run > /d/kept && "
+               "umount /d && dd if=/dev/disk0p6 of=/tmp/sb bs=512 skip=2 count=1 && "
+               "printf '\\007' | dd of=/tmp/sb bs=1 seek=52 conv=notrunc && "
+               "dd if=/tmp/sb of=/dev/disk0p6 bs=512 seek=2 conv=notrunc && sync && "
+               "{ /sbin/e2fsck -fn /dev/disk0p6 > /dev/null 2>&1 || echo SUPER\"\"TORN; }");
+    drive_expect(d, "SUPERTORN");
+    drive_send(d, "rach2-install --data /dev/disk0 %s; echo THIRD=$?", DATA_ROOT);
+    drive_expect(d, "checking the file system that /dev/disk0p6 has");
+    drive_expect(d, "has its file system already");
+    drive_expect(d, "THIRD=0");
+    drive_send(d, "%s", "mount -t ext4 -o ro /dev/disk0p6 /d && cat /d/kept && umount /d");
+    drive_expect(d, "kept-by-the-run");
+}
+
+/**
  * Install onto the spare disk with the root grown whole, then make room for
  * the data partition with `rach2-install --data`, twice, the second run
- * finding each step done.
+ * finding each step done, and once more over a volume that waits for a check
+ * (`room_kept`).
  */
 static void make_room(struct drive *d, struct etude_case *c)
 {
@@ -251,6 +275,7 @@ static void make_room(struct drive *d, struct etude_case *c)
     drive_expect(d, "entry 6 is the data partition already");
     drive_expect(d, "has its file system already");
     drive_expect(d, "AGAIN=0");
+    room_kept(d);
     drive_send(d, "%s",
                "/sbin/e2fsck -fn /dev/disk0p3 > /dev/null && /sbin/e2fsck -fn /dev/disk0p6 > "
                "/dev/null && echo BOTH\"\"CLEAN");
