@@ -218,6 +218,10 @@ static int kept_apart(void)
  * two. */
 enum { LOST_LAST, LOST_OPEN, LOST_OVER, LOST_ONE };
 
+extern long kheap_host_fail_in; /* compat/kheap_host.c */
+static long kept_refuse; /* the allocation that fails while `kept_lost_row` takes the name, or 0 */
+static int kept_refused; /* whether the operation came to it */
+
 /** Whether "/a/x" is there and leads to the file that had the name or to the
  * one renamed over it, whole. */
 static int kept_over(void)
@@ -258,14 +262,17 @@ static int kept_lost_files(void *a, void *b, uint32_t bytes, int how)
  * `pending` a byte written to it waits in the file-write batch meanwhile and a
  * description has it open, and before the sync comes an fsync of the file
  * beside it in the inode table, of which the mode alone has changed: it writes
- * nothing before the table block that would have the disk flushed. No state
- * has the name on a file cut short, on an inode freed or on one whose count is
- * below its names.
+ * nothing before the table block that would have the disk flushed. With
+ * `kept_refuse` that allocation of the operation fails, which may fail the
+ * operation, and the file, open meanwhile, is fsynced and closed before that.
+ * No state has the name on a file cut short, on an inode freed or on one whose
+ * count is below its names.
  */
 static void kept_lost_row(uint32_t bytes, int how, int pending, const char *what)
 {
     void *a = 0, *b = 0, *f = 0, *g = 0, *h = 0, *y = 0;
     struct vfs_stat st;
+    uint32_t freed = 0;
     int rc, err;
 
     kept_bytes = bytes;
@@ -277,24 +284,31 @@ static void kept_lost_row(uint32_t bytes, int how, int pending, const char *what
         y = rc == 0 ? walk("/a/y", &err) : 0;
         rc = y ? newname_fsync(y) : -EINVAL; /* so that a rename of it waits for nothing */
         g = rc == 0 ? walk("/b/log", &err) : 0;
-        f = g && (pending || how == LOST_OPEN) ? walk("/a/x", &err) : 0;
+        f = g && (pending || kept_refuse || how == LOST_OPEN) ? walk("/a/x", &err) : 0;
         rc = f ? OPS->open(&mnt, f, 1, &h) : rc;
+        if (rc == 0 && kept_refuse) {
+            (void)bcache_shrink(bcache_resident(), 0, &freed); /* no buffer has room for waits */
+        }
         check(g && rc == 0 && newname_capture(), "a file on the medium, about to lose a name");
         if (pending) {
             check(h && OPS->write(&mnt, h, kept_data(), 1, 0) == 1 &&
                       ext2_writeback_holds(ext2_em_of(&mnt), f),
                   "a byte written to it waits in the batch");
         }
+        kheap_host_fail_in = kept_refuse;
         rc = !g                 ? -EINVAL
              : how == LOST_OVER ? OPS->rename(&mnt, a, "y", a, "x")
                                 : OPS->unlink(&mnt, a, "x");
-        check(rc == 0, "the name goes");
+        kept_refused = kept_refuse != 0 && kheap_host_fail_in == 0;
+        kheap_host_fail_in = 0;
+        check(rc == 0 || (kept_refused && rc == -ENOMEM), "the name goes");
+        check(!kept_refuse || newname_fsync(f) == 0, "the open file is fsynced");
         if (h && !pending) {
             OPS->release(&mnt, h);
             newname_put_dir(f);
             f = h = 0;
         }
-        if (pending) {
+        if (pending || kept_refuse) {
             memset(&st, 0, sizeof(st));
             st.mode = 0600;
             check(g && OPS->setattr(&mnt, g, VFS_SET_MODE, &st) == 0 && newname_fsync(g) == 0,
@@ -314,6 +328,17 @@ static void kept_lost_row(uint32_t bytes, int how, int pending, const char *what
     newname_freed = 0;
 }
 
+/** `kept_lost_row` of a file of one block that loses its name as `how` says,
+ * once for each allocation the operation makes, which fails. */
+static void kept_refused_rows(int how, const char *what)
+{
+    kept_refused = 1;
+    for (kept_refuse = 1; kept_refused; kept_refuse++) {
+        kept_lost_row(4096, how, 0, what);
+    }
+    kept_refuse = 0;
+}
+
 /** The rows of a name that goes from a file with a pointer block, and from one
  * the file-write batch holds. */
 static void kept_lost_rows(void)
@@ -325,6 +350,7 @@ static void kept_lost_rows(void)
     kept_lost_row(4096, LOST_OPEN, 1, "a file with a write in the batch is removed whole");
     kept_lost_row(4096, LOST_OVER, 1, "and replaced whole while the batch has a write");
     kept_lost_row(4096, LOST_ONE, 1, "and keeps a count for each name it has");
+    kept_refused_rows(LOST_OVER, "and replaced whole though an allocation fails");
 }
 
 /**

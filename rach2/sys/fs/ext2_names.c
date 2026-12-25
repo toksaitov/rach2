@@ -567,6 +567,22 @@ static int child_unlinked(struct ext2_mount *em, struct ext2_node *c)
 }
 
 /**
+ * Put the removal of a name of directory `d`, whose lock the caller holds, on
+ * the medium when a store that was to follow it `failed`, on a mount that
+ * writes back: the node keeps its mark, and its next store comes when the
+ * operation and its orders have ended, so that a lower count or a cleared inode
+ * could otherwise reach the medium ahead of the removal. One kept back is
+ * written first (`ext2_removal_settle`). A failure here is a failed write's or
+ * flush's, after which the mount writes nothing.
+ */
+static void removal_secure(struct ext2_mount *em, const struct ext2_node *d, int failed)
+{
+    if (failed && !ext2_em_strict(em) && ext2_removal_settle(em, d->ino) == 0) {
+        (void)bcache_flush(em->dev);
+    }
+}
+
+/**
  * Lower the link count of node `c`, whose lock the caller holds and one of
  * whose names a change of an entry on the device has just removed: the
  * inode freed, or stored with its count of 0, when no name is left
@@ -574,7 +590,8 @@ static int child_unlinked(struct ext2_mount *em, struct ext2_node *c)
  * operation has happened once the entry is gone, so nothing here fails it,
  * as Linux's `ext2_unlink` answers for the entry alone (fs/ext2/namei.c:
  * 284-287): a store that fails keeps the node's mark, which its next store
- * settles, at its last put at the latest, and a free that fails is made
+ * settles, at its last put at the latest, and for which the caller puts the
+ * removal on the medium (`removal_secure`), and a free that fails is made
  * again at the last put, which logs one that fails there. Either failure
  * was reported where it arose or is a device's. An inode with no name left
  * goes once the removals of its other names are written, which may have been
@@ -909,15 +926,14 @@ int ext2_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
  * (`names_commit`), unless the device never had it (`ext2_name_noted`). The
  * removal is kept back in the cache (`removal_keep`), the last name's too where
  * the free may follow it (`ext2_free_follows`), but for a file the file-write
- * batch holds, which is drained before the count falls. Once the
- * entry is gone the call has happened, and a failed store of the times or of
- * the count fails nothing (`child_drop_link`); that of a count to follow a
- * removal kept back has the removal put on the medium instead. The batch is
- * drained first. With a journal none of this order is needed: `remove_logged`
- * makes all the changes in one handle, and the inode goes at its last put. The
- * caller holds the directory's lock. 0, 1 with nothing changed and the inode's
- * node in `*held` for the caller to lock (`child_take`), -ENOENT, -EISDIR,
- * -EROFS, or -errno.
+ * batch holds, which is drained before the count falls. Once the entry is gone
+ * the call has happened, and a failed store of the times or of the count fails
+ * nothing (`child_drop_link`); that of the count has the removal put on the
+ * medium (`removal_secure`). A strict mount drains the batch first. With a
+ * journal none of this order is needed: `remove_logged` makes all the changes
+ * in one handle, and the inode goes at its last put. The caller holds the
+ * directory's lock. 0, 1 with nothing changed and the inode's node in `*held`
+ * for the caller to lock (`child_take`), -ENOENT, -EISDIR, -EROFS, or -errno.
  */
 int ext2_unlink(struct vfs_mount *mnt, void *dir, const char *name, struct ext2_node **held)
 {
@@ -966,9 +982,7 @@ int ext2_unlink(struct vfs_mount *mnt, void *dir, const char *name, struct ext2_
         ext2_stamp(d, T_MTIME | T_CTIME);
         (void)ext2_inode_times_later(em, d);
         child_drop_link(em, n, keep);
-        if (keep && n->unstored && ext2_removal_settle(em, d->ino) == 0) {
-            (void)bcache_flush(em->dev);
-        }
+        removal_secure(em, d, n->unstored);
     }
     ext2_child_give(em, n);
     return rc;
@@ -1097,14 +1111,15 @@ int ext2_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
  * does; nothing can be added to it, and a listing of it is -ENOENT, as on
  * Linux. Once the entry is gone the call has happened, and a failed store
  * of the parent or the free of the inode fails nothing (`dir_lose_parent`,
- * `child_unlinked`). A name the device has never had goes in the cache
- * alone (`ext2_dir_remove_new`), and the removal of any other is kept back
- * there where the free may follow it (`ext2_free_follows`), once the removals
- * kept back from the directory itself are written. The batch is drained first.
- * With a journal `remove_logged` makes the changes in one handle, and the inode
- * goes at its last put. The caller holds the parent's lock. 0, 1 with nothing
- * changed and the directory's node in `*held` for the caller to lock
- * (`child_take`), -ENOENT, -ENOTDIR, -ENOTEMPTY, -EROFS, or -errno.
+ * `child_unlinked`, `removal_secure`). A name the device has never had goes in
+ * the cache alone (`ext2_dir_remove_new`), and the removal of any other is kept
+ * back there where the free may follow it (`ext2_free_follows`), once the
+ * removals kept back from the directory itself are written. A strict mount
+ * drains the batch first. With a journal `remove_logged` makes the changes in
+ * one handle, and the inode goes at its last put. The caller holds the parent's
+ * lock. 0, 1 with nothing changed and the directory's node in `*held` for the
+ * caller to lock (`child_take`), -ENOENT, -ENOTDIR, -ENOTEMPTY, -EROFS, or
+ * -errno.
  */
 int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name, struct ext2_node **held)
 {
@@ -1156,9 +1171,7 @@ int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name, struct ext2_n
         ext2_node_unlinked_set(c, 1);
         dir_lose_parent(em, d, 1);
         (void)child_unlinked(em, c);
-        if (keep && (d->unstored || c->unstored) && ext2_removal_settle(em, d->ino) == 0) {
-            (void)bcache_flush(em->dev);
-        }
+        removal_secure(em, d, d->unstored || c->unstored);
     }
     ext2_child_give(em, c);
     return rc;
@@ -1426,10 +1439,11 @@ struct ext2_rename_names {
  * and the old parent's falls by one, as Linux's `ext2_rename` leaves `new_dir`
  * with a target and drops `old_dir` (fs/ext2/namei.c:354-396). A failed store
  * of a count or of times after an entry change is on the device fails nothing:
- * the node keeps its mark, which its next store settles. 0, -ENOENT, -EMLINK
- * when the parents differ, there is no victim and the new parent's count would
- * pass 65000, as Linux tests it only when the new name is no directory
- * (fs/namei.c:5090-5093), or -errno.
+ * the node keeps its mark, which its next store settles, and the change goes on
+ * the medium (`removal_secure`). 0, -ENOENT, -EMLINK when the parents differ,
+ * there is no victim and the new parent's count would pass 65000, as Linux
+ * tests it only when the new name is no directory (fs/namei.c:5090-5093), or
+ * -errno.
  */
 static int rename_dir(const struct ext2_rename_names *r, struct ext2_node *n,
                       struct ext2_node *victim, const struct ext2_scan *nsc, uint32_t nat,
@@ -1460,6 +1474,7 @@ static int rename_dir(const struct ext2_rename_names *r, struct ext2_node *n,
         ext2_node_unlinked_set(victim, 1);
         dir_lose_parent(em, nd, 1);
         (void)child_unlinked(em, victim);
+        removal_secure(em, nd, nd->unstored || victim->unstored);
     }
     rc = od != nd ? ext2_path_commit(em, nd) : 0;
     if (rc == 0) {
@@ -1490,6 +1505,7 @@ static int rename_dir(const struct ext2_rename_names *r, struct ext2_node *n,
     rc = ext2_dir_remove_at(em, od, oat, oprev, &osc, 0);
     if (rc == 0) {
         dir_lose_parent(em, od, od != nd);
+        removal_secure(em, od, od->unstored);
     }
     return rc;
 }
@@ -1524,8 +1540,8 @@ static int moved_order(struct ext2_mount *em, struct ext2_node *d)
  * the new entry is ordered before the removal, as for a move between
  * directories. A failed store of a count or of times after an entry change is
  * on the device fails nothing: the node keeps its mark, which its next store
- * settles, so a rename whose entries both changed succeeds. 0,
- * -ENOENT, or -errno.
+ * settles, and for a count the change goes on the medium (`removal_secure`), so
+ * a rename whose entries both changed succeeds. 0, -ENOENT, or -errno.
  */
 static int rename_file(const struct ext2_rename_names *r, struct ext2_node *n,
                        struct ext2_node *victim, const struct ext2_scan *nsc, uint32_t nat)
@@ -1557,6 +1573,7 @@ static int rename_file(const struct ext2_rename_names *r, struct ext2_node *n,
     }
     if (victim) {
         child_drop_link(em, victim, 0);
+        removal_secure(em, nd, victim->unstored);
     }
     rc = od != nd ? ext2_path_commit(em, nd) : 0;
     if (rc != 0) {
@@ -1580,6 +1597,7 @@ static int rename_file(const struct ext2_rename_names *r, struct ext2_node *n,
     }
     ext2_node_nlink_set(n, n->nlink - 1);
     (void)ext2_inode_store(em, n);
+    removal_secure(em, od, n->unstored);
     ext2_stamp(od, T_MTIME | T_CTIME);
     (void)ext2_inode_store(em, od);
     if (od != nd) {
