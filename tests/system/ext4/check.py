@@ -31,7 +31,10 @@ for them all; or rach2-FS-mounts, in which it fails one request after the
 other of the mounts of a volume that was cut, and of their ends; or FS-turns,
 FS being ext2 too, in which Linux and Rach2 write one volume TURNS times each,
 one after the other: each checks what is there before it changes it, and after
-each the host reads every file and e2fsck -fn is clean; or FS-trees and
+each the host reads every file and e2fsck -fn is clean; or FS-pulled, FS
+being ext3 or ext4, in which they do so and each turn ends with a pulled plug,
+so that each replays the journal of the other: what it then finds must be what
+e2fsprogs' replay of the same cut leaves; or FS-trees and
 rach2-FS-trees, in which Linux or Rach2 fills, cuts and empties the volumes of
 trees.py, or those that --only names, and both must see the same on them each
 time, FS-crowd, with a directory of 65,301 others, and FS-wide, on a volume of
@@ -64,6 +67,7 @@ build/x86_64/ext4/replay`, and where Rach2 writes Rach2's kernel, or that of
 """
 
 import os
+import random
 import re
 import shutil
 import signal
@@ -79,6 +83,7 @@ sys.path.insert(1, os.path.join(os.path.dirname(HERE), "ext2cut"))
 import cuts  # noqa: E402  pylint: disable=wrong-import-position
 import damage  # noqa: E402  pylint: disable=wrong-import-position
 import disk as failing  # noqa: E402  pylint: disable=wrong-import-position
+import journal  # noqa: E402  pylint: disable=wrong-import-position
 import replay  # noqa: E402  pylint: disable=wrong-import-position
 import trees  # noqa: E402  pylint: disable=wrong-import-position
 import volume  # noqa: E402  pylint: disable=wrong-import-position
@@ -190,6 +195,11 @@ HAVE = 12
 # How often each system writes in FS-turns, and the files a turn of forced.c
 # makes.
 TURNS, EACH = 5, 240
+# What the cut of each two turns of FS-pulled, one of either system, leaves for
+# the next one, by cases.py's names, and the cuts of each turn that are judged
+# and thrown away beside it.
+PULLED = ("commit", "orphan", "half", "place", "part")
+PULLED_CUTS = 60
 # How often a case is run whose log does not show what it forces.
 TRIES = 4
 # The most cuts of a volume with a fault built in, which some dozen show.
@@ -519,6 +529,115 @@ def run_turns(name, work, how):
         print("  ext4: turn %d, %s: %d files whole" % (turn, writer, len(files)), flush=True)
 
 
+def pulled_words(fs, turn, writer, how):
+    """The kernel's words for turn `turn` of FS-pulled."""
+    return "cut.load=pulled cut.turn=%d cut.fs=%s cut.seed=%d%s%s" \
+        % (turn, fs, how["seed"] + turn, " quiet cut.linux" if writer == "linux" else "",
+           how["words"])
+
+
+def same_seen(said, want):
+    """Raise Failed unless the files and links of which the guest's lines
+    `said` tell before it changed anything are `want`, each (size, digest) by
+    its path."""
+    seen = told(said[:said.index("ext2cut: did pulled seen")])
+    faults = ["%s is %s, and %s after e2fsprogs' replay" % (p, seen.get(p), want.get(p))
+              for p in sorted(set(seen) | set(want)) if seen.get(p) != want.get(p)]
+    if faults:
+        raise Failed("it sees another volume than the cut left, %d faults, the first: %s"
+                     % (len(faults), faults[0]))
+
+
+def pull(work, how, state, seed, target):
+    """Choose a cut of the run in `work` that leaves `state`, judge it, and
+    make the volume it leaves at `target`. Return its files and links, each
+    (size, digest) by its path, and what the cut is in words; or None where the
+    log has no such cut."""
+    run = cuts.Run(work, seed)
+    for c, f, kept in run.check.left(state, random.Random(seed)):
+        judge_ = cuts.Judge(run, os.path.join(work, "part.0"),
+                            cuts.How(None if how["replay"] == "model" else how["replay"],
+                                     None, None))
+        try:
+            judge_.advance(f)
+            faults = judge_.judge(kept, c, deep=True)
+            if faults:
+                raise Failed("the cut at entry %d, flush at %d, kept %s: %s"
+                             % (c, f, kept, faults[0]))
+            reader = volume.Reader(judge_.files[0].map, volume.Volume(judge_.files[0].map),
+                                   zeroed=True)
+            files = {p: found[1:3] for p, found in reader.walk().items()}
+            for k in kept:
+                judge_.image.write(k)
+            img = judge_.image.map
+            writes = journal.Replay(img, volume.Volume(img), run.history.map).writes
+            bs = run.vol.bsize
+            owed = sum(1 for w in writes[:writes.index(None)]
+                       if img[w[0] * bs:(w[0] + 1) * bs] != w[1]) if writes else 0
+            if owed:
+                shutil.copyfile(judge_.image.path, target)
+                last = run.history.txs[run.history.last(f, kept)].seq
+                return files, "%s: transactions %d to %d to replay, %d blocks not in their " \
+                    "places, %d of %d writes since the flush kept" \
+                    % (state, run.check.tail(c), last, owed, len(kept), c - f - 1)
+        finally:
+            judge_.close()
+    return None
+
+
+def run_pulled(name, work, how):
+    """Run the case `name` of the turns that each end with a pulled plug in the
+    directory `work`; raise Failed on a fault. A turn whose log has no cut
+    that leaves what it must is taken again from the same volume."""
+    fs = parts(name)[1]
+    left = os.path.join(work, "left.img")
+    make_volume(left, fs, dict(SHAPE, old=1))
+    files = {}
+    for turn in range(1, 2 * TURNS + 1):
+        writer, state = "linux" if turn % 2 else "rach2", PULLED[(turn - 1) // 2]
+        seed = how["seed"] + turn
+        words = pulled_words(fs, turn, writer, how)
+        words += " cut.halves cut.rounds=2" if state == "half" else " " + OPS.split(" ", 1)[1]
+        part, after = os.path.join(work, "turn"), os.path.join(work, "after.img")
+        for _ in range(TRIES):
+            shutil.rmtree(part, ignore_errors=True)
+            os.mkdir(part)
+            with open(os.path.join(part, "case"), "w") as f:
+                f.write("%s: %s; old=1\n" % (name, words))
+            for image in ("base.img", "disk.img"):
+                shutil.copyfile(left, os.path.join(part, image))
+            try:
+                same_seen(boot(part, how, writer, words, SHAPE), files)
+                ext2cut.run(["e2fsck", "-fn", os.path.join(part, "disk.img")])
+                status, last = judge(part, dict(how, seed=seed), how["cuts"] or PULLED_CUTS)
+                if status != 0:
+                    raise Failed(last)
+                cut = pull(part, how, state, seed, after)
+            except Failed as why:
+                raise Failed("turn %d, %s: %s" % (turn, writer, why)) from why
+            if cut:
+                break
+            print("  ext4: turn %d, %s, taken again: no cut leaves the state %s"
+                  % (turn, writer, state), flush=True)
+        else:
+            raise Failed("void: turn %d, %s: no cut leaves the state %s" % (turn, writer, state))
+        files = cut[0]
+        os.rename(after, left)
+        print("  ext4: turn %d, %s: %d files and links; the plug pulled in the state %s"
+              % (turn, writer, len(files), cut[1]), flush=True)
+    # Both find the volume that the last turn left as it is.
+    for writer in ("linux", "rach2"):
+        shutil.rmtree(part)
+        os.mkdir(part)
+        shutil.copyfile(left, os.path.join(part, "disk.img"))
+        try:
+            same_seen(boot(part, how, writer, pulled_words(fs, 2 * TURNS + 1, writer, how) +
+                           " cut.look", SHAPE), files)
+            ext2cut.run(["e2fsck", "-fn", os.path.join(part, "disk.img")])
+        except Failed as why:
+            raise Failed("the last look, %s: %s" % (writer, why)) from why
+
+
 def run_case(name, work, how):
     """Run case `name` in the directory `work`; raise Failed on a fault."""
     if name.endswith("-faults"):
@@ -526,6 +645,9 @@ def run_case(name, work, how):
         return
     if name.endswith("-turns"):
         run_turns(name, work, how)
+        return
+    if name.endswith("-pulled"):
+        run_pulled(name, work, how)
         return
     if name.endswith(trees.CASES):
         trees.run_trees(name, work, how, boot_trees, ext2cut.run, Failed, UUID)
@@ -567,7 +689,7 @@ def names():
     broken = list(OURS) + ["mounts"] + ["fails-" + kind for kind in FAILS]
     ours = ["rach2-%s-%s" % (fs, load) for load in broken for fs in ("ext3", "ext4")
             if fs == "ext4" or load not in TREES]
-    turns = ["%s-turns" % fs for fs in FEATURES]
+    turns = ["%s-turns" % fs for fs in FEATURES] + ["ext3-pulled", "ext4-pulled"]
     grown = [who + "%s-trees" % fs for fs in trees.SHAPES for who in ("", "rach2-")]
     grown += ["ext4-crowd", "rach2-ext4-crowd", "ext4-wide", "rach2-ext4-wide",
               "rach2-ext4-damage"]
@@ -630,7 +752,7 @@ def main(argv):
     build, how["qemu"] = ext2cut.ARCHES[how["arch"]]
     how["rach2"] = [os.path.join(REPO, build, part) for part in RACH2]
     how["rach2"][0] = how["kernel"] or how["rach2"][0]
-    ours = any(a.startswith("rach2-") or a.endswith(("-turns",) + trees.CASES) for a in args)
+    ours = any(a.startswith("rach2-") or a.endswith(("-turns", "-pulled") + trees.CASES) for a in args)
     for path in how["linux"] + (how["rach2"] if ours else []) \
             + ([how["replay"]] if how["replay"] != "model" else []):
         if not os.path.isfile(path):
