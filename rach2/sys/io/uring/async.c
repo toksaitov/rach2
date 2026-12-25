@@ -119,11 +119,22 @@ static void pending_end(struct uring_pending *req)
     spin_unlock_irqrestore(&pending_lock, flags);
 }
 
+/** Mark the calling thread of the kernel as in a call, or with 0 as in none
+ * again: the close of a file may ask the disk for a block, and a disk that
+ * sleeps its caller takes no other thread. */
+static void in_call(uint32_t in)
+{
+    current_proc->in_syscall = in;
+    sched_mb();
+}
+
 /** `pending_end` as a work of `ends`. */
 static void end_work(struct work *end)
 {
+    in_call(1);
     pending_end(
         (struct uring_pending *)(void *)((char *)end - offsetof(struct uring_pending, end)));
+    in_call(0);
 }
 
 /** Drop a hold of `req`. The last waits out any wake callback and ends the
@@ -263,7 +274,8 @@ static void work_scan(struct poll_deadline *next)
 }
 
 /** Complete what is ready, then sleep until a target wakes the worker or its
- * oldest timeout expires. */
+ * oldest timeout expires. The worker may be the last to let go of a FUSE
+ * connection, and so of the files its daemon gave it. */
 static void worker_main(void)
 {
     struct poll_deadline next;
@@ -271,7 +283,9 @@ static void worker_main(void)
     arch_irq_enable();
     for (;;) {
         arch_atomic_xchg(&due, 0);
+        in_call(1);
         fuse_uring_reap();
+        in_call(0);
         next.set = 0;
         work_scan(&next);
         if (next.set) {
