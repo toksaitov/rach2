@@ -557,12 +557,13 @@ int jbd2_commit_asked(struct jbd2 *j)
     return asked;
 }
 
-/** What the next turn does, under `j->lock`: nothing while one is made. */
+/** What the next turn does, under `j->lock`: nothing while one is made, or once
+ * the journal is being closed, whose caller does the rest. */
 static enum duty duty_next(const struct jbd2 *j)
 {
     const struct jbd2_commit *c = j->commit;
 
-    if (c->turning) {
+    if (c->turning || c->stop) {
         return DUTY_NONE;
     }
     if (j->error) {
@@ -710,7 +711,8 @@ static int thread_stopped(struct jbd2 *j)
 }
 
 /** The thread's service of one journal, until `jbd2_close`. It is marked as in
- * a call while it makes a turn, since a disk sleeps its caller only there. */
+ * a call while it makes a turn, since a disk sleeps its caller only there. Once
+ * `serving` is 0 the record may be gone. */
 static void thread_serve(struct work *work)
 {
     struct jbd2_commit *c =
@@ -732,6 +734,9 @@ static void thread_serve(struct work *work)
         (void)wq_wait_event_idle(&w.j->commit_wq, thread_called, &w);
         current_proc->wakeup_tick = 0;
     }
+    flags = spin_lock_irqsave(&w.j->lock);
+    c->serving = 0;
+    spin_unlock_irqrestore(&w.j->lock, flags);
 }
 
 /* The threads that serve no journal. */
@@ -1049,6 +1054,7 @@ int jbd2_open(const struct jbd2_setup *setup, struct jbd2 **out)
         journal_free(j);
         return rc;
     }
+    c->serving = 1;
     (void)work_queue(c->thread->queue, &c->work);
     *out = j;
     return 0;
@@ -1080,14 +1086,17 @@ static int thread_end(struct jbd2 *j)
     struct jbd2_commit *c = j->commit;
     uint32_t flags = spin_lock_irqsave(&j->lock);
     uint64_t cpus = 0;
-    int alone;
+    int alone, waited;
 
     c->stop = 1;
     wq_wake_all_deferred(&j->commit_wq, &cpus);
     spin_unlock_irqrestore(&j->lock, flags);
     sched_kick_cpus(cpus);
-    (void)work_cancel_wait(&c->work);
+    waited = work_cancel_wait(&c->work);
     flags = spin_lock_irqsave(&j->lock);
+    if (waited) {
+        c->serving = 0; /* no thread took it up */
+    }
     alone = !c->turning;
     spin_unlock_irqrestore(&j->lock, flags);
     return alone;
@@ -1096,7 +1105,8 @@ static int thread_end(struct jbd2 *j)
 int jbd2_close(struct jbd2 *j)
 {
     struct jbd2_commit *c = j->commit;
-    int rc;
+    uint32_t flags;
+    int rc, serving;
 
     if (!thread_end(j)) {
         jbd2_abort(j, -EIO);
@@ -1120,6 +1130,11 @@ int jbd2_close(struct jbd2 *j)
     commits_count(-1);
     (void)bcache_journal(j->dev, 0, 0);
     jbd2_log_close(j->log);
-    journal_free(j);
+    flags = spin_lock_irqsave(&j->lock);
+    serving = c->serving;
+    spin_unlock_irqrestore(&j->lock, flags);
+    if (!serving) { /* or it stays for the same reason */
+        journal_free(j);
+    }
     return rc;
 }

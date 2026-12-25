@@ -431,11 +431,12 @@ int work_queue(struct workq *queue, struct work *work)
 
 int work_cancel_wait(struct work *work)
 {
-    int i;
+    int i, waited = 0;
 
     for (i = 0; i < THREADS; i++) {
         if (queues[i].work == work && !fiber_live(i)) {
             queues[i].work = 0;
+            waited = 1;
         }
         while (scheduler && queues[i].work == work) {
             if (!step()) {
@@ -444,7 +445,7 @@ int work_cancel_wait(struct work *work)
             }
         }
     }
-    return 1;
+    return waited;
 }
 
 /* ---- a volume ---- */
@@ -2081,6 +2082,35 @@ static void boot_row(void)
     faults = 0;
 }
 
+static struct jbd2 *kept; /* the record of `off_row`, which nobody frees */
+
+/** The scheduler goes off while the thread sleeps between two turns, and comes
+ * back after the journal was closed. The close is a clean one, and the thread
+ * goes on in a record that is there and does nothing: the volume is gone. */
+static void off_row(void)
+{
+    struct jbd2_handle h;
+    uint32_t i, busy = 1;
+
+    row = "off";
+    begin(&formats[6], 5, 0);
+    (void)start(V, &h, 1, 0);
+    (void)change(V, &h, 0, 0);
+    jbd2_stop(&h);
+    kept = V->j;
+    threads_run = scheduler = 0;
+    heap_kept += 2; /* the two parts of the record */
+    CHECK(end() == 0, "a close beside a sleeping thread");
+    threads_run = scheduler = 1;
+    while (busy && step()) {
+        for (i = busy = 0; i < THREADS; i++) {
+            busy += queues[i].work != 0;
+        }
+    }
+    CHECK(!busy && !((struct jbd2_commit *)kept->commit)->serving,
+          "the thread of a closed journal does not end");
+}
+
 /* ---- the random load ---- */
 
 static uint32_t calls; /* each process of the load makes */
@@ -2253,7 +2283,7 @@ static const struct {
     {"open", open_row},     {"boot", boot_row},      {"stacked", stacked_row},
     {"large", large_row},   {"flushes", flush_rows}, {"formats", format_rows},
     {"refuse", refuse_row}, {"wrap", wrap_row},      {"failures", fail_rows},
-    {"load", load_rows},    {"drop", drop_row},
+    {"load", load_rows},    {"drop", drop_row},      {"off", off_row}, /* the last */
 };
 
 int main(int argc, char **argv)

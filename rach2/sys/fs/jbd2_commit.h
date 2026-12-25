@@ -28,6 +28,8 @@ struct jbd2_commit {
     struct jbd2_thread *thread;
     struct work work;        /* the thread's service of `j` */
     int stop;                /* the thread is to end it; under `j->lock` */
+    int serving;             /* the thread has the record from `jbd2_open` until
+                                its service has ended; under `j->lock` */
     int turning;             /* a turn is under way; under `j->lock` */
     int noted;               /* the abort's error is in the superblock, or was tried */
     struct jbd2_super super; /* as the superblock was last written, or read */

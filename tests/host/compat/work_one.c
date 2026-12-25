@@ -53,6 +53,7 @@ void work_init_key(struct work *work, void (*fn)(struct work *work), const char 
 
 int work_queue(struct workq *queue, struct work *work)
 {
+    work->queue = queue;
     if (queue == &shared) {
         if (waits && waits != work) {
             k_panic("two works at once");
@@ -64,9 +65,10 @@ int work_queue(struct workq *queue, struct work *work)
 
 int work_cancel_wait(struct work *work)
 {
-    int waited = waits == work;
+    int waited = work->queue != 0;
 
-    waits = waited ? 0 : waits;
+    work->queue = 0;
+    waits = waits == work ? 0 : waits;
     return waited;
 }
 
@@ -91,6 +93,7 @@ void work_one_run(void)
 
     waits = 0;
     if (work) {
+        work->queue = 0;
         work->fn(work);
     }
 }

@@ -112,7 +112,7 @@ When a block that the running transaction has changed again is all that holds th
 
 ### Where no thread runs
 
-The kernel's works run only once the first program has started, and no longer when the scheduler is off. Whoever waits for the journal there makes the thread's turn himself (`jbd2_turn_here`). When the scheduler went off while the thread stood in the middle of a turn, or while a handle was open, nobody can end that, and the journal is aborted.
+The kernel's works run only once the first program has started, and no longer when the scheduler is off. Whoever waits for the journal there makes the thread's turn himself (`jbd2_turn_here`). When the scheduler went off while the thread stood in the middle of a turn, or while a handle was open, nobody can end that, and the journal is aborted. A thread that sleeps between two turns holds nothing up, and a close then commits and empties the journal as ever; but its record stays in memory (`serving`), since the thread reads it when it goes on.
 
 While it commits, the thread counts as the holder of a file's lock (`file_locks` in `process.h`). When it needs a buffer, the cache then does not write back a volume whose file is on this one, since that write would open a handle here and wait for the thread.
 

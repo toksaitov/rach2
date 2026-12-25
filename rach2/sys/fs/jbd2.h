@@ -345,8 +345,10 @@ struct jbd2_setup {
 int jbd2_open(const struct jbd2_setup *setup, struct jbd2 **out);
 
 /** End it: the last commit, every block in its place, a flush, the journal
- * empty, a flush. No handle is open and none will be. The record goes in every
- * case. 0, or the error that left the journal to be replayed. */
+ * empty, a flush. No handle is open and none will be. The caller uses the
+ * record no more. It goes in every case but one: when the scheduler went off
+ * with the thread in its service, the thread may go on one day and reads it. 0,
+ * or the error that left the journal to be replayed. */
 int jbd2_close(struct jbd2 *j);
 
 /** Ask for the commit of transaction `tid` and those before it, without a
