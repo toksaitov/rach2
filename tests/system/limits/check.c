@@ -922,8 +922,9 @@ static void wait_asleep(pid_t pid, const char *name, const char *what)
  * judged by what the scheduler counts: each sleeps in do_freezer_trap at
  * both ends, and its run time and its switches onto a processor do not
  * change. A process that is ready but has not yet run sleeps in no wait. A
- * signal may wake a parked process once to park again, so the interval
- * starts once each sleeps there. */
+ * signal may wake a parked process once to park again, and one that sleeps
+ * there by its wait may still be on its way off the processor, so the interval
+ * starts once each sleeps there and its run time stands still. */
 static void stays_frozen(const pid_t *pids, int n, const char *what)
 {
     long long ns[3], switches[3], ns_after, switches_after;
@@ -931,7 +932,13 @@ static void stays_frozen(const pid_t *pids, int n, const char *what)
 
     for (i = 0; i < n; i++) {
         wait_asleep(pids[i], "do_freezer_trap", what);
-        sched_counts(pids[i], &ns[i], &switches[i]);
+        sched_counts(pids[i], &ns_after, &switches_after);
+        do {
+            ns[i] = ns_after;
+            usleep(1000);
+            sched_counts(pids[i], &ns_after, &switches_after);
+        } while (ns_after != ns[i]);
+        switches[i] = switches_after;
     }
     usleep(50000);
     for (i = 0; i < n; i++) {
