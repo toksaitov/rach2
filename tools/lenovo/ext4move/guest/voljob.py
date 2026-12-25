@@ -196,19 +196,20 @@ def set_flags(path, keep, bits):
 
 
 def finish(new, names):
-    """Set from the list what rsync leaves: the flags, and the times of a
-    directory's reading, which its copying changed."""
+    """Set from the list what rsync leaves: the times of a directory's
+    reading, which its copying changed, and then the flags. A file with the
+    flag i or a takes no times any more, and may have a second name."""
     flags = {letter: bit for bit, letter in vollist.LETTERS.items()}
-    count = 0
+    top, count = os.fsencode(new), 0
     for row in vollist.rows(names):
-        path = os.path.join(os.fsencode(new), raw_name(row[0]))
         times = tuple(int(s) * 10**9 + int(ns) for s, ns in (row[n].split(".") for n in (6, 5)))
-        os.utime(path, ns=times, follow_symlinks=False)
+        os.utime(os.path.join(top, raw_name(row[0])), ns=times, follow_symlinks=False)
+    for row in vollist.rows(names):
         if row[8] == "-":
             continue
         letters, _, other = row[8].partition("+")
         bits = sum(flags[c] for c in letters) | int(other or "0", 16)
-        set_flags(path, vollist.OWN, bits)
+        set_flags(os.path.join(top, raw_name(row[0])), vollist.OWN, bits)
         count += 1
     say(f"set: the times, and the flags of {count} names")
 

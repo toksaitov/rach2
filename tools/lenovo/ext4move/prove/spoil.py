@@ -88,7 +88,8 @@ def run(_):
             raise voljob.Fault(f"{name}: {column} was spoiled, and the lists say {found.get(name)}")
     spoiled = {name for name, _, _ in SPOILS}
     beside = {name.rsplit("/", 1)[0] for name in spoiled}
-    beside |= {"/odd/holes/between", "/nixos/root.ext2"}  # its first name; not as the old one
+    beside |= {"/odd/holes/between", "/odd/flags/file-i-again"}  # the other names of two files
+    beside |= {"/nixos/root.ext2"}  # not as the old one
     if more := set(found) - spoiled - beside:
         raise voljob.Fault(f"the lists differ in what was not spoiled: {more}")
     voljob.say(f"spoiled: {json.dumps(found)}")
