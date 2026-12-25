@@ -1000,7 +1000,8 @@ $(IMAGES_DIR)/ext2-root.disk: $(DEMO_CREDS) krffs/manifests/os-real.manifest $(M
 # need, so only the cases' preparation asks for it. No case boots the volume
 # alone, so it is an intermediate file, removed once the disk holds it, whose
 # absence alone does not make the disk again; with the store's object a link
-# of the disk (tools/etude/Readme.md), a tree keeps one copy of the image.
+# of the disk (tools/etude/Readme.md), a tree keeps one copy of the image. The
+# volumes of the zoom, obs, steam, browser and assign disks below are the same.
 GNU_TEST_DISK = $(IMAGES_DIR)/gnu-test.disk
 .INTERMEDIATE: $(GNU_TEST_EXT2)
 $(GNU_TEST_DISK): $(GNU_TEST_EXT2) $(MKMBR)
@@ -2874,6 +2875,7 @@ $(ZOOM_TEST_EXT2): $(GNU_IMAGE_DEPS) $(GNU_ROOT_MANIFEST_DEPS) $(GNU_APPS_ALL_ST
 	RACH2_ARCH=$(ARCH) $(GNU_DESKTOP_ENV) GNU_APPS="$(GNU_APPS_ALL)" \
 	    GNU_DESKTOPS=$(if $(GNU_DESKTOPS_ALL_STAMP),desktops-all,$(GNU_DESKTOPS_ON)) GNU_I386=$(GNU_I386_ON) \
 	    sh tools/image/mkext2.sh --overlay vendor/gnu/install_root.sh krffs/manifests/os-real-gnu.manifest $@ 16384
+.INTERMEDIATE: $(ZOOM_TEST_EXT2)
 $(ZOOM_TEST_DISK): $(ZOOM_TEST_EXT2) $(MKMBR)
 	@mkdir -p $(@D)
 	rm -f $@ $@.tmp
@@ -2882,6 +2884,7 @@ $(ZOOM_TEST_DISK): $(ZOOM_TEST_EXT2) $(MKMBR)
 	dd if=$< of=$@.tmp bs=1048576 seek=1 conv=notrunc,sparse 2>/dev/null && \
 	$(MKMBR) --lba $@.tmp 2048:$$((mib * 2048)):83 > /dev/null
 	mv $@.tmp $@
+	rm -f $<
 
 build/tests/graphics/desktops.py: tests/graphics/desktops.py
 	@mkdir -p $(@D)
@@ -2933,6 +2936,7 @@ $(OBS_TEST_EXT2): $(GNU_IMAGE_DEPS) $(GNU_ROOT_MANIFEST_DEPS) $(GNU_OUT)/apps/ob
 	RACH2_ARCH=$(ARCH) $(GNU_DESKTOP_ENV) GNU_APPS=obs \
 	    GNU_DESKTOPS=$(if $(GNU_DESKTOPS_ALL_STAMP),desktops-all,$(GNU_DESKTOPS_ON)) GNU_I386=$(GNU_I386_ON) \
 	    sh tools/image/mkext2.sh --overlay vendor/gnu/install_root.sh krffs/manifests/os-real-gnu.manifest $@ 16384
+.INTERMEDIATE: $(OBS_TEST_EXT2)
 $(OBS_TEST_DISK): $(OBS_TEST_EXT2) $(MKMBR)
 	@mkdir -p $(@D)
 	rm -f $@ $@.tmp
@@ -2941,6 +2945,7 @@ $(OBS_TEST_DISK): $(OBS_TEST_EXT2) $(MKMBR)
 	dd if=$< of=$@.tmp bs=1048576 seek=1 conv=notrunc,sparse 2>/dev/null && \
 	$(MKMBR) --lba $@.tmp 2048:$$((mib * 2048)):83 > /dev/null
 	mv $@.tmp $@
+	rm -f $<
 build/tests/graphics/obs.py: tests/graphics/obs.py
 	@mkdir -p $(@D)
 	cp $< $@
@@ -2964,6 +2969,7 @@ $(STEAM_TEST_EXT2): $(GNU_IMAGE_DEPS) $(GNU_ROOT_MANIFEST_DEPS) $(GNU_OUT)/apps/
 	RACH2_ARCH=$(ARCH) $(GNU_DESKTOP_ENV) GNU_APPS=steam \
 	    GNU_DESKTOPS=$(if $(GNU_DESKTOPS_ALL_STAMP),desktops-all,$(GNU_DESKTOPS_ON)) GNU_I386=$(GNU_I386_ON) \
 	    sh tools/image/mkext2.sh --overlay vendor/gnu/install_root.sh krffs/manifests/os-real-gnu.manifest $@ 16384
+.INTERMEDIATE: $(STEAM_TEST_EXT2)
 $(STEAM_TEST_DISK): $(STEAM_TEST_EXT2) $(MKMBR)
 	@mkdir -p $(@D)
 	rm -f $@ $@.tmp
@@ -2972,6 +2978,7 @@ $(STEAM_TEST_DISK): $(STEAM_TEST_EXT2) $(MKMBR)
 	dd if=$< of=$@.tmp bs=1048576 seek=1 conv=notrunc,sparse 2>/dev/null && \
 	$(MKMBR) --lba $@.tmp 2048:$$((mib * 2048)):83 > /dev/null
 	mv $@.tmp $@
+	rm -f $<
 build/tests/graphics/steam.py: tests/graphics/steam.py
 	@mkdir -p $(@D)
 	cp $< $@
@@ -3000,6 +3007,7 @@ BROWSER_TEST_DISK = $(IMAGES_DIR)/browser-test.disk
 $(BROWSER_TEST_EXT2): $(GNU_IMAGE_DEPS) $(GNU_ROOT_MANIFEST_DEPS) $(GNU_AGENTS_LIST) $(GNU_AGENTS_STAMPS) | $(GNU_IMAGE_ORDER)
 	RACH2_ARCH=$(ARCH) GNU_AGENTS="$(GNU_AGENTS_ON)" $(GNU_DESKTOP_ENV) sh tools/image/mkext2.sh \
 	    --overlay vendor/gnu/install_root.sh krffs/manifests/os-real-gnu.manifest $@ 16384
+.INTERMEDIATE: $(BROWSER_TEST_EXT2)
 $(BROWSER_TEST_DISK): $(BROWSER_TEST_EXT2) $(MKMBR)
 	@mkdir -p $(@D)
 	rm -f $@.tmp
@@ -3008,6 +3016,7 @@ $(BROWSER_TEST_DISK): $(BROWSER_TEST_EXT2) $(MKMBR)
 	dd if=$(BROWSER_TEST_EXT2) of=$@.tmp bs=1048576 seek=1 conv=notrunc,sparse 2>/dev/null && \
 	$(MKMBR) --lba $@.tmp 2048:$$((mib * 2048)):83 > /dev/null
 	mv $@.tmp $@
+	rm -f $(BROWSER_TEST_EXT2)
 BROWSER_FILES = $(wildcard tests/graphics/browser/*) $(GRAPHICS_FILES) \
                 $(wildcard tests/graphics/browser/ref/*/*) $(wildcard tests/graphics/lenovo/*)
 build/tests/cases/browser/seat.so: tests/graphics/browser/seat.c tests/graphics/browser/seat-build.sh
@@ -3167,6 +3176,7 @@ $(ASSIGN_ROOT): $(GNU_IMAGE_DEPS) $(GNU_ROOT_MANIFEST_DEPS) $(GNU_AGENTS_LIST) $
 	RACH2_ARCH=$(ARCH) GNU_AGENTS="$(GNU_AGENTS_ON)" $(GNU_DESKTOP_ENV) GNU_I386=$(GNU_I386_ON) \
 	    sh tools/image/mkext2.sh --overlay vendor/gnu/install_root.sh \
 	    krffs/manifests/os-real-gnu.manifest $@ 16384
+.INTERMEDIATE: $(ASSIGN_ROOT)
 $(ASSIGN_DISK): $(ASSIGN_ROOT) $(MKMBR)
 	@mkdir -p $(@D)
 	@set -e; trap 'rm -f "$@.tmp"' EXIT; \
@@ -3175,6 +3185,7 @@ $(ASSIGN_DISK): $(ASSIGN_ROOT) $(MKMBR)
 	dd if=$< of=$@.tmp bs=1048576 seek=1 conv=notrunc,sparse 2>/dev/null; \
 	$(MKMBR) --lba --id 82274701 $@.tmp 2048:$$((mib * 2048)):83; \
 	mv $@.tmp $@
+	rm -f $<
 
 # `tests/run wakelat`: measure six timed waits under idle, user, system-call
 # and mixed load on four CPUs, with the timer and queue counts.
