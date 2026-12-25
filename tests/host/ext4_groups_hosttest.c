@@ -789,8 +789,13 @@ static void run_damage(ext2_blk_t at)
     was = ext2_gd_count(ext2_gd(em, g), EXT2_GD_FREE_BLOCKS);
     ext2_gd_count_set(ext2_gd(em, g), EXT2_GD_FREE_BLOCKS, 3);
     check(run_take(at, 0, 50, &b) == 3, "more blocks than the group counts free");
-    ext2_gd_count_set(ext2_gd(em, g), EXT2_GD_FREE_BLOCKS, was - 3);
-    check(run_give(b, 3, 0) == 3, "the three");
+    ext2_gd_count_set(ext2_gd(em, g), EXT2_GD_FREE_BLOCKS, ext2_group_blocks(em, g) - 2);
+    check(run_give(b, 3, 0) == 2 && times("its free count is wrong") == 1 &&
+              ext2_gd_count(ext2_gd(em, g), EXT2_GD_FREE_BLOCKS) == ext2_group_blocks(em, g),
+          "a count of free blocks past the group's size: %.160s", records);
+    em->state &= (uint16_t)~EXT2_ERROR_FS;
+    ext2_gd_count_set(ext2_gd(em, g), EXT2_GD_FREE_BLOCKS, was);
+    ext2_count_blocks(em, 1, 0);
 }
 
 /** A run is no longer than what the volume's count leaves beside the blocks
