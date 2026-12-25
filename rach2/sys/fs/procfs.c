@@ -9771,8 +9771,10 @@ static int procfs_needs_pid(int kind);
 /**
  * Make the snapshot of `f` again, from the path and the process its open
  * resolved: 0, or the generator's error, -ESRCH for a process that is gone
- * as Linux answers a read of its file, with the old text kept. The caller
- * holds the record's lock.
+ * as Linux answers a read of its file, with the old text kept. A table of
+ * mounts is made from the namespace and the root its open took (`view`), and
+ * so outlives the process, as Linux's does (`mounts_open_common`,
+ * fs/proc_namespace.c). The caller holds the record's lock.
  */
 static int procfs_regen(struct procfs_file *f)
 {
@@ -9780,7 +9782,7 @@ static int procfs_regen(struct procfs_file *f)
     int key = f->gen_pid;
     int len = procfs_render(&text, &f->vp, f->gen_pid, &key, f->view);
 
-    if (len >= 0 && f->own.kept && procfs_held_pid(&f->own) < 0) {
+    if (len >= 0 && !f->view && f->own.kept && procfs_held_pid(&f->own) < 0) {
         kfree(text.buf); /* it may be of the next process with the number */
         return -ESRCH;
     }
