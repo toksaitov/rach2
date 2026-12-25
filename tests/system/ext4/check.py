@@ -18,7 +18,7 @@ Usage: python3 -I tests/system/ext4/check.py --list
        python3 -I tests/system/ext4/check.py [--keep] [--patient]
            [--kernel FILE] [--guest DIR] [--seed S] [--jobs N] [--cuts N]
            [--replay PROGRAM] [--fault FAULT] [--words WORDS] [--arch ARCH]
-           [--only NAME,NAME] CASE ...
+           [--only NAME,NAME] [--without FEATURE,FEATURE] CASE ...
 
 A case is FS-LOAD, as ext4-runtime; or FS-faults, which shows that the judge
 finds each of the faults that journal.py and cuts.py can build in: the log of
@@ -49,6 +49,8 @@ A load is cut at up to 1000 points, `runtime` at 6000, or at --cuts of them.
 --replay names the program that replays each cut beside e2fsprogs, in place of
 Rach2's own, the host test of its replay; `model` is the model of journal.py,
 in which the faults are built.
+
+--without leaves features out of those that a case's volumes have.
 
 --arch i686 boots Rach2 on i686, with that build's kernel and image. With the
 lock checker's kernel, of `make rach2-lockdep`, a case fails for each report.
@@ -110,9 +112,10 @@ FEATURES = {
 # blocks of an `old` case's volume hold OLD, the bytes of files long gone,
 # which no file may show; those of every volume that Rach2 writes do. With
 # `inner` the volume has another of the same type and that many MiB in its file
-# /inner.img, for a loop device of Rach2's.
+# /inner.img, for a loop device of Rach2's. A `slow` case's disk writes that
+# many KiB in a second, so that a load can do something while it writes.
 SHAPE = {"memory": 256, "cpus": 2, "mib": VOLUME_MIB, "git": 0, "strict": 0, "old": 0,
-         "inner": 0, "cuts": 1000}
+         "inner": 0, "slow": 0, "cuts": 1000}
 STRICT = "nodelalloc,dioread_lock"
 OLD = (b"the bytes of a file that was removed long ago\n" * 90)[:4096]
 
@@ -149,10 +152,16 @@ LOADS = {
     # Those of saves.c.
     "last": ("cut.load=last cut.rounds=5", {"strict": 1}),
     "upon": ("cut.load=upon cut.spare=1024 cut.taken=1000", {"inner": 20, "memory": 96, "cuts": 300}),
+    # Those of fresh.c.
+    "writing": ("cut.load=writing", {}),
+    "naming": ("cut.load=naming", {"cuts": 2000}),
+    "runs": ("cut.load=runs", {"slow": 2048}),
     # Those of ops.c with memory short.
     "ops-pressure": (OPS + " cut.spare=1024 cut.taken=1000 cut.flusher", {"memory": 96}),
 }
-OURS = ("upon", "ops-pressure")
+OURS = ("upon", "ops-pressure", "writing", "naming", "runs")
+# Those of them that need a file with an extent tree.
+TREES = ("writing", "naming", "runs")
 # The loads that force the faults of `faults`, each with those it forces.
 FAULTY = {"revoke": ("revoke",), "full": ("commit", "flush1", "flush2")}
 # The kinds of a request that FS-fails-KIND fails, each with the number of
@@ -235,7 +244,11 @@ def boot(work, how, writer, words, shape, disk=None):
     else:
         argv += ["-blockdev", "driver=file,filename=%s,node-name=disk" % image,
                  "-blockdev", "driver=file,filename=%s,node-name=log" % log, "-blockdev",
-                 "driver=blklogwrites,file=disk,log=log,log-sector-size=512,node-name=cut"]
+                 "driver=blklogwrites,file=disk,log=log,log-sector-size=512,node-name=%s"
+                 % ("fast" if shape["slow"] else "cut")]
+        if shape["slow"]:
+            argv += ["-object", "throttle-group,id=slow,x-bps-write=%d" % (shape["slow"] << 10),
+                     "-blockdev", "driver=throttle,throttle-group=slow,file=fast,node-name=cut"]
     argv += ["-device", "virtio-blk-pci,drive=cut,werror=report,rerror=report"]
     if shape["git"]:
         argv += ["-drive", "file=%s,format=raw,if=none,id=git,readonly=on"
@@ -507,7 +520,8 @@ def names():
     both = [load for load in LOADS if load not in OURS] + ["faults"]
     own = ["%s-%s" % (fs, load) for load in both for fs in ("ext3", "ext4")]
     broken = list(OURS) + ["mounts"] + ["fails-" + kind for kind in FAILS]
-    ours = ["rach2-%s-%s" % (fs, load) for load in broken for fs in ("ext3", "ext4")]
+    ours = ["rach2-%s-%s" % (fs, load) for load in broken for fs in ("ext3", "ext4")
+            if fs == "ext4" or load not in TREES]
     turns = ["%s-turns" % fs for fs in FEATURES]
     grown = [who + "%s-trees" % fs for fs in trees.SHAPES for who in ("", "rach2-")]
     grown += ["ext4-crowd", "rach2-ext4-crowd", "ext4-wide", "rach2-ext4-wide",
@@ -549,6 +563,10 @@ def main(argv):
             how["words"] += " " + args.pop(0)
         elif opt == "arch" and args and args[0] in ext2cut.ARCHES:
             how[opt] = args.pop(0)
+        elif opt == "without" and args:
+            out = args.pop(0).split(",")
+            FEATURES.update((fs, ",".join(f for f in had.split(",") if f not in out))
+                            for fs, had in FEATURES.items())
         elif opt in ("kernel", "guest", "replay", "fault", "only") and args:
             how[opt] = args.pop(0)
         else:
@@ -556,7 +574,8 @@ def main(argv):
     if not args or not all(members(a) for a in args):
         print("usage: check.py [--keep] [--patient] [--kernel FILE] [--guest DIR] [--seed S]\n"
               "                [--jobs N] [--cuts N] [--replay PROGRAM] [--fault FAULT]\n"
-              "                [--words WORDS] [--arch ARCH] [--only NAME,NAME] CASE ...",
+              "                [--words WORDS] [--arch ARCH] [--only NAME,NAME]\n"
+              "                [--without FEATURE,FEATURE] CASE ...",
               file=sys.stderr)
         return 2
     how["linux"] = [os.path.join(how["guest"], n) for n in ("vmlinuz", "initrd")]

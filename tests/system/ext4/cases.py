@@ -9,6 +9,7 @@ import re
 import struct
 import subprocess
 
+import replay
 import volume
 
 RECOVER = volume.RECOVER
@@ -547,7 +548,189 @@ class Upon(Files):
                 for x in reader.faults + self.whole("inner", found, cut, "/in")]
 
 
-CASES = {"last": Last, "upon": Upon, "revoke": Revoke, "full": Full, "largest": Largest,
+class Fresh(Files):
+    """Files that are written from their beginning on and that the volume
+    learns of later than their writer, by fresh.c: whatever a cut leaves of
+    one, each byte below its size is its own, and none a zero that nothing
+    wrote; and the whole file is there from the first commit after its
+    close."""
+
+    def lacks(self, reader, found, path):
+        """The first byte of the file `path` below its size that no record of
+        its own covers, or None."""
+        ino, size = found[path][:2]
+        data = reader.data(reader.inode(ino)[3], size)
+        return next((at for at in range(0, size, replay.RECORD)
+                     if data.count(0, at, at + replay.RECORD) == replay.RECORD), None)
+
+    def whole_below(self, reader, found):
+        """The faults of files that are not whole below their size."""
+        out = []
+        for path in found:
+            at = self.lacks(reader, found, path)
+            if at is not None:
+                out.append("%s of %d bytes has zeros at byte %d" % (path, found[path][1], at))
+        return out
+
+    def after(self, reader, found, cut, want):
+        out = self.whole_below(reader, found)
+        for at, (path, ino, size) in self.told("closed"):
+            there = found.get(path[len("/v"):])
+            if at <= cut and (there is None or there[:2] != (int(ino), int(size))):
+                out.append("%s, closed with %s bytes before a commit, is %s" % (path, size, there))
+        return out
+
+    def states(self, ino):
+        """Inode `ino` as each transaction that writes it leaves it:
+        (transaction, size, its runs)."""
+        out = []
+        for n, which, data in self.inodes():
+            if which != ino:
+                continue
+            now = self.run.history.metadata(n)
+            ptrs = struct.unpack_from("<15I", data, 40)
+            size = struct.unpack_from("<I", data, 4)[0]
+            if ptrs[0] & 0xFFFF == volume.EXTENT_MAGIC:
+                out.append((n, size, Then(self.run.base, self.run.vol, now).runs(ptrs)))
+        return out
+
+
+class Then(volume.Reader):
+    """Reads the metadata `now` of one moment of a run over the volume it
+    began with."""
+
+    def __init__(self, img, vol, now):
+        super().__init__(img, vol)
+        self.now = now
+
+    def block(self, b):
+        return self.now.get(b) or super().block(b)
+
+
+class Writing(Fresh):
+    """Files still being written at the flusher's turns, then closed."""
+
+    def void(self):
+        told = behind = 0
+        files = self.told("closed")
+        for _, (_, ino, size) in files:
+            states = self.states(int(ino))
+            told += len({s for _, s, _ in states if 0 < s < int(size)}) >= 2
+            behind += any(fresh and (first + count) * self.run.vol.bsize > s
+                          for _, s, runs in states for first, _, count, fresh in runs)
+        if told * 2 < len(files) or behind * 2 < len(files):
+            return "of %d files %d were told in parts and %d had blocks behind their end" \
+                % (len(files), told, behind)
+        return None
+
+
+class Naming(Fresh):
+    """Files that get a name while they are written: whatever name leads to
+    one has all that was written before it got the name, and after the next
+    commit it does lead there."""
+
+    def void(self):
+        files = [(at, int(ino), int(size)) for at, (_, ino, size) in self.told("named")]
+        commits = [tx.commit for tx in self.run.history.txs]
+        fresh = 0
+        for at, ino, size in files:
+            before = [s for n, s, _ in self.states(ino) if commits[n] < at]
+            fresh += bool(before) and before[-1] < size
+        if len(files) < 14 or fresh < 7:
+            return "of %d files that got a name %d were not told before it" % (len(files), fresh)
+        return None
+
+    def after(self, reader, found, cut, want):
+        out = super().after(reader, found, cut, want)
+        old = {path: (at, int(ino), int(size)) for at, (path, ino, size) in self.told("old")}
+        for _, (path, ino, size) in self.told("named"):
+            there = found.get(path[len("/v"):])
+            if there and there[0] == int(ino) and there[1] < int(size):
+                out.append("%s leads to a file with %d of the %s bytes it had before it got the name"
+                           % (path, there[1], size))
+        for path, (at, ino, size) in old.items():
+            there = found.get(path[len("/v"):])
+            if at <= cut and there is None:
+                out.append("%s, synced, leads to neither the old file nor the new one" % path)
+            if at <= cut and there and there[0] == ino and there[1] != size:
+                out.append("%s leads to the old file with %d of its %d bytes"
+                           % (path, there[1], size))
+        for at, (path, ino) in self.told("covered"):
+            there = found.get(path[len("/v"):])
+            if at <= cut and (there is None or there[0] != int(ino)):
+                out.append("%s does not lead to the file that got the name before a commit, but to "
+                           "%s" % (path, there))
+        return out
+
+
+class Runs(Fresh):
+    """Files of single blocks between holes, whose generation says when each
+    was written: a hole that was filled later than the file's last block may
+    read as zeros, and none that was filled before it."""
+
+    AT, APART, RUNS = 2, 6, 31
+
+    def order(self, form):
+        """When each block of a file of the form `form` was written, by its
+        number."""
+        out = {}
+        for i in range(self.RUNS):
+            out.update({self.APART * i + self.AT + k: i for k in range(2)})
+        late = [self.AT - 1] + [self.AT + 2] * (form == "middle") + \
+            [self.APART * (self.RUNS + 1) + self.AT]
+        out.update({b: self.RUNS + n for n, b in enumerate(late)})
+        return out
+
+    def whole_below(self, reader, found):
+        out = []
+        bs = self.run.vol.bsize
+        for _, (form, path, _) in self.told("form"):
+            path = path[len("/v"):]
+            if path not in found or found[path][1] == 0:
+                continue
+            ino, size = found[path][:2]
+            order = self.order(form)
+            there = reader.mapped(reader.inode(ino)[3], size)
+            last = order.get((size - 1) // bs)
+            if last is None or size % bs:
+                out.append("%s ends at %d bytes, where no block does" % (path, size))
+                continue
+            lack = [b for b in sorted(order) if b * bs < size and order[b] <= last
+                    and b not in there]
+            if lack:
+                out.append("%s of %d bytes reads as zeros in its blocks %s, written before its last"
+                           % (path, size, lack))
+        return out
+
+    def void(self):
+        forms = {form for _, (form, _, _) in self.told("form")}
+        missed = [form for at, (form, path, ino) in self.told("form")
+                  if not self.forced(form, int(ino), at, dict(
+                      (p, end) for end, (p,) in self.told("turned"))[path])]
+        if missed or not forms:
+            return "the turn did not find these forms of a full note: " + ", ".join(missed)
+        return None
+
+    def forced(self, form, ino, begin, end):
+        """Whether the turn between the entries `begin` and `end` wrote the
+        run of the form `form` before the block in front of it was written,
+        and then marked the end of the run alone, or told the whole file."""
+        run, front = self.run, self.AT - 1
+        states = [s for s in self.states(ino) if begin <= run.history.txs[s[0]].commit < end]
+        at = {}
+        for _, _, runs in states:
+            for first, start, count, fresh in runs:
+                at.update({first + k: (start + k, fresh) for k in range(count)})
+        if front not in at or self.AT not in at:
+            return False
+        out = [min((k for k in range(begin, end) if run.writes_block(k, at[b][0])), default=None)
+               for b in (self.AT, front)]
+        if form == "end":
+            return out[0] is not None and not at[self.AT][1] and at[front][1]
+        return None not in out and out[0] < out[1] and not at[front][1]
+
+
+CASES = {"writing": Writing, "naming": Naming, "runs": Runs, "last": Last, "upon": Upon, "revoke": Revoke, "full": Full, "largest": Largest,
          "held": Held, "half": Half, "beside": Beside, "tail": Tail, "rest": Rest,
          "marks": Marks, "calls": Calls, "locks": Locks}
 

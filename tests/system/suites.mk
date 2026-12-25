@@ -2190,7 +2190,7 @@ $(ARCH_BUILD)/utils/sbin/test/containers-guest: tests/system/containers/runtime/
 $(ARCH_BUILD)/utils/sbin/test/containers-probe: tests/system/containers/runtime/probe.c
 $(ARCH_BUILD)/utils/sbin/test/devbpf-guest: tests/cases/machine/devbpf_guest.c
 $(ARCH_BUILD)/utils/sbin/test/ext2cut-guest: $(addprefix tests/system/ext2cut/,load.c ops.c maps.c cut.h) \
-    $(addprefix tests/system/ext4/,forced.c broken.c saves.c trees.c damage.c swaps.c)
+    $(addprefix tests/system/ext4/,forced.c broken.c saves.c trees.c damage.c swaps.c fresh.c)
 $(ARCH_BUILD)/utils/sbin/test/fuse-guest: $(addprefix tests/system/fuse/core/,check.c user.c check.h wire.h)
 $(ARCH_BUILD)/utils/sbin/test/fuse-cache-guest: \
     $(addprefix tests/system/fuse/cache/,check.c attrs.c cache.h) tests/system/fuse/core/wire.h

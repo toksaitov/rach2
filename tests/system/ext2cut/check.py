@@ -225,6 +225,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -519,7 +520,9 @@ def talk(work, argv, patient, answers=None):
     for the host, and keep its console and its notes in `work`, each note with
     the size the log had when it was read. A line `arm ...` is for `answers`,
     which returns what the guest is told. Return the guest's lines. Raise
-    Failed when the load does not end with the volume unmounted."""
+    Failed when the load does not end with the volume unmounted, or says nothing
+    for SILENCE seconds, whatever the kernel says of a processor that never
+    comes back."""
     log = os.path.join(work, "log")
     console = open(os.path.join(work, "console"), "ab")
     notes = open(os.path.join(work, "notes"), "a")
@@ -527,11 +530,13 @@ def talk(work, argv, patient, answers=None):
                              stderr=subprocess.STDOUT)
     said = []
     pending = b""
+    heard = time.monotonic()
     try:
         while True:
-            ready, _, _ = select.select([qemu.stdout], [], [], None if patient else SILENCE)
-            if not ready:
-                raise Failed("the machine said nothing for %d s; %s; the last line of its load: %s"
+            left = None if patient else max(0, heard + SILENCE - time.monotonic())
+            ready, _, _ = select.select([qemu.stdout], [], [], left)
+            if not ready or left == 0:
+                raise Failed("the load said nothing for %d s; %s; the last line of its load: %s"
                              % (SILENCE, guest_limit.stopped(qemu, os.path.join(work, "stopped")),
                                 said[-1] if said else "none"))
             chunk = os.read(qemu.stdout.fileno(), 65536)
@@ -545,6 +550,7 @@ def talk(work, argv, patient, answers=None):
                 if not line.startswith("ext2cut: "):
                     continue
                 said.append(line)
+                heard = time.monotonic()
                 word = line.split()
                 if word[1] == "synced" and len(word) == 6:
                     size = os.stat(log).st_size
