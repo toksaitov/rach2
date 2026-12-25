@@ -2978,7 +2978,7 @@ static int rename_moves(struct fat_mount *fm, const struct fat_move *m)
     const struct new_name *nn = &fm->nn;
     struct fat_change *c = change_begin(fm);
     uint8_t *now;
-    uint32_t index;
+    uint32_t index = 0;
     int late, rc = change_add_entry(fm, c, m->od->first, m->src->index);
 
     if (rc == 0) {
