@@ -330,6 +330,9 @@ unusedStructMember:*tests/musl/waitidmusl.c
 # copy whole; the probe sets the family and the groups, and the members
 # between are the layout.
 unusedStructMember:*tests/musl/ndwatchmusl.c
+# Linux's struct posix_acl_xattr_entry, which setxattr copies whole from the
+# access ACL; the check only initializes arrays of it.
+unusedStructMember:*tests/musl/tmpwalkmusl.c
 
 # The probes and tools/audio/resamplebench.c reach the kernel through inline
 # assembly, which cppcheck does not read, so an array a system call fills
@@ -351,6 +354,11 @@ unassignedVariable:*tests/devprobe.c
 unassignedVariable:*tests/loopprobe.c
 unassignedVariable:*tests/procprobe.c
 unassignedVariable:*tests/sigprobe.c
+
+# latemusl.c's forker stores to its pages on the stack through a page-aligned
+# pointer into the array, which cppcheck does not follow.
+unassignedVariable:*tests/musl/latemusl.c
+
 # mixprobe's recvfd reads into its buffer through the raw read call, so
 # cppcheck takes the buffer it then compares for one nothing wrote.
 uninitvar:*tests/mixprobe.c

@@ -566,7 +566,7 @@ int32_t wsim_read(fd_entry_t *e, char __user *buf, uint32_t count)
     struct wsim *w = (struct wsim *)e->priv;
     struct wsim_pending *p;
     uint8_t *record;
-    unsigned len;
+    unsigned len = 0;
     uint32_t irq;
 
     for (;;) {

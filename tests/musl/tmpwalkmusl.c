@@ -160,7 +160,7 @@ static void fail(const char *fmt, ...)
 }
 
 /** End the process for the call `what`, which failed. */
-static void refused(const char *what)
+static __attribute__((noreturn)) void refused(const char *what)
 {
     dprintf(1, "tmpwalkmusl: %s: errno %d\n", what, errno);
     if (board) {
