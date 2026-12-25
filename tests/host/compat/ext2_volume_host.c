@@ -843,14 +843,23 @@ struct vfs_mount mnt;
 struct jbd2 journal;
 long fault_heap = -1, fault_read = -1;
 
+/** Set or clear the volume's `has_journal`, with the superblock's checksum. */
+static void journal_named(int has)
+{
+    disk[SB + 92] = (uint8_t)((disk[SB + 92] & ~HAS_JOURNAL) | (has ? HAS_JOURNAL : 0));
+    if (rd32(disk + SB + 100) & 0x400) {
+        wr32(disk + SB + 1020, slow_crc(~0u, disk + SB, 1020));
+    }
+}
+
 int volume_mount(const uint8_t *v, int end)
 {
     int rc;
 
     records[0] = 0;
     memcpy(disk, v, disk_bytes);
-    disk[SB + 58] |= 1;                     /* a journal's volume is not checked */
-    disk[SB + 92] &= (uint8_t)~HAS_JOURNAL; /* the journal here is the model */
+    disk[SB + 58] |= 1; /* a journal's volume is not checked */
+    journal_named(0);   /* the journal here is the model */
     if (bcache_invalidate(&dev) != 0) {
         k_panic("the cache did not empty");
     }
@@ -867,10 +876,6 @@ int volume_mount(const uint8_t *v, int end)
     if (em->mode != EXT2_MODE_RW) {
         em->mode = EXT2_MODE_RW; /* blocks of 1 KiB, and checksums */
         mnt.flags &= ~VFS_MS_RDONLY;
-    }
-    if (rd32(v + SB + 100) & 0x400) {
-        em->csum.on = 1;
-        em->csum.seed = slow_crc(~0u, v + SB + 104, 16); /* the volume's UUID */
     }
     em->journal = &journal;
     heap_left = fault_heap;
@@ -894,7 +899,7 @@ void volume_unmount(void)
     OPS->put(&mnt, mnt.root);
     OPS->unmount(&mnt);
     bcache_sync(&dev);
-    disk[SB + 92] |= HAS_JOURNAL;
+    journal_named(1);
     em = 0;
 }
 

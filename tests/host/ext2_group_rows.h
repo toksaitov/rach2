@@ -87,17 +87,17 @@ static int group_totals_ok(void)
     int ok = 1;
 
     for (g = 0; g < em->groups; g++) {
-        const uint8_t *gd = em->gd + g * 32;
-        uint32_t base = em->first_data + g * em->bpg;
-        uint32_t count = em->blocks - base < em->bpg ? em->blocks - base : em->bpg;
+        const uint8_t *gd = ext2_gd(em, g);
         uint32_t fb, fi;
 
-        if (ext2_read_bytes(em, READ_QUIET, 0, (uint64_t)ext2_le32(gd) * em->block_size, bits,
+        if (ext2_read_bytes(em, READ_QUIET, 0,
+                            ext2_gd_place(em, g, EXT2_BLOCK_BITMAP) * em->block_size, bits,
                             4096) != 0) {
             return 0;
         }
-        fb = group_clear_bits(bits, count);
-        if (ext2_read_bytes(em, READ_QUIET, 0, (uint64_t)ext2_le32(gd + 4) * em->block_size, bits,
+        fb = group_clear_bits(bits, ext2_group_blocks(em, g));
+        if (ext2_read_bytes(em, READ_QUIET, 0,
+                            ext2_gd_place(em, g, EXT2_INODE_BITMAP) * em->block_size, bits,
                             4096) != 0) {
             return 0;
         }
@@ -153,15 +153,16 @@ static int group_volume(void)
     check(em->groups == 16 && em->bpg == GROUP_BLOCKS, "with sixteen groups of 1 MiB");
     em->alloc_hint = em->first_data + GROUP_FULL * em->bpg;
     f = make_file(mnt.root, "fill", &rc);
-    for (off = 0; f && rc == 0 && ext2_le16(em->gd + GROUP_FULL * 32 + 12) != 0 &&
-                  off < (uint64_t)GROUP_BLOCKS * 4096;
+    for (off = 0;
+         f && rc == 0 && ext2_gd_count(ext2_gd(em, GROUP_FULL), EXT2_GD_FREE_BLOCKS) != 0 &&
+         off < (uint64_t)GROUP_BLOCKS * 4096;
          off += 4096) {
         rc = write_at(f, block, sizeof(block), off);
     }
     if (f) {
         OPS->put(&mnt, f);
     }
-    rc = rc == 0 && ext2_le16(em->gd + GROUP_FULL * 32 + 12) == 0;
+    rc = rc == 0 && ext2_gd_count(ext2_gd(em, GROUP_FULL), EXT2_GD_FREE_BLOCKS) == 0;
     check(rc, "a file fills one group");
     return rc;
 }
@@ -177,7 +178,7 @@ static void *group_pending(const char *name, void **handle)
 {
     static uint8_t block[4096];
     struct ext2_mount *em = group_em();
-    uint32_t bitmap = ext2_le32(em->gd + GROUP_MEET * 32);
+    uint32_t bitmap = (uint32_t)ext2_gd_place(em, GROUP_MEET, EXT2_BLOCK_BITMAP);
     void *p;
     int32_t got = -1;
     int rc;
@@ -256,7 +257,7 @@ static void group_alloc_row(void)
         group_finish(p, handle, "the allocation row's volume");
         return;
     }
-    group_pause_block = ext2_le32(em->gd + GROUP_MEET * 32);
+    group_pause_block = (uint32_t)ext2_gd_place(em, GROUP_MEET, EXT2_BLOCK_BITMAP);
     group_paused = 0;
     group_b_rc = -1;
     read_pause = group_turn;
@@ -316,7 +317,7 @@ static void group_free_row(void)
         return;
     }
     em = group_em();
-    bitmap = ext2_le32(em->gd + GROUP_MEET * 32);
+    bitmap = (uint32_t)ext2_gd_place(em, GROUP_MEET, EXT2_BLOCK_BITMAP);
     base = em->first_data + GROUP_MEET * em->bpg;
     check(OPS->mkdir(&mnt, mnt.root, "gb", 0755) == 0 &&
               ext2_bit_first_clear(em, GROUP_MEET, EXT2_BLOCK_BITMAP, 0, em->bpg, &first) == 0 &&
@@ -451,7 +452,7 @@ static void group_inode_row(void)
         return;
     }
     g = group_of_inode(((struct ext2_node *)ia)->ino);
-    gd = em->gd + g * 32;
+    gd = ext2_gd(em, g);
     check(group_of_inode(((struct ext2_node *)group_b_dir)->ino) == g && g + 1 < em->groups,
           "both in one group G, before the last");
     for (k = 0; rc == 0 && ext2_le16(gd + 14) != 0 && k < em->ipg; k++) {
@@ -477,7 +478,8 @@ static void group_inode_row(void)
         group_finish(0, 0, "the inode row's volume");
         return;
     }
-    group_pause_block = ((uint64_t)ext2_le32(gd + 32 + 4) * em->block_size) >> BCACHE_BLOCK_SHIFT;
+    group_pause_block =
+        (ext2_gd_place(em, g + 1, EXT2_INODE_BITMAP) * em->block_size) >> BCACHE_BLOCK_SHIFT;
     group_paused = 0;
     group_b_rc = -1;
     group_b_ino = 0;
