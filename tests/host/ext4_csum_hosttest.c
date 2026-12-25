@@ -52,6 +52,9 @@
  * changed; the driver must refuse the mount, only read the volume, or refuse
  * the file, and say why.
  *
+ * attributes: a value that debugfs put in a block of attributes is read, and
+ * refused once a byte of it has changed under the block's checksum.
+ *
  * large: sparse volumes at 16 TiB and past it, where a block's number has more
  * than 32 bits.
  *
@@ -903,6 +906,71 @@ static void broken_rows(void)
     }
 }
 
+/* ---- attributes ---- */
+
+/* What debugfs gives f4: too long to go inside its inode. */
+#define VALUE 300
+
+/** Read the attribute of file 4 by the driver into `got`: its length or the
+ * driver's error. */
+static int value_read(uint8_t *got)
+{
+    struct vfs_xattr get = {VFS_XATTR_GET, "user.a", got, VALUE, 0};
+    int rc;
+    struct ext2_node *n = file_hold("f4", &rc);
+
+    if (n) {
+        rc = OPS->xattr(&mnt, n, &get);
+        OPS->put(&mnt, n);
+    }
+    return rc;
+}
+
+/** The attribute of a volume of the shape `name`, whole and then with its first
+ * byte changed, on a mount that only reads. */
+static void attributes_row(const char *name)
+{
+    static uint8_t got[VALUE], value[VALUE + 1];
+    char request[VALUE + 32], out[2048];
+    const char *argv[] = {host_tool_path("debugfs"), "-w", "-R", request, volume_path, 0};
+    uint8_t *v = volume_of(shape_named(name));
+    uint64_t at;
+    int rc;
+
+    memset(value, 'v', VALUE);
+    snprintf(request, sizeof(request), "ea_set f4 user.a %s", (const char *)value);
+    rc = host_command(argv, 0, 0, out, sizeof(out));
+    check(rc == 0, "%s: debugfs: %s", name, out);
+    free(v);
+    v = file_read(volume_path, &disk_bytes);
+    memcpy(disk, v, disk_bytes);
+    rc = disk_mount(0);
+    check(rc == 0 && em->csum.on && !em->journal, "%s: the mount: %d: %s", name, rc, records);
+    rc = value_read(got);
+    check(rc == VALUE && memcmp(got, value, VALUE) == 0, "%s: a sound value: %d: %s", name, rc,
+          records);
+    at = (uint64_t)rd32(v_slot(disk, file_ino()) + 104) * v_block(v);
+    disk_unmount();
+    /* The one value of the block stands at its end. */
+    check(at != 0 && disk[at + v_block(v) - VALUE] == 'v', "%s: the value is not in a block", name);
+    disk[at + v_block(v) - VALUE] = 'w';
+    rc = disk_mount(0);
+    check(rc == 0, "%s: the second mount: %d: %s", name, rc, records);
+    rc = value_read(got);
+    check(rc == -EIO && strstr(records, "has a bad checksum") != 0 && (em->state & EXT2_ERROR_FS),
+          "%s: a changed value: %d: %s", name, rc, records);
+    check(file_wrong(4) == 0, "%s: the file's bytes: %s", name, records);
+    disk_unmount();
+    free(v);
+}
+
+/** The attributes of volumes of blocks as long as the cache's and shorter. */
+static void attributes_rows(void)
+{
+    attributes_row("metadata_csum");
+    attributes_row("csum 1K");
+}
+
 /* ---- large ---- */
 
 /* The bytes of f3, moved by hand to where the number of a block has more than
@@ -998,7 +1066,10 @@ int main(int argc, char **argv)
     static const struct {
         const char *name;
         void (*rows)(void);
-    } groups[] = {{"made", made_rows}, {"broken", broken_rows}, {"large", large_rows}};
+    } groups[] = {{"made", made_rows},
+                  {"broken", broken_rows},
+                  {"attributes", attributes_rows},
+                  {"large", large_rows}};
     char flag[32];
     unsigned i;
 

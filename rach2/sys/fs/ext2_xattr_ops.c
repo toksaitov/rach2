@@ -71,8 +71,8 @@ static int inside_read(struct ext2_mount *em, const struct ext2_node *n, int cha
 }
 
 /** Hold the attribute block `b` of `n` for `use` into `m`, on a volume with a
- * journal (`ext2_meta_get_node`), with the damage its check found reported. 0
- * or -errno. */
+ * journal or checksums (`ext2_meta_get_node`), with the damage its check found
+ * reported. 0 or -errno. */
 static int block_hold(struct ext2_mount *em, const struct ext2_node *n, ext2_blk_t b, int use,
                       struct ext2_meta *m)
 {
@@ -88,8 +88,9 @@ static int block_hold(struct ext2_mount *em, const struct ext2_node *n, ext2_blk
 /** Read the attribute block of `n`, if it has one, into a private copy in `p`,
  * as a block of kind READ_ATTR: one out of range is refused and reported, and a
  * failed read returned unreported, as Linux's `ext2_xattr_get` returns it.
- * Without a journal the read goes by the batch, which may have an image of the
- * cache's block for a neighbour. 0 or -errno. */
+ * On a volume with checksums the block's is judged, also on a mount that only
+ * reads. Without a journal and checksums the read goes by the batch, which may
+ * have an image of the cache's block for a neighbour. 0 or -errno. */
 static int block_read(struct ext2_mount *em, const struct ext2_node *n, struct attr_places *p)
 {
     struct ext2_meta m;
@@ -102,7 +103,7 @@ static int block_read(struct ext2_mount *em, const struct ext2_node *n, struct a
     if (!p->raw) {
         return -ENOMEM;
     }
-    if (em->journal) {
+    if (em->journal || em->csum.on) {
         rc = block_hold(em, n, n->file_acl, META_READ, &m);
         if (rc == 0) {
             k_memcpy(p->raw, m.data, em->block_size);
