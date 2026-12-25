@@ -114,11 +114,11 @@ static const uint32_t ASKED[] = {
 #define ASKS ((unsigned)(sizeof(ASKED) / sizeof(ASKED[0])))
 
 /* A worker's calls, counted from 1: those begun and those that returned, and
- * the last whose events the standing watcher has read. */
+ * the last whose events the standing watcher has read. No two workers' are in
+ * one line of the processor's cache. */
 static struct calls {
     volatile uint32_t begun, done, seen;
-    char apart[116];
-} calls[WORKERS];
+} __attribute__((aligned(128))) calls[WORKERS];
 
 /* An event as it was read or is due, its name taken apart. */
 struct event {
