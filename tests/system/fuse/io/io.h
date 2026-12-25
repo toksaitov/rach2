@@ -11,6 +11,7 @@
 
 #define PLACE   "/p" /* the mount of splice and passthrough */
 #define BACKING "/b" /* the tmpfs of the daemon's own files */
+#define DISK    "/d" /* the ext2 disk of a backing file */
 
 #define FUSE_GETXATTR     22u
 #define FUSE_FALLOCATE    43u
@@ -38,6 +39,7 @@
 #define WIRE_MAX  (MAX_WRITE + 4096u)
 #define S_SIZE    (300u * 1024u)
 #define P_SIZE    (64u * 1024u)
+#define M_SIZE    (2u * 4096u + 100u) /* of the backing file on the disk */
 #define W_SIZE    (256u * 1024u)
 #define B_SIZE    (8u << 20)
 

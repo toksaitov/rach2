@@ -6,9 +6,12 @@
 
 #include "../fd.h"
 #include "../overlay/overlay.h"
+#include "../../block/loop.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/refcount.h"
+#include "../../mm/filemap.h"
 #include "../../mm/kheap.h"
+#include "../../mm/usercopy.h"
 #include "../../proc/process.h"
 
 /* The largest identity before the next wraps to 1, as Linux's
@@ -331,11 +334,99 @@ struct open_file *fuse_map_backing(const fd_entry_t *e)
     return f->node->type == FUSE_MODE_REG && f->backing ? f->backing->ofd : NULL;
 }
 
+/**
+ * Read `count` bytes at `offset` of the backing file of `f` into `buf`, as
+ * read(2) reads the file through a descriptor of its own: once a shared mapping
+ * may have stored into its pages (`filemap_disk_stores`), a page at a time up
+ * to the file's end, each from the one in memory when there is one, since the
+ * file has a store only after a write-back. The bytes read, which stop at the
+ * first page that fails after some were read, 0 at the end, or the backing
+ * file's error. The caller holds no lock of the connection's or of the file's;
+ * this may sleep.
+ */
+static int32_t backing_read(const struct fuse_file *f, char *buf, uint32_t count, uint64_t offset)
+{
+    const struct open_file *ofd = f->backing->ofd;
+    struct vfs_stat st;
+    uint32_t done = 0, piece;
+    int32_t rc = 0;
+
+    do {
+        piece = count - done;
+        if (filemap_disk_stores(ofd->vmnt, ofd->ino)) {
+            rc = vfs_getattr(ofd->vmnt, ofd->vnode, &st);
+            if (rc != 0 || offset + done >= st.size) {
+                break;
+            }
+            if (piece > PAGE_SIZE - (uint32_t)((offset + done) % PAGE_SIZE)) {
+                piece = PAGE_SIZE - (uint32_t)((offset + done) % PAGE_SIZE);
+            }
+            if (piece > st.size - (offset + done)) {
+                piece = (uint32_t)(st.size - (offset + done));
+            }
+            rc = filemap_read_resident(ofd, offset + done, buf + done, piece);
+        }
+        if (rc == 0) {
+            rc = vfs_read(ofd->vmnt, f->backing_handle, buf + done, piece, offset + done);
+        }
+        if (rc <= 0) {
+            break;
+        }
+        done += (uint32_t)rc;
+        piece -= (uint32_t)rc;
+        rc = 0;
+    } while (piece == 0 && done < count);
+    return done > 0 ? (int32_t)done : rc;
+}
+
+/**
+ * Write `count` bytes of `buf` at `offset` into the backing file of `f`, whose
+ * write lock and node lock the caller holds, as write(2) writes the file
+ * through a descriptor of its own (`file_write_piece`). When mappings hold
+ * pages of the file, it is written from a kernel copy, at most a page at a
+ * time, and the pages take the same bytes under the same hold of the lock, so
+ * that every mapping shows them and no write-back of a page puts older ones
+ * over them. The bytes written, which end at the first page of `buf` that is
+ * not there or at the first write that falls short; the backing file's error
+ * when there are none; or -EBUSY for a file that a loop device stands on.
+ */
+static int32_t backing_write(const struct fuse_file *f, const char *buf, uint32_t count,
+                             uint64_t offset)
+{
+    const struct open_file *ofd = f->backing->ofd;
+    char small[256];
+    char *page, *copy;
+    uint32_t done = 0, take, room;
+    int32_t rc;
+
+    if (loop_backs(ofd->vmnt, ofd->vnode)) {
+        return -EBUSY;
+    }
+    if (!filemap_disk_mapped(ofd->vmnt, ofd->ino)) {
+        return vfs_write(ofd->vmnt, f->backing_handle, buf, count, offset);
+    }
+    page = kmalloc(PAGE_SIZE);
+    copy = page ? page : small;
+    room = page ? PAGE_SIZE : (uint32_t)sizeof(small);
+    filemap_file_grows(ofd->vmnt, ofd->vnode, offset);
+    do {
+        take = count - done < room ? count - done : room;
+        take -= (uint32_t)copy_from_buffer(copy, buf + done, take, BUFFER_NOFAULT);
+        rc = take ? vfs_write(ofd->vmnt, f->backing_handle, copy, take, offset + done) : 0;
+        if (rc > 0) {
+            filemap_disk_written(ofd->vmnt, ofd->ino, offset + done, copy, (uint32_t)rc);
+            done += (uint32_t)rc;
+        }
+    } while (rc > 0 && (uint32_t)rc == take && done < count);
+    kfree(page);
+    return done > 0 ? (int32_t)done : rc;
+}
+
 int32_t fuse_backing_read(struct fuse_file *f, void *buf, uint32_t count, uint64_t offset)
 {
     struct fuse_conn *fc = f->node->fs->conn;
     int depth = fuse_conn_pause(fc);
-    int32_t rc = vfs_read(f->backing->ofd->vmnt, f->backing_handle, buf, count, offset);
+    int32_t rc = backing_read(f, buf, count, offset);
 
     fuse_conn_resume(fc, depth);
     return rc;
@@ -354,7 +445,7 @@ int32_t fuse_backing_write(struct fuse_file *f, const void *buf, uint32_t count,
     depth = fuse_conn_pause(fc);
     vfs_write_lock(&file);
     vfs_node_lock(&file);
-    rc = vfs_write(file.mnt, f->backing_handle, buf, count, offset);
+    rc = backing_write(f, buf, count, offset);
     vfs_node_unlock(&file);
     vfs_write_unlock(&file);
     fuse_conn_resume(fc, depth);

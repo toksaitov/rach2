@@ -14,7 +14,7 @@
 
 #include "lifecycle.h"
 
-#define MAX_PARTS 14
+#define MAX_PARTS 15
 
 /* A case: the start of the line that names a failure, and its parts in
  * order, each an assertion and the line that its pass prints. */
@@ -93,6 +93,7 @@ static const struct sole {
      {{"splice", "fuse io: requests and replies by splice passed"},
       {"registration", "fuse io: what registration refuses passed"},
       {"passthrough", "fuse io: passthrough to a backing file passed"},
+      {"passthrough-mapped", "fuse io: passthrough to a mapped file of a disk passed"},
       {"depth", "fuse io: a depth past the limit passed"},
       {"writeback", "fuse io: writes kept in pages and written back passed"},
       {"errors", "fuse io: a failed write-back reported once passed"},

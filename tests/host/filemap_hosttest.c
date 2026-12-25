@@ -716,12 +716,12 @@ uint32_t block_flags(block_device_t *device)
 }
 
 /** Not reached. */
-int copy_to_user(void __user *dst, const void *src, size_t n)
+size_t copy_to_buffer(void *dst, const void *src, size_t n, int fault)
 {
     (void)dst;
     (void)src;
-    (void)n;
-    return -EFAULT;
+    (void)fault;
+    return n;
 }
 
 /** Not reached. */

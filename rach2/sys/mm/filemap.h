@@ -230,21 +230,20 @@ void filemap_pin_dirty(struct vm_file *f, uint32_t pgoff);
  */
 
 /**
- * Copy up to `count` bytes at `off` of the file `ofd` is open on to the user
- * buffer `dst` from the page in memory that holds `off`, as Linux's
- * filemap_read copies the page cache's folio, so that a read sees the stores of
- * shared mappings without writing them back. The copy stays within that page;
- * the caller has cut `count` at the file's end. Returns the bytes copied; 0
- * when the page is not in memory, and the caller then reads the file; or
- * -EFAULT when the buffer cannot be written. A reference on the page is held
- * across the copy, which may sleep; the page is mapped (`kmap_cpu`) only to
- * copy each piece of at most 512 bytes into a buffer on the stack, so no
- * mapping is held across the user copy, whose fault may wait for a file's lock.
- * The page is looked for under the file's lock, which this takes and lets go
- * before the copy.
+ * Copy up to `count` bytes at `off` of the file `ofd` is open on to `dst`, the
+ * caller's memory or the kernel's (`copy_to_buffer`), from the page in memory
+ * that holds `off`, as Linux's filemap_read copies the page cache's folio, so
+ * that a read sees the stores of shared mappings without writing them back. The
+ * copy stays within that page; the caller has cut `count` at the file's end.
+ * Returns the bytes copied; 0 when the page is not in memory, and the caller
+ * then reads the file; or -EFAULT when the buffer cannot be written. A
+ * reference on the page is held across the copy, which may sleep; the page is
+ * mapped (`kmap_cpu`) only to copy each piece of at most 512 bytes into a
+ * buffer on the stack, so no mapping is held across the user copy, whose fault
+ * may wait for a file's lock. The page is looked for under the file's lock,
+ * which this takes and lets go before the copy.
  */
-int32_t filemap_read_resident(const struct open_file *ofd, uint64_t off, char __user *dst,
-                              uint32_t count);
+int32_t filemap_read_resident(const struct open_file *ofd, uint64_t off, char *dst, uint32_t count);
 
 /** After a truncation of the file `ino` of `mnt` to `size`, free the pages
  * in memory past the new end, which are first taken out of every mapping

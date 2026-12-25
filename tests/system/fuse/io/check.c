@@ -2,7 +2,8 @@
  * Check how a FUSE daemon moves bytes past its own copies, in a disposable
  * RAM boot: requests and replies spliced through pipes, whole or refused,
  * and files passed through to backing files the daemon registers, with the
- * refusals Linux gives; writeback.c checks the writeback cache. Each daemon
+ * refusals Linux gives, one of them on a disk; writeback.c checks the
+ * writeback cache. Each daemon
  * is a child that counts what reaches it in memory it shares with init,
  * which checks the counts.
  */
@@ -22,6 +23,11 @@
 #include <unistd.h>
 
 #include "io.h"
+
+/* The parts of Linux's <linux/loop.h> used here, which musl lacks. */
+#define LOOP_SET_FD       0x4C00
+#define LOOP_CLR_FD       0x4C01
+#define LOOP_CTL_GET_FREE 0x4C82
 
 volatile struct shared *sh;
 
@@ -560,6 +566,80 @@ static void check_passthrough(void)
     dprintf(1, "fuse io: passthrough to a backing file passed\n");
 }
 
+/** Attach the file open as `fd` to a free loop device, and return the
+ * device. */
+static int loop_on(int fd)
+{
+    int control = open("/dev/loop-control", O_RDWR), loop, n;
+    char path[32];
+
+    n = control >= 0 ? ioctl(control, LOOP_CTL_GET_FREE) : -1;
+    require(n >= 0, "a free loop device");
+    close(control);
+    snprintf(path, sizeof(path), "/dev/loop%d", n);
+    loop = open(path, O_RDWR);
+    require(loop >= 0 && ioctl(loop, LOOP_SET_FD, fd) == 0, "attach the backing file");
+    return loop;
+}
+
+/** Passthrough to a file of a disk while a mapping holds its pages: a read
+ * sees what the mapping stored, a write shows in the mapping and stays in the
+ * file after the write-back of the pages it went into, and what was stored
+ * behind the end reads as zeros once a write moves the end past it. A write is
+ * EBUSY while a loop device stands on the file. */
+static void check_mapped(void)
+{
+    static unsigned char buf[M_SIZE], zeros[16];
+    unsigned char *map;
+    int disk, fd, loop, i;
+    int32_t id;
+
+    require(mkdir(DISK, 0755) == 0 && mount("/dev/disk0", DISK, "ext2", 0, NULL) == 0,
+            "mount the disk");
+    disk = open(DISK "/m", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    require(disk >= 0 && write(disk, buf, M_SIZE) == M_SIZE, "make a backing file on the disk");
+    id = backing_open(NULL, 0, disk, 0);
+    require(id > 0, "BACKING_OPEN of a file of the disk");
+    sh->backing_id = id;
+    sh->pass = 1;
+    fd = open(PLACE "/p", O_RDWR);
+    require(fd >= 0, "open p for passthrough to the disk");
+    map = mmap(NULL, 3 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    require(map != MAP_FAILED, "map the file of the disk");
+    memcpy(map + 10, "stored", 6);
+    memcpy(map + 4096, "stored", 6);
+    require(pread(fd, buf, 6, 10) == 6 && !memcmp(buf, "stored", 6),
+            "a passthrough read sees a store of a mapping");
+    for (i = 0; i < 6000; i++) {
+        buf[i] = pattern((uint32_t)i) | 1u;
+    }
+    require(pwrite(fd, buf, 6000, 100) == 6000, "write over pages a mapping holds");
+    require(!memcmp(map + 100, buf, 6000), "a passthrough write shows in a mapping");
+    memcpy(map + M_SIZE + 8, "behind", 6);
+    require(pwrite(fd, "end", 3, M_SIZE + 100) == 3, "write behind the end");
+    require(!memcmp(map + M_SIZE, zeros, sizeof(zeros)) && !memcmp(map + M_SIZE + 100, "end", 3),
+            "bytes stored behind the end are zeros once the file is longer");
+    require(msync(map, 3 * 4096, MS_SYNC) == 0 && munmap(map, 3 * 4096) == 0,
+            "write the pages back");
+    memset(buf + 6000, 0, sizeof(buf) - 6000);
+    require(pread(disk, buf + 6000, 1000, 100) == 1000 && !memcmp(buf, buf + 6000, 1000) &&
+                pread(disk, buf + 6000, 6, 10) == 6 && !memcmp(buf + 6000, "stored", 6),
+            "a passthrough write stays in the file after the write-back of its pages");
+    require(ftruncate(disk, 3 * 4096) == 0, "make the file whole sectors");
+    loop = loop_on(disk);
+    require(pwrite(fd, "under", 5, 0) == -1 && errno == EBUSY,
+            "a passthrough write under a loop device is EBUSY");
+    require(ioctl(loop, LOOP_CLR_FD, 0) == 0 && close(loop) == 0, "detach the backing file");
+    require(pwrite(fd, "after", 5, 0) == 5, "write once the loop device is gone");
+    require(ioctl(dev, BACKING_CLOSE, &id) == 0, "BACKING_CLOSE of the disk's file");
+    close(fd);
+    sh->pass = 0;
+    settle();
+    close(disk);
+    require(umount(DISK) == 0, "unmount the disk");
+    dprintf(1, "fuse io: passthrough to a mapped file of a disk passed\n");
+}
+
 /** Answer the request of the second daemon, which takes passthrough at a
  * depth past Linux's limit: INIT, the root's attributes and STATFS. */
 static void depth_answer(int fd, const struct fuse_in *in)
@@ -676,6 +756,7 @@ int main(void)
     check_splice();
     check_registration();
     check_passthrough();
+    check_mapped();
     check_depth();
     require(umount(PLACE) == 0, "unmount");
     require(waitpid(daemon, &status, 0) == daemon && status == 0, "reap the daemon");

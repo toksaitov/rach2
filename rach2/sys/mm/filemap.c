@@ -2040,8 +2040,7 @@ int filemap_disk_mapped(const struct vfs_mount *mnt, uint64_t ino)
     return ds != NULL;
 }
 
-int32_t filemap_read_resident(const struct open_file *ofd, uint64_t off, char __user *dst,
-                              uint32_t count)
+int32_t filemap_read_resident(const struct open_file *ofd, uint64_t off, char *dst, uint32_t count)
 {
     uint32_t in = (uint32_t)(off % PAGE_SIZE), done, take, flags;
     struct vfs_ref file;
@@ -2049,7 +2048,7 @@ int32_t filemap_read_resident(const struct open_file *ofd, uint64_t off, char __
     uint8_t buf[512];
     uintptr_t phys = 0;
     uint8_t *page;
-    int rc = 0;
+    size_t left = 0;
 
     file.mnt = ofd->vmnt;
     file.node = ofd->vnode;
@@ -2071,15 +2070,15 @@ int32_t filemap_read_resident(const struct open_file *ofd, uint64_t off, char __
     if (count > PAGE_SIZE - in) {
         count = PAGE_SIZE - in;
     }
-    for (done = 0; done < count && rc == 0; done += take) {
+    for (done = 0; done < count && left == 0; done += take) {
         take = count - done < sizeof(buf) ? count - done : (uint32_t)sizeof(buf);
         page = kmap_cpu(phys, &flags);
         k_memcpy(buf, page + in + done, take);
         kunmap_cpu(page, flags);
-        rc = copy_to_user(dst + done, buf, take);
+        left = copy_to_buffer(dst + done, buf, take, BUFFER_FAULT);
     }
     free_frame(phys);
-    return rc == 0 ? (int32_t)count : -EFAULT;
+    return left == 0 ? (int32_t)count : -EFAULT;
 }
 
 void filemap_disk_written(const struct vfs_mount *mnt, uint64_t ino, uint64_t off, const void *buf,

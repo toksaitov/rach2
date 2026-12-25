@@ -9875,7 +9875,7 @@ static int32_t file_read_locked(struct open_file *ofd, char __user *buf, uint32_
             if (piece > PAGE_SIZE - (uint32_t)((pos + done) % PAGE_SIZE)) {
                 piece = PAGE_SIZE - (uint32_t)((pos + done) % PAGE_SIZE);
             }
-            r = filemap_read_resident(ofd, pos + done, buf + done, piece);
+            r = filemap_read_resident(ofd, pos + done, (char __force *)buf + done, piece);
             if (r == 0) {
                 r = file_read_plain(ofd, buf + done, piece, pos + done);
             }

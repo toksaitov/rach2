@@ -488,8 +488,10 @@ void fuse_file_io_release(struct fuse_file *f);
 
 /** Read or write through the backing file of the passthrough file `f`, as
  * Linux's `fuse_passthrough_read_iter` and `fuse_passthrough_write_iter`:
- * the bytes moved or the backing file's error. A write extends the size
- * kept of the node, expires its attributes and drops the pages it covers.
+ * the bytes moved or the backing file's error, -EBUSY for a write of one that
+ * a loop device stands on. A read sees what mappings of the backing file have
+ * stored, and a write goes into the pages they hold too. A write extends the
+ * size kept of the node, expires its attributes and drops the pages it covers.
  * May sleep. */
 int32_t fuse_backing_read(struct fuse_file *f, void *buf, uint32_t count, uint64_t offset);
 int32_t fuse_backing_write(struct fuse_file *f, const void *buf, uint32_t count, uint64_t offset);

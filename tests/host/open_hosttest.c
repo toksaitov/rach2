@@ -506,6 +506,13 @@ int copy_to_user(void __user *dst, const void *src, size_t n)
     return 0;
 }
 
+/** `copy_to_user` of a file's buffer, returning the bytes left: 0. */
+size_t copy_to_buffer(void *dst, const void *src, size_t n, int fault)
+{
+    (void)fault;
+    return (size_t)copy_to_user(dst, src, n);
+}
+
 /** `copy_to_user`, returning the bytes left: 0. */
 size_t copy_to_user_left(void __user *dst, const void *src, size_t n)
 {
