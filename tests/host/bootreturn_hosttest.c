@@ -2,7 +2,8 @@
  * bootreturn_hosttest.c: `bootctl return` on the fallback after the
  * candidate's root image did not come up, and the blocks `bootctl` puts in a
  * menu that a loss of power cut short, in a block of its own or in a command of
- * the user's, and the end `bootctl config` gives a menu.
+ * the user's, what it reads of a menu with a block that is not whole, and the
+ * end `bootctl config` gives a menu.
  *
  * host-tools: mkfatfixture
  * host-deps: tests/host/compat/command_host.c tools/etude/capture.c
@@ -304,6 +305,88 @@ static int user_rows(const char *marked, int cr)
     return bad;
 }
 
+/* The text of a row and its length, which a NUL in it does not end. */
+#define TEXT(s) s, sizeof(s) - 1
+
+#define USER      "set timeout=5\n"
+#define MINE      "menuentry mine {\n    boot\n}\n"
+#define IF_FSCK   "if [ \"${next_entry}\" = \"fsck\" ]; then\n"
+#define FSCK_HEAD "# bootctl fsck: armed at 1766650000\n"
+#define FSCK_TAIL "    boot\nfi\n# bootctl fsck: end\n"
+#define ROOT_HEAD                                               \
+    "# bootctl rootimage: one boot of a root image\n"           \
+    "menuentry \"Rach2 once from the root image A\" --id t {\n" \
+    "    boot\n"                                                \
+    "}\n"
+#define ROOT_IF "if [ \"${next_entry}\" = \"trialroot\" ]; then\n    boot\nfi\n"
+#define ROOT    ROOT_HEAD ROOT_IF "# bootctl rootimage: end\n"
+
+/* Menus as a write that was cut off, or a person, may have left them in the
+ * slot, and what is read of each. */
+static const struct {
+    const char *name;
+    const char *text;
+    uint32_t len;
+    const char *left;
+    uint32_t left_len;
+} left_rows[] = {
+    {"a block with its last line and an open if",
+     TEXT(USER FSCK_HEAD IF_FSCK "    set next_entry=\n" IF_FSCK FSCK_TAIL), TEXT(USER)},
+    {"an entry behind a block without its last line", TEXT(USER ROOT_HEAD ROOT_IF MINE),
+     TEXT(USER MINE)},
+    {"an entry behind a block without its if", TEXT(USER ROOT_HEAD MINE), TEXT(USER MINE)},
+    {"a block with one letter of its if", TEXT(USER ROOT_HEAD "i"), TEXT(USER)},
+    {"a block without its last line before a whole one", TEXT(USER ROOT_HEAD MINE ROOT),
+     TEXT(USER MINE ROOT)},
+    {"an entry behind two whole blocks", TEXT(USER ROOT ROOT MINE), TEXT(USER ROOT ROOT MINE)},
+    {"an entry behind a block, with Windows line ends",
+     TEXT("# bootctl fsck: armed at 1\r\n# bootctl fsck: end\r\nset a=1\r\n"),
+     TEXT("# bootctl fsck: armed at 1\r\n# bootctl fsck: end\r\nset a=1\r\n")},
+    {"a quote behind a NUL", TEXT("echo it\0's\n" USER), TEXT("echo it\0's\n" USER)},
+    {"an if whose line a NUL ends", TEXT(USER "if true; then\0; fi\n" MINE), TEXT(USER)},
+    {"a line of NULs behind a backslash", TEXT("echo a \\\n\0\0\0"), TEXT("echo a \\\n\0\0\0")},
+};
+
+/** How many lines of `menu` begin with `line`. */
+static int menu_count(const char *line)
+{
+    uint32_t at;
+    int n = 0;
+
+    for (at = menu_line(0, line); at < menu_len; at = menu_line(menu_next(at), line)) {
+        n++;
+    }
+    return n;
+}
+
+/** Read each menu of `left_rows` from the slot, and put both of bootctl's
+ *  blocks in, of which the menu then has one each, whatever it had before.
+ *  Returns how many rows failed. */
+static int read_rows(void)
+{
+    uint32_t i;
+    int bad = 0;
+
+    if (open_slot() != 0) {
+        return 1;
+    }
+    for (i = 0; i < sizeof(left_rows) / sizeof(left_rows[0]); i++) {
+        if (bootslot_write_menu(&bs, (const uint8_t *)left_rows[i].text, left_rows[i].len, errbuf,
+                                sizeof(errbuf)) != 0 ||
+            menu_load() != 0 || menu_len != left_rows[i].left_len ||
+            memcmp(menu, left_rows[i].left, menu_len) != 0 || block_put(0) != 0 ||
+            block_put(1) != 0 || menu_count(TRIAL_BEGIN) != 1 || menu_count(TRIAL_END) != 1 ||
+            menu_count(FSCK_BEGIN) != 1 || menu_count(FSCK_END) != 1 ||
+            menu_open((const char *)menu, menu_len) != 0) {
+            fprintf(stderr, "  FAIL: %s\n", left_rows[i].name);
+            bad++;
+        }
+    }
+    close(devfd);
+    devfd = -1;
+    return bad;
+}
+
 /** `bootctl config` of a menu whose last line has no newline: one is added
  * between its last word and the slot's padding, and a menu that fills the slot,
  * behind which there is no padding, is written as it is. Returns how many
@@ -370,6 +453,7 @@ int main(void)
     for (i = 0; i < 4; i++) {
         fails += user_rows(marked_menus[i / 2], (int)(i % 2));
     }
+    fails += read_rows();
     fails += full_rows();
     fails += config_rows();
     if (fails == 0) {

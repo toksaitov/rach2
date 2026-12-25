@@ -289,6 +289,8 @@ A write that the power cuts off leaves the old menu or the new one, whole
 or cut short, and GRUB runs nothing of a block that is cut short.
 The next command that puts a block of its own in the menu takes such a
 block out, since GRUB would run nothing behind it either.
+A block that lost only its last lines hides nothing behind it, and only the
+block goes.
 The same holds for a command of the file's own that has no end, whether the
 power cut it off or it was written so: an
 .Ic if ,
@@ -297,9 +299,10 @@ to the next.
 It is taken out from its first word on, with all that follows it.
 A faulty line that is not the file's unended last one stays, since GRUB
 drops it and goes on at the next.
+A NUL in the slot ends its line there, as it does for GRUB, and stays too.
 A last line without a newline is given one, unless the file fills the slot.
-An empty file, a file larger than the slot, or a disk without a menu
-slot is refused.
+An empty file, a file with a NUL, a file larger than the slot, or a disk
+without a menu slot is refused, with nothing written.
 The command also checks the boot lines as
 .Cm check-config
 does, before writing the slot.
