@@ -84,6 +84,7 @@ static struct {
     /* Get Max LUN is stalled. */
     int stall_max_lun;
     int lun_type[4];           /* the SCSI device type of each logical unit */
+    int fixed;                 /* no unit's medium can be taken out */
     const char *lun_serial[4]; /* each unit's serial page, NULL for the default */
     int no_serial_page;        /* INQUIRY of page 0x80 fails */
     int lun_ready_after[4];    /* how many TEST UNIT READY it fails first */
@@ -480,6 +481,7 @@ static void scsi_data_in(unsigned char *buffer, uint32_t length)
             return;
         }
         buffer[0] = (unsigned char)dev.lun_type[cmd.lun];
+        buffer[1] = dev.fixed ? 0 : 0x80;
         buffer[4] = 31;
         return;
     case 0x03: /* REQUEST SENSE */
@@ -1278,6 +1280,21 @@ static void changed_medium_rows(void)
           write_after(0, 9, 0x5C, 0, 0) == 0 && dev.medium[9 * SECTOR] == 0x5C && drops == 0);
 }
 
+/** A hard disk behind a USB bridge, which gives the code of a changed medium
+ * after a reset: its medium is the one it had, so only writes that no flush had
+ * followed are lost. */
+static void fixed_disk_rows(void)
+{
+    model_reset();
+    dev.fixed = 1;
+    CHECK("a hard disk is taken", msc_attach(0, 1, 0, EP_IN, EP_OUT) == 0);
+    CHECK("and comes up", run_until_settled(200));
+    CHECK("a write to it answered with a changed medium is sent again",
+          write_after(0, 3, 0x5A, 1, 0x28) == 0 && dev.medium[3 * SECTOR] == 0x5A && drops == 0);
+    CHECK("and one after a write not flushed fails",
+          write_after(0, 4, 0x5B, 1, 0x28) == -EIO && drops == 1);
+}
+
 /** A read answered with a UNIT ATTENTION that says no more is sent once
  * again, and fails with a second one. */
 static void unit_attention_rows(void)
@@ -1827,6 +1844,7 @@ int main(void)
     }
     unit_attention_rows();
     changed_medium_rows();
+    fixed_disk_rows();
 
     /* The flush's three answers. */
     model_reset();

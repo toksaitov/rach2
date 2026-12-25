@@ -87,6 +87,10 @@
 #define SENSE_ILLEGAL_REQUEST 0x05
 #define SENSE_UNIT_ATTENTION  0x06
 
+/* The bit of the second byte of INQUIRY's standard answer that a unit whose
+ * medium can be taken out sets (SPC-4, 6.4.2). */
+#define INQUIRY_REMOVABLE 0x80
+
 /* The additional sense codes of a UNIT ATTENTION that this driver acts on
  * (SPC-4, table 56), in byte 12 of the sense. */
 #define ASC_MEDIUM_CHANGED 0x28 /* another medium may be in the unit */
@@ -178,6 +182,7 @@ struct msc_lun {
     uint64_t blocks; /* 512-byte blocks */
     uint32_t block_size;
     int write_protect;
+    int fixed;       /* its medium cannot be taken out, by INQUIRY's RMB bit */
     int unflushed;   /* a write was answered since the last flush that ended well */
     int lost;        /* its medium is no longer the one it was published with
                       * (`unit_lost`): every request for it fails */
@@ -1499,21 +1504,27 @@ static void serve_end(struct msc_device *m, int status)
  * Whether the sense in `scratch`, whose key is UNIT ATTENTION, says that the
  * medium of the unit served is no longer the one its holders wrote: another one
  * may be in it, or a reset has emptied a cache with writes that no flush had
- * followed.
+ * followed. A hard disk, whose medium cannot be taken out (`fixed`), gives the
+ * code of a change after a reset too, so there it says no more than that.
  */
 static int medium_lost(const struct msc_device *m)
 {
+    const struct msc_lun *u = &m->luns[m->lun];
     int asc = m->data_moved > 12 ? m->scratch[12] : 0;
 
-    return asc == ASC_MEDIUM_CHANGED || (asc == ASC_RESET && m->luns[m->lun].unflushed);
+    if (asc == ASC_MEDIUM_CHANGED && !u->fixed) {
+        return 1;
+    }
+    return (asc == ASC_MEDIUM_CHANGED || asc == ASC_RESET) && u->unflushed;
 }
 
 /**
  * Fail the request being served and serve the unit no more, since its medium is
  * no longer the one that a mount, the buffer cache and the partition table know
  * (`medium_lost`): a write sent again would go over another volume. Linux
- * refuses a removable disk from then on in the same way (`changed`,
- * scsi_io_completion_action, drivers/scsi/scsi_lib.c). A device with no other
+ * refuses a removable disk from then on in the same way, and sends the command
+ * to a fixed one again (`changed`, scsi_io_completion_action,
+ * drivers/scsi/scsi_lib.c). A device with no other
  * unit in service is handed to the core, whose port reset brings the medium
  * back as a new disk; one with others keeps them, and this unit returns when
  * the device is plugged in again.
@@ -1611,6 +1622,7 @@ static void step_command_done(struct msc_device *m)
             next_lun(m, "it is not a disk");
             return;
         }
+        m->luns[m->lun].fixed = (m->scratch[1] & INQUIRY_REMOVABLE) == 0;
         take_string(m->vendor, &m->scratch[8], 8);
         take_string(m->product, &m->scratch[16], 16);
         m->luns[m->lun].serial[0] = '\0';
