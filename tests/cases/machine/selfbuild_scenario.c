@@ -18,19 +18,20 @@
 #include "bootslot.h"
 #include "lifecycle.h"
 
-/* The root's partition on the ext2 disk: 128 MiB at LBA 2048. */
+/* The root's partition on the ext2 disk: 160 MiB at LBA 2048. */
 #define PART_OFFSET 1048576L
-#define PART_SIZE   134217728L
+#define PART_SIZE   167772160L
 
 /* The root's partition on the KRFFS disk, which suites.mk makes with
- * `128 112`: 112 MiB at LBA 2048, larger than the LC_PART_SIZE of os-real's
+ * `160 144`: 144 MiB at LBA 2048, larger than the LC_PART_SIZE of os-real's
  * other disks. */
-#define KRFFS_PART_SIZE "117440512"
+#define KRFFS_PART_SIZE "150994944"
 
 /* The free bytes a build needs on the root: the copied source tree, the
  * objects, the response file and the kernel set aside, with margin. The
- * x86-64 build with ACPICA takes about 39 MiB and its kernel 3.1 MB. */
-#define NEED_BYTES 50331648L
+ * x86-64 build with ACPICA takes about 58 MiB on ext2 and its kernel, which
+ * is there twice, 8.7 MB. */
+#define NEED_BYTES 75497472L
 
 /* The least a kernel can be: the tcc-linked kernel is about 1.7 MB on i686
  * and 2.0 MB on x86-64, and a smaller file is a build that stopped short. */
@@ -484,7 +485,8 @@ static int ext2_root(struct sb *s)
  * Report assertion `room`: the root of the private copy of the disk has the
  * free bytes a build needs, read on the host before the machine starts:
  * from the free-node chain of a KRFFS root, and from the superblock of an
- * ext2 one.
+ * ext2 one, less the blocks it keeps for root, which the test account that
+ * builds may not take.
  */
 static void room(struct sb *s)
 {
@@ -495,7 +497,7 @@ static void room(struct sb *s)
     char *krffs[] = {name, free_opt, image_opt, s->image, offset_opt, offset, size_opt, size, NULL};
     char *ext2[] = {debugfs, request_opt, request, s->root, NULL};
     const char *copy, *p;
-    long free_bytes = -1, blocks = -1, block = -1;
+    long free_bytes = -1, blocks = -1, kept = -1, block = -1;
 
     if (!lc_step(&s->l, "room"))
         return;
@@ -514,10 +516,12 @@ static void room(struct sb *s)
     if (out != NULL && s->ext2) {
         if ((p = strstr(out, "Free blocks:")) != NULL)
             blocks = strtol(p + 12, NULL, 10);
+        if ((p = strstr(out, "Reserved block count:")) != NULL)
+            kept = strtol(p + 21, NULL, 10);
         if ((p = strstr(out, "Block size:")) != NULL)
             block = strtol(p + 11, NULL, 10);
-        if (blocks >= 0 && block > 0)
-            free_bytes = blocks * block;
+        if (blocks >= 0 && kept >= 0 && block > 0)
+            free_bytes = (blocks - kept) * block;
     } else if (out != NULL && *out >= '0' && *out <= '9') {
         free_bytes = strtol(out, NULL, 10);
     }
