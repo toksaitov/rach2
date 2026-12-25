@@ -63,6 +63,11 @@ GREP = """#!/bin/sh
 [ "$3" != /proc/filesystems ] || set -- "$1" "$2" STATE/types
 exec PROGRAM "$@"
 """
+# Its cat, which has the case's disks in /proc/disk.
+CAT = """#!/bin/sh
+[ "$1" != /proc/disk ] || set -- CASE/proc-disk
+exec PROGRAM "$@"
+"""
 
 
 def run(*argv, **more):
@@ -214,6 +219,7 @@ class Case:
             write(f"{state}/{name}", value)
         write(f"{state}/types", f"nodev\tproc\n\t{types}\n")
         write(f"{bin_dir}/grep", GREP.replace("STATE", state).replace("PROGRAM", shutil.which("grep")))
+        write(f"{bin_dir}/cat", CAT.replace("CASE", self.dir).replace("PROGRAM", shutil.which("cat")))
         ours = "bootctl" if booted.startswith("recovery") else "rach2-bootctl"
         write(f"{bin_dir}/bootctl", "#!/bin/sh\necho \"Unknown command verb '$1'.\" >&2\nexit 1\n")
         write(f"{bin_dir}/{ours}", BOOTCTL.replace("STATE", state))
