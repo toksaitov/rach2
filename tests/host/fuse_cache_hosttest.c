@@ -899,6 +899,14 @@ static void refused_write_back(void)
     (void)fuse_writeback(file, NULL, 0);
     CHECK(fuse_wb_report(file) == -EIO && fuse_wb_report(file) == 0,
           "the close tells what no fsync has, once");
+    refused_write(-EIO);
+    CHECK(fuse_wb_settle(&writer) == -EIO && fuse_wb_settle(&writer) == 0,
+          "a direct transfer tells the failure of its write-back once");
+    refused_write(-EIO);
+    (void)fuse_writeback(file, NULL, 0);
+    CHECK(fuse_wb_settle(&writer) == -EIO && fuse_wb_report(file) == 0,
+          "and that of one before it, and the close no more");
+    CHECK(fuse_wb_sync(&writer) == -EIO, "which an fsync still tells");
     refusal = 0;
     file_ino = FILE_ID;
     end();

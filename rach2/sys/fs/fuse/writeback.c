@@ -69,6 +69,13 @@ int fuse_wb_report(struct fuse_node *n)
     return rc;
 }
 
+int fuse_wb_settle(struct fuse_file *f)
+{
+    int rc = fuse_writeback(f->node, f, 0), told = fuse_wb_report(f->node);
+
+    return rc != 0 ? rc : told;
+}
+
 int fuse_wb_sync(struct fuse_file *f)
 {
     struct fuse_node *n = f->node;

@@ -275,12 +275,12 @@ static int direct(const struct fuse_file *f)
 
 /** Write back the dirty pages of the node of `f`, and wait for those on
  * their way, before a direct read or write moves its bytes past them: 0, or
- * the write-back's error, which ends the direct read or write, as Linux's
- * `kiocb_write_and_wait` does, since the daemon then has older bytes. The
- * error is recorded for fsync and close too. */
+ * the write-back's error (`fuse_wb_settle`), which ends the direct read or
+ * write, as Linux's `kiocb_write_and_wait` does, since the daemon then has
+ * older bytes. */
 static int direct_settle(struct fuse_file *f)
 {
-    return fuse_wb_on(f->node) ? fuse_writeback(f->node, f, 0) : 0;
+    return fuse_wb_on(f->node) ? fuse_wb_settle(f) : 0;
 }
 
 /** Whether the file open as `f` reads and writes its backing file. */

@@ -580,6 +580,13 @@ int fuse_writeback_all(struct fuse_fs *fs);
  * `filemap_check_errors`; it is reported once. */
 int fuse_wb_report(struct fuse_node *n);
 
+/** `fuse_writeback` through `f` for a transfer past the pages: 0, its failure,
+ * or that of an earlier write-back that nobody was told of but by an fsync. The
+ * transfer tells it, and close then does not, as after Linux's
+ * `filemap_write_and_wait_range` (mm/filemap.c); an fsync still does. May
+ * sleep. */
+int fuse_wb_settle(struct fuse_file *f);
+
 /** Write back the file open as `f` with its times, for fsync: 0, this
  * write-back's failure, or the last of an earlier one that no fsync through `f`
  * has told, which an open finds told once another handle's fsync has, as

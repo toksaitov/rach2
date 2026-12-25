@@ -406,7 +406,7 @@ static void check_far(void)
 /** Direct I/O beside a dirty page the daemon refuses: the read and the
  * write fail with the write-back's error, where a READ would give the
  * daemon's older bytes and a WRITE would go before the page's, and neither
- * is sent. */
+ * is sent. The program was told, so close is silent, as on Linux. */
 static void check_direct(void)
 {
     static unsigned char page[4096] __attribute__((aligned(4096)));
@@ -430,7 +430,7 @@ static void check_direct(void)
                 pwrite(direct, got, sizeof(got), 0) == -1 && errno == EIO && sh->wb_plain == plain,
             "and so does a direct write");
     sh->wb_fail = 0;
-    require(close(fd) == -1 && errno == EIO && close(direct) == 0, "close reports it too, once");
+    require(close(fd) == 0 && close(direct) == 0, "close does not report it again");
     dprintf(1, "fuse io: direct I/O after a failed write-back passed\n");
 }
 
