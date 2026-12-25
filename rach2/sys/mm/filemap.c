@@ -163,7 +163,7 @@ struct dshare {
     uint64_t clean;
     struct shmem sh;
     /* The pages a shared mapping may have stored into and the file may
-     * lack, a dirty bit each, in leaves of SHMEM_LEAF bits made at a page's
+     * lack, a dirty bit each, in leaves of DSHARE_LEAF bits made at a page's
      * first write fault (`filemap_mkwrite_disk`), as Linux marks a folio
      * dirty at page_mkwrite: only these are written back, so that a page
      * read from a hole and never stored to leaves the hole a hole. A
@@ -225,8 +225,9 @@ struct dshare {
     struct vm_spaces spaces;
 };
 
-/* The words of a leaf of `stored`. */
-#define DSHARE_STORED_WORDS (SHMEM_LEAF / 32u)
+/* The pages a leaf of `stored` has a bit for, and its words. */
+#define DSHARE_LEAF         1024u
+#define DSHARE_STORED_WORDS (DSHARE_LEAF / 32u)
 
 /* The ticks a pass goes on, at the least, before it rests for one for reclaim
  * (`dshare_rest`). */
@@ -575,7 +576,7 @@ static int filemap_writes(const struct filemap *m)
  * answer that lasts. */
 static int dshare_stored(struct dshare *ds, uint32_t i)
 {
-    uint32_t leaf = i / SHMEM_LEAF, bit = i % SHMEM_LEAF, flags;
+    uint32_t leaf = i / DSHARE_LEAF, bit = i % DSHARE_LEAF, flags;
     int set;
 
     flags = spin_lock_irqsave(&ds->bits);
@@ -600,7 +601,7 @@ static uint32_t dshare_dirty(struct dshare *ds)
  * when it was clear. Under `bits`. */
 static void dshare_set_locked(struct dshare *ds, uint32_t i)
 {
-    uint32_t bit = i % SHMEM_LEAF, *w = &ds->stored[i / SHMEM_LEAF][bit / 32u];
+    uint32_t bit = i % DSHARE_LEAF, *w = &ds->stored[i / DSHARE_LEAF][bit / 32u];
 
     if (!(*w & (1u << (bit % 32u)))) {
         *w |= 1u << (bit % 32u);
@@ -624,7 +625,7 @@ static void dshare_set_locked(struct dshare *ds, uint32_t i)
  */
 static int dshare_mark(struct dshare *ds, uint32_t i)
 {
-    uint32_t leaf = i / SHMEM_LEAF, have, n = 0, flags;
+    uint32_t leaf = i / DSHARE_LEAF, have, n = 0, flags;
     uint32_t **dir = NULL, **old = NULL, *made = NULL;
     int ready;
 
@@ -685,10 +686,10 @@ static uint32_t dshare_bits(uint32_t w)
  * a write of the page. Takes `bits`, under the file's lock. */
 static void dshare_clear(struct dshare *ds, uint32_t i)
 {
-    uint32_t bit = i % SHMEM_LEAF, *w, flags;
+    uint32_t bit = i % DSHARE_LEAF, *w, flags;
 
     flags = spin_lock_irqsave(&ds->bits);
-    w = &ds->stored[i / SHMEM_LEAF][bit / 32u];
+    w = &ds->stored[i / DSHARE_LEAF][bit / 32u];
     if (*w & (1u << (bit % 32u))) {
         *w &= ~(1u << (bit % 32u));
         ds->ndirty--;
@@ -708,8 +709,8 @@ static uint32_t *dshare_cut_locked(struct dshare *ds, uint32_t leaf, uint32_t fi
     if (!words) {
         return NULL;
     }
-    if (leaf == first / SHMEM_LEAF && first % SHMEM_LEAF != 0) {
-        w = (first % SHMEM_LEAF) / 32u;
+    if (leaf == first / DSHARE_LEAF && first % DSHARE_LEAF != 0) {
+        w = (first % DSHARE_LEAF) / 32u;
         if (first % 32u) {
             keep = (1u << (first % 32u)) - 1u;
             n += dshare_bits(words[w] & ~keep);
@@ -723,7 +724,7 @@ static uint32_t *dshare_cut_locked(struct dshare *ds, uint32_t leaf, uint32_t fi
     }
     ds->ndirty -= n;
     *cleared += n;
-    if (leaf > first / SHMEM_LEAF || first % SHMEM_LEAF == 0) {
+    if (leaf > first / DSHARE_LEAF || first % DSHARE_LEAF == 0) {
         ds->stored[leaf] = NULL;
         return words;
     }
@@ -741,7 +742,7 @@ static uint32_t dshare_unmark_from(struct dshare *ds, uint32_t first)
     uint32_t leaf, cleared = 0, flags, *gone;
     int more;
 
-    for (leaf = first / SHMEM_LEAF;; leaf++) {
+    for (leaf = first / DSHARE_LEAF;; leaf++) {
         flags = spin_lock_irqsave(&ds->bits);
         more = leaf < ds->nstored;
         gone = more ? dshare_cut_locked(ds, leaf, first, &cleared) : NULL;
@@ -959,8 +960,8 @@ static uint32_t dshare_next(struct dshare *ds, uint32_t i, uint32_t end)
     int past, have;
 
     while (i < end) {
-        leaf = i / SHMEM_LEAF;
-        bit = i % SHMEM_LEAF;
+        leaf = i / DSHARE_LEAF;
+        bit = i % DSHARE_LEAF;
         flags = spin_lock_irqsave(&ds->bits);
         past = leaf >= ds->nstored;
         have = !past && ds->stored[leaf] != NULL;
@@ -975,7 +976,7 @@ static uint32_t dshare_next(struct dshare *ds, uint32_t i, uint32_t end)
             }
             return i < end ? i : end;
         }
-        skip = have ? (i | 31u) + 1u : (leaf + 1u) * SHMEM_LEAF;
+        skip = have ? (i | 31u) + 1u : (leaf + 1u) * DSHARE_LEAF;
         if (skip <= i) {
             return end; /* past the last page a 32-bit index names */
         }

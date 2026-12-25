@@ -27,8 +27,15 @@
 #include "../lib/kint.h"
 #include "vm.h"
 
-/* The pages one leaf of a table reaches: 1024 entries. */
-#define SHMEM_LEAF 1024u
+/* The entries of a node of a table, and so the pages one leaf reaches, as
+ * Linux's xarray has 64 slots in a node (XA_CHUNK_SIZE): a node is one block
+ * of the heap, 512 bytes on x86-64 and 256 on i686. */
+#define SHMEM_LEAF_BITS 6u
+#define SHMEM_LEAF      (1u << SHMEM_LEAF_BITS)
+
+/* The pages a walk of a table looks at before it gives way, a node it finds
+ * counting as SHMEM_LEAF of them. */
+#define SHMEM_WALK 1024u
 
 /*
  * A count of the pages that files hold against a limit, which a tmpfs mount
@@ -63,10 +70,13 @@ struct shmem_policy {
 /*
  * The bytes of a file kept in memory: a table of frames, one per page, a page
  * allocated when it is first written or mapped, and a size. A tmpfs file and
- * the memory of a shared anonymous mapping are one each. The table is a
- * directory of leaves of SHMEM_LEAF entries, a leaf made when a page in its
- * span is, so a hole costs nothing and a file reaches SHMEM_MAX_SIZE without
- * one array of that length. The table holds one reference to each frame, and
+ * the memory of a shared anonymous mapping are one each. The table is a tree
+ * of nodes of SHMEM_LEAF entries, as Linux's xarray is: a leaf's entries are
+ * the pages, another node's the nodes below it, and a level comes on top when
+ * a page lies past those the tree reaches. A node is made when a page in its
+ * span is and goes with the last one, so a hole costs nothing, a page alone in
+ * its span costs at most six small blocks, and no file needs a run of the
+ * heap's pages. The table holds one reference to each frame, and
  * a shared mapping holds one more for every page it maps. `maps` counts the
  * mappings (filemap.c) that map the memory. A truncation sets the size first
  * and then takes the pages it frees out of every mapping, so that a mapping
@@ -80,8 +90,8 @@ struct shmem_policy {
  * table and every member but `id`, `quota`, `policies`, `spaces`, `disk`,
  * `swap` and the links and the hold of the list of tables. It is taken with
  * interrupts off, before a page-table lock, the page lists' and swap's, and
- * nothing sleeps under it. The frames, leaves and directories a change needs
- * are made before it is taken, and the entry is looked at again.
+ * nothing sleeps under it. The frames and nodes a change needs are made
+ * before it is taken, and the entry is looked at again.
  *
  * Reclaim finds a table from a frame with no lock but RCU's read section
  * (`shmem_reclaim`), so the memory of a table that was `swap` is freed only
@@ -93,10 +103,10 @@ struct shmem {
      * futex in a shared mapping is named by it (proc/futex.c), as Linux names
      * one by the inode's i_sequence. */
     uint64_t id;
-    uintptr_t **leaves; /* the directory: each leaf's frames, NULL for none */
-    uint32_t nleaves;   /* the directory's length */
-    uint32_t npages;    /* the pages the directory reaches, nleaves leaves' */
-    uint32_t held;      /* the frames the table holds */
+    uintptr_t *root; /* the top node, which with one level is a leaf; NULL for none */
+    uint32_t levels; /* the nodes from the top one to a leaf, both counted */
+    uint32_t npages; /* the pages the levels reach, 0 for a table with none */
+    uint32_t held;   /* the frames the table holds */
     /* The file's size in bytes, changed by `shmem_size_set` alone, and read
      * without the lock by `shmem_size`: two words on i686, whose change
      * `size_moves` counts, odd during one. */
@@ -291,23 +301,28 @@ int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t phys);
  * Find the first page from `*pgoff` on that has a frame, for a walk of the
  * table of a disk file, whose lock the caller holds: the frame, with the page
  * in `*pgoff`, or 0 at the table's end or once `*looks` entries were looked at.
- * Each entry, or leaf the table lacks, takes one off `*looks`, and `*pgoff` is
- * where the walk goes on.
+ * Each entry, or gap between two leaves, takes one off `*looks`, and `*pgoff`
+ * is where the walk goes on.
  */
 uintptr_t shmem_next(struct shmem *sh, uint32_t *pgoff, uint32_t *looks);
 
-/** Give every page of [off, off + len) a frame, zeroed where there was none,
- * as fallocate(2) does, and leave the size as it is, giving way after every
- * SHMEM_LEAF pages; 0, or -ENOSPC when a
- * frame or the quota's room runs out, or -EFBIG past SHMEM_MAX_SIZE. */
+/** The first page from `pgoff` on in a leaf the table has, or the table's
+ * reach, `npages`, for none: a walk passes the gap between two leaves in one
+ * step, however long. */
+uint32_t shmem_next_leaf(struct shmem *sh, uint32_t pgoff);
+
+/** Give every page of [off, off + len) a frame, zeroed where there was none, as
+ * fallocate(2) does, and leave the size as it is, giving way after every
+ * SHMEM_WALK pages; 0, or -ENOSPC when a frame or the quota's room runs out, or
+ * -EFBIG past SHMEM_MAX_SIZE. */
 int shmem_allocate(struct shmem *sh, uint64_t off, uint64_t len);
 
 /** Make [off, off + len) read as zeros, as a punched hole does: a page it
  * covers whole is freed while no mapping maps the memory and zeroed in place
- * while one does, and the parts of the pages at its ends are zeroed. A page
- * in swap covered whole gives its slot back; one at an end is read back
- * first, which may sleep. The walk passes over a leaf the table does not
- * have whole, and gives way after each leaf. The caller's lock of the file
+ * while one does, and the parts of the pages at its ends are zeroed. A page in
+ * swap covered whole gives its slot back; one at an end is read back first,
+ * which may sleep. The walk passes over the gap between two leaves in one step,
+ * and gives way after every SHMEM_WALK pages. The caller's lock of the file
  * keeps a write and a truncation out. 0, or -ENOMEM or -EIO when a page at an
  * end could not be read back, the pages before it made zeros already. */
 int shmem_punch(struct shmem *sh, uint64_t off, uint64_t len);
@@ -325,8 +340,8 @@ void shmem_free(struct shmem *sh);
 void shmem_move(struct shmem *to, struct shmem *from);
 
 /**
- * Free as `shmem_free` does, giving way to the tick's switch after each leaf of
- * SHMEM_LEAF pages (`sched_give_way`), for a caller that may sleep and whose
+ * Free as `shmem_free` does, giving way to the tick's switch after every
+ * SHMEM_WALK pages (`sched_give_way`), for a caller that may sleep and whose
  * `sh` no other thread reaches. There are three: tmpfs, for a file that has
  * lost its last name and its last hold, `filemap_release`, for shared anonymous
  * memory's own pages once the mapping is off its list and its last region is
@@ -364,7 +379,7 @@ int shmem_swap_setup(size_t frames);
 /**
  * Read back every page of a table that is `swap` whose slot is on the area
  * `area`, for swapoff: 0, -EINTR on a signal, -ENOMEM or -EIO. Sleeps, and
- * gives way after every 16 pages read back and every leaf scanned
+ * gives way after every 16 leaves scanned or pages read back
  * (`sched_give_way`). The caller holds no lock but a mutex.
  */
 int shmem_swap_unuse(int area);

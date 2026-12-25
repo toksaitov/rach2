@@ -145,11 +145,12 @@ void mmio_unmap(uintptr_t va, size_t size)
 
 /*
  * A memory object whose fill adopts up to SH_PAGES pages, which is all a row
- * gives one, into leaf 0 of a directory of SH_LEAVES leaves of SHMEM_LEAF
- * frames, as mm/shmem.c keeps its table. The directory reaches one leaf
- * once a page is adopted; a row may move pages into the far leaf, the
- * directory's last, by hand, leaving the leaves between it and leaf 0
- * missing. `sh_lookups` counts the frames asked for.
+ * gives one, into leaf 0 of a table of up to SH_LEAVES leaves of SHMEM_LEAF
+ * frames, whose addresses are in `sh_dir`: the model's table is flat, and its
+ * record's top node is `sh_dir`. The table reaches one leaf once a page is
+ * adopted; a row may move pages into the far leaf, the last, by hand, leaving
+ * the leaves between it and leaf 0 missing. `sh_lookups` counts the frames
+ * asked for.
  */
 #define SH_PAGES  8u
 #define SH_LEAVES 3u
@@ -167,14 +168,23 @@ void shmem_init(struct shmem *sh)
 uintptr_t shmem_resident(struct shmem *sh, uint32_t pgoff)
 {
     sh_lookups++;
-    if (pgoff >= sh->npages || !sh->leaves[pgoff / SHMEM_LEAF]) {
+    if (pgoff >= sh->npages || !sh_dir[pgoff / SHMEM_LEAF]) {
         return 0;
     }
-    return sh->leaves[pgoff / SHMEM_LEAF][pgoff % SHMEM_LEAF];
+    return sh_dir[pgoff / SHMEM_LEAF][pgoff % SHMEM_LEAF];
+}
+
+/** The first page from `pgoff` on in a leaf `sh_dir` has, or `npages`. */
+uint32_t shmem_next_leaf(struct shmem *sh, uint32_t pgoff)
+{
+    while (pgoff < sh->npages && !sh_dir[pgoff / SHMEM_LEAF]) {
+        pgoff = (pgoff / SHMEM_LEAF + 1u) * SHMEM_LEAF;
+    }
+    return pgoff < sh->npages ? pgoff : sh->npages;
 }
 
 /** Take `phys` at `pgoff` with the caller's reference, and add the
- * mapping's, as mm/shmem.c does; the directory reaches leaf 0 after. */
+ * mapping's, as mm/shmem.c does; the table reaches leaf 0 after. */
 uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
 {
     if (pgoff >= SH_PAGES || sh_frames[pgoff]) {
@@ -182,9 +192,9 @@ uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
         return 0;
     }
     sh_dir[0] = sh_frames;
-    sh->leaves = sh_dir;
-    if (sh->nleaves == 0) {
-        sh->nleaves = 1;
+    sh->root = (uintptr_t *)sh_dir;
+    if (sh->npages == 0) {
+        sh->levels = 1;
         sh->npages = SHMEM_LEAF;
     }
     sh_frames[pgoff] = phys;
@@ -192,22 +202,22 @@ uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
     return phys;
 }
 
-/** Drop every page's reference and the directory. */
+/** Drop every page's reference and the leaves. */
 void shmem_free(struct shmem *sh)
 {
     uint32_t l, i;
 
-    for (l = 0; sh->leaves && l < sh->nleaves; l++) {
-        for (i = 0; sh->leaves[l] && i < SHMEM_LEAF; i++) {
-            if (sh->leaves[l][i]) {
-                frame_unref(sh->leaves[l][i]);
-                sh->leaves[l][i] = 0;
+    for (l = 0; sh->root && l < sh->npages / SHMEM_LEAF; l++) {
+        for (i = 0; sh_dir[l] && i < SHMEM_LEAF; i++) {
+            if (sh_dir[l][i]) {
+                frame_unref(sh_dir[l][i]);
+                sh_dir[l][i] = 0;
             }
         }
         sh_dir[l] = NULL;
     }
-    sh->leaves = NULL;
-    sh->nleaves = sh->npages = 0;
+    sh->root = NULL;
+    sh->levels = sh->npages = 0;
 }
 
 /** No eventfd is rung: the rows poll. */

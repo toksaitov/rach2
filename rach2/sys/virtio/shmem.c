@@ -933,24 +933,11 @@ static int backing_adopt(struct vshm *vs, struct shmem *sh, uint32_t at, uint32_
 }
 
 /** The first page of `sh` from `i` on, short of `end`, in a leaf its
- * table has, or `end`: a leaf the table lacks holds no page and is passed
+ * table has, or `end`: the gap between two leaves holds no page and is passed
  * whole, as is the table's reach past the pages it adopted. */
-static uint32_t backing_next(const struct shmem *sh, uint32_t i, uint32_t end)
+static uint32_t backing_next(struct shmem *sh, uint32_t i, uint32_t end)
 {
-    uint32_t leaf = i / SHMEM_LEAF;
-
-    if (end > sh->npages) {
-        end = sh->npages;
-    }
-    while (leaf < sh->nleaves && !sh->leaves[leaf]) {
-        leaf++;
-    }
-    if (leaf >= sh->nleaves) {
-        return end;
-    }
-    if (i < leaf * SHMEM_LEAF) {
-        i = leaf * SHMEM_LEAF;
-    }
+    i = shmem_next_leaf(sh, i);
     return i < end ? i : end;
 }
 

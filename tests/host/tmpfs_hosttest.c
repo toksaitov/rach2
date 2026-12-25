@@ -239,22 +239,46 @@ static int heap_refuses(void)
     return heap_fails_in > 0 && --heap_fails_in == 0;
 }
 
+/* The blocks out, and the most bytes one was asked to have. */
+static int heap_blocks;
+static size_t heap_most;
+
+/** `p`, a block of `n` bytes, counted unless it is NULL. */
+static void *heap_counted(void *p, size_t n)
+{
+    heap_blocks += p != NULL;
+    heap_most = n > heap_most ? n : heap_most;
+    return p;
+}
+
 /** The host's allocation, or NULL when `heap_refuses`. */
 void *kmalloc(size_t n)
 {
-    return heap_refuses() ? NULL : malloc(n);
+    return heap_counted(heap_refuses() ? NULL : malloc(n), n);
 }
 
 /** The host's zeroed allocation, or NULL when `heap_refuses`. */
 void *kzalloc(size_t n)
 {
-    return heap_refuses() ? NULL : calloc(1, n);
+    return heap_counted(heap_refuses() ? NULL : calloc(1, n), n);
 }
 
 /** Free what `kmalloc` or `kzalloc` gave. */
 void kfree(void *p)
 {
+    heap_blocks -= p != NULL;
     free(p);
+}
+
+/* The batches of buffers the cache has to give back, and the times it was
+ * asked for one. */
+static uint32_t rooms, room_asks;
+
+/** A batch of the cache's buffers, while `rooms` has one. */
+uint32_t mem_heap_room(void)
+{
+    room_asks++;
+    return rooms ? rooms-- : 0;
 }
 
 static int64_t clock_sec = 1000;
@@ -285,7 +309,7 @@ int32_t vfs_newsize_ok(uint64_t size, uint64_t end)
 /* The frames: page i of `pool` is the frame at physical address
  * (i + 1) * PAGE_SIZE, so that no frame is at 0, and `refs[i]` counts its
  * references, 0 for a free frame. */
-#define POOL 64
+#define POOL 128
 static unsigned char pool[POOL][PAGE_SIZE];
 static int refs[POOL];
 
@@ -555,7 +579,7 @@ static void sparse(void)
     k_memset(&cs, 0, sizeof(cs));
     service_points = 0;
     tmpfs_cachestat(&mnt, f, 0, 0xFFFFFFFEu, &cs);
-    CHECK(cs.cache == 1 && cs.dirty == 0 && service_points == 1);
+    CHECK(cs.cache == 1 && cs.dirty == 0 && service_points == 0);
     CHECK(tmpfs_unlink(&mnt, NULL, "cache") == 0);
     tmpfs_put(&mnt, f);
     CHECK(frames_in_use() == frames);
@@ -1297,7 +1321,7 @@ static void unreadable_tail(void)
     CHECK(tmpfs_fallocate(&mnt, f, 0x03, PAGE_SIZE + 102, 2) == -EIO && IS_SWAP(*slot(sh, 1)));
     CHECK(tmpfs_truncate(&mnt, f, PAGE_SIZE + 200, 1) == 0 && sh->size == PAGE_SIZE + 200 &&
           IS_SWAP(*slot(sh, 1)));
-    CHECK(tmpfs_fallocate(&mnt, f, 0x03, PAGE_SIZE, PAGE_SIZE) == 0 && *slot(sh, 1) == 0 &&
+    CHECK(tmpfs_fallocate(&mnt, f, 0x03, PAGE_SIZE, PAGE_SIZE) == 0 && slot(sh, 1) == NULL &&
           sh->swapped == 0);
     CHECK(tmpfs_truncate(&mnt, f, PAGE_SIZE + 102, 1) == 0 && sh->size == PAGE_SIZE + 102);
     k_memset(buf, 0x5A, sizeof(buf));
@@ -1308,18 +1332,19 @@ static void unreadable_tail(void)
     CHECK(frames_in_use() == frames);
 }
 
-/** Make the file `name` in the root with one page in each of leaves 0 to
- *  3, so that its table is the four leaves, each present. Returns it,
- *  held. */
-static void *four_leaves(const char *name)
+/* The leaves a walk looks at before it gives way. */
+#define WALK_LEAVES (SHMEM_WALK / SHMEM_LEAF)
+
+/** Make the file `name` in the root with one page in each leaf of four walks'
+ *  worth of them. Returns it, held. */
+static void *four_walks(const char *name)
 {
     void *f = make(NULL, name, 0644);
     uint32_t leaf;
 
-    for (leaf = 0; leaf < 4; leaf++) {
+    for (leaf = 0; leaf < 4u * WALK_LEAVES; leaf++) {
         CHECK(tmpfs_write(&mnt, f, "x", 1, (uint64_t)leaf * SHMEM_LEAF * PAGE_SIZE) == 1);
     }
-    CHECK(((struct tmpfs_node *)f)->data.nleaves == 4);
     return f;
 }
 
@@ -1341,24 +1366,27 @@ static void find_moved(void)
 }
 
 /**
- * The give-ways of a file's free. A file with a page in each of four
- * leaves gives no way at an unlink while a hold remains, and four, one
- * after each leaf, at its last put. A rename over such a file gives way
- * four times as it frees it, and at each the moved file is found by its
- * new name.
+ * The give-ways of a file's free. A file with a page in each leaf of four
+ * walks' worth, whose count gives way four times too, gives no way at an
+ * unlink while a hold remains, and four, one
+ * after every SHMEM_WALK entries, at its last put. A rename over such a file
+ * gives way four times as it frees it, and at each the moved file is found by
+ * its new name.
  */
-static void give_way_per_leaf(void)
+static void give_way_per_walk(void)
 {
     int frames = frames_in_use();
-    void *f = four_leaves("big");
+    void *f = four_walks("big");
 
-    CHECK(frames_in_use() == frames + 4);
+    CHECK(frames_in_use() == frames + 4 * (int)WALK_LEAVES);
+    service_points = 0;
+    CHECK(shmem_count(tmpfs_shmem(f), 0, 0xFFFFFFFFu) == 4u * WALK_LEAVES && service_points == 4);
     give_ways = 0;
     CHECK(tmpfs_unlink(&mnt, NULL, "big") == 0 && give_ways == 0);
     tmpfs_put(&mnt, f);
     CHECK(give_ways == 4 && frames_in_use() == frames);
 
-    tmpfs_put(&mnt, four_leaves("dst"));
+    tmpfs_put(&mnt, four_walks("dst"));
     moved = make(NULL, "src", 0644);
     tmpfs_put(&mnt, moved);
     give_ways = 0;
@@ -1828,9 +1856,9 @@ static void adopted_run(void)
 
 /**
  * The walk of the pages a table holds (`shmem_next`) finds each with a frame,
- * passes a leaf the table lacks with one look, stops at the page it goes on
- * from when it has no look left, and answers 0 with looks left at the table's
- * end.
+ * passes the leaves missing between two with one look, stops at the page it
+ * goes on from when it has no look left, and answers 0 with looks left at the
+ * table's end.
  */
 static void next_frame(void)
 {
@@ -1847,13 +1875,120 @@ static void next_frame(void)
     CHECK(shmem_next(&sh, &at, &looks) == 0 && at == 4 && looks == 0);
     looks = 2u * SHMEM_LEAF;
     CHECK(shmem_next(&sh, &at, &looks) == far && at == last);
-    CHECK(looks == 2u * SHMEM_LEAF - (SHMEM_LEAF - 4u) - 2u - 2u);
+    CHECK(looks == 2u * SHMEM_LEAF - (SHMEM_LEAF - 4u) - 1u - 2u);
     at++;
     CHECK(shmem_next(&sh, &at, &looks) == 0 && at == sh.npages && looks != 0);
     free_frame(near);
     free_frame(far);
     shmem_free(&sh);
     CHECK(frames_in_use() == 0);
+}
+
+/** Whether page `i` of `sh` can be had, whose mapping's reference goes back. */
+static int page_made(struct shmem *sh, uint32_t i)
+{
+    uintptr_t phys = shmem_map_page(sh, i);
+
+    if (phys) {
+        free_frame(phys);
+    }
+    return phys != 0;
+}
+
+/**
+ * The nodes of a table. Pages far apart, one at the first page past the reach
+ * of each number of levels and one at the last a file may have, are each found
+ * again, by a look, a count and a walk with one look for each page and each
+ * gap, and no request of the heap is for more than a node. The nodes go with
+ * the pages, whichever way each goes: punched, taken, cut by a truncation or
+ * freed with the table, and a table with no page has none.
+ */
+static void table_nodes(void)
+{
+    static const uint32_t far[] = {
+        3, SHMEM_LEAF, 1u << 12, 1u << 18, (1u << 24) + 5u, 1u << 30, SHMEM_MAX_PAGES - 1u};
+    const uint32_t n = sizeof(far) / sizeof(far[0]);
+    int blocks = heap_blocks, had;
+    struct shmem sh;
+    uintptr_t phys;
+    uint32_t i, at = 3, looks = 2u * n;
+
+    k_memset(&sh, 0, sizeof(sh));
+    shmem_init(&sh);
+    heap_most = 0;
+    for (i = n; i-- > 0;) {
+        CHECK(page_made(&sh, far[i]) && shmem_resident(&sh, far[i]) != 0);
+    }
+    CHECK(heap_most == SHMEM_LEAF * sizeof(uintptr_t));
+    CHECK(shmem_count(&sh, 0, 0xFFFFFFFFu) == n && sh.held == n);
+    CHECK(shmem_count(&sh, 4, far[n - 1u] - 1u) == n - 2u);
+    CHECK(shmem_next_leaf(&sh, SHMEM_LEAF * 2u) == 1u << 12);
+    CHECK(shmem_next_leaf(&sh, far[n - 1u]) == far[n - 1u]);
+    for (i = 0; i < n; i++) {
+        phys = shmem_next(&sh, &at, &looks);
+        CHECK(phys != 0 && at == far[i] && phys == shmem_resident(&sh, far[i]));
+        looks += SHMEM_LEAF; /* for the entries of a leaf the walk goes over */
+        at = i + 1u < n ? far[i + 1u] & ~(SHMEM_LEAF - 1u) : at;
+    }
+    had = heap_blocks;
+    CHECK(shmem_punch(&sh, (uint64_t)far[4] * PAGE_SIZE, PAGE_SIZE) == 0);
+    CHECK(shmem_resident(&sh, far[4]) == 0 && heap_blocks < had);
+    had = heap_blocks;
+    phys = shmem_resident(&sh, far[3]);
+    CHECK(shmem_take(&sh, far[3], phys) == 1 && heap_blocks < had);
+    free_frame(phys);
+    had = heap_blocks;
+    CHECK(shmem_truncate(&sh, (uint64_t)far[2] * PAGE_SIZE) == 0 && heap_blocks < had);
+    CHECK(shmem_count(&sh, 0, 0xFFFFFFFFu) == 2 && shmem_resident(&sh, far[1]) != 0);
+    CHECK(shmem_punch(&sh, 0, (uint64_t)far[2] * PAGE_SIZE) == 0);
+    CHECK(heap_blocks == blocks && sh.root == NULL && sh.npages == 0 && sh.held == 0);
+    CHECK(page_made(&sh, far[n - 1u]) && page_made(&sh, 0) && heap_blocks > blocks);
+    shmem_free(&sh);
+    CHECK(heap_blocks == blocks && frames_in_use() == 0);
+}
+
+/**
+ * A heap that refuses a node of the table. Each of the six a page at the end of
+ * the largest file needs is refused in turn, in a table with none and in one
+ * that has its first page, whose refused levels stay on top of it: the page is
+ * not had, no other node is left behind, and the page the table has stays. A
+ * page the quota refuses leaves no node either. A refused node is asked for
+ * again as long as the cache gives buffers back for it (`mem_heap_room`), and
+ * had then.
+ */
+static void nodes_refused(void)
+{
+    const uint32_t last = SHMEM_MAX_PAGES - 1u;
+    int blocks = heap_blocks, had, first, n;
+    struct shmem_quota full = {1, 1, NULL};
+    struct shmem sh;
+
+    for (first = 0; first < 2; first++) {
+        k_memset(&sh, 0, sizeof(sh));
+        shmem_init(&sh);
+        CHECK(!first || page_made(&sh, 0));
+        had = heap_blocks;
+        for (n = 1; n <= 6 - first; n++) {
+            heap_fails_in = n;
+            CHECK(!page_made(&sh, last) && heap_fails_in == 0);
+            CHECK(heap_blocks >= had && heap_blocks <= had + 5 * first);
+            CHECK(sh.held == (uint32_t)first && (shmem_resident(&sh, 0) != 0) == first);
+            CHECK(shmem_punch(&sh, PAGE_SIZE, SHMEM_MAX_SIZE - PAGE_SIZE) == 0);
+        }
+        shmem_free(&sh);
+        CHECK(heap_blocks == blocks && frames_in_use() == 0);
+    }
+    k_memset(&sh, 0, sizeof(sh));
+    shmem_init(&sh);
+    sh.quota = &full;
+    CHECK(!page_made(&sh, last) && !page_made(&sh, 0) && heap_blocks == blocks && !sh.root);
+    sh.quota = NULL;
+    rooms = 1;
+    room_asks = 0;
+    heap_fails_in = 2;
+    CHECK(page_made(&sh, last) && rooms == 0 && room_asks == 1);
+    shmem_free(&sh);
+    CHECK(heap_blocks == blocks && frames_in_use() == 0);
 }
 
 /** The frames that the tables of disk files hold, as reclaim asks for them. */
@@ -1920,6 +2055,8 @@ int main(void)
 
     adopted_run();
     next_frame();
+    table_nodes();
+    nodes_refused();
     disk_count();
     CHECK(tmpfs_mount(&mnt, NULL, 0, "size=1m,mode=0755") == 0);
     CHECK(tmpfs_getattr(&mnt, mnt.root, &st) == 0 && st.mode == (T_IFDIR | 0755u) && st.nlink == 2);
@@ -1949,7 +2086,7 @@ int main(void)
     limit_options();
     allocation();
     unreadable_tail();
-    give_way_per_leaf();
+    give_way_per_walk();
     rename_exchange();
     rename_whiteout();
     unnamed_links();

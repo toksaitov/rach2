@@ -265,7 +265,7 @@ void shmem_init(struct shmem *sh)
 /** Find a resident page in the model's single leaf. */
 uintptr_t shmem_resident(struct shmem *sh, uint32_t page)
 {
-    return sh->leaves && page < 64 ? sh->leaves[0][page] : 0;
+    return sh->root && page < 64 ? sh->root[page] : 0;
 }
 
 /** Allocate and zero the requested pages, retaining their shmem holds. */
@@ -273,16 +273,10 @@ int shmem_allocate(struct shmem *sh, uint64_t off, uint64_t len)
 {
     unsigned i;
     uint32_t page;
-    if (!sh->leaves) {
-        sh->leaves = kzalloc(sizeof(*sh->leaves));
-        if (!sh->leaves)
+    if (!sh->root) {
+        sh->root = kzalloc(64 * sizeof(uintptr_t));
+        if (!sh->root)
             return -ENOMEM;
-        sh->leaves[0] = kzalloc(64 * sizeof(uintptr_t));
-        if (!sh->leaves[0]) {
-            kfree(sh->leaves);
-            sh->leaves = NULL;
-            return -ENOMEM;
-        }
     }
     for (page = (uint32_t)(off >> 12); page < (off + len) >> 12; page++) {
         if (page >= 64)
@@ -296,7 +290,7 @@ int shmem_allocate(struct shmem *sh, uint64_t off, uint64_t len)
         frames[i].phys = (uintptr_t)calloc(1, PAGE_SIZE);
         frames[i].refs = 1;
         frames_live++;
-        sh->leaves[0][page] = frames[i].phys;
+        sh->root[page] = frames[i].phys;
     }
     return 0;
 }
@@ -322,15 +316,14 @@ uintptr_t shmem_map_page(struct shmem *sh, uint32_t page)
 void shmem_free(struct shmem *sh)
 {
     unsigned i;
-    if (!sh->leaves)
+    if (!sh->root)
         return;
     for (i = 0; i < 64; i++) {
-        if (sh->leaves[0][i])
-            frame_unref(sh->leaves[0][i]);
+        if (sh->root[i])
+            frame_unref(sh->root[i]);
     }
-    kfree(sh->leaves[0]);
-    kfree(sh->leaves);
-    sh->leaves = NULL;
+    kfree(sh->root);
+    sh->root = NULL;
 }
 
 struct model_region {

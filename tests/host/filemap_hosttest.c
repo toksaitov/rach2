@@ -3358,11 +3358,11 @@ static void pin_grow_rows(struct vm_file *f, struct dshare *ds)
     grow_file = f;
     grow_frees = 0;
     kheap_host_freeing = grow_freeing;
-    check(dshare_mark(ds, SHMEM_LEAF) == 0,
+    check(dshare_mark(ds, DSHARE_LEAF) == 0,
           "a fault's mark of the second leaf grows the directory");
     kheap_host_freeing = NULL;
     check(grow_frees == 1 && ds->nstored == 2 && dshare_stored(ds, 0) &&
-              dshare_stored(ds, SHMEM_LEAF) && ds->ndirty == 2 && !ds->bits.locked,
+              dshare_stored(ds, DSHARE_LEAF) && ds->ndirty == 2 && !ds->bits.locked,
           "a pin released at the free of the old directory marks page 0 in the new one, "
           "beside the fault's page");
     check(dshare_unmark_from(ds, 0) == 2 && ds->ndirty == 0, "and both bits clear together");

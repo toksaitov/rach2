@@ -509,10 +509,10 @@ void shmem_init(struct shmem *sh)
 
 uintptr_t shmem_resident(struct shmem *sh, uint32_t pgoff)
 {
-    if (!sh->leaves || pgoff >= MODEL_PAGES) {
+    if (!sh->root || pgoff >= MODEL_PAGES) {
         return 0;
     }
-    return sh->leaves[0][pgoff];
+    return sh->root[pgoff];
 }
 
 int shmem_allocate(struct shmem *sh, uint64_t off, uint64_t len)
@@ -522,14 +522,13 @@ int shmem_allocate(struct shmem *sh, uint64_t off, uint64_t len)
     if (off + len < off || off + len > (uint64_t)MODEL_PAGES * PAGE_SIZE) {
         return -ENOSPC;
     }
-    if (!sh->leaves) {
-        sh->leaves = (uintptr_t **)calloc(1, sizeof(uintptr_t *));
-        sh->leaves[0] = (uintptr_t *)calloc(MODEL_PAGES, sizeof(uintptr_t));
-        sh->nleaves = 1;
+    if (!sh->root) {
+        sh->root = (uintptr_t *)calloc(MODEL_PAGES, sizeof(uintptr_t));
+        sh->levels = 1;
     }
     for (p = off / PAGE_SIZE; p < (off + len + PAGE_SIZE - 1) / PAGE_SIZE; p++) {
-        if (!sh->leaves[0][p]) {
-            sh->leaves[0][p] = (uintptr_t)calloc(1, PAGE_SIZE);
+        if (!sh->root[p]) {
+            sh->root[p] = (uintptr_t)calloc(1, PAGE_SIZE);
             sh->held++;
         }
     }
@@ -540,15 +539,14 @@ void shmem_free(struct shmem *sh)
 {
     uint32_t p;
 
-    if (!sh->leaves) {
+    if (!sh->root) {
         return;
     }
     for (p = 0; p < MODEL_PAGES; p++) {
-        free((void *)sh->leaves[0][p]);
+        free((void *)sh->root[p]);
     }
-    free(sh->leaves[0]);
-    free(sh->leaves);
-    sh->leaves = NULL;
+    free(sh->root);
+    sh->root = NULL;
     sh->held = 0;
 }
 

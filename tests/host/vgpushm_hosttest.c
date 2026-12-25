@@ -761,14 +761,13 @@ static void release_across_leaves(void)
     k_memset(&sh, 0, sizeof(sh));
     sh.size = 2 * VGS_PAGE;
     check(virtio_backing_fill(&vs->vdev, &sh, sh.size) == 0 && vs->heap_used == 2 &&
-              sh.nleaves == 1,
+              sh.npages == SHMEM_LEAF,
           "leaves: a backing of two pages in leaf 0");
     page = vshm_page_of(vs, sh_frames[0]);
     far_page = vshm_page_of(vs, sh_frames[1]);
     sh_far[0] = sh_frames[1];
     sh_frames[1] = 0;
     sh_dir[SH_LEAVES - 1u] = sh_far;
-    sh.nleaves = SH_LEAVES;
     sh.npages = SH_LEAVES * SHMEM_LEAF;
     sh.size = ((SH_LEAVES - 1u) * SHMEM_LEAF + 1u) * (uint64_t)VGS_PAGE;
     hook_attached = 0;

@@ -657,7 +657,7 @@ void shmem_init(struct shmem *sh)
 /** The page `page` of `sh`, given or 0. */
 uintptr_t shmem_resident(struct shmem *sh, uint32_t page)
 {
-    return sh->leaves && page < sh->npages ? sh->leaves[0][page] : 0;
+    return sh->root && page < sh->npages ? sh->root[page] : 0;
 }
 
 /** Give [off, off + len) of `sh` zeroed pages, in one leaf as long as the
@@ -666,11 +666,10 @@ int shmem_allocate(struct shmem *sh, uint64_t off, uint64_t len)
 {
     uint32_t page;
 
-    if (!sh->leaves) {
+    if (!sh->root) {
         sh->npages = (uint32_t)((sh->size + 4095u) >> 12);
-        sh->leaves = (uintptr_t **)calloc(1, sizeof(*sh->leaves));
-        sh->leaves[0] = (uintptr_t *)calloc(sh->npages, sizeof(uintptr_t));
-        sh->nleaves = 1;
+        sh->root = (uintptr_t *)calloc(sh->npages, sizeof(uintptr_t));
+        sh->levels = 1;
     }
     for (page = (uint32_t)(off >> 12); page < (off + len + 4095u) >> 12; page++) {
         void *p;
@@ -678,14 +677,14 @@ int shmem_allocate(struct shmem *sh, uint64_t off, uint64_t len)
         if (page >= sh->npages) {
             return -EFBIG;
         }
-        if (sh->leaves[0][page]) {
+        if (sh->root[page]) {
             continue;
         }
         if ((frame_limit && frames_live >= frame_limit) || posix_memalign(&p, 4096, 4096) != 0) {
             return -ENOSPC;
         }
         k_memset(p, 0, 4096);
-        sh->leaves[0][page] = (uintptr_t)p;
+        sh->root[page] = (uintptr_t)p;
         sh->held++;
         frames_live++;
         frames_made++;
@@ -697,18 +696,17 @@ void shmem_free(struct shmem *sh)
 {
     uint32_t i;
 
-    if (!sh->leaves) {
+    if (!sh->root) {
         return;
     }
     for (i = 0; i < sh->npages; i++) {
-        if (sh->leaves[0][i]) {
-            free((void *)sh->leaves[0][i]);
+        if (sh->root[i]) {
+            free((void *)sh->root[i]);
             frames_live--;
         }
     }
-    free(sh->leaves[0]);
-    free(sh->leaves);
-    sh->leaves = 0;
+    free(sh->root);
+    sh->root = 0;
     sh->held = 0;
 }
 

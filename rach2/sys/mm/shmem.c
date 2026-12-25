@@ -10,6 +10,7 @@
 #include "lru.h"
 #include "mm.h"
 #include "paging.h"
+#include "pressure.h"
 #include "rmap.h"
 #include "swap.h"
 #include "usercopy.h"
@@ -123,85 +124,215 @@ void shmem_unmap_writable(struct shmem *sh)
     spin_unlock_irqrestore(&sh->lock, flags);
 }
 
-/** The table's entry for page `i`, or NULL when its leaf is missing or `i`
- * lies past the pages a file in memory may have. Under the table's lock. */
-static uintptr_t *slot(const struct shmem *sh, uint32_t i)
-{
-    uint32_t leaf = i / SHMEM_LEAF;
+/* The most levels a table has, which reach the largest file's last page. */
+#define LEVELS_MOST 6u
+typedef char levels_reach_all[LEVELS_MOST * SHMEM_LEAF_BITS >= 32u ? 1 : -1];
 
-    if (i >= SHMEM_MAX_PAGES || leaf >= sh->nleaves || !sh->leaves[leaf]) {
-        return NULL;
-    }
-    return &sh->leaves[leaf][i % SHMEM_LEAF];
+/** The pages a table of `levels` levels reaches, one level at the least. */
+static uint32_t reach(uint32_t levels)
+{
+    uint32_t bits = levels * SHMEM_LEAF_BITS;
+
+    return bits < 32u ? 1u << bits : SHMEM_MAX_PAGES;
 }
 
-/** The directory's length that reaches leaf `n - 1`: from 4 it doubles. The
- * largest file's has 4194304 entries, 16 MiB on i686 and 32 MiB on x86-64,
- * which a write near its end needs and the heap may not have. */
-static uint32_t reach(const struct shmem *sh, uint32_t n)
+/** The bits of a page's number below the place it has in a node of the table
+ * of `sh` that lies `depth` levels below the top one. */
+static uint32_t shift_at(const struct shmem *sh, uint32_t depth)
 {
-    uint32_t cap = sh->nleaves ? sh->nleaves : 4u;
+    return (sh->levels - 1u - depth) * SHMEM_LEAF_BITS;
+}
 
-    while (cap < n) {
-        cap *= 2;
+/** The leaf of page `i`, or NULL when a node on the way is missing or `i` lies
+ * past the table's reach. `*shift` is then the bits of a page's number below
+ * its place in the last node there is, so that none of the `1 << *shift` pages
+ * around `i` has a leaf. Under the table's lock. */
+static uintptr_t *leaf_of(const struct shmem *sh, uint32_t i, uint32_t *shift)
+{
+    uintptr_t *node = i < sh->npages ? sh->root : NULL;
+    uint32_t depth;
+
+    *shift = 0;
+    for (depth = 0; node && depth + 1u < sh->levels; depth++) {
+        *shift = shift_at(sh, depth);
+        node = (uintptr_t *)node[(i >> *shift) % SHMEM_LEAF];
     }
-    return cap;
+    return node;
+}
+
+/** The table's entry for page `i`, or NULL when its leaf is missing or `i`
+ * lies past the pages the table reaches. Under the table's lock. */
+static uintptr_t *slot(const struct shmem *sh, uint32_t i)
+{
+    uint32_t shift;
+    uintptr_t *leaf = leaf_of(sh, i, &shift);
+
+    return leaf ? &leaf[i % SHMEM_LEAF] : NULL;
+}
+
+/** The first page from `i` on in a leaf the table has, or `npages` for none.
+ * Every node has an entry (`nodes_cut`), so that the search passes 63 empty
+ * places in a node of each level at the most. Under the table's lock. */
+static uint32_t leaf_next(const struct shmem *sh, uint32_t i)
+{
+    uint32_t shift, next;
+
+    while (sh->root && i < sh->npages) {
+        if (leaf_of(sh, i, &shift)) {
+            return i;
+        }
+        next = ((i >> shift) + 1u) << shift;
+        if (next <= i) {
+            break; /* past the last page a 32-bit number names */
+        }
+        i = next;
+    }
+    return sh->npages;
+}
+
+uint32_t shmem_next_leaf(struct shmem *sh, uint32_t pgoff)
+{
+    uint32_t flags = spin_lock_irqsave(&sh->lock);
+    uint32_t next = leaf_next(sh, pgoff);
+
+    spin_unlock_irqrestore(&sh->lock, flags);
+    return next;
+}
+
+/** Whether `node` has no entry. */
+static int node_empty(const uintptr_t *node)
+{
+    uint32_t i;
+
+    for (i = 0; i < SHMEM_LEAF && !node[i]; i++) {
+    }
+    return i == SHMEM_LEAF;
+}
+
+/** Take the leaf of page `i` out of the table when it has no entry, and each
+ * node above it that has none then, as Linux's xas_delete_node does
+ * (lib/xarray.c): the nodes, for `nodes_free`, or NULL. A table left with none
+ * reaches no page. Under the table's lock. */
+static uintptr_t *nodes_cut(struct shmem *sh, uint32_t i)
+{
+    uintptr_t *path[LEVELS_MOST], *gone = NULL, *node = i < sh->npages ? sh->root : NULL;
+    uint32_t n = 0;
+
+    while (node) {
+        path[n++] = node;
+        node = n < sh->levels ? (uintptr_t *)node[(i >> shift_at(sh, n - 1u)) % SHMEM_LEAF] : NULL;
+    }
+    while (n > 0 && node_empty(path[n - 1u])) {
+        n--;
+        if (n > 0) {
+            path[n - 1u][(i >> shift_at(sh, n - 1u)) % SHMEM_LEAF] = 0;
+        } else {
+            sh->root = NULL;
+        }
+        path[n][0] = (uintptr_t)gone;
+        gone = path[n];
+    }
+    if (!sh->root) {
+        sh->levels = 0;
+        sh->npages = 0;
+    }
+    return gone;
+}
+
+/** Free what `nodes_cut` took out, linked by their first entries. No lock of
+ * the table's is held. */
+static void nodes_free(uintptr_t *gone)
+{
+    while (gone) {
+        uintptr_t *next = (uintptr_t *)gone[0];
+
+        kfree(gone);
+        gone = next;
+    }
+}
+
+/** Take out and free the leaf of page `i`, and the nodes above it, that have no
+ * entry, after a page that was not had. */
+static void leaf_drop(struct shmem *sh, uint32_t i)
+{
+    uint32_t flags = spin_lock_irqsave(&sh->lock);
+    uintptr_t *gone = nodes_cut(sh, i);
+
+    spin_unlock_irqrestore(&sh->lock, flags);
+    nodes_free(gone);
+}
+
+/** Put the zeroed node `*spare` where the first node is missing on the way to
+ * the leaf of page `i`, on top when the table does not reach the page, which
+ * leaves it NULL. 1 when the leaf is there, 0 when another node is missing and
+ * `*spare` is NULL. Under the table's lock. */
+static int leaf_grow(struct shmem *sh, uint32_t i, uintptr_t **spare)
+{
+    uintptr_t *node;
+    uint32_t depth;
+
+    while (i >= sh->npages) {
+        if (sh->root) {
+            if (!*spare) {
+                return 0;
+            }
+            (*spare)[0] = (uintptr_t)sh->root;
+            sh->root = *spare;
+            *spare = NULL;
+        }
+        sh->npages = reach(++sh->levels); /* a table with no node has any height */
+    }
+    if (!sh->root) {
+        sh->root = *spare;
+        *spare = NULL;
+    }
+    node = sh->root;
+    for (depth = 0; node && depth + 1u < sh->levels; depth++) {
+        uintptr_t *e = &node[(i >> shift_at(sh, depth)) % SHMEM_LEAF];
+
+        if (!*e) {
+            *e = (uintptr_t)*spare;
+            *spare = NULL;
+        }
+        node = (uintptr_t *)*e;
+    }
+    return node != NULL;
 }
 
 /**
- * Make the leaf that holds page `i`, and the directory that reaches it: 0,
- * though another may have made it meanwhile, or -ENOSPC with no memory or
- * for a page past those a file in memory may have. Both are allocated with
- * no lock held and put in place under the table's lock, once nothing has
- * taken their place.
+ * Make the leaf that holds page `i`, and the nodes above it: 0, though another
+ * may have made them meanwhile, or -ENOSPC with no memory or for a page past
+ * those a file in memory may have. Each node is allocated with no lock held,
+ * clean buffers given back for it when the heap has no room
+ * (`mem_heap_room`), and put in place under the table's lock, where one is
+ * still missing. A refusal leaves no node without an entry behind.
  */
 static int make_leaf(struct shmem *sh, uint32_t i)
 {
-    uint32_t leaf = i / SHMEM_LEAF, cap = 0, flags;
-    uintptr_t **dir = NULL, **old, *frames;
+    uintptr_t *spare = NULL;
+    uint32_t flags;
+    int made;
 
     if (i >= SHMEM_MAX_PAGES) {
         return -ENOSPC;
     }
-    frames = kzalloc(sizeof(uintptr_t) * SHMEM_LEAF);
-    if (!frames) {
-        return -ENOSPC;
-    }
     for (;;) {
-        old = NULL;
         flags = spin_lock_irqsave(&sh->lock);
-        if (leaf >= sh->nleaves && dir && cap == reach(sh, leaf + 1u)) {
-            if (sh->nleaves) {
-                k_memcpy(dir, sh->leaves, sizeof(uintptr_t *) * sh->nleaves);
-            }
-            old = sh->leaves;
-            sh->leaves = dir;
-            sh->nleaves = cap;
-            sh->npages = cap > SHMEM_MAX_PAGES / SHMEM_LEAF ? SHMEM_MAX_PAGES : cap * SHMEM_LEAF;
-            dir = NULL;
-        }
-        if (leaf < sh->nleaves) {
-            if (!sh->leaves[leaf]) {
-                sh->leaves[leaf] = frames;
-                frames = NULL;
-            }
-            cap = 0;
-        } else {
-            cap = reach(sh, leaf + 1u);
-        }
+        made = leaf_grow(sh, i, &spare);
         spin_unlock_irqrestore(&sh->lock, flags);
-        kfree(old);
-        kfree(dir);
-        if (cap == 0) {
-            kfree(frames);
+        if (made) {
+            kfree(spare);
             return 0;
         }
-        dir = kzalloc(sizeof(uintptr_t *) * cap);
-        if (!dir) {
-            kfree(frames);
-            return -ENOSPC;
+        do {
+            spare = kzalloc(sizeof(uintptr_t) * SHMEM_LEAF);
+        } while (!spare && mem_heap_room() != 0);
+        if (!spare) {
+            break;
         }
     }
+    leaf_drop(sh, i);
+    return -ENOSPC;
 }
 
 /** The condition of the wait of `shmem_set_swap`: no walk holds `arg`. */
@@ -616,7 +747,8 @@ static int page_look(struct shmem *sh, uint32_t i, int sized, uintptr_t *spare, 
  * table has no room or `i` is past the pages a file in memory may have,
  * since a mapping asks for its page by an offset the caller chose, -ENOMEM
  * when no frame can be had, or -EIO. What a page needs is allocated with no
- * lock held, which may sleep, so the entry is looked at again after. */
+ * lock held, which may sleep, so the entry is looked at again after. A refusal
+ * leaves no leaf made for the page behind. */
 static uintptr_t page_at(struct shmem *sh, uint32_t i, int sized, int *err, int *major)
 {
     uintptr_t spare = 0, v = 0;
@@ -654,6 +786,7 @@ static uintptr_t page_at(struct shmem *sh, uint32_t i, int sized, int *err, int 
         uncharge(sh, 1);
     }
     if (rc < 0) {
+        leaf_drop(sh, i);
         *err = rc;
         return 0;
     }
@@ -764,72 +897,58 @@ int32_t shmem_write(struct shmem *sh, const void *buf, uint32_t count, uint64_t 
  * batch bounds a step of a truncation. */
 #define CUT_BATCH 32u
 
-/** Whether the leaf `frames` holds no page. */
-static int leaf_empty(const uintptr_t *frames)
-{
-    uint32_t i;
-
-    for (i = 0; i < SHMEM_LEAF && !frames[i]; i++) {
-    }
-    return i == SHMEM_LEAF;
-}
-
 /**
- * Free pages of `sh`, at most CUT_BATCH in one hold of the lock, from place
- * `*i` of the leaf `*leaf` on, which move past them, and the leaf once it is
- * done, lies from page `keep` on and holds none. `*work` counts the entries
- * looked at, one for a leaf the table lacks. 0 at the table's end, else 1.
+ * Free pages of `sh`, at most CUT_BATCH in one hold of the lock, from page
+ * `*at` on, which moves past them, in the first leaf there, and the leaf once
+ * its end is reached and it holds none (`nodes_cut`). `*work` counts the
+ * entries of the leaves done. 0 at the table's end, else 1.
  */
-static int cut_step(struct shmem *sh, uint32_t keep, uint32_t *leaf, uint32_t *i, uint32_t *work)
+static int cut_step(struct shmem *sh, uint32_t *at, uint32_t *work)
 {
-    uintptr_t gone[CUT_BATCH], *frames, *empty = NULL;
-    uint32_t n = 0, pages = 0, flags;
+    uintptr_t gone[CUT_BATCH], *frames, *nodes = NULL;
+    uint32_t i, n = 0, pages = 0, shift, flags;
 
     flags = spin_lock_irqsave(&sh->lock);
-    if (*leaf >= sh->nleaves) {
+    *at = leaf_next(sh, *at);
+    frames = leaf_of(sh, *at, &shift);
+    if (!frames) {
         spin_unlock_irqrestore(&sh->lock, flags);
         return 0;
     }
-    frames = sh->leaves[*leaf];
-    for (; frames && *i < SHMEM_LEAF && pages < CUT_BATCH; (*i)++) {
-        if (frames[*i]) {
-            gone[n] = clear_entry(sh, &frames[*i]);
+    for (i = *at % SHMEM_LEAF; i < SHMEM_LEAF && pages < CUT_BATCH; i++) {
+        if (frames[i]) {
+            gone[n] = clear_entry(sh, &frames[i]);
             n += gone[n] != 0;
             pages++;
         }
     }
-    if (!frames || *i == SHMEM_LEAF) {
-        if (frames && *leaf * SHMEM_LEAF >= keep && leaf_empty(frames)) {
-            sh->leaves[*leaf] = NULL;
-            empty = frames;
-        }
-        *work += frames ? SHMEM_LEAF : 1u;
-        (*leaf)++;
-        *i = 0;
+    if (i == SHMEM_LEAF) {
+        nodes = nodes_cut(sh, *at);
+        *work += SHMEM_LEAF;
     }
+    *at = *at - *at % SHMEM_LEAF + i;
     spin_unlock_irqrestore(&sh->lock, flags);
     uncharge(sh, pages);
     disk_add(sh, -(long)n);
     while (n > 0) {
         free_frame(gone[--n]);
     }
-    kfree(empty);
-    return 1;
+    nodes_free(nodes);
+    return *at != 0; /* 0 past the last page a 32-bit number names */
 }
 
 /**
- * Free the pages of `sh` from page `keep` on, and the leaves that hold none
- * below `keep`. With `give_way` set, the walk gives way after each leaf, or
- * each SHMEM_LEAF slots of the table with no leaf (`sched_give_way`), as
- * Linux's shmem_undo_range calls cond_resched after each batch of folios
- * (mm/shmem.c:1060 and 1101).
+ * Free the pages of `sh` from page `keep` on, and the leaves left with none.
+ * With `give_way` set, the walk gives way after every SHMEM_WALK entries
+ * (`sched_give_way`), as Linux's shmem_undo_range calls cond_resched after
+ * each batch of folios (mm/shmem.c:1060 and 1101).
  */
 static void cut_pages(struct shmem *sh, uint32_t keep, int give_way)
 {
-    uint32_t leaf = keep / SHMEM_LEAF, i = keep % SHMEM_LEAF, work = 0;
+    uint32_t at = keep, work = 0;
 
-    while (cut_step(sh, keep, &leaf, &i, &work)) {
-        if (give_way && work >= SHMEM_LEAF) {
+    while (cut_step(sh, &at, &work)) {
+        if (give_way && work >= SHMEM_WALK) {
             sched_give_way();
             work = 0;
         }
@@ -843,16 +962,16 @@ static void cut_pages(struct shmem *sh, uint32_t keep, int give_way)
  * (`filemap_shmem_cut`). */
 static int holds_from(struct shmem *sh, uint32_t first)
 {
-    uint32_t leaf = first / SHMEM_LEAF, i = first % SHMEM_LEAF;
     uint32_t flags = spin_lock_irqsave(&sh->lock);
+    uint32_t at = leaf_next(sh, first), shift;
+    const uintptr_t *frames;
     int holds = 0;
 
-    for (; leaf < sh->nleaves && !holds; leaf++, i = 0) {
-        const uintptr_t *frames = sh->leaves[leaf];
-
-        for (; frames && i < SHMEM_LEAF && !holds; i++) {
-            holds = frames[i] && !IS_SWAP(frames[i]);
-        }
+    while (!holds && (frames = leaf_of(sh, at, &shift)) != NULL) {
+        do {
+            holds = frames[at % SHMEM_LEAF] && !IS_SWAP(frames[at % SHMEM_LEAF]);
+        } while (++at % SHMEM_LEAF && !holds);
+        at = at != 0 ? leaf_next(sh, at) : sh->npages;
     }
     spin_unlock_irqrestore(&sh->lock, flags);
     return holds;
@@ -943,32 +1062,34 @@ uint32_t shmem_lend_run(struct shmem *sh, uint32_t first, uint32_t count, int si
 #define COUNT_PINNED  2
 
 /** Count the entries of [first, last] of the kind `what`, as `shmem_count`
- * says, a leaf at a time under the lock. */
+ * says, the leaves of SHMEM_WALK entries in one hold of the lock. */
 static uint64_t count_range(struct shmem *sh, uint32_t first, uint32_t last, int what)
 {
-    uint32_t leaf = first / SHMEM_LEAF;
-    uint32_t end = last / SHMEM_LEAF;
+    uint32_t at = first, i, work, shift, flags;
+    const uintptr_t *frames;
     uint64_t count = 0;
-    uint32_t work = 0, more = 1;
 
-    for (; leaf <= end && more; leaf++) {
-        uint32_t from = leaf == first / SHMEM_LEAF ? first % SHMEM_LEAF : 0;
-        uint32_t to = leaf == end ? last % SHMEM_LEAF : SHMEM_LEAF - 1;
-        uint32_t i, flags = spin_lock_irqsave(&sh->lock);
-        const uintptr_t *frames = slot(sh, leaf * SHMEM_LEAF);
-
-        for (i = from; frames && i <= to; i++) {
-            count += frames[i] != 0 && !IS_SWAP(frames[i]) == (what != COUNT_SWAPPED) &&
-                     (what != COUNT_PINNED || frame_pinned(frames[i]));
-        }
-        work += frames ? SHMEM_LEAF : 1u;
-        more = leaf + 1u < sh->nleaves;
-        spin_unlock_irqrestore(&sh->lock, flags);
-        if (work >= SHMEM_LEAF) {
-            sched_service_point();
-            work = 0;
-        }
+    if (last >= SHMEM_MAX_PAGES) {
+        last = SHMEM_MAX_PAGES - 1u;
     }
+    do {
+        flags = spin_lock_irqsave(&sh->lock);
+        for (work = 0; work < SHMEM_WALK; work += SHMEM_LEAF) {
+            at = leaf_next(sh, at);
+            frames = at <= last ? leaf_of(sh, at, &shift) : NULL;
+            if (!frames) {
+                break;
+            }
+            for (i = at % SHMEM_LEAF; i < SHMEM_LEAF && at <= last; i++, at++) {
+                count += frames[i] != 0 && !IS_SWAP(frames[i]) == (what != COUNT_SWAPPED) &&
+                         (what != COUNT_PINNED || frame_pinned(frames[i]));
+            }
+        }
+        spin_unlock_irqrestore(&sh->lock, flags);
+        if (work >= SHMEM_WALK) {
+            sched_service_point();
+        }
+    } while (work >= SHMEM_WALK);
     return count;
 }
 
@@ -1065,13 +1186,15 @@ uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
 int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
 {
     uint32_t flags = spin_lock_irqsave(&sh->lock);
-    uintptr_t *e = slot(sh, pgoff);
+    uintptr_t *e = slot(sh, pgoff), *nodes = NULL;
     int took = e && phys && *e == phys;
 
     if (took) {
         (void)clear_entry(sh, e);
+        nodes = nodes_cut(sh, pgoff);
     }
     spin_unlock_irqrestore(&sh->lock, flags);
+    nodes_free(nodes);
     if (took) {
         uncharge(sh, 1);
         disk_add(sh, -1);
@@ -1089,7 +1212,7 @@ uintptr_t shmem_next(struct shmem *sh, uint32_t *pgoff, uint32_t *looks)
 
         phys = e && !IS_SWAP(*e) ? *e : 0;
         if (phys == 0) {
-            *pgoff = e ? *pgoff + 1u : (*pgoff | (SHMEM_LEAF - 1u)) + 1u;
+            *pgoff = e ? *pgoff + 1u : leaf_next(sh, *pgoff);
         }
         --*looks;
     }
@@ -1113,7 +1236,7 @@ int shmem_allocate(struct shmem *sh, uint64_t off, uint64_t len)
             return err == -EIO ? -EIO : -ENOSPC;
         }
         free_frame(phys);
-        if (i % SHMEM_LEAF == SHMEM_LEAF - 1u) {
+        if (i % SHMEM_WALK == SHMEM_WALK - 1u) {
             sched_give_way();
         }
     }
@@ -1148,13 +1271,13 @@ static int flush_waited(uintptr_t v)
 /** Make the bytes `from` to `to - 1` of page `i` of `sh` zeros, in one hold
  * of the lock: a whole page is freed while no mapping maps the memory, and a
  * whole page in swap gives its slot back, for a memory with mappings only
- * when its entry is `flushed`; any other is zeroed in its frame. `*v` is the
- * entry. */
+ * when its entry is `flushed`; any other is zeroed in its frame. A leaf left
+ * with no page goes too. `*v` is the entry. */
 static int punch_page(struct shmem *sh, uint32_t i, uint32_t from, uint32_t to, uintptr_t flushed,
                       uintptr_t *v)
 {
     uint32_t flags = spin_lock_irqsave(&sh->lock), irq;
-    uintptr_t *e = slot(sh, i), gone = 0;
+    uintptr_t *e = slot(sh, i), *nodes = NULL, gone = 0;
     int whole = from == 0 && to == PAGE_SIZE, freed = 0, rc = PUNCH_DONE;
 
     *v = e ? *e : 0;
@@ -1166,6 +1289,7 @@ static int punch_page(struct shmem *sh, uint32_t i, uint32_t from, uint32_t to, 
         rc = PUNCH_WAIT;
     } else if (*v && whole && (IS_SWAP(*v) || sh->maps == 0)) {
         gone = clear_entry(sh, e);
+        nodes = nodes_cut(sh, i);
         freed = 1;
     } else if (*v) {
         uint8_t *page = kmap_cpu(*v, &irq);
@@ -1174,6 +1298,7 @@ static int punch_page(struct shmem *sh, uint32_t i, uint32_t from, uint32_t to, 
         kunmap_cpu(page, irq);
     }
     spin_unlock_irqrestore(&sh->lock, flags);
+    nodes_free(nodes);
     if (freed) {
         uncharge(sh, 1);
     }
@@ -1187,7 +1312,7 @@ static int punch_page(struct shmem *sh, uint32_t i, uint32_t from, uint32_t to, 
 int shmem_punch(struct shmem *sh, uint64_t off, uint64_t len)
 {
     uint64_t end = off + len > (uint64_t)sh->npages << 12 ? (uint64_t)sh->npages << 12 : off + len;
-    uint64_t i;
+    uint64_t i, next;
     uintptr_t v, flushed = 0;
     int rc;
 
@@ -1208,10 +1333,14 @@ int shmem_punch(struct shmem *sh, uint64_t off, uint64_t len)
             flushed = flush_waited(v) ? 0 : v; /* after a wait, look again */
             continue;
         }
-        i = rc == PUNCH_LEAF ? (i | (SHMEM_LEAF - 1u)) + 1u : i + 1u;
-        if (i % SHMEM_LEAF == 0) {
+        next = rc == PUNCH_LEAF ? shmem_next_leaf(sh, (uint32_t)i) : i + 1u;
+        if (next <= i) {
+            break; /* the table has no page left and reaches none */
+        }
+        if (next / SHMEM_WALK != i / SHMEM_WALK) {
             sched_give_way();
         }
+        i = next;
     }
     return 0;
 }
@@ -1222,19 +1351,10 @@ int shmem_punch(struct shmem *sh, uint64_t off, uint64_t len)
 static void free_all(struct shmem *sh, int give_way)
 {
     struct shmem_policy *n;
-    uintptr_t **dir;
-    uint32_t flags;
 
     shmem_size_set(sh, 0);
     cut_pages(sh, 0, give_way);
     shmem_set_swap(sh, 0);
-    flags = spin_lock_irqsave(&sh->lock);
-    dir = sh->leaves;
-    sh->leaves = NULL;
-    sh->nleaves = 0;
-    sh->npages = 0;
-    spin_unlock_irqrestore(&sh->lock, flags);
-    kfree(dir);
     while ((n = sh->policies) != NULL) {
         sh->policies = n->next;
         vm_policy_put(n->pol);
@@ -1254,13 +1374,13 @@ void shmem_move(struct shmem *to, struct shmem *from)
 {
     uint32_t flags = spin_lock_irqsave(&from->lock);
 
-    to->leaves = from->leaves;
-    to->nleaves = from->nleaves;
+    to->root = from->root;
+    to->levels = from->levels;
     to->npages = from->npages;
     to->held = from->held;
     to->size = from->size;
-    from->leaves = NULL;
-    from->nleaves = 0;
+    from->root = NULL;
+    from->levels = 0;
     from->npages = 0;
     from->held = 0;
     spin_unlock_irqrestore(&from->lock, flags);
@@ -1358,21 +1478,19 @@ int shmem_reclaim(uintptr_t phys, int *freed)
  * hold of its lock. */
 static void own_table(struct shmem *sh)
 {
-    uint32_t leaf, i, flags, more = 1;
+    uint32_t at = 0, flags;
+    const uintptr_t *e;
 
-    for (leaf = 0; more; leaf++) {
-        const uintptr_t *frames;
-
+    do {
         flags = spin_lock_irqsave(&sh->lock);
-        frames = slot(sh, leaf * SHMEM_LEAF);
-        for (i = 0; frames && i < SHMEM_LEAF; i++) {
-            if (frames[i] && !IS_SWAP(frames[i])) {
-                own_frame(sh, leaf * SHMEM_LEAF + i, frames[i]);
+        at = leaf_next(sh, at);
+        for (e = slot(sh, at); e; e = ++at % SHMEM_LEAF ? e + 1 : NULL) {
+            if (*e && !IS_SWAP(*e)) {
+                own_frame(sh, at, *e);
             }
         }
-        more = leaf + 1u < sh->nleaves;
         spin_unlock_irqrestore(&sh->lock, flags);
-    }
+    } while (at != 0 && at < sh->npages);
 }
 
 /* The arrays are in place before the walk, so a page that joins a table
@@ -1425,48 +1543,38 @@ int shmem_swap_setup(size_t frames)
     return 0;
 }
 
-/* The work of swapoff's walk of the tables between two service points is
- * SHMEM_LEAF: a leaf scanned counts SHMEM_LEAF, a missing leaf 1, and a page
- * read back UNUSE_PAGE, so that the walk gives way after each leaf, as
- * `cut_pages` does, or after each 16 pages read back. */
-#define UNUSE_PAGE (SHMEM_LEAF / 16u)
-
-/** Add `cost` to the walk's `*work`, and give way once it reaches
- * SHMEM_LEAF (`sched_give_way`). */
-static void unuse_give_way(uint32_t *work, uint32_t cost)
+/** Count a leaf scanned or a page read back in the `*work` of swapoff's walk
+ * of the tables, each as SHMEM_LEAF, and give way once that reaches SHMEM_WALK
+ * (`sched_give_way`): after 16 of them, as `cut_pages` does after 16 leaves. */
+static void unuse_give_way(uint32_t *work)
 {
-    *work += cost;
-    if (*work >= SHMEM_LEAF) {
+    *work += SHMEM_LEAF;
+    if (*work >= SHMEM_WALK) {
         sched_give_way();
         *work = 0;
     }
 }
 
-/** The first entry from page `*i` of `sh` on, in the page's leaf, that names
- * a slot of the area `area`, with `*i` its page; else 0, with `*i` the first
- * page of the next leaf, or 0 past the last, and `*cost` the work of the
- * look. */
-static uintptr_t unuse_find(struct shmem *sh, int area, uint32_t *i, uint32_t *cost)
+/** The first entry in the first leaf from page `*i` of `sh` on that names a
+ * slot of the area `area`, with `*i` its page; else 0, with `*i` the first page
+ * of the next leaf, or 0 past the last. */
+static uintptr_t unuse_find(struct shmem *sh, int area, uint32_t *i)
 {
-    uint32_t flags = spin_lock_irqsave(&sh->lock), next;
-    const uintptr_t *e = slot(sh, *i);
+    uint32_t flags = spin_lock_irqsave(&sh->lock), at = leaf_next(sh, *i);
+    const uintptr_t *e;
     uintptr_t v = 0;
 
-    next = *i / SHMEM_LEAF + 1u;
-    next = next < sh->nleaves ? next * SHMEM_LEAF : 0;
-    *cost = e ? SHMEM_LEAF : 1u;
-    for (; e; e++, (*i)++) {
+    for (e = slot(sh, at); e && !v; e = ++at % SHMEM_LEAF ? e + 1 : NULL) {
         if (IS_SWAP(*e) && SWAP_AREA_OF(swap_slot_of((pte_t)*e)) == area) {
             v = *e;
             break;
         }
-        if (*i % SHMEM_LEAF == SHMEM_LEAF - 1u) {
-            break;
-        }
     }
     if (!v) {
-        *i = next;
+        at = at != 0 ? leaf_next(sh, at) : 0;
+        at = at < sh->npages ? at : 0;
     }
+    *i = at;
     spin_unlock_irqrestore(&sh->lock, flags);
     return v;
 }
@@ -1481,12 +1589,12 @@ static uintptr_t unuse_find(struct shmem *sh, int area, uint32_t *i, uint32_t *c
  */
 static int unuse_table(struct shmem *sh, int area, uint32_t *work)
 {
-    uint32_t i = 0, cost;
+    uint32_t i = 0;
     uintptr_t v;
     int rc;
 
     for (;;) {
-        v = unuse_find(sh, area, &i, &cost);
+        v = unuse_find(sh, area, &i);
         if (v) {
             if (signal_pending()) {
                 return -EINTR;
@@ -1496,7 +1604,7 @@ static int unuse_table(struct shmem *sh, int area, uint32_t *work)
                 return rc;
             }
         }
-        unuse_give_way(work, v ? UNUSE_PAGE : cost);
+        unuse_give_way(work);
         if ((!v && i == 0) || *(volatile uint32_t *)&sh->swapped == 0) {
             return 0;
         }

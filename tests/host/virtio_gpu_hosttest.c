@@ -811,7 +811,7 @@ static void page_put(uintptr_t p)
     pages_held--;
 }
 
-/* An object's pages, by its shmem record: leaves[0] is an array of frames
+/* An object's pages, by its shmem record: `root` is an array of frames
  * in the model. */
 uintptr_t drm_gem_shmem_page(struct drm_gem_shmem_object *obj, uint32_t pgoff)
 {
@@ -821,17 +821,16 @@ uintptr_t drm_gem_shmem_page(struct drm_gem_shmem_object *obj, uint32_t pgoff)
     if (pgoff >= n) {
         return 0;
     }
-    if (!sh->leaves) {
-        sh->leaves = (uintptr_t **)kzalloc(sizeof(uintptr_t *));
-        sh->leaves[0] = (uintptr_t *)kzalloc(n * sizeof(uintptr_t));
-        sh->nleaves = 1;
+    if (!sh->root) {
+        sh->root = (uintptr_t *)kzalloc(n * sizeof(uintptr_t));
+        sh->levels = 1;
         sh->npages = n;
     }
-    if (!sh->leaves[0][pgoff]) {
-        sh->leaves[0][pgoff] = page_get();
+    if (!sh->root[pgoff]) {
+        sh->root[pgoff] = page_get();
         sh->held++;
     }
-    return sh->leaves[0][pgoff];
+    return sh->root[pgoff];
 }
 
 /** Nothing: the model's record needs no lock and no list of spaces. */
@@ -843,7 +842,7 @@ void shmem_init(struct shmem *sh)
 /** A model object's page at `pgoff`, 0 for one not given yet. */
 uintptr_t shmem_resident(struct shmem *sh, uint32_t pgoff)
 {
-    return sh->leaves && pgoff < sh->npages ? sh->leaves[0][pgoff] : 0;
+    return sh->root && pgoff < sh->npages ? sh->root[pgoff] : 0;
 }
 
 /** Free a model object's pages. */
@@ -851,17 +850,16 @@ void shmem_free(struct shmem *sh)
 {
     uint32_t i;
 
-    if (!sh->leaves) {
+    if (!sh->root) {
         return;
     }
     for (i = 0; i < sh->npages; i++) {
-        if (sh->leaves[0][i]) {
-            page_put(sh->leaves[0][i]);
+        if (sh->root[i]) {
+            page_put(sh->root[i]);
         }
     }
-    kfree(sh->leaves[0]);
-    kfree(sh->leaves);
-    sh->leaves = NULL;
+    kfree(sh->root);
+    sh->root = NULL;
     sh->held = 0;
 }
 
@@ -869,8 +867,8 @@ void shmem_free(struct shmem *sh)
 void shmem_move(struct shmem *to, struct shmem *from)
 {
     *to = *from;
-    from->leaves = NULL;
-    from->nleaves = 0;
+    from->root = NULL;
+    from->levels = 0;
     from->held = 0;
 }
 
@@ -1679,7 +1677,7 @@ int virtio_backing_fill(struct virtio_dev *d, struct shmem *sh, uint64_t bytes)
 void virtio_backing_release(struct virtio_dev *d, struct shmem *sh)
 {
     (void)d;
-    backing_releases += sh->leaves != NULL;
+    backing_releases += sh->root != NULL;
 }
 
 /** The table's hook that marks a transport whose backing is its own heap,
