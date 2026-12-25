@@ -985,9 +985,9 @@ static int list_block(struct list_fill *f, uint32_t block)
 
 /** Read the batch through the index: the first leaf that has a name to come,
  * and those after it that go on with its last hash. The names of each leaf must
- * lie where the index has them and the next batch past this one, so that a
- * listing gives no name again and ends whatever the index says. 0,
- * EXT4_HTREE_DAMAGED or -errno. */
+ * lie where the index has them and the next batch past this one, at a hash that
+ * a name can have, so that a listing gives no name again and ends whatever the
+ * index says. 0, EXT4_HTREE_DAMAGED or -errno. */
 static int list_index(struct list_fill *f)
 {
     struct ext4_dir_list *list = f->list;
@@ -1015,7 +1015,7 @@ static int list_index(struct list_fill *f)
         if (rc != 0 && rc != 1) {
             return rc;
         }
-        if (rc == 1 && hash < before) {
+        if (rc == 1 && (hash < before || hash >= EXT4_HASH_END)) {
             return index_bad(&way, "its index is out of order");
         }
         if (f->least < low || (rc == 1 && f->most >= hash)) {

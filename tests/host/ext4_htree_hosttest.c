@@ -1581,7 +1581,7 @@ static void seek_rows(void)
     volume_drop();
 }
 
-#define OWN 0xFFFFFFFEu /* the number of the block that the change is in */
+#define OWN 0xFFFFFFFBu /* the number of the block that the change is in */
 
 /* A change of a sound index on the disk. */
 static const struct {
@@ -1615,6 +1615,7 @@ static const struct {
     {"damage: a lower block names itself for a leaf", 1, 20, 4, OWN, 0, "below itself"},
     {"damage: a level too few", 0, 30, 1, 0, 1, 0},
     {"damage: a hash out of order", 1, 40, 4, 0xFFFFFFF0u, 1, 0},
+    {"damage: a hash that no name has", 1, 40, 4, 0xFFFFFFFEu, 2, "out of order"},
     {"damage: a lower block names a later leaf twice", 1, 20, 4, 3, 2, "not where its index"},
     {"damage: a lower block names an earlier leaf twice", 1, 52, 4, 3, 2, "not where its index"},
 };
