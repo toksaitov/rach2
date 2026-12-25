@@ -397,10 +397,11 @@ static int log_commit(struct logging *l)
 
 /** Take the blocks of the log that `tx` needs, in one hold of the lock with
  * their count, by which a start stops keeping them for it. They are free: no
- * handle opened that would have left too few. */
+ * handle opened that would have left too few. The log may end at the last
+ * number of 32 bits, so the head and the count are never added past its end. */
 static int commit_room(struct jbd2 *j, struct jbd2_tx *tx)
 {
-    uint32_t tags = tags_most(j), revokes = revokes_most(j), count, flags;
+    uint32_t tags = tags_most(j), revokes = revokes_most(j), count, left, flags;
     int rc = 0;
 
     count =
@@ -409,13 +410,11 @@ static int commit_room(struct jbd2 *j, struct jbd2_tx *tx)
     if (count > j->free) {
         rc = -ENOSPC;
     } else {
+        left = j->last - j->head;
         tx->log_first = j->head;
         tx->log_count = count;
         j->free -= count;
-        j->head += count;
-        if (j->head >= j->last) {
-            j->head -= j->last - j->first;
-        }
+        j->head = count < left ? j->head + count : j->first + (count - left);
     }
     spin_unlock_irqrestore(&j->lock, flags);
     if (rc != 0) {

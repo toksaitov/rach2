@@ -1852,6 +1852,40 @@ static void late_row(void)
     threads_run = 1;
 }
 
+/** The head goes round a log that ends at the last number of 32 bits, at each
+ * place that the blocks of a small commit may have about the end. The numbers
+ * between are of blocks that nothing reads, and the last ones of the real
+ * log's. */
+static void wrap_row(void)
+{
+    struct jbd2_handle h;
+    struct jbd2_run run;
+    uint32_t k, last = 0xffffffffu, real;
+    uint64_t phys = 0;
+
+    row = "wrap";
+    for (k = 1; k <= 4; k++) {
+        begin(&formats[0], 5, 0);
+        V->judged = 0;
+        real = V->log.blocks;
+        (void)jbd2_log_block(&V->log, real - 1, &phys);
+        run.block = real;
+        run.count = last - real;
+        run.phys = phys - (last - 1 - real);
+        CHECK(jbd2_table_add(&V->log.by_block, &run, 1024) == 0, "no room for a run");
+        V->log.blocks = V->j->last = last;
+        V->j->free = last - V->j->first;
+        V->j->head = V->j->tail = last - k;
+        (void)start(V, &h, 1, 0);
+        (void)change(V, &h, 1, 0);
+        jbd2_stop(&h);
+        CHECK(jbd2_sync(V->j) == 0, "a commit refused");
+        CHECK(V->j->head == (k > 3 ? last - 1 : V->j->first + 3 - k),
+              "%u blocks before the end, 3 blocks end at %u", k, V->j->head);
+        (void)end();
+    }
+}
+
 /** What `jbd2_open` refuses, each piece of memory it may lack, the features it
  * sets, and a journal that is closed and opened again. */
 static void open_row(void)
@@ -2133,10 +2167,10 @@ static const struct {
     const char *name;
     void (*fn)(void);
 } rows[] = {
-    {"abort", abort_row},    {"time", time_row},      {"late", late_row},
-    {"open", open_row},      {"boot", boot_row},      {"stacked", stacked_row},
-    {"large", large_row},    {"flushes", flush_rows}, {"formats", format_rows},
-    {"failures", fail_rows}, {"load", load_rows},
+    {"abort", abort_row}, {"time", time_row},      {"late", late_row},
+    {"open", open_row},   {"boot", boot_row},      {"stacked", stacked_row},
+    {"large", large_row}, {"flushes", flush_rows}, {"formats", format_rows},
+    {"wrap", wrap_row},   {"failures", fail_rows}, {"load", load_rows},
 };
 
 int main(int argc, char **argv)
