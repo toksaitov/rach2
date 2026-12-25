@@ -749,7 +749,8 @@ def case_outer(m):
     outer = os.environ.get("RACH2_OUTER", "/mnt/d")
     if not os.path.isdir(outer):
         raise Failed("no outer volume %s; RACH2_OUTER names another" % outer)
-    root = os.path.join(m.work, "root")
+    # Nix refuses a store below a symbolic link, as `build` is when in memory.
+    root = os.path.join(os.path.realpath(m.work), "root")
     os.makedirs(root)
     space = ("sh", os.path.join(REPO, "tools/nix/space.sh"), "-u",
              "http://127.0.0.1:%d" % m.cache.port, "-R", root, "-o", outer)
