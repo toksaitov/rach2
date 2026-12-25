@@ -2669,6 +2669,52 @@ static void move_fail_row(void)
 }
 
 /**
+ * A held directory, or with `file` a held file, moved to the root by a rename
+ * whose last write fails. A lookup finds it under its new name, in the cache,
+ * and must find the node that is held: a file with two nodes has two lengths
+ * and two first clusters. The `..` of the directory is the parent it is found
+ * in.
+ */
+static void move_fail_held_row(int file)
+{
+    void *a = 0, *held = 0, *found = 0, *up = 0;
+    int rc;
+
+    load("--junk");
+    check(mount_rw() == 0, "a writable mount for the failed move of a held node");
+    check(OPS->mkdir(&mnt, mnt.root, "A", 0755) == 0 && OPS->lookup(&mnt, mnt.root, "A", &a) == 0,
+          "a directory A");
+    rc = file ? OPS->create(&mnt, a, "B", 0644, &held) : OPS->mkdir(&mnt, a, "B", 0755);
+    if (rc == 0 && !file) {
+        rc = OPS->lookup(&mnt, a, "B", &held);
+    }
+    check(rc == 0 && held, "and B in it, held");
+    publish_failed = 0;
+    publish_fail_armed = 1;
+    rc = OPS->rename(&mnt, a, "B", mnt.root, "C");
+    publish_fail_armed = 0;
+    check(publish_failed == 1 && rc != 0, "the last write of its rename fails, and the rename");
+    check(OPS->lookup(&mnt, mnt.root, "C", &found) == 0 && found == held,
+          file ? "a lookup finds the held file under its new name, and no second node of it"
+               : "a lookup finds the held directory under its new name");
+    check(file || (held && OPS->lookup(&mnt, held, "..", &up) == 0 && up == mnt.root),
+          "the directory's .. is the parent it is found in");
+    if (up) {
+        OPS->put(&mnt, up);
+    }
+    if (found) {
+        OPS->put(&mnt, found);
+    }
+    if (held) {
+        OPS->put(&mnt, held);
+    }
+    if (a) {
+        OPS->put(&mnt, a);
+    }
+    unmount_image();
+}
+
+/**
  * The interruption matrix. Each sequence runs once for the count of its
  * writes and barriers; the mount's own write of the dirty bit is not
  * counted. The sequence is then stopped after each of its writes, and
@@ -3015,6 +3061,8 @@ int main(int argc, char **argv)
     if (argc > 1 && strcmp(argv[1], "--move-only") == 0) {
         move_rows();
         move_fail_row();
+        move_fail_held_row(0);
+        move_fail_held_row(1);
         printf("exfat_hosttest: %s\n", fails == 0 ? "OK" : "failed");
         if (fails == 0) {
             fix_passed();
@@ -3029,6 +3077,8 @@ int main(int argc, char **argv)
     write_rows();
     move_rows();
     move_fail_row();
+    move_fail_held_row(0);
+    move_fail_held_row(1);
     join_fail_rows();
     mkdir_fail_row();
     full_set_rows();

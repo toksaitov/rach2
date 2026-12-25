@@ -3461,12 +3461,15 @@ static int rename_build(struct ex_mount *em, struct ex_node *d, const struct ex_
  * The end of a rename: publish the set in `setbuf`, whose entries are at
  * `index` of the directory `nd` with the file entry inactive, once the old set
  * is retired, and move the source's node `n`, held by the caller or NULL, to
- * it. 0, or `dir_write`'s error with the node left as it was.
+ * it. 0, or `dir_write`'s error, after which the node has moved all the same:
+ * the write may have left the new set in the cache, where a lookup finds it and
+ * would make a second node of a file whose first one stood elsewhere, and
+ * nothing is left at the old place.
  *
  * The walks are told (`vfs_seq_dir_moved`) of a directory (`is_dir`) that was
- * in another one, at the cluster `from`: one with no node too, since a `..`
- * from below finds it by its cluster (`lookup_up`), and after a write that
- * failed too, which may have left the new set in the cache. Under `names`.
+ * in another one, at the cluster `from`, in either case, and of one with no
+ * node too, since a `..` from below finds it by its cluster (`lookup_up`).
+ * Under `names`.
  */
 static int set_moves(struct ex_mount *em, struct ex_node *n, int is_dir, uint32_t from,
                      struct ex_node *nd, uint32_t index)
@@ -3478,7 +3481,7 @@ static int set_moves(struct ex_mount *em, struct ex_node *n, int is_dir, uint32_
     k_memcpy(raw, em->setbuf, 32);
     raw[0] = 0x85;
     rc = dir_write(em, nd, index, raw, 1);
-    if (rc == 0 && n) {
+    if (n) {
         uint32_t flags = spin_lock_irqsave(&em->lock);
 
         n->dir_cluster = dir_cluster;
