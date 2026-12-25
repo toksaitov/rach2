@@ -312,3 +312,4 @@ The bullets state only what the records show. A fact the records do not hold, su
 | Linux shows a direct read the old bytes of a block just given on ext3 | Linux 6.12.107 | 95 | unreported | [95-ext4/upstream.md](95-ext4/upstream.md#linux-shows-a-direct-read-the-old-bytes-of-a-block-just-given-on-ext3) |
 | QEMU's write log fails a joined request of as many pieces as the host takes | QEMU 10.2.1 | 95 | unreported | [95-ext4/upstream.md](95-ext4/upstream.md#qemus-write-log-fails-a-joined-request-of-as-many-pieces-as-the-host-takes) |
 | GLib empties the file it replaces when the disk is full | GLib 2.90.1 | 95 | fixed upstream in 2.91.1 | [95-ext4/upstream.md](95-ext4/upstream.md#glib-empties-the-file-it-replaces-when-the-disk-is-full) |
+| Thunar stays in the folder of a disk that was pulled out | Thunar 4.20.10 | 95 | unreported | [95-ext4/upstream.md](95-ext4/upstream.md#thunar-stays-in-the-folder-of-a-disk-that-was-pulled-out) |

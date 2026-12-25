@@ -108,5 +108,5 @@ Block numbers have 64 bits (`ext2_blk_t`), and an i686 `long`, `size_t` and `%lu
 * `SEEK_HOLE` calls a whole file data, and there is no `FIEMAP`. `statx` gives no time of birth, and `O_ASYNC` sends no signal.
 * On i686 a message names a block past 2^32 by its low 32 bits.
 * ext2 with blocks under 4 KiB is slow, and on ext3 an `fsync` beside a large copy waits for the copy's blocks, some 98 ms ([write-cost.md](write-cost.md)).
-* The faults of e2fsprogs, Linux, QEMU and GLib that were met are in [upstream.md](upstream.md), none reported yet.
+* The faults of e2fsprogs, Linux, QEMU, GLib and Thunar that were met are in [upstream.md](upstream.md), none reported yet.
 * The list on #7007 has the rest, each with its place and what a repair takes.
