@@ -138,9 +138,19 @@ void filemap_evict_unlinked(struct vfs_mount *m, uint64_t ino, void *node)
     (void)node;
 }
 
+/* Called by the next `rtc_realtime`: the driver asks for the time of a change
+ * in the middle of its handle, with no buffer held. */
+void (*rtc_hook)(void);
+
 /** A clock that stands still. */
 void rtc_realtime(int64_t *seconds, int64_t *nanoseconds)
 {
+    void (*hook)(void) = rtc_hook;
+
+    rtc_hook = 0;
+    if (hook) {
+        hook();
+    }
     *seconds = 1000000000;
     *nanoseconds = 0;
 }

@@ -382,6 +382,17 @@ int ext2_log_leave(struct ext2_mount *em)
 
 /* ---- what the journal asks of the mount ---- */
 
+/** The `stopped` of `struct jbd2_ops`: whether a write of the volume was
+ * refused, or may have been, for a failure of the mount (`ext2_writes`), which
+ * lasts until the unmount. One that another call met, such as the write of a
+ * file's data in the background, refuses the rest of a change here too. */
+static int log_stopped(void *arg)
+{
+    const struct ext2_mount *em = arg;
+
+    return ext2_failed(em) || em->mode == EXT2_MODE_STOPPED ? -EIO : 0;
+}
+
 /** The `committed` of `struct jbd2_ops`: the blocks freed in transaction `tid`
  * may be given out. */
 static void log_committed(void *arg, uint32_t tid)
@@ -455,7 +466,7 @@ void ext2_log_init(struct ext2_mount *em)
  * -errno, logged. */
 static int log_open(struct ext2_mount *em, uint32_t share)
 {
-    static const struct jbd2_ops ops = {ext2_commit_data, log_committed, log_aborted};
+    static const struct jbd2_ops ops = {ext2_commit_data, log_stopped, log_committed, log_aborted};
     struct jbd2_setup setup;
     struct jbd2 *j;
     uint32_t flags;

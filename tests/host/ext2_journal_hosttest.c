@@ -62,9 +62,9 @@
  *   list neither it nor a mount goes by any more.
  *
  * The groups run alone with --NAME-only: life, life-orphan, again, replay,
- * held, memory, abort, options, and of volumes with the features of ext4 four,
- * four-list, four-small, each, busy and sums, and far on sparse ones of nearly
- * 16 TiB and of more.
+ * held, memory, abort, half, options, and of volumes with the features of ext4
+ * four, four-list, four-small, each, busy and sums, and far on sparse ones of
+ * nearly 16 TiB and of more.
  * The test includes no hosted header, as ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/block/disk.h"
@@ -2158,6 +2158,64 @@ static void abort_rows(void)
     check(stops > 40, "only %d failures left a journal to replay", stops);
 }
 
+extern void (*rtc_hook)(void); /* called by the next `rtc_realtime` */
+
+static struct file beside_fails; /* the file whose bytes cannot be written */
+
+/** The write-back of another file's bytes, which the disk refuses once. */
+static void beside_write(void)
+{
+    asked = 0;
+    fail_at = 0;
+    failed = 0;
+    (void)bcache_sync_owned(&dev, ((struct ext2_node *)beside_fails.node)->ino);
+    fail_at = -1;
+}
+
+/**
+ * Bytes of a file that waited in the cache fail to be written while another
+ * file loses its name, between the removal of the entry and the change of the
+ * inode. The mount refuses the rest of the call's changes, so what its handle
+ * has made is half of an unlink, and the next commit must leave it out: the
+ * volume is as the last commit left it, with the file.
+ */
+static void half_rows(void)
+{
+    static const int sizes[FILES] = {3000, 9000, -1, -1, -1, -1, -1, -1, -1, -1};
+    int i;
+
+    for (i = 0; i < SHAPES; i++) {
+        uint8_t *made = volume_make(&shapes[i]);
+        struct file f;
+
+        memset(known, 0, sizeof(known));
+        row_begin(made, "half");
+        recording = 0;
+        went(volume_mount(shapes[i].type, 0, ""), "the mount");
+        went(file_create(&f, 0), "a create");
+        went(file_write(&f, 0, 3000), "a write");
+        file_close(&f);
+        went(file_create(&beside_fails, 1), "a create");
+        went(file_write(&beside_fails, 0, 9000), "a write");
+        went(all_sync(sizes), "a sync");
+        went(file_write(&beside_fails, 0, 9000), "a write in place");
+        step = "a write fails in an unlink";
+        tolerant = 1;
+        rtc_hook = beside_write;
+        (void)file_remove(0);
+        check(!rtc_hook && failed && !(mnt.flags & VFS_MS_RDONLY), "void: no write failed");
+        known[0].must = 1; /* nothing after the last sync is on the disk */
+        check(jbd2_sync(em->journal) != 0, "half of an unlink is committed: %.300s", records);
+        file_close(&beside_fails);
+        (void)volume_unmount();
+        dev.flags &= ~(uint32_t)BLOCK_WRITE_FAILED;
+        step = "after it";
+        cut_judge(disk, known, "the end");
+        tolerant = 0;
+        free(made);
+    }
+}
+
 /* ---- the types, the options and the marks a mount meets ---- */
 
 /* The volume a row mounts, and what is changed on it before. */
@@ -2381,21 +2439,14 @@ int main(int argc, char **argv)
     static const struct {
         const char *name;
         void (*run)(void);
-    } groups[] = {{"--life-only", life_rows},
-                  {"--life-orphan-only", life_orphan_rows},
-                  {"--again-only", again_rows},
-                  {"--replay-only", replay_rows},
-                  {"--held-only", held_rows},
-                  {"--memory-only", memory_rows},
-                  {"--abort-only", abort_rows},
-                  {"--options-only", options_rows},
-                  {"--four-only", four_rows},
-                  {"--four-list-only", four_list_rows},
-                  {"--four-small-only", four_small_rows},
-                  {"--each-only", each_rows},
-                  {"--busy-only", busy_rows},
-                  {"--sums-only", sums_rows},
-                  {"--far-only", far_rows}};
+    } groups[] = {{"--life-only", life_rows},           {"--life-orphan-only", life_orphan_rows},
+                  {"--again-only", again_rows},         {"--replay-only", replay_rows},
+                  {"--held-only", held_rows},           {"--memory-only", memory_rows},
+                  {"--abort-only", abort_rows},         {"--half-only", half_rows},
+                  {"--options-only", options_rows},     {"--four-only", four_rows},
+                  {"--four-list-only", four_list_rows}, {"--four-small-only", four_small_rows},
+                  {"--each-only", each_rows},           {"--busy-only", busy_rows},
+                  {"--sums-only", sums_rows},           {"--far-only", far_rows}};
     unsigned i, ran = 0;
 
     host_command_server();

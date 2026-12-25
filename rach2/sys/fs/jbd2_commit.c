@@ -477,9 +477,10 @@ static int commit_write(struct jbd2 *j, struct jbd2_tx *tx)
     return rc == 0 ? log_commit(&l) : rc;
 }
 
-/** Commit the running transaction, if any. One that failed stays
- * `j->committing` until the journal is closed: its blocks go nowhere, but who
- * reads them still finds them. */
+/** Commit the running transaction, if any, unless the file system refuses
+ * changes (`ops->stopped`). One that failed stays `j->committing` until the
+ * journal is closed: its blocks go nowhere, but who reads them still finds
+ * them. */
 static void commit(struct jbd2 *j)
 {
     struct jbd2_commit *c = j->commit;
@@ -492,7 +493,10 @@ static void commit(struct jbd2 *j)
         return;
     }
     tid = tx->tid;
-    rc = commit_write(j, tx);
+    rc = j->ops->stopped(j->arg);
+    if (rc == 0) {
+        rc = commit_write(j, tx);
+    }
     if (rc != 0) {
         jbd2_abort(j, rc);
         return;

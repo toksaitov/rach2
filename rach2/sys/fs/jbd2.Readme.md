@@ -23,7 +23,7 @@ The one who mounts the volume does the rest:
 * `jbd2_abort` stops the journal after an error.
 * `jbd2_close` commits, brings every block to its place and leaves an empty log. When it returns 0, `needs_recovery` may go.
 
-The journal calls back through `struct jbd2_ops`: for the data of files before a commit, for each transaction that is on the medium, whose freed blocks may then be given out again, and for an abort.
+The journal calls back through `struct jbd2_ops`: for the data of files before a commit, to learn whether the file system refuses changes, for each transaction that is on the medium, whose freed blocks may then be given out again, and for an abort.
 
 `jbd2_tx_close`, `jbd2_tx_bytes`, `jbd2_tx_done`, `jbd2_tx_placed` and `jbd2_tx_drop` are for the commit and the checkpoint, and so is `jbd2_revoke_list`.
 
@@ -84,7 +84,7 @@ Each handle counts the blocks and revokes it has left. One that asks past them i
 
 A journal has a thread (`thread_serve`), which commits the running transaction 5 seconds after its first handle, when somebody asks, and when it has no room left for the next handle. The order of a commit is what makes it whole or absent:
 
-1. The transaction is closed, and takes its blocks of the log.
+1. The transaction is closed. Once its last handle has ended the commit asks whether the file system still takes changes (`ops->stopped`), and aborts the journal if not. Then it takes its blocks of the log.
 2. The data of its files goes to the disk (`ops->data`).
 3. The revokes, the descriptors and the copies of the blocks go to the log, in any order.
 4. A flush, then the commit block, then another flush. Without the first flush a disk may keep the commit block and lose a copy. Without the second the commit would be answered for and could still be lost.
@@ -118,6 +118,10 @@ While it commits, the thread counts as the holder of a file's lock (`file_locks`
 ### An abort
 
 A write or a flush that fails, in the log, of a file's data or in a checkpoint, aborts the journal. Linux goes on after a failed write of data unless told otherwise. Here the commit would name a block that holds another file's old bytes.
+
+A failed write that no commit and no checkpoint waits for, such as one of a file's older bytes by the write-back, stops the mount and not the journal. The mount refuses every change from then on, also the rest of a call that has made half of its own, so the next commit aborts the journal (`ops->stopped`) and that half is never on the medium.
+
+After an abort:
 
 * No handle opens, no change is given leave, and no transaction commits.
 * The cache writes nothing of the volume to its place any more (`bcache_halt_writes`).

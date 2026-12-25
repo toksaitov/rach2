@@ -1084,6 +1084,15 @@ static int ops_data(void *arg, uint64_t file, uint64_t first, uint64_t last)
     return rc == -EBUSY ? 0 : rc;
 }
 
+static int refuses; /* why the file system of the row refuses changes, or 0 */
+
+/** Whether it does. */
+static int ops_stopped(void *arg)
+{
+    (void)arg;
+    return refuses;
+}
+
 /** Transaction `tid` is said to be on the medium. */
 static void ops_committed(void *arg, uint32_t tid)
 {
@@ -1105,7 +1114,7 @@ static void ops_aborted(void *arg, int error)
     v->aborted = error;
 }
 
-static const struct jbd2_ops ops = {ops_data, ops_committed, ops_aborted};
+static const struct jbd2_ops ops = {ops_data, ops_stopped, ops_committed, ops_aborted};
 
 /* ---- its volumes ---- */
 
@@ -1852,6 +1861,33 @@ static void late_row(void)
     threads_run = 1;
 }
 
+/** The file system refuses changes from the middle of a handle on, whose half
+ * is not committed: the journal is aborted, and the log gets nothing. */
+static void refuse_row(void)
+{
+    struct jbd2_handle h;
+    uint32_t was;
+
+    row = "refuse";
+    faults = 1;
+    begin(&formats[4], 5, 0);
+    (void)start(V, &h, 1, 0);
+    (void)change(V, &h, 1, 0);
+    jbd2_stop(&h);
+    CHECK(jbd2_sync(V->j) == 0, "a commit refused");
+    was = commits;
+    (void)start(V, &h, 2, 0);
+    (void)change(V, &h, 1, 0);
+    refuses = -EROFS;
+    jbd2_stop(&h);
+    CHECK(jbd2_sync(V->j) == -EROFS && V->aborted == -EROFS, "half a change is committed");
+    CHECK(commits == was, "a commit of a file system that refuses changes");
+    V->judged = 0;
+    (void)end();
+    refuses = 0;
+    faults = 0;
+}
+
 /** The head goes round a log that ends at the last number of 32 bits, at each
  * place that the blocks of a small commit may have about the end. The numbers
  * between are of blocks that nothing reads, and the last ones of the real
@@ -2167,10 +2203,11 @@ static const struct {
     const char *name;
     void (*fn)(void);
 } rows[] = {
-    {"abort", abort_row}, {"time", time_row},      {"late", late_row},
-    {"open", open_row},   {"boot", boot_row},      {"stacked", stacked_row},
-    {"large", large_row}, {"flushes", flush_rows}, {"formats", format_rows},
-    {"wrap", wrap_row},   {"failures", fail_rows}, {"load", load_rows},
+    {"abort", abort_row},   {"time", time_row},      {"late", late_row},
+    {"open", open_row},     {"boot", boot_row},      {"stacked", stacked_row},
+    {"large", large_row},   {"flushes", flush_rows}, {"formats", format_rows},
+    {"refuse", refuse_row}, {"wrap", wrap_row},      {"failures", fail_rows},
+    {"load", load_rows},
 };
 
 int main(int argc, char **argv)

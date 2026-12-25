@@ -124,6 +124,13 @@ struct jbd2_ops {
      * calls it with no lock, and it takes none of a node. 0 or -errno, which
      * aborts the journal. */
     int (*data)(void *arg, uint64_t file, uint64_t first, uint64_t last);
+    /** Why the file system refuses changes, a negative errno, or 0. The commit
+     * asks once its transaction's last handle has ended and before anything is
+     * written: a call that was refused in the middle of one has left half of
+     * its change there, so the journal is aborted. What the file system says no
+     * for, it sets before it refuses, and never takes back. With no lock; it
+     * waits for nothing. */
+    int (*stopped)(void *arg);
     /** Transaction `tid` is on the medium: blocks freed in it may be given out
      * again. Called in the order of the transactions, with no lock. */
     void (*committed)(void *arg, uint32_t tid);
