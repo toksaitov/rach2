@@ -188,6 +188,12 @@ reads but does not write, which mounted it read-only, when the volume's
 check stops, or when it was mounted with
 .Ql noload ,
 .Er EROFS .
+A volume with a journal is read again from the disk first, since
+.Xr e2fsck 8
+may have mended it while it was mounted read-only; another volume in its
+place, or one with changes to replay, is
+.Er EUCLEAN ,
+and the mount stays as it was.
 A remount that adds
 .Dv MS_SYNCHRONOUS
 or
@@ -640,8 +646,8 @@ and
 .Ql relatime
 are set, as
 .Xr proc 5
-describes; the silent flag and the file system's own options are not
-shown.
+describes, and after them the options of the file system that its type shows;
+the silent flag is not shown.
 KRFFS, mqueue and pstore ignore the option string; FAT32, exFAT,
 tmpfs and debugfs parse it.
 ext2, ext3 and ext4 take
@@ -719,7 +725,13 @@ A journal that holds changes is replayed first, for a mount with
 .Dv MS_RDONLY
 too, so such a mount may write to its device.
 On a device that takes no write the mount is
-.Er EROFS .
+.Er EROFS ,
+and with a journal that is damaged, or that lies elsewhere once it is
+replayed, it is
+.Er EUCLEAN .
+A volume whose journal the block cache has no room for is mounted read-only,
+with the reason in the kernel's log, as the fourth one mounted to write is
+with 64 MiB of memory.
 To look at a volume without a change to it, mount it with
 .Dv MS_RDONLY
 and
@@ -970,9 +982,10 @@ The kernel interface returns the negative error number.
 .Bl -tag -width /proc/mounts
 .It Pa /proc/mounts
 Active mounts with the flags listed above.
-Mounts whose devices have been removed, and the tmpfs of
-.Xr memfd_create 2 ,
-are omitted.
+A mount whose device has been removed stays until it is unmounted, and the
+tmpfs of
+.Xr memfd_create 2
+is omitted.
 .El
 .Sh ERRORS
 .Bl -tag -width "[ENAMETOOLONG]"
@@ -1073,6 +1086,11 @@ writes or has failed a write, or an ext2, ext3 or ext4 volume mounted with
 or read-only for a feature the driver does not write.
 .It Bq Er ESRCH
 There is no current process.
+.It Bq Er EUCLEAN
+The journal of an ext3 or ext4 volume holds changes to replay and is damaged,
+or lies elsewhere after its replay.
+A remount to make such a mount writable found another volume on the device
+than the one that was mounted, or changes to replay.
 .El
 .Sh SEE ALSO
 .Xr fsopen 2 ,
