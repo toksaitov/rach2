@@ -250,8 +250,19 @@ void *krffs_map_file_readonly(int file_descriptor, off_t offset, size_t size)
 #endif
 }
 
+/* Whether `krffs_sync_mapping` does nothing (`krffs_defer_syncs`). */
+static int syncs_deferred;
+
+void krffs_defer_syncs(int deferred)
+{
+    syncs_deferred = deferred;
+}
+
 int krffs_sync_mapping(void *address, size_t size)
 {
+    if (syncs_deferred) {
+        return 0;
+    }
 #ifdef WINDOWS
     return FlushViewOfFile(address, size) == 0 ? -1 : 0;
 #else

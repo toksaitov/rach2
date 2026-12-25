@@ -100,8 +100,8 @@ The journal's superblock decides the format: tags of 32 or 64 bits, checksums of
 
 A transaction keeps its blocks of the log until all it changed is in place. The cache writes most of them on its own, with the rest of what is dirty. The thread writes what is left when the log has less than half of its room free, or when `jbd2_start` waits for some:
 
-1. The blocks go to their places, in rising order, but for those that a younger transaction has changed again and keeps.
-2. A flush. Otherwise the log could lose its copy of a block that the disk had not kept yet.
+1. The blocks go to their places, in rising order and several writes at once (`bcache_write_blocks`), but for those that a younger transaction has changed again and keeps. The commit is on the medium, so no order binds them.
+2. A flush, once the disk has answered them all. Otherwise the log could lose its copy of a block that the disk had not kept yet.
 3. The superblock, with the oldest transaction that is still needed as the start of the log.
 4. Another flush, and only then the room is free. Otherwise a new commit could write over a transaction that the superblock on the medium still names, and a replay would end there, before all that came later.
 
@@ -180,7 +180,7 @@ The tables are pages of 4 KiB under two levels of pages of pointers, since a ker
 ## Limits
 
 * `jbd2_open` refuses blocks of more than 4 KiB, a page.
-* The checkpoint writes one buffer at a time and waits for each. What the cache writes on its own, and what a replay leaves to it, goes in runs, with one request at a time on the disk where Linux keeps many in flight. That is most of the time a mount takes after a stop.
+* A commit writes its part of the log one request after the other, each a run of blocks, where Linux has many in flight. The file data before it, the checkpoint and a replay have several writes out at once.
 * A journal with fast commits or asynchronous ones, with features it does not know or with more than one volume is refused whole, with the reason named, and nothing is written.
 * A journal on another device is not looked for.
 

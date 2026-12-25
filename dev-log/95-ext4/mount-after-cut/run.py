@@ -3,7 +3,7 @@
 cut under a load, on Rach2 and on Linux, each on a copy of the same volume.
 
 Usage: python3 -I run.py [--writer rach2|linux] [--seconds S] [--size SIZE]
-           [--journal MIB] [--base FILE] RACH2 LINUX PROGRAM MODULE
+           [--journal MIB] [--base FILE] [--cut FILE] RACH2 LINUX PROGRAM MODULE
 
 RACH2 is our kernel, LINUX a bzImage with ext4 built in and MODULE its
 virtio_blk.ko, both from tests/system/ext4/mklinux.sh; PROGRAM is aftercut.c,
@@ -11,8 +11,9 @@ built by ../../94-big-lock/timers-graphics/build.sh. mke2fs makes the volume,
 of 8 GiB unless SIZE says otherwise, with the features and the journal it gives
 ext4 by default, or a journal of MIB. The writer's guest changes files all over
 it for S seconds, 3 unless given, and is then killed, which loses what it had
-not sent to the disk. A longer load fills more of the log. FILE keeps the volume
-as it was before the load, for another run.
+not sent to the disk. A longer load fills more of the log. The FILE of --base
+keeps the volume as it was before the load, for another run, and that of --cut
+the volume as the cut left it, for ../several-writes/run.py.
 
 The guests have four processors and 4 GiB, one runs at a time, and the disks are
 sparse files in TMPDIR, best on a tmpfs, of which it takes up to 8 GiB. All go
@@ -92,17 +93,28 @@ def image_make(kind, work, args):
     return path
 
 
-def guest(kind, what, volume, images, args):
+def disk_words(drive, disk):
+    """QEMU's words for the guest's disk, the drive `drive` on a controller."""
+    if disk == "virtio":
+        return ["-drive", drive + ",if=virtio"]
+    device = {"ahci": ["-device", "ahci,id=ahci", "-device", "ide-hd,drive=d,bus=ahci.0"],
+              "nvme": ["-device", "nvme,drive=d,serial=1"]}[disk]
+    return ["-drive", drive + ",if=none,id=d", *device]
+
+
+def guest(kind, what, volume, images, args, slow=None, disk="virtio"):
     """Run a guest of `kind` on `volume` and return its console; a load is
-    killed `args.seconds` after its first call."""
+    killed `args.seconds` after its first call. `slow` is the library that has
+    the disk answer late and the microseconds, and `disk` its controller."""
     console = volume + ".console"
     kernel, words = (args.linux, " mitigations=off") if kind == "linux" else (args.rach2, "")
+    drive = "file=%s,format=raw,cache=%s" % (volume, "writeback,aio=threads" if slow else "unsafe")
+    how = {"env": dict(os.environ, LD_PRELOAD=slow[0], SLOWDISK=str(slow[1]))} if slow else {}
     process = guest_limit.start(
         ["qemu-system-x86_64", "-nodefaults", "-accel", "kvm", "-cpu", "host", "-smp", "4",
          "-m", "4G", "-kernel", kernel, "-initrd", images[kind], "-append",
-         "console=ttyS0 ac.do=" + what + words, "-drive",
-         "file=%s,format=raw,if=virtio,cache=unsafe" % volume, "-serial", "file:" + console,
-         "-display", "none", "-no-reboot"], stdin=subprocess.DEVNULL)
+         "console=ttyS0 ac.do=" + what + words, *disk_words(drive, disk), "-serial",
+         "file:" + console, "-display", "none", "-no-reboot"], stdin=subprocess.DEVNULL, **how)
 
     def said():
         try:
@@ -135,6 +147,7 @@ def main():
     parser.add_argument("--size", default="8G")
     parser.add_argument("--journal", type=int)
     parser.add_argument("--base")
+    parser.add_argument("--cut")
     for name in ("rach2", "linux", "program", "module"):
         parser.add_argument(name)
     args = parser.parse_args()
@@ -149,6 +162,8 @@ def main():
         text = guest(args.writer, "load", cut, images, args)
         for line in re.findall(r"aftercut: .*ms|.*panic.*", text):
             print("%s writes: %s" % (args.writer, line))
+        if args.cut:
+            copy(cut, args.cut)
         for kind in ("rach2", "linux"):
             volume = os.path.join(work, "volume")
             copy(cut, volume)

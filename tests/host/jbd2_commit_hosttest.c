@@ -936,18 +936,14 @@ void bcache_release(struct bbuf *b)
     wake(&vol_of(b->dev)->held);
 }
 
-int bcache_write_unflushed(struct bbuf *b)
+/** Write to its place what the held buffer `b` may write, and tell the
+ * journal: 0 or the disk's error. */
+static int buffer_write(struct vol *v, struct bbuf *b)
 {
-    struct vol *v = vol_of(b->dev);
     uint32_t n = (uint32_t)(b - v->bufs), go = v->dirt[n] & ~b->kept;
     uint64_t version = v->marks;
     int rc;
 
-    CHECK(b->holder == self(), "a write of a buffer without it");
-    if (go == 0 || v->halted) {
-        return v->halted ? -EIO : v->dirt[n] ? -EBUSY : 0;
-    }
-    CHECK(!v->j->error, "a write in place after an abort");
     rc = disk_write(v, v->region + n * (BCACHE_BLOCK_BYTES / SECTOR), BCACHE_BLOCK_BYTES / SECTOR,
                     go, v->memory[n]);
     if (rc == 0) {
@@ -955,6 +951,57 @@ int bcache_write_unflushed(struct bbuf *b)
     }
     if (v->wrote) {
         v->wrote(v->arg, b, go, version, rc);
+    }
+    return rc;
+}
+
+int bcache_write_unflushed(struct bbuf *b)
+{
+    struct vol *v = vol_of(b->dev);
+    uint32_t n = (uint32_t)(b - v->bufs), go = v->dirt[n] & ~b->kept;
+
+    CHECK(b->holder == self(), "a write of a buffer without it");
+    if (go == 0 || v->halted) {
+        return v->halted ? -EIO : v->dirt[n] ? -EBUSY : 0;
+    }
+    CHECK(!v->j->error, "a write in place after an abort");
+    return buffer_write(v, b);
+}
+
+/* The cache has several writes on the disk at once, which end in any order: a
+ * window of the list is written from a random place in it on, and when one of
+ * them fails, the rest of the window ends all the same. */
+int bcache_write_blocks(block_device_t *dev, const uint64_t *blk, uint32_t n)
+{
+    static uint32_t order = 1; /* of its own, so that the cuts stay where they are */
+    struct vol *v = vol_of(dev);
+    uint32_t i, k, most, from;
+    int rc = 0;
+
+    CHECK(!v->j->error, "a list written in place after an abort");
+    for (i = 1; i < n; i++) {
+        CHECK(blk[i - 1] < blk[i], "a list whose numbers do not rise");
+    }
+    for (i = 0; i < n && rc == 0; i += most) {
+        order = order * 1664525u + 1013904223u;
+        most = 1 + (order >> 8) % 6;
+        most = most < n - i ? most : n - i;
+        from = (order >> 16) % most;
+        for (k = 0; k < most; k++) {
+            uint64_t at = blk[i + (from + k) % most];
+            struct bbuf *b;
+            int failed = 0;
+
+            if (!bcache_cached(dev, at)) {
+                continue;
+            }
+            b = bcache_get(dev, at);
+            if (v->dirt[buffer_at(v, at)] & ~b->kept) {
+                failed = buffer_write(v, b);
+            }
+            bcache_release(b);
+            rc = rc != 0 ? rc : failed;
+        }
     }
     return rc;
 }

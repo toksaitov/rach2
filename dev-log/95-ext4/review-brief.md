@@ -11,7 +11,7 @@ The installed system, its root image and `/data` run on ext4. A power cut leaves
 * `git diff origin/master...HEAD` is 642 files, 98,480 lines in and 14,097 out, in 365 commits. A third of the lines in are the kernel's, and half are tests.
 * **`ext2.c`, `ext2_dir.c` and `ext2_file.c` were split into a file for each part,** by one commit that changes no line, 7bd503ad58, "Move the functions of ext2.c, ext2_dir.c and ext2_file.c". Read the driver from there: `git diff 7bd503ad58 HEAD -- rach2/sys/fs`. That is 10,887 lines in and 2,178 out for `ext2*`, where the diff from master shows the old files whole. After a rebase the commit is found by its subject.
 * The contracts are in [ext2.Readme.md](../../rach2/sys/fs/ext2.Readme.md), [jbd2.Readme.md](../../rach2/sys/fs/jbd2.Readme.md) and [vfs.Readme.md](../../rach2/sys/fs/vfs.Readme.md#a-device-with-a-journal). Each names the places where Rach2 differs from Linux on purpose.
-* Two tasks may still land before the review: several writes on the disk at once in the cache (#7018), and the way new bytes come in (#7019). Both change rules below, the first those of the journal and the cache, the second those of new data.
+* One task may still land before the review: the way new bytes come in (#7019), which changes the rules of new data below. Several writes on the disk at once in the cache (#7018) are in, from the block layer (`block/writes.h`, `request.c`) to the checkpoint and the replay, and [several-writes.md](several-writes.md) has their proof.
 
 ## The parts and their rules
 
@@ -19,7 +19,7 @@ The sizes are from 7bd503ad58 on. Four commits before it gave the cache its queu
 
 | Part | Files in `rach2/sys/fs` | In | Out |
 |---|---|---:|---:|
-| The journal and its replay | `jbd2*` | 4,415 | 0 |
+| The journal and its replay | `jbd2*` | 4,394 | 0 |
 | Extent trees and the map | `ext4_extents.*`, `ext2_map.c` | 2,430 | 177 |
 | The mount, handles and admission | `ext2_super.c`, `ext2_journal.*`, `ext2_tx.c`, `ext2_admit.c` | 2,189 | 302 |
 | Hashed directories | `ext4_htree.*`, `ext4_hash.c`, `ext2_dir.c` | 1,966 | 110 |
@@ -28,7 +28,7 @@ The sizes are from 7bd503ad58 on. Four commits before it gave the cache its queu
 | Names | `ext2_names.c`, `ext2_order.c`, `ext2_path.c` | 1,118 | 443 |
 | Orphans | `ext2_orphan.*` | 1,029 | 0 |
 | Blocks of metadata and inodes | `ext2_meta.c`, `ext2_inode.c` | 981 | 201 |
-| The buffer cache | `bcache.*`, `writeback.c` | 771 | 122 |
+| The buffer cache | `bcache.*`, `writeback.c` | 1,323 | 160 |
 | Attributes | `ext2_xattr_ops.c`, `ext2xattr.c`, `ext2_acl.c` | 764 | 241 |
 | Checksums | `ext4_csum.*`, `crc32c.*` | 380 | 0 |
 
@@ -36,6 +36,7 @@ The sizes are from 7bd503ad58 on. Four commits before it gave the cache its queu
 
 * The data of a transaction's files is on the disk before its commit block. So are its copies and revokes, by a flush before the block. A second flush follows it before anybody is answered.
 * A block goes to its place only after the commit that has it, by whichever path of the cache. Its room in the log is free only after the block is in place, a flush, the superblock and another flush.
+* The disk has several of the cache's writes at once on a volume with a journal and in a replay, and ends them in any order. Whatever must follow a write, a flush, a commit block, an ordered block, begins only once the disk has answered all that were out, and so does the return of the call. Nobody waits for a buffer with a write of its own out. A volume without a journal is written one request after the other, as before.
 * A freed block of metadata is revoked, and is given out again only after the commit of its free.
 * A handle asks for all its room before the first byte changes. It waits for no commit, no node's lock and no page of a caller's buffer. A step after the first change cannot fail, or it stops the journal.
 * A release in several handles leaves the volume whole between any two, with the file noted as an orphan.

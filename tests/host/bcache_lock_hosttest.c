@@ -5,7 +5,7 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/host_threads.c tests/host/compat/psi_none.c
- * host-deps: tests/host/compat/atomic_host.c
+ * host-deps: tests/host/compat/atomic_host.c tests/host/compat/writes_none.c
  * host-cflags: -pthread
  *
  * The test includes rach2/sys/fs/bcache.c whole, with `current_proc` a
