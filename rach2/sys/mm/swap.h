@@ -251,7 +251,8 @@ struct swap_extent {
 
 /* A slot's count in an area's map: the entries that name it, and whether
  * the cache has its frame. SWAP_MAP_BAD marks a page the header lists as
- * bad, or a page of a file whose blocks do not make one page on disk. */
+ * bad, or one past those for which a file has blocks that serve
+ * (`map_file`). */
 #define SWAP_MAP_CACHE 0x8000u
 #define SWAP_MAP_COUNT 0x7FFFu
 #define SWAP_MAP_MAX   0x7FFEu
