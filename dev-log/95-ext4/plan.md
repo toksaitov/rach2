@@ -568,6 +568,7 @@ Files and volumes:
 
 * The last put of a removed file asks for what its mappings left a few instructions before it drops the count. A page mapped in between is left to the flusher's next pass, which gives it back. The installed system has the whole fault that is in the table below.
 * A rename of a name to itself, or to another name of the same file, is told to `inotify` as a move, where Linux tells nothing. The installed system has it.
+* On FAT32 and exFAT `inotify` knows an open file by the number that it had when it was opened. What a program does to it after a rename or a removal is told to who watches the file that has that number now, if there is one. The installed system has it.
 
 Disks:
 
@@ -648,8 +649,9 @@ Files and disks:
 | When a rename on a FAT32 or exFAT volume failed part of the way, for a block that could not be read or written, the file could be left without a name, and so could the one that it was to replace | Both keep their names and their bytes, or the rename is done, and the disk has it so before the error is answered | `a5816cdf92`, `3e6466966a`, `76d6a306e7` |
 | After a rename on FAT32 whose last write failed, an open file could be stored later over the entry of another | The open file goes with its new entry | `3e6466966a` |
 | After an unlink or an rmdir on FAT32 or exFAT that failed part of the way, an open file could be stored later over the entry of another, and its space could stay taken | The name is back, or the open file is marked as removed and gives its space back at its last close | `a5816cdf92`, `3e6466966a` |
-| When a stick was pulled, or the power went, while a file on a FAT32 or exFAT volume was renamed over another, the name could lead to neither | The name leads to the old file or to the new one at every moment. Only an exFAT name whose entries another system wrote so that no one write can change them can be gone, with the bytes of both files kept for the check | `76d6a306e7` |
-| When a file or a directory could not be made on a FAT32 or exFAT volume, for a write that failed, its name could be there later all the same, or a cluster stay taken | No name is left, and the cluster is free, unless the disk took neither the new entry nor the old one back | `76d6a306e7` |
+| When a stick was pulled, or the power went, while a file on a FAT32 or exFAT volume was renamed over another, the name could lead to neither | The name leads to the old file or to the new one at every moment. Only an exFAT name with entries of another system's own past it can be gone, between two writes, with the bytes of both files kept for the check | `76d6a306e7`, `217ad38a57` |
+| When a file or a directory could not be made on a FAT32 or exFAT volume, for a write that failed or, for a file on exFAT, for want of memory, its name could be there later all the same, or a cluster stay taken | No name is left, and the cluster is free, unless the disk took neither the new entry nor the old one back | `76d6a306e7`, `3a6f884df0` |
+| A rename over an empty exFAT directory with an entry that only another system knows removed the directory, which `rmdir` refuses to do | The rename fails with `EROFS` too | `c85b3b5768` |
 | A file on a FAT32 or exFAT volume that was removed while open could have the inode number of a file made after it | It has a number of its own from its removal on | `76d6a306e7` |
 | Files written to a volume in a loop device just after it was mounted could be gone at the next mount | A mount that is refused has let go of the device before another can begin | `156478ccbc` |
 | The end of an image written to a USB stick from recovery could be missing after an `fsync`, or after a power off with no `fsync` | Both wait until the stick has the data on its medium | `c2a2108a03`, `a4abd2b5cd` |
