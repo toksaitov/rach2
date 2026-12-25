@@ -2745,6 +2745,49 @@ data_start() { # data_start N ENTRY WANT
     echo "$first"
 }
 
+# Prints the options `-b BLOCK -B SIZE` that have e2fsck read a backup superblock
+# of the ext2, ext3 or ext4 volume of entry 6 of disk N, or nothing when it has
+# none. The backups are looked for where mke2fs puts them, at the start of group 1
+# and of the groups whose number is a power of 3, 5 or 7, for blocks of 4, 2 and
+# 1 KiB. A shrunk root leaves old blocks in the entry, and one may be a backup of
+# the root's: that one has the number of a group of the root, and the size of the
+# root before it was shrunk, so it is taken for the entry's own only when its
+# group is the one looked at and its volume fits in the entry. Status 1 when a
+# place cannot be read.
+data_backup() { # data_backup N
+    data_node="/dev/disk$1p6"
+    data_kib=$(($(grep "^part $1 6 " /proc/disk | head -1 | cut -d' ' -f5) / 2))
+    for log in 2 1 0; do
+        kib=$((1 << log))
+        span=$((8192 * kib * kib))
+        groups=1
+        for base in 3 5 7; do
+            group=$base
+            while [ $((group * span)) -lt "$data_kib" ]; do
+                groups="$groups $group"
+                group=$((group * base))
+            done
+        done
+        for group in $groups; do
+            # Block 0 of a volume of 1 KiB blocks is in no group.
+            at=$((group * span + (kib == 1)))
+            [ "$at" -lt "$data_kib" ] || continue
+            # The superblock as 32-bit words: 2 counts the blocks, 7 is the
+            # block size's logarithm, 15 has the magic number in its low half,
+            # 23 the group in its high half.
+            # shellcheck disable=SC2046
+            set -- $(dd if="$data_node" bs=1024 skip="$at" count=1 2>/dev/null | od -An -v -tu4)
+            [ $# -eq 256 ] || return 1
+            if [ $((${15} & 65535)) -eq 61267 ] && [ "$7" -eq "$log" ] &&
+                [ $((${23} >> 16)) -eq $((group & 65535)) ] &&
+                [ $(($2 * kib)) -le "$data_kib" ]; then
+                echo "-b $((at / kib)) -B $((kib * 1024))"
+                return 0
+            fi
+        done
+    done
+}
+
 # Makes entry 6 of disk N the data partition from sector START to the next
 # partition or the table's end, with `diskctl data`, and its file system, of
 # the type --data-type gives or else ext4, labelled `Rach2 data`, unless it has
@@ -2755,9 +2798,12 @@ data_start() { # data_start N ENTRY WANT
 #
 # With --data the disk is a machine's, and a file system in entry 6 may be in
 # use: it is checked and mended as the root is, and one that this does not mend
-# ends the run, so that nothing is ever made over it. A new install erases the
-# disk, and keeps only one that checks, which a run stopped after mke2fs leaves.
+# ends the run, so that nothing is ever made over it. One that has lost its first
+# superblock is known by a backup, and anything else that `blkid` names in an
+# entry that was there before the run ends it too. A new install erases the disk,
+# and keeps only one that checks, which a run stopped after mke2fs leaves.
 make_data() { # make_data N START
+    data_was=$(grep "^part $1 6 " /proc/disk)
     diskctl data "/dev/disk$1" "$2" ||
         die "the data partition was not made in /dev/disk$1's table"
     [ -e "/dev/disk$1p6" ] || die "/dev/disk$1p6 did not appear after the table was read"
@@ -2775,6 +2821,15 @@ make_data() { # make_data N START
             say "/dev/disk$1p6 has its file system already"
             return 0
         fi
+    elif [ -n "$data_disk" ]; then
+        backup=$(data_backup "$1") ||
+            die "/dev/disk$1p6 could not be read, and nothing was made over it"
+        [ -z "$backup" ] ||
+            die "/dev/disk$1p6 has a file system that lost its superblock, and nothing was made over it; run e2fsck -f $backup /dev/disk$1p6 first"
+        other=""
+        [ -z "$data_was" ] || other=$(blkid "/dev/disk$1p6")
+        [ -z "$other" ] ||
+            die "/dev/disk$1p6 has something else on it, and nothing was made over it: $other"
     fi
     say "making the data partition's file system on /dev/disk$1p6, ${data_type:-ext4}"
     mke2fs -q -t "${data_type:-ext4}" -T huge -L "Rach2 data" "/dev/disk$1p6" ||

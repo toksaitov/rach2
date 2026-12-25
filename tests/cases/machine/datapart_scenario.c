@@ -10,11 +10,15 @@
 
 #include "lib_installer_repair.h"
 
-/* The disks the installs write, and the root's size each one asks for. */
-#define DATA_DISK (256 * REPAIR_MIB)
-#define DATA_ROOT "96M"
-#define DATA_USER "alice"
-#define DATA_PASS "alices-own-password"
+/* The disks the installs write, and the root's size each one asks for. The
+ * spare one's data partition is of more than 128 MiB, so that its volume has a
+ * second group and a backup superblock there, in sector DATA_BACKUP of it. */
+#define DATA_DISK   (256 * REPAIR_MIB)
+#define DATA_SPARE  (384 * REPAIR_MIB)
+#define DATA_ROOT   "96M"
+#define DATA_BACKUP "262144"
+#define DATA_USER   "alice"
+#define DATA_PASS   "alices-own-password"
 
 /* The data partition of a disk installed from the test stick, by the disk
  * GUID its image has (tools/image/mkdisk_grub.sh), and the trial roots on
@@ -252,10 +256,60 @@ static void room_kept(struct drive *d)
 }
 
 /**
+ * Take the first superblock of the data partition's volume away, as a stray
+ * write does, and run `rach2-install --data` again: it finds the backup, makes
+ * nothing and names the command that mends the volume, after which the file
+ * that `room_kept` wrote is there.
+ */
+static void room_lost(struct drive *d)
+{
+    drive_send(d, "%s",
+               "dd if=/dev/zero of=/dev/disk0p6 bs=512 seek=2 count=2 conv=notrunc && sync && "
+               "echo SUPER\"\"LOST");
+    drive_expect(d, "SUPERLOST");
+    drive_send(d, "rach2-install --data /dev/disk0 %s; echo FOURTH=$?", DATA_ROOT);
+    drive_expect(d, "run e2fsck -f -b 32768 -B 4096 /dev/disk0p6 first");
+    drive_expect(d, "FOURTH=1");
+    drive_send(d, "%s",
+               "/sbin/e2fsck -fy -b 32768 -B 4096 /dev/disk0p6 > /dev/null; "
+               "mount -t ext4 -o ro /dev/disk0p6 /d && cat /d/kept && umount /d");
+    drive_expect(d, "kept-by-the-run");
+}
+
+/**
+ * Give the backup superblock the number of another group, as a block that the
+ * shrunk root left there has, and put a FAT volume at the partition's start:
+ * `rach2-install --data` makes nothing over the FAT volume, and with that gone
+ * takes the partition for one that a stopped run left without a file system and
+ * makes it.
+ */
+static void room_other(struct drive *d)
+{
+    drive_send(d, "%s",
+               "dd if=/dev/disk0p6 of=/tmp/sb bs=512 skip=" DATA_BACKUP " count=1 && "
+               "printf '\\003' | dd of=/tmp/sb bs=1 seek=90 conv=notrunc && "
+               "dd if=/tmp/sb of=/dev/disk0p6 bs=512 seek=" DATA_BACKUP " conv=notrunc && "
+               "mkfs.vfat /dev/disk0p6 && sync && echo FAT\"\"MADE");
+    drive_expect(d, "FATMADE");
+    drive_send(d, "rach2-install --data /dev/disk0 %s; echo FIFTH=$?", DATA_ROOT);
+    drive_expect(d, "has something else on it, and nothing was made over it");
+    drive_expect(d, "vfat");
+    drive_expect(d, "FIFTH=1");
+    drive_send(d, "%s",
+               "dd if=/dev/zero of=/dev/disk0p6 bs=65536 count=1 conv=notrunc && sync && "
+               "echo FAT\"\"GONE");
+    drive_expect(d, "FATGONE");
+    drive_send(d, "rach2-install --data /dev/disk0 %s; echo SIXTH=$?", DATA_ROOT);
+    drive_expect(d, "making the data partition's file system on /dev/disk0p6");
+    drive_expect(d, "SIXTH=0");
+}
+
+/**
  * Install onto the spare disk with the root grown whole, then make room for
  * the data partition with `rach2-install --data`, twice, the second run
- * finding each step done, and once more over a volume that waits for a check
- * (`room_kept`).
+ * finding each step done, once more over a volume that waits for a check
+ * (`room_kept`), and over one that lost its superblock (`room_lost`) and a FAT
+ * one (`room_other`).
  */
 static void make_room(struct drive *d, struct etude_case *c)
 {
@@ -276,6 +330,8 @@ static void make_room(struct drive *d, struct etude_case *c)
     drive_expect(d, "has its file system already");
     drive_expect(d, "AGAIN=0");
     room_kept(d);
+    room_lost(d);
+    room_other(d);
     drive_send(d, "%s",
                "/sbin/e2fsck -fn /dev/disk0p3 > /dev/null && /sbin/e2fsck -fn /dev/disk0p6 > "
                "/dev/null && echo BOTH\"\"CLEAN");
@@ -345,7 +401,7 @@ int etude_scenario(struct etude_case *c)
         return 1;
     for (i = 0; i < 2; i++) {
         p = etude_private_copy(c, names[i]);
-        ready = ready && p != NULL && fill_pattern(p, DATA_DISK) == 0;
+        ready = ready && p != NULL && fill_pattern(p, i == 0 ? DATA_DISK : DATA_SPARE) == 0;
     }
     repair_assert(c, "setup", ready, "a disk could not be filled, or the password read");
 
