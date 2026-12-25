@@ -22,11 +22,11 @@
  * volume clean. */
 static const char *const COMMANDS[] = {
     MOUNT_PAYLOAD
-    "mount -t ext2 /dev/disk2 /data && install -d -o desktop -g desktop /data/games && "
+    "mount -t ext4 /dev/disk2 /data && install -d -o desktop -g desktop /data/games && "
     "{ su -s /bin/bash desktop -c 'python3 /tmp/games/save.py save /tmp/save-results'; "
     "s=$?; umount /data || s=98; exit $s; }",
     MOUNT_PAYLOAD
-    "mount -t ext2 /dev/disk2 /data && "
+    "mount -t ext4 /dev/disk2 /data && "
     "{ su -s /bin/bash desktop -c 'python3 /tmp/games/save.py load /tmp/save-results'; "
     "s=$?; umount /data || s=98; /sbin/e2fsck -fn /dev/disk2 || s=97; exit $s; }",
 };

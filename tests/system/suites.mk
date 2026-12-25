@@ -2795,13 +2795,13 @@ $(GAMES_DIR)/save.ext2: tests/system/games/save.py tests/system/games/run.py \
 	    -d "$$work" $@.tmp 1024; \
 	mv $@.tmp $@
 
-# The empty data volume, 6 GiB and sparse, with rach2-install --data's options
-# and Rach2's mke2fs.conf, made here since the ordinary kernel refuses raw
-# writes to a disk.
-$(GAMES_DIR)/save-volume.ext2: vendor/e2fsprogs/mke2fs.conf
+# The empty data volume, 6 GiB and sparse, ext4 with rach2-install --data's
+# options and Rach2's mke2fs.conf, made here since the ordinary kernel refuses
+# raw writes to a disk.
+$(GAMES_DIR)/save-volume.ext4: vendor/e2fsprogs/mke2fs.conf
 	@mkdir -p $(@D)
 	rm -f $@.tmp
-	MKE2FS_CONFIG=vendor/e2fsprogs/mke2fs.conf mke2fs -q -t ext2 -b 4096 -T huge -L 'Rach2 data' \
+	MKE2FS_CONFIG=vendor/e2fsprogs/mke2fs.conf mke2fs -q -t ext4 -b 4096 -T huge -L 'Rach2 data' \
 	    -F $@.tmp 1572864
 	mv $@.tmp $@
 
