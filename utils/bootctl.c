@@ -2089,7 +2089,7 @@ static int recovery_serial(char serial[10])
  */
 static int write_trial_menu(const char *spec, const char *serial, const char *tokens)
 {
-    static uint8_t text[MENU_MAX];
+    static uint8_t text[MENU_MAX + 1]; /* a full menu, and a newline behind it */
     uint32_t from, to, len = menu_len;
     int w;
 
@@ -2460,7 +2460,7 @@ static int fsck_too_soon(const uint8_t *env, unsigned long now)
 static int write_fsck_menu(const char *when, const char *test, const char *set, const char *serial,
                            const char *list, const char *tokens)
 {
-    static uint8_t text[MENU_MAX];
+    static uint8_t text[MENU_MAX + 1]; /* a full menu, and a newline behind it */
     uint32_t from, to, len = menu_len;
     int w;
 

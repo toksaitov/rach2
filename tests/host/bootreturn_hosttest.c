@@ -336,6 +336,26 @@ static int config_rows(void)
     return bad;
 }
 
+/**
+ * Put each block behind the longest menu this tool reads, which has no newline
+ * at its end. Both are refused, and the sanitizer sees a write past the buffer.
+ * Returns the number of blocks that went in.
+ */
+static int full_rows(void)
+{
+    int check, bad = 0;
+
+    for (check = 0; check < 2; check++) {
+        memset(menu, 'x', MENU_MAX);
+        menu_len = MENU_MAX;
+        if (block_put(check) == 0) {
+            fprintf(stderr, "  FAIL: a full menu took a block: %d\n", check);
+            bad++;
+        }
+    }
+    return bad;
+}
+
 /** Run the rows. Returns 1 when a check failed, else 0. */
 int main(void)
 {
@@ -350,6 +370,7 @@ int main(void)
     for (i = 0; i < 4; i++) {
         fails += user_rows(marked_menus[i / 2], (int)(i % 2));
     }
+    fails += full_rows();
     fails += config_rows();
     if (fails == 0) {
         fix_passed();
