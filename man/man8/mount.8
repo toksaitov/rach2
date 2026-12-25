@@ -162,9 +162,16 @@ and whichever of
 .Ql relatime
 and
 .Ql nosymfollow
-are set;
+are set, and then those of the file system's own options that its type shows,
+such as the
+.Ql size
+of a tmpfs.
+A mount of ext2, ext3 or ext4 with
+.Ql noload
+shows the option's other name,
+.Ql norecovery ;
 .Ql silent
-and the file system's own options are not shown.
+is not shown.
 .Pp
 The
 .Nm umount
