@@ -869,9 +869,10 @@ int ext2_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_
         ext2_stamp(n, T_MTIME | T_CTIME);
         rc = ext2_inode_store(em, n);
         if (rc == 0 && in != 0 && last < 0xFFFFFFFFu) {
-            ext2_blk_t b;
+            ext2_blk_t b = 0;
 
             rc = ext2_block_at(em, n, (uint32_t)last, &b);
+            rc = rc == -EFBIG ? 0 : rc; /* no pointer leads there */
             if (rc == 0 && b != 0) {
                 uint64_t at = (uint64_t)b * em->block_size;
 

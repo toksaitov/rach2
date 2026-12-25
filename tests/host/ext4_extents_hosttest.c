@@ -3277,9 +3277,8 @@ static void ends_insert(void)
 static void ends_cut(int logged)
 {
     static const uint64_t sizes[] = {
-        ((uint64_t)16 << 40) + 100,
-        (uint64_t)16 << 40,
-        ((uint64_t)16 << 40) - 4096,
+        ((uint64_t)16 << 40) + 100, (uint64_t)16 << 40, ((uint64_t)16 << 40) - 4096,
+        ((uint64_t)12 << 40) + 100, /* past the last block that a pointer leads to */
         (uint64_t)12 << 40,
     };
     static uint8_t some[20 * 4096], back[sizeof(some)];

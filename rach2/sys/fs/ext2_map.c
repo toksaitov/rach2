@@ -1056,7 +1056,8 @@ int ext2_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32
 
 /** Zero the `len` bytes of `n` from `at` on, which lie in one block, in the
  * caller's handle, whose commit they go before. A block that reads as zeros
- * stays as it is. 0 or -errno. */
+ * stays as it is, and one past the map's reach, which a size from a foreign
+ * disk may lie in, is none. 0 or -errno. */
 int ext2_bytes_zero(struct ext2_mount *em, struct ext2_node *n, uint64_t at, uint32_t len)
 {
     uint32_t in = (uint32_t)at & (em->block_size - 1);
@@ -1064,7 +1065,7 @@ int ext2_bytes_zero(struct ext2_mount *em, struct ext2_node *n, uint64_t at, uin
     int rc = ext2_map(em, n, (uint32_t)(at >> em->block_shift), 1, EXT2_MAP_FIND, &run);
 
     if (rc != 0 || (run.state & (EXT2_RUN_HOLE | EXT2_RUN_UNWRITTEN))) {
-        return rc;
+        return rc == -EFBIG ? 0 : rc;
     }
     rc = ext2_write_owned(em, n->ino, (run.phys << em->block_shift) + in, 0, len,
                           WRITE_KIND(READ_DATA));
