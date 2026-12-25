@@ -2627,13 +2627,18 @@ static int check_image(const char *path)
  * again when the check mended it; the caller restarts the machine on 0.
  *
  * init runs this on the fallback, after it has found no volume that recovery
- * must check, so the data partition is mounted writable on /data. A cut can
- * leave the image's own file system with a fault the kernel's check stops at,
- * which sets its error bit and mounts it read-only, or with a journal that does
- * not replay or a superblock cut short, which the kernel refuses. `e2fsck -p`
- * mends any of the three in the file. It is done REPAIRS_MAX times between two
- * boots that came up, whatever checks of the partition came before it: a system
- * that breaks its image at each boot stays on the fallback after the second.
+ * must check at once, so the data partition is mounted writable on /data. One
+ * with a journal is so with its error bit set too, which the kernel never
+ * checks, and what set it may have stopped the image: when `booted` has armed
+ * recovery's check for the next restart, the machine restarts for it, and the
+ * image is tried after it, RETURNS_MAX times at most as after `fsck`. A cut
+ * can leave the image's own file system with a fault the kernel's check stops
+ * at, which sets its error bit and mounts it read-only, or with a journal that
+ * does not replay or a superblock cut short, which the kernel refuses. `e2fsck
+ * -p` mends any of the three in the file. It is done REPAIRS_MAX times between
+ * two boots that came up, whatever checks of the partition came before it: a
+ * system that breaks its image at each boot stays on the fallback after the
+ * second.
  * Returns 0, or 1 when the machine is to stay, having said why unless the
  * candidate has no image or its last boot came up.
  */
@@ -2654,6 +2659,16 @@ static int cmd_return(void)
     if (!colon || strlen(value) > ROOT_IMAGE_MAX) {
         fprintf(stderr, "bootctl: return: %s=%s is not SPEC:/PATH\n", IMAGE_KEY, value);
         return 1;
+    }
+    if (f.returns < RETURNS_MAX && env_value(env, CHECK_KEY, path, sizeof(path)) &&
+        strncmp(path, "armed-", 6) == 0) {
+        if (env_change(changes, return_changes(changes, RETURNS_KEY, f.returns, &f)) != 0) {
+            return 1;
+        }
+        printf("bootctl: return: the candidate boots its root image again after the check, time "
+               "%d of %d\n",
+               f.returns + 1, RETURNS_MAX);
+        return 0;
     }
     snprintf(path, sizeof(path), "%s%s", DATA_POINT, colon + 1);
     if (f.repairs >= REPAIRS_MAX || !image_damaged(path)) {

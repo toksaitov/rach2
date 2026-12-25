@@ -641,13 +641,27 @@ Success is reported as:
 On the fallback, check the root image that did not come up and let the
 candidate boot it again.
 .Xr init 8
-runs this command at each boot of the fallback, after it has found every
-volume clean, and restarts the machine when it succeeds.
+runs this command at each boot of the fallback, after
+.Cm booted
+and when it has found no volume that waits for e2fsck at once, and restarts
+the machine when it succeeds.
 It acts when the block names an image and has
 .Ql recordfail ,
 the saved default is
-.Ql candidate ,
-no trial is armed, and the file system in the image, at
+.Ql candidate
+and no trial is armed.
+.Pp
+When
+.Cm booted
+has armed recovery's check for the next restart, a volume that is mounted
+writable has its error bit set, and that error may be what stopped the image.
+The command then removes the mark and leaves the image alone, so that the
+restart runs the check and the candidate boots the image after it.
+Such rounds are counted with those of
+.Cm fsck
+and reported as they are.
+.Pp
+Else it acts when the file system in the image, at
 .Pa /data/PATH ,
 has its error bit set, as the kernel leaves one whose check at the mount
 stopped at a fault, or one with a journal that is too damaged to be written,

@@ -221,6 +221,11 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "bootreturn",
+          "checks": "tests/host/bootreturn_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "bootslot",
           "checks": "tests/host/bootslot_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
           "source": "scenario"

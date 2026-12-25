@@ -4444,7 +4444,8 @@ static void check_unclean_volumes(void)
 /**
  * On the fallback's boot, let `bootctl return` check the root image of a
  * candidate that did not come up, and restart into it when the check mended
- * it, so that a machine whose power was cut goes back to its system with
+ * it, or when recovery's check of a volume mounted writable waits for a
+ * restart, so that a machine whose power was cut goes back to its system with
  * nobody there. `bootctl` says why when the machine stays, and says nothing
  * when the candidate has no root image. It runs after
  * `check_unclean_volumes`, since the image lies on one of those volumes.
