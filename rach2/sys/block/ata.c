@@ -295,9 +295,10 @@ struct ata_wait {
     int rc;
 };
 
-/* What a wait is for: the drive not busy; ready, not busy with no data
-   pending; with a sector to move; idle, with no command in any phase; or at
-   the end of the owner's command (`ata_status_done`). */
+/* What a wait is for: the drive not busy; ready, at the end of the command of
+   a caller that keeps the channel's lock; with a sector to move; idle, with no
+   command in any phase; or at the end of the owner's command
+   (`ata_status_done`). */
 #define ATA_WANT_NOT_BUSY 0
 #define ATA_WANT_READY    1
 #define ATA_WANT_DATA     2
@@ -415,7 +416,7 @@ static int ata_status_done(struct ata_channel *ch, int want, int *rc)
     if (status & ATA_SR_DRQ) {
         return 0;
     }
-    *rc = 0;
+    *rc = good ? 0 : -EIO;
     return 1;
 }
 
@@ -734,8 +735,9 @@ static int ata_wait_idle(struct ata_channel *ch, int held)
     return ata_wait_for(ch, ATA_WANT_IDLE, held);
 }
 
-/** Wait until the drive is idle with no data pending; an error is `-EIO`.
- * `held` as `ata_wait_for`. */
+/** Wait for the end of the caller's own command, the drive idle with no data
+ * pending; an error is `-EIO`, and so is a drive that is not ready, which has
+ * gone. `held` as `ata_wait_for`. */
 static int ata_wait_ready(struct ata_channel *ch, int held)
 {
     return ata_wait_for(ch, ATA_WANT_READY, held);

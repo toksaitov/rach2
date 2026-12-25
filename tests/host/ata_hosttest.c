@@ -299,7 +299,7 @@ static int resets;         /* the software resets the driver made */
 static int dma_fails;      /* the running DMA ends in ERR */
 static int pio_fails;      /* the next PIO read ends in ERR with no data */
 static int error_pending;  /* ERR shows in the status until the next command */
-static int leaves;         /* the drive goes at the next command */
+static int leaves;         /* the drive goes: 1 at the next command, 2 at a port write's end */
 static int gone;           /* it has gone, and the status reads as 0 */
 static int drive_at_flush; /* the drive register's value at the last flush */
 /* What runs once while the owner sleeps, as the other process, and the
@@ -365,6 +365,7 @@ static void model_advance(void)
         break;
     case PIO_WRITE_BUSY:
         phase = sectors_left ? PIO_WRITE_DRQ : IDLE;
+        gone = leaves == 2 && phase == IDLE;
         break;
     case FLUSH_BUSY:
         if (flush_fails) {
@@ -455,7 +456,7 @@ static void model_command(uint8_t command)
     }
     commands++;
     error_pending = 0;
-    gone = leaves;
+    gone = leaves == 1;
     if (command == 0xE7 || command == 0xEA) {
         drive_at_flush = cur[6];
         flushes++;
@@ -1465,7 +1466,9 @@ static void failed_read_rows(struct ata_drive *d)
 }
 
 /** Check that a flush and a read of a drive that goes at the command, whose
- * status then reads as 0 with no error bit in it, fail. */
+ * status then reads as 0 with no error bit in it, fail, and so do the flush and
+ * the write of a caller without the channel, which moves its sectors through
+ * the data port, when the drive goes as it takes the last one. */
 static void gone_rows(struct ata_drive *d)
 {
     int rc;
@@ -1480,6 +1483,21 @@ static void gone_rows(struct ata_drive *d)
     dma_on_reads = 0;
     rc = ata_read(&d->dev, 100, 8, owner_buf);
     CHECK(rc == -EIO, "and so does a DMA read");
+
+    model_reset(2);
+    scheduler_on = 0;
+    channels[0].owner = 1;
+    leaves = 1;
+    rc = ata_flush_now(&d->dev);
+    CHECK(rc == -EIO && flushes == 1, "and a flush without the channel");
+
+    model_reset(2);
+    scheduler_on = 0;
+    leaves = 2;
+    rc = ata_write_cached(&d->dev, 100, 2, owner_buf);
+    channels[0].owner = 0;
+    CHECK(rc == -EIO && pio_write_sectors == 2, "and a write through the data port");
+    model_reset(2);
 }
 
 /** Run the rows that follow the numbered ones of `main`, in order. */
