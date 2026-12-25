@@ -693,216 +693,394 @@ static void menu_uncut(const char *begin, const char *end)
     }
 }
 
-/* The commands of GRUB script that run on past their line, by what ends them:
- * `}`, `fi` and `done`; and a function whose `{` is still to come. */
-enum { OPEN_BRACE, OPEN_IF, OPEN_LOOP, OPEN_NAME };
-
-/* How deep `script_whole` follows commands inside commands. */
-#define OPEN_MAX 32
-
-/** The commands open at a place of `menu`, the innermost last in `kind`, and
- *  whether the next word is a command's first, where alone a word such as `if`
- *  is more than an argument. */
-struct script {
-    int depth;
-    int first;
-    uint8_t kind[OPEN_MAX];
+/* What GRUB's lexer makes of the menu: a character or a `$` that no command
+ * takes, the end of a line, `;`, `{` and `}`, and the words, of which a NAME
+ * has letters, digits and `_` alone. Those from SCRIPT_IF on are more than an
+ * argument where a command may begin. */
+enum {
+    SCRIPT_BAD,
+    SCRIPT_LINE,
+    SCRIPT_SEMI,
+    SCRIPT_LEFT,
+    SCRIPT_RIGHT,
+    SCRIPT_NAME,
+    SCRIPT_WORD,
+    SCRIPT_IF,
+    SCRIPT_THEN,
+    SCRIPT_ELIF,
+    SCRIPT_ELSE,
+    SCRIPT_FI,
+    SCRIPT_FOR,
+    SCRIPT_IN,
+    SCRIPT_WHILE,
+    SCRIPT_DO,
+    SCRIPT_DONE,
+    SCRIPT_FUNCTION,
+    SCRIPT_UNUSED /* a word that GRUB keeps for itself and has no command for */
 };
 
-/** The place past the quoted text that opens at `at` in `menu`, which has no
- *  escapes between single quotes; past `menu_len` when the text ends in it. */
-static uint32_t script_quote(uint32_t at)
-{
-    uint8_t quote = menu[at++];
+/* The parts of a command that have commands in them: a block in braces, the
+ * body of a function, what follows `if` or `elif`, `then` and `else`, and what
+ * stands before a loop's `do` and behind it. */
+enum { PART_BLOCK, PART_BODY, PART_IF, PART_THEN, PART_ELSE, PART_WHILE, PART_DO };
 
-    while (at < menu_len && menu[at] != quote) {
-        at += quote == '"' && menu[at] == '\\' ? 2 : 1;
+/* Where the next token of a script stands. */
+enum {
+    AT_FIRST,    /* where a command must begin, here or on a later line */
+    AT_NEXT,     /* the same behind a command, where its part may end too */
+    AT_ARGUMENT, /* behind a command's first word */
+    AT_END,      /* behind the `}`, `fi` or `done` that ends a command */
+    AT_FOR,      /* behind `for`, */
+    AT_IN,       /* the name behind it, */
+    AT_LIST,     /* and `in` */
+    AT_DO,       /* behind the list, where `do` must come */
+    AT_FUNCTION, /* behind `function`, */
+    AT_BODY      /* and the name behind it, where `{` must come */
+};
+
+/* How deep `script_whole` follows commands inside commands. */
+#define SCRIPT_DEPTH 32
+
+/** A place in a script: the parts that are open there, the innermost last in
+ *  `part`, and where in it the next token stands, an AT_ value. */
+struct script {
+    int depth;
+    int at;
+    uint8_t part[SCRIPT_DEPTH];
+};
+
+/**
+ * Copy `menu` to `text` as GRUB's reader of lines hands it to the parser:
+ * without carriage returns, and without the lines that begin with `#`, which it
+ * leaves out inside a command and inside quotes too. At most `most` bytes are
+ * copied, `*len` of them. Returns the place in `menu` of the next one it would
+ * have copied, or `menu_len`.
+ */
+static uint32_t script_text(uint8_t *text, uint32_t most, uint32_t *len)
+{
+    uint32_t at, n = 0;
+    int begins = 1, comment = 0;
+
+    for (at = 0; at < menu_len; at++) {
+        if (menu[at] == '\r') {
+            continue;
+        }
+        if (begins) {
+            comment = menu[at] == '#';
+        }
+        begins = menu[at] == '\n';
+        if (comment) {
+            continue;
+        }
+        if (n == most) {
+            break;
+        }
+        text[n++] = menu[at];
+    }
+    *len = n;
+    return at;
+}
+
+/** How many bytes of a variable's name are at `p`: a word of letters, digits
+ *  and `_`, a number, or one of `?#*@`; 0 for none. */
+static uint32_t script_name(const uint8_t *p)
+{
+    uint32_t n = 0;
+
+    if (*p != '\0' && strchr("?#*@", *p) != NULL) {
+        return 1;
+    }
+    if (isdigit(*p)) {
+        while (isdigit(p[n])) {
+            n++;
+        }
+        return n;
+    }
+    while (isalnum(p[n]) || p[n] == '_') {
+        n++;
+    }
+    return n;
+}
+
+/** How many bytes the variable at `p`, a `$`, has; 0 when it is none, which
+ *  GRUB takes for a faulty line. */
+static uint32_t script_variable(const uint8_t *p)
+{
+    uint32_t n;
+
+    if (p[1] != '{') {
+        n = script_name(p + 1);
+        return n > 0 ? n + 1 : 0;
+    }
+    n = script_name(p + 2);
+    return n > 0 && p[n + 2] == '}' ? n + 3 : 0;
+}
+
+/**
+ * The place past the quoted text in `text`, of `len` bytes, whose first quote
+ * is at `at`, or past `len` when it has no other. `vars` says that a `$` in it
+ * begins a variable, as it does between double quotes; `*bad` is set when one
+ * does not.
+ */
+static uint32_t script_quote(const uint8_t *text, uint32_t len, uint32_t at, int vars, int *bad)
+{
+    uint8_t quote = text[at++];
+
+    while (at < len && text[at] != quote) {
+        if (quote == '"' && text[at] == '\\') {
+            at++;
+        } else if (vars && text[at] == '$' && script_variable(text + at) == 0) {
+            *bad = 1;
+        }
+        at++;
     }
     return at + 1;
 }
 
-/** The place past the `$` at `at` in `menu`, and past the name in braces behind
- *  it, whose braces open and close nothing; past `menu_len` when the text ends
- *  in the name. */
-static uint32_t script_dollar(uint32_t at)
-{
-    uint32_t to = at + 2;
-
-    if (at + 1 >= menu_len || menu[at + 1] != '{') {
-        return at + 1;
-    }
-    while (to < menu_len && (isalnum(menu[to]) || menu[to] == '_' || menu[to] == '?' ||
-                             menu[to] == '#' || menu[to] == '*' || menu[to] == '@')) {
-        to++;
-    }
-    return to >= menu_len || menu[to] == '}' ? to + 1 : at + 1;
-}
-
-/** The place past the word that begins at `at` in `menu`, as GRUB's lexer ends
- *  one; past `menu_len` when the text ends inside its quotes, its variable or
- *  its escape. */
-static uint32_t script_word(uint32_t at)
-{
-    while (at < menu_len && memchr(" \t\n;|&<>{}", menu[at], 10) == NULL) {
-        if (menu[at] == '\'' || menu[at] == '"') {
-            at = script_quote(at);
-        } else if (menu[at] == '$') {
-            at = script_dollar(at);
-        } else {
-            at += menu[at] == '\\' ? 2 : 1;
-        }
-    }
-    return at;
-}
-
-/** Open a command of `kind` in `s`; -1 when they are too deep to follow. */
-static int script_open(struct script *s, int kind)
-{
-    if (kind == OPEN_BRACE && s->depth > 0 && s->kind[s->depth - 1] == OPEN_NAME) {
-        s->depth--; /* the function's body, on its line or a later one */
-    }
-    if (s->depth == OPEN_MAX) {
-        return -1;
-    }
-    s->kind[s->depth++] = (uint8_t)kind;
-    s->first = kind != OPEN_NAME;
-    return 0;
-}
-
-/** Close the innermost command of `s`, which must be of `kind`; -1 when it is
- *  not, which GRUB takes for a faulty command and drops. */
-static int script_close(struct script *s, int kind)
-{
-    s->first = 0;
-    if (s->depth == 0 || s->kind[s->depth - 1] != kind) {
-        return -1;
-    }
-    s->depth--;
-    return 0;
-}
-
-/** Take the first word of a command, the `len` bytes at `word`, into `s`.
- *  Returns as `script_open` and `script_close` do, the first's -1 as -2. */
-static int script_first(struct script *s, const uint8_t *word, uint32_t len)
+/** Which word the `len` bytes at `p` are, a SCRIPT_ value. */
+static int script_kind(const uint8_t *p, uint32_t len)
 {
     static const struct {
-        const char *name;
-        int kind;   /* what it opens or closes, or -1 */
-        int closes; /* 1 to close it */
-        int first;  /* the next word is a command's first */
+        const char *word;
+        int kind;
     } words[] = {
-        {"if", OPEN_IF, 0, 1},
-        {"while", OPEN_LOOP, 0, 1},
-        {"until", OPEN_LOOP, 0, 1},
-        {"for", OPEN_LOOP, 0, 0},
-        {"function", OPEN_NAME, 0, 0},
-        {"fi", OPEN_IF, 1, 0},
-        {"done", OPEN_LOOP, 1, 0},
-        {"then", -1, 0, 1},
-        {"do", -1, 0, 1},
-        {"else", -1, 0, 1},
-        {"elif", -1, 0, 1},
+        {"if", SCRIPT_IF},       {"then", SCRIPT_THEN},   {"elif", SCRIPT_ELIF},
+        {"else", SCRIPT_ELSE},   {"fi", SCRIPT_FI},       {"for", SCRIPT_FOR},
+        {"in", SCRIPT_IN},       {"while", SCRIPT_WHILE}, {"until", SCRIPT_WHILE},
+        {"do", SCRIPT_DO},       {"done", SCRIPT_DONE},   {"function", SCRIPT_FUNCTION},
+        {"case", SCRIPT_UNUSED}, {"esac", SCRIPT_UNUSED}, {"select", SCRIPT_UNUSED},
+        {"[[", SCRIPT_BAD},      {"]]", SCRIPT_BAD},
     };
     uint32_t i;
 
     for (i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
-        if (strlen(words[i].name) != len || memcmp(words[i].name, word, len) != 0) {
-            continue;
+        if (strlen(words[i].word) == len && memcmp(words[i].word, p, len) == 0) {
+            return words[i].kind;
         }
-        if (words[i].closes) {
-            return script_close(s, words[i].kind);
-        }
-        if (words[i].kind >= 0 && script_open(s, words[i].kind) != 0) {
-            return -2;
-        }
-        s->first = words[i].first;
-        return 0;
     }
-    s->first = 0;
-    return 0;
+    return (isalpha(*p) || *p == '_') && script_name(p) == len ? SCRIPT_NAME : SCRIPT_WORD;
 }
 
-/** Take the token of `menu` at `*at`, which is no blank, into `s`, and move
- *  `*at` past it, past `menu_len` when the text ends inside it. Returns as
- *  `script_first` does. */
-static int script_token(struct script *s, uint32_t *at)
+/**
+ * Read the token at `*at` of `text`, which has `len` bytes, the last a newline,
+ * and move `*at` past it. A word that the text ends in, inside its quotes or
+ * behind a `\` that joins the next line to it, leaves `*at` past `len`.
+ * Returns a SCRIPT_ value.
+ */
+static int script_token(const uint8_t *text, uint32_t len, uint32_t *at)
 {
-    uint32_t from = *at;
+    uint32_t from = *at, to = from;
+    int bad = 0;
 
-    switch (menu[from]) {
-    case '\n':
-    case ';':
-    case '|':
-    case '&':
-        s->first = 1;
-        break;
-    case '<':
-    case '>':
-        break;
-    case '{':
-        *at = from + 1;
-        return script_open(s, OPEN_BRACE) != 0 ? -2 : 0;
-    case '}':
-        *at = from + 1;
-        return script_close(s, OPEN_BRACE);
-    default:
-        *at = script_word(from);
-        return s->first && *at <= menu_len ? script_first(s, menu + from, *at - from) : 0;
+    while (to < len && memchr(" \t\n;|&<>{}", text[to], 10) == NULL) {
+        if (text[to] == '\'' || text[to] == '"') {
+            to = script_quote(text, len, to, text[to] == '"', &bad);
+        } else if (text[to] == '$' && text[to + 1] == '"') {
+            to = script_quote(text, len, to + 1, 0, &bad);
+        } else if (text[to] == '$') {
+            uint32_t n = script_variable(text + to);
+
+            if (n == 0) {
+                *at = to;
+                return SCRIPT_BAD;
+            }
+            to += n;
+        } else {
+            to += text[to] == '\\' ? 2 : 1;
+        }
+    }
+    if (to > from) {
+        *at = to < len ? to : len + 1;
+        return bad ? SCRIPT_BAD : script_kind(text + from, to - from);
     }
     *at = from + 1;
+    switch (text[from]) {
+    case '\n':
+        return SCRIPT_LINE;
+    case ';':
+        return SCRIPT_SEMI;
+    case '{':
+        return SCRIPT_LEFT;
+    case '}':
+        return SCRIPT_RIGHT;
+    default:
+        return SCRIPT_BAD; /* GRUB has the operators' tokens and no use for them */
+    }
+}
+
+/** Open `part` in `s`, where the next token then stands at `at`. Returns 0, or
+ *  -2 when it is too deep to follow. */
+static int script_open(struct script *s, int part, int at)
+{
+    if (s->depth == SCRIPT_DEPTH) {
+        return -2;
+    }
+    s->part[s->depth++] = (uint8_t)part;
+    s->at = at;
     return 0;
 }
 
-/** The place of the newline that ends the line of `at` in `menu`, or
- *  `menu_len`. */
-static uint32_t script_line(uint32_t at)
+/** End the innermost part of `s` with `token`, which begins the command's next
+ *  part or ends the command. Returns 0, or -1 when it is not the token that
+ *  part ends with. */
+static int script_part(struct script *s, int token)
 {
-    while (at < menu_len && menu[at] != '\n') {
+    static const struct {
+        int part, token, next; /* the next part, or -1 for the command's end */
+    } ends[] = {
+        {PART_BLOCK, SCRIPT_RIGHT, -1},      {PART_BODY, SCRIPT_RIGHT, -1},
+        {PART_IF, SCRIPT_THEN, PART_THEN},   {PART_THEN, SCRIPT_ELIF, PART_IF},
+        {PART_THEN, SCRIPT_ELSE, PART_ELSE}, {PART_THEN, SCRIPT_FI, -1},
+        {PART_ELSE, SCRIPT_FI, -1},          {PART_WHILE, SCRIPT_DO, PART_DO},
+        {PART_DO, SCRIPT_DONE, -1},
+    };
+    uint32_t i;
+
+    for (i = 0; s->depth > 0 && i < sizeof(ends) / sizeof(ends[0]); i++) {
+        if (ends[i].part != s->part[s->depth - 1] || ends[i].token != token) {
+            continue;
+        }
+        if (ends[i].next < 0) {
+            s->depth--;
+            s->at = AT_END;
+        } else {
+            s->part[s->depth - 1] = (uint8_t)ends[i].next;
+            s->at = AT_FIRST;
+        }
+        return 0;
+    }
+    return -1;
+}
+
+/** Take `token`, which stands where a command may begin, into `s`. Returns as
+ *  `script_step` does. */
+static int script_command(struct script *s, int token)
+{
+    switch (token) {
+    case SCRIPT_LINE:
+        return 0;
+    case SCRIPT_NAME:
+    case SCRIPT_WORD:
+        s->at = AT_ARGUMENT;
+        return 0;
+    case SCRIPT_IF:
+        return script_open(s, PART_IF, AT_FIRST);
+    case SCRIPT_WHILE:
+        return script_open(s, PART_WHILE, AT_FIRST);
+    case SCRIPT_FOR:
+        return script_open(s, PART_WHILE, AT_FOR);
+    case SCRIPT_FUNCTION:
+        return s->depth > 0 ? -1 : script_open(s, PART_BODY, AT_FUNCTION);
+    default:
+        return s->at == AT_NEXT ? script_part(s, token) : -1;
+    }
+}
+
+/** Take `token` into `s`, by the grammar of GRUB's parser. Returns 0, -1 when
+ *  no command has it there, or -2 when the commands are too deep to follow. */
+static int script_step(struct script *s, int token)
+{
+    int ends = token == SCRIPT_LINE || token == SCRIPT_SEMI;
+
+    switch (s->at) {
+    case AT_FOR:
+        s->at = AT_IN;
+        return token == SCRIPT_NAME ? 0 : -1;
+    case AT_IN:
+        s->at = AT_LIST;
+        return token == SCRIPT_IN ? 0 : -1;
+    case AT_LIST:
+        s->at = ends ? AT_DO : AT_LIST;
+        return ends || token >= SCRIPT_NAME ? 0 : -1;
+    case AT_DO:
+        return token == SCRIPT_LINE ? 0 : script_part(s, token);
+    case AT_FUNCTION:
+        s->at = AT_BODY;
+        return token == SCRIPT_NAME ? 0 : -1;
+    case AT_BODY:
+        s->at = token == SCRIPT_LINE ? AT_BODY : AT_FIRST;
+        return token == SCRIPT_LINE || token == SCRIPT_LEFT ? 0 : -1;
+    case AT_ARGUMENT:
+    case AT_END:
+        if (ends) {
+            s->at = AT_NEXT;
+            return 0;
+        }
+        if (token == SCRIPT_RIGHT && s->depth > 0 && s->part[s->depth - 1] == PART_BLOCK) {
+            return script_part(s, token);
+        }
+        if (s->at == AT_END) {
+            return -1;
+        }
+        return token == SCRIPT_LEFT   ? script_open(s, PART_BLOCK, AT_FIRST)
+               : token >= SCRIPT_NAME ? 0
+                                      : -1;
+    default:
+        return script_command(s, token);
+    }
+}
+
+/** The place of the newline that ends the line of `at` in `text`, whose last
+ *  byte is one. */
+static uint32_t script_line(const uint8_t *text, uint32_t at)
+{
+    while (text[at] != '\n') {
         at++;
     }
     return at;
 }
 
 /**
- * How much of `menu` GRUB runs: all of it, or as far as the outermost command
- * that is open where the text ends, an `if`, a loop, an entry, a function or
- * quoted text. GRUB reads on for the end of such a command, takes whatever
- * comes behind it for a part of it, and runs none. The text is read by the
- * rules of GRUB's lexer (grub-core/script/yylex.l), in which `#` begins a
- * comment at the start of a word alone and a brace is a token of its own. A
- * line that closes what is not open is an error, after which GRUB begins anew
- * at the next line. A text too deep to follow is taken for whole.
+ * How much of `menu` GRUB is through with at its end: all of it, or as far as
+ * the outermost command that is still open there, an `if`, a loop, an entry, a
+ * function, quoted text or a line that a `\` joins to the next. GRUB reads on
+ * for the end of such a command and takes what comes behind it for a part of
+ * it. The text is read by the rules of GRUB's lexer and parser
+ * (grub-core/script/yylex.l and parser.y), so that nothing GRUB has run is
+ * taken for open: at a token that no command has there GRUB drops the command,
+ * open parts and all, with the rest of the line, and begins anew at the next.
+ * When that line is the last and has no newline, the power cut it off, and the
+ * dropped command is taken for open too. A text too deep to follow is taken for
+ * whole.
  */
 static uint32_t script_whole(void)
 {
-    struct script s = {0, 1, {0}};
-    uint32_t at = 0, begin = 0;
+    static uint8_t text[MENU_MAX + 1];
+    struct script s = {0, AT_FIRST, {0}};
+    uint32_t at = 0, begin = 0, len;
+    int cut;
 
-    while (at < menu_len) {
-        int rc;
+    (void)script_text(text, menu_len, &len);
+    cut = len > 0 && text[len - 1] != '\n';
+    if (cut) {
+        text[len++] = '\n';
+    }
+    while (at < len) {
+        int token, rc;
 
-        if (menu[at] == ' ' || menu[at] == '\t') {
+        if (text[at] == ' ' || text[at] == '\t') {
             at++;
             continue;
         }
-        if (menu[at] == '#') {
-            at = script_line(at);
+        if (text[at] == '#') {
+            at = script_line(text, at);
             continue;
         }
-        if (s.depth == 0 && s.first) {
+        if (s.depth == 0 && (s.at == AT_FIRST || s.at == AT_NEXT)) {
             begin = at;
         }
-        rc = script_token(&s, &at);
+        token = script_token(text, len, &at);
+        rc = at > len ? 0 : script_step(&s, token);
         if (rc == -2) {
             return menu_len;
         }
         if (rc != 0) {
-            s.depth = 0;
-            s.first = 1;
-            at = script_line(at);
+            at = token == SCRIPT_LINE ? at : script_line(text, at) + 1;
+            s.depth = cut && at == len ? s.depth : 0;
+            s.at = AT_FIRST;
         }
     }
-    return s.depth > 0 || at > menu_len ? begin : menu_len;
+    return s.depth > 0 || at > len ? script_text(text, begin, &len) : menu_len;
 }
 
 /**
