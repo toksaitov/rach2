@@ -178,9 +178,9 @@ struct block_device {
     uint32_t read_us;
     /* What /proc/diskstats reports of the device: the transfers that ended
      * well, their sectors and their milliseconds, each way, and the requests
-     * in progress. Counted by `block_request_flags`, on the device asked
-     * and on the disk `block_physical` reaches under it, under the request
-     * pool's lock. */
+     * in progress. Counted by `block_request_flags`, and for a set by
+     * `block_writes_end`, on the device asked and on the disk
+     * `block_physical` reaches under it, under the request pool's lock. */
     struct block_stats {
         uint32_t reads, read_sectors, read_ms;
         uint32_t writes, write_sectors, write_ms;
@@ -506,9 +506,9 @@ struct block_request {
     uint32_t taken_us;   /* when it was taken, for the completion's delay */
     uint32_t flags;      /* BLOCK_REQ_NOFLUSH, BLOCK_REQ_FLUSH or 0 */
     /* The queue on its caller's stack that the caller sleeps on for the
-     * answer, which only the answer or the quarantine wakes, or NULL; set
-     * and cleared by the caller and read by the waker, all under the
-     * pool's lock (request.c). */
+     * answer, which only the answer or the quarantine wakes, or NULL. The
+     * writes of a set share one (writes.h). Set and cleared by the caller
+     * and read by the waker, all under the pool's lock (request.c). */
     struct wait_queue *waiter;
     /* A read started without a waiter (`block_read_frames_async`): what its
      * answer or its quarantine calls, with `done_arg` and the index of the

@@ -41,10 +41,11 @@
  * or quarantine wakes it. A read started without a waiter
  * (`block_read_frames_async`) has no caller asleep: its answer, or its
  * quarantine by the tick, calls its completion and lets go of it for the
- * caller, as Linux's `bio_endio` calls `bi_end_io`. A caller waiting for room
- * in the pool joins the pool's list of waiters and sleeps on a queue of its
- * own; every answer, freed request and quarantine gives the room it makes to
- * the first callers on the list that may take it and wakes those alone, as
+ * caller, as Linux's `bio_endio` calls `bi_end_io`. The writes of a set
+ * (writes.h) wake their one caller, on the set's queue. A caller waiting for
+ * room in the pool joins the pool's list of waiters and sleeps on a queue of
+ * its own; every answer, freed request and quarantine gives the room it makes
+ * to the first callers on the list that may take it and wakes those alone, as
  * Linux's wait for a tag sleeps exclusively and is woken in turn
  * (lib/sbitmap.c), so that a slot neither wakes hundreds of waiters nor goes to
  * whichever of them runs first. Every driver serializes on locks of its own, as
@@ -57,6 +58,7 @@
 #include "../arch/arch.h"
 #include "../fs/bcache.h"
 #include "block.h"
+#include "writes.h"
 
 #include "../cmdline.h"
 #include "../klog.h"
@@ -1511,6 +1513,133 @@ void block_settle(block_device_t *device, uint64_t lba, uint64_t count)
     while (!settle_clear(&s)) {
         wq_wait_event_nointr(&pool_wq, settle_clear, &s);
     }
+}
+
+/* ---- several writes at once ---- */
+
+int block_writes_open(struct block_writes *set, block_device_t *device)
+{
+    k_memset(set, 0, sizeof(*set));
+    set->device = device;
+    wait_queue_init(&set->wq);
+    return device->submit && !(block_flags(device) & BLOCK_FAULT_SAFE) &&
+           !(device->flags & BLOCK_CALLER_SYNC) && kirq_enabled() && current_proc &&
+           current_proc->in_syscall;
+}
+
+int block_writes_begin(struct block_writes *set, uint64_t lba, uint32_t count, uint8_t **data)
+{
+    struct block_request *r;
+    int place = 0, why = -EAGAIN;
+
+    if (!in_range(set->device, lba, count)) {
+        return -EIO;
+    }
+    if (set->n == BLOCK_WRITES_MOST) {
+        return -EAGAIN;
+    }
+    r = req_take(set->device, 1, lba, count, NULL, set->n ? NULL : &why);
+    if (!r) {
+        return why;
+    }
+    while (set->out[place]) {
+        place++;
+    }
+    set->out[place] = r;
+    set->n++;
+    *data = r->page;
+    return place;
+}
+
+/* The set's queue is the request's from before the submit, since the answer may
+ * come within it. */
+int block_writes_send(struct block_writes *set, int place, uint32_t req_flags)
+{
+    struct block_request *r = set->out[place];
+    block_device_t *device = set->device, *disk = block_physical(device);
+    uint32_t flags;
+
+    journal_asked(device, r->lba, r->count);
+    flags = pool_lock();
+    r->flags = req_flags;
+    r->waiter = &set->wq;
+    pool_unlock(flags);
+    count_in_flight(device, disk, 1);
+    if (device->submit(device, r) == 0) {
+        return 0;
+    }
+    count_in_flight(device, disk, -1);
+    flags = pool_lock();
+    r->waiter = NULL;
+    req_refused(r);
+    pool_unlock(flags);
+    pool_wake();
+    set->out[place] = NULL;
+    set->n--;
+    return -EIO;
+}
+
+/** The place of a write of `set` that is no longer in flight, or -1. */
+static int writes_answered(const struct block_writes *set)
+{
+    int i;
+
+    for (i = 0; i < BLOCK_WRITES_MOST; i++) {
+        if (set->out[i] && req_done(set->out[i])) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/** What a caller with writes out sleeps for. `arg` is its set. */
+static int writes_ready(void *arg)
+{
+    return writes_answered(arg) >= 0;
+}
+
+/* The sleep is a wait for a disk, as `req_wait`'s is, and the write is counted
+ * as `block_request_flags` counts one. */
+int block_writes_end(struct block_writes *set, int wait, int *status)
+{
+    block_device_t *device = set->device, *disk = block_physical(device);
+    int place = writes_answered(set);
+    struct block_request *r;
+    uint32_t flags, us;
+
+    if (place < 0 && wait && set->n > 0) {
+        int io = psi_io_enter();
+
+        while ((place = writes_answered(set)) < 0) {
+            wq_wait_event_nointr(&set->wq, writes_ready, set);
+        }
+        psi_io_leave(io);
+        current_proc->disk_waits++;
+    }
+    if (place < 0) {
+        return -1;
+    }
+    r = set->out[place];
+    set->out[place] = NULL;
+    set->n--;
+    count_in_flight(device, disk, -1);
+    flags = pool_lock();
+    r->waiter = NULL;
+    us = timer_now_us() - r->taken_us;
+    *status = r->state == BLOCK_REQ_DONE ? r->status : -EIO;
+    if (r->state == BLOCK_REQ_QUARANTINED) {
+        release_total++;
+        release_tick = req_ticks;
+    } else if (*status == 0) {
+        count_transfer(&device->stats, 1, r->count, us);
+        if (disk && disk != device) {
+            count_transfer(&disk->stats, 1, r->count, us);
+        }
+    }
+    req_let_go(r, 1);
+    pool_unlock(flags);
+    pool_wake();
+    return place;
 }
 
 /**
