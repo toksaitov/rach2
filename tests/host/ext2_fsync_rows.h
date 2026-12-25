@@ -452,6 +452,65 @@ static void fsync_table_row(int directory)
 }
 
 /**
+ * A stop right after an fsync of an unchanged file, beside a file of its
+ * inode table block whose node is gone: a read of that block failed under a
+ * change of the neighbour's times, so its node kept the mark of a change not
+ * stored, and the last put, after the neighbour had grown by twenty blocks,
+ * stored the inode and dropped the node. The node's list of shared blocks is
+ * lost with it as with any other (`node_list_lost`), so the fsync writes the
+ * whole device, and the stop finds no pointer to a block without its data. A
+ * file removed while it was held, whose node goes with a list too, loses none,
+ * since its inode names nothing any more.
+ */
+static void fsync_dropped_row(void)
+{
+    static unsigned char own[4096], next[20 * 4096];
+    struct vfs_stat set;
+    void *a, *b, *c, *h = 0;
+    uint64_t other;
+    int rc;
+
+    if (!fsync_mount(0)) {
+        return;
+    }
+    memset(own, 0x4B, sizeof(own));
+    memset(next, 0xB4, sizeof(next));
+    a = make_file(mnt.root, "own", &rc);
+    b = make_file(mnt.root, "next", &rc);
+    c = make_file(mnt.root, "gone", &rc);
+    check(a && b && c && write_at(a, own, sizeof(own), 0) == 0 && OPS->sync(&mnt) == 0 &&
+              write_at(c, next, sizeof(next), 0) == 0 && OPS->unlink(&mnt, mnt.root, "gone") == 0 &&
+              OPS->open(&mnt, a, 2, &h) == 0,
+          "a file of one block and an empty neighbour are on the medium, and a third is removed");
+    if (!a || !b || !c || !h) {
+        return;
+    }
+    OPS->put(&mnt, c);
+    check(!ext2_em_of(&mnt)->shared_lost, "whose node goes and loses no list");
+    check(OPS->sync(&mnt) == 0 && bcache_invalidate(&dev) == 0, "the cache is emptied");
+    other = fsync_ino(b);
+    memset(&set, 0, sizeof(set));
+    set.mtime_sec = 1000000000;
+    read_fails = 1;
+    rc = OPS->setattr(&mnt, b, VFS_SET_MTIME, &set);
+    read_fails = 0;
+    check(rc == -EIO, "the neighbour's times fail at the read of its table block");
+    check(write_at(b, next, sizeof(next), 0) == 0, "and it grows by twenty blocks");
+    OPS->put(&mnt, b);
+    check(fsync_owned_dirty(other) == 21, "which stay dirty as its node goes");
+    check(OPS->fsync(&mnt, h) == 0, "the unchanged file is synced");
+    b = walk("/next", &rc);
+    if (!b || !fsync_stop_lost(h, a, b, 0)) {
+        check(b != 0, "the neighbour is found again");
+        unmount_image();
+        return;
+    }
+    check(file_is("/own", own, sizeof(own)), "with the file whole");
+    check(file_is("/next", next, sizeof(next)), "and the neighbour's blocks with their data");
+    unmount_image();
+}
+
+/**
  * The whole device instead of one file's blocks: on a volume of 1 MiB
  * groups, an fsync of a file of eight MiB, whose bitmaps outnumber its list
  * of shared blocks, writes a dirty neighbour too; so does the next fsync of
@@ -974,6 +1033,7 @@ static void fsync_rows(void)
     fsync_neighbour_row();
     fsync_table_row(0);
     fsync_table_row(1);
+    fsync_dropped_row();
     fsync_stop_row();
     fsync_whole_row();
     fsync_data_row();

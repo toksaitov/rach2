@@ -386,31 +386,40 @@ static void node_memory_free(struct rcu_head *head)
     kfree(n);
 }
 
+/** Whether the inode of node `n` stays on the volume, naming blocks: a live,
+ * linked one, or one its last put stored, N_DYING with its links
+ * (`node_free`). The link count tells the latter from a freed inode, whose
+ * `unlinked` mark is gone by then (`ext2_release_inode`). */
+static int inode_stays(const struct ext2_node *n)
+{
+    return !n->unlinked && (n->state == N_LIVE || (n->state == N_DYING && n->nlink != 0));
+}
+
 /** Record in `em->shared_lost` that the list of shared blocks of node `n` is
- * lost, if it is a live, linked one with such a list: with the node, as it
- * leaves memory (`ext2_node_drop`), or at a last close that leaves it to the
- * name cache (`node_closed`), so that a name kept there does not put off what
- * the next `fsync` of another file puts on the device. From then on `n` counts
- * as an inode with no node while a list is lost (`n->closed`). */
+ * lost, if its inode stays (`inode_stays`) and it has such a list: with the
+ * node, as it leaves memory (`ext2_node_drop`), or at a last close that leaves
+ * it to the name cache (`node_closed`), so that a name kept there does not put
+ * off what the next `fsync` of another file puts on the device. From then on
+ * `n` counts as an inode with no node while a list is lost (`n->closed`). */
 static void node_list_lost(struct ext2_mount *em, struct ext2_node *n)
 {
     uint32_t flags = spin_lock_irqsave(&em->share_lock);
 
     n->closed = 1;
-    if (n->state == N_LIVE && !n->unlinked && (n->nshared || n->shared_over || n->unlisted)) {
+    if (inode_stays(n) && (n->nshared || n->shared_over || n->unlisted)) {
         em->shared_lost = 1;
     }
     spin_unlock_irqrestore(&em->share_lock, flags);
 }
 
 /** Take node `n`, whose last hold has gone, off the mount's list and hash and
- * free it, waking a caller that waits for a node to go. A live node's list of
- * shared blocks is lost with it (`node_list_lost`), which is recorded in the
- * step that takes it from the hash. The node itself is freed a grace period
- * later, since a walk that found it in the name cache may still read its mode
- * and its owner, as Linux frees an inode by `call_rcu` (fs/inode.c:399); only
- * a holder of the node lock reads its summaries and its path, which go at
- * once. */
+ * free it, waking a caller that waits for a node to go. The list of shared
+ * blocks of an inode that stays is lost with it (`node_list_lost`), which is
+ * recorded in the step that takes it from the hash. The node itself is freed a
+ * grace period later, since a walk that found it in the name cache may still
+ * read its mode and its owner, as Linux frees an inode by `call_rcu`
+ * (fs/inode.c:399); only a holder of the node lock reads its summaries and its
+ * path, which go at once. */
 void ext2_node_drop(struct ext2_mount *em, struct ext2_node *n)
 {
     struct ext2_node **link;
