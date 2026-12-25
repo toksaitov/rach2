@@ -6,7 +6,7 @@
  * names records of each end that e2fsck can have.
  *
  * `utils/init.c` is included whole, as the recovery build, over two volumes and
- * a root image in the fixture directory. The exec, mount, umount, kill, sync,
+ * a root image in the fixture directory. The execs, mount, umount, kill, sync,
  * reboot and the calls that name files are replaced by the functions below, so
  * that nothing of the host's is run, read or written: a row gives the way
  * e2fsck ends on each of the three, and `e2fsck` and `bootctl` write what they
@@ -128,8 +128,9 @@ static void put_log(const char *word, const char *what)
     close(fd);
 }
 
-/** init's execve: e2fsck ends as the row says of the file it is given, and
- * `bootctl checked` succeeds, each with its line in the log. */
+/** init's execve and execv: e2fsck ends as the row says of the file it is
+ * given, and `bootctl checked` succeeds, each with its line in the log. Any
+ * other program ends the child with 98 and is not started. */
 static int check_execve(const char *path, char *const argv[], char *const envp[])
 {
     const char *name;
@@ -234,6 +235,7 @@ static int check_sigtimedwait(const sigset_t *set, siginfo_t *info, const struct
 #define INIT_RECOVERY
 #define access       check_access
 #define execve       check_execve
+#define execv(p, a)  check_execve(p, a, NULL)
 #define _Fork        fork
 #define mount        check_mount
 #define umount       check_umount
@@ -253,6 +255,7 @@ static int check_sigtimedwait(const sigset_t *set, siginfo_t *info, const struct
 #undef rename
 #undef access
 #undef execve
+#undef execv
 #undef mount
 #undef umount
 #undef kill

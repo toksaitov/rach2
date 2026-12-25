@@ -535,11 +535,13 @@ static int interpreter_string(const char *code, const char *path)
 /*
  * Compiled sources whose interpreter names appear only in guest argument
  * vectors: a Rach2 machine runs those commands, or a stand-in for the guest
- * compares them, and the host starts none.
+ * compares them, and the host starts none. Each check that includes init.c,
+ * whose recovery build names its console's shell, replaces all its execs.
  */
-#define GUEST_VECTORS                \
-    "tests/cases/machine/netcase.c " \
-    "tests/host/compat/netcase_bulk_host.c"
+#define GUEST_VECTORS                        \
+    "tests/cases/machine/netcase.c "         \
+    "tests/host/compat/netcase_bulk_host.c " \
+    "utils/init.c"
 
 /**
  * Say whether the source `text`, of `path`, needs an interpreter on the host,
