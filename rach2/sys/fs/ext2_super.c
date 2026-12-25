@@ -183,21 +183,21 @@ static int finish_logged(struct vfs_mount *mnt, int owner)
 /**
  * The end of a writable mount's writes, for an unmount and, with `readonly`
  * set, a remount read-only, on a volume with a journal by `finish_logged` and
- * else as follows: `ext2_sync_volume`, by the gate's owner when
- * `owner` is set, as a remount and a shutdown are, which leaves no final put
- * undone and stores every marked node, and then, on a mount that keeps its
- * superblock's state (`ext2_keeps_state`), the valid bit set again when this
- * mount cleared it, the error bit is clear and no marked node failed its store,
- * and the state written to the medium under `em->super`. A store that failed
- * was reported where it arose, so it fails neither the unmount nor the remount:
- * the node's change is lost with it, as Linux loses a dirty inode whose write
- * fails, and the error bit has the next mount check the volume. With
- * `readonly`, the mode goes from EXT2_MODE_RW to EXT2_MODE_RO under the same
- * hold of `em->super`, so that a sync sees the mount writable before the write
- * of the state or read-only after it (`ext2_sync`); a mount a fault stopped
- * meanwhile stays stopped, so that only a remount writable ends the stop. 0, or
- * -errno; a failed write of the state clears the valid bit again and is
- * recorded as the batch's error.
+ * else as follows: `ext2_sync_volume`, by the gate's owner when `owner` is set,
+ * as a remount and a shutdown are, which holds the final puts back from here on
+ * (`ext2_em_hold`) and stores every marked node, and then, on a mount that
+ * keeps its superblock's state (`ext2_keeps_state`), the valid bit set again
+ * when this mount cleared it, the error bit is clear and no marked node failed
+ * its store, and the state written to the medium under `em->super`. A store
+ * that failed was reported where it arose, so it fails neither the unmount nor
+ * the remount: the node's change is lost with it, as Linux loses a dirty inode
+ * whose write fails, and the error bit has the next mount check the volume.
+ * With `readonly`, the mode goes from EXT2_MODE_RW to EXT2_MODE_RO under the
+ * same hold of `em->super`, so that a sync sees the mount writable before the
+ * write of the state or read-only after it (`ext2_sync`); a mount a fault
+ * stopped meanwhile stays stopped, so that only a remount writable ends the
+ * stop. 0, or -errno; a failed write of the state clears the valid bit again
+ * and is recorded as the batch's error.
  *
  * A fault a reader meets while the state is on its way to the disk sets
  * the error bit under `em->count_lock` before it waits for `em->super`
@@ -215,6 +215,9 @@ static int finish_writes(struct vfs_mount *mnt, int readonly, int owner)
     uint32_t state, flags;
     int settle, rc, again;
 
+    if (owner) {
+        ext2_em_hold(em);
+    }
     if (em->log.used) {
         return finish_logged(mnt, owner);
     }
@@ -696,7 +699,8 @@ static uint32_t removed_wait(struct ext2_mount *em, uint64_t deadline)
  * next mount checks the volume. A removed file still open (`removed_wait`),
  * whose inode only its last put frees, is -EBUSY too, after a sync: marked
  * valid, the volume would keep that inode for good. With a journal the volume
- * has a note of it, and the next mount frees it.
+ * has a note of it, and the next mount frees it: a last put that comes while
+ * the journal closes, or later, frees nothing (`finish_writes`).
  */
 int ext2_shutdown(struct vfs_mount *mnt, uint64_t deadline)
 {

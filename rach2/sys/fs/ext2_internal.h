@@ -327,6 +327,9 @@ struct ext2_time {
 #define N_DYING   2
 #define N_FAILED  3
 
+/* What `ext2_node_take_owed` answers for a node that was N_DYING. */
+#define NODE_REVIVED 2
+
 /* The bits of a node's `unstored` word. EXT2_MARKED: a field changed and no
  * store of it has succeeded since. EXT2_STORING: a store is under way, set in
  * place of the mark it took, so that the word is never 0 from the change to
@@ -904,8 +907,9 @@ struct ext2_mount {
     uint32_t nodes_gone; /* nodes freed, so that a waiter sees one go */
     uint32_t writers;    /* writers and final puts under way */
     int closing;         /* nonzero while a remount keeps new writers out */
-    /* Nonzero while a remount checks the volume (`ext2_em_hold`): a final put
-     * leaves its node on `reap`, which nobody reaps until `ext2_em_open`. */
+    /* Nonzero while the gate's owner holds the final puts back
+     * (`ext2_em_hold`): each leaves its node on `reap`, which nobody reaps
+     * until `ext2_em_open`. */
     int holding;
     /* A node with shared blocks listed was freed, or had its last close
      * (`node_list_lost`), so the next `fsync` of any file writes the whole
@@ -1213,6 +1217,7 @@ struct ext2_node *ext2_node_find(struct ext2_mount *em, uint32_t ino);
 int ext2_node_there(struct ext2_mount *em, uint32_t ino);
 uint32_t ext2_node_ref(struct ext2_node *n, int delta);
 int ext2_node_hold_live(struct ext2_node *n);
+int ext2_node_take_owed(struct ext2_mount *em, struct ext2_node *n);
 int ext2_node_claim(struct ext2_node *n);
 void ext2_node_size_set(struct ext2_node *n, uint64_t size);
 void ext2_node_size_batch(struct ext2_node *n, uint64_t size);

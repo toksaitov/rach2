@@ -824,6 +824,29 @@ static int node_revive(struct ext2_mount *em, struct ext2_node *n)
 }
 
 /**
+ * Take a hold on node `n`, which the walk of a settle found owing a store
+ * (`ext2_node_owes`), in one step with the look at its state: a live one, or
+ * one its last put left on `em->reap` to be stored, which comes back
+ * (`node_revive`). 1; NODE_REVIVED, after which the caller ends the node's
+ * count in `em->writers` (`ext2_em_leave`) once it holds no spinlock; or 0 for
+ * a node that is no caller's to store, among them one whose last holder ends
+ * it. The caller holds `em->table_lock`.
+ */
+int ext2_node_take_owed(struct ext2_mount *em, struct ext2_node *n)
+{
+    int taken = 0;
+
+    spin_lock(&n->state_lock);
+    if (n->state == N_LIVE) {
+        taken = ext2_node_hold_live(n);
+    } else if (n->state == N_DYING && !n->unlinked && node_revive(em, n)) {
+        taken = NODE_REVIVED;
+    }
+    spin_unlock(&n->state_lock);
+    return taken;
+}
+
+/**
  * Look inode `ino` up in the node table and take a hold on its node, both in
  * one step, as Linux's `find_inode_fast` does under `inode_hash_lock` and the
  * inode's `i_lock` (fs/inode.c:1054): a node whose last hold has gone, or
@@ -1076,9 +1099,9 @@ enum node_end {
  * closing the mount must see it and the caller may be a writer it waits for. A
  * caller with no file lock ends it now; any other leaves it on `em->reap`,
  * since the free takes node locks and a group's lock out of order and both
- * wait on the disk, and so does every caller while a remount checks the volume
- * (`ext2_em_hold`). The hold is read under `em->admit_lock` with the count, so
- * that a put that finds none is one the remount waits for.
+ * wait on the disk, and so does every caller while the gate's owner holds the
+ * final puts back (`ext2_em_hold`). The hold is read under `em->admit_lock`
+ * with the count, so that a put that finds none is one the owner waits for.
  *
  * A live node is no writer until its store is admitted (`node_closed_store`).
  * It goes on `em->reap` too while the gate is closed, for the caller that
@@ -1228,7 +1251,7 @@ int ext2_node_claim(struct ext2_node *n)
 }
 
 /** Take a node off `em->reap` for the caller to end, or a live one to store,
- * or NULL when none is left for it: while a remount checks the volume none is,
+ * or NULL when none is left for it: while the final puts are held back none is,
  * and while the gate is closed no live one, whose store waits for it. In one
  * step, so that each node has one thread that ends it. */
 static struct ext2_node *reap_take(struct ext2_mount *em)
@@ -1256,7 +1279,7 @@ static struct ext2_node *reap_take(struct ext2_mount *em)
  * Free the dying nodes `em->reap` holds and store the live ones, each after a
  * drain of the batch, so that no block is freed while an older write is
  * pending, unless the caller holds a file lock, which leaves them for the next
- * caller, or while a remount checks the volume (`ext2_em_hold`) or, for the
+ * caller, or while a remount holds them back (`ext2_em_hold`) or, for the
  * live ones, has the gate closed, which reaps them once it has opened the
  * mount. Called at the end of an operation, at the last unlock of a node, at a
  * put and in `ext2_sync`, so an unmount leaves none. The first look at the list

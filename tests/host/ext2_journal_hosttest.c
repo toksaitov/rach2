@@ -62,10 +62,10 @@
  *   list neither it nor a mount goes by any more.
  *
  * The groups run alone with --NAME-only: life, life-orphan, again, replay,
- * held, memory, abort, half, options, and of volumes with the features of ext4
- * four, four-list, four-small, each, busy and sums, and far on sparse ones of
- * nearly 16 TiB and of more.
- * The test includes no hosted header, as ext2_hosttest.c does not.
+ * held, late, memory, abort, half, options, and of volumes with the features of
+ * ext4 four, four-list, four-small, each, busy and sums, and far on sparse ones
+ * of nearly 16 TiB and of more. The test includes no hosted header, as
+ * ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/block/disk.h"
 #include "../../rach2/sys/fs/ext2.h"
@@ -162,6 +162,8 @@ static struct tgroup group;
 static const struct cred root_cred = {.refs = 1, .id = 1};
 static struct fs_struct proc_fs; /* a creation takes its umask, 0 */
 static process_t proc = {.tg = &group, .cred = &root_cred, .fs = &proc_fs};
+/* Another process, which a hook runs as. */
+static process_t rival = {.tg = &group, .cred = &root_cred, .fs = &proc_fs};
 struct percpu cpu_table[NR_CPUS] = {{.current = &proc}};
 
 /* The records since the last mount, a line each, as many as fit. */
@@ -2088,6 +2090,70 @@ static void held_rows(void)
     free(made);
 }
 
+static struct file late; /* closed by `late_close` */
+
+/** The last close of a removed file by another process, while the journal
+ * closes. */
+static void late_close(void)
+{
+    check(em->log.ending && !em->journal, "the journal does not close yet");
+    cpu_table[0].current = &rival;
+    file_close(&late);
+    cpu_table[0].current = &proc;
+}
+
+/**
+ * Last puts at the end of a mount's writes. One of a removed file that comes
+ * while the journal closes at a shutdown frees nothing, and leaves the file on
+ * the volume for the next mount to end. One of a file with a change, made while
+ * the final puts are held back, leaves its node to the settle, which stores it.
+ */
+static void late_rows(void)
+{
+    int i;
+
+    for (i = 0; i < SHAPES; i++) {
+        uint8_t *made = volume_make(&shapes[i]), *left = memory(disk_bytes);
+        struct file kept;
+
+        memset(known, 0, sizeof(known));
+        row_begin(made, shapes[i].name);
+        recording = 0;
+        step = "a put held back";
+        went(volume_mount(shapes[i].type, 0, ""), "the mount");
+        went(file_create(&late, 0), "a create");
+        went(file_write(&late, 0, 60000), "a write");
+        went(file_create(&kept, 1), "a create");
+        went(file_write(&kept, 0, 30000), "a write");
+        ext2_em_close(em);
+        ext2_em_hold(em);
+        ((struct ext2_node *)kept.node)->unstored |= EXT2_MARKED;
+        file_close(&kept);
+        check(em->reap != 0, "no put was held back");
+        went(ext2_nodes_settle(em, 1), "the settle");
+        check(em->reap == 0 && em->writers == 0, "the settle passed a node over");
+        ext2_em_open(em);
+        known[1].must = 1;
+        known[1].least = 30000;
+        step = "a shutdown";
+        went(file_remove(0), "an unlink of an open file");
+        known[0].may = 0;
+        went(OPS->sync(&mnt), "a sync");
+        in_commit = late_close;
+        went(OPS->shutdown(&mnt, 0), "the shutdown");
+        check(!in_commit, "nothing was written as the journal closed");
+        in_commit = 0;
+        memcpy(left, disk, disk_bytes);
+        ext2_em_open(em);
+        ext2_em_reap(em);
+        (void)volume_unmount();
+        step = "after it";
+        cut_judge(left, known, "the end");
+        free(left);
+        free(made);
+    }
+}
+
 /** Memory that is short when a transaction begins is waited for: the change is
  * made, and the call that asks for it is not refused. */
 static void memory_rows(void)
@@ -2441,14 +2507,23 @@ int main(int argc, char **argv)
     static const struct {
         const char *name;
         void (*run)(void);
-    } groups[] = {{"--life-only", life_rows},           {"--life-orphan-only", life_orphan_rows},
-                  {"--again-only", again_rows},         {"--replay-only", replay_rows},
-                  {"--held-only", held_rows},           {"--memory-only", memory_rows},
-                  {"--abort-only", abort_rows},         {"--half-only", half_rows},
-                  {"--options-only", options_rows},     {"--four-only", four_rows},
-                  {"--four-list-only", four_list_rows}, {"--four-small-only", four_small_rows},
-                  {"--each-only", each_rows},           {"--busy-only", busy_rows},
-                  {"--sums-only", sums_rows},           {"--far-only", far_rows}};
+    } groups[] = {{"--life-only", life_rows},
+                  {"--life-orphan-only", life_orphan_rows},
+                  {"--again-only", again_rows},
+                  {"--replay-only", replay_rows},
+                  {"--held-only", held_rows},
+                  {"--late-only", late_rows},
+                  {"--memory-only", memory_rows},
+                  {"--abort-only", abort_rows},
+                  {"--half-only", half_rows},
+                  {"--options-only", options_rows},
+                  {"--four-only", four_rows},
+                  {"--four-list-only", four_list_rows},
+                  {"--four-small-only", four_small_rows},
+                  {"--each-only", each_rows},
+                  {"--busy-only", busy_rows},
+                  {"--sums-only", sums_rows},
+                  {"--far-only", far_rows}};
     unsigned i, ran = 0;
 
     host_command_server();

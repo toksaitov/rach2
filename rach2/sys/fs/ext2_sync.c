@@ -156,9 +156,9 @@ int ext2_node_write_marked(struct ext2_mount *em, struct ext2_node *n)
  * Store node `n`, which the caller holds, when it has its mark, for the
  * gate's owner: a remount or a shutdown that closed admission and waited out
  * every writer (`ext2_em_close`, `ext2_em_close_until`), as the holder of
- * Linux's `s_umount` taken exclusive. No node changes then but a dying one,
- * which a settle does not store, so the store takes no node lock: a writer
- * asleep at the gate may hold it. 0, or the store's -errno, as
+ * Linux's `s_umount` taken exclusive. No node changes then but one that its
+ * last holder ends, which a settle does not take, so the store takes no node
+ * lock: a writer asleep at the gate may hold it. 0, or the store's -errno, as
  * `ext2_node_write_marked` says.
  */
 static int node_store_owned(struct ext2_mount *em, struct ext2_node *n)
@@ -172,12 +172,13 @@ static int node_store_owned(struct ext2_mount *em, struct ext2_node *n)
 
 /**
  * The next node on the mount's list after `at`, or the first for a NULL `at`,
- * that is live and owes a store (`ext2_node_owes`), held for the caller, or
- * NULL. `at`, which the caller holds, keeps the place in the list and is put
- * here. A long list is passed in steps, each ending at a node held in the same
- * way, a linked one, whose put drains nothing, as Linux's walks of `s_inodes`
- * hold an inode to let `s_inode_list_lock` go (fs/drop_caches.c:19). The caller
- * holds no file lock.
+ * that owes a store (`ext2_node_owes`), held for the caller, or NULL. One whose
+ * last put left it on `em->reap` is live again (`ext2_node_take_owed`), since
+ * nobody may store it there before the mount is open. `at`, which the caller
+ * holds, keeps the place in the list and is put here. A long list is passed in
+ * steps, each ending at a node held in the same way, a linked one, whose put
+ * drains nothing, as Linux's walks of `s_inodes` hold an inode to let
+ * `s_inode_list_lock` go (fs/drop_caches.c:19). The caller holds no file lock.
  */
 static struct ext2_node *marked_next(struct ext2_mount *em, struct ext2_node *at)
 {
@@ -190,12 +191,15 @@ static struct ext2_node *marked_next(struct ext2_mount *em, struct ext2_node *at
 
         owes = 0;
         for (n = at ? at->next : em->nodes; n; n = n->next) {
-            owes = n->state == N_LIVE && ext2_node_owes(n);
-            if ((owes || (++passed >= NODES_A_STEP && !n->unlinked)) && ext2_node_hold_live(n)) {
+            owes = ext2_node_owes(n) ? ext2_node_take_owed(em, n) : 0;
+            if (owes || (++passed >= NODES_A_STEP && !n->unlinked && ext2_node_hold_live(n))) {
                 break;
             }
         }
         ext2_table_unlock(em, flags);
+        if (owes == NODE_REVIVED) {
+            ext2_em_leave(em);
+        }
         if (at) {
             ext2_put(em->mnt, at);
         }
@@ -205,7 +209,7 @@ static struct ext2_node *marked_next(struct ext2_mount *em, struct ext2_node *at
 }
 
 /**
- * Store every live node of the mount that has its mark, as Linux's
+ * Store every node of the mount that has its mark, as Linux's
  * `sync_filesystem` writes every dirty inode (fs/sync.c) and an unmount
  * syncs before it evicts (fs/super.c:618-640): each held across its store,
  * inside admission (`ext2_node_write_marked`), or by the gate's owner, which

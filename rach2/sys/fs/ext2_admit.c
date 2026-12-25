@@ -119,9 +119,11 @@ static int em_held(void *arg)
 /**
  * Hold back every final put of the closed mount `em` until `ext2_em_open`, for
  * a check of the volume, which reads the bitmaps and counts a free would
- * change: a last put from now on leaves its node on `em->reap`, counted as a
- * writer, and no caller reaps the list (`node_last`, `ext2_em_reap`); then wait
- * for the final puts under way to end. The caller has closed the mount
+ * change, and for the end of the mount's writes (`finish_writes`), after which
+ * a free or a store would find the journal gone or the volume marked clean: a
+ * last put from now on leaves its node on `em->reap`, counted as a writer, and
+ * no caller reaps the list (`node_last`, `ext2_em_reap`); then wait for the
+ * final puts under way to end. The caller has closed the mount
  * (`ext2_em_close`) and holds no file lock. As Linux's remount runs its check
  * with no inode evicted, since `s_umount` keeps eviction out.
  */
@@ -136,7 +138,7 @@ void ext2_em_hold(struct ext2_mount *em)
     }
 }
 
-/** The wait condition of `node_outlive` while a remount holds the final
+/** The wait condition of `node_outlive` while the gate's owner holds the final
  * puts back: the hold has ended on the mount `arg`, read as one word. */
 int ext2_em_unheld(void *arg)
 {
