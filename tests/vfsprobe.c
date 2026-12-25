@@ -11,12 +11,12 @@
  * succeeds and a physical one must not. The kernel's resolver is physical,
  * and the macro is 1.
  *
- * Needs: root privilege, a writable KRFFS or ext2 root, mounted /proc and
- * /dev, and absent /vp and /procx paths. The root type in /proc/mounts selects
- * the hard-link result, the statfs magic and the inode counts. An unknown
- * root type fails. /proc/mounts names a mount point from the reader's root,
- * so in the private root of a native run (probe_args.h) the root's line is
- * the line of / too.
+ * Needs: root privilege, a writable KRFFS, ext2, ext3 or ext4 root, mounted
+ * /proc and /dev, and absent /vp and /procx paths. The root type in
+ * /proc/mounts selects the hard-link result, the statfs magic and the inode
+ * counts; ext3 and ext4 have the rows of ext2. An unknown root type fails.
+ * /proc/mounts names a mount point from the reader's root, so in the private
+ * root of a native run (probe_args.h) the root's line is the line of / too.
  *
  * Prints "VFSPROBE OK". Freestanding; direct system calls (probe.h).
  *
@@ -142,7 +142,7 @@ struct row {
  * next to each other. */
 static const struct row rows[] = {
     {"open /proc/mounts", "root-type", 0},
-    {"/proc/mounts must list a krffs or ext2 root", "root-type", 0},
+    {"/proc/mounts must list a krffs or ext root", "root-type", 0},
     {"mkdir /vp", "stat-file", 0},
     {"mkdir /vp/d", "stat-file", 0},
     {"create /vp/d/f", "stat-file", 0},
@@ -428,6 +428,26 @@ static int mount_point_is(const char *p, int end, const char *point)
     return i < end && point[i] == '\0' && p[i] == ' ' ? i + 1 : 0;
 }
 
+/** The statfs magic of the root type named by the word at `p`, which ends in a
+ * space within `end` bytes, after a line that says it; 0 for another type. */
+static unsigned type_magic(const char *p, int end)
+{
+    static const char *const names[] = {"krffs", "ext2", "ext3", "ext4"};
+    unsigned i;
+    int n;
+
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        for (n = 0; n < end && names[i][n] != '\0' && p[n] == names[i][n]; n++) {
+        }
+        if (names[i][n] == '\0' && n < end && p[n] == ' ') {
+            syscall3(SYS_WRITE, 1, (long)"vfsprobe: root: ", 16);
+            puts(names[i]);
+            return i == 0 ? STATFS_MAGIC_KRFFS : STATFS_MAGIC_EXT2;
+        }
+    }
+    return 0;
+}
+
 /**
  * Read the root type from the mount table, independently of statfs, and
  * return its statfs magic: the type of the line whose mount point is /.
@@ -440,6 +460,7 @@ static unsigned root_magic(void)
     char buf[2048];
     const char *point = "/";
     int fd, n, start, end, p, len;
+    unsigned magic;
 
     fd = syscall3(SYS_OPEN, (long)"/proc/mounts", O_RDONLY, 0);
     if (fd < 0) {
@@ -460,19 +481,13 @@ static unsigned root_magic(void)
             continue;
         }
         p += 1 + len;
-        if (end - p >= 6 && buf[p] == 'k' && buf[p + 1] == 'r' && buf[p + 2] == 'f' &&
-            buf[p + 3] == 'f' && buf[p + 4] == 's' && buf[p + 5] == ' ') {
-            puts("vfsprobe: root: krffs");
-            return STATFS_MAGIC_KRFFS;
-        }
-        if (end - p >= 5 && buf[p] == 'e' && buf[p + 1] == 'x' && buf[p + 2] == 't' &&
-            buf[p + 3] == '2' && buf[p + 4] == ' ') {
-            puts("vfsprobe: root: ext2");
-            return STATFS_MAGIC_EXT2;
+        magic = type_magic(buf + p, end - p);
+        if (magic != 0) {
+            return magic;
         }
         break;
     }
-    fail("/proc/mounts must list a krffs or ext2 root");
+    fail("/proc/mounts must list a krffs or ext root");
     return 0;
 }
 

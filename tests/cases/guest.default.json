@@ -1397,7 +1397,7 @@
       "requirements": {"host_api": "c", "tools": [], "features": {}, "qemu": {"kernel": "kernel", "initrd": "test-image", "disks": [], "cpu": "max", "processors": 1, "memory_bytes": 134217728, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": []}},
       "execution": {"program": "vfsprobe", "stdin": null, "role": "ordinary", "privileges": "any", "isolation": [], "children": "reaped", "cleanup": "the probe removes what it made"},
       "assertions": [
-        {"assertion_id": "root-type", "checks": "/proc/mounts opens and names a krffs or ext2 root.", "source": "program"},
+        {"assertion_id": "root-type", "checks": "/proc/mounts opens and names a krffs, ext2, ext3 or ext4 root.", "source": "program"},
         {"assertion_id": "stat-file", "checks": "With /vp, /vp/d and the file /vp/d/f made and written, stat of the file works.", "source": "program"},
         {"assertion_id": "enotdir-component", "checks": "A file used as a directory in a path is ENOTDIR.", "source": "program"},
         {"assertion_id": "enoent-component", "checks": "A missing directory in a path is ENOENT.", "source": "program"},

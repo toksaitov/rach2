@@ -93,7 +93,9 @@
  * `proc-self-dot-old` or `x86-64` without it; `dir`, `given` with
  * `root-bin-types` or `default` without it; `seek`, `bytes` with
  * `ext2-lseek-reuse`, `ext2-seekdir-reuse`, `ext2-lseek-limit` and
- * `ext2-getdents-removed` on ext2, or `places` without them; and `links`,
+ * `ext2-getdents-removed` in a directory of ext2 whose places are bytes, or
+ * `places` without them, on another type or in a directory listed by the
+ * hashes of its names, as ext4's are; and `links`,
  * `links` with
  * `own-link-followed`, `own-link-unlink-enotdir` and `own-link-text-slash`, or
  * `none`, for a file system with no symbolic links. A failure before the probe
@@ -1834,6 +1836,23 @@ static int name_files(const char *dir)
     return 0;
 }
 
+/** Whether the places in the directory `path` are its bytes, as ext2's are:
+ * the one after its first record is that record's length. A directory of ext3
+ * or ext4 with an index is listed by the hashes of its names, whose places
+ * are not bytes. */
+static int byte_places(const char *path)
+{
+    char buf[512];
+    const struct dirent *d = (const struct dirent *)buf;
+    int fd = open(path, O_RDONLY | O_DIRECTORY);
+    long n = fd < 0 ? -1 : syscall(SYS_getdents64, fd, buf, sizeof(buf));
+
+    if (fd >= 0) {
+        close(fd);
+    }
+    return n > 0 && d->d_off == 12;
+}
+
 /**
  * Make the probe's directory, in the directory argument when `given`, and
  * check what it lists, then the rows of `own_dir_rows`. Reports the branch
@@ -1855,7 +1874,9 @@ static int own_rows(int given, int *links)
         return fail("make the directory");
     }
     close(fd);
-    group_reuse.n = statfs(base, &sfs) == 0 && sfs.f_type == EXT2_MAGIC ? group_reuse.n : 0;
+    if (statfs(base, &sfs) != 0 || sfs.f_type != EXT2_MAGIC || !byte_places(sub)) {
+        group_reuse.n = 0;
+    }
     report_branch("seek", group_reuse.n > 0 ? "bytes" : "places");
     *links = symlink("f", link_name) == 0;
     if (!*links && (given || errno != EPERM)) {
