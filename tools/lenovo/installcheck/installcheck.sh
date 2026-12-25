@@ -556,10 +556,11 @@ END {
         line("remote desktop settings", remote["a"] == remote["b"], "XDG_CONFIG_HOME " remote["a"] \
             (remote["a"] == remote["b"] ? ", as before" : ", before " remote["b"]))
 
-    # /data. A volume mounted writable reads `not clean`, since the kernel
-    # clears the valid bit while it writes, as the ext2 of Linux does; one left
-    # so by a crash is checked at its mount and mounted read-only when the
-    # check stops. So clean here is read-write with no error recorded.
+    # /data. An ext2 volume mounted writable reads `not clean`, since the kernel
+    # clears the valid bit while it writes, as Linux does; one left so by a
+    # crash is checked at its mount and mounted read-only when the check stops.
+    # One of ext3 or ext4 reads `clean`, since its journal has the mark. So
+    # clean here is read-write with no error recorded.
     split(dopts, O, ",")
     ok = O[1] == "rw" && dstate != "-" && dstate != "" && dstate !~ /error/ && derrors + 0 == 0
     fig = ddev " " (O[1] == "" ? "not mounted" : O[1]) ", dumpe2fs: " (dstate == "" ? "nothing read" : dstate)

@@ -21,7 +21,8 @@
 #
 # The sizes are those of an ext2 volume with blocks of 4 KiB, its blocks of
 # block numbers among them, whatever file system the store is on here; a file
-# with several names counts for each. Needs Nix and GNU find.
+# with several names counts for each. A volume of ext4 takes less for a large
+# file, whose extents need few blocks. Needs Nix and GNU find.
 
 set -eu
 

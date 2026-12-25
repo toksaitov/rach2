@@ -26,12 +26,14 @@
         "cgroups"
       ];
       # It would keep a link to each file of the store in one directory, over
-      # 100,000 entries, and ext2 searches a directory from its start.
+      # 100,000 entries, and a volume of ext2 searches a directory from its
+      # start.
       auto-optimise-store = false;
       # Each path Nix adds reaches the disk before the database records it
-      # valid. ext2 has no journal and writes unsynced blocks of different
-      # files in no promised order, and the database's commits are not
-      # synced, so a power cut could leave a path recorded valid whose last
+      # valid. ext2 writes unsynced blocks of different files in no promised
+      # order, the journal of ext3 and ext4 keeps no order between a name and
+      # the bytes of another file, and the database's commits are not synced,
+      # so a power cut could leave a path recorded valid whose last
       # directories never reached the disk.
       fsync-store-paths = true;
       # The daemon takes a connection from root and the accounts of people
