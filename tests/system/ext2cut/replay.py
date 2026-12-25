@@ -195,6 +195,10 @@ LOG_BYTES = 1000
 # synced before it.
 COMMITS = re.compile(r"/git(/.*)?")
 COMMITS_READY = "/ready"
+# The link by which git asks at its start whether the volume has such, and what
+# it leads to; it is removed at once, so a mount that writes back never has it
+# on the disk.
+COMMITS_LINK = (re.compile(r"/git/\.git/t\w{6}"), b"testing")
 
 
 # The file of maps.c's load, whose every sector is a slot of one of its
@@ -894,6 +898,9 @@ class Reader:
                     self.check_attributes(p, child, acl, shared.group(1) if shared else None)
                 found[p] = (child, size, digest_of({0: got}, size) if size <= CHUNK else None,
                             got == want)
+            elif kind == 0xA000 and COMMITS_LINK[0].fullmatch(p):
+                if self.target(node) != COMMITS_LINK[1]:
+                    self.faults.append("%s links to what git never names" % p)
             elif kind == 0xA000:
                 m = re.fullmatch(OPS_DIRS + "/" + OPS_NAME.pattern, p)
                 if not m:
