@@ -728,7 +728,19 @@ class Runs(Fresh):
         return ours < front
 
 
-CASES = {"writing": Writing, "naming": Naming, "runs": Runs, "last": Last, "upon": Upon, "revoke": Revoke, "full": Full, "largest": Largest,
+class Stranger(Files):
+    """Files with blocks written in part, that another user reads meanwhile and
+    fails the load when they find bytes nobody wrote. After a cut each holds
+    its own bytes and zeros alone, which every volume is asked."""
+
+    def void(self):
+        looked = self.told("looked")
+        if not looked or int(looked[0][1][2]) < 3 * int(looked[0][1][0]):
+            return "the other user did not read each file at each step"
+        return None
+
+
+CASES = {"stranger": Stranger, "writing": Writing, "naming": Naming, "runs": Runs, "last": Last, "upon": Upon, "revoke": Revoke, "full": Full, "largest": Largest,
          "held": Held, "half": Half, "beside": Beside, "tail": Tail, "rest": Rest,
          "marks": Marks, "calls": Calls, "locks": Locks}
 

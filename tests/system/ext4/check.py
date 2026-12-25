@@ -156,10 +156,11 @@ LOADS = {
     "writing": ("cut.load=writing", {}),
     "naming": ("cut.load=naming", {"cuts": 2000}),
     "runs": ("cut.load=runs", {"slow": 512}),
+    "stranger": ("cut.load=stranger", {}),
     # Those of ops.c with memory short.
     "ops-pressure": (OPS + " cut.spare=1024 cut.taken=1000 cut.flusher", {"memory": 96}),
 }
-OURS = ("upon", "ops-pressure", "writing", "naming", "runs")
+OURS = ("upon", "ops-pressure", "writing", "naming", "runs", "stranger")
 # Those of them that need a file with an extent tree.
 TREES = ("writing", "naming", "runs")
 # The loads that force the faults of `faults`, each with those it forces.
