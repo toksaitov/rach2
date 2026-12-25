@@ -608,11 +608,16 @@ The debug shell:
 
 * `exec` of the debug shell loads a program without its dynamic linker, so a dynamically linked one ends at once with a fault at address 0; a static one, as `/sbin/init` and BusyBox are, runs, and starts any other. The installed system has it.
 
+Calls and `/proc`:
+
+* `getdents64` looks at the whole of the memory it is given first, and answers `EFAULT` when the later part cannot be written, where Linux gives the names before that part. The installed system has it.
+* A TCP connection whose socket was closed keeps the socket's number in `/proc/net/tcp` until it ends, where Linux shows 0. The installed system has it.
+
 ## Faults of the installed system
 
 The end review reads this milestone together with the fix-up it stands on, so some of what it found is in the installed system too, `c6294dd20f`. This is the list of those faults, with what goes wrong for a user, what holds now and the commit. The installed system has them until this milestone is released and installed. The first findings, in swap, in merged fences and in FUSE, are not here, since their repairs went into `c6294dd20f` before its install.
 
-All but two were found by reading the code; the refusals of memory while most of it was free, and a read or a write that failed while every block in memory waited for one in use, came up when this milestone's release was prepared. None is known to have been met on the LENOVO. Most need a rare moment, a disk that fails or a damaged one. Most were then forced in a host test, whose row fails without the repair; the other repairs are proved by reading alone.
+All but four were found by reading the code; the refusals of memory while most of it was free, a read or a write that failed while every block in memory waited for one in use, the table of mounts of a program that has ended, and the listing by a 32-bit program came up when this milestone's release was prepared. None is known to have been met on the LENOVO. Most need a rare moment, a disk that fails or a damaged one. Most were then forced in a host test, whose row fails without the repair; the other repairs are proved by reading alone.
 
 Files and disks:
 
@@ -727,6 +732,8 @@ Waits, and calls that answered wrong:
 | On a FUSE mount a directory that one program looked up in the moment another renamed it could lose its place, so that `..` and the current directory failed in it until the next look | It stays where the look found it | `14c588f435` |
 | On a FUSE mount whose program takes names without regard to case, a directory renamed to its own name in another case could lose its place, so that `..` and the current directory failed in it until the next look | It is known for the directory renamed, and keeps its place | `e6567395fb` |
 | A semaphore could have a wrong value after a program that had asked for its changes to be undone | The undo is the sum of the changes, and a call that would pass its bound is `ERANGE` | `927e790ed2` |
+| A program that had the table of mounts of another program open could not read it any more once that program had ended | The table is read on, since the open holds what it shows | `e511fdb6d2` |
+| A 32-bit program that listed a directory into memory of which it may not write the later part got an error in place of the names before that part | It gets those names, and the next listing goes on behind them | `cc9c13eb19` |
 | mount(8) said that `/proc/mounts` leaves out a file system's own options | The page has what is shown | `c0b680ba89` |
 
 The review did not find these three, which came up while the milestone's systems were used on 25 December:
