@@ -18,9 +18,11 @@
  * given the frame, at each place where another processor may do it: before
  * the swap cache takes the frame, after the entry went and before the frame
  * is settled, and the same with the page in an unmap batch, once the batch's
- * flush is done. Each time the frame must stay out of the cache with its slot
- * free, and the new owner must keep its one reference. A page nobody touches
- * meanwhile is freed, with its slot in use until its entry goes.
+ * flush is done. Before the cache takes it, the frame may also have gone to a
+ * read from swap, which is about to put it in the cache for another slot. Each
+ * time the frame must stay out of the cache with its slot free, and the new
+ * owner must keep its one reference. A page nobody touches meanwhile is
+ * freed, with its slot in use until its entry goes.
  *
  * Returns 0 when every row passes, 1 otherwise.
  */
@@ -51,6 +53,7 @@ static int entry_goes;  /* the entry that names the slot goes as soon as it does
 static int flush_goes;  /* or as the flush's settling wakes the faults that wait */
 static swap_slot_t out; /* the slot the page's entry names, or 0 */
 static int given;       /* another program was given the freed frame */
+static int anon;        /* the frame's mark as an anonymous page */
 
 /** Report `what` as failed unless `ok`. */
 static void check(int ok, const char *what)
@@ -87,11 +90,12 @@ uint32_t paging_frame_refs(uintptr_t phys)
     return refs[phys / PAGE_SIZE];
 }
 
-/** The mark lasts until the frame is given out again. */
+/** The mark lasts until the frame is given out again; the rows but one leave
+ * it, as when the new owner's page is anonymous too. */
 int paging_frame_anon(uintptr_t phys)
 {
     (void)phys;
-    return 1;
+    return anon;
 }
 
 /* ---- the page's owner, and the program given its frame ---- */
@@ -131,6 +135,16 @@ static void frame_freed(struct spinlock *lock)
     host_spin_hook = NULL;
     entry = 0;
     refs[PAGE] = 0;
+}
+
+/** Another processor's turn before a take of the swap lock: the owner frees
+ * the page, and a read from swap is given the frame, which it has not put in
+ * the cache yet. */
+static void frame_reread(struct spinlock *lock)
+{
+    frame_freed(lock);
+    anon = 0;
+    frame_give();
 }
 
 /* ---- the reverse map and the batch ---- */
@@ -239,7 +253,7 @@ static void row(void)
     k_memset(map, 0, sizeof(map));
     map[0] = SWAP_MAP_BAD;
     refs[PAGE] = 1;
-    entry = 1;
+    entry = anon = 1;
     out = 0;
     batched = entry_goes = flush_goes = given = 0;
     host_spin_hook = NULL;
@@ -272,6 +286,12 @@ int main(void)
     host_spin_hook = frame_freed;
     check(swap_reclaim(PHYS, &freed) == RMAP_BUSY && freed == 0,
           "a page freed before the cache takes it is left alone");
+    check_given();
+
+    row();
+    host_spin_hook = frame_reread;
+    check(swap_reclaim(PHYS, &freed) == RMAP_BUSY && freed == 0,
+          "one whose frame a read from swap was given by then is left alone too");
     check_given();
 
     row();

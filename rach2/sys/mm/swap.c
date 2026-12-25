@@ -705,14 +705,28 @@ static void evicted(uint32_t f)
 
 static int reclaim_settle(uint32_t f, swap_slot_t s);
 
+/** Take the cache's reference of the anonymous frame at `phys` for reclaim,
+ * whose scan held none: 1, or 0 when its owner has freed it since, given out
+ * again or not. While a reference is held the frame keeps its owner, and a
+ * frame given out loses its mark before it counts as held (`frame_take`),
+ * so one that is held and marked is not a read's from swap, which is about
+ * to put it in the cache itself. `*held` says whether a reference was taken
+ * all the same, for the caller to drop once it has let go of the lock. */
+static int reclaim_get(uintptr_t phys, int *held)
+{
+    *held = frame_get(phys);
+    return *held && paging_frame_anon(phys);
+}
+
 /** Try to unmap an anonymous frame and give it a swap slot, as
  * swap_reclaim does. The scan that chose the frame holds no reference to
- * it, so a frame its owner has freed since is left alone. */
+ * it, so a frame its owner has freed since is left alone, whoever has it
+ * now. */
 static int swap_reclaim_frame(uintptr_t phys, int *freed)
 {
     uint32_t f = (uint32_t)(phys / PAGE_SIZE), flags;
     swap_slot_t s;
-    int rc, working, batched;
+    int rc, working, batched, held;
 
     *freed = 0;
     if (!_active || !_cache_slot || f >= _cache_frames) {
@@ -742,9 +756,12 @@ static int swap_reclaim_frame(uintptr_t phys, int *freed)
             spin_unlock_irqrestore(&swap_lock, flags);
             return RMAP_KEEP; /* swap is full */
         }
-        if (!frame_get(phys)) { /* the cache's */
+        if (!reclaim_get(phys, &held)) {
             slot_return(s);
             spin_unlock_irqrestore(&swap_lock, flags);
+            if (held) {
+                frame_unref(phys);
+            }
             return RMAP_BUSY; /* its last owner freed it since the scan took it */
         }
         cache_insert(f, s, SC_DIRTY);

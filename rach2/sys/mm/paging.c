@@ -4927,14 +4927,16 @@ static void pool_take(uintptr_t frame)
 }
 
 /** Mark `frame` used with one reference, whatever it held, and keep the
- * free counts. `frame_lock` is held, or the boot runs alone. */
+ * free counts. The anonymous mark of its last use goes first, since reclaim
+ * may look at the frame without a reference (swap.c). `frame_lock` is held,
+ * or the boot runs alone. */
 static void frame_take(uintptr_t frame)
 {
     if (_frames[frame] == 0) {
         pool_take(frame);
     }
-    _frames[frame] = 1;
     (void)anon_mark(frame, 0);
+    _frames[frame] = 1;
 }
 
 /** Mark an allocated frame as anonymous before publishing a private copy.
