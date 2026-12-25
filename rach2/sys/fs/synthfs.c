@@ -2785,24 +2785,6 @@ int synth_proc_of_pids(const char *name)
            (comp_uint(c) > 0 || comp_eq(c, "self") || comp_eq(c, "thread-self"));
 }
 
-int synth_sys_link_dir(const char *path, int root, char *out, int cap)
-{
-    struct vpath vp;
-    int i;
-
-    synth_classify(path, &vp);
-    if (vp.kind != VNODE_SYS_LINK || vp.sysreg <= 0) {
-        return 0;
-    }
-    sysfs_node_path(sysfs_node_target(vp.sysreg), out, cap);
-    for (i = 0; i < root; i++) {
-        if (out[i + 1] != path[i]) {
-            return -1;
-        }
-    }
-    return out[root + 1] == '/' ? 1 : -1;
-}
-
 int synth_classify(const char *path, struct vpath *vp)
 {
     struct comp c[SYNTH_MAXC + 1];
