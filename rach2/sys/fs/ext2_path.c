@@ -10,7 +10,11 @@
 
 /* One directory of the bounded walk for a regular file's current name. */
 struct ext2_path_level {
-    uint32_t ino, cursor, length;
+    struct ext2_path_level *up; /* the one above, or NULL */
+    struct ext2_node *d;        /* held, so that its count of changes goes on */
+    uint64_t version;           /* that count when `cursor` was left */
+    uint32_t cursor;            /* the byte of its next entry */
+    uint32_t length;            /* the bytes of the path down to it */
 };
 
 /**
@@ -66,28 +70,62 @@ static int dir_live(const struct ext2_node *d)
     return (d->mode & S_IFMT_) == S_IFDIR_ && !d->unlinked;
 }
 
+/** Go down to directory inode `ino`, whose path has `length` bytes: 1; 0 for
+ * one freed since its number was read, which has no entries; or -errno. */
+static int path_down(struct ext2_mount *em, struct ext2_path_level **at, uint32_t ino,
+                     uint32_t length)
+{
+    struct ext2_path_level *l = kzalloc(sizeof(*l));
+    int rc;
+
+    if (!l) {
+        return -ENOMEM;
+    }
+    l->d = ext2_node_for(em, ino, &rc);
+    if (!l->d) {
+        kfree(l);
+        return rc == -ESTALE ? 0 : rc;
+    }
+    l->length = length;
+    l->up = *at;
+    *at = l;
+    return 1;
+}
+
+/** Leave the lowest directory of the walk for the one above. */
+static void path_up(struct ext2_mount *em, struct ext2_path_level **at)
+{
+    struct ext2_path_level *l = *at;
+
+    *at = l->up;
+    ext2_put(em->mnt, l->d);
+    kfree(l);
+}
+
 /**
- * One step of the walk for a file's name: the next entry of directory
- * inode `ino` after byte `*cursor`, into `sc`, read under the directory's
- * lock with the node held, and whether the inode it names is a directory,
- * into `*is_dir`. 1, 0 at the directory's end, or -errno. The lock is let
- * go before the next step, so the walk holds one directory at a time, and a
- * directory freed since its number was read has no entries (`dir_live`),
- * as one given to another file has not.
+ * One step of the walk for a file's name: the next entry of the directory of
+ * `at`, into `sc`, read under the directory's lock, and whether the inode it
+ * names is a directory, into `*is_dir`. 1, 0 at the directory's end, or -errno.
+ * The lock is let go before the next step, so the walk has one at a time, and a
+ * change of the directory in between may leave the cursor inside a name: it
+ * goes on to the next record then, as a listing's does (`ext2_dir_realign`). A
+ * directory removed meanwhile has no entries (`dir_live`).
  */
-static int path_step(struct ext2_mount *em, uint32_t ino, uint32_t *cursor, struct ext2_scan *sc,
+static int path_step(struct ext2_mount *em, struct ext2_path_level *at, struct ext2_scan *sc,
                      int *is_dir)
 {
-    int got;
-    struct ext2_node *d;
+    struct ext2_node *d = at->d;
+    int got = 0, rc = 0, unread;
 
     *is_dir = 0;
-    d = ext2_node_for(em, ino, &got);
-    if (!d) {
-        return got == -ESTALE ? 0 : got;
-    }
     ext2_node_lock(d);
-    got = dir_live(d) ? ext2_dir_scan(em, d, cursor, sc) : 0;
+    if (dir_live(d)) {
+        if (at->version != d->dir_version) {
+            rc = ext2_dir_realign(em, d, &at->cursor, &unread);
+            at->version = d->dir_version;
+        }
+        got = rc == 0 ? ext2_dir_scan(em, d, &at->cursor, sc) : rc;
+    }
     if (got > 0 && sc->ino != 0) {
         if (em->incompat & EXT2_INCOMPAT_FILETYPE) {
             *is_dir = sc->type == EXT2_FT_DIR;
@@ -100,20 +138,19 @@ static int path_step(struct ext2_mount *em, uint32_t ino, uint32_t *cursor, stru
         }
     }
     ext2_node_unlock(d);
-    ext2_put(em->mnt, d);
     return got;
 }
 
 /** Find one live name of `wanted` below the root. Directories have no hard
- * links except . and .., which are not descended. The stack is on the heap,
+ * links except . and .., which are not descended. The levels are on the heap,
  * bounded by the path capacity, and no recursive kernel stack is used; the
  * walk holds one directory's lock at a time (`path_step`). */
 static int ext2_file_path(struct ext2_mount *em, uint32_t wanted, char *buf, uint32_t cap)
 {
-    struct ext2_path_level *levels;
+    struct ext2_path_level *at = 0;
     struct ext2_scan sc;
     uint32_t depth = 0, limit = cap / 2;
-    int rc = -ENOENT, clipped = 0;
+    int rc, clipped = 0;
 
     if (limit == 0) {
         return -ENAMETOOLONG;
@@ -121,19 +158,16 @@ static int ext2_file_path(struct ext2_mount *em, uint32_t wanted, char *buf, uin
     if (limit > PATH_DEPTH) {
         limit = PATH_DEPTH;
     }
-    levels = kmalloc(limit * sizeof(*levels));
-    if (!levels) {
-        return -ENOMEM;
-    }
-    k_memset(levels, 0, limit * sizeof(*levels));
-    levels[0].ino = EXT2_ROOT_INO;
     buf[0] = '\0';
+    rc = path_down(em, &at, EXT2_ROOT_INO, 0);
+    if (rc != 1) {
+        return rc < 0 ? rc : -ENOENT;
+    }
     for (;;) {
-        struct ext2_path_level *at = &levels[depth];
         uint32_t length = at->length;
         int got, is_dir;
 
-        got = path_step(em, at->ino, &at->cursor, &sc, &is_dir);
+        got = path_step(em, at, &sc, &is_dir);
         if (got < 0) {
             rc = got;
             break;
@@ -143,6 +177,7 @@ static int ext2_file_path(struct ext2_mount *em, uint32_t wanted, char *buf, uin
                 rc = clipped ? -ENAMETOOLONG : -ENOENT;
                 break;
             }
+            path_up(em, &at);
             depth--;
             continue;
         }
@@ -170,12 +205,16 @@ static int ext2_file_path(struct ext2_mount *em, uint32_t wanted, char *buf, uin
         buf[length] = '/';
         k_memcpy(buf + length + 1, sc.name, sc.name_len);
         buf[length + sc.name_len + 1] = '\0';
-        depth++;
-        levels[depth].ino = sc.ino;
-        levels[depth].cursor = 0;
-        levels[depth].length = length + sc.name_len + 1;
+        got = path_down(em, &at, sc.ino, length + sc.name_len + 1);
+        if (got < 0) {
+            rc = got;
+            break;
+        }
+        depth += (uint32_t)got;
     }
-    kfree(levels);
+    while (at) {
+        path_up(em, &at);
+    }
     return rc;
 }
 

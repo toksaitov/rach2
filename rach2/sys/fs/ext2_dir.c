@@ -918,7 +918,7 @@ static int dir_next(struct ext2_mount *em, struct ext2_node *d, struct ext2_wind
  * offset into a name written later in that space; only the block's current
  * boundaries may be parsed as headers.
  */
-static int dir_realign(struct ext2_mount *em, struct ext2_node *d, uint32_t *cursor, int *unread)
+int ext2_dir_realign(struct ext2_mount *em, struct ext2_node *d, uint32_t *cursor, int *unread)
 {
     uint32_t at = *cursor & ~(em->block_size - 1u);
     struct ext2_scan sc;
@@ -948,7 +948,8 @@ static int dir_realign(struct ext2_mount *em, struct ext2_node *d, uint32_t *cur
  * for a block that cannot be read; or -ENOMEM. The cursor is a byte offset, or
  * in a listing in the order of the hashes a position of that (`h->list`,
  * `ext4_list_begin`). A change of the directory since the handle's last entry,
- * or a seek, realigns a byte offset from its block's start (`dir_realign`).
+ * or a seek, realigns a byte offset from its block's start
+ * (`ext2_dir_realign`).
  */
 static int list_begin(struct ext2_mount *em, struct ext2_dir_handle *h, uint32_t *cursor,
                       int *unread)
@@ -966,7 +967,7 @@ static int list_begin(struct ext2_mount *em, struct ext2_dir_handle *h, uint32_t
         return rc;
     }
     if (h->dir_version != d->dir_version || h->cursor != *cursor) {
-        return dir_realign(em, d, cursor, unread);
+        return ext2_dir_realign(em, d, cursor, unread);
     }
     return 0;
 }

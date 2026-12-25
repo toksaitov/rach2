@@ -16,7 +16,7 @@
  * host-deps: rach2/sys/fs/ext2_admit.c rach2/sys/fs/ext2_inode.c
  * host-deps: rach2/sys/fs/ext2_map.c rach2/sys/fs/ext2_meta.c
  * host-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
- * host-deps: rach2/sys/fs/ext2_path.c rach2/sys/fs/ext2_super.c
+ * host-deps: rach2/sys/fs/ext2_super.c
  * host-deps: rach2/sys/fs/ext2_journal.c rach2/sys/fs/jbd2_recover.c
  * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_one.c
  * host-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
@@ -50,7 +50,7 @@
  * judges the volume.
  *
  * The groups run alone with --NAME-only: hash, made, own, fill, deep, collide,
- * list, seek, damage, sums, full and memory. The test includes no hosted
+ * list, seek, damage, sums, full, memory and path. The test includes no hosted
  * header, as ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/fs/ext2_internal.h"
@@ -1040,6 +1040,25 @@ static void names_turn(uint32_t turns, uint32_t most, uint32_t more)
     }
 }
 
+/* ---- the walk for a file's name ---- */
+
+/* The changes that another process makes in the directory each time the walk
+ * lets it go. */
+static uint32_t between;
+
+/** `ext2_node_unlock`, and then those changes. */
+static void unlock_changed(struct ext2_node *n)
+{
+    ext2_node_unlock(n);
+    if (n == dir) {
+        names_turn(between, 3000, 9);
+    }
+}
+
+#define ext2_node_unlock unlock_changed
+#include "../../rach2/sys/fs/ext2_path.c"
+#undef ext2_node_unlock
+
 /* ---- the listing ---- */
 
 /* An open directory and what was read from it. */
@@ -1994,6 +2013,38 @@ static void memory_rows(void)
     volume_drop();
 }
 
+/** A walk of the volume for the name of a file passes through the directory
+ * while names come and go there, with an index and without one: it ends, finds
+ * a name that stays and takes nothing for damage. */
+static void path_rows(void)
+{
+    static const char *const features[2] = {"dir_index", "^dir_index"};
+    static char path[4096];
+    uint32_t r, i;
+
+    filler = 100;
+    for (r = 0; r < 2; r++) {
+        volume_make(1024, 64, features[r], tree_make(0), 0, 0);
+        volume_mount(r ? "path: no index" : "path: an index");
+        names_turn(3000, 3000, 13);
+        between = r ? 200 : 3;
+        i = (uint32_t)-ext2_file_path(em, em->inodes + 1, path, sizeof(path));
+        check(i == ENOENT, "a file that is not there is looked for with -%u", i);
+        for (i = 0; i < FILES; i++) {
+            int rc;
+
+            file[i]->parent_hint = 0;
+            rc = ext2_path(&mnt, file[i], path, sizeof(path));
+            check(rc == 0, "a name of file %u is looked for with %d", i, rc);
+        }
+        between = 0;
+        check(!(em->state & EXT2_ERROR_FS), "damage was reported: %s", record);
+        dir_judge("walked");
+        sound("walked");
+        volume_drop();
+    }
+}
+
 /** Run the groups, or with --NAME-only the one of that name. */
 int main(int argc, char **argv)
 {
@@ -2004,7 +2055,8 @@ int main(int argc, char **argv)
         {"--hash-only", hash_rows}, {"--made-only", made_rows}, {"--own-only", own_rows},
         {"--fill-only", fill_rows}, {"--deep-only", deep_rows}, {"--collide-only", collide_rows},
         {"--list-only", list_rows}, {"--seek-only", seek_rows}, {"--damage-only", damage_rows},
-        {"--sums-only", sums_rows}, {"--full-only", full_rows}, {"--memory-only", memory_rows}};
+        {"--sums-only", sums_rows}, {"--full-only", full_rows}, {"--memory-only", memory_rows},
+        {"--path-only", path_rows}};
     unsigned i, ran = 0;
 
     host_command_server();

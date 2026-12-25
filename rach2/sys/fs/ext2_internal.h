@@ -1441,6 +1441,7 @@ int ext2_dir_scan_in(struct ext2_mount *em, const struct ext2_node *d, struct ex
                      uint32_t *cursor, struct ext2_scan *sc, uint32_t wanted);
 int ext2_dir_scan(struct ext2_mount *em, const struct ext2_node *d, uint32_t *cursor,
                   struct ext2_scan *sc);
+int ext2_dir_realign(struct ext2_mount *em, struct ext2_node *d, uint32_t *cursor, int *unread);
 int ext2_dir_damaged(struct ext2_mount *em, uint32_t ino, const char *why);
 int ext2_names_equal(const char *a, const char *b);
 uint32_t ext2_dirent_room(const struct ext2_scan *sc);
