@@ -254,7 +254,15 @@ int ovl_move(struct ovl_fs *fs, void *from, const char *oldname, void *to, const
  * as `ovl_upper_hold` does: 0, or a negative errno with no hold, -EINTR when
  * SIGKILL ended the wait for another's copy of it among them. Of two callers
  * one copies and the other waits, and a copy of another file waits for neither.
- * The caller holds the node and no lock but the mount's namespace lock. */
+ * The caller holds the node and no lock but the mount's namespace lock. The
+ * change is a writer of the upper mount from before the copy until
+ * `ovl_change_end`, as Linux's `ovl_want_write` makes it: the copy and the
+ * steps by which a name changes are whole before that mount can be made
+ * read-only, or are not begun, with -EROFS. */
 int ovl_copy_up(struct vfs_mount *mnt, struct ovl_node *node, struct vfs_ref *upper);
+
+/** End the change that `ovl_copy_up` began: its hold of `*upper` goes, and then
+ * its count. The caller holds no lock of a file of the upper layer. */
+void ovl_change_end(struct vfs_ref *upper);
 
 #endif

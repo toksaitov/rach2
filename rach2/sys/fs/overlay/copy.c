@@ -1,6 +1,7 @@
 /* Stage complete upper inodes away from the merged namespace. */
 
 #include "overlay.h"
+#include "../fd.h"
 #include "../posixacl.h"
 
 #include "../../lib/kerrno.h"
@@ -425,15 +426,13 @@ static int copy_once(struct ovl_fs *fs, struct ovl_node *node, struct vfs_ref *c
     return rc;
 }
 
-int ovl_copy_up(struct vfs_mount *mnt, struct ovl_node *node, struct vfs_ref *upper)
+/** The body of `ovl_copy_up`, as a writer of the upper mount. */
+static int copy_path(struct vfs_mount *mnt, struct ovl_node *node, struct vfs_ref *upper)
 {
     struct ovl_fs *fs = mnt->priv;
     struct ovl_node *p;
     int rc, last;
 
-    if (!fs->work.mnt || vfs_mount_rdonly(mnt) || vfs_mount_rdonly(fs->work.mnt)) {
-        return -EROFS;
-    }
     while ((p = topmost(fs, node)) != NULL) {
         last = p == node;
         rc = copy_once(fs, p, upper);
@@ -447,4 +446,26 @@ int ovl_copy_up(struct vfs_mount *mnt, struct ovl_node *node, struct vfs_ref *up
     }
     ovl_upper_hold(fs, node, upper);
     return 0;
+}
+
+int ovl_copy_up(struct vfs_mount *mnt, struct ovl_node *node, struct vfs_ref *upper)
+{
+    struct vfs_mount *real = ((struct ovl_fs *)mnt->priv)->work.mnt;
+    int rc = !real || vfs_mount_rdonly(mnt) ? -EROFS : fd_mount_write_begin(real);
+
+    if (rc == 0) {
+        rc = copy_path(mnt, node, upper);
+        if (rc != 0) {
+            fd_mount_write_end(real);
+        }
+    }
+    return rc;
+}
+
+void ovl_change_end(struct vfs_ref *upper)
+{
+    struct vfs_mount *real = upper->mnt;
+
+    vfs_ref_put(upper);
+    fd_mount_write_end(real);
 }

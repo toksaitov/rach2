@@ -148,7 +148,7 @@ static void prepare(void)
     if (stat("/dev/disk0", &st) == 0) {
         mount_disk();
     } else {
-        require(mount("tmpfs", "/back", "tmpfs", 0, "size=2m") == 0, "mount tmpfs backing");
+        require(mount("tmpfs", "/back", "tmpfs", 0, "size=8m") == 0, "mount tmpfs backing");
     }
     require(mkdir("/back/near", 0755) == 0 && mkdir("/back/far", 0755) == 0 &&
                 mkdir("/back/upper", 0755) == 0 && mkdir("/back/work", 0700) == 0,
@@ -363,6 +363,74 @@ static void copy_up(void)
     puts("overlay: copy-up, metadata and shared mapping");
 }
 
+/** Whether the work directory has a file that the overlay stages. */
+static int staged(void)
+{
+    DIR *dir = opendir("/back/work");
+    struct dirent *ent;
+    int found = 0;
+
+    require(dir != NULL, "list the work directory");
+    while (!found && (ent = readdir(dir)) != NULL) {
+        found = strncmp(ent->d_name, "rach2-", 6) == 0;
+    }
+    closedir(dir);
+    return found;
+}
+
+/** Copy the lower file `long` up in another process and ask meanwhile for a
+ * read-only remount of the file system the copy goes to: how often that was
+ * refused. The copy is made whole each time. */
+static int remount_beside_copy(void)
+{
+    int busy = 0, ended = 0, status = -1;
+    pid_t pid;
+
+    mount_view();
+    pid = fork();
+    require(pid >= 0, "fork the process that copies");
+    if (pid == 0) {
+        _exit(open("/merged/long", O_WRONLY) < 0);
+    }
+    while (!ended && !staged()) {
+        ended = waitpid(pid, &status, WNOHANG) == pid;
+    }
+    while (!ended && mount(NULL, "/back", NULL, MS_REMOUNT | MS_RDONLY, NULL) < 0) {
+        require(errno == EBUSY, "refuse a remount read-only beside a copy");
+        busy++;
+        ended = waitpid(pid, &status, WNOHANG) == pid;
+    }
+    require(ended || waitpid(pid, &status, 0) == pid, "wait for the copy");
+    errno = 0;
+    require(status == 0, "a remount read-only leaves a copy that has begun whole");
+    require(mount(NULL, "/back", NULL, MS_REMOUNT, NULL) == 0, "make the disk writable again");
+    require(!staged(), "no part of a copy stays in the work directory");
+    require(umount("/merged") == 0 && unlink("/back/upper/long") == 0, "take the copy away");
+    return busy;
+}
+
+/** The file system that an overlay copies a file up to is not made read-only
+ * before the copy has ended. */
+static void remounts(void)
+{
+    static char bytes[65536];
+    int fd, i, busy = 0;
+
+    require(umount("/merged") == 0, "unmount to add a long file");
+    fd = open("/back/near/long", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    require(fd >= 0, "create a long lower file");
+    for (i = 0; i < 32; i++) {
+        require(write(fd, bytes, sizeof(bytes)) == (ssize_t)sizeof(bytes), "write the long file");
+    }
+    require(close(fd) == 0, "close the long file");
+    for (i = 0; i < 50 && busy == 0; i++) {
+        busy = remount_beside_copy();
+    }
+    require(busy > 0, "ask for a remount while a copy runs");
+    require(unlink("/back/near/long") == 0, "remove the long file");
+    mount_view();
+}
+
 /** Exhaust the backing store during copy-up, then retry after remount. */
 static void interrupted_copy(void)
 {
@@ -551,6 +619,7 @@ int main(int argc, char **argv)
     copy_up();
     mappings();
     writers();
+    remounts();
     interrupted_copy();
     names();
     climbs();

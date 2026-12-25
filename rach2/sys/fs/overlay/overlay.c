@@ -285,7 +285,7 @@ static int writer_take(struct ovl_file *f, const struct vfs_ref *upper)
 /** Open the visible backing inode, copying it up first for a write open, under
  * the file's own lock (`ovl_copy_up`), so that the copy of a long file holds up
  * those alone that want that file changed. Such a handle keeps the hold of the
- * copy-up. */
+ * copy-up, but not its count, which ends here. */
 static int ovl_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
 {
     struct ovl_node *n = node;
@@ -309,10 +309,13 @@ static int ovl_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
     if (rc) {
         fd_ofd_unref(f->writer);
         if (f->writes) {
-            vfs_ref_put(&upper);
+            ovl_change_end(&upper);
         }
         kfree(f);
         return rc;
+    }
+    if (f->writes) {
+        fd_mount_write_end(upper.mnt); /* the copy is whole, and `writer` counts */
     }
     *handle = f;
     return 0;
@@ -493,7 +496,7 @@ static int ovl_setattr(struct vfs_mount *mnt, void *node, int what, const struct
         vfs_node_lock(&upper);
         rc = vfs_setattr(upper.mnt, upper.node, what, st);
         vfs_node_unlock(&upper);
-        vfs_ref_put(&upper);
+        ovl_change_end(&upper);
     }
     vfs_ns_unlock(mnt);
     return rc;
@@ -583,7 +586,7 @@ static int ovl_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
         vfs_node_lock(&upper);
         rc = vfs_xattr(upper.mnt, upper.node, arg);
         vfs_node_unlock(&upper);
-        vfs_ref_put(&upper);
+        ovl_change_end(&upper);
     }
     vfs_ns_unlock(mnt);
     return rc;
