@@ -5,16 +5,17 @@
  * open, a truncation that takes several transactions, an fsync beside a long
  * copy, a truncation beside the commit of what it cuts, the rest of a block
  * that was only reserved, and the marks of a mount; one that asks for whole
- * calls, one that wants a lock while a transaction is open, and one that two
- * systems run on a volume in turn. They are part of the program of the
- * ext2cut suite, whose names and records their files have, so replay.py knows
- * each file's own bytes. Whether a run did force its thing, cases.py reads
- * from the disk's log.
+ * calls, one that wants a lock while a transaction is open, and two that two
+ * systems run on a volume in turn, the second with the power cut in each turn.
+ * They are part of the program of the ext2cut suite, whose names and records
+ * their files have, so replay.py knows each file's own bytes. Whether a run did
+ * force its thing, cases.py reads from the disk's log.
  */
 
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <ftw.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
@@ -860,6 +861,10 @@ static void locks_load(void)
     require(close(fd) == 0 && close(other) == 0, "close the files");
 }
 
+/* Whether a file's bytes are synced before the host is told of them, as they
+ * must be where the power is cut before the volume is unmounted. */
+static int durable;
+
 /* What each of `turn` makes: EACH files in a directory of its own, and NAMES
  * names of one file in a directory that all share. The numbers of its things
  * begin at these. */
@@ -889,8 +894,18 @@ static const char *place_of(long n, long t)
 
     if (made + 1 < t && n % 4 == 0)
         return NULL;
-    snprintf(buf, sizeof(buf), "%s/a.%lx%s", path((unsigned)(TURN_DIR + made)), n + 1,
-             made + 1 < t && n % 4 == 2 ? ".r" : "");
+    snprintf(buf, sizeof(buf), "%s/%c.%lx%s", path((unsigned)(TURN_DIR + made)), (char)('a' + me),
+             n + 1, made + 1 < t && n % 4 == 2 ? ".r" : "");
+    return buf;
+}
+
+/** The path of name `n` of the one file that has NAMES a turn, in a buffer of
+ * the function's. */
+static const char *link_of(long n)
+{
+    static char buf[96];
+
+    snprintf(buf, sizeof(buf), "%s/%c.%x.k%ld", path(TURN_NAMES), (char)('a' + me), TURN_ONE, n);
     return buf;
 }
 
@@ -910,16 +925,38 @@ static void compare(const char *p, unsigned id, long first, long size)
     require(close(fd) == 0, p);
 }
 
-/** Tell the host what the file at `p`, open as `fd`, holds. */
+/** Order two numbers of chunks. */
+static int by_number(const void *a, const void *b)
+{
+    long long x = *(const long long *)a, y = *(const long long *)b;
+
+    return x < y ? -1 : x > y;
+}
+
+/** Tell the host what the file at `p`, open as `fd`, holds, once it is synced
+ * where it must be (`durable`). The bytes lie in the first chunks, in those of
+ * ops.c behind the pointer blocks, or STRIDE apart, as in the file of `half`:
+ * the holes between are too long to read. */
 static void tell(const char *p, int fd)
 {
-    static const long long chunks[] = {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10,
-                                       11, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30};
+    static long long chunks[MOST];
     struct stat st;
+    long long k;
+    int n = 0, i, all;
 
-    require(fstat(fd, &st) == 0, p);
+    require((!durable || fsync(fd) == 0) && fstat(fd, &st) == 0, p);
+    for (k = 0; k < STRIDE / 16; k++)
+        chunks[n++] = k;
+    chunks[n++] = 12 + 1024;
+    chunks[n++] = 12 + 1024 + 1024 * 1024;
+    for (k = STRIDE; k * CHUNK < st.st_size && n < MOST; k += STRIDE)
+        chunks[n++] = k;
+    qsort(chunks, (size_t)n, sizeof(chunks[0]), by_number);
+    for (all = n, n = i = 0; i < all; i++)
+        if (n == 0 || chunks[n - 1] != chunks[i])
+            chunks[n++] = chunks[i];
     say("ext2cut: synced f %s %lld %08lx\n", p, (long long)st.st_size,
-        digest(fd, st.st_size, chunks, sizeof(chunks) / sizeof(chunks[0])));
+        digest(fd, st.st_size, chunks, n));
 }
 
 /** The access ACL in the form of setxattr into `v`, its bytes: all rights for
@@ -982,7 +1019,7 @@ static void check_turns(long t)
     if (t > 1)
         require(stat(path(TURN_ONE), &one) == 0, path(TURN_ONE));
     for (n = 0; n < (t - 1) * NAMES; n++) {
-        snprintf(p, sizeof(p), "%s/a.%x.k%ld", path(TURN_NAMES), TURN_ONE, n);
+        snprintf(p, sizeof(p), "%s", link_of(n));
         if (n / NAMES + 2 < t && n % 2)
             require(stat(p, &st) < 0 && errno == ENOENT, p);
         else
@@ -1013,22 +1050,21 @@ static void check_turns(long t)
 }
 
 /**
- * Turn `cut.turn=` of a volume that two systems write one after the other:
- * check all that the turns before it left, change what the last one made, and
- * make as much anew: files, a directory of many names, a symbolic link with a
- * block, a file with attributes in its inode and in a block, one with an ACL in
- * its inode that shuts one user out, and one whose map has a block. The host is
+ * Turn `t` of a volume that two systems write one after the other: check all
+ * that the turns before it left, change what the last one made, and make as
+ * much anew: files, a directory of many names, a symbolic link with a block, a
+ * file with attributes in its inode and in a block, one with an ACL in its
+ * inode that shuts one user out, and one whose map has a block. The host is
  * told what each file holds.
  */
-static void turn_load(void)
+static void take_turn(long t)
 {
     static char buf[CHUNK];
-    long t = opt("cut.turn=", 1), n, k;
     char p[96], q[96];
     unsigned id;
+    long n, k;
     int fd;
 
-    begin(0);
     check_turns(t);
     say("ext2cut: did turn %ld checked\n", t);
     for (n = t > 1 ? (t - 2) * EACH : 0; n < (t - 1) * EACH; n++) {
@@ -1062,11 +1098,14 @@ static void turn_load(void)
         require(close(make(TURN_ONE, RECORD)) == 0 && mkdir(path(TURN_NAMES), 0755) == 0, "mkdir");
     }
     for (n = t > 1 ? (t - 2) * NAMES : 0; n < t * NAMES; n++) {
-        snprintf(p, sizeof(p), "%s/a.%x.k%ld", path(TURN_NAMES), TURN_ONE, n);
-        if (n >= (t - 1) * NAMES)
+        snprintf(p, sizeof(p), "%s", link_of(n));
+        if (n >= (t - 1) * NAMES) {
             require(link(path(TURN_ONE), p) == 0, p);
-        else if (n % 2)
+        } else if (n % 2) {
+            if (durable)
+                change(p);
             require(unlink(p) == 0, p);
+        }
     }
     target_of(buf, (unsigned)(TURN_LINK + t), 1000);
     require(symlink(buf, path((unsigned)(TURN_LINK + t))) == 0, "symlink");
@@ -1100,6 +1139,92 @@ static void turn_load(void)
     require(close(fd) == 0, path(id));
 }
 
+/** Turn `cut.turn=` of a volume that each system unmounts (`take_turn`). */
+static void turn_load(void)
+{
+    begin(0);
+    take_turn(opt("cut.turn=", 1));
+}
+
+/** Tell the host of the file or symbolic link at `p` as it is there: what a
+ * mount finds after a cut is on the disk. */
+static int see(const char *p, const struct stat *st, int kind, struct FTW *at)
+{
+    static char target[CHUNK];
+    long n;
+    int fd;
+
+    (void)at;
+    require(kind != FTW_DNR && kind != FTW_NS, p);
+    if (S_ISLNK(st->st_mode)) {
+        n = readlink(p, target, sizeof(target));
+        require(n > 0, p);
+        say("ext2cut: synced l %s %ld %08lx\n", p, n, crc32(0, target, (unsigned long)n));
+    } else if (!S_ISDIR(st->st_mode)) {
+        fd = open(p, O_RDONLY);
+        require(fd >= 0, p);
+        tell(p, fd);
+        require(close(fd) == 0, p);
+    }
+    return 0;
+}
+
+/** Remove what is at `p`, a directory once it is empty. */
+static int clear(const char *p, const struct stat *st, int kind, struct FTW *at)
+{
+    (void)at;
+    require(kind != FTW_DNR && kind != FTW_NS, p);
+    if (S_ISDIR(st->st_mode)) {
+        require(rmdir(p) == 0, p);
+    } else {
+        change(p);
+        require(unlink(p) == 0, p);
+    }
+    return 0;
+}
+
+/**
+ * Turn `cut.turn=` of a volume on which the power is cut in each turn, so that
+ * each system mounts what the other one's cut left and replays its journal:
+ * tell the host every name there is and its bytes; remove what the last turn
+ * was doing when it was cut; take the turn (`take_turn`) with every file synced
+ * before the host is told of it, and sync the volume. Then go on with what the
+ * host cuts: `half` with `cut.halves`, or else `ops`. With `cut.look` the turn
+ * ends once all is checked.
+ */
+static void pulled_load(void)
+{
+    static const char *const doing[] = {"s0", "s1", "p0", "p1", "p2", "p3", "fill"};
+    long t = opt("cut.turn=", 1);
+    struct stat st;
+    char p[32];
+    size_t i;
+
+    require(nftw(VOLUME, see, 16, FTW_PHYS) == 0, "list the volume");
+    say("ext2cut: did pulled seen\n");
+    begin(7);
+    if (strstr(cmdline, "cut.look") != NULL) {
+        check_turns(t);
+        say("ext2cut: did turn %ld checked\n", t);
+        return;
+    }
+    for (i = 0; i < sizeof(doing) / sizeof(doing[0]); i++) {
+        snprintf(p, sizeof(p), VOLUME "/%s", doing[i]);
+        require(lstat(p, &st) != 0 ? errno == ENOENT
+                                   : nftw(p, clear, 16, FTW_PHYS | FTW_DEPTH) == 0,
+                p);
+    }
+    durable = 1;
+    take_turn(t);
+    sync();
+    say("ext2cut: did pulled work\n");
+    if (strstr(cmdline, "cut.halves") != NULL)
+        half_load();
+    else
+        ops_load();
+    say("ext2cut: did pulled end\n");
+}
+
 /** Run the load called `name` if it is one of these, and return whether. */
 int forced_load(const char *name)
 {
@@ -1109,7 +1234,8 @@ int forced_load(const char *name)
     } loads[] = {{"revoke", revoke_load}, {"full", full_load},   {"largest", largest_load},
                  {"held", held_load},     {"half", half_load},   {"beside", beside_load},
                  {"tail", tail_load},     {"rest", rest_load},   {"marks", marks_load},
-                 {"calls", calls_load},   {"locks", locks_load}, {"turn", turn_load}};
+                 {"calls", calls_load},   {"locks", locks_load}, {"turn", turn_load},
+                 {"pulled", pulled_load}};
     size_t i;
 
     for (i = 0; i < sizeof(loads) / sizeof(loads[0]); i++) {

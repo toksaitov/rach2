@@ -744,7 +744,65 @@ class Stranger(Files):
         return None
 
 
-CASES = {"stranger": Stranger, "writing": Writing, "naming": Naming, "runs": Runs, "last": Last, "upon": Upon, "revoke": Revoke, "full": Full, "largest": Largest,
+# The cuts of a turn's mount that Pulled asks for.
+MOUNT_CUTS = 30
+
+
+class Pulled(Check):
+    """A turn of two systems at one volume that ends with a pulled plug: the
+    cuts of its last part, from which one is chosen that leaves the next system
+    what the turn is there to leave (`left`)."""
+
+    def __init__(self, run):
+        super().__init__(run)
+        # The zeros of Rach2's reserved blocks are there in Linux's turns too.
+        self.zeroed = "cut.fs=ext3" in run.words
+
+    def needed(self):
+        """Cuts all through the mount, which replays the journal that the other
+        system left and ends its orphans."""
+        ((seen, _),) = self.told("pulled", "seen")
+        return list(range(1, seen + 1, max(1, seen // MOUNT_CUTS)))
+
+    def left(self, state, rng):
+        """The cuts (C, F, kept) of the turn's last part, in an order drawn by
+        `rng`, that leave the volume in `state`:
+
+        commit  a transaction whole in the journal but for its commit block;
+        orphan  a removed file that was open, on the volume's list of orphans;
+        half    a truncation not at its end, whose file is on that list;
+        place   some of a checkpoint's blocks in their places and some not;
+        part    a part of the writes since the last flush, two lost at least.
+
+        Each leaves a journal that is not empty."""
+        run, history = self.run, self.run.history
+        ((begin, _),), ((end, _),) = self.told("pulled", "work"), self.told("pulled", "end")
+        flushes = [k for k, e in enumerate(run.entries) if e.flush]
+        txs = history.txs
+        cuts = set()
+        if state == "commit":
+            cuts = {tx.commit for tx in txs}
+        elif state in ("orphan", "half"):
+            for n in self.orphans(state == "half"):
+                last = txs[n + 1].commit if n + 1 < len(txs) else end
+                cuts.update(range(txs[n].commit + 1, last + 1))
+        else:
+            cuts = {k + 1 for k, e in enumerate(run.entries)
+                    if not e.flush and (state == "part" or run.metadata_write(k))}
+        cuts = sorted(c for c in cuts if begin < c <= end and self.tail(c) is not None)
+        rng.shuffle(cuts)
+        for c in cuts:
+            n = bisect.bisect_left(flushes, c)
+            f = flushes[n - 1] if n else -1
+            kept = list(range(f + 1, c))
+            if state in ("place", "part"):
+                if len(kept) < 4:
+                    continue
+                kept = sorted(rng.sample(kept[:-1], rng.randint(1, len(kept) - 3)) + kept[-1:])
+            yield c, f, kept
+
+
+CASES = {"pulled": Pulled, "stranger": Stranger, "writing": Writing, "naming": Naming, "runs": Runs, "last": Last, "upon": Upon, "revoke": Revoke, "full": Full, "largest": Largest,
          "held": Held, "half": Half, "beside": Beside, "tail": Tail, "rest": Rest,
          "marks": Marks, "calls": Calls, "locks": Locks}
 
