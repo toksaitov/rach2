@@ -285,15 +285,15 @@ static int copy_attrs(const struct vfs_ref *lower, const struct vfs_ref *upper)
     return rc;
 }
 
-/** Install the source metadata and sync the inode before publication. The
- * lower inode's lock, which the read of an attribute takes, is never taken
- * under the upper one's: both may be of one file system, which orders them
- * for its own renames. */
+/** Install the source metadata and sync the inode before publication, which
+ * fails for a write-back error of the upper file system that followed `*seen`,
+ * sampled before the copy (`vfs_wb_err_sample`). The lower inode's lock, which
+ * the read of an attribute takes, is never taken under the upper one's: both
+ * may be of one file system, which orders them for its own renames. */
 static int finish_copy(const struct vfs_ref *lower, const struct vfs_ref *upper,
-                       const struct vfs_stat *st)
+                       const struct vfs_stat *st, uint32_t *seen)
 {
     void *handle;
-    uint32_t seen = 0;
     uint32_t type = st->mode & OVL_TYPE;
     int what = VFS_SET_ATIME | VFS_SET_MTIME;
     int rc;
@@ -315,7 +315,7 @@ static int finish_copy(const struct vfs_ref *lower, const struct vfs_ref *upper,
     rc = vfs_open_node(upper->mnt, upper->node, 0, &handle);
     if (!rc) {
         vfs_node_lock(upper);
-        rc = vfs_fsync(upper->mnt, handle, &seen);
+        rc = vfs_fsync(upper->mnt, handle, seen);
         vfs_node_unlock(upper);
         vfs_release(upper->mnt, handle);
     }
@@ -332,6 +332,7 @@ static int copy_one(struct ovl_fs *fs, struct ovl_node *node, struct vfs_ref *co
     struct vfs_stat st;
     char name[OVL_TEMP_LEN];
     char *target = NULL;
+    uint32_t seen, seen_fs;
     int rc;
 
     lower.mnt = fs->layer[node->first].mnt;
@@ -360,11 +361,12 @@ static int copy_one(struct ovl_fs *fs, struct ovl_node *node, struct vfs_ref *co
     if (rc) {
         return rc;
     }
+    vfs_wb_err_sample(upper.mnt, &seen, &seen_fs);
     if ((st.mode & OVL_TYPE) == OVL_REG) {
         rc = copy_bytes(&lower, &upper, st.size);
     }
     if (!rc) {
-        rc = finish_copy(&lower, &upper, &st);
+        rc = finish_copy(&lower, &upper, &st, &seen);
     }
     if (!rc) {
         ovl_upper_hold(fs, node->parent, &parent);
