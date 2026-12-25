@@ -365,6 +365,34 @@ static void ata_settle(const struct ata_channel *ch)
 }
 
 /**
+ * Read the drive's status for one look at channel `ch`, and into `*bm` the bus
+ * master's, ATA_BM_INTR when the look is not for the end of its transfer.
+ *
+ * A read of the status register takes back the drive's interrupt request. One
+ * that came as the drive ended a transfer could take it before the bus master
+ * has noted it, and the note would never come. So until it is there the status
+ * is read from the control block, which leaves the request as it is, and the
+ * register only after it, as `ata_bmdma_port_intr` does (drivers/ata/
+ * libata-sff.c). The channel's lock is held, but at the probe.
+ */
+static uint8_t ata_look(const struct ata_channel *ch, uint8_t *bm)
+{
+    *bm = ATA_BM_INTR;
+    if (ch->moving && ch->end == ATA_END_NONE) {
+        uint8_t status = ata_io->in8(ch->ctrl);
+
+        if (status & (ATA_SR_BSY | ATA_SR_DRQ)) {
+            return status; /* not ended, or with an error, which needs no note */
+        }
+        *bm = ata_io->in8(ch->bm + ATA_BM_STATUS);
+        if (!(*bm & ATA_BM_INTR)) {
+            return status;
+        }
+    }
+    return ata_io->in8(ch->io + ATA_REG_STATUS);
+}
+
+/**
  * Read the status once and say whether a wait for `want` is over. Returns
  * 1 with `*rc` set, 0 or `-EIO`, when it is, and 0 while the drive is
  * still busy or, for a wait for data, has none yet.
@@ -386,7 +414,7 @@ static void ata_settle(const struct ata_channel *ch)
  */
 static int ata_status_done(struct ata_channel *ch, int want, int *rc)
 {
-    uint8_t status = ata_io->in8(ch->io + ATA_REG_STATUS);
+    uint8_t bm, status = ata_look(ch, &bm);
     int failed = (status & (ATA_SR_ERR | ATA_SR_DF)) != 0;
     int good = !failed && (status & ATA_SR_RDY);
 
@@ -403,8 +431,6 @@ static int ata_status_done(struct ata_channel *ch, int want, int *rc)
             return 0;
         }
         if (ch->end == ATA_END_NONE) {
-            uint8_t bm = ch->moving ? ata_io->in8(ch->bm + ATA_BM_STATUS) : ATA_BM_INTR;
-
             if (good && !(bm & (ATA_BM_INTR | ATA_BM_ERROR))) {
                 return 0;
             }

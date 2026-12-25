@@ -286,6 +286,10 @@ static uint64_t cmd_lba;
 static uint32_t sectors_left;
 static int cmd_write;
 static int bm_active, bm_intr, bm_error;
+/* The bus master notes the interrupt of a DMA only once its status is read
+   after the drive's end, and that it is due: a read of the status register
+   before then takes the request back. */
+static int intr_late, intr_due;
 /* The drive's volatile image, and the media, which a flush makes equal. */
 static uint8_t disk[SECTORS][SECTOR];
 static uint8_t durable[SECTORS][SECTOR];
@@ -404,7 +408,8 @@ static void model_advance(void)
         }
         phase = IDLE;
         bm_active = 0;
-        bm_intr = 1;
+        bm_intr = !intr_late;
+        intr_due = intr_late;
         bm_error = bm_fails;
         break;
     default:
@@ -419,9 +424,11 @@ static void model_advance(void)
  * A status read is counted, also in `too_soon` when the control block's status
  * was not read since a sector was moved, and after `answer_after` reads in a
  * busy phase, or in a running DMA when `dma_on_reads`, it moves the phase on;
- * with -1 it never does. The alternate status reads the status uncounted, the
- * bus master's status gives its active and interrupt bits, and a task-file
- * register reads back what was written.
+ * with -1 it never does. The alternate status reads the status uncounted, but
+ * moves such a DMA on too, the bus master's status gives its active and
+ * interrupt bits, and a task-file register reads back what was written. An
+ * interrupt that is due (`intr_late`) is lost by a status read and noted by a
+ * read of the bus master's status, which does not show it yet.
  */
 static uint8_t model_in8(uint16_t port)
 {
@@ -430,6 +437,7 @@ static uint8_t model_in8(uint16_t port)
 
         status_reads++;
         too_soon += unsettled;
+        intr_due = 0;
         if (answer_after >= 0 && ((status & 0x80) != 0 || (phase == DMA_RUN && dma_on_reads)) &&
             ++reads_in_phase >= answer_after) {
             model_advance();
@@ -437,11 +445,21 @@ static uint8_t model_in8(uint16_t port)
         return status;
     }
     if (port == CTRL) {
+        uint8_t status = model_status();
+
         unsettled = 0;
-        return model_status();
+        if (answer_after >= 0 && phase == DMA_RUN && dma_on_reads &&
+            ++reads_in_phase >= answer_after) {
+            model_advance();
+        }
+        return status;
     }
     if (port == BM + 2) {
-        return (uint8_t)((bm_active ? 1 : 0) | (bm_error ? 2 : 0) | (bm_intr ? 4 : 0));
+        uint8_t status = (uint8_t)((bm_active ? 1 : 0) | (bm_error ? 2 : 0) | (bm_intr ? 4 : 0));
+
+        bm_intr |= intr_due;
+        intr_due = 0;
+        return status;
     }
     if (port >= IO && port < IO + 8) {
         return cur[port - IO];
@@ -816,6 +834,7 @@ static void model_reset(int answer)
     bm_active = 0;
     bm_intr = 0;
     bm_error = bm_fails = 0;
+    intr_late = intr_due = 0;
     unsettled = too_soon = 0;
     status_reads = refused = garbage_reads = garbage_writes = commands = 0;
     dma_writes = flushes = pio_write_sectors = 0;
@@ -1556,6 +1575,53 @@ static void interrupt_after_idle(void)
     sleeper_looks();
 }
 
+/** The drive ends the owner's DMA just before a look at it. */
+static void looked_at_as_it_ends(void)
+{
+    model_advance();
+    sleeper_looks();
+}
+
+/** The drive ends the owner's DMA just before a page fault looks for the idle
+ * drive, and reads its sector. */
+static void read_as_it_ends(void)
+{
+    model_advance();
+    polled_read_while_owner_sleeps();
+}
+
+/** Check that no look at a DMA takes the drive's interrupt back before the bus
+ * master has noted it, the owner's, asleep or polling, or another caller's. */
+static void late_interrupt_rows(struct ata_drive *d)
+{
+    int rc;
+
+    model_reset(2);
+    dma_on_reads = 0;
+    intr_late = 1;
+    on_sleep = looked_at_as_it_ends;
+    rc = ata_read(&d->dev, 100, 4, owner_buf);
+    CHECK(rc == 0 && sector_is(owner_buf + 3 * SECTOR, 103),
+          "a DMA looked at as the drive ends it is done");
+
+    model_reset(2);
+    dma_on_reads = 0;
+    intr_late = 1;
+    on_sleep = read_as_it_ends;
+    rc = ata_read(&d->dev, 100, 4, owner_buf);
+    CHECK(rc == 0 && sector_is(owner_buf + 3 * SECTOR, 103) && polled_rc == 0 &&
+              sector_is(polled_buf, 200),
+          "and so is one that a page fault looks at then, and its read");
+
+    model_reset(2);
+    intr_late = 1;
+    scheduler_on = 0;
+    rc = ata_read(&d->dev, 100, 4, owner_buf);
+    CHECK(rc == 0 && sleeps == 0 && sector_is(owner_buf + 3 * SECTOR, 103),
+          "and one that its owner polls for");
+    model_reset(2);
+}
+
 /** Check that a DMA has ended well only with the bus master's word for it, and
  * that the status is read after a sector of the data port only once the drive
  * has had its 400 ns. */
@@ -1580,6 +1646,14 @@ static void ended_rows(struct ata_drive *d)
     rc = ata_write_cached(&d->dev, 100, 4, sectors);
     CHECK(rc == -EIO && sector_is(disk[100], 100),
           "and so does one with a page fault's read behind it");
+
+    model_reset(2);
+    dma_on_reads = 0;
+    bm_intr = 1; /* by the end of a command of the data port */
+    on_sleep = drive_restarts_while_asleep;
+    rc = ata_write_cached(&d->dev, 100, 4, sectors);
+    CHECK(rc == -EIO && sector_is(disk[100], 100),
+          "and so does one after an interrupt that the bus master noted before it");
 
     model_reset(2);
     dma_on_reads = 0;
@@ -1615,6 +1689,7 @@ static void later_rows(struct ata_drive *d)
     failed_read_rows(d);
     gone_rows(d);
     ended_rows(d);
+    late_interrupt_rows(d);
     wait_tick_rows(d);
     write_rate_rows(d);
     durability_rows(d);
@@ -1726,12 +1801,15 @@ int main(void)
     model_reset(-1);
     masked = 1;
     in_syscall = 0;
-    before = status_reads;
+    before = polls;
     rc = ata_read(&d->dev, 5, 1, polled_buf);
     CHECK(rc == -EIO, "a polled read of a drive that never answers is -EIO");
-    CHECK(status_reads - before == ATA_POLL_PLAIN + ATA_POLL_LIMIT + 2,
-          "the polled wait for the DMA's end reads the status its plain reads, its rounds, "
-          "and the record's, with no spin before them");
+    CHECK(polls - before == ATA_POLL_PLAIN + ATA_POLL_LIMIT + 1,
+          "the polled wait for the DMA's end looks at the drive its plain reads and its rounds, "
+          "after the look for the idle drive, with no spin before them");
+    CHECK(status_reads == 2,
+          "and reads the status register, which takes the drive's interrupt back, only for the "
+          "idle drive and for the record");
     CHECK(records == 2 && resets == 1, "a polled wait that gives up records it, and the reset");
 
     model_reset(2);
