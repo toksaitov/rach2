@@ -81,9 +81,9 @@ static struct ext2_writeback batch;
 static struct ext2_node file, other;
 static struct vfs_mount mount;
 static block_device_t device;
+static uint8_t payload[8192], result[8192];
 /* The one group's descriptor, then its byte that marks its block bitmap
  * checked (`bitmap_check`), set so that the rows' reads are the plans'. */
-static uint8_t payload[8192], result[8192];
 static struct ext2_gd_page gd_pages[3], *gd_page_of[4]; /* 189 groups at the most */
 /* The process's thread group, whose pending signals a killable wait reads. */
 static struct tgroup group;
