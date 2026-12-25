@@ -418,11 +418,18 @@ int vfs_mount_gone(const struct vfs_mount *mnt)
     return 0;
 }
 
-/** No loop cache buffer is held in these rows. */
+/* The buffers of a loop device in the model's cache: those a thread holds,
+ * those dirty that nobody holds, and what a thread does behind a detach's
+ * look at the cache, a hold and dirty blocks that come with the first answer
+ * of `bcache_invalidate` that finds none. */
+static int held, dirty, late_held, late_dirty;
+
+/** The buffers of the device that a thread holds, which only the held rows
+ * have. */
 int bcache_device_holds(block_device_t *dev)
 {
     (void)dev;
-    return 0;
+    return held;
 }
 
 /** No loop cache buffer is dirty in these rows, so that a sync is the flush of
@@ -432,14 +439,34 @@ int bcache_sync(block_device_t *dev)
     return block_flush_skips(dev) ? 0 : dev->flush(dev, NULL);
 }
 
-/** No loop cache buffer survives detach. */
+/** Drop the device's buffers, or -EBUSY while one is held or dirty; the
+ * answer that finds none brings what `held_behind_row` set to come behind
+ * it. */
 int bcache_invalidate(block_device_t *dev)
 {
     (void)dev;
+    if (held || dirty) {
+        return -EBUSY;
+    }
+    held = late_held;
+    dirty = late_dirty;
+    late_held = late_dirty = 0;
     return 0;
 }
 
-/** No physical removal occurs in these rows. */
+/** Give up the device's dirty buffers and count them; a held one stays
+ * until its holder lets it go. */
+int bcache_drop(block_device_t *dev)
+{
+    int dropped = dirty;
+
+    (void)dev;
+    dirty = 0;
+    return dropped;
+}
+
+/** The cache's farewell to a device: a buffer that a thread holds stays
+ * until its release, and no row has a dirty one then. */
 void bcache_device_gone(block_device_t *dev)
 {
     (void)dev;
@@ -473,6 +500,8 @@ static void reset(void)
           "write the adjacent file");
     mount.type = &vfs_krffs_type;
     mount.dev = &disk;
+    k_memset(&disk, 0, sizeof(disk));
+    held = dirty = late_held = late_dirty = 0;
     depth = opened = refs = active = busy = resolves = 0;
     open_error = sync_error = switch_mount = missing = mapped = map_in_sync = 0;
     file_errors = file_reported = 0;
@@ -711,6 +740,75 @@ static void failed_file_row(void)
           "failed file: the device detaches whole");
 }
 
+/**
+ * A thread of the cache holds a block of the device, on its way to write it
+ * and not yet inside the device, when the medium under the file goes. The
+ * settle and a detach by hand let the file go and keep the slot, so that no
+ * file is attached there until the block is let go: the holder's write is
+ * refused, where it would have gone into the file attached next.
+ */
+static void held_gone_row(void)
+{
+    struct file_record *blocker;
+    block_device_t *loop;
+
+    reset();
+    blocker = record_of("/blocker");
+    check(loop_attach(0, "/image", 1) == 0, "held: the image attaches");
+    loop = loop_attached_at(0);
+    held = 1;
+    loop_device_gone(&disk);
+    check(loop_control_ioctl(LOOP_CTL_GET_FREE, 0) == 1 && loops[0].used && !opened && !refs,
+          "held: a settle lets the file of a gone device go and keeps the slot of a held block");
+    check(loop_attach(0, "/blocker", 1) == -EBUSY, "held: no file is attached at the kept slot");
+    check(loop && loop->write(loop, 0, 1, payload) == -EIO, "held: the holder's write is refused");
+    check(vfs_read(&mount, blocker, output, 512, 0) == 512 && memcmp(output, replacement, 512) == 0,
+          "held: the held block is not written into another file");
+    check(loop_detach(0) == -EBUSY && loops[0].used, "held: a detach by hand keeps the slot too");
+    held = 0;
+    check(loop_control_ioctl(LOOP_CTL_GET_FREE, 0) == 0 && !loops[0].used,
+          "held: the slot is free once the block is let go");
+    check(loop_attach(0, "/blocker", 1) == 0 && loop_detach(0) == 0 && !loops[0].used,
+          "held: another file attaches there then, and detaches");
+    check(!depth && !opened && !refs && !active, "held: nothing is left of either attachment");
+}
+
+/** The same block, held when a detach by hand is the first to release the
+ * device whose medium went: the file is let go, the slot is kept and the
+ * detach answers EBUSY, and the detach after the block is let go frees it. */
+static void held_detach_row(void)
+{
+    reset();
+    check(loop_attach(0, "/image", 1) == 0, "held: the image attaches again");
+    held = 1;
+    loop_device_gone(&disk);
+    check(loop_detach(0) == -EBUSY && loops[0].used && !opened && !refs,
+          "held: a detach by hand of a gone device lets the file go and keeps the slot");
+    held = 0;
+    check(loop_detach(0) == 0 && !loops[0].used, "held: the next detach frees the slot");
+}
+
+/** A block taken, and two dirtied, behind the look at the cache of a detach
+ * of a device whose medium is there: the detach lets the file go and answers
+ * 0, gives up the dirty blocks, which have nowhere to be written, and keeps
+ * the slot until the held one is let go. */
+static void held_behind_row(void)
+{
+    reset();
+    check(loop_attach(0, "/image", 1) == 0, "held: the image attaches a third time");
+    late_held = 1;
+    late_dirty = 2;
+    check(loop_detach(0) == 0 && !loop_attached_at(0) && !opened && !refs,
+          "held: a detach that a block is taken behind lets the file go");
+    check(loops[0].used && dirty == 0,
+          "held: it keeps the slot, and gives up the blocks dirtied behind it");
+    check(loop_attach(0, "/blocker", 1) == -EBUSY, "held: no file is attached at that slot");
+    held = 0;
+    check(loop_attach(0, "/blocker", 1) == 0 && loop_detach(0) == 0 && !loops[0].used,
+          "held: the attach after the block is let go frees the slot and takes it");
+    check(!depth && !opened && !refs && !active, "held: nothing is left of the attachments");
+}
+
 /** Copy a loop ioctl's status block in, which fails: no row issues one. */
 int copy_from_user(void *dst, const void __user *src, size_t n)
 {
@@ -730,8 +828,8 @@ int copy_to_user(void __user *dst, const void *src, size_t n)
 }
 
 /** Run the relocation row, the phase and nested rows, the moved path's
- *  row, the error rows, the flush's and the failed file's, and return 1 when
- *  any check failed. */
+ *  row, the error rows, the flush's, the failed file's and the three of a
+ *  held block, and return 1 when any check failed. */
 int main(void)
 {
     relocation_row();
@@ -741,6 +839,9 @@ int main(void)
     error_rows();
     flush_row();
     failed_file_row();
+    held_gone_row();
+    held_detach_row();
+    held_behind_row();
     if (!failures) {
         printf("loop-attach-hosttest: result: pass: relocation, reuse and cleanup\n");
     }

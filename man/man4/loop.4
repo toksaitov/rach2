@@ -178,13 +178,20 @@ A detach flushes the file; a failure there is logged and does not keep the
 device attached.
 Removing a medium marks the loop devices attached to files on it as gone;
 one with a mount or a transfer in progress is released when that ends.
+A device whose file is let go while a thread still holds a block of it in
+the buffer cache keeps its number until the block is let go, so that the
+block is not written into the file attached next: an attach to that device
+and a detach of it fail with
+.Er EBUSY
+meanwhile.
 .Pp
 .Pa /proc/loop
 has one line per occupied device, giving the device, its size in bytes,
 whether it accepts writes, its write and sync counts, and the first 63
 bytes of the path used to attach it, or
 .Ql (gone)
-for a retained device whose medium was removed.
+for a retained device whose medium was removed or whose number is kept
+for a held block.
 .Sh FILES
 .Bl -tag -width /dev/loop-control
 .It Pa /dev/loop0 No through Pa /dev/loop3

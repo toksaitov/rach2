@@ -4800,6 +4800,13 @@ int bcache_invalidate(block_device_t *dev)
     return 0;
 }
 
+/** Give up nothing: the model has no cache. */
+int bcache_drop(block_device_t *dev)
+{
+    (void)dev;
+    return 0;
+}
+
 /** No buffer of a device is held. */
 int bcache_device_holds(block_device_t *dev)
 {

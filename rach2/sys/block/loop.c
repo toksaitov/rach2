@@ -39,7 +39,10 @@
  * runs with no lock held: the close may end the last mount of another loop
  * device, whose detach then runs inside this one's. A slot goes from free to
  * `used` and `attaching`, to `attached`, to `releasing`, which one thread sets
- * and which nothing but that thread's `loop_release` ends, and is free again.
+ * and which nothing but that thread's `loop_release` ends, and is free again,
+ * unless a thread still holds a buffer of the device in the cache: the slot
+ * then stays taken with no file, and the release is owed until that buffer is
+ * let go (`release_due`).
  */
 
 #include "loop.h"
@@ -94,7 +97,10 @@ struct loop_device {
      * `writes` to tell whether one was answered while it synced. */
     uint32_t writes;
     uint32_t syncs;
-    int release_due;          /* the medium went during a transfer: the last one out releases */
+    /* A release is owed, which `loop_settle` or a detach makes: the medium
+     * went, or the file is let go already and the slot is kept for a buffer
+     * of the device that a thread held then. */
+    int release_due;
     int leaving;              /* `loop_device_gone` works on it: the slot is not let go */
     char path[LOOP_PATH_MAX]; /* what it was called when it was attached */
     uint64_t ino;             /* the file's inode number, which LOOP_GET_STATUS64 reports */
@@ -441,27 +447,58 @@ static void loop_file_close(struct vfs_mount *mnt, void *node, void *handle, str
 }
 
 /**
+ * Drop the buffers the cache has of `loop`'s device, which is unpublished and
+ * has no mount: whether one stays, held by a thread or in a journal's record.
+ *
+ * A dirty buffer has nowhere left to be written and is given up, with a
+ * warning. A held one is marked to be dropped when its holder lets it go
+ * (`bcache_drop`); until then the holder may be on its way to a request of
+ * this device, a writer of the cache with the cache's write lock given up
+ * and not yet counted in flight, or between two requests of one write.
+ */
+static int loop_buffers_stay(struct loop_device *loop)
+{
+    int dropped;
+
+    if (bcache_invalidate(&loop->dev) == 0) {
+        return 0;
+    }
+    dropped = bcache_drop(&loop->dev);
+    if (dropped != 0) {
+        klog(KLOG_WARN, "loop", "loop%d: gave up %d blocks that were not written", loop->index,
+             dropped);
+    }
+    return bcache_invalidate(&loop->dev) != 0;
+}
+
+/**
  * Let go of everything the attachment holds and free the slot, whose
  * `releasing` the caller set in the hold of `loop_lock` that unpublished the
- * device with no transfer in flight. The buffers go before the slot is free: a
- * device whose file is released while the cache still has its blocks would
- * write them into a file nobody holds open, and once the slot is free the next
- * attachment's blocks are under the same device. The file is closed last.
+ * device with no transfer in flight: 1, or 0 when the slot stays taken.
+ *
+ * The buffers go before the slot is free: once it is free the next
+ * attachment's blocks are under the same device, and a thread that held a
+ * buffer of this one across the release would read or write the next
+ * attachment's file with it. So while the cache has such a buffer
+ * (`loop_buffers_stay`) the slot stays taken, with no file and the release
+ * owed (`release_due`), and the next settle or detach looks again. The file is
+ * let go in either case, since no transfer begins on a device that is not
+ * attached, and is closed last.
  */
-static void loop_release(struct loop_device *loop)
+static int loop_release(struct loop_device *loop)
 {
     struct vfs_mount *mnt;
     void *node, *handle;
     struct open_file *wres;
     uint32_t flags;
+    int stay = loop_buffers_stay(loop);
 
-    bcache_invalidate(&loop->dev);
     flags = spin_lock_irqsave(&loop_lock);
     mnt = loop->mnt;
     node = loop->node;
     handle = loop->handle;
     wres = loop->wres;
-    loop->release_due = 0;
+    loop->release_due = stay;
     loop->mnt = 0;
     loop->base = 0;
     loop->node = 0;
@@ -470,12 +507,13 @@ static void loop_release(struct loop_device *loop)
     loop->autoclear = 0;
     loop->path[0] = '\0';
     loop->releasing = 0;
-    loop->used = 0;
+    loop->used = stay;
     spin_unlock_irqrestore(&loop_lock, flags);
     if (mnt) {
         loop_file_close(mnt, node, handle, wres);
     }
     sysfs_dev_kick();
+    return !stay;
 }
 
 /**
@@ -492,8 +530,9 @@ static void loop_unclaim(struct loop_device *loop)
     spin_unlock_irqrestore(&loop_lock, flags);
 }
 
-/** Take for this thread the release that the going of the medium under `loop`
- * left owing, when nothing holds the device: whether it is the caller's. */
+/** Take for this thread the release that `loop` owes, since its medium went
+ * or a buffer of it was held when its file was let go, when nothing holds the
+ * device: whether it is the caller's. */
 static int loop_release_take(struct loop_device *loop)
 {
     uint32_t flags = spin_lock_irqsave(&loop_lock);
@@ -513,9 +552,10 @@ static int loop_release_take(struct loop_device *loop)
  * letting go of what the attachment holds takes a mount's lock and can sleep.
  * So the going only marks the device, and this releases each marked device
  * with no transfer in flight that nothing holds, once the farewell is done
- * with it (`loop_device_gone`). It runs from system calls:
- * the control node's commands and ioctls, a device's ioctls, and the reads of
- * /proc/loop and /sys/block/loopN/loop.
+ * with it (`loop_device_gone`). A slot that a release kept for a held buffer
+ * is looked at again here, and is free once the buffer is let go. It runs from
+ * system calls: the control node's commands and ioctls, a device's ioctls, and
+ * the reads of /proc/loop and /sys/block/loopN/loop.
  */
 static void loop_settle(void)
 {
@@ -523,7 +563,7 @@ static void loop_settle(void)
 
     for (i = 0; i < LOOP_DEVICES; i++) {
         if (loop_release_take(&loops[i])) {
-            loop_release(&loops[i]);
+            (void)loop_release(&loops[i]);
         }
     }
 }
@@ -533,9 +573,10 @@ static void loop_settle(void)
  * slot stays taken until it is done (`leaving`), or a detach and a new attach
  * would put another file under the device meanwhile, whose buffers the farewell
  * would then drop. A device that a thread is letting go of is unpublished with
- * its buffers written, and is left to it. `device` is marked in the first hold,
- * so that an attachment that publishes after it finds its medium gone
- * (`loop_publish`), and one that published before it is found here.
+ * its buffers written, and is left to it, and a slot kept with no file has had
+ * its farewell. `device` is marked in the first hold, so that an attachment
+ * that publishes after it finds its medium gone (`loop_publish`), and one that
+ * published before it is found here.
  */
 void loop_device_gone(block_device_t *device)
 {
@@ -546,7 +587,8 @@ void loop_device_gone(block_device_t *device)
     spin_unlock_irqrestore(&loop_lock, flags);
     for (i = 0; i < LOOP_DEVICES; i++) {
         flags = spin_lock_irqsave(&loop_lock);
-        ours = loops[i].used && !loops[i].releasing && loops[i].dev.backing == device;
+        ours =
+            loops[i].used && !loops[i].releasing && loops[i].mnt && loops[i].dev.backing == device;
         if (ours) {
             loops[i].dev.flags |= BLOCK_GONE;
             loops[i].attached = 0;
@@ -1084,6 +1126,9 @@ static int loop_detachable(const struct loop_device *loop, int clearing)
  * `loop_lock` that finds nothing on it, so a mount made while the sync slept,
  * or a transfer begun, answers `EBUSY`, and one that comes after finds no
  * device. When the medium went meanwhile, the release it owes is this caller's.
+ * A detach of a device with no file, whose medium went or whose slot a release
+ * kept for a held buffer, answers `EBUSY` while the slot is kept; one that lets
+ * the file go answers 0 though the slot is kept, since the device is detached.
  *
  * A sync that fails is logged and does not keep the device: no buffer of a
  * device without a mount is dirty, so what failed is the flush of writes whose
@@ -1126,8 +1171,11 @@ static int loop_detach_from(struct loop_device *loop, int clearing)
         spin_unlock_irqrestore(&loop_lock, flags);
     }
     if (rc == 0) {
-        klog(KLOG_INFO, "loop", "loop%d: detached", loop->index);
-        loop_release(loop);
+        if (loop_release(loop) || attached) {
+            klog(KLOG_INFO, "loop", "loop%d: detached", loop->index);
+        } else {
+            rc = -EBUSY; /* a buffer of it is held */
+        }
     }
     return rc == -ENOENT && attached ? -ENXIO : rc;
 }
