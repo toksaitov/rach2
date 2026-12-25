@@ -107,12 +107,23 @@ static void node_free(struct rcu_head *head)
     kfree(head);
 }
 
+/** Note, as the attributes of `n` go, when they last changed here: an entry
+ * asked for before that may be older than what the daemon has
+ * (`fuse_take_entry`). */
+static void attrs_end(const struct fuse_node *n)
+{
+    if (n->attr_version > n->fs->ended_version) {
+        n->fs->ended_version = n->attr_version;
+    }
+}
+
 /** End the node `n`, whose last hold has gone, under the lock: its parent,
  * whose hold is the caller's from here, or NULL. */
 static struct fuse_node *node_end(struct fuse_node *n)
 {
     struct fuse_node *parent = n->parent;
 
+    attrs_end(n);
     *n->link = n->next;
     if (n->next) {
         n->next->link = n->link;
@@ -138,7 +149,9 @@ static void node_put(struct fuse_node *n)
 static void node_renew(struct fuse_node *n)
 {
     fuse_made_drop(n);
+    attrs_end(n);
     n->attr_known = 0;
+    n->attr_version = 0;
     n->times_dirty = 0;
     fuse_cache_free(n);
 }
@@ -257,14 +270,19 @@ static int type_valid(uint32_t type)
 
 /** Convert a LOOKUP, creation or READDIRPLUS entry, of a request sent at
  * attribute count `version`, into one live node and wire hold, with the
- * node's attributes taken from it. */
+ * node's attributes taken from it. A node that had none, a new one or one kept
+ * for its failure, is asked for them again before their first use when a node
+ * whose attributes have gone was changed since the request, as by the last
+ * WRITE before a close: it may have been this file's, and with the writeback
+ * cache the size is the kernel's from then on. Linux counts its evictions for
+ * this (`evict_ctr` of struct fuse_conn). */
 int fuse_take_entry(struct vfs_mount *mnt, struct fuse_node *dir, const char *name,
                     const struct fuse_entry_out *out, uint64_t version, void **node)
 {
     struct fuse_fs *fs = dir->fs;
     struct fuse_node *n;
     uint32_t type = out->attr.mode & FUSE_MODE_TYPE;
-    int rc = 0;
+    int rc = 0, known;
 
     if (!out->nodeid) {
         return -ENOENT;
@@ -284,7 +302,11 @@ int fuse_take_entry(struct vfs_mount *mnt, struct fuse_node *dir, const char *na
         n->lookups++;
         n->removed = 0;
         n->generation = out->generation;
+        known = n->attr_known;
         rc = fuse_attr_take(n, &out->attr, out->attr_valid, out->attr_valid_nsec, version, NULL);
+        if (!known && version < fs->ended_version) {
+            n->attr_known = 0;
+        }
         if (rc == 0 && type == FUSE_MODE_DIR && n->id != FUSE_ROOT && !same_name(name, "..")) {
             rc = set_parent(mnt, n, dir, name);
         }
@@ -491,12 +513,12 @@ int fuse_attr_take(struct fuse_node *n, const struct fuse_attr *attr, uint64_t s
     if (st) {
         *st = fresh;
     }
-    if (version < n->attr_version) {
+    if (known && version < n->attr_version) {
         return 0;
     }
     attr_store(n, &fresh);
     n->attr_known = 1;
-    n->attr_until = fuse_expiry(sec, nsec);
+    n->attr_until = version < n->attr_version ? 0 : fuse_expiry(sec, nsec);
     if (known && n->type == FUSE_MODE_REG) {
         if (old.size != fresh.size) {
             fuse_cache_drop(n, fresh.size, 0);

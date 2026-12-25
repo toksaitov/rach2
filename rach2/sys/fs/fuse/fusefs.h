@@ -58,6 +58,9 @@ struct fuse_fs {
      * node changed here takes the next count, and a reply to a request
      * sent before that change does not replace its attributes. */
     uint64_t attr_version;
+    /* The latest change among the nodes whose attributes have gone, with the
+     * node or with its last holder (`fuse_take_entry`). */
+    uint64_t ended_version;
     /* The cache of names: LOOKUP's answers, a node or none, each until its
      * expiry, in buckets by directory and name and in order of use. */
     struct fuse_entry *names[FUSE_NAME_BUCKETS];
@@ -373,8 +376,9 @@ struct fuse_node *fuse_node_find(struct fuse_fs *fs, uint64_t id);
  * nanoseconds, as Linux's `fuse_change_attributes`: into `*st` when it is
  * not NULL, and into the node's cache unless the node has changed since,
  * which drops a regular file's pages that a change of its size or, with
- * FUSE_AUTO_INVAL_DATA, of its modification time leaves stale. 0, or -EIO
- * for attributes of another type or out of range.
+ * FUSE_AUTO_INVAL_DATA, of its modification time leaves stale. A node that
+ * has none takes older ones too, which its next use asks for again. 0, or
+ * -EIO for attributes of another type or out of range.
  */
 int fuse_attr_take(struct fuse_node *n, const struct fuse_attr *attr, uint64_t sec, uint32_t nsec,
                    uint64_t version, struct vfs_stat *st);

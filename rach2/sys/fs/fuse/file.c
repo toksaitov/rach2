@@ -128,7 +128,8 @@ static int open_send(struct fuse_file *f, struct fuse_node *n, int flags)
  * `fuse_finish_open` does; an open that the mode refuses is -EIO, and its
  * handle is released without a wait. With the writeback cache, the handle
  * starts at the errors an fsync has told, and one that may write joins the
- * node's writers (`fuse_wb_open`).
+ * node's writers (`fuse_wb_open`). Such a node has its attributes before that,
+ * since the size is the kernel's from the first write on.
  */
 int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
 {
@@ -137,6 +138,9 @@ int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
     int dir = n->type == FUSE_MODE_DIR, made;
     int rc = fuse_permission(n->fs);
 
+    if (rc == 0 && !n->attr_known && fuse_wb_on(n)) {
+        rc = fuse_attr_update(n);
+    }
     if (rc != 0) {
         return rc;
     }

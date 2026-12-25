@@ -1,7 +1,8 @@
 /**
  * fuse_cache_hosttest.c: what the kernel keeps over a FUSE daemon, the nodes
- * and names of rach2/sys/fs/fuse/inode.c and the pages of cache.c and
- * writeback.c, while the daemon's answers and other threads change it.
+ * and names of rach2/sys/fs/fuse/inode.c, the pages of cache.c and
+ * writeback.c, while the daemon's answers and other threads
+ * change it.
  *
  * host-deps: rach2/sys/fs/fuse/inode.c rach2/sys/fs/fuse/cache.c
  * host-deps: rach2/sys/fs/fuse/writeback.c
@@ -27,8 +28,10 @@
  * second READ. A write-back the daemon refuses is told once by the fsync of
  * each open handle, whatever inode number the daemon gives meanwhile, by that
  * of the next open when none has told it, also once nothing else holds the
- * file, unless it was removed, and by the close. A read past the last page that
- * an index names keeps none of those bytes as pages of the file's start.
+ * file, unless it was removed, and by the close. A
+ * LOOKUP that the last close of its file overtakes leaves the file no older
+ * size. A read past the last page that an index names keeps none of those bytes
+ * as pages of the file's start.
  */
 #include "fs/fuse/fusefs.h"
 #include "lib/kerrno.h"
@@ -84,6 +87,10 @@ static struct mem_shrinker *shrinker;
 /* What another thread does while the next READ is out, or before the next
  * rename returns, or NULL. */
 static void (*meanwhile)(void);
+
+/* What another thread does once the daemon has answered the next LOOKUP, and
+ * before the answer is used, or NULL. */
+static void (*overtaking)(void);
 
 static struct fuse_fs fs;
 static struct vfs_mount mnt;
@@ -227,6 +234,7 @@ int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fus
 {
     const struct fuse_setattr_in *set = args->in;
     const struct fuse_io_in *io = args->in;
+    void (*other)(void) = overtaking;
     struct fuse_attr_out attr;
     uint32_t taken[2] = {0, 0};
 
@@ -234,6 +242,10 @@ int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fus
     switch (op) {
     case FUSE_LOOKUP:
         k_memcpy(args->out, &entry, sizeof(entry));
+        overtaking = NULL;
+        if (other) {
+            other();
+        }
         return sizeof(entry);
     case FUSE_SETATTR:
         if (set->valid & FUSE_ATTR_SIZE) {
@@ -984,6 +996,41 @@ static void refused_then_expired(void)
     CHECK(!fs.kept && !fs.kept_count && !fuse_node_find(&fs, 1255), "and the rest at the unmount");
 }
 
+/** Whether nothing of the file is left here, so that the daemon has had its
+ * FORGET and may free it. */
+static int file_gone(void)
+{
+    return !fuse_node_find(&fs, FILE_ID) && !fs.kept && !fs.kept_count;
+}
+
+/** Another thread closes the file, whose bytes the daemon takes only then. */
+static void close_file(void)
+{
+    CHECK(fuse_writeback(file, &writer, 1) == 0, "the write-back of the close");
+    fuse_wb_release(&writer);
+    fuse_put(&mnt, file);
+    CHECK(file_gone(), "the last hold");
+}
+
+/** The daemon answers a LOOKUP with the file as it is before its last close,
+ * which has written it back and ended its node when the answer is used: the
+ * size is the one the close gave, and not the older one for good. */
+static void overtaken_lookup(void)
+{
+    static const char page[FUSE_PAGE];
+    struct vfs_stat st;
+
+    begin(0);
+    CHECK(fuse_wb_write(&writer, page, sizeof(page), 0) == (int32_t)sizeof(page),
+          "a write kept in its page");
+    overtaking = close_file;
+    file = look_up(root, "f", FILE_ID, 0);
+    CHECK(!overtaking && file && fuse_getattr(&mnt, file, &st) == 0 && st.size == FUSE_PAGE &&
+              file->attr.size == FUSE_PAGE,
+          "a LOOKUP that a close overtook leaves no older size");
+    fuse_put(&mnt, file);
+}
+
 /** A read across the last page that an index names, of a file longer than
  * 16 TiB: the bytes are the file's, and those past that page are kept as no
  * page of its start. */
@@ -1034,6 +1081,7 @@ int main(void)
     }
     refused_write_back();
     refused_then_expired();
+    overtaken_lookup();
     read_far();
     CHECK(kheap_host_blocks == blocks, "every block given back");
 
