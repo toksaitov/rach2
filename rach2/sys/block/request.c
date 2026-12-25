@@ -2226,7 +2226,11 @@ uint32_t block_release_tick(void)
  * since the last call, not by one a call: a late interrupt of the boot
  * processor's tick counts several ticks (`timer_own_work`, kernel.c). A
  * request taken between two calls counts only the ticks since it was taken,
- * read from the clock as `req_clock` gives it then.
+ * read from the clock as `req_clock` gives it then. The clock of a guest that
+ * stood, or whose host slept, moves on by minutes in one call, in which the
+ * device could not answer: a request's next period begins at the call that
+ * finds the last one over, so that such a call takes one period of it and not
+ * all.
  */
 void block_request_tick(void)
 {
@@ -2251,7 +2255,7 @@ void block_request_tick(void)
         }
         r->overdue++;
         if (r->overdue < req_periods(r->device)) {
-            r->deadline += req_period(r->device);
+            r->deadline = req_ticks + req_period(r->device);
             overdue++;
             continue;
         }

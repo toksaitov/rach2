@@ -798,6 +798,30 @@ static void skipped_ticks(void)
     check(block_wait_ticks() == waited + 3, "and the next call counts nothing more for it");
 }
 
+/** Check that a clock that moves on by many periods at once, as a guest's does
+ *  whose host slept, uses up one period of a request in flight and not all:
+ *  the device still has the others, each whole, to answer in. */
+static void moved_clock(void)
+{
+    struct block_request *r;
+    uint32_t gen;
+
+    check(live == 0, "no request is in flight before the clock moves");
+    lag->deadline_ticks = 4;
+    lag->deadline_limit = 4;
+    r = begin(lag, &gen);
+    skip_ticks(100);
+    check(r->state == BLOCK_REQ_IN_FLIGHT && r->overdue == 1,
+          "a clock that moves on by 25 periods at once passes one deadline");
+    advance(3);
+    check(r->state == BLOCK_REQ_IN_FLIGHT && r->overdue == 1,
+          "the next period is whole: it is not over after three ticks of four");
+    advance(8);
+    check(r->state == BLOCK_REQ_IN_FLIGHT && r->overdue == 3,
+          "the request is answerable to the last tick of its last period");
+    answer_read(r, gen);
+}
+
 static int flush_expires;
 static uint32_t flush_generation;
 
@@ -1708,6 +1732,7 @@ int main(void)
     deadline_edges(100);
     deadline_edges(0xFFFFFFF8u);
     skipped_ticks();
+    moved_clock();
     flush_deadlines();
     pool_deadline();
     kept_buffers();
