@@ -1,5 +1,6 @@
 /**
- * Check System V detach errors and metadata against a model unmapper.
+ * Check System V detach errors and metadata against a model unmapper, and the
+ * adjustments that a call's operations with SEM_UNDO make together.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/commit_none.c tests/host/compat/rcu_none.c
@@ -152,7 +153,40 @@ static void check_unchanged(void)
           "failed detach neither reaps nor releases a segment");
 }
 
-/** Run the search, error and successful-detach cases; 0 if all pass. */
+/**
+ * Two operations of one call on one semaphore, each with SEM_UNDO, are judged
+ * by the sum of their adjustments: past the bound they give ERANGE and change
+ * nothing, and within it both count. A call that must wait takes back the
+ * adjustment of the operation before the one that waits.
+ */
+static void check_adjustments(void)
+{
+    struct sem sem = {0, 0, 0, 0};
+    struct sem_set set;
+    struct sem_undo undo;
+    int16_t adj = -30000;
+    struct sembuf past[2] = {{0, 2000, SEM_UNDO}, {0, 2000, SEM_UNDO}};
+    struct sembuf within[2] = {{0, 1000, SEM_UNDO}, {0, 1000, SEM_UNDO}};
+    struct sembuf waits[2] = {{0, 100, SEM_UNDO}, {0, -5000, 0}};
+    uint32_t blocked = 0;
+
+    k_memset(&set, 0, sizeof(set));
+    k_memset(&undo, 0, sizeof(undo));
+    set.nsems = 1;
+    set.sems = &sem;
+    undo.set = &set;
+    undo.adj = &adj;
+    CHECK(sem_try(&set, past, 2, &undo, &blocked) == -ERANGE && sem.val == 0 && adj == -30000,
+          "adjustments past the bound together give ERANGE and change nothing");
+    CHECK(sem_try(&set, within, 2, &undo, &blocked) == 0 && sem.val == 2000 && adj == -32000,
+          "adjustments within the bound are both counted");
+    CHECK(sem_try(&set, waits, 2, &undo, &blocked) == 1 && blocked == 1 && sem.val == 2000 &&
+              adj == -32000,
+          "a call that must wait takes its adjustment back");
+}
+
+/** Run the search, error, successful-detach and adjustment cases; 0 if all
+ * pass. */
 int main(void)
 {
     reset();
@@ -181,9 +215,11 @@ int main(void)
     CHECK(tables[SYSV_SHM][7] == NULL && segments[1].perm.removed && shm_doomed == 0 &&
               releases == 1 && frees == 1,
           "successful detach reaps the removed segment once");
+    check_adjustments();
     if (failures) {
         return 1;
     }
-    printf("sysv-detach-hosttest: result: pass: detach errors and metadata\n");
+    printf(
+        "sysv-detach-hosttest: result: pass: detach errors and metadata, semaphore adjustments\n");
     return 0;
 }

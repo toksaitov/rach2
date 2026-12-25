@@ -1376,7 +1376,9 @@ static void sem_undo_clear(const struct sem_set *set, int num)
  * 0.
  * 0 when every one was applied; 1 when one must wait, with its index in
  * `*blocked` and nothing applied; -ERANGE for a value past SEMVMX or an
- * adjustment past SEMAEM, with nothing applied.
+ * adjustment past SEMAEM, with nothing applied. An operation with SEM_UNDO
+ * moves its adjustment in `u` with the value, so that the next one on the same
+ * semaphore is judged from the sum.
  */
 static int sem_try(struct sem_set *set, const struct sembuf *ops, uint32_t n, struct sem_undo *u,
                    uint32_t *blocked)
@@ -1386,8 +1388,9 @@ static int sem_try(struct sem_set *set, const struct sembuf *ops, uint32_t n, st
 
     for (i = 0; i < n && rc == 0; i++) {
         struct sem *s = &set->sems[ops[i].num];
+        int16_t *undo = u && (ops[i].flg & SEM_UNDO) ? &u->adj[ops[i].num] : NULL;
         int32_t v = (int32_t)s->val + ops[i].op;
-        int32_t adj = u && (ops[i].flg & SEM_UNDO) ? u->adj[ops[i].num] - ops[i].op : 0;
+        int32_t adj = undo ? *undo - ops[i].op : 0;
 
         if ((ops[i].op == 0 && s->val != 0) || v < 0) {
             *blocked = i;
@@ -1396,13 +1399,17 @@ static int sem_try(struct sem_set *set, const struct sembuf *ops, uint32_t n, st
             rc = -ERANGE;
         } else {
             s->val = (uint16_t)v;
+            if (undo) {
+                *undo = (int16_t)adj;
+            }
             continue;
         }
         break;
     }
-    while (i-- > 0) {
-        if (rc != 0) {
-            set->sems[ops[i].num].val = (uint16_t)(set->sems[ops[i].num].val - ops[i].op);
+    while (rc != 0 && i-- > 0) {
+        set->sems[ops[i].num].val = (uint16_t)(set->sems[ops[i].num].val - ops[i].op);
+        if (u && (ops[i].flg & SEM_UNDO)) {
+            u->adj[ops[i].num] = (int16_t)(u->adj[ops[i].num] + ops[i].op);
         }
     }
     return rc;
@@ -1419,17 +1426,14 @@ static int sem_changed(struct sem_set *set)
 }
 
 /** Record the success of `ops` on `set`, locked: the caller's pid on each
- * semaphore, its adjustments and the time; whether to wake (`sem_changed`). */
-static int sem_done(struct sem_set *set, const struct sembuf *ops, uint32_t n, struct sem_undo *u)
+ * semaphore and the time; whether to wake (`sem_changed`). */
+static int sem_done(struct sem_set *set, const struct sembuf *ops, uint32_t n)
 {
     uint32_t i;
     int moved = 0;
 
     for (i = 0; i < n; i++) {
         set->sems[ops[i].num].pid = (int32_t)current_proc->tgid;
-        if (u && (ops[i].flg & SEM_UNDO)) {
-            u->adj[ops[i].num] = (int16_t)(u->adj[ops[i].num] - ops[i].op);
-        }
         moved |= ops[i].op != 0;
     }
     set->otime = sysv_now();
@@ -1518,7 +1522,7 @@ static int32_t sem_wait_apply(struct sem_set *set, const struct sembuf *ops, uin
     for (;;) {
         rc = sem_try(set, ops, n, u, &blocked);
         if (rc == 0) {
-            wake = sem_done(set, ops, n, u);
+            wake = sem_done(set, ops, n);
         }
         if (rc > 0 && (ops[blocked].flg & IPC_NOWAIT)) {
             rc = -EAGAIN;
