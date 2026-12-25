@@ -329,10 +329,10 @@ struct shared {
  * by its name and an unlink of the name `t`, which is not there, the last
  * two taking the directory's lock as a change of its names does. No call of
  * the round changes a name, since Linux 6.12's ext2 writes each change of a
- * directory to the device before the call returns (fs/ext2/dir.c:440-447),
- * and so does Rach2's: a round that made and removed a file would wait for
- * the lag device twice itself. 0, or the failed call's result with `*step`
- * set.
+ * directory to the device before the call returns (fs/ext2/dir.c:440-447), and
+ * Rach2's may have to write the last one before the next: a round that made and
+ * removed a file could wait for the lag device itself. 0, or the failed call's
+ * result with `*step` set.
  */
 static long near_round(int fd, long *step)
 {
