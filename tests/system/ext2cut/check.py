@@ -231,7 +231,9 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 sys.dont_write_bytecode = True
 sys.path.insert(0, HERE)
 sys.path.insert(1, os.path.join(REPO, "tools/setup"))
+sys.path.insert(2, os.path.join(REPO, "tests/system"))
 import e2fsprogs_path  # noqa: E402  pylint: disable=wrong-import-position
+import guest_limit  # noqa: E402  pylint: disable=wrong-import-position
 import replay  # noqa: E402  pylint: disable=wrong-import-position
 
 e2fsprogs_path.add()
@@ -520,16 +522,17 @@ def talk(work, argv, patient, answers=None):
     log = os.path.join(work, "log")
     console = open(os.path.join(work, "console"), "ab")
     notes = open(os.path.join(work, "notes"), "a")
-    qemu = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT)
+    qemu = guest_limit.start(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT)
     said = []
     pending = b""
     try:
         while True:
             ready, _, _ = select.select([qemu.stdout], [], [], None if patient else SILENCE)
             if not ready:
-                raise Failed("the machine said nothing for %d s; the last line of its load: %s"
-                             % (SILENCE, said[-1] if said else "none"))
+                raise Failed("the machine said nothing for %d s; %s; the last line of its load: %s"
+                             % (SILENCE, guest_limit.stopped(qemu, os.path.join(work, "stopped")),
+                                said[-1] if said else "none"))
             chunk = os.read(qemu.stdout.fileno(), 65536)
             if not chunk:
                 break
