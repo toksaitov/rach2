@@ -536,6 +536,9 @@ Files and disks:
 | After a loss of power a file that grew later could show old bytes of its own where zeros belong | The end of the last block is made zeros before the file grows, and in a page read ahead | `ce19317778`, `8dbf2c3bad` |
 | A file closed for the last time while its volume was shut down or remounted read-only could miss its last times, size or blocks | The last closes wait until the volume's writes have ended, or are stored with them | `79a745261d`, `6918da8d5d` |
 | A file on a damaged disk from elsewhere could lose blocks that it was to keep | A cut counts the blocks it keeps right for every size | `06eb762e17`, `66632a39a1` |
+| After a loss of power a name removed before an `fsync` could be back, or a file moved into a new directory could be without a path | A removal and a new directory's name stay noted until the disk has them | `208b4591ab` |
+| After a loss of power a removed file could be gone while a name given just before it, or a directory above that name, was not there: a branch that `git gc` had packed, say | The names are counted, and a removal waits for each of them and for the directories above it | `584ae3af05`, `ab6e5b7ada` |
+| A file that grew could take in what a program had stored through a mapping behind its old end, where zeros belong | The rest of the last page is made zeros before the file grows | `68a3a7365a` |
 | A sound volume could be reported as damaged, and so be checked at the next start or become read-only | The search for a file's name goes on at a whole entry after a change of the directory | `ed7b9dfd5f` |
 | An `fsync` through an overlay could report an old error again at each call | Each open file hears of an error once | `3a6271e7dc` |
 
