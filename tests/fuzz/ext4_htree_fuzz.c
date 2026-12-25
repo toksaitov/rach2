@@ -933,8 +933,9 @@ static void volume_mount(void)
     em->mode = EXT2_MODE_RW;
     volume.flags &= ~VFS_MS_RDONLY;
     em->compat |= EXT2_COMPAT_HAS_JOURNAL | EXT2_COMPAT_DIR_INDEX;
-    em->csum.on = (int)sums;
-    em->csum.seed = crc32c(~0u, given + SB + S_UUID, 16);
+    if (sums) {
+        ext2_sums_begin(em, given + SB + S_UUID);
+    }
     memset(&journal, 0, sizeof(journal));
     memset(&tx, 0, sizeof(tx));
     em->journal = &journal;
