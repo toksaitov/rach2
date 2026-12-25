@@ -9586,7 +9586,7 @@
       "bounds": {
         "case": {
           "floor_us": 5000000,
-          "initial_us": 3600000000,
+          "initial_us": 10800000000,
           "ceiling_us": 14400000000
         },
         "gap": {
