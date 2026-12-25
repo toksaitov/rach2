@@ -29,9 +29,6 @@ extern int printf(const char *fmt, ...);
 extern int strcmp(const char *a, const char *b);
 extern char *strstr(const char *haystack, const char *needle);
 extern int vsnprintf(char *out, unsigned long size, const char *fmt, va_list ap);
-extern int fork(void);
-extern int waitpid(int pid, int *status, int options);
-extern void _exit(int status);
 
 #include "../../rach2/sys/block/nvme.h"
 #include "../../rach2/sys/block/block.h"
@@ -144,6 +141,7 @@ static struct {
     int never_ready;       /* EN set, RDY never follows */
     int fatal;             /* EN set, CFS instead of RDY */
     int stuck;             /* EN cleared, RDY stays */
+    int gone;              /* every register reads all ones */
     int ready_again;       /* a second enable comes up; 0 makes recovery fail */
     int no_active;         /* Identify CNS 2 is refused */
     int drop_io;           /* I/O commands are taken and never answered */
@@ -521,6 +519,9 @@ static void model_cc(uint32_t v)
 static uint32_t model_r32(uintptr_t base, uint32_t off)
 {
     (void)base;
+    if (m.gone) {
+        return 0xFFFFFFFFu;
+    }
     switch (off) {
     case 0x00:
         return m.mqes | (1u << 24); /* TO: 500 ms */
@@ -707,6 +708,13 @@ void pci_enable_bus_master(pci_device_t *dev)
 {
     (void)dev;
     pci_command |= PCI_CMD_BUS_MASTER;
+}
+
+/** Clear bus mastering in the command register. */
+void pci_disable_bus_master(pci_device_t *dev)
+{
+    (void)dev;
+    pci_command &= (uint16_t)~PCI_CMD_BUS_MASTER;
 }
 
 /** Set memory decoding in the command register. */
@@ -925,8 +933,12 @@ static struct {
     int status;
 } done[32];
 static unsigned ndone;
+/* The completions made while a controller that was told to stop and had not
+   stopped could still write into memory. */
+static unsigned done_unsafe;
 
-/** The block layer's completion: record it in `done`, and count it. */
+/** The block layer's completion: record it in `done`, and count it. It gives
+ *  the request's buffer back. */
 void block_request_complete(struct block_request *request, uint32_t generation, int status)
 {
     if (ndone < 32) {
@@ -935,6 +947,9 @@ void block_request_complete(struct block_request *request, uint32_t generation, 
         done[ndone].status = status;
     }
     ndone++;
+    if (m.stuck && (pci_command & PCI_CMD_BUS_MASTER)) {
+        done_unsafe++;
+    }
 }
 
 /* The disk registrations, and what the last one gave: its transport,
@@ -977,24 +992,7 @@ int diskcmd_allowed(uint8_t command)
 
 const char diskcmd_policy_banner[] = "the model's policy";
 
-/* Set in the stuck row's child, which expects the recovery's panic. */
-static int expect_panic;
-
 #include "../../rach2/sys/block/nvme.c"
-
-/** The kernel's panic: while `expect_panic`, exit 42 for the recovery's
- *  refusal with interrupts masked and no request given back; otherwise
- *  print the text and exit 43. */
-void k_panic(const char *s)
-{
-    if (expect_panic &&
-        strcmp(s, "nvme: recovery: the controller did not stop; DMA buffers still owned") == 0 &&
-        masked && ndone == 0) {
-        _exit(42);
-    }
-    printf("  panic: %s\n", s);
-    _exit(43);
-}
 
 static int fails;
 
@@ -1401,38 +1399,51 @@ static void row_timeout_beside_recovery(void)
     m.drop_io = 0;
 }
 
-/** The controller does not stop for the recovery: a panic, with interrupts
- * masked, before any request is given back, since the controller may still
- * write into its buffer. */
-static void row_stuck(void)
+/**
+ * The controller does not stop for the recovery, or has `gone` from the bus,
+ * where every register reads all ones. Its bus mastering is off before the
+ * queued request is given back; that request and the polled read end with
+ * -EIO, once each; the controller is not enabled again, and a later read, a
+ * write, a flush and a request end at once with nothing issued.
+ */
+static void row_stuck(int gone)
 {
-    int pid = fork();
-    int status = 0;
+    static struct block_request r, next;
+    block_device_t *dev;
+    unsigned was;
 
-    CHECK("the stuck row forks", pid >= 0);
-    if (pid == 0) {
-        static struct block_request r;
-        block_device_t *dev;
-
-        model_reset();
-        if (nvme_init() != 0) {
-            _exit(44);
-        }
-        nvme_start();
-        dev = &ns0()->dev;
-        r.lba = 0;
-        r.count = 1;
-        r.page = big;
-        m.drop_io = 1;
-        (void)dev->submit(dev, &r);
-        m.stuck = 1;
-        expect_panic = 1;
-        (void)dev->read(dev, 0, 1, big + 512);
-        _exit(45);
-    }
-    CHECK("the stuck child is reaped", waitpid(pid, &status, 0) == pid);
-    CHECK("a controller that will not stop is a panic before its buffers are given back",
-          status == (42 << 8));
+    model_reset();
+    CHECK("the stuck row brings a controller up", nvme_init() == 0);
+    nvme_start();
+    dev = &ns0()->dev;
+    __builtin_memset(&r, 0, sizeof(r));
+    r.count = 1;
+    r.page = big;
+    next = r;
+    ndone = done_unsafe = 0;
+    m.drop_io = 1;
+    (void)dev->submit(dev, &r);
+    m.stuck = 1;
+    m.gone = gone;
+    was = enables;
+    CHECK("a read of a controller that will not stop returns EIO",
+          dev->read(dev, 0, 1, big + 512) == -EIO && !masked);
+    CHECK("a request in flight ends with EIO once, when nothing can write into its buffer",
+          ndone == 1 && done[0].r == &r && done[0].status == -EIO && done_unsafe == 0 &&
+              !(pci_command & PCI_CMD_BUS_MASTER));
+    CHECK("the controller is out of use, not enabled again, and the log says why",
+          nvme_ctrls[0].dead && !nvme_ctrls[0].resetting && enables == was &&
+              was_logged("recovery: failed"));
+    m.drop_io = 0;
+    io_commands = 0;
+    polls = 0;
+    CHECK("a later read, write and flush return EIO at once",
+          dev->read(dev, 0, 1, big) == -EIO && dev->write(dev, 0, 1, big) == -EIO &&
+              dev->flush_now(dev) == -EIO);
+    (void)dev->submit(dev, &next);
+    CHECK("and so does a later request, with nothing issued and no slot left taken",
+          ndone == 2 && done[1].r == &next && done[1].status == -EIO && io_commands == 0 &&
+              polls == 0 && slots_free());
 }
 
 /* The requests the queued rows submit. */
@@ -1785,7 +1796,8 @@ int main(void)
     row_failed_command();
     row_timeout();
     row_timeout_beside_recovery();
-    row_stuck();
+    row_stuck(0);
+    row_stuck(1);
     row_queued();
     row_flushes();
     row_scan();
