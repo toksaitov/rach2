@@ -5,6 +5,11 @@
  * Each process works in directories of its own, and all of them list one
  * directory. Four processes that wait for nothing of each other need the time
  * of one for each call, on four processors. names-scale.sh starts it.
+ *
+ * Words on the kernel's line: `ns.rounds=N` runs each table N times and prints
+ * the median of each figure, `ns.only=TYPE` takes that type of volume alone,
+ * and `ns.profile=K` has our kernel sample itself during calls of kind K, from
+ * 0, of four processes, and leaves the samples in the volume's file `profile`.
  */
 
 #define _GNU_SOURCE
@@ -12,6 +17,7 @@
 #include <fcntl.h>
 #include <sched.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -28,15 +34,22 @@
 #define SUBDIRS 1000   /* and of mkdir and rmdir */
 #define LISTED 40      /* the files in the directory that all of them list */
 #define MODULES 32     /* at most so many modules of Linux in /m */
+#define ROUNDS 99      /* the most rounds of a table */
+#define SAMPLER "/sys/kernel/debug/profile"
 
 /* What the processes share: how many have come to the start of a kind of call,
  * how many calls failed, and each one's microseconds for a call. */
 struct shared {
     int met;
+    int sampled; /* how many have ended the kind of call that is sampled */
     int failed;
     double took[PROCESSES][8];
 };
 static struct shared *shared;
+
+/* What the kernel's line asks for. */
+static int rounds = 1, profiled = -1;
+static char only[16];
 
 static double now(void)
 {
@@ -143,14 +156,45 @@ static const struct {
 };
 #define KINDS (int)(sizeof(kinds) / sizeof(kinds[0]))
 
+/** Start the kernel's samples of itself. */
+static void sample_start(void)
+{
+    FILE *f = fopen(SAMPLER, "w");
+
+    if (!f || fputs("kernel", f) < 0 || fclose(f) != 0) {
+        printf("%s: %s\n", SAMPLER, strerror(errno));
+    }
+}
+
+/** Add the samples since `sample_start` to the volume's file `profile`. */
+static void sample_keep(void)
+{
+    FILE *from = fopen(SAMPLER, "r"), *to = fopen("/tmp/profile", "a");
+    char line[256];
+
+    while (from && to && fgets(line, sizeof(line), from)) {
+        fputs(line, to);
+    }
+    if (from) {
+        fclose(from);
+    }
+    if (to) {
+        fclose(to);
+    }
+}
+
 /** The work of process `me` of `all`: every kind begins once all are there. */
 static void work(int me, int all)
 {
     int list = open("list", O_RDONLY | O_DIRECTORY), k, i;
 
     for (k = 0; k < KINDS; k++) {
+        int sampled = k == profiled && all > 1;
         double start;
 
+        if (sampled && me == 0) {
+            sample_start();
+        }
         __sync_fetch_and_add(&shared->met, 1);
         while (__sync_fetch_and_add(&shared->met, 0) < all * (k + 1)) {
             sched_yield();
@@ -162,6 +206,15 @@ static void work(int me, int all)
             }
         }
         shared->took[me][k] = (now() - start) / kinds[k].calls;
+        if (sampled) {
+            __sync_fetch_and_add(&shared->sampled, 1);
+            while (me == 0 && __sync_fetch_and_add(&shared->sampled, 0) < all) {
+                sched_yield();
+            }
+            if (me == 0) {
+                sample_keep();
+            }
+        }
     }
 }
 
@@ -219,13 +272,53 @@ static void run(int all, double *took)
     directories(all, 0);
 }
 
+/** Copy the file `from` to `to`: 0, or -1. */
+static int copy(const char *from, const char *to)
+{
+    char bytes[65536];
+    int in = open(from, O_RDONLY), out = open(to, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    ssize_t n;
+
+    while ((n = read(in, bytes, sizeof(bytes))) > 0) {
+        if (write(out, bytes, n) != n) {
+            n = -1;
+            break;
+        }
+    }
+    close(in);
+    return close(out) == 0 && n == 0 ? 0 : -1;
+}
+
+static int larger(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+
+    return x > y ? 1 : x < y ? -1 : 0;
+}
+
+/** The median of kind `k` in the `rounds` rows of `took`. */
+static double median(double took[][KINDS], int k)
+{
+    double sorted[ROUNDS];
+    int i;
+
+    for (i = 0; i < rounds; i++) {
+        sorted[i] = took[i][k];
+    }
+    qsort(sorted, rounds, sizeof(sorted[0]), larger);
+    return sorted[rounds / 2];
+}
+
 /** Mount `dev` as `type`, measure there and print the table. */
 static void volume(const char *dev, const char *type)
 {
-    double one[KINDS], four[KINDS];
+    static double one[ROUNDS][KINDS], four[ROUNDS][KINDS];
     char path[64];
     int i;
 
+    if (only[0] && strcmp(only, type) != 0) {
+        return;
+    }
     if (mount(dev, "/mnt", type, 0, NULL) != 0 || chdir("/mnt") != 0) {
         printf("%s: %s\n", type, strerror(errno));
         return;
@@ -235,14 +328,48 @@ static void volume(const char *dev, const char *type)
         snprintf(path, sizeof(path), "list/file-%d", i);
         close(open(path, O_CREAT | O_WRONLY, 0644));
     }
-    run(1, one);
-    run(PROCESSES, four);
+    for (i = 0; i < rounds; i++) {
+        run(1, one[i]);
+        run(PROCESSES, four[i]);
+    }
     printf("%s, microseconds a call: 1 process, %d processes\n", type, PROCESSES);
     for (i = 0; i < KINDS; i++) {
-        printf("  %-20s %8.2f %8.2f\n", kinds[i].name, one[i], four[i]);
+        printf("  %-20s %8.2f %8.2f\n", kinds[i].name, median(one, i), median(four, i));
+    }
+    if (profiled >= 0 && copy("/tmp/profile", "profile") != 0) {
+        printf("profile: %s\n", strerror(errno));
     }
     if (chdir("/") != 0 || umount("/mnt") != 0) {
         printf("%s: umount: %s\n", type, strerror(errno));
+    }
+}
+
+/** Take the words `ns.` of the kernel's line. */
+static void words(void)
+{
+    char line[1024] = "", *word;
+    int fd;
+
+    mkdir("/proc", 0755);
+    mount("none", "/proc", "proc", 0, NULL);
+    fd = open("/proc/cmdline", O_RDONLY);
+    if (fd < 0 || read(fd, line, sizeof(line) - 1) < 0) {
+        printf("/proc/cmdline: %s\n", strerror(errno));
+    }
+    for (word = strtok(line, " \n"); word; word = strtok(NULL, " \n")) {
+        sscanf(word, "ns.rounds=%d", &rounds);
+        sscanf(word, "ns.profile=%d", &profiled);
+        sscanf(word, "ns.only=%15s", only);
+    }
+    rounds = rounds < 1 ? 1 : rounds > ROUNDS ? ROUNDS : rounds;
+    if (profiled >= 0) {
+        mkdir("/tmp", 0777);
+        mkdir("/sys", 0755);
+        mount("none", "/tmp", "tmpfs", 0, NULL);
+        mount("none", "/sys", "sysfs", 0, NULL);
+        if (mount("none", "/sys/kernel/debug", "debugfs", 0, NULL) != 0) {
+            printf("debugfs: %s\n", strerror(errno));
+        }
     }
 }
 
@@ -280,12 +407,13 @@ int main(void)
     }
     setvbuf(stdout, NULL, _IONBF, 0);
     shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    words();
     if (modules()) {
         volume("/dev/vda", "ext2");
         volume("/dev/vdb", "ext4");
     } else {
         volume("/dev/disk0", "ext2");
-        volume("/dev/disk1", "ext3");
+        volume("/dev/disk1", "ext4");
     }
     volume("none", "tmpfs");
     printf("names-scale: done\n");

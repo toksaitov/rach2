@@ -2581,7 +2581,8 @@ static int cmd_booted(void)
 
 /**
  * Whether the file system in the file `path` waits for e2fsck: its error bit
- * is set, as the kernel leaves one whose check at the mount met a fault, or
+ * is set, as the kernel leaves one whose check at the mount met a fault, its
+ * superblock has a wrong checksum, which a power cut in its write leaves, or
  * its journal is still to be replayed, as it stays when the replay fails. A
  * cut before the replay leaves the same mark, and the replay e2fsck then does
  * is the one the kernel would have done. Returns 0 for a file that does not
@@ -2592,7 +2593,7 @@ static int image_damaged(const char *path)
     uint8_t sb[EXTSUPER_BYTES];
 
     return volume_super(path, sb) &&
-           (extsuper_unclean(sb) & (EXTSUPER_ERRORS | EXTSUPER_JOURNAL)) != 0;
+           (extsuper_unclean(sb) & (EXTSUPER_ERRORS | EXTSUPER_JOURNAL | EXTSUPER_TORN)) != 0;
 }
 
 /**
@@ -2628,11 +2629,11 @@ static int check_image(const char *path)
  * init runs this on the fallback, after it has found no volume that recovery
  * must check, so the data partition is mounted writable on /data. A cut can
  * leave the image's own file system with a fault the kernel's check stops at,
- * which sets its error bit and mounts it read-only, or with a journal that
- * does not replay, which the kernel refuses. `e2fsck -p` mends either in the
- * file. It is done REPAIRS_MAX times between two boots that came up,
- * whatever checks of the partition came before it: a system that breaks its
- * image at each boot stays on the fallback after the second.
+ * which sets its error bit and mounts it read-only, or with a journal that does
+ * not replay or a superblock cut short, which the kernel refuses. `e2fsck -p`
+ * mends any of the three in the file. It is done REPAIRS_MAX times between two
+ * boots that came up, whatever checks of the partition came before it: a system
+ * that breaks its image at each boot stays on the fallback after the second.
  * Returns 0, or 1 when the machine is to stay, having said why unless the
  * candidate has no image or its last boot came up.
  */

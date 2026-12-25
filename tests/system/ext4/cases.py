@@ -552,6 +552,21 @@ class Upon(Files):
                 for x in reader.faults + self.whole("inner", found, cut, "/in")]
 
 
+class Tight(Upon):
+    """The same with an outer volume that gets full and a cache of fewer
+    buffers than a quarter of the journal has blocks. An eighth of them is the
+    most a transaction may have, and the load has some near it."""
+
+    def void(self):
+        history = self.run.history
+        most = max(len(tx.slots) for tx in history.txs)
+        if not 100 < most < history.sup.length // 4 // 8:
+            return "the largest transaction has %d blocks of %d" % (most, history.sup.length)
+        if not self.told("full"):
+            return "the outer volume was never full"
+        return super().void()
+
+
 class Fresh(Files):
     """Files that are written from their beginning on and that the volume
     learns of later than their writer, by fresh.c: whatever a cut leaves of
@@ -812,7 +827,7 @@ class Pulled(Check):
             yield c, f, kept
 
 
-CASES = {"pulled": Pulled, "stranger": Stranger, "writing": Writing, "naming": Naming, "runs": Runs, "last": Last, "upon": Upon, "revoke": Revoke, "full": Full, "largest": Largest,
+CASES = {"pulled": Pulled, "stranger": Stranger, "writing": Writing, "naming": Naming, "runs": Runs, "last": Last, "upon": Upon, "tight": Tight, "revoke": Revoke, "full": Full, "largest": Largest,
          "held": Held, "half": Half, "beside": Beside, "tail": Tail, "rest": Rest,
          "marks": Marks, "calls": Calls, "locks": Locks}
 

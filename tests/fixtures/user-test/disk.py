@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
 """disk.py: make the disk of the user test's QEMU half, an installed machine.
 
-Usage: python3 -I tests/fixtures/user-test/disk.py DIR [PATH...]
+Usage: python3 -I tests/fixtures/user-test/disk.py [-s SYSTEM] [-m MIB] DIR [PATH...]
 
 The disk is DIR/installed.disk, a raw image that boots by its own GRUB. It has
 the menu of a machine whose GNU root offers Xfce, with the recovery system and
 the small metal root that stands in for the GNU root as the fallback, and after
-them a data partition of DATA_MIB with the installed system build/nix/system
-on it, put there by nix/boot/stage.sh. The metal root, the data partition and
-the root image are ext4 volumes. The script starts it once and does what
-nix/Readme.md tells a person to do under "On a machine": from the metal root it
-gives the candidate the root image, boots the new system, waits for its checks
-and commits it. What that start writes is in DIR/console. The disk is made
-anew by each run, in some three minutes. Each PATH, a path of this computer's
-store, is put into the machine's with all it needs, so that prepare.sh has not
-to fetch or build it there: the systems that `nix-build
-tests/fixtures/user-test/machine/systems.nix` builds save it the programs and
-the builds of U3 and U4.
+them a data partition of DATA_MIB, or of MIB, with the installed system
+build/nix/system, or the one that the link SYSTEM leads to, put there by
+nix/boot/stage.sh. The metal root, the data partition and the root image are
+ext4 volumes, and the image has every block of its 4 GiB, as on a machine. The
+script starts it once and does what nix/Readme.md tells a person to do under
+"On a machine": from the metal root it gives the candidate the root image,
+boots the new system, waits for its checks and commits it. What that start
+writes is in DIR/console. The disk is made anew by each run, in some three
+minutes. Each PATH, a path of this computer's store, is put into the machine's
+with all it needs, so that prepare.sh has not to fetch or build it there: the
+systems that `nix-build tests/fixtures/user-test/machine/systems.nix` builds
+save it the programs and the builds of U3 and U4.
 
 It needs `make ARCH=x86_64 nix-system nix-init rach2
 build/x86_64/images/installer-test.disk build/x86_64/images/installer-root.ext4
@@ -45,7 +46,7 @@ SYSTEM = os.path.join(REPO, "build/nix/system")
 # The data partition's size, with which less than 4.6 GiB above the space
 # check's reserve is free once the programs of machine/qemu.nix are in, after a
 # collection of garbage too, so that a request for that much is refused.
-DATA_MIB = 35 * 512
+DATA_MIB = 43 * 512
 
 
 def menu(work):
@@ -98,18 +99,22 @@ def install(work, disk, system):
 
 def main(args):
     """Make the disk in the directory `args` names; returns the status."""
-    if not args or args[0].startswith("-"):
-        print("usage: disk.py DIR [PATH...]", file=sys.stderr)
+    given = {"-s": SYSTEM, "-m": str(DATA_MIB)}
+    while len(args) > 1 and args[0] in given:
+        given[args[0]] = args[1]
+        args = args[2:]
+    if not args or args[0].startswith("-") or not given["-m"].isdigit():
+        print("usage: disk.py [-s SYSTEM] [-m MIB] DIR [PATH...]", file=sys.stderr)
         return 2
     top = os.path.abspath(args[0])
     os.makedirs(top, exist_ok=True)
     disk = os.path.join(top, "installed.disk")
     work = tempfile.mkdtemp(prefix="disk.", dir=top)
     try:
-        system = os.path.realpath(SYSTEM)
+        system = os.path.realpath(given["-s"])
         more = [os.path.realpath(path) for path in args[1:]]
         made = generations.build_disk(work, {"system": system, **{path: path for path in more}},
-                                      "system", more, menu(work), "4G", DATA_MIB, "ext4")
+                                      "system", more, menu(work), "4G", int(given["-m"]), "ext4")
         install(work, made, system)
         os.replace(made, disk)
     except (generations.Failed, OSError) as e:

@@ -681,7 +681,7 @@
     },
     {
       "case_id": "host.nix-boot.faults-ext4",
-      "behavior": "volumes of ext4 with the error bit set, one of them by the running system, which meets a directory with a wrong checksum on its root image, or with a journal whose copy of a block has a wrong checksum, are mended by e2fsck with nobody there",
+      "behavior": "volumes of ext4 with the error bit set, one of them by the running system, which meets a directory with a wrong checksum on its root image, with a journal whose copy of a block has a wrong checksum, or with a superblock torn between its two sectors, are mended by e2fsck with nobody there",
       "units": ["nix/boot", "nix/activation/rach2-generation.sh", "nix-init", "bootctl", "init-recovery", "init-metal"],
       "domain": "host",
       "architectures": ["x86_64"],
@@ -689,7 +689,7 @@
       "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "debugfs", "e2fsck", "tune2fs", "sfdisk"], "features": {}},
       "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its disk, both of which the program keeps after a failure"},
       "assertions": [
-        {"assertion_id": "passed", "checks": "with the error bit set, both of the system's volumes are mounted writable and the next restart mends them through recovery's e2fsck -p, and so the metal root's; a data partition whose journal does not replay is refused and mended by recovery, a root image by the fallback's e2fsck, and a metal root is mounted read-only with noload and mended by recovery; each start after a repair runs no check, the saved files are whole, and at the end e2fsck finds nothing to mend on the three volumes", "source": "program"}
+        {"assertion_id": "passed", "checks": "with the error bit set, both of the system's volumes are mounted writable and the next restart mends them through recovery's e2fsck -p, and so the metal root's; a data partition whose journal does not replay is refused and mended by recovery, a root image by the fallback's e2fsck, and a metal root is mounted read-only with noload and mended by recovery; with the superblocks of all three torn, once with journals to replay and once without, the same ways lead back to the system; each start after a repair runs no check, the saved files are whole, and at the end e2fsck finds nothing to mend on the three volumes", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},

@@ -21,7 +21,8 @@
 #              keeps it, and replaces only an image of its own that it did
 #              not commit
 #   root       `stage`, whole or stopped in the middle, leaves nothing on the
-#              root or in /dev/shm, no mount and no loop device
+#              root or in /dev/shm, no mount and no loop device, and a new
+#              image has no hole
 #
 # Usage: sh tools/flow/test_nixstage.sh [SCRIPT] [CASE ...]
 #
@@ -167,7 +168,7 @@ EOF
 # GENERATION, as mkroot.sh makes one.
 image_file()
 {
-    { head -c 1128 /dev/zero && head -c 16 /dev/urandom && head -c 4096 /dev/zero; } > "$1" || exit 1
+    { head -c 1128 /dev/zero && head -c 16 /dev/urandom && head -c 3145728 /dev/zero; } > "$1" || exit 1
     mkdir -p "$w/fs/$(uuid "$1")/etc/rach2" &&
         echo "$2" > "$w/fs/$(uuid "$1")/etc/rach2/generation" || exit 1
 }
@@ -388,6 +389,15 @@ left()
     [ ! -s "$w/loop" ] || echo "left attached: $(cat "$w/loop")"
 }
 
+# holes: print what is wrong when the image has fewer blocks than its length
+# needs.
+holes()
+{
+    # shellcheck disable=SC2046 # the words are the image's blocks and bytes
+    set -- $(stat -c '%b %s' "$image")
+    [ $(($1 * 512)) -ge "$2" ] || echo "the image has blocks for $(($1 * 512)) of its $2 bytes"
+}
+
 # Every stop is tried on a machine that gets a new image, which `stage` mounts
 # to set its time zone, and on one whose image stays.
 case_root()
@@ -403,6 +413,7 @@ case_root()
             : > "$w/at"
             why=$(left)
             [ "$s" -eq "$([ -z "$when" ] && echo 0 || echo 143)" ] || why="stage ended with $s: $(said) $why"
+            [ -n "$why$when" ] || [ "$m" = installed ] || why=$(holes)
             [ -n "$why" ] || nixstage restore || why="restore failed: $(said)"
             [ -n "$why" ] || why=$(left)
             [ -n "$why" ] || [ "$m" = machine ] || why=$(same "$was")

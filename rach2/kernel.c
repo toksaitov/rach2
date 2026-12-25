@@ -35,6 +35,7 @@
 #include "sys/mm/thp.h"
 #include "sys/block/mbr.h"
 #include "sys/block/loop.h"
+#include "sys/fs/crc32c.h"
 #include "sys/fs/debugfs.h"
 #include "sys/lib/lockdep.h"
 #include "sys/fs/devfs.h"
@@ -2869,10 +2870,11 @@ static const struct vfs_type *ext_root_type(const char *name, const char *path)
  * mounted, -1, logged, when this kernel has no such type, or `path` is not
  * published, is claimed already, or does not mount.
  *
- * A volume whose journal does not replay is refused. With `repair` it is then
- * mounted read-only without its journal, `noload`, which is enough for init to
- * find it so and send the machine to recovery's e2fsck; without, the caller
- * has another way there.
+ * A volume whose journal does not replay is refused, and so is one whose
+ * superblock has a wrong checksum. With `repair` it is then mounted read-only
+ * with `noload`, which leaves the journal and that checksum alone and is enough
+ * for init to find it so and send the machine to recovery's e2fsck; without,
+ * the caller has another way there.
  *
  * The root reads the disk itself, as the KRFFS root does: the partition nodes
  * are on the lag wrapper for the tests, and a root that slept behind it
@@ -2883,6 +2885,7 @@ static int ext_root_mount(const char *name, block_device_t *disk, uint64_t start
 {
     const struct vfs_type *type = ext_root_type(name, path);
     struct block_device *view;
+    unsigned unclean;
     int claim, rc;
 
     if (!type) {
@@ -2897,9 +2900,13 @@ static int ext_root_mount(const char *name, block_device_t *disk, uint64_t start
     block_partition_init(&_ext_root_part, disk, start, count);
     devfs_window_alias(view, &_ext_root_part.device);
     rc = vfs_init_root(type, &_ext_root_part.device, path, claim, 0, 0);
-    if (rc != 0 && rc != -ENOMEM && repair && (extsuper_unclean(ext_sb) & EXTSUPER_JOURNAL)) {
+    unclean = extsuper_unclean(ext_sb) & (EXTSUPER_JOURNAL | EXTSUPER_TORN);
+    if (rc != 0 && rc != -ENOMEM && repair && unclean) {
         klog(KLOG_ERR, name,
-             "root: %s: refused: %d, with a journal to replay; read-only without it", path, rc);
+             (unclean & EXTSUPER_TORN)
+                 ? "root: %s: refused: %d, with a wrong checksum in its superblock; read-only"
+                 : "root: %s: refused: %d, with a journal to replay; read-only without it",
+             path, rc);
         rc = vfs_init_root(type, &_ext_root_part.device, path, claim, VFS_MS_RDONLY, "noload");
     }
     if (rc != 0) {
@@ -5114,6 +5121,9 @@ void kernel_main(const struct boot_info *boot)
     klog(KLOG_DEBUG, "boot", "Initializing system components");
 
     platform_cpu_init((uintptr_t)stack + KERNEL_STACK_SIZE);
+    if (arch_crc32c_has()) {
+        crc32c_use(arch_crc32c);
+    }
 
     fpu_init();
     block_request_init();

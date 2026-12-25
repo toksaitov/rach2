@@ -1,6 +1,6 @@
 # The journal
 
-ext3 and ext4 write each change of their metadata to a journal, a file of the volume, before they write it to its place, so that a machine that lost power finds either all of a change or none. The format is that of Linux's jbd2. `jbd2_tx.c` and `jbd2_revoke.c` join the changes of a mounted volume into transactions. `jbd2_commit.c` writes each transaction to the log, and `jbd2_checkpoint.c` brings its blocks to their places and gives its room in the log back. `jbd2_recover.c` replays such a journal at a mount: it finds the whole transactions in the log, copies their blocks to their places and marks the log empty. `crc32c.c` is the checksum the journal and ext4's metadata carry.
+ext3 and ext4 write each change of their metadata to a journal, a file of the volume, before they write it to its place, so that a machine that lost power finds either all of a change or none. The format is that of Linux's jbd2. `jbd2_tx.c` and `jbd2_revoke.c` join the changes of a mounted volume into transactions. `jbd2_commit.c` writes each transaction to the log, and `jbd2_checkpoint.c` brings its blocks to their places and gives its room in the log back. `jbd2_recover.c` replays such a journal at a mount: it finds the whole transactions in the log, copies their blocks to their places and marks the log empty. `crc32c.c` is the checksum the journal and ext4's metadata carry, by the processor's CRC32 instruction where it has one.
 
 ## Interfaces
 
@@ -180,7 +180,7 @@ The tables are pages of 4 KiB under two levels of pages of pointers, since a ker
 ## Limits
 
 * `jbd2_open` refuses blocks of more than 4 KiB, a page.
-* The checkpoint writes one buffer at a time and waits for each. What the cache has written on its own goes in runs.
+* The checkpoint writes one buffer at a time and waits for each. What the cache writes on its own, and what a replay leaves to it, goes in runs, with one request at a time on the disk where Linux keeps many in flight. That is most of the time a mount takes after a stop.
 * A journal with fast commits or asynchronous ones, with features it does not know or with more than one volume is refused whole, with the reason named, and nothing is written.
 * A journal on another device is not looked for.
 

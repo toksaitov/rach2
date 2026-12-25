@@ -125,10 +125,15 @@ one that it mounts writable as
 .Ql ext4 ,
 each in any block size and written through the journal.
 .Pp
-The kernel has no discard request and no
-.Pa /sys/fs/ext4 ,
-so nothing is discarded and every inode table is written with zeros
-when the volume is made.
+In a file
+.Nm
+first makes the whole volume a hole, which reads as zeros, so the inode
+tables take no space until they are used.
+On a disk node of the recovery system whose device cannot discard, every
+inode table is written with zeros when the volume is made, since the kernel
+has no
+.Pa /sys/fs/ext4
+by which it would promise to write them later.
 .Nm
 reads
 .Pa /proc/mounts

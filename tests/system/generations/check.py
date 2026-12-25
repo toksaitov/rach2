@@ -1128,7 +1128,9 @@ def build_disk(work, gens, first="g1", more=(), base=BASE_DISK, root="1G", size=
     and the closures of `more` in its store; returns its file. `base` is the
     disk it copies, `root` the root image's size, and `size` the data
     partition's in MiB, without which it has SPARE_MIB free. The data partition
-    and the image are of the type `kind`, and with ext4 the metal root is too."""
+    and the image are of the type `kind`. With ext4 the metal root is too, and
+    the image gets the blocks of its zeros, which it has on a machine
+    (stage.sh) and mke2fs leaves out."""
     # Nix takes no store below a symbolic link.
     data = os.path.join(os.path.realpath(work), "data-" + first)
     disk = os.path.join(work, first + ".disk")
@@ -1150,6 +1152,7 @@ def build_disk(work, gens, first="g1", more=(), base=BASE_DISK, root="1G", size=
     run("sfdisk", "-q", "-N", "5", disk, input=b"start=%d, size=%d, type=linux\n"
         % (start // 512, size * 2048))
     profile = run("sh", "-c", '. "$1" && ext_profile "$2"', "sh", EXTPROFILE, kind).split()
+    blocks = os.path.getsize(data + IMAGE) // 4096
     run("unshare", "-r", "mke2fs", "-q", "-F", *profile, "-L", "Rach2 data",
         "-E", "root_owner=0:0,offset=%d" % start, "-d", data, disk, "%dM" % size)
     subprocess.run(["chmod", "-R", "u+w", data], check=False)
@@ -1158,6 +1161,8 @@ def build_disk(work, gens, first="g1", more=(), base=BASE_DISK, root="1G", size=
         with open(METAL_ROOT, "rb") as f, open(disk, "r+b") as out:
             out.seek(metal_root(disk))
             shutil.copyfileobj(f, out)
+        run("debugfs", "-w", "-R", "fallocate %s 0 %d" % (IMAGE, blocks - 1),
+            "%s?offset=%d" % (disk, start))
     put_e2fsck(disk)
     return disk
 

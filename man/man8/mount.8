@@ -1,4 +1,4 @@
-.Dd November 10, 2026
+.Dd December 25, 2026
 .Dt MOUNT 8
 .Os
 .Sh NAME
@@ -88,6 +88,10 @@ first, and so writes to the device, with
 too.
 .Fl o Cm ro,noload
 looks at a volume and changes nothing.
+Without
+.Fl t
+the kernel is asked for ext4, ext3 and ext2 in this order, so a disk that
+Linux made needs no type named.
 .Pp
 The kernel honours or records only
 .Ql ro ,
@@ -97,9 +101,19 @@ The kernel honours or records only
 .Ql noatime ,
 .Ql nodiratime ,
 .Ql relatime ,
+.Ql nosymfollow ,
+.Ql sync ,
+.Ql dirsync
 and
 .Ql silent
-flags.
+flags,
+and the options of the file system itself, such as
+.Ql noload
+and
+.Ql errors=remount-ro
+of ext2, ext3 and ext4, which
+.Xr mount 2
+lists.
 .Ql remount
 changes those flags on a mount, as
 .Xr mount 2
@@ -138,13 +152,16 @@ records each mount with six fields in fstab format, its options
 or
 .Ql rw
 and whichever of
+.Ql sync ,
+.Ql dirsync ,
 .Ql nosuid ,
 .Ql nodev ,
 .Ql noexec ,
 .Ql noatime ,
-.Ql nodiratime
-and
+.Ql nodiratime ,
 .Ql relatime
+and
+.Ql nosymfollow
 are set;
 .Ql silent
 and the file system's own options are not shown.
@@ -193,6 +210,7 @@ mount only file systems with the specified option.
 Specify mount options.
 BusyBox recognizes
 .Ql sync ,
+.Ql dirsync ,
 .Ql async ,
 .Ql atime ,
 .Ql noatime ,
@@ -200,6 +218,8 @@ BusyBox recognizes
 .Ql nodiratime ,
 .Ql relatime ,
 .Ql norelatime ,
+.Ql strictatime ,
+.Ql nosymfollow ,
 .Ql dev ,
 .Ql nodev ,
 .Ql exec ,
@@ -233,6 +253,10 @@ Current mounts and their options.
 .Sh EXAMPLES
 .Dl mount -t vfat /dev/disk0p1 /mnt
 .Dl umount /mnt
+A disk that Linux made, ext2, ext3 or ext4, and the same without a change to
+it:
+.Dl mount /dev/disk1p1 /mnt
+.Dl mount -t ext4 -o ro,noload /dev/disk1p1 /mnt
 After attaching an ext2 image to loop device 0:
 .Dl mount -t ext2 /dev/loop0 /mnt
 .Dl umount /mnt

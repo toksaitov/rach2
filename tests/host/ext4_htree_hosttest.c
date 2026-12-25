@@ -18,7 +18,7 @@
  * host-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
  * host-deps: rach2/sys/fs/ext2_path.c rach2/sys/fs/ext2_super.c
  * host-deps: rach2/sys/fs/ext2_journal.c rach2/sys/fs/jbd2_recover.c
- * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_none.c
+ * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_one.c
  * host-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
  * host-deps: rach2/sys/fs/ext2_orphan.c rach2/sys/fs/crc32c.c
  * host-deps: rach2/sys/fs/ext4_extents.c rach2/sys/fs/ext4_htree.c
@@ -57,6 +57,7 @@
 #include "../../rach2/sys/fs/jbd2.h"
 #include "../../rach2/sys/proc/tgroup.h"
 #include "command_host.h"
+#include "ext2_journal_model.h"
 #include "fixdir_host.h"
 
 extern int printf(const char *fmt, ...);
@@ -849,7 +850,7 @@ static void volume_mount(const char *name)
         if (bcache_journal(&dev, wrote, 0) != 0) {
             k_panic("no journal");
         }
-        em->journal = &journal;
+        ext2_journal_model(em, &journal);
         em->compat = compat;
     }
     wr32(disk + SB + 92, compat);
@@ -892,7 +893,7 @@ static void volume_drop(void)
             special[i] = 0;
         }
     }
-    em->journal = 0;
+    ext2_journal_model(em, 0);
     if (bcache_journal(&dev, 0, 0) != 0) {
         k_panic("the journal did not go");
     }

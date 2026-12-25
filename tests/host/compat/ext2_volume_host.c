@@ -874,10 +874,10 @@ int volume_mount(const uint8_t *v, int end)
     }
     em = mnt.priv;
     if (em->mode != EXT2_MODE_RW) {
-        em->mode = EXT2_MODE_RW; /* blocks of 1 KiB, and checksums */
+        em->mode = EXT2_MODE_RW; /* ext4 without a journal is only read */
         mnt.flags &= ~VFS_MS_RDONLY;
     }
-    em->journal = &journal;
+    ext2_journal_model(em, &journal);
     heap_left = fault_heap;
     heap_asked = 0;
     reads_left = fault_read;
@@ -894,7 +894,7 @@ int volume_mount(const uint8_t *v, int end)
 void volume_unmount(void)
 {
     ext2_orphan_close(em);
-    em->journal = 0;
+    ext2_journal_model(em, 0);
     (void)OPS->prepare_unmount(&mnt);
     OPS->put(&mnt, mnt.root);
     OPS->unmount(&mnt);

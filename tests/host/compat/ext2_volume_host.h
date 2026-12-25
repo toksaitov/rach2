@@ -13,6 +13,7 @@
  * copied there.
  */
 #include "../../../rach2/sys/fs/ext2_internal.h"
+#include "ext2_journal_model.h"
 
 extern int printf(const char *fmt, ...);
 extern int snprintf(char *s, unsigned long n, const char *fmt, ...);
@@ -184,7 +185,7 @@ uint8_t *volume_make(int block, const char *features, int file, int mib);
 uint32_t slow_crc(uint32_t crc, const uint8_t *p, uint32_t len);
 
 /* The mount, its driver's part, and the journal, whose address alone counts:
- * a row that puts 0 in `em->journal` has a volume without one. */
+ * a row gives it to the mount or takes it away with `ext2_journal_model`. */
 extern struct vfs_mount mnt;
 extern struct ext2_mount *em;
 extern struct jbd2 journal;

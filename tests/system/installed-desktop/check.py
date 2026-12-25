@@ -559,6 +559,31 @@ def case_languages(m):
     want("the file", m.root("cat /home/test/" + KYRGYZ_NAME), TYPED)
 
 
+def case_full(m):
+    """A text saved over its file on a full volume leaves the file as it was,
+    and is written once there is room."""
+    m.start()
+    m.run("login")
+    m.settled()
+    # A file whose group its user may not give is written in its place.
+    m.root("mkdir /home/test/full && mount -t tmpfs -o size=1M tmpfs /home/test/full && "
+           "cd /home/test/full && echo before > note.txt && chown -R test:users . && "
+           "{ dd if=/dev/zero of=rest bs=4k 2> /dev/null; [ -s rest ]; }")
+    m.run("app", "mousepad", "/home/test/full/note.txt")
+    m.window("note.txt")
+    m.run("type", "after ")
+    m.run("keys", "ctrl+s")
+    # The message's window has the program's name alone for its title.
+    m.window(": Mousepad$")
+    want("the file and its neighbours after the save that failed",
+         m.root("cd /home/test/full && cat note.txt && ls -A"), "before\nnote.txt\nrest")
+    m.root("rm /home/test/full/rest")
+    m.run("keys", "esc")
+    m.closed(": Mousepad$")
+    m.run("keys", "ctrl+s")
+    m.until("grep -qx 'after before' /home/test/full/note.txt")
+
+
 def case_accounts(m):
     """Two accounts have a session each; the devices and the keys are the one
     in front's, and the login window leads back to a session behind it."""

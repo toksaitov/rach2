@@ -94,7 +94,7 @@ struct bbuf {
     volatile uint32_t readers;  /* those who read it in place (`bcache_share`),
                                  * marked for the last (bcache.c, `shared`) */
     uint64_t releases;          /* holds ended, under cache_spin; kept across reuse */
-    uint32_t stamp;             /* last release, for least-recently-released */
+    uint32_t stamp;             /* the number of its last move to the end of the release order */
     int waiters;                /* processes waiting for the hold to end or for a turn,
                                  * woken or not */
     struct buffer_wait *turns;  /* the last on its queue of turns (bcache.c, The turns),

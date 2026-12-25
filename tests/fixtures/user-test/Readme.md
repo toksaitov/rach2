@@ -1,6 +1,6 @@
 # The user test's files
 
-What the testers of a release's user test carry to the machine, as the test's plan under `dev-log/` says: one small project for each development tool, a container that counts visits, six changes of the system, a note to attach to a message, two lines to type, and a video that `make.sh` makes. `prepare.sh` puts them there and makes the rest of the machine ready. Each project adds up the same bill, 5, 12 and 25, and prints 42, so that a tester who changes 25 to 26 and sees 43 has seen the edit, the build and the run.
+What the testers of a release's user test carry to the machine, as the test's plan under `dev-log/` says: one small project for each development tool, a container that counts visits, six changes of the system, a note to attach to a message, two lines to type, and a video that `make.sh` makes. `prepare.sh` puts them there and makes the rest of the machine ready, and `disk.py`, `qemu.sh` and `ext4.sh` make the machines that QEMU runs. Each project adds up the same bill, 5, 12 and 25, and prints 42, so that a tester who changes 25 to 26 and sees 43 has seen the edit, the build and the run.
 
 ## Use
 
@@ -20,11 +20,15 @@ On Rach2 the machine is an installed one in QEMU, whose disk `disk.py` makes:
 
     python3 -I tests/fixtures/user-test/disk.py DIR [PATH...]
 
-DIR/installed.disk has GRUB's menu, the recovery system, the small root as the fallback, and a data partition of 17.5 GiB with the system of `make nix-system`, started once, judged and kept. Each PATH is a path of this computer's store that the machine is to have too, so that it has not to download or build it: `nix-build tests/fixtures/user-test/machine/systems.nix` makes the system with the half's programs and those of U3 and U4. `tests/system/installed-desktop/run.sh` starts such a disk when `RACH2_DESKTOP_INSTALLED` names it. The test's plan gives the commands in their order.
+`-s SYSTEM` puts another system than `make nix-system`'s on it, and `-m MIB` gives its data partition another size. DIR/installed.disk has GRUB's menu, the recovery system, the small root as the fallback, and a data partition of 21.5 GiB with the system of `make nix-system`, started once, judged and kept. Each PATH is a path of this computer's store that the machine is to have too, so that it has not to download or build it: `nix-build tests/fixtures/user-test/machine/systems.nix` makes the system with the half's programs and those of U3 and U4. `tests/system/installed-desktop/run.sh` starts such a disk when `RACH2_DESKTOP_INSTALLED` names it. The test's plan gives the commands in their order.
 
     sh tests/fixtures/user-test/qemu.sh make|start|prepare
 
 does all of that for the QEMU half, in `build/user-test/machine`: it builds what the disk needs, makes it with a second disk whose one partition is the swap area labelled `swap` that `nix/memory` names, as the Lenovo has, starts the machine with both and with the forwards of the plan's scenarios, and prepares it with `prepare.sh qemu`. Its other commands keep pictures of the machine's screen under `build/user-test/ROUND/qemu`, time SSH logins every 2 s, start the machine with a later kernel, and use its remote desktop from the host by FreeRDP's client on a screen of its own, with keys, pictures and `rdp-measure`. The header of the script has the rest.
+
+    sh tests/fixtures/user-test/ext4.sh make|take DIR|start|prepare
+
+does the same for the user test of ext4, which has three machines of its own: the installed system on ext4 with a USB port, a second one with an empty disk and the install stick, and a small Linux, `linux/`, that writes four USB disks of ext2, ext3 and ext4 and reads them back after Rach2 wrote to them. Its other commands plug and unplug the disks, pull either machine's plug, work both screens and keep the pictures under `build/user-test/ROUND/ext4`. The header of the script has the rest.
 
     python3 -I tests/fixtures/user-test/switch.py [-l LINUX | -k KERNEL] [-p] DIR DISK
 
@@ -47,7 +51,7 @@ times U3's switch, GNOME Mines added to the system, on a fresh overlay of DISK i
 | `note.txt` | Telegram, Slack, ChatGPT, Claude | a harmless file to attach |
 | `text.utf8` | the keyboards, LibreOffice | a line of Kyrgyz, with its three letters that Russian lacks, and one of Russian, to type |
 
-`machine/` is not in OUT. `qemu.nix` lists the programs of its half, with the Lenovo's memory settings, and `lenovo.nix` takes the system that a release installs on the Lenovo, `nix/system/lenovo.nix`; `prepare.sh` adds them to the machine's configuration, `systems.nix` makes the systems that QEMU's half switches to on the tester's side, and `reference.nix` gives the Linux reference what it lacks of an installed system: the login window at boot, `/data`, and a configuration in `/etc/nixos`.
+`machine/` and `linux/` are not in OUT. `ext4.nix` gives the system of the ext4 test what the Lenovo's has for removable disks, and `qemu.nix` lists the programs of its half, with the Lenovo's memory settings, and `lenovo.nix` takes the system that a release installs on the Lenovo, `nix/system/lenovo.nix`; `prepare.sh` adds them to the machine's configuration, `systems.nix` makes the systems that QEMU's half switches to on the tester's side, and `reference.nix` gives the Linux reference what it lacks of an installed system: the login window at boot, `/data`, and a configuration in `/etc/nixos`.
 
 ## Tests
 

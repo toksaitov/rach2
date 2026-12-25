@@ -1,4 +1,4 @@
-.Dd December 17, 2026
+.Dd December 25, 2026
 .Dt E2FSCK 8
 .Os
 .Sh NAME
@@ -75,6 +75,22 @@ are mutually exclusive.
 Without one of these modes,
 .Nm
 requires a terminal for interactive repairs.
+.Pp
+On a volume with
+.Ql metadata_csum ,
+a power cut in the middle of the superblock's write can leave a wrong
+checksum on a superblock that is right.
+.Nm
+takes such a superblock when the group descriptors, the root's inode and the
+first backup agree with it, or on a volume of one group, which has no backup,
+the size of the device, gives it its checksum again and checks the whole
+volume, with
+.Fl p
+too:
+.Dl Superblock checksum is wrong, as after a write of it that was cut short.
+Without this port's patch
+.Fl p
+ends with status 8 there, and the other modes go on from a backup.
 .Ss Use by recovery programs
 When the boot line includes
 .Ql rach2.fsck ,
@@ -160,7 +176,8 @@ An option's argument follows an equals sign.
 Require extended attribute block version 1 or 2; the default is 2.
 .It Ql journal_only
 Replay the journal if needed, without further checks or repairs.
-An ext2 volume has no journal.
+An ext2 volume has no journal; on one of ext3 or ext4 this is what a mount
+does first.
 .It Ql fragcheck
 Report discontiguous file blocks during pass 1.
 .It Ql discard
@@ -172,10 +189,16 @@ Do not discard free blocks or unused inode blocks.
 This is the default.
 .It Ql no_optimize_extents
 Do not offer to reduce the width or depth of extent trees.
+Rach2's
+.Pa /etc/e2fsck.conf
+sets this: a tree that would fit in fewer blocks, as writes into a file
+reserved whole leave it, is no fault.
+A damaged tree is mended all the same.
 .It Ql optimize_extents
 Offer to reduce the width or depth of extent trees.
-This is the default unless changed in
-.Pa /etc/e2fsck.conf .
+This is the default where no
+.Pa /etc/e2fsck.conf
+sets the other, which this option does not undo.
 .It Ql inode_count_fullmap
 Use additional memory to speed checks of file systems with many hard
 links.
@@ -215,6 +238,18 @@ simulate the required allocation and return a nonzero status if it fails.
 .El
 .It Fl f
 Check even a file system marked clean.
+Without
+.Fl n ,
+on a volume with the feature
+.Ql dir_index ,
+this also gives an index to each directory of three blocks or more that has
+none.
+It asks nothing for that.
+Without
+.Fl p
+it then says
+.Ql FILE SYSTEM WAS MODIFIED ,
+and the status of a volume without a fault is still 0.
 .It Fl F
 Flush the device's buffer cache before checking; on Rach2 the flush
 request answers
@@ -289,7 +324,9 @@ The recovery image and the GNU root have one that lets
 .Fl p
 mend what a power cut leaves, as
 .Fl p
-above describes.
+above describes, and keeps
+.Fl f
+from asking whether to optimize a sound extent tree.
 .El
 .Sh EXIT STATUS
 The exit status is the sum of the applicable values:

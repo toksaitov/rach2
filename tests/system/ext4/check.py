@@ -13,7 +13,8 @@ volume clean, and cuts.py cuts the log and judges each cut.
 The volumes have the features that mke2fs gives ext3 and ext4 by default, with
 blocks of 4 KiB, or of 1 or 2 KiB in a case whose name ends in -1k or -2k,
 inodes of 256 bytes and a journal of 1024 blocks, the smallest, so that a load
-of a few seconds fills it and goes round it.
+of a few seconds fills it and goes round it. Those of the load `tight` alone are
+larger, with journals of 7168 blocks.
 
 Usage: python3 -I tests/system/ext4/check.py --list
        python3 -I tests/system/ext4/check.py [--keep] [--patient]
@@ -26,28 +27,28 @@ finds each of the faults that journal.py and cuts.py can build in: the log of
 the load that forces a fault must pass without it and fail with it; or
 rach2-FS-fails-KIND, in which the disk fails one request of that kind of
 disk.py's under a writer, who must be told, must write nothing in place from
-then on and must keep each file it had synced, and without its -KIND stands
-for them all; or rach2-FS-mounts, in which it fails one request after the
-other of the mounts of a volume that was cut, and of their ends; or FS-turns,
-FS being ext2 too, in which Linux and Rach2 write one volume TURNS times each,
-one after the other: each checks what is there before it changes it, and after
-each the host reads every file and e2fsck -fn is clean; or FS-pulled, FS
-being ext3 or ext4, in which they do so and each turn ends with a pulled plug,
-so that each replays the journal of the other: what it then finds must be what
-e2fsprogs' replay of the same cut leaves; or FS-trees and
-rach2-FS-trees, in which Linux or Rach2 fills, cuts and empties the volumes of
-trees.py, or those that --only names, and both must see the same on them each
-time, FS-crowd, with a directory of 65,301 others, and FS-wide, on a volume of
-20 TiB; or rach2-ext4-damage, in which Rach2 mounts, reads and writes the
-volumes of damage.py, each broken in one place, or those that --only names. A
-name without its file system, as runtime or rach2-runtime, is the case on ext3
-and then on ext4. A case works in a directory of the host's memory, /dev/shm,
-as ../ext2cut/check.py does; `room` says how much it may take, and a case for
-which the memory has no room fails before it starts. Each case prints `ext4:
-CASE: pass` or `ext4: CASE: fail: WHY`, and the status is 0 when all passed.
-The directory of a failed case is moved to TMPDIR and kept, with the log, the
-volumes, the notes and the console, from which `cuts.py --seed S DIR` cuts
-again.
+then on and must keep each file it had synced, where Linux, which mounts what
+the failure left, finds them too, and without its -KIND stands for them all; or
+rach2-FS-mounts, in which it fails one request after the other of the mounts of
+a volume that was cut, and of their ends; or FS-turns, FS being ext2 too, in
+which Linux and Rach2 write one volume TURNS times each, one after the other:
+each checks what is there before it changes it, and after each the host reads
+every file and e2fsck -fn is clean; or FS-pulled, FS being ext3 or ext4, in
+which they do so and each turn ends with a pulled plug, so that each replays
+the journal of the other: what it then finds must be what e2fsprogs' replay of
+the same cut leaves; or FS-trees and rach2-FS-trees, in which Linux or Rach2
+fills, cuts and empties the volumes of trees.py, or those that --only names,
+and both must see the same on them each time, FS-crowd, with a directory of
+65,301 others, and FS-wide, on a volume of 20 TiB; or rach2-ext4-damage, in
+which Rach2 mounts, reads and writes the volumes of damage.py, each broken in
+one place, or those that --only names. A name without its file system, as
+runtime or rach2-runtime, is the case on ext3 and then on ext4. A case works in
+a directory of the host's memory, /dev/shm, as ../ext2cut/check.py does; `room`
+says how much it may take, and a case for which the memory has no room fails
+before it starts. Each case prints `ext4: CASE: pass` or `ext4: CASE: fail:
+WHY`, and the status is 0 when all passed. The directory of a failed case is
+moved to TMPDIR and kept, with the log, the volumes, the notes and the console,
+from which `cuts.py --seed S DIR` cuts again.
 
 A run whose log does not show what its case forces is made again, TRIES in all.
 A load is cut at up to 1000 points, `runtime` at 6000, one on small blocks at
@@ -62,8 +63,8 @@ in which the faults are built.
 lock checker's kernel, of `make rach2-lockdep`, a case fails for each report.
 
 It needs `make ARCH=x86_64 build/x86_64/ext4/linux/initrd
-build/x86_64/ext4/replay`, and where Rach2 writes Rach2's kernel, or that of
---kernel, and the image of the ext2cut suite.
+build/x86_64/ext4/replay`, and Rach2's kernel, or that of --kernel, and the
+image of the ext2cut suite.
 """
 
 import os
@@ -126,7 +127,7 @@ FEATURES = {
 # disk writes that many KiB in a second, so that a load can do something while
 # it writes.
 SHAPE = {"memory": 256, "cpus": 2, "mib": VOLUME_MIB, "block": 4096, "git": 0, "strict": 0,
-         "old": 0, "inner": 0, "slow": 0, "cuts": 1000}
+         "old": 0, "inner": 0, "slow": 0, "cuts": 1000, "journal": JOURNAL}
 STRICT = "nodelalloc,dioread_lock"
 OLD = (b"the bytes of a file that was removed long ago\n" * 90)[:4096]
 
@@ -163,6 +164,9 @@ LOADS = {
     # Those of saves.c.
     "last": ("cut.load=last cut.rounds=5", {"strict": 1}),
     "upon": ("cut.load=upon cut.spare=1024 cut.taken=1000", {"inner": 20, "memory": 96, "cuts": 300}),
+    # A quarter of its journals is more blocks than the cache has buffers.
+    "tight": ("cut.load=tight cut.rounds=8 cut.spare=1024 cut.taken=1000",
+              {"mib": 112, "inner": 60, "journal": 7168, "memory": 64, "cuts": 300}),
     # Those of fresh.c.
     "writing": ("cut.load=writing", {}),
     "naming": ("cut.load=naming", {"cuts": 2000}),
@@ -171,7 +175,7 @@ LOADS = {
     # Those of ops.c with memory short.
     "ops-pressure": (OPS + " cut.spare=1024 cut.taken=1000 cut.flusher", {"memory": 96}),
 }
-OURS = ("upon", "ops-pressure", "writing", "naming", "runs", "stranger")
+OURS = ("upon", "tight", "ops-pressure", "writing", "naming", "runs", "stranger")
 # Those of them that need a file with an extent tree.
 TREES = ("writing", "naming", "runs")
 # The bytes of a block that the end of a case's name asks for, where they are
@@ -206,8 +210,9 @@ TRIES = 4
 # The most cuts of a volume with a fault built in, which some dozen show.
 FAULT_CUTS = 300
 # The volumes a process of cuts.py has at once: the cut, its three replays and
-# the end of one that is cut; and those that wait for Linux, its MOUNTS.
-VOLUMES, WAITING = 5, 8
+# the end of one that is cut; and those that wait for Linux and for Rach2, its
+# MOUNTS each.
+VOLUMES, WAITING = 5, 16
 LINUX = "build/x86_64/ext4/linux"
 REPLAY = "build/x86_64/ext4/replay"
 RACH2 = ("rach2/kernel", "images/ext2cut-test.krffs")
@@ -220,10 +225,11 @@ def make_volume(path, fs, shape):
             "-O", FEATURES[fs], "-m", "0", "-E",
             "hash_seed=%s,root_owner=0:0,lazy_itable_init=0,lazy_journal_init=0" % UUID]
     if fs != "ext2":
-        argv += ["-J", "size=%d" % (JOURNAL * block >> 20)]
+        argv += ["-J", "size=%d" % (shape["journal"] * block >> 20)]
     ext2cut.run(argv + [path, "%dM" % shape["mib"]])
     if shape["inner"]:
-        make_volume(path + ".in", fs, dict(SHAPE, mib=shape["inner"], block=block, old=1))
+        make_volume(path + ".in", fs, dict(SHAPE, mib=shape["inner"], block=block, old=1,
+                                           journal=shape["journal"]))
         ext2cut.run(["debugfs", "-w", "-R", "write %s.in inner.img" % path, path])
         os.unlink(path + ".in")
     if shape["old"]:
@@ -350,8 +356,7 @@ def judge(work, how, cuts, fault=None):
     if fault:
         argv += ["--fault", fault]
     else:
-        argv += ["--linux", os.path.join(how["guest"], "vmlinuz"),
-                 os.path.join(how["guest"], "initrd")]
+        argv += ["--linux"] + how["linux"] + ["--rach2", how["qemu"]] + how["rach2"]
     if how["patient"]:
         argv += ["--patient"]
     # Its own group, so that an end of this script ends its pool too.
@@ -420,15 +425,28 @@ def lost(path, files):
     return "%d faults, the first: %s" % (len(faults), faults[0]) if faults else None
 
 
+def found_by_linux(work, how, fs, path, files):
+    """Have Linux mount the volume at `path`, which a journal left that was
+    aborted, and unmount it; raise Failed unless it has `files` then."""
+    said = boot_trees(work, how, "linux", "quiet cut.linux cut.check cut.disks=1 cut.fs=" + fs,
+                      [path])
+    if not any(line.endswith(": mounted writable") for line in said):
+        raise Failed("Linux does not mount what the failure left: %s" % said)
+    why = lost(path, files)
+    if why:
+        raise Failed("after Linux's mount of what the failure left: " + why)
+    print("  ext4: Linux finds the %d files synced before the failure" % len(files), flush=True)
+
+
 def run_fails(name, work, how):
     """Run the case `name`, whose disk fails one request, in the directory
     `work`; raise Failed on a fault."""
     writer, fs, load = parts(name)
     kind = load[len("fails-"):]
-    path = os.path.join(work, "disk.img")
+    path, after = os.path.join(work, "disk.img"), os.path.join(work, "after.img")
     make_volume(path, fs, dict(SHAPE, old=1))
     with open(path, "rb") as f:
-        disk = failing.Disk(path, volume.Volume(f.read()))
+        disk = failing.Disk(path, volume.Volume(f.read()), after)
     words = "cut.load=broken cut.fail=%s cut.after=%d cut.fs=%s cut.seed=%d%s%s" \
         % (kind, FAILS[kind], fs, how["seed"], " quiet cut.linux" if writer == "linux" else "",
            how["words"])
@@ -450,6 +468,9 @@ def run_fails(name, work, how):
     if kind not in ("head", "gone") and \
             "flush" not in behind[behind.index("head") if "head" in behind else len(behind):]:
         raise Failed("the error was not noted in the journal and flushed")
+    # The last file is one made after the failure, when the disk works again.
+    before = list(files.items())[:None if kind == "gone" else -1]
+    found_by_linux(work, how, fs, after, dict(before))
     if kind == "gone":
         ext2cut.run(["e2fsck", "-y", "-E", "journal_only", path])
     why = lost(path, files)
@@ -591,7 +612,7 @@ def pull(work, how, state, seed, target):
     for c, f, kept in run.check.left(state, random.Random(seed)):
         judge_ = cuts.Judge(run, os.path.join(work, "part.0"),
                             cuts.How(None if how["replay"] == "model" else how["replay"],
-                                     None, None))
+                                     None, {}))
         try:
             judge_.advance(f)
             faults = judge_.judge(kept, c, deep=True)
@@ -791,9 +812,7 @@ def main(argv):
     build, how["qemu"] = ext2cut.ARCHES[how["arch"]]
     how["rach2"] = [os.path.join(REPO, build, part) for part in RACH2]
     how["rach2"][0] = how["kernel"] or how["rach2"][0]
-    ours = any(a.startswith("rach2-") or a.endswith(("-turns", "-pulled") + trees.CASES) for a in args)
-    for path in how["linux"] + (how["rach2"] if ours else []) \
-            + ([how["replay"]] if how["replay"] != "model" else []):
+    for path in how["linux"] + how["rach2"] + ([how["replay"]] if how["replay"] != "model" else []):
         if not os.path.isfile(path):
             print("ext4: fail: %s is not built" % path)
             return 1

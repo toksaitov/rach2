@@ -750,16 +750,13 @@ judge()
     [ -z "$bad" ] || fail "$bad"
 }
 
+# new_image: put the root image in place, its zeros written too, since a write
+# into a hole of it would fail on a full data partition and make the running
+# system's root read-only.
 new_image()
 {
     rm -f $image.new
-    # GNU dd leaves the runs of zeros as holes; BusyBox's has no conv=sparse
-    # and takes nothing, and then they are written.
-    gzip -dc $STAGE/root.ext2.gz | dd of=$image.new bs=1M iflag=fullblock conv=sparse 2> /dev/null
-    if ! gzip -dc $STAGE/root.ext2.gz | cmp -s - $image.new; then
-        rm -f $image.new
-        gzip -dc $STAGE/root.ext2.gz > $image.new
-    fi
+    gzip -dc $STAGE/root.ext2.gz > $image.new
     flush /data || fail "the root image could not be written"
     gzip -dc $STAGE/root.ext2.gz | cmp -s - $image.new || fail "the root image did not arrive whole"
     { mv -f $image.new $image && flush /data; } || fail "$image could not be put in place"

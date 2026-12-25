@@ -1,4 +1,4 @@
-.Dd December 21, 2026
+.Dd December 25, 2026
 .Dt MOUNT 2
 .Os
 .Sh NAME
@@ -72,7 +72,7 @@ and
 .Cm workdir=
 with separate directories on one writable mount.
 A mount with only lower directories is read-only.
-The upper and work directories must be on ext2 or tmpfs.
+The upper and work directories must be on ext2, ext3, ext4 or tmpfs.
 A file is copied into the upper layer before a write, and a whiteout
 hides the same name in lower layers.
 .Pp
@@ -88,17 +88,20 @@ makes an open of a device node on the mount return
 .Dv MS_SYNCHRONOUS
 and
 .Dv MS_DIRSYNC
-make ext2 put each metadata write on the medium before the next, with a
-flush of the disk's cache, in an order that a stop between two writes
-leaves repairable without losing a file's data; without them ext2 writes
-back as Linux's does.
-A change of a directory's entries, and a block a directory or a symbolic
-link takes, are written to the device during the call that makes them, as
-is the directory's inode where the call's next step depends on it, such
-as a rename's new name in a block the directory just took: the device has
-answered each write before the call goes on, but the disk's cache is not
-flushed, so a write may still be in it.
-Anything else an operation changes stays in the buffer cache until
+have a call that changes an ext2, ext3 or ext4 volume return once the change
+is on the medium.
+With a journal the call waits for the commit that has it.
+Without one each metadata write is on the medium before the next, with a flush
+of the disk's cache, in an order that a stop between two writes leaves
+repairable without losing a file's data.
+Without the two flags a volume with a journal keeps what the calls of some five
+seconds change together, and a stop leaves all of it or nothing.
+A volume without a journal then keeps what an operation changes in the buffer
+cache, in an order in which no name reaches the device before its inode and no
+block is given to a second file while the first may still name it there.
+Some calls, such as a rename over another file, write to the device before
+they return to keep that order.
+The rest waits until
 .Xr sync 2 ,
 .Xr fsync 2 ,
 unmount, the cache's eviction, or the kernel's write-back, which comes
@@ -668,6 +671,8 @@ when nothing in it waits for a replay.
 takes a volume with a journal and refuses one without.
 .Ql ext4
 takes both.
+What another page says of ext2 holds for the three, unless it speaks of a
+volume without a journal.
 A volume with a feature the type lacks is refused with the feature's name in
 the kernel's log, or, when the feature only matters to who writes, taken for
 .Dv MS_RDONLY .
@@ -721,6 +726,12 @@ and
 .Ql noload ,
 which leaves the journal alone; what the journal holds is then missing from
 the files seen, and the mount cannot be made writable.
+It also shows the files of a volume whose superblock has a wrong checksum,
+which is
+.Er EINVAL
+otherwise and which
+.Xr e2fsck 8
+mends.
 .Ql noload
 without
 .Dv MS_RDONLY

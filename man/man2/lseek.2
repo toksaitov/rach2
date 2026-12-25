@@ -139,13 +139,13 @@ A directory of
 or
 .Pa /proc
 takes the place of any entry through 2147483647.
-A directory of ext2 or ext3, whose place is a byte of the directory or
+A directory of ext2, ext3 or ext4, whose place is a byte of the directory or
 stands for the hash of a name, takes any
 place through the largest offset a file of its volume takes, as on Linux,
 where it is the volume's
 .Va s_maxbytes :
 17247252480 for blocks of 1024 bytes, 275415851008 for 2048 and
-2196873666560 for 4096.
+2196873666560 for 4096, and on ext4 4294967295 blocks.
 It takes
 .Dv SEEK_END ,
 .Dv SEEK_DATA

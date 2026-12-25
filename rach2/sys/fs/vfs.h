@@ -880,6 +880,9 @@ struct vfs_mount {
      * by which a remount finds one that came while it ran. Under the table's
      * lock, as every change of `flags` once the mount is made. */
     uint32_t stops;
+    /* On a base mount, set once the log has the record of the fault that made
+     * it read-only for good, which it gets once (`stop_first` in vfs.c). */
+    int stop_told;
     /* Set while a remount makes this mount read-only, from the check for
      * writers on (`fd_mount_readonly_begin`) to the flag's change: an open
      * for writing is refused with EROFS meanwhile (`fd_ofd_access`), as
@@ -2316,15 +2319,16 @@ int vfs_remount_walked(struct vfs_mount *m, uint32_t flags, const char *options,
 
 /**
  * A write to `dev` failed at `lba` with `rc`: every mount on the device goes
- * read-only for the rest of its life, with a record in the kernel log, and
- * keeps the first such error in `write_error`, and each file system on the
- * device records this one once for the syncs to report (`vfs_wb_err_set`),
- * however many binds show it, so that a sync between two records does not
- * report one failure twice. The buffer cache calls it for a failed write or
- * flush (`bcache_flush`) and for a device that has gone. It needs no lock, and
- * the caller may hold the cache's: it does not sleep, since the end of its
- * change (`vfs_seq_end`) writes back only what an outer change of the thread's
- * put off, and leaves that to the outer one's end.
+ * read-only for the rest of its life, and each file system on the device keeps
+ * the first such error in `write_error` and records this one once for the
+ * syncs to report (`vfs_wb_err_set`), however many binds show it, so that a
+ * sync between two records does not report one failure twice. The kernel log
+ * gets one record for each file system, at its first failure. The buffer cache
+ * calls it for a failed write or flush (`bcache_flush`) and for a device that
+ * has gone.
+ * It needs no lock, and the caller may hold the cache's: it does not sleep,
+ * since the end of its change (`vfs_seq_end`) writes back only what an outer
+ * change of the thread's put off, and leaves that to the outer one's end.
  */
 void vfs_device_failed(block_device_t *dev, uint64_t lba, int rc);
 
@@ -2341,8 +2345,8 @@ int vfs_mount_stop(struct vfs_mount *base, int error);
 
 /**
  * The file system `base` shows halted after an error its own check must repair:
- * `base` and every bind of it go read-only for the rest of their lives, with a
- * record in the kernel log, as Linux's ext4 does after an error
+ * `base` and every bind of it go read-only for the rest of their lives, with
+ * one record in the kernel log, as Linux's ext4 does after an error
  * (errors=remount-ro). Nothing is recorded for the syncs to report, since no
  * write of the device failed.
  */

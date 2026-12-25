@@ -57,6 +57,17 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Status: unreported.
 * Next: `super.c` on the branch master is that of 1.47.4 (the first entry); report it with that one.
 
+## e2fsck -p gives up on a superblock that a power cut tore
+
+* Project: e2fsprogs 1.47.4, as above; Ubuntu's 1.47.2 does the same.
+* Fails: a volume with `metadata_csum` on a disk of 512-byte sectors does not come back by itself after a power cut between the two sectors of its superblock. What a mount changes stands in the first, the checksum in the second, so the superblock is sound and its checksum wrong. Linux refuses the mount, `Found ext4 filesystem with invalid superblock checksum.  Run e2fsck?`, before it looks at the journal. `e2fsck -p`, which a distribution runs at the start, ends with `Superblock checksum does not match superblock while trying to open` and status 8, since it tries the backups only without `-p` (`e2fsck/unix.c:1533`). `e2fsck -y` goes on from a backup, and on a volume of one block group, which has none, it ends with status 8 too.
+* Found: 2026-12-25 on the testing PC, milestone 95, task #7023: tried by hand, since no power cut of the tests had fallen inside a block.
+* Reproduction: make an ext4 volume of 64 MiB and one of 300 with `mke2fs -t ext4`, change byte 1072 of each, in the time of its last write, and run `e2fsck -p` and `e2fsck -fy`; mount them on Linux.
+* Evidence: status 8 from `-p` on both, with a journal to replay and without, and from `-fy` on the smaller; Linux 6.18.67 refuses both. With the patch `-p` ends with status 1, the journal is replayed, and `e2fsck -fn` finds nothing. A superblock with one bit changed in the count of blocks, the sizes of a group, the journal's inode or the size of an inode or a descriptor is left alone, with status 8, as before.
+* Rach2: `torn-super.patch` of `vendor/e2fsprogs` mends the checksum when the superblock agrees with the checksummed descriptors of all groups, the root's inode and the first sound backup, or for a volume of one group the size of its device. The kernel refuses such a volume as Linux does, and init and bootctl send it to that e2fsck.
+* Status: unreported.
+* Next: look at `unix.c` on the branch master and through the list's archive, then report it to linux-ext4 with the steps.
+
 ## Linux's ext4 lists a block again when its last names go
 
 * Project: Linux 6.12.107, Debian's `linux-image-6.12.107+deb13-cloud-amd64-unsigned` 6.12.107-1, which `tests/kvm/guests/debian.txt` pins. The lines below are of 6.12.115.
@@ -89,3 +100,25 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: `tests/system/ext4/check.py` and `tests/system/ext2cut/check.py` give the disk `request-merging=off`. A guest's own request has 254 pieces at most.
 * Status: unreported.
 * Next: `block/blklogwrites.c` on the branch master, read on 2026-12-25, has the same lines; have its `bdrv_refresh_limits` take two from `max_iov`, try that, and send it to qemu-block.
+
+## GLib empties the file it replaces when the disk is full
+
+* Project: GLib 2.90.1, `glib-2.90.1.tar.xz`, SHA-256 `93c941aa17d5eb1d53fe838365f29a8b4e539c222a256d974ec8f30fc413e396`, which the pinned nixpkgs of `nix/lock` builds.
+* Fails: `g_file_replace_contents` writes a temporary file and renames it over the old one, so that a failure leaves the old one whole. After a failed write it closes the stream as after a good one (`gio/gfile.c:8610`), and the close of a local file does the rename (`gio/glocalfileoutputstream.c:421`). The old contents are gone, and the file has what was written, which on a full volume is nothing. The function without a wait, `g_file_replace_contents_async`, does the same.
+* Found: 2026-12-25 on the testing PC, milestone 95, task #7016, in the trial of the user test's step with a full `/data`: Mousepad 0.7.0 saved a changed text over its file, said `Error writing to file: No space left on device`, and left the file with 0 bytes. The same save on Linux 6.18.67, on the same disk, did the same.
+* Reproduction: fill the volume of the home as an ordinary user, open a text of that volume in Mousepad, type a word and press Ctrl+S.
+* Evidence: `strace` of the save has `write(12, ..., 26) = -1 ENOSPC`, `fsync(12) = 0` and `rename(".../.goutputstream-DIWU03", ".../note.txt") = 0`, in that order.
+* Rach2: `nix/desktop/mousepad-failed-save.patch` has Mousepad write the file itself and close the stream of a failed write as cancelled, as GLib's repair does; the case `full` of `tests/run installed-desktop` is this save. A patch of GLib would build almost every program of the desktop anew, so the other callers keep the fault: a program that keeps its settings in a file of GLib's, as Mousepad does in `~/.config/Mousepad/settings.conf`, loses them when it changes one on a full disk.
+* Status: fixed upstream in 2.91.1, commit fd3c6a067d843771643bfcc2b581680319ce233a of 2026-12-15. The branch `glib-2-90` did not have it on 2026-12-25, at 2.90.3.
+* Next: take it with the next pin of nixpkgs that has it, and drop the patch of Mousepad then; if that stays on 2.90, ask for the commit on `glib-2-90`.
+
+## Thunar stays in the folder of a disk that was pulled out
+
+* Project: Thunar 4.20.10, the tag `thunar-4.20.10` with the Nix hash `sha256-jHS59xc1GVLFePaWsT+aQrHi5nwKRwKwzzin24cRVPk=`, with GVfs 1.62.0 and udisks 2.11.2, all of the pinned nixpkgs of `nix/lock`.
+* Fails: when a USB disk is pulled out while its folder is open, a window says `Failed to open directory "linux-ext3". Error opening directory '/run/media/desktop/linux-ext3': Permission denied.`, and after Close the file manager stays on the folder, which is no longer there, with the old count of files in its last line. Two things meet. The window is to go home when a device goes, but `thunar_window_device_changed` (`thunar/thunar-window.c:5314`) returns while the volume still has its mount, and once it has none `thunar_device_get_root` (`thunar/thunar-device.c:660`) has no root for it. GVfs says `VolumeRemoved` before `MountRemoved`, so that `thunar_device_monitor_mount_removed` (`thunar/thunar-device-monitor.c:583`) then finds no device for the mount and tells nobody. And `thunar_folder_monitor` (`thunar/thunar-folder.c:960`) takes the end of the mount for a change of the folder and reads it again. udisks unmounts first (`umount -l`) and removes the directory below afterwards (`src/udisksstate.c:793` and `821`), so for some 15 ms the path is the empty directory of root's, of mode 0700, which the user may not open.
+* Found: 2026-12-25 on the testing PC, milestone 95, tasks #7020 and #7022: scenario E3 of the user test, step 6.
+* Reproduction: as an ordinary user open a USB disk in Thunar and pull it out. In QEMU `plug ext3` and `unplug ext3` of `tests/fixtures/user-test/ext4.sh`, on Rach2 or with `RACH2_DESKTOP_LINUX`.
+* Evidence: the same disk of the same installed system gave the same window and the same empty folder on Linux 6.18.67 and on Rach2, twice on each. `strace` on Linux has `umount2(..., MNT_DETACH)` at 12.905, `IN_UNMOUNT` at 12.908, `openat(".../linux-ext3") = -1 EACCES` at 12.911 and `rmdir` at 12.920; Rach2's has the same calls in the same order with the same answers. `busctl monitor` on Linux has `DriveDisconnected`, `VolumeRemoved` and `MountRemoved`, in that order.
+* Rach2: nothing to repair. The comparison showed one difference, which is repaired: `IN_UNMOUNT` for a directory now has `IN_ISDIR`, as on Linux.
+* Status: unreported.
+* Next: the four functions on the branch master, read on 2026-12-25, still do this; try that version, whose window was not seen, then report it to Thunar's tracker with the order of the signals.

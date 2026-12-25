@@ -1,4 +1,4 @@
-.Dd October 3, 2026
+.Dd December 25, 2026
 .Dt RACH2 7
 .Os
 .Sh NAME
@@ -70,7 +70,7 @@ which starts the command line with no desktop on the VGA's text mode; and the
 recovery system, which can repair or rewrite the disk
 .Pq Xr rach2-install 8 .
 The test, os-simple, os-real, and recovery images use a KRFFS root in memory.
-A disk root is a KRFFS or ext2 partition, selected by identity with
+A disk root is a KRFFS, ext2, ext3 or ext4 partition, selected by identity with
 .Ql rach2.root=
 on the kernel command line.
 See
@@ -82,9 +82,9 @@ in the source tree for the kernel command line.
 starts the kernel debug shell instead of
 .Pa /sbin/init .
 .Ss File systems and devices
-Rach2 reads and writes FAT32, exFAT, ext2, and KRFFS, its native file
-system.
-ext2 supports hard and symbolic links.
+Rach2 reads and writes FAT32, exFAT, ext2, ext3, ext4 and KRFFS, its native
+file system.
+ext2, ext3 and ext4 have hard and symbolic links.
 A file system in a regular file can be mounted using the devices
 .Pa /dev/loop0
 through

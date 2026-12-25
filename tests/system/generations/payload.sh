@@ -10,7 +10,8 @@
 # profile at l1, /home, and the root image /nixos/root.ext2 that starts l1,
 # all of it root's; and /nixos/trial, which names l1 and l3, a line each.
 # Unpacked with `tar -xpf OUT -C /data` on a data partition that has no nix/
-# and no nixos/, it is what nix/boot/stage.sh leaves there. Runs on a Linux
+# and no nixos/, it is what nix/boot/stage.sh leaves there, but that the zeros
+# of the root image are holes, so that the tar stays small. Runs on a Linux
 # host with Nix, after `make ARCH=x86_64 nix-init`; it works beside OUT.
 
 set -eu
@@ -37,6 +38,7 @@ TMPDIR=$work sh "$repo/nix/boot/stage.sh" "$init" "$l1" "$work/data" --no-check-
 nix --extra-experimental-features nix-command copy --no-check-sigs \
     --to "local?root=$work/data" "$l3"
 printf 'l1 %s\nl3 %s\n' "$l1" "$l3" > "$work/data/nixos/trial"
-tar -C "$work/data" --sparse --numeric-owner --owner=0 --group=0 -cf "$out.new" nix nixos home
+tar -C "$work/data" --sparse --hole-detection=raw --numeric-owner --owner=0 --group=0 \
+    -cf "$out.new" nix nixos home
 mv -f "$out.new" "$out"
 echo "payload: $out: l1 $l1, l3 $l3"

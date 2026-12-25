@@ -349,12 +349,58 @@ int procfs_readlink_fd(int pid, int fd, char *buf, int cap)
     return -ENOENT;
 }
 
+/* The flushes asked for, and the device of the last. */
+static int flushes;
+static const block_device_t *flushed;
+
+/** Count a flush of `device`, which succeeds. */
+int block_flush(block_device_t *device)
+{
+    flushes++;
+    flushed = device;
+    return 0;
+}
+
 /** No descriptor is open. */
 fd_entry_t *fd_get(fd_table_t *table, int fd)
 {
     (void)table;
     (void)fd;
     return 0;
+}
+
+/**
+ * The two requests of util-linux's `eject` on the whole-disk node of `d`,
+ * whose window is published: a stick answers 0 to the unlock and to the
+ * eject, which flushes it once, and -ENXIO once it is pulled; a request to
+ * lock, a partition and a disk that is not removable are -ENOTTY.
+ */
+static void eject_requests(struct disk *d)
+{
+    int node = disk_node_count;
+    fd_entry_t e;
+
+    devfs_disk_nodes(d);
+    k_memset(&e, 0, sizeof(e));
+    e.type = FD_TYPE_DEVICE;
+    e.dev = &disk_nodes[node].entry;
+    flushes = 0;
+    d->removable = 0;
+    check(dev_ioctl(&e, 0x5329u, 0) == -ENOTTY && dev_ioctl(&e, 0x5309u, 0) == -ENOTTY,
+          "a fixed disk has no eject");
+    d->removable = 1;
+    check(dev_ioctl(&e, 0x5329u, 1) == -ENOTTY, "a stick's door cannot be locked");
+    check(dev_ioctl(&e, 0x5329u, 0) == 0 && flushes == 0, "its unlock answers 0");
+    check(dev_ioctl(&e, 0x5309u, 0) == 0 && flushes == 1 && flushed == &d->whole.part.device,
+          "its eject flushes it once");
+    e.dev = &disk_nodes[node + 1].entry;
+    check(dev_ioctl(&e, 0x5309u, 0) == -ENOTTY, "a partition has no eject");
+    e.dev = &disk_nodes[node].entry;
+    d->whole.present = 0;
+    check(dev_ioctl(&e, 0x5309u, 0) == -ENXIO && flushes == 1, "a pulled stick's eject is ENXIO");
+    d->whole.present = 1;
+    d->removable = 0;
+    disk_node_count = node;
 }
 
 /**
@@ -375,6 +421,7 @@ static void whole_disk_window(void)
     check(d.whole.present && d.whole.part.backing == &disk && d.whole.part.start_lba == 0 &&
               d.whole.part.device.sector_count == 0x200000000ull,
           "a 4 TiB disk's whole-disk node covers all of its 2^33 sectors");
+    eject_requests(&d);
     publishing = 0;
 }
 

@@ -559,13 +559,14 @@ that
 .Pa /proc/mounts
 lists as
 .Ql ro
-and whose superblock has its valid bit clear, its error bit set or its
-journal not replayed: a volume the kernel left read-only because its check at
-the mount stopped at a fault or at its own limit, which frees nothing on it
-until e2fsck runs, or a root whose journal did not replay, which the kernel
-mounts with
+and whose superblock has its valid bit clear, its error bit set, its
+checksum wrong or its journal not replayed: a volume the kernel left
+read-only because its check at the mount stopped at a fault or at its own
+limit, which frees nothing on it until e2fsck runs, or a root whose journal
+did not replay or whose superblock was cut short in its write by a loss of
+power, which the kernel mounts with
 .Ql noload .
-Any other volume whose journal does not replay is refused and stands in no
+Any other volume in one of the last two states is refused and stands in no
 mount table, so a volume of
 .Pa /etc/fstab
 that failed to mount and whose superblock says the same is taken with them.
@@ -905,7 +906,9 @@ into recovery's check, are reported as:
 init: fsck: /dev/diskNpM on POINT: read-only and not clean (UUID UUID)
 init: fsck: /dev/diskNpM on POINT: read-only and with errors (UUID UUID)
 init: fsck: /dev/diskNpM on POINT: read-only and with its journal not replayed (UUID UUID)
+init: fsck: /dev/diskNpM on POINT: read-only and with a wrong checksum in its superblock (UUID UUID)
 init: fsck: /dev/diskNpM for POINT: refused and with its journal not replayed (UUID UUID)
+init: fsck: /dev/diskNpM for POINT: refused and with a wrong checksum in its superblock (UUID UUID)
 init: fsck: restarting into recovery's e2fsck -p
 init: fsck: bootctl fsck failed (status 0xN); the volume stays as it is
 .Ed

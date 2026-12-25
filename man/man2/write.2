@@ -1,4 +1,4 @@
-.Dd November 11, 2026
+.Dd December 25, 2026
 .Dt WRITE 2
 .Os
 .Sh NAME
@@ -69,8 +69,8 @@ Before a nonempty write by a process without
 over the inode, a regular file loses setuid, and loses setgid when group execute is set or the caller
 is outside the file's group.
 .Pp
-On ext2, allocated overwrites and contiguous appends can remain in a
-bounded mount-wide batch after a successful write.
+On ext2, without a journal, allocated overwrites and contiguous appends can
+remain in a bounded mount-wide batch after a successful write.
 Reads and stat see accepted bytes and size immediately.
 The batch drains at fsync, sync, a bound, an attribute or namespace change,
 or the last close of an open file description.
@@ -78,7 +78,7 @@ Sparse writes and hole fills drain before returning.
 An I/O error after some bytes were accepted returns their count;
 fsync reports the delayed error even after close and reopen.
 .Pp
-An ext2 volume with a journal has no batch.
+A volume with a journal, of ext3 or ext4, has no batch.
 There a write goes in pieces of at most 1 MiB.
 After a stop of the machine the file has the whole of a piece or none of
 its new length, and a new block never has the bytes of another file.
