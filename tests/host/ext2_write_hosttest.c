@@ -2464,6 +2464,87 @@ static void rest_behind(const uint8_t *left, uint32_t len)
     volume_unmount();
 }
 
+/* The first block of the note's first run, which is marked while the note is
+ * still full, and whether the row writes the block behind that run too. */
+#define NOTE_AT 2
+static int note_behind;
+
+/** Write block `index` of file 0. */
+static void note_write(uint32_t index)
+{
+    uint32_t bs = em->block_size;
+
+    user_fill(bs);
+    check(file_write(&files[0], index * bs, bs) == (int)bs, "the write of block %u", index);
+}
+
+/** Have a run of the note begin before the part whose data went out, and go on
+ * behind it with `note_behind`, and have the note full. */
+static void note_inside(void)
+{
+    inside_rc = 0;
+    note_write(NOTE_AT - 1);
+    if (note_behind) {
+        note_write(NOTE_AT + 2);
+    }
+    note_write(300);
+    check(files[0].n->fresh && files[0].n->fresh->count == EXT2_FRESH_RUNS, "the note is not full");
+}
+
+/** Whether the medium has blocks [`index`, `end`) of file 0 as they were
+ * written, inside its size. */
+static int note_there(uint32_t index, uint32_t end)
+{
+    const struct file *f = &files[0];
+    uint32_t bs = em->block_size;
+
+    for (; index < end; index++) {
+        const uint8_t *p = v_data(medium, f->ino, index);
+
+        if (!p || (index + 1) * bs > rd32(v_inode(medium, f->ino) + 4) ||
+            memcmp(p, f->now + index * bs, bs) != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/** A turn that finds its note full, and in it a run that begins before the part
+ * it wrote: a block of that part never stands unwritten inside the size. The
+ * end of a run is marked alone. One with more behind it, or with its end in two
+ * extents, as blocks written backwards are, has no room in the note for its
+ * parts, and the whole file is told. */
+static void note_rows(const uint8_t *made)
+{
+    static const char *const names[] = {"the end of a run", "the middle of a run",
+                                        "the end of a run in two extents"};
+    struct file *f = &files[0];
+    int k;
+    uint32_t i;
+
+    for (k = 0; k < 3; k++) {
+        volume_mount(made, names[k]);
+        for (i = 0; i < EXT2_FRESH_RUNS - 1; i++) {
+            note_write(6 * i + NOTE_AT + (k == 2));
+            note_write(6 * i + NOTE_AT + (k != 2));
+        }
+        commit_late(f, 0, "31 runs");
+        note_behind = k == 1;
+        meanwhile = note_inside;
+        meanwhile_early = 0;
+        inside_rc = -1;
+        turn();
+        check(!meanwhile && inside_rc == 0, "nothing was done inside the turn");
+        commit_judged();
+        sound(medium, names[k]);
+        check(note_there(NOTE_AT, NOTE_AT + 2), "a block is unwritten inside the size");
+        check(commit_named(f) == (k != 0), "the data was %snamed to the commit", k ? "not " : "");
+        check(k == 0 || file_equal(medium, f), "the file is not told");
+        check(OPS->fsync(&mnt, f->open) == 0 && file_equal(medium, f), "the fsync behind it");
+        volume_unmount();
+    }
+}
+
 /** Give the empty file 20 extents of fresh blocks, with holes between them. */
 static void rest_extents(struct file *f)
 {
@@ -2536,6 +2617,7 @@ static void rest_rows(void)
     turn();
     check(OPS->fdatasync(&mnt, f->open) == 0 && file_equal(medium, f), "fdatasync behind it");
     volume_unmount();
+    note_rows(made);
 
     volume_mount(made, "no name");
     f = &files[5];

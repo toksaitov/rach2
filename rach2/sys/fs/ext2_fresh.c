@@ -30,8 +30,9 @@
  *
  * No block has to be had for this. An extent with a fresh block has no others
  * (`fresh_fits`), so the whole of it is marked written where it stands. Only
- * the second way may mark a part of one, which can split a node of the tree,
- * and on a full volume it falls back on the first.
+ * the second way may mark a part of one, which can split a node of the tree. It
+ * falls back on the first when the volume has no block for that, or the note no
+ * room for what is left of a run on both sides (`fresh_splits`).
  */
 
 /** Give `n`, whose lock the caller holds, a note of fresh blocks, with none in
@@ -277,14 +278,36 @@ static void fresh_reach(struct ext2_node *n, uint64_t size)
     }
 }
 
+/** Ask whether the full note of `n` stays so when the blocks [`index`, `stop`)
+ * of its run `i`, which begins before them, are marked: they must be the end of
+ * the run, in one extent. 0; -ENOSPC when a part of the run would be left on
+ * both sides of those marked, for which `fresh_out` has no room; or -errno. */
+static int fresh_splits(struct ext2_mount *em, const struct ext2_node *n, uint32_t i,
+                        uint32_t index, uint32_t stop)
+{
+    const struct ext2_fresh_run *r = &n->fresh->run[i];
+    struct ext2_run run;
+    int rc;
+
+    if (r->first == index || n->fresh->count < EXT2_FRESH_RUNS) {
+        return 0;
+    }
+    if (r->first + r->count > stop) {
+        return -ENOSPC;
+    }
+    rc = ext2_map_find(em, n, index, stop - index, &run);
+    return rc == 0 && run.count < stop - index ? -ENOSPC : rc;
+}
+
 /**
  * Mark written the fresh blocks of `n` among the `count` from `index` on, in
  * the caller's handle, and store the inode after each extent with a size that
  * covers it, up to `size`, so that the handle may end between two
- * (`ext2_tx_room`) and leave the volume whole. Those behind the start of a run
- * stay fresh when the note is full, since what is left of the run on both sides
- * has no room there (`fresh_out`). 0, or -errno with the blocks marked so far
- * no longer fresh.
+ * (`ext2_tx_room`) and leave the volume whole. No block is passed over, since
+ * the size that covers a later one would cover it too. 0; -ENOSPC when the
+ * volume has no block for the split of an extent or the note no room for that
+ * of a run (`fresh_splits`); or -errno. After an error the blocks marked so far
+ * are no longer fresh, and the size covers those alone.
  */
 static int fresh_mark(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_t count,
                       uint64_t size)
@@ -304,11 +327,8 @@ static int fresh_mark(struct ext2_mount *em, struct ext2_node *n, uint32_t index
         index = index > f->run[i].first ? index : f->run[i].first;
         stop = f->run[i].first + f->run[i].count;
         stop = stop < end ? stop : end;
-        if (f->run[i].first < index && f->count == EXT2_FRESH_RUNS) {
-            index = stop;
-            continue;
-        }
-        rc = ext2_map(em, n, index, stop - index, EXT2_MAP_WRITTEN, &run);
+        rc = fresh_splits(em, n, i, index, stop);
+        rc = rc == 0 ? ext2_map(em, n, index, stop - index, EXT2_MAP_WRITTEN, &run) : rc;
         if (rc == 0 && (run.count == 0 || run.count > stop - index)) {
             rc = -EIO;
         }
@@ -457,8 +477,8 @@ static int fresh_mark_seen(struct ext2_mount *em, struct ext2_node *n,
  * Write the data of file `n` that is in the cache now and then tell the volume
  * the blocks that had it. The file's writer goes on meanwhile: the data goes
  * out with no lock held, and what is written after the look is the next turn's.
- * On a volume with no block left for the split of an extent all of the file's
- * is told, with the commit waiting for it.
+ * Without a block for the split of an extent, or room in the note for that of a
+ * run, all of the file's is told, with the commit waiting for it.
  */
 static void fresh_write(struct ext2_mount *em, struct ext2_node *n)
 {
