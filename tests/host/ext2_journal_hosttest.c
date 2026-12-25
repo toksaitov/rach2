@@ -61,9 +61,10 @@
  *   volume's state, and `e2fsck` finds no fault then but the orphans, whose
  *   list neither it nor a mount goes by any more.
  *
- * The groups run alone with --NAME-only: life, life-orphan, again, held, abort,
- * options, and of volumes with the features of ext4 four, four-small, each and
- * busy. The test includes no hosted header, as ext2_hosttest.c does not.
+ * The groups run alone with --NAME-only: life, life-orphan, again, held,
+ * memory, abort, options, and of volumes with the features of ext4 four,
+ * four-small, each and busy. The test includes no hosted header, as
+ * ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/block/disk.h"
 #include "../../rach2/sys/fs/ext2.h"
@@ -102,6 +103,7 @@ extern struct disk disks_one;             /* compat/disks_one.c */
 extern void (*blockmax_flush_hook)(void); /* called by the next `block_flush` */
 extern int blockmax_flush_rc;             /* what `block_flush` answers */
 extern long kheap_host_blocks;            /* the kernel's blocks in use */
+extern long kheap_host_fail_in;           /* the allocation that fails, from 1 */
 
 static int fails;
 static const char *row = "", *step = "";
@@ -1554,6 +1556,33 @@ static void held_rows(void)
     free(made);
 }
 
+/** Memory that is short when a transaction begins is waited for: the change is
+ * made, and the call that asks for it is not refused. */
+static void memory_rows(void)
+{
+    uint8_t *made = volume_make(&shapes[0]);
+    struct vfs_stat st;
+    struct file f;
+    int rc;
+
+    memset(known, 0, sizeof(known));
+    row_begin(made, "memory");
+    step = "a transaction without memory";
+    went(volume_mount(&vfs_ext3_type, 0, ""), "the mount");
+    went(file_create(&f, 0), "a create");
+    went(OPS->sync(&mnt), "a sync");
+    memset(&st, 0, sizeof(st));
+    st.mode = 0640;
+    kheap_host_fail_in = 1;
+    rc = OPS->setattr(&mnt, f.node, VFS_SET_MODE, &st);
+    check(kheap_host_fail_in == 0, "no allocation failed");
+    went(rc, "a change of the mode");
+    file_close(&f);
+    step = "unmount";
+    went(volume_unmount(), "the unmount");
+    free(made);
+}
+
 /* ---- an abort ---- */
 
 /**
@@ -1820,11 +1849,17 @@ int main(int argc, char **argv)
     static const struct {
         const char *name;
         void (*run)(void);
-    } groups[] = {{"--life-only", life_rows},   {"--life-orphan-only", life_orphan_rows},
-                  {"--again-only", again_rows}, {"--held-only", held_rows},
-                  {"--abort-only", abort_rows}, {"--options-only", options_rows},
-                  {"--four-only", four_rows},   {"--four-small-only", four_small_rows},
-                  {"--each-only", each_rows},   {"--busy-only", busy_rows}};
+    } groups[] = {{"--life-only", life_rows},
+                  {"--life-orphan-only", life_orphan_rows},
+                  {"--again-only", again_rows},
+                  {"--held-only", held_rows},
+                  {"--memory-only", memory_rows},
+                  {"--abort-only", abort_rows},
+                  {"--options-only", options_rows},
+                  {"--four-only", four_rows},
+                  {"--four-small-only", four_small_rows},
+                  {"--each-only", each_rows},
+                  {"--busy-only", busy_rows}};
     unsigned i, ran = 0;
 
     host_command_server();

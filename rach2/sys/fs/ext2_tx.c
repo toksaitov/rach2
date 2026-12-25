@@ -35,6 +35,23 @@ static struct ext2_tx *tx_need(const struct ext2_mount *em, const char *what)
     return tx;
 }
 
+/** Whether a call of the journal that answered `rc` is made again: after
+ * -ENOMEM, once reclaim has had a turn, as `ext2_cache_get` waits for a buffer,
+ * since an operation that ends half made in its handle would be committed so,
+ * and the last put of a file, which stores it, has nobody to tell. Linux asks
+ * its allocator for this memory with __GFP_NOFAIL. */
+static int tx_again(const struct ext2_mount *em, int rc)
+{
+    if (rc != -ENOMEM || !kirq_enabled() || ext2_device_lost(em)) {
+        return 0;
+    }
+    if (!current_proc->reclaiming) {
+        mem_balance();
+    }
+    sched_give_way();
+    return 1;
+}
+
 /** Open the handle of `tx`, which is closed, and make it the thread's. It
  * counts in `file_locks`, so that a miss inside it writes back for no volume
  * that stands on this one: such a write opens a handle here and may wait for
@@ -42,8 +59,11 @@ static struct ext2_tx *tx_need(const struct ext2_mount *em, const char *what)
  * closed. */
 static int tx_start(struct ext2_mount *em, struct ext2_tx *tx, uint32_t blocks, uint32_t revokes)
 {
-    int rc = jbd2_start(em->journal, &tx->handle, blocks, revokes);
+    int rc;
 
+    do {
+        rc = jbd2_start(em->journal, &tx->handle, blocks, revokes);
+    } while (tx_again(em, rc));
     if (rc == 0) {
         tx->em = em;
         tx->outer = current_proc->fs_tx;
@@ -73,10 +93,11 @@ static void tx_stop(struct ext2_tx *tx)
  * another handle of the caller's on the same mount it joins that one, whose
  * room its opener reckoned for both.
  *
- * It may wait for a commit, and the commit for every open handle. So the caller
- * has its nodes' locks already and takes no other node's before the end, holds
- * no buffer, no group's lock and neither `em->batch` nor `em->super`, and
- * brings in no page of a user's buffer inside it. 0; -ENOSPC for more than a
+ * It may wait for memory (`tx_again`) and for a commit, and the commit for
+ * every open handle. So the caller has its nodes' locks already and takes no
+ * other node's before the end, holds no buffer, no group's lock and neither
+ * `em->batch` nor `em->super`, and brings in no page of a user's buffer inside
+ * it. 0; -ENOSPC for more than a
  * transaction holds; or the error that aborted the journal.
  */
 int ext2_tx_begin(struct ext2_mount *em, struct ext2_tx *tx, uint32_t blocks, uint32_t revokes)
@@ -131,8 +152,8 @@ int ext2_tx_more(struct ext2_mount *em, uint32_t blocks, uint32_t revokes)
  * changes belong together: without the room that is a defect of the caller,
  * refused with -EIO and a record, and the handle stays as it was. Any other
  * error, the one that aborted the journal, -ENOSPC for more than a transaction
- * holds or -ENOMEM, closes a handle that is not shared: `ext2_tx_end` then does
- * nothing, and every later change is refused.
+ * holds or -ENOMEM on a device that is lost, closes a handle that is not
+ * shared: `ext2_tx_end` then does nothing, and every later change is refused.
  */
 int ext2_tx_room(struct ext2_mount *em, uint32_t blocks, uint32_t revokes)
 {
@@ -191,22 +212,6 @@ void ext2_tx_end(struct ext2_tx *tx)
     if (tx->em) {
         tx_stop(tx);
     }
-}
-
-/** Whether a call of the journal that answered `rc` is made again: after
- * -ENOMEM, once reclaim has had a turn, as `ext2_cache_get` waits for a buffer,
- * since an operation that ends half made in its handle would be committed so.
- * Linux asks its allocator for this memory with __GFP_NOFAIL. */
-static int tx_again(const struct ext2_mount *em, int rc)
-{
-    if (rc != -ENOMEM || !kirq_enabled() || ext2_device_lost(em)) {
-        return 0;
-    }
-    if (!current_proc->reclaiming) {
-        mem_balance();
-    }
-    sched_give_way();
-    return 1;
 }
 
 /**
