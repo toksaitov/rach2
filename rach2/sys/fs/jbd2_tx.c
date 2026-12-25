@@ -248,11 +248,11 @@ static enum room room_for(const struct jbd2 *j, uint32_t blocks, uint32_t revoke
     if (tx && tx->state != JBD2_TX_RUNNING) {
         return ROOM_CLOSING;
     }
-    if (tx) {
-        blocks += tx->nblocks + tx->promised;
-        revokes += tx->nrevokes + tx->promised_revokes;
-    }
     cost = jbd2_tx_cost(j, blocks, revokes);
+    if (tx && cost <= j->most) { /* so the sums do not wrap */
+        cost = jbd2_tx_cost(j, blocks + tx->nblocks + tx->promised,
+                            revokes + tx->nrevokes + tx->promised_revokes);
+    }
     if (cost > j->most) {
         return ROOM_FULL;
     }

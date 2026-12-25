@@ -953,6 +953,8 @@ static void room_row(void)
           "a handle past the largest transaction");
     start(&h, most, 0);
     CHECK(jbd2_extend(&h, 1, 0) == 1 && jbd2_extend(&h, 0, 1) == 1, "more room than the most");
+    CHECK(jbd2_extend(&h, ~0u, 0) == 1 && h.blocks == most && h.tx->promised == most,
+          "more room than 32 bits count");
     for (i = 0; i < 12; i++) {
         CHECK(change(&h, i, 0) == 0 && change(&h, i, 0) == 0, "a change refused");
     }
