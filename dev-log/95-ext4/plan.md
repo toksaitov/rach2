@@ -630,7 +630,7 @@ Calls and `/proc`:
 
 The end review reads this milestone together with the fix-up it stands on, so some of what it found is in the installed system too, `c6294dd20f`. This is the list of those faults, with what goes wrong for a user, what holds now and the commit. The installed system has them until this milestone is released and installed. The first findings, in swap, in merged fences and in FUSE, are not here, since their repairs went into `c6294dd20f` before its install.
 
-All but six were found by reading the code; the refusals of memory while most of it was free, a read or a write that failed while every block in memory waited for one in use, the table of mounts of a program that has ended, the listing by a 32-bit program, the name below a `/proc` that is mounted at no path, and the close beside `close_range` came up when this milestone's release was prepared. None is known to have been met on the LENOVO. Most need a rare moment, a disk that fails or a damaged one. Most were then forced in a host test, whose row fails without the repair; the other repairs are proved by reading alone.
+All but seven were found by reading the code; the refusals of memory while most of it was free, a read or a write that failed while every block in memory waited for one in use, the table of mounts of a program that has ended, the listing by a 32-bit program, the name below a `/proc` that is mounted at no path, the close beside `close_range`, and the list of a control group that read empty before the group could be removed came up when this milestone's release was prepared. None is known to have been met on the LENOVO. Most need a rare moment, a disk that fails or a damaged one. Most were then forced in a host test, whose row fails without the repair; the other repairs are proved by reading alone.
 
 Files and disks:
 
@@ -749,6 +749,7 @@ Waits, and calls that answered wrong:
 | A program that had the table of mounts of another program open could not read it any more once that program had ended | The table is read on, since the open holds what it shows | `b7309d2c48` |
 | A 32-bit program that listed a directory into memory of which it may not write the later part got an error in place of the names before that part | It gets those names, and the next listing goes on behind them | `15a1d57bfc` |
 | A file that one thread closed while another thread of the program called `close_range` could stay open until that call ended, so that a program just written and closed could not be executed at once | `close_range` holds none of the descriptors it closes or marks, and the close ends the file's use | `0046972252` |
+| A build by Nix that had finished could be reported as failed: the list of a killed control group read empty while the memory of its last process was still being freed, and the removal of the group was refused with `EBUSY` | A thread stays in the lists of its group until its end has taken it off the group's count, so that a group whose list is empty can be removed | `e4e46dc132` |
 | mount(8) said that `/proc/mounts` leaves out a file system's own options | The page has what is shown | `c0b680ba89` |
 
 The review did not find these three, which came up while the milestone's systems were used on 25 December:
