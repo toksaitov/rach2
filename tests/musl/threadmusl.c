@@ -156,7 +156,7 @@ enum {
     UDP_RECV_ASLEEP,
     UDP_RECV_UNMAP,
     UDP_EFAULT,
-    UDP_QUEUED,
+    UDP_DROPPED,
     FB_THREAD,
     FB_CONSOLE,
     FB_OPEN,
@@ -237,7 +237,7 @@ static const struct {
     {"udp-recv-asleep", "a socket call was never seen asleep before its buffer went"},
     {"udp-recv-unmap", "munmap of a sleeping socket call's buffer"},
     {"udp-efault", "a UDP receive whose buffer went while it slept did not fail with EFAULT"},
-    {"udp-queued", "the datagram a failed UDP receive woke for was not left queued"},
+    {"udp-dropped", "the datagram a failed UDP receive took was still queued"},
     {"fb-thread", "a thread for the framebuffer"},
     {"fb-console", "the console's queue of lines could not be emptied"},
     {"fb-open", "a thread's open of the framebuffer"},
@@ -1172,8 +1172,8 @@ static int lost_tcp_rows(void)
 /**
  * Check a UDP receive over the loopback whose buffer another thread unmaps
  * while it sleeps: it fails with EFAULT when the datagram comes, and the
- * datagram is left for the next receive. Returns 0, or 1 after the failure
- * is printed.
+ * datagram is gone, as Linux's udp_recvmsg drops one whose copy failed.
+ * Returns 0, or 1 after the failure is printed.
  */
 static int lost_udp_row(void)
 {
@@ -1195,8 +1195,8 @@ static int lost_udp_row(void)
     if (sendto(us, "y", 1, 0, (struct sockaddr *)&sa, sizeof(sa)) != 1 || !failed_efault(t)) {
         return fail(UDP_EFAULT);
     }
-    if (recv(us, &c, 1, MSG_DONTWAIT) != 1 || c != 'y') {
-        return fail(UDP_QUEUED);
+    if (recv(us, &c, 1, MSG_DONTWAIT) != -1 || errno != EAGAIN) {
+        return fail(UDP_DROPPED);
     }
     close(us);
     return 0;

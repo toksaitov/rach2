@@ -167,17 +167,11 @@ If receiving the data fails, no source address or length is written.
 .Pp
 A receive that waits checks the data buffer again when the wait ends,
 since another thread may have unmapped it meanwhile.
-On a datagram socket,
-.Fn recv
-and
-.Fn recvfrom
-fail with
+On a datagram socket the call fails with
 .Er EFAULT
-when the buffer can no longer be written, and the datagram stays queued
-for the next receive;
-.Fn recvmsg
-checks its buffers as it copies into them, and fails with the datagram
-taken, as described below.
+when the buffer can no longer be written, and the datagram is taken unless
+.Dv MSG_PEEK
+leaves it queued, as Linux's udp_recvmsg drops it.
 On a stream, the buffer is checked at the start only to end in user space,
 as Linux's import_ubuf checks it, so the wait,
 .Er EAGAIN
