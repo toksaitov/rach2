@@ -1043,13 +1043,15 @@ static long sync_entry(fd_entry_t *e,
 /**
  * The end of a write of `written` bytes, or of its -errno, through `entry`:
  * on a description opened with O_SYNC the file synced as fsync syncs it,
- * and with O_DSYNC as fdatasync does, as Linux's `generic_write_sync`
- * (include/linux/fs.h), which syncs the range written where this syncs the
- * file. An O_DIRECT write to the device (`direct_to_device`) is synced as
- * O_DSYNC asks, so that its data is on the medium when the call returns,
- * as Linux's direct write puts it there, and the cache then lets go of the
- * range `state` recorded (`vfs_uncache`). The caller holds no lock of the
- * write's. Returns `written`, or the sync's -errno.
+ * and with O_DSYNC, or on a mount with `sync` (VFS_MS_SYNCHRONOUS), as
+ * fdatasync does, as Linux's `generic_write_sync` (include/linux/fs.h),
+ * which syncs the range written where this syncs the file. A mount with
+ * `dirsync` alone asks for nothing here, as Linux's `IS_SYNC` leaves
+ * SB_DIRSYNC out. An O_DIRECT write to the device (`direct_to_device`) is
+ * synced as O_DSYNC asks, so that its data is on the medium when the call
+ * returns, as Linux's direct write puts it there, and the cache then lets go
+ * of the range `state` recorded (`vfs_uncache`). The caller holds no lock of
+ * the write's. Returns `written`, or the sync's -errno.
  */
 static long write_synced(fd_entry_t *entry, long written, const struct file_write_state *state)
 {
@@ -1058,7 +1060,8 @@ static long write_synced(fd_entry_t *entry, long written, const struct file_writ
     int direct = ofd && direct_to_device(ofd);
     long rc;
 
-    if (written <= 0 || (!(st & OFD_DSYNC) && !direct)) {
+    if (written <= 0 || (!(st & OFD_DSYNC) && !direct &&
+                         !(vfs_mount_base(ofd->vmnt)->flags & VFS_MS_SYNCHRONOUS))) {
         return written;
     }
     rc = sync_entry(entry, (st & OFD_SYNC) == OFD_SYNC ? vfs_fsync : vfs_fdatasync);
@@ -1107,9 +1110,9 @@ static long write_synced(fd_entry_t *entry, long written, const struct file_writ
  * that starts at it fails (`vfs_fsize_refused`).
  *
  * Linux's generic_file_write_iter writes under the inode's lock alone
- * (mm/filemap.c:4191-4206 in 6.12). On an O_SYNC or O_DSYNC description the
- * write ends with the file's sync (`write_synced`), with every lock of the
- * write let go.
+ * (mm/filemap.c:4191-4206 in 6.12). On an O_SYNC or O_DSYNC description, or a
+ * mount with `sync`, the write ends with the file's sync (`write_synced`),
+ * with every lock of the write let go.
  */
 static int32_t file_write(fd_entry_t *entry, const char __user *buf, uint32_t count,
                           const uint64_t *at, size_t asked)

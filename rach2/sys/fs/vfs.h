@@ -77,9 +77,11 @@
  * The wrappers below enforce MS_RDONLY; execve enforces MS_NOSUID and
  * MS_NOEXEC, and open MS_NODEV, with EACCES for a device node.
  * MS_NOSYMFOLLOW makes the walk refuse a symbolic link it would follow on
- * the mount, with ELOOP. MS_SYNCHRONOUS and MS_DIRSYNC make ext2 put each
- * metadata write on the medium before the next. The access-time flags and
- * MS_SILENT are recorded and change nothing. Any other flag is EINVAL. */
+ * the mount, with ELOOP. MS_SYNCHRONOUS and MS_DIRSYNC make ext2 write
+ * each change of metadata to the device before the next, and with
+ * MS_SYNCHRONOUS a write(2) on a mount of any type ends as with O_DSYNC. The
+ * access-time flags and MS_SILENT are recorded and change nothing. Any other
+ * flag is EINVAL. */
 #define VFS_MS_RDONLY      0x0001u
 #define VFS_MS_NOSUID      0x0002u
 #define VFS_MS_NODEV       0x0004u

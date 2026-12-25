@@ -29,12 +29,13 @@
  * last close frees when it has none; and the EINVAL of RENAME_EXCHANGE,
  * which Linux's ext2 refuses too.
  *
- * `ext2probe cost` mounts the same fixture for writing with `MS_SYNCHRONOUS`
+ * `ext2probe cost` mounts the same fixture for writing with `MS_DIRSYNC`
  * and counts, through `/proc/disk`, the commands and cache flushes of
- * repeated rewrites and of appends. A mount without `sync` writes back, so
+ * repeated rewrites and of appends. A mount without it writes back, so
  * its writes cost no commands before fsync whether or not ext2 batches them;
- * the batching saves commands on the ordered write-through of a `sync`
- * mount. Both counts include fsync, and both files are reopened and checked.
+ * the batching saves commands on the ordered write-through of a `dirsync`
+ * mount, where with `sync` each write ends with a sync. Both counts include
+ * fsync, and both files are reopened and checked.
  *
  * `ext2probe names` mounts the fixture for writing and judges the name
  * cache by its counts in /proc/stat: warm walks of the deep paths of the
@@ -88,8 +89,8 @@
 
 #define S_IFIFO 0010000
 
-#define MS_RDONLY      1
-#define MS_SYNCHRONOUS 16
+#define MS_RDONLY  1
+#define MS_DIRSYNC 128
 
 #define EPERM  1
 #define ENOENT 2
@@ -1873,7 +1874,7 @@ PROBE_SP_ENTRY;
 
 /** The probe's entry, given the initial stack `sp`: the mode from the first
  * positional argument, `links` by default, run on the fixture mounted on
- * /e2, read-only for `links`, with MS_SYNCHRONOUS for `cost`, and left
+ * /e2, read-only for `links`, with MS_DIRSYNC for `cost`, and left
  * mounted by `midwrite`. */
 void probe_main(unsigned long *sp)
 {
@@ -1887,7 +1888,7 @@ void probe_main(unsigned long *sp)
     take_loop();
     syscall2(SYS_MKDIR, (long)"/e2", 0755);
     if (syscall5(SYS_MOUNT, (long)node, (long)"/e2", (long)"ext2",
-                 streq(mode, "cost") ? MS_SYNCHRONOUS
+                 streq(mode, "cost") ? MS_DIRSYNC
                  : writable          ? 0
                                      : MS_RDONLY,
                  0) != 0) {

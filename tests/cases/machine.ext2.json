@@ -615,7 +615,7 @@
     },
     {
       "case_id": "machine.ext2.cost",
-      "behavior": "ext2probe cost on the fixture volume mounted with MS_SYNCHRONOUS: sixteen rewrites of a block take four disk commands and two flushes, none before the fsync, and two appends at most ten commands and five flushes, which the probe counts in /proc/disk",
+      "behavior": "ext2probe cost on the fixture volume mounted with MS_DIRSYNC: sixteen rewrites of a block take four disk commands and two flushes, none before the fsync, and two appends at most ten commands and five flushes, which the probe counts in /proc/disk",
       "units": ["ext2", "tests/ext2probe.c", "tests/system/mkext2fixture.sh"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],

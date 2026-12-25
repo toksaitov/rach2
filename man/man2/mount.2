@@ -94,6 +94,12 @@ With a journal the call waits for the commit that has it.
 Without one each metadata write is on the medium before the next, with a flush
 of the disk's cache, in an order that a stop between two writes leaves
 repairable without losing a file's data.
+With
+.Dv MS_SYNCHRONOUS
+a write to a file, on a mount of any type, also ends as one through a
+description with
+.Dv O_DSYNC
+does, so its data is on the medium when the call returns.
 Without the two flags a volume with a journal keeps what the calls of some five
 seconds change together, and a stop leaves all of it or nothing.
 A volume without a journal then keeps what an operation changes in the buffer
