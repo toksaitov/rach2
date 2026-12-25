@@ -106,7 +106,8 @@ With
 a write to a file, on a mount of any type, also ends as one through a
 description with
 .Dv O_DSYNC
-does, so its data is on the medium when the call returns.
+does, so its data is on the medium when the call returns, and so does one
+to a file of an overlay whose upper layer is on such a mount.
 Without the two flags a volume with a journal keeps what the calls of some five
 seconds change together, and a stop leaves all of it or nothing.
 A volume without a journal then keeps what an operation changes in the buffer

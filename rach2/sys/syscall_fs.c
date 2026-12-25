@@ -1056,10 +1056,28 @@ out:
 static long sync_entry(fd_entry_t *e,
                        int (*sync_op)(struct vfs_mount *mnt, void *handle, uint32_t *seen));
 
+/** Whether a write through `ofd`, a description of a mounted file, is to a
+ * mount with `sync`: the description's, or for a file of an overlay that of
+ * the file behind it (`overlay_behind`), on the upper layer, through which
+ * Linux's `ovl_write_iter` writes and which syncs by its own mount. */
+static int mount_syncs(const struct open_file *ofd)
+{
+    const struct fd_entry *behind;
+
+    while (!(vfs_mount_base(ofd->vmnt)->flags & VFS_MS_SYNCHRONOUS)) {
+        behind = overlay_behind(ofd->vmnt, ofd->fhandle);
+        if (!behind) {
+            return 0;
+        }
+        ofd = behind->ofd;
+    }
+    return 1;
+}
+
 /**
  * The end of a write of `written` bytes, or of its -errno, through `entry`:
  * on a description opened with O_SYNC the file synced as fsync syncs it,
- * and with O_DSYNC, or on a mount with `sync` (VFS_MS_SYNCHRONOUS), as
+ * and with O_DSYNC, or on a mount with `sync` (`mount_syncs`), as
  * fdatasync does, as Linux's `generic_write_sync` (include/linux/fs.h),
  * which syncs the range written where this syncs the file. A mount with
  * `dirsync` alone asks for nothing here, as Linux's `IS_SYNC` leaves
@@ -1076,8 +1094,7 @@ static long write_synced(fd_entry_t *entry, long written, const struct file_writ
     int direct = ofd && direct_to_device(ofd);
     long rc;
 
-    if (written <= 0 || (!(st & OFD_DSYNC) && !direct &&
-                         !(vfs_mount_base(ofd->vmnt)->flags & VFS_MS_SYNCHRONOUS))) {
+    if (written <= 0 || (!(st & OFD_DSYNC) && !direct && !mount_syncs(ofd))) {
         return written;
     }
     rc = sync_entry(entry, (st & OFD_SYNC) == OFD_SYNC ? vfs_fsync : vfs_fdatasync);

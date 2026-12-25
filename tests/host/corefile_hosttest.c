@@ -185,7 +185,10 @@ static int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *r
 static void fs_socket_unbind(struct vfs_ref *ref);
 static int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint64_t *id);
 static int32_t fs_read_at(fd_entry_t *e, void *buf, uint32_t count, uint64_t off);
+/* The overlay's of compat/overlay_none.c has no file behind any. */
+#define overlay_behind model_behind
 #include "syscall_fs.c"
+#undef overlay_behind
 #include "fs_caps_first.h"
 
 /** No row advises a read: nothing to queue. */
@@ -2986,6 +2989,16 @@ void signal_post_thread(process_t *t, int signo, const struct k_siginfo *info)
     (void)info;
 }
 
+/* What `model_behind` finds behind a file of the model mount. */
+static struct fd_entry *behind;
+
+/** The overlay's side of a write's end: `behind`, for the model mount alone. */
+struct fd_entry *model_behind(const struct vfs_mount *mnt, void *handle)
+{
+    (void)handle;
+    return mnt == &mount ? behind : NULL;
+}
+
 /** Whether the end of a write of 8 bytes, on a mount with `flags` through a
  * description with `status`, answers `want` after `fsyncs` and `fdatasyncs`. */
 static int write_ends(uint32_t flags, uint32_t status, long want, int fsyncs, int fdatasyncs)
@@ -3009,9 +3022,14 @@ static int write_ends(uint32_t flags, uint32_t status, long want, int fsyncs, in
 }
 
 /** A write on a mount with `sync` ends with one fdatasync of its file, and
- * answers its failure; one with `dirsync` alone, or neither, ends with none. */
+ * answers its failure; one with `dirsync` alone, or neither, ends with none. A
+ * write on an overlay asks the mount of the file behind it too. */
 static void write_synced_rows(void)
 {
+    static struct vfs_mount upper;
+    static struct open_file real;
+    static struct fd_entry entry;
+
     check(write_ends(0, 0, 8, 0, 0), "a write on a mount without sync asks for no sync");
     check(write_ends(VFS_MS_DIRSYNC, 0, 8, 0, 0), "nor does one on a mount with dirsync");
     check(write_ends(VFS_MS_SYNCHRONOUS, 0, 8, 0, 1),
@@ -3019,6 +3037,15 @@ static void write_synced_rows(void)
     check(write_ends(VFS_MS_SYNCHRONOUS, OFD_SYNC, 8, 1, 0),
           "and with one fsync through a description with O_SYNC");
     check(write_ends(0, OFD_DSYNC, 8, 0, 1), "O_DSYNC alone asks for one fdatasync");
+    k_memset(&upper, 0, sizeof(upper));
+    real.vmnt = &upper;
+    entry.ofd = &real;
+    behind = &entry;
+    check(write_ends(0, 0, 8, 0, 0), "a write on an overlay asks for no sync");
+    upper.flags = VFS_MS_SYNCHRONOUS;
+    check(write_ends(0, 0, 8, 0, 1),
+          "one whose upper layer is on a mount with sync ends with one fdatasync");
+    behind = NULL;
     file_sync_answer = -EIO;
     check(write_ends(VFS_MS_SYNCHRONOUS, 0, -EIO, 0, 1),
           "a sync that fails is the answer of the write on a mount with sync");
