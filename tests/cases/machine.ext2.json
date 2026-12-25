@@ -744,7 +744,7 @@
     },
     {
       "case_id": "machine.ext2.lookup",
-      "behavior": "ext2probe lookup on the fixture volume mounted for writing, in a machine of 384 MiB: the buffer cache filled to its limit from the fixture and three copies of it on loop devices is past its first 4096 buckets and has a bucket for each buffer, and a read at the cap reads at most 3.5 buffers a get by the cache's counts in /proc/disk; then a thousand files made in one directory and each looked up once, with its blocks in the cache, read no block, at most 3 buffers a get and at most 2 of ext2's nodes a lookup, by ext2_node_visits in /proc/stat",
+      "behavior": "ext2probe lookup on the fixture volume mounted for writing, in a machine of 384 MiB, with a thousand files made in one directory, each beside another: the buffer cache filled to its limit from the fixture, mounted again meanwhile, and three copies of it on loop devices is past its first 4096 buckets and has a bucket for each buffer, and a read at the cap reads at most 3.5 buffers a get by the cache's counts in /proc/disk; then each of the thousand files looked up once, after its neighbour and so with its blocks in the cache, read no block, at most 3 buffers a get and at most 2 of ext2's nodes a lookup, by ext2_node_visits in /proc/stat",
       "units": ["ext2", "rach2/sys/fs/bcache.c", "tests/ext2probe.c", "tests/system/mkext2fixture.sh"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],

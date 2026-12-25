@@ -45,14 +45,15 @@
  * user who may not search its directory; and an unmount forgets the
  * volume's names. The counts are the machine's, so no native run has it.
  *
- * `ext2probe lookup` fills the buffer cache to its limit from the fixture
- * and from copies of it on loop devices, then makes a thousand files in a
- * directory of the fixture and looks each up once, a lookup the name cache
- * passes to ext2 with its blocks in the buffer cache. It judges by the
- * counts of /proc/disk and /proc/stat that the cache is full and its index
- * has a bucket for each buffer, that a get at the cap and a get of a lookup
- * read few buffers, and that a lookup reads few of ext2's nodes in memory.
- * The counts are the machine's, so no native run has it.
+ * `ext2probe lookup` makes a thousand files in a directory of the fixture,
+ * each beside another, fills the buffer cache to its limit from the fixture,
+ * mounted again meanwhile, and from copies of it on loop devices, and looks
+ * each file up once after its neighbour, a lookup the name cache passes to ext2
+ * with its blocks in the buffer cache. It judges by the counts of /proc/disk
+ * and /proc/stat that the cache is full and its index has a bucket for each
+ * buffer, that a get at the cap and a get of a lookup read few buffers, and
+ * that a lookup reads few of ext2's nodes in memory. The counts are the
+ * machine's, so no native run has it.
  *
  * `ext2probe midwrite [BLOCKS]` mounts the fixture for writing, dirties a file
  * of BLOCKS blocks, 6 MiB by default, while the background threshold is out of
@@ -1039,20 +1040,23 @@ static void names_rows(void)
 /*
  * The rows of `ext2probe lookup`.
  *
- * The buffer cache is filled to its limit first, from the fixture and from
- * LOOKUP_COPIES copies of it on loop devices, each a device of its own whose
- * blocks the cache keys apart, since the fixture alone has fewer blocks than
- * the cache of a machine of some memory holds. Then LOOKUP_FILES files are
- * made in one directory and each is looked up once: a lookup the name cache
- * passes to ext2, with its directory and inode blocks in the buffer cache.
- * The kernel's counts judge what each search read: the buffers of the
- * cache's walks for each get, and ext2's nodes in memory for each lookup,
- * which the name cache holds one of for every name it keeps.
+ * LOOKUP_FILES files are made in one directory first, each with a neighbour
+ * made after it. The buffer cache is then filled to its limit, from the fixture
+ * and from LOOKUP_COPIES copies of it on loop devices, each a device of its own
+ * whose blocks the cache keys apart, since the fixture alone has fewer blocks
+ * than the cache of a machine of some memory holds. The fill unmounts the
+ * fixture, which takes the names made out of the name cache. Last each
+ * neighbour is looked up, which brings the blocks of the directory and of the
+ * inodes in, and then each file, once: a lookup the name cache passes to ext2,
+ * with its blocks in the buffer cache. The kernel's counts judge what each
+ * search read: the buffers of the cache's walks for each get, and ext2's nodes
+ * in memory for each lookup, which the name cache holds one of for every name
+ * it keeps.
  */
 
 #define LOOKUP_COPIES        3    /* loop devices over copies of the fixture */
-#define LOOKUP_FILES         1000 /* files made and looked up */
-#define LOOKUP_SPARE         192  /* blocks the fill leaves free for the files */
+#define LOOKUP_FILES         1000 /* files made and looked up, and their neighbours */
+#define LOOKUP_SPARE         192  /* blocks the fill leaves free */
 /* The buckets of the buffer cache's first index, which a full cache of this
  * case's machine must outgrow. */
 #define LOOKUP_FIRST_BUCKETS 4096u
@@ -1335,34 +1339,52 @@ static void lookup_fill(void)
     }
 }
 
-/**
- * Make LOOKUP_FILES files in /e2/lk, then look each up once with stat: each
- * a lookup the name cache passes to ext2, since a name made is not cached,
- * whose blocks are in the buffer cache, so that no block is read. The
- * buffers each get reads and the nodes each lookup reads are judged.
- */
-static void lookup_rows(void)
+/** The path of file `i` in /e2/lk, `letter` `f` for one of the files looked up
+ * and `n` for its neighbour, good until the next call. */
+static const char *lookup_path(char letter, int i)
 {
     static char path[] = "/e2/lk/f0000";
-    struct cache_counts before, after;
-    unsigned gets, lookups;
+
+    path[7] = letter;
+    path[8] = (char)('0' + i / 1000);
+    path[9] = (char)('0' + i / 100 % 10);
+    path[10] = (char)('0' + i / 10 % 10);
+    path[11] = (char)('0' + i % 10);
+    return path;
+}
+
+/** Make the files of `lookup_rows` in /e2/lk, each before its neighbour, so
+ * that the two lie side by side in the directory and in the inode table. */
+static void lookup_make(void)
+{
     int i;
 
     expect_ok(syscall2(SYS_MKDIR, (long)"/e2/lk", 0755), "making the lookup directory");
     for (i = 0; i < LOOKUP_FILES; i++) {
-        path[8] = (char)('0' + i / 1000);
-        path[9] = (char)('0' + i / 100 % 10);
-        path[10] = (char)('0' + i / 10 % 10);
-        path[11] = (char)('0' + i % 10);
-        make_file(path, "making a file to look up");
+        make_file(lookup_path('f', i), "making a file to look up");
+        make_file(lookup_path('n', i), "making a neighbour of a file to look up");
+    }
+}
+
+/**
+ * Look each neighbour up, then each file of `lookup_make` once with stat: a
+ * lookup the name cache passes to ext2, since a name made stays in that cache
+ * only until its volume is unmounted, as `lookup_fill` has done, and whose
+ * blocks the neighbours' lookups left in the buffer cache, so that no block is
+ * read. The buffers each get reads and the nodes each lookup reads are judged.
+ */
+static void lookup_rows(void)
+{
+    struct cache_counts before, after;
+    unsigned gets, lookups;
+    int i;
+
+    for (i = 0; i < LOOKUP_FILES; i++) {
+        expect_stat(lookup_path('n', i), 0, "a lookup of a file's neighbour");
     }
     before = cache_counts();
     for (i = 0; i < LOOKUP_FILES; i++) {
-        path[8] = (char)('0' + i / 1000);
-        path[9] = (char)('0' + i / 100 % 10);
-        path[10] = (char)('0' + i / 10 % 10);
-        path[11] = (char)('0' + i % 10);
-        expect_stat(path, 0, "a lookup of a file made");
+        expect_stat(lookup_path('f', i), 0, "a lookup of a file made");
     }
     after = cache_counts();
     gets = (after.hits - before.hits) + (after.fills - before.fills);
@@ -1883,6 +1905,7 @@ void probe_main(unsigned long *sp)
     } else if (streq(mode, "names")) {
         names_rows();
     } else if (streq(mode, "lookup")) {
+        lookup_make();
         lookup_fill();
         lookup_rows();
         lookup_clean();
