@@ -37,10 +37,11 @@
  * unless the rename takes a hold on the target while the unmount's put frees
  * it, which stops the kernel or gives a rename EBUSY. Prints
  * `renlockmusl: ROW: N rounds` for each row, with a line for every 300 of a
- * longer one, since a round that waits for a busy disk takes some 0.1 s and a
- * runner takes a long silence for a stand, and RENLOCKMUSL OK, or what
- * failed and RENLOCKMUSL FAIL with status 1. Needs root, and debugfs for
- * the last row.
+ * longer one, which tells a slow round, some 0.1 s on a busy host, from a
+ * stand, and RENLOCKMUSL OK, or what failed and RENLOCKMUSL FAIL with status
+ * 1. The runner does not count these lines as progress, so the case's bounds
+ * must hold for the 3000 rounds of `freed`. Needs root, and debugfs for the
+ * last row.
  */
 
 #define _GNU_SOURCE
