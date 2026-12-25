@@ -2803,28 +2803,34 @@ static void error_rows(void)
 /**
  * Damage that a mount to read meets is on the disk once a remount has made it
  * writable. A check of the volume by e2fsck in between, which clears the bit
- * the disk had when it was mounted, is not undone.
+ * the disk had when it was mounted, or mends what the mount met, is not undone.
  */
 static void error_again_rows(void)
 {
+    static const char *const names[] = {"an error met by a mount to read",
+                                        "an error e2fsck cleared",
+                                        "an error met, and a check by e2fsck since"};
     uint8_t *made = volume_make(&shapes[0]);
     int i;
 
-    for (i = 0; i < 2; i++) {
+    for (i = 0; i < 3; i++) {
         memset(known, 0, sizeof(known));
-        row_begin(made, i ? "an error e2fsck cleared" : "an error met by a mount to read");
+        row_begin(made, names[i]);
         recording = 0;
         step = "a mount to read";
-        if (i) {
+        if (i == 1) {
             disk[SB + 58] |= 2;
         }
         went(volume_mount(&vfs_ext3_type, VFS_MS_RDONLY, ""), "the mount");
-        if (i) {
+        if (i == 1) {
             disk[SB + 58] &= (uint8_t)~2u;
         } else {
             ext2_mark_error(em);
             work_one_run();
             check(!v_error(disk), "void: a mount to read has written the error");
+        }
+        if (i == 2) {
+            wr32(disk + SB + 64, rd32(disk + SB + 64) + 1); /* s_lastcheck */
         }
         step = "remount writable";
         went(OPS->remount(&mnt, 0, ""), "the remount");

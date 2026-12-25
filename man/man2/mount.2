@@ -194,6 +194,10 @@ may have mended it while it was mounted read-only; another volume in its
 place, or one with changes to replay, is
 .Er EUCLEAN ,
 and the mount stays as it was.
+An error that the mount met while it was read-only is recorded in the volume
+then, unless
+.Xr e2fsck 8
+has checked it since.
 A remount that adds
 .Dv MS_SYNCHRONOUS
 or

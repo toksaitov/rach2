@@ -1197,6 +1197,7 @@ static void state_take(struct ext2_mount *em, const uint8_t *sb)
     uint32_t v = ext2_le16(sb + 60);
 
     em->state = em->state_stored = ext2_le16(sb + 58);
+    em->last_check = ext2_le32(sb + 64);
     em->disk_errors = v == EXT2_ERRORS_CONTINUE || (v == EXT2_ERRORS_PANIC && disk_stays(em))
                           ? (int)v
                           : EXT2_ERRORS_RO;
@@ -1752,14 +1753,17 @@ static void most_bytes_set(struct ext2_mount *em)
  * step under `em->count_lock`, since `statfs` reads them, and each descriptor
  * under its group's lock with the group's state, which has no bitmap checked or
  * damaged, so that each is judged by what the disk has now. An error that the
- * mount met while it only read is not on the disk and stays in the state; one
- * that was there is e2fsck's to clear. No writer is in. */
+ * mount met while it only read is not on the disk and stays in the state,
+ * unless e2fsck has checked the volume since; one that was there is e2fsck's to
+ * clear. No writer is in. */
 static void volume_take(struct ext2_mount *em, const struct ext2_mount *now)
 {
     uint32_t flags = spin_lock_irqsave(&em->count_lock), g;
+    uint32_t met = em->state & ~em->state_stored & EXT2_ERROR_FS;
 
-    em->state = now->state | (em->state & ~em->state_stored & EXT2_ERROR_FS);
+    em->state = now->state | (now->last_check == em->last_check ? met : 0);
     em->state_stored = now->state;
+    em->last_check = now->last_check;
     em->compat = now->compat;
     em->incompat = now->incompat;
     em->ro_compat = now->ro_compat;
