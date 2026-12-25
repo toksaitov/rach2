@@ -390,6 +390,14 @@ The search at a2368cd0a8, by stream J, found these besides:
 | The features of the volumes we make | written out in `tools/image/mkext2.sh`, `nix/boot/mkroot.sh`, `nix/guest-store/mkstore.sh`, `tests/system/systemd/mkdisk.sh` and `nix/boot/check.py`. They are in one file now, `tools/image/extprofile.sh`, for each of the three types |
 | A volume that a bench makes itself, always ext2 | `tools/lenovo/memaccept/guest.sh:136`, `bed/nctx/fallback.py:116`, `tools/etude/native_prepare_image.c:336`, and the suites' own disks. They name what they have made, and stay |
 
+The search at 771a25e6f9, once all three types were written, found the last ones:
+
+| Volume | Where |
+|---|---|
+| The installed root and `/data`, judged by the release's acceptance, which refused a root of another type than ext2 or krffs | `tests/system/accept/metal_accept.sh`, its C twin `tests/cases/machine/metal_accept.c` and `tests/system/metal_installed_disks.sh` |
+| `/data` of the LENOVO, mounted or looked for by four checks run there | `tests/native/crysis.sh`, `display.sh`, `gpuvideo.sh` and `keptcopy.sh` |
+| The volumes of the check of the real system, always ext2 | `tests/system/generations/check.py`; they are ext4 now, but for the trial's |
+
 A list in place of a type, `ext4,ext3,ext2`, is what a shell script and an fstab say. `auto` would have util-linux's `mount` ask `blkid`, and a kernel without ext4 refuse our ext2 volumes.
 
 **Comparing the type is the quieter fault,** since nothing is refused:
