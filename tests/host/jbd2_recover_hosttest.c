@@ -207,14 +207,19 @@ static uint32_t sum_be(uint32_t crc, const uint8_t *p, uint32_t len)
     return crc;
 }
 
+#if defined(__x86_64__) || defined(__i386__)
+#include "../../rach2/sys/arch/x86/crc32c.c"
+#endif
+
 /** CRC-32C against the values RFC 3720 gives, and against the definition at
  * every alignment and short length, whole and in two pieces. */
-static void crc_rows(void)
+static void crc_values(void)
 {
     static uint8_t bytes[4096 + 16];
     uint32_t i, at, len;
 
     CHECK(~crc32c(~0u, "123456789", 9) == 0xe3069283u, "crc32c: the check value");
+    memset(bytes, 0, 32);
     CHECK(~crc32c(~0u, bytes, 32) == 0x8a9136aau, "crc32c: 32 zeros");
     memset(bytes, 0xff, 32);
     CHECK(~crc32c(~0u, bytes, 32) == 0x62a8ab43u, "crc32c: 32 bytes of 0xff");
@@ -235,6 +240,20 @@ static void crc_rows(void)
                   slow_crc32c(~0u, bytes + at, 4000 + at),
               "crc32c: in two pieces from %u", at);
     }
+}
+
+/** The rows of `crc_values` by the tables, and by the instruction of a PC's
+ * processor that has it. */
+static void crc_rows(void)
+{
+    crc_values();
+#if defined(__x86_64__) || defined(__i386__)
+    if (__builtin_cpu_supports("sse4.2")) {
+        crc32c_use(arch_crc32c);
+        crc_values();
+        crc32c_use(0);
+    }
+#endif
 }
 
 /* ---- a disk ---- */

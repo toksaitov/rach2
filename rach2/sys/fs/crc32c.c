@@ -1,6 +1,9 @@
-/* The CRC-32C of ext4's metadata, as crc32c.h describes it, eight bytes at a
- * time in the way of sys/lib/crc32.c. */
+/* The CRC-32C of ext4's metadata, as crc32c.h describes it: by the processor's
+ * instruction, or eight bytes at a time in the way of sys/lib/crc32.c. */
 #include "crc32c.h"
+
+/* What `crc32c_use` named, or NULL for the tables. */
+static uint32_t (*crc32c_by)(uint32_t crc, const void *p, uint32_t len);
 
 /* crc32c_table[k][b]: the CRC of the byte b followed by k zero bytes. The
  * tables and the flag are volatile so that the compiler keeps the order of
@@ -32,12 +35,20 @@ static void crc32c_fill(void)
     crc32c_ready = 1;
 }
 
+void crc32c_use(uint32_t (*by)(uint32_t crc, const void *p, uint32_t len))
+{
+    crc32c_by = by;
+}
+
 /** Carry `crc` over the `len` bytes at `bytes`, as crc32c.h says. */
 uint32_t crc32c(uint32_t crc, const void *bytes, uint32_t len)
 {
     const uint8_t *p = (const uint8_t *)bytes;
     uint32_t a, b;
 
+    if (crc32c_by) {
+        return crc32c_by(crc, bytes, len);
+    }
     if (!crc32c_ready) {
         crc32c_fill();
     }
