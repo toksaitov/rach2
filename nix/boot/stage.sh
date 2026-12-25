@@ -19,7 +19,9 @@
 #
 # mkroot.sh leaves holes in the image, and they are filled with zeros here: a
 # write into a hole needs a block of the data partition, and on a full one it
-# fails, which makes the running system's root read-only.
+# fails, which makes the running system's root read-only. The image has the name
+# root.ext2.part until it is filled and on the disk, so that a loss of power
+# before that leaves no root.ext2, and the script can be run again.
 #
 # The image is the installed system's state once it has booted, so a DATA that
 # has one already is refused. NIX_ROOT_SIZE is the image's size, 4G unless it
@@ -52,14 +54,16 @@ profiles=$data/nix/var/nix/profiles
 }
 # The pin is of its own, since the profile's links may go, and a profile that
 # was here keeps the links it had. mkroot.sh writes every file system to the
-# disk before it gives the image its name, so no image is there without it.
+# disk before the image gets its name, so no image is there without it.
 pins=$data/nix/var/nix/gcroots/rach2
 mkdir -p "$pins"
 ln -sfn "$generation" "$pins/running"
-sh "$here/mkroot.sh" "$init" "$generation" "$image" "${NIX_ROOT_SIZE:-4G}"
-said=$(dd if="$image" of="$image" bs=1M conv=notrunc,fsync 2>&1) || {
-    rm -f "$image"
+sh "$here/mkroot.sh" "$init" "$generation" "$image.part" "${NIX_ROOT_SIZE:-4G}"
+said=$(dd if="$image.part" of="$image.part" bs=1M conv=notrunc,fsync 2>&1) || {
+    rm -f "$image.part"
     echo "stage: $image: not written in full: $said" >&2
     exit 1
 }
+mv -f "$image.part" "$image"
+sync
 echo "stage: $data: starts $generation"
