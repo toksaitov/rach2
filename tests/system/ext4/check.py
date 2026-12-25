@@ -743,8 +743,9 @@ def room(name, jobs):
 def names():
     """Every case, in order. The built-in faults try the judge on Linux's logs
     alone: Rach2 moves its journal's tail long before it needs the room, so that
-    in a log of its own the loss of the flush behind that write shows nowhere."""
-    both = [load for load in LOADS if load not in OURS]
+    in a log of its own the loss of the flush behind that write shows nowhere.
+    The load `first` is no case: it makes the volume of the case `mounts`."""
+    both = [load for load in LOADS if load not in OURS and load != "first"]
     own = ["%s-%s" % (fs, load) for load in both for fs in ("ext3", "ext4")]
     faults = ["%s-faults" % fs for fs in ("ext3", "ext4")]
     broken = list(OURS) + ["mounts"] + ["fails-" + kind for kind in FAILS]
