@@ -1440,15 +1440,17 @@ void ext2_dir_block_note(struct ext2_mount *em, uint64_t off)
  * is -EIO here before any entry is written. 0, or -errno, with the entries
  * untouched.
  *
- * On a volume with a journal the index of a directory is kept as its entries
- * change (ext4_htree.c). Without one this driver keeps the linear entries only,
- * which an index leaves readable
- * as they are: the index root lies in the slack of `..`, and each index
- * block is one empty entry spanning it. An index left set over changed
- * entries would be stale, so the flag goes, as Linux's ext2 drops it on
- * every change (fs/ext2/dir.c:468, 555 and 609 in Linux 6.12.115), and
- * e2fsck -D builds the index again. Storing the inode first means that no
- * stop leaves a changed directory marked indexed.
+ * On a volume with a journal and `dir_index` the index of a directory is kept
+ * as its entries change (ext4_htree.c). Without one of them this driver keeps
+ * the linear entries only, which an index leaves readable as they are: the
+ * index root lies in the slack of `..`, and each index block is one empty entry
+ * spanning it. An index left set over changed entries would be stale, so the
+ * flag goes, as Linux's ext2 drops it on every change (fs/ext2/dir.c:468, 555
+ * and 609 in Linux 6.12.115), and e2fsck -D builds the index again. Storing the
+ * inode first means that no stop leaves a changed directory marked indexed. On
+ * a volume with checksums the index blocks have theirs in another place than
+ * blocks of names, so there the directory is damaged and -EIO, as Linux's ext4
+ * refuses its inode.
  *
  * A growth whose store failed (`dir_grow`) leaves the larger size, its new
  * pointer and `i_blocks` in memory with the mark, and the empty block it
@@ -1480,6 +1482,9 @@ int ext2_dir_settle(struct ext2_mount *em, struct ext2_node *d)
 
     if (d->fenced) {
         return -EIO;
+    }
+    if (indexed && em->csum.on) {
+        return ext2_dir_damaged(em, d->ino, "it has an index, and the volume no feature for one");
     }
     if (!indexed && !d->unstored) {
         return 0;

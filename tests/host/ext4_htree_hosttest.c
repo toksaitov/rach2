@@ -1671,6 +1671,51 @@ static void damage_dot(void)
     ext2_release(&mnt, ls.open);
 }
 
+/** Make the mounted directory's changes of a row that begins with damage on a
+ * volume with checksums: names go in, or are refused with EIO. Every name that
+ * was found before is found after them, read again from the disk, and so is
+ * each that went in. How many did. */
+static uint32_t damage_changes(void)
+{
+    static uint8_t found[NAMES];
+    uint32_t i, in = 0;
+
+    for (i = 0; i < NAMES; i++) {
+        found[i] = i < 3000 && name_find(i) == 1;
+    }
+    for (i = 5000; i < 7000; i++) {
+        int rc = name_turn(i, 1);
+
+        check(rc == 0 || rc == -EIO, "name %u goes in with %d", i, rc);
+        found[i] = rc == 0;
+        in += rc == 0;
+    }
+    if (bcache_invalidate(&dev) != 0) {
+        k_panic("the cache did not empty");
+    }
+    for (i = 0; i < NAMES; i++) {
+        int rc = found[i] ? name_find(i) : 1;
+
+        if (!check(rc == 1, "name %u, found before, is found with %d", i, rc)) {
+            break;
+        }
+    }
+    return in;
+}
+
+/** An index on a volume with checksums and without the feature: the names are
+ * looked for in every block, and none goes into a block of the index, where it
+ * would leave the checksum without a place. */
+static void damage_feature(void)
+{
+    wr32(disk + SB + 92, rd32(disk + SB + 92) & ~DIR_INDEX);
+    volume_mount("damage: an index without the feature");
+    said = "";
+    check(name_find(1) == 1 && name_find(2999) == 1, "its names are not found");
+    check(damage_changes() == 0, "names go into a directory whose index stays");
+    check(rd32(v_inode(dir_ino) + 32) & INDEXED, "the index is given up");
+}
+
 /** Each damage of an index that a reader can see leaves every name found and
  * listed, by the scan, and names go on to come and go, after the index is given
  * up when its root is damaged; with the others each call ends. */
@@ -1749,9 +1794,12 @@ static void damage_rows(void)
         memcpy(disk, made, disk_bytes);
         damage_dot();
         volume_drop();
-        said = "";
         free(made);
     }
+    volume_make(1024, 32, "dir_index,metadata_csum", tree, 3000, 1);
+    damage_feature();
+    volume_drop();
+    said = "";
 }
 
 /** On a volume with checksums each block of a directory has its own right one
