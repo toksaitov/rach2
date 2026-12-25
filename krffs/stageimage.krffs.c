@@ -1399,8 +1399,8 @@ static bool stage_manifest(struct krffs_file_system *file_system, const char *pa
  * A fresh image whose tree measures no larger than the image, which only the
  * allocator's absorbed spare bytes can cause, gets no shortfall either.
  *
- * The memory is not a mapping of a file, so the syncs of the staging fail
- * there, which is harmless: nothing reads the memory but this function.
+ * The memory is not a mapping of a file. The caller has the syncs of the
+ * staging deferred (`krffs_defer_syncs`), so that none is asked for it.
  */
 static void measure_tree(const char *manifest, const char *image, uint64_t size, uint64_t in_use)
 {
@@ -1459,7 +1459,8 @@ static void measure_tree(const char *manifest, const char *image, uint64_t size,
  * made, or into DIRECTORY, which must not exist yet, so that nothing an
  * earlier run left can end up in an image.
  *
- * The image is written without mounting it, directories and files alike.
+ * The image is written without mounting it, directories and files alike, and
+ * goes to its medium once, at the end, since nobody reads it before.
  * Its root gets the owner 0:0 and the fixed staged time in place of the
  * builder's and the time of `mkfs.krffs`, so that an image built twice from
  * one tree is one image, whoever builds it. Only directories are found or
@@ -1560,7 +1561,7 @@ int main(int argc, char **argv)
         file_system.node->modification_time = staged_time;
         file_system.node->attribute_change_time = staged_time;
     }
-    krffs_sync_mapping(file_system.node, sizeof(*file_system.node));
+    krffs_defer_syncs(1);
     in_use = tree_bytes(&file_system);
 
 stage:
@@ -1580,6 +1581,13 @@ stage:
                    tree_nodes);
         }
     } else if (exit_status == EXIT_SUCCESS) {
+        krffs_defer_syncs(0);
+        if (krffs_sync_mapping(file_system.node, file_system.size) != 0) {
+            fprintf(stderr, "stageimage: cannot write '%s': %s.\n", argv[2], strerror(errno));
+            exit_status = EXIT_FAILURE;
+
+            goto cleanup;
+        }
         free_after = total_free_space(&file_system);
         printf("stageimage: built '%s' from '%s' (%llu of %llu bytes used, %llu free).\n", argv[2],
                argv[1], (unsigned long long)(file_system.size - free_after),
