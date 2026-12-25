@@ -8296,7 +8296,8 @@ static void synth_target(struct synth_node *n)
 }
 
 /** The `lookup_name` of devtmpfs: `synth_lookup_at` of the one name, by the
- * path of the directory. */
+ * path of the directory. A mount made at the name since the walk looked for
+ * one, which the lookup enters, is left, and the full walk finds it. */
 static int dev_lookup_name(struct vfs_mount *mnt, void *dir, const char *name, void **node)
 {
     struct synth_tail tail;
@@ -8323,6 +8324,9 @@ static int dev_lookup_name(struct vfs_mount *mnt, void *dir, const char *name, v
             rc = -EAGAIN;
         }
     } else if (rc != -ENOENT) {
+        if (rc == VFS_ENTER) {
+            vfs_leave(*node);
+        }
         rc = -EAGAIN;
     }
     return rc;
