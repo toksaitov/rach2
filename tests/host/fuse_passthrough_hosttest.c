@@ -17,13 +17,15 @@
  *
  * An append goes to the end the backing file has, past what another wrote
  * there, with the parts of a vector as one, and is cut at RLIMIT_FSIZE there. A
- * write goes on past an absent page,
- * into the pages of a mapping made meanwhile, and ends where a loop device was
- * attached. A read takes each page from the mapping that began to store while
- * it slept. A sync writes the pages of the mappings and then the file, and a
- * write on a mount with `sync`, or to an overlay over one, ends with one. A
- * file that is immutable or append-only refuses the opens and the writes that
- * chattr(1) says.
+ * write goes on past an absent page, into the pages of a mapping made
+ * meanwhile, and ends where a loop device was attached. A read takes each page
+ * from the mapping that began to store while it slept. A sync writes the pages
+ * of the mappings and then the file, and a write on a mount with `sync`, or to
+ * an overlay over one, ends with one; it tells an earlier failure of the file's
+ * own write-back, once. A file that is immutable or append-only refuses the
+ * opens and the writes that chattr(1) says. A backing file that passes through
+ * to another finds the end of an append itself, and SIGKILL ends the wait for
+ * its lock.
  */
 #include "block/loop.h"
 #include "fs/fd.h"
@@ -83,6 +85,14 @@ static int looped;
 static char syncs[16];
 static uint32_t synced;
 static int sync_error;
+
+/* The failure of an earlier write-back of the file alone, or 0. */
+static int own_error;
+
+/* The backing file passes through to another, whose end is `below`; and the
+ * wait for its lock is ended by SIGKILL. */
+static int stacked, killed;
+static uint64_t below;
 
 /* The caller's memory, its page that is absent, or PAGES for none, and
  * whether it can be brought in. */
@@ -300,11 +310,21 @@ void vfs_node_lock(const struct vfs_ref *ref)
     node_held = 1;
 }
 
-/** Give the node lock back. */
+/** Take the node lock, unless SIGKILL ends the wait. */
+int vfs_node_lock_killable(const struct vfs_ref *ref)
+{
+    if (killed) {
+        return -EINTR;
+    }
+    vfs_node_lock(ref);
+    return 0;
+}
+
+/** Give the node lock back, which a killed caller does not hold. */
 void vfs_node_unlock(const struct vfs_ref *ref)
 {
     (void)ref;
-    CHECK(node_held, "the node lock held");
+    CHECK(node_held || killed, "the node lock held");
     node_held = 0;
 }
 
@@ -369,6 +389,45 @@ int32_t vfs_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t
         size = offset + count;
     }
     return (int32_t)count;
+}
+
+/** Append to the file below, for a backing file that passes through to it. */
+int32_t vfs_append(struct vfs_mount *mnt, void *handle, const struct kernel_iovec *iov, int count,
+                   uint64_t *end)
+{
+    uint32_t len = 0;
+    int i;
+
+    (void)mnt;
+    CHECK(handle == &opened && write_held && node_held, "an append under the file's locks");
+    if (!stacked) {
+        return -EOPNOTSUPP;
+    }
+    for (i = 0; i < count; i++) {
+        len += (uint32_t)iov[i].iov_len;
+    }
+    below += len;
+    *end = below;
+    return (int32_t)len;
+}
+
+/** No failure of the file has been told. */
+uint32_t vfs_ino_err_sample(struct vfs_mount *mnt, uint64_t ino)
+{
+    (void)mnt;
+    CHECK(ino == FILE_INO, "the backing file's number");
+    return 0;
+}
+
+/** Tell the failure of the file's write-back to the open that has not heard. */
+int vfs_ino_err_check(struct vfs_mount *mnt, uint64_t ino, uint32_t *seen)
+{
+    int rc = *seen ? 0 : own_error;
+
+    (void)mnt;
+    CHECK(ino == FILE_INO && seen == &file.backing_own_seen, "the file's own errors");
+    *seen = own_error != 0;
+    return rc;
 }
 
 /** Note a sync of the kind `c`, and give its answer. */
@@ -517,7 +576,8 @@ static int begin(uint32_t len, uint32_t flags)
     k_memset(syncs, 0, sizeof(syncs));
     size = len;
     absent = PAGES;
-    mapped = stores = looped = unreachable = sync_error = 0;
+    mapped = stores = looped = unreachable = sync_error = own_error = 0;
+    stacked = killed = 0;
     synced = 0;
     disk.flags = 0;
     caller.rlim[RLIM_FSIZE].cur = RLIM_INFINITY;
@@ -638,6 +698,28 @@ static void watch_row(void)
     end();
 }
 
+/** The backing file passes through to another in its turn, which has grown past
+ * the size that its mount keeps: an append goes to the end the file below has,
+ * and SIGKILL ends the wait for the lock with nothing written. */
+static void stacked_row(void)
+{
+    uint64_t at = 100;
+
+    CHECK(begin(100, OFD_APPEND | 1u) == 0, "a file opened to append");
+    stacked = 1;
+    below = 150;
+    CHECK(write_user(20, &at, 1) == 20 && below == 170 && at == 170,
+          "an append goes to the end of the file below");
+    CHECK(size == 100 && node.attr.size == 170, "and not to the size kept between");
+    killed = 1;
+    CHECK(write_user(20, &at, 1) == -EINTR && below == 170 && at == 170,
+          "a killed append writes nothing");
+    killed = 0;
+    looped = 1;
+    CHECK(write_user(20, &at, 1) == -EBUSY && below == 170, "nor does one beside a loop device");
+    end();
+}
+
 /** Another thread maps the file. */
 static void map_file(void)
 {
@@ -732,6 +814,11 @@ static void sync_row(void)
     sync_error = -EIO;
     CHECK(write_user(10, &at, 0) == -EIO && at == 40, "whose failure is the write's");
     end();
+    (void)begin(100, 2u);
+    own_error = -ENOSPC;
+    CHECK(fuse_backing_sync(&file, 0) == -ENOSPC && fuse_backing_sync(&file, 0) == 0,
+          "a sync tells an earlier failure of the file's own write-back, once");
+    end();
 }
 
 /** The flags of chattr(1) on the backing file, which the daemon's attributes do
@@ -770,6 +857,7 @@ int main(void)
     append_row();
     vector_row();
     watch_row();
+    stacked_row();
     absent_row();
     read_row();
     sync_row();

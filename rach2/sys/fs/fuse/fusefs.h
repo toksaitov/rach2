@@ -160,13 +160,13 @@ struct fuse_file {
     uint64_t next_read; /* where a sequential read goes on, for readahead */
     int32_t backing_id; /* OPEN's or CREATE's, with FUSE_OPEN_PASSTHROUGH */
     /* The I/O mode the open took (`fuse_file_io_open`): the backing file it
-     * passes through to, held, with a handle of its own opened on it and a
-     * cursor into the write-back errors of its file system
-     * (`vfs_wb_err_sample`), or `cached` for an open counted among its node's
-     * `cached_opens`. */
+     * passes through to, held, with a handle of its own opened on it and
+     * cursors into the write-back errors of its file system
+     * (`vfs_wb_err_sample`) and of the file alone (`vfs_ino_err_sample`), or
+     * `cached` for an open counted among its node's `cached_opens`. */
     struct fuse_backing *backing;
     void *backing_handle;
-    uint32_t backing_seen;
+    uint32_t backing_seen, backing_own_seen;
     int cached;
     uint32_t wb_seen;              /* the node's `wb_fails` when an fsync here last asked */
     struct fuse_file *next_writer; /* the node's `writers`, while on it */
@@ -519,18 +519,20 @@ int32_t fuse_backing_read(struct fuse_file *f, void *buf, uint32_t count, uint64
  * from before that end is read to after the last element. The bytes go into the
  * pages mappings hold too. `*offset` moves past the bytes written, the size
  * kept grows to it, the attributes expire and the pages the write covers go. On
- * a backing mount with `sync` the write ends
- * with that file's sync. The bytes written, or the backing file's error,
- * -EBUSY for one that a loop device stands on, -EFBIG for an append at the
- * limit, and -EPERM for a write in place of a file that is append-only. May
- * sleep.
+ * a backing mount with `sync`, or an overlay with its upper layer on one, the
+ * write ends with that file's sync. The bytes written, or the backing file's
+ * error, -EBUSY for one that a loop device stands on, -EFBIG for an append at
+ * the limit, -EPERM for a write in place of a file that is append-only, and
+ * -EINTR for a SIGKILL that ended the wait for a lock of a file served by
+ * another daemon. May sleep.
  */
 int32_t fuse_backing_write(struct fuse_file *f, const struct kernel_iovec *iov, int count,
                            uint64_t *offset, int append);
 
 /** Sync the backing file of the passthrough file `f`, with the pages its
  * mappings hold, or its data alone for `data_only`: 0, the sync's error, or one
- * of a write-back since the file last asked. May sleep. */
+ * of a write-back of the file or its file system since `f` last asked, which it
+ * hears once. May sleep. */
 int fuse_backing_sync(struct fuse_file *f, int data_only);
 
 /** The depth of file systems stacked under the mount `mnt`, as Linux keeps

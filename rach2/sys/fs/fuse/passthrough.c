@@ -298,6 +298,7 @@ static int passthrough_open(struct fuse_file *f)
     n->backing_opens++;
     depth = fuse_conn_pause(fc);
     vfs_wb_err_sample(b->ofd->vmnt, &f->backing_seen, &unused);
+    f->backing_own_seen = vfs_ino_err_sample(b->ofd->vmnt, b->ofd->ino);
     rc = backing_file_open(b->ofd, f->flags, &f->backing_handle);
     fuse_conn_resume(fc, depth);
     if (rc != 0) {
@@ -558,6 +559,34 @@ static int backing_end(const struct vfs_ref *file, uint32_t *count, uint64_t *of
     return rc;
 }
 
+/** Append the `count` elements at `iov`, of `bytes` together, to the backing
+ * file `file` of `f`, whose write lock and node lock the caller holds: the
+ * bytes written, with the place of the first in `*offset`, or an error. A file
+ * that passes through to another in its turn finds the end there itself
+ * (`vfs_append`), as Linux gives its write IOCB_APPEND, since the size its
+ * mount keeps may be older than that end. */
+static int32_t backing_append(const struct fuse_file *f, const struct vfs_ref *file,
+                              const struct kernel_iovec *iov, int count, uint32_t bytes,
+                              uint64_t *offset)
+{
+    uint64_t end;
+    int32_t rc;
+
+    if (loop_backs(file->mnt, file->node)) {
+        return -EBUSY;
+    }
+    rc = vfs_append(file->mnt, f->backing_handle, iov, count, &end);
+    if (rc == -EOPNOTSUPP) {
+        rc = backing_end(file, &bytes, offset);
+        return rc == 0 ? backing_write_vector(f, file, iov, count, bytes, *offset) : rc;
+    }
+    if (rc > 0) {
+        *offset = end - (uint32_t)rc;
+    }
+    return rc;
+}
+
+/* The answer is chosen as fsync(2) chooses it (`sync_entry`, syscall_fs.c). */
 int fuse_backing_sync(struct fuse_file *f, int data_only)
 {
     struct fuse_conn *fc = f->node->fs->conn;
@@ -566,9 +595,13 @@ int fuse_backing_sync(struct fuse_file *f, int data_only)
     int pages = filemap_write_file(ofd->vmnt, ofd->ino);
     int rc = data_only ? vfs_fdatasync(ofd->vmnt, f->backing_handle, &f->backing_seen)
                        : vfs_fsync(ofd->vmnt, f->backing_handle, &f->backing_seen);
+    int kept = vfs_ino_err_check(ofd->vmnt, ofd->ino, &f->backing_own_seen);
 
     fuse_conn_resume(fc, depth);
-    return pages != 0 ? pages : rc;
+    if (pages != 0 && !(pages == -EROFS && rc == -EIO)) {
+        return pages;
+    }
+    return rc != 0 ? rc : kept;
 }
 
 int32_t fuse_backing_write(struct fuse_file *f, const struct kernel_iovec *iov, int count,
@@ -578,7 +611,7 @@ int32_t fuse_backing_write(struct fuse_file *f, const struct kernel_iovec *iov, 
     struct fuse_conn *fc = n->fs->conn;
     struct vfs_ref file;
     uint32_t bytes = 0;
-    int32_t rc = 0;
+    int32_t rc;
     int depth, i, synced = 0;
 
     for (i = 0; i < count; i++) {
@@ -592,12 +625,10 @@ int32_t fuse_backing_write(struct fuse_file *f, const struct kernel_iovec *iov, 
         return -EPERM; /* F_SETFL, which took O_APPEND away, asked the daemon's file alone */
     }
     vfs_write_lock(&file);
-    vfs_node_lock(&file);
-    if (append) {
-        rc = backing_end(&file, &bytes, offset);
-    }
+    rc = vfs_node_lock_killable(&file);
     if (rc == 0) {
-        rc = backing_write_vector(f, &file, iov, count, bytes, *offset);
+        rc = append ? backing_append(f, &file, iov, count, bytes, offset)
+                    : backing_write_vector(f, &file, iov, count, bytes, *offset);
     }
     vfs_node_unlock(&file);
     vfs_write_unlock(&file);
