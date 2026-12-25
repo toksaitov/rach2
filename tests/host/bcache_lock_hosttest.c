@@ -34,7 +34,8 @@
  * blocks kept from their places by a transaction and let go by turns: no kept
  * version may reach the device. It runs again with a device that fails some of
  * those writes, where a sync may fail, but one that answers 0 has still left
- * every version let go before it began.
+ * every version let go before it began; its threads go on until enough have
+ * failed.
  *
  * Four rows drop a halted device's buffers, as its unmount does, while a write
  * chosen before the halt is on its way, and then write its block as the next
@@ -315,7 +316,7 @@ int kirq_enabled(void)
     return !irqs_off;
 }
 
-/* The failed writes the cache records, which no row makes. */
+/* The failed writes the cache records, which one row alone makes. */
 static int device_failures;
 
 /** Count a failed write the cache records. */
@@ -904,6 +905,21 @@ static void shrink_step(struct worker *w)
           "a shrink frees no more buffers than requested");
 }
 
+/* The failed writes the row that has them must pass, and the most times its
+ * steps that a thread takes for them. */
+#define FAILURES_LEAST 100
+#define STEPS_MOST     50
+
+/** Whether a thread that has taken `i` steps takes one more: each of its own,
+ * and, in the row whose writes fail, others until enough have failed. Only a
+ * sync's writes fail, and a syncer may be through its steps before the writers
+ * have made it many. */
+static int steps_left(const struct worker *w, int i)
+{
+    return i < w->steps || (failing && i < w->steps * STEPS_MOST &&
+                            __atomic_load_n(&device_failures, __ATOMIC_SEQ_CST) <= FAILURES_LEAST);
+}
+
 /** A thread of a row: be its process and take its steps. */
 static void *worker_run(void *arg)
 {
@@ -912,7 +928,7 @@ static void *worker_run(void *arg)
 
     thread_proc = &w->proc;
     dice = w->seed;
-    for (i = 0; i < w->steps; i++) {
+    for (i = 0; steps_left(w, i); i++) {
         walked = 0;
         if (w->role == ROLE_WRITER) {
             write_step(w);
@@ -987,7 +1003,7 @@ static void run_row(const char *row, int n, const int *roles, uint32_t first, ui
     CHECK(host_threads_run(n, worker_run, args) == 0,
           "every thread of the row starts and is joined");
     thread_proc = &workers[0].proc;
-    CHECK(failing ? device_failures > 100 : device_failures == 0,
+    CHECK(failing ? device_failures > FAILURES_LEAST : device_failures == 0,
           "writes fail in the row that has them fail, and in no other");
     failing = device_failures = 0;
     disk.flags &= ~(uint32_t)BLOCK_WRITE_FAILED;
