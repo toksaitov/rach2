@@ -153,6 +153,7 @@ static short dev_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 }
 
 static int32_t dev_disk_rescan(fd_entry_t *e);
+static int32_t dev_disk_eject(fd_entry_t *e, uint32_t request, uintptr_t arg);
 static int32_t dev_disk_discard(fd_entry_t *e, uint32_t request, uintptr_t arg);
 static int32_t dev_getgeo(fd_entry_t *e, uintptr_t arg);
 static int32_t dev_sector_size(fd_entry_t *e, uintptr_t arg);
@@ -176,7 +177,8 @@ static int32_t dev_block_info(fd_entry_t *e, uint32_t request, uintptr_t arg);
  * reads for every device it reports. `BLKDISCARD` (0x1277), `BLKZEROOUT`
  * (0x127F) and `BLKSECDISCARD` (0x127D) discard or zero a range of a disk
  * node (`dev_disk_discard`), and `BLKDISCARDZEROES` (0x127C) answers 0, as
- * Linux has since 4.12.
+ * Linux has since 4.12. `CDROM_LOCKDOOR` (0x5329) and `CDROMEJECT` (0x5309)
+ * let go of a stick (`dev_disk_eject`).
  */
 static int32_t dev_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 {
@@ -201,6 +203,9 @@ static int32_t dev_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     }
     if (request == 0x1277u || request == 0x127Fu || request == 0x127Du || request == 0x127Cu) {
         return dev_disk_discard(e, request, arg);
+    }
+    if (request == 0x5329u || request == 0x5309u) {
+        return dev_disk_eject(e, request, arg);
     }
     if (request == 0x0301u) {
         return dev_getgeo(e, arg);
@@ -866,6 +871,34 @@ static int32_t dev_disk_rescan(fd_entry_t *e)
         return -ENOTTY;
     }
     return disk_rescan(node->disk);
+}
+
+/**
+ * `CDROM_LOCKDOOR` and `CDROMEJECT` on the whole-disk node of a stick: the
+ * two requests by which util-linux's `eject`, which UDisks2 runs for a file
+ * manager's eject button, lets go of a disk whose volumes it has unmounted.
+ *
+ * No stick's door is ever locked, so the unlock, whose `arg` is 0, answers 0.
+ * The eject puts what the stick holds in a cache of its own on the medium
+ * (`block_flush`), and answers that flush's errno if it failed. The stick
+ * is sent no eject command, so it keeps its nodes until it is pulled and may
+ * be mounted again before that.
+ * -ENXIO for a stick already pulled, and -ENOTTY for a request to lock, a
+ * partition, a disk that is not removable and every other device.
+ */
+static int32_t dev_disk_eject(fd_entry_t *e, uint32_t request, uintptr_t arg)
+{
+    const struct disk_node *node = disk_node_of_fd(e);
+    struct disk_window *w;
+
+    if (!node || node->part != 0 || !node->disk->removable || (request == 0x5329u && arg != 0)) {
+        return -ENOTTY;
+    }
+    w = disk_node_window(node);
+    if (!w->present) {
+        return -ENXIO;
+    }
+    return request == 0x5309u ? block_flush(&w->part.device) : 0;
 }
 
 /**

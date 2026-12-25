@@ -52,7 +52,7 @@
       "assertions": [
         {
           "assertion_id": "report",
-          "checks": "usbdiskprobe report finds /dev/disk0 a block device that /proc/usb names with a size and a count of free names, prints USBDISKPROBE OK and exits 0",
+          "checks": "usbdiskprobe report finds /dev/disk0 a block device that /proc/usb names with a size and a count of free names, has CDROM_LOCKDOOR's unlock and CDROMEJECT answer 0 on it, prints USBDISKPROBE OK and exits 0",
           "source": "scenario"
         },
         {
@@ -153,7 +153,7 @@
       "assertions": [
         {
           "assertion_id": "report",
-          "checks": "usbdiskprobe report finds /dev/disk0 a block device that /proc/usb names with a size and a count of free names, prints USBDISKPROBE OK and exits 0",
+          "checks": "usbdiskprobe report finds /dev/disk0 a block device that /proc/usb names with a size and a count of free names, has CDROM_LOCKDOOR's unlock and CDROMEJECT answer 0 on it, prints USBDISKPROBE OK and exits 0",
           "source": "scenario"
         },
         {

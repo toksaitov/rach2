@@ -7,7 +7,7 @@
  * be arranged from inside the machine:
  *
  * * `report`: `/dev/disk0` exists, is a block device, and `/proc/usb` names
- *   it with a size.
+ *   it with a size; the requests of `eject` let go of it.
  * * `volumes`: the two volumes on the stick mount, read and unmount, and a
  *   raw read of `/dev/disk0` gives the table their partitions came from.
  * * `write`: a file written to the FAT volume, synced, unmounted, and read
@@ -276,8 +276,30 @@ static int free_names(void)
     return -1;
 }
 
+/** The requests of util-linux's `eject` on the stick's node: the unlock of
+ * its door and the eject answer 0, and a request to lock it -ENOTTY. */
+static void eject_requests(void)
+{
+    long fd = syscall3(SYS_OPEN, (long)"/dev/disk0", O_RDONLY, 0);
+
+    if (fd < 0) {
+        fail("/dev/disk0 does not open");
+    }
+    if (syscall3(SYS_IOCTL, fd, 0x5329, 1) != -25) {
+        fail("CDROM_LOCKDOOR locked the stick's door");
+    }
+    if (syscall3(SYS_IOCTL, fd, 0x5329, 0) != 0) {
+        fail("CDROM_LOCKDOOR did not unlock the stick's door");
+    }
+    if (syscall3(SYS_IOCTL, fd, 0x5309, 0) != 0) {
+        fail("CDROMEJECT did not eject the stick");
+    }
+    syscall1(SYS_CLOSE, fd);
+}
+
 /** `report`: /dev/disk0 is a block device, /proc/usb names it with a size
- * and counts the free names, which are printed. */
+ * and counts the free names, which are printed, and `eject` may let go of
+ * it. */
 static void part_report(void)
 {
     if (mode_of("/dev/disk0") == 0) {
@@ -298,6 +320,7 @@ static void part_report(void)
     if (free_names() < 0) {
         fail("/proc/usb does not count the names");
     }
+    eject_requests();
     put("USBDISKPROBE FREE ");
     putnum(free_names());
     put("\n");

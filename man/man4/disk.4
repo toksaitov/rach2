@@ -121,6 +121,20 @@ in the calling process included; duplicated descriptors and boot-device
 opens are not counted.
 On a partition node it fails with
 .Er ENOTTY .
+.Ss Eject
+On the whole-disk node of a USB stick
+.Dv CDROM_LOCKDOOR
+with an argument of 0 succeeds, since no stick is ever locked, and
+.Dv CDROMEJECT
+puts what the stick holds in a cache of its own on the medium.
+They are the requests by which
+.Ic eject
+and a file manager's eject button let go of a stick whose volumes they have
+unmounted; it may then be pulled.
+The stick is sent no eject command: its nodes stay until it is pulled, and
+it may be mounted again before that.
+On any other node both fail with
+.Er ENOTTY .
 .Ss Discard and zeroing
 The
 .Dv BLKDISCARD
