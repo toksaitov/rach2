@@ -472,24 +472,35 @@ static void closed_row(void)
     end();
 }
 
-/** Send an urgent byte in each round once the reader has had the one before. */
+/** Send an urgent byte in each round once the reader has had the signal of the
+ * one before, and a plain byte at the end. SIGURG is blocked here, since the
+ * reader blocks it in its handler and in pthread_create, and a signal sent
+ * then would go to this thread, on Linux too, while the reader passed the
+ * mark. */
 static void *send_rounds(void *arg)
 {
+    sigset_t urg;
     int i;
 
     (void)arg;
+    sigemptyset(&urg);
+    sigaddset(&urg, SIGURG);
+    CHECK(pthread_sigmask(SIG_BLOCK, &urg, NULL) == 0);
     for (i = 0; i < STOP_ROUNDS; i++) {
         while (atomic_load(&urgs) < i) {
         }
         put("u", MSG_OOB);
     }
+    put(".", 0);
     return NULL;
 }
 
-/** `stop`: a receive that SIGURG stops at the mark. */
+/** `stop`: a receive that SIGURG stops at the mark. A signal that comes just
+ * before a receive stops none, so the receives stopped may be fewer. */
 static void stop_row(void)
 {
     int stopped = 0;
+    ssize_t n;
     pthread_t t;
     char c;
 
@@ -498,15 +509,14 @@ static void stop_row(void)
     CHECK(fcntl(in, F_SETOWN, getpid()) == 0);
     stop_fd = in;
     CHECK(pthread_create(&t, NULL, send_rounds, NULL) == 0);
-    while (atomic_load(&urgs) < STOP_ROUNDS) {
-        CHECK(recv(in, &c, 1, 0) == -1 && errno == EINTR);
+    while ((n = recv(in, &c, 1, 0)) == -1 && errno == EINTR) {
         stopped++;
     }
-    CHECK(pthread_join(t, NULL) == 0);
+    CHECK(n == 1 && c == '.' && pthread_join(t, NULL) == 0);
     stop_fd = -1;
     printf("urgmusl: stop: %d signals, %d receives stopped, %d at the mark\n", atomic_load(&urgs),
            stopped, atomic_load(&at_mark));
-    CHECK(atomic_load(&at_mark) == STOP_ROUNDS);
+    CHECK(atomic_load(&urgs) == STOP_ROUNDS && atomic_load(&at_mark) == STOP_ROUNDS);
     end();
 }
 
