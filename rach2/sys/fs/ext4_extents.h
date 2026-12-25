@@ -50,6 +50,13 @@ void ext4_extent_init(struct ext2_node *n);
 int ext4_extent_find(struct ext2_mount *em, const struct ext2_node *n, uint32_t index,
                      uint32_t most, struct ext2_run *run);
 
+/** Whether the leaf for block `index` of `n`, a file with a tree, has no room
+ * for `more` entries, so that they could need another node: 1, 0 or -errno. 0
+ * for a tree whose root is its leaf, which has no other to begin behind. The
+ * caller holds `n`'s lock. */
+int ext4_extent_full(struct ext2_mount *em, const struct ext2_node *n, uint32_t index,
+                     uint32_t more);
+
 /** `ext2_map` of a file with a tree. What it takes begins, where that is free,
  * beside the blocks before it. An error leaves the tree as it was, unless it
  * fenced the node and aborted the journal. */

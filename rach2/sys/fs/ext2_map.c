@@ -1145,15 +1145,16 @@ struct file_range {
     uint64_t grow;        /* the size to come, or 0 for one that stays */
 };
 
-/** Give the blocks [`*from`, `to`) of the range's file, as `how` says
+/** Give the blocks [`from`, `to`) of the range's file, as `how` says
  * (EXT2_MAP_RESERVE or EXT4_MAP_ZERO), storage that reads as zeros, one run in
- * a handle, and set `*from` to the first without. 0; -EINTR for a killed
- * caller; -EROFS; or -errno. */
-static int range_take(const struct file_range *r, uint32_t *from, uint32_t to, int how)
+ * a handle. A size to come grows with each run, in its handle, as on Linux, so
+ * that a stop between two leaves no block, and no leaf of the tree, behind the
+ * end. 0; -EINTR for a killed caller; -EROFS; or -errno. */
+static int range_take(const struct file_range *r, uint32_t from, uint32_t to, int how)
 {
     int rc = 0, err, tries = 0;
 
-    while (rc == 0 && *from < to) {
+    while (rc == 0 && from < to) {
         struct ext2_run run;
         struct ext2_tx tx;
 
@@ -1164,9 +1165,17 @@ static int range_take(const struct file_range *r, uint32_t *from, uint32_t to, i
         if (rc != 0) {
             return rc;
         }
-        rc = ext4_extent_map(r->em, r->n, *from, to - *from, how, &run);
+        rc = r->grow != 0 ? ext2_large_ready(r->em, r->n, r->grow) : 0;
+        rc = rc == 0 ? ext4_extent_map(r->em, r->n, from, to - from, how, &run) : rc;
         if (rc == 0) {
-            *from += run.count;
+            uint64_t size;
+
+            from += run.count;
+            size = (uint64_t)from << r->em->block_shift;
+            size = size < r->grow ? size : r->grow;
+            if (size > r->n->size) {
+                ext2_node_size_set(r->n, size);
+            }
         }
         err = r->n->fenced ? 0 : ext2_inode_store(r->em, r->n);
         ext2_tx_note(r->em, r->n, 1);
@@ -1215,11 +1224,9 @@ static int range_edges(const struct file_range *r)
 }
 
 /** End a change of the range that gave `rc` with a handle of its own, the last:
- * the edges zeroed with `edges`, the size grown to `r->grow` or as far as block
- * `reached`, 0 for no block had, and the times. 0, `rc` or -errno. */
-static int range_end(const struct file_range *r, uint32_t reached, int edges, int rc)
+ * the edges zeroed with `edges`, and the times. 0, `rc` or -errno. */
+static int range_end(const struct file_range *r, int edges, int rc)
 {
-    uint64_t size = (uint64_t)reached << r->em->block_shift;
     struct ext2_tx tx;
     int err;
 
@@ -1231,10 +1238,6 @@ static int range_end(const struct file_range *r, uint32_t reached, int edges, in
         return rc != 0 ? rc : err;
     }
     rc = rc == 0 && edges ? range_edges(r) : rc;
-    size = size < r->grow ? size : r->grow;
-    if (size > r->n->size) {
-        ext2_node_size_set(r->n, size);
-    }
     ext2_stamp(r->n, T_MTIME | T_CTIME);
     err = ext2_inode_store(r->em, r->n);
     ext2_tx_note(r->em, r->n, 1);
@@ -1247,17 +1250,16 @@ static int range_end(const struct file_range *r, uint32_t reached, int edges, in
  * was room, as on Linux. 0 or -errno. */
 static int range_fill(const struct file_range *r, int zero)
 {
-    uint32_t begin = (uint32_t)(r->at >> r->em->block_shift), reached = begin, whole = r->first;
+    uint32_t begin = (uint32_t)(r->at >> r->em->block_shift);
     int rc = 0;
 
     if (!zero || r->first != begin || r->last != r->to) {
-        rc = range_take(r, &reached, r->to, EXT2_MAP_RESERVE);
+        rc = range_take(r, begin, r->to, EXT2_MAP_RESERVE);
     }
     if (zero && rc == 0) {
-        rc = range_take(r, &whole, r->last, EXT4_MAP_ZERO);
-        reached = reached > whole ? reached : whole;
+        rc = range_take(r, r->first, r->last, EXT4_MAP_ZERO);
     }
-    return range_end(r, reached > begin ? reached : 0, zero, rc);
+    return range_end(r, zero, rc);
 }
 
 /** `fallocate` with FALLOC_FL_PUNCH_HOLE: the range reads as zeros and has no
@@ -1274,7 +1276,7 @@ static int range_punch(struct file_range *r)
         r->last = r->to = size_to;
         r->end = (uint64_t)size_to << r->em->block_shift;
     }
-    return range_end(r, 0, 1, range_drop(r));
+    return range_end(r, 1, range_drop(r));
 }
 
 /** `fallocate` with FALLOC_FL_COLLAPSE_RANGE: what is behind the range takes

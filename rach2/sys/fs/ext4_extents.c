@@ -430,6 +430,18 @@ int ext4_extent_find(struct ext2_mount *em, const struct ext2_node *n, uint32_t 
     return 0;
 }
 
+int ext4_extent_full(struct ext2_mount *em, const struct ext2_node *n, uint32_t index,
+                     uint32_t more)
+{
+    struct tree_path path;
+    int rc = tree_find(em, n, index, &path);
+
+    if (rc != 0 || path.depth == 0) {
+        return rc;
+    }
+    return path.step[path.depth].room - path.step[path.depth].count < more;
+}
+
 /* ---- the change of a tree ---- */
 
 /* What a change makes of a node's entries: `count` new ones, as their bytes, in

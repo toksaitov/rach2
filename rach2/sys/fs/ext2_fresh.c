@@ -32,8 +32,16 @@
  * (`fresh_fits`) but those taken ahead, which the first way gives back before
  * it, so the whole of it is marked written where it stands. Only the second way
  * may mark a part of one, which can split a node of the tree. It falls back on
- * the first when the volume has no block for that, or the note no room for what
- * is left of a run on both sides (`fresh_splits`).
+ * the first when the volume has no block for that, the leaf no room, or the
+ * note none for what is left of a run on both sides (`fresh_splits`).
+ *
+ * The tree gets no node while the volume lacks a part of the file, but for the
+ * block its root moves into. A new leaf could begin behind the size there, and
+ * e2fsck takes such a tree for damaged once it has two levels of index blocks.
+ * So a write whose blocks would find their leaf full has the file told the
+ * first way, and goes to its commit with its data, the leaf and the size
+ * (`fresh_fits`); and so has the second way when the rest of an extent would
+ * need the leaf (`fresh_splits`).
  *
  * A file that grows by small writes gets blocks ahead of them, behind its end,
  * so that most of its writes find their blocks there and change nothing on the
@@ -137,7 +145,8 @@ static int fresh_beside(struct ext2_mount *em, const struct ext2_node *n, uint32
  * may be fresh, with the number of those holes in `*holes`. It may not when an
  * unwritten block that is not fresh is one of them or stands beside them, whose
  * extent the new ones could join, nor when the note has no room for a run in
- * each hole.
+ * each hole, nor when the leaf for one has no room for its extent, or cannot be
+ * read. A hole may take several extents, so `piece_map` asks for each again.
  */
 static int fresh_fits(struct ext2_mount *em, const struct ext2_node *n, uint32_t index,
                       uint32_t end, uint32_t *holes)
@@ -152,7 +161,12 @@ static int fresh_fits(struct ext2_mount *em, const struct ext2_node *n, uint32_t
             (run.state & EXT2_RUN_UNWRITTEN)) {
             return 0;
         }
-        *holes += (run.state & EXT2_RUN_HOLE) != 0;
+        if (run.state & EXT2_RUN_HOLE) {
+            if (ext4_extent_full(em, n, at, 1) != 0) {
+                return 0;
+            }
+            ++*holes;
+        }
         at += run.count;
     }
     return *holes == 0 ||
@@ -460,21 +474,31 @@ static void fresh_reach(struct ext2_node *n, uint64_t size)
     }
 }
 
-/** Ask whether the full note of `n` stays so when the blocks [`index`, `stop`)
- * of its run `i`, which begins before them, are marked: they must be the end of
- * the run, in one extent. 0; -ENOSPC when a part of the run would be left on
- * both sides of those marked, for which `fresh_out` has no room; or -errno. */
+/** Ask whether the leaf and the note of `n` have room for what is left when the
+ * blocks [`index`, `stop`) of its run `i` are marked. An extent that keeps
+ * blocks beside those, of the run or taken ahead, becomes up to three. In a
+ * full note a run that begins before those marked must end with them, in one
+ * extent. 0; -ENOSPC when the leaf has no room, or a part of the run would be
+ * left on both sides, for which `fresh_out` has none; or -errno. */
 static int fresh_splits(struct ext2_mount *em, const struct ext2_node *n, uint32_t i,
                         uint32_t index, uint32_t stop)
 {
-    const struct ext2_fresh_run *r = &n->fresh->run[i];
+    const struct ext2_fresh *f = n->fresh;
+    const struct ext2_fresh_run *r = &f->run[i];
+    uint32_t end = r->first + r->count;
     struct ext2_run run;
     int rc;
 
-    if (r->first == index || n->fresh->count < EXT2_FRESH_RUNS) {
+    if (r->first < index || end > stop || (f->ahead.count > 0 && f->ahead.first == end)) {
+        rc = ext4_extent_full(em, n, index, 2);
+        if (rc != 0) {
+            return rc > 0 ? -ENOSPC : rc;
+        }
+    }
+    if (r->first == index || f->count < EXT2_FRESH_RUNS) {
         return 0;
     }
-    if (r->first + r->count > stop) {
+    if (end > stop) {
         return -ENOSPC;
     }
     rc = ext2_map_find(em, n, index, stop - index, &run);
@@ -487,9 +511,9 @@ static int fresh_splits(struct ext2_mount *em, const struct ext2_node *n, uint32
  * covers it, up to `size`, so that the handle may end between two
  * (`ext2_tx_room`) and leave the volume whole. No block is passed over, since
  * the size that covers a later one would cover it too. 0; -ENOSPC when the
- * volume has no block for the split of an extent or the note no room for that
- * of a run (`fresh_splits`); or -errno. After an error the blocks marked so far
- * are no longer fresh, and the size covers those alone.
+ * volume has no block for the split of an extent, or its leaf or the note no
+ * room for it (`fresh_splits`); or -errno. After an error the blocks marked so
+ * far are no longer fresh, and the size covers those alone.
  */
 static int fresh_mark(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_t count,
                       uint64_t size)
@@ -663,9 +687,9 @@ static int fresh_mark_seen(struct ext2_mount *em, struct ext2_node *n,
  * Write the data of file `n` that is in the cache now and then tell the volume
  * the blocks that had it. The file's writer goes on meanwhile: the data goes
  * out with no lock held, and what is written after the look is the next turn's.
- * Without a block for the split of an extent, or room in the note for that of a
- * run, all of the file's is told, with the commit waiting for it. A file that
- * did not grow since the turn before gives back the blocks it has ahead.
+ * Without a block for the split of an extent, or room for it in the leaf and in
+ * the note, all of the file's is told, with the commit waiting for it. A file
+ * that did not grow since the turn before gives back the blocks it has ahead.
  */
 static void fresh_write(struct ext2_mount *em, struct ext2_node *n)
 {
