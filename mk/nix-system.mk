@@ -117,7 +117,8 @@ $(NIX_GENERATIONS)/generations.json: ask-the-sub-make $(NIXINIT_BIN) $(E2FSCK_BI
 $(NIX_GENERATIONS)/g1.disk $(NIX_GENERATIONS)/l1.disk: $(NIX_GENERATIONS)/generations.json ;
 
 $(NIX_TAILSCALE)/generations.json: ask-the-sub-make $(NIXINIT_BIN) $(E2FSCK_BIN) \
-                                   $(IMAGES_DIR)/installer-test.disk | krffs/test_authorized_keys
+                                   $(IMAGES_DIR)/installer-test.disk \
+                                   $(IMAGES_DIR)/installer-root.ext4 | krffs/test_authorized_keys
 	python3 -B -I tests/system/tailscale/installed/check.py --prepare $(@D)
 $(NIX_TAILSCALE)/installed.disk: $(NIX_TAILSCALE)/generations.json ;
 
