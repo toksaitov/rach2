@@ -121,6 +121,7 @@
  * the menu slot.
  */
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -692,13 +693,226 @@ static void menu_uncut(const char *begin, const char *end)
     }
 }
 
+/* The commands of GRUB script that run on past their line, by what ends them:
+ * `}`, `fi` and `done`; and a function whose `{` is still to come. */
+enum { OPEN_BRACE, OPEN_IF, OPEN_LOOP, OPEN_NAME };
+
+/* How deep `script_whole` follows commands inside commands. */
+#define OPEN_MAX 32
+
+/** The commands open at a place of `menu`, the innermost last in `kind`, and
+ *  whether the next word is a command's first, where alone a word such as `if`
+ *  is more than an argument. */
+struct script {
+    int depth;
+    int first;
+    uint8_t kind[OPEN_MAX];
+};
+
+/** The place past the quoted text that opens at `at` in `menu`, which has no
+ *  escapes between single quotes; past `menu_len` when the text ends in it. */
+static uint32_t script_quote(uint32_t at)
+{
+    uint8_t quote = menu[at++];
+
+    while (at < menu_len && menu[at] != quote) {
+        at += quote == '"' && menu[at] == '\\' ? 2 : 1;
+    }
+    return at + 1;
+}
+
+/** The place past the `$` at `at` in `menu`, and past the name in braces behind
+ *  it, whose braces open and close nothing; past `menu_len` when the text ends
+ *  in the name. */
+static uint32_t script_dollar(uint32_t at)
+{
+    uint32_t to = at + 2;
+
+    if (at + 1 >= menu_len || menu[at + 1] != '{') {
+        return at + 1;
+    }
+    while (to < menu_len && (isalnum(menu[to]) || menu[to] == '_' || menu[to] == '?' ||
+                             menu[to] == '#' || menu[to] == '*' || menu[to] == '@')) {
+        to++;
+    }
+    return to >= menu_len || menu[to] == '}' ? to + 1 : at + 1;
+}
+
+/** The place past the word that begins at `at` in `menu`, as GRUB's lexer ends
+ *  one; past `menu_len` when the text ends inside its quotes, its variable or
+ *  its escape. */
+static uint32_t script_word(uint32_t at)
+{
+    while (at < menu_len && memchr(" \t\n;|&<>{}", menu[at], 10) == NULL) {
+        if (menu[at] == '\'' || menu[at] == '"') {
+            at = script_quote(at);
+        } else if (menu[at] == '$') {
+            at = script_dollar(at);
+        } else {
+            at += menu[at] == '\\' ? 2 : 1;
+        }
+    }
+    return at;
+}
+
+/** Open a command of `kind` in `s`; -1 when they are too deep to follow. */
+static int script_open(struct script *s, int kind)
+{
+    if (kind == OPEN_BRACE && s->depth > 0 && s->kind[s->depth - 1] == OPEN_NAME) {
+        s->depth--; /* the function's body, on its line or a later one */
+    }
+    if (s->depth == OPEN_MAX) {
+        return -1;
+    }
+    s->kind[s->depth++] = (uint8_t)kind;
+    s->first = kind != OPEN_NAME;
+    return 0;
+}
+
+/** Close the innermost command of `s`, which must be of `kind`; -1 when it is
+ *  not, which GRUB takes for a faulty command and drops. */
+static int script_close(struct script *s, int kind)
+{
+    s->first = 0;
+    if (s->depth == 0 || s->kind[s->depth - 1] != kind) {
+        return -1;
+    }
+    s->depth--;
+    return 0;
+}
+
+/** Take the first word of a command, the `len` bytes at `word`, into `s`.
+ *  Returns as `script_open` and `script_close` do, the first's -1 as -2. */
+static int script_first(struct script *s, const uint8_t *word, uint32_t len)
+{
+    static const struct {
+        const char *name;
+        int kind;   /* what it opens or closes, or -1 */
+        int closes; /* 1 to close it */
+        int first;  /* the next word is a command's first */
+    } words[] = {
+        {"if", OPEN_IF, 0, 1},
+        {"while", OPEN_LOOP, 0, 1},
+        {"until", OPEN_LOOP, 0, 1},
+        {"for", OPEN_LOOP, 0, 0},
+        {"function", OPEN_NAME, 0, 0},
+        {"fi", OPEN_IF, 1, 0},
+        {"done", OPEN_LOOP, 1, 0},
+        {"then", -1, 0, 1},
+        {"do", -1, 0, 1},
+        {"else", -1, 0, 1},
+        {"elif", -1, 0, 1},
+    };
+    uint32_t i;
+
+    for (i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+        if (strlen(words[i].name) != len || memcmp(words[i].name, word, len) != 0) {
+            continue;
+        }
+        if (words[i].closes) {
+            return script_close(s, words[i].kind);
+        }
+        if (words[i].kind >= 0 && script_open(s, words[i].kind) != 0) {
+            return -2;
+        }
+        s->first = words[i].first;
+        return 0;
+    }
+    s->first = 0;
+    return 0;
+}
+
+/** Take the token of `menu` at `*at`, which is no blank, into `s`, and move
+ *  `*at` past it, past `menu_len` when the text ends inside it. Returns as
+ *  `script_first` does. */
+static int script_token(struct script *s, uint32_t *at)
+{
+    uint32_t from = *at;
+
+    switch (menu[from]) {
+    case '\n':
+    case ';':
+    case '|':
+    case '&':
+        s->first = 1;
+        break;
+    case '<':
+    case '>':
+        break;
+    case '{':
+        *at = from + 1;
+        return script_open(s, OPEN_BRACE) != 0 ? -2 : 0;
+    case '}':
+        *at = from + 1;
+        return script_close(s, OPEN_BRACE);
+    default:
+        *at = script_word(from);
+        return s->first && *at <= menu_len ? script_first(s, menu + from, *at - from) : 0;
+    }
+    *at = from + 1;
+    return 0;
+}
+
+/** The place of the newline that ends the line of `at` in `menu`, or
+ *  `menu_len`. */
+static uint32_t script_line(uint32_t at)
+{
+    while (at < menu_len && menu[at] != '\n') {
+        at++;
+    }
+    return at;
+}
+
+/**
+ * How much of `menu` GRUB runs: all of it, or as far as the outermost command
+ * that is open where the text ends, an `if`, a loop, an entry, a function or
+ * quoted text. GRUB reads on for the end of such a command, takes whatever
+ * comes behind it for a part of it, and runs none. The text is read by the
+ * rules of GRUB's lexer (grub-core/script/yylex.l), in which `#` begins a
+ * comment at the start of a word alone and a brace is a token of its own. A
+ * line that closes what is not open is an error, after which GRUB begins anew
+ * at the next line. A text too deep to follow is taken for whole.
+ */
+static uint32_t script_whole(void)
+{
+    struct script s = {0, 1, {0}};
+    uint32_t at = 0, begin = 0;
+
+    while (at < menu_len) {
+        int rc;
+
+        if (menu[at] == ' ' || menu[at] == '\t') {
+            at++;
+            continue;
+        }
+        if (menu[at] == '#') {
+            at = script_line(at);
+            continue;
+        }
+        if (s.depth == 0 && s.first) {
+            begin = at;
+        }
+        rc = script_token(&s, &at);
+        if (rc == -2) {
+            return menu_len;
+        }
+        if (rc != 0) {
+            s.depth = 0;
+            s.first = 1;
+            at = script_line(at);
+        }
+    }
+    return s.depth > 0 || at > menu_len ? begin : menu_len;
+}
+
 /**
  * Read the menu slot of the open volume into `menu`, its length into
- * `menu_len`. A block that a loss of power cut short is left out, with whatever
- * was written behind it since: its `if` or its entry is open, and GRUB takes
- * all that follows for a part of it and runs none, as it would run no block
- * put there now. Returns 0, or -1 with the reason in `errbuf`: the disk has no
- * slot, or it does not read.
+ * `menu_len`. What a loss of power cut short is left out, with whatever was
+ * written behind it since, a block of this program's (`menu_uncut`) or a
+ * command of the user's own (`script_whole`): its `if` or its entry is open,
+ * and GRUB takes all that follows for a part of it and runs none, as it would
+ * run no block put there now. Returns 0, or -1 with the reason in `errbuf`: the
+ * disk has no slot, or it does not read.
  */
 static int menu_read(void)
 {
@@ -720,6 +934,7 @@ static int menu_read(void)
     }
     menu_uncut(TRIAL_BEGIN, TRIAL_END);
     menu_uncut(FSCK_BEGIN, FSCK_END);
+    menu_len = script_whole();
     return 0;
 }
 

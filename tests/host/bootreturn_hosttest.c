@@ -1,7 +1,8 @@
 /**
  * bootreturn_hosttest.c: `bootctl return` on the fallback after the
  * candidate's root image did not come up, and the blocks `bootctl` puts in a
- * menu that a loss of power cut short.
+ * menu that a loss of power cut short, in a block of its own or in a command of
+ * the user's.
  *
  * host-tools: mkfatfixture
  * host-deps: tests/host/compat/command_host.c tools/etude/capture.c
@@ -174,6 +175,105 @@ static int cut_rows(int check)
     return bad;
 }
 
+/* A user's menu with every kind of command that GRUB reads on for past its
+ * line, and words that only look like one. The marks are not its text: a
+ * top-level command begins at each \1, and is open where a cut falls at a \2 or
+ * behind it, up to the next \3. */
+static const char marked_menu[] = "# the user's menu; it isn't one of {bootctl's}\n"
+                                  "\1set timeout=5; \1set a=x#${\2b}\3\n"
+                                  "\1echo if '\2while\\'\3 \"\2a \\\" {\"\3 for then\n"
+                                  "\1insmod\\\2\n\3 gzio\n"
+                                  "\1if\2 [ \"$grub_platform\" = pc ]; then\n"
+                                  "    if true; then echo fi; else echo done; fi\n"
+                                  "elif ! [ -n \"it's\" ]; then set b=1\n"
+                                  "fi\3\n"
+                                  "\1menuentry \"\2It's {\"\3 --id mine {\2\n"
+                                  "    linux /vmlinuz root=${r}\n"
+                                  "    for i in a b; do echo $i; done\n"
+                                  "    boot\n"
+                                  "}\3\n"
+                                  "\1function\2 later\n"
+                                  "{\n"
+                                  "    while false; do echo \\}; done\n"
+                                  "}\3\n"
+                                  "\1until\2 true; do echo; done\3\n"
+                                  "fi; if true; then\n"
+                                  "\1later; \1set default=mine\n";
+
+/** Put the first `cut` bytes of `marked_menu`'s text, its marks left out, in
+ *  `text`, or all of them. Returns how many there are, with `*whole` as many as
+ *  GRUB runs: all, or those before the command the cut leaves open. */
+static uint32_t user_text(char *text, uint32_t cut, uint32_t *whole)
+{
+    const char *p;
+    uint32_t n = 0, begin = 0;
+    int open = 0;
+
+    for (p = marked_menu; *p != '\0' && (n < cut || *p <= 3); p++) {
+        if (*p == 1) {
+            begin = n;
+        } else if (*p <= 3) {
+            open = *p == 2;
+        } else {
+            text[n++] = *p;
+        }
+    }
+    *whole = open ? begin : n;
+    return n;
+}
+
+/**
+ * Cut a menu of the user's own short: at each of its bytes, what GRUB still
+ * runs of it is what the marks say; and with some of the cuts in the slot, each
+ * of bootctl's two blocks goes in behind that much and no more, and is found
+ * again. The whole menu is read back as it was, and keeps both blocks. Returns
+ * how many of the checks failed.
+ */
+static int user_rows(void)
+{
+    static char text[sizeof(marked_menu)];
+    uint32_t whole, cut, from, to, len = user_text(text, sizeof(text), &whole);
+    int bad = 0, check;
+
+    for (cut = 0; cut <= len; cut++) {
+        (void)user_text(text, cut, &whole);
+        memcpy(menu, text, cut);
+        menu_len = cut;
+        if (script_whole() != whole) {
+            fprintf(stderr, "  FAIL: a user's menu cut at %u is whole to %u, not %u\n",
+                    (unsigned)cut, (unsigned)script_whole(), (unsigned)whole);
+            bad++;
+        }
+    }
+    if (open_slot() != 0) {
+        return bad + 1;
+    }
+    for (cut = 40; cut < len + 60; cut += 60) {
+        for (check = 0; check < 2; check++) {
+            uint32_t n = user_text(text, cut, &whole);
+            int wrong =
+                bootslot_write_menu(&bs, (const uint8_t *)text, n, errbuf, sizeof(errbuf)) != 0 ||
+                menu_load() != 0 || menu_len != whole || block_put(check) != 0 ||
+                !(check ? fsck_block(&from, &to) : trial_block(&from, &to)) ||
+                memcmp(menu, text, whole) != 0 || from > whole + 1 || to != menu_len;
+
+            if (wrong) {
+                fprintf(stderr, "  FAIL: %s behind a user's menu cut at %u\n",
+                        check ? "recovery's check" : "a trial root", (unsigned)n);
+                bad++;
+            }
+        }
+    }
+    if (block_put(0) != 0 || !trial_block(&from, &to) || !fsck_block(&from, &to) ||
+        memcmp(menu, text, len) != 0) {
+        fprintf(stderr, "  FAIL: both blocks behind a user's whole menu\n");
+        bad++;
+    }
+    close(devfd);
+    devfd = -1;
+    return bad;
+}
+
 /** Run the rows. Returns 1 when a check failed, else 0. */
 int main(void)
 {
@@ -185,6 +285,7 @@ int main(void)
         fails += run(&rows[i]);
     }
     fails += cut_rows(0) + cut_rows(1);
+    fails += user_rows();
     if (fails == 0) {
         fix_passed();
     }
