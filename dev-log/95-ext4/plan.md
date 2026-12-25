@@ -542,6 +542,7 @@ Files and disks:
 | On a disk that had not answered for minutes, older data could come back over newer, in a file or in the memory of a program that had been swapped out | The place of a write without an answer takes no other write until the disk has answered it, and the program or the volume hears of an error | `c6253bd890` |
 | A guest whose host had slept could have its root read-only until the next start, though its disk was sound | The sleep costs one of the four waits of 30 seconds that a disk is given, and not all of them | `b1cabd5461` |
 | A sound volume could be reported as damaged, and so be checked at the next start or become read-only | The search for a file's name goes on at a whole entry after a change of the directory | `ed7b9dfd5f` |
+| A volume whose check in recovery was cut short, for want of memory, say, was passed over from then on as one with faults that only a person can mend, though the check could have mended it | Such a check says nothing of the volume, and the next restarts try it again, three times at most | `53b50c2215` |
 | An `fsync` through an overlay could report an old error again at each call | Each open file hears of an error once | `3a6271e7dc` |
 
 Memory:
@@ -564,5 +565,7 @@ Waits, and calls that answered wrong:
 | Taking the Intel card from its driver could wait until a restart, and a device given to a virtual machine could stay held after its last close | Both end | `b927d40e18`, `033a132d0d`, `4d15dc0e8d` |
 | A semaphore could have a wrong value after a program that had asked for its changes to be undone | The undo is the sum of the changes, and a call that would pass its bound is `ERANGE` | `b5024dcf2e` |
 | mount(8) said that `/proc/mounts` leaves out a file system's own options | The page has what is shown | `0211d06244` |
+
+One stays as it is, since Linux does the same harm there and only a person's own command reaches it: who runs `e2fsck` on the file of an ext2 image while the image is mounted to read, and then makes that mount writable, has older blocks written over the repair. The Readme of ext2 says so since `a0d93c4fc1`.
 
 Two more are in comments of the kernel alone, `3a6cbcafd6`. What the installed system has open besides, not found by this review, is in the record of the fix-up, [2026-12-23-leftovers.md](../fixups/2026-12-23-leftovers.md).
