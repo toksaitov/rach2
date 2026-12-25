@@ -90,7 +90,7 @@ The runner prints one line when a run starts, with its architecture, worker coun
 The last line is the run's verdict:
 
 * `run: result: all N suites passed`, with exit status 0.
-* `run: result: failed`. A set prints `run: result: failed: NAMES` before it. A run whose suites passed also fails when a file it hashed changed under it (`run: voided: FILE changed during the run`), or when an image file made during the run belongs to no suite of the run, or to two, by the registry's globs (`run: images: undeclared:` or `run: images: shared:`, then `run: result: failed: images`).
+* `run: result: failed`. A set prints `run: result: failed: NAMES` before it.
 * `run: result: refused: REASON`, when the run never started a suite, or `run: result: the recovery system's key could not be made`.
 * `run: result: interrupted by int`, `term` or `hup`, with status 130, 143 or 129.
 
