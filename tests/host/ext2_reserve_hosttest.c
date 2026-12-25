@@ -1750,6 +1750,33 @@ static void killed_rows(void)
     process.sig_pending = 0;
 }
 
+/**
+ * Write 4 KiB into the hole at 13.9 GiB of an empty file by a caller who is not
+ * root, with the 8 blocks the superblock reserves alone free, as a loop
+ * device's file takes a write over a hole once users have filled the volume
+ * under it. A descriptor's write is -ENOSPC with nothing taken; the same write
+ * inside a loop device's transfer takes its data block and three pointer
+ * blocks of the 8 and reads back, since the write is the device's and Linux's
+ * worker makes it with the kernel's rights.
+ */
+static void device_reserve_rows(void)
+{
+    uint64_t offset = (uint64_t)29155608 * 512;
+
+    reset(8);
+    check(ext2_write(&mount, &file, payload, 4096, offset) == -ENOSPC && volume.free_blocks == 8 &&
+              file.blocks == 0 && batch.count == 0,
+          "a user's write into a hole leaves the reserved blocks");
+    process.device_io = 1;
+    check(ext2_write(&mount, &file, payload, 4096, offset) == 4096 && volume.free_blocks == 4 &&
+              file.blocks == 4 * 8 && file.size == offset + 4096,
+          "a loop device's write into a hole takes reserved blocks for a user");
+    check(ext2_read_data(&volume, &file, offset, result, 4096, 0) == 0 &&
+              memcmp(result, payload, 4096) == 0,
+          "and that hole reads back");
+    process.device_io = 0;
+}
+
 /** Run the rows; 0 when every row passed. */
 int main(int argc, char **argv)
 {
@@ -1772,10 +1799,11 @@ int main(int argc, char **argv)
     inode_store_sync_row();
     inode_size_irq_row();
     killed_rows();
+    device_reserve_rows();
     if (!failures) {
         printf("ext2-reserve-hosttest: result: pass: boundaries, reservation quotas, plans and "
                "frees under their locks, admission, inode stores, size interrupts and a loop "
-               "device's write with SIGKILL pending\n");
+               "device's write with SIGKILL pending and into the reserved blocks\n");
     }
     return failures != 0;
 }
