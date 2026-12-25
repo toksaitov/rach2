@@ -1107,8 +1107,9 @@ int LLVMFuzzerTestOneInput(const unsigned char *data, unsigned long size)
     }
     em = volume.priv;
     em->incompat |= EXT4_INCOMPAT_EXTENTS;
-    em->csum.on = sums;
-    em->csum.seed = crc32c(~0u, given + SB + S_UUID, 16);
+    if (sums) {
+        ext2_sums_begin(em, given + SB + S_UUID);
+    }
     for (i = 0; i < FILES; i++) {
         looks((order + i * (order / 16 % 8 + 1)) % FILES, most, flags & 4);
     }

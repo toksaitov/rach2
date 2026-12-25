@@ -3,8 +3,11 @@
 
 /*
  * What the harnesses of the ext2 driver share beside `fs_common.h`: the kernel
- * calls that driver alone makes, stubbed as the host tests stub them.
+ * calls that driver alone makes, stubbed as the host tests stub them, and the
+ * checksums of a volume that was laid out without them.
  */
+#include "../../rach2/sys/fs/ext2_internal.h"
+#include "../../rach2/sys/fs/crc32c.h"
 #include "fs_common.h"
 
 /** 0: no input closes the mount, whose wait for its writers alone reads the
@@ -132,5 +135,26 @@ void filemap_evict_unlinked(struct vfs_mount *mnt, uint64_t ino, void *node)
 /** Take the check's progress tick, which draws nothing here. */
 void klog_boot_progress_tick(void)
 {}
+
+/** The checksum of the first `bits` bits of the bitmap in block `at` of the
+ * mounted volume `em`. */
+static uint32_t bits_sum(const struct ext2_mount *em, ext2_blk_t at, uint32_t bits)
+{
+    return crc32c(em->csum.seed, fs_image + at * em->block_size, bits / 8);
+}
+
+/** Have the mounted volume `em` of one group, which was laid out without
+ * checksums, go on with them, from the 16 bytes at `uuid`. Those of the two
+ * bitmaps are made, without which nothing is allocated or freed. The harness
+ * makes the others that its rows need. */
+void ext2_sums_begin(struct ext2_mount *em, const uint8_t *uuid)
+{
+    uint8_t *gd = ext2_gd(em, 0);
+
+    em->csum.on = 1;
+    em->csum.seed = crc32c(~0u, uuid, 16);
+    LE16_PUT(gd + 24, bits_sum(em, ext2_gd_place(em, 0, EXT2_BLOCK_BITMAP), em->bpg));
+    LE16_PUT(gd + 26, bits_sum(em, ext2_gd_place(em, 0, EXT2_INODE_BITMAP), em->ipg));
+}
 
 #endif

@@ -684,8 +684,7 @@ static int volume_mount(const uint8_t *v, int sums, int end)
     volume.flags &= ~VFS_MS_RDONLY;
     em->state |= rd16(v + SB + S_STATE) & EXT2_ERROR_FS;
     if (sums) {
-        em->csum.on = 1;
-        em->csum.seed = crc32c(~0u, v + SB + S_UUID, 16);
+        ext2_sums_begin(em, v + SB + S_UUID);
     }
     em->journal = &journal;
     rc = ext2_orphan_open(em);
