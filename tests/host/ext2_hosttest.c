@@ -11533,6 +11533,7 @@ static const struct {
     {"--matrix-only", matrix_rows},
     {"--async-only", async_rows},
     {"--async-fsync-only", async_fsync_rows},
+    {"--async-tail-only", async_tail_row},
     {"--creates-only", async_create_row},
     {"--flushes-only", async_flush_rows},
     {"--new-names-only", newname_rows},

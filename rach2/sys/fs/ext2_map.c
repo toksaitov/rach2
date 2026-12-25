@@ -1074,12 +1074,15 @@ int ext2_bytes_zero(struct ext2_mount *em, struct ext2_node *n, uint64_t at, uin
 
 /**
  * Zero what the block that file `n` ends in has past the end, before the file
- * grows over it, on a volume with a journal: the data of an append goes to the
- * disk before the size that has it, so a stop between the two leaves it there.
- * The handle names the zeros, so a commit with the larger size has them on the
- * disk first. Where they stand already, as in nearly every file, it costs a
- * look at the block and no handle. The caller holds `n`'s lock and has no
- * handle. 0 or -errno.
+ * grows over it: the data of an append goes to the disk before the size that
+ * has it, so a stop between the two leaves it there. The handle names the
+ * zeros, so a commit with the larger size has them on the disk first. A volume
+ * without a journal has its batch drained before the look, and the zeros are
+ * listed for the file (`ext2_node_share`), whose table block then waits for
+ * them; on a strict mount the barrier before the larger size has them on the
+ * disk (`ext2_em_sync`). Where they stand already, as in nearly every file, it
+ * costs a look at the block and no handle. The caller holds `n`'s lock and has
+ * neither a handle nor `em->batch`. 0 or -errno.
  */
 int ext2_tail_clear(struct ext2_mount *em, struct ext2_node *n)
 {
@@ -1092,6 +1095,10 @@ int ext2_tail_clear(struct ext2_mount *em, struct ext2_node *n)
 
     if (in == 0 || last >= 0xFFFFFFFFu) {
         return 0;
+    }
+    rc = em->journal ? 0 : ext2_writeback_drain(em);
+    if (rc != 0) {
+        return rc;
     }
     rc = ext2_map_find(em, n, (uint32_t)last, 1, &run);
     if (rc != 0 || (run.state & (EXT2_RUN_HOLE | EXT2_RUN_UNWRITTEN))) {
@@ -1115,6 +1122,9 @@ int ext2_tail_clear(struct ext2_mount *em, struct ext2_node *n)
     if (rc == 0) {
         rc = ext2_bytes_zero(em, n, n->size, em->block_size - in);
         ext2_tx_end(&tx);
+    }
+    if (rc == 0 && !em->journal) {
+        ext2_node_share(em, n, (uint32_t)(off >> BCACHE_BLOCK_SHIFT));
     }
     return rc;
 }

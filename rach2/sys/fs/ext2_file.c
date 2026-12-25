@@ -833,13 +833,14 @@ static int truncate_logged(struct ext2_mount *em, struct ext2_node *n, uint64_t 
  * blocks are freed puts the old size back in memory, which the node's mark has
  * the next store write, so that a retry of the same size shrinks again instead
  * of finding the size already there, and zeroes the tail and frees the blocks a
- * growth would otherwise read back. A growth leaves the gap a hole, and on a
- * strict mount puts the zeroed tail a shrink may have left unsynced on the disk
- * before the size covers it. A growth past the volume's file limit is -EFBIG; a
- * shrink is not checked against it, so a file larger than the limit, which a
- * volume may hold from another system, can still be cut, as Linux's
- * `inode_newsize_ok` checks `s_maxbytes` only for growth. On a volume with a
- * journal `truncate_logged` does all but the checks. 0, -EINVAL for a file
+ * growth would otherwise read back. A growth zeroes what a stop left behind the
+ * end (`ext2_tail_clear`), leaves the gap a hole, and on a strict mount puts
+ * the zeroed tail a shrink may have left unsynced on the disk before the size
+ * covers it. A growth past the volume's file limit is -EFBIG; a shrink is not
+ * checked against it, so a file larger than the limit, which a volume may hold
+ * from another system, can still be cut, as Linux's `inode_newsize_ok` checks
+ * `s_maxbytes` only for growth. On a volume with a journal `truncate_logged`
+ * does all but the checks. 0, -EINVAL for a file
  * that is not regular, -EFBIG, -EROFS, or -errno.
  */
 int ext2_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_times)
@@ -894,7 +895,8 @@ int ext2_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_
             rc = ext2_inode_store(em, n);
         }
     } else if (size > n->size) {
-        rc = ext2_em_sync(em);
+        rc = ext2_tail_clear(em, n);
+        rc = rc == 0 ? ext2_em_sync(em) : rc;
         if (rc == 0) {
             ext2_node_size_set(n, size);
             ext2_stamp(n, T_MTIME | T_CTIME);
@@ -1503,6 +1505,7 @@ again:
     synchronous = !rc;
     if (synchronous) {
         rc = ext2_writeback_drain(em);
+        rc = rc == 0 && offset + done > n->size ? ext2_tail_clear(em, n) : rc;
         if (rc != 0) {
             goto out;
         }

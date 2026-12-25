@@ -1460,12 +1460,77 @@ static void async_rename_never_row(void)
     }
 }
 
+/**
+ * On a mount that writes back, an append whose data reached the device and
+ * whose size did not leaves its bytes behind the file's end in the last block.
+ * After the stop the file grows over them, by a cut to a larger size or by a
+ * write farther on, on a mount that writes back and on a strict one, and must
+ * read as zeros there. The machine stops once more, on the first kind of mount
+ * as soon as the device has the inode's table block, and the larger size must
+ * not have come before the zeros.
+ */
+static void async_tail_row(void)
+{
+    static unsigned char data[1500], want[3001];
+    void *f, *h;
+    uint64_t table;
+    int k, rc, ready;
+
+    for (k = 0; k < 4; k++) {
+        if (!fsync_mount(0)) {
+            return;
+        }
+        memset(data, 0x37, sizeof(data));
+        f = make_file(mnt.root, "tail", &rc);
+        ready = f && write_at(f, data, 1000, 0) == 0 && OPS->sync(&mnt) == 0 &&
+                write_at(f, data + 1000, 500, 1000) == 0 &&
+                OPS->writeback(&mnt, ~(uint64_t)0) >= 0 &&
+                bcache_sync_block(&dev, order_inode_word(lock_ino(f), 0)) == 0;
+        table = f ? fsync_table_block(lock_ino(f)) : 0;
+        if (f) {
+            OPS->put(&mnt, f);
+        }
+        drop_as_crash();
+        check(ready && mount_flags(k & 2 ? VFS_MS_SYNCHRONOUS : 0) == 0 &&
+                  file_is("/tail", data, 1000),
+              "a stop leaves an append's data on the device without its size");
+        f = mnt.root ? walk("/tail", &rc) : 0;
+        if (!f) {
+            unmount_image();
+            return;
+        }
+        memset(want, 0, sizeof(want));
+        memcpy(want, data, 1000);
+        if (!(k & 1)) {
+            rc = OPS->open(&mnt, f, 1, &h);
+            if (rc == 0) {
+                rc = OPS->truncate(&mnt, h, sizeof(want), 1);
+                OPS->release(&mnt, h);
+            }
+        } else {
+            want[3000] = 'x';
+            rc = write_at(f, "x", 1, 3000);
+        }
+        OPS->put(&mnt, f);
+        check(rc == 0 && file_is("/tail", want, sizeof(want)),
+              k & 1 ? "a write behind them has zeros between"
+                    : "a larger size reads as zeros there");
+        ready = k & 2 || (table && bcache_sync_block(&dev, table) == 0);
+        drop_as_crash();
+        check(ready && mount_flags(0) == 0 && file_is("/tail", want, sizeof(want)),
+              k & 2 ? "and a strict mount has them on the device at once"
+                    : "and the size reaches the device after them");
+        check(unmount_rw() == 0 && e2fsck_clean(wimg), "and the volume unmounts clean");
+    }
+}
+
 /** The rows of an fsync that keeps new names on a mount that writes back. */
 static void async_fsync_rows(void)
 {
     async_fsync_row();
     async_fsync_unordered_row();
     async_fsync_links_row();
+    async_tail_row();
 }
 
 /* The second of two operations that cross (`async_links_crossed_row`,
