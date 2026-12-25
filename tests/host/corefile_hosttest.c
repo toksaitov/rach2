@@ -36,7 +36,8 @@
  * frees what the descriptor holds. With a limit of the bytes the dump writes
  * before the zero at its end, the zero must not be written, the file must end
  * with the last page written and the call must answer EFBIG; with one byte
- * more, the zero is written at the file's last byte.
+ * more, the zero is written at the file's last byte. On a mount with `sync`
+ * one fdatasync must follow the last byte.
  *
  * The refault rows write 32 bytes through `file_lock` and
  * `file_write_locked` as on a type that sets `file_locked`, whose file has
@@ -2332,6 +2333,7 @@ int filemap_sync_file(const struct open_file *ofd)
 
 /* The syncs asked of the model file, and what they answer. */
 static int file_fsyncs, file_fdatasyncs, file_sync_answer;
+static uint32_t file_synced; /* `file_written` at the last fdatasync */
 
 /** Count an fsync of the model file. */
 int vfs_fsync(struct vfs_mount *mnt, void *handle, uint32_t *seen)
@@ -2350,6 +2352,7 @@ int vfs_fdatasync(struct vfs_mount *mnt, void *handle, uint32_t *seen)
     (void)handle;
     (void)seen;
     file_fdatasyncs++;
+    file_synced = file_written;
     return file_sync_answer;
 }
 
@@ -2805,6 +2808,40 @@ static void trailing_zero_limit(void)
     row_end();
 }
 
+/** Whether a dump of at most `limit` bytes on a mount with `flags`, whose
+ * syncs answer `answer`, ends with `want` after `syncs` fdatasyncs, the last
+ * with every byte of the file written. */
+static int core_ends(uint32_t flags, int answer, unsigned long limit, int want, int syncs)
+{
+    int rc;
+
+    row_begin();
+    mount.flags = flags;
+    file_sync_answer = answer;
+    file_fsyncs = file_fdatasyncs = 0;
+    file_synced = 0;
+    rc = fs_core_file(SIGABRT, limit);
+    mount.flags = 0;
+    file_sync_answer = 0;
+    row_end();
+    return rc == want && file_fsyncs == 0 && file_fdatasyncs == syncs &&
+           (syncs == 0 || (file_written != 0 && file_synced == file_written));
+}
+
+/** On a mount with `sync` the core file is synced once its last byte is
+ * written, also when the limit cut it short, and a sync that fails is the
+ * dump's answer. On another mount it is not synced. */
+static void core_synced_rows(void)
+{
+    check(core_ends(0, 0, 0xFFFFFFFFu, 0, 0), "a core file on a mount without sync is not synced");
+    check(core_ends(VFS_MS_SYNCHRONOUS, 0, 0xFFFFFFFFu, 0, 1),
+          "one on a mount with sync is synced after its last byte");
+    check(core_ends(VFS_MS_SYNCHRONOUS, 0, MODEL_BYTES, -EFBIG, 1),
+          "and so is one the limit cut short, which answers EFBIG");
+    check(core_ends(VFS_MS_SYNCHRONOUS, -EIO, 0xFFFFFFFFu, -EIO, 1),
+          "a sync that fails is the dump's answer");
+}
+
 /** Another process's append of 16 bytes of 'B' at the file's end. */
 static void competing_append(void)
 {
@@ -3157,13 +3194,15 @@ int main(int argc, char **argv)
     mount.type = &model_type;
     sharer_finds_no_descriptor();
     trailing_zero_limit();
+    core_synced_rows();
     refault_rows();
     append_vector_row();
     write_synced_rows();
     node_synced();
     if (!failures) {
         printf("corefile-hosttest: result: pass: the core file's descriptor, its trailing "
-               "zero under the limit, a write's refault under the file's write lock, the "
+               "zero under the limit, its sync on a mount with sync, a write's refault under the "
+               "file's write lock, the "
                "sync that ends a write, and a disk node's fsync\n");
     }
     return failures != 0;

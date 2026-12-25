@@ -21583,6 +21583,11 @@ static int32_t core_file_put(void *ctx, const void *buf, uint32_t len)
  * so that it has its whole length. That byte counts toward `limit` as the
  * others do, as Linux counts the byte its dump writes there: a file already
  * at the limit stops short, with -EFBIG.
+ *
+ * On a mount with `sync` the file is synced once, after its last write and
+ * before the process is seen to have ended, also when the dump stopped short.
+ * Linux syncs after each piece, since `dump_emit` writes by the file's own
+ * write (fs/coredump.c); nobody can tell the two apart but by the time.
  */
 int32_t fs_core_file(int signo, unsigned long limit)
 {
@@ -21630,6 +21635,11 @@ out:
         if (rc == 0 && cf.end < cf.pos) {
             cf.pos--;
             rc = cf.written < most ? core_file_put(&cf, &zero, 1) : -EFBIG;
+        }
+        if (cf.written > 0 && vfs_write_syncs(cf.ofd->vmnt, cf.ofd->fhandle)) {
+            int32_t synced = (int32_t)sync_entry(entry, vfs_fdatasync);
+
+            rc = rc != 0 ? rc : synced;
         }
     }
     kfree(notes);
