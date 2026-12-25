@@ -63,8 +63,8 @@
  *
  * The groups run alone with --NAME-only: life, life-orphan, again, held,
  * memory, abort, options, and of volumes with the features of ext4 four,
- * four-list, four-small, each, busy and sums, and far on a sparse one of
- * nearly 16 TiB.
+ * four-list, four-small, each, busy and sums, and far on sparse ones of nearly
+ * 16 TiB and of more.
  * The test includes no hosted header, as ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/block/disk.h"
@@ -1556,7 +1556,7 @@ static void sums_rows(void)
     counts_wrong(&fours[FOUR_SUMLESS]);
 }
 
-/* ---- a volume of nearly 16 TiB ---- */
+/* ---- volumes of nearly 16 TiB, and of more ---- */
 
 /* The blocks that a volume has past the place where a file has its own by
  * hand. */
@@ -1766,6 +1766,8 @@ static void far_volume(const char *name, uint64_t blocks)
 static void far_rows(void)
 {
     far_volume("2^32 - 1 blocks", 0xFFFFFFFFul);
+    far_volume("2^32 blocks and more", 0x100000000ul + 8192);
+    far_volume("17 TiB", (17ul << 28) + 4321);
 }
 
 /**

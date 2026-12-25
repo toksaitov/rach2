@@ -1686,6 +1686,24 @@ static void type_rows(const char *img)
     }
 }
 
+/** The volume `img` with a read-only-compatible feature that no type has is
+ * only read by ext4. */
+static void quota_row(const char *img, uint64_t bytes)
+{
+    static const uint8_t quota[4] = {0x03, 0x01, 0, 0}; /* beside sparse_super and large_file */
+    int rc;
+
+    poke(img, 1024 + 100, quota, 4);
+    use_image(img, bytes);
+    mounted_as = &vfs_ext4_type;
+    rc = mount_flags(0);
+    mounted_as = &vfs_ext2_type;
+    check(rc == 0 && (mnt.flags & VFS_MS_RDONLY) != 0 &&
+              streq(last_warn, "mounted read-only: a feature that is read and not written"),
+          "a read-only-compatible feature that ext4 lacks mounts read-only");
+    unmount_image();
+}
+
 /**
  * Damage a fresh volume for each row and require the mount, read or lookup
  * to fail, or the mount to go read-only, with the reason named in the log:
@@ -1749,9 +1767,10 @@ static void refusal_rows(void)
     rc = mount_flags(0);
     mounted_as = &vfs_ext2_type;
     check(rc == 0 && (mnt.flags & VFS_MS_RDONLY) != 0 &&
-              memcmp(last_warn, "mounted read-only: unknown read-only", 36) == 0,
-          "an unknown read-only-compatible feature mounts read-only by name");
+              streq(last_warn, "mounted read-only: ext4 without a journal is not written"),
+          "a feature of ext4 without a journal mounts read-only by ext4");
     unmount_image();
+    quota_row(img, bytes);
 
     bytes = build_image(img, 4096, 128, PROFILE, 16, "tree");
     ext2_fixture_debugfs(fix_path("mut.ext2"), "set_inode_field /dir/big.bin size 5000000000", 1,
@@ -2000,14 +2019,12 @@ static void refusal_rows(void)
     bytes = build_image(img, 4096, 128, PROFILE, 16, "tree");
     ext2_fixture_debugfs(fix_path("mut.ext2"), "set_bg 0 block_bitmap 1", 1, 0);
     use_image(img, bytes);
-    check(mount_image() == -EINVAL &&
-              memcmp(last_warn, "refused: group 0: bitmaps at 1 and ", 35) == 0,
+    check(mount_image() == -EINVAL && streq(last_warn, "refused: two tables in one block"),
           "a bitmap on the descriptors' block is refused by name");
     bytes = build_image(img, 4096, 128, PROFILE, 16, "tree");
     ext2_fixture_debugfs(fix_path("mut.ext2"), "set_bg 0 inode_table 0", 1, 0);
     use_image(img, bytes);
-    check(mount_image() == -EINVAL && memcmp(last_warn, "refused: group 0: bitmaps at ", 29) == 0 &&
-              strstr(last_warn, ", table at 0, in blocks "),
+    check(mount_image() == -EINVAL && streq(last_warn, "refused: two tables in one block"),
           "an inode table at block zero is refused by name");
 
     bytes = build_image(img, 4096, 128, PROFILE, 16, "tree");
