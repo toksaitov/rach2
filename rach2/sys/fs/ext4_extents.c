@@ -1414,10 +1414,14 @@ static int tree_part(struct ext2_mount *em, struct ext2_node *n, uint32_t at)
     struct tree_extent put[2];
     struct tree_change c;
     int rc = tree_start(&c, em, n, at);
-    uint32_t in = at - c.path.here.index;
+    uint32_t in;
 
-    if (rc != 0 || c.path.here.count == 0 || in == 0 || in >= c.path.here.count) {
+    if (rc != 0 || c.path.here.count == 0) {
         return rc;
+    }
+    in = at - c.path.here.index;
+    if (in == 0 || in >= c.path.here.count) {
+        return 0;
     }
     put[0] = put[1] = c.path.here;
     put[0].count = in;
