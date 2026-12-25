@@ -1429,6 +1429,143 @@ static void async_settle(void)
     cpu_table[0].current = 0;
 }
 
+static struct block_request *set_held[BLOCK_WRITES_MOST]; /* by the first sector */
+static int set_refuses;                                   /* the driver takes no more */
+
+/** A driver that has several writes at once, each held for its interrupt. */
+static int set_submit(block_device_t *dev, struct block_request *r)
+{
+    (void)dev;
+    check(!irq_depth && r->write && r->flags == BLOCK_REQ_NOFLUSH && r->waiter,
+          "a set's write reaches the driver with its flags and its queue");
+    if (set_refuses) {
+        return -EIO;
+    }
+    set_held[r->lba] = r;
+    return 0;
+}
+
+/** Answer the write at sector `lba` with `status`, from the interrupt. */
+static void set_answer(uint64_t lba, int status)
+{
+    uint32_t flags = kirq_save();
+
+    block_request_complete(set_held[lba], set_held[lba]->generation, status);
+    kirq_restore(flags);
+}
+
+static uint64_t set_next; /* the sector whose write is answered during a wait */
+
+/** A caller with writes out sleeps on the set's queue until one is answered. */
+static void set_wait(wait_queue_t *wq, wq_cond_fn cond, void *arg)
+{
+    struct block_writes *set = arg;
+
+    check(wq == &set->wq && !irq_depth && !cond(arg), "the set's caller sleeps on its queue");
+    last_woken = 0;
+    set_answer(set_next, 0);
+    check(cond(arg) && last_woken == wq, "an answer wakes the set's caller");
+}
+
+/** Send the write of `count` sectors at `lba` and return its place. */
+static int set_send(struct block_writes *set, uint64_t lba, uint32_t count)
+{
+    uint8_t *data;
+    int place = block_writes_begin(set, lba, count, &data);
+
+    check(place >= 0 && place < BLOCK_WRITES_MOST, "a set with room takes a write");
+    k_memset(data, (int)lba + 1, count * BLOCK_SECTOR_SIZE);
+    check(block_writes_send(set, place, BLOCK_REQ_NOFLUSH) == 0, "and sends it without a wait");
+    check(set_held[lba]->page[0] == lba + 1, "with the bytes the caller gave");
+    return place;
+}
+
+/** Several writes of one caller: as many as a set holds, ended in the order of
+ * the answers, one that fails, one refused, one given up on, and no room. */
+static void write_sets(void)
+{
+    block_device_t own = other;
+    struct block_writes set;
+    process_t process;
+    uint32_t gen;
+    uint8_t *data;
+    uint32_t run = heap_run, pool = pool_size, cap = device_cap;
+    int i, place[BLOCK_WRITES_MOST], status;
+
+    own.flags = 0;
+    own.submit = set_submit;
+    own.deadline_ticks = 4;
+    own.deadline_limit = 1;
+    k_memset(&own.stats, 0, sizeof(own.stats));
+    k_memset(&process, 0, sizeof(process));
+    check(!block_writes_open(&set, &own), "a caller outside a system call has no set");
+    process.in_syscall = 1;
+    cpu_table[0].current = &process;
+    own.flags = BLOCK_FAULT_SAFE;
+    check(!block_writes_open(&set, &own), "nor has a device that answers in the call");
+    own.flags = 0;
+    check(block_writes_open(&set, &own), "a device that takes requests has sets");
+    wait_step = set_wait;
+
+    place[0] = set_send(&set, 0, 1);
+    check(block_writes_begin(&set, 1, 1, &data) == -EAGAIN,
+          "past the device's half of the pool a caller with a write out ends one first");
+    set_answer(0, 0);
+    check(block_writes_end(&set, 0, &status) == place[0] && status == 0, "which it can");
+
+    pool_size = REQ_LIMIT;
+    device_cap = REQ_LIMIT / 2;
+    for (i = 0; i < BLOCK_WRITES_MOST; i++) {
+        place[i] = set_send(&set, (uint64_t)i, 1);
+    }
+    check(block_writes_begin(&set, 90, 1, &data) == -EAGAIN, "a full set takes no more");
+    check(own.stats.in_flight == BLOCK_WRITES_MOST, "each write is in progress");
+    check(block_writes_end(&set, 0, &status) == -1, "none has been answered");
+    set_answer(4, 0);
+    check(block_writes_end(&set, 0, &status) == place[4] && status == 0, "the fifth ends first");
+    check(block_writes_end(&set, 0, &status) == -1, "and alone");
+    set_answer(1, -EIO);
+    check(block_writes_end(&set, 1, &status) == place[1] && status == -EIO,
+          "a write that fails ends with its error");
+    check(process.disk_waits == 0, "an answer that is there costs no sleep");
+    set_next = 5;
+    check(block_writes_end(&set, 1, &status) == place[5] && status == 0 && process.disk_waits == 1,
+          "a caller that waits gets the write that is answered");
+    check(set_send(&set, 1, 1) == place[1], "a place that ended is free again");
+    set_refuses = 1;
+    i = block_writes_begin(&set, 2, 1, &data);
+    check(i >= 0 && block_writes_send(&set, i, BLOCK_REQ_NOFLUSH) == -EIO && set.n == 4 &&
+              !set.out[i],
+          "a write that the driver refuses is out no more");
+    set_refuses = 0;
+
+    heap_run = 1;
+    check(block_writes_begin(&set, 80, 16, &data) == -EAGAIN,
+          "with writes out a request too long for the heap asks to end one");
+    gen = set_held[0]->generation;
+    advance(4);
+    for (i = 0; i < 4; i++) {
+        check(block_writes_end(&set, 0, &status) >= 0 && status == -EIO,
+              "a write past its deadlines ends with an error");
+    }
+    check(set.n == 0 && block_writes_end(&set, 1, &status) == -1, "nothing is out");
+    check(own.stats.in_flight == 0 && own.stats.writes == 3, "three writes ended well");
+    check(record_count == 4 && set_held[0]->generation == gen, "the device keeps those it has");
+    for (i = 0; i < 4; i++) {
+        set_answer((uint64_t)i, 0);
+    }
+    check(block_writes_begin(&set, 80, 16, &data) == -ENOMEM,
+          "with none out the caller hears of the heap");
+    check(block_writes_begin(&set, own.sector_count, 1, &data) == -EIO, "no write past the end");
+    heap_run = run;
+    pool_size = pool;
+    device_cap = cap;
+    wait_step = 0;
+    cpu_table[0].current = 0;
+    check(live == 0 && quarantined_count == 0 && record_count == 0 && frame_count == 0,
+          "the sets' rows leave no request behind");
+}
+
 /** Install the fixture, run the lifecycle rows and check every release. */
 int main(void)
 {
@@ -1470,6 +1607,7 @@ int main(void)
     frames_read();
     async_quarantine();
     async_settle();
+    write_sets();
     check(record_count == 0 && frame_count == 0 && heap_count == 0 && keep_count == 0 &&
               list_count == 0 && live == 0 && quarantined_count == 0,
           "every request, page and buffer is released at the end");
