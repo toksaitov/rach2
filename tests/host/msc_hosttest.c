@@ -98,6 +98,8 @@ static struct {
     int write_protect;
     int sync_illegal;   /* SYNCHRONIZE CACHE answers ILLEGAL REQUEST */
     int sync_fails;     /* and this one fails outright */
+    int sync_meets;     /* the next one meets the sense of an earlier command */
+    int syncs;          /* SYNCHRONIZE CACHE commands carried out */
     int fail_next_data; /* the next data stage fails with a check condition */
     int stall_stage;    /* which stage stalls: 1 wrapper, 2 data, 3 status */
     int stall_times;    /* how many times it does */
@@ -600,10 +602,12 @@ static int scsi_status(void)
         }
         return dev.tests_seen[cmd.lun] > dev.lun_ready_after[cmd.lun] ? 0 : 1;
     case 0x35: /* SYNCHRONIZE CACHE */
-        if (dev.sync_illegal || dev.sync_fails) {
+        if (dev.sync_illegal || dev.sync_fails || dev.sync_meets) {
+            dev.sync_meets = 0;
             dev.failed = 1;
             return 1;
         }
+        dev.syncs++;
         return 0;
     case 0x28:
     case 0x2A:
@@ -1006,6 +1010,8 @@ static void model_reset(void)
     dev.sense_short = 0;
     dev.sense_padded = 0;
     dev.sense_deferred = 0;
+    dev.sync_meets = 0;
+    dev.syncs = 0;
     dev.failed = 0;
     dev.senses = 0;
     dev.last_tag = 0;
@@ -1357,11 +1363,51 @@ static int write_arrived(void)
     return dev.medium[3 * SECTOR] == 0x5A;
 }
 
+/** The sense of an earlier command, a deferred one. The command that met it was
+ * not carried out and is sent once more. An earlier write that has failed since
+ * it was answered fails the next flush, whichever command met its sense. A
+ * stick that calls each sense deferred may still have no cache. */
+static void deferred_sense_rows(void)
+{
+    static unsigned char page[SECTOR];
+
+    attach_units(1);
+    dev.sense_deferred = 1;
+    CHECK("a write that met the recovery of an earlier command is sent again",
+          write_answered(0, 0x01, 0x17, 0) == 0 && write_arrived() && dev.senses == 1);
+    dev.sense_key = 0x05;
+    dev.sync_meets = 1;
+    CHECK("and so is a flush that met the refusal of one",
+          served(0, make_request(0, 0, 0, page), 1) == 0 && dev.syncs == 1);
+    CHECK("a write is answered", write_after(0, 4, 0x5B, 0, 0) == 0);
+    CHECK("and one that met its failure is sent again",
+          write_answered(0, 0x03, 0x0C, 0) == 0 && write_arrived());
+    CHECK("and the flush after them fails",
+          served(0, make_request(0, 0, 0, page), 1) == -EIO && dev.syncs == 2);
+    CHECK("but not the next", served(0, make_request(0, 0, 0, page), 1) == 0);
+    dev.fail_next_data = 1;
+    CHECK("a read that met one with every write flushed is sent again",
+          served(0, make_request(0, 4, 1, page), 0) == 0 && page[0] == 0x5B);
+    CHECK("and fails no flush", served(0, make_request(0, 0, 0, page), 1) == 0);
+    dev.fail_next_data = 2;
+    CHECK("a command that meets two fails",
+          served(0, make_request(0, 4, 1, page), 0) == -EIO && drops == 0);
+
+    attach_units(1);
+    dev.sense_deferred = 1;
+    dev.sync_illegal = 1;
+    CHECK("a stick with no cache that calls each sense deferred takes a write",
+          write_after(0, 3, 0x5A, 0, 0) == 0);
+    dev.sense_key = 0;
+    CHECK("and its flush, refused twice, is done",
+          served(0, make_request(0, 0, 0, page), 1) == 0 && dev.senses == 2 && dev.syncs == 0);
+}
+
 /** A sense that says the drive has recovered, by which the command is done when
- * all its bytes moved, unless the sense is about an earlier one, and one
- * shorter than was asked for, whose bytes count as far as they go. A unit
- * attention that ends before its additional code could be that of another card,
- * so nothing is sent to the unit after it, but to a disk that has none. */
+ * all its bytes moved, and one shorter than was asked for, whose bytes count as
+ * far as they go. A unit attention that ends before its additional code could
+ * be that of another card, so nothing is sent to the unit after it, but to a
+ * disk that has none and no writes to lose. */
 static void odd_sense_rows(void)
 {
     static unsigned char nothing[SECTOR];
@@ -1373,10 +1419,6 @@ static void odd_sense_rows(void)
     CHECK("by a flush that may be recovered too",
           served(0, make_request(0, 0, 0, nothing), 1) == 0 && !msc_block_device(0)->unflushed);
     CHECK("one that moved a part of its bytes is not", write_sensed(100, 0x01, 0x17, 0) == -EIO);
-    attach_units(1);
-    dev.sense_deferred = 1;
-    CHECK("nor one that met the recovery of an earlier command",
-          write_answered(0, 0x01, 0x17, 0) == -EIO && !write_arrived());
     CHECK("8 bytes of sense say that the drive recovered", write_sensed(0, 0x01, 0x17, 10) == 0);
     CHECK("13 bytes that it was reset, and the write is sent again",
           write_sensed(0, 0x06, 0x29, 5) == 0 && write_arrived());
@@ -1391,8 +1433,10 @@ static void odd_sense_rows(void)
     dev.fixed = 1;
     CHECK("a hard disk comes up",
           msc_attach(0, 1, 0, EP_IN, EP_OUT) == 0 && run_until_settled(200));
-    CHECK("and 8 bytes of its attention fail the write alone",
-          write_answered(0, 0x06, 0x29, 10) == -EIO && drops == 0);
+    CHECK("and a write that met 8 bytes of its attention is sent again",
+          write_answered(0, 0x06, 0x29, 10) == 0 && write_arrived() && drops == 0);
+    CHECK("but not one after a write not flushed",
+          write_answered(0, 0x06, 0x29, 10) == -EIO && drops == 1);
 }
 
 /** Hand the first stick a write, or a flush, hold back the answer to its
@@ -2000,6 +2044,7 @@ int main(void)
     slow_stick_rows();
     fixed_disk_rows();
     odd_sense_rows();
+    deferred_sense_rows();
 
     /* The flush's three answers. */
     model_reset();

@@ -82,9 +82,10 @@
 #define SCSI_TYPE_DISK 0x00
 
 /* The response code of a sense in the fixed format that is about the command it
- * follows. A deferred one, 0x71, is about an earlier command, and the one it
- * follows was not carried out. */
-#define SENSE_CURRENT 0x70
+ * follows, and that of a deferred one, which is about an earlier command: the
+ * one it follows was not carried out. */
+#define SENSE_CURRENT  0x70
+#define SENSE_DEFERRED 0x71
 
 /* Sense keys, of which this driver acts on four. */
 #define SENSE_RECOVERED_ERROR 0x01
@@ -192,6 +193,8 @@ struct msc_lun {
     int fixed;       /* its medium cannot be taken out, by INQUIRY's RMB bit */
     int lost;        /* its medium is no longer the one it was published with
                       * (`unit_lost`): every request for it fails */
+    int write_lost;  /* a write answered as done has failed since
+                      * (`deferred_noted`): the next flush fails */
     char serial[64]; /* the unit's serial page, or empty when it has none */
     block_device_t block;
 };
@@ -1500,10 +1503,15 @@ static void ready(struct msc_device *m)
 
 /**
  * Finish the request being served with `status`, count a flush that reached the
- * medium, and note whether the unit has writes that no flush has followed.
+ * medium, and note whether the unit has writes that no flush has followed. A
+ * flush after a write that the unit has lost fails, whatever its own end.
  */
 static void serve_end(struct msc_device *m, int status)
 {
+    if (m->flushing && m->luns[m->lun].write_lost) {
+        m->luns[m->lun].write_lost = 0;
+        status = -EIO;
+    }
     if (status == 0 && m->flushing) {
         m->flushes++;
         block_count_flush(); /* reported by /proc/disk beside the disk's own */
@@ -1561,27 +1569,50 @@ static void unit_lost(struct msc_device *m)
 }
 
 /**
+ * Note what a deferred sense with `key` says of an earlier command of the unit
+ * served. That command was answered as done, so if it was a write that no flush
+ * had followed, only the next flush can still tell its failure. No sense, a
+ * recovered error and a unit attention are no failures, and an illegal command
+ * is refused before it is answered.
+ */
+static void deferred_noted(struct msc_device *m, int key)
+{
+    struct msc_lun *u = &m->luns[m->lun];
+
+    if (key <= SENSE_RECOVERED_ERROR || key == SENSE_ILLEGAL_REQUEST ||
+        key == SENSE_UNIT_ATTENTION || !u->block.unflushed) {
+        return;
+    }
+    klog(KLOG_WARN, "usbdisk", "device %d: lun %d: an earlier write failed: sense key %d",
+         m->device, m->lun, key);
+    u->write_lost = 1;
+}
+
+/**
  * Act on the REQUEST SENSE that followed the check condition of the request
  * being served, which ended with `status`: end the request, or send its command
  * once more (`step_command_done`). A stick may give fewer bytes than were asked
  * for, or fill the rest up and count it in the wrapper's residue. What it gave
- * counts, as in Linux's `scsi_normalize_sense` (drivers/scsi/scsi_common.c),
- * but a unit attention without its additional code sends nothing again.
+ * counts, as in Linux's `scsi_normalize_sense` (drivers/scsi/scsi_common.c).
+ * The command that met a deferred sense is sent once more, as Linux's
+ * `scsi_check_sense` has it (drivers/scsi/scsi_error.c), so a stick that calls
+ * each sense deferred is known by its second answer to have no cache.
  */
 static void sense_done(struct msc_device *m, int status)
 {
     uint32_t given = status == CSW_GOOD ? m->data_length - m->residue : 0;
-    int key;
+    int key, deferred;
 
     given = given < m->data_moved ? given : m->data_moved;
     key = given > 2 ? (m->scratch[2] & 0x0F) : -1;
+    deferred = key >= 0 && (m->scratch[0] & 0x7F) == SENSE_DEFERRED;
     m->sensing = 0;
     m->sense_key = key < 0 ? 0 : key;
     if (key == SENSE_RECOVERED_ERROR && (m->scratch[0] & 0x7F) == SENSE_CURRENT && m->whole) {
         serve_end(m, 0);
         return;
     }
-    if (key == SENSE_ILLEGAL_REQUEST && m->flushing) {
+    if (key == SENSE_ILLEGAL_REQUEST && m->flushing && (!deferred || m->retried)) {
         serve_end(m, 0);
         return;
     }
@@ -1589,7 +1620,10 @@ static void sense_done(struct msc_device *m, int status)
         unit_lost(m);
         return;
     }
-    if (key == SENSE_UNIT_ATTENTION && given > 12 && !m->retried) {
+    if (deferred) {
+        deferred_noted(m, key);
+    }
+    if ((key == SENSE_UNIT_ATTENTION || deferred) && !m->retried) {
         m->retried = 1;
         if ((m->flushing ? send_synchronize(m) : send_read_write(m, m->request)) == 0) {
             return;
@@ -1621,10 +1655,11 @@ static void sense_done(struct msc_device *m, int status)
  * REQUEST for a SYNCHRONIZE CACHE is a stick with no cache and not a failure,
  * RECOVERED ERROR says that the drive has done the command after all, UNIT
  * ATTENTION says the stick was reset and the command is sent once more, unless
- * its medium changed or lost writes (`unit_lost`), and anything else fails the
- * request. A request is good only when the wrapper or that sense says so and
- * the data stage moved every byte, since a wrapper claiming no residue over a
- * short data stage is not a whole read.
+ * its medium changed or lost writes (`unit_lost`), a deferred sense, which is
+ * about an earlier command, has it sent once more too, and anything else fails
+ * the request. A request is good only when the wrapper or that sense says so
+ * and the data stage moved every byte, since a wrapper claiming no residue over
+ * a short data stage is not a whole read.
  */
 static void step_command_done(struct msc_device *m)
 {
