@@ -539,8 +539,10 @@ struct vfs_ops {
     /* The block of the device that holds block `index` of the regular file
      * `node`, 0 for a hole, into `*block`, and the type's block size in
      * bytes into `*size`, as Linux's `bmap`; for a swap file, whose pages
-     * swap writes straight to the device. 0 or a negative errno. NULL for
-     * a type that keeps no such map, whose files swapon(2) refuses. */
+     * swap writes straight to the device, so that the type first writes out
+     * what the buffer cache still has to write of the block. 0 or a negative
+     * errno. NULL for a type that keeps no such map, whose files swapon(2)
+     * refuses. */
     int (*bmap)(struct vfs_mount *mnt, void *node, uint32_t index, uint64_t *block, uint32_t *size);
     /* The sleeping lock `lock_node` takes for the held node `node`, for a
      * caller that may only try it and must not reach the work the type's

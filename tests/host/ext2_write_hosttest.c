@@ -59,8 +59,8 @@
  * The groups run alone with --NAME-only: life, beside, shared, uncut, fault,
  * full, wide, sync, place, grow and stop on ext3, of which life, fault, full,
  * wide and stop run on ext4 too, alone with --NAME4-only, and late, told,
- * turn, room, lost, rest and ahead on ext4. The test includes no hosted header,
- * as ext2_hosttest.c does not.
+ * turn, room, lost, rest, ahead and swap on ext4. The test includes no hosted
+ * header, as ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/fs/ext2_internal.h"
 #include "../../rach2/sys/fs/ext4_extents.h"
@@ -3243,6 +3243,62 @@ static void ahead_rows(void)
     turn_deeds(1);
 }
 
+/** A swap file that has blocks of a cut file, which was written over just
+ * before: what swap puts there past the cache stays, whatever the cache still
+ * had to write of the file that is gone. */
+static void swap_rows(void)
+{
+    static const int blocks[] = {4096, 1024};
+    static uint8_t taken[640]; /* the blocks of the cut file that swap has */
+    int k;
+
+    for (k = 0; k < 2; k++) {
+        struct file *f = &files[0], *next = &files[1];
+        uint8_t *made = volume_make(blocks[k], 24);
+        uint32_t bs, size, cut = 640 * 1024 / (uint32_t)blocks[k], old = 0, lost = 0, i;
+        uint64_t len, first, blk;
+        struct ext2_run run;
+        int rc;
+
+        volume_mount(made, blocks[k] == 4096 ? "a swap file" : "a swap file of small blocks");
+        bs = em->block_size;
+        check(file_truncate(next, 0) == 0 && file_truncate(f, 0) == 0, "the files are not empty");
+        file_append(f, cut * bs);
+        check(OPS->fsync(&mnt, f->open) == 0, "the fsync");
+        check(ext2_map_find(em, f->n, 0, cut, &run) == 0 && run.count == cut, "a file in parts");
+        first = run.phys;
+        user_fill(cut * bs);
+        check(file_write(f, 0, cut * bs) == (int)(cut * bs), "the write over it");
+        check(file_truncate(f, 0) == 0, "the cut");
+        commit_judged();
+        for (i = 0; i < cut; i++) {
+            old += bcache_state(&dev, (first + i) * bs / BCACHE_BLOCK_BYTES) == 2;
+        }
+        check(old == cut, "the cache has %u of the %u blocks to write", old, cut);
+        len = (uint64_t)(blocks_free() - ext2_node_spare(em) - 8) * bs;
+        rc = OPS->fallocate(&mnt, next->open, 1, 0, len);
+        check(rc == 0 && OPS->fsync(&mnt, next->open) == 0, "fallocate: %d", rc);
+        memset(taken, 0, sizeof(taken));
+        for (i = 0, old = 0; i < len / bs; i++) {
+            rc = OPS->bmap(&mnt, next->n, i, &blk, &size);
+            check(rc == 0 && blk != 0 && size == bs, "the place of block %u: %d", i, rc);
+            if (blk >= first && blk < first + cut) {
+                memset(disk + blk * bs, 0x5A, bs);
+                taken[blk - first] = 1;
+                old++;
+            }
+        }
+        check(old >= 16, "%u of the cut file's blocks are the swap file's", old);
+        check(bcache_sync(&dev) == 0, "the data does not go out");
+        for (i = 0; i < cut; i++) {
+            lost += taken[i] && disk[(first + i) * bs] != 0x5A;
+        }
+        check(lost == 0, "%u of %u blocks of swap have the cut file's bytes", lost, old);
+        volume_unmount();
+        free(made);
+    }
+}
+
 /** Run the groups, or with --NAME-only the one of that name. */
 int main(int argc, char **argv)
 {
@@ -3255,7 +3311,8 @@ int main(int argc, char **argv)
                   {"full", full_rows, 3},   {"sync", sync_rows, 1},     {"place", place_rows, 1},
                   {"grow", grow_rows, 1},   {"stop", stop_rows, 3},     {"late", late_rows, 2},
                   {"told", told_rows, 2},   {"turn", turn_rows, 2},     {"room", room_rows, 2},
-                  {"lost", lost_rows, 2},   {"rest", rest_rows, 2},     {"ahead", ahead_rows, 2}};
+                  {"lost", lost_rows, 2},   {"rest", rest_rows, 2},     {"ahead", ahead_rows, 2},
+                  {"swap", swap_rows, 2}};
     unsigned i, ran = 0;
     char only[32];
 

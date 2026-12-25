@@ -607,7 +607,11 @@ static uint64_t admit_data_at(struct vfs_mount *mnt, void *handle, uint64_t offs
  * block is one too, since swap reads what it wrote there and nothing else, so
  * that a file made by fallocate(2) serves, as Linux's
  * `iomap_swapfile_activate` has it. The file's fresh blocks are told to the
- * volume first, since no store of it comes after the swap has them. */
+ * volume first, since no store of it comes after the swap has them. What the
+ * cache still has to write of the block goes out before the answer, which is
+ * that write's error if it fails: fallocate(2) leaves the cache alone, and the
+ * bytes of the file that had the block before would land on what swap writes
+ * there. */
 static int admit_bmap(struct vfs_mount *mnt, void *node, uint32_t index, uint64_t *block,
                       uint32_t *size)
 {
@@ -619,6 +623,11 @@ static int admit_bmap(struct vfs_mount *mnt, void *node, uint32_t index, uint64_
     rc = ext2_writes(em) ? ext2_fresh_end(em, node) : 0;
     rc = rc == 0 ? ext2_map_find(em, node, index, 1, &run) : rc;
     *block = rc == 0 ? run.phys : 0;
+    if (*block != 0) {
+        uint64_t blk = (*block << em->block_shift) >> BCACHE_BLOCK_SHIFT;
+
+        rc = bcache_state(em->dev, blk) == 2 ? bcache_sync_block(em->dev, blk) : 0;
+    }
     ext2_em_finish_node(em, node);
     *size = em->block_size;
     return rc;
