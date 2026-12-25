@@ -123,7 +123,6 @@ rach2/sys/fs/fat32.c:fat_truncate lines 121 one file system operation over the o
 rach2/sys/fs/fat32.c:fat_write complexity 33 one file system operation over the on-disk format, each step a rule of the format
 rach2/sys/fs/fat32.c:fat_write lines 111 one file system operation over the on-disk format, each step a rule of the format
 rach2/sys/fs/fat32.c:rename_in complexity 39 one file system operation over the on-disk format, each step a rule of the format
-rach2/sys/fs/fat32.c:rename_in lines 118 one file system operation over the on-disk format, each step a rule of the format
 rach2/sys/fs/fat32.c:walk_dir complexity 45 one file system operation over the on-disk format, each step a rule of the format
 rach2/sys/fs/fat32.c:walk_dir lines 137 one file system operation over the on-disk format, each step a rule of the format
 rach2/sys/fs/fat32.c:walk_dir nesting 5 one file system operation over the on-disk format, each step a rule of the format

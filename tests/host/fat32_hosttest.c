@@ -152,6 +152,8 @@ static int join_faults;
 static int join_copy;
 static int join_mirror_read;
 static int64_t fault_read_lba = -1;
+/* The cache block that every read of fails, or 0 for none. */
+static uint64_t bad_block;
 static int faults_fired;
 
 /* The device under the image in the loop row (`exchange_loop_row`), a disk
@@ -220,6 +222,10 @@ static int img_read(block_device_t *d, uint64_t lba, uint32_t count, void *buf)
         faults_fired++;
         return -5;
     }
+    if (bad_block != 0 && lba < (bad_block + 1) * BCACHE_BLOCK_SECTORS &&
+        lba + count > bad_block * BCACHE_BLOCK_SECTORS) {
+        return -5;
+    }
     return devmodel_read(&model, lba, count, buf);
 }
 
@@ -285,10 +291,12 @@ static int writes_entry(uint64_t lba, uint32_t count, const unsigned char *buf)
     return 0;
 }
 
-/* The write fault of the exchange's undo rows: while `write_fail_in` is
+/* The write fault of the undo rows: while `write_fail_in` is
    above 0 it counts down at each write, and the write that brings it to 0
    fails with -5 (EIO) and counts in `faults_fired`. */
 static int write_fail_in;
+/* What a row does after each write that lands, or NULL. */
+static void (*write_hook)(void);
 
 /* Writes go to the model, pending until the driver's next barrier.
    `stop_after` is the interruption matrix's crash: the writes after that
@@ -342,6 +350,9 @@ static int img_write(block_device_t *d, uint64_t lba, uint32_t count, const void
     }
     writes_made++;
     rc = devmodel_write(&model, lba, count, buf);
+    if (write_hook) {
+        write_hook();
+    }
     if (stop_after >= 0 && writes_made >= stop_after) {
         model.stopped = 1;
     }
@@ -3366,6 +3377,20 @@ static void mkdir_fail_row(void)
     check(used_clusters() > used, "and the directory's cluster stays allocated");
 }
 
+/** Mount the volume of the undo rows, read-only with `readonly`. */
+static int undo_mount(int readonly)
+{
+    return readonly ? mount_image("") : mount_rw("");
+}
+
+/** Require of the medium what a stop may leave, and no more. */
+static void undo_check(const char *what)
+{
+    check(run_check(check_out, sizeof(check_out)) <= 1 && findings_allowed(check_out), what);
+}
+
+#include "fat_undo_rows.h"
+
 /* The neighbour of `neighbour_rows`: a file of this many cache blocks. */
 #define NEIGHBOUR_BLOCKS 64u
 
@@ -3663,6 +3688,11 @@ int main(int argc, char **argv)
         printf("fat32_hosttest: %s\n", fails == 0 ? "OK" : "failed");
         return fails != 0;
     }
+    if (argc > 1 && streq(argv[1], "--undo-only")) {
+        undo_rows();
+        printf("fat32_hosttest: %s\n", fails == 0 ? "OK" : "failed");
+        return fails != 0;
+    }
     if (argc > 1 && streq(argv[1], "--exchange-only")) {
         exchange_rows();
         exchange_undo_rows();
@@ -3689,6 +3719,7 @@ int main(int argc, char **argv)
     neighbour_rows();
     join_rows();
     mkdir_fail_row();
+    undo_rows();
     check(sleep_locks_held == 0, "every lock is given back");
     if (fails == 0) {
         printf("fat32_hosttest: OK\n");

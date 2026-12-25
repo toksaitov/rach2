@@ -1456,11 +1456,11 @@ static int prepare_name(struct fat_mount *fm, struct fat_node *dir, uint32_t fir
     return -ENOSPC;
 }
 
-/** Write the entries of the name `nn` from entry `index` on: the long ones,
- * highest ordinal first, then the short entry `raw` last, so that no reader
- * trusts the long ones before the short entry is there. */
-static int write_name_entries(struct fat_mount *fm, uint32_t dir_first, uint32_t index,
-                              const struct new_name *nn, const uint8_t *raw)
+/** Write the long entries of the name `nn` from entry `index` on, highest
+ * ordinal first. No reader trusts them before the short entry is behind
+ * them. */
+static int write_long_entries(struct fat_mount *fm, uint32_t dir_first, uint32_t index,
+                              const struct new_name *nn)
 {
     uint32_t ord;
     uint8_t sum = fat32_short_sum(nn->name11);
@@ -1475,7 +1475,28 @@ static int write_name_entries(struct fat_mount *fm, uint32_t dir_first, uint32_t
             return rc;
         }
     }
-    return write_entry_raw(fm, dir_first, index + nn->entries, raw);
+    return 0;
+}
+
+/** Write the entries of the name `nn` from entry `index` on: the long ones,
+ * then the short entry `raw`. */
+static int write_name_entries(struct fat_mount *fm, uint32_t dir_first, uint32_t index,
+                              const struct new_name *nn, const uint8_t *raw)
+{
+    int rc = write_long_entries(fm, dir_first, index, nn);
+
+    return rc != 0 ? rc : write_entry_raw(fm, dir_first, index + nn->entries, raw);
+}
+
+/** Write `len` bytes at the byte `off` of the volume through, and when that
+ * fails leave them in the cache, marked for a later sync: a device that has
+ * failed takes no write, and a buffer changed for one is not marked by it.
+ * `*rc` is the write's answer. Whether the cache or the disk has the bytes now,
+ * which it has not only when their block could not be read. */
+static int put_kept(struct fat_mount *fm, uint64_t off, const void *src, uint32_t len, int *rc)
+{
+    *rc = fat_put_bytes(fm, off, src, len, FAT_THROUGH);
+    return *rc == 0 || fat_put_bytes(fm, off, src, len, FAT_OWNER_SHARED) == 0;
 }
 
 /** Find the entry whose long name or alias is `name` in the directory at
@@ -2548,20 +2569,17 @@ static int free_entry(struct fat_mount *fm, uint32_t dir_first, uint32_t index)
     return fat_put_bytes(fm, off, &e5, 1, FAT_THROUGH);
 }
 
-/** Free the entries of a name from entry `start` to its short entry at
- * `index`: the short entry first, then the long entries from the one nearest
- * it back to the first, so that a reader never trusts the long ones without
- * the short one. 0, or -errno. */
-static int free_entries(struct fat_mount *fm, uint32_t dir_first, uint32_t start, uint32_t index)
+/** Free the long entries of a name, from entry `start` to the one before its
+ * short entry at `index`, which is free already, so that no reader trusts them:
+ * from the one nearest it back to the first. 0, or -errno. */
+static int free_long_entries(struct fat_mount *fm, uint32_t dir_first, uint32_t start,
+                             uint32_t index)
 {
     uint32_t i;
-    int rc = free_entry(fm, dir_first, index);
 
-    if (rc != 0) {
-        return rc;
-    }
     for (i = index; i > start; i--) {
-        rc = free_entry(fm, dir_first, i - 1);
+        int rc = free_entry(fm, dir_first, i - 1);
+
         if (rc != 0) {
             return rc;
         }
@@ -2569,24 +2587,47 @@ static int free_entries(struct fat_mount *fm, uint32_t dir_first, uint32_t start
     return 0;
 }
 
-/** Free the entries of the name `sc` found, by `free_entries`. */
-static int free_name_entries(struct fat_mount *fm, uint32_t dir_first, const struct fat_scan *sc)
+/** Put back the short entry of the name `sc` found in the directory at
+ * `dir_first`, which `name_retire` freed. */
+static void name_restore(struct fat_mount *fm, uint32_t dir_first, const struct fat_scan *sc)
 {
-    return free_entries(fm, dir_first, sc->start, sc->index);
+    uint64_t off;
+    int rc;
+
+    if (entry_offset(fm, dir_first, sc->index, &off) == 0) {
+        (void)put_kept(fm, off, sc->ent.raw, 1, &rc);
+    }
 }
 
-/** Dispose of what the entry `sc` of the directory `d`, which is gone from it,
- * named: its chain freed now, or left for the last put of its node in
- * memory. */
-static int retire_chain(struct fat_mount *fm, struct fat_node *d, const struct fat_scan *sc)
+/** Free the short entry of the name `sc` found in the directory at `dir_first`,
+ * after which the name is gone. 0, or -errno with the entry put back. */
+static int name_retire(struct fat_mount *fm, uint32_t dir_first, const struct fat_scan *sc)
+{
+    int rc = free_entry(fm, dir_first, sc->index);
+
+    if (rc != 0) {
+        name_restore(fm, dir_first, sc);
+    }
+    return rc;
+}
+
+/** Clear what is left of the name `sc` found in the directory `d`, whose short
+ * entry is free: its long entries, and what it named, whose chain is freed now
+ * or left for the last put of its node in memory. When the entries fail the
+ * rest is done all the same, since a node that is not marked unlinked would
+ * store its fields where its entry was, which may be another file's by then.
+ * 0, or the first -errno. */
+static int name_clear(struct fat_mount *fm, struct fat_node *d, const struct fat_scan *sc)
 {
     uint32_t first = entry_first(sc->ent.raw);
     int is_dir = (sc->ent.raw[11] & ATTR_DIRECTORY) != 0;
+    int chain_rc, rc = free_long_entries(fm, d->first, sc->start, sc->index);
 
-    if (node_unlinks(fm, is_dir, dir_named(fm, d->first), sc->index, first, d)) {
-        return 0;
+    if (node_unlinks(fm, is_dir, dir_named(fm, d->first), sc->index, first, d) || !first) {
+        return rc;
     }
-    return first ? free_chain(fm, first) : 0;
+    chain_rc = free_chain(fm, first);
+    return rc != 0 ? rc : chain_rc;
 }
 
 /** `fat_unlink` in `d`, under `names`. */
@@ -2604,9 +2645,9 @@ static int unlink_in(struct fat_mount *fm, struct fat_node *d, const char *name)
     }
     rc = mark_dirty(fm);
     if (rc == 0) {
-        rc = free_name_entries(fm, d->first, &sc);
+        rc = name_retire(fm, d->first, &sc);
     }
-    return rc != 0 ? rc : retire_chain(fm, d, &sc);
+    return rc != 0 ? rc : name_clear(fm, d, &sc);
 }
 
 /** The `unlink` operation: the name's entries freed, then the chain. */
@@ -2626,7 +2667,7 @@ static int fat_unlink(struct vfs_mount *mnt, void *dir, const char *name)
  * the cluster. A failure before the entries' write frees the cluster. A failed
  * write of the entries may leave the short entry in the cache, dirty
  * (`bcache_write`), for a later sync to put on the disk, so the cluster is then
- * freed only once the entries are written free again; otherwise it stays
+ * freed only once the short entry is written free again; otherwise it stays
  * allocated, lost clusters a check frees, or the directory itself when the
  * entry reaches the disk.
  */
@@ -2688,7 +2729,8 @@ static int mkdir_in(struct fat_mount *fm, struct fat_node *d, const char *name)
     n.index = index + nn->entries;
     entry_of(&n, raw);
     rc = write_name_entries(fm, d->first, index, nn, raw);
-    if (rc != 0 && free_entries(fm, d->first, index, index + nn->entries) == 0) {
+    if (rc != 0 && free_entry(fm, d->first, index + nn->entries) == 0) {
+        (void)free_long_entries(fm, d->first, index, index + nn->entries);
         free_chain(fm, c);
     }
     return rc;
@@ -2727,12 +2769,15 @@ static int rmdir_in(struct fat_mount *fm, struct fat_node *d, const char *name)
     }
     rc = mark_dirty(fm);
     if (rc == 0) {
-        rc = free_name_entries(fm, d->first, &sc);
+        rc = name_retire(fm, d->first, &sc);
     }
     if (rc == 0) {
         rc = bcache_flush(fm->dev);
+        if (rc != 0) {
+            name_restore(fm, d->first, &sc);
+        }
     }
-    return rc != 0 ? rc : retire_chain(fm, d, &sc);
+    return rc != 0 ? rc : name_clear(fm, d, &sc);
 }
 
 /** The `rmdir` operation. The name is off the medium before the clusters are
@@ -2774,7 +2819,7 @@ static int is_under(struct fat_mount *fm, uint32_t dir, uint32_t anc)
 /** Point the `..` entry of the directory whose chain starts at `c`, whose old
  * name is gone, at the directory at cluster `parent`, 0 for the root, written
  * through, and tell the walks (`vfs_seq_dir_moved`), after a failed write too,
- * which may have left the new entry in the cache. Under `names`. */
+ * which leaves the new entry in the cache. Under `names`. */
 static int set_dotdot(struct fat_mount *fm, uint32_t c, uint32_t parent)
 {
     uint8_t dotdot[32];
@@ -2783,7 +2828,7 @@ static int set_dotdot(struct fat_mount *fm, uint32_t c, uint32_t parent)
     if (rc == 0) {
         put16(dotdot + 20, parent >> 16);
         put16(dotdot + 26, parent & 0xFFFFu);
-        rc = fat_put_bytes(fm, cluster_offset(fm, c) + 32, dotdot, 32, FAT_THROUGH);
+        (void)put_kept(fm, cluster_offset(fm, c) + 32, dotdot, 32, &rc);
         vfs_seq_dir_moved();
     }
     return rc;
@@ -2817,18 +2862,142 @@ static struct fat_node *scan_node(struct fat_mount *fm, uint32_t dir_cluster,
                      entry_first(sc->ent.raw));
 }
 
+/** Whether the entries `start` to `index` of the directory at `dir_first`, a
+ * whole name, lie in one sector, so that one write gives them another name of
+ * as many: a stop or a failure between two would leave the long entries of one
+ * name before the short entry of the other. Their byte offset in `*off`. 0 too
+ * when the directory's chain cannot be read. */
+static int one_sector(struct fat_mount *fm, uint32_t dir_first, uint32_t start, uint32_t index,
+                      uint64_t *off)
+{
+    return start / (BLOCK_SECTOR_SIZE / 32) == index / (BLOCK_SECTOR_SIZE / 32) &&
+           entry_offset(fm, dir_first, start, off) == 0;
+}
+
+/** Give the file of `src`, in the directory `d`, the name `fm->nn` in the
+ * entries it has, at the byte `off`, in one write, and its node `moved` or NULL
+ * that name too. After a write that failed the cache has the new name, for a
+ * later sync, unless the entries could not be read. 0, or -errno. */
+static int rename_here(struct fat_mount *fm, struct fat_node *d, const struct fat_scan *src,
+                       struct fat_node *moved, uint64_t off)
+{
+    const struct new_name *nn = &fm->nn;
+    uint8_t raw[BLOCK_SECTOR_SIZE];
+    uint8_t sum = fat32_short_sum(nn->name11);
+    uint32_t ord, n = 0;
+    int rc;
+
+    for (ord = nn->entries; ord >= 1; ord--, n += 32) {
+        fat32_long_entry(raw + n, ord, nn->entries, sum, nn->units, nn->count);
+    }
+    k_memcpy(raw + n, src->ent.raw, 32);
+    k_memcpy(raw + n, nn->name11, 11);
+    raw[n + 12] = nn->lower;
+    if (put_kept(fm, off, raw, n + 32, &rc)) {
+        node_moves(fm, moved, nn->name11, nn->lower, dir_named(fm, d->first), src->index);
+    }
+    return rc;
+}
+
+/* A rename that writes entries of its own, those of the name `fm->nn`. */
+struct fat_move {
+    struct fat_node *od, *nd;         /* the old directory and the new one */
+    const struct fat_scan *src, *dst; /* the source's name in `od`, and the replaced one in
+                                         `nd` or NULL */
+    struct fat_node *node;            /* the source's node, held by the caller, or NULL */
+    int climbs;                       /* whether it is a directory that changes parent */
+    uint32_t index;                   /* the new name's first entry, in `nd` */
+    uint64_t off;                     /* the byte offset of its short entry */
+};
+
+/** The step of the rename `m` that gives the file its new name: once the medium
+ * has its old short entry free, write the new one, and before that the `..` of
+ * a directory that changes parent. Whether the new entry is there, in the cache
+ * for a later sync when its own write failed; when not, the `..` is as it was.
+ * `*rc` is 0 or the first -errno. */
+static int short_moves(struct fat_mount *fm, const struct fat_move *m, int *rc)
+{
+    uint32_t first = entry_first(m->src->ent.raw);
+    uint8_t raw[32];
+    int put = 0;
+
+    *rc = bcache_flush(fm->dev);
+    if (*rc != 0) {
+        return 0;
+    }
+    if (m->climbs) {
+        *rc = set_dotdot(fm, first, dir_named(fm, m->nd->first));
+        if (*rc == 0) {
+            *rc = bcache_flush(fm->dev);
+        }
+    }
+    if (*rc == 0) {
+        k_memcpy(raw, m->src->ent.raw, 32);
+        k_memcpy(raw, fm->nn.name11, 11);
+        raw[12] = fm->nn.lower;
+        put = put_kept(fm, m->off, raw, 32, rc);
+    }
+    if (!put && m->climbs) {
+        (void)set_dotdot(fm, first, dir_named(fm, m->od->first));
+    }
+    return put;
+}
+
+/**
+ * Make the rename `m`, whose new name has its room: write the new long entries,
+ * free the short entries of the replaced name and of the source, write the new
+ * short entry (`short_moves`), move the node to it, and then clear the two old
+ * names. A step that fails before the new short entry is there puts back what
+ * the ones before it changed, so that both files keep their names and their
+ * bytes; one that fails after it is answered, with the rename done. When that
+ * entry's own write fails the cache has it, for a later sync, and a lookup
+ * finds the file there. 0, or the first -errno.
+ */
+static int rename_moves(struct fat_mount *fm, const struct fat_move *m)
+{
+    const struct new_name *nn = &fm->nn;
+    int late, published = 0, rc = write_long_entries(fm, m->nd->first, m->index, nn);
+
+    if (rc == 0 && m->dst) {
+        rc = name_retire(fm, m->nd->first, m->dst);
+    }
+    if (rc == 0) {
+        rc = name_retire(fm, m->od->first, m->src);
+        if (rc == 0) {
+            published = short_moves(fm, m, &rc);
+            if (!published) {
+                name_restore(fm, m->od->first, m->src);
+            }
+        }
+        if (!published && m->dst) {
+            name_restore(fm, m->nd->first, m->dst);
+        }
+    }
+    if (!published) {
+        (void)free_long_entries(fm, m->nd->first, m->index, m->index + nn->entries);
+        return rc;
+    }
+    node_moves(fm, m->node, nn->name11, nn->lower, dir_named(fm, m->nd->first),
+               m->index + nn->entries);
+    if (m->dst) {
+        late = name_clear(fm, m->nd, m->dst);
+        rc = rc != 0 ? rc : late;
+    }
+    late = free_long_entries(fm, m->od->first, m->src->start, m->src->index);
+    return rc != 0 ? rc : late;
+}
+
 /**
  * `fat_rename` from `od` to `nd`, under `names`.
  *
- * In one directory, with no destination and a name of as many entries,
- * the entries are rewritten in place. Otherwise the destination is freed
- * if it exists, the source's entries are freed and flushed, a moved
- * directory's `..` is rewritten and flushed, and the new entries are
- * written last, so a crash between leaves a chain with no name for the
- * check and never two names on one chain. The new name and its room are
- * decided with the destination still in place, so -ENOSPC destroys
- * nothing. The moved node is held through the writes, which sleep, so
- * that a last close meanwhile does not free it.
+ * In one directory, with no destination and a name of as many entries in one
+ * sector, the entries are rewritten in place. Otherwise the new name gets
+ * entries of its own (`rename_moves`): the old short entries are freed and
+ * flushed, and the new one is written last, so a crash between leaves a chain
+ * with no name for the check and never two names on one chain. The new name and
+ * its room are decided with the destination still in place, so -ENOSPC destroys
+ * nothing. The moved node is held through the writes, which sleep, so that a
+ * last close meanwhile does not free it.
  */
 static int rename_in(struct vfs_mount *mnt, struct fat_node *od, const char *oldname,
                      struct fat_node *nd, const char *newname)
@@ -2839,7 +3008,7 @@ static int rename_in(struct vfs_mount *mnt, struct fat_node *od, const char *old
     struct fat_scan src, dst;
     struct fat_node *moved;
     struct new_name *nn = &fm->nn;
-    uint32_t index;
+    struct fat_move m;
     int got, rc, is_dir, dst_exists;
 
     got = find_entry(fm, od, od->first, oldname, &src);
@@ -2901,51 +3070,24 @@ static int rename_in(struct vfs_mount *mnt, struct fat_node *od, const char *old
         return rc;
     }
     moved = scan_node(fm, od_cluster, &src);
-    if (od_cluster == nd_cluster && !dst_exists && src.index - src.start == nn->entries) {
-        k_memcpy(src.ent.raw, nn->name11, 11);
-        src.ent.raw[12] = nn->lower;
-        rc = write_name_entries(fm, od->first, src.start, nn, src.ent.raw);
-        if (rc == 0) {
-            node_moves(fm, moved, nn->name11, nn->lower, od_cluster, src.index);
-        }
+    if (od_cluster == nd_cluster && !dst_exists && src.index - src.start == nn->entries &&
+        one_sector(fm, od->first, src.start, src.index, &m.off)) {
+        rc = rename_here(fm, od, &src, moved, m.off);
         goto out;
     }
-    rc = free_slots(fm, nd, nd->first, nn->entries + 1, &index);
-    if (rc != 0) {
-        goto out;
-    }
-    if (dst_exists) {
-        rc = free_name_entries(fm, nd->first, &dst);
-        if (rc == 0) {
-            rc = retire_chain(fm, nd, &dst);
-        }
-        if (rc != 0) {
-            goto out;
-        }
-    }
-    rc = free_name_entries(fm, od->first, &src);
+    m.od = od;
+    m.nd = nd;
+    m.src = &src;
+    m.dst = dst_exists ? &dst : NULL;
+    m.node = moved;
+    m.climbs = is_dir && od_cluster != nd_cluster;
+    rc = free_slots(fm, nd, nd->first, nn->entries + 1, &m.index);
     if (rc == 0) {
-        rc = bcache_flush(fm->dev);
+        rc = entry_offset(fm, nd->first, m.index + nn->entries, &m.off);
     }
-    if (rc != 0) {
-        goto out;
+    if (rc == 0) {
+        rc = rename_moves(fm, &m);
     }
-    if (is_dir && od_cluster != nd_cluster) {
-        rc = set_dotdot(fm, entry_first(src.ent.raw), nd_cluster);
-        if (rc == 0) {
-            rc = bcache_flush(fm->dev);
-        }
-        if (rc != 0) {
-            goto out;
-        }
-    }
-    k_memcpy(src.ent.raw, nn->name11, 11);
-    src.ent.raw[12] = nn->lower;
-    rc = write_name_entries(fm, nd->first, index, nn, src.ent.raw);
-    if (rc != 0) {
-        goto out;
-    }
-    node_moves(fm, moved, nn->name11, nn->lower, nd_cluster, index + nn->entries);
 out:
     if (moved) {
         fat_put(mnt, moved);
