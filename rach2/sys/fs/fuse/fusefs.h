@@ -557,11 +557,12 @@ void fuse_wb_unlock(struct fuse_node *n);
 void fuse_wb_open(struct fuse_file *f);
 void fuse_wb_release(struct fuse_file *f);
 
-/** Send one WRITE of `size` bytes of `buf`, a user or kernel address, at
- * `offset` of the file open as `f`, past the writeback cache: the bytes the
- * daemon took or a negative errno. The pages kept take the bytes, or a
- * direct write drops theirs, and the size grows to the write's end. */
-int fuse_write_through(struct fuse_file *f, const void *buf, uint32_t size, uint64_t offset);
+/** Send `count` bytes of `buf`, a user or kernel address, for `offset` of the
+ * file open as `f`, past the writeback cache, in WRITEs of at most the daemon's
+ * max_write: the bytes the daemon took, up to its first short answer, or a
+ * negative errno when it took none. The pages kept take the bytes, or a direct
+ * write drops theirs, and the size grows to the write's end. */
+int32_t fuse_write_through(struct fuse_file *f, const void *buf, uint32_t count, uint64_t offset);
 
 /** Send SETATTR of the times kept of `n`, the modification time and, from
  * minor 23, the change time, through the open handle `f`, and take the

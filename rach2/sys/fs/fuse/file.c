@@ -326,7 +326,9 @@ static char *write_copy(struct fuse_conn *fc, const void *buf, uint32_t *size)
     return copy;
 }
 
-int fuse_write_through(struct fuse_file *f, const void *buf, uint32_t size, uint64_t offset)
+/** One WRITE of `size` bytes, no more than the daemon's max_write, for
+ * `fuse_write_through`: the bytes the daemon took or a negative errno. */
+static int write_one(struct fuse_file *f, const void *buf, uint32_t size, uint64_t offset)
 {
     struct fuse_node *n = f->node;
     struct fuse_conn *fc = n->fs->conn;
@@ -370,14 +372,35 @@ int fuse_write_through(struct fuse_file *f, const void *buf, uint32_t size, uint
     return rc;
 }
 
+int32_t fuse_write_through(struct fuse_file *f, const void *buf, uint32_t count, uint64_t offset)
+{
+    uint32_t done = 0, limit = fuse_conn_max_write(f->node->fs->conn), size;
+    int rc;
+
+    while (done < count) {
+        size = count - done;
+        if (size > limit) {
+            size = limit;
+        }
+        rc = write_one(f, (const char *)buf + done, size, offset + done);
+        if (rc < 0) {
+            return done ? (int32_t)done : rc;
+        }
+        done += (uint32_t)rc;
+        if ((uint32_t)rc < size) {
+            break;
+        }
+    }
+    return (int32_t)done;
+}
+
 /** Write through the backing file of a passthrough file, into the pages of
- * the writeback cache, or to the daemon in WRITEs of at most its max_write,
- * as Linux's `fuse_file_write_iter` chooses. */
+ * the writeback cache, or to the daemon, as Linux's `fuse_file_write_iter`
+ * chooses. */
 int32_t fuse_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
                    uint64_t offset)
 {
     struct fuse_file *f = handle;
-    uint32_t done = 0, limit = fuse_conn_max_write(f->node->fs->conn);
     int rc;
 
     (void)mnt;
@@ -393,22 +416,7 @@ int32_t fuse_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_
             return rc;
         }
     }
-    while (done < count) {
-        uint32_t size = count - done;
-
-        if (size > limit) {
-            size = limit;
-        }
-        rc = fuse_write_through(f, (const char *)buf + done, size, offset + done);
-        if (rc < 0) {
-            return done ? (int32_t)done : rc;
-        }
-        done += (uint32_t)rc;
-        if ((uint32_t)rc < size) {
-            break;
-        }
-    }
-    return (int32_t)done;
+    return fuse_write_through(f, buf, count, offset);
 }
 
 int fuse_open_cut(void *handle)

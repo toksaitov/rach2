@@ -1,10 +1,11 @@
 /*
  * Check FUSE's writeback cache from process 1 (check.c): writes kept in
  * pages and written back by fsync, close, syncfs, the dirty limit and
- * reclaim, a failed write-back reported once and before direct I/O, times
- * sent again after a failure, signals during a write-back, a truncation of
- * dirty pages, and the daemon's death with a page dirty. The daemon is a
- * child that counts what reaches it in memory it shares with init.
+ * reclaim, a failed write-back reported once and before direct I/O, a write
+ * past the last page the cache can name, times sent again after a failure,
+ * signals during a write-back, a truncation of dirty pages, and the daemon's
+ * death with a page dirty. The daemon is a child that counts what reaches it
+ * in memory it shares with init.
  */
 
 #define _GNU_SOURCE
@@ -369,6 +370,21 @@ static void check_errors(void)
     require(fsync(other) == -1 && errno == EIO, "which fsync of another description sees");
     require(close(other) == 0, "close reports it once");
     dprintf(1, "fuse io: a failed write-back reported once passed\n");
+}
+
+/** A write past the last page the cache can name, at 16 TiB, goes to the daemon
+ * at once, in WRITEs it can read, with more bytes than one of them takes. */
+static void check_far(void)
+{
+    static unsigned char bytes[2 * MAX_WRITE];
+    uint64_t sent = sh->big_bytes;
+    int fd = open(WPLACE "/big", O_RDWR);
+
+    require(fd >= 0 && pwrite(fd, bytes, sizeof(bytes), (off_t)1 << 44) == sizeof(bytes) &&
+                sh->big_bytes == sent + sizeof(bytes),
+            "a write past the cache's reach");
+    require(ftruncate(fd, 0) == 0 && close(fd) == 0, "cut big back");
+    sh->big_bytes = sent;
 }
 
 /** Direct I/O beside a dirty page the daemon refuses: the read and the
@@ -785,6 +801,7 @@ void check_writeback(void)
     close(wdev);
     check_kept();
     check_errors();
+    check_far();
     check_direct();
     check_times();
     check_signals();
