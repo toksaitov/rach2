@@ -1084,6 +1084,11 @@ static int loop_detachable(const struct loop_device *loop, int clearing)
  * `loop_lock` that finds nothing on it, so a mount made while the sync slept,
  * or a transfer begun, answers `EBUSY`, and one that comes after finds no
  * device. When the medium went meanwhile, the release it owes is this caller's.
+ *
+ * A sync that fails is logged and does not keep the device: no buffer of a
+ * device without a mount is dirty, so what failed is the flush of writes whose
+ * callers had their answer, and once the file system under the file has stopped
+ * at an error every flush fails, which would keep its volume mounted for good.
  */
 static int loop_detach_from(struct loop_device *loop, int clearing)
 {
@@ -1098,7 +1103,9 @@ static int loop_detach_from(struct loop_device *loop, int clearing)
         if (bcache_device_holds(&loop->dev)) {
             return -EBUSY; /* a buffer of it is held */
         }
-        rc = bcache_sync(&loop->dev) != 0 ? -EIO : 0;
+        if (bcache_sync(&loop->dev) != 0) {
+            klog(KLOG_WARN, "loop", "loop%d: the last flush of its file failed", loop->index);
+        }
         flags = spin_lock_irqsave(&loop_lock);
         if (!loop->used || loop->attaching || loop->releasing || loop->claim != claim) {
             rc = -ENXIO; /* another detach let it go while the sync slept */

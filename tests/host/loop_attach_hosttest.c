@@ -425,11 +425,11 @@ int bcache_device_holds(block_device_t *dev)
     return 0;
 }
 
-/** No loop cache buffer is dirty in these rows. */
+/** No loop cache buffer is dirty in these rows, so that a sync is the flush of
+ * a device marked unflushed. */
 int bcache_sync(block_device_t *dev)
 {
-    (void)dev;
-    return 0;
+    return block_flush_skips(dev) ? 0 : dev->flush(dev, NULL);
 }
 
 /** No loop cache buffer survives detach. */
@@ -691,6 +691,26 @@ static void flush_row(void)
           "flush: the attachment detaches whole");
 }
 
+/** A device over a file whose syncs have come to fail, as those of a volume
+ * that stopped at an error do for good, is detached all the same, and lets go
+ * of the file. */
+static void failed_file_row(void)
+{
+    static uint8_t sector[BLOCK_SECTOR_SIZE];
+    block_device_t *loop;
+
+    reset();
+    check(loop_attach(0, "/image", 1) == 0, "failed file: it attaches");
+    loop = loop_attached_at(0);
+    check(loop && loop->write(loop, 0, 1, sector) == 0 && loop->unflushed,
+          "failed file: a write is answered");
+    sync_error = -EIO;
+    check(loop && loop->flush(loop, NULL) == -EIO && loop->flush(loop, NULL) == -EIO,
+          "failed file: every flush fails");
+    check(loop_detach(0) == 0 && !loops[0].used && !depth && !opened && !refs && !active,
+          "failed file: the device detaches whole");
+}
+
 /** Copy a loop ioctl's status block in, which fails: no row issues one. */
 int copy_from_user(void *dst, const void __user *src, size_t n)
 {
@@ -710,7 +730,8 @@ int copy_to_user(void __user *dst, const void *src, size_t n)
 }
 
 /** Run the relocation row, the phase and nested rows, the moved path's
- *  row, the error rows and the flush's, and return 1 when any check failed. */
+ *  row, the error rows, the flush's and the failed file's, and return 1 when
+ *  any check failed. */
 int main(void)
 {
     relocation_row();
@@ -719,6 +740,7 @@ int main(void)
     moved_row();
     error_rows();
     flush_row();
+    failed_file_row();
     if (!failures) {
         printf("loop-attach-hosttest: result: pass: relocation, reuse and cleanup\n");
     }
