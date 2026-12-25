@@ -579,6 +579,12 @@ The rescan is refused while the disk has another open descriptor or
 a mounted partition.
 .Fa arg
 is ignored.
+.It Dv CDROM_LOCKDOOR , CDROMEJECT
+Requests 0x5329, with an
+.Fa arg
+of 0, and 0x5309 let go of a USB stick through its whole-disk node, as
+.Xr disk 4
+says.
 .It Dv HDIO_GETGEO
 Request 0x0301 writes the eight-byte
 .Vt struct hd_geometry :
