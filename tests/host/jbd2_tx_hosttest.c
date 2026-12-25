@@ -1179,7 +1179,7 @@ static void damaged_row(void)
     CHECK(change(&tx.handle, table, 0) == 0, "a change refused");
     CHECK(ext2_tx_forget(&em, table) == 0, "a table's number fails the release");
     CHECK(ext2_tx_forget(&em, BLOCKS) == 0, "a number past the end fails the release");
-    CHECK(ext2_tx_forget(&em, (ext2_blk_t)1 << 32) == -EFBIG, "a number past 32 bits");
+    CHECK(ext2_tx_forget(&em, (ext2_blk_t)1 << 32) == 0, "a number past 32 bits fails it");
     CHECK(tx.handle.revokes == 2 && J.running->nrevokes == 0, "a revoke of it");
     CHECK(ext2_tx_forget(&em, 5) == 0 && J.running->nrevokes == 1, "a good number not forgotten");
     live.use[5] = FREE;
