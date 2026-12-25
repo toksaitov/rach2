@@ -63,6 +63,10 @@
  *   for the disk, maps the file shared and writable and stores into its second
  *   page, through the file system and through the file page cache
  *   (`resident_race`, which `--race-only` runs alone);
+ * - an ftruncate, a truncate and an open with O_TRUNC of a mapped file that
+ *   fail once the file has its new length, which still take the pages past
+ *   it out of the mappings, and that fail before, which take none
+ *   (`truncate_cuts`, which `--cut-only` runs alone);
  * - a read whose end a sharer's seek put past 2^63-1, and an open that the
  *   name cache's walk finishes, which installs descriptor 1 and is not made
  *   again with a full walk;
@@ -993,6 +997,12 @@ static int race_mapped;
 static int race_reads;
 static void race_map(void);
 static int mapped_write_row, mapped_write_ready;
+/* The rows of a truncation that fails (`truncate_cut_once`): set while one
+ * runs, the file's length, the length the truncation leaves, the holds of the
+ * file's node lock, and the length its pages were cut at, or -1. */
+static int cut_row, cut_locks;
+static uint64_t cut_size, cut_left;
+static long long cut_at;
 static uint8_t mapped_disk[2 * PAGE_SIZE];
 /* The snapshot row's model: its reads of the file, whether each fails, and
  * the caller's buffer, which a write changes once it has accepted the bytes,
@@ -1016,6 +1026,14 @@ int vfs_getattr(struct vfs_mount *mnt, void *at, struct vfs_stat *st)
         k_memset(st, 0, sizeof(*st));
         st->mode = 0100644;
         st->ino = 78;
+        return 0;
+    }
+    if (cut_row) {
+        check(mnt == &race_mount && at == &node, "a truncation sizes the file it cuts");
+        k_memset(st, 0, sizeof(*st));
+        st->mode = 0100666;
+        st->ino = 77;
+        st->size = cut_size;
         return 0;
     }
     if (race_row) {
@@ -1113,7 +1131,7 @@ int vfs_flush(struct vfs_mount *mnt, void *handle, const void *owner)
 int vfs_open_node(struct vfs_mount *mnt, void *at, int flags, void **out)
 {
     (void)flags;
-    check(mnt == &mount && at == &node, "open uses node identity");
+    check(mnt == (cut_row ? &race_mount : &mount) && at == &node, "open uses node identity");
     check(installing < 0 || (fd_get(proc.fds, installing) == NULL &&
                              fd_slot(proc.fds, installing)->type == FD_TYPE_NONE &&
                              fd_slot(proc.fds, installing)->ofd),
@@ -1286,6 +1304,12 @@ void filecache_forget_ino(const struct vfs_mount *mnt, uint64_t ino)
 int vfs_truncate(struct vfs_mount *mnt, void *at, uint64_t size, int stamp_times)
 {
     (void)stamp_times;
+    if (cut_row) {
+        check(mnt == &race_mount && cut_locks > 0, "a truncation holds the file's lock");
+        cut_size = cut_left;
+        truncates++;
+        return truncate_error;
+    }
     check(mnt == &mount && at == &handle && opens == releases + 1 && size == 0,
           "mounted truncation uses a live open handle");
     check(installing < 0 || (fd_get(proc.fds, installing) == NULL &&
@@ -1464,7 +1488,8 @@ int vfs_call_again(void)
 /** Release a successfully opened handle, never more than were opened. */
 void vfs_release(struct vfs_mount *mnt, void *at)
 {
-    check(mnt == &mount && at == &handle && opens > releases, "release balances successful open");
+    check(mnt == (cut_row ? &race_mount : &mount) && at == &handle && opens > releases,
+          "release balances successful open");
     releases++;
 }
 
@@ -1739,11 +1764,16 @@ uint32_t shmem_adopt_run(struct shmem *sh, uint32_t first, uint32_t which, uintp
     return 0;
 }
 
-/** Fail the row: no shared pages are truncated. */
+/** Keep the length the pages of a file are cut at in the rows of a truncation
+ * that fails, and fail any other row: no shared pages are truncated. */
 int shmem_truncate(struct shmem *sh, uint64_t size)
 {
     (void)sh;
-    (void)size;
+    if (cut_row) {
+        check(cut_locks > 0, "a file's pages are cut under its lock");
+        cut_at = (long long)size;
+        return 0;
+    }
     check(0, "unexpected truncation of shared pages");
     return 0;
 }
@@ -5581,6 +5611,105 @@ static void mapped_snapshot(void)
     row_end();
 }
 
+/** Count a hold of the node lock of the cut rows' file. */
+static void cut_lock(struct vfs_mount *mnt, void *at)
+{
+    check(mnt == &race_mount && at == &node, "a truncation locks its own file");
+    cut_locks++;
+}
+
+/** Take a hold `cut_lock` counted back. */
+static void cut_unlock(struct vfs_mount *mnt, void *at)
+{
+    check(mnt == &race_mount && at == &node, "a truncation gives its own file's lock back");
+    cut_locks--;
+}
+
+static const struct vfs_ops cut_ops = {.lock_node = cut_lock, .unlock_node = cut_unlock};
+static const struct vfs_type cut_type = {.name = "ext4", .ops = &cut_ops, .file_locked = 1};
+
+/** The calls that cut a file, for `truncate_cut_once`. */
+enum { CUT_FTRUNCATE, CUT_TRUNCATE, CUT_OPEN };
+
+/**
+ * Cut a file of two pages, the second of which a mapping has stored into, by
+ * `call`, a truncation that fails for want of memory and leaves the file `left`
+ * bytes, the length asked for or the one it had. With the first the pages past
+ * it have left the mappings, with their marks, as Linux's ext4_setattr has it,
+ * so that no old byte is the file's again once it grows; with the second none
+ * has. The call answers the failure either way.
+ */
+static void truncate_cut_once(int call, uint64_t left, const char *how)
+{
+    uint64_t length = call == CUT_OPEN ? 0 : PAGE_SIZE;
+    struct vfs_ref ref;
+    fd_entry_t *e;
+    long rc;
+    int fd;
+
+    row_begin();
+    race_mount.type = &cut_type;
+    fd = fd_alloc(proc.fds);
+    e = fd_slot(proc.fds, fd);
+    e->type = FD_TYPE_FILE;
+    e->flags = FD_FLAG_READ | FD_FLAG_WRITE;
+    e->ofd->vmnt = &race_mount;
+    e->ofd->vnode = &node;
+    e->ofd->ino = 77;
+    fd_install(proc.fds, fd);
+    proc.rlim[RLIM_FSIZE].cur = RLIM_INFINITY;
+    race_map();
+    check(dshare_mark(&race_ds, 1) == 0, "the mapping's store has made its page dirty");
+    cut_row = 1;
+    cut_size = sizeof(resident_pages);
+    cut_left = left;
+    cut_at = -1;
+    truncate_error = -ENOMEM;
+    if (call == CUT_FTRUNCATE) {
+        rc = ksys_ftruncate(fd, (long long)length);
+    } else if (call == CUT_OPEN) {
+        rc = open_truncate(e->ofd, &race_mount, NULL);
+    } else {
+        ref.mnt = &race_mount;
+        ref.node = &node;
+        rc = truncate_ref(&ref, (long long)length, NULL);
+    }
+    check(rc == -ENOMEM && truncates == 1 && cut_locks == 0,
+          "a truncation that fails says so and gives the file's lock back");
+    check(left == length ? cut_at == (long long)length && dshare_dirty(&race_ds) == 0
+                         : cut_at == -1 && dshare_dirty(&race_ds) == 1,
+          how);
+    (void)dshare_unmark_from(&race_ds, 0);
+    kfree(race_ds.stored);
+    race_ds.stored = NULL;
+    race_ds.nstored = 0;
+    cut_row = race_mapped = 0;
+    truncate_error = 0;
+    dshare_stores_in[dshare_index(77)] = 0;
+    *dshare_bucket(77) = NULL;
+    dshare_count = 0;
+    e->ofd->ino = 0;
+    e->ofd->vmnt = NULL;
+    e->ofd->vnode = NULL;
+    e->type = FD_TYPE_NONE;
+    row_end();
+}
+
+/** The truncations that fail, after the length is set and before. */
+static void truncate_cuts(void)
+{
+    uint64_t whole = sizeof(resident_pages);
+
+    truncate_cut_once(CUT_FTRUNCATE, PAGE_SIZE,
+                      "an ftruncate that fails with the length set cuts the mapped pages");
+    truncate_cut_once(CUT_TRUNCATE, PAGE_SIZE,
+                      "a truncate that fails with the length set cuts the mapped pages");
+    truncate_cut_once(CUT_OPEN, 0, "an O_TRUNC that fails with the length set cuts the pages");
+    truncate_cut_once(CUT_FTRUNCATE, whole, "an ftruncate that is refused cuts no page");
+    truncate_cut_once(CUT_TRUNCATE, whole, "a truncate that is refused cuts no page");
+    truncate_cut_once(CUT_OPEN, whole, "an O_TRUNC that is refused cuts no page");
+}
+
 /** The race row, through the file system and through the file page cache
  * (`resident_race_once`). */
 static void resident_race(void)
@@ -6105,6 +6234,11 @@ int main(int argc, char **argv)
         return failures != 0;
     }
     proc.rlim[RLIM_NOFILE].cur = FD_TABLE_LIMIT;
+    if (argc == 2 && __builtin_strcmp(argv[1], "--cut-only") == 0) {
+        truncate_cuts();
+        printf("open-hosttest: truncations that fail: %s\n", failures ? "fail" : "pass");
+        return failures != 0;
+    }
     mounted_queue();
     held_fd_directory();
     held_proc_stat();
@@ -6148,6 +6282,7 @@ int main(int argc, char **argv)
     file_locked_mount_rmdir();
     resident_copied();
     resident_race();
+    truncate_cuts();
     mapped_writers();
     mapped_snapshot();
     read_end_past();

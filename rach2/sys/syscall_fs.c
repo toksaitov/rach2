@@ -694,6 +694,25 @@ static void size_ns_unlock(const struct open_file *ofd, int held)
     }
 }
 
+/**
+ * After a truncation of the file `ino` that `ofd` is open on to `length` bytes,
+ * which answered `rc`, take the pages past that length out of the file's
+ * mappings (`filemap_file_truncated`), under the locks it was made under. One
+ * that failed may have set the length before it did, as a volume with a journal
+ * keeps it when the blocks past it cannot all be given back (`ext2_truncate`).
+ * The pages go then too, as Linux's ext4_setattr calls truncate_pagecache
+ * whatever its ext4_truncate answers: they would be the file's again, with
+ * their old bytes, once it grew. A file of another length keeps its pages.
+ */
+static void truncate_pages(const struct open_file *ofd, uint64_t ino, uint64_t length, int rc)
+{
+    struct vfs_stat now;
+
+    if (rc == 0 || (vfs_getattr(ofd->vmnt, ofd->vnode, &now) == 0 && now.size == length)) {
+        filemap_file_truncated(ofd->vmnt, ino, length);
+    }
+}
+
 /* The file lock and per-operation append choice of one write or vector. */
 /**
  * Whether O_DIRECT through `ofd` goes to the device: the description has
@@ -1367,7 +1386,7 @@ static int ofd_append_only(const struct open_file *ofd);
  * notify_change; a clear that fails is the answer, the length set. Ask whether
  * the file backs a loop device before taking the description's lock and again
  * under it, since an attachment can publish itself while the call waits. Shared
- * mappings lose pages past the new end (`filemap_file_truncated`), under the
+ * mappings lose pages past the new end (`truncate_pages`), under the
  * file's lock on a type whose changes take it (`file_lock`), so that no
  * write-back of a mapped page past the new end comes between the two and no
  * fault brings one in again. A length that grows the file past the caller's
@@ -1421,8 +1440,8 @@ long ksys_ftruncate(int fd, long long length)
         kill = write_kill_setid(entry->ofd);
     }
     size_ns_unlock(entry->ofd, ns);
-    if (rc == 0 && own) {
-        filemap_file_truncated(entry->ofd->vmnt, entry->ofd->ino, (uint64_t)length);
+    if (own) {
+        truncate_pages(entry->ofd, entry->ofd->ino, (uint64_t)length, rc);
     }
     file_unlock(&file, own);
     fd_ofd_unlock(entry->ofd);
@@ -5378,8 +5397,8 @@ static int open_truncate(struct open_file *ofd, struct vfs_mount *mnt, const str
     if (rc == 0) {
         kill = write_kill_setid(ofd);
     }
-    if (rc == 0 && own) {
-        filemap_file_truncated(mnt, ofd->ino, 0);
+    if (own) {
+        truncate_pages(ofd, ofd->ino, 0, rc);
     }
     file_unlock(&file, own);
     return rc != 0 ? rc : kill;
@@ -17187,7 +17206,7 @@ static int32_t truncate_checks(const struct vfs_ref *ref)
  * reserved for execution gives -ETXTBSY, as on Linux. Under the file's locks,
  * and before the truncation, the call checks that nothing has changed what a
  * path names since its walk (`walk_handoff`). Its mappings lose the pages past
- * the new end before the file's lock goes (`filemap_file_truncated`).
+ * the new end before the file's lock goes (`truncate_pages`).
  */
 static int32_t truncate_ref(struct vfs_ref *ref, long long length, const struct vfs_stamp *st)
 {
@@ -17231,9 +17250,9 @@ static int32_t truncate_ref(struct vfs_ref *ref, long long length, const struct 
         kill = write_kill_setid(desc);
     }
     size_ns_unlock(desc, ns);
-    if (rc == 0 && vfs_getattr(desc->vmnt, desc->vnode, &now) == 0) {
-        filemap_file_truncated(desc->vmnt, now.ino, (uint64_t)length);
-        if (inotify_watches) {
+    if ((rc == 0 || own) && vfs_getattr(desc->vmnt, desc->vnode, &now) == 0) {
+        truncate_pages(desc, now.ino, (uint64_t)length, rc);
+        if (rc == 0 && inotify_watches) {
             inotify_file(desc->vmnt, now.ino, IN_MODIFY);
         }
     }
