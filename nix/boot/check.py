@@ -1152,9 +1152,70 @@ def case_faults_ext3(m):
 
 @volumes_of("ext4")
 def case_faults_ext4(m):
-    """Volumes of ext4 with the error bit set or a journal of a wrong checksum
-    are mended with nobody there."""
+    """Volumes of ext4 with the error bit set, a journal of a wrong checksum or
+    a superblock torn in its write are mended with nobody there."""
     faults(m)
+    torn(m)
+
+
+def tear(m, volumes):
+    """Leave the superblock of each ext4 volume that begins at a byte of
+    `volumes` on the disk as a power cut between the two sectors of its write
+    does: the first new and the second, whose last word is the checksum, an
+    older one's."""
+    with open(m.disk, "r+b") as f:
+        for start in volumes:
+            f.seek(start + 1024 + 1020)
+            old = bytes(b ^ 0x5A for b in f.read(4))
+            f.seek(start + 1024 + 1020)
+            f.write(old)
+
+
+def torn(m):
+    """A superblock torn between its two sectors on each of the three volumes
+    at once, first with a journal to replay on each and then with none: the
+    kernel refuses the data partition, recovery mends it and the metal root,
+    which is only read until then, the fallback the image, and the system comes
+    back with nobody there and with every saved file."""
+    place = debugfs(m, "%s?offset=%d" % (m.disk, m.data_at), "bmap %s 0" % IMAGE, write=False)
+    image = m.data_at + int(re.search(r"(?m)^(\d+)$", place).group(1)) * 4096
+    volumes = (m.data_at, image, m.root_at())
+    m.start()
+    m.up("g1")
+    m.healthy("g1")
+    m.do("bootctl trial fallback")
+    save(m, m.do, "/data", m.kind)
+    m.start()
+    m.login()
+    save(m, lambda line: shell(m, line), "/data", m.root_kind)
+    for replays in (True, False):
+        with open(m.disk, "rb") as f:
+            for start in volumes:
+                f.seek(start + 1024 + 96)
+                if bool(f.read(1)[0] & 4) != replays:
+                    raise Failed("a journal to replay: %s expected" % replays)
+        tear(m, volumes)
+        m.start()
+        m.expect("ext2: refused: the superblock's checksum")
+        m.expect("root image did not come up; restarting", never="nix-init: ")
+        m.expect("root: /dev/disk0p3: refused: -[0-9]+, with a wrong checksum in its superblock")
+        m.expect("init: fsck: /dev/disk0p5 for /data: refused and with a wrong checksum")
+        m.expect("init: fsck: /dev/disk0p3 on /: read-only and with a wrong checksum")
+        m.expect("init: fsck: restarting into recovery's e2fsck -p", never="login: ")
+        for v in ("/dev/disk0p3", "/dev/disk0p5"):
+            m.expect("init: e2fsck: %s: status 1\n" % v)
+        m.expect("init: e2fsck: .*: checked; restarting")
+        m.expect("root image did not come up; restarting", never="nix-init: ")
+        m.expect("bootctl: return: /data%s is mended" % re.escape(IMAGE), never="init: e2fsck")
+        m.up("g1", never="ext2: refused|init: e2fsck")
+        m.healthy("g1")
+        whole(m, m.do, "/data")
+        m.off()
+        fsck_clean(m)
+        run("e2fsck", "-fn", m.root())
+        said = debugfs(m, m.root(), "cat /etc/saved", write=False)
+        if len(re.findall(r"(?m)^line \d+$", said)) != 2000:
+            raise Failed("the metal root's saved file changed")
 
 
 def env_block(m):
