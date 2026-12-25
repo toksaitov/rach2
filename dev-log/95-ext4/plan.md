@@ -543,6 +543,8 @@ Files and disks:
 | A guest whose host had slept could have its root read-only until the next start, though its disk was sound | The sleep costs one of the four waits of 30 seconds that a disk is given, and not all of them | `b1cabd5461` |
 | A sound volume could be reported as damaged, and so be checked at the next start or become read-only | The search for a file's name goes on at a whole entry after a change of the directory | `ed7b9dfd5f` |
 | A volume whose check in recovery was cut short, for want of memory, say, was passed over from then on as one with faults that only a person can mend, though the check could have mended it | Such a check says nothing of the volume, and the next restarts try it again, three times at most | `53b50c2215` |
+| A loss of power while the menu's changing part was written, at an update or when a check was armed, could have every start after it go to recovery or to a trial, with no menu shown | The old menu is cut short from its end before the new one is written, so the disk has one of the two, whole or cut short, and GRUB runs nothing of a block that is cut short | `abea1a4818` |
+| On a USB stick a loss of power while a partition grew, or while a new kernel or boot loader was put in place, could leave neither copy of the partition table, or a boot loader in part | Each such write is on the stick before the next one begins | `a11b96e247` |
 | An `fsync` through an overlay could report an old error again at each call | Each open file hears of an error once | `3a6271e7dc` |
 
 Memory:
