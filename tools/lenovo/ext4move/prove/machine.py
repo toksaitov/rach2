@@ -91,12 +91,13 @@ class Machine:
         """Run a command there, which must end with 0; returns what it said."""
         return run(*self.ssh().split(), command)
 
-    def answers(self, seconds=90):
-        """Wait until recovery runs a command over ssh."""
+    def answers(self, seconds=90, asks="bootctl status"):
+        """Wait until the machine runs the command `asks` over ssh and ends it
+        with 0; the one given does so in recovery."""
         until = time.monotonic() + seconds
         while time.monotonic() < until and self.qemu.poll() is None:
             done = subprocess.run(
-                [*self.ssh().split(), "bootctl status"],
+                [*self.ssh().split(), asks],
                 stdout=subprocess.DEVNULL,
                 timeout=30,
                 check=False,
