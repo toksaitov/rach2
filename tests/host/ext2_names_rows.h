@@ -498,6 +498,81 @@ static void names_rmdir_row(void)
     names_rmdir_one(1);
 }
 
+/* The flags of the remount process B of `names_held_row` makes. */
+static uint32_t names_b_flags;
+
+/** Process B of `names_held_row`: the lock of a file or a directory held, as a
+ * writer of it holds it, while A asks for it to remove the name; then a
+ * remount, which waits for every admitted writer, unless A is one. */
+static void names_hold_and_remount(void)
+{
+    OPS->lock_node(&mnt, names_b_other);
+    pass_turn();
+    names_b_rc[0] = (int)ext2_em_of(&mnt)->writers;
+    if (names_b_rc[0] == 0) {
+        names_b_rc[1] = OPS->remount(&mnt, names_b_flags, NULL);
+        mnt.flags = names_b_flags;
+    }
+    OPS->unlock_node(&mnt, names_b_other);
+    OPS->put(&mnt, names_b_other);
+}
+
+/**
+ * The removal of a file, or with `directory` of a directory, by a caller with
+ * the parent's lock alone, as an overlay calls it, while B holds the inode's
+ * lock and remounts the volume with `flags`. The removal must wait for the lock
+ * outside admission, or B's remount would wait for it for ever, and is judged
+ * by the mount the remount left: made, with the inode free, or -EROFS with the
+ * name there.
+ */
+static void names_held_one(int directory, uint32_t flags)
+{
+    void *p = names_volume("parent"), *n = 0;
+    int rc, ro = (flags & VFS_MS_RDONLY) != 0;
+    uint64_t free_before;
+
+    if (!p) {
+        return;
+    }
+    free_before = lock_free_inodes();
+    rc = directory ? OPS->mkdir(&mnt, p, "x", 0755) : OPS->create(&mnt, p, "x", 0644, &n);
+    if (directory) {
+        n = names_find(p, "x");
+    }
+    check(rc == 0 && n, "a name to remove is made");
+    if (rc != 0 || !n) {
+        names_end_volume(p, n, "the held removal's volume unmounts");
+        return;
+    }
+    names_b_other = n;
+    names_b_flags = flags;
+    names_b_rc[1] = 1;
+    start_turns(names_hold_and_remount);
+    pass_turn();
+    rc = directory ? OPS->rmdir(&mnt, p, "x") : OPS->unlink(&mnt, p, "x");
+    finish_turns();
+    check(names_b_rc[0] == 0 && names_b_rc[1] == 0,
+          "a removal waits for its inode's lock outside admission, and a remount goes on");
+    check(rc == (ro ? -EROFS : 0), "and the removal is judged by the mount the remount left");
+    if (ro) {
+        check(OPS->remount(&mnt, rw_flags, NULL) == 0, "the volume is writable again");
+        mnt.flags = rw_flags;
+        check(names_has(p, "x", directory ? 2 : 1), "and has the name it kept");
+    } else {
+        check(names_gone(p, "x") && lock_free_inodes() == free_before,
+              "and the name is gone with its inode");
+    }
+    names_end_volume(p, 0, "e2fsck finds the volume of the held removal clean");
+}
+
+/** Removals whose inode's lock another process holds across a remount. */
+static void names_held_row(void)
+{
+    names_held_one(0, rw_flags);
+    names_held_one(1, rw_flags);
+    names_held_one(0, rw_flags | VFS_MS_RDONLY);
+}
+
 /**
  * Resume two listings at byte 36 after removing a and b and reusing their
  * space for a twelve-byte name at byte 24. Both must skip to c at byte 48,
@@ -736,6 +811,7 @@ static void names_rows(void)
     names_rename_row();
     names_over_row();
     names_rmdir_row();
+    names_held_row();
     names_readdir_reuse_row();
     names_lookup_reuse_row();
     names_lookup_churn_row();

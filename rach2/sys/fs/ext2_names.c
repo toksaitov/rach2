@@ -493,6 +493,14 @@ static int new_end(struct ext2_mount *em, struct ext2_node *d, struct ext2_new *
     return rc;
 }
 
+/** Give back the lock and the hold of a node that `child_take` gave, or that
+ * `admit_remove` locked. */
+void ext2_child_give(struct ext2_mount *em, struct ext2_node *c)
+{
+    ext2_node_unlock(c);
+    ext2_put(em->mnt, c);
+}
+
 /**
  * The node of inode `ino`, which an entry of a directory whose lock the
  * caller holds names, held and locked, into `*out`: the one node every
@@ -500,26 +508,41 @@ static int new_end(struct ext2_mount *em, struct ext2_node *d, struct ext2_new *
  * made here is the one an open file sees. The VFS locks the node of the
  * name in unlink, rmdir and rename before it calls the type, and this takes
  * that lock again by depth. An overlay that removes a name here does not
- * (`ovl_remove_real`), and this takes it below the directory's, as
- * `vfs_child_lock` does. The caller has no handle open yet, since a commit
- * waits for every open one and another holder of this lock may wait for the
- * commit. 0, or the errors of `ext2_node_for`, a freed
+ * (`ovl_remove_real`), and this takes the lock when it is free. The caller is
+ * admitted, so a lock another process has is not waited for (`em_enter`): the
+ * answer is then 1 with the node held in `*held`, for `admit_remove` to lock
+ * and to ask again. It passes the node it locked in `*held`, and the lock and
+ * the hold it has on that one are given back here, so that a node nobody else
+ * uses has one hold, the caller's (`ext2_node_claim`). The caller has no handle
+ * open yet, since a commit waits for every open one and another holder of this
+ * lock may wait for the commit. 0, 1, or the errors of `ext2_node_for`, a freed
  * inode reported as damage (`ext2_stale`), since the caller holds the lock
  * of the directory that names it, or -EIO with nothing held for a fenced
  * node (`c->fenced`), whose entry stays and whose inode is neither stored
  * nor freed, for e2fsck.
  */
-static int child_take(struct ext2_mount *em, uint32_t ino, struct ext2_node **out)
+static int child_take(struct ext2_mount *em, uint32_t ino, struct ext2_node **held,
+                      struct ext2_node **out)
 {
-    int rc;
-    struct ext2_node *c = ext2_node_for(em, ino, &rc);
+    int rc, mine;
+    struct ext2_node *c = ext2_node_for(em, ino, &rc), *locked = *held;
 
     if (!c) {
         return rc == -ESTALE ? ext2_stale(em, ino) : rc;
     }
-    sleep_lock_subclass(2);
-    ext2_node_lock(c);
-    sleep_lock_subclass(0);
+    mine = sleep_lock_held(&c->lock);
+    if (mine) {
+        ext2_node_lock(c);
+    } else {
+        mine = sleep_lock_try_seen(&c->lock);
+    }
+    *held = mine ? 0 : c;
+    if (locked) {
+        ext2_child_give(em, locked);
+    }
+    if (!mine) {
+        return 1;
+    }
     if (c->fenced) {
         ext2_node_unlock(c);
         ext2_put(em->mnt, c);
@@ -527,13 +550,6 @@ static int child_take(struct ext2_mount *em, uint32_t ino, struct ext2_node **ou
     }
     *out = c;
     return 0;
-}
-
-/** Give back the lock and the hold of a node `child_take` gave. */
-static void child_give(struct ext2_mount *em, struct ext2_node *c)
-{
-    ext2_node_unlock(c);
-    ext2_put(em->mnt, c);
 }
 
 /**
@@ -888,9 +904,11 @@ int ext2_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
  * removal kept back has the removal put on the medium instead. The batch is
  * drained first. With a journal none of this order is needed: `remove_logged`
  * makes all the changes in one handle, and the inode goes at its last put. The
- * caller holds the directory's lock. 0, -ENOENT, -EISDIR, -EROFS, or -errno.
+ * caller holds the directory's lock. 0, 1 with nothing changed and the inode's
+ * node in `*held` for the caller to lock (`child_take`), -ENOENT, -EISDIR,
+ * -EROFS, or -errno.
  */
-int ext2_unlink(struct vfs_mount *mnt, void *dir, const char *name)
+int ext2_unlink(struct vfs_mount *mnt, void *dir, const char *name, struct ext2_node **held)
 {
     struct ext2_mount *em = ext2_em_of(mnt);
     struct ext2_node *d = dir ? dir : mnt->root;
@@ -911,13 +929,13 @@ int ext2_unlink(struct vfs_mount *mnt, void *dir, const char *name)
     if (rc == 0) {
         return -ENOENT;
     }
-    rc = child_take(em, sc.ino, &n);
+    rc = child_take(em, sc.ino, held, &n);
     if (rc != 0) {
         return rc;
     }
     if (em->journal) {
         rc = (n->mode & S_IFMT_) == S_IFDIR_ ? -EISDIR : remove_logged(em, d, n, at, prev, &sc);
-        child_give(em, n);
+        ext2_child_give(em, n);
         return rc;
     }
     gone = n->nlink == 1 ? n : NULL;
@@ -941,7 +959,7 @@ int ext2_unlink(struct vfs_mount *mnt, void *dir, const char *name)
             (void)bcache_flush(em->dev);
         }
     }
-    child_give(em, n);
+    ext2_child_give(em, n);
     return rc;
 }
 
@@ -1073,10 +1091,11 @@ int ext2_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
  * there where the free may follow it (`ext2_free_follows`), once the removals
  * kept back from the directory itself are written. The batch is drained first.
  * With a journal `remove_logged` makes the changes in one handle, and the inode
- * goes at its last put. The caller holds the parent's lock. 0, -ENOENT,
- * -ENOTDIR, -ENOTEMPTY, -EROFS, or -errno.
+ * goes at its last put. The caller holds the parent's lock. 0, 1 with nothing
+ * changed and the directory's node in `*held` for the caller to lock
+ * (`child_take`), -ENOENT, -ENOTDIR, -ENOTEMPTY, -EROFS, or -errno.
  */
-int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
+int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name, struct ext2_node **held)
 {
     struct ext2_mount *em = ext2_em_of(mnt);
     struct ext2_node *d = dir ? dir : mnt->root;
@@ -1097,7 +1116,7 @@ int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
     if (rc == 0) {
         return -ENOENT;
     }
-    rc = child_take(em, sc.ino, &c);
+    rc = child_take(em, sc.ino, held, &c);
     if (rc != 0) {
         return rc;
     }
@@ -1107,7 +1126,7 @@ int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
     }
     if (rc == 0 && em->journal) {
         rc = remove_logged(em, d, c, at, prev, &sc);
-        child_give(em, c);
+        ext2_child_give(em, c);
         return rc;
     }
     if (rc == 0) {
@@ -1130,7 +1149,7 @@ int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
             (void)bcache_flush(em->dev);
         }
     }
-    child_give(em, c);
+    ext2_child_give(em, c);
     return rc;
 }
 

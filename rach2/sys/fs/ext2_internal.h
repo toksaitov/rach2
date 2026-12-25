@@ -1463,9 +1463,10 @@ int ext2_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mod
 int ext2_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int linkable, void **node);
 int ext2_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, uint32_t rdev,
                void **node);
-int ext2_unlink(struct vfs_mount *mnt, void *dir, const char *name);
+void ext2_child_give(struct ext2_mount *em, struct ext2_node *c);
+int ext2_unlink(struct vfs_mount *mnt, void *dir, const char *name, struct ext2_node **held);
 int ext2_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode);
-int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name);
+int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name, struct ext2_node **held);
 int ext2_link(struct vfs_mount *mnt, void *dir, const char *name, void *node);
 int ext2_symlink(struct vfs_mount *mnt, void *dir, const char *name, const char *target);
 int ext2_rename(struct vfs_mount *mnt, void *olddir, const char *oldname, void *newdir,

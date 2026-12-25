@@ -36,11 +36,13 @@ int ext2_em_admit(struct ext2_mount *em)
  * beyond those it held when it was admitted, but a dying inode's and that of an
  * inode it makes, which it has before another can find the inode (`new_ready`
  * in ext2_names.c): the remount waits for every admitted writer, and one that
- * slept on a lock held by a writer that waits here would never end. A change of
- * one file, which not every caller locks, is admitted by `ext2_em_enter_node`,
- * and so is the store of a last close (`node_closed_store`), which a caller
- * with a file lock leaves for later: an admitted writer puts a node only while
- * it holds such a lock. The count and the gate change under `em->admit_lock`.
+ * slept on a lock held by a writer that waits here would never end. A removal
+ * may find the lock of its inode free and take it, and waits for one that is
+ * not outside admission (`admit_remove`). A change of one file, which not every
+ * caller locks, is admitted by `ext2_em_enter_node`, and so is the store of a
+ * last close (`node_closed_store`), which a caller with a file lock leaves for
+ * later: an admitted writer puts a node only while it holds such a lock. The
+ * count and the gate change under `em->admit_lock`.
  */
 static void em_enter(struct ext2_mount *em)
 {
@@ -410,15 +412,41 @@ static int admit_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int li
     return rc;
 }
 
-/** The `unlink` of `vfs_ops`: `ext2_unlink`, admitted (`names_begin`). */
-static int admit_unlink(struct vfs_mount *mnt, void *dir, const char *name)
+/**
+ * Run `remove`, `ext2_unlink` or `ext2_rmdir`, admitted (`names_begin`). The
+ * VFS locks the inode of the name first, and an overlay does not
+ * (`ovl_remove_real`). When another process has that lock, `remove` answers 1
+ * with the node, which is locked here once the call has left admission, below
+ * the directory's lock as `vfs_child_lock` takes it. Then the call is admitted
+ * again and `remove` begins anew, since a remount may have come between.
+ */
+static int admit_remove(struct vfs_mount *mnt, void *dir, const char *name,
+                        int (*remove)(struct vfs_mount *mnt, void *dir, const char *name,
+                                      struct ext2_node **held))
 {
+    struct ext2_mount *em = ext2_em_of(mnt);
+    struct ext2_node *child = 0;
     int rc;
 
-    names_begin(ext2_em_of(mnt));
-    rc = ext2_unlink(mnt, dir, name);
-    names_end(ext2_em_of(mnt));
+    names_begin(em);
+    while ((rc = remove(mnt, dir, name, &child)) > 0) {
+        ext2_em_leave(em);
+        sleep_lock_subclass(2);
+        ext2_node_lock(child);
+        sleep_lock_subclass(0);
+        em_enter(em);
+    }
+    if (child) {
+        ext2_child_give(em, child);
+    }
+    names_end(em);
     return rc;
+}
+
+/** The `unlink` of `vfs_ops`: `ext2_unlink`, admitted. */
+static int admit_unlink(struct vfs_mount *mnt, void *dir, const char *name)
+{
+    return admit_remove(mnt, dir, name, ext2_unlink);
 }
 
 /** Answer unlink for a name already found absent with the directory
@@ -448,15 +476,10 @@ static int admit_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint3
     return rc;
 }
 
-/** The `rmdir` of `vfs_ops`: `ext2_rmdir`, admitted (`names_begin`). */
+/** The `rmdir` of `vfs_ops`: `ext2_rmdir`, admitted. */
 static int admit_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
 {
-    int rc;
-
-    names_begin(ext2_em_of(mnt));
-    rc = ext2_rmdir(mnt, dir, name);
-    names_end(ext2_em_of(mnt));
-    return rc;
+    return admit_remove(mnt, dir, name, ext2_rmdir);
 }
 
 /** The `rename` of `vfs_ops`: `ext2_rename`, admitted (`names_begin`). */
