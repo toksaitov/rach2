@@ -4336,12 +4336,15 @@ static int needs_check(const char *node, const char *point, char uuid[37])
     return 1;
 }
 
-/** Whether `options`, a mount's of /proc/mounts, has the word `noload`. */
+/** Whether `options`, a mount's of /proc/mounts, say that it was mounted with
+ * `noload`, which the kernel shows by its other name, `norecovery`, as Linux
+ * does. */
 static int left_unreplayed(const char *options)
 {
-    const char *at = strstr(options, ",noload");
+    static const char word[] = ",norecovery";
+    const char *at = strstr(options, word);
 
-    return at != NULL && (at[7] == '\0' || at[7] == ',');
+    return at != NULL && (at[sizeof(word) - 1] == '\0' || at[sizeof(word) - 1] == ',');
 }
 
 /**

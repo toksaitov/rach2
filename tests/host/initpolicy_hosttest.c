@@ -10,15 +10,16 @@
  * console's login with, its finding wpa_supplicant and wpa_cli where each
  * image with a Wi-Fi configuration stages them, its reading of the
  * mixer's and the backlights' kept files, which stopped child it continues,
- * and what its shutdown reads in /proc/diskstats.
+ * which volumes mounted read-only it has recovery check, and what its
+ * shutdown reads in /proc/diskstats.
  *
  * `utils/init.c` is included whole, as the metal build with the console
  * login, with fopen, dup2, unlink, fsync, open, mkdir, stat, rename, the
  * execs, fork, waitpid, reboot, kill, sync, access and if_nametoindex
  * replaced by the functions below, so that a row can fail a call, send a
  * signal at a chosen point, see what a child did by its exit status, see
- * whom init signals, give init an image's files and a `wlan0`, and save the
- * levels under a scratch /var.
+ * whom init signals, give init an image's files and a `wlan0`, save the
+ * levels under a scratch /var, and give init volumes and a boot line.
  */
 #define _GNU_SOURCE
 #include <unistd.h>
@@ -163,17 +164,22 @@ static int policy_dup2(int from, int to)
 
 static const char *Settings_fresh, *Settings_pending;
 static int Flush_fail, Flush_calls;
-/* The directory that stands for /var in the save row, NULL outside it. */
-static const char *Var_root;
+/* The directory that has a row's own /var, disk nodes and /proc/cmdline, NULL
+ * in a row without them. */
+static const char *Row_root;
 
-/** `path`, or, in the save row, the same path under `Var_root` when it is
- * /var or below it, made in `buf` of PATH_MAX bytes. */
+/** `path`, or, while a row has a `Row_root`, the same path under it when it is
+ * /var or below it, a node of a disk or /proc/cmdline, made in `buf` of
+ * PATH_MAX bytes. */
 static const char *mapped(const char *path, char *buf)
 {
-    if (Var_root == NULL || strncmp(path, "/var", 4) != 0 || (path[4] != '/' && path[4] != '\0')) {
+    int var = strncmp(path, "/var", 4) == 0 && (path[4] == '/' || path[4] == '\0');
+
+    if (Row_root == NULL ||
+        (!var && strncmp(path, "/dev/disk", 9) != 0 && strcmp(path, "/proc/cmdline") != 0)) {
         return path;
     }
-    snprintf(buf, PATH_MAX, "%s%s", Var_root, path);
+    snprintf(buf, PATH_MAX, "%s%s", Row_root, path);
     return buf;
 }
 
@@ -189,7 +195,7 @@ static int policy_unlink(const char *path)
     return 0;
 }
 
-/** init's open, mkdir, stat and rename, which reach `Var_root` for /var. */
+/** init's open, mkdir, stat and rename, which reach `Row_root` (`mapped`). */
 static int policy_open(const char *path, int flags, ...)
 {
     char buf[PATH_MAX];
@@ -261,7 +267,8 @@ static int policy_execv(const char *path, char *const argv[])
  * `LOGIN_TIMEOUT` in the environment it passes is `LOGIN_TIMEOUT=0`, the one
  * getenv(3) gives login, and 3 otherwise. In a signal case a child that
  * reaches an exec has outlived the signal, and exits 91 rather than run the
- * host's ssh-keygen or sshd. Any other program is executed by execve.
+ * host's ssh-keygen or sshd. bootctl exits 1, as when it arms nothing. Any
+ * other program is executed by execve.
  */
 static int policy_execve(const char *path, char *const argv[], char *const envp[])
 {
@@ -269,6 +276,9 @@ static int policy_execve(const char *path, char *const argv[], char *const envp[
 
     if (Network_signal) {
         _exit(91);
+    }
+    if (strcmp(path, "/bin/bootctl") == 0) {
+        _exit(1);
     }
     if (strcmp(path, "/bin/login") != 0) {
         return execve(path, argv, envp);
@@ -904,11 +914,11 @@ static void save_rows(void)
     }
     snprintf(var, sizeof(var), "%s/var", dir);
     check(mkdir(var, 0755) == 0, "save: the scratch /var made");
-    Var_root = dir;
+    Row_root = dir;
     Settings_fresh = BACKLIGHT_KEPT "/b.new";
     Settings_pending = BACKLIGHT_KEPT "/b.tmp";
     /* init keeps the level's path in 128 bytes, fewer than a TMPDIR may
-     * have, so init is given the path under /var that Var_root maps. */
+     * have, so init is given the path under /var that Row_root maps. */
     snprintf(level, sizeof(level), "%s/level", var);
     snprintf(b->level, sizeof(b->level), "/var/level");
     snprintf(b->kept, sizeof(b->kept), BACKLIGHT_KEPT "/b");
@@ -939,7 +949,7 @@ static void save_rows(void)
     check(kept_holds(dir, "42\n") && strcmp(b->saved, "42\n") == 0,
           "save: the level saved before is written again after the failed save");
     backlight_count = 0;
-    Var_root = NULL;
+    Row_root = NULL;
     Settings_fresh = Settings_pending = NULL;
     snprintf(path, sizeof(path), "%s/var/lib/backlight/b", dir);
     (void)unlink(path);
@@ -968,6 +978,80 @@ static void stopped_rows(void)
     check(Kill_calls == 0, "stopped: an adopted daemon stays stopped");
     stopped_child(112, -1);
     check(Kill_calls == 0, "stopped: a child stays stopped while no session runs");
+}
+
+/** Make the node `name` under `dir` a partition with the superblock of an ext4
+ * volume whose journal waits for its replay and whose UUID is 16 bytes `id`. */
+static void put_volume(const char *dir, const char *name, int id)
+{
+    char path[PATH_MAX + 32], volume[EXTSUPER_AT + EXTSUPER_BYTES];
+    char *sb = volume + EXTSUPER_AT;
+
+    memset(volume, 0, sizeof(volume));
+    memcpy(sb + 56, "\x53\xef\x01", 3); /* s_magic, and s_state with the valid bit */
+    sb[76] = 1;                         /* s_rev_level */
+    sb[EXTSUPER_COMPAT] = EXTSUPER_HAS_JOURNAL;
+    sb[EXTSUPER_INCOMPAT] = 0x40 | EXTSUPER_FILETYPE | EXTSUPER_NEEDS_RECOVERY; /* extents */
+    memset(sb + 104, id, 16);                                                   /* s_uuid */
+    snprintf(path, sizeof(path), "%s/dev/%s", dir, name);
+    put_file(path, volume, sizeof(volume));
+}
+
+/**
+ * The volumes init names to recovery's e2fsck, of three that are mounted
+ * read-only with a journal to replay, by a /proc/mounts as the kernel writes
+ * it: the root, which the kernel mounts with `noload` when its journal does
+ * not replay, and a volume without the option, but not a volume that fstab
+ * mounts with it.
+ */
+static void unclean_rows(void)
+{
+    static const char mounts[] = "/dev/disk0p3 / ext4 ro,relatime,norecovery 0 0\n"
+                                 "/dev/disk0p5 /mnt/linux ext4 ro,relatime,norecovery 0 0\n"
+                                 "/dev/disk0p6 /data ext4 ro,relatime 0 0\n";
+    static const char *const files[] = {"dev/disk0p3", "dev/disk0p5", "dev/disk0p6",
+                                        "proc/cmdline"};
+    const char *tmp = getenv("TMPDIR");
+    char dir[PATH_MAX], path[PATH_MAX + 32];
+    unsigned i;
+
+    snprintf(dir, sizeof(dir), "%s/initfsck.XXXXXX", tmp != NULL && *tmp != '\0' ? tmp : "/tmp");
+    if (mkdtemp(dir) == NULL) {
+        check(0, "fsck: a directory for the row made");
+        return;
+    }
+    snprintf(path, sizeof(path), "%s/dev", dir);
+    check(mkdir(path, 0755) == 0, "fsck: the scratch /dev made");
+    snprintf(path, sizeof(path), "%s/proc", dir);
+    check(mkdir(path, 0755) == 0, "fsck: the scratch /proc made");
+    put_volume(dir, "disk0p3", 0x33);
+    put_volume(dir, "disk0p5", 0x55);
+    put_volume(dir, "disk0p6", 0x66);
+    snprintf(path, sizeof(path), "%s/proc/cmdline", dir);
+    put_file(path, "rach2.slot=candidate\n", 21);
+    Row_root = dir;
+    Policy = mounts;
+    Policy_size = sizeof(mounts) - 1;
+    check_list[0] = '\0';
+    check_unclean_volumes();
+    check(strstr(check_list, "33333333-3333-3333-3333-333333333333") != NULL,
+          "fsck: a root the kernel mounted with noload is checked");
+    check(strstr(check_list, "55555555-5555-5555-5555-555555555555") == NULL,
+          "fsck: a volume fstab mounts with noload is left alone");
+    check(strstr(check_list, "66666666-6666-6666-6666-666666666666") != NULL,
+          "fsck: a volume left read-only without noload is checked");
+    check_list[0] = '\0';
+    Policy = NULL;
+    Row_root = NULL;
+    for (i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", dir, files[i]);
+        (void)unlink(path);
+    }
+    snprintf(path, sizeof(path), "%s/dev", dir);
+    (void)rmdir(path);
+    snprintf(path, sizeof(path), "%s/proc", dir);
+    (void)rmdir(path);
+    check(rmdir(dir) == 0, "fsck: the row's files removed");
 }
 
 int main(void)
@@ -1051,6 +1135,7 @@ int main(void)
     kept_rows();
     save_rows();
     stopped_rows();
+    unclean_rows();
     fclose(log);
     close(nullfd);
     printf("initpolicy-hosttest: result: %s\n", Failed ? "fail" : "pass");

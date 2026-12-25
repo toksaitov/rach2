@@ -571,7 +571,11 @@ mount table, so a volume of
 .Pa /etc/fstab
 that failed to mount and whose superblock says the same is taken with them.
 A volume that fstab mounts with
-.Ql noload
+.Ql noload ,
+which
+.Pa /proc/mounts
+shows as
+.Ql norecovery ,
 is left alone, and so is one of a type that this kernel does not mount.
 That kernel takes no raw write of a partition, so e2fsck runs in the
 recovery system, as a Linux distribution checks a volume that is not clean
