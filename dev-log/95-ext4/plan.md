@@ -359,7 +359,7 @@ On the testing PC, in memory, with made-up files. No byte of the owner's goes th
 
 It is a journal upon a journal. Its flush becomes an `fsync` of a file, which writes the file's bytes, commits `/data`'s journal when that has changed, and flushes; the order holds, at a cost. The start of the desktop is measured with it in a guest at meeting 4. The image keeps its journal, since ext4 without one is not written. If the cost shows, it is the outer `fsync` that is made cheaper: the image is allocated and written in full, so its overwrites change no block map.
 
-A new installation is made as ext4 by the installer.
+A new installation gets its `/data` as ext4 from the installer. The two root images, the GNU root's and the installed system's, stay ext2 in this release, which tests and installs the same files, and partition 3 is ext2 until the volumes are changed. They become ext4 in the release after that, by `GNU_ROOT_TYPE` and `NIX_ROOT_TYPE`.
 
 ### The start of a machine
 
@@ -398,6 +398,8 @@ The search at 771a25e6f9, once all three types were written, found the last ones
 | `/data` of the LENOVO, mounted or looked for by four checks run there | `tests/native/crysis.sh`, `display.sh`, `gpuvideo.sh` and `keptcopy.sh` |
 | The volumes of the check of the real system, always ext2 | `tests/system/generations/check.py`; they are ext4 now, but for the trial's |
 | The disk of the user test's installed machine, always ext2 | `tests/fixtures/user-test/disk.py`; it is ext4 now |
+| The data partition of a new installation, ext2 when nothing was said | `make_data` of `utils/rach2-install`, and the mounts of `tests/cases/machine/datapart_scenario.c`; both are ext4 now |
+| The image of the GNU root, always ext2 | the rule of `os-real-gnu.ext2`, `mk/gnu-image.mk`; its type is `GNU_ROOT_TYPE` now, still ext2 |
 | Programs that take ext2's number in `statfs` for ext2's ways. `direntmusl`, `mapmusl`, `tmpfilemusl`, `statxmusl`, `dirprobe`, `mvtest` and `vfsprobe` were run on an ext4 root | `vfsprobe` refused the root, and `direntmusl` asked a directory listed by hashes for byte places |
 
 A list in place of a type, `ext4,ext3,ext2`, is what a shell script and an fstab say. `auto` would have util-linux's `mount` ask `blkid`, and a kernel without ext4 refuse our ext2 volumes.

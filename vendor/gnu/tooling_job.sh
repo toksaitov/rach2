@@ -8,10 +8,11 @@
 # tree.tar.gz, the tree the host staged, and job.env, the shell assignments of
 # RACH2_ARCH, GNU_AGENTS, GNU_LINK, GNU_I386, GNU_DESKTOPS, GNU_APPS,
 # GNU_DESKTOP_DEFAULT, GNU_DESKTOP_AUTOSTART, GNU_PORTAL_WLR, GNU_XFW,
-# RACH2_PATH_MAP, MUSL_CRYPT_SRC, IMAGE (the image's file name), SIZE (its size
-# in MiB), JOBS (make's jobs), DRY_RUN and IMAGE_TIME, the host's commit date,
-# which the staged tree, not a checkout, does not have and mkext2.sh gives the
-# image's nodes.
+# GNU_ROOT_TYPE (the type of the image's file system), RACH2_PATH_MAP,
+# MUSL_CRYPT_SRC, IMAGE (the image's file name), SIZE (its size in MiB), JOBS
+# (make's jobs), DRY_RUN and IMAGE_TIME, the host's commit date, which the
+# staged tree, not a checkout, does not have and mkext2.sh gives the image's
+# nodes.
 # ETUDE_DISK1 is the layer's build disk, an ext4 volume labelled rach2-gnu
 # that persists between jobs; a disk on which blkid finds no signature, as a
 # new one, is formatted, and a disk with any other volume is refused. The
@@ -222,7 +223,7 @@ build_image()
         GNU_I386=${GNU_I386:-} GNU_DESKTOPS=${GNU_DESKTOPS:-} GNU_APPS="${GNU_APPS:-}" \
         GNU_DESKTOP_DEFAULT=${GNU_DESKTOP_DEFAULT:-} GNU_DESKTOP_AUTOSTART=${GNU_DESKTOP_AUTOSTART:-} \
         GNU_PORTAL_WLR=${GNU_PORTAL_WLR:-} GNU_XFW=${GNU_XFW:-} SOURCE_DATE_EPOCH=${IMAGE_TIME:-1} exec sh tools/image/mkext2.sh \
-        --overlay vendor/gnu/install_root.sh "${MANIFEST:-krffs/manifests/os-real-gnu.manifest}" "$MNT/out/$IMAGE" "$SIZE"
+        --type "${GNU_ROOT_TYPE:-ext2}" --overlay vendor/gnu/install_root.sh "${MANIFEST:-krffs/manifests/os-real-gnu.manifest}" "$MNT/out/$IMAGE" "$SIZE"
 }
 
 WORK=$(pwd)
