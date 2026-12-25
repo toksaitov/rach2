@@ -10,13 +10,21 @@
  * superblock and its log, so that what the mount reads again after the replay
  * may be another volume than the one it looked at first.
  *
+ * The volume may have ext4's features instead: descriptors of 64 bytes, four
+ * groups whose tables stand together in the first, trees of extents, that of
+ * the journal with a block of its own, an attribute block that two files share,
+ * and the checksums of `metadata_csum` or none. The steps change its maps, its
+ * directory and those blocks too. The checksums are made right after the steps,
+ * also in the copies in the log, so that what a step changed is met behind
+ * them; a step of their own changes a word afterwards.
+ *
  * A volume that mounts is worked on, remounted both ways and unmounted, as the
  * input's last bytes say, on a disk that may fail one write. The rules:
  *
  * - A mount that may not write, by its type, `noload` or the device, writes
  *   nothing.
- * - A volume that no step changed mounts, and every call on it succeeds; the
- *   transaction in its log is replayed.
+ * - A volume that no step changed mounts, every call on it succeeds, and no
+ *   fault is found in it; the transaction in its log is replayed.
  * - After an unmount that succeeded the volume asks for no replay and its log
  *   is empty, and it mounts again as it was mounted.
  * - What the disk held after the write the input names, as at a loss of power,
@@ -60,6 +68,7 @@
 #include "../../rach2/sys/block/disk.h"
 #include "../../rach2/sys/fs/ext2.h"
 #include "../../rach2/sys/fs/ext2_internal.h"
+#include "../../rach2/sys/fs/crc32c.h"
 #include "ext2_common.h"
 #include "fuzz.h"
 #include "work_one.h"
@@ -70,6 +79,7 @@ extern void abort(void);
 extern int memcmp(const void *a, const void *b, unsigned long n);
 extern void *memcpy(void *to, const void *from, unsigned long n);
 extern void *memset(void *p, int c, unsigned long n);
+extern void bcopy(const void *from, void *to, unsigned long n);
 
 extern struct disk disks_one; /* compat/disks_one.c */
 
@@ -80,10 +90,6 @@ extern struct disk disks_one; /* compat/disks_one.c */
 /* The volume's blocks and inodes. */
 #define SB          (1 * SIZE)
 #define GROUP       (2 * SIZE)
-#define BLOCK_MAP   (3 * SIZE)
-#define INODE_MAP   (4 * SIZE)
-#define TABLE       (5 * SIZE)
-#define FIRST_DATA  21u
 #define INODES      64u
 #define ROOT_INO    2u
 #define JOURNAL_INO 8u
@@ -97,17 +103,43 @@ extern struct disk disks_one; /* compat/disks_one.c */
 #define S_STATE       58
 #define S_COMPAT      92
 #define S_INCOMPAT    96
+#define S_RO_COMPAT   100
+#define S_UUID        104
 #define S_JOURNAL     224
+#define S_DESC_SIZE   254
+#define S_SUMS        373
+#define S_SEED        624
 #define S_ORPHAN_FILE 640
+#define S_SUM         1020
 #define I_SIZE        4
 #define I_LINKS       26
+#define I_FLAGS       32
 #define I_BLOCK       40
+#define I_GENERATION  100
+#define I_ATTRS       104
 #define J_START       28
 
-/* The volume as laid out, once; as the input has made it; and at the write the
- * input names. */
-static uint8_t laid[BYTES], given[BYTES], stopped[BYTES];
-static uint32_t next_block, log_at, log_index[4]; /* the journal's first block and its pointers' */
+#define RO_SUMS     0x400u  /* metadata_csum */
+#define SEED_WORD   0x2000u /* metadata_csum_seed */
+#define HAS_EXTENTS 0x80000u
+
+/* A volume as laid out, once, and where its parts are, by blocks: one with
+ * ext3's features and one with ext4's. */
+struct layout {
+    uint32_t groups, per, inodes_per;            /* its groups, and the blocks and inodes of one */
+    uint32_t desc;                               /* the bytes of a descriptor */
+    uint32_t block_map, inode_map, table, first; /* the first of each, and of the data */
+    uint32_t next;                               /* the next free one, 0 before it is laid out */
+    uint32_t root, orphans, attrs;               /* the directory, the orphan file, attributes */
+    uint32_t log_at, log_index[4];               /* the journal's first and those of its map */
+    uint8_t bytes[BYTES];
+};
+static struct layout third = {1, SIZE * 8, INODES, 32, 3, 4, 5, 21},
+                     fourth = {4, 304, 16, 64, 3, 7, 11, 27};
+static struct layout *on; /* the one of the input */
+
+/* The volume as the input has made it, and at the write the input names. */
+static uint8_t given[BYTES], stopped[BYTES];
 
 /* The input. */
 static const uint8_t *in, *in_end;
@@ -132,6 +164,13 @@ static void broken(const char *rule)
     printf("ext2_mount-fuzz: mount fault: %s\n", rule);
     fflush(0);
     abort();
+}
+
+/** Copy a whole volume. The host's `bcopy` does it, since `memcpy` here is the
+ * kernel's, a byte at a time under the sanitizers' eyes. */
+static void image_copy(uint8_t *to, const uint8_t *from)
+{
+    bcopy(from, to, BYTES);
 }
 
 /** The next byte of the input, 0 past its end. */
@@ -184,30 +223,41 @@ static void wr32be(uint8_t *p, uint32_t v)
     p[3] = (uint8_t)v;
 }
 
+/** The 16 bits at `p`. */
+static uint32_t rd16(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8;
+}
+
 /** The slot of inode `ino`, inside the count, in the volume `v`. */
 static uint8_t *slot_of(uint8_t *v, uint32_t ino)
 {
-    return v + TABLE + (ino - 1) * 256;
+    return v + on->table * SIZE + (ino - 1) * 256;
 }
 
 /* ---- the volume ---- */
 
+/** Set bit `n` of the bitmaps of all groups from block `map` on, `per` bits for
+ * each. */
+static void bit_lay(uint32_t map, uint32_t per, uint32_t n)
+{
+    on->bytes[(map + n / per) * SIZE + n % per / 8] |= (uint8_t)(1u << (n % per % 8));
+}
+
 /** Take the next free block of the volume being laid out. */
 static uint32_t block_take(void)
 {
-    uint32_t bit = next_block - 1;
-
-    laid[BLOCK_MAP + bit / 8] |= (uint8_t)(1u << (bit % 8));
-    return next_block++;
+    bit_lay(on->block_map, on->per, on->next - 1);
+    return on->next++;
 }
 
 /** Lay out inode `ino`, a live one, with `blocks` blocks counted. */
 static uint8_t *inode_lay(uint32_t ino, uint32_t mode, uint32_t links, uint32_t size,
                           uint32_t blocks)
 {
-    uint8_t *slot = slot_of(laid, ino);
+    uint8_t *slot = slot_of(on->bytes, ino);
 
-    laid[INODE_MAP + (ino - 1) / 8] |= (uint8_t)(1u << ((ino - 1) % 8));
+    bit_lay(on->inode_map, on->inodes_per, ino - 1);
     wr16(slot, mode);
     wr32(slot + I_SIZE, size);
     wr16(slot + I_LINKS, links);
@@ -221,39 +271,109 @@ static uint8_t *inode_lay(uint32_t ino, uint32_t mode, uint32_t links, uint32_t 
 static uint32_t name_lay(uint32_t at, uint32_t ino, const char *name, uint32_t len, uint32_t room,
                          int kind)
 {
-    wr32(laid + at, ino);
-    wr16(laid + at + 4, room);
-    laid[at + 6] = (uint8_t)len;
-    laid[at + 7] = (uint8_t)kind;
-    memcpy(laid + at + 8, name, len);
+    wr32(on->bytes + at, ino);
+    wr16(on->bytes + at + 4, room);
+    on->bytes[at + 6] = (uint8_t)len;
+    on->bytes[at + 7] = (uint8_t)kind;
+    memcpy(on->bytes + at + 8, name, len);
     return at + room;
+}
+
+/** Lay out the node of an extent tree at `node`, with room for `most` entries,
+ * whose one entry maps `count` blocks from `phys` on, or with a `count` of 0
+ * names the leaf `phys`. */
+static void node_lay(uint8_t *node, uint32_t most, uint32_t phys, uint32_t count)
+{
+    wr16(node, 0xF30A);
+    wr16(node + 2, 1);
+    wr16(node + 4, most);
+    wr16(node + 6, count == 0);
+    if (count == 0) {
+        wr32(node + 16, phys);
+    } else {
+        wr16(node + 16, count);
+        wr32(node + 20, phys);
+    }
+}
+
+/** Give the inode at `slot` the `count` blocks from `phys` on, at most 12. */
+static void blocks_lay(uint8_t *slot, uint32_t phys, uint32_t count)
+{
+    uint32_t i;
+
+    if (on == &fourth) {
+        wr32(slot + I_FLAGS, HAS_EXTENTS);
+        node_lay(slot + I_BLOCK, 4, phys, count);
+        return;
+    }
+    for (i = 0; i < count; i++) {
+        wr32(slot + I_BLOCK + 4 * i, phys + i);
+    }
+}
+
+/** Map the journal, whose inode is at `slot` and whose blocks begin at
+ * `on->log_at`, by pointers in the inode and in five blocks at the volume's
+ * end. */
+static void log_map_pointers(uint8_t *slot)
+{
+    uint32_t i, k;
+
+    blocks_lay(slot, on->log_at, 12);
+    for (k = 0; k < 4; k++) {
+        on->log_index[k] = BLOCKS - (k ? 4 - k : 5);
+    }
+    wr32(slot + I_BLOCK + 48, on->log_index[0]);
+    wr32(slot + I_BLOCK + 52, BLOCKS - 4);
+    for (k = 0; k < 3; k++) {
+        wr32(on->bytes + (BLOCKS - 4) * SIZE + 4 * k, on->log_index[k + 1]);
+    }
+    for (i = 12; i < LOG_BLOCKS; i++) {
+        wr32(on->bytes + on->log_index[(i - 12) / 256] * SIZE + (i - 12) % 256 * 4, on->log_at + i);
+    }
+    for (i = BLOCKS - 5; i < BLOCKS; i++) {
+        bit_lay(on->block_map, on->per, i - 1);
+    }
+}
+
+/** Map it by four extents in a leaf of its own. */
+static void log_map_extents(uint8_t *slot)
+{
+    uint32_t leaf = BLOCKS - 5, k;
+    uint8_t *node = on->bytes + leaf * SIZE;
+
+    wr32(slot + I_FLAGS, HAS_EXTENTS);
+    node_lay(slot + I_BLOCK, 4, leaf, 0);
+    node_lay(node, (SIZE - 16) / 12, on->log_at, LOG_BLOCKS / 4);
+    wr16(node + 2, 4);
+    for (k = 1; k < 4; k++) {
+        wr32(node + 12 + 12 * k, k * LOG_BLOCKS / 4);
+        wr16(node + 16 + 12 * k, LOG_BLOCKS / 4);
+        wr32(node + 20 + 12 * k, on->log_at + k * LOG_BLOCKS / 4);
+    }
+    for (k = 0; k < 4; k++) {
+        on->log_index[k] = leaf;
+    }
+    bit_lay(on->block_map, on->per, leaf - 1);
 }
 
 /** Lay out the journal, 1024 blocks in a row, whose log is empty. */
 static void journal_lay(void)
 {
-    uint8_t *slot = inode_lay(JOURNAL_INO, 0100600, 1, LOG_BLOCKS * SIZE, LOG_BLOCKS + 5), *j;
-    uint32_t i, k;
+    uint8_t *slot = inode_lay(JOURNAL_INO, 0100600, 1, LOG_BLOCKS * SIZE,
+                              LOG_BLOCKS + (on == &fourth ? 1 : 5)),
+            *j;
+    uint32_t i;
 
-    log_at = next_block;
+    on->log_at = on->next;
     for (i = 0; i < LOG_BLOCKS; i++) {
-        k = block_take();
-        if (i < 12) {
-            wr32(slot + I_BLOCK + 4 * i, k);
-            continue;
-        }
-        if (i == 12) {
-            log_index[0] = BLOCKS - 5;
-            wr32(slot + I_BLOCK + 48, log_index[0]);
-            wr32(slot + I_BLOCK + 52, BLOCKS - 4);
-            for (k = 0; k < 3; k++) {
-                log_index[k + 1] = BLOCKS - 3 + k;
-                wr32(laid + (BLOCKS - 4) * SIZE + 4 * k, BLOCKS - 3 + k);
-            }
-        }
-        wr32(laid + log_index[(i - 12) / 256] * SIZE + (i - 12) % 256 * 4, log_at + i);
+        (void)block_take();
     }
-    j = laid + log_at * SIZE;
+    if (on == &fourth) {
+        log_map_extents(slot);
+    } else {
+        log_map_pointers(slot);
+    }
+    j = on->bytes + on->log_at * SIZE;
     wr32be(j, 0xC03B3998u);
     wr32be(j + 4, 4);
     wr32be(j + 12, SIZE);
@@ -261,9 +381,65 @@ static void journal_lay(void)
     wr32be(j + 20, 1);
     wr32be(j + 24, 5);
     wr32be(j + 64, 1);
-    for (i = BLOCKS - 6; i < SIZE * 8; i++) {
-        laid[BLOCK_MAP + i / 8] |= (uint8_t)(1u << (i % 8));
+}
+
+/** Lay out one block of attributes, `user.a`, that the files 2 and 3 share. */
+static void attrs_lay(void)
+{
+    uint8_t *block, *slot;
+    uint32_t i;
+
+    on->attrs = block_take();
+    block = on->bytes + on->attrs * SIZE;
+    wr32(block, 0xEA020000u);
+    wr32(block + 4, 2);
+    wr32(block + 8, 1);
+    block[32] = 1; /* the name's length and its index */
+    block[33] = 1;
+    wr16(block + 34, SIZE - 4);
+    wr32(block + 40, 4);
+    wr32(block + 44, 0x610000); /* the hash of the name and four zeros */
+    block[48] = 'a';
+    for (i = 2; i < FILES; i++) {
+        slot = slot_of(on->bytes, FIRST_FILE + i);
+        wr32(slot + I_ATTRS, on->attrs);
+        wr32(slot + 28, 3 * 2);
     }
+}
+
+/** Fill the bitmaps behind what a group has, and count what is free in each
+ * group and in all, for the descriptors and the superblock. */
+static void groups_lay(void)
+{
+    uint32_t g, i, free_blocks = 0, free_inodes = 0;
+
+    for (g = 0; g < on->groups; g++) {
+        uint8_t *blocks = on->bytes + (on->block_map + g) * SIZE,
+                *inodes = on->bytes + (on->inode_map + g) * SIZE,
+                *desc = on->bytes + GROUP + g * on->desc;
+        uint32_t has = BLOCKS - 1 - g * on->per, spare = 0, unused = 0;
+
+        for (i = 0; i < SIZE * 8; i++) {
+            if (i >= has || i >= on->per) {
+                blocks[i / 8] |= (uint8_t)(1u << (i % 8));
+            }
+            if (i >= on->inodes_per) {
+                inodes[i / 8] |= (uint8_t)(1u << (i % 8));
+            }
+            spare += !(blocks[i / 8] >> (i % 8) & 1);
+            unused += !(inodes[i / 8] >> (i % 8) & 1);
+        }
+        wr32(desc, on->block_map + g);
+        wr32(desc + 4, on->inode_map + g);
+        wr32(desc + 8, on->table + g * on->inodes_per / 4);
+        wr16(desc + 12, spare);
+        wr16(desc + 14, unused);
+        wr16(desc + 16, g == 0);
+        free_blocks += spare;
+        free_inodes += unused;
+    }
+    wr32(on->bytes + SB + 12, free_blocks);
+    wr32(on->bytes + SB + 16, free_inodes);
 }
 
 /** Lay out the volume, whole and unmounted, with an orphan file that no feature
@@ -271,42 +447,42 @@ static void journal_lay(void)
 static void volume_lay(void)
 {
     static const char *const names[FILES] = {"f0", "f1", "f2", "f3"};
-    uint8_t *sb = laid + SB, *slot;
-    uint32_t i, at, orphans, spare;
+    uint8_t *sb = on->bytes + SB, *slot;
+    uint32_t i, at, tail = on == &fourth ? 12 : 0;
 
-    for (next_block = 1; next_block < FIRST_DATA;) {
+    for (on->next = 1; on->next < on->first;) {
         (void)block_take();
     }
     for (i = 1; i < ORPHAN_INO; i++) {
-        laid[INODE_MAP + (i - 1) / 8] |= (uint8_t)(1u << ((i - 1) % 8));
+        bit_lay(on->inode_map, on->inodes_per, i - 1);
     }
     slot = inode_lay(ROOT_INO, 0040755, 2, SIZE, 1);
-    wr32(slot + I_BLOCK, at = block_take());
-    at = name_lay(at * SIZE, ROOT_INO, ".", 1, 12, 2);
+    blocks_lay(slot, on->root = block_take(), 1);
+    at = name_lay(on->root * SIZE, ROOT_INO, ".", 1, 12, 2);
     at = name_lay(at, ROOT_INO, "..", 2, 12, 2);
     for (i = 0; i < FILES; i++) {
-        at = name_lay(at, FIRST_FILE + i, names[i], 2, i + 1 < FILES ? 12 : SIZE - 60, 1);
+        at = name_lay(at, FIRST_FILE + i, names[i], 2, i + 1 < FILES ? 12 : SIZE - 60 - tail, 1);
         slot = inode_lay(FIRST_FILE + i, 0100644, 1, 2 * SIZE - 100 * i, 2);
-        wr32(slot + I_BLOCK, block_take());
-        wr32(slot + I_BLOCK + 4, block_take());
-        memset(laid + rd32(slot + I_BLOCK) * SIZE, 'a' + (int)i, 2 * SIZE);
+        blocks_lay(slot, on->next, 2);
+        memset(on->bytes + on->next * SIZE, 'a' + (int)i, 2 * SIZE);
+        (void)block_take();
+        (void)block_take();
+    }
+    if (tail) {
+        (void)name_lay(at, 0, "", 0, tail, 0xDE); /* the checksum's place */
+        attrs_lay();
     }
     slot = inode_lay(ORPHAN_INO, 0100600, 1, SIZE, 1);
-    wr32(slot + I_BLOCK, orphans = block_take());
-    wr32(laid + orphans * SIZE + SIZE - 8, 0x0b10ca04);
+    blocks_lay(slot, on->orphans = block_take(), 1);
+    wr32(on->bytes + on->orphans * SIZE + SIZE - 8, 0x0b10ca04);
     journal_lay();
-    spare = BLOCKS - 5 - next_block;
-    for (i = INODES; i < SIZE * 8; i++) {
-        laid[INODE_MAP + i / 8] |= (uint8_t)(1u << (i % 8));
-    }
+    groups_lay();
     wr32(sb, INODES);
     wr32(sb + 4, BLOCKS);
-    wr32(sb + 12, spare);
-    wr32(sb + 16, INODES - FIRST_FILE - FILES + 1);
     wr32(sb + 20, 1); /* the first data block; the sizes' logarithms stay 0 */
-    wr32(sb + 32, SIZE * 8);
-    wr32(sb + 36, SIZE * 8);
-    wr32(sb + 40, INODES);
+    wr32(sb + 32, on->per);
+    wr32(sb + 36, on->per);
+    wr32(sb + 40, on->inodes_per);
     wr16(sb + 54, 0xFFFF);
     wr16(sb + 56, 0xEF53);
     wr16(sb + S_STATE, 1);
@@ -316,43 +492,200 @@ static void volume_lay(void)
     wr16(sb + 88, 256);
     wr32(sb + S_COMPAT, 4);
     wr32(sb + S_INCOMPAT, 2);
-    wr32(sb + 100, 1);
-    memset(sb + 104, 0x3C, 16);
+    wr32(sb + S_RO_COMPAT, 1);
+    memset(sb + S_UUID, 0x3C, 16);
     wr32(sb + S_JOURNAL, JOURNAL_INO);
-    wr32(laid + GROUP, 3);
-    wr32(laid + GROUP + 4, 4);
-    wr32(laid + GROUP + 8, 5);
-    wr16(laid + GROUP + 12, spare);
-    wr16(laid + GROUP + 14, INODES - FIRST_FILE - FILES + 1);
-    wr16(laid + GROUP + 16, 1);
+    if (on == &fourth) {
+        wr32(sb + S_COMPAT, 0x20C);   /* sparse_super2, with no copy, and ext_attr */
+        wr32(sb + S_INCOMPAT, 0x2C2); /* extent, 64bit, flex_bg */
+        wr32(sb + S_RO_COMPAT, 0x6A); /* huge_file, dir_nlink, extra_isize */
+        wr16(sb + S_DESC_SIZE, on->desc);
+        sb[372] = 2; /* the logarithm of a flexible group's groups */
+        sb[S_SUMS] = 1;
+        wr32(sb + S_SEED, 0x12345678);
+    }
+}
+
+/** The block that the copy `i` in the log is of: the superblock, the
+ * descriptors, the first group's block bitmap and the first block of inodes. */
+static uint32_t copied(uint32_t i)
+{
+    return i == 3 ? on->table : i + 1;
 }
 
 /** Put a transaction in the log of `given`: a descriptor, copies of the first
  * blocks of metadata as they are, and a commit. */
 static void log_lay(void)
 {
-    static const uint32_t copied[LOG_COPIES] = {SB / SIZE, GROUP / SIZE, BLOCK_MAP / SIZE,
-                                                TABLE / SIZE};
-    uint8_t *log = given + log_at * SIZE, *tag = log + SIZE + 12;
+    uint8_t *log = given + on->log_at * SIZE, *tag = log + SIZE + 12;
     uint32_t i;
 
-    wr32(given + SB + S_INCOMPAT, 6); /* needs_recovery */
+    given[SB + S_INCOMPAT] |= 4; /* needs_recovery */
     wr32be(log + J_START, 1);
     wr32be(log + SIZE, 0xC03B3998u);
     wr32be(log + SIZE + 4, 1);
     wr32be(log + SIZE + 8, 5);
     for (i = 0; i < LOG_COPIES; i++) {
-        wr32be(tag, copied[i]);
+        wr32be(tag, copied(i));
         wr32be(tag + 4, (i ? 2u : 0u) | (i + 1 == LOG_COPIES ? 8u : 0u));
         tag += i ? 8 : 24; /* the first has the journal's UUID behind it */
-        memcpy(log + (2 + i) * SIZE, given + copied[i] * SIZE, SIZE);
+        memcpy(log + (2 + i) * SIZE, given + copied(i) * SIZE, SIZE);
     }
     wr32be(log + (2 + LOG_COPIES) * SIZE, 0xC03B3998u);
     wr32be(log + (2 + LOG_COPIES) * SIZE + 4, 2);
     wr32be(log + (2 + LOG_COPIES) * SIZE + 8, 5);
 }
 
+/* ---- its checksums ---- */
+
+/** Block `b` of `given`, or with `copies` its copy in the log, or NULL when the
+ * log has none. */
+static uint8_t *sealed_at(uint32_t b, int copies)
+{
+    uint32_t i;
+
+    for (i = 0; copies && i < LOG_COPIES; i++) {
+        if (copied(i) == b) {
+            return given + (on->log_at + 2 + i) * SIZE;
+        }
+    }
+    return copies ? 0 : given + b * SIZE;
+}
+
+/** The checksum from `seed` over the numbers `a` and `b`, the first of which
+ * names what is summed. */
+static uint32_t seed_of(uint32_t seed, uint32_t a, uint32_t b)
+{
+    uint8_t le[8];
+
+    wr32(le, a);
+    wr32(le + 4, b);
+    return crc32c(seed, le, sizeof(le));
+}
+
+/** Make the checksum of each inode of the first `count`, whose slots are at
+ * `slots`, but of one that is all zeros. */
+static void slots_seal(uint32_t seed, uint8_t *slots, uint32_t count)
+{
+    static const uint8_t none[256];
+    uint32_t i, sum;
+
+    for (i = 0; i < count; i++) {
+        uint8_t *slot = slots + i * 256;
+        int wide = rd16(slot + 128) >= 4;
+
+        if (memcmp(slot, none, 256) == 0) {
+            continue;
+        }
+        wr16(slot + 124, 0);
+        if (wide) {
+            wr16(slot + 130, 0);
+        }
+        sum = crc32c(seed_of(seed, i + 1, rd32(slot + I_GENERATION)), slot, 256);
+        wr16(slot + 124, sum);
+        if (wide) {
+            wr16(slot + 130, sum >> 16);
+        }
+    }
+}
+
+/** Make the checksums of the blocks that one inode or none owns: the directory,
+ * the leaf of the journal's tree, the orphan file and the attributes. */
+static void blocks_seal(uint32_t seed)
+{
+    uint8_t *leaf = given + on->log_index[0] * SIZE, *dir = given + on->root * SIZE,
+            *orphans = given + on->orphans * SIZE, *attrs = given + on->attrs * SIZE;
+    uint32_t end = 12 + 12 * rd16(leaf + 4), sum;
+
+    wr32(dir + SIZE - 4,
+         crc32c(seed_of(seed, ROOT_INO, rd32(slot_of(given, ROOT_INO) + I_GENERATION)), dir,
+                SIZE - 12));
+    if (end <= SIZE - 4) {
+        wr32(leaf + end,
+             crc32c(seed_of(seed, JOURNAL_INO, rd32(slot_of(given, JOURNAL_INO) + I_GENERATION)),
+                    leaf, end));
+    }
+    sum = seed_of(seed, ORPHAN_INO, rd32(slot_of(given, ORPHAN_INO) + I_GENERATION));
+    wr32(orphans + SIZE - 4, crc32c(seed_of(sum, on->orphans, 0), orphans, SIZE - 8));
+    wr32(attrs + 16, 0);
+    wr32(attrs + 16, crc32c(seed_of(seed, on->attrs, 0), attrs, SIZE));
+}
+
+/** Make the checksums of the descriptors at `descs`, each with those of its
+ * group's bitmaps, as they are after a replay with `copies`. */
+static void descs_seal(uint32_t seed, uint8_t *descs, int copies)
+{
+    uint32_t g, k, sum;
+    uint8_t le[4];
+
+    for (g = 0; g < on->groups; g++) {
+        uint8_t *desc = descs + g * on->desc;
+
+        for (k = 0; k < 2; k++) {
+            uint32_t map = (k ? on->inode_map : on->block_map) + g;
+            const uint8_t *bits = sealed_at(map, copies);
+
+            sum =
+                crc32c(seed, bits ? bits : given + map * SIZE, (k ? on->inodes_per : on->per) / 8);
+            wr16(desc + 24 + 2 * k, sum);
+            if (on->desc > 32) {
+                wr16(desc + 56 + 2 * k, sum >> 16);
+            }
+        }
+        wr16(desc + 30, 0);
+        wr32(le, g);
+        wr16(desc + 30, crc32c(crc32c(seed, le, 4), desc, on->desc));
+    }
+}
+
+/** Make right every checksum of `given`, or with `copies` of the blocks in its
+ * log, when the superblock there says that there are any. */
+static void seal(int copies)
+{
+    uint8_t *sb = copies ? sealed_at(SB / SIZE, 1) : given + SB;
+    uint32_t seed;
+
+    if (!(rd32(sb + S_RO_COMPAT) & RO_SUMS)) {
+        return;
+    }
+    seed = rd32(sb + S_INCOMPAT) & SEED_WORD ? rd32(sb + S_SEED) : crc32c(~0u, sb + S_UUID, 16);
+    slots_seal(seed, sealed_at(on->table, copies), copies ? 4 : INODES);
+    if (!copies && on == &fourth) {
+        blocks_seal(seed);
+    }
+    descs_seal(seed, sealed_at(GROUP / SIZE, copies), copies);
+    wr32(sb + S_SUM, crc32c(~0u, sb, S_SUM));
+}
+
 /* ---- the input's steps ---- */
+
+/* The words that steps change once the checksums are made. */
+#define LATE 4
+static uint32_t late[LATE][2], lates; /* the place, and the bits to turn */
+
+/** Change a word of a block that ext4's features bring, or of a bitmap, or
+ * with `op` 9 have one of the volume's first blocks changed later (`late`). */
+static void step_fourth(uint32_t op)
+{
+    uint32_t blocks[6], at;
+
+    if (op % 11 == 9) {
+        if (lates < LATE) {
+            late[lates][0] = (1 + number() % (on->first + 12)) * SIZE + take() * 4;
+            late[lates++][1] = 1u << take() % 32;
+        }
+        return;
+    }
+    blocks[0] = on->block_map + op / 11 % 4;
+    blocks[1] = on->inode_map + op / 11 % 4;
+    blocks[2] = on->root;
+    blocks[3] = on->attrs;
+    blocks[4] = on->orphans;
+    blocks[5] = on->log_index[0];
+    at = blocks[take() % 6] * SIZE;
+    at += take() * 4;
+    wr32(given + at, number());
+}
 
 /** Make one change to the volume `given`, as the input says. */
 static void step(void)
@@ -361,9 +694,16 @@ static void step(void)
      * the journal's inode, the orphans, and the options kept on the disk. */
     static const uint16_t fields[] = {0,  4,  20, 24, 28,  32,  36,  40,  56,  60,  76,
                                       84, 88, 92, 96, 100, 224, 228, 232, 256, 348, S_ORPHAN_FILE};
-    uint32_t op = take(), at, log = log_at * SIZE;
+    uint32_t op = take(), at, log = on->log_at * SIZE;
 
     harmed = 1;
+    if (on == &fourth) {
+        if (op % 11 >= 9) {
+            step_fourth(op);
+            return;
+        }
+        op = op / 11 * 9 + op % 11; /* the steps below, as evenly */
+    }
     switch (op % 9) {
     case 0:
         at = SB + fields[take() % (sizeof(fields) / sizeof(fields[0]))];
@@ -379,16 +719,16 @@ static void step(void)
         wr16(given + at, number());
         break;
     case 3:
-        at = GROUP + take() % 16 * 2;
+        at = GROUP + take() % (on->groups * on->desc / 2) * 2;
         wr16(given + at, number());
         break;
     case 4: /* any word of an inode, the journal's half of the time */
         at = op / 9 % 2 ? JOURNAL_INO : take() % INODES + 1;
-        at = TABLE + (at - 1) * 256 + take() % 64 * 4;
+        at = on->table * SIZE + (at - 1) * 256 + take() % 64 * 4;
         wr32(given + at, number());
         break;
     case 5: /* one of the journal's pointers */
-        at = log_index[op / 9 % 4] * SIZE + take() * 4;
+        at = on->log_index[op / 9 % 4] * SIZE + take() * 4;
         wr32(given + at, number());
         break;
     case 6: /* the journal's superblock */
@@ -424,7 +764,7 @@ static int disk_write(block_device_t *d, uint64_t lba, uint32_t count, const voi
     }
     rc = img_write(d, lba, count, buf);
     if (writes == stop_at) {
-        memcpy(stopped, fs_image, BYTES);
+        image_copy(stopped, fs_image);
     }
     return rc;
 }
@@ -451,7 +791,7 @@ static int volume_mount(const uint8_t *v, uint32_t how, const char *options)
     int rc;
 
     if (v != fs_image) {
-        memcpy(fs_image, v, BYTES);
+        image_copy(fs_image, v);
     }
     fs_image_bytes = BYTES;
     fs_dev.sector_size = 512;
@@ -582,10 +922,13 @@ static void volume_work(void)
  * is asked of a volume to be written: the orphan file, for one. */
 static void judge(uint32_t how)
 {
-    const uint8_t *log = fs_image + log_at * SIZE;
+    const uint8_t *log = fs_image + on->log_at * SIZE;
 
     if (rd32(fs_image + SB + S_INCOMPAT) & 4) {
         broken("needs_recovery is set after an unmount");
+    }
+    if (!harmed && (rd16(fs_image + SB + S_STATE) & 2)) {
+        broken("a volume that no step changed is marked as having errors");
     }
     if (!harmed && !(how & M_PLAIN) && rd32(log + J_START) != 0) {
         broken("the log is not empty after an unmount");
@@ -599,16 +942,27 @@ static void judge(uint32_t how)
 }
 
 /** Make the volume `given` of the input's first bytes, `how` it is mounted, and
- * of its `steps` steps. */
-static void volume_make(uint32_t how, uint32_t steps)
+ * of its `steps` steps. `kind` 0 is one with ext3's features, and of ext4's 1
+ * has no checksums and 2 and 3 have them, from the UUID and from a word of the
+ * superblock. */
+static void volume_make(uint32_t how, uint32_t steps, uint32_t kind)
 {
-    if (next_block == 0) {
+    uint32_t i;
+
+    on = kind ? &fourth : &third;
+    if (on->next == 0) {
         volume_lay();
         bcache_set_limit(4096); /* room for a journal */
     }
-    memcpy(given, laid, BYTES);
+    image_copy(given, on->bytes);
+    if (kind >= 2) {
+        wr32(given + SB + S_RO_COMPAT, rd32(given + SB + S_RO_COMPAT) | RO_SUMS);
+    }
+    if (kind == 3) {
+        wr32(given + SB + S_INCOMPAT, rd32(given + SB + S_INCOMPAT) | SEED_WORD);
+    }
     if (how & M_ORPHANS) {
-        wr32(given + SB + S_COMPAT, 0x1004);
+        wr32(given + SB + S_COMPAT, rd32(given + SB + S_COMPAT) | 0x1000);
         wr32(given + SB + S_ORPHAN_FILE, ORPHAN_INO);
     }
     if (how & M_PLAIN) {
@@ -616,19 +970,30 @@ static void volume_make(uint32_t how, uint32_t steps)
     } else if (how & M_LOG) {
         log_lay();
     }
-    for (; steps > 0 && in < in_end; steps--) {
+    for (lates = 0; steps > 0 && in < in_end; steps--) {
         step();
     }
-    memcpy(stopped, given, BYTES);
+    seal(0);
+    if (!(how & M_PLAIN) && (how & M_LOG)) {
+        seal(1);
+    }
+    for (i = 0; i < lates; i++) {
+        wr32(given + late[i][0], rd32(given + late[i][0]) ^ late[i][1]);
+    }
+    image_copy(stopped, given);
 }
 
-/** Whether Linux mounts a volume that no step changed as `how` says: ext3 has a
- * journal, ext2 replays none, `noload` leaves none to replay behind a mount
- * that writes, and a device that takes no write replays none. */
+/** Whether Linux mounts a volume that no step changed as `how` says: ext4 alone
+ * knows its features, ext3 has a journal, ext2 replays none, `noload` leaves
+ * none to replay behind a mount that writes, and a device that takes no write
+ * replays none. */
 static int mounts(uint32_t how)
 {
     const struct vfs_type *type = types[how & M_TYPE];
 
+    if (on == &fourth && type != &vfs_ext4_type) {
+        return 0;
+    }
     if (how & M_PLAIN) {
         return type != &vfs_ext3_type;
     }
@@ -641,10 +1006,11 @@ static int mounts(uint32_t how)
     return how & M_NOLOAD ? (how & (M_RO | M_DEVICE)) != 0 : !(how & M_DEVICE);
 }
 
-/** Whether a mount as `how` says may write nothing, the replay included. */
+/** Whether a mount as `how` says may write nothing, the replay included. One of
+ * a volume with ext4's features and no journal only reads. */
 static int writes_nothing(uint32_t how)
 {
-    return (how & (M_NOLOAD | M_DEVICE)) != 0 ||
+    return (how & (M_NOLOAD | M_DEVICE)) != 0 || (on == &fourth && (how & M_PLAIN) && !harmed) ||
            (types[how & M_TYPE] == &vfs_ext2_type && (rd32(given + SB + S_COMPAT) & 4));
 }
 
@@ -652,7 +1018,8 @@ static int writes_nothing(uint32_t how)
  * when the mount may write nothing. */
 static void mounted_work(uint32_t how, int silent)
 {
-    int rc, writable = !silent && !(how & (M_RO | M_PLAIN));
+    int rc, writable =
+                !silent && !(how & (M_RO | M_PLAIN)) && !(rd32(given + SB + S_RO_COMPAT) & RO_SUMS);
 
     if (!harmed && !failed && writable != !(volume.flags & VFS_MS_RDONLY)) {
         broken(writable ? "a mount that may write only reads" : "a mount to read may write");
@@ -686,7 +1053,7 @@ int LLVMFuzzerTestOneInput(const unsigned char *data, unsigned long size)
     more = take();
     fail_at = take();
     stop_at = take();
-    volume_make(how, more >> 2);
+    volume_make(how, more >> 2 & 15, more >> 6);
     silent = writes_nothing(how);
     sound = mounts(how);
     rc = volume_mount(given, how, how & M_NOLOAD ? noload[more & 3] : options[more & 3]);
