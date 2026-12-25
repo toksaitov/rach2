@@ -393,9 +393,8 @@ static int own(const char *p, const char *name, long len)
     return 0;
 }
 
-/** Things with attributes: in the inode, in a block, in both, in a block that
- * several files share, each kind of name, ACLs that let in and shut out, and
- * a directory whose ACL its children take. */
+/** Files with attributes: in the inode, in a block, in both, and in a block
+ * that several files share. */
 static void make_owned(void)
 {
     static const char *const kinds[] = {"empty", "small", "block", "both", "many", "full"};
@@ -426,8 +425,8 @@ static void make_owned(void)
     }
 }
 
-/** Give files ACLs of every kind, one its default, one a capability, and links
- * and a pipe attributes. */
+/** Files with ACLs that let in and shut out, a directory whose ACL its
+ * children take, a capability, and attributes of links and a pipe. */
 static void make_ruled(void)
 {
     static const unsigned char capable[20] = {0, 0, 0, 2, 0, 4};
