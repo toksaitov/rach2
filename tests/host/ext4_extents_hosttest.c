@@ -455,7 +455,12 @@ static struct {
     uint32_t room, used, revokes, forgot;
     uint64_t blocks[TX_BLOCKS];
     struct bbuf *held[TX_BLOCKS]; /* the buffer of each, which stays in the cache */
+    uint8_t fresh[TX_BLOCKS];     /* whether the handle took the block itself */
 } tx;
+
+/* The blocks given back as taken by a handle that had them as they were on the
+ * volume: the journal would revoke such a block, or stop for want of room. */
+static int tx_live;
 
 /* The handles that asked for too little room, and the changes made in none. */
 static int tx_short, tx_none;
@@ -559,7 +564,6 @@ int ext2_tx_access(struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t 
     uint64_t last = ((uint64_t)b->blk * BCACHE_BLOCK_BYTES + at + len - 1) / em->block_size;
     uint32_t i, written;
 
-    (void)fresh;
     if (!em->journal) {
         return 0;
     }
@@ -586,6 +590,7 @@ int ext2_tx_access(struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t 
             }
             b->journal = &tx;
             tx.held[tx.used] = b;
+            tx.fresh[tx.used] = fresh != 0;
             tx.blocks[tx.used++] = blk;
             tx_most = tx_most > tx.used ? tx_most : tx.used;
         }
@@ -625,9 +630,13 @@ int ext2_tx_forget(struct ext2_mount *em, ext2_blk_t blk)
 
 int ext2_tx_untake(struct ext2_mount *em, ext2_blk_t blk)
 {
-    (void)blk;
+    uint32_t i;
+
     if (!em->journal) {
         return 0;
+    }
+    for (i = 0; i < tx.used; i++) {
+        tx_live += tx.blocks[i] == blk && !tx.fresh[i];
     }
     tx_none += tx.depth == 0;
     return tx.depth == 0 ? -EIO : 0;
@@ -3112,6 +3121,49 @@ static void wide_rows(void)
     wide_full(4096, 1, 0);
 }
 
+/* ---- a node that the bitmap calls free ---- */
+
+/** The one leaf of a file, full of unwritten extents of three blocks from slot
+ * 4 on, is free in the bitmap, and is given out for a second leaf or, with
+ * `data`, for the block of slot 0: -EIO, reported, with the tree as it was and
+ * the leaf's bit set again. */
+static void given_leaf(int data)
+{
+    struct ext2_node *n = file_begin(1024, "", 16);
+    const char *what = data ? "a leaf given for data" : "a leaf given for a node";
+    struct ext2_run run;
+    struct ext2_tx t;
+    uint32_t i, leaf;
+    int rc;
+
+    for (i = 1; i <= 84; i++) {
+        range_make(n, i * 4, i * 4 + 3, 3, EXT2_MAP_RESERVE);
+    }
+    leaf = n->block[4];
+    table_judge(n, what);
+    (void)ext2_tx_begin(em, &t, 8, 0);
+    ext2_block_unwind(em, leaf);
+    ext2_tx_end(&t);
+    ext2_count_blocks(em, 0, leaf); /* where the next search begins */
+    tx_live = 0;
+    rc = data ? map_call(n, 0, 1, EXT2_MAP_RESERVE, &run)
+              : map_call(n, 5, 1, EXT2_MAP_WRITTEN, &run);
+    check(rc == -EIO && strstr(records, "is free in the bitmap") && (em->state & EXT2_ERROR_FS),
+          "%s: %d: %.120s", what, rc, records);
+    check(tx_live == 0 && !n->fenced, "%s: %d live blocks given back", what, tx_live);
+    table_judge(n, what);
+    ext2_node_unlock(n);
+    node_drop(n);
+    volume_unmount();
+}
+
+/** `given_leaf` in both ways. */
+static void given_rows(void)
+{
+    given_leaf(0);
+    given_leaf(1);
+}
+
 /* ---- block numbers past 2^32 ---- */
 
 /* The volume of these rows is a sparse file of 20 TiB, of which mke2fs and the
@@ -3413,7 +3465,7 @@ int main(int argc, char **argv)
         {"random", random_rows},     {"joins", joins_rows},   {"deep", deep_rows},
         {"failures", failures_rows}, {"stops", stops_rows},   {"directory", directory_rows},
         {"bytes", bytes_rows},       {"moves", moves_rows},   {"ranges", ranges_rows},
-        {"wide", wide_rows},         {"far", far_rows}};
+        {"wide", wide_rows},         {"far", far_rows},       {"given", given_rows}};
     char flag[32];
     unsigned i;
 

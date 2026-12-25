@@ -560,27 +560,50 @@ static int tree_leave(struct tree_change *c, ext2_blk_t blk, int use)
     return rc != 0 ? rc : ext2_meta_put(&m, 0);
 }
 
-/** Take a block for a new node of the change `c`, from `hint` on. A bitmap that
- * is damaged may give one that is on the way already, which is -EIO, reported:
- * the change would be made in a node that it had emptied. 0 or -errno. */
-static int tree_block_take(struct tree_change *c, ext2_blk_t hint)
+/** The node on the way of `c` that is one of the `count` blocks from `blk` on,
+ * or 0. */
+static ext2_blk_t tree_way_has(const struct tree_change *c, ext2_blk_t blk, uint32_t count)
 {
-    ext2_blk_t *blk = &c->blk[c->fresh];
-    int rc = ext2_alloc_node(c->em, hint, blk), level;
+    int level;
 
-    if (rc != 0) {
-        return rc;
-    }
-    c->fresh++;
     for (level = 1; level <= c->path.depth; level++) {
-        if (c->path.step[level].blk == *blk) {
-            klog(KLOG_WARN, "ext2", "inode %d: extent block %lu is free in the bitmap",
-                 (int)c->n->ino, (unsigned long)*blk);
-            ext2_mark_error(c->em);
-            return -EIO;
+        ext2_blk_t node = c->path.step[level].blk;
+
+        if (node >= blk && node - blk < count) {
+            return node;
         }
     }
     return 0;
+}
+
+/** See that the allocator did not give a node on the way of `c` among the
+ * `count` blocks from `blk` on, as it does when a damaged bitmap has that node
+ * free: the change would be made in a node that it had emptied, or the node
+ * overwritten with data. 0; or -EIO, reported. The node's bit is set by then,
+ * as it should have been, and the caller does not give that block back. */
+static int tree_given(const struct tree_change *c, ext2_blk_t blk, uint32_t count)
+{
+    ext2_blk_t node = tree_way_has(c, blk, count);
+
+    if (node == 0) {
+        return 0;
+    }
+    klog(KLOG_WARN, "ext2", "inode %d: extent block %lu is free in the bitmap", (int)c->n->ino,
+         (unsigned long)node);
+    ext2_mark_error(c->em);
+    return -EIO;
+}
+
+/** Take a block for a new node of the change `c`, from `hint` on. 0; -EIO for
+ * one that is on the way already (`tree_given`); or -errno. */
+static int tree_block_take(struct tree_change *c, ext2_blk_t hint)
+{
+    ext2_blk_t *blk = &c->blk[c->fresh];
+    int rc = ext2_alloc_node(c->em, hint, blk);
+
+    rc = rc == 0 ? tree_given(c, *blk, 1) : rc;
+    c->fresh += rc == 0;
+    return rc;
 }
 
 /** Have the handle's leave for the block that has the inode of `n`, whose root
@@ -895,12 +918,15 @@ static int tree_take(struct ext2_mount *em, struct ext2_node *n, uint32_t index,
     e.unwritten = unwritten;
     tree_edit_make(&c, &e, 1, 0);
     ext2_node_blocks_add(n, (uint32_t)got * (em->block_size / 512));
-    rc = names ? tree_leave_names(em, n, first) : 0;
+    rc = tree_given(&c, first, (uint32_t)got);
+    rc = rc == 0 && names ? tree_leave_names(em, n, first) : rc;
     rc = rc == 0 ? tree_change(&c, first + (uint32_t)got) : rc;
     if (rc != 0) {
         ext2_node_blocks_sub(n, (uint32_t)got * (em->block_size / 512));
-        while (got > 0) {
-            ext2_block_unwind(em, first + (uint32_t)--got);
+        while (got-- > 0) {
+            if (tree_way_has(&c, first + (uint32_t)got, 1) == 0) {
+                ext2_block_unwind(em, first + (uint32_t)got);
+            }
         }
         return rc;
     }
