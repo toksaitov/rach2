@@ -7,7 +7,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
+#include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/signalfd.h>
+#include <sys/timerfd.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -442,6 +446,84 @@ static void asynchronous(void)
     close_ring(&r);
 }
 
+/** Submit a poll of `fd` for input with the tag `tag` and check that it
+ * waits. */
+static void poll_waits(struct ring *r, int fd, uint64_t tag, const char *what)
+{
+    struct uring_sqe sqe = {.opcode = URING_OP_POLL_ADD, .op_flags = POLLIN};
+
+    sqe.fd = fd;
+    sqe.user_data = tag;
+    push(r, &sqe, 0);
+    require(enter(r, 1, 0) == 1 && *r->cq_head == *r->cq_tail, what);
+}
+
+/** Take the completion of `tag`, readable, and the signal of `sfd` behind
+ * it. */
+static void signal_comes(struct ring *r, int sfd, uint64_t tag)
+{
+    struct signalfd_siginfo info;
+
+    require(enter(r, 0, 1) == 0, "wait for the signal");
+    get(r, tag, POLLIN);
+    require(read(sfd, &info, sizeof(info)) == (ssize_t)sizeof(info) && info.ssi_signo == SIGUSR1,
+            "read the signal");
+}
+
+/** Poll a signalfd, whose readiness is its submitter's: a signal of another
+ * process that has the same descriptor completes nothing, and one of the
+ * process, of its thread, or behind an epoll set does. A timerfd is polled
+ * too, a descriptor of the common kind. */
+static void signals(void)
+{
+    const struct itimerspec soon = {{0, 0}, {0, 1}};
+    struct epoll_event ev = {.events = EPOLLIN};
+    struct ring r;
+    sigset_t set;
+    int sfd, tfd, set_fd, status;
+    pid_t child;
+
+    open_ring(&r, 4);
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    require(sigprocmask(SIG_BLOCK, &set, NULL) == 0, "block the signal");
+    sfd = signalfd(-1, &set, SFD_NONBLOCK);
+    require(sfd >= 0, "signalfd");
+    poll_waits(&r, sfd, 70, "poll of a signalfd waits");
+    child = fork();
+    require(child >= 0, "fork a signalled child");
+    if (child == 0) {
+        struct pollfd own = {.fd = sfd, .events = POLLIN};
+
+        require(kill(getpid(), SIGUSR1) == 0 && poll(&own, 1, 0) == 1, "signal of the child");
+        _exit(0);
+    }
+    require(waitpid(child, &status, 0) == child && status == 0, "reap the signalled child");
+    require(*r.cq_head == *r.cq_tail, "another process's signal completes no poll");
+    require(kill(getpid(), SIGUSR1) == 0, "signal the process");
+    signal_comes(&r, sfd, 70);
+    poll_waits(&r, sfd, 71, "poll of a read signalfd waits");
+    require(raise(SIGUSR1) == 0, "signal the thread");
+    signal_comes(&r, sfd, 71);
+
+    set_fd = epoll_create1(0);
+    require(set_fd >= 0 && epoll_ctl(set_fd, EPOLL_CTL_ADD, sfd, &ev) == 0, "epoll set");
+    poll_waits(&r, set_fd, 72, "poll of an epoll set waits");
+    require(raise(SIGUSR1) == 0, "signal behind the set");
+    signal_comes(&r, sfd, 72);
+    close(set_fd);
+
+    tfd = timerfd_create(CLOCK_MONOTONIC, 0);
+    require(tfd >= 0, "timerfd");
+    poll_waits(&r, tfd, 73, "poll of a timerfd waits");
+    require(timerfd_settime(tfd, 0, &soon, NULL) == 0, "arm the timer");
+    require(enter(&r, 0, 1) == 0, "wait for the timer");
+    get(&r, 73, POLLIN);
+    close(tfd);
+    close(sfd);
+    close_ring(&r);
+}
+
 /** Cancel the submitter's pending work when a different process keeps the
  * ring. */
 static void exit_pending(void)
@@ -525,6 +607,8 @@ int main(void)
     puts("uring: probe passed");
     asynchronous();
     puts("uring: poll, cancel and timeout passed");
+    signals();
+    puts("uring: polls of signals and a timer passed");
     exit_pending();
     puts("uring: submitter's exit passed");
     enter_timeout();

@@ -7417,18 +7417,39 @@ static int32_t sigfd_read(fd_entry_t *e, char __user *buf, uint32_t count)
     return (int32_t)done;
 }
 
-/** Readable while a signal of the mask is pending for the poller; its queue
- * is the poller's process's signalfd queue, which every signal sent and
- * every change of a mask wakes, as Linux 6.12.115's `signalfd_poll` waits on
- * `signalfd_wqh` (fs/signalfd.c:51-65). */
+/** `sigfd_pending` for the thread that `whom` names and its process. A thread
+ * that has ended is not among its process's and has no signal of its own. */
+static uint64_t sigfd_pending_for(const struct sigfd *sf, const struct poll_for *whom)
+{
+    uint32_t flags = sig_irq_save();
+    uint64_t set = whom->tg->pending;
+    const process_t *t;
+
+    tgroup_for_each(t, whom->tg)
+    {
+        if (t == whom->thread) {
+            set |= t->sig_pending;
+        }
+    }
+    set &= sf->mask;
+    sig_irq_restore(flags);
+    return set;
+}
+
+/** Readable while a signal of the mask is pending for the poller, or for the
+ * thread it polls for (`poll_for`); its queue is that one's process's signalfd
+ * queue, which every signal sent and every change of a mask wakes, as Linux
+ * 6.12.115's `signalfd_poll` waits on `signalfd_wqh` (fs/signalfd.c:51-65). */
 static short sigfd_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
     struct sigfd *sf = (struct sigfd *)e->priv;
+    const struct poll_for *whom = current_proc->poll_for;
 
     if (wq) {
-        *wq = &current_proc->tg->sigfd;
+        *wq = whom ? &whom->tg->sigfd : &current_proc->tg->sigfd;
     }
-    return (short)(sigfd_pending(sf) ? (events & POLLIN) : 0);
+    return (short)((whom ? sigfd_pending_for(sf, whom) : sigfd_pending(sf)) ? (events & POLLIN)
+                                                                            : 0);
 }
 
 /** Free the signalfd's record when its last descriptor closes: no call is on it

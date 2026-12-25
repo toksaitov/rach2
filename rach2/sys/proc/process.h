@@ -361,6 +361,10 @@ struct process {
      * mask, as Linux's real_blocked; 0 otherwise. A signal it holds is not
      * fatal at its post (`sig_fatal_now`). */
     uint64_t sig_real_blocked;
+    /* In a kernel thread that polls for another thread, that thread, whose
+     * signals a poll of a signalfd asks for (`struct poll_for`); NULL in a
+     * thread that polls for itself. Read and written by the thread alone. */
+    const struct poll_for *poll_for;
     /* Set once the thread has begun to end, after its exit event, as Linux's
      * PF_EXITING: no signal sent to its process picks it to take it
      * (`sig_wants`), and no signal sent to it alone begins its process's end

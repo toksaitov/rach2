@@ -25,6 +25,7 @@
         {"assertion_id": "files", "checks": "a vectored write, a sync, and fixed and ordinary reads and writes move the file's bytes, through a registered file whose name and descriptor are gone; an eventfd counts the completions; a buffer table with a bad entry is refused whole, and a registered buffer whose map is gone completes with EFAULT", "source": "scenario"},
         {"assertion_id": "probe", "checks": "the probe refuses a nonzero reserved field and marks the operations that are there", "source": "scenario"},
         {"assertion_id": "asynchronous", "checks": "a poll stays pending after the call returns and completes once the pipe is readable; another is cancelled after its descriptor is closed; a timeout completes with ETIME", "source": "scenario"},
+        {"assertion_id": "signals", "checks": "a poll of a signalfd waits, completes for a signal of its submitter's process, of its thread, and behind an epoll set, and not for one of another process that has the descriptor; a poll of a timerfd completes as the timer expires", "source": "scenario"},
         {"assertion_id": "exit", "checks": "a request pending when its submitter exits completes with ECANCELED on the ring another process holds", "source": "scenario"},
         {"assertion_id": "wait-timeout", "checks": "a wait with a timeout of its own ends with ETIME and leaves the completion queue empty", "source": "scenario"},
         {"assertion_id": "memory", "checks": "rings of the greatest depth are made until ENOMEM, and one is made again once they are closed", "source": "scenario"},
