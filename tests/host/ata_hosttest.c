@@ -286,9 +286,9 @@ static uint64_t cmd_lba;
 static uint32_t sectors_left;
 static int cmd_write;
 static int bm_active, bm_intr, bm_error;
-/* The bus master notes the interrupt of a DMA only once its status is read
-   after the drive's end, and that it is due: a read of the status register
-   before then takes the request back. */
+/* The bus master notes the interrupt of a DMA only once its status has been
+   read twice after the drive's end, and the reads left until then: a read of
+   the status register before then takes the request back. */
 static int intr_late, intr_due;
 /* The drive's volatile image, and the media, which a flush makes equal. */
 static uint8_t disk[SECTORS][SECTOR];
@@ -409,7 +409,7 @@ static void model_advance(void)
         phase = IDLE;
         bm_active = 0;
         bm_intr = !intr_late;
-        intr_due = intr_late;
+        intr_due = intr_late ? 2 : 0;
         bm_error = bm_fails;
         break;
     default:
@@ -427,8 +427,8 @@ static void model_advance(void)
  * with -1 it never does. The alternate status reads the status uncounted, but
  * moves such a DMA on too, the bus master's status gives its active and
  * interrupt bits, and a task-file register reads back what was written. An
- * interrupt that is due (`intr_late`) is lost by a status read and noted by a
- * read of the bus master's status, which does not show it yet.
+ * interrupt that is due (`intr_late`) is lost by a status read and noted by the
+ * second read of the bus master's status, which does not show it yet.
  */
 static uint8_t model_in8(uint16_t port)
 {
@@ -457,8 +457,9 @@ static uint8_t model_in8(uint16_t port)
     if (port == BM + 2) {
         uint8_t status = (uint8_t)((bm_active ? 1 : 0) | (bm_error ? 2 : 0) | (bm_intr ? 4 : 0));
 
-        bm_intr |= intr_due;
-        intr_due = 0;
+        if (intr_due != 0 && --intr_due == 0) {
+            bm_intr = 1;
+        }
         return status;
     }
     if (port >= IO && port < IO + 8) {
@@ -1590,8 +1591,22 @@ static void read_as_it_ends(void)
     polled_read_while_owner_sleeps();
 }
 
+/** The drive ends the owner's DMA just before the interrupt of an older command
+ * of the data port, held while interrupts were off, is handled. */
+static void interrupted_as_it_ends(void)
+{
+    isr_params_t params;
+
+    k_memset(&params, 0, sizeof(params));
+    params.vector = ATA_VECTOR_BASE + ATA_IRQ_PRIMARY;
+    model_advance();
+    ata_irq(&params);
+    sleeper_looks();
+}
+
 /** Check that no look at a DMA takes the drive's interrupt back before the bus
- * master has noted it, the owner's, asleep or polling, or another caller's. */
+ * master has noted it, the owner's, asleep or polling, another caller's or an
+ * older interrupt's. */
 static void late_interrupt_rows(struct ata_drive *d)
 {
     int rc;
@@ -1612,6 +1627,14 @@ static void late_interrupt_rows(struct ata_drive *d)
     CHECK(rc == 0 && sector_is(owner_buf + 3 * SECTOR, 103) && polled_rc == 0 &&
               sector_is(polled_buf, 200),
           "and so is one that a page fault looks at then, and its read");
+
+    model_reset(2);
+    dma_on_reads = 0;
+    intr_late = 1;
+    on_sleep = interrupted_as_it_ends;
+    rc = ata_read(&d->dev, 100, 4, owner_buf);
+    CHECK(rc == 0 && sector_is(owner_buf + 3 * SECTOR, 103),
+          "and one that the interrupt of an older command meets then");
 
     model_reset(2);
     intr_late = 1;
@@ -1807,9 +1830,9 @@ int main(void)
     CHECK(polls - before == ATA_POLL_PLAIN + ATA_POLL_LIMIT + 1,
           "the polled wait for the DMA's end looks at the drive its plain reads and its rounds, "
           "after the look for the idle drive, with no spin before them");
-    CHECK(status_reads == 2,
+    CHECK(status_reads == 1,
           "and reads the status register, which takes the drive's interrupt back, only for the "
-          "idle drive and for the record");
+          "idle drive before the command, and not for the record");
     CHECK(records == 2 && resets == 1, "a polled wait that gives up records it, and the reset");
 
     model_reset(2);

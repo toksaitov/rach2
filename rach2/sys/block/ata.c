@@ -263,7 +263,7 @@ struct ata_channel {
     wait_queue_t wq;         /* sleepers waiting for the drive's status */
     volatile uint32_t ticks; /* counted by ata_tick, the sleeping wait's clock */
     uint32_t seen;           /* `kernel_ticks` when `ata_tick` last counted `ticks` */
-    uint32_t irqs;           /* interrupts that read the status on this channel */
+    uint32_t irqs;           /* interrupts that looked at the drive on this channel */
     int owner;               /* 1 while a caller owns the channel */
     int sleepers;            /* callers asleep for a command, for the tick's count */
     uint32_t sleep_from;     /* `ata_clock` when `sleepers` last rose from 0 */
@@ -663,11 +663,12 @@ static void ata_pause(void)
  * `disk_waits` (proc/process.h), and a polled wait where it is not, whose
  * reads past the first few hundred are each preceded by a pause off the
  * device. A polled wait that gives up says so, since the caller's answer
- * to it may be a panic with no record of its own. A caller that holds the
- * channel's lock (`held`), a data port sequence, polls under it with
- * interrupts off, for its own command's sectors and end, or for the idle
- * drive when `ata_lock_idle` has run out of tries; any other reads the
- * status under the lock, taken for each read, and sleeps without it.
+ * to it may be a panic with no record of its own, with the status of the
+ * control block, since another's DMA may be about to end. A caller that holds
+ * the channel's lock (`held`), a data port sequence, polls under it with
+ * interrupts off, for its own command's sectors and end, or for the idle drive
+ * when `ata_lock_idle` has run out of tries; any other reads the status under
+ * the lock, taken for each read, and sleeps without it.
  */
 static int ata_wait_spun(struct ata_channel *ch, int want, int held, int spins)
 {
@@ -696,7 +697,7 @@ static int ata_wait_spun(struct ata_channel *ch, int want, int held, int spins)
         if (!held) {
             flags = spin_lock_irqsave(&ch->lock);
         }
-        status = (unsigned)ata_io->in8(ch->io + ATA_REG_STATUS);
+        status = (unsigned)ata_io->in8(ch->ctrl);
         bm = ch->bm ? (unsigned)ata_io->in8(ch->bm + ATA_BM_STATUS) : 0u;
         if (!held) {
             spin_unlock_irqrestore(&ch->lock, flags);
@@ -875,16 +876,19 @@ static int ata_lock_idle(struct ata_channel *ch, uint32_t *flags)
  * The channel's interrupt, which runs as libata's `__ata_sff_interrupt` runs
  * under the host's lock alone (drivers/ata/libata-sff.c:1461-1471): reading the
  * status register clears the drive's interrupt request, and the sleepers
- * re-read it themselves. The status is read only when the channel's lock is
- * free: a holder is reading it already, in a data port sequence that may last
- * seconds, and the interrupt does not wait for that.
+ * re-read it themselves. The interrupt may be an older command's, held while
+ * interrupts were off, so during a DMA the register is left alone until the bus
+ * master has noted the end (`ata_look`). The status is read only when the
+ * channel's lock is free: a holder is reading it already, in a data port
+ * sequence that may last seconds, and the interrupt does not wait for that.
  */
 static void ata_irq(isr_params_t *params)
 {
     struct ata_channel *ch = &channels[params->vector == ATA_VECTOR_BASE + ATA_IRQ_PRIMARY ? 0 : 1];
+    uint8_t bm;
 
     if (spin_trylock(&ch->lock)) {
-        ata_io->in8(ch->io + ATA_REG_STATUS);
+        (void)ata_look(ch, &bm);
         ch->irqs++;
         spin_unlock(&ch->lock);
     }
