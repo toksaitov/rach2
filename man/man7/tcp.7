@@ -1,4 +1,4 @@
-.Dd December 20, 2026
+.Dd December 25, 2026
 .Dt TCP 7
 .Os
 .Sh NAME
@@ -178,6 +178,35 @@ data after them (RFC 6675); without them it sends again one segment for
 each partial acknowledgement (RFC 6582).
 A timeout forgets the ranges, since the peer may drop what it reported,
 and sends again from the oldest unacknowledged byte.
+.Ss Urgent data
+The last byte of a send with
+.Dv MSG_OOB
+is urgent, as on Linux, which has one such byte at a time: until it is
+acknowledged, each segment that starts before it carries a pointer to the
+byte after it, and nothing is held for Nagle's algorithm or a cork.
+The byte keeps its place in the stream, the mark, which
+.Dv SIOCATMARK
+finds
+.Pq Xr ioctl 2 .
+.Pp
+At the peer the pointer sends
+.Dv SIGURG
+to the socket's owner
+.Pq Dv F_SETOWN , Xr fcntl 2
+as it arrives, before the byte does when a closed window holds that back.
+Once the byte has come,
+.Xr poll 2
+reports
+.Dv POLLPRI ,
+and a receive with
+.Dv MSG_OOB
+takes it.
+A receive ends before the mark, and the next one passes over the byte;
+.Dv SO_OOBINLINE
+.Pq Xr setsockopt 2
+has it read as part of the stream instead.
+A later urgent byte takes the place of one not yet read, which is then
+data as any other.
 .Ss Keepalive
 A connection with
 .Dv SO_KEEPALIVE
@@ -493,7 +522,7 @@ reads a connection's queues as on Linux:
 .Dv FIONREAD ,
 or
 .Dv SIOCINQ ,
-the unread bytes received in order;
+the unread bytes received in order, up to an urgent byte;
 .Dv TIOCOUTQ ,
 or
 .Dv SIOCOUTQ ,
@@ -501,7 +530,7 @@ the bytes written and not yet acknowledged;
 .Dv SIOCOUTQNSD ,
 those not yet sent; and
 .Dv SIOCATMARK ,
-always 0, since no urgent data is kept.
+whether the next byte is the urgent one.
 A listening socket fails them with
 .Er EINVAL .
 .Ss Errors
@@ -525,9 +554,12 @@ acknowledgement, as when its local address is gone.
 .Sh SEE ALSO
 .Xr accept 2 ,
 .Xr connect 2 ,
+.Xr fcntl 2 ,
 .Xr getsockopt 2 ,
 .Xr ioctl 2 ,
 .Xr listen 2 ,
+.Xr recv 2 ,
+.Xr send 2 ,
 .Xr setsockopt 2 ,
 .Xr socket 2 ,
 .Xr proc 5 ,
@@ -537,4 +569,4 @@ RFC 9293, the protocol; RFC 896 and RFC 1122, section 4.2.3.4, Nagle's
 algorithm; RFC 1122, section 4.2.3.6, keepalive; RFC 2018, selective
 acknowledgement; RFC 5681, congestion control; RFC 6582, NewReno; RFC
 6675, loss recovery with SACK; RFC 4821, packetization layer path MTU
-discovery; RFC 5482, the user timeout.
+discovery; RFC 5482, the user timeout; RFC 6093, urgent data.
