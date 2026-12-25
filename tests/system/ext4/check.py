@@ -198,7 +198,7 @@ TURNS, EACH = 5, 240
 # What the cut of each two turns of FS-pulled, one of either system, leaves for
 # the next one, by cases.py's names, with the load that it falls in; and the
 # cuts of each turn that are judged and thrown away beside it.
-PULLED = (("commit", OPS), ("orphan", OPS), ("half", "cut.load=half"),
+PULLED = (("commit", "cut.load=rest"), ("orphan", OPS), ("half", "cut.load=half"),
           ("revoke", "cut.load=revoke"), ("place", OPS))
 PULLED_CUTS = 60
 # How often a case is run whose log does not show what it forces.
@@ -559,12 +559,35 @@ def written(img, history, fault=None):
             if img[b * vol.bsize:(b + 1) * vol.bsize] != data}
 
 
+def unwritten(img, reader, inodes, owed):
+    """The blocks that files of `inodes` were given and that nothing wrote, by
+    maps which the replay, whose volume `reader` reads and which writes the
+    blocks `owed`, brings to the volume `img`. They hold a removed file's bytes
+    on the disk, and must read as zeros."""
+    out = set()
+    for ino in inodes:
+        _, size, _, ptrs, _, _ = reader.inode(ino)
+        if not isinstance(ptrs, volume.Extents):
+            continue
+        own, at = [], reader.place(ino) + 40
+        runs = reader.runs(ptrs, own)
+        if img[at:at + 60] == reader.img[at:at + 60] and not set(own) & set(owed):
+            continue
+        for first, start, length, fresh in runs:
+            for n in range(first, first + length if fresh else first):
+                if n * reader.vol.bsize < size and any(reader.block(start + n - first)):
+                    out.add(start + n - first)
+    return out
+
+
 def pull(work, how, state, seed, target):
     """Choose a cut of the run in `work` that leaves `state`, judge it, and
-    make the volume it leaves at `target`. Return its files and links, each
-    (size, digest) by its path, and what the cut is in words; or None where the
-    log has no such cut."""
+    make the volume it leaves at `target`. In the state commit the journal of a
+    volume with extents also has a file with blocks that nothing wrote. Return
+    the volume's files and links, each (size, digest) by its path, and what the
+    cut is in words; or None where the log has no such cut."""
     run = cuts.Run(work, seed)
+    given = state == "commit" and run.vol.incompat & volume.EXTENTS
     for c, f, kept in run.check.left(state, random.Random(seed)):
         judge_ = cuts.Judge(run, os.path.join(work, "part.0"),
                             cuts.How(None if how["replay"] == "model" else how["replay"],
@@ -585,13 +608,17 @@ def pull(work, how, state, seed, target):
                 judge_.image.write(k)
             owed = written(judge_.image.map, run.history)
             saved = held & (set(written(judge_.image.map, run.history, "revoke")) - set(owed))
-            if saved if state == "revoke" else owed:
+            fresh = unwritten(judge_.image.map, reader,
+                              {file[0] for file in found.values()}, owed)
+            if saved if state == "revoke" else fresh if given else owed:
                 shutil.copyfile(judge_.image.path, target)
                 last = run.history.txs[run.history.last(f, kept)].seq
                 return {p: file[1:3] for p, file in found.items()}, \
                     "%s: transactions %d to %d to replay, %d blocks not in their places, %d of " \
-                    "files that a revoke keeps, %d of %d writes since the flush kept" \
-                    % (state, run.check.tail(c), last, len(owed), len(saved), len(kept), c - f - 1)
+                    "files that a revoke keeps, %d given to files and not written, %d of %d " \
+                    "writes since the flush kept" \
+                    % (state, run.check.tail(c), last, len(owed), len(saved), len(fresh),
+                       len(kept), c - f - 1)
         finally:
             judge_.close()
     return None
