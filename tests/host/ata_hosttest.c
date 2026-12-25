@@ -297,6 +297,7 @@ static uint32_t dma_writes, flushes, pio_write_sectors;
 static int masked_at_dma_cmd, masked_at_start, masked_at_pio_cmd, masked_at_last_data;
 static int resets;         /* the software resets the driver made */
 static int dma_fails;      /* the running DMA ends in ERR */
+static int pio_fails;      /* the next PIO read ends in ERR with no data */
 static int error_pending;  /* ERR shows in the status until the next command */
 static int drive_at_flush; /* the drive register's value at the last flush */
 /* What runs once while the owner sleeps, as the other process, and the
@@ -332,7 +333,8 @@ static uint8_t model_status(void)
 /**
  * Move a busy phase on, as the drive completes its work.
  *
- * A PIO read goes to its data phase, a PIO write to its next sector or to
+ * A PIO read goes to its data phase, or to idle with ERR when `pio_fails`,
+ * which it clears, a PIO write to its next sector or to
  * idle, and a flush or a DMA to idle. A flush copies the volatile image to
  * the durable media unless `flush_fails`; only a flush does. A DMA moves its
  * sectors between the image and the channel's bounce buffer unless
@@ -346,7 +348,9 @@ static void model_advance(void)
 
     switch (phase) {
     case PIO_READ_BUSY:
-        phase = PIO_READ_DRQ;
+        error_pending = pio_fails;
+        phase = pio_fails ? IDLE : PIO_READ_DRQ;
+        pio_fails = 0;
         break;
     case PIO_WRITE_BUSY:
         phase = sectors_left ? PIO_WRITE_DRQ : IDLE;
@@ -770,6 +774,7 @@ static void model_reset(int answer)
     dma_writes = flushes = pio_write_sectors = 0;
     masked_at_dma_cmd = masked_at_start = masked_at_pio_cmd = masked_at_last_data = -1;
     dma_fails = 0;
+    pio_fails = 0;
     resets = 0;
     flush_fails = 0;
     error_pending = 0;
@@ -1364,6 +1369,57 @@ static void failed_flush_rows(struct ata_drive *d)
     CHECK(rc == 0, "and the next flush succeeds");
 }
 
+/** The other process: a page fault's read that the drive fails, once the
+ *  owner's command has ended, which leaves ERR in the status. */
+static void failed_read_while_owner_sleeps(void)
+{
+    pio_fails = 1;
+    polled_read_while_owner_sleeps();
+}
+
+/** The same, and a second read after it that finds ERR in the idle drive and
+ *  fails too. */
+static void failed_reads_while_owner_sleeps(void)
+{
+    failed_read_while_owner_sleeps();
+    failed_read_while_owner_sleeps();
+}
+
+/**
+ * Check that a command that ended well is the owner's success although a
+ * polled read that ran before the owner woke failed, whose ERR the owner finds
+ * in the drive, and that a command that failed is the owner's failure all the
+ * same.
+ */
+static void failed_read_rows(struct ata_drive *d)
+{
+    int rc;
+
+    model_reset(2);
+    dma_on_reads = 0;
+    on_sleep = failed_read_while_owner_sleeps;
+    polled_rc = 0;
+    rc = ata_read(&d->dev, 100, 8, owner_buf);
+    CHECK(rc == 0 && sector_is(owner_buf, 100) && sector_is(owner_buf + 7 * SECTOR, 107),
+          "the owner's DMA read returns its sectors although a polled read after it failed");
+    CHECK(polled_rc == -EIO && error_pending && resets == 0,
+          "and the polled read reports its own failure");
+
+    model_reset(2);
+    on_sleep = failed_reads_while_owner_sleeps;
+    polled_rc = 0;
+    rc = ata_flush_now(&d->dev);
+    CHECK(rc == 0 && polled_rc == -EIO,
+          "a flush is reported done although two polled reads after it failed");
+
+    model_reset(2);
+    dma_on_reads = 0;
+    dma_fails = 1;
+    on_sleep = failed_reads_while_owner_sleeps;
+    rc = ata_read(&d->dev, 100, 8, owner_buf);
+    CHECK(rc == -EIO && polled_rc == -EIO, "a failed DMA read before them is reported failed");
+}
+
 /** Run the rows that follow the numbered ones of `main`, in order. */
 static void later_rows(struct ata_drive *d)
 {
@@ -1371,6 +1427,7 @@ static void later_rows(struct ata_drive *d)
     wait_bound_rows(d);
     give_up_rows(d);
     failed_flush_rows(d);
+    failed_read_rows(d);
     wait_tick_rows(d);
     write_rate_rows(d);
     durability_rows(d);
@@ -1409,7 +1466,8 @@ static void later_rows(struct ata_drive *d)
  *    three of them counted by one call, are four in `disk-wait-ticks`.
  *
  * Then the rows of IDENTIFY, of the sleeping wait's bound, of a command
- * given up, of a failed flush, of the write rate and of durability, of the
+ * given up, of a failed flush, of a polled read that failed after the owner's
+ * command, of the write rate and of durability, of the
  * paths that find the channel's lock held, and of the interrupt's
  * registration.
  */

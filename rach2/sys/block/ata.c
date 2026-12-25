@@ -239,8 +239,8 @@ void ata_set_io(const struct ata_io *ops)
 
 /*
  * `lock` covers the channel's registers, command and control block and bus
- * master alike, and `owner`, `sleepers`, `sleep_from`, `error_seen`,
- * `ticks`, `seen` and `irqs`; the descriptor and the bounce buffer are the
+ * master alike, and `owner`, `sleepers`, `sleep_from`, `end`, `ticks`,
+ * `seen` and `irqs`; the descriptor and the bounce buffer are the
  * owner's. It comes before any wait queue's lock, as proc/Readme.md's row
  * 10 puts a device's spinlock before row 11's, and is never taken under
  * one: `wq_wait` tests a sleeper's condition after it lets its queue's lock
@@ -260,14 +260,21 @@ struct ata_channel {
     int owner;               /* 1 while a caller owns the channel */
     int sleepers;            /* callers asleep for a command, for the tick's count */
     uint32_t sleep_from;     /* `ata_clock` when `sleepers` last rose from 0 */
-    int error_seen; /* a caller without the channel found ERR or DF, which are the owner's */
-    uint16_t bm;    /* the bus master's first port, or 0 for none */
+    int end;                 /* how the owner's last command ended (`ATA_END_`) */
+    uint16_t bm;             /* the bus master's first port, or 0 for none */
     /* The descriptor, aligned to its size, and the bounce buffer, aligned
        to its own so it lies in one 64 KiB region; both in the image's .bss,
        below 4 GiB, and the controller is given `virt_to_phys` of each. */
     struct ata_prd prd __attribute__((aligned(8)));
     uint8_t bounce[ATA_BOUNCE_BYTES] __attribute__((aligned(ATA_BOUNCE_ALIGN)));
 };
+
+/* What the first look at the idle drive after the owner's command found: none
+   yet, or that it ended well, or with ERR or DF. The bits a later look finds
+   may be those of a command that a caller without the channel ran since. */
+#define ATA_END_NONE   0
+#define ATA_END_GOOD   1
+#define ATA_END_FAILED 2
 
 /* A sleeping wait: the channel, what the status must show (`ATA_WANT_`),
    the channel's clock (`ata_clock`) when the wait began, and its answer, 0
@@ -280,12 +287,13 @@ struct ata_wait {
 };
 
 /* What a wait is for: the drive not busy; ready, not busy with no data
-   pending; with a sector to move; or idle, with no command in any phase
-   (`ata_status_done`). */
+   pending; with a sector to move; idle, with no command in any phase; or at
+   the end of the owner's command (`ata_status_done`). */
 #define ATA_WANT_NOT_BUSY 0
 #define ATA_WANT_READY    1
 #define ATA_WANT_DATA     2
 #define ATA_WANT_IDLE     3
+#define ATA_WANT_END      4
 
 struct ata_drive {
     struct ata_channel *channel;
@@ -352,14 +360,16 @@ static void ata_settle(const struct ata_channel *ch)
  * A wait for idle ends only with no command in any phase: a drive in a data
  * phase, PIO or DMA, shows DRQ with BSY clear, and a command written to it
  * then is ignored or, worse, answered with the other command's data. The
- * error bits an idle drive shows are the owner's command's, so they do not
- * fail that wait; they are noted in `error_seen` for the owner, since the
- * command written next clears them. The channel's lock is held, but at the
- * probe.
+ * error bits an idle drive shows do not fail that wait: the first look after
+ * the owner's command notes them in `end` for the owner, since the command
+ * written next clears them and may leave its own. A wait for the owner's end
+ * answers what that look noted, or is that look. The channel's lock is held,
+ * but at the probe.
  */
 static int ata_status_done(struct ata_channel *ch, int want, int *rc)
 {
     uint8_t status = ata_io->in8(ch->io + ATA_REG_STATUS);
+    int failed = (status & (ATA_SR_ERR | ATA_SR_DF)) != 0;
 
     block_count_poll();
     if (status & ATA_SR_BSY) {
@@ -369,17 +379,17 @@ static int ata_status_done(struct ata_channel *ch, int want, int *rc)
         *rc = 0;
         return 1;
     }
-    if (want == ATA_WANT_IDLE) {
-        if (status & ATA_SR_DRQ) {
+    if (want == ATA_WANT_IDLE || want == ATA_WANT_END) {
+        if ((status & ATA_SR_DRQ) && !(failed && want == ATA_WANT_END)) {
             return 0;
         }
-        if (status & (ATA_SR_ERR | ATA_SR_DF)) {
-            ch->error_seen = 1;
+        if (ch->end == ATA_END_NONE) {
+            ch->end = failed ? ATA_END_FAILED : ATA_END_GOOD;
         }
-        *rc = 0;
+        *rc = want == ATA_WANT_END && ch->end == ATA_END_FAILED ? -EIO : 0;
         return 1;
     }
-    if (status & (ATA_SR_ERR | ATA_SR_DF)) {
+    if (failed) {
         *rc = -EIO;
         return 1;
     }
@@ -676,7 +686,7 @@ static int ata_wait_for(struct ata_channel *ch, int want, int held)
  * `-EIO`. */
 static int ata_wait_irq(struct ata_channel *ch)
 {
-    return ata_wait_spun(ch, ATA_WANT_READY, 0, 0);
+    return ata_wait_spun(ch, ATA_WANT_END, 0, 0);
 }
 
 /** Wait until the drive is not busy; only a drive that never answers is
@@ -698,8 +708,8 @@ static int ata_wait_not_busy(struct ata_channel *ch, int held)
  * running, never issued and waiting for its engine.
  *
  * An idle drive showing ERR or DF ends this wait with success: those bits
- * belong to the owner's command, and they are recorded for it rather than
- * answered here.
+ * belong to the command before, and when that was the owner's they are
+ * recorded for it (`end`) rather than answered here.
  */
 static int ata_wait_idle(struct ata_channel *ch, int held)
 {
@@ -874,12 +884,12 @@ void ata_tick(void)
  * channel's lock held since the owner woke: 0, or `-EIO`, with a command that
  * failed ended (`ata_give_up`). A caller without the channel may have run a
  * command of its own while the owner slept, which cleared the error bits of
- * this one, so an error that it saw first (`error_seen`, clear when this
- * command was issued) is this command's failure.
+ * this one or left its own, so the wait goes by the first look since this
+ * command was issued (`end`), whoever made it.
  */
 static int ata_owner_end(struct ata_channel *ch, int rc)
 {
-    return rc != 0 || ch->error_seen ? ata_give_up(ch, 1) : 0;
+    return rc != 0 ? ata_give_up(ch, 1) : 0;
 }
 
 /**
@@ -969,7 +979,7 @@ static int ata_dma_transfer(struct ata_drive *d, uint64_t lba, uint32_t count, c
     ata_io->out8(ch->bm + ATA_BM_STATUS, ATA_BM_ERROR | ATA_BM_INTR);
     ata_io->out32(ch->bm + ATA_BM_PRD, (uint32_t)virt_to_phys(&ch->prd));
     ata_io->out8(ch->bm + ATA_BM_CMD, write ? 0 : ATA_BM_READ);
-    ch->error_seen = 0;
+    ch->end = ATA_END_NONE;
     if (!ata_command(ch, ata_program(d, lba, count, write, 1))) {
         spin_unlock_irqrestore(&ch->lock, flags);
         return write ? -EPERM : -EIO;
@@ -1104,7 +1114,7 @@ static int ata_flush_on(struct ata_drive *d, int owned)
         if (ata_lock_idle(ch, &flags) != 0) {
             return ata_give_up(ch, 0);
         }
-        ch->error_seen = 0;
+        ch->end = ATA_END_NONE;
         rc = ata_flush_issue(d);
         ata_unlock(ch, flags);
         if (rc != 0) {
