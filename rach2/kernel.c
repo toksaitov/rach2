@@ -2467,7 +2467,8 @@ static void shutdown_others(uint64_t deadline)
  * mount(2) prepares an unmount. Either is done with scheduling still on, since
  * another process may hold a lock or a buffer the unmount needs, or be a writer
  * it waits for, and only that process can let it go: a shutdown that waited for
- * it with scheduling off would wait for ever on an idle machine.
+ * it with scheduling off would wait for ever on an idle machine. The caller has
+ * it on: reboot(2) does, and the debug shell turns it on (`shell_shutdown`).
  *
  * A KRFFS root on a disk is then flushed and its dirty-mount flag cleared
  * (`krffs_disk_mark_clean`), with scheduling on for the same reason and its
@@ -4398,13 +4399,42 @@ static void shell_write(const char *args)
 }
 
 /**
+ * Begin a stretch of the debug shell that runs as a system call does: with the
+ * scheduler on, which the shell runs without, and marked as in a call, so that
+ * the tick does not switch away from it (`sched_preempt`). The program the
+ * shell ran last may have ended while a kernel thread, the flusher above all,
+ * was in the middle of a disk write; the thread holds the blocks it writes
+ * until it runs again, and what the shell does may wait for them.
+ */
+static void shell_call_begin(void)
+{
+    current_proc->in_syscall = 1;
+    sched_enable();
+}
+
+/** End the stretch that `shell_call_begin` began. */
+static void shell_call_end(void)
+{
+    sched_disable();
+    current_proc->in_syscall = 0;
+}
+
+/** Stop the machine from the debug shell as reboot(2) stops it. */
+static void shell_shutdown(int how)
+{
+    shell_call_begin();
+    kernel_shutdown(how);
+}
+
+/**
  * Run one line `cmd` of the debug shell: the commands `help` lists, the
  * audio commands `audio_debug_handle_command` takes, and `poweroff` and
  * `reboot`, which `help` does not list. An empty line does nothing.
  *
  * The file commands go through the VFS under the locks of a system call, since
- * a program that is asleep may hold a file while the shell runs. `write`
- * replaces the file's contents. `mv` and `write` end their first argument at
+ * a program that is asleep may hold a file while the shell runs, and those that
+ * change a volume run as one (`shell_call_begin`). `write` replaces the file's
+ * contents. `mv` and `write` end their first argument at
  * the first space, and `exec` splits its line at spaces and tabs into at most
  * fifteen arguments.
  * `netbad` pings 10.0.2.99, an address on QEMU's user network that does not
@@ -4576,13 +4606,21 @@ static void process_command(const char *cmd)
             }
         }
     } else if (str_starts_with(cmd, "touch ")) {
+        shell_call_begin();
         shell_touch(cmd + 6);
+        shell_call_end();
     } else if (str_starts_with(cmd, "rm ")) {
+        shell_call_begin();
         shell_rm(cmd + 3);
+        shell_call_end();
     } else if (str_starts_with(cmd, "mv ")) {
+        shell_call_begin();
         shell_mv(cmd + 3);
+        shell_call_end();
     } else if (str_starts_with(cmd, "write ")) {
+        shell_call_begin();
         shell_write(cmd + 6);
+        shell_call_end();
     } else if (str_equal(cmd, "test")) {
         check_timing();
     } else if (str_equal(cmd, "clear")) {
@@ -4618,11 +4656,11 @@ static void process_command(const char *cmd)
     } else if (str_starts_with(cmd, "lockup ")) {
         shell_lockup(cmd + 7);
     } else if (str_equal(cmd, "halt")) {
-        kernel_shutdown(POWER_HALT);
+        shell_shutdown(POWER_HALT);
     } else if (str_equal(cmd, "poweroff")) {
-        kernel_shutdown(POWER_OFF);
+        shell_shutdown(POWER_OFF);
     } else if (str_equal(cmd, "reboot")) {
-        kernel_shutdown(POWER_RESTART);
+        shell_shutdown(POWER_RESTART);
     } else if (str_equal(cmd, "usermode")) {
         console_puts("Testing user mode (ring 3) transition...");
         console_puts("Expected: the payload's greeting, then this shell again.");
