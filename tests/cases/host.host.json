@@ -596,6 +596,11 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "fuse_cache",
+          "checks": "tests/host/fuse_cache_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "futex",
           "checks": "tests/host/futex_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
           "source": "scenario"

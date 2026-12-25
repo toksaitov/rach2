@@ -922,7 +922,8 @@ static void named_changed(struct vfs_mount *mnt, struct fuse_node *n)
 /** Remove one name and detach a directory's held path on success. The
  * name leaves the cache before the request and again after it, so that no
  * lookup answered meanwhile keeps it; the directory's and the removed
- * node's attributes expire, and the names kept in a removed directory go. */
+ * node's attributes expire, and the names kept in a removed directory go,
+ * which may be all that held it. */
 static int remove_name(struct vfs_mount *mnt, struct fuse_node *dir, const char *name, uint32_t op)
 {
     struct fuse_args args = {0};
@@ -942,8 +943,10 @@ static int remove_name(struct vfs_mount *mnt, struct fuse_node *dir, const char 
     if (rc == 0 && op == FUSE_RMDIR) {
         n = find_dir(dir, name);
         if (n) {
+            fuse_hold(mnt, n);
             fuse_names_drop_dir(n);
             set_parent(mnt, n, NULL, NULL);
+            fuse_put(mnt, n);
         }
     }
     named_changed(mnt, victim);
