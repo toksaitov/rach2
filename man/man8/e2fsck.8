@@ -75,6 +75,22 @@ are mutually exclusive.
 Without one of these modes,
 .Nm
 requires a terminal for interactive repairs.
+.Pp
+On a volume with
+.Ql metadata_csum ,
+a power cut in the middle of the superblock's write can leave a wrong
+checksum on a superblock that is right.
+.Nm
+takes such a superblock when the group descriptors, the root's inode and the
+first backup agree with it, or on a volume of one group, which has no backup,
+the size of the device, gives it its checksum again and checks the whole
+volume, with
+.Fl p
+too:
+.Dl Superblock checksum is wrong, as after a write of it that was cut short.
+Without this port's patch
+.Fl p
+ends with status 8 there, and the other modes go on from a backup.
 .Ss Use by recovery programs
 When the boot line includes
 .Ql rach2.fsck ,

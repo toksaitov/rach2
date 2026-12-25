@@ -1,0 +1,186 @@
+e2fsck -p and a superblock whose write was cut short.
+
+The superblock of a volume with metadata_csum is 1024 bytes, with its
+checksum in the last word. A disk of 512-byte sectors writes it in two, and
+what a mount changes is in the first, so a power cut between them leaves a
+sound superblock with a wrong checksum. e2fsck tried the backups for it, but
+not with -p, which ended with status 8; a volume of one block group has none;
+and the backups lack the marks of the last mount, needs_recovery among them.
+
+reopen_torn_super opens the volume in spite of the checksum and holds the
+superblock against the descriptors of all groups and the root's inode, which
+have checksums of their own, and against the first sound backup, or for a
+volume of one group its device's size. When they agree, the superblock gets
+its checksum again, and the volume its replay and a full check. Otherwise all
+goes on as before.
+
+--- a/e2fsck/problem.c
++++ b/e2fsck/problem.c
+@@ -546,6 +546,11 @@
+ 	  N_("Orphan file (@i %i) size is not multiple of block size. Terminating orphan file recovery.\n"),
+ 	  PROMPT_NONE, 0 },
+ 
++	/* Superblock checksum is wrong, as a torn write of it leaves it */
++	{ PR_0_SB_TORN,
++	  N_("@S checksum is wrong, as after a write of it that was cut short.  "),
++	  PROMPT_FIX, PR_PREEN_OK, 0, 0, 0 },
++
+ 	/* Pass 1 errors */
+ 
+ 	/* Pass 1: Checking inodes, blocks, and sizes */
+--- a/e2fsck/problem.h
++++ b/e2fsck/problem.h
+@@ -300,6 +300,9 @@
+ /* Orphan file size isn't multiple of blocks size */
+ #define PR_0_ORPHAN_FILE_WRONG_SIZE		0x000055
+ 
++/* Superblock checksum is wrong, as a torn write of it leaves it */
++#define PR_0_SB_TORN				0x000056
++
+ /*
+  * Pass 1 errors
+  */
+--- a/e2fsck/unix.c
++++ b/e2fsck/unix.c
+@@ -1217,6 +1217,128 @@
+ 	return retval;
+ }
+ 
++/*
++ * Whether what nothing but mke2fs, tune2fs or a resize changes of the
++ * superblock of `fs` is the same in the first backup that can be read and has
++ * a right checksum.  A file system of one group has no backup: it must fill
++ * its device.
++ */
++static int super_like_backup(e2fsck_t ctx, ext2_filsys fs)
++{
++	struct ext2_super_block *sb = fs->super, *backup;
++	char	buf[SUPERBLOCK_SIZE];
++	int	backups = 0;
++	blk64_t	blocks;
++	dgrp_t	g;
++
++	backup = (struct ext2_super_block *) buf;
++	for (g = 1; g < fs->group_desc_count; g++) {
++		if (!ext2fs_bg_has_super(fs, g))
++			continue;
++		backups++;
++		if (io_channel_read_blk64(fs->io,
++					  ext2fs_group_first_block2(fs, g),
++					  -SUPERBLOCK_SIZE, buf) ||
++		    !ext2fs_superblock_csum_verify(fs, backup))
++			continue;
++#ifdef WORDS_BIGENDIAN
++		ext2fs_swap_super(backup);
++#endif
++#define SAME(x)	(sb->x == backup->x)
++		/* The kernel itself sets the features left out here. */
++		return SAME(s_magic) && SAME(s_rev_level) &&
++			SAME(s_inodes_count) && SAME(s_blocks_count) &&
++			SAME(s_blocks_count_hi) && SAME(s_first_data_block) &&
++			SAME(s_log_block_size) && SAME(s_log_cluster_size) &&
++			SAME(s_blocks_per_group) &&
++			SAME(s_clusters_per_group) &&
++			SAME(s_inodes_per_group) && SAME(s_first_ino) &&
++			SAME(s_inode_size) && SAME(s_desc_size) &&
++			SAME(s_reserved_gdt_blocks) && SAME(s_journal_inum) &&
++			SAME(s_checksum_seed) && SAME(s_checksum_type) &&
++			!((sb->s_feature_compat ^ backup->s_feature_compat) &
++			  ~EXT2_FEATURE_COMPAT_EXT_ATTR) &&
++			!((sb->s_feature_incompat ^
++			   backup->s_feature_incompat) &
++			  ~(EXT3_FEATURE_INCOMPAT_RECOVER |
++			    EXT3_FEATURE_INCOMPAT_EXTENTS)) &&
++			!((sb->s_feature_ro_compat ^
++			   backup->s_feature_ro_compat) &
++			  ~(EXT2_FEATURE_RO_COMPAT_LARGE_FILE |
++			    EXT4_FEATURE_RO_COMPAT_DIR_NLINK |
++			    EXT4_FEATURE_RO_COMPAT_ORPHAN_PRESENT)) &&
++			!memcmp(sb->s_uuid, backup->s_uuid,
++				sizeof(sb->s_uuid)) &&
++			!memcmp(sb->s_hash_seed, backup->s_hash_seed,
++				sizeof(sb->s_hash_seed));
++#undef SAME
++	}
++	return backups == 0 &&
++		ext2fs_get_device_size2(ctx->filesystem_name, fs->blocksize,
++					&blocks) == 0 &&
++		blocks == ext2fs_blocks_count(sb);
++}
++
++/*
++ * Whether the superblock of `fs`, opened in spite of its checksum, is sound:
++ * the descriptors of all groups lie where it says, name places inside the file
++ * system and have right checksums, which a UUID, a block size or a descriptor
++ * size that is not theirs would not give; so has the root's inode, for the
++ * size of an inode; the journal is in its own inode; and the backup agrees.
++ */
++static int super_is_sound(e2fsck_t ctx, ext2_filsys fs)
++{
++	struct ext2_inode	root;
++	dgrp_t			g;
++
++	if (!ext2fs_verify_csum_type(fs, fs->super) || ext2fs_check_desc(fs) ||
++	    (ext2fs_has_feature_journal(fs->super) &&
++	     fs->super->s_journal_inum != EXT2_JOURNAL_INO))
++		return 0;
++	for (g = 0; g < fs->group_desc_count; g++)
++		if (!ext2fs_group_desc_csum_verify(fs, g))
++			return 0;
++	return ext2fs_read_inode(fs, EXT2_ROOT_INO, &root) == 0 &&
++		super_like_backup(ctx, fs);
++}
++
++/*
++ * Open again a file system whose superblock has a wrong checksum, in *ret_fs.
++ *
++ * The superblock is 1024 bytes, two sectors of many disks, and its checksum,
++ * its last word, stands in the second.  What a mount changes is in the first,
++ * so a power cut between the two leaves every byte right but the checksum.
++ * Such a superblock gets its checksum again, and the file system a full check.
++ * The backups have none of the marks of the last mount, needs_recovery among
++ * them, and -p does not try them.
++ */
++static errcode_t reopen_torn_super(e2fsck_t ctx, int flags, io_manager io_ptr,
++				   ext2_filsys *ret_fs)
++{
++	struct problem_context pctx;
++
++	if (*ret_fs)
++		ext2fs_free(*ret_fs);
++	if (try_open_fs(ctx, flags | EXT2_FLAG_IGNORE_CSUM_ERRORS, io_ptr,
++			ret_fs) == 0) {
++		(*ret_fs)->flags &= ~EXT2_FLAG_IGNORE_CSUM_ERRORS;
++		clear_problem_context(&pctx);
++		ctx->fs = *ret_fs;
++		if (super_is_sound(ctx, *ret_fs) &&
++		    fix_problem(ctx, PR_0_SB_TORN, &pctx)) {
++			(*ret_fs)->flags |= EXT2_FLAG_MASTER_SB_ONLY |
++				EXT2_FLAG_SUPER_ONLY;
++			ext2fs_mark_super_dirty(*ret_fs);
++			(void) ext2fs_flush(*ret_fs);
++			ctx->options |= E2F_OPT_FORCE;
++		}
++		ctx->fs = NULL;
++	}
++	if (*ret_fs)
++		ext2fs_free(*ret_fs);
++	return try_open_fs(ctx, flags, io_ptr, ret_fs);
++}
++
+ static const char *my_ver_string = E2FSPROGS_VERSION;
+ static const char *my_ver_date = E2FSPROGS_DATE;
+ 
+@@ -1529,6 +1651,12 @@
+ 
+ 	ctx->openfs_flags = flags;
+ 	retval = try_open_fs(ctx, flags, io_ptr, &fs);
++	if (retval == EXT2_ET_SB_CSUM_INVALID && !ctx->superblock &&
++	    !(ctx->flags & E2F_FLAG_SB_SPECIFIED)) {
++		retval = reopen_torn_super(ctx, flags, io_ptr, &fs);
++		if (!retval)
++			exit_value |= FSCK_NONDESTRUCT;
++	}
+ 
+ 	if (!ctx->superblock && !(ctx->options & E2F_OPT_PREEN) &&
+ 	    !(ctx->flags & E2F_FLAG_SB_SPECIFIED) &&

@@ -57,6 +57,17 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Status: unreported.
 * Next: `super.c` on the branch master is that of 1.47.4 (the first entry); report it with that one.
 
+## e2fsck -p gives up on a superblock that a power cut tore
+
+* Project: e2fsprogs 1.47.4, as above; Ubuntu's 1.47.2 does the same.
+* Fails: a volume with `metadata_csum` on a disk of 512-byte sectors does not come back by itself after a power cut between the two sectors of its superblock. What a mount changes stands in the first, the checksum in the second, so the superblock is sound and its checksum wrong. Linux refuses the mount, `Found ext4 filesystem with invalid superblock checksum.  Run e2fsck?`, before it looks at the journal. `e2fsck -p`, which a distribution runs at the start, ends with `Superblock checksum does not match superblock while trying to open` and status 8, since it tries the backups only without `-p` (`e2fsck/unix.c:1533`). `e2fsck -y` goes on from a backup, and on a volume of one block group, which has none, it ends with status 8 too.
+* Found: 2026-12-25 on the testing PC, milestone 95, task #7023: tried by hand, since no power cut of the tests had fallen inside a block.
+* Reproduction: make an ext4 volume of 64 MiB and one of 300 with `mke2fs -t ext4`, change byte 1072 of each, in the time of its last write, and run `e2fsck -p` and `e2fsck -fy`; mount them on Linux.
+* Evidence: status 8 from `-p` on both, with a journal to replay and without, and from `-fy` on the smaller; Linux 6.18.67 refuses both. With the patch `-p` ends with status 1, the journal is replayed, and `e2fsck -fn` finds nothing. A superblock with one bit changed in the count of blocks, the sizes of a group, the journal's inode or the size of an inode or a descriptor is left alone, with status 8, as before.
+* Rach2: `torn-super.patch` of `vendor/e2fsprogs` mends the checksum when the superblock agrees with the checksummed descriptors of all groups, the root's inode and the first sound backup, or for a volume of one group the size of its device. The kernel refuses such a volume as Linux does, and init and bootctl send it to that e2fsck.
+* Status: unreported.
+* Next: look at `unix.c` on the branch master and through the list's archive, then report it to linux-ext4 with the steps.
+
 ## Linux's ext4 lists a block again when its last names go
 
 * Project: Linux 6.12.107, Debian's `linux-image-6.12.107+deb13-cloud-amd64-unsigned` 6.12.107-1, which `tests/kvm/guests/debian.txt` pins. The lines below are of 6.12.115.
