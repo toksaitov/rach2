@@ -76,6 +76,11 @@ int fuse_wb_settle(struct fuse_file *f)
     return rc != 0 ? rc : told;
 }
 
+int fuse_wb_untold(const struct fuse_node *n)
+{
+    return n->wb_fails != 0 && !n->wb_told;
+}
+
 int fuse_wb_sync(struct fuse_file *f)
 {
     struct fuse_node *n = f->node;

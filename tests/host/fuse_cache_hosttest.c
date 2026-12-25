@@ -26,7 +26,9 @@
  * writer, or invalidated by the daemon. A change of another page costs no
  * second READ. A write-back the daemon refuses is told once by the fsync of
  * each open handle, whatever inode number the daemon gives meanwhile, by that
- * of the next open when none has told it, and by the close.
+ * of the next open when none has told it, also once nothing else holds the
+ * file, unless it was removed, and by the close. A read past the last page that
+ * an index names keeps none of those bytes as pages of the file's start.
  */
 #include "fs/fuse/fusefs.h"
 #include "lib/kerrno.h"
@@ -755,6 +757,7 @@ static void end(void)
     CHECK(fuse_writeback(file, &writer, 1) == 0, "the write-back");
     fuse_wb_release(&writer);
     fuse_put(&mnt, file);
+    fuse_kept_drop(&fs);
     CHECK(!fuse_node_find(&fs, FILE_ID), "the file has gone");
 }
 
@@ -913,6 +916,74 @@ static void refused_write_back(void)
     end();
 }
 
+/** Have the daemon refuse a write-back of the file, whose name it gives for
+ * `seconds`, tell the failure by the close, and let the last hold go. */
+static void refused_and_closed(uint32_t seconds)
+{
+    begin(0);
+    fuse_put(&mnt, look_up(root, "f", FILE_ID, seconds));
+    refused_write(-EIO);
+    CHECK(fuse_writeback(file, &writer, 1) == -EIO && fuse_wb_report(file) == -EIO,
+          "the close tells the failure");
+    refusal = 0;
+    fuse_wb_release(&writer);
+    CHECK(file->attr.size == FUSE_PAGE, "the size a write gave");
+    fuse_put(&mnt, file);
+}
+
+/** Open the file again: the open has the failure to tell, once, and the size
+ * is the daemon's, which took none of the bytes. */
+static void told_again(const struct fuse_node *before)
+{
+    struct fuse_file later;
+
+    file = look_up(root, "f", FILE_ID, 0);
+    CHECK(file == before && file->attr.size == 0 && !file->pages,
+          "the file again, as the daemon has it");
+    k_memset(&later, 0, sizeof(later));
+    later.node = file;
+    fuse_wb_open(&later);
+    CHECK(fuse_wb_sync(&later) == -EIO && fuse_wb_sync(&later) == 0,
+          "a later open has the failure to tell");
+    fuse_put(&mnt, file);
+    now += 2 * SECOND;
+    CHECK(!look_up(root, "f", 0, 0) && !fuse_node_find(&fs, FILE_ID) && !fs.kept,
+          "and the file goes with the last hold");
+}
+
+/** A failure that a close alone has told stays for a later open when the time
+ * of the file's name is up, and when the name has none. A file that is removed
+ * meanwhile goes, though its name is not kept, and so does the one longest here
+ * once 256 others wait. */
+static void refused_then_expired(void)
+{
+    struct fuse_node *n;
+    uint64_t id;
+
+    refused_and_closed(1);
+    now += 2 * SECOND;
+    told_again(file);
+    refused_and_closed(0);
+    CHECK(fs.kept == file && fs.kept_count == 1, "a node that only its failure holds");
+    told_again(file);
+
+    refused_and_closed(0);
+    serve_entry(FILE_ID, 0);
+    CHECK(fuse_unlink(&mnt, root, "f") == 0 && !fuse_node_find(&fs, FILE_ID) && !fs.kept,
+          "a removed file is not kept");
+
+    refused_and_closed(0);
+    for (id = 1000; id < 1256; id++) {
+        n = look_up(root, "g", id, 0);
+        n->wb_fails = 1;
+        fuse_put(&mnt, n);
+    }
+    CHECK(!fuse_node_find(&fs, FILE_ID) && fs.kept_count == 256 && fs.kept->id == 1000,
+          "the first of 257 goes");
+    fuse_kept_drop(&fs);
+    CHECK(!fs.kept && !fs.kept_count && !fuse_node_find(&fs, 1255), "and the rest at the unmount");
+}
+
 /** A read across the last page that an index names, of a file longer than
  * 16 TiB: the bytes are the file's, and those past that page are kept as no
  * page of its start. */
@@ -962,6 +1033,7 @@ int main(void)
         write_part(&parts[k]);
     }
     refused_write_back();
+    refused_then_expired();
     read_far();
     CHECK(kheap_host_blocks == blocks, "every block given back");
 

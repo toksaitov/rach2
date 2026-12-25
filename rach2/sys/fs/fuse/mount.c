@@ -383,6 +383,7 @@ static void fuse_unmount(struct vfs_mount *mnt)
     fuse_conn_set_notify(fs->conn, NULL, NULL);
     fuse_conn_enter(fs->conn);
     fuse_names_drop(fs);
+    fuse_kept_drop(fs);
     fuse_conn_leave(fs->conn);
     if (fs->destroy && fuse_conn_minor(fs->conn) != 0) {
         args.wait = FUSE_WAIT_KILL;
