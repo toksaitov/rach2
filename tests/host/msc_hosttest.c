@@ -1604,6 +1604,11 @@ static void miscounted_sense_rows(void)
     dev.sense_claimed = 1;
     CHECK("nor after 8 bytes that the wrapper gives for 18, by a code that did not move",
           write_answered(0, 0x06, 0x29, 10) == -EIO && drops == 1 && !write_arrived());
+
+    attach_units(1);
+    dev.sense_padded = 1;
+    CHECK("and zeros that the wrapper takes off are no sense that has a write sent again",
+          write_answered(0, 0x06, 0x28, 18) == -EIO && !write_arrived());
 }
 
 /** Hand the first stick a write, or a flush, hold back the answer to its
