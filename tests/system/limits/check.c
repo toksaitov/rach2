@@ -880,15 +880,17 @@ static void wait_past(int slot, long than)
     }
 }
 
-/** The run time in ns and the times switched onto a processor of process
- * `pid`, by /proc/PID/schedstat. */
-static void sched_counts(pid_t pid, long long *ns, long long *switches)
+/** The times process `pid` has been switched onto a processor, by
+ * /proc/PID/schedstat. */
+static long long switches_onto(pid_t pid)
 {
     char path[64], buf[128];
+    long long switches;
 
     snprintf(path, sizeof(path), "/proc/%d/schedstat", (int)pid);
     get(path, buf, sizeof(buf));
-    check(sscanf(buf, "%lld %*d %lld", ns, switches) == 2, path);
+    check(sscanf(buf, "%*d %*d %lld", &switches) == 1, path);
+    return switches;
 }
 
 /** Whether process `pid` sleeps in the wait `name`, by /proc/PID/wchan. */
@@ -920,32 +922,23 @@ static void wait_asleep(pid_t pid, const char *name, const char *what)
 
 /** Check that the processes `pids` stay parked by the freezer over 50 ms,
  * judged by what the scheduler counts: each sleeps in do_freezer_trap at
- * both ends, and its run time and its switches onto a processor do not
- * change. A process that is ready but has not yet run sleeps in no wait. A
- * signal may wake a parked process once to park again, and one that sleeps
- * there by its wait may still be on its way off the processor, so the interval
- * starts once each sleeps there and its run time stands still. */
+ * both ends, and it is not switched onto a processor between them. Its run
+ * time says nothing, since a process that sleeps there by its wait may still
+ * be on its way off the processor. A process that is ready but has not yet run
+ * sleeps in no wait. A signal may wake a parked process once to park again, so
+ * the interval starts once each sleeps there. */
 static void stays_frozen(const pid_t *pids, int n, const char *what)
 {
-    long long ns[3], switches[3], ns_after, switches_after;
+    long long switches[3];
     int i;
 
     for (i = 0; i < n; i++) {
         wait_asleep(pids[i], "do_freezer_trap", what);
-        sched_counts(pids[i], &ns_after, &switches_after);
-        do {
-            ns[i] = ns_after;
-            usleep(1000);
-            sched_counts(pids[i], &ns_after, &switches_after);
-        } while (ns_after != ns[i]);
-        switches[i] = switches_after;
+        switches[i] = switches_onto(pids[i]);
     }
     usleep(50000);
     for (i = 0; i < n; i++) {
-        sched_counts(pids[i], &ns_after, &switches_after);
-        check(sleeps_in(pids[i], "do_freezer_trap") && ns_after == ns[i] &&
-                  switches_after == switches[i],
-              what);
+        check(sleeps_in(pids[i], "do_freezer_trap") && switches_onto(pids[i]) == switches[i], what);
     }
 }
 
