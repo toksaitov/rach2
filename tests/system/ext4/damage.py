@@ -349,7 +349,8 @@ INSIDE = "the attributes inside it are malformed"
 # the driver. What comes is REFUSED for the mount, READ_ONLY for a volume that
 # is only read, a path that answers an error while all others are whole, or a
 # path behind a `~`, which reads whole and may refuse a change; or nothing. It
-# is a pair when it differs without checksums and with them.
+# is a pair when it differs without checksums and with them, and so are the
+# words.
 BREAKS = [
     ("nothing", lambda v: None, "", ""),
     # The volume's own blocks, and the sizes.
@@ -423,9 +424,8 @@ BREAKS = [
     ("orphans in a circle", _cycle, "", "cut to their size"),
     ("an orphan past the inodes", lambda v: v.super(232, "<I", 1 << 30), "",
      "not a file's number"),
-    ("an orphan file of 513 blocks", _long_orphans, (REFUSED, READ_ONLY), "is not one"),
-    ("an orphan file with no mark", lambda v: v.orphan(1, -8, "<I", 7), (REFUSED, READ_ONLY),
-     "bad magic"),
+    ("an orphan file of 513 blocks", _long_orphans, REFUSED, "is not one"),
+    ("an orphan file with no mark", lambda v: v.orphan(1, -8, "<I", 7), REFUSED, "bad magic"),
     ("an orphan file that names the root",
      lambda v: (v.orphan(0, 0, "<I", ROOT), v.super(100, "<I", v.u32(SUPER + 100) | 0x10000)), "",
      "not a file's number"),
@@ -453,23 +453,24 @@ BREAKS = [
      "/flat", "an extent of no block"),
     ("a tree with no magic", lambda v: v.node(v.ino["/tree"], 1, 0, "<H", 0xF30B), "/tree",
      "no magic number"),
-    # The index of a directory, without which its names are still found. Its
-    # checksum is over the entries it counts, behind the room it says.
-    ("an index of 3 levels", lambda v: v.index(v.ino[NAMES], 0, 30, "<B", 3), "",
+    # The index of a directory, without which its names are still found, and
+    # with checksums none is added, as Linux's `ext4_add_entry` has it. An index
+    # block's checksum is over the entries it counts, behind the room it says.
+    ("an index of 3 levels", lambda v: v.index(v.ino[NAMES], 0, 30, "<B", 3), ("", "~" + NAMES),
      "of an unknown kind"),
-    ("an index of an unknown hash", lambda v: v.index(v.ino[NAMES], 0, 28, "<B", 9), "",
+    ("an index of an unknown hash", lambda v: v.index(v.ino[NAMES], 0, 28, "<B", 9), ("", "~" + NAMES),
      "of an unknown kind"),
     ("an index with more entries than room", lambda v: v.index(v.ino[NAMES], 0, 34, "<H", 200),
-     ("", NAMES), "a wrong count"),
+     ("", NAMES), ("a wrong count", "no place for a checksum")),
     ("an index of another room", lambda v: v.index(v.ino[NAMES], 0, 32, "<H", 100), ("", NAMES),
-     "a wrong count"),
-    ("an index that names itself", lambda v: v.index(v.ino[NAMES], 0, 36, "<I", 0), "",
+     ("a wrong count", "bad checksum")),
+    ("an index that names itself", lambda v: v.index(v.ino[NAMES], 0, 36, "<I", 0), ("", "~" + NAMES),
      "past its end"),
     ("an index block below itself",
      lambda v: v.index(v.ino[NAMES], v.lower(NAMES), 20, "<I", v.lower(NAMES)), "~" + NAMES,
      "is below itself"),
     ("a short '..' before an index", lambda v: v.index(v.ino[NAMES], 0, 16, "<H", 12), NAMES,
-     "does not begin with '.' and '..'"),
+     ("does not begin with '.' and '..'", "no place for a checksum")),
     # The attributes inside the inode, and in their block.
     ("a value past the inode", lambda v: v.value(v.ino["/attrs"], 4 + 2, "<H", 900), "/attrs",
      INSIDE),
@@ -542,8 +543,9 @@ class Row:
     """One volume: its row of BREAKS, what it was, and what the guest saw."""
 
     def __init__(self, row, base):
-        self.name, change, comes, self.words = row
-        comes = (comes if isinstance(comes, str) else comes[base.sealed]).split()
+        self.name, change = row[:2]
+        comes, self.words = (x if isinstance(x, str) else x[base.sealed] for x in row[2:])
+        comes = comes.split()
         self.wants = comes[0] if comes and comes[0] in (REFUSED, READ_ONLY) else "writable"
         paths = [word for word in comes if word not in (REFUSED, READ_ONLY)]
         # The path that answers errors, and the one that may refuse a change.

@@ -60,8 +60,16 @@
 #define NAMES     2500
 #define LONGS     1200
 #define TARGETS   8
+/* More directories than one without dir_nlink counts, 65,000 with its own two
+ * names. */
+#define CROWD     65300
+/* The directories of a volume that is larger than 2^32 blocks. */
+#define WIDE      40
 /* The user and the group that `look` asks every permission for. */
 #define SOMEBODY  1000
+/* The names of a directory for which it asks: an answer takes longer than all
+ * else a look does with a name. */
+#define ASKED     3000
 #define THEIRS    100
 
 static long bs;          /* the volume's block */
@@ -805,6 +813,67 @@ static void empty(void)
     walk(path, strlen(path), 1, remove_it);
 }
 
+/** Make more directories in one than it may count, until none is taken, and
+ * then move one in. */
+static void crowd(void)
+{
+    long k;
+
+    directory("many");
+    directory("home");
+    for (k = 0; k < CROWD && mkdir(in("many", numbered("d", k)), 0755) == 0; k++) {
+    }
+    require(k == CROWD || errno == EMLINK, "make a directory in a crowd");
+    require(rename(in("home", ""), in("many", "home")) == 0 || (k < CROWD && errno == EMLINK),
+            "move a directory into a crowd");
+}
+
+/** Make WIDE directories in the root, which both systems spread over all of a
+ * volume, each with a file, one of many runs, one that is claimed, a block of
+ * attributes, a link with a block and a directory with an index. */
+static void wide(void)
+{
+    char target[200], dir[64];
+    long k, i;
+    int fd;
+
+    memset(target, 't', sizeof(target) - 1);
+    target[sizeof(target) - 1] = '\0';
+    for (k = 0; k < WIDE; k++) {
+        snprintf(dir, sizeof(dir), "w.%ld", k);
+        directory(dir);
+        make_whole(in(dir, "whole"), 5 * bs + k);
+        require(own(in(dir, "whole"), "user.large", bs * 3 / 5), "attributes");
+        fd = make(in(dir, "holes"));
+        for (i = 0; i < 9; i++)
+            require(put(fd, next_id, 1, i * 3 * bs, bs), "a file of holes");
+        require(close(fd) == 0, "a file of holes");
+        fd = make(in(dir, "claimed"));
+        claim(fd, 0, 0, 300LL * bs);
+        require(put(fd, next_id, 1, 100LL * bs, 3 * bs) && close(fd) == 0, "a claimed file");
+        require(symlink(target, in(dir, "link")) == 0, "a link");
+        snprintf(dir, sizeof(dir), "w.%ld/names", k);
+        directory(dir);
+        for (i = 0; i < 60; i++) {
+            snprintf(target, sizeof(target), "%0190ld", i);
+            require(symlink("x", in(dir, target)) == 0, "a name");
+        }
+        memset(target, 't', sizeof(target) - 1);
+    }
+}
+
+/** Remove some of the crowd, move one out of it and make some anew. */
+static void thin(void)
+{
+    long k;
+
+    for (k = 1; k < CROWD; k += 40)
+        require(rmdir(in("many", numbered("d", k))) == 0 || errno == ENOENT, "leave a crowd");
+    require(rename(in("many", numbered("d", 2)), in("out", "")) == 0, "move out of a crowd");
+    for (k = 0; k < 9; k++)
+        directory(numbered("many/later", k));
+}
+
 /* ---- looking ------------------------------------------------------------ */
 
 static int ask[2], answer[2];
@@ -905,7 +974,6 @@ static void look_at(const char *path, const struct stat *st, long k)
     int fd, flags = 0, gen = 0, n, i;
     ssize_t len;
 
-    (void)k;
     if (S_ISREG(st->st_mode) || S_ISDIR(st->st_mode)) {
         fd = open(path, O_RDONLY | O_NOFOLLOW);
         require(fd >= 0 && ioctl(fd, GET_FLAGS, &flags) == 0 && ioctl(fd, GET_GEN, &gen) == 0,
@@ -923,7 +991,7 @@ static void look_at(const char *path, const struct stat *st, long k)
                  minor(st->st_rdev), (long long)st->st_atim.tv_sec, (long)st->st_atim.tv_nsec,
                  (long long)st->st_mtim.tv_sec, (long)st->st_mtim.tv_nsec,
                  (long long)st->st_ctim.tv_sec, (long)st->st_ctim.tv_nsec, crc,
-                 S_ISLNK(st->st_mode) ? '-' : may(path));
+                 S_ISLNK(st->st_mode) || k >= ASKED ? '-' : may(path));
     note(line, (size_t)n);
     note_text(path[strlen(VOLUME)] ? path + strlen(VOLUME) : "/");
     if (S_ISLNK(st->st_mode)) {
@@ -974,19 +1042,20 @@ static void look(long v, const char *how)
 
 /**
  * On each of `cut.volumes=` partitions of the first disk do what `cut.steps=`
- * names, words joined by dots: `fill`, `cut` and `empty` write, on a mount of
- * their own that they share when one follows the other, `live` looks on that
- * mount, `look` on a new read-only one, and `read` too, on one that asked to
- * write; its look is named `look` when it was given less. The lines go to the
- * file `look` of the second disk, a line `end` behind them. The last volume is
- * left mounted.
+ * names, words joined by dots: `fill`, `crowd`, `wide`, `cut`, `thin`, `swap`
+ * and `empty` write, on a mount of their own that they share when one follows
+ * the other, `live` looks on that mount, `look` on a new read-only one, and
+ * `read` too, on one that asked to write; its look is named `look` when it was
+ * given less. The lines go to the file `look` of the second disk, a line `end`
+ * behind them. The last volume is left mounted.
  */
 void trees_load(void)
 {
     static const struct {
         const char *name;
         void (*run)(void);
-    } writes[] = {{"fill", fill}, {"cut", cut}, {"empty", empty}};
+    } writes[] = {{"fill", fill}, {"cut", cut},   {"empty", empty}, {"crowd", crowd},
+                  {"thin", thin}, {"wide", wide}, {"swap", swaps}};
     long v, volumes = opt("cut.volumes=", 1);
     char steps[64], dev[32], *step, *rest;
     struct statvfs sv;

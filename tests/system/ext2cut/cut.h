@@ -54,6 +54,7 @@ void last_load(void);
 void upon_load(void);
 void trees_load(void);
 void damage_load(void);
+void swaps(void);
 void ops_load(void);
 void truncs_load(void);
 void renames_load(void);
