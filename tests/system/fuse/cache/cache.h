@@ -16,7 +16,6 @@
 #define FUSE_NOTIFY_REPLY    41u
 #define FUSE_FALLOCATE       43u
 #define FUSE_READDIRPLUS     44u
-#define FUSE_TMPFILE         51u
 #define FUSE_ASYNC_READ      (1u << 0)
 #define FUSE_ATOMIC_O_TRUNC  (1u << 3)
 #define FUSE_AUTO_INVAL_DATA (1u << 12)

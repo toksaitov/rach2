@@ -6633,19 +6633,28 @@ static void name_left(struct vfs_mount *mnt, void *dir, const char *name, void *
     }
 }
 
+/**
+ * Begin a change of a name through `mnt`, or of a file that gets none, as a
+ * writer of the mount until `fd_mount_write_end`, as Linux's
+ * `filename_create`, `do_unlinkat` and `do_renameat2` take `mnt_want_write`
+ * (fs/namei.c): a remount read-only is EBUSY meanwhile, so that no change ends
+ * after one that has answered. 0; -EIO for a mount whose device has gone; or
+ * -EROFS through one that is read-only or that a remount is making so.
+ */
+static int change_begin(struct vfs_mount *mnt)
+{
+    return vfs_mount_gone(mnt) ? -EIO : fd_mount_write_begin(mnt);
+}
+
 /** The body of `vfs_create`, and of `vfs_create_open` when `flags` is not
- * NULL. */
-static int create_named(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode,
-                        const int *flags, void **node)
+ * NULL, inside `change_begin`. */
+static int create_change(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode,
+                         const int *flags, void **node)
 {
     const struct vfs_ops *ops = mnt->type->ops;
     int rc;
 
-    walk_gate(WALK_GATE_EFFECT);
-    if (vfs_mount_gone(mnt)) {
-        return -EIO;
-    }
-    if (mount_rdonly(mnt) || !ops->create) {
+    if (!ops->create) {
         return -EROFS;
     }
     name_begin(mnt, dir, name, 1);
@@ -6666,6 +6675,21 @@ static int create_named(struct vfs_mount *mnt, void *dir, const char *name, uint
     return rc;
 }
 
+/** `vfs_create`, and `vfs_create_open` when `flags` is not NULL. */
+static int create_named(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode,
+                        const int *flags, void **node)
+{
+    int rc;
+
+    walk_gate(WALK_GATE_EFFECT);
+    rc = change_begin(mnt);
+    if (rc == 0) {
+        rc = create_change(mnt, dir, name, mode, flags, node);
+        fd_mount_write_end(mnt);
+    }
+    return rc;
+}
+
 int vfs_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, void **node)
 {
     return create_named(mnt, dir, name, mode, NULL, node);
@@ -6677,16 +6701,11 @@ int vfs_create_open(struct vfs_mount *mnt, void *dir, const char *name, uint32_t
     return create_named(mnt, dir, name, mode, &flags, node);
 }
 
-int vfs_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int flags, void **node)
+/** The body of `vfs_tmpfile`, inside `change_begin`. */
+static int tmpfile_change(struct vfs_mount *mnt, void *dir, uint32_t mode, int flags, void **node)
 {
     const struct vfs_ops *ops = mnt->type->ops;
 
-    if (vfs_mount_gone(mnt)) {
-        return -EIO;
-    }
-    if (mount_rdonly(mnt)) {
-        return -EROFS;
-    }
     if (guard_node(mnt, dir) & VFS_FL_IMMUTABLE) {
         return -EPERM; /* inode_permission's rule for MAY_WRITE */
     }
@@ -6697,6 +6716,17 @@ int vfs_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int flags, void
         return -EOPNOTSUPP;
     }
     return ops->tmpfile(mount_base(mnt), dir, mode, !(flags & VFS_O_EXCL), node);
+}
+
+int vfs_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int flags, void **node)
+{
+    int rc = change_begin(mnt);
+
+    if (rc == 0) {
+        rc = tmpfile_change(mnt, dir, mode, flags, node);
+        fd_mount_write_end(mnt);
+    }
+    return rc;
 }
 
 void vfs_uncache(struct vfs_mount *mnt, void *handle, uint64_t offset, uint64_t len)
@@ -6714,17 +6744,14 @@ uint64_t vfs_data_at(struct vfs_mount *mnt, void *handle, uint64_t offset, uint6
     return mnt->type->ops->data_at(mount_base(mnt), handle, offset, end);
 }
 
-int vfs_unlink_name(struct vfs_mount *mnt, void *dir, const char *name, int missing)
+/** The body of `vfs_unlink_name`, inside `change_begin`. */
+static int unlink_change(struct vfs_mount *mnt, void *dir, const char *name, int missing)
 {
     struct vfs_stat was, parent;
     int watched;
     int rc;
 
-    walk_gate(WALK_GATE_EFFECT);
-    if (vfs_mount_gone(mnt)) {
-        return -EIO;
-    }
-    if (mount_rdonly(mnt) || !mnt->type->ops->unlink) {
+    if (!mnt->type->ops->unlink) {
         return -EROFS;
     }
     if (guard_node(mnt, dir) || (!missing && guard_entry(mnt, dir, name))) {
@@ -6753,15 +6780,25 @@ int vfs_unlink_name(struct vfs_mount *mnt, void *dir, const char *name, int miss
     return rc;
 }
 
-int vfs_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode)
+int vfs_unlink_name(struct vfs_mount *mnt, void *dir, const char *name, int missing)
 {
     int rc;
 
     walk_gate(WALK_GATE_EFFECT);
-    if (vfs_mount_gone(mnt)) {
-        return -EIO;
+    rc = change_begin(mnt);
+    if (rc == 0) {
+        rc = unlink_change(mnt, dir, name, missing);
+        fd_mount_write_end(mnt);
     }
-    if (mount_rdonly(mnt) || !mnt->type->ops->mkdir) {
+    return rc;
+}
+
+/** The body of `vfs_mkdir`, inside `change_begin`. */
+static int mkdir_change(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode)
+{
+    int rc;
+
+    if (!mnt->type->ops->mkdir) {
         return -EROFS;
     }
     name_begin(mnt, dir, name, 1);
@@ -6778,18 +6815,28 @@ int vfs_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode)
     return rc;
 }
 
-int vfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
+int vfs_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode)
+{
+    int rc;
+
+    walk_gate(WALK_GATE_EFFECT);
+    rc = change_begin(mnt);
+    if (rc == 0) {
+        rc = mkdir_change(mnt, dir, name, mode);
+        fd_mount_write_end(mnt);
+    }
+    return rc;
+}
+
+/** The body of `vfs_rmdir`, inside `change_begin`. */
+static int rmdir_change(struct vfs_mount *mnt, void *dir, const char *name)
 {
     struct vfs_stat was, parent;
     void *victim;
     int watched;
     int rc;
 
-    walk_gate(WALK_GATE_EFFECT);
-    if (vfs_mount_gone(mnt)) {
-        return -EIO;
-    }
-    if (mount_rdonly(mnt) || !mnt->type->ops->rmdir) {
+    if (!mnt->type->ops->rmdir) {
         return -EROFS;
     }
     if (guard_node(mnt, dir) || guard_entry(mnt, dir, name)) {
@@ -6809,6 +6856,19 @@ int vfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
     names_end(mnt, WALK_COUNTED);
     if (rc == 0 && watched) {
         watch_removed(mnt, parent.ino, name, &was);
+    }
+    return rc;
+}
+
+int vfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
+{
+    int rc;
+
+    walk_gate(WALK_GATE_EFFECT);
+    rc = change_begin(mnt);
+    if (rc == 0) {
+        rc = rmdir_change(mnt, dir, name);
+        fd_mount_write_end(mnt);
     }
     return rc;
 }
@@ -7171,19 +7231,21 @@ int vfs_renames_flags(const struct vfs_mount *mnt)
 }
 
 /**
- * The rename of `vfs_rename` and `vfs_rename_flags`: with `flags` 0 the type's
- * `rename`, and otherwise its `rename_flags`, which a mount without
- * (`vfs_renames_flags`) answers with -EINVAL after the read-only mount's -EROFS
- * and the flags' -EPERM, as Linux makes those checks before the file system
- * sees the flags. Under VFS_RENAME_EXCHANGE nothing is replaced: both names
- * keep their entries in the name cache's eyes and the records of open files
- * swap names (`vfs_name_exchange`), and inotify is told of two moves, each with
- * its own cookie, as Linux's `vfs_rename` calls `fsnotify_move` once for each
- * name (fs/namei.c in 6.12). The whiteout of VFS_RENAME_WHITEOUT is told of no
- * creation, as Linux's tmpfs makes it without one.
+ * The rename of `vfs_rename` and `vfs_rename_flags`, inside `change_begin`:
+ * with `flags` 0 the type's `rename`, and otherwise its `rename_flags`, which
+ * a mount without (`vfs_renames_flags`) answers with -EINVAL after the
+ * read-only mount's -EROFS and the flags' -EPERM, as Linux makes those checks
+ * before the file system sees the flags. Under VFS_RENAME_EXCHANGE nothing is
+ * replaced: both names keep their entries in the name cache's eyes and the
+ * records of open files swap names (`vfs_name_exchange`), and inotify is told
+ * of two moves, each with its own cookie, as Linux's `vfs_rename` calls
+ * `fsnotify_move` once for each name (fs/namei.c in 6.12). The whiteout of
+ * VFS_RENAME_WHITEOUT is told of no creation, as Linux's tmpfs makes it
+ * without one.
  */
-static int rename_names(const struct vfs_ref *opar, const char *oldname, const struct vfs_ref *npar,
-                        const char *newname, uint32_t flags, struct vfs_rename_hold *h)
+static int rename_change(const struct vfs_ref *opar, const char *oldname,
+                         const struct vfs_ref *npar, const char *newname, uint32_t flags,
+                         struct vfs_rename_hold *h)
 {
     struct vfs_mount *mnt = opar->mnt;
     void *olddir = opar->node, *newdir = npar->node;
@@ -7194,11 +7256,7 @@ static int rename_names(const struct vfs_ref *opar, const char *oldname, const s
     void *victim;
     int rc;
 
-    walk_gate(WALK_GATE_EFFECT);
-    if (vfs_mount_gone(mnt)) {
-        return -EIO;
-    }
-    if (mount_rdonly(mnt) || !mnt->type->ops->rename) {
+    if (!mnt->type->ops->rename) {
         return -EROFS;
     }
     if (rename_guarded(mnt, olddir, oldname, newdir, newname)) {
@@ -7265,6 +7323,22 @@ static int rename_names(const struct vfs_ref *opar, const char *oldname, const s
     return rc;
 }
 
+/** The rename of `rename_change`, as a writer of the mount. */
+static int rename_names(const struct vfs_ref *opar, const char *oldname, const struct vfs_ref *npar,
+                        const char *newname, uint32_t flags, struct vfs_rename_hold *h)
+{
+    struct vfs_mount *mnt = opar->mnt;
+    int rc;
+
+    walk_gate(WALK_GATE_EFFECT);
+    rc = change_begin(mnt);
+    if (rc == 0) {
+        rc = rename_change(opar, oldname, npar, newname, flags, h);
+        fd_mount_write_end(mnt);
+    }
+    return rc;
+}
+
 int vfs_rename(const struct vfs_ref *opar, const char *oldname, const struct vfs_ref *npar,
                const char *newname, struct vfs_rename_hold *h)
 {
@@ -7277,18 +7351,12 @@ int vfs_rename_flags(const struct vfs_ref *opar, const char *oldname, const stru
     return rename_names(opar, oldname, npar, newname, flags, h);
 }
 
-int vfs_link(struct vfs_mount *mnt, void *dir, const char *name, void *node)
+/** The body of `vfs_link`, inside `change_begin`. */
+static int link_change(struct vfs_mount *mnt, void *dir, const char *name, void *node)
 {
     struct vfs_stat st;
     int rc;
 
-    walk_gate(WALK_GATE_EFFECT);
-    if (vfs_mount_gone(mnt)) {
-        return -EIO;
-    }
-    if (mount_rdonly(mnt)) {
-        return -EROFS;
-    }
     if (!mnt->type->ops->link) {
         return -EPERM;
     }
@@ -7311,17 +7379,24 @@ int vfs_link(struct vfs_mount *mnt, void *dir, const char *name, void *node)
     return rc;
 }
 
-int vfs_symlink(struct vfs_mount *mnt, void *dir, const char *name, const char *target)
+int vfs_link(struct vfs_mount *mnt, void *dir, const char *name, void *node)
 {
     int rc;
 
     walk_gate(WALK_GATE_EFFECT);
-    if (vfs_mount_gone(mnt)) {
-        return -EIO;
+    rc = change_begin(mnt);
+    if (rc == 0) {
+        rc = link_change(mnt, dir, name, node);
+        fd_mount_write_end(mnt);
     }
-    if (mount_rdonly(mnt)) {
-        return -EROFS;
-    }
+    return rc;
+}
+
+/** The body of `vfs_symlink`, inside `change_begin`. */
+static int symlink_change(struct vfs_mount *mnt, void *dir, const char *name, const char *target)
+{
+    int rc;
+
     if (!mnt->type->ops->symlink) {
         return -EPERM;
     }
@@ -7339,18 +7414,25 @@ int vfs_symlink(struct vfs_mount *mnt, void *dir, const char *name, const char *
     return rc;
 }
 
-int vfs_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, uint32_t rdev,
-              void **node)
+int vfs_symlink(struct vfs_mount *mnt, void *dir, const char *name, const char *target)
 {
     int rc;
 
     walk_gate(WALK_GATE_EFFECT);
-    if (vfs_mount_gone(mnt)) {
-        return -EIO;
+    rc = change_begin(mnt);
+    if (rc == 0) {
+        rc = symlink_change(mnt, dir, name, target);
+        fd_mount_write_end(mnt);
     }
-    if (mount_rdonly(mnt)) {
-        return -EROFS;
-    }
+    return rc;
+}
+
+/** The body of `vfs_mknod`, inside `change_begin`. */
+static int mknod_change(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode,
+                        uint32_t rdev, void **node)
+{
+    int rc;
+
     if (!mnt->type->ops->mknod) {
         return -EPERM;
     }
@@ -7364,6 +7446,20 @@ int vfs_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode,
     names_end(mnt, WALK_COUNTED);
     if (rc == 0) {
         watch_made(mnt, dir, name, 0);
+    }
+    return rc;
+}
+
+int vfs_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, uint32_t rdev,
+              void **node)
+{
+    int rc;
+
+    walk_gate(WALK_GATE_EFFECT);
+    rc = change_begin(mnt);
+    if (rc == 0) {
+        rc = mknod_change(mnt, dir, name, mode, rdev, node);
+        fd_mount_write_end(mnt);
     }
     return rc;
 }

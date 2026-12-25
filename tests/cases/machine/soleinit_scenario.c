@@ -65,6 +65,7 @@ static const struct sole {
       {"outlast", "fuse: a look-up that outlasts an unmount ends the mount"},
       {"default-permissions", "fuse: an ordinary user's mount with default_permissions passed"},
       {"daemon-permissions", "fuse: an ordinary user's mount without default_permissions passed"},
+      {"writers", "fuse: writers of a bind passed"},
       {"unmount", "FUSE OK"}}},
     {"machine.fuse.cache",
      "FUSE CACHE FAIL: ",

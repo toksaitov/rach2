@@ -37,6 +37,7 @@
 #define FUSE_DESTROY      38u
 #define FUSE_BATCH_FORGET 42u
 #define FUSE_RENAME2      45u
+#define FUSE_TMPFILE      51u
 #define FUSE_BIG_WRITES   (1u << 5)
 #define FUSE_OPEN_DIRECT  1u
 #define FUSE_ATTR_MODE    0x001u

@@ -5,8 +5,8 @@
   "cases": [
     {
       "case_id": "machine.fuse.core",
-      "behavior": "a FUSE daemon that inherits or is passed /dev/fuse serves a mount: the kernel validates its replies, gates the mount by its owner, gives up a pending request at the device's last close, at the control file's abort, at a forced unmount and at the daemon's death, sends DESTROY before a fuseblk unmount returns, and lets an ordinary user mount, use and unmount a passthrough file system with default_permissions and without",
-      "units": ["fuse", "tests/system/fuse/core/check.c", "tests/system/fuse/core/user.c"],
+      "behavior": "a FUSE daemon that inherits or is passed /dev/fuse serves a mount: the kernel validates its replies, gates the mount by its owner, gives up a pending request at the device's last close, at the control file's abort, at a forced unmount and at the daemon's death, sends DESTROY before a fuseblk unmount returns, lets an ordinary user mount, use and unmount a passthrough file system with default_permissions and without, and keeps a bind of a mount writable while a change through it waits for the daemon",
+      "units": ["fuse", "tests/system/fuse/core/check.c", "tests/system/fuse/core/user.c", "tests/system/fuse/core/writers.c"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
       "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
@@ -27,6 +27,7 @@
         {"assertion_id": "outlast", "checks": "a lazy unmount of a fuseblk mount answers 0 while a look-up on it sleeps for the daemon, and sends no DESTROY; once the daemon has answered the look-up, its end sends DESTROY with no other change of the mounts, and the loop device is free", "source": "scenario"},
         {"assertion_id": "default-permissions", "checks": "user 1000 mounts through a helper with default_permissions and allow_other: the mount tables show it, the kernel judges the modes, files are made, moved, linked, listed, cut and removed, root may read, an unmount is EBUSY while a file is open, and a forced one ends the read in flight with ECONNABORTED and the daemon with ENODEV", "source": "scenario"},
         {"assertion_id": "daemon-permissions", "checks": "the same without either option: the daemon judges the modes, root is refused with EACCES, and after SIGKILL to the daemon every call is ENOTCONN", "source": "scenario"},
+        {"assertion_id": "writers", "checks": "a remount of a bind read-only, which the daemon tries before it answers each change through it, is EBUSY beside an open with O_CREAT, O_TMPFILE or O_TRUNC, a mknod, mkdir, symlink, link, rename, unlink and rmdir, and a truncate; once they have ended it succeeds, and a mkdir through the bind is EROFS and never sent", "source": "scenario"},
         {"assertion_id": "unmount", "checks": "the control mount is unmounted at the end", "source": "scenario"},
         {"assertion_id": "power-off", "checks": "process 1 powers the machine off after its last check", "source": "scenario"}
       ],

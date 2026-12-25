@@ -332,6 +332,7 @@ int main(void)
     blk_outlast();
     user_exercise(1);
     user_exercise(0);
+    writers_exercise();
     require(umount(CONTROL) == 0, "unmount control");
     dprintf(1, "FUSE OK\n");
     reboot(RB_POWER_OFF);
