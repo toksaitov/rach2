@@ -13,7 +13,6 @@
 #include "../klog.h"
 #include "../cmdline.h"
 #include "../latency.h"
-#include "../panic.h"
 #include "../mm/paging.h"
 #include "../pci.h"
 #include "../proc/smp.h"
@@ -518,7 +517,13 @@ static int nvme_wait_ready(struct nvme_ctrl *c, uint32_t want)
 /**
  * Disable the controller and wait until CSTS.RDY reads 0. A controller
  * still on its way up is let finish first, since changing EN before RDY
- * has followed it is undefined. Returns as `nvme_wait_ready` does.
+ * has followed it is undefined. One that does not stop, or does not answer,
+ * has its bus mastering turned off, so that it writes into no memory more
+ * whatever it does, as Linux's `nvme_dev_disable` turns the PCI function off
+ * before it gives the requests back (drivers/nvme/host/pci.c:2815, in
+ * 6.12.115); the command register is then read, whose answer comes after every
+ * write the controller had sent. Only a start turns it on again. Returns as
+ * `nvme_wait_ready` does.
  */
 static int nvme_disable(struct nvme_ctrl *c)
 {
@@ -528,7 +533,12 @@ static int nvme_disable(struct nvme_ctrl *c)
         (void)nvme_wait_ready(c, 1);
     }
     nvme_w32(c, NVME_CC, cc & ~NVME_CC_EN);
-    return nvme_wait_ready(c, 0);
+    if (nvme_wait_ready(c, 0) == 0) {
+        return 0;
+    }
+    pci_disable_bus_master(&c->pci);
+    (void)pci_read_config16(c->pci.bus, c->pci.device, c->pci.function, PCI_COMMAND);
+    return -1;
 }
 
 /** Program the admin queue and enable the controller. Returns as
@@ -1465,13 +1475,12 @@ static void nvme_unlock(struct nvme_ctrl *c, uint32_t flags)
  * Reset `c` after a command it did not answer, and create its queues
  * again.
  *
- * Disabling the controller is the one way to be sure it writes into no
- * buffer it was given again: the reset aborts every command in flight, and
- * none of them completes after. A controller that does not stop may still
- * write into those buffers once their owners have them back, so that is a
- * panic, with interrupts masked.
- * One that stops and does not come back is out of use, and every later
- * command answers EIO.
+ * Disabling the controller is the way to be sure it writes into no buffer it
+ * was given again: the reset aborts every command in flight, and none of them
+ * completes after. One that does not stop can write no more either, since
+ * `nvme_disable` has turned its bus mastering off by then, before their owners
+ * have the buffers back. That one, and one that stops and does not come back,
+ * is out of use, and every later command answers EIO.
  *
  * `resetting`, set under both locks, keeps the interrupt, the polled
  * callers and the queue off the controller while the reset runs without
@@ -1492,7 +1501,7 @@ static void nvme_recover(struct nvme_ctrl *c, const char *why)
 {
     uint32_t flags = nvme_lock(c);
     uint32_t i;
-    int failed;
+    int stopped, failed;
 
     if (c->resetting) {
         while (c->resetting) {
@@ -1507,17 +1516,17 @@ static void nvme_recover(struct nvme_ctrl *c, const char *why)
     spin_unlock(&c->sq_lock);
     spin_unlock(&c->cq_poll_lock);
     klog(KLOG_WARN, "nvme", "%d: recovery: %s; resetting the controller", c->number, why);
-    if (nvme_disable(c) != 0) {
-        k_panic("nvme: recovery: the controller did not stop; DMA buffers still owned");
-    }
+    stopped = nvme_disable(c) == 0;
     spin_lock(&c->sq_lock);
     for (i = 0; i < NVME_SLOTS; i++) {
         nvme_slot_fail(&c->slots[i]);
     }
     spin_unlock(&c->sq_lock);
-    failed = nvme_enable(c) != 0 || nvme_create_io_queues(c) != 0;
+    failed = !stopped || nvme_enable(c) != 0 || nvme_create_io_queues(c) != 0;
     if (failed) {
-        (void)nvme_disable(c);
+        if (stopped) {
+            (void)nvme_disable(c);
+        }
         klog(KLOG_ERR, "nvme", "%d: recovery: failed: %s; the controller is out of use", c->number,
              nvme_why);
     } else {
