@@ -2800,8 +2800,10 @@ data_backup() { # data_backup N
 # use: it is checked and mended as the root is, and one that this does not mend
 # ends the run, so that nothing is ever made over it. One that has lost its first
 # superblock is known by a backup, and anything else that `blkid` names in an
-# entry that was there before the run ends it too. A new install erases the disk,
-# and keeps only one that checks, which a run stopped after mke2fs leaves.
+# entry that was there before the run ends it too. So does an entry of before
+# that is too small for a backup, in which nothing is known: mke2fs writes the
+# first one on a volume of 129 MiB. A new install erases the disk, and keeps
+# only one that checks, which a run stopped after mke2fs leaves.
 make_data() { # make_data N START
     data_was=$(grep "^part $1 6 " /proc/disk)
     diskctl data "/dev/disk$1" "$2" ||
@@ -2830,6 +2832,8 @@ make_data() { # make_data N START
         [ -z "$data_was" ] || other=$(blkid "/dev/disk$1p6")
         [ -z "$other" ] ||
             die "/dev/disk$1p6 has something else on it, and nothing was made over it: $other"
+        [ -z "$data_was" ] || [ "$(echo "$data_was" | head -1 | cut -d' ' -f5)" -ge 264192 ] ||
+            die "/dev/disk$1p6 is too small for a backup superblock, so a file system that lost its own would not be known, and nothing was made over it; run mke2fs -t ext4 -T huge /dev/disk$1p6 if it has nothing to keep"
     fi
     say "making the data partition's file system on /dev/disk$1p6, ${data_type:-ext4}"
     mke2fs -q -t "${data_type:-ext4}" -T huge -L "Rach2 data" "/dev/disk$1p6" ||

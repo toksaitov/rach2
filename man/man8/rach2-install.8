@@ -927,13 +927,15 @@ the run with nothing made over it:
 A file system that has lost its first superblock is known by a backup of it and
 ends the run too, with the command that mends it:
 .Dl rach2-install: /dev/diskNp6 has a file system that lost its superblock, and nothing was made over it; run e2fsck -f -b 32768 -B 4096 /dev/diskNp6 first
-.Xr mke2fs 8
-writes no backup on a volume of 128 MiB or less, so that a new file system is
-made over one that small whose superblock is lost.
 Anything else that
 .Xr blkid 1
 names in an entry 6 that was there before the run, such as a FAT volume, ends
 the run as well.
+.Xr mke2fs 8
+writes no backup on a volume of less than 129 MiB, so an entry 6 that small
+ends the run too when it was there before and nothing is known in it, also when
+a run stopped before it made the file system:
+.Dl rach2-install: /dev/diskNp6 is too small for a backup superblock, so a file system that lost its own would not be known, and nothing was made over it; run mke2fs -t ext4 -T huge /dev/diskNp6 if it has nothing to keep
 To give up what such a partition has, make a file system on it with
 .Xr mke2fs 8 ,
 which the next run keeps.
