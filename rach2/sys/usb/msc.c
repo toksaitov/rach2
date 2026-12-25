@@ -87,9 +87,10 @@
 #define SENSE_ILLEGAL_REQUEST 0x05
 #define SENSE_UNIT_ATTENTION  0x06
 
-/* The additional sense code of a UNIT ATTENTION that this driver acts on
+/* The additional sense codes of a UNIT ATTENTION that this driver acts on
  * (SPC-4, table 56), in byte 12 of the sense. */
 #define ASC_MEDIUM_CHANGED 0x28 /* another medium may be in the unit */
+#define ASC_RESET          0x29 /* a power on or a reset, which empties a cache */
 
 /* The stages of one command. */
 #define STAGE_IDLE    0
@@ -177,6 +178,7 @@ struct msc_lun {
     uint64_t blocks; /* 512-byte blocks */
     uint32_t block_size;
     int write_protect;
+    int unflushed;   /* a write was answered since the last flush that ended well */
     int lost;        /* its medium is no longer the one it was published with
                       * (`unit_lost`): every request for it fails */
     char serial[64]; /* the unit's serial page, or empty when it has none */
@@ -1475,14 +1477,17 @@ static void ready(struct msc_device *m)
 }
 
 /**
- * Finish the request being served with `status`, and count a flush that
- * reached the medium.
+ * Finish the request being served with `status`, count a flush that reached the
+ * medium, and note whether the unit has writes that no flush has followed.
  */
 static void serve_end(struct msc_device *m, int status)
 {
     if (status == 0 && m->flushing) {
         m->flushes++;
         block_count_flush(); /* reported by /proc/disk beside the disk's own */
+        m->luns[m->lun].unflushed = 0;
+    } else if (status == 0 && m->request != 0 && m->request->write) {
+        m->luns[m->lun].unflushed = 1;
     }
     m->flushing = 0;
     m->retried = 0;
@@ -1493,11 +1498,14 @@ static void serve_end(struct msc_device *m, int status)
 /**
  * Whether the sense in `scratch`, whose key is UNIT ATTENTION, says that the
  * medium of the unit served is no longer the one its holders wrote: another one
- * may be in it.
+ * may be in it, or a reset has emptied a cache with writes that no flush had
+ * followed.
  */
 static int medium_lost(const struct msc_device *m)
 {
-    return m->data_moved > 12 && m->scratch[12] == ASC_MEDIUM_CHANGED;
+    int asc = m->data_moved > 12 ? m->scratch[12] : 0;
+
+    return asc == ASC_MEDIUM_CHANGED || (asc == ASC_RESET && m->luns[m->lun].unflushed);
 }
 
 /**
@@ -1512,7 +1520,8 @@ static int medium_lost(const struct msc_device *m)
  */
 static void unit_lost(struct msc_device *m)
 {
-    klog(KLOG_WARN, "usbdisk", "device %d: lun %d: its medium changed", m->device, m->lun);
+    klog(KLOG_WARN, "usbdisk", "device %d: lun %d: its medium changed, or lost writes in a reset",
+         m->device, m->lun);
     m->luns[m->lun].lost = 1;
     serve_end(m, -EIO);
     if (m->ready_luns == 1) {
@@ -1570,7 +1579,7 @@ static void sense_done(struct msc_device *m, int status)
  * until it has been asked, and the outcome depends on the sense key: ILLEGAL
  * REQUEST for a SYNCHRONIZE CACHE is a stick with no cache and not a failure,
  * UNIT ATTENTION says the stick was reset and the command is sent once more,
- * unless its medium changed (`unit_lost`), and anything else
+ * unless its medium changed or lost writes (`unit_lost`), and anything else
  * fails the request. A request
  * is good only when the wrapper says so and the data stage moved every byte,
  * since a wrapper claiming no residue over a short data stage is not a whole

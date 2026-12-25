@@ -1237,12 +1237,15 @@ static void attach_units(int units)
 }
 
 /**
- * A card changed in a reader, which says so once, by the UNIT ATTENTION of the
- * next command. A write sent again would go over the new card's volume, so the
- * unit serves nothing more.
+ * A card changed in a reader, and a stick that restarts by itself. Each says so
+ * once, by the UNIT ATTENTION of the next command. A write sent again would go
+ * over the new card's volume, and a flush after the restart would answer for
+ * writes that are gone, so the unit serves nothing more. With no write
+ * unflushed a restart loses nothing, and the command is sent once more.
  */
 static void changed_medium_rows(void)
 {
+    static unsigned char page[SECTOR];
     unsigned char was;
 
     attach_units(1);
@@ -1253,6 +1256,19 @@ static void changed_medium_rows(void)
     CHECK("and the reader's port is enumerated again", drops == 1);
     CHECK("and nothing more is written", write_after(0, 7, was ^ 0xFF, 0, 0) == -EIO);
     CHECK("to the new card", dev.medium[7 * SECTOR] == was);
+
+    attach_units(1);
+    CHECK("a write to a stick that restarted, with none before it, is sent again",
+          write_after(0, 3, 0x5A, 1, 0x29) == 0 && dev.medium[3 * SECTOR] == 0x5A);
+    CHECK("and one after a write not flushed fails", write_after(0, 4, 0x5B, 1, 0x29) == -EIO);
+    CHECK("and a flush does not answer for the write that was lost",
+          served(0, make_request(0, 0, 0, page), 1) == -EIO && drops == 1);
+
+    attach_units(1);
+    CHECK("a write is answered", write_after(0, 3, 0x5A, 0, 0) == 0);
+    CHECK("and flushed", served(0, make_request(0, 0, 0, page), 1) == 0);
+    CHECK("and a restart after the flush loses nothing",
+          write_after(0, 4, 0x5B, 1, 0x29) == 0 && drops == 0);
 
     attach_units(2);
     CHECK("a write to the changed card of one unit of two fails",
