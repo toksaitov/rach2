@@ -143,14 +143,17 @@ void klog(int level, const char *sys, const char *fmt, ...)
 void klog_boot_progress_tick(void)
 {}
 
-/* The allocations that may still succeed, or -1 for all, and those asked. */
+/* The allocations that may still succeed, or -1 for all, and those asked. Once
+ * one has failed all do, until somebody waits for memory (`mem_balance`). */
 static long heap_left = -1, heap_asked;
+static int heap_failed; /* one has */
 
 /** Whether the next allocation is refused. */
 static int heap_refuses(void)
 {
     heap_asked++;
     if (heap_left == 0) {
+        heap_failed = 1;
         return 1;
     }
     heap_left -= heap_left > 0;
@@ -370,7 +373,9 @@ void sched_give_way(void)
 {}
 
 void mem_balance(void)
-{}
+{
+    heap_left = heap_left == 0 ? -1 : heap_left; /* what a reclaim finds */
+}
 
 uint32_t mem_reclaim_room(size_t frames)
 {
@@ -2277,13 +2282,14 @@ static int failure_judge(struct ext2_node **held, int which, int kind, int k, co
     tx_waits = kind >= 4;
     kind = kind >= 4 ? kind - 4 : kind;
     heap_left = kind == 0 ? k : -1;
+    heap_failed = 0;
     reads_left = kind == 1 ? k : -1;
     tx_left = kind == 2 ? k : -1;
     tx_first = kind == 3 ? k : -1;
     tx_poor = kind == 1;
     rc = failing_make(n, which);
     tx_poor = tx_waits = 0;
-    met = kind == 0 ? heap_left == 0 : kind == 1 ? reads_left < 0 : tx_refused;
+    met = kind == 0 ? heap_failed : kind == 1 ? reads_left < 0 : tx_refused;
     heap_left = reads_left = tx_left = tx_first = -1;
     tx_refused = 0;
     if (!met) {
