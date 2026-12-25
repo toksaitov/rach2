@@ -32,6 +32,10 @@ The build applies the patches [`patches/series`](patches/series) lists, in its o
 
 Every other problem keeps upstream's flags, so `-p` still exits with status 4 on a pointer block that holds a file's bytes or a directory block that is not one, and a person runs `e2fsck -f -y`. The programs themselves are unchanged.
 
+Its `[options]` section sets `no_optimize_extents`. `e2fsck` asks whether to optimize a tree of extents as soon as one of its levels has room for a block more than it needs, and writes into a file reserved whole, as the installed root's image is, leave such trees on Linux as here. Nothing is wrong with them, so a person's `e2fsck -f` passes over them without a question; a damaged tree is mended with the option as without it.
+
+The installed NixOS system has nixpkgs' `e2fsck`, which looks for the file in its own store path and finds none. Its kernel takes no write to a disk node, so there `e2fsck -fn` checks a disk, which asks nothing.
+
 ### Configuration
 
 The configure run uses the private uuid and blkid libraries, the resizer and pthreads, and turns off message catalogs, thread-local storage, `uuidd`, `fuse2fs`, the initrd helper, `e2image`, `e4defrag`, multiple-mount protection, backtraces, tdb and rpath. Pthreads are given as `PTHREAD_CFLAGS=-D_REENTRANT`, since musl has them in libc: left to probe, configure found them only with a cross compiler that takes `-pthread`, as Ubuntu's does and an `x86_64-elf` one does not, and the same commit built a different program on each. The build fails if `lib/config.h` lacks `HAVE_PTHREAD`. With them the library guards its cache with mutexes and reads a large volume's bitmaps on several threads, as a Linux distribution's build does. Each program is linked with `RDYNAMIC` empty: that flag exports every symbol for the backtrace, which is off, and the freestanding linker does not take it.
