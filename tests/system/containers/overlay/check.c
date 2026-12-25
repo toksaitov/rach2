@@ -305,6 +305,34 @@ static void mappings(void)
     puts("overlay: mappings and a program of the lower layers");
 }
 
+/** A file of the overlay open to write, or a mapping left of it, is a writer of
+ * the file system of its upper copy, which cannot be made read-only meanwhile,
+ * and of the copy, which does not run; one open to read is none. */
+static void writers(void)
+{
+    int fd = open("/merged/written", O_RDWR | O_CREAT, 0755);
+    void *map;
+
+    require(fd >= 0 && write(fd, "no program", 10) == 10, "open a file of the overlay to write");
+    require(execl("/back/upper/written", "written", (char *)NULL) < 0 && errno == ETXTBSY,
+            "refuse to run a copy that the overlay has open to write");
+    require(mount(NULL, "/back", NULL, MS_REMOUNT | MS_RDONLY, NULL) < 0 && errno == EBUSY,
+            "keep the upper file system writable below a file open to write");
+    map = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    require(map != MAP_FAILED && close(fd) == 0, "map the file and close it");
+    require(mount(NULL, "/back", NULL, MS_REMOUNT | MS_RDONLY, NULL) < 0 && errno == EBUSY,
+            "and below a mapping of it");
+    require(munmap(map, 4096) == 0 && (fd = open("/merged/written", O_RDONLY)) >= 0,
+            "unmap the file and open it to read");
+    require(mount(NULL, "/back", NULL, MS_REMOUNT | MS_RDONLY, NULL) == 0,
+            "make the upper file system read-only once nothing writes there");
+    require(open("/merged/written", O_WRONLY) < 0 && errno == EROFS,
+            "refuse to open to write above it");
+    require(mount(NULL, "/back", NULL, MS_REMOUNT, NULL) == 0 && close(fd) == 0 &&
+                unlink("/merged/written") == 0,
+            "make it writable again");
+}
+
 /** Copy up a lower file and verify shared stores and hard-link identity. */
 static void copy_up(void)
 {
@@ -522,6 +550,7 @@ int main(int argc, char **argv)
     listing();
     copy_up();
     mappings();
+    writers();
     interrupted_copy();
     names();
     climbs();

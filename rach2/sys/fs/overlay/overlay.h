@@ -77,7 +77,11 @@ struct ovl_fs {
 struct ovl_file {
     struct ovl_node *node;
     unsigned layer;
-    int writes; /* open for writing */
+    int writes; /* open for writing, or to cut the file */
+    /* For an open to write, a description that no program has, by which the
+     * open counts among the writers of the upper inode and of its mount
+     * (`fd_ofd_access`); NULL for another. */
+    struct open_file *writer;
     struct open_file real;
     fd_entry_t behind; /* a descriptor on `real`, for reading, in no table */
     /* The listing of a directory (listing.c). */

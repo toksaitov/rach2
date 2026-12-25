@@ -8,6 +8,7 @@
 #include "../../mm/kheap.h"
 #include "../../proc/process.h"
 #include "../ext2.h"
+#include "../fd.h"
 #include "../tmpfs.h"
 
 #define OVERLAY_MAGIC 0x794c7630u
@@ -271,6 +272,16 @@ static int open_real(struct ovl_file *f, struct ovl_node *n, int flags)
     return rc ? rc : vfs_open_node(real->vmnt, real->vnode, flags, &real->fhandle);
 }
 
+/** Count `f` as a writer of the upper inode `upper` and of its mount until its
+ * release, as the open of the upper file in Linux's `ovl_open_realfile` does:
+ * 0; -ETXTBSY for a file that a program runs from; -EROFS through a mount that
+ * is read-only or becomes so; or -ENOMEM. */
+static int writer_take(struct ovl_file *f, const struct vfs_ref *upper)
+{
+    f->writer = fd_ofd_new();
+    return f->writer ? fd_ofd_access(f->writer, upper, 1) : -ENOMEM;
+}
+
 /** Open the visible backing inode, copying it up first for a write open, under
  * the file's own lock (`ovl_copy_up`), so that the copy of a long file holds up
  * those alone that want that file changed. Such a handle keeps the hold of the
@@ -289,13 +300,17 @@ static int ovl_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
         rc = ovl_copy_up(mnt, n, &upper);
         f->writes = rc == 0;
     }
+    if (!rc && (flags & 3) != 0 && (flags & 3) != 3) {
+        rc = writer_take(f, &upper);
+    }
     if (!rc) {
         rc = open_real(f, n, flags);
-        if (rc && f->writes) {
-            vfs_ref_put(&upper);
-        }
     }
     if (rc) {
+        fd_ofd_unref(f->writer);
+        if (f->writes) {
+            vfs_ref_put(&upper);
+        }
         kfree(f);
         return rc;
     }
@@ -319,6 +334,7 @@ static void ovl_release(struct vfs_mount *mnt, void *handle)
 
     ovl_dir_reset(mnt->priv, f);
     vfs_release(f->real.vmnt, f->real.fhandle);
+    fd_ofd_unref(f->writer);
     if (f->writes) {
         ovl_put_real(f->real.vmnt, f->real.vnode);
     }
