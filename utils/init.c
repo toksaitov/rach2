@@ -1831,11 +1831,16 @@ static int uuid_place(const char *list, const char *uuid)
     return -1;
 }
 
+/* The bit of e2fsck's status when it caught SIGTERM or SIGINT and stopped
+ * (FSCK_CANCELED in its e2fsck.h). */
+#define E2FSCK_CANCELED 32
+
 /**
  * Run `e2fsck -p` on the partition node or image file `node`, wait for it and
  * say its status on the console. Returns the status, or -1, having said why,
  * when the check did not run to its end, which says nothing of the volume:
- * no fork succeeded, the program could not be started, or a signal ended it.
+ * no fork succeeded, the program could not be started, or a signal ended it,
+ * one that e2fsck catches among them.
  * A fork that fails is retried up to five times a second apart, because a
  * check skipped is a repair not made.
  */
@@ -1873,6 +1878,10 @@ static int run_e2fsck(char *node)
     }
     if (WEXITSTATUS(status) == 127) {
         fprintf(stderr, "init: e2fsck: %s: not started\n", node);
+        return -1;
+    }
+    if (WEXITSTATUS(status) & E2FSCK_CANCELED) {
+        fprintf(stderr, "init: e2fsck: %s: canceled\n", node);
         return -1;
     }
     fprintf(stderr, "init: e2fsck: %s: status %d\n", node, WEXITSTATUS(status));
