@@ -922,12 +922,12 @@ static void ahead_right(int i, const struct ext2_fresh *f)
 
 /** Between two handles each file's note of fresh blocks has its runs in order,
  * none beside another, and the volume has all of their blocks unwritten, and
- * those ahead. */
+ * those ahead. Not looked at while the disk refuses to read. */
 static void notes_right(void)
 {
     int i;
 
-    for (i = 0; i < FILES; i++) {
+    for (i = 0; i < FILES && !unread; i++) {
         struct ext2_node *n = files[i].n;
         const struct ext2_fresh *f = em->fresh;
         uint32_t k, at, end = 0;
@@ -2543,6 +2543,70 @@ static void room_rows(void)
     }
 }
 
+extern int around_ino_err; /* of ext2_around_host.c, with the next */
+extern uint64_t around_ino_err_of;
+
+static void rest_extents(struct file *f);
+
+/** Mount the volume `made` with file 0 being written, in more extents than its
+ * inode has room for and nothing of it in the cache, and do `work` while the
+ * disk reads nothing: the file's blocks are not told and the journal goes on,
+ * so the file must have the error for syncfs(2) and its own syncs to report. */
+static void lost_tree(const uint8_t *made, const char *name, int (*work)(void))
+{
+    struct file *f = &files[0];
+    int rc;
+
+    volume_mount(made, name);
+    rest_extents(f);
+    check(bcache_sync(&dev) == 0 && bcache_invalidate(&dev) == 0, "the cache does not empty");
+    around_ino_err = 0;
+    around_ino_err_of = 0;
+    unread = 1;
+    rc = work();
+    unread = 0;
+    check(journal.error == 0, "the journal stopped");
+    check(rc != 0 || (around_ino_err == -EIO && around_ino_err_of == f->ino),
+          "%d for a file left out, with error %d of file %u", rc, around_ino_err,
+          (unsigned)around_ino_err_of);
+    around_ino_err = 0;
+}
+
+/** The sync of the volume. */
+static int lost_sync(void)
+{
+    return OPS->sync(&mnt);
+}
+
+/** The last close of file 0, and its last put. */
+static int lost_close(void)
+{
+    file_close(&files[0]);
+    return 0;
+}
+
+/** A sync that cannot read the tree of a file, after which the next one has all
+ * of it, and a last put that cannot, which leaves the file as the volume has
+ * it. */
+static void lost_trees(const uint8_t *made)
+{
+    struct file *f = &files[0];
+    void *node = 0;
+
+    lost_tree(made, "a sync without the tree", lost_sync);
+    check(f->n->fresh != 0, "the file is told");
+    check(OPS->sync(&mnt) == 0 && around_ino_err == 0 && file_equal(medium, f), "the next sync");
+    volume_unmount();
+
+    lost_tree(made, "a last put without the tree", lost_close);
+    check(OPS->lookup(&mnt, mnt.root, "f0", &node) == 0 && OPS->open(&mnt, node, 0, &f->open) == 0,
+          "the file opens again");
+    f->n = node;
+    check(f->n->size == 0 && !f->n->fresh, "the file has %d bytes", (int)f->n->size);
+    f->size = 0;
+    volume_unmount();
+}
+
 /** Stop the journal, as a commit that fails does. */
 static void lost_journal(void)
 {
@@ -2580,6 +2644,8 @@ static void lost_rows(void)
         check(file_reads(f), "the data is no longer in memory");
         volume_stopped();
     }
+
+    lost_trees(made);
 
     volume_mount(made, "no memory");
     kheap_host_fail_in = 1;

@@ -2364,7 +2364,8 @@ void vfs_wb_err_set(struct vfs_mount *mnt, int rc);
 
 /**
  * Record the failure `rc` of a write-back of the shared mappings' pages of
- * the file `ino` of the file system `mnt` shows in the file's own error
+ * the file `ino` of the file system `mnt` shows, or of new blocks that its
+ * type could not give the file on the disk, in the file's own error
  * sequence, which each description of the file reports once through its
  * fsync, fdatasync or MS_SYNC (`vfs_ino_err_check`), and for syncfs in
  * `sb_wb_err`, as Linux's mapping_set_error records it in the inode's

@@ -110,6 +110,18 @@ void vfs_wb_err_set(struct vfs_mount *m, int rc)
     (void)rc;
 }
 
+/* The last failure that a file's own error sequence took, and the file. */
+int around_ino_err;
+uint64_t around_ino_err_of;
+
+/** Keep the failure for the row to read. */
+void vfs_ino_err_set(struct vfs_mount *m, uint64_t ino, int rc)
+{
+    (void)m;
+    around_ino_err = rc;
+    around_ino_err_of = ino;
+}
+
 /** Nothing: a test has one volume. */
 void vfs_given(struct vfs_mount *m)
 {

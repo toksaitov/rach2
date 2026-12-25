@@ -301,6 +301,13 @@ void vfs_wb_err_set(struct vfs_mount *m, int rc)
     (void)rc;
 }
 
+void vfs_ino_err_set(struct vfs_mount *m, uint64_t ino, int rc)
+{
+    (void)m;
+    (void)ino;
+    (void)rc;
+}
+
 void vfs_given(struct vfs_mount *m)
 {
     (void)m;

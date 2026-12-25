@@ -1053,7 +1053,10 @@ static void node_closed_store(struct ext2_mount *em, struct ext2_node *n)
  * (fs/ext2/inode.c:86-110): the reader reported the damage it met, as the
  * store does a table block it cannot write (`ext2_inode_write`), and a
  * failed write is recorded as one, so the mount's error bit or its failure
- * keeps the valid bit off the volume. An unlinked inode's write-back error
+ * keeps the valid bit off the volume. Fresh blocks that the store could not
+ * tell are lost to the file with the node, so their failure goes into the
+ * file's error sequence (`vfs_ino_err_set`), which syncfs(2) and the next
+ * description's sync report. An unlinked inode's write-back error
  * sequence goes before its bit is freed (`ext2_release_inode`), or here on
  * a mount that writes nothing, where it would otherwise stay until the
  * unmount. The caller holds no file lock. Ends the count `node_last` took.
@@ -1073,6 +1076,9 @@ static void node_free(struct ext2_mount *em, struct ext2_node *n)
         if (rc != 0) {
             klog(KLOG_WARN, "ext2", "inode %d: not %s at its last put", (int)n->ino,
                  freed ? "freed" : "stored");
+        }
+        if (rc != 0 && !freed && n->fresh) {
+            vfs_ino_err_set(em->mnt, n->ino, rc);
         }
     } else if (n->unlinked) {
         vfs_ino_forget(em->mnt, n->ino);

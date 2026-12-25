@@ -434,6 +434,14 @@ void vfs_wb_err_set(struct vfs_mount *m, int rc)
     wb_err_last = rc;
 }
 
+/** Nothing: only a file with fresh blocks has it called, on ext4. */
+void vfs_ino_err_set(struct vfs_mount *m, uint64_t ino, int rc)
+{
+    (void)m;
+    (void)ino;
+    (void)rc;
+}
+
 /* The times the driver told the VFS of a file the medium may lack
  * (`vfs_given`). */
 static int given_told;

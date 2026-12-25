@@ -738,6 +738,14 @@ void vfs_wb_err_set(struct vfs_mount *m, int rc)
     (void)rc;
 }
 
+/** Nothing, as `vfs_wb_err_set`. */
+void vfs_ino_err_set(struct vfs_mount *m, uint64_t ino, int rc)
+{
+    (void)m;
+    (void)ino;
+    (void)rc;
+}
+
 /** Whether the mount's device has gone, by the device's own mark. */
 int vfs_mount_gone(const struct vfs_mount *m)
 {
