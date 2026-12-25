@@ -1973,34 +1973,42 @@ static int rename_by(struct vfs_mount *mnt, void *olddir, const char *oldname, v
  * disk before a commit has the new name. Its fresh blocks are told to the
  * volume (`ext2_fresh_place`), and where the file is to replace another, its
  * pages get their blocks first, where stores through a mapping have none yet
- * (`ext2_data_place`), as Linux's `ext4_rename` sees to for both. The caller
- * holds the locks `ext2_rename` wants, under which neither name changes, and is
- * not admitted yet. The rename goes on after any failure, as Linux's does: it
- * looks the names up again itself, and a page that could not be written is
- * reported by the file's next `fsync`.
+ * (`ext2_data_place`), as Linux's `ext4_rename` sees to for both. With
+ * VFS_RENAME_EXCHANGE in `flags` both files get a new name, so the fresh blocks
+ * of both are told. The caller holds the locks `ext2_rename` wants, under which
+ * neither name changes, and is not admitted yet.
+ *
+ * 0; or -errno when the blocks of a file are not told, with which the rename
+ * fails before a name changes. Linux's goes on there, and a stop may then leave
+ * neither the old file nor the new one. After any other failure the rename goes
+ * on, as Linux's does: it looks the names up again itself, and a page that
+ * could not be written is reported by the file's next `fsync`.
  */
-void ext2_rename_place(struct vfs_mount *mnt, void *olddir, const char *oldname, void *newdir,
-                       const char *newname)
+int ext2_rename_place(struct vfs_mount *mnt, void *olddir, const char *oldname, void *newdir,
+                      const char *newname, uint32_t flags)
 {
     struct ext2_mount *em = ext2_em_of(mnt);
-    void *n, *victim = 0;
+    int swap = (flags & VFS_RENAME_EXCHANGE) != 0, rc = 0;
+    void *n, *other = 0;
 
     if (!em->journal || k_strlen(newname) > EXT2_NAME_MAX) {
-        return;
+        return 0;
     }
-    if (ext2_lookup(mnt, newdir, newname, &victim) != 0) {
-        victim = 0;
+    if (ext2_lookup(mnt, newdir, newname, &other) != 0) {
+        other = 0;
     }
-    if ((victim || em->fresh) && ext2_lookup(mnt, olddir, oldname, &n) == 0) {
-        if (victim && n != victim && (((struct ext2_node *)n)->mode & S_IFMT_) == S_IFREG_) {
+    if ((other || em->fresh) && ext2_lookup(mnt, olddir, oldname, &n) == 0) {
+        if (other && !swap && n != other && (((struct ext2_node *)n)->mode & S_IFMT_) == S_IFREG_) {
             (void)ext2_data_place(em, n);
         }
-        ext2_fresh_place(em, n);
+        rc = ext2_fresh_place(em, n);
         ext2_put(mnt, n);
     }
-    if (victim) {
-        ext2_put(mnt, victim);
+    if (other) {
+        rc = rc == 0 && swap ? ext2_fresh_place(em, other) : rc;
+        ext2_put(mnt, other);
     }
+    return rc;
 }
 
 /**

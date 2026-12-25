@@ -818,6 +818,9 @@ int ext2_tx_forget(struct ext2_mount *m, ext2_blk_t blk)
     return 0;
 }
 
+/* Whether no handle takes a name for the commit's data. */
+static int data_refused;
+
 int ext2_tx_data(struct ext2_mount *m, const struct ext2_node *n, uint64_t from, uint64_t len)
 {
     int i;
@@ -827,6 +830,9 @@ int ext2_tx_data(struct ext2_mount *m, const struct ext2_node *n, uint64_t from,
         return 0;
     }
     check(h.depth > 0, "data named with no handle");
+    if (data_refused) {
+        return -EIO;
+    }
     for (i = 0; i < running.nfiles && running.file[i] != n->ino; i++) {
     }
     running.file[i] = n->ino;
@@ -2018,6 +2024,35 @@ static void late_rows(void)
     }
 }
 
+/* The names file 0 may get, in the order of `told_name`. */
+#define TOLD_NAMES 5
+
+/** Give file 0 another name: a new one, that of file 1, a second one, or in an
+ * exchange that of file 1, asked for from either side. 0 or -errno. */
+static int told_name(int how)
+{
+    void *root = mnt.root;
+    int rc;
+
+    OPS->lock_node(&mnt, root);
+    switch (how) {
+    case 0:
+        rc = OPS->rename(&mnt, root, "f0", root, "new");
+        break;
+    case 1:
+        rc = OPS->rename(&mnt, root, "f0", root, "f1");
+        break;
+    case 2:
+        rc = OPS->link(&mnt, root, "new", files[0].n);
+        break;
+    default:
+        rc = OPS->rename_flags(&mnt, root, how == 3 ? "f0" : "f1", root, how == 3 ? "f1" : "f0",
+                               VFS_RENAME_EXCHANGE);
+    }
+    OPS->unlock_node(&mnt, root);
+    return rc;
+}
+
 /** Do to the file what has its data go before the next commit. 0 or -errno. */
 static int told_by(int how, struct file *f)
 {
@@ -2032,11 +2067,7 @@ static int told_by(int how, struct file *f)
     case 1:
     case 2:
     case 3:
-        OPS->lock_node(&mnt, mnt.root);
-        rc = how == 3 ? OPS->link(&mnt, mnt.root, "new", f->n)
-                      : OPS->rename(&mnt, mnt.root, "f0", mnt.root, how == 1 ? "new" : "f1");
-        OPS->unlock_node(&mnt, mnt.root);
-        return rc;
+        return told_name(how - 1);
     case 4:
         return file_truncate(f, 100000);
     case 5:
@@ -2048,6 +2079,9 @@ static int told_by(int how, struct file *f)
     case 8:
         rc = OPS->bmap(&mnt, f->n, 3, &block, &size);
         return rc == 0 && block == 0 ? -EIO : rc;
+    case 9:
+    case 10:
+        return told_name(how - 6);
     default:
         mnt.flags |= VFS_MS_SYNCHRONOUS;
         file_append(f, 10);
@@ -2056,17 +2090,61 @@ static int told_by(int how, struct file *f)
     }
 }
 
+/** The inode that the root directory has under `name`, or 0. */
+static uint32_t told_ino(const char *name)
+{
+    void *n = 0;
+    uint32_t ino;
+
+    if (OPS->lookup(&mnt, mnt.root, name, &n) != 0) {
+        return 0;
+    }
+    ino = ((struct ext2_node *)n)->ino;
+    OPS->put(&mnt, n);
+    return ino;
+}
+
+/** A file whose blocks cannot be told gets no other name, and the file that has
+ * the name keeps it with all its bytes, also after a stop. Once they can be
+ * told, the same call has the file in the next commit. */
+static void told_refused(const uint8_t *made)
+{
+    struct file *f = &files[0];
+    int k, rc;
+
+    for (k = 0; k < TOLD_NAMES; k++) {
+        volume_mount(made, "a name refused");
+        file_append(&files[1], 50000);
+        check(OPS->fsync(&mnt, files[1].open) == 0, "the old file");
+        file_append(f, 200000);
+        data_refused = 1;
+        rc = told_name(k);
+        data_refused = 0;
+        check(rc == -EIO, "name %d of a file that is not told: %d", k, rc);
+        check(told_ino("f0") == f->ino && told_ino("f1") == files[1].ino && !told_ino("new"),
+              "name %d changed all the same", k);
+        commit_late(f, 0, "the file without another name");
+        check(file_equal(medium, &files[1]), "the old file is not there");
+        rc = told_name(k);
+        check(rc == 0, "name %d once the file can be told: %d", k, rc);
+        commit_whole(f, "the same call again");
+        volume_unmount();
+    }
+}
+
 /** A file that was closed, named, cut or asked for its blocks keeps its data in
  * the next commit. */
 static void told_rows(void)
 {
-    static const char *const how[] = {
-        "a close",   "a rename", "a rename over another", "a link", "a cut", "a growth", "a hole",
-        "fallocate", "bmap",     "a strict write"};
+    static const char *const how[] = {"a close",     "a rename",    "a rename over another",
+                                      "a link",      "a cut",       "a growth",
+                                      "a hole",      "fallocate",   "bmap",
+                                      "an exchange", "an exchange", "a strict write"};
     uint8_t *made = volume_make(4096, 24);
     int k, rc;
 
-    for (k = 0; k < 10; k++) {
+    told_refused(made);
+    for (k = 0; k < 12; k++) {
         volume_mount(made, how[k]);
         file_append(&files[0], 200000);
         commit_late(&files[0], 0, "before");
@@ -2588,6 +2666,7 @@ static void rest_rows(void)
     sound(medium, "many runs");
     check(file_begun(medium, f) > 32 * 3 * 4096, "the runs before the last note are not there");
     volume_unmount();
+    note_rows(made);
 
     for (i = 0; i < 2; i++) {
         volume_mount(made, i ? "a turn in many handles" : "a close in many handles");
@@ -2617,7 +2696,6 @@ static void rest_rows(void)
     turn();
     check(OPS->fdatasync(&mnt, f->open) == 0 && file_equal(medium, f), "fdatasync behind it");
     volume_unmount();
-    note_rows(made);
 
     volume_mount(made, "no name");
     f = &files[5];
