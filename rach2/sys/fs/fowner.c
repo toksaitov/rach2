@@ -31,9 +31,11 @@ struct fown_who {
 
 struct fown {
     volatile unsigned int refs;
-    volatile unsigned int owed; /* 1 while on a processor's list */
-    struct fown *next;          /* the next on that list */
-    struct spinlock lock;       /* over `who`; nothing is taken under it */
+    volatile unsigned int owed;   /* 1 while on a processor's list */
+    volatile unsigned int unsent; /* the signals owed and not yet posted, one
+                                     that `fown_post` is posting too */
+    struct fown *next;            /* the next on that list */
+    struct spinlock lock;         /* over `who`; nothing is taken under it */
     struct fown_who who;
 };
 
@@ -252,8 +254,16 @@ void fown_owe_urgent(struct fown *f)
     if (ref_cmpxchg(&f->owed, 0, 1) != 0) {
         return; /* the one owed is sent after this */
     }
+    (void)ref_add(&f->unsent, 1);
     f->next = me->net_owed;
     me->net_owed = fown_get(f);
+}
+
+void fown_wait_sent(const struct fown *f)
+{
+    while (f->unsent != 0) {
+        arch_relax();
+    }
 }
 
 /** `owed` is cleared before the signal, so that urgent data which comes after
@@ -266,6 +276,7 @@ void fown_post(struct fown *owed)
         owed = f->next;
         (void)ref_cmpxchg(&f->owed, 1, 0);
         fown_signal(f, SIGURG);
+        (void)ref_add(&f->unsent, (unsigned int)-1);
         fown_put(f);
     }
 }

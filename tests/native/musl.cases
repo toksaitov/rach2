@@ -106,6 +106,7 @@ case musl/textbusymusl root:krffs stage:musl/statushelper -- musl/textbusymusl h
 # Left out: the framebuffer's row, which the case that follows runs alone.
 case musl/smptlbmusl alone -- musl/smptlbmusl
 case musl/tcpreadymusl alone -- musl/tcpreadymusl
+case musl/urgmusl -- musl/urgmusl
 case musl/threadscaling ids:1000 alone -- musl/threadscaling
 case musl/threadmusl ports:7480,7481 -- musl/threadmusl machine=native
 case musl/threadmusl.framebuffer console -- musl/threadmusl row=framebuffer

@@ -5291,9 +5291,13 @@ static uint32_t stream_mark(const struct socket *sock, uint32_t from)
  * byte with nothing taken, SIGURG above all, whose handler is to look at the
  * mark before a read goes past it: 0 for none, -EINTR, or -EAGAIN for a receive
  * that does not wait, as Linux's tcp_recvmsg_locked answers. `deadline` is the
- * receive's: with SO_RCVTIMEO set the call is not started again. */
-static int32_t mark_interrupted(int nonblock, uint64_t deadline)
+ * receive's: with SO_RCVTIMEO set the call is not started again. The caller has
+ * `sock`, whose SIGURG for this byte is posted by the answer. */
+static int32_t mark_interrupted(const struct socket *sock, int nonblock, uint64_t deadline)
 {
+    if (sock->owner) {
+        fown_wait_sent(sock->owner);
+    }
     if (!signal_pending()) {
         return 0;
     }
@@ -5376,7 +5380,7 @@ static int32_t stream_readv_locked(struct socket *sock, const struct kernel_iove
         from = peek ? copied + hole : 0;
         mark = stream_mark(sock, from);
         if (mark == 0) {
-            r = copied > 0 ? 0 : mark_interrupted(nonblock, deadline);
+            r = copied > 0 ? 0 : mark_interrupted(sock, nonblock, deadline);
             if (copied > 0 || r != 0) {
                 break;
             }
