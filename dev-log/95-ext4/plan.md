@@ -565,6 +565,7 @@ Memory:
 | A program's change to its private copy of a file could reach the file and every other program that has it | The copy is made whenever a file or another program may have the page | `499604ecd5` |
 | With swap on, some memory was not given back until the programs that had it ended, so that short memory got shorter | It is given back as other swapped memory is | `c14121b372` |
 | Programs could be ended for want of memory while the pages of large files that they had mapped stayed in memory unused | Such pages are given back while the file is still mapped | `e8eb1e759a` |
+| A program could be ended for want of memory while a large file that was mapped was being written to the disk, though most of the file's pages could have been given back | The writing rests now and then, so that such pages are given back meanwhile | `401f9db316` |
 | The kernel could use the record of a thread or of a FUSE mount that was already freed, which can stop the machine | Each record stays until its last reader is done | `85751fca2a`, `51fe25682f`, `85996306fb` |
 
 Waits, and calls that answered wrong:
