@@ -1,6 +1,6 @@
 # Set up a recovery login and print its repair commands.
 
-export PATH=/bin:/usr/bin
+export PATH=/bin:/usr/bin:/sbin
 export HOME="${HOME:-/root}"
 cd "$HOME"
 
@@ -47,10 +47,22 @@ cd "$HOME"
         printf '/dev/disk%sp%s\n' "$disk" "$entry"
     }
 
+    # Print the data partition of the disk that the root $1 is on, which is
+    # known by the label its volume has, or nothing.
+    recovery_data() {
+        blkid "${1%p*}"p* | sed -n 's/^\([^:]*\):.* LABEL="Rach2 data" .*/\1/p' | head -n 1
+    }
+
+    data=
     if root=$(recovery_root); then
         check="/sbin/e2fsck $root"
+        data=$(recovery_data "$root")
     else
         check=rach2-recover
     fi
-    sed "s|@CHECK@|$check|" /etc/motd
+    if [ -n "$data" ]; then
+        sed "s|@CHECK@|$check|; s|@DATA@|$data|" /etc/motd
+    else
+        sed "s|@CHECK@|$check|; /@DATA@/d" /etc/motd
+    fi
 )
