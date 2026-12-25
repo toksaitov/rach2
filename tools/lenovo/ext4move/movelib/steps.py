@@ -15,6 +15,7 @@ from .durable import (
     flush,
     flush_dir,
     forget,
+    has_begun,
     open_uncached,
     read_at,
     replace,
@@ -191,7 +192,7 @@ def judge_image(machine, target):
 def move_out(machine, target, image, notes, progress):
     """The whole partition to the file image."""
     for way in ("in", "back"):
-        if "zeroing" in (Record.peek(notes(f"{way}.record")) or {}):
+        if has_begun(notes(f"{way}.record")):
             raise Refused(
                 f"`{way}` has begun on this partition, so {image} stays as it came out; "
                 "another move has notes and files of its own"

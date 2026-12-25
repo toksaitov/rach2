@@ -258,3 +258,12 @@ def retire(path):
             n += 1
         os.rename(path, f"{path}.{n}")
         flush_dir(path)
+
+
+def has_begun(path):
+    """Whether a way has written the partition: the record in path says so, or
+    one that `retire` set aside, whose way was another's to undo."""
+    names = [path]
+    while os.path.exists(f"{path}.{len(names)}"):
+        names.append(f"{path}.{len(names)}")
+    return any("zeroing" in (Record.peek(name) or {}) for name in names)

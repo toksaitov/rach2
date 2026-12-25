@@ -618,15 +618,28 @@ def copies_read(bench, _, __):
 
 def out_again(bench, _, __):
     """`out` is refused once a way into the partition has begun, though its
-    image can be written: that is the old volume, and the partition is not."""
+    image can be written: that is the old volume, and the partition is not. So
+    it is when the way back has set the record of `in` aside and then stopped
+    before its own first write."""
     case = Case(bench, "out-again", bench.old)
     path = f"{case.dir}/image"
     write(path, bench.old)
-    for way_in in (("in", bench.new_image), ("back", bench.old_image)):
-        case.ok(*way_in)
+
+    def refused():
         said = [(case.move("out", path), case.said) for _ in range(2)]
         assert read(path) == bench.old, "the image of the old volume was written"
         assert all(status == 3 and "has begun" in text for status, text in said), said
+
+    case.ok("in", bench.new_image)
+    refused()
+    case.set("lose", 3)
+    case.expect(1, "back", bench.old_image, patience="0")
+    case.set("lose", 0)
+    assert os.path.exists(f"{case.notes}/in.record.1"), "the record of `in` was not set aside"
+    assert "zeroing" not in Record.peek(f"{case.notes}/back.record"), "the way back has begun"
+    refused()
+    case.ok("back", bench.old_image)
+    refused()
     case.end()
 
 
