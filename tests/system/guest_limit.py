@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """guest_limit.py: start a QEMU guest and read one that stopped before ending it.
 
-Usage: guest_limit.py [-c CONSOLE] LIMIT OUT QEMU [ARG...]
+Usage: guest_limit.py LIMIT OUT QEMU [ARG...]
 
-The command runs one guest and gives its status. A guest that has not ended
-after LIMIT seconds is read into OUT and ended, with status 124. CONSOLE names
-the file its console goes to, whose growth then says that the guest went on;
+The command stands where a script by hand would have timeout(1): it runs one
+guest and gives its status. A guest that has not ended after LIMIT seconds is
+read into OUT and ended, with status 124. When its console goes to a file, by
+`-serial file:PATH`, the growth of that file says that the guest went on, and
 its last lines are copied to OUT. The checks of this tree import start() and
 stopped(), which do the same with a limit of their own.
 
@@ -26,6 +27,7 @@ import ctypes
 import errno
 import os
 import select
+import signal
 import socket
 import subprocess
 import sys
@@ -198,17 +200,20 @@ def stopped(qemu, out, console=None):
 
 def main(args):
     """Run the guest that `args` name."""
-    path = None
-    if args[:1] == ["-c"]:
-        path, args = args[1], args[2:]
     if len(args) < 3:
         print(__doc__.split("\n\n")[1], file=sys.stderr)
         return 2
     limit, out, command = float(args[0]), args[1], args[2:]
+    paths = [word[5:] for option, word in zip(command, command[1:])
+             if option == "-serial" and word.startswith("file:")]
+    path = paths[0] if paths else None
 
     def size():
         return os.path.getsize(path) if os.path.exists(path) else 0
 
+    # Whoever ends this program ends the guest with it.
+    for number in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(number, lambda number, _: sys.exit(128 + number))
     qemu = start(command, stdin=subprocess.DEVNULL)
     try:
         return qemu.wait(limit)

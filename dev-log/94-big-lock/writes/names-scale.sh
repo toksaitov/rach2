@@ -5,7 +5,8 @@
 # for virtio disks, ext2 and ext4, as 0.ko, 1.ko and so on in the order to load.
 # Ours has an ext3 volume in the place of the ext4 one.
 # The guest has four processors and 6 GiB; its disks are files in TMPDIR, best
-# on a tmpfs, and go at the end. It takes some 10 s.
+# on a tmpfs, and go at the end. It takes some 10 s. A guest that has not ended
+# after 60 s is read into TMPDIR/names-scale.PID.stopped.
 top=$(git rev-parse --show-toplevel)
 krffs=${KRFFS:-$top/build/krffs}
 t=$(mktemp -d "${TMPDIR:-/tmp}/names-scale.XXXXXX") || exit 1
@@ -25,7 +26,8 @@ else
         exit 1
     append="console=ttyS0"
 fi
-timeout 60 qemu-system-x86_64 -nodefaults -accel kvm -cpu host -smp 4 -m 6G -kernel "$1" \
+python3 "$top/tests/system/guest_limit.py" 60 "${TMPDIR:-/tmp}/names-scale.$$.stopped" \
+    qemu-system-x86_64 -nodefaults -accel kvm -cpu host -smp 4 -m 6G -kernel "$1" \
     -initrd "$t/initrd" -append "$append" -drive "file=$t/ext2,format=raw,if=virtio,cache=unsafe" \
     -drive "file=$t/ext4,format=raw,if=virtio,cache=unsafe" -serial "file:$t/console" \
     -display none -no-reboot </dev/null || exit 1

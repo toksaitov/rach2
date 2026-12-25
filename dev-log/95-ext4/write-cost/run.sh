@@ -12,7 +12,9 @@
 # 4 processors and 4 GiB of memory given at its start. OUT gets the console's
 # text. Each WORD goes on the kernel's line (writecost.c). WC_FEATURES in the
 # environment gives the volume those features of mke2fs's -O in place of the
-# type's own. The scratch, in /dev/shm, is removed at the end.
+# type's own. The scratch, in /dev/shm, is removed at the end. A guest that has
+# not ended after LIMIT seconds, 600 unless it is set, is read into OUT.stopped
+# and ended.
 set -eu
 kind=${1:?usage: run.sh rach2|linux KERNEL TYPE OUT [WORD...]} kernel=$2 type=$3 out=$4
 shift 4
@@ -39,7 +41,8 @@ else
     printf 'dir 0755 /sbin\nfile 0755 /sbin/init %s\ndir 0755 /mnt\n' "$work/init" > "$work/list"
     build/krffs/stageimage.krffs "$work/list" "$work/image" > /dev/null
 fi
-FLUSHCOST=$work/flush LD_PRELOAD=$work/flushcost.so qemu-system-x86_64 -accel kvm \
+FLUSHCOST=$work/flush LD_PRELOAD=$work/flushcost.so \
+    python3 tests/system/guest_limit.py "${LIMIT:-600}" "$out.stopped" qemu-system-x86_64 -accel kvm \
     -cpu host,invtsc=on -smp 4 -m 4096 -mem-prealloc -kernel "$kernel" -initrd "$work/image" \
     -append "$line" -serial "file:$out" -display none -no-reboot -net none -drive \
     "file=$work/disk,format=raw,if=virtio,cache=writeback,aio=threads,throttling.bps-write=500000000,throttling.bps-write-max=500000000"

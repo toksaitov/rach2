@@ -4,7 +4,8 @@
 # 1 GiB ext2 volume and an ext3 one, and print what it says. With `linux` KERNEL
 # is a directory that tests/system/ext4/mklinux.sh made with PROGRAM. OPTIONS
 # has more words for the mke2fs of the ext3 volume. The volumes are files in
-# TMPDIR, best on a tmpfs, and go at the end, after e2fsck has read them.
+# TMPDIR, best on a tmpfs, and go at the end, after e2fsck has read them. A
+# guest that has not ended after 80 s is read into TMPDIR/one.PID.stopped.
 top=$(git rev-parse --show-toplevel)
 krffs=${KRFFS:-$top/build/krffs}
 t=$(mktemp -d "${TMPDIR:-/tmp}/one.XXXXXX") || exit 1
@@ -26,7 +27,8 @@ else
         STAGEIMAGE_DEPS=/dev/null "$krffs/stageimage.krffs" "$t/list" "$initrd" >/dev/null ||
         exit 1
 fi
-timeout 80 qemu-system-x86_64 -nodefaults -accel kvm -cpu host -smp 4 -m 4G -kernel "$kernel" \
+python3 "$top/tests/system/guest_limit.py" 80 "${TMPDIR:-/tmp}/one.$$.stopped" \
+    qemu-system-x86_64 -nodefaults -accel kvm -cpu host -smp 4 -m 4G -kernel "$kernel" \
     -initrd "$initrd" -append "$append" -drive "file=$t/ext2,format=raw,if=virtio,cache=unsafe" \
     -drive "file=$t/ext3,format=raw,if=virtio,cache=unsafe" -serial "file:$t/console" \
     -display none -no-reboot </dev/null || exit 1

@@ -5,7 +5,8 @@
 # PROGRAM, which is turns.c built by ../../94-big-lock/timers-graphics/build.sh.
 # The volumes are files in TMPDIR, best on a tmpfs, and go at the end. The last
 # of them is an ext2 one that Rach2 fills before it gets a journal. Ten turns,
-# the default, take about a minute.
+# the default, take about a minute. A guest that has not ended after 60 s is
+# read into TMPDIR/turns.PID.stopped.
 top=$(git rev-parse --show-toplevel)
 krffs=${KRFFS:-$top/build/krffs}
 t=$(mktemp -d "${TMPDIR:-/tmp}/turns.XXXXXX") || exit 1
@@ -32,7 +33,8 @@ guest() # KERNEL INITRD WORDS: run a turn, its console in $t/console
     for i in 0 1 2 3 4 5; do
         set -- "$@" -drive "file=$t/disk$i,format=raw,if=virtio,cache=unsafe"
     done
-    timeout 60 "${QEMU:-qemu-system-x86_64}" -nodefaults -accel kvm -cpu host -smp 4 -m 2G "$@" \
+    python3 "$top/tests/system/guest_limit.py" 60 "${TMPDIR:-/tmp}/turns.$$.stopped" \
+        "${QEMU:-qemu-system-x86_64}" -nodefaults -accel kvm -cpu host -smp 4 -m 2G "$@" \
         -serial "file:$t/console" -display none -no-reboot </dev/null
 }
 bad=0
