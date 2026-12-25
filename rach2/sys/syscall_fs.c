@@ -883,6 +883,7 @@ static int32_t file_write_piece(const struct open_file *ofd, uintptr_t from, uin
     if (take == 0) {
         return 0;
     }
+    filemap_file_grows(ofd->vmnt, ofd->vnode, pos);
     n = vfs_write(ofd->vmnt, ofd->fhandle, snap->buf, take, pos);
     if (n > 0) {
         filemap_disk_written(ofd->vmnt, ofd->ino, pos, snap->buf, (uint32_t)n);
@@ -1433,6 +1434,9 @@ long ksys_ftruncate(int fd, long long length)
     }
     ns = size_ns_lock(entry->ofd);
     rc = fsize_growth_refused(entry->ofd, (uint64_t)length);
+    if (rc == 0 && own) {
+        filemap_file_grows(entry->ofd->vmnt, entry->ofd->vnode, (uint64_t)length);
+    }
     if (rc == 0) {
         rc = vfs_truncate(entry->ofd->vmnt, entry->ofd->fhandle, (uint64_t)length, 1);
     }
@@ -17243,6 +17247,9 @@ static int32_t truncate_ref(struct vfs_ref *ref, long long length, const struct 
     if (rc == 0) {
         rc = walk_handoff(st);
     }
+    if (rc == 0 && own) {
+        filemap_file_grows(desc->vmnt, desc->vnode, (uint64_t)length);
+    }
     if (rc == 0) {
         rc = vfs_truncate(desc->vmnt, desc->fhandle, (uint64_t)length, 0);
     }
@@ -20610,6 +20617,8 @@ static uint32_t fallocate_type(fd_entry_t *entry)
  * written over the change later, and afterwards those of a punched or zeroed
  * range are zeroed, and those from a collapsed or an inserted one on are taken
  * out of the mappings, as every page is that a failure may have left in doubt.
+ * What a mapping stored behind the end is zeroed before the file gets longer
+ * (`filemap_file_grows`).
  * A change that succeeds takes the set-id bits. 0 or -errno.
  */
 static int32_t fallocate_make(struct open_file *ofd, int own, uint32_t mode, uint64_t offset,
@@ -20620,6 +20629,9 @@ static int32_t fallocate_make(struct open_file *ofd, int own, uint32_t mode, uin
 
     if (rc != 0) {
         return rc;
+    }
+    if (own && !(mode & FALLOC_FL_KEEP_SIZE)) {
+        filemap_file_grows(ofd->vmnt, ofd->vnode, offset + len);
     }
     rc = vfs_fallocate(ofd->vmnt, ofd->fhandle, mode, offset, len);
     if (pages && rc == 0 && (mode & (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE))) {
@@ -21486,6 +21498,7 @@ static int32_t core_file_put(void *ctx, const void *buf, uint32_t len)
             vfs_write_unlock(&file);
             return n;
         }
+        filemap_file_grows(cf->ofd->vmnt, cf->ofd->vnode, cf->pos);
         n = vfs_write(cf->ofd->vmnt, cf->ofd->fhandle, buf, len, cf->pos);
         if (n > 0) {
             filemap_disk_written(cf->ofd->vmnt, cf->ofd->ino, cf->pos, buf, (uint32_t)n);

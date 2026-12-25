@@ -2264,6 +2264,22 @@ int filemap_write_file(const struct vfs_mount *mnt, uint64_t ino)
     return 0;
 }
 
+/** As `filemap_write_file`: none has pages past a new end. */
+void filemap_file_truncated(const struct vfs_mount *mnt, uint64_t ino, uint64_t size)
+{
+    (void)mnt;
+    (void)ino;
+    (void)size;
+}
+
+/** As `filemap_write_file`: none has a last page to zero. */
+void filemap_file_grows(struct vfs_mount *mnt, void *node, uint64_t to)
+{
+    (void)mnt;
+    (void)node;
+    (void)to;
+}
+
 /** As `filemap_write_file`: none has pages to zero. */
 void filemap_file_zeroed(const struct vfs_mount *mnt, uint64_t ino, uint64_t off, uint64_t len)
 {

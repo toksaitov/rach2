@@ -246,6 +246,15 @@ int32_t filemap_read_resident(const struct open_file *ofd, uint64_t off, char __
  * fault under way begins again, since the count of zaps moved. */
 void filemap_file_truncated(const struct vfs_mount *mnt, uint64_t ino, uint64_t size);
 
+/** Before the file `node` of `mnt` gets longer by a change that leaves its end
+ * short of `to`, a new length or the place of a write behind the end, zero what
+ * its last page has in memory past the end. A mapping may have stored there,
+ * and the bytes would be the file's, where it is to read as zeros; Linux's ext4
+ * zeroes them as well (`ext4_block_truncate_page`). Nothing for a file that
+ * does not get longer than it is, or whose pages hold no stores. The caller
+ * holds the file's lock from before the call to the end of the change. */
+void filemap_file_grows(struct vfs_mount *mnt, void *node, uint64_t to);
+
 /** After a hole was punched in the file `ino` of `mnt`, or a range of it
  * zeroed, make the `len` bytes at `off` zeros in the file's pages in memory,
  * where mappings show them. The caller holds the file's lock and has written

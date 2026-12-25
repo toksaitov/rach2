@@ -2263,6 +2263,37 @@ void filemap_file_truncated(const struct vfs_mount *mnt, uint64_t ino, uint64_t 
     }
 }
 
+/* The walk takes write access before the bytes go, so that a store which comes
+ * after them waits in `mkwrite` for the file's lock, and is then one into the
+ * longer file. */
+void filemap_file_grows(struct vfs_mount *mnt, void *node, uint64_t to)
+{
+    struct dshare *ds;
+    struct vfs_stat st;
+    uint32_t i, in, flags;
+    uintptr_t phys;
+
+    if (dshare_count == 0 || vfs_getattr(mnt, node, &st) != 0 || to <= st.size) {
+        return;
+    }
+    in = (uint32_t)(st.size % PAGE_SIZE);
+    ds = in != 0 ? dshare_get(mnt, st.ino) : NULL;
+    if (!ds) {
+        return;
+    }
+    i = (uint32_t)(st.size / PAGE_SIZE);
+    phys = ds->stores ? shmem_resident(&ds->sh, i) : 0;
+    if (phys) {
+        uint8_t *page;
+
+        paging_wrprotect_spaces(&ds->spaces, i, i + 1u);
+        page = kmap_cpu(phys, &flags);
+        k_memset(page + in, 0, PAGE_SIZE - in);
+        kunmap_cpu(page, flags);
+    }
+    dshare_unref(ds);
+}
+
 void filemap_file_zeroed(const struct vfs_mount *mnt, uint64_t ino, uint64_t off, uint64_t len)
 {
     struct dshare *ds = dshare_get(mnt, ino);

@@ -67,6 +67,9 @@
  *   fail once the file has its new length, which still take the pages past
  *   it out of the mappings, and that fail before, which take none
  *   (`truncate_cuts`, which `--cut-only` runs alone);
+ * - a file that grows by each of its calls, whose last page a mapping has
+ *   stored into behind the end, where the file then has zeros
+ *   (`grows`, which `--cut-only` runs too);
  * - a read whose end a sharer's seek put past 2^63-1, and an open that the
  *   name cache's walk finishes, which installs descriptor 1 and is not made
  *   again with a full walk;
@@ -1000,7 +1003,7 @@ static int mapped_write_row, mapped_write_ready;
 /* The rows of a truncation that fails (`truncate_cut_once`): set while one
  * runs, the file's length, the length the truncation leaves, the holds of the
  * file's node lock, and the length its pages were cut at, or -1. */
-static int cut_row, cut_locks;
+static int cut_row, cut_locks, cut_protects;
 static uint64_t cut_size, cut_left;
 static long long cut_at;
 static uint8_t mapped_disk[2 * PAGE_SIZE];
@@ -1144,7 +1147,8 @@ int vfs_open_node(struct vfs_mount *mnt, void *at, int flags, void **out)
     return 0;
 }
 
-/** fallocate, which no row calls: EOPNOTSUPP. */
+/** fallocate, which only the rows of a file that grows call: room given past
+ * its end, with 0, and EOPNOTSUPP in any other. */
 int vfs_fallocate(struct vfs_mount *mnt, void *handle, uint32_t mode, uint64_t offset, uint64_t len)
 {
     (void)mnt;
@@ -1152,7 +1156,7 @@ int vfs_fallocate(struct vfs_mount *mnt, void *handle, uint32_t mode, uint64_t o
     (void)mode;
     (void)offset;
     (void)len;
-    return -EOPNOTSUPP;
+    return cut_row ? 0 : -EOPNOTSUPP;
 }
 
 /** The signal of a write past RLIMIT_FSIZE, which no row reaches. */
@@ -1908,6 +1912,10 @@ int32_t vfs_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t
 {
     (void)mnt;
     (void)handle;
+    if (cut_row) {
+        check(cut_locks > 0, "a write holds the file's lock");
+        return (int32_t)count;
+    }
     if (mapped_write_row) {
         check(ns_depth > 0, "a descriptor or core write holds the file lock");
         if (!mapped_write_ready) {
@@ -2000,8 +2008,11 @@ void unmap_user_range(struct mm *mm, uintptr_t start, uintptr_t end)
 void paging_wrprotect_spaces(struct vm_spaces *s, uint32_t first, uint32_t end)
 {
     (void)s;
-    (void)first;
-    (void)end;
+    if (cut_row) {
+        check(cut_locks > 0 && first == 1 && end == 2 && resident_pages[1][PAGE_SIZE - 1] == 'S',
+              "the last page loses its write access under the file's lock, before its bytes go");
+        cut_protects++;
+    }
 }
 
 /** No fault of the rows fills a record's write-back list: its array alone
@@ -5628,23 +5639,22 @@ static void cut_unlock(struct vfs_mount *mnt, void *at)
 static const struct vfs_ops cut_ops = {.lock_node = cut_lock, .unlock_node = cut_unlock};
 static const struct vfs_type cut_type = {.name = "ext4", .ops = &cut_ops, .file_locked = 1};
 
-/** The calls that cut a file, for `truncate_cut_once`. */
-enum { CUT_FTRUNCATE, CUT_TRUNCATE, CUT_OPEN };
+/** The calls that change a file's length, for the rows below. */
+enum {
+    CUT_FTRUNCATE,
+    CUT_TRUNCATE,
+    CUT_OPEN,
+    GROW_FALLOCATE,
+    GROW_KEEP_SIZE,
+    GROW_WRITE,
+    GROW_CORE
+};
 
-/**
- * Cut a file of two pages, the second of which a mapping has stored into, by
- * `call`, a truncation that fails for want of memory and leaves the file `left`
- * bytes, the length asked for or the one it had. With the first the pages past
- * it have left the mappings, with their marks, as Linux's ext4_setattr has it,
- * so that no old byte is the file's again once it grows; with the second none
- * has. The call answers the failure either way.
- */
-static void truncate_cut_once(int call, uint64_t left, const char *how)
+/** Begin a row on a file of `size` bytes, the second page of which a mapping
+ * has stored 'S' over: its descriptor, open for writing. */
+static int cut_begin(uint64_t size)
 {
-    uint64_t length = call == CUT_OPEN ? 0 : PAGE_SIZE;
-    struct vfs_ref ref;
     fd_entry_t *e;
-    long rc;
     int fd;
 
     row_begin();
@@ -5661,24 +5671,18 @@ static void truncate_cut_once(int call, uint64_t left, const char *how)
     race_map();
     check(dshare_mark(&race_ds, 1) == 0, "the mapping's store has made its page dirty");
     cut_row = 1;
-    cut_size = sizeof(resident_pages);
-    cut_left = left;
+    cut_size = size;
     cut_at = -1;
-    truncate_error = -ENOMEM;
-    if (call == CUT_FTRUNCATE) {
-        rc = ksys_ftruncate(fd, (long long)length);
-    } else if (call == CUT_OPEN) {
-        rc = open_truncate(e->ofd, &race_mount, NULL);
-    } else {
-        ref.mnt = &race_mount;
-        ref.node = &node;
-        rc = truncate_ref(&ref, (long long)length, NULL);
-    }
-    check(rc == -ENOMEM && truncates == 1 && cut_locks == 0,
-          "a truncation that fails says so and gives the file's lock back");
-    check(left == length ? cut_at == (long long)length && dshare_dirty(&race_ds) == 0
-                         : cut_at == -1 && dshare_dirty(&race_ds) == 1,
-          how);
+    cut_protects = 0;
+    return fd;
+}
+
+/** End the row of the descriptor `fd`. */
+static void cut_end(int fd)
+{
+    fd_entry_t *e = fd_slot(proc.fds, fd);
+
+    check(cut_locks == 0, "the call gives the file's lock back");
     (void)dshare_unmark_from(&race_ds, 0);
     kfree(race_ds.stored);
     race_ds.stored = NULL;
@@ -5695,6 +5699,45 @@ static void truncate_cut_once(int call, uint64_t left, const char *how)
     row_end();
 }
 
+/** Set the length of the file of `fd` to `length`, by a truncate(2) or, with
+ * `call` CUT_FTRUNCATE, an ftruncate(2). */
+static long cut_length(int fd, int call, uint64_t length)
+{
+    struct vfs_ref ref;
+
+    if (call == CUT_FTRUNCATE) {
+        return ksys_ftruncate(fd, (long long)length);
+    }
+    ref.mnt = &race_mount;
+    ref.node = &node;
+    return truncate_ref(&ref, (long long)length, NULL);
+}
+
+/**
+ * Cut a file of two pages, the second of which a mapping has stored into, by
+ * `call`, a truncation that fails for want of memory and leaves the file `left`
+ * bytes, the length asked for or the one it had. With the first the pages past
+ * it have left the mappings, with their marks, as Linux's ext4_setattr has it,
+ * so that no old byte is the file's again once it grows; with the second none
+ * has. The call answers the failure either way.
+ */
+static void truncate_cut_once(int call, uint64_t left, const char *how)
+{
+    uint64_t length = call == CUT_OPEN ? 0 : PAGE_SIZE;
+    int fd = cut_begin(sizeof(resident_pages));
+    long rc;
+
+    cut_left = left;
+    truncate_error = -ENOMEM;
+    rc = call == CUT_OPEN ? open_truncate(fd_slot(proc.fds, fd)->ofd, &race_mount, NULL)
+                          : cut_length(fd, call, length);
+    check(rc == -ENOMEM && truncates == 1, "a truncation that fails says so");
+    check(left == length ? cut_at == (long long)length && dshare_dirty(&race_ds) == 0
+                         : cut_at == -1 && dshare_dirty(&race_ds) == 1,
+          how);
+    cut_end(fd);
+}
+
 /** The truncations that fail, after the length is set and before. */
 static void truncate_cuts(void)
 {
@@ -5708,6 +5751,80 @@ static void truncate_cuts(void)
     truncate_cut_once(CUT_FTRUNCATE, whole, "an ftruncate that is refused cuts no page");
     truncate_cut_once(CUT_TRUNCATE, whole, "a truncate that is refused cuts no page");
     truncate_cut_once(CUT_OPEN, whole, "an O_TRUNC that is refused cuts no page");
+}
+
+/* Where the file of the rows below ends in its second page, and where the call
+ * that leaves a gap behind that writes. */
+#define GROW_END 100u
+#define GROW_GAP 2000u
+
+/** Whether the bytes [`from`, `to`) of the second page in memory are `c`. */
+static int page_has(uint32_t from, uint32_t to, uint8_t c)
+{
+    while (from < to && resident_pages[1][from] == c) {
+        from++;
+    }
+    return from == to;
+}
+
+/**
+ * Have a file that ends GROW_END bytes into its second page grow by `call`, up
+ * to `at` bytes into that page where it writes. A mapping has stored over the
+ * whole page. The file has the bytes before its old end as they were, zeros in
+ * the gap, as Linux's ext4 zeroes it, and what a write puts behind it. The page
+ * stays marked, for the write-back. Room given beyond the end (GROW_KEEP_SIZE)
+ * and a write right at the end leave no gap, and nothing is zeroed.
+ */
+static void grow_once(int call, uint32_t at, const char *how)
+{
+    int fd = cut_begin(PAGE_SIZE + GROW_END);
+    struct open_file *ofd = fd_slot(proc.fds, fd)->ofd;
+    int gap = call != GROW_KEEP_SIZE && at > GROW_END;
+    int writes = call == GROW_WRITE || call == GROW_CORE;
+    struct file_write_state state;
+    struct core_file core;
+    uint64_t pos = PAGE_SIZE + at;
+    long rc;
+
+    cut_left = pos;
+    if (call == GROW_WRITE) {
+        k_memset(&state, 0, sizeof(state));
+        state.own = file_lock(ofd, &state.file);
+        rc = file_write_locked(fd_slot(proc.fds, fd), (const char __user *)"WR", 2, &pos, &state);
+        file_unlock(&state.file, state.own);
+        check(rc == 2, "the write is made");
+    } else if (call == GROW_CORE) {
+        k_memset(&core, 0, sizeof(core));
+        core.ofd = ofd;
+        core.pos = pos;
+        check(core_file_put(&core, "WR", 2) == 0, "the core file's write is made");
+    } else if (writes == 0 && call >= GROW_FALLOCATE) {
+        state.own = file_lock(ofd, &state.file);
+        rc = fallocate_make(ofd, state.own, call == GROW_KEEP_SIZE ? FALLOC_FL_KEEP_SIZE : 0,
+                            PAGE_SIZE, at);
+        file_unlock(&state.file, state.own);
+        check(rc == 0, "the room is given");
+    } else {
+        check(cut_length(fd, call, pos) == 0, "the file gets its new length");
+    }
+    check(page_has(0, GROW_END, 'S') && cut_protects == gap &&
+              page_has(GROW_END, gap ? at : GROW_END, 0) &&
+              (!writes || (resident_pages[1][at] == 'W' && resident_pages[1][at + 1] == 'R')) &&
+              page_has(at + 2, PAGE_SIZE, gap ? 0 : 'S') && dshare_dirty(&race_ds) == 1,
+          how);
+    cut_end(fd);
+}
+
+/** A file grown by each call that can. */
+static void grows(void)
+{
+    grow_once(CUT_FTRUNCATE, GROW_GAP, "an ftruncate that grows a file zeroes its mapped tail");
+    grow_once(CUT_TRUNCATE, GROW_GAP, "a truncate that grows a file zeroes its mapped tail");
+    grow_once(GROW_FALLOCATE, GROW_GAP, "a fallocate that grows a file zeroes its mapped tail");
+    grow_once(GROW_KEEP_SIZE, GROW_GAP, "a fallocate that keeps the size zeroes nothing");
+    grow_once(GROW_WRITE, GROW_GAP, "a write behind the end zeroes the mapped gap before it");
+    grow_once(GROW_CORE, GROW_GAP, "a core file's write behind the end zeroes the mapped gap");
+    grow_once(GROW_WRITE, GROW_END, "a write at the end zeroes nothing");
 }
 
 /** The race row, through the file system and through the file page cache
@@ -6236,7 +6353,8 @@ int main(int argc, char **argv)
     proc.rlim[RLIM_NOFILE].cur = FD_TABLE_LIMIT;
     if (argc == 2 && __builtin_strcmp(argv[1], "--cut-only") == 0) {
         truncate_cuts();
-        printf("open-hosttest: truncations that fail: %s\n", failures ? "fail" : "pass");
+        grows();
+        printf("open-hosttest: files cut and grown: %s\n", failures ? "fail" : "pass");
         return failures != 0;
     }
     mounted_queue();
@@ -6283,6 +6401,7 @@ int main(int argc, char **argv)
     resident_copied();
     resident_race();
     truncate_cuts();
+    grows();
     mapped_writers();
     mapped_snapshot();
     read_end_past();
