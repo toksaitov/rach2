@@ -619,6 +619,21 @@ static void moved_directory(void)
     CHECK(root->refs == before, "each hold of a parent, once");
 }
 
+/** The daemon moves a directory by itself, and a LOOKUP finds it where it went:
+ * the name kept for it in the old directory, whose time is not over, no longer
+ * stands, and the daemon is asked. */
+static void left_name(void)
+{
+    struct fuse_node *to = look_up(root, "to", TWO_ID, 0);
+    struct fuse_node *sub = look_up(root, "sub", SUB_ID, 60);
+
+    fuse_put(&mnt, look_up(to, "sub", SUB_ID, 60));
+    CHECK(!look_up(root, "sub", 0, 0), "a name the daemon's directory has left");
+    fuse_put(&mnt, sub);
+    fuse_put(&mnt, to);
+    fuse_names_drop(&fs);
+}
+
 /** Begin a row of a write: the daemon's file is `pages` pages of 'a', open
  * for writing here with none of them kept. */
 static void begin(uint32_t pages)
@@ -756,6 +771,7 @@ int main(void)
     removed_directory();
     invalidated_name();
     moved_directory();
+    left_name();
 
     write_part(&parts[0]); /* which makes the table of pages, kept from then on */
     blocks = kheap_host_blocks;

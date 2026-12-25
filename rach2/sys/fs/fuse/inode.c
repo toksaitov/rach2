@@ -140,7 +140,10 @@ void fuse_put(struct vfs_mount *mnt, void *node)
 /** Update a held directory's path component, guarding against an invalid
  * daemon reply introducing a loop in the parent references. The walks are told
  * of a directory with another parent (`vfs_seq_dir_moved`), which a rename has
- * moved, or the daemon itself, as a LOOKUP that finds it elsewhere shows. */
+ * moved, or the daemon itself, as a LOOKUP that finds it elsewhere shows. Its
+ * old name, which may be kept in the cache then, is dropped, as Linux moves the
+ * one dentry of a directory (`__d_unalias`, fs/dcache.c in 6.18), since a walk
+ * that came by it would climb a `..` to another directory than it came from. */
 static int set_parent(struct vfs_mount *mnt, struct fuse_node *node, struct fuse_node *parent,
                       const char *name)
 {
@@ -150,6 +153,9 @@ static int set_parent(struct vfs_mount *mnt, struct fuse_node *node, struct fuse
         if (p == node) {
             return -EIO;
         }
+    }
+    if (old && parent && old != parent) {
+        fuse_name_drop(old, node->name);
     }
     if (parent) {
         fuse_hold(mnt, parent);
