@@ -571,7 +571,7 @@ int32_t fuse_backing_write(struct fuse_file *f, const void *buf, uint32_t count,
         n->attr.size = *offset;
     }
     fuse_attr_changed(n);
-    if (vfs_mount_base(file.mnt)->flags & VFS_MS_SYNCHRONOUS) {
+    if (vfs_write_syncs(file.mnt, f->backing_handle)) {
         synced = fuse_backing_sync(f, 1);
     }
     return synced != 0 ? synced : rc;

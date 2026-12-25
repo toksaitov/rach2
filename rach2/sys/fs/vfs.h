@@ -2632,6 +2632,12 @@ int vfs_fsync(struct vfs_mount *mnt, void *handle, uint32_t *seen);
 /** `vfs_fsync` by the type's fdatasync, or by its fsync for a type without
  * one. 0 or a negative errno. */
 int vfs_fdatasync(struct vfs_mount *mnt, void *handle, uint32_t *seen);
+/** Whether a write to the file of `mnt` open as `handle` is to a mount with
+ * `sync`, and so ends with the file's fdatasync: `mnt`, or for a file of an
+ * overlay the mount of the file behind it (`overlay_behind`), on the upper
+ * layer, through which Linux's `ovl_write_iter` writes and which syncs by its
+ * own mount. In syscall_fs.c. */
+int vfs_write_syncs(const struct vfs_mount *mnt, void *handle);
 /** The type's getattr, or -EINVAL for a type without one. On a mount whose
  * device has gone, -EIO for any node but the mount's root, which the type
  * holds in memory. May sleep. */

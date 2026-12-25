@@ -20,8 +20,9 @@
  * into the pages of a mapping made meanwhile, and ends where a loop device was
  * attached. A read takes each page from the mapping that began to store while
  * it slept. A sync writes the pages of the mappings and then the file, and a
- * write on a mount with `sync` ends with one. A file that is immutable or
- * append-only refuses the opens and the writes that chattr(1) says.
+ * write on a mount with `sync`, or to an overlay over one, ends with one. A
+ * file that is immutable or append-only refuses the opens and the writes that
+ * chattr(1) says.
  */
 #include "block/loop.h"
 #include "fs/fd.h"
@@ -76,7 +77,7 @@ static int looped;
 
 /* The syncs asked, in order: 'p' for the pages of the mappings, 'd' for
  * fdatasync, 's' for fsync; and what the next one answers. */
-static char syncs[8];
+static char syncs[16];
 static uint32_t synced;
 static int sync_error;
 
@@ -382,6 +383,17 @@ int vfs_fdatasync(struct vfs_mount *mnt, void *handle, uint32_t *seen)
     return sync_noted('d');
 }
 
+/* The backing file is an overlay's, whose upper layer is on a mount with
+ * `sync`. */
+static int upper_syncs;
+
+/** Whether a write to the file ends with its fdatasync. */
+int vfs_write_syncs(const struct vfs_mount *mnt, void *handle)
+{
+    CHECK(handle == &opened, "the mounts are asked by the file's own open");
+    return (mnt->flags & VFS_MS_SYNCHRONOUS) != 0 || upper_syncs;
+}
+
 /** No write-back has failed. */
 void vfs_wb_err_sample(struct vfs_mount *mnt, uint32_t *of_file, uint32_t *of_fs)
 {
@@ -621,8 +633,14 @@ static void sync_row(void)
     disk.flags = VFS_MS_SYNCHRONOUS;
     CHECK(fuse_backing_write(&file, user, 10, &at, 0) == 10 && k_bytes_same(syncs, "pspdpd", 7),
           "but on a mount with sync");
+    disk.flags = 0;
+    upper_syncs = 1;
+    CHECK(fuse_backing_write(&file, user, 10, &at, 0) == 10 && k_bytes_same(syncs, "pspdpdpd", 9),
+          "or to an overlay whose upper layer is on one");
+    upper_syncs = 0;
+    disk.flags = VFS_MS_SYNCHRONOUS;
     sync_error = -EIO;
-    CHECK(fuse_backing_write(&file, user, 10, &at, 0) == -EIO && at == 30,
+    CHECK(fuse_backing_write(&file, user, 10, &at, 0) == -EIO && at == 40,
           "whose failure is the write's");
     end();
 }
