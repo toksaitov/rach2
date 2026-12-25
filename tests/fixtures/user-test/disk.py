@@ -7,7 +7,8 @@ The disk is DIR/installed.disk, a raw image that boots by its own GRUB. It has
 the menu of a machine whose GNU root offers Xfce, with the recovery system and
 the small metal root that stands in for the GNU root as the fallback, and after
 them a data partition of DATA_MIB with the installed system build/nix/system
-on it, put there by nix/boot/stage.sh. The script starts it once and does what
+on it, put there by nix/boot/stage.sh. The metal root, the data partition and
+the root image are ext4 volumes. The script starts it once and does what
 nix/Readme.md tells a person to do under "On a machine": from the metal root it
 gives the candidate the root image, boots the new system, waits for its checks
 and commits it. What that start writes is in DIR/console. The disk is made
@@ -18,8 +19,9 @@ tests/fixtures/user-test/machine/systems.nix` builds save it the programs and
 the builds of U3 and U4.
 
 It needs `make ARCH=x86_64 nix-system nix-init rach2
-build/x86_64/images/installer-test.disk build/x86_64/vendor/e2fsprogs/e2fsck`,
-and what tests/system/generations/check.py needs. The status is 0 when the disk
+build/x86_64/images/installer-test.disk build/x86_64/images/installer-root.ext4
+build/x86_64/vendor/e2fsprogs/e2fsck`, and what
+tests/system/generations/check.py needs. The status is 0 when the disk
 is made, 1 when a step failed and 2 for a wrong usage.
 
     RACH2_DESKTOP_INSTALLED=DIR/installed.disk RACH2_DESKTOP=DIR \\
@@ -107,7 +109,7 @@ def main(args):
         system = os.path.realpath(SYSTEM)
         more = [os.path.realpath(path) for path in args[1:]]
         made = generations.build_disk(work, {"system": system, **{path: path for path in more}},
-                                      "system", more, menu(work), "4G", DATA_MIB)
+                                      "system", more, menu(work), "4G", DATA_MIB, "ext4")
         install(work, made, system)
         os.replace(made, disk)
     except (generations.Failed, OSError) as e:
