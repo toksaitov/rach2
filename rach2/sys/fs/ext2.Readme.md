@@ -90,7 +90,7 @@ Every change is made in the caller's handle, and is prepared before its first by
 | One round of a release (`ext4_extent_unmap`) | 5 | 10 for nodes left empty, 16 for eight runs in a group each | 33, and 120 blocks to forget |
 | The move of a leaf (`ext4_extent_shift`) | 5 | none | 7, and for each further leaf the nodes that are new to the handle |
 
-`ext2_unmap` releases any range of a file with a tree, from its end to its front, in rounds. A round takes up to eight whole extents out of one leaf, or a part of one, stores the inode and leaves the tree whole, so the handle may end there, and a crash after it finds a sound file with a shorter tail. The blocks of a directory or of a link are metadata, which the journal forgets one by one, 115 in a round. At the end a root with one child whose entries fit in the inode takes them back. 
+`ext2_unmap` releases any range of a file with a tree, from its end to its front, in rounds. A round takes up to eight whole extents out of one leaf, or a part of one, stores the inode and leaves the tree whole, so the handle may end there, and a crash after it finds a sound file with a shorter tail. The blocks of a directory or of a link are metadata, which the journal forgets one by one, 115 in a round. At the end a root with one child whose entries fit in the inode takes them back.
 A block written inside an extent that `fallocate` reserved makes up to three of it, and a hole in one makes two, so either may need a block for the tree on a volume that has none left. The allocator therefore keeps free blocks that only a node may take (`ext2_node_spare`): one in fifty, and 4,096 at most, as Linux does. `df` counts them as reserved. When those are gone too, on a full volume whose files are in very many pieces, such a write or hole is `ENOSPC`.
 
 `fallocate` has each mode of Linux's ext4 for such a file (`fallocate_tree`), under the node's lock:
@@ -172,7 +172,7 @@ The callers of `ext2_mark_error` are the primitive and the named checks of what 
 | `bitmap_spoil` | a bitmap with a wrong checksum, or with a free inode far behind the last one used | fs/ext4/super.c, `ext4_mark_group_bitmap_corrupted` |
 | `ext2_block_refused` | a free bit in the system zone | fs/ext2/balloc.c:1383 |
 | `block_free_refused` | a free of a block out of the data zone or whose bit is clear | fs/ext2/balloc.c:498, 545 |
-| `inode_bit_free` | a free of an inode reserved or past the count, or whose bit is clear | fs/ext2/ialloc.c:131, 144 |
+| `ext2_inode_bit_free` | a free of an inode reserved or past the count, or whose bit is clear | fs/ext2/ialloc.c:131, 144 |
 | `ext2_attr_release` | an attribute block being released without its header | fs/ext2/xattr.c:843, 850 |
 | `meta_find` | a block two files' maps name at two levels | fs/ext2/inode.c:1153 |
 | `ext2_dir_scan_in` | a directory whose size is not whole blocks; a malformed entry | fs/ext2/dir.c:142, 162 |
@@ -309,7 +309,7 @@ The rules of [the journal](jbd2.Readme.md) decide how a file is written there (`
 * **Room.** A handle begins with the room for one change of the map (`EXT2_MAP_ROOM`) and asks for as much before each further one. When the transaction has no more, the piece ends there and the next goes on.
 * **A full volume.** The write ends at the block that is not to be had. A block freed since the last commit is not given out before that commit, so the first refusal waits for one and tries again. Without a journal the whole write is judged first.
 
-A truncation stores the new size in its first handle, with the file's note as an orphan, and gives the blocks back in handles of their own ([Orphans](#orphans)). The data of those blocks stays in the cache, dirty, since the commit under way may still name them, and nobody gets them before a later commit. A cut that fails on the way keeps the new size and the note, and is ended before the file grows again (`cut_finish`), so that its old bytes do not come back; for an open file without a name only the next truncation does that, since such a file has a note in any case.
+A truncation stores the new size in its first handle, with the file's note as an orphan, and gives the blocks back in handles of their own ([Orphans](#orphans)). The data of those blocks stays in the cache, dirty, since the commit under way may still name them, and nobody gets them before a later commit. A cut that fails on the way keeps the new size and the note, and is ended before the file grows again (`ext2_cut_finish`), so that its old bytes do not come back; for an open file without a name only the next truncation does that, since such a file has a note in any case.
 
 A buffer of 4 KiB may have blocks of several files when blocks are smaller. A write marks the blocks it filled and no others (`ext2_data_mark`), and a buffer with blocks of several files goes to the disk with the data of each.
 

@@ -1,4 +1,4 @@
-.Dd October 15, 2026
+.Dd December 25, 2026
 .Dt TRUNCATE 2
 .Os
 .Sh NAME
@@ -51,6 +51,10 @@ available space.
 The exFAT length limit is 9223372036854775807 bytes.
 The ext2 limit depends on the volume's block size and is bounded by
 its block pointers and 32-bit sector count.
+A file with an extent tree, as ext4 makes them, may have 4294967295 blocks on a
+volume with the feature
+.Ql huge_file ,
+and 2 TiB without it.
 The file system refuses a length beyond its limit.
 .Ss Truncating by path
 .Fn truncate
