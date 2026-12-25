@@ -4970,7 +4970,8 @@ static __inline__ int resolve_once(struct walk *w, const struct vfs_ref *start, 
     int rc;
 
     if (!path || !vfs_root_mounted() || (!start && path_buf_start(path, &held, &rest) != 0) ||
-        (flags & ~(VFS_WALK_NOFOLLOW | VFS_WALK_REAL_IDS | VFS_WALK_CREATE | VFS_WALK_TABLES)) ||
+        (flags & ~(VFS_WALK_NOFOLLOW | VFS_WALK_REAL_IDS | VFS_WALK_CREATE | VFS_WALK_TABLES |
+                   VFS_WALK_GONE)) ||
         (current_proc && current_proc->walk_replay)) {
         return VFS_CACHED_MISS;
     }
