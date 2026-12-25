@@ -193,4 +193,16 @@ No saved file was lost or changed. The plug was pulled six times, and each start
 * The thorough check was not timed, since it waited for the answer.
 * Three things are the programs' own and no fault of the system: Thunar's progress window covers half of its question about the space, Mousepad's error window has no button and closes with Escape, and Thunar's `Permission denied` of E3, step 6, came with the same disk on Linux too, as #7022 found. That task repaired the 25 lines in the log beside it, one of which named `/`.
 
-What is left: E3's step 6 and E5's step 3 when their cards are closed; and E2's steps 4 and 5 and E4 when #7018 or #7019 is on the branch.
+### Round 2, 2026-12-25, 11:45 to 11:54
+
+At e914d9e125, by loop d, on a new machine that `make` made in 2.5 min. Only what round 1 failed was done again, and both steps passed.
+
+| Step | Result |
+|---|---|
+| E3, step 6 | passed: 3,000 notes were copied from the disk `ext3` to `~/Documents`, each with the contents that Linux gave it, and the disk was pulled out of its open folder. Thunar said `Permission denied`, as it does on Linux, and after Close went on to the home. `dmesg` has one line `vfs: read-only:`, which names the disk's folder, and none names `/`. Linux found 3006 of 3006 files and `e2fsck -fn` ended with status 0 |
+| E5, step 3 | passed: `/sbin/e2fsck -f /dev/disk0p5` asked nothing and ended with status 0 after 18 s. It said `Pass 3A: Optimizing directories` and `FILE SYSTEM WAS MODIFIED`, as the plan foretells. The files were there to read, and the desktop started afterwards with no service failed |
+
+* A new machine's root image has 208 extents in one leaf, of which the check would ask nothing with or without the repair. So 900 blocks of a reserved file in `/` were written in random order first, over SSH, which made 1,999 extents in 8 leaves where 6 hold them. In recovery `e2fsck -fn` without the repair's `e2fsck.conf` then said `could be narrower. Optimize? no`, and the user's command after it did not. The file had the same contents after the check.
+* `start` took 8.2 s, and the disk was mounted 5 s after the plug.
+
+What is left: E2's steps 4 and 5 and E4, once more, when #7018 or #7019 is on the branch.
