@@ -9,9 +9,10 @@
  * there with its own bytes unless it was replaced, and a lookup finds the nodes
  * that are held. The medium says the same at once, since a stick may be pulled
  * after the error, and when a sync has run, and a change undone leaves no
- * cluster lost, but for a block that stays bad. A rename over a file is also
- * stopped after each of its writes, and the name it replaces is there with the
- * old bytes or the new ones. The file that includes this one gives
+ * cluster lost, but for a block that stays bad. A rename is also stopped after
+ * each of its writes, and after each that undoes it once one has failed: the
+ * name it replaces is there with the old bytes or the new ones, and the file
+ * never has two names. The file that includes this one gives
  * `write_fail_in`, `write_hook`, `bad_block`, `undo_mount` and `undo_check`.
  */
 #ifndef FAT_UNDO_ROWS_H_
@@ -337,19 +338,28 @@ static void undo_run(int kind, enum undo_fault fault, int k)
           "and no cluster is lost by a change that was undone");
 }
 
-/** Stop the change `kind`, a rename over a name, after its write `k`: in every
- * state the medium can be in, the name that is replaced is there. */
-static void undo_stop(int kind, int k)
+/** Stop the change `kind`, a rename, after its write `k`, with its write `fail`
+ * failing, or for one below 0 its flush -`fail`, or for 0 nothing, so that the
+ * stop may come on the way back: in every state the medium can be in, a name
+ * that is replaced is there, and the file does not have both names. Whether the
+ * change made as many writes. */
+static int undo_stop(int kind, int fail, int k)
 {
-    int keep, keeps, there;
+    const char *new = "/" UNDO_NEW, *one = undo_is_dir(kind) ? "" : "one";
+    int keep, keeps, old, there, over = kind != UNDO_FREE, stopped;
     char what[200];
 
     if (!undo_setup(kind)) {
         check(0, "the names of the undo rows are made");
-        return;
+        return 0;
     }
     stop_after = writes_made + k;
+    write_fail_in = fail > 0 ? fail : 0;
+    model.fail_barrier = fail < 0 ? model.barriers - fail : 0;
     (void)undo_change(kind);
+    write_fail_in = 0;
+    model.fail_barrier = 0;
+    stopped = writes_made >= stop_after;
     keeps = model.npending < DEVMODEL_KEEP_MOST ? model.npending : DEVMODEL_KEEP_MOST;
     for (keep = 0; keep <= keeps; keep++) {
         devmodel_snapshot(&model, keep, snaps[keep]);
@@ -357,15 +367,42 @@ static void undo_stop(int kind, int k)
     undo_end();
     for (keep = 0; keep <= keeps; keep++) {
         load_snapshot(snaps[keep]);
-        there = undo_mount(1) == 0 && (undo_is_dir(kind) ? undo_reads("/" UNDO_NEW, "")
-                                                         : undo_reads("/" UNDO_NEW, "one") ||
-                                                               undo_reads("/" UNDO_NEW, "two"));
+        there = undo_mount(1) == 0;
+        old = there && undo_reads("/SRC/" UNDO_OLD, one);
+        if (over) {
+            there = there && (undo_reads(new, one) || undo_reads(new, "two"));
+        } else {
+            there = there && !(old && undo_reads(new, one));
+        }
+        if (kind == UNDO_OVER) {
+            there = there && !(old && undo_reads(new, one));
+        }
         unmount_image();
         snprintf(what, sizeof(what),
-                 "%s stopped after write %d, with %d of the pending ones kept, has the new name",
-                 undo_names[kind], k, keep);
+                 "%s stopped after write %d, with %s %d failing and %d of the pending ones kept, "
+                 "has each name right",
+                 undo_names[kind], k, fail < 0 ? "flush" : "write", fail < 0 ? -fail : fail, keep);
         check(there, what);
         undo_check(what);
+    }
+    return stopped;
+}
+
+/** `undo_stop` of the rename `kind`, of `writes` writes and `flushes` flushes,
+ * at each write; then with each write failing, at each from there on; and with
+ * the last flush failing, when every place is written and all are put back. */
+static void undo_stops(int kind, int writes, int flushes)
+{
+    int fail, k;
+
+    for (k = 1; k <= writes; k++) {
+        (void)undo_stop(kind, 0, k);
+    }
+    for (fail = 2; fail <= writes; fail++) {
+        for (k = fail - 1; undo_stop(kind, fail, k); k++) {
+        }
+    }
+    for (k = 1; undo_stop(kind, -flushes, k); k++) {
     }
 }
 
@@ -412,12 +449,12 @@ static void undo_rows(void)
             if (kind == UNDO_FREE && undo_block != 0) {
                 undo_run(kind, UNDO_READ, k);
             }
-            if (kind == UNDO_OVER || kind == UNDO_DIR) {
-                undo_stop(kind, k);
-            }
         }
         for (k = 1; k <= flushes; k++) {
             undo_run(kind, UNDO_FLUSH, k);
+        }
+        if (kind <= UNDO_DIR) {
+            undo_stops(kind, writes, flushes);
         }
     }
 }
