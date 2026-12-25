@@ -40,7 +40,8 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 mkdir -p "$(dirname "$volume")"
-beside=$(cd "$(dirname "$volume")" && pwd)
+# Nix refuses a store whose path has a symbolic link in it.
+beside=$(cd "$(dirname "$volume")" && pwd -P)
 work=$(mktemp -d "$beside/rach2-mkstore.XXXXXX")
 
 nix --extra-experimental-features nix-command copy --no-check-sigs \

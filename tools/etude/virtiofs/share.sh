@@ -15,7 +15,9 @@
 # new directory of the caller's, which keeps the share's state until `stop`.
 # For store paths it first holds a root of Nix's collector for each PATH in
 # STATE/roots, so that the host collects none of the closure while the guest
-# may read it, then builds the export in a mount namespace of its own: a
+# may read it, and ends when the collector does not see one, as Nix's daemon
+# does not when STATE is on a file system mounted after the daemon started;
+# it then builds the export in a mount namespace of its own: a
 # tmpfs with a read-only bind of each path of the closure and nothing else,
 # so that the guest reaches no other path, no profile, no key, no database
 # and no daemon socket. Files the host's root owns show as the guest's
@@ -116,7 +118,11 @@ start_store()
         esac
         n=$((n + 1))
         nix-store --add-root "$state/roots/$n" -r "$path" > /dev/null || fail "no root for $path"
+        nix-store -q --roots "$path" > "$state/seen" || fail "cannot query the roots of $path"
+        grep -qF "$state/roots/$n -> " "$state/seen" ||
+            fail "Nix's collector does not see the root $state/roots/$n, so it could delete $path"
     done
+    rm -f "$state/seen"
     nix-store -qR "$@" > "$state/closure" || fail "cannot query the closure"
     [ -s "$state/closure" ] || fail "the closure is empty"
     sort -u -o "$state/closure" "$state/closure"
@@ -165,7 +171,7 @@ case $command in
         [ ! -e "$state" ] || fail "$state exists"
         mkdir -p "$(dirname "$state")"
         mkdir -m 700 "$state"
-        state=$(cd "$state" && pwd)
+        state=$(cd "$state" && pwd -P)
         if [ "$1" = -s ]; then
             shift
             start_store "$state" "$@"
