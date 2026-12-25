@@ -41,7 +41,7 @@
  * host-deps: tests/host/compat/fsize_none.c tests/host/compat/spin_none.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/dcache_none.c tests/host/compat/psi_none.c
- * host-deps: tests/host/compat/filemap_none.c
+ * host-deps: tests/host/compat/filemap_none.c tests/host/compat/sparse_host.c
  *
  * One thread does everything: no thread of the journal runs, so whoever waits
  * for a commit makes it (`jbd2_turn_here`).
@@ -63,8 +63,8 @@
  *
  * The groups run alone with --NAME-only: life, life-orphan, again, held,
  * memory, abort, options, and of volumes with the features of ext4 four,
- * four-list, four-small, each, busy and sums. The test includes no hosted
- * header, as ext2_hosttest.c does not.
+ * four-list, four-small, each, busy and sums, and far on one of nearly 16 TiB.
+ * The test includes no hosted header, as ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/block/disk.h"
 #include "../../rach2/sys/fs/ext2.h"
@@ -73,6 +73,7 @@
 #include "../../rach2/sys/proc/sched.h"
 #include "../../rach2/sys/proc/tgroup.h"
 #include "command_host.h"
+#include "sparse_host.h"
 #include "fixdir_host.h"
 #include "work_one.h"
 
@@ -209,11 +210,11 @@ static int events, recording;
 
 static uint8_t *disk; /* what it answers */
 static uint64_t disk_bytes;
-static uint8_t *in_journal;     /* for each sector of 512 bytes, whether the journal has it */
-static long asked;              /* the writes and flushes asked for */
-static long written;            /* the writes that were done */
-static long fail_at = -1;       /* the number of the one that fails, or -1 */
-static int failed;              /* that one came */
+static uint8_t *in_journal; /* for each sector of 512 bytes, whether the journal has it, or NULL */
+static long asked;          /* the writes and flushes asked for */
+static long written;        /* the writes that were done */
+static long fail_at = -1;   /* the number of the one that fails, or -1 */
+static int failed;          /* that one came */
 static void (*in_commit)(void); /* the row's work inside a commit, at its first write to the log */
 
 static struct vfs_mount mnt;
@@ -266,15 +267,15 @@ static int disk_write(block_device_t *d, uint64_t lba, uint32_t count, const voi
     if ((lba + count) * 512 > disk_bytes) {
         return -EIO;
     }
-    if (in_commit && in_journal[lba]) {
+    if (in_commit && in_journal && in_journal[lba]) {
         void (*work)(void) = in_commit;
 
         in_commit = 0;
         work();
     }
     bcache_journal_check(d, lba, count);
-    check(!mnt.write_error || in_journal[lba], "a write at sector %lu after the mount failed",
-          (unsigned long)lba);
+    check(!mnt.write_error || (in_journal && in_journal[lba]),
+          "a write at sector %lu after the mount failed", (unsigned long)lba);
     if (fails_now()) {
         return -EIO;
     }
@@ -1543,6 +1544,138 @@ static void sums_rows(void)
     counts_wrong(&fours[FOUR_SUMLESS]);
 }
 
+/* ---- a volume of nearly 16 TiB ---- */
+
+/* Its blocks, the most whose numbers the allocator gives out, and the place
+ * from which on a file has its own by hand. */
+#define FAR_BLOCKS 0xFFFFFFFFul
+#define FAR_PLACE  (FAR_BLOCKS - 1000)
+
+/** The answer of the tool `argv`, with what it says in `said`, which has room
+ * for 4,096 bytes. */
+static int far_tool(const char *const argv[], char *said)
+{
+    said[0] = 0;
+    return host_command(argv, 0, "/dev/null", said, 4096);
+}
+
+/** Move the bytes of file 0, one extent, to FAR_PLACE, and have e2fsck make
+ * right what counts them, with the volume at `path`. */
+static void far_move(const char *path, uint32_t ino)
+{
+    const char *argv[] = {host_tool_path("e2fsck"), "-fy", path, 0};
+    uint8_t *slot = v_inode(disk, ino);
+    uint32_t from = rd32(slot + 60), count = rd16(slot + 56);
+    char said[4096];
+    int rc;
+
+    check(rd16(slot + 40) == 0xF30A && rd16(slot + 42) == 1 && count < 1000,
+          "file 0 has %u extents", rd16(slot + 42));
+    memcpy(disk + FAR_PLACE * 4096, disk + from * 4096ul, count * 4096ul);
+    memset(disk + from * 4096ul, 0xEE, count * 4096ul);
+    wr32(slot + 60, (uint32_t)FAR_PLACE);
+    check(bcache_invalidate(&dev) == 0, "a buffer is held");
+    rc = far_tool(argv, said);
+    check(rc == 1, "the moved file: e2fsck says %d: %.300s", rc, said);
+}
+
+/** Make a directory with two files on the mounted volume, and remove one. */
+static void far_names(void)
+{
+    void *dir;
+    int rc;
+
+    OPS->lock_node(&mnt, mnt.root);
+    rc = OPS->mkdir(&mnt, mnt.root, "d", 0755);
+    OPS->unlock_node(&mnt, mnt.root);
+    rc = rc == 0 ? OPS->lookup(&mnt, mnt.root, "d", &dir) : rc;
+    went(rc, "a mkdir");
+    if (rc == 0) {
+        name_make(dir, "a", 100000);
+        name_make(dir, "b", 100000);
+        name_remove(dir, "a", 0);
+        OPS->put(&mnt, dir);
+    }
+}
+
+/**
+ * Write to a sparse volume of every feature with FAR_BLOCKS blocks. A file at
+ * its end grows there, and names come and go. `e2fsck` finds nothing then, and
+ * the file has its bytes.
+ */
+static void far_rows(void)
+{
+    static const char extended[] = "num_backup_sb=0,lazy_itable_init=1,lazy_journal_init=1";
+    char path[128], size[32], said[4096];
+    const char *make[] = {host_tool_path("mke2fs"),
+                          "-qF",
+                          "-text4",
+                          "-I256",
+                          "-m0",
+                          "-Jsize=16",
+                          "-b4096",
+                          "-O",
+                          "none," ALL ",sparse_super2",
+                          "-E",
+                          extended,
+                          path,
+                          size,
+                          0};
+    const char *judge[] = {host_tool_path("e2fsck"), "-fn", path, 0};
+    struct ext2_run run = {0};
+    struct file f;
+    uint32_t ino;
+    int rc;
+
+    free(disk);
+    free(in_journal);
+    in_journal = 0;
+    disk_bytes = FAR_BLOCKS * 4096;
+    disk = sparse_make(disk_bytes, path, sizeof(path));
+    if (!disk) {
+        printf("far: this host has no such file: left out\n");
+        return;
+    }
+    row = "far";
+    step = "make";
+    recording = 0;
+    memset(known, 0, sizeof(known));
+    npromises = 0;
+    dev.flags = BLOCK_FAULT_SAFE;
+    dev.sector_count = disk_bytes / 512;
+    check(bcache_invalidate(&dev) == 0, "a buffer is held");
+    snprintf(size, sizeof(size), "%luK", FAR_BLOCKS * 4);
+    check(far_tool(make, said) == 0, "mke2fs says %.300s", said);
+    went(volume_mount(&vfs_ext4_type, 0, ""), "the mount");
+    went(file_create(&f, 0), "a create");
+    went(file_write(&f, 0, 60000), "a write");
+    ino = ((struct ext2_node *)f.node)->ino;
+    file_close(&f);
+    went(volume_unmount(), "the unmount");
+    far_move(path, ino);
+    step = "write";
+    went(volume_mount(&vfs_ext4_type, 0, ""), "the second mount");
+    check(em->mode == EXT2_MODE_RW, "the mode is %d: %s", em->mode, records);
+    went(OPS->lookup(&mnt, mnt.root, "f0", &f.node), "a lookup");
+    went(OPS->open(&mnt, f.node, 0, &f.open), "an open");
+    went(file_write(&f, 60000, 300000), "a write");
+    went(file_sync(&f, 360000), "an fsync");
+    went(ext2_map_find(em, f.node, 359999 / 4096, 1, &run), "the last block");
+    check(run.phys > FAR_PLACE && run.phys < FAR_BLOCKS, "the file grew to block %lu",
+          (unsigned long)run.phys);
+    file_close(&f);
+    far_names();
+    went(volume_unmount(), "its unmount");
+    rc = far_tool(judge, said);
+    check(rc == 0, "e2fsck says %d: %.300s", rc, said);
+    step = "read";
+    went(volume_mount(&vfs_ext4_type, VFS_MS_RDONLY, ""), "the third mount");
+    files_judge(known, "after it");
+    went(volume_unmount(), "the last unmount");
+    sparse_free(disk, disk_bytes);
+    disk = 0;
+}
+
 /**
  * A mount after a stop: the volume as a stop in the middle of the work left it,
  * with commits to replay and an orphan, is mounted, worked on and unmounted,
@@ -2045,19 +2178,13 @@ int main(int argc, char **argv)
     static const struct {
         const char *name;
         void (*run)(void);
-    } groups[] = {{"--life-only", life_rows},
-                  {"--life-orphan-only", life_orphan_rows},
-                  {"--again-only", again_rows},
-                  {"--held-only", held_rows},
-                  {"--memory-only", memory_rows},
-                  {"--abort-only", abort_rows},
-                  {"--options-only", options_rows},
-                  {"--four-only", four_rows},
-                  {"--four-list-only", four_list_rows},
-                  {"--four-small-only", four_small_rows},
-                  {"--each-only", each_rows},
-                  {"--busy-only", busy_rows},
-                  {"--sums-only", sums_rows}};
+    } groups[] = {{"--life-only", life_rows},           {"--life-orphan-only", life_orphan_rows},
+                  {"--again-only", again_rows},         {"--held-only", held_rows},
+                  {"--memory-only", memory_rows},       {"--abort-only", abort_rows},
+                  {"--options-only", options_rows},     {"--four-only", four_rows},
+                  {"--four-list-only", four_list_rows}, {"--four-small-only", four_small_rows},
+                  {"--each-only", each_rows},           {"--busy-only", busy_rows},
+                  {"--sums-only", sums_rows},           {"--far-only", far_rows}};
     unsigned i, ran = 0;
 
     host_command_server();
