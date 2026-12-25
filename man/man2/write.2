@@ -85,6 +85,11 @@ its new length, and a new block never has the bytes of another file.
 A write over bytes the file had may be there in part.
 A write on a full volume ends short at the first block that is not to be
 had.
+.Pp
+On FAT32, exFAT and KRFFS a write goes in pieces of at most 1 MiB.
+A piece the volume has no room for is tried again at half its length, down to
+a page, so that a volume about full takes what fits, and SIGKILL ends the write
+after the piece under way.
 .Ss Pipes and terminals
 A pipe of
 .Em n

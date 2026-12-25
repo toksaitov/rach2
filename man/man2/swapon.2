@@ -333,7 +333,9 @@ the area stays on.
 .It Er EIO
 The header, or a page
 .Fn swapoff
-reads back, could not be read; or neither AES code gave the known answers,
+reads back, could not be read; what the cache
+still had to write to a block of the file, on ext2, ext3 or ext4, could not be
+written; or neither AES code gave the known answers,
 and no area encrypts.
 .El
 .Sh SEE ALSO

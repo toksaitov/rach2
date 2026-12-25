@@ -51,6 +51,16 @@ before the alignment is judged, as Linux's
 orders them.
 A read from a pulled stick fails with
 .Er EIO .
+So does every transfer of a card reader's unit once its card was changed, and
+of a stick that was reset with writes in its cache that no flush had followed,
+since a mount would go on with another card's blocks or without the lost ones.
+A reader or a stick with no other unit in use then comes back as a new disk by
+itself; one with others has to be plugged in again, and an old mount is
+unmounted first.
+An AHCI disk whose port does not come back from a reset fails every transfer
+with
+.Er EIO
+until the next boot.
 .Pp
 Only the recovery kernel accepts writes through whole-disk and partition
 nodes, and each write requires effective user ID 0.
