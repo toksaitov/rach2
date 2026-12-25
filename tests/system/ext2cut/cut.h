@@ -54,6 +54,7 @@ void broken_load(void);
 void mounts_load(void);
 void last_load(void);
 void upon_load(void);
+void tight_load(void);
 void writing_load(void);
 void naming_load(void);
 void runs_load(void);
