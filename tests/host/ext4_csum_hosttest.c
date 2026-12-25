@@ -110,8 +110,10 @@ static const struct shape shapes[] = {
     {"all, resize_inode", 4096, ALL ",resize_inode", 512, 16, 0, 16},
     {"all 1K", 1024, ALL ",resize_inode", 1024, 4, 0, 12},
     {"all 2K", 2048, ALL, 1024, 8, 0, 12},
+    {"bigalloc", 4096, PLAIN ",extent,bigalloc", 0, 0, 0, 64},
 };
 #define SHAPES ((int)(sizeof(shapes) / sizeof(shapes[0])))
+#define MADE   (SHAPES - 1) /* those before "bigalloc", whose clusters dumpe2fs counts */
 
 static const char *volume_path;
 
@@ -649,7 +651,7 @@ static void made_rows(void)
 {
     int i;
 
-    for (i = 0; i < SHAPES; i++) {
+    for (i = 0; i < MADE; i++) {
         made_row(&shapes[i]);
     }
 }
@@ -706,7 +708,9 @@ static const struct broken {
     {"32,769 inodes in a group", "all", IN_SB, 0, 40, 4, 32769, 1, REFUSED, "refused: counts"},
     {"no inodes", "all", IN_SB, 0, 0, 4, 0, 1, REFUSED, "refused: counts"},
     {"more inodes than the groups have", "all", IN_SB, 0, 0, 4, 513, 1, REFUSED,
-     "refused: inodes past the groups"},
+     "refused: inodes other than the groups have"},
+    {"fewer inodes than the groups have", "all", IN_SB, 0, 0, 4, 511, 1, REFUSED,
+     "refused: inodes other than the groups have"},
     {"the first inode past the last", "all", IN_SB, 0, 84, 4, 600, 1, REFUSED, "refused: counts"},
     {"the first inode 1", "all", IN_SB, 0, 84, 4, 1, 1, REFUSED, "refused: counts"},
     {"another first block", "all", IN_SB, 0, 20, 4, 1, 1, REFUSED, "refused: first data block"},
@@ -744,6 +748,7 @@ static const struct broken {
      "read and not written: read-only"},
     {"uninit_bg", "extent", IN_SB, 0, 100, 4, 3 | 0x10, 1, READ_ONLY,
      "read and not written: uninit_bg"},
+    {"bigalloc", "bigalloc", IN_SB, 0, 52, 2, 7, 1, READ_ONLY, "read and not written: bigalloc"},
     {"a read-only feature nobody has", "extent", IN_SB, 0, 100, 4, 0x80000003u, 1, READ_ONLY,
      "read and not written: "},
     /* The descriptors. */

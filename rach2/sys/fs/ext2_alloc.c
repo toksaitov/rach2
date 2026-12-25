@@ -635,14 +635,9 @@ static int gd_write_freed(struct ext2_mount *em, uint32_t g, int how)
  * the group's lock. */
 static int gd_count_freed(struct ext2_mount *em, uint32_t g, int which)
 {
-    uint32_t count = ext2_gd_count(ext2_gd(em, g), which), most = em->ipg;
+    uint32_t count = ext2_gd_count(ext2_gd(em, g), which);
 
-    if (which == EXT2_GD_FREE_BLOCKS) {
-        most = ext2_group_blocks(em, g);
-    } else if (em->inodes - g * em->ipg < most) {
-        most = em->inodes - g * em->ipg;
-    }
-    if (count >= most) {
+    if (count >= (which == EXT2_GD_FREE_BLOCKS ? ext2_group_blocks(em, g) : em->ipg)) {
         klog(KLOG_WARN, "ext2", "group %d: its free count is wrong: run e2fsck", (int)g);
         ext2_mark_error(em);
         return 0;
@@ -1467,8 +1462,7 @@ int ext2_inode_alloc(struct ext2_mount *em, uint32_t parent_ino, int is_dir, str
         uint32_t g = (g0 + tried) % em->groups, turn = 0;
         int rc = -ENOSPC;
 
-        if (ext2_gd_count(ext2_gd(em, g), EXT2_GD_FREE_INODES) != 0 &&
-            (uint64_t)g * em->ipg < em->inodes) {
+        if (ext2_gd_count(ext2_gd(em, g), EXT2_GD_FREE_INODES) != 0) {
             ext2_group_lock(em, g);
             rc = group_take_inode(em, g, is_dir, n, &turn);
             ext2_group_unlock(em, g);

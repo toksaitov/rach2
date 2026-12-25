@@ -1317,8 +1317,8 @@ static int numbers_judge(struct ext2_mount *em)
         return refuse("more groups than this kernel keeps");
     }
     em->groups = ext2_group_of(em, em->blocks - 1, &bit) + 1;
-    if ((uint64_t)em->groups * em->ipg < em->inodes) {
-        return refuse("inodes past the groups");
+    if ((uint64_t)em->groups * em->ipg != em->inodes) {
+        return refuse("inodes other than the groups have");
     }
     if (em->reserved_gdt > em->block_size / 4 ||
         (uint64_t)em->first_data + 1 + ext2_gd_blocks(em) + em->reserved_gdt > em->blocks) {
@@ -1462,7 +1462,7 @@ static int group_judge(const struct ext2_mount *em, uint32_t g)
     ext2_blk_t ib = ext2_gd_place(em, g, EXT2_INODE_BITMAP);
     ext2_blk_t it = ext2_gd_place(em, g, EXT2_INODE_TABLE);
     ext2_blk_t lo = em->first_data + 1, hi = em->blocks;
-    uint32_t tables = ext2_inode_table_blocks(em), inodes = em->inodes - g * em->ipg;
+    uint32_t tables = ext2_inode_table_blocks(em);
 
     if (!(em->incompat & EXT2_INCOMPAT_FLEX_BG)) {
         lo = ext2_group_first(em, g);
@@ -1476,13 +1476,8 @@ static int group_judge(const struct ext2_mount *em, uint32_t g)
              (unsigned long)hi);
         return -EINVAL;
     }
-    if (g * (uint64_t)em->ipg >= em->inodes) {
-        inodes = 0;
-    } else if (inodes > em->ipg) {
-        inodes = em->ipg;
-    }
     if (ext2_gd_count(gd, EXT2_GD_FREE_BLOCKS) > ext2_group_blocks(em, g) ||
-        ext2_gd_count(gd, EXT2_GD_FREE_INODES) > inodes ||
+        ext2_gd_count(gd, EXT2_GD_FREE_INODES) > em->ipg ||
         (em->csum.on && ext2_gd_count(gd, EXT2_GD_UNUSED) > em->ipg)) {
         return refuse("group free count");
     }
