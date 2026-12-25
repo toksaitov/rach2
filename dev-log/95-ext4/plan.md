@@ -562,35 +562,30 @@ The end owed the fix-up of 23 and 24 December a review, and this was it. Its eig
 
 ### What stays
 
-No finding stays open. What was known before the review is in [its brief](review-brief.md#what-is-known-and-stays). These came up beside the findings and are left for later. By reading, none of them but the small data volume's is known to lose data without an error, and none to stop the system or to open a hole. Most are a difference from Linux.
+No finding stays open. What was known before the review is in [its brief](review-brief.md#what-is-known-and-stays). These came up beside the findings. What of them is a fault of a file system or touches the safety of data is repaired before the release, by #7104, #7109 and #7110, and its line leaves the list with its repair. By reading, none of the others loses data without an error, stops the system or opens a hole. Most are a difference from Linux. A line says whether the installed system, `c6294dd20f`, has it.
 
 Files and volumes:
 
-* A second stop between the end of a replay and the first store of the superblock loses the mark that the volume had an error. Linux has the same gap.
+* A second stop between the end of a replay and the first store of the superblock loses the mark that the volume had an error. Linux has the same gap. The installed system has no journal, and so not this.
 * The fields that say when and where a volume's first and last errors were are not kept over a replay. `e2fsck` does nothing to the files by them.
-* `ext2_ahead_back` can leave unwritten blocks behind a file's end when it fails, and on a full volume a later `fsync` can then answer ENOSPC.
-* A data volume of 128 MiB or less with blocks of 4 KiB has no backup superblock. When its superblock is lost, nothing tells it from a partition that a stopped run left empty, and `rach2-install --data` makes a new file system over it, as its page says.
 * A change of a name and `truncate` by a path are not counted among a mount's writers, so one that has passed its check can still end just after a bind was made read-only.
-* The last put of a removed file asks for what its mappings left a few instructions before it drops the count. A page mapped in between is left to the flusher's next pass.
+* The last put of a removed file asks for what its mappings left a few instructions before it drops the count. A page mapped in between is left to the flusher's next pass, which gives it back. The installed system has the whole fault that is in the table below.
 * A loop device and a core file on a mount with `sync` do not sync each write, as they do on Linux.
 * When the user's own part of the boot menu is cut short by a loss of power, `bootctl config` has to be run again.
 
 Disks:
 
 * A command that a SATA or NVMe disk never answers is given up after two minutes, but the port or the controller is not reset for it, as Linux does after 30 s. The place of such a write takes no other until the disk has answered, or was reset.
-* One error in passing, of the SATA link or of a stick's transfer, fails the request, where Linux tries again. For a stick that is on purpose: the lost answer may have said that the card was changed.
-* A sense that a stick gives as recovered fails the request, and one shorter than 18 bytes is not read.
-* After a stick's reset the controller's data toggle is not reset with the stick's, so one more request can fail. A repair needs a new command to the controller and a real stick to prove it.
-* The ATA driver takes a status of 0 for a good end, where libata asks for DRDY too.
-* A dead disk with data still to write holds up a restart for some minutes in the unmount.
+* One error in passing, of the SATA link or of a stick's transfer, fails the request, where Linux tries again. For a stick that is on purpose: the lost answer may have said that the card was changed. The program hears of the error. The installed system has it.
+* After a stick's reset the controller's data toggle is not reset with the stick's, so one more request can fail. A repair needs a new command to the controller and a real stick to prove it. The program hears of the error. The installed system has it.
+* A dead disk with data still to write holds up a restart for some minutes in the unmount. The installed system has it.
 * `detach N`, written to the loop devices' control node by root, does not wait for the last close of the device, as `LOOP_CLR_FD` does.
 
 Memory and FUSE:
 
-* A file whose lock somebody else has counts as passed over in the walk for unmapped pages, so a turn of `kswapd` can end early. A write-back rests for reclaim meanwhile.
-* `memory.high` and `memory.max` do not ask for the pages of a mapped file that no program has in its tables.
-* Passthrough: an open for writing does not count as a writer of the backing file, a watch on that file hears nothing of a write through the mount, the bytes of another writer may come between two parts of one append by `writev`, and an append over another passthrough mount, or an overlay on one, goes to the size kept.
-* A direct write that ends with the error of the write-back before it leaves that error for `close` too.
+* A file whose lock somebody else has counts as passed over in the walk for unmapped pages, so a turn of `kswapd` can end early. A write-back rests for reclaim meanwhile. The installed system has no such walk.
+* `memory.high` and `memory.max` do not ask for the pages of a mapped file that no program has in its tables. The installed system has it, and there nothing else asks for them either.
+* Passthrough: an open for writing does not count as a writer of the backing file, and an append over another passthrough mount, or an overlay on one, goes to the size kept.
 
 ## Faults of the installed system
 
@@ -604,7 +599,7 @@ Files and disks:
 |---|---|---|
 | The card in a USB reader could be written over with another card's data | A unit whose card was changed takes no more reads and writes, and the new card comes as a new disk. A hard disk behind USB goes on | `8ce67a8459`, `4d1c2e3c0b`, `76663f6c02` |
 | An `fsync` could be answered though a USB stick had lost the data | The stick's requests fail, the program hears of it, and the stick comes as a new disk | `4d08a4f543` |
-| `rach2-install --data`, given again, could make the data partition anew, and all of `/data` was gone | The volume there is checked and mended, and one that cannot be read or mended, or that lost its superblock and has a backup of it, ends the run with nothing written over it | `de1cd3b45f`, `7f4b7e6579`, `f8c447f4aa` |
+| `rach2-install --data`, given again, could make the data partition anew, and all of `/data` was gone | The volume there is checked and mended, and one that cannot be read or mended, that lost its superblock and has a backup of it, or that is too small to have one, ends the run with nothing written over it | `de1cd3b45f`, `7f4b7e6579`, `f8c447f4aa`, `7213b90229` |
 | The disk could be lost until the next start after one error of its link, and an `fsync` could then be answered with nothing flushed | The port comes back from its reset; one that does not is switched off, and every request for its disk fails at once | `358e4b1ca8`, `52e80bd274` |
 | After a loss of power a file that grew later could show old bytes of its own where zeros belong | The end of the last block is made zeros before the file grows, and in a page read ahead | `ce19317778`, `8dbf2c3bad` |
 | A file closed for the last time while its volume was shut down or remounted read-only could miss its last times, size or blocks | The last closes wait until the volume's writes have ended, or are stored with them | `79a745261d`, `6918da8d5d` |
@@ -621,8 +616,10 @@ Files and disks:
 | On a USB stick a loss of power while a partition grew, or while a new kernel or boot loader was put in place, could leave neither copy of the partition table, or a boot loader in part | Each such write is on the stick before the next one begins | `a11b96e247` |
 | A disk on the old ATA driver that had not answered a write for half a minute, and then went on, could take the next write at the first one's place, and that write was answered as good | A command that is given up is ended in the drive too, before the next one is sent | `874ea43dc4` |
 | A `sync` could be answered as good though a disk on the old ATA driver had failed to write out its cache | The failure reaches the `sync` | `02df59ba1a` |
+| A write to a disk on the old ATA driver that was gone could be answered as done | Only a disk that says it is ready has ended a command well | `c115f0536a` |
 | A write that a disk on the old ATA driver had done could be answered as failed, when a program's read of a bad place on the same disk failed in the same moment, and the volume became read-only | Each command is judged by its own end | `4310837a7d` |
 | A USB stick that needed more than ten seconds for one write was given up, and its volume became read-only with what was not yet written lost | A read or a write has 30 seconds and a flush 60, as on Linux | `fbc8d80e51` |
+| A write that a USB stick had done, after it had mended an error by itself, was answered as failed, and the volume could become read-only | The write is good when all its bytes have moved | `b14188abc0` |
 | A loop device over a volume that had failed could not be detached, so that the volume stayed mounted until the next start | The detach goes on, and the failure is in the log | `3ab717acb9` |
 | After a USB stick was pulled, its volume could stay mounted though the loop device over a file on it had been unmounted, until the next command to a loop device | The last unmount lets go of the file, or the end of what was still under way on the device then, and the volume can be unmounted | `41e7df9a2f`, `e9f1c3dce0` |
 | When the volume under a loop device was lost, a USB stick pulled, say, and another file was attached to the same device at once, an old block could in a rare moment be written into the new file | The device, like the number of a disk that went, is given to nothing else until the last such write has ended | `1cc109f5f6`, `0896c9dccc`, `1cae6c9353` |
@@ -642,8 +639,10 @@ Files and disks:
 | A USB stick of ext2 mounted with `sync` or `dirsync` and pulled after a change could pass for one unmounted cleanly, and so not be checked at the next mount | The mark that it is in use is on the stick's medium before the first change | `efb3f04064` |
 | `syncfs` could say that a KRFFS volume was saved though the volume had stopped at an error | It answers with the error | `262969cf78` |
 | A volume in a file of a FUSE mount could be damaged with no error reported, when the program that serves the mount had failed a write | The next flush of the volume answers with the error | `76034d7b0d` |
-| An append to a file that a FUSE mount passes through to a file below could go over what another program had just added there, a write through it could be undone by an older page of a mapping, and an `fsync` could be answered with the bytes in memory alone | The append goes to the end that the file below has, the mappings take the write, and the `fsync` puts that file on its disk | `5fca88a6c0`, `0324188584` |
+| An append to a file that a FUSE mount passes through to a file below could go over what another program had just added there, a write through it could be undone by an older page of a mapping, and an `fsync` could be answered with the bytes in memory alone | The append goes to the end that the file below has, all parts of a `writev` as one, the mappings take the write, and the `fsync` puts that file on its disk | `5fca88a6c0`, `0324188584`, `ac77a4cae3` |
+| A program that watched a file heard nothing of what was read and written there through a FUSE mount that passes files through to it | It hears of both | `180b93e219` |
 | After the program that serves a FUSE mount had refused bytes kept in memory for it, the `fsync` of their file could be answered as good, and that of another file fail | The error stays with its file, and each open file hears of it once | `8abcf437e4` |
+| After a direct read or write on a FUSE mount had told a program that bytes kept in memory were refused, `close` told it again | It is told once | `63f0b78f3d` |
 | A long write at 16 TiB or past it could fail on a FUSE mount that keeps writes in memory | It goes to the program in pieces that it can take | `53814544ac` |
 | A file on a FUSE mount that was renamed to its own name could be removed, when the program that serves the mount renames by a copy and a removal | The name is looked up, and the program hears nothing of the rename | `7c32e2de40` |
 
