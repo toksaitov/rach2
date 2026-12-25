@@ -850,7 +850,10 @@ void ext2_unmount(struct vfs_mount *mnt)
 /**
  * Whether the mount puts each metadata write, and each stage of a file's
  * write, on the medium before the next, in the order this driver keeps, as
- * a mount with `sync` or `dirsync` requires. Any other mount writes back as
+ * a mount with `sync` or `dirsync` requires. So does one without a journal
+ * whose blocks are smaller than the cache's: a write of a buffer takes every
+ * block in it along, and two of them may each have to come before the other, so
+ * the cache could keep no order between them. Any other mount writes back as
  * Linux's ext2 does: what an operation changes stays dirty in the buffer
  * cache, and reaches the disk, in no promised order, at `sync`, `fsync`,
  * `syncfs`, unmount, the periodic sync of `update` and the cache's eviction;
@@ -859,7 +862,8 @@ void ext2_unmount(struct vfs_mount *mnt)
  */
 int ext2_em_strict(const struct ext2_mount *em)
 {
-    return em->mnt && (em->mnt->flags & (VFS_MS_SYNCHRONOUS | VFS_MS_DIRSYNC)) != 0;
+    return em->mnt && ((em->mnt->flags & (VFS_MS_SYNCHRONOUS | VFS_MS_DIRSYNC)) != 0 ||
+                       (em->block_size < BCACHE_BLOCK_BYTES && !em->log.used));
 }
 
 /** A barrier of the order: `bcache_sync` of the mount's device on a strict
@@ -1359,10 +1363,7 @@ static const char *plain_why(const struct ext2_mount *em, int logged, int ext4)
                    ? "noload"
                    : "it has a journal, which ext2 does not write: mount it as ext3 or ext4";
     }
-    if (ext4) {
-        return "ext4 without a journal is not written";
-    }
-    return em->block_size != 4096 ? "a block size below 4096 cannot be written in order" : 0;
+    return ext4 ? "ext4 without a journal is not written" : 0;
 }
 
 /**

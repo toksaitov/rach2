@@ -134,7 +134,7 @@ static int read_missing(struct ext2_mount *em, const struct ext2_node *n, uint64
         return rc;
     }
     *blk = (b << em->block_shift) >> BCACHE_BLOCK_SHIFT;
-    return !ext2_writeback_has(em, (uint32_t)*blk) && !bcache_cached(em->dev, *blk);
+    return !ext2_writeback_has(em, (uint32_t)b) && !bcache_cached(em->dev, *blk);
 }
 
 /**
@@ -193,7 +193,7 @@ static int32_t read_piece(struct ext2_mount *em, const struct ext2_node *n, uint
     }
     off = (b << em->block_shift) + ((uint32_t)at & (em->block_size - 1));
     in = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
-    if (ext2_writeback_give(em, (uint32_t)(off >> BCACHE_BLOCK_SHIFT), in, dst, &got)) {
+    if (ext2_writeback_give(em, (uint32_t)b, (uint32_t)at & (em->block_size - 1), dst, &got)) {
         return got > 0 ? (int32_t)got : -EFAULT;
     }
     buf = ext2_cache_get(em, off >> BCACHE_BLOCK_SHIFT, 0, &rc);
@@ -342,7 +342,8 @@ static int frame_blocks(struct ext2_mount *em, const struct ext2_node *n, uint32
  */
 static int frame_plan(struct ext2_mount *em, const struct ext2_node *n, uint32_t pg, uint64_t *plan)
 {
-    uint64_t at = (uint64_t)pg * PAGE_SIZE, off, b, u;
+    uint64_t off, b;
+    uint32_t k;
     int rc;
 
     rc = frame_blocks(em, n, pg, &b);
@@ -350,9 +351,10 @@ static int frame_plan(struct ext2_mount *em, const struct ext2_node *n, uint32_t
         *plan = b;
         return rc;
     }
-    off = (b << em->block_shift) + ((uint32_t)at & (em->block_size - 1));
-    for (u = off >> BCACHE_BLOCK_SHIFT; u <= (off + PAGE_SIZE - 1) >> BCACHE_BLOCK_SHIFT; u++) {
-        if (ext2_writeback_has(em, (uint32_t)u) || bcache_cached(em->dev, u)) {
+    off = b << em->block_shift;
+    for (k = 0; k < (uint32_t)PAGE_SIZE >> em->block_shift; k++) {
+        if (ext2_writeback_has(em, (uint32_t)(b + k)) ||
+            bcache_cached(em->dev, ((b + k) << em->block_shift) >> BCACHE_BLOCK_SHIFT)) {
             *plan = EXT2_PAGE_COPY;
             return 0;
         }
@@ -1427,7 +1429,7 @@ again:
     }
     while (done < count) {
         uint64_t at = offset + done;
-        uint32_t take = 4096u - ((uint32_t)at & 4095u);
+        uint32_t take = em->block_size - ((uint32_t)at & (em->block_size - 1));
 
         if (take > count - done) {
             take = count - done;
@@ -1597,7 +1599,7 @@ static void cache_data(struct ext2_cache_walk *walk, ext2_blk_t block, uint32_t 
 {
     struct ext2_mount *em = walk->em;
     uint64_t key = (block << em->block_shift) >> BCACHE_BLOCK_SHIFT;
-    int pending = ext2_writeback_has(em, (uint32_t)key);
+    int pending = ext2_writeback_has(em, (uint32_t)block);
     int state = pending ? pending : bcache_state(em->dev, key);
 
     cache_page(walk, index / walk->perpage);
