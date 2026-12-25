@@ -1484,7 +1484,7 @@ static void own_table(struct shmem *sh)
     do {
         flags = spin_lock_irqsave(&sh->lock);
         at = leaf_next(sh, at);
-        for (e = slot(sh, at); e; e = ++at % SHMEM_LEAF ? e + 1 : NULL) {
+        for (e = slot(sh, at); e; e = (++at % SHMEM_LEAF) ? e + 1 : NULL) {
             if (*e && !IS_SWAP(*e)) {
                 own_frame(sh, at, *e);
             }
@@ -1564,7 +1564,7 @@ static uintptr_t unuse_find(struct shmem *sh, int area, uint32_t *i)
     const uintptr_t *e;
     uintptr_t v = 0;
 
-    for (e = slot(sh, at); e && !v; e = ++at % SHMEM_LEAF ? e + 1 : NULL) {
+    for (e = slot(sh, at); e && !v; e = (++at % SHMEM_LEAF) ? e + 1 : NULL) {
         if (IS_SWAP(*e) && SWAP_AREA_OF(swap_slot_of((pte_t)*e)) == area) {
             v = *e;
             break;
