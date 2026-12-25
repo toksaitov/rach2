@@ -567,17 +567,14 @@ No finding stays open. What was known before the review is in [its brief](review
 Files and volumes:
 
 * The last put of a removed file asks for what its mappings left a few instructions before it drops the count. A page mapped in between is left to the flusher's next pass, which gives it back. The installed system has the whole fault that is in the table below.
-* A loop device whose file is on a mount with `sync` does not sync each write, as it does on Linux.
-* When the user's own part of the boot menu is cut short by a loss of power, `bootctl config` has to be run again.
 * A rename of a name to itself, or to another name of the same file, is told to `inotify` as a move, where Linux tells nothing. The installed system has it.
 
 Disks:
 
-* A command that a SATA or NVMe disk never answers is given up after two minutes, but the port or the controller is not reset for it, as Linux does after 30 s. The place of such a write takes no other until the disk has answered, or was reset.
+* A command that an NVMe disk never answers is given up after two minutes, but the controller is not reset for it, as Linux does after 30 s. That reset is of the whole controller, with every disk on it. The place of such a write takes no other until the disk has answered, or was reset. The program hears of the error. The installed system has it.
 * One error in passing, of the SATA link or of a stick's transfer, fails the request, where Linux tries again. For a stick that is on purpose: the lost answer may have said that the card was changed. The program hears of the error. The installed system has it.
 * After a stick's reset the controller's data toggle is not reset with the stick's, so one more request can fail. A repair needs a new command to the controller and a real stick to prove it. The program hears of the error. The installed system has it.
 * A dead disk with data still to write holds up a restart for some minutes in the unmount. The installed system has it.
-* `detach N`, written to the loop devices' control node by root, does not wait for the last close of the device, as `LOOP_CLR_FD` does.
 
 Memory and FUSE:
 
@@ -607,11 +604,13 @@ Files and disks:
 | After a loss of power a removed file could be gone while a name given just before it, or a directory above that name, was not there: a branch that `git gc` had packed, say | The names are counted, and a removal waits for each of them and for the directories above it | `584ae3af05`, `ab6e5b7ada` |
 | A file that grew could take in what a program had stored through a mapping behind its old end, where zeros belong | The rest of the last page is made zeros before the file grows | `68a3a7365a` |
 | On a disk that had not answered for minutes, older data could come back over newer, in a file or in the memory of a program that had been swapped out | The place of a write without an answer takes no other write until the disk has answered it, and the program or the volume hears of an error | `c6253bd890` |
+| When a SATA disk lost a single command, every later write to it could fail until the next start, and its volume became read-only, though the disk was sound | The disk's port is reset once a command has had no answer for a minute and a half, and what was under way runs again. A disk that is only slow, and needs a minute, is waited for | `38f63d9097` |
+| After a command that was given up while a SATA disk still worked on it, the next command could move the wrong data | The disk's link is reset before the next command, and nothing is sent to another disk that answers then | `d00173e018` |
 | A guest whose host had slept could have its root read-only until the next start, though its disk was sound | The sleep costs one of the four waits of 30 seconds that a disk is given, and not all of them; on the old ATA driver it costs one second of 30 | `b1cabd5461`, `6773f1e5dc` |
 | A sound volume could be reported as damaged, and so be checked at the next start or become read-only | The search for a file's name goes on at a whole entry after a change of the directory | `ed7b9dfd5f` |
 | A volume whose check in recovery was cut short, for want of memory or by a signal, say, was passed over from then on as one with faults that only a person can mend, though the check could have mended it | Such a check says nothing of the volume, and the next restarts try it again, three times at most | `53b50c2215`, `8476f5b357` |
 | A loss of power while the menu's changing part was written, at an update or when a check was armed, could have every start after it go to recovery or to a trial, with no menu shown | The old menu is cut short from its end before the new one is written, so the disk has one of the two, whole or cut short, and GRUB runs nothing of a block that is cut short | `abea1a4818` |
-| After a loss of power while the menu's changing part was written, recovery's check of a damaged volume, or a trial, could be armed later and not run | The part that was cut short is taken out before another is put in, and GRUB runs that one | `53ffe916aa` |
+| After a loss of power while the menu's changing part, or a menu of the user's own, was written, recovery's check of a damaged volume, or a trial, could be armed later and not run | The part that was cut short is taken out before another is put in, and GRUB runs that one | `53ffe916aa`, `ad0edd094b` |
 | On a USB stick a loss of power while a partition grew, or while a new kernel or boot loader was put in place, could leave neither copy of the partition table, or a boot loader in part | Each such write is on the stick before the next one begins | `a11b96e247` |
 | A disk on the old ATA driver that had not answered a write for half a minute, and then went on, could take the next write at the first one's place, and that write was answered as good | A command that is given up is ended in the drive too, before the next one is sent | `874ea43dc4` |
 | A `sync` could be answered as good though a disk on the old ATA driver had failed to write out its cache | The failure reaches the `sync` | `02df59ba1a` |
@@ -620,6 +619,7 @@ Files and disks:
 | A USB stick that needed more than ten seconds for one write was given up, and its volume became read-only with what was not yet written lost | A read or a write has 30 seconds and a flush 60, as on Linux | `fbc8d80e51` |
 | A write that a USB stick had done, after it had mended an error by itself, was answered as failed, and the volume could become read-only | The write is good when all its bytes have moved | `b14188abc0` |
 | A loop device over a volume that had failed could not be detached, so that the volume stayed mounted until the next start | The detach goes on, and the failure is in the log | `3ab717acb9` |
+| What a program wrote to a loop device after it was detached through the control node could go into the file attached there next | The detach waits for the last close of the device | `a39a9bda18` |
 | After a USB stick was pulled, its volume could stay mounted though the loop device over a file on it had been unmounted, until the next command to a loop device | The last unmount lets go of the file, or the end of what was still under way on the device then, and the volume can be unmounted | `41e7df9a2f`, `e9f1c3dce0`, `9ceabbf321` |
 | When the volume under a loop device was lost, a USB stick pulled, say, and another file was attached to the same device at once, an old block could in a rare moment be written into the new file | The device, like the number of a disk that went, is given to nothing else until the last such write has ended | `1cc109f5f6`, `0896c9dccc`, `1cae6c9353` |
 | When a volume that had stopped at an error was unmounted and mounted again at once, an older block could in a rare moment be written over what the new mount had mended | The unmount ends only once every write to the volume has ended | `245b1035a4` |
@@ -638,6 +638,7 @@ Files and disks:
 | Files written to a volume in a loop device just after it was mounted could be gone at the next mount | A mount that is refused has let go of the device before another can begin | `156478ccbc` |
 | The end of an image written to a USB stick from recovery could be missing after an `fsync`, or after a power off with no `fsync` | Both wait until the stick has the data on its medium | `c2a2108a03`, `a4abd2b5cd` |
 | On a volume without a journal that was mounted with `sync`, a write to a file, there, through an overlay over it or through a FUSE mount that passes through to that overlay, was answered while its bytes were in memory alone | The write waits until the disk has them on its medium | `2b90ed0523`, `b5b6e79350`, `11c2f1b1ca` |
+| A write to a loop device whose file is on a volume mounted with `sync` was answered while its bytes were in memory alone | The write waits until the disk has them on its medium | `375145fb0c` |
 | On a volume mounted with `sync`, a program that crashed was reported as ended while its core file was in memory alone | The core file is on the disk's medium first | `5e509574a5` |
 | A file could be made, renamed or removed through a mount just after `mount` had made that mount read-only, when the change had begun a moment before | `mount` says that the mount is busy, or the change is refused | `cf4630171c` |
 | A file system could be made read-only while a program had a file there open to write through an overlay, or through a FUSE mount that passes files through to it, so that what the program wrote next was refused, and that file could be run as a program meanwhile | `mount` says that the file system is busy, and the file does not run | `aeb1c819a9`, `d7e26aec5d` |
