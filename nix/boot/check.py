@@ -1036,11 +1036,22 @@ def erred(volume):
     run("tune2fs", "-E", "force_fsck", volume)
 
 
+def misread(m, volume):
+    """Make the directory /etc/cold of the ext4 volume `volume` fail its
+    checksum, which e2fsck mends by itself."""
+    debugfs(m, volume, "mkdir /etc/cold")
+    block = int(debugfs(m, volume, "blocks /etc/cold", write=False).split()[-1])
+    with open(volume, "r+b") as f:
+        f.seek(block * 4096 + 4092)
+        f.write(b"cold")
+
+
 def faults(m):
     """The error bit, and then a journal that does not replay, on the data
     partition, on the root image and on the metal root: recovery's e2fsck, or
     the fallback's for an image that is refused, mends each once, with nobody
-    there, and no saved file is lost."""
+    there, and no saved file is lost. The image of ext4 gets its bit from the
+    running system, whose shell meets a directory that cannot be read."""
     def metal(line):
         return shell(m, line)
 
@@ -1056,11 +1067,19 @@ def faults(m):
     # The bit on both of the system's volumes: they are written all the same,
     # and the next restart goes through recovery.
     part = m.get_data()
-    change_image(m, part, erred)
+    met = m.kind == "ext4"
+    change_image(m, part, (lambda image: misread(m, image)) if met else erred)
     erred(part)
     m.put_data(part)
     m.start()
     m.up("g1", never="init: e2fsck")
+    if met:
+        # The cache is emptied first, so that the bit's store, a worker's, has
+        # to read the superblock from the image's loop device.
+        said = m.do("mount -t debugfs none /sys/kernel/debug; "
+                    "echo cold > /sys/kernel/debug/vfs/walk_gate; ls /etc/cold; sync")
+        if "a block of it cannot be used" not in said:
+            raise Failed("the damaged directory was read: " + said)
     if AGAIN not in m.do("tool healthy"):
         raise Failed("the check was not armed")
     m.reboot()

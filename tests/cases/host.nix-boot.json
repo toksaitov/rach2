@@ -681,7 +681,7 @@
     },
     {
       "case_id": "host.nix-boot.faults-ext4",
-      "behavior": "volumes of ext4 with the error bit set, or with a journal whose copy of a block has a wrong checksum, are mended by e2fsck with nobody there",
+      "behavior": "volumes of ext4 with the error bit set, one of them by the running system, which meets a directory with a wrong checksum on its root image, or with a journal whose copy of a block has a wrong checksum, are mended by e2fsck with nobody there",
       "units": ["nix/boot", "nix/activation/rach2-generation.sh", "nix-init", "bootctl", "init-recovery", "init-metal"],
       "domain": "host",
       "architectures": ["x86_64"],
