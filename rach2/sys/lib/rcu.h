@@ -114,9 +114,26 @@ void rcu_tick(int user);
 /** The idle task's halt begins and ends on the running processor, with
  * interrupts off: the processor is in an extended quiescent state between
  * the two, through which no grace period waits for it, though its tick may
- * be stopped. */
+ * be stopped. Nothing but the halt comes between them, since a read section
+ * there would hold no grace period; an interrupt leaves the state while it
+ * runs (`rcu_irq_enter`). */
 void rcu_idle_enter(void);
 void rcu_idle_exit(void);
+
+/**
+ * An interrupt begins on the running processor, with interrupts off. One
+ * that comes in the idle task's halt ends the extended quiescent state, so
+ * that a grace period waits for the read sections of its handlers, as
+ * Linux's `ct_irq_enter` does (kernel/context_tracking.c). Returns whether
+ * it did, for `rcu_irq_exit`: 0 for an interrupt of anything else, one
+ * nested in another among them.
+ */
+int rcu_irq_enter(void);
+
+/** The interrupt ends, with interrupts off and no read section open: the
+ * halt it came in goes on, or is about to end, in the extended quiescent
+ * state when `was`, the return of its `rcu_irq_enter`, says so. */
+void rcu_irq_exit(int was);
 
 /** Set up the processors' lists and start the grace-period thread and a
  * thread for each processor online, once all are and the scheduler runs. A

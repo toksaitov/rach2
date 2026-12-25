@@ -1,7 +1,8 @@
 /*
  * rcu_hosttest.c: the grace periods and callbacks of rach2/sys/lib/rcu.c:
  * a grace period held by a processor in a read section, the order in which
- * callbacks run, an idle processor and one that goes offline.
+ * callbacks run, an idle processor, an interrupt in its halt, and one that
+ * goes offline.
  *
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/kirq_none.c
  * host-deps: tests/host/compat/atomic_host.c
@@ -207,12 +208,68 @@ static void idle_offline_rows(void)
     check(ran_is("ab"), "the second callback runs");
 }
 
+/**
+ * An interrupt that comes in processor 3's idle halt reads under RCU. A
+ * grace period that begins while it runs waits for its section through the
+ * other processors' quiescent states, and through the end of an interrupt
+ * nested in it, and ends when the processor is back in its halt. One that
+ * began before the interrupt does not wait for it, since what its callbacks
+ * free was unlinked before the interrupt read anything. An interrupt of a
+ * processor that is not idle leaves its count alone.
+ */
+static void idle_irq_rows(void)
+{
+    static struct tagged a, b;
+    int outer, inner;
+
+    setup();
+    host_cpu = 3;
+    rcu_idle_enter();
+    outer = rcu_irq_enter();
+    rcu_read_lock();
+    queue_on(1, &a, 'a');
+    check(rcu_gp_begin() == 1, "a grace period begins during the interrupt");
+    qs_on(0);
+    qs_on(1);
+    qs_on(2);
+    check(!rcu_gp_ended(), "a reader in an interrupt of the halt holds the grace period");
+    check(nran == 0, "no callback runs while the interrupt may use what it frees");
+    host_cpu = 3;
+    inner = rcu_irq_enter();
+    rcu_irq_exit(inner);
+    host_cpu = 0;
+    check(!inner && !rcu_gp_ended(), "a nested interrupt's end does not end the hold");
+    host_cpu = 3;
+    rcu_read_unlock();
+    rcu_irq_exit(outer);
+    host_cpu = 0;
+    check(rcu_gp_ended(), "the halt that goes on ends the grace period");
+    rcu_gp_finish();
+    check(ran_is("a"), "the callback runs after the interrupt");
+    queue_on(1, &b, 'b');
+    check(rcu_gp_begin() == 1, "a grace period begins during the halt");
+    host_cpu = 3;
+    outer = rcu_irq_enter();
+    qs_on(0);
+    qs_on(1);
+    qs_on(2);
+    check(outer && rcu_gp_ended(), "an interrupt that came after the beginning is not waited for");
+    rcu_gp_finish();
+    check(ran_is("ab"), "the second callback runs");
+    host_cpu = 3;
+    rcu_irq_exit(outer);
+    rcu_idle_exit();
+    check(rcu_irq_enter() == 0, "an interrupt outside the halt changes nothing");
+    host_cpu = 0;
+}
+
 int main(void)
 {
     rcu_init();
     reader_rows();
     order_rows();
     idle_offline_rows();
+    idle_irq_rows();
     if (fails) {
         return 1;
     }

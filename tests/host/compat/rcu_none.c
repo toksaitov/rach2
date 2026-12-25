@@ -39,3 +39,15 @@ void rcu_idle_enter(void)
 /** Not counted. */
 void rcu_idle_exit(void)
 {}
+
+/** Not counted: the interrupt came in no halt. */
+int rcu_irq_enter(void)
+{
+    return 0;
+}
+
+/** Not counted. */
+void rcu_irq_exit(int was)
+{
+    (void)was;
+}

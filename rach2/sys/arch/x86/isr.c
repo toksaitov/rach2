@@ -21,6 +21,7 @@
 #include "../../lib/ksignal.h"
 #include "../../lib/kirq.h"
 #include "../../lib/kstring.h"
+#include "../../lib/rcu.h"
 #include "../../lib/spinlock.h"
 #include "../../proc/process.h"
 #include "../../proc/ptrace.h"
@@ -943,11 +944,13 @@ void isr_leave(isr_params_t *params)
  * _TIF_SIGPENDING. An interrupt in kernel mode leaves the request for the
  * system call's next scheduling point. One that ended an idle halt marks the
  * idle task awake (`sched_idle_awake`), as the device's and the timer's router
- * does.
+ * does, and its requests are served outside the halt's quiescent state
+ * (`rcu_irq_enter`).
  */
 void isr_local_router(isr_params_t *params)
 {
     int eoi_word_set = lapic_eoi_enter();
+    int halted = rcu_irq_enter();
 
     user_entry(params);
     if (FRAME_PC(params) == (unsigned long)arch_idle_resume) {
@@ -963,9 +966,10 @@ void isr_local_router(isr_params_t *params)
             (current_proc->work & (WORK_RESCHED | WORK_RSEQ | WORK_SIGNAL)) != 0) {
             isr_leave(params);
         }
-        return;
+    } else {
+        lapic_spurious();
     }
-    lapic_spurious();
+    rcu_irq_exit(halted);
 }
 
 /**
@@ -1152,7 +1156,9 @@ static void message_enter(uint32_t vector, int timer)
  * off. Otherwise a tick already pending at the
  * `iret`, which a handler longer than a tick makes likely,
  * arrives before the `cli` that follows the halt, and the processor stays in
- * this router, still marked idle, with ready work on its queue.
+ * this router, still marked idle, with ready work on its queue. The halt is a
+ * quiescent state of RCU, which the interrupt leaves before its handlers read
+ * anything (`rcu_irq_enter`).
  */
 /** Count the start of a device's or the timer's interrupt, with interrupts
  * off: the outermost one notes the cycle count. */
@@ -1181,12 +1187,15 @@ static void irq_time_exit(struct percpu *cpu)
 
 /** End an interrupt that went through its chain: close its time, put back the
  * mark `mark` of the entry it interrupted (`callstat_enter`), then take the
- * switch a wake or the tick asked for (`sched_irq_exit`). */
-static void irq_leave_chain(struct percpu *cpu, uint32_t mark)
+ * switch a wake or the tick asked for (`sched_irq_exit`), which none does out
+ * of the idle task's halt, whose quiescent state goes on (`rcu_irq_exit`) when
+ * `halted` says that the interrupt came in one. */
+static void irq_leave_chain(struct percpu *cpu, uint32_t mark, int halted)
 {
     irq_time_exit(cpu);
     callstat_leave(mark);
     sched_irq_exit();
+    rcu_irq_exit(halted);
 }
 
 void _irq_router(isr_params_t *params)
@@ -1194,6 +1203,7 @@ void _irq_router(isr_params_t *params)
     int eoi_word_set = lapic_eoi_enter();
     struct percpu *cpu = this_cpu();
     int timer = timer_vector(params->vector);
+    int halted = rcu_irq_enter();
     uint32_t wake_irq = timer ? waketime_clock() : 0, mark;
     int timer_kind;
 #if defined(__x86_64__)
@@ -1220,6 +1230,7 @@ void _irq_router(isr_params_t *params)
         count_up(&vector_count[params->vector - 32]);
         count_up(&cpu_vector_count[arch_cpu_id()][params->vector - 32]);
         irq_time_exit(cpu);
+        rcu_irq_exit(halted);
         return;
     }
     if (params->vector == IRQ_VECTOR(0) && (timer_kind & APIC_HR_TICK) != 0) {
@@ -1247,7 +1258,7 @@ void _irq_router(isr_params_t *params)
         if (!timer) {
             count_down(&vector_active[params->vector]);
         }
-        irq_leave_chain(cpu, mark); /* a woken reader runs now, or at the call's exit */
+        irq_leave_chain(cpu, mark, halted); /* a woken reader runs now, or at the call's exit */
         return;
     }
 
@@ -1259,7 +1270,7 @@ void _irq_router(isr_params_t *params)
         if (timer) {
             apic_hr_leave(params->vector);
         }
-        irq_leave_chain(cpu, mark);
+        irq_leave_chain(cpu, mark, halted);
         return;
     }
 
@@ -1273,7 +1284,7 @@ void _irq_router(isr_params_t *params)
     if (timer) {
         apic_hr_leave(params->vector);
     }
-    irq_leave_chain(cpu, mark);
+    irq_leave_chain(cpu, mark, halted);
 }
 
 /**

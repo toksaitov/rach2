@@ -21,9 +21,11 @@
  * writes it, with interrupts off, by an exchange that is a full barrier, so
  * the reads of a read section that follows cannot pass the write; the
  * grace-period thread reads it. It goes up by 2 at each quiescent state and
- * by 1 as an idle wait begins and again as it ends, so it is odd while the
- * processor is idle, as Linux's count of a processor's extended quiescent
- * states marks one (`rcu_watching_snap_in_eqs`, kernel/rcu/tree.c:306).
+ * by 1 as the idle task's halt begins and again as it ends, and so too around
+ * an interrupt that comes in the halt, so it is odd while the processor is
+ * halted and runs nothing, as Linux's count of a processor's extended
+ * quiescent states marks one (`rcu_watching_snap_in_eqs`,
+ * kernel/rcu/tree.c:306).
  */
 union rcu_count {
     volatile unsigned int seq;
@@ -123,6 +125,22 @@ void rcu_idle_enter(void)
 void rcu_idle_exit(void)
 {
     count_add(1u);
+}
+
+int rcu_irq_enter(void)
+{
+    if ((rcu_counts[arch_cpu_id()].seq & 1u) == 0) {
+        return 0;
+    }
+    count_add(1u);
+    return 1;
+}
+
+void rcu_irq_exit(int was)
+{
+    if (was) {
+        count_add(1u);
+    }
 }
 
 uint32_t rcu_gp_completed(void)

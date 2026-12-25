@@ -3782,7 +3782,9 @@ static int idle_stop_tick(void)
  * interval below one tick. IRQs are off and no lock is held. Return one
  * after a halt, zero when ready work declines it, which the caller answers
  * through `idle_kicked_window`. A real scheduler tick
- * clears the prediction, so a quiet CPU stops at its next idle entry. */
+ * clears the prediction, so a quiet CPU stops at its next idle entry. The
+ * scheduler's idle task is in RCU's quiescent state for the halt alone: the
+ * steps before and after it, and the interrupts, may read. */
 static int idle_sleep(int stop_tick, uint32_t per_us)
 {
     struct percpu *cpu = this_cpu();
@@ -3801,7 +3803,13 @@ static int idle_sleep(int stop_tick, uint32_t per_us)
     if (stop_tick && per_us != 0) {
         begin = arch_cycles();
     }
-    arch_idle_masked();
+    if (stop_tick) {
+        rcu_idle_enter();
+        arch_idle_masked();
+        rcu_idle_exit();
+    } else {
+        arch_idle_masked();
+    }
     if (stop_tick && per_us != 0) {
         cpu->idle_short = timer_wakes_between() && timer_tick_due() == tick &&
                           arch_cycles() - begin < (uint64_t)timer_tick_period() * TICK_US * per_us;
@@ -3982,13 +3990,7 @@ void idle_wait_irq_off(void)
     this_cpu()->idle_cycles = arch_cycles();
     this_cpu()->idle_wait = 1;
     if (!scheduler_idle || !current_proc->need_resched) {
-        if (scheduler_idle) {
-            rcu_idle_enter();
-        }
         idle_halt(scheduler_idle);
-        if (scheduler_idle) {
-            rcu_idle_exit();
-        }
         this_cpu()->idle_end_cycles = arch_cycles();
         if (scheduler_idle) {
             sched_idle_account(this_cpu());
