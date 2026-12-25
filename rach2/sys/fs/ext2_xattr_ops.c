@@ -639,9 +639,12 @@ static int attr_answer(struct vfs_mount *mnt, struct ext2_node *n, int index, co
 }
 
 /* The most blocks of metadata a change of attributes touches: the inode's, the
- * superblock's, the attribute block that other inodes keep, and a new one with
- * its bitmap and descriptor. One given up for good leaves no new one. */
-#define ATTR_ROOM 6
+ * superblock's, which gets the feature `ext_attr`, a new attribute block with
+ * its bitmap and descriptor, and two for the old one. Of a block that other
+ * inodes keep only the count of holders changes; but when the last of them
+ * lets go between the look and the release, it is freed, in the bitmap and
+ * the descriptor of a group that need not be the new one's. */
+#define ATTR_ROOM 7
 
 /** Make the change `arg` of node `n`, of its ACL `acl` when that is not 0 and
  * else of the attribute of index `index`: on a volume with a journal in one
