@@ -485,6 +485,11 @@ struct block_request {
     block_device_t *owner; /* the device the request is accounted to */
     int write;
     uint64_t lba;
+    /* `lba` as `owner`, the device that answers, numbers it
+     * (`block_submitter_lba`), fixed when the request is taken and compared
+     * with the sectors of others: `lba` itself is the caller's view's until
+     * a partition's submit adds its offset. */
+    uint64_t owner_lba;
     uint32_t count; /* sectors, at most the device's `max_sectors` */
     uint8_t *page;  /* the request's buffer: a DMA-pool frame, or
                      * `pages` heap pages for a larger transfer; NULL
@@ -504,6 +509,8 @@ struct block_request {
     uint32_t overdue;    /* periods passed unanswered */
     int held_by_caller;  /* until the caller has read the answer or given up */
     int held_by_device;  /* until the device has answered */
+    int refused;         /* given up on, it has had a later write refused, and
+                          * the log has its one line */
     uint32_t taken_us;   /* when it was taken, for the completion's delay */
     uint32_t flags;      /* BLOCK_REQ_NOFLUSH, BLOCK_REQ_FLUSH or 0 */
     /* The queue on its caller's stack that the caller sleeps on for the
@@ -518,10 +525,6 @@ struct block_request {
     block_frames_fn done_fn;
     void *done_arg;
     uint32_t done_index;
-    /* The read's first sector as `owner`, the device that answers, numbers
-     * it (`block_submitter_lba`), which `block_settle` compares: `lba` is
-     * the caller's view's until a partition's submit adds its offset. */
-    uint64_t done_lba;
     /* Who calls `done_fn` (request.c's REQ_END_*): the answer, unless the
      * tick claimed the call in the hold of the pool's lock that quarantined
      * the read, which leaves it to the tick whenever the answer comes. */
@@ -575,7 +578,10 @@ uint32_t block_max_sectors(block_device_t *device);
  * and sleeps between `submit` and the completion or the end of the device's
  * deadline periods, the first of which starts when the request is taken.
  * Returns 0 or a negative errno; a request unanswered through its periods
- * is `-EIO` with the request quarantined, and so is a stalled device.
+ * is `-EIO` with the request quarantined, and so is a stalled device. So is a
+ * write that shares a sector with one given up on that the device still has,
+ * which it could carry out after the new one: the caller keeps its bytes and
+ * writes them again later, as after any error.
  */
 int block_request(block_device_t *device, int write, uint64_t lba, uint32_t count, void *buffer);
 
@@ -675,8 +681,9 @@ int block_flush(block_device_t *device);
  * device without `max_zeroes` writes pages of zeroes instead, as Linux's
  * `__blkdev_issue_zero_pages` does without BLKDEV_ZERO_NOFALLBACK.
  * @return 0; -EOPNOTSUPP to discard on a device without `max_discard` or
- *         without `submit`; -EIO for a range past the device, a request
- *         that failed or a stalled device; -ENOMEM.
+ *         without `submit`; -EIO for a range past the device, one that shares
+ *         a sector with a write given up on that the device still has, a
+ *         request that failed or a stalled device; -ENOMEM.
  */
 int block_discard(block_device_t *device, uint64_t lba, uint64_t count, int zeroes);
 

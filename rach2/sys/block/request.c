@@ -10,7 +10,10 @@
  * read is copied out after, so a completion that arrives after the caller
  * gave up lands in memory nothing else owns. A request is held by its caller
  * and by its device, and is freed when both have let go: a request given up
- * on is quarantined with its buffer until the device answers late.
+ * on is quarantined with its buffer until the device answers late. The device
+ * may still carry out a write it holds so, in any order with a newer one, and
+ * no command takes it back: until the answer, `write_held` refuses the writes
+ * that share a sector with it.
  *
  * At most `rach2.blockpool=N` requests, sixteen unless set, are live at once,
  * and a caller that finds the limit reached waits; running out is not an
@@ -130,13 +133,13 @@ struct pool_waiter {
 #define WAITER_TURN 1 /* room held for it: in its owner's `pool_turns` and in `turns_out` */
 #define WAITER_LOOK 2 /* woken, with no turn, to see its device stalled or nothing in flight */
 static struct pool_waiter *waiters_head, *waiters_tail;
-static uint32_t turns_out;          /* the turns given and not yet taken */
-static uint32_t waiting_total;      /* the waiters with no turn, of every device */
-static uint32_t stalled_count;      /* the devices whose `stalled` is set */
-static volatile uint32_t req_ticks; /* the deadlines' clock, in ticks */
-static uint32_t req_seen;           /* `kernel_ticks` at the last tick's call */
-static uint32_t quarantined_count;
-static uint32_t overlap_count; /* completions with another request in flight */
+static uint32_t turns_out;                  /* the turns given and not yet taken */
+static uint32_t waiting_total;              /* the waiters with no turn, of every device */
+static uint32_t stalled_count;              /* the devices whose `stalled` is set */
+static volatile uint32_t req_ticks;         /* the deadlines' clock, in ticks */
+static uint32_t req_seen;                   /* `kernel_ticks` at the last tick's call */
+static volatile uint32_t quarantined_count; /* changed under the lock, read without it */
+static uint32_t overlap_count;              /* completions with another request in flight */
 /* Cumulative, for /proc/disk: quarantines made, callers released with EIO
  * by a deadline or a stalled device, and the tick of the last release, so a
  * test can require two callers to have been released on one tick. */
@@ -866,6 +869,8 @@ static void req_start(struct block_request *r, block_device_t *device, block_dev
     r->owner = owner;
     r->write = write;
     r->lba = lba;
+    r->owner_lba = block_submitter_lba(device, lba);
+    r->refused = 0;
     r->count = count;
     r->status = -EIO;
     r->state = BLOCK_REQ_IN_FLIGHT;
@@ -1423,7 +1428,6 @@ static int frames_async_one(block_device_t *device, uint64_t lba, uint32_t count
     r->done_fn = done->fn;
     r->done_arg = done->arg;
     r->done_index = done->index + index;
-    r->done_lba = block_submitter_lba(device, lba);
     pool_unlock(flags);
     count_in_flight(device, block_physical(device), 1);
     if (device->submit(device, r) != 0) {
@@ -1486,7 +1490,7 @@ struct settle_span {
 /** Whether no read started without a waiter on the device of `arg`, a
  * `struct settle_span`, is in flight over its sectors. Both ranges are in
  * the answering device's numbers, whichever views named them: a request's
- * `lba` changes to the disk's in a partition's submit, so its `done_lba`,
+ * `lba` changes to the disk's in a partition's submit, so its `owner_lba`,
  * fixed before the submit, is compared. */
 static int settle_clear(void *arg)
 {
@@ -1497,7 +1501,7 @@ static int settle_clear(void *arg)
 
     for (r = reqs; r && clear; r = r->next) {
         clear = !(r->done_fn && r->state == BLOCK_REQ_IN_FLIGHT && r->owner == s->owner &&
-                  r->done_lba < s->lba + s->count && s->lba < r->done_lba + r->count);
+                  r->owner_lba < s->lba + s->count && s->lba < r->owner_lba + r->count);
     }
     pool_unlock(flags);
     return clear;
@@ -1513,6 +1517,45 @@ void block_settle(block_device_t *device, uint64_t lba, uint64_t count)
     while (!settle_clear(&s)) {
         wq_wait_event_nointr(&pool_wq, settle_clear, &s);
     }
+}
+
+/**
+ * Whether the disk that answers for `device` still has a write, a discard or a
+ * write of zeroes that was given up on and shares a sector with the `count` at
+ * `lba`. A disk with many commands runs them in any order, so a newer write of
+ * those sectors could be answered first and then lie under the older bytes.
+ * Linux aborts such a command, or resets the controller, before it sends
+ * another (drivers/scsi/scsi_error.c, nvme_timeout); here the newer write fails
+ * until the older is answered. The look comes before the request is taken and
+ * suffices there: whoever writes a sector again does so once the older write
+ * has ended for its caller, and the count was raised before that.
+ */
+static int write_held(block_device_t *device, uint64_t lba, uint64_t count)
+{
+    const block_device_t *owner = block_submitter(device);
+    struct block_request *r;
+    uint32_t flags;
+    int logged = 0;
+
+    if (quarantined_count == 0) {
+        return 0;
+    }
+    lba = block_submitter_lba(device, lba);
+    flags = pool_lock();
+    for (r = reqs; r; r = r->next) {
+        if (r->state == BLOCK_REQ_QUARANTINED && r->owner == owner && r->write &&
+            !(r->flags & BLOCK_REQ_FLUSH) && r->owner_lba < lba + count &&
+            lba < r->owner_lba + r->count) {
+            logged = !r->refused;
+            r->refused = 1;
+            break;
+        }
+    }
+    pool_unlock(flags);
+    if (logged) {
+        klog(KLOG_WARN, "block", "write refused: the disk may still write its sectors");
+    }
+    return r != NULL;
 }
 
 /* ---- several writes at once ---- */
@@ -1532,7 +1575,7 @@ int block_writes_begin(struct block_writes *set, uint64_t lba, uint32_t count, u
     struct block_request *r;
     int place = 0, why = -EAGAIN;
 
-    if (!in_range(set->device, lba, count)) {
+    if (!in_range(set->device, lba, count) || write_held(set->device, lba, count)) {
         return -EIO;
     }
     if (set->n == BLOCK_WRITES_MOST) {
@@ -1713,6 +1756,33 @@ static uint32_t volatile_most(block_device_t *device, uint32_t req_flags, uint32
 }
 
 /**
+ * The transfer of a `BLOCK_FAULT_SAFE` device, whose vtable moves the data in
+ * the call from any context, in calls of at most its `max_sectors`. A volatile
+ * write goes through `write_cached` where the device has one.
+ */
+static int transfer_fault_safe(block_device_t *device, int write, uint64_t lba, uint32_t count,
+                               uint8_t *bytes, uint32_t req_flags)
+{
+    uint32_t most = block_max_sectors(device);
+    int cached = write && (req_flags & BLOCK_REQ_VOLATILE) && device->write_cached;
+
+    while (count > 0) {
+        uint32_t chunk = count > most ? most : count;
+        int rc = cached  ? device->write_cached(device, lba, chunk, bytes)
+                 : write ? device->write(device, lba, chunk, bytes)
+                         : device->read(device, lba, chunk, bytes);
+
+        if (rc != 0) {
+            return rc;
+        }
+        lba += chunk;
+        bytes += chunk * BLOCK_SECTOR_SIZE;
+        count -= chunk;
+    }
+    return 0;
+}
+
+/**
  * `block_request_flags` without the counting: choose the path by the
  * device's flags. A device that sleeps its caller and answers in the same
  * call takes no request, since the device under it takes one while it
@@ -1726,30 +1796,15 @@ static int transfer(block_device_t *device, int write, uint64_t lba, uint32_t co
 {
     uint8_t *bytes = buffer;
     uint32_t most;
-    int cached = write && (req_flags & BLOCK_REQ_VOLATILE) && device->write_cached;
 
-    if (!in_range(device, lba, count)) {
+    if (!in_range(device, lba, count) || (write && write_held(device, lba, count))) {
         return -EIO;
+    }
+    if (block_flags(device) & BLOCK_FAULT_SAFE) {
+        return transfer_fault_safe(device, write, lba, count, bytes, req_flags);
     }
     if (req_flags & BLOCK_REQ_VOLATILE) {
         req_flags |= BLOCK_REQ_NOFLUSH;
-    }
-    if (block_flags(device) & BLOCK_FAULT_SAFE) {
-        most = block_max_sectors(device);
-        while (count > 0) {
-            uint32_t chunk = count > most ? most : count;
-            int rc = cached  ? device->write_cached(device, lba, chunk, bytes)
-                     : write ? device->write(device, lba, chunk, bytes)
-                             : device->read(device, lba, chunk, bytes);
-
-            if (rc != 0) {
-                return rc;
-            }
-            lba += chunk;
-            bytes += chunk * BLOCK_SECTOR_SIZE;
-            count -= chunk;
-        }
-        return 0;
     }
     if (device->flags & BLOCK_CALLER_SYNC) {
         return transfer_caller_sync(device, write, lba, count, buffer, req_flags);
@@ -1930,7 +1985,7 @@ int block_discard(block_device_t *device, uint64_t lba, uint64_t count, int zero
     if (!device || !dev || count == 0) {
         return count == 0 ? 0 : -EIO;
     }
-    if (!in_range(device, lba, count)) {
+    if (!in_range(device, lba, count) || write_held(device, lba, count)) {
         return -EIO;
     }
     journal_asked(device, lba, count);

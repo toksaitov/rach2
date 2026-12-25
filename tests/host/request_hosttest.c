@@ -1566,6 +1566,114 @@ static void write_sets(void)
           "the sets' rows leave no request behind");
 }
 
+static struct block_request *late_held[3]; /* what the disk keeps, in turn */
+static int late_kept;                      /* how many it was given to keep */
+static int late_keeps;                     /* it keeps what it is given */
+static int late_submits;                   /* requests that reached it */
+
+/** A disk that keeps the requests it is given while `late_keeps` is set, for a
+ *  row to answer after their deadlines, and answers any other in the call. */
+static int late_submit(block_device_t *dev, struct block_request *r)
+{
+    (void)dev;
+    late_submits++;
+    if (late_keeps) {
+        late_held[late_kept++] = r;
+    } else {
+        block_request_complete(r, r->generation, 0);
+    }
+    return 0;
+}
+
+/** A caller's sleep through the one period of whatever the disk keeps. */
+static void late_wait(wait_queue_t *wq, wq_cond_fn cond, void *arg)
+{
+    (void)wq;
+    advance(4);
+    check(cond(arg), "the caller of a request given up on wakes");
+}
+
+/**
+ * Writes over the sectors of one that was given up on. The disk has two writes
+ * and a flush past their deadlines and answers the second write, which ends its
+ * stall, so it takes requests again while it may still carry out the first. A
+ * write, a discard or a set's write that shares a sector with that one, through
+ * whichever view, is refused, since the disk may end the two in either order
+ * and leave the older bytes. Its neighbours, a read, a flush and the sector
+ * that the flush's request names go on, and so does the same write once the
+ * first is answered.
+ */
+static void late_writes(void)
+{
+    static uint8_t bytes[9 * BLOCK_SECTOR_SIZE];
+    block_device_t own = other;
+    block_partition_t view;
+    struct block_writes set;
+    process_t process;
+    uint32_t pool = pool_size, cap = device_cap;
+    uint8_t *data;
+    int status, i;
+
+    own.flags = 0;
+    own.submit = late_submit;
+    own.flush = late_submit;
+    own.deadline_ticks = 4;
+    own.deadline_limit = 1;
+    own.max_discard = 64;
+    block_partition_init(&view, &own, 100, 100);
+    k_memset(&process, 0, sizeof(process));
+    process.in_syscall = 1;
+    cpu_table[0].current = &process;
+    pool_size = REQ_LIMIT;
+    device_cap = REQ_LIMIT / 2;
+
+    late_keeps = 1;
+    check(block_writes_open(&set, &view.device), "the view has sets");
+    for (i = 0; i < 2; i++) {
+        int place = block_writes_begin(&set, i ? 40 : 8, 2, &data);
+
+        check(place >= 0 && block_writes_send(&set, place, 0) == 0, "the disk takes two writes");
+    }
+    wait_step = late_wait;
+    check(block_flush(&own) == -EIO, "a flush after them is given up on");
+    wait_step = 0;
+    for (i = 0; i < 2; i++) {
+        check(block_writes_end(&set, 0, &status) >= 0 && status == -EIO, "and so are both");
+    }
+    late_keeps = 0;
+    check(own.stalled && block_request(&view.device, 1, 60, 1, bytes) == -EIO,
+          "the disk is stalled and takes nothing");
+    block_request_complete(late_held[1], late_held[1]->generation, 0);
+    check(!own.stalled && quarantined_count == 2,
+          "an answer ends the stall, with a write and the flush kept");
+
+    late_submits = 0;
+    check(block_request(&view.device, 1, 9, 1, bytes) == -EIO,
+          "a write of a sector that the disk may still write is refused");
+    check(block_request(&own, 1, 100, 9, bytes) == -EIO, "through the disk itself too");
+    check(block_writes_begin(&set, 8, 1, &data) == -EIO, "and in a set");
+    check(block_discard(&view.device, 0, 20, 0) == -EIO, "and so is a discard over it");
+    check(late_submits == 0, "none of them reaches the disk");
+    check(block_request(&view.device, 1, 7, 1, bytes) == 0 &&
+              block_request(&view.device, 1, 10, 1, bytes) == 0 &&
+              block_discard(&view.device, 10, 20, 0) == 0,
+          "the sectors beside it are written and discarded");
+    check(block_request(&view.device, 0, 9, 1, bytes) == 0 && block_flush(&own) == 0,
+          "a read of it and a flush go on");
+    check(block_request(&own, 1, 0, 1, bytes) == 0, "a flush holds no sector");
+    check(late_submits == 6, "those reach the disk");
+
+    block_request_complete(late_held[0], late_held[0]->generation, 0);
+    check(block_request(&view.device, 1, 8, 2, bytes) == 0 && late_submits == 7,
+          "once the disk has answered, the sectors are written again");
+    block_request_complete(late_held[2], late_held[2]->generation, 0);
+    pool_size = pool;
+    device_cap = cap;
+    cpu_table[0].current = 0;
+    check(live == 0 && quarantined_count == 0 && record_count == 0 && frame_count == 0,
+          "the late writes' rows leave no request behind");
+}
+
 /** Install the fixture, run the lifecycle rows and check every release. */
 int main(void)
 {
@@ -1608,6 +1716,7 @@ int main(void)
     async_quarantine();
     async_settle();
     write_sets();
+    late_writes();
     check(record_count == 0 && frame_count == 0 && heap_count == 0 && keep_count == 0 &&
               list_count == 0 && live == 0 && quarantined_count == 0,
           "every request, page and buffer is released at the end");

@@ -50,7 +50,8 @@ int block_writes_open(struct block_writes *set, block_device_t *device);
  * @return the write's place; -EAGAIN when the set or the pool has no room, for
  *         the caller to end a write and ask again; -ENOMEM, with no write out,
  *         when the heap has no buffer of that length, for the caller to write
- *         with `block_request`, which asks for shorter ones; or -EIO.
+ *         with `block_request`, which asks for shorter ones; or -EIO, as
+ *         `block_request` gives it.
  */
 int block_writes_begin(struct block_writes *set, uint64_t lba, uint32_t count, uint8_t **data);
 
