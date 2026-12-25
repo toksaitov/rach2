@@ -103,8 +103,12 @@ BESIDE = dict(FREE, s_free_blocks_count=(12, 4), s_free_inodes_count=(16, 4), s_
               s_mnt_count=(52, 2), s_state=(58, 2), s_feature_incompat=(96, 4),
               s_feature_ro_compat=(100, 4), s_last_mounted=(136, 64),
               s_free_blocks_hi=(344, 4), s_mtime_hi=(629, 1))
-# The lines of e2fsck that say no fault, and those that end an orphan.
+# The lines of e2fsck that say no fault, and those that end an orphan. The
+# clock of a guest begins at a whole second and may be ahead of the host's by
+# less than one, so that a mount just made lies in the future.
 QUIET = re.compile(r"|e2fsck 1\..*|Pass \d.*|\S+: recovering journal|"
+                   r"Superblock last (?:mount|write) time is in the future\.|"
+                   r"\t\(by less than a day, .*\)|"
                    r"\S+: \d+/\d+ files \(.*\), \d+/\d+ blocks|"
                    r"\S+: \*+ FILE SYSTEM WAS MODIFIED \*+|\S+: clean, .*")
 TOTALS = re.compile(r"^Free (?:blocks|inodes) count wrong \(\d+, counted=\d+\)\.\nFix\? yes\n",
