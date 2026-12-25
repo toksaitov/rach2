@@ -512,7 +512,6 @@ static int cow_fault(struct mm *mm, uintptr_t addr);
 static int page_private(struct mm *mm, uintptr_t addr, int writable);
 static uint32_t frame_maps(uintptr_t frame);
 static int frame_hold(uintptr_t frame, uint32_t n);
-static int frame_get(uintptr_t phys);
 static uint32_t refs_word(uintptr_t frame);
 static void frame_unref_run(const uintptr_t *phys, uint32_t n);
 static int install_entry(struct mm *mm, uintptr_t page, uintptr_t phys, pte_t flags,
@@ -6469,9 +6468,7 @@ void frame_ref(uintptr_t phys)
     (void)frame_get(phys);
 }
 
-/** `frame_ref`, saying whether it took the reference: 1, or 0 for a frame
- * it leaves alone, which a later `frame_unref` must then not drop. */
-static int frame_get(uintptr_t phys)
+int frame_get(uintptr_t phys)
 {
     return frame_hold(phys / PAGE_SIZE, 1);
 }

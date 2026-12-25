@@ -287,6 +287,16 @@ static swap_slot_t slot_alloc(void)
     return 0;
 }
 
+/** Free slot `s`, which `slot_alloc` gave and nothing names yet. The lock is
+ * held. */
+static void slot_return(swap_slot_t s)
+{
+    uint16_t *m = map_of(s);
+
+    *m = 0;
+    map_settle(s, m);
+}
+
 void swap_counts(struct swap_counts *c)
 {
     uint32_t flags = spin_lock_irqsave(&swap_lock);
@@ -696,7 +706,8 @@ static void evicted(uint32_t f)
 static int reclaim_settle(uint32_t f, swap_slot_t s);
 
 /** Try to unmap an anonymous frame and give it a swap slot, as
- * swap_reclaim does. */
+ * swap_reclaim does. The scan that chose the frame holds no reference to
+ * it, so a frame its owner has freed since is left alone. */
 static int swap_reclaim_frame(uintptr_t phys, int *freed)
 {
     uint32_t f = (uint32_t)(phys / PAGE_SIZE), flags;
@@ -731,7 +742,11 @@ static int swap_reclaim_frame(uintptr_t phys, int *freed)
             spin_unlock_irqrestore(&swap_lock, flags);
             return RMAP_KEEP; /* swap is full */
         }
-        frame_ref(phys); /* the cache's */
+        if (!frame_get(phys)) { /* the cache's */
+            slot_return(s);
+            spin_unlock_irqrestore(&swap_lock, flags);
+            return RMAP_BUSY; /* its last owner freed it since the scan took it */
+        }
         cache_insert(f, s, SC_DIRTY);
     }
     _cache_state[f] =
@@ -912,7 +927,9 @@ static int pool_may_take(uint32_t f, swap_slot_t s)
  * writer would make, then let the frame go as the writer does after a write
  * (`settle`), so that reclaim has it back at once, as Linux's pageout has a
  * folio back from zswap_store. A page the pool does not take stays queued
- * for the writer. 1 when the frame was freed.
+ * for the writer. Nothing holds the frame for the caller: one whose entries
+ * went meanwhile, and its slot with them, may be free, and is left alone. 1
+ * when the frame was freed here.
  */
 static int reclaim_settle(uint32_t f, swap_slot_t s)
 {
@@ -924,7 +941,9 @@ static int reclaim_settle(uint32_t f, swap_slot_t s)
     k_memset(&j, 0, sizeof(j));
     j.frame = f;
     j.slot = s;
-    frame_ref(phys); /* the pass's, as the writer takes one */
+    if (!frame_get(phys)) { /* the pass's, as the writer takes one */
+        return 0;
+    }
     flags = spin_lock_irqsave(&swap_lock);
     j.pool = (uint8_t)pool_may_take(f, s);
     if (j.pool) {

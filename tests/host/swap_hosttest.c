@@ -1,0 +1,546 @@
+/**
+ * swap_hosttest.c: reclaim's step for an anonymous page, `swap_reclaim` and
+ * `swap_unmap_flushed` of rach2/sys/mm/swap.c, while the page's owner frees
+ * it.
+ *
+ * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
+ * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/kirq_none.c
+ * host-deps: tests/host/compat/atomic_host.c tests/host/compat/psi_none.c
+ * host-deps: tests/host/compat/space_walk_host.c
+ *
+ * swap.c is included whole, so that the rows set its tables without a disk
+ * or a writer. The frames are an array of reference counts, one of them the
+ * page; the pool takes every page it is offered; and the reverse map takes
+ * the page's one entry, naming the slot in its place.
+ *
+ * The scan of the page lists holds no reference to the frame it gives to
+ * reclaim. So a row has the owner free the page, and another program be
+ * given the frame, at each place where another processor may do it: before
+ * the swap cache takes the frame, after the entry went and before the frame
+ * is settled, and the same with the page in an unmap batch, once the batch's
+ * flush is done. Each time the frame must stay out of the cache with its slot
+ * free, and the new owner must keep its one reference. A page nobody touches
+ * meanwhile is freed, with its slot in use until its entry goes.
+ *
+ * Returns 0 when every row passes, 1 otherwise.
+ */
+#include "mm/swap.c"
+
+extern int dprintf(int fd, const char *format, ...);
+extern void (*host_spin_hook)(struct spinlock *lock); /* before a take (spinlock_host.c) */
+
+#define FRAMES 16u /* the frames of the model */
+#define PAGE   5u  /* the one that holds the page */
+#define PHYS   ((uintptr_t)PAGE * PAGE_SIZE)
+#define SLOTS  8u /* the area's, the header among them */
+
+/* The kernel calls no row reaches. */
+#define UNREACHED __builtin_trap()
+
+struct percpu cpu_table[NR_CPUS];
+unsigned int host_cpu;
+process_t *proc_list;
+size_t _frames_number = FRAMES;
+
+static int failures;
+static uint32_t refs[FRAMES];
+static uint16_t map[SLOTS];
+static int entry;       /* the page's entry maps it */
+static int batched;     /* reclaim has an unmap batch open */
+static int entry_goes;  /* the entry that names the slot goes as soon as it does */
+static int flush_goes;  /* or as the flush's settling wakes the faults that wait */
+static swap_slot_t out; /* the slot the page's entry names, or 0 */
+static int given;       /* another program was given the freed frame */
+
+/** Report `what` as failed unless `ok`. */
+static void check(int ok, const char *what)
+{
+    if (!ok) {
+        dprintf(2, "swap-hosttest: fail: %s\n", what);
+        failures++;
+    }
+}
+
+/* ---- the frames ---- */
+
+int frame_get(uintptr_t phys)
+{
+    if (refs[phys / PAGE_SIZE] == 0) {
+        return 0;
+    }
+    refs[phys / PAGE_SIZE]++;
+    return 1;
+}
+
+void frame_ref(uintptr_t phys)
+{
+    (void)frame_get(phys);
+}
+
+uint32_t frame_unref(uintptr_t phys)
+{
+    return refs[phys / PAGE_SIZE] ? --refs[phys / PAGE_SIZE] : 0;
+}
+
+uint32_t paging_frame_refs(uintptr_t phys)
+{
+    return refs[phys / PAGE_SIZE];
+}
+
+/** The mark lasts until the frame is given out again. */
+int paging_frame_anon(uintptr_t phys)
+{
+    (void)phys;
+    return 1;
+}
+
+/* ---- the page's owner, and the program given its frame ---- */
+
+/** The entry that names the slot goes, as in an munmap. */
+static void entry_free(void)
+{
+    swap_slot_t s = out;
+
+    out = 0;
+    swap_entry_free(swap_pte(s));
+}
+
+/** Another program is given the frame, unless it has it already. */
+static void frame_give(void)
+{
+    if (!given) {
+        given = 1;
+        refs[PAGE] = 1;
+    }
+}
+
+/** Another processor's turn before a take of the swap lock: a program is
+ * given the frame the owner freed. */
+static void frame_given(struct spinlock *lock)
+{
+    (void)lock;
+    host_spin_hook = NULL;
+    frame_give();
+}
+
+/** Another processor's turn before a take of the swap lock: the owner frees
+ * the page. */
+static void frame_freed(struct spinlock *lock)
+{
+    (void)lock;
+    host_spin_hook = NULL;
+    entry = 0;
+    refs[PAGE] = 0;
+}
+
+/* ---- the reverse map and the batch ---- */
+
+/** Take the page's entry, which names slot `*arg` from then on. The new
+ * owner of a frame that was freed is given it here at the latest. */
+int rmap_unmap_as(uintptr_t phys,
+                  int (*take)(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left,
+                              void *arg),
+                  void *arg, int *freed)
+{
+    (void)take;
+    (void)freed;
+    if (entry) {
+        entry = 0;
+        out = *(const swap_slot_t *)arg;
+        (void)swap_slot_use(out, phys);
+        frame_unref(phys);
+        if (entry_goes) {
+            entry_free();
+            host_spin_hook = frame_given;
+        }
+    } else {
+        frame_give();
+    }
+    return RMAP_UNMAPPED;
+}
+
+uint32_t rmap_mapcount(uintptr_t phys)
+{
+    (void)phys;
+    return (uint32_t)entry;
+}
+
+int unmap_batch_room(void)
+{
+    return batched;
+}
+
+int unmap_batch_swap(uintptr_t phys, int unmapped)
+{
+    (void)phys;
+    (void)unmapped;
+    return 0;
+}
+
+/** A fault that waited for the flush is woken: another thread's munmap may
+ * run before the caller goes on. */
+void wq_wake_all(wait_queue_t *wq)
+{
+    if (wq == &_read_wq && flush_goes && out) {
+        entry_free();
+        host_spin_hook = frame_given;
+    }
+}
+
+/* ---- the pool ---- */
+
+int zswap_enabled(void)
+{
+    return 1;
+}
+
+int zswap_store(swap_slot_t s, uintptr_t phys)
+{
+    (void)s;
+    (void)phys;
+    return 0;
+}
+
+int zswap_holds(swap_slot_t s)
+{
+    (void)s;
+    return 0;
+}
+
+void zswap_invalidate(swap_slot_t s)
+{
+    (void)s;
+}
+
+/* ---- the rows ---- */
+
+/** Start a row: the page is mapped once, nothing is in the cache, and the
+ * area's slots are free. */
+static void row(void)
+{
+    static uint32_t slots[FRAMES], next[FRAMES], buckets[1];
+    static uint8_t state[FRAMES];
+    static struct ring_entry ring[RING_SIZE];
+    struct swap_area *a = &swap_areas[0];
+
+    _cache_slot = slots;
+    _cache_next = next;
+    _cache_state = state;
+    _buckets = buckets;
+    _cache_frames = FRAMES;
+    _ring = ring;
+    _active = 1;
+    a->flags = SWAP_AREA_USED | SWAP_AREA_WRITE;
+    a->pages = SLOTS;
+    a->usable = SLOTS - 1u;
+    a->inuse = 0;
+    a->cursor = 1;
+    a->map = map;
+    k_memset(map, 0, sizeof(map));
+    map[0] = SWAP_MAP_BAD;
+    refs[PAGE] = 1;
+    entry = 1;
+    out = 0;
+    batched = entry_goes = flush_goes = given = 0;
+    host_spin_hook = NULL;
+}
+
+/** Give the frame to another program, if none has it yet, and check that it
+ * is that program's alone and that no slot is left in use. */
+static void check_given(void)
+{
+    host_spin_hook = NULL;
+    frame_give();
+    check(refs[PAGE] == 1, "and the program given its frame keeps its reference");
+    check(!swap_cache_has(PHYS) && swap_areas[0].inuse == 0,
+          "and the frame is not in the cache and its slot is free");
+}
+
+int main(void)
+{
+    int freed = 0;
+
+    row();
+    check(swap_reclaim(PHYS, &freed) == RMAP_UNMAPPED && freed == 1 && refs[PAGE] == 0,
+          "a page that nothing touches meanwhile is freed");
+    check(!swap_cache_has(PHYS) && out != 0 && swap_areas[0].inuse == 1,
+          "with its slot in use, which its entry names");
+    entry_free();
+    check(swap_areas[0].inuse == 0, "until the entry goes");
+
+    row();
+    host_spin_hook = frame_freed;
+    check(swap_reclaim(PHYS, &freed) == RMAP_BUSY && freed == 0,
+          "a page freed before the cache takes it is left alone");
+    check_given();
+
+    row();
+    entry_goes = 1;
+    check(swap_reclaim(PHYS, &freed) == RMAP_UNMAPPED && freed == 0,
+          "a page whose entry goes before its frame is settled is not freed twice");
+    check_given();
+
+    row();
+    batched = 1;
+    check(swap_reclaim(PHYS, &freed) == RMAP_UNMAPPED && freed == 0 && swap_cache_has(PHYS),
+          "a page in an unmap batch waits in the cache for the flush");
+    flush_goes = 1;
+    check(swap_unmap_flushed(PHYS, 1) == 0,
+          "one whose entry goes as the flush is done is not freed twice");
+    check_given();
+
+    if (failures) {
+        dprintf(2, "swap-hosttest: result: fail: %d rows\n", failures);
+        return 1;
+    }
+    dprintf(1, "swap-hosttest: result: pass\n");
+    return 0;
+}
+
+/* ---- what the rows do not reach, and what does nothing ---- */
+
+uint32_t lru_shadow_bits(uintptr_t phys)
+{
+    (void)phys;
+    return 0;
+}
+
+void lru_remember(uint32_t a, uint32_t b, uint32_t bits)
+{
+    (void)a;
+    (void)b;
+    (void)bits;
+}
+
+void klog(int level, const char *subsystem, const char *format, ...)
+{
+    (void)level;
+    (void)subsystem;
+    (void)format;
+}
+
+void aes_xts_decrypt(const struct aes_xts *x, uint64_t unit, void *dst, const void *src,
+                     uint32_t len)
+{
+    (void)x;
+    (void)unit;
+    (void)dst;
+    (void)src;
+    (void)len;
+    UNREACHED;
+}
+
+void aes_xts_encrypt(const struct aes_xts *x, uint64_t unit, void *dst, const void *src,
+                     uint32_t len)
+{
+    (void)x;
+    (void)unit;
+    (void)dst;
+    (void)src;
+    (void)len;
+    UNREACHED;
+}
+
+uintptr_t alloc_frame(void)
+{
+    UNREACHED;
+}
+
+void free_frame(uintptr_t phys)
+{
+    (void)phys;
+    UNREACHED;
+}
+
+int block_read_frames(block_device_t *device, uint64_t lba, uint32_t count, const uintptr_t *frames)
+{
+    (void)device;
+    (void)lba;
+    (void)count;
+    (void)frames;
+    UNREACHED;
+}
+
+int block_request_flags(block_device_t *device, int write, uint64_t lba, uint32_t count,
+                        void *buffer, uint32_t flags)
+{
+    (void)device;
+    (void)write;
+    (void)lba;
+    (void)count;
+    (void)buffer;
+    (void)flags;
+    UNREACHED;
+}
+
+void *kalloc_pages(uint32_t count, uintptr_t *phys)
+{
+    (void)count;
+    (void)phys;
+    UNREACHED;
+}
+
+void kfree_pages(void *p, uint32_t count)
+{
+    (void)p;
+    (void)count;
+    UNREACHED;
+}
+
+void *kmap_cpu(uintptr_t phys, uint32_t *flags)
+{
+    (void)phys;
+    (void)flags;
+    UNREACHED;
+}
+
+void kunmap_cpu(void *va, uint32_t flags)
+{
+    (void)va;
+    (void)flags;
+    UNREACHED;
+}
+
+process_t *kthread_create(const char *name, void (*entry_point)(void))
+{
+    (void)name;
+    (void)entry_point;
+    UNREACHED;
+}
+
+int lru_refault(uint32_t a, uint32_t b, uintptr_t phys)
+{
+    (void)a;
+    (void)b;
+    (void)phys;
+    UNREACHED;
+}
+
+int lru_refault_recent(uint32_t a, uint32_t b)
+{
+    (void)a;
+    (void)b;
+    UNREACHED;
+}
+
+void lru_set_anon_reclaim(int (*reclaim)(uintptr_t phys, int *freed))
+{
+    (void)reclaim;
+    UNREACHED;
+}
+
+void mm_put(struct mm *mm)
+{
+    (void)mm;
+    UNREACHED;
+}
+
+int paging_swap_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left, void *arg)
+{
+    (void)mm;
+    (void)va;
+    (void)phys;
+    (void)left;
+    (void)arg;
+    UNREACHED;
+}
+
+int paging_swap_unuse(struct mm *mm, int area)
+{
+    (void)mm;
+    (void)area;
+    UNREACHED;
+}
+
+void sched_give_way(void)
+{
+    UNREACHED;
+}
+
+int shmem_reclaim(uintptr_t phys, int *freed)
+{
+    (void)phys;
+    (void)freed;
+    UNREACHED;
+}
+
+int shmem_swap_setup(size_t frames)
+{
+    (void)frames;
+    UNREACHED;
+}
+
+int shmem_swap_unuse(int area)
+{
+    (void)area;
+    UNREACHED;
+}
+
+int signal_pending(void)
+{
+    UNREACHED;
+}
+
+uint64_t tick_count(void)
+{
+    UNREACHED;
+}
+
+void wait_queue_init_key(wait_queue_t *wq, const char *name, const struct lockdep_key *key)
+{
+    (void)wq;
+    (void)name;
+    (void)key;
+    UNREACHED;
+}
+
+int wq_wait_event_idle(wait_queue_t *wq, wq_cond_fn cond, void *arg)
+{
+    (void)wq;
+    (void)cond;
+    (void)arg;
+    UNREACHED;
+}
+
+int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
+{
+    (void)wq;
+    (void)cond;
+    (void)arg;
+    UNREACHED;
+}
+
+void zswap_area_off(int index)
+{
+    (void)index;
+    UNREACHED;
+}
+
+void zswap_counts(struct zswap_counts *c)
+{
+    (void)c;
+    UNREACHED;
+}
+
+int zswap_load(swap_slot_t s, uintptr_t phys, int writeback)
+{
+    (void)s;
+    (void)phys;
+    (void)writeback;
+    UNREACHED;
+}
+
+swap_slot_t zswap_oldest(void)
+{
+    UNREACHED;
+}
+
+void zswap_writeback_failed(void)
+{
+    UNREACHED;
+}
+
+void arch_irq_enable(void)
+{
+    UNREACHED;
+}

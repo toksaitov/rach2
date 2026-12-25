@@ -1139,6 +1139,11 @@ extern size_t _frames_number; /* the words of the table, the map's top frame */
  */
 void frame_ref(uintptr_t phys);
 
+/** `frame_ref`, saying whether it took the reference: 1, or 0 for a frame it
+ * leaves alone, which a later `frame_unref` must then not drop. For a caller
+ * that nothing assures of the frame, as reclaim's scan. */
+int frame_get(uintptr_t phys);
+
 /** Take `refs` references, as `frame_ref` takes one, on each `phys[i]` whose
  * bit `i` of `which` is set. The caller keeps each frame from going
  * meanwhile, as `frame_ref`'s does. */
