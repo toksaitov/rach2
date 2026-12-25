@@ -1746,6 +1746,38 @@ static void late_renews(struct block_writes *set)
     }
 }
 
+/**
+ * Two writes the disk keeps, the second taken half a period after the first,
+ * whose first period ends in a reset of it: each has whole periods from then
+ * on, so that the second's next ends with the first's and not half a period
+ * sooner.
+ */
+static void late_renews_whole(struct block_writes *set)
+{
+    uint8_t *data;
+    int status, i;
+
+    late_kept = 0;
+    late_told = 0;
+    for (i = 0; i < 2; i++) {
+        int place = block_writes_begin(set, i ? 40 : 8, 2, &data);
+
+        check(place >= 0 && block_writes_send(set, place, 0) == 0, "the disk keeps a write");
+        advance(i ? 1 : 2);
+    }
+    late_resets = 1;
+    check(late_told == 0, "no period is over yet");
+    advance(1);
+    check(late_told == 1, "the first write's is, and the disk is reset");
+    late_resets = 0;
+    advance(3);
+    check(late_told == 1, "the second write has a whole period from the reset");
+    for (i = 0; i < 2; i++) {
+        block_request_complete(late_held[i], late_held[i]->generation, 0);
+        check(block_writes_end(set, 0, &status) >= 0 && status == 0, "and each ends well");
+    }
+}
+
 /** Send the disk two writes of `set`, which it keeps (`late_held`). */
 static void late_two(struct block_writes *set)
 {
@@ -1766,7 +1798,7 @@ static void late_two(struct block_writes *set)
  * and may answer them then: the one answered at the last has ended well. The
  * other is given up on, which stalls the device, and it is told of that one's
  * periods until it has answered it too. A device that says it was reset has
- * its requests waited for again (`late_renews`).
+ * its requests waited for again (`late_renews`, `late_renews_whole`).
  */
 static void late_tells(void)
 {
@@ -1810,6 +1842,7 @@ static void late_tells(void)
     check(late_told == 4, "and no more once it is answered");
     late_two(&set);
     late_renews(&set);
+    late_renews_whole(&set);
     late_keeps = 0;
     pool_size = pool;
     device_cap = cap;

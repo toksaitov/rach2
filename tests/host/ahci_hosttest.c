@@ -1362,6 +1362,14 @@ static void device_busy(void)
     reg[P0 + P_TFD] = 0xD0;
 }
 
+/** The device ends the command just issued with an error, and still asks for
+ *  data: ERR and DRQ. */
+static void device_failed_busy(void)
+{
+    reg[P0 + P_TFD] = 0x59;
+    reg[P0 + P_IS] |= AHCI_PxIS_TFES;
+}
+
 /** A COMRESET after which the device answers commands again. */
 static void device_revived(void)
 {
@@ -1399,12 +1407,12 @@ static struct ahci_disk *silent_port(int busy)
 
 /**
  * Check the recovery from a command given up while the device still works on
- * it, by its BSY or by the slot alone: the link is reset
- * before the engine starts, never with the device busy, and the next command
- * runs. When the device does not come back in the reset's second the engine
- * stays stopped, a request waits with nothing issued, and the interrupt of the
- * signature starts it. A port that comes back with another disk takes no
- * command more, so that no write meant for the first reaches it.
+ * it, by the slot alone, by its BSY, or by the DRQ it keeps with its error: the
+ * link is reset before the engine starts, never with the device busy, and the
+ * next command runs. When the device does not come back in the reset's second
+ * the engine stays stopped, a request waits with nothing issued, and the
+ * interrupt of the signature starts it. A port that comes back with another
+ * disk takes no command more, so that no write meant for the first reaches it.
  */
 static void held_command_rows(void)
 {
@@ -1412,10 +1420,13 @@ static void held_command_rows(void)
     struct ahci_disk *d;
     int busy;
 
-    for (busy = 0; busy < 2; busy++) {
+    for (busy = 0; busy < 3; busy++) {
         d = silent_port(busy);
         if (!d) {
             return;
+        }
+        if (busy == 2) {
+            on_command_pending = device_failed_busy;
         }
         on_comreset = device_revived;
         CHECK("a command the device keeps is given up",
@@ -2745,9 +2756,9 @@ static void late_jump_rows(void)
  * After five seconds the write is taken back, the polled command runs, and the
  * write runs again. A second polled command with interrupts off waits for it no
  * longer than its own five seconds and fails, and the write, which could not be
- * sent a third time, stays out. A third with interrupts on waits the twelve
- * seconds more that the write takes, which ends well, and runs. With an engine
- * that does not stop the port is given up, and the write is not completed.
+ * sent a third time, stays out; one with interrupts on waits thirty. The next
+ * waits the twelve seconds more that the write takes, which ends well, and
+ * runs.
  */
 static void drain_slow_rows(void)
 {
@@ -2778,12 +2789,27 @@ static void drain_slow_rows(void)
     CHECK("and leaves the write out, with no reset", p0_resets == 1 && completed == 0 &&
                                                          d->active == &active_request &&
                                                          !d->polling && !d->lock.locked);
+    ci_reads = 0;
+    CHECK("one with interrupts on waits for the write for its thirty seconds, and no longer",
+          ahci_run_command(d, ATA_IDENTIFY, 0, 0, buf, sizeof(buf), 0) == -EIO &&
+              ci_reads == AHCI_CMD_STEPS && p0_resets == 1 && completed == 0 &&
+              d->active == &active_request && !d->polling);
     pending_reads = 1200000;
-    CHECK("a third, with interrupts on, waits until the write has ended well, and runs",
+    CHECK("the next, with interrupts on, waits until the write has ended well, and runs",
           ahci_run_command(d, ATA_IDENTIFY, 0, 0, buf, sizeof(buf), 0) == 0 && pending_reads == 0 &&
               completed == 1 && last_status == 0 && !d->active && p0_resets == 1);
+}
 
-    d = silent_port(1);
+/**
+ * Check a polled command on a port whose write a slow disk has not answered and
+ * whose engine does not stop, so that the write cannot be taken back: the port
+ * is given up, and the write is not completed.
+ */
+static void drain_stuck_rows(void)
+{
+    static uint8_t buf[512];
+    struct ahci_disk *d = silent_port(1);
+
     if (!d) {
         return;
     }
@@ -2955,6 +2981,7 @@ static void interrupt_rows(void)
     late_return_rows();
     late_jump_rows();
     drain_slow_rows();
+    drain_stuck_rows();
     polled_drain_counted();
     polled_flush_pending();
     port_lock_rows();
