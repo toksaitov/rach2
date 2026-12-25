@@ -107,6 +107,8 @@
 
 /* The most disks a Linux guest gives the names Rach2 gives its own. */
 #define LINUX_DISKS 26
+/* The most partitions of a disk that Rach2 knows, PART_MAX of its kernel. */
+#define LINUX_PARTS 15
 
 char cmdline[4096];
 /* A pipe holding one byte, which a process takes to write a line of the
@@ -197,12 +199,13 @@ int mount_volume(const char *dev, unsigned long flags)
 /**
  * Make a Linux guest, which `cut.linux` names, look as the loads expect: load
  * the module of its disks, /virtio_blk.ko, mount the devices and /sys, and
- * give each disk the name Rach2 gives it, /dev/diskN for /dev/vdX.
+ * give each disk the name Rach2 gives it, /dev/diskN for /dev/vdX, and each
+ * partition, /dev/diskNpK for /dev/vdXK.
  */
 static void on_linux(void)
 {
     char from[16], to[32];
-    int i, fd = open("/virtio_blk.ko", O_RDONLY);
+    int i, k, fd = open("/virtio_blk.ko", O_RDONLY);
 
     require(fd >= 0 && syscall(SYS_finit_module, fd, "", 0) == 0 && close(fd) == 0,
             "load the disks' module");
@@ -218,6 +221,11 @@ static void on_linux(void)
         if (access(from, F_OK) != 0)
             break;
         require(symlink(from + strlen("/dev/"), to) == 0, to);
+        for (k = 1; k <= LINUX_PARTS; k++) {
+            snprintf(from, sizeof(from), "/dev/vd%c%d", 'a' + i, k);
+            snprintf(to, sizeof(to), "/dev/disk%dp%d", i, k);
+            require(access(from, F_OK) != 0 || symlink(from + strlen("/dev/"), to) == 0, to);
+        }
     }
     require(i > 0, "the guest has no disk");
 }
@@ -1830,7 +1838,8 @@ static int named_load(void)
         void (*run)(void);
     } loads[] = {{"ops", ops_load},       {"truncs", truncs_load}, {"renames", renames_load},
                  {"mapped", mapped_load}, {"first", first_load},   {"broken", broken_load},
-                 {"mounts", mounts_load}, {"last", last_load},     {"upon", upon_load}};
+                 {"mounts", mounts_load}, {"last", last_load},     {"upon", upon_load},
+                 {"trees", trees_load}};
     char name[32];
     size_t i;
 
@@ -1924,8 +1933,9 @@ int main(void)
         tcsetattr(0, TCSANOW, &tty);
     }
     require(mkdir(VOLUME, 0755) == 0, "mkdir the mount point");
-    /* One load mounts the volume itself. */
-    require(strstr(cmdline, "cut.load=mounts") != NULL || mount_volume("/dev/disk0", 0) == 0,
+    /* Two loads mount their volumes themselves. */
+    require(strstr(cmdline, "cut.load=mounts") != NULL ||
+                strstr(cmdline, "cut.load=trees") != NULL || mount_volume("/dev/disk0", 0) == 0,
             "mount the volume");
     if (!named_load())
         file_load(n, rounds, every, per);
