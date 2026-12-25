@@ -212,9 +212,10 @@ struct ext2_new {
  * once, however often it changes.
  */
 #define NAME_ROOM (EXT2_DIR_ADD_ROOM + 1) /* a name in a directory, and the directory's inode */
-#define NEW_ROOM  (3 + EXT2_ORPHAN_ROOM)  /* a new inode, its bitmap, descriptor and note */
-#define ACLS_ROOM 4 /* its attribute block, with bitmap and descriptor, and the superblock */
-#define DATA_ROOM 3 /* its first block, with bitmap and descriptor */
+#define NEW_ROOM \
+    (4 + EXT2_ORPHAN_ROOM) /* a new inode, its group's bitmaps and descriptor, its note */
+#define ACLS_ROOM 4        /* its attribute block, with bitmap and descriptor, and the superblock */
+#define DATA_ROOM 3        /* its first block, with bitmap and descriptor */
 #define LOSE_ROOM (1 + EXT2_ORPHAN_ROOM) /* an inode that loses or gets a name, and its note */
 #define EDIT_ROOM 2 /* an entry changed in place or removed, and the directory's inode */
 

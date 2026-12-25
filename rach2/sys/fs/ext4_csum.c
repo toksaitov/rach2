@@ -10,20 +10,24 @@
  * others begin at the volume's seed, carried over what names the block, so that
  * one written in another's place is found out: a descriptor's over its group's
  * number, an inode's over its number and its generation, an attribute block's
- * over its place on the volume. The bytes of the sum itself count as zeros. A
+ * over its place on the volume. A bitmap's begins at the seed alone, and stands
+ * in its group's descriptor. The bytes of the sum itself count as zeros. A
  * field with room for 16 bits has the low ones.
  */
-#define SB_CREATOR_OS    72
-#define SB_UUID          104
-#define SB_CSUM_TYPE     373
-#define SB_CSUM_SEED     624
-#define SB_CSUM          1020
-#define SB_CSUM_CRC32C   1
-#define DESC_CSUM        30
-#define INODE_GENERATION 100
-#define INODE_CSUM       124
-#define INODE_CSUM_HIGH  130
-#define ATTR_CSUM        16
+#define SB_CREATOR_OS          72
+#define SB_UUID                104
+#define SB_CSUM_TYPE           373
+#define SB_CSUM_SEED           624
+#define SB_CSUM                1020
+#define SB_CSUM_CRC32C         1
+#define DESC_BLOCK_BITMAP_CSUM 24
+#define DESC_INODE_BITMAP_CSUM 26
+#define DESC_CSUM              30
+#define DESC_HIGH              32
+#define INODE_GENERATION       100
+#define INODE_CSUM             124
+#define INODE_CSUM_HIGH        130
+#define ATTR_CSUM              16
 
 /** Carry `crc` over `bytes` zeros, 4 at most, a sum's own place. */
 static uint32_t sum_zeros(uint32_t crc, uint32_t bytes)
@@ -175,5 +179,57 @@ void ext4_attr_seal(struct ext2_meta *m)
     if (m->em->csum.on) {
         sum = attr_sum(m);
         LE32_PUT(m->data + ATTR_CSUM, sum);
+    }
+}
+
+/** The checksum of the bitmap `m`, over the bytes that have a bit for a block
+ * or an inode of the group. */
+static uint32_t bitmap_sum(const struct ext2_meta *m)
+{
+    const struct ext2_mount *em = m->em;
+    uint32_t bits = m->kind == META_BLOCK_BITMAP ? em->bpg >> em->cluster_shift : em->ipg;
+
+    return crc32c(em->csum.seed, m->data, bits / 8);
+}
+
+/** The place in a descriptor of the low 16 bits of the checksum of the bitmap
+ * `m`. The high ones stand DESC_HIGH bytes behind it, where the descriptor is
+ * that long. */
+static uint8_t *bitmap_sum_at(const struct ext2_meta *m)
+{
+    return ext2_gd(m->em, m->ino) +
+           (m->kind == META_BLOCK_BITMAP ? DESC_BLOCK_BITMAP_CSUM : DESC_INODE_BITMAP_CSUM);
+}
+
+int ext4_bitmap_check(const struct ext2_meta *m)
+{
+    const uint8_t *at = bitmap_sum_at(m);
+    uint32_t sum;
+
+    if (!m->em->csum.on) {
+        return 0;
+    }
+    sum = bitmap_sum(m);
+    if (ext2_le16(at) == (sum & 0xFFFFu) &&
+        (m->em->desc_size < EXT2_GD_BYTES || ext2_le16(at + DESC_HIGH) == sum >> 16)) {
+        return 0;
+    }
+    klog(KLOG_WARN, "ext2", "group %d: %s bitmap %lu has a bad checksum", (int)m->ino,
+         m->kind == META_BLOCK_BITMAP ? "block" : "inode", (unsigned long)m->blk);
+    return -EUCLEAN;
+}
+
+void ext4_bitmap_seal(struct ext2_meta *m)
+{
+    uint8_t *at = bitmap_sum_at(m);
+    uint32_t sum;
+
+    if (!m->em->csum.on) {
+        return;
+    }
+    sum = bitmap_sum(m);
+    LE16_PUT(at, sum);
+    if (m->em->desc_size >= EXT2_GD_BYTES) {
+        LE16_PUT(at + DESC_HIGH, sum >> 16);
     }
 }
