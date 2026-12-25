@@ -442,7 +442,8 @@ static int frame_copy(const struct frame_read *fr, uint32_t i, uint64_t at)
  * device takes no such read of. A run so started takes the file's last
  * page as the device has it, with no clearing after: the bytes of a block
  * past the size are zeros on the device, since a truncation clears them
- * and a new block's image starts as zeros, as Linux's `do_mpage_readpage`
+ * and a new block's image starts as zeros, but for what a stop left there
+ * of the file's own (`ext2_tail_clear`), as Linux's `do_mpage_readpage`
  * reads the last block whole and clears only the blocks past it
  * (fs/mpage.c). The pages counted then are those the completion was or
  * will be called for, a failed one among them.
@@ -769,7 +770,8 @@ static int cut_spare(struct ext2_mount *em, const struct ext2_node *n)
  * still name them under the old size, puts it on the disk first all the same;
  * nobody gets the blocks before a later commit. A cut that fails there keeps
  * its new size and its note, and whatever makes the file longer ends it first
- * (`ext2_cut_finish`). The fresh blocks that stay are then told to the volume
+ * (`ext2_cut_finish`) and clears what stands behind the end in the last block
+ * (`ext2_tail_clear`). The fresh blocks that stay are then told to the volume
  * with the size (`ext2_fresh_end`), so that the change is whole after a stop.
  *
  * On a strict mount all of it is on the medium at the return. The caller holds
@@ -783,6 +785,7 @@ static int truncate_logged(struct ext2_mount *em, struct ext2_node *n, uint64_t 
     int rc = ext2_cut_finish(em, n, size > old), err;
     int cut = size < old || (size == old && cut_spare(em, n));
 
+    rc = rc == 0 && size > old ? ext2_tail_clear(em, n) : rc;
     if (rc != 0 || (size == old && !stamp_times && !cut)) {
         return rc;
     }
@@ -1355,6 +1358,9 @@ static int32_t write_logged(struct ext2_mount *em, struct ext2_node *n, const ui
     p.n = n;
     if (offset + count > n->size) {
         rc = ext2_cut_finish(em, n, 0);
+    }
+    if (rc == 0 && offset > n->size) {
+        rc = ext2_tail_clear(em, n);
     }
     while (rc == 0 && done < count) {
         uint32_t want = EXT2_PIECE - ((uint32_t)(offset + done) & (EXT2_PIECE - 1));

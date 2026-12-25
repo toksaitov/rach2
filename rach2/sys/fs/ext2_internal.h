@@ -1368,6 +1368,7 @@ int ext2_punch(struct ext2_mount *em, struct ext2_node *n, uint32_t keep);
 int ext2_map_alloc(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_t *out,
                    int *fresh);
 int ext2_bytes_zero(struct ext2_mount *em, struct ext2_node *n, uint64_t at, uint32_t len);
+int ext2_tail_clear(struct ext2_mount *em, struct ext2_node *n);
 int ext2_fallocate(struct vfs_mount *mnt, void *handle, uint32_t mode, uint64_t offset,
                    uint64_t len);
 

@@ -1842,6 +1842,44 @@ static void wide_rows(void)
     free(made);
 }
 
+/** A stop between the data of an append and the size that has it leaves the
+ * appended bytes in the last block, behind the file's end. A growth over them,
+ * by a cut to a larger size, a write farther on or `fallocate`, reads zeros
+ * there. */
+static void grow_over(const uint8_t *made)
+{
+    static const char *const how[] = {"a larger size over lost bytes", "a write behind lost bytes",
+                                      "fallocate over lost bytes"};
+    struct file *f = &files[1];
+    uint8_t *left = memory(disk_bytes);
+    uint32_t size;
+    int k, rc;
+
+    volume_mount(made, "an append without its size");
+    size = f->size;
+    file_append(f, 500);
+    check(bcache_sync(&dev) == 0, "the data does not go out");
+    memcpy(left, disk, disk_bytes);
+    check(rd32(v_inode(left, f->ino) + 4) == size &&
+              memcmp(v_data(left, f->ino, size / em->block_size) + size % em->block_size,
+                     f->now + size, 100) == 0,
+          "the bytes are not behind the end");
+    volume_unmount();
+    for (k = 0; k < (on_ext4 ? 3 : 2); k++) {
+        volume_mount(left, how[k]);
+        memset(f->now + size, 0, FILE_MOST - size);
+        user_fill(10);
+        rc = k == 0   ? file_truncate(f, size + 9000)
+             : k == 1 ? file_write(f, size + 90, 10) - 10
+                      : OPS->fallocate(&mnt, f->open, 0, size + 50, 9000);
+        f->size = k == 2 ? size + 9050 : f->size;
+        check(rc == 0 && file_reads(f), "the lost bytes are in the file: %d", rc);
+        check(OPS->fsync(&mnt, f->open) == 0 && file_equal(medium, f), "the fsync");
+        volume_unmount();
+    }
+    free(left);
+}
+
 /** A file that grows inside the block it ends in, with a commit after each
  * write and nobody's sync: a stop finds every byte its size covers. */
 static void grow_rows(void)
@@ -1869,6 +1907,7 @@ static void grow_rows(void)
         }
         sound(medium, "a file that grew by small writes");
         volume_unmount();
+        grow_over(made);
         free(made);
     }
 }
@@ -2846,6 +2885,8 @@ static void rest_rows(void)
     turn();
     check(OPS->fdatasync(&mnt, f->open) == 0 && file_equal(medium, f), "fdatasync behind it");
     volume_unmount();
+
+    grow_over(made);
 
     volume_mount(made, "no name");
     f = &files[5];

@@ -1072,6 +1072,53 @@ int ext2_bytes_zero(struct ext2_mount *em, struct ext2_node *n, uint64_t at, uin
     return rc == 0 ? ext2_tx_data(em, n, at, len) : rc;
 }
 
+/**
+ * Zero what the block that file `n` ends in has past the end, before the file
+ * grows over it, on a volume with a journal: the data of an append goes to the
+ * disk before the size that has it, so a stop between the two leaves it there.
+ * The handle names the zeros, so a commit with the larger size has them on the
+ * disk first. Where they stand already, as in nearly every file, it costs a
+ * look at the block and no handle. The caller holds `n`'s lock and has no
+ * handle. 0 or -errno.
+ */
+int ext2_tail_clear(struct ext2_mount *em, struct ext2_node *n)
+{
+    uint32_t in = (uint32_t)n->size & (em->block_size - 1), left = em->block_size - in, at;
+    uint64_t last = n->size >> em->block_shift, off;
+    struct ext2_run run;
+    struct ext2_tx tx;
+    struct bbuf *b;
+    int rc;
+
+    if (in == 0 || last >= 0xFFFFFFFFu) {
+        return 0;
+    }
+    rc = ext2_map_find(em, n, (uint32_t)last, 1, &run);
+    if (rc != 0 || (run.state & (EXT2_RUN_HOLE | EXT2_RUN_UNWRITTEN))) {
+        return rc == -EFBIG ? 0 : rc;
+    }
+    off = (run.phys << em->block_shift) + in;
+    b = ext2_cache_get(em, off >> BCACHE_BLOCK_SHIFT, 0, &rc);
+    if (!b) {
+        return rc;
+    }
+    at = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
+    while (left > 0 && b->data[at] == 0) {
+        at++;
+        left--;
+    }
+    bcache_release(b);
+    if (left == 0) {
+        return 0;
+    }
+    rc = ext2_tx_begin(em, &tx, 2, 0);
+    if (rc == 0) {
+        rc = ext2_bytes_zero(em, n, n->size, em->block_size - in);
+        ext2_tx_end(&tx);
+    }
+    return rc;
+}
+
 /* A range of the file `n`, which has a tree, under its lock. */
 struct file_range {
     struct ext2_mount *em;
@@ -1282,6 +1329,7 @@ static int fallocate_tree(struct ext2_mount *em, struct ext2_node *n, uint32_t m
         r.grow = !(mode & FALLOC_KEEP_SIZE) && r.end > n->size ? r.end : 0;
         rc = r.grow != 0 ? vfs_newsize_ok(n->size, r.end) : 0;
         rc = rc == 0 ? ext2_cut_finish(em, n, 0) : rc;
+        rc = rc == 0 && r.grow != 0 ? ext2_tail_clear(em, n) : rc;
         rc = rc == 0 ? range_fill(&r, kind == FALLOC_ZERO) : rc;
     } else if (rc == 0) {
         rc = kind == FALLOC_PUNCH      ? range_punch(&r)
