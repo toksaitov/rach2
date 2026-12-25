@@ -54,6 +54,9 @@ static int link_flaps;
 static uint32_t steady_spd;
 /* Port 0's COMRESETs. */
 static unsigned p0_resets;
+/* The starts of port 0's command engine with the device busy, PxTFD with BSY or
+   DRQ, which AHCI 1.3.1, 10.3.1, forbids. */
+static unsigned busy_starts;
 /* The order of two events, in a count the model keeps: port 0's PxSIG read,
    and the COMRESET of port 1. */
 static unsigned model_seq;
@@ -282,6 +285,32 @@ static void model_sctl(uint32_t base, uint32_t v)
     }
 }
 
+/**
+ * Write `v` to the PxCMD of the port whose registers start at `base`: CR and
+ * FR follow ST and FRE, except that a stuck engine keeps CR, and an engine
+ * that stops clears PxCI and PxSACT. A start with port 0's device busy is
+ * counted in `busy_starts`.
+ */
+static void model_cmd(uint32_t base, uint32_t v)
+{
+    if (v & CMD_ST) {
+        if (base == P0 && !(reg[base + P_CMD] & CMD_ST) && (reg[P0 + P_TFD] & 0x88u)) {
+            busy_starts++;
+        }
+        v |= CMD_CR;
+    } else if (!engine_stuck) {
+        v &= ~CMD_CR;
+        reg[base + P_CI] = 0;
+        reg[base + P_SACT] = 0;
+    }
+    if (v & CMD_FRE) {
+        v |= CMD_FR;
+    } else {
+        v &= ~CMD_FR;
+    }
+    reg[base + P_CMD] = v;
+}
+
 /** Clear the bits `v` of the model's register `off`, IS or a port's PxIS or
  * PxSERR. */
 static void model_clear(uint32_t off, uint32_t v)
@@ -305,9 +334,8 @@ static void model_clear(uint32_t off, uint32_t v)
  * not set AE again afterwards fails. The firmware answers BOHC.OOS by
  * clearing its BOS. A PxSCTL write of DET 1 takes the link down, and DET 0
  * brings it up when `link_comes_up`, so a port that starts with no link gets
- * one only through a reset (`model_sctl`). PxCMD.CR and FR follow ST and
- * FRE, except that a stuck engine keeps CR; an engine that stops clears PxCI
- * and PxSACT. PxSACT is write-one-to-set.
+ * one only through a reset (`model_sctl`). PxCMD moves the port's engine and
+ * its FIS receiver (`model_cmd`). PxSACT is write-one-to-set.
  * IS, PxIS and PxSERR are write-one-to-clear; port 0's device posts its
  * signature once PxSERR.DIAG.X is cleared. A bit of IS cleared while
  * its port's PxIS is still set comes back, since IS latches the ports' status
@@ -343,19 +371,7 @@ static void model_w32(uint32_t off, uint32_t v)
         return;
     }
     if (off == base + P_CMD) {
-        if (v & CMD_ST) {
-            v |= CMD_CR;
-        } else if (!engine_stuck) {
-            v &= ~CMD_CR;
-            reg[base + P_CI] = 0;
-            reg[base + P_SACT] = 0;
-        }
-        if (v & CMD_FRE) {
-            v |= CMD_FR;
-        } else {
-            v &= ~CMD_FR;
-        }
-        reg[off] = v;
+        model_cmd(base, v);
         return;
     }
     if (off == P0 + P_IS) {
@@ -971,7 +987,7 @@ static void model_reset(void)
     empty_ports = det_one_ports = 0;
     link_flaps = 0;
     steady_spd = 0;
-    p0_resets = 0;
+    p0_resets = busy_starts = 0;
     model_seq = p0_sig_read_at = p1_reset_at = 0;
     delays = 0;
     command_completes = 1;
@@ -983,6 +999,7 @@ static void model_reset(void)
     reg[R_CAP2] = 0u;
     block0 = 0;
     ahci_dma64 = 1;
+    ahci_disks[0].down = ahci_disks[1].down = 0;
     ahci_set_io(&model_io);
 }
 
@@ -1311,6 +1328,7 @@ static void polled_queue_restart(int fault)
     ahci_disks[0].queue_head = ahci_disks[0].queue_tail = &queued_request;
     reg[R_IS] = 2;
     immediate_interrupt = 1;
+    p0_resets = 0;
     fatal_status = fault;
     command_completes = fault != 2;
     rc = ahci_run_command(&ahci_disks[0], ATA_IDENTIFY, 0, 0, buf, sizeof(buf), 0);
@@ -1318,6 +1336,114 @@ static void polled_queue_restart(int fault)
     CHECK("the polled command starts the queued request", ahci_disks[0].active == &queued_request);
     CHECK("the queue resumes after the polled interrupt is acknowledged", stale_issues == 0);
     CHECK("the queued completion and the other port remain pending", reg[R_IS] == 3);
+    CHECK("a command the device ended resets no link", p0_resets == 0);
+}
+
+/** The device begins the command just issued, which it will not end: BSY. */
+static void device_busy(void)
+{
+    reg[P0 + P_TFD] = 0xD0;
+}
+
+/** A COMRESET after which the device answers commands again. */
+static void device_revived(void)
+{
+    command_completes = 1;
+}
+
+/** Complete a command as another disk does, whose serial number differs. */
+static void another_disk(void)
+{
+    complete_command();
+    ahci_disks[0].logbuf[2 * AHCI_IDENT_SERIAL] = 1;
+}
+
+/** Port 0 started on a fresh model, with the device to stop at the next
+ *  command, busy when `busy`; NULL when the port does not start. */
+static struct ahci_disk *silent_port(int busy)
+{
+    struct ahci_disk *d = &ahci_disks[0];
+
+    model_reset();
+    if (ahci_select_port() != 0 || ahci_port_start(d) != 0) {
+        CHECK("the silent device's row starts a port", 0);
+        return NULL;
+    }
+    d->sectors = d->dev.sector_count = 1000;
+    d->dev.drvdata = d;
+    k_memset(&active_request, 0, sizeof(active_request));
+    active_request.count = 1;
+    command_completes = 0;
+    on_command_pending = busy ? device_busy : 0;
+    p0_resets = 0;
+    return d;
+}
+
+/**
+ * Check the recovery from a command given up while the device still works on
+ * it, by its BSY or by the slot alone: the link is reset
+ * before the engine starts, never with the device busy, and the next command
+ * runs. When the device does not come back in the reset's second the engine
+ * stays stopped, a request waits with nothing issued, and the interrupt of the
+ * signature starts it. A port that comes back with another disk takes no
+ * command more, so that no write meant for the first reaches it.
+ */
+static void held_command_rows(void)
+{
+    static uint8_t buf[512];
+    struct ahci_disk *d;
+    int busy;
+
+    for (busy = 0; busy < 2; busy++) {
+        d = silent_port(busy);
+        if (!d) {
+            return;
+        }
+        on_comreset = device_revived;
+        CHECK("a command the device keeps is given up",
+              ahci_run_command(d, ATA_WRITE_DMA_EXT, 0, 1, buf, sizeof(buf), 1) == -EIO);
+        CHECK("and its link reset before the engine starts",
+              p0_resets == 1 && busy_starts == 0 && (reg[P0 + P_CMD] & CMD_ST) && !d->down);
+        CHECK("and the next command runs",
+              ahci_run_command(d, ATA_WRITE_DMA_EXT, 0, 1, buf, sizeof(buf), 1) == 0 &&
+                  p0_resets == 1);
+    }
+
+    d = silent_port(1);
+    if (!d) {
+        return;
+    }
+    on_comreset = device_revived;
+    link_comes_up = 0;
+    (void)ahci_run_command(d, ATA_WRITE_DMA_EXT, 0, 1, buf, sizeof(buf), 1);
+    issued = completed = 0;
+    active_request.page = buf;
+    (void)ahci_submit(&d->dev, &active_request);
+    CHECK("while the device is away the engine is stopped and a request waits",
+          !(reg[P0 + P_CMD] & CMD_ST) && !d->active && d->queue_head == &active_request &&
+              issued == 0 && completed == 0);
+    reg[P0 + P_SSTS] = 0x123;
+    reg[P0 + P_TFD] = 0x50;
+    reg[P0 + P_IS] = 1;
+    reg[R_IS] = 1;
+    ahci_handler(0);
+    CHECK("the device's signature starts it",
+          d->active == &active_request && issued == 2 && busy_starts == 0 && !d->down);
+    d->active = 0;
+
+    d = silent_port(1);
+    if (!d) {
+        return;
+    }
+    on_comreset = device_revived;
+    on_command_issued = another_disk;
+    (void)ahci_run_command(d, ATA_WRITE_DMA_EXT, 0, 1, buf, sizeof(buf), 1);
+    issued = 0;
+    CHECK("another disk on the port is written nothing",
+          ahci_run_command(d, ATA_WRITE_DMA_EXT, 0, 1, buf, sizeof(buf), 1) == -EIO &&
+              issued == 0 && d->dead);
+    d->dead = 0;
+    d->logbuf[2 * AHCI_IDENT_SERIAL] = 0;
 }
 
 /**
@@ -2190,7 +2316,9 @@ static void ncq_nolog_rows(void)
               (reg[P0 + P_CMD] & CMD_ST));
     CHECK("and every request in flight ends with EIO, none run again",
           ncq_answered(1, -EIO) && ncq_answered(2, -EIO) && ncq_answered(3, -EIO) &&
-              completed == 4 && alone_count == 1 && d->alone == 0 && !d->active && !d->queue_head);
+              completed == 4 && d->alone == 0 && !d->active && !d->queue_head);
+    CHECK("once the disk has said again which it is",
+          alone_count == 2 && alone_ops[1] == ATA_IDENTIFY);
     (void)ncq_submit(4, 500, 0, 0);
     CHECK("the next read goes queued again, and only the log's read ran beside queued ones",
           ncq_held == 0x1u && d->sactive == 0x1u && alone_beside == 1 && ncq_bad == 0);
@@ -2229,8 +2357,9 @@ static void ncq_drain_rows(void)
               ncq_answered(3, -EIO) && ncq_answered(4, -EIO) && d->sactive == 0 &&
               ahci_warnings == 1 && drains == 2);
     CHECK("the port is reset before they fail, so none is in flight beside the polled command",
-          p0_resets == resets + 1 && ncq_held == 0 && alone_beside == 0 && alone_count == 2 &&
-              alone_ops[1] == ATA_IDENTIFY && (reg[P0 + P_CMD] & CMD_ST));
+          p0_resets == resets + 1 && ncq_held == 0 && alone_beside == 0 && alone_count == 3 &&
+              alone_ops[1] == ATA_IDENTIFY && alone_ops[2] == ATA_IDENTIFY &&
+              (reg[P0 + P_CMD] & CMD_ST));
 }
 
 /**
@@ -2297,6 +2426,7 @@ static void interrupt_rows(void)
     polled_queue_restart(0);
     polled_queue_restart(1);
     polled_queue_restart(2);
+    held_command_rows();
     polled_drain_counted();
     polled_flush_pending();
     port_lock_rows();
