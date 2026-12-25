@@ -50,6 +50,8 @@ Cases of `tests/run nix-boot` but for the second. They had run on #7006, but for
 * **The fallback on ext4 with `/data` on ext2, and back:** `starts_root4` and `starts_data4`, three cuts each.
 * **An error bit and a failed replay go to `e2fsck`:** `faults_ext3` and `faults_ext4`, on `/data`, the image and the metal root, and `refused`. `faults_ext4` also forces the panic that a damaged root image could bring until 92dce753a9.
 
+* **A superblock torn between its two sectors,** as a disk with sectors of 512 bytes can leave it: the first new, the second, which has the checksum, old. Nobody had tried it before #7023. On copies of the made-up machine with all volumes on ext4 the superblock of `/data`, of the root image and of the fallback's root was torn, each with a journal to replay and without. The second sectors differed in the checksum alone. Our mount refuses such a volume with `ext2: refused: the superblock's checksum`, and Linux 6.18.67 with `invalid superblock checksum. Run e2fsck?`, both before the journal. None of the six starts came back by itself: `e2fsck -p` ended with status 8, and without a journal to replay nothing sent the machine to the check; `/data` or the image torn left it on the fallback or in recovery, and the fallback's root torn stopped the kernel. Since then the kernel, `init` and `bootctl` know the wrong checksum as a reason for the check, the fallback's root is mounted to read, and our `e2fsck -p` mends it. The end of `faults_ext4` tears all three at once, with journals to replay and without: both times the machine is back in its system with nobody there and every synced file.
+
 ## A disk that loses its cache
 
 * **The writes since the last flush, in part and in another order:** every cut of the suite keeps them so.
