@@ -26,7 +26,7 @@ NOTES is a directory on the Mac's own disk with `volpeer`, `guest/`, `guest-ours
 
 OLD, ROOT and NEW are files on the external disk, COPY one on the Mac's. Each line below ends with 0 or is not followed by the next. The same command goes on after a stop.
 
-    volmove -n NOTES boot recovery        # then restart the machine
+    volmove -n NOTES boot recovery        # on the installed system; then restart it
     volmove -n NOTES boot
     volmove -n NOTES out OLD
     volmove -n NOTES seal old OLD
@@ -42,7 +42,14 @@ OLD, ROOT and NEW are files on the external disk, COPY one on the Mac's. Each li
 
 `start OLD` proves the way back before it is needed, `start NEW` the new volume before anything is written. `out` refuses a volume that is not clean, as after a loss of power. `e2fsck` by hand is not enough then, since the root image inside the volume is not clean either: set the saved default back with `bootctl env saved_entry candidate`, let the system start, which repairs both, and begin again with the first line.
 
-After the last, `e2fsck -fn` on the partition, in recovery, finds nothing. At any point from the first write on, `volmove -n NOTES back OLD` gives the partition the bytes it had, and `volmove uncopy COPY IMAGE` makes OLD's volume again when the external disk is lost.
+`in` begins only when the old volume is whole in two files: OLD, sealed with the sum of `out`, and COPY, compared with that seal. Once it has begun it asks for neither.
+
+After the last, `e2fsck -fn` on the partition, in recovery, finds nothing. At any point from the first write on, `volmove -n NOTES back OLD` gives the partition the bytes it had. When the external disk is lost, the second copy is the way back:
+
+    volmove -n NOTES uncopy COPY IMAGE
+    volmove -n NOTES back -u IMAGE
+
+IMAGE has every used block of the old volume and zeros in the free ones, so without `-u` the last step, which compares those too, is refused; the volume is whole on the partition by then.
 
 `volmove` keeps the Mac awake while it runs. When four minutes pass without a piece it says so and goes on trying; `-g SECONDS` has it give up. Each program's usage has the rest.
 
@@ -68,6 +75,7 @@ ssh's cipher is what limits QEMU's network here. Each phase ended as it should: 
 
 * **Exit status** of `volmove` and `volmake`: 0 done, 1 stopped, 2 usage, 3 refused.
 * **`out.record`, `in.record`, `back.record`:** a head that names the direction, the source's sum, the disk's serial, the partition's GUID, first sector and length and the number of pieces; then a line for each piece with its sum, once it is on its disk and has been read back, and a mark for each step around them. Every line ends with a sum over all before it, so a torn end is dropped and a changed line is refused.
+* **`copy.mark`:** the sum of the `old.seal` with which the second copy was compared, there once the comparison has ended well.
 * **`old.seal`, `new.seal`:** what an image is: the sum of each piece, the runs of blocks in use, by the volume's own bitmaps, the sum of those, and the third sector.
 * **`lists/`:** `old.list`, `new.list`, `root-old.list` and `root-new.list`, in `vollist`'s form, one line for each name. They hold every name of the volume and stay in NOTES.
 * **`volpeer`** reads requests on its standard input and answers on its output; its head comment has the form.
@@ -76,10 +84,11 @@ ssh's cipher is what limits QEMU's network here. Each phase ended as it should: 
 
 * **A piece is noted once it is safe.** `out` writes a piece to its file, flushes, reads it back and compares, and then notes it. `in` and `back` send a piece; `volpeer` checks the sum, writes, flushes, reads the disk again and answers with the sum of what it read. A start that goes on reads every noted piece again before it skips one.
 * **Two bytes make a volume.** ext2 and ext4 are known by the magic at byte 1080, in the third sector. `in` and `back` make that sector zeros first, flush and read it back, and write it last, after everything else has been flushed, read back and compared. Between the two nothing takes the partition for a volume, and nobody runs `e2fsck` on it, which would look for a second superblock.
+* **A volume from the second copy** is made under the name IMAGE`.making`, and its third sector names the copy until the end, so that a start that goes on knows its own file. It reads each piece back and writes those that differ.
 * **What is written is what the bitmaps say.** Every block in use goes in, a zero one too, since the partition has old bytes there. Free blocks are not sent, but by `back`, which also restores those that differ, so that the partition has the sum it had at `out`; `-u` leaves them.
-* **Before the first write** the machine must start recovery and nothing else, the disk's model and serial and the partition's place, length and GUID must be the target's, nothing of the disk may be mounted, and the whole partition must still have the sum of `out`.
+* **Before the first write** the old volume must be whole in two files, the machine must run recovery and start nothing else, the disk's model and serial and the partition's place, length and GUID must be the target's, nothing of the disk may be mounted, and the whole partition must still have the sum of `out`.
 * **One receiver at a time.** A new `volpeer` ends the last and waits until it is gone, so that no write of an old connection lands after a new one's.
-* **The new volume** is made with each feature named, with one inode for 32 KiB and the old volume's label, UUID, reserved share and answer to errors. `rsync` copies the files in two passes, first those with holes and then the rest without looking for any, so that a file that had none, a swap file or an image, gets none. The flags and the times of reading come last, from the list.
+* **The new volume** is made with each feature named, with one inode for 32 KiB and the old volume's label, UUID, reserved share and answer to errors. `rsync` copies the files in two passes, first those with holes and then the rest without looking for any, so that a file that had none, a swap file or an image, gets none. The times of reading and then the flags come last, from the list, since a file with the flag `i` or `a` takes no other change, and may have two names.
 * **The root image** is a volume of its own and is made by the same steps. It goes into the new volume under its old name with every block written.
 * **The list decides.** `vollist` writes for each name its type, rights, owner, size, times of change and of reading, link text or device number, flags, every extended attribute with its bytes, how many names the file has and which, whether it has holes, and the SHA-256 of its bytes. `volmake` compares the lists of the old and the new volume. Before it lists, the guest makes a small volume with an attribute of each kind, mounts it again and reads them, so that a kernel or a tool that does not show them ends the step.
 * **Our own kernel has the last word before `in`.** `ours` starts it in a guest from a small root of its own, mounts the volume read-only by the type given and has it write the same list, which must be Linux's. `start` starts the installed system from the root image inside the volume, by its own command line, without a network and on a layer that is thrown away, and waits until the unit that checks each boot has ended well. A complaint of a file system or the block cache at the level of a warning fails it.
@@ -105,7 +114,7 @@ All of them run on made-up volumes, in memory, and remove what they make. They n
     python3 tools/lenovo/ext4move/prove/rehearse.py -g 6 -f 20000 build/tmp/guest \
         build/tmp/rehearsal machine out in back stops back upgrade
 
-* `cuts.py` moves a volume of 256 MiB with 2,400 files in and back, with `volpeer` on a disk that keeps its writes in a cache until a flush, and starts anew after each cut: the power gone at each of the 294 writes and flushes, the network lost at each of the 754 messages, the other way taken after a cut, the external disk gone in each step, a wrong byte in the image, in the record and on the disk, and each refusal. The end is always the same bytes, and between the first write and the last nothing on the partition has the magic. `-p K/N` runs a part and `-k WORD` the cases with WORD in their name.
+* `cuts.py` moves a volume of 256 MiB with 2,400 files in and back, with `volpeer` on a disk that keeps its writes in a cache until a flush, and starts anew after each cut: the power gone at each of the 294 writes and flushes, the network lost at each of the 754 messages, the other way taken after a cut, the external disk gone in each step, a wrong byte in the image, in the record and on the disk, the first step on the installed system, a second copy that is missing or another's, the way back from the second copy alone, and each refusal. The end is always the same bytes, and between the first write and the last nothing on the partition has the magic. `-p K/N` runs a part and `-k WORD` the cases with WORD in their name.
 * `fuzz.py` changes the superblock, the descriptors and the bitmaps of small volumes, makes their checksums right again, and has `extfs.py` judge them: each is refused or gives runs inside the volume, within a bounded time.
 * `makes.py` makes up a volume with every kind of name, type, right, owner, time, attribute, flag, link and hole, and has `volmake` list and make it. It then spoils one thing of each kind on a copy, 17 in all, and the comparison must name each and nothing else. Last, each disk goes away at several places of each step, and `volmake` is killed: no file may have its final name, and the same command must then end well.
 * `rehearse.py` does the whole move with a machine in QEMU: an installed disk with the real loader, recovery and a small NixOS on Rach2, whose data partition it fills with made-up files. It takes the steps in their order, then the way back with the trial start and the normal one of the installed system, then the steps again with 20 stops, and last an upgrade of the system. The stops are the power gone at the end of step 1, before the first piece and at the last one, on both sides of the third sector's two writes, and with a byte of the disk changed meanwhile; `volmove` and `volmake` killed; the network and the external disk gone; a wrong byte in the new volume's file; a partition that changed after `out`, and one that is not clean. After each loss of power the machine starts recovery by itself. It needs `tests/system/generations`' inputs, `guest-ours` beside the guest, and keeps its state and each step's seconds in the directory, which is yours to remove. `-g`, `-f` and `-m` set the partition's size, the number of files and their mean size; `-4` has our kernel read ext4 too.
