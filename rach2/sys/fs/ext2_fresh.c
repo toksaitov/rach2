@@ -267,13 +267,6 @@ void ext2_fresh_cut(struct ext2_mount *em, struct ext2_node *n, uint32_t from)
 /* The room of one change of the map with the inode's store. */
 #define FRESH_ROOM (EXT2_MAP_ROOM + EXT2_STORE_ROOM)
 
-/** Have the commit of the caller's handle wait for the data of `n`, when
- * `named` asks for it. 0 or -errno. */
-static int fresh_name(struct ext2_mount *em, const struct ext2_node *n, int named)
-{
-    return named ? ext2_tx_data(em, n, 0, n->size) : 0;
-}
-
 /** Have the size of `n` on the volume be `size` at the next store, unless it is
  * larger. */
 static void fresh_reach(struct ext2_node *n, uint64_t size)
@@ -294,7 +287,7 @@ static void fresh_reach(struct ext2_node *n, uint64_t size)
  * no longer fresh.
  */
 static int fresh_mark(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_t count,
-                      uint64_t size, int named)
+                      uint64_t size)
 {
     uint32_t end = index + count;
     uint64_t reached;
@@ -329,7 +322,7 @@ static int fresh_mark(struct ext2_mount *em, struct ext2_node *n, uint32_t index
         }
         if (rc == 0) {
             rc = ext2_tx_room(em, FRESH_ROOM, 0);
-            rc = rc == 1 ? fresh_name(em, n, named) : rc;
+            rc = rc == 1 ? 0 : rc;
         }
     }
     return rc;
@@ -345,7 +338,6 @@ static int fresh_size(struct ext2_mount *em, struct ext2_node *n, uint64_t size)
 
     fresh_reach(n, size);
     rc = ext2_inode_store(em, n);
-    ext2_tx_note(em, n, 1);
     if (rc == 0 && f->count == 0 && f->size >= n->size) {
         ext2_fresh_drop(em, n);
     }
@@ -353,10 +345,11 @@ static int fresh_size(struct ext2_mount *em, struct ext2_node *n, uint64_t size)
 }
 
 /**
- * Tell the volume all the fresh blocks of `n` and its size, in handles whose
- * commits have the file's data on the disk first. The caller holds `n`'s lock,
- * or the mount's gate, is admitted and has no handle. 0, also with nothing to
- * tell; or -errno, with what is not told still fresh.
+ * Tell the volume all the fresh blocks of `n` and its size. The first handle
+ * names the file's data, all of it, so the commit of that one, which comes
+ * before those of any others, has it on the disk first. The caller holds `n`'s
+ * lock, or the mount's gate, is admitted and has no handle. 0, also with
+ * nothing to tell; or -errno, with what is not told still fresh.
  */
 int ext2_fresh_end(struct ext2_mount *em, struct ext2_node *n)
 {
@@ -373,8 +366,8 @@ int ext2_fresh_end(struct ext2_mount *em, struct ext2_node *n)
     if (rc != 0) {
         return rc;
     }
-    rc = fresh_name(em, n, 1);
-    rc = rc == 0 ? fresh_mark(em, n, 0, 0xFFFFFFFFu, n->size, 1) : rc;
+    rc = ext2_tx_data(em, n, 0, n->size);
+    rc = rc == 0 ? fresh_mark(em, n, 0, 0xFFFFFFFFu, n->size) : rc;
     rc = rc == 0 ? fresh_size(em, n, n->size) : rc;
     ext2_tx_end(&tx);
     return rc;
@@ -453,7 +446,7 @@ static int fresh_mark_seen(struct ext2_mount *em, struct ext2_node *n,
         return rc;
     }
     for (i = 0; rc == 0 && i < seen->count; i++) {
-        rc = fresh_mark(em, n, seen->run[i].first, seen->run[i].count, size, 0);
+        rc = fresh_mark(em, n, seen->run[i].first, seen->run[i].count, size);
     }
     rc = rc == 0 ? fresh_size(em, n, size) : rc;
     ext2_tx_end(&tx);
