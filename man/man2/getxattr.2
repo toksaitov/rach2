@@ -21,11 +21,12 @@
 An extended attribute is a name and a value kept with a file outside its
 data.
 The ext2, ext3 and ext4 file systems store attributes whose names begin with
-.Li user. ,
+.Li user.
+on regular files and directories, and those that begin with
 .Li trusted.
 or
 .Li security.
-on regular files and directories, inside an inode of 256 bytes, which has
+on every kind of node, inside an inode of 256 bytes, which has
 room for some 90, and in one file-system block, which must hold the names,
 the values and their format's overhead of all that are not inside.
 Other namespaces fail with
