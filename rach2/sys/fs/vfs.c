@@ -8117,6 +8117,8 @@ static int synth_lookup_at(const struct vfs_ref *cur, struct synth_tail *tail, v
             break;
         if (rc == 0 || rc == VFS_STEP || rc == VFS_LINK)
             node_put(mnt, *node);
+        else if (rc == VFS_ENTER)
+            vfs_leave(*node);
         if (same < 0) {
             rc = same;
             break;
