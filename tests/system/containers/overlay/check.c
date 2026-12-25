@@ -25,7 +25,9 @@
 
 /* openat2's argument, and its rule that a walk stays below its directory. */
 struct open_how {
-    unsigned long long flags, mode, resolve;
+    unsigned long long flags;
+    unsigned long long mode;
+    unsigned long long resolve;
 };
 
 #define BENEATH 0x08
@@ -434,13 +436,16 @@ static int mover(const volatile int *stop)
  * `stay`, never that of `away`, and some do. */
 static void climbs(void)
 {
-    struct open_how how = {O_RDONLY, 0, BENEATH};
+    struct open_how how;
     volatile int *stop =
         mmap(NULL, sizeof(*stop), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     int stay, fd, i, status, in = 0, out = 0;
     struct stat home, st;
     pid_t pid;
 
+    how.flags = O_RDONLY;
+    how.mode = 0;
+    how.resolve = BENEATH;
     mount_view();
     require(stop != MAP_FAILED, "map the stop flag");
     require(mkdir("/merged/stay", 0755) == 0 && mkdir("/merged/away", 0755) == 0 &&

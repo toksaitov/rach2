@@ -91,6 +91,10 @@ static void boot_checksum(unsigned char *region)
     }
 }
 
+/** No walk runs beside the driver, so none is told of a moved directory. */
+void vfs_seq_dir_moved(void)
+{}
+
 /** One thread here, with no lock to pass and nothing to switch to. */
 void sched_service_point(void)
 {}

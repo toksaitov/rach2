@@ -70,6 +70,10 @@ static void scatter(const unsigned char *data, unsigned long size, unsigned long
     __builtin_memset(fs_image + at + have, 0, len - have);
 }
 
+/** No walk runs beside the driver, so none is told of a moved directory. */
+void vfs_seq_dir_moved(void)
+{}
+
 /** One thread here, with no lock to pass and nothing to switch to. */
 void sched_service_point(void)
 {}
