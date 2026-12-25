@@ -171,11 +171,11 @@
 #define AHCI_LINK_STEPS 100000u
 #define AHCI_LOOK_TICKS TICK_HZ
 
-/* The steps that a device which is back has for its IDENTIFY answer, five
-   seconds, as Linux's first try has (`ata_eh_identify_timeouts`,
-   drivers/ata/libata-eh.c:89): a disk may post its signature before it can read
-   what it answers with. */
-#define AHCI_IDENT_STEPS AHCI_CMD_STEPS_MASKED
+/* The ticks a device that is back has at least to say which disk it is before
+   its link is reset again, five seconds, as Linux's first try has
+   (`ata_eh_identify_timeouts`, drivers/ata/libata-eh.c:89): a disk may post its
+   signature before it can read what it answers with. */
+#define AHCI_ASK_TICKS (5u * TICK_HZ)
 
 /* The ticks a device has to come back from a reset before its link is reset
    again: a second less than a period of the request pool. Requests taken at
@@ -265,6 +265,10 @@
 #define AHCI_IDENT_SERIAL 10u
 #define AHCI_IDENT_WORDS  30u
 
+/* What `asked` says of the IDENTIFY after a reset. */
+#define AHCI_ASK_OUT     1
+#define AHCI_ASK_REFUSED 2
+
 struct ahci_bounce;
 
 /**
@@ -274,12 +278,12 @@ struct ahci_bounce;
  * `lock` is the port's lock, as libata's `ap->lock` (drivers/ata/
  * libata-core.c:5567), taken with interrupts off by `submit`, the interrupt
  * and a polled command's claim. It covers the command slot and its tables,
- * `active`, `active_generation`, `flushing`, `polling`, `dead`, `down`, the
- * queue, the bounce pages and the device's `unflushed`. Libata's is the host's
- * lock, one for all of a controller's ports; here each port has its own, since
- * ports share no state but the controller's interrupt status, whose bits each
- * port clears for itself alone. A completion is reported to the block layer
- * under it, as `ata_qc_complete` runs under `ap->lock` (libata-
+ * `active`, `active_generation`, `flushing`, `polling`, `dead`, `down`,
+ * `asked`, the queue, the bounce pages and the device's `unflushed`. Libata's
+ * is the host's lock, one for all of a controller's ports; here each port has
+ * its own, since ports share no state but the controller's interrupt status,
+ * whose bits each port clears for itself alone. A completion is reported to the
+ * block layer under it, as `ata_qc_complete` runs under `ap->lock` (libata-
  * core.c:4915-4927); the request pool's lock nests inside.
  */
 struct ahci_disk {
@@ -310,16 +314,23 @@ struct ahci_disk {
      * is `-EIO`, sent nowhere, so that a FIS the device posts late is not taken
      * for the end of one. */
     int dead;
-    /* The link was reset and the device has not been seen to come back: the
-     * engine is stopped, nothing is in flight, and requests wait in the queue
-     * until `ahci_port_up` finds the device there. */
+    /* The link was reset and the device has not been seen to come back: no
+     * request's command is in flight, the engine is stopped but for the
+     * question below, and requests wait in the queue until `ahci_port_up` finds
+     * the device there. */
     int down;
+    /* The IDENTIFY that asks the device of a port that is `down` which disk it
+     * is (`ahci_ask`): AHCI_ASK_OUT while the engine runs with it in its slot,
+     * and AHCI_ASK_REFUSED once the device refused it. */
+    int asked;
     /* The resets `ahci_start_over` made since the device last ended a
      * command. */
     int resets;
     /* The tick at which the link's last reset at run time let the device
-     * start. */
+     * start, and the one at which the device was first asked after it, 0 for
+     * not yet. */
     uint64_t reset_at;
+    uint64_t asked_at;
     /* Which disk the port was brought up with (`ahci_same_disk`). */
     uint16_t ident[AHCI_IDENT_WORDS];
     /* The callers that sleep for the claim to end, which its release
@@ -1474,6 +1485,16 @@ static int ahci_judge_polled(struct ahci_disk *d, uint32_t bytes, int write)
     return ahci_judge(d, is, ahci_read32(ahci_port_off(d->port, AHCI_PxTFD)), bytes, write);
 }
 
+/** Keep in `asked` that `d`'s device refused IDENTIFY, when `is`, a port
+ * interrupt status about to be lost, has a fatal error: the command stays in
+ * its slot then, and nothing else tells. */
+static void ahci_note_refusal(struct ahci_disk *d, uint32_t is)
+{
+    if (d->asked && (is & AHCI_PxIS_FATAL)) {
+        d->asked = AHCI_ASK_REFUSED;
+    }
+}
+
 /**
  * Clear `d`'s port interrupt status before another command is issued, and
  * its bit alone of the controller's, so another port's completion remains
@@ -1482,8 +1503,10 @@ static int ahci_judge_polled(struct ahci_disk *d, uint32_t bytes, int write)
 static void ahci_acknowledge(struct ahci_disk *d)
 {
     uint32_t is_off = ahci_port_off(d->port, AHCI_PxIS);
+    uint32_t is = ahci_read32(is_off);
 
-    ahci_write32(is_off, ahci_read32(is_off));
+    ahci_note_refusal(d, is);
+    ahci_write32(is_off, is);
     ahci_write32(AHCI_IS, 1u << d->port);
 }
 
@@ -1541,39 +1564,42 @@ static uint16_t ahci_ident_word(const volatile uint16_t *w, uint32_t i)
     return i < 10u ? w[AHCI_IDENT_SERIAL + i] : w[AHCI_IDENT_SERIAL + 7u + i];
 }
 
-/**
- * IDENTIFY the device of `d`'s port, whose engine has just started with nothing
- * in flight, and compare its serial number and model with those the port was
- * brought up with, as Linux's `ata_dev_same_device` does after a reset
- * (drivers/ata/libata-core.c), since another disk may be on the cable by then.
- * The answer is polled for `AHCI_IDENT_STEPS`, or until the port reports a
- * fatal error, which leaves the command in its slot: a disk that refuses
- * IDENTIFY while it starts is asked again at the next look, and each look would
- * else wait the whole time with interrupts off. A failure recovers nothing,
- * unlike a polled command's, whose recovery may be what called. Returns 1 for
- * the same disk, or for any while bring-up has identified none, 0 for another,
- * and -1 for no good answer.
- */
-static int ahci_same_disk(struct ahci_disk *d)
+/** Ask the device of `d`'s port, whose engine has just started with nothing in
+ * flight, which disk it is: send IDENTIFY, its answer to go to `logbuf`, and
+ * leave it out (`asked`). One that cannot be built counts as refused. */
+static void ahci_ask(struct ahci_disk *d)
 {
-    volatile ahci_cmd_header_t *hdr = (volatile ahci_cmd_header_t *)d->cmdlist;
+    if (!d->asked_at) {
+        d->asked_at = rtc_ticks_now();
+    }
+    d->asked = AHCI_ASK_REFUSED;
+    if (ahci_build_command(d, ATA_IDENTIFY, 0, 0, d->logbuf, BLOCK_SECTOR_SIZE, 0) == 0) {
+        d->asked = AHCI_ASK_OUT;
+        block_count_command();
+        ahci_write32(ahci_port_off(d->port, AHCI_PxCI), 1u << AHCI_SLOT);
+    }
+}
+
+/**
+ * Compare the serial number and model that `d`'s device answered to `ahci_ask`
+ * with those the port was brought up with, as Linux's `ata_dev_same_device`
+ * does after a reset (drivers/ata/libata-core.c), since another disk may be on
+ * the cable by then. A fatal error leaves the command in its slot, and ends it.
+ * Returns 1 for the same disk, or for any while bring-up has identified none, 0
+ * for another, -1 for a refusal or no good answer, and -2 for none yet.
+ */
+static int ahci_same_disk(const struct ahci_disk *d)
+{
+    const volatile ahci_cmd_header_t *hdr = (const volatile ahci_cmd_header_t *)d->cmdlist;
     /* `logbuf` is aligned to four bytes. */
     const volatile uint16_t *w = (const volatile uint16_t *)(const volatile void *)d->logbuf;
-    uint32_t ci_off = ahci_port_off(d->port, AHCI_PxCI);
-    uint32_t is_off = ahci_port_off(d->port, AHCI_PxIS);
-    uint32_t spin = AHCI_IDENT_STEPS, i;
+    uint32_t i;
 
-    if (ahci_build_command(d, ATA_IDENTIFY, 0, 0, d->logbuf, BLOCK_SECTOR_SIZE, 0) != 0) {
+    if (d->asked == AHCI_ASK_REFUSED) {
         return -1;
     }
-    block_count_command();
-    ahci_write32(ci_off, 1u << AHCI_SLOT);
-    while (ahci_read32(ci_off) & (1u << AHCI_SLOT)) {
-        if (--spin == 0 ||
-            (spin % AHCI_FATAL_EVERY == 0 && (ahci_read32(is_off) & AHCI_PxIS_FATAL))) {
-            return -1;
-        }
-        ahci_poll_step();
+    if (ahci_read32(ahci_port_off(d->port, AHCI_PxCI)) & (1u << AHCI_SLOT)) {
+        return (ahci_read32(ahci_port_off(d->port, AHCI_PxIS)) & AHCI_PxIS_FATAL) ? -1 : -2;
     }
     if ((ahci_read32(ahci_port_off(d->port, AHCI_PxTFD)) & (AHCI_PxTFD_ERR | AHCI_PxTFD_DF)) ||
         hdr->prdbc != BLOCK_SECTOR_SIZE) {
@@ -1593,18 +1619,22 @@ static void ahci_port_end(struct ahci_disk *d)
 {
     ahci_write32(ahci_port_off(d->port, AHCI_PxIE), 0);
     d->down = 0;
+    d->asked = 0;
     d->dead = 1;
 }
 
 /**
  * Whether `d`'s port has no reset to come back from, looked for now when it is
- * `down`: once the device is there (`ahci_port_back`) the engine is started,
- * and the device must be the disk the port was brought up with
- * (`ahci_same_disk`). A port with another disk on it is `dead`, so that nothing
- * meant for the first is written to the second; one whose device gives no
- * answer stays `down`, its engine stopped. Returns 0 while the port is `down`,
- * else 1, which a `dead` port is given too. Under the port's lock or a polled
- * claim; every wait is bounded, so it is safe with interrupts off.
+ * `down`: once the device is there (`ahci_port_back`) the engine is started and
+ * the device asked which disk it is (`ahci_ask`), and it must be the one the
+ * port was brought up with (`ahci_same_disk`). The look does not wait: the
+ * question stays out until a later look finds its answer or the link is reset
+ * again. A port with another disk on it is `dead`, so that nothing meant for
+ * the first is written to the second. Returns 0 while the port is `down`, -1
+ * when the device has just refused to say, which leaves the port `down` with
+ * its engine stopped, to be asked again at the next look, and else 1, which a
+ * `dead` port is given too. Under the port's lock or a polled claim, also with
+ * interrupts off.
  */
 static int ahci_port_up(struct ahci_disk *d)
 {
@@ -1613,11 +1643,18 @@ static int ahci_port_up(struct ahci_disk *d)
     if (!d->down) {
         return 1;
     }
-    if (!ahci_port_back(d)) {
+    if (!d->asked) {
+        if (!ahci_port_back(d)) {
+            return 0;
+        }
+        ahci_engine_start(d);
+        ahci_ask(d);
+    }
+    same = ahci_same_disk(d);
+    if (same == -2) {
         return 0;
     }
-    ahci_engine_start(d);
-    same = ahci_same_disk(d);
+    d->asked = 0;
     if (same > 0) {
         ahci_acknowledge(d);
         d->down = 0;
@@ -1630,30 +1667,35 @@ static int ahci_port_up(struct ahci_disk *d)
         return 1;
     }
     ahci_acknowledge(d);
-    return 0;
+    return -1;
 }
 
-/** Wait for `d`'s port to come back from a reset, for `*steps` at most, of
- * which at least one is left, and look at the device once it is there
- * (`ahci_port_up`). Returns 0, or -1 with the port `down` or `dead`. */
+/** Wait for `d`'s port to come back from a reset and its device to say which
+ * disk it is, for `*steps` at most, of which at least one is left
+ * (`ahci_port_up`). A refusal ends the wait. Returns 0, or -1 with the port
+ * `down` or `dead`. */
 static int ahci_port_wait(struct ahci_disk *d, uint32_t *steps)
 {
-    while (d->down && *steps > 1u && !ahci_port_back(d)) {
+    int up = ahci_port_up(d);
+
+    while (up == 0 && *steps > 1u) {
         --*steps;
         ahci_poll_step();
+        up = ahci_port_up(d);
     }
-    return ahci_port_up(d) && !d->dead ? 0 : -1;
+    return up > 0 && !d->dead ? 0 : -1;
 }
 
 /**
  * Reset the link of `d`'s port at run time, its command engine stopped, so that
  * the device holds no command: COMRESET for 2 ms, then `AHCI_LINK_STEPS` for
- * the link and the device's signature (`ahci_port_wait`). This is the hard
- * reset libata's error handler gives a link whose error it cannot pin on one
- * command (`ata_eh_reset`, drivers/ata/libata-eh.c). Returns 0 with the engine
- * started, or -1 with the port `down`, or `dead` when another disk answers. The
- * status the wait left is cleared, so that a signature that comes later
- * interrupts. Under the port's lock or a polled claim, with interrupts off.
+ * the link, the device's signature and its IDENTIFY answer (`ahci_port_wait`).
+ * This is the hard reset libata's error handler gives a link whose error it
+ * cannot pin on one command (`ata_eh_reset`, drivers/ata/libata-eh.c). Returns
+ * 0 with the engine started, or -1 with the port `down`, or `dead` when another
+ * disk answers. The status the wait left is cleared, so that a signature that
+ * comes later interrupts. Under the port's lock or a polled claim, with
+ * interrupts off.
  */
 static int ahci_link_reset(struct ahci_disk *d)
 {
@@ -1662,6 +1704,8 @@ static int ahci_link_reset(struct ahci_disk *d)
     uint32_t steps = AHCI_LINK_STEPS, spin;
 
     d->down = 1;
+    d->asked = 0;
+    d->asked_at = 0;
     ahci_write32(sctl_off, sctl | AHCI_SCTL_DET_INIT);
     /* COMRESET is held for at least a millisecond. */
     for (spin = 0; spin < 200u; spin++) {
@@ -1875,6 +1919,11 @@ static int ahci_command_claimed(struct ahci_disk *d, uint8_t command, uint64_t l
     int rc;
 
     if (ahci_port_wait(d, &steps) != 0) {
+        if (d->asked && !d->dev.late) {
+            /* No `ahci_late` resets this port: the next command asks anew. */
+            d->asked = AHCI_ASK_REFUSED;
+            (void)ahci_port_up(d);
+        }
         return -EIO;
     }
     if (ahci_build_command(d, command, lba, count, buf, bytes, write) != 0) {
@@ -2322,14 +2371,22 @@ static void ahci_finish_active(struct ahci_disk *d, int irq, uint32_t is)
     block_request_complete(r, d->active_generation, rc);
 }
 
+/** Have the device of `d`'s port, which is `down`, looked for again: at the
+ * next tick once it was asked which disk it is, since the answer need not
+ * interrupt, and else after `AHCI_LOOK_TICKS`. */
+static void ahci_look_again(const struct ahci_disk *d)
+{
+    svc_timer_in(&ahci_look_timer, d->asked ? 1u : AHCI_LOOK_TICKS);
+}
+
 /**
  * Start queued requests, oldest first, while no polled command has claimed
  * the port: the head as a queued command while a tag is free and it shares no
  * sector with a write in flight (`ahci_overlaps`), or alone once nothing runs;
  * until the head must wait, or none is left. All of them wait while the port is
- * `down`, for which it is looked at first, and again after `AHCI_LOOK_TICKS`
- * (`ahci_look_run`). A request whose command cannot be built, and each one of a
- * port that is `dead`, is completed with `-EIO`.
+ * `down`, for which it is looked at first, and again a little later
+ * (`ahci_look_again`). A request whose command cannot be built, and each one of
+ * a port that is `dead`, is completed with `-EIO`.
  *
  * The port's lock is held across the whole of it. Taking a request off the
  * queue makes it the active one before its command is issued, and an
@@ -2343,8 +2400,8 @@ static void ahci_start_next(struct ahci_disk *d)
     if (d->active || d->polling || !d->queue_head) {
         return;
     }
-    if (!ahci_port_up(d)) {
-        svc_timer_in(&ahci_look_timer, AHCI_LOOK_TICKS);
+    if (ahci_port_up(d) <= 0) {
+        ahci_look_again(d);
         return;
     }
     while (!d->active && !d->polling && d->queue_head) {
@@ -2520,7 +2577,7 @@ static int ahci_flush_submit(block_device_t *device, struct block_request *r)
  * Linux's `ahci_handle_port_interrupt` completes them first
  * (libahci.c:1921-1932). A fatal error with the command that runs alone
  * still in the slot recovers the port and fails the request. A port that is
- * `down` has nothing in flight, and its interrupt may be the device's
+ * `down` has no request in flight, and its interrupt may be the device's
  * signature, so its queue is looked at; the interrupt of one that is `dead`,
  * taken before it was, ends nothing. A port a polled command has claimed is
  * left to its caller.
@@ -2541,6 +2598,7 @@ static int ahci_port_interrupt(struct ahci_disk *d)
     }
     ahci_write32(is_off, is);
     if (d->down || d->dead) {
+        ahci_note_refusal(d, is);
         ahci_start_next(d);
         return 1;
     }
@@ -2621,6 +2679,17 @@ static int ahci_out_long(const struct ahci_disk *d)
     return 0;
 }
 
+/** Whether the device of `d`'s port, which is `down`, has had its time since
+ * the last reset: `AHCI_AWAY_TICKS` to come back, and `AHCI_ASK_TICKS` from the
+ * first question on to say which disk it is. Under the port's lock. */
+static int ahci_away_long(const struct ahci_disk *d)
+{
+    uint64_t now = rtc_ticks_now();
+
+    return now - d->reset_at >= AHCI_AWAY_TICKS &&
+           (!d->asked_at || now - d->asked_at >= AHCI_ASK_TICKS);
+}
+
 /** Take the request `r`, of generation `generation`, back from `d`'s device,
  * which holds its command no more: it runs again at the head of the queue, or
  * ends with `EIO` when it had run twice. Returns 1 when it runs again. Under
@@ -2695,13 +2764,12 @@ static void ahci_start_over(struct ahci_disk *d)
  * The device's `late`: a request has waited a period. What an interrupt that
  * never came would have done is done first (`ahci_port_interrupt`), and only
  * then is the port reset, when a command has been out too long
- * (`ahci_out_long`) or the device has been away for `AHCI_AWAY_TICKS` since the
- * last reset, whichever of its requests the period is of. A port that is `down`
- * is looked at once and once more after a reset, since each look at a device
- * that is silent may take five seconds. A port that a polled command has
- * claimed is its caller's to recover. Returns whether the port was reset and is
- * still in use: now, or for a polled caller whose drain took back the command
- * that runs or is the next to, when its request has not had its periods again.
+ * (`ahci_out_long`) or the device has been away too long since the last reset
+ * (`ahci_away_long`), whichever of its requests the period is of. A port that a
+ * polled command has claimed is its caller's to recover. Returns whether the
+ * port was reset and is still in use: now, or for a polled caller whose drain
+ * took back the command that runs or is the next to, when its request has not
+ * had its periods again.
  */
 static int ahci_late(block_device_t *device)
 {
@@ -2715,13 +2783,12 @@ static int ahci_late(block_device_t *device)
             (void)ahci_port_interrupt(d);
             ahci_write32(AHCI_IS, 1u << d->port);
         }
-        reset =
-            ahci_port_up(d) ? ahci_out_long(d) : rtc_ticks_now() - d->reset_at >= AHCI_AWAY_TICKS;
+        reset = ahci_port_up(d) > 0 ? ahci_out_long(d) : ahci_away_long(d);
         if (reset) {
             ahci_start_over(d);
         }
         if (d->down) {
-            svc_timer_in(&ahci_look_timer, AHCI_LOOK_TICKS);
+            ahci_look_again(d);
         } else {
             ahci_start_next(d);
         }
@@ -3099,6 +3166,7 @@ int ahci_init(void)
         d->polling = 0;
         d->dead = 0;
         d->down = 0;
+        d->asked = 0;
         d->resets = 0;
         d->active = 0;
         d->queue_head = d->queue_tail = 0;

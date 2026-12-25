@@ -2724,11 +2724,11 @@ static void late_return_rows(void)
           completed == 2 && last_completed == &next && last_status == 0 && !d->queue_head);
 }
 
-/** A COMRESET after which the device needs three seconds for a command. */
-static void device_slow(void)
+/** A COMRESET after which the device is back at once and answers no command. */
+static void device_mute(void)
 {
-    command_completes = 1;
-    complete_after = 300000;
+    command_completes = 0;
+    fatal_status = 0;
 }
 
 /** A COMRESET after which the device refuses commands for now. */
@@ -2737,38 +2737,74 @@ static void device_refuses(void)
     fatal_status = 2;
 }
 
-/**
- * Check a device that is back after a reset and is slow to say which disk it
- * is: an IDENTIFY answered after three seconds is waited for, and the write
- * runs again. One the device refuses, as a disk may that still starts, is left
- * at once, not waited for with interrupts off, and the look that finds it
- * accepted sends the write again, with no reset more.
- */
-static void late_identify_rows(void)
+/** The device answers the IDENTIFY in its slot, which raises no interrupt that
+ *  the driver takes, and every command after it. */
+static void identify_answered(void)
+{
+    reg[P0 + P_CI] = 0;
+    reg[P0 + P_TFD] = 0x50;
+    ((volatile ahci_cmd_header_t *)ahci_disks[0].cmdlist)->prdbc = 512;
+    command_completes = 1;
+}
+
+/** Port 0 with its link just reset under a write that had no answer for 90 s,
+ *  `comreset` saying what its device does then; NULL when it does not start. */
+static struct ahci_disk *asked_port(void (*comreset)(void))
 {
     struct ahci_disk *d = silent_port(1);
 
     if (!d) {
-        return;
+        return NULL;
     }
-    on_comreset = device_slow;
+    d->dev.late = ahci_late;
+    on_comreset = comreset;
     late_submit(d, 0);
     ticks_now += 90 * TICK_HZ;
-    CHECK("a device is given three seconds to say which it is, and the write runs again",
-          late_period(d, 3) == 1 && p0_resets == 1 && !d->down && d->active == &active_request);
-    d->active = 0;
+    ci_reads = delays = 0;
+    look_in = 0;
+    CHECK("the reset leaves the write of a device that does not say which it is to wait",
+          late_period(d, 3) == 1 && p0_resets == 1 && d->down && !d->active && completed == 0);
+    return d;
+}
 
-    d = silent_port(1);
+/**
+ * Check a device that is back after a reset and is slow to say which disk it
+ * is. The reset waits for it for a second and leaves IDENTIFY in its slot; a
+ * look at each tick finds the answer whenever it comes, with none of them
+ * waiting, and the write runs again. One the device refuses, as a disk may that
+ * still starts, is left at once, and the look a second later that finds it
+ * accepted sends the write again, with no reset more.
+ */
+static void late_identify_rows(void)
+{
+    struct ahci_disk *d = asked_port(device_mute);
+    unsigned i;
+
     if (!d) {
         return;
     }
-    on_comreset = device_refuses;
-    late_submit(d, 0);
-    ticks_now += 90 * TICK_HZ;
-    ci_reads = 0;
+    CHECK("a device has a second to say which it is, and the question stays out",
+          delays <= AHCI_LINK_STEPS + 200u && look_in == 1 && reg[P0 + P_CI] == 1u &&
+              d->cmdtable[0][2] == ATA_IDENTIFY);
+    issued = delays = 0;
+    for (i = 0; i < 20u * TICK_HZ && delays == 0; i++) {
+        ticks_now++;
+        ahci_look_run();
+    }
+    CHECK("no look waits for the answer or asks again",
+          delays == 0 && issued == 0 && look_in == 1 && d->down && p0_resets == 1);
+    identify_answered();
+    ahci_look_run();
+    CHECK("the look that finds it, 20 seconds on, sends the write again, with no reset more",
+          !d->down && d->active == &active_request && p0_resets == 1 && completed == 0);
+    d->active = 0;
+
+    d = asked_port(device_refuses);
+    if (!d) {
+        return;
+    }
     CHECK("one that refuses to say it is left at once",
-          late_period(d, 3) == 1 && p0_resets == 1 && d->down && ci_reads < 100u &&
-              look_in == TICK_HZ && !(reg[P0 + P_CMD] & CMD_ST));
+          ci_reads < 100u && look_in == TICK_HZ && !(reg[P0 + P_CMD] & CMD_ST));
     fatal_status = 0;
     command_completes = 1;
     reg[P0 + P_TFD] = 0x50;
@@ -2777,6 +2813,131 @@ static void late_identify_rows(void)
           !d->down && d->active == &active_request && p0_resets == 1 && completed == 0 &&
               busy_starts == 0);
     d->active = 0;
+}
+
+/**
+ * Check a refusal that comes once the question was left out. Its status is lost
+ * to the interrupt, or to a clearing of the status, and the command stays in
+ * its slot: the device is asked again a second later all the same.
+ */
+static void late_refusal_rows(void)
+{
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        struct ahci_disk *d = asked_port(device_mute);
+
+        if (!d) {
+            return;
+        }
+        reg[P0 + P_TFD] = 0x41;
+        reg[P0 + P_IS] |= AHCI_PxIS_TFES;
+        reg[R_IS] |= 1u;
+        if (i == 0) {
+            ahci_handler(0);
+        } else {
+            ahci_acknowledge(d);
+            ahci_look_run();
+        }
+        CHECK("a refusal that comes later stops the engine, and the next look is a second on",
+              d->down && !d->asked && !(reg[P0 + P_CMD] & CMD_ST) && look_in == TICK_HZ &&
+                  p0_resets == 1);
+        command_completes = 1;
+        reg[P0 + P_TFD] = 0x50;
+        ahci_look_run();
+        CHECK("which asks again and sends the write",
+              !d->down && d->active == &active_request && p0_resets == 1 && completed == 0);
+        d->active = 0;
+    }
+}
+
+/**
+ * Check the end of a device that never says which it is, silent or refusing:
+ * its link is reset at each period and it is asked anew, and the third reset
+ * gives the port up, its write ended with EIO. The interrupts are off for a
+ * second at each reset and in no look between. One that came back just before a
+ * period keeps its link, since a reset would begin its start anew, and has it
+ * reset at a period five seconds later.
+ */
+static void late_mute_rows(void)
+{
+    struct ahci_disk *d;
+    int refuses;
+    unsigned i, s;
+
+    for (refuses = 0; refuses < 2; refuses++) {
+        d = asked_port(refuses ? device_refuses : device_mute);
+        if (!d) {
+            return;
+        }
+        for (i = 2; i <= 3; i++) {
+            for (s = 0; s < 30; s++) {
+                ticks_now += TICK_HZ;
+                ahci_look_run();
+            }
+            issued = 0;
+            (void)late_period(d, 2u + i);
+            CHECK("each period resets the link, and the device is asked anew",
+                  p0_resets == i && issued != 0);
+        }
+        CHECK("the third gives the port up, and the write ends with EIO",
+              d->dead && completed == 1 && last_status == -EIO && !d->queue_head);
+        CHECK("with a second of waiting at each reset and none between",
+              delays <= 3u * (AHCI_LINK_STEPS + 200u));
+        d->dead = d->resets = 0;
+    }
+
+    d = silent_port(1);
+    if (!d) {
+        return;
+    }
+    d->dev.late = ahci_late;
+    on_comreset = device_mute;
+    link_comes_up = 0;
+    late_submit(d, 0);
+    ticks_now += 90 * TICK_HZ;
+    (void)late_period(d, 3);
+    active_request.renewed = 1;
+    link_comes_up = 1;
+    reg[P0 + P_SSTS] = 0x123;
+    reg[P0 + P_TFD] = 0x50;
+    ticks_now += 30 * TICK_HZ;
+    CHECK("a device that a period finds back is asked, and its link not reset",
+          late_period(d, 4) == 0 && p0_resets == 1 && reg[P0 + P_CI] == 1u && look_in == 1);
+    ticks_now += 5 * TICK_HZ;
+    CHECK("five seconds later a period resets it", late_period(d, 5) == 1 && p0_resets == 2);
+    identify_answered();
+    ahci_look_run();
+    CHECK("and its answer then sends the write again",
+          !d->down && d->active == &active_request && completed == 0);
+    d->active = 0;
+    d->resets = 0;
+}
+
+/**
+ * Check a port with no `late`, whose driver polls every command: one that finds
+ * the question unanswered to the end of its bound fails and takes it back, and
+ * the next one asks anew and runs.
+ */
+static void polled_identify_rows(void)
+{
+    static uint8_t buf[512];
+    struct ahci_disk *d = silent_port(1);
+
+    if (!d) {
+        return;
+    }
+    d->dev.late = 0;
+    on_comreset = device_mute;
+    (void)ahci_run_command(d, ATA_READ_DMA_EXT, 0, 1, buf, sizeof(buf), 0);
+    delays = 0;
+    CHECK("a polled command waits for the answer within its bound and fails",
+          ahci_run_command(d, ATA_READ_DMA_EXT, 0, 1, buf, sizeof(buf), 0) == -EIO && d->down &&
+              delays == AHCI_CMD_STEPS - 1u && p0_resets == 1);
+    command_completes = 1;
+    CHECK("and the next one asks anew and runs",
+          ahci_run_command(d, ATA_READ_DMA_EXT, 0, 1, buf, sizeof(buf), 0) == 0 && !d->down &&
+              p0_resets == 1);
 }
 
 /**
@@ -3078,6 +3239,9 @@ static void interrupt_rows(void)
     late_away_rows();
     late_return_rows();
     late_identify_rows();
+    late_refusal_rows();
+    late_mute_rows();
+    polled_identify_rows();
     late_jump_rows();
     drain_slow_rows();
     drain_stuck_rows();
