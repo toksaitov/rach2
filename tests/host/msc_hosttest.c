@@ -112,6 +112,7 @@ static struct {
     int residue;         /* a residue this many bytes on the next command */
     int vanish_at;       /* the stage at which the device stops answering */
     int sense_key;       /* what the next REQUEST SENSE answers with, or 0 */
+    int sense_asc;       /* and its additional sense code */
     int failed;          /* a command failed and its sense is owed */
     int senses;          /* REQUEST SENSE commands seen */
     uint32_t last_tag;   /* the tag of the last wrapper taken */
@@ -489,6 +490,7 @@ static void scsi_data_in(unsigned char *buffer, uint32_t length)
             buffer[12] = 0x3A; /* medium not present */
         } else if (dev.sense_key != 0) {
             buffer[2] = (unsigned char)dev.sense_key;
+            buffer[12] = (unsigned char)dev.sense_asc;
         } else if (dev.sync_illegal && dev.failed) {
             buffer[2] = 0x05; /* illegal request: no cache to synchronize */
             buffer[12] = 0x20;
@@ -533,10 +535,11 @@ static void scsi_data_in(unsigned char *buffer, uint32_t length)
 }
 
 /** Take the data stage of the command in flight, `length` bytes, from
- * `buffer`: a WRITE(10) is written to the medium. */
+ * `buffer`: a WRITE(10) is written to the medium, unless its status will be a
+ * failure. */
 static void scsi_data_out(const unsigned char *buffer, uint32_t length)
 {
-    if (cmd.cdb[0] == 0x2A) { /* WRITE(10) */
+    if (cmd.cdb[0] == 0x2A && dev.fail_next_data == 0) { /* WRITE(10) */
         uint32_t lba = rd32_be(&cmd.cdb[2]);
         uint32_t n = length / SECTOR;
         uint32_t i;
@@ -1191,6 +1194,113 @@ static void initialization_deadline(void)
     CHECK("interrupt pumps do not consume elapsed time", msc_ready(0) && drops == 0);
 }
 
+/** Give unit `lun` of the first stick the request `r`, a flush or not, and make
+ * passes until it is answered: its status, or 1 when it never is. */
+static int served(int lun, struct block_request *r, int flush)
+{
+    block_device_t *device = msc_lun_device(0, lun);
+    int i, rc = flush ? device->flush(device, r) : device->submit(device, r);
+
+    block.completions = 0;
+    if (rc != 0) {
+        return rc;
+    }
+    for (i = 0; i < 40 && block.completions == 0; i++) {
+        pump(1);
+    }
+    return block.completions == 1 ? block.last_status : 1;
+}
+
+/** Write a sector of `fill` at `lba` of unit `lun`, whose first `fails` tries
+ * end with the UNIT ATTENTION of additional code `asc`: the status. */
+static int write_after(int lun, uint32_t lba, int fill, int fails, int asc)
+{
+    static unsigned char page[SECTOR];
+    int i;
+
+    for (i = 0; i < SECTOR; i++) {
+        page[i] = (unsigned char)fill;
+    }
+    dev.fail_next_data = fails;
+    dev.sense_key = 0x06;
+    dev.sense_asc = asc;
+    return served(lun, make_request(1, lba, 1, page), 0);
+}
+
+/** Attach a stick of `units` units and bring it up. */
+static void attach_units(int units)
+{
+    model_reset();
+    dev.max_lun = units - 1;
+    CHECK("a stick is taken", msc_attach(0, 1, 0, EP_IN, EP_OUT) == 0);
+    CHECK("and comes up", run_until_settled(200));
+}
+
+/**
+ * A card changed in a reader, which says so once, by the UNIT ATTENTION of the
+ * next command. A write sent again would go over the new card's volume, so the
+ * unit serves nothing more.
+ */
+static void changed_medium_rows(void)
+{
+    unsigned char was;
+
+    attach_units(1);
+    was = dev.medium[7 * SECTOR];
+    CHECK("a write to a card that was changed fails",
+          write_after(0, 7, was ^ 0xFF, 1, 0x28) == -EIO);
+    CHECK("and does not reach the new card", dev.medium[7 * SECTOR] == was);
+    CHECK("and the reader's port is enumerated again", drops == 1);
+    CHECK("and nothing more is written", write_after(0, 7, was ^ 0xFF, 0, 0) == -EIO);
+    CHECK("to the new card", dev.medium[7 * SECTOR] == was);
+
+    attach_units(2);
+    CHECK("a write to the changed card of one unit of two fails",
+          write_after(1, 7, 0x5A, 1, 0x28) == -EIO);
+    CHECK("and so does the next to it", write_after(1, 7, 0x5A, 0, 0) == -EIO);
+    CHECK("and the other unit goes on",
+          write_after(0, 9, 0x5C, 0, 0) == 0 && dev.medium[9 * SECTOR] == 0x5C && drops == 0);
+}
+
+/** A read answered with a UNIT ATTENTION that says no more is sent once
+ * again, and fails with a second one. */
+static void unit_attention_rows(void)
+{
+    static unsigned char page[SECTOR];
+
+    model_reset();
+    CHECK("a stick is taken", msc_attach(0, 1, 0, EP_IN, EP_OUT) == 0);
+    CHECK("and comes up", run_until_settled(200));
+    {
+        struct block_request *r = make_request(0, 3, 1, page);
+        int i;
+
+        for (i = 0; i < SECTOR; i++) {
+            page[i] = 0;
+        }
+        block.completions = 0;
+        dev.fail_next_data = 1;
+        dev.sense_key = 0x06; /* unit attention */
+        CHECK("a read is taken", msc_block_device(0)->submit(msc_block_device(0), r) == 0);
+        for (i = 0; i < 40 && block.completions == 0; i++) {
+            pump(1);
+        }
+        CHECK("a read answered with a unit attention is sent again and succeeds",
+              block.completions == 1 && block.last_status == 0);
+        CHECK("with the sector from the second attempt",
+              page[5] == dev.medium[3 * SECTOR + 5] && dev.senses == 1);
+        block.completions = 0;
+        dev.fail_next_data = 2;
+        r = make_request(0, 0, 1, page);
+        CHECK("a read is taken", msc_block_device(0)->submit(msc_block_device(0), r) == 0);
+        for (i = 0; i < 40 && block.completions == 0; i++) {
+            pump(1);
+        }
+        CHECK("and a unit attention on the second attempt fails it",
+              block.completions == 1 && block.last_status == -EIO && dev.senses == 3);
+    }
+}
+
 /**
  * Run the rows and print the result; return 1 when a row failed.
  *
@@ -1699,37 +1809,8 @@ int main(void)
               block.completions == 1 && block.last_status == -EIO);
         CHECK("after one REQUEST SENSE", dev.senses == 1);
     }
-    model_reset();
-    CHECK("a stick is taken", msc_attach(0, 1, 0, EP_IN, EP_OUT) == 0);
-    CHECK("and comes up", run_until_settled(200));
-    {
-        struct block_request *r = make_request(0, 3, 1, page);
-        int i;
-
-        for (i = 0; i < SECTOR; i++) {
-            page[i] = 0;
-        }
-        block.completions = 0;
-        dev.fail_next_data = 1;
-        dev.sense_key = 0x06; /* unit attention */
-        CHECK("a read is taken", msc_block_device(0)->submit(msc_block_device(0), r) == 0);
-        for (i = 0; i < 40 && block.completions == 0; i++) {
-            pump(1);
-        }
-        CHECK("a read answered with a unit attention is sent again and succeeds",
-              block.completions == 1 && block.last_status == 0);
-        CHECK("with the sector from the second attempt",
-              page[5] == dev.medium[3 * SECTOR + 5] && dev.senses == 1);
-        block.completions = 0;
-        dev.fail_next_data = 2;
-        r = make_request(0, 0, 1, page);
-        CHECK("a read is taken", msc_block_device(0)->submit(msc_block_device(0), r) == 0);
-        for (i = 0; i < 40 && block.completions == 0; i++) {
-            pump(1);
-        }
-        CHECK("and a unit attention on the second attempt fails it",
-              block.completions == 1 && block.last_status == -EIO && dev.senses == 3);
-    }
+    unit_attention_rows();
+    changed_medium_rows();
 
     /* The flush's three answers. */
     model_reset();

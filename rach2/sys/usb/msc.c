@@ -87,6 +87,10 @@
 #define SENSE_ILLEGAL_REQUEST 0x05
 #define SENSE_UNIT_ATTENTION  0x06
 
+/* The additional sense code of a UNIT ATTENTION that this driver acts on
+ * (SPC-4, table 56), in byte 12 of the sense. */
+#define ASC_MEDIUM_CHANGED 0x28 /* another medium may be in the unit */
+
 /* The stages of one command. */
 #define STAGE_IDLE    0
 #define STAGE_CBW     1
@@ -173,6 +177,8 @@ struct msc_lun {
     uint64_t blocks; /* 512-byte blocks */
     uint32_t block_size;
     int write_protect;
+    int lost;        /* its medium is no longer the one it was published with
+                      * (`unit_lost`): every request for it fails */
     char serial[64]; /* the unit's serial page, or empty when it has none */
     block_device_t block;
 };
@@ -1485,6 +1491,64 @@ static void serve_end(struct msc_device *m, int status)
 }
 
 /**
+ * Whether the sense in `scratch`, whose key is UNIT ATTENTION, says that the
+ * medium of the unit served is no longer the one its holders wrote: another one
+ * may be in it.
+ */
+static int medium_lost(const struct msc_device *m)
+{
+    return m->data_moved > 12 && m->scratch[12] == ASC_MEDIUM_CHANGED;
+}
+
+/**
+ * Fail the request being served and serve the unit no more, since its medium is
+ * no longer the one that a mount, the buffer cache and the partition table know
+ * (`medium_lost`): a write sent again would go over another volume. Linux
+ * refuses a removable disk from then on in the same way (`changed`,
+ * scsi_io_completion_action, drivers/scsi/scsi_lib.c). A device with no other
+ * unit in service is handed to the core, whose port reset brings the medium
+ * back as a new disk; one with others keeps them, and this unit returns when
+ * the device is plugged in again.
+ */
+static void unit_lost(struct msc_device *m)
+{
+    klog(KLOG_WARN, "usbdisk", "device %d: lun %d: its medium changed", m->device, m->lun);
+    m->luns[m->lun].lost = 1;
+    serve_end(m, -EIO);
+    if (m->ready_luns == 1) {
+        refuse_to_core(m, "its medium is not the one it was published with");
+    }
+}
+
+/**
+ * Act on the REQUEST SENSE that followed the check condition of the request
+ * being served, which ended with `status`: end the request, or send its command
+ * once more (`step_command_done`).
+ */
+static void sense_done(struct msc_device *m, int status)
+{
+    int key = (status == CSW_GOOD && m->residue == 0) ? (m->scratch[2] & 0x0F) : -1;
+
+    m->sensing = 0;
+    m->sense_key = key < 0 ? 0 : key;
+    if (key == SENSE_ILLEGAL_REQUEST && m->flushing) {
+        serve_end(m, 0);
+        return;
+    }
+    if (status == CSW_GOOD && (m->scratch[2] & 0x0F) == SENSE_UNIT_ATTENTION && medium_lost(m)) {
+        unit_lost(m);
+        return;
+    }
+    if (key == SENSE_UNIT_ATTENTION && !m->retried) {
+        m->retried = 1;
+        if ((m->flushing ? send_synchronize(m) : send_read_write(m, m->request)) == 0) {
+            return;
+        }
+    }
+    serve_end(m, -EIO);
+}
+
+/**
  * Act on a command that has ended, by what it was for: one arm per state of
  * the stick, each setting the state whose command `step_idle` sends next.
  *
@@ -1505,8 +1569,9 @@ static void serve_end(struct msc_device *m, int status)
  * transfer is retired, by REQUEST SENSE, since the stick takes no next command
  * until it has been asked, and the outcome depends on the sense key: ILLEGAL
  * REQUEST for a SYNCHRONIZE CACHE is a stick with no cache and not a failure,
- * UNIT ATTENTION says the stick was reset or its medium changed and the
- * command is sent once more, and anything else fails the request. A request
+ * UNIT ATTENTION says the stick was reset and the command is sent once more,
+ * unless its medium changed (`unit_lost`), and anything else
+ * fails the request. A request
  * is good only when the wrapper says so and the data stage moved every byte,
  * since a wrapper claiming no residue over a short data stage is not a whole
  * read.
@@ -1637,21 +1702,7 @@ static void step_command_done(struct msc_device *m)
             return;
         }
         if (m->sensing) {
-            int key = (status == CSW_GOOD && m->residue == 0) ? (m->scratch[2] & 0x0F) : -1;
-
-            m->sensing = 0;
-            m->sense_key = key < 0 ? 0 : key;
-            if (key == SENSE_ILLEGAL_REQUEST && m->flushing) {
-                serve_end(m, 0);
-                return;
-            }
-            if (key == SENSE_UNIT_ATTENTION && !m->retried) {
-                m->retried = 1;
-                if ((m->flushing ? send_synchronize(m) : send_read_write(m, m->request)) == 0) {
-                    return;
-                }
-            }
-            serve_end(m, -EIO);
+            sense_done(m, status);
             return;
         }
         if (status == CSW_FAILED) {
@@ -1774,7 +1825,7 @@ static int initialization_expired(struct msc_device *m, uint32_t elapsed_ms)
 }
 
 /** Serve the oldest waiting request when the stick is ready, idle and not
- * recovering. */
+ * recovering, or fail it when its unit is `lost`. */
 static void msc_start_next(struct msc_device *m)
 {
     int flush = 0;
@@ -1787,7 +1838,7 @@ static void msc_start_next(struct msc_device *m)
     next = queue_take(m, &flush);
     m->request = next;
     m->flushing = flush;
-    if ((flush ? send_synchronize(m) : send_read_write(m, next)) != 0) {
+    if (m->luns[m->lun].lost || (flush ? send_synchronize(m) : send_read_write(m, next)) != 0) {
         serve_end(m, -EIO);
     }
 }
@@ -1964,7 +2015,7 @@ static int msc_take(block_device_t *device, struct block_request *r, int flush)
     uint32_t flags;
     int rc = 0;
 
-    if (m == 0 || !m->used || m->state != MSC_STATE_READY || !u->present) {
+    if (m == 0 || !m->used || m->state != MSC_STATE_READY || !u->present || u->lost) {
         return -EIO;
     }
     if (!flush && r->write && u->write_protect) {
