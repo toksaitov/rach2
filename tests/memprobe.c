@@ -36,7 +36,8 @@
  * leaked and nothing that survived was changed. It is MemAvailable, which
  * counts the runs the kernel heap keeps mapped for reuse (KReclaimable),
  * and not MemFree, which falls as those fill with the lengths a failed
- * fork or exec freed.
+ * fork or exec freed. It is read once RcuPending is 0, since an exited
+ * child's records go only after a grace period.
  *
  * `memprobe total` prints the MemTotal `/proc/meminfo` reports, in KiB, as
  * `MEMPROBE MemTotal N kB`, for a suite to judge against the machine's size.
@@ -235,10 +236,16 @@ static unsigned long mem_free_kib(void)
     return meminfo_kib("MemFree:");
 }
 
-/** MemAvailable, in KiB: the free memory and what reclaim gives back. */
+/** MemAvailable, in KiB: the free memory and what reclaim gives back, once
+ * the records of the children that are gone have gone too
+ * (`probe_meminfo_settled`). Given `machine=native`, whose other processes
+ * leave such records at any time, and on a kernel that does not count them, it
+ * is read at once. */
 static unsigned long mem_available_kib(void)
 {
-    return meminfo_kib("MemAvailable:");
+    unsigned settled = probe_native() ? 0xFFFFFFFFu : probe_meminfo_settled("MemAvailable:");
+
+    return settled != 0xFFFFFFFFu ? settled : meminfo_kib("MemAvailable:");
 }
 
 /* MemFree, MemAvailable and HeapPages before the mapping, for the record
