@@ -205,4 +205,29 @@ At e914d9e125, by loop d, on a new machine that `make` made in 2.5 min. Only wha
 * A new machine's root image has 208 extents in one leaf, of which the check would ask nothing with or without the repair. So 900 blocks of a reserved file in `/` were written in random order first, over SSH, which made 1,999 extents in 8 leaves where 6 hold them. In recovery `e2fsck -fn` without the repair's `e2fsck.conf` then said `could be narrower. Optimize? no`, and the user's command after it did not. The file had the same contents after the check.
 * `start` took 8.2 s, and the disk was mounted 5 s after the plug.
 
-What is left: E2's steps 4 and 5 and E4, once more, when #7018 or #7019 is on the branch.
+### Round 3, 2026-12-25, 13:15 to 13:26
+
+At 31b09c1ae1, by loop d, on a new machine that `make` made in 2.2 min, once several writes at once (#7018) and the blocks taken ahead (#7019) were on the branch. E2's steps 4 and 5 and E4 were done again, with the installation of Geany before them, and all of it passed. No saved file was lost or changed.
+
+| Step | Result |
+|---|---|
+| E2, step 4 | passed: the folder was made, renamed and shown at once, and `saved.txt` was moved into it and read there |
+| E2, step 5 | passed: the copy of `~/user-test` is the same as the folder, and so it is after `text.utf8` came back from the Trash |
+| E4, steps 1 to 3 | passed: the plug was pulled 0.6 s after Ctrl+V. `before.txt` and `saved.txt` were whole, nothing of the copy was there, and Linux found 3006 of 3006 files on the USB disk and `e2fsck -fn` ended with status 0 |
+| E4, step 4 | passed: the plug was pulled when Nix counted 16 of 26 packages as copied. The second try found 4 of them and fetched the other 22, GIMP opened, and all 225 paths of the account's profile have the contents that Nix has on record |
+
+| Time | Plan | Round 1 | Round 3 |
+|---|---:|---:|---:|
+| `start` before E2 | 9 s | 9.8 s | 8.3 s |
+| `start` after each cut of E4 | 9 s | 8.4, 8.4, 15.6 s | 8.2, 8.7, 8.8 s |
+| the name and the password typed, to the panel | | 2.2 s | 2.6 s |
+| Geany installed | 20 s | 16 s | 13 s |
+| GIMP installed at the second try | 35 s | 18 s | 22 s |
+
+* The same copy, done again and left to end, took 0.8 s from its first name, so the first cut fell inside it. Its 3,000 notes and the film had the contents that Linux gave them, and still had them after the two cuts that followed.
+* The 12 packages that Nix had counted and the machine had lost were younger than the five seconds that the plan allows: Nix registered the first of the 26 at 13:24:44, those of that second were kept, and the plug was pulled at 13:24:47.7.
+* The plug was pulled three times and not twice. The first cut of step 4 came 1.9 s after the command, while it still counted, by the tester's mistake, and the step was done again.
+* The start after the cut in the installation replayed 1,012 transactions, 7,803 blocks, on the data partition, and the volume was mounted 0.33 s after the kernel's start.
+* What reached the branch after 31b09c1ae1 was not in this round.
+
+Nothing is left of this half of the test.
