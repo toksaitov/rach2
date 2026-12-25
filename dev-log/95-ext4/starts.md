@@ -1,6 +1,6 @@
 # The starts of the installed system on ext4
 
-Taken on 2026-12-25 on the testing PC in QEMU with KVM, by [`starts/starts.sh`](starts/starts.sh): 4 processors, 8 GiB, a disk in memory that moves 500 MB a second and takes 1 ms for a flush. The system is the installed one with Firefox, VS Code and IDEA. In each round it boots once, the account `test` logs in for its first time, and each program starts once, so that every start finds an empty cache.
+Taken on 2026-12-25 on the testing PC in QEMU with KVM, by [`starts/starts.sh`](starts/starts.sh): 4 processors, 8 GiB, a disk in memory that moves 500 MB a second and takes 1 ms for a flush. The system is the installed one with Firefox, VS Code and IDEA, and in a second set of rounds with Chromium and Blender. In each round it boots once, the account `test` logs in for its first time, and each program starts once, so that every start finds an empty cache.
 
 **The system starts faster on ext4, and no program starts slower.** From the kernel's start it is up in 4.25 s instead of 5.57, and a round writes 8.6 MiB instead of 22.6. No start waits for a flush in a way that shows.
 
@@ -22,6 +22,22 @@ One kernel, 75baaeb528, three rounds on each disk. On the ext4 disk both `/data`
 * **The gain of the boot lies before systemd,** while NixOS's activation sets up `/etc`. On ext2 its many small changes go to the disk in order, some 1,700 writes in a boot; on ext4 they go into the journal together, 260 writes. From systemd's first step on, the row `boot`, ext4 took 0.3 s more at the middle, within the range of ext2.
 * **The first login writes 12.5 MiB on ext2,** of which 8 are the zeros of the account's new journal file. On ext4 `fallocate` marks those blocks unwritten.
 * **The outer `fsync` was the plan's suspect.** Its cost does not show. On ext4, earlier the same day, the boot took 3.06 to 4.07 s with a flush that takes no time, and in turn with it 3.13 to 3.67 s with one of 1 ms, four boots each. Twelve warm starts of Firefox each took 1.26 and 1.22 s at the middle.
+
+## Chromium and Blender
+
+The kernel is eb7b67a665, three rounds on each disk in turn. Chromium is the GNU root's, which the installed system runs from partition 3, and that partition is of the disk's type too. It has the 1.9 GiB of the GNU root that Chromium needs. Blender draws by the processor here.
+
+| | ext2 | ext4 |
+|---|---:|---:|
+| boot, from the kernel's start | 6.27 (6.10 to 6.61) | 4.70 (4.67 to 5.18) |
+| boot | 3.44 (3.44 to 3.71); 9217 reads in 97 ms, 1674 writes, 7.2 MiB | 3.55 (3.52 to 4.07); 8410 reads in 131 ms, 271 writes, 2.8 MiB |
+| login | 1.37 (1.09 to 1.43); 3353 reads in 41 ms, 394 writes, 12.4 MiB | 1.38 (1.36 to 1.41); 2823 reads in 40 ms, 191 writes, 2.1 MiB |
+| chromium | 1.55 (1.04 to 1.58); 5876 reads in 90 ms, 233 writes, 4.8 MiB | 1.34 (1.20 to 1.40); 5291 reads in 47 ms, 110 writes, 1.0 MiB |
+| blender | 1.87 (1.81 to 2.05); 3518 reads in 7 ms, 0 writes, 0.0 MiB | 1.75 (1.65 to 1.79); 3141 reads in 8 ms, 0 writes, 0.0 MiB |
+
+* **Neither starts slower on ext4.** Chromium's fastest start of the six was one on ext2, 1.04 s; the other two there took 1.55 and 1.58.
+* **Chromium writes a fifth as much,** 1.0 MiB instead of 4.8, while it opens its profile.
+* **Its first start, with a new profile,** took 1.92 s on ext4 and 2.13 on ext2, and Blender's 3.60 and 3.78, once each.
 
 ## This kernel and the last release's
 
@@ -48,4 +64,4 @@ The root image was made with holes, and a write into a hole needs a block of `/d
 
 ## Again
 
-`python3 -I tests/fixtures/user-test/disk.py DIR` makes the ext4 disk. For the ext2 one, `main` in it gives `build_disk` the type `ext2`, and `debugfs -w -R "fallocate /nixos/root.ext2 0 1048575"` on the data partition gives the image its blocks. Then `starts.sh prepare` and `starts.sh turns`, whose head says the rest, and `table.py` for the table. A round takes 50 s.
+`python3 -I tests/fixtures/user-test/disk.py DIR` makes the ext4 disk. For the ext2 one, `main` in it gives `build_disk` the type `ext2`, and `debugfs -w -R "fallocate /nixos/root.ext2 0 1048575"` on the data partition gives the image its blocks. Then `starts.sh prepare` and `starts.sh turns`, whose head says the rest, and `table.py` for the table. A round takes 50 s. For Chromium and Blender, `PROGRAMS="chromium blender"` goes before both, partition 3 of the disk is made 3 GiB (`RACH2_DISK_EXT2_MB` in `disk.py`'s `menu`), and once the system is installed a volume of the GNU root is written over it, or of its part: `/bin`, `/etc`, `/lib`, `/lib64`, `/sbin`, `/var`, `/usr/bin`, the libraries of `/usr/lib` and `/usr/lib/x86_64-linux-gnu`, `/usr/lib/chromium`, and of `/usr/share` the fonts, icons, themes and tables.

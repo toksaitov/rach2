@@ -1,14 +1,17 @@
 #!/bin/sh
 #
-# starts.sh: time the start of the installed system, of its desktop and of four
-# programs, with several kernels or disks in turn.
+# starts.sh: time the start of the installed system, of its desktop and of
+# PROGRAMS, with several kernels or disks in turn.
 #
 # Usage: starts.sh prepare WORK DISK KERNEL PREPARED
 #        starts.sh turns WORK ROUNDS OUT NAME=PREPARED,KERNEL...
 #
-# DISK is an installed machine's, as tests/fixtures/user-test/disk.py makes it,
-# of a system with Firefox, VS Code and IDEA (NIX_MODULES names the modules of
-# nix/apps/vscode and nix/apps/idea). `prepare` starts it once by KERNEL, puts
+# PROGRAMS is "thunar firefox code idea" when the environment has none, and
+# in.sh knows chromium and blender besides. DISK is an installed machine's, as
+# tests/fixtures/user-test/disk.py makes it, of a system that has them
+# (NIX_MODULES names their modules, nix/apps/vscode, nix/apps/idea,
+# nix/apps/blender and, for Chromium, nix/apps/gnu-programs, which runs it from
+# the GNU root on partition 3). `prepare` starts it once by KERNEL, puts
 # the timer in and starts each program once, which sets its profile up; what
 # that wrote is PREPARED, an overlay of DISK. `turns` then makes ROUNDS rounds.
 # In each, every NAME boots KERNEL on a new overlay of PREPARED, logs the
@@ -37,7 +40,7 @@ top=$(git -C "$here" rev-parse --show-toplevel)
 word=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001
 line="rach2.rootimage=$word,5:/nixos/root.ext2 rach2.root=$word,3 rach2.rootfstype=ext2
 rach2.boot=$word,1 rach2.slot=candidate rach2.desktop=xfce"
-programs="thunar firefox code idea"
+programs=${PROGRAMS:-thunar firefox code idea}
 dir=
 
 fail()
