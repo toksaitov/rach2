@@ -23,7 +23,10 @@
  * that landed in another command's transfer. A row checks what the driver
  * returned, what the model counted, and the sectors. The model also answers
  * IDENTIFY with words a row sets, for the refusal of a drive whose logical
- * sector is not 512 bytes, which QEMU cannot present.
+ * sector is not 512 bytes, which QEMU cannot present. A command that is given
+ * up stays in the model until a software reset ends it: with the bus master
+ * stopped in the middle of a DMA it waits with DRQ set, and goes on with
+ * whatever the bounce buffer holds once the engine starts again.
  */
 
 extern int printf(const char *fmt, ...);
@@ -257,7 +260,7 @@ struct disk *disk_register(block_device_t *dev, const char *transport, int locat
 
 /* The drive's phase: idle, busy before or after a PIO sector, in a PIO data
    phase (DRQ), a DMA command waiting for the bus master's start or running,
-   or busy with a flush. */
+   or busy with a flush or a software reset. */
 enum phase {
     IDLE,
     PIO_READ_BUSY,
@@ -266,7 +269,8 @@ enum phase {
     PIO_WRITE_BUSY,
     DMA_WAIT,
     DMA_RUN,
-    FLUSH_BUSY
+    FLUSH_BUSY,
+    RESET_BUSY
 };
 
 static int phase;
@@ -291,6 +295,7 @@ static uint32_t dma_writes, flushes, pio_write_sectors;
 /* Whether interrupts were masked at the DMA command, at the engine's start,
    at the PIO command and at the last PIO sector written; -1 for not yet. */
 static int masked_at_dma_cmd, masked_at_start, masked_at_pio_cmd, masked_at_last_data;
+static int resets;         /* the software resets the driver made */
 static int dma_fails;      /* the running DMA ends in ERR */
 static int error_pending;  /* ERR shows in the status until the next command */
 static int drive_at_flush; /* the drive register's value at the last flush */
@@ -317,6 +322,7 @@ static uint8_t model_status(void)
     case PIO_READ_BUSY:
     case PIO_WRITE_BUSY:
     case FLUSH_BUSY:
+    case RESET_BUSY:
         return 0xD0;
     default:
         return 0x58; /* a data phase: ready with DRQ, BSY clear */
@@ -330,8 +336,9 @@ static uint8_t model_status(void)
  * idle, and a flush or a DMA to idle. A flush copies the volatile image to
  * the durable media unless `flush_fails`; only a flush does. A DMA moves its
  * sectors between the image and the channel's bounce buffer unless
- * `dma_fails`, and ends the bus master's transfer with its interrupt. A
- * failed flush or DMA leaves ERR pending.
+ * `dma_fails`, and ends the bus master's transfer with its interrupt; with
+ * its engine stopped it moves nothing and stays. A failed flush or DMA leaves
+ * ERR pending. A software reset ends in idle.
  */
 static void model_advance(void)
 {
@@ -352,7 +359,13 @@ static void model_advance(void)
         }
         phase = IDLE;
         break;
+    case RESET_BUSY:
+        phase = IDLE;
+        break;
     case DMA_RUN:
+        if (!bm_active) {
+            break;
+        }
         if (dma_fails) {
             error_pending = 1;
         } else {
@@ -501,8 +514,10 @@ static void model_command(uint8_t command)
  *
  * The command register takes a command, and a task-file register keeps its
  * last two values. Bit 0 of the bus master's command starts a waiting DMA,
- * and clearing it stops the engine. Bit 2 written to the bus master's
- * status clears its interrupt.
+ * or one whose engine was stopped, and clearing it stops the engine. Bit 2
+ * written to the bus master's status clears its interrupt. Bit 2 of the
+ * device control register ends any command and leaves the drive busy with
+ * its reset.
  */
 static void model_out8(uint16_t port, uint8_t value)
 {
@@ -515,6 +530,16 @@ static void model_out8(uint16_t port, uint8_t value)
         cur[port - IO] = value;
         return;
     }
+    if (port == CTRL) {
+        if (value & 0x04) {
+            resets++;
+            phase = RESET_BUSY;
+            error_pending = 0;
+            identifying = 0;
+            reads_in_phase = 0;
+        }
+        return;
+    }
     if (port == BM) {
         if (value & 1) {
             if (phase == DMA_WAIT) {
@@ -523,6 +548,8 @@ static void model_out8(uint16_t port, uint8_t value)
                 masked_at_start = masked;
                 dma_written_not_started = 0;
                 reads_at_start = status_reads;
+            } else if (phase == DMA_RUN) {
+                bm_active = 1;
             }
         } else {
             bm_active = 0;
@@ -743,6 +770,7 @@ static void model_reset(int answer)
     dma_writes = flushes = pio_write_sectors = 0;
     masked_at_dma_cmd = masked_at_start = masked_at_pio_cmd = masked_at_last_data = -1;
     dma_fails = 0;
+    resets = 0;
     flush_fails = 0;
     error_pending = 0;
     drive_at_flush = -1;
@@ -1025,11 +1053,77 @@ static void wait_bound_rows(struct ata_drive *d)
     dma_on_reads = 0;
     on_sleep = thirty_seconds_while_asleep;
     rc = ata_read(&d->dev, 100, 8, owner_buf);
-    CHECK(rc == -EIO && records == 1 && contains(last_record, "no answer in"),
-          "a DMA read still running after thirty seconds fails with a record");
+    CHECK(rc == -EIO && records == 2 && contains(last_record, "kept a failed command"),
+          "a DMA read still running after thirty seconds fails with its record and the reset's");
 }
 
 static int bytes_equal(const uint8_t *a, const uint8_t *b, uint32_t count);
+
+/**
+ * Check that a command given up is out of the drive before the next: after a
+ * DMA write that was still running at thirty seconds, a write elsewhere
+ * reaches its own sectors and none of the first one's; after a flush and a
+ * data-port read that never ended, the next read returns its sectors; and a
+ * command the drive itself failed, or one that another caller waits for and
+ * did not issue, makes no reset.
+ */
+static void give_up_rows(struct ata_drive *d)
+{
+    static uint8_t first[8 * SECTOR], second[8 * SECTOR];
+    int rc;
+
+    k_memset(first, 0xA1, sizeof(first));
+    k_memset(second, 0xB2, sizeof(second));
+    model_reset(2);
+    dma_on_reads = 0;
+    on_sleep = thirty_seconds_while_asleep;
+    rc = ata_write(&d->dev, 100, 8, first);
+    CHECK(rc == -EIO && resets == 1, "a DMA write that never ends fails and resets the channel");
+    rc = ata_write(&d->dev, 40, 8, second);
+    CHECK(rc == 0 && bytes_equal(durable[40], second, sizeof(second)),
+          "the write after one that was given up reaches its own sectors");
+    CHECK(sector_is(durable[100], 100) && sector_is(durable[107], 107),
+          "and none of its bytes reach the sectors of the one given up");
+    CHECK(refused == 0 && channels[0].owner == 0 && channels[0].lock.locked == 0,
+          "and it was not written into the older command, and the channel is free");
+
+    model_reset(2);
+    answer_after = -1;
+    phase = IDLE;
+    on_sleep = thirty_seconds_while_asleep;
+    rc = ata_flush_now(&d->dev);
+    CHECK(rc == -EIO && resets == 1, "a flush that never ends fails and resets the channel");
+    answer_after = 2;
+    rc = ata_read(&d->dev, 100, 8, owner_buf);
+    CHECK(rc == 0 && sector_is(owner_buf, 100) && resets == 1, "and the next read is answered");
+
+    model_reset(-1);
+    d->dma = 0;
+    rc = ata_read(&d->dev, 5, 1, polled_buf);
+    CHECK(rc == -EIO && resets == 1, "a data-port read with no data fails and resets the channel");
+    answer_after = 2;
+    rc = ata_read(&d->dev, 6, 1, polled_buf);
+    CHECK(rc == 0 && sector_is(polled_buf, 6), "and the next one is answered");
+    d->dma = 1;
+
+    model_reset(2);
+    dma_on_reads = 0;
+    dma_fails = 1;
+    rc = ata_read(&d->dev, 100, 8, owner_buf);
+    CHECK(rc == -EIO && resets == 0, "a DMA the drive failed itself makes no reset");
+
+    model_reset(2);
+    dma_on_reads = 0;
+    channels[0].owner = 1;
+    phase = DMA_RUN;
+    bm_active = 1;
+    masked = 1;
+    in_syscall = 0;
+    rc = ata_read(&d->dev, 5, 1, polled_buf);
+    CHECK(rc == -EIO && resets == 0 && phase == DMA_RUN && bm_active,
+          "a caller that waits in vain for another's DMA leaves it in the drive");
+    channels[0].owner = 0;
+}
 
 /**
  * Check DMA writes of 512 bytes, 4 KiB, 32 KiB, across the bounce buffer's
@@ -1224,6 +1318,7 @@ static void later_rows(struct ata_drive *d)
 {
     identify_rows();
     wait_bound_rows(d);
+    give_up_rows(d);
     wait_tick_rows(d);
     write_rate_rows(d);
     durability_rows(d);
@@ -1261,9 +1356,9 @@ static void later_rows(struct ata_drive *d)
  * 9. The tick counts a sleeper's wait: four ticks while the owner sleeps,
  *    three of them counted by one call, are four in `disk-wait-ticks`.
  *
- * Then the rows of IDENTIFY, of the sleeping wait's bound, of the write
- * rate and of durability, of the paths that find the channel's lock held,
- * and of the interrupt's registration.
+ * Then the rows of IDENTIFY, of the sleeping wait's bound, of a command
+ * given up, of the write rate and of durability, of the paths that find the
+ * channel's lock held, and of the interrupt's registration.
  */
 int main(void)
 {
@@ -1339,8 +1434,7 @@ int main(void)
     CHECK(status_reads - before == ATA_POLL_PLAIN + ATA_POLL_LIMIT + 2,
           "the polled wait for the DMA's end reads the status its plain reads, its rounds, "
           "and the record's, with no spin before them");
-    CHECK(records == 1 && contains(last_record, "no answer to a polled wait"),
-          "a polled wait that gives up records it");
+    CHECK(records == 2 && resets == 1, "a polled wait that gives up records it, and the reset");
 
     model_reset(2);
     d->dma = 0;

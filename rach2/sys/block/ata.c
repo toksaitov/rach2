@@ -68,6 +68,10 @@
  * hypervisor every port read is an exit, which is why a wait that may sleep
  * reads the status only a few times first; the status reads and the ticks
  * waited are counted for `/proc/disk`.
+ *
+ * A command whose wait fails may still be in the drive, which then waits for
+ * the rest of its data with DRQ set. The caller that issued it resets the
+ * channel before anyone issues another (`ata_give_up`).
  */
 
 #include "../idle_timer.h"
@@ -115,6 +119,10 @@
 #define ATA_SR_DF  0x20 /* device fault */
 #define ATA_SR_DRQ 0x08 /* data request ready */
 #define ATA_SR_ERR 0x01 /* error */
+
+/* The device control register's software reset, which both drives of the
+   channel obey while it is set. */
+#define ATA_CTRL_SRST 0x04
 
 /* The commands this driver issues. */
 #define ATA_CMD_READ          0x20
@@ -714,6 +722,47 @@ static int ata_wait_data(struct ata_channel *ch, int held)
 }
 
 /**
+ * End the caller's own command on `ch`, whose wait failed, and return
+ * `-EIO`. `held` says that the caller holds the channel's lock.
+ *
+ * A drive that shows BSY or DRQ still has the command. In a write's data
+ * phase it would ignore the next command and take that one's data for its
+ * own sectors once the bus master started again, so the channel is reset, as
+ * libata resets a port after a timeout (`ata_sff_error_handler`,
+ * `ata_bus_softreset`, drivers/ata/libata-sff.c). The next command waits for
+ * the drive to be idle, which ends the reset's own BSY. A drive that is idle,
+ * as after a command it failed, is left alone.
+ *
+ * Only the caller that issued the command may call this, or the owner that
+ * waited in vain for the idle drive: a caller without the channel that did
+ * so would end the owner's command, which the owner would take for done. The
+ * status is read from the control block, which leaves the drive's interrupt
+ * request as it is.
+ */
+static int ata_give_up(struct ata_channel *ch, int held)
+{
+    uint32_t flags = 0;
+    uint8_t status;
+
+    if (!held) {
+        flags = ata_lock(ch);
+    }
+    status = ata_io->in8(ch->ctrl);
+    if (status & (ATA_SR_BSY | ATA_SR_DRQ)) {
+        ata_io->out8(ch->ctrl, ATA_CTRL_SRST);
+        k_udelay(20);
+        ata_io->out8(ch->ctrl, 0x00);
+        k_udelay(2000); /* the drive may not show BSY before */
+        klog(KLOG_WARN, "ata", "%s: reset: the drive kept a failed command: status 0x%X", ch->name,
+             (unsigned)status);
+    }
+    if (!held) {
+        ata_unlock(ch, flags);
+    }
+    return -EIO;
+}
+
+/**
  * Take `ch`'s lock with the drive idle, for a data port sequence. Returns 0
  * with the lock held and the state `ata_unlock` puts back in `*flags`, or
  * `-EIO`, without the lock, for a drive that never goes idle.
@@ -879,7 +928,10 @@ static uint8_t ata_program(const struct ata_drive *d, uint64_t lba, uint32_t cou
  * its bound and then fail. A caller without the channel may have run a
  * command of its own while this one slept, and the status it found first
  * was this command's: an error it saw (`error_seen`) is this command's
- * failure.
+ * failure. The wait before the command is for the idle drive, DRQ clear as
+ * well as BSY, and a command that failed is ended before the lock is given
+ * back (`ata_give_up`), since a drive still in an older command's data phase
+ * would move this one's bytes to that one's sectors.
  */
 static int ata_dma_transfer(struct ata_drive *d, uint64_t lba, uint32_t count, const void *src,
                             void *dst)
@@ -900,8 +952,8 @@ static int ata_dma_transfer(struct ata_drive *d, uint64_t lba, uint32_t count, c
     ch->prd.phys = (uint32_t)virt_to_phys(ch->bounce);
     ch->prd.bytes = (uint16_t)bytes;
     ch->prd.flags = ATA_PRD_EOT;
-    if (ata_wait_not_busy(ch, 0) != 0) {
-        return -EIO;
+    if (ata_wait_idle(ch, 0) != 0) {
+        return ata_give_up(ch, 0);
     }
     flags = spin_lock_irqsave(&ch->lock);
     ata_io->out8(ch->bm + ATA_BM_CMD, 0);
@@ -921,12 +973,15 @@ static int ata_dma_transfer(struct ata_drive *d, uint64_t lba, uint32_t count, c
     status = ata_io->in8(ch->bm + ATA_BM_STATUS);
     ata_io->out8(ch->bm + ATA_BM_CMD, 0);
     ata_io->out8(ch->bm + ATA_BM_STATUS, ATA_BM_ERROR | ATA_BM_INTR);
-    if (ch->error_seen) {
+    if (ch->error_seen || (status & ATA_BM_ERROR)) {
         rc = -EIO;
     }
+    if (rc != 0) {
+        rc = ata_give_up(ch, 1);
+    }
     spin_unlock_irqrestore(&ch->lock, flags);
-    if (rc != 0 || (status & ATA_BM_ERROR)) {
-        return -EIO;
+    if (rc != 0) {
+        return rc;
     }
     if (!write) {
         k_memcpy(dst, ch->bounce, bytes);
@@ -976,6 +1031,7 @@ static int ata_read_on(struct ata_drive *d, uint64_t lba, uint32_t count, void *
         ata_settle(ch);
         for (i = 0; i < chunk; ++i) {
             if (ata_wait_data(ch, 1) != 0) {
+                (void)ata_give_up(ch, 1);
                 ata_unlock(ch, flags);
                 return -EIO;
             }
@@ -1043,7 +1099,7 @@ static int ata_flush_on(struct ata_drive *d, int owned)
 
     if (owned) {
         if (ata_wait_idle(ch, 0) != 0) {
-            return -EIO;
+            return ata_give_up(ch, 0);
         }
         flags = ata_lock(ch);
         rc = ata_flush_issue(d);
@@ -1051,14 +1107,14 @@ static int ata_flush_on(struct ata_drive *d, int owned)
         if (rc != 0) {
             return rc;
         }
-        return ata_wait_irq(ch) != 0 ? -EIO : 0;
+        return ata_wait_irq(ch) != 0 ? ata_give_up(ch, 0) : 0;
     }
     if (ata_lock_idle(ch, &flags) != 0) {
         return -EIO;
     }
     rc = ata_flush_issue(d);
     if (rc == 0 && ata_wait_ready(ch, 1) != 0) {
-        rc = -EIO;
+        rc = ata_give_up(ch, 1);
     }
     ata_unlock(ch, flags);
     return rc;
@@ -1107,6 +1163,7 @@ static int ata_write_on(struct ata_drive *d, uint64_t lba, uint32_t count, const
             ata_settle(ch);
             for (i = 0; i < chunk; ++i) {
                 if (ata_wait_data(ch, 1) != 0) {
+                    (void)ata_give_up(ch, 1);
                     ata_unlock(ch, flags);
                     return -EIO;
                 }
@@ -1114,6 +1171,7 @@ static int ata_write_on(struct ata_drive *d, uint64_t lba, uint32_t count, const
                 in += BLOCK_SECTOR_SIZE;
             }
             if (ata_wait_ready(ch, 1) != 0) {
+                (void)ata_give_up(ch, 1);
                 ata_unlock(ch, flags);
                 return -EIO;
             }
