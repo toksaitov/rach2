@@ -775,6 +775,10 @@ static int under_write(struct vol *under)
     return rc;
 }
 
+/* The process whose write ends only once the row's own waits for a buffer, or
+ * -1. */
+static int slow = -1;
+
 /** Write the sectors of `mask`, a bit each, from sector `s` on, or all `n`. */
 static int disk_write(struct vol *v, uint32_t s, uint32_t n, uint32_t mask, const uint8_t *from)
 {
@@ -791,6 +795,9 @@ static int disk_write(struct vol *v, uint32_t s, uint32_t n, uint32_t mask, cons
     }
     event_over(v);
     yield();
+    while (self() == slow && sleeps[ROW].on != &v->held) {
+        yield();
+    }
     if (v->under && !failed) {
         return under_write(v->under);
     }
@@ -1787,6 +1794,46 @@ static void abort_row(void)
     faults = 0;
 }
 
+/** The cache writes a buffer whose blocks wait for their places, and the disk
+ * is slow (`slow`). */
+static void drop_write(void)
+{
+    struct bbuf *b = bcache_get(&V->dev, V->bufs[0].blk);
+
+    slow = self();
+    CHECK(bcache_write_unflushed(b) == 0, "a write that was out before the abort fails");
+    slow = -1;
+    bcache_release(b);
+}
+
+/** An abort and a close while a write of committed blocks is out, which takes
+ * their records off the list that the close goes over as it ends. */
+static void drop_row(void)
+{
+    struct jbd2_handle h;
+    uint32_t i;
+
+    row = "drop";
+    faults = 1;
+    for (i = 0; i < 8; i++) {
+        begin(&formats[1], 5, 0); /* four blocks in the buffer */
+        (void)start(V, &h, 5, 0);
+        (void)change(V, &h, 4, 0);
+        (void)change(V, &h, i % 4, 0);
+        (void)change(V, &h, (i + 1) % 4, 0);
+        jbd2_stop(&h);
+        CHECK(jbd2_sync(V->j) == 0 && V->bufs[0].journal && V->j->placing,
+              "void: no block waits for its place");
+        process(drop_write);
+        while (slow < 0 && step()) {
+        }
+        CHECK(V->bufs[0].holder != -1 && V->bufs[0].journal, "void: the write is not out");
+        jbd2_abort(V->j, -EIO);
+        CHECK(end() == -EIO, "a close after an abort");
+    }
+    faults = 0;
+}
+
 /** A transaction commits by itself 5 seconds after its first handle, and not
  * before; the next one 5 seconds after its own. */
 static void time_row(void)
@@ -2207,7 +2254,7 @@ static const struct {
     {"open", open_row},     {"boot", boot_row},      {"stacked", stacked_row},
     {"large", large_row},   {"flushes", flush_rows}, {"formats", format_rows},
     {"refuse", refuse_row}, {"wrap", wrap_row},      {"failures", fail_rows},
-    {"load", load_rows},
+    {"load", load_rows},    {"drop", drop_row},
 };
 
 int main(int argc, char **argv)

@@ -882,15 +882,38 @@ static int block_end(struct jbd2_tx *tx, struct jbd2_block *jb, int lost)
 }
 
 /** The first block of `tx`, or with `places` of those its checkpoint waits for,
- * and its buffer, held, in `*b`, or NULL there when the device is gone. */
-static struct jbd2_block *block_first(struct jbd2_tx *tx, int places, struct bbuf **b)
+ * or NULL, and the number of its buffer in `*blk`. */
+static struct jbd2_block *list_first(struct jbd2_tx *tx, int places, uint64_t *blk)
 {
     uint32_t flags = spin_lock_irqsave(&tx->j->lock);
     struct jbd2_block *jb = places ? tx->places : tx->blocks;
 
+    *blk = jb ? jb->b->blk : 0;
     spin_unlock_irqrestore(&tx->j->lock, flags);
-    *b = jb ? bcache_get(tx->j->dev, jb->b->blk) : 0;
     return jb;
+}
+
+/** `list_first` with the block's buffer, held, in `*b`, or NULL there when the
+ * device is gone. A write that was under way when the journal stopped takes its
+ * block off the list as it ends, and gives the record back, while this waits
+ * for the buffer: so the list is looked at again with the buffer held, which
+ * keeps every write out. */
+static struct jbd2_block *block_first(struct jbd2_tx *tx, int places, struct bbuf **b)
+{
+    struct jbd2_block *jb;
+    uint64_t blk, again;
+
+    while ((jb = list_first(tx, places, &blk)) != 0) {
+        *b = bcache_get(tx->j->dev, blk);
+        if (list_first(tx, places, &again) == jb) {
+            return jb;
+        }
+        if (*b) {
+            bcache_release(*b);
+        }
+    }
+    *b = 0;
+    return 0;
 }
 
 /* A block whose buffer cannot be had stays on the checkpoint's list, so that
