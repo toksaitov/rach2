@@ -656,7 +656,7 @@ static void writeback_commit(struct ext2_mount *em, struct ext2_node *n, uint64_
         r->bitmap->dirty = 1;
         ext2_gd_count_set(gd, EXT2_GD_FREE_BLOCKS, ext2_gd_count(gd, EXT2_GD_FREE_BLOCKS) - 1);
         k_memcpy(r->descriptor->data + (ext2_gd_at(em, r->group) & (BCACHE_BLOCK_BYTES - 1)), gd,
-                 em->desc_size);
+                 ext2_gd_bytes(em));
         r->descriptor->dirty = 1;
         ext2_node_share_group(em, n, r->group, 0);
         ext2_count_blocks(em, -1, r->block + 1);

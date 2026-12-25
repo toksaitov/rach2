@@ -684,6 +684,8 @@ static const struct broken {
     {"another kind of checksum", "all", IN_SB, 0, 373, 1, 2, 1, REFUSED, "refused: "},
     {"inodes of 192 bytes", "all", IN_SB, 0, 88, 2, 192, 1, REFUSED, "refused: inode size"},
     {"descriptors of no bytes", "all", IN_SB, 0, 254, 2, 0, 1, REFUSED, "refused: descriptor size"},
+    {"descriptors of 32 bytes", "all", IN_SB, 0, 254, 2, 32, 1, REFUSED,
+     "refused: descriptor size"},
     {"descriptors of 48 bytes", "all", IN_SB, 0, 254, 2, 48, 1, REFUSED,
      "refused: descriptor size"},
     {"descriptors of 96 bytes", "all", IN_SB, 0, 254, 2, 96, 1, REFUSED,
@@ -697,6 +699,7 @@ static const struct broken {
     {"one block more", "all", IN_SB, 0, 4, 4, 4097, 1, REFUSED,
      "refused: block count past the device"},
     {"no blocks", "all", IN_SB, 0, 4, 4, 0, 1, REFUSED, "refused: counts"},
+    {"2^64 reserved blocks", "all", IN_SB, 0, 340, 4, ~0u, 1, TAKEN, ""},
     {"no blocks in a group", "all", IN_SB, 0, 32, 4, 0, 1, REFUSED, "refused: counts"},
     {"32,769 blocks in a group", "all", IN_SB, 0, 32, 4, 32769, 1, REFUSED, "refused: counts"},
     {"no inodes in a group", "all", IN_SB, 0, 40, 4, 0, 1, REFUSED, "refused: counts"},
@@ -791,8 +794,8 @@ static const struct broken {
      "the blocks of the journal cannot be found"},
     {"the journal in no inode", "all", IN_SB, 0, 224, 4, 5000, 1, READ_ONLY,
      "the blocks of the journal cannot be found"},
-    {"the orphan file in the journal", "all", IN_SB, 0, 640, 4, 8, 1, REFUSED,
-     "refused: the journal or the orphan file has a block twice"},
+    {"the orphan file in the journal", "all", IN_SB, 0, 640, 4, 8, 1, READ_ONLY,
+     "the blocks of the orphan file cannot be found"},
     {"the orphan file past 2^32", "all", IN_INODE, 12, 58, 2, 1, 1, READ_ONLY,
      "the blocks of the orphan file cannot be found"},
     /* A file: `which` 0 is the inode of f4. */
@@ -851,6 +854,8 @@ static void broken_row(const struct broken *b, uint32_t ino)
     check(b->comes == REFUSED || (other == 0 && file == (b->comes == FILE_BAD ? -EIO : 0)),
           "%s: files: %d and %d: %s", b->name, other, file, records);
     check(b->comes != READ_ONLY || !em || em->mode == EXT2_MODE_RO, "%s: only read", b->name);
+    check(!em || em->r_blocks <= em->blocks, "%s: %lu blocks reserved", b->name,
+          em ? (unsigned long)em->r_blocks : 0);
     disk_unmount();
 }
 

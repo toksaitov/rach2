@@ -449,6 +449,9 @@ static int remount_logged(struct ext2_mount *em)
         return -EROFS;
     }
     rc = volume_again(em, &why);
+    if (rc == 0 && why) {
+        rc = 1;
+    }
     if (rc == 0) {
         rc = ext2_log_load(em, JBD2_WIPE);
     }
@@ -1291,8 +1294,9 @@ static int numbers_judge(struct ext2_mount *em)
     if (em->inode_size != 128 && em->inode_size != 256) {
         return refuse("inode size");
     }
-    if (em->desc_size != 32 && (em->desc_size < EXT2_GD_BYTES || em->desc_size > 1024 ||
-                                (em->desc_size & (em->desc_size - 1)) != 0)) {
+    if ((em->incompat & EXT2_INCOMPAT_64BIT) &&
+        (em->desc_size < EXT2_GD_BYTES || em->desc_size > 1024 ||
+         (em->desc_size & (em->desc_size - 1)) != 0)) {
         return refuse("descriptor size");
     }
     if (em->cluster_shift > 16) {
@@ -1319,6 +1323,9 @@ static int numbers_judge(struct ext2_mount *em)
     if (em->reserved_gdt > em->block_size / 4 ||
         (uint64_t)em->first_data + 1 + ext2_gd_blocks(em) + em->reserved_gdt > em->blocks) {
         return refuse("descriptor table past the volume");
+    }
+    if (em->r_blocks > em->blocks) {
+        em->r_blocks = em->blocks;
     }
     return 0;
 }
@@ -1494,9 +1501,7 @@ static int group_judge(const struct ext2_mount *em, uint32_t g)
  */
 static int group_take(struct ext2_mount *em, uint32_t g, const uint8_t *raw, const char **why)
 {
-    uint32_t keep = em->desc_size < EXT2_GD_BYTES ? em->desc_size : EXT2_GD_BYTES;
-
-    k_memcpy(ext2_gd(em, g), raw, keep);
+    k_memcpy(ext2_gd(em, g), raw, ext2_gd_bytes(em));
     if (!ext4_desc_sound(em, g, raw)) {
         klog(KLOG_WARN, "ext2", "group %d: its descriptor has a bad checksum", (int)g);
         *why = "a group descriptor is damaged: run e2fsck";
@@ -1533,20 +1538,20 @@ static int zones_make(struct ext2_mount *em)
             continue;
         }
         em->overhead += base + (em->mnt->type == &vfs_ext2_type ? 0 : em->reserved_gdt);
-        rc = ext2_zone_add(em, ext2_group_first(em, g), base, EXT2_ZONE_TABLE);
+        rc = ext2_zone_add(&em->zones, ext2_group_first(em, g), base, EXT2_ZONE_TABLE);
         if (rc == 0 && em->reserved_gdt != 0) {
-            rc = ext2_zone_add(em, ext2_group_first(em, g) + base, em->reserved_gdt,
+            rc = ext2_zone_add(&em->zones, ext2_group_first(em, g) + base, em->reserved_gdt,
                                EXT2_RESIZE_INO);
         }
     }
     for (i = 0; i < 3 * em->groups && rc == 0; i++) {
         g = flex ? i % em->groups : i / 3;
         k = flex ? i / em->groups : i % 3;
-        rc =
-            ext2_zone_add(em, ext2_gd_place(em, g, kinds[k]), k == 2 ? tables : 1, EXT2_ZONE_TABLE);
+        rc = ext2_zone_add(&em->zones, ext2_gd_place(em, g, kinds[k]), k == 2 ? tables : 1,
+                           EXT2_ZONE_TABLE);
     }
     if (rc == 0) {
-        rc = ext2_zones_settle(em);
+        rc = ext2_zones_settle(&em->zones);
     }
     if (rc == -EFBIG) {
         return refuse("its tables lie in too many places");
@@ -1579,11 +1584,12 @@ static int groups_read(struct ext2_mount *em, const char **why)
     return rc != 0 ? rc : zones_make(em);
 }
 
-/** Add the blocks of inode `ino`, the journal's or the orphan file's, to the
- * map of the volume's own, and their number to `*blocks`. 0; -EUCLEAN for an
- * inode that is no such file, with a hole or a block of the volume's tables;
- * or -errno. Runs added before a failure are in the map still. */
-static int zone_inode(struct ext2_mount *em, uint32_t ino, uint32_t *blocks)
+/** Find the blocks of inode `ino`, the journal's or the orphan file's, into the
+ * empty map `own`, and their number into `*blocks`. They are kept from the
+ * volume's own map meanwhile, which each step asks. 0; -EUCLEAN for an inode
+ * that is no such file, with a hole, a block twice or one of the volume's own;
+ * or -errno. */
+static int zone_inode(struct ext2_mount *em, uint32_t ino, struct jbd2_table *own, uint32_t *blocks)
 {
     struct ext2_node *n = ext2_node_make(em);
     struct ext2_run run;
@@ -1611,9 +1617,12 @@ static int zone_inode(struct ext2_mount *em, uint32_t ino, uint32_t *blocks)
             rc = -EUCLEAN;
         }
         if (rc == 0) {
-            rc = ext2_zone_add(em, run.phys, run.count, ino);
+            rc = ext2_zone_add(own, run.phys, run.count, ino);
             at += run.count;
         }
+    }
+    if (rc == 0) {
+        rc = ext2_zones_settle(own);
     }
     ext2_node_unlock(n);
     kfree(n);
@@ -1621,15 +1630,39 @@ static int zone_inode(struct ext2_mount *em, uint32_t ino, uint32_t *blocks)
     return rc;
 }
 
+/** Add the blocks of inode `ino`, the journal's or the orphan file's, to the
+ * map of the volume's own, and their number to `*blocks`. 0, or the errors of
+ * `zone_inode`, with the map as it was. */
+static int zone_join(struct ext2_mount *em, uint32_t ino, uint32_t *blocks)
+{
+    uint32_t was = em->zones.count, i;
+    struct jbd2_table own;
+    int rc;
+
+    k_memset(&own, 0, sizeof(own));
+    rc = zone_inode(em, ino, &own, blocks);
+    for (i = 0; rc == 0 && i < own.count; i++) {
+        const struct jbd2_run *run = jbd2_table_at(&own, i);
+
+        rc = ext2_zone_add(&em->zones, run->phys, run->count, ino);
+    }
+    jbd2_table_free(&own);
+    if (rc != 0) {
+        em->zones.count = was;
+        return rc;
+    }
+    return ext2_zones_settle(&em->zones);
+}
+
 /**
  * Add the blocks of the journal and of the orphan file to the map, once the
  * journal is replayed and before any other inode is read. With one of them
- * damaged the volume is only read, by the reason in `*why`, where nothing leads
- * a write to its blocks. 0, -EINVAL, logged, or -ENOMEM.
+ * damaged, or with a block of the other, the volume is only read, by the reason
+ * in `*why`, where nothing leads a write to its blocks. 0 or -ENOMEM.
  */
 static int zones_inodes(struct ext2_mount *em, const char **why)
 {
-    uint32_t inos[2], was, blocks, i;
+    uint32_t inos[2], blocks, i;
     int rc = 0;
 
     inos[0] = em->journal_ino;
@@ -1638,23 +1671,18 @@ static int zones_inodes(struct ext2_mount *em, const char **why)
         if (inos[i] == 0) {
             continue;
         }
-        was = em->zones.count;
-        rc = zone_inode(em, inos[i], &blocks);
+        rc = zone_join(em, inos[i], &blocks);
         if (rc == 0 && i == 0 && em->mnt->type != &vfs_ext2_type) {
             em->overhead += blocks;
         }
         if (rc != 0 && rc != -ENOMEM) {
             klog(KLOG_WARN, "ext2", "inode %d: the blocks of the %s cannot be found (%d)",
                  (int)inos[i], i == 0 ? "journal" : "orphan file", rc);
-            em->zones.count = was;
             *why = i == 0 ? "its journal cannot be used" : "its orphan file is damaged: run e2fsck";
             rc = 0;
         }
     }
-    if (rc == 0) {
-        rc = ext2_zones_settle(em);
-    }
-    return rc == -EUCLEAN ? refuse("the journal or the orphan file has a block twice") : rc;
+    return rc;
 }
 
 /**

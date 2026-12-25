@@ -26,7 +26,7 @@ static int gd_get(struct ext2_mount *em, uint32_t g, struct ext2_meta *m, uint8_
  * bytes comes between their copy and their write. 0, or -errno. */
 static int gd_write(struct ext2_mount *em, uint32_t g, int how)
 {
-    uint32_t len = em->desc_size < EXT2_GD_BYTES ? em->desc_size : EXT2_GD_BYTES;
+    uint32_t len = ext2_gd_bytes(em);
     struct ext2_meta m;
     uint8_t *gd;
     int rc;
