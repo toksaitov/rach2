@@ -198,7 +198,7 @@ TURNS, EACH = 5, 240
 # What the cut of each two turns of FS-pulled, one of either system, leaves for
 # the next one, by cases.py's names, with the load that it falls in; and the
 # cuts of each turn that are judged and thrown away beside it.
-PULLED = (("commit", OPS), ("orphan", OPS), ("half", "cut.load=half cut.rounds=2"),
+PULLED = (("commit", OPS), ("orphan", OPS), ("half", "cut.load=half"),
           ("revoke", "cut.load=revoke"), ("place", OPS))
 PULLED_CUTS = 60
 # How often a case is run whose log does not show what it forces.
