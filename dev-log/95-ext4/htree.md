@@ -36,7 +36,7 @@ A listing costs more with the index than without, since it sorts the names by th
 | `rmdir` | 6.3 | 52 | 4.3 | 18 | 7.6 | 11 |
 | list one directory | 1.3 | 1.7 | 5.2 | 5.0 | 3.3 | 3.4 |
 
-* Linux's volume has checksums and ours has none yet, so the rows are to be taken again once Rach2 mounts such a volume.
+* Linux's volume has checksums and ours has none. [figures.md](figures.md#the-names) has the rows with checksums on both.
 * `rename` took 13 us at first. debugfs's `profile` gave two thirds of it to the records of one block, each checked by three calls and its name copied out. A search now goes past them in one loop (`dir_skip`).
 * Four processes that remove last names, or make and remove directories, still wait for one another. Their directories are their own, so the wait is not for the index.
 
