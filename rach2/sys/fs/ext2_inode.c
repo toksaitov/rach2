@@ -1399,8 +1399,9 @@ int ext2_put_writes_nothing(const struct vfs_mount *mnt, const void *node)
 /* ---- attributes ---- */
 
 /** Read the held inode's type, permissions, owner IDs and the flags lsattr
- * sees, for a path walk and the guards of a change (`walk_attrs`), with no
- * lock: the first three as one change left them (`ext2_node_rights_set`). */
+ * sees, of which a regular file has no EXT2_PROJINHERIT_FL, for a path walk
+ * and the guards of a change (`walk_attrs`), with no lock: the first three as
+ * one change left them (`ext2_node_rights_set`). */
 void ext2_walk_attrs(void *node, struct vfs_stat *st)
 {
     const struct ext2_node *n = node;
@@ -1413,6 +1414,9 @@ void ext2_walk_attrs(void *node, struct vfs_stat *st)
         st->gid = n->gid;
     } while (node_seq_passed(n, at));
     st->flags = n->flags & EXT2_FL_USER_VISIBLE;
+    if ((st->mode & S_IFMT_) == S_IFREG_) {
+        st->flags &= ~EXT2_PROJINHERIT_FL;
+    }
     st->flags_known = 1;
 }
 
