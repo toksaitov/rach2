@@ -554,8 +554,9 @@ static uint32_t dir_ino, dir_depth, dir_leaves;
 static uint8_t reached[1 << 16];
 static struct ext4_hash_seed sorted_by;
 
-/** Judge the checksum of block `b` of the directory, whose tail is at `at`. */
-static void sum_judge(const uint8_t *b, uint32_t i, uint32_t at, uint32_t covered)
+/** The checksum of block `b` of the directory, whose tail is at `*at`, and the
+ * byte where it belongs into `*at`. */
+static uint32_t sum_of(const uint8_t *b, uint32_t *at, uint32_t covered)
 {
     uint8_t raw[8];
     uint32_t crc = crc_of(~0u, disk + SB + 104, 16);
@@ -563,12 +564,21 @@ static void sum_judge(const uint8_t *b, uint32_t i, uint32_t at, uint32_t covere
     wr32(raw, dir_ino);
     wr32(raw + 4, rd32(v_inode(dir_ino) + 100));
     crc = crc_of(crc_of(crc, raw, 8), b, covered);
-    if (at != v_block() - 12) {
+    if (*at != v_block() - 12) {
         memset(raw, 0, 8);
         crc = crc_of(crc, raw, 8);
-        at -= 4; /* four bytes of 0, then the checksum */
+        *at -= 4; /* four bytes of 0, then the checksum */
     }
-    check(rd32(b + at + 8) == crc, "block %u has checksum %x, not %x", i, rd32(b + at + 8), crc);
+    *at += 8;
+    return crc;
+}
+
+/** Judge the checksum of block `b` of the directory, whose tail is at `at`. */
+static void sum_judge(const uint8_t *b, uint32_t i, uint32_t at, uint32_t covered)
+{
+    uint32_t crc = sum_of(b, &at, covered);
+
+    check(rd32(b + at) == crc, "block %u has checksum %x, not %x", i, rd32(b + at), crc);
 }
 
 /** Judge block `i` of the directory as one of names whose hashes, all even, are
@@ -1716,6 +1726,25 @@ static void damage_feature(void)
     check(rd32(v_inode(dir_ino) + 32) & INDEXED, "the index is given up");
 }
 
+/** An index block that names another for one of names, with the right checksum:
+ * no name goes over the entries there. */
+static void damage_other(void)
+{
+    uint32_t root = 32, node = 8, at;
+    uint8_t *b = v_data(dir_ino, rd32(v_data(dir_ino, 0) + root + 4));
+    uint32_t count = rd16(b + node + 2);
+
+    wr32(b + node + count / 2 * 8 + 4, rd32(v_data(dir_ino, 0) + root + 12));
+    at = node + rd16(b + node) * 8;
+    count = sum_of(b, &at, node + count * 8);
+    wr32(b + at, count);
+    volume_mount("damage: an index block for one of names");
+    said = "one of names";
+    heard = 0;
+    check(damage_changes() > 0, "no name goes in beside the damage");
+    check(heard, "no record has '%s'", said);
+}
+
 /** Each damage of an index that a reader can see leaves every name found and
  * listed, by the scan, and names go on to come and go, after the index is given
  * up when its root is damaged; with the others each call ends. */
@@ -1797,9 +1826,18 @@ static void damage_rows(void)
         free(made);
     }
     volume_make(1024, 32, "dir_index,metadata_csum", tree, 3000, 1);
-    damage_feature();
-    volume_drop();
-    said = "";
+    {
+        uint8_t *made = memory(disk_bytes);
+
+        memcpy(made, disk, disk_bytes);
+        damage_feature();
+        volume_drop();
+        memcpy(disk, made, disk_bytes);
+        damage_other();
+        volume_drop();
+        said = "";
+        free(made);
+    }
 }
 
 /** On a volume with checksums each block of a directory has its own right one

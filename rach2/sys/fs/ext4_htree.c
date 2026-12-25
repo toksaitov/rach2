@@ -303,6 +303,26 @@ static int way_root(struct ext4_htree_way *way)
     return 0;
 }
 
+/** End the way down at block `block`, one of names, where a new name would go.
+ * On a volume with checksums an index block is refused here: its first record
+ * spans the whole block, as no record of names does beside the tail, and the
+ * name would go over its entries and leave the checksum no place. 0,
+ * EXT4_HTREE_DAMAGED or -errno. */
+static int way_leaf(struct ext4_htree_way *way, uint32_t block)
+{
+    uint32_t word[2];
+    int rc = 0;
+
+    if (way->em->csum.on) {
+        rc = way_words(way, block, 0, word);
+        if (rc == 0 && (word[1] & 0xFFFFu) == way->em->block_size) {
+            return index_bad(way, "its index names a block of its own for one of names");
+        }
+    }
+    way->leaf = block;
+    return rc;
+}
+
 /** Go from the root to the first leaf that may have the hash `major`. 0,
  * EXT4_HTREE_DAMAGED or -errno. */
 static int way_down(struct ext4_htree_way *way, uint32_t major)
@@ -323,9 +343,8 @@ static int way_down(struct ext4_htree_way *way, uint32_t major)
             way->low = hash & ~1u;
         }
     }
-    way->leaf = block;
     way->left = (uint32_t)(way->d->size >> way->em->block_shift);
-    return rc;
+    return rc == 0 ? way_leaf(way, block) : rc;
 }
 
 /** Make `way` the way through the index of directory `d`, read through `w`, to
