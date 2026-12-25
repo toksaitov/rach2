@@ -228,7 +228,10 @@ static int maps_show(const void *p, const char *path)
     FILE *f = fopen("/proc/self/maps", "r");
     int shown = 0;
 
-    require(f != NULL && stat(path, &st) == 0, "open maps");
+    if (f == NULL || stat(path, &st) != 0) {
+        require(0, "open maps");
+        return 0;
+    }
     while (!shown && fgets(line, sizeof(line), f)) {
         line[strcspn(line, "\n")] = '\0';
         shown = sscanf(line, "%lx-%lx %*s %lx %x:%x %lu", &from, &to, &offset, &major, &minor,
