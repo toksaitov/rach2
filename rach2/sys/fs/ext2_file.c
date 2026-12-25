@@ -296,23 +296,26 @@ int32_t ext2_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count
  * Find the blocks of page `pg` of `n`, for `frame_plan`: `*first` is the
  * first one's, 0 for a page of zeros, and EXT2_PAGE_COPY when they are neither
  * all without data (`data_block`) nor one run on the device, which only blocks
- * smaller than a page can be. 0, or the errors of `ext2_map`.
+ * smaller than a page can be. A block past the file's end has no data, and one
+ * past the largest file no place in a map. 0, or the errors of `ext2_map`.
  */
 static int frame_blocks(struct ext2_mount *em, const struct ext2_node *n, uint32_t pg,
                         uint64_t *first)
 {
     uint32_t at = (uint32_t)(((uint64_t)pg * PAGE_SIZE) >> em->block_shift);
     uint32_t per = em->block_size < PAGE_SIZE ? (uint32_t)PAGE_SIZE >> em->block_shift : 1u;
-    ext2_blk_t b0 = 0, b;
+    uint64_t end = (n->size + em->block_size - 1) >> em->block_shift;
+    ext2_blk_t b0 = 0, b = 0;
     uint32_t i;
     int rc;
 
     *first = 0;
     for (i = 0; i < per; i++) {
-        rc = data_block(em, n, at + i, &b);
+        rc = (uint64_t)at + i < end ? data_block(em, n, at + i, &b) : 0;
         if (rc != 0) {
             return rc;
         }
+        b = (uint64_t)at + i < end ? b : 0;
         if (i == 0) {
             b0 = b;
         } else if (b != (b0 == 0 ? 0 : b0 + i)) {
