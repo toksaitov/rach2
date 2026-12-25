@@ -8,10 +8,14 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 REPO = os.path.realpath(os.path.join(HERE, "../../../.."))
+sys.path.append(os.path.join(REPO, "tests/system"))
+from guest_limit import refuse_uring  # noqa: E402
+
 MODEL, SERIAL = "MADE UP SSD 1TB", "MADEUP6989"
 
 
@@ -76,7 +80,8 @@ class Machine:
         ]
 
     def start(self, memory="2G"):
-        """Switch it on."""
+        """Switch it on, without io_uring, on which QEMU may miss a wake-up."""
+        refuse_uring()
         with open(self.log, "ab") as log:
             self.qemu = subprocess.Popen(
                 self.words(memory), stdin=subprocess.DEVNULL, stdout=log, stderr=log
