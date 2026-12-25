@@ -68,9 +68,9 @@ They are done in this order, since each uses what the one before it left.
 * Steps:
   1. `sh $e new stick`. At the prompt type `rach2-install`. Answer `1`, the only disk in its list, then a password for root, an account and its password, nothing for the two keys, `2G` for the root and `Asia/Bishkek`. Read the summary, and type `/dev/disk0` to go on.
   2. `poweroff`, then `sh $e new disk`. Touch nothing in GRUB's menu. Log in as root.
-  3. `df -h / /data`, `mount`, `date`. Write a note, `echo The first note > /data/note.txt`, and wait six seconds. Start a long copy, `cp -r /usr/share /data/share`, and pull the plug while it runs: `sh $e new cut`.
-  4. `sh $e new disk`, log in, `cat /data/note.txt`. Then `sh $e new cut`.
-* Sees: the summary names the disk, its size, the accounts and the zone, and says that all on the disk is erased. The installation says what it does, makes `/data` on ext4 and ends in `installed: /dev/disk0 now carries this system`, 4 s after the last answer. The machine starts from its disk by itself, `/` and `/data` are ext4, and the clock is Bishkek's. After the pulled plug it starts as quickly, without a check of the disk and without a question, and the note is there.
+  3. `df -h / /data`, `mount`, `date`. Write a note, `echo The first note > /data/note.txt`, and wait six seconds. Start a copy that does not end, `i=0; while :; do i=$((i+1)); mkdir /data/c$i; cp -r /usr /lib /bin /data/c$i; done`, and pull the plug some 12 s later: `sh $e new cut`. A single copy of the small root's `/usr/share` is over in a tenth of a second, before anything reaches the disk.
+  4. `sh $e new disk`, log in, `cat /data/note.txt`, `rm -r /data/c*`. Then `sh $e new cut`.
+* Sees: the summary names the disk, its size, the accounts and the zone, and says that all on the disk is erased. The installation says what it does, makes `/data` on ext4 and ends in `installed: /dev/disk0 now carries this system`, 4 s after the last answer. The machine starts from its disk by itself, and `/data` is ext4. `/` is ext2, since the installer's images stay so in this release ([plan.md](plan.md#the-root-image)). The clock shows UTC: the small root on this stick has no zone database, which the installer says on the way, while a release's root has one. After the pulled plug it starts as quickly and without a question, and the note is there. The kernel checks the ext2 root by itself, in a tenth of a second.
 * A failure looks like: the installer stops with an error; the start stops at GRUB or asks for a repair; `/data` is missing from `mount` or is `ro`; the note is missing or empty.
 * Pictures: `e1-summary`, `e1-installed`, `e1-first`, `e1-after-cut`.
 
@@ -105,7 +105,7 @@ Three USB disks, on which Linux wrote a letter, photographs, a film of 60 MiB, a
 ### E4: the plug pulled, twice
 
 * Steps:
-  1. In Geany write a new text, save it as `before.txt` in `~/Documents`, and wait six seconds. Plug the `ext4` disk, copy its `Notes` and `Film.bin` into `~/Projects` in the file manager, and pull the plug while the copy runs: `sh $e cut`. `sh $e start`, and log in.
+  1. In Geany write a new text, save it as `before.txt` in `~/Documents`, and wait six seconds. Plug the `ext4` disk, copy its `Notes` and `Film.bin` into `~/Projects` in the file manager, and pull the plug while the copy runs, within a second of Ctrl+V: `sh $e cut`. A click takes `Notes`; Ctrl with the arrows and Ctrl+Space add `Film.bin`. `sh $e start`, and log in.
   2. Read `before.txt` and `Trip to the lake/saved.txt`. Look into `~/Projects`, and start Geany from the menu.
   3. `sh $e unplug ext4` and `sh $e look ext4`.
   4. In the terminal `rach2-profile add nixpkgs#gimp`, and pull the plug some 25 s later, when it says how much it downloads. Start, log in, and give the same command again. Start GIMP from the menu.
@@ -133,10 +133,10 @@ The journal's line `corrupted or uncleanly shut down, renaming and replacing` is
 * Steps:
   1. `sh $e plug small`, a disk with 6 MiB free. In its window copy `An old film.bin` and paste it there. Read the message, and choose Copy Anyway. Remove the part that was copied, eject, `sh $e unplug small`, `sh $e look small`.
   2. In the terminal `df -h ~`, then `fallocate -l 2G ~/big`, or as much as leaves 1 GiB free, and `rach2-profile add nixpkgs#inkscape`.
-  3. Fill the rest: `dd if=/dev/zero of=~/rest bs=64k`. Open `~/user-test/note.txt` in Mousepad, add a line, and save it with Ctrl+S. Close the message, and read the file in the terminal, `cat ~/user-test/note.txt`.
+  3. Fill the rest: `dd if=/dev/zero of=~/rest bs=64k`. Open `~/user-test/note.txt` in Mousepad and add a line. Take the last blocks, which the desktop may have freed meanwhile, `dd if=/dev/zero of=~/rest2 bs=4k`, and save the text with Ctrl+S. Close the message, and read the file in the terminal, `cat ~/user-test/note.txt`.
   4. Restart with the disk full, and log in.
-  5. `rm ~/big ~/rest`, `df -h ~`. Open the text, add the line again, and save it.
-* Sees: the file manager says before it copies that there is not enough space, and when it is told to go on, `No space left on device`. Linux finds the small disk whole. The package is refused in seconds and before anything is downloaded, with what it needs, the reserve and what is free. Mousepad says `Failed to save the document` and why, and keeps the text in its window; the file has its old text. The machine starts with the full disk as with an empty one: the login window comes, the password is taken, the desktop is drawn, and `/` is `rw`. What is removed is free at once, and the text saves.
+  5. `rm ~/big ~/rest ~/rest2`, `df -h ~`. Open the text, add the line again, and save it.
+* Sees: the file manager says before it copies that there is not enough space, and when it is told to go on, `No space left on device`. Linux finds the small disk whole. The package is refused within half a minute and before anything is downloaded, with what it needs, the reserve and what is free. Mousepad says `Failed to save the document` and why, and keeps the text in its window; the file has its old text. The machine starts with the full disk as with an empty one: the login window comes, the password is taken, the desktop is drawn, and `/` is `rw`. What is removed is free at once, and the text saves.
 * A failure looks like: a copy that ends without a word and is shorter than its file; a text that is empty or cut after the save that failed; a login that is refused, or a system that is read-only after the restart; space that does not come back.
 * Pictures: `e6-warning`, `e6-refused`, `e6-not-saved`, `e6-full-login`, `e6-freed`.
 
@@ -158,4 +158,39 @@ With the pictures the chat sends three things to try on the ready machine, some 
 
 ## Rounds
 
-None yet.
+### Round 1, 2026-12-25, 11:05 to 11:29
+
+At b1132f0558, by loop d, on a machine that `make` made in 2 min. Nothing that the machine runs differs from 7a7cd887ea.
+
+No saved file was lost or changed. The plug was pulled six times, and each start came back by itself, to `rw` volumes. Linux read the USB disks seven times and each time found every file and nothing to mend.
+
+| Scenario | Result |
+|---|---|
+| E1 | passed; the plan was wrong on the type of `/`, on the clock and on the length of the copy, and says now what is seen |
+| E2 | passed |
+| E3 | passed but for step 6: a disk pulled out of its open folder brings `Permission denied`, and the file manager stays on the folder that is gone (#7022) |
+| E4 | passed |
+| E5 | passed but for step 3: the thorough check asks whether to optimize the extents of the root image, though nothing is damaged (#7024) |
+| E6 | passed |
+
+| Time | Plan | Round 1 |
+|---|---:|---:|
+| the installation, from the last answer | 4 s | 3.5 s |
+| the new machine to its login, first and after three cuts | | 4.6 s; 4.7, 4.7, 5.6 s |
+| `start` before E2 | 9 s | 9.8 s |
+| `start` after each cut of E4 | 9 s | 8.4, 8.4, 15.6 s |
+| a restart to the login window, with the disk full | | 8.9 s |
+| the name and the password typed, to the panel | | 2.2 s |
+| Geany installed | 20 s | 16 s |
+| a USB disk, from the plug to its mount | 6 s | 5.8, 5.9, 5.2 s |
+| an eject | | 0.3 s |
+| GIMP installed at the second try | 35 s | 18 s |
+| the fallback, from the menu to SSH | 7 s | 1.7 s |
+| Inkscape refused | | 24 s |
+
+* The start of 15.6 s fell in a minute when the host's load was 20 on its 10 processors. The kernel had replayed 343 and 49 transactions by 0.8 s, and the login window was up at 6.0 s of the boot.
+* The first cut of E4 came with no copy under way, by the tester's mistake, and the step was done again. The cut in the copy left nothing of it; the one in the installation came when 15 of 26 packages were there, the second try fetched the other 12, and all 225 paths of the account's profile have the contents that Nix has on record.
+* The thorough check was not timed, since it waited for the answer.
+* Two things are the programs' own and no fault of the system: Thunar's progress window covers half of its question about the space, and Mousepad's error window has no button and closes with Escape.
+
+What is left: E3's step 6 and E5's step 3 when their cards are closed; and E2's steps 4 and 5 and E4 when #7018 or #7019 is on the branch.
