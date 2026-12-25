@@ -897,9 +897,11 @@ static const struct meta_rule {
 
     {READ_SUPER, 0, ext4_super_seal}, /* META_SUPER */
     {READ_DESC, 0, ext4_desc_seal},   /* META_DESC */
-    {READ_BITMAP, 0, 0},              /* META_BLOCK_BITMAP */
-    {READ_BITMAP, 0, 0},              /* META_INODE_BITMAP */
-    {READ_SLOT, 0, ext4_inode_seal},  /* META_INODE */
+    /* META_BLOCK_BITMAP */
+    {READ_BITMAP, ext4_bitmap_check, ext4_bitmap_seal},
+    /* META_INODE_BITMAP */
+    {READ_BITMAP, ext4_bitmap_check, ext4_bitmap_seal},
+    {READ_SLOT, 0, ext4_inode_seal}, /* META_INODE */
     /* META_DIR */
     {READ_DATA, ext2_dir_check, ext2_dir_seal},
     /* META_ATTR */

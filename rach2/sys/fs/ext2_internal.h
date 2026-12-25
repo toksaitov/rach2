@@ -284,7 +284,9 @@ struct ext2_gd_page {
     uint8_t raw[EXT2_GD_PAGE][EXT2_GD_BYTES];
     uint8_t state[EXT2_GD_PAGE];
 };
-#define EXT2_GROUP_CHECKED 1u /* its block bitmap has been checked (`bitmap_check`) */
+#define EXT2_GROUP_CHECKED    1u /* its block bitmap has been checked (`bitmap_check`) */
+#define EXT2_GROUP_BAD_BLOCKS 2u /* its block bitmap is damaged (`bitmap_spoil`) */
+#define EXT2_GROUP_BAD_INODES 4u /* its inode bitmap is */
 
 /* The most groups of a volume, 64 TiB of blocks of 4 KiB: their descriptors
  * take 33 MiB and the map of the volume's own blocks 16 at most. */

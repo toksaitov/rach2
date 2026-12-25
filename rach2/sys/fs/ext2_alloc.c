@@ -302,6 +302,37 @@ static int bits_first_clear(struct ext2_mount *em, ext2_blk_t bitmap_block, uint
     return 0;
 }
 
+/** Whether nobody has written the bitmap of group `g` that `which` names, so
+ * that its block holds anything. On a volume with checksums mke2fs only marks
+ * the bitmaps of a group it puts nothing in, and the first use makes them
+ * (`bitmap_make`). */
+static int bitmap_unmade(const struct ext2_mount *em, uint32_t g, int which)
+{
+    uint32_t flag = which == EXT2_BLOCK_BITMAP ? EXT2_GD_BLOCK_UNINIT : EXT2_GD_INODE_UNINIT;
+
+    return em->csum.on && (ext2_le16(ext2_gd(em, g) + EXT2_GD_FLAGS) & flag) != 0;
+}
+
+/** `bits_first_clear` of the bitmap of group `g` that `which` names and nobody
+ * has written: every inode is free, and every block that is none of the
+ * volume's own (`em->zones`). */
+static uint32_t unmade_first_clear(const struct ext2_mount *em, uint32_t g, int which,
+                                   uint32_t from, uint32_t count)
+{
+    ext2_blk_t first = ext2_group_first(em, g), end;
+    const struct jbd2_run *zone;
+
+    while (which == EXT2_BLOCK_BITMAP && from < count) {
+        zone = jbd2_table_find(&em->zones, first + from);
+        end = zone ? zone->phys + zone->count : 0;
+        if (end <= first + from) {
+            break;
+        }
+        from = end - first < count ? (uint32_t)(end - first) : count;
+    }
+    return from < count ? from : count;
+}
+
 /** Whether bits `from` to before `to` of the bitmap in block `bitmap_block`
  * are all set: 1 or 0, or the errors of `bits_first_clear`. */
 static int bits_set(struct ext2_mount *em, ext2_blk_t bitmap_block, uint32_t from, uint32_t to)
@@ -312,25 +343,35 @@ static int bits_set(struct ext2_mount *em, ext2_blk_t bitmap_block, uint32_t fro
     return rc != 0 ? rc : clear >= to;
 }
 
+/** The last run of the volume's own blocks (`em->zones`) that group `g` has
+ * before its bit `*end`, whichever group's table it is, since with `flex_bg` a
+ * group has the tables of its neighbours, or none: 1 with the run's bits from
+ * `*from` to before `*end`, or 0 for none. */
+static int own_run(const struct ext2_mount *em, uint32_t g, uint32_t *from, uint32_t *end)
+{
+    ext2_blk_t first = ext2_group_first(em, g), at = first + *end;
+    const struct jbd2_run *zone = *end > 0 ? jbd2_table_find(&em->zones, at - 1) : 0;
+
+    if (!zone || zone->phys + zone->count <= first) {
+        return 0;
+    }
+    *from = zone->phys > first ? (uint32_t)(zone->phys - first) : 0;
+    if (zone->phys + zone->count < at) {
+        *end = (uint32_t)(zone->phys + zone->count - first);
+    }
+    return 1;
+}
+
 /** Whether the block bitmap `bitmap` of group `g` marks used each block of that
- * group that is the volume's own (`em->zones`), whichever group's table it
- * holds: with `flex_bg` a group has the tables of its neighbours, or none. 1 or
- * 0, or the errors of `bits_first_clear`. */
+ * group that is the volume's own (`own_run`). 1 or 0, or the errors of
+ * `bits_first_clear`. */
 static int tables_marked(struct ext2_mount *em, uint32_t g, ext2_blk_t bitmap)
 {
-    ext2_blk_t base = ext2_group_first(em, g), end = base + ext2_group_blocks(em, g);
-    const struct jbd2_run *zone;
+    uint32_t from, end = ext2_group_blocks(em, g);
     int rc = 1;
 
-    while (rc == 1 && end > base && (zone = jbd2_table_find(&em->zones, end - 1)) != 0 &&
-           zone->phys + zone->count > base) {
-        ext2_blk_t from = zone->phys > base ? zone->phys : base;
-
-        if (zone->phys + zone->count < end) {
-            end = zone->phys + zone->count;
-        }
-        rc = bits_set(em, bitmap, (uint32_t)(from - base), (uint32_t)(end - base));
-        end = from;
+    for (; rc == 1 && own_run(em, g, &from, &end); end = from) {
+        rc = bits_set(em, bitmap, from, end);
     }
     return rc;
 }
@@ -371,15 +412,77 @@ static int bitmap_check(struct ext2_mount *em, uint32_t g)
 }
 
 /**
+ * Give up the bitmap of group `g` that `which` names, whose damage was logged,
+ * as Linux's `ext4_mark_group_bitmap_corrupted` does: what the group says is
+ * free leaves the mount's counts, and until the volume is read again nothing is
+ * allocated there and nothing freed (`bitmap_of`). Reported to the mount's
+ * policy. The caller holds the group's lock and no buffer. -EUCLEAN.
+ */
+static int bitmap_spoil(struct ext2_mount *em, uint32_t g, int which)
+{
+    const uint8_t *gd = ext2_gd(em, g);
+
+    if (which == EXT2_BLOCK_BITMAP) {
+        ext2_count_blocks(em, -(int)ext2_gd_count(gd, EXT2_GD_FREE_BLOCKS), 0);
+        *ext2_gd_state(em, g) |= EXT2_GROUP_BAD_BLOCKS;
+    } else {
+        ext2_count_inodes(em, -(int)ext2_gd_count(gd, EXT2_GD_FREE_INODES));
+        *ext2_gd_state(em, g) |= EXT2_GROUP_BAD_INODES;
+    }
+    ext2_mark_error(em);
+    return -EUCLEAN;
+}
+
+/** Check the checksum of group `g`'s bitmap in block `bitmap`, which `which`
+ * names, once for each time the block comes from the disk (`ext2_meta_sound`).
+ * 0; -EUCLEAN for a wrong one, reported (`bitmap_spoil`); or the errors of
+ * `ext2_meta_get`. The caller holds the group's lock and no buffer. */
+static int bitmap_sum_check(struct ext2_mount *em, uint32_t g, int which, ext2_blk_t bitmap)
+{
+    int kind = which == EXT2_BLOCK_BITMAP ? META_BLOCK_BITMAP : META_INODE_BITMAP;
+    const uint8_t *bits;
+    struct bbuf *buf = ext2_block_share(em, READ_BITMAP, bitmap, &bits);
+    struct ext2_meta m;
+    int rc, sound = 0;
+
+    if (buf) {
+        sound = ext2_meta_sound(em, buf, (uint32_t)(bits - buf->data), kind);
+        bcache_unshare(buf);
+    }
+    if (sound) {
+        return 0;
+    }
+    rc = ext2_meta_get(em, kind, g, bitmap, META_READ, &m);
+    if (rc == 0) {
+        rc = ext2_meta_put(&m, 0);
+    }
+    return rc == -EUCLEAN ? bitmap_spoil(em, g, which) : rc;
+}
+
+/**
  * The bitmap of group `g` that `which` names, EXT2_BLOCK_BITMAP or
- * EXT2_INODE_BITMAP, into `*block`, once a block bitmap has passed its check
- * (`bitmap_check`). 0, or the errors of that check. The caller holds the
- * group's lock.
+ * EXT2_INODE_BITMAP, into `*block`, or 0 for one that nobody has written
+ * (`bitmap_unmade`), once it has passed its checks (`bitmap_sum_check`,
+ * `bitmap_check`). 0, -EUCLEAN for a damaged one, or the errors of those
+ * checks. The caller holds the group's lock.
  */
 static int bitmap_of(struct ext2_mount *em, uint32_t g, int which, ext2_blk_t *block)
 {
+    uint32_t bad = which == EXT2_BLOCK_BITMAP ? EXT2_GROUP_BAD_BLOCKS : EXT2_GROUP_BAD_INODES;
+    int rc = 0;
+
+    *block = 0;
+    if (*ext2_gd_state(em, g) & bad) {
+        return -EUCLEAN;
+    }
+    if (bitmap_unmade(em, g, which)) {
+        return 0;
+    }
     *block = ext2_gd_place(em, g, which);
-    return which == EXT2_BLOCK_BITMAP ? bitmap_check(em, g) : 0;
+    if (em->csum.on) {
+        rc = bitmap_sum_check(em, g, which, *block);
+    }
+    return rc == 0 && which == EXT2_BLOCK_BITMAP ? bitmap_check(em, g) : rc;
 }
 
 /**
@@ -398,7 +501,11 @@ int ext2_bit_first_clear(struct ext2_mount *em, uint32_t g, int which, uint32_t 
     int rc = bitmap_of(em, g, which, &bitmap);
 
     while (rc == 0) {
-        rc = bits_first_clear(em, bitmap, from, count, &at);
+        if (bitmap == 0) {
+            at = unmade_first_clear(em, g, which, from, count);
+        } else {
+            rc = bits_first_clear(em, bitmap, from, count, &at);
+        }
         if (rc != 0) {
             break;
         }
@@ -437,12 +544,15 @@ static int bit_change(struct ext2_mount *em, uint32_t g, int which, ext2_blk_t b
     return ext2_meta_put(&m, 1);
 }
 
-/** Set bit `index` of group `g`'s bitmap that `which` names (`bitmap_of`)
- * to `value`, written in the way `how` says; 0, 1 with nothing written when
- * a bit to clear is clear already, which only damage gives and the caller
- * reports, or the errors of the read primitive (READ_BITMAP). The caller
- * holds the group's lock, so that no other change of the byte comes between
- * its read and its write. */
+/** Set bit `index` of group `g`'s bitmap that `which` names (`bitmap_of`) to
+ * `value`, written in the way `how` says; 0, 1 with nothing written when a bit
+ * to clear is clear already, which only damage gives and the caller reports, or
+ * the errors of the read primitive (READ_BITMAP). A bitmap that nobody has
+ * written has no bit to clear, and is made before one is set (`bitmap_make`).
+ * With a journal the caller stores the group's descriptor after it, in the same
+ * handle, since that has the bitmap's checksum. The caller holds the group's
+ * lock, so that no other change of the byte comes between its read and its
+ * write. */
 static int bit_write(struct ext2_mount *em, uint32_t g, int which, uint32_t index, int value,
                      int how)
 {
@@ -453,6 +563,9 @@ static int bit_write(struct ext2_mount *em, uint32_t g, int which, uint32_t inde
 
     if (rc != 0) {
         return rc;
+    }
+    if (bitmap == 0) {
+        return value ? -EIO : 1;
     }
     if (em->journal) {
         return bit_change(em, g, which, bitmap, index, value);
@@ -514,17 +627,17 @@ static int gd_write_freed(struct ext2_mount *em, uint32_t g, int how)
     return rc == -EIO && !ext2_failed(em) ? 0 : rc;
 }
 
-/** Whether group `g`'s bitmap that `which` names cannot be read, for a free,
- * which then leaves what it would clear taken: 1 once the reclaim reader has
- * reported it (`ext2_read_reclaim`), and 0 otherwise. The caller holds the
- * group's lock. */
+/** Whether group `g`'s bitmap that `which` names is damaged or cannot be read,
+ * for a free, which then leaves what it would clear taken: 1 once that was
+ * reported (`bitmap_of`, `ext2_read_reclaim`), and 0 otherwise. The caller
+ * holds the group's lock. */
 static int bitmap_reclaim(struct ext2_mount *em, uint32_t g, int which)
 {
     ext2_blk_t bitmap;
     uint8_t byte;
     int rc = bitmap_of(em, g, which, &bitmap);
 
-    if (rc == 0) {
+    if (rc == 0 && bitmap != 0) {
         rc = ext2_read_reclaim(em, READ_BITMAP, 0, (uint64_t)bitmap * em->block_size, &byte, 1);
     }
     return rc != 0;
@@ -634,6 +747,136 @@ int ext2_bitmap_turn(struct ext2_mount *em, uint32_t g)
     return bit_lock(em, g, EXT2_BLOCK_BITMAP, 0, 1);
 }
 
+/* ---- the first use of a group ---- */
+
+/** Set the bits from `from` to before `to` of `bits`. */
+static void bits_fill(uint8_t *bits, uint32_t from, uint32_t to)
+{
+    while (from < to && from % 8 != 0) {
+        bits[from / 8] = (uint8_t)(bits[from / 8] | (1u << (from % 8)));
+        from++;
+    }
+    if (from < to) {
+        k_memset(bits + from / 8, 0xFF, (to - from) / 8);
+    }
+    for (from = to - to % 8 > from ? to - to % 8 : from; from < to; from++) {
+        bits[from / 8] = (uint8_t)(bits[from / 8] | (1u << (from % 8)));
+    }
+}
+
+/** Set the bits of the volume's own blocks (`own_run`) in `bits`, the block
+ * bitmap of group `g`, and return the number of the group's other blocks. */
+static uint32_t own_fill(const struct ext2_mount *em, uint32_t g, uint8_t *bits)
+{
+    uint32_t from, end = ext2_group_blocks(em, g), free = end;
+
+    for (; own_run(em, g, &from, &end); end = from) {
+        bits_fill(bits, from, end);
+        free -= end - from;
+    }
+    return free;
+}
+
+/**
+ * Make the bitmap of group `g` that `which` names and nobody has written, in
+ * the caller's handle, before the first bit is set in it, as Linux's
+ * `ext4_init_block_bitmap` and `ext4_init_inode_bitmap` do: the volume's own
+ * blocks are used, and so is every bit behind the group's end. The descriptor
+ * loses the mark, and what it says is free is counted anew, since only then the
+ * bitmap judges it. The handle has the descriptor's block already (`gd_ready`).
+ * The caller holds the group's lock. 0, or -errno with nothing changed unless
+ * the journal has failed.
+ */
+static int bitmap_make(struct ext2_mount *em, uint32_t g, int which)
+{
+    int blocks = which == EXT2_BLOCK_BITMAP;
+    int count = blocks ? EXT2_GD_FREE_BLOCKS : EXT2_GD_FREE_INODES;
+    uint32_t free = em->ipg, end = blocks ? ext2_group_blocks(em, g) : em->ipg;
+    uint8_t *gd = ext2_gd(em, g);
+    struct ext2_meta m;
+    int more, rc = ext2_meta_get(em, blocks ? META_BLOCK_BITMAP : META_INODE_BITMAP, g,
+                                 ext2_gd_place(em, g, which), META_NEW, &m);
+
+    if (rc != 0) {
+        return rc;
+    }
+    if (blocks) {
+        free = own_fill(em, g, m.data);
+    } else {
+        ext2_gd_count_set(gd, EXT2_GD_UNUSED, em->ipg);
+    }
+    bits_fill(m.data, end, em->block_size * 8);
+    (void)ext2_meta_put(&m, 1);
+    more = (int)free - (int)ext2_gd_count(gd, count);
+    ext2_gd_count_set(gd, count, free);
+    LE16_PUT(gd + EXT2_GD_FLAGS, ext2_le16(gd + EXT2_GD_FLAGS) &
+                                     ~(blocks ? EXT2_GD_BLOCK_UNINIT : EXT2_GD_INODE_UNINIT));
+    if (blocks) {
+        ext2_count_blocks(em, more, 0);
+    } else {
+        ext2_count_inodes(em, more);
+    }
+    return ext2_gd_store(em, g);
+}
+
+/** The inodes of group `g` up to the last one that was ever used: what the
+ * slots behind them hold is nobody's, and may be anything. Without checksums a
+ * volume does not say, and all count as used, whose table mke2fs zeroed. */
+static uint32_t inodes_used(const struct ext2_mount *em, uint32_t g)
+{
+    if (!em->csum.on) {
+        return em->ipg;
+    }
+    return bitmap_unmade(em, g, EXT2_INODE_BITMAP)
+               ? 0
+               : em->ipg - ext2_gd_count(ext2_gd(em, g), EXT2_GD_UNUSED);
+}
+
+/** Whether inode `i` of group `g`, free in its bitmap, lies more than a block
+ * of the table behind the inodes used (`inodes_used`). The inodes of a group
+ * are taken in their order, so one so far is met only when the bitmap and the
+ * descriptor contradict each other. */
+static int inode_far(const struct ext2_mount *em, uint32_t g, uint32_t i)
+{
+    uint32_t per = em->block_size / em->inode_size;
+
+    return i / per > (inodes_used(em, g) + per - 1) / per;
+}
+
+/**
+ * Make group `g` ready to give out its inode `i`, in the caller's handle: both
+ * its bitmaps made where nobody has written them, the one of blocks since the
+ * inode table is in use from now on, as Linux's `__ext4_new_inode` does; and
+ * the block of the table with the inode zeroed when it is the first one used
+ * there, so that no inode before the last one used has what the disk held
+ * before. The handle has the descriptor's block already (`gd_ready`). The
+ * caller holds the group's lock. 0, or -errno with the inode not taken.
+ */
+static int inode_open(struct ext2_mount *em, uint32_t g, uint32_t i)
+{
+    uint32_t per = em->block_size / em->inode_size, ino = g * em->ipg + i + 1;
+    uint32_t used = inodes_used(em, g);
+    struct ext2_meta m;
+    int rc = 0;
+
+    if (bitmap_unmade(em, g, EXT2_BLOCK_BITMAP)) {
+        rc = bitmap_make(em, g, EXT2_BLOCK_BITMAP);
+    }
+    if (rc == 0 && bitmap_unmade(em, g, EXT2_INODE_BITMAP)) {
+        rc = bitmap_make(em, g, EXT2_INODE_BITMAP);
+    }
+    if (rc == 0 && i - i % per >= used) {
+        rc = ext2_meta_get(em, META_INODE, ino, ext2_inode_offset(em, ino) >> em->block_shift,
+                           META_NEW, &m);
+        if (rc == 0) {
+            rc = ext2_meta_put(&m, 1);
+        }
+    }
+    return rc;
+}
+
+/* ---- blocks and inodes taken and given back ---- */
+
 /** Whether the caller may take the blocks the superblock reserves: a
  * process holding CAP_SYS_RESOURCE, as Linux's ext2_has_free_blocks asks. */
 int ext2_may_use_reserved(void)
@@ -686,7 +929,13 @@ int ext2_block_refused(struct ext2_mount *em, uint32_t g, uint32_t bit)
     if (ext2_data_block_ok(em, b)) {
         return 0;
     }
-    rc = bit_put(em, g, EXT2_BLOCK_BITMAP, bit, 1);
+    rc = gd_ready(em, g);
+    if (rc == 0) {
+        rc = bit_put(em, g, EXT2_BLOCK_BITMAP, bit, 1);
+    }
+    if (rc == 0 && em->journal) {
+        rc = ext2_gd_store(em, g);
+    }
     if (rc != 0) {
         return rc;
     }
@@ -707,7 +956,9 @@ int ext2_block_refused(struct ext2_mount *em, uint32_t g, uint32_t bit)
  * stopped them and found a block all the same. With a journal the
  * descriptor's block joins the caller's handle before the bit does, and a plan
  * ends with the bit, since the store of the counts then finds its block in the
- * cache or waits for it. -ENOSPC when the group has none, -EROFS, 1 with
+ * cache or waits for it. A group that nobody has used gets its bitmap first
+ * (`bitmap_make`). -ENOSPC when the group has none, -EUCLEAN when its bitmap is
+ * damaged (`bitmap_of`), -EROFS, 1 with
  * nothing taken and the bitmap's cache block in `*turn` when the bit must wait
  * for that block's write (`bit_turn`), or -errno. The caller holds the group's
  * lock.
@@ -750,6 +1001,9 @@ static int group_take_block(struct ext2_mount *em, uint32_t g, uint32_t from, ui
         return 1;
     }
     rc = gd_ready(em, g);
+    if (rc == 0 && bitmap_unmade(em, g, EXT2_BLOCK_BITMAP)) {
+        rc = bitmap_make(em, g, EXT2_BLOCK_BITMAP);
+    }
     if (rc == 0) {
         rc = bit_put(em, g, EXT2_BLOCK_BITMAP, i, 1);
     }
@@ -829,7 +1083,7 @@ static int block_alloc(struct ext2_mount *em, ext2_blk_t hint, int node, uint32_
             }
             continue;
         }
-        if (rc != -ENOSPC) {
+        if (rc != -ENOSPC && rc != -EUCLEAN) {
             return rc;
         }
         tried++;
@@ -1078,7 +1332,8 @@ static int group_find_inode(struct ext2_mount *em, uint32_t g, uint32_t from, ui
  * Take a free inode of group `g` for `n`, as `ext2_inode_alloc` says: the
  * first whose bit is clear at or after `s_first_ino` and that the hash does
  * not hold, or one whose free the device has not had (`freed_take`).
- * -ENOSPC when the group has none, -EAGAIN under a plan, 1 with nothing
+ * -ENOSPC when the group has none, -EUCLEAN when its bitmap is damaged
+ * (`bitmap_spoil`), -EAGAIN under a plan, 1 with nothing
  * changed and the bitmap's cache block in `*turn` when its bit must wait
  * for that block's write (`bit_turn`), or -errno. The caller holds the
  * group's lock.
@@ -1114,6 +1369,11 @@ static int group_take_inode(struct ext2_mount *em, uint32_t g, int is_dir, struc
         back = *turn;
         *turn = 0;
         rc = em->journal ? gd_ready(em, g) : ext2_plan_has(em, gd_cache_block(em, g));
+        if (rc == 0 && inode_far(em, g, i)) {
+            klog(KLOG_WARN, "ext2", "group %d: inode %d is free among those never used", (int)g,
+                 (int)(base + i + 1));
+            rc = bitmap_spoil(em, g, EXT2_INODE_BITMAP);
+        }
         if (rc != 0) {
             return rc;
         }
@@ -1121,9 +1381,15 @@ static int group_take_inode(struct ext2_mount *em, uint32_t g, int is_dir, struc
     } while (!ext2_node_publish(em, n, base + i + 1));
     (void)ext2_plan_end(em);
     ext2_node_share_group(em, n, g, 4);
-    rc = bit_write(em, g, EXT2_INODE_BITMAP, i, 1, WRITE_UNFLUSHED);
+    rc = inode_open(em, g, i);
+    if (rc == 0) {
+        rc = bit_write(em, g, EXT2_INODE_BITMAP, i, 1, WRITE_UNFLUSHED);
+    }
     if (rc != 0) {
         return rc;
+    }
+    if (i >= inodes_used(em, g)) {
+        ext2_gd_count_set(gd, EXT2_GD_UNUSED, em->ipg - i - 1);
     }
     if (back != 0) {
         turn_settle(em, back);
@@ -1192,7 +1458,10 @@ int ext2_inode_alloc(struct ext2_mount *em, uint32_t parent_ino, int is_dir, str
             }
             continue;
         }
-        if (rc != -ENOSPC) {
+        if (rc == -EUCLEAN && !ext2_allocates(em)) {
+            return -EROFS;
+        }
+        if (rc != -ENOSPC && rc != -EUCLEAN) {
             return rc;
         }
         tried++;
@@ -1400,7 +1669,9 @@ void ext2_group_fetch(struct ext2_mount *em, ext2_blk_t hint)
         hint = em->first_data;
     }
     g = ext2_group_of(em, hint, &bit);
-    ext2_block_fetch(em, ext2_gd_place(em, g, EXT2_BLOCK_BITMAP) * em->block_size);
+    if (!bitmap_unmade(em, g, EXT2_BLOCK_BITMAP)) {
+        ext2_block_fetch(em, ext2_gd_place(em, g, EXT2_BLOCK_BITMAP) * em->block_size);
+    }
     ext2_gd_fetch(em, g);
 }
 

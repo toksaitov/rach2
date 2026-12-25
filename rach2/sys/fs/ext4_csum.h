@@ -38,6 +38,11 @@ void ext4_super_seal(struct ext2_meta *m);
 void ext4_desc_seal(struct ext2_meta *m);
 /** The slot of inode `m->ino` alone. */
 void ext4_inode_seal(struct ext2_meta *m);
+/** A bitmap of group `m->ino`, whose sum is in the group's descriptor: the
+ * check reads it in memory, and the seal puts it there, for the store of the
+ * descriptor that follows each change of a bitmap in the same handle. */
+int ext4_bitmap_check(const struct ext2_meta *m);
+void ext4_bitmap_seal(struct ext2_meta *m);
 int ext4_attr_check(const struct ext2_meta *m);
 void ext4_attr_seal(struct ext2_meta *m);
 
