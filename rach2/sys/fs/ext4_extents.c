@@ -1177,7 +1177,9 @@ static int tree_narrow(struct ext2_mount *em, struct ext2_node *n)
     return rc != 0 ? rc : 1;
 }
 
-/** `ext4_extent_unmap`, and with `unused` `ext4_extent_trim`. */
+/** `ext4_extent_unmap`, and with `unused` `ext4_extent_trim`. An empty range
+ * ends it at once: only the look for a range's end judges the root, which
+ * `tree_narrow` trusts. */
 static int tree_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t to,
                       int unused)
 {
@@ -1186,6 +1188,9 @@ static int tree_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from,
 
     if (!em->journal) {
         return -EROFS;
+    }
+    if (from >= to) {
+        return 0;
     }
     rc = ext2_tx_begin(em, &tx, UNMAP_ROOM, UNMAP_REVOKES);
     if (rc != 0) {

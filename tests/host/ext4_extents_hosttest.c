@@ -3224,6 +3224,36 @@ static void large_rows(void)
     file_end(n, "a large file");
 }
 
+/* ---- the ends of numbers ---- */
+
+/** A release of no block trusts nothing in the root, here the room of one from
+ * a foreign disk, and changes nothing. */
+static void ends_release(void)
+{
+    static struct ext2_node was;
+    struct ext2_node *n = file_begin(1024, "", 16);
+    uint32_t i;
+    int rc;
+
+    for (i = 0; i < 20; i++) {
+        range_make(n, i * 2, i * 2 + 1, 1, EXT2_MAP_RESERVE);
+    }
+    wr16((uint8_t *)n->block + 4, 84); /* the room of a block, not of the root */
+    memcpy(&was, n, sizeof(was));
+    rc = ext4_extent_unmap(em, n, 0xFFFFFFFFu, 0xFFFFFFFFu);
+    check(rc == 0 && memcmp(&was, n, sizeof(was)) == 0, "a release of nothing: %d", rc);
+    memcpy(n, &was, sizeof(was));
+    wr16((uint8_t *)n->block + 4, 4);
+    table_judge(n, "a release of nothing");
+    file_end(n, "a release of nothing");
+}
+
+/** Counts and sizes where 32 or 64 bits end. */
+static void ends_rows(void)
+{
+    ends_release();
+}
+
 /* ---- block numbers past 2^32 ---- */
 
 /* The volume of these rows is a sparse file of 20 TiB, of which mke2fs and the
@@ -3526,7 +3556,7 @@ int main(int argc, char **argv)
         {"failures", failures_rows}, {"stops", stops_rows},   {"directory", directory_rows},
         {"bytes", bytes_rows},       {"moves", moves_rows},   {"ranges", ranges_rows},
         {"wide", wide_rows},         {"far", far_rows},       {"given", given_rows},
-        {"large", large_rows}};
+        {"large", large_rows},       {"ends", ends_rows}};
     char flag[32];
     unsigned i;
 
