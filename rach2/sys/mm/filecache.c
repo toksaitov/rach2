@@ -1189,10 +1189,31 @@ static void fc_run_free(struct fc_run *r)
 }
 
 /**
+ * Zero what the page `p`, whose read has just ended, has past the end of its
+ * file: a read started without a wait leaves there what the device had
+ * (`read_frames`), which after a stop may be the file's own lost bytes. A
+ * mapping shows the frame itself, also once the file has grown over them, when
+ * the file has zeros there. Under `fc_lock`.
+ */
+static void fc_clear_end(const struct fc_page *p)
+{
+    uint32_t in = (uint32_t)p->file->size & (PAGE_SIZE - 1u), flags;
+    uint8_t *page;
+
+    if (in == 0 || p->file->size / PAGE_SIZE != p->pgoff) {
+        return;
+    }
+    page = kmap_cpu(fc_phys(p), &flags);
+    k_memset(page + in, 0, PAGE_SIZE - in);
+    kunmap_cpu(page, flags);
+}
+
+/**
  * The completion of the read of `count` pages of the window `arg`, a
  * `struct fc_flight`, from its page `index`, into `frames`, as
  * `block_frames_fn` calls it: each page still in the cache with that frame
- * and locked is unlocked, or dropped when `status` is an error, as
+ * and locked is unlocked, zeros past the file's end (`fc_clear_end`), or
+ * dropped when `status` is an error, as
  * `folio_end_read` marks a folio up to date or not and unlocks it, and the
  * readers waiting on their pages' queues are woken. The call that ends the
  * window's last page, after the starter has let go (`fc_flight_put`),
@@ -1220,6 +1241,7 @@ static void fc_done(void *arg, uint32_t index, const uintptr_t *frames, uint32_t
             continue;
         }
         if (status == 0) {
+            fc_clear_end(p);
             p->pfn &= ~FC_LOCK;
         } else {
             fc_drop(p);

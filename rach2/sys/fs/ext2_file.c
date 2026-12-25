@@ -440,13 +440,11 @@ static int frame_copy(const struct frame_read *fr, uint32_t i, uint64_t at)
  * and the completion is called for each page once: by the device's answer
  * for a run so started, and here for a hole, a copied page and a run the
  * device takes no such read of. A run so started takes the file's last
- * page as the device has it, with no clearing after: the bytes of a block
- * past the size are zeros on the device, since a truncation clears them
- * and a new block's image starts as zeros, but for what a stop left there
- * of the file's own (`ext2_tail_clear`), as Linux's `do_mpage_readpage`
- * reads the last block whole and clears only the blocks past it
- * (fs/mpage.c). The pages counted then are those the completion was or
- * will be called for, a failed one among them.
+ * page as the device has it, and the completion clears what is past the size
+ * (`fc_clear_end`): zeros as a rule, since a truncation clears a block there
+ * and a new block's image starts as zeros, but after a stop there may be bytes
+ * of the file's own (`ext2_tail_clear`). The pages counted then are those the
+ * completion was or will be called for, a failed one among them.
  */
 static uint32_t frame_fill(const struct frame_read *fr, uint32_t pg, uint32_t left, int *err)
 {

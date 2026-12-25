@@ -30,7 +30,8 @@
  * and neither read nor lent, until the completion unlocks them; a failed
  * read drops them; and a read whose pages a change of the file dropped
  * while it was in flight finds no page to unlock, and its frames come back
- * when its request lets them go.
+ * when its request lets them go. A file that ends inside a page reads as
+ * zeros behind its end there, whatever the device had.
  *
  * The fault rows have a mapping's fault read a page (`filecache_fault`):
  * the window's pages but those the fault has already are started, and the
@@ -240,6 +241,20 @@ void *kmap_temp(uintptr_t phys)
 void kunmap_temp(void *va)
 {
     (void)va;
+}
+
+/** The host page of the frame at `phys`, with the interrupt flag as it is. */
+void *kmap_cpu(uintptr_t phys, uint32_t *flags)
+{
+    *flags = 0;
+    return kmap_temp(phys);
+}
+
+/** Nothing to unmap. */
+void kunmap_cpu(void *va, uint32_t flags)
+{
+    (void)va;
+    (void)flags;
 }
 
 /** Copy the frame at `src` to the frame at `dst`; 0. */
@@ -675,6 +690,53 @@ static void row_readahead_locks(void)
     ra_end(0);
     check(filecache_pages() == before && frame_free_count() == free_before,
           "and the read's answer finds no page and lets the frames go");
+}
+
+/** The bytes of page `pgoff` of `node`, as a mapping is lent it, that are not
+ * `fill` before byte `end` or not 0 from there on; PAGE_SIZE + 1 for a page
+ * that is not lent. */
+static uint32_t lent_wrong(struct fake_file *node, uint32_t pgoff, int fill, uint32_t end)
+{
+    uintptr_t phys = 0;
+    const uint8_t *page;
+    struct fc_file f;
+    uint32_t i, wrong = 0;
+
+    if (!fc_file_of(&mount, node, &f) || fc_lend(&f, pgoff, 1, &phys, 1) != 1u) {
+        return PAGE_SIZE + 1u;
+    }
+    page = kmap_temp(phys);
+    for (i = 0; i < PAGE_SIZE; i++) {
+        wrong += page[i] != (i < end ? (uint8_t)fill : 0u);
+    }
+    free_frame(phys);
+    return wrong;
+}
+
+/**
+ * The read of a file's last page without a wait takes the block the file ends
+ * in whole, and the device may have bytes behind the end, which a stop left
+ * there. A mapping is lent the frame, and keeps it when the file grows, so the
+ * frame has zeros there from the read's answer on; a file that ends with its
+ * page has every byte.
+ */
+static void row_readahead_end(void)
+{
+    static const uint32_t ends[] = {1, 100, PAGE_SIZE - 1u, PAGE_SIZE};
+    uint64_t size = file_b.size;
+    uint32_t i;
+
+    for (i = 0; i < sizeof(ends) / sizeof(ends[0]); i++) {
+        file_b.size = PAGE_SIZE + ends[i];
+        check(ra_start(), "a window to the file's end is started");
+        ra_end(0);
+        check(lent_wrong(&file_b, 0, RA_FILL, PAGE_SIZE) == 0,
+              "a page before the file's end has every byte the device gave");
+        check(lent_wrong(&file_b, 1, RA_FILL, ends[i]) == 0,
+              "the last page has zeros behind the file's end");
+        filecache_forget(&mount, &file_b);
+    }
+    file_b.size = size;
 }
 
 /** The device's answer to the started read, while a fault waits for it. */
@@ -1400,6 +1462,7 @@ int main(void)
     row_holds_frame();
     row_lend_run();
     row_readahead_locks();
+    row_readahead_end();
     row_fault_waits();
     row_done_free();
     row_lock_run_fail();

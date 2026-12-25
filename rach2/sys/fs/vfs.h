@@ -417,7 +417,9 @@ struct vfs_ops {
      * device's completion or in the call for a frame it fills itself
      * (`struct block_frames_done`); the answer is then the pages it
      * started, each of which the completion will be or was called for, and
-     * the caller lets go of the frames from there on itself. */
+     * the caller lets go of the frames from there on itself. The page the
+     * file ends in may then have behind the end what the device had there,
+     * which the completion clears. */
     int32_t (*read_frames)(struct vfs_mount *mnt, void *handle, uint32_t first, uint32_t count,
                            const uintptr_t *frames, const struct block_frames_done *done);
     /* The node an open handle holds, for a type whose `open` gives a handle
