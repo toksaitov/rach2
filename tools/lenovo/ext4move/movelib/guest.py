@@ -21,6 +21,9 @@ from .durable import Stopped
 from .extfs import Refused
 
 HERE = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "guest")
+sys.path.append(os.path.join(HERE, "../../../../tests/system"))
+from guest_limit import refuse_uring  # noqa: E402
+
 CARRIED = ("vollist.py", "voljob.py")  # what a start brings beside its RAM root
 QUIET = 240.0  # seconds without a word before that is said
 MEMORY = 4096  # MiB; rsync holds every name with several of them, some 200 B
@@ -116,7 +119,9 @@ def follow(process, log, see=lambda text: None):
 
 
 def watched(words, log_path, see=lambda text: None, **more):
-    """Run QEMU with its words passed on, until it ends."""
+    """Run QEMU with its words passed on, until it ends. It gets no io_uring,
+    on which it may sleep over the guest's power off."""
+    refuse_uring()
     with (
         open(log_path, "wb") as log,
         subprocess.Popen(
