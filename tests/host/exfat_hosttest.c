@@ -2180,10 +2180,10 @@ static int replaced_is(const char *name, uint64_t size, int renamed)
 /**
  * A rename of a new file over the fixture's `name`, of `size` bytes, whose set
  * another writer made, with an entry past the name or with its two first
- * entries in two sectors, so that no one write gives it another file. Whole at
- * first, and then with each of its writes failing in turn: whatever it answers,
- * both files are as before or the rename is done, in the cache and on the
- * medium.
+ * entries in two sectors, so that one write cannot give it another file. Whole
+ * at first, and then with each of its writes failing in turn: whatever it
+ * answers, both files are as before or the rename is done, in the cache and on
+ * the medium.
  */
 static void replace_row(const char *name, uint64_t size)
 {
@@ -2220,6 +2220,81 @@ static void replace_row(const char *name, uint64_t size)
         unmount_image();
         check_consistent(what, 1);
     }
+}
+
+/** Load the volume of the replace rows with the new file on it, all on the
+ * medium: whether it is. */
+static int replace_setup(void)
+{
+    void *n;
+
+    load("--junk");
+    if (mount_rw() != 0) {
+        return 0;
+    }
+    n = undo_make(mnt.root, "new.txt", 0, "one");
+    if (n) {
+        OPS->put(&mnt, n);
+    }
+    bcache_sync(&dev);
+    settle();
+    return n != 0;
+}
+
+/**
+ * The rename of `replace_row` stopped after each of its writes, in every state
+ * the medium can be in, and mounted to write, with the check of a dirty volume.
+ * With `kept` the name then leads to the old file or to the new one. Without it
+ * the name may lead to neither, but not while the new file has its own name
+ * still, since the source goes first.
+ */
+static void replace_stop_row(const char *name, uint64_t size, int kept)
+{
+    int k, keep, keeps, writes;
+    char what[160];
+
+    if (!replace_setup()) {
+        check(0, "the replace row's volume and file");
+        return;
+    }
+    writes = writes_made;
+    check(OPS->rename(&mnt, mnt.root, "new.txt", mnt.root, name) == 0, "a rename to be stopped");
+    writes = writes_made - writes;
+    unmount_image();
+    for (k = 1; k <= writes; k++) {
+        if (!replace_setup()) {
+            check(0, "the replace row's volume and file");
+            return;
+        }
+        stop_after = writes_made + k;
+        (void)OPS->rename(&mnt, mnt.root, "new.txt", mnt.root, name);
+        keeps = model.npending < DEVMODEL_KEEP_MOST ? model.npending : DEVMODEL_KEEP_MOST;
+        for (keep = 0; keep <= keeps; keep++) {
+            devmodel_snapshot(&model, keep, snaps[keep]);
+        }
+        unmount_image();
+        for (keep = 0; keep <= keeps; keep++) {
+            load_snapshot(snaps[keep]);
+            snprintf(what, sizeof(what),
+                     "a rename over %s stopped after write %d of %d, with %d of the pending ones",
+                     name, k, writes, keep);
+            check(mount_rw() == 0 && !(mnt.flags & VFS_MS_RDONLY), what);
+            check(sized(name, size) || sized(name, 3) || (!kept && !sized("new.txt", 3)),
+                  "and the name leads to the old file or to the new one");
+            unmount_image();
+            check_consistent(what, 1);
+        }
+    }
+}
+
+/** The rows of a rename over a set that another writer made, whole, failed and
+ * stopped. */
+static void replace_rows(void)
+{
+    replace_row("vendor.txt", 7);
+    replace_row("straddle.txt", 9);
+    replace_stop_row("vendor.txt", 7, 0);
+    replace_stop_row("straddle.txt", 9, 1);
 }
 
 /**
@@ -3169,8 +3244,7 @@ int main(int argc, char **argv)
     }
     if (argc > 1 && strcmp(argv[1], "--undo-only") == 0) {
         undo_rows();
-        replace_row("vendor.txt", 7);
-        replace_row("straddle.txt", 9);
+        replace_rows();
         printf("exfat_hosttest: %s\n", fails == 0 ? "OK" : "failed");
         return fails != 0;
     }
@@ -3199,8 +3273,7 @@ int main(int argc, char **argv)
     mkdir_fail_row(0);
     mkdir_fail_row(1);
     undo_rows();
-    replace_row("vendor.txt", 7);
-    replace_row("straddle.txt", 9);
+    replace_rows();
     full_set_rows();
     scan_cost_rows();
     durability_rows();

@@ -3584,15 +3584,11 @@ static int rename_build(struct ex_mount *em, struct ex_node *d, const struct ex_
 }
 
 /** Whether a rename of `src` over `dst` may give the set `dst` the file of
- * `src` by its file and stream entries alone: they share a sector, so that one
- * write changes both, and neither set has a secondary past its name, which
- * would stay with the wrong file. */
+ * `src` by its file and stream entries alone: neither set has a secondary past
+ * its name, which would stay with the wrong file. */
 static int replaces_in_place(const struct ex_set *src, const struct ex_set *dst)
 {
-    uint32_t per_sector = BLOCK_SECTOR_SIZE / 32;
-
-    return dst->index % per_sector != per_sector - 1 &&
-           src->entries == 2 + (src->count + 14) / 15 && dst->entries == 2 + (dst->count + 14) / 15;
+    return src->entries == 2 + (src->count + 14) / 15 && dst->entries == 2 + (dst->count + 14) / 15;
 }
 
 /* A rename that gives the file another set. */
@@ -3629,14 +3625,21 @@ static int move_place(struct ex_mount *em, struct ex_move *m)
 
 /** Add to the change `c` the file and stream entries of the set that the rename
  * `m` replaces, with the source's file under the name they have: its spelling,
- * its hash and its name entries stay. 0, or -errno. */
+ * its hash and its name entries stay. They are one place, or, in a set that
+ * another writer made across two sectors, the stream entry's and then the file
+ * entry's: between the two the set names the new file with a wrong checksum
+ * alone, which the dirty-volume check writes again. 0, or -errno. */
 static int change_add_replaced(struct ex_mount *em, struct fat_change *c, const struct ex_move *m)
 {
-    uint32_t count;
-    int rc = set_load(em, m->nd, m->dst->index, &count);
+    uint32_t per_sector = BLOCK_SECTOR_SIZE / 32, index = m->dst->index, count;
+    int apart = index % per_sector == per_sector - 1;
+    int rc = set_load(em, m->nd, index, &count);
 
+    if (rc == 0 && apart) {
+        rc = change_add_entries(em, c, m->nd, index + 1, 1);
+    }
     if (rc == 0) {
-        rc = change_add_entries(em, c, m->nd, m->dst->index, 2);
+        rc = change_add_entries(em, c, m->nd, index, apart ? 1 : 2);
     }
     if (rc != 0) {
         return rc;
@@ -3646,7 +3649,10 @@ static int change_add_replaced(struct ex_mount *em, struct fat_change *c, const 
     k_memcpy(em->setbuf + 32, m->src->stream, 32);
     k_memcpy(em->setbuf + 32 + 3, m->dst->stream + 3, 3);
     set_seal(em, count);
-    k_memcpy(c->s[c->n - 1].now, em->setbuf, 64);
+    if (apart) {
+        k_memcpy(c->s[c->n - 2].now, em->setbuf + 32, 32);
+    }
+    k_memcpy(c->s[c->n - 1].now, em->setbuf, apart ? 32 : 64);
     return 0;
 }
 
@@ -3676,12 +3682,12 @@ static void node_moves(struct ex_mount *em, const struct ex_move *m)
 
 /**
  * Make the rename `m`: take the source's file entry out of use, and then give
- * the file its new name, by the replaced set's entries in one write, so that a
- * stop finds that name with the old file or with the new one, or by the file
- * entry of the new set, which `move_place` wrote; a replaced set that could not
- * be kept is taken out of use before both. Each is on the medium before the
- * next, and the last before the rename returns, since until then the medium may
- * have no name for the file. A step that fails has them all put back
+ * the file its new name, by the replaced set's entries (`change_add_replaced`),
+ * so that a stop finds that name with the old file or with the new one, or by
+ * the file entry of the new set, which `move_place` wrote; a replaced set that
+ * could not be kept is taken out of use just before that. Each is on the medium
+ * before the next, and the last before the rename returns, since until then the
+ * medium may have no name for the file. A step that fails has them all put back
  * (`fat_change_write`), and both files keep their names and their bytes. Then
  * the node moves, and what the replaced set named and the source's secondaries
  * go; what fails there is answered, with the rename done. 0, or the first
@@ -3690,10 +3696,10 @@ static void node_moves(struct ex_mount *em, const struct ex_move *m)
 static int rename_moves(struct ex_mount *em, const struct ex_move *m)
 {
     struct fat_change *c = change_begin(em);
-    int late, rc = m->dst && m->count ? change_add_use(em, c, m->nd, m->dst->index, 0) : 0;
+    int late, rc = change_add_use(em, c, m->od, m->src->index, 0);
 
-    if (rc == 0) {
-        rc = change_add_use(em, c, m->od, m->src->index, 0);
+    if (rc == 0 && m->dst && m->count) {
+        rc = change_add_use(em, c, m->nd, m->dst->index, 0);
     }
     if (rc == 0) {
         rc = m->count ? change_add_use(em, c, m->nd, m->index, 1) : change_add_replaced(em, c, m);
