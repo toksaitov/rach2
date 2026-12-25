@@ -22,11 +22,12 @@
  * from the mapping that began to store while it slept. A sync writes the pages
  * of the mappings and then the file, and a write on a mount with `sync`, or to
  * an overlay over one, ends with one; it tells an earlier failure of the file's
- * own write-back, once. A file that is immutable or append-only refuses the
- * opens and the writes that chattr(1) says. A backing file that passes through
- * to another finds the end of an append itself, and SIGKILL ends the wait for
- * its lock. An open to write is a writer of the backing file until its last
- * hold goes, a mapping's among them.
+ * own write-back once, and not to an open made after another was told, and the
+ * failure of a volume that went read-only for it by its cause. A file that is
+ * immutable or append-only refuses the opens and the writes that chattr(1)
+ * says. A backing file that passes through to another finds the end of an
+ * append itself, and SIGKILL ends the wait for its lock. An open to write is a
+ * writer of the backing file until its last hold goes, a mapping's among them.
  */
 #include "block/loop.h"
 #include "fs/fd.h"
@@ -89,6 +90,9 @@ static int sync_error;
 
 /* The failure of an earlier write-back of the file alone, or 0. */
 static int own_error;
+
+/* Whether a sync has told it, and what the pages of the mappings answer. */
+static int own_told, pages_error;
 
 /* The backing file passes through to another, whose end is `below`; and the
  * wait for its lock is ended by SIGKILL. */
@@ -468,12 +472,12 @@ int32_t vfs_append(struct vfs_mount *mnt, void *handle, const struct kernel_iove
     return (int32_t)len;
 }
 
-/** No failure of the file has been told. */
+/** Whether a sync has told the failure of the file's write-back. */
 uint32_t vfs_ino_err_sample(struct vfs_mount *mnt, uint64_t ino)
 {
     (void)mnt;
     CHECK(ino == FILE_INO, "the backing file's number");
-    return 0;
+    return (uint32_t)own_told;
 }
 
 /** Tell the failure of the file's write-back to the open that has not heard. */
@@ -484,6 +488,7 @@ int vfs_ino_err_check(struct vfs_mount *mnt, uint64_t ino, uint32_t *seen)
     (void)mnt;
     CHECK(ino == FILE_INO && seen == &file.backing_own_seen, "the file's own errors");
     *seen = own_error != 0;
+    own_told |= rc != 0;
     return rc;
 }
 
@@ -494,7 +499,7 @@ static int sync_noted(char c)
     if (synced < sizeof(syncs) - 1u) {
         syncs[synced++] = c;
     }
-    return c == 'p' ? 0 : sync_error;
+    return c == 'p' ? pages_error : sync_error;
 }
 
 /** Note an fsync. */
@@ -633,7 +638,8 @@ static int begin(uint32_t len, uint32_t flags)
     k_memset(syncs, 0, sizeof(syncs));
     size = len;
     absent = PAGES;
-    mapped = stores = looped = unreachable = sync_error = own_error = 0;
+    mapped = stores = looped = unreachable = 0;
+    sync_error = pages_error = own_error = own_told = 0;
     stacked = killed = 0;
     synced = 0;
     disk.flags = 0;
@@ -876,6 +882,14 @@ static void sync_row(void)
     own_error = -ENOSPC;
     CHECK(fuse_backing_sync(&file, 0) == -ENOSPC && fuse_backing_sync(&file, 0) == 0,
           "a sync tells an earlier failure of the file's own write-back, once");
+    fuse_file_io_release(&file);
+    CHECK(fuse_file_io_open(&file) == 0 && fuse_backing_sync(&file, 0) == 0,
+          "and tells it to no later open");
+    pages_error = -EROFS;
+    CHECK(fuse_backing_sync(&file, 0) == -EROFS, "the pages' failure is the sync's");
+    sync_error = -EIO;
+    CHECK(fuse_backing_sync(&file, 0) == -EIO,
+          "but that of a volume gone read-only is the one that made it so");
     end();
 }
 
