@@ -100,7 +100,7 @@
 #define EXT2_XATTR_MAGIC 0xEA020000u /* h_magic of an extended-attribute block */
 
 /* The bits of `i_flags` lsattr(1) sees, and those chattr(1) may change. */
-#define EXT2_FL_USER_VISIBLE    0x0003DFFFu
+#define EXT2_FL_USER_VISIBLE    0x000BDFFFu /* the extent tree's flag among them */
 #define EXT2_FL_USER_MODIFIABLE 0x000380FFu
 #define EXT2_INDEX_FL           0x00001000u /* a hashed index lies behind the entries */
 #define EXT2_HUGE_FILE_FL       0x00040000u /* i_blocks counts blocks of the volume */
