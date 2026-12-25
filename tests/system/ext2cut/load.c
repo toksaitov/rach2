@@ -1836,10 +1836,10 @@ static int named_load(void)
     static const struct {
         const char *name;
         void (*run)(void);
-    } loads[] = {{"ops", ops_load},       {"truncs", truncs_load},   {"renames", renames_load},
-                 {"mapped", mapped_load}, {"first", first_load},     {"broken", broken_load},
-                 {"mounts", mounts_load}, {"last", last_load},       {"upon", upon_load},
-                 {"trees", trees_load},   {"damage", damage_load},   {"writing", writing_load},
+    } loads[] = {{"ops", ops_load},       {"truncs", truncs_load}, {"renames", renames_load},
+                 {"mapped", mapped_load}, {"first", first_load},   {"broken", broken_load},
+                 {"mounts", mounts_load}, {"last", last_load},     {"upon", upon_load},
+                 {"trees", trees_load},   {"damage", damage_load}, {"writing", writing_load},
                  {"naming", naming_load}, {"runs", runs_load}};
     char name[32];
     size_t i;

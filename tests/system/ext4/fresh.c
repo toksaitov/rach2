@@ -224,9 +224,10 @@ static long writes(void)
     const char *at;
     long done;
     int fd = open("/proc/diskstats", O_RDONLY);
-    ssize_t n = fd < 0 ? -1 : read(fd, text, sizeof(text) - 1);
+    ssize_t n = 0;
 
-    require(n > 0 && close(fd) == 0, "/proc/diskstats");
+    require(fd >= 0 && (n = read(fd, text, sizeof(text) - 1)) > 0 && close(fd) == 0,
+            "/proc/diskstats");
     text[n] = '\0';
     at = strstr(text, " disk0 ");
     require(at != NULL && sscanf(at, " disk0 %*u %*u %*u %*u %ld", &done) == 1,
