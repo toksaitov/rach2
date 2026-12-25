@@ -1698,6 +1698,124 @@ static void late_writes(void)
           "the late writes' rows leave no request behind");
 }
 
+static int late_told;   /* the calls of the disk's `late` */
+static int late_resets; /* whether they say that the disk was reset */
+
+/** The disk's `late`: the pool's lock is free, and at the second call, when the
+ *  requests' last period is over, a disk that is not reset answers the first of
+ *  them. */
+static int late_tell(block_device_t *dev)
+{
+    (void)dev;
+    check(!req_lock.locked, "the device is told without the pool's lock");
+    if (++late_told == 2 && !late_resets) {
+        block_request_complete(late_held[0], late_held[0]->generation, 0);
+    }
+    return late_resets;
+}
+
+/**
+ * Two writes the disk keeps, whose last period ends in a reset of it: they have
+ * all their periods again, of which a clock that then moves on by minutes, as
+ * after a reset in which the machine stood, takes one. They have them so once:
+ * at a second reset they are given up on.
+ */
+static void late_renews(struct block_writes *set)
+{
+    int status, i;
+
+    late_told = 0;
+    advance(4);
+    late_resets = 1;
+    advance(4);
+    check(late_told == 2 && quarantined_count == 0,
+          "a reset at the last period leaves the requests waited for");
+    late_resets = 0;
+    kernel_ticks += 1000;
+    block_request_tick();
+    advance(3);
+    check(late_told == 3 && quarantined_count == 0, "and a machine that stood takes one period");
+    late_resets = 1;
+    advance(1);
+    check(late_told == 4 && quarantined_count == 2, "a second reset gives them no more");
+    late_resets = 0;
+    for (i = 0; i < 2; i++) {
+        check(block_writes_end(set, 0, &status) >= 0 && status == -EIO, "each fails, once");
+        block_request_complete(late_held[i], late_held[i]->generation, 0);
+    }
+}
+
+/** Send the disk two writes of `set`, which it keeps (`late_held`). */
+static void late_two(struct block_writes *set)
+{
+    uint8_t *data;
+    int i;
+
+    late_kept = 0;
+    for (i = 0; i < 2; i++) {
+        int place = block_writes_begin(set, i ? 40 : 8, 2, &data);
+
+        check(place >= 0 && block_writes_send(set, place, 0) == 0, "the disk keeps two writes");
+    }
+}
+
+/**
+ * A device with a `late` is told of each period of its requests' deadlines that
+ * ends unanswered, once for the two that end together, the last one among them,
+ * and may answer them then: the one answered at the last has ended well. The
+ * other is given up on, which stalls the device, and it is told of that one's
+ * periods until it has answered it too. A device that says it was reset has
+ * its requests waited for again (`late_renews`).
+ */
+static void late_tells(void)
+{
+    block_device_t own = other;
+    struct block_writes set;
+    process_t process;
+    uint32_t pool = pool_size, cap = device_cap;
+    int status, first_status;
+
+    own.flags = 0;
+    own.submit = late_submit;
+    own.flush = late_submit;
+    own.late = late_tell;
+    own.deadline_ticks = 4;
+    own.deadline_limit = 2;
+    k_memset(&process, 0, sizeof(process));
+    process.in_syscall = 1;
+    cpu_table[0].current = &process;
+    pool_size = REQ_LIMIT;
+    device_cap = REQ_LIMIT / 2;
+
+    late_keeps = 1;
+    check(block_writes_open(&set, &own), "the disk has sets");
+    late_two(&set);
+    advance(3);
+    check(late_told == 0, "nothing is told before a period is over");
+    advance(1);
+    check(late_told == 1 && quarantined_count == 0, "a period of two requests is told once");
+    advance(4);
+    check(late_told == 2 && quarantined_count == 1 && own.stalled,
+          "and the last period, in which the device answers one of them");
+    advance(8);
+    check(late_told == 4, "a request given up on tells it at each period");
+    check(block_writes_end(&set, 0, &first_status) >= 0 && block_writes_end(&set, 0, &status) >= 0,
+          "both have ended");
+    check(first_status + status == -EIO && first_status * status == 0,
+          "the answered one well, and the other with EIO");
+    block_request_complete(late_held[1], late_held[1]->generation, 0);
+    advance(8);
+    check(late_told == 4, "and no more once it is answered");
+    late_two(&set);
+    late_renews(&set);
+    late_keeps = 0;
+    pool_size = pool;
+    device_cap = cap;
+    cpu_table[0].current = 0;
+    check(live == 0 && quarantined_count == 0 && record_count == 0 && frame_count == 0,
+          "the told device's rows leave no request behind");
+}
+
 /** Install the fixture, run the lifecycle rows and check every release. */
 int main(void)
 {
@@ -1742,6 +1860,7 @@ int main(void)
     async_settle();
     write_sets();
     late_writes();
+    late_tells();
     check(record_count == 0 && frame_count == 0 && heap_count == 0 && keep_count == 0 &&
               list_count == 0 && live == 0 && quarantined_count == 0,
           "every request, page and buffer is released at the end");

@@ -43,9 +43,10 @@ write it covers reached the disk loses that write at such a cut.
 The hold and its release go through the disk's own BlockBackend, `qemu-io
 -d hd`: qemu-io on a node name attaches a BlockBackend of its own, which
 drains the node and so waits for the held write for ever. QEMU also cancels
-a request synchronously when the guest resets the port, so a driver that
-resets a port on a timeout while `stall` holds a write would stop QEMU
-until the hold is let go, which the host does only when every writer has
+a request synchronously when the guest resets the port, and the driver resets
+one whose command has been out for 89 seconds (`ahci_late`). `stall` ends long
+before that, four periods of DEADLINE after the last writer's request: a hold
+past it would stop QEMU, since the host lets go only when every writer has
 stopped.
 
 Usage: python3 -I tests/system/ahcisafe/check.py --list

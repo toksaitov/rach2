@@ -452,6 +452,7 @@ block_device_t *block_lag_wrap(block_device_t *backing)
     lag_device.write = 0;
     lag_device.submit = lag_submit;
     lag_device.flush = lag_flush;
+    lag_device.late = NULL; /* the backing's looks at a drvdata of its own */
     if (dead_set) {
         dead_device = lag_device;
         dead_device.submit = dead_submit;

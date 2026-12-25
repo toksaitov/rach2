@@ -24,7 +24,8 @@
  * failed answers `EIO`. The deadline of a request starts when it is
  * taken, not when its caller began to wait. A request past its deadline is
  * still waited for: the deadline is a period, and only a request unanswered
- * through a bounded number of periods in a row is given up.
+ * through a bounded number of periods in a row is given up, a number that
+ * begins again once when its device was reset for it.
  *
  * Two rules keep a waiter from waiting for ever on requests that only a late
  * answer could free. Failure is per device, where a device is the one whose
@@ -83,14 +84,15 @@
  * says otherwise, and the most the option accepts. The limit is what the
  * stall rules divide between devices; it is not a table. */
 #define REQ_LIMIT             16
-/* The deadline's period, thirty seconds of ticks; how many periods
- * in a row a request is waited for before it is given up, two minutes in
- * all; and the most seconds `rach2.blockdeadline=S` may set the period to.
- * The deadline answers a caller whose device has gone and does not judge a
- * slow one: an emulated disk on a loaded host can take more than one period
- * to answer a write. The lag device sets a single period of five seconds of
- * its own, to test a device that never answers; `rach2.blockdeadline`
- * lets a test see a late answer without waiting thirty seconds. */
+/* The deadline's period, thirty seconds of ticks; how many periods in a row a
+ * request is waited for before it is given up, two minutes in all, and as many
+ * again after a reset of its device; and the most seconds
+ * `rach2.blockdeadline=S` may set the period to. The deadline answers a caller
+ * whose device has gone and does not judge a slow one: an emulated disk on a
+ * loaded host can take more than one period to answer a write. The lag device
+ * sets a single period of five seconds of its own, to test a device that never
+ * answers; `rach2.blockdeadline` lets a test see a late answer without waiting
+ * thirty seconds. */
 #define REQ_DEFAULT_DEADLINE  MS_TO_TICKS(30000)
 #define REQ_DEFAULT_DEADLINES 4u
 #define REQ_DEADLINE_MAX_S    600u
@@ -878,6 +880,9 @@ static void req_start(struct block_request *r, block_device_t *device, block_dev
     r->taken_tick = req_clock();
     r->deadline = r->taken_tick + req_period(device);
     r->overdue = 0;
+    r->late = 0;
+    r->again = 0;
+    r->renewed = 0;
     r->taken_us = timer_now_us();
     r->flags = 0;
     if (!write) {
@@ -2217,46 +2222,88 @@ uint32_t block_release_tick(void)
     return release_tick;
 }
 
+/** `req_lock` held. Whether a period of `r`'s deadline is over, in which case
+ * the next begins now and a device with a `late` is to be told, counted in
+ * `*late`. A request given up on has periods too, until its answer. */
+static int period_over(struct block_request *r, int *late)
+{
+    if ((int32_t)(req_ticks - r->deadline) < 0) {
+        return 0;
+    }
+    r->deadline = req_ticks + req_period(r->device);
+    if (r->owner->late) {
+        r->late = 1;
+        ++*late;
+    }
+    return 1;
+}
+
 /**
- * Every tick a request spends in flight is counted as a wait tick, whether a
- * caller sleeps for it or the USB pump left it running, here or, for the ticks
- * since the last call, at its completion (`req_count_rest`); the suites bound
- * that count on every device. A request quarantined keeps its generation, so
- * the late completion still matches it. The clock advances by the ticks counted
- * since the last call, not by one a call: a late interrupt of the boot
- * processor's tick counts several ticks (`timer_own_work`, kernel.c). A
- * request taken between two calls counts only the ticks since it was taken,
- * read from the clock as `req_clock` gives it then. The clock of a guest that
- * stood, or whose host slept, moves on by minutes in one call, in which the
- * device could not answer: a request's next period begins at the call that
- * finds the last one over, so that such a call takes one period of it and not
- * all.
+ * Begin the periods of each request in flight on `device` again, which was just
+ * reset and has the commands anew, or has yet to get them: a request has all of
+ * them once more, however long the reset took, and gets them so once, so that
+ * it still ends when the device answers nothing.
  */
-void block_request_tick(void)
+static void renew(const block_device_t *device)
 {
     struct block_request *r;
     uint32_t flags = pool_lock();
-    uint32_t now = (uint32_t)kernel_ticks, passed = now - req_seen;
-    int overdue = 0;
+
+    for (r = reqs; r; r = r->next) {
+        if (r->owner == device && r->state == BLOCK_REQ_IN_FLIGHT && !r->renewed) {
+            r->renewed = 1;
+            r->overdue = 0;
+            r->deadline = req_clock() + req_period(r->device);
+        }
+    }
+    pool_unlock(flags);
+}
+
+/**
+ * Tell each device a request of which has just passed a period unanswered, once
+ * for all of its requests (`late` in block.h). The pool's lock is let go for
+ * the call, in which the device may complete requests, so the list is read
+ * again after it. From the tick, with interrupts off.
+ */
+static void tell_late(void)
+{
+    for (;;) {
+        block_device_t *device = NULL;
+        struct block_request *r;
+        uint32_t flags = pool_lock();
+
+        for (r = reqs; r; r = r->next) {
+            if (r->late && (!device || r->owner == device)) {
+                device = r->owner;
+                r->late = 0;
+            }
+        }
+        pool_unlock(flags);
+        if (!device) {
+            return;
+        }
+        if (device->late(device)) {
+            renew(device);
+        }
+    }
+}
+
+/**
+ * Give up on each request in flight whose last period is over: it is
+ * quarantined, and its caller, or its completion, is told. From the tick, with
+ * interrupts off, once the devices have been told of the period (`tell_late`),
+ * so that one that answers a request then, or is reset for it, is in time.
+ */
+static void give_up(void)
+{
+    struct block_request *r;
+    uint32_t flags = pool_lock();
     int quarantined = 0;
     int stalled = 0;
     uint64_t cpus = 0;
 
-    req_seen = now;
-    req_ticks += passed;
     for (r = reqs; r; r = r->next) {
-        if (r->state != BLOCK_REQ_IN_FLIGHT) {
-            continue;
-        }
-        block_count_wait_ticks(req_ticks - r->taken_tick < passed ? req_ticks - r->taken_tick
-                                                                  : passed);
-        if ((int32_t)(req_ticks - r->deadline) < 0) {
-            continue;
-        }
-        r->overdue++;
-        if (r->overdue < req_periods(r->device)) {
-            r->deadline = req_ticks + req_period(r->device);
-            overdue++;
+        if (r->state != BLOCK_REQ_IN_FLIGHT || r->overdue < req_periods(r->device)) {
             continue;
         }
         r->state = BLOCK_REQ_QUARANTINED;
@@ -2273,9 +2320,6 @@ void block_request_tick(void)
     }
     pool_unlock(flags);
     sched_kick_cpus(cpus);
-    if (overdue) {
-        klog(KLOG_WARN, "block", "request overdue: %d past a deadline, still waited for", overdue);
-    }
     if (!quarantined) {
         return;
     }
@@ -2298,6 +2342,63 @@ void block_request_tick(void)
         req_end_async(r, 1);
     }
     pool_wake();
+}
+
+/**
+ * Every tick a request spends in flight is counted as a wait tick, whether a
+ * caller sleeps for it or the USB pump left it running, here or, for the ticks
+ * since the last call, at its completion (`req_count_rest`); the suites bound
+ * that count on every device. A request quarantined keeps its generation, so
+ * the late completion still matches it. The clock advances by the ticks counted
+ * since the last call, not by one a call: a late interrupt of the boot
+ * processor's tick counts several ticks (`timer_own_work`, kernel.c). A
+ * request taken between two calls counts only the ticks since it was taken,
+ * read from the clock as `req_clock` gives it then. The clock of a guest that
+ * stood, or whose host slept, moves on by minutes in one call, in which the
+ * device could not answer: a request's next period begins at the call that
+ * finds the last one over, so that such a call takes one period of it and not
+ * all.
+ */
+void block_request_tick(void)
+{
+    struct block_request *r;
+    uint32_t flags = pool_lock();
+    uint32_t now = (uint32_t)kernel_ticks, passed = now - req_seen;
+    int overdue = 0;
+    int late = 0;
+    int last = 0;
+
+    req_seen = now;
+    req_ticks += passed;
+    for (r = reqs; r; r = r->next) {
+        if (r->state == BLOCK_REQ_QUARANTINED) {
+            (void)period_over(r, &late);
+        }
+        if (r->state != BLOCK_REQ_IN_FLIGHT) {
+            continue;
+        }
+        block_count_wait_ticks(req_ticks - r->taken_tick < passed ? req_ticks - r->taken_tick
+                                                                  : passed);
+        if (!period_over(r, &late)) {
+            continue;
+        }
+        r->overdue++;
+        if (r->overdue < req_periods(r->device)) {
+            overdue++;
+        } else {
+            last++;
+        }
+    }
+    pool_unlock(flags);
+    if (overdue) {
+        klog(KLOG_WARN, "block", "request overdue: %d past a deadline, still waited for", overdue);
+    }
+    if (late) {
+        tell_late();
+    }
+    if (last) {
+        give_up();
+    }
 }
 
 /** Return the next service deadline for the stopped idle tick. */

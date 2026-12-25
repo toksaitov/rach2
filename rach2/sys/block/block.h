@@ -139,6 +139,16 @@ struct block_device {
      * both. */
     int (*write_cached)(block_device_t *device, uint64_t lba, uint32_t count, const void *buffer);
     int (*flush_now)(block_device_t *device);
+    /* A period of a request's deadline is over on this device, which has not
+     * answered it: look whether an interrupt was lost or a command has been
+     * out too long, and recover from it. Called by the tick with interrupts
+     * off and without the request pool's lock, once a period for the requests
+     * whose period ended together, and on for one that was given up on until
+     * the device answers it. It may complete requests. Returns 1 when it has
+     * reset the device, whose requests in flight then have their periods once
+     * more, and otherwise 0. NULL for a device that does nothing then, or that
+     * recovers elsewhere. */
+    int (*late)(block_device_t *device);
     /* The device this one's bytes are on, or NULL for a device that is its
      * own medium. A loop device's is the device of the mount its file is on,
      * and the buffer cache reads the chain to decide whether a caller holding
@@ -513,6 +523,10 @@ struct block_request {
     uint32_t deadline;   /* tick at which the next period ends */
     uint32_t taken_tick; /* the deadlines' clock when it was taken */
     uint32_t overdue;    /* periods passed unanswered */
+    int late;            /* a period passed, and the device is yet to be told */
+    int again;           /* the driver took its command back from a silent device
+                          * and sends it a second and last time */
+    int renewed;         /* its periods began again after a reset of its device */
     int held_by_caller;  /* until the caller has read the answer or given up */
     int held_by_device;  /* until the device has answered */
     int refused;         /* given up on, it has had a later write refused, and

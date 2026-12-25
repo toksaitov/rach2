@@ -61,7 +61,8 @@ An AHCI disk whose port does not come back from a reset fails every transfer
 with
 .Er EIO
 until the next boot.
-A write that a disk has not answered in two minutes fails with
+A write that a disk has not answered in two minutes, or in four when its port
+was reset meanwhile, fails with
 .Er EIO ,
 and so does every later write over its sectors until the disk has answered it,
 since the disk could still carry out the older one after the newer.
