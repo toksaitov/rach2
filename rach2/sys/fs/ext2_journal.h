@@ -97,6 +97,15 @@ int ext2_log_end(struct ext2_mount *em);
  * whose orphans wait for a mount that writes. 0 or -errno. */
 int ext2_log_leave(struct ext2_mount *em);
 
+/**
+ * Abort the journal `j` of `em` and put the error bit in the superblock on the
+ * medium, past the journal and the cache, for a kernel that stops next
+ * (EXT2_ERRORS_PANIC): no thread runs after that to note the error. The next
+ * mount keeps the bit over its replay. Waits for the disk alone, since the
+ * caller may hold a buffer or have a handle open. A failure is logged.
+ */
+void ext2_log_panic(struct ext2_mount *em, struct jbd2 *j);
+
 /** Give back what the mount has of its journal, at the end of the record. One
  * that is open still, since the volume could not be written or the device has
  * gone, is aborted, so that the next mount replays it. */

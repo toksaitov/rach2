@@ -483,6 +483,33 @@ static void error_store(struct work *work)
     current_proc->in_syscall = 0;
 }
 
+void ext2_log_panic(struct ext2_mount *em, struct jbd2 *j)
+{
+    uint64_t blk = 1024u >> em->block_shift;
+    uint8_t *raw = kmalloc(em->block_size);
+    struct ext2_meta m;
+    int rc;
+
+    jbd2_abort(j, -EIO);
+    rc = raw ? past_read(em, blk, 1, raw) : -ENOMEM;
+    if (rc == 0) {
+        uint8_t *sb = raw + (1024u & (em->block_size - 1));
+
+        LE16_PUT(sb + 58, ext2_le16(sb + 58) | EXT2_ERROR_FS);
+        m.em = em;
+        m.data = raw;
+        ext4_super_seal(&m);
+        rc = past_write(em, blk, raw);
+    }
+    if (rc == 0) {
+        rc = past_flush(em);
+    }
+    if (rc != 0) {
+        klog(KLOG_WARN, "ext2", "superblock cannot be stored: the error is lost (%d)", rc);
+    }
+    kfree(raw);
+}
+
 void ext2_log_init(struct ext2_mount *em)
 {
     work_init(&em->log.error_work, error_store);

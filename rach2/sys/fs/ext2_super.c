@@ -963,8 +963,9 @@ static int sb_write(struct ext2_mount *em, int sync);
  * superblock stored in a handle of its own by a thread. EXT2_ERRORS_RO aborts
  * the journal, so that no change under way reaches the volume; its error goes
  * into the journal's superblock, and the next mount puts it into the volume's.
- * EXT2_ERRORS_PANIC stops the kernel. With no journal open the bit stays in
- * memory for the store at its end, if one is under way.
+ * EXT2_ERRORS_PANIC stops the kernel, the bit stored past the journal first
+ * (`ext2_log_panic`). With no journal open the bit stays in memory for the
+ * store at its end, if one is under way.
  */
 static void mark_error_logged(struct ext2_mount *em)
 {
@@ -977,6 +978,9 @@ static void mark_error_logged(struct ext2_mount *em)
     }
     spin_unlock_irqrestore(&em->count_lock, flags);
     if (em->errors == EXT2_ERRORS_PANIC) {
+        if (j) {
+            ext2_log_panic(em, j);
+        }
         k_panic("ext2: panic from previous error");
     }
     if (stop) {

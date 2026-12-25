@@ -63,7 +63,7 @@
  *
  * The groups run alone with --NAME-only: life, life-orphan, again, replay,
  * held, late, near, moved, taken, first, memory, abort, ends, half, error,
- * error-again, options, and of volumes with the features of ext4 four,
+ * error-again, panic, options, and of volumes with the features of ext4 four,
  * four-list, four-small, each, tail, busy and sums, and far on sparse ones of
  * nearly 16 TiB and of more. The test includes no hosted header, as
  * ext2_hosttest.c does not.
@@ -170,9 +170,17 @@ struct percpu cpu_table[NR_CPUS] = {{.current = &proc}};
 /* The records since the last mount, a line each, as many as fit. */
 static char records[8192];
 
-/** Print the panic's message and exit with status 3. */
+static void *panic_to[5]; /* where a panic that a row waits for goes on */
+static int panic_waited;
+
+/** Go on in the row that waits for a panic, or print the message and exit with
+ * status 3. */
 void k_panic(const char *s)
 {
+    if (panic_waited) {
+        panic_waited = 0;
+        __builtin_longjmp(panic_to, 1);
+    }
     printf("ext2_journal_hosttest: %s: %s: panic: %s\nrecords:\n%s", row, step, s, records);
     exit(3);
 }
@@ -275,12 +283,12 @@ static int disk_read(block_device_t *d, uint64_t lba, uint32_t count, void *buf)
     return 0;
 }
 
-/** Stop at a write of `lba` sent once the mount has failed, but to the
- * journal. */
+/** Stop at a write of `lba` sent once the mount has failed, but to the journal,
+ * or in a panic to the superblock. */
 static void disk_sent(uint64_t lba, uint32_t count)
 {
     (void)count;
-    check(!mnt.write_error || (in_journal && in_journal[lba]),
+    check(!mnt.write_error || (in_journal && in_journal[lba]) || (panic_waited && lba <= 2),
           "a write at sector %lu after the mount failed", (unsigned long)lba);
 }
 
@@ -2828,6 +2836,59 @@ static void error_again_rows(void)
     free(made);
 }
 
+/** Meet damage on a mount with `errors=panic`. Whether the kernel stopped. */
+static int panicked(void)
+{
+    if (__builtin_setjmp(panic_to) != 0) {
+        return 1;
+    }
+    panic_waited = 1;
+    ext2_mark_error(em);
+    panic_waited = 0;
+    return 0;
+}
+
+/**
+ * A kernel that `errors=panic` stops at damage has the error on the disk by
+ * then, though no thread runs any more that could commit it, and the mount
+ * after that keeps it over its replay.
+ */
+static void panic_rows(void)
+{
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        const struct shape *s = i ? &fours[FOUR_LIST] : &shapes[0];
+        uint8_t *made = volume_make(s), *stopped = memory(disk_bytes);
+        struct file f;
+
+        memset(known, 0, sizeof(known));
+        row_begin(made, s->name);
+        recording = 0;
+        step = "a panic";
+        went(volume_mount(s->type, 0, "errors=panic"), "the mount");
+        went(file_create(&f, 0), "a create");
+        went(file_write(&f, 0, 5000), "a write");
+        went(file_sync(&f, 5000), "an fsync");
+        check(panicked(), "the kernel goes on");
+        memcpy(stopped, disk, disk_bytes);
+        check((rd16(stopped + SB + 58) & 2) != 0, "the disk has no error: %.300s", records);
+        ext2_journal_let(em); /* the hold the panic left */
+        file_close(&f);
+        (void)volume_unmount();
+        step = "the next mount";
+        disk_load(stopped);
+        went(volume_mount(s->type, 0, ""), "the mount");
+        check(strstr(records, "the volume has errors: run e2fsck") != 0, "nothing says so: %.300s",
+              records);
+        went(volume_unmount(), "the unmount");
+        check(v_error(disk), "the disk has lost the error");
+        cut_judge(stopped, known, "the panic");
+        free(stopped);
+        free(made);
+    }
+}
+
 /** Every way to ask for a volume with a journal, and what it answers. */
 static void options_rows(void)
 {
@@ -2922,6 +2983,7 @@ int main(int argc, char **argv)
                   {"--half-only", half_rows},
                   {"--error-only", error_rows},
                   {"--error-again-only", error_again_rows},
+                  {"--panic-only", panic_rows},
                   {"--options-only", options_rows},
                   {"--four-only", four_rows},
                   {"--four-list-only", four_list_rows},
