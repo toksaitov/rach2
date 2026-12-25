@@ -569,6 +569,7 @@ Files and volumes:
 * The last put of a removed file asks for what its mappings left a few instructions before it drops the count. A page mapped in between is left to the flusher's next pass, which gives it back. The installed system has the whole fault that is in the table below.
 * A loop device whose file is on a mount with `sync` does not sync each write, as it does on Linux.
 * When the user's own part of the boot menu is cut short by a loss of power, `bootctl config` has to be run again.
+* A rename of a name to itself, or to another name of the same file, is told to `inotify` as a move, where Linux tells nothing. The installed system has it.
 
 Disks:
 
@@ -627,7 +628,7 @@ Files and disks:
 | After a loss of power a file just removed, or replaced by a rename, could still have its name, with zeros in place of all its bytes past the first 48 KiB | The disk has the removal before the file's list of blocks is cleared there | `e9ae1844cf` |
 | After a loss of power a name just removed, or given to another file by a rename, could lead to an inode already freed, or a file could count fewer names than it had, when the file had been written a moment before or memory was short | The disk has the removal before the lower count | `cd0f762c67`, `6fbcb14a34` |
 | A file that programs had mapped and then removed could, in a rare moment, keep its space on the disk after its last user had gone, and a change that a failed read had kept in memory could miss its store at the file's last close | Each close goes by the count as it is in that step, and the last asks for what the mappings left | `c8cf81336a`, `6a33ca745d` |
-| When memory ran out in the middle of a rename, or a block could not be read there, the rename failed, but a directory had both its old and its new name, and a file or an empty directory that was to be replaced could be gone; a removal could lose the file's blocks until `e2fsck` ran | The rename and the removal go on without that memory, and wait for the disk in its place. The rename of a directory that meets a block it cannot read takes the new name back | `2c4cfa9538`, `121d79d4b5` |
+| When memory ran out in the middle of a rename, or a block could not be read there, the rename failed, but a directory had both its old and its new name, and a file or an empty directory that was to be replaced could be gone; a removal could lose the file's blocks until `e2fsck` ran | The rename and the removal go on without that memory, and wait for the disk in its place. The rename of a directory that meets a block it cannot read takes the new name back | `2c4cfa9538`, `121d79d4b5`, `462f149c07` |
 | After a loss of power a file whose owner or mode had just been changed could have a part of the old one beside the new | The disk gets the owner, the group and the mode as one change left them | `c59c65d4bd` |
 | After a move on an exFAT volume whose last write failed, the `..` of the moved directory could lead to the directory it had left | It leads to the one where the directory is found | `65b439147f` |
 | When a rename on a FAT32 or exFAT volume failed part of the way, for a block that could not be read or written, the file could be left without a name, and so could the one that it was to replace | Both keep their names and their bytes, or the rename is done | `a5816cdf92`, `3e6466966a` |
