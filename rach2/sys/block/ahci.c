@@ -164,13 +164,18 @@
 #define AHCI_CMD_STEPS_MASKED 500000u
 
 /* The steps of `AHCI_CMD_POLL_US` that a port is waited for with interrupts
-   off after its link was reset under a command, and again for its IDENTIFY
-   answer: a second each. A device that needs longer is looked for again at the
-   port's next request, interrupt or polled command (`ahci_port_up`), and every
-   AHCI_LOOK_TICKS while a request waits for it (`ahci_look_run`), since the FIS
-   of its signature need not interrupt. */
+   off after its link was reset under a command, a second. A device that needs
+   longer is looked for again at the port's next request, interrupt or polled
+   command (`ahci_port_up`), and every AHCI_LOOK_TICKS while a request waits for
+   it (`ahci_look_run`), since the FIS of its signature need not interrupt. */
 #define AHCI_LINK_STEPS 100000u
 #define AHCI_LOOK_TICKS TICK_HZ
+
+/* The steps that a device which is back has for its IDENTIFY answer, five
+   seconds, as Linux's first try has (`ata_eh_identify_timeouts`,
+   drivers/ata/libata-eh.c:89): a disk may post its signature before it can read
+   what it answers with. */
+#define AHCI_IDENT_STEPS AHCI_CMD_STEPS_MASKED
 
 /* The ticks a device has to come back from a reset before its link is reset
    again: a second less than a period of the request pool. Requests taken at
@@ -1541,7 +1546,10 @@ static uint16_t ahci_ident_word(const volatile uint16_t *w, uint32_t i)
  * in flight, and compare its serial number and model with those the port was
  * brought up with, as Linux's `ata_dev_same_device` does after a reset
  * (drivers/ata/libata-core.c), since another disk may be on the cable by then.
- * The answer is polled for `AHCI_LINK_STEPS`, and its failure recovers nothing,
+ * The answer is polled for `AHCI_IDENT_STEPS`, or until the port reports a
+ * fatal error, which leaves the command in its slot: a disk that refuses
+ * IDENTIFY while it starts is asked again at the next look, and each look would
+ * else wait the whole time with interrupts off. A failure recovers nothing,
  * unlike a polled command's, whose recovery may be what called. Returns 1 for
  * the same disk, or for any while bring-up has identified none, 0 for another,
  * and -1 for no good answer.
@@ -1552,7 +1560,8 @@ static int ahci_same_disk(struct ahci_disk *d)
     /* `logbuf` is aligned to four bytes. */
     const volatile uint16_t *w = (const volatile uint16_t *)(const volatile void *)d->logbuf;
     uint32_t ci_off = ahci_port_off(d->port, AHCI_PxCI);
-    uint32_t spin = AHCI_LINK_STEPS, i;
+    uint32_t is_off = ahci_port_off(d->port, AHCI_PxIS);
+    uint32_t spin = AHCI_IDENT_STEPS, i;
 
     if (ahci_build_command(d, ATA_IDENTIFY, 0, 0, d->logbuf, BLOCK_SECTOR_SIZE, 0) != 0) {
         return -1;
@@ -1560,7 +1569,8 @@ static int ahci_same_disk(struct ahci_disk *d)
     block_count_command();
     ahci_write32(ci_off, 1u << AHCI_SLOT);
     while (ahci_read32(ci_off) & (1u << AHCI_SLOT)) {
-        if (--spin == 0) {
+        if (--spin == 0 ||
+            (spin % AHCI_FATAL_EVERY == 0 && (ahci_read32(is_off) & AHCI_PxIS_FATAL))) {
             return -1;
         }
         ahci_poll_step();
@@ -2688,10 +2698,10 @@ static void ahci_start_over(struct ahci_disk *d)
  * (`ahci_out_long`) or the device has been away for `AHCI_AWAY_TICKS` since the
  * last reset, whichever of its requests the period is of. A port that is `down`
  * is looked at once and once more after a reset, since each look at a device
- * that is silent may take a second. A port that a polled command has claimed is
- * its caller's to recover. Returns whether the port was reset and is still in
- * use: now, or for a polled caller whose drain took back the command that runs
- * or is the next to, when its request has not had its periods again.
+ * that is silent may take five seconds. A port that a polled command has
+ * claimed is its caller's to recover. Returns whether the port was reset and is
+ * still in use: now, or for a polled caller whose drain took back the command
+ * that runs or is the next to, when its request has not had its periods again.
  */
 static int ahci_late(block_device_t *device)
 {

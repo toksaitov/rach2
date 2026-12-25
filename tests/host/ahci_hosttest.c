@@ -2724,6 +2724,61 @@ static void late_return_rows(void)
           completed == 2 && last_completed == &next && last_status == 0 && !d->queue_head);
 }
 
+/** A COMRESET after which the device needs three seconds for a command. */
+static void device_slow(void)
+{
+    command_completes = 1;
+    complete_after = 300000;
+}
+
+/** A COMRESET after which the device refuses commands for now. */
+static void device_refuses(void)
+{
+    fatal_status = 2;
+}
+
+/**
+ * Check a device that is back after a reset and is slow to say which disk it
+ * is: an IDENTIFY answered after three seconds is waited for, and the write
+ * runs again. One the device refuses, as a disk may that still starts, is left
+ * at once, not waited for with interrupts off, and the look that finds it
+ * accepted sends the write again, with no reset more.
+ */
+static void late_identify_rows(void)
+{
+    struct ahci_disk *d = silent_port(1);
+
+    if (!d) {
+        return;
+    }
+    on_comreset = device_slow;
+    late_submit(d, 0);
+    ticks_now += 90 * TICK_HZ;
+    CHECK("a device is given three seconds to say which it is, and the write runs again",
+          late_period(d, 3) == 1 && p0_resets == 1 && !d->down && d->active == &active_request);
+    d->active = 0;
+
+    d = silent_port(1);
+    if (!d) {
+        return;
+    }
+    on_comreset = device_refuses;
+    late_submit(d, 0);
+    ticks_now += 90 * TICK_HZ;
+    ci_reads = 0;
+    CHECK("one that refuses to say it is left at once",
+          late_period(d, 3) == 1 && p0_resets == 1 && d->down && ci_reads < 100u &&
+              look_in == TICK_HZ && !(reg[P0 + P_CMD] & CMD_ST));
+    fatal_status = 0;
+    command_completes = 1;
+    reg[P0 + P_TFD] = 0x50;
+    ahci_look_run();
+    CHECK("and the look that finds it willing sends the write again, with no reset more",
+          !d->down && d->active == &active_request && p0_resets == 1 && completed == 0 &&
+              busy_starts == 0);
+    d->active = 0;
+}
+
 /**
  * Check a clock that moves on by ten minutes at once, as in a guest whose host
  * slept: the write that was out is given two periods more before the link of a
@@ -3022,6 +3077,7 @@ static void interrupt_rows(void)
     late_silent_rows();
     late_away_rows();
     late_return_rows();
+    late_identify_rows();
     late_jump_rows();
     drain_slow_rows();
     drain_stuck_rows();
