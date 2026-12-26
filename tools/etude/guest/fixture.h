@@ -14,6 +14,7 @@
 #define FIX_PATH        1024
 #define FIX_ARG         1024
 #define FIX_PEER_VALUES 8
+#define FIX_WHY         160 /* the reason a fixture was left, a line */
 
 /* A volume: an image of the invocation attached to a loop device. */
 struct fix_volume {
@@ -60,7 +61,7 @@ const char *fixture_prepare(struct fixtures *fx, const char *dir, const char **w
 int fixture_args(const struct fixtures *fx, char **argv, int n, int cap);
 int fixture_enter(const struct fixtures *fx, const char *work, char *prog, size_t cap,
                   const char **dir);
-int fixture_cleanup(struct fixtures *fx, const char *dir);
-int fixture_settle(const char *dir);
+int fixture_cleanup(struct fixtures *fx, const char *dir, char *why);
+int fixture_settle(const char *dir, char *why);
 
 #endif
