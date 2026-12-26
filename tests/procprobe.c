@@ -3134,9 +3134,8 @@ static void snapshot_rows(void)
  */
 static void connection_owner_rows(void)
 {
-    static const char peer[] = " 0100007F:1F91 "; /* 127.0.0.1:8081 */
-    char row[40], was[16], now[16];
-    int len, had;
+    char port[7], live[10], local[16], row[40], was[16], now[16];
+    int had;
     unsigned long args[6];
     unsigned char sa[16];
     struct handshake h;
@@ -3210,11 +3209,14 @@ static void connection_owner_rows(void)
                   ends_with(buf, n, "\n") && contains(buf, n, " 100 0 0 10 0 wnd="),
                   "a table with several rows still ends with a whole row");
 
-    /* The connecting socket's row is the established one to port 8081. */
-    len = line_field(buf, n, ":1F91 01 ", 1, row, (int)(sizeof(row) - sizeof(peer)));
-    had = len > 0 && line_field(buf, n, ":1F91 01 ", 9, was, (int)sizeof(was)) > 0;
-    for (i = 0; had && i < (int)sizeof(peer); i++) {
-        row[len + i] = peer[i];
+    /* The connecting socket's row is the established one to the listener's
+     * port, and is found again by both its addresses, whatever its state. */
+    port_text(port, 8081);
+    join3(live, (int)sizeof(live), port, "01 ", "");
+    had = line_field(buf, n, live, 1, local, (int)sizeof(local)) > 0 &&
+          line_field(buf, n, live, 9, was, (int)sizeof(was)) > 0;
+    if (had) {
+        join3(row, (int)sizeof(row), local, " 0100007F", port);
     }
     syscall1(SYS_CLOSE, cfd);
     n = slurp("/proc/net/tcp", buf, (int)sizeof(buf));
