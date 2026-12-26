@@ -34,6 +34,8 @@
 
 #include <string.h>
 
+extern long kheap_host_fail_in; /* of kheap_host.c: the allocation that fails */
+
 extern int printf(const char *format, ...);
 
 static int fails;
@@ -272,6 +274,10 @@ static void row_profile(void)
     callstat_sample(0xaaau, fp);
     check(profile_has("samples 0\nlost 0\n"), "nothing is sampled before a write asks for it");
 
+    kheap_host_fail_in = 1;
+    check(profile_write("kernel\n") == -ENOMEM && !profile_on,
+          "a start without memory for the table fails and starts nothing");
+    kheap_host_fail_in = 0;
     check(profile_write("kernel\n") == 7, "a write of kernel starts the samples");
     callstat_sample(0xaaau, fp);
     callstat_sample(0xaaau, fp);
@@ -304,6 +310,7 @@ static void row_profile(void)
     check(profile_write("kernel 2147483648") == -EINVAL && profile_has("samples 1\n"),
           "a number too large is refused and changes nothing");
     check(profile_write("0") == 1 && profile_has("samples 0\n"), "any other write zeroes them");
+    check(profile == NULL, "and frees the table");
     callstat_sample(0xaaau, fp);
     check(profile_has("samples 0\n"), "and ends them");
 }

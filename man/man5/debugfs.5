@@ -249,7 +249,9 @@ if one does; any other stops it.
 A thread ID above 2147483647, or a write whose first 24 bytes end inside
 the ID, fails with
 .Er EINVAL
-and leaves the profile as it was.
+and leaves the profile as it was, and so does a start without the memory for
+the table, some 768 KiB on x86-64, which is there only while the profile runs, with
+.Er ENOMEM .
 .It Pa lockdep/inject
 Mode 0600, only in the kernel built with
 .Ql make rach2-lockdep .

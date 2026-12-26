@@ -99,14 +99,16 @@ static volatile uint32_t ioctls_lost; /* calls of a request no slot took */
 
 /* The profile of the kernel's time: each sampled entry, instruction and
  * callers, open addressed, and the samples taken and lost, under
- * `profile_lock`. */
+ * `profile_lock`. The table takes 768 KiB on x86-64, so it is there only
+ * while the kernel is sampled: the write that starts the samples makes it and
+ * the one that ends them frees it (`callstat_profile_store`). */
 struct profile_slot {
     uintptr_t pc[CALL_PROFILE_FRAMES]; /* the instruction, then its callers, 0 past the chain */
     uint32_t entry;                    /* the process's entry: a key plus one, 0 for none */
     uint32_t cmd;                      /* the ioctl request for CALL_IOCTL, else 0 */
     uint32_t count;
 };
-static struct profile_slot profile[CALL_PROFILE_SLOTS];
+static struct profile_slot *profile; /* CALL_PROFILE_SLOTS of them, or NULL */
 static uint32_t profile_samples, profile_lost;
 static struct spinlock profile_lock = SPINLOCK_INIT_NAMED("profile");
 /* Set by a write of `kernel`: every tick in kernel mode samples, or those of
@@ -349,7 +351,8 @@ static void sample_chain(uintptr_t out[SAMPLE_PCS], uintptr_t pc, uintptr_t fp, 
 }
 
 /** Count the sample `chain` in the entry `entry`, the ioctl request `cmd`
- * for CALL_IOCTL, in the profile's table. `profile_lock` is held. */
+ * for CALL_IOCTL, in the profile's table, which is there while the kernel is
+ * sampled. `profile_lock` is held. */
 static void profile_count(const uintptr_t chain[SAMPLE_PCS], uint32_t entry, uint32_t cmd)
 {
     uintptr_t h;
@@ -696,7 +699,7 @@ int32_t callstat_profile_show(void *data, char *buf, uint32_t cap)
     text_str(&t, "\nlost ");
     text_dec(&t, profile_lost);
     text_ch(&t, '\n');
-    for (i = 0; i < CALL_PROFILE_SLOTS; i++) {
+    for (i = 0; profile && i < CALL_PROFILE_SLOTS; i++) {
         if (profile[i].count != 0) {
             text_entry(&t, profile[i].entry, profile[i].cmd);
             for (f = 0; f < CALL_PROFILE_FRAMES; f++) {
@@ -717,6 +720,7 @@ int32_t callstat_profile_store(void *data, const char __user *buf, uint32_t len)
 {
     static const char kernel[6] = {'k', 'e', 'r', 'n', 'e', 'l'};
     char word[24];
+    struct profile_slot *fresh = NULL, *old = NULL;
     uint32_t i, n, digit, tid = 0;
     int whole;
 
@@ -739,13 +743,28 @@ int32_t callstat_profile_store(void *data, const char __user *buf, uint32_t len)
         return -EINVAL;
     }
     mutex_lock(&profile_mutex);
+    if (whole && !profile) {
+        fresh = kzalloc(CALL_PROFILE_SLOTS * sizeof(*fresh));
+        if (!fresh) {
+            mutex_unlock(&profile_mutex);
+            return -ENOMEM;
+        }
+    }
     profile_hold(1);
-    k_memset(profile, 0, sizeof(profile));
+    if (fresh) {
+        profile = fresh;
+    } else if (whole) {
+        k_memset(profile, 0, CALL_PROFILE_SLOTS * sizeof(*profile));
+    } else {
+        old = profile;
+        profile = NULL;
+    }
     profile_samples = 0;
     profile_lost = 0;
     profile_tid = tid;
     profile_on = whole;
     profile_hold(0);
     mutex_unlock(&profile_mutex);
+    kfree(old);
     return (int32_t)len;
 }
