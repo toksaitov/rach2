@@ -2741,7 +2741,7 @@
         {"assertion_id": "bound-listen", "checks": "a listener binds to 127.0.0.1 and listens", "source": "program"},
         {"assertion_id": "bound-not-at-interface", "checks": "a connection to the interface address does not reach that listener", "source": "program"},
         {"assertion_id": "bound-at-loopback", "checks": "a connection to 127.0.0.1 reaches it and is accepted", "source": "program"},
-        {"assertion_id": "closed-port-refused", "checks": "a connect to a closed port fails with ECONNREFUSED", "source": "program"},
+        {"assertion_id": "closed-port-refused", "checks": "a connect to a closed port fails with ECONNREFUSED, and so does a second one of the same socket, whether or not the first waited", "source": "program"},
         {"assertion_id": "send-connecting-eagain", "checks": "a send on a nonblocking socket whose connect to 192.0.2.1 is still in its handshake fails with EAGAIN", "source": "program"},
         {"assertion_id": "second-bind-before-listen", "checks": "a second socket's bind of a port that another has bound, before either listens, succeeds", "source": "program"},
         {"assertion_id": "second-listener-refused", "checks": "once the first listens, a listen on the second fails with EADDRINUSE", "source": "program"},

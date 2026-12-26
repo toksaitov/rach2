@@ -68,11 +68,16 @@ A second connect on a socket still in
 .Dv SYN_SENT
 fails with
 .Er EALREADY .
-A listening socket, or one with any other attached TCP control block,
-gives
-.Er EISCONN ;
-this includes a control block left closed after failure.
-Close the descriptor and create a new socket for another attempt.
+After a nonblocking handshake that failed, it returns the error that ended
+it, or
+.Er ECONNABORTED
+if
+.Dv SO_ERROR
+has given that error already.
+Once a call has returned the error of a failed handshake, the socket has no
+connection, and the next connect starts another handshake.
+A listening socket, or one with any other TCP control block, gives
+.Er EISCONN .
 .Pp
 The initial retransmission timeout is one second.
 Once a round trip is measured it is the smoothed round trip plus four
@@ -232,9 +237,13 @@ A TCP handshake is already in progress in
 .It Bq Er EBADF
 .Fa fd
 is not an open descriptor.
+.It Bq Er ECONNABORTED
+A nonblocking handshake failed, and
+.Dv SO_ERROR
+has given its error.
 .It Bq Er ECONNREFUSED
-The peer answered the blocking TCP handshake with a reset or a port
-unreachable.
+The peer answered the TCP handshake, a blocking one or the nonblocking one
+before this call, with a reset or a port unreachable.
 .It Bq Er ECONNRESET
 Another thread's
 .Xr shutdown 2
@@ -255,9 +264,7 @@ one of the machine's addresses.
 The peer or the router on the way to it did not answer on the link, or a
 router reported the host unreachable or the time to live exceeded.
 .It Bq Er EISCONN
-The stream socket is listening or already has a TCP control block in
-a state other than
-.Dv SYN_SENT .
+The stream socket is listening, or has a connection or one that has ended.
 .It Bq Er ENETUNREACH
 No usable route reaches the peer, here or at a router on the way, or
 IPV6_V6ONLY excludes a mapped peer.

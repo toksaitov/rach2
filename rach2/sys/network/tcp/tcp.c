@@ -174,6 +174,12 @@ static struct tcb *tcp_batch_list;
 static void tcp_delack_quick(struct tcb *tcb);
 static void tcp_enter_quickack(struct tcb *tcb);
 
+/** Whether the handshake of `tcb`, which its own side began, is under way. */
+static int tcp_opening(const struct tcb *tcb)
+{
+    return tcb->state == TCP_SYN_SENT || (tcb->state == TCP_SYN_RCVD && !tcb->passive);
+}
+
 /** Stop all that `tcb`, which a reset, a give-up or the last
  * acknowledgement closed, waits for: the retransmission and its flags, the
  * probe, the data a cork holds, and the acknowledgement held or refused. */
@@ -3025,6 +3031,7 @@ static void tcp_giveup(struct tcb *tcb)
         socket_unref_locked(sock);
         return;
     }
+    tcb->open_failed = tcp_opening(tcb);
     tcb->state = TCP_CLOSED;
     tcp_quiet(tcb);
     tcb->so_error = tcb->soft_error ? tcb->soft_error : ETIMEDOUT;
@@ -3979,6 +3986,18 @@ static void tcp_closed_or_free(struct tcb *tcb)
     socket_tcp_closed(tcb->sock);
 }
 
+void tcp_unconnect(struct socket *sock)
+{
+    struct tcb *tcb = sock->tcb;
+
+    if (tcb->port_auto) {
+        sock->local_port = 0;
+    }
+    sock->tcb = NULL;
+    tcb->sock = NULL;
+    tcb_free(tcb);
+}
+
 /**
  * Disconnect `sock`, whose connection is in SYN_SENT, as Linux's
  * inet_shutdown has tcp_disconnect do for a shutdown in SYN_SENT
@@ -3990,14 +4009,7 @@ static void tcp_closed_or_free(struct tcb *tcb)
  */
 static void tcp_disconnect(struct socket *sock)
 {
-    struct tcb *tcb = sock->tcb;
-
-    if (tcb->port_auto) {
-        sock->local_port = 0;
-    }
-    sock->tcb = NULL;
-    tcb->sock = NULL;
-    tcb_free(tcb);
+    tcp_unconnect(sock);
     sock->so_error = ECONNRESET;
     sock->shutdown = 0;
     socket_tcp_error(sock);
@@ -5249,6 +5261,7 @@ static void tcp_reset(struct tcb *tcb)
 static void tcp_close_error(struct tcb *tcb, uint32_t error)
 {
     tcb->so_error = error;
+    tcb->open_failed = tcp_opening(tcb);
     tcb->state = TCP_CLOSED;
     tcp_quiet(tcb);
     tcb->recovering = 0;
@@ -5266,7 +5279,7 @@ static void tcp_close_error(struct tcb *tcb, uint32_t error)
  * afterwards but to put it. */
 static void tcp_take_error(struct tcb *tcb, uint32_t seq, uint32_t error, int owned)
 {
-    int opening = tcb->state == TCP_SYN_SENT || (tcb->state == TCP_SYN_RCVD && !tcb->passive);
+    int opening = tcp_opening(tcb);
 
     if (!tcb->in_use || (int32_t)(seq - tcb->snd_una) < 0 || (int32_t)(seq - tcb->snd_nxt) > 0) {
         return;

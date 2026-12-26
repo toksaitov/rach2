@@ -111,6 +111,7 @@ static uint16_t bound_listen_port, bound_client_port, closed_port, sim_port;
 #define EPIPE       32
 #define SIGPIPE     13
 #define ENOTCONN    107
+#define EALREADY    114
 #define EINPROGRESS 115
 
 #define F_SETFL       4
@@ -340,6 +341,9 @@ static const struct step {
     {"accept on 127.0.0.1", "bound-at-loopback"},
     {"refused socket", "closed-port-refused"},
     {"closed port not refused", "closed-port-refused"},
+    {"a second connect after the refusal was not refused", "closed-port-refused"},
+    {"refused socket non-blocking", "closed-port-refused"},
+    {"a connect after a nonblocking one that was refused did not tell so", "closed-port-refused"},
     {"connecting socket", "send-connecting-eagain"},
     {"connecting socket non-blocking", "send-connecting-eagain"},
     {"a nonblocking connect to 192.0.2.1 did not return EINPROGRESS", "send-connecting-eagain"},
@@ -2101,7 +2105,9 @@ static void tcp_bound_loopback(void)
 
 /** A connect to a closed loopback port is refused at once by the reset
  * that answers its SYN (RFC 793), and not left to wait for the
- * retransmissions to give up. */
+ * retransmissions to give up. The socket has no connection then, so a second
+ * connect is refused in its turn, and so is one after a connect that did not
+ * wait, once the reset has come. */
 static void tcp_refused(void)
 {
     unsigned long args[6];
@@ -2122,6 +2128,15 @@ static void tcp_refused(void)
     rc = socketcall(SC_CONNECT, args);
     if (rc != -ECONNREFUSED)
         fail("closed port not refused");
+    if (socketcall(SC_CONNECT, args) != -ECONNREFUSED)
+        fail("a second connect after the refusal was not refused");
+    if (sys_fcntl(cs, F_SETFL, O_NONBLOCK) != 0)
+        fail("refused socket non-blocking");
+    do {
+        rc = socketcall(SC_CONNECT, args);
+    } while (rc == -EINPROGRESS || rc == -EALREADY);
+    if (rc != -ECONNREFUSED)
+        fail("a connect after a nonblocking one that was refused did not tell so");
 
     sys_close(cs);
 }

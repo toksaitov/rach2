@@ -2056,6 +2056,21 @@ static int connect_done(void *arg)
     return sock->tcb == NULL || connect_established(sock) || sock->tcb->state == TCP_CLOSED;
 }
 
+/** The error of a handshake that has ended with no connection, which SO_ERROR
+ * then no longer gives, or -ECONNABORTED when SO_ERROR gave it before. The
+ * socket has no connection from then on and may connect again, as Linux's
+ * __inet_stream_connect disconnects it (net/ipv4/af_inet.c in 6.18). The caller
+ * has the socket. */
+static int32_t connect_failed(struct socket *sock)
+{
+    int32_t rc = sock->tcb->so_error != 0 ? -(int32_t)sock->tcb->so_error : -ECONNABORTED;
+
+    tcp_unconnect(sock);
+    sock->shutdown = 0;
+    socket_publish(sock);
+    return rc;
+}
+
 /**
  * Wait out the handshake of a blocking connect on the stream socket `sock`,
  * which the caller has, for at most its SO_SNDTIMEO, as Linux's
@@ -2082,23 +2097,21 @@ static int32_t connect_wait(struct socket *sock)
         rc = socket_dgram_error(sock);
         return rc != 0 ? rc : -ECONNABORTED;
     }
-    if (!connect_established(sock)) {
-        rc = sock->tcb->so_error != 0 ? -(int)sock->tcb->so_error : -ECONNABORTED;
-        sock->tcb->so_error = 0;
-        socket_publish(sock);
-    }
-    return rc;
+    return connect_established(sock) ? 0 : connect_failed(sock);
 }
 
 /** connect(2) on the stream socket `sock` to `ip`:`port`, as `do_connect`
- * describes it: with `nonblock` without the wait for the handshake. The socket
- * is the call's but for the wait. */
+ * describes it: with `nonblock` without the wait for the handshake, whose
+ * failure the next connect then tells (`connect_failed`). The socket is the
+ * call's but for the wait. */
 static int32_t stream_connect(struct socket *sock, net_addr_t ip, uint16_t port, int nonblock)
 {
     int32_t rc;
 
     socket_lock(sock);
-    if (sock->listening || sock->tcb) {
+    if (!sock->listening && sock->tcb && sock->tcb->open_failed) {
+        rc = connect_failed(sock);
+    } else if (sock->listening || sock->tcb) {
         rc = sock->tcb && sock->tcb->state == TCP_SYN_SENT ? -EALREADY : -EISCONN;
     } else {
         rc = tcp_connect(sock, ip, port);
@@ -2238,13 +2251,13 @@ static int32_t connect_echo(struct socket *sock, uintptr_t sa_ptr, int addrlen)
  * sender that is neither the old peer nor the new one.
  *
  * A stream socket that is already listening, connecting or connected keeps
- * its TCB (-EALREADY while the handshake is in progress, -EISCONN
- * otherwise); a second `tcp_connect` would allocate another and leak the
- * first, whose stale delivery could reach a socket that reused it. The error
- * of `tcp_connect` is returned as it is: the refusal of a closed port comes
- * from the handshake, not from here, so turning a full pool or a duplicate
- * pairing into -ECONNREFUSED would report a local failure as the peer's
- * answer.
+ * its TCB (-EALREADY while the handshake is in progress, the error of one that
+ * has failed, once, -EISCONN otherwise); a second `tcp_connect` would allocate
+ * another and leak the first, whose stale delivery could reach a socket that
+ * reused it. The error of `tcp_connect` is returned as it is: the refusal of a
+ * closed port comes from the handshake, not from here, so turning a full pool
+ * or a duplicate pairing into -ECONNREFUSED would report a local failure as the
+ * peer's answer.
  *
  * In a network namespace other than the first, a socket reaches what the
  * namespace's own interfaces and routes do, and 127/8 and ::1 only while its

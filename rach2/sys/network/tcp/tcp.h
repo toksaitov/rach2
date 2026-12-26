@@ -274,8 +274,12 @@ struct tcb {
      * handshake completes; NULL otherwise. */
     struct socket *listener;
     /* 1 when `tcp_connect` gave the socket an ephemeral port, which a
-     * shutdown in SYN_SENT gives back (`tcp_shutdown`). */
+     * shutdown in SYN_SENT gives back (`tcp_shutdown`), and so does a
+     * handshake that failed (`tcp_unconnect`). */
     uint8_t port_auto;
+    /* 1 for a block whose active open ended, CLOSED, before a connection:
+     * refused, timed out or unreachable. Its socket may connect again. */
+    uint8_t open_failed;
 
     uint16_t family; /* socket family, including mapped IPv4 on AF_INET6 */
     /* The network namespace of its socket, NULL for the first: it sends in
@@ -875,6 +879,14 @@ void tcp_push(struct socket *sock, int force);
  * whose block is CLOSED or in TIME_WAIT, which still takes the flags.
  */
 int tcp_shutdown(struct socket *sock, int rd, int wr);
+
+/**
+ * Free the block of `sock`, whose handshake is under way or has failed, so that
+ * the socket may connect again: a port `tcp_connect` chose is given back, and
+ * one the socket bound is kept. Nothing is sent, counted or told. The caller
+ * has the socket.
+ */
+void tcp_unconnect(struct socket *sock);
 
 /**
  * End the connection of `sock`, queued on a closing or stopped listener and
