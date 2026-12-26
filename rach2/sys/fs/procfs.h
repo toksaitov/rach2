@@ -197,9 +197,8 @@ int procfs_readlink_fd(int pid, int fd, char *buf, int cap);
 /**
  * The target of the link of the descriptor `e`, which the caller holds, into
  * `buf` of `cap` bytes, when `e` is a node of /dev or an anonymous object,
- * whose names do not change while it is open: its length, NUL-terminated; or
- * 0 for any other descriptor, a name that does not fit, or no memory. Takes
- * no lock.
+ * whose names do not change while it is open: its length, NUL-terminated; 0 for
+ * any other descriptor or a name that does not fit; or -ENOMEM. Takes no lock.
  */
 int procfs_object_path(const struct fd_entry *e, char *buf, int cap);
 
@@ -216,9 +215,10 @@ int procfs_file_path(const struct vpath *vp, char *out, int cap);
  * after that entry is removed, even if another hard link survives. Types
  * without a recorded entry use their per-node path and link count; the
  * saved exec path is used when no present path can be read.
- * Its length, -ENOENT for no such process or no program, or -EACCES for a
+ * Its length, -ENOENT for no such process or no program, -EACCES for a
  * caller that may not read the process's memory, as Linux asks a ptrace
- * read check of the reader.
+ * read check of the reader, or -ENOMEM, with which a call waits for reclaim
+ * and runs again.
  */
 int procfs_readlink_exe(int pid, char *buf, int cap);
 

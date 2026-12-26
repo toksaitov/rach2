@@ -11968,7 +11968,7 @@ static int32_t path_put_front(char *path, const char *front)
  * `dpath_dir` gives. A directory that has no mount, or whose path cannot be
  * read, has the path that the last chdir stored. The directory is held
  * meanwhile, since a thread that shares it (CLONE_FS) may chdir. 0, -ENOENT for
- * a directory that was removed, or -ENAMETOOLONG. May sleep.
+ * a directory that was removed, -ENAMETOOLONG, or -ENOMEM. May sleep.
  */
 static int32_t cwd_path(char *path)
 {
@@ -11976,11 +11976,14 @@ static int32_t cwd_path(char *path)
     struct vfs_ref at;
     int32_t rc;
 
+    if (!now) {
+        return -ENOMEM;
+    }
     vfs_cwd_hold(path, &at);
-    rc = at.mnt && now ? dpath_dir(&at, now) : -ENOENT;
+    rc = at.mnt ? dpath_dir(&at, now) : -ENOENT;
     if (rc >= 0) {
         k_memcpy(path, now, k_strlen(now) + 1);
-    } else if (rc != -ENAMETOOLONG) {
+    } else if (rc != -ENAMETOOLONG && rc != -ENOMEM) {
         rc = 0;
         if (cwd_outside(path)) {
             k_memmove(path, path + 1, k_strlen(path));

@@ -2671,19 +2671,21 @@ static void exec_commit(isr_params_t *params, struct exec_state *s)
 /**
  * Whether /proc in the calling process's root is the synthetic /proc: at
  * the root of the mount table, and in a root chroot gave the process that
- * has it by a bind, but not in one whose /proc is an ordinary directory.
+ * has it by a bind, but not in one whose /proc is an ordinary directory; or
+ * -ENOMEM.
  */
 static int proc_is_synthetic(void)
 {
     struct vfs_ref ref;
     const struct vpath *vp;
-    int yes;
+    int yes, rc;
 
     if (!current_proc->fs->root_mnt) {
         return 1;
     }
-    if (vfs_resolve(NULL, "proc", 0, &ref, NULL, 0) != 0) {
-        return 0;
+    rc = vfs_resolve(NULL, "proc", 0, &ref, NULL, 0);
+    if (rc != 0) {
+        return rc == -ENOMEM ? rc : 0;
     }
     vp = vfs_synth_vpath(ref.mnt, ref.node);
     yes = vp && vp->kind == VNODE_PROC_DIR;
@@ -2708,10 +2710,10 @@ static int32_t exec_link_name(struct exec_state *s)
     char *path = s->path;
     struct vpath vp;
     int pid;
-    int n;
+    int n = synth_classify(path, &vp) == VNODE_PROC_EXE ? proc_is_synthetic() : 0;
 
-    if (synth_classify(path, &vp) != VNODE_PROC_EXE || !proc_is_synthetic()) {
-        return 0;
+    if (n <= 0) {
+        return n;
     }
     pid = procfs_resolve_id(&vp);
     n = pid < 0 ? -ENOENT : procfs_exe_name(pid, path, VFS_PATH_MAX - 1);
@@ -8902,32 +8904,34 @@ static uint32_t vm_prot_of(uint32_t prot)
     return vmprot;
 }
 
-/** A copy in the heap of the path /proc/PID/fd would give the current
- * process's descriptor `fd`, whose entry is `e`, for /proc/PID/maps to name
- * the file a region maps; NULL when there is no room or no path. May sleep in
+/** Put in `*path` a copy in the heap of the path /proc/PID/fd would give the
+ * current process's descriptor `fd`, whose entry is `e`, for /proc/PID/maps to
+ * name the file a region maps, or NULL for none. 0, or -ENOMEM. May sleep in
  * the disk. */
-static char *fd_path_copy(const fd_entry_t *e, int fd)
+static int32_t fd_path_copy(const fd_entry_t *e, int fd, char **path)
 {
     char *buf = kmalloc(VFS_PATH_MAX);
-    char *copy = NULL;
     int n;
 
+    *path = NULL;
     if (!buf) {
-        return NULL;
+        return -ENOMEM;
     }
     n = procfs_object_path(e, buf, VFS_PATH_MAX - 1);
     if (n == 0) {
         n = procfs_readlink_fd((int)current_proc->tgid, fd, buf, VFS_PATH_MAX - 1);
     }
     if (n > 0) {
-        copy = kmalloc((uint32_t)n + 1u);
-        if (copy) {
-            k_memcpy(copy, buf, (uint32_t)n);
-            copy[n] = '\0';
+        *path = kmalloc((uint32_t)n + 1u);
+        if (*path) {
+            k_memcpy(*path, buf, (uint32_t)n);
+            (*path)[n] = '\0';
+        } else {
+            n = -ENOMEM;
         }
     }
     kfree(buf);
-    return copy;
+    return n == -ENOMEM ? n : 0;
 }
 
 /* How a new mapping is aligned to a 2 MiB huge page, as Linux 6.12's
@@ -9167,9 +9171,13 @@ static int32_t mmap_object(fd_entry_t *e, int fd, int shared, uintptr_t len, str
     src->prot = vma.prot;
     src->pgoff = vma.pgoff;
     if (src->file && !src->file->path) {
-        src->file->path = fd_path_copy(e, fd);
+        rc = fd_path_copy(e, fd, &src->file->path);
     }
-    return 0;
+    if (rc != 0) {
+        vm_file_unmap(src->file);
+        src->file = NULL;
+    }
+    return rc;
 }
 
 /** Whether a mapping with mmap's `flags` is charged to the committed

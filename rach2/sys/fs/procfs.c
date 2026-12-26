@@ -1439,8 +1439,8 @@ static int node_path_of(const struct open_file *file, const struct vfs_stat *st,
 }
 
 /** The path Linux shows of a memfd, "/memfd:NAME", from the heap: NULL for any
- * other file, or without room. */
-static char *memfd_path(const struct open_file *file)
+ * other file, or without room, which sets `*err` to -ENOMEM. */
+static char *memfd_path(const struct open_file *file, int *err)
 {
     const char *label = file->vmnt->type == &vfs_tmpfs_type ? tmpfs_label(file->vnode) : NULL;
     char *path = label ? kmalloc(k_strlen(label) + 8u) : NULL;
@@ -1448,8 +1448,17 @@ static char *memfd_path(const struct open_file *file)
     if (path) {
         k_memcpy(path, "/memfd:", 7);
         k_memcpy(path + 7, label, k_strlen(label) + 1u);
+    } else if (label) {
+        *err = -ENOMEM;
     }
     return path;
+}
+
+/** Whether the error `rc` of a file's path or attributes is the reader's
+ * answer, and not one that a recorded name stands in for. */
+static int path_error(int rc)
+{
+    return rc == -EIO || rc == -ENOMEM;
 }
 
 /** Reconstruct the executable's present path, or an open file's, from the
@@ -1459,8 +1468,8 @@ static char *memfd_path(const struct open_file *file)
  * for changes with the namespace lock free. Other paths use that lock
  * (`path_ns_lock`), but for a directory's (`dpath_dir`).
  * NULL with `*err` -EIO when the path, the held name's path or the attributes
- * cannot be read, which the reader answers, never a recorded name in its
- * place; `*err` is 0 otherwise. */
+ * cannot be read, or -ENOMEM, which the reader answers, never a recorded name
+ * in its place; `*err` is 0 otherwise. */
 static char *exe_file_path(struct open_file *file, int *deleted, int *err)
 {
     struct vfs_stat st;
@@ -1472,8 +1481,8 @@ static char *exe_file_path(struct open_file *file, int *deleted, int *err)
     if (!file || !file->vmnt) {
         return NULL;
     }
-    path = memfd_path(file);
-    if (path) {
+    path = memfd_path(file, err);
+    if (path || *err != 0) {
         *deleted = 1;
         return path;
     }
@@ -1482,39 +1491,30 @@ static char *exe_file_path(struct open_file *file, int *deleted, int *err)
         lock_mount = path_ns_lock(file->vmnt, 1);
         *deleted = vfs_name_deleted(file->name);
         path = kmalloc(VFS_PATH_MAX);
-        if (path &&
-            (rc = vfs_name_path(file->name, file->vnode, path, VFS_PATH_MAX, deleted)) != 0) {
-            if (rc == -EIO) {
-                *err = -EIO;
-            }
-            kfree(path);
-            path = NULL;
-        }
+        rc = path ? vfs_name_path(file->name, file->vnode, path, VFS_PATH_MAX, deleted) : -ENOMEM;
         if (lock_mount) {
             vfs_ns_unlock(file->vmnt);
         }
     } else {
         lock_mount = path_ns_lock(file->vmnt, 0);
+        k_memset(&st, 0, sizeof(st));
         rc = vfs_getattr(file->vmnt, file->vnode, &st);
         if (lock_mount) {
             vfs_ns_unlock(file->vmnt);
         }
-        if (rc == 0) {
-            *deleted = st.nlink == 0;
-        } else if (rc == -EIO) {
-            *err = -EIO;
-        }
-        if (!*err && !*deleted && (path = kmalloc(VFS_PATH_MAX)) != NULL &&
-            (rc = node_path_of(file, &st, path, &seen)) != 0) {
-            if (rc == -EIO) {
-                *err = -EIO;
-            }
-            kfree(path);
-            path = NULL;
+        *deleted = rc == 0 && st.nlink == 0;
+        if (!path_error(rc) && !*deleted) {
+            path = kmalloc(VFS_PATH_MAX);
+            rc = path ? node_path_of(file, &st, path, &seen) : -ENOMEM;
         }
     }
-    if (path && !seen) {
-        (void)dpath_seen(file->vmnt, path);
+    if (rc == 0 && path && !seen) {
+        rc = dpath_seen(file->vmnt, path) == -ENOMEM ? -ENOMEM : 0;
+    }
+    *err = path_error(rc) ? rc : 0;
+    if (rc != 0) {
+        kfree(path);
+        path = NULL;
     }
     fd_ofd_unref(file);
     return path;
@@ -1725,8 +1725,10 @@ static int root_link_text(const struct vfs_ref *root, int named, char *path, cha
         return exe_put(buf, cap, 0, "/");
     }
     rc = root_path_of(root, named, path, VFS_PATH_MAX, &gone);
+    if (rc == 0 && dpath_seen(root->mnt, path) == -ENOMEM) {
+        rc = -ENOMEM;
+    }
     if (rc == 0) {
-        (void)dpath_seen(root->mnt, path);
         rc = exe_put(buf, cap, 0, path);
         rc = gone ? exe_put(buf, cap, rc, " (deleted)") : rc;
     }
@@ -1737,14 +1739,20 @@ static int root_link_text(const struct vfs_ref *root, int named, char *path, cha
  * which the caller holds, into `buf` of `cap` bytes, which has the `n` bytes of
  * the path the process keeps for it: the directory's path from the caller's
  * root, or the one kept for a directory with no mount or whose path cannot be
- * had, as a removed one's. `path` has VFS_PATH_MAX bytes. The length. May
- * sleep. */
+ * had, as a removed one's. `path` has VFS_PATH_MAX bytes. The length, or
+ * -ENOMEM. May sleep. */
 static int cwd_link_text(const struct vfs_ref *cwd, char *path, char *buf, int cap, int n)
 {
+    int rc;
+
     if (!cwd->mnt) {
         return n;
     }
-    if (dpath_dir(cwd, path) >= 0) {
+    rc = dpath_dir(cwd, path);
+    if (rc == -ENOMEM) {
+        return rc;
+    }
+    if (rc >= 0) {
         n = exe_put(buf, cap, 0, path);
     }
     return vfs_dir_removed(cwd->mnt, cwd->node) ? exe_put(buf, cap, n, " (deleted)") : n;
@@ -2769,8 +2777,9 @@ static int maps_named(const vma_t *r)
  * `file`, from the reader's root, with " (deleted)" once its name is gone,
  * as /proc/PID/exe reads (`exe_text`); `recorded`, the path exec found it
  * at, stands for a name the file system cannot rebuild. A new string from
- * the heap, or NULL for no file or no room. It may sleep. */
-static char *maps_exe_name(struct open_file *file, const char *recorded)
+ * the heap; or NULL for no file, or without room, which sets `*nomem`. It may
+ * sleep. */
+static char *maps_exe_name(struct open_file *file, const char *recorded, int *nomem)
 {
     static const char mark[] = " (deleted)";
     char *now, *name;
@@ -2784,6 +2793,10 @@ static char *maps_exe_name(struct open_file *file, const char *recorded)
     }
     now = exe_file_path(file, &deleted, &err); /* a read that failed shows the recorded name */
     base = now ? now : recorded;
+    if (err == -ENOMEM) {
+        *nomem = 1;
+        return NULL;
+    }
     if (!base) {
         return NULL;
     }
@@ -2795,6 +2808,7 @@ static char *maps_exe_name(struct open_file *file, const char *recorded)
         if ((name = kmalloc(len + 1)) != NULL) {
             k_memcpy(name, base, len + 1);
         }
+        *nomem |= !name;
         return name;
     }
     len = k_strlen(base);
@@ -2802,6 +2816,7 @@ static char *maps_exe_name(struct open_file *file, const char *recorded)
         k_memcpy(name, base, len);
         k_memcpy(name + len, mark, sizeof(mark));
     }
+    *nomem |= !name;
     kfree(now);
     return name;
 }
@@ -2814,12 +2829,11 @@ static char *maps_exe_name(struct open_file *file, const char *recorded)
  * each reading and kept by none, since a reader with another root sees
  * another path. Building a path may sleep and the regions may change
  * meanwhile, so the files are gathered first under the regions' lock, each
- * with a reference, and named after; a file a region gained since, or one the
- * heap had no room to name, is shown without a path. The
- * program and the dynamic linker are named from the files of the address
- * space, held in `mn`, as Linux names their regions by their vm_file at each
- * reading, with " (deleted)" from d_path once the file is unlinked
- * (fs/proc/task_mmu.c:258-268, fs/d_path.c:286-287).
+ * with a reference, and named after; a file a region gained since is shown
+ * without a path. The program and the dynamic linker are named from the files
+ * of the address space, held in `mn`, as Linux names their regions by their
+ * vm_file at each reading, with " (deleted)" from d_path once the file is
+ * unlinked (fs/proc/task_mmu.c:258-268, fs/d_path.c:286-287).
  * A user's count of the address space is held in `mn` from the look at the
  * caller's rights (`procfs_mm_judged`) to `maps_names_free`, so that the
  * regions and the program's files stay while the target ends or runs another
@@ -2828,15 +2842,16 @@ static char *maps_exe_name(struct open_file *file, const char *recorded)
  * process that has none any more.
  * The regions' lock is waited for as Linux's m_start waits for it, with
  * `mmap_read_lock_killable`: 0; -EACCES for a caller that may not trace the
- * process; or -EINTR when SIGKILL ended a wait. What `mn` holds is the
- * caller's to free, whatever the answer.
+ * process; -EINTR when SIGKILL ended a wait; or -ENOMEM when a name has no
+ * room, since the reader cannot tell a file without one from anonymous memory.
+ * What `mn` holds is the caller's to free, whatever the answer.
  */
 static int maps_names_fill(const process_t *p, struct maps_names *mn)
 {
     struct mm *mm;
     const vma_t *r;
     uint32_t n = 0, i;
-    int rc;
+    int rc, nomem = 0;
 
     k_memset(mn, 0, sizeof(*mn));
     rc = procfs_mm_judged(p, 0, &mm);
@@ -2844,8 +2859,11 @@ static int maps_names_fill(const process_t *p, struct maps_names *mn)
     if (rc != 0 || !mm) {
         return rc;
     }
-    mn->exe = maps_exe_name(mm->exe_file, mm->exe);
-    mn->interp = maps_exe_name(mm->interp_file, mm->interp);
+    mn->exe = maps_exe_name(mm->exe_file, mm->exe, &nomem);
+    mn->interp = maps_exe_name(mm->interp_file, mm->interp, &nomem);
+    if (nomem) {
+        return -ENOMEM;
+    }
     if (mm_read_begin_killable(mm) != 0) {
         return -EINTR;
     }
@@ -2853,8 +2871,12 @@ static int maps_names_fill(const process_t *p, struct maps_names *mn)
         n += maps_named(r);
     }
     mm_read_end(mm);
-    if (n == 0 || (mn->v = kmalloc(n * sizeof(*mn->v))) == NULL) {
+    if (n == 0) {
         return 0;
+    }
+    mn->v = kmalloc(n * sizeof(*mn->v));
+    if (!mn->v) {
+        return -ENOMEM;
     }
     if (p->mm != mm) {
         kfree(mn->v);
@@ -2873,19 +2895,23 @@ static int maps_names_fill(const process_t *p, struct maps_names *mn)
         }
     }
     mm_read_end(mm);
-    for (i = 0; i < mn->n; i++) {
+    for (i = 0; i < mn->n && !nomem; i++) {
         struct procfs_text name;
 
         procfs_text_init(&name);
         procfs_file_target(&name, filemap_entry(mn->v[i].file));
-        if (!name.nomem && name.len > 0 &&
-            (mn->v[i].path = kmalloc((uint32_t)name.len + 1u)) != NULL) {
+        nomem = name.nomem || name.err == -ENOMEM;
+        if (!nomem && name.len > 0) {
+            mn->v[i].path = kmalloc((uint32_t)name.len + 1u);
+            nomem = !mn->v[i].path;
+        }
+        if (mn->v[i].path) {
             k_memcpy(mn->v[i].path, name.buf, (uint32_t)name.len);
             mn->v[i].path[name.len] = '\0';
         }
         kfree(name.buf);
     }
-    return 0;
+    return nomem ? -ENOMEM : 0;
 }
 
 /** `maps_names_fill`, with -ENOENT for a process that was reaped while the
@@ -4080,8 +4106,8 @@ static void vfs_target(struct procfs_text *t, struct open_file *file)
  * `t`: "/memfd:NAME (deleted)" for a memfd and "/secretmem (deleted)" for a
  * file of memfd_secret as Linux shows them, the present path of any other, and
  * "/" for a path the heap had no room to record. A path that cannot be read
- * sets `t`'s `err` to -EIO, which the reader answers in place of "/" or a
- * recorded path.
+ * sets `t`'s `err` to -EIO, and one refused memory to -ENOMEM, which the reader
+ * answers in place of "/" or a recorded path.
  *
  * The present path of a node is what Linux's `d_path` gives:
  * the entry the file was opened by as renames have moved it, or a directory's
@@ -4126,7 +4152,7 @@ int procfs_object_path(const fd_entry_t *e, char *buf, int cap)
         ap_str(&text, "/dev/");
         ap_str(&text, devfs_fd_name(e));
     }
-    n = text.nomem ? 0 : text.len;
+    n = text.nomem ? -ENOMEM : text.len;
     if (n >= cap) {
         n = 0;
     }
