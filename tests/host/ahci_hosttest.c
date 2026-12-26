@@ -611,11 +611,11 @@ int sched_is_enabled(void)
 }
 
 /* The sleeps for another's claim. Each ends the other caller's claim, as the
-   holder does once it can go on, unless `sleep_reclaims`, when a third caller takes the port before
-   the sleeper runs. Each sleep moves the clock, `ticks_now`, by `sleep_ticks`, and the deadline the
-   sleeper armed is the one it slept with. */
+   holder does once it can go on, but for the next `sleep_reclaims`, when a third caller takes the
+   port before the sleeper runs. Each sleep moves the clock, `ticks_now`, by `sleep_ticks`, and the
+   deadline the sleeper armed is the one it slept with. */
 static unsigned claim_sleeps;
-static int sleep_reclaims;
+static unsigned sleep_reclaims;
 static uint64_t ticks_now, sleep_ticks, slept_due;
 
 /** The clock in ticks: `ticks_now`. */
@@ -649,7 +649,9 @@ int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
     claim_sleeps++;
     slept_due = current_proc ? current_proc->wakeup_tick : 0;
     ticks_now += sleep_ticks;
-    if (!sleep_reclaims) {
+    if (sleep_reclaims != 0) {
+        sleep_reclaims--;
+    } else {
         release_other_claim();
     }
     return cond(arg) ? 0 : -1;
@@ -1165,7 +1167,7 @@ static int direct_command(struct ahci_disk *d, uint8_t command, uint64_t lba, ui
     if (ahci_claim(d, command, &steps) != 0) {
         return -EIO;
     }
-    rc = ahci_ready(d, &steps);
+    rc = ahci_port_wait(d, &steps);
     if (rc == 0) {
         rc = ahci_command_claimed(d, command, lba, count, buf, bytes, command == ATA_WRITE_DMA_EXT,
                                   &steps);
@@ -1887,7 +1889,7 @@ static void claim_deadline_rows(void)
     in_call = 1;
     ticks_now = 1000;
     sleep_ticks = 10u * TICK_HZ;
-    sleep_reclaims = 1;
+    sleep_reclaims = 100;
     CHECK("a sleeper the port is claimed from again and again gives up at its deadline",
           ahci_run_command(d, ATA_IDENTIFY, 0, 0, buf, sizeof(buf), 0) == -EIO &&
               claim_sleeps == 4 &&
@@ -1913,6 +1915,45 @@ static void claim_deadline_rows(void)
     in_call = 0;
     caller_proc.wakeup_tick = 0;
     cpu_table[0].current = 0;
+}
+
+/**
+ * Check a wait for the claim of a caller that waits for the port to recover,
+ * which may take longer than any bound: with interrupts on the wait goes on,
+ * spinning or in its sleeps, until the claim ends, and the command then runs;
+ * with them off it ends at its own five seconds.
+ */
+static void claim_recovery_rows(void)
+{
+    static uint8_t buf[512];
+    struct ahci_disk *d;
+    int way;
+
+    for (way = 0; way < 3; way++) {
+        d = silent_port(0);
+        if (!d) {
+            return;
+        }
+        command_completes = 1;
+        d->polling = d->down = 1;
+        claim_waits = claim_sleeps = 0;
+        claim_release_after = way == 0 ? 2 * AHCI_CMD_STEPS + 1000 : 0;
+        cpu_table[0].current = &caller_proc;
+        in_call = way == 1;
+        ticks_now = 1000;
+        sleep_ticks = 10u * TICK_HZ;
+        sleep_reclaims = way == 1 ? 9 : 0;
+        interrupts_masked = way == 2;
+        CHECK("a command outwaits the recovery that another one waits for, but with interrupts off",
+              ahci_run_command(d, ATA_READ_DMA_EXT, 0, 1, buf, sizeof(buf), 0) ==
+                  (way == 2 ? -EIO : 0));
+        CHECK("which it does by its own way of waiting",
+              claim_sleeps == (way == 1 ? 10u : 0u) && d->polling == (way == 2));
+        interrupts_masked = claim_release_after = 0;
+        in_call = d->polling = d->down = 0;
+        sleep_ticks = ticks_now = 0;
+        cpu_table[0].current = 0;
+    }
 }
 
 /** A concurrent block_flush samples its skip condition while PxCI is set. */
@@ -2697,16 +2738,33 @@ static void late_silent_rows(void)
     d->dead = 0;
 }
 
+/** Whether port 0's device, away or silent, has had its time after a reset, and
+ *  no more than a second over it: run the looks, which come with no period's
+ *  end, until its link is reset again or the port is given up. */
+static int away_over(struct ahci_disk *d)
+{
+    uint64_t from = ticks_now;
+    unsigned resets = p0_resets;
+
+    while (d->down && p0_resets == resets && look_in != 0) {
+        ticks_now += look_in;
+        look_in = 0;
+        ahci_look_run();
+    }
+    return ticks_now - from >= AHCI_AWAY_TICKS && ticks_now - from <= AHCI_AWAY_TICKS + TICK_HZ;
+}
+
 /**
  * Check a silent device that does not come back. While it is away its request
- * waits, and each period resets the link again: the request ends well when a
- * period finds the device back, the third too, and with EIO, the port given up,
- * at the fourth.
+ * waits, and the looks reset the link again each time its time is over: the
+ * request ends well when a look finds the device back after the last of these
+ * resets, and else with EIO at the end of its time, with the port given up.
  */
 static void late_away_rows(void)
 {
     struct ahci_disk *d;
-    int i, back;
+    unsigned i;
+    int back;
 
     for (back = 0; back < 2; back++) {
         d = silent_port(1);
@@ -2716,28 +2774,27 @@ static void late_away_rows(void)
         on_comreset = device_revived;
         link_comes_up = 0;
         late_submit(d, 0);
-        ticks_now += 60 * TICK_HZ;
-        for (i = 1; i < 3; i++) {
-            ticks_now += 30 * TICK_HZ;
-            (void)late_period(d, 2u + (uint32_t)i);
-            CHECK("each period resets the link of a device that is away, and its request waits",
-                  p0_resets == (unsigned)i && completed == 0 && !d->active &&
-                      d->queue_head == &active_request && !(reg[P0 + P_CMD] & CMD_ST));
+        ticks_now += 90 * TICK_HZ;
+        (void)late_period(d, 3);
+        delays = 0;
+        for (i = 1; i <= AHCI_RESETS; i++) {
+            link_comes_up = back && i == AHCI_RESETS;
+            CHECK("the link of a device that stays away is reset again once its time is over",
+                  p0_resets == i && away_over(d) && p0_resets == i + 1);
         }
-        link_comes_up = back;
-        ticks_now += 30 * TICK_HZ;
-        (void)ahci_late(&d->dev);
-        CHECK("and so does the third", p0_resets == 3 && completed == 0 && !d->dead);
+        CHECK("with its request waiting, and no wait but that of each COMRESET",
+              completed == 0 && delays == AHCI_RESETS * 200u &&
+                  (back ? d->active : d->queue_head) == &active_request);
         if (back) {
             late_answer();
             late_answer();
         } else {
-            ticks_now += 30 * TICK_HZ;
-            (void)ahci_late(&d->dev);
+            CHECK("no reset follows the last", away_over(d) && p0_resets == AHCI_RESETS + 1);
         }
-        CHECK("which ends it well with the device back, and else the fourth with EIO",
-              p0_resets == 3 && completed == 1 && last_status == (back ? 0 : -EIO) && !d->active &&
-                  !d->queue_head && d->dead == !back);
+        CHECK("which ends it well with the device back, and else with EIO",
+              completed == 1 && last_status == (back ? 0 : -EIO) && !d->active && !d->queue_head &&
+                  d->dead == !back);
+        CHECK("and a device that is back has all its resets again", !back || d->away == 0);
         d->dead = 0;
     }
 }
@@ -2939,38 +2996,32 @@ static void late_refusal_rows(void)
 
 /**
  * Check the end of a device that never says which it is, silent or refusing:
- * its link is reset at each period and it is asked anew, and the third such
- * period gives the port up, its write ended with EIO. The interrupts are off
+ * its link is reset again each time its time is over and it is asked anew, and
+ * then the port is given up, its write ended with EIO. The interrupts are off
  * for the 2 ms of each COMRESET and in no look between. One that came back just
- * before a period keeps its link, since a reset would begin its start anew, and
- * has it reset at a period five seconds later.
+ * before its time was over keeps its link for the five seconds it has to
+ * answer.
  */
 static void late_mute_rows(void)
 {
     struct ahci_disk *d;
     int refuses;
-    unsigned i, s;
+    unsigned i;
 
     for (refuses = 0; refuses < 2; refuses++) {
         d = asked_port(refuses ? device_refuses : device_mute);
         if (!d) {
             return;
         }
-        for (i = 2; i <= 3; i++) {
-            for (s = 0; s < 30; s++) {
-                ticks_now += TICK_HZ;
-                ahci_look_run();
-            }
-            issued = 0;
-            (void)late_period(d, 2u + i);
-            CHECK("each period resets the link, and the device is asked anew",
-                  p0_resets == i && issued != 0);
+        for (i = 1; i <= AHCI_RESETS; i++) {
+            CHECK("the link of a device that does not say which it is is reset again",
+                  away_over(d) && p0_resets == i + 1);
         }
-        ticks_now += 30 * TICK_HZ;
-        (void)late_period(d, 6);
-        CHECK("the third gives the port up, and the write ends with EIO",
-              d->dead && completed == 1 && last_status == -EIO && !d->queue_head);
-        CHECK("with no wait but that of each COMRESET", p0_resets == 3 && delays == 3 * 200);
+        issued = 0;
+        CHECK("it is asked anew, and then the port is given up, and the write ends with EIO",
+              away_over(d) && p0_resets == AHCI_RESETS + 1 && d->dead && completed == 1 &&
+                  last_status == -EIO && !d->queue_head && (issued != 0) == refuses);
+        CHECK("with no wait but that of each COMRESET", delays == p0_resets * 200);
         d->dead = d->resets = 0;
     }
 
@@ -2984,47 +3035,87 @@ static void late_mute_rows(void)
     late_submit(d, 0);
     ticks_now += 90 * TICK_HZ;
     (void)late_period(d, 3);
+    (void)look_on(d, AHCI_AWAY_TICKS - TICK_HZ);
     link_comes_up = 1;
     reg[P0 + P_SSTS] = 0x123;
     reg[P0 + P_TFD] = 0x50;
-    ticks_now += 30 * TICK_HZ;
-    CHECK("a device that a period finds back is asked, and its link not reset",
-          late_period(d, 4) == 0 && p0_resets == 1 && reg[P0 + P_CI] == 1u && look_in == 1);
-    ticks_now += 5 * TICK_HZ;
-    (void)late_period(d, 5);
-    CHECK("five seconds later a period resets it", p0_resets == 2);
+    (void)look_on(d, TICK_HZ);
+    CHECK("a device that comes back late is asked", p0_resets == 1 && d->asked == AHCI_ASK_OUT);
+    (void)look_on(d, 5 * TICK_HZ - 1);
+    CHECK("and has five seconds to answer", p0_resets == 1 && d->asked == AHCI_ASK_OUT);
+    (void)look_on(d, 1);
+    CHECK("after which its link is reset", p0_resets == 2);
     identify_answered();
-    ahci_look_run();
+    (void)look_on(d, 1);
     CHECK("and its answer then sends the write again",
           !d->down && d->active == &active_request && completed == 0);
     d->active = 0;
     d->resets = 0;
 }
 
+/** The COMRESETs of the polled rows after which the device answers again, 0 for
+ *  none of them. */
+static unsigned polled_helps;
+
+/** A COMRESET after which the device stays away, until the `polled_helps`th. */
+static void polled_comreset(void)
+{
+    link_comes_up = polled_helps && p0_resets >= polled_helps;
+    command_completes = link_comes_up;
+}
+
 /**
- * Check a port with no `late`, whose driver polls every command: one that finds
- * the question unanswered to the end of its bound fails and takes it back, and
- * the next one asks anew and runs.
+ * Check a port whose driver polls every command, as early in the start and on a
+ * controller with no interrupt. A command that finds the device away waits, and
+ * resets the link again each time the device has had its time, with the clock
+ * standing still: it ends well when a reset has helped, and else with EIO, the
+ * port given up. With interrupts off each command waits five seconds, and the
+ * resets come as they do for one that waits on.
  */
-static void polled_identify_rows(void)
+static void polled_away_rows(void)
 {
     static uint8_t buf[512];
-    struct ahci_disk *d = silent_port(1);
+    const unsigned time = AHCI_AWAY_TICKS * (AHCI_TICK_US / 10u);
+    struct ahci_disk *d;
+    unsigned tries;
 
-    if (!d) {
-        return;
+    for (polled_helps = 0; polled_helps <= AHCI_RESETS + 1; polled_helps++) {
+        int well = polled_helps != 0;
+
+        if (polled_helps == 1) {
+            continue;
+        }
+        for (tries = 1; tries <= 100; tries += 99) {
+            int rc = -EIO;
+            unsigned n;
+
+            d = silent_port(1);
+            if (!d) {
+                return;
+            }
+            d->dev.late = 0;
+            on_comreset = polled_comreset;
+            (void)ahci_run_command(d, ATA_READ_DMA_EXT, 0, 1, buf, sizeof(buf), 0);
+            CHECK("the reset under a polled command leaves the device away",
+                  p0_resets == 1 && d->down);
+            delays = 0;
+            interrupts_masked = tries > 1;
+            for (n = 0; n < tries && rc != 0 && !d->dead; n++) {
+                rc = ahci_run_command(d, ATA_READ_DMA_EXT, 0, 1, buf, sizeof(buf), 0);
+            }
+            interrupts_masked = 0;
+            CHECK("polled commands reset the link of a device that is away until it is back",
+                  rc == (well ? 0 : -EIO) && d->dead == !well && !d->polling &&
+                      p0_resets == (well ? polled_helps : AHCI_RESETS + 1));
+            CHECK("after the time it has each time, whatever the clock says",
+                  delays >= time * (well ? polled_helps - 1 : AHCI_RESETS + 1) &&
+                      delays <= (time + 1000) * (well ? polled_helps - 1 : AHCI_RESETS + 1));
+            CHECK("in one command, or in several of five seconds with interrupts off",
+                  tries == 1 ? n == 1
+                             : n == (delays + AHCI_CMD_STEPS_MASKED - 1) / AHCI_CMD_STEPS_MASKED);
+            d->dead = 0;
+        }
     }
-    d->dev.late = 0;
-    on_comreset = device_mute;
-    (void)ahci_run_command(d, ATA_READ_DMA_EXT, 0, 1, buf, sizeof(buf), 0);
-    delays = 0;
-    CHECK("a polled command waits for the answer within its bound and fails",
-          ahci_run_command(d, ATA_READ_DMA_EXT, 0, 1, buf, sizeof(buf), 0) == -EIO && d->down &&
-              delays == AHCI_CMD_STEPS - 1u && p0_resets == 1);
-    command_completes = 1;
-    CHECK("and the next one asks anew and runs",
-          ahci_run_command(d, ATA_READ_DMA_EXT, 0, 1, buf, sizeof(buf), 0) == 0 && !d->down &&
-              p0_resets == 1);
 }
 
 /** Port 0 `down` after a polled command's reset, its IDENTIFY out for a device
@@ -4170,7 +4261,7 @@ static void interrupt_rows(void)
     late_identify_rows();
     late_refusal_rows();
     late_mute_rows();
-    polled_identify_rows();
+    polled_away_rows();
     old_question_rows();
     stop_slow_rows();
     stop_later_rows();
@@ -4185,6 +4276,7 @@ static void interrupt_rows(void)
     claim_bound_rows();
     claim_wait_rows();
     claim_deadline_rows();
+    claim_recovery_rows();
 }
 
 /**
