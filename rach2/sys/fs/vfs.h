@@ -1101,6 +1101,10 @@ struct vfs_ref {
  * it (`vfs_synth_vpath`); any other gets none, but may get a file of a mount
  * below them. */
 #define VFS_WALK_TABLES   0x1000
+/* With VFS_WALK_NOFOLLOW, the entry the caller asked for is kept for a link at
+ * the end of the path too: for a change of the link itself, which inotify tells
+ * its directory of. */
+#define VFS_WALK_LINK     0x2000
 
 /** Whether the relative path `path` has no name in it, only "." and slashes,
  * and so names the directory it starts from. */
@@ -2702,6 +2706,9 @@ int vfs_node_ino(struct vfs_mount *mnt, void *node, uint64_t *ino);
  * the file's own inotify watches; the caller, which knows the name, tells its
  * directory's. */
 int vfs_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st);
+/** `vfs_setattr` with nobody told: for a caller that knows the entry, and tells
+ * the directory's watches first and then the file's own, as Linux does. */
+int vfs_setattr_untold(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st);
 /** The inotify events of a setattr of `what`, by Linux's `fsnotify_change`:
  * the size and the modification time alone are a change of the data, and
  * both times together are utime's change of the attributes; 0 for none. */
@@ -2981,5 +2988,7 @@ int vfs_may_access(struct vfs_mount *mnt, void *node, const struct vfs_stat *st,
  * Unsupported types list empty and return -EOPNOTSUPP otherwise. Enforces
  * read-only and inode flags. */
 int vfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg);
+/** `vfs_xattr` with nobody told, as `vfs_setattr_untold`. */
+int vfs_xattr_untold(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg);
 
 #endif /* _VFS_H_ */

@@ -320,14 +320,16 @@ struct open_file {
 /* An open(2) made the description, which reports its open and close, and
  * made it for writing; the file it is open on is a directory; the open
  * created the file, which the open's own report reads and clears; the file is
- * a FIFO, whose reads and writes its directory does not hear of; and `ino` is
- * the number of a device's node, which inotify asked for. */
+ * a FIFO, whose reads and writes its directory does not hear of; `ino` is the
+ * number of a device's node, which inotify asked for; and the open's O_TRUNC
+ * took the file's set-id bits, which its report reads and clears. */
 #define OFD_WATCH_OPEN  1u
 #define OFD_WATCH_WRITE 2u
 #define OFD_WATCH_DIR   4u
 #define OFD_WATCH_MADE  8u
 #define OFD_WATCH_FIFO  16u
 #define OFD_WATCH_INO   32u
+#define OFD_WATCH_SETID 64u
 
 /*
  * A file descriptor: what it refers to and the descriptor's own flags. A

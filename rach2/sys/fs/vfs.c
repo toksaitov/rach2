@@ -3818,7 +3818,8 @@ static int walk_follow(struct walk *w, void *found, const struct vfs_stat *st, c
  * a link, a regular file, FIFO, socket or device node, whose descriptor
  * rebuilds its path from the entry, as an O_PATH one that a bind names through
  * /proc/self/fd does, and the attributes of the directory. A directory has its
- * own path (`vfs_node_path`), and a link is followed past or names no file. A
+ * own path (`vfs_node_path`), and the entry of a link, which is the path's end
+ * only for a walk that follows none there, is for VFS_WALK_LINK alone. A
  * walk that never goes in WALK_BIG keeps none of a type of tables, whose open
  * files have none, and of a file O_CREAT
  * opens in a sticky directory it notes that directory's mode and owner. The
@@ -3839,7 +3840,8 @@ static int walk_keep_last(struct walk *w, void *found, const char *leaf, const s
         rc = walk_attrs(mnt, found, &own);
         st = &own;
     }
-    entry = entry && rc == 0 && !VFS_IS_DIR(st->mode) && (st->mode & VFS_S_IFMT) != VFS_S_IFLNK;
+    entry = entry && rc == 0 && !VFS_IS_DIR(st->mode) &&
+            ((st->mode & VFS_S_IFMT) != VFS_S_IFLNK || (w->flags & VFS_WALK_LINK));
     if (entry && w->cached) {
         entry = !walk_by_table(mnt);
     }
@@ -5047,7 +5049,7 @@ static __inline__ int resolve_once(struct walk *w, const struct vfs_ref *start, 
 
     if (!path || !vfs_root_mounted() || (!start && path_buf_start(path, &held, &rest) != 0) ||
         (flags & ~(VFS_WALK_NOFOLLOW | VFS_WALK_REAL_IDS | VFS_WALK_CREATE | VFS_WALK_TABLES |
-                   VFS_WALK_GONE)) ||
+                   VFS_WALK_GONE | VFS_WALK_LINK)) ||
         (current_proc && current_proc->walk_replay)) {
         return VFS_CACHED_MISS;
     }
@@ -6646,7 +6648,7 @@ uint32_t vfs_setattr_events(int what)
     return mask;
 }
 
-int vfs_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st)
+int vfs_setattr_untold(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st)
 {
     int rc;
 
@@ -6667,6 +6669,13 @@ int vfs_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_st
     if (what & VFS_SET_SIZE) {
         filecache_forget(mnt, node);
     }
+    return rc;
+}
+
+int vfs_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st)
+{
+    int rc = vfs_setattr_untold(mnt, node, what, st);
+
     if (rc == 0 && inotify_watches) {
         uint32_t events = vfs_setattr_events(what);
 
@@ -13786,11 +13795,8 @@ void vfs_dirs_put(struct fs_struct *fs)
     vfs_text_free(fs->root_name);
 }
 
-int vfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
+int vfs_xattr_untold(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
 {
-    struct vfs_stat st;
-    int rc;
-
     if (vfs_mount_gone(mnt))
         return -EIO;
     if (!mnt->type->ops->xattr)
@@ -13801,7 +13807,14 @@ int vfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
         if (guard_node(mnt, node))
             return -EPERM;
     }
-    rc = mnt->type->ops->xattr(mount_base(mnt), node, arg);
+    return mnt->type->ops->xattr(mount_base(mnt), node, arg);
+}
+
+int vfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
+{
+    struct vfs_stat st;
+    int rc = vfs_xattr_untold(mnt, node, arg);
+
     if (rc == 0 && arg->op >= VFS_XATTR_SET && inotify_watches && watched_node(mnt, node, &st) == 0)
         inotify_file(mnt, st.ino, IN_ATTRIB);
     return rc;

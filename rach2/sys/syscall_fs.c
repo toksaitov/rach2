@@ -595,6 +595,7 @@ static int32_t write_ops(fd_entry_t *entry, const char __user *buf, uint32_t cou
 }
 
 static int write_kill_setid(struct open_file *ofd);
+static int cut_kill_setid(struct open_file *ofd, uint32_t *events);
 static void attr_told_desc(struct open_file *ofd, uint32_t mask);
 
 /** Report the events `mask` of the description `ofd` to inotify, only when a
@@ -633,11 +634,13 @@ static long vector_told(const fd_entry_t *entry, int write, long rc)
 }
 
 /** `desc_told` for a truncation, by ftruncate(2) or O_TRUNC
- * (`inotify_desc_change`). */
-static void desc_cut_told(struct open_file *ofd)
+ * (`inotify_desc_change`), with the `events` of the set-id bits it took
+ * (`cut_kill_setid`) in the same report, since Linux's `do_truncate` makes both
+ * changes by one `notify_change`. */
+static void desc_cut_told(struct open_file *ofd, uint32_t events)
 {
-    if (inotify_desc_wanted(ofd, IN_MODIFY)) {
-        inotify_desc_change(ofd, IN_MODIFY);
+    if (inotify_desc_wanted(ofd, IN_MODIFY | events)) {
+        inotify_desc_change(ofd, IN_MODIFY | events);
     }
 }
 
@@ -1506,6 +1509,7 @@ long ksys_ftruncate(int fd, long long length)
 {
     fd_entry_t *entry;
     struct vfs_ref file;
+    uint32_t events = 0;
     int own, ns;
     int rc, kill = 0;
 
@@ -1548,7 +1552,7 @@ long ksys_ftruncate(int fd, long long length)
         rc = vfs_truncate(entry->ofd->vmnt, entry->ofd->fhandle, (uint64_t)length, 1);
     }
     if (rc == 0) {
-        kill = write_kill_setid(entry->ofd);
+        kill = cut_kill_setid(entry->ofd, &events);
     }
     size_ns_unlock(entry->ofd, ns);
     if (own) {
@@ -1560,7 +1564,7 @@ long ksys_ftruncate(int fd, long long length)
         if (!own) {
             filemap_file_truncated(entry->ofd->vmnt, entry->ofd->ino, (uint64_t)length);
         }
-        desc_cut_told(entry->ofd);
+        desc_cut_told(entry->ofd, events);
     }
     return rc != 0 ? rc : kill;
 }
@@ -3332,38 +3336,53 @@ struct file_walk {
  * errno; CALL_AGAIN when a change on its own path came meanwhile
  * (`walk_seen_raced`), for another try; or CALL_LOCKED for a path the walk does
  * not finish, one to a node of those three without that flag, and one to such a
- * node by a path that names a directory.
+ * node by a path that names a directory. With `entry`, the entry the walk ended
+ * at goes there, held, for `change_told`: NULL for a directory, and for a file
+ * bound over the name.
  */
-static int32_t file_walk(int dirfd, const char *raw, int follow, int flags, struct file_walk *w)
+static int32_t file_walk_entry(int dirfd, const char *raw, int follow, int flags,
+                               struct file_walk *w, struct vfs_name **entry)
 {
     struct vfs_stat st;
     int32_t rc;
 
     w->dir = 0;
+    if (entry) {
+        *entry = NULL;
+        flags |= VFS_WALK_LINK;
+    }
     rc = walk_text_begin(dirfd, raw, &w->dir, &w->up);
     if (rc != 0) {
         return rc;
     }
     rc = resolve_unlocked(NULL, &w->up, flags | (follow || w->dir ? 0 : VFS_WALK_NOFOLLOW), &w->ref,
-                          NULL);
+                          entry);
     if (rc != 0) {
         return rc != VFS_CACHED_MISS ? rc : walk_seen_raced(&w->up.seen) ? CALL_AGAIN : CALL_LOCKED;
     }
     if (w->dir && vfs_synth_vpath(w->ref.mnt, w->ref.node)) {
-        vfs_cached_release(&w->ref);
-        return CALL_LOCKED;
-    }
-    if (w->dir) {
+        rc = CALL_LOCKED;
+    } else if (w->dir) {
         rc = vfs_getattr(w->ref.mnt, w->ref.node, &st);
         rc = rc != 0 ? rc : (st.mode & S_IFMT) == S_IFDIR ? 0 : -ENOTDIR;
-        if (rc != 0) {
-            vfs_cached_release(&w->ref);
-            return rc;
+    }
+    if (rc != 0) {
+        if (entry) {
+            vfs_name_put(*entry);
+            *entry = NULL;
         }
+        vfs_cached_release(&w->ref);
+        return rc;
     }
     vfs_stamp_init(&w->st, w->up.seen.seq, 1);
     w->st.path = &w->up.seen;
     return 0;
+}
+
+/** `file_walk_entry` for a caller that needs no entry. */
+static int32_t file_walk(int dirfd, const char *raw, int follow, int flags, struct file_walk *w)
+{
+    return file_walk_entry(dirfd, raw, follow, flags, w, NULL);
 }
 
 /** `path_from_user_dir` for a caller that does not ask how the path ends. */
@@ -3779,15 +3798,17 @@ static uint32_t write_setid_bits(uint32_t mode, uint32_t uid, uint32_t gid)
  * Clear the set-id bits and remove the file capabilities before changing a held
  * file's data or size; CAP_FSETID keeps the former alone. The caller holds the
  * file's write and node locks where its type has them. Returns 0, or the error
- * of reading or storing either.
+ * of reading or storing either, with inotify's events of the change in
+ * `*events`, which the caller reports with those of its own.
  */
-static int write_kill_setid(struct open_file *ofd)
+static int cut_kill_setid(struct open_file *ofd, uint32_t *events)
 {
     struct vfs_mount *mnt = ofd->vmnt;
     struct vfs_stat st;
     uint32_t clear;
     int rc;
 
+    *events = 0;
     rc = filecap_kill(mnt, ofd->vnode);
     if (rc != 0 || (!current_proc->cred->userns && cap_holds(current_proc, CAP_FSETID))) {
         return rc;
@@ -3801,10 +3822,19 @@ static int write_kill_setid(struct open_file *ofd)
         return 0;
     }
     st.mode &= ~clear;
-    rc = vfs_setattr(mnt, ofd->vnode, VFS_SET_MODE, &st);
-    if (rc == 0) {
-        attr_told_desc(ofd, IN_ATTRIB);
-    }
+    rc = vfs_setattr_untold(mnt, ofd->vnode, VFS_SET_MODE, &st);
+    *events = rc == 0 ? IN_ATTRIB : 0;
+    return rc;
+}
+
+/** `cut_kill_setid` before a write, whose change of the mode is told at once,
+ * ahead of the write's own event, as Linux's `file_remove_privs` tells it. */
+static int write_kill_setid(struct open_file *ofd)
+{
+    uint32_t events;
+    int rc = cut_kill_setid(ofd, &events);
+
+    attr_told_desc(ofd, events);
     return rc;
 }
 
@@ -4081,13 +4111,14 @@ static int attr_read_only(struct vfs_mount *mnt)
  * (`vfs_setattr`), as a writer of the mount: one that a remount has made
  * read-only since the call began is -EROFS here too, and none becomes so
  * before the store is made (`fd_mount_write_begin`). The caller holds the
- * file's lock and has made the call's checks. 0 or a negative errno. */
+ * file's lock and has made the call's checks, and tells inotify of the change
+ * once the lock is let go of. 0 or a negative errno. */
 static int32_t attr_store(const struct vfs_ref *ref, int what, const struct vfs_stat *st)
 {
     int32_t rc = fd_mount_write_begin(ref->mnt);
 
     if (rc == 0) {
-        rc = vfs_setattr(ref->mnt, ref->node, what, st);
+        rc = vfs_setattr_untold(ref->mnt, ref->node, what, st);
         fd_mount_write_end(ref->mnt);
     }
     return rc;
@@ -5499,12 +5530,14 @@ static int open_mounted_node(struct vfs_ref *ref, int flags)
  * changed before the lock was taken (`walk_handoff`), but never once the
  * open itself has cut the file (`vfs_open_cut`), since another walk could
  * cut a second one. May sleep, and takes `ofd` because the descriptor table
- * may move meanwhile.
+ * may move meanwhile. The description notes that the set-id bits went
+ * (OFD_WATCH_SETID), for the report of the open, which comes first.
  */
 static int open_truncate(struct open_file *ofd, struct vfs_mount *mnt, const struct vfs_stamp *st)
 {
     struct vfs_ref file;
     int own = file_lock(ofd, &file);
+    uint32_t events = 0;
     int rc, kill = 0;
 
     rc = st && !vfs_open_cut(mnt, ofd->fhandle) ? walk_handoff(st) : 0;
@@ -5514,7 +5547,8 @@ static int open_truncate(struct open_file *ofd, struct vfs_mount *mnt, const str
     }
     rc = vfs_truncate(mnt, ofd->fhandle, 0, 1);
     if (rc == 0) {
-        kill = write_kill_setid(ofd);
+        kill = cut_kill_setid(ofd, &events);
+        ofd->watch_flags |= events ? OFD_WATCH_SETID : 0u;
     }
     if (own) {
         truncate_pages(ofd, ofd->ino, 0, rc);
@@ -6663,21 +6697,6 @@ static int named_dir(const char *name, const struct vfs_mount *mnt, uint64_t ino
     return -1;
 }
 
-/** `named_dir` with the directory's inode number, into `*dir_ino`, in place of
- * the directory. */
-static int named_parent(const char *name, const struct vfs_mount *mnt, uint64_t ino, char *leaf,
-                        uint64_t *dir_ino)
-{
-    struct vfs_ref parent;
-    int rc = named_dir(name, mnt, ino, leaf, &parent);
-
-    if (rc == 0) {
-        rc = vfs_node_ino(parent.mnt, parent.node, dir_ino) == 0 ? 0 : -1;
-        vfs_ref_release(&parent);
-    }
-    return rc;
-}
-
 /**
  * Record in `ofd`, for inotify, the entry of the file opened where its walk
  * kept none (`ofd->name`): a directory's as the name cache or its tmpfs has it,
@@ -6718,83 +6737,68 @@ static void open_record_place(struct open_file *ofd, const char *name)
 }
 
 /**
- * Tell inotify of the change `mask` to the attributes of the file (`mnt`,
- * `node`), which the path `name` named: the watches of its directory hear of
- * it under its last component, as Linux's `fsnotify_parent` tells them; the
- * file's own watches heard of it from `vfs_setattr`. Nothing while there is no
- * watch, or for a mask of no event. The caller holds a reference to the
- * node.
+ * Tell inotify of the change `mask` of the attributes or the length of the file
+ * `ref`, which the caller holds and no lock of: the watches of the directory it
+ * is in first, under its name there, and then its own, as Linux's `fsnotify`
+ * goes from the parent to the inode. `entry` is the entry at which the walk
+ * that found the file ended, so a change through symbolic links is told where
+ * the file really is, as Linux's `notify_change` has the dentry the links led
+ * to. Without one a directory or a device of /dev is looked for
+ * (`vfs_dir_entry`), and of any other file its own watches alone hear. Nothing
+ * while no watch is on the file system, or for a mask of no event. May sleep.
  */
-static void attr_told(const char *name, struct vfs_mount *mnt, void *node, uint32_t mask)
+static void change_told(const struct vfs_ref *ref, struct vfs_name *entry, uint32_t mask)
 {
     char leaf[VFS_NAME_MAX + 1];
     struct vfs_stat st;
     uint64_t dir_ino;
-    char *cwd = NULL;
+    uint32_t type;
+    int rc = -1;
 
-    if (!inotify_watches || mask == 0 || vfs_getattr(mnt, node, &st) != 0) {
+    if (mask == 0 || !inotify_mount_watched(ref->mnt) ||
+        vfs_getattr(ref->mnt, ref->node, &st) != 0) {
         return;
     }
-    if (!name) {
-        cwd = path_buf_get();
-        if (!cwd)
-            return;
-        proc_cwd_read(current_proc, cwd);
-        name = cwd;
+    type = st.mode & S_IFMT;
+    if (entry) {
+        rc = vfs_name_entry(entry, ref->mnt, &dir_ino, leaf);
+    } else if (type == S_IFDIR ||
+               ((type == S_IFCHR || type == S_IFBLK) && vfs_synth_vpath(ref->mnt, ref->node))) {
+        rc = vfs_dir_entry(ref->mnt, ref->node, &dir_ino, leaf);
     }
-    if (named_parent(name, mnt, st.ino, leaf, &dir_ino) == 0) {
-        inotify_child(mnt, dir_ino, leaf, mask | ((st.mode & S_IFMT) == S_IFDIR ? IN_ISDIR : 0u),
-                      0);
+    if (rc == 0) {
+        inotify_child(ref->mnt, dir_ino, leaf, mask | (type == S_IFDIR ? IN_ISDIR : 0u), 0);
     }
-    path_buf_put(cwd);
+    inotify_node(ref->mnt, ref->node, mask);
 }
 
-/**
- * `attr_told` for a change made through the description `ofd`: the watches of
- * the directory its file is in now hear of it (`inotify_desc_dir`).
- */
+/** `change_told` for a change made through the description `ofd`: the watches
+ * of the directory its file is in now hear of it, and then the file's own
+ * (`inotify_desc_change`). */
 static void attr_told_desc(struct open_file *ofd, uint32_t mask)
 {
     if (ofd && mask != 0) {
-        inotify_desc_dir(ofd, mask);
+        inotify_desc_change(ofd, mask);
     }
 }
 
-/**
- * `attr_told`, the file's own watches left out, for a change of the file that
- * `w` found by the path `raw`, relative to `dirfd`: its directory is walked to
- * by one cached walk (`name_walk`), and by a second try for a path that walk
- * does not finish. Nothing is walked while no watch is on the file's file
- * system, or for a path that ends in ".", which names no entry.
- */
-static void attr_told_walked(int dirfd, char *raw, const struct file_walk *w, uint32_t mask)
+/** `resolve_named` for a call that changes the file it finds, with the entry
+ * the walk ended at in `*entry`, held, while there is a watch to tell of the
+ * change (`change_told`), and NULL otherwise. */
+static int32_t resolve_changed(const char *name, int walk, int dir, struct vfs_ref *ref,
+                               struct vfs_name **entry)
 {
-    struct name_walk at;
-    struct vfs_stat st, dir;
-    char *path;
-    int32_t rc = CALL_AGAIN;
-    int tries, end;
+    *entry = NULL;
+    return name && inotify_watches
+               ? resolve_named_entry(name, walk | VFS_WALK_LINK, dir, ref, NULL, entry)
+               : resolve_named(name, walk, dir, ref);
+}
 
-    if (mask == 0 || w->dir == PATH_END_DOT || !inotify_mount_watched(w->ref.mnt) ||
-        vfs_getattr(w->ref.mnt, w->ref.node, &st) != 0) {
-        return;
-    }
-    for (tries = 0; rc == CALL_AGAIN && tries < NAME_TRIES; tries++) {
-        rc = name_walk(dirfd, raw, 0, &at);
-    }
-    if (rc == 0) {
-        if (at.dir.mnt == w->ref.mnt && vfs_getattr(at.dir.mnt, at.dir.node, &dir) == 0 &&
-            entry_is(&at.dir, at.leaf, NULL, st.ino)) {
-            inotify_child(at.dir.mnt, dir.ino, at.leaf,
-                          mask | ((st.mode & S_IFMT) == S_IFDIR ? IN_ISDIR : 0u), 0);
-        }
-        name_walk_end(&at);
-    } else if (rc == CALL_AGAIN || rc == CALL_LOCKED) {
-        if (path_from_text_dir(dirfd, raw, &path, &end) == 0) {
-            attr_told(path_name(path), w->ref.mnt, w->ref.node, mask);
-            path_buf_put(path);
-        }
-    }
+/** Give back what `resolve_changed` found. */
+static void changed_release(struct vfs_ref *ref, struct vfs_name *entry)
+{
+    vfs_name_put(entry);
+    vfs_ref_release(ref);
 }
 
 /* What a call does to the attributes of the file `ref`, which its walk of stamp
@@ -6820,19 +6824,21 @@ typedef int32_t (*attr_locked_t)(const char *path, int dir, int follow, const vo
 static int32_t attr_change_unlocked(int dirfd, char *raw, int follow, attr_change_t change,
                                     const void *arg)
 {
+    struct vfs_name *entry = NULL;
     struct file_walk w;
     uint32_t events = 0;
     int32_t rc = CALL_AGAIN;
     int tries;
 
     for (tries = 0; rc == CALL_AGAIN && tries < NAME_TRIES; tries++) {
-        rc = file_walk(dirfd, raw, follow, 0, &w);
+        rc = file_walk_entry(dirfd, raw, follow, 0, &w, inotify_watches ? &entry : NULL);
         if (rc == 0) {
             walk_gate(WALK_GATE_HANDOFF);
             rc = change(&w.ref, follow, arg, &events, &w.st);
             if (rc == 0) {
-                attr_told_walked(dirfd, raw, &w, events);
+                change_told(&w.ref, entry, events);
             }
+            vfs_name_put(entry);
             vfs_cached_release(&w.ref);
         }
     }
@@ -6914,6 +6920,7 @@ static void open_done(int fd, const char *name, int flags)
     fd_entry_t *e = fd_get(current_proc->fds, fd);
     struct open_file *ofd = e ? e->ofd : NULL;
     int truncated;
+    uint32_t cut;
 
     if (!ofd || (e->flags & FD_FLAG_PATH)) {
         return;
@@ -6924,6 +6931,7 @@ static void open_done(int fd, const char *name, int flags)
     }
     truncated = (flags & O_TRUNC) && !(ofd->watch_flags & OFD_WATCH_MADE) &&
                 (e->flags & FD_FLAG_WRITE) && e->type == FD_TYPE_FILE;
+    cut = IN_MODIFY | ((ofd->watch_flags & OFD_WATCH_SETID) ? IN_ATTRIB : 0u);
     ofd->watch_flags = OFD_WATCH_OPEN | ((e->flags & FD_FLAG_WRITE) ? OFD_WATCH_WRITE : 0u) |
                        (e->type == FD_TYPE_DIR ? OFD_WATCH_DIR : 0u) |
                        (pipe_is(e) ? OFD_WATCH_FIFO : 0u);
@@ -6936,7 +6944,7 @@ static void open_done(int fd, const char *name, int flags)
     open_record_place(ofd, name);
     inotify_desc(ofd, IN_OPEN);
     if (truncated) {
-        inotify_desc_change(ofd, IN_MODIFY);
+        inotify_desc_change(ofd, cut);
     }
 }
 
@@ -7007,6 +7015,7 @@ static int32_t open_install_unlocked(int fd, const char *name, int flags, struct
 {
     fd_entry_t *e = fd_slot(current_proc->fds, fd);
     int cut = seen && (flags & O_TRUNC);
+    uint32_t events;
 
     if (cut) {
         struct vfs_stamp walk;
@@ -7021,13 +7030,14 @@ static int32_t open_install_unlocked(int fd, const char *name, int flags, struct
             return rc;
         }
     }
+    events = (e->ofd->watch_flags & OFD_WATCH_SETID) ? IN_ATTRIB : 0u;
     e->ofd->watch_flags = OFD_WATCH_OPEN | ((e->flags & FD_FLAG_WRITE) ? OFD_WATCH_WRITE : 0u) |
                           (e->type == FD_TYPE_DIR ? OFD_WATCH_DIR : 0u);
     if (inotify_mount_watched(e->ofd->vmnt)) {
         open_record_place(e->ofd, name);
         desc_told(e->ofd, IN_OPEN);
         if (cut) {
-            desc_cut_told(e->ofd);
+            desc_cut_told(e->ofd, events);
         }
     }
     fd_install(current_proc->fds, fd);
@@ -9069,7 +9079,7 @@ static int xattr_change(const struct vfs_ref *ref, const struct vfs_stamp *st,
     if (rc == 0)
         rc = xattr_access(ref, arg);
     if (rc == 0)
-        rc = vfs_xattr(ref->mnt, ref->node, arg);
+        rc = vfs_xattr_untold(ref->mnt, ref->node, arg);
     vfs_node_unlock(ref);
     fd_mount_write_end(ref->mnt);
     return rc;
@@ -9100,8 +9110,7 @@ static int xattr_on(const struct vfs_ref *ref, const struct vfs_stamp *st, struc
 }
 
 /** `xattr_on` of the object the descriptor `e` is open on, a copy that holds it
- * (`fd_peek_hold`) and is given back here. The watches of its directory hear of
- * a change; `vfs_xattr` told the file's own. */
+ * (`fd_peek_hold`) and is given back here, with a change told to inotify. */
 static int xattr_on_fd(fd_entry_t *e, const struct vfs_stamp *st, struct xattr_args *a)
 {
     struct vfs_ref ref = {NULL, NULL};
@@ -9120,39 +9129,45 @@ static int xattr_on_fd(fd_entry_t *e, const struct vfs_stamp *st, struct xattr_a
 }
 
 /** `xattr_on` of what a walk of stamp `st` found in `ref`, which keeps its
- * hold. A link of /proc/PID/fd, followed as `how` says, leads to its open file,
- * a device udev opened with O_PATH among them. */
-static int xattr_found(const struct vfs_ref *ref, int how, const struct vfs_stamp *st,
-                       struct xattr_args *a)
+ * hold, by the entry `entry` or NULL, with a change told to inotify. A link of
+ * /proc/PID/fd, followed as `how` says, leads to its open file, a device udev
+ * opened with O_PATH among them. */
+static int xattr_found(const struct vfs_ref *ref, struct vfs_name *entry, int how,
+                       const struct vfs_stamp *st, struct xattr_args *a)
 {
     const struct vpath *vp = how == XATTR_FOLLOW ? vfs_synth_vpath(ref->mnt, ref->node) : NULL;
     fd_entry_t src;
     int rc;
 
-    if (!vp || vp->kind != VNODE_PROC_FD_LINK)
-        return xattr_on(ref, st, a);
+    if (!vp || vp->kind != VNODE_PROC_FD_LINK) {
+        rc = xattr_on(ref, st, a);
+        if (rc == 0 && a->attr.op >= VFS_XATTR_SET)
+            change_told(ref, entry, IN_ATTRIB);
+        return rc;
+    }
     rc = proc_fd_entry(vp, &src);
     return rc != 0 ? rc : xattr_on_fd(&src, st, a);
 }
 
 /** The attribute call `a` on the file at `raw`, copied once from the caller,
  * which one cached walk finds (`file_walk`), walking again while changes on its
- * path come between its walk and its change: its answer, a change told to the
- * watches of the file's directory (`attr_told_walked`), or CALL_LOCKED with
+ * path come between its walk and its change: its answer, or CALL_LOCKED with
  * nothing done, for `xattr_locked`. */
 static int xattr_unlocked(char *raw, int how, struct xattr_args *a)
 {
+    int set = a->attr.op >= VFS_XATTR_SET;
+    struct vfs_name *entry = NULL;
     struct file_walk w;
     int rc = CALL_AGAIN, tries;
 
     for (tries = 0; rc == CALL_AGAIN && tries < NAME_TRIES; tries++) {
-        rc = file_walk(AT_FDCWD, raw, how == XATTR_FOLLOW, VFS_WALK_TABLES, &w);
+        rc = file_walk_entry(AT_FDCWD, raw, how == XATTR_FOLLOW, VFS_WALK_TABLES, &w,
+                             set && inotify_watches ? &entry : NULL);
         if (rc == 0) {
-            if (a->attr.op >= VFS_XATTR_SET)
+            if (set)
                 walk_gate(WALK_GATE_HANDOFF);
-            rc = xattr_found(&w.ref, how, &w.st, a);
-            if (rc == 0 && a->attr.op >= VFS_XATTR_SET)
-                attr_told_walked(AT_FDCWD, raw, &w, IN_ATTRIB);
+            rc = xattr_found(&w.ref, entry, how, &w.st, a);
+            vfs_name_put(entry);
             vfs_cached_release(&w.ref);
         }
     }
@@ -9163,6 +9178,7 @@ static int xattr_unlocked(char *raw, int how, struct xattr_args *a)
  * with waits. */
 static int xattr_locked(const char *raw, int how, struct xattr_args *a)
 {
+    struct vfs_name *entry;
     struct vfs_stamp st;
     struct vfs_ref ref;
     char *path;
@@ -9172,15 +9188,14 @@ static int xattr_locked(const char *raw, int how, struct xattr_args *a)
         rc = path_from_text_dir(AT_FDCWD, raw, &path, &dir);
         if (rc != 0)
             break;
-        rc = resolve_named(path_name(path), how == XATTR_LINK ? VFS_WALK_NOFOLLOW : 0, dir, &ref);
+        rc = resolve_changed(path_name(path), how == XATTR_LINK ? VFS_WALK_NOFOLLOW : 0, dir, &ref,
+                             &entry);
         if (rc == 0) {
             vfs_stamp_init(&st, 0, 0);
             if (a->attr.op >= VFS_XATTR_SET)
                 walk_taken(&st);
-            rc = xattr_found(&ref, how, &st, a);
-            if (rc == 0 && a->attr.op >= VFS_XATTR_SET)
-                attr_told(path_name(path), ref.mnt, ref.node, IN_ATTRIB);
-            vfs_ref_release(&ref);
+            rc = xattr_found(&ref, entry, how, &st, a);
+            changed_release(&ref, entry);
         }
         path_buf_put(path);
     } while (rc == CALL_AGAIN);
@@ -16604,12 +16619,13 @@ static int32_t do_chmod(const char *name, uint32_t mode, int dir, int follow)
 {
     struct vpath vp;
     const struct vpath *svp;
+    struct vfs_name *entry;
     struct vfs_ref ref;
     struct vfs_stamp st;
     int32_t rc;
 
 again:
-    rc = resolve_named(name, follow ? 0 : VFS_WALK_NOFOLLOW, dir, &ref);
+    rc = resolve_changed(name, follow ? 0 : VFS_WALK_NOFOLLOW, dir, &ref, &entry);
     if (rc != 0) {
         return rc;
     }
@@ -16618,7 +16634,7 @@ again:
     if (svp && svp->kind == VNODE_PROC_FD_LINK && (follow || dir)) {
         vp = *svp;
         rc = chmod_proc_link(&vp, mode);
-        vfs_ref_release(&ref);
+        changed_release(&ref, entry);
         return rc;
     }
     if (svp && svp->kind == VNODE_PROC_FD_LINK) {
@@ -16626,17 +16642,17 @@ again:
 
         rc = proc_fd_link_lookup(svp, &ks, 0);
         if (rc != 0) {
-            vfs_ref_release(&ref);
+            changed_release(&ref, entry);
             return rc;
         }
     }
     if (attr_read_only(ref.mnt)) {
-        vfs_ref_release(&ref);
+        changed_release(&ref, entry);
         return -EROFS;
     }
     if (svp) {
         vp = *svp;
-        vfs_ref_release(&ref);
+        changed_release(&ref, entry);
         if (!follow && !dir && synth_is_link(&vp)) {
             return -EOPNOTSUPP; /* a link's mode does not change, as on Linux */
         }
@@ -16648,9 +16664,9 @@ again:
     }
     rc = chmod_vfs(&ref, mode, !follow, &st);
     if (rc == 0) {
-        attr_told(name, ref.mnt, ref.node, IN_ATTRIB);
+        change_told(&ref, entry, IN_ATTRIB);
     }
-    vfs_ref_release(&ref);
+    changed_release(&ref, entry);
     if (rc == CALL_AGAIN) {
         goto again;
     }
@@ -16773,7 +16789,7 @@ static int32_t chown_vfs(const struct vfs_ref *ref, uint32_t uid, uint32_t gid, 
                 rc = filecap_kill(ref->mnt, ref->node);
             }
             if (rc == 0) {
-                rc = vfs_setattr(ref->mnt, ref->node, *what, &vst);
+                rc = vfs_setattr_untold(ref->mnt, ref->node, *what, &vst);
             }
             fd_mount_write_end(ref->mnt);
         }
@@ -16831,6 +16847,7 @@ static int32_t do_chown(const char *name, uint32_t uid, uint32_t gid, int follow
 {
     struct vpath vp;
     const struct vpath *svp;
+    struct vfs_name *entry;
     struct vfs_ref ref;
     struct vfs_stamp st;
     struct chown_ids to; /* the kernel's, of `uid` and `gid` */
@@ -16840,7 +16857,7 @@ static int32_t do_chown(const char *name, uint32_t uid, uint32_t gid, int follow
 again:
     to.uid = uid;
     to.gid = gid;
-    rc = resolve_named(name, follow ? 0 : VFS_WALK_NOFOLLOW, dir, &ref);
+    rc = resolve_changed(name, follow ? 0 : VFS_WALK_NOFOLLOW, dir, &ref, &entry);
     if (rc != 0) {
         return rc;
     }
@@ -16849,7 +16866,7 @@ again:
     if (svp && svp->kind == VNODE_PROC_FD_LINK && (follow || dir)) {
         vp = *svp;
         rc = chown_proc_follow(&vp, uid, gid);
-        vfs_ref_release(&ref);
+        changed_release(&ref, entry);
         return rc;
     }
     if (svp && svp->kind == VNODE_PROC_FD_LINK) {
@@ -16865,12 +16882,12 @@ again:
             rc = chown_proc_link(&vp, NULL, &ks, to.uid, to.gid);
         }
         mutex_unlock(&proc_link_chown);
-        vfs_ref_release(&ref);
+        changed_release(&ref, entry);
         return rc;
     }
     rc = attr_read_only(ref.mnt) ? -EROFS : chown_ids_named(&to.uid, &to.gid);
     if (rc != 0) {
-        vfs_ref_release(&ref);
+        changed_release(&ref, entry);
         return rc;
     }
     if (svp) {
@@ -16878,11 +16895,11 @@ again:
 
         if (own) {
             rc = chown_fixed(own->uid, own->gid, to.uid, to.gid);
-            vfs_ref_release(&ref);
+            changed_release(&ref, entry);
             return rc;
         }
         vp = *svp;
-        vfs_ref_release(&ref);
+        changed_release(&ref, entry);
         rc = walk_handoff(&st);
         if (rc == CALL_AGAIN) {
             goto again;
@@ -16891,9 +16908,9 @@ again:
     }
     rc = chown_vfs(&ref, to.uid, to.gid, &what, &st);
     if (rc == 0) {
-        attr_told(name, ref.mnt, ref.node, vfs_setattr_events(what));
+        change_told(&ref, entry, vfs_setattr_events(what));
     }
-    vfs_ref_release(&ref);
+    changed_release(&ref, entry);
     if (rc == CALL_AGAIN) {
         goto again;
     }
@@ -17415,15 +17432,19 @@ static int32_t truncate_checks(const struct vfs_ref *ref)
  * reserved for execution gives -ETXTBSY, as on Linux. Under the file's locks,
  * and before the truncation, the call checks that nothing has changed what a
  * path names since its walk (`walk_handoff`). Its mappings lose the pages past
- * the new end before the file's lock goes (`truncate_pages`).
+ * the new end before the file's lock goes (`truncate_pages`). `entry` is the
+ * entry at which the walk ended, or NULL, by which inotify's watches of the
+ * file's directory hear of the change (`change_told`).
  */
-static int32_t truncate_ref(struct vfs_ref *ref, long long length, const struct vfs_stamp *st)
+static int32_t truncate_ref(struct vfs_ref *ref, struct vfs_name *entry, long long length,
+                            const struct vfs_stamp *st)
 {
-    struct vfs_ref file;
+    struct vfs_ref file, held;
     struct open_file *desc = NULL;
     struct vfs_stat now;
     int32_t rc = truncate_checks(ref);
     int own, ns, kill = 0;
+    uint32_t events = 0;
 
     if (rc == 0) {
         desc = fd_ofd_new();
@@ -17459,19 +17480,51 @@ static int32_t truncate_ref(struct vfs_ref *ref, long long length, const struct 
         rc = vfs_truncate(desc->vmnt, desc->fhandle, (uint64_t)length, 0);
     }
     if (rc == 0) {
-        kill = write_kill_setid(desc);
+        kill = cut_kill_setid(desc, &events);
     }
     size_ns_unlock(desc, ns);
     if ((rc == 0 || own) && vfs_getattr(desc->vmnt, desc->vnode, &now) == 0) {
         truncate_pages(desc, now.ino, (uint64_t)length, rc);
-        if (rc == 0 && inotify_watches) {
-            inotify_node(desc->vmnt, desc->vnode, IN_MODIFY);
-        }
     }
     file_unlock(&file, own);
     fd_ofd_unlock(desc);
+    if (rc == 0) {
+        held.mnt = desc->vmnt;
+        held.node = desc->vnode;
+        change_told(&held, entry, IN_MODIFY | events);
+    }
     fd_ofd_unref(desc);
     return rc != 0 ? rc : kill;
+}
+
+/**
+ * truncate(2) of a followed /proc/PID/fd/N link `vp`: the file its descriptor
+ * is open on, for reading alone too, by the rules of its own mode
+ * (`truncate_ref`), as Linux follows the link to the descriptor's path. -EINVAL
+ * for a descriptor on no file of a mount, 0 or another negative errno.
+ */
+static int32_t truncate_proc_link(const struct vpath *vp, long long length)
+{
+    struct vfs_ref ref;
+    fd_entry_t src;
+    int32_t rc = proc_fd_follow(vp, &src, 0);
+
+    if (rc != 0) {
+        return rc;
+    }
+    rc = src.type == FD_TYPE_DIR || src.type == FD_TYPE_SYNTH_DIR ? -EISDIR : -EINVAL;
+    if (src.type == FD_TYPE_FILE && fd_attr_file(&src, &ref)) {
+        rc = vfs_enter_held(ref.mnt);
+        if (rc == 0) {
+            vfs_ref_hold(&ref);
+            rc = truncate_ref(&ref, src.ofd->name, length, NULL);
+            if (ref.mnt) {
+                vfs_ref_release(&ref);
+            }
+        }
+    }
+    fd_peek_drop(&src);
+    return rc;
 }
 
 /**
@@ -17484,17 +17537,25 @@ static int32_t truncate_ref(struct vfs_ref *ref, long long length, const struct 
  */
 static int32_t truncate_path(const char *path, long long length, int dir)
 {
+    const struct vpath *svp;
+    struct vfs_name *entry;
     struct vfs_ref ref;
     struct vfs_stamp stamp;
     int32_t rc;
 
     do {
-        rc = resolve_named(path_name(path), 0, dir, &ref);
+        rc = resolve_changed(path_name(path), 0, dir, &ref, &entry);
         if (rc != 0) {
             return rc;
         }
         walk_taken(&stamp);
-        rc = truncate_ref(&ref, length, &stamp);
+        svp = vfs_synth_vpath(ref.mnt, ref.node);
+        if (svp && svp->kind == VNODE_PROC_FD_LINK) {
+            rc = truncate_proc_link(svp, length);
+        } else {
+            rc = truncate_ref(&ref, entry, length, &stamp);
+        }
+        vfs_name_put(entry);
         if (ref.mnt) {
             vfs_ref_release(&ref);
         }
@@ -17510,15 +17571,17 @@ static int32_t truncate_path(const char *path, long long length, int dir)
  */
 static int32_t truncate_unlocked(const char *raw, long long length)
 {
+    struct vfs_name *entry = NULL;
     struct file_walk w;
     int32_t rc = CALL_AGAIN;
     int tries;
 
     for (tries = 0; rc == CALL_AGAIN && tries < NAME_TRIES; tries++) {
-        rc = file_walk(AT_FDCWD, raw, 1, 0, &w);
+        rc = file_walk_entry(AT_FDCWD, raw, 1, 0, &w, inotify_watches ? &entry : NULL);
         if (rc == 0) {
             walk_gate(WALK_GATE_HANDOFF);
-            rc = truncate_ref(&w.ref, length, &w.st);
+            rc = truncate_ref(&w.ref, entry, length, &w.st);
+            vfs_name_put(entry);
             vfs_cached_release(&w.ref);
         }
     }
@@ -22905,7 +22968,7 @@ static int32_t utimes_node(struct vfs_mount *mnt, void *node, const struct utime
  * The inotify events of a change of the times `times`, which `utimes_node`
  * takes: both times are IN_ATTRIB, the access time alone IN_ACCESS and the
  * modification time alone IN_MODIFY, as `vfs_setattr_events` gives them. The
- * directory's watches are told them by the callers.
+ * callers tell them.
  */
 static uint32_t utimes_events(const struct utime_spec *times)
 {
@@ -22976,12 +23039,13 @@ static int32_t utimes_fd(fd_entry_t *entry, const struct utime_spec *times, int 
 static int32_t utimes_path(const char *path, int dir, int follow, const struct utime_spec *times)
 {
     const struct vpath *svp;
+    struct vfs_name *entry;
     struct vfs_ref ref;
     struct vfs_stamp st;
     int32_t rc;
 
 again:
-    rc = resolve_named(path, follow ? 0 : VFS_WALK_NOFOLLOW, dir, &ref);
+    rc = resolve_changed(path, follow ? 0 : VFS_WALK_NOFOLLOW, dir, &ref, &entry);
     if (rc != 0) {
         return rc;
     }
@@ -22996,7 +23060,7 @@ again:
             rc = utimes_fd(&src, times, 1);
             fd_peek_drop(&src);
         }
-        vfs_ref_release(&ref);
+        changed_release(&ref, entry);
         return rc;
     }
     rc = 0;
@@ -23009,9 +23073,9 @@ again:
         rc = utimes_node(ref.mnt, ref.node, times, &st);
     }
     if (rc == 0) {
-        attr_told(path, ref.mnt, ref.node, utimes_events(times));
+        change_told(&ref, entry, utimes_events(times));
     }
-    vfs_ref_release(&ref);
+    changed_release(&ref, entry);
     if (rc == CALL_AGAIN) {
         goto again;
     }
