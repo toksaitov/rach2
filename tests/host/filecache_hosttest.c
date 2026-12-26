@@ -218,9 +218,13 @@ int mem_frame_low(uintptr_t phys)
     return 0;
 }
 
-/** Pressure stall information is not the rows' concern. */
+/* The stalls of memory marked. */
+static uint32_t memstalls;
+
+/** Count a stall of memory. */
 void psi_memstall_enter(unsigned long *pflags)
 {
+    memstalls++;
     *pflags = 1;
 }
 
@@ -539,7 +543,12 @@ static struct fake_file file_a = {7, 1, 3 * PAGE_SIZE, 100};
 static struct fake_file file_b = {8, 1, 2 * PAGE_SIZE, 100};
 static struct fake_file file_c = {9, 1, 3 * PAGE_SIZE, 100};
 static struct fake_file large_file = {10, 1, (FC_DROP_BATCH + 3u) * PAGE_SIZE, 100};
-/** The refault history, which the cache's tests do not read. */
+/* What the refault history answers for a page put in, and the bits it was last
+ * told of a page that went. */
+static int refault_answer;
+static uint32_t remembered_bits;
+
+/** The refault history. */
 uint32_t lru_file_key(const void *mnt, uint64_t ino)
 {
     (void)mnt;
@@ -550,7 +559,7 @@ void lru_remember(uint32_t a, uint32_t b, uint32_t bits)
 {
     (void)a;
     (void)b;
-    (void)bits;
+    remembered_bits = bits;
 }
 
 int lru_refault(uint32_t a, uint32_t b, uintptr_t phys)
@@ -558,10 +567,10 @@ int lru_refault(uint32_t a, uint32_t b, uintptr_t phys)
     (void)a;
     (void)b;
     (void)phys;
-    return 0;
+    return refault_answer;
 }
 
-int lru_refault_recent(uint32_t a, uint32_t b)
+int lru_refault_workingset(uint32_t a, uint32_t b)
 {
     (void)a;
     (void)b;
@@ -826,6 +835,50 @@ static void row_fault_waits(void)
     check(filecache_fault(&e, 0, 0, 2, 0) == 1 && !reads_as(&file_b, 0, RA_FILL) &&
               filecache_pages() == before,
           "a read that fails leaves the page missing, and the fault knows that it read");
+    cpu_table[0].current = NULL;
+}
+
+/** Have a fault wait for a page that another reader reads, which the refault
+ * history answers for with `answer`, and evict it after: whether the wait was
+ * marked as a stall of memory, with the bits of the eviction in
+ * `remembered_bits`. */
+static int wait_stalls(const struct fd_entry *e, int answer)
+{
+    uint32_t before = memstalls;
+
+    refault_answer = answer;
+    check(ra_start(), "another reader starts a window");
+    refault_answer = 0;
+    wait_hook = answer_read;
+    check(filecache_fault(e, 0, 0, 2, 0) == 0 && !wait_hook, "the fault waits for its read");
+    remembered_bits = 0xFFu;
+    (void)filecache_shrink(FRAMES);
+    return memstalls != before;
+}
+
+/**
+ * The wait for a page is a stall of memory only when the page went from the
+ * working set and came back soon, as Linux's wait for a folio marked
+ * PG_workingset is. One that comes back soon for the first time is none, but
+ * goes the next time as one of the working set.
+ */
+static void row_fault_stalls(void)
+{
+    static struct process faulting;
+    static struct open_file ofd;
+    static struct fd_entry e;
+
+    cpu_table[0].current = &faulting;
+    ofd.vmnt = &mount;
+    ofd.vnode = &file_b;
+    ofd.fhandle = &file_b;
+    e.ofd = &ofd;
+    check(!wait_stalls(&e, 0) && remembered_bits == 0,
+          "the wait for a page that no history holds is no stall of memory");
+    check(!wait_stalls(&e, LRU_REFAULT_RECENT) && remembered_bits == LRU_SHADOW_WORKINGSET,
+          "nor is that for a page's first return, which then goes from the working set");
+    check(wait_stalls(&e, LRU_REFAULT_WORKINGSET) && remembered_bits == LRU_SHADOW_WORKINGSET,
+          "the wait for a page back from the working set is one");
     cpu_table[0].current = NULL;
 }
 
@@ -1504,6 +1557,7 @@ int main(void)
     row_readahead_locks();
     row_readahead_end();
     row_fault_waits();
+    row_fault_stalls();
     row_done_free();
     row_lock_run_fail();
 

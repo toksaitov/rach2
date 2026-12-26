@@ -476,7 +476,18 @@ static int read_done(void *arg)
 
 void swap_wait_read(swap_slot_t s)
 {
+    int stall = lru_refault_workingset(SHADOW_SWAP, s), io;
+    unsigned long pflags;
+
+    if (stall) {
+        psi_memstall_enter(&pflags);
+    }
+    io = psi_io_enter();
     (void)wq_wait_event_nointr(&_read_wq, read_done, &s);
+    psi_io_leave(io);
+    if (stall) {
+        psi_memstall_leave(&pflags);
+    }
 }
 
 uint64_t swap_area_lba(const struct swap_area *a, uint32_t page)
@@ -543,7 +554,7 @@ static int swap_read_slot(swap_slot_t s, uintptr_t phys)
 
     /* Reading back the working set is a stall of memory, as Linux's
      * swap_read_folio marks it, the pool's load among it. */
-    stall = lru_refault_recent(SHADOW_SWAP, s);
+    stall = lru_refault_workingset(SHADOW_SWAP, s);
     if (stall) {
         psi_memstall_enter(&pflags);
     }
