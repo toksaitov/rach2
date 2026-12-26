@@ -139,10 +139,10 @@ uint32_t ext2_feature_drop(struct ext2_mount *em, uint32_t *word, uint32_t bits)
  * The `statfs` of `vfs_ops`: the volume's size, free and reserved blocks and
  * inodes, those kept for the nodes of extent trees among the reserved
  * (`ext2_node_spare`) and the kept frees among the free (`ext2_late_free`),
- * read as one
- * word with no lock. The size leaves out the blocks of the volume's own
- * structures (`em->overhead`), as Linux does under its default `bsddf`, so `df`
- * counts as used only what files and directories take, as `du` does. Always 0.
+ * read as one word with no lock. The size leaves out the blocks of the volume's
+ * own structures (`em->overhead`), as Linux does under its default `bsddf`, so
+ * `df` counts as used only what files and directories take, as `du` does.
+ * Always 0.
  */
 int ext2_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
 {
@@ -172,7 +172,7 @@ int ext2_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
 static int sync_settled(struct vfs_mount *mnt, int *settle, int owner)
 {
     struct ext2_mount *em = ext2_em_of(mnt);
-    int rc = ext2_sync_volume(mnt, settle, owner), i, again;
+    int rc = ext2_sync_volume(mnt, settle, owner), i, again = 0;
 
     for (i = 0; rc == 0 && bcache_refused(em->dev, 0) != 0; i++) {
         rc = i < FINISH_ROUNDS ? ext2_refused_settle(em, owner) : -EIO;
