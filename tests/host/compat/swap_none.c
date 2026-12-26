@@ -116,6 +116,12 @@ int swap_cache_exclusive(uintptr_t phys)
     return 0;
 }
 
+/** Whether the cache has the page of slot `s`: the test's, or no. */
+int swap_cache_ready(swap_slot_t s)
+{
+    return host_swap_slot != 0 && s == host_swap_slot && host_swap_frame != 0;
+}
+
 /** Whether the cache holds a frame: no. */
 int swap_cache_has(uintptr_t phys)
 {

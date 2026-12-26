@@ -1039,6 +1039,16 @@ uintptr_t shmem_resident(struct shmem *sh, uint32_t pgoff)
     return v;
 }
 
+int shmem_incore(struct shmem *sh, uint32_t pgoff)
+{
+    uint32_t flags = spin_lock_irqsave(&sh->lock);
+    const uintptr_t *e = slot(sh, pgoff);
+    uintptr_t v = e ? *e : 0;
+
+    spin_unlock_irqrestore(&sh->lock, flags);
+    return IS_SWAP(v) ? swap_cache_ready(swap_slot_of((pte_t)v)) : v != 0;
+}
+
 uint32_t shmem_lend_run(struct shmem *sh, uint32_t first, uint32_t count, int sized,
                         uintptr_t *phys)
 {

@@ -451,6 +451,16 @@ int swap_cache_get(swap_slot_t s, uintptr_t *phys)
     return rc;
 }
 
+int swap_cache_ready(swap_slot_t s)
+{
+    uint32_t flags = spin_lock_irqsave(&swap_lock);
+    uint32_t f = cache_find(s);
+    int ready = f && !(_cache_state[f] & (SC_READING | SC_DROP));
+
+    spin_unlock_irqrestore(&swap_lock, flags);
+    return ready;
+}
+
 /** The condition of `swap_wait_read`: no read of the slot `arg` points to is
  * under way. */
 static int read_done(void *arg)

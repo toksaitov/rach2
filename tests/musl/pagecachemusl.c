@@ -43,6 +43,11 @@
  * hole is in memory too while it may not write the file, and is told that it
  * is not once the file's mode lets it.
  *
+ * `core`: /musl/coremusl, copied to the volume and started there, passes with
+ * its cores on a tmpfs at /pt. A program of a disk differs from one of the RAM
+ * root in what a fork leaves to the child to fault in, and coremusl compares
+ * mincore's count of its child's pages with what the kernel's dump writes.
+ *
  * Prints `PAGECACHEMUSL OK` and exits 0, or prints `PAGECACHEMUSL FAIL
  * (detail)` and exits 1. The counts are fixed; nothing reads a clock.
  */
@@ -69,6 +74,8 @@
 #define SRC      DIR "/src.bin"
 #define TMP      "/pt"
 #define COPY     TMP "/small.ext2"
+#define CORE     DIR "/coremusl"
+#define CORE_DIR TMP "/coremusl.d"
 #define LOOP     "/dev/loop0"
 #define LOOPDIR  "/pu"
 #define SECTOR   512u
@@ -607,6 +614,51 @@ static void row_incore(void)
     close(fd);
 }
 
+/** Copy /musl/coremusl to the volume as CORE. */
+static void core_copy(void)
+{
+    static char buf[BLOCK];
+    int in = open("/musl/coremusl", O_RDONLY | O_CLOEXEC);
+    int out = open(CORE, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
+    ssize_t n;
+
+    if (in < 0 || out < 0) {
+        fail("core: start the copy: %s", strerror(errno));
+    }
+    while ((n = read(in, buf, sizeof(buf))) > 0) {
+        if (write(out, buf, (size_t)n) != n) {
+            fail("core: write the copy: %s", strerror(errno));
+        }
+    }
+    if (n != 0 || close(out) != 0) {
+        fail("core: copy: %s", strerror(errno));
+    }
+    close(in);
+}
+
+/** The row of coremusl, started from the volume. */
+static void row_core(void)
+{
+    int status = 0;
+    pid_t pid;
+
+    core_copy();
+    if ((mkdir(TMP, 0755) != 0 && errno != EEXIST) || mount("tmpfs", TMP, "tmpfs", 0, NULL) != 0) {
+        fail("core: mount a tmpfs at %s: %s", TMP, strerror(errno));
+    }
+    pid = fork();
+    if (pid == 0) {
+        execl(CORE, "coremusl", "dir=" CORE_DIR, (char *)NULL);
+        _exit(127);
+    }
+    if (pid < 0 || waitpid(pid, &status, 0) != pid || status != 0) {
+        fail("core: %s ends with status 0x%x", CORE, (unsigned)status);
+    }
+    if (umount(TMP) != 0 || unlink(CORE) != 0) {
+        fail("core: clean up: %s", strerror(errno));
+    }
+}
+
 /** Read or, with `out` set, write the sector at byte `at` of the device
  * `dev` to or from `sector`, by lseek and a transfer of the whole sector,
  * as a device's node takes them. */
@@ -779,6 +831,7 @@ int main(int argc, char **argv)
     rows_copy();
     row_mmap();
     row_incore();
+    row_core();
     if (unlink(FILE_) != 0 || umount(DIR) != 0) {
         fail("clean up: %s", strerror(errno));
     }

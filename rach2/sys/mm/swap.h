@@ -168,6 +168,12 @@ void swap_entry_free(pte_t e);
  */
 int swap_cache_get(swap_slot_t s, uintptr_t *phys);
 
+/** Whether the swap cache has the page of slot `s` in memory, for mincore(2):
+ * not while a read still fills the frame, or while the flush that reclaim owes
+ * the frame is due. The answer may be old once it is given. Any context; takes
+ * the swap lock. */
+int swap_cache_ready(swap_slot_t s);
+
 /** Sleep until no read of slot `s` is under way. The caller holds no
  * lock. */
 void swap_wait_read(swap_slot_t s);

@@ -443,6 +443,14 @@ uintptr_t shmem_resident(struct shmem *sh, uint32_t pgoff)
     return model_page;
 }
 
+/** Whether the file's pages have a frame. */
+int shmem_incore(struct shmem *sh, uint32_t pgoff)
+{
+    (void)sh;
+    (void)pgoff;
+    return model_page != 0;
+}
+
 /** `shmem_resident` of each page, with a reference for the mapping. */
 uint32_t shmem_lend_run(struct shmem *sh, uint32_t first, uint32_t count, int sized,
                         uintptr_t *phys)

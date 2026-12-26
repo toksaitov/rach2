@@ -19,14 +19,16 @@
  * that is no area with EINVAL, an unprivileged swapoff with EPERM, and an open
  * of a swap file for writing with ETXTBSY; anonymous memory written with a
  * pattern for each page until pswpout has grown by FILL_SWAPPED pages; a forked
- * child reads every page; while it lives the parent writes every eighth page
- * with a pattern of its own, last page first, so that it writes pages whose
- * frames the child's reads left in the swap cache, and the child must still
- * read the old pattern on each; the child writes another eighth with a third
- * pattern and reads every page again; the parent reads every page; pswpin has
- * grown; half the memory is unmapped and swapoff reads the rest back, which
- * reads the same after; /proc/swaps loses the row and SwapTotal and
- * SwapCached fall back.
+ * child reads INCORE_PAGES pages that mincore finds out of memory, and while it
+ * lives mincore finds some of them in memory here, where no entry maps them,
+ * since it asks the swap cache as Linux's does; a second child reads every
+ * page; while it lives the parent writes every eighth page with a pattern of
+ * its own, last page first, so that it writes pages whose frames the child's
+ * reads left in the swap cache, and the child must still read the old pattern
+ * on each; the child writes another eighth with a third pattern and reads every
+ * page again; the parent reads every page; pswpin has grown; half the memory is
+ * unmapped and swapoff reads the rest back, which reads the same after;
+ * /proc/swaps loses the row and SwapTotal and SwapCached fall back.
  * Last, the reverse map has no stale or lost record.
  *
  * It prints SWAPMUSL OK and exits 0 when every check held, or SWAPMUSL FAIL
@@ -35,6 +37,7 @@
  *
  *     exec /musl/swapmusl /dev/disk0 /dev/disk1
  */
+#define _GNU_SOURCE /* mincore */
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -52,6 +55,7 @@
 #define CHUNK         (1024ul * 1024ul)
 #define CHUNKS_MOST   4096ul /* 4 GiB, past any machine this runs on */
 #define FILL_SWAPPED  4096l  /* pages, 16 MiB */
+#define INCORE_PAGES  64u    /* pages one child reads back for mincore */
 #define SWAP_FILE_MIB 160ul
 #define MOUNT_DIR     "/tmp/swapmusl.mnt"
 #define SWAP_FILE     MOUNT_DIR "/swapfile"
@@ -255,6 +259,69 @@ static void parent_rows(void)
     parent_wrote = 1;
 }
 
+/** The pages among the `n` of `page` that mincore finds in memory, or -1. */
+static int incore(unsigned char *const *page, unsigned n)
+{
+    unsigned char in;
+    int have = 0;
+
+    while (n-- > 0) {
+        if (mincore(page[n], PAGE, &in) != 0) {
+            return -1;
+        }
+        have += in & 1;
+    }
+    return have;
+}
+
+/** Have a child read back pages that are in swap alone, by mincore, and ask
+ * again while it lives: this process's entries still name the slots, so the
+ * swap cache keeps the pages and mincore must find them in memory. Reclaim may
+ * take some again, so one is enough. */
+static void incore_row(void)
+{
+    unsigned char *page[INCORE_PAGES], b = 0;
+    unsigned long c, i;
+    unsigned n = 0, k;
+    int status = 0, have = -1, up[2], down[2];
+    char why[160];
+    pid_t pid;
+
+    for (c = 0; c < chunk_count && n < INCORE_PAGES; c++) {
+        for (i = 0; i < CHUNK / PAGE && n < INCORE_PAGES; i++) {
+            page[n] = chunks[c] + i * PAGE;
+            n += incore(&page[n], 1) == 0;
+        }
+    }
+    if (n < INCORE_PAGES || pipe(up) != 0 || pipe(down) != 0) {
+        miss("mincore finds too few pages out of memory after the fill");
+        return;
+    }
+    pid = fork();
+    if (pid == 0) {
+        close(down[1]);
+        for (k = 0; k < n; k++) {
+            (void)*(volatile unsigned char *)page[k];
+        }
+        _exit(write(up[1], &b, 1) == 1 && read(down[0], &b, 1) == 0 ? 0 : 1);
+    }
+    close(up[1]);
+    close(down[0]);
+    if (pid > 0 && read(up[0], &b, 1) == 1) {
+        have = incore(page, n);
+    }
+    close(up[0]);
+    close(down[1]);
+    if (pid < 0 || waitpid(pid, &status, 0) != pid || status != 0) {
+        miss("the child that reads pages back for mincore");
+    }
+    printf("swapmusl: mincore: %d of %u pages a child read back are in memory\n", have, n);
+    if (have <= 0) {
+        snprintf(why, sizeof(why), "mincore finds %d of %u pages of the swap cache", have, n);
+        miss(why);
+    }
+}
+
 /** The child of `fork_rows`: read every page, tell the parent on `up` and
  * wait on `down` while it writes its pages, read every page again, then
  * write every eighth one and read them again. Exits 0; 2, 4 or 3 for a page
@@ -390,6 +457,7 @@ static void area_rows(const char *path, int file)
     refusals(path, file);
     progress("before the fill");
     if (fill(size) == 0) {
+        incore_row();
         fork_rows();
     }
     progress("after the fork");

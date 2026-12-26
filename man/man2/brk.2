@@ -871,6 +871,8 @@ call 218, stores a byte for each page of a page-aligned range the
 mappings cover: 1 for a page in memory and 0 for one that is not.
 A page of a mapped file is in memory when the kernel has it there, whether or
 not the process has touched it, so the call tells how much of a file is cached.
+A page in swap is in memory while the kernel has a copy of it there too, one
+not written out yet or one that another process read back.
 The pages of a file that the caller neither owns nor may write are all
 reported as 1, since they would tell what other processes read.
 A file system that keeps no file pages in memory has only those the process
