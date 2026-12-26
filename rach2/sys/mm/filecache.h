@@ -206,10 +206,9 @@ void filecache_forget_mount(const struct vfs_mount *mnt);
 /** The frames the cache holds, which `mem_reclaim` can have back. */
 uint32_t filecache_pages(void);
 
-/** Whether page `pgoff` of the file `e` opens, about to be read, went
- * recently enough that the refault history counts it of the working set
- * (`lru_refault_recent`), so that its read is a stall of memory (psi.h).
- * Looks, and changes nothing. */
+/** Whether page `pgoff` of the file `e` opens, about to be read, went recently
+ * and from the working set by the refault history (`lru_refault_workingset`),
+ * so that its read is a stall of memory (psi.h). Looks, and changes nothing. */
 int filecache_refault(const struct fd_entry *e, uint32_t pgoff);
 
 /** Drop pages, the least recently used first, until `want` frames have gone

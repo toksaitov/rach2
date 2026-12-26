@@ -10,11 +10,12 @@
  * many processors had one, so that on one processor the times are Linux's
  * own and on several they are what Linux's per-processor sum gives with
  * the threads spread evenly. A thread stalls on memory while it reclaims
- * (kswapd and direct reclaim) or reads back a page of its working set that
- * the file cache evicted or reclaim wrote to swap; on the disks while it
- * waits for a request; on a processor while it is ready and another runs.
- * The averages over 10, 60 and 300 seconds are folded every two seconds, as
- * Linux folds them.
+ * (kswapd and direct reclaim) or reads back, or waits for, a page of the
+ * working set: one that was active before the file cache evicted it or
+ * reclaim wrote it to swap, and that came back soon. It stalls on the disks
+ * while it waits for a request, and on a processor while it is ready and
+ * another runs. The averages over 10, 60 and 300 seconds are folded every
+ * two seconds, as Linux folds them.
  *
  * A cgroup's pressure, its memory.pressure, io.pressure and cpu.pressure,
  * is taken from samples of its threads' states every second tick while some

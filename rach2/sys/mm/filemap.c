@@ -457,7 +457,7 @@ static int filemap_fill(struct vm_file *f, uint32_t pgoff, uintptr_t phys)
         return -1;
     }
     uncached = mem_reclaim_tiny() && fill_uncached(m, &key);
-    stall = uncached ? lru_refault_recent(key, pgoff) : filecache_refault(m->real, pgoff);
+    stall = uncached ? lru_refault_workingset(key, pgoff) : filecache_refault(m->real, pgoff);
     if (stall) {
         psi_memstall_enter(&pflags);
     }

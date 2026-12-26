@@ -474,7 +474,7 @@ int lru_refault(uint32_t a, uint32_t b, uintptr_t phys)
     UNREACHED;
 }
 
-int lru_refault_recent(uint32_t a, uint32_t b)
+int lru_refault_workingset(uint32_t a, uint32_t b)
 {
     (void)a;
     (void)b;

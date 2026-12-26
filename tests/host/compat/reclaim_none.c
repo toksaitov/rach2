@@ -77,7 +77,7 @@ __attribute__((weak)) int filecache_holds(const struct vfs_mount *mnt, uint64_t 
 }
 
 /** No eviction is remembered, so none is recent. */
-int lru_refault_recent(uint32_t a, uint32_t b)
+int lru_refault_workingset(uint32_t a, uint32_t b)
 {
     (void)a;
     (void)b;
