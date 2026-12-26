@@ -234,6 +234,11 @@ typedef struct krffs_mount {
      * no reader in beside a change. */
     void (*ring)(struct krffs_mount *mount, int take);
     void *owner; /* the owner's, for the three calls above */
+    /* While a file's bytes are stored, on a mount with a `grain`, the room for
+     * them in their node, from the first byte after the header to the end of
+     * the node; both 0 otherwise, as for a store in a header. For a backend
+     * that tells a file's bytes from the volume's own. */
+    uint64_t data, data_end;
 } krffs_mount_t;
 
 /** The sector phase of the first data byte of the file at `offset`. */

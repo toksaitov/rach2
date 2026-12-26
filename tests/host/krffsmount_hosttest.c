@@ -5,7 +5,7 @@
  * removed under a walk, O_PATH pins, the end of a removed file's watches,
  * writeback errors, the order of the clean flag, and the error a failed
  * creation returns, a directory whose identifier another directory has among
- * them, and an fsync that writes one file.
+ * them, an fsync that writes one file, and a file's data that the disk refuses.
  *
  * host-deps: tests/host/compat/tick_none.c
  * host-deps: tests/host/compat/fown_none.c
@@ -26,7 +26,8 @@
  * `bcache_get` the one in `copying` at the first block asked for without the
  * lock of the headers, as another would while a read copies its bytes.
  * `cached`, `device` and `medium` model the buffer cache, the device's write
- * cache and the bytes that survive a power loss.
+ * cache and the bytes that survive a power loss, and `marked` and `refused`
+ * whose data each sector of the cache is and which of it the device refused.
  *
  * The fixture tests/host/fixtures/krffs_open.c includes this file with
  * `KRFFS_OPEN_TEST` defined, which leaves out the lock, close and wait
@@ -37,6 +38,7 @@
 #define KRFFS_REPAIR_NAMES 8u
 #include "fs/krffs.c"
 #include "fs/krffsmount.c"
+#include "fs/refused.c"
 
 extern int printf(const char *format, ...);
 extern void *calloc(unsigned long count, unsigned long size);
@@ -48,6 +50,17 @@ extern void exit(int status);
 
 static unsigned char cached[IMAGE_BYTES], device[IMAGE_BYTES], medium[IMAGE_BYTES];
 static struct bbuf buffers[IMAGE_BLOCKS];
+/* By sector: the number of the file whose data it is, as the driver said, or 0;
+   and that number while the device has refused the data. `refusals_on` says
+   that the driver asked for such a loss to be the file's alone. */
+static uint32_t marked[IMAGE_BLOCKS][BCACHE_BLOCK_SECTORS];
+static uint32_t refused[IMAGE_BLOCKS][BCACHE_BLOCK_SECTORS];
+static int refusals_on;
+/* The device refuses each sector that has this byte alone, unless it is 0, and
+   each from `refuse_from` up to `refuse_to`, and counts them. */
+static char refuse_byte;
+static uint32_t refuse_from, refuse_to;
+static int refused_sectors;
 static struct vfs_mount mount;
 static block_device_t disk;
 static fd_table_t table;
@@ -72,6 +85,10 @@ static uint64_t original; /* where the moved or removed file was at first */
 /* The number of the file a row watches, or 0, and how often the watch took
    another, heard of a change of the file's links, and ended. */
 static uint64_t watch_on;
+/* The number of the file whose lost write was told last, or 0, moved with the
+   file; how many were told; and how many were of a file nobody has. */
+static uint64_t lost_file;
+static int files_lost, nobody_lost;
 static int watch_moves, watch_links, watch_ends;
 static char payload[8192];
 struct percpu cpu_table[NR_CPUS];
@@ -363,10 +380,87 @@ void bcache_release(struct bbuf *b)
     }
 }
 
-/** Record a pending cache write; a tag the block has stays. */
+/** Record a pending cache write of the volume's own bytes; a tag the block has
+ * stays, and no sector of it is a file's data any more. */
 void bcache_dirty(struct bbuf *b)
 {
+    k_memset(marked[(b->data - cached) / BCACHE_BLOCK_BYTES], 0, sizeof(marked[0]));
     b->dirty = 1;
+}
+
+/** Say whose data the whole sectors from `at` on of a block are. */
+void bcache_data(struct bbuf *b, uint32_t at, uint32_t len, uint32_t file, int fresh)
+{
+    uint32_t *of = marked[(b->data - cached) / BCACHE_BLOCK_BYTES];
+    uint32_t i;
+
+    check(len != 0 && (at | len) % BLOCK_SECTOR_SIZE == 0 && at + len <= b->bytes && !fresh,
+          "marked data is whole sectors of its block");
+    for (i = at / BLOCK_SECTOR_SIZE; i < (at + len) / BLOCK_SECTOR_SIZE; i++) {
+        of[i] = file;
+    }
+}
+
+/** Not reached: a KRFFS volume marks a block for its file (`volume_store`). */
+void bcache_dirty_part(struct bbuf *b, uint32_t at, uint32_t len, uint64_t owner)
+{
+    (void)b;
+    (void)at;
+    (void)len;
+    (void)owner;
+    check(0, "unexpected mark of a part of a block");
+}
+
+/** Have a refused write of a file's data be that file's loss, or no longer. */
+int bcache_refusals(block_device_t *dev, int (*refusal)(void *arg),
+                    int (*names)(void *arg, uint64_t blk, int level, uint8_t *data), void *arg)
+{
+    check(dev == &disk && !names && !arg, "the refusals of the volume's device");
+    refusals_on = refusal != NULL;
+    return 0;
+}
+
+/** How many sectors have refused data. */
+uint32_t bcache_refused(const block_device_t *dev, uint64_t *upto)
+{
+    uint32_t i, n = 0;
+
+    (void)dev;
+    for (i = 0; i < IMAGE_BLOCKS * BCACHE_BLOCK_SECTORS; i++) {
+        n += refused[i / BCACHE_BLOCK_SECTORS][i % BCACHE_BLOCK_SECTORS] != 0;
+    }
+    *upto = 0;
+    return n;
+}
+
+/** The next file above `after` with refused data, or 0. */
+uint32_t bcache_refused_file(block_device_t *dev, uint32_t after)
+{
+    uint32_t i, best = 0;
+
+    (void)dev;
+    for (i = 0; i < IMAGE_BLOCKS * BCACHE_BLOCK_SECTORS; i++) {
+        uint32_t file = refused[i / BCACHE_BLOCK_SECTORS][i % BCACHE_BLOCK_SECTORS];
+
+        if (file > after && (best == 0 || file < best)) {
+            best = file;
+        }
+    }
+    return best;
+}
+
+/** Give up the refused data of `file`. */
+void bcache_refused_end(block_device_t *dev, uint32_t file, uint64_t upto)
+{
+    uint32_t i;
+
+    (void)dev;
+    (void)upto;
+    for (i = 0; i < IMAGE_BLOCKS * BCACHE_BLOCK_SECTORS; i++) {
+        uint32_t *of = &refused[i / BCACHE_BLOCK_SECTORS][i % BCACHE_BLOCK_SECTORS];
+
+        *of = *of == file ? 0 : *of;
+    }
 }
 
 /** Record a pending cache write of a block of `owner` alone. */
@@ -376,14 +470,47 @@ void bcache_dirty_owned(struct bbuf *b, uint64_t owner)
     b->owner = owner;
 }
 
-/** Copy block `i` to the device cache, clear its mark and tag, and count it
- * in `block_writes`. */
-static void write_block(unsigned i)
+/** Whether the device refuses the sector `lba` with the bytes at `data`. */
+static int refuse_sector(uint32_t lba, const unsigned char *data)
 {
-    k_memcpy(device + i * BCACHE_BLOCK_BYTES, buffers[i].data, BCACHE_BLOCK_BYTES);
+    uint32_t i = 0;
+    int hit = lba >= refuse_from && lba < refuse_to;
+
+    while (refuse_byte && i < BLOCK_SECTOR_SIZE && data[i] == (unsigned char)refuse_byte) {
+        i++;
+    }
+    hit = hit || i == BLOCK_SECTOR_SIZE;
+    refused_sectors += hit;
+    return hit;
+}
+
+/** Copy block `i` to the device cache, clear its mark and tag, and count it in
+ * `block_writes`. A sector the device refuses is that file's loss whose data it
+ * is, and with none the volume's failure: -EIO with the block still dirty. */
+static int write_block(unsigned i)
+{
+    uint32_t s;
+    int rc = 0;
+
+    for (s = 0; s < BCACHE_BLOCK_SECTORS; s++) {
+        uint32_t at = i * BCACHE_BLOCK_BYTES + s * BLOCK_SECTOR_SIZE;
+
+        if (!refuse_sector(at / BLOCK_SECTOR_SIZE, cached + at)) {
+            k_memcpy(device + at, cached + at, BLOCK_SECTOR_SIZE);
+        } else if (refusals_on && marked[i][s]) {
+            refused[i][s] = marked[i][s];
+        } else {
+            disk.flags |= BLOCK_WRITE_FAILED;
+            rc = -EIO;
+        }
+    }
+    if (rc != 0) {
+        return rc;
+    }
     buffers[i].dirty = 0;
     buffers[i].owner = 0;
     block_writes++;
+    return 0;
 }
 
 /** Write the dirty blocks tagged `owner`, or every dirty block for 0, with
@@ -397,8 +524,8 @@ int bcache_sync_owned(block_device_t *dev, uint64_t owner)
         return -EIO;
     }
     for (i = 0; i < IMAGE_BLOCKS; i++) {
-        if (buffers[i].dirty && (owner == 0 || buffers[i].owner == owner)) {
-            write_block(i);
+        if (buffers[i].dirty && (owner == 0 || buffers[i].owner == owner) && write_block(i) != 0) {
+            return -EIO;
         }
     }
     return 0;
@@ -412,10 +539,7 @@ int bcache_sync_block(block_device_t *dev, uint64_t blk)
     if (sync_error) {
         return -EIO;
     }
-    if (blk < IMAGE_BLOCKS && buffers[blk].dirty) {
-        write_block((unsigned)blk);
-    }
-    return 0;
+    return blk < IMAGE_BLOCKS && buffers[blk].dirty ? write_block((unsigned)blk) : 0;
 }
 
 /* Set by `bcache_halt_writes`: the cache writes none of the device's blocks. */
@@ -468,7 +592,9 @@ int bcache_sync_unflushed(block_device_t *dev)
                       "earlier data reaches medium before clean flag");
                 clean_writes++;
             }
-            write_block(i);
+            if (write_block(i) != 0) {
+                return -EIO;
+            }
         }
     }
     return 0;
@@ -546,6 +672,13 @@ static void setup_on_phase(uint32_t phase)
     k_memset(&mount, 0, sizeof(mount));
     k_memset(&disk, 0, sizeof(disk));
     k_memset(buffers, 0, sizeof(buffers));
+    k_memset(marked, 0, sizeof(marked));
+    k_memset(refused, 0, sizeof(refused));
+    refusals_on = refused_sectors = 0;
+    refuse_byte = 0;
+    refuse_from = refuse_to = 0;
+    lost_file = 0;
+    files_lost = nobody_lost = 0;
     depth = sync_error = flush_error = check_clean_order = clean_writes = 0;
     writes_halted = 0;
     waiting = copying = NULL;
@@ -563,6 +696,7 @@ static void setup_on_phase(uint32_t phase)
     space->size = IMAGE_BYTES - sizeof(*root);
     space->previous_node_size = sizeof(*root);
     for (i = 0; i < IMAGE_BLOCKS; i++) {
+        buffers[i].blk = i;
         buffers[i].data = cached + i * BCACHE_BLOCK_BYTES;
         buffers[i].bytes = BCACHE_BLOCK_BYTES;
     }
@@ -1964,6 +2098,39 @@ void inotify_gone(struct vfs_mount *mnt, uint64_t ino)
     watch_ends += ino == watch_on;
 }
 
+/** The file's errors and its watches follow it to another number. */
+void vfs_ino_renumber(struct vfs_mount *mnt, uint64_t was, uint64_t now, int swap)
+{
+    if (lost_file == was) {
+        lost_file = now;
+    }
+    inotify_renumber(mnt, was, now, swap);
+}
+
+/** They end with it. */
+void vfs_ino_forget(struct vfs_mount *mnt, uint64_t ino)
+{
+    if (lost_file == ino) {
+        lost_file = 0;
+    }
+    inotify_gone(mnt, ino);
+}
+
+/** A write of the file `ino` was lost. */
+void vfs_ino_err_set(struct vfs_mount *mnt, uint64_t ino, int rc)
+{
+    check(mnt == &mount && rc == -EIO, "the error of a lost write");
+    lost_file = ino;
+    files_lost++;
+}
+
+/** A write of a file nobody holds was lost. */
+void vfs_sb_err_set(struct vfs_mount *mnt, int rc)
+{
+    check(mnt == &mount && rc == -EIO, "the error of a lost write of nobody's");
+    nobody_lost++;
+}
+
 /** No row's description has an event a watch wants. */
 int inotify_desc_wanted(struct open_file *ofd, uint32_t mask)
 {
@@ -2318,6 +2485,257 @@ static void reclaim_during_store(void)
     teardown();
 }
 
+/** Whether the medium has the file `name` with `size` bytes that are each `c`
+ * or, where `other` is not 0, `other`, after a halt and a new mount. */
+static int refused_medium(const char *name, uint32_t size, char c, char other)
+{
+    static char got[sizeof(payload)];
+    struct vfs_stat st;
+    void *node;
+    uint32_t i;
+    int ok;
+
+    k_memcpy(cached, medium, sizeof(cached));
+    k_memset(buffers, 0, sizeof(buffers));
+    for (i = 0; i < IMAGE_BLOCKS; i++) {
+        buffers[i].blk = i;
+        buffers[i].data = cached + i * BCACHE_BLOCK_BYTES;
+        buffers[i].bytes = BCACHE_BLOCK_BYTES;
+    }
+    if (krffs_volume_mount(&mount, &disk, 0, NULL) != 0) {
+        return 0;
+    }
+    node = look_up(name);
+    ok = node && kv_getattr(&mount, node, &st) == 0 && st.size == size &&
+         kv_read(&mount, node, got, size, 0) == (int32_t)size;
+    for (i = 0; ok && i < size; i++) {
+        ok = got[i] == c || (other && got[i] == other);
+    }
+    if (node) {
+        kv_put(&mount, node);
+    }
+    kv_unmount(&mount);
+    return ok;
+}
+
+/* The changes of a file of 3000 bytes that the disk refuses a sector of: a
+ * write over old bytes; one that grows it where it is; one that moves it; and a
+ * truncation that grows it, whose zeros a range refuses. */
+enum refused_change { LOSE_OVER, LOSE_GROW, LOSE_MOVE, LOSE_ZEROS, LOSE_CHANGES };
+
+static const char *const refused_names[LOSE_CHANGES] = {
+    "a refused write over old bytes", "a refused write that grows its file",
+    "a refused write that moves its file", "a refused truncation that grows its file"};
+
+/** Say `claim` of the change `kind`. */
+static void refused_check(int ok, int kind, const char *claim)
+{
+    if (!ok) {
+        printf("krffsmount-hosttest: fail: %s: %s\n", refused_names[kind], claim);
+        failures++;
+    }
+}
+
+/** The room of the volume with another file's bytes in it, then the files
+ * "other", empty, and "lost", of 3000 bytes, on the medium, with a file behind
+ * the second for `LOSE_MOVE`: their handles. */
+static void refused_files(int kind, struct krffs_inode **file, struct krffs_inode **other)
+{
+    int fd, i;
+
+    setup();
+    fd = open_new("old");
+    k_memset(payload, 'X', sizeof(payload));
+    for (i = 0; i < 6; i++) {
+        check(kv_write(&mount, fd_slot(&table, fd)->ofd->fhandle, payload, 8000,
+                       (uint64_t)i * 8000) == 8000,
+              "another file's bytes");
+    }
+    check(unlink_name("old") == 0, "remove the other file");
+    fd_free(&table, fd);
+    *other = fd_slot(&table, open_new("other"))->ofd->fhandle;
+    *file = fd_slot(&table, open_new("lost"))->ofd->fhandle;
+    k_memset(payload, 'a', sizeof(payload));
+    check(kv_write(&mount, *file, payload, 3000, 0) == 3000, "the file of a refused change");
+    if (kind == LOSE_MOVE) {
+        create("behind");
+    }
+    check(kv_sync(&mount) == 0, "the volume before a refused change");
+    original = (*file)->offset;
+}
+
+/** Make the change `kind` of `file`: 0 or its error. */
+static int refused_make(int kind, struct krffs_inode *file)
+{
+    uint32_t size = kind == LOSE_OVER ? 2048 : 5000;
+    int32_t rc;
+
+    if (kind == LOSE_ZEROS) {
+        return kv_truncate(&mount, file, 8000, 1);
+    }
+    k_memset(payload, 'n', sizeof(payload));
+    rc = kv_write(&mount, file, payload, size, kind == LOSE_OVER ? 0 : 3000);
+    return rc == (int32_t)size ? 0 : rc < 0 ? rc : -1;
+}
+
+/**
+ * The change `kind` with a sector refused: it fails, the file is as long as it
+ * was with old bytes of its own or new ones, the error is the file's, whose
+ * place it follows, and the volume goes on: another file is written, a sync is
+ * well, and the change is made again. With `stop` nothing comes after it but a
+ * sync, and the medium has the old file with no byte of another.
+ */
+static void refused_change_row(int kind, int stop)
+{
+    struct krffs_inode *file, *other;
+    struct vfs_stat st;
+    uint32_t zeros;
+
+    /* Once with nothing refused, for the place of the zeros. */
+    refused_files(kind, &file, &other);
+    refused_check(refused_make(kind, file) == 0 &&
+                      (file->offset != original) == (kind == LOSE_MOVE),
+                  kind, "with nothing refused it is made, in its place or in another");
+    zeros = (uint32_t)(file->offset + sizeof(krffs_node_t) + 6000) / BLOCK_SECTOR_SIZE;
+    teardown();
+
+    refused_files(kind, &file, &other);
+    if (kind == LOSE_ZEROS) {
+        refuse_from = zeros;
+        refuse_to = zeros + 1;
+    } else {
+        refuse_byte = 'n';
+    }
+    refused_check(refused_make(kind, file) == -EIO && refused_sectors > 0, kind, "it fails");
+    refused_check(!(disk.flags & BLOCK_WRITE_FAILED) && !vol_of(&mount)->fs->halted &&
+                      !(mount.flags & VFS_MS_RDONLY),
+                  kind, "the volume goes on");
+    refused_check(files_lost == 1 && lost_file == file->offset + 1 && nobody_lost == 0, kind,
+                  "the file has one error, under its number");
+    refused_check(kv_getattr(&mount, file, &st) == 0 && st.size == 3000, kind,
+                  "the file has its length");
+    if (!stop) {
+        refused_check(kv_write(&mount, other, "O", 1, 0) == 1 && kv_fsync(&mount, other) == 0 &&
+                          kv_sync(&mount) == 0 && nobody_lost == 0 && lost_file == file->offset + 1,
+                      kind, "another file is written, with no error of its own");
+    }
+    refuse_byte = 0;
+    refuse_from = refuse_to = 0;
+    if (!stop) {
+        refused_check(refused_make(kind, file) == 0 && kv_sync(&mount) == 0, kind,
+                      "it is made again");
+        refused_check(lost_file == file->offset + 1, kind, "the error is the file's still");
+    }
+    check(kv_sync(&mount) == 0, "a sync after a refused change");
+    teardown();
+    check(!refusals_on, "an unmount ends the refusals");
+    if (stop) {
+        refused_check(refused_medium("lost", 3000, 'a', kind == LOSE_OVER ? 'n' : 0), kind,
+                      "the medium has the old file");
+    }
+}
+
+/** Data of a file that another's sync sends: that sync is well, and the file
+ * whose data was refused has the error, or the file system when nobody holds
+ * it. A sector with a byte of a header in it is the volume's, so a refused
+ * write of one stops it, though the change was a file's. */
+static void refused_owner_rows(void)
+{
+    struct krffs_inode *file, *other;
+    struct krffs_volume *vol;
+    uint32_t block, mine;
+    int fd, second;
+
+    setup();
+    vol = vol_of(&mount);
+    fd = open_new("lost");
+    file = fd_slot(&table, fd)->ofd->fhandle;
+    second = open_new("other");
+    other = fd_slot(&table, second)->ofd->fhandle;
+    k_memset(payload, 'a', sizeof(payload));
+    check(kv_write(&mount, file, payload, 8000, 0) == 8000 && kv_sync(&mount) == 0,
+          "a file of whole blocks");
+    block = (uint32_t)(file->offset + 5000) / BCACHE_BLOCK_BYTES;
+    check(marked[block][1] != 0 && marked[block][1] == file->file,
+          "a block inside the file is marked its data");
+    k_memset(buffers[block].data + BLOCK_SECTOR_SIZE, 'n', BLOCK_SECTOR_SIZE);
+    buffers[block].dirty = 1;
+    refuse_byte = 'n';
+    check(kv_write(&mount, other, payload, 100, 0) == 100 && files_lost == 1 &&
+              lost_file == file->offset + 1,
+          "a write that sends another file's refused data is well, and that file is told");
+    buffers[block].dirty = 1;
+    check(kv_sync(&mount) == 0 && files_lost == 2, "so is a sync of the volume");
+    buffers[block].dirty = 1;
+    buffers[block].owner = owner_of(file);
+    check(kv_fsync(&mount, file) == -EIO && files_lost == 3, "an fsync of the file tells it");
+    refuse_byte = 0;
+    mine = file->file;
+    fd_free(&table, fd);
+    refused[block][1] = mine;
+    check(kv_sync(&mount) == 0 && nobody_lost == 1,
+          "the loss of a file nobody holds is the file system's");
+    check(!vol->fs->halted && !(disk.flags & BLOCK_WRITE_FAILED), "none of it stops the volume");
+
+    /* The first sector of the file has the end of its header. */
+    refuse_from = other->offset / BLOCK_SECTOR_SIZE;
+    refuse_to = (other->offset + sizeof(krffs_node_t) + BLOCK_SECTOR_SIZE - 1) / BLOCK_SECTOR_SIZE;
+    check(kv_write(&mount, other, payload, 100, 0) != 100 || vol->fs->halted ||
+              (disk.flags & BLOCK_WRITE_FAILED),
+          "a refused header stops the volume");
+    check(disk.flags & BLOCK_WRITE_FAILED, "and is the volume's failure in the cache");
+    refuse_from = refuse_to = 0;
+    writes_halted = 1;
+    teardown();
+}
+
+/** A truncation that cuts a file puts the header of the free room in a sector
+ * that was the file's data, which is the volume's from then on: a refused write
+ * of it stops the volume. */
+static void refused_header_row(void)
+{
+    struct krffs_inode *file = NULL;
+    uint64_t tail = 0;
+    int round;
+
+    for (round = 0; round < 2; round++) {
+        setup();
+        file = fd_slot(&table, open_new("cut"))->ofd->fhandle;
+        k_memset(payload, 'a', sizeof(payload));
+        check(kv_write(&mount, file, payload, 8000, 0) == 8000 && kv_sync(&mount) == 0,
+              "a file to cut");
+        if (round) {
+            refuse_from = (uint32_t)tail / BLOCK_SECTOR_SIZE;
+            refuse_to = refuse_from + 1;
+        }
+        (void)kv_truncate(&mount, file, 5000, 1);
+        if (!round) {
+            tail = file->offset + ((krffs_node_t *)(cached + file->offset))->size;
+            check(tail < file->offset + 8000 && !(disk.flags & BLOCK_WRITE_FAILED),
+                  "a header goes where the file's data was");
+        } else {
+            check(refused_sectors > 0 && (disk.flags & BLOCK_WRITE_FAILED) && files_lost == 0,
+                  "a refused header in a sector that was data stops the volume");
+            refuse_from = refuse_to = 0;
+            writes_halted = 1;
+        }
+        teardown();
+    }
+}
+
+/** The rows of a file's data that the disk refuses. */
+static void refused_rows(void)
+{
+    int kind;
+
+    for (kind = 0; kind < LOSE_CHANGES; kind++) {
+        refused_change_row(kind, 0);
+        refused_change_row(kind, 1);
+    }
+    refused_owner_rows();
+    refused_header_row();
+}
+
 /** Run the independent volume failure rows. */
 static void volume_failure_rows(void)
 {
@@ -2344,8 +2762,9 @@ static void volume_failure_rows(void)
  * owner across a block, a taken identifier, a working directory, the refusals
  * of unlink, rename and rmdir, the group of a node made in a set-group-ID
  * directory, and an fsync that writes one file, across a move, with the link a
- * shrink leaves after its tag is lost, and after a failed write, and the dirty
- * flag an owed check of names keeps. Returns 1 when a row failed, else 0.
+ * shrink leaves after its tag is lost, and after a failed write, the dirty flag
+ * an owed check of names keeps, and the data of a file that the disk refuses.
+ * Returns 1 when a row failed, else 0.
  */
 int main(int argc, char **argv)
 {
@@ -2367,6 +2786,11 @@ int main(int argc, char **argv)
     volume_failure_rows();
     if (argc == 2 && __builtin_strcmp(argv[1], "failures") == 0) {
         printf("krffsmount-hosttest: failure rows: %d failures\n", failures);
+        return failures != 0;
+    }
+    refused_rows();
+    if (argc == 2 && __builtin_strcmp(argv[1], "refused") == 0) {
+        printf("krffsmount-hosttest: refused rows: %d failures\n", failures);
         return failures != 0;
     }
     relocation(0);

@@ -538,6 +538,27 @@ static int krffs_data_write(krffs_mount_t *mount, uint64_t offset, uint64_t at, 
     return krffs_backend_store(mount, offset + sizeof(krffs_node_t) + at, buffer, size);
 }
 
+/** Begin to store data of the node at `offset`: the backend finds the room for
+ * it in `data`, or none when the header cannot be read. For
+ * `krffs_data_ends`. */
+static void krffs_data_begins(krffs_mount_t *mount, uint64_t offset)
+{
+    krffs_brief_t head;
+
+    if (mount->grain != 0 && krffs_brief(mount, offset, &head) == 0) {
+        mount->data = offset + sizeof(krffs_node_t);
+        mount->data_end = offset + head.size;
+    }
+}
+
+/** End what `krffs_data_begins` began, and pass on its caller's answer. */
+static int krffs_data_ends(krffs_mount_t *mount, int rc)
+{
+    mount->data = 0;
+    mount->data_end = 0;
+    return rc;
+}
+
 /** Call `krffs_throttle` on the boot root once `*since` has passed
  * KRFFS_THROTTLE_BYTES, and start the count again. */
 static void krffs_throttle_after(krffs_mount_t *mount, uint32_t *since)
@@ -564,6 +585,7 @@ static int krffs_data_write_long(krffs_mount_t *mount, uint64_t offset, uint64_t
     uint64_t base = offset + sizeof(krffs_node_t);
     uint32_t put = 0, since = 0;
 
+    krffs_data_begins(mount, offset);
     while (put < size) {
         uint32_t n = size - put;
 
@@ -585,7 +607,7 @@ static int krffs_data_write_long(krffs_mount_t *mount, uint64_t offset, uint64_t
     if (done) {
         *done = put;
     }
-    return put == size ? 0 : -1;
+    return krffs_data_ends(mount, put == size ? 0 : -1);
 }
 
 /**
@@ -604,17 +626,18 @@ static int krffs_data_fill(krffs_mount_t *mount, uint64_t offset, uint64_t at, u
     for (i = 0; i < sizeof(block); i++) {
         block[i] = value;
     }
+    krffs_data_begins(mount, offset);
     while (size > 0) {
         uint32_t chunk = size > sizeof(block) ? (uint32_t)sizeof(block) : (uint32_t)size;
         if (krffs_data_write(mount, offset, at, block, chunk) != 0) {
-            return -1;
+            return krffs_data_ends(mount, -1);
         }
         at += chunk;
         size -= chunk;
         since += chunk;
         krffs_throttle_after(mount, &since);
     }
-    return 0;
+    return krffs_data_ends(mount, 0);
 }
 
 /**
@@ -1576,18 +1599,19 @@ static int krffs_copy_data(krffs_mount_t *mount, uint64_t to, uint64_t from, uin
     uint64_t at = 0;
     uint32_t since = 0;
 
+    krffs_data_begins(mount, to);
     while (at < size) {
         uint32_t chunk =
             size - at > sizeof(block) ? (uint32_t)sizeof(block) : (uint32_t)(size - at);
         if (krffs_data_read(mount, from, at, block, chunk) != 0 ||
             krffs_data_write(mount, to, at, block, chunk) != 0) {
-            return -1;
+            return krffs_data_ends(mount, -1);
         }
         at += chunk;
         since += chunk;
         krffs_throttle_after(mount, &since);
     }
-    return 0;
+    return krffs_data_ends(mount, 0);
 }
 
 /**

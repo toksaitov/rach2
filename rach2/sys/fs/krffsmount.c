@@ -23,6 +23,7 @@
 #include "bcache.h"
 #include "krffs.h"
 #include "pathbuf.h"
+#include "refused.h"
 #include "sleeplock.h"
 #include "vfs.h"
 
@@ -68,6 +69,7 @@ struct krffs_inode {
      * `ring` held alone and `lock`. */
     uint64_t offset;
     uint32_t changes; /* the moves and the cuts, modulo 2^32, changed with `offset` */
+    uint32_t file;    /* the number the cache has for the file's data (refused.h) */
     /* The opens and the pins, under `lock`: those keep a directory from
      * rmdir(2), which the hold of a walk that passes does not. */
     unsigned int kept;
@@ -90,9 +92,12 @@ struct krffs_volume {
     struct sleep_lock ring;
     struct spinlock lock;
     struct krffs_inode *nodes; /* the records, one per node held */
+    uint32_t files;            /* the last `file` given, under `lock` */
     /* The file a write or truncation under the namespace lock is for, whose
      * record tags the blocks the backend dirties meanwhile; NULL otherwise. */
     struct krffs_inode *writer;
+    int stored; /* it has stored data since the last sync point */
+    int lost;   /* the disk refused some of that data */
 };
 
 /* The records of the two kinds of lock (sleeplock.h). */
@@ -169,6 +174,8 @@ static struct krffs_inode *inode_add(struct krffs_volume *vol, struct krffs_inod
     if (other) {
         ref_get(&other->refs);
     } else {
+        vol->files += vol->files == ~0u ? 2u : 1u; /* never 0, which is no file */
+        n->file = vol->files;
         n->next = vol->nodes;
         vol->nodes = n;
     }
@@ -308,12 +315,36 @@ static uint64_t owner_of(const struct krffs_inode *n)
     return (uint64_t)(uintptr_t)n;
 }
 
+/** Say whose the bytes of the held `b` are, of which `n` from `at` on were just
+ * stored by the file `vol->writer`: the whole sectors its node has there for
+ * data are the file's, and any other of the `n`, one with a byte of a header in
+ * it among them, the volume's own. */
+static void volume_mark(struct krffs_volume *vol, struct bbuf *b, uint32_t at, uint32_t n)
+{
+    const uint32_t mask = BLOCK_SECTOR_SIZE - 1u;
+    uint64_t base = b->blk * BCACHE_BLOCK_BYTES, end = vol->fs->data_end;
+    uint32_t from = b->bytes, to = 0;
+
+    if (end > base && vol->fs->data < base + b->bytes) {
+        from = vol->fs->data > base ? ((uint32_t)(vol->fs->data - base) + mask) & ~mask : 0;
+        to = end - base < b->bytes ? (uint32_t)(end - base) & ~mask : b->bytes;
+    }
+    if (at < from || at + n > to) {
+        refused_none(b, at, n);
+    }
+    if (from < to) {
+        bcache_data(b, from, to - from, vol->writer->file, 0);
+        vol->stored = 1;
+    }
+}
+
 /** Copy into a held, checked range and tag its block for file writeback. */
 static void volume_store(struct krffs_volume *vol, struct bbuf *b, uint32_t at, const uint8_t *src,
                          uint32_t n)
 {
     k_memcpy(b->data + at, src, n);
     if (vol->writer) {
+        volume_mark(vol, b, at, n);
         bcache_dirty_owned(b, owner_of(vol->writer));
     } else {
         bcache_dirty(b);
@@ -367,9 +398,48 @@ static int volume_write(void *ctx, uint64_t offset, const void *buffer, uint32_t
     return rc;
 }
 
+/** The disk refused data of the file `file`, which is told so by its next
+ * `fsync`: the `tell` of `refused_settle` on the volume `arg`. A file nobody
+ * holds has only the file system's error. Under the namespace lock, so that the
+ * file keeps its place. */
+static void file_lost(void *arg, uint32_t file)
+{
+    struct krffs_volume *vol = arg;
+    uint32_t flags = spin_lock_irqsave(&vol->lock);
+    const struct krffs_inode *n = vol->nodes;
+    uint64_t at = 0;
+
+    while (n && n->file != file) {
+        n = n->next;
+    }
+    if (n) {
+        at = n->offset;
+    }
+    spin_unlock_irqrestore(&vol->lock, flags);
+    if (n) {
+        vfs_ino_err_set(vol->mnt, at + 1, -EIO);
+    } else {
+        vfs_sb_err_set(vol->mnt, -EIO);
+    }
+}
+
+/** Give up the data of files that the disk refused so far, and have the files
+ * told: whether some was of `n`, which may be NULL for no file. */
+static int volume_settle(struct krffs_volume *vol, const struct krffs_inode *n)
+{
+    int lost = refused_settle(vol->dev, n ? n->file : 0, file_lost, vol);
+
+    if (lost) {
+        file_lost(vol, n->file);
+    }
+    return lost;
+}
+
 /**
  * The format's sync point: the cache's dirty buffers to the device, and then
- * the device's own cache to the medium; 0, or -1 if either fails. A stick
+ * the device's own cache to the medium; 0, or -1 if either fails, or if the
+ * disk refused data that the write or truncation under way has stored since the
+ * last, which so gives no length or type that counts the data. A stick
  * answers a write as soon as it has taken it, so a volume whole on the wire
  * is not yet whole on the medium, and the order this file system's protocol
  * rests on would be an order the medium never saw.
@@ -377,11 +447,15 @@ static int volume_write(void *ctx, uint64_t offset, const void *buffer, uint32_t
 static int volume_sync(void *ctx)
 {
     struct krffs_volume *vol = ctx;
+    int lost;
 
     if (bcache_sync_unflushed(vol->dev) != 0) {
         return -1;
     }
-    return bcache_flush(vol->dev) == 0 ? 0 : -1;
+    lost = volume_settle(vol, vol->writer) && vol->stored;
+    vol->stored = 0;
+    vol->lost |= lost;
+    return bcache_flush(vol->dev) == 0 && !lost ? 0 : -1;
 }
 
 /**
@@ -417,22 +491,31 @@ static uint64_t node_number(const struct krffs_volume *vol, const krffs_node_t *
 
 /** Tell inotify that the name of the file at `at` of `vol`, whose header is
  * `head`, goes: its links change, and its watches end when nobody holds it
- * (`held` 0). On the boot root they end either way, since the next file of the
- * name has its number (`krffs_node_ino`). Under `ring` held alone. */
+ * (`held` 0), as what is kept of its errors does on a volume. On the boot root
+ * the watches end either way, since the next file of the name has its number
+ * (`krffs_node_ino`). Under `ring` held alone. */
 static void name_goes(struct krffs_volume *vol, const krffs_node_t *head, uint64_t at, int held)
 {
     uint64_t ino = node_number(vol, head, at);
 
-    if ((!held || is_boot_root(vol)) && inotify_mount_watched(vol->mnt)) {
+    if (held && !is_boot_root(vol)) {
+        return;
+    }
+    if (inotify_mount_watched(vol->mnt)) {
         inotify_file(vol->mnt, ino, IN_ATTRIB);
-        inotify_gone(vol->mnt, ino);
+        if (is_boot_root(vol)) {
+            inotify_gone(vol->mnt, ino);
+        }
+    }
+    if (!is_boot_root(vol)) {
+        vfs_ino_forget(vol->mnt, ino);
     }
 }
 
 /** The volume's `on_move`: the node at `from` is at `to` now, or was cut, and
  * its record says so before its old room can be another's (`kv_read`). On a
- * volume inotify hears that its number, the place, is another
- * (`inotify_renumber`). Under `ring` held alone, which `kv_getattr` shares to
+ * volume the VFS hears that its number, the place, is another
+ * (`vfs_ino_renumber`). Under `ring` held alone, which `kv_getattr` shares to
  * read the place. */
 static void kv_moved(krffs_mount_t *fs, uint64_t from, uint64_t to)
 {
@@ -446,7 +529,7 @@ static void kv_moved(krffs_mount_t *fs, uint64_t from, uint64_t to)
     }
     spin_unlock_irqrestore(&vol->lock, flags);
     if (from != to && !is_boot_root(vol)) {
-        inotify_renumber(vol->mnt, from + 1, to + 1, 0);
+        vfs_ino_renumber(vol->mnt, from + 1, to + 1, 0);
     }
 }
 
@@ -505,9 +588,9 @@ static int kv_put_unless_last(struct vfs_mount *mnt, void *node)
  * writable. On a read-only mount the node stays, without a name, for a later
  * repair (`krffs_repair_at` or `fsck.krffs`). Takes the namespace lock to
  * free the node, so the caller does not have `ring`. Nothing finds the node by
- * then, with no name and no record, and nothing moves it. The watches of a node
- * without a name end before its place, the number on a volume, can be
- * another's; on the boot root they have ended (`name_goes`).
+ * then, with no name and no record, and nothing moves it. The watches and the
+ * errors of a node without a name end before its place, the number on a volume,
+ * can be another's; on the boot root the watches have ended (`name_goes`).
  */
 static void kv_put(struct vfs_mount *mnt, void *node)
 {
@@ -519,7 +602,7 @@ static void kv_put(struct vfs_mount *mnt, void *node)
         return;
     }
     if (n->nameless && !is_boot_root(vol)) {
-        inotify_gone(vol->mnt, n->offset + 1);
+        vfs_ino_forget(vol->mnt, n->offset + 1);
     }
     if (n->nameless && vol->writable && !(vol->mnt->flags & VFS_MS_RDONLY)) {
         vfs_ns_lock(vol->mnt);
@@ -932,11 +1015,29 @@ static void root_throttle(const struct krffs_volume *vol)
     }
 }
 
+/** A write or truncation of `n` begins, under the namespace lock. */
+static void writer_begins(struct krffs_volume *vol, struct krffs_inode *n)
+{
+    vol->writer = n;
+    vol->stored = 0;
+    vol->lost = 0;
+}
+
+/** The end of what `writer_begins` began: whether the disk refused data that it
+ * stored. */
+static int writer_ends(struct krffs_volume *vol)
+{
+    vol->writer = NULL;
+    return vol->lost;
+}
+
 /**
  * Write a file under the namespace lock: the bytes written; -EROFS on a mount
  * that takes no change; -EFBIG for a write that would reach past 4 GiB; -ENOSPC
  * when the file could not grow; or -EIO. The node may move, which its record
- * follows, a failure after it included (`kv_moved`).
+ * follows, a failure after it included (`kv_moved`). Data the disk refused is
+ * -EIO though the core counts what a reader sees: the file has its old length
+ * and place, and the mount goes on.
  */
 static int32_t kv_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
                         uint64_t offset)
@@ -955,9 +1056,11 @@ static int32_t kv_write(struct vfs_mount *mnt, void *handle, const void *buf, ui
         return -EFBIG;
     }
     at = n->offset;
-    vol->writer = n;
+    writer_begins(vol, n);
     written = krffs_write_at(vol->fs, &at, buf, count, (uint32_t)offset);
-    vol->writer = NULL;
+    if (writer_ends(vol)) {
+        written = KRFFS_EIO;
+    }
     vfs_ns_unlock(mnt);
     root_throttle(vol);
     if (written == KRFFS_ENOSPACE) {
@@ -984,9 +1087,11 @@ static int kv_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int s
         vfs_ns_unlock(mnt);
         return -EFBIG;
     }
-    vol->writer = n;
+    writer_begins(vol, n);
     rc = krffs_resize_node_at(vol->fs, n->offset, (uint32_t)size, NULL, stamp_times);
-    vol->writer = NULL;
+    if (writer_ends(vol)) {
+        rc = KRFFS_EIO;
+    }
     vfs_ns_unlock(mnt);
     root_throttle(vol);
     if (rc == KRFFS_ENOSPACE) {
@@ -1079,8 +1184,10 @@ static int sync_link_after(struct krffs_volume *vol, uint64_t at)
  * (`page_failed`).
  *
  * Returns 0 or the writeback's -errno, with the buffers that failed still
- * dirty; -EIO for a file of a mount the core halted, since the file may be in
- * no directory.
+ * dirty; -EIO for data of the file that the disk refused, which the next
+ * `fsync` of each description also reports, and for a file of a mount the core
+ * halted, since the file may be in no directory. Data of other files is
+ * theirs to report (`volume_settle`).
  */
 static int kv_fsync(struct vfs_mount *mnt, void *handle)
 {
@@ -1095,6 +1202,7 @@ static int kv_fsync(struct vfs_mount *mnt, void *handle)
         rc = pc_sync_wait() == 0 ? 0 : -EIO;
     } else if (!n || !vol->writable || (mnt->flags & VFS_MS_RDONLY)) {
         rc = bcache_sync(vol->dev);
+        (void)volume_settle(vol, NULL);
     } else {
         rc = bcache_sync_owned(vol->dev, owner_of(n));
         if (rc == 0) {
@@ -1102,6 +1210,9 @@ static int kv_fsync(struct vfs_mount *mnt, void *handle)
         }
         if (rc == 0) {
             rc = sync_link_after(vol, n->offset);
+        }
+        if (volume_settle(vol, n) && rc == 0) {
+            rc = -EIO;
         }
     }
     vfs_ns_unlock(mnt);
@@ -1411,7 +1522,7 @@ static int kv_held(void *arg, uint64_t offset)
     return h->n != NULL;
 }
 
-/** Tell inotify that the file of the boot root `vol` that had the number `was`
+/** Tell the VFS that the file of the boot root `vol` that had the number `was`
  * is `name` in `d` now, which gives it another (`krffs_node_ino`). Under `ring`
  * held alone. */
 static void root_renumbered(struct krffs_volume *vol, uint64_t was, const struct krffs_inode *d,
@@ -1422,7 +1533,7 @@ static void root_renumbered(struct krffs_volume *vol, uint64_t was, const struct
     uint64_t at = krffs_child_at_err(vol->fs, d->offset, name, &rc);
 
     if (at != KRFFS_NO_NODE && krffs_head(vol->fs, at, &head) == 0) {
-        inotify_renumber(vol->mnt, was, krffs_node_ino(&head), 0);
+        vfs_ino_renumber(vol->mnt, was, krffs_node_ino(&head), 0);
     }
 }
 
@@ -1478,7 +1589,7 @@ static int rename_in(struct krffs_inode *od, const char *oldname, struct krffs_i
     if (orphaned != KRFFS_NO_NODE) {
         inode_unnamed(to_go.n);
     }
-    if (rc == 0 && is_boot_root(vol) && inotify_mount_watched(vol->mnt)) {
+    if (rc == 0 && is_boot_root(vol) && (inotify_mount_watched(vol->mnt) || vol->mnt->ino_errs)) {
         root_renumbered(vol, was, nd, newname);
     }
     return rc == 0 ? 0 : -EIO;
@@ -1697,6 +1808,7 @@ static void kv_unmount(struct vfs_mount *mnt)
     if (is_boot_root(vol)) {
         return;
     }
+    refused_end(vol->dev);
     mnt->priv = NULL;
     mnt->root = NULL;
     volume_free(vol);
@@ -1983,6 +2095,9 @@ static int krffs_volume_mount(struct vfs_mount *mnt, block_device_t *dev, uint32
     }
     klog(KLOG_INFO, "krffs", "mount: %d bytes, %s", (int)vol->fs->size,
          vol->writable ? "read-write" : "read-only");
+    if (vol->writable) {
+        refused_begin(dev);
+    }
     return 0;
 
 refused:
