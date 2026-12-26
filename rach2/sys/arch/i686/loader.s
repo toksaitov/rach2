@@ -78,6 +78,8 @@
 
 .globl _start
 _start:
+    cld     # Multiboot leaves the direction flag undefined
+
     # A Multiboot loader such as QEMU's -kernel copies the kernel to 1 MiB
     # whether or not the machine's memory reaches its end, and the stack and
     # the rest of .bss past that end are no memory at all: the first call
