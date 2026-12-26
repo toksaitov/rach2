@@ -260,11 +260,13 @@ struct devfs_entry {
  * HARD_MEMORY_LIMIT, where its pages are contiguous and `virt_to_phys` gives
  * the address.
  *
- * One driver call moves up to RAW_BATCH_SECTORS, a mebibyte, and fewer on a
- * device whose requests are smaller (`block_max_sectors`). A batch that
- * large keeps a whole-disk reflash short: one sector per call would make a
- * 500 MiB write about a million driver calls, and as many cache flushes on
- * a SATA disk, whose drivers flush the drive's cache after every write.
+ * One driver call moves up to a mebibyte, and fewer sectors on a device whose
+ * requests are smaller (`block_max_sectors`) or on a machine of little memory
+ * (`devfs_raw_batch_sectors`), where the program that writes needs that
+ * mebibyte itself, as recovery's resize2fs does on a machine of 32 MiB. A
+ * batch that large keeps a whole-disk reflash short: one sector per call would
+ * make a 500 MiB write about a million driver calls, and as many cache flushes
+ * on a SATA disk, whose drivers flush the drive's cache after every write.
  *
  * A transfer stages through pages of its own from the heap, so two of them
  * on two disks each sleep on their own device; this buffer, of
@@ -272,7 +274,7 @@ struct devfs_entry {
  * none or RAW_BATCH_POOL batches are out. Interrupts do still run, so no
  * interrupt path may touch it.
  */
-#define RAW_BATCH_SECTORS DEVFS_RAW_BATCH_SECTORS
+#define RAW_BATCH_SHARE 64u /* of the memory, the most one batch takes */
 static uint8_t raw_batch[DEVFS_RAW_BATCH_STATIC_SECTORS * BLOCK_SECTOR_SIZE]
     __attribute__((aligned(4096)));
 
@@ -301,6 +303,16 @@ static int raw_batch_free(void *arg)
     return *(const volatile int *)&raw_batch_holder == -1;
 }
 
+uint32_t devfs_raw_batch_sectors(void)
+{
+    size_t n = frame_total_count() / RAW_BATCH_SHARE * (PAGE_SIZE / BLOCK_SECTOR_SIZE);
+
+    if (n < DEVFS_RAW_BATCH_STATIC_SECTORS) {
+        return DEVFS_RAW_BATCH_STATIC_SECTORS;
+    }
+    return n < DEVFS_RAW_BATCH_SECTORS ? (uint32_t)n : DEVFS_RAW_BATCH_SECTORS;
+}
+
 /* How many heap batches may be out at once, 8 MiB at the most; a caller
  * past that takes the static buffer in turn, so that callers waiting for a
  * request do not hold the heap in staging. */
@@ -317,13 +329,13 @@ static uint32_t raw_batches_out;
  */
 static uint8_t *raw_batch_take(uint32_t *sectors, uint32_t want, block_device_t *device)
 {
-    uint32_t most = block_max_sectors(device);
+    uint32_t most = block_max_sectors(device), limit = devfs_raw_batch_sectors();
     uint32_t n = want < most ? want : most, flags;
     uint8_t *batch;
     int pooled, taken = 0;
 
-    if (n > RAW_BATCH_SECTORS) {
-        n = RAW_BATCH_SECTORS;
+    if (n > limit) {
+        n = limit;
     }
     if (n == 0) {
         n = 1;
@@ -521,8 +533,8 @@ static int block_direct_misaligned(const fd_entry_t *e, uintptr_t addr, uint32_t
  * the returned offset and its state is unknown: the block interface answers
  * with zero or an errno and cannot report a partial command, while the ATA
  * driver writes sector by sector inside one and can fail after several have
- * gone. That batch is at most `RAW_BATCH_SECTORS` sectors, and fewer when the
- * device's own request limit is lower, when the static buffer was taken
+ * gone. That batch is at most `devfs_raw_batch_sectors` sectors, and fewer when
+ * the device's own request limit is lower, when the static buffer was taken
  * because the heap or the pool was out, or when it was the last batch the
  * request had room for. Everything past it was never attempted. A caller
  * continues by writing again from the returned offset, which covers the
