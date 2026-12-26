@@ -36,7 +36,7 @@ The sizes are from bf4907495c on. Four commits before it gave the cache its queu
 
 * The data of a transaction's files is on the disk before its commit block. So are its copies and revokes, by a flush before the block. A second flush follows it before anybody is answered.
 * A block goes to its place only after the commit that has it, by whichever path of the cache. Its room in the log is free only after the block is in place, a flush, the superblock and another flush.
-* The disk has several of the cache's writes at once on a volume with a journal and in a replay, and ends them in any order. Whatever must follow a write, a flush, a commit block, an ordered block, begins only once the disk has answered all that were out, and so does the return of the call. Nobody waits for a buffer with a write of its own out. A volume without a journal is written one request after the other, as before.
+* The disk has several of the cache's writes at once on a volume with a journal and in a replay, and ends them in any order. Whatever must follow a write, a flush, a commit block, an ordered block, begins only once the disk has answered all that were out, and so does the return of the call. Nobody waits for a buffer with a write of its own out. On a volume without a journal a `sync` has several out as well, but never a block together with one that it must follow.
 * A freed block of metadata is revoked, and is given out again only after the commit of its free.
 * A handle asks for all its room before the first byte changes. It waits for no commit, no node's lock and no page of a caller's buffer. A step after the first change cannot fail, or it stops the journal.
 * A release in several handles leaves the volume whole between any two, with the file noted as an orphan.
@@ -70,7 +70,7 @@ The order is a node's lock, the handle, the attributes' lock, a group's or the o
 
 ### Volumes without a journal
 
-ext2 keeps its order of writes, block for block. The driver now has both ways in one function in many places (`em->journal`, `ext2_em_strict`), and a change for the journal must leave the other as it was. Blocks of 1 and 2 KiB without a journal are written one change after another.
+ext2 keeps its order of writes: which block must be on the disk before which. Since 26 December the blocks that wait for nothing go several at once. The driver now has both ways in one function in many places (`em->journal`, `ext2_em_strict`), and a change for the journal must leave the other as it was. The cache has such a volume in its own blocks of 1, 2 or 4 KiB (`bcache_set_block`, `em->cache_bytes`), so that a buffer is never two blocks of it, and has one with a journal in 4 KiB.
 
 ### Both architectures
 
@@ -109,6 +109,6 @@ Block numbers have 64 bits (`ext2_blk_t`), and an i686 `long`, `size_t` and `%lu
 * A failed write of a file's data aborts the journal, where Linux goes on.
 * `SEEK_HOLE` calls a whole file data, and there is no `FIEMAP`. `statx` gives no time of birth, and `O_ASYNC` sends no signal.
 * On i686 a message names a block past 2^32 by its low 32 bits.
-* ext2 with blocks under 4 KiB is slow, and on ext3 an `fsync` beside a large copy waits for the copy's blocks, some 98 ms ([write-cost.md](write-cost.md)).
+* On ext3 an `fsync` beside a large copy waits for the copy's blocks, some 98 ms ([write-cost.md](write-cost.md)).
 * The faults of e2fsprogs, Linux, QEMU, GLib and Thunar that were met are in [upstream.md](upstream.md), none reported yet.
 * The list on #7007 has the rest, each with its place and what a repair takes.

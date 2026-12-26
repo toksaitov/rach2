@@ -160,7 +160,7 @@ Block numbers have 64 bits up to the last caller: the map of a file, swap files 
 
 ### Blocks of 1 and 2 KiB
 
-`mke2fs` on Linux gives them to every volume below 512 MiB; ours always takes 4 KiB. They are read-only today. With a journal they are written like any other, by the ranges above. A small ext2 volume is written in the strict way of `sync` mounts, each change out before the next. Each of the two is let in when its cuts pass at meeting 3; one that has not passed by the end stays read-only, as today, and holds nothing up.
+`mke2fs` on Linux gives them to every volume below 512 MiB; ours always takes 4 KiB. They are read-only today. With a journal they are written like any other, by the ranges above. A small ext2 volume is written in the strict way of `sync` mounts, each change out before the next; since 26 December it is written back as one of 4 KiB is ([several-writes.md](several-writes.md#blocks-of-1-and-2-kib)). Each of the two is let in when its cuts pass at meeting 3; one that has not passed by the end stays read-only, as today, and holds nothing up.
 
 ### A disk nobody trusts
 
@@ -587,7 +587,6 @@ Disks:
 * The flush of a disk on the old ATA driver that started again by itself in the middle of it is answered as done, though what was in the disk's cache is gone. Linux sends the flush again, which then succeeds, and tells nothing either. The installed system has it.
 * After a stick's reset the controller's data toggle is not reset with the stick's, so one more request can fail. A repair needs a new command to the controller and a real stick to prove it. The program hears of the error. The installed system has it.
 * A stick whose status counts bytes of a read or a write as not moved, though all were, has that request failed. Linux learns from the answers to `INQUIRY` and `READ CAPACITY` that such a stick counts wrongly, and goes by what moved. The program hears of the error. The installed system has it.
-* When every block that the kernel has in memory for the disks is held by somebody and unchanged, one more read or write on FAT32, exFAT or KRFFS fails, where Linux waits. It takes as many readers at the same moment as there are blocks, for which the kernel may use an eighth of the memory. The installed system has it.
 * A dead disk with data still to write holds up a restart for some minutes in the unmount. The installed system has it.
 
 The boot menu:
@@ -695,6 +694,7 @@ Files and disks:
 | A USB stick that needed more than ten seconds for one write was given up, and its volume became read-only with what was not yet written lost | A read or a write has 30 seconds and a flush 60, as on Linux | `1d63352ba8` |
 | A write that a USB stick had done, after it had mended an error by itself, was answered as failed, and the volume could become read-only | The write is good when all its bytes have moved | `c145b829cf` |
 | A read or a write on FAT32, exFAT or KRFFS could be answered as failed, with nothing wrong on the disk, when every block that the kernel had in memory for the disks was changed and waited for one that was being read or written in that moment. A rename on FAT32 or exFAT that failed so half way left the file with no name, and a KRFFS volume on a disk could turn read-only and lose what was written since its last sync. ext2 tried again | The read or the write waits for that block | `a841fec0df` |
+| The same three could fail a read or a write, with nothing wrong on the disk, when no block that the kernel had in memory for the disks could be given up for it | The kernel takes memory for one more, or waits while memory is short, as Linux does | `d7d09edeaf` |
 | A loop device over a volume that had failed could not be detached, so that the volume stayed mounted until the next start | The detach goes on, and the failure is in the log | `a33968a81b` |
 | What a program wrote to a loop device after it was detached, or after the USB stick with its file was pulled, could go into the file attached there next | The device is given to no other file before its last close | `903e2c0837`, `f9724abda6` |
 | After a USB stick was pulled, its volume could stay mounted though the loop device over a file on it had been unmounted, until the next command to a loop device | The last unmount lets go of the file, or the end of what was still under way on the device then, and the volume can be unmounted | `56cb9d6bcf`, `1fa5717fe5`, `c1f1580366` |
@@ -786,13 +786,15 @@ The review did not find these three, which came up while the milestone's systems
 | The eject button of the file manager unmounted a USB disk and then showed an error | The disk is flushed and the button succeeds | `7bdf536e32` |
 | A USB stick that was pulled without an eject did not open when it was plugged in again | The desktop finds the old mount and takes it away, and the stick opens | `60562e6a5e` |
 
-Nor did it find these three, which were repaired on 26 December:
+Nor did it find these five, which were repaired on 26 December:
 
 | What could go wrong | What holds now | Commits |
 |---|---|---|
 | On a full disk TinyCC left a program, an object or a library cut short and said that it had succeeded | It names the file and the reason, ends with status 1 and removes the file. A device or a pipe that the output names stays | `3fec983a23` |
 | When a crashed program's core file met a full disk, or 16 TiB in `/dev/shm`, it was cut short and nothing said so | The kernel's log has the program, the place and the error | `d768b9c242` |
 | In the kernel's debug shell, which a start with `rach2.rescue` gives, `exec` ended at once with a fault for a program that needs shared libraries | The program runs, as any other | `dd10b26cf4` |
+| The unmount of an ext2 volume on a slow disk took as long as its blocks one after another, two minutes for 2,000 blocks of 52 ms | Up to six requests are under way at once, and only a block that must follow another waits for it | `16952584ed` |
+| An ext2 volume with blocks of 1 or 2 KiB, which `mke2fs` on Linux gives to every one under 512 MiB, was slow, since each change waited for the disk: 1,000 small files took 2 to 3 seconds | It is written back as one with blocks of 4 KiB, and they take a hundredth of that | `0fa94e6087` |
 
 One stays as it is, since Linux does the same harm there and only a person's own command reaches it: who runs `e2fsck` on the file of an ext2 image while the image is mounted to read, and then makes that mount writable, has older blocks written over the repair. The Readme of ext2 says so since `6398e2d8e3`.
 
