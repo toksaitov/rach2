@@ -200,7 +200,10 @@ names is held to the same rule.
 .Ss Interpreter scripts
 A file beginning with
 .Ql #!
-names an interpreter by an absolute path on its first line.
+names an interpreter by its path on its first line.
+A relative path is taken from the working directory of the caller, of
+.Fn execveat
+too, and not from the script's directory, as on Linux.
 Spaces and tabs before the path are skipped.
 The remainder after the interpreter path, with surrounding spaces and
 tabs removed and those within it kept, is at most one argument.
@@ -750,8 +753,10 @@ interpreter path or a
 path does not exist.
 .It Bq Er ENOEXEC
 The executable header is invalid and no valid interpreter line is present,
-the interpreter path is empty or relative or runs past the first 256
-bytes, the last script's interpreter is not a valid ELF executable, or a segment is malformed or lies outside the addresses a
+the interpreter path is empty or runs past the first 256 bytes, the last
+script's interpreter is not a valid ELF executable, a
+.Dv PT_INTERP
+path is relative, or a segment is malformed or lies outside the addresses a
 user image may take: from
 .Ad 0x04000000
 to

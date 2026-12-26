@@ -3412,6 +3412,11 @@ int copy_path_exec_at(char *pathbuf, uint32_t size, int dirfd, const char __user
     return copy_path_at(pathbuf, size, dirfd, upath, end);
 }
 
+int path_from_text(const char *text, char **out, int *end)
+{
+    return path_from_text_dir(AT_FDCWD, text, out, end);
+}
+
 int canonicalize_named(char *path, int *end)
 {
     int len;

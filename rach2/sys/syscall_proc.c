@@ -912,7 +912,8 @@ struct exec_state {
     int path_end;              /* how `path` named a directory by its end */
     char path[VFS_PATH_MAX];
     /* `path` in a path page that keeps the directory a relative path starts
-     * at (`path_buf_set_dir`), for the program's walk; NULL once walked. */
+     * at (`path_buf_set_dir`), for the walk of the program or of a script's
+     * interpreter; NULL once walked. */
     char *walk;
     /* The base name of the first `#!` script, which names the new image's
      * comm in place of its interpreters', as Linux names it by
@@ -1082,7 +1083,7 @@ static char *shebang_end(char *b)
  * with no end inside the buffer before or within the interpreter's name is
  * -ENOEXEC, since a truncated name may name a different program that
  * exists; an argument is cut at the buffer's end, as the interpreter can
- * read the line again itself. The interpreter is named by an absolute path.
+ * read the line again itself.
  *
  * The arguments on the new stack are rewritten as Linux's `load_script`
  * rewrites them: argv[0] is taken away, and the script's path, the argument
@@ -1092,14 +1093,17 @@ static char *shebang_end(char *b)
  * script is read through `read` over `ctx`, which `exec_script` makes
  * `exec_file_read` over the program it opened.
  *
- * The interpreter's path is made canonical, as a path from a caller is, with
- * `s->path_end` saying how it named a directory by its end
- * (`canonicalize_named`), which the open of the interpreter answers for.
+ * The interpreter's path is made canonical, as a path from a caller is, a
+ * relative one joined to the working directory, of execveat too, as Linux
+ * opens it (`path_from_text`): `s->walk` is the page for its walk, and
+ * `s->path_end` says how it named a directory by its end, which the open of
+ * the interpreter answers for.
  *
  * @param argc the argument count, updated when the vector grows.
  * @return 1 when rewritten, 0 when the file is not a script, or a negative
- *         errno for one whose line has no end or names nothing or a
- *         relative path, or whose arguments no longer fit.
+ *         errno for one whose line has no end or names nothing, whose
+ *         arguments no longer fit, or whose interpreter's path has no page
+ *         or is too long once joined.
  */
 static int32_t exec_shebang(struct exec_state *s, uint32_t *argc,
                             int (*read)(void *, void *, uint32_t, uint32_t), void *ctx)
@@ -1126,9 +1130,6 @@ static int32_t exec_shebang(struct exec_state *s, uint32_t *argc,
     if (arg != NULL) {
         *sep = '\0';
     }
-    if (interp[0] != '/') {
-        return -ENOEXEC; /* an interpreter is named by an absolute path */
-    }
 
     rc = uimage_drop_first(&s->args);
     if (rc == 0) {
@@ -1147,10 +1148,12 @@ static int32_t exec_shebang(struct exec_state *s, uint32_t *argc,
     (*argc)++;
 
     exec_keep_script(s);
-    k_strncpy(s->path, interp, sizeof(s->path) - 1);
-    s->path[sizeof(s->path) - 1] = '\0';
-    rc = canonicalize_named(s->path, &s->path_end);
-    return rc < 0 ? rc : 1;
+    rc = path_from_text(interp, &s->walk, &s->path_end);
+    if (rc != 0) {
+        return rc;
+    }
+    k_memcpy(s->path, s->walk, k_strlen(s->walk) + 1u);
+    return 1;
 }
 
 /** Whether the kernel's user id `uid` is root in the caller's user
@@ -1877,7 +1880,9 @@ static int32_t exec_script(struct exec_state *s)
         exec_file_close(&s->prog);
         s->scripts[level - 1] = s->mm->exe_file;
         s->mm->exe_file = NULL;
-        rc = exec_open(&s->prog, s->path, s->path_end, EXEC_WALK, NULL, s->mm);
+        rc = exec_open(&s->prog, s->walk, s->path_end, EXEC_WALK, NULL, s->mm);
+        path_buf_put(s->walk);
+        s->walk = NULL;
         if (rc != 0) {
             return rc;
         }
