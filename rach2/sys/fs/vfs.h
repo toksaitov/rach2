@@ -2067,10 +2067,13 @@ int vfs_cover_lock(const struct vfs_ref *tref);
  * for a target that is no directory; the source's errors (`devfs_window_claim`)
  * and EBUSY for a claimed range or a device with a mount already; ENOMEM;
  * ENOSPC for a namespace with no room for more mounts; and the
- * constructor's error.
+ * constructor's error. `*own` is set when the error is the source's or the
+ * constructor's, whose ENOMEM the caller does not ask again after: every claim
+ * is taken, or the type has asked for its memory as often as it does. Any other
+ * ENOMEM is one of the VFS's own memory, with nothing changed.
  */
 int vfs_do_mount(const char *source, const char *target, const char *type, uint32_t flags,
-                 const char *options);
+                 const char *options, int *own);
 
 /* How `vfs_do_umount` and `vfs_do_detach` take their target: it named a
  * directory by its end, and must reach one; a symbolic link at its end is
@@ -2249,8 +2252,9 @@ int vfs_tree_open(const struct vfs_place *source, int rec, struct mntns *ns,
  * The file system fsconfig(2)'s FSCONFIG_CMD_CREATE makes: a mount of the
  * type mount(2) knows as `type`, from `source` with the VFS_MS_ `flags` of
  * a file system and `options`, that has no place and that no namespace
- * sees, into `*base`, with a reference that `vfs_fs_put` gives back. 0, or
- * the errors `vfs_do_mount` gives for its type, source and options.
+ * sees, into `*base`, with a reference that `vfs_fs_put` gives back. The VFS's
+ * own memory for it is asked for again (`mem_ask_again`). 0, or the errors
+ * `vfs_do_mount` gives for its type, source and options. May sleep.
  */
 int vfs_fs_make(const char *type, const char *source, uint32_t flags, const char *options,
                 struct vfs_mount **base);

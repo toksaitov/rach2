@@ -463,7 +463,9 @@ static int config_param(struct fs_context *fc, uint32_t cmd, const char *key, co
     return config_add(fc, key, value);
 }
 
-/** FSCONFIG_CMD_CREATE: make the file system the context describes. */
+/** FSCONFIG_CMD_CREATE: make the file system the context describes. One that
+ * memory was short for was not made, and leaves the context as it was, since
+ * the call may run again (`syscall_refused_wait`). */
 static int config_create(struct fs_context *fc)
 {
     int rc;
@@ -475,7 +477,7 @@ static int config_create(struct fs_context *fc)
         return -EPERM;
     }
     rc = vfs_fs_make(fc->type, fc->source ? fc->source : "none", fc->flags, fc->options, &fc->base);
-    fc->phase = rc == 0 ? FS_AWAITING_MOUNT : FS_FAILED;
+    fc->phase = rc == 0 ? FS_AWAITING_MOUNT : rc == -ENOMEM ? FS_CREATE_PARAMS : FS_FAILED;
     return rc;
 }
 

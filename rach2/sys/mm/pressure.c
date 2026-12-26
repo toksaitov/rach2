@@ -3937,3 +3937,25 @@ int mem_page_wait(void)
 {
     return frames_wait(1);
 }
+
+/* How long a call asks again in all (`mem_ask_again`): twice what the choice of
+ * a victim and the wait for its memory take. */
+#define ASK_TICKS (2u * (OOM_STALL_TICKS + OOM_REAP_WAIT))
+
+int mem_ask_again(uint64_t *since)
+{
+    uint64_t now = tick_count();
+
+    if (!current_proc || current_proc->call_refused || call_wait_ended()) {
+        return 0;
+    }
+    if (*since == 0) {
+        *since = now;
+    }
+    if (now - *since >= ASK_TICKS) {
+        return 0;
+    }
+    mem_balance();
+    reclaim_throttle(THROTTLE_TICKS, 1);
+    return 1;
+}

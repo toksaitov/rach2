@@ -6343,9 +6343,9 @@ static int32_t propagation_call(const isr_params_t *params, uint32_t flags)
 }
 
 /** mount(2) with none of the flags that act on a mount already made: a new
- * one (`vfs_do_mount`). A NULL source is "none", as Linux shows it, and a
- * NULL type -EINVAL. 0 or a negative errno. */
-static int32_t mount_call(const isr_params_t *params, uint32_t flags)
+ * one (`vfs_do_mount`, which sets `*own`). A NULL source is "none", as Linux
+ * shows it, and a NULL type -EINVAL. 0 or a negative errno. */
+static int32_t mount_call(const isr_params_t *params, uint32_t flags, int *own)
 {
     char *source = kmalloc(3u * MOUNT_TEXT_MAX), *type, *data, *tpath = NULL;
     int32_t n;
@@ -6362,13 +6362,33 @@ static int32_t mount_call(const isr_params_t *params, uint32_t flags)
         n = mount_path(SC_ARG(params, 1), &tpath, NULL);
     }
     if (n == 0) {
-        n = !SC_ARG(params, 2)        ? -EINVAL
-            : !mount_privileged(type) ? -EPERM
-                                      : vfs_do_mount(source, tpath, type, atime_flags(flags), data);
+        n = !SC_ARG(params, 2) ? -EINVAL
+            : !mount_privileged(type)
+                ? -EPERM
+                : vfs_do_mount(source, tpath, type, atime_flags(flags), data, own);
         path_buf_put(tpath);
     }
     kfree(source);
     return n;
+}
+
+/** The one action of mount(2) that `flags` choose, in the order `sys_mount`
+ * gives: 0 or a negative errno. `*own`, 0 before, is set when an -ENOMEM is not
+ * one of the VFS's own memory: that of a remount, which its file system asks
+ * for again itself, or one that `vfs_do_mount` marks. */
+static int32_t mount_action(const isr_params_t *params, uint32_t flags, int *own)
+{
+    if (flags & MS_REMOUNT) {
+        *own = 1;
+        return remount_call(params, flags);
+    }
+    if (flags & MS_BIND) {
+        return place_call(params, flags);
+    }
+    if (flags & MS_PROPAGATION) {
+        return propagation_call(params, flags);
+    }
+    return flags & MS_MOVE ? place_call(params, flags) : mount_call(params, flags, own);
 }
 
 /**
@@ -6391,11 +6411,18 @@ static int32_t mount_call(const isr_params_t *params, uint32_t flags)
  * (`place_call`); a change of propagation (`propagation_call`); MS_MOVE; and
  * a new mount (`mount_call`).
  *
+ * An action that the VFS had no memory for has given back what it took, and
+ * runs again from its start once reclaim has had a turn (`mem_ask_again`), as
+ * Linux's allocator reclaims before it fails.
+ *
  * The call runs under the lock of the tree of mounts (`vfs_tree_lock`).
  */
 long sys_mount(isr_params_t *params)
 {
     uint32_t flags = (uint32_t)SC_ARG(params, 3);
+    uint64_t since = 0;
+    int own = 0;
+    long rc;
 
     if (!current_proc) {
         return -ESRCH;
@@ -6409,16 +6436,10 @@ long sys_mount(isr_params_t *params)
     if (!SC_ARG(params, 1)) {
         return -EFAULT;
     }
-    if (flags & MS_REMOUNT) {
-        return remount_call(params, flags);
-    }
-    if (flags & MS_BIND) {
-        return place_call(params, flags);
-    }
-    if (flags & MS_PROPAGATION) {
-        return propagation_call(params, flags);
-    }
-    return flags & MS_MOVE ? place_call(params, flags) : mount_call(params, flags);
+    do {
+        rc = mount_action(params, flags, &own);
+    } while (rc == -ENOMEM && !own && mem_ask_again(&since));
+    return rc;
 }
 
 /**

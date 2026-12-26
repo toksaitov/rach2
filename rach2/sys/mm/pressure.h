@@ -148,6 +148,19 @@ void mem_fault_end(void);
  */
 int mem_call_wait(void);
 
+/**
+ * Whether a system call that the kernel heap refused memory, and that has given
+ * back all it had, asks again: once reclaim has had a turn (`mem_balance`) and
+ * a tick has passed, for four seconds at most from the first refusal, whose
+ * tick is kept in `*since`, 0 before it. It is for a privileged caller, which
+ * the reserve refuses nothing (`mem_may_take`) and whose call is not marked
+ * when no frame is left at all, while the caches may hold many. 0 for a call
+ * that is marked (`call_refused`), which waits by `mem_call_wait` as it
+ * returns, for a process that is ending, and once the time is over. With no
+ * lock held that reclaim or the end of a process takes. May sleep.
+ */
+int mem_ask_again(uint64_t *since);
+
 /** Have the group of the calling process, a call of which was just refused a
  * page for the file cache, give pages of files back when it is at its
  * memory.max: 1 when it has room now, and the caller asks again, 0 when it is

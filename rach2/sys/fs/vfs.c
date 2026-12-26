@@ -17,6 +17,7 @@
 #include "../lib/kstring.h"
 #include "../mm/pagecache.h"
 #include "../mm/paging.h"
+#include "../mm/pressure.h"
 #include "../panic.h"
 #include "../proc/process.h"
 #include "../proc/ns.h"
@@ -10959,6 +10960,7 @@ struct mount_ask {
     block_device_t *dev; /* what the source names, until a record has it, or NULL */
     int claim;           /* the claim on its sectors, as `dev`, or -1 */
     uint32_t making;     /* the mount being made in its way (`covered_already`), or 0 */
+    int own;             /* the error is the source's or the type's (`vfs_do_mount`) */
 };
 
 /** Whether the mounts of `type` are all in memory, so that no file of them has
@@ -11191,6 +11193,7 @@ static int mount_new(struct mount_ask *ask, struct fd_kept **kept)
     }
     rc = mount_claim(ask);
     if (rc != 0) {
+        ask->own = 1;
         vfs_ref_release(&tref);
         return rc;
     }
@@ -11208,6 +11211,7 @@ static int mount_new(struct mount_ask *ask, struct fd_kept **kept)
     }
     vfs_leave(tref.mnt);
     rc = mount_construct(m, ask->flags, ask->options);
+    ask->own = rc != 0;
     if (rc == 0) {
         walk_gate(WALK_GATE_EFFECT);
         rc = vfs_tree_attach(m);
@@ -11222,7 +11226,7 @@ static int mount_new(struct mount_ask *ask, struct fd_kept **kept)
 }
 
 int vfs_do_mount(const char *source, const char *target, const char *type, uint32_t flags,
-                 const char *options)
+                 const char *options, int *own)
 {
     struct fd_kept *kept = NULL;
     struct mount_ask ask;
@@ -11248,6 +11252,7 @@ int vfs_do_mount(const char *source, const char *target, const char *type, uint3
     ask.real = pages;
     ask.canon = pages + VFS_PATH_MAX;
     ask.making = 0;
+    ask.own = 0;
     ask.sourced = 0;
     ask.dev = NULL;
     ask.claim = -1;
@@ -11258,6 +11263,7 @@ int vfs_do_mount(const char *source, const char *target, const char *type, uint3
     } while (rc == 1 && (rc = walk_again(&ask.making, &lost)) == 1);
     devfs_window_release(ask.dev, ask.claim);
     kfree(pages);
+    *own = ask.own;
     return rc;
 }
 
@@ -11278,6 +11284,7 @@ int vfs_fs_make(const char *type, const char *source, uint32_t flags, const char
     char top[] = "/";
     struct mount_ask ask;
     struct vfs_mount *m = NULL;
+    uint64_t since = 0;
     int rc;
 
     ask.type = mount_type_named(type);
@@ -11294,9 +11301,11 @@ int vfs_fs_make(const char *type, const char *source, uint32_t flags, const char
     ask.sourced = 0;
     rc = mount_claim(&ask);
     if (rc == 0) {
-        vfs_tree_lock();
-        rc = mount_sourced(&ask, NULL, NULL, &m);
-        vfs_tree_unlock();
+        do {
+            vfs_tree_lock();
+            rc = mount_sourced(&ask, NULL, NULL, &m);
+            vfs_tree_unlock();
+        } while (rc == -ENOMEM && mem_ask_again(&since));
         devfs_window_release(ask.dev, ask.claim);
     }
     rc = rc != 0 ? rc : mount_construct(m, ask.flags, options);
