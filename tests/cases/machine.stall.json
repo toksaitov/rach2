@@ -229,7 +229,14 @@
           "per_architecture": false
         }
       ],
-      "timing": [],
+      "timing": [
+        {
+          "kind": "injected_delay",
+          "where": "tests/cases/machine/stall_scenario.c:300",
+          "assumes": "the scenario asks QEMU every 100 ms, by the host's monotonic clock, how often the host took each processor out of the guest, and prints the times in which the guest itself stood, never judging elapsed time",
+          "uncertainty_us": null
+        }
+      ],
       "native": {
         "plan": "none",
         "class": "image",
@@ -480,8 +487,8 @@
       "timing": [
         {
           "kind": "injected_delay",
-          "where": "tests/cases/machine/stall_scenario.c:143",
-          "assumes": "the scenario presses a key every 100 ms as the stimulus, waiting for each press's time on the host's monotonic clock; the case judges only that presses and reads came, and prints the delays, never judging elapsed time",
+          "where": "tests/cases/machine/stall_scenario.c:300",
+          "assumes": "the scenario presses a key every 100 ms as the stimulus, waiting for each press's time on the host's monotonic clock, and asks QEMU then how often the host took each processor out of the guest; the case judges only that presses and reads came, and prints the delays and the times in which the guest itself stood, never judging elapsed time",
           "uncertainty_us": null
         }
       ],
@@ -717,7 +724,14 @@
           "per_architecture": false
         }
       ],
-      "timing": [],
+      "timing": [
+        {
+          "kind": "injected_delay",
+          "where": "tests/cases/machine/stall_scenario.c:300",
+          "assumes": "the scenario asks QEMU every 100 ms, by the host's monotonic clock, how often the host took each processor out of the guest, and prints the times in which the guest itself stood, never judging elapsed time",
+          "uncertainty_us": null
+        }
+      ],
       "native": {
         "plan": "none",
         "class": "image",
@@ -952,7 +966,14 @@
           "per_architecture": false
         }
       ],
-      "timing": [],
+      "timing": [
+        {
+          "kind": "injected_delay",
+          "where": "tests/cases/machine/stall_scenario.c:300",
+          "assumes": "the scenario asks QEMU every 100 ms, by the host's monotonic clock, how often the host took each processor out of the guest, and prints the times in which the guest itself stood, never judging elapsed time",
+          "uncertainty_us": null
+        }
+      ],
       "native": {
         "plan": "none",
         "class": "image",
@@ -1187,7 +1208,14 @@
           "per_architecture": false
         }
       ],
-      "timing": [],
+      "timing": [
+        {
+          "kind": "injected_delay",
+          "where": "tests/cases/machine/stall_scenario.c:300",
+          "assumes": "the scenario asks QEMU every 100 ms, by the host's monotonic clock, how often the host took each processor out of the guest, and prints the times in which the guest itself stood, never judging elapsed time",
+          "uncertainty_us": null
+        }
+      ],
       "native": {
         "plan": "none",
         "class": "image",
