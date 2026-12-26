@@ -507,8 +507,7 @@ void vfs_ino_forget(struct vfs_mount *mnt, uint64_t ino)
  * unlinked file (`lifecycle_record_row`), and the calls that let it go. */
 static void *evict_node, *evict_handle;
 static int evict_calls;
-/* What another holder does behind the look for a record that finds none, once.
- * */
+/* What another holder does, once, behind a look that finds no record. */
 static void (*evict_rival)(void);
 
 /** Let the record's writer go, as filemap.c's `filemap_evict_unlinked`
