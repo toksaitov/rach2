@@ -374,6 +374,30 @@ fd_entry_t *fd_get(fd_table_t *table, int fd)
 }
 
 /**
+ * The read-ahead of the whole-disk node of `d`, whose window is published:
+ * BLKRAGET and BLKFRAGET each give 256 sectors as a long, and are -EINVAL for
+ * a null pointer.
+ */
+static void readahead_requests(struct disk *d)
+{
+    int node = disk_node_count;
+    long device = 0, files = 0;
+    fd_entry_t e;
+
+    devfs_disk_nodes(d);
+    k_memset(&e, 0, sizeof(e));
+    e.type = FD_TYPE_DEVICE;
+    e.dev = &disk_nodes[node].entry;
+    check(dev_ioctl(&e, 0x1263u, (uintptr_t)&device) == 0 && device == 256,
+          "BLKRAGET gives the read-ahead");
+    check(dev_ioctl(&e, 0x1265u, (uintptr_t)&files) == 0 && files == 256,
+          "BLKFRAGET gives the read-ahead");
+    check(dev_ioctl(&e, 0x1263u, 0) == -EINVAL && dev_ioctl(&e, 0x1265u, 0) == -EINVAL,
+          "the read-ahead into a null pointer is EINVAL");
+    disk_node_count = node;
+}
+
+/**
  * The two requests of util-linux's `eject` on the whole-disk node of `d`,
  * whose window is published: a stick answers 0 to the unlock and to the
  * eject, which flushes it once, and -ENXIO once it is pulled; a request to
@@ -474,6 +498,7 @@ static void whole_disk_window(void)
               d.whole.part.device.sector_count == 0x200000000ull,
           "a 4 TiB disk's whole-disk node covers all of its 2^33 sectors");
     eject_requests(&d);
+    readahead_requests(&d);
     node_syncs(&d);
     publishing = 0;
 }

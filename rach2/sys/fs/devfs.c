@@ -184,7 +184,7 @@ static int32_t dev_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 {
     uint64_t size;
 
-    if (request == 0x125Eu || request == 0x1263u || request == 0x80041270u ||
+    if (request == 0x125Eu || request == 0x1263u || request == 0x1265u || request == 0x80041270u ||
         request == 0x80081270u) {
         return dev_block_info(e, request, arg);
     }
@@ -4324,10 +4324,12 @@ static int32_t dev_getgeo(fd_entry_t *e, uintptr_t arg)
     return copy_to_user((void __user *)arg, &geo, sizeof(geo)) != 0 ? -EFAULT : 0;
 }
 
-/** BLKROGET, BLKRAGET and BLKBSZGET of a disk or loop node: read-only only
- * for a loop device attached so, 256 sectors of read-ahead and 4096-byte
- * blocks; an int each, but the read-ahead, which Linux gives as a long. 0,
- * -ENOTTY for a device with no size or /dev/mem, or -EFAULT. */
+/** BLKROGET, BLKRAGET, BLKFRAGET and BLKBSZGET of a disk or loop node:
+ * read-only only for a loop device attached so, 256 sectors of read-ahead, for
+ * the device and for its files alike as on Linux, and 4096-byte blocks; an int
+ * each, but the read-ahead, which Linux gives as a long. 0, -ENOTTY for a
+ * device with no size or /dev/mem, -EINVAL for the read-ahead into a null
+ * pointer, or -EFAULT. */
 static int32_t dev_block_info(fd_entry_t *e, uint32_t request, uintptr_t arg)
 {
     uint64_t size;
@@ -4339,7 +4341,10 @@ static int32_t dev_block_info(fd_entry_t *e, uint32_t request, uintptr_t arg)
     if (!devfs_fd_raw_size(e, &size) || e->dev->ops == &mem_ops) {
         return -ENOTTY;
     }
-    if (request == 0x1263u) {
+    if (request == 0x1263u || request == 0x1265u) {
+        if (!arg) {
+            return -EINVAL;
+        }
         return copy_to_user((void __user *)arg, &readahead, sizeof(readahead)) != 0 ? -EFAULT : 0;
     }
     return copy_to_user((void __user *)arg, &v, sizeof(v)) != 0 ? -EFAULT : 0;

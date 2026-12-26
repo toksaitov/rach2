@@ -566,12 +566,18 @@ A count larger than 4294967295 is refused.
 .It Dv BLKSSZGET , BLKPBSZGET
 Requests 0x1268 and 0x127b write the logical and the physical sector
 size, 512, as an int.
-.It Dv BLKROGET , BLKRAGET , BLKBSZGET
-Requests 0x125e, 0x1263 and 0x80041270 (0x80081270 from a 64-bit header)
-write, as an int, 1 for a loop device attached read-only and 0 otherwise,
-a read-ahead of 256 sectors, and a block size of 4096, which
+.It Dv BLKROGET , BLKRAGET , BLKFRAGET , BLKBSZGET
+Request 0x125e writes, as an int, 1 for a loop device attached read-only
+and 0 otherwise.
+Requests 0x1263 and 0x1265 write a read-ahead of 256 sectors, as a long,
+and are
+.Er EINVAL
+for a null
+.Fa arg .
+Request 0x80041270 (0x80081270 from a 64-bit header) writes, as an int, a
+block size of 4096.
 .Ic blockdev
-reports.
+reports them.
 .It Dv BLKRRPART
 Request 0x125f rereads the partition table on a whole-disk node.
 A partition node does not accept it.
