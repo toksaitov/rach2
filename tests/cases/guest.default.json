@@ -3385,7 +3385,7 @@
       "execution": {"program": "suidmusl", "stdin": null, "role": "ordinary", "privileges": "any", "isolation": [], "children": "reaped", "cleanup": "the probe removes what it made"},
       "assertions": [
         {"assertion_id": "exec", "checks": "A child of uid 1000 that execs the setuid-root copy sees real uid 1000, effective and saved 0, AT_SECURE 1, and can shed root and take it back.", "source": "program"},
-        {"assertion_id": "traced-root", "checks": "A child traced by root that execs the copy gets the same.", "source": "program"},
+        {"assertion_id": "traced-root", "checks": "A child that asked for root's trace while it was root gets the same; one that asked as uid 1000 has the bit ignored, though its tracer is root: every id 1000.", "source": "program"},
         {"assertion_id": "traced-user", "checks": "A child traced by a uid 1000 helper that execs the copy has the bit ignored: every id 1000, AT_SECURE 0, and dumpable.", "source": "program"},
         {"assertion_id": "clone-fs", "checks": "A child whose directories a uid 1000 helper shares by CLONE_FS has the bit ignored in the same way.", "source": "program"},
         {"assertion_id": "xonly", "checks": "A uid 1000 child that execs the execute-only copy, mode 0111, has its ids and is not dumpable.", "source": "program"},

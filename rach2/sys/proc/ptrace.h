@@ -22,6 +22,7 @@
 #define PT_LISTEN    0x40u  /* PTRACE_LISTEN keeps it in its group stop until that changes */
 #define PT_NOINFO    0x80u  /* its ptrace stop, a group stop not seized, has no siginfo */
 #define PT_FROZEN    0x100u /* a tracer's request owns the stop, even across a sleep */
+#define PT_PRIV      0x200u /* the attach was made with CAP_SYS_PTRACE */
 
 /* The events of a stop, in bits 16-23 of its wait status, and the option bit
  * that enables each, 1 << event. */
@@ -157,11 +158,12 @@ void ptrace_exit_release(process_t *t);
  * the end, as `ptrace_exit_release` tells it. */
 void ptrace_tracer_gone(uint32_t tgid);
 
-/** Whether `t`, the calling thread, has a tracer that is not privileged, some
- * live thread of whose process, each of which may make its requests, lacks
- * CAP_SYS_PTRACE: one that may not act with the ids and capabilities an execve
- * would give `t`. Linux's `ptracer_capable` makes the same test of the
- * credentials the tracer had when it attached, and as there a thread that no
+/** Whether `t`, the calling thread, has a tracer that attached without
+ * privilege (PT_PRIV): one that may not act with the ids and capabilities an
+ * execve would give `t`. As in Linux's `ptracer_capable`, the credentials of
+ * the attach decide, those of `t` itself for PTRACE_TRACEME, and not the
+ * tracer's own now: a user's tracer that runs a set-user-ID program is root for
+ * a while and the user's again after it, still the tracer. A thread that no
  * process traces has nothing to fear. */
 int ptrace_tracer_unsafe(const process_t *t);
 

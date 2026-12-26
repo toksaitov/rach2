@@ -9,8 +9,10 @@
  * argument `child`. That instance, entered through the C runtime, checks that
  * getresuid reports real 1000 and effective and saved 0, that
  * getauxval(AT_SECURE) is 1, and that the saved uid lets it shed root to euid
- * 1000 and take it back. A child traced by the probe, whose tracer is root,
- * gets the same. A child traced by a helper that is uid 1000 too, and one
+ * 1000 and take it back. A child that asks for the probe's trace while it is
+ * root gets the same; one that asks once it is uid 1000 is traced with that
+ * uid's rights, though the tracer is root, and execs the copy with the argument
+ * `plain`, below. A child traced by a helper that is uid 1000 too, and one
  * such a helper makes with CLONE_FS, sharing its directories and umask,
  * exec the copy with the argument `plain`, which must find every id 1000,
  * AT_SECURE still 1, as on Linux, and itself dumpable. A child that is uid
@@ -135,7 +137,8 @@ static int drop(void)
 
 /**
  * Fork a child that drops to uid 1000, asks to be traced by the caller when
- * `traced` is nonzero, and execs the copy at `path` with the argument `mode`.
+ * `traced` is nonzero, before the drop when it is 2, and execs the copy at
+ * `path` with the argument `mode`.
  * A traced child is continued past the SIGTRAP its exec stops with. Returns
  * the child's exit status, or 1 when the fork, the stop or the wait fails.
  */
@@ -148,7 +151,8 @@ static int exec_copy(const char *path, const char *mode, int traced)
         return 1;
     }
     if (pid == 0) {
-        if (drop() != 0 || (traced && ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0)) {
+        if ((traced == 2 && ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0) || drop() != 0 ||
+            (traced == 1 && ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0)) {
             _exit(1);
         }
         execl(path, "suidmusl", mode, ids_arg, (char *)0);
@@ -288,7 +292,7 @@ int main(int argc, char **argv)
         return 1;
     }
     report_held();
-    if (exec_copy(SUID_COPY, "child", 1) != 0) {
+    if (exec_copy(SUID_COPY, "child", 2) != 0 || exec_copy(SUID_COPY, "plain", 1) != 0) {
         printf("SUIDMUSL FAIL (the exec traced by root)\n");
         report_stop("the exec traced by root");
         return 1;

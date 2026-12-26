@@ -438,7 +438,7 @@ int ptrace_fork_attach(process_t *child, uint32_t flags)
     if (!(self->ptrace_opts & (1u << event))) {
         return 0;
     }
-    child->ptrace = self->ptrace & (PT_TRACED | PT_SEIZED);
+    child->ptrace = self->ptrace & (PT_TRACED | PT_SEIZED | PT_PRIV);
     proc_set_tracer(child, self->tracer);
     child->ptrace_opts = self->ptrace_opts;
     if (child->ptrace & PT_SEIZED) {
@@ -739,24 +739,22 @@ static int group_privileged(const struct tgroup *tg, const process_t *covered)
     return privileged;
 }
 
-/** The mark, the tracer's number and its threads are read in one hold of the
- * list lock, which a detach and the tracer's end change them under
- * (`ptrace_detach`), so that no thread just let go is taken for one whose
- * tracer has no rights. */
+/** The marks are read in one hold of the list lock, which a detach and the
+ * tracer's end change them under (`ptrace_detach`), so that no thread just let
+ * go is taken for one whose tracer has no rights. */
 int ptrace_tracer_unsafe(const process_t *t)
 {
     uint32_t flags = tasklist_read_lock();
-    const process_t *tracer = (t->ptrace & PT_TRACED) ? get_process(t->tracer) : NULL;
-    int unsafe = tracer != NULL && !group_privileged_locked(tracer->tg, NULL);
+    int unsafe = (t->ptrace & (PT_TRACED | PT_PRIV)) == PT_TRACED;
 
     tasklist_read_unlock(flags);
     return unsafe;
 }
 
 /** Make the caller's process the tracer of `t`, which it may trace, with the
- * options `opts`, and seized or not: 0, or -EPERM when `t` has ended or got a
- * tracer meanwhile. */
-static int ptrace_take(process_t *t, int seize, uint32_t opts)
+ * options `opts`, and with the PT_ flags `how`, PT_SEIZED and PT_PRIV: 0, or
+ * -EPERM when `t` has ended or got a tracer meanwhile. */
+static int ptrace_take(process_t *t, uint32_t how, uint32_t opts)
 {
     uint32_t list = tasklist_write_lock();
     uint32_t flags = signal_state_lock();
@@ -766,7 +764,7 @@ static int ptrace_take(process_t *t, int seize, uint32_t opts)
         proc_set_tracer(t, current_proc->tgid);
         t->ptrace_opts = opts;
         t->ptrace_exit_seen = 0;
-        t->ptrace = PT_TRACED | (seize ? PT_SEIZED : 0);
+        t->ptrace = PT_TRACED | how;
         proc_work_set(t, WORK_SIGNAL);
         rc = 0;
     }
@@ -788,19 +786,20 @@ static int ptrace_take(process_t *t, int seize, uint32_t opts)
  * ended. ATTACH sends the thread SIGSTOP; SEIZE takes the options in `opts` and
  * stops nothing.
  *
- * An exec sets the ids of its new image according to the tracer its thread has
- * (`exec_ids` in syscall_proc.c), so the attach waits for one in `t`'s process
- * to end, as Linux's does (`cred_guard_mutex`), and then judges what `t` runs.
- * The thread is found alive and untraced, and becomes the caller's, in one hold
- * of the list lock and the signal state's, since it may end meanwhile. 0,
- * -EPERM, -EINVAL for an option SEIZE does not have, or -EINTR for a signal in
- * the wait, after which the call starts again.
+ * An exec sets the ids of its new image according to the privilege its thread's
+ * tracer had here, which PT_PRIV keeps (`exec_ids` in syscall_proc.c), so the
+ * attach waits for one in `t`'s process to end, as Linux's does
+ * (`cred_guard_mutex`), and then judges what `t` runs. The thread is found
+ * alive and untraced, and becomes the caller's, in one hold of the list lock
+ * and the signal state's, since it may end meanwhile. 0, -EPERM, -EINVAL for an
+ * option SEIZE does not have, or -EINTR for a signal in the wait, after which
+ * the call starts again.
  */
 static int ptrace_attach(process_t *t, int seize, unsigned long opts)
 {
     struct mutex *guard = &t->tg->cred_guard_mutex;
     struct k_siginfo info;
-    int rc;
+    int privileged, rc;
 
     if (t->tg == current_proc->tg) {
         return -EPERM;
@@ -809,14 +808,15 @@ static int ptrace_attach(process_t *t, int seize, unsigned long opts)
         current_proc->restart_kind = RESTART_NOINTR;
         return -EINTR;
     }
+    privileged = group_privileged(current_proc->tg, NULL);
     if (t->mm == NULL || (t->ptrace & PT_TRACED) ||
-        (!group_privileged(current_proc->tg, NULL) &&
-         (!proc_cred_covers(t, 0) || !proc_dumpable(t)))) {
+        (!privileged && (!proc_cred_covers(t, 0) || !proc_dumpable(t)))) {
         rc = -EPERM;
     } else if (seize && (opts & ~(unsigned long)PTRACE_O_MASK)) {
         rc = -EINVAL;
     } else {
-        rc = ptrace_take(t, seize, seize ? (uint32_t)opts : 0);
+        rc = ptrace_take(t, (seize ? PT_SEIZED : 0u) | (privileged ? PT_PRIV : 0u),
+                         seize ? (uint32_t)opts : 0);
     }
     mutex_unlock(guard);
     if (rc != 0) {
@@ -836,17 +836,18 @@ static int ptrace_attach(process_t *t, int seize, unsigned long opts)
 }
 
 /**
- * PTRACE_TRACEME: make the caller's parent its tracer. A caller permitted
- * a capability that a live thread of its parent's process is not may make
- * that process its tracer only when the thread holds CAP_SYS_PTRACE
- * (`group_privileged`), as Linux's `cap_ptrace_traceme` does not let a
- * parent whose capabilities are fewer trace. 0, or -EPERM for that, for a
- * caller already traced, or for a parent that has gone. A parent whose last
- * thread has begun to end may have let go of its tracees already
- * (`ptrace_tracer_gone`), and would never reap one more, so the caller is
- * then left untraced with the result 0, as Linux's ptrace_traceme leaves it
- * for a parent with PF_EXITING. The parent is judged and becomes the tracer
- * in one hold of the list lock, which its end waits for, and which an attach by
+ * PTRACE_TRACEME: make the caller's parent its tracer. A caller permitted a
+ * capability that a live thread of its parent's process is not may make that
+ * process its tracer only when the thread holds CAP_SYS_PTRACE
+ * (`group_privileged`), as Linux's `cap_ptrace_traceme` does not let a parent
+ * whose capabilities are fewer trace. The attach is privileged when the caller
+ * is (PT_PRIV), whose credentials Linux's `ptrace_link` keeps. 0, or -EPERM for
+ * that, for a caller already traced, or for a parent that has gone. A parent
+ * whose last thread has begun to end may have let go of its tracees already
+ * (`ptrace_tracer_gone`), and would never reap one more, so the caller is then
+ * left untraced with the result 0, as Linux's ptrace_traceme leaves it for a
+ * parent with PF_EXITING. The parent is judged and becomes the tracer in one
+ * hold of the list lock, which its end waits for, and which an attach by
  * another process takes (`ptrace_take`), so that one of the two finds the
  * caller traced, as Linux tests `current->ptrace` under `tasklist_lock`.
  */
@@ -869,7 +870,7 @@ static int ptrace_traceme(void)
         proc_set_tracer(self, parent->tgid);
         self->ptrace_opts = 0;
         self->ptrace_exit_seen = 0;
-        self->ptrace = PT_TRACED;
+        self->ptrace = PT_TRACED | (proc_capable(self, CAP_SYS_PTRACE) ? PT_PRIV : 0u);
         proc_work_set(self, WORK_SIGNAL);
     }
     signal_state_unlock(flags);

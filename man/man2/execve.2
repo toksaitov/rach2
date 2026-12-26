@@ -262,8 +262,12 @@ A mount with
 suppresses both changes, and so does the no_new_privs bit of
 .Xr prctl 2 .
 For a caller whose effective user ID is not 0, so does a tracer of the
-calling thread whose effective user ID is not 0, which could change the
-new image's memory and registers at the stop the exec makes for it, as
+calling thread that attached without
+.Dv CAP_SYS_PTRACE ,
+or by a
+.Dv PTRACE_TRACEME
+of a thread without it, as on Linux, which could change the new image's
+memory and registers at the stop the exec makes for it, as
 .Xr ptrace 2
 describes, and so act with the image's IDs.
 An attach to a thread of the process waits until the call has replaced the
@@ -286,7 +290,7 @@ by a thread that shares its directories fails with
 so no such sharing begins once the call has chosen the IDs.
 Linux suppresses the changes in these two cases for a caller without
 .Dv CAP_SETUID ,
-judging a tracer by the credentials it had when it attached, and refuses
+and refuses
 .Dv CLONE_FS
 during any
 .Fn execve
