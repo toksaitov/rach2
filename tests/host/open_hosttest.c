@@ -239,6 +239,13 @@ static struct vm_file *filemap_anon_shared(void);
 static void filemap_shmem_cut(struct shmem *sh, uint32_t first);
 #include "syscall_fs.c"
 
+/** No call of the model waits for memory. */
+int mem_call_wait(uint64_t *since)
+{
+    (void)since;
+    return 0;
+}
+
 /** No file of the model passes through to another. */
 int fuse_backing_behind(const struct vfs_mount **mnt, void **handle)
 {
