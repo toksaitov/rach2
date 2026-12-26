@@ -12,8 +12,8 @@
  *                 kernel heap's addresses, which i686 has few of
  *   r.load=none   a process of root that may not be ended takes every frame
  *                 with pipes it fills; then a request of each kind is timed,
- *                 a write to tmpfs is held against write(2), and each is made
- *                 again once the frames are back
+ *                 a write to tmpfs and a user's poll are held against write(2)
+ *                 and pipe(2), and each is made again once the frames are back
  *   r.time=N      the rounds of the first, 6 unless given
  *
  * /dev/disk0 is the ext2 volume with the file big, and the machine has two
@@ -388,24 +388,36 @@ static void take_all(void)
     }
 }
 
-/* One of the two that write to a file in memory once every frame is taken, by
- * the ring or, with `plain`, by write(2): count the writes made, and stop at the
- * first that fails. */
-static void writer(struct seen *s, volatile int *full, int plain, int n)
+/* One of the four that ask for memory once every frame is taken: two of root
+ * for the pages of a file in memory and two of the user 1000 for a record of
+ * the kernel's, by the ring, or with `plain` by write(2) and pipe(2). Stop at
+ * the first that fails. */
+static void asker(struct seen *s, volatile int *full, uid_t uid, int plain, int n)
 {
     static struct user u;
     struct timespec tick = {0, 10000000};
-    int rc;
+    struct rlimit lock = {64u << 20, 64u << 20};
+    int rc, fd[2];
+    double t;
 
+    setrlimit(RLIMIT_MEMLOCK, &lock);
     open_user(&u, n);
+    require(uid == 0 || (setgid(uid) == 0 && setuid(uid) == 0), "become the user");
     mlockall(MCL_CURRENT);
     while (!*full) {
         nanosleep(&tick, NULL);
     }
     do {
-        rc = plain ? (int)write(u.memory, block, PIECE) : ask(&u, WRITE);
-        s->made[WRITE] += rc > 0;
-        s->failed[WRITE] += rc < 0;
+        t = now();
+        if (plain) {
+            rc = uid ? pipe(fd) + 1 : (int)write(u.memory, block, PIECE);
+            rc = rc > 0 ? rc : -errno;
+        } else {
+            rc = ask(&u, uid ? POLL : WRITE);
+        }
+        s->made[0] += rc > 0;
+        s->worst = now() - t;
+        s->failed[0] = rc > 0 ? 0 : (unsigned long)-rc;
     } while (rc > 0);
     for (;;) {
         nanosleep(&tick, NULL);
@@ -413,15 +425,18 @@ static void writer(struct seen *s, volatile int *full, int plain, int n)
 }
 
 /* Take every frame from one process, then time requests that need some, see
- * two writes that wait end by SIGKILL, and make each request once the frames
- * are back. Nobody may be ended, so there is no memory to be had. */
+ * what four that ask then do, and make each request once the frames are back.
+ * Nobody may be ended, so there is no memory to be had. */
 static void none(void)
 {
     static struct user u;
     volatile int *full = (volatile int *)(seen + 8);
     struct timespec tick = {0, 10000000};
     int fd = open("/proc/self/oom_score_adj", O_WRONLY), i, k, st;
-    pid_t holder, late[2];
+    static const char *who[4] = {"root's write to a file in memory, by the ring",
+                                 "root's write to a file in memory, by write(2)",
+                                 "the user's poll, by the ring", "the user's pipe(2)"};
+    pid_t holder, late[4];
     double t;
 
     require(fd >= 0 && write(fd, "-1000", 5) == 5, "oom_score_adj");
@@ -441,25 +456,30 @@ static void none(void)
             nanosleep(&tick, NULL);
         }
     }
-    for (i = 0; i < 2; i++) {
+    for (i = 0; i < 4; i++) {
         late[i] = fork();
         if (late[i] == 0) {
-            writer(&seen[i], full, i, 1 + i);
+            asker(&seen[i], full, i < 2 ? 0 : 1000, i % 2, 1 + i);
         }
     }
-    open_user(&u, 3);
+    open_user(&u, 5);
     mlockall(MCL_CURRENT);
     while (!*full) {
         nanosleep(&tick, NULL);
     }
     sleep(8);
-    for (i = 0; i < 2; i++) {
+    for (i = 0; i < 4; i++) {
         t = now();
         kill(late[i], SIGKILL);
         waitpid(late[i], &st, 0);
-        printf("RING a page of a file in memory, by %s: %s after 8 s, and it ends %.2f s after SIGKILL\n",
-               i ? "write(2)" : "the ring", seen[i].failed[WRITE] ? "it has failed" : "it waits",
-               now() - t);
+        require(WIFSIGNALED(st), who[i]);
+        t = now() - t;
+        printf("RING %s, after %lu made: ", who[i], seen[i].made[0]);
+        if (seen[i].failed[0]) {
+            printf("%s after %.2f s\n", strerror((int)seen[i].failed[0]), seen[i].worst);
+        } else {
+            printf("waits after 8 s, and ends %.2f s after SIGKILL\n", t);
+        }
     }
     kill(holder, SIGKILL);
     waitpid(holder, &st, 0);
