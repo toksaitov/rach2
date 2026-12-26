@@ -191,7 +191,7 @@ Passwords are the configuration's then: `users.mutableUsers` is off, and one set
 | `system/module.nix` | what Rach2 and the reference share; a part that both run is imported here |
 | `system/rach2.nix` | what only Rach2 has: no Linux kernel, initrd, module loading or boot loader |
 | `system/default.nix` | the system for Rach2, `toplevel`, with `modules` to add to it, and `base`, the same without the repairs |
-| `repairs/` | the patched GLib, `rach2.repairs.replacements`, and what puts them into the finished system ([Repaired packages](#repaired-packages)) |
+| `repairs/` | the patched GLib and e2fsprogs, `rach2.repairs.replacements`, and what puts them into the finished system ([Repaired packages](#repaired-packages)) |
 | `system/lenovo.nix` | what a release installs on the Lenovo: the desktop with every program of `apps/`, the Settings Manager's dialogs of labwc, Docker, Tailscale, the remote desktop, pip, NetworkManager, the reading ahead of the slowest programs' files and the memory settings |
 | `system/owner.nix` | who signs in to a real machine: over SSH its owner and the team of `system/team_authorized_keys`, and at the screen the owner's accounts alone, without `test` and `desktop`; the owner's account in `wheel` and `docker`; a release adds it |
 | `system/installed.nix` | what `/etc/nixos` of an installed machine has |
@@ -244,9 +244,10 @@ The guest reads the host's `/nix/store` through virtiofs and lays a writable dir
 
 ### Repaired packages
 
-Most of the desktop depends on GLib, so a patch of it in an overlay would build hundreds of packages anew. [`repairs/`](repairs/default.nix) builds the patched package alone and puts it into the finished system, by nixpkgs' `replaceDependencies`: each store path that leads to the old package is copied with the new one's name in the old one's place, which is of the same length, and nothing is compiled again. The system without the repairs is `base` of `nix/system`, and the one to install is `toplevel`.
+Most of the desktop depends on GLib, and much of the rest on e2fsprogs, so a patch of either in an overlay would build hundreds of packages anew. [`repairs/`](repairs/default.nix) builds the patched package alone and puts it into the finished system, by nixpkgs' `replaceDependencies`: each store path that leads to the old package is copied with the new one's name in the old one's place, which is of the same length, and nothing is compiled again. The system without the repairs is `base` of `nix/system`, and the one to install is `toplevel`.
 
 * **GLib 2.90.1**, with the repair of 2.91.1: a save that fails, as on a full disk, leaves the old file, where `g_file_replace_contents` left it empty. Mousepad, Thunar, the panel's launchers, dconf and GTK's list of places save so. The 32-bit GLib of Steam's libraries has it too.
+* **e2fsprogs 1.47.4**, with [the patches](../vendor/e2fsprogs/Readme.md#local-changes) that the other systems of the machine have: `e2fsck` then ends a truncation that a power cut left half done with the right bytes, attributes and counts, and mends a superblock that was half written.
 
 Nix reads the references of `base` as it evaluates `toplevel`, so it builds or fetches `base` first. A machine must therefore keep the `base` of its system, or evaluating its own unchanged configuration would fetch or build it again. `/etc/nixos/repaired-from` names it, which keeps it in the store with the shell and tools that read the references. The copies take 2.6 GB of the Lenovo's store beside their originals. A repair goes when the pinned nixpkgs has it.
 
@@ -324,7 +325,7 @@ On the reference, `compat/example.nix` works: Debian's xterm 398-1 for amd64, st
 * The remote desktop's labwc reads the system's files of `/etc/xdg/rach2-xfce/labwc`, so the Settings Manager's dialogs of labwc, opened there, save their settings for the session at the machine, which takes them at its next login, and say so; a remote desktop's keymap is rdpd's.
 * Window Manager's theme and buttons are those of the frames that labwc draws. A window that draws its own title bar, as Xfce's dialogs and the Settings Manager do, keeps GTK's buttons on the right and its colours from Appearance.
 * labwc tells a client the layout only when it changes or the keyboard's modifiers do, so a panel started again in the middle of a session shows the first layout until a key such as Shift is pressed at the machine.
-* The repaired GLib is the system's alone. A program that an account adds to its own profile brings nixpkgs' own, and so do Steam's runtime, an AppImage and a container.
+* The repaired GLib and e2fsprogs are the system's alone. A program that an account adds to its own profile brings nixpkgs' own, and so do Steam's runtime, an AppImage and a container.
 * The hashes of the development passwords, from `krffs/shadow`, are in the store, which every account reads.
 * The installed system's power cuts have run in QEMU alone, together with its switches and checks. On the Lenovo each release makes a switch, a trial boot and the checks (`tools/flow/release.sh`), and nobody has cut its power on purpose.
 * A health check that fails while somebody is signed in, or while logind does not say who is, leaves the machine up, marked as failed; its next boot starts what ran before.

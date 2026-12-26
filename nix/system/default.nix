@@ -74,6 +74,7 @@ let
       (lib.fileset.fileFilter (file: file.hasExt "nix") ../../tests/system/lenovo-visit)
       ../../tools/nix/space.sh
       ../../utils
+      ../../vendor/e2fsprogs/patches
       ../../vendor/gnu/desktop
       ../../vendor/gnu/desktops/xfce
       ../../vendor/gnu/etc/gitconfig

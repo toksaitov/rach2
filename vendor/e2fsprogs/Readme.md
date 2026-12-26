@@ -10,7 +10,7 @@ The source is the release tarball from kernel.org (`pub/linux/kernel/people/tyts
 
 ### Patches
 
-The build applies the patches [`patches/series`](patches/series) lists, in its order. `i686-elf-gcc` and `x86_64-elf-gcc` define no operating-system macro, so the build script sets `MUSLGCC_DEFINES=-D__rach2__`, which the `muslgcc` wrapper adds to each compile and final link of this port and of no other, and the patches test `__rach2__`.
+The build applies the patches [`patches/series`](patches/series) lists, in its order. `i686-elf-gcc` and `x86_64-elf-gcc` define no operating-system macro, so the build script sets `MUSLGCC_DEFINES=-D__rach2__`, which the `muslgcc` wrapper adds to each compile and final link of this port and of no other, and the patches test `__rach2__`. The NixOS system has nixpkgs' build of the same version with the same series ([Repaired packages](../../nix/Readme.md#repaired-packages)), where the first three change nothing.
 
 * `raw-device-io.patch` makes `lib/ext2fs/getsize.c` define `BLKGETSIZE` and `BLKGETSIZE64` under `__rach2__` as under `__linux__`, and makes `lib/ext2fs/unix_io.c` take its Cygwin path under `__rach2__`. That path sends a request whose offset and length are sector-aligned to the device and passes any other through a sector buffer that keeps the bytes around the partial sector. A partition node takes a write only at a sector-aligned offset and length ([disk(4)](../../man/man4/disk.4)); without the patch `e2fsck` sizes a device by reading single bytes and writes the changed bytes of a superblock alone, and the kernel refuses the write.
 * `buffer-alignment.patch` drops, under `__rach2__`, the test that the caller's buffer address is aligned, so an aligned offset and length use the caller's buffer directly. The kernel copies user bytes into its own buffer before disk I/O, so the user address needs no alignment for DMA. A partial-sector write still goes through the sector buffer.
@@ -37,7 +37,7 @@ Every other problem keeps upstream's flags, so `-p` still exits with status 4 on
 
 Its `[options]` section sets `no_optimize_extents`. `e2fsck` asks whether to optimize a tree of extents as soon as one of its levels has room for a block more than it needs, and writes into a file reserved whole, as the installed root's image is, leave such trees on Linux as here. Nothing is wrong with them, so a person's `e2fsck -f` passes over them without a question; a damaged tree is mended with the option as without it.
 
-The installed NixOS system has nixpkgs' `e2fsck`, which looks for the file in its own store path and finds none. Its kernel takes no write to a disk node, so there `e2fsck -fn` checks a disk, which asks nothing.
+The installed NixOS system has nixpkgs' `e2fsck` with the patches above, which looks for the file in its own store path and finds none. Its kernel takes no write to a disk node, so there `e2fsck -fn` checks a disk, which asks nothing.
 
 ### Configuration
 

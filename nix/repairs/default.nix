@@ -1,8 +1,9 @@
-# The repairs of packages that most of the system depends on: GLib. An overlay
-# of such a package builds anew all that depends on it, the desktop first.
-# Here the patched package alone is built, and ../system/eval.nix puts it into
-# the finished system (./replace.nix). So the modules, and what a machine
-# installs beside its system, have the package as nixpkgs builds it.
+# The repairs of packages that most of the system depends on: GLib and
+# e2fsprogs. An overlay of such a package builds anew all that depends on it,
+# the desktop first. Here the patched package alone is built, and
+# ../system/eval.nix puts it into the finished system (./replace.nix). So the
+# modules, and what a machine installs beside its system, have the package as
+# nixpkgs builds it.
 {
   config,
   lib,
@@ -26,6 +27,14 @@ let
 
   # A save that fails leaves the old file, where a full disk emptied it.
   glib = package: repair package [ ./glib-failed-replace.patch ];
+
+  # The patches of the e2fsck that the other systems of the machine have
+  # (vendor/e2fsprogs/Readme.md). Three of them change only a build for Rach2's
+  # own C library.
+  e2fsprogs = ../../vendor/e2fsprogs/patches;
+  series = lib.filter (name: name != "") (
+    lib.splitString "\n" (builtins.readFile (e2fsprogs + "/series"))
+  );
 in
 {
   options.rach2.repairs = {
@@ -50,7 +59,8 @@ in
     rach2.repairs.replacements =
       glib pkgs.glib
       # Steam's libraries.
-      ++ glib pkgs.pkgsi686Linux.glib;
+      ++ glib pkgs.pkgsi686Linux.glib
+      ++ repair pkgs.e2fsprogs (map (name: e2fsprogs + "/${name}") series);
     environment.etc."nixos/repaired-from".source = config.rach2.repairs.marker;
   };
 }
