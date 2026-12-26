@@ -112,8 +112,12 @@ static int backing_flush(block_device_t *device, struct block_request *request)
     return 0;
 }
 
-static block_device_t backing = {512u,          1000u, BLOCK_FAULT_SAFE, 0, 0, 0, backing_read,
-                                 backing_write, 0,     backing_flush,    0};
+static block_device_t backing = {.sector_size = 512u,
+                                 .sector_count = 1000u,
+                                 .flags = BLOCK_FAULT_SAFE,
+                                 .read = backing_read,
+                                 .write = backing_write,
+                                 .flush = backing_flush};
 
 /* The lag wrapper and the registry, which the probe path reaches and this
    test of the partition view does not. */

@@ -538,9 +538,12 @@ static int yield_last(void *arg, uint64_t blk)
     return 0;
 }
 
-static block_device_t disk = {
-    512, BLOCKS *BCACHE_BLOCK_SECTORS, BLOCK_FAULT_SAFE, 0, 0, 64, disk_read, disk_write,
-};
+static block_device_t disk = {.sector_size = 512,
+                              .sector_count = BLOCKS * BCACHE_BLOCK_SECTORS,
+                              .flags = BLOCK_FAULT_SAFE,
+                              .max_sectors = 64,
+                              .read = disk_read,
+                              .write = disk_write};
 
 /** The block layer's request, done by the device's own read or write. */
 int block_request(block_device_t *device, int write, uint64_t lba, uint32_t count, void *data)

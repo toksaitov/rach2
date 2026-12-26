@@ -321,8 +321,11 @@ static int medium_flush(block_device_t *d, struct block_request *r)
     return 0;
 }
 
-static block_device_t disk = {
-    512, BLOCKS * 8u, BLOCK_FAULT_SAFE, 0, 0, 0, medium_read, medium_write, 0, 0, 0, 0, 0, 0};
+static block_device_t disk = {.sector_size = 512,
+                              .sector_count = BLOCKS * 8u,
+                              .flags = BLOCK_FAULT_SAFE,
+                              .read = medium_read,
+                              .write = medium_write};
 
 /** A block request, made by the device's own read or write. */
 int block_request(block_device_t *device, int write, uint64_t lba, uint32_t count, void *data)

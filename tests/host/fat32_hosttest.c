@@ -184,8 +184,11 @@ static int under_write(block_device_t *d, uint64_t lba, uint32_t count, const vo
     return 0;
 }
 
-static block_device_t under = {512, 64u, BLOCK_FAULT_SAFE, 0, 0, 0, under_read, under_write, 0,
-                               0,   0};
+static block_device_t under = {.sector_size = 512,
+                               .sector_count = 64u,
+                               .flags = BLOCK_FAULT_SAFE,
+                               .read = under_read,
+                               .write = under_write};
 
 /** Hold `loop_holds` blocks of the device under the image at once and let
  * them go, as a request through a loop device does on the volume under it;
@@ -374,7 +377,11 @@ static void settle(void)
     }
 }
 
-static block_device_t dev = {512, 8192u, BLOCK_FAULT_SAFE, 0, 0, 0, img_read, img_write, 0, 0, 0};
+static block_device_t dev = {.sector_size = 512,
+                             .sector_count = 8192u,
+                             .flags = BLOCK_FAULT_SAFE,
+                             .read = img_read,
+                             .write = img_write};
 
 /** Call the device's read or write. */
 int block_request(block_device_t *device, int write, uint64_t lba, uint32_t count, void *data)
@@ -2458,8 +2465,11 @@ static int img_b_write(block_device_t *d, uint64_t lba, uint32_t count, const vo
     return 0;
 }
 
-static block_device_t dev_b = {512, 8192u, BLOCK_FAULT_SAFE, 0, 0, 0, img_b_read, img_b_write, 0,
-                               0,   0};
+static block_device_t dev_b = {.sector_size = 512,
+                               .sector_count = 8192u,
+                               .flags = BLOCK_FAULT_SAFE,
+                               .read = img_b_read,
+                               .write = img_b_write};
 
 /** Whether `name` is in the root of `m`. */
 static int in_root(struct vfs_mount *m, const char *name)

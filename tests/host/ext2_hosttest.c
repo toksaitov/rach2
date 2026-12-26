@@ -892,7 +892,8 @@ void rtc_realtime(int64_t *seconds, int64_t *nanoseconds)
     *nanoseconds = clock_nanos;
 }
 
-static block_device_t dev = {512, 0, BLOCK_FAULT_SAFE, 0, 0, 0, img_read, img_write, 0, 0, 0};
+static block_device_t dev = {
+    .sector_size = 512, .flags = BLOCK_FAULT_SAFE, .read = img_read, .write = img_write};
 
 /** Call the device's read or write. */
 int block_request(block_device_t *device, int write, uint64_t lba, uint32_t count, void *data)

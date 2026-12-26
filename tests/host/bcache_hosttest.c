@@ -1856,8 +1856,12 @@ static int sort_read(block_device_t *d, uint64_t lba, uint32_t count, void *buf)
     return -5;
 }
 
-static block_device_t sorted = {
-    512, SORT_DEVICE * 8u, BLOCK_FAULT_SAFE, 0, 0, 2048, sort_read, sort_write, 0, 0, 0, 0};
+static block_device_t sorted = {.sector_size = 512,
+                                .sector_count = SORT_DEVICE * 8u,
+                                .flags = BLOCK_FAULT_SAFE,
+                                .max_sectors = 2048,
+                                .read = sort_read,
+                                .write = sort_write};
 
 /** Say that no block written last names the plain blocks' owner, 9, so that
  * only the sync's hold, and no block's wait, keeps them ahead. */
@@ -3581,8 +3585,11 @@ static int roomy_write(block_device_t *d, uint64_t lba, uint32_t count, const vo
     return -5;
 }
 
-static block_device_t roomy = {
-    512, ROOMY_BLOCKS * 8u, BLOCK_FAULT_SAFE, 0, 0, 0, roomy_read, roomy_write, 0, 0, 0, 0};
+static block_device_t roomy = {.sector_size = 512,
+                               .sector_count = ROOMY_BLOCKS * 8u,
+                               .flags = BLOCK_FAULT_SAFE,
+                               .read = roomy_read,
+                               .write = roomy_write};
 
 /* The index's buckets before the move, the blocks keyed before the one
  * whose keying starts it, and how many of those and that one a lookup

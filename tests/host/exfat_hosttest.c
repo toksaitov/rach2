@@ -362,7 +362,11 @@ static void settle(void)
     }
 }
 
-static block_device_t dev = {512, 32768u, BLOCK_FAULT_SAFE, 0, 0, 0, img_read, img_write, 0, 0, 0};
+static block_device_t dev = {.sector_size = 512,
+                             .sector_count = 32768u,
+                             .flags = BLOCK_FAULT_SAFE,
+                             .read = img_read,
+                             .write = img_write};
 
 /** A transfer of the block layer, through the device's own read or
  *  write. */

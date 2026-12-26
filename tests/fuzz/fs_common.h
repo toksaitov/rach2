@@ -156,7 +156,8 @@ static int img_write(block_device_t *d, uint64_t lba, uint32_t count, const void
     return 0;
 }
 
-static block_device_t fs_dev = {512, 0, BLOCK_FAULT_SAFE, 0, 0, 0, img_read, img_write, 0, 0, 0};
+static block_device_t fs_dev = {
+    .sector_size = 512, .flags = BLOCK_FAULT_SAFE, .read = img_read, .write = img_write};
 
 /* The return code of the last mount, for a harness that reads it. */
 static int fs_last_mount_rc;
