@@ -80,12 +80,6 @@ int mem_reclaim_tiny(void)
 __attribute__((weak)) void mem_reclaim_turn(void)
 {}
 
-/** No signal pends for a host test's thread. */
-__attribute__((weak)) int signal_kill_pending(void)
-{
-    return 0;
-}
-
 /** No entry maps the frame. */
 int rmap_unmap(uintptr_t phys, int *freed)
 {
