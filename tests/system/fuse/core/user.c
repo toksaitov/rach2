@@ -789,7 +789,7 @@ static void make_file(const char *name)
 /** Require the events queued on the inotify instance `in` to be `want`, for
  * each its watch, its mask in hexadecimal and its name, with a colon after the
  * first two and a space after the last. */
-static void told(int in, const char *want, const char *what)
+static void heard(int in, const char *want, const char *what)
 {
     char queued[1024] __attribute__((aligned(8))), text[256] = "";
     ssize_t n = read(in, queued, sizeof(queued)), at;
@@ -832,27 +832,27 @@ static void client_watches(void)
     require(inotify_add_watch(in, POINT "/w", IN_ALL_EVENTS) == 1, "watch the one it is in");
     read_through(path);
     require(close(path) == 0, "close the one by its path");
-    told(in, "1:40000001:s 1:40000010:s ", "a directory open before the watch is told of");
+    heard(in, "1:40000001:s 1:40000010:s ", "a directory open before the watch is told of");
     read_through(dot);
-    told(in, "1:40000001:s ", "and one opened as .");
+    heard(in, "1:40000001:s ", "and one opened as .");
     require(rename(POINT "/w/s", POINT "/w/t") == 0 && close(dot) == 0, "rename it and close");
-    told(in, "1:40000040:s 1:40000080:t 1:40000010:t ", "which has its new name then");
+    heard(in, "1:40000040:s 1:40000080:t 1:40000010:t ", "which has its new name then");
 
     fd = open(POINT "/w/t", O_RDONLY | O_DIRECTORY);
     require(fd >= 0 && inotify_add_watch(in, POINT "/w/t", IN_ALL_EVENTS) == 2 &&
                 rmdir(POINT "/w/t") == 0,
             "remove an open directory");
-    told(in, "1:40000020:t 1:40000200:t ", "a removed directory's watch stays while it is open");
+    heard(in, "1:40000020:t 1:40000200:t ", "a removed directory's watch stays while it is open");
     require(close(fd) == 0, "close the removed directory");
-    told(in, "1:40000010:t 2:40000010: 2:400: 2:8000: ", "and ends at the close");
+    heard(in, "1:40000010:t 2:40000010: 2:400: 2:8000: ", "and ends at the close");
 
     fd = open(POINT "/w/f", O_RDONLY);
     require(fd >= 0 && inotify_add_watch(in, POINT "/w/f", IN_ALL_EVENTS) == 3 &&
                 unlink(POINT "/w/f") == 0,
             "remove an open file");
-    told(in, "1:20:f 3:4: 1:200:f ", "a removed file's watch stays while it is open");
+    heard(in, "1:20:f 3:4: 1:200:f ", "a removed file's watch stays while it is open");
     require(close(fd) == 0, "close the removed file");
-    told(in, "1:10:f 3:10: 3:400: 3:8000: ", "and ends at the close");
+    heard(in, "1:10:f 3:10: 3:400: 3:8000: ", "and ends at the close");
     require(close(in) == 0 && rmdir(POINT "/w") == 0, "end the watches");
 }
 

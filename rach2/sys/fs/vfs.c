@@ -2846,7 +2846,8 @@ static int asked_entry(struct vfs_mount *base, void *node, struct vfs_ref *dir, 
 
     if (rc == 0) {
         end = (uint32_t)k_strlen(path);
-        for (from = 0, i = 0; i < end; i++) {
+        from = 0;
+        for (i = 0; i < end; i++) {
             from = path[i] == '/' ? i + 1 : from;
         }
         if (end - from > VFS_NAME_MAX) {
