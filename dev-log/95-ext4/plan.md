@@ -594,7 +594,6 @@ Memory and FUSE:
 * A write to a file in memory for which the kernel has no memory left gets `ENOSPC`, and a store into its mapping `SIGBUS`, where Linux gives `ENOMEM` and waits. The installed system has it.
 * On i686 the kernel's heap has 256 MiB of addresses whatever the memory, so a request for a small kernel object can be refused with memory free, where Linux's i386 kernel has up to 896 MiB for the same. Another place for the heap needs another layout of i686's addresses. The installed system is x86-64 and has the whole fault that is in the table below.
 * The rule that ends a program once swap is nearly full, at 90% of its slots, takes the free count under a watermark in the same second as the sign that memory is short, where `systemd-oomd`, whose limit it follows, asks for 90% of the memory used as well. The installed system has it.
-* A grow that is cut while `resize2fs` writes the resize inode anew leaves a volume that mounts and loses nothing, and that `growroot` does not grow when it is run again: its `e2fsck -f -p` ends with 4 at the resize inode, which `e2fsck -fy` by hand makes again ([upstream.md](upstream.md#e2fsck--n-ends-with-status-0-on-a-resize-inode-it-found-not-valid)). Linux's tools do the same. The installed system has it.
 
 KVM:
 
@@ -801,7 +800,7 @@ The review did not find these three, which came up while the milestone's systems
 | The eject button of the file manager unmounted a USB disk and then showed an error | The disk is flushed and the button succeeds | `7bdf536e32` |
 | A USB stick that was pulled without an eject did not open when it was plugged in again | The desktop finds the old mount and takes it away, and the stick opens | `60562e6a5e` |
 
-Nor did it find these fifteen, which were repaired on 26 December:
+Nor did it find these twenty, which were repaired on 26 December:
 
 | What could go wrong | What holds now | Commits |
 |---|---|---|
@@ -820,6 +819,11 @@ Nor did it find these fifteen, which were repaired on 26 December:
 | When the power went while a file was cut, the `e2fsck` of NixOS could leave old bytes in it, take its attributes or count its blocks wrongly, and it gave up on a superblock half written | It has the repairs of ours | `baebe4b91c` |
 | In the GNU root `findmnt --verify` warned of lines in `/etc/fstab` that are right | It takes a list of types as `mount` does | `dbccbfb8db` |
 | `debugfs` dropped an attribute without a word on a volume that can hold none | It names the feature that the volume lacks | `5d1504036b` |
+| After a grow of the system's volume that lost its power half way, `growroot` run again did not grow it, and `e2fsck -fy` had to be run by hand. No file was lost | `growroot` mends what such a cut leaves and grows the volume ([record](cut-grow.md)) | `669a1796e2` |
+| `e2fsck -n` named a wrong resize inode or a wrong checksum of a group's descriptor and said by its status that there was no fault, and on another volume it never ended | It ends with status 4, and it ends | `de550b3522`, `b728b57b25` |
+| The installer said that it erases everything on the disk, but a data partition of an earlier installation stayed there with its files, for whoever got the computer next | The installer names such a partition before it writes and says when it keeps it, and its page says how to clear a disk before it is given away | `40a239945a` |
+| A new installation on a machine that had lost its power could ask whether to make a new file system over `/data`, though only its journal had to be replayed. A yes took every file on it | The installer replays the journal and mends the volume before it looks, and keeps the files | `40a239945a` |
+| `/data` could fill up with no word on the desktop until a program failed to save a file | A notice comes when 1 GiB is left, and another at 64 MiB | `6711486955` |
 
 One stays as it is, since Linux does the same harm there and only a person's own command reaches it: who runs `e2fsck` on the file of an ext2 image while the image is mounted to read, and then makes that mount writable, has older blocks written over the repair. The Readme of ext2 says so since `6398e2d8e3`.
 
