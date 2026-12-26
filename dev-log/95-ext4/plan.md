@@ -608,6 +608,7 @@ Memory and FUSE:
 * A signal that a program handles ends its call on a FUSE mount with `EINTR`, a `stat` too, when the program that serves the mount has not yet read the request. On Linux only a signal that ends the program does. The installed system has it.
 * On a machine of 1 GiB the kernel's heap has 256 MiB of addresses, of which the cache of the disks keeps at least 64. Once the rest is taken, by some 147 MiB of data that waits in local sockets for instance, a send gets `ENOBUFS` with most of the memory free, where Linux takes any free page. The installed system has it.
 * The rule that ends a program once swap is nearly full, at 90% of its slots, takes the free count under a watermark in the same second as the sign that memory is short, where `systemd-oomd`, whose limit it follows, asks for 90% of the memory used as well. The installed system has it.
+* The page lists' table of evictions has two slots for each frame up to the last address, the kernel's own frames and the holes among them, and not for each frame the allocator manages. By the managed ones it takes 64 KiB in place of 128 on a machine of 32 MiB, and by the arithmetic half of what it takes at 4 GiB, 16 MiB of 32: `later/shadow-by-frames`, ab7876d3bf, which waits for a measure of what reclaim does with it on a usual machine.
 
 Paths and other programs:
 
