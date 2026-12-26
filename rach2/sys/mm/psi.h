@@ -35,13 +35,15 @@
 
 /* The bits of a thread's `psi_flags`: stalled on memory, waiting for a
  * disk, asleep while stalled on memory, stalled on memory for its group's
- * limit (`psi_memstall_limit_enter`), and ready or running while stalled on
- * memory and marked asleep or waiting for a disk (`psi_sched_note`). */
-#define PSI_TF_MEM   1u
-#define PSI_TF_IO    2u
-#define PSI_TF_SLEEP 4u
-#define PSI_TF_LIMIT 8u
-#define PSI_TF_WOKEN 16u
+ * limit (`psi_memstall_limit_enter`), ready or running while stalled on
+ * memory and marked asleep or waiting for a disk, or as a kernel thread
+ * (`psi_sched_note`), and a kernel thread stalled on memory. */
+#define PSI_TF_MEM     1u
+#define PSI_TF_IO      2u
+#define PSI_TF_SLEEP   4u
+#define PSI_TF_LIMIT   8u
+#define PSI_TF_WOKEN   16u
+#define PSI_TF_KTHREAD 32u
 
 /* The most bytes `psi_text` writes, its terminating 0 among them. */
 #define PSI_TEXT_MAX 160
@@ -107,8 +109,10 @@ uint32_t psi_text(void *group, int res, char *buf);
  * that on two processors it stays at half or under while a thread stalls
  * throughout beside one that does not, as a stalled unit's own pressure
  * would not. A stall for a group's limit counts here as the work or the
- * idle sleep it is to the machine, which is not short of memory for it.
- * Any context. */
+ * idle sleep it is to the machine, which is not short of memory for it. A
+ * kernel thread stalled on memory, kswapd at its reclaim, counts for
+ * nothing, as it is in no unit's group on Linux: a processor on which it
+ * runs alone is not one on which a program stalls. Any context. */
 uint32_t psi_mem_full_avg10(void);
 
 /**
