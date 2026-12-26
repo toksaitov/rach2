@@ -790,6 +790,21 @@ void block_request_complete(struct block_request *request, uint32_t generation, 
     gen_answers[generation % 64]++;
 }
 
+/* The requests the driver said it sends for the first time, the last of them,
+   and the commands issued by then. */
+static unsigned sent_requests, sent_at;
+static struct block_request *last_sent;
+
+/** The block layer's start of a request's periods: count it in
+ *  `sent_requests`. */
+void block_request_sent(struct block_request *request)
+{
+    request->unsent = 0;
+    last_sent = request;
+    sent_at = issued;
+    sent_requests++;
+}
+
 /** The block layer's end of a request whose buffer the controller keeps: count
  *  it in `lost`, apart from the completions. */
 void block_request_lost(struct block_request *request, uint32_t generation)
@@ -799,10 +814,13 @@ void block_request_lost(struct block_request *request, uint32_t generation)
     lost++;
 }
 
-/** No interrupt vector is free. */
+/* Whether the controller's messages work, for a row that runs `ahci_start`. */
+static int msi_works;
+
+/** An interrupt vector is free when the messages work. */
 int isr_alloc_vector(void)
 {
-    return -1;
+    return msi_works ? 48 : -1;
 }
 
 /** No vector is given out, so none comes back. */
@@ -835,10 +853,10 @@ void kirq_restore(uint32_t flags)
     interrupts_masked = flags;
 }
 
-/** MSI is not ready. */
+/** MSI is ready when the messages work. */
 int isr_msi_ready(void)
 {
-    return 0;
+    return msi_works;
 }
 
 static int disk_spans;          /* delays noted for the disk */
@@ -854,12 +872,12 @@ void latency_span(int which, uint32_t from, uint32_t to)
     (void)to;
 }
 
-/** MSI cannot be enabled. */
+/** MSI can be enabled when the messages work. */
 int pci_msi_enable(const pci_device_t *dev, uint8_t vector)
 {
     (void)dev;
     (void)vector;
-    return -1;
+    return msi_works ? 0 : -1;
 }
 
 /** The clock reads 0. */
@@ -3683,6 +3701,58 @@ static void power_rows(void)
     ticks_now = 0;
 }
 
+/**
+ * Check when the block layer is told that a request is sent, which begins its
+ * periods: just before its first command, queued or alone, and not while it
+ * waits behind others nor when its command is sent again.
+ */
+static void sent_rows(void)
+{
+    struct ahci_disk *d = ncq_port();
+    int i;
+
+    CHECK("the sent row starts a port", d != 0);
+    if (!d) {
+        return;
+    }
+    msi_works = 1;
+    ahci_ndisks = 1;
+    ahci_base = (uintptr_t)(unsigned long)window;
+    ahci_start();
+    ahci_base = 0;
+    msi_works = 0;
+    CHECK("a disk on its interrupt says when it sends a request", d->dev.sender == d);
+    ticks_now = 1000;
+    sent_requests = issued = 0;
+    ncq_request(0, 100, 1, BLOCK_REQ_NOFLUSH)->unsent = 1;
+    ncq_request(1, 100, 1, BLOCK_REQ_NOFLUSH)->unsent = 1;
+    ncq_request(2, 0, 0, 0)->unsent = 1;
+    (void)ahci_submit(&d->dev, &ncq_req[0]);
+    CHECK("a write is sent as its queued command is issued",
+          sent_requests == 1 && last_sent == &ncq_req[0] && sent_at == 0 && issued == 1);
+    (void)ahci_submit(&d->dev, &ncq_req[1]);
+    (void)ahci_flush_submit(&d->dev, &ncq_req[2]);
+    CHECK("the two behind it wait unsent",
+          sent_requests == 1 && ncq_req[1].unsent && ncq_req[2].unsent);
+    ticks_now += 90 * TICK_HZ;
+    ncq_req[0].periods = 3;
+    (void)ahci_late(&d->dev);
+    CHECK("the write is not told of again when a reset sends it again",
+          p0_resets == 2 && d->active == &ncq_req[0] && sent_requests == 1);
+    ahci_handler(0);
+    CHECK("the one behind it is sent after it", sent_requests == 2 && last_sent == &ncq_req[1]);
+    model_ncq_end(0x1u);
+    ahci_handler(0);
+    CHECK("and then the flush, just before its command",
+          sent_requests == 3 && last_sent == &ncq_req[2] && sent_at + 1 == issued);
+    ahci_handler(0);
+    for (i = 0; i < 3; i++) {
+        CHECK("each ends well", ncq_answered(i, 0));
+    }
+    d->dev.sender = NULL;
+    ticks_now = 0;
+}
+
 /** Check native command queuing. */
 static void ncq_rows(void)
 {
@@ -3696,6 +3766,7 @@ static void ncq_rows(void)
     ncq_late_rows();
     ncq_late_order_rows();
     ncq_dead_rows();
+    sent_rows();
 }
 
 /** Check queued completions, independent ports and restart after polling. */

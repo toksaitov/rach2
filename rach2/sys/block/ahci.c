@@ -193,7 +193,9 @@
 /* The ticks after which a command on the interrupt-driven path is taken for
    one that the device will not answer, when a period of its request ends
    (`ahci_late`): a second less than three of the four periods the request pool
-   waits, since a command is issued a little after its request was taken. A disk
+   waits, which begin when the request's first command is sent (`ahci_sending`),
+   so that the pool never gives a request up before the driver has tried it
+   again, however long it waited behind others. A disk
    that needs a minute for a command is so waited for as if there were no reset,
    and a command that was lost runs again, for which the pool begins the periods
    of its request once more (`late` in block.h). Linux takes
@@ -2412,6 +2414,16 @@ static int ahci_frames_table(struct ahci_disk *d, uint32_t slot, const uintptr_t
  * libahci.c:2023-2056).
  */
 
+/** Begin the periods of `r`, whose first command the driver is about to send
+ * (`sender` in block.h), so that the time it waited behind others is not a part
+ * of them. Under the port's lock. */
+static void ahci_sending(struct block_request *r)
+{
+    if (r->unsent) {
+        block_request_sent(r);
+    }
+}
+
 /** Issue the command of `d->active` built in slot 0 without waiting, by its
  * bit in PxCI alone, as Linux's `ahci_qc_issue`
  * (drivers/ata/libahci.c:2061-2084):
@@ -2419,6 +2431,7 @@ static int ahci_frames_table(struct ahci_disk *d, uint32_t slot, const uintptr_t
  * the port's status already. The port's lock is held. */
 static void ahci_issue(struct ahci_disk *d)
 {
+    ahci_sending(d->active);
     block_count_command();
     d->sent[AHCI_SLOT] = rtc_ticks_now();
     d->sent_periods[AHCI_SLOT] = d->active->periods;
@@ -2519,6 +2532,7 @@ static int ahci_start_queued(struct ahci_disk *d, struct block_request *r, uint3
         (r->frames && ahci_frames_table(d, tag, r->frames, bytes) != 0)) {
         return -1;
     }
+    ahci_sending(r);
     d->tag_req[tag] = r;
     d->tag_generation[tag] = r->generation;
     d->sent[tag] = rtc_ticks_now();
@@ -3288,6 +3302,7 @@ void ahci_start(void)
         d->dev.submit = ahci_submit;
         d->dev.flush = ahci_flush_submit;
         d->dev.late = ahci_late;
+        d->dev.sender = d;
         /* A queued command has no bounce pages (`ahci_piece`). */
         if (!(d->dev.flags & BLOCK_FRAMES)) {
             d->depth = 0;
@@ -3728,6 +3743,7 @@ int ahci_init(void)
         d->dev.submit = 0;
         d->dev.flush = 0;
         d->dev.late = 0;
+        d->dev.sender = 0;
         d->dev.backing = 0;
         d->dev.drvdata = d;
         d->depth = ahci_ncq_depth(d);
