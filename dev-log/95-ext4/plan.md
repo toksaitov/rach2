@@ -618,7 +618,6 @@ Memory and FUSE:
 Paths and other programs:
 
 * `getcwd` in a `/proc` or a `/dev/pts` that is mounted at no path, as `fsmount` leaves it until `move_mount`, gives `/` or `/dev/pts` before the path, where Linux says `(unreachable)`. The installed system has it.
-* TinyCC does not look whether its writes succeed. On a full disk it left two programs cut short and ended with status 0 ([upstream.md](upstream.md#tinycc-reports-success-for-a-program-it-could-not-write)). The installed system has it.
 
 KVM:
 

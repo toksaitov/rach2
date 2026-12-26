@@ -162,10 +162,21 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Fails: on a full disk the compiler leaves a program or an object cut short and ends with status 0. `tcc_write_elf_file` calls `fclose` and returns 0 without a look at its result (`tccelf.c:2007`), and `tcc_output_elf` passes over that of each `fwrite` and `fputc` (`tccelf.c:1930` to `1972`). `make` then takes the file for made, and the program fails when it is run.
 * Found: 2026-12-26 on the testing PC, milestone 95, task #7146: the x86-64 case `machine.tcc.compile` built its programs on a disk of 48 MiB with 116 KiB free. Two of them had about 1 KiB and would not run.
 * Reproduction: fill a small file system to some KiB, then `tcc -o /mnt/p p.c; echo $?; ls -l /mnt/p`.
-* Evidence: the case's record of that run, which no commit keeps, and the source of 0.9.27.
-* Rach2: nothing in TinyCC. The disk of the case has 60 MiB since `105bb0c143`.
-* Status: unreported.
-* Next: read `tcc_write_elf_file` on the project's branch mob, which was not done, then report it or send a patch that gives an error when a write or the close fails and removes the file.
+* Evidence: the case's record of that run, which no commit keeps, and the source of 0.9.27. Forced on 2026-12-26 on a tmpfs of 64 KiB with 4 KiB free, by the i386 and the x86-64 compiler: a program and an object of 20 KiB, a library, the text of `-E` in a file and on standard output, and the rules of `-MD` each ended with status 0, the files with 0 or 4,096 bytes. With the patch each is an error with its reason, and no file is left.
+* Rach2: `vendor/tcc/rach2-write-errors.patch` ends every output with a look at its writes and its close, and removes one cut short. The disk of the case has 60 MiB since `105bb0c143`.
+* Status: unreported. The owner has it that nothing is posted to the project.
+* Next: `tccelf.c` on the branch mob, read on 2026-12-26, still passes over every `fwrite`, `fputc` and `fclose` of its output; it reports only an open or an `fdopen` that fails. A patch for mob would be the local one, made anew for its source.
+
+## TinyCC removes a device that its output names
+
+* Project: TinyCC 0.9.27, as above.
+* Fails: `tcc -c -o /dev/null p.c`, run by root, removes `/dev/null` and writes a regular file there, since `tcc_write_elf_file` unlinks whatever has the output's name before it opens it (`tccelf.c:1988`). GNU ld unlinks only a regular file or a symbolic link (`unlink_if_ordinary`).
+* Found: 2026-12-26 on the testing PC, milestone 95, task #7178: read in the function while the fault above was repaired, and then forced.
+* Reproduction: `mkfifo f; tcc -c -o f p.c & cat f > o; ls -l f`, which needs no root.
+* Evidence: with the steps above both compilers left a regular file in the pipe's place and its reader got nothing; with the patch the pipe is there and the reader has the object.
+* Rach2: `unlink_output` in `vendor/tcc/rach2-write-errors.patch` removes only a regular file or a symbolic link.
+* Status: unreported. The owner has it that nothing is posted to the project.
+* Next: the branch mob, read on 2026-12-26, has the same `unlink`.
 
 ## TinyCC's x86-64 call skips the copy of a structure before an argument x && y
 

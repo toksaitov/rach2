@@ -5,7 +5,7 @@
   "cases": [
     {
       "case_id": "machine.tcc.compile",
-      "behavior": "The installed system, as the test account at the console, compiles a C program with tcc and runs it; refuses -run, -shared, a link without -static and a raw-image link, each with its reason and with no output left; compiles an object; builds this project's cat, which agrees with BusyBox's over a 21 KB binary file and over two files; links ping from two sources; runs a program in which the x86-64 compiler must clear the high half of an unsigned int it converts to floating point, and scale a negative index and a row of 2 GiB of an array of variable length in the pointer's width; runs a program whose array parameters are sized by earlier parameters, and one whose bounds have side effects, earlier bindings, inner constants and an old-style declaration list, and one whose bound reads a volatile object on entry, and one whose bounds and statements throw away volatile reads that must still be made, and one whose statement expression must read a volatile object before the declaration after it, and one that counts each volatile access, and gets GCC's results; refuses [*] in a definition; runs a static program calling an IFUNC its assembler defines and gets GCC's result; runs a program with arguments x&&y after a structure and after a long double and with comparisons of 64-bit numbers in one call, and gets GCC's result; and the kernel's trace of missing system calls names none that tcc asked for",
+      "behavior": "The installed system, as the test account at the console, compiles a C program with tcc and runs it; refuses -run, -shared, a link without -static and a raw-image link, each with its reason and with no output left; compiles an object; builds this project's cat, which agrees with BusyBox's over a 21 KB binary file and over two files; links ping from two sources; runs a program in which the x86-64 compiler must clear the high half of an unsigned int it converts to floating point, and scale a negative index and a row of 2 GiB of an array of variable length in the pointer's width; runs a program whose array parameters are sized by earlier parameters, and one whose bounds have side effects, earlier bindings, inner constants and an old-style declaration list, and one whose bound reads a volatile object on entry, and one whose bounds and statements throw away volatile reads that must still be made, and one whose statement expression must read a volatile object before the declaration after it, and one that counts each volatile access, and gets GCC's results; refuses [*] in a definition; runs a static program calling an IFUNC its assembler defines and gets GCC's result; runs a program with arguments x&&y after a structure and after a long double and with comparisons of 64-bit numbers in one call, and gets GCC's result; reports a program that a limit of the file's size cuts short, which it removes, and an object it writes to a full device, each with its reason and status 1; and the kernel's trace of missing system calls names none that tcc asked for",
       "units": [
         "tcc"
       ],
@@ -114,6 +114,12 @@
           "stage": "execute",
           "machine": "fixture",
           "does": "write /tmp/jump.c with printf, compile it with tcc -static and run it"
+        },
+        {
+          "step_id": "full",
+          "stage": "execute",
+          "machine": "fixture",
+          "does": "compile /tmp/hello.c with tcc -static under ulimit -f 8, 4 KiB, with SIGXFSZ ignored, and with tcc -c to /dev/full, printing each status and what tcc said, and look for the first one's output"
         },
         {
           "step_id": "end",
@@ -338,6 +344,31 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "cut-refused",
+          "checks": "tcc -static exits with status 1 when the program does not fit in the 4 KiB that ulimit -f gives a file",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "cut-reason",
+          "checks": "tcc says that it could not write '/tmp/cut': File too large",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "cut-removed",
+          "checks": "tcc leaves no /tmp/cut, the program it could not write whole, which the guest checks",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "full-refused",
+          "checks": "tcc -c -o /dev/full exits with status 1",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "full-reason",
+          "checks": "tcc says that it could not write '/dev/full': No space left on device",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "finished",
           "checks": "sync returns and the shell comes back after the last line",
           "source": "scenario"
@@ -358,7 +389,7 @@
           "witness_id": "stage",
           "kind": "step",
           "means": "a step of the manifest has ended",
-          "limit": 12
+          "limit": 13
         }
       ],
       "bounds": {

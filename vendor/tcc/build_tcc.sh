@@ -136,7 +136,8 @@ tar xf "$TARBALL" -C "$WORK"
 # parameter's bound name an earlier parameter, as C99 programs do; it reads a
 # volatile scalar whose value a cast takes or a statement throws away; and it
 # calls a static executable's IFUNC through the function its resolver returns;
-# and it loses no value of a call or a comparison to a jump still pending.
+# it loses no value of a call or a comparison to a jump still pending; and it
+# reports an output file that it could not write whole, and removes it.
 # Patches applied here rather than an edited tree, so the vendored source stays
 # as upstream shipped it and the diff a reader wants is a file in this
 # repository. A patch that does not apply is a build that stops: silently
@@ -147,7 +148,8 @@ for p in rach2-output-policy.patch rach2-x86_64-static-link.patch \
          rach2-x86-asm.patch rach2-linker-script.patch \
          rach2-builtin-offsetof.patch rach2-va-list-trap.patch \
          rach2-x86_64-zero-extend.patch rach2-vla-param.patch \
-         rach2-ifunc.patch rach2-pending-jump.patch; do
+         rach2-ifunc.patch rach2-pending-jump.patch \
+         rach2-write-errors.patch; do
     if ! (cd "$SRC" && patch -p1 --batch --forward < "$SCRIPT_DIR/$p" >/dev/null); then
         echo "tcc: $p did not apply to $SRC" >&2
         exit 1
@@ -188,6 +190,7 @@ if ! grep -q "s1->seg_size = 64;" "$SRC/tccasm.c" ||
    ! grep -q "save every other value here, on both paths" "$SRC/tccgen.c" ||
    ! grep -q "^static int second_reg" "$SRC/tccgen.c" ||
    ! grep -q "or the value a pending jump decides" "$SRC/x86_64-gen.c" ||
+   ! grep -q "return end_output(f, filename);" "$SRC/tccelf.c" ||
    ! grep -q "movl r, r clears the high half, which fildll reads" "$SRC/x86_64-gen.c"; then
     echo "tcc: the kernel's assembler, linker, runtime or code generation changes are not in the source it is about to build" >&2
     exit 1

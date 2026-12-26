@@ -378,6 +378,15 @@ The output-policy errors are:
 .Ql a program for Rach2 must be an ELF: -Wl,-oformat asks for a raw image, and exec reads a program header table.
 .El
 .Pp
+An output that cannot be written whole, on a full disk for one, is an error:
+.Ql could not write 'hello': No space left on device ,
+and the file is removed.
+So is the object whose
+.Fl MD
+rules could not be written.
+The exit status is 1 after an error, and 2 after one of
+.Fl ar .
+.Pp
 The unavailable
 .Fl b
 option produces
