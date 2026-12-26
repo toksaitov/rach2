@@ -1014,9 +1014,10 @@ static int share_error;
 
 /** A share: counted, and SHARE_FRAME lent with a reference, or
  * `share_error` with none. */
-static int model_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys)
+static int model_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys, uint32_t prot)
 {
     (void)pgoff;
+    (void)prot;
     model_count(f);
     if (share_error != 0) {
         return share_error;

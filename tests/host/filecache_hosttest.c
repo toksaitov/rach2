@@ -38,7 +38,12 @@
  * the window's pages but those the fault has already are started, and the
  * fault sleeps until its own page's read ends; a page another reader has
  * locked is waited for with nothing started; one the cache has costs no
- * wait; and a failed read is told by the page's absence.
+ * wait; and a failed read is told by the page's absence. A window started
+ * ahead (`filecache_ahead`) waits for nothing. The mark of its page is told
+ * once, also while the page is locked, and the page is lent to its own fault
+ * alone. A window with a few pages in memory between those it reads is one
+ * read, into a frame of nobody's for those, and one with many is two. Reclaim's
+ * give of a page (`filecache_give`) frees the frame it names and no other.
  *
  * The completion rows free a window between two of a completion's wakes,
  * by the starter's put and by another completion, and check that the wakes
@@ -615,7 +620,7 @@ static int insert_page(struct fake_file *node, uint32_t pgoff, int fill, void (*
         return 0;
     }
     flags = spin_lock_irqsave(&fc_lock);
-    p = fc_new();
+    p = fc_new(0);
     spin_unlock_irqrestore(&fc_lock, flags);
     if (!p) {
         check(0, "a page record and frame are had");
@@ -647,10 +652,10 @@ static void row_at_high(void)
         frame_refs[i] += held[i];
     }
     flags = spin_lock_irqsave(&fc_lock);
-    p = fc_new();
+    p = fc_new(0);
     check(p != NULL && frame_free_count() == mem_wmark_high() - 1u,
           "a page is had at the high watermark");
-    check(fc_new() == NULL, "and none below it with no page to use again");
+    check(fc_new(0) == NULL, "and none below it with no page to use again");
     spin_unlock_irqrestore(&fc_lock, flags);
     if (p) {
         fc_free(p);
@@ -732,7 +737,7 @@ static void row_readahead_locks(void)
     check(fc_file_of(&mount, &file_b, &f) && fc_lend(&f, 0, 2, lent, 1) == 0 && lent[0] == 0,
           "nor lent to a mapping");
     ra_started = 0;
-    fc_read_async(NULL, &f, 0, 2, FC_NO_MARK, filecache_epoch(&mount, &file_b));
+    fc_read_async(NULL, &f, 0, 2, FILECACHE_NO_MARK, filecache_epoch(&mount, &file_b));
     check(!ra_started, "and a window over them starts no read");
     ra_started = 1;
     ra_end(0);
@@ -815,6 +820,20 @@ static void answer_failure(void)
     ra_end(-EIO);
 }
 
+/** Fault page `pgoff` of the file of `e` with the window of `count` pages from
+ * `start`, of which it has those of `have`, and no mark. */
+static int fault_window(const struct fd_entry *e, uint32_t pgoff, uint32_t start, uint32_t count,
+                        uint32_t have)
+{
+    struct filecache_window w;
+
+    w.start = start;
+    w.count = count;
+    w.have = have;
+    w.mark = FILECACHE_NO_MARK;
+    return filecache_fault(e, pgoff, &w);
+}
+
 /**
  * A fault that finds page 3 of the wide file missing reads pages 1 to 4 of
  * the window 1 to 5, whose last the fault has already, and sleeps once for
@@ -837,7 +856,7 @@ static void row_fault_waits(void)
     e.ofd = &ofd;
     waits = 0;
     wait_hook = answer_read;
-    check(filecache_fault(&e, 3, 1, 5, 1u << 4) == 1 && waits == 1 && !wait_hook,
+    check(fault_window(&e, 3, 1, 5, 1u << 4) == 1 && waits == 1 && !wait_hook,
           "a fault whose page the cache lacks starts a read and waits for it once");
     check(filecache_pages() == before + 4 && !locked_page(&wide_file, 3, 0),
           "of every page of the window but the one the fault has");
@@ -847,7 +866,7 @@ static void row_fault_waits(void)
     check(faulting.disk_waits == 1, "and the wait counts as one for a disk");
     check(filecache_lend(&e, 3, 1, &lent, 1) == 1, "the fault's page is lent to it");
     free_frame(lent);
-    check(filecache_fault(&e, 3, 1, 5, 0) == 0 && waits == 1 && !ra_started,
+    check(fault_window(&e, 3, 1, 5, 0) == 0 && waits == 1 && !ra_started,
           "a page the cache has is neither read nor waited for");
     filecache_forget(&mount, &wide_file);
 
@@ -855,16 +874,155 @@ static void row_fault_waits(void)
     ofd.vnode = &file_b;
     ofd.fhandle = &file_b;
     wait_hook = answer_read;
-    check(filecache_fault(&e, 0, 0, 2, 0) == 0 && waits == 2 && !wait_hook,
+    check(fault_window(&e, 0, 0, 2, 0) == 0 && waits == 2 && !wait_hook,
           "a fault of a page of it waits for that read and starts none");
     check(reads_as(&file_b, 0, RA_FILL), "which gives it the page");
     filecache_forget(&mount, &file_b);
 
     wait_hook = answer_failure;
-    check(filecache_fault(&e, 0, 0, 2, 0) == 1 && !reads_as(&file_b, 0, RA_FILL) &&
+    check(fault_window(&e, 0, 0, 2, 0) == 1 && !reads_as(&file_b, 0, RA_FILL) &&
               filecache_pages() == before,
           "a read that fails leaves the page missing, and the fault knows that it read");
     cpu_table[0].current = NULL;
+}
+
+/** The end of the run that a window's read makes from page 0 with records at
+ * the pages of `recs`, of 12 (`fc_holes_end`), and whether each page between
+ * two of them got the one frame of nobody's, in `*filled`. */
+static uint32_t holes_end(uint32_t recs, int *filled)
+{
+    static struct fc_page some;
+    struct fc_holes h;
+    uint32_t i, end;
+
+    __builtin_memset(&h, 0, sizeof(h));
+    h.count = 12;
+    for (i = 0; i < h.count; i++) {
+        h.recs[i] = recs & (1u << i) ? &some : NULL;
+        h.phys[i] = recs & (1u << i) ? PAGE_SIZE : 0;
+    }
+    end = fc_holes_end(&h, 0);
+    *filled = 1;
+    for (i = 0; i < h.count; i++) {
+        *filled = *filled && h.phys[i] == (recs & (1u << i) ? PAGE_SIZE : i < end ? h.scrap : 0);
+    }
+    if (h.scrap) {
+        free_frame(h.scrap);
+    }
+    return end;
+}
+
+/** Which pages of a window one read takes. */
+static void row_holes(void)
+{
+    uint32_t before = (uint32_t)frame_free_count();
+    int filled;
+
+    check(holes_end(0x7u, &filled) == 3 && filled, "a read ends with the last page to read");
+    check(holes_end(0x61u, &filled) == 7 && filled, "and goes over four pages in memory");
+    check(holes_end(0xc1u, &filled) == 1 && filled, "but not over five");
+    check(holes_end(0x843u, &filled) == 12 && filled, "each time from the last page to read on");
+    check(frame_free_count() == before, "with one frame for them all");
+}
+
+/**
+ * A window started ahead for a mapping: pages 1 to 7 of the wide file, of which
+ * the mapping has 3 and 4, and 5 marked, are one read, and nobody waits.
+ */
+static void row_ahead(void)
+{
+    static struct open_file ofd;
+    static struct fd_entry e;
+    uint32_t before = filecache_pages(), frames = (uint32_t)frame_free_count(), i, slept = waits;
+    struct filecache_window w = {1, 7, 3u << 2, 5};
+    uintptr_t lent[7] = {0, 0, 0, 0, 0, 0, 0}, phys;
+
+    ofd.vmnt = &mount;
+    ofd.vnode = &wide_file;
+    ofd.fhandle = &wide_file;
+    e.ofd = &ofd;
+    filecache_ahead(&e, &w);
+    check(ra_started && ra_count == 7 && waits == slept && filecache_pages() == before + 5u,
+          "a window over two pages in memory is one read, of five pages for the cache");
+    check(ra_frames[2] == ra_frames[3] && ra_frames[2] != ra_frames[1],
+          "and those two go to one frame");
+    check(filecache_present(&e, 0, 9) == 0xe6u && filecache_has(&e, 0, 9) == 0,
+          "the pages being read are told as such");
+    check(filecache_marked(&e, 5) && !filecache_marked(&e, 5) && !filecache_marked(&e, 6),
+          "the mark is told once, before the read ends, and of its page alone");
+    ra_end(0);
+    check(frame_free_count() == frames - 5u &&
+              !filecache_holds(&mount, wide_file.ino, 3, ra_frames[2]),
+          "the frame of nobody's goes back with the read's end");
+    for (i = 1; i < 8; i++) {
+        check(reads_as(&wide_file, i, RA_FILL) == (i != 3 && i != 4), "and the others are read");
+    }
+    w.start = 8;
+    w.count = 2;
+    w.have = 0;
+    w.mark = 8;
+    filecache_ahead(&e, &w);
+    ra_end(0);
+    check(filecache_lend(&e, 5, 5, lent, 1) == 0x17u && lent[3] == 0,
+          "a marked page is not lent round another's fault");
+    check(filecache_lend(&e, 8, 1, &lent[3], 1) == 1u, "but to its own");
+    for (i = 0; i < 5; i++) {
+        free_frame(lent[i]);
+    }
+    phys = lent[0];
+    check(!filecache_give(&mount, wide_file.ino, 6, phys) &&
+              !filecache_give(&mount, wide_file.ino + 1u, 5, phys) &&
+              filecache_holds(&mount, wide_file.ino, 5, phys),
+          "reclaim's give takes no page of another place or file");
+    check(filecache_give(&mount, wide_file.ino, 5, phys) && frame_refs[frame_index(phys)] == 0 &&
+              !filecache_holds(&mount, wide_file.ino, 5, phys),
+          "and frees the one it names");
+    filecache_forget(&mount, &wide_file);
+    check(filecache_pages() == before && frame_free_count() == frames, "nothing is left over");
+}
+
+/** Below the high watermark a page for a read's window takes the place of the
+ * oldest in the cache, and one for a mapping's is still a new one. */
+static void row_fault_frames(void)
+{
+    static struct open_file ofd;
+    static struct fd_entry e;
+    struct filecache_window w = {0, 2, 0, 1};
+    uintptr_t held[FRAMES];
+    uint32_t had, n = 0, flags;
+    struct fc_page *p;
+
+    check(insert_page(&file_a, 0, 0x21, 0) && insert_page(&file_a, 1, 0x22, 0),
+          "two pages are kept");
+    while (frame_free_count() >= mem_wmark_high()) {
+        held[n++] = alloc_user_frame();
+    }
+    flags = spin_lock_irqsave(&fc_lock);
+    had = pages;
+    p = fc_new(1);
+    check(p && pages == had, "a mapping's window gets a new page below the high watermark");
+    if (p) {
+        fc_free(p);
+    }
+    p = fc_new(0);
+    check(p && pages == had - 1u, "and a read's gets the oldest");
+    if (p) {
+        fc_free(p);
+    }
+    spin_unlock_irqrestore(&fc_lock, flags);
+    had = pages;
+    ofd.vmnt = &mount;
+    ofd.vnode = &file_b;
+    ofd.fhandle = &file_b;
+    e.ofd = &ofd;
+    filecache_ahead(&e, &w);
+    check(pages == had + 2u && locked_page(&file_b, 1, 1), "as the two of a window ahead do");
+    ra_end(0);
+    while (n) {
+        free_frame(held[--n]);
+    }
+    filecache_forget(&mount, &file_a);
+    filecache_forget(&mount, &file_b);
 }
 
 /** Have a fault wait for a page that another reader reads, which the refault
@@ -879,7 +1037,7 @@ static int wait_stalls(const struct fd_entry *e, int answer)
     check(ra_start(), "another reader starts a window");
     refault_answer = 0;
     wait_hook = answer_read;
-    check(filecache_fault(e, 0, 0, 2, 0) == 0 && !wait_hook, "the fault waits for its read");
+    check(fault_window(e, 0, 0, 2, 0) == 0 && !wait_hook, "the fault waits for its read");
     remembered_bits = 0xFFu;
     (void)filecache_shrink(FRAMES);
     return memstalls != before;
@@ -948,7 +1106,8 @@ static int race_lock(uint32_t n, int fill, uint32_t pending)
         return 0;
     }
     fc_run_init(&race_run, n);
-    if (fc_lock_run(&f, 0, n, FC_NO_MARK, filecache_epoch(&mount, &file_c), &race_run) != n) {
+    if (fc_lock_run(&f, 0, n, FILECACHE_NO_MARK, filecache_epoch(&mount, &file_c), &race_run) !=
+        n) {
         return 0;
     }
     for (i = 0; i < n; i++) {
@@ -1049,7 +1208,7 @@ static void row_lock_run_fail(void)
     epoch = filecache_epoch(&mount, &file_c);
     restore_hook = store_page_1;
     restore_countdown = 3; /* fc_lock_run's give, then page 0's insertion's two */
-    n = fc_lock_run(&f, 0, 3, FC_NO_MARK, epoch, &r);
+    n = fc_lock_run(&f, 0, 3, FILECACHE_NO_MARK, epoch, &r);
     check(!restore_hook && n == 1, "the run ends at the page the other reader stored");
     check(locked_page(&file_c, 0, 0) && reads_as(&file_c, 1, 0x77),
           "page 0 is in the cache locked, and page 1 is the other reader's");
@@ -1587,6 +1746,9 @@ int main(void)
     row_readahead_locks();
     row_readahead_end();
     row_fault_waits();
+    row_holes();
+    row_ahead();
+    row_fault_frames();
     row_fault_stalls();
     row_done_free();
     row_lock_run_fail();

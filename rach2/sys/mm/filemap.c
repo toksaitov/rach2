@@ -517,11 +517,12 @@ static int filemap_fill(struct vm_file *f, uint32_t pgoff, uintptr_t phys)
  * fault as major, ENXIO past EOF, with the quota full or for a failed read,
  * or ENOMEM when no frame can be had. The read from swap sleeps. It takes no
  * lock but the table's, which keeps out a truncation (`shmem_get_page`). */
-static int filemap_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys)
+static int filemap_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys, uint32_t prot)
 {
     struct filemap *m = (struct filemap *)f;
     int rc;
 
+    (void)prot; /* how a file in memory is read changes nothing */
     rc = shmem_get_page(m->sh, pgoff, m->sh != &m->own, phys);
     if (rc >= 0) {
         return rc;
@@ -1116,7 +1117,7 @@ static uint32_t dshare_next(struct dshare *ds, uint32_t i, uint32_t end)
     return end;
 }
 
-static int filemap_share_disk(struct vm_file *f, uint32_t pgoff, uintptr_t *phys);
+static int filemap_share_disk(struct vm_file *f, uint32_t pgoff, uintptr_t *phys, uint32_t prot);
 
 /**
  * Write back through the writer of `ds` (`wr_handle`) the dirty pages of
@@ -1423,6 +1424,15 @@ static uint32_t disk_adopt_run(struct filemap *m, uint32_t first, uint32_t which
 #define DISK_LOTS_MISSED 100u
 #define DISK_MISSES_MOST (DISK_LOTS_MISSED * 10u)
 
+/** Whether a region of protection `prot` is read at random, MADV_RANDOM's word,
+ * so that a fault of it reads its page alone and says nothing of the file's
+ * misses, as VM_RAND_READ is to do_sync_mmap_readahead and
+ * do_async_mmap_readahead (mm/filemap.c). A program's text never is. */
+static int disk_random(uint32_t prot)
+{
+    return (prot & (VM_PROT_RANDREAD | VM_PROT_EXEC)) == VM_PROT_RANDREAD;
+}
+
 /** Count a fault that got its page in the misses of the disk file of `m`:
  * one more when it read the page, as do_sync_mmap_readahead counts
  * mmap_miss, and one less when it found it in memory, as
@@ -1469,12 +1479,66 @@ static int disk_page_find(struct filemap *m, uint32_t pgoff, uintptr_t *phys)
     return *phys ? 0 : -ENOMEM;
 }
 
-/* The pages a fault has the file page cache read (`filecache_fault`). */
-struct disk_window {
-    uint32_t start;
-    uint32_t count;
-    uint32_t have; /* bit i: page `start + i` is resident, and needs no read */
-};
+/** The pages `first + i`, for `i` below DISK_AROUND, of the disk file of `m`
+ * that are resident, a bit each. Under the file's lock. */
+static uint32_t disk_resident(const struct filemap *m, uint32_t first)
+{
+    uint32_t i, have = 0;
+
+    for (i = 0; i < DISK_AROUND; i++) {
+        have |= shmem_resident(m->sh, first + i) ? 1u << i : 0;
+    }
+    return have;
+}
+
+/** The pages from `start` to the end of the disk file of `m`, at most
+ * DISK_AROUND, as `disk_page_find` has just read its size. */
+static uint32_t disk_left(const struct filemap *m, uint32_t start)
+{
+    uint64_t pages = (m->sh->size + PAGE_SIZE - 1) / PAGE_SIZE;
+
+    if (start >= pages) {
+        return 0;
+    }
+    return pages - start < DISK_AROUND ? (uint32_t)(pages - start) : DISK_AROUND;
+}
+
+/** The first page of the window `*w` from its page `i` on that it reads, for
+ * the mark, or FILECACHE_NO_MARK. */
+static uint32_t disk_mark(const struct filecache_window *w, uint32_t i)
+{
+    while (i < w->count && (w->have & (1u << i))) {
+        i++;
+    }
+    return i < w->count ? w->start + i : FILECACHE_NO_MARK;
+}
+
+/** Set the window `*w`, which is of page `pgoff` of the disk file of `m` alone,
+ * to the pages round it, at most DISK_AROUND and from half of them before it,
+ * up to the first in memory on either side, with the first page of its last
+ * quarter for the mark unless the region is a program's `text`. Under the
+ * file's lock. */
+static void disk_around(const struct filemap *m, uint32_t pgoff, int text,
+                        struct filecache_window *w)
+{
+    uint32_t most;
+
+    while (w->start != 0 && pgoff - w->start < DISK_AROUND / 2u &&
+           !shmem_resident(m->sh, w->start - 1u)) {
+        w->start--;
+    }
+    most = disk_left(m, w->start);
+    w->count = pgoff - w->start + 1u;
+    while (w->count < most && !shmem_resident(m->sh, w->start + w->count)) {
+        w->count++;
+    }
+    most = w->start + w->count;
+    w->mark = most - (w->count + 3u) / 4u;
+    w->mark = w->mark > pgoff ? w->mark : pgoff + 1u;
+    if (text || w->mark >= most) {
+        w->mark = FILECACHE_NO_MARK;
+    }
+}
 
 /** Whether a fault of the disk file of `m` reads the pages round its own too:
  * not once the file has missed often, nor while a fault that a group's
@@ -1489,44 +1553,63 @@ static int disk_reads_round(const struct filemap *m)
 
 /**
  * Set `*w` to the pages of the disk file of `m` to read for a fault that
- * found page `pgoff` absent: the read-around window, cut at the file's end,
- * or the page alone (`disk_reads_round`). 0, with nothing set,
+ * found page `pgoff` absent in a region of protection `prot`, as Linux's
+ * do_sync_mmap_readahead chooses them (mm/filemap.c): the read-around window
+ * (`disk_around`), whose mark has a fault that comes so far start the next; the
+ * DISK_AROUND pages from `pgoff` on, whose second half is marked so, in a
+ * region read in order (VM_PROT_SEQREAD); and the page alone in one read at
+ * random (VM_PROT_RANDREAD) or where the pages round it are not to be read
+ * (`disk_reads_round`). A program's text is not read in order, and its window
+ * has no mark. Linux's read-around window goes on past the pages it finds in
+ * memory. Here it ends there: most of a file read at random is in memory, the
+ * pages past those are of no use to the fault, and with them such a reader got
+ * a quarter fewer pages. 0, with nothing set,
  * for a file whose pages do not come from the cache's frames: one a shared
  * mapping through a writable descriptor has mapped (`stores`), and one the
  * cache does not keep. The caller holds the file's lock, under which
  * `disk_page_find` has just read the file's size.
  */
-static int disk_window(const struct filemap *m, uint32_t pgoff, struct disk_window *w)
+static int disk_window(const struct filemap *m, uint32_t pgoff, uint32_t prot,
+                       struct filecache_window *w)
 {
-    uint64_t pages = (m->sh->size + PAGE_SIZE - 1) / PAGE_SIZE;
-    uint32_t i;
-
     if (m->ds->stores || !filecache_keeps(m->real)) {
         return 0;
     }
     w->start = pgoff;
     w->count = 1;
     w->have = 0;
-    if (disk_reads_round(m)) {
-        while (w->start != 0 && pgoff - w->start < DISK_AROUND / 2u &&
-               !shmem_resident(m->sh, w->start - 1u)) {
-            w->start--;
-        }
-        w->count = pages - w->start < DISK_AROUND ? (uint32_t)(pages - w->start) : DISK_AROUND;
-    }
-    for (i = 0; i < w->count; i++) {
-        w->have |= shmem_resident(m->sh, w->start + i) ? 1u << i : 0;
+    w->mark = FILECACHE_NO_MARK;
+    if ((prot & VM_PROT_SEQREAD) && current_proc->lone_faults == 0) {
+        w->count = disk_left(m, pgoff);
+        w->have = disk_resident(m, pgoff);
+        w->mark = disk_mark(w, DISK_AROUND / 2u);
+    } else if (!disk_random(prot) && disk_reads_round(m)) {
+        disk_around(m, pgoff, (prot & VM_PROT_EXEC) != 0, w);
     }
     return 1;
 }
 
-/** Whether memory is so short that the file page cache gives a fault's read few
- * frames or none, the oldest of its own at most (`filecache_fault`), while a
- * fault's own frames are to be had until reclaim gives way to it: the read then
- * takes them (`disk_run_fetch`). */
-static int disk_cache_short(void)
+/**
+ * Set `*w` to the window that a fault of page `pgoff` of the disk file of `m`,
+ * which has a window's mark, starts for the pages to come, as Linux's
+ * page_cache_async_ra goes on from the first page missing after the marked one
+ * (mm/readahead.c): DISK_AROUND pages, cut at the file's end, the first that is
+ * read marked in its turn. 0 when none is missing among the DISK_AROUND pages
+ * after `pgoff` or the file ends there. The caller is as `disk_window`'s.
+ */
+static int disk_next_window(const struct filemap *m, uint32_t pgoff, struct filecache_window *w)
 {
-    return frame_free_count() < mem_wmark_high();
+    w->start = pgoff + 1u;
+    w->count = disk_left(m, w->start);
+    w->have = disk_resident(m, w->start) | filecache_present(m->real, w->start, DISK_AROUND);
+    w->mark = disk_mark(w, 0);
+    if (w->mark == FILECACHE_NO_MARK) {
+        return 0;
+    }
+    w->start = w->mark;
+    w->count = disk_left(m, w->start);
+    w->have = disk_resident(m, w->start);
+    return 1;
 }
 
 /** Read page `pgoff` of the disk file of `m` into the frame `phys` through
@@ -1933,11 +2016,12 @@ static void disk_run_join(struct filemap *m, struct disk_run *run)
  * file's pages with one read into frames of the fault's own, the file's lock
  * let go meanwhile, as Linux reads its window with one request whether memory
  * is short or not (page_cache_ra_unbounded, mm/readahead.c): the way of a file
- * whose pages are not the file cache's frames, and of any while the cache gets
- * few or none. The caller holds the lock at the call and at the return, and may
- * wait as `disk_page_fetch` says. 1 with a mapping's reference in `*phys` when
- * the page was read, 0 when it was found in memory after, -EAGAIN when it was
- * not brought, for `disk_page_fetch`, or another negative errno.
+ * whose pages are not the file cache's frames, and of a page of any other that
+ * the cache's read did not bring. The caller holds the lock at the call and at
+ * the return, and may wait as `disk_page_fetch` says. 1 with a mapping's
+ * reference in `*phys` when the page was read, 0 when it was found in memory
+ * after, -EAGAIN when it was not brought, for `disk_page_fetch`, or another
+ * negative errno.
  */
 static int disk_run_fetch(struct filemap *m, uint32_t pgoff, uintptr_t *phys)
 {
@@ -1970,8 +2054,8 @@ static int disk_run_fetch(struct filemap *m, uint32_t pgoff, uintptr_t *phys)
  * Bring page `pgoff` of the disk file of `m`, which `disk_page_find` did not
  * find, into the file's pages by a read with the file's lock let go, which the
  * caller holds, once, at the call and at the return: the way of a file whose
- * pages are not the file cache's frames, of one while memory is so short that
- * the cache gets none, and of a page that the cache's read did not bring.
+ * pages are not the file cache's frames, and of a page that the cache's read
+ * did not bring.
  *
  * The pages round it are read with it (`disk_run_fetch`) from a file the cache
  * keeps, unless the cache has a copy of the page to give. A page that the run
@@ -2038,12 +2122,34 @@ static int disk_page_fetch(struct filemap *m, uint32_t pgoff, uintptr_t *phys)
     return disk_page_read(m, pgoff, phys);
 }
 
+/** Start the next window of the disk file of `m` when page `pgoff`, which a
+ * region of protection `prot` faults on, has a window's mark in the file page
+ * cache, with the file's lock let go meanwhile, as Linux's
+ * do_async_mmap_readahead does: 1 then, and the caller, who holds the lock at
+ * the call and at the return and may sleep, looks for its page again. 0 when
+ * nothing was started and the lock not let go: a region read at random, or a
+ * thread whose refused fault waits for its frame (`disk_reads_round`), starts
+ * none and takes no mark away. */
+static int disk_read_ahead(struct filemap *m, uint32_t pgoff, uint32_t prot)
+{
+    struct filecache_window w;
+
+    if (m->ds->stores || disk_random(prot) || current_proc->lone_faults != 0 ||
+        !filecache_marked(m->real, pgoff) || !disk_next_window(m, pgoff, &w)) {
+        return 0;
+    }
+    vfs_node_unlock(&m->file);
+    filecache_ahead(m->real, &w);
+    vfs_node_lock(&m->file);
+    return 1;
+}
+
 /**
  * Give disk page `pgoff` of the file of `m` for a mapping. The page is looked
  * for and joins the file's resident pages under the file's lock, which
  * excludes a write and a truncation.
  *
- * A page not in memory is read into the file page cache, with the window around
+ * A page not in memory is read into the file page cache, with the window round
  * it (`disk_window`), and waited for with the file's lock let go
  * (`filecache_fault`), so that the other faults of the file go on meanwhile,
  * those that find their pages and those that read others, as Linux's
@@ -2051,35 +2157,41 @@ static int disk_page_fetch(struct filemap *m, uint32_t pgoff, uintptr_t *phys)
  * (mm/filemap.c). The page is then looked for again, since a truncation, a
  * write or a reclaim may have come between, and one that is still missing is
  * read into a frame of the fault's own, with the lock let go too
- * (`disk_page_fetch`). While memory is so short that the cache would give few
- * frames or none (`disk_cache_short`), that is the first read. The lock is held
- * for that read (`disk_page_read`) by a fault that may not sleep, and by one
- * whose thread holds a file's lock or a mount's namespace lock already, which
- * another read of the page may need to end, and which this lock may be: an
- * overlay's file has its mount's. The pages so read outlive the file's last
- * mapping in the cache, as Linux's page cache outlives the mappings of its
- * folios: a program started again or a library mapped again does not come from
- * the disk again. Returns 0 with a mapping's reference in `*phys`, 1 the same
- * when the fault found the page neither resident nor in the cache, a major one,
- * or a negative errno.
+ * (`disk_page_fetch`). The lock is held for that read (`disk_page_read`) by a
+ * fault that may not sleep, and by one whose thread holds a file's lock or a
+ * mount's namespace lock already, which another read of the page may need to
+ * end, and which this lock may be: an overlay's file has its mount's. The pages
+ * so read outlive the file's last mapping in the cache, as Linux's page cache
+ * outlives the mappings of its folios: a program started again or a library
+ * mapped again does not come from the disk again.
+ *
+ * A fault that comes to a window's mark first has the next window read
+ * (`disk_read_ahead`), whether its own page is still being read or not, so that
+ * a mapping read in order has a request under way while it uses the pages of
+ * the last. `prot` is the protection of the fault's region. Returns 0 with a
+ * mapping's reference in `*phys`, 1 the same when the fault found the page
+ * neither resident nor in the cache, a major one, or a negative errno.
  */
-static int filemap_disk_page(struct filemap *m, uint32_t pgoff, uintptr_t *phys)
+static int filemap_disk_page(struct filemap *m, uint32_t pgoff, uintptr_t *phys, uint32_t prot)
 {
     int waits = kirq_enabled() && proc_in_syscall() && current_proc->file_locks == 0;
     int lets = waits && current_proc->ns_locks == 0;
     int rc, tries, read = 0, found;
-    struct disk_window w;
+    struct filecache_window w;
 
     vfs_node_lock(&m->file);
     rc = disk_page_find(m, pgoff, phys);
     found = rc == 0;
+    if (waits && (found || rc == -EAGAIN) && disk_read_ahead(m, pgoff, prot) && !found) {
+        rc = disk_page_find(m, pgoff, phys);
+    }
     /* A second try is for a page whose read another fault started and lost. */
     for (tries = 0; rc == -EAGAIN && waits && !read && tries < 2; tries++) {
-        if ((lets && disk_cache_short()) || !disk_window(m, pgoff, &w)) {
+        if (!disk_window(m, pgoff, prot, &w)) {
             break;
         }
         vfs_node_unlock(&m->file);
-        read = filecache_fault(m->real, pgoff, w.start, w.count, w.have);
+        read = filecache_fault(m->real, pgoff, &w);
         vfs_node_lock(&m->file);
         rc = disk_page_find(m, pgoff, phys);
     }
@@ -2090,7 +2202,7 @@ static int filemap_disk_page(struct filemap *m, uint32_t pgoff, uintptr_t *phys)
     rc = rc == 0 ? read : rc;
     /* A page another fault's read brought is no hit, as a locked folio is
      * none to do_async_mmap_readahead. */
-    if (rc > 0 || found) {
+    if ((rc > 0 || found) && !disk_random(prot)) {
         disk_count(m, rc);
     }
     vfs_node_unlock(&m->file);
@@ -2133,7 +2245,7 @@ static void disk_call_end(int entered, uint32_t flags)
  * when faulting outside a system call, as `filemap_read` does. The caller
  * holds the mapping. Returns 0 for a resident page, 1 after a read, ENXIO
  * past EOF, or another negative errno. */
-static int filemap_share_disk(struct vm_file *f, uint32_t pgoff, uintptr_t *phys)
+static int filemap_share_disk(struct vm_file *f, uint32_t pgoff, uintptr_t *phys, uint32_t prot)
 {
     struct filemap *m = (struct filemap *)f;
     uint32_t flags = 0;
@@ -2143,7 +2255,7 @@ static int filemap_share_disk(struct vm_file *f, uint32_t pgoff, uintptr_t *phys
     if (entered < 0) {
         return -EIO;
     }
-    rc = filemap_disk_page(m, pgoff, phys);
+    rc = filemap_disk_page(m, pgoff, phys, prot);
     disk_call_end(entered, flags);
     return rc;
 }
@@ -2857,10 +2969,12 @@ static int dshare_alone(const struct filemap *m, uint32_t pgoff, uintptr_t phys)
 }
 
 /** Take the frame `phys`, page `pgoff` of the disk file of `m`, which no entry
- * maps, out of the file's pages, when nothing but them and the file cache holds
+ * maps, out of the file's pages and the file cache, when nothing but them holds
  * it (`dshare_alone`), and remember its eviction with the marks `bits`: 1 when
- * the frame went back to the allocator. The caller holds the file's lock and
- * has found the page clean and not pinned. */
+ * the frame went back to the allocator. A page the cache kept would be looked
+ * at by reclaim once more before its frame came free, and stay in memory while
+ * its neighbours went. The caller holds the file's lock and has found the page
+ * clean and not pinned. */
 static int disk_give(struct filemap *m, uint32_t pgoff, uintptr_t phys, uint32_t bits)
 {
     if (!dshare_alone(m, pgoff, phys) || !shmem_take(&m->ds->sh, pgoff, phys) ||

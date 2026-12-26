@@ -1357,10 +1357,11 @@ struct pages_file {
 };
 
 /** Lend page `pgoff` of the file, with a reference for the mapping. */
-static int pages_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys)
+static int pages_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys, uint32_t prot)
 {
     struct pages_file *pf = (struct pages_file *)f;
 
+    (void)prot;
     if (pgoff >= 2) {
         return -ENXIO;
     }

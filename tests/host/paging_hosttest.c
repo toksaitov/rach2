@@ -1284,10 +1284,11 @@ static int race_marks;
 
 /** The page of `race_file`: `RACE_FRAME`, in memory, so 0, with a reference
  * for the mapping, as filemap.c's share gives one. */
-static int race_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys)
+static int race_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys, uint32_t prot)
 {
     (void)f;
     (void)pgoff;
+    (void)prot;
     *phys = RACE_FRAME;
     frame_ref(RACE_FRAME);
     return 0;
@@ -1636,10 +1637,11 @@ static int kill_pending(void)
  * let go: meanwhile another thread takes that lock to write and keeps it,
  * as its own mmap would, and sends the reader SIGKILL, here or while the
  * reader waits for the lock again. */
-static int kill_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys)
+static int kill_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys, uint32_t prot)
 {
     (void)f;
     (void)pgoff;
+    (void)prot;
     kill_shares++;
     check(!mmap_held(&kill_mm, 0), "the fault lets the regions' lock go across the share");
     host_write_held = &kill_mm;

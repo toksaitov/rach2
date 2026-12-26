@@ -1318,15 +1318,33 @@ size_t mem_wmark_high(void)
 }
 
 /** Not reached, since no file's pages are kept. */
-int filecache_fault(const struct fd_entry *e, uint32_t pgoff, uint32_t start, uint32_t count,
-                    uint32_t have)
+int filecache_fault(const struct fd_entry *e, uint32_t pgoff, const struct filecache_window *w)
 {
     (void)e;
     (void)pgoff;
-    (void)start;
-    (void)count;
-    (void)have;
+    (void)w;
     return 0;
+}
+
+/** Mark no page. */
+int filecache_marked(const struct fd_entry *e, uint32_t pgoff)
+{
+    (void)e;
+    (void)pgoff;
+    return 0;
+}
+
+/** Have no page. */
+uint32_t filecache_present(const struct fd_entry *e, uint32_t first, uint32_t count)
+{
+    return filecache_has(e, first, count);
+}
+
+/** Not reached, since no page is marked. */
+void filecache_ahead(const struct fd_entry *e, const struct filecache_window *w)
+{
+    (void)e;
+    (void)w;
 }
 
 /** The cache keeps no type's files. */

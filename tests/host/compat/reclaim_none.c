@@ -76,6 +76,17 @@ __attribute__((weak)) int filecache_holds(const struct vfs_mount *mnt, uint64_t 
     return 0;
 }
 
+/** Nor does it give one back. */
+__attribute__((weak)) int filecache_give(const struct vfs_mount *mnt, uint64_t ino, uint32_t pgoff,
+                                         uintptr_t phys)
+{
+    (void)mnt;
+    (void)ino;
+    (void)pgoff;
+    (void)phys;
+    return 0;
+}
+
 /** No eviction is remembered, so none is recent. */
 int lru_refault_workingset(uint32_t a, uint32_t b)
 {

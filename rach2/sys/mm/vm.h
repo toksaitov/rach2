@@ -152,8 +152,8 @@
 #define VM_PROT_KEPT                                                                              \
     (VM_PROT_NOWRITE | VM_PROT_NOEXEC | VM_PROT_IO | VM_PROT_WC | VM_PROT_UC | VM_PROT_DONTFORK | \
      VM_PROT_LOCKS | VM_PROT_SEALED | VM_PROT_SECRET | VM_PROT_WIPEONFORK | VM_PROT_PKEY |        \
-     VM_PROT_ACCOUNT | VM_PROT_NORESERVE | VM_PROT_VVAR | VM_PROT_HUGEPAGE |                      \
-     VM_PROT_NOHUGEPAGE | VM_PROT_SEQREAD | VM_PROT_RANDREAD)
+     VM_PROT_ACCOUNT | VM_PROT_NORESERVE | VM_PROT_VVAR | VM_PROT_HUGEPAGE | VM_PROT_NOHUGEPAGE | \
+     VM_PROT_SEQREAD | VM_PROT_RANDREAD)
 
 /* The kind of a region, which /proc/PID/maps reports and the fault, fork
  * and brk paths read. */
@@ -189,7 +189,9 @@ typedef enum {
  * region writes it in place and a private region copies it on its first
  * write. It returns 0 for a resident page, 1 after a file-system read,
  * -ENXIO past EOF, or another negative errno when no page can be had, and
- * may sleep. A device region's `device`, set by `vm_device_map` alone,
+ * may sleep. `prot` is the region's protection, whose VM_PROT_SEQREAD,
+ * VM_PROT_RANDREAD and VM_PROT_EXEC tell a disk file which pages to read
+ * besides. A device region's `device`, set by `vm_device_map` alone,
  * gives the physical address of page `pgoff` in `*phys` and returns 0, -1
  * when the object has no page there now, which raises SIGBUS, or 1 to run
  * the access again, as `struct vm_device_ops`'s `page` says; it may sleep.
@@ -220,7 +222,7 @@ struct vm_spaces;
 struct vm_file {
     uint32_t refs;
     int (*fill)(struct vm_file *f, uint32_t pgoff, uintptr_t phys);
-    int (*share)(struct vm_file *f, uint32_t pgoff, uintptr_t *phys);
+    int (*share)(struct vm_file *f, uint32_t pgoff, uintptr_t *phys, uint32_t prot);
     void (*release)(struct vm_file *f);
     char *path;           /* the file's path for /proc/PID/maps, or NULL */
     struct vm_file *dead; /* the next file waiting for `vm_file_reap` */

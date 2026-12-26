@@ -12,9 +12,10 @@
 
 /** The frame of page `pgoff` of the native image, with a reference for
  * the mapping, 0 on success, or ENXIO past its end. */
-static int vdso_share_image(struct vm_file *f, uint32_t pgoff, uintptr_t *phys)
+static int vdso_share_image(struct vm_file *f, uint32_t pgoff, uintptr_t *phys, uint32_t prot)
 {
     (void)f;
+    (void)prot;
     if (pgoff >= vdso_image_pages(VDSO_NATIVE)) {
         return -ENXIO;
     }
@@ -24,9 +25,10 @@ static int vdso_share_image(struct vm_file *f, uint32_t pgoff, uintptr_t *phys)
 }
 
 /** The same of the 32-bit image an i386 program is given. */
-static int vdso_share_image32(struct vm_file *f, uint32_t pgoff, uintptr_t *phys)
+static int vdso_share_image32(struct vm_file *f, uint32_t pgoff, uintptr_t *phys, uint32_t prot)
 {
     (void)f;
+    (void)prot;
     if (pgoff >= vdso_image_pages(VDSO_IA32)) {
         return -ENXIO;
     }
@@ -38,9 +40,10 @@ static int vdso_share_image32(struct vm_file *f, uint32_t pgoff, uintptr_t *phys
 /** The frame of page `pgoff` of [vvar], KVM's clock page at 0 and the data
  * page at 1, with a reference for the mapping, 0 on success, or ENXIO past
  * them. */
-static int vdso_share_data(struct vm_file *f, uint32_t pgoff, uintptr_t *phys)
+static int vdso_share_data(struct vm_file *f, uint32_t pgoff, uintptr_t *phys, uint32_t prot)
 {
     (void)f;
+    (void)prot;
     if (pgoff >= VDSO_VVAR_PAGES) {
         return -ENXIO;
     }

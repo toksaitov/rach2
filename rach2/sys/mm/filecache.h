@@ -30,7 +30,9 @@ int filecache_read_node(struct vfs_mount *mnt, void *node, uint32_t pgoff, void 
  * Lend the frame of each page `first + i`, for `i` below `count`, at most
  * 32, of the file `e` is open on that the cache has as the file is now and
  * whose `phys[i]` is 0, in `phys[i]` with `refs` references for the caller,
- * leaving the other entries as they are. The frame stays the cache's too, so
+ * leaving the other entries as they are. A page with a window's mark is lent
+ * only when `count` is 1, so that its own fault meets the mark
+ * (`filecache_marked`). The frame stays the cache's too, so
  * its holder changes it only as a write or a truncation of the file changes
  * the file, which then drops the pages it changed from the cache
  * (`filecache_changed`). One look at the file serves the whole range.
@@ -45,14 +47,28 @@ uint32_t filecache_lend(const struct fd_entry *e, uint32_t first, uint32_t count
  * asks, is no use of them. May sleep, as it asks the file its size. */
 uint32_t filecache_has(const struct fd_entry *e, uint32_t first, uint32_t count);
 
+/* No page to mark. */
+#define FILECACHE_NO_MARK 0xFFFFFFFFu
+
+/* The pages a mapping of a file has the cache read at once: `start` to
+ * `start + count - 1`, at most 32, but those whose bit of `have`, from `start`
+ * on, says that the mapping has them. `mark` is the page whose fault is to
+ * start the next window, Linux's PG_readahead, or FILECACHE_NO_MARK. */
+struct filecache_window {
+    uint32_t start;
+    uint32_t count;
+    uint32_t have;
+    uint32_t mark;
+};
+
 /**
  * Have page `pgoff` of the file `e` is open on read for a fault of a mapping
  * of the file, and wait for it. When the cache lacks the page, the reads of
- * the pages `start` to `start + count - 1`, at most 32 and `pgoff` among
- * them, that it lacks and that `have`, a bit for each from `start` on, does
- * not say the caller has, are started, each into a page put in the cache
- * locked until its read ends, as `filecache_file_read` starts a window's.
- * The caller then sleeps until the read of `pgoff` alone, this call's or
+ * the pages of `*w`, `pgoff` among them, that it lacks are started, each into
+ * a page put in the cache locked until its read ends, as
+ * `filecache_file_read` starts a window's, but down to the frames a fault may
+ * take, and with one request over a few pages in memory between two that are
+ * not. The caller then sleeps until the read of `pgoff` alone, this call's or
  * another reader's, has ended, as Linux's `filemap_fault` starts
  * `do_sync_mmap_readahead` and waits on the lock of its own folio
  * (mm/filemap.c). Returns 1 when the cache lacked the page, and 0 when it
@@ -62,8 +78,29 @@ uint32_t filecache_has(const struct fd_entry *e, uint32_t first, uint32_t count)
  * file's lock: whoever started the read of a locked page may yet wait for
  * the file's to find the page's blocks.
  */
-int filecache_fault(const struct fd_entry *e, uint32_t pgoff, uint32_t start, uint32_t count,
-                    uint32_t have);
+int filecache_fault(const struct fd_entry *e, uint32_t pgoff, const struct filecache_window *w);
+
+/** Whether page `pgoff` of the file `e` is open on is in the cache with the
+ * mark of a window (`struct filecache_window`, or a read's window), its read
+ * ended or not, and take the mark away: the caller is then the one to start the
+ * next window. May sleep, as it asks the file its size. */
+int filecache_marked(const struct fd_entry *e, uint32_t pgoff);
+
+/** The pages `first + i`, for `i` below `count`, at most 32, of the file `e` is
+ * open on that the cache has or is reading, a bit each. May sleep, as
+ * `filecache_marked` may. */
+uint32_t filecache_present(const struct fd_entry *e, uint32_t first, uint32_t count);
+
+/** Start the reads of the pages of `*w` that the cache lacks, as
+ * `filecache_fault` does, and wait for none, as Linux's
+ * do_async_mmap_readahead does (mm/filemap.c). The caller is as there. */
+void filecache_ahead(const struct fd_entry *e, const struct filecache_window *w);
+
+/** Take page `pgoff` of the file `ino` of the base mount `mnt` out of the cache
+ * when `phys` is its frame, as reclaim does with a page it has taken from the
+ * file's mappings: 1 when the frame went back to the allocator with it. The
+ * context of `filecache_holds`. */
+int filecache_give(const struct vfs_mount *mnt, uint64_t ino, uint32_t pgoff, uintptr_t phys);
 
 /** Whether the cache keeps the frame `phys` as page `pgoff` of the file
  * `ino` of the base mount `mnt`, and so has a reference to it, whether or

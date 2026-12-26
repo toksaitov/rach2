@@ -59,9 +59,15 @@
  * itself when that brought nothing. A page that changes at each read is read
  * under the lock at the third. No note and no frame is left over.
  *
- * While memory is short, or for a file stored into, the fault reads a run of
- * pages round its own first, each into a frame of its own: 16 before it at the
- * most, up to the next page in memory or being read, as far as there are
+ * The window a fault asks the cache for is the pages round its own up to those
+ * in memory, with a mark, or what the region's advice or its text's protection
+ * makes of it; and a fault that comes to a mark starts the next window without
+ * a wait, but for a region read at random, a file stored into, a thread that
+ * may not wait and where nothing is left to read.
+ *
+ * For a file stored into, or when the cache brings nothing, the fault reads a
+ * run of pages round its own first, each into a frame of its own: 16 before it
+ * at the most, up to the next page in memory or being read, as far as there are
  * frames, and the page alone once the file has missed often. A page of the run
  * that was written, cut off or brought by another meanwhile, or that the disk
  * could not give, is left out, and the others join the file's pages, with zeros
@@ -963,11 +969,17 @@ void wq_wake_all(wait_queue_t *wq)
 }
 
 /* Whether the cache keeps the model file, so that a fault has it read a
- * page; and the faults that did, the last's window and the pages it said it
- * had, and what the read does, 1 when the cache lacked the page. */
+ * page; and the faults that did, the last's window, and what the read does, 1
+ * when the cache lacked the page. */
 static int model_keeps, cache_faults;
-static uint32_t fault_start, fault_pages, fault_have;
+static struct filecache_window fault_was;
 static int (*model_fault)(void);
+
+/* The page of the file that has a window's mark in the cache, whether anyone
+ * asked for one, and the windows started ahead, with the last of them. */
+static uint32_t model_mark = FILECACHE_NO_MARK;
+static int mark_asks, aheads;
+static struct filecache_window ahead_was;
 
 /** Whether the cache keeps the file: `model_keeps`. */
 int filecache_keeps(const struct fd_entry *e)
@@ -978,17 +990,41 @@ int filecache_keeps(const struct fd_entry *e)
 
 /** Note the window, which no file's lock may be held for, and run what the
  * read does. */
-int filecache_fault(const struct fd_entry *e, uint32_t pgoff, uint32_t start, uint32_t count,
-                    uint32_t have)
+int filecache_fault(const struct fd_entry *e, uint32_t pgoff, const struct filecache_window *w)
 {
     (void)e;
     check(file_locked == 0, "a fault waits for the cache's read with no file's lock held");
-    check(pgoff - start < count, "the window has the fault's page");
+    check(pgoff - w->start < w->count, "the window has the fault's page");
     cache_faults++;
-    fault_start = start;
-    fault_pages = count;
-    fault_have = have;
+    fault_was = *w;
     return model_fault ? model_fault() : 0;
+}
+
+/** Whether `pgoff` is the marked page, whose mark goes. */
+int filecache_marked(const struct fd_entry *e, uint32_t pgoff)
+{
+    (void)e;
+    mark_asks++;
+    if (pgoff != model_mark) {
+        return 0;
+    }
+    model_mark = FILECACHE_NO_MARK;
+    return 1;
+}
+
+/** The pages the row says the cache has, and those it is reading. */
+uint32_t filecache_present(const struct fd_entry *e, uint32_t first, uint32_t count)
+{
+    return first < 32u ? filecache_has(e, first, count) : 0;
+}
+
+/** Note the window started ahead, for which no file's lock may be held. */
+void filecache_ahead(const struct fd_entry *e, const struct filecache_window *w)
+{
+    (void)e;
+    check(file_locked == 0, "a window is started ahead with no file's lock held");
+    aheads++;
+    ahead_was = *w;
 }
 
 /** The cache keeps no type's files. */
@@ -1797,7 +1833,7 @@ static void cached_fault_row(struct vm_file *f)
     model_page = 0;
     model_cached = 1;
     k_memset(model_bytes, 0, sizeof(model_bytes));
-    check(f->share(f, 1, &phys) == 0 && phys == MODEL_FRAME && reads == 2 && cache_reads == 3 &&
+    check(f->share(f, 1, &phys, 0) == 0 && phys == MODEL_FRAME && reads == 2 && cache_reads == 3 &&
               cache_stores == 2 && model_bytes[0] == 0xa5 && model_bytes[PAGE_SIZE - 1] == 0xa5,
           "a cache hit supplies the page without a file read or another cache store");
     check(model_page == MODEL_FRAME && adopts == 3 && adopts_file == 3 && file_locked == 0,
@@ -1879,17 +1915,18 @@ static void fault_rows(struct vm_file *f, struct vm_file *shared)
 {
     uintptr_t phys = 0;
 
-    check(f->share(f, 1, &phys) == 1 && phys == MODEL_FRAME && reads == 1 && model_bytes[0] == 0x5a,
+    check(f->share(f, 1, &phys, 0) == 1 && phys == MODEL_FRAME && reads == 1 &&
+              model_bytes[0] == 0x5a,
           "a fault reads a page that is not in memory");
     check(adopts == 1 && adopts_file == 1 && file_locked == 0,
           "and adds it to the file's pages under the file's lock, given back");
     model_page = 0;
-    check(f->share(f, 0, &phys) == 1 && phys == MODEL_FRAME && reads == 2,
+    check(f->share(f, 0, &phys, 0) == 1 && phys == MODEL_FRAME && reads == 2,
           "a fault reads another page that is not in memory");
     check(adopts == 2 && adopts_file == 2 && file_locked == 0, "and adds it in the same way");
     lookups = 0;
     lookups_locked = 0;
-    check(shared->share(shared, 1, &phys) == 0 && phys == MODEL_FRAME && refs == 1 && reads == 2,
+    check(shared->share(shared, 1, &phys, 0) == 0 && phys == MODEL_FRAME && refs == 1 && reads == 2,
           "a page in memory is lent with a reference and no read");
     check(lookups == 1 && lookups_locked == 1 && file_locked == 0, "under the file's lock");
     cached_fault_row(f);
@@ -1996,7 +2033,7 @@ static int fault_once(struct vm_file *f, int (*does)(void), uintptr_t *phys)
     model_fault = does;
     cache_faults = reads = reads_locked = adopts = 0;
     *phys = 0;
-    return f->share(f, 1, phys);
+    return f->share(f, 1, phys, 0);
 }
 
 /** The faults that sleep in the cache's read and find their page after it,
@@ -2010,20 +2047,21 @@ static void fault_wait_rows(struct vm_file *f, struct dshare *ds)
           "a fault whose page the cache lacked is major, and waits once");
     check(reads == 0 && adopts == 1 && file_locked == 0 && ds->misses == misses + 1,
           "reads nothing itself, puts the cache's frame in the file's pages and counts a miss");
-    check(fault_start == 0 && fault_pages == 2 && fault_have == 0,
-          "its window is the pages around, cut at the file's end");
-    check(f->share(f, 1, &phys) == 0 && cache_faults == 1 && ds->misses == misses,
+    check(fault_was.start == 0 && fault_was.count == 2 && fault_was.have == 0 &&
+              fault_was.mark == FILECACHE_NO_MARK,
+          "its window is the pages around, cut at the file's end, past which no mark leads");
+    check(f->share(f, 1, &phys, 0) == 0 && cache_faults == 1 && ds->misses == misses,
           "the next fault finds the page, waits for nothing and takes a miss back");
     check(fault_once(f, fault_finds, &phys) == 0 && cache_faults == 1 && ds->misses == misses,
           "one that found another reader's read under way is minor and counts no miss");
     check(fault_once(f, fault_retries, &phys) == 1 && cache_faults == 2 && reads == 0,
           "and reads the page through the cache when that read failed");
     ds->misses = DISK_LOTS_MISSED;
-    check(fault_once(f, fault_reads, &phys) == 1 && fault_start == 1 && fault_pages == 1,
+    check(fault_once(f, fault_reads, &phys) == 1 && fault_was.start == 1 && fault_was.count == 1,
           "a file that has missed often is read a page at a time");
     ds->misses = 0;
     cpu_table[0].current->lone_faults = 1;
-    check(fault_once(f, fault_reads, &phys) == 1 && fault_start == 1 && fault_pages == 1,
+    check(fault_once(f, fault_reads, &phys) == 1 && fault_was.start == 1 && fault_was.count == 1,
           "and so is any while a fault that a group's limit refused waits for its frame");
     cpu_table[0].current->lone_faults = 0;
 }
@@ -2039,7 +2077,7 @@ static void fault_read_rows(struct vm_file *f, struct dshare *ds)
           "a page the fault's own window did not bring is read by itself, the file's lock let go");
     model_page = 0;
     read_fails = 1;
-    check(f->share(f, 1, &phys) == -EIO && phys == 0 && file_locked == 0,
+    check(f->share(f, 1, &phys, 0) == -EIO && phys == 0 && file_locked == 0,
           "whose error is the fault's");
     refs = 0;
     check(fault_once(f, fault_cut, &phys) == -ENXIO && refs == 0 && adopts == 0,
@@ -2125,7 +2163,7 @@ static int read_once(uint32_t pgoff, void (*hook)(void), uintptr_t *phys)
     model_fault = fault_fails;
     cache_faults = reads = reads_locked = adopts = 0;
     *phys = 0;
-    return read_map->vf.share(&read_map->vf, pgoff, phys);
+    return read_map->vf.share(&read_map->vf, pgoff, phys, 0);
 }
 
 /** Whether the last fault of `read_once` left no note, no lock and no frame but
@@ -2508,6 +2546,9 @@ static void run_file(uint32_t pages, uint32_t from, uint32_t to)
     read_map->ds->misses = 0;
 }
 
+/* The protection of the region those faults are of. */
+static uint32_t region_prot;
+
 /** Fault page `pgoff` of that file with `hook` run in the middle of the
  * fault's first read, a run's or a page's; the share's answer, with the frame
  * in `*phys`. */
@@ -2523,7 +2564,7 @@ static int run_once(uint32_t pgoff, void (*hook)(void), uintptr_t *phys)
     model_fault = fault_fails;
     cache_faults = reads = reads_locked = adopts = adopts_file = 0;
     *phys = 0;
-    return read_map->vf.share(&read_map->vf, pgoff, phys);
+    return read_map->vf.share(&read_map->vf, pgoff, phys, region_prot);
 }
 
 /** Whether the file has exactly the pages `from` to `to - 1` in memory, less
@@ -2570,8 +2611,8 @@ static void run_window_rows(void)
 
     run_file(MANY_PAGES, 0, 0);
     check(run_once(RUN_PAGE, look_on, &phys) == 1 && phys == many_page[RUN_PAGE] && phys != 0,
-          "while memory is short a fault reads its page into a frame of its own");
-    check(run_was(4, 36) && cache_faults == 0 && reads == 0,
+          "a page the cache's read did not bring is read into a frame of the fault's own");
+    check(run_was(4, 36) && cache_faults == 1 && reads == 0,
           "with those round it, 16 before it and 32 in all, in one read past the cache");
     check(run_has(4, 36, MANY_PAGES, phys) && adopts_file == 32,
           "each of which joins the file's pages under its lock");
@@ -2600,10 +2641,6 @@ static void run_window_rows(void)
     check(run_once(RUN_PAGE, NULL, &phys) == 1 && run_was(RUN_PAGE, RUN_PAGE + 1u),
           "and so is any while a fault that a group's limit refused waits for its frame");
     cpu_table[0].current->lone_faults = 0;
-    run_file(MANY_PAGES, 0, RUN_PAGE);
-    model_free = MODEL_HIGH;
-    check(run_once(RUN_PAGE, NULL, &phys) == 1 && cache_faults == 1 && runs == 1,
-          "with memory at the high mark the cache is asked for the page first");
 }
 
 /** The runs that get too few frames, or none. */
@@ -2773,11 +2810,123 @@ static void run_store_rows(void)
     read_map->ds->stores = 0;
 }
 
-/** A fault reads the pages round its own into frames of its own while the cache
- * gets none (`disk_run_fetch`), through the mapping `read_map`. */
+/** Whether the last window a fault had the cache read is the `count` pages from
+ * `start`, without those of `have`, with `mark` marked. */
+static int window_is(const struct filecache_window *w, uint32_t start, uint32_t count,
+                     uint32_t have, uint32_t mark)
+{
+    return w->start == start && w->count == count && w->have == have && w->mark == mark;
+}
+
+/** Fault page RUN_PAGE of the run's file in a region of protection `prot`, the
+ * cache's read giving it nothing: whether the window it asked for was
+ * `window_is`'s. */
+static int window_was(uint32_t prot, uint32_t start, uint32_t count, uint32_t have, uint32_t mark)
+{
+    uintptr_t phys;
+
+    region_prot = prot;
+    (void)run_once(RUN_PAGE, NULL, &phys);
+    region_prot = 0;
+    return cache_faults == 1 && window_is(&fault_was, start, count, have, mark);
+}
+
+/** The window a fault that finds its page absent has the cache read, by what is
+ * in memory round it and by the region's protection. */
+static void window_rows(void)
+{
+    run_file(MANY_PAGES, 0, 0);
+    check(window_was(0, 4, 32, 0, 28),
+          "a fault's window is 32 pages from 16 before it, its last quarter's first page marked");
+    run_file(MANY_PAGES, 0, RUN_PAGE);
+    check(window_was(0, RUN_PAGE, 28, 0, 41), "a stream's is the pages to come");
+    run_file(MANY_PAGES, 26, 27);
+    check(window_was(0, 4, 22, 0, 21), "it ends in front of a page in memory, marked past its own");
+    run_file(MANY_PAGES, RUN_PAGE + 1u, MANY_PAGES);
+    check(window_was(0, 4, 17, 0, FILECACHE_NO_MARK), "and has no mark when its own is the last");
+    run_file(MANY_PAGES, 0, 0);
+    check(window_was(VM_PROT_EXEC, 4, 32, 0, FILECACHE_NO_MARK) && read_map->ds->misses == 1,
+          "a program's text has the window and no mark");
+    run_file(MANY_PAGES, 0, 0);
+    check(window_was(VM_PROT_RANDREAD, RUN_PAGE, 1, 0, FILECACHE_NO_MARK) &&
+              read_map->ds->misses == 0,
+          "a region read at random has its page alone, and says nothing of the misses");
+    run_file(MANY_PAGES, 0, 0);
+    check(window_was(VM_PROT_RANDREAD | VM_PROT_EXEC, 4, 32, 0, FILECACHE_NO_MARK),
+          "but a program's text has its window also then");
+    run_file(MANY_PAGES, 34, 38);
+    read_map->ds->misses = DISK_LOTS_MISSED;
+    check(window_was(VM_PROT_SEQREAD, RUN_PAGE, 28, 0xfu << 14, 38),
+          "one read in order has the pages to come, over those in memory, also after misses");
+    run_file(MANY_PAGES, 0, 0);
+    cpu_table[0].current->lone_faults = 1;
+    check(window_was(VM_PROT_SEQREAD, RUN_PAGE, 1, 0, FILECACHE_NO_MARK),
+          "but its page alone while a refused fault of the thread's waits for its frame");
+    cpu_table[0].current->lone_faults = 0;
+}
+
+/** Fault page `pgoff`, marked, of the run's file in a region of protection
+ * `prot`: how many windows were started ahead. */
+static int ahead_once(uint32_t pgoff, uint32_t prot)
+{
+    uintptr_t phys;
+
+    model_mark = pgoff;
+    aheads = mark_asks = 0;
+    region_prot = prot;
+    (void)run_once(pgoff, NULL, &phys);
+    region_prot = 0;
+    return aheads;
+}
+
+/** A fault that comes to a window's mark has the next window read. */
+static void ahead_rows(void)
+{
+    run_file(MANY_PAGES, 0, 12);
+    check(ahead_once(8, 0) == 1 && window_is(&ahead_was, 12, 32, 0, 12) && cache_faults == 0 &&
+              model_mark == FILECACHE_NO_MARK,
+          "a fault of a marked page in memory starts the pages past those there, and no wait");
+    check(ahead_once(8, 0) == 1 && ahead_once(9, 0) == 1, "each mark starts one");
+    model_mark = FILECACHE_NO_MARK;
+    aheads = 0;
+    run_file(MANY_PAGES, 0, 10);
+    cache_has = 0x3fu << 10;
+    check(ahead_once(8, 0) == 1 && window_is(&ahead_was, 16, 32, 0, 16),
+          "the pages the cache is reading are past already");
+    run_file(MANY_PAGES, 0, 0);
+    check(ahead_once(RUN_PAGE, 0) == 1 && cache_faults == 1 && ahead_was.start == RUN_PAGE + 1u,
+          "a page still being read has the next window started before it is waited for");
+    run_file(MANY_PAGES, 0, 24);
+    many_page[26] = many_page[23];
+    check(ahead_once(8, 0) == 1 && window_is(&ahead_was, 24, 24, 1u << 2, 24),
+          "a window goes over a page in memory and ends with the file");
+    many_page[26] = 0;
+    run_file(MANY_PAGES, 0, MANY_PAGES);
+    check(ahead_once(8, 0) == 0 && ahead_once(MANY_PAGES - 1u, 0) == 0,
+          "none is started with every page in memory, or at the file's end");
+    run_file(MANY_PAGES, 0, 12);
+    check(ahead_once(8, VM_PROT_RANDREAD) == 0 && model_mark == 8 && mark_asks == 0,
+          "nor in a region read at random, which leaves the mark");
+    cpu_table[0].current->lone_faults = 1;
+    check(ahead_once(8, 0) == 0 && model_mark == 8 && mark_asks == 0,
+          "nor while a refused fault of the thread's waits for its frame");
+    cpu_table[0].current->lone_faults = 0;
+    cpu_table[0].current->file_locks = 1;
+    check(ahead_once(8, 0) == 0 && model_mark == 8, "nor by a thread that may not wait");
+    cpu_table[0].current->file_locks = 0;
+    read_map->ds->stores = 1;
+    check(ahead_once(8, 0) == 0, "nor for a file stored into");
+    read_map->ds->stores = 0;
+    model_mark = FILECACHE_NO_MARK;
+}
+
+/** A fault reads the pages round its own into frames of its own when the cache
+ * brings none (`disk_run_fetch`), through the mapping `read_map`. */
 static void run_rows(void)
 {
     many = 1;
+    window_rows();
+    ahead_rows();
     run_window_rows();
     run_frame_rows();
     run_race_rows();
@@ -2930,7 +3079,7 @@ static void reclaim_rows(void)
     model_size = 2 * PAGE_SIZE;
     model_page = MODEL_FRAME;
     k_memset(model_bytes, 0x11, sizeof(model_bytes));
-    check(f->share(f, 0, &phys) == 0 && phys == MODEL_FRAME, "a fault finds the page in memory");
+    check(f->share(f, 0, &phys, 0) == 0 && phys == MODEL_FRAME, "a fault finds the page in memory");
     walk_of = (struct filemap *)f;
     check(!reclaim_leaves(1, 1, 0, &freed) && !freed && reclaim_remembered == 0,
           "a page a fault holds and has yet to map stays the file's");

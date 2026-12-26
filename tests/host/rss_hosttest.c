@@ -91,9 +91,10 @@ static struct {
 } tmp;
 
 /** Lend page `pgoff` of the file in memory. */
-static int tmp_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys)
+static int tmp_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys, uint32_t prot)
 {
     (void)f;
+    (void)prot;
     if (pgoff >= 4) {
         return -1;
     }

@@ -644,21 +644,26 @@ static int fc_read(const struct fc_file *f, uint32_t pgoff, uintptr_t phys, void
 }
 
 /** A page record off every list, with no frame yet, for a new page: a new
- * record while the free count is at the high watermark, where reclaim stops,
- * or above and the records fit in an eighth of the heap; past either, the
- * least recently used page's record, whose frame goes back, while the free
- * count is at the min watermark or above; NULL otherwise, so that below it the
- * cache gives way to what allocations need. A page charged to a group within
- * its memory.low goes to the young end instead, as reclaim passes it over, and
- * NULL comes back when the FC_DROP_BATCH oldest pages were all such. Under
- * `fc_lock`. */
-static struct fc_page *fc_record(void)
+ * record while the records fit in an eighth of the heap and the free count is
+ * at the high watermark, where reclaim stops, or above, or, for the window of
+ * a mapping's `fault`, at a window's pages below the min one or above, where
+ * the fault that takes the last of them has the next reclaim a batch
+ * (`mem_balance`); past either, the least recently used page's record, whose
+ * frame goes back, while the free count is at the min watermark or above; NULL
+ * otherwise, so that the cache gives way to what allocations need. A page
+ * charged to a group within its memory.low goes to the young end instead, as
+ * reclaim passes it over, and NULL comes back when the FC_DROP_BATCH oldest
+ * pages were all such. Under `fc_lock`. */
+static struct fc_page *fc_record(int fault)
 {
     struct fc_page *p;
-    size_t free_frames = frame_free_count();
+    size_t free_frames = frame_free_count(), least = fault ? mem_wmark_min() : mem_wmark_high();
     uint32_t looked;
 
-    if (pages < most && free_frames >= mem_wmark_high()) {
+    if (fault) {
+        least = least > FC_WINDOW ? least - FC_WINDOW : 1u;
+    }
+    if (pages < most && free_frames >= least) {
         return kzalloc(sizeof(*p));
     }
     for (looked = 0; oldest && free_frames >= mem_wmark_min() && looked < FC_DROP_BATCH; looked++) {
@@ -677,12 +682,12 @@ static struct fc_page *fc_record(void)
     return NULL;
 }
 
-/** A page record off every list, as `fc_record` gives one, with a new
- * frame of its own, so that the frame given back for a used record is
- * there to be had; NULL otherwise. Under `fc_lock`. */
-static struct fc_page *fc_new(void)
+/** A page record off every list, as `fc_record` gives one for a `fault` or
+ * not, with a new frame of its own, so that the frame given back for a used
+ * record is there to be had; NULL otherwise. Under `fc_lock`. */
+static struct fc_page *fc_new(int fault)
 {
-    struct fc_page *p = fc_record();
+    struct fc_page *p = fc_record(fault);
     uintptr_t phys;
 
     if (!p) {
@@ -832,7 +837,7 @@ static void fc_store(const struct fc_file *f, uint32_t pgoff, uintptr_t phys, co
         return;
     }
     flags = spin_lock_irqsave(&fc_lock);
-    p = fc_new();
+    p = fc_new(0);
     spin_unlock_irqrestore(&fc_lock, flags);
     if (!p) {
         return;
@@ -854,7 +859,7 @@ static void fc_keep(const struct fc_file *f, uint32_t pgoff, uintptr_t phys, uin
         return;
     }
     flags = spin_lock_irqsave(&fc_lock);
-    p = fc_record();
+    p = fc_record(0);
     spin_unlock_irqrestore(&fc_lock, flags);
     if (!p) {
         return;
@@ -868,9 +873,12 @@ static void fc_keep(const struct fc_file *f, uint32_t pgoff, uintptr_t phys, uin
 
 /** Lend the frame of each page `first + i` of `f` that the cache has as the
  * file is now, its read ended, for each `phys[i]` that is 0, with `refs`
- * references; the frames lent, a bit each. The file's record is found once,
- * and pages that lie side by side in the use order, as those one read
- * brought in do, move to its young end together. */
+ * references; the frames lent, a bit each. A marked page is lent only when it
+ * is asked for alone, so that its own fault comes and finds the mark
+ * (`filecache_marked`), as Linux maps no folio marked PG_readahead round
+ * another's fault (next_uptodate_folio, mm/filemap.c). The file's record is
+ * found once, and pages that lie side by side in the use order, as those one
+ * read brought in do, move to its young end together. */
 static uint32_t fc_lend(const struct fc_file *f, uint32_t first, uint32_t count, uintptr_t *phys,
                         uint32_t refs)
 {
@@ -887,7 +895,7 @@ static uint32_t fc_lend(const struct fc_file *f, uint32_t first, uint32_t count,
         while (p && (p->pgoff != first + i || p->file != file)) {
             p = p->next;
         }
-        if (!p || (p->pfn & FC_LOCK)) {
+        if (!p || (p->pfn & FC_LOCK) || (count > 1u && (p->pfn & FC_MARK))) {
             continue;
         }
         phys[i] = fc_phys(p);
@@ -1048,9 +1056,6 @@ static uint64_t fc_size_now(struct open_file *ofd, uint64_t was)
  * waits on each locked folio.
  */
 
-/* No page to mark. */
-#define FC_NO_MARK 0xFFFFFFFFu
-
 /* The queues readers wait on for locked pages, which a page's file and
  * offset choose. A power of two. */
 #define FC_WAITS 64u
@@ -1082,7 +1087,7 @@ static int fc_present(const struct fc_file *f, uint32_t pgoff)
 }
 
 /** The highest page of `f` from `index - max + 1` to `index` that is not
- * present (`fc_present`); `index - max` when every one is, or FC_NO_MARK
+ * present (`fc_present`); `index - max` when every one is, or FILECACHE_NO_MARK
  * when every page from 0 to `index` is: Linux's `page_cache_prev_miss`
  * (mm/filemap.c:1758-1791). */
 static uint32_t fc_prev_miss(const struct fc_file *f, uint32_t index, uint32_t max)
@@ -1095,7 +1100,7 @@ static uint32_t fc_prev_miss(const struct fc_file *f, uint32_t index, uint32_t m
         }
         if (index - i == 0) {
             spin_unlock_irqrestore(&fc_lock, flags);
-            return FC_NO_MARK;
+            return FILECACHE_NO_MARK;
         }
     }
     spin_unlock_irqrestore(&fc_lock, flags);
@@ -1315,7 +1320,7 @@ static uint32_t fc_lock_run(const struct fc_file *f, uint32_t at, uint32_t n, ui
     uint32_t got = 0, i, flags = spin_lock_irqsave(&fc_lock);
 
     while (got < n && got < r->room && !fc_present(f, at + got) &&
-           (r->recs[got] = fc_new()) != NULL) {
+           (r->recs[got] = fc_new(0)) != NULL) {
         r->phys[got] = fc_phys(r->recs[got]);
         r->recs[got]->pfn |= FC_LOCK | (at + got == mark ? FC_MARK : 0u);
         got++;
@@ -1402,7 +1407,7 @@ static void fc_read_async(struct open_file *ofd, const struct fc_file *f, uint32
 /**
  * The window a read of `ofd` that misses page `index` reads at once, from
  * `index`, when the read wants `req` pages from there, with `*mark` the page
- * to mark or FC_NO_MARK: Linux's `page_cache_sync_ra` (mm/readahead.c:
+ * to mark or FILECACHE_NO_MARK: Linux's `page_cache_sync_ra` (mm/readahead.c:
  * 537-608). Under POSIX_FADV_RANDOM, what the read asks for up to the larger
  * of a request and `ra_pages` (`force_page_cache_ra`). At the start of the
  * file, for a read longer than the most a window takes, or one that goes on
@@ -1420,7 +1425,7 @@ static uint32_t fc_sync_ra(struct open_file *ofd, const struct fc_file *f, uint3
     struct file_ra_state *ra = &ofd->ra;
     uint32_t max, miss, contig;
 
-    *mark = FC_NO_MARK;
+    *mark = FILECACHE_NO_MARK;
     if (ra->random) {
         max = fc_max_pages(ofd, 0xFFFFFFFFu);
         return req < max ? req : max;
@@ -1436,7 +1441,7 @@ static uint32_t fc_sync_ra(struct open_file *ofd, const struct fc_file *f, uint3
         if (contig <= req) {
             return req;
         }
-        if (miss == FC_NO_MARK) {
+        if (miss == FILECACHE_NO_MARK) {
             contig *= 2u;
         }
         ra->start = index;
@@ -1575,7 +1580,7 @@ static uintptr_t fc_get(struct open_file *ofd, const struct fc_file *f, uint32_t
                 fc_use(hit);
             }
         } else if (tried) {
-            *p = fc_new();
+            *p = fc_new(0);
             phys = *p ? fc_phys(*p) : 0;
         }
         spin_unlock_irqrestore(&fc_lock, flags);
@@ -1596,12 +1601,158 @@ static uintptr_t fc_get(struct open_file *ofd, const struct fc_file *f, uint32_t
     }
 }
 
-int filecache_fault(const struct fd_entry *e, uint32_t pgoff, uint32_t start, uint32_t count,
-                    uint32_t have)
+/* The most pages in a row that a window has and that its read goes over all
+ * the same, into a frame nobody looks at, so that the pages on both sides come
+ * with one request. While memory is short reclaim leaves such holes in what a
+ * mapping reads again, and a request costs more than the bytes of a few
+ * pages. */
+#define FC_GAP_MOST 4u
+
+/* The window of a mapping's file being read: of each page the record, NULL
+ * for one that is not read, and the frame its bytes go to; and the one frame
+ * for the bytes of every page read over, 0 while there is none. */
+struct fc_holes {
+    struct fc_page *recs[FC_WINDOW];
+    uintptr_t phys[FC_WINDOW];
+    uintptr_t scrap;
+    uint32_t count;
+};
+
+/** Put each page of the window `*w` of `f` that `w->have` does not name and
+ * the cache lacks into the cache locked, `w->mark` marked, with the starter's
+ * reference to its frame too, as `fc_lock_run` puts a run, and set `*h` to
+ * them. A page that cannot be had ends the window. `epoch` is as `fc_insert`
+ * takes it. The caller has cut the window at the file's end. */
+static void fc_lock_holes(const struct fc_file *f, const struct filecache_window *w, uint32_t epoch,
+                          struct fc_holes *h)
+{
+    uint32_t i, flags = spin_lock_irqsave(&fc_lock);
+
+    h->scrap = 0;
+    for (h->count = 0; h->count < w->count; h->count++) {
+        i = h->count;
+        h->recs[i] = NULL;
+        h->phys[i] = 0;
+        if ((w->have & (1u << i)) || fc_present(f, w->start + i)) {
+            continue;
+        }
+        h->recs[i] = fc_new(1);
+        if (!h->recs[i]) {
+            break;
+        }
+        h->phys[i] = fc_phys(h->recs[i]);
+        h->recs[i]->pfn |= FC_LOCK | (w->start + i == w->mark ? FC_MARK : 0u);
+    }
+    spin_unlock_irqrestore(&fc_lock, flags);
+    for (i = 0; i < h->count; i++) {
+        if (h->recs[i]) {
+            frame_ref(h->phys[i]);
+        }
+    }
+    for (i = 0; i < h->count; i++) {
+        if (h->recs[i] && !fc_insert(f, w->start + i, h->recs[i], epoch)) {
+            free_frame(h->phys[i]);
+            fc_free(h->recs[i]);
+            h->recs[i] = NULL;
+        }
+    }
+}
+
+/** The end of the run of `h` that one request reads from its page `from`, which
+ * has a record: past the last page with one that no gap of more than
+ * FC_GAP_MOST pages comes before, or at the first gap when there is no frame to
+ * read it into. The pages of the gaps get that frame. */
+static uint32_t fc_holes_end(struct fc_holes *h, uint32_t from)
+{
+    uint32_t to = from, at, i;
+
+    for (at = from; at < h->count && at - to <= FC_GAP_MOST; at++) {
+        if (!h->recs[at]) {
+            continue;
+        }
+        if (at != to && !h->scrap) {
+            h->scrap = alloc_user_frame();
+            if (!h->scrap) {
+                break;
+            }
+        }
+        for (i = to; i < at; i++) {
+            h->phys[i] = h->scrap;
+        }
+        to = at + 1u;
+    }
+    return to;
+}
+
+/**
+ * Start the reads of the pages of the window `*w` of `f`, open as `ofd`, that
+ * its reader and the cache lack, for a mapping, as `fc_read_async` starts those
+ * of a read, and return without waiting: with one request for pages that lie
+ * near each other (`fc_holes_end`), whose device writes the frame of the pages
+ * between them more than once, in any order, for nobody. `epoch` is
+ * `fc_changes` taken before. The caller holds the description and no spinlock,
+ * and may sleep.
+ */
+static void fc_read_holes(struct open_file *ofd, const struct fc_file *f,
+                          const struct filecache_window *w, uint32_t epoch)
+{
+    uint64_t span = (f->size + PAGE_SIZE - 1u) / PAGE_SIZE;
+    struct filecache_window cut = *w;
+    struct block_frames_done done;
+    struct fc_flight *flight;
+    struct fc_holes h;
+    uint32_t from, to, i, flags;
+    int32_t got;
+
+    if (cut.start >= span) {
+        return;
+    }
+    cut.count = cut.count < span - cut.start ? cut.count : (uint32_t)(span - cut.start);
+    flight = kmalloc(sizeof(*flight));
+    if (!flight) {
+        return;
+    }
+    fc_lock_holes(f, &cut, epoch, &h);
+    flight->mnt = f->mnt;
+    flight->ino = f->ino;
+    flight->start = cut.start;
+    flight->pending = 1;
+    done.fn = fc_done;
+    done.arg = flight;
+    for (from = 0; from < h.count; from = to) {
+        to = from + 1u;
+        if (!h.recs[from]) {
+            continue;
+        }
+        to = fc_holes_end(&h, from);
+        flags = spin_lock_irqsave(&fc_lock);
+        flight->pending += to - from;
+        spin_unlock_irqrestore(&fc_lock, flags);
+        done.index = from;
+        got = vfs_read_frames(ofd->vmnt, ofd->fhandle, cut.start + from, to - from, h.phys + from,
+                              &done);
+        got = got < 0 ? 0 : got;
+        if ((uint32_t)got < to - from) {
+            fc_done(flight, from + (uint32_t)got, h.phys + from + got, to - from - (uint32_t)got,
+                    -EIO);
+        }
+    }
+    for (i = 0; i < h.count; i++) {
+        if (h.recs[i]) {
+            free_frame(h.phys[i]); /* the starter's reference */
+        }
+    }
+    if (h.scrap) {
+        free_frame(h.scrap); /* a request under way has its own */
+    }
+    fc_flight_put(flight);
+}
+
+int filecache_fault(const struct fd_entry *e, uint32_t pgoff, const struct filecache_window *w)
 {
     struct fc_file f;
     const struct fc_page *p;
-    uint32_t i, run, epoch, pfn, flags;
+    uint32_t epoch, pfn, flags;
     int lacked;
 
     if (!buckets || !e->ofd || !fc_file_of(e->ofd->vmnt, e->ofd->vnode, &f)) {
@@ -1611,15 +1762,8 @@ int filecache_fault(const struct fd_entry *e, uint32_t pgoff, uint32_t start, ui
     flags = spin_lock_irqsave(&fc_lock);
     lacked = !fc_present(&f, pgoff);
     spin_unlock_irqrestore(&fc_lock, flags);
-    for (i = 0; lacked && i < count; i += run) {
-        run = 1;
-        if (have & (1u << i)) {
-            continue;
-        }
-        while (i + run < count && !(have & (1u << (i + run)))) {
-            run++;
-        }
-        fc_read_async(e->ofd, &f, start + i, run, FC_NO_MARK, epoch);
+    if (lacked) {
+        fc_read_holes(e->ofd, &f, w, epoch);
     }
     flags = spin_lock_irqsave(&fc_lock);
     p = fc_lookup(&f, pgoff);
@@ -1630,6 +1774,71 @@ int filecache_fault(const struct fd_entry *e, uint32_t pgoff, uint32_t start, ui
         current_proc->disk_waits++;
     }
     return lacked;
+}
+
+int filecache_marked(const struct fd_entry *e, uint32_t pgoff)
+{
+    struct fc_page *p;
+    struct fc_file f;
+    uint32_t flags;
+    int marked = 0;
+
+    if (!pages || !e->ofd || !fc_file_of(e->ofd->vmnt, e->ofd->vnode, &f)) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&fc_lock);
+    p = fc_lookup(&f, pgoff);
+    if (p && (p->pfn & FC_MARK)) {
+        p->pfn &= ~FC_MARK;
+        marked = 1;
+    }
+    spin_unlock_irqrestore(&fc_lock, flags);
+    return marked;
+}
+
+uint32_t filecache_present(const struct fd_entry *e, uint32_t first, uint32_t count)
+{
+    struct fc_file f;
+    uint32_t i, has = 0, flags;
+
+    if (!pages || !e->ofd || !fc_file_of(e->ofd->vmnt, e->ofd->vnode, &f)) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&fc_lock);
+    for (i = 0; i < count; i++) {
+        has |= (uint32_t)fc_present(&f, first + i) << i;
+    }
+    spin_unlock_irqrestore(&fc_lock, flags);
+    return has;
+}
+
+void filecache_ahead(const struct fd_entry *e, const struct filecache_window *w)
+{
+    struct fc_file f;
+
+    if (buckets && e->ofd && fc_file_of(e->ofd->vmnt, e->ofd->vnode, &f)) {
+        fc_read_holes(e->ofd, &f, w, *fc_changes(f.mnt, f.ino));
+    }
+}
+
+int filecache_give(const struct vfs_mount *mnt, uint64_t ino, uint32_t pgoff, uintptr_t phys)
+{
+    struct fc_page *p;
+    uint32_t flags;
+    int freed = 0;
+
+    if (!buckets) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&fc_lock);
+    for (p = *fc_bucket(mnt, ino, pgoff); p; p = p->next) {
+        if (p->pgoff == pgoff && fc_phys(p) == phys && p->file->mnt == mnt && p->file->ino == ino) {
+            freed = fc_drop(p);
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&fc_lock, flags);
+    return freed;
 }
 
 /**
@@ -1839,7 +2048,7 @@ void filecache_willneed(struct open_file *ofd, uint64_t offset, uint64_t len)
     }
     max = fc_max_pages(ofd, 0xFFFFFFFFu);
     want = fc_endbyte(offset, len) / PAGE_SIZE - first + 1u;
-    fc_read_async(ofd, &f, (uint32_t)first, want < max ? (uint32_t)want : max, FC_NO_MARK,
+    fc_read_async(ofd, &f, (uint32_t)first, want < max ? (uint32_t)want : max, FILECACHE_NO_MARK,
                   *fc_changes(f.mnt, f.ino));
 }
 

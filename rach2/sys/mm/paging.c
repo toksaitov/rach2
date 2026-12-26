@@ -1012,18 +1012,27 @@ static int share_around(struct mm *mm, uintptr_t page, struct vm_file *f, pte_t 
     return 1;
 }
 
+/* What a fault asks a file for: page `pgoff` of `f`, for a region of
+ * protection `prot`, and with `mark`, for a shared store, its frame validated
+ * and marked too. */
+struct share_ask {
+    struct vm_file *f;
+    uint32_t pgoff;
+    uint32_t prot;
+    int mark;
+};
+
 /**
- * Borrow page `pgoff` of `f` and, with `mark`, validate and mark its frame
- * before a shared store. A nonnegative share result gives `*phys` a held
- * frame; a negative errno leaves no hold for the caller to release.
+ * Borrow the page `*ask` names. A nonnegative share result gives `*phys` a
+ * held frame; a negative errno leaves no hold for the caller to release.
  */
-static int fault_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys, int mark)
+static int fault_share(const struct share_ask *ask, uintptr_t *phys)
 {
-    int got = f->share(f, pgoff, phys);
+    int got = ask->f->share(ask->f, ask->pgoff, phys, ask->prot);
     int rc;
 
-    if (got >= 0 && mark) {
-        rc = f->mkwrite(f, pgoff, *phys);
+    if (got >= 0 && ask->mark) {
+        rc = ask->f->mkwrite(ask->f, ask->pgoff, *phys);
         if (rc != 0) {
             free_frame(*phys);
             return rc;
@@ -1052,13 +1061,12 @@ static pte_t shared_flags(uint32_t prot, int private, int write, int notify)
 
 /**
  * Run `fault_share` with the regions' lock let go, as `file_fault`'s fill
- * runs, the caller holding `f`. 0 with `*got` the share's result, and
+ * runs, the caller holding the file. 0 with `*got` the share's result, and
  * `*phys` a held frame when that is nonnegative; 1 when the lock could not
  * be let go; -1, with no frame held, when a killable access lost the lock,
  * before the share or in taking it again after.
  */
-static int share_unlocked(struct mm *mm, struct vm_file *f, uint32_t pgoff, uintptr_t *phys,
-                          int mark, int *got)
+static int share_unlocked(struct mm *mm, const struct share_ask *ask, uintptr_t *phys, int *got)
 {
     if (access_lost()) {
         return -1;
@@ -1066,7 +1074,7 @@ static int share_unlocked(struct mm *mm, struct vm_file *f, uint32_t pgoff, uint
     if (!callback_begin(mm)) {
         return 1;
     }
-    *got = fault_share(f, pgoff, phys, mark);
+    *got = fault_share(ask, phys);
     if (callback_end(mm) != 0) {
         if (*got >= 0) {
             free_frame(*phys);
@@ -1172,6 +1180,7 @@ static int shared_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int wri
     int notify = !private && (prot & VM_PROT_WRITE) && f->mkwrite;
     int joins = f->cut_spaces || (notify && write);
     pte_t flags = shared_flags(prot, private, write, notify);
+    struct share_ask ask;
     int got = 0, rc = 1;
 
     vm_file_get(f);
@@ -1184,7 +1193,11 @@ static int shared_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int wri
         vm_file_put(f);
         return got > 0;
     }
-    rc = share_unlocked(mm, f, pgoff, &phys, notify && write, &got);
+    ask.f = f;
+    ask.pgoff = pgoff;
+    ask.prot = prot;
+    ask.mark = notify && write;
+    rc = share_unlocked(mm, &ask, &phys, &got);
     if (rc != 0) {
         vm_file_put(f);
         return rc < 0 ? -1 : 0;
