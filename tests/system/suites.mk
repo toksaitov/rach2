@@ -2183,8 +2183,9 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # eight writers, half through the page cache with an fdatasync after every
 # eighth write and half with O_DIRECT, write numbered blocks of their own files,
 # each sector holding its writer, block, write and checksum: through a write
-# QEMU's blkdebug fails, which only its writer may see as EIO, a write held past
-# the request deadline until every writer has stopped with EIO, a reset of the
+# that QEMU's blkdebug fails for good, which its writer must see as EIO, writes
+# that it fails once and five times, which none may see, a write held past the
+# request deadline until every writer has stopped with EIO, a reset of the
 # machine with commands in flight, and a power cut the moment an fdatasync
 # returns, judged at every flush of QEMU's log of the writes; every block is
 # read back by the guest and the host and must hold a whole record of its own,

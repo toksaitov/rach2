@@ -259,7 +259,7 @@ static void model_issue(uint32_t base, uint32_t v)
         reg[R_IS] |= 1u << ((base - P0) / 0x80);
     }
     if (fatal_status) {
-        reg[base + P_TFD] = 0x41; /* DRDY and ERR set, BSY clear */
+        reg[base + P_TFD] = 0x4041; /* DRDY, ERR and UNC set, BSY clear */
     }
 }
 
@@ -711,7 +711,7 @@ void klog(int level, const char *subsystem, const char *format, ...)
         va_end(ap);
     }
     if (strcmp(format, "port %d: a queued command failed: tag %d, status 0x%X, error 0x%X; "
-                       "%d commands run again alone") == 0) {
+                       "%d others run again alone") == 0) {
         va_start(ap, format);
         (void)va_arg(ap, int);
         logged_tag = va_arg(ap, int);
@@ -1135,6 +1135,9 @@ static void model_reset(void)
         ahci_disks[i].relink = ahci_disks[i].relinked = ahci_disks[i].questioned = 0;
         ahci_disks[i].resets = ahci_disks[i].away = 0;
         ahci_disks[i].pace = 0;
+        ahci_disks[i].tried = 0;
+        ahci_disks[i].recv_fis[AHCI_RFIS_STATUS] = 0x50;
+        ahci_disks[i].recv_fis[AHCI_RFIS_STATUS + 1] = 0;
         ahci_disks[i].dead = ahci_disks[i].stuck = 0;
         ahci_disks[i].counts = ahci_disks[i].uncounted = 0;
         ahci_disks[i].polled = polled_pages[i];
@@ -1229,13 +1232,13 @@ static void quick_completions(void)
 
 /**
  * Check that the interrupt judges a completed command by the status of the
- * D2H register FIS the controller wrote, where PxTFD reads clean: an error
- * or a device fault there fails the request with -EIO after the port's
- * recovery, and a clean status completes it.
+ * D2H register FIS the controller wrote, where PxTFD reads clean: a sector that
+ * cannot be read, with a device fault or without one, fails the request with
+ * -EIO after the port's recovery, and a clean status completes it.
  */
 static void received_status(void)
 {
-    static const uint8_t bad[2] = {0x41, 0x60};
+    static const uint8_t bad[2] = {0x41, 0x61};
     static uint8_t buf[512];
     int i;
 
@@ -1250,6 +1253,7 @@ static void received_status(void)
         ahci_disks[0].flushing = 0;
         ((volatile ahci_cmd_header_t *)ahci_disks[0].cmdlist)->prdbc = 512;
         ahci_disks[0].recv_fis[AHCI_RFIS_STATUS] = i < 2 ? bad[i] : 0x40;
+        ahci_disks[0].recv_fis[AHCI_RFIS_STATUS + 1] = 0x40;
         reg[P0 + P_TFD] = 0x40;
         reg[P0 + P_CI] = 0;
         reg[P0 + P_IS] = 1;
@@ -1499,7 +1503,8 @@ static struct ahci_disk *silent_port(int busy)
  * Check the recovery from a command given up while the device still works on
  * it, by the slot alone, by its BSY, or by the DRQ it keeps with its error: the
  * link is reset before the engine starts, never with the device busy, and the
- * next command runs. When the device does not come back in the reset's second
+ * next command runs. The one with an error, whose caller has time left, runs
+ * again itself. When the device does not come back in the reset's second
  * the engine stays stopped, a request waits with nothing issued, and the
  * interrupt of the signature starts it. A port that comes back with another
  * disk takes no command more, so that no write meant for the first reaches it.
@@ -1519,8 +1524,9 @@ static void held_command_rows(void)
             on_command_pending = device_failed_busy;
         }
         on_comreset = device_revived;
-        CHECK("a command the device keeps is given up",
-              ahci_run_command(d, ATA_WRITE_DMA_EXT, 0, 1, buf, sizeof(buf), 1) == -EIO);
+        CHECK("a command the device keeps is given up, or sent again after an error",
+              ahci_run_command(d, ATA_WRITE_DMA_EXT, 0, 1, buf, sizeof(buf), 1) ==
+                  (busy == 2 ? 0 : -EIO));
         CHECK("and its link reset before the engine starts",
               p0_resets == 1 && busy_starts == 0 && (reg[P0 + P_CMD] & CMD_ST) && !d->down);
         CHECK("and the next command runs",
@@ -2010,6 +2016,9 @@ static unsigned alone_count;
    the device has no such log and fails READ LOG EXT, as QEMU's does, and
    the reads of PxSACT after which the queued commands end, 0 for never. */
 static uint32_t fail_lba;
+/* The error register of the commands the device fails: a sector it cannot read,
+   unless a row says otherwise. */
+static uint8_t ncq_error;
 static int ncq_failed_tag, ncq_no_log;
 static unsigned sact_end_after;
 static struct block_request ncq_req[12];
@@ -2068,9 +2077,10 @@ static int ncq_issue(uint32_t slot)
 /**
  * A command that runs alone completes, in slot 0: the header's byte count
  * is the command's, and the status of the D2H FIS has ERR for a transfer at
- * `fail_lba`. READ LOG EXT of page 10h writes the log of the failed queued
- * command into the driver's buffer, its tag, status 0x41 and error 0x04,
- * and clears the device's error; with `ncq_no_log` it fails.
+ * `fail_lba`, whose error is `ncq_error`. READ LOG EXT of page 10h writes the
+ * log of the failed queued command into the driver's buffer, its tag, status
+ * 0x41 and the same error, and clears the device's error; with `ncq_no_log` it
+ * fails.
  */
 static void ncq_alone_done(void)
 {
@@ -2081,6 +2091,7 @@ static void ncq_alone_done(void)
 
     hdr->prdbc = fis[2] == ATA_IDENTIFY ? 512u : count * 512u;
     d->recv_fis[AHCI_RFIS_STATUS] = 0x50;
+    d->recv_fis[AHCI_RFIS_STATUS + 1] = ncq_error;
     if ((fis[2] == ATA_READ_DMA_EXT || fis[2] == ATA_WRITE_DMA_EXT) && fis_lba(fis) == fail_lba) {
         d->recv_fis[AHCI_RFIS_STATUS] = 0x41;
     }
@@ -2089,7 +2100,7 @@ static void ncq_alone_done(void)
     } else if (fis[2] == ATA_READ_LOG_EXT && fis[4] == ATA_LOG_NCQ && ncq_failed_tag >= 0) {
         d->logbuf[0] = (uint8_t)ncq_failed_tag;
         d->logbuf[2] = 0x41;
-        d->logbuf[3] = 0x04;
+        d->logbuf[3] = ncq_error;
         ncq_failed_tag = -1;
         reg[P0 + P_TFD] = 0x50;
     }
@@ -2194,6 +2205,7 @@ static struct ahci_disk *ncq_port(void)
     ncq_bad = alone_beside = alone_count = 0;
     queued_most = queued_errors = 0;
     fail_lba = 0xFFFFFFFFu;
+    ncq_error = 0x40;
     ncq_failed_tag = -1;
     ncq_no_log = 0;
     logged_tag = -1;
@@ -2447,8 +2459,9 @@ static void ncq_error_rows(void)
 /**
  * Check a queued command failed by a device with no error log, as QEMU's,
  * which goes on with the other queued commands: the port is reset, which
- * ends them, every request in flight ends with EIO, none runs again, and
- * the disk queues again.
+ * ends them, every request in flight runs again alone, oldest first, and the
+ * disk queues again. The one that the device fails again ends with EIO, and it
+ * alone.
  */
 static void ncq_nolog_rows(void)
 {
@@ -2465,18 +2478,23 @@ static void ncq_nolog_rows(void)
     }
     model_ncq_end(0x1u);
     model_qemu_fail(2);
+    fail_lba = 300;
     ahci_warnings = 0;
     ahci_handler(0);
     CHECK("a tag that ended before the failure ends well",
           ncq_answered(0, 0) && queued_errors == 1 && alone_ops[0] == ATA_READ_LOG_EXT);
     CHECK("the failure with no log resets the port, which ends the queued commands",
-          p0_resets == resets + 1 && ncq_held == 0 && d->sactive == 0 && ahci_warnings == 2 &&
+          p0_resets == resets + 1 && ncq_held == 0 && d->sactive == 0 && ahci_warnings == 3 &&
               (reg[P0 + P_CMD] & CMD_ST));
-    CHECK("and every request in flight ends with EIO, none run again",
-          ncq_answered(1, -EIO) && ncq_answered(2, -EIO) && ncq_answered(3, -EIO) &&
-              completed == 4 && d->alone == 0 && !d->active && !d->queue_head);
-    CHECK("once the disk has said again which it is",
-          alone_count == 2 && alone_ops[1] == ATA_IDENTIFY);
+    CHECK("and every request in flight runs again alone, once the disk has said which it is",
+          completed == 1 && d->active == &ncq_req[1] && d->alone == 2 && alone_count == 3 &&
+              alone_ops[1] == ATA_IDENTIFY && alone_ops[2] == ATA_WRITE_DMA_EXT);
+    for (i = 0; i < 3; i++) {
+        ahci_handler(0);
+    }
+    CHECK("the one that the device fails again ends with EIO, and it alone",
+          ncq_answered(1, 0) && ncq_answered(2, -EIO) && ncq_answered(3, 0) && completed == 4 &&
+              alone_count == 5 && d->alone == 0 && !d->active && !d->queue_head);
     (void)ncq_submit(4, 500, 0, 0);
     CHECK("the next read goes queued again, and only the log's read ran beside queued ones",
           ncq_held == 0x1u && d->sactive == 0x1u && alone_beside == 1 && ncq_bad == 0);
@@ -3203,7 +3221,7 @@ static struct ahci_disk *stopping_port(struct block_request *behind)
     behind->lba = 9;
     (void)ahci_submit(&d->dev, behind);
     engine_stuck = 1;
-    reg[P0 + P_TFD] = 0x41;
+    reg[P0 + P_TFD] = 0x4041;
     reg[P0 + P_IS] |= AHCI_PxIS_TFES;
     reg[R_IS] |= 1u;
     delays = 0;
@@ -3289,7 +3307,8 @@ static void stop_later_rows(void)
  * Check the log of a failed queued command that the device answers late, or not
  * at all. It is waited for by looks and not with interrupts off, and every
  * request stays in flight meanwhile. An answer that comes within five seconds
- * is taken; after them the link is reset, which costs the 2 ms of its COMRESET.
+ * is taken; after them the link is reset, which costs the 2 ms of its COMRESET,
+ * and all of them run again.
  */
 static void log_slow_rows(void)
 {
@@ -3320,15 +3339,15 @@ static void log_slow_rows(void)
             ncq_alone_done();
         }
         (void)look_on(d, 1);
-        CHECK("the tag that a late log names ends with EIO, or all of them without one",
-              ncq_answered(1, -EIO) && completed == (answers ? 1u : 4u) && lost == 0);
+        CHECK("the tag that a late log names ends with EIO, and none without one",
+              completed == (unsigned)answers && ncq_answered(1, -EIO) == answers && lost == 0);
         CHECK("with no reset of the link, or one, and no more waiting than for it",
               p0_resets == !answers && delays == (answers ? 0u : 200u));
         for (i = 0; i < 8; i++) {
             ahci_handler(0);
         }
-        CHECK("and the others run again when the log named one",
-              ncq_answered(0, answers ? 0 : -EIO) && ncq_answered(3, answers ? 0 : -EIO) &&
+        CHECK("and the others run again, or all",
+              ncq_answered(0, 0) && ncq_answered(1, answers ? -EIO : 0) && ncq_answered(3, 0) &&
                   completed == 4 && !d->down && !d->active);
     }
 }
@@ -3603,8 +3622,8 @@ static void ncq_late_order_rows(void)
 }
 
 /** Fail a queued read of a new port with no log, its link staying down after
- *  the reset, and submit a flush, request 1, which is owed. NULL when the port
- *  does not start. */
+ * the reset, and submit a flush, request 1, which is owed, behind it. NULL when
+ *  the port does not start. */
 static struct ahci_disk *ncq_lost_port(void)
 {
     struct ahci_disk *d = ncq_port();
@@ -3620,32 +3639,27 @@ static struct ahci_disk *ncq_lost_port(void)
     link_comes_up = 0;
     model_qemu_fail(0);
     ahci_handler(0);
-    CHECK("a device that is away after the reset of a failure ends what it had",
-          ncq_answered(0, -EIO) && !(reg[P0 + P_CMD] & CMD_ST));
+    CHECK("a device that is away after the reset of a failure keeps what it had waiting",
+          completed == 0 && d->queue_head == &ncq_req[0] && !(reg[P0 + P_CMD] & CMD_ST));
     r = ncq_request(1, 0, 0, 0);
     r->count = 1;
     issued = 0;
-    look_in = 0;
     (void)ahci_flush_submit(&d->dev, r);
     CHECK("a flush of it waits, looked for, with nothing issued",
-          !ncq_answered(1, -EIO) && !d->active && d->queue_head == r && d->dev.unflushed &&
-              look_in == 1 && issued == 0);
+          completed == 0 && !d->active && d->queue_tail == r && d->dev.unflushed && look_in == 1 &&
+              issued == 0);
     return d;
 }
 
 /**
  * Check a port whose link does not come up at once after the reset of a failure
- * that no log names. A sound disk may need longer to start: its signature,
- * seconds later, answers no request, and starts the flush that waited, once the
- * disk has said which it is. For a disk that stays away the link is reset again
- * each time its time is over, and then the port is given up: the flush ends
- * with EIO, and so do a read and a polled flush after it, the disk stays
- * unflushed, and no command is issued.
+ * that no log names, since a sound disk may need longer to start: its
+ * signature, seconds later, answers no request, and starts the read that failed
+ * and then the flush behind it, once the disk has said which it is.
  */
-static void ncq_dead_rows(void)
+static void ncq_back_rows(void)
 {
     struct ahci_disk *d = ncq_lost_port();
-    unsigned resets, i;
 
     if (!d) {
         return;
@@ -3657,26 +3671,41 @@ static void ncq_dead_rows(void)
     reg[R_IS] |= 1u;
     alone_count = 0;
     ahci_handler(0);
-    CHECK("the signature that comes late starts the flush and does not answer it",
-          !d->down && !d->dead && d->active == &ncq_req[1] && d->dev.unflushed &&
-              alone_count == 2 && alone_ops[0] == ATA_IDENTIFY && alone_ops[1] == ATA_FLUSH_EXT);
+    CHECK("the signature that comes late starts the read and does not answer it",
+          !d->down && !d->dead && d->active == &ncq_req[0] && completed == 0 && alone_count == 2 &&
+              alone_ops[0] == ATA_IDENTIFY && alone_ops[1] == ATA_READ_DMA_EXT);
+    ahci_handler(0);
+    CHECK("then the flush, owed until it has ended",
+          ncq_answered(0, 0) && d->active == &ncq_req[1] && d->dev.unflushed && alone_count == 3 &&
+              alone_ops[2] == ATA_FLUSH_EXT);
     ahci_handler(0);
     CHECK("which ends well, and the disk queues again", ncq_answered(1, 0) && !d->dev.unflushed &&
                                                             ncq_submit(2, 200, 0, 0) == 0 &&
                                                             ncq_held == 0x1u && ncq_bad == 0);
+}
 
-    d = ncq_lost_port();
+/**
+ * Check the same port with a disk that stays away. The link is reset again each
+ * time its time is over, and then the port is given up: the read and the flush
+ * end with EIO, and so do a read and a polled flush after them, the disk stays
+ * unflushed, and no command is issued.
+ */
+static void ncq_dead_rows(void)
+{
+    struct ahci_disk *d = ncq_lost_port();
+    unsigned resets, i;
+
     if (!d) {
         return;
     }
     resets = p0_resets;
     for (i = 1; i <= AHCI_AWAY_TRIES; i++) {
-        CHECK("until the time after the last reset is over the flush waits",
-              d->queue_head == &ncq_req[1] && !d->dead && away_over(d));
+        CHECK("until the time after the last reset is over both wait",
+              d->queue_tail == &ncq_req[1] && completed == 0 && !d->dead && away_over(d));
     }
-    CHECK("which gives the port up, and the flush ends with EIO",
-          p0_resets == resets + AHCI_AWAY_TRIES - 1 && d->dead && ncq_answered(1, -EIO) &&
-              d->dev.unflushed);
+    CHECK("which gives the port up, and both end with EIO",
+          p0_resets == resets + AHCI_AWAY_TRIES - 1 && d->dead && ncq_answered(0, -EIO) &&
+              ncq_answered(1, -EIO) && d->dev.unflushed);
     (void)ncq_submit(2, 200, 0, 0);
     CHECK("a read ends with EIO at once", ncq_answered(2, -EIO) && !d->active && !d->queue_head);
     CHECK("so does a polled flush, and no command was issued",
@@ -3926,7 +3955,7 @@ static void power_start_rows(void)
     command_completes = 0;
     d->depth = 0;
     (void)ncq_submit(0, 100, 0, 0);
-    reg[P0 + P_TFD] = 0x41;
+    reg[P0 + P_TFD] = 0x4041;
     reg[P0 + P_IS] |= AHCI_PxIS_TFES;
     reg[R_IS] |= 1u;
     on_errors_clear = power_dips;
@@ -4226,9 +4255,319 @@ static void sent_rows(void)
     ticks_now = 0;
 }
 
+/* The ways in which a command fails in the retry rows: the bits of PxIS and of
+   PxTFD, its status and error, that it ends with, none for one that moved no
+   byte; whether the link must be reset; and whether a read or a write that
+   failed so is not sent again. */
+static const struct retry_error {
+    const char *name;
+    uint32_t is;
+    uint32_t tfd;
+    int link;
+    int final;
+} retry_errors[] = {
+    {"an aborted command", 0x40000000u, 0x0441, 0, 0},
+    {"an address that is not found", 0x40000000u, 0x1041, 0, 0},
+    {"a device fault", 0x40000000u, 0x4060, 0, 0},
+    {"a transfer that moved nothing", 0, 0x0050, 0, 0},
+    {"a wrong checksum", 0x40000000u, 0x8441, 1, 0},
+    {"an error of the link", 0x08000000u, 0x0050, 1, 0},
+    {"an error of the host's bus", 0x20000000u, 0x0050, 1, 0},
+    {"wrong data from the host's bus", 0x10000000u, 0x0050, 1, 0},
+    {"an error of a device still at work", 0x40000000u, 0x0459, 1, 0},
+    {"a sector that cannot be read", 0x40000000u, 0x4041, 0, 1},
+    {"a missing address mark", 0x40000000u, 0x0141, 0, 1},
+};
+#define RETRY_ERRORS (sizeof(retry_errors) / sizeof(retry_errors[0]))
+
+/* What fails: a read, a write that owes its flush, a flush, and the flush half
+   of a write. */
+enum { RETRY_READ, RETRY_WRITE, RETRY_FLUSH, RETRY_HALF, RETRY_WHATS };
+static const char *const retry_whats[RETRY_WHATS] = {"read", "write", "flush", "write's flush"};
+static const uint8_t retry_ops[RETRY_WHATS] = {ATA_READ_DMA_EXT, ATA_WRITE_DMA_EXT, ATA_FLUSH_EXT,
+                                               ATA_FLUSH_EXT};
+
+/* The row under way: its error, what fails, whether the command stays in its
+   slot, how often it fails, and the failures left to the request `retry_of`,
+   NULL for a polled command; and the sends of the command that fails. */
+static const struct retry_error *retry_error;
+static int retry_what, retry_held, retry_times, retry_left;
+static const struct block_request *retry_of;
+static unsigned retry_sends;
+
+#define RETRY_CHECK(what, cond)                                                             \
+    do {                                                                                    \
+        if (!(cond)) {                                                                      \
+            printf("  FAIL: %s, %d times, of a %s%s: %s\n", retry_error->name, retry_times, \
+                   retry_whats[retry_what], retry_held ? ", held" : "", (what));            \
+            fails++;                                                                        \
+        }                                                                                   \
+    } while (0)
+
+/** The device ends the command just issued on port 0: with the row's error when
+ *  it is the one that fails and has failures left, and else well. */
+static void retry_command(void)
+{
+    struct ahci_disk *d = &ahci_disks[0];
+    uint8_t op = d->cmdtable[0][2];
+    int bad = 0;
+
+    if (d->active && d->active != retry_of) {
+        retry_of = d->active;
+        retry_left = retry_times;
+    }
+    if (op == retry_ops[retry_what]) {
+        retry_sends++;
+        bad = retry_left > 0;
+        retry_left -= bad;
+    }
+    moved_bytes = bad && !retry_error->is ? 0 : 512;
+    complete_command();
+    reg[P0 + P_TFD] = bad ? retry_error->tfd : 0x50;
+    reg[P0 + P_IS] |= bad ? retry_error->is : 0;
+    reg[P0 + P_CI] = bad && retry_held;
+    d->recv_fis[AHCI_RFIS_STATUS] = (uint8_t)reg[P0 + P_TFD];
+    d->recv_fis[AHCI_RFIS_STATUS + 1] = (uint8_t)(reg[P0 + P_TFD] >> 8);
+}
+
+/** Port 0 started for the row under way, its device to fail as it says; NULL
+ *  when the port does not start. */
+static struct ahci_disk *retry_port(void)
+{
+    struct ahci_disk *d = silent_port(0);
+
+    if (d) {
+        command_completes = immediate_interrupt = 1;
+        on_command_issued = retry_command;
+        retry_of = NULL;
+        retry_left = retry_times;
+        retry_sends = 0;
+        d->dev.unflushed = 1;
+        ticks_now = 1000;
+    }
+    return d;
+}
+
+/** Whether what fails is sent again after the row's error: a flush only after
+ *  one that says nothing of the data. */
+static int retry_again(void)
+{
+    int flush = retry_what == RETRY_FLUSH || retry_what == RETRY_HALF;
+
+    return flush ? retry_error->link : !retry_error->final;
+}
+
+/** Whether a command that fails `retry_times` times was sent as often as it
+ *  should be, `n` of them one after the other, with a reset of the link after
+ *  each failure that asks for one and none else. */
+static int retry_counts(unsigned n)
+{
+    unsigned times = (unsigned)retry_times, sends = times <= AHCI_TRIES ? times + 1 : times;
+    unsigned failures = times;
+
+    if (!retry_again()) {
+        sends = failures = 1;
+    }
+    return retry_sends == n * sends && p0_resets == (retry_error->link ? n * failures : 0);
+}
+
+/** Request `r`, of generation `generation`, for what fails in the row. */
+static void retry_submit(struct ahci_disk *d, struct block_request *r, uint32_t generation)
+{
+    static uint8_t page[512];
+
+    k_memset(r, 0, sizeof(*r));
+    r->count = 1;
+    r->page = page;
+    r->generation = generation;
+    r->write = retry_what == RETRY_WRITE || retry_what == RETRY_HALF;
+    r->flags = retry_what == RETRY_WRITE ? BLOCK_REQ_NOFLUSH : 0;
+    gen_answers[generation % 64] = 0;
+    if (retry_what == RETRY_FLUSH) {
+        (void)ahci_flush_submit(&d->dev, r);
+    } else {
+        (void)ahci_submit(&d->dev, r);
+    }
+}
+
+/** Check the row on two requests, one behind the other, each of which fails as
+ *  often: a request's tries are its own. */
+static void retry_requests(void)
+{
+    struct ahci_disk *d = retry_port();
+    int i, end = retry_again() && retry_times <= AHCI_TRIES ? 0 : -EIO;
+
+    if (!d) {
+        return;
+    }
+    retry_submit(d, &active_request, 1);
+    retry_submit(d, &queued_request, 2);
+    for (i = 0; i < 40 && completed < 2; i++) {
+        ahci_handler(0);
+        (void)look_on(d, 3 * TICK_HZ);
+    }
+    RETRY_CHECK("each request ends once, as it should",
+                completed == 2 && gen_answers[1] == 1 && gen_answers[2] == 1 &&
+                    gen_status[1] == end && gen_status[2] == end && lost == 0);
+    RETRY_CHECK("after as many tries and resets as it should", retry_counts(2));
+    RETRY_CHECK("a flush that failed is still owed",
+                d->dev.unflushed == (end != 0 || retry_what < RETRY_FLUSH));
+    RETRY_CHECK("the port goes on, no engine started with its device busy",
+                !d->active && !d->queue_head && !d->dead && !d->down && d->alone == 0 &&
+                    busy_starts == 0 && (reg[P0 + P_CMD] & CMD_ST));
+}
+
+/** Check the row on a polled command. */
+static void retry_polled(void)
+{
+    static uint8_t buf[512];
+    struct ahci_disk *d = retry_port();
+    int rc, end = retry_again() && retry_times <= AHCI_TRIES ? 0 : -EIO;
+
+    if (!d) {
+        return;
+    }
+    if (retry_what == RETRY_READ) {
+        rc = ahci_read(&d->dev, 0, 1, buf);
+    } else if (retry_what == RETRY_WRITE) {
+        rc = ahci_write_cached(&d->dev, 0, 1, buf);
+    } else if (retry_what == RETRY_FLUSH) {
+        rc = ahci_flush_now(&d->dev);
+    } else {
+        rc = ahci_write(&d->dev, 0, 1, buf);
+    }
+    RETRY_CHECK("polled, it ends as it should", rc == end);
+    RETRY_CHECK("polled, after as many tries and resets as it should", retry_counts(1));
+    RETRY_CHECK("polled, a flush that failed is still owed",
+                d->dev.unflushed == (end != 0 || retry_what < RETRY_FLUSH));
+    RETRY_CHECK("polled, the port goes on", !d->polling && !d->dead && busy_starts == 0);
+}
+
+/**
+ * Check each error on each command that runs alone, once, as often as a command
+ * is sent again, and once more. One that passes is not seen by the caller; one
+ * that stays ends with EIO after `AHCI_TRIES` tries; a sector that the device
+ * cannot read, and a flush that the device itself failed, end at the first. An
+ * error of the link has it reset before each try. The command may stay in its
+ * slot or leave it, but for one that ended with no error. The error register
+ * says nothing without ERR in the status, as beside a device fault.
+ */
+static void retry_rows(void)
+{
+    static const int often[3] = {1, AHCI_TRIES, AHCI_TRIES + 1};
+    unsigned e;
+    int i;
+
+    for (e = 0; e < RETRY_ERRORS; e++) {
+        retry_error = &retry_errors[e];
+        for (i = 0; i < RETRY_WHATS * 3 * 2; i++) {
+            retry_what = i % RETRY_WHATS;
+            retry_times = often[i / RETRY_WHATS % 3];
+            retry_held = i >= RETRY_WHATS * 3;
+            if (retry_error->is || (!retry_held && retry_what < RETRY_FLUSH)) {
+                retry_requests();
+                retry_polled();
+            }
+        }
+    }
+    ticks_now = 0;
+}
+
+/**
+ * Check a queued command that the device failed for a reason that may pass, as
+ * its log says: it runs again first, alone, and the others behind it, after a
+ * reset of the link when the log tells of a wrong checksum. It ends well, or
+ * after `AHCI_TRIES` tries with EIO, and the others well in either case.
+ */
+static void ncq_again_rows(void)
+{
+    int row, i;
+
+    for (row = 0; row < 4; row++) {
+        struct ahci_disk *d = ncq_port();
+        int link = row & 1, stays = row >> 1;
+        unsigned tries = stays ? AHCI_TRIES : 1;
+
+        CHECK("the row of a queued command that runs again starts a port", d != 0);
+        if (!d) {
+            return;
+        }
+        ticks_now = 1000;
+        p0_resets = 0;
+        ncq_error = link ? 0x84 : 0x04;
+        for (i = 0; i < 4; i++) {
+            (void)ncq_submit(i, 100u * (uint32_t)(i + 1), 0, 0);
+        }
+        fail_lba = stays ? 200 : fail_lba;
+        model_ncq_fail(1);
+        ahci_handler(0);
+        (void)look_on(d, TICK_HZ);
+        CHECK("a queued command whose error may pass runs again first, alone",
+              completed == 0 && d->active == &ncq_req[1] && d->alone == 3 && d->sactive == 0 &&
+                  alone_ops[0] == ATA_READ_LOG_EXT && p0_resets == (unsigned)link);
+        for (i = 0; i < 20 && completed < 4; i++) {
+            ahci_handler(0);
+            (void)look_on(d, TICK_HZ);
+        }
+        CHECK("it ends well when the error passed, and else with EIO",
+              ncq_answered(1, stays ? -EIO : 0));
+        CHECK("and the others end well",
+              ncq_answered(0, 0) && ncq_answered(2, 0) && ncq_answered(3, 0) && completed == 4);
+        CHECK("after as many tries, and resets of the link, as it should",
+              p0_resets == (link ? 1 + (stays ? tries : 0) : 0) &&
+                  alone_count == 1 + tries + 3 + p0_resets && alone_beside == 0);
+        (void)ncq_submit(4, 500, 0, 0);
+        CHECK("and the next read goes queued", ncq_held == 0x1u && ncq_bad == 0);
+    }
+    ticks_now = 0;
+}
+
+/**
+ * Check queued commands that an error of the link ended, or an error with the
+ * device still at work: the device is not asked for its log, which could not
+ * say more, the link is reset once, and all of them run again alone, oldest
+ * first, and end well.
+ */
+static void ncq_link_rows(void)
+{
+    int row, i;
+
+    for (row = 0; row < 2; row++) {
+        struct ahci_disk *d = ncq_port();
+
+        CHECK("the row of queued commands and the link starts a port", d != 0);
+        if (!d) {
+            return;
+        }
+        ticks_now = 1000;
+        p0_resets = 0;
+        for (i = 0; i < 4; i++) {
+            (void)ncq_submit(i, 100u * (uint32_t)(i + 1), 0, 0);
+        }
+        reg[P0 + P_TFD] = row ? 0xD1 : 0x50;
+        reg[P0 + P_IS] |= row ? AHCI_PxIS_TFES : AHCI_PxIS_IFS;
+        reg[R_IS] |= 1u;
+        ahci_handler(0);
+        (void)look_on(d, TICK_HZ);
+        CHECK("an error of the link has it reset with no question for the log",
+              p0_resets == 1 && completed == 0 && alone_count == 2 &&
+                  alone_ops[0] == ATA_IDENTIFY && alone_ops[1] == ATA_READ_DMA_EXT);
+        CHECK("and every queued command runs again alone, the oldest first",
+              d->active == &ncq_req[0] && d->alone == 3 && d->sactive == 0);
+        for (i = 0; i < 4; i++) {
+            ahci_handler(0);
+        }
+        CHECK("and ends well", ncq_answered(0, 0) && ncq_answered(1, 0) && ncq_answered(2, 0) &&
+                                   ncq_answered(3, 0) && completed == 4 && alone_beside == 0);
+    }
+    ticks_now = 0;
+}
+
 /** Check native command queuing. */
 static void ncq_rows(void)
 {
+    ncq_again_rows();
+    ncq_link_rows();
     ncq_depth_rows();
     ncq_issue_rows();
     ncq_order_rows();
@@ -4238,6 +4577,7 @@ static void ncq_rows(void)
     ncq_drain_rows();
     ncq_late_rows();
     ncq_late_order_rows();
+    ncq_back_rows();
     ncq_dead_rows();
     sent_rows();
 }
@@ -4253,6 +4593,7 @@ static void interrupt_rows(void)
     polled_queue_restart(1);
     polled_queue_restart(2);
     held_command_rows();
+    retry_rows();
     slow_disk_rows();
     late_alone_rows();
     late_silent_rows();
@@ -4365,9 +4706,9 @@ static const struct {
     {"a fatal error with the command in its slot", 0, 1, 0, 1, 1},
     {"a fatal error once the command had left its slot", 0, 1, 0, 1, 1},
     {"a failed polled command", 0, 0, 0, 1, 0},
-    {"a failed queued command whose log is lost with the reset", 1, 3, 0, 1, 7},
-    {"a failed read of the log", 1, 3, 1, 1, 7},
-    {"a link error with commands queued", 1, 3, 0, 1, 7},
+    {"a failed queued command whose log is lost with the reset", 1, 3, 0, 1, 0},
+    {"a failed read of the log", 1, 3, 1, 1, 0},
+    {"a link error with commands queued", 1, 3, 0, 1, 0},
     {"a command with no answer", 0, 1, 0, 1, 0},
     {"queued commands with no answer", 1, 3, 0, 1, 0},
     {"a polled command behind one with no answer", 0, 1, 0, 1, 0},
@@ -4466,7 +4807,7 @@ static int engine_fail(struct ahci_disk *d)
     switch (engine_at) {
     case ENGINE_SLOT:
     case ENGINE_LEFT:
-        reg[P0 + P_TFD] = 0x41;
+        reg[P0 + P_TFD] = 0x4041;
         reg[P0 + P_IS] = AHCI_PxIS_TFES;
         reg[R_IS] = 1;
         if (engine_at == ENGINE_LEFT) {

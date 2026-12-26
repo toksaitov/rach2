@@ -16,7 +16,11 @@ then acknowledged. Once every writer has acknowledged ARM writes, which puts
 the faults among a full queue, the host faults the disk:
 
 * `abort`: QEMU's blkdebug fails, with EIO, writer ABORT_WRITER's write
-  ABORT_AT, which the disk then reports as an aborted command.
+  ABORT_AT as often as it is sent, which the disk then reports as an aborted
+  command.
+* `retry`: blkdebug fails that write once, and writer RETRY_WRITER's write
+  ABORT_AT RETRIES times, as often as the driver sends a command again; the
+  writers stop after RETRY_WRITES writes.
 * `stall`: blkdebug holds the next write the disk takes, past the request
   deadline the kernel's arguments set, DEADLINE seconds a period, until every
   writer has stopped; then the write goes on and the load reads back.
@@ -33,7 +37,8 @@ as the last that a sync acknowledged: read by the guest from the volume
 mounted afresh, after the fault in the same boot or at the next boot, and
 read here from the volume after QEMU has ended. `abort` requires too that
 the write the disk failed was not acknowledged and that its writer was
-answered EIO; `stall` that every writer stopped with an error, EIO for each
+answered EIO; `retry` that the kernel logged each failure and no writer was
+answered an error; `stall` that every writer stopped with an error, EIO for each
 one the held write kept waiting, and that the held write was let go. `cut`
 also cuts the log at the last flush before the host read each
 acknowledgement, keeping every write before that flush and none after, and
@@ -110,13 +115,18 @@ STRIDE = 37
 # writer's syncs, and the writes after which a writer stops when no fault
 # has come.
 SHAPE = {"memory": 256, "cpus": 4, "writers": 8, "blocks": 256, "batch": 8, "writes": 4000}
-CASES = ("abort", "stall", "reset", "cut")
+CASES = ("abort", "retry", "stall", "reset", "cut")
 # The writes each writer has acknowledged before the host faults the disk.
 ARM = 32
 # The writer and the write whose write the disk fails in `abort`: an odd
 # writer's, whose O_DIRECT write must answer EIO itself.
 ABORT_WRITER = 1
 ABORT_AT = 64
+# The other writer whose write the disk fails in `retry`, how often, which is
+# AHCI_TRIES of rach2/sys/block/ahci.c, and the writes of every writer.
+RETRY_WRITER = 3
+RETRIES = 5
+RETRY_WRITES = 400
 # The request deadline's period in `stall`, in seconds, of the four after
 # which the kernel gives a request up.
 DEADLINE = 2
@@ -301,21 +311,25 @@ def drive(work, case, shape):
                 "-blockdev", "driver=blklogwrites,file=image,log=log,log-sector-size=512,"
                              "node-name=disk"]
     rules = ""
-    if case == "abort":
-        where = shape["where"]
-        sector = where[ABORT_WRITER][block_of(ABORT_WRITER, ABORT_AT, shape["blocks"])] * 8
-        rules = (",inject-error.0.event=write_aio,inject-error.0.iotype=write,"
-                 "inject-error.0.sector=%d,inject-error.0.once=on,inject-error.0.errno=%d"
-                 % (sector, errno.EIO))
+    failing = {"abort": [ABORT_WRITER], "retry": [ABORT_WRITER] + [RETRY_WRITER] * RETRIES}
+    for i, w in enumerate(failing.get(case, ())):
+        sector = shape["where"][w][block_of(w, ABORT_AT, shape["blocks"])] * 8
+        rule = ",inject-error.%d." % i
+        rules += rule + rule.join(("event=write_aio", "iotype=write", "sector=%d" % sector,
+                                   "once=%s" % ("on" if case == "retry" else "off"),
+                                   "errno=%d" % errno.EIO))
     return ["-blockdev", image,
             "-blockdev", "driver=blkdebug,image=image,node-name=fails" + rules,
             "-blockdev", "driver=raw,file=fails,node-name=disk"]
 
 
+# The kernel's line for each command that the disk ended with an error.
+FAILURE = "a command failed: "
 # The lines of QEMU's and the kernel's that a case reads beside the guest's:
-# a release of a held write that found none, and the start of a boot and of
-# its init.
-MARKS = ("Could not resume", "boot: Rach2 Booting", "boot: starting /sbin/init")
+# a release of a held write that found none, the start of a boot and of its
+# init, and a failed command.
+MARKS = ("Could not resume", "boot: Rach2 Booting", "boot: starting /sbin/init",
+         FAILURE)
 
 
 class Machine:
@@ -485,6 +499,8 @@ def run_case(case, work, kernel, shape, patient, arch):
     base = os.path.join(work, "base.img")
     where = make_volume(work, base, shape)
     shape = dict(shape, where=where)
+    if case == "retry":
+        shape["writes"] = min(shape["writes"], RETRY_WRITES)
     disk = os.path.join(work, "disk.img")
     shutil.copyfile(base, disk)
     acked = {}
@@ -559,7 +575,7 @@ def run_case(case, work, kernel, shape, patient, arch):
             raise Failed("the machine ended before the cut")
     else:
         end(m.lines, "the guest")
-    if case in ("abort", "stall") and len(final) != shape["writers"]:
+    if case in ("abort", "retry", "stall") and len(final) != shape["writers"]:
         raise Failed("%d of %d writers said how they ended" % (len(final), shape["writers"]))
     if case == "abort":
         r = final[ABORT_WRITER]
@@ -569,6 +585,13 @@ def run_case(case, work, kernel, shape, patient, arch):
         if r["acked"] >= ABORT_AT:
             raise Failed("w%d's write %d, which the disk failed, was acknowledged"
                          % (ABORT_WRITER, ABORT_AT))
+    if case == "retry":
+        failures = sum(line.startswith(FAILURE) for line in m.lines)
+        if failures != 1 + RETRIES:
+            raise Failed("the kernel logged %d failed commands and not %d" % (failures, 1 + RETRIES))
+        for w, r in final.items():
+            if r["err"] or r["synced"] or r["acked"] != shape["writes"]:
+                raise Failed("w%d did not acknowledge its %d writes: %s" % (w, shape["writes"], r))
     if case == "stall":
         if not armed:
             raise Failed("the writers never all acknowledged %d writes" % ARM)
