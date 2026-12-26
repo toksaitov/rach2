@@ -867,6 +867,14 @@ int vfs_ino_err_check(struct vfs_mount *mnt, uint64_t ino, uint32_t *seen)
     return 0;
 }
 
+/** The same for a file whose number its driver changes, which no file here
+ * has. */
+int vfs_node_err_check(struct vfs_mount *mnt, void *node, uint64_t ino, uint32_t *seen)
+{
+    (void)node;
+    return vfs_ino_err_check(mnt, ino, seen);
+}
+
 /** The model type counts no calls in progress. */
 void vfs_leave(struct vfs_mount *mnt)
 {

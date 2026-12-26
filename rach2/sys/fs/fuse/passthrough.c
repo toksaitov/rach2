@@ -649,7 +649,7 @@ int fuse_backing_sync(struct fuse_file *f, int data_only)
     int pages = filemap_write_file(ofd->vmnt, ofd->ino);
     int rc = data_only ? vfs_fdatasync(ofd->vmnt, f->backing_handle, &f->backing_seen)
                        : vfs_fsync(ofd->vmnt, f->backing_handle, &f->backing_seen);
-    int kept = vfs_ino_err_check(ofd->vmnt, ofd->ino, &f->backing_own_seen);
+    int kept = vfs_node_err_check(ofd->vmnt, ofd->vnode, ofd->ino, &f->backing_own_seen);
 
     fuse_conn_resume(fc, depth);
     if (pages != 0 && !(pages == -EROFS && rc == -EIO)) {

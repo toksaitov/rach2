@@ -1573,6 +1573,21 @@ int vfs_ino_err_check(struct vfs_mount *mnt, uint64_t ino, uint32_t *seen)
     return seq ? model_err_check(seq, seen) : 0;
 }
 
+/** The same for a file whose number its driver changes, which no file here
+ * has. */
+int vfs_node_err_check(struct vfs_mount *mnt, void *node, uint64_t ino, uint32_t *seen)
+{
+    (void)node;
+    return vfs_ino_err_check(mnt, ino, seen);
+}
+
+/** The record of an error for such a file. */
+void vfs_node_err_set(struct vfs_mount *mnt, void *node, uint64_t ino, int rc)
+{
+    (void)node;
+    vfs_ino_err_set(mnt, ino, rc);
+}
+
 /** Start the description `ofd`, whose mount and inode are set, at its
  * file's sequence, as an open does. */
 static void model_open(struct open_file *ofd)

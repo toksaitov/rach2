@@ -8525,7 +8525,7 @@ long sys_close(isr_params_t *params)
  * the description's last sync looked, which `sync_op` reports once to each
  * description (`vfs_fsync`), or a failed write-back of the file's mapped pages
  * recorded in the file's own error sequence since the description last looked
- * (`vfs_ino_err_check`), whose cursor moves past it whatever the answer, so
+ * (`vfs_node_err_check`), whose cursor moves past it whatever the answer, so
  * that a later pass that wrote the pages does not erase it and the description
  * is not told it twice. The type's EIO comes before the mapped pages' error
  * only when that error is the EROFS a mount that a failed write or a halt
@@ -8540,7 +8540,7 @@ static long sync_entry(fd_entry_t *e,
         int32_t mapped = filemap_sync_file(e->ofd), rc, kept;
 
         rc = sync_op(e->ofd->vmnt, e->ofd->fhandle, &e->ofd->wb_seen);
-        kept = vfs_ino_err_check(e->ofd->vmnt, e->ofd->ino, &e->ofd->ino_seen);
+        kept = vfs_node_err_check(e->ofd->vmnt, e->ofd->vnode, e->ofd->ino, &e->ofd->ino_seen);
         if (mapped == 0) {
             mapped = rc != 0 ? rc : kept;
         } else if (mapped == -EROFS && rc == -EIO) {
@@ -14734,7 +14734,7 @@ static long range_sync(struct open_file *ofd, uint64_t from, uint64_t end, uint3
     if (flags & (SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WAIT_AFTER)) {
         kept = vfs_fsync_error(ofd->vmnt, &ofd->wb_seen);
         rc = rc != 0 ? rc : kept;
-        kept = vfs_ino_err_check(ofd->vmnt, ofd->ino, &ofd->ino_seen);
+        kept = vfs_node_err_check(ofd->vmnt, ofd->vnode, ofd->ino, &ofd->ino_seen);
         rc = rc != 0 ? rc : kept;
         kept = vfs_data_error(ofd->vmnt, ofd->fhandle);
         rc = rc != 0 ? rc : kept;

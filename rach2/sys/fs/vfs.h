@@ -1580,7 +1580,7 @@ struct vfs_mount *vfs_root_mount(void);
 void vfs_root_forget_names(void);
 
 /** Whether the inode number of a file of `m` changes while the file is there,
- * of which its driver tells inotify each time (`inotify_renumber`): on FAT32
+ * of which its driver tells each time (`vfs_ino_renumber`): on FAT32
  * and exFAT it is the file's place in a directory, which a rename and a removal
  * change, on a KRFFS volume the node's place, which a write that grows the file
  * changes too, and on the boot root it is made from the directory and the name,
@@ -2468,6 +2468,24 @@ uint32_t vfs_ino_err_sample(struct vfs_mount *mnt, uint64_t ino);
  * once.
  */
 int vfs_ino_err_check(struct vfs_mount *mnt, uint64_t ino, uint32_t *seen);
+
+/** `vfs_ino_err_check` for the file `node` of `mnt`, which the caller holds and
+ * whose number was `ino` at its open, by the number it has now on a type where
+ * that changes (`vfs_numbers_move`). May sleep. */
+int vfs_node_err_check(struct vfs_mount *mnt, void *node, uint64_t ino, uint32_t *seen);
+
+/** `vfs_ino_err_set` for the file `node`, as `vfs_node_err_check` finds it. */
+void vfs_node_err_set(struct vfs_mount *mnt, void *node, uint64_t ino, int rc);
+
+/** The file of `mnt` that had the number `was` has `now`, as `inotify_renumber`
+ * says: the errors kept for it (`vfs_ino_err_set`) go with it, as its watches
+ * do. Under the driver's spinlock. */
+void vfs_ino_renumber(struct vfs_mount *mnt, uint64_t was, uint64_t now, int swap);
+
+/** Whether a write to a file of `mnt` waits for the disk and answers what it
+ * refuses, so that no `fsync` has more to say of that write: FAT32, exFAT and a
+ * KRFFS volume. */
+int vfs_write_waits(const struct vfs_mount *mnt);
 
 /**
  * Forget what is kept of the file `ino` of `mnt` by its inode number alone,

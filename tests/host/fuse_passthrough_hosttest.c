@@ -493,6 +493,14 @@ int vfs_ino_err_check(struct vfs_mount *mnt, uint64_t ino, uint32_t *seen)
     return rc;
 }
 
+/** The same for a file whose number its driver changes, which no file here
+ * has. */
+int vfs_node_err_check(struct vfs_mount *mnt, void *node, uint64_t ino, uint32_t *seen)
+{
+    (void)node;
+    return vfs_ino_err_check(mnt, ino, seen);
+}
+
 /** Note a sync of the kind `c`, and give its answer. */
 static int sync_noted(char c)
 {

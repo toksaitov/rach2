@@ -5869,6 +5869,75 @@ int vfs_ino_err_check(struct vfs_mount *mnt, uint64_t ino, uint32_t *seen)
     return rc;
 }
 
+/** Whether the file `node` of `mnt` may have had an error under another number
+ * than the one of its open: its type changes them, and has had an error in some
+ * file. */
+static int ino_err_moves(struct vfs_mount *mnt)
+{
+    const struct vfs_mount *base = mount_base(mnt);
+
+    return vfs_numbers_move(base) && *(struct vfs_ino_err *const volatile *)&base->ino_errs;
+}
+
+/* A number read before a change of it finds no error, so the look is made
+ * again when one came meanwhile. */
+int vfs_node_err_check(struct vfs_mount *mnt, void *node, uint64_t ino, uint32_t *seen)
+{
+    struct vfs_stat st;
+    uint32_t turn;
+    int rc;
+
+    if (!ino_err_moves(mnt)) {
+        return vfs_ino_err_check(mnt, ino, seen);
+    }
+    do {
+        turn = inotify_renumbers();
+        rc = vfs_ino_err_check(mnt, vfs_getattr(mnt, node, &st) == 0 ? st.ino : ino, seen);
+    } while (rc == 0 && turn != inotify_renumbers());
+    return rc;
+}
+
+void vfs_node_err_set(struct vfs_mount *mnt, void *node, uint64_t ino, int rc)
+{
+    struct vfs_stat st;
+
+    if (vfs_numbers_move(mount_base(mnt)) && vfs_getattr(mnt, node, &st) == 0) {
+        ino = st.ino;
+    }
+    vfs_ino_err_set(mnt, ino, rc);
+}
+
+/* A record that had the number `now` is a removed file's: it is emptied and not
+ * freed, since the caller has a spinlock. The errors go before inotify's count
+ * moves, which tells `vfs_node_err_check` to look again. */
+void vfs_ino_renumber(struct vfs_mount *mnt, uint64_t was, uint64_t now, int swap)
+{
+    struct vfs_mount *base = mount_base(mnt);
+
+    if (*(struct vfs_ino_err *const volatile *)&base->ino_errs) {
+        uint32_t flags = spin_lock_irqsave(&wb_err_lock);
+        struct vfs_ino_err *out = ino_err_find(base, was), *back = ino_err_find(base, now);
+
+        if (out) {
+            out->ino = now;
+        }
+        if (back) {
+            back->ino = was;
+            back->seq = swap ? back->seq : 0;
+            back->lost = swap && back->lost;
+        }
+        spin_unlock_irqrestore(&wb_err_lock, flags);
+    }
+    inotify_renumber(mnt, was, now, swap);
+}
+
+int vfs_write_waits(const struct vfs_mount *mnt)
+{
+    const struct vfs_type *type = vfs_mount_base(mnt)->type;
+
+    return type == &vfs_vfat_type || type == &vfs_exfat_type || type == &vfs_krffs_volume_type;
+}
+
 void vfs_ino_forget(struct vfs_mount *mnt, uint64_t ino)
 {
     struct vfs_mount *base = mount_base(mnt);

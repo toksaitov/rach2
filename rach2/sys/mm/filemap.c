@@ -1327,7 +1327,7 @@ static int dshare_pass(struct dshare *ds, uint32_t first, uint32_t end)
         vfs_writeback_aged(ds->mnt, clean);
     }
     if (rc != 0 && rc != -ENOMEM) {
-        vfs_ino_err_set(ds->mnt, ds->ino, rc);
+        vfs_node_err_set(ds->mnt, file.node, ds->ino, rc);
     }
     if (rc != 0 && alone && vfs_mount_gone(ds->mnt)) {
         dshare_drop(ds);
@@ -1381,7 +1381,7 @@ static int dshare_sync(struct dshare *ds, uint32_t first, uint32_t end, struct f
         rc = vfs_fsync(mine->vmnt, mine->fhandle, &mine->wb_seen);
     }
     if (mine && (flush || wrote != 0)) {
-        int kept = vfs_ino_err_check(mine->vmnt, mine->ino, &mine->ino_seen);
+        int kept = vfs_node_err_check(mine->vmnt, mine->vnode, mine->ino, &mine->ino_seen);
 
         rc = rc != 0 ? rc : kept;
     }

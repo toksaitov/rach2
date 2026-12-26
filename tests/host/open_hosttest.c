@@ -2214,6 +2214,28 @@ int vfs_ino_err_check(struct vfs_mount *mnt, uint64_t ino, uint32_t *seen)
     return 0;
 }
 
+/** The same for a file whose number its driver changes, which no file here
+ * has. */
+int vfs_node_err_check(struct vfs_mount *mnt, void *node, uint64_t ino, uint32_t *seen)
+{
+    (void)node;
+    return vfs_ino_err_check(mnt, ino, seen);
+}
+
+/** The record of an error for such a file. */
+void vfs_node_err_set(struct vfs_mount *mnt, void *node, uint64_t ino, int rc)
+{
+    (void)node;
+    vfs_ino_err_set(mnt, ino, rc);
+}
+
+/** Whether a write of a file waits for the disk: here none does. */
+int vfs_write_waits(const struct vfs_mount *mnt)
+{
+    (void)mnt;
+    return 0;
+}
+
 /** The fdatasync of a file, which no row makes. */
 int vfs_fdatasync(struct vfs_mount *mnt, void *handle, uint32_t *seen)
 {
