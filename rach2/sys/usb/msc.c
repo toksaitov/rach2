@@ -2440,7 +2440,11 @@ static void publish(struct msc_device *m, int lun)
 
     u->block.sector_size = u->block_size;
     u->block.sector_count = u->blocks;
-    u->block.flags = u->write_protect ? BLOCK_READ_ONLY : 0u;
+    /* A disk whose medium stays in it may be a hard disk in a case. A stick has
+     * no head to move, and a long window of its slow bytes would hold up the
+     * programs started from it. Linux asks neither and takes both for disks
+     * that turn (sd_read_block_characteristics, drivers/scsi/sd.c). */
+    u->block.flags = (u->write_protect ? BLOCK_READ_ONLY : 0u) | (u->fixed ? BLOCK_ROTATES : 0u);
     u->block.deadline_ticks = 0;            /* the default, past this driver's own limits */
     u->block.sender = m;                    /* its units share one queue */
     u->block.max_sectors = MSC_REQ_SECTORS; /* a 512 KiB request as one command */

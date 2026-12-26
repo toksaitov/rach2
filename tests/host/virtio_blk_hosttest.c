@@ -1038,6 +1038,7 @@ static void bring_up(void)
     check(disk0()->max_sectors == 126 * 8, "a request is the pages 126 pieces cover");
     check(disk0()->sector_count == DISK_SECTORS, "the capacity is the configuration's");
     check(vb->cache && (disk0()->flags & BLOCK_WRITE_THROUGH), "the write cache is on");
+    check((disk0()->flags & BLOCK_ROTATES) != 0, "the disk is taken for one that turns");
     check((disk0()->flags & (BLOCK_FAULT_SAFE | BLOCK_POLLABLE)) ==
                   (BLOCK_FAULT_SAFE | BLOCK_POLLABLE) &&
               !disk0()->submit,

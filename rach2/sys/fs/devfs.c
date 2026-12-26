@@ -2440,7 +2440,9 @@ static int disk_node_among(int i, int of)
     return node->part != 0 && devfs_disk_whole(i) == of;
 }
 
-/** Loop device `j`'s row: 1, or 0 with nothing attached to it. */
+/** Loop device `j`'s row, with the window and the requests of a disk that does
+ * not rotate, since its flags have no BLOCK_ROTATES: 1, or 0 with nothing
+ * attached to it. */
 static int loop_disk_row(int j, struct devfs_disk_row *row)
 {
     const struct devfs_entry *dev = loop_entry(j);
@@ -2452,6 +2454,8 @@ static int loop_disk_row(int j, struct devfs_disk_row *row)
     row->major = dev->major;
     row->minor = dev->minor;
     row->whole = DISK_NODES_CAP + j;
+    row->request_sectors = BLOCK_AHEAD_SECTORS;
+    row->ahead_sectors = BLOCK_AHEAD_SECTORS;
     return 1;
 }
 
@@ -2503,6 +2507,11 @@ static void disk_node_row(int i, struct devfs_disk_row *row)
     k_memcpy(row->model, d->model, sizeof(row->model));
     k_memcpy(row->serial, d->serial, sizeof(row->serial));
     row->discard_bytes = disk_discard_bytes(node->disk);
+    if (d->backing) {
+        row->request_sectors = block_max_sectors(d->backing);
+        row->ahead_sectors = block_ahead_sectors(d->backing);
+        row->rotates = (block_flags(d->backing) & BLOCK_ROTATES) != 0;
+    }
     row->stats = dev->stats;
     if (node->alias) {
         stats_add(&row->stats, &node->alias->stats);
@@ -4325,18 +4334,19 @@ static int32_t dev_getgeo(fd_entry_t *e, uintptr_t arg)
 }
 
 /** BLKROGET, BLKRAGET, BLKFRAGET and BLKBSZGET of a disk or loop node:
- * read-only only for a loop device attached so, 256 sectors of read-ahead, for
- * the device and for its files alike as on Linux, and 4096-byte blocks; an int
- * each, but the read-ahead, which Linux gives as a long. 0, -ENOTTY for a
- * device with no size or /dev/mem, -EINVAL for the read-ahead into a null
- * pointer, or -EFAULT. */
+ * read-only only for a loop device attached so, the sectors a file on the disk
+ * has read ahead (`block_ahead_sectors`), for the device and for its files
+ * alike as on Linux, and 4096-byte blocks; an int each, but the read-ahead,
+ * which Linux gives as a long. 0, -ENOTTY for a device with no size or
+ * /dev/mem, -EINVAL for the read-ahead into a null pointer, or -EFAULT. */
 static int32_t dev_block_info(fd_entry_t *e, uint32_t request, uintptr_t arg)
 {
     uint64_t size;
     const block_device_t *loop =
         e->dev && e->dev->ops == &loop_ops ? loop_attached_at(devfs_loop_index(e->dev)) : 0;
     int32_t v = request == 0x125Eu ? (loop && (loop->flags & BLOCK_READ_ONLY) ? 1 : 0) : 4096;
-    long readahead = 256;
+    struct disk_window *w = e->dev ? raw_window_of(e->dev) : NULL;
+    long readahead = BLOCK_AHEAD_SECTORS;
 
     if (!devfs_fd_raw_size(e, &size) || e->dev->ops == &mem_ops) {
         return -ENOTTY;
@@ -4344,6 +4354,9 @@ static int32_t dev_block_info(fd_entry_t *e, uint32_t request, uintptr_t arg)
     if (request == 0x1263u || request == 0x1265u) {
         if (!arg) {
             return -EINVAL;
+        }
+        if (w && w->present) {
+            readahead = (long)block_ahead_sectors(&w->part.device);
         }
         return copy_to_user((void __user *)arg, &readahead, sizeof(readahead)) != 0 ? -EFAULT : 0;
     }

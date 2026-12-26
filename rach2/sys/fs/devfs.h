@@ -460,9 +460,10 @@ struct block_device;
  * disks (../block/disk.h): its name and numbers, the index of its disk's whole
  * node, its partition's number, 0 for a whole disk, its first sector and its
  * size in sectors, whether its disk is a removable stick, that disk's model
- * and serial number, and the counts of its transfers. A whole disk's counts
- * are of every transfer to it, a partition's its view's with those of the
- * node's alias (`devfs_window_alias`). */
+ * and serial number, what one request to the disk moves and a file on it has
+ * read ahead, and the counts of its transfers. A whole disk's counts are of
+ * every transfer to it, a partition's its view's with those of the node's alias
+ * (`devfs_window_alias`). */
 struct devfs_disk_row {
     char name[DEVFS_DISK_NAME_MAX];
     uint32_t major, minor;
@@ -471,8 +472,11 @@ struct devfs_disk_row {
     uint64_t start, sectors;
     int removable;
     char model[DISK_MODEL_CHARS + 1], serial[DISK_SERIAL_MAX + 1];
-    uint64_t discard_bytes; /* the most bytes one BLKDISCARD gives the
-                               device at once; 0 when it takes none */
+    uint64_t discard_bytes;   /* the most bytes one BLKDISCARD gives the
+                                 device at once; 0 when it takes none */
+    uint32_t request_sectors; /* `block_max_sectors` */
+    uint32_t ahead_sectors;   /* `block_ahead_sectors` */
+    int rotates;              /* BLOCK_ROTATES */
     struct block_stats stats;
 };
 

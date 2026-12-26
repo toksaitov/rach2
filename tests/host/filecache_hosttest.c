@@ -103,7 +103,7 @@ struct percpu cpu_table[NR_CPUS];
 
 /* The frames: page `i` is the frame at `(i + 1) * PAGE_SIZE`, free while
    its count is 0. */
-#define FRAMES (8u * FC_DROP_BATCH + 8u)
+#define FRAMES (8u * FC_DROP_BATCH + 168u)
 static uint8_t frame_mem[FRAMES][PAGE_SIZE];
 static uint32_t frame_refs[FRAMES];
 
@@ -288,10 +288,13 @@ size_t frame_total_count(void)
     return FRAMES;
 }
 
+/* Free frames of a larger machine, which no allocation gets. */
+static size_t frames_more;
+
 /** The frames nobody holds. */
 size_t frame_free_count(void)
 {
-    size_t n = 0;
+    size_t n = frames_more;
     uint32_t i;
 
     for (i = 0; i < FRAMES; i++) {
@@ -414,6 +417,13 @@ static uint32_t ra_count;
 static uintptr_t ra_frames[8];
 static int ra_started;
 
+extern long kheap_host_fail_in; /* of kheap_host.c: the allocation that fails, from 1 */
+
+/* With `ra_at_once` a read ends in the call that starts it: the reads made so,
+ * with the first page and the count of each. */
+static int ra_at_once;
+static uint32_t ra_runs, ra_run[8][2];
+
 /**
  * Start the read of the readahead rows' frames: keep the completion and a
  * reference on each frame, as `block_read_frames_async` does, and answer
@@ -426,7 +436,15 @@ int32_t vfs_read_frames(struct vfs_mount *mnt, void *handle, uint32_t first, uin
 
     (void)mnt;
     (void)handle;
-    (void)first;
+    if (done && ra_at_once && ra_runs < 8u) {
+        ra_run[ra_runs][0] = first;
+        ra_run[ra_runs++][1] = count;
+        for (i = 0; i < count; i++) {
+            __builtin_memset(kmap_temp(frames[i]), RA_FILL, PAGE_SIZE);
+        }
+        done->fn(done->arg, done->index, frames, count, 0);
+        return (int32_t)count;
+    }
     if (!done || ra_started || count > 8u) {
         check(0, "only a readahead row reads through the file system, one read at a time");
         return -EIO;
@@ -466,6 +484,16 @@ uint32_t block_max_sectors(block_device_t *device)
 {
     (void)device;
     return BLOCK_REQ_MAX_SECTORS;
+}
+
+/* The sectors the model's disk has a window for. */
+static uint32_t model_ahead = BLOCK_AHEAD_SECTORS;
+
+/** The model's window: `model_ahead`. */
+uint32_t block_ahead_sectors(block_device_t *device)
+{
+    (void)device;
+    return model_ahead;
 }
 
 /* Run once by the next wait whose condition is false, as the range walk
@@ -868,7 +896,8 @@ static int fault_window(const struct fd_entry *e, uint32_t pgoff, uint32_t start
 
     w.start = start;
     w.count = count;
-    w.have = have;
+    __builtin_memset(w.have, 0, sizeof(w.have));
+    w.have[0] = have;
     w.mark = FILECACHE_NO_MARK;
     return filecache_fault(e, pgoff, &w);
 }
@@ -935,15 +964,18 @@ static uint32_t holes_end(uint32_t recs, int *filled)
     uint32_t i, end;
 
     __builtin_memset(&h, 0, sizeof(h));
+    fc_run_init(&h.run, 12);
     h.count = 12;
     for (i = 0; i < h.count; i++) {
-        h.recs[i] = recs & (1u << i) ? &some : NULL;
-        h.phys[i] = recs & (1u << i) ? PAGE_SIZE : 0;
+        h.run.recs[i] = recs & (1u << i) ? &some : NULL;
+        h.run.phys[i] = recs & (1u << i) ? PAGE_SIZE : 0;
     }
     end = fc_holes_end(&h, 0);
     *filled = 1;
     for (i = 0; i < h.count; i++) {
-        *filled = *filled && h.phys[i] == (recs & (1u << i) ? PAGE_SIZE : i < end ? h.scrap : 0);
+        *filled = *filled && h.run.phys[i] == (recs & (1u << i) ? PAGE_SIZE
+                                               : i < end        ? h.scrap
+                                                                : 0);
     }
     if (h.scrap) {
         free_frame(h.scrap);
@@ -973,7 +1005,7 @@ static void row_ahead(void)
     static struct open_file ofd;
     static struct fd_entry e;
     uint32_t before = filecache_pages(), frames = (uint32_t)frame_free_count(), i, slept = waits;
-    struct filecache_window w = {1, 7, 3u << 2, 5};
+    struct filecache_window w = {1, 7, 5, {3u << 2}}, look = {0, 9, FILECACHE_NO_MARK, {0}};
     uintptr_t lent[7] = {0, 0, 0, 0, 0, 0, 0}, phys;
 
     ofd.vmnt = &mount;
@@ -985,7 +1017,8 @@ static void row_ahead(void)
           "a window over two pages in memory is one read, of five pages for the cache");
     check(ra_frames[2] == ra_frames[3] && ra_frames[2] != ra_frames[1],
           "and those two go to one frame");
-    check(filecache_present(&e, 0, 9) == 0xe6u && filecache_has(&e, 0, 9) == 0,
+    filecache_present(&e, &look);
+    check(look.have[0] == 0xe6u && filecache_has(&e, 0, 9) == 0,
           "the pages being read are told as such");
     check(filecache_marked(&e, 5) && !filecache_marked(&e, 5) && !filecache_marked(&e, 6),
           "the mark is told once, before the read ends, and of its page alone");
@@ -998,7 +1031,7 @@ static void row_ahead(void)
     }
     w.start = 8;
     w.count = 2;
-    w.have = 0;
+    w.have[0] = 0;
     w.mark = 8;
     filecache_ahead(&e, &w);
     ra_end(0);
@@ -1027,7 +1060,7 @@ static void row_fault_frames(void)
 {
     static struct open_file ofd;
     static struct fd_entry e;
-    struct filecache_window w = {0, 2, 0, 1};
+    struct filecache_window w = {0, 2, 1, {0}};
     uintptr_t held[FRAMES];
     uint32_t had, n = 0, flags;
     struct fc_page *p;
@@ -1039,12 +1072,12 @@ static void row_fault_frames(void)
     }
     flags = spin_lock_irqsave(&fc_lock);
     had = pages;
-    p = fc_new(1);
+    p = fc_new(FC_FOR_FAULT);
     check(p && pages == had, "a mapping's window gets a new page below the high watermark");
     if (p) {
         fc_free(p);
     }
-    p = fc_new(0);
+    p = fc_new(FC_FOR_READ);
     check(p && pages == had - 1u, "and a read's gets the oldest");
     if (p) {
         fc_free(p);
@@ -1053,8 +1086,11 @@ static void row_fault_frames(void)
         held[n++] = alloc_user_frame();
     }
     had = pages;
-    check(fc_new(0) == NULL && pages == had, "below the min watermark a read's gets none");
-    p = fc_new(1);
+    check(fc_new(FC_FOR_READ) == NULL && pages == had,
+          "below the min watermark a read's gets none");
+    check(fc_new(FC_FOR_AHEAD) == NULL && pages == had,
+          "nor one past the first pages of a mapping's window");
+    p = fc_new(FC_FOR_FAULT);
     check(p && pages == had, "and a mapping's a new one still");
     if (p) {
         fc_free(p);
@@ -1076,6 +1112,90 @@ static void row_fault_frames(void)
     }
     filecache_forget(&mount, &file_a);
     filecache_forget(&mount, &file_b);
+}
+
+/* The long window's file. */
+#define LONG_PAGES 80u
+static struct fake_file long_file = {12, 1, LONG_PAGES *PAGE_SIZE, 100};
+
+/** Start the reads of all of the long file but its page 34, page 60 marked, on
+ * a disk that answers at once: the pages the cache then has more. */
+static uint32_t long_ahead(const struct fd_entry *e)
+{
+    struct filecache_window w = {0, LONG_PAGES, 60, {0, 1u << 2}};
+    uint32_t before = filecache_pages();
+
+    ra_at_once = 1;
+    ra_runs = 0;
+    filecache_ahead(e, &w);
+    ra_at_once = 0;
+    return filecache_pages() - before;
+}
+
+/** A window of more than 32 pages: its reads, what it takes when the heap or
+ * the frames are short, and how long the disk and the memory let it be. */
+static void row_long_window(void)
+{
+    static struct open_file ofd;
+    static struct fd_entry e;
+    static struct block_device disk;
+    struct filecache_window look = {30, 40, FILECACHE_NO_MARK, {0}};
+    uint32_t frames = (uint32_t)frame_free_count(), n = 0, i, all = 1;
+    uintptr_t held[FRAMES];
+
+    ofd.vmnt = &mount;
+    ofd.vnode = &long_file;
+    ofd.fhandle = &long_file;
+    e.ofd = &ofd;
+    check(long_ahead(&e) == LONG_PAGES - 1u && ra_runs == 1 && ra_run[0][0] == 0 &&
+              ra_run[0][1] == LONG_PAGES,
+          "a long window is one read, over a page past its 32nd that the mapping has");
+    for (i = 0; i < LONG_PAGES; i++) {
+        all = all && reads_as(&long_file, i, RA_FILL) == (i != 34);
+    }
+    check(all && frame_free_count() == frames - (LONG_PAGES - 1u), "which brings every other");
+    filecache_present(&e, &look);
+    check(look.have[0] == ~(1u << 4) && look.have[1] == 0xFFu,
+          "a look at 40 pages tells each, and none past them");
+    check(filecache_marked(&e, 60), "the mark is where it was put");
+    filecache_forget(&mount, &long_file);
+
+    kheap_host_fail_in = 1;
+    check(long_ahead(&e) == LONG_PAGES - 1u && kheap_host_fail_in == 0 && ra_runs == 3 &&
+              ra_run[1][0] == 32 && ra_run[1][1] == 32 && ra_run[2][0] == 64 && ra_run[2][1] == 16,
+          "with no heap for its arrays it goes in reads of 32 pages");
+    filecache_forget(&mount, &long_file);
+
+    while (frame_free_count() > mem_wmark_min() + 40u) {
+        held[n++] = alloc_user_frame();
+    }
+    check(long_ahead(&e) == 41 && frame_free_count() == mem_wmark_min() - 1u,
+          "with memory short it ends where the free frames come to the min watermark");
+    filecache_forget(&mount, &long_file);
+    while (n) {
+        free_frame(held[--n]);
+    }
+
+    check(filecache_window_pages(&e) == 32, "a mount of no disk has windows of 32 pages");
+    mount.dev = &disk;
+    check(filecache_window_pages(&e) == 32, "as has a disk that asks for no more");
+    model_ahead = 4096;
+    check(filecache_window_pages(&e) == 32, "and one that does in a machine of little memory");
+    frames_more = 1600;
+    i = (uint32_t)(filecache_pages() + frame_free_count() - mem_wmark_min()) / 16u;
+    check(i > 100 && filecache_window_pages(&e) == i,
+          "it gets a sixteenth of the free and the cache's pages");
+    frames_more = 100000;
+    check(filecache_window_pages(&e) == 512 && fc_max_pages(&ofd, 1) == 512,
+          "and all it asks for where that is less, for a mapping and a read");
+    ofd.ra.twice = 1;
+    check(fc_max_pages(&ofd, 1) == 1024 && filecache_window_pages(&e) == 512,
+          "twice as much for a read after POSIX_FADV_SEQUENTIAL");
+    frames_more = 0;
+    model_ahead = BLOCK_AHEAD_SECTORS;
+    check(fc_max_pages(&ofd, 1) == 64, "which is 64 pages on any other disk");
+    mount.dev = NULL;
+    check(frame_free_count() == frames, "nothing is left over");
 }
 
 /** Have a fault wait for a page that another reader reads, which the refault
@@ -1887,6 +2007,7 @@ int main(void)
     row_holes();
     row_ahead();
     row_fault_frames();
+    row_long_window();
     row_fault_stalls();
     row_done_free();
     row_lock_run_fail();

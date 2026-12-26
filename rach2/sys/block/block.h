@@ -78,6 +78,10 @@ struct block_request;
  * commands. The request pool sends a volatile write to it in shorter pieces
  * while it has reads (request.c, `volatile_most`). */
 #define BLOCK_ONE_AT_A_TIME 0x800u
+/* The disk turns, or does not say that it has no platters, so that a request
+ * away from the last one costs its head a way: Linux's BLK_FEAT_ROTATIONAL. A
+ * window read ahead is longer there (`block_ahead_sectors`). */
+#define BLOCK_ROTATES       0x1000u
 
 /**
  * A sector-addressed storage device behind a small table of functions.
@@ -615,6 +619,17 @@ struct block_request {
  * `max_sectors` of the device under any partition views, capped at
  * `BLOCK_REQ_MAX_SECTORS`, or a page's worth when that is 0. */
 uint32_t block_max_sectors(block_device_t *device);
+
+/* The sectors a window read ahead takes on a disk that names nothing better,
+ * 128 KiB: Linux's VM_READAHEAD_PAGES (include/linux/pagemap.h:1375). */
+#define BLOCK_AHEAD_SECTORS 256u
+
+/** The sectors a window read ahead takes on `device`, as Linux's
+ * `blk_apply_bdi_limits` chooses them (block/blk-settings.c:63-86):
+ * BLOCK_AHEAD_SECTORS, or on a disk that turns (BLOCK_ROTATES) twice the most
+ * that one request moves, when that is more. No driver here learns the size a
+ * disk names as its best, which Linux takes twice of on any disk. */
+uint32_t block_ahead_sectors(block_device_t *device);
 
 /**
  * Transfer `count` whole sectors, sleeping the caller when the device does.

@@ -8632,8 +8632,8 @@ long sys_readahead(isr_params_t *params)
 /**
  * The advice a description keeps sets its readahead (`ofd->ra`), as Linux's
  * `generic_fadvise` sets `f_ra.ra_pages` and FMODE_RANDOM (mm/fadvise.c:
- * 76-98): POSIX_FADV_NORMAL the default window and no RANDOM, RANDOM a read
- * of what is asked alone, and SEQUENTIAL twice the default window and no
+ * 76-98): POSIX_FADV_NORMAL the disk's window and no RANDOM, RANDOM a read
+ * of what is asked alone, and SEQUENTIAL twice the disk's window and no
  * RANDOM. WILLNEED queues the range's reads and DONTNEED drops its pages
  * from the file page cache (`filecache_willneed`, `filecache_dontneed`);
  * NOREUSE changes nothing, as on Linux, whose flag only its page ageing
@@ -8669,14 +8669,14 @@ long ksys_fadvise64(int fd, long long offset, long long len, uint32_t advice)
     }
     switch (advice) {
     case POSIX_FADV_NORMAL_:
-        ofd->ra.ra_pages = 0;
+        ofd->ra.twice = 0;
         ofd->ra.random = 0;
         break;
     case POSIX_FADV_RANDOM_:
         ofd->ra.random = 1;
         break;
     case POSIX_FADV_SEQUENTIAL_:
-        ofd->ra.ra_pages = 2u * FILE_RA_PAGES;
+        ofd->ra.twice = 1;
         ofd->ra.random = 0;
         break;
     case POSIX_FADV_WILLNEED_:

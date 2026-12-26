@@ -141,21 +141,16 @@ struct vfs_name;
  * ahead is the `size` pages from `start`, and the reader's arrival at the
  * first of its last `async_size` pages, which carries the cache's mark,
  * starts the next window without waiting for it. Zero at the open but for
- * `prev_pos`. `ra_pages` and `random` are words that fadvise64 stores without
+ * `prev_pos`. `twice` and `random` are words that fadvise64 stores without
  * the description's lock, as Linux's `generic_fadvise` does.
  */
-/* The pages of the default readahead window: Linux's VM_READAHEAD_PAGES,
- * 128 KiB (include/linux/pagemap.h:1375), which `bdi_init` gives every
- * device (mm/backing-dev.c:1037). */
-#define FILE_RA_PAGES 32u
-
 struct file_ra_state {
     uint32_t start;      /* the first page of the last window */
     uint32_t size;       /* its pages */
     uint32_t async_size; /* the pages at its end that start the next one */
-    /* The most pages a window takes: 0 for FILE_RA_PAGES, and twice that
-     * after POSIX_FADV_SEQUENTIAL. */
-    uint32_t ra_pages;
+    /* 1 after POSIX_FADV_SEQUENTIAL: the most pages a window takes are twice
+     * the device's (`block_ahead_sectors`), as Linux doubles `ra_pages`. */
+    uint32_t twice;
     /* The byte after the last one a read took, all ones at the open, as
      * Linux's `file_ra_state_init` sets it (mm/readahead.c:138-142). */
     uint64_t prev_pos;

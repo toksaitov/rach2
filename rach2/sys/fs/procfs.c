@@ -8315,18 +8315,38 @@ static void ap_loopattr(struct procfs_text *t, int key, const char *name)
     }
 }
 
+/** Render the attribute `name` of a queue that differs between disks, from the
+ * disk's `row`: 1, or 0 with nothing written for any other name. */
+static int ap_queueattr(struct procfs_text *t, const struct devfs_disk_row *row, const char *name)
+{
+    if (same_word(name, "discard_max_bytes")) {
+        ap_u64(t, row->discard_bytes);
+    } else if (same_word(name, "discard_granularity")) {
+        ap_u32(t, row->discard_bytes != 0 ? (uint32_t)BLOCK_SECTOR_SIZE : 0u);
+    } else if (same_word(name, "max_sectors_kb")) {
+        ap_u32(t, row->request_sectors / 2u);
+    } else if (same_word(name, "read_ahead_kb")) {
+        ap_u32(t, row->ahead_sectors / 2u);
+    } else if (same_word(name, "rotational")) {
+        ap_u32(t, (uint32_t)row->rotates);
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
 /**
  * Render the attribute `attr` of the /sys directory `node` of the disk node
  * `key`, as Linux's files of the same names give it for lsblk and the
  * programs like it: a disk's or a partition's numbers, size in 512-byte
  * sectors, first sector and number, a disk's range of minor numbers and
- * whether it is a removable stick, its uevent; its queue's sizes, a transfer
- * of at most 128 KiB, the discard its device takes, in 512-byte pieces, and
- * no scheduler; its device's model,
- * serial number and vendor, "USB" or "ATA"; and a loop device's `loop`
- * attributes (`ap_loopattr`). Another attribute of a disk, a partition or
- * a queue is 0, and a device's revision is empty. -ENOENT for no such
- * attribute or disk node.
+ * whether it is a removable stick, its uevent; its queue's sizes, the most
+ * one request moves and a file has read ahead, whether the disk turns, the
+ * discard its device takes, in 512-byte pieces, and no scheduler; its device's
+ * model, serial number and vendor, "USB" or "ATA"; and a loop device's `loop`
+ * attributes (`ap_loopattr`). Another attribute of a disk, a partition or a
+ * queue is 0, and a device's revision is empty. -ENOENT for no such attribute
+ * or disk node.
  */
 static int procfs_gen_blockattr(struct procfs_text *t, int node, int key, int attr)
 {
@@ -8366,20 +8386,13 @@ static int procfs_gen_blockattr(struct procfs_text *t, int node, int key, int at
                                               : "");
     } else if (node == SYSFS_BLOCK_LOOP) {
         ap_loopattr(t, key, name);
-    } else if (same_word(name, "discard_max_bytes")) {
-        ap_u64(t, row.discard_bytes);
-    } else if (same_word(name, "discard_granularity")) {
-        ap_u32(t, row.discard_bytes != 0 ? (uint32_t)BLOCK_SECTOR_SIZE : 0u);
-    } else {
+    } else if (!ap_queueattr(t, &row, name)) {
         static const char *const fixed[][2] = {{"range", "16"},
                                                {"ext_range", "256"},
                                                {"capability", "50"},
                                                {"scheduler", "[none]"},
                                                {"zoned", "none"},
-                                               {"max_sectors_kb", "128"},
                                                {"nr_requests", "4"},
-                                               {"read_ahead_kb", "128"},
-                                               {"rotational", "1"},
                                                {"hw_sector_size", "512"},
                                                {"logical_block_size", "512"},
                                                {"physical_block_size", "512"},

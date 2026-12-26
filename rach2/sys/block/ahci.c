@@ -568,6 +568,10 @@ static volatile uint8_t ahci_reset_fis[32][AHCI_RECV_FIS_SIZE] __attribute__((al
 #define ATA_ID_QUEUE_DEPTH 75
 #define ATA_ID_SATA_CAP    76
 #define ATA_ID_SATA_NCQ    0x0100u
+/* The word with the turns a minute, 1 for a disk that has no platters and 0 for
+ * one that does not say (ACS-3, 7.12.7.93). */
+#define ATA_ID_ROTATION    217
+#define ATA_ROTATION_NONE  1u
 
 /* The slot of a command that runs alone, its 5-dword H2D FIS, and the PRDT
    offset (after CFIS 64 + ACMD 16 + reserved 48) inside the command table. */
@@ -3888,7 +3892,8 @@ int ahci_init(void)
         d->dev.sector_size = BLOCK_SECTOR_SIZE;
         d->dev.sector_count = d->sectors;
         d->dev.max_sectors = d->polled_pages * BLOCK_REQ_SECTORS;
-        d->dev.flags = BLOCK_FAULT_SAFE | BLOCK_POLLABLE | BLOCK_WRITE_THROUGH;
+        d->dev.flags = BLOCK_FAULT_SAFE | BLOCK_POLLABLE | BLOCK_WRITE_THROUGH |
+                       (ahci_idbuf[ATA_ID_ROTATION] == ATA_ROTATION_NONE ? 0u : BLOCK_ROTATES);
         d->dev.unflushed = 0;
         d->dev.read = ahci_read;
         d->dev.write = ahci_write;

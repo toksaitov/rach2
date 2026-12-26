@@ -1335,9 +1335,17 @@ int filecache_marked(const struct fd_entry *e, uint32_t pgoff)
 }
 
 /** Have no page. */
-uint32_t filecache_present(const struct fd_entry *e, uint32_t first, uint32_t count)
+void filecache_present(const struct fd_entry *e, struct filecache_window *w)
 {
-    return filecache_has(e, first, count);
+    (void)e;
+    (void)w;
+}
+
+/** A window of 32 pages. */
+uint32_t filecache_window_pages(const struct fd_entry *e)
+{
+    (void)e;
+    return 32;
 }
 
 /** Not reached, since no page is marked. */

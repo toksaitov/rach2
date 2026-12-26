@@ -571,7 +571,10 @@ size, 512, as an int.
 .It Dv BLKROGET , BLKRAGET , BLKFRAGET , BLKBSZGET
 Request 0x125e writes, as an int, 1 for a loop device attached read-only
 and 0 otherwise.
-Requests 0x1263 and 0x1265 write a read-ahead of 256 sectors, as a long,
+Requests 0x1263 and 0x1265 write, as a long, the sectors that a file on the
+disk has read ahead, 256 or, on a disk that turns, twice what one request
+moves
+.Pq Pa read_ahead_kb No in Xr sysfs 5 ,
 and are
 .Er EINVAL
 for a null

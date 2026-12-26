@@ -130,6 +130,15 @@ uint32_t block_max_sectors(block_device_t *device)
                                                        : device->max_sectors;
 }
 
+uint32_t block_ahead_sectors(block_device_t *device)
+{
+    uint32_t twice = 2u * block_max_sectors(device);
+
+    return (block_flags(device) & BLOCK_ROTATES) && twice > BLOCK_AHEAD_SECTORS
+               ? twice
+               : BLOCK_AHEAD_SECTORS;
+}
+
 /** Pass a flush to the backing device; installed only when it has one. */
 static int block_partition_flush(block_device_t *device, struct block_request *request)
 {

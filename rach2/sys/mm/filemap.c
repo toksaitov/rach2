@@ -1419,11 +1419,12 @@ static uint32_t disk_adopt_run(struct filemap *m, uint32_t first, uint32_t which
     return shmem_adopt_run(m->sh, first, which, phys);
 }
 
-/* Linux's mmap read-around: the pages a fault that finds its page absent
- * reads, its own among them, from half of them before it, the default
- * readahead window of 128 KiB (VM_READAHEAD_PAGES,
- * include/linux/pagemap.h:1375), while the file's misses stay at most
- * MMAP_LOTSAMISS (do_sync_mmap_readahead, mm/filemap.c:3092, 3187-3203). */
+/* The pages a fault reads into frames of its own at most, its page among them,
+ * from half of them before it (`disk_run_fetch`): the default readahead window
+ * of 128 KiB (VM_READAHEAD_PAGES, include/linux/pagemap.h:1375). The window it
+ * has the cache read is as long or longer (`filecache_window_pages`). Both are
+ * read only while the file's misses stay at most MMAP_LOTSAMISS
+ * (do_sync_mmap_readahead, mm/filemap.c:3092, 3187-3203). */
 #define DISK_AROUND      32u
 #define DISK_LOTS_MISSED 100u
 #define DISK_MISSES_MOST (DISK_LOTS_MISSED * 10u)
@@ -1484,55 +1485,57 @@ static int disk_page_find(struct filemap *m, uint32_t pgoff, uintptr_t *phys)
     return *phys ? 0 : -ENOMEM;
 }
 
-/** The pages `first + i`, for `i` below DISK_AROUND, of the disk file of `m`
- * that are resident, a bit each. Under the file's lock. */
-static uint32_t disk_resident(const struct filemap *m, uint32_t first)
-{
-    uint32_t i, have = 0;
-
-    for (i = 0; i < DISK_AROUND; i++) {
-        have |= shmem_resident(m->sh, first + i) ? 1u << i : 0;
-    }
-    return have;
-}
-
-/** The pages from `start` to the end of the disk file of `m`, at most
- * DISK_AROUND, as `disk_page_find` has just read its size. */
-static uint32_t disk_left(const struct filemap *m, uint32_t start)
+/** The pages from `start` to the end of the disk file of `m`, at most `most`,
+ * as `disk_page_find` has just read its size. */
+static uint32_t disk_left(const struct filemap *m, uint32_t start, uint32_t most)
 {
     uint64_t pages = (m->sh->size + PAGE_SIZE - 1) / PAGE_SIZE;
 
     if (start >= pages) {
         return 0;
     }
-    return pages - start < DISK_AROUND ? (uint32_t)(pages - start) : DISK_AROUND;
+    return pages - start < most ? (uint32_t)(pages - start) : most;
+}
+
+/** Set the window `*w` to the pages from `start` on of the disk file of `m`, at
+ * most `most` and up to the file's end, with the resident ones in `w->have` and
+ * no mark. Under the file's lock. */
+static void disk_window_from(const struct filemap *m, uint32_t start, uint32_t most,
+                             struct filecache_window *w)
+{
+    uint32_t i;
+
+    k_memset(w, 0, sizeof(*w));
+    w->start = start;
+    w->count = disk_left(m, start, most);
+    w->mark = FILECACHE_NO_MARK;
+    for (i = 0; i < w->count; i++) {
+        w->have[i / 32u] |= shmem_resident(m->sh, start + i) ? 1u << (i % 32u) : 0;
+    }
 }
 
 /** The first page of the window `*w` from its page `i` on that it reads, for
  * the mark, or FILECACHE_NO_MARK. */
 static uint32_t disk_mark(const struct filecache_window *w, uint32_t i)
 {
-    while (i < w->count && (w->have & (1u << i))) {
+    while (i < w->count && filecache_window_has(w, i)) {
         i++;
     }
     return i < w->count ? w->start + i : FILECACHE_NO_MARK;
 }
 
 /** Set the window `*w`, which is of page `pgoff` of the disk file of `m` alone,
- * to the pages round it, at most DISK_AROUND and from half of them before it,
- * up to the first in memory on either side, with the first page of its last
- * quarter for the mark unless the region is a program's `text`. Under the
- * file's lock. */
-static void disk_around(const struct filemap *m, uint32_t pgoff, int text,
+ * to the pages round it, at most `most` and from half of them before it, up to
+ * the first in memory on either side, with the first page of its last quarter
+ * for the mark unless the region is a program's `text`. Under the file's
+ * lock. */
+static void disk_around(const struct filemap *m, uint32_t pgoff, uint32_t most, int text,
                         struct filecache_window *w)
 {
-    uint32_t most;
-
-    while (w->start != 0 && pgoff - w->start < DISK_AROUND / 2u &&
-           !shmem_resident(m->sh, w->start - 1u)) {
+    while (w->start != 0 && pgoff - w->start < most / 2u && !shmem_resident(m->sh, w->start - 1u)) {
         w->start--;
     }
-    most = disk_left(m, w->start);
+    most = disk_left(m, w->start, most);
     w->count = pgoff - w->start + 1u;
     while (w->count < most && !shmem_resident(m->sh, w->start + w->count)) {
         w->count++;
@@ -1559,11 +1562,12 @@ static int disk_reads_round(const struct filemap *m)
 /**
  * Set `*w` to the pages of the disk file of `m` to read for a fault that
  * found page `pgoff` absent in a region of protection `prot`, as Linux's
- * do_sync_mmap_readahead chooses them (mm/filemap.c): the read-around window
+ * do_sync_mmap_readahead chooses them (mm/filemap.c), as many as the file's
+ * disk asks for (`filecache_window_pages`): the read-around window
  * (`disk_around`), whose mark has a fault that comes so far start the next; the
- * DISK_AROUND pages from `pgoff` on, whose second half is marked so, in a
- * region read in order (VM_PROT_SEQREAD); and the page alone in one read at
- * random (VM_PROT_RANDREAD) or where the pages round it are not to be read
+ * pages from `pgoff` on, whose second half is marked so, in a region read in
+ * order (VM_PROT_SEQREAD); and the page alone in one read at random
+ * (VM_PROT_RANDREAD) or where the pages round it are not to be read
  * (`disk_reads_round`). A program's text is not read in order, and its window
  * has no mark. Linux's read-around window goes on past the pages it finds in
  * memory. Here it ends there: most of a file read at random is in memory, the
@@ -1575,19 +1579,20 @@ static int disk_reads_round(const struct filemap *m)
 static int disk_window(const struct filemap *m, uint32_t pgoff, uint32_t prot,
                        struct filecache_window *w)
 {
+    uint32_t most;
+
     if (!filecache_keeps(m->real)) {
         return 0;
     }
-    w->start = pgoff;
-    w->count = 1;
-    w->have = 0;
-    w->mark = FILECACHE_NO_MARK;
+    most = filecache_window_pages(m->real);
     if ((prot & VM_PROT_SEQREAD) && current_proc->reads_alone == 0) {
-        w->count = disk_left(m, pgoff);
-        w->have = disk_resident(m, pgoff);
-        w->mark = disk_mark(w, DISK_AROUND / 2u);
-    } else if (!disk_random(prot) && disk_reads_round(m)) {
-        disk_around(m, pgoff, (prot & VM_PROT_EXEC) != 0, w);
+        disk_window_from(m, pgoff, most, w);
+        w->mark = disk_mark(w, most / 2u);
+        return 1;
+    }
+    disk_window_from(m, pgoff, 1u, w);
+    if (!disk_random(prot) && disk_reads_round(m)) {
+        disk_around(m, pgoff, most, (prot & VM_PROT_EXEC) != 0, w);
     }
     return 1;
 }
@@ -1596,22 +1601,23 @@ static int disk_window(const struct filemap *m, uint32_t pgoff, uint32_t prot,
  * Set `*w` to the window that a fault of page `pgoff` of the disk file of `m`,
  * which has a window's mark, starts for the pages to come, as Linux's
  * page_cache_async_ra goes on from the first page missing after the marked one
- * (mm/readahead.c): DISK_AROUND pages, cut at the file's end, the first that is
- * read marked in its turn. 0 when none is missing among the DISK_AROUND pages
- * after `pgoff` or the file ends there. The caller is as `disk_window`'s.
+ * (mm/readahead.c): as many pages as `disk_window` takes, cut at the file's
+ * end, the first that is read marked in its turn. 0 when none is missing among
+ * so many pages after `pgoff` or the file ends there. The caller is as
+ * `disk_window`'s.
  */
 static int disk_next_window(const struct filemap *m, uint32_t pgoff, struct filecache_window *w)
 {
-    w->start = pgoff + 1u;
-    w->count = disk_left(m, w->start);
-    w->have = disk_resident(m, w->start) | filecache_present(m->real, w->start, DISK_AROUND);
-    w->mark = disk_mark(w, 0);
-    if (w->mark == FILECACHE_NO_MARK) {
+    uint32_t most = filecache_window_pages(m->real), first;
+
+    disk_window_from(m, pgoff + 1u, most, w);
+    filecache_present(m->real, w);
+    first = disk_mark(w, 0);
+    if (first == FILECACHE_NO_MARK) {
         return 0;
     }
-    w->start = w->mark;
-    w->count = disk_left(m, w->start);
-    w->have = disk_resident(m, w->start);
+    disk_window_from(m, first, most, w);
+    w->mark = first;
     return 1;
 }
 

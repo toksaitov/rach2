@@ -690,8 +690,10 @@ the mappings below it in the range advised first, as on Linux.
 .Dv MADV_RANDOM
 (1) say how the range will be read, as on Linux.
 A fault that has to read a page of a disk file reads the pages round it
-too; in a range marked with the first it reads the pages from its own on,
-up to 128 KiB, and in one marked with the second its own page alone.
+too, as many as
+.Xr readahead 2
+gives for a window; in a range marked with the first it reads the pages from
+its own on, and in one marked with the second its own page alone.
 Each clears the other's mark, and
 .Dv MADV_NORMAL
 (0) clears both;

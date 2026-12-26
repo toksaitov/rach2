@@ -52,16 +52,36 @@ uint32_t filecache_has(const struct fd_entry *e, uint32_t first, uint32_t count)
 /* No page to mark. */
 #define FILECACHE_NO_MARK 0xFFFFFFFFu
 
+/* The most pages a window takes on any device: 2 MiB, twice the longest request
+ * (`block_ahead_sectors`). */
+#define FILECACHE_WINDOW_MOST 512u
+
 /* The pages a mapping of a file has the cache read at once: `start` to
- * `start + count - 1`, at most 32, but those whose bit of `have`, from `start`
- * on, says that the mapping has them. `mark` is the page whose fault is to
- * start the next window, Linux's PG_readahead, or FILECACHE_NO_MARK. */
+ * `start + count - 1`, but those that `have` has the bit of, page `start + i`
+ * bit `i % 32` of word `i / 32`, since the mapping has them; a bit past `count`
+ * says nothing. `mark` is the page whose fault is to start the next window,
+ * Linux's PG_readahead, or FILECACHE_NO_MARK. */
 struct filecache_window {
     uint32_t start;
-    uint32_t count;
-    uint32_t have;
+    uint32_t count; /* at most FILECACHE_WINDOW_MOST */
     uint32_t mark;
+    uint32_t have[FILECACHE_WINDOW_MOST / 32u];
 };
+
+/** Whether the mapping has page `i` of the window `*w`. */
+static __inline__ int filecache_window_has(const struct filecache_window *w, uint32_t i)
+{
+    return (int)(w->have[i / 32u] >> (i % 32u) & 1u);
+}
+
+/**
+ * The pages a window of a mapping of the file `e` is open on takes now: what
+ * the disk the file is on asks for (`block_ahead_sectors`), 32 on one that does
+ * not turn, and past 32 at most a sixteenth of the pages that are free or the
+ * cache's, so that the windows of a few readers do not push each other's pages
+ * out before they are used. Linux has no such bound.
+ */
+uint32_t filecache_window_pages(const struct fd_entry *e);
 
 /**
  * Have page `pgoff` of the file `e` is open on read for a fault of a mapping
@@ -88,10 +108,9 @@ int filecache_fault(const struct fd_entry *e, uint32_t pgoff, const struct filec
  * next window. May sleep, as it asks the file its size. */
 int filecache_marked(const struct fd_entry *e, uint32_t pgoff);
 
-/** The pages `first + i`, for `i` below `count`, at most 32, of the file `e` is
- * open on that the cache has or is reading, a bit each. May sleep, as
- * `filecache_marked` may. */
-uint32_t filecache_present(const struct fd_entry *e, uint32_t first, uint32_t count);
+/** Add to `w->have` the pages of the window `*w` of the file `e` is open on
+ * that the cache has or is reading. May sleep, as `filecache_marked` may. */
+void filecache_present(const struct fd_entry *e, struct filecache_window *w);
 
 /** Start the reads of the pages of `*w` that the cache lacks, as
  * `filecache_fault` does, and wait for none, as Linux's

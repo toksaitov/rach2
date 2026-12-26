@@ -392,6 +392,10 @@ static void readahead_requests(struct disk *d)
           "BLKRAGET gives the read-ahead");
     check(dev_ioctl(&e, 0x1265u, (uintptr_t)&files) == 0 && files == 256,
           "BLKFRAGET gives the read-ahead");
+    raw_window_of(e.dev)->part.device.flags |= BLOCK_ROTATES;
+    check(dev_ioctl(&e, 0x1263u, (uintptr_t)&device) == 0 && device == 4096,
+          "a longer one of a disk that turns");
+    raw_window_of(e.dev)->part.device.flags &= ~BLOCK_ROTATES;
     check(dev_ioctl(&e, 0x1263u, 0) == -EINVAL && dev_ioctl(&e, 0x1265u, 0) == -EINVAL,
           "the read-ahead into a null pointer is EINVAL");
     disk_node_count = node;
@@ -1220,6 +1224,18 @@ uint32_t block_max_sectors(block_device_t *dev)
 {
     (void)dev;
     return writing ? 8u : (uint32_t)unexpected();
+}
+
+/** The flags of a block device that is no view. */
+uint32_t block_flags(block_device_t *dev)
+{
+    return dev->flags;
+}
+
+/** The window of a disk that does not turn, or of the model's when it does. */
+uint32_t block_ahead_sectors(block_device_t *dev)
+{
+    return block_flags(dev) & BLOCK_ROTATES ? 4096u : BLOCK_AHEAD_SECTORS;
 }
 
 /** Cut a view as the block layer does, for the rows that publish a window. */

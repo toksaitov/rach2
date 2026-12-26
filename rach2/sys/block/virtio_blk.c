@@ -1687,8 +1687,10 @@ static void vblk_disk_init(struct vblk *vb, const uint8_t *cfg)
     }
     vb->bdev.sector_size = BLOCK_SECTOR_SIZE;
     vb->bdev.sector_count = vblk_le(cfg + VBLK_CFG_CAPACITY, 8);
-    vb->bdev.flags = BLOCK_FAULT_SAFE | BLOCK_POLLABLE | (vb->cache ? BLOCK_WRITE_THROUGH : 0u) |
-                     (vb->ro ? BLOCK_READ_ONLY : 0u);
+    /* The device has no word for a disk that turns, and Linux takes each for
+     * one (virtblk_probe, drivers/block/virtio_blk.c). */
+    vb->bdev.flags = BLOCK_FAULT_SAFE | BLOCK_POLLABLE | BLOCK_ROTATES |
+                     (vb->cache ? BLOCK_WRITE_THROUGH : 0u) | (vb->ro ? BLOCK_READ_ONLY : 0u);
     vb->bdev.read = vblk_read;
     vb->bdev.write = vblk_write;
     vb->bdev.flush = vb->cache ? vblk_flush_submit : 0;

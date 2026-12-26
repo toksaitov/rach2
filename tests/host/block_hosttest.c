@@ -179,6 +179,16 @@ int main(void)
     block_partition_init(&part, &backing, 100u, 200u);
     CHECK(part.device.sector_count == 200u);
 
+    backing.max_sectors = 2048u;
+    CHECK(block_ahead_sectors(&part.device) == 256u);
+    backing.flags |= BLOCK_ROTATES;
+    CHECK(block_ahead_sectors(&part.device) == 4096u && block_ahead_sectors(&backing) == 4096u);
+    backing.max_sectors = 1u << 20;
+    CHECK(block_ahead_sectors(&part.device) == 4096u);
+    backing.max_sectors = 0;
+    CHECK(block_ahead_sectors(&part.device) == 256u);
+    backing.flags &= ~BLOCK_ROTATES;
+
     backing_reads = 0;
     CHECK(part.device.read(&part.device, 10u, 5u, buf) == 0);
     CHECK(backing_reads == 1u && last_lba == 110u && last_count == 5u);

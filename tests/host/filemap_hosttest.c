@@ -1050,10 +1050,23 @@ int filecache_marked(const struct fd_entry *e, uint32_t pgoff)
     return 1;
 }
 
-/** The pages the row says the cache has, and those it is reading. */
-uint32_t filecache_present(const struct fd_entry *e, uint32_t first, uint32_t count)
+/* The pages of a window of the model file's disk. */
+static uint32_t model_window = 32;
+
+/** The window of the model file's disk: `model_window`. */
+uint32_t filecache_window_pages(const struct fd_entry *e)
 {
-    return first < 32u ? filecache_has(e, first, count) : 0;
+    (void)e;
+    return model_window;
+}
+
+/** Add the pages the row says the cache has, and those it is reading, all
+ * among the file's first 32. */
+void filecache_present(const struct fd_entry *e, struct filecache_window *w)
+{
+    if (w->start < 32u && w->count != 0) {
+        w->have[0] |= filecache_has(e, w->start, w->count < 32u ? w->count : 32u);
+    }
 }
 
 /** Note the window started ahead, for which no file's lock may be held. */
@@ -2108,7 +2121,7 @@ static void fault_wait_rows(struct vm_file *f, struct dshare *ds)
           "a fault whose page the cache lacked is major, and waits once");
     check(reads == 0 && adopts == 1 && file_locked == 0 && ds->misses == misses + 1,
           "reads nothing itself, puts the cache's frame in the file's pages and counts a miss");
-    check(fault_was.start == 0 && fault_was.count == 2 && fault_was.have == 0 &&
+    check(fault_was.start == 0 && fault_was.count == 2 && fault_was.have[0] == 0 &&
               fault_was.mark == FILECACHE_NO_MARK,
           "its window is the pages around, cut at the file's end, past which no mark leads");
     check(f->share(f, 1, &phys, 0) == 0 && cache_faults == 1 && ds->misses == misses,
@@ -2847,18 +2860,19 @@ static void run_failure_rows(void)
           "a fault waits for the answers that come after the call");
 }
 
-/** Whether the last window a fault had the cache read is the `count` pages from
- * `start`, without those of `have`, with `mark` marked. */
+/** Whether the window `*w` is the `count` pages from `start`, at most 64,
+ * without those of `have`, with `mark` marked. */
 static int window_is(const struct filecache_window *w, uint32_t start, uint32_t count,
-                     uint32_t have, uint32_t mark)
+                     uint64_t have, uint32_t mark)
 {
-    return w->start == start && w->count == count && w->have == have && w->mark == mark;
+    return w->start == start && w->count == count && w->have[0] == (uint32_t)have &&
+           w->have[1] == (uint32_t)(have >> 32) && w->mark == mark;
 }
 
 /** Fault page RUN_PAGE of the run's file in a region of protection `prot`, the
  * cache's read giving it nothing: whether the window it asked for was
  * `window_is`'s. */
-static int window_was(uint32_t prot, uint32_t start, uint32_t count, uint32_t have, uint32_t mark)
+static int window_was(uint32_t prot, uint32_t start, uint32_t count, uint64_t have, uint32_t mark)
 {
     uintptr_t phys;
 
@@ -2976,6 +2990,29 @@ static void ahead_rows(void)
     model_mark = FILECACHE_NO_MARK;
 }
 
+/** The windows of a disk that asks for 40 pages. */
+static void long_window_rows(void)
+{
+    model_window = 40;
+    run_file(MANY_PAGES, 0, 0);
+    check(window_was(0, 0, 40, 0, 30),
+          "a longer window is round the fault's page too, its last quarter's first page marked");
+    run_file(MANY_PAGES, 42, 43);
+    many_page[34] = many_page[42];
+    check(window_was(0, 0, 34, 0, 25), "and ends in front of a page in memory past the 32nd");
+    many_page[34] = 0;
+    run_file(MANY_PAGES, 42, 43);
+    check(ahead_once(6, 0) == 1 && window_is(&ahead_was, 7, 40, (uint64_t)1 << 35, 7),
+          "the next is as long, and goes over a page in memory past its 32nd");
+    run_file(MANY_PAGES, 0, 43);
+    check(ahead_once(4, 0) == 1 && window_is(&ahead_was, 43, 5, 0, 43),
+          "and begins past as many in memory");
+    run_file(MANY_PAGES, 0, 0);
+    check(window_was(VM_PROT_SEQREAD, RUN_PAGE, 28, 0, RUN_PAGE + 20u),
+          "a region read in order has its second half marked");
+    model_window = 32;
+}
+
 /** Reclaim's try of the lock of the file of `read_map`, which its holder has
  * and gives back after `turns_of` turns of the wait, or never with 0. */
 static int try_held(uint32_t turns_of)
@@ -3015,6 +3052,7 @@ static void run_rows(void)
     many = 1;
     window_rows();
     ahead_rows();
+    long_window_rows();
     try_rows();
     run_window_rows();
     run_frame_rows();

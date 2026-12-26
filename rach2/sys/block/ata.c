@@ -169,8 +169,12 @@
 #define ATA_BM_SECONDARY      8
 #define ATA_PROGIF_BUS_MASTER 0x80
 
-/* IDENTIFY word 49 bit 8: the drive does DMA. */
-#define ATA_ID_CAP_DMA 0x0100u
+/* IDENTIFY word 49 bit 8: the drive does DMA; and the word with its turns a
+ * minute, 1 for a drive that has no platters and 0 for one that does not say
+ * (ACS-3, 7.12.7.93). */
+#define ATA_ID_CAP_DMA    0x0100u
+#define ATA_ID_ROTATION   217
+#define ATA_ROTATION_NONE 1u
 
 /* A physical region descriptor: the bounce buffer's address, the byte
    count, 0 meaning 64 KiB, and the end flag. One describes a request. */
@@ -1671,7 +1675,9 @@ int ata_init(void)
                      !kcmdline_has("rach2.atapio");
             d->dev.sector_size = BLOCK_SECTOR_SIZE;
             d->dev.sector_count = d->sectors;
-            d->dev.flags = BLOCK_FAULT_SAFE;
+            d->dev.flags =
+                BLOCK_FAULT_SAFE |
+                (identify[c * 2 + s][ATA_ID_ROTATION] == ATA_ROTATION_NONE ? 0u : BLOCK_ROTATES);
             d->dev.max_sectors = BLOCK_REQ_MAX_SECTORS;
             d->dev.read = ata_read;
             d->dev.write = ata_write;

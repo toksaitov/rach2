@@ -1507,6 +1507,7 @@ static void fixed_disk_rows(void)
     dev.fixed = 1;
     CHECK("a hard disk is taken", msc_attach(0, 1, 0, EP_IN, EP_OUT) == 0);
     CHECK("and comes up", run_until_settled(200));
+    CHECK("as one that turns", (msc_block_device(0)->flags & BLOCK_ROTATES) != 0);
     CHECK("a write to it answered with a changed medium is sent again",
           write_after(0, 3, 0x5A, 1, 0x28) == 0 && dev.medium[3 * SECTOR] == 0x5A && drops == 0);
     CHECK("and one after a write not flushed fails",
@@ -2322,6 +2323,7 @@ int main(void)
     CHECK("and no write protection", (msc_block_device(0)->flags & BLOCK_READ_ONLY) == 0);
     CHECK("and it is not fault-safe, since it sleeps its caller",
           (msc_block_device(0)->flags & BLOCK_FAULT_SAFE) == 0);
+    CHECK("nor a disk that turns", (msc_block_device(0)->flags & BLOCK_ROTATES) == 0);
 
     /* A read of one page, and a write of one sector read back. */
     {
