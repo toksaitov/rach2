@@ -25,11 +25,15 @@
  * runs, its argument's inner blanks kept; one whose interpreter's name runs
  * past 256 bytes is ENOEXEC; one that names its interpreter by a relative path
  * runs it from the working directory, and is ENOENT in a directory where that
- * path leads nowhere; five scripts, each the interpreter of the one before,
- * run the program with every path in order, named by the first script; six, or
- * a script that names itself, are ELOOP. An ELF program whose PT_INTERP is a
- * relative path has it from the working directory too, and one whose
- * interpreter is shorter than an ELF header is EIO.
+ * path leads nowhere. The interpreter is given the script's path as the exec
+ * passed it, or /dev/fd/N and what follows for a descriptor of execveat's,
+ * which is ENOENT when the exec closes it. A set-user-ID root interpreter
+ * runs with effective uid 0 and AT_SECURE, but under no_new_privs, and a
+ * script's own bits give nothing. Five scripts, each the interpreter of the
+ * one before, run the program with every path in order, named by the first
+ * script; six, or a script that names itself, are ELOOP. An ELF program whose
+ * PT_INTERP is a relative path has it from the working directory too, and one
+ * whose interpreter is shorter than an ELF header is EIO.
  *
  * Namespaces and isolation: unshare(CLONE_NEWCGROUP) gives a new
  * /proc/self/ns/cgroup and setns returns to the first; a clone with the flag
@@ -64,6 +68,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/personality.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -129,6 +134,9 @@
 #define SELF_SCRIPT  "/tmp/isomusl.self"
 #define CWD_SCRIPT   "/tmp/isomusl.cwd"
 #define CWD_ELF      "/tmp/isomusl.elf"
+#define PATH_NAME    "isomusl.path"
+#define PATH_SCRIPT  "/tmp/" PATH_NAME
+#define SETID_SCRIPT "/tmp/isomusl.setid"
 #define SCRIPT_STEM  "/tmp/isomusl.s"
 #define SCRIPTS      6
 #define LONG_ARG     "long arg  kept"
@@ -171,6 +179,8 @@ enum {
     SHEBANG_LONG,
     SHEBANG_CUT,
     SHEBANG_CWD,
+    SHEBANG_PATH,
+    SHEBANG_SETID,
     SHEBANG_NESTED,
     SHEBANG_LOOP,
     INTERP_CWD,
@@ -208,6 +218,8 @@ static const struct {
     {"shebang-long", "a #! line of 200 bytes did not run with its argument"},
     {"shebang-cut", "a #! line whose interpreter's name passes 256 bytes was not ENOEXEC"},
     {"shebang-cwd", "a #! line did not take a relative interpreter from the working directory"},
+    {"shebang-path", "a script's path did not reach its interpreter as the exec passed it"},
+    {"shebang-setid", "set-user-ID bits of a script or its interpreter did not act as on Linux"},
     {"shebang-nested", "five nested scripts did not run the program with every path"},
     {"shebang-loop", "six nested scripts or a script naming itself were not ELOOP"},
     {"interp-cwd", "an ELF program did not take a relative PT_INTERP from the working directory"},
@@ -243,6 +255,8 @@ static void cleanup(void)
     unlink(SELF_SCRIPT);
     unlink(CWD_SCRIPT);
     unlink(CWD_ELF);
+    unlink(PATH_SCRIPT);
+    unlink(SETID_SCRIPT);
     for (i = 1; i <= SCRIPTS; i++) {
         snprintf(path, sizeof(path), "%s%d", SCRIPT_STEM, i);
         unlink(path);
@@ -517,6 +531,34 @@ static int image_cwd(void)
     return probe_words() == 3 && word_is(2, CWD_SCRIPT) && word_is(3, "x");
 }
 
+/** Whether the process's comm is `want`. */
+static int comm_is(const char *want)
+{
+    char comm[17];
+
+    memset(comm, 0, sizeof(comm));
+    return prctl(PR_GET_NAME, comm, 0, 0, 0) == 0 && strcmp(comm, want) == 0;
+}
+
+/** The interpreter of the script PATH_SCRIPT: the script's path is the one the
+ * exec gave after it, and comm the next. */
+static int image_path(void)
+{
+    return probe_words() == 4 && word_is(2, probe_word(3)) && comm_is(probe_word(4));
+}
+
+/** The interpreter of the script SETID_SCRIPT, run by user 1000: with effective
+ * uid 0 for the word "root", as a set-user-ID program has it, and as the user
+ * for "user". */
+static int image_setid(void)
+{
+    int root = word_is(3, "root");
+
+    return probe_words() == 3 && word_is(2, SETID_SCRIPT) && getuid() != 0 &&
+           geteuid() == (root ? 0 : getuid()) && getauxval(AT_SECURE) == (unsigned long)root &&
+           prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) == !root;
+}
+
 /** The interpreter of the ELF program CWD_ELF, which the process is. */
 static int image_interp(void)
 {
@@ -581,6 +623,10 @@ static int judge_image(const char *role)
         ok = image_long();
     } else if (strcmp(role, "cwd") == 0) {
         ok = image_cwd();
+    } else if (strcmp(role, "path") == 0) {
+        ok = image_path();
+    } else if (strcmp(role, "setid") == 0) {
+        ok = image_setid();
     } else if (strcmp(role, "interp") == 0) {
         ok = image_interp();
     } else if (strcmp(role, "chain") == 0) {
@@ -982,6 +1028,118 @@ static int row_shebang_cwd(void)
     return ok;
 }
 
+/** The first child of the shebang-path row: exec the script by "./" and its
+ * name from its directory. */
+static int path_dotted(void)
+{
+    char *argv[4] = {"z", "./" PATH_NAME, PATH_NAME, NULL};
+
+    if (chdir("/tmp") == 0) {
+        execv(argv[1], argv);
+    }
+    return 0;
+}
+
+/** Exec the script by execveat from a descriptor with the flags `flags`: that
+ * of its directory and its name, or the script's own for `itself`, when the
+ * image has the name of the program that runs. Returns only when it fails. */
+static void path_exec_at(int itself, int flags)
+{
+    const char *base = strrchr(self, '/');
+    char want[64];
+    char *argv[4] = {"z", want, PATH_NAME, NULL};
+    int fd = open(itself ? PATH_SCRIPT : "/tmp", O_PATH | flags);
+
+    snprintf(want, sizeof(want), itself ? "/dev/fd/%d" : "/dev/fd/%d/" PATH_NAME, fd);
+    if (itself) {
+        argv[2] = (char *)(base ? base + 1 : self);
+    }
+    syscall(SYS_execveat, fd, itself ? "" : PATH_NAME, argv, environ, itself ? AT_EMPTY_PATH : 0);
+}
+
+/** The second child: by its directory's descriptor. */
+static int path_dir(void)
+{
+    path_exec_at(0, 0);
+    return 0;
+}
+
+/** The third: by its own. */
+static int path_own(void)
+{
+    path_exec_at(1, 0);
+    return 0;
+}
+
+/** The fourth: both are ENOENT when the exec closes the descriptor. */
+static int path_closed(void)
+{
+    path_exec_at(0, O_CLOEXEC);
+    if (errno != ENOENT) {
+        return 0;
+    }
+    path_exec_at(1, O_CLOEXEC);
+    return errno == ENOENT;
+}
+
+/** The shebang-path row. */
+static int row_shebang_path(void)
+{
+    char line[128];
+    int ok;
+
+    snprintf(line, sizeof(line), "#!%s path\n", self);
+    ok = write_file(PATH_SCRIPT, line, 0755) == 0 && in_child(path_dotted) && in_child(path_dir) &&
+         in_child(path_own) && in_child(path_closed);
+    unlink(PATH_SCRIPT);
+    return ok;
+}
+
+/** Exec the script SETID_SCRIPT as user 1000, whose image is to judge itself
+ * by `who`. Returns only when it fails. */
+static int setid_exec(const char *who)
+{
+    char *argv[3] = {"z", (char *)who, NULL};
+
+    if (become(user) == 0) {
+        execv(SETID_SCRIPT, argv);
+    }
+    return 0;
+}
+
+/** The interpreter's set-user-ID bit gives effective uid 0. */
+static int setid_root(void)
+{
+    return setid_exec("root");
+}
+
+/** No bit gives anything. */
+static int setid_user(void)
+{
+    return setid_exec("user");
+}
+
+/** The interpreter's bit under no_new_privs gives nothing. */
+static int setid_no_new_privs(void)
+{
+    return prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && setid_exec("user");
+}
+
+/** The shebang-setid row: a script whose interpreter is the set-user-ID root
+ * copy, then a set-user-ID root script whose interpreter is the program. */
+static int row_shebang_setid(void)
+{
+    char line[128];
+    int ok;
+
+    ok = write_file(SETID_SCRIPT, "#!" SUID_COPY " setid\n", 0755) == 0 && in_child(setid_root) &&
+         in_child(setid_no_new_privs);
+    snprintf(line, sizeof(line), "#!%s setid\n", self);
+    ok = ok && write_file(SETID_SCRIPT, line, 04755) == 0 && in_child(setid_user);
+    unlink(SETID_SCRIPT);
+    return ok;
+}
+
 /** Write scripts 1 to SCRIPTS, each the interpreter of the one before and
  * the last run by the program in the role "chain", and the script that
  * names itself. 0, or -1. */
@@ -1333,14 +1491,14 @@ static int row_personality_exec(void)
 
 /* The rows, in the order of the checks. */
 static int (*const rows[CHECKS])(void) = {
-    row_keepcaps,        row_keepcaps_exec,    row_securebits_lock, row_noroot_exec,
-    row_no_setuid_fixup, row_bounding_exec,    row_per_operation,   row_ambient_service,
-    row_privilege_drop,  row_groups_many,      row_groups_limit,    row_groups_access,
-    row_groups_fork,     row_groups_user,      row_shebang_long,    row_shebang_cut,
-    row_shebang_cwd,     row_shebang_nested,   row_shebang_loop,    row_interp_cwd,
-    row_interp_short,    row_cgroupns_unshare, row_cgroupns_clone,  row_cgroupns_user,
-    row_uid_fork,        row_fd_proc,          row_fd_exec,         row_terminal,
-    row_seccomp_exec,    row_personality_exec,
+    row_keepcaps,        row_keepcaps_exec, row_securebits_lock, row_noroot_exec,
+    row_no_setuid_fixup, row_bounding_exec, row_per_operation,   row_ambient_service,
+    row_privilege_drop,  row_groups_many,   row_groups_limit,    row_groups_access,
+    row_groups_fork,     row_groups_user,   row_shebang_long,    row_shebang_cut,
+    row_shebang_cwd,     row_shebang_path,  row_shebang_setid,   row_shebang_nested,
+    row_shebang_loop,    row_interp_cwd,    row_interp_short,    row_cgroupns_unshare,
+    row_cgroupns_clone,  row_cgroupns_user, row_uid_fork,        row_fd_proc,
+    row_fd_exec,         row_terminal,      row_seccomp_exec,    row_personality_exec,
 };
 
 /** Run the isolation checks, or judge the exec child's image when the
