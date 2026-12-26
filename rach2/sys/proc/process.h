@@ -565,9 +565,9 @@ struct process {
      * stall, so none is freed while it is there. */
     struct process *psi_next, **psi_at;
     /* What its groups' pressure counts for the thread now (psi.c,
-     * `psi_group_bits`), the group whose chain it is counted in and the
-     * number of the sample of the groups that counted it, or the stall's
-     * start or end that did since. Under psi.c's `groups_lock`. */
+     * `psi_group_bits`), the group whose chain it is counted in and the number
+     * of the sample of the groups that counted it, or the wake, the switch or
+     * the stall's start or end that did since. Under psi.c's `groups_lock`. */
     uint32_t psi_group_bits;
     uint32_t psi_group_gen;
     const struct cgroup *psi_group_in;
