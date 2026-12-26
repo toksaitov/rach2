@@ -496,11 +496,6 @@ static int quota_filled(const struct shmem_quota *q, size_t used)
     return q->cap ? used >= q->cap() : limit && used >= limit;
 }
 
-int shmem_quota_full(const struct shmem *sh)
-{
-    return sh->quota && quota_filled(sh->quota, *(volatile const size_t *)&sh->quota->used);
-}
-
 /** Take a page of the quota `q`: 1, or 0 when it has no room. The look at
  * the limit and the count are one step, so that files that grow at once
  * never pass it. */

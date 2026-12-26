@@ -132,6 +132,11 @@ While the machine or the writer's memory group is short of memory, a write
 below the limit and a store into a mapping wait until there is some, as on
 Linux, and only a write that can get none fails, with
 .Er ENOMEM .
+A page that
+.Pa vm/overcommit_memory
+refuses
+.Pq Xr proc 5
+is answered as one past the limit.
 .Pp
 .Xr statfs 2
 reports

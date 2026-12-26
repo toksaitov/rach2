@@ -1368,14 +1368,17 @@ int proc_in_syscall(void)
     return may_sleep;
 }
 
-/** Not reached. */
+/* What `shmem_get_page` answers, with no frame. */
+static int memory_page = -ENOMEM;
+
+/** No page, for the reason `memory_page` gives. */
 int shmem_get_page(struct shmem *sh, uint32_t pgoff, int sized, uintptr_t *phys)
 {
     (void)sh;
     (void)pgoff;
     (void)sized;
     *phys = 0;
-    return -ENOMEM;
+    return memory_page;
 }
 
 /** Nothing: no row swaps. */
@@ -1383,13 +1386,6 @@ void shmem_set_swap(struct shmem *sh, int on)
 {
     (void)sh;
     (void)on;
-}
-
-/** Not reached. */
-int shmem_quota_full(const struct shmem *sh)
-{
-    (void)sh;
-    return 0;
 }
 
 /* The mapping another thread lets go while a truncation's unmap sleeps, or
@@ -1724,6 +1720,42 @@ static void anon_shared_rows(void)
     a->release(a);
     check(shmem_frees == 2 && backing_releases == 1 && maps == NULL,
           "and the last release frees the other memory's pages");
+}
+
+/** A fault on a page of a file in memory that cannot be had waits for memory
+ * only when memory is short; every other reason, a full mount, a page the
+ * overcommit policy refuses, one past the file or its largest size and a failed
+ * read of swap, ends in SIGBUS, for which the mapping answers ENXIO. */
+static void memory_fault_rows(void)
+{
+    static const int sigbus[] = {-ENOSPC, -EFBIG, -ENXIO, -EIO};
+    static struct shmem sh;
+    struct vfs_mount disk;
+    struct open_file ofd;
+    fd_entry_t e;
+    struct vm_file *mem;
+    uintptr_t phys = 0;
+    unsigned i;
+
+    model_mount(&disk);
+    k_memset(&ofd, 0, sizeof(ofd));
+    k_memset(&e, 0, sizeof(e));
+    ofd.vmnt = &disk;
+    e.type = FD_TYPE_FILE;
+    e.ofd = &ofd;
+    mem = filemap_shared(&e, &sh, 0);
+    check(mem != NULL, "a file in memory is mapped");
+    if (!mem) {
+        return;
+    }
+    memory_page = -ENOMEM;
+    check(mem->share(mem, 0, &phys, 0) == -ENOMEM, "a store waits while memory is short");
+    for (i = 0; i < sizeof(sigbus) / sizeof(sigbus[0]); i++) {
+        memory_page = sigbus[i];
+        check(mem->share(mem, 0, &phys, 0) == -ENXIO, "and gets SIGBUS for any other reason");
+    }
+    memory_page = -ENOMEM;
+    mem->release(mem);
 }
 
 /**
@@ -5110,6 +5142,7 @@ int main(int argc, char **argv)
     mapping_permission();
     device_noexec();
     anon_shared_rows();
+    memory_fault_rows();
     incore_rows();
     disk_stores_rows();
     disk_fault_rows();

@@ -514,12 +514,14 @@ static int filemap_fill(struct vm_file *f, uint32_t pgoff, uintptr_t phys)
 
 /** A page of a shared mapping of memory: shared anonymous memory has every
  * page, and a file in memory those its size reaches, as on Linux, where a
- * touch past a file's end, one its quota has no room for, or one whose page
- * could not be read back from swap, is SIGBUS. Returns 0 with a reference
- * in `phys`, 1 the same when the page was read from swap, which counts the
- * fault as major, ENXIO past EOF, with the quota full or for a failed read,
- * or ENOMEM when no frame can be had. The read from swap sleeps. It takes no
- * lock but the table's, which keeps out a truncation (`shmem_get_page`). */
+ * touch past a file's end, one its quota has no room for or the overcommit
+ * policy refuses, or one whose page could not be read back from swap, is
+ * SIGBUS: every error but ENOMEM, as vmf_error turns them (linux/mm.h). Returns
+ * 0 with a reference in `phys`, 1 the same when the page was read from swap,
+ * which counts the fault as major, ENXIO for a SIGBUS, or ENOMEM when no
+ * memory can be had, for which the fault waits. The read from swap sleeps. It
+ * takes no lock but the table's, which keeps out a truncation
+ * (`shmem_get_page`). */
 static int filemap_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys, uint32_t prot)
 {
     struct filemap *m = (struct filemap *)f;
@@ -530,7 +532,7 @@ static int filemap_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys, uin
     if (rc >= 0) {
         return rc;
     }
-    return rc == -ENXIO || rc == -EIO || shmem_quota_full(m->sh) ? -ENXIO : -ENOMEM;
+    return rc == -ENOMEM ? -ENOMEM : -ENXIO;
 }
 
 /**

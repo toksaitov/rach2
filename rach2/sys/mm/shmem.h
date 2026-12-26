@@ -171,10 +171,6 @@ void shmem_unmap_writable(struct shmem *sh);
  * the file's locks, so that one seal comes at a time. */
 int shmem_deny_writable(struct shmem *sh);
 
-/** Whether the quota of `sh` has no room for another page, which a mapping
- * that touches a page it lacks answers with SIGBUS, as Linux does. */
-int shmem_quota_full(const struct shmem *sh);
-
 /** Make `size` the size of `sh`, with no page freed or made. The caller's
  * own lock keeps two changes of a size that is read first apart, as Linux's
  * i_size_write needs the inode's. */

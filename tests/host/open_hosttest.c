@@ -2024,13 +2024,6 @@ int vm_prefault_range(uintptr_t start, size_t len, int write)
 void vm_file_reap(void)
 {}
 
-/** A quota with room, since no row maps a shared page. */
-int shmem_quota_full(const struct shmem *sh)
-{
-    (void)sh;
-    return 0;
-}
-
 /** Fail the row: no shared page is mapped. */
 int shmem_get_page(struct shmem *sh, uint32_t pgoff, int sized, uintptr_t *phys)
 {
