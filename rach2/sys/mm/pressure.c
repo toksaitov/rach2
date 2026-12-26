@@ -1994,7 +1994,8 @@ static void stall_mark(uint64_t now, uint64_t read, uint64_t out)
     stall_out = out;
 }
 
-/** Wake kswapd to end the victim that is due. */
+/** Wake kswapd to end the victim that is due. Not under `rules_lock`, which
+ * `unit_judge` takes under a lock that a wake takes. */
 static void stall_wake(void)
 {
     if (kswapd) {
@@ -2028,7 +2029,6 @@ static int swap_note(const struct swap_counts *swapped, size_t available)
     due_swap_used = swapped->total - swapped->free;
     due_swap_total = swapped->total;
     stall_due = 1;
-    stall_wake();
     return 1;
 }
 
@@ -2044,7 +2044,7 @@ struct stall_reading {
     uint64_t bare;              /* the last second with no frame to come back to */
     int calm;                   /* no unit's time runs */
     int fresh;                  /* a unit's time may start */
-    int made;                   /* a unit made a victim due */
+    int made;                   /* a rule made a victim due */
 };
 
 /**
@@ -2168,6 +2168,7 @@ static void stall_note(size_t free)
     stall_judge(&r);
     if (swap_note(&r.swapped, available)) {
         r.calm = 1;
+        r.made = 1;
     }
     spin_unlock(&rules_lock);
     psi_units_judge(unit_judge, &r);
