@@ -2378,7 +2378,8 @@ static int data_lies(int fd, off_t from, off_t data, off_t hole)
  */
 static int reserves_hole(void)
 {
-    static char zeros[4 * 4096], got[4 * 4096];
+    static const char zeros[4 * 4096];
+    static char got[4 * 4096];
     int fd = open("/dev/shm/callsmusl.aside", O_CREAT | O_RDWR | O_TRUNC, 0600), bad;
     char *map = MAP_FAILED;
 
