@@ -255,7 +255,8 @@ static int32_t set_tiling(struct drm_i915_gem_object *obj, uint32_t tiling, uint
  * otherwise the swizzle
  * programs must apply is returned with the layout. Linear takes stride 0.
  * The object's layout and stride are written back even on an error, as
- * Linux keeps that ABI.
+ * Linux keeps that ABI, but for want of memory, after which the call runs
+ * again and reads the layout asked for from the same record.
  */
 int32_t i915_gem_set_tiling_ioctl(struct drm_device *dev, void *data, struct drm_file *file)
 {
@@ -284,8 +285,10 @@ int32_t i915_gem_set_tiling_ioctl(struct drm_device *dev, void *data, struct drm
             args->tiling_mode == I915_TILING_X ? i915->gem.swizzle_x : i915->gem.swizzle_y;
     }
     err = set_tiling(obj, args->tiling_mode, args->stride);
-    args->stride = obj->stride;
-    args->tiling_mode = obj->tiling;
+    if (err != -ENOMEM) {
+        args->stride = obj->stride;
+        args->tiling_mode = obj->tiling;
+    }
     i915_gem_object_put(obj);
     return err;
 }

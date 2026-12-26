@@ -807,6 +807,35 @@ static void fences(uint32_t h)
     }
 }
 
+/** A layout whose fence the object's binding is too small for, while the GPU
+ * uses the object: refused memory for the wait, the call leaves the program's
+ * record what it asked for, from which it runs again. */
+static void tiling_refused(void)
+{
+    uint32_t h = create(&file_a, 4096);
+    struct drm_i915_gem_object *obj = object(&file_a, h);
+    struct dma_fence *busy = (struct dma_fence *)kzalloc(sizeof(*busy));
+    struct drm_i915_gem_set_tiling st;
+    vma_t gtt;
+
+    CHECK(map(&file_a, h, I915_MMAP_OFFSET_GTT, 1, &gtt) == 0 && fault(&gtt, 0) != 0,
+          "mmap: a page through the aperture");
+    unmap(&gtt);
+    dma_fence_init(busy, 0, dma_fence_context_alloc(1), 1);
+    CHECK(dma_resv_add_fence(obj->base.resv, busy, 0) == 0, "fences: a read in progress");
+    kmalloc_refuse = 1;
+    CHECK(tile(&file_a, h, I915_TILING_X, 1024, &st) == -ENOMEM && kmalloc_refuse == 0 &&
+              obj->tiling == I915_TILING_NONE && st.tiling_mode == I915_TILING_X &&
+              st.stride == 1024,
+          "set_tiling: refused memory, the layout asked for left in the record");
+    dma_fence_signal(busy);
+    CHECK(i915_gem_set_tiling_ioctl(&dev_a->drm, &st, &file_a) == 0 &&
+              obj->tiling == I915_TILING_X && obj->stride == 1024,
+          "set_tiling: and set by the run after it");
+    dma_fence_put(busy);
+    close_handle(&file_a, h);
+}
+
 /** Tiling, its swizzle and the fences that serve GTT maps. */
 static void tiling(void)
 {
@@ -817,6 +846,7 @@ static void tiling(void)
     tiled_map(h);
     fences(h);
     close_handle(&file_a, h);
+    tiling_refused();
 }
 
 /* ---- 78-3a.5: BUSY, WAIT and PRIME ---- */
