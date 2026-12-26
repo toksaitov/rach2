@@ -153,6 +153,24 @@ static int take_partition(struct swap_file *sf, const struct vfs_stat *st)
     return 0;
 }
 
+/** Put the bytes of the file `ref`, open as `handle`, on its medium: 0, or an
+ * errno, also for bytes that a write-back lost and no sync has reported yet. */
+static int sync_file(const struct vfs_ref *ref, void *handle)
+{
+    uint32_t seen, fs_seen, own;
+    struct vfs_stat st;
+    int rc = vfs_getattr(ref->mnt, ref->node, &st), kept;
+
+    if (rc != 0) {
+        return rc;
+    }
+    vfs_wb_err_sample(ref->mnt, &seen, &fs_seen);
+    own = vfs_ino_err_sample(ref->mnt, st.ino);
+    rc = vfs_fsync(ref->mnt, handle, &seen);
+    kept = vfs_ino_err_check(ref->mnt, st.ino, &own);
+    return rc != 0 ? rc : kept;
+}
+
 /**
  * Take the regular file `ref` holds, locked, for `sf`: open it, reserve it
  * against writes, which then answer ETXTBSY as Linux answers them for a
@@ -186,10 +204,7 @@ static int take_file(struct swap_file *sf, struct vfs_ref *ref)
         rc = vfs_open_node(ref->mnt, ref->node, 2 /* O_RDWR */, &handle);
     }
     if (rc == 0) {
-        uint32_t seen, fs_seen;
-
-        vfs_wb_err_sample(ref->mnt, &seen, &fs_seen);
-        rc = vfs_fsync(ref->mnt, handle, &seen);
+        rc = sync_file(ref, handle);
         if (rc != 0) {
             vfs_release(ref->mnt, handle);
         }

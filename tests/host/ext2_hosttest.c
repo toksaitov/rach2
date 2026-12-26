@@ -449,9 +449,10 @@ void vfs_ino_err_set(struct vfs_mount *m, uint64_t ino, int rc)
 static int given_told;
 
 /** Count a file given to the volume, for which a removal on another waits. */
-void vfs_given(struct vfs_mount *m)
+void vfs_given(struct vfs_mount *m, uint64_t ino)
 {
     (void)m;
+    (void)ino;
     given_told++;
 }
 

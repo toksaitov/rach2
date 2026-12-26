@@ -288,15 +288,18 @@ static int copy_attrs(const struct vfs_ref *lower, const struct vfs_ref *upper)
 
 /** Install the source metadata and sync the inode before publication, which
  * fails for a write-back error of the upper file system that followed `*seen`,
- * sampled before the copy (`vfs_wb_err_sample`). The lower inode's lock, which
- * the read of an attribute takes, is never taken under the upper one's: both
- * may be of one file system, which orders them for its own renames. */
+ * sampled before the copy (`vfs_wb_err_sample`), or of the copy itself. The
+ * lower inode's lock, which the read of an attribute takes, is never taken
+ * under the upper one's: both may be of one file system, which orders them for
+ * its own renames. */
 static int finish_copy(const struct vfs_ref *lower, const struct vfs_ref *upper,
                        const struct vfs_stat *st, uint32_t *seen)
 {
     void *handle;
     uint32_t type = st->mode & OVL_TYPE;
     int what = VFS_SET_ATIME | VFS_SET_MTIME;
+    uint32_t own = 0; /* the inode is new, so every error of its is the copy's */
+    struct vfs_stat made;
     int rc;
 
     vfs_node_lock(upper);
@@ -319,6 +322,12 @@ static int finish_copy(const struct vfs_ref *lower, const struct vfs_ref *upper,
         rc = vfs_fsync(upper->mnt, handle, seen);
         vfs_node_unlock(upper);
         vfs_release(upper->mnt, handle);
+    }
+    if (!rc) {
+        rc = vfs_getattr(upper->mnt, upper->node, &made);
+    }
+    if (!rc) {
+        rc = vfs_ino_err_check(upper->mnt, made.ino, &own);
     }
     return rc;
 }

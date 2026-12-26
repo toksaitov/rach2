@@ -310,9 +310,10 @@ void vfs_ino_err_set(struct vfs_mount *m, uint64_t ino, int rc)
     (void)rc;
 }
 
-void vfs_given(struct vfs_mount *m)
+void vfs_given(struct vfs_mount *m, uint64_t ino)
 {
     (void)m;
+    (void)ino;
 }
 
 int vfs_mount_gone(const struct vfs_mount *m)

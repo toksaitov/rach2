@@ -774,9 +774,10 @@ int vfs_mount_gone(const struct vfs_mount *m)
 }
 
 /** Do nothing: no row removes a file of another volume. */
-void vfs_given(struct vfs_mount *mnt)
+void vfs_given(struct vfs_mount *mnt, uint64_t ino)
 {
     (void)mnt;
+    (void)ino;
 }
 
 /** Do nothing: no row records a file's own write-back error. */

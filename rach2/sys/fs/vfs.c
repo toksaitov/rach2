@@ -5599,9 +5599,12 @@ int32_t vfs_append(struct vfs_mount *mnt, void *handle, const struct kernel_iove
     return n;
 }
 
+static int ino_err_lost_take(struct vfs_mount *base, uint64_t ino);
+
 int vfs_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_times)
 {
     struct filecache_was was;
+    struct vfs_stat st;
     int rc;
 
     walk_gate(WALK_GATE_EFFECT);
@@ -5618,6 +5621,10 @@ int vfs_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_t
     rc = mnt->type->ops->truncate(mount_base(mnt), handle, size, stamp_times);
     filecache_changed(mnt, handle_node(mnt, handle), &was, size < was.size ? size : was.size,
                       ~(uint64_t)0);
+    if (rc == 0 && size == 0 && mount_base(mnt)->ino_errs &&
+        vfs_getattr(mnt, handle_node(mnt, handle), &st) == 0) {
+        (void)ino_err_lost_take(mount_base(mnt), st.ino); /* a new copy begins */
+    }
     return rc;
 }
 
@@ -5747,7 +5754,11 @@ struct vfs_ino_err {
     struct vfs_ino_err *next;
     uint64_t ino;
     uint32_t seq; /* as `wb_err` */
+    int lost;     /* no close since the error has counted it for a removal on
+                   * another volume (`vfs_given`), nor was the file emptied */
 };
+
+static void given_lose(struct vfs_mount *base, int known);
 
 /** The sequence of the file `ino` of the base mount `base`, or NULL. The
  * caller holds `wb_err_lock`. */
@@ -5770,6 +5781,7 @@ void vfs_ino_err_set(struct vfs_mount *mnt, uint64_t ino, int rc)
     struct vfs_mount *base = mount_base(mnt);
     struct vfs_ino_err *spare = NULL, *e;
     uint32_t flags;
+    int known;
 
     if (rc >= 0 || -rc > (int)WB_ERR_MASK) {
         rc = -EIO;
@@ -5789,10 +5801,37 @@ void vfs_ino_err_set(struct vfs_mount *mnt, uint64_t ino, int rc)
         e = spare;
         spare = NULL;
     }
+    known = e != NULL;
+    if (known) {
+        e->lost = 1;
+    }
     wb_err_record(e ? &e->seq : &base->wb_err, rc);
     wb_err_record(&base->sb_wb_err, rc);
     spin_unlock_irqrestore(&wb_err_lock, flags);
     kfree(spare);
+    given_lose(base, known);
+}
+
+/** Whether the file `ino` of the base mount `base` has an error that no close
+ * has counted yet (`lost`), which then has. The lock is taken only on a file
+ * system that has had an error in some file. */
+static int ino_err_lost_take(struct vfs_mount *base, uint64_t ino)
+{
+    struct vfs_ino_err *e;
+    uint32_t flags;
+    int lost;
+
+    if (!*(struct vfs_ino_err *const volatile *)&base->ino_errs) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&wb_err_lock);
+    e = ino_err_find(base, ino);
+    lost = e && e->lost;
+    if (lost) {
+        e->lost = 0;
+    }
+    spin_unlock_irqrestore(&wb_err_lock, flags);
+    return lost;
 }
 
 /** The lock is taken only on a file system that has had an error in some
@@ -6196,7 +6235,21 @@ static uint32_t given_bit(void)
     return current_proc ? 1u << (current_proc->sid % 32u) : 1u;
 }
 
-void vfs_given(struct vfs_mount *mnt)
+/** Have the next removal on another volume by each session that gave files to
+ * `base` fail, or by any session when the file that lost bytes has no record
+ * (`known` 0) for its close to find. */
+static void given_lose(struct vfs_mount *base, int known)
+{
+    uint32_t flags = spin_lock_irqsave(&given_lock);
+
+    base->given_lost |= known ? base->given_by : ~0u;
+    spin_unlock_irqrestore(&given_lock, flags);
+}
+
+/* The session is noted before the look at the file's record, and the error of a
+ * file is in its record before the look at the sessions (`vfs_ino_err_set`), so
+ * that of a close and an error at once one finds the other. */
+void vfs_given(struct vfs_mount *mnt, uint64_t ino)
 {
     uint32_t bit = given_bit();
     uint32_t flags = spin_lock_irqsave(&given_lock);
@@ -6204,13 +6257,20 @@ void vfs_given(struct vfs_mount *mnt)
     mnt->given_by |= bit;
     mnt->given_new |= bit;
     spin_unlock_irqrestore(&given_lock, flags);
+    if (ino_err_lost_take(mnt, ino)) {
+        flags = spin_lock_irqsave(&given_lock);
+        mnt->given_lost |= bit;
+        spin_unlock_irqrestore(&given_lock, flags);
+    }
 }
 
 /** Whether `m`, a record of the table or NULL, is the base mount of another
  * volume than that of `base`, to which the session of `bit` gave files. */
 static int given_other(const struct vfs_mount *m, const struct vfs_mount *base, uint32_t bit)
 {
-    return m && m != base && !m->bind_of && (*(const volatile uint32_t *)&m->given_by & bit) != 0;
+    const volatile struct vfs_mount *v = m;
+
+    return m && m != base && !m->bind_of && ((v->given_by | v->given_lost) & bit) != 0;
 }
 
 int vfs_removal_waits(struct vfs_mount *mnt, void *dir, void *node, const char *name)
@@ -6260,7 +6320,7 @@ static int given_idle(void *arg)
 static int given_begin(struct vfs_mount *m, uint32_t bit)
 {
     uint32_t flags = spin_lock_irqsave(&given_lock);
-    int rc = m->giving ? -EAGAIN : (m->given_by & bit) != 0;
+    int rc = m->giving ? -EAGAIN : ((m->given_by | m->given_lost) & bit) != 0;
 
     if (rc == 1) {
         m->giving = 1;
@@ -6273,8 +6333,10 @@ static int given_begin(struct vfs_mount *m, uint32_t bit)
 /** Put on the medium what was given to `m`, which the caller has entered, for
  * a removal of the session `bit`. The sessions that gave nothing since the
  * write began are let go; after a failure only the caller's own, so that each
- * other one is told by a write of its own. One thread writes at a time, and the
- * others wait for its end and look again. Sleeps. */
+ * other one is told by a write of its own. A file that lost bytes, now or
+ * before, fails one call of each session it may be of (`given_lost`). One
+ * thread writes at a time, and the others wait for its end and look again.
+ * Sleeps. */
 static int given_write(struct vfs_mount *m, uint32_t bit)
 {
     uint32_t flags;
@@ -6289,6 +6351,8 @@ static int given_write(struct vfs_mount *m, uint32_t bit)
     rc = vfs_mount_gone(m) || !m->type->ops->give ? -EIO : m->type->ops->give(m);
     flags = spin_lock_irqsave(&given_lock);
     m->given_by &= m->given_new | (rc == 0 ? 0 : ~bit);
+    rc = rc == 0 && (m->given_lost & bit) != 0 ? -EIO : rc;
+    m->given_lost &= ~bit;
     m->giving = 0;
     spin_unlock_irqrestore(&given_lock, flags);
     wq_wake_all(&given_wq);

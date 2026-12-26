@@ -963,10 +963,11 @@ struct vfs_mount {
     uint64_t aged;
     /* On the base mount, the sessions whose programs have put files here that
      * the medium may lack, each the bit of its number modulo 32, and of them
-     * those since the last write for a removal on another volume began; and
-     * whether such a write is under way (`vfs_given_write`): under
-     * `given_lock` (vfs.c). */
-    uint32_t given_by, given_new;
+     * those since the last write for a removal on another volume began; those
+     * that a removal is to tell of a file here that lost bytes
+     * (`vfs_ino_err_set`); and whether such a write is under way
+     * (`vfs_given_write`): under `given_lock` (vfs.c). */
+    uint32_t given_by, given_new, given_lost;
     int giving;
     int claim; /* the devfs claim on the source's sectors, or -1 */
     /* The source string mount(2) was given, for /proc/mounts: a string of
@@ -2430,6 +2431,8 @@ void vfs_sb_err_set(struct vfs_mount *mnt, int rc);
  * another file of the file system hears nothing of it. When the heap has
  * no room for the file's sequence, the file system's `wb_err` takes the
  * error instead. A positive `rc` or one past the errno bits records EIO.
+ * The next removal on another volume by each session that gave this one files
+ * fails too, since the file may be a copy of what it removes (`vfs_given`).
  * Not for interrupt context, since it may allocate the file's sequence.
  */
 void vfs_ino_err_set(struct vfs_mount *mnt, uint64_t ino, int rc);
@@ -2527,11 +2530,12 @@ int vfs_sync_all(const struct vfs_mount *asked);
  * cache record it. */
 void vfs_writeback_all(uint64_t before, uint64_t since);
 
-/** Note that the calling program has just named or closed a file on the base
- * mount `mnt` that the medium may lack: a removal on another volume by a
- * program of the same session then waits for it (`vfs_given_write`). Called
- * once the file system would find the file for its `give`. */
-void vfs_given(struct vfs_mount *mnt);
+/** Note that the calling program has just named or closed the file `ino` on the
+ * base mount `mnt`, which the medium may lack: a removal on another volume by a
+ * program of the same session then waits for it (`vfs_given_write`), and fails
+ * when the file has lost bytes (`vfs_ino_err_set`). Called once the file system
+ * would find the file for its `give`. */
+void vfs_given(struct vfs_mount *mnt, uint64_t ino);
 
 /** Whether the removal of a name of `node` from the directory `dir` of `mnt`,
  * both locked where the type locks them, is to wait for `vfs_given_write`: it
@@ -2547,7 +2551,8 @@ int vfs_removal_waits(struct vfs_mount *mnt, void *dir, void *node, const char *
  * and a removal, is on one of the two after a power cut. A mount whose unmount
  * has not decided is entered, and one whose unmount writes is waited for. The
  * caller holds no lock of a file system. 0, or the first error, which each
- * volume gives once: the caller then leaves the file.
+ * volume gives once: the caller then leaves the file. A volume that wrote all
+ * but lost bytes of a file that may be one of them is -EIO too.
  */
 int vfs_given_write(const struct vfs_mount *mnt);
 

@@ -621,7 +621,7 @@ static void name_only(struct ext2_mount *em, const struct ext2_node *d, struct e
     }
     if (em->journal) {
         n->made_here |= first;
-        vfs_given(em->mnt);
+        vfs_given(em->mnt, n->ino);
         return;
     }
     flags = spin_lock_irqsave(&em->newdir_lock);
@@ -654,7 +654,7 @@ static void name_only(struct ext2_mount *em, const struct ext2_node *d, struct e
     em->only_at = at > em->only_at ? at : em->only_at;
     em->only_names++;
     spin_unlock_irqrestore(&em->newdir_lock, flags);
-    vfs_given(em->mnt);
+    vfs_given(em->mnt, n->ino);
 }
 
 /** Note that node `n` leaves memory, and with it the mark of its file's names,
@@ -696,7 +696,7 @@ void ext2_closed_note(struct ext2_mount *em, struct ext2_node *n)
         return;
     }
     if (em->journal || changes == n->data_closed) {
-        vfs_given(em->mnt);
+        vfs_given(em->mnt, n->ino);
         return;
     }
     at = bcache_marks();
@@ -714,7 +714,7 @@ void ext2_closed_note(struct ext2_mount *em, struct ext2_node *n)
     }
     n->data_closed = changes; /* listed by now, for another close that reads it */
     spin_unlock_irqrestore(&em->newdir_lock, flags);
-    vfs_given(em->mnt);
+    vfs_given(em->mnt, n->ino);
 }
 
 /** Copy the files listed with bytes the medium may lack to `list`, of
