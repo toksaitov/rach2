@@ -285,7 +285,9 @@ static int hdmi_set_edid(struct intel_ddi_port *p)
     } else {
         drm_connector_update_edid_property(connector, hdmi->edid, hdmi->edid_len);
     }
-    drm_edid_hdmi_info(connector, hdmi->edid, hdmi->edid_len, &hdmi->info);
+    if (drm_edid_hdmi_info(connector, hdmi->edid, hdmi->edid_len, &hdmi->info) != 0) {
+        connector->nomem = 1;
+    }
     if (!hdmi->info.digital) {
         return 0;
     }

@@ -1116,7 +1116,9 @@ static int32_t ioctl_call(struct drm_device *dev, const struct drm_ioctl_desc *r
 
 /**
  * Dispatch `cmd` for the held file, copying its argument at `arg`: 0 or a
- * negative errno.
+ * negative errno. The argument goes back after an error too, as on Linux, but
+ * for a call that was refused memory and is to run again
+ * (`syscall_refused_again`), which must read what the program gave.
  */
 int32_t drm_ioctl(struct drm_file *file, uint32_t cmd, uintptr_t arg)
 {
@@ -1172,7 +1174,8 @@ int32_t drm_ioctl(struct drm_file *file, uint32_t cmd, uintptr_t arg)
     if (nr >= DRM_COMMAND_BASE) {
         drm_dev_pm_put(dev);
     }
-    if (out_size && copy_to_user((void __user *)arg, kdata, out_size) != 0) {
+    if (out_size && !(rc == -ENOMEM && current_proc && current_proc->call_refused) &&
+        copy_to_user((void __user *)arg, kdata, out_size) != 0) {
         rc = -EFAULT;
     }
 out:

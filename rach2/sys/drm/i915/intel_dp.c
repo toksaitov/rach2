@@ -865,7 +865,9 @@ static int set_edid(struct intel_dp *dp)
     }
     dp->has_edid = len != 0;
     drm_connector_update_edid_property(connector, edid, len);
-    drm_edid_hdmi_info(NULL, edid, len, &dp->info);
+    if (drm_edid_hdmi_info(NULL, edid, len, &dp->info) != 0) {
+        connector->nomem = 1;
+    }
     dp->edid_bpc = dp->info.bpc;
     update_dfp(dp, edid_digital_dp(edid, len));
     return len != 0;

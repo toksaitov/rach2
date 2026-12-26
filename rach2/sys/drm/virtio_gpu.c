@@ -3353,8 +3353,9 @@ static int conn_detect(struct drm_connector *connector, int force)
 }
 
 /** Give `connector` the EDID the device last gave for its scanout, and the
- * EDID's modes: their count, 0 without one or with no memory for a copy,
- * which is made so that the core is not called under `display_lock`. */
+ * EDID's modes: their count, 0 without one or, with `nomem` set in the
+ * connector, with no memory. The copy is made so that the core is not called
+ * under `display_lock`. */
 static int conn_edid_modes(struct drm_connector *connector)
 {
     struct virtio_gpu_output *o = output_of(connector, connector);
@@ -3362,12 +3363,14 @@ static int conn_edid_modes(struct drm_connector *connector)
     uint32_t len = 0;
     int count;
 
-    if (edid) {
-        mutex_lock(&o->vg->display_lock);
-        len = o->edid_len;
-        k_memcpy(edid, o->edid, len);
-        mutex_unlock(&o->vg->display_lock);
+    if (!edid) {
+        connector->nomem = 1;
+        return 0;
     }
+    mutex_lock(&o->vg->display_lock);
+    len = o->edid_len;
+    k_memcpy(edid, o->edid, len);
+    mutex_unlock(&o->vg->display_lock);
     count = drm_connector_update_edid(connector, len ? edid : NULL, len);
     kfree(edid);
     return count;

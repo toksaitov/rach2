@@ -509,9 +509,9 @@ static int block_valid(uint8_t *block, int base)
  * block repaired, the extensions it names that are there and valid, and the
  * base's count and checksum made to match. Returns the copy, kmalloc'd, with
  * its block count in `*blocks`, or NULL for an EDID whose base block is not
- * valid or with no memory.
+ * valid, and with no memory, for which alone `*nomem` is set.
  */
-static uint8_t *edid_clean(const uint8_t *edid, uint32_t len, uint32_t *blocks)
+static uint8_t *edid_clean(const uint8_t *edid, uint32_t len, uint32_t *blocks, int *nomem)
 {
     uint32_t want, have, i, n = 1;
     uint8_t *copy;
@@ -523,6 +523,7 @@ static uint8_t *edid_clean(const uint8_t *edid, uint32_t len, uint32_t *blocks)
     have = len / EDID_LENGTH;
     copy = (uint8_t *)kmalloc((want < have ? want : have) * EDID_LENGTH);
     if (!copy) {
+        *nomem = 1;
         return NULL;
     }
     k_memcpy(copy, edid, EDID_LENGTH);
@@ -551,7 +552,8 @@ static uint8_t *edid_clean(const uint8_t *edid, uint32_t len, uint32_t *blocks)
  * which play the part of Linux's connector->probed_modes, since some steps
  * look at what earlier ones added. `vics` are the VICs of the CTA video
  * data blocks, 0 for one the tables lack; `hdmi` is what a walk for
- * drm_edid_hdmi_info fills.
+ * drm_edid_hdmi_info fills. `nomem` says that a mode or the cleaned copy found
+ * no memory, so that the modes are not all there.
  */
 struct edid_parse {
     const uint8_t *edid;
@@ -1857,14 +1859,15 @@ static void parse_free(struct edid_parse *p)
 }
 
 /** Clean `edid` and find its modes into `*p`, kmalloc'd; the cleaned copy
- * is returned, or NULL for an EDID that is not valid. */
+ * is returned, or NULL for an EDID that is not valid or with no memory
+ * (`p->nomem`). */
 static uint8_t *parse(const uint8_t *edid, uint32_t len, struct edid_parse *p)
 {
     uint8_t *clean;
 
     k_memset(p, 0, sizeof(*p));
     p->tail = &p->head;
-    clean = edid_clean(edid, len, &p->blocks);
+    clean = edid_clean(edid, len, &p->blocks, &p->nomem);
     if (clean) {
         p->edid = clean;
         parse_modes(p);
@@ -1881,14 +1884,15 @@ int drm_edid_parse_modes(const uint8_t *edid, uint32_t len,
     int n = 0;
 
     if (!p) {
-        return 0;
+        return -ENOMEM;
     }
     clean = parse(edid, len, p);
-    for (e = p->head; e; e = e->next) {
+    for (e = p->head; e && !p->nomem; e = e->next) {
         if (add(&e->info, arg) == 0) {
             n++;
         }
     }
+    n = p->nomem ? -ENOMEM : n;
     parse_free(p);
     kfree(clean);
     kfree(p);
@@ -2038,7 +2042,8 @@ uint32_t drm_av_sync_delay(const struct drm_connector *connector,
 
 /** Set `connector`'s EDID property and what it says, its ELD among them,
  * from `edid` of `len` bytes, cleaned; the cleaned copy into `*out` with its
- * blocks when `out` is not NULL, which the caller frees. */
+ * blocks when `out` is not NULL, which the caller frees. With no memory the
+ * connector keeps what it had, `nomem` is set in it and `*out` is NULL. */
 static void update_property(struct drm_connector *connector, const uint8_t *edid, uint32_t len,
                             uint8_t **out, uint32_t *out_blocks)
 {
@@ -2048,12 +2053,23 @@ static void update_property(struct drm_connector *connector, const uint8_t *edid
     uint32_t blocks = 0;
     uint8_t *clean;
     int32_t err = 0;
+    int nomem = 0;
 
-    clean = edid_clean(edid, len, &blocks);
+    if (out) {
+        *out = NULL;
+    }
+    clean = edid_clean(edid, len, &blocks, &nomem);
     /* A new blob each time, made before the old one goes, as Linux's
      * drm_property_replace_global_blob makes it. */
     if (clean) {
         blob = drm_property_create_blob(dev, blocks * EDID_LENGTH, clean, &err);
+    }
+    if (nomem || err == -ENOMEM ||
+        drm_edid_hdmi_info(NULL, clean, clean ? blocks * EDID_LENGTH : 0, &info) != 0) {
+        connector->nomem = 1;
+        drm_property_blob_put(blob);
+        kfree(clean);
+        return;
     }
     drm_property_blob_put(connector->edid);
     connector->edid = blob;
@@ -2061,7 +2077,6 @@ static void update_property(struct drm_connector *connector, const uint8_t *edid
                                   blob ? blob->base.id : 0);
     connector->mm_width = clean ? clean[0x15] * 10u : 0;
     connector->mm_height = clean ? clean[0x16] * 10u : 0;
-    drm_edid_hdmi_info(NULL, clean, clean ? blocks * EDID_LENGTH : 0, &info);
     connector->bpc = info.bpc;
     connector->min_vfreq = info.min_vfreq;
     connector->max_vfreq = info.max_vfreq;
@@ -2080,6 +2095,20 @@ void drm_connector_update_edid_property(struct drm_connector *connector, const u
     update_property(connector, edid, len, NULL, NULL);
 }
 
+/** Add the modes of the EDID `edid` of `len` bytes to `connector`'s probed
+ * modes: the number added, 0 with `nomem` set in it when there was no memory
+ * for them. */
+static int add_edid_modes(struct drm_connector *connector, const uint8_t *edid, uint32_t len)
+{
+    int n = drm_edid_parse_modes(edid, len, add_probed, connector);
+
+    if (n < 0) {
+        connector->nomem = 1;
+        n = 0;
+    }
+    return n;
+}
+
 int drm_connector_update_edid(struct drm_connector *connector, const uint8_t *edid, uint32_t len)
 {
     uint32_t blocks = 0;
@@ -2092,7 +2121,7 @@ int drm_connector_update_edid(struct drm_connector *connector, const uint8_t *ed
     }
     update_property(connector, edid, len, &clean, &blocks);
     if (clean) {
-        n = drm_edid_parse_modes(clean, blocks * EDID_LENGTH, add_probed, connector);
+        n = add_edid_modes(connector, clean, blocks * EDID_LENGTH);
     }
     kfree(clean);
     return n;
@@ -2102,9 +2131,7 @@ int drm_connector_add_edid_modes(struct drm_connector *connector)
 {
     struct drm_property_blob *blob = connector->edid;
 
-    return blob ? drm_edid_parse_modes((const uint8_t *)blob->data, blob->length, add_probed,
-                                       connector)
-                : 0;
+    return blob ? add_edid_modes(connector, (const uint8_t *)blob->data, blob->length) : 0;
 }
 
 uint32_t drm_match_cea_mode(const struct drm_mode_modeinfo *mode)
@@ -2197,8 +2224,8 @@ static void monitor_range(struct edid_parse *p, const uint8_t *d, void *closure)
     }
 }
 
-void drm_edid_hdmi_info(const struct drm_connector *connector, const uint8_t *edid, uint32_t len,
-                        struct drm_edid_hdmi_info *info)
+int32_t drm_edid_hdmi_info(const struct drm_connector *connector, const uint8_t *edid, uint32_t len,
+                           struct drm_edid_hdmi_info *info)
 {
     struct edid_parse p;
     uint8_t *clean;
@@ -2211,9 +2238,9 @@ void drm_edid_hdmi_info(const struct drm_connector *connector, const uint8_t *ed
         len = connector->edid_override_len;
     }
     k_memset(&p, 0, sizeof(p));
-    clean = edid ? edid_clean(edid, len, &p.blocks) : NULL;
+    clean = edid ? edid_clean(edid, len, &p.blocks, &p.nomem) : NULL;
     if (!clean) {
-        return;
+        return p.nomem ? -ENOMEM : 0;
     }
     p.edid = clean;
     /* Linux's drm_get_monitor_range, before the revision and input
@@ -2226,7 +2253,7 @@ void drm_edid_hdmi_info(const struct drm_connector *connector, const uint8_t *ed
      * EDID 1.3 or later alone. */
     if (clean[0x13] < 3 || !info->digital) {
         kfree(clean);
-        return;
+        return 0;
     }
     for (b = 1; b < p.blocks; b++) {
         cta |= clean[b * EDID_LENGTH] == CEA_EXT;
@@ -2251,6 +2278,7 @@ void drm_edid_hdmi_info(const struct drm_connector *connector, const uint8_t *ed
         info->bpc = edid_depth[(clean[0x14] >> 4) & 7u];
     }
     kfree(clean);
+    return 0;
 }
 
 int drm_default_rgb_quant_limited(const struct drm_mode_modeinfo *mode)

@@ -2083,6 +2083,7 @@ int32_t drm_mode_probed_add(struct drm_connector *connector, const struct drm_mo
     struct drm_display_mode *m = (struct drm_display_mode *)kmalloc(sizeof(*m)), **link;
 
     if (!m) {
+        connector->nomem = 1;
         return -ENOMEM;
     }
     m->info = *mode;
@@ -2246,13 +2247,24 @@ static struct drm_display_mode *update_and_validate(struct drm_connector *connec
     return kept;
 }
 
+/** The end of a probe of `connector` that found no memory (`nomem`): the modes
+ * probed so far go, and the status is `status`, the one before, with the modes
+ * of the last probe. -ENOMEM. */
+static int probe_undo(struct drm_connector *connector, int status)
+{
+    modes_free(&connector->probed_modes);
+    connector->status = status;
+    return -ENOMEM;
+}
+
 /** drm_helper_probe_single_connector_modes's work, with the device held
  * awake. */
 static int probe_modes(struct drm_connector *connector, uint32_t max_width, uint32_t max_height)
 {
     struct drm_display_mode *kept, *m;
-    int count = 0;
+    int count = 0, was = connector->status;
 
+    connector->nomem = 0;
     if (connector->force) {
         connector->status =
             connector->force == DRM_FORCE_ON || connector->force == DRM_FORCE_ON_DIGITAL
@@ -2265,6 +2277,9 @@ static int probe_modes(struct drm_connector *connector, uint32_t max_width, uint
         connector->status = connector->funcs && connector->funcs->detect
                                 ? connector->funcs->detect(connector, 1)
                                 : DRM_CONNECTOR_CONNECTED;
+    }
+    if (connector->nomem) {
+        return probe_undo(connector, was);
     }
     modes_free(&connector->probed_modes);
     if (connector->status == DRM_CONNECTOR_DISCONNECTED) {
@@ -2300,11 +2315,17 @@ static int probe_modes(struct drm_connector *connector, uint32_t max_width, uint
             }
         }
     }
+    if (connector->nomem) {
+        return probe_undo(connector, was);
+    }
     kept = update_and_validate(connector, max_width, max_height);
     /* Every detachable DisplayPort sink takes 640x480 at 60 Hz (DP 1.4a
      * 5.2.1.2), so Linux tries it when validation left no mode. */
     if (!kept && connector->connector_type == DRM_MODE_CONNECTOR_DisplayPort) {
         drm_add_modes_noedid(connector, 640, 480);
+        if (connector->nomem) {
+            return probe_undo(connector, was);
+        }
         kept = update_and_validate(connector, max_width, max_height);
     }
     modes_sort(&kept);
@@ -2692,8 +2713,10 @@ static int32_t modes_gather(struct drm_connector *connector, struct drm_file *fi
  * GETCONNECTOR's part under the commit lock, as Linux's under its
  * mode_config mutex: the probe the master asks for with no room for modes,
  * then the status, size and encoder, and the modes gathered by
- * modes_gather into `*out`. 0, -ENOMEM, or -EINTR for a signal while a
- * commit, which may wait on its in-fences without limit, holds the lock.
+ * modes_gather into `*out`. 0; -ENOMEM, also for a probe that found no memory,
+ * where the call waits for reclaim and probes again (`syscall_refused_again`);
+ * or -EINTR for a signal while a commit, which may wait on its in-fences
+ * without limit, holds the lock.
  */
 static int32_t getconnector_locked(struct drm_device *dev, struct drm_connector *connector,
                                    struct drm_file *file, struct drm_mode_get_connector *req,
@@ -2706,9 +2729,11 @@ static int32_t getconnector_locked(struct drm_device *dev, struct drm_connector 
     if (rc != 0) {
         return rc;
     }
-    if (room == 0 && drm_is_current_master(file)) {
+    if (room == 0 && drm_is_current_master(file) &&
         drm_helper_probe_single_connector_modes(connector, dev->mode_config.max_width,
-                                                dev->mode_config.max_height);
+                                                dev->mode_config.max_height) < 0) {
+        drm_modeset_unlock(dev);
+        return -ENOMEM;
     }
     req->mm_width = connector->mm_width;
     req->mm_height = connector->mm_height;

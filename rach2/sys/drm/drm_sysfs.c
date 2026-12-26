@@ -249,15 +249,16 @@ static int word_is(const char *s, uint32_t len, const char *w)
  * on, on-digital or off sets what the connector is forced to, and a change,
  * or detect, probes it again under the commit lock, so that its status and
  * modes, and the driver's `force` hook, follow at once; a change is told as
- * a hotplug. -EINVAL for any other word, or -ENODEV once the device is
- * unplugged, since the unplug may hold the lock while it waits for this
- * write to end.
+ * a hotplug. -EINVAL for any other word; -ENOMEM for a probe that found no
+ * memory, with what the connector was forced to put back, so that the write
+ * waits for reclaim and runs again; or -ENODEV once the device is unplugged,
+ * since the unplug may hold the lock while it waits for this write to end.
  */
 static int32_t store_connector_status(void *obj, int arg, const char *buf, uint32_t len)
 {
     struct drm_connector *c = (struct drm_connector *)obj;
     struct drm_device *dev = c->dev;
-    int force, old;
+    int force, old, rc = 0;
 
     (void)arg;
     if (word_is(buf, len, "detect")) {
@@ -277,10 +278,16 @@ static int32_t store_connector_status(void *obj, int arg, const char *buf, uint3
     old = c->force;
     c->force = force;
     if (old != force || force == DRM_FORCE_UNSPECIFIED) {
-        drm_helper_probe_single_connector_modes(c, dev->mode_config.max_width,
-                                                dev->mode_config.max_height);
+        rc = drm_helper_probe_single_connector_modes(c, dev->mode_config.max_width,
+                                                     dev->mode_config.max_height);
+    }
+    if (rc < 0) {
+        c->force = old;
     }
     drm_modeset_unlock(dev);
+    if (rc < 0) {
+        return rc;
+    }
     if (old != force) {
         drm_kms_hotplug_event(dev);
     }

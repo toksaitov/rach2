@@ -1371,7 +1371,8 @@ struct drm_display_mode {
  * connector->eld (`drm_edid_to_eld`), all zero without an EDID, and the
  * latencies are those of its HDMI block, Linux's fields of the same names,
  * for `drm_av_sync_delay`; all are written with the EDID property, under
- * `mode_lock`.
+ * `mode_lock`. `nomem` says that a request of the probe under way found no
+ * memory, which fails the probe, under the same lock.
  */
 struct drm_connector {
     struct drm_mode_object base;
@@ -1382,7 +1383,8 @@ struct drm_connector {
     char name[DRM_CONNECTOR_NAME_LEN];
     int status; /* DRM_CONNECTOR_* */
     int force;  /* DRM_FORCE_* */
-    int dpms;   /* DRM_MODE_DPMS_ON or DRM_MODE_DPMS_OFF */
+    int nomem;
+    int dpms; /* DRM_MODE_DPMS_ON or DRM_MODE_DPMS_OFF */
     /* Whether the connector takes interlaced, doublescan and stereo modes,
      * Linux's drm_connector fields of the same names. */
     int interlace_allowed, doublescan_allowed, stereo_allowed;
@@ -1738,7 +1740,9 @@ int32_t drm_mode_convert_umode(struct drm_mode_modeinfo *out, const struct drm_m
 /** `n` divided by `d`, which is not 0: the kernel links no libgcc, whose
  * `__udivdi3` an i686 64-bit division would call. */
 uint64_t drm_div64(uint64_t n, uint64_t d);
-/** Add a copy of `mode` to `connector`'s probed modes. 0 or -ENOMEM. */
+/** Add a copy of `mode` to `connector`'s probed modes. 0, or -ENOMEM with
+ * `nomem` set in the connector, by which the probe fails whatever the driver's
+ * `get_modes` makes of it. */
 int32_t drm_mode_probed_add(struct drm_connector *connector, const struct drm_mode_modeinfo *mode);
 /**
  * Probe `connector` as Linux's drm_helper_probe_single_connector_modes:
@@ -1747,7 +1751,9 @@ int32_t drm_mode_probed_add(struct drm_connector *connector, const struct drm_mo
  * if sane, at most `max_width` by `max_height` (0: no limit), of flags the
  * connector allows and valid to the driver, without duplicates, sorted
  * preferred first, then by area, refresh and clock. Returns the number of
- * modes. May sleep in `detect` and `get_modes`.
+ * modes, or -ENOMEM with the status and the modes of the last probe kept: a
+ * program's call returns it, waits for reclaim and probes again. May sleep in
+ * `detect` and `get_modes`.
  */
 int drm_helper_probe_single_connector_modes(struct drm_connector *connector, uint32_t max_width,
                                             uint32_t max_height);
@@ -1762,7 +1768,8 @@ int drm_cvt_mode(int hdisplay, int vdisplay, int vrefresh, int reduced, int inte
                  struct drm_mode_modeinfo *m);
 /** Parse the EDID `edid` of `len` bytes into its modes, in the order Linux
  * adds them, through `add(mode, arg)` for each; the number added, 0 for an
- * EDID that is not valid. For drm_connector_update_edid and its tests. */
+ * EDID that is not valid, or -ENOMEM with none added. For
+ * drm_connector_update_edid and its tests. */
 int drm_edid_parse_modes(const uint8_t *edid, uint32_t len,
                          int (*add)(const struct drm_mode_modeinfo *mode, void *arg), void *arg);
 
@@ -2409,17 +2416,21 @@ int32_t drm_crtc_add_crc_entry(struct drm_crtc *crtc, int has_frame, uint32_t fr
 /** Set `connector`'s EDID property, size in millimetres, bits a colour and
  * refresh range from the sink's `edid` of `len` bytes, or from its
  * override if connected, and add its modes to the probed modes. Return
- * the number added. Clear the property when no EDID is available. */
+ * the number added. Clear the property when no EDID is available. With no
+ * memory `nomem` is set in the connector, which keeps the property and what
+ * goes with it when they could not be made. */
 int drm_connector_update_edid(struct drm_connector *connector, const uint8_t *edid, uint32_t len);
 /** Set `connector`'s EDID property, size, bits a colour and refresh range
  * from `edid` of `len` bytes as given, with no override taken and no mode
  * added, or clear them for NULL, as Linux's drm_edid_connector_update does
- * from a driver's detect. Under the device's mode_lock. */
+ * from a driver's detect. With no memory as drm_connector_update_edid. Under
+ * the device's mode_lock. */
 void drm_connector_update_edid_property(struct drm_connector *connector, const uint8_t *edid,
                                         uint32_t len);
 /** Add the modes of `connector`'s EDID blob, which a driver's detect set
  * with drm_connector_update_edid_property, to its probed modes, Linux's
- * drm_edid_connector_add_modes. The number added, 0 for no blob. */
+ * drm_edid_connector_add_modes. The number added, 0 for no blob and, with
+ * `nomem` set in the connector, for no memory. */
 int drm_connector_add_edid_modes(struct drm_connector *connector);
 
 /** The CEA-861 mode of VIC `vic` into `out`, of type DRIVER and named,
@@ -2467,9 +2478,9 @@ struct drm_edid_hdmi_info {
 
 /** Read `info` from the EDID `edid` of `len` bytes, or from `connector`'s
  * override when it has one and `connector` is not NULL; all 0 for an EDID
- * that is not valid. */
-void drm_edid_hdmi_info(const struct drm_connector *connector, const uint8_t *edid, uint32_t len,
-                        struct drm_edid_hdmi_info *info);
+ * that is not valid. 0, or -ENOMEM with `info` all 0. */
+int32_t drm_edid_hdmi_info(const struct drm_connector *connector, const uint8_t *edid, uint32_t len,
+                           struct drm_edid_hdmi_info *info);
 
 /** Whether `mode` takes limited range RGB by default, Linux's
  * drm_default_rgb_quant_range: every CEA mode but VIC 1. */
