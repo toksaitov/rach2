@@ -83,6 +83,25 @@ static long field(const char *path, const char *name)
     return -1;
 }
 
+/* The datagrams for which a UDP socket's queue had no room or no memory, since
+ * the start: RcvbufErrors, the fifth figure of the second line of "Udp:". */
+static long dropped(void)
+{
+    int fd = open("/proc/net/snmp", O_RDONLY);
+    ssize_t got = fd < 0 ? 0 : read(fd, text, sizeof(text) - 1);
+    char *p;
+    long n = -1;
+
+    text[got > 0 ? got : 0] = 0;
+    close(fd);
+    p = strstr(text, "\nUdp: ");
+    p = p ? strstr(p + 1, "\nUdp: ") : NULL;
+    if (p) {
+        sscanf(p, "\nUdp: %*d %*d %*d %*d %ld", &n);
+    }
+    return n;
+}
+
 /* Read `kib` of the file, from where the last read ended. */
 static void fill(long kib)
 {
@@ -268,7 +287,7 @@ static void cache(uid_t uid, int seconds)
 {
     pid_t pids[5];
     unsigned long calls, failed, gone;
-    long cached, least = 1 << 30;
+    long cached, least = 1 << 30, drops = dropped();
     int i, k, st;
     double end, worst = 0;
 
@@ -315,6 +334,8 @@ static void cache(uid_t uid, int seconds)
     }
     printf("NET %s: longest %.2f s, cached never below %ld KiB, oom_kill %ld\n", uid ? "user" : "root",
            worst, least, field("/proc/vmstat", "oom_kill"));
+    printf("NET %s: %ld datagrams dropped at the receiver's queue\n", uid ? "user" : "root",
+           dropped() - drops);
 }
 
 /* Take every frame, then time the call of each kind that finds none. The
