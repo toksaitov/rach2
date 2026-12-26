@@ -13,24 +13,23 @@
  * oom_score_adj to -1000, so that only its children's memory goes to swap
  * and only they may be chosen.
  *
- * * progress: a child at oom_score_adj 500 writes STREAM_MIB of fresh
- *   memory every 100 ms for STREAM_SECONDS, each page once, up to five
- *   times the machine's memory, and exits. Reclaim writes its memory out as
- *   fast as it comes, and nothing of it is read back, so it must end of
- *   itself with no victim chosen.
- * * stall: a holder at oom_score_adj -1000 writes a little more than the
- *   thrasher will and sleeps, so that only its protection keeps it from
- *   being the first choice. Then a thrasher at 0 writes a region of a
- *   quarter more than MemAvailable and touches its pages in a random order
- *   from THRASH_THREADS threads, as a program of many threads does whose
- *   working set no longer fits, until it dies. The stall begins when the
- *   first page of the working set is read back after the fill
- *   (workingset_activate_anon and _file), where the rule's 20 seconds
- *   begin. The thrasher must die of SIGKILL, with one victim counted, of
- *   reason stall (oom_kill_stall in /proc/vmstat), 20 to 40 seconds into
- *   the stall, less the 100 ms by which the row may see its start late, and
- *   the kernel log must name it with reason stall after the rule's own
- *   line. The holder must still live.
+ * * progress: a child at oom_score_adj 500 writes STREAM_MIB of fresh   memory
+ * every 100 ms for STREAM_SECONDS, each page once, up to five   times the
+ * machine's memory, and exits. Reclaim writes its memory out as   fast as it
+ * comes, and nothing of it is read back, so it must end of   itself with no
+ * victim chosen. * stall: a holder at oom_score_adj -1000 writes a little more
+ * than the   thrasher will and sleeps, so that only its protection keeps it
+ * from   being the first choice. Then a thrasher at 0 writes a region of a
+ * quarter more than MemAvailable and touches its pages in a random order
+ * from THRASH_THREADS threads a processor, as a program of many threads does
+ * whose   working set no longer fits, until it dies. It is alone in a group
+ * right below the root, a unit, whose own full pressure the rule judges, as
+ * systemd-oomd does, and which its memory.pressure shows. The thrasher must
+ * die of SIGKILL, with one victim counted, of reason stall (oom_kill_stall
+ * in /proc/vmstat), once the avg10 of that file's full line has stood at   50%
+ * for 20 seconds, less what the averages' step of 2 seconds and the   rule's
+ * look once a second leave open, and the kernel log must name it with   reason
+ * stall after the rule's own line. The holder must still live.
  *
  * Every 5 seconds of each row it prints free memory, swap in use, the
  * machine's memory pressure and the working set read back, for the record.
@@ -41,12 +40,13 @@
  * STALLKILLMUSL FAIL with the reason of each that failed and exits 1. Run it
  * as root on a machine of 128 MiB and two processors with no other area on,
  * from the debug shell, under KVM, with a disk of 1 GiB whose first partition
- * mkswap has prepared and which QEMU holds to 5000 requests a second
- * (throttling.iops-total=5000). The rule judges the thrasher's own pressure,
- * as systemd-oomd does, and that passes 50% only where its threads wait for
- * the disk most of the time: on a disk as fast as the host's memory the
- * thrasher stands at 50% here and at 30% on Linux 6.18, and under TCG a
- * fault's own work takes as long as its read:
+ * mkswap has prepared and which QEMU holds to 2000 requests a second
+ * (throttling.iops-total=2000). The figure passes 50% only where the threads
+ * wait for the disk most of the time. In such a unit it stands at 66% here and
+ * at 56 to 60% on Linux 6.18; with 5000 requests a second at 50 to 52% here and
+ * 45 to 49% there, about the limit, and on a disk as fast as the host's memory
+ * at 27% and 31%, where nothing is ended. Under TCG a fault's own work takes as
+ * long as its read:
  *
  *     exec /musl/stallkillmusl /dev/disk0p1
  */
@@ -60,6 +60,8 @@
 #include <string.h>
 #include <sys/klog.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
 #include <sys/swap.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -69,13 +71,18 @@
 #define MIB            (1024ul * 1024ul)
 #define STREAM_MIB     1ul  /* written each 100 ms by the progress row */
 #define STREAM_SECONDS 70ul /* the progress row's length */
-#define THRASH_THREADS 4u   /* the stall row's thrasher's threads */
-#define STALL_FIRST    20.0 /* the rule's least time into the stall */
-#define POLL_LATE      0.1  /* the most by which a row sees the stall late */
-#define STALL_LAST     40.0 /* its most */
+#define THRASH_THREADS 2u   /* the stall row's thrasher's threads a processor */
+#define STALL_LIMIT    50.0 /* the rule's limit on the unit's full, in per cent */
+#define STALL_FIRST    17.0 /* the least time at the limit before the kill */
+#define STALL_LAST     25.0 /* its most */
 #define STALL_WAIT     120  /* seconds the stall row waits for its victim */
 #define LOG_BYTES      (128 * 1024)
 #define ZSWAP_ENABLED  "/sys/module/zswap/parameters/enabled"
+#define CGROUP_ROOT    "/sys/fs/cgroup"
+#define UNIT           CGROUP_ROOT "/stallkillmusl"
+
+/* Whether the check mounted the hierarchy, and made the unit. */
+static int mounted, made;
 
 /* The failed checks. */
 static int failures;
@@ -184,11 +191,63 @@ static int zswap_off(void)
     return 1;
 }
 
-/** Print the machine's figures at `t` seconds into the row `row`. */
+/** Make the unit, a group right below the root, mounting the cgroup2 hierarchy
+ * when it is not there; 0, or -1 with the failure recorded. */
+static int unit_make(void)
+{
+    if (access(CGROUP_ROOT "/cgroup.procs", F_OK) != 0) {
+        if (mount("cgroup2", CGROUP_ROOT, "cgroup2", 0, NULL) != 0) {
+            fail("mount cgroup2");
+            return -1;
+        }
+        mounted = 1;
+    }
+    if (mkdir(UNIT, 0755) != 0) {
+        fail("make the unit");
+        return -1;
+    }
+    made = 1;
+    return 0;
+}
+
+/** Remove what `unit_make` made. */
+static void unit_remove(void)
+{
+    if (made && rmdir(UNIT) != 0) {
+        fail("remove the unit");
+    }
+    if (mounted && umount(CGROUP_ROOT) != 0) {
+        fail("unmount cgroup2");
+    }
+    made = mounted = 0;
+}
+
+/** The avg10 of the unit's full pressure, in per cent, which the rule judges,
+ * or -1. */
+static double unit_full(void)
+{
+    char line[128];
+    double full = -1;
+    FILE *fp = fopen(UNIT "/memory.pressure", "r");
+
+    if (!fp) {
+        return -1;
+    }
+    while (fgets(line, sizeof(line), fp)) {
+        if (sscanf(line, "full avg10=%lf", &full) == 1) {
+            break;
+        }
+    }
+    fclose(fp);
+    return full;
+}
+
+/** Print the machine's figures at `t` seconds into the row `row`, and the
+ * unit's pressure once there is one. */
 static void reading(const char *row, double t)
 {
     char line[128] = "";
-    FILE *fp = fopen("/proc/pressure/memory", "r");
+    FILE *fp = fopen(made ? UNIT "/memory.pressure" : "/proc/pressure/memory", "r");
 
     if (fp) {
         if (fgets(line, sizeof(line), fp)) {
@@ -279,16 +338,17 @@ static void *thrash_thread(void *arg)
     return NULL;
 }
 
-/** The stall row's thrasher: write `bytes`, say so on `done`, then touch
- * its pages from THRASH_THREADS threads until it is ended, as a program of
- * many threads does whose working set no longer fits. */
+/** The stall row's thrasher: join the unit, write `bytes`, say so on `done`,
+ * then touch its pages from THRASH_THREADS threads a processor until it is
+ * ended, as a program of many threads does whose working set no longer fits.
+ * */
 static void thrash(size_t bytes, int done)
 {
     pthread_t t;
     size_t off;
-    uintptr_t i;
+    uintptr_t i, threads = (uintptr_t)sysconf(_SC_NPROCESSORS_ONLN) * THRASH_THREADS;
 
-    if (set_adj(0) != 0) {
+    if (put(UNIT "/cgroup.procs", "0") != 0 || set_adj(0) != 0) {
         _exit(2);
     }
     thrash_pages = bytes / PAGE;
@@ -302,7 +362,7 @@ static void thrash(size_t bytes, int done)
     if (write(done, "f", 1) != 1) {
         _exit(4);
     }
-    for (i = 1; i < THRASH_THREADS; i++) {
+    for (i = 1; i < threads; i++) {
         if (pthread_create(&t, NULL, thrash_thread, (void *)(2463534242u + i * 7919u)) != 0) {
             _exit(5);
         }
@@ -382,14 +442,13 @@ static int logged_stall(pid_t pid)
 /**
  * Watch the thrasher `pid` until it dies or STALL_WAIT passes, when it is
  * ended here and the row fails. `fd` gives its byte once it has filled its
- * memory; the stall starts at the first reading after that which finds a
- * page of the working set read back, and goes in `stalled`, in seconds after
- * `start` as is the return value, the time of the death.
+ * memory. `*over` is the reading from which the unit's full pressure stood at
+ * the limit until the death, 0 for none, in seconds after `start` as is the
+ * return value, the time of the death.
  */
-static double watch(pid_t pid, int fd, double start, int *status, double *stalled)
+static double watch(pid_t pid, int fd, double start, int *status, double *over)
 {
-    double filled = 0, died = 0, next = 5.0;
-    long long base = 0;
+    double filled = 0, died = 0, next = 5.0, full;
     pid_t got;
     char c;
 
@@ -401,12 +460,15 @@ static double watch(pid_t pid, int fd, double start, int *status, double *stalle
         }
         if (filled == 0 && read(fd, &c, 1) == 1) {
             filled = now() - start;
-            base = read_back();
             printf("stallkillmusl: stall: the thrasher filled its memory in %.1f s\n", filled);
         }
-        if (filled != 0 && *stalled == 0 && read_back() > base) {
-            *stalled = now() - start;
-            printf("stallkillmusl: stall: its working set is read back from %.1f s\n", *stalled);
+        full = unit_full();
+        if (full < STALL_LIMIT) {
+            *over = 0;
+        } else if (*over == 0) {
+            *over = now() - start;
+            printf("stallkillmusl: stall: the unit's full pressure is at %.2f%% from %.1f s\n",
+                   full, *over);
         }
         if (now() - start >= next) {
             reading("stall", now() - start);
@@ -430,7 +492,7 @@ static void row_stall(long long avail_kib)
 {
     size_t bytes = (size_t)avail_kib * 1024u / 4u * 5u;
     long long stalls = vmstat("oom_kill_stall"), kills = vmstat("oom_kill");
-    double start, stalled = 0, died;
+    double start, over = 0, died;
     int status = 0, pipefd[2];
     pid_t holder, pid;
     char c;
@@ -466,19 +528,19 @@ static void row_stall(long long avail_kib)
         waitpid(holder, NULL, 0);
         return;
     }
-    died = watch(pid, pipefd[0], start, &status, &stalled);
+    died = watch(pid, pipefd[0], start, &status, &over);
     close(pipefd[0]);
-    printf("stallkillmusl: stall: the thrasher died %.1f s after its start, %.1f s into the "
-           "stall\n",
-           died, died - stalled);
+    printf("stallkillmusl: stall: the thrasher died %.1f s after its start, its unit at the "
+           "limit for %.1f s\n",
+           died, over == 0 ? 0 : died - over);
     if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
         fail("stall: the thrasher did not die of SIGKILL");
     }
     if (vmstat("oom_kill_stall") != stalls + 1 || vmstat("oom_kill") != kills + 1) {
         fail("stall: not one victim of reason stall");
     }
-    if (stalled == 0 || died - stalled < STALL_FIRST - POLL_LATE || died - stalled > STALL_LAST) {
-        fail("stall: the victim was not chosen 20 to 40 s into the stall");
+    if (over == 0 || died - over < STALL_FIRST || died - over > STALL_LAST) {
+        fail("stall: the victim was not chosen after 20 s at the limit");
     }
     if (!logged_stall(pid)) {
         fail("stall: the kernel log does not name the victim after the rule's line");
@@ -520,7 +582,10 @@ int main(int argc, char **argv)
         fail("/proc/vmstat has no oom_kill_stall or oom_refused");
     }
     row_progress(total);
-    row_stall(field("/proc/meminfo", "MemAvailable"));
+    if (unit_make() == 0) {
+        row_stall(field("/proc/meminfo", "MemAvailable"));
+    }
+    unit_remove();
     if (swapoff(argv[1]) != 0) {
         printf("stallkillmusl: fail: swapoff: %s\n", strerror(errno));
         failures++;
