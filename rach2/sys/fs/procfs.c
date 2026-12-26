@@ -12834,7 +12834,7 @@ static int32_t sysctl_num_write(fd_entry_t *e, int entry, const char __user *buf
     }
     sysctl_skip(text, n, &at);
     kfree(text);
-    if (rc != 0 && rc != -ENODEV && sysctl_refusal_kept(entry)) {
+    if (rc != 0 && rc != -ENODEV && rc != -ENOMEM && sysctl_refusal_kept(entry)) {
         sysctl_num_kept(entry);
         return (int32_t)count;
     }

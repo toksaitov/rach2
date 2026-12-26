@@ -2032,7 +2032,8 @@ static int32_t do_ping(int call, const unsigned long *args)
     if (call == SC_PING_DATA) {
         return do_ping_data(args);
     }
-    return call == SC_PING6 ? do_ping6(args) : (int32_t)icmp_ping((uint32_t)args[0]);
+    return call_refused_end(call == SC_PING6 ? do_ping6(args)
+                                             : (int32_t)icmp_ping((uint32_t)args[0]));
 }
 
 /** Whether the handshake of `sock` has completed: ESTABLISHED, or
