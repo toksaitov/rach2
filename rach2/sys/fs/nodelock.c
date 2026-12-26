@@ -454,6 +454,21 @@ void vfs_rename_unlock(struct vfs_rename_hold *h)
     k_memset(h, 0, sizeof(*h));
 }
 
+void vfs_places_follow(struct vfs_mount *base)
+{
+    if (base->type->file_locked) {
+        sleep_lock_take(&base->rename);
+        vfs_places_renamed(base);
+        sleep_lock_give(&base->rename);
+    } else if (vfs_served(base)) {
+        vfs_places_renamed(base);
+    } else {
+        vfs_ns_lock(base);
+        vfs_places_renamed(base);
+        vfs_ns_unlock(base);
+    }
+}
+
 void vfs_rename_settle(struct vfs_mount *mnt)
 {
     struct vfs_mount *base = base_of(mnt);
@@ -461,6 +476,9 @@ void vfs_rename_settle(struct vfs_mount *mnt)
     if (base->type->file_locked) {
         sleep_lock_take(&base->rename);
         sleep_lock_give(&base->rename);
+    } else if (!vfs_served(base)) {
+        vfs_ns_lock(base);
+        vfs_ns_unlock(base);
     }
 }
 

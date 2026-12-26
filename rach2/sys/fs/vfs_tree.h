@@ -212,4 +212,7 @@ struct vfs_mount *vfs_mount_off(struct vfs_mount *c, struct vfs_mount *off);
  * since. The caller does not hold the tree lock and reaps afterwards. */
 void vfs_places_put(struct vfs_mount *off);
 
+/* Whether a mount has `place_owed` set. Under the tree lock. */
+extern int vfs_places_owed;
+
 #endif /* _VFS_TREE_H_ */

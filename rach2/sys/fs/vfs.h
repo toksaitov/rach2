@@ -1031,6 +1031,9 @@ struct vfs_mount {
     struct vfs_mount *twin;
     const char *place_next;
     int mark;
+    /* Set when an unmount left the mount a place it no longer has, for want of
+     * memory: `vfs_places_put` gives it the right one. */
+    int place_owed;
     /* On a base mount, the subtype mount(2) named after the type and a dot,
      * as "sshfs" of "fuse.sshfs", which the mount tables show the same way;
      * vfs_text_none for none. A string of the record (vfs_tree.h). */
@@ -2009,8 +2012,8 @@ void vfs_rename_unlock(struct vfs_rename_hold *h);
  * every rename there whose change a walk that has ended may have met: for a
  * bind, which reads the mounts below its source by their places. The caller
  * holds no lock of a node and checks its walk's stamp after it, which finds
- * the renames that come later. Nothing on a type without `file_locked`,
- * whose rename sleeps nowhere between its change and the places. May sleep.
+ * the renames that come later. Nothing for a file system that a daemon serves
+ * (`vfs_served`), whose rename lasts as long as its daemon likes. May sleep.
  */
 void vfs_rename_settle(struct vfs_mount *mnt);
 
@@ -2029,6 +2032,12 @@ void vfs_binds_renamed(const struct vfs_rename_hold *h);
  * a node. May sleep.
  */
 void vfs_places_renamed(struct vfs_mount *base);
+
+/** `vfs_places_renamed` for a caller that holds no lock of a node or a mount:
+ * it takes the one that is asked for, but none on a file system that a daemon
+ * serves (`vfs_served`), where a rename at that moment makes the passes itself
+ * once more. May sleep. */
+void vfs_places_follow(struct vfs_mount *base);
 
 /** Make the rename lock of `m` a free one, of the kind `rename`. */
 void vfs_rename_lock_init(struct vfs_mount *m);

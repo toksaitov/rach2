@@ -25,6 +25,7 @@
 #include "../mm/kheap.h"
 #include "../proc/ns.h"
 #include "../proc/process.h"
+#include "../proc/refusal.h"
 #include "pathbuf.h"
 #include "walkseq.h"
 
@@ -799,8 +800,8 @@ static int root_text(const process_t *p, char *out)
  * change places at the front of it. A path that would not fit becomes that of
  * the tree. The process, or one that moves its directories, may change them
  * meanwhile, so all is read after the record's count and stored only while that
- * stands: -EAGAIN when it did not, for the caller to come again, and else what
- * the store answers, or 0 with nothing to change. May sleep.
+ * stands: -EAGAIN when it did not, for the caller to come again; -ENOMEM; or
+ * what the store answers, or 0 with nothing to change. May sleep.
  */
 static int cwd_follow(process_t *p, struct fs_struct *fs, const struct tree_moved *m)
 {
@@ -808,9 +809,10 @@ static int cwd_follow(process_t *p, struct fs_struct *fs, const struct tree_move
     uint32_t since = fs_dirs_read(fs, m->text, NULL), from, to;
     process_t *still;
     char *cwd = m->text;
+    int rc = root_text(p, m->text);
 
-    if (root_text(p, m->text) != 0) {
-        return 0;
+    if (rc != 0) {
+        return rc == -ENOMEM ? rc : 0;
     }
     still = cwd_next(m->top, p->pid - 1);
     proc_ref_put(still);
@@ -839,24 +841,33 @@ static int cwd_follow(process_t *p, struct fs_struct *fs, const struct tree_move
 
 /** `cwd_follow` for every process with its working directory in the tree
  * `top`, moved from `was`. A process whose root is in the tree too, or whose
- * root's path cannot be had, keeps its path. May sleep. */
+ * root's path cannot be had, keeps its path. The mount has moved, so what is
+ * refused memory waits for reclaim and is done again (`refusal_wait`). With no
+ * lock held. May sleep. */
 static void cwds_follow(struct vfs_mount *top, const char *was)
 {
     struct tree_moved m;
     struct fs_struct *fs;
     uint32_t pid = 0;
+    uint64_t since = 0;
     process_t *p;
+    int rc;
 
     m.top = top;
     m.was = was;
-    m.text = path_buf_get();
-    m.from = path_buf_get();
-    m.to = path_buf_get();
+    m.text = m.from = m.to = NULL;
+    refusals_forget();
+    do {
+        m.text = m.text ? m.text : path_buf_get();
+        m.from = m.from ? m.from : path_buf_get();
+        m.to = m.to ? m.to : path_buf_get();
+    } while (!(m.text && m.from && m.to) && refusal_wait(&since));
     while (m.text && m.from && m.to && (p = cwd_next(top, pid)) != NULL) {
         pid = p->pid;
         fs = proc_fs_hold(p);
-        while (fs && cwd_follow(p, fs, &m) == -EAGAIN) {
-        }
+        do {
+            rc = fs ? cwd_follow(p, fs, &m) : 0;
+        } while (rc == -EAGAIN || (rc == -ENOMEM && refusal_wait(&since)));
         proc_fs_unhold(fs);
         proc_ref_put(p);
     }
@@ -1168,7 +1179,8 @@ static void marks_spread(void)
  * `over` take their places from the new one, since a nameless one is entered
  * by its path below its parent's: /proc of the root that bubblewrap leaves
  * over its first bind when it lets go of the old root. With no memory for
- * the paths, all keep the ones they had. */
+ * the paths, all keep the ones they had until the unmount holds no lock and
+ * can wait for reclaim (`vfs_places_put`). */
 static void topper_stays(struct vfs_mount *over, struct vfs_mount *m)
 {
     struct vfs_ref was;
@@ -1179,6 +1191,9 @@ static void topper_stays(struct vfs_mount *over, struct vfs_mount *m)
     tree_gather(over, NULL, 0);
     if (places_make(over, m->covered_path) == 0) {
         places_take(over);
+    } else {
+        over->place_owed = 1;
+        vfs_places_owed = 1;
     }
     vfs_mount_put_on(over, m->parent, m->covered, &was);
     vfs_place_put(&was); /* the mount that goes holds its root and is not reaped yet */
