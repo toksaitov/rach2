@@ -1788,17 +1788,15 @@ static int wait_other(struct bbuf *b)
 
 /* What a sync writes and how. */
 struct sync_scope {
-    uint64_t owner;       /* the owner whose blocks it writes, or 0 for all */
-    uint64_t since;       /* the last `dirtied` it owes, or 0 for any */
-    uint32_t flags;       /* the request flags of a run */
-    uint32_t first_flags; /* those of a run of `first` buffers */
-    int hold;             /* it leaves the device's last blocks for a later sync */
-    int hold_afters;      /* and its `after` blocks, which a `first` left must precede */
-    int reclaim;          /* it leaves what a reclaim may not write (`write_barred`) */
-    unsigned levels;      /* remaining rounds that may flush for the next level */
-    int only;             /* it writes the blocks `bcache_entry_only` noted alone, */
-    uint64_t but;         /* and not this one, or ~0 */
-    int several;          /* no order binds its blocks (`bcache_sync_several`) */
+    uint64_t owner;  /* the owner whose blocks it writes, or 0 for all */
+    uint64_t since;  /* the last `dirtied` it owes, or 0 for any */
+    uint32_t flags;  /* the request flags of a run */
+    int hold;        /* it leaves the device's last blocks for a later sync */
+    int hold_afters; /* and its `after` blocks, which a `first` left must precede */
+    int reclaim;     /* it leaves what a reclaim may not write (`write_barred`) */
+    unsigned levels; /* remaining rounds that may flush for the next level */
+    int only;        /* it writes the blocks `bcache_entry_only` noted alone, */
+    uint64_t but;    /* and not this one, or ~0 */
 };
 
 /** Whether `b` is a block its device writes last (`bcache_sync_last`). */
@@ -2696,18 +2694,20 @@ static int flush_owed(block_device_t *dev, struct bbuf *const *run, int n)
 /** Whether `order_flush` flushes `dev` before the `n` buffers of `run`: on a
  * disk that keeps a cache, unless they are `after` blocks that follow only
  * firsts on the medium already, or need no write a flush has yet to cover
- * (`flush_owed`). `wb_lock` is held. */
+ * (`flush_owed`). `cache_spin` and `wb_lock` are held. */
+static int flush_wants(block_device_t *dev, struct bbuf *const *run, int n)
+{
+    return keeps_cache(dev) &&
+           !(firsts_only(run, n) && dev->firsts_unflushed == dev->firsts_flushed) &&
+           flush_owed(dev, run, n);
+}
+
+/** `flush_wants` for a caller with `wb_lock` alone. */
 static int flush_due(block_device_t *dev, struct bbuf *const *run, int n)
 {
-    uint32_t lf;
-    int due;
+    uint32_t lf = cache_lock();
+    int due = flush_wants(dev, run, n);
 
-    if (!keeps_cache(dev)) {
-        return 0;
-    }
-    lf = cache_lock();
-    due = !(firsts_only(run, n) && dev->firsts_unflushed == dev->firsts_flushed) &&
-          flush_owed(dev, run, n);
     cache_unlock(lf);
     return due;
 }
@@ -2769,10 +2769,9 @@ static void let_go(struct bbuf *b)
 /** Whether the state `u` of a block may go to the device now in the place of
  * the image before it, which may: what else `u` waits for is there
  * (`other_before`), and on the medium where the disk keeps a cache
- * (`needs_unflushed`). `wb_lock` is held. */
+ * (`needs_unflushed`). `cache_spin` and `wb_lock` are held. */
 static int stands_in(const struct bbuf *u)
 {
-    uint32_t lf;
     int i, owed;
 
     if (!u->dirty || u->discard || write_barred(u) || other_before(u)) {
@@ -2781,12 +2780,10 @@ static int stands_in(const struct bbuf *u)
     if (!keeps_cache(u->dev)) {
         return 1;
     }
-    lf = cache_lock();
     owed = u->dev->writes_lost > u->dev->writes_flushed;
     for (i = 0; !owed && i < UNFLUSHED_MAX; i++) {
         owed = unflushed[i].dev == u->dev && needs_unflushed(u, &unflushed[i]);
     }
-    cache_unlock(lf);
     return !owed;
 }
 
@@ -2812,12 +2809,14 @@ static int own_write(const struct bbuf *b)
 static struct bbuf *newest_ready(struct bbuf *b, int *took)
 {
     struct bbuf *t = b, *u;
+    uint32_t flags = cache_lock();
 
     *took = 0;
     while (t->version == 1 && (u = t->newer) != 0 && u->order == b->order &&
            (u->holder == -1 || own_write(u)) && stands_in(u)) {
         t = u;
     }
+    cache_unlock(flags);
     if (t == b || own_write(t)) {
         return t;
     }
@@ -3545,11 +3544,14 @@ static int write_run(struct bbuf *first, uint64_t *last, uint32_t flags,
  *
  * A write that no order binds to another need not wait for its answer: a sync
  * sends the next one meanwhile, up to what a set of the block layer holds
- * (block/writes.h), as Linux's writeback has many bios out. So go the blocks
- * that wait for nothing on a device with a journal, whose commits keep the
- * order, and those of a call that says no order binds them
- * (`bcache_sync_several`). Every other block goes as it did, alone: the sync
- * first ends the writes it has out.
+ * (block/writes.h), as Linux's writeback has many bios out. So goes every block
+ * that waits for nothing at that time, neither for another block (`way_to`) nor
+ * for the disk's flush (`flush_due`). A write that is out leaves its buffers
+ * dirty until it has ended, so that a block that must follow one of them still
+ * finds it on its way, and is left for the pass's next scan (`several_wait`),
+ * which comes after the end of every write and, on a disk that keeps a cache,
+ * one flush. A block that can neither go nor be left goes alone: the sync first
+ * ends the writes it has out.
  *
  * The buffers of a write are held for it until it has ended, but on a list of
  * the write's own and not on their caller's (`held_list`), which the hold rules
@@ -3574,7 +3576,9 @@ static int write_run(struct bbuf *first, uint64_t *last, uint32_t flags,
 
 /* A write that is out. */
 struct sync_write {
-    struct bbuf *held; /* its buffers in the order of their blocks, or NULL with none out */
+    struct bbuf *held; /* its buffers in the order of their blocks, the
+                        * states of one from the oldest on, of which the last
+                        * goes; NULL with none out */
     uint64_t mark;     /* `marks` when they were held */
     uint64_t lba;
     uint32_t count;   /* the sectors it writes */
@@ -3592,6 +3596,9 @@ struct sync_several {
     uint32_t most;             /* the longest run, shorter once the heap had no memory
                                 * for one */
     int on;                    /* the device and the caller can have several out */
+    int leaves;                /* a block that waits for others is left for later */
+    uint32_t sent;             /* the blocks and runs sent, for the caller to clear */
+    uint64_t flushed;          /* one more than the block last flushed for, or 0 */
     int rc;                    /* the first failure */
 };
 
@@ -3605,7 +3612,7 @@ static void several_open(struct sync_several *out, block_device_t *dev,
     out->flags = scope->flags;
     out->room = quarter < SEVERAL_BLOCKS ? quarter : SEVERAL_BLOCKS;
     out->most = most < out->room / 2u ? most : out->room / 2u;
-    out->on = block_writes_open(&out->set, dev) && (dev->journal_wrote || scope->several);
+    out->on = block_writes_open(&out->set, dev);
 }
 
 /** Let `b`, held for writes of `out`, go when none of them is out or yet to be
@@ -3644,7 +3651,9 @@ static void several_ended(struct sync_several *out, const struct sync_write *w, 
         cache_unlock(lf);
         klog(KLOG_WARN, "bcache", "write: sector %d failed (%d), %d sectors kept dirty",
              (int)w->lba, rc, (int)w->count);
-        write_failed_mark(dev, w->held);
+        for (b = w->held; b && b->blk == w->held->blk; b = b->hold_next) {
+            write_failed_mark(dev, b);
+        }
         vfs_device_failed(dev, w->lba, rc);
         out->rc = out->rc != 0 ? out->rc : rc;
     }
@@ -3726,6 +3735,9 @@ static int several_send(struct sync_several *out, const struct sync_write *w, ui
             for (b = w->held; b; b = b->hold_next) {
                 uint32_t n = b->bytes - at < left ? b->bytes - at : left;
 
+                if (b->hold_next && b->hold_next->blk == b->blk) {
+                    continue; /* a newer state goes in its place */
+                }
                 k_memcpy(to, b->data + at, n);
                 to += n;
                 left -= n;
@@ -3797,10 +3809,52 @@ static int several_parts(struct sync_several *out, struct bbuf *b)
     return rc != 0;
 }
 
+/** Hold `b` for the write `w`, behind its last buffer `end`, or NULL for the
+ * first, and with it the newer states of its block up to the newest that may go
+ * in its place (`newest_ready`), whose bytes are written. That one, with their
+ * count added to `*n`. `cache_spin` is held. */
+static struct bbuf *several_states(struct sync_write *w, struct bbuf *end, struct bbuf *b,
+                                   uint32_t *n)
+{
+    int order = b->order;
+
+    several_hold(w, end, b);
+    for (++*n; b->version == 1; ++*n) {
+        struct bbuf *u = b->newer;
+
+        if (!u || u->holder != -1 || u->order != order || !stands_in(u)) {
+            break;
+        }
+        several_hold(w, b, u);
+        b = u;
+    }
+    return b;
+}
+
+/** The state of the block after `b` that goes behind it in a run of `scope`
+ * from `first` (`run_takes`), the oldest not on the device yet, or NULL. One
+ * that needs a flush of the disk before it does not go. `cache_spin` is
+ * held. */
+static struct bbuf *several_after(struct bbuf *first, const struct bbuf *b,
+                                  const struct sync_scope *scope)
+{
+    struct bbuf *next = b->bytes == BCACHE_BLOCK_BYTES ? index_find(b->dev, b->blk + 1) : 0;
+
+    while (next && next->older) {
+        next = next->older;
+    }
+    if (!next || !run_takes(first, next, scope) ||
+        (follows(next) && flush_wants(next->dev, &next, 1))) {
+        return 0;
+    }
+    return next;
+}
+
 /**
  * Send a run from `first`, which waits for nothing: it and the blocks after it
- * that a run of `scope` takes (`run_takes`), `most` at most, as `run_gather`
- * takes them but for the staging buffer, since the request has one of its own.
+ * that a run of `scope` takes (`several_after`), `most` at most, each in the
+ * newest state that may go now (`several_states`). The request has a buffer of
+ * its own for the bytes, where a run that goes alone has the staging buffer.
  * `*last` receives the last block sent. 0; or 1 with nothing sent, when another
  * holds `first`, when another write has failed or the device's writes were
  * halted, or when the heap has no memory for so long a run and the next is to
@@ -3809,10 +3863,9 @@ static int several_parts(struct sync_several *out, struct bbuf *b)
 static int several_run(struct sync_several *out, struct bbuf *first, uint64_t *last, uint32_t most,
                        const struct sync_scope *scope)
 {
-    block_device_t *dev = first->dev;
     struct bbuf *b = first, *end = 0, *next;
     struct sync_write w;
-    uint32_t n = 0, flags = cache_lock();
+    uint32_t held = 0, n, flags = cache_lock();
     int rc;
 
     if (first->holder != -1) {
@@ -3822,16 +3875,14 @@ static int several_run(struct sync_several *out, struct bbuf *first, uint64_t *l
     w.lba = first->blk * BCACHE_BLOCK_SECTORS;
     w.count = 0;
     w.sectors = WHOLE_BUFFER;
-    while (b) {
-        several_hold(&w, end, b);
-        end = b;
+    for (n = 0; b && held < most; n++) {
+        end = several_states(&w, end, b, &held);
         w.count += b->bytes / BLOCK_SECTOR_SIZE;
-        next = ++n < most && b->bytes == BCACHE_BLOCK_BYTES ? index_find(dev, b->blk + 1) : 0;
-        b = next && run_takes(first, next, scope) ? next : 0;
+        b = several_after(first, end, scope);
     }
     *last = end->blk;
     cache_unlock(flags);
-    out->blocks += n;
+    out->blocks += held;
     rc = several_send(out, &w, 0);
     if (rc == 0) {
         return 0;
@@ -3848,21 +3899,119 @@ static int several_run(struct sync_several *out, struct bbuf *first, uint64_t *l
 #define SEVERAL_SENT  0 /* the block is on its way, or its write has failed */
 #define SEVERAL_LOOK  1 /* it slept: the caller looks for the block again */
 #define SEVERAL_ALONE 2 /* nothing: the caller writes the block alone, with none out */
+#define SEVERAL_LEFT  3 /* nothing: the block waits for others (`leaves`) */
+
+/** Send `b`, which waits for nothing and nobody holds, for `several_next`: 0,
+ * SEVERAL_LOOK with nothing sent, or the -errno of a write that failed, with
+ * none out. */
+static int several_put(struct sync_several *out, struct bbuf *b, uint32_t most,
+                       const struct sync_scope *scope, uint64_t *last)
+{
+    int rc;
+
+    if (out->set.n == BLOCK_WRITES_MOST || out->blocks + out->most > out->room) {
+        several_end(out, 1);
+        return SEVERAL_LOOK;
+    }
+    *last = b->blk;
+    if (goes_in_part(b)) {
+        rc = several_parts(out, b);
+    } else {
+        rc = several_run(out, b, last, most < out->most ? most : out->most, scope);
+    }
+    if (rc == 0) {
+        out->sent++;
+        return SEVERAL_SENT;
+    }
+    rc = several_drain(out); /* a stretch of `b` may be out */
+    return rc != 0 ? rc : SEVERAL_LOOK;
+}
+
+/**
+ * Send the blocks on the way to `b` that wait for nothing and that nobody holds
+ * (`way_level`), each looked up again, since the call sleeps for the disk's
+ * answers. They are written whether the caller's scope has them or not, as
+ * `write_ready` writes them. 0, or the -errno of a write that failed, with none
+ * out.
+ */
+static int several_way(struct sync_several *out, struct bbuf *b)
+{
+    block_device_t *dev = b->dev;
+    uint64_t blk[WAY_LEVEL], last;
+    struct sync_scope any;
+    int i = 0, n = way_level(b, blk), rc;
+
+    k_memset(&any, 0, sizeof(any));
+    while (i < n) {
+        uint32_t flags = cache_lock();
+        struct bbuf *c = index_find(dev, blk[i]);
+        int ready;
+
+        while (c && c->older) {
+            c = c->older;
+        }
+        ready = c && c->dirty && c->holder == -1 && !(dev->flags & BLOCK_WRITES_HALTED);
+        cache_unlock(flags);
+        ready = ready && !way_to(c) && !(follows(c) && flush_due(dev, &c, 1));
+        rc = ready ? several_put(out, c, RUN_BLOCKS, &any, &last) : 0;
+        if (rc < 0) {
+            return rc;
+        }
+        i += rc == 0;
+    }
+    return 0;
+}
+
+/**
+ * What to do with `b`, which waits for others, on a call that leaves such
+ * blocks for later: the blocks it waits for are sent (`several_way`), but for
+ * one that is out already. When it waits for the disk's flush alone, since the
+ * cache has lost count of what the disk answered without one (`writes_lost`),
+ * the flush is made here, once for a block: every later block that waits would
+ * be left for it.
+ *
+ * @return SEVERAL_LEFT, SEVERAL_LOOK after a flush, or -errno with none out.
+ */
+static int several_wait(struct sync_several *out, struct bbuf *b, const struct bbuf *way)
+{
+    block_device_t *dev = b->dev;
+    uint64_t blk = b->blk;
+    uint32_t flags;
+    int rc, lost;
+
+    if (way) {
+        rc = own_write(way) ? 0 : several_way(out, b);
+        return rc != 0 ? rc : SEVERAL_LEFT;
+    }
+    flags = cache_lock();
+    lost = dev->writes_lost > dev->writes_flushed;
+    cache_unlock(flags);
+    if (!lost || out->flushed == blk + 1u) {
+        return SEVERAL_LEFT;
+    }
+    out->flushed = blk + 1u;
+    rc = several_drain(out);
+    rc = rc != 0 ? rc : cache_flush(dev);
+    return rc != 0 ? rc : SEVERAL_LOOK;
+}
 
 /**
  * Send the dirty buffer `b`, which a call of `scope` writes next, beside the
  * writes it has out, in a run of at most `most` blocks. `*last` receives the
- * last block sent. One that another holds, that waits for others or has a place
- * in the order, that is an image (`image`), or whose device takes no writes any
- * more goes alone, once the writes out have ended. `wb_lock` is held, and is
- * not given up when the answer is SEVERAL_ALONE.
+ * last block sent. One that waits for a block not on the device yet, a write
+ * that is out among them, or for the disk's flush, is left when `out` leaves
+ * such (`several_wait`), and otherwise goes alone, once the writes out have
+ * ended, as does one that another holds, one that waits for a block another
+ * holds, or one whose device takes no writes any more. `wb_lock` is held, and
+ * is not given up when the answer is SEVERAL_ALONE.
  *
  * @return SEVERAL_*, or the -errno of a write that failed, with none out.
  */
-static int several_next(struct sync_several *out, struct bbuf *b, int image, uint32_t most,
+static int several_next(struct sync_several *out, struct bbuf *b, uint32_t most,
                         const struct sync_scope *scope, uint64_t *last)
 {
-    int rc;
+    struct bbuf *way;
+    int rc, waits, alone;
 
     if (!out->on) {
         return SEVERAL_ALONE;
@@ -3871,29 +4020,18 @@ static int several_next(struct sync_several *out, struct bbuf *b, int image, uin
     if (out->rc != 0) {
         return several_drain(out);
     }
-    if (image || b->holder != -1 || b->order != 0 || follows(b) ||
-        (b->dev->flags & BLOCK_WRITES_HALTED)) {
-        if (out->set.n == 0) {
-            return SEVERAL_ALONE;
-        }
+    way = follows(b) ? way_to(b) : 0;
+    waits = way || (follows(b) && flush_due(b->dev, &b, 1));
+    alone = b->holder != -1 || (way && way->holder != -1 && !own_write(way)) ||
+            (b->dev->flags & BLOCK_WRITES_HALTED) || (waits && !out->leaves);
+    if (alone && out->set.n == 0) {
+        return SEVERAL_ALONE;
+    }
+    if (alone) {
         rc = several_drain(out);
         return rc != 0 ? rc : SEVERAL_LOOK;
     }
-    if (out->set.n == BLOCK_WRITES_MOST || out->blocks + out->most > out->room) {
-        several_end(out, 1);
-        return SEVERAL_LOOK;
-    }
-    if (goes_in_part(b)) {
-        *last = b->blk;
-        rc = several_parts(out, b);
-    } else {
-        rc = several_run(out, b, last, most < out->most ? most : out->most, scope);
-    }
-    if (rc == 0) {
-        return SEVERAL_SENT;
-    }
-    rc = several_drain(out); /* a stretch of `b` may be out */
-    return rc != 0 ? rc : SEVERAL_LOOK;
+    return waits ? several_wait(out, b, way) : several_put(out, b, most, scope, last);
 }
 
 /** The valid byte count of block `blk`: whole, or the device's short tail. */
@@ -5778,7 +5916,7 @@ int bcache_write_blocks(block_device_t *dev, const uint64_t *blk, uint32_t n)
         cache_unlock(lf);
         rc = 0;
         if (dirty) {
-            rc = several_next(&out, b, 0, list_run(blk + i, n - i), &scope, &last);
+            rc = several_next(&out, b, list_run(blk + i, n - i), &scope, &last);
             rc = rc == SEVERAL_ALONE ? list_alone(b, scope.flags, &turns) : rc;
         }
         if (rc != 1) {
@@ -6149,29 +6287,36 @@ struct pass_writes {
 
 /**
  * Write the block of `next` for `sync_batches`, beside the writes that `p` has
- * out when no order binds it (`several_next`), and otherwise alone, in its turn
- * when another process holds it. `*last` receives the last block written or
+ * out when it waits for nothing (`several_next`), and otherwise alone, in its
+ * turn when another process holds it; one that is out already, for a block that
+ * waits for it, is passed over. `*last` receives the last block written or
  * sent. `wb_lock` is held.
  *
  * @return 0; 1 after a wait, for the caller to look for the block again;
  *         WRITE_LATER; or the -errno of a write that failed, with none out.
  */
-static int batch_write(struct pass_writes *p, struct bbuf *next, int image,
-                       struct sync_scope *scope, uint64_t *last)
+static int batch_write(struct pass_writes *p, struct bbuf *next, struct sync_scope *scope,
+                       uint64_t *last)
 {
     struct sync_turns *turns = &p->turns;
     uint64_t blk = next->blk;
-    uint32_t flags, how;
+    uint32_t flags;
     int rc;
 
+    if (own_write(next)) { /* sent before the block that waits for it */
+        *last = blk;
+        return 0;
+    }
     check_sync_holds(next, next->dev);
-    rc = several_next(&p->out, next, image, RUN_BLOCKS, scope, last);
+    p->out.leaves = p->lv.on;
+    rc = several_next(&p->out, next, RUN_BLOCKS, scope, last);
+    p->lv.wrote += p->out.sent;
+    p->out.sent = 0;
     if (rc != SEVERAL_ALONE) {
-        p->lv.wrote += rc == SEVERAL_SENT;
         if (rc != SEVERAL_LOOK) {
             turns_end(turns);
         }
-        return rc;
+        return rc == SEVERAL_LEFT ? WRITE_LATER : rc;
     }
     flags = cache_lock();
     turns->met.buf = 0;
@@ -6181,9 +6326,8 @@ static int batch_write(struct pass_writes *p, struct bbuf *next, int image,
     }
     cache_unlock(flags);
     if (!rc) {
-        how = next->order == BCACHE_ORDER_FIRST ? scope->first_flags : scope->flags;
-        rc = p->lv.on ? write_ready(next, last, how, scope, &p->lv.wrote, turns)
-                      : write_run_met(next, last, how, scope, &turns->met, turns);
+        rc = p->lv.on ? write_ready(next, last, scope->flags, scope, &p->lv.wrote, turns)
+                      : write_run_met(next, last, scope->flags, scope, &turns->met, turns);
     }
     if (rc == 1) {
         turns_wait(turns, blk, 0);
@@ -6229,9 +6373,11 @@ static int batch_write(struct pass_writes *p, struct bbuf *next, int image,
  * round. Each block owed is written once, and one dirtied again since is
  * not owed, so the pass ends whatever other writers do.
  *
- * Blocks that no order binds go several writes at a time (`several_next`), and
- * the pass ends those it has out before anything else that takes time: a wait
- * for a buffer, a block that goes alone, a scan from the start, its return.
+ * Blocks that wait for nothing go several writes at a time (`several_next`),
+ * and the pass ends those it has out before anything else that takes time: a
+ * wait for a buffer, a block that goes alone, a flush, a scan from the start,
+ * its return. The states of a block that are left behind an image that is out
+ * go in the next scan.
  */
 static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope, uint64_t *batch,
                         int cap)
@@ -6275,7 +6421,7 @@ static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope,
                 continue;
             }
             cache_unlock(flags);
-            rc = batch_write(&p, next, image, scope, &last);
+            rc = batch_write(&p, next, scope, &last);
             if (rc == WRITE_LATER) {
                 int held = wb_out();
 
@@ -6292,7 +6438,7 @@ static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope,
                 turns_end(&p.turns);
                 break;
             }
-            if (rc > 0 || image) {
+            if (rc > 0 || (image && p.out.set.n == 0)) {
                 i--;
                 continue;
             }
@@ -6370,7 +6516,6 @@ static int sync_passes(block_device_t *dev, struct sync_scope *scope)
 
 /* How `sync_device` writes. */
 #define SYNC_DURABLE 1 /* it ends with the disk's flush */
-#define SYNC_SEVERAL 2 /* no order binds the blocks (`bcache_sync_several`) */
 
 static int sync_device(block_device_t *dev, int how, uint64_t since);
 
@@ -6383,13 +6528,13 @@ static int sync_device(block_device_t *dev, int how, uint64_t since);
  * in flight. The place reached is kept as a block number, since a buffer let
  * go of during a wait can be given to another block.
  *
- * On a write-through disk a `first` buffer is written with the disk's flush,
- * and on any disk that keeps a cache (`keeps_cache`) a block that waits for
- * others has the disk flushed before it, so what it waits for is on the
- * medium first, whether this sync, another or a reclaim wrote it. The other
- * writes leave the disk's cache to one flush at the sync's end, which makes
- * the sync durable when it returns, even when a write failed; on a disk
- * that is not write-through that flush is the caller's (`bcache_flush`).
+ * On a disk that keeps a cache (`keeps_cache`) a block that waits for others
+ * has the disk flushed before it, so what it waits for is on the medium first,
+ * whether this sync, another or a reclaim wrote it. The writes themselves, a
+ * `first`'s too, leave the disk's cache to the next such flush and to one at
+ * the sync's end, which makes the sync durable when it returns, even when a
+ * write failed; on a disk that is not write-through that flush is the caller's
+ * (`bcache_flush`).
  *
  * On a device that names blocks to write last (`bcache_sync_last`), the
  * passes run twice: without those blocks, then, when that went well, with
@@ -6702,11 +6847,6 @@ int bcache_sync_unflushed(block_device_t *dev)
     return sync_device(dev, 0, 0);
 }
 
-int bcache_sync_several(block_device_t *dev)
-{
-    return sync_device(dev, SYNC_SEVERAL, 0);
-}
-
 /* A device whose write failed is left to a sync, which tries its blocks
  * again: the flusher's turns would otherwise try them every few seconds. */
 int bcache_writeback(block_device_t *dev, uint64_t since)
@@ -6717,10 +6857,8 @@ int bcache_writeback(block_device_t *dev, uint64_t since)
     return sync_device(dev, 0, since);
 }
 
-/** `bcache_sync` as `how` says. With SYNC_DURABLE a run of `first` buffers is
- * written with the disk's flush and the sync ends with one; without it every
- * write leaves the disk's cache to the caller's next flush, in the order
- * written. With SYNC_SEVERAL the blocks go several writes at a time. `since`
+/** `bcache_sync` as `how` says. With SYNC_DURABLE the sync ends with the disk's
+ * flush; without it the disk's cache is left to the caller's next. `since`
  * bounds the blocks written to those that went dirty at or before that count of
  * marks, and 0 or a count not reached yet to those dirty when the call
  * began. */
@@ -6737,8 +6875,6 @@ static int sync_device(block_device_t *dev, int how, uint64_t since)
     wb_take();
     scope.since = since && since < marks ? since : marks;
     scope.flags = unflushed_flags(dev);
-    scope.first_flags = (how & SYNC_DURABLE) ? 0 : scope.flags;
-    scope.several = (how & SYNC_SEVERAL) != 0;
     scope.hold = dev->sync_last != 0;
     scope.levels = SYNC_LEVELS;
     rc = sync_passes(dev, &scope);
@@ -6822,7 +6958,6 @@ int bcache_sync_only(block_device_t *dev, uint64_t upto, uint64_t but)
     scope.but = but;
     scope.since = upto;
     scope.flags = unflushed_flags(dev);
-    scope.first_flags = scope.flags;
     scope.levels = SYNC_LEVELS;
     rc = sync_pass(dev, 2, &scope);
     wb_give();
@@ -7907,7 +8042,7 @@ uint32_t bcache_reserve(block_device_t *dev, uint32_t n)
     uint32_t want = n < limit ? n : limit;
     uint32_t ready = 0;
     int budget = (int)want * 2;
-    const struct sync_scope reclaim = {0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0};
+    const struct sync_scope reclaim = {0, 0, 0, 0, 0, 1, 0, 0, 0};
 
     wb_take();
     for (;;) {

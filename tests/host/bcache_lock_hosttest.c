@@ -1589,7 +1589,7 @@ static void drop_writes(int kind)
     if (kind == DROP_BLOCK || kind == DROP_IMAGE) {
         (void)bcache_shrink(1, 1, &written);
     } else {
-        (void)bcache_sync_several(&disk);
+        (void)bcache_sync_unflushed(&disk);
     }
 }
 

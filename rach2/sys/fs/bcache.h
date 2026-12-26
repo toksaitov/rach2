@@ -828,19 +828,6 @@ int bcache_wait_unheld_killable(block_device_t *dev, uint64_t blk);
 int bcache_sync_unflushed(block_device_t *dev);
 
 /**
- * `bcache_sync_unflushed` for a caller that knows that no order binds one dirty
- * block of `dev` to another, as those of a journal's replay, which its flush
- * covers as a whole: the disk has several writes at once and answers them in
- * any order. A block with an order all the same is written in it. On a device
- * with a journal (`bcache_journal`) every sync and write back goes so, since
- * the journal's commits keep the order there.
- *
- * Every write has ended when the call returns. When one fails, the others end
- * as they will, no more are sent, and the answer is the first error.
- */
-int bcache_sync_several(block_device_t *dev);
-
-/**
  * Write the dirty blocks of `dev`, a device with a journal, among the `n`
  * numbers at `blk`, which rise, each once: what each has to go to its place,
  * without the disk's flush, several writes at once and neighbours in one. A

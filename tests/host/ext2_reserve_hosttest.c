@@ -955,13 +955,6 @@ int bcache_sync_unflushed(block_device_t *dev)
     return 0;
 }
 
-/** Succeed: a replay's sync, and no volume of the model has a journal. */
-int bcache_sync_several(block_device_t *dev)
-{
-    (void)dev;
-    return 0;
-}
-
 /** Succeed: the model has nothing to sync. */
 int bcache_sync_owned(block_device_t *dev, uint64_t owner)
 {

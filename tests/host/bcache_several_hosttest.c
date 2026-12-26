@@ -451,7 +451,7 @@ static int call(uint32_t way, const uint64_t *list, uint32_t n)
     case 3:
         return bcache_write_blocks(&disk, list, n);
     default:
-        return bcache_sync_several(&disk);
+        return bcache_sync_unflushed(&disk);
     }
 }
 

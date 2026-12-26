@@ -227,7 +227,7 @@ static int replay_write(void *arg, uint64_t blk, const uint8_t *from)
         at += n;
         left -= n;
     }
-    return bcache_dirty_count() > bcache_capacity() / 2 ? bcache_sync_several(em->dev) : 0;
+    return bcache_dirty_count() > bcache_capacity() / 2 ? bcache_sync_unflushed(em->dev) : 0;
 }
 
 /** The `flush` of a replay: what `replay_write` left in the cache, then the
@@ -235,7 +235,7 @@ static int replay_write(void *arg, uint64_t blk, const uint8_t *from)
 static int replay_flush(void *arg)
 {
     block_device_t *dev = ((const struct ext2_mount *)arg)->dev;
-    int rc = bcache_sync_several(dev), flushed = block_flush(dev);
+    int rc = bcache_sync_unflushed(dev), flushed = block_flush(dev);
 
     return rc != 0 ? rc : flushed;
 }

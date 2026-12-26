@@ -599,10 +599,10 @@ static void dirty_it(void *arg)
 /**
  * Check a sync on `wide` made a write-through disk (`BLOCK_WRITE_THROUGH`).
  *
- * The sync writes without the disk's flush, but the `first`, block 135,
- * with it, so the `after` at block 140 that follows it needs no flush of
- * its own, and flushes once at its end. A failure of the flush at the
- * sync's end is recorded against the device as a failed write is.
+ * The sync writes without the disk's flush, the `first`, block 135, too,
+ * flushes before the `after` at block 140 that follows it, and once at its
+ * end. A failure of the flush at the sync's end is recorded against the
+ * device as a failed write is.
  */
 static void write_through_rows(void)
 {
@@ -618,11 +618,11 @@ static void write_through_rows(void)
         bcache_release(b);
     }
     watch_blk = 135;
-    watch_flags = BLOCK_REQ_NOFLUSH;
+    watch_flags = 0;
     blockmax_flushes = 0;
-    check(bcache_sync(&wide) == 0 && blockmax_flushes == 1,
-          "a sync on a write-through disk flushes once, at its end");
-    check(watch_flags == 0, "and writes a `first` with the flush");
+    check(bcache_sync(&wide) == 0 && blockmax_flushes == 2,
+          "a sync on a write-through disk flushes before an `after`, and at its end");
+    check(watch_flags == BLOCK_REQ_NOFLUSH, "and writes a `first` without the flush");
     b = bcache_get(&wide, 7);
     b->data[0] = 0xB1;
     bcache_dirty(b);
@@ -720,7 +720,8 @@ static void owned_mark_rows(void)
 /** Check an owned sync's order, the last of `owned_rows`: an `after` of the
  * owner's goes after the firsts of other owners marked before it, which are
  * written without the flush, with one flush between them and it, and not
- * after one marked later; a `first` of the owner's own keeps its flush. */
+ * after one marked later; a `first` of the owner's own goes without the flush
+ * too. */
 static void owned_order_rows(void)
 {
     dirty_for(&vast, 80, 9, BCACHE_ORDER_FIRST);
@@ -740,8 +741,8 @@ static void owned_order_rows(void)
     dirty_for(&vast, 93, 7, BCACHE_ORDER_FIRST);
     writes_made = 0;
     check(bcache_sync_owned(&vast, 7) == 0 && writes_made == 1 && writes_lba[0] == 93 * 8 &&
-              writes_flags[0] == 0,
-          "a `first` of the owner's own is written with the flush");
+              writes_flags[0] == BLOCK_REQ_NOFLUSH,
+          "a `first` of the owner's own is written without the flush");
 }
 
 /**
