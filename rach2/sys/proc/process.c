@@ -1477,6 +1477,13 @@ int64_t proc_wait_set(uint64_t tick, int64_t ns, uint32_t steps, int fresh)
     return fired;
 }
 
+/* A process's record of its group is a kmalloc of two pages, with the heap's
+ * header of 16 bytes: a member more would give each process, each thread of
+ * the kernel among them, a third. The lock checker's locks are larger. */
+#ifndef RACH2_LOCKDEP
+typedef char tgroup_fits[sizeof(struct tgroup) + 16u <= 2u * PAGE_SIZE ? 1 : -1];
+#endif
+
 struct tgroup *tgroup_new(struct process *leader)
 {
     struct tgroup *tg = kzalloc(sizeof(*tg));

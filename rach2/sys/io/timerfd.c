@@ -1609,7 +1609,7 @@ static int ptimer_fire(struct ktimer *t, uint64_t fresh)
 static int ptimer_fire_at(struct ktimer *t, uint64_t fresh, process_t *thread)
 {
     uint64_t pending = thread ? thread->sig_pending : t->tg->pending;
-    struct k_siginfo *held = thread ? &thread->sig_info[t->signo] : &t->tg->info[t->signo];
+    struct k_siginfo *held = thread ? &thread->sig_info[t->signo] : &t->tg->info[t->signo - 1];
     struct k_siginfo info;
     unsigned int outer;
 
@@ -2233,7 +2233,7 @@ void ptimer_exec(process_t *self)
     ptimer_delete_all(self->tg);
     irq = signal_state_lock();
     for (signo = 1; signo <= KSIG_MAX; signo++) {
-        if (self->tg->info[signo].code == SI_TIMER) {
+        if (self->tg->info[signo - 1].code == SI_TIMER) {
             self->tg->pending &= ~KSIG_BIT(signo);
         }
         if (self->sig_info[signo].code == SI_TIMER) {
