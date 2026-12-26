@@ -9,8 +9,10 @@
  * raises a signal whose handler must start with the initial state, clobbers
  * everything it can reach, raises a second signal from inside the first, and
  * returns; the values must be as they were before the signal. A child then sets
- * the same state and executes this program with `reset`, which must find the
- * initial state: control word 0x37F, every register tagged empty, MXCSR 0x1F80.
+ * the same state, and the direction, nested task and alignment check flags,
+ * and executes this program with `reset`, which must find the initial state:
+ * control word 0x37F, every register tagged empty, MXCSR 0x1F80, the three
+ * flags clear.
  * Last, a child's handler sets a reserved bit of MXCSR in the frame the kernel
  * built on its stack and returns through it; the kernel must refuse the
  * frame and the child must die of SIGSEGV.
@@ -468,9 +470,58 @@ static void run_signals(void)
     }
 }
 
-/** A child sets the state and executes this program, /fpuprobe on the test
- * image, with `reset` or `reset-x87`, which must exit 0; it exits 2 when the
- * exec fails. */
+/* The flags of the flags register that execve must not hand on: DF, NT, AC. */
+#define FLAGS_LEFT 0x44400ul
+
+/** Set FLAGS_LEFT and execute `path` with `argv` and no environment. The
+ * flags are set by the instruction before the call, since the compiler's code
+ * may not run with them; it returns, with them clear, when the exec fails. */
+static void exec_with_flags(const char *path, char **argv)
+{
+    long r = SYS_EXECVE;
+
+#if defined __x86_64__
+    __asm__ __volatile__("leaq -128(%%rsp), %%rsp\n\t" /* past the red zone */
+                         "pushfq\n\t"
+                         "orq %4, (%%rsp)\n\t"
+                         "popfq\n\t"
+                         "syscall\n\t"
+                         "pushq $2\n\t"
+                         "popfq\n\t"
+                         "leaq 128(%%rsp), %%rsp"
+                         : "+a"(r)
+                         : "D"(path), "S"(argv), "d"(0l), "i"(FLAGS_LEFT)
+                         : "rcx", "r11", "memory", "cc");
+#else
+    __asm__ __volatile__("pushfl\n\t"
+                         "orl %4, (%%esp)\n\t"
+                         "popfl\n\t"
+                         "int $0x80\n\t"
+                         "pushl $2\n\t"
+                         "popfl"
+                         : "+a"(r)
+                         : "b"(path), "c"(argv), "d"(0l), "i"(FLAGS_LEFT)
+                         : "memory", "cc");
+#endif
+}
+
+/** The flags register. */
+static unsigned long read_flags(void)
+{
+    unsigned long f;
+
+#if defined __x86_64__
+    __asm__ __volatile__("leaq -128(%%rsp), %%rsp; pushfq; popq %0; leaq 128(%%rsp), %%rsp"
+                         : "=r"(f));
+#else
+    __asm__ __volatile__("pushfl; popl %0" : "=r"(f));
+#endif
+    return f;
+}
+
+/** A child sets the state and FLAGS_LEFT and executes this program, /fpuprobe
+ * on the test image, with `reset` or `reset-x87`, which must exit 0; it exits 2
+ * when the exec fails. */
 static void run_exec(void)
 {
     struct values mine;
@@ -488,7 +539,7 @@ static void run_exec(void)
         argv[0] = (char *)"fpuprobe";
         argv[1] = (char *)(with_sse ? "reset" : "reset-x87");
         argv[2] = 0;
-        syscall3(SYS_EXECVE, (long)probe_self("/fpuprobe"), (long)argv, 0);
+        exec_with_flags(probe_self("/fpuprobe"), argv);
         sys_exit(2);
     }
     if (syscall3(SYS_WAITPID, pid, (long)&status, 0) != pid || status != 0) {
@@ -500,8 +551,8 @@ static unsigned char env[28]; /* what fnstenv writes: the x87 environment */
 
 /** The `reset` run after the exec: exit 0 when the state is a fresh image's,
  * the initial control word, an empty stack (the tag word all ones through
- * fnstenv) and, with SSE, the initial MXCSR; 3, 4 or 5 for the first that
- * differs. */
+ * fnstenv), with SSE the initial MXCSR, and FLAGS_LEFT clear; 3, 4, 5 or 6 for
+ * the first that differs. */
 static void run_reset(void)
 {
     unsigned short cw, tags;
@@ -517,6 +568,9 @@ static void run_reset(void)
     }
     if (with_sse && read_mxcsr() != MXCSR_INITIAL) {
         sys_exit(5);
+    }
+    if ((read_flags() & FLAGS_LEFT) != 0) {
+        sys_exit(6);
     }
     sys_exit(0);
 }

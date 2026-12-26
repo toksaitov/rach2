@@ -12,6 +12,9 @@
 
 #include "../../lib/kstring.h"
 
+/* EFLAGS with interrupts on and bit 1, which the processor keeps set. */
+#define EFLAGS_START 0x202u
+
 /* The common entry's return to user mode (isr_handler.s), where a forked
  * child's first switch lands. */
 extern void ret_from_fork(void);
@@ -134,10 +137,16 @@ int arch_mm_copy(struct mm *to, struct mm *from)
     return 0;
 }
 
+/**
+ * EFLAGS has IF alone, with bit 1, as x86-64's and Linux's `start_thread`
+ * leave it: with the caller's direction flag the string instructions of the
+ * new program would run downwards.
+ */
 void arch_exec_frame(isr_params_t *p, uintptr_t entry, uintptr_t sp)
 {
     p->eip = (uint32_t)entry;
     p->user_esp = (uint32_t)sp;
+    p->eflags = EFLAGS_START;
     p->ebp = 0;
     p->edx = 0;
     p->ebx = 0;
