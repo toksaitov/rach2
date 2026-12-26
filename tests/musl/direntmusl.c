@@ -26,7 +26,10 @@
  * end is followed there, by lstat and by the old lstat, and a file named that
  * way is ENOTDIR. The probe's own directory and /proc/self, read to their end,
  * list as many entries again after rewinddir, and seekdir to the place telldir
- * gave after the first entry lists the second next. In a directory of ext2,
+ * gave after the first entry lists the second next. getdents64 of either into
+ * memory whose later part is not mapped gives the names that fit before it and
+ * the next call goes on after them, with no memory at all it is EFAULT, and at
+ * the end 0, as on Linux. In a directory of ext2,
  * whose places are bytes, the place a listing gave after a, once a and b are
  * removed and a name of twelve bytes is made in their space, is taken by lseek
  * and by seekdir and lists c and then the end, as Linux's ext2 does; lseek
@@ -111,6 +114,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -196,7 +200,8 @@ static const char *const start_ids[] = {"symlink-or-eperm",   "own-dir-types",  
                                         "proc-self-dot-old",
 #endif
                                         "file-slash-enotdir", "file-dot-enotdir", "own-rewind",
-                                        "own-seekdir",        "proc-self-rewind"};
+                                        "own-seekdir",        "proc-self-rewind", "own-fault-part",
+                                        "proc-fault-part"};
 static const char *const reuse_ids[] = {"ext2-lseek-reuse", "ext2-seekdir-reuse",
                                         "ext2-lseek-limit", "ext2-getdents-removed"};
 static const char *const root_ids[] = {"root-ebusy", "root-eexist", "root-bind"};
@@ -489,6 +494,60 @@ static int rewinds(const char *dir)
         return 2;
     }
     return 0;
+}
+
+/** The records in the `n` bytes at `buf`, which getdents64 filled. */
+static int count_records(const char *buf, long n)
+{
+    int count = 0;
+    long at;
+
+    for (at = 0; at < n; at += ((const struct dirent *)(buf + at))->d_reclen) {
+        count++;
+    }
+    return count;
+}
+
+/**
+ * Whether getdents64 of `dir`, which has three records or more, 24 bytes each
+ * the first two, given 4096 bytes of which only the first 64 are mapped,
+ * returns those two, as Linux does; whether the next call goes on with the
+ * third, so that all are listed once; and whether a NULL buffer is EFAULT
+ * before the end, moving nothing, and is not looked at there. Prints what
+ * differs.
+ */
+static int lists_to_fault(const char *dir)
+{
+    static char rest[16384];
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    char *map = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int fd = open(dir, O_RDONLY | O_DIRECTORY);
+    long none, part, n, end;
+    int none_err, all, count;
+
+    if (fd < 0 || map == MAP_FAILED || munmap(map + page, page) != 0) {
+        printf("direntmusl: %s: open or map: %s\n", dir, strerror(errno));
+        return 0;
+    }
+    all = count_records(rest, syscall(SYS_getdents64, fd, rest, sizeof(rest)));
+    lseek(fd, 0, SEEK_SET);
+    none = syscall(SYS_getdents64, fd, NULL, 4096);
+    none_err = none < 0 ? errno : 0;
+    part = syscall(SYS_getdents64, fd, map + page - 64, 4096);
+    count = part > 0 ? count_records(map + page - 64, part) : 0;
+    while ((n = syscall(SYS_getdents64, fd, rest, sizeof(rest))) > 0) {
+        count += count_records(rest, n);
+    }
+    end = syscall(SYS_getdents64, fd, NULL, 4096);
+    close(fd);
+    munmap(map, page);
+    if (none != -1 || none_err != EFAULT || part != 48 || n != 0 || all < 3 || count != all ||
+        end != 0) {
+        printf("direntmusl: %s: NULL %ld (%s), part %ld, %d of %d records, NULL at the end %ld\n",
+               dir, none, strerror(none_err), part, count, all, end);
+        return 0;
+    }
+    return 1;
 }
 
 /** Remove `reuse_dir` and what `reuse_make` and `reuse_change` made in it. */
@@ -1648,7 +1707,8 @@ static int device_ends(void)
 /**
  * The rows that read the probe's own directory beyond the types of its listing:
  * the path ends of `dir_ends`, rewinddir and seekdir of it and of /proc/self
- * (`rewinds`), the root as a name (`root_rows`), names in /proc and /dev that
+ * (`rewinds`), memory that takes a part of them (`lists_to_fault`), the root as
+ * a name (`root_rows`), names in /proc and /dev that
  * end as directories (`synth_name_rows`) or exist (`synth_taken_rows`,
  * `unreadable_taken_rows`), /fb
  * and /mouse as directories (`device_ends`), and the other calls given a
@@ -1659,6 +1719,7 @@ static int device_ends(void)
  */
 static int own_dir_rows(void)
 {
+    char third[300];
     int seek;
     int rc;
 
@@ -1677,6 +1738,18 @@ static int own_dir_rows(void)
     held();
     if (rewinds("/proc/self") != 0) {
         return fail("rewinddir and seekdir of /proc/self");
+    }
+    held();
+    snprintf(third, sizeof(third), "%s/t", base);
+    close(open(third, O_WRONLY | O_CREAT, 0644));
+    seek = lists_to_fault(base);
+    unlink(third);
+    if (!seek) {
+        return fail("getdents64 of the probe's own directory into memory mapped in part");
+    }
+    held();
+    if (!lists_to_fault("/proc/self")) {
+        return fail("getdents64 of /proc/self into memory mapped in part");
     }
     held();
     group_start(&group_reuse);

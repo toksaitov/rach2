@@ -4997,6 +4997,8 @@
         {"assertion_id": "own-rewind", "checks": "rewinddir of the probe's own directory lists it again.", "source": "program"},
         {"assertion_id": "own-seekdir", "checks": "telldir and seekdir of the probe's own directory return to an entry.", "source": "program"},
         {"assertion_id": "proc-self-rewind", "checks": "rewinddir and seekdir of /proc/self work.", "source": "program"},
+        {"assertion_id": "own-fault-part", "checks": "getdents64 of the probe's own directory into memory whose later part is not mapped returns the records before that part and goes on after them; with a NULL buffer it is EFAULT before the end and 0 at the end.", "source": "program"},
+        {"assertion_id": "proc-fault-part", "checks": "getdents64 of /proc/self into memory whose later part is not mapped returns the records before that part and goes on after them; with a NULL buffer it is EFAULT before the end and 0 at the end.", "source": "program"},
         {"assertion_id": "ext2-lseek-reuse", "checks": "On ext2, lseek to the d_off getdents64 gave after a, once a and b are removed and a longer name reuses their space, lists c alone, and SEEK_END and a place past 4 GiB list nothing.", "source": "program"},
         {"assertion_id": "ext2-seekdir-reuse", "checks": "On ext2, seekdir to the place telldir gave after a, once a and b are removed and a longer name reuses their space, lists c and then the end.", "source": "program"},
         {"assertion_id": "ext2-lseek-limit", "checks": "On ext2, lseek of a directory takes the volume's largest file offset, Linux's s_maxbytes for its block size, by SEEK_SET and SEEK_END, and a byte past it is EINVAL by SEEK_SET, SEEK_CUR and SEEK_END and leaves the offset.", "source": "program"},

@@ -24379,18 +24379,19 @@ static long getdents_fill(struct open_file *ofd, char *buf, uint32_t count, int 
  * offset on, and moves the offset past each. A record's `d_type` is the type
  * the file system gives the entry, DT_UNKNOWN where it gives none, and never
  * DT_REG for anything but a regular file. Returns the bytes written, 0 only
- * at the end of the directory, or a negative errno: -EFAULT for a NULL or
- * bad buffer of a nonzero size; -EBADF for a descriptor that is not open or
- * is an O_PATH one; -ENOTDIR for one that is no directory; -EINVAL when the
- * first record does not fit, as for a size of 0 before the end; -EIO before
- * the root file system is mounted; or, with nothing written, the file
- * system's error. A size of 0 checks no buffer, as on Linux.
+ * at the end of the directory, or a negative errno: -EBADF for a descriptor
+ * that is not open or is an O_PATH one; -ENOTDIR for one that is no directory;
+ * -EINVAL when the first record does not fit, as for a size of 0 before the
+ * end; -EFAULT when the memory of the first record cannot be written; -EIO
+ * before the root file system is mounted; or, with nothing written, the file
+ * system's error.
  *
  * Records are built in kernel memory and copied out, those of a mounted
- * directory in batches (`getdents_fill`), and the whole buffer is checked and
- * faulted in first, so a copy part way through does not meet an unmapped page.
- * A directory of /dev, /proc or /sys lists from the process table and the
- * device registry (`synth_getdents`).
+ * directory in batches (`getdents_fill`). The buffer is judged by those copies
+ * alone, as Linux's filldir64 judges it (fs/readdir.c): the records before
+ * memory that cannot be written are returned, and at the end of the directory
+ * the buffer is not looked at. A directory of /dev, /proc or /sys lists from
+ * the process table and the device registry (`synth_getdents`).
  *
  * Any other directory is read under the description's lock through its type's
  * `readdir`, whose cursor is the type's own. An offset past 0xFFFFFFFF lies
@@ -24410,11 +24411,6 @@ static long getdents(int fd_num, char *buf, uint32_t count, int format)
     if (!current_proc) {
         return -EFAULT;
     }
-    if (format == DIRENT_NATIVE && count > 0 &&
-        (!buf || !user_buffer_ok((uintptr_t)buf, count, 1))) {
-        return -EFAULT;
-    }
-
     entry = fd_get(current_proc->fds, fd_num);
     if (!entry || (entry->flags & FD_FLAG_PATH)) {
         return -EBADF;

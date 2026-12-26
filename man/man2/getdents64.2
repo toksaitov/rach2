@@ -291,12 +291,9 @@ is invalid, was opened with
 .Dv O_PATH ,
 or its open file description has no mount.
 .It Bq Er EFAULT
-There is no current process, or
-.Fa count
-is not zero and
-.Fa dirp
-is null or the buffer is not writable user memory.
-The kernel validates the whole requested buffer before reading entries.
+The memory of the first record is not writable user memory.
+The records before such memory are returned without an error, and at the
+end of the directory the buffer is not looked at, as on Linux.
 .It Bq Er EINVAL
 The buffer cannot hold the next record and no record has been written,
 or the file system has no directory-reading operation.
