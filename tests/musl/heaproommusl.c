@@ -30,7 +30,7 @@ struct memory {
     unsigned long total, free, buffers, heap;
 };
 
-static unsigned char data[PAYLOAD], got[PAYLOAD];
+static unsigned char data[PAYLOAD], back[PAYLOAD];
 static int pairs[PAIRS][2];
 
 /** Read the counts used by the case from one snapshot of meminfo. */
@@ -109,14 +109,14 @@ static int readpair(const int *fd)
     for (i = 0; i < 2; i++) {
         size_t done = 0;
 
-        while (done < sizeof(got)) {
-            ssize_t n = recv(fd[i], got + done, sizeof(got) - done, 0);
+        while (done < sizeof(back)) {
+            ssize_t n = recv(fd[i], back + done, sizeof(back) - done, 0);
 
             if (n <= 0)
                 return 0;
             done += (size_t)n;
         }
-        if (memcmp(got, data, sizeof(got)) != 0)
+        if (memcmp(back, data, sizeof(back)) != 0)
             return 0;
     }
     return 1;
