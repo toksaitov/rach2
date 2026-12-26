@@ -807,16 +807,18 @@ The process has no free descriptor below its limit.
 A copied path, directory prefix, component, reconstructed directory
 path, or symbolic-link expansion is too long.
 .It Bq Er ENFILE
-The kernel cannot allocate a synthetic-directory record or a
-pseudo-terminal.
+The machine has as many open file descriptions as
+.Pa /proc/sys/fs/file-max
+allows, and the caller has no privilege.
 .It Bq Er ENODEV
 The special mouse device was requested but no mouse is available.
 .It Bq Er ENOENT
 The path is empty, a required component does not exist, or a synthetic
 entry or process no longer exists.
 .It Bq Er ENOMEM
-A file-system node, per-open handle, proc snapshot, open file description,
-the pipe of a FIFO or larger descriptor table cannot be allocated, or the
+A file-system node, per-open handle, proc snapshot, synthetic-directory
+record, pseudo-terminal, open file description, the pipe of a FIFO or larger
+descriptor table cannot be allocated, or the
 copy of the table
 .Dv CLOSE_RANGE_UNSHARE
 asks for; or the caller of the first open of a FIFO has no privilege and

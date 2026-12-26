@@ -2287,10 +2287,10 @@ int32_t pipe_reopen(fd_entry_t *e, const fd_entry_t *src, int flags)
  * read end's descriptor stored first and the write end's second, each with
  * O_CLOEXEC and O_NONBLOCK as `flags` ask, and the write end with O_DIRECT,
  * whose writes are packets (`pipe_put_vec`). Returns 0, or -ESRCH with no
- * current process, -EINVAL for any other flag, -ENFILE when the heap has no
- * room for a pipe or the caller's user is at `pipe_user_pages_hard`, as on
- * Linux, -EMFILE or -ENOMEM from the descriptor table, or -EFAULT for a bad
- * array.
+ * current process, -EINVAL for any other flag, -ENOMEM when the heap has no
+ * room for a pipe, -ENFILE when the caller's user is at `pipe_user_pages_hard`,
+ * as on Linux, -EMFILE or -ENOMEM from the descriptor table, or -EFAULT for a
+ * bad array.
  *
  * Both descriptors are reserved, their numbers copied to the caller, and
  * only then given their ends, as Linux's do_pipe2 does: the copy can sleep,
@@ -2301,7 +2301,8 @@ int32_t pipe_reopen(fd_entry_t *e, const fd_entry_t *src, int flags)
 static int32_t pipe_open(uintptr_t fds_ptr, int flags)
 {
     pipe_t *pipe;
-    int kfds[2];
+    uint32_t irq;
+    int kfds[2], over;
 
     if (!current_proc) {
         return -ESRCH;
@@ -2311,17 +2312,14 @@ static int32_t pipe_open(uintptr_t fds_ptr, int flags)
     }
 
     pipe = pipe_alloc();
-    if (pipe) {
-        uint32_t irq = spin_lock_irqsave(&pipes_lock);
-        int over = pipe_publish(pipe) < 0;
-
-        spin_unlock_irqrestore(&pipes_lock, irq);
-        if (over) {
-            pipe_free(pipe);
-            pipe = NULL;
-        }
-    }
     if (!pipe) {
+        return -ENOMEM;
+    }
+    irq = spin_lock_irqsave(&pipes_lock);
+    over = pipe_publish(pipe) < 0;
+    spin_unlock_irqrestore(&pipes_lock, irq);
+    if (over) {
+        pipe_free(pipe);
         return -ENFILE;
     }
 

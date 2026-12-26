@@ -4703,7 +4703,7 @@ static struct synth_dir *synth_directory_record(const struct vpath *vp,
  * `do_o_path` opens with no permission check. A process, or a device of
  * /sys, that is gone is -ENOENT, as is a directory of /dev that is absent
  * (`devfs_subdir_present`), and a record the heap has no room for is
- * -ENFILE. A directory made under /dev is one the caller found there.
+ * -ENOMEM. A directory made under /dev is one the caller found there.
  */
 static int32_t synth_open_dir(const struct vpath *vp, int flags, const struct synth_owner *own)
 {
@@ -4740,7 +4740,7 @@ static int32_t synth_open_dir(const struct vpath *vp, int flags, const struct sy
     }
     sd = synth_directory_record(vp, own, pid);
     if (!sd) {
-        return -ENFILE;
+        return -ENOMEM;
     }
     sd->view = vp->view;
     if (own)

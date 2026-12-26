@@ -1677,7 +1677,7 @@ static const struct file_ops pts_ops = {pts_read,  pts_write, pts_poll, NULL,
 /* open paths */
 
 /** Make a pair of the instance `pts` for a ptmx's open: 0 with it in `*out`,
- * -ENOSPC when the instance has as many as its `max`, or -ENFILE when the heap
+ * -ENOSPC when the instance has as many as its `max`, or -ENOMEM when the heap
  * has no room. The count and the pair are one hold of `tty_mutex`. */
 static int pty_make(int pts, struct pty **out)
 {
@@ -1689,7 +1689,7 @@ static int pty_make(int pts, struct pty **out)
     mutex_lock(&tty_mutex);
     if (s->pairs < o.max) {
         *out = pty_alloc(s, NULL);
-        rc = *out ? 0 : -ENFILE;
+        rc = *out ? 0 : -ENOMEM;
     }
     mutex_unlock(&tty_mutex);
     return rc;

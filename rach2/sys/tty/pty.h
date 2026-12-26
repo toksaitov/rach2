@@ -212,11 +212,10 @@ void pty_init_pool(void);
 /**
  * open("/dev/ptmx"): allocate a pair of the instance `pts` and install the
  * master end on a fresh descriptor (locked until unlockpt). Returns the
- * master fd (>= 0), or -errno (-ESRCH with no current process, -ENFILE if the
- * heap has no room for a pair, -ENOSPC if the instance has as many pairs as
- * its `max`, -EMFILE if the fd table is full, -ENOMEM if the heap has no room
- * for the descriptor). The caller holds the instance and has asked the device
- * policy. Sleeps.
+ * master fd (>= 0), or -errno (-ESRCH with no current process, -ENOSPC if the
+ * instance has as many pairs as its `max`, -EMFILE if the fd table is full,
+ * -ENOMEM if the heap has no room for a pair or the descriptor). The caller
+ * holds the instance and has asked the device policy. Sleeps.
  */
 int pty_open_master(int pts, int flags);
 
