@@ -345,7 +345,7 @@ static int loop_sync_file(struct vfs_mount *mnt, void *node, void *handle, uint6
     int rc = sync(mnt, handle, &seen->fs);
     int kept = vfs_node_err_check(mnt, node, ino, &seen->file);
 
-    return rc != 0 ? rc : kept;
+    return vfs_sync_told(rc, kept);
 }
 
 /**

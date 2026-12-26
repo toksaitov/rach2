@@ -6024,12 +6024,12 @@ int vfs_fsync_error(struct vfs_mount *mnt, uint32_t *seen)
  * (`bcache_flush`, which records a failure in the file system's `wb_err`, as
  * the cache and the types record theirs). Then the description's cursor
  * `seen` moves past what `wb_err` holds, whose error is the answer when the
- * sync's own is 0: a write the flusher or an eviction made and that failed
- * is recorded only there, and a later write of the same block that succeeds
- * would hide it, as Linux's fsync reports a mapping's recorded error once to
- * each file (`file_check_and_advance_wb_err`, mm/filemap.c:726). The cursor
- * moves past the sync's own failure too, which was recorded before it
- * returned, so the description is not told it twice. */
+ * sync's own is 0 or a want of memory (`vfs_sync_told`): a write the flusher or
+ * an eviction made and that failed is recorded only there, and a later write
+ * of the same block that succeeds would hide it, as Linux's fsync reports a
+ * mapping's recorded error once to each file (`file_check_and_advance_wb_err`,
+ * mm/filemap.c:726). The cursor moves past the sync's own failure too, which
+ * was recorded before it returned, so the description is not told it twice. */
 static int sync_handle(struct vfs_mount *mnt, void *handle,
                        int (*op)(struct vfs_mount *mnt, void *handle), uint32_t *seen)
 {
@@ -6044,7 +6044,7 @@ static int sync_handle(struct vfs_mount *mnt, void *handle,
         rc = bcache_flush(mnt->dev);
     }
     kept = vfs_fsync_error(mnt, seen);
-    return rc != 0 ? rc : kept;
+    return vfs_sync_told(rc, kept);
 }
 
 int vfs_fsync(struct vfs_mount *mnt, void *handle, uint32_t *seen)

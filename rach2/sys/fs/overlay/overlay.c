@@ -480,7 +480,7 @@ static int ovl_fsync(struct vfs_mount *mnt, void *handle)
     int kept = vfs_ino_err_check(real->vmnt, real->ino, &real->ino_seen);
 
     (void)mnt;
-    return rc != 0 ? rc : kept;
+    return vfs_sync_told(rc, kept);
 }
 
 /** Write the backing file's data for sync_file_range(2), as `ovl_fsync` syncs

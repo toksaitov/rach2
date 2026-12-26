@@ -665,10 +665,10 @@ int fuse_backing_sync(struct fuse_file *f, int data_only)
     int kept = vfs_node_err_check(ofd->vmnt, ofd->vnode, ofd->ino, &f->backing_own_seen);
 
     fuse_conn_resume(fc, depth);
-    if (pages != 0 && !(pages == -EROFS && rc == -EIO)) {
-        return pages;
+    if (pages == -EROFS && rc == -EIO) {
+        return rc;
     }
-    return rc != 0 ? rc : kept;
+    return vfs_sync_told(vfs_sync_told(pages, rc), kept);
 }
 
 int fuse_backing_write_data(struct fuse_file *f, uint64_t from, uint64_t end)

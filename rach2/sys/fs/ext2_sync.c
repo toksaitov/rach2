@@ -218,9 +218,10 @@ static struct ext2_node *marked_next(struct ext2_mount *em, struct ext2_node *at
  * sleeps and a node's last put. The walk goes on past a failure. A file whose
  * fresh blocks stay untold, as when a node of its tree cannot be read, has the
  * failure in its own error sequence (`vfs_ino_err_set`), so that syncfs(2) and
- * the file's syncs report it, as Linux's ext4 has one of its `writepages`. The
- * caller holds no file lock and the mount writes. 0, or the first failure's
- * -errno, reported where it arose.
+ * the file's syncs report it, as Linux's ext4 has one of its `writepages`; but
+ * not one refused memory, which has lost nothing and keeps its mark for the
+ * next pass. The caller holds no file lock and the mount writes. 0, or the
+ * first failure's -errno, reported where it arose.
  */
 int ext2_nodes_settle(struct ext2_mount *em, int owner)
 {
@@ -230,7 +231,7 @@ int ext2_nodes_settle(struct ext2_mount *em, int owner)
     while ((n = marked_next(em, n)) != 0) {
         int err = owner ? node_store_owned(em, n) : ext2_node_write_marked(em, n);
 
-        if (err != 0 && n->fresh) {
+        if (err != 0 && err != -ENOMEM && n->fresh) {
             vfs_ino_err_set(em->mnt, n->ino, err);
         }
         if (err != 0 && rc == 0) {

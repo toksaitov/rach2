@@ -881,13 +881,22 @@ uint32_t vfs_ino_err_sample(struct vfs_mount *mnt, uint64_t ino)
     return 0;
 }
 
-/** The report of the file's own sequence, which holds no error in a row. */
+static int file_lost; /* the error the file's own sequence holds, told once */
+
+/** The report of the file's own sequence, which takes the mark of a refusal off
+ * the call when it tells an error. */
 int vfs_ino_err_check(struct vfs_mount *mnt, uint64_t ino, uint32_t *seen)
 {
+    int lost = file_lost;
+
     (void)mnt;
     (void)ino;
     (void)seen;
-    return 0;
+    file_lost = 0;
+    if (lost != 0) {
+        current_proc->call_refused = 0;
+    }
+    return lost;
 }
 
 /** The same for a file whose number its driver changes, which no file here
@@ -3457,6 +3466,12 @@ static void write_synced_rows(void)
     reclaim_turns = 2;
     check(write_ends(0, OFD_DSYNC, -ENOMEM, 0, 3) && current_proc->call_refused == 0,
           "a wait that ends in vain is ENOMEM, and the write is not run again");
+    file_sync_refusals = 1;
+    reclaim_turns = 1;
+    file_lost = -EIO;
+    check(write_ends(0, OFD_SYNC, -EIO, 1, 0) && file_lost == 0,
+          "a sync refused memory that has taken a lost write's error tells that");
+    file_sync_refusals = reclaim_turns = 0;
 }
 
 /** fsync and fdatasync of a raw disk node have the disk flush its cache, once

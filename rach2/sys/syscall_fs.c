@@ -8685,12 +8685,10 @@ static long sync_entry(fd_entry_t *e,
 
         rc = sync_op(e->ofd->vmnt, e->ofd->fhandle, &e->ofd->wb_seen);
         kept = vfs_node_err_check(e->ofd->vmnt, e->ofd->vnode, e->ofd->ino, &e->ofd->ino_seen);
-        if (mapped == 0) {
-            mapped = rc != 0 ? rc : kept;
-        } else if (mapped == -EROFS && rc == -EIO) {
-            mapped = rc; /* the file's EIO over the mapping's EROFS, as Linux */
+        if (mapped == -EROFS && rc == -EIO) {
+            return rc; /* the file's EIO over the mapping's EROFS, as Linux */
         }
-        return mapped;
+        return vfs_sync_told(vfs_sync_told(mapped, rc), kept);
     }
     return pc_sync_wait() != 0 ? -EIO : devfs_fd_sync(e);
 }
@@ -8828,7 +8826,7 @@ long sys_syncfs(isr_params_t *params)
     mnt = e->ofd ? e->ofd->vmnt : NULL;
     rc = sync_all(mnt);
     seen = mnt ? vfs_syncfs_error(mnt, &e->ofd->sb_seen) : 0;
-    return rc ? rc : seen;
+    return vfs_sync_told(rc, seen);
 }
 
 /** The description by which the file page cache reads and keeps the file of
@@ -14882,15 +14880,15 @@ static long range_sync(struct open_file *ofd, uint64_t from, uint64_t end, uint3
     if (flags & SYNC_FILE_RANGE_WRITE) {
         rc = filemap_sync_file(ofd);
         wrote = vfs_write_data(ofd->vmnt, ofd->fhandle, from, end);
-        rc = rc != 0 ? rc : wrote;
+        rc = vfs_sync_told(rc, wrote);
     }
     if (flags & (SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WAIT_AFTER)) {
         kept = vfs_fsync_error(ofd->vmnt, &ofd->wb_seen);
-        rc = rc != 0 ? rc : kept;
+        rc = vfs_sync_told(rc, kept);
         kept = vfs_node_err_check(ofd->vmnt, ofd->vnode, ofd->ino, &ofd->ino_seen);
-        rc = rc != 0 ? rc : kept;
+        rc = vfs_sync_told(rc, kept);
         kept = vfs_data_error(ofd->vmnt, ofd->fhandle);
-        rc = rc != 0 ? rc : kept;
+        rc = vfs_sync_told(rc, kept);
     }
     return rc;
 }

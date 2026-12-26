@@ -1383,7 +1383,7 @@ static int dshare_sync(struct dshare *ds, uint32_t first, uint32_t end, struct f
     if (mine && (flush || wrote != 0)) {
         int kept = vfs_node_err_check(mine->vmnt, mine->vnode, mine->ino, &mine->ino_seen);
 
-        rc = rc != 0 ? rc : kept;
+        rc = vfs_sync_told(rc, kept);
     }
     dshare_settle(ds);
     if (mine) {

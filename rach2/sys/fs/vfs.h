@@ -58,6 +58,7 @@
 
 #include "../block/block.h"
 #include "../lib/idset.h"
+#include "../lib/kerrno.h"
 #include "../lib/rcu.h"
 #include "../proc/mutex.h"
 #include "../proc/wait_queue.h"
@@ -2541,6 +2542,14 @@ int vfs_syncfs_error(struct vfs_mount *mnt, uint32_t *seen);
  * it has recorded and answered. Serialised with every other report.
  */
 int vfs_fsync_error(struct vfs_mount *mnt, uint32_t *seen);
+/** What a sync that ended with `rc` answers when `next`, of the file's other
+ * records, is taken after it, each 0 or a negative errno: the first failure,
+ * but for a want of memory, which gives way, since a recorded error is told
+ * once and a call that has taken one does not run again. */
+static __inline__ int vfs_sync_told(int rc, int next)
+{
+    return rc == 0 || (rc == -ENOMEM && next != 0) ? next : rc;
+}
 
 /**
  * How many holds the mounts on `dev` account for: one for each mount, and one

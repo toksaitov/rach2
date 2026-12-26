@@ -168,7 +168,7 @@ static int sync_file(const struct vfs_ref *ref, void *handle)
     own = vfs_ino_err_sample(ref->mnt, st.ino);
     rc = vfs_fsync(ref->mnt, handle, &seen);
     kept = vfs_ino_err_check(ref->mnt, st.ino, &own);
-    return rc != 0 ? rc : kept;
+    return vfs_sync_told(rc, kept);
 }
 
 /**
