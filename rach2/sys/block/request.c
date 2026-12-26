@@ -24,7 +24,8 @@
  * pool refuses takes the one request kept back for it, or waits until that
  * one is free, as Linux's mempools keep writeback going. A transfer that
  * failed answers `EIO`. The deadline of a request starts when it is
- * taken, not when its caller began to wait. A request past its deadline is
+ * taken, not when its caller began to wait, or when its driver sends it, on a
+ * device whose driver says so (`sender`). A request past its deadline is
  * still waited for: the deadline is a period, and only a request unanswered
  * through a bounded number of periods in a row is given up, a number that
  * begins again once when its device was reset for it.
@@ -887,7 +888,7 @@ static int take_allowed(const block_device_t *owner, uint32_t mine, int wait, in
 
 /** `req_lock` held. Make `r`, just taken, a transfer of `count` sectors at
  * `lba` on `device`, accounted to `owner`, a write when `write` is 1. Its
- * deadline starts now. */
+ * deadline starts now, and again when its driver sends it (`sender`). */
 static void req_start(struct block_request *r, block_device_t *device, block_device_t *owner,
                       int write, uint64_t lba, uint32_t count)
 {
@@ -904,6 +905,7 @@ static void req_start(struct block_request *r, block_device_t *device, block_dev
     r->taken_tick = req_clock();
     r->deadline = r->taken_tick + req_period(device);
     r->overdue = 0;
+    r->unsent = owner->sender != NULL;
     r->periods = 0;
     r->late = 0;
     r->again = 0;
@@ -2303,16 +2305,40 @@ uint32_t block_release_tick(void)
     return release_tick;
 }
 
+/**
+ * `req_lock` held. Whether `r` waits in its driver's queue behind a request
+ * that is out and still waited for. Behind one that was given up on it does
+ * not, so that it ends too when the driver never gets to it.
+ */
+static int behind_another(const struct block_request *r)
+{
+    const struct block_request *other;
+
+    if (!r->unsent) {
+        return 0;
+    }
+    for (other = reqs; other; other = other->next) {
+        if (other->state == BLOCK_REQ_IN_FLIGHT && !other->unsent &&
+            other->owner->sender == r->owner->sender) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /** `req_lock` held. Whether a period of `r`'s deadline is over, in which case
  * it is counted, the next begins now, and a device with a `late` is to be told,
  * counted in `*late`. A request given up on has periods too, until its answer.
- */
+ * One that waits behind another has none, and is looked at a period later. */
 static int period_over(struct block_request *r, int *late)
 {
     if ((int32_t)(req_ticks - r->deadline) < 0) {
         return 0;
     }
     r->deadline = req_ticks + req_period(r->device);
+    if (behind_another(r)) {
+        return 0;
+    }
     r->periods++;
     if (r->owner->late) {
         r->late = 1;
@@ -2482,6 +2508,16 @@ void block_request_tick(void)
     if (last) {
         give_up();
     }
+}
+
+void block_request_sent(struct block_request *request)
+{
+    uint32_t flags = pool_lock();
+
+    request->unsent = 0;
+    request->overdue = 0;
+    request->deadline = req_clock() + req_period(request->device);
+    pool_unlock(flags);
 }
 
 /** Return the next service deadline for the stopped idle tick. */

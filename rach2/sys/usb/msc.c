@@ -2189,7 +2189,8 @@ static int initialization_expired(struct msc_device *m, uint32_t elapsed_ms)
 }
 
 /** Serve the oldest waiting request when the stick is ready, idle and not
- * recovering, or fail it when its unit is `lost`. */
+ * recovering, or fail it when its unit is `lost`. Its time begins here, and
+ * not while it waited behind the others (`block_request_sent`). */
 static void msc_start_next(struct msc_device *m)
 {
     int flush = 0;
@@ -2206,6 +2207,7 @@ static void msc_start_next(struct msc_device *m)
     m->spent = 0;
     m->refused = 0;
     m->unanswered = 0;
+    block_request_sent(next);
     if (m->luns[m->lun].lost || send_served(m) != 0) {
         serve_end(m, -EIO);
     }
@@ -2440,6 +2442,7 @@ static void publish(struct msc_device *m, int lun)
     u->block.sector_count = u->blocks;
     u->block.flags = u->write_protect ? BLOCK_READ_ONLY : 0u;
     u->block.deadline_ticks = 0;            /* the default, past this driver's own limits */
+    u->block.sender = m;                    /* its units share one queue */
     u->block.max_sectors = MSC_REQ_SECTORS; /* a 512 KiB request as one command */
     u->block.read = 0;
     u->block.write = 0;

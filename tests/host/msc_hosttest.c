@@ -1061,6 +1061,24 @@ void block_request_complete(struct block_request *request, uint32_t generation, 
     }
 }
 
+/* The requests whose time the driver began, in order, and how many commands
+ * the stick had been sent before each. */
+static struct {
+    struct block_request *request;
+    int before;
+} begun[4];
+static int begins;
+
+/** Note that the time of `request` begins. */
+void block_request_sent(struct block_request *request)
+{
+    if (begins < 4) {
+        begun[begins].request = request;
+        begun[begins].before = commands_counted;
+    }
+    begins++;
+}
+
 #include "../../rach2/sys/usb/msc.c"
 
 /* ---- the rows' view of the driver's table ---- */
@@ -2153,6 +2171,45 @@ static void miscounting_stick_rows(void)
           !sticks[0].miscounts);
 }
 
+/** The time of a request begins when its command is sent, once for all of its
+ * tries, and not while it waits behind another, of another unit too. */
+static void queued_time_rows(void)
+{
+    static unsigned char page[3][SECTOR];
+    static struct block_request r[3];
+    int i;
+
+    attach_units(2);
+    CHECK("the units of a stick have one sender",
+          msc_lun_device(0, 0)->sender != 0 &&
+              msc_lun_device(0, 0)->sender == msc_lun_device(0, 1)->sender);
+    meet(0x70, 0x06, 0x29, 0);
+    begins = 0;
+    commands_counted = 0;
+    block.completions = 0;
+    for (i = 0; i < 3; i++) {
+        block_device_t *device = msc_lun_device(0, i & 1);
+
+        r[i] = *make_request(1, (uint32_t)i, 1, page[i]);
+        CHECK("a write is taken", device->submit(device, &r[i]) == 0);
+    }
+    CHECK("and the time of none has begun", begins == 0);
+    pump(1);
+    CHECK("the first is sent, and its time alone begins",
+          begins == 1 && begun[0].request == &r[0] && commands_counted == 1);
+    for (i = 0; i < 200 && block.completions == 0; i++) {
+        pump(1);
+    }
+    CHECK("it is sent twice, and its time began once",
+          block.completions == 1 && r[0].status == 0 && begins <= 2 && begun[1].before != 1);
+    for (i = 0; i < 200 && block.completions < 3; i++) {
+        pump(1);
+    }
+    CHECK("each other's time began at its own command",
+          block.completions == 3 && begins == 3 && begun[1].request == &r[1] &&
+              begun[1].before == 2 && begun[2].request == &r[2] && begun[2].before == 3);
+}
+
 /** A stick that refuses MODE SENSE, and takes no next command until it has been
  * asked why, as many do; and one whose card is changed just then. */
 static void mode_refused_rows(void)
@@ -2695,6 +2752,7 @@ int main(void)
     odd_sense_rows();
     miscounted_sense_rows();
     miscounting_stick_rows();
+    queued_time_rows();
     deferred_sense_rows();
     sense_table_rows();
     sense_order_rows();

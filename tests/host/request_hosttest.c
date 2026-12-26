@@ -699,6 +699,76 @@ static void advance(unsigned ticks)
     }
 }
 
+/** Answer `r`, and take the answer as its caller does: 1 when it is good. */
+static int queue_answer(struct block_request *r, uint32_t gen)
+{
+    int status = 1;
+
+    block_request_complete(r, gen, 0);
+    return block_request_ended(r, gen, output, &status) && status == 0;
+}
+
+/**
+ * The time of requests that a driver sends one at a time, for two units of one
+ * stick and a device beside them, with four periods of four ticks: it begins
+ * when a request is sent, and neither the wait behind another nor the time of
+ * another stick's is a part of it. Behind a request that was given up on, or
+ * with none out, the wait has an end too. The clock begins at `start`.
+ */
+static void queue_deadlines(uint32_t start)
+{
+    block_device_t unit[2], beside;
+    struct block_request *front, *behind, *far;
+    uint32_t gf, gb, gr;
+    int round;
+
+    check(live == 0, "the stick's rows start with no live request");
+    req_ticks = start;
+    unit[0] = other;
+    unit[0].deadline_ticks = unit[0].deadline_limit = 4;
+    unit[0].sender = unit;
+    unit[1] = beside = unit[0];
+    beside.sender = &beside;
+
+    front = begin(&unit[0], &gf);
+    behind = begin(&unit[1], &gb);
+    block_request_sent(front);
+    for (round = 0; round < 3; round++) {
+        advance(15);
+        check(front->state == BLOCK_REQ_IN_FLIGHT && front->overdue == 3,
+              "a request that was sent has all of its periods from then on");
+        check(behind->state == BLOCK_REQ_IN_FLIGHT && behind->overdue == 0,
+              "and one that waits behind it has lost none");
+        check(queue_answer(front, gf), "the first is answered in time");
+        front = behind;
+        gf = gb;
+        behind = begin(&unit[round & 1], &gb);
+        block_request_sent(front);
+    }
+
+    advance(16);
+    check(front->state == BLOCK_REQ_QUARANTINED && behind->state == BLOCK_REQ_IN_FLIGHT,
+          "a silent stick's first request is given up on, and not the one behind it");
+    advance(16);
+    check(behind->state == BLOCK_REQ_QUARANTINED && unit[0].stalled + unit[1].stalled != 0,
+          "which ends too, its periods after those of the first");
+    block_request_complete(front, gf, 0);
+    block_request_sent(behind);
+    check(behind->state == BLOCK_REQ_QUARANTINED, "one given up on stays so when it is sent");
+    block_request_complete(behind, gb, 0);
+    check(block_request_ended(front, gf, output, &round) && round == -EIO &&
+              block_request_ended(behind, gb, output, &round) && round == -EIO && live == 0,
+          "both callers have their failure, and nothing is left");
+
+    far = begin(&beside, &gr);
+    behind = begin(&unit[0], &gb);
+    block_request_sent(far);
+    advance(15);
+    check(behind->state == BLOCK_REQ_IN_FLIGHT && behind->overdue == 3,
+          "a request that is never sent has its periods, whatever another stick does");
+    check(queue_answer(behind, gb) && queue_answer(far, gr), "both are answered");
+}
+
 /** Consume a held read and its duplicate, checking its bytes and result. */
 static void answer_read(struct block_request *r, uint32_t gen)
 {
@@ -2126,6 +2196,8 @@ int main(void)
     interrupt_path();
     deadline_edges(100);
     deadline_edges(0xFFFFFFF8u);
+    queue_deadlines(100);
+    queue_deadlines(0xFFFFFFF8u);
     skipped_ticks();
     moved_clock();
     flush_deadlines();

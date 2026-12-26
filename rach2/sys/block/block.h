@@ -106,7 +106,14 @@ struct block_device {
     uint32_t deadline_limit; /* periods in a row a request is waited for
                               * before it is given up; 0 means the default of
                               * four */
-    uint32_t max_sectors;    /* the most one request may move; 0 means a page */
+    /* What serves this device's requests one at a time from a queue of its
+     * own, and says when it sends each (`block_request_sent`): a USB stick,
+     * whose units share it. The periods of a request then begin when it is
+     * sent, as Linux's do at `blk_mq_start_request`, and none of them passes
+     * while another of the same sender is out and still waited for. NULL
+     * where they begin when the request is taken. */
+    const void *sender;
+    uint32_t max_sectors; /* the most one request may move; 0 means a page */
     int (*read)(block_device_t *device, uint64_t lba, uint32_t count, void *buffer);
     int (*write)(block_device_t *device, uint64_t lba, uint32_t count, const void *buffer);
     /* Start one request and return; the device reports the end through
@@ -545,6 +552,7 @@ struct block_request {
     uint32_t deadline;   /* tick at which the next period ends */
     uint32_t taken_tick; /* the deadlines' clock when it was taken */
     uint32_t overdue;    /* periods passed unanswered */
+    int unsent;          /* its device's `sender` has yet to send it */
     uint32_t periods;    /* as many, but counted on after a reset of its device
                           * and once it is given up on */
     int late;            /* a period passed, and the device is yet to be told */
@@ -620,7 +628,8 @@ uint32_t block_max_sectors(block_device_t *device);
  * when as many requests are live as the limit allows or the device holds
  * its share,
  * and sleeps between `submit` and the completion or the end of the device's
- * deadline periods, the first of which starts when the request is taken.
+ * deadline periods, the first of which starts when the request is taken, or
+ * when a device with a `sender` sends it.
  * Returns 0 or a negative errno; a request unanswered through its periods
  * is `-EIO` with the request quarantined, and so is a stalled device. So is a
  * write that shares a sector with one given up on that the device still has,
@@ -788,6 +797,14 @@ void block_request_lost(struct block_request *request, uint32_t generation);
  * a late completion names the request and the request names the device.
  */
 int block_device_holds(block_device_t *device);
+
+/**
+ * Begin the deadline periods of `request` now: the driver of a device with a
+ * `sender` calls it just before it sends the request's first command, from any
+ * context, with locks of its own held or none. A command sent again calls
+ * nothing, so all the tries of a request share its periods.
+ */
+void block_request_sent(struct block_request *request);
 
 /** Advance the request deadlines; the timer calls it once per tick. */
 void block_request_tick(void);
