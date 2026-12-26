@@ -91,7 +91,10 @@ made, it waits for
 from then on it takes options and
 .Dv FSCONFIG_CMD_RECONFIGURE ,
 again and again.
-A making or a change that fails leaves the context of no use.
+A making or a change that fails leaves the context of no use, but for a
+making that fails with
+.Er ENOMEM ,
+which may be asked for again.
 .Sh RETURN VALUES
 0, or \-1 with
 .Va errno

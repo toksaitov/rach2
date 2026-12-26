@@ -228,6 +228,18 @@ A file that backs an attached loop device may be renamed and may be
 replaced: it then loses its name and the loop device keeps it until the
 detach, as on Linux.
 .Pp
+On ext2 without a journal a rename to a free name whose entry goes into the
+directory block of the old one changes both names in one write of the block,
+as on Linux.
+A disk that wrote only a part of the block when the power went can leave
+neither name, and
+.Xr e2fsck 8
+then puts the file or the directory in
+.Pa lost+found .
+To write the new name first would cost each such rename a write and a flush
+of the disk.
+ext3 and ext4 have both changes in the journal.
+.Pp
 The i386 system call numbers are 38 for
 .Nm rename ,
 302 for
@@ -356,4 +368,5 @@ The parent directories are on different mounts.
 .Xr link 2 ,
 .Xr open 2 ,
 .Xr unlink 2 ,
-.Xr loop 4
+.Xr loop 4 ,
+.Xr e2fsck 8

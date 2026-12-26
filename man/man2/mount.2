@@ -1071,6 +1071,9 @@ published.
 .It Bq Er ENOMEM
 Memory for path resolution, a mount record, or file-system state is
 unavailable, or the sector-claim table is full.
+A mount, a bind or a move for which no memory is free at the moment first
+waits for what the kernel can take back from its caches, for four seconds at
+most.
 .It Bq Er ENOSPC
 The mount namespace, or one the mount is passed on to, has 100000 mounts,
 or the system has 1023 mounts of devpts.

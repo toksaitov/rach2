@@ -108,6 +108,7 @@ Block numbers have 64 bits (`ext2_blk_t`), and an i686 `long`, `size_t` and `%lu
 * A file that was being written at a cut has what the flusher had told by the last commit.
 * A failed write of a file's data costs that file those bytes and nothing else, as on Linux, and never shows it another file's, which Linux's ext2, ext3, FAT and exFAT do ([refused-data.md](refused-data.md)). On KRFFS a sector that also has a header still stops the volume. On ext3 a stop between the commit that names the block and the next one still can, since a pointer has no unwritten state. A failed write or flush of the log, of metadata or of a checkpoint aborts the journal.
 * There is no `FIEMAP`.
+* On ext2 without a journal, a rename within a directory block, a new entry with the record it shortens, and a copy with the removal of its original each go in one write of the block, which a disk may write in part at a loss of power. Linux 6.18's ext2 does the same. Two writes would cost each such call a write and a flush ([plan.md](plan.md#what-stays)).
 * On ext3 an `fsync` beside a large copy waits for the copy's blocks, some 98 ms ([write-cost.md](write-cost.md)).
 * The faults of e2fsprogs, Linux, QEMU, GLib and Thunar that were met are in [upstream.md](upstream.md), none reported yet.
 * The list on #7007 has the rest, each with its place and what a repair takes.
