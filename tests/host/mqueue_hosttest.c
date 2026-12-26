@@ -410,6 +410,49 @@ void vfs_desc_open(struct vfs_mount *m)
     vfs_mount_get(m);
 }
 
+/** A queue's descriptor has no record of its name here. */
+int vfs_name_capture(const struct vfs_ref *parent, const char *leaf, struct vfs_name **out)
+{
+    (void)parent;
+    (void)leaf;
+    *out = NULL;
+    return 0;
+}
+
+/** Remove a queue's name, as the VFS's unlink does for `sys_mq_unlink`. */
+int vfs_unlink_name(struct vfs_mount *mnt, void *dir, const char *name, int missing,
+                    struct vfs_ref *child)
+{
+    (void)missing;
+    (void)child;
+    return vfs_mount_rdonly(mnt) ? -EROFS : mqfs_unlink(mnt, dir, name);
+}
+
+/** No descriptor here counts for a watch. */
+void fd_ofd_watched(struct open_file *ofd, uint32_t flags)
+{
+    (void)ofd;
+    (void)flags;
+}
+
+/** Nobody hears of a descriptor's event. */
+void inotify_desc(struct open_file *ofd, uint32_t mask)
+{
+    (void)ofd;
+    (void)mask;
+}
+
+/** Nobody hears of a queue made in the directory. */
+void inotify_child(struct vfs_mount *mnt, uint64_t dir_ino, const char *name, uint32_t mask,
+                   uint32_t cookie)
+{
+    (void)mnt;
+    (void)dir_ino;
+    (void)name;
+    (void)mask;
+    (void)cookie;
+}
+
 /** Drop one mount hold; whether it was the last. */
 int vfs_mount_put(struct vfs_mount *m)
 {
@@ -886,7 +929,7 @@ static void namespace_rows(void)
     CHECK(sys_mq_unlink(&args) == 0, "the sticky directory owner can unlink");
     CHECK(mqfs_getattr(m, file.node, &st) == 0 && st.nlink == 0 && st.size == 80,
           "unlinked descriptor retains its inode and its initial size");
-    CHECK(host_watch_ends == 1 && host_watch_ended == st.ino, "and its watches end");
+    CHECK(host_watch_ends == 0, "and its watches stay");
     st.mode = 0640;
     mqfs_setattr(m, file.node, VFS_SET_MODE, &st);
     CHECK(mqfs_truncate(m, file.node, 7, 1) == 0 &&
@@ -895,6 +938,7 @@ static void namespace_rows(void)
     mqfs_getattr(m, file.node, &st);
     CHECK(st.mode == (MQFS_S_IFREG | 0640) && st.size == 7, "held inode attributes survive unlink");
     fd_free(NULL, fd);
+    CHECK(host_watch_ends == 1 && host_watch_ended == st.ino, "the last close ends its watches");
     st.mode = 0777;
     mqfs_setattr(m, m->root, VFS_SET_MODE, &st);
     args.ecx = O_CREAT;

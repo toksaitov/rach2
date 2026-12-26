@@ -37,6 +37,7 @@
 #include "../fs/fd.h"
 #include "../fs/file.h"
 #include "../fs/krffs.h"
+#include "../fs/name.h"
 #include "../fs/pathbuf.h"
 #include "../fs/permission.h"
 #include "../fs/vfs.h"
@@ -87,6 +88,9 @@ struct mq_msg {
     uint32_t prio;
     uint32_t len;
 };
+
+/* The number of the directory in the mqueue file system. */
+#define MQ_ROOT_INO 1u
 
 #define MQFS_S_IFMT  0170000u
 #define MQFS_S_IFDIR 0040000u
@@ -150,11 +154,11 @@ struct mq_attr {
     long reserved[4];
 };
 
-/* The named queues and the next inode number, 1 being the root's, and the lock
- * over them and over every directory, a leaf. A name comes and goes under the
- * lock of its mount's namespace as well (`vfs_ns_lock`). */
+/* The named queues and the next inode number, and the lock over them and over
+ * every directory, a leaf. A name comes and goes under the lock of its mount's
+ * namespace as well (`vfs_ns_lock`). */
 static struct mqueue *queues;
-static uint32_t next_ino = 2;
+static uint32_t next_ino = MQ_ROOT_INO + 1u;
 static struct spinlock mq_names = SPINLOCK_INIT_NAMED("mq_names");
 
 /** Set the access, modification and change times of `q`'s file to now. `q` is
@@ -184,8 +188,10 @@ static void mq_inode_free(struct rcu_head *head)
     kfree(i);
 }
 
-/** Drop a reference to `q`, whose messages go with the last, and the queue a
- * grace period later (`mq_inode_free`). */
+/** Drop a reference to `q`, whose messages and whose file's watches go with the
+ * last, and the queue a grace period later (`mq_inode_free`). A sleeper's
+ * reference may outlive the mount the watches are kept by, which took them
+ * along; its record lasts through the caller's look at `mounted`. */
 static void mq_put(struct mqueue *q)
 {
     struct mq_root *r = q->root;
@@ -195,6 +201,11 @@ static void mq_put(struct mqueue *q)
     if (!ref_put(&q->refs)) {
         return;
     }
+    rcu_read_lock();
+    if (*(const volatile int *)&r->mounted) {
+        inotify_gone(q->mnt, q->ino);
+    }
+    rcu_read_unlock();
     while (q->head) {
         struct mq_msg *m = q->head;
 
@@ -620,8 +631,11 @@ static int mq_lookup_allowed(const struct mq_root *r, const char *name)
 }
 
 /** A descriptor open on `q` for the access mode of `oflag`, with its
- * O_NONBLOCK and O_CLOEXEC; it takes a reference to `q`. Returns the
- * descriptor, or -ENOMEM or `fd_alloc`'s error. */
+ * O_NONBLOCK and O_CLOEXEC; it takes a reference to `q`. Inotify hears of the
+ * open and, by the record of the queue's name, of what is done through the
+ * descriptor until its close, as of an open of the queue's file. Under the lock
+ * of the namespace, which keeps the name. Returns the descriptor, or -ENOMEM or
+ * `fd_alloc`'s error. */
 static int32_t mq_install(int fd, struct mqueue *q, uint32_t oflag)
 {
     int acc = (int)(oflag & O_ACCMODE);
@@ -630,6 +644,11 @@ static int32_t mq_install(int fd, struct mqueue *q, uint32_t oflag)
     int rc;
 
     file.mnt = q->mnt;
+    file.node = q->root;
+    rc = vfs_name_capture(&file, q->name, &e->ofd->name);
+    if (rc != 0) {
+        return rc;
+    }
     file.node = q;
     if (acc == 1 || acc == 2) {
         rc = fd_ofd_access(e->ofd, &file, 1);
@@ -650,6 +669,8 @@ static int32_t mq_install(int fd, struct mqueue *q, uint32_t oflag)
     if (oflag & O_NONBLOCK) {
         e->ofd->status_flags |= OFD_NONBLOCK;
     }
+    fd_ofd_watched(e->ofd, OFD_WATCH_OPEN | ((e->flags & FD_FLAG_WRITE) ? OFD_WATCH_WRITE : 0u));
+    inotify_desc(e->ofd, IN_OPEN);
     fd_install(current_proc->fds, fd);
     return fd;
 }
@@ -688,6 +709,9 @@ static int mq_open_named(const char *name, uint32_t oflag, uint32_t mode,
         vfs_seq_begin();
         rc = mq_create(mnt, name, mode, attr, &q);
         vfs_seq_end();
+        if (rc == 0) {
+            inotify_child(mnt, MQ_ROOT_INO, name, IN_CREATE, 0);
+        }
     } else if ((oflag & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
         rc = -EEXIST;
     } else if (acc == 3) {
@@ -738,10 +762,8 @@ long sys_mq_open(struct isr_params *params)
     return rc;
 }
 
-static int mqfs_unlink(struct vfs_mount *mnt, void *dir, const char *name);
-
-/** Remove a name through the caller's private mount, under its root lock and
- * inside a change of the walk sequence, as the VFS's unlink makes it. */
+/** Remove a name through the caller's private mount, under its root lock, as
+ * unlink(2) of the queue's file does. */
 long sys_mq_unlink(struct isr_params *params)
 {
     char *name;
@@ -750,9 +772,7 @@ long sys_mq_unlink(struct isr_params *params)
 
     if (rc == 0) {
         vfs_ns_lock(mnt);
-        vfs_seq_begin();
-        rc = vfs_mount_rdonly(mnt) ? -EROFS : mqfs_unlink(mnt, mnt->root, name);
-        vfs_seq_end();
+        rc = vfs_unlink_name(mnt, mnt->root, name, 0, NULL);
         vfs_ns_unlock(mnt);
         path_buf_put(name);
     }
@@ -1433,7 +1453,7 @@ static int mqfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
     flags = spin_lock_irqsave(lock);
     if (is_root(i)) {
         st->nlink = 2;
-        st->ino = 1;
+        st->ino = MQ_ROOT_INO;
         st->size = (uint64_t)((const struct mq_root *)node)->entries * 20;
     } else {
         const struct mqueue *q = node;
@@ -1614,7 +1634,7 @@ static int mqfs_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor,
     if (*cursor < 2) {
         ent->name[0] = '.';
         ent->name[1] = *cursor == 1 ? '.' : '\0';
-        ent->ino = 1;
+        ent->ino = MQ_ROOT_INO;
         ent->is_dir = 1;
         ent->type = VFS_DT_DIR;
         (*cursor)++;
@@ -1659,9 +1679,7 @@ static int mq_unlink_allowed(const struct mq_root *r, struct mqueue *q)
     return 0;
 }
 
-/** Remove a name after the root's search, write and sticky checks. The watches
- * of the queue's file hear of it and end here, though a descriptor may hold the
- * queue, since that outlives the mount that a watch is kept by. */
+/** Remove a name after the root's search, write and sticky checks. */
 static int mqfs_unlink(struct vfs_mount *mnt, void *dir, const char *name)
 {
     struct mqueue *q;
@@ -1682,8 +1700,6 @@ static int mqfs_unlink(struct vfs_mount *mnt, void *dir, const char *name)
     rc = mq_unlink_allowed(r, q);
     if (rc == 0) {
         mq_unname(q);
-        inotify_file(mnt, q->ino, IN_ATTRIB);
-        inotify_gone(mnt, q->ino);
     }
     mq_put(q);
     return rc;
