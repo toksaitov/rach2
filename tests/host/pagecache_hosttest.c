@@ -695,6 +695,12 @@ static void unflushed_drop(block_device_t *dev, uint64_t seq)
     (void)seq;
 }
 
+/** The disk has refused no file's data, which a failure would send again. */
+static void refused_dirty(block_device_t *dev)
+{
+    (void)dev;
+}
+
 #include "disk_recovery.inc"
 
 /** The first failed device write ends boot recovery even within one sync. */
