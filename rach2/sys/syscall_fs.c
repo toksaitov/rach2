@@ -233,8 +233,26 @@ static int fd_flushes(const fd_entry_t *e)
            vfs_mount_base(e->ofd->vmnt)->type->ops->flush != NULL;
 }
 
+/** `fd_close_flush` of a descriptor whose close has begun. The call cannot run
+ * again after it, since the number is free and may be another file's by then:
+ * a flush that was refused memory is asked for again here (`refusal_wait`), and
+ * an -ENOMEM that stays leaves the call no mark to run again by. */
+static int close_flush(const fd_entry_t *e)
+{
+    uint64_t since = 0;
+    int rc;
+
+    do {
+        rc = fd_close_flush(e);
+    } while (rc == -ENOMEM && refusal_wait(&since));
+    if (rc == -ENOMEM) {
+        refusals_forget();
+    }
+    return rc;
+}
+
 /**
- * Flush what `e` is open on (`fd_close_flush`) and drop the record locks of
+ * Flush what `e` is open on (`close_flush`) and drop the record locks of
  * the calling thread's descriptor table on it, when `e` is one of the
  * table's descriptors, as POSIX has every close do; the table owns them for
  * every thread and process that shares it
@@ -261,7 +279,7 @@ static int fd_close_locks(const fd_entry_t *e, int installed)
         !current_proc || (!installed && !fd_in_table(current_proc->fds, e)))
         return 0;
     if (flushes) {
-        rc = fd_close_flush(e);
+        rc = close_flush(e);
     }
     if (e->ops == &mq_ops) {
         mq_flush(e);
@@ -25093,11 +25111,12 @@ static uint64_t socket_file_id(const struct vfs_ref *ref, const struct vfs_stat 
 
 /** What a bind keeps of the socket file `ref` it made: the number that names
  * it, into `*id`, and a count on the mount, with which its unmount is -EBUSY.
+ * Its attributes wait for memory in place (`open_getattr`), as an open's do.
  * 0, or a negative errno with nothing kept. */
 static int32_t socket_file_keep(const struct vfs_ref *ref, uint64_t *id)
 {
     struct vfs_stat st;
-    int rc = vfs_getattr(ref->mnt, ref->node, &st);
+    int rc = open_getattr(ref, 1, &st);
 
     if (rc == 0) {
         *id = socket_file_id(ref, &st);
