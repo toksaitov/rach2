@@ -165,7 +165,7 @@ restart()
 
 printf 'visit: staged in %s s\n' "$(($(date +%s) - when))"
 start
-remote 'bootctl status && grep -q " /data ext2 " /proc/mounts'
+remote 'bootctl status && grep -q " /data ext[234] " /proc/mounts'
 remote "cat > '$trial/release.kernel'" < "$base/release.kernel"
 remote "cat > '$trial/menu.before'" < "$base/menu.before"
 # Repeat a fixed check without rebuilding an unchanged disk and generation.

@@ -807,7 +807,7 @@ case "$verb $#" in
             loopctl attach "$image" > /dev/null
             n=$(awk -v f="$image" '$NF == f { sub(/^loop/, "", $1); print $1 }' /proc/loop)
             mkdir -p $scratch/step-image
-            mount -t ext2 -o ro "/dev/loop$n" $scratch/step-image || fail "$image could not be mounted"
+            mount -t ext4,ext3,ext2 -o ro "/dev/loop$n" $scratch/step-image || fail "$image could not be mounted"
             runs=$(cat $scratch/step-image/etc/rach2/generation)
             back=$(cat $scratch/step-image/etc/rach2/generation.fallback)
             umount $scratch/step-image

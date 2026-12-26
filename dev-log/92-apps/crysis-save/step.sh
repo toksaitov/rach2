@@ -63,7 +63,7 @@ case $verb in
         L "sh -s $mark" << 'EOS' || fail "the root is not ready"
 set -eu
 [ -x /usr/libexec/rach2-desktop ] && command -v crysis.sh > /dev/null || { echo "not the GNU root"; exit 1; }
-grep -q '^/dev/disk0p6 /data ext2 rw' /proc/mounts || { echo "/dev/disk0p6 is not on /data"; exit 1; }
+grep -q '^/dev/disk0p6 /data ext[234] rw' /proc/mounts || { echo "/dev/disk0p6 is not on /data"; exit 1; }
 [ -f /data/crysis/game/Bin64/Crysis.exe ] || { echo "no game on /data"; exit 1; }
 df -Pk /var | awk 'NR == 2 && $4 < 12582912 { print "less than 12 GiB free"; exit 1 }'
 if ! grep -q '^desktop:' /etc/passwd; then

@@ -412,7 +412,7 @@ def install(m, files, want):
         with open(d.KEY + ".pub", "rb") as f:
             m.do("set -e; loopctl attach /data/nixos/root.ext2; "
                  "n=$(awk '$NF == \"/data/nixos/root.ext2\" { sub(/^loop/, \"\", $1); print $1 }'"
-                 " /proc/loop); mkdir -p /tmp/image; mount -t ext2 /dev/loop$n /tmp/image; "
+                 " /proc/loop); mkdir -p /tmp/image; mount -t ext4,ext3,ext2 /dev/loop$n /tmp/image; "
                  "s=/tmp/image/root/.ssh; mkdir -p $s; cat > $s/authorized_keys; chmod 700 $s; "
                  "chmod 600 $s/authorized_keys; umount /tmp/image; loopctl detach $n", f.read())
     m.do("bootctl image %s:/nixos/root.ext2%s && bootctl trial candidate"
