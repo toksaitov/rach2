@@ -195,8 +195,14 @@ struct bcache_waits {
  * buffer and on the write of a dirty victim, and panics when the caller
  * breaks a hold rule.
  *
- * @return the buffer, held; NULL for a block past the device's end, a
- *         failed read, or a full cache with no buffer it may write.
+ * A cache whose buffers others hold passes its limit by the one buffer, or,
+ * when they are dirty or the heap is low, is waited for unless the caller's own
+ * holds or locks forbid it.
+ *
+ * @return the buffer, held; NULL for a block past the device's end, a failed
+ *         read, or a full cache with no buffer it may write: a journal keeps
+ *         them, or a failed write bars theirs; and with interrupts off, where
+ *         it cannot sleep, for one with no clean buffer that nobody holds.
  */
 struct bbuf *bcache_get(block_device_t *dev, uint64_t blk);
 

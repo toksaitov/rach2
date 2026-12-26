@@ -4054,11 +4054,12 @@ struct victim_search {
  * (`__getblk_slow`, fs/buffer.c:1131-1140). A release of a buffer whose
  * write is barred is not progress, since no search takes it. A turn in
  * which no such buffer was let go is counted, and is retried SEARCH_TURNS
- * times in a row before the search ends. A miss then waits for a dirty
- * buffer that others hold or read when the hold order permits (`victim_busy`):
- * scans without a release do not prove that outstanding I/O cannot finish.
- * Linux's __bread_gfp uses __GFP_NOFAIL for its buffer allocation
- * (fs/buffer.c), rather than giving up on a count of scans.
+ * times in a row before the search ends. A miss then waits for a dirty buffer
+ * that others hold or read when the hold order permits (`victim_busy`), and has
+ * one made past the limit where others have clean ones alone or it may not wait
+ * (`victim_retry`): scans without a release do not prove that outstanding I/O
+ * cannot finish. Linux's __bread_gfp uses __GFP_NOFAIL for its buffer
+ * allocation (fs/buffer.c), rather than giving up on a count of scans.
  *
  * A buffer let go at every turn and taken again before the search reaches
  * it keeps the search going, so every turn ends with `s->ended` set, for
@@ -4098,21 +4099,30 @@ static struct bbuf *victim_any(block_device_t *filling, struct victim_search *s,
 }
 
 /**
- * Whether a miss for a block of `filling` that found nothing to take may wait
- * for `b`: it is dirty, another caller holds it, has its turn at it or reads it
- * in place, and the end of that lets reclaim proceed, with `b` itself or with
- * the buffers that wait for its write. One that a journal keeps, or whose write
- * is barred, stays unfit after it. The buffer must follow every buffer
- * the caller holds in the hold order, and its device must be one the caller may
- * write (`victim_may_be_written`), whose holders want no lock the caller has,
- * so that the wait cannot make a cycle. `wb_lock` and `cache_spin` are held.
+ * Whether another caller holds `b`, has its turn at it or reads it in place,
+ * and the end of that lets reclaim proceed, with `b` itself or with the buffers
+ * that wait for its write. One that a journal keeps, or a dirty one whose write
+ * is barred, stays unfit after it. `wb_lock` and `cache_spin` are held.
  */
-static int busy_ends(struct bbuf *b, block_device_t *filling)
+static int busy_ends(struct bbuf *b)
+{
+    return !journal_bars(b) && b->holder != caller_pid() && barred(b) &&
+           !(b->dirty && write_barred(b));
+}
+
+/**
+ * Whether a miss for a block of `filling` may wait for the end of what others
+ * do with `b` (`busy_ends`), without a cycle: the buffer follows every buffer
+ * the caller holds in the hold order, and its device is one the caller may
+ * write (`victim_may_be_written`), whose holders want no lock the caller has,
+ * to fill a clean buffer as little as to write a dirty one. `wb_lock` and
+ * `cache_spin` are held.
+ */
+static int busy_awaited(const struct bbuf *b, block_device_t *filling)
 {
     const struct bbuf *held;
 
-    if (!b->dirty || b->kept || b->holder == caller_pid() || !barred(b) || write_barred(b) ||
-        !victim_may_be_written(b->dev, filling)) {
+    if (!victim_may_be_written(b->dev, filling)) {
         return 0;
     }
     for (held = *held_list(); held; held = held->hold_next) {
@@ -4126,24 +4136,30 @@ static int busy_ends(struct bbuf *b, block_device_t *filling)
 }
 
 /**
- * A dirty buffer whose holder, turn or readers a miss with nothing to take
- * waits for (`busy_ends`), or NULL: one of the list of all buffers, or an older
- * image of one, which is not on that list and may be all that the rest of the
- * cache waits for. The caller holds `wb_lock`, which keeps the images of a
- * block, and `cache_spin`, taken with `*flags`; the walk gives the spinlock up
- * every WALK_BATCH buffers. A returned buffer stays so under that lock until
- * the caller files its wait with `wait_unheld`.
+ * A buffer whose holder, turn or readers a miss with nothing to take waits for
+ * (`busy_ends`, `busy_awaited`), or NULL, with `*past` set when there are such
+ * buffers but none it is to wait for: one of the list of all buffers, or an
+ * older image of one, which is not on that list and may be all that the rest of
+ * the cache waits for. A clean one is waited for only with `clean` set. The
+ * caller holds `wb_lock`, which keeps the images of a block, and `cache_spin`,
+ * taken with `*flags`; the walk gives the spinlock up every WALK_BATCH buffers.
+ * A returned buffer stays so until the caller files its wait with
+ * `wait_unheld`, under the hold of the spinlock it was found in.
  */
-static struct bbuf *victim_busy(block_device_t *filling, uint32_t *flags)
+static struct bbuf *victim_busy(block_device_t *filling, uint32_t *flags, int clean, int *past)
 {
     struct bbuf *b, *v;
     uint32_t n = 0;
 
+    *past = 0;
     for (b = bufs; b; b = bufs_next(b, &n, flags)) {
         for (v = b; v; v = v->older) {
             stat_visits++;
-            if (busy_ends(v, filling)) {
-                return v;
+            if (busy_ends(v)) {
+                if ((v->dirty || clean) && busy_awaited(v, filling)) {
+                    return v;
+                }
+                *past = 1;
             }
             if (v->older && ++n % WALK_BATCH == 0) {
                 *flags = walk_pause(b, 0, *flags);
@@ -4151,31 +4167,6 @@ static struct bbuf *victim_busy(block_device_t *filling, uint32_t *flags)
         }
     }
     return 0;
-}
-
-/**
- * Retry an exhausted search `s` after the end of a hold or a share, or a
- * release during the look for one. The caller holds `cache_spin`, taken
- * with `*flags`, and `wb_lock` unless `s->clean` forbids sleeping. Returns
- * 1 with the spinlock given up and the search reset, or 0 with it still
- * held and no holder to wait for. The write lock is given up for a wait.
- */
-static int victim_retry(block_device_t *filling, struct victim_search *s, uint32_t *flags)
-{
-    uint32_t seen = fit_gos;
-    struct bbuf *busy = s->clean ? 0 : victim_busy(filling, flags);
-
-    if (busy) {
-        stat_waits++;
-        wait_unheld(busy, *flags);
-    } else if (fit_gos != seen) {
-        cache_unlock(*flags);
-    } else {
-        return 0;
-    }
-    s->passed = 0;
-    s->idle = 0;
-    return 1;
 }
 
 /** Let `cache_spin`, taken with `flags`, go between two batches of a victim
@@ -4196,6 +4187,57 @@ static void search_pause(struct victim_search *s, uint32_t flags)
         sched_give_way();
         wb_back(held);
     }
+}
+
+/**
+ * What a miss does whose search `s` found nothing to take: it searches again
+ * after the end of a hold or a share (`victim_busy`), or after a release during
+ * the look for one, or takes a buffer made past the cache's limit. The caller
+ * holds `cache_spin`, taken with `*flags`, and `wb_lock` unless `s->clean`
+ * forbids sleeping. Returns 1 for a new search, with the spinlock given up, or
+ * 0 with it still held and the buffer made in `*made`, or NULL there when no
+ * other caller has one that the search could take. The write lock is given up
+ * for a wait.
+ *
+ * A clean buffer that others have is waited for only when the heap is low.
+ * Whoever waits beside many others takes the buffer let go no sooner than they
+ * do, and with every buffer held at each moment by a reader of a slow disk a
+ * miss for a fast one could wait for minutes. The end of a dirty one's hold is
+ * its write, which others wait for with it.
+ *
+ * A buffer is made past the limit in place of that wait, and where the caller
+ * may not wait (`busy_awaited`), since others may wait for a block that it
+ * holds or for its locks. Linux allocates there: its getblk has no limit but
+ * memory. Those so made are no more than callers hold at once, since a miss
+ * takes a clean one that nobody holds first, and a shrink gives them back as
+ * any other.
+ * While the heap has none to give, the caller gives way and searches again, as
+ * __GFP_NOFAIL has Linux's allocator do.
+ */
+static int victim_retry(block_device_t *filling, struct victim_search *s, uint32_t *flags,
+                        struct bbuf **made)
+{
+    uint32_t seen = fit_gos;
+    int past = 0, low = kheap_lacks(KHEAP_LOW_SHARE) != 0;
+    struct bbuf *busy = s->clean ? 0 : victim_busy(filling, flags, low, &past);
+
+    *made = 0;
+    if (busy) {
+        stat_waits++;
+        wait_unheld(busy, *flags);
+    } else if (fit_gos != seen) {
+        cache_unlock(*flags);
+    } else {
+        *made = past ? buffer_new() : 0;
+        if (*made || !past) {
+            return 0;
+        }
+        s->ended = 1;
+        search_pause(s, *flags);
+    }
+    s->passed = 0;
+    s->idle = 0;
+    return 1;
 }
 
 /* The buffers at the head of the release order a miss reads for a clean
@@ -4684,10 +4726,13 @@ static struct bbuf *get_cached(block_device_t *dev, uint64_t blk, uint32_t *flag
  * block meanwhile. The buffer is keyed and held before the read sleeps, so
  * a second process asking for the block waits for it instead of filling a
  * second one. Every buffer changes hands here, so here a discard mark left
- * by a device that went while the buffer was held is cleared. NULL for a
- * block past the device's end, a cache with no buffer to give, or a failed
- * read. On failure `*error` is -ENOMEM for a cache with no buffer to
- * give, or -EIO for a failed or out-of-range read.
+ * by a device that went while the buffer was held is cleared. A cache whose
+ * buffers others hold or read gets one more, or is waited for
+ * (`victim_retry`). NULL for a block past the device's end, a cache with no
+ * buffer to give, or a failed read. On failure `*error` is -ENOMEM for a cache
+ * with no buffer to give, whose journals keep them all or whose dirty ones a
+ * failed write bars, or that a caller with interrupts off finds taken; or -EIO
+ * for a failed or out-of-range read.
  *
  * A block another process holds is waited for, in turn when others take it
  * first again and again (`get_cached`).
@@ -4754,7 +4799,7 @@ again:
             search_pause(&search, flags);
             goto again;
         }
-        if (!victim && victim_retry(dev, &search, &flags)) {
+        if (!victim && victim_retry(dev, &search, &flags, &victim)) {
             goto again;
         }
         if (!victim) {

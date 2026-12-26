@@ -3356,9 +3356,9 @@ static void pause_release(void)
  * A miss on a cache whose every buffer but one is held,
  * and that one dirty with its write failed: hit and let go at every pause of
  * the search, it stays unfit, so its releases are no progress, and the miss
- * fails after its sixteen retries while the hits go on. Each retry follows
- * a service point, where the write lock may go to a writer; the seventeenth
- * turn, which fails, gives way to nobody.
+ * has a buffer made past the limit after its sixteen retries while the hits go
+ * on. Each retry follows a service point, where the write lock may go to a
+ * writer; the seventeenth turn, the last, gives way to nobody.
  */
 static void victim_unfit_rows(void)
 {
@@ -3380,8 +3380,9 @@ static void victim_unfit_rows(void)
     pause_hits = 1000;
     restore_hook = hit_x;
     b = bcache_get_blank(&vast, 100);
-    check(b == 0 && pause_hits > 0,
-          "a miss fails while an unfit buffer is hit and let go at each pause of its search");
+    check(b != 0 && pause_hits > 0 && bcache_resident() == 41,
+          "a miss has a buffer made while an unfit one is hit and let go at each pause of its "
+          "search");
     check(service_points - points == 16, "and each of its sixteen retries follows a service point");
     restore_hook = 0;
     pause_hits = 0;
@@ -3450,7 +3451,8 @@ static void victim_dirty_and_irq_rows(void)
  * and let go at each of sixty pauses, more than the sixteen retries of a
  * turn with nothing let go, it stays behind every turn, and the miss still
  * takes it once the hits stop, since a turn with a release is progress. A
- * miss with every buffer held fails once its turns let nothing go.
+ * miss with every buffer held has one made once its turns let nothing go, and
+ * the next miss takes that one.
  */
 static void victim_pause_rows(void)
 {
@@ -3483,7 +3485,14 @@ static void victim_pause_rows(void)
 
     pause_fill(0);
     b = bcache_get_blank(&vast, 100);
-    check(b == 0, "a miss with every buffer held fails once its turns let nothing go");
+    check(b != 0 && bcache_resident() == 41,
+          "a miss with every buffer held has one made once its turns let nothing go");
+    if (b) {
+        bcache_release(b);
+    }
+    b = bcache_get_blank(&vast, 101);
+    check(b != 0 && bcache_resident() == 41 && !bcache_cached(&vast, 100),
+          "and the next miss takes that one again");
     if (b) {
         bcache_release(b);
     }

@@ -46,7 +46,10 @@
  *
  * Two rows leave a miss nothing to take but what waits for a dirty block that
  * is read in place, or for an older image on its way to the device: the miss
- * must wait for that and not fail.
+ * must wait for that and not fail. In four more others hold every block,
+ * unchanged: the miss must have a buffer made for it, wait for a holder when
+ * the heap is low, have one made all the same when it holds a block above
+ * theirs and so may wait for none, and look again while the heap refuses.
  *
  * Before those, one thread plays a rival that takes a block again the moment it
  * lets it go, or changes what a block waits for at each write of it: a get, a
@@ -368,17 +371,20 @@ uint32_t kheap_region_pages(void)
     return 65536;
 }
 
-/** The pages the heap lacks of a share free: none. */
+static int heap_low;  /* less of the heap is free than the share asked of */
+static int heap_full; /* the heap has no room for a buffer */
+
+/** The pages the heap lacks of a share free: none, or one with `heap_low`. */
 uint32_t kheap_lacks(uint32_t share)
 {
     (void)share;
-    return 0;
+    return (uint32_t)heap_low;
 }
 
 /** A zeroed allocation, from the C library. */
 void *kzalloc(size_t n)
 {
-    return calloc(1, n);
+    return heap_full ? 0 : calloc(1, n);
 }
 
 /** An allocation, from the C library. */
@@ -1085,7 +1091,8 @@ static void release_reclaim_rows(void)
  * must wait for the release and write a victim, without reporting I/O
  * failure while forty-seven buffers can still be reclaimed. With
  * `restricted` 1 the caller holds an after above the first; with 2 its
- * interrupts are off. Neither may wait for the first.
+ * interrupts are off. Neither may wait for the first: the one has a buffer made
+ * past the limit, and the other none.
  */
 static void delayed_first_row(int restricted)
 {
@@ -1128,9 +1135,12 @@ static void delayed_first_row(int restricted)
     if (!restricted) {
         CHECK(b != 0 && delayed_turns == 64,
               "a miss waits for an ordered first past sixteen idle turns");
+    } else if (restricted == 1) {
+        CHECK(b != 0 && delayed_turns <= 16 && bcache_resident() == 49,
+              "a miss does not wait below a held buffer, and has one made for it");
     } else {
-        CHECK(b == 0 && delayed_turns <= 16,
-              "a miss cannot wait below a held buffer or with interrupts off");
+        CHECK(b == 0 && delayed_turns <= 16 && bcache_resident() == 48,
+              "a miss with interrupts off neither waits nor has a buffer made");
     }
     printf("bcache_lock_hosttest: delayed first: restricted %d, %d pauses, buffer %d\n", restricted,
            delayed_turns, b != 0);
@@ -1184,6 +1194,7 @@ static void reuse_wait_row(int mode)
     process_t *was = thread_proc;
     struct bbuf *own, *b, *top = 0;
     struct victim_search search = {0, 0, 0, 0, 0};
+    struct bbuf *made;
     uint32_t flags, written = 0;
     unsigned i;
 
@@ -1242,7 +1253,7 @@ static void reuse_wait_row(int mode)
     } else {
         flags = cache_lock();
         if (mode == 1) {
-            int retry = victim_retry(&disk, &search, &flags);
+            int retry = victim_retry(&disk, &search, &flags, &made);
 
             CHECK(retry == 1, "a victim search retries after the original release");
             if (!retry) {
@@ -1797,12 +1808,38 @@ static void drop_rows(void)
 
 /* What a search with nothing to take waits for in `busy_row`: a dirty block
  * that a reader has in place, or an older image of a block, on its way to the
- * device. Every other buffer of the cache waits for its write. */
+ * device, when every other buffer of the cache waits for its write; or the
+ * holders of unchanged blocks, which have the whole cache. The heap is low from
+ * BUSY_LOW on, from BUSY_ABOVE on the miss holds a block above theirs, and with
+ * BUSY_FULL the heap refuses it a buffer. */
 #define BUSY_READ  0
 #define BUSY_IMAGE 1
+#define BUSY_HELD  2
+#define BUSY_LOW   3
+#define BUSY_ABOVE 4
+#define BUSY_FULL  5
 #define BUSY_MOST  64        /* the yields after which it ends */
 static struct bbuf *busy_on; /* or NULL once it has */
 static int busy_kind, busy_turns;
+static process_t busy_holders[BCACHE_MIN_BUFFERS / BCACHE_HOLD_MAX];
+static struct bbuf *busy_held[BCACHE_MIN_BUFFERS];
+static struct bbuf *busy_own; /* the block the miss holds, or NULL */
+
+/** Let go of the blocks the row's holders have, if they have any. */
+static void busy_let_go(void)
+{
+    process_t *was = thread_proc;
+    unsigned i;
+
+    for (i = 0; i < BCACHE_MIN_BUFFERS; i++) {
+        if (busy_held[i]) {
+            thread_proc = &busy_holders[i / BCACHE_HOLD_MAX];
+            bcache_release(busy_held[i]);
+            busy_held[i] = 0;
+        }
+    }
+    thread_proc = was;
+}
 
 /** End what the row's search waits for, at its BUSY_MOST-th yield or sleep:
  * more than the turns a search makes with nothing to show, and counted, so that
@@ -1816,6 +1853,10 @@ static void busy_progress(void)
         return;
     }
     busy_on = 0;
+    if (busy_kind >= BUSY_HELD) {
+        busy_let_go();
+        return;
+    }
     thread_proc = &drop_proc;
     if (busy_kind == BUSY_READ) {
         bcache_unshare(b);
@@ -1852,11 +1893,39 @@ static void busy_fill(unsigned n, int by_order)
     }
 }
 
+/** Have others hold the whole cache, unchanged, but for the block above theirs
+ * that the caller takes for the rows of BUSY_ABOVE and BUSY_FULL. */
+static void busy_hold(int kind)
+{
+    process_t *was = thread_proc;
+    unsigned i, n = kind < BUSY_ABOVE ? BCACHE_MIN_BUFFERS : BCACHE_MIN_BUFFERS - 1;
+
+    for (i = 0; i < n; i++) {
+        thread_proc = &busy_holders[i / BCACHE_HOLD_MAX];
+        thread_proc->pid = 80 + (int)(i / BCACHE_HOLD_MAX);
+        busy_held[i] = bcache_get_blank(&disk, 100 + i);
+        CHECK(busy_held[i] != 0, "another process holds an unchanged block");
+    }
+    thread_proc = was;
+    busy_on = busy_held[0];
+    if (kind >= BUSY_ABOVE) {
+        busy_own = bcache_get_blank(&disk, 199);
+        CHECK(busy_own != 0, "the miss holds the highest block");
+    }
+    CHECK(bcache_resident() == BCACHE_MIN_BUFFERS, "the held blocks are the whole cache");
+    heap_low = kind >= BUSY_LOW;
+    heap_full = kind == BUSY_FULL;
+}
+
 /** Make ready what the row of `kind` waits for. */
 static void busy_ready(int kind)
 {
     struct bbuf *b;
 
+    if (kind >= BUSY_HELD) {
+        busy_hold(kind);
+        return;
+    }
     if (kind == BUSY_READ) {
         b = bcache_get_blank(&disk, DROP_BLK);
         CHECK(b != 0, "the row gets the block to be read");
@@ -1887,7 +1956,13 @@ static void busy_ready(int kind)
  */
 static void busy_row(int kind)
 {
-    static const char *const kinds[] = {"a block being read", "an image being written"};
+    static const char *const kinds[] = {"a block being read",
+                                        "an image being written",
+                                        "blocks held unchanged",
+                                        "blocks held unchanged, the heap low",
+                                        "a block held above them, the heap low",
+                                        "a block held above them, the heap full"};
+    int made = kind == BUSY_HELD || kind == BUSY_ABOVE;
     uint32_t written = 0;
     struct bbuf *b;
 
@@ -1903,12 +1978,20 @@ static void busy_row(int kind)
     CHECK(b != 0, "a miss waits for what the whole cache waits for");
     printf("bcache_lock_hosttest: busy cache, %s: %d yields, buffer %d\n", kinds[kind], busy_turns,
            b != 0);
+    CHECK((busy_turns < BUSY_MOST) == made, "and for nothing that a new buffer spares it");
+    CHECK(bcache_resident() == BCACHE_MIN_BUFFERS + made,
+          "the cache passes its limit by the one buffer, and only there");
     if (b) {
         bcache_release(b);
+    }
+    if (busy_own) {
+        bcache_release(busy_own);
+        busy_own = 0;
     }
     while (busy_on) {
         busy_progress();
     }
+    heap_low = heap_full = 0;
     CHECK(bcache_sync(&disk) == 0, "the busy cache syncs");
     CHECK(bcache_invalidate(&disk) == 0, "and leaves no buffers");
     __builtin_memset(on_disk, 0, sizeof(on_disk));
@@ -1918,8 +2001,11 @@ static void busy_row(int kind)
 /** The rows of a busy cache, which `--busy-only` runs alone. */
 static void busy_rows(void)
 {
-    busy_row(BUSY_READ);
-    busy_row(BUSY_IMAGE);
+    int kind;
+
+    for (kind = BUSY_READ; kind <= BUSY_FULL; kind++) {
+        busy_row(kind);
+    }
 }
 
 int main(int argc, char **argv)
