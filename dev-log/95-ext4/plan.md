@@ -745,6 +745,8 @@ Files and disks:
 | A program that watched a file or its directory was told of a move when the file was renamed to its own name, or to another name of the same file | It is told nothing, since nothing changes | `382f05102b` |
 | On FAT32 and exFAT a program that watched a file was told, after a rename or a removal of it, of what was done to the next file with its place in the directory, and no more of its own | The watch follows its file | `9e16c02d12` |
 | On FAT32 and exFAT a watch that was added in the moment its file was renamed could be told of nothing | It is put on the file wherever that is then | `9e16c02d12` |
+| A copy of a file with holes took the file's full size on the disk, since a program that asked where the holes are was told that there are none | It is told where they are on ext2, ext3, ext4 and tmpfs, and the copy is as small as the file ([figures](holes.md)) | `cb27ce5b93` |
+| No program was told when a file was made, though the disk keeps it | `statx` gives it on ext2, ext3, ext4, tmpfs, FAT32 and exFAT | `d25949450c` |
 
 Memory:
 
