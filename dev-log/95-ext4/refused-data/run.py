@@ -48,13 +48,16 @@ QEMU = {"i686": "qemu-system-i386", "x86_64": "qemu-system-x86_64", "linux": "qe
 WHOLE = "n{16}"
 EXPECT = [
     (r"-data$", r"^(its fsync|fsync by another descriptor|syncfs|fsync after the flusher|"
-                r"syncfs after the close|fsync of the file opened again|O_DIRECT write)$", "EIO"),
-    (r"-data$", r"next|^(write|its close|its write|a new file|the fsync|O_DIRECT write of|"
+                r"syncfs after the close|fsync of the file opened again|msync of a mapping|"
+                r"fsync of the mapped file by another descriptor|O_DIRECT write)$", "EIO"),
+    (r"-data$", r"next|^(write|its close|its write|the size|a new file|the fsync|O_DIRECT write of|"
                 r"unmount|mount)", "0"),
     (r"-data$", r"^(beside|later) holds", WHOLE),
     (r"-data$", r"^over holds, after the (unmount|cut)", r"n{5}wn{10}"),
     (r"-data$", r"^over holds", r"n{5}[wR]n{5}[nwR]n{4}"),
     (r"-data$", r"^(new|closed) holds", r"n{5}\.n{10}"),
+    (r"-data$", r"^mapped holds, before", r"n{5}[.R]n{10}"),
+    (r"-data$", r"^mapped holds, after", r"n{5}\.n{10}"),
     (r"-(log|place|flush)$", r"^a new file after it$", "EROFS"),
 ]
 

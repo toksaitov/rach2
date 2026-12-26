@@ -4,7 +4,7 @@ The disk refused one write of a file's data, and the whole volume was read-only 
 
 ## What a program sees
 
-[`refused-data/run.py`](refused-data/run.py) starts guests with [`refused.c`](refused-data/refused.c) as process 1. [`refuse.c`](refused-data/refuse.c) is loaded into QEMU and refuses each write that has a marked block in it, or one of the log, of a place or a flush. The volumes of 48 MiB first had a removed file's bytes in every free block. A file of 16 blocks loses its sixth: `n` is a block with the new bytes, `w` one with the file's older bytes, `O` one with the removed file's, and `.` one of zeros. On 26 December 2026, with the kernel before (19e9feb962), after (e5b510bbf5) and Linux 6.12.107, on x86-64; i686 gave the same before and after:
+[`refused-data/run.py`](refused-data/run.py) starts guests with [`refused.c`](refused-data/refused.c) as process 1. [`refuse.c`](refused-data/refuse.c) is loaded into QEMU and refuses each write that has a marked block in it, or one of the log, of a place or a flush. The volumes of 48 MiB first had a removed file's bytes in every free block. A file of 16 blocks loses its sixth: `n` is a block with the new bytes, `w` one with the file's older bytes, `O` one with the removed file's, and `.` one of zeros. On 26 December 2026, with the kernel before (19e9feb962), after (3ddaa7339c) and Linux 6.12.107, on x86-64; i686 gave the same before and after:
 
 | | Before | After | Linux |
 |---|---|---|---|
@@ -13,6 +13,7 @@ The disk refused one write of a file's data, and the whole volume was read-only 
 | `syncfs`, then the next | `EIO`, `EIO` | `EIO`, 0 | `EIO`, 0 |
 | `fsync` after the flusher met the refusal | not reached | `EIO`, then 0 | `EIO`, then 0 |
 | `fsync` of a file closed before it, opened again | not reached | `EIO`, then 0 | `EIO`, then 0 |
+| `msync` of a mapping, then `fsync` by another descriptor | not reached | `EIO`, `EIO`, then 0 | `EIO`, `EIO`, then 0 |
 | `O_DIRECT` write | not reached | `EIO` | `EIO` |
 | A new file afterwards | `EROFS` | written | written |
 
@@ -22,13 +23,13 @@ After an unmount and a new mount, and the same after a guest that was killed in 
 |---|---|---|---|
 | Written over old bytes, ext2 and ext3 | `wwwwwwwwwwwwnnnn` | `nnnnnwnnnnnnnnnn` | `wwwwwwwwwwwwnwww` |
 | The same, ext4 | `wwwwwwwwwwwwwwww` | `nnnnnwnnnnnnnnnn` | `wwwwwwwwwwwwnwww` |
-| In new blocks, or closed before, ext2 and ext3 | no such file | `nnnnn.nnnnnnnnnn` | `OOOOOOOOOOOOOOOO` |
+| In new blocks, closed before, or through a mapping, ext2 and ext3 | no such file | `nnnnn.nnnnnnnnnn` | `OOOOOOOOOOOOOOOO` |
 | The same, ext4 | no such file | `nnnnn.nnnnnnnnnn` | `................` |
 | Another program's file, not synced | no such file | whole | whole |
 | `e2fsck -fn` | 4 on ext2, else 0 | 0 | 0 |
 
 * Linux gives up the whole request, where the cache here sends each of its buffers again alone. The `n` that Linux has in the first two rows is of a later `O_DIRECT` write.
-* **What must stop still stops:** a refused write of the log, of a block in its place and a failed flush each give `EIO` to the call that waits and `EROFS` to the next new file, on every type, before and after. Linux's ext2 goes on there.
+* **What must stop still stops**, on every type, before and after: a refused write of the log or of a block in its place, and a failed flush. The `fsync` that waits for it is `EIO`, and the next new file `EROFS`. On ext3 and ext4 a refused block in its place stops the volume when the log goes round, since the `fsync` before it needed the log alone. Linux's ext2 goes on in both of its cases.
 
 ## What stays
 
@@ -42,7 +43,7 @@ The guests found a fault that the host's rows had not. The cache called the file
 ## Proof
 
 * **On the host** `ext2_journal_hosttest` has the groups `lost-*` ([`ext2_lost_rows.h`](../../tests/host/ext2_lost_rows.h)): bytes over old ones, in new blocks, after a close, between holes and in a full root, sent by an `fsync`, a `sync`, the write-back and a removal on another volume, on ext2, ext3 and ext4, beside a second file nobody syncs. Each write of a row is also a loss of power, after which the volume is judged. With any one of twelve parts of the repair undone alone, a group fails: old bytes in the file, a wrong checksum, an error not told or told twice, or a volume that has stopped.
-* **In guests**, on both architectures: `ext4`'s cases `rach2-ext3-fails-data` and `rach2-ext4-fails-data`, and `ahcisafe`'s `abort` for ext2 with seven other writers. All fail on the kernel before. The cases that refuse the log, its head, a place or a flush, or take the disk away, pass as before.
+* **In guests**, on both architectures: `ext4`'s cases `rach2-ext3-fails-data` and `rach2-ext4-fails-data`, and `ahcisafe`'s `abort` for ext2 with seven other writers. All fail on the kernel before. The cases that refuse the log, its head, a place or a flush, or take the disk away, pass as before. The bytes lost are zeros after the next mount, and written again they stay.
 * **Cuts** through the changed lines, 26 December: `ext2cut`'s `closed`, `closed-1k`, `saves`, `truncs-1k`, `ops-1k` and `again-1k` on both architectures, and `ext4`'s `rach2-ext3-closed`, `rach2-ext4-closed`, `rach2-ext3-saves`, `rach2-ext4-writing`, `rach2-ext4-growing`, `rach2-ext3-full-1k`, `rach2-ext4-full-1k` and `rach2-ext4-upon` on x86-64. All pass.
 
 The table again, in 20 s, where DIR has what `tests/system/ext4/mklinux.sh` makes and a name that begins with `after` is judged:

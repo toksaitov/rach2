@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
@@ -143,6 +144,26 @@ static char letter(void)
     return found;
 }
 
+/** Store a whole file through a mapping of `fd`, with what the disk refuses in
+ * its block BAD, and say what msync answers. */
+static void store_bad(int fd)
+{
+    char *to;
+    int i;
+
+    if (!answer("the size of a file to map", ftruncate(fd, COUNT * BLOCK))) {
+        return;
+    }
+    to = mmap(0, COUNT * BLOCK, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    need(to != MAP_FAILED, "the mapping");
+    for (i = 0; i < COUNT; i++) {
+        fill(i == BAD ? "REFUSED_DATA" : "NEW_DATA");
+        memcpy(to + i * BLOCK, block, BLOCK);
+    }
+    answer("msync of a mapping", msync(to, COUNT * BLOCK, MS_SYNC));
+    munmap(to, COUNT * BLOCK);
+}
+
 /** Say what file `name` holds, `when`. */
 static void look(const char *when, const char *name)
 {
@@ -163,7 +184,7 @@ static void look(const char *when, const char *name)
     close(fd);
 }
 
-static const char *const files[] = {"over", "new", "closed", "beside", "later"};
+static const char *const files[] = {"over", "new", "closed", "mapped", "beside", "later"};
 
 static void look_all(const char *when)
 {
@@ -208,7 +229,7 @@ static void leave_old_bytes(void)
 /** The disk that refuses data: each way to write it, and who hears of it. */
 static void data_disk(void)
 {
-    int root = open(at, O_RDONLY | O_DIRECTORY), beside, a, b;
+    int root = open(at, O_RDONLY | O_DIRECTORY), beside, a, b, c;
 
     leave_old_bytes();
     beside = open(path("beside"), O_CREAT | O_RDWR, 0600);
@@ -243,6 +264,14 @@ static void data_disk(void)
     answer("fsync of the file opened again", fsync(b));
     answer("the next fsync of it", fsync(b));
     close(b);
+
+    b = open(path("mapped"), O_CREAT | O_RDWR, 0600);
+    c = open(path("mapped"), O_RDWR);
+    store_bad(b);
+    answer("fsync of the mapped file by another descriptor", fsync(c));
+    answer("the next fsync of the mapped file", fsync(c));
+    close(b);
+    close(c);
 
     b = open(path("over"), O_RDWR | O_DIRECT);
     answer("O_DIRECT write", put(b, DIRECT, DIRECT + 1, "REFUSED_DATA"));
