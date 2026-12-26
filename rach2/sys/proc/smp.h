@@ -58,9 +58,9 @@ void smp_kick_many(uint64_t cpus);
  * translates through `dir`, with one request to each, and wait until each
  * has; a processor whose current thread has no address space is marked to
  * load `dir` again at its next switch instead. One sender at a time sends
- * requests (smp.c), with interrupts off while it waits. The caller has
- * changed the pages' entries, and frees a frame they named only after this
- * returns.
+ * requests for some pages, and any number for every one (smp.c), with
+ * interrupts off while they wait. The caller has changed the pages' entries,
+ * and frees a frame they named only after this returns.
  */
 void smp_tlb_shootdown(const struct page_dir *dir, uintptr_t start, uintptr_t end);
 
@@ -71,7 +71,7 @@ void smp_tlb_shootdown(const struct page_dir *dir, uintptr_t start, uintptr_t en
  * all, as Linux's arch_tlbbatch_flush flushes the processors a batch of
  * unmaps gathered (arch/x86/mm/tlb.c); `smp_tlb_shootdown` says which are
  * asked and which marked instead. Reclaim calls it for its batch of unmaps
- * (`lru_shrink`).
+ * (`lru_shrink`), on several processors at once, and none waits for another's.
  */
 void smp_tlb_shootdown_spaces(const struct page_dir *const *dirs, int n);
 

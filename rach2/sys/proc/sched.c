@@ -2683,7 +2683,7 @@ void sched_slice_rearm(void)
  * (kernel/sched/core.c, __schedule), for two readers of the older `current`
  * that sent this processor nothing: a membarrier(2), before the thread's reads
  * in user mode; and a shootdown, which left the mark `space_stale` instead
- * (`tlb_shoot`, smp.c), before the switch reads that mark.
+ * (`tlb_reaches`, smp.c), before the switch reads that mark.
  *
  * The floating-point registers are the one part of the processor
  * `switch_context` does not touch. They are saved into the outgoing record

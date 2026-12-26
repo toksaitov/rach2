@@ -26,12 +26,13 @@
 #include "../mm/paging.h"
 #include "../mm/pressure.h"
 
-/* One sender of requests at a time: a TLB request, a barrier, a page
- * directory to give up or a function to run. Each processor has one slot of
- * each kind, which a sender fills and waits for, so a second sender would
+/* One sender of requests at a time: a drop of some translations, a barrier,
+ * a page directory to give up or a function to run. Each processor has one slot
+ * of each kind, which a sender fills and waits for, so a second sender would
  * overwrite the first's request. A processor that waits for the lock
  * answers its own requests (`spin_lock`), so two senders do not wait on each
- * other. */
+ * other. A drop of every user translation is counted instead, and takes no lock
+ * (`smp_tlb_shootdown_spaces`). */
 static struct spinlock ipi_lock = SPINLOCK_INIT_NAMED("ipi_lock");
 
 /* The processors online, the boot processor counted (`smp_cpu_count`). */
@@ -42,9 +43,10 @@ static int cpus_online = 1;
 static volatile unsigned int cpus_let_go;
 
 /* The shootdowns that reached another processor, the interrupts they sent,
- * and the processors they left to the hypervisor's flush (`smp_tlb_count`);
- * written under `ipi_lock`. */
-static uint32_t tlb_counts[3];
+ * and the processors they left to the hypervisor's flush (`smp_tlb_count`),
+ * by the processor that sent them, which writes its own alone, with interrupts
+ * off. */
+static uint32_t tlb_counts[NR_CPUS][3];
 
 /* The interrupts each processor sent, by kind (`smp_ipi_count`), each
  * written by its own processor alone. */
@@ -128,6 +130,22 @@ static void smp_stop_here(struct percpu *cpu)
     arch_stop();
 }
 
+/** Drop every user translation on this processor, whose record is `cpu`, once
+ * for all who have asked for it (`tlb_ask`). The count is read before the load
+ * of the space, which serializes, so that what an asker changed before it
+ * counted is seen after it; and it is read again after a full barrier, since an
+ * asker that found an answer outstanding has sent no interrupt. */
+static void tlb_answer(struct percpu *cpu)
+{
+    unsigned int asked;
+
+    while ((asked = cpu->tlb_asked) != cpu->tlb_done) {
+        arch_space_load(arch_space_root());
+        cpu->tlb_done = asked;
+        sched_mb();
+    }
+}
+
 /**
  * A stop is final, and only a panic's is taken here: this may be the wait for
  * a spinlock by a processor that holds another, or has its place in the
@@ -165,6 +183,7 @@ void smp_service(void)
         }
         cpu->tlb_request = 0;
     }
+    tlb_answer(cpu);
     if (cpu->barrier_request) {
         if (cpu->barrier_request == SMP_BARRIER_SYNC) {
             arch_sync_core();
@@ -250,15 +269,14 @@ static void tlb_wait(void)
 }
 
 /**
- * A processor that runs one of the `n` spaces of `dirs` is in user mode, in
- * the kernel with interrupts on, or spinning with them off and answering
- * requests: each answers. While this one waits it answers its own requests.
- * Taking `ipi_lock`, whose exchange is a full barrier, orders the caller's
- * changes to the entries before the reads of each processor's `space` and
- * `current`: a processor that loads a space after
- * the read does so with a write of CR3, which serializes, and its walks see
- * the new entries. With `n` -1 every processor online but this one is asked,
- * whatever it runs.
+ * Whether processor `c` has to be asked to drop translations of the `n` spaces
+ * of `dirs`, or with `n` -1 of whatever it runs: 1 when it has, 0 when it runs
+ * none of them, is this one or not online, or was marked to load its space
+ * again, and -1 when the hypervisor flushes its TLB. The caller has passed a
+ * full barrier since it changed the entries, which orders the changes before
+ * the reads of the processor's `space` and `current` here: a processor that
+ * loads a space after the read does so with a write of CR3, which serializes,
+ * and its walks see the new entries.
  *
  * A processor whose thread has no address space, an idle task or a kernel
  * thread that kept the space loaded, is not interrupted: it is marked to
@@ -280,66 +298,138 @@ static void tlb_wait(void)
  * vCPU out of the flush (arch/x86/kernel/kvm.c): the interrupt would wait
  * for the host to run that processor, and its flush would come no sooner.
  *
- * The records of other processors' current threads are read with
- * interrupts off, a read section of RCU, so a record read here stays until
- * the scan ends.
+ * The record of the processor's current thread is read with interrupts off,
+ * a read section of RCU, so it stays until the caller lets them on.
  */
-static void tlb_shoot(const struct page_dir *const *dirs, int n, uintptr_t start, uintptr_t end)
+static int tlb_reaches(int c, const struct page_dir *const *dirs, int n)
 {
-    int me = (int)arch_cpu_id();
-    int c, d, sent = 0, deferred = 0;
+    struct percpu *other = &cpu_table[c];
+    int d;
+
+    if (c == (int)arch_cpu_id() || !other->online) {
+        return 0;
+    }
+    for (d = 0; d < n && other->space != dirs[d]; d++) {
+    }
+    if (n > 0 && d == n) {
+        return 0;
+    }
+    if (n > 0 && other->current->space_root == 0) {
+        other->space_stale = 1;
+        sched_mb();
+        if (other->current->space_root == 0) {
+            return 0;
+        }
+    }
+    return arch_cpu_tlb_deferred(c) ? -1 : 1;
+}
+
+/** Count a shootdown that asked `sent` processors and left `deferred` to the
+ * hypervisor, if it reached any. With interrupts off. */
+static void tlb_count(int sent, int deferred)
+{
+    uint32_t *counts = tlb_counts[arch_cpu_id()];
+
+    if (sent + deferred > 0) {
+        counts[0]++;
+        counts[1] += (uint32_t)sent;
+        counts[2] += (uint32_t)deferred;
+    }
+}
+
+/**
+ * A processor that runs the space of `dir` is in user mode, in the kernel with
+ * interrupts on, or spinning with them off and answering requests: each
+ * answers. While this one waits it answers its own requests. The exchange that
+ * takes `ipi_lock` is the full barrier `tlb_reaches` wants.
+ */
+void smp_tlb_shootdown(const struct page_dir *dir, uintptr_t start, uintptr_t end)
+{
     uint32_t flags;
     uint64_t send = 0;
+    int c, r, sent = 0, deferred = 0;
 
-    if (cpus_online < 2 || n == 0) {
+    if (start == CPU_TLB_ALL) {
+        smp_tlb_shootdown_spaces(&dir, 1);
+        return;
+    }
+    if (cpus_online < 2) {
         return;
     }
     flags = spin_lock_irqsave(&ipi_lock);
     for (c = 0; c < NR_CPUS; c++) {
-        struct percpu *other = &cpu_table[c];
-
-        if (c == me || !other->online) {
-            continue;
+        r = tlb_reaches(c, &dir, 1);
+        if (r > 0) {
+            tlb_request(c, start, end);
+            send |= (uint64_t)1 << c;
         }
-        for (d = 0; d < n && other->space != dirs[d]; d++) {
-        }
-        if (n > 0 && d == n) {
-            continue;
-        }
-        if (n > 0 && other->current->space_root == 0) {
-            other->space_stale = 1;
-            sched_mb();
-            if (other->current->space_root == 0) {
-                continue;
-            }
-        }
-        if (arch_cpu_tlb_deferred(c)) {
-            deferred++;
-            continue;
-        }
-        tlb_request(c, start, end);
-        send |= (uint64_t)1 << c;
-        sent++;
+        sent += r > 0;
+        deferred += r < 0;
     }
     ipi_send_many(send, SMP_IPI_TLB);
-    if (sent + deferred > 0) {
-        tlb_counts[0]++;
-        tlb_counts[1] += (uint32_t)sent;
-        tlb_counts[2] += (uint32_t)deferred;
-    }
+    tlb_count(sent, deferred);
     tlb_wait();
     spin_unlock_irqrestore(&ipi_lock, flags);
 }
 
-/** `tlb_shoot` for the pages [`start`, `end`) of one space. */
-void smp_tlb_shootdown(const struct page_dir *dir, uintptr_t start, uintptr_t end)
+/** Ask processor `c` to drop every user translation: the number of the request,
+ * which the `tlb_done` of its record reaches or passes with the answer. The bit
+ * of `c` is set in `*send` for an interrupt unless an answer was outstanding:
+ * whoever asked for that one sends an interrupt, or `tlb_answer` is under way
+ * and reads the count again. With interrupts off until the caller has sent. */
+static unsigned int tlb_ask(int c, uint64_t *send)
 {
-    tlb_shoot(&dir, 1, start, end);
+    struct percpu *other = &cpu_table[c];
+    unsigned int was, seen = other->tlb_asked;
+
+    while ((was = arch_atomic_cmpxchg(&other->tlb_asked, seen, seen + 1u)) != seen) {
+        seen = was;
+    }
+    if (other->tlb_done == seen) {
+        *send |= (uint64_t)1 << c;
+    }
+    return seen + 1u;
 }
 
+/**
+ * Any number of processors do this at once, as in Linux, where each has its own
+ * requests and a processor behind by several flushes makes one for them all
+ * (flush_tlb_func, arch/x86/mm/tlb.c): the processors that reclaim flush for
+ * every batch of 32 pages each, and with one lock from the request to the last
+ * answer they spent most of their time in the wait for it. A processor answers
+ * as in `smp_tlb_shootdown`, this one too while it waits.
+ */
 void smp_tlb_shootdown_spaces(const struct page_dir *const *dirs, int n)
 {
-    tlb_shoot(dirs, n, CPU_TLB_ALL, 0);
+    unsigned int number[NR_CPUS];
+    uint32_t flags;
+    uint64_t send = 0, asked = 0;
+    int c, r, sent = 0, deferred = 0;
+
+    if (cpus_online < 2 || n == 0) {
+        return;
+    }
+    flags = kirq_save();
+    sched_mb();
+    for (c = 0; c < NR_CPUS; c++) {
+        r = tlb_reaches(c, dirs, n);
+        if (r > 0) {
+            number[c] = tlb_ask(c, &send);
+            asked |= (uint64_t)1 << c;
+        }
+        sent += r > 0;
+        deferred += r < 0;
+    }
+    ipi_send_many(send, SMP_IPI_TLB);
+    tlb_count(sent, deferred);
+    for (c = 0; asked != 0; c++, asked >>= 1) {
+        while ((asked & 1u) && (int)(cpu_table[c].tlb_done - number[c]) < 0 &&
+               cpu_table[c].online) {
+            smp_service();
+            arch_relax();
+        }
+    }
+    kirq_restore(flags);
 }
 
 /* The most pages a kernel flush drops one at a time; a longer range drops
@@ -374,7 +464,13 @@ void smp_kernel_flush(uintptr_t start, uintptr_t end)
 
 uint32_t smp_tlb_count(int which)
 {
-    return which >= 0 && which <= 2 ? tlb_counts[which] : 0;
+    uint32_t sum = 0;
+    int c;
+
+    for (c = 0; which >= 0 && which <= 2 && c < NR_CPUS; c++) {
+        sum += tlb_counts[c][which];
+    }
+    return sum;
 }
 
 void smp_barrier(uint64_t cpus, int sync_core)
