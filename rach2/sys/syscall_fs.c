@@ -1165,7 +1165,10 @@ int vfs_write_syncs(const struct vfs_mount *mnt, void *handle)
  * SB_DIRSYNC out. An O_DIRECT write to the device (`direct_to_device`) is
  * synced as O_DSYNC asks, so that its data is on the medium when the call
  * returns, as Linux's direct write puts it there, and the cache then lets go
- * of the range `state` recorded (`vfs_uncache`). The caller holds no lock of
+ * of the range `state` recorded (`vfs_uncache`). A write that is to be synced
+ * and that the disk refused where the type waits for it (`vfs_write_waits`) has
+ * told its description so, as Linux's sync at the end of the write does, and
+ * the next sync through it does not say so again. The caller holds no lock of
  * the write's. Returns `written`, or the sync's -errno.
  */
 static long write_synced(fd_entry_t *entry, long written, const struct file_write_state *state)
@@ -1175,8 +1178,14 @@ static long write_synced(fd_entry_t *entry, long written, const struct file_writ
     int direct = ofd && direct_to_device(ofd);
     long rc;
 
-    if (written <= 0 ||
+    if ((written <= 0 && written != -EIO) || !ofd || !ofd->vmnt ||
         (!(st & OFD_DSYNC) && !direct && !vfs_write_syncs(ofd->vmnt, ofd->fhandle))) {
+        return written;
+    }
+    if (written < 0) {
+        if (vfs_write_waits(ofd->vmnt)) {
+            (void)vfs_node_err_check(ofd->vmnt, ofd->vnode, ofd->ino, &ofd->ino_seen);
+        }
         return written;
     }
     rc = sync_entry(entry, (st & OFD_SYNC) == OFD_SYNC ? vfs_fsync : vfs_fdatasync);
