@@ -319,12 +319,32 @@ static int frame_index(uintptr_t phys)
     return (int)(phys / PAGE_SIZE) - 1;
 }
 
+/* The next frames that a group's limit refuses, and how often the group makes
+ * room for one yet. */
+static int frames_refused, limit_rooms;
+
+/** Whether the group made room, which it does `limit_rooms` times. */
+int mem_limit_room(void)
+{
+    if (limit_rooms == 0) {
+        return 0;
+    }
+    limit_rooms--;
+    return 1;
+}
+
 /** A free frame of the pool, filled with 0xA5 and with one reference.
- *  Returns its physical address, or 0 when the pool has none free. */
+ *  Returns its physical address, or 0 when it is refused or the pool has none
+ *  free, with the system call marked as refused one. */
 uintptr_t alloc_user_frame(void)
 {
     int i;
 
+    if (frames_refused > 0) {
+        frames_refused--;
+        process.call_refused = 1;
+        return 0;
+    }
     for (i = 0; i < POOL; i++) {
         if (refs[i] == 0) {
             refs[i] = 1;
@@ -332,6 +352,7 @@ uintptr_t alloc_user_frame(void)
             return (uintptr_t)(i + 1) * PAGE_SIZE;
         }
     }
+    process.call_refused = 1;
     return 0;
 }
 
@@ -2195,6 +2216,28 @@ static void memory_refused(void)
     CHECK(frames_in_use() == 0);
 }
 
+/** A page that a group's limit refuses a write is asked for again as long as
+ * the group makes room, and had then, so that the write does not end short of
+ * it; with no room it does, or fails when it got none. */
+static void pages_refused(void)
+{
+    static char two[2 * PAGE_SIZE];
+    struct shmem sh;
+
+    k_memset(&sh, 0, sizeof(sh));
+    shmem_init(&sh);
+    frames_refused = limit_rooms = 2;
+    CHECK(shmem_write(&sh, two, sizeof(two), 0) == (int32_t)sizeof(two));
+    CHECK(frames_refused == 0 && limit_rooms == 0 && frames_in_use() == 2);
+    frames_refused = 2;
+    limit_rooms = 1;
+    CHECK(shmem_write(&sh, two, 1, 2 * PAGE_SIZE) == -ENOMEM && limit_rooms == 0);
+    CHECK(frames_in_use() == 2);
+    process.call_refused = 0;
+    shmem_free(&sh);
+    CHECK(frames_in_use() == 0);
+}
+
 /** The frames that the tables of disk files hold, as reclaim asks for them. */
 static size_t disk_frames(void)
 {
@@ -2262,6 +2305,7 @@ int main(void)
     table_nodes();
     nodes_refused();
     memory_refused();
+    pages_refused();
     disk_count();
     CHECK(tmpfs_mount(&mnt, NULL, 0, "size=1m,mode=0755") == 0);
     CHECK(tmpfs_getattr(&mnt, mnt.root, &st) == 0 && st.mode == (T_IFDIR | 0755u) && st.nlink == 2);

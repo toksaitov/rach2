@@ -662,16 +662,35 @@ void terminate_current_process(int32_t signo)
 static int oom_faults;
 static size_t wmark_min;
 
+/* How often reclaim makes room for a refused fault yet, and the error of the
+ * shares, which ends with the last. */
+static int oom_rooms;
+static int share_error;
+
 /** Count a fault that found itself without a frame, and answer it as a group at
- * its limit that gave pages back. */
-void mem_oom_fault(void)
+ * its limit that made room, `oom_rooms` times, or as reclaim that did not. */
+int mem_oom_fault(void)
 {
     oom_faults++;
-    current_proc->lone_faults = 32;
+    if (oom_rooms == 0) {
+        return 0;
+    }
+    if (--oom_rooms == 0) {
+        share_error = 0;
+    }
+    current_proc->refused_row++;
+    current_proc->reads_alone = 1;
+    return 1;
+}
+
+/** End the lone reads, as the end of a refused fault does. */
+void mem_fault_end(void)
+{
+    current_proc->reads_alone = 0;
 }
 
 /** 0: memory is never short, so no pre-fault waits for a frame. */
-int mem_call_wait(void)
+int mem_page_wait(void)
 {
     return 0;
 }
@@ -1009,8 +1028,8 @@ static int model_fill(struct vm_file *f, uint32_t pgoff, uintptr_t phys)
     return 0;
 }
 
-/* The error the next shares end with, or 0. */
-static int share_error;
+/* Whether the last share read its page alone. */
+static uint32_t shared_alone;
 
 /** A share: counted, and SHARE_FRAME lent with a reference, or
  * `share_error` with none. */
@@ -1019,6 +1038,7 @@ static int model_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys, uint3
     (void)pgoff;
     (void)prot;
     model_count(f);
+    shared_alone = current_proc->reads_alone;
     if (share_error != 0) {
         return share_error;
     }
@@ -1098,28 +1118,43 @@ static int share_error_row(int error, int write, int signo, int ooms)
            (signo == 0 || (sent_info.code == BUS_ADRERR && sent_info.addr == fault_cr2));
 }
 
-/** After reclaim made room for a refused fault of the page at VA_FILE, the
- * faults of other pages count toward the end of the lone reads, and the page's
- * own ends them once it comes through. The next page has no region. */
-static void lone_fault_rows(void)
+/** Touch the page at VA_FILE anew from user mode by the instruction at `pc`,
+ * its shares refused a frame `refusals` times, after each of which the group
+ * has room: 1 when the fault asked as often and brought the page in. */
+static int refused_row(uint32_t pc, int refusals)
 {
     isr_params_t params;
 
+    unmap_user_range(&mm_a, VA_FILE, VA_FILE + PAGE_SIZE);
     k_memset(&params, 0, sizeof(params));
     params.vector = 14;
     params.error_code = 0x4;
-    check(share_error_row(-ENOMEM, 0, 0, 1) && current_proc->refused_page == VA_FILE &&
-              current_proc->lone_faults == 32,
-          "a refused fault keeps its page");
-    fault_cr2 = VA_FILE + PAGE_SIZE;
-    _page_fault_handler(&params);
-    check(current_proc->lone_faults == 31, "a fault of another page is one of the lone ones");
-    check(share_error_row(-ENOMEM, 0, 0, 1) && current_proc->lone_faults == 32,
-          "a page refused again has them all again");
+    FRAME_PC(&params) = pc;
     fault_cr2 = VA_FILE;
+    sent_signo = 0;
+    oom_faults = 0;
+    oom_rooms = refusals;
+    share_error = refusals != 0 ? -ENOMEM : 0;
     _page_fault_handler(&params);
-    check((pte_of(&dir_a, VA_FILE) & PTE_P) && current_proc->lone_faults == 0,
-          "and none is left once it has come through");
+    return oom_faults == refusals && sent_signo == 0 && (pte_of(&dir_a, VA_FILE) & PTE_P) != 0;
+}
+
+/** A fault that a group's limit refused is resolved again while the group makes
+ * room. The refusals of one instruction, whose faults find the same registers,
+ * are counted in a row, and each such fault reads its page alone; the first of
+ * another instruction ends the row. */
+static void refused_rows(void)
+{
+    current_proc->refused_row = 0;
+    check(refused_row(1, 2) && current_proc->refused_row == 2 && shared_alone != 0,
+          "a refused fault is resolved again until its page is in");
+    check(current_proc->reads_alone == 0, "and its lone reads end with it");
+    check(refused_row(1, 0) && current_proc->refused_row == 2 && shared_alone != 0,
+          "the next fault of the instruction reads its page alone too");
+    check(refused_row(1, 1) && current_proc->refused_row == 3,
+          "and a refusal of it counts in the same row");
+    check(refused_row(2, 0) && current_proc->refused_row == 0 && shared_alone == 0,
+          "a fault with other registers ends the row");
 }
 
 /**
@@ -1152,7 +1187,8 @@ static void share_error_rows(void)
         check(share_error_row(-EIO, 0, 0, 1), "an I/O error with memory short: reclaim, no signal");
         check(share_error_row(-ENXIO, 0, SIGBUS, 0), "past the end with memory short: SIGBUS");
         wmark_min = 0;
-        lone_fault_rows();
+        refused_rows();
+        unmap_user_range(&mm_a, VA_FILE, VA_FILE + PAGE_SIZE);
         check(resolve_held(&mm_a, VA_FILE, 0, ~(uintptr_t)0) == 1 &&
                   (pte_of(&dir_a, VA_FILE) & PTE_P),
               "the page faults in once its share succeeds");

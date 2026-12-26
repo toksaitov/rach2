@@ -162,7 +162,7 @@ void klog(int level, const char *sys, const char *fmt, ...)
 }
 
 /** No program's page is met here. */
-int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
+int vm_prefault_part(uintptr_t addr, uintptr_t len, int write)
 {
     (void)addr;
     (void)len;

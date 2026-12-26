@@ -805,6 +805,16 @@ int mem_call_wait(void)
     return 0;
 }
 
+/** 0: memory is never short, so no pre-fault waits for a frame. */
+int mem_page_wait(void)
+{
+    return 0;
+}
+
+/** Nothing: no fault has frames charged ahead. */
+void mem_fault_end(void)
+{}
+
 /** 0: no watermark, so the free count is never under it. */
 size_t mem_wmark_min(void)
 {

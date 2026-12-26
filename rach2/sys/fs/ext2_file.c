@@ -89,7 +89,7 @@ static int user_refault(struct ext2_node *n, const void *addr, uint32_t len, int
         return 0;
     }
     ext2_node_unlock(n);
-    rc = vm_prefault_range((uintptr_t)addr, len, write) ? 1 : -EFAULT;
+    rc = vm_prefault_part((uintptr_t)addr, len, write) ? 1 : -EFAULT;
     ext2_node_lock(n);
     return rc;
 }

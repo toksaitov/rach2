@@ -543,7 +543,7 @@ static int32_t backing_write(const struct fuse_file *f, const struct vfs_ref *fi
             break;
         }
         vfs_node_unlock(file);
-        rc = vm_prefault_range((uintptr_t)buf + done, count - done, 0) ? 0 : -EFAULT;
+        rc = vm_prefault_part((uintptr_t)buf + done, count - done, 0) ? 0 : -EFAULT;
         vfs_node_lock(file);
         if (rc != 0) {
             break;

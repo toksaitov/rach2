@@ -109,6 +109,12 @@ __attribute__((weak)) void mem_reclaim_turn(void)
 __attribute__((weak)) void mem_reclaim_busy(void)
 {}
 
+/** 0: no group's limit refuses a page here. */
+__attribute__((weak)) int mem_limit_room(void)
+{
+    return 0;
+}
+
 /** No thread reclaims for a memory group. */
 __attribute__((weak)) int mem_reclaim_group(void)
 {

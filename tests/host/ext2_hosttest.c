@@ -343,7 +343,7 @@ int wq_wait_event(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 }
 
 /* The bytes of a user buffer a row has made absent, [gone_from, gone_to),
-   at which a copy ends until `vm_prefault_range` brings them in, and the
+   at which a copy ends until `vm_prefault_part` brings them in, and the
    prefaults asked for. Empty, every buffer is present. `buffer_faults`
    counts the copies that asked for a fault, which the driver's locks
    forbid. */
@@ -386,7 +386,7 @@ size_t copy_from_buffer(void *dst, const void *src, size_t n, int fault)
 
 /** Count the prefault and bring the absent bytes in when the range meets
  * them; always 1. */
-int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
+int vm_prefault_part(uintptr_t addr, uintptr_t len, int write)
 {
     (void)write;
     prefaults++;

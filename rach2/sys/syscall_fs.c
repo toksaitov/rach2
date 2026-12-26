@@ -936,7 +936,7 @@ static int32_t file_write_pieces(fd_entry_t *entry, struct file_write_state *sta
             break;
         }
         vfs_node_unlock(&state->file);
-        n = vm_prefault_range(from + done, count - done, 0) ? 0 : -EFAULT;
+        n = vm_prefault_part(from + done, count - done, 0) ? 0 : -EFAULT;
         vfs_node_lock(&state->file);
         if (n == 0) {
             n = write_kill_setid(entry->ofd);

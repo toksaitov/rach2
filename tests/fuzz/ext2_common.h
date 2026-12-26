@@ -65,7 +65,7 @@ int timer_cycles_agree(void)
 }
 
 /** Return 1: nothing the walk passes is ever absent. */
-int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
+int vm_prefault_part(uintptr_t addr, uintptr_t len, int write)
 {
     (void)addr;
     (void)len;

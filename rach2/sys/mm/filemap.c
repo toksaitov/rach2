@@ -1546,14 +1546,14 @@ static void disk_around(const struct filemap *m, uint32_t pgoff, int text,
 }
 
 /** Whether a fault of the disk file of `m` reads the pages round its own too:
- * not once the file has missed often, nor while a fault that a group's
- * memory.max refused has yet to come through (`lone_faults`). Reclaim made room
- * for 32 pages then, the instruction's own often among those it took, and the
- * pages round them would fill it before the refused fault, or its private copy,
- * got a frame, each time anew. */
+ * not once the file has missed often, nor while an instruction that a group's
+ * memory.max has refused a page has yet to end (`reads_alone`): the frames
+ * charged for the refused page are for it and its private copy, and the pages
+ * round the instruction's others, which reclaim may have taken, would fill the
+ * room that these need. */
 static int disk_reads_round(const struct filemap *m)
 {
-    return m->ds->misses < DISK_LOTS_MISSED && current_proc->lone_faults == 0;
+    return m->ds->misses < DISK_LOTS_MISSED && current_proc->reads_alone == 0;
 }
 
 /**
@@ -1584,7 +1584,7 @@ static int disk_window(const struct filemap *m, uint32_t pgoff, uint32_t prot,
     w->count = 1;
     w->have = 0;
     w->mark = FILECACHE_NO_MARK;
-    if ((prot & VM_PROT_SEQREAD) && current_proc->lone_faults == 0) {
+    if ((prot & VM_PROT_SEQREAD) && current_proc->reads_alone == 0) {
         w->count = disk_left(m, pgoff);
         w->have = disk_resident(m, pgoff);
         w->mark = disk_mark(w, DISK_AROUND / 2u);
@@ -2133,13 +2133,13 @@ static int disk_page_fetch(struct filemap *m, uint32_t pgoff, uintptr_t *phys)
  * do_async_mmap_readahead does: 1 then, and the caller, who holds the lock at
  * the call and at the return and may sleep, looks for its page again. 0 when
  * nothing was started and the lock not let go: a region read at random, or a
- * thread whose refused fault waits for its frame (`disk_reads_round`), starts
+ * fault that reads its page alone at a memory.max (`disk_reads_round`), starts
  * none and takes no mark away. */
 static int disk_read_ahead(struct filemap *m, uint32_t pgoff, uint32_t prot)
 {
     struct filecache_window w;
 
-    if (m->ds->stores || disk_random(prot) || current_proc->lone_faults != 0 ||
+    if (m->ds->stores || disk_random(prot) || current_proc->reads_alone != 0 ||
         !filecache_marked(m->real, pgoff) || !disk_next_window(m, pgoff, &w)) {
         return 0;
     }

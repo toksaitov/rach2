@@ -2027,6 +2027,12 @@ int vm_prefault_range(uintptr_t start, size_t len, int write)
     return 1;
 }
 
+/** `vm_prefault_range`, whose pages are all there here. */
+int vm_prefault_part(uintptr_t addr, uintptr_t len, int write)
+{
+    return vm_prefault_range(addr, len, write);
+}
+
 /** No row queues a real mapping's last reference. */
 void vm_file_reap(void)
 {}

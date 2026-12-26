@@ -248,7 +248,7 @@ void filemap_evict_unlinked(struct vfs_mount *m, uint64_t ino, void *node)
     (void)node;
 }
 
-int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
+int vm_prefault_part(uintptr_t addr, uintptr_t len, int write)
 {
     (void)addr;
     (void)len;

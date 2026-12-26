@@ -231,7 +231,7 @@ size_t copy_to_buffer(void *dst, const void *src, size_t n, int fault)
 /** Bring in the pages of [`addr`, `addr` + `len`), as page faults do, which may
  * wait for a commit or for a file's lock. 0 at the page that is not the
  * program's. */
-int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
+int vm_prefault_part(uintptr_t addr, uintptr_t len, int write)
 {
     uintptr_t page = (addr - (uintptr_t)user) / 4096,
               last = (addr + len - 1 - (uintptr_t)user) / 4096;

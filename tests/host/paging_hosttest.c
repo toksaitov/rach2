@@ -439,16 +439,21 @@ void terminate_current_process(int32_t signo)
     (void)signo;
 }
 
-/** Nothing: memory is never short, so no fault finds itself without a
- * frame. */
-void mem_oom_fault(void)
-{}
-
-/** 0: memory is never short, so no pre-fault waits for a frame. */
-int mem_call_wait(void)
+/** 0: memory is never short, so no fault finds itself without a frame. */
+int mem_oom_fault(void)
 {
     return 0;
 }
+
+/** 0: memory is never short, so no pre-fault waits for a frame. */
+int mem_page_wait(void)
+{
+    return 0;
+}
+
+/** Nothing: no fault has frames charged ahead. */
+void mem_fault_end(void)
+{}
 
 /* The one region of the fault-race rows, in the space whose regions are
  * `race_space`, or NULL for none. */

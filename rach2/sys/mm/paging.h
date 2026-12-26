@@ -399,14 +399,21 @@ int map_user_frame(page_dir_t *dir, uintptr_t virt, uintptr_t phys, pte_t flags,
  * faulting. Returns 1 when every page is present and allows the access, and
  * for an empty range; 0 when a page lies in no region or its region does
  * not allow the access, when no frame can be had once the wait for reclaim
- * that a refused frame starts has ended without one (`mem_call_wait`),
+ * that a refused frame starts has ended without one (`mem_page_wait`),
  * when the range wraps, or when there is no current address space, and
- * the caller then answers -EFAULT. It may sleep. A 1 says only that the range
- * was there: another thread's unmap or reclaim may take a page at once, the
+ * the caller then answers -EFAULT. It may sleep. A 1 says only that each page
+ * was there, and not all at once in a group at its memory.max that has not the
+ * room: another thread's unmap or reclaim may take a page at once, the
  * regions' lock held to read or not, so the caller reaches the range through
  * the calls of usercopy.h, whose faults bring a page in again or end them.
  */
 int vm_prefault_range(uintptr_t addr, uintptr_t len, int write);
+
+/** `vm_prefault_range` for a caller that goes on with what is there and comes
+ * back for the rest, a write that copies piece by piece: it brings in the pages
+ * up to the first that is refused a frame, and waits for a frame only for the
+ * first of the range. */
+int vm_prefault_part(uintptr_t addr, uintptr_t len, int write);
 
 /** Clear `bits` in the present entry of `mm` at the user address `addr`, a
  * mark a pin or a guest's mapping ends, under the page-table lock, so that

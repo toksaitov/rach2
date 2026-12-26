@@ -1877,16 +1877,17 @@ static int32_t fc_read_one(struct open_file *ofd, const struct fc_file *f, uint3
 }
 
 /**
- * Read up to `left` bytes at `at` of `f`, open as `ofd`, inside one page,
- * into the user buffer `dst`, for a read that wants pages up to `last`:
- * from the cache's frame, with a reference taken so that a drop meanwhile
- * does not free it (`fc_get`), or into a new frame read from the file
- * (`fc_read_one`), which then joins the cache. If no cache frame is had,
- * wait for reclaim and retry. When only a temporary frame is available,
- * read into it through the same file system operation.
- * The bytes read, which stop short of the page's end or of `left` only at
- * the end of the file, as its size reads once the page is had
- * (`fc_size_now`); -EFAULT, -ENOMEM, or the file system's error.
+ * Read up to `left` bytes at `at` of `f`, open as `ofd`, inside one page, into
+ * the user buffer `dst`, for a read that wants pages up to `last`: from the
+ * cache's frame, with a reference taken so that a drop meanwhile does not free
+ * it (`fc_get`), or into a new frame read from the file (`fc_read_one`), which
+ * then joins the cache. If no cache frame is had, have a group at its
+ * memory.max give pages back (`mem_limit_room`) and look again while it does,
+ * and then wait for reclaim and retry. When only a temporary frame is
+ * available, read into it through the same file system operation. The bytes
+ * read, which stop short of the page's end or of `left` only at the end of the
+ * file, as its size reads once the page is had (`fc_size_now`); -EFAULT,
+ * -ENOMEM, or the file system's error.
  */
 static int32_t fc_read_page(struct open_file *ofd, const struct fc_file *f, uint64_t at,
                             char __user *dst, uint32_t left, uint32_t last)
@@ -1899,6 +1900,9 @@ static int32_t fc_read_page(struct open_file *ofd, const struct fc_file *f, uint
     uint8_t *page;
     int temporary = 0;
 
+    while (!phys && mem_limit_room()) {
+        phys = fc_get(ofd, f, pgoff, last, &p);
+    }
     if (!phys) {
         (void)mem_reclaim();
         phys = fc_get(ofd, f, pgoff, last, &p);
@@ -2252,13 +2256,16 @@ uint32_t filecache_shrink(uint32_t want)
     uint32_t scanned = 0;
     int same;
 
-    return filecache_scan(want, 0xFFFFFFFFu, 0xFFFFFFFFu, &scanned, &same);
+    return filecache_scan(want, 0xFFFFFFFFu, filecache_pages(), &scanned, &same);
 }
 
 /* The lock is given up every FC_DROP_BATCH pages looked at, with way given
  * (`fc_drop_step`), so a long pass holds interrupts off for a batch at a
  * time. A page whose frame lies within its group's memory.low
- * (`mem_frame_protected`) is passed over to the young end. */
+ * (`mem_frame_protected`) is passed over to the young end, and so is one that
+ * is being read, as Linux passes over a locked folio: its frame would stay with
+ * the read, whose reader would then find no page and read it again. The scan
+ * counts as one that may do better after a short wait (`mem_reclaim_busy`). */
 uint32_t filecache_scan(uint32_t want, uint32_t turn, uint32_t scan, uint32_t *scanned, int *same)
 {
     uint32_t given = 0, taken = 0, seen = 0, steps = 0, held, key, pgoff, bits, flags;
@@ -2271,6 +2278,9 @@ uint32_t filecache_scan(uint32_t want, uint32_t turn, uint32_t scan, uint32_t *s
         seen++;
         if (mem_frame_protected(fc_phys(p))) {
             fc_use(p);
+        } else if (p->pfn & FC_LOCK) {
+            fc_use(p);
+            mem_reclaim_busy();
         } else {
             key = lru_file_key(p->file->mnt, p->file->ino);
             pgoff = p->pgoff;

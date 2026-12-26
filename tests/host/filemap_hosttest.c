@@ -2130,10 +2130,10 @@ static void fault_wait_rows(struct vm_file *f, struct dshare *ds)
     check(fault_once(f, fault_reads, &phys) == 1 && fault_was.start == 1 && fault_was.count == 1,
           "a file that has missed often is read a page at a time");
     ds->misses = 0;
-    cpu_table[0].current->lone_faults = 1;
+    cpu_table[0].current->reads_alone = 1;
     check(fault_once(f, fault_reads, &phys) == 1 && fault_was.start == 1 && fault_was.count == 1,
           "and so is any while a fault that a group's limit refused waits for its frame");
-    cpu_table[0].current->lone_faults = 0;
+    cpu_table[0].current->reads_alone = 0;
 }
 
 /** The faults that the cache's read does not serve, or may not: the page is
@@ -2707,10 +2707,10 @@ static void run_window_rows(void)
               run_has(RUN_PAGE, RUN_PAGE + 1u, MANY_PAGES, phys),
           "a file that has missed often is read a page at a time");
     run_file(MANY_PAGES, 0, 0);
-    cpu_table[0].current->lone_faults = 1;
+    cpu_table[0].current->reads_alone = 1;
     check(run_once(RUN_PAGE, NULL, &phys) == 1 && run_was(RUN_PAGE, RUN_PAGE + 1u),
           "and so is any while a fault that a group's limit refused waits for its frame");
-    cpu_table[0].current->lone_faults = 0;
+    cpu_table[0].current->reads_alone = 0;
 }
 
 /** The runs that get too few frames, or none. */
@@ -2929,10 +2929,10 @@ static void window_rows(void)
     check(window_was(VM_PROT_SEQREAD, RUN_PAGE, 28, 0xfu << 14, 38),
           "one read in order has the pages to come, over those in memory, also after misses");
     run_file(MANY_PAGES, 0, 0);
-    cpu_table[0].current->lone_faults = 1;
+    cpu_table[0].current->reads_alone = 1;
     check(window_was(VM_PROT_SEQREAD, RUN_PAGE, 1, 0, FILECACHE_NO_MARK),
           "but its page alone while a refused fault of the thread's waits for its frame");
-    cpu_table[0].current->lone_faults = 0;
+    cpu_table[0].current->reads_alone = 0;
 }
 
 /** Fault page `pgoff`, marked, of the run's file in a region of protection
@@ -2977,10 +2977,10 @@ static void ahead_rows(void)
     run_file(MANY_PAGES, 0, 12);
     check(ahead_once(8, VM_PROT_RANDREAD) == 0 && model_mark == 8 && mark_asks == 0,
           "nor in a region read at random, which leaves the mark");
-    cpu_table[0].current->lone_faults = 1;
+    cpu_table[0].current->reads_alone = 1;
     check(ahead_once(8, 0) == 0 && model_mark == 8 && mark_asks == 0,
           "nor while a refused fault of the thread's waits for its frame");
-    cpu_table[0].current->lone_faults = 0;
+    cpu_table[0].current->reads_alone = 0;
     cpu_table[0].current->file_locks = 1;
     check(ahead_once(8, 0) == 0 && model_mark == 8, "nor by a thread that may not wait");
     cpu_table[0].current->file_locks = 0;

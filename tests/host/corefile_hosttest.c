@@ -1042,6 +1042,12 @@ int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
     return 1;
 }
 
+/** `vm_prefault_range`, whose pages are all there here. */
+int vm_prefault_part(uintptr_t addr, uintptr_t len, int write)
+{
+    return vm_prefault_range(addr, len, write);
+}
+
 /** A refault row's mount locks each file; no other row's does. */
 int vfs_file_locked(const struct vfs_mount *mnt)
 {

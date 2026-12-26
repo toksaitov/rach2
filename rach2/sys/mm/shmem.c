@@ -600,21 +600,6 @@ static uintptr_t clear_entry(struct shmem *sh, uintptr_t *e)
     return v;
 }
 
-/** A frame for a page of a table, not zeroed, or 0 with the thread's system
- * call marked as refused one, so that a call that fails for it waits for
- * reclaim and runs again (`mem_call_wait`). The allocator marks a refusal at
- * the reserve so, and that of a memory group's limit only for a fault, while
- * Linux charges the group with a wait in either. */
-static uintptr_t page_frame(void)
-{
-    uintptr_t phys = alloc_user_frame();
-
-    if (phys == 0 && current_proc) {
-        current_proc->call_refused = 1;
-    }
-    return phys;
-}
-
 /**
  * Bring page `i` of `sh`, whose entry named the slot `v`, back from swap:
  * from the swap cache, or read from the slot into a new frame, which sleeps,
@@ -642,7 +627,7 @@ static int swap_in(struct shmem *sh, uint32_t i, uintptr_t v)
         return 0;
     }
     if (rc == 0) {
-        phys = page_frame();
+        phys = alloc_user_frame();
         if (phys == 0) {
             return -ENOMEM;
         }
@@ -788,7 +773,7 @@ static uintptr_t page_at(struct shmem *sh, uint32_t i, int sized, int *err, int 
         } else if (!charge(sh)) {
             rc = -ENOSPC;
         } else {
-            spare = page_frame();
+            spare = alloc_user_frame();
             if (spare != 0 && paging_zero_frame(spare) != 0) {
                 free_frame(spare);
                 spare = 0;
@@ -863,6 +848,20 @@ int32_t shmem_read(struct shmem *sh, void *buf, uint32_t count, uint64_t off)
     return (int32_t)done;
 }
 
+/** `page_at` for page `i` that a system call writes: one that the group's
+ * memory.max refused is asked for again while the group gives pages of files
+ * back for it (`mem_limit_room`). A fault does so once it has let go the
+ * regions' lock, which keeps reclaim from the pages of its own space. */
+static uintptr_t page_to_write(struct shmem *sh, uint32_t i, int *err, int *major)
+{
+    uintptr_t phys;
+
+    do {
+        phys = page_at(sh, i, 0, err, major);
+    } while (!phys && *err == -ENOMEM && mem_limit_room());
+    return phys;
+}
+
 int32_t shmem_write(struct shmem *sh, const void *buf, uint32_t count, uint64_t off)
 {
     const uint8_t *in = (const uint8_t *)buf;
@@ -876,7 +875,7 @@ int32_t shmem_write(struct shmem *sh, const void *buf, uint32_t count, uint64_t 
         uint32_t i = (uint32_t)((off + done) / PAGE_SIZE);
         uint32_t at = (uint32_t)((off + done) % PAGE_SIZE);
         uint32_t take = PAGE_SIZE - at, left;
-        uintptr_t phys = page_at(sh, i, 0, &err, &major);
+        uintptr_t phys = page_to_write(sh, i, &err, &major);
         uint8_t *page;
 
         if (take > count - done) {

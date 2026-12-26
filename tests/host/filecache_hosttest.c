@@ -221,6 +221,28 @@ uint32_t mem_reclaim(void)
     return 0;
 }
 
+/* How often a group at its limit makes room for a refused page yet. */
+static int limit_rooms;
+
+/** Whether the group made room, which it does `limit_rooms` times. */
+int mem_limit_room(void)
+{
+    if (limit_rooms == 0) {
+        return 0;
+    }
+    limit_rooms--;
+    return 1;
+}
+
+/* The pages that scans passed over for a short wait. */
+static uint32_t busy_pages;
+
+/** Count such a page. */
+void mem_reclaim_busy(void)
+{
+    busy_pages++;
+}
+
 /** No frame is within a group's memory.low in these rows. */
 int mem_frame_protected(uintptr_t phys)
 {
@@ -729,10 +751,10 @@ static int ra_start(void)
 }
 
 /**
- * A window's pages are in the cache locked, page 1 marked, and neither
- * read, lent nor started again while its read runs; its answer unlocks
- * them. A failed read drops its pages. A change of the file while its read
- * runs drops them, and the answer then finds no page and lets the frames
+ * A window's pages are in the cache locked, page 1 marked, and neither read,
+ * lent, started again nor taken by reclaim while its read runs; its answer
+ * unlocks them. A failed read drops its pages. A change of the file while its
+ * read runs drops them, and the answer then finds no page and lets the frames
  * go.
  */
 static void row_readahead_locks(void)
@@ -752,6 +774,11 @@ static void row_readahead_locks(void)
     fc_read_async(NULL, &f, 0, 2, FILECACHE_NO_MARK, filecache_epoch(&mount, &file_b));
     check(!ra_started, "and a window over them starts no read");
     ra_started = 1;
+    busy_pages = 0;
+    (void)filecache_shrink(FRAMES);
+    check(busy_pages == 2 && filecache_pages() == 2 && locked_page(&file_b, 0, 0),
+          "reclaim passes over them, for a short wait, and takes the others");
+    before = 0;
     ra_end(0);
     check(reads_as(&file_b, 0, RA_FILL) && reads_as(&file_b, 1, RA_FILL) &&
               !locked_page(&file_b, 0, 0) && !locked_page(&file_b, 1, 0),

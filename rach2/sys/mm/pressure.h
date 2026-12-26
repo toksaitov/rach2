@@ -108,31 +108,51 @@ int mem_oom_adjust(struct process *p, int value);
 /** Register /proc/PID/oom_score at boot (component.h). */
 void mem_start(void);
 
-/** Handle a refused user fault, with no lock held:
- * a fault a group's memory.max refused ends a victim inside the group
- * (`mem_charge_ops`); another reclaims a batch, waiting a tick for kswapd
- * when that gave nothing, and ends a victim anywhere when the stall has
- * lasted (`mem_watch_low`), or once reclaim has made no progress for a second
- * with no frame left and no pages being written to swap
- * (`swap_writeback_wait`), whose writes free frames. The instruction
- * retries after reclaim, while the writes go on, or while a victim exits. */
-void mem_oom_fault(void);
+/** Handle a refused user fault, with no lock held: a fault a group's memory.max
+ * refused has the group give pages of files back, or ends a victim inside it
+ * (`mem_charge_ops`); another reclaims a batch, waiting a tick for kswapd when
+ * that gave nothing, and ends a victim anywhere when the stall has lasted
+ * (`mem_watch_low`), or once reclaim has made no progress for a second with no
+ * frame left and no pages being written to swap (`swap_writeback_wait`), whose
+ * writes free frames. Returns 1 when the group made room: the frames the fault
+ * needs are charged, one more than at its last refusal, FAULT_NEEDS at the
+ * most, and the caller resolves it again at once, which takes them
+ * (`mem_charge`), and `refused_row` in its record has counted the refusal. With
+ * the row at STAND_REFUSALS a victim is ended whatever the group could give. 0
+ * otherwise, after which the instruction retries, after reclaim, while the
+ * writes go on, or while a victim exits. The caller ends the fault with
+ * `mem_fault_end`. */
+int mem_oom_fault(void);
+
+/** Give back the frames charged ahead for the current thread's fault that it
+ * did not take, as it ends, whatever came of it. Any context that may charge.
+ */
+void mem_fault_end(void);
 
 /**
  * Wait for frames for a system call of the current process that failed with
- * ENOMEM after a frame was refused it (`call_refused` in its record), or
- * for a user page that a call's pre-fault was refused a frame for
- * (`vm_prefault_range`), as `mem_oom_fault` waits for a refused fault:
- * reclaim, the end of a victim when reclaim makes no progress, and a wait
- * of a tick for kswapd, until the reserve no longer refuses the process a
- * frame. Returns 1 when the call or the page's resolution should run
- * again, as Linux's allocator waits in reclaim and fails no small
- * allocation; 0 once the process is a victim or on its way out or SIGKILL
- * is pending, and at once for one reading pages back for swapoff, whose
- * shortage fails the swapoff. With interrupts on and no regions' lock or
- * spinlock. May sleep.
+ * ENOMEM after a frame was refused it (`call_refused` in its record), as
+ * `mem_oom_fault` waits for a refused fault: reclaim, the end of a victim when
+ * reclaim makes no progress, and a wait of a tick for kswapd, until the reserve
+ * no longer refuses the process a frame. Returns 1 when the call should run
+ * again, as Linux's allocator waits in reclaim and fails no small allocation; 0
+ * once the process is a victim or on its way out or SIGKILL is pending, and at
+ * once for one reading pages back for swapoff, whose shortage fails the
+ * swapoff. With interrupts on and no regions' lock or spinlock. May sleep.
  */
 int mem_call_wait(void);
+
+/** Have the group of the calling process, a call of which was just refused a
+ * page for the file cache, give pages of files back when it is at its
+ * memory.max: 1 when it has room now, and the caller asks again, 0 when it is
+ * not at its limit or had none to give, after which a victim inside it may have
+ * been ended. With no spinlock held. May sleep. */
+int mem_limit_room(void);
+
+/** `mem_call_wait` for a user page that a call's pre-fault was refused a frame
+ * for (`vm_prefault_range`), whose next resolution takes the frames that a
+ * group at its memory.max has charged for it, as `mem_oom_fault` says. */
+int mem_page_wait(void);
 
 /** Frames the caches together aim to hold at most while memory is short, a
  * quarter of what the frame allocator manages. The buffer cache is given
@@ -378,11 +398,13 @@ int mem_short(void);
  *   takes the scheduler's lock and the controller's spinlock.
  * uncharge: give back `pages` frames charged to `id`, from any context,
  *   with the frame allocator's lock held.
- * oom: for a refused fault: MEM_LIMIT_ROOM when the calling process's
- *   group is at its limit and has given pages of files back
- *   (`mem_reclaim_in_whole`), so that the fault may try again;
- *   MEM_LIMIT_WAIT when a victim inside it has been chosen or is still
- *   exiting; MEM_LIMIT_NONE to leave the fault to the machine's own path.
+ * oom: for a refused fault or call, whose next try needs `pages` frames at
+ *   once: MEM_LIMIT_ROOM when the calling process's group was at its limit and
+ *   has room for them now, having given pages of files back
+ *   (`mem_reclaim_in_whole`), and then, unless `id` is NULL, they are charged
+ *   to the group whose id is in `*id`; MEM_LIMIT_WAIT when a victim inside it
+ *   has been chosen or is still exiting, with nothing taken back when `stands`
+ *   is nonzero; MEM_LIMIT_NONE to leave the fault to the machine's own path.
  * group_of: the id of the group of the process `p`, whose frames `charge`
  *   charges there. It takes no lock and is called under spinlocks.
  * protected: whether the frames charged to `id` lie within memory.low, of
@@ -404,7 +426,7 @@ struct mem_charge_ops {
     int (*charge)(uint32_t pages);
     int (*charge_to)(int id, uint32_t pages);
     void (*uncharge)(int id, uint32_t pages);
-    int (*oom)(void);
+    int (*oom)(uint32_t pages, int *id, int stands);
     int (*group_of)(const struct process *p);
     int (*protected)(int id);
     void (*low_breached)(void);
@@ -439,10 +461,10 @@ int mem_reclaim_group(void);
 
 /**
  * Note that the calling thread's reclaim passed over a page that a short wait
- * gives: one of a file whose lock somebody holds, which reclaim only tries, or
- * one that the flusher has been asked to write. A turn of kswapd and a reclaim
- * at a group's memory.max that found nothing else rest and look again before
- * they give up. Any context.
+ * gives: one of a file whose lock somebody holds, which reclaim only tries, one
+ * that is being read, or one that the flusher has been asked to write. A turn
+ * of kswapd and a reclaim at a group's memory.max that found nothing else rest
+ * and look again before they give up. Any context.
  */
 void mem_reclaim_busy(void);
 
@@ -491,16 +513,13 @@ int mem_frame_low(uintptr_t phys);
 uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want);
 
 /**
- * `mem_reclaim_in` for a group at its memory.max, which loses a process when
- * this returns 0: it goes on until `want` came back or every page of each
- * source was looked at twice, as Linux's try_charge_memcg reclaims from a
- * group's whole lists again and again before mem_cgroup_oom, and, with nothing
- * back, while pages of files stay only because a file's lock is held or they
- * are still to be written (`mem_reclaim_busy`), for a second at the most. A
- * SIGKILL ends it. `*spent` is set when fewer than `want` came back and no such
- * page is left: the group then has nothing more to give.
+ * `mem_reclaim_in` for a group at its memory.max: with nothing back it goes on
+ * until every page of each source was looked at twice, as a round of Linux's
+ * try_charge_memcg goes through a group's whole lists, and then until the tick
+ * `until` while pages stay only for a short wait (`mem_reclaim_busy`). A
+ * SIGKILL ends it. Returns the frames freed.
  */
-uint32_t mem_reclaim_in_whole(const struct mem_target *t, uint32_t want, int *spent);
+uint32_t mem_reclaim_in_whole(const struct mem_target *t, uint32_t want, uint64_t until);
 
 /**
  * At the return to user mode of a process whose charges went past
@@ -525,7 +544,9 @@ uint32_t mem_heap_room(void);
  * allocator's table of the charge of each frame. Returns 0 or -ENOMEM. */
 int mem_charge_register(const struct mem_charge_ops *ops);
 
-/** `charge` of the registered controller, or 0 before one registers. */
+/** `charge` of the registered controller, or 0 before one registers. The
+ * frames charged ahead for the thread's fault are taken first
+ * (`mem_oom_fault`), and their group's id is returned. */
 int mem_charge(uint32_t pages);
 
 /** `charge_to` of the registered controller: 0, also for an `id` of 0 and
