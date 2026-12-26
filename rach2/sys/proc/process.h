@@ -2054,9 +2054,12 @@ uintptr_t exec_stack_span(uintptr_t top, uintptr_t mmap_base, uintptr_t bottom, 
  */
 int32_t exec_map_file(const struct vfs_ref *ref, const struct vfs_stat *vst, struct vm_file **map);
 
-/** Give the current process directories and a umask of its own, a copy of
- * those it shares with others, as unshare's CLONE_FS does. 0 or -ENOMEM. */
-int32_t proc_fs_unshare(void);
+/** Give the calling thread what it shares with others as its own: with
+ * `dirs` a copy of the directories and the umask, as unshare's CLONE_FS does,
+ * and with `files` one of the descriptor table (`proc_files_unshare`). 0, or
+ * -ENOMEM with both still shared, as Linux's unshare makes each copy before
+ * it gives the caller any. */
+int32_t proc_unshare(int dirs, int files);
 
 /** Drop `p`'s reference to its directories and umask and leave it none;
  * the last reference lets go of the working directory's and the root's

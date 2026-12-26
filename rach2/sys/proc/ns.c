@@ -2097,7 +2097,8 @@ void cap_own(struct cred *c)
 /* ---- unshare and setns ---- */
 
 /**
- * The new namespaces are made before any of the caller's is replaced, so
+ * The new namespaces are made before any of the caller's is replaced, and
+ * the directories and descriptors are parted together (`proc_unshare`), so
  * that a failure to make one leaves the caller's as they were. The new set
  * is a copy, and the processes that shared the caller's set keep it. Each kind
  * of namespace has a lock of its own for its list, and the caller alone changes
@@ -2150,8 +2151,7 @@ long sys_unshare(isr_params_t *params)
             return err;
         }
     }
-    if (((flags & CLONE_FS) && proc_fs_unshare() != 0) ||
-        ((flags & CLONE_FILES) && proc_files_unshare() != 0)) {
+    if (proc_unshare((flags & CLONE_FS) != 0, (flags & CLONE_FILES) != 0) != 0) {
         nsset_put(set);
         cred_put(cred);
         return -ENOMEM;

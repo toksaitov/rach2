@@ -386,31 +386,34 @@ static struct fs_struct *fs_exchange(process_t *p, struct fs_struct *fs)
     return last ? was : NULL;
 }
 
-/**
- * Give `p`, the caller or a child being built, directories and an umask of
- * its own, a copy of those of `from`: 0 or -ENOMEM. What `p` had is given back
- * after.
- */
-static int fs_own(process_t *p, struct fs_struct *from)
+/** A copy of the directories and the umask `from`, for one holder, or NULL
+ * with no memory for it. */
+static struct fs_struct *fs_copy(struct fs_struct *from)
 {
-    struct fs_struct *own = kzalloc(sizeof(*own)), *was = NULL;
-    int rc;
+    struct fs_struct *own = kzalloc(sizeof(*own));
 
     if (!own) {
-        return -ENOMEM;
+        return NULL;
     }
     spin_lock_init(&own->lock, "fs->lock");
     own->refs = 1;
-    rc = vfs_dirs_copy(own, from);
-    if (rc != 0) {
+    if (vfs_dirs_copy(own, from) != 0) {
         kfree(own);
-        return rc;
+        return NULL;
     }
-    was = fs_exchange(p, own);
+    return own;
+}
+
+/** Give `p`, the caller or a child being built, the directories and the
+ * umask `own`, a copy with no other holder. What `p` had is given back
+ * after. */
+static void fs_replace(process_t *p, struct fs_struct *own)
+{
+    struct fs_struct *was = fs_exchange(p, own);
+
     if (was) {
         fs_end(was);
     }
-    return 0;
 }
 
 void proc_fs_put(process_t *p)
@@ -2765,11 +2768,26 @@ int32_t proc_files_unshare(void)
     return 0;
 }
 
-int32_t proc_fs_unshare(void)
+int32_t proc_unshare(int dirs, int files)
 {
-    struct fs_struct *was = current_proc->fs;
+    struct fs_struct *own = NULL;
 
-    return was->refs == 1 ? 0 : fs_own(current_proc, was);
+    if (dirs && current_proc->fs->refs != 1) {
+        own = fs_copy(current_proc->fs);
+        if (!own) {
+            return -ENOMEM;
+        }
+    }
+    if (files && proc_files_unshare() != 0) {
+        if (own) {
+            fs_end(own);
+        }
+        return -ENOMEM;
+    }
+    if (own) {
+        fs_replace(current_proc, own);
+    }
+    return 0;
 }
 
 /**
@@ -3191,7 +3209,7 @@ static int fork_mm(process_t *child, struct mm *mm, uint32_t flags)
 /**
  * Give `child` the directories and umask of `parent`: the same record under
  * CLONE_FS, whose count the child's record has already, and otherwise a copy
- * (`fs_own`). 0; -EAGAIN for CLONE_FS while a thread without root that shares
+ * (`fs_copy`). 0; -EAGAIN for CLONE_FS while a thread without root that shares
  * the record is in an exec that applies set-id bits (`exec_ids`), as Linux's
  * `copy_fs` fails during such an exec; or -ENOMEM. The exec counts the sharers
  * and holds CLONE_FS off in one hold of the lock (`exec_fs_hold`), so either it
@@ -3199,11 +3217,17 @@ static int fork_mm(process_t *child, struct mm *mm, uint32_t flags)
  */
 static int fork_fs(process_t *child, process_t *parent, uint32_t flags)
 {
+    struct fs_struct *own;
     uint32_t held;
     int busy;
 
     if (!(flags & CLONE_FS)) {
-        return fs_own(child, parent->fs);
+        own = fs_copy(parent->fs);
+        if (!own) {
+            return -ENOMEM;
+        }
+        fs_replace(child, own);
+        return 0;
     }
     held = spin_lock_irqsave(&parent->fs->lock);
     busy = parent->fs->in_exec != 0;

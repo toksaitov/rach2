@@ -442,13 +442,10 @@ int32_t pidfd_lookup(int fd, struct process **out, int *nonblock)
     return -EBADF;
 }
 
-int32_t proc_files_unshare(void)
+int32_t proc_unshare(int dirs, int files)
 {
-    return 0;
-}
-
-int32_t proc_fs_unshare(void)
-{
+    (void)dirs;
+    (void)files;
     return 0;
 }
 
