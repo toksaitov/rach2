@@ -983,38 +983,65 @@ static const struct meta_rule {
 };
 
 /* Beside the sectors, `bbuf.checked` has the kind each block of the buffer was
- * checked as, 4 bits for each KiB from bit 16 on, in those of its first. */
+ * checked as, 4 bits for each KiB from bit 16 on, in those of its first. The
+ * bits these leave have the owner (`checked_owner`). */
 #define CHECKED_KIND_SHIFT(at) (16u + (at) / 1024u * 4u)
 
-/** Whether the volume's block at byte `at` of `b`, held or shared, was checked
- * as one of kind `kind` since its bytes came from the disk or from another
- * writer. On a damaged volume one block may stand in two maps, and what is
- * sound as one kind says nothing of another. */
-int ext2_meta_sound(const struct ext2_mount *em, const struct bbuf *b, uint32_t at, int kind)
+/** The bits of `bbuf.checked` that say as whose the block at byte `at` was
+ * checked: of a directory's or a tree's on a volume with checksums, which begin
+ * with the inode's number, the low 20 bits of `ino` for a block of 4 KiB, 8 for
+ * one of 2 KiB and 2 for one of 1 KiB, and none of any other. */
+static uint32_t checked_owner(const struct ext2_mount *em, uint32_t at, int kind, uint32_t ino)
 {
-    uint32_t bits = checked_sectors(at, em->block_size);
+    uint32_t i = at >> em->block_shift;
 
-    return (b->checked & bits) == bits &&
-           ((b->checked >> CHECKED_KIND_SHIFT(at)) & 15u) == (uint32_t)kind;
+    if (!em->csum.on || (kind != META_DIR && kind != META_EXTENT)) {
+        return 0;
+    }
+    if (em->block_size == 1024) {
+        return (ino & 3u) << (8 + i * 2);
+    }
+    if (em->block_size == 2048) {
+        return (ino & 15u) << (8 + i * 4) | (ino >> 4 & 15u) << (20 + i * 8);
+    }
+    return (ino & 0xFFu) << 8 | (ino >> 8 & 0xFFFu) << 20;
 }
 
-/** Note that the block of `m` is sound as one of its kind (`ext2_meta_sound`).
+/** Whether the volume's block at byte `at` of `b`, held or shared, was checked
+ * as one of kind `kind` that inode `ino` has since its bytes came from the disk
+ * or from another writer. On a damaged volume one block may stand in two maps,
+ * and what is sound as one kind says nothing of another, nor a checksum that is
+ * one file's of the next, which would change and free the first one's blocks
+ * through it. */
+int ext2_meta_sound(const struct ext2_mount *em, const struct bbuf *b, uint32_t at, int kind,
+                    uint32_t ino)
+{
+    uint32_t bits = checked_sectors(at, em->block_size), shift = CHECKED_KIND_SHIFT(at);
+
+    return (b->checked & bits) == bits && ((b->checked >> shift) & 15u) == (uint32_t)kind &&
+           (b->checked & checked_owner(em, at, kind, ~0u)) == checked_owner(em, at, kind, ino);
+}
+
+/** Note that the block of `m` is sound as one of its kind and its inode's
+ * (`ext2_meta_sound`).
  * One of the journal's map or of the orphan file's is not noted: it may name
  * blocks that no other inode may (`ext2_run_ok`). */
 static void meta_checked_set(struct ext2_meta *m)
 {
     uint32_t shift = CHECKED_KIND_SHIFT(m->at);
+    uint32_t owners = checked_owner(m->em, m->at, m->kind, ~0u);
 
     if (m->kind == META_EXTENT && (m->ino == m->em->journal_ino || m->ino == m->em->orphan_ino)) {
         return;
     }
-    m->b->checked = (m->b->checked & ~(15u << shift)) | (uint32_t)m->kind << shift |
+    m->b->checked = (m->b->checked & ~(15u << shift | owners)) | (uint32_t)m->kind << shift |
+                    checked_owner(m->em, m->at, m->kind, m->ino) |
                     checked_sectors(m->at, m->em->block_size);
 }
 
 /** Make the block of `m`, held, ready for its use: sound, by its kind's check
- * when it was not checked as that kind (`ext2_meta_sound`), and with the
- * journal's leave when the caller changes it. 0 or -errno. */
+ * when it was not checked as that kind for that inode (`ext2_meta_sound`), and
+ * with the journal's leave when the caller changes it. 0 or -errno. */
 static int meta_ready(struct ext2_meta *m)
 {
     const struct meta_rule *rule = &meta_rules[m->kind];
@@ -1024,7 +1051,7 @@ static int meta_ready(struct ext2_meta *m)
     if (m->at + size > m->b->bytes) {
         return -EIO;
     }
-    if (m->use != META_NEW && !ext2_meta_sound(m->em, m->b, m->at, m->kind)) {
+    if (m->use != META_NEW && !ext2_meta_sound(m->em, m->b, m->at, m->kind, m->ino)) {
         rc = rule->check ? rule->check(m) : 0;
     }
     if (rc == 0 && m->use != META_READ) {

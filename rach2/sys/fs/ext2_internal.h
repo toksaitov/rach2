@@ -1320,7 +1320,8 @@ int ext2_orphan_add(struct ext2_mount *em, struct ext2_node *n);
 int ext2_orphan_del(struct ext2_mount *em, struct ext2_node *n);
 
 /* ext2_meta.c */
-int ext2_meta_sound(const struct ext2_mount *em, const struct bbuf *b, uint32_t at, int kind);
+int ext2_meta_sound(const struct ext2_mount *em, const struct bbuf *b, uint32_t at, int kind,
+                    uint32_t ino);
 int ext2_meta_get(struct ext2_mount *em, int kind, uint32_t ino, ext2_blk_t blk, int use,
                   struct ext2_meta *m);
 int ext2_meta_get_node(struct ext2_mount *em, int kind, const struct ext2_node *n, ext2_blk_t blk,

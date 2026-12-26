@@ -1641,6 +1641,7 @@ static void damaged_mended(const struct shape *s, int inodes)
 
 static uint32_t name_ino(void *dir, const char *name, uint32_t *links);
 static void debugfs_ask(uint8_t *v, const char *asks);
+static void unread_make(void *dir, const char *name, int is_dir);
 
 /** A file is open on a mount to read while `e2fsck` mends its count of links.
  * A remount to write is refused, since a store of the inode in memory would put
@@ -1814,6 +1815,133 @@ static void large_file(const struct shape *s)
     went(volume_unmount(), "the last unmount");
     busy_judge("cut");
     free(made);
+}
+
+/** Whether block `b` of the volume `v` is taken in its group's bitmap. */
+static int owner_taken(const uint8_t *v, uint32_t b)
+{
+    uint32_t bs = v_block(v), first = rd32(v + SB + 20), group = (b - first) / rd32(v + SB + 32);
+    uint32_t size = rd32(v + SB + 96) & 0x80 ? rd16(v + SB + 254) : 32; /* 64bit */
+    const uint8_t *desc = v + (uint64_t)(first + 1) * bs + group * size;
+    uint32_t bit = (b - first) % rd32(v + SB + 32);
+
+    return v[(uint64_t)rd32(desc) * bs + bit / 8] >> bit % 8 & 1;
+}
+
+/** Whether file `name` reads as `bytes` has it, at the six places `owner_rows`
+ * wrote; the first error, or 1 for other bytes. */
+static int owner_read(const char *name)
+{
+    void *node = 0, *open = 0;
+    int i, rc = OPS->lookup(&mnt, mnt.root, name, &node);
+
+    if (rc != 0) {
+        return rc;
+    }
+    went(OPS->open(&mnt, node, 0, &open), "the open");
+    for (i = 0; i < 6 && rc == 0; i++) {
+        uint64_t at = (uint64_t)i * 2 * em->block_size;
+
+        rc = OPS->read(&mnt, open, back, 100, at);
+        rc = rc < 0 ? rc : rc != 100 || memcmp(back, bytes + at + (uint8_t)name[0], 100) != 0;
+    }
+    OPS->release(&mnt, open);
+    OPS->put(&mnt, node);
+    return rc;
+}
+
+/** What a look for `name` in the directory `dir` of the root says. */
+static int owner_name(const char *dir, const char *name)
+{
+    void *d = 0, *node = 0;
+    int rc = OPS->lookup(&mnt, mnt.root, dir, &d);
+
+    if (rc != 0) {
+        return rc;
+    }
+    rc = OPS->lookup(&mnt, d, name, &node);
+    if (rc == 0) {
+        OPS->put(&mnt, node);
+    }
+    OPS->put(&mnt, d);
+    return rc;
+}
+
+/** On a volume with checksums whose file "b" was given the leaf of file "a",
+ * and whose directory "e" the block of "d", the first of each is whole and the
+ * second answers -EIO, whichever is read first, and a removal of "b" gives back
+ * no block of "a". */
+static void owner_rows(void)
+{
+    static const char *const names[] = {"a", "b"};
+    int i, k, second;
+
+    for (i = 0; i < 6; i++) {
+        const struct shape *s = &fours[i / 2];
+        uint8_t *made = volume_make(s);
+        uint32_t inos[4], links;
+        char asks[128];
+        void *node = 0, *open = 0, *dir = 0;
+
+        second = i & 1;
+        row_begin(made, s->name);
+        recording = 0;
+        step = second ? "the second owner first" : "the first owner first";
+        went(volume_mount(s->type, 0, ""), "the mount");
+        for (k = 0; k < 2; k++) {
+            int j;
+
+            name_make(mnt.root, names[k], 0);
+            went(OPS->lookup(&mnt, mnt.root, names[k], &node), "a lookup");
+            went(OPS->open(&mnt, node, 1, &open), "the open");
+            for (j = 0; j < 6; j++) {
+                uint64_t at = (uint64_t)j * 2 * em->block_size;
+
+                OPS->lock_node(&mnt, node);
+                check(OPS->write(&mnt, open, bytes + at + (uint8_t)names[k][0], 100, at) == 100,
+                      "a write");
+                OPS->unlock_node(&mnt, node);
+            }
+            OPS->release(&mnt, open);
+            OPS->put(&mnt, node);
+            unread_make(mnt.root, k ? "e" : "d", 1);
+            went(OPS->lookup(&mnt, mnt.root, k ? "e" : "d", &dir), "a lookup");
+            name_make(dir, k ? "in-e" : "in-d", 0);
+            OPS->put(&mnt, dir);
+        }
+        inos[0] = name_ino(mnt.root, "a", &links);
+        inos[1] = name_ino(mnt.root, "b", &links);
+        inos[2] = name_ino(mnt.root, "d", &links);
+        inos[3] = name_ino(mnt.root, "e", &links);
+        went(volume_unmount(), "the unmount");
+        check(rd16(v_inode(disk, inos[0]) + 40 + 6) == 1, "the file's tree has no leaf");
+        snprintf(asks, sizeof(asks), "sif <%u> block[4] %u\nsif <%u> block[5] %u\n", inos[1],
+                 rd32(v_inode(disk, inos[0]) + 40 + 16), inos[3],
+                 rd32(v_inode(disk, inos[2]) + 40 + 20));
+        debugfs_ask(disk, asks);
+        went(volume_mount(s->type, 0, "errors=continue"), "the second mount");
+        for (k = 0; k < 4; k++) {
+            int at = (k & 1) ^ second, rc;
+
+            rc = k < 2 ? owner_read(names[at]) : owner_name(at ? "e" : "d", "in-d");
+            check(rc == (at ? -EIO : 0), "%s %s: %d: %.200s", k < 2 ? "file" : "directory",
+                  k < 2 ? names[at]
+                  : at  ? "e"
+                        : "d",
+                  rc, records);
+        }
+        OPS->lock_node(&mnt, mnt.root);
+        (void)OPS->unlink(&mnt, mnt.root, "b");
+        OPS->unlock_node(&mnt, mnt.root);
+        check(owner_read("a") == 0, "the first file after the removal of the second");
+        (void)volume_unmount();
+        for (k = 0; k < 6; k++) {
+            uint32_t b = v_map(disk, inos[0], (uint32_t)k * 2);
+
+            check(b != 0 && owner_taken(disk, b), "block %u of the first file was given back", b);
+        }
+        free(made);
+    }
 }
 
 /** The rows of a file as large as its map allows and larger. */
@@ -3863,6 +3991,7 @@ int main(int argc, char **argv)
                   {"--busy-only", busy_rows},
                   {"--changed-only", changed_rows},
                   {"--large-only", large_rows},
+                  {"--owner-only", owner_rows},
                   {"--sums-only", sums_rows},
                   {"--far-only", far_rows}};
     unsigned i, ran = 0;

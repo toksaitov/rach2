@@ -96,7 +96,8 @@ static int window_share(struct ext2_mount *em, const struct ext2_node *d, struct
     }
     w->shared = ext2_block_share(em, READ_DATA, b, &w->data);
     if (w->shared && !*sound) {
-        *sound = ext2_meta_sound(em, w->shared, (uint32_t)(w->data - w->shared->data), META_DIR);
+        *sound =
+            ext2_meta_sound(em, w->shared, (uint32_t)(w->data - w->shared->data), META_DIR, d->ino);
         if (!*sound) {
             window_leave(w);
         }

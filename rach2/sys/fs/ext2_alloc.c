@@ -480,7 +480,7 @@ static int bitmap_sum_check(struct ext2_mount *em, uint32_t g, int which, ext2_b
     int rc, sound = 0;
 
     if (buf) {
-        sound = ext2_meta_sound(em, buf, (uint32_t)(bits - buf->data), kind);
+        sound = ext2_meta_sound(em, buf, (uint32_t)(bits - buf->data), kind, g);
         bcache_unshare(buf);
     }
     if (sound) {
