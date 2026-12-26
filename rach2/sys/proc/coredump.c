@@ -16,9 +16,11 @@
 #include "../mm/kheap.h"
 #include "../mm/mm.h"
 #include "../mm/paging.h"
+#include "../mm/pressure.h"
 #include "../mm/vm.h"
 #include "../timer.h"
 #include "../vdso.h"
+#include "refusal.h"
 
 /* The notes every architecture's core file has; the floating-point notes
  * are the architecture's (`arch_core_fp_notes`). */
@@ -491,6 +493,25 @@ void core_release(void)
     wq_wake_all(&current_proc->tg->gone);
 }
 
+int core_ask_again(uint64_t *since)
+{
+    refusals_forget();
+    return mem_core_wait(since);
+}
+
+/** `size` bytes of the kernel heap for the dump, waited for
+ * (`core_ask_again`); NULL once the wait is over in vain. */
+static void *core_alloc(uint32_t size)
+{
+    uint64_t since = 0;
+    void *p;
+
+    do {
+        p = kmalloc(size);
+    } while (!p && core_ask_again(&since));
+    return p;
+}
+
 /** The notes are in Linux's order: the dumping thread's status, the
  * process's information, the auxiliary vector and the thread's
  * floating-point state, which is in the unit's registers until it is saved
@@ -531,7 +552,7 @@ uint8_t *core_notes(int signo, uint32_t *size)
         return NULL;
     }
     *size = threads * each + fixed;
-    buf = kmalloc(*size);
+    buf = core_alloc(*size);
     if (!buf) {
         return NULL;
     }
@@ -610,6 +631,20 @@ static uintptr_t hole_end(struct mm *mm, uintptr_t addr, uintptr_t end)
     return next;
 }
 
+/** Read the page at `addr` of `mm` into `page`: 1, 0 for a page that cannot be
+ * read, or -ENOMEM for one that a wait found no memory for
+ * (`core_ask_again`). */
+static int page_read(struct mm *mm, uintptr_t addr, uint8_t *page)
+{
+    uint64_t since = 0;
+    int rc;
+
+    do {
+        rc = paging_access(mm, addr, page, PAGE_SIZE, 0);
+    } while (rc == -ENOMEM && core_ask_again(&since));
+    return rc == 0 ? 1 : rc == -ENOMEM ? rc : 0;
+}
+
 /**
  * Write the pages of region `r`: a page the process has, in memory or in
  * swap, read through its address space; a page of a file it never touched,
@@ -618,16 +653,18 @@ static uintptr_t hole_end(struct mm *mm, uintptr_t addr, uintptr_t end)
  * among them the version of libc that libthread_db checks; and a hole for
  * anonymous memory it never touched. Each page is looked up in the
  * address space as it is read, so a page another process sharing the space
- * has unmapped since the regions were taken is a hole. The vDSO's data page is
- * a hole, as Linux leaves it, since Linux's dump cannot take a page of that
- * mapping; it holds the kernel's clock, which says nothing of the process.
- * The dump gives way after each page and each hole, as Linux's
+ * has unmapped since the regions were taken is a hole. One that no memory can
+ * be had for ends the file, since a hole there would read as zeros. The vDSO's
+ * data page is a hole, as Linux leaves it, since Linux's dump cannot take a
+ * page of that mapping; it holds the kernel's clock, which says nothing of the
+ * process. The dump gives way after each page and each hole, as Linux's
  * `dump_user_range` does.
  */
 static void region_write(struct core_out *o, struct mm *mm, const struct core_region *r)
 {
-    uint8_t *page = kmalloc(PAGE_SIZE);
+    uint8_t *page = core_alloc(PAGE_SIZE);
     uintptr_t addr, next;
+    int got;
 
     if (!page) {
         o->err = -ENOMEM;
@@ -639,10 +676,11 @@ static void region_write(struct core_out *o, struct mm *mm, const struct core_re
             (void)out(o, NULL, (uint32_t)(next - addr));
         } else {
             next = addr + PAGE_SIZE;
-            if (r->holes || paging_access(mm, addr, page, PAGE_SIZE, 0) != 0) {
-                (void)out(o, NULL, PAGE_SIZE);
+            got = r->holes ? 0 : page_read(mm, addr, page);
+            if (got < 0) {
+                o->err = got;
             } else {
-                (void)out(o, page, PAGE_SIZE);
+                (void)out(o, got ? page : NULL, PAGE_SIZE);
             }
         }
         sched_give_way();
@@ -653,8 +691,8 @@ static void region_write(struct core_out *o, struct mm *mm, const struct core_re
 /** The regions of `vm` as the file records them, `*count` of them, in an
  * array from the heap the caller frees; NULL when the heap has no room. The
  * vDSO's are recorded without VM_PROT_DONTDUMP, since Linux dumps them whatever
- * madvise marked (always_dump_vma). */
-static struct core_region *regions_take(const vm_space_t *vm, uint32_t *count)
+ * madvise marked (always_dump_vma). Under the regions' lock. */
+static struct core_region *regions_copy(const vm_space_t *vm, uint32_t *count)
 {
     struct core_region *regions = kmalloc((vm->count + 1u) * sizeof(*regions));
     uint32_t i = 0;
@@ -674,6 +712,22 @@ static struct core_region *regions_take(const vm_space_t *vm, uint32_t *count)
         regions[i].holes = vdso_is_data(r->file);
     }
     *count = vm->count;
+    return regions;
+}
+
+/** `regions_copy` of `mm`'s regions under their lock, which is let go for the
+ * wait when the heap has no room (`core_ask_again`); NULL once that is over in
+ * vain. */
+static struct core_region *regions_take(struct mm *mm, uint32_t *count)
+{
+    struct core_region *regions;
+    uint64_t since = 0;
+
+    do {
+        mm_read_begin(mm);
+        regions = regions_copy(&mm->vm, count);
+        mm_read_end(mm);
+    } while (!regions && core_ask_again(&since));
     return regions;
 }
 
@@ -773,9 +827,7 @@ int32_t core_write(core_write_fn write, void *ctx, const uint8_t *notes, uint32_
     uintptr_t off;
     uint32_t i;
 
-    mm_read_begin(mm);
-    regions = regions_take(&mm->vm, &count);
-    mm_read_end(mm);
+    regions = regions_take(mm, &count);
     if (!regions) {
         return -ENOMEM;
     }

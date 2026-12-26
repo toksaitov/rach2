@@ -21964,62 +21964,112 @@ static void core_cut(const struct core_file *cf, int32_t error)
          (int)-error);
 }
 
+/** Write the `len` bytes of `buf` at `pos` in the file `cf` writes: the bytes
+ * written, or a negative errno. `*barred` is set for the -EBUSY or -EINTR of a
+ * file that takes no write now (`core_file_put`). */
+static int32_t core_piece(const struct core_file *cf, const void *buf, uint32_t len, uint64_t pos,
+                          int *barred)
+{
+    struct vfs_ref file;
+    int32_t n;
+
+    file.mnt = cf->ofd->vmnt;
+    file.node = cf->ofd->vnode;
+    vfs_write_lock(&file);
+    n = vfs_node_lock_killable(&file);
+    if (n == 0 && loop_backs(cf->ofd->vmnt, cf->ofd->vnode)) {
+        n = -EBUSY;
+    }
+    *barred = n != 0;
+    if (n == 0) {
+        filemap_file_grows(cf->ofd->vmnt, cf->ofd->vnode, pos);
+        n = vfs_write(cf->ofd->vmnt, cf->ofd->fhandle, buf, len, pos);
+        if (n > 0) {
+            filemap_disk_written(cf->ofd->vmnt, cf->ofd->ino, pos, buf, (uint32_t)n);
+        }
+    }
+    vfs_node_unlock(&file);
+    vfs_write_unlock(&file);
+    return n;
+}
+
 /** The core file's writer for `core_write`: `len` bytes of `buf` at the
  * file's place, or a hole of `len` bytes for a null `buf`. Returns 0 or the
- * write's error, which it logs (`core_cut`); a short write is a full disk,
- * -ENOSPC. Each piece takes
+ * write's error, which it logs (`core_cut`). The rest of a short write is
+ * written again, which a full disk answers with -ENOSPC, and one that found no
+ * memory waits for it with no lock held (`core_ask_again`). Each piece takes
  * the file's write lock and then its node lock (`vfs_write_lock`), as
  * write(2) does, so that it never lands between the pieces of another
- * process's write. A file a loop
- * device stands on is -EBUSY, asked under the file's lock before each write
- * as write(2) asks: the dump holds no description lock, so another process
- * may attach the file while the dump sleeps between pieces, and an
- * attachment publishes itself under that lock. A SIGKILL sent to
- * the dumping thread, which a SIGKILL to its process during the dump sends
- * it (`sig_complete`), stops the file with -EINTR before each piece, as
- * Linux 6.12.115's `dump_interrupted` stops it (fs/coredump.c:495-499,
- * 859-860, 876-877). */
+ * process's write. A file a loop device stands on is -EBUSY, asked under the
+ * file's lock before each write as write(2) asks: the dump holds no description
+ * lock, so another process may attach the file while the dump sleeps between
+ * pieces, and an attachment publishes itself under that lock. A SIGKILL sent
+ * to the dumping thread, which a SIGKILL to its process during the dump sends
+ * it (`sig_complete`), stops the file with -EINTR before each piece, as Linux
+ * 6.12.115's `dump_interrupted` stops it (fs/coredump.c:495-499, 859-860,
+ * 876-877). */
 static int32_t core_file_put(void *ctx, const void *buf, uint32_t len)
 {
     struct core_file *cf = ctx;
-    struct vfs_ref file;
+    uint64_t since = 0;
+    uint32_t done = 0;
+    int barred;
     int32_t n;
 
     if (current_proc->sig_pending & KSIG_BIT(SIGKILL)) {
         return -EINTR;
     }
     if (buf) {
-        file.mnt = cf->ofd->vmnt;
-        file.node = cf->ofd->vnode;
-        vfs_write_lock(&file);
-        n = vfs_node_lock_killable(&file);
-        if (n == 0 && loop_backs(cf->ofd->vmnt, cf->ofd->vnode)) {
-            n = -EBUSY;
-        }
-        if (n != 0) {
-            vfs_node_unlock(&file);
-            vfs_write_unlock(&file);
-            return n;
-        }
-        filemap_file_grows(cf->ofd->vmnt, cf->ofd->vnode, cf->pos);
-        n = vfs_write(cf->ofd->vmnt, cf->ofd->fhandle, buf, len, cf->pos);
-        if (n > 0) {
-            filemap_disk_written(cf->ofd->vmnt, cf->ofd->ino, cf->pos, buf, (uint32_t)n);
-        }
-        vfs_node_unlock(&file);
-        vfs_write_unlock(&file);
-        if (n >= 0 && (uint32_t)n != len) {
-            n = -ENOSPC;
-        }
-        if (n < 0) {
-            core_cut(cf, n);
-            return n;
+        while (done < len) {
+            n = core_piece(cf, (const char *)buf + done, len - done, cf->pos + done, &barred);
+            if (n > 0) {
+                done += (uint32_t)n;
+                since = 0;
+            } else if (barred) {
+                return n;
+            } else if (n != -ENOMEM || !core_ask_again(&since)) {
+                n = n == 0 ? -ENOSPC : n;
+                core_cut(cf, n);
+                return n;
+            }
         }
         cf->end = cf->pos + len;
         cf->written += len;
     }
     cf->pos += len;
     return 0;
+}
+
+/** Make the core file at the path `path`, whatever had the name unlinked
+ * first: its descriptor, or a negative errno. One that finds no memory waits
+ * and begins again with the unlink (`core_ask_again`), since the name may have
+ * been made before the refusal. */
+static int32_t core_file_open(char *path)
+{
+    uint64_t since = 0;
+    int32_t fd;
+
+    do {
+        fd = do_unlink(path);
+        if (fd != -ENOMEM) {
+            fd = do_open(path_name(path), 1 /* O_WRONLY */ | O_CREAT | O_EXCL | O_NOFOLLOW, 0600,
+                         NULL);
+        }
+    } while (fd == -ENOMEM && core_ask_again(&since));
+    return fd;
+}
+
+/** A path buffer for the core file's name, waited for (`core_ask_again`), or
+ * NULL. */
+static char *core_path(void)
+{
+    uint64_t since = 0;
+    char *path;
+
+    do {
+        path = path_buf_get();
+    } while (!path && core_ask_again(&since));
+    return path;
 }
 
 /**
@@ -22049,7 +22099,7 @@ int32_t fs_core_file(int signo, unsigned long limit)
     fd_entry_t *entry;
     uint32_t notes_size;
     uint8_t *notes = core_notes(signo, &notes_size);
-    char *path = path_buf_get();
+    char *path = notes ? core_path() : NULL;
     int32_t fd = -ENOMEM;
     int32_t rc;
     int len, outside;
@@ -22066,8 +22116,7 @@ int32_t fs_core_file(int signo, unsigned long limit)
         fd = len;
         goto out;
     }
-    (void)do_unlink(path);
-    fd = do_open(path_name(path), 1 /* O_WRONLY */ | O_CREAT | O_EXCL | O_NOFOLLOW, 0600, NULL);
+    fd = core_file_open(path);
 out:
     path_buf_put(path);
     if (fd < 0) {

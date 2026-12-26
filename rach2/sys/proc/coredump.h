@@ -25,7 +25,8 @@ typedef int32_t (*core_write_fn)(void *ctx, const void *buf, uint32_t len);
  * for them, so that none runs in user mode on another processor while its
  * registers are copied or its memory written; an execve of one of them that
  * waits for this thread to end ends the wait instead. `*size` gets its
- * bytes; NULL when the heap has no room or the size would not fit in 32 bits.
+ * bytes; NULL when a wait finds no memory (`core_ask_again`) or the size would
+ * not fit in 32 bits.
  */
 uint8_t *core_notes(int signo, uint32_t *size);
 
@@ -41,6 +42,16 @@ void core_park(void);
 /** Let the parked threads of the current process go on to their end, once
  * its core is written or given up. */
 void core_release(void);
+
+/**
+ * Whether a step of the dump that was refused memory is to be done again: 1
+ * once reclaim has had a turn, as Linux's allocator reclaims before it fails,
+ * and 0 when the dump is to stop, by `mem_core_wait`, whose `since` this is, 0
+ * before the step's first refusal. The process does not come back to a call
+ * that could run again, so each step of its dump waits by itself. Takes the
+ * marks of the refusal off the thread. With no lock held. May sleep.
+ */
+int core_ask_again(uint64_t *since);
 
 /** The bytes a note of `descsz` bytes takes, its name "CORE" or "LINUX"
  * padded to eight bytes and its description to a word. */
@@ -58,7 +69,8 @@ void core_note_put(uint8_t **p, const char *name, uint32_t type, const void *des
  * a file the process never touched is read from the file; the zeros of a
  * page of anonymous memory it never touched are a hole, which does not
  * count toward the limit. 0, or a negative errno: -EFBIG at the limit,
- * -ENOMEM, or the writer's.
+ * -ENOMEM once a wait found no memory for a page (`core_ask_again`), or the
+ * writer's.
  *
  * The other threads are parked or ended, since `core_notes` waited for them.
  * The regions are taken once, and the program headers and the pages follow

@@ -4046,16 +4046,23 @@ int mem_page_wait(void)
     return frames_wait(1, NULL);
 }
 
-/** Give reclaim a turn and wait a tick before the current process asks again
- * for memory: 1, or 0 once it is ending or its time is over (`ask_over`). */
-static int ask_turn(uint64_t *since)
+/** Give reclaim a turn and wait a tick: 1, or 0 once the time of the call that
+ * asks again is over (`ask_over`). */
+static int timed_turn(uint64_t *since)
 {
-    if (call_wait_ended() || ask_over(since)) {
+    if (ask_over(since)) {
         return 0;
     }
     mem_balance();
     reclaim_throttle(THROTTLE_TICKS, 1);
     return 1;
+}
+
+/** `timed_turn` before the current process asks again for memory, 0 once it is
+ * ending. */
+static int ask_turn(uint64_t *since)
+{
+    return !call_wait_ended() && timed_turn(since);
 }
 
 int mem_call_wait(uint64_t *since)
@@ -4071,4 +4078,12 @@ int mem_call_wait(uint64_t *since)
 int mem_ask_again(uint64_t *since)
 {
     return current_proc && !current_proc->call_refused && ask_turn(since);
+}
+
+int mem_core_wait(uint64_t *since)
+{
+    const process_t *p = current_proc;
+
+    return !(p->sig_pending & KSIG_BIT(SIGKILL)) && !(p->mm && p->mm->oom_victim) &&
+           timed_turn(since);
 }

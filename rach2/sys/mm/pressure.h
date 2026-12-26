@@ -186,6 +186,15 @@ int mem_call_wait(uint64_t *since);
  */
 int mem_ask_again(uint64_t *since);
 
+/**
+ * `mem_ask_again` for the core file of the current process, whatever refused
+ * it: the process is ending while it writes the file, at which the other waits
+ * give up. 0 once a SIGKILL is pending for the thread or the process is a
+ * victim, which end the dump, and once four seconds have passed since the
+ * request's first refusal. With no lock held that reclaim takes. May sleep.
+ */
+int mem_core_wait(uint64_t *since);
+
 /** Have the group of the calling process, a call of which was just refused a
  * page for the file cache, give pages back when it is at its memory.max: 1
  * when it has room now, and the caller asks again, 0 when it is not at its
