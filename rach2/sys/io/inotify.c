@@ -82,6 +82,18 @@ struct event {
     uint32_t len;
 };
 
+/* The events kept for a heap that has no room, and the bytes of the longest
+ * name with its padding. An event is made under `watch_lock`, often with a
+ * file's lock held, so its maker cannot wait for reclaim, as Linux's does
+ * (GFP_KERNEL_ACCOUNT, fs/notify/inotify/inotify_fsnotify.c:96 of 6.18). */
+#define EVENT_SPARES     64u
+#define EVENT_NAME_BYTES ((VFS_NAME_MAX + EVENT_HEAD) & ~(EVENT_HEAD - 1u))
+
+struct event_spare {
+    struct event ev;
+    char name[EVENT_NAME_BYTES];
+};
+
 struct inotify {
     struct anon_obj anon;
     struct inotify *next;  /* the list of every instance, for the limits */
@@ -109,6 +121,12 @@ struct inotify {
  * (fs/notify/mark.c:21-45); ours are few enough to share one.
  */
 static struct spinlock watch_lock = SPINLOCK_INIT_NAMED("inotify");
+
+/* The spare events: the first `spares_begun` have been used, and of those the
+ * ones not queued are on the list `spares_free`. Under `watch_lock`. */
+static struct event_spare spares[EVENT_SPARES];
+static struct event *spares_free;
+static uint32_t spares_begun;
 
 int inotify_watches;
 static struct watch *by_file[WATCH_SLOTS];
@@ -243,6 +261,45 @@ static void free_watch(struct watch *w)
     kfree(w);
 }
 
+/** Memory for an event with `len` bytes of name: from the heap, or when that
+ * has no room one of `spares`; NULL when those are all queued. Under
+ * `watch_lock`. */
+static struct event *event_new(uint32_t len)
+{
+    struct event *ev = kmalloc(sizeof(*ev) + len);
+
+    if (!ev && len <= EVENT_NAME_BYTES) {
+        ev = spares_free;
+        if (ev) {
+            spares_free = ev->next;
+        } else if (spares_begun < EVENT_SPARES) {
+            ev = &spares[spares_begun++].ev;
+        }
+    }
+    return ev;
+}
+
+/** Give back the memory of `ev`, an event of `in` off the queue: to the heap,
+ * or to `spares`; the overflow event stays where it is. Without
+ * `watch_lock`. */
+static void event_free(struct inotify *in, struct event *ev)
+{
+    uintptr_t at = (uintptr_t)ev;
+    uint32_t flags;
+
+    if (ev == &in->overflow) {
+        return;
+    }
+    if (at < (uintptr_t)spares || at >= (uintptr_t)(spares + EVENT_SPARES)) {
+        kfree(ev);
+        return;
+    }
+    flags = spin_lock_irqsave(&watch_lock);
+    ev->next = spares_free;
+    spares_free = ev;
+    spin_unlock_irqrestore(&watch_lock, flags);
+}
+
 /** Put `ev` at the tail of the queue of `in` and wake its readers. */
 static void append(struct inotify *in, struct event *ev)
 {
@@ -285,8 +342,9 @@ static int same_name(const char *a, const char *b)
 /**
  * Queue an event on `in`. One the same as the last one queued and not yet
  * read is dropped, as Linux merges it, so a file written a thousand times
- * between two reads is one IN_MODIFY. A full queue, or a heap with no room,
- * loses the event, and the reader is told by one IN_Q_OVERFLOW.
+ * between two reads is one IN_MODIFY. A full queue, or a heap with no room once
+ * the spare events are queued too, loses the event, and the reader is told by
+ * one IN_Q_OVERFLOW.
  */
 static void queue_event(struct inotify *in, int32_t wd, uint32_t mask, uint32_t cookie,
                         const char *name)
@@ -304,7 +362,7 @@ static void queue_event(struct inotify *in, int32_t wd, uint32_t mask, uint32_t 
         queue_overflow(in);
         return;
     }
-    ev = kmalloc(sizeof(*ev) + len);
+    ev = event_new(len);
     if (!ev) {
         queue_overflow(in);
         return;
@@ -808,9 +866,7 @@ static int32_t inotify_read(fd_entry_t *e, char __user *buf, uint32_t count)
         failed = copy_to_user((void __user *)(buf + done), head, EVENT_HEAD) != 0 ||
                  (head[3] &&
                   copy_to_user((void __user *)(buf + done + EVENT_HEAD), ev + 1, head[3]) != 0);
-        if (ev != &in->overflow) {
-            kfree(ev);
-        }
+        event_free(in, ev);
         if (failed) {
             return done ? (int32_t)done : -EFAULT;
         }
@@ -897,9 +953,7 @@ static void inotify_close(fd_entry_t *e)
         struct event *ev = in->head;
 
         in->head = ev->next;
-        if (ev != &in->overflow) {
-            kfree(ev);
-        }
+        event_free(in, ev);
         if (++done % CLOSE_BATCH == 0) {
             sched_give_way();
         }
