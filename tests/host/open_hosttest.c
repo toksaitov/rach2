@@ -1305,6 +1305,18 @@ int filecache_keeps(const struct fd_entry *e)
     return 0;
 }
 
+/** Frames enough for the file page cache to be asked first. */
+size_t frame_free_count(void)
+{
+    return 2;
+}
+
+/** The high mark, below those frames. */
+size_t mem_wmark_high(void)
+{
+    return 1;
+}
+
 /** Not reached, since no file's pages are kept. */
 int filecache_fault(const struct fd_entry *e, uint32_t pgoff, uint32_t start, uint32_t count,
                     uint32_t have)

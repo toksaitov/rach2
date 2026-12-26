@@ -57,8 +57,17 @@
  * another fault brings first is used, and the frame read into goes back. A
  * second fault of the page waits for the first one's read, once, and reads for
  * itself when that brought nothing. A page that changes at each read is read
- * under the lock at the third. No note and no frame is left over. With
- * --unlocked-only these rows run alone.
+ * under the lock at the third. No note and no frame is left over.
+ *
+ * While memory is short, or for a file stored into, the fault reads a run of
+ * pages round its own first, each into a frame of its own: 16 before it at the
+ * most, up to the next page in memory or being read, as far as there are
+ * frames, and the page alone once the file has missed often. A page of the run
+ * that was written, cut off or brought by another meanwhile, or that the disk
+ * could not give, is left out, and the others join the file's pages, with zeros
+ * past the file's end; the fault's own is then read by itself. The model's file
+ * of one page refuses such a run, so that its rows read the page by itself.
+ * With --unlocked-only these rows and those before run alone.
  *
  * A record writes through a handle of its own, opened on the base mount at
  * its first writable shared mapping, and a dirty page keeps the record and
@@ -255,6 +264,68 @@ static uint8_t other_bytes[PAGE_SIZE];
 static int frames_out, frames_refused, maps_refused;
 static uintptr_t frame_freed;
 
+/* The free frames, which the rows of a run move, and the marks above them. */
+static size_t model_free = 1000;
+#define MODEL_MIN  ((size_t)100)
+#define MODEL_HIGH ((size_t)200)
+
+/** The free frames of the model. */
+size_t frame_free_count(void)
+{
+    return model_free;
+}
+
+/** The min mark. */
+size_t mem_wmark_min(void)
+{
+    return MODEL_MIN;
+}
+
+/** The high mark. */
+size_t mem_wmark_high(void)
+{
+    return MODEL_HIGH;
+}
+
+/* The file of the rows of a run, while `many` is set, which has a frame for
+ * each page: the byte each page of the file is full of on the disk, the frame
+ * in the file's pages, 0 for none, and the frames, with their bytes and the
+ * references of each. */
+#define MANY_PAGES  48u
+#define MANY_FRAMES 64u
+#define MANY_BASE   ((uintptr_t)0x100000u)
+static int many;
+static uint8_t many_file[MANY_PAGES];
+static uintptr_t many_page[MANY_PAGES];
+static uint8_t many_bytes[MANY_FRAMES][PAGE_SIZE];
+static int many_refs[MANY_FRAMES];
+
+/** The place of `phys` among the frames of that file. */
+static uint32_t many_at(uintptr_t phys)
+{
+    uint32_t i = (uint32_t)((phys - MANY_BASE) / PAGE_SIZE);
+
+    check(phys >= MANY_BASE && i < MANY_FRAMES, "a frame of the run's rows is one of theirs");
+    return i < MANY_FRAMES ? i : 0;
+}
+
+/** A free frame of that file's, full of bytes that nobody wrote. */
+static uintptr_t many_alloc(void)
+{
+    uint32_t i;
+
+    for (i = 0; i < MANY_FRAMES && many_refs[i] != 0; i++) {
+    }
+    check(i < MANY_FRAMES, "the rows of a run have a frame left");
+    if (i == MANY_FRAMES) {
+        return 0;
+    }
+    many_refs[i] = 1;
+    model_free--;
+    k_memset(many_bytes[i], 0xEE, PAGE_SIZE);
+    return MANY_BASE + (uintptr_t)i * PAGE_SIZE;
+}
+
 /** MODEL_FRAME, or 0 while `frames_refused` lasts. */
 uintptr_t alloc_user_frame(void)
 {
@@ -263,12 +334,15 @@ uintptr_t alloc_user_frame(void)
         return 0;
     }
     frames_out++;
-    return MODEL_FRAME;
+    return many ? many_alloc() : MODEL_FRAME;
 }
 
 /** The bytes of a model frame, or NULL for no such frame. */
 static uint8_t *frame_bytes(uintptr_t phys)
 {
+    if (many) {
+        return many_bytes[many_at(phys)];
+    }
     return phys == MODEL_FRAME ? model_bytes : phys == MODEL_OTHER ? other_bytes : NULL;
 }
 
@@ -470,9 +544,11 @@ int vfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 uintptr_t shmem_resident(struct shmem *sh, uint32_t pgoff)
 {
     (void)sh;
-    (void)pgoff;
     lookups++;
     lookups_locked += file_locked > 0;
+    if (many) {
+        return pgoff < MANY_PAGES ? many_page[pgoff] : 0;
+    }
     return model_page;
 }
 
@@ -537,26 +613,42 @@ int shmem_punch(struct shmem *sh, uint64_t off, uint64_t len)
     return 0;
 }
 
-/** Add `phys` to the file's pages, counted with the locks held. */
-uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
+/** Add `phys` to the file's pages, counted with the locks held; its reference
+ * becomes the file's. */
+static uintptr_t model_adopt(uint32_t pgoff, uintptr_t phys)
 {
-    (void)sh;
-    (void)pgoff;
     adopts++;
     adopts_file += file_locked > 0;
+    if (many) {
+        check(pgoff < MANY_PAGES && !many_page[pgoff], "a page joins the file's where none is");
+        many_page[pgoff % MANY_PAGES] = phys;
+        return phys;
+    }
     model_page = phys;
     return phys;
 }
 
-/** `shmem_adopt` of each frame of `phys` that `which` names, in one run. */
+/** `model_adopt` of a frame that keeps a mapping's reference beside the
+ * file's. */
+uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
+{
+    (void)sh;
+    if (many) {
+        many_refs[many_at(phys)]++;
+    }
+    return model_adopt(pgoff, phys);
+}
+
+/** `model_adopt` of each frame of `phys` that `which` names, in one run. */
 uint32_t shmem_adopt_run(struct shmem *sh, uint32_t first, uint32_t which, uintptr_t *phys)
 {
     uint32_t i;
 
+    (void)sh;
     adopt_runs++;
     for (i = 0; i < 32u && which >> i != 0; i++) {
         if (which & (1u << i)) {
-            phys[i] = shmem_adopt(sh, first + i, phys[i]);
+            phys[i] = model_adopt(first + i, phys[i]);
         }
     }
     return which;
@@ -565,8 +657,10 @@ uint32_t shmem_adopt_run(struct shmem *sh, uint32_t first, uint32_t which, uintp
 /** Count a reference. */
 void frame_ref(uintptr_t phys)
 {
-    (void)phys;
     refs++;
+    if (many) {
+        many_refs[many_at(phys)]++;
+    }
 }
 
 /** `frame_ref` of each frame of `phys` that `which` names. */
@@ -634,19 +728,83 @@ int32_t fs_read_at(fd_entry_t *e, void *buf, uint32_t count, uint64_t off)
     int failed = read_fails > 0;
 
     (void)e;
-    (void)off;
     if (failed) {
         read_fails--;
     } else {
         reads++;
         reads_locked += file_locked > 0;
-        k_memset(buf, read_byte, count);
+        k_memset(buf, many ? many_file[off / PAGE_SIZE] : read_byte, count);
     }
     if (hook) {
         model_read_hook = NULL;
         hook();
     }
     return failed ? -EIO : (int32_t)count;
+}
+
+/* The runs asked of the file system, the last one's first page and its pages;
+ * the pages of it to start, the pages of the file whose read fails, a bit each,
+ * and the error of the call; and the answers still to come when the reader
+ * begins to wait, `run_late` set. */
+static int runs, run_late;
+static uint32_t run_first, run_count, run_starts;
+static uint64_t run_fails;
+static int32_t run_error;
+static struct {
+    struct block_frames_done done;
+    const uintptr_t *frames;
+    uint32_t first, count;
+} run_owes;
+
+/** Answer for the pages that `run_owes` names, one at a time. */
+static void run_answer(void)
+{
+    uint32_t i, count = run_owes.count;
+
+    run_owes.count = 0;
+    for (i = 0; i < count; i++) {
+        run_owes.done.fn(run_owes.done.arg, run_owes.done.index + i, run_owes.frames + i, 1,
+                         run_fails >> (run_owes.first + i) & 1u ? -EIO : 0);
+    }
+}
+
+/** Read a run of pages into the frames of the fault: the device's bytes, also
+ * past the file's end, then what another party does meanwhile, and the answers,
+ * now or at the reader's wait. The file of one page has no such read, so that
+ * its rows read the page by itself. */
+int32_t vfs_read_frames(struct vfs_mount *mnt, void *handle, uint32_t first, uint32_t count,
+                        const uintptr_t *frames, const struct block_frames_done *done)
+{
+    void (*hook)(void) = model_read_hook;
+    uint32_t i, started = count < run_starts ? count : run_starts;
+
+    (void)mnt;
+    (void)handle;
+    check(file_locked == 0, "a run is read with the file's lock let go");
+    if (!many) {
+        return -ENOSYS;
+    }
+    runs++;
+    run_first = first;
+    run_count = count;
+    if (run_error) {
+        return run_error;
+    }
+    for (i = 0; i < started; i++) {
+        k_memset(frame_bytes(frames[i]), many_file[first + i], PAGE_SIZE);
+    }
+    if (hook) {
+        model_read_hook = NULL;
+        hook();
+    }
+    run_owes.done = *done;
+    run_owes.frames = frames;
+    run_owes.first = first;
+    run_owes.count = started;
+    if (!run_late) {
+        run_answer();
+    }
+    return (int32_t)started;
 }
 
 /* The page cache's count of the file's changes, and the count with which it was
@@ -759,12 +917,20 @@ static int read_waits, read_wakes;
 static void (*model_wait_hook)(void);
 
 /** Count a wait for another's read, which no lock of a file may be held for,
- * and run the other fault. */
+ * and run the other fault; or give a reader of a run the answers it waits
+ * for. */
 int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 {
     void (*hook)(void) = model_wait_hook;
 
     (void)wq;
+    if (cond == disk_run_ended) {
+        check(file_locked == 0, "a fault waits for its run with the file's lock let go");
+        check(run_owes.count == 0 || cond(arg) == 0, "as long as an answer is to come");
+        run_answer();
+        check(cond(arg) != 0, "and until each page was answered for");
+        return 0;
+    }
     read_waits++;
     check(file_locked == 0, "a fault waits for another's read with the file's lock let go");
     check(cond(arg) == 0, "while that read goes on");
@@ -776,11 +942,12 @@ int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
     return 0;
 }
 
-/** Count a wake of who waits for a read. */
+/** Count a wake of who waits for a read, which its end makes under the file's
+ * lock; a run's last answer wakes its reader without. */
 void wq_wake_all(wait_queue_t *wq)
 {
     (void)wq;
-    read_wakes++;
+    read_wakes += file_locked > 0;
 }
 
 /* Whether the cache keeps the model file, so that a fault has it read a
@@ -857,6 +1024,16 @@ size_t copy_to_buffer(void *dst, const void *src, size_t n, int fault)
 /** Take a frame back. */
 void free_frame(uintptr_t phys)
 {
+    uint32_t i;
+
+    if (many) {
+        i = many_at(phys);
+        check(many_refs[i] > 0, "a reference is there before it is dropped");
+        if (--many_refs[i] != 0) {
+            return;
+        }
+        model_free++;
+    }
     frames_out--;
     frame_freed = phys;
 }
@@ -1145,6 +1322,8 @@ static struct vm_file *unmapped_in_cut;
  * table's size after its unmap, which may sleep. */
 int shmem_truncate(struct shmem *sh, uint64_t size)
 {
+    uint32_t i;
+
     if (unmapped_in_cut) {
         unmapped_in_cut->release(unmapped_in_cut);
         unmapped_in_cut = NULL;
@@ -1152,6 +1331,12 @@ int shmem_truncate(struct shmem *sh, uint64_t size)
     sh->size = size;
     model_size = size;
     model_page = 0;
+    for (i = (uint32_t)((size + PAGE_SIZE - 1) / PAGE_SIZE); many && i < MANY_PAGES; i++) {
+        if (many_page[i]) {
+            free_frame(many_page[i]);
+            many_page[i] = 0;
+        }
+    }
     return 0;
 }
 
@@ -2165,7 +2350,7 @@ static void unlocked_change_rows(void)
           "a page the cache cannot bring is read once with the file's lock let go");
     check(met_notes, "with a note of the read on the file's record");
     check(met_try && !read_map->ds->wanted, "and reclaim's try of the lock takes it meanwhile");
-    check(read_wakes == 1, "the read's end wakes who waits for it");
+    check(read_wakes == 2, "the end of each read wakes who waits, that of a run refused too");
     check(read_once(1, write_in, &phys) == 1 && read_again(2, 0x77),
           "a page written during its read is read again");
     check(given_epoch == model_epoch, "and the cache given it with the count after the write");
@@ -2256,7 +2441,7 @@ static void unlocked_failure_rows(void)
     uintptr_t phys;
 
     read_fails = 1;
-    check(read_once(1, NULL, &phys) == -EIO && phys == 0 && reads == 0 && read_wakes == 1 &&
+    check(read_once(1, NULL, &phys) == -EIO && phys == 0 && reads == 0 && read_wakes == 2 &&
               frame_freed == MODEL_FRAME && adopts == 0 && read_left_nothing(),
           "a read that fails gives its error, wakes who waits and leaves nothing");
     read_fails = 1;
@@ -2288,9 +2473,322 @@ static void unlocked_store_rows(void)
           "a page of such a file is read with the lock let go, and the cache gets a copy");
 }
 
+/* ---- a fault's read of a run of pages into frames of its own ---- */
+
+/* The bytes the last page of the run's file has. */
+#define MANY_TAIL 100u
+/* The page the rows of a run fault. */
+#define RUN_PAGE  20u
+
+/** Set up the file of `pages` pages with those from `from` to `to - 1` in
+ * memory, memory short, and nothing that goes wrong. */
+static void run_file(uint32_t pages, uint32_t from, uint32_t to)
+{
+    uint32_t i;
+
+    k_memset(many_page, 0, sizeof(many_page));
+    k_memset(many_refs, 0, sizeof(many_refs));
+    for (i = 0; i < MANY_PAGES; i++) {
+        many_file[i] = (uint8_t)(i + 1u);
+    }
+    model_free = MODEL_HIGH - 1u;
+    for (i = from; i < to; i++) {
+        many_page[i] = many_alloc();
+        k_memset(many_bytes[many_at(many_page[i])], many_file[i],
+                 i == pages - 1u ? MANY_TAIL : PAGE_SIZE);
+        k_memset(many_bytes[many_at(many_page[i])] + MANY_TAIL, i == pages - 1u ? 0 : many_file[i],
+                 PAGE_SIZE - MANY_TAIL);
+    }
+    model_size = (uint64_t)(pages - 1u) * PAGE_SIZE + MANY_TAIL;
+    model_free = MODEL_HIGH - 1u;
+    run_starts = MANY_PAGES;
+    run_fails = 0;
+    run_error = 0;
+    run_late = 0;
+    cache_has = 0;
+    read_map->ds->misses = 0;
+}
+
+/** Fault page `pgoff` of that file with `hook` run in the middle of the
+ * fault's first read, a run's or a page's; the share's answer, with the frame
+ * in `*phys`. */
+static int run_once(uint32_t pgoff, void (*hook)(void), uintptr_t *phys)
+{
+    runs = 0;
+    run_first = run_count = 0;
+    frame_freed = 0;
+    read_waits = read_wakes = cache_stores = cache_keeps = 0;
+    read_page = pgoff;
+    model_read_hook = hook;
+    model_cached = 0;
+    model_fault = fault_fails;
+    cache_faults = reads = reads_locked = adopts = adopts_file = 0;
+    *phys = 0;
+    return read_map->vf.share(&read_map->vf, pgoff, phys);
+}
+
+/** Whether the file has exactly the pages `from` to `to - 1` in memory, less
+ * `without` when that is one of them, each with its own bytes, zeros past the
+ * file's end and one reference, and the page in `phys`, if any, one more; no
+ * other frame is held, and no note or lock is left. */
+static int run_has(uint32_t from, uint32_t to, uint32_t without, uintptr_t phys)
+{
+    uint32_t i, at, held = 0, pages = 0, last = (uint32_t)(model_size / PAGE_SIZE);
+    int ok = !read_map->ds->reads && file_locked == 0 && !model_read_hook && !model_wait_hook;
+    const uint8_t *b;
+
+    for (i = 0; i < MANY_PAGES; i++) {
+        if ((many_page[i] != 0) != (i >= from && i < to && i != without)) {
+            ok = 0;
+        }
+        if (!many_page[i]) {
+            continue;
+        }
+        pages++;
+        at = many_at(many_page[i]);
+        b = many_bytes[at];
+        ok = ok && many_refs[at] == 1 + (many_page[i] == phys) && b[0] == many_file[i] &&
+             b[MANY_TAIL - 1u] == many_file[i] &&
+             b[PAGE_SIZE - 1] == (i == last ? 0 : many_file[i]) &&
+             b[MANY_TAIL] == (i == last ? 0 : many_file[i]);
+    }
+    for (i = 0; i < MANY_FRAMES; i++) {
+        held += many_refs[i] != 0;
+    }
+    return ok && held == pages;
+}
+
+/** Whether the fault read one run, of the pages `from` to `to - 1`. */
+static int run_was(uint32_t from, uint32_t to)
+{
+    return runs == 1 && run_first == from && run_count == to - from;
+}
+
+/** The pages of a run. */
+static void run_window_rows(void)
+{
+    uintptr_t phys;
+
+    run_file(MANY_PAGES, 0, 0);
+    check(run_once(RUN_PAGE, look_on, &phys) == 1 && phys == many_page[RUN_PAGE] && phys != 0,
+          "while memory is short a fault reads its page into a frame of its own");
+    check(run_was(4, 36) && cache_faults == 0 && reads == 0,
+          "with those round it, 16 before it and 32 in all, in one read past the cache");
+    check(run_has(4, 36, MANY_PAGES, phys) && adopts_file == 32,
+          "each of which joins the file's pages under its lock");
+    check(cache_stores == 32 && cache_keeps == 32, "and the cache's");
+    check(met_try, "reclaim's try of the file's lock takes it during the read");
+    run_file(MANY_PAGES, 0, RUN_PAGE);
+    check(run_once(RUN_PAGE, NULL, &phys) == 1 && run_was(RUN_PAGE, MANY_PAGES) &&
+              run_has(0, MANY_PAGES, MANY_PAGES, phys),
+          "a stream, whose last pages are in memory, reads ahead, and zeros past the end");
+    run_file(MANY_PAGES, 26, 27);
+    check(run_once(RUN_PAGE, NULL, &phys) == 1 && run_was(4, 26) &&
+              run_has(4, 27, MANY_PAGES, phys),
+          "a run ends in front of a page in memory");
+    run_file(MANY_PAGES, 0, 0);
+    other_reads(26, NULL);
+    check(run_once(RUN_PAGE, NULL, &phys) == 1 && run_was(4, 26) && read_waits == 0,
+          "and in front of one that another fault reads");
+    disk_read_end(read_map->ds, &other_read);
+    run_file(MANY_PAGES, 0, 0);
+    read_map->ds->misses = DISK_LOTS_MISSED;
+    check(run_once(RUN_PAGE, NULL, &phys) == 1 && run_was(RUN_PAGE, RUN_PAGE + 1u) &&
+              run_has(RUN_PAGE, RUN_PAGE + 1u, MANY_PAGES, phys),
+          "a file that has missed often is read a page at a time");
+    run_file(MANY_PAGES, 0, RUN_PAGE);
+    model_free = MODEL_HIGH;
+    check(run_once(RUN_PAGE, NULL, &phys) == 1 && cache_faults == 1 && runs == 1,
+          "with memory at the high mark the cache is asked for the page first");
+}
+
+/** The runs that get too few frames, or none. */
+static void run_frame_rows(void)
+{
+    uintptr_t phys;
+
+    run_file(MANY_PAGES, 0, 0);
+    model_free = MODEL_MIN - DISK_AROUND + 5u;
+    check(run_once(RUN_PAGE, NULL, &phys) == 1 && run_was(RUN_PAGE, RUN_PAGE + 5u) &&
+              run_has(RUN_PAGE, RUN_PAGE + 5u, MANY_PAGES, phys),
+          "a run takes the free frames to a batch below the min mark, first for the pages behind");
+    run_file(MANY_PAGES, RUN_PAGE + 2u, MANY_PAGES);
+    model_free = MODEL_MIN - DISK_AROUND + 5u;
+    check(run_once(RUN_PAGE, NULL, &phys) == 1 && run_was(RUN_PAGE - 3u, RUN_PAGE + 2u) &&
+              run_has(RUN_PAGE - 3u, MANY_PAGES, MANY_PAGES, phys),
+          "and then for those before");
+    run_file(MANY_PAGES, 0, 0);
+    model_free = 1;
+    check(run_once(RUN_PAGE, NULL, &phys) == 1 && run_was(RUN_PAGE, RUN_PAGE + 1u),
+          "the last frame of all goes to the fault's page");
+    run_file(MANY_PAGES, 0, 0);
+    frames_refused = 1;
+    check(run_once(RUN_PAGE, NULL, &phys) == -ENOMEM && phys == 0 && runs == 0 &&
+              run_has(0, 0, 0, 0),
+          "and without one the fault says so, for its handler to make room");
+}
+
+/** A write of page 22 of the run's file, or of the fault's. */
+static void run_writes(uint32_t page)
+{
+    many_file[page] = 0x77;
+    other_writes((uint64_t)page * PAGE_SIZE, PAGE_SIZE);
+}
+
+/** A write of a page of the run beside the fault's. */
+static void run_write_beside(void)
+{
+    run_writes(22);
+}
+
+/** A write of the fault's own page. */
+static void run_write_own(void)
+{
+    run_writes(RUN_PAGE);
+}
+
+/** A truncation at page 22. */
+static void run_cut_beside(void)
+{
+    other_cuts(22u * PAGE_SIZE, 0);
+}
+
+/** A truncation in front of the fault's page. */
+static void run_cut_own(void)
+{
+    other_cuts((uint64_t)RUN_PAGE * PAGE_SIZE, 0);
+}
+
+/** A fault that may not let the lock go brings a page of the run. */
+static void run_bring_beside(void)
+{
+    other_locks();
+    many_page[22] = many_alloc();
+    k_memset(many_bytes[many_at(many_page[22])], many_file[22], PAGE_SIZE);
+    vfs_node_unlock(&read_map->file);
+}
+
+/** A writable shared mapping is made of the file. */
+static void run_maps(void)
+{
+    other_maps();
+}
+
+/** What comes in the middle of a run. */
+static void run_race_rows(void)
+{
+    uintptr_t phys;
+
+    run_file(MANY_PAGES, 0, 0);
+    check(run_once(RUN_PAGE, run_write_beside, &phys) == 1 && run_was(4, 36) && reads == 0 &&
+              run_has(4, 36, 22, phys),
+          "a page of the run written meanwhile is left out, and the others are used");
+    free_frame(phys);
+    check(run_once(22, NULL, &phys) == 1 && run_was(22, 23) && run_has(4, 36, MANY_PAGES, phys),
+          "and the next fault of it reads what was written");
+    run_file(MANY_PAGES, 0, 0);
+    check(run_once(RUN_PAGE, run_write_own, &phys) == 1 && runs == 1 && reads == 1 &&
+              reads_locked == 0 && run_has(4, 36, MANY_PAGES, phys),
+          "the fault's own page is then read again by itself, with the lock let go");
+    run_file(MANY_PAGES, 0, 0);
+    check(run_once(RUN_PAGE, run_cut_beside, &phys) == 1 && reads == 0 &&
+              run_has(4, 22, MANY_PAGES, phys),
+          "a cut inside the run leaves out the pages behind it");
+    run_file(MANY_PAGES, 0, 0);
+    check(run_once(RUN_PAGE, run_cut_own, &phys) == -ENXIO && phys == 0 && reads == 0 &&
+              run_has(4, RUN_PAGE, MANY_PAGES, 0),
+          "and one in front of the fault's page gives the end of the file");
+    run_file(MANY_PAGES, 0, 0);
+    check(run_once(RUN_PAGE, run_bring_beside, &phys) == 1 && reads == 0 && adopts == 31 &&
+              run_has(4, 36, MANY_PAGES, phys),
+          "a page another fault brought meanwhile stays, and the run's frame of it goes back");
+    run_file(MANY_PAGES, 0, 0);
+    other_reads(RUN_PAGE - 2u, other_fails);
+    other_read.count = 8;
+    check(run_once(RUN_PAGE, NULL, &phys) == 1 && read_waits == 1 && run_was(4, 36),
+          "a fault of a page inside another's run waits for that run");
+}
+
+/** The runs whose reads fail, and the answers that come late. */
+static void run_failure_rows(void)
+{
+    uintptr_t phys;
+
+    run_file(MANY_PAGES, 0, 0);
+    run_fails = (uint64_t)1 << 22;
+    check(run_once(RUN_PAGE, NULL, &phys) == 1 && reads == 0 && run_has(4, 36, 22, phys),
+          "a page of the run that cannot be read is left out, and the others are used");
+    run_file(MANY_PAGES, 0, 0);
+    run_fails = (uint64_t)1 << RUN_PAGE;
+    check(run_once(RUN_PAGE, NULL, &phys) == 1 && reads == 1 && run_has(4, 36, MANY_PAGES, phys),
+          "the fault's own is read once more by itself");
+    run_file(MANY_PAGES, 0, 0);
+    run_fails = (uint64_t)1 << RUN_PAGE;
+    read_fails = 1;
+    check(run_once(RUN_PAGE, NULL, &phys) == -EIO && phys == 0 && run_has(4, 36, RUN_PAGE, 0),
+          "whose error is the fault's");
+    run_file(MANY_PAGES, 0, 0);
+    run_starts = 18;
+    check(run_once(RUN_PAGE, NULL, &phys) == 1 && reads == 0 && run_has(4, 22, MANY_PAGES, phys),
+          "a run the disk took only the first pages of gives those");
+    run_file(MANY_PAGES, 0, 0);
+    run_error = -EIO;
+    check(run_once(RUN_PAGE, NULL, &phys) == 1 && runs == 1 && reads == 1 &&
+              run_has(RUN_PAGE, RUN_PAGE + 1u, MANY_PAGES, phys),
+          "one it took nothing of leaves the page to be read by itself");
+    run_file(MANY_PAGES, 0, 0);
+    run_late = 1;
+    check(run_once(RUN_PAGE, NULL, &phys) == 1 && reads == 0 && run_has(4, 36, MANY_PAGES, phys),
+          "a fault waits for the answers that come after the call");
+}
+
+/** The runs of a file that a writable shared mapping stores into, whose pages
+ * are not the cache's frames. */
+static void run_store_rows(void)
+{
+    uintptr_t phys;
+
+    run_file(MANY_PAGES, 0, 0);
+    check(run_once(RUN_PAGE, run_maps, &phys) == 1 && run_has(4, 36, MANY_PAGES, phys) &&
+              cache_stores == 0,
+          "a run that a writable shared mapping came upon gives the cache no frame");
+    run_file(MANY_PAGES, 0, 0);
+    check(run_once(RUN_PAGE, NULL, &phys) == 1 && run_was(4, 36) && cache_faults == 0 &&
+              cache_stores == 0 && run_has(4, 36, MANY_PAGES, phys),
+          "a file stored into is read so too, with no copy for the cache while memory is short");
+    run_file(MANY_PAGES, 0, 0);
+    model_free = 1000;
+    check(run_once(RUN_PAGE, NULL, &phys) == 1 && run_was(4, 36) && cache_faults == 0 &&
+              cache_stores == 32 && cache_keeps == 0 && run_has(4, 36, MANY_PAGES, phys),
+          "and with copies while it is not");
+    run_file(MANY_PAGES, 0, 0);
+    cache_has = 1u << RUN_PAGE;
+    check(run_once(RUN_PAGE, NULL, &phys) == 1 && runs == 0 && reads == 1,
+          "a page the cache has a copy of is not read with a run");
+    cache_has = 0;
+    read_map->ds->stores = 0;
+}
+
+/** A fault reads the pages round its own into frames of its own while the cache
+ * gets none (`disk_run_fetch`), through the mapping `read_map`. */
+static void run_rows(void)
+{
+    many = 1;
+    run_window_rows();
+    run_frame_rows();
+    run_race_rows();
+    run_failure_rows();
+    run_store_rows();
+    run_file(MANY_PAGES, 0, 0);
+    many = 0;
+    model_free = 1000;
+    model_size = 2 * PAGE_SIZE;
+    frames_out = 0;
+}
+
 /** A fault that has to read its page by itself does so with the file's lock let
  * go (`disk_page_fetch`), and meets every change of the page that may come
- * between. */
+ * between; and one that reads the pages round it too. */
 static void unlocked_rows(void)
 {
     static struct process faulting;
@@ -2326,6 +2824,7 @@ static void unlocked_rows(void)
             cache_keeps == 0 && given_epoch == model_epoch - 1u,
         "a page read while a writable shared mapping is made has a frame that is not the cache's");
     read_map->ds->stores = 0;
+    run_rows();
     s = filemap_disk_shared(&e);
     check(s != NULL, "a writable shared mapping is made");
     if (s) {
