@@ -161,7 +161,7 @@ int fuse_name_find(struct fuse_node *dir, const char *name, struct fuse_node **n
     if (!e) {
         return -EAGAIN;
     }
-    if (!fuse_fresh(e->until)) {
+    if (!fuse_fresh(e->until) || (e->node && e->node->stale)) {
         entry_free(fs, at);
         return -EAGAIN;
     }

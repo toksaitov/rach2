@@ -182,6 +182,14 @@ A name stays for the entry validity the daemon gives, and so does an
 absent name, a
 .Dv FUSE_LOOKUP
 answered with node 0; attributes stay for the attribute validity.
+An entry with the number of a file still in use, but another generation or
+type, is a new file; each call on the old one is then
+.Er EIO ,
+and only its
+.Dv FUSE_RELEASE
+and
+.Dv FUSE_FORGET
+still go to the daemon.
 The pages of a regular file stay until an open whose answer lacks
 .Dv FOPEN_KEEP_CACHE ,
 a change of the file's size, a change of its modification time under

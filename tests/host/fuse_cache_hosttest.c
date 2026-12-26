@@ -31,7 +31,10 @@
  * file, and by the close. A file with no name left is not kept for that: one
  * removed while it was open, by the last of its names, by the daemon or never
  * named. Nor does one whose identity the daemon gives to another file keep that
- * file out, or one whose RELEASE is still out at the unmount stay behind. A
+ * file out, or one whose RELEASE is still out at the unmount stay behind. When
+ * the daemon does so with a file or a directory still in use, the entry has a
+ * node of its own, and each use of the old one is EIO and asks the daemon
+ * nothing. A
  * LOOKUP that the last close of its file overtakes leaves the file no older
  * size, nor one that another LOOKUP overtakes too any older attributes, and no
  * GETATTR that the daemon took before a chmod or a link brings back those of
@@ -97,6 +100,11 @@ static int sb_errors;
  * a node. */
 static uint32_t links = 1, mode = 0644;
 static uint64_t generation;
+
+/* The references to the file's identity that FORGET gave back, and the requests
+ * for it that `fuse_call` has answered. */
+static uint64_t forgotten;
+static int asked;
 
 /* The attributes of the file that a GETATTR just before the last SETATTR or
  * LINK got, and the count of changes when it was sent. */
@@ -282,6 +290,7 @@ int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fus
     uint32_t taken[2] = {0, 0};
 
     (void)fc;
+    asked += node == FILE_ID;
     switch (op) {
     case FUSE_LOOKUP:
         k_memcpy(args->out, &entry, sizeof(entry));
@@ -399,12 +408,11 @@ int fuse_finish(struct fuse_conn *fc, struct fuse_request *request, const struct
     return len;
 }
 
-/** The daemon keeps no count of its nodes. */
+/** The daemon counts what comes back of its file. */
 int fuse_forget(struct fuse_conn *fc, uint64_t node, uint64_t count)
 {
     (void)fc;
-    (void)node;
-    (void)count;
+    forgotten += node == FILE_ID ? count : 0;
     return 0;
 }
 
@@ -1327,6 +1335,88 @@ static void refused_then_replaced(void)
     CHECK(file_gone(), "and each goes with its last hold");
 }
 
+/** The daemon gives the identity of a file still open here, with bytes to send
+ * and its name kept, to another file: each has a node, the new one is used and
+ * hears the daemon's notifications, and every use of the old one is EIO and
+ * reaches the daemon with nothing, where its bytes would go to the other file.
+ * An entry with attributes out of range changes nothing. */
+static void replaced_in_use(void)
+{
+    struct fuse_node *old, *later;
+    struct vfs_stat st;
+    void *found = NULL;
+
+    begin(1);
+    old = file;
+    fuse_put(&mnt, look_up(root, "f", FILE_ID, 60));
+    CHECK(fuse_wb_write(&writer, "xyz", 3, 0) == 3, "a write to a file");
+    forgotten = 0;
+    generation = 7;
+    serve_entry(FILE_ID, 0);
+    entry.attr.mtime_nsec = 1000000000u;
+    CHECK(fuse_lookup(&mnt, root, "g", &found) == -EIO && !old->stale && forgotten == 1,
+          "an entry out of range leaves the file its identity");
+    later = look_up(root, "g", FILE_ID, 0);
+    CHECK(later && later != old && later->generation == 7 && !later->dirty_count,
+          "another file of its identity has a node of its own");
+    CHECK(fuse_getattr(&mnt, later, &st) == 0 && fuse_node_find(&fs, FILE_ID) == later,
+          "which answers");
+    file = later;
+    invalidate();
+    file = old;
+    CHECK(!fuse_fresh(later->attr_until) && old->dirty_count == 1, "and hears the daemon");
+
+    asked = 0;
+    refusal = -EIO; /* the failure syncfs hears of, though no WRITE meets it */
+    CHECK(fuse_getattr(&mnt, old, &st) == -EIO, "a stat of the old one");
+    k_memset(&st, 0, sizeof(st));
+    CHECK(fuse_set_attrs(old, NULL, VFS_SET_SIZE, &st) == -EIO, "its truncation");
+    CHECK(fuse_link(&mnt, root, "h", old) == -EIO, "a link to it");
+    CHECK(fuse_writeback(old, &writer, 1) == -EIO && !old->dirty_count, "its write-back");
+    CHECK(fuse_wb_report(old) == -EIO, "which its close tells");
+    CHECK(fuse_wb_write(&writer, "xyz", 3, 0) == 3, "a write that was under way");
+    fuse_wb_release(&writer);
+    refusal = 0;
+    CHECK(!asked && all(served, 'c', FUSE_PAGE), "the daemon hears nothing of it");
+
+    found = look_up(root, "f", FILE_ID, 0);
+    CHECK(found == later, "its name, though its time is not over, is asked for again");
+    fuse_put(&mnt, found);
+    forgotten = 0;
+    fuse_put(&mnt, old);
+    CHECK(forgotten == 2 && !fs.kept, "it goes with its last hold, and what the daemon counts");
+    fuse_put(&mnt, later);
+    CHECK(forgotten == 4 && file_gone(), "and so does the other");
+    generation = 0;
+}
+
+/** The same of a directory, with a name kept in it, that is a file by now: it
+ * has no place left, gives its parent's hold back once, and has no names. */
+static void replaced_directory(void)
+{
+    unsigned int before = root->refs;
+    struct fuse_node *d = look_up(root, "d", DIR_ID, 60), *n;
+    char path[16];
+    void *found = NULL;
+
+    (void)look_up(d, "gone", 0, 60);
+    CHECK(fuse_path(&mnt, d, path, sizeof(path)) == 0, "a directory's path");
+    serve_entry(DIR_ID, 0);
+    entry.attr.mode = FUSE_MODE_REG | 0644u;
+    CHECK(fuse_lookup(&mnt, root, "f", &found) == 0 && found != d, "a file of its identity");
+    CHECK(fuse_path(&mnt, d, path, sizeof(path)) == -ENOENT, "leaves it no path");
+    CHECK(fuse_lookup(&mnt, d, "gone", (void **)&n) == -EIO &&
+              fuse_lookup(&mnt, d, "..", (void **)&n) == -EIO,
+          "nor names");
+    CHECK(fuse_unlink(&mnt, d, "gone") == -EIO && fuse_mkdir(&mnt, d, "new", 0700) == -EIO &&
+              fuse_rename(&mnt, root, "f", d, "f") == -EIO,
+          "nor takes any");
+    fuse_put(&mnt, d);
+    fuse_put(&mnt, found);
+    fuse_names_drop(&fs);
+    CHECK(root->refs == before && !fuse_node_find(&fs, DIR_ID), "and it goes with its last hold");
+}
+
 /** Another thread closes the file, whose bytes the daemon takes only then. */
 static void close_file(void)
 {
@@ -1603,6 +1693,8 @@ int main(void)
     refused_then_expired();
     refused_with_no_name();
     refused_then_replaced();
+    replaced_in_use();
+    replaced_directory();
     overtaken_lookup(0);
     overtaken_lookup(1);
     overtaken_twice();

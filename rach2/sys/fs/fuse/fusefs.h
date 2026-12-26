@@ -160,6 +160,7 @@ struct fuse_node {
     struct fuse_node *kept_next; /* on `fs->kept`, while `kept` */
     int kept;
     int removed;     /* it has no name left here, or had none yet (`fuse_name_gone`) */
+    int stale;       /* its identity is another file's by now (`fuse_take_entry`) */
     int dir_busy;    /* a lookup or a read of this directory is under way */
     int advise_plus; /* a lookup has missed here since the last READDIRPLUS */
     char name[VFS_NAME_MAX + 1];
@@ -200,6 +201,11 @@ struct fuse_file {
 /** Whether this user may access this mount, 0 or a negative errno. */
 int fuse_permission(struct fuse_fs *fs);
 
+/** Whether this user may use `n`: 0, `fuse_permission`'s error, or -EIO for a
+ * node whose identity the daemon has given to another file, which a request
+ * would reach in its place. */
+int fuse_node_permission(const struct fuse_node *n);
+
 /** Allocate a root, with one hold returned to the mount. */
 struct fuse_node *fuse_root(struct fuse_fs *fs);
 
@@ -234,9 +240,11 @@ void fuse_walk_attrs(void *node, struct vfs_stat *st);
  * Turn an entry the daemon gave, of LOOKUP, a creation or READDIRPLUS, for
  * `name` in `dir`, into one live node held in `*node`, with one lookup
  * reference more, and take its attributes, of a request sent at attribute
- * count `version`. 0; -ENOENT for node 0; -EIO for a node whose type or
- * generation changed or whose attributes are out of range, and -ENOMEM,
- * either with the reference returned by FORGET.
+ * count `version`. A node of that identity with another type or generation is
+ * another file's: it is `stale` from then on, and the entry has a new node, as
+ * in Linux's `fuse_iget`. 0; -ENOENT for node 0; -EIO for attributes out of
+ * range or a root that is no directory, and -ENOMEM, either with the reference
+ * returned by FORGET.
  */
 int fuse_take_entry(struct vfs_mount *mnt, struct fuse_node *dir, const char *name,
                     const struct fuse_entry_out *out, uint64_t version, void **node);
@@ -383,7 +391,8 @@ void fuse_ops_fill(struct vfs_ops *ops);
 int fuse_statfs(struct vfs_mount *mnt, struct vfs_statfs *st);
 int fuse_sync(struct vfs_mount *mnt);
 
-/** Find the node the daemon names `id` on `fs`, or NULL. Not held. */
+/** Find the node the daemon names `id` on `fs`, or NULL. Not held. One that is
+ * `stale` stays in the table and is not found. */
 struct fuse_node *fuse_node_find(struct fuse_fs *fs, uint64_t id);
 
 /**
@@ -423,7 +432,8 @@ int fuse_fresh(int64_t until);
 /**
  * The cache of names, cache.c. `fuse_name_find` answers for `name` in the
  * directory `dir`: 1 with the node held in `*node`, 0 for a name known to
- * be absent, or -EAGAIN when the cache has no answer still valid.
+ * be absent, or -EAGAIN when the cache has no answer still valid, as that of a
+ * node that is `stale` never is.
  * `fuse_name_keep` keeps `node`, which it holds, or NULL for an absence,
  * until `until`, unless a change of names since `epoch` was counted.
  * `fuse_name_drop` forgets the name, and `fuse_names_drop` every name of
