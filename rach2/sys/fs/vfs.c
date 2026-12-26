@@ -2842,7 +2842,7 @@ static void cached_put(struct vfs_mount *mnt, void *node)
  * whose names it never keeps among others: the last name of the path that the
  * type gives the directory, and its "..". A rename between the two may give
  * the directory's new name with its old place, as Linux's `__fsnotify_parent`
- * takes `d_parent` before the name. */
+ * takes `d_parent` before the name. What `dir_entry` answers. */
 static int asked_entry(struct vfs_mount *base, void *node, struct vfs_ref *dir, char *leaf)
 {
     char *path = path_buf_get();
@@ -2863,14 +2863,14 @@ static int asked_entry(struct vfs_mount *base, void *node, struct vfs_ref *dir, 
         }
     }
     path_buf_put(path);
-    return rc == 0 ? 0 : rc == -ENOENT ? 1 : -1;
+    return rc == 0 || rc == -ENOMEM ? rc : rc == -ENOENT ? 1 : -1;
 }
 
 static int table_entry(struct vfs_mount *base, void *node, struct vfs_ref *dir, char *leaf);
 
 /** The directory that the directory `node` of `mnt`, or any node of /dev, /proc
- * or /sys, is in, held in `*dir`, and its name there in `leaf`: 0, or what
- * `vfs_dir_entry` answers. */
+ * or /sys, is in, held in `*dir`, and its name there in `leaf`: 0, -ENOMEM, or
+ * what `vfs_dir_entry` answers. */
 static int dir_entry(struct vfs_mount *mnt, void *node, struct vfs_ref *dir, char *leaf)
 {
     dir->mnt = mnt;
@@ -2892,13 +2892,17 @@ static int dir_entry(struct vfs_mount *mnt, void *node, struct vfs_ref *dir, cha
 int vfs_dir_entry(struct vfs_mount *mnt, void *node, uint64_t *dir_ino, char *leaf)
 {
     struct vfs_ref dir;
-    int rc = dir_entry(mnt, node, &dir, leaf);
+    uint64_t since = 0;
+    int rc;
 
+    do {
+        rc = dir_entry(mnt, node, &dir, leaf);
+    } while (rc == -ENOMEM && refusal_wait(&since));
     if (rc == 0) {
         rc = vfs_node_ino(mnt, dir.node, dir_ino) == 0 ? 0 : -1;
         vfs_ref_put(&dir);
     }
-    return rc;
+    return rc < 0 ? -1 : rc;
 }
 
 /** The entry's changes are noted before the record is made, which is refused
@@ -2915,7 +2919,7 @@ int vfs_dir_name(struct vfs_mount *mnt, void *node, struct vfs_name **out)
     *out = NULL;
     rc = dir_entry(mnt, node, &dir, leaf);
     if (rc != 0) {
-        return rc;
+        return rc == -ENOMEM ? -1 : rc;
     }
     if (vfs_synth_vpath(mnt, node)) { /* no call changes such an entry */
         rc = vfs_name_capture(&dir, leaf, out);
@@ -8721,13 +8725,14 @@ static int synth_lookup_rest(struct vfs_mount *mnt, const char *rest, uint32_t l
 }
 
 /** `dir_entry` for a device of /dev or of a devpts, by the name its node was
- * classified by, below /dev; -1 for any other node there. */
+ * classified by, below /dev; -1 for any other node there, or -ENOMEM. */
 static int dev_entry(struct vfs_mount *base, const void *node, struct vfs_ref *dir, char *leaf)
 {
     const struct vpath *vp = &((const struct synth_node *)node)->vp;
     const char *name = vp->name, *left;
     char number[12];
     uint32_t from = 0, i;
+    int rc;
 
     if (vp->kind == VNODE_PTS) {
         k_itoa(PTS_NUMBER(vp->pts_index), number, sizeof(number), 10, false);
@@ -8747,7 +8752,8 @@ static int dev_entry(struct vfs_mount *base, const void *node, struct vfs_ref *d
         synth_hold(base, dir->node);
         return 0;
     }
-    return synth_lookup_rest(base, name, from - 1u, &dir->node, &left, 0) == 0 ? 0 : -1;
+    rc = synth_lookup_rest(base, name, from - 1u, &dir->node, &left, 0);
+    return rc == 0 || rc == -ENOMEM ? rc : -1;
 }
 
 /** Let the VFS handle dot and dot-dot on a retained process directory. */
@@ -8828,7 +8834,7 @@ static void synth_held_text(const struct vfs_ref *cur, const struct vpath *vp, c
 /**
  * `dir_entry` for a node of /dev, /proc or /sys, whose directory is had from
  * its path by the tables, with no walk and so no check of the caller, as Linux
- * reads a dentry's `d_parent`. -1 for a node that is gone.
+ * reads a dentry's `d_parent`. -1 for a node that is gone, or -ENOMEM.
  */
 static int table_entry(struct vfs_mount *base, void *node, struct vfs_ref *dir, char *leaf)
 {
@@ -8846,7 +8852,10 @@ static int table_entry(struct vfs_mount *base, void *node, struct vfs_ref *dir, 
     at.mnt = base;
     at.node = node;
     path = path_buf_get();
-    if (!path || synth_held_gone(&at, vp)) {
+    if (!path) {
+        return -ENOMEM;
+    }
+    if (synth_held_gone(&at, vp)) {
         path_buf_put(path);
         return -1;
     }
@@ -8877,7 +8886,7 @@ static int table_entry(struct vfs_mount *base, void *node, struct vfs_ref *dir, 
                  : -1;
     }
     path_buf_put(path);
-    return rc == 0 ? 0 : -1;
+    return rc == 0 || rc == -ENOMEM ? rc : -1;
 }
 
 /** Whether the directory `cur` holds, of class `vp`, is still there and
@@ -9199,7 +9208,7 @@ static int proc_name_stands(const struct vpath *dir, const struct vpath *vp)
 
 /** Whether the first `len` bytes of `was` are no longer the path of the
  * directory `cur` holds, of class `at`: that of a network interface, which a
- * rename gives another name and its name to another. */
+ * rename gives another name and its name to another. 1 or 0, or -ENOMEM. */
 static int synth_text_moved(const struct vfs_ref *cur, const struct vpath *at, const char *was,
                             uint32_t len)
 {
@@ -9212,7 +9221,7 @@ static int synth_text_moved(const struct vfs_ref *cur, const struct vpath *at, c
     }
     now = path_buf_get();
     if (!now) {
-        return 0;
+        return -ENOMEM;
     }
     synth_held_text(cur, at, now);
     moved = k_strlen(now) != len || !path_under(was, now, len);
@@ -9236,7 +9245,7 @@ static int synth_name_at(struct vfs_mount *mnt, void *dir, const char *name, voi
     uint32_t len, n = (uint32_t)k_strlen(name);
     struct vfs_ref cur;
     char *full = path_buf_get();
-    int rc, gone;
+    int rc, gone, moved;
 
     if (!full) {
         return -ENOMEM;
@@ -9254,11 +9263,16 @@ static int synth_name_at(struct vfs_mount *mnt, void *dir, const char *name, voi
             rc = rc != 0 ? rc : synth_final(full, vfs_synth_view(mnt), node);
         }
         gone = synth_held_gone(&cur, at);
-        if (gone || !synth_text_moved(&cur, at, full, len)) {
+        moved = gone ? 0 : synth_text_moved(&cur, at, full, len);
+        if (moved == 0) {
             break;
         }
         if (rc >= 0) {
             synth_put(mnt, *node);
+        }
+        if (moved < 0) {
+            rc = moved;
+            break;
         }
     }
     path_buf_put(full);
