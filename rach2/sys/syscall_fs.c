@@ -585,6 +585,15 @@ static void desc_told(struct open_file *ofd, uint32_t mask)
     }
 }
 
+/** `desc_told` for a truncation, by ftruncate(2) or O_TRUNC
+ * (`inotify_desc_change`). */
+static void desc_cut_told(struct open_file *ofd)
+{
+    if (inotify_desc_wanted(ofd, IN_MODIFY)) {
+        inotify_desc_change(ofd, IN_MODIFY);
+    }
+}
+
 /**
  * Whether the caller's RLIMIT_FSIZE refuses a truncate(2) that sets the size
  * of the file of `ofd` to `end` bytes: `vfs_newsize_ok` of the file's size,
@@ -1496,7 +1505,7 @@ long ksys_ftruncate(int fd, long long length)
         if (!own) {
             filemap_file_truncated(entry->ofd->vmnt, entry->ofd->ino, (uint64_t)length);
         }
-        desc_told(entry->ofd, IN_MODIFY);
+        desc_cut_told(entry->ofd);
     }
     return rc != 0 ? rc : kill;
 }
@@ -6832,8 +6841,9 @@ static void open_done_device(const fd_entry_t *e, const char *name)
 /**
  * What the open that made the descriptor `fd` from `name`, leading '/'
  * stripped, tells the shared mappings of the file, which lose the pages an
- * O_TRUNC truncation freed, and inotify: the open, after that truncation of
- * a file the open did not create.
+ * O_TRUNC truncation freed, and inotify: the open, and then that truncation of
+ * a file the open did not create, the order in which Linux's `do_open` has
+ * them.
  *
  * The description records whether it was opened for writing, which its
  * close reports, and, while a watch exists, the entry of a directory
@@ -6864,10 +6874,10 @@ static void open_done(int fd, const char *name, int flags)
         return;
     }
     open_record_place(ofd, name);
-    if (truncated) {
-        inotify_desc(ofd, IN_MODIFY);
-    }
     inotify_desc(ofd, IN_OPEN);
+    if (truncated) {
+        inotify_desc_change(ofd, IN_MODIFY);
+    }
 }
 
 /* Flags excluded from the ordinary cached file open. O_PATH has its own
@@ -6926,8 +6936,8 @@ static int32_t open_make_unlocked(struct vfs_ref *ref, struct vfs_name *entry, i
  * walk that noted `seen`, NULL for a file the open made, which has nothing to
  * cut (`open_truncate`). What `open_done` does for such an open, the
  * description's watch flags, a directory's entry while a watch is on its file
- * system (`open_record_place`) and inotify's reports of the cut and of the
- * open (`desc_told`), is done before the entry is published, as Linux's
+ * system (`open_record_place`) and inotify's reports of the open and of the
+ * cut (`desc_told`), is done before the entry is published, as Linux's
  * `vfs_open` reports the open before `fd_install` (fs/open.c): once published,
  * another thread may close the descriptor and open another file in its slot.
  * The descriptor, or a negative errno with everything given back, CALL_AGAIN
@@ -6955,10 +6965,10 @@ static int32_t open_install_unlocked(int fd, const char *name, int flags, struct
                           (e->type == FD_TYPE_DIR ? OFD_WATCH_DIR : 0u);
     if (inotify_mount_watched(e->ofd->vmnt)) {
         open_record_place(e->ofd, name);
-        if (cut) {
-            desc_told(e->ofd, IN_MODIFY);
-        }
         desc_told(e->ofd, IN_OPEN);
+        if (cut) {
+            desc_cut_told(e->ofd);
+        }
     }
     fd_install(current_proc->fds, fd);
     return fd;
@@ -9030,7 +9040,8 @@ static int xattr_on(const struct vfs_ref *ref, const struct vfs_stamp *st, struc
 }
 
 /** `xattr_on` of the object the descriptor `e` is open on, a copy that holds it
- * (`fd_peek_hold`) and is given back here. */
+ * (`fd_peek_hold`) and is given back here. The watches of its directory hear of
+ * a change; `vfs_xattr` told the file's own. */
 static int xattr_on_fd(fd_entry_t *e, const struct vfs_stamp *st, struct xattr_args *a)
 {
     struct vfs_ref ref = {NULL, NULL};
@@ -9038,6 +9049,8 @@ static int xattr_on_fd(fd_entry_t *e, const struct vfs_stamp *st, struct xattr_a
 
     if (rc == 0) {
         rc = xattr_on(&ref, st, a);
+        if (rc == 0 && a->attr.op >= VFS_XATTR_SET)
+            attr_told_desc(e->ofd, IN_ATTRIB);
         vfs_leave(ref.mnt);
     } else if (rc == 1) {
         rc = xattr_none(a);
@@ -9064,9 +9077,10 @@ static int xattr_found(const struct vfs_ref *ref, int how, const struct vfs_stam
 
 /** The attribute call `a` on the file at `raw`, copied once from the caller,
  * which one cached walk finds (`file_walk`), walking again while changes on its
- * path come between its walk and its change: its answer, or CALL_LOCKED with
+ * path come between its walk and its change: its answer, a change told to the
+ * watches of the file's directory (`attr_told_walked`), or CALL_LOCKED with
  * nothing done, for `xattr_locked`. */
-static int xattr_unlocked(const char *raw, int how, struct xattr_args *a)
+static int xattr_unlocked(char *raw, int how, struct xattr_args *a)
 {
     struct file_walk w;
     int rc = CALL_AGAIN, tries;
@@ -9077,6 +9091,8 @@ static int xattr_unlocked(const char *raw, int how, struct xattr_args *a)
             if (a->attr.op >= VFS_XATTR_SET)
                 walk_gate(WALK_GATE_HANDOFF);
             rc = xattr_found(&w.ref, how, &w.st, a);
+            if (rc == 0 && a->attr.op >= VFS_XATTR_SET)
+                attr_told_walked(AT_FDCWD, raw, &w, IN_ATTRIB);
             vfs_cached_release(&w.ref);
         }
     }
@@ -9097,14 +9113,16 @@ static int xattr_locked(const char *raw, int how, struct xattr_args *a)
         if (rc != 0)
             break;
         rc = resolve_named(path_name(path), how == XATTR_LINK ? VFS_WALK_NOFOLLOW : 0, dir, &ref);
-        path_buf_put(path);
         if (rc == 0) {
             vfs_stamp_init(&st, 0, 0);
             if (a->attr.op >= VFS_XATTR_SET)
                 walk_taken(&st);
             rc = xattr_found(&ref, how, &st, a);
+            if (rc == 0 && a->attr.op >= VFS_XATTR_SET)
+                attr_told(path_name(path), ref.mnt, ref.node, IN_ATTRIB);
             vfs_ref_release(&ref);
         }
+        path_buf_put(path);
     } while (rc == CALL_AGAIN);
     return rc;
 }
@@ -24450,6 +24468,11 @@ static long getdents_fill(struct open_file *ofd, char *buf, uint32_t count, int 
  * `readdir`, whose cursor is the type's own. An offset past 0xFFFFFFFF lies
  * past the directory's end (`dir_past_end`).
  *
+ * inotify hears of each read of a mounted directory as IN_ACCESS, one that
+ * finds the end, a record that does not fit or memory it cannot write among
+ * them, since Linux's `iterate_dir` tells it whatever `iterate_shared`
+ * answered, but not of one of a removed directory, which it refuses before.
+ *
  * The offset takes the cursor only with the records copied, so an entry that
  * does not fit is read again by the next call. A cursor is not a count of
  * entries: `rm -rf` reads a batch of names, unlinks them and reads again,
@@ -24500,6 +24523,9 @@ static long getdents(int fd_num, char *buf, uint32_t count, int format)
         fd_ofd_lock(ofd);
         n = getdents_fill(ofd, buf, count, format);
         fd_ofd_unlock(ofd);
+        if (n != -ENOENT && n != -EIO) {
+            desc_told(ofd, IN_ACCESS);
+        }
         return n;
     }
 }
