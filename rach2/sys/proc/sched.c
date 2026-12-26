@@ -2784,6 +2784,7 @@ void schedule(void)
         cpu->slice_event = sched_slice_event(me, next, &cpu->slice_due);
     }
     psi_sched_note(old);
+    psi_sched_note(next);
     spin_unlock(&sched_lock);
     if (old == cpu->idle) {
         sched_idle_leave(cpu);

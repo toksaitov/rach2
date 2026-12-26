@@ -475,7 +475,7 @@ int cgroup_create(struct cgroup *parent, const char *name, struct cgroup **out)
     group->css.group = group;
     group->parent = parent;
     k_memcpy(group->name, name, k_strlen(name) + 1);
-    group->psi = psi_group_new();
+    group->psi = psi_group_new(parent == &root);
     if (!group->psi) {
         kfree(group);
         return -ENOMEM;
