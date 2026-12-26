@@ -2910,7 +2910,7 @@ int vfs_statfs(struct vfs_mount *mnt, struct vfs_statfs *st);
  * the type's own lookup cannot know: unlink, rmdir and rename answer EBUSY for
  * it, and a directory cannot be removed or renamed while a constructor sleeps
  * over it. A caller that holds the lock of the node at the name keeps a mount
- * from coming over it (`vfs_cover_lock`). May sleep.
+ * from coming over it (`vfs_cover_lock`). 1, 0, or -ENOMEM. May sleep.
  */
 int vfs_leaf_mount(struct vfs_mount *mnt, void *node, const char *name);
 

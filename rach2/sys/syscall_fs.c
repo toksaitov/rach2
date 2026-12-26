@@ -5105,8 +5105,9 @@ static int32_t dir_recheck(const struct vfs_ref *parent, const char *leaf, int w
     if (!locked) {
         return rc;
     }
-    if (rc == 0 && (what & RECHECK_MOUNT) && vfs_leaf_mount(parent->mnt, parent->node, leaf)) {
-        rc = -EBUSY;
+    if (rc == 0 && (what & RECHECK_MOUNT)) {
+        rc = vfs_leaf_mount(parent->mnt, parent->node, leaf);
+        rc = rc > 0 ? -EBUSY : rc;
     }
     if (rc == 0 && (what & RECHECK_NEW) && vfs_leaf_named(parent->mnt, parent->node, leaf)) {
         rc = -EEXIST;
@@ -21846,8 +21847,8 @@ static int32_t unlink_in(const struct vfs_ref *parent, const char *leaf, const c
     } else if (vfs_synth_vpath(parent->mnt, parent->node)) {
         rc = end == PATH_END_SLASH ? synth_dev_slash(parent, leaf) : walk_handoff(st);
         rc = rc == 0 && end != PATH_END_SLASH ? synth_dev_remove(parent, leaf, 0) : rc;
-    } else if (vfs_leaf_mount(parent->mnt, parent->node, leaf)) {
-        rc = -EBUSY;
+    } else if ((rc = vfs_leaf_mount(parent->mnt, parent->node, leaf)) != 0) {
+        rc = rc > 0 ? -EBUSY : rc;
     } else {
         rc = unlink_locked(parent, leaf, end, st, 1);
         if (rc == UNLINK_WAITS) {
@@ -22479,8 +22480,8 @@ static int32_t rmdir_in(const struct vfs_ref *parent, const char *leaf, const ch
     } else if (vfs_synth_vpath(parent->mnt, parent->node)) {
         rc = walk_handoff(st);
         rc = rc == 0 ? synth_dev_remove(parent, leaf, 1) : rc;
-    } else if (vfs_leaf_mount(parent->mnt, parent->node, leaf)) {
-        rc = -EBUSY;
+    } else if ((rc = vfs_leaf_mount(parent->mnt, parent->node, leaf)) != 0) {
+        rc = rc > 0 ? -EBUSY : rc;
     } else {
         struct vfs_ref victim;
 
@@ -22603,15 +22604,14 @@ long sys_unlinkat(isr_params_t *params)
 static int32_t rename_presence(const struct vfs_ref *opar, const char *oleaf,
                                const struct vfs_ref *npar, const char *nleaf, int flags)
 {
-    int rc = vfs_leaf_mount(opar->mnt, opar->node, oleaf)
-                 ? 1
-                 : name_present(opar->mnt, opar->node, oleaf);
+    int rc = vfs_leaf_mount(opar->mnt, opar->node, oleaf);
 
+    rc = rc == 0 ? name_present(opar->mnt, opar->node, oleaf) : rc;
     if (rc <= 0) {
         return rc == 0 ? -ENOENT : rc;
     }
-    rc = vfs_leaf_mount(npar->mnt, npar->node, nleaf) ? 1
-                                                      : name_present(npar->mnt, npar->node, nleaf);
+    rc = vfs_leaf_mount(npar->mnt, npar->node, nleaf);
+    rc = rc == 0 ? name_present(npar->mnt, npar->node, nleaf) : rc;
     if (rc < 0) {
         return rc;
     }
@@ -22806,8 +22806,12 @@ static int32_t rename_in(const struct name_walk *from, const struct name_walk *t
     if (rc != 0) {
         return rc;
     }
-    if (vfs_leaf_mount(opar->mnt, opar->node, from->leaf) ||
-        vfs_leaf_mount(npar->mnt, npar->node, to->leaf)) {
+    rc = vfs_leaf_mount(opar->mnt, opar->node, from->leaf);
+    rc = rc == 0 ? vfs_leaf_mount(npar->mnt, npar->node, to->leaf) : rc;
+    if (rc < 0) {
+        return rc;
+    }
+    if (rc > 0) {
         return (flags & (RENAME_NOREPLACE | RENAME_EXCHANGE))
                    ? rename_on_mount(opar, from->leaf, npar, to->leaf, flags)
                    : -EBUSY;

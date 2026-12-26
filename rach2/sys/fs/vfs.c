@@ -1654,9 +1654,12 @@ int vfs_leaf_mount(struct vfs_mount *mnt, void *node, const char *name)
     if (vfs_leaf_named(mnt, node, name)) {
         return 1;
     }
-    if (!mount_covers_any(mnt) || !mnt->type->ops->lookup ||
-        mnt->type->ops->lookup(mount_base(mnt), node, name, &found) != 0) {
+    if (!mount_covers_any(mnt) || !mnt->type->ops->lookup) {
         return 0;
+    }
+    is = mnt->type->ops->lookup(mount_base(mnt), node, name, &found);
+    if (is != 0) {
+        return is == -ENOMEM ? is : 0;
     }
     is = leaf_mounted(mnt, name, found);
     node_put(mnt, found);
@@ -6678,27 +6681,33 @@ static int entry_rcu(struct vfs_mount *mnt, void *dir, const char *name, void **
                            : dcache_lookup_rcu(base, dir, name, found, NULL);
 }
 
-/** The directory that is the entry `name` of `dir`, held, when a description
- * may be open on it (`fd_dir_opens`), for `dir_unnamed` once the entry is gone;
- * else NULL. */
-static void *dir_opened(struct vfs_mount *mnt, void *dir, const char *name)
+/** Put in `*node` the directory that is the entry `name` of `dir`, held, when a
+ * description may be open on it (`fd_dir_opens`), for `dir_unnamed` once the
+ * entry is gone; else NULL. 0, or -ENOMEM, with which the caller fails before
+ * it has changed anything. */
+static int dir_opened(struct vfs_mount *mnt, void *dir, const char *name, void **node)
 {
     void *found;
     int rc, opened;
 
+    *node = NULL;
     rcu_read_lock();
     rc = entry_rcu(mnt, dir, name, &found);
     opened = rc == 0 ? fd_dir_opens(found) : rc == -EAGAIN;
     rcu_read_unlock();
-    if (!opened || !mnt->type->ops->lookup ||
-        mnt->type->ops->lookup(mount_base(mnt), dir, name, &found) != 0) {
-        return NULL;
+    if (!opened || !mnt->type->ops->lookup) {
+        return 0;
     }
-    if (!fd_dir_opens(found)) {
+    rc = mnt->type->ops->lookup(mount_base(mnt), dir, name, &found);
+    if (rc != 0) {
+        return rc == -ENOMEM ? rc : 0;
+    }
+    if (fd_dir_opens(found)) {
+        *node = found;
+    } else {
         node_put(mnt, found);
-        return NULL;
     }
-    return found;
+    return 0;
 }
 
 /**
@@ -7274,7 +7283,7 @@ int vfs_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode)
 static int rmdir_change(struct vfs_mount *mnt, void *dir, const char *name, struct vfs_ref *child)
 {
     struct vfs_stat was, parent;
-    void *victim, *opened;
+    void *victim, *opened = NULL;
     int watched;
     int rc;
 
@@ -7286,10 +7295,10 @@ static int rmdir_change(struct vfs_mount *mnt, void *dir, const char *name, stru
         return rc != 0 ? rc : -EPERM; /* may_delete's rule */
     }
     watched = removal_watched(mnt, dir, name, &was, NULL, &parent);
-    if (watched < 0) {
-        return watched;
+    rc = watched < 0 ? watched : dir_opened(mnt, dir, name, &opened);
+    if (rc != 0) {
+        return rc;
     }
-    opened = dir_opened(mnt, dir, name);
     name_begin(mnt, dir, name, 1);
     names_begin(mnt, 1, WALK_COUNTED);
     victim = dcache_forget_victim(mount_base(mnt), dir, name);
@@ -7814,7 +7823,7 @@ static int rename_change(const struct vfs_ref *opar, const char *oldname,
     int same;
     int swap = (flags & VFS_RENAME_EXCHANGE) != 0;
     struct vfs_rename_hold *moves;
-    void *victim, *opened;
+    void *victim, *opened = NULL;
     int users = 0;
     int rc;
 
@@ -7830,11 +7839,13 @@ static int rename_change(const struct vfs_ref *opar, const char *oldname,
     }
     rc = rename_moves_dir(opar, oldname, npar, newname, swap, h);
     moves = rc > 0 ? h : NULL;
-    rc = rc >= 0 ? rename_watched(opar, oldname, npar, newname, &watch) : rc;
+    rc = rc > 0 ? 0 : rc;
+    rc = rc == 0 && !swap ? dir_opened(mnt, newdir, newname, &opened) : rc;
+    rc = rc == 0 ? rename_watched(opar, oldname, npar, newname, &watch) : rc;
     if (rc != 0) {
+        watched_put(mnt, opened);
         return rc;
     }
-    opened = swap ? NULL : dir_opened(mnt, newdir, newname);
     name_begin(mnt, olddir, oldname, 1);
     name_begin(mnt, newdir, newname, 1);
     names_begin(mnt, 1, WALK_RENAME);
