@@ -434,7 +434,7 @@ static int readdir_next(const struct vfs_mount *mnt, void *handle, uint32_t *cur
     uint32_t at = *cursor;
 
     if (group->removed) {
-        return 0;
+        return -ENOENT;
     }
     if (at < 2) {
         name = at ? ".." : ".";
@@ -508,10 +508,11 @@ static int cg2_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_
     return rc;
 }
 
-/** Notify the watchers of a removed group's directory and control files. */
-static void files_gone(struct cgroup *group);
-
-/** Remove an empty named child and retire its control files. */
+/** Remove an empty named child and retire its control files. The watches of the
+ * directory and of the files stay, and hear of what is done through a
+ * description open on them, as on Linux, whose kernfs tells no watch that a
+ * node was removed (`kernfs_iop_rmdir`, fs/kernfs/dir.c of 6.18): no later
+ * group takes the numbers they are kept by. */
 static int cg2_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
 {
     struct cgroup *parent = ((struct cgroup_node *)(dir ? dir : mnt->root))->group;
@@ -525,13 +526,8 @@ static int cg2_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
         cgroup_unlock();
         return rc;
     }
-    cgroup_get(child);
     rc = cgroup_remove(child);
     cgroup_unlock();
-    if (!rc) {
-        files_gone(child);
-    }
-    cgroup_put(child);
     return rc;
 }
 
@@ -673,25 +669,6 @@ static void population_changed(struct cgroup *group)
     uint64_t ino = node_ino(group, CG2_EVENTS);
 
     vfs_type_visit(&cg2_type, ino_changed, &ino);
-}
-
-/** End the watches on one mount of the directory and the control files of the
- * group `arg`. */
-static void files_gone_from(struct vfs_mount *mnt, void *arg)
-{
-    const struct cgroup_controller *c;
-    unsigned int file = 0;
-
-    for (; file < CG2_CONTROLLER_FILE || controller_file(file - CG2_CONTROLLER_FILE, &c); file++) {
-        inotify_gone(mnt, node_ino(arg, file));
-    }
-}
-
-/** End the watches of a removed group. An open descriptor of it does not delay
- * that, since the group may outlive the mount. */
-static void files_gone(struct cgroup *group)
-{
-    vfs_type_visit(&cg2_type, files_gone_from, group);
 }
 
 /** `cgroup_clone_into` under `cgroup_mutex`. */

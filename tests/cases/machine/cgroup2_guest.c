@@ -137,6 +137,56 @@ static void event(int fd, int wd)
           "population event");
 }
 
+/** Read the next event of the instance `fd`, which is of `wd` with `mask` and
+ * the name `name`, "" for none; with `wd` negative the instance has none. */
+static void next_event(int fd, int wd, uint32_t mask, const char *name)
+{
+    union {
+        struct inotify_event record;
+        char buf[sizeof(struct inotify_event) + 16]; /* the name of cgroup.procs, padded */
+    } events;
+    ssize_t n = read(fd, events.buf, sizeof(events.buf));
+
+    if (wd < 0) {
+        check(n < 0 && errno == EAGAIN, "no event of a removed group");
+        return;
+    }
+    check(n == (ssize_t)(sizeof(events.record) + events.record.len) && events.record.wd == wd &&
+              events.record.mask == mask,
+          "the event of a removed group");
+    check(strcmp(events.record.len ? events.record.name : "", name) == 0,
+          "the name in the event of a removed group");
+}
+
+/** Remove a watched group whose directory and `cgroup.procs` are open. As on
+ * Linux the removal ends neither watch, and they hear of the two closes. */
+static void check_removed_watch(void)
+{
+    char entries[256];
+    int fd = inotify_init1(IN_NONBLOCK);
+    int dir, list, on_dir, on_list;
+
+    check(fd >= 0 && mkdir(MOVED, 0755) == 0, "make a group to watch");
+    dir = open(MOVED, O_RDONLY | O_DIRECTORY);
+    list = open(MOVED "/cgroup.procs", O_RDONLY);
+    check(dir >= 0 && list >= 0, "open the group and its list");
+    on_dir = inotify_add_watch(fd, MOVED, IN_ALL_EVENTS);
+    on_list = inotify_add_watch(fd, MOVED "/cgroup.procs", IN_ALL_EVENTS);
+    check(on_dir >= 0 && on_list >= 0, "watch the group and its list");
+    check(rmdir(MOVED) == 0, "remove the watched group");
+    next_event(fd, -1, 0, "");
+    check(syscall(SYS_getdents64, dir, entries, sizeof(entries)) < 0 && errno == ENOENT,
+          "list the removed group");
+    next_event(fd, -1, 0, "");
+    close(list);
+    next_event(fd, on_dir, IN_CLOSE_NOWRITE, "cgroup.procs");
+    next_event(fd, on_list, IN_CLOSE_NOWRITE, "");
+    close(dir);
+    next_event(fd, on_dir, IN_CLOSE_NOWRITE | IN_ISDIR, "");
+    next_event(fd, -1, 0, "");
+    close(fd);
+}
+
 /** Report the live thread ID, then wait for the group kill. */
 static void *service_thread(void *arg)
 {
@@ -362,6 +412,7 @@ int main(void)
     check_removal(0, "cgroup.procs");
     check_removal(2, "cgroup.procs");
     check_removal(2, "cgroup.threads");
+    check_removed_watch();
     dprintf(1, "cgroup2: membership and manager restart passed\n");
 
     sibling = fork();
