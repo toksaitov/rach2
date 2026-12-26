@@ -6569,17 +6569,21 @@ int vfs_node_ino(struct vfs_mount *mnt, void *node, uint64_t *ino)
 {
     struct vfs_stat st;
     struct vfs_ref ref;
+    uint64_t since = 0;
     int rc;
 
     if (mnt->type->ops->known_ino) {
         return mnt->type->ops->known_ino(node, ino);
     }
-    if (mnt->type == &vfs_procfs_type || mnt->type == &vfs_sysfs_type) {
-        ref.mnt = mnt; /* whose getattr gives the walk a mode alone */
-        ref.node = node;
-        return synth_node_ino(&ref, ino);
-    }
-    rc = vfs_getattr(mnt, node, &st);
+    ref.mnt = mnt;
+    ref.node = node;
+    do {
+        if (mnt->type == &vfs_procfs_type || mnt->type == &vfs_sysfs_type) {
+            rc = synth_node_ino(&ref, &st.ino); /* getattr gives the walk a mode alone */
+        } else {
+            rc = vfs_getattr(mnt, node, &st);
+        }
+    } while (rc == -ENOMEM && refusal_wait(&since));
     if (rc == 0) {
         *ino = st.ino;
     }
@@ -6591,11 +6595,19 @@ int vfs_node_ino(struct vfs_mount *mnt, void *node, uint64_t *ino)
  * (`inotify_watches`). */
 
 /** The attributes of `node`, into `st`; 0, or -1 when the type has no
- * `getattr` or it fails. */
+ * `getattr` or it fails. One refused memory waits for it (`refusal_wait`), as
+ * the change that inotify is to tell of may be made. */
 static int watched_node(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 {
-    return mnt->type->ops->getattr && mnt->type->ops->getattr(mount_base(mnt), node, st) == 0 ? 0
-                                                                                              : -1;
+    uint64_t since = 0;
+    int rc = -1;
+
+    if (mnt->type->ops->getattr) {
+        do {
+            rc = mnt->type->ops->getattr(mount_base(mnt), node, st);
+        } while (rc == -ENOMEM && refusal_wait(&since));
+    }
+    return rc == 0 ? 0 : -1;
 }
 
 int vfs_numbers_move(const struct vfs_mount *m)
@@ -6721,12 +6733,14 @@ static int dir_opened(struct vfs_mount *mnt, void *dir, const char *name, void *
  * the watches of `dir` hear of what is done through them until the last close,
  * as Linux's dentry keeps its parent and its name. The record is one for each
  * mount they are open by. `node` is what `dir_opened` gave, and is let go of.
- * Without memory for a record nothing is told. May sleep.
+ * The entry is gone, so a record that is refused memory waits for reclaim here
+ * (`refusal_wait`), and only when that was in vain is nothing told. May sleep.
  */
 static void dir_unnamed(struct vfs_mount *mnt, void *dir, const char *name, void *node, int gone)
 {
     struct vfs_name *place;
     struct vfs_ref parent;
+    uint64_t since = 0;
     int rc = 0;
 
     if (!node) {
@@ -6734,7 +6748,10 @@ static void dir_unnamed(struct vfs_mount *mnt, void *dir, const char *name, void
     }
     parent.node = dir ? dir : mount_base(mnt)->root;
     while (gone && rc == 0 && (parent.mnt = fd_dir_unplaced(mnt, node)) != NULL) {
-        rc = vfs_name_capture_deleted(&parent, name, &place);
+        do {
+            refusals_forget();
+            rc = vfs_name_capture_deleted(&parent, name, &place);
+        } while (rc == -ENOMEM && refusal_wait(&since));
         if (rc == 0 && place) {
             fd_dir_place(parent.mnt, node, place);
         } else {
@@ -8846,7 +8863,7 @@ static int table_entry(struct vfs_mount *base, void *node, struct vfs_ref *dir, 
     struct vpath above;
     char *path;
     uint32_t end = 0, i;
-    int rc = -1;
+    int rc;
 
     if (vp->kind == VNODE_DEV || vp->kind == VNODE_PTS) {
         return dev_entry(base, node, dir, leaf);
@@ -8864,16 +8881,18 @@ static int table_entry(struct vfs_mount *base, void *node, struct vfs_ref *dir, 
     if (synth_dir_kind(vp->kind) || vp->kind == VNODE_DEV_MADE) {
         synth_held_text(&at, vp, path);
         rc = 0;
-    } else if (procfs_file_path(vp, path, VFS_PATH_MAX) == 0) {
-        k_memmove(path, path + 1, k_strlen(path));
-        rc = 0;
+    } else {
+        rc = procfs_file_path(vp, path, VFS_PATH_MAX);
+        if (rc == 0) {
+            k_memmove(path, path + 1, k_strlen(path));
+        }
     }
     for (i = 0; rc == 0 && path[i]; i++) {
         end = path[i] == '/' ? i : end;
     }
     if (rc != 0 || end == 0 || i - end - 1 > VFS_NAME_MAX) {
         path_buf_put(path);
-        return -1;
+        return rc == -ENOMEM ? rc : -1;
     }
     k_memcpy(leaf, path + end + 1, i - end);
     path[end] = '\0';
