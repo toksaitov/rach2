@@ -176,16 +176,15 @@ Where Linux differs: a few files of
 .Pa /sys
 report an
 .Dv IN_MODIFY
-when the kernel changes what they show;
-a watch of a file or a directory of
+when the kernel changes what they show, and a watch of a file or a directory of
 .Pa /proc/ Ns Ar pid
-hears nothing of the next process with that number;
-on the KRFFS boot root, in an
-.Li mqueue
-file system and in cgroup2 a file is gone for its watches when its last link
-is removed, where Linux waits for its last close; and what is done through a
-descriptor of a directory that was opened while its file system had no watch
-and is removed since is reported to the directory's own watches alone.
+hears nothing of the next process with that number.
+.Pp
+The removal of a cgroup2 group does not end the watches of its directory and
+its files, on Linux too: they hear of the last closes of what was open, and go
+with
+.Fn inotify_rm_watch ,
+the instance or the mount.
 .Sh RETURN VALUES
 .Fn inotify_init ,
 .Fn inotify_init1
