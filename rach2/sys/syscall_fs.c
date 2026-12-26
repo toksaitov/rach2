@@ -6764,7 +6764,7 @@ static void change_told(const struct vfs_ref *ref, struct vfs_name *entry, uint3
 {
     char leaf[VFS_NAME_MAX + 1];
     struct vfs_stat st;
-    uint64_t dir_ino;
+    uint64_t dir_ino = 0;
     uint32_t type;
     int rc = -1;
 
