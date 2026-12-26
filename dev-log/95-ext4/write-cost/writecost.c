@@ -7,6 +7,9 @@
  *   wc.type=T    the type the volume is mounted as, ext2 unless given
  *   wc.rounds=N  the rounds of the small writes, 3 unless given
  *   wc.copy=N    the MiB of the copy, 4096 unless given, 0 for none
+ *   wc.only=NAME one group alone: `small`, the small writes, `pieces`, the
+ *                files in many pieces, or `copy`
+ *   wc.pieces=N  the pieces of such a file, 20,000 unless given
  *
  * Each line of the result is `writecost: result: CASE ROUND ...`: `append`,
  * 100,000 writes of 100 bytes to the end of a file; `files`, 4,000 new files of
@@ -18,6 +21,15 @@
  * before each, which nobody syncs. `beside` is the same with a
  * pause of 20 ms between two, while a process copies: the count comes first, and
  * the copy's seconds last. The machine powers off at the end.
+ *
+ * The group `pieces` runs on ext4 alone and asks what the leaves of an extent
+ * tree cost, with the disk's writes and sectors beside each time. `apart` writes
+ * N blocks of 4 KiB with a hole behind each, so an extent for each; `steps`
+ * takes them by a call of fallocate each. `brim` is a file whose last leaf is
+ * exactly full, and `room` one whose last leaf has room for two extents more:
+ * each gets 100,000 writes of 100 bytes at its end, which make its last extent
+ * longer, and then 300 times 64 KiB before a synced write to another file, whose
+ * times are `brim-beside` and `room-beside`.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -32,6 +44,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+/* The extents that a leaf holds in blocks of 4 KiB. */
+#define LEAF_HOLDS 340
 
 static char line[4096], block[1 << 20];
 static double times[100000];
@@ -64,6 +79,14 @@ static long word(const char *name, long def)
     const char *p = strstr(line, name);
 
     return p ? atol(p + strlen(name)) : def;
+}
+
+/** Whether the group `name` is to run. */
+static int asked(const char *name)
+{
+    const char *p = strstr(line, "wc.only=");
+
+    return !p || strncmp(p + 8, name, strlen(name)) == 0;
 }
 
 static int order(const void *a, const void *b)
@@ -180,22 +203,98 @@ static void disk_counts(long out[2])
     need(p && sscanf(p, " %*s %*s %*s %*s %*s %ld %*s %ld", &out[0], &out[1]) == 2, "the disk's line");
 }
 
+/** Print what the disk wrote for each of the `n` calls of a case since it had
+ * written `from`. */
+static void counted(const char *name, long round, long n, const long from[2])
+{
+    long to[2];
+
+    disk_counts(to);
+    printf("writecost: result: %s %ld writes %.2f sectors %.1f\n", name, round,
+           (double)(to[0] - from[0]) / n, (double)(to[1] - from[1]) / n);
+}
+
 static void each(long round, int pair)
 {
     int fd = make("/mnt/each", O_TRUNC), other = make("/mnt/other", O_TRUNC), i;
-    long from[2], to[2];
+    long from[2];
 
     disk_counts(from);
     for (i = 0; i < 300; i++) {
         need(!pair || write(other, block, 100) == 100, "other");
         times[i] = synced(fd);
     }
-    disk_counts(to);
     spread(pair ? "pair" : "sync", round, i, 0);
-    printf("writecost: result: %s %ld writes %.1f sectors %.1f\n", pair ? "pair" : "sync", round,
-           (double)(to[0] - from[0]) / i, (double)(to[1] - from[1]) / i);
+    counted(pair ? "pair" : "sync", round, i, from);
     close(other);
     close(fd);
+    sync();
+}
+
+/** Make a file of `n` blocks with a hole behind each, by writes or, with
+ * `steps`, by calls of fallocate, and sync it; its descriptor. With a `name` the
+ * times and the disk's writes are printed. */
+static int pieces(const char *name, long round, long n, int steps)
+{
+    int fd = make("/mnt/pieces", O_TRUNC);
+    double at, then;
+    long from[2], i;
+
+    disk_counts(from);
+    at = now();
+    for (i = 0; i < n; i++) {
+        off_t to = (off_t)i * 8192;
+
+        need(steps ? fallocate(fd, 0, to, 4096) == 0 : pwrite(fd, block, 4096, to) == 4096,
+             "a piece");
+    }
+    then = now();
+    need(fsync(fd) == 0, "fsync");
+    if (name) {
+        told(name, round, n, then - at, now() - then);
+        counted(name, round, n, from);
+    }
+    return fd;
+}
+
+/** Write at the end of a file whose last leaf has room for `room` extents, and
+ * then beside the syncs of another file. */
+static void brim(const char *name, long round, long room)
+{
+    int fd = pieces(NULL, round, 5 * LEAF_HOLDS - room, 0), other, i;
+    char beside[32];
+    double at, then;
+    long from[2];
+
+    need(lseek(fd, 0, SEEK_END) > 0, "lseek");
+    disk_counts(from);
+    at = now();
+    for (i = 0; i < 100000; i++)
+        need(write(fd, block, 100) == 100, name);
+    then = now();
+    need(fsync(fd) == 0, "fsync");
+    told(name, round, i, then - at, now() - then);
+    counted(name, round, i, from);
+    snprintf(beside, sizeof(beside), "%s-beside", name);
+    other = make("/mnt/other", O_TRUNC);
+    disk_counts(from);
+    for (i = 0; i < 300; i++) {
+        need(write(fd, block, 65536) == 65536, beside);
+        times[i] = synced(other);
+    }
+    spread(beside, round, i, 0);
+    counted(beside, round, i, from);
+    close(other);
+    close(fd);
+}
+
+static void leaves(long round, long n)
+{
+    close(pieces("apart", round, n, 0));
+    close(pieces("steps", round, n, 1));
+    brim("brim", round, 0);
+    brim("room", round, 2);
+    need(unlink("/mnt/pieces") == 0, "unlink");
     sync();
 }
 
@@ -264,14 +363,16 @@ int main(void)
     if (i == 50)
         need(mount("/dev/disk0", "/mnt", type, MS_NOATIME, "") == 0, "mount");
     memset(block, 'w', sizeof(block));
-    for (i = 0; i < word("wc.rounds=", 3); i++) {
+    for (i = 0; asked("small") && i < word("wc.rounds=", 3); i++) {
         append(i);
         files(i);
         over(i);
         each(i, 0);
         each(i, 1);
     }
-    if (word("wc.copy=", 4096) > 0)
+    for (i = 0; asked("pieces") && strcmp(type, "ext4") == 0 && i < word("wc.rounds=", 3); i++)
+        leaves(i, word("wc.pieces=", 20000));
+    if (asked("copy") && word("wc.copy=", 4096) > 0)
         beside(word("wc.copy=", 4096));
     need(umount("/mnt") == 0, "umount");
     printf("writecost: end\n");
