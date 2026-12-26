@@ -4,7 +4,7 @@ After a power cut under a program that writes a large file in many pieces, an `e
 
 **Recommended:** the third way. A file's tree gets no new leaf while the volume lacks a part of the file. Then every `e2fsck` takes the volume, a cut still leaves a growing file shorter and whole, and no promise changes. Linux's order would put zeros at the end of such a file and would need half of the same rule besides.
 
-Linux is 6.12.115 here, e2fsprogs 1.47.4. Nothing has run: all of this is from the sources, and both kernels link.
+Linux is 6.12.115 here, e2fsprogs 1.47.4. Nothing has run: all of this is from the sources. With 5f63925424 both kernels link, and so do the eleven host tests and five fuzzers that name a changed file of the driver.
 
 ## What e2fsck refuses
 
@@ -80,6 +80,14 @@ Nothing has. Before this goes into a release:
 * `ext2_write_hosttest`, whole on both architectures. Its new group `leaf` (`--leaf-only`) writes a file of six full leaves with a stop after each write, fills a hole of a full leaf, has the flusher divide an extent in a leaf with room for one entry and for two, and calls `fallocate` across a new leaf with a stop after each handle. Its own reader looks for a leaf behind the size and the host's `e2fsck`, which has no patch, judges the volume. By reading, all of these but the one with room for two fail on the driver as it was.
 * `ext4_extents_hosttest`, for `fallocate`.
 * `ext4cut`: `rach2-half-1k`, whose volumes the host's own `e2fsck -fn` now checks after ours at each cut, with `rach2-ext3-half` and `rach2-ext4-half`; then the rules that did not change, `writing`, `growing`, `naming` and `runs`; then all of it once.
-* The writes of `figures.md` and `write-cost.md` with a file in many pieces, for the cost.
+* The cost, by the group `pieces` of [`write-cost/writecost.c`](write-cost/writecost.c), which has not run either. BEFORE is the kernel of 5f63925424 and AFTER that of this branch, by turns:
+
+```
+for k in 1 2 3; do for v in BEFORE AFTER; do
+    sh dev-log/95-ext4/write-cost/run.sh rach2 $v ext4 build/tmp/pieces.$v.$k wc.only=pieces wc.rounds=1
+done; done
+```
+
+`apart` is a file of 20,000 pieces by writes and `steps` one by `fallocate`: the first has the commit for each leaf, and the second must cost what it did, since the size goes into an inode that the handle stores anyway. `brim` is the file whose last leaf is exactly full and `room` the same with two pieces fewer, each with small writes at its end, and then beside another file's `fsync`. AFTER must show more writes for `brim` than for `room`, and BEFORE about the same for both. When AFTER shows no difference, the leaf was not full and the reading says nothing.
 
 Not read: `mballoc.c`, for the blocks Linux keeps ahead, and Linux's fast commit.
