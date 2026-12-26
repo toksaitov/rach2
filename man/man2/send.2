@@ -1,4 +1,4 @@
-.Dd December 25, 2026
+.Dd December 26, 2026
 .Dt SEND 2
 .Os
 .Sh NAME
@@ -478,7 +478,8 @@ A packet send has no interface through which to transmit, or one that is down.
 No route exists for an IPv4 or IPv6 datagram, or a pending TCP error
 reports that the connection timed out while its local address was gone.
 .It Bq Er ENOBUFS
-The link layer cannot accept a packet socket's frame.
+The link layer cannot accept a packet socket's frame, or no memory came free
+for a message on a local socket, for which the call waits whatever its flags.
 A UDP or raw datagram that a full queue loses is sent as far as the
 caller can tell: the call returns its length whether
 .Dv IP_RECVERR

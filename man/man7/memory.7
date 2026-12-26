@@ -1,4 +1,4 @@
-.Dd December 20, 2026
+.Dd December 26, 2026
 .Dt MEMORY 7
 .Os
 .Sh NAME
@@ -109,8 +109,9 @@ send again.
 The kernel heap supplies process records, sockets, requests and buffers.
 Its region is 256 MiB on i686.
 On x86-64 it is sized at boot to an eighth of the memory, 256 MiB at the
-least and 512 GiB at the most.
-The buffer cache holds at most half of it.
+least and 512 GiB at the most, and the heap goes on past it, up to the size
+of the memory, when the region is full.
+The buffer cache holds at most half of the region.
 .Pa /proc/meminfo
 reports memory totals.
 .Pp
