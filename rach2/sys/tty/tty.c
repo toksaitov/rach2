@@ -858,8 +858,16 @@ struct tty_wait {
     uint32_t vhangups;    /* the terminal's vhangups the read belongs to */
 };
 
-/** Whether a vhangup since the read of `w` began has ended it. */
+/** Whether a hangup since the read of `w` began has ended it. */
 #define tty_wait_hung(w) ((w)->t->vhangups != (w)->vhangups)
+
+/** What a read under way on `t` gives once a hangup has ended it: -EIO when the
+ * other end of the pair has closed, and 0 for a vhangup, as Linux's
+ * n_tty_wait_for_input looks at TTY_OTHER_CLOSED before tty_hung_up_p. */
+static int tty_hung_read(const struct tty *t)
+{
+    return t->hungup ? -EIO : 0;
+}
 
 /** Whether the read's VTIME timer has run out. */
 static int tty_wait_expired(const struct tty_wait *w)
@@ -874,10 +882,10 @@ static int tty_wait_ready(const struct tty_wait *w)
 }
 
 /**
- * The read-sleep predicate: report whether the wait ends: a vhangup has
+ * The read-sleep predicate: report whether the wait ends: a hangup has
  * ended the read, which then drains nothing, since the input behind it is
  * the next session's; or, once the polled input source (if any) has been
- * drained into the discipline, the read can proceed, the master hung up, or
+ * drained into the discipline, the read can proceed, the master closed, or
  * the queue changed under a timer that restarts with each byte, which the
  * caller arms again. wq_wait_event calls this with interrupts off and the
  * reader on the queue before each sleep, so no waker comes unseen between
@@ -946,11 +954,12 @@ static void tty_echo_serve(struct tty *t, uint32_t vhangups);
 /**
  * After a wake the readiness test and the copy run in one hold of the lock,
  * so that neither an input IRQ nor another processor's write to the master
- * changes the queue mid-read. A vhangup since
+ * changes the queue mid-read. A hangup since
  * the read's description was opened, or since the read began, is tested
  * first, before each drain and each copy, so that a reader woken by it
  * returns 0 even when a later session's input is already queued, as Linux's
- * hung-up file reads end of file. Another reader
+ * hung-up file reads end of file, or -EIO when it was the master's close
+ * (`tty_hung_read`). Another reader
  * woken by the same line may have taken it, and a read of the empty queue
  * would then return 0, which means end of file; such a reader waits again.
  * A wait that ended for its timer to restart is armed and waits again too.
@@ -988,7 +997,7 @@ int tty_read(struct tty *t, unsigned char *kbuf, int count, int nonblock, uint32
     w.vhangups = opened;
     if (nonblock || !t->pump) {
         if (nonblock && tty_wait_hung(&w)) {
-            return 0;
+            return tty_hung_read(t);
         }
         if (t->pump) {
             t->pump(t);
@@ -1005,7 +1014,7 @@ int tty_read(struct tty *t, unsigned char *kbuf, int count, int nonblock, uint32
         hungup = hungup || t->hungup;
         tty_unlock(t, flags);
         if (nonblock) {
-            return hungup ? 0 : -EAGAIN;
+            return hungup ? tty_hung_read(t) : -EAGAIN;
         }
     }
     for (;;) {
@@ -1043,7 +1052,7 @@ int tty_read(struct tty *t, unsigned char *kbuf, int count, int nonblock, uint32
         tty_unlock(t, flags);
         if (hungup) {
             usb_stamp_read();
-            return 0;
+            return tty_hung_read(t);
         }
     }
 }
@@ -1385,18 +1394,6 @@ int tty_tcflush(struct tty *t, int which)
     return 0;
 }
 
-void tty_hangup(struct tty *t)
-{
-    uint32_t flags;
-
-    flags = tty_lock(t);
-    t->ldisc.eof = 1;
-    t->ldisc.eof_pos = t->ldisc.rq_tail;
-    t->hungup = 1;
-    wq_wake_all(&t->input_wq);
-    tty_unlock(t, flags);
-}
-
 /** What a hangup does once its signals are sent (`tty_vhangup`), in one hold
  * of the lock: an open beside it counts the hangup and finds the terminal
  * with no session and its default settings, or neither. With
@@ -1441,6 +1438,31 @@ void tty_vhangup(struct tty *t)
         }
         tasklist_read_unlock(flags);
     }
+    tty_hang(t, 0);
+}
+
+void tty_other_closed(struct tty *t)
+{
+    static const int told[] = {SIGHUP, SIGCONT};
+    process_t *leader;
+    uint32_t flags;
+    int i;
+
+    flags = tty_lock(t);
+    t->hungup = 1;
+    tty_unlock(t, flags);
+    flags = tasklist_read_lock();
+    leader = t->sid != 0 ? tty_live_process((uint32_t)t->sid) : NULL;
+    if (leader && (int)leader->pgid == t->fg_pgid) {
+        leader = NULL;
+    }
+    for (i = 0; i < 2; i++) {
+        if (leader) {
+            signal_post(leader, told[i]);
+        }
+        tty_signal_group_locked(t->fg_pgid, t->fg_serial, told[i]);
+    }
+    tasklist_read_unlock(flags);
     tty_hang(t, 0);
 }
 

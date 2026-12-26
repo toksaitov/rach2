@@ -2479,7 +2479,7 @@
     },
     {
       "case_id": "guest.default.ptyprobe",
-      "behavior": "A pseudo-terminal pair opens, unlocks and sizes from the master, becomes a child's controlling terminal with its termios, carries cooked input, echo and output, keeps its master waiting until the slave is first opened and hangs it up only at the slave's last close, gives end of input to blocked readers on hangup, holds its foreground group by identity and by its numbers in a child PID namespace, and is released with SIGHUP to that group when its session leader exits.",
+      "behavior": "A pseudo-terminal pair opens, unlocks and sizes from the master, becomes a child's controlling terminal with its termios, carries cooked input, echo and output, keeps its master waiting until the slave is first opened and hangs it up only at the slave's last close, hangs the slave up at its own close, holds its foreground group by identity and by its numbers in a child PID namespace, and is released with SIGHUP to that group when its session leader exits.",
       "units": ["default", "ptyprobe"],
       "domain": "guest",
       "architectures": ["i686", "x86_64"],
@@ -2505,9 +2505,10 @@
         {"assertion_id": "master-unopened", "checks": "Before its slave is ever opened, a master polls with neither POLLIN nor POLLHUP, reads EAGAIN when non-blocking, and blocks a reader.", "source": "program"},
         {"assertion_id": "master-open", "checks": "With the slave open twice, the blocked reader takes the byte the slave writes, and closing one slave description gives the master neither POLLIN nor POLLHUP.", "source": "program"},
         {"assertion_id": "master-hangup", "checks": "The slave's last close gives the master POLLIN and POLLHUP while output is unread and POLLHUP alone after, and a read of it EIO.", "source": "program"},
-        {"assertion_id": "hangup-ignored", "checks": "With SIGHUP ignored, two canonical readers blocked on the slave each read end of input twice when the master closes.", "source": "program"},
-        {"assertion_id": "hangup-queued", "checks": "A line queued before the close is read in short reads, and end of input persists after it.", "source": "program"},
-        {"assertion_id": "hangup-blocked", "checks": "With SIGHUP blocked, the blocked readers read end of input in the same way.", "source": "program"},
+        {"assertion_id": "hangup-ignored", "checks": "With SIGHUP ignored, two canonical readers blocked on the slave each read EIO when the master closes, and then end of input.", "source": "program"},
+        {"assertion_id": "hangup-queued", "checks": "A line queued before the close is dropped: each read of the slave is end of input, poll gives POLLIN, POLLERR and POLLHUP, and a write and TCGETS are EIO.", "source": "program"},
+        {"assertion_id": "hangup-blocked", "checks": "With SIGHUP blocked, the blocked readers read EIO and end of input in the same way.", "source": "program"},
+        {"assertion_id": "hangup-leader", "checks": "The master's close sends SIGHUP and SIGCONT to the leader of the slave's session, though another group has the foreground.", "source": "program"},
         {"assertion_id": "fg-reused", "checks": "Once the slave's foreground group has ended and a new group of the session is given its number through /proc/sys/kernel/ns_last_pid, TIOCGPGRP still gives the number, and ^C, ^\\, ^Z, a new window size and the master's close signal none of the new group.", "source": "program"},
         {"assertion_id": "leader-exit", "checks": "A session leader's TIOCGSID gives its session; its exit sends SIGHUP to the slave's foreground group, and the master's TIOCGSID is then ENOTTY and its TIOCGPGRP 0.", "source": "program"},
         {"assertion_id": "fg-pidns", "checks": "In a child PID namespace, once the slave's foreground group has ended and been reaped, the slave's and the master's TIOCGPGRP give its number in that namespace, and a fork after ns_last_pid is set below it is given the number again.", "source": "program"}

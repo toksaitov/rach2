@@ -1288,10 +1288,10 @@ static int32_t ptm_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 }
 
 /**
- * Mark the master of `p` closed, send SIGHUP to the slave's foreground group
- * and hang up the slave, which wakes its readers; free the pair when no
- * slave description is open. Takes `tty_mutex`, which keeps the foreground
- * group as it is and the pair until the hangup is made. Sleeps.
+ * Mark the master of `p` closed and hang up the slave (`tty_other_closed`),
+ * which signals its session and wakes its readers; free the pair when no slave
+ * description is open. Takes `tty_mutex`, which keeps the foreground group as
+ * it is and the pair until the hangup is made. Sleeps.
  */
 static void pty_master_gone(struct pty *p)
 {
@@ -1301,8 +1301,7 @@ static void pty_master_gone(struct pty *p)
     flags = tty_lock(&p->slave);
     p->master_open = 0;
     tty_unlock(&p->slave, flags);
-    tty_signal_group(p->slave.fg_pgid, p->slave.fg_serial, SIGHUP);
-    tty_hangup(&p->slave);
+    tty_other_closed(&p->slave);
     pty_free_unused(p);
     mutex_unlock(&tty_mutex);
 }
@@ -1320,23 +1319,22 @@ static const struct file_ops ptm_ops = {ptm_read,  ptm_write, ptm_poll, ptm_ioct
 
 /* the slave end */
 
-/** Whether the slave description `e` of `p` is one a vhangup(2) since its
- * open has hung up (`tty_desc_hung`). */
+/** Whether the slave description `e` of `p` is one that a vhangup(2) since its
+ * open, or the master's close, has hung up (`tty_desc_hung`). */
 static int pts_hung(const fd_entry_t *e, const struct pty *p)
 {
     return e->ofd && tty_desc_hung(&p->slave, e->ofd->tty_hangups);
 }
 
 /**
- * Read slave input, draining queued bytes before the master's closing EOF.
+ * Read slave input.
  *
  * A read makes the slave no one's controlling terminal, as on Linux, where
  * only an open without O_NOCTTY and TIOCSCTTY do. A background reader takes
  * SIGTTIN, or EIO when SIGTTIN is blocked or ignored or its group is
  * orphaned (`tty_job_check`).
- * The wait is `tty_read`'s, which honours VMIN and VTIME and ends at the
- * master's close (`tty_hangup`), even after another reader consumed the
- * discipline's single canonical EOF marker. A raw read returns at most
+ * The wait is `tty_read`'s, which honours VMIN and VTIME and ends with EIO at
+ * the master's close (`tty_other_closed`). A raw read returns at most
  * N_TTY_READ_CHUNK bytes, and a canonical one its whole line, copied a chunk
  * at a time (`tty_read_rest`); each chunk wakes a master writer waiting for
  * room. A vhangup(2) of the description ends the read with 0, or with the
@@ -1621,7 +1619,7 @@ static int32_t pts_write(fd_entry_t *e, const char __user *buf, uint32_t count)
  * master ring. A closed master gives POLLHUP.
  *
  * tty_poll parks every poller on the slave's input queue, which a master
- * close (tty_hangup) and a master read with room wake too, so a poller
+ * close (tty_other_closed) and a master read with room wake too, so a poller
  * waiting only for the hangup or for room wakes for ptm_close or the read.
  */
 static short pts_poll(fd_entry_t *e, short events, struct wait_queue **wq)

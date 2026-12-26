@@ -26,10 +26,13 @@
  *   nothing up (`master-open`). Only the last close gives POLLHUP, with
  *   POLLIN while output is unread and then alone, and a read EIO
  *   (`master-hangup`).
- * * Closing the master gives two canonical readers blocked on the slave the
- *   end of input, and again on a second read, with SIGHUP ignored and then
- *   with it blocked; a line queued before the close is read in short reads,
- *   and the end of input after it stays.
+ * * Closing the master hangs the slave up, as Linux's pty_close does: two
+ *   canonical readers blocked on the slave read EIO, and then the end of
+ *   input, with SIGHUP ignored and then with it blocked; a line queued before
+ *   the close is dropped, each read gives the end of input, poll gives an
+ *   error and a hangup, and a write and TCGETS are EIO (`hangup-queued`); and
+ *   the session's leader is sent SIGHUP and SIGCONT, though another group has
+ *   the foreground (`hangup-leader`).
  * * The terminal holds its foreground group by identity: once the group has
  *   ended and a new group of the session is given its number, through
  *   /proc/sys/kernel/ns_last_pid, TIOCGPGRP still gives the number and no
@@ -61,8 +64,8 @@
  * `master-nonblock`, `ctty`, `proc-stat-tty`, `slave-winsz`, `tcgets`,
  * `tcsets`, `tcgets2`, `tcsetsw2`, `cooked-read`, `slave-output`, `echo`,
  * `master-unopened`, `master-open`, `master-hangup`,
- * `hangup-ignored`, `hangup-queued`, `hangup-blocked`, `fg-reused`,
- * `leader-exit` and `fg-pidns`. The child's rows,
+ * `hangup-ignored`, `hangup-queued`, `hangup-blocked`, `hangup-leader`,
+ * `fg-reused`, `leader-exit` and `fg-pidns`. The child's rows,
  * `ctty` to `tcsetsw2` and the cooked read, are reported from its exit status
  * and its readiness line. The first failure fails its assertion and leaves the
  * rest not run; a child that ends before it is ready with a status no row gives
@@ -82,6 +85,7 @@
 #define SIGKILL  9
 #define SIGPIPE  13
 #define SIGCHLD  17
+#define SIGCONT  18
 #define SIGTSTP  20
 #define SIGWINCH 28
 #define EIO      5
@@ -89,6 +93,7 @@
 #define ENOTTY   25
 
 #define POLLIN  0x001
+#define POLLERR 0x008
 #define POLLHUP 0x010
 
 #define TIOCSCTTY  0x540E
@@ -476,12 +481,13 @@ static void stop_readers(int *pids)
 
 /**
  * Close the master of a new pair with two canonical readers blocked on the
- * slave, and require the end of input in both, on a first read and again on
- * a second. Returns 1 when both readers saw it, else 0.
+ * slave, and require of both EIO on that read, as Linux gives a read under
+ * way at the close, and the end of input on the next. Returns 1 when both
+ * readers saw them, else 0.
  *
  * One reader sleeps on the terminal and the other on the lock of its readers
  * (`pts_read`), so the close wakes the first, whose return lets the second
- * read, and either may sleep again behind the other before its second read.
+ * read, and either may sleep again behind the other.
  * State S after the close therefore does not mean that a reader was left
  * blocked. Only its exit is judged: the probe waits for it, and the case's
  * watchdog ends a run in which a reader never returns.
@@ -521,7 +527,7 @@ static int hangup_readers(int block_hup)
         }
         if (pids[i] == 0) {
             sys_close(master);
-            if (sys_read(slave, &byte, 1) != 0 || sys_read(slave, &byte, 1) != 0) {
+            if (sys_read(slave, &byte, 1) != -EIO || sys_read(slave, &byte, 1) != 0) {
                 sys_exit(30);
             }
             sys_exit(0);
@@ -541,54 +547,13 @@ static int hangup_readers(int block_hup)
         }
         pids[i] = 0;
         if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-            puts("PTYPROBE FAIL (a blocked reader did not read the end of input twice)\n");
+            puts("PTYPROBE FAIL (a blocked reader did not read EIO and then the end of input)\n");
             goto done;
         }
     }
     ok = 1;
 done:
     stop_readers(pids);
-    if (master >= 0) {
-        sys_close(master);
-    }
-    if (slave >= 0) {
-        sys_close(slave);
-    }
-    return ok;
-}
-
-/**
- * On a new pair, require a non-blocking read of the empty slave to give
- * -EAGAIN; then queue the line "kept", close the master, and require the
- * slave to give the line in two short reads and then the end of input on
- * each read, blocking and non-blocking. Returns 1 when all of it held.
- */
-static int hangup_queued(void)
-{
-    int master = -1, slave = -1, nb = 1, ok = 0;
-    char buf[8];
-
-    if (!open_pair(&master, &slave)) {
-        goto done;
-    }
-    if (sys_ioctl(slave, FIONBIO, &nb) < 0 || sys_read(slave, buf, 1) != -EAGAIN ||
-        sys_write(master, "kept\n", 5) != 5) {
-        goto done;
-    }
-    nb = 0;
-    if (sys_ioctl(slave, FIONBIO, &nb) < 0) {
-        goto done;
-    }
-    sys_close(master);
-    master = -1;
-    if (sys_read(slave, buf, 2) != 2 || buf[0] != 'k' || buf[1] != 'e' ||
-        sys_read(slave, buf, sizeof(buf)) != 3 || !contains(buf, 3, "pt\n") ||
-        sys_read(slave, buf, 1) != 0 || sys_read(slave, buf, 1) != 0) {
-        goto done;
-    }
-    nb = 1;
-    ok = sys_ioctl(slave, FIONBIO, &nb) == 0 && sys_read(slave, buf, 1) == 0;
-done:
     if (master >= 0) {
         sys_close(master);
     }
@@ -615,6 +580,50 @@ static int poll_now(int fd)
     p.events = POLLIN;
     p.revents = 0;
     return syscall3(SYS_POLL, (long)&p, 1, 0) < 0 ? -1 : p.revents;
+}
+
+/**
+ * On a new pair, require a non-blocking read of the empty slave to give
+ * -EAGAIN; then queue the line "kept", close the master, and require of the
+ * slave what Linux gives a descriptor that is hung up: the line dropped and
+ * the end of input on each read, blocking and non-blocking, readable, error
+ * and hangup from poll, and EIO for a write and for TCGETS. Returns 1 when all
+ * of it held.
+ */
+static int hangup_queued(void)
+{
+    int master = -1, slave = -1, nb = 1, ok = 0;
+    unsigned int tio[16];
+    char buf[8];
+
+    if (!open_pair(&master, &slave)) {
+        goto done;
+    }
+    if (sys_ioctl(slave, FIONBIO, &nb) < 0 || sys_read(slave, buf, 1) != -EAGAIN ||
+        sys_write(master, "kept\n", 5) != 5) {
+        goto done;
+    }
+    nb = 0;
+    if (sys_ioctl(slave, FIONBIO, &nb) < 0) {
+        goto done;
+    }
+    sys_close(master);
+    master = -1;
+    if (sys_read(slave, buf, sizeof(buf)) != 0 || sys_read(slave, buf, 1) != 0 ||
+        poll_now(slave) != (POLLIN | POLLERR | POLLHUP) || sys_write(slave, "x", 1) != -EIO ||
+        sys_ioctl(slave, TCGETS, tio) != -EIO) {
+        goto done;
+    }
+    nb = 1;
+    ok = sys_ioctl(slave, FIONBIO, &nb) == 0 && sys_read(slave, buf, 1) == 0;
+done:
+    if (master >= 0) {
+        sys_close(master);
+    }
+    if (slave >= 0) {
+        sys_close(slave);
+    }
+    return ok;
 }
 
 /* The ends of the pair of the master rows (`master_unopened`), the slave's
@@ -851,6 +860,63 @@ static int reused_child_at(int want, int master, int slave, int *go)
         }
     }
     return -1;
+}
+
+/**
+ * The leader `hangup_leader` forks: with SIGHUP and SIGCONT blocked, it leads
+ * a new session, makes a new pair's slave its controlling terminal, gives the
+ * foreground to the group of a child, and closes the master, whose only
+ * descriptor it has. Both signals must then be pending in it. Exits 0, or 70
+ * to 72 for the step that failed. It does not return.
+ */
+static void hung_leader(void)
+{
+    unsigned long long sent = SIGBIT(SIGHUP) | SIGBIT(SIGCONT);
+    int master = -1, slave = -1, go[2] = {-1, -1}, group, status, ok;
+    char byte;
+
+    if (sys_block(sent) != 0 || sys_setsid() < 0 || !open_pair(&master, &slave) ||
+        sys_ioctl(slave, TIOCSCTTY, 0) < 0 || sys_pipe(go) < 0) {
+        sys_exit(70);
+    }
+    group = sys_fork();
+    if (group == 0) {
+        sys_close(go[1]);
+        sys_close(master);
+        sys_close(slave);
+        sys_read(go[0], &byte, 1);
+        sys_exit(0);
+    }
+    sys_close(go[0]);
+    if (group < 0 || sys_setpgid(group, group) != 0 || sys_ioctl(slave, TIOCSPGRP, &group) != 0 ||
+        (sys_pending() & sent) != 0) {
+        sys_exit(71);
+    }
+    sys_close(go[1]);
+    if (sys_waitpid(group, &status, 0) != group) {
+        sys_exit(71);
+    }
+    sys_close(master);
+    ok = (sys_pending() & sent) == sent;
+    sys_close(slave);
+    sys_exit(ok ? 0 : 72);
+}
+
+/**
+ * The master's close and the session's leader, which Linux's pty_close sends
+ * SIGHUP and SIGCONT whatever group has the foreground. Returns 1 when
+ * `hung_leader` found them.
+ */
+static int hangup_leader(void)
+{
+    int pid, status = -1;
+
+    pid = sys_fork();
+    if (pid == 0) {
+        hung_leader();
+    }
+    return pid > 0 && sys_waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+           WEXITSTATUS(status) == 0;
 }
 
 /**
@@ -1298,7 +1364,7 @@ static void master_row(const char *why)
 static void hangup_row(int ok)
 {
     if (!ok) {
-        fail("persistent hangup EOF");
+        fail("the slave after the master's close");
     }
     report_held();
 }
@@ -1313,7 +1379,8 @@ static void plan(unsigned long *sp)
         "tcgets",          "tcsets",        "tcgets2",        "tcsetsw2",
         "cooked-read",     "slave-output",  "echo",           "master-unopened",
         "master-open",     "master-hangup", "hangup-ignored", "hangup-queued",
-        "hangup-blocked",  "fg-reused",     "leader-exit",    "fg-pidns"};
+        "hangup-blocked",  "hangup-leader", "fg-reused",      "leader-exit",
+        "fg-pidns"};
     unsigned i;
 
     report_begin(report_case((char **)(sp + 1) + sp[0] + 1, "guest.default.ptyprobe"));
@@ -1411,6 +1478,10 @@ void probe_main(unsigned long *sp)
     hangup_row(hangup_readers(0));
     hangup_row(hangup_queued());
     hangup_row(hangup_readers(1));
+    if (!hangup_leader()) {
+        fail("the master's close did not send the session's leader SIGHUP and SIGCONT");
+    }
+    report_held();
     if (!fg_reused()) {
         fail("a signal of the terminal reached a later group given its ended foreground "
              "group's number");

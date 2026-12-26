@@ -115,8 +115,13 @@ master reports
 with
 .Dv POLLIN
 only while output is unread.
-A slave whose master has closed reports
-.Dv POLLHUP .
+A slave whose master has closed is hung up: it reports
+.Dv POLLERR
+and
+.Dv POLLHUP ,
+and is readable and writable, as one that
+.Xr vhangup 2
+hung up is.
 The console reports input only on a descriptor open for reading, and
 its writable readiness is independent of the descriptor's access mode.
 A write through a read-only descriptor fails with

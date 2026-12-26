@@ -131,11 +131,11 @@ struct tty {
      * a change may free a namespace, and read with no lock of the
      * terminal's (`pid_nums_seen`). */
     struct pid_nums fg_nums;
-    int hungup; /* tty_hangup ran: a read with nothing to take returns 0 */
-    /* The hangups of the terminal (`tty_vhangup`). A description opened
-     * when the count was lower is hung up, but the console's own
-     * (`tty_console` in fd.h): its reads give 0, its writes and ioctls EIO
-     * (`tty_desc_hung`). */
+    int hungup; /* the other end has closed: a read under way gives EIO */
+    /* The hangups of the terminal (`tty_vhangup`, `tty_other_closed`). A
+     * description opened when the count was lower is hung up, but the
+     * console's own (`tty_console` in fd.h): its reads give 0, its writes and
+     * ioctls EIO (`tty_desc_hung`). */
     uint32_t vhangups;
 };
 
@@ -458,11 +458,12 @@ void tty_write_unlock(struct tty *t);
  * for a description no hangup reaches. Once `t`'s count differs, the read
  * drains and takes nothing and returns 0, even with a later session's input
  * queued, as Linux's hung-up file reads end of file and its hangup aborts
- * every reader. A read that takes input or end of file from a terminal that
- * defers its echo (`echo_kick`) first writes the echo held, a batch at a
- * time with a service point after each, until none is held, output stops or
- * a vhangup comes, as Linux's n_tty_read flushes echoes. Thread context,
- * with a current process and interrupts on; it takes the lock itself.
+ * every reader; or -EIO once the other end of the pair has closed. A read
+ * that takes input or end of file from a terminal that defers its echo
+ * (`echo_kick`) first writes the echo held, a batch at a time with a service
+ * point after each, until none is held, output stops or a vhangup comes, as
+ * Linux's n_tty_read flushes echoes. Thread context, with a current process
+ * and interrupts on; it takes the lock itself.
  */
 int tty_read(struct tty *t, unsigned char *kbuf, int count, int nonblock, uint32_t opened);
 
@@ -586,13 +587,16 @@ void tty_flush_input(struct tty *t);
 int tty_tcflush(struct tty *t, int which);
 
 /**
- * Set an EOF marker after queued input, mark `t` hung up and wake every
- * reader.
- *
- * A canonical read consumes the marker once; `hungup` stays, so the later
- * reads and the other waiting readers return 0 once the queue is empty.
+ * Hang `t` up for good at the close of the other end of its pair, as Linux's
+ * pty_close does (drivers/tty/pty.c): every read under way ends with -EIO, and
+ * the rest is `tty_vhangup`'s, so that each description of `t` reads its end,
+ * unread input is dropped, writes and ioctls are EIO and poll gives
+ * TTY_HUNG_POLL. The session's leader and the foreground group are sent SIGHUP
+ * and then SIGCONT, each process once. Linux sends the group its two at the
+ * leader's exit; here they come with the leader's, since the terminal names no
+ * group after the hangup. Under `tty_mutex`.
  */
-void tty_hangup(struct tty *t);
+void tty_other_closed(struct tty *t);
 
 /**
  * Hang `t` up as vhangup(2) does, Linux's `__tty_hangup`: post SIGHUP and
