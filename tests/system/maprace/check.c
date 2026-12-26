@@ -950,9 +950,13 @@ static pid_t start(int slot, long long stolen)
 /** Lock memory until reclaim has sent half the punch race's file to swap,
  * and return the memory: the frames of tmpfs are no group's, so only a
  * machine short of memory has them reclaimed. Process 1 locks it, which the
- * kernel ends for no shortage, and its children do not have it. */
+ * kernel ends for no shortage, and its children do not have it. As many
+ * pages more must be out as there are pages of files left in memory, from the
+ * races before: reclaim would take those in place of the raced file's, and with
+ * them gone all of that would fit. */
 static char *squeeze(size_t *size)
 {
+    static const char *const files[2] = {"\nnr_file_pages "};
     long long before = vmstat(races[race].out);
     size_t most = 1024u * 1024 * 1024, step = 256u * 1024;
     char *hog = mmap(NULL, most, PROT_READ | PROT_WRITE,
@@ -960,7 +964,7 @@ static char *squeeze(size_t *size)
 
     check(hog != MAP_FAILED, "map the memory to lock");
     check(madvise(hog, most, MADV_DONTFORK) == 0, "keep the memory from the children");
-    for (*size = 0; vmstat(races[race].out) - before < PAGES / 2; *size += step) {
+    for (*size = 0; vmstat(races[race].out) - before < PAGES / 2 + vmstat(files); *size += step) {
         check(*size < most && mlock(hog + *size, step) == 0, "lock memory");
     }
     *size -= SLACK;
