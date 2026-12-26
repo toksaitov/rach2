@@ -57,7 +57,7 @@ That is what Linux has from the folio's lock and the invalidate lock together. O
    * The note is marked: the frame goes back and the fault begins again at 2, once.
    * The read failed: its error is the answer.
    * Otherwise the page joins the table and the cache. Whether as the cache's frame or as a copy is decided only now.
-5. After two marked reads it reads under the lock, as today, so that a program that writes the page all the time cannot hold the fault up forever. The page's blocks are then in memory as a rule.
+5. After two marked reads it reads under the lock, as today, so that a program that writes the page all the time cannot hold the fault up forever. The page's blocks are then in memory as a rule. It does so as well when it has a frame and no temporary mapping of it: on i686 each read under way holds one of a fixed number, and under the lock there is one read of the file at a time.
 
 **Who marks,** always under the file's lock:
 
@@ -110,7 +110,7 @@ A file that grows needs no mark: a page under way has no stores of a mapping, an
 * the page brought meanwhile by a fault that may not wait;
 * the same page stored to, written back and taken by reclaim meanwhile;
 * a second fault that waits, finds the page and counts as minor; one whose first reader failed; one that finds another read of the page after its wait;
-* a failed read, a refused frame, a writable shared mapping made meanwhile;
+* a failed read, one that failed while the page changed, a refused frame, a refused mapping of it, a writable shared mapping made meanwhile;
 * a page that changes at every read, whose third is under the lock;
 * a thread that holds a file's lock, and one that holds a namespace's;
 * no note left after any of them, and each frame given back once.

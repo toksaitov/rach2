@@ -180,11 +180,12 @@ int filemap_reclaim(uintptr_t phys, int *freed);
  */
 uint32_t filemap_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *ended, int *same);
 
-/** Whether the file `ino` of `mnt` has resident pages for any private or shared
- * mapping, or dirty pages its last mapping left, which descriptor writes must
- * update and fsync writes (`filemap_sync_file`). Asked under the file's lock
- * (`vfs_node_lock`), a no stays true until it is let go, since a page joins a
- * file's pages only at a fault, which takes that lock. */
+/** Whether the file `ino` of `mnt` has resident pages for any private or
+ * shared mapping, a page that a fault of one reads now, or dirty pages its
+ * last mapping left, which descriptor writes must update and fsync writes
+ * (`filemap_sync_file`). Asked under the file's lock (`vfs_node_lock`), a no
+ * stays true until it is let go, since a page joins a file's pages only at a
+ * fault, which takes that lock. */
 int filemap_disk_mapped(const struct vfs_mount *mnt, uint64_t ino);
 
 /** Whether the pages in memory of the disk file `ino` of `mnt` may hold
@@ -219,6 +220,7 @@ int filemap_memory_shared_writable(const struct vfs_mount *mnt, void *node);
  * into the file's pages in memory, clean or dirty, setting no dirty bit, since
  * the file has the bytes: every byte a write puts in the file is in the pages
  * before the file's lock goes, so that no write-back puts older bytes over it.
+ * A fault that reads one of the pages with the lock let go reads it again.
  * The caller holds the file's lock, and made the write from `buf` under the
  * same hold of it. Does not sleep or allocate. */
 void filemap_disk_written(const struct vfs_mount *mnt, uint64_t ino, uint64_t off, const void *buf,
@@ -264,7 +266,9 @@ int32_t filemap_read_resident(const struct open_file *ofd, uint64_t off, char *d
 
 /** After a truncation of the file `ino` of `mnt` to `size`, free the pages
  * in memory past the new end, which are first taken out of every mapping
- * (`shmem_truncate`), and clear their dirty bits; the pages that the mappings
+ * (`shmem_truncate`), and clear their dirty bits; a fault that reads one of
+ * them, or the page with the new end, with the file's lock let go looks at the
+ * size again and reads anew what is left. The pages that the mappings
  * of a file with no record hold past it, such as one of the RAM root, are
  * taken out of them too, private copies among them. The caller holds the
  * file's lock, or the mount's namespace lock on a type whose changes take
@@ -285,9 +289,10 @@ void filemap_file_grows(struct vfs_mount *mnt, void *node, uint64_t to);
 
 /** After a hole was punched in the file `ino` of `mnt`, or a range of it
  * zeroed, make the `len` bytes at `off` zeros in the file's pages in memory,
- * where mappings show them. The caller holds the file's lock and has written
- * the dirty pages under it before the change (`filemap_write_file`), so that
- * none holds a store the file lacks. */
+ * where mappings show them, and have a fault that reads one of the pages with
+ * the file's lock let go read it again. The caller holds the file's lock and
+ * has written the dirty pages under it before the change
+ * (`filemap_write_file`), so that none holds a store the file lacks. */
 void filemap_file_zeroed(const struct vfs_mount *mnt, uint64_t ino, uint64_t off, uint64_t len);
 
 /** For fsync of the file `ofd` is open on, write the file's dirty pages
