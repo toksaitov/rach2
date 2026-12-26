@@ -233,15 +233,12 @@ struct dshare {
     /* The tick at which the last rest of a write(2) of it ended, cut to a word
      * that is read and written whole (`filemap_write_rest`). */
     volatile uint32_t rested;
-    /* Where reclaim's walk of its pages goes on (`idle_pages`): the page, 0
-     * when none is under way, the frames the table still has from there on,
-     * and whether the walk took a page or had to leave one. They stand here,
-     * and not with the walk of the records, so that a pass that finds the
+    /* Where the machine's walk of its pages goes on (`idle_pages`). It stands
+     * here, and not with the walk of the records, so that a pass that finds the
      * file's lock held costs the walk nothing: begun again at each such pass,
      * it never came past the pages it had already emptied while a write-back
      * held the lock. Under the file's lock. */
-    uint32_t idle_page, idle_left;
-    int idle_found;
+    struct filemap_place idle;
     /* Its mappings, by their `next`, through one of which reclaim reaches the
      * file (`idle_record`). Under `dshare_lock`. */
     struct filemap *first;
@@ -289,6 +286,10 @@ struct disk_read {
  * held (`filemap_write_rest`): a thread that reclaims looks again a tick after
  * it found the lock, so that it has one at the least to work in. */
 #define DSHARE_WRITE_REST 2u
+
+/* The ticks one pass for a memory group waits for the locks of files, all of
+ * them together (`filemap_scan_group`). */
+#define GROUP_LOCK_WAITS 2u
 
 /* The record: the region map's part first, so the one is found from the
  * other, and the copy of the descriptor; for a shared mapping, the pages it
@@ -3169,66 +3170,77 @@ static uint64_t idle_changes(void)
 }
 
 /** Take the clean pages no entry maps out of the pages of the disk file of `m`,
- * whose lock the caller holds, from where the last walk of them ended, until
- * `want` frames came back or `*looks` entries were looked at. A dirty one is
- * left to the flusher. With `fresh`, the caller's round comes to the file only
- * now, and what a walk under way has seen of it says nothing of this round.
- * Returns the frames that came back, with `idle_page` 0 at the walk's end. */
-static uint32_t idle_pages(struct filemap *m, int fresh, uint32_t want, uint32_t *looks)
+ * whose lock the caller holds, from the place `at`, until `want` frames came
+ * back or `*looks` entries were looked at. A page that reclaim passes over
+ * (`mem_frame_protected`) stays, and a dirty one is left to the flusher, which
+ * is woken for it unless a group reclaims and the page is another's. With
+ * `fresh`, the caller's round comes to the file only now, and what a walk under
+ * way has seen of it says nothing of this round. Returns the frames that came
+ * back, with the page of `at` 0 at the walk's end. */
+static uint32_t idle_pages(struct filemap *m, struct filemap_place *at, int fresh, uint32_t want,
+                           uint32_t *looks)
 {
     struct dshare *ds = m->ds;
-    uint32_t freed = 0, page = ds->idle_page;
+    uint32_t freed = 0, page = at->page;
     uintptr_t phys = 1;
 
     if (page == 0) {
-        ds->idle_left = ds->sh.held;
+        at->left = ds->sh.held;
     }
-    ds->idle_found = page == 0 ? 0 : ds->idle_found || fresh;
-    while (freed < want && ds->idle_left != 0 && (phys = shmem_next(&ds->sh, &page, looks)) != 0) {
+    at->found = page == 0 ? 0 : at->found || fresh;
+    while (freed < want && at->left != 0 && (phys = shmem_next(&ds->sh, &page, looks)) != 0) {
         if (!rmap_mapped(phys)) { /* the page lists have the others */
-            ds->idle_found = 1;
+            at->found = 1;
             if (dshare_stored(ds, page)) {
-                writeback_kick_mapped();
-                mem_reclaim_busy();
+                if (!mem_reclaim_group() || !mem_frame_protected(phys)) {
+                    writeback_kick_mapped();
+                    mem_reclaim_busy();
+                }
             } else if (!frame_pinned(phys) && !mem_frame_protected(phys)) {
                 freed += (uint32_t)disk_give(m, page, phys, lru_shadow_bits(phys));
             }
         }
-        ds->idle_left--;
+        at->left--;
         page++;
     }
-    ds->idle_page = ds->idle_left == 0 || (phys == 0 && page >= ds->sh.npages) ? 0 : page;
+    at->page = at->left == 0 || (phys == 0 && page >= ds->sh.npages) ? 0 : page;
     return freed;
 }
 
-/**
- * `idle_pages` of the record `ds`, through one of its mappings, which this
- * holds meanwhile, as `filemap_reclaim` does, since it keeps the file's node,
- * and under the file's lock, taken only when free. A mapping on the record's
- * list has its own hold still, since its release takes it off first. `*more` is
- * set when the walk of its pages has not come to its end. A record with no
- * mapping has the dirty pages its last one left, and goes with them.
- */
-static uint32_t idle_record(struct dshare *ds, struct idle_walk *w, uint32_t want, uint32_t *looks,
-                            int *more)
+/** A mapping of the record `ds`, held (`holds`) until `walk_put`, through which
+ * reclaim reaches the file, since it keeps the file's node; or NULL for a
+ * record with none, which has the dirty pages its last one left, and goes with
+ * them. A mapping on the record's list has its own hold still, since its
+ * release takes it off first. */
+static struct filemap *idle_mapping(struct dshare *ds)
 {
-    struct filemap *m;
-    uint32_t freed = 0, flags;
+    uint32_t flags = spin_lock_irqsave(&dshare_lock);
+    struct filemap *m = ds->first;
 
-    *more = 0;
-    flags = spin_lock_irqsave(&dshare_lock);
-    m = ds->first;
     if (m) {
         ref_get(&m->holds);
     }
     spin_unlock_irqrestore(&dshare_lock, flags);
+    return m;
+}
+
+/** `idle_pages` of the record `ds` for the machine's walk `w`, through one of
+ * its mappings (`idle_mapping`) and under the file's lock, taken only when
+ * free. `*more` is set when the walk of its pages has not come to its end. */
+static uint32_t idle_record(struct dshare *ds, struct idle_walk *w, uint32_t want, uint32_t *looks,
+                            int *more)
+{
+    struct filemap *m = idle_mapping(ds);
+    uint32_t freed = 0;
+
+    *more = 0;
     if (!m) {
         return 0;
     }
     if (dshare_try(m)) {
-        freed = idle_pages(m, ds->made != w->made, want, looks);
-        *more = ds->idle_page != 0;
-        w->found |= ds->idle_found;
+        freed = idle_pages(m, &ds->idle, ds->made != w->made, want, looks);
+        *more = ds->idle.page != 0;
+        w->found |= ds->idle.found;
         vfs_node_untry(&m->file);
     } else {
         w->found = 1;
@@ -3287,6 +3299,81 @@ uint32_t filemap_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *ende
     flags = spin_lock_irqsave(&dshare_lock);
     idle_next = w;
     idle_walking = 0;
+    spin_unlock_irqrestore(&dshare_lock, flags);
+    *scanned = scan - looks;
+    return freed;
+}
+
+/** `idle_pages` of the record `ds` from the place `at` for a memory group's
+ * walk, which waits a tick at a time, as often as `*waits` says, for a file's
+ * lock that is held, since it may sleep: passed over, the file would lose the
+ * walk its place there. It holds no mapping while it waits, since the release
+ * of one waits for the walk (`walks_end`). */
+static uint32_t group_record(struct dshare *ds, struct filemap_place *at, uint32_t want,
+                             uint32_t *looks, uint32_t *waits)
+{
+    struct filemap *m;
+    uint32_t freed;
+
+    while ((m = idle_mapping(ds)) != NULL) {
+        if (dshare_try(m)) {
+            freed = idle_pages(m, at, 0, want, looks);
+            vfs_node_untry(&m->file);
+            walk_put(m);
+            return freed;
+        }
+        walk_put(m);
+        if (*waits == 0) {
+            break;
+        }
+        --*waits;
+        mem_reclaim_turn();
+    }
+    at->page = 0;
+    return 0;
+}
+
+/** A hand of zeros begins with the first record. Threads that reclaim for one
+ * group at a time each walk from where the hand stands, and the last to end
+ * says where it stands next: the pages between are the same group's, which
+ * another has looked at. */
+uint32_t filemap_scan_group(struct filemap_hand *hand, uint32_t want, uint32_t scan,
+                            uint32_t *scanned, int *ended)
+{
+    uint32_t looks = scan, freed = 0, waits = GROUP_LOCK_WAITS, flags;
+    struct dshare_walk w;
+    struct filemap_hand h;
+    struct dshare *ds;
+
+    *ended = 0;
+    flags = spin_lock_irqsave(&dshare_lock);
+    h = *hand;
+    spin_unlock_irqrestore(&dshare_lock, flags);
+    w.bucket = h.bucket;
+    w.below = h.below != 0 ? h.below : ~(uint64_t)0;
+    while (freed < want && looks != 0) {
+        ds = dshare_walk_next(&w);
+        if (!ds) {
+            *ended = 1;
+            w.bucket = 0;
+            w.below = ~(uint64_t)0;
+            break;
+        }
+        if (h.made != ds->made) {
+            h.made = ds->made;
+            h.at.page = 0;
+        }
+        freed += group_record(ds, &h.at, want - freed, &looks, &waits);
+        if (h.at.page != 0) {
+            w.below = ds->made + 1u; /* the rest of its table */
+        }
+        looks -= looks != 0;
+        dshare_unref(ds);
+    }
+    h.bucket = w.bucket;
+    h.below = w.below;
+    flags = spin_lock_irqsave(&dshare_lock);
+    *hand = h;
     spin_unlock_irqrestore(&dshare_lock, flags);
     *scanned = scan - looks;
     return freed;

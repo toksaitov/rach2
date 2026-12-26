@@ -376,10 +376,11 @@ int mem_short(void);
  *   takes the scheduler's lock and the controller's spinlock.
  * uncharge: give back `pages` frames charged to `id`, from any context,
  *   with the frame allocator's lock held.
- * oom: for a refused fault: 1 when the calling process's
- *   group is at its limit and the file cache's reclaim has made room, or a
- *   victim inside it has been chosen or is still exiting; 0 to leave the
- *   fault to the machine's own path.
+ * oom: for a refused fault: MEM_LIMIT_ROOM when the calling process's
+ *   group is at its limit and has given pages of files back
+ *   (`mem_reclaim_in_whole`), so that the fault may try again;
+ *   MEM_LIMIT_WAIT when a victim inside it has been chosen or is still
+ *   exiting; MEM_LIMIT_NONE to leave the fault to the machine's own path.
  * group_of: the id of the group of the process `p`, whose frames `charge`
  *   charges there. It takes no lock and is called under spinlocks.
  * protected: whether the frames charged to `id` lie within memory.low, of
@@ -394,6 +395,9 @@ int mem_short(void);
  *   the ticks it should sleep, Linux's penalty, or 0. With interrupts on, at
  *   the process's return to user mode.
  */
+#define MEM_LIMIT_NONE 0
+#define MEM_LIMIT_WAIT 1
+#define MEM_LIMIT_ROOM 2
 struct mem_charge_ops {
     int (*charge)(uint32_t pages);
     int (*charge_to)(int id, uint32_t pages);
@@ -409,9 +413,12 @@ struct mem_charge_ops {
  * The frames a reclaim for a memory group may take: those whose group's id
  * `in` answers nonzero for, given `arg` (`mem_reclaim_in`).
  */
+struct filemap_hand;
 struct mem_target {
     int (*in)(int group, const void *arg);
     const void *arg;
+    int files;                 /* pages of files alone, and no anonymous page to swap */
+    struct filemap_hand *hand; /* the group's place in the files' pages (filemap.h) */
 };
 
 /**
@@ -431,8 +438,9 @@ int mem_reclaim_group(void);
 /**
  * Note that the calling thread's reclaim passed over a page that a short wait
  * gives: one of a file whose lock somebody holds, which reclaim only tries, or
- * one that the flusher has been asked to write. A turn of kswapd that found
- * nothing else rests and looks again before it gives up. Any context.
+ * one that the flusher has been asked to write. A turn of kswapd and a reclaim
+ * at a group's memory.max that found nothing else rest and look again before
+ * they give up. Any context.
  */
 void mem_reclaim_busy(void);
 
@@ -464,8 +472,10 @@ int mem_frame_low(uintptr_t phys);
 
 /**
  * Take back up to `want` frames charged inside the group `t` names, from the
- * file cache and from the page lists, an anonymous page to swap while an
- * area takes pages, whatever the free count, as Linux's
+ * file cache, from the pages of mapped files that no program has in its tables
+ * (`filemap_scan_group`) and from the page lists, an anonymous page to swap
+ * while an area takes pages, unless `t` asks for files' pages alone, whatever
+ * the free count, as Linux's
  * try_to_free_mem_cgroup_pages reclaims a memory cgroup's own lists. The
  * scans pass over every other frame to the young end, and over no frame
  * for memory.low, which guards only against the machine's reclaim; they
@@ -479,21 +489,22 @@ int mem_frame_low(uintptr_t phys);
 uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want);
 
 /**
+ * `mem_reclaim_in` for a group at its memory.max, which loses a process when
+ * this returns 0: it goes on until something came back or every page of each
+ * source was looked at twice, as Linux's try_charge_memcg reclaims from a
+ * group's whole lists again and again before mem_cgroup_oom, and while pages of
+ * files stay only because a file's lock is held or they are still to be written
+ * (`mem_reclaim_busy`), for a second at the most. A SIGKILL ends it.
+ */
+uint32_t mem_reclaim_in_whole(const struct mem_target *t, uint32_t want);
+
+/**
  * At the return to user mode of a process whose charges went past
  * memory.high (WORK_MEMHIGH): reclaim for its group and sleep the penalty
  * the controller gives, at most two seconds, as Linux's
  * mem_cgroup_handle_over_high. With interrupts on.
  */
 void mem_high_return(void);
-
-/**
- * Drop up to `want` clean pages of the file cache, the least recently used
- * first, whatever the free count: the reclaim a memory group's limit asks
- * for before it ends a victim, since the cache's pages stay charged to the
- * group that read them, as Linux's try_to_free_mem_cgroup_pages. The pages
- * may be any group's. Returns the frames freed. With no spinlock held.
- */
-uint32_t mem_reclaim_cache(uint32_t want);
 
 /**
  * Take a batch of clean buffers back from the buffer cache, whose pages are

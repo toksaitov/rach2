@@ -1,7 +1,8 @@
 /*
- * Prove memory.high's throttle and reclaim and memory.low's protection, as
- * Linux's cgroup v2 gives them, in a disposable RAM boot with swap off or on
- * a partition, and power off.
+ * Prove memory.high's throttle and reclaim, the reclaim of a mapped file's
+ * pages at memory.high and memory.max, and memory.low's protection, as Linux's
+ * cgroup v2 gives them, in a disposable RAM boot with swap off or on a
+ * partition, and power off.
  */
 
 #define _GNU_SOURCE
@@ -387,6 +388,38 @@ static void file_reader(int in, int out, long unused)
     (void)hear(in);
 }
 
+/** A group's reader through a mapping: map the file "high" a MiB at a time and
+ * read each page, twice over, while one page of it stays mapped, so that the
+ * pages the window has left are the file's still and no entry maps them; say
+ * so, and wait. */
+static void window_reader(int in, int out, long unused)
+{
+    int fd = open(DATA "/high", O_RDONLY), pass;
+    volatile uint32_t *p;
+    long at, i;
+
+    (void)unused;
+    if (fd < 0 || mmap(NULL, PAGE, PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED) {
+        _exit(93);
+    }
+    for (pass = 0; pass < 2; pass++) {
+        for (at = 0; at < HIGH_FILE_MIB * MIB; at += MIB) {
+            p = mmap(NULL, MIB, PROT_READ, MAP_SHARED, fd, at);
+            if (p == MAP_FAILED) {
+                _exit(95);
+            }
+            for (i = 0; i < MIB / PAGE; i++) {
+                if (p[i * (PAGE / 4)] != (uint32_t)(at / PAGE + i)) {
+                    _exit(94);
+                }
+            }
+            munmap((void *)p, MIB);
+        }
+    }
+    say(out, 'r');
+    (void)hear(in);
+}
+
 /** A throttled group's grower: touch `kib` KiB of anonymous memory, say
  * so, and on 'v' say whether it still holds what was written. */
 static void grower(int in, int out, long kib)
@@ -545,6 +578,33 @@ static void check_high(void)
     remove_group("/anon");
 }
 
+/**
+ * A group that reads a mapped file larger than its limit `name`, memory.high or
+ * memory.max, through a window gives back the pages the window has left, and
+ * reads the file to its end: at memory.max no process is ended. The file is
+ * written anew first, so that none of its pages is cached and charged to a
+ * group that read it before.
+ */
+static void check_window(const char *name, const char *key, long slack)
+{
+    char limit[32];
+    struct kid reader;
+
+    make_file("high", HIGH_FILE_MIB);
+    snprintf(limit, sizeof(limit), "%dM\n", HIGH_MIB);
+    group("/window");
+    set("/window", name, limit);
+    reader = spawn("/window", window_reader, 0);
+    ready(&reader, "the reader reads its mapped file through a window twice");
+    check(alive(&reader), "the reader through a window lives past its group's limit");
+    check(events("/window", key) >= 1, "memory.events counts the limit for the window's group");
+    check(current("/window") <= HIGH_MIB * MIB + slack,
+          "the mapped file's pages that nothing maps are reclaimed at the limit");
+    check(no_oom("/window"), "the window's group counts no OOM");
+    retire(&reader);
+    remove_group("/window");
+}
+
 /** Take and lock another MiB or page in the load `k`. */
 static void step(const struct kid *k, char cmd)
 {
@@ -669,6 +729,8 @@ int main(void)
     dprintf(1, "reclaim: ready with swap %s\n", swapping ? "on a partition" : "off");
 
     check_high();
+    check_window("memory.high", "\nhigh ", HIGH_SLACK);
+    check_window("memory.max", "\nmax ", 0);
     dprintf(1, "reclaim: high passed\n");
     check_low();
 

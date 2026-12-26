@@ -119,9 +119,20 @@ static struct spinlock oom_spaces_lock = SPINLOCK_INIT_NAMED("oom_spaces");
  * since its scans pass over the frames of every other group. */
 #define GROUP_PASSES 8u
 
-/* The ticks in a row that a turn of kswapd rests for pages that a short wait
- * gives (`mem_reclaim_busy`), a tenth of a second, Linux's
- * VMSCAN_THROTTLE_WRITEBACK. */
+/* The sources such a reclaim asks: the file cache, the pages of mapped files
+ * that no entry maps, and the page lists. */
+#define GROUP_CACHE    0
+#define GROUP_UNMAPPED 1
+#define GROUP_LISTS    2
+#define GROUP_SOURCES  3
+
+/* How long a reclaim at a group's memory.max that found nothing goes on while
+ * it passes over pages that a short wait gives (`mem_reclaim_busy`), before the
+ * group loses a process: a second, as the machine's own (OOM_STALL_TICKS). */
+#define GROUP_BUSY_TICKS TICK_HZ
+
+/* The ticks in a row that a turn of kswapd rests for such pages, a tenth of a
+ * second, Linux's VMSCAN_THROTTLE_WRITEBACK. */
 #define KSWAPD_BUSY_RESTS (TICK_HZ / 10u)
 
 /* How long a direct reclaim that got nothing waits for kswapd's progress,
@@ -1466,54 +1477,78 @@ int mem_reclaim_group(void)
     return current_proc && current_proc->reclaim_for;
 }
 
+/* What a reclaim for a group may still look at: the entries of each source, and
+ * how often its walk of the unmapped pages has come to the end of the files,
+ * after the second of which it has seen each file whole, wherever it began. */
+struct group_depth {
+    uint32_t left[GROUP_SOURCES];
+    uint32_t ends;
+};
+
 /**
- * One scan of `source`, the file cache (0) or the page lists (1), for up to
- * `want` frames within what is left of `*budget` entries, which it takes
- * what it looked at from; a scan that looked at nothing ends the budget.
+ * One scan of `source` for the group `t`, for up to `want` frames within what
+ * is left of its entries in `d`, from which it takes what it looked at. A scan
+ * that looked at nothing ends them, but for the walk of the unmapped pages,
+ * which may stand behind the last file as it begins and ends at its second end.
  * Returns the frames freed. The scan of the lists gives way as it goes, since
  * the caller holds nothing.
  */
-static uint32_t group_scan(int source, uint32_t want, uint32_t *budget)
+static uint32_t group_scan(const struct mem_target *t, int source, uint32_t want,
+                           struct group_depth *d)
 {
-    uint32_t seen = 0, scan = *budget < KSWAPD_SCAN ? *budget : KSWAPD_SCAN, freed, file, flags;
-    int same;
+    uint32_t *left = &d->left[source], seen = 0, freed, file, flags;
+    uint32_t scan = *left < KSWAPD_SCAN ? *left : KSWAPD_SCAN;
+    int same, ended, over;
 
-    if (source == 0) {
+    if (source == GROUP_CACHE) {
         freed = filecache_scan(want, scan, &seen, &same);
+        over = seen == 0;
+    } else if (source == GROUP_UNMAPPED) {
+        freed = filemap_scan_group(t->hand, want, scan, &seen, &ended);
+        d->ends += (uint32_t)ended;
+        over = d->ends >= 2u;
     } else {
         /* The lists are every group's, so their sizes and costs say nothing
          * of this one's; the file lists' share is vm.swappiness's alone. */
-        file = want - want * (uint32_t)vm_swappiness / 200u;
+        file = t->files ? LRU_FILES_ALONE : want - want * (uint32_t)vm_swappiness / 200u;
         freed = lru_shrink(want, file, scan, 1, &seen);
+        over = seen == 0;
     }
-    *budget = seen == 0 || seen >= *budget ? 0 : *budget - seen;
+    *left = over || seen >= *left ? 0 : *left - seen;
     flags = spin_lock_irqsave(&counts_lock);
     scanned_direct += seen;
     spin_unlock_irqrestore(&counts_lock, flags);
     return freed;
 }
 
-uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
+/**
+ * Take back up to `want` frames of the group `t`, looking at no more than `d`
+ * says, a batch of each source at a time. Once some came back it ends after as
+ * many rounds as those take and GROUP_PASSES more: its caller sees whether they
+ * are enough, and the rest of a depth of whole lists would only look for more.
+ * Returns the frames freed.
+ */
+static uint32_t group_reclaim(const struct mem_target *t, uint32_t want, struct group_depth *d)
 {
-    uint32_t got = 0, ask, freed, flags;
-    uint32_t budget[2] = {GROUP_PASSES * KSWAPD_SCAN, GROUP_PASSES * KSWAPD_SCAN};
+    uint32_t got = 0, ask, freed, flags, rounds = 0;
+    uint32_t most = want / RECLAIM_BATCH + GROUP_PASSES;
     unsigned long pflags;
+    int i;
 
-    if (!current_proc || want == 0) {
-        return 0;
-    }
     psi_memstall_limit_enter(&pflags);
     current_proc->reclaiming++;
     current_proc->reclaim_for = t;
-    while (got < want && (budget[0] != 0 || budget[1] != 0)) {
+    while (got < want && (got == 0 || rounds < most) &&
+           (d->left[GROUP_CACHE] | d->left[GROUP_UNMAPPED] | d->left[GROUP_LISTS]) != 0) {
         ask = want - got < RECLAIM_BATCH ? want - got : RECLAIM_BATCH;
-        freed = budget[0] != 0 ? group_scan(0, ask, &budget[0]) : 0;
-        if (freed < ask && budget[1] != 0) {
-            sched_give_way();
-            freed += group_scan(1, ask - freed, &budget[1]);
+        for (i = 0, freed = 0; i < GROUP_SOURCES && freed < ask; i++) {
+            if (d->left[i] != 0) {
+                freed += group_scan(t, i, ask - freed, d);
+                sched_give_way();
+            }
         }
         got += freed;
-        sched_give_way();
+        rounds++;
     }
     current_proc->reclaim_for = NULL;
     current_proc->reclaiming--;
@@ -1522,6 +1557,56 @@ uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
     spin_unlock_irqrestore(&counts_lock, flags);
     psi_memstall_limit_leave(&pflags);
     return got;
+}
+
+uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
+{
+    struct group_depth d;
+    int i;
+
+    if (!current_proc || want == 0) {
+        return 0;
+    }
+    for (i = 0; i < GROUP_SOURCES; i++) {
+        d.left[i] = GROUP_PASSES * KSWAPD_SCAN;
+    }
+    d.ends = 0;
+    return group_reclaim(t, want, &d);
+}
+
+/** Two looks at each page, since one that an entry reached is judged again
+ * before it goes: the lists' twice over, as a scan of them for a group shares
+ * its looks between the active list and the inactive one. */
+uint32_t mem_reclaim_in_whole(const struct mem_target *t, uint32_t want)
+{
+    uint64_t since = tick_count();
+    struct lru_counts c;
+    struct group_depth d;
+    uint32_t got, busy;
+
+    if (!current_proc || want == 0) {
+        return 0;
+    }
+    for (;;) {
+        lru_counts(&c);
+        busy = low_state()->busy;
+        d.left[GROUP_CACHE] = 2u * filecache_pages() + KSWAPD_SCAN;
+        d.left[GROUP_UNMAPPED] = 0xFFFFFFFFu; /* to the second end */
+        d.left[GROUP_LISTS] =
+            4u * (uint32_t)(c.pages[LRU_INACTIVE_FILE] + c.pages[LRU_ACTIVE_FILE]) +
+            2u * KSWAPD_SCAN;
+        if (!t->files) {
+            d.left[GROUP_LISTS] +=
+                4u * (uint32_t)(c.pages[LRU_INACTIVE_ANON] + c.pages[LRU_ACTIVE_ANON]);
+        }
+        d.ends = 0;
+        got = group_reclaim(t, want, &d);
+        if (got != 0 || low_state()->busy == busy || tick_count() - since >= GROUP_BUSY_TICKS ||
+            signal_kill_pending()) {
+            return got;
+        }
+        mem_reclaim_turn();
+    }
 }
 
 /** Log a reclaim that gave `got` frames back, `written` of them written back,
@@ -1774,33 +1859,6 @@ uint32_t mem_reclaim_room(size_t frames)
 uint32_t mem_reclaim(void)
 {
     return mem_reclaim_room(0);
-}
-
-/** The caller is marked as reclaiming, as in `mem_reclaim`; the cache is
- * asked a batch at a time. */
-uint32_t mem_reclaim_cache(uint32_t want)
-{
-    uint32_t got = 0, freed, scanned, ask;
-    int same;
-
-    if (current_proc) {
-        current_proc->reclaiming++;
-    }
-    while (got < want) {
-        ask = want - got < RECLAIM_BATCH ? want - got : RECLAIM_BATCH;
-        scanned = 0;
-        freed =
-            filecache_scan(ask, want <= RECLAIM_BATCH ? DIRECT_SCAN : KSWAPD_SCAN, &scanned, &same);
-        batch_count(0, freed, scanned);
-        got += freed;
-        if (freed == 0 || want <= RECLAIM_BATCH) {
-            break;
-        }
-    }
-    if (current_proc) {
-        current_proc->reclaiming--;
-    }
-    return got;
 }
 
 /** The pages of the working set read back since boot: those whose recent
@@ -3507,13 +3565,19 @@ void mem_uncharge(int id, uint32_t pages)
  * first when one is due, then the group's own path for a refusal of
  * memory.max (`mem_charge_ops`), or else, while the caller may take no
  * frame, a direct batch, and a victim anywhere once reclaim has made no
- * progress with no frame left and no pages being written to swap. */
-static void refused_reclaim(void)
+ * progress with no frame left and no pages being written to swap. Returns 1
+ * when the group has room now, so that the caller tries again at once: a wait
+ * of a tick for each batch held a group that reads a file at its limit to some
+ * 30 MB a second. */
+static int refused_reclaim(void)
 {
+    int limit;
+
     if (stall_due) {
         stall_act();
     }
-    if (!(charge_ops && charge_ops->oom()) && paging_frames_exhausted()) {
+    limit = charge_ops ? charge_ops->oom() : MEM_LIMIT_NONE;
+    if (limit == MEM_LIMIT_NONE && paging_frames_exhausted()) {
         wmark_ready();
         kswapd_wake();
         /* Pages on their way to swap free frames once written. */
@@ -3521,6 +3585,7 @@ static void refused_reclaim(void)
             balance_kill(OOM_EXHAUSTED);
         }
     }
+    return limit == MEM_LIMIT_ROOM;
 }
 
 void mem_oom_fault(void)
@@ -3528,8 +3593,7 @@ void mem_oom_fault(void)
     if (current_proc->tg->exiting || current_proc->mm->oom_victim) {
         return;
     }
-    refused_reclaim();
-    if (!current_proc->mm->oom_victim) {
+    if (!refused_reclaim() && !current_proc->mm->oom_victim) {
         reclaim_throttle(THROTTLE_TICKS, 1);
         current_proc->sched_yielded = 1;
         schedule();
@@ -3554,7 +3618,9 @@ int mem_call_wait(void)
         if (call_wait_ended()) {
             return 0;
         }
-        refused_reclaim();
+        if (refused_reclaim()) {
+            continue;
+        }
         if (call_wait_ended()) {
             return 0;
         }

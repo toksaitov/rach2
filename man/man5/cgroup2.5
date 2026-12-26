@@ -176,9 +176,9 @@ The period is 1000 to 1000000 and the quota at least 1000.
 The bytes charged to the cgroup and its descendants, and the most since
 the cgroup was made.
 .It Pa memory.max
-The charge past which a page fault in the cgroup drops pages of the file
-cache and then ends a process in it, chosen as the global choice chooses,
-or
+The charge past which a page fault in the cgroup takes back pages of files
+charged inside it, mapped or not, and, when there are none to take, ends a
+process in it, chosen as the global choice chooses, or
 .Li max .
 A number takes a
 .Li K ,
@@ -187,13 +187,14 @@ A number takes a
 or
 .Li T
 suffix.
-A lower limit than the charge ends processes at once.
+A lower limit than the charge takes such pages back at once, and then ends
+processes until the charge fits.
 .It Pa memory.high
 A process whose charge batch of 64 pages is taken while the cgroup or one
 above it is past its
 .Pa memory.high
 reclaims, on its way back to user mode, the pages charged inside each such
-cgroup, its file cache and, while swap takes pages, its anonymous memory,
+cgroup, its pages of files and, while swap takes pages, its anonymous memory,
 counting
 .Li high
 in

@@ -1364,7 +1364,7 @@ uint32_t lru_shrink(uint32_t want, uint32_t file, uint32_t scan, int give_way, u
 {
     uint32_t freed = 0, file_seen = 0, anon_seen = 0, flags;
     struct shrink_call c;
-    int l, anon = lru_anon_reclaimable();
+    int l, anon = file != LRU_FILES_ALONE && lru_anon_reclaimable();
 
     if (!_state || !current_proc || want == 0) {
         return 0;

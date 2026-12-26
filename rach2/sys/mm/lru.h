@@ -228,7 +228,8 @@ int lru_refault_workingset(uint32_t a, uint32_t b);
  * lists for `file` of them, and the anonymous ones, while they can be reclaimed
  * (`lru_anon_reclaimable`), for the rest and for what the file lists could not
  * give; otherwise the file lists are asked for all of `want`, as Linux scans
- * only the file lists once swap is full (SCAN_FILE). The anonymous lists'
+ * only the file lists once swap is full (SCAN_FILE), and so they are for a
+ * `file` of LRU_FILES_ALONE, whatever swap has. The anonymous lists'
  * shortfall is not asked of the file lists, as Linux scans each kind only as
  * far as get_scan_count set. No list gives the call more pages to look at than
  * it held when the call began, as Linux's shrink_lruvec takes from each list no
@@ -247,6 +248,7 @@ int lru_refault_workingset(uint32_t a, uint32_t b);
  * may wait for every processor's flush of its translations, and every 32 pages
  * a scan looks at (`sched_give_way`); the caller then holds no lock.
  */
+#define LRU_FILES_ALONE 0xFFFFFFFFu
 uint32_t lru_shrink(uint32_t want, uint32_t file, uint32_t scan, int give_way, uint32_t *scanned);
 
 /*

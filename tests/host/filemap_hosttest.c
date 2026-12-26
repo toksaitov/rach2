@@ -102,7 +102,9 @@
  * file's pages goes on where it ended, also past a try of the lock that failed,
  * and a write-back pass, and a write(2) at its end, rests with the lock let go
  * once such a try has. One pass of the walk goes at a time, and another beside
- * it ends no round. With --idle-only the rows of that walk run alone.
+ * it ends no round. A memory group's walk has a place of its own, leaves the
+ * machine's where it is and waits two ticks at most for a file's lock. With
+ * --idle-only the rows of these walks run alone.
  *
  * A pass cleans a page as Linux's write-back does, while a writable mapping
  * lives: it takes write access from the shared mapping's entry, and not a
@@ -3073,16 +3075,24 @@ static void idle_place_row(struct vm_file *f)
     ds->sh.npages = 1;
 }
 
-/* The rests of write-back passes and writes for reclaim, and the pages reclaim
- * passed over that a short wait gives. */
-static int turns, busy_pages;
+/* The rests of write-back passes and writes for reclaim; the waits of a group's
+ * walk for a file's lock, after `unlock_after` of which the lock is let go, 0
+ * for never; and the pages reclaim passed over that a short wait gives. */
+static int turns, lock_waits, unlock_after, busy_pages;
 
-/** Count a rest, which finds the file's lock free. */
+/** Count a rest, which finds the file's lock free, or a group's wait for the
+ * lock. */
 void mem_reclaim_turn(void)
 {
     model_ticks++;
-    turns++;
-    check(file_locked == 0, "a pass rests with the file's lock let go");
+    if (unlock_after == 0 && lock_waits == 0) {
+        turns++;
+        check(file_locked == 0, "a pass rests with the file's lock let go");
+        return;
+    }
+    if (++lock_waits == unlock_after) {
+        file_locked = 0;
+    }
 }
 
 /** Count a page that a short wait gives. */
@@ -3178,7 +3188,65 @@ static void write_rest_rows(struct vm_file *f)
     cpu_table[0].current = NULL;
 }
 
-/** The rows of the walk for the pages that no entry maps. */
+/** Have reclaim for a memory group look for pages no entry maps, as
+ * `idle_gives` does for the machine, from the group's place `hand`. */
+static uint32_t group_gives(struct filemap_hand *hand, uint32_t scan, int *ended)
+{
+    uint32_t freed, scanned;
+
+    model_page = MODEL_FRAME;
+    reclaim_cached = 0;
+    reclaim_refs = 1u;
+    lock_waits = 0;
+    freed = filemap_scan_group(hand, 32, scan, &scanned, ended);
+    check(scanned <= scan, "a group's pass looks at no more than it was let");
+    return freed;
+}
+
+/** A group's walk over the 40 holes before the one page of the file of `f`, 16
+ * looks at a time, beside the machine's, which stays at its own place. */
+static void group_walk_rows(struct vm_file *f)
+{
+    struct dshare *ds = ((struct filemap *)f)->ds;
+    struct filemap_hand hand;
+    uint32_t place;
+    int same, ended;
+
+    k_memset(&hand, 0, sizeof(hand));
+    model_at = 40;
+    ds->sh.npages = 41;
+    (void)idle_gives(16, 0, 0, &same);
+    place = ds->idle.page;
+    check(place != 0 && group_gives(&hand, 16, &ended) == 0 && !ended &&
+              group_gives(&hand, 16, &ended) == 0 && !ended,
+          "a group's walk that stops for its budget has not ended");
+    check(group_gives(&hand, 16, &ended) == 1 && model_page == 0,
+          "and comes to the page from its own place");
+    check(ds->idle.page == place, "which leaves the machine's walk where it was");
+    k_memset(&hand, 0, sizeof(hand));
+    hand.bucket = DSHARE_BUCKETS - 1u;
+    hand.below = 1;
+    check(group_gives(&hand, 64, &ended) == 0 && ended && group_gives(&hand, 64, &ended) == 1,
+          "a walk that begins behind the last file ends, and the next one takes the page");
+    k_memset(&hand, 0, sizeof(hand));
+    file_locked = 1;
+    unlock_after = 2;
+    check(group_gives(&hand, 64, &ended) == 1 && lock_waits == 2 && file_locked == 0,
+          "it waits for the lock of a file");
+    k_memset(&hand, 0, sizeof(hand));
+    file_locked = 1;
+    unlock_after = 3;
+    check(group_gives(&hand, 64, &ended) == 0 && ended && lock_waits == 2 && file_locked == 1,
+          "two ticks and no longer");
+    file_locked = 0;
+    unlock_after = lock_waits = 0;
+    ds->wanted = 0;
+    ds->idle.page = 0;
+    model_at = 0;
+    ds->sh.npages = 1;
+}
+
+/** The rows of the walks for the pages that no entry maps. */
 static void idle_rows(void)
 {
     struct vfs_mount disk;
@@ -3198,6 +3266,7 @@ static void idle_rows(void)
     idle_place_row(f);
     idle_rest_rows(f);
     write_rest_rows(f);
+    group_walk_rows(f);
     model_page = 0;
     f->release(f);
     check(dshare_count == 0, "the release leaves no record");

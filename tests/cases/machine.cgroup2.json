@@ -77,7 +77,7 @@
     },
     {
       "case_id": "machine.cgroup2.reclaim-none",
-      "behavior": "with swap off, memory.high throttles and reclaims a group that grows past it with no OOM kill, counting high and the stall, and leaves a neighbour under its own memory.high alone; under the global pressure of a locked load, a group within its memory.low keeps its pages while an unprotected neighbour gives its up, and memory.events counts low once only protected pages are left",
+      "behavior": "with swap off, memory.high throttles and reclaims a group that grows past it with no OOM kill, counting high and the stall, and leaves a neighbour under its own memory.high alone; at memory.high and at memory.max a group that reads a mapped file through a window gives the pages it has left back, with no OOM kill; under the global pressure of a locked load, a group within its memory.low keeps its pages while an unprotected neighbour gives its up, and memory.events counts low once only protected pages are left",
       "units": ["cgroup2", "tests/system/limits/reclaim.c"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
@@ -92,7 +92,7 @@
         {"machine_id": "guest", "qemu": {"kernel": "kernel", "initrd": "cgroup2-reclaim-image", "disks": [{"name": "reclaim-disk", "base": "reclaim-disk-image", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 2, "memory_bytes": 134217728, "firmware": "direct", "devices": [], "boot_options": ["reclaim=none"]}, "console": "serial", "qmp": true, "helper": false}
       ],
       "assertions": [
-        {"assertion_id": "high", "checks": "a group of memory.high 8M that reads a file of 12 MiB keeps its cache within a MiB of the limit; one that touches anonymous memory past it lives, its pages intact, reclaimed back within a MiB of the limit with swap and throttled at 9 MiB without; both count high and no OOM, the grower's memory.pressure counts a stall, and a neighbour of memory.high 64M that reads and writes its own 8 MiB meanwhile keeps all its charge and counts no high and no stall", "source": "scenario"},
+        {"assertion_id": "high", "checks": "a group of memory.high 8M that reads a file of 12 MiB keeps its cache within a MiB of the limit; one that touches anonymous memory past it lives, its pages intact, reclaimed back within a MiB of the limit with swap and throttled at 9 MiB without; both count high and no OOM, the grower's memory.pressure counts a stall, and a neighbour of memory.high 64M that reads and writes its own 8 MiB meanwhile keeps all its charge and counts no high and no stall; and a group of memory.high 8M, then one of memory.max 8M, that maps a file of 12 MiB a MiB at a time and reads it twice ends its reading within the limit, a MiB over it at memory.high, counting the limit and no OOM", "source": "scenario"},
         {"assertion_id": "low", "checks": "a group of memory.low 24M holding 8 MiB of cached file and 8 MiB of anonymous memory keeps every page while a locked load takes memory until an unprotected neighbour holding the same has given 4 MiB, and memory.events counts no low meanwhile", "source": "scenario"},
         {"assertion_id": "low-breach", "checks": "as the load goes on, memory.events counts low once only protected pages are left, the protected group gives pages, and no process is ended for memory", "source": "scenario"},
         {"assertion_id": "power-off", "checks": "process 1 powers the machine off after its last check", "source": "scenario"}
@@ -113,7 +113,7 @@
     },
     {
       "case_id": "machine.cgroup2.reclaim-partition",
-      "behavior": "with swap on a partition, memory.high throttles and reclaims a group that grows past it with no OOM kill, counting high and the stall, and leaves a neighbour under its own memory.high alone; under the global pressure of a locked load, a group within its memory.low keeps its pages while an unprotected neighbour gives its up, and memory.events counts low once only protected pages are left",
+      "behavior": "with swap on a partition, memory.high throttles and reclaims a group that grows past it with no OOM kill, counting high and the stall, and leaves a neighbour under its own memory.high alone; at memory.high and at memory.max a group that reads a mapped file through a window gives the pages it has left back, with no OOM kill; under the global pressure of a locked load, a group within its memory.low keeps its pages while an unprotected neighbour gives its up, and memory.events counts low once only protected pages are left",
       "units": ["cgroup2", "tests/system/limits/reclaim.c"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
@@ -128,7 +128,7 @@
         {"machine_id": "guest", "qemu": {"kernel": "kernel", "initrd": "cgroup2-reclaim-image", "disks": [{"name": "reclaim-disk", "base": "reclaim-disk-image", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 2, "memory_bytes": 134217728, "firmware": "direct", "devices": [], "boot_options": ["reclaim=partition"]}, "console": "serial", "qmp": true, "helper": false}
       ],
       "assertions": [
-        {"assertion_id": "high", "checks": "a group of memory.high 8M that reads a file of 12 MiB keeps its cache within a MiB of the limit; one that touches anonymous memory past it lives, its pages intact, reclaimed back within a MiB of the limit with swap and throttled at 9 MiB without; both count high and no OOM, the grower's memory.pressure counts a stall, and a neighbour of memory.high 64M that reads and writes its own 8 MiB meanwhile keeps all its charge and counts no high and no stall", "source": "scenario"},
+        {"assertion_id": "high", "checks": "a group of memory.high 8M that reads a file of 12 MiB keeps its cache within a MiB of the limit; one that touches anonymous memory past it lives, its pages intact, reclaimed back within a MiB of the limit with swap and throttled at 9 MiB without; both count high and no OOM, the grower's memory.pressure counts a stall, and a neighbour of memory.high 64M that reads and writes its own 8 MiB meanwhile keeps all its charge and counts no high and no stall; and a group of memory.high 8M, then one of memory.max 8M, that maps a file of 12 MiB a MiB at a time and reads it twice ends its reading within the limit, a MiB over it at memory.high, counting the limit and no OOM", "source": "scenario"},
         {"assertion_id": "low", "checks": "a group of memory.low 24M holding 8 MiB of cached file and 8 MiB of anonymous memory keeps every page while a locked load takes memory until an unprotected neighbour holding the same has given 4 MiB, and memory.events counts no low meanwhile", "source": "scenario"},
         {"assertion_id": "low-breach", "checks": "as the load goes on, memory.events counts low once only protected pages are left, the protected group gives pages, and no process is ended for memory", "source": "scenario"},
         {"assertion_id": "power-off", "checks": "process 1 powers the machine off after its last check", "source": "scenario"}

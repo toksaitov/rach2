@@ -181,6 +181,34 @@ int filemap_reclaim(uintptr_t phys, int *freed);
  */
 uint32_t filemap_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *ended, int *same);
 
+/* A place in a walk over the pages of one file: the page, 0 when the walk
+ * begins anew, the frames the file's table still has from there on, and whether
+ * the walk took a page or had to leave one. */
+struct filemap_place {
+    uint32_t page, left;
+    int found;
+};
+
+/* Where the walk of a memory group over the files' pages goes on: the files
+ * still to come, by the place of their records, and the place in the file whose
+ * record has the number `made`. All zeros at the start. */
+struct filemap_hand {
+    uint32_t bucket;
+    uint64_t below, made;
+    struct filemap_place at;
+};
+
+/**
+ * `filemap_scan` for the memory group the calling thread reclaims for
+ * (`mem_reclaim_in`), whose pages alone it takes, from the group's own place
+ * `hand`, which it moves: the machine's walk takes other pages, and its rounds,
+ * by which a turn of kswapd ends, must not count a walk that left them. It
+ * waits for the lock of a file that is held, two ticks in all. With interrupts
+ * on, in a process that holds no lock.
+ */
+uint32_t filemap_scan_group(struct filemap_hand *hand, uint32_t want, uint32_t scan,
+                            uint32_t *scanned, int *ended);
+
 /**
  * Rest for two ticks at the end of a write(2) of the file `ino` of `mnt`, with
  * every lock of the write let go, when reclaim has found the file's lock held:

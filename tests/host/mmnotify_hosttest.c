@@ -43,15 +43,16 @@
  * kswapd that gets nothing goes on until their walk has come round: past a run
  * of locked pages to the clean ones behind it, with a share that comes to
  * nothing too; and while a file's lock is held it looks again each tick for a
- * tenth of a second. Two faults of one
- * page interleaved across a file's fill, which lets the regions' lock go, map
- * it once, and a device's page taken back during the device's call is asked
- * for again. The first fault of an object that asks it maps its whole region,
- * up to the object's end, a batch at a time; a zap during a batch's calls maps
- * nothing of the batch, and a region cut short maps what remains. A zap walk
- * that waits for one space's lock zaps again a space that faulted the object
- * back in while it waited. The out-of-memory killer ends a process whose space
- * a reader holds past its end, and the next choice reaps the space: its
+ * tenth of a second. A reclaim for a memory group goes on past the first end of
+ * its walk, waits while pages are busy, and ends when there is nothing. Two
+ * faults of one page interleaved across a file's fill, which lets the regions'
+ * lock go, map it once, and a device's page taken back during the device's call
+ * is asked for again. The first fault of an object that asks it maps its whole
+ * region, up to the object's end, a batch at a time; a zap during a batch's
+ * calls maps nothing of the batch, and a region cut short maps what remains. A
+ * zap walk that waits for one space's lock zaps again a space that faulted the
+ * object back in while it waited. The out-of-memory killer ends a process whose
+ * space a reader holds past its end, and the next choice reaps the space: its
  * private pages are freed and its memfd's region removed, the memfd's pages
  * freed with it, while a disk file's shared region stays; a choice made during
  * the reap waits, as one does for a second when the regions' lock refuses the
@@ -271,6 +272,16 @@ uint32_t filemap_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *ende
         walk.at = 0;
     }
     return freed;
+}
+
+/** `filemap_scan` for a group, from the walk's one place. */
+uint32_t filemap_scan_group(struct filemap_hand *hand, uint32_t want, uint32_t scan,
+                            uint32_t *scanned, int *ended)
+{
+    int same;
+
+    (void)hand;
+    return filemap_scan(want, scan, scanned, ended, &same);
 }
 
 /** Nothing, from empty lists. */
@@ -848,6 +859,48 @@ static uint32_t kswapd_turn(uint32_t locked, uint32_t clean, uintptr_t *taken, u
  * last one not full, come over them. */
 #define LOCKED 8000u
 
+/** Every frame is the group's. */
+static int any_group(int group, const void *arg)
+{
+    (void)group;
+    (void)arg;
+    return 1;
+}
+
+/** A reclaim for a memory group at its limit, over `walk`: it takes the pages
+ * behind a run of locked ones, also when its walk begins behind them and so
+ * ends once with nothing; it waits for a file's lock, a second at most; and
+ * with no page to take it ends with no wait. The frames it gives back leave the
+ * `*n` of `taken`. */
+static void group_rows(uintptr_t *taken, uint32_t *n)
+{
+    static struct filemap_hand hand;
+    struct mem_target t;
+
+    k_memset(&t, 0, sizeof(t));
+    t.in = any_group;
+    t.files = 1;
+    t.hand = &hand;
+    k_memset(&walk, 0, sizeof(walk));
+    walk.locked = LOCKED;
+    walk.clean = 8;
+    walk.frames = taken + *n - 8;
+    walk.at = LOCKED + 8u;
+    check(mem_reclaim_in_whole(&t, 4) == 4 && walk.clean == 4 && walk.turns == 0,
+          "a group's reclaim goes on past the first end of its walk to the pages it wants");
+    walk.held = 1;
+    walk.unlock_after = 5;
+    check(mem_reclaim_in_whole(&t, 4) == 4 && walk.clean == 0 && walk.turns == 5,
+          "and waits for the lock of a file");
+    *n -= 8;
+    check(mem_reclaim_in_whole(&t, 4) == 0 && walk.turns == 5, "with no page it ends at once");
+    walk.held = 1;
+    walk.unlock_after = 0;
+    check(mem_reclaim_in_whole(&t, 4) == 0 && walk.turns == 5u + TICK_HZ,
+          "and while a lock stays held after a second");
+    walk.held = 0;
+}
+
 /** kswapd's turn goes on past the batches that give nothing to the clean pages
  * behind a run of locked ones, on lists that hold no page; it asks for them too
  * when the file side's share is nothing, and it ends when there are none or
@@ -889,6 +942,7 @@ static void kswapd_rows(void)
     got = kswapd_turn(0, want, taken, n, 3);
     n -= got;
     check(got == want && walk.turns == 3, "whose pages it takes once the lock is let go");
+    group_rows(taken, &n);
     kswapd_proc = NULL;
     mem_start();
     irq_on = 0;
