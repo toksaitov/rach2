@@ -1237,13 +1237,15 @@ int paging_take_shmem(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
 /**
  * Put the swap entry of the slot `*(swap_slot_t *)arg` (swap.h) in place of
  * the entry of `mm` at `va` when it maps the frame at `phys`, for swap's
- * `rmap_unmap_as`: a page of private anonymous memory or a private copy,
- * of an unlocked region, not pinned, of a space no driver mirrors. A page
- * that a read brought in zeroed and nothing has stored into (PTE_ZEROFILL)
- * gets an empty entry, and its next access a zeroed page again. The slot
- * counts the entry; the space counts one resident page fewer and one swap
- * entry more; the translation is flushed and the frame's reference dropped,
- * with the references left in `*left`. Answers as `paging_take_clean`.
+ * `rmap_unmap_as`: a page of private anonymous memory or a private copy, of an
+ * unlocked region, not pinned, of a space no driver mirrors. A page that a
+ * read brought in zeroed and nothing has stored into (PTE_ZEROFILL) gets an
+ * empty entry, and its next access a zeroed page again. The slot counts the
+ * entry; the space counts one resident page fewer and one swap entry more; the
+ * translation is flushed and the frame's reference dropped, with the
+ * references left in `*left`. A page within a huge page splits it, as Linux
+ * splits a huge page that its swap has no 2 MiB of slots for. Answers as
+ * `paging_take_clean`.
  */
 int paging_swap_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left, void *arg);
 

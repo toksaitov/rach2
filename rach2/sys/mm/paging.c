@@ -2505,6 +2505,31 @@ int paging_take_shmem(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
     return take_file_entry(mm, va, phys, left, TAKE_MEMORY);
 }
 
+/** Put `swp`, or nothing for a page of zeros, in place of the entry `*e` of
+ * `dir` at `va`, whose huge page, if it lies in one, is split first, and return
+ * the entry it replaced. An exchange: a store another processor makes meanwhile
+ * sets the dirty bit, which tells a written page from one of zeros. The lock
+ * over the page table is held. */
+static pte_t swap_exchange(page_dir_t *dir, uintptr_t va, pte_t *e, pte_t swp)
+{
+    pte_t old, now;
+
+#if MMU_HUGE
+    huge_split(dir, va);
+#else
+    (void)dir;
+    (void)va;
+#endif
+    for (;;) {
+        old = *(volatile pte_t *)e;
+        now = PTE_IS_ZERO(old) ? 0 : swp;
+        if (arch_atomic_cmpxchg_ptr((volatile uintptr_t *)e, (uintptr_t)old, (uintptr_t)now) ==
+            (uintptr_t)old) {
+            return old;
+        }
+    }
+}
+
 int paging_swap_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left, void *arg)
 {
     swap_slot_t slot = *(const swap_slot_t *)arg;
@@ -2529,12 +2554,6 @@ int paging_swap_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
         mm_ptl_unlock(mm, lock);
         return -1;
     }
-#if MMU_HUGE
-    if (mmu_user_huge(dir, va)) {
-        mm_ptl_unlock(mm, lock);
-        return RMAP_KEEP;
-    }
-#endif
     if (!r || va < r->start) {
         rc = RMAP_KEEP;
     } else if (r->prot & VM_PROT_LOCKED) {
@@ -2545,16 +2564,8 @@ int paging_swap_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
         rc = RMAP_KEEP;
     }
     if (rc == 0) {
-        /* An exchange: a store another processor makes meanwhile sets the
-         * dirty bit, which tells a written page from one of zeros. */
-        for (;;) {
-            now = PTE_IS_ZERO(old) ? 0 : swp;
-            if (arch_atomic_cmpxchg_ptr((volatile uintptr_t *)e, (uintptr_t)old, (uintptr_t)now) ==
-                (uintptr_t)old) {
-                break;
-            }
-            old = *(volatile pte_t *)e;
-        }
+        old = swap_exchange(dir, va, e, swp);
+        now = PTE_IS_ZERO(old) ? 0 : swp;
         if (now == 0) {
             swap_slot_unuse(slot);
         } else {
