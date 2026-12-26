@@ -113,21 +113,24 @@ struct fc_page {
     struct fc_page *older, *younger;         /* the use order */
     struct fc_inode *file;
     uint32_t pgoff;
-    /* The frame's number, its address over PAGE_SIZE, FC_MARK, FC_LOCK and
-     * FC_WS. */
+    /* The frame's number, its address over PAGE_SIZE, FC_MARK, FC_LOCK, FC_WS
+     * and FC_STALL. */
     uint32_t pfn;
 };
 
 /* The bits of `fc_page.pfn` that mark the page whose read starts the next
  * readahead window, Linux's PG_readahead; a page whose read has not ended,
  * which no reader copies or maps, Linux's PG_locked on a folio not yet up
- * to date; and a page of the working set read in again, Linux's
- * PG_workingset, whose wait is a stall of memory. The bits below them are
- * the frame's number, so a frame at or past 2 TiB is not kept. */
+ * to date; a page read in again soon after it went, which Linux has on its
+ * active list, so that it goes as one of the working set; and one that went as
+ * such and came back soon, whose read is a stall of memory, as that of a folio
+ * marked PG_workingset is. The bits below them are the frame's number, so a
+ * frame at or past 1 TiB is not kept. */
 #define FC_MARK     0x80000000u
 #define FC_LOCK     0x40000000u
 #define FC_WS       0x20000000u
-#define FC_PFN_MASK 0x1FFFFFFFu
+#define FC_STALL    0x10000000u
+#define FC_PFN_MASK 0x0FFFFFFFu
 
 /** What the refault history keeps of `p` as it goes (`lru_remember`): the
  * working set's mark of a page read in again, as Linux's workingset_eviction
@@ -738,7 +741,7 @@ static int fc_insert(const struct fc_file *f, uint32_t pgoff, struct fc_page *p,
     struct fc_page *old, **bucket;
     struct fc_inode *file, *spare = NULL, *stale = NULL;
     uint32_t steps = 0, flags = spin_lock_irqsave(&fc_lock);
-    int need_spare;
+    int need_spare, refault;
 
     file = fc_find(f->mnt, f->ino);
     need_spare = !file || !fc_current(file, f);
@@ -803,8 +806,9 @@ static int fc_insert(const struct fc_file *f, uint32_t pgoff, struct fc_page *p,
     pages++;
     lru_file_hold(fc_phys(p), LRU_FILE_CACHE);
     inserted++;
-    if (lru_refault(lru_file_key(f->mnt, f->ino), pgoff, fc_phys(p))) {
-        p->pfn |= FC_WS;
+    refault = lru_refault(lru_file_key(f->mnt, f->ino), pgoff, fc_phys(p));
+    if (refault) {
+        p->pfn |= FC_WS | (refault == LRU_REFAULT_WORKINGSET ? FC_STALL : 0u);
     }
     if (stale) {
         fc_drain_file(stale, &steps, &flags);
@@ -1510,7 +1514,7 @@ static int fc_unlocked(void *arg)
 static void fc_wait_page(const struct fc_file *f, uint32_t pgoff, uint32_t pfn)
 {
     struct fc_wait w;
-    int stall = (pfn & FC_WS) != 0, io;
+    int stall = (pfn & FC_STALL) != 0, io;
     unsigned long pflags;
 
     w.f = f;
@@ -2018,7 +2022,7 @@ int filecache_refault(const struct fd_entry *e, uint32_t pgoff)
     if (!e->ofd || !fc_file_of(e->ofd->vmnt, e->ofd->vnode, &f)) {
         return 0;
     }
-    return lru_refault_recent(lru_file_key(f.mnt, f.ino), pgoff);
+    return lru_refault_workingset(lru_file_key(f.mnt, f.ino), pgoff);
 }
 
 uint32_t filecache_shrink(uint32_t want)

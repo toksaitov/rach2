@@ -202,18 +202,24 @@ void lru_remember(uint32_t a, uint32_t b, uint32_t bits);
 /** The page named by `a` and `b` is back in the frame at `phys`, read from
  * the disk and not yet mapped: count the refault when its eviction is
  * remembered, and have the frame join an active list when the eviction was
- * recent. Returns 1 when it was recent, 0 otherwise. Any context. */
+ * recent. Returns 0 when it was not, LRU_REFAULT_RECENT when it was, and
+ * LRU_REFAULT_WORKINGSET when the page was besides on an active list since it
+ * was last read, as Linux marks such a folio PG_workingset before its read. Any
+ * context. */
+#define LRU_REFAULT_RECENT     1
+#define LRU_REFAULT_WORKINGSET 2
 int lru_refault(uint32_t a, uint32_t b, uintptr_t phys);
 
 /** `lru_refault` of each page `first + i` of the file `a` that bit i of
  * `which` names, in the frame `phys[i]`. */
 void lru_refault_run(uint32_t a, uint32_t first, uint32_t which, const uintptr_t *phys);
 
-/** Whether the page named by `a` and `b`, about to be read from the disk,
- * went recently enough that `lru_refault` would activate it, so that the
- * read is a stall of memory (psi.h). Looks, and changes nothing. Any
- * context. */
-int lru_refault_recent(uint32_t a, uint32_t b);
+/** Whether `lru_refault` would answer LRU_REFAULT_WORKINGSET for the page named
+ * by `a` and `b`, about to be read from the disk, so that the read is a stall
+ * of memory (psi.h). The first return of a page is none, however soon: it may
+ * be used no more, and only what was in use and went is a loss of the working
+ * set. Looks, and changes nothing. Any context. */
+int lru_refault_workingset(uint32_t a, uint32_t b);
 
 /**
  * Age the lists and reclaim up to `want` frames from their inactive tails,

@@ -836,20 +836,20 @@ static int shadow_may_hold(uint32_t a, uint32_t b)
     return e->key == key;
 }
 
-int lru_refault_recent(uint32_t a, uint32_t b)
+int lru_refault_workingset(uint32_t a, uint32_t b)
 {
     struct lru_shadow *e;
     uint32_t key, flags;
-    int recent;
+    int working;
 
     if (!_shadows || !shadow_may_hold(a, b)) {
         return 0;
     }
     flags = spin_lock_irqsave(&lru_lock);
     e = shadow_slot(a, b, &key);
-    recent = e->key == key && shadow_recent(e->value);
+    working = e->key == key && (e->value & LRU_SHADOW_WORKINGSET) && shadow_recent(e->value);
     spin_unlock_irqrestore(&lru_lock, flags);
-    return recent;
+    return working;
 }
 
 /** Have frame `f`, whose page came back soon after an eviction, join an
@@ -877,7 +877,7 @@ int lru_refault(uint32_t a, uint32_t b, uintptr_t phys)
 {
     struct lru_shadow *e;
     uint32_t key, flags, value, f = frame_of(phys);
-    int anon, recent;
+    int anon, rc = 0;
 
     if (!_shadows || !shadow_may_hold(a, b)) {
         return 0;
@@ -896,8 +896,8 @@ int lru_refault(uint32_t a, uint32_t b, uintptr_t phys)
     } else {
         _events.refault_file++;
     }
-    recent = shadow_recent(value);
-    if (recent) {
+    if (shadow_recent(value)) {
+        rc = LRU_REFAULT_RECENT;
         _clock++;
         if (anon) {
             _events.activate_anon++;
@@ -905,6 +905,7 @@ int lru_refault(uint32_t a, uint32_t b, uintptr_t phys)
             _events.activate_file++;
         }
         if (value & LRU_SHADOW_WORKINGSET) {
+            rc = LRU_REFAULT_WORKINGSET;
             if (anon) {
                 _events.restore_anon++;
             } else {
@@ -917,7 +918,7 @@ int lru_refault(uint32_t a, uint32_t b, uintptr_t phys)
         }
     }
     spin_unlock_irqrestore(&lru_lock, flags);
-    return recent;
+    return rc;
 }
 
 void lru_refault_run(uint32_t a, uint32_t first, uint32_t which, const uintptr_t *phys)

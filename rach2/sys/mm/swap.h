@@ -174,19 +174,19 @@ int swap_cache_get(swap_slot_t s, uintptr_t *phys);
  * the swap lock. */
 int swap_cache_ready(swap_slot_t s);
 
-/** Sleep until no read of slot `s` is under way. The caller holds no
- * lock. */
+/** Sleep until no read of slot `s` is under way: a wait for a disk, and a stall
+ * of memory for a page of the working set, as the read itself is (`swap_read`)
+ * and as Linux's folio_wait_bit_common counts one. The caller holds no lock. */
 void swap_wait_read(swap_slot_t s);
 
 /**
- * Read slot `s` into the frame `phys`, a new frame of the caller's, which
- * the cache keeps a reference of its own on: 0 once it is read, -EEXIST
- * when another fault put a frame of the slot in the cache first, -ENOENT
- * when no entry names the slot any more, or -EIO when the read failed,
- * after which the frame is out of the cache. The read sleeps; the caller
- * holds no spinlock and no space's regions' lock. A
- * read of a page that went recently enough to join an active list is a
- * stall of memory meanwhile (psi.h, `lru_refault_recent`).
+ * Read slot `s` into the frame `phys`, a new frame of the caller's, which the
+ * cache keeps a reference of its own on: 0 once it is read, -EEXIST when
+ * another fault put a frame of the slot in the cache first, -ENOENT when no
+ * entry names the slot any more, or -EIO when the read failed, after which the
+ * frame is out of the cache. The read sleeps; the caller holds no spinlock and
+ * no space's regions' lock. A read of a page of the working set that went
+ * recently is a stall of memory meanwhile (psi.h, `lru_refault_workingset`).
  */
 int swap_read(swap_slot_t s, uintptr_t phys);
 

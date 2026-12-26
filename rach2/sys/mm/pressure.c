@@ -1755,7 +1755,7 @@ int mem_kswapd_failed(void)
 /** The working set read back since `*seen`, which moves to now: what a
  * reclaim gave back that came back at once, so that reclaim that only
  * churns the working set makes no progress. A page counts whose eviction was
- * recent, within the size of the active lists (`lru_refault_recent`); while
+ * recent, within the size of the active lists (`lru_refault`); while
  * reclaim has only a few pages left (`mem_reclaim_tiny`), whose active list
  * may be empty, every page whose eviction the history holds. */
 static uint64_t reclaim_churn(struct churn_seen *seen)
