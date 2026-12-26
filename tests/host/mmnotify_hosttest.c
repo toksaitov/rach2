@@ -163,10 +163,21 @@ uint64_t filecache_changes(void)
     return 0;
 }
 
-/** No page held. */
+/* The pages of the file page cache, and the frames that it, the tables of
+ * mapped files or both hold. */
+static uint32_t cached_files;
+static size_t file_frames;
+
+/** `cached_files` pages. */
 uint32_t filecache_pages(void)
 {
-    return 0;
+    return cached_files;
+}
+
+/** `file_frames` frames. */
+size_t lru_file_frames(void)
+{
+    return file_frames;
 }
 
 /** Nothing. */
@@ -1327,6 +1338,28 @@ static void reap_rows(void)
     model_shmem = NULL;
 }
 
+/** A page of a file counts once in what programs can still have, whether the
+ * file page cache has it, a mapped file's table, both, or a mapping alone. */
+static void file_frames_rows(void)
+{
+    size_t none = mem_available();
+
+    check(mem_file_frames() == 0, "no page of a file is counted where none is");
+    cached_files = 10;
+    check(mem_file_frames() == 10, "with the lists off the cache's pages count");
+    file_frames = 25;
+    held_files = 25;
+    listed_files = 20;
+    check(mem_file_frames() == 25, "a page the cache lends to a table counts once");
+    check(mem_available() == none + 25, "and programs can have it");
+    cached_files = 0;
+    check(mem_file_frames() == 25, "a page counts on when the cache lets it go");
+    listed_files = 30;
+    check(mem_file_frames() == 30, "a mapping's own copy counts beside the tables' pages");
+    file_frames = held_files = listed_files = 0;
+    check(mem_available() == none, "and none is left");
+}
+
 /** Run the rows, or with `--lock-only` the faults that let the regions' lock
  * go and the walk that waits for one, alone. */
 int main(int argc, char **argv)
@@ -1344,6 +1377,7 @@ int main(int argc, char **argv)
     paging_rows();
     shrinker_rows();
     unmapped_rows();
+    file_frames_rows();
     kswapd_rows();
     lock_rows();
     whole_rows();

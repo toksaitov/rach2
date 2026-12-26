@@ -5363,8 +5363,9 @@ static void ap_frames_as_kb(struct procfs_text *t, size_t frames)
  * Render /proc/meminfo from the physical frame pool.
  *
  * The pool is the whole of what this machine manages, so MemTotal and MemFree
- * are the two counts outright. Buffers and Cached are what the buffer cache
- * and the page caches hold, the disk window's and the file page cache's, and
+ * are the two counts outright. Buffers is what the buffer cache holds, Cached
+ * the pages of files, the disk window's, the file page cache's and those that
+ * only a mapping of the file still holds (`mem_file_frames`), and
  * KReclaimable the heap's freed runs it keeps mapped for reuse
  * (`kheap_reclaimable`), all of which reclaim gives back under pressure, so
  * MemAvailable counts them with the free frames (`mem_available`). Shmem is
@@ -5377,7 +5378,7 @@ static void ap_frames_as_kb(struct procfs_text *t, size_t frames)
  * (mm/zswap.h). Active and Inactive, with their anon and file parts, and
  * Unevictable are the page lists (mm/lru.h), which hold the pages processes
  * map: Linux's lists hold its page cache's unmapped pages too, which here
- * Cached counts alone. HeapPages and HeapUsed are the kernel heap's pages and
+ * only Cached counts. HeapPages and HeapUsed are the kernel heap's pages and
  * the bytes in use inside it, for a test that makes and frees objects and
  * requires the heap back where it started. RcuPending counts queued callbacks
  * that have yet to return. RmapRecords counts the reverse map's records, one
@@ -5407,7 +5408,7 @@ static int procfs_gen_meminfo(struct procfs_text *t)
     size_t low_total = frame_window_total_count();
     size_t low_free = frame_window_free_count();
     uint32_t buffers = bcache_resident();
-    uint32_t cached = pc_resident() + filecache_pages();
+    size_t cached = mem_file_frames();
     uint32_t kreclaim = kheap_reclaimable();
     uint32_t anon_huge = thp_mapped();
     uint32_t rcu_pending = rcu_callbacks_pending();

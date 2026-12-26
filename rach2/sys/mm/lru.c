@@ -102,6 +102,14 @@ struct lru_list {
 
 static struct lru_link *_links;
 static uint8_t *_state;
+
+/* Who holds each frame as a page of a file (LRU_FILE_*, lru.h), a byte each,
+ * and the frames that somebody does, each counted once: the file page cache
+ * lends its frames to a mapped file's table, so neither the pages of the one
+ * nor of the other nor their sum are the pages files have in memory. Both
+ * change in atomic steps, under no lock of their own. */
+static uint8_t *_file_held;
+static size_t _file_frames;
 static size_t _frame_count;
 static struct lru_list _lists[LRU_LISTS];
 static struct lru_counts _events; /* the events alone; the sizes are `_lists` */
@@ -202,7 +210,7 @@ void lru_init(size_t frames)
         (uint32_t)((frames * sizeof(struct lru_link) + PAGE_SIZE - 1) / PAGE_SIZE);
     uint32_t state_pages = (uint32_t)((frames + PAGE_SIZE - 1) / PAGE_SIZE);
     struct lru_link *links;
-    uint8_t *state;
+    uint8_t *state, *held;
     int i;
 
     if (!rmap_ready() || frames / 2u > 0x7FFFFFFFu) {
@@ -211,23 +219,29 @@ void lru_init(size_t frames)
     }
     links = kalloc_pages(link_pages, NULL);
     state = kalloc_pages(state_pages, NULL);
-    if (!links || !state) {
+    held = kalloc_pages(state_pages, NULL);
+    if (!links || !state || !held) {
         if (links) {
             kfree_pages(links, link_pages);
         }
         if (state) {
             kfree_pages(state, state_pages);
         }
+        if (held) {
+            kfree_pages(held, state_pages);
+        }
         klog(KLOG_WARN, "lru", "off: no room in the heap for %lu frames", (unsigned long)frames);
         return;
     }
     k_memset(links, 0, (size_t)link_pages * PAGE_SIZE);
     k_memset(state, 0, (size_t)state_pages * PAGE_SIZE);
+    k_memset(held, 0, (size_t)state_pages * PAGE_SIZE);
     shadows_init(frames);
     for (i = 0; i < NR_CPUS; i++) {
         spin_lock_init(&_batches[i].lock, "lru_batch");
     }
     _links = links;
+    _file_held = held;
     _frame_count = frames;
     _state = state; /* last: the hooks look at it */
     mem_shrinker_register(&_shrinker);
@@ -247,12 +261,12 @@ static uint32_t state_of(uint32_t f)
     return *(const volatile uint8_t *)&_state[f];
 }
 
-/** Make the state of frame `f` `now` if it is `was`, in one step: 1 when it
- * was. The step is on the word the byte lies in, whose other bytes are other
- * frames' and may change meanwhile. */
-static int state_change(uint32_t f, uint32_t was, uint32_t now)
+/** Make byte `f` of `bytes`, which has one for each frame, `now` if it is
+ * `was`, in one step: 1 when it was. The step is on the word the byte lies in,
+ * whose other bytes are other frames' and may change meanwhile. */
+static int byte_change(uint8_t *bytes, uint32_t f, uint32_t was, uint32_t now)
 {
-    volatile unsigned int *word = (volatile unsigned int *)(void *)_state + f / 4u;
+    volatile unsigned int *word = (volatile unsigned int *)(void *)bytes + f / 4u;
     unsigned int shift = f % 4u * 8u, old;
 
     do {
@@ -262,6 +276,58 @@ static int state_change(uint32_t f, uint32_t was, uint32_t now)
         }
     } while (arch_atomic_cmpxchg(word, old, (old & ~(0xFFu << shift)) | now << shift) != old);
     return 1;
+}
+
+/** Make the state of frame `f` `now` if it is `was` (`byte_change`). */
+static int state_change(uint32_t f, uint32_t was, uint32_t now)
+{
+    return byte_change(_state, f, was, now);
+}
+
+/** Set the holders of frame `f` to those it has with `add` and without
+ * `gone`, and count the frame when it gets its first or loses its last. */
+static void file_holders(uint32_t f, uint32_t add, uint32_t gone)
+{
+    volatile uintptr_t *at = (volatile uintptr_t *)&_file_frames;
+    uint32_t was, now;
+    uintptr_t old;
+
+    do {
+        was = *(const volatile uint8_t *)&_file_held[f];
+        now = (was | add) & ~gone;
+    } while (was != now && !byte_change(_file_held, f, was, now));
+    if ((was == 0) == (now == 0)) {
+        return;
+    }
+    do {
+        old = *at;
+    } while (arch_atomic_cmpxchg_ptr(at, old, now ? old + 1u : old - 1u) != old);
+}
+
+void lru_file_hold(uintptr_t phys, uint32_t holder)
+{
+    uint32_t f = frame_of(phys);
+
+    if (f) {
+        file_holders(f, holder, 0);
+    }
+}
+
+void lru_file_drop(uintptr_t phys, uint32_t holder)
+{
+    uint32_t f = frame_of(phys);
+
+    if (f) {
+        file_holders(f, 0, holder);
+    }
+}
+
+size_t lru_file_frames(void)
+{
+    size_t n = *(const volatile size_t *)&_file_frames;
+
+    /* A drop may be counted before the hold it undoes. */
+    return n < _frame_count ? n : 0;
 }
 
 /** Whether a frame in state `s` is on a list or a scan's, so that only the

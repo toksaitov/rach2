@@ -153,15 +153,25 @@ size_t mem_wmark_low(void);
 size_t mem_wmark_high(void);
 
 /**
+ * The frames that hold pages of files on disks, each once: those of the page
+ * caches, those that only the table of a mapped file still holds, since the
+ * file page cache may let go of a page that a program maps, and a private
+ * mapping's own copies of pages of a file that has no table, as far as the file
+ * lists show more pages than the tables hold. Linux's two file lists hold them
+ * all, a locked page aside, which counts here. Any context.
+ */
+size_t mem_file_frames(void);
+
+/**
  * The frames programs can still have without swap, /proc/meminfo's
- * MemAvailable: the free ones and those of the buffer cache, of the page caches
- * and of the heap's freed runs, all of which reclaim gives back, as Linux's
- * si_mem_available adds its reclaimable kernel memory, less the high watermark,
- * the reserve among it, which no program is given, as Linux takes off
- * `totalreserve_pages`; never below 0. Linux keeps back up to half of the
- * caches as well, for the working set they hold, which here would move the
- * figure as frames pass between the free count and the caches, and the leak
- * probes judge it across such moves. Any context.
+ * MemAvailable: the free ones, those of the buffer cache, those of files' pages
+ * (`mem_file_frames`) and those of the heap's freed runs, all of which reclaim
+ * gives back, as Linux's si_mem_available adds its reclaimable kernel memory,
+ * less the high watermark, the reserve among it, which no program is given, as
+ * Linux takes off `totalreserve_pages`; never below 0. Linux keeps back up to
+ * half of the caches as well, for the working set they hold, which here would
+ * move the figure as frames pass between the free count and the caches, and the
+ * leak probes judge it across such moves. Any context.
  */
 size_t mem_available(void);
 
