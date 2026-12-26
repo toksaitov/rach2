@@ -31,12 +31,14 @@
  * its directory hears of the removal, and those of a file with two removed
  * names with the first name let go of, though the file is open by the other.
  * The reads and writes of a FIFO and of a device are told to its own watches
- * and not to its directory's, and a pseudo-terminal's master tells nothing. A
- * truncation by path and a change of attributes, by the file's own path, a
- * symbolic link or the link of /proc/self/fd, are told to the directory the
- * file is in under its name there, and then to the file. execve tells of the
- * open and the reads of a script and of its program, of the script's close and,
- * once the process that runs it ends, of the program's.
+ * and not to its directory's, and a pseudo-terminal's master tells nothing.
+ * Those of a file of /proc or /sys, and the reads of a directory there, are
+ * told to both, as on a disk. A truncation by path and a change of attributes,
+ * by the file's own path, a symbolic link or the link of /proc/self/fd, are
+ * told to the directory the file is in under its name there, and then to the
+ * file. execve tells of the open and the reads of a script and of its program,
+ * of the script's close and, once the process that runs it ends, of the
+ * program's.
  *
  * inotify_init made with inline assembly
  * leaves the caller's EBX, which i386 code keeps its global offset table in, as
@@ -168,6 +170,7 @@ enum {
     TWO_NAMES,
     FIFO_USED,
     DEVICE_USED,
+    TABLE_USED,
     CUT_BY_PATH,
     CHANGED_BY_LINK,
     PROGRAM_RUN,
@@ -224,6 +227,7 @@ static const struct {
     {"two-names", "a file whose two names are removed, open by both and by one"},
     {"fifo-used", "a FIFO read and written"},
     {"device-used", "devices read and written"},
+    {"table-used", "files and a directory of /proc and /sys read and written"},
     {"cut-by-path", "a file truncated by its path and by a link"},
     {"changed-by-link", "a file whose attributes are changed through a link"},
     {"program-run", "a script and its program run by execve"},
@@ -1053,6 +1057,55 @@ static int device_used(int fd)
     return expect_as(fd, w, COUNT(w), DEVICE_USED, NAMED);
 }
 
+/** On the instance `fd`, this process's comm, which was open before, is read
+ * and closed, opened with O_TRUNC, written its own name and closed, and the
+ * directory of the processors in /sys and a file in it are read: each file's
+ * directory and its own watch hear of all of it, as of a file on a disk.
+ * Returns 0, or 1 once the failure is reported. */
+static int table_used(int fd)
+{
+    static const struct want w[] = {{1, IN_ACCESS, "comm"},
+                                    {2, IN_ACCESS, ""},
+                                    {1, IN_CLOSE_NOWRITE, "comm"},
+                                    {2, IN_CLOSE_NOWRITE, ""},
+                                    {1, IN_OPEN, "comm"},
+                                    {2, IN_OPEN, ""},
+                                    {1, IN_MODIFY, "comm"},
+                                    {2, IN_MODIFY, ""},
+                                    {1, IN_MODIFY, "comm"},
+                                    {2, IN_MODIFY, ""},
+                                    {1, IN_CLOSE_WRITE, "comm"},
+                                    {2, IN_CLOSE_WRITE, ""},
+                                    {3, IN_OPEN | IN_ISDIR, ""},
+                                    {3, IN_ACCESS | IN_ISDIR, ""},
+                                    {3, IN_OPEN, "possible"},
+                                    {4, IN_OPEN, ""},
+                                    {3, IN_ACCESS, "possible"},
+                                    {4, IN_ACCESS, ""},
+                                    {3, IN_CLOSE_NOWRITE, "possible"},
+                                    {4, IN_CLOSE_NOWRITE, ""},
+                                    {3, IN_CLOSE_NOWRITE | IN_ISDIR, ""}};
+    static const char cpus[] = "/sys/devices/system/cpu";
+    char name[16], buf[512] __attribute__((aligned(8)));
+    int f = open("/proc/self/comm", O_RDONLY), g, d;
+    ssize_t n;
+
+    if (f < 0 || inotify_add_watch(fd, "/proc/self", IN_ALL_EVENTS) != 1 ||
+        inotify_add_watch(fd, "/proc/self/comm", IN_ALL_EVENTS) != 2 ||
+        inotify_add_watch(fd, cpus, IN_ALL_EVENTS) != 3 ||
+        inotify_add_watch(fd, "/sys/devices/system/cpu/possible", IN_ALL_EVENTS) != 4 ||
+        (n = read(f, name, sizeof name)) <= 1 || close(f) != 0 ||
+        (g = open("/proc/self/comm", O_WRONLY | O_TRUNC)) < 0 ||
+        write(g, name, (size_t)n - 1) != n - 1 || close(g) != 0 ||
+        (d = open(cpus, O_RDONLY | O_DIRECTORY)) < 0 ||
+        syscall(SYS_getdents64, d, buf, sizeof buf) <= 0 ||
+        (f = open("/sys/devices/system/cpu/possible", O_RDONLY)) < 0 ||
+        read(f, buf, sizeof buf) <= 0 || close(f) != 0 || close(d) != 0) {
+        return fail(TABLE_USED);
+    }
+    return expect_as(fd, w, COUNT(w), TABLE_USED, NAMED);
+}
+
 /** Make the file "p/a" and the symbolic link "p/s/k" to it, and watch "p", the
  * file and "p/s" on the instance `fd` as 1, 2 and 3: the file's descriptor, or
  * -1 with errno. */
@@ -1228,8 +1281,9 @@ static int ends(void)
            alone(device_early, DEVICE_EARLY) || alone(directory_early, DIRECTORY_EARLY) ||
            alone(name_again, NAME_AGAIN) || alone(removed_order, REMOVED_ORDER) ||
            alone(two_names, TWO_NAMES) || alone(fifo_used, FIFO_USED) ||
-           alone(device_used, DEVICE_USED) || alone(cut_by_path, CUT_BY_PATH) ||
-           alone(changed_by_link, CHANGED_BY_LINK) || alone(program_run, PROGRAM_RUN);
+           alone(device_used, DEVICE_USED) || alone(table_used, TABLE_USED) ||
+           alone(cut_by_path, CUT_BY_PATH) || alone(changed_by_link, CHANGED_BY_LINK) ||
+           alone(program_run, PROGRAM_RUN);
 }
 
 int main(int argc, char **argv)
