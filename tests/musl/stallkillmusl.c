@@ -2,8 +2,8 @@
  * stallkillmusl: a manual check of the rule of a sustained stall
  * (rach2/sys/mm/pressure.h, `mem_watch_low`): that a working set past memory,
  * with swap to spare, costs one disposable process killed with reason stall
- * 20 to 40 seconds in, and that a load which writes as much memory out once
- * and goes on survives.
+ * once its unit's full pressure has stood at the rule's limit for 20 seconds,
+ * and that a load which writes as much memory out once and goes on survives.
  *
  * Usage: stallkillmusl DEVICE
  *
@@ -13,23 +13,24 @@
  * oom_score_adj to -1000, so that only its children's memory goes to swap
  * and only they may be chosen.
  *
- * * progress: a child at oom_score_adj 500 writes STREAM_MIB of fresh   memory
- * every 100 ms for STREAM_SECONDS, each page once, up to five   times the
- * machine's memory, and exits. Reclaim writes its memory out as   fast as it
- * comes, and nothing of it is read back, so it must end of   itself with no
- * victim chosen. * stall: a holder at oom_score_adj -1000 writes a little more
- * than the   thrasher will and sleeps, so that only its protection keeps it
- * from   being the first choice. Then a thrasher at 0 writes a region of a
- * quarter more than MemAvailable and touches its pages in a random order
- * from THRASH_THREADS threads a processor, as a program of many threads does
- * whose   working set no longer fits, until it dies. It is alone in a group
- * right below the root, a unit, whose own full pressure the rule judges, as
- * systemd-oomd does, and which its memory.pressure shows. The thrasher must
- * die of SIGKILL, with one victim counted, of reason stall (oom_kill_stall
- * in /proc/vmstat), once the avg10 of that file's full line has stood at   50%
- * for 20 seconds, less what the averages' step of 2 seconds and the   rule's
- * look once a second leave open, and the kernel log must name it with   reason
- * stall after the rule's own line. The holder must still live.
+ * * progress: a child at oom_score_adj 500 writes STREAM_MIB of fresh memory
+ *   every 100 ms for STREAM_SECONDS, each page once, up to five times the
+ *   machine's memory, and exits. Reclaim writes its memory out as fast as it
+ *   comes, and nothing of it is read back, so it must end of itself with no
+ *   victim chosen.
+ * * stall: a holder at oom_score_adj -1000 writes a little more than the
+ *   thrasher will and sleeps, so that only its protection keeps it from being
+ *   the first choice. Then a thrasher at 0 writes a region of a quarter more
+ *   than MemAvailable and touches its pages in a random order from
+ *   THRASH_THREADS threads a processor, as a program of many threads does
+ *   whose working set no longer fits, until it dies. It is alone in a group
+ *   right below the root, a unit, whose own full pressure the rule judges, as
+ *   systemd-oomd does, and which its memory.pressure shows. The thrasher must
+ *   die of SIGKILL, with one victim counted, of reason stall (oom_kill_stall
+ *   in /proc/vmstat), once the avg10 of that file's full line has stood at
+ *   50% for 20 seconds, less what the averages' step of 2 seconds and the
+ *   rule's look once a second leave open, and the kernel log must name it
+ *   with reason stall after the rule's own line. The holder must still live.
  *
  * Every 5 seconds of each row it prints free memory, swap in use, the
  * machine's memory pressure and the working set read back, for the record.
@@ -37,16 +38,17 @@
  * on, so that the pages reclaim swaps go to the area, as the rows count
  * them, and not to the pool of compressed pages, which keeps them in memory.
  * It prints STALLKILLMUSL OK and exits 0 when every check held, or
- * STALLKILLMUSL FAIL with the reason of each that failed and exits 1. Run it
- * as root on a machine of 128 MiB and two processors with no other area on,
- * from the debug shell, under KVM, with a disk of 1 GiB whose first partition
- * mkswap has prepared and which QEMU holds to 2000 requests a second
- * (throttling.iops-total=2000). The figure passes 50% only where the threads
- * wait for the disk most of the time. In such a unit it stands at 66% here and
- * at 56 to 60% on Linux 6.18; with 5000 requests a second at 50 to 52% here and
- * 45 to 49% there, about the limit, and on a disk as fast as the host's memory
- * at 27% and 31%, where nothing is ended. Under TCG a fault's own work takes as
- * long as its read:
+ * STALLKILLMUSL FAIL with the reason of each that failed and exits 1.
+ *
+ * Run it as root on a machine of 128 MiB and two processors or four with no
+ * other area on, from the debug shell, under KVM, with a disk of 1 GiB whose
+ * first partition mkswap has prepared and which QEMU holds to 2000 requests a
+ * second (throttling.iops-total=2000). The figure passes 50% only where the
+ * threads wait for the disk most of the time. In such a unit it stands at 66%
+ * here and at 56 to 60% on Linux 6.18; with 5000 requests a second at 50 to
+ * 52% here and 45 to 49% there, about the limit, and on a disk as fast as the
+ * host's memory at 27% and 31%, where nothing is ended. Under TCG a fault's
+ * own work takes as long as its read:
  *
  *     exec /musl/stallkillmusl /dev/disk0p1
  */
@@ -340,8 +342,8 @@ static void *thrash_thread(void *arg)
 
 /** The stall row's thrasher: join the unit, write `bytes`, say so on `done`,
  * then touch its pages from THRASH_THREADS threads a processor until it is
- * ended, as a program of many threads does whose working set no longer fits.
- * */
+ * ended, as a program of many threads does whose working set no longer
+ * fits. */
 static void thrash(size_t bytes, int done)
 {
     pthread_t t;
