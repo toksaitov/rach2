@@ -114,6 +114,9 @@ musl/pifutexmusl
 # Faults to handlers, SA_RESTART, the alternate stack, int3, the pending set,
 # sigsuspend's mask and SIGCHLD's siginfo.
 musl/sigframemusl
+# Calls, faults and interrupts that enter the kernel with the direction flag
+# set, as musl's memmove sets it.
+musl/dirflagmusl
 # How many mappings a process may hold.
 musl/vmamusl
 # The file calls GNU libc makes: paths of PATH_MAX bytes, the descriptor forms

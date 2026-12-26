@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "family_id": "guest.stress",
-  "summary": "A KRFFS root on a disk on IDE, written and read through a page cache half the size of the data or less; the program is tests/stressprobe.c",
+  "summary": "A KRFFS root on a disk on IDE, written and read through a page cache smaller than the data; the program is tests/stressprobe.c",
   "cases": [
     {
       "case_id": "guest.stress.stressprobe",

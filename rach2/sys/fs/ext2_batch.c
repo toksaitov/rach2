@@ -1481,10 +1481,15 @@ int ext2_writeback_room(struct ext2_mount *em, int synchronous)
  * medium, before the mount is published or made writable.
  *
  * Each buffer is one page of the heap, which is one cache block, so no
- * buffer needs pages next to another's. A mount that cannot have them all
- * fails with ENOMEM, gives back what it took and leaves `em->wb` NULL, so
- * that a later remount sets the batch up again. 0, -ENOMEM, or the error of
- * `ext2_sb_store`, after which the batch stays.
+ * buffer needs pages next to another's. The heap refuses a page at the
+ * reserve without reclaiming, and the batch takes EXT2_WB_DATA + EXT2_WB_META
+ * of them in a row, so a refused page is asked for again once reclaim has had
+ * a turn (`ext2_memory_wait`), as Linux's allocator reclaims before it refuses
+ * a page: on a machine of 32 MiB a mount failed here with the caches holding
+ * 168 frames. A mount that cannot have them all, its caller being ended or the
+ * device lost, fails with ENOMEM, gives back what it took and leaves `em->wb`
+ * NULL, so that a later remount sets the batch up again. 0, -ENOMEM, or the
+ * error of `ext2_sb_store`, after which the batch stays.
  */
 int ext2_writeback_init(struct ext2_mount *em)
 {
@@ -1496,7 +1501,9 @@ int ext2_writeback_init(struct ext2_mount *em)
     }
     spin_lock_init(&wb->lock, "ext2 batch lists");
     for (i = 0; i < EXT2_WB_DATA + EXT2_WB_META; i++) {
-        wb->slot[i] = kalloc_pages(1, 0);
+        do {
+            wb->slot[i] = kalloc_pages(1, 0);
+        } while (!wb->slot[i] && !ext2_write_killed() && ext2_memory_wait(em));
         if (!wb->slot[i]) {
             ext2_writeback_free(wb);
             return -ENOMEM;

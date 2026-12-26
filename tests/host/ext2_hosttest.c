@@ -588,14 +588,18 @@ void sched_service_point(void)
 
 /* A refusal row gives the heap pages back at the first reclaim. */
 extern long kheap_host_pages_left;
-static int pressure_grant, pressure_reclaims;
+static int pressure_grant, pressure_reclaims, pressure_kill;
 
-/** The pressure row's reclaim makes the next allocation possible. */
+/** The pressure row's reclaim makes the next allocation possible, or with
+ * `pressure_kill` set delivers SIGKILL to the process that waits for it. */
 void mem_balance(void)
 {
     if (pressure_grant && kheap_host_pages_left == 0) {
         pressure_reclaims++;
         kheap_host_pages_left = -1;
+    }
+    if (pressure_kill) {
+        current_proc->sig_pending |= KSIG_BIT(SIGKILL);
     }
 }
 
@@ -5096,11 +5100,13 @@ static void reserve_run_row(void)
 }
 
 /**
- * A remount writable whose batch the heap cannot give fails with `ENOMEM`
- * and keeps the mount read-only; the next remount, with the heap restored,
- * sets the whole batch up, and a file written through it leaves a clean
- * volume. The heap gives one page and refuses the second, so that the
- * failed remount has taken part of a batch.
+ * A remount writable whose batch the heap refuses a page of waits for
+ * reclaim and asks again (`ext2_writeback_init`). One whose caller is ended
+ * in that wait fails with `ENOMEM` and keeps the mount read-only; the next
+ * remount, whose reclaim gives the pages back, sets the whole batch up, and
+ * a file written through it leaves a clean volume. The heap gives one page
+ * and refuses the second each time, so that the failed remount has taken
+ * part of a batch.
  */
 static void remount_nomem_row(void)
 {
@@ -5111,12 +5117,22 @@ static void remount_nomem_row(void)
     use_image(wimg, wbytes);
     check(mount_ro() == 0, "the remount volume mounts read-only");
     kheap_host_pages_left = 1;
+    pressure_kill = 1;
     rc = OPS->remount(&mnt, rw_flags, NULL);
+    pressure_kill = 0;
+    current_proc->sig_pending &= ~KSIG_BIT(SIGKILL);
     kheap_host_pages_left = -1;
-    check(rc == -ENOMEM, "a remount writable without the pages of a batch is ENOMEM");
+    check(rc == -ENOMEM, "a remount writable ended in its wait for a batch's pages is ENOMEM");
     check(make_file(mnt.root, "refused", &rc) == 0 && rc == -EROFS,
           "and the mount stays read-only");
-    check(OPS->remount(&mnt, rw_flags, NULL) == 0, "the next remount writable succeeds");
+    kheap_host_pages_left = 1;
+    pressure_grant = 1;
+    pressure_reclaims = 0;
+    rc = OPS->remount(&mnt, rw_flags, NULL);
+    pressure_grant = 0;
+    kheap_host_pages_left = -1;
+    check(rc == 0 && pressure_reclaims == 1,
+          "the next remount writable has its refused page after one reclaim");
     mnt.flags = rw_flags;
     f = make_file(mnt.root, "after", &rc);
     check(f && write_at(f, pattern, 5000, 0) == 0, "and a file is written through its batch");
@@ -7454,6 +7470,47 @@ static void entry_rows(void)
 }
 
 /**
+ * A grow stopped while `resize2fs` rewrites the resize inode leaves that
+ * inode with a zeroed double-indirect block and an `i_blocks` of that block
+ * alone, so that it names none of the blocks kept after the descriptor
+ * tables. They are sound and no file may take them: the check counts them
+ * by themselves and none as lost, the volume mounts writable with the error
+ * bit set, and `e2fsck -fy` recreates the inode.
+ */
+static void resize_unnamed_row(const char *img)
+{
+    static const unsigned char zero[1024];
+    char want[96];
+    uint64_t bytes;
+    long dind, named;
+
+    /* At 1 KiB blocks a volume of 16 MiB has two groups and such blocks. */
+    bytes = build_image(img, 1024, 128, PROFILE, 16, "tree");
+    dind = debugfs_number(img, "stat <7>", "(DIND):");
+    named = debugfs_number(img, "stat <7>", "TOTAL: ") - 1;
+    if (bytes == 0 || dind <= 0 || named <= 0) {
+        check(0, "the resize inode of the volume for its row");
+        return;
+    }
+    if (!debugfs_script(img, "ssv state 0\nsif <7> blocks 2\n")) {
+        check(0, "the emptied resize inode for its row");
+        return;
+    }
+    poke(img, dind * 1024, zero, sizeof(zero));
+    use_image(img, bytes);
+    last_check[0] = 0;
+    check_log[0] = 0;
+    snprintf(want, sizeof(want), "check: %ld reserved descriptor blocks the resize inode", named);
+    check(mount_rw() == 0 && (mnt.flags & VFS_MS_RDONLY) == 0 && strstr(last_check, want) != 0,
+          "the blocks an emptied resize inode no longer names are counted as its own");
+    check(strstr(check_log, "lost blocks") == 0, "and none of them as lost");
+    check(fill_volume() == 0 && unmount_rw() == 0 && disk_state(img) == 2,
+          "and filling the volume takes none of them and leaves the error bit set");
+    check(ext2_fixture_fsck(img, "-fy", fix_path("repair.out")) == 1 && e2fsck_clean(img),
+          "e2fsck -fy recreates the inode and finds nothing else");
+}
+
+/**
  * Mount volumes whose valid bit is clear, and require the check to do
  * what each needs:
  *
@@ -8875,6 +8932,7 @@ static void dirty_rows(void)
     } else {
         check(0, "the root's block for the entry-form row");
     }
+    resize_unnamed_row(img);
     structural_alloc_row(img);
     structural_policy_row(img);
 

@@ -612,13 +612,34 @@ static void i915(unsigned index)
     }
 }
 
-/** Touch pages `from` up to `to` of `memory`, keeping the count shared. */
+/** Fill page `i` of `memory` with bytes that do not compress, by a xorshift
+ * from its number, so that in swap it takes its whole place on the disk. */
+static void fill_noise(volatile unsigned char *memory, unsigned i)
+{
+    volatile uint32_t *word = (volatile uint32_t *)(memory + (size_t)i * PAGE);
+    uint32_t x = i * 2654435761u | 1u;
+    unsigned at;
+
+    for (at = 0; at < PAGE / sizeof(*word); at++) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        word[at] = x;
+    }
+}
+
+/** Touch pages `from` up to `to` of `memory`, or fill them with noise when the
+ * load is to pass the machine's capacity, keeping the count shared. */
 static void fill(volatile unsigned char *memory, unsigned from, unsigned to)
 {
     unsigned i;
 
     for (i = from; i < to; i++) {
-        memory[(size_t)i * PAGE] = (unsigned char)(i | 1u);
+        if (capacity) {
+            fill_noise(memory, i);
+        } else {
+            memory[(size_t)i * PAGE] = (unsigned char)(i | 1u);
+        }
         if ((i & 255u) == 255u) {
             shared->holder = i + 1u;
         }
@@ -629,19 +650,20 @@ static void fill(volatile unsigned char *memory, unsigned from, unsigned to)
 /** The holder of memory, which waits for the go, with the OOM score
  * adjustment of 500 that a desktop gives the work it would end first, so
  * that the kernel's victim, when it ends one, is certain. With
- * `stall.mode=capacity`, grow a MiB every 10 ms past what memory holds, as a
- * build that runs away does; otherwise burst: take a quarter of what
+ * `stall.mode=capacity`, grow a MiB every 10 ms to the size of memory and swap
+ * together, which hold the other workers too, as a build that runs away does,
+ * so that a kill is owed; otherwise burst: take a quarter of what
  * MemAvailable offers, hold it three seconds and give it back, every nine
  * seconds. */
 static void holder(unsigned index)
 {
     volatile unsigned char *memory;
-    unsigned pages = 0;
+    unsigned pages = 0, most = (unsigned)(total_pages + field("/proc/meminfo", "SwapTotal") / 4u);
 
     (void)index;
     join(LOAD_GROUP);
     ordinary_as("500");
-    memory = mmap(NULL, (size_t)total_pages * PAGE, PROT_READ | PROT_WRITE,
+    memory = mmap(NULL, (size_t)most * PAGE, PROT_READ | PROT_WRITE,
                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     check(memory != MAP_FAILED, "map holder");
     __sync_fetch_and_add(&shared->ready, 1u);
@@ -649,7 +671,7 @@ static void holder(unsigned index)
         pause_ms(50);
     }
     while (capacity) {
-        unsigned to = pages + MIB / PAGE < total_pages ? pages + MIB / PAGE : (unsigned)total_pages;
+        unsigned to = pages + MIB / PAGE < most ? pages + MIB / PAGE : most;
 
         fill(memory, pages, to);
         pages = to;
@@ -661,7 +683,7 @@ static void holder(unsigned index)
         fill(memory, 0, to);
         shared->bursts++;
         pause_ms(3000);
-        check(madvise((void *)memory, (size_t)total_pages * PAGE, MADV_DONTNEED) == 0,
+        check(madvise((void *)memory, (size_t)most * PAGE, MADV_DONTNEED) == 0,
               "give back the burst");
         shared->holder = 0;
         pause_ms(6000);

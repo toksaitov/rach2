@@ -21,6 +21,11 @@
 # and the processor starts isr_double_fault (isr.c) on a stack of its own.
 # Vectors 2 (NMI) and 18 (#MC) take isr_paranoid_handler, whose handlers wait
 # for no lock: they arrive at any instruction, inside a spinlock's hold too.
+#
+# Each common entry clears the direction flag, which the processor leaves as
+# it finds it: compiled code takes it as clear, and a program may have set it,
+# as musl's memmove does for a copy that overlaps. iret gives the program its
+# own flags back.
 
 .text
 
@@ -268,6 +273,7 @@ ret_from_fork:
 .globl isr_common_handler
 isr_common_handler:
     pusha
+    cld
 
     # ds, es, fs, gs, so that gs has the lowest address, as isr_params has it.
     movw %ds, %ax
@@ -1429,6 +1435,7 @@ spurious_isr:
 # the return, with no signal delivered and no switch, since no lock is held.
 local_common_handler:
     pusha
+    cld
     movw %ds, %ax
     pushl %eax
     movw %es, %ax
@@ -1467,6 +1474,7 @@ local_return:
 # router (isr.c), which takes no lock, and the same return.
 isr_paranoid_handler:
     pusha
+    cld
     movw %ds, %ax
     pushl %eax
     movw %es, %ax
@@ -1495,6 +1503,7 @@ isr_paranoid_handler:
 .globl irq_common_handler
 irq_common_handler:
     pusha
+    cld
 
     movw %ds, %ax
     pushl %eax

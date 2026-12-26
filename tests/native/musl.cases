@@ -86,6 +86,7 @@ case musl/readvmusl root:ext2-dir -- musl/readvmusl
 case musl/rngmusl -- musl/rngmusl
 case musl/schedmusl root:ext2-dir ids:1000 -- musl/schedmusl
 case musl/seccompmusl ids:1000 -- musl/seccompmusl
+case musl/dirflagmusl -- musl/dirflagmusl
 case musl/sigframemusl -- musl/sigframemusl
 case musl/sigmusl -- musl/sigmusl
 case musl/sigwakemusl -- musl/sigwakemusl

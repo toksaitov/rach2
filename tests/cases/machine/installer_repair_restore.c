@@ -13,6 +13,12 @@
 #define RESTORE_DISK (256 * REPAIR_MIB)
 #define RESTORE_USER "alice"
 
+/* The MiB of the large file in that home. The copy of the homes, some 1.2 MiB
+ * without it, must not fit the free space of the recovery partition, at most
+ * 4.2 MiB, and the file must fit that of the root, 6.4 MiB on x86-64, which
+ * shrinks as the manifest of its 64 MiB grows. */
+#define RESTORE_BIG 4
+
 /** Report assertion `id` of a boot `d` that ran: held when it completed. */
 static void judge_boot(struct etude_case *c, const char *id, const struct drive *d)
 {
@@ -48,12 +54,37 @@ static void restore(struct drive *d, struct etude_case *c)
 }
 
 /**
+ * Type `line` and an echo of its exit status, and wait for the echo, which
+ * ends the wait whatever the line did, so that a command that fails, as a
+ * write on a full disk does, fails its row at once and not at the case's gap
+ * bound. The line must exit with `status`.
+ */
+static void run_line(struct drive *d, const char *line, int status)
+{
+    char end[64];
+    uint64_t from = d->at, at;
+
+    drive_send(d, "%s; echo LINE\"\"STATUS=$?=LINE\"\"ENDED", line);
+    drive_expect(d, "=LINEENDED");
+    if (d->failed)
+        return;
+    snprintf(end, sizeof(end), "LINESTATUS=%d=LINEENDED", status);
+    if (etude_console_find(d->m, end, from, &at) != ETUDE_OK) {
+        d->failed = 1;
+        snprintf(d->why, sizeof(d->why), "\"%.120s\" did not exit with status %d", line, status);
+    }
+}
+
+/**
  * Change the installed machine, row 11: root's password, its keys removed,
- * an account's home with a file of 8 MiB, a marked motd, all synced, and an
- * archive in the old layout whose group file has a line the root's lacks.
+ * an account's home with a file of RESTORE_BIG MiB, a marked motd, all synced,
+ * and an archive in the old layout whose group file has a line the root's
+ * lacks.
  */
 static void change(struct drive *d, struct etude_case *c, const char *password)
 {
+    char line[128];
+
     repair_login(d, c, "installed", password);
     drive_send(d, "echo root:%s | chpasswd && echo PASSWORD\"\"SET", REPAIR_NEWPASS);
     drive_expect(d, "PASSWORDSET");
@@ -61,7 +92,9 @@ static void change(struct drive *d, struct etude_case *c, const char *password)
                RESTORE_USER, RESTORE_USER);
     drive_send(d, "echo this-machines-own > /home/%s/mine && chown 1000:1000 /home/%s/mine",
                RESTORE_USER, RESTORE_USER);
-    drive_send(d, "dd if=/dev/zero of=/home/%s/big bs=1048576 count=8 2>/dev/null", RESTORE_USER);
+    snprintf(line, sizeof(line), "dd if=/dev/zero of=/home/%s/big bs=1048576 count=%d",
+             RESTORE_USER, RESTORE_BIG);
+    run_line(d, line, 0);
     drive_send(d, "%s", "echo a-marked-motd > /etc/motd && sync && echo CHANGED\"\"DONE");
     drive_expect(d, "CHANGEDDONE");
     drive_send(d, "%s",
@@ -72,29 +105,18 @@ static void change(struct drive *d, struct etude_case *c, const char *password)
     drive_expect(d, "ARCHIVETAMPERED");
 }
 
-/**
- * Run `rach2-install ARGS` at the recovery shell, with no input, and wait for
- * the line typed after it, which ends the wait whatever rach2-install did, so
- * that a run that stops early fails its row at once and not at the case's
- * gap bound. It must exit with `status` and print each text of `seen`, a list
- * ended by NULL, in that order.
- */
+/** Run `rach2-install ARGS` at the recovery shell, with no input. It must exit
+ * with `status` and print each text of `seen`, a list ended by NULL, in that
+ * order. */
 static void install(struct drive *d, const char *args, int status, const char *const seen[])
 {
-    char end[64];
-    uint64_t from = d->at, at;
+    char line[192];
+    uint64_t from = d->at;
 
-    drive_send(d, "rach2-install %s < /dev/null; echo INSTALL\"\"STATUS=$?=INSTALL\"\"ENDED", args);
-    drive_expect(d, "=INSTALLENDED");
+    snprintf(line, sizeof(line), "rach2-install %s < /dev/null", args);
+    run_line(d, line, status);
     if (d->failed)
         return;
-    snprintf(end, sizeof(end), "INSTALLSTATUS=%d=INSTALLENDED", status);
-    if (etude_console_find(d->m, end, from, &at) != ETUDE_OK) {
-        d->failed = 1;
-        snprintf(d->why, sizeof(d->why), "rach2-install %.80s did not exit with status %d", args,
-                 status);
-        return;
-    }
     for (; *seen != NULL; seen++)
         if (etude_console_find(d->m, *seen, from, &from) != ETUDE_OK) {
             d->failed = 1;
@@ -106,9 +128,9 @@ static void install(struct drive *d, const char *args, int status, const char *c
 
 /**
  * Update the installed machine from the stick, row 12. The disk has no data
- * partition, and its recovery partition of 20 MiB keeps under 6 MiB free, so
+ * partition, and its recovery partition of 20 MiB keeps under 5 MiB free, so
  * the update refuses before it writes anything for want of room for the copy
- * of the homes, the 8 MiB file among them; `rach2-install --data` then makes
+ * of the homes, the large file among them; `rach2-install --data` then makes
  * the data partition after the root, which keeps its 64 MiB, and the update
  * run again keeps its copy there.
  */
@@ -143,10 +165,12 @@ static void update(struct drive *d, struct etude_case *c)
 /**
  * Boot the updated machine, row 13: the image's password is refused and the
  * machine's own taken, the keys stay absent, the home keeps its file, its
- * owner and its file of 8 MiB, and the motd is the image's again.
+ * owner and its large file, and the motd is the image's again.
  */
 static void updated(struct drive *d, struct etude_case *c, const char *password)
 {
+    char line[128];
+
     drive_boot(d, c, "installed", NULL);
     drive_expect(d, "rach2 login:");
     drive_send(d, "%s", "root");
@@ -165,8 +189,9 @@ static void updated(struct drive *d, struct etude_case *c, const char *password)
     drive_send(d, "cat /home/%s/mine; stat -c %%u /home/%s/mine", RESTORE_USER, RESTORE_USER);
     drive_expect(d, "this-machines-own");
     drive_expect(d, "1000");
-    drive_send(d, "stat -c BIG=%%s /home/%s/big", RESTORE_USER);
-    drive_expect(d, "BIG=8388608");
+    snprintf(line, sizeof(line), "size=$(stat -c %%s /home/%s/big); echo $size; test $size = %d",
+             RESTORE_USER, RESTORE_BIG * 1048576);
+    run_line(d, line, 0);
     drive_send(d, "%s", "echo UPDATED\"\"UP");
     drive_expect(d, "UPDATEDUP");
 }

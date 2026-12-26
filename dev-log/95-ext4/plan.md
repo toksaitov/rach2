@@ -573,6 +573,7 @@ Files and volumes:
 * The last put of a removed file asks for what its mappings left a few instructions before it drops the count. A page mapped in between is left to the flusher's next pass, which gives it back. The installed system has the whole fault that is in the table below.
 * A rename of a name to itself, or to another name of the same file, is told to `inotify` as a move, where Linux tells nothing. The installed system has it.
 * On ext4, a directory whose blocks lie in more than four pieces, and whose move to another directory fails, can be left with a `..` that leads there, when the block that lists its pieces cannot be read any more. It has its old name, and the volume asks for `e2fsck`, which mends it. The installed system has no ext4.
+* On ext4, a loss of power while a file of very many pieces grows can leave a whole leaf of its tree behind the file's size, more often than on Linux, where only `fallocate` does. The volume is sound and no byte is lost, and this release's `e2fsck` takes it. That of NixOS, or of a Linux on a stick, stops there in a full check, and with `-y` takes blocks from the file ([upstream.md](upstream.md#e2fsck-clears-a-leaf-of-an-extent-tree-that-lies-behind-the-size)). The driver's change that tells the size with the leaf is on `later/size-with-mapping`, 78bb09d345, with its study, and has not run; what must hold before the volumes move is under [Step by step](#step-by-step). The installed system has no ext4.
 * On FAT32 and exFAT `inotify` knows an open file by the number that it had when it was opened. What a program does to it after a rename or a removal is told to who watches the file that has that number now, if there is one. The installed system has it.
 
 Disks:
@@ -605,10 +606,14 @@ Memory and FUSE:
 * A file on a FUSE mount that has two names can count as one with none, when one name is removed while another program asks for its attributes, or when the program that serves the mount tells of a removal that was made here. If bytes kept for it are refused then, and only `close` tells it, the next open doesn't hear of it. The installed system never tells the next open.
 * The kernel's lock checker takes the locks of two FUSE mounts, one of which passes through to the other, for one lock taken twice. No lock is wrong there, since a mount passes through only to one that is less deep. The installed system's source has it, but its kernel is built without the checker.
 * The marks of the pages of a mapped disk file that a program has stored into have a directory in one piece, which doubles with the place in the file, where Linux keeps the mark in the tree of the file's pages. When the kernel finds no such piece, the store waits for memory as at any shortage. The installed system has it.
+* A write on a volume without a journal that lacks room for all its bytes is `ENOSPC` with nothing written, where Linux writes the blocks that fit and answers with their count. A volume with a journal does as Linux does. The installed system has it.
 * A write to a file in memory for which the kernel has no memory left gets `ENOSPC`, and a store into its mapping `SIGBUS`, where Linux gives `ENOMEM` and waits. The installed system has it.
 * A signal that a program handles ends its call on a FUSE mount with `EINTR`, a `stat` too, when the program that serves the mount has not yet read the request. On Linux only a signal that ends the program does. The installed system has it.
 * On a machine of 1 GiB the kernel's heap has 256 MiB of addresses, of which the cache of the disks keeps at least 64. Once the rest is taken, by some 147 MiB of data that waits in local sockets for instance, a send gets `ENOBUFS` with most of the memory free, where Linux takes any free page. The installed system has it.
 * The rule that ends a program once swap is nearly full, at 90% of its slots, takes the free count under a watermark in the same second as the sign that memory is short, where `systemd-oomd`, whose limit it follows, asks for 90% of the memory used as well. The installed system has it.
+* The page lists' table of evictions has two slots for each frame up to the last address, the kernel's own frames and the holes among them, and not for each frame the allocator manages. By the managed ones it takes 64 KiB in place of 128 on a machine of 32 MiB, and by the arithmetic half of what it takes at 4 GiB, 16 MiB of 32: `later/shadow-by-frames`, ab7876d3bf, which waits for a measure of what reclaim does with it on a usual machine. The installed system has it.
+* On the x86-64 kernel an i386 program's `X86_IOC_RDMSR_REGS` and `X86_IOC_WRMSR_REGS` on `/dev/cpu/N/msr` are ENOTTY, since the compat table (`rach2/sys/arch/x86_64/ia32_ioctl.c`) has no family for their type, 0x63, where Linux's `msr_ioctl` answers both kinds of program. `BLKFRAGET` is ENOTTY to every program, where Linux gives the read-ahead, as for `BLKRAGET`. The installed system has both.
+* A grow that is cut while `resize2fs` writes the resize inode anew leaves a volume that mounts and loses nothing, and that `growroot` does not grow when it is run again: its `e2fsck -f -p` ends with 4 at the resize inode, which `e2fsck -fy` by hand makes again ([upstream.md](upstream.md#e2fsck--n-ends-with-status-0-on-a-resize-inode-it-found-not-valid)). Linux's tools do the same. The installed system has it.
 
 Paths and other programs:
 
@@ -628,11 +633,30 @@ Calls and `/proc`:
 * `getdents64` looks at the whole of the memory it is given first, and answers `EFAULT` when the later part cannot be written, where Linux gives the names before that part. The installed system has it.
 * A TCP connection whose socket was closed keeps the socket's number in `/proc/net/tcp` until it ends, where Linux shows 0. The installed system has it.
 
+### Repaired on the last night
+
+These faults of the installed system, `c6294dd20f`, came up on the night of 25 December, while the release was prepared and its suites ran, and this release repairs them. Each has its row in the table below. The first four were on the branch before the night's last batch, and the batch brought the other eight.
+
+* A SATA disk whose port did not come to a stop after an error stopped the whole system; now that disk alone is switched off.
+* An NVMe disk that did not come to a stop, or was gone from the machine, stopped the whole system in the same way.
+* A new process, or a write to a file in memory, could be refused though most of the memory was free.
+* A read or a write on FAT32, exFAT or KRFFS could fail with nothing wrong on the disk, at a moment when every block kept in memory was in use.
+* Containers of `runc`, and so of Docker, did not start: `runc start` refused each one that `runc create` had made.
+* A build by Nix could end as failed though it had been made.
+* A program that had the table of another program's mounts open could not read it any more once that program had ended.
+* A 32-bit program that listed a directory could get an error in place of the names.
+* A file that one thread had closed could stay open for a moment while another thread closed many files at once, so that a program just written could not be run at once.
+* A volume could be refused at its mount for lack of memory, on a machine with little of it, though the memory was there.
+* A service, a container or a terminal session could get as little as half of its share of a busy processor.
+* After a grow of a volume that was cut short, the check at the mount called sound blocks lost.
+
+Two more repairs of the batch are of faults that the installed system does not have, since its kernel is the x86-64 one and GCC builds it: on i686 the kernel could stop in the middle of a program's work, and TinyCC compiled some calls and comparisons wrongly, which broke a kernel built on Rach2 itself.
+
 ## Faults of the installed system
 
 The end review reads this milestone together with the fix-up it stands on, so some of what it found is in the installed system too, `c6294dd20f`. This is the list of those faults, with what goes wrong for a user, what holds now and the commit. The installed system has them until this milestone is released and installed. The first findings, in swap, in merged fences and in FUSE, are not here, since their repairs went into `c6294dd20f` before its install.
 
-All but seven were found by reading the code; the refusals of memory while most of it was free, a read or a write that failed while every block in memory waited for one in use, the table of mounts of a program that has ended, the listing by a 32-bit program, the name below a `/proc` that is mounted at no path, the close beside `close_range`, and the control group that could not be removed though its list was empty came up when this milestone's release was prepared. None is known to have been met on the LENOVO. Most need a rare moment, a disk that fails or a damaged one. Most were then forced in a host test, whose row fails without the repair; the other repairs are proved by reading alone.
+All but ten were found by reading the code; the refusals of memory while most of it was free, a read or a write that failed while every block in memory waited for one in use, the table of mounts of a program that has ended, the listing by a 32-bit program, the name below a `/proc` that is mounted at no path, the close beside `close_range`, the control group that could not be removed though its list was empty, the mount refused for lack of memory, the group with less than its share, and the blocks called lost after a grow that was cut came up when this milestone's release was prepared. None is known to have been met on the LENOVO. Most need a rare moment, a disk that fails or a damaged one. Most were then forced in a host test, whose row fails without the repair; the other repairs are proved by reading alone.
 
 Files and disks:
 
@@ -752,6 +776,9 @@ Waits, and calls that answered wrong:
 | A program that had the table of mounts of another program open could not read it any more once that program had ended | The table is read on, since the open holds what it shows | `b7309d2c48` |
 | A 32-bit program that listed a directory into memory of which it may not write the later part got an error in place of the names before that part | It gets those names, and the next listing goes on behind them | `15a1d57bfc` |
 | A file that one thread closed while another thread of the program called `close_range` could stay open until that call ended, so that a program just written and closed could not be executed at once | `close_range` holds none of the descriptors it closes or marks, and the close ends the file's use | `0046972252` |
+| A mount of an ext2 volume for writing could be refused for lack of memory while the caches held enough of it, when the free memory stood at the reserve, as on a machine of 32 MiB | The mount asks again for a page it was refused once reclaim has had a turn | `a80563b6d6` |
+| After a grow of a volume that was cut while `resize2fs` wrote the resize inode anew, the check at the mount reported the blocks kept for the descriptor tables as lost, 315 of them on a volume of 1 GiB, though none was | They are counted by themselves, as reserved blocks that the resize inode does not name, and the volume is still marked for `e2fsck` | `e43615f5b1` |
+| A group of processes, a service's, a container's or a terminal session's, could get as little as half of its share of a busy processor, for as long as it ran there | A group's load goes from a processor that its processes have left, and its weight is computed again at the end of each of its turns | `bf08d998cb`, `7945d73d3f` |
 | mount(8) said that `/proc/mounts` leaves out a file system's own options | The page has what is shown | `c0b680ba89` |
 
 The review did not find these three, which came up while the milestone's systems were used on 25 December:

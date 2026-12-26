@@ -4409,6 +4409,35 @@
       "native": {"plan": "native", "fixtures": [{"fixture": "workspace"}]}
     },
     {
+      "case_id": "guest.default.dirflagmusl",
+      "behavior": "The kernel clears the processor's direction flag at each way in, so that a program that has set it, as musl's memmove does, can make calls, fault and be interrupted, and it gives the program the flag back.",
+      "units": ["default", "musl/dirflagmusl"],
+      "domain": "guest",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}, "qemu": {"kernel": "kernel", "initrd": "test-image", "disks": [], "cpu": "max", "processors": 1, "memory_bytes": 134217728, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": []}},
+      "execution": {"program": "dirflagmusl", "stdin": null, "role": "ordinary", "privileges": "any", "isolation": [], "children": "none", "cleanup": "the probe's mappings and descriptors end with it"},
+      "assertions": [
+        {"assertion_id": "call", "checks": "With the direction flag set, a write and a read of 1 to 9 bytes on a pipe move those bytes and no other, uname gives the name it gives without, and kill runs a handler that begins with the flag clear; each returns with the flag set.", "source": "program"},
+        {"assertion_id": "page-fault", "checks": "A fill of 256 new pages from the last byte to the first, with the first page's fault taken by a SIGSEGV handler that begins with the flag clear, writes each byte and ends with the flag set.", "source": "program"},
+        {"assertion_id": "interrupt", "checks": "A loop with the direction flag set runs through 20 ticks of a timer, whose handlers begin with the flag clear, and ends with it set.", "source": "program"},
+        {"assertion_id": "memmove", "checks": "memmove of a block that overlaps its target, into new pages, copies each byte.", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 120000000, "ceiling_us": 600000000}, "stages": {"boot": {"floor_us": 1000000, "initial_us": 60000000, "ceiling_us": 300000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 268435456, "disk_bytes": 0, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "dirflagmusl", "node": "tests/musl/dirflagmusl", "per_architecture": true},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "etude-guest", "node": "tools/etude/guest/etude-guest", "per_architecture": true},
+        {"name": "test-image", "node": "images/test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "native", "fixtures": [{"fixture": "workspace"}]}
+    },
+    {
       "case_id": "guest.default.vmamusl",
       "behavior": "A process holds hundreds of anonymous mappings at once, malloc maps enough groups to serve 8 MiB of small blocks, neighbouring regions merge as Linux merges them, and guard pages split no region.",
       "units": ["default", "musl/vmamusl"],

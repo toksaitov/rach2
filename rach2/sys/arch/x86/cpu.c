@@ -255,9 +255,9 @@ void arch_copy_words(void *dst, const void *src, size_t words)
 #endif
 }
 
-/* The direction flag is set only with interrupts masked: the i686 entry does
- * not clear it, and a handler's compiled string instructions assume it clear.
- * popf puts both flags back. */
+/* Interrupts are off while the direction flag is set, so that the thread is
+ * never switched out with it, and popf puts both flags back. An NMI comes all
+ * the same, and its entry clears the flag for its handler (isr_handler.s). */
 void arch_copy_words_down(void *dst, const void *src, size_t words)
 {
 #if defined(__x86_64__)

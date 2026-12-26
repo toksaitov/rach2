@@ -254,12 +254,18 @@ int devfs_bootpart_withdraw(void);
  * not published. */
 void devfs_grubcore_withdraw(void);
 
-/* The most sectors one driver call of a raw window moves, a mebibyte, the
- * block layer's largest request; a device whose requests are smaller has
- * smaller batches. /proc/disk reports it beside the count of calls. */
+/* The most sectors one driver call of a raw window moves on any machine, a
+ * mebibyte, the block layer's largest request. */
 #define DEVFS_RAW_BATCH_SECTORS        2048
 /* The sectors of the static buffer, taken when the heap has no batch. */
 #define DEVFS_RAW_BATCH_STATIC_SECTORS 64
+
+/** The most sectors one driver call of a raw window moves on this machine: a
+ * 64th of the memory the allocator manages, which reaches
+ * DEVFS_RAW_BATCH_SECTORS at 64 MiB, and no fewer than
+ * DEVFS_RAW_BATCH_STATIC_SECTORS. A device whose requests are smaller has
+ * smaller batches. /proc/disk reports it beside the count of calls. */
+uint32_t devfs_raw_batch_sectors(void);
 
 /**
  * How many driver calls the raw disk windows have made since boot.

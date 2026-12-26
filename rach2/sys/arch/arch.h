@@ -225,8 +225,8 @@ int arch_mm_copy(struct mm *to, struct mm *from);
 
 /** Make the saved frame `p` start a new program image: at `entry`, with the
  * stack pointer `sp`, the general registers cleared (on i686 all but EAX,
- * where the call's result goes) and the user segments loaded where the
- * architecture has them. */
+ * where the call's result goes), none of the caller's flags left, and the user
+ * segments loaded where the architecture has them. */
 void arch_exec_frame(isr_params_t *p, uintptr_t entry, uintptr_t sp);
 
 /** Lay out a new process's kernel stack as the context switch expects to

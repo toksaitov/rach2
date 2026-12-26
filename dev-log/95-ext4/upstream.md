@@ -166,3 +166,47 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: nothing in TinyCC. The disk of the case has 60 MiB since `105bb0c143`.
 * Status: unreported.
 * Next: read `tcc_write_elf_file` on the project's branch mob, which was not done, then report it or send a patch that gives an error when a write or the close fails and removes the file.
+
+## TinyCC's x86-64 call skips the copy of a structure before an argument x && y
+
+* Project: TinyCC 0.9.27, `tcc-0.9.27.tar.bz2`, SHA-256 de23af78fca90ce32dff2dd45b3432b2334740bb9bb7b05bf60fdbfc396ceb9c, `x86_64-gen.c`.
+* Fails: a function that takes a structure of more than 16 bytes, or a `long double`, and after it an argument `x && y`, `x || y` or `!(x && y)`, reads what the stack held in place of the structure when `x` decides. `gfunc_call` (`x86_64-gen.c` line 1236) copies the arguments passed in memory first. It loads a last argument that is the flags of a comparison, `VT_CMP`, before that, but not one that is a jump not yet joined, `VT_JMP` or `VT_JMPI`, so the copy lies on one of the jump's two paths.
+* Found: 2026-12-26 on the testing PC, milestone 95, task #7034: on the x86-64 kernel that TinyCC built in `machine.selfbuild-ext2.kernel`, `connect(2)` to 127.0.0.1 answered ENETUNREACH at once on a blocking socket and worked on a non-blocking one. `do_connect` passes an address of 28 bytes and `entry->ofd && (entry->ofd->status_flags & OFD_NONBLOCK)` to `stream_connect` since 77725b056b.
+* Reproduction: `struct s { long w[4]; }; int f(int k, struct s a, int b) { return a.w[0]; }`; `f(1, a, x && y)` with `x` 0 and `a.w[0]` 3 returns another number than 3.
+* Evidence: the `jump-built` and `jump-arguments` assertions of `machine.tcc.compile` in `tests/cases/machine.tcc.json`. Of 400 random programs of calls 204 gave other results than GCC's before the patch and none after it.
+* Rach2: `vendor/tcc/rach2-pending-jump.patch` loads the pending jump's value before the copy.
+* Status: fixed upstream on mob, in no release: 200 random programs of calls, made to compare compilers, all give GCC's results with mob's f2486b0e of 2026-12-25.
+* Next: nothing to report; take the patch out when a release after 0.9.27 replaces it.
+
+## TinyCC's i386 code saves a register on one path of a comparison of two long longs
+
+* Project: TinyCC 0.9.27, `tcc-0.9.27.tar.bz2`, SHA-256 de23af78fca90ce32dff2dd45b3432b2334740bb9bb7b05bf60fdbfc396ceb9c, `tccgen.c`.
+* Fails: a value that an earlier part of an expression left in a register is lost when a comparison of two `long long` follows. `gen_opl` (`tccgen.c`, under `compare operations`) jumps once the high halves decide, and saves no register before that jump. A save made after it, to load the low halves or by `expr_land`, `expr_lor` or `expr_cond`, runs on the path that did not jump alone, and the other path reads the value from memory that nobody wrote.
+* Found: 2026-12-26 on the testing PC, milestone 95, task #7034, by the random programs that tried the repair of the fault above. No fault of Rach2 was traced to it.
+* Reproduction: with `int c = 1; long long x = 1LL << 32, y = x + 6;`, `printf("%d %d\n", c && x < y, x == y || x != y);` prints another first number than 1 on i386.
+* Evidence: the assertion `jump-arguments` of `machine.tcc.compile` on i686. With the next fault, 94 of 400 random programs gave other results than GCC's before the patch.
+* Rach2: `vendor/tcc/rach2-pending-jump.patch` saves the registers in use before the first jump, as mob does.
+* Status: fixed upstream on mob, in no release: 200 random programs of calls, made to compare compilers, all give GCC's results with mob's f2486b0e of 2026-12-25.
+* Next: nothing to report; take the patch out when a release after 0.9.27 replaces it.
+
+## TinyCC's i386 code gives one register to both operands after a cast from long long
+
+* Project: TinyCC 0.9.27, `tcc-0.9.27.tar.bz2`, SHA-256 de23af78fca90ce32dff2dd45b3432b2334740bb9bb7b05bf60fdbfc396ceb9c, `tccgen.c` and `i386-gen.c`.
+* Fails: a comparison is encoded with a wrong operand, and the program reads a wrong address or gets a wrong result, once the three registers are in use and one of the values came from a `long long` that was cast to `char` or `short` or converted to a floating type. The value keeps `r2`, the register of the high half. `get_reg` (`tccgen.c` line 1062) takes that register for used; `save_reg_upstack`, which it calls to free it, looks at the value's type and does nothing, so that `get_reg` returns the same register for the next value too. `gv2` loads an operand again once, and `gen_opi` then writes the code of an operand that is in memory as that of a register.
+* Found: 2026-12-26 on the testing PC, milestone 95, task #7034, by the same random programs. No fault of Rach2 was traced to it.
+* Reproduction: with `long long l = 5; int o = 1, z = 0, g = 1, a[3] = {0, 3, 0};` and `int h(char p, char q, int r)`, the call `h((char)l, (char)a[o], z != g)`, where `z`, `g` and `a` are global, compares through an address and ends in SIGSEGV on i386.
+* Evidence: 9 of 400 random programs still failed with the two repairs above, and none of 300 with this one.
+* Rach2: `vendor/tcc/rach2-pending-jump.patch` has `get_reg` look at the second register only of a `long long` where a pointer has four bytes.
+* Status: fixed upstream on mob, in no release: 200 random programs of calls, made to compare compilers, all give GCC's results with mob's f2486b0e of 2026-12-25.
+* Next: nothing to report; take the patch out when a release after 0.9.27 replaces it.
+
+## e2fsck -n ends with status 0 on a resize inode it found not valid
+
+* Project: e2fsprogs 1.47.4, `e2fsprogs-1.47.4.tar.gz` with SHA-256 `da274408...3b96`, which `vendor/e2fsprogs` pins; Ubuntu's 1.47.2 does the same.
+* Fails: `e2fsck -fn` of a volume whose resize inode names none of the reserved descriptor blocks prints "Resize inode not valid.  Recreate? no" and ends with status 0, with no warning that errors are left. `main` looks at the resize inode (`e2fsck/unix.c:1889`), where the answer "no" takes the volume's valid mark away (`e2fsck/problem.c:2648`), and then marks the volume valid for the passes (`unix.c:1900`), so the test at the end (`unix.c:2145`) finds nothing left. With `-p` the same volume ends with status 4, since the problem is not one that `-p` may repair (`problem.c:354` and `2620`).
+* Found: 2026-12-26 on the testing PC, milestone 95, task #7153: a grow in recovery was stopped while `resize2fs` wrote the resize inode anew. `fix_resize_inode` sets the inode's count to one block and zeroes its double indirect block before it makes the inode again (`resize/resize2fs.c:2818` and `2834`). Rach2's check at the mount reported the blocks that inode no longer named, and `e2fsck -fn` ended with 0.
+* Reproduction: `mke2fs -q -t ext2 -b 1024 v.img 16M`; `debugfs -R 'stat <7>' v.img` names the block after `(DIND)`; `debugfs -w -R 'sif <7> blocks 2' v.img`; `dd if=/dev/zero of=v.img bs=1024 seek=BLOCK count=1 conv=notrunc`; `e2fsck -fn v.img; echo $?` prints the question and 0, and `e2fsck -fp v.img; echo $?` prints 4.
+* Evidence: the steps above on Ubuntu with 1.47.2 on 2026-12-26; in a Rach2 guest with 1.47.4, the volume of a grow stopped by `TEST_IO_BLOCK=5 TEST_IO_WRITE_ABORT=1 growroot`, whose record no commit keeps; the row `resize_unnamed_row` of `tests/host/ext2_hosttest.c`.
+* Rach2: nothing in e2fsprogs. The mount's check counts such blocks by themselves and marks the volume for e2fsck since `e43615f5b1`. `growroot` run again on such a volume stops at its `e2fsck -f -p` and does not grow it.
+* Status: unreported.
+* Next: read `unix.c` on the branch master, which was not done; then report it to linux-ext4 with the steps.

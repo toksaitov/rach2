@@ -93,6 +93,7 @@ static unsigned long vm_dirty_bytes;
 
 #else
 
+#include "kheap.h"
 #include "paging.h"
 #include "pressure.h"
 #include "../fs/bcache.h"
@@ -214,10 +215,8 @@ static void pc_leave(const struct pc_hold *h)
     pc_platform_unlock(h->flags);
 }
 
-/* The hash maps a page number to its slot for O(1) lookup; it is twice the
- * slot count, so PC_SLOTS must be a power of two. An entry is a slot's
- * index, PC_HASH_EMPTY, or PC_HASH_DELETED for a removed one. */
-#define PC_HASH_SIZE    (PC_SLOTS * 2u)
+/* The hash maps a page number to its slot for O(1) lookup. An entry is a
+ * slot's index, PC_HASH_EMPTY, or PC_HASH_DELETED for a removed one. */
 #define PC_HASH_EMPTY   (-1)
 #define PC_HASH_DELETED (-2)
 
@@ -253,14 +252,19 @@ struct pc_entry {
 #define PC_MAP_READ  1u
 #define PC_MAP_WRITE 2u
 
-static struct pc_entry pc_slots[PC_SLOTS];
-static int32_t pc_hash[PC_HASH_SIZE];
+/* The tables, which `init_pagecache` makes for the machine's memory, and
+ * their entries, 0 before it: `pc_hash_size` is a power of two and at least
+ * twice `pc_slot_count`, so the hash always has an empty entry. */
+static struct pc_entry *pc_slots;
+static int32_t *pc_hash;
+static uint32_t pc_slot_count;
+static uint32_t pc_hash_size;
 static uint32_t pc_tombs; /* PC_HASH_DELETED entries in the hash */
 
-static uint32_t pc_capacity = PC_SLOTS; /* live slots; the test may shrink this */
-static uint32_t pc_clock;               /* clock hand over [0, pc_capacity) */
-static uint32_t pc_window_span;         /* pre-mapped window bytes */
-static uint32_t pc_fs_size;             /* backed size; 0 means no backing */
+static uint32_t pc_capacity;    /* live slots; the test may shrink this */
+static uint32_t pc_clock;       /* clock hand over [0, pc_capacity) */
+static uint32_t pc_window_span; /* pre-mapped window bytes */
+static uint32_t pc_fs_size;     /* backed size; 0 means no backing */
 
 static pc_read_fn pc_read;
 static pc_write_fn pc_write;
@@ -404,7 +408,7 @@ static uint32_t pc_new_pass(void)
     uint32_t i;
 
     if (pc_pass == 0xFFFFFFFFu) {
-        for (i = 0; i < PC_SLOTS; ++i) {
+        for (i = 0; i < pc_slot_count; ++i) {
             pc_slots[i].failed_pass = 0;
         }
         pc_pass = 0;
@@ -480,19 +484,19 @@ static void pc_hash_rebuild(void)
 {
     uint32_t i;
 
-    for (i = 0; i < PC_HASH_SIZE; ++i) {
+    for (i = 0; i < pc_hash_size; ++i) {
         pc_hash[i] = PC_HASH_EMPTY;
     }
     pc_tombs = 0;
 
-    for (i = 0; i < PC_SLOTS; ++i) {
+    for (i = 0; i < pc_slot_count; ++i) {
         if (pc_hashed(&pc_slots[i])) {
-            uint32_t h = pc_page_of(pc_slots[i].disk_off) & (PC_HASH_SIZE - 1u);
+            uint32_t h = pc_page_of(pc_slots[i].disk_off) & (pc_hash_size - 1u);
             uint32_t probes = 0;
 
             while (pc_hash[h] != PC_HASH_EMPTY) {
-                h = (h + 1u) & (PC_HASH_SIZE - 1u);
-                if (++probes == PC_HASH_SIZE) {
+                h = (h + 1u) & (pc_hash_size - 1u);
+                if (++probes == pc_hash_size) {
                     k_panic("pagecache: the hash table has no empty entry");
                 }
             }
@@ -508,15 +512,15 @@ static void pc_hash_rebuild(void)
 static int32_t pc_hash_find(uint32_t disk_off)
 {
     uint32_t page = pc_page_of(disk_off);
-    uint32_t h = page & (PC_HASH_SIZE - 1u);
+    uint32_t h = page & (pc_hash_size - 1u);
     uint32_t probes = 0;
 
-    while (pc_hash[h] != PC_HASH_EMPTY && probes < PC_HASH_SIZE) {
+    while (pc_hash[h] != PC_HASH_EMPTY && probes < pc_hash_size) {
         int32_t s = pc_hash[h];
         if (s >= 0 && pc_hashed(&pc_slots[s]) && pc_page_of(pc_slots[s].disk_off) == page) {
             return s;
         }
-        h = (h + 1u) & (PC_HASH_SIZE - 1u);
+        h = (h + 1u) & (pc_hash_size - 1u);
         ++probes;
     }
 
@@ -530,10 +534,10 @@ static int32_t pc_hash_find(uint32_t disk_off)
  */
 static void pc_hash_insert(uint32_t disk_off, uint32_t slot)
 {
-    uint32_t h = pc_page_of(disk_off) & (PC_HASH_SIZE - 1u);
+    uint32_t h = pc_page_of(disk_off) & (pc_hash_size - 1u);
 
     while (pc_hash[h] >= 0) {
-        h = (h + 1u) & (PC_HASH_SIZE - 1u);
+        h = (h + 1u) & (pc_hash_size - 1u);
     }
     if (pc_hash[h] == PC_HASH_DELETED && pc_tombs > 0) {
         --pc_tombs;
@@ -549,20 +553,20 @@ static void pc_hash_insert(uint32_t disk_off, uint32_t slot)
 static void pc_hash_remove(uint32_t disk_off)
 {
     uint32_t page = pc_page_of(disk_off);
-    uint32_t h = page & (PC_HASH_SIZE - 1u);
+    uint32_t h = page & (pc_hash_size - 1u);
     uint32_t probes = 0;
 
-    while (pc_hash[h] != PC_HASH_EMPTY && probes < PC_HASH_SIZE) {
+    while (pc_hash[h] != PC_HASH_EMPTY && probes < pc_hash_size) {
         int32_t s = pc_hash[h];
         if (s >= 0 && pc_page_of(pc_slots[s].disk_off) == page) {
             pc_hash[h] = PC_HASH_DELETED;
             ++pc_tombs;
-            if (pc_tombs >= PC_SLOTS / 2u + 1u) {
+            if (pc_tombs >= pc_slot_count / 2u + 1u) {
                 pc_hash_rebuild();
             }
             return;
         }
-        h = (h + 1u) & (PC_HASH_SIZE - 1u);
+        h = (h + 1u) & (pc_hash_size - 1u);
         ++probes;
     }
 }
@@ -1110,7 +1114,7 @@ uint32_t pc_shrink(uint32_t want, int can_write, uint32_t *written)
     for (pass = 0; pass < (can_write ? 2 : 1) && got < want; ++pass) {
         uint32_t i;
 
-        for (i = 0; i < PC_SLOTS && got < want; ++i) {
+        for (i = 0; i < pc_slot_count && got < want; ++i) {
             struct pc_entry *e = &pc_slots[i];
 
             if (!PC_HAS_STORAGE(e) || e->pinned) {
@@ -1225,7 +1229,7 @@ static uint32_t pc_write_down(uint32_t target)
 
     pc_enter(&h);
     pass = pc_new_pass();
-    for (i = 0; i < PC_SLOTS && pc_dirty_pages >= target; ++i) {
+    for (i = 0; i < pc_slot_count && pc_dirty_pages >= target; ++i) {
         struct pc_entry *e = &pc_slots[i];
 
         if (!e->valid || !e->dirty || e->pinned || e->failed_pass == pass) {
@@ -1311,7 +1315,7 @@ int pc_sync(void)
 
     pc_enter(&h);
     pass = pc_new_pass();
-    for (i = 0; i < PC_SLOTS; ++i) {
+    for (i = 0; i < pc_slot_count; ++i) {
         struct pc_entry *e = &pc_slots[i];
         if (!e->valid || e->failed_pass == pass) {
             continue;
@@ -1353,7 +1357,7 @@ void pc_set_backing(pc_read_fn read, pc_write_fn write, pc_flush_fn flush, uint3
 {
     uint32_t i, flags = pc_platform_lock();
 
-    for (i = 0; i < PC_SLOTS; ++i) {
+    for (i = 0; i < pc_slot_count; ++i) {
         if (pc_slots[i].valid) {
             pc_unmap(&pc_slots[i]);
             pc_slots[i].valid = 0;
@@ -1389,10 +1393,10 @@ int pc_set_capacity(uint32_t slots)
     if (slots < 1u) {
         slots = 1u;
     }
-    if (slots > PC_SLOTS) {
-        slots = PC_SLOTS;
+    if (slots > pc_slot_count) {
+        slots = pc_slot_count;
     }
-    for (i = slots; i < PC_SLOTS; ++i) {
+    for (i = slots; i < pc_slot_count; ++i) {
         if (pc_slots[i].valid && pc_evict(i, pass, &h) != 0) {
             stuck = i + 1;
             rc = -1;
@@ -1427,15 +1431,38 @@ uint32_t pc_stat_writebacks(void)
     return pc_writebacks;
 }
 
+/**
+ * The slots of a machine whose caches' target is `target` frames and whose
+ * DMA pool has `pool`: the target, but half the pool at most, so that the
+ * drivers always find the other half, and 1 to PC_SLOTS.
+ */
+static uint32_t pc_slots_for(size_t target, size_t pool)
+{
+    size_t slots = target < pool / 2u ? target : pool / 2u;
+
+    if (slots > PC_SLOTS) {
+        slots = PC_SLOTS;
+    }
+    return slots ? (uint32_t)slots : 1u;
+}
+
 #ifdef PAGECACHE_HOSTTEST
 
-/** The host tests' window is 256 MiB, and each slot has its static page. */
+static struct pc_entry pc_host_slots[PC_SLOTS];
+static int32_t pc_host_hash[PC_SLOTS * 2u];
+
+/** The host tests' window is 256 MiB, and the tables are static, with
+ * PC_SLOTS slots, each with its static page. */
 void init_pagecache(void)
 {
     uint32_t i;
 
     pc_window_span = 0x10000000u;
-    for (i = 0; i < PC_SLOTS; ++i) {
+    pc_slots = pc_host_slots;
+    pc_hash = pc_host_hash;
+    pc_slot_count = pc_slots_for(PC_SLOTS, PC_SLOTS * 2u);
+    pc_hash_size = PC_SLOTS * 2u;
+    for (i = 0; i < pc_slot_count; ++i) {
         pc_slots[i].phys = 0;
         pc_slots[i].page = pc_host_pages[i];
         pc_slots[i].valid = 0;
@@ -1448,7 +1475,7 @@ void init_pagecache(void)
         pc_slots[i].held = 0;
         pc_slots[i].failed_pass = 0;
     }
-    pc_capacity = PC_SLOTS;
+    pc_capacity = pc_slot_count;
     pc_clock = 0;
     pc_reads = pc_evicts = pc_writebacks = 0;
     pc_dirty_pages = 0;
@@ -1511,19 +1538,21 @@ static uint32_t pc_probe_window_size(void)
     return (uint32_t)(limit - PCWIN_BASE);
 }
 
+/** The pages that a table of `bytes` takes. */
+#define PC_TABLE_PAGES(bytes) ((uint32_t)(((bytes) + PC_PAGE_SIZE - 1u) / PC_PAGE_SIZE))
+
 /**
  * The window's page tables must exist before the first fork copies the
  * kernel's entries: on i686 `mmu_init` made every table of the kernel's
  * gigabyte and `premap_kernel_window` finds them, and on x86-64 it makes
- * them. No frame is taken: a slot gets its frame when it is first filled
- * and gives it back under memory pressure, so the cache is a target the
- * machine's free memory sets and not a reservation. The capacity is half of
- * what the caches together may hold under pressure, and never more slots
- * than there are.
+ * them. A slot gets its frame when it is first filled and gives it back
+ * under memory pressure, so the cache is a target the machine's free memory
+ * sets and not a reservation; what is taken here is the two tables, some 50
+ * bytes for each slot, from the heap and for good.
  */
 void init_pagecache(void)
 {
-    uint32_t i;
+    uint32_t i, slots = pc_slots_for(mem_cache_target(), frame_window_total_count());
 
     pc_window_span = pc_probe_window_size();
 
@@ -1531,7 +1560,17 @@ void init_pagecache(void)
         k_panic("pagecache: window pre-map failed");
     }
 
-    for (i = 0; i < PC_SLOTS; ++i) {
+    pc_hash_size = 2u;
+    while (pc_hash_size < slots * 2u) {
+        pc_hash_size *= 2u;
+    }
+    pc_slots = (struct pc_entry *)kalloc_pages(PC_TABLE_PAGES(slots * sizeof *pc_slots), 0);
+    pc_hash = (int32_t *)kalloc_pages(PC_TABLE_PAGES(pc_hash_size * sizeof *pc_hash), 0);
+    if (!pc_slots || !pc_hash) {
+        k_panic("pagecache: no memory for the tables");
+    }
+    pc_slot_count = slots;
+    for (i = 0; i < pc_slot_count; ++i) {
         pc_slots[i].phys = 0;
         pc_slots[i].page = 0;
         pc_slots[i].valid = 0;
@@ -1544,11 +1583,7 @@ void init_pagecache(void)
         pc_slots[i].held = 0;
         pc_slots[i].failed_pass = 0;
     }
-    pc_capacity =
-        mem_cache_target() / 2u > PC_SLOTS ? PC_SLOTS : (uint32_t)(mem_cache_target() / 2u);
-    if (pc_capacity < 1u) {
-        pc_capacity = 1u;
-    }
+    pc_capacity = pc_slot_count;
     pc_resident_frames = 0;
     pc_clock = 0;
     pc_reads = pc_evicts = pc_writebacks = 0;

@@ -2529,16 +2529,18 @@ static void sched_switch_out(struct percpu *cpu, process_t *old, process_t *next
 #define SLICE_LATE_NS 100000u
 
 /**
- * The next moment that changes what processor `me` should run in place of
- * its current thread `p`, in monotonic nanoseconds, 0 when there is none; or
+ * The next moment that changes what processor `me` should run in place of its
+ * current thread `p`, in monotonic nanoseconds, 0 when there is none; or
  * `*due` set when it has come. For an ordinary thread it is the time at which
  * it, or a group entity above it, reaches its deadline while something
- * competes (`fair_next_event_ns`), charged at that moment by the tick's hook
- * (`fair_tick`); and, while real-time and ordinary threads compete, the fair
- * server's next turn or the end of its budget (`fair_server_event`). A
- * real-time thread's slice is counted by the tick alone (`sched_rr_tick`).
- * The run queues' lock is held, and `me`'s clock was moved to now in this hold
- * (`sched_rq_clock`).
+ * competes (`fair_next_event_ns`). The tick's hook runs at that moment
+ * (`fair_tick`), as Linux's hrtick runs task_tick_fair, since a thread whose
+ * turns all begin and end between two ticks would otherwise never have its
+ * group's weight computed again; and, while real-time and ordinary threads
+ * compete, the fair server's next turn or the end of its budget
+ * (`fair_server_event`). A real-time thread's slice is counted by the tick
+ * alone (`sched_rr_tick`). The run queues' lock is held, and `me`'s clock was
+ * moved to now in this hold (`sched_rq_clock`).
  */
 static uint64_t sched_slice_event(int me, process_t *p, int *due)
 {
@@ -2550,8 +2552,8 @@ static uint64_t sched_slice_event(int me, process_t *p, int *due)
         /* The computation charges `p` first, which may end its slice. */
         at = fair_next_event_ns(p);
         *due = fair_resched(me);
-        if (!*due && at != 0 && at <= now) {
-            *due = fair_tick(p);
+        if (*due || (at != 0 && at <= now)) {
+            *due = fair_tick(p) || *due;
             at = *due ? 0 : fair_next_event_ns(p);
         }
         fair_server_spend(me);

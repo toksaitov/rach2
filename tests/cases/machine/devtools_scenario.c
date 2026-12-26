@@ -362,6 +362,28 @@ static const char ifunc5_line[] =
 static const char ifunc_built_line[] =
     "tcc -static -o /tmp/ifunc /tmp/ifunc.c && echo IFUNC\"\"BUILT";
 
+/*
+ * Arguments whose value is a jump until something loads it. f and g take a
+ * structure of more than 16 bytes and a long double, which an x86-64 call
+ * copies to the stack, before an argument `x && y`; TinyCC 0.9.27 skipped
+ * the copy when x was false. The second printf compares numbers of 64 bits,
+ * and the i386 compiler lost its second value on the path that the next
+ * comparison jumped. GCC's program prints JUMPARG 170 171 171 50 1 1 1 2.
+ */
+static const char jump1_line[] =
+    "printf '#include <stdio.h>\\nstruct s{long w[4];};\\nint f(int k,struct s a,int b){"
+    "return k*100+(int)(a.w[0]+a.w[3])*10+b;}\\nint g(long double x,int b){"
+    "return (int)x*10+b;}\\n' > /tmp/jump.c";
+static const char jump2_line[] =
+    "printf 'int main(int c,char **v){struct s a={{3,0,0,4}};int z=c-1;"
+    "long long l=(long long)c<<32,m=l+6;\\n' >> /tmp/jump.c";
+static const char jump3_line[] =
+    "printf 'printf(\"JUMP\"\"ARG %%d %%d %%d %%d \",f(1,a,z&&c),f(1,a,z||c),"
+    "f(1,a,!(z&&c)),g(5.0L,z&&c));\\n' >> /tmp/jump.c";
+static const char jump4_line[] = "printf 'printf(\"%%d %%d %%d %%d\\\\n\",l<m,c&&l<m,(l==m)||l!=m,"
+                                 "(char)(l+c)+(z!=c));return 0;}\\n' >> /tmp/jump.c";
+static const char jump_built_line[] = "tcc -static -o /tmp/jump /tmp/jump.c && echo JUMP\"\"BUILT";
+
 /**
  * Report a refusal of the compiler, which the last line asked for: assertion
  * `id` that the status `status` was reported, and `reason_id` that the
@@ -448,7 +470,8 @@ static void volatile_reads(struct shell *s)
 
 /**
  * Run the steps of case `compile` that compile array parameters of variable
- * length and an IFUNC, each against GCC's result for the same program.
+ * length, an IFUNC and arguments that are pending jumps, each against GCC's
+ * result for the same program.
  */
 static void language(struct shell *s)
 {
@@ -499,6 +522,19 @@ static void language(struct shell *s)
     type(s, "/tmp/ifunc");
     has(s, "ifunc-call", "IFUNCCALL 21 15 6 1",
         "a call to an IFUNC did not reach the function its resolver returns");
+
+    net_step(&s->u, "jumps");
+    type(s, jump1_line);
+    type(s, jump2_line);
+    type(s, jump3_line);
+    type(s, jump4_line);
+    type(s, "cat /tmp/jump.c");
+    type(s, jump_built_line);
+    has(s, "jump-built", "JUMPBUILT",
+        "the compiler did not build a program whose arguments are pending jumps");
+    type(s, "/tmp/jump");
+    has(s, "jump-arguments", "JUMPARG 170 171 171 50 1 1 1 2",
+        "a call whose arguments are pending jumps did not give GCC's result");
 }
 
 /**

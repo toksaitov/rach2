@@ -59,8 +59,8 @@ struct tgroup {
      * or discarded (`ptimer_discard`, `ptimer_thread_exit`); an exec and the
      * end of the process free them all (`ptimer_delete_all`). */
     struct ktimer *timers_gone;
-    /* The siginfo of each signal pending in `pending`, by signal number. */
-    struct k_siginfo info[KSIG_MAX + 1];
+    /* The siginfo of each signal pending in `pending`, signal N's at N - 1. */
+    struct k_siginfo info[KSIG_MAX];
     uint32_t stop;             /* the signal of a stop in effect, 0 for none */
     uint32_t exiting;          /* exit_group or a fatal signal ends every thread */
     uint32_t core_dumping;     /* its core is being written; the others park */
@@ -92,8 +92,8 @@ struct tgroup {
     /* The process's SEM_UNDO adjustments, one record for each set
      * (`sem_undo_of`), which its end applies (`sysv_exit`), and the lock its
      * threads take to look one up or enter it; a fork starts with none. */
-    struct sem_undo *sem_undo;
     struct spinlock sem_undo_lock;
+    struct sem_undo *sem_undo;
     /* A successful exec since this group was made; fork starts at 0. */
     uint32_t execed;
     /* clone with exit signal zero is reaped with __WCLONE, without SIGCHLD. */
@@ -173,8 +173,8 @@ struct tgroup {
      * through their `next` under `pidfd_lock`, which comes after the list
      * lock and before a wait queue's: an end or a reap wakes the pollers of
      * those whose id's lifetime it changed (`pidfd_notify`). */
-    struct pidfd *pidfds;
     struct spinlock pidfd_lock;
+    struct pidfd *pidfds;
     struct fork_pending *forks; /* children being built by threads of this group */
     /* The session's scheduling group, which setsid makes and a fork passes
      * on, or NULL for the root group, as Linux's signal->autogroup

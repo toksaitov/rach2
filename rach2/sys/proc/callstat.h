@@ -104,7 +104,8 @@ int32_t callstat_profile_show(void *data, char *buf, uint32_t cap);
  * every tick in kernel mode sampled from now on, or, with a thread's ID after a
  * space, those in that thread; any other write ends the samples. A thread ID
  * above 2147483647, or one cut off by the 24 bytes read, fails with -EINVAL and
- * changes nothing. No tick samples while the table is zeroed. May sleep. */
+ * a start without the memory for the table with -ENOMEM, and both change
+ * nothing. No tick samples while the table is zeroed. May sleep. */
 int32_t callstat_profile_store(void *data, const char __user *buf, uint32_t len);
 
 #endif /* _CALLSTAT_H_ */

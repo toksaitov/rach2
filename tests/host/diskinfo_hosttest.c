@@ -123,6 +123,12 @@ uint64_t devfs_raw_calls(void)
     return 0;
 }
 
+/** The raw batch of a machine with 64 MiB or more. */
+uint32_t devfs_raw_batch_sectors(void)
+{
+    return 2048;
+}
+
 /** Publishing a disk's nodes does nothing here. */
 void devfs_disk_publish(struct disk *d)
 {

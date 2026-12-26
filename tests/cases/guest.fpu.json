@@ -15,7 +15,7 @@
       "assertions": [
         {"assertion_id": "switches", "checks": "a forked child and its parent each keep their own x87, XMM, control word and MXCSR values across switches", "source": "program"},
         {"assertion_id": "signals", "checks": "a handler starts with the initial state, and the interrupted values survive its clobbering and a nested signal", "source": "program"},
-        {"assertion_id": "exec", "checks": "an exec starts with control word 0x37F, an empty stack and MXCSR 0x1F80", "source": "program"},
+        {"assertion_id": "exec", "checks": "an exec starts with control word 0x37F, an empty stack, MXCSR 0x1F80 and the direction, NT and AC flags clear", "source": "program"},
         {"assertion_id": "damaged", "checks": "a frame with a reserved MXCSR bit kills its process with SIGSEGV", "source": "program"}
       ],
       "branches": [
@@ -47,7 +47,7 @@
         {"assertion_id": "kernel-path", "checks": "the kernel says it saves with FXSAVE and not XSAVE", "source": "executor", "record": "fpu: fxsr: on, sse: on, xsave: off"},
         {"assertion_id": "switches", "checks": "a forked child and its parent each keep their own x87, XMM, control word and MXCSR values across switches", "source": "program"},
         {"assertion_id": "signals", "checks": "a handler starts with the initial state, and the interrupted values survive its clobbering and a nested signal", "source": "program"},
-        {"assertion_id": "exec", "checks": "an exec starts with control word 0x37F, an empty stack and MXCSR 0x1F80", "source": "program"},
+        {"assertion_id": "exec", "checks": "an exec starts with control word 0x37F, an empty stack, MXCSR 0x1F80 and the direction, NT and AC flags clear", "source": "program"},
         {"assertion_id": "damaged", "checks": "a frame with a reserved MXCSR bit kills its process with SIGSEGV", "source": "program"}
       ],
       "branches": [
@@ -110,7 +110,7 @@
         {"assertion_id": "kernel-path", "checks": "the kernel says it saves with FXSAVE and not XSAVE", "source": "executor", "record": "fpu: fxsr: on, sse: on, xsave: off"},
         {"assertion_id": "switches", "checks": "a forked child and its parent each keep their own x87, XMM, control word and MXCSR values across switches", "source": "program"},
         {"assertion_id": "signals", "checks": "a handler starts with the initial state, and the interrupted values survive its clobbering and a nested signal", "source": "program"},
-        {"assertion_id": "exec", "checks": "an exec starts with control word 0x37F, an empty stack and MXCSR 0x1F80", "source": "program"},
+        {"assertion_id": "exec", "checks": "an exec starts with control word 0x37F, an empty stack, MXCSR 0x1F80 and the direction, NT and AC flags clear", "source": "program"},
         {"assertion_id": "damaged", "checks": "a frame with a reserved MXCSR bit kills its process with SIGSEGV", "source": "program"}
       ],
       "branches": [
@@ -143,7 +143,7 @@
         {"assertion_id": "x87-only", "checks": "an SSE instruction kills its process with SIGILL", "source": "program"},
         {"assertion_id": "switches", "checks": "a forked child and its parent each keep their own x87 values and control word across switches", "source": "program"},
         {"assertion_id": "signals", "checks": "a handler starts with the initial x87 state, and the interrupted values survive its clobbering and a nested signal", "source": "program"},
-        {"assertion_id": "exec", "checks": "an exec starts with control word 0x37F and an empty stack", "source": "program"}
+        {"assertion_id": "exec", "checks": "an exec starts with control word 0x37F, an empty stack and the direction, NT and AC flags clear", "source": "program"}
       ],
       "branches": [
         {"group_id": "save", "decided_by": "report", "alternatives": [{"alternative_id": "fnsave", "when": null, "assertions": []}, {"alternative_id": "fxsave", "when": null, "assertions": []}, {"alternative_id": "xsave", "when": null, "assertions": []}]}
