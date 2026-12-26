@@ -59,8 +59,8 @@
  * The groups run alone with --NAME-only: life, beside, shared, uncut, fault,
  * full, wide, sync, place, grow and stop on ext3, of which life, fault, full,
  * wide and stop run on ext4 too, alone with --NAME4-only, and late, told,
- * turn, room, lost, rest, ahead and swap on ext4. The test includes no hosted
- * header, as ext2_hosttest.c does not.
+ * turn, room, lost, rest, ahead, leaf and swap on ext4. The test includes no
+ * hosted header, as ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/fs/ext2_internal.h"
 #include "../../rach2/sys/fs/ext4_extents.h"
@@ -3378,6 +3378,194 @@ static void ahead_rows(void)
     turn_deeds(1);
 }
 
+/* ---- the leaves of a large tree ---- */
+
+/* The extents that a leaf holds in blocks of 1 KiB, and the leaves from which
+ * on their index has a block of its own, since the inode names four. The host's
+ * e2fsck refuses a tree so high with a leaf farther behind the size than its
+ * end (dev-log/95-ext4/upstream.md). */
+#define LEAF_HOLDS 84
+#define LEAF_HIGH  5
+
+/* What a walk over the leaves of a file on a volume found. */
+struct leaf_walk {
+    uint32_t end;    /* the first block behind the file's size there */
+    uint32_t leaves; /* seen so far */
+    uint32_t held;   /* the extents in the last of them */
+    uint32_t behind; /* those but the first that begin at `end` or farther */
+};
+
+/** Count the leaves below the index node at `node` of the volume `v`. */
+static void leaf_count(const uint8_t *v, const uint8_t *node, struct leaf_walk *w)
+{
+    uint32_t k;
+
+    for (k = 1; k <= rd16(node + 2); k++) {
+        const uint8_t *below = v_named(v, node + k * 12 + 4);
+
+        if (!below || rd16(below) != 0xF30A || rd16(below + 6) + 1 != rd16(node + 6)) {
+            check(0, "entry %u of an index names no node", k);
+        } else if (rd16(below + 6) != 0) {
+            leaf_count(v, below, w);
+        } else {
+            w->behind += w->leaves > 0 && rd32(node + k * 12) >= w->end;
+            w->leaves++;
+            w->held = rd16(below + 2);
+        }
+    }
+}
+
+/** The leaves of file 0 on the medium, none of which but the first may begin
+ * behind the size that the file has there. */
+static struct leaf_walk leaves(const char *what)
+{
+    const uint8_t *slot = v_inode(medium, files[0].ino);
+    uint32_t bs = em->block_size;
+    struct leaf_walk w;
+
+    memset(&w, 0, sizeof(w));
+    w.end = (rd32(slot + 4) + bs - 1) / bs;
+    if (rd16(slot + 46) != 0) {
+        leaf_count(medium, slot + 40, &w);
+    }
+    check(w.behind == 0, "%s: %u of %u leaves begin behind block %u, the file's end", what,
+          w.behind, w.leaves, w.end);
+    return w;
+}
+
+/** Give the empty file 0 `count` blocks, each `step` behind the one before, so
+ * an extent for each, and sync it. */
+static void leaf_fill(uint32_t count, uint32_t step)
+{
+    uint32_t i;
+
+    for (i = 0; i < count; i++) {
+        note_write(step * i);
+    }
+    check(OPS->fsync(&mnt, files[0].open) == 0 && file_equal(medium, &files[0]), "the fsync");
+}
+
+/** A file of single blocks, with a stop after each: none leaves a leaf behind
+ * the size, and e2fsck is asked wherever there is a new one and before the
+ * next. Most of the commits wait for no data. */
+static void leaf_grow(const uint8_t *made)
+{
+    uint32_t i, had = 0, late = 0;
+
+    volume_mount(made, "a leaf for a growing file");
+    for (i = 0; i < (LEAF_HIGH + 1) * LEAF_HOLDS + 40; i++) {
+        struct leaf_walk w;
+
+        note_write(2 * i);
+        commit_judged();
+        late += !commit_named(&files[0]);
+        (void)file_begun(medium, &files[0]);
+        w = leaves("a commit");
+        if (w.leaves != had || i % LEAF_HOLDS == LEAF_HOLDS / 2) {
+            sound(medium, "a stop at a new leaf");
+        }
+        had = w.leaves;
+    }
+    check(had == LEAF_HIGH + 2, "the file has %u leaves", had);
+    check(late > i * 9 / 10, "%u of %u commits waited for no data", late, i);
+    volume_unmount();
+}
+
+/** A write in a hole of a full leaf, beside no other block, whose split makes a
+ * leaf in the middle of the tree, while the file's end is fresh: the volume is
+ * told all of it first. */
+static void leaf_hole(const uint8_t *made)
+{
+    struct file *f = &files[0];
+    uint32_t had;
+
+    volume_mount(made, "a hole in a full leaf");
+    leaf_fill(LEAF_HIGH * LEAF_HOLDS + 10, 4);
+    had = leaves("the fsync").leaves;
+    note_write(f->size / em->block_size + 1);
+    commit_judged();
+    check(!commit_named(f) && !file_equal(medium, f), "the end is told");
+    note_write(4 * (LEAF_HOLDS + 10) + 2);
+    commit_judged();
+    check(commit_named(f) && file_equal(medium, f), "the new leaf came before the file's end");
+    check(leaves("the split").leaves == had + 1, "the leaf did not split");
+    sound(medium, "the split");
+    volume_unmount();
+}
+
+/** The flusher's turn on a file with blocks ahead, whose extent it cuts in two:
+ * in a leaf with room for one more entry it tells the whole file, with its data
+ * named to the commit, and in one with room for two only what it wrote. */
+static void leaf_turn(const uint8_t *made)
+{
+    struct file *f = &files[0];
+    uint32_t k;
+
+    for (k = 0; k < 2; k++) {
+        struct leaf_walk w;
+
+        volume_mount(made, k ? "a turn in a leaf with room" : "a turn in a leaf about full");
+        leaf_fill(LEAF_HIGH * LEAF_HOLDS - 2 - k, 2);
+        ahead_grow(f);
+        commit_judged();
+        w = leaves("before the turn");
+        check(w.leaves == LEAF_HIGH && w.held == LEAF_HOLDS - 1 - k,
+              "leaf %u has %u extents before the turn", w.leaves, w.held);
+        check(!commit_named(f) && !file_equal(medium, f), "the end is told");
+        turn();
+        commit_judged();
+        check(commit_named(f) == (k == 0), "the data was %snamed to the commit", k ? "" : "not ");
+        check(file_equal(medium, f), "the turn left the file behind");
+        check(leaves("the turn").leaves == LEAF_HIGH, "the turn made a leaf");
+        sound(medium, "the turn");
+        volume_unmount();
+    }
+}
+
+/** `fallocate` of single blocks behind the end, and the same with zeros, with a
+ * stop after each handle: the size goes up in the one that takes the block. */
+static void leaf_reserve(const uint8_t *made)
+{
+    static const uint32_t modes[] = {0, 0x10}; /* none, and FALLOC_FL_ZERO_RANGE */
+    struct file *f = &files[0];
+    uint32_t k, i;
+
+    for (k = 0; k < 2; k++) {
+        uint32_t bs, had;
+
+        volume_mount(made, k ? "zeros in a new leaf" : "fallocate in a new leaf");
+        bs = em->block_size;
+        leaf_fill(LEAF_HIGH * LEAF_HOLDS - 1, 2);
+        had = leaves("the fsync").leaves;
+        commit_each = 1;
+        sound_each = 1;
+        for (i = 0; i < 4; i++) {
+            uint32_t at = f->size + bs;
+            int rc = OPS->fallocate(&mnt, f->open, modes[k], at, bs);
+
+            check(rc == 0, "block %u: %d", at / bs, rc);
+            f->size = at + bs;
+            (void)leaves("fallocate");
+        }
+        commit_each = 0;
+        sound_each = 0;
+        check(leaves("the last").leaves == had + 1, "fallocate made no leaf");
+        volume_unmount();
+    }
+}
+
+/** No stop leaves a leaf of a file's tree behind the size. */
+static void leaf_rows(void)
+{
+    uint8_t *made = volume_make(1024, ahead_mib(1024));
+
+    leaf_grow(made);
+    leaf_hole(made);
+    leaf_turn(made);
+    leaf_reserve(made);
+    free(made);
+}
+
 /** A swap file that has blocks of a cut file, which was written over just
  * before: what swap puts there past the cache stays, whatever the cache still
  * had to write of the file that is gone. */
@@ -3447,7 +3635,7 @@ int main(int argc, char **argv)
                   {"grow", grow_rows, 1},   {"stop", stop_rows, 3},     {"late", late_rows, 2},
                   {"told", told_rows, 2},   {"turn", turn_rows, 2},     {"room", room_rows, 2},
                   {"lost", lost_rows, 2},   {"rest", rest_rows, 2},     {"ahead", ahead_rows, 2},
-                  {"swap", swap_rows, 2}};
+                  {"leaf", leaf_rows, 2},   {"swap", swap_rows, 2}};
     unsigned i, ran = 0;
     char only[32];
 
