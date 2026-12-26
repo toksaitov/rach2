@@ -15,6 +15,7 @@
 #include "../../rach2/sys/network/net.h"
 #include "../../rach2/sys/lib/kirq.h"
 
+extern long kheap_host_fail_in;
 extern int printf(const char *format, ...);
 extern long kheap_host_blocks;
 
@@ -1979,6 +1980,37 @@ static int register_match(uint32_t port, unsigned type, const char *match, unsig
     return rq_send_from(port);
 }
 
+/** FRAME with memory refused at each allocation in turn: the frame of `len`
+ * bytes goes only once its answer is made. Then two events, `ev` a transmit
+ * status, which need no memory. */
+static void frames_refused(const uint8_t *frame, unsigned len, struct wlan_event *ev)
+{
+    long fail;
+    int rc;
+
+    for (fail = 1;; fail++) {
+        n_calls = 0;
+        rq_begin(NL80211_CMD_FRAME, 0);
+        rq_u32(NL80211_ATTR_IFINDEX, 2);
+        rq_put(NL80211_ATTR_FRAME, frame, len);
+        kheap_host_fail_in = fail;
+        rc = rq_send();
+        if (kheap_host_fail_in) {
+            break;
+        }
+        CHECK(rc == -ENOMEM && n_calls == 0 && n_replies == 0);
+    }
+    CHECK(fail == 3 && rc == 0 && n_calls == 1 && n_replies == 1);
+    clear_events();
+    kheap_host_fail_in = 1;
+    ev->cookie = last.cookie;
+    wlan_event(WLAN1, ev);
+    event(WLAN_EVENT_DEAUTHENTICATE, ap1, frame, len, 0, 3, 0);
+    CHECK(kheap_host_fail_in == 1 && find_event(GROUP_MLME, NL80211_CMD_FRAME_TX_STATUS) != 0);
+    CHECK(find_event(GROUP_MLME, NL80211_CMD_DEAUTHENTICATE) != 0);
+    kheap_host_fail_in = 0;
+}
+
 /** REGISTER_FRAME, frames delivered to their registrations, the release
  * of a closed socket's, FRAME sent and its status. */
 static void frames(void)
@@ -2057,6 +2089,8 @@ static void frames(void)
     CHECK(find_event(GROUP_MLME, NL80211_CMD_FRAME_TX_STATUS) != 0);
     CHECK(tb[NL80211_ATTR_COOKIE] && nla_get_u64(tb[NL80211_ATTR_COOKIE]) == cookie);
     CHECK(is_flag(tb[NL80211_ATTR_ACK]) && has_bytes(tb[NL80211_ATTR_FRAME], frame, len));
+
+    frames_refused(frame, len, &ev);
 
     /* No acknowledgement asked for: no cookie in the answer, no status. */
     rq_begin(NL80211_CMD_FRAME, 0);

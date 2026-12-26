@@ -291,9 +291,9 @@ struct conn {
     uint16_t want_freq; /* MHz, zero for any channel */
     uint8_t bssid[6];   /* the BSS chosen */
     uint16_t frequency;
-    int scanned;                /* a scan for the SSID has been made */
-    uint64_t scan_cookie;       /* of that scan */
-    struct nl80211_assoc assoc; /* its elements are `ies` */
+    int scanned;                   /* a scan for the SSID has been made */
+    struct wlan_scan_request scan; /* that scan, here since the worker waits for no memory */
+    struct nl80211_assoc assoc;    /* its elements are `ies` */
     uint8_t ies[NL80211_MAX_IE];
 };
 
@@ -344,6 +344,7 @@ struct hop {
 };
 
 static struct sta *stations[MAX_STATIONS]; /* all here is under the station's lock */
+static uint8_t event_buf[MSG_BUF];         /* the event being sent (`event_new`) */
 static wait_queue_t hop_wq;
 static uint32_t generation = 1; /* changes when an interface comes or goes */
 static uint64_t next_cookie;    /* scans and transmitted frames */
@@ -664,13 +665,21 @@ static int reply(const struct genl_info *info, struct genl_msg *msg, uint8_t *bu
     return rc;
 }
 
-/** Finish an event built on buf, send it to a group and free buf. */
-static void notify(struct genl_msg *msg, uint8_t *buf, unsigned group)
+/** Start msg for an event, in `event_buf`. The worker, from which events come,
+ * waits for no memory, and an event is sent before the next one starts, so
+ * that it needs none to be made; a listener for whose copy there is none gets
+ * it late (`genl_multicast`). */
+static void event_new(struct genl_msg *msg)
+{
+    genl_msg_init(msg, event_buf, sizeof(event_buf));
+}
+
+/** Finish an event and send it to a group. */
+static void notify(struct genl_msg *msg, unsigned group)
 {
     if (!genl_msg_end(msg)) {
         (void)genl_multicast(&family, group, msg);
     }
-    kfree(buf);
 }
 
 /** Put the attributes that name a station's wiphy and interface. */
@@ -1567,11 +1576,8 @@ static void connect_event(struct sta *s, const uint8_t *bssid, unsigned status, 
                           int req, const uint8_t *resp, unsigned resp_len)
 {
     struct genl_msg msg;
-    uint8_t *buf = msg_new(&msg);
 
-    if (!buf) {
-        return;
-    }
+    event_new(&msg);
     genl_msg_begin(&msg, &family, NL80211_CMD_CONNECT, 0, 0, 0);
     nla_put_u32(&msg, NL80211_ATTR_WIPHY, s->radio->index);
     nla_put_u32(&msg, NL80211_ATTR_IFINDEX, (uint32_t)s->netdev->index);
@@ -1589,7 +1595,7 @@ static void connect_event(struct sta *s, const uint8_t *bssid, unsigned status, 
     if (resp_len) {
         nla_put(&msg, NL80211_ATTR_RESP_IE, resp, resp_len);
     }
-    notify(&msg, buf, GROUP_MLME);
+    notify(&msg, GROUP_MLME);
 }
 
 /** End the CONNECT under way: report its failure and forget it. */
@@ -1655,10 +1661,7 @@ static int conn_step(struct sta *s)
         if (c->scanned) {
             return -ENOENT;
         }
-        r = kzalloc(sizeof(*r));
-        if (!r) {
-            return -ENOMEM;
-        }
+        r = &c->scan;
         r->ssids[0] = c->ssid;
         r->n_ssids = 1;
         if (c->want_freq) {
@@ -1668,14 +1671,12 @@ static int conn_step(struct sta *s)
         r->cookie = new_cookie();
         c->step = CONN_SCAN;
         c->scanned = 1;
-        c->scan_cookie = r->cookie;
         rc = s->ops->scan(s->wlan, r);
         if (!rc) {
             s->scan = *r;
             s->scan_flags = 0;
             s->scan_started = tick_count();
         }
-        kfree(r);
         return rc;
     }
     k_memset(&a, 0, sizeof(a));
@@ -2466,7 +2467,9 @@ static int tx_hop(struct sta *s, void *arg)
 /**
  * FRAME: send an action frame, on WIPHY_FREQ or the operating channel. The
  * reply carries the cookie the FRAME_TX_STATUS event will name, unless
- * DONT_WAIT_FOR_ACK asked for no acknowledgement, which sends no status.
+ * DONT_WAIT_FOR_ACK asked for no acknowledgement, which sends no status. It is
+ * made before the frame goes, since a request that then found no memory for it
+ * could not run again; a frame that is refused leaves the error in its place.
  */
 static int nl_frame(const struct genl_info *info)
 {
@@ -2496,17 +2499,19 @@ static int nl_frame(const struct genl_info *info)
         }
     }
     a.cookie = NL80211_COOKIE | (noack ? NL80211_COOKIE_NOACK : 0) | new_cookie();
-    rc = on_worker(s, tx_hop, &a);
-    if (rc || noack) {
-        return rc;
+    if (!noack) {
+        buf = msg_new(&msg);
+        if (!buf) {
+            return -ENOMEM;
+        }
+        genl_msg_begin(&msg, &family, NL80211_CMD_FRAME, info->seq, 0, 0);
+        nla_put_u64(&msg, NL80211_ATTR_COOKIE, a.cookie);
+        rc = reply(info, &msg, buf);
+        if (rc) {
+            return rc;
+        }
     }
-    buf = msg_new(&msg);
-    if (!buf) {
-        return -ENOMEM;
-    }
-    genl_msg_begin(&msg, &family, NL80211_CMD_FRAME, info->seq, 0, 0);
-    nla_put_u64(&msg, NL80211_ATTR_COOKIE, a.cookie);
-    return reply(info, &msg, buf);
+    return on_worker(s, tx_hop, &a);
 }
 
 /* ---- power save ---- */
@@ -2565,7 +2570,6 @@ static struct sta *sta_of_wlan(const struct wlan *wlan)
 static void scan_event(struct sta *s, const struct wlan_event *ev)
 {
     struct genl_msg msg;
-    uint8_t *buf;
     uint8_t cmd = NL80211_CMD_TRIGGER_SCAN;
 
     if (ev->type != WLAN_EVENT_SCAN_STARTED) {
@@ -2578,14 +2582,12 @@ static void scan_event(struct sta *s, const struct wlan_event *ev)
 
         wlan_bss_expire(s->table, now, now > s->scan_started ? now - s->scan_started : 0);
     }
-    buf = msg_new(&msg);
-    if (buf) {
-        genl_msg_begin(&msg, &family, cmd, 0, 0, 0);
-        put_ids(&msg, s);
-        put_scan_request(&msg, s, ev->cookie);
-        notify(&msg, buf, GROUP_SCAN);
-    }
-    if (s->conn && s->conn->step == CONN_SCAN && ev->cookie == s->conn->scan_cookie) {
+    event_new(&msg);
+    genl_msg_begin(&msg, &family, cmd, 0, 0, 0);
+    put_ids(&msg, s);
+    put_scan_request(&msg, s, ev->cookie);
+    notify(&msg, GROUP_SCAN);
+    if (s->conn && s->conn->step == CONN_SCAN && ev->cookie == s->conn->scan.cookie) {
         if (ev->type == WLAN_EVENT_SCAN_DONE) {
             conn_go(s);
         } else if (ev->type == WLAN_EVENT_SCAN_ABORTED) {
@@ -2599,11 +2601,8 @@ static void scan_event(struct sta *s, const struct wlan_event *ev)
 static void mlme_event(struct sta *s, uint8_t cmd, const struct wlan_event *ev)
 {
     struct genl_msg msg;
-    uint8_t *buf = msg_new(&msg);
 
-    if (!buf) {
-        return;
-    }
+    event_new(&msg);
     genl_msg_begin(&msg, &family, cmd, 0, 0, 0);
     nla_put_u32(&msg, NL80211_ATTR_WIPHY, s->radio->index);
     nla_put_u32(&msg, NL80211_ATTR_IFINDEX, (uint32_t)s->netdev->index);
@@ -2616,7 +2615,7 @@ static void mlme_event(struct sta *s, uint8_t cmd, const struct wlan_event *ev)
     if (cmd == NL80211_CMD_ASSOCIATE && s->req_ie_len) {
         nla_put(&msg, NL80211_ATTR_REQ_IE, s->req_ie, s->req_ie_len);
     }
-    notify(&msg, buf, GROUP_MLME);
+    notify(&msg, GROUP_MLME);
 }
 
 /** After AUTHENTICATE's event: move a CONNECT on to association, or end
@@ -2670,14 +2669,10 @@ static void assoc_done(struct sta *s, const struct wlan_event *ev)
 static void leave_done(struct sta *s, const struct wlan_event *ev)
 {
     struct genl_msg msg;
-    uint8_t *buf;
 
     if (s->connected && same_addr(ev->peer, s->ap)) {
         s->connected = 0;
-        buf = msg_new(&msg);
-        if (!buf) {
-            return;
-        }
+        event_new(&msg);
         genl_msg_begin(&msg, &family, NL80211_CMD_DISCONNECT, 0, 0, 0);
         nla_put_u32(&msg, NL80211_ATTR_WIPHY, s->radio->index);
         nla_put_u32(&msg, NL80211_ATTR_IFINDEX, (uint32_t)s->netdev->index);
@@ -2685,7 +2680,7 @@ static void leave_done(struct sta *s, const struct wlan_event *ev)
         if (!ev->locally_generated) {
             nla_put_flag(&msg, NL80211_ATTR_DISCONNECTED_BY_AP);
         }
-        notify(&msg, buf, GROUP_MLME);
+        notify(&msg, GROUP_MLME);
     } else if (s->conn && s->conn->step != CONN_SCAN && same_addr(ev->peer, s->conn->bssid)) {
         conn_fail(s, WLAN_STATUS_UNSPECIFIED_FAILURE, 0);
     }
@@ -2697,7 +2692,6 @@ static void frame_event(struct sta *s, const struct wlan_event *ev)
 {
     struct genl_msg msg;
     unsigned type, i, body;
-    uint8_t *buf;
     int rc;
 
     if (!ev->frame || ev->frame_len < IEEE80211_HDRLEN) {
@@ -2705,10 +2699,7 @@ static void frame_event(struct sta *s, const struct wlan_event *ev)
     }
     type = (ev->frame[0] | (unsigned)ev->frame[1] << 8) & FRAME_MGMT;
     body = ev->frame_len - IEEE80211_HDRLEN;
-    buf = msg_new(&msg);
-    if (!buf) {
-        return;
-    }
+    event_new(&msg);
     genl_msg_begin(&msg, &family, NL80211_CMD_FRAME, 0, 0, 0);
     put_ids(&msg, s);
     if (ev->frequency) {
@@ -2716,7 +2707,6 @@ static void frame_event(struct sta *s, const struct wlan_event *ev)
     }
     nla_put(&msg, NL80211_ATTR_FRAME, ev->frame, ev->frame_len);
     if (genl_msg_end(&msg)) {
-        kfree(buf);
         return;
     }
     for (i = 0; i < s->n_regs;) {
@@ -2733,22 +2723,17 @@ static void frame_event(struct sta *s, const struct wlan_event *ev)
         }
         reg_drop(s, i);
     }
-    kfree(buf);
 }
 
 /** Send FRAME_TX_STATUS for a frame FRAME sent and waits on. */
 static void tx_status_event(struct sta *s, const struct wlan_event *ev)
 {
     struct genl_msg msg;
-    uint8_t *buf;
 
     if (!(ev->cookie & NL80211_COOKIE) || (ev->cookie & NL80211_COOKIE_NOACK)) {
         return;
     }
-    buf = msg_new(&msg);
-    if (!buf) {
-        return;
-    }
+    event_new(&msg);
     genl_msg_begin(&msg, &family, NL80211_CMD_FRAME_TX_STATUS, 0, 0, 0);
     put_ids(&msg, s);
     nla_put_u64(&msg, NL80211_ATTR_COOKIE, ev->cookie);
@@ -2758,18 +2743,15 @@ static void tx_status_event(struct sta *s, const struct wlan_event *ev)
     if (ev->acked) {
         nla_put_flag(&msg, NL80211_ATTR_ACK);
     }
-    notify(&msg, buf, GROUP_MLME);
+    notify(&msg, GROUP_MLME);
 }
 
 /** Send MICHAEL_MIC_FAILURE, which starts TKIP's countermeasures. */
 static void mic_event(struct sta *s, const struct wlan_event *ev)
 {
     struct genl_msg msg;
-    uint8_t *buf = msg_new(&msg);
 
-    if (!buf) {
-        return;
-    }
+    event_new(&msg);
     genl_msg_begin(&msg, &family, NL80211_CMD_MICHAEL_MIC_FAILURE, 0, 0, 0);
     nla_put_u32(&msg, NL80211_ATTR_WIPHY, s->radio->index);
     nla_put_u32(&msg, NL80211_ATTR_IFINDEX, (uint32_t)s->netdev->index);
@@ -2777,7 +2759,7 @@ static void mic_event(struct sta *s, const struct wlan_event *ev)
     nla_put_u32(&msg, NL80211_ATTR_KEY_TYPE,
                 ev->pairwise ? NL80211_KEYTYPE_PAIRWISE : NL80211_KEYTYPE_GROUP);
     nla_put_u8(&msg, NL80211_ATTR_KEY_IDX, (uint8_t)ev->key_index);
-    notify(&msg, buf, GROUP_MLME);
+    notify(&msg, GROUP_MLME);
 }
 
 /** Send CH_SWITCH_NOTIFY: the station followed its AP to the channel at
@@ -2787,11 +2769,8 @@ static void ch_switch_event(struct sta *s, const struct wlan_event *ev)
 {
     struct nl80211_status st;
     struct genl_msg msg;
-    uint8_t *buf = msg_new(&msg);
 
-    if (!buf) {
-        return;
-    }
+    event_new(&msg);
     status_of(s, &st);
     genl_msg_begin(&msg, &family, NL80211_CMD_CH_SWITCH_NOTIFY, 0, 0, 0);
     put_ids(&msg, s);
@@ -2801,7 +2780,7 @@ static void ch_switch_event(struct sta *s, const struct wlan_event *ev)
     nla_put_u32(&msg, NL80211_ATTR_CHANNEL_WIDTH,
                 st.ht ? NL80211_CHAN_WIDTH_20 : NL80211_CHAN_WIDTH_20_NOHT);
     nla_put_u32(&msg, NL80211_ATTR_CENTER_FREQ1, ev->frequency);
-    notify(&msg, buf, GROUP_MLME);
+    notify(&msg, GROUP_MLME);
 }
 
 /** Send REG_CHANGE: the radio's country narrowed the world domain. */
@@ -2809,12 +2788,9 @@ static void reg_event(struct sta *s)
 {
     struct genl_msg msg;
     char alpha2[3];
-    uint8_t *buf = msg_new(&msg);
     int world = s->radio->country[0] == '0' && s->radio->country[1] == '0';
 
-    if (!buf) {
-        return;
-    }
+    event_new(&msg);
     alpha2[0] = s->radio->country[0];
     alpha2[1] = s->radio->country[1];
     alpha2[2] = 0;
@@ -2824,7 +2800,7 @@ static void reg_event(struct sta *s)
                world ? NL80211_REGDOM_TYPE_WORLD : NL80211_REGDOM_TYPE_COUNTRY);
     nla_put_string(&msg, NL80211_ATTR_REG_ALPHA2, alpha2);
     nla_put_u32(&msg, NL80211_ATTR_WIPHY, s->radio->index);
-    notify(&msg, buf, GROUP_REG);
+    notify(&msg, GROUP_REG);
 }
 
 /** Take a station's event, which the registry's wlan_event passes on once

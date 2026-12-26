@@ -46,6 +46,7 @@ static wait_queue_t idle_wq; /* a cancel waits here for a callback's end */
  * one; and whether a radio asked for the thread before then. */
 static int threads_ready;
 static int thread_wanted;
+static int refusal_told; /* the log has the first want of memory for it */
 #endif
 
 void wlan_lock(void)
@@ -248,7 +249,10 @@ int wlan_work_start(void)
             kstack_free(base + KERNEL_STACK_SIZE);
         }
         kirq_restore(flags);
-        klog(KLOG_ERR, "wlan", "worker: refused: no record or stack for it");
+        if (!refusal_told) { /* a request asks again each tick for four seconds */
+            refusal_told = 1;
+            klog(KLOG_ERR, "wlan", "worker: refused: no record or stack for it");
+        }
         return -ENOMEM;
     }
     p->kernel_stack = base + KERNEL_STACK_SIZE;
