@@ -64,8 +64,9 @@ A unit is a control group right below the root, such as
 .Pa system.slice ,
 with all the groups under it, or the programs in the root group itself, and
 the process ended is one of the unit's.
-The kernel ends none while free
-memory is back at the high watermark, since the shortage is over.
+The kernel ends none when free
+memory is back at the high watermark and was not short in the last second,
+since the shortage is over.
 It ends one at once when more than 90% of swap is used and more than 90%
 of memory, MemTotal less the MemAvailable of
 .Pa /proc/meminfo ,

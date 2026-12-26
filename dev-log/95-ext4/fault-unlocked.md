@@ -1,10 +1,10 @@
 # Reading a mapped file's page without the file's lock
 
-When memory is short, a fault of a mapped ext2, ext3 or ext4 file reads its page from the disk under the file's lock, and a file that a writable shared mapping has mapped is always read so. Reclaim takes a file's clean pages only under that lock, which it tries and never waits for. A program that reads a mapping larger than memory goes from one such read to the next, so reclaim finds the lock held, takes other programs' memory instead, and in the end a program is killed (#7171). A rest of one tick before the read, 902438c292, stops the kills and leaves the reader at some 10,000 pages a second in a guest of 128 MB, where Linux reads 350,000 (loop s's figures).
+When memory is short, a fault of a mapped ext2, ext3 or ext4 file reads its page from the disk under the file's lock, and a file that a writable shared mapping has mapped is always read so. Reclaim takes a file's clean pages only under that lock, which it tries and never waits for. A program that reads a mapping larger than memory goes from one such read to the next, so reclaim finds the lock held, takes other programs' memory instead, and in the end a program is killed (#7171). A rest of one tick before the read, 902438c292, stopped most of the kills and left the reader at some 7,000 pages a second in a guest of 128 MB, where Linux reads 347,000.
 
 **The repair:** the fault lets the file's lock go for the read, as Linux does. It notes the read on the file's record first. A write, a cut or a write-back of the page that comes meanwhile marks the note, and the page so read is then thrown away and read again.
 
-Nothing has run: all of this is from the sources, ours at 902438c292 and Linux 6.18.67.
+The kills had a second cause, the kernel's rule of a sustained stall, which measured something else than the rule of `systemd-oomd` it stands for. [The rules that end a program](#the-rules-that-end-a-program) has its faults and repairs, and [What ran](#what-ran) the figures. The sections before them are from the sources, ours at 902438c292 and Linux 6.18.67.
 
 ## How Linux does it
 
@@ -76,6 +76,8 @@ A file that grows needs no mark: a page under way has no stores of a mapping, an
 
 **#7171's rest** goes out of the fault. It gave reclaim the lock for a tick, and reclaim now has it for the length of each read. The rest of a write-back pass stays, since a pass still holds the lock while it writes.
 
+**A reader beside two writers of the same file** had a program killed at 902438c292 too. Such a file is always read a page at a time, and step 2 is what helps it: reclaim gets the lock during each of those reads, where it found it held by the reader or by a writer. The rule's repair helps it as well, and which of the two would do alone was not measured.
+
 ## The races
 
 | Meanwhile | What happens |
@@ -98,7 +100,7 @@ A file that grows needs no mark: a page under way has no stores of a mapping, an
 ## What it does not do
 
 * A file with a writable shared mapping is still read a page at a time through the disk's buffers, two copies for each page and no window.
-* While the cache gets no frame, any file is read so. Linux reads its window ahead then too. How much of the distance to 350,000 pages a second this leaves is to be measured. If it is much, the next step is a window that reads into the mapping's own frames.
+* While the cache gets no frame, any file is read so. Linux reads its window ahead then too, 32 pages with one request, and that is most of the distance that is left: 19,000 pages a second against 347,000 at 128 MB. The next step is a window that reads into the mapping's own frames.
 * A write-back pass keeps the file's lock while it writes.
 
 ## The rows of the host test
@@ -115,12 +117,53 @@ A file that grows needs no mark: a page under way has no stores of a mapping, an
 * a thread that holds a file's lock, and one that holds a namespace's;
 * no note left after any of them, and each frame given back once.
 
-## What the proof takes
+## The rules that end a program
 
-After the release, on the testing PC, in guests with everything in memory:
+Two rules of `pressure.c` stand for `systemd-oomd`, which Rach2 does not run: a unit whose `full` memory pressure over ten seconds stands at 50% for 20 s loses a program, and so does a machine whose swap is more than 90% full. The limits are Fedora's and were not changed. What the rules read was wrong in eight places, each a commit:
 
-1. **Host tests:** `filemap_hosttest` and the others that compile `filemap.c`, both widths; each mark taken out in turn, with the row that must then fail.
-2. **#7171's guests** (`/tmp/7171` has them): `wsetmusl` at 128 MB on both architectures with 1, 2 and 4 processors, and at 512 MB and 1 GB; the reader of a mapping at 128 MB, and with the LENOVO's settings; pages a second and the worst stall for 12048b05fe, 902438c292, this branch and Linux by turns. This decides whether the fault's rest may go. If reclaim falls behind without it, it goes back in before step 2.
-3. **Races in guests:** faults of a file's pages against `write`, `ftruncate`, `fallocate`, `msync` and reclaim on the same pages, with the disk held back, on ext2, ext4 and an overlay's upper file, each page checked for bytes that are old or not the file's. Then `ext2cut`'s mapped load.
-4. **Suites:** the cases loop s names on #7171 for the same lines, `machine.mempressure`, `machine.memory`, `machine.large` and `host.ext2cut`, and `pagecachemusl`, `mapiomusl`, `pagekeepmusl`, `privatefilemusl`, `swapmusl` and `callsmusl`.
-5. **On the LENOVO:** the reader of a mapping larger than memory beside a program in use, before and after.
+* **kswapd counted as a stalled program.** The kernel's reclaim, alone on a processor, held the figure near 60% while the programs stalled 15% of the time. The faster a reader, the more kswapd runs, so the repair of the read alone brought the kill nearer. On Linux kswapd is in no unit.
+* **One figure for the machine.** `systemd-oomd` judges each unit by its own `memory.pressure`. The rule now does the same for each group right below the root and for the programs of the root group itself, with 20 s for each, and ends a program of the unit that stalls.
+* **Full swap alone ended a program.** `SwapUsedLimit` asks that more than 90% of memory be used too, by `MemAvailable`.
+* **`MemAvailable` left out a page of a mapped file that had left the file cache.** With 412 MiB of such pages of 495 it said 0. Each frame now has a mark for each of its two holders, the cache and the file's table, and counts once while either has it.
+* **The clock of the refault history stood still at an activation.** Linux moves it when a scan makes a page active. Without that an eviction seems more recent than it is: 71% of the pages a thrasher read back joined the active list, where Linux has 35 to 40%.
+* **Every page that came back soon was a stall.** Linux marks only one that was active before it went (`PG_workingset`).
+* **A thread asleep in a stall was taken for one of the ready threads,** so that a stall beside a working thread counted as `full`, 2% of the time on a machine where nothing stood.
+* **A victim that was due was put off** for a second whenever the free count stood at the high mark at that moment, up to nine times. kswapd brings it there all the time for a program that takes the frames again at once. It is put off now only when memory was short at no look of the last second.
+
+**The figure beside Linux's.** One program of four threads that thrashes its own memory, alone in a group, 128 MB (Linux 150), 2 processors, x86_64; the mean `full` from 28 to 36 s of three runs each, by turns, one guest at a time:
+
+| Disk | Rach2 | Linux 6.18.67 |
+|---|---|---|
+| as fast as the host's memory | 26, 26, 27 | 31, 32, 31 |
+| 5000 requests a second | 52, 52, 50 | 49, 45, 46 |
+
+* The two are near and not inside each other's spread. Two runs of Linux on the slow disk, minutes apart, gave 56 and 45 to 49.
+* The parts differ more than the sum. In 3 s of four threads on the fast disk Linux's reclaimed for themselves for 4.0 s and waited 1.3 s for pages; before the last two repairs ours waited 7.0 s and reclaimed for 0.1 s, since kswapd reclaims for them.
+
+**A trap for the test.** `stallkillmusl` judged the kill by the time since the first page read back, which says nothing of the rule. At 5000 requests a second a unit stands about the limit on both kernels, and whether it is ended is chance. The test now reads its unit's own figure and wants the end 17 to 25 s after that reached 50%, on a disk of 2000 requests a second, where Linux's unit passes the limit too.
+
+## What ran
+
+On the testing PC, on 2026-12-26, in guests with everything in memory. Each row is one run unless it says more.
+
+| What | Code | Result |
+|---|---|---|
+| `filemap_hosttest`, `--unlocked-only` too | e535329274 | pass; 15 copies with one step or mark taken out each fail a row, two by a hang |
+| the eight host tests that build the changed files | 4e38a9e163 | pass |
+| a reader of a mapping, 128 MB, 2 processors, pages a second | 12048b05fe, 902438c292, 44e44e1c70, Linux | 2,700; 7,100; 19,200; 347,000 |
+| the LENOVO's settings, 512 MB, 4 processors, a reader beside 200 MB in use, 60 s | 44e44e1c70 | nothing ended; some 50,000 pages a second; the other program's round over its memory 0.23 s at worst |
+| `mapbigmusl`, two writers beside the reader, both architectures | 9b71031426 | pass, no page lost or old, `e2fsck` clean |
+| six loads of a runaway, both architectures, 1 and 4 processors | 9b71031426 | each ended, and only it, in 0.5 to 5.7 s |
+| `stallkillmusl` whole, both architectures | 4e38a9e163 | pass, ended 21 and 22 s after the limit |
+| `psimusl` whole, both architectures | 42f2bab4ae | pass; its last row had failed since before this work |
+| the kernel that checks the order of locks: the thrasher on the slow disk, and a runaway with swap, both architectures | 44e44e1c70 | on, no report |
+
+44e44e1c70 is 4e38a9e163 rebased onto the milestone's branch, on `later/fault-unlocked-2`.
+
+One order of locks was wrong on the way and was found by reading, not by a run: the rule of full swap woke kswapd under the rules' lock, while a unit is judged with that lock taken under the groups' lock, which a wake takes too (c37521857b).
+
+## What is left to run
+
+1. **Races in guests:** faults of a file's pages against `write`, `ftruncate`, `fallocate`, `msync` and reclaim on the same pages, with the disk held back, on ext2, ext4 and an overlay's upper file, each page checked for bytes that are old or not the file's. Then `ext2cut`'s mapped load. So far these races are forced in the host test alone.
+2. **Suites:** the cases named on #7171 for the same lines, `machine.mempressure`, `machine.memory`, `machine.large` and `host.ext2cut`, and `pagecachemusl`, `mapiomusl`, `pagekeepmusl`, `privatefilemusl`, `swapmusl` and `callsmusl`.
+3. **On the LENOVO:** the reader of a mapping larger than memory beside a program in use, before and after.
