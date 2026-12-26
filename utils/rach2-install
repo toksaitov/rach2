@@ -366,7 +366,8 @@ greet() {
     tell "This program puts Rach2 on a disk in this computer."
     tell "It asks you which disk, it asks you to make two accounts, and it asks"
     tell "for the time zone."
-    tell "It erases everything on the disk you choose."
+    tell "It erases the disk you choose. Only the files of a data partition that an"
+    tell "earlier Rach2 made there can stay, and the last screen says when."
     tell "It writes nothing until you type the name of that disk at the end."
     tell "To stop before then, hold Control and press C."
     tell ""
@@ -2788,6 +2789,12 @@ data_backup() { # data_backup N
     done
 }
 
+# Prints the two bytes at the magic number of an ext2, ext3 or ext4 volume in
+# entry 6 of disk N, 53ef where it has one, or nothing when they cannot be read.
+data_magic() { # data_magic N
+    dd if="/dev/disk$1p6" bs=1 skip=1080 count=2 2>/dev/null | od -An -tx1 | tr -d ' \n'
+}
+
 # Makes entry 6 of disk N the data partition from sector START to the next
 # partition or the table's end, with `diskctl data`, and its file system, of
 # the type --data-type gives or else ext4, labelled `Rach2 data`, unless it has
@@ -2796,33 +2803,36 @@ data_backup() { # data_backup N
 # inode tables mke2fs writes to a quarter of its default's. A failure ends the
 # run.
 #
-# With --data the disk is a machine's, and a file system in entry 6 may be in
-# use: it is checked and mended as the root is, and one that this does not mend
-# ends the run, so that nothing is ever made over it. One that has lost its first
+# A file system that entry 6 has is checked and mended as the root is, which
+# replays the journal that a loss of power left, and kept with its files. On a
+# new install it is that of an earlier installation, whose entry the image's
+# table took away and which begins at START when the root has the size it had, or
+# that of a run stopped after mke2fs. Over one that this does not mend mke2fs
+# asks at the console first.
+#
+# With --data the disk is a machine's, and a file system that the check does not
+# mend ends the run, so that nothing is ever made over it. One that has lost its first
 # superblock is known by a backup, and anything else that `blkid` names in an
 # entry that was there before the run ends it too. So does an entry of before
 # that is too small for a backup, in which nothing is known: mke2fs writes the
-# first one on a volume of 129 MiB. A new install erases the disk, and keeps
-# only one that checks, which a run stopped after mke2fs leaves.
+# first one on a volume of 129 MiB.
 make_data() { # make_data N START
     data_was=$(grep "^part $1 6 " /proc/disk)
     diskctl data "/dev/disk$1" "$2" ||
         die "the data partition was not made in /dev/disk$1's table"
     [ -e "/dev/disk$1p6" ] || die "/dev/disk$1p6 did not appear after the table was read"
-    magic=$(dd if="/dev/disk$1p6" bs=1 skip=1080 count=2 2>/dev/null | od -An -tx1 | tr -d ' \n')
+    magic=$(data_magic "$1")
     [ -n "$magic" ] || [ -z "$data_disk" ] ||
         die "/dev/disk$1p6 could not be read, and nothing was made over it"
     if [ "$magic" = 53ef ]; then
-        if [ -n "$data_disk" ]; then
-            say "checking the file system that /dev/disk$1p6 has"
-            e2fsck -fp "/dev/disk$1p6"
-            [ $? -le 1 ] ||
-                die "/dev/disk$1p6 did not check clean, and nothing was made over it; run e2fsck -f on it first"
-        fi
-        if [ -n "$data_disk" ] || e2fsck -fn "/dev/disk$1p6" > /dev/null 2>&1; then
-            say "/dev/disk$1p6 has its file system already"
+        say "checking the file system that /dev/disk$1p6 has"
+        e2fsck -fp "/dev/disk$1p6"
+        if [ $? -le 1 ]; then
+            say "/dev/disk$1p6 has its file system already, which is kept with its files"
             return 0
         fi
+        [ -z "$data_disk" ] ||
+            die "/dev/disk$1p6 did not check clean, and nothing was made over it; run e2fsck -f on it first"
     elif [ -n "$data_disk" ]; then
         backup=$(data_backup "$1") ||
             die "/dev/disk$1p6 could not be read, and nothing was made over it"
@@ -4259,8 +4269,16 @@ else
     tell "Root partition: left at the size the image has"
 fi
 tell "Time zone: ${zone:-UTC}"
+all=Everything
+if [ "$grow" = "yes" ] && [ -n "$root_size" ] && [ -e "/dev/disk${target}p6" ] &&
+    [ "$(data_magic "$target")" = 53ef ]; then
+    all="Everything else"
+    tell "Data partition: /dev/disk${target}p6 has files from before. They stay if its file"
+    tell "  system is whole and the new data partition begins in the same place, which"
+    tell "  it does when the root gets the size it had."
+fi
 tell ""
-tell "Everything on /dev/disk$target is erased."
+tell "$all on /dev/disk$target is erased."
 # A typo here should cost a retype and not the six answers above, so a wrong
 # word asks again; stopping is a word of its own rather than anything that is
 # not the disk's name.

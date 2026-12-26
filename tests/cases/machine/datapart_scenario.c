@@ -1,8 +1,8 @@
 /*
  * datapart_scenario.c: the scenario of machine.datapart.keep: the data
  * partition a new install makes, a file on it kept across an update of the
- * root, trial roots booted from it, and the room `rach2-install --data` makes
- * for it on a disk installed without one.
+ * root, trial roots booted from it, the room `rach2-install --data` makes for
+ * it on a disk installed without one, and its files kept by a second install.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,9 +39,9 @@ static void judge_boot(struct etude_case *c, const char *id, const struct drive 
 
 /**
  * Answer the installer's questions from the stick's volume on /m, onto
- * /dev/disk0, with `size` for the root, and wait for its end.
+ * /dev/disk0, with `size` for the root, up to the one that starts the writing.
  */
-static void install(struct drive *d, const char *size)
+static void install_answers(struct drive *d, const char *size)
 {
     drive_send(d, "rach2-install --source /m");
     drive_expect(d, "disk shall Rach2 be written to");
@@ -64,6 +64,13 @@ static void install(struct drive *d, const char *size)
     drive_send(d, "%s", size);
     drive_expect(d, "Time zone?");
     drive_send(d, "%s", "");
+}
+
+/** Answer every question of an install onto a disk with nothing to keep. */
+static void install(struct drive *d, const char *size)
+{
+    install_answers(d, size);
+    drive_expect(d, "Everything on /dev/disk0 is erased");
     drive_expect(d, "to go on, or stop to stop");
     drive_send(d, "%s", "/dev/disk0");
 }
@@ -233,20 +240,30 @@ static void boot_good(struct drive *d, struct etude_case *c, const char *passwor
 }
 
 /**
- * Put a file on the data partition, give its superblock a mount count that its
- * checksum does not cover, as a power cut between the two sectors of its write
- * leaves one, and run `rach2-install --data` again: it mends the volume and
- * makes none over it, and the file is there.
+ * Put a file with the line `text` on the data partition and give its
+ * superblock a mount count that its checksum does not cover, as a power cut
+ * between the two sectors of its write leaves one.
  */
-static void room_kept(struct drive *d)
+static void tear_volume(struct drive *d, const char *text)
 {
-    drive_send(d, "%s",
-               "mkdir -p /d && mount -t ext4 /dev/disk0p6 /d && echo kept-by-the-run > /d/kept && "
+    drive_send(d,
+               "mkdir -p /d && mount -t ext4 /dev/disk0p6 /d && echo %s > /d/kept && "
                "umount /d && dd if=/dev/disk0p6 of=/tmp/sb bs=512 skip=2 count=1 && "
                "printf '\\007' | dd of=/tmp/sb bs=1 seek=52 conv=notrunc && "
                "dd if=/tmp/sb of=/dev/disk0p6 bs=512 seek=2 conv=notrunc && sync && "
-               "{ /sbin/e2fsck -fn /dev/disk0p6 > /dev/null 2>&1 || echo SUPER\"\"TORN; }");
+               "{ /sbin/e2fsck -fn /dev/disk0p6 > /dev/null 2>&1 || echo SUPER\"\"TORN; }",
+               text);
     drive_expect(d, "SUPERTORN");
+}
+
+/**
+ * Leave a file on a data partition that waits for a check, and run
+ * `rach2-install --data` again: it mends the volume and makes none over it, and
+ * the file is there.
+ */
+static void room_kept(struct drive *d)
+{
+    tear_volume(d, "kept-by-the-run");
     drive_send(d, "rach2-install --data /dev/disk0 %s; echo THIRD=$?", DATA_ROOT);
     drive_expect(d, "checking the file system that /dev/disk0p6 has");
     drive_expect(d, "has its file system already");
@@ -305,11 +322,31 @@ static void room_other(struct drive *d)
 }
 
 /**
+ * Leave another file on a data partition that waits for a check, and install
+ * again with a root of the size it has: the last screen names the partition,
+ * the installer mends its volume, and the file is there.
+ */
+static void room_again(struct drive *d)
+{
+    tear_volume(d, "kept-by-the-install");
+    install_answers(d, DATA_ROOT);
+    drive_expect(d, "Data partition: /dev/disk0p6 has files from before");
+    drive_expect(d, "Everything else on /dev/disk0 is erased");
+    drive_expect(d, "to go on, or stop to stop");
+    drive_send(d, "%s", "/dev/disk0");
+    drive_expect(d, "checking the file system that /dev/disk0p6 has");
+    drive_expect(d, "has its file system already, which is kept with its files");
+    drive_expect(d, "installed:");
+    drive_send(d, "%s", "mount -t ext4 -o ro /dev/disk0p6 /d && cat /d/kept && umount /d");
+    drive_expect(d, "kept-by-the-install");
+}
+
+/**
  * Install onto the spare disk with the root grown whole, then make room for
  * the data partition with `rach2-install --data`, twice, the second run
  * finding each step done, once more over a volume that waits for a check
  * (`room_kept`), and over one that lost its superblock (`room_lost`) and a FAT
- * one (`room_other`).
+ * one (`room_other`), and install again (`room_again`).
  */
 static void make_room(struct drive *d, struct etude_case *c)
 {
@@ -332,6 +369,7 @@ static void make_room(struct drive *d, struct etude_case *c)
     room_kept(d);
     room_lost(d);
     room_other(d);
+    room_again(d);
     drive_send(d, "%s",
                "/sbin/e2fsck -fn /dev/disk0p3 > /dev/null && /sbin/e2fsck -fn /dev/disk0p6 > "
                "/dev/null && echo BOTH\"\"CLEAN");
