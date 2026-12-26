@@ -590,16 +590,11 @@ The boot menu:
 Memory and FUSE:
 
 * On a FUSE mount whose program gives a new file the number of one that was removed and is still open, the two share their locks of `flock` and `fcntl`, which are found by the number (`fd_lock_key`), where Linux keeps them apart. The installed system has it.
+* `sync_file_range` on a FUSE mount has the program that serves it sync the file (`FUSE_FSYNC`), where Linux sends that program the bytes alone. The installed system has it.
 * A write to a file in memory for which the kernel has no memory left gets `ENOSPC`, and a store into its mapping `SIGBUS`, where Linux gives `ENOMEM` and waits. The installed system has it.
 * On i686 the kernel's heap has 256 MiB of addresses whatever the memory, so a request for a small kernel object can be refused with memory free, where Linux's i386 kernel has up to 896 MiB for the same. Another place for the heap needs another layout of i686's addresses. The installed system is x86-64 and has the whole fault that is in the table below.
 * The rule that ends a program once swap is nearly full, at 90% of its slots, takes the free count under a watermark in the same second as the sign that memory is short, where `systemd-oomd`, whose limit it follows, asks for 90% of the memory used as well. The installed system has it.
-* On the x86-64 kernel an i386 program's `X86_IOC_RDMSR_REGS` and `X86_IOC_WRMSR_REGS` on `/dev/cpu/N/msr` are ENOTTY, since the compat table (`rach2/sys/arch/x86_64/ia32_ioctl.c`) has no family for their type, 0x63, where Linux's `msr_ioctl` answers both kinds of program. `BLKFRAGET` is ENOTTY to every program, where Linux gives the read-ahead, as for `BLKRAGET`. The installed system has both.
 * A grow that is cut while `resize2fs` writes the resize inode anew leaves a volume that mounts and loses nothing, and that `growroot` does not grow when it is run again: its `e2fsck -f -p` ends with 4 at the resize inode, which `e2fsck -fy` by hand makes again ([upstream.md](upstream.md#e2fsck--n-ends-with-status-0-on-a-resize-inode-it-found-not-valid)). Linux's tools do the same. The installed system has it.
-* After the last close of a pseudo-terminal's slave, poll gives its master `POLLIN` with `POLLHUP`, where Linux's `n_tty_poll` gives `POLLHUP` alone once the output is read. A slave's reader that is blocked when the master closes reads the end of input, where Linux's `n_tty_read` may give it EIO first. ptyprobe requires both as Rach2 has them. The installed system has both.
-
-Paths and other programs:
-
-* `getcwd` in a `/proc` or a `/dev/pts` that is mounted at no path, as `fsmount` leaves it until `move_mount`, gives `/` or `/dev/pts` before the path, where Linux says `(unreachable)`. The installed system has it.
 
 KVM:
 
@@ -607,8 +602,8 @@ KVM:
 
 Calls and `/proc`:
 
-* `getdents64` looks at the whole of the memory it is given first, and answers `EFAULT` when the later part cannot be written, where Linux gives the names before that part. The installed system has it.
-* A TCP connection whose socket was closed keeps the socket's number in `/proc/net/tcp` until it ends, where Linux shows 0. The installed system has it.
+* When the master of a pseudo-terminal closes, the group in the foreground is sent `SIGHUP` and `SIGCONT` at once, with the session's leader, where Linux sends the group its two when the leader ends. A program that outlives its shell there is ended a moment sooner. The installed system tells the leader only when it is in that group.
+* The signal of `O_ASYNC` tells the end of a connection as input (`POLL_IN`), where Linux may say `POLL_HUP`, and `/dev/fuse` and a tap device send none. The installed system sends none at all.
 
 ### Repaired on the last night
 
@@ -783,6 +778,14 @@ Waits, and calls that answered wrong:
 | A semaphore could have a wrong value after a program that had asked for its changes to be undone | The undo is the sum of the changes, and a call that would pass its bound is `ERANGE` | `927e790ed2` |
 | A program that had the table of mounts of another program open could not read it any more once that program had ended | The table is read on, since the open holds what it shows | `b7309d2c48` |
 | A 32-bit program that listed a directory into memory of which it may not write the later part got an error in place of the names before that part | It gets those names, and the next listing goes on behind them | `15a1d57bfc` |
+| A program that listed a directory into memory of which it may not write the later part got an error in place of the names before that part | It gets those names, and the next listing goes on behind them | `0af4c3c649` |
+| After the window of a terminal was closed, a program that read from it got the end of its input, as from a person's Ctrl-D, could still read what had been typed before and set the terminal's modes, and the shell of the session was told only when it was in the foreground | A read under way fails with `EIO`, later ones give the end, what was typed is dropped, the modes cannot be set, and the shell gets `SIGHUP` | `5b74e1f1f1` |
+| A program that waits with `poll` on the terminal of a program that had ended was told that there was more to read, where each read failed | It is told of the hang-up alone once the output is read | `c2b10cfef3` |
+| A program that asks for a signal when a file has input (`O_ASYNC`, `F_SETSIG`, `FIOASYNC`) got none, and the calls failed or passed over the wish | The owner gets the signal from a pipe, a socket, a terminal, an event device, an `inotify` descriptor and a virtio port | `80c53958a1` |
+| `sync_file_range`, with which `git` and databases have a file's data written before they ask for it to be safe, was an `fdatasync` of the whole file: 1,000 small files with one `fsync` behind them took 1.6 seconds on ext2, in a guest whose disk answers at once | It writes the data and leaves the journal and the disk's cache to the next `fsync`. The same files take 0.15 seconds on ext2, and 0.2 on ext4, where they took 0.8 | `57453e8d17` |
+| `getcwd` in a `/proc`, a `/sys`, a `/dev` or a `/dev/pts` that is mounted at no path gave a path that leads elsewhere | It begins with `(unreachable)`, as on Linux | `3b0f728ef5` |
+| `/proc/net/tcp` named the socket of a connection whose program had closed it, until the connection ended | It has 0 there | `55d664a432` |
+| A 32-bit program could not read or write a processor's registers by the group calls of `/dev/cpu/N/msr`, and no program got a disk's read-ahead from `BLKFRAGET` | Both answer | `bb65bd9912`, `20f374caaa` |
 | A file that one thread closed while another thread of the program called `close_range` could stay open until that call ended, so that a program just written and closed could not be executed at once | `close_range` holds none of the descriptors it closes or marks, and the close ends the file's use | `0046972252` |
 | A mount of an ext2 volume for writing could be refused for lack of memory while the caches held enough of it, when the free memory stood at the reserve, as on a machine of 32 MiB | The mount asks again for a page it was refused once reclaim has had a turn | `a80563b6d6` |
 | After a grow of a volume that was cut while `resize2fs` wrote the resize inode anew, the check at the mount reported the blocks kept for the descriptor tables as lost, 315 of them on a volume of 1 GiB, though none was | They are counted by themselves, as reserved blocks that the resize inode does not name, and the volume is still marked for `e2fsck` | `e43615f5b1` |

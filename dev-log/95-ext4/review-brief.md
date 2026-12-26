@@ -107,7 +107,7 @@ Block numbers have 64 bits (`ext2_blk_t`), and an i686 `long`, `size_t` and `%lu
 * `meta_bg`, `mmp`, `ea_inode`, `inline_data`, `large_dir`, `casefold` and `encrypt` are refused. `uninit_bg`, `bigalloc`, `quota`, `project`, `verity` and ext4 without a journal are read and not written. More than 524,288 groups, 64 TiB with blocks of 4 KiB, are refused, since all descriptors are in memory.
 * A file that was being written at a cut has what the flusher had told by the last commit.
 * A failed write of a file's data aborts the journal, where Linux goes on.
-* There is no `FIEMAP`, and `O_ASYNC` sends no signal.
+* There is no `FIEMAP`.
 * On i686 a message names a block past 2^32 by its low 32 bits.
 * On ext3 an `fsync` beside a large copy waits for the copy's blocks, some 98 ms ([write-cost.md](write-cost.md)).
 * The faults of e2fsprogs, Linux, QEMU, GLib and Thunar that were met are in [upstream.md](upstream.md), none reported yet.
