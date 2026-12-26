@@ -801,8 +801,10 @@ int block_device_holds(block_device_t *device);
 /**
  * Begin the deadline periods of `request` now: the driver of a device with a
  * `sender` calls it just before it sends the request's first command, from any
- * context, with locks of its own held or none. A command sent again calls
- * nothing, so all the tries of a request share its periods.
+ * context, with locks of its own held or none. A driver that bounds the tries
+ * of a request itself calls it for each command, so that every one has all the
+ * periods; where it calls nothing for a command sent again, as the USB stick's,
+ * the tries share them.
  */
 void block_request_sent(struct block_request *request);
 
