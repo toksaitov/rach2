@@ -1564,7 +1564,8 @@ void ext2_walk_attrs(void *node, struct vfs_stat *st)
 
 /**
  * The `getattr` of `vfs_ops`: the inode's fields as the node has them, with
- * `i_blocks`, the generation and the flags lsattr sees, copied with no lock a
+ * `i_blocks`, the generation, the flags lsattr sees and, where the inode has
+ * room for it (`ext2_extra_has`), the time it was made, copied with no lock a
  * word at a time, as Linux's `generic_fillattr` reads the inode without its
  * lock, but for the size and the blocks (`node_wide`) and the mode with the
  * owner and group (`ext2_walk_attrs`), each read whole. A device's numbers are
@@ -1602,6 +1603,11 @@ int ext2_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
     st->mtime_nsec = n->mtime.nsec;
     st->ctime_sec = n->ctime.sec;
     st->ctime_nsec = n->ctime.nsec;
+    if (ext2_extra_has(n, EXT2_CRTIME + 4)) {
+        st->btime_sec = n->crtime.sec;
+        st->btime_nsec = n->crtime.nsec;
+        st->btime_known = 1;
+    }
     st->blocks = node_wide(n, &n->blocks);
     st->blocks_known = 1;
     st->generation = n->generation;

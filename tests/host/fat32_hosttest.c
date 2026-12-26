@@ -842,6 +842,28 @@ static void well_formed_rows(void)
     unmount_image();
 }
 
+/** The time a file was made is its entry's creation time; the root, which has
+ * no entry, has none. */
+static void birth_rows(void)
+{
+    struct vfs_stat st;
+    void *n;
+    int err;
+
+    load("--vfs");
+    check(mount_image("") == 0, "the well-formed volume mounts for its creation times");
+    n = walk("/stamp.txt", &err);
+    check(n && OPS->getattr(&mnt, n, &st) == 0 && st.btime_known && st.btime_sec == 1583323201 &&
+              st.btime_nsec == 500000000,
+          "the stamped file says when it was made");
+    if (n) {
+        OPS->put(&mnt, n);
+    }
+    check(OPS->getattr(&mnt, mnt.root, &st) == 0 && !st.btime_known,
+          "the root does not say when it was made");
+    unmount_image();
+}
+
 /**
  * The default fixture, a valid FAT32 of 8032 clusters, far below the 65525
  * the specification names for formatting, must mount and read. With
@@ -3729,6 +3751,7 @@ int main(int argc, char **argv)
     }
     checker_equivalence();
     well_formed_rows();
+    birth_rows();
     small_and_active_rows();
     malformed_rows();
     node_rows();

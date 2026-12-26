@@ -148,7 +148,8 @@ struct tmpfs_node {
     uint32_t fsflags; /* the inode flags it has, of FL_MODIFIABLE */
     uint64_t ino;
     int64_t atime, atime_ns, mtime, mtime_ns, ctime, ctime_ns;
-    struct shmem data; /* a regular file's bytes */
+    int64_t btime, btime_ns; /* when it was made, set once */
+    struct shmem data;       /* a regular file's bytes */
     char *target;
     char *label;                /* a memfd's name, for /proc/PID/fd; NULL for a named file */
     struct secret_user *secret; /* memfd_secret's: its pages' count; or NULL */
@@ -403,6 +404,8 @@ static struct tmpfs_node *new_node(struct vfs_mount *mnt, const struct tmpfs_nod
     n->data.commit_each = 1;
     shmem_set_swap(&n->data, (mode & T_IFMT) == T_IFREG && !tm->noswap);
     stamp(n, STAMP_A | STAMP_M | STAMP_C);
+    n->btime = n->ctime;
+    n->btime_ns = n->ctime_ns;
     return n;
 }
 
@@ -1085,6 +1088,9 @@ static int tmpfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
     } else {
         st->nlink = removed(n) ? 0u : 2u + n->subdirs;
     }
+    st->btime_sec = n->btime;
+    st->btime_nsec = n->btime_ns;
+    st->btime_known = 1;
     st->ino = n->ino;
     st->rdev = n->rdev;
     if (is_dir(n)) {

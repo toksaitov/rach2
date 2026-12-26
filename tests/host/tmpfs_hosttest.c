@@ -529,9 +529,12 @@ static void bytes(void)
     CHECK(tmpfs_truncate(&mnt, f, SHMEM_MAX_SIZE + 1ULL, 1) == -EFBIG);
     CHECK(tmpfs_getattr(&mnt, f, &st) == 0 && st.size == 8192 && st.mtime_sec == clock_sec - 1 &&
           st.ctime_sec == clock_sec - 1);
+    CHECK(st.btime_known && st.btime_sec == clock_sec - 1);
     CHECK(tmpfs_truncate(&mnt, f, 3, 1) == 0 && frames_in_use() == 1);
     CHECK(tmpfs_truncate(&mnt, f, 10, 1) == 0);
     CHECK(tmpfs_read(&mnt, f, buf, 10, 0) == 10 && k_memcmp(buf, "hel\0\0\0\0\0\0\0", 10) == 0);
+    CHECK(tmpfs_getattr(&mnt, f, &st) == 0 && st.ctime_sec == clock_sec &&
+          st.btime_sec == clock_sec - 1);
     tmpfs_put(&mnt, f);
 }
 

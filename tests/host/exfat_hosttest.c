@@ -917,6 +917,28 @@ static void damaged_rows(void)
     check(mount_image(VFS_MS_RDONLY, "nosuch=1") == -EINVAL, "an unknown option is EINVAL");
 }
 
+/** The time a file was made is its entry's creation time, taken back to UTC;
+ * the root, which has no entry, has none. */
+static void birth_rows(void)
+{
+    struct vfs_stat st;
+    void *n;
+    int err;
+
+    load("--zoned");
+    check(mount_image(VFS_MS_RDONLY, "") == 0, "timestamps with a zone mount for the creation");
+    n = walk("/hello.txt", &err);
+    check(n && OPS->getattr(&mnt, n, &st) == 0 && st.btime_known && st.btime_sec == st.ctime_sec &&
+              st.btime_nsec == 340000000,
+          "a file says when it was made");
+    if (n) {
+        OPS->put(&mnt, n);
+    }
+    check(OPS->getattr(&mnt, mnt.root, &st) == 0 && !st.btime_known,
+          "the root does not say when it was made");
+    unmount_image();
+}
+
 /** An independent volume produced during preparation mounts and has every
  *  file of its manifest, with its size, its modification time within two
  *  seconds, and its bytes. The image and expected files are immutable. */
@@ -3342,6 +3364,7 @@ int main(int argc, char **argv)
     well_formed_rows("--big-upcase", "the streamed up-case table");
     well_formed_rows("--uncompressed-upcase", "the indexed up-case table");
     damaged_rows();
+    birth_rows();
     external_rows();
     write_rows();
     move_rows();

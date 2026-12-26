@@ -3898,6 +3898,26 @@ static void extent_seeks(void)
     row_end();
 }
 
+/** statx has the time a file was made and its bit in the mask where the type
+ * keeps it, and neither where it does not. */
+static void birth_times(void)
+{
+    struct linux_statx sx;
+    struct kstat st;
+
+    k_memset(&st, 0, sizeof(st));
+    statx_from_kstat(&sx, &st);
+    check(!(sx.stx_mask & STATX_BTIME) && sx.stx_btime.tv_sec == 0,
+          "a type that keeps no such time says so in the mask");
+    st.st_btime = 5000000000ll;
+    st.st_btime_nsec = 7;
+    st.st_btime_known = 1;
+    statx_from_kstat(&sx, &st);
+    check((sx.stx_mask & STATX_BTIME) && sx.stx_btime.tv_sec == 5000000000ll &&
+              sx.stx_btime.tv_nsec == 7,
+          "statx has the time the file was made whole");
+}
+
 /** An ordinary open and a proc reopen both install queue operations. */
 static void mounted_queue(void)
 {
@@ -6469,6 +6489,7 @@ int main(int argc, char **argv)
     }
     mounted_queue();
     extent_seeks();
+    birth_times();
     held_fd_directory();
     held_proc_stat();
     covered_cwd();

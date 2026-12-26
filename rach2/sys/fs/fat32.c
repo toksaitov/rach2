@@ -1789,7 +1789,9 @@ static uint32_t node_mode(const struct fat_node *n)
     return (n->attr & ATTR_READ_ONLY) ? mode & ~0222u : mode;
 }
 
-/** The `getattr` operation, all of it as one moment had it. */
+/** The `getattr` operation, all of it as one moment had it. The entry's
+ * creation time is the change time too, and the time the file was made unless
+ * its date is 0, as DOS and the root have it. */
 static int fat_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 {
     struct fat_mount *fm = fm_of(mnt);
@@ -1808,6 +1810,9 @@ static int fat_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
     tenth = n->ctenth > 199 ? 0 : n->ctenth; /* 0 to 199 by the format */
     st->ctime_sec = fat_epoch(n->cdate, n->ctime) + tenth / 100;
     st->ctime_nsec = (int64_t)(tenth % 100) * 10000000;
+    st->btime_sec = st->ctime_sec;
+    st->btime_nsec = st->ctime_nsec;
+    st->btime_known = n->cdate != 0;
     st->atime_sec = fat_epoch(n->adate, 0);
     spin_unlock_irqrestore(&fm->lock, flags);
     return 0;

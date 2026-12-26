@@ -3742,10 +3742,10 @@ static void hole_runs(const struct file *f, const uint32_t (*runs)[2], int n, co
     check(file_seeks(f), "%s: a hole is no hole", what);
 }
 
-/** Where a file has its holes: with blocks its map has no place for, fresh
- * ones, ones that `fallocate` set aside, which are holes until they are written
- * on ext4 and zeros in blocks on ext3, and ones taken out, before a turn of the
- * flusher, behind it and behind a sync. */
+/** Where a file has its holes, and when it was made: with blocks its map has no
+ * place for, fresh ones, ones that `fallocate` set aside, which are holes until
+ * they are written on ext4 and zeros in blocks on ext3, and ones taken out,
+ * before a turn of the flusher, behind it and behind a sync. */
 static void hole_rows(void)
 {
     static const int blocks[] = {4096, 1024};
@@ -3758,11 +3758,16 @@ static void hole_rows(void)
 
     for (k = 0; k < 2; k++) {
         uint8_t *made = volume_make(blocks[k], 24);
+        struct vfs_stat st;
         uint64_t at;
         uint32_t bs;
 
         volume_mount(made, "holes");
         bs = em->block_size;
+        memset(&st, 0, sizeof(st));
+        check(OPS->getattr(&mnt, f->n, &st) == 0 && st.btime_known &&
+                  (uint32_t)st.btime_sec == rd32(v_inode(disk, f->ino) + 0x90),
+              "the time the file was made");
         check(file_truncate(f, 0) == 0 && file_truncate(f, 60 * bs + 5) == 0, "the empty file");
         hole_runs(f, wrote, 0, "a file of holes");
         user_fill(2 * bs);

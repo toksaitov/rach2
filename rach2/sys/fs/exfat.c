@@ -1318,7 +1318,9 @@ static uint32_t node_mode(const struct ex_node *n)
  * The `getattr` of `vfs_ops`: the mode from the mount's umask and the
  * read-only attribute, the mount's owner, one link, DataLength as the size,
  * the inode number of `fat_inode`, and the three times, the access time
- * without a 10 ms count. Always 0.
+ * without a 10 ms count. The entry's creation time is the change time too, and
+ * the time the file was made unless its date is 0, as the root has it. Always
+ * 0.
  */
 static int ex_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 {
@@ -1336,6 +1338,9 @@ static int ex_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
     st->ino = fat_inode(n->is_dir, n->first, n->dir_cluster, n->index);
     st->mtime_sec = ex_epoch(n->mtime, n->m10, n->moff, &st->mtime_nsec);
     st->ctime_sec = ex_epoch(n->ctime, n->c10, n->coff, &st->ctime_nsec);
+    st->btime_sec = st->ctime_sec;
+    st->btime_nsec = st->ctime_nsec;
+    st->btime_known = (n->ctime >> 16) != 0;
     st->atime_sec = ex_epoch(n->atime, 0, n->aoff, &st->atime_nsec);
     spin_unlock_irqrestore(&em->lock, flags);
     return 0;

@@ -157,6 +157,11 @@ struct vfs_stat {
     int64_t mtime_nsec;
     int64_t ctime_sec;
     int64_t ctime_nsec;
+    /* When the file was made, on a type that keeps it: one that does not leaves
+     * the three as they are, so whoever reads them clears them first. */
+    int64_t btime_sec;
+    int64_t btime_nsec;
+    uint32_t btime_known;
     uint64_t blocks;
     uint32_t blocks_known;
     uint32_t flags;            /* the inode flags of FS_IOC_GETFLAGS */

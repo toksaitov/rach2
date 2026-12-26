@@ -10,7 +10,7 @@
 
 ### Nodes
 
-A node (`struct tmpfs_node`) is a record from the heap. Inode numbers count up from 1, the root's, and are not reused while the mount lasts. A new node takes the caller's effective ids, but the group of a set-group-ID directory it is made in, which also gives a new directory the bit, as Linux's `inode_init_owner` does.
+A node (`struct tmpfs_node`) is a record from the heap. Inode numbers count up from 1, the root's, and are not reused while the mount lasts. A new node notes the time, which `statx` gives as the one it was made at, and takes the caller's effective ids, but the group of a set-group-ID directory it is made in, which also gives a new directory the bit, as Linux's `inode_init_owner` does.
 
 A node has the inode flags of Linux 6.12's tmpfs (`SHMEM_FL_USER_MODIFIABLE`): immutable and append-only, which the VFS enforces once `getattr` reports them, no-dump, and no-access-time, under which a read leaves the access time. `setattr` refuses any other with `EOPNOTSUPP` before it changes anything, and a new node takes the last two from its directory. `getattr` gives no generation, so `FS_IOC_GETVERSION` is `ENOTTY`, as on Linux.
 

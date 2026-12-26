@@ -11875,6 +11875,11 @@ struct kstat {
     uint32_t st_mtime_nsec;
     int64_t st_ctime;
     uint32_t st_ctime_nsec;
+    /* When the file was made, which statx reports; `st_btime_known` is 0 for an
+     * object or a type that keeps no such time. */
+    int64_t st_btime;
+    uint32_t st_btime_nsec;
+    uint32_t st_btime_known;
     /* The id of the mount the file is on, as /proc/PID/mountinfo gives it,
      * which statx reports; 0 for an object on no mount of the table. */
     uint32_t st_mnt_id;
@@ -12069,6 +12074,9 @@ static int32_t vfs_fill_stat64(struct kstat *kst, const struct vfs_ref *r)
     kst->st_mtime_nsec = (uint32_t)st.mtime_nsec;
     kst->st_ctime = st.ctime_sec;
     kst->st_ctime_nsec = (uint32_t)st.ctime_nsec;
+    kst->st_btime = st.btime_sec;
+    kst->st_btime_nsec = (uint32_t)st.btime_nsec;
+    kst->st_btime_known = st.btime_known;
     kst->st_gen = st.generation_known ? st.generation : 0;
     return 0;
 }
@@ -14871,10 +14879,11 @@ long sys_fstatat64(isr_params_t *params)
  * answer, and both at once are EINVAL. */
 #define AT_STATX_SYNC_TYPE 0x6000
 
-/* The attributes statx reports, the mount id among them when the file is
- * on a mount of the table, and the mask bit reserved for a larger
- * structure, which is EINVAL. */
+/* The attributes statx reports, the time the file was made among them when its
+ * type keeps it and the mount id when the file is on a mount of the table, and
+ * the mask bit reserved for a larger structure, which is EINVAL. */
 #define STATX_BASIC_STATS 0x7FFu
+#define STATX_BTIME       0x800u
 #define STATX_MNT_ID      0x1000u
 #define STATX_MOUNT_ROOT  0x2000u /* STATX_ATTR_MOUNT_ROOT, an attribute */
 #define STATX_RESERVED    0x80000000u
@@ -14932,8 +14941,9 @@ static uint32_t dev_minor(uint64_t dev)
  * Put the attributes of `st` into `sx` as statx reports them: the basic
  * set, the owner and group the caller's user namespace sees, the device
  * numbers split into their major and minor numbers, the times whole, as
- * the signed 64-bit seconds the file system stores, on i386 as on x86-64,
- * and the mount id with STATX_MNT_ID when the file has one.
+ * the signed 64-bit seconds the file system stores, on i386 as on x86-64, the
+ * time the file was made with STATX_BTIME when it is known, and the mount id
+ * with STATX_MNT_ID when the file has one.
  */
 static void statx_from_kstat(struct linux_statx *sx, const struct kstat *st)
 {
@@ -14957,6 +14967,11 @@ static void statx_from_kstat(struct linux_statx *sx, const struct kstat *st)
     sx->stx_rdev_minor = dev_minor(st->st_rdev);
     sx->stx_dev_major = dev_major(st->st_dev);
     sx->stx_dev_minor = dev_minor(st->st_dev);
+    if (st->st_btime_known) {
+        sx->stx_mask |= STATX_BTIME;
+        sx->stx_btime.tv_sec = st->st_btime;
+        sx->stx_btime.tv_nsec = st->st_btime_nsec;
+    }
     if (st->st_mnt_id != 0) {
         sx->stx_mask |= STATX_MNT_ID;
         sx->stx_mnt_id = st->st_mnt_id;
@@ -15007,9 +15022,10 @@ static int stat_mount_root(const struct kstat *st)
  *
  * The attributes are fstatat64's, found by `stat_at_text` for the same path and
  * flags, in struct statx: the basic set of STATX_BASIC_STATS whatever `mask`
- * asks for, since the kernel may report more than it is asked, and the id of
- * the file's mount, STATX_MNT_ID, as /proc/PID/mountinfo gives it, for a file
- * on a mount of the table, with no birth time and, of the attributes,
+ * asks for, since the kernel may report more than it is asked, and as well
+ * unasked the time the file was made, STATX_BTIME, on a type that keeps it, and
+ * the id of the file's mount, STATX_MNT_ID, as /proc/PID/mountinfo gives it,
+ * for a file on a mount of the table. Of the attributes it has
  * STATX_ATTR_MOUNT_ROOT alone, set for the root of a mount. The two sync flags
  * are accepted and change nothing; both at once, a flag fstatat64 does not
  * take, or STATX__RESERVED in `mask` is EINVAL. On i386 GNU libc and musl call
