@@ -22072,6 +22072,23 @@ static char *core_path(void)
     return path;
 }
 
+/** Write the canonical path of `core` in the working directory to `path`, of
+ * VFS_PATH_MAX bytes: its length, or `join_cwd`'s or `canonicalize_abs`'s
+ * error. The page that the working directory's path takes is waited for
+ * (`core_ask_again`). */
+static int32_t core_name(char *path)
+{
+    uint64_t since = 0;
+    int32_t len;
+    int outside;
+
+    do {
+        k_memcpy(path, "core", 5);
+        len = join_cwd(path, VFS_PATH_MAX, 4, &outside);
+    } while (len == -ENOMEM && core_ask_again(&since));
+    return len < 0 ? len : canonicalize_abs(path);
+}
+
 /**
  * The core file of the current process (coredump.h), through a descriptor
  * of its table that no other call can reach: it is marked closing and
@@ -22102,22 +22119,13 @@ int32_t fs_core_file(int signo, unsigned long limit)
     char *path = notes ? core_path() : NULL;
     int32_t fd = -ENOMEM;
     int32_t rc;
-    int len, outside;
 
-    if (!notes || !path) {
-        goto out;
+    if (notes && path) {
+        fd = core_name(path);
+        if (fd >= 0) {
+            fd = core_file_open(path);
+        }
     }
-    k_memcpy(path, "core", 5);
-    len = join_cwd(path, VFS_PATH_MAX, 4, &outside);
-    if (len >= 0) {
-        len = canonicalize_abs(path);
-    }
-    if (len < 0) {
-        fd = len;
-        goto out;
-    }
-    fd = core_file_open(path);
-out:
     path_buf_put(path);
     if (fd < 0) {
         kfree(notes);
@@ -22138,8 +22146,12 @@ out:
             rc = cf.written < most ? core_file_put(&cf, &zero, 1) : -EFBIG;
         }
         if (cf.written > 0 && vfs_write_syncs(cf.ofd->vmnt, cf.ofd->fhandle)) {
-            int32_t synced = (int32_t)sync_written(entry, vfs_fdatasync);
+            uint64_t since = 0;
+            int32_t synced;
 
+            do {
+                synced = (int32_t)sync_entry(entry, vfs_fdatasync);
+            } while (synced == -ENOMEM && core_ask_again(&since));
             rc = rc != 0 ? rc : synced;
         }
     }
