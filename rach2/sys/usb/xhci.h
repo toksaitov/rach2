@@ -659,6 +659,19 @@ int xhci_endpoint_stop(struct xhci_ctrl *hc, int device, int endpoint);
  * -1 otherwise. */
 int xhci_endpoint_dequeue_here(struct xhci_ctrl *hc, int device, int endpoint);
 
+/**
+ * Begin the data toggle of a stopped bulk or interrupt endpoint again at zero,
+ * or its sequence number at SuperSpeed, with a Configure Endpoint command that
+ * drops the endpoint and adds it as it was (xHCI 1.2, 4.6.6): what the device
+ * does with its own at CLEAR_FEATURE(ENDPOINT_HALT). Reset Endpoint does it for
+ * a halted endpoint alone, and Stop Endpoint and Set TR Dequeue leave it. The
+ * endpoint runs again from the driver's next block once the command has
+ * completed. Returns 0 when the command was issued, and -1 for an endpoint that
+ * is not open, has no toggle or has a transfer not yet retired, or while a
+ * command is busy.
+ */
+int xhci_endpoint_toggle_reset(struct xhci_ctrl *hc, int device, int endpoint);
+
 /** Retire every transfer of the endpoint and mark it stopped, once the
  * commands that stopped or reset it and set its dequeue have completed with
  * success. An isochronous endpoint's transfers not yet reported are reported

@@ -4497,6 +4497,55 @@ static int endpoint_dequeue_here(struct xhci_ctrl *hc, int device, int endpoint)
                          (uint32_t)device | ((uint32_t)endpoint << 16));
 }
 
+/**
+ * The input context drops the endpoint and adds it with the context that the
+ * controller has of it, but for the state and the place on the ring, which are
+ * the controller's and the driver's own, as Linux's `xhci_endpoint_reset` does
+ * (drivers/usb/host/xhci.c, `xhci_endpoint_copy`). An isochronous endpoint has
+ * no toggle, and the control endpoint begins each transfer with its own.
+ */
+static int endpoint_toggle_reset(struct xhci_ctrl *hc, int device, int endpoint)
+{
+    struct xhci_slot *s;
+    const volatile uint32_t *was;
+    uint32_t *control, *entry;
+    uint32_t dci = (uint32_t)endpoint, i, last = 1;
+    uint64_t where;
+
+    if (device <= 0 || device > (int)hc->nslots || endpoint < 2 || endpoint >= XHCI_MAX_DCI ||
+        !hc->slots[device].used || command_busy(hc)) {
+        return -1;
+    }
+    s = &hc->slots[device];
+    if (!s->ctx || !s->open[dci] || s->kind[dci].iso || td_oldest(s, dci, 0)) {
+        return -1;
+    }
+    for (i = 0; i <= XHCI_MAX_DCI; i++) {
+        context_clear(hc, hc->input_ctx, i);
+    }
+    control = context_entry(hc, hc->input_ctx, 0);
+    control[0] = 1u << dci;
+    control[1] = 0x1u | (1u << dci);
+    for (i = 2; i < XHCI_MAX_DCI; i++) {
+        if (s->open[i]) {
+            last = i;
+        }
+    }
+    slot_words(s, context_entry(hc, hc->input_ctx, 1), last);
+    was = context_entry(hc, s->ctx, dci);
+    entry = context_entry(hc, hc->input_ctx, dci + 1u);
+    where = ring_addr(s, dci, s->enqueue[dci]) | (uint64_t)s->cycle[dci];
+    entry[0] = was[0] & ~EP_CTX_STATE_MASK;
+    entry[1] = was[1];
+    entry[2] = (uint32_t)where;
+    entry[3] = (uint32_t)(where >> 32);
+    entry[4] = was[4];
+    s->ep_state[dci] = XHCI_EP_RUNNING;
+    xhci_barrier();
+    return command_issue(hc, TRB_TYPE_CONFIG_EP, (uint64_t)virt_to_phys(hc->input_ctx),
+                         (uint32_t)device);
+}
+
 /** `xhci_endpoint_retire_all`, with the controller's lock held. */
 static void endpoint_retire_all(struct xhci_ctrl *hc, int device, int endpoint)
 {
@@ -4865,6 +4914,15 @@ int xhci_endpoint_dequeue_here(struct xhci_ctrl *hc, int device, int endpoint)
 {
     uint32_t flags = spin_lock_irqsave(&hc->lock);
     int rc = endpoint_dequeue_here(hc, device, endpoint);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+int xhci_endpoint_toggle_reset(struct xhci_ctrl *hc, int device, int endpoint)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = endpoint_toggle_reset(hc, device, endpoint);
 
     spin_unlock_irqrestore(&hc->lock, flags);
     return rc;

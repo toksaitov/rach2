@@ -3540,6 +3540,84 @@ static void halt_rows(void)
     }
 }
 
+/** Queue a bulk IN transfer of 32 KiB under `generation` on the pair's endpoint
+ * 3 and take its answer; whether it came whole. */
+static int bulk_in_whole(uint32_t generation)
+{
+    struct usb_transfer transfer;
+    struct usb_completion completion;
+
+    transfer.setup = 0;
+    transfer.buffer = big + 2048;
+    transfer.length = 32768;
+    transfer.direction = USB_DIR_IN;
+    transfer.generation = generation;
+    if (xhci_submit(hc, 1, 3, &transfer) != 0) {
+        return 0;
+    }
+    xhci_events(hc);
+    return xhci_poll(hc, &completion) == 1 && completion.status == USB_XFER_OK &&
+           completion.residual == 0;
+}
+
+/**
+ * The data toggle of a stopped endpoint begun again: one Configure Endpoint
+ * whose input context drops the endpoint and adds it as the controller has it,
+ * from the block that the driver writes next, with the slot's other endpoint
+ * left alone. The next transfer is whole. Nothing is issued for an endpoint
+ * with a transfer the controller may reach, for one that is not open, or for
+ * the control endpoint.
+ */
+static void toggle_rows(void)
+{
+    struct usb_command_result result;
+    struct usb_transfer transfer;
+    const uint32_t *control, *slot, *entry;
+    uint32_t *was, before;
+    uint64_t next;
+
+    bulk_pair_up();
+    CHECK("a transfer comes whole", bulk_in_whole(0x201));
+    was = context_entry(hc, hc->slots[1].ctx, 3);
+    was[0] = 3u | (4u << 16); /* Stopped, with an interval */
+    was[1] = (6u << 3) | (3u << 1) | (15u << 8) | (512u << 16);
+    was[2] = 0x12340001u; /* the controller's own place, which is not taken */
+    was[4] = 512u;
+    before = commands_seen;
+    CHECK("the toggle's reset is issued", xhci_endpoint_toggle_reset(hc, 1, 3) == 0);
+    CHECK("as one Configure Endpoint",
+          commands_seen == before + 1 && last_command_type == TRB_TYPE_CONFIG_EP);
+    control = context_entry(hc, hc->input_ctx, 0);
+    slot = context_entry(hc, hc->input_ctx, 1);
+    entry = context_entry(hc, hc->input_ctx, 4);
+    CHECK("that drops the endpoint and adds it", control[0] == 8u && control[1] == 9u);
+    CHECK("and keeps the other one within the slot's contexts", slot[0] >> 27 == 4);
+    CHECK("as it was, with no state",
+          entry[0] == (4u << 16) && entry[1] == was[1] && entry[4] == was[4]);
+    next = (uint64_t)entry[2] | ((uint64_t)entry[3] << 32);
+    CHECK("from the driver's next block",
+          next == (ring_addr(&hc->slots[1], 3, hc->slots[1].enqueue[3]) | hc->slots[1].cycle[3]) &&
+              hc->slots[1].enqueue[3] != 0);
+    xhci_events(hc);
+    CHECK("and it is answered", xhci_command_done(hc, &result) == 1);
+    CHECK("and the next transfer comes whole", bulk_in_whole(0x202));
+
+    transfer.setup = 0;
+    transfer.buffer = big + 2048;
+    transfer.length = 512;
+    transfer.direction = USB_DIR_IN;
+    transfer.generation = 0x203;
+    before = commands_seen;
+    CHECK("a transfer is queued", xhci_submit(hc, 1, 3, &transfer) == 0);
+    hc->slots[1].td[3][0].used = 1;
+    hc->slots[1].td[3][0].retired = 0;
+    CHECK("an endpoint with a transfer out is refused", xhci_endpoint_toggle_reset(hc, 1, 3) != 0);
+    CHECK("and one that is not open", xhci_endpoint_toggle_reset(hc, 1, 6) != 0);
+    CHECK("and the control endpoint", xhci_endpoint_toggle_reset(hc, 1, 1) != 0);
+    CHECK("and a slot not in use", xhci_endpoint_toggle_reset(hc, 2, 3) != 0);
+    CHECK("with nothing issued", commands_seen == before);
+}
+
 /** Give the device of slot one up and take the slot again for the next
  * device on the port, as a controller that gives out its lowest free slot
  * does: 1 when the slot came back addressed. */
@@ -4975,6 +5053,7 @@ int main(int argc, char **argv)
 
     short_rows();
     halt_rows();
+    toggle_rows();
     slot_again_rows();
 
     /* A failed translation, and a third transfer with no record free. */

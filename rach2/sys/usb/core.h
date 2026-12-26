@@ -212,10 +212,14 @@ int usb_core_location(int index, struct usb_location *out);
 void usb_core_reset(void);
 
 /**
- * Clear a halted endpoint for a class driver, through the core's own turn at
- * the controller's one command: `usb_core_endpoint_quiesce`, whose reset of a
- * halted endpoint clears the controller's halt. The device's own halt is the
- * caller's, with CLEAR_FEATURE(ENDPOINT_HALT).
+ * Clear an endpoint for a class driver, halted or not, through the core's own
+ * turn at the controller's one command: `usb_core_endpoint_quiesce`, whose
+ * reset of a halted endpoint clears the controller's halt and its data toggle,
+ * and, for one that was not halted, the toggle's own reset after it
+ * (`xhci_endpoint_toggle_reset`), but for the control endpoint. The device's
+ * own halt is the caller's, with CLEAR_FEATURE(ENDPOINT_HALT), which begins the
+ * device's toggle again whether or not the endpoint was halted: with the two
+ * apart, the device drops the next packet for one it has already had.
  *
  * 1 when the endpoint is usable again, 0 while the controller has not
  * answered, -1 when it refused or the device is not one the core has.
