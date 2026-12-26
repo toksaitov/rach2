@@ -1164,6 +1164,10 @@ static void row_long_window(void)
     check(long_ahead(&e) == LONG_PAGES - 1u && kheap_host_fail_in == 0 && ra_runs == 3 &&
               ra_run[1][0] == 32 && ra_run[1][1] == 32 && ra_run[2][0] == 64 && ra_run[2][1] == 16,
           "with no heap for its arrays it goes in reads of 32 pages");
+    for (i = 0, all = 1; i < LONG_PAGES; i++) {
+        all = all && reads_as(&long_file, i, RA_FILL) == (i != 34);
+    }
+    check(all, "each of which ends its own pages");
     filecache_forget(&mount, &long_file);
 
     while (frame_free_count() > mem_wmark_min() + 40u) {
