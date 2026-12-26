@@ -282,6 +282,9 @@ void vfs_seq_give_way(void);
  * A call that changes a name has in `path` what its walk read, and in `also`
  * what its second walk or lookup did: its stamp asks of those alone
  * (`walk_seen_still`), so that a change elsewhere does not send it round again.
+ * It may miss a change of a name in a directory that nobody has held since the
+ * walk ended, whose node may be another by then, with another count
+ * (`dcache_seen`): the call then acts on what its walk found, as Linux's does.
  *
  * A call that changes what is mounted where finds under the tree lock whether
  * the mounts of its walks are still in view and its place still free, so of all
