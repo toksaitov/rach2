@@ -2,8 +2,9 @@
  * bootreturn_hosttest.c: `bootctl return` on the fallback after the
  * candidate's root image did not come up, and the blocks `bootctl` puts in a
  * menu that a loss of power cut short, in a block of its own or in a command of
- * the user's, what it reads of a menu with a block that is not whole, and the
- * end `bootctl config` gives a menu.
+ * the user's, what it reads of a menu with a block that is not whole, what a
+ * loss of power leaves of an entry behind a block that is replaced, and the end
+ * `bootctl config` gives a menu.
  *
  * host-tools: mkfatfixture
  * host-deps: tests/host/compat/command_host.c tools/etude/capture.c
@@ -18,12 +19,47 @@
  * rows give it. The host has no root image under /data, so a row that comes as
  * far as the image finds nothing to mend there.
  */
-#define main bootctl_main
+#include <sys/types.h>
+#include <unistd.h>
+
+static ssize_t slot_write(int fd, const void *buf, size_t len);
+
+#define main  bootctl_main
+#define write slot_write
 #include "../../utils/bootctl.c"
+#undef write
 #undef main
 
 #include "command_host.h"
 #include "fixdir_host.h"
+
+/* The menu slot as each write of one sector left it, while `kept_on`, which a
+ * loss of power behind that write leaves too. */
+#define SLOT_BYTES 8192
+#define KEPT_MAX   256
+static uint8_t kept[KEPT_MAX][SLOT_BYTES];
+static int kept_count, kept_on;
+
+/** The write that `bootctl.c` calls: keeps the slot behind it. */
+static ssize_t slot_write(int fd, const void *buf, size_t len)
+{
+    ssize_t n = write(fd, buf, len);
+    uint32_t i, each = bs.cluster_sectors;
+
+    if (!kept_on || len != BOOTSLOT_SECTOR || kept_count == KEPT_MAX) {
+        return n;
+    }
+    for (i = 0; i < SLOT_BYTES / BOOTSLOT_SECTOR; i++) {
+        off_t lba = bs.data_start + (bs.menu.chain[i / each] - 2) * each + i % each;
+
+        if (pread(fd, kept[kept_count] + i * BOOTSLOT_SECTOR, BOOTSLOT_SECTOR,
+                  lba * BOOTSLOT_SECTOR) != BOOTSLOT_SECTOR) {
+            return -1;
+        }
+    }
+    kept_count++;
+    return n;
+}
 
 /* The environment block a boot of the fallback finds, NULL for a key that is
  * not there, and what `return` is to do. */
@@ -397,6 +433,24 @@ static int menu_clear(const char *line)
     return clear;
 }
 
+/** Whether GRUB runs a `boot` of `menu` as it reads it, one that is in no `if`,
+ *  entry or function, so that each start goes there and shows no menu. */
+static int menu_boots(void)
+{
+    uint32_t at = 0, next, p;
+
+    while (at < menu_len && (next = script_read(at, 1)) > at) {
+        for (p = at; p < next && (menu[p] == '#' || isspace(menu[p]));) {
+            p = menu[p] == '#' ? menu_next(p) : p + 1;
+        }
+        if (next - p > 4 && memcmp(menu + p, "boot", 4) == 0 && !isalnum(menu[p + 4])) {
+            return 1;
+        }
+        at = next;
+    }
+    return 0;
+}
+
 /** Read each menu of `left_rows` from the slot, and put both of bootctl's
  *  blocks in, of which the menu then has one each, whatever it had before, and
  *  the last lines that had no block. Returns how many rows failed. */
@@ -416,12 +470,14 @@ static int read_rows(void)
             bad++;
             continue;
         }
+        menu_pack(); /* the comments in place of what was taken out */
         trial = 1 + menu_count(TRIAL_END) - menu_count(TRIAL_BEGIN);
         check = 1 + menu_count(FSCK_END) - menu_count(FSCK_BEGIN);
         if (menu_len != left_rows[i].left_len || memcmp(menu, left_rows[i].left, menu_len) != 0 ||
-            block_put(0) != 0 || block_put(1) != 0 || menu_count(TRIAL_BEGIN) != 1 ||
-            menu_count(TRIAL_END) != trial || menu_count(FSCK_BEGIN) != 1 ||
-            menu_count(FSCK_END) != check || !menu_clear(TRIAL_BEGIN) || !menu_clear(FSCK_BEGIN) ||
+            menu_load() != 0 || block_put(0) != 0 || block_put(1) != 0 ||
+            menu_count(TRIAL_BEGIN) != 1 || menu_count(TRIAL_END) != trial ||
+            menu_count(FSCK_BEGIN) != 1 || menu_count(FSCK_END) != check ||
+            !menu_clear(TRIAL_BEGIN) || !menu_clear(FSCK_BEGIN) ||
             menu_open((const char *)menu, menu_len) != 0) {
             fprintf(stderr, "  FAIL: %s\n", left_rows[i].name);
             bad++;
@@ -429,6 +485,114 @@ static int read_rows(void)
     }
     close(devfd);
     devfd = -1;
+    return bad;
+}
+
+/** Put `text` at the end of the menu slot, as a person's edit does. Returns 0,
+ *  or -1. */
+static int person_put(const char *text)
+{
+    return menu_load() != 0 || menu_add(text, strlen(text), "a person's entry") != 0 ||
+                   bootslot_write_menu(&bs, menu, menu_len, errbuf, sizeof(errbuf)) != 0
+               ? -1
+               : 0;
+}
+
+/* How each thing of a person's begins that `behind_rows` has in the slot: one
+ * in front of the blocks, and three pieces behind them. */
+static const char *const heads[] = {"set timeout=5\n", "menuentry 'my", "menuentry two",
+                                    "set mine=2\n", "menuentry three"};
+#define HEADS 5
+
+/** Make the slot of `behind_rows`: a line, the trial root's block, an entry,
+ *  recovery's check, another, the line of the volumes left with faults, and a
+ *  third. Returns 0, or -1. */
+static int behind_put(void)
+{
+    static const char left[] = "01234567-89ab-cdef-0123-456789abcdef";
+
+    if (open_slot() != 0 || bootslot_write_menu(&bs, (const uint8_t *)USER, sizeof(USER) - 1,
+                                                errbuf, sizeof(errbuf)) != 0) {
+        return -1;
+    }
+    if (menu_load() != 0 || block_put(0) != 0 ||
+        person_put(
+            "menuentry 'my \"one\"' {\n    linux /vmlinuz a=1 \\\n        b=2\n    boot\n}\n") !=
+            0 ||
+        menu_load() != 0 || block_put(1) != 0 ||
+        person_put("menuentry two {\n    boot\n}\nset mine=2\n") != 0) {
+        return -1;
+    }
+    return menu_load() != 0 || left_put(left) != 0 || menu_store() != 0
+               ? -1
+               : person_put("menuentry three { boot; }\n");
+}
+
+/** Check the slot as each write kept it: GRUB would run each of `heads`, once,
+ *  and start no block by itself. Returns how many checks failed. */
+static int kept_rows(void)
+{
+    int n, i, bad = 0;
+
+    for (n = 0; n < kept_count; n++) {
+        memcpy(menu, kept[n], SLOT_BYTES);
+        menu_len = SLOT_BYTES;
+        if (menu_boots()) {
+            fprintf(stderr, "  FAIL: a loss of power behind write %d starts a block\n", n + 1);
+            bad++;
+        }
+        for (i = 0; i < HEADS; i++) {
+            if (menu_count(heads[i]) != 1 || !menu_clear(heads[i])) {
+                fprintf(stderr, "  FAIL: a loss of power behind write %d loses %s\n", n + 1,
+                        heads[i]);
+                bad++;
+            }
+        }
+    }
+    return bad;
+}
+
+/** How many of `menu`'s two blocks are not in it once, for GRUB to run. */
+static int block_faults(void)
+{
+    return (menu_count(TRIAL_BEGIN) != 1 || !menu_clear(TRIAL_BEGIN)) +
+           (menu_count(FSCK_BEGIN) != 1 || !menu_clear(FSCK_BEGIN));
+}
+
+/**
+ * Replace both of bootctl's blocks and take the line of the volumes left with
+ * faults out, where a person has put an entry behind each: no write loses an
+ * entry (`kept_rows`), and all end where they were. Then replace them with one
+ * more line behind each time, until the slot has no room for the comments left
+ * in the blocks' places: the comments go, and the blocks and lines are there.
+ * Returns how many checks failed.
+ */
+static int behind_rows(void)
+{
+    uint32_t at[HEADS];
+    int i, bad = behind_put() != 0;
+
+    for (i = 0; i < HEADS; i++) {
+        at[i] = menu_line(0, heads[i]);
+    }
+    kept_on = 1;
+    bad += menu_load() != 0 || left_put("") != 0 || block_put(0) != 0 || block_put(1) != 0 ||
+           block_put(1) != 0 || block_put(0) != 0;
+    kept_on = 0;
+    for (i = 0; i < HEADS; i++) {
+        bad += menu_line(0, heads[i]) != at[i];
+    }
+    bad += block_faults() + (kept_count < 20) + kept_rows();
+    bad += menu_load() != 0;
+    for (i = 0; i < 6; i++) {
+        bad += block_put(i % 2) != 0 || person_put("set mine=3\n") != 0 || menu_load() != 0;
+    }
+    bad += block_faults() + (menu_count("set mine=3\n") != 6);
+    close(devfd);
+    devfd = -1;
+    if (bad) {
+        fprintf(stderr, "  FAIL: entries of a person's behind blocks: %d\n", bad);
+    }
     return bad;
 }
 
@@ -521,6 +685,7 @@ int main(void)
         fails += user_rows(marked_menus[i / 2], (int)(i % 2));
     }
     fails += read_rows();
+    fails += behind_rows();
     fails += word_rows();
     fails += full_rows();
     fails += config_rows();

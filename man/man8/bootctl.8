@@ -301,6 +301,13 @@ An older
 .Nm
 could leave the start of one of its blocks with the end of the other behind
 it, and then both go, unless an entry of the file's own is between them.
+Where text of the file's own stands behind something that is taken out, a
+comment that begins
+.Ql # bootctl: taken out
+takes its place, so that no write moves that text and a power cut leaves it
+whole.
+These comments go when the slot has no room for a new block; the text behind
+them moves up then, and a power cut in that one write can lose it.
 A faulty line that is not the file's unended last one stays, since GRUB
 drops it and goes on at the next.
 A NUL in the slot ends its line there, as it does for GRUB, and stays too.
