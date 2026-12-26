@@ -2,10 +2,9 @@
 blocks behind its size, so many in pieces that whole leaves of its extent tree
 lie there.
 
-A program that writes on leaves such a file at a power cut, and fallocate with
-FALLOC_FL_KEEP_SIZE at any time. The blocks behind the size are marked
-unwritten, and then the volume is sound: e2fsck must find nothing, and with
-its repairs allowed must keep every block. One of them that is marked written
+fallocate with FALLOC_FL_KEEP_SIZE leaves such a file, on Linux and on Rach2.
+The blocks behind the size are marked unwritten, and then the volume is sound:
+e2fsck must find nothing, and with its repairs allowed must keep every block. One of them that is marked written
 is a fault, and e2fsck must name that one and no other. debugfs makes both
 volumes, so that no system runs.
 """
