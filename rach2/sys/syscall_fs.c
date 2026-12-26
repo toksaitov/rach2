@@ -3407,14 +3407,9 @@ int copy_path_cwd(char *pathbuf, uint32_t size, const char __user *upath, int *e
     return copy_path_at(pathbuf, size, AT_FDCWD, upath, end);
 }
 
-int copy_path_exec_at(char *pathbuf, uint32_t size, int dirfd, const char __user *upath, int *end)
+int path_from_text(int dirfd, const char *text, char **out, int *end)
 {
-    return copy_path_at(pathbuf, size, dirfd, upath, end);
-}
-
-int path_from_text(const char *text, char **out, int *end)
-{
-    return path_from_text_dir(AT_FDCWD, text, out, end);
+    return path_from_text_dir(dirfd, text, out, end);
 }
 
 /** Make the absolute path `path` canonical in place, as `copy_path_at` makes

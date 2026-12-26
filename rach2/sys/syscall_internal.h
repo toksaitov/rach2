@@ -321,21 +321,17 @@ int canonicalize_abs(char *path);
  */
 int copy_path_cwd(char *pathbuf, uint32_t size, const char __user *upath, int *end);
 
-/** The path of execveat(2), as `copy_path_cwd` copies execve's but joined
- * to the directory `dirfd` is open on when it is relative, or -EBADF for a
- * descriptor that is not open. */
-int copy_path_exec_at(char *pathbuf, uint32_t size, int dirfd, const char __user *upath, int *end);
-
 /**
- * The path `text`, shorter than VFS_PATH_MAX, which the kernel read from a
- * file, in a path page as `copy_path_cwd` makes execve's: the interpreter a
- * script or an ELF image's PT_INTERP names, joined to the working directory
- * when it is relative, which the page keeps as the walk's start. `*end` says
- * how it named a directory by its end, which the walk answers for. 0 with the
- * page in `*out`, which the caller gives back with `path_buf_put`, or a
- * negative errno with nothing taken.
+ * The path `text`, shorter than VFS_PATH_MAX, in a path page as
+ * `copy_path_cwd` makes one: the program execve and execveat name, or the
+ * interpreter a script or an ELF image's PT_INTERP names. A relative one is
+ * joined to the directory `dirfd` is open on, or for `AT_FDCWD` to the working
+ * directory, which the page keeps as the walk's start. `*end` says how it named
+ * a directory by its end, which the walk answers for. 0 with the page in
+ * `*out`, which the caller gives back with `path_buf_put`, or a negative errno
+ * with nothing taken, -EBADF for a descriptor that is not open.
  */
-int path_from_text(const char *text, char **out, int *end);
+int path_from_text(int dirfd, const char *text, char **out, int *end);
 
 /**
  * `vfs_resolve` of `name` with the flags `walk`, for a call whose path named a

@@ -221,18 +221,19 @@ interpreter [argument] script original-arguments...
 .Pp
 The original
 .Fa argv Ns [0]
-is omitted; the supplied script path, made absolute with repeated slashes
-and dot components removed, is inserted instead.
+is omitted; the script's path as the caller passed it, or the name
+.Fn execveat
+gives it, described below, is inserted instead, as on Linux.
 The strings added count against the same limits as the caller's.
-Linux inserts the script path as the caller passed it.
 The process is named by the script's base name, as
 .Pa /proc/self/comm
 and
 .Dv PR_GET_NAME
 give it, and not by the interpreter's, as on Linux.
 An interpreter may itself be a script, five scripts in all, as on Linux:
-each adds its interpreter, argument and path before the arguments of the
-one before, and the process is named by the first script.
+each adds its interpreter, argument and path, as the line before names it,
+before the arguments of the one before, and the process is named by the
+first script.
 A sixth, as a script that names itself reaches, fails with
 .Er ELOOP .
 The interpreter is checked for execute permission and loaded as an ELF
@@ -456,6 +457,14 @@ otherwise
 or
 .Pa /dev/fd/ Ns Ar dirfd
 for the descriptor itself, as on Linux.
+An image run by the descriptor itself takes its name, which
+.Xr prctl 2
+reads, from its program's file, the interpreter's for a script: the file's
+present name, the last it had when it was removed, or
+.Ql memfd: Ns Ar NAME
+for a
+.Xr memfd_create 2
+file.
 When that descriptor is marked
 .Dv FD_CLOEXEC
 the new image could not open that name, and a script so named fails with
@@ -669,6 +678,10 @@ and a pipe must be refused with
 and a set-user-ID copy owned by root must give user 1000 an effective
 user ID of 0, except on a tmpfs mounted
 .Dv MS_NOSUID .
+.Pp
+.Pa tests/musl/isomusl.c
+runs scripts by paths of each kind, whose interpreter must be given the
+path as passed.
 .Pp
 .Pa tests/musl/prctlmusl.c
 runs a copy of itself that renames its file, puts a script at the old

@@ -915,9 +915,14 @@ struct exec_state {
      * at (`path_buf_set_dir`), for the walk of the program or of an
      * interpreter; NULL once walked. */
     char *walk;
+    /* The name of the file open in `prog`, in a path page, as Linux's
+     * bprm->interp has it: the program's as `exec_name` leaves it, and then
+     * that of each interpreter as its script's line has it. */
+    char *name;
     /* The base name of the first `#!` script, which names the new image's
      * comm in place of its interpreters', as Linux names it by
-     * bprm->filename; empty for a program run directly. */
+     * bprm->filename; empty for a program run directly or named by its
+     * descriptor alone (`exec_name_file`). */
     char script[16];
     char shebang_line[EXEC_SHEBANG_MAX + 1];
 };
@@ -984,6 +989,7 @@ static void exec_release(void)
         fd_table_delete(s->files);
     }
     path_buf_put(s->walk);
+    path_buf_put(s->name);
     cred_put(s->cred);
     kfree(s);
     current_proc->exec_ws = NULL;
@@ -1086,12 +1092,15 @@ static char *shebang_end(char *b)
  * read the line again itself.
  *
  * The arguments on the new stack are rewritten as Linux's `load_script`
- * rewrites them: argv[0] is taken away, and the script's path, the argument
+ * rewrites them: argv[0] is taken away, and the script's name, the argument
  * and the interpreter are put below the rest, under the limits the caller's
- * strings met. The caller's `path` becomes the interpreter's, and the first
- * script's base name is kept in `script` for the new image's comm. The
- * script is read through `read` over `ctx`, which `exec_script` makes
- * `exec_file_read` over the program it opened.
+ * strings met. The script's name, `s->name`, is the path the caller passed,
+ * or "/dev/fd/N" and what follows for a descriptor of execveat's, and that
+ * of a script that is an interpreter the text of the line before; it then
+ * becomes the interpreter's, as `path` does, and the first script's base name
+ * is kept in `script` for the new image's comm. The script is read through
+ * `read` over `ctx`, which `exec_script` makes `exec_file_read` over the
+ * program it opened.
  *
  * The interpreter's path is made canonical, as a path from a caller is, a
  * relative one joined to the working directory, of execveat too, as Linux
@@ -1101,9 +1110,10 @@ static char *shebang_end(char *b)
  *
  * @param argc the argument count, updated when the vector grows.
  * @return 1 when rewritten, 0 when the file is not a script, or a negative
- *         errno for one whose line has no end or names nothing, whose
- *         arguments no longer fit, or whose interpreter's path has no page
- *         or is too long once joined.
+ *         errno for one whose line has no end or names nothing, whose name
+ *         the exec closes (`path_gone`, -ENOENT), whose arguments no longer
+ *         fit, or whose interpreter's path has no page or is too long once
+ *         joined.
  */
 static int32_t exec_shebang(struct exec_state *s, uint32_t *argc,
                             int (*read)(void *, void *, uint32_t, uint32_t), void *ctx)
@@ -1130,10 +1140,13 @@ static int32_t exec_shebang(struct exec_state *s, uint32_t *argc,
     if (arg != NULL) {
         *sep = '\0';
     }
+    if (s->path_gone) {
+        return -ENOENT;
+    }
 
     rc = uimage_drop_first(&s->args);
     if (rc == 0) {
-        rc = uimage_push(&s->args, s->path);
+        rc = uimage_push(&s->args, s->name);
     }
     if (rc == 0 && arg != NULL) {
         rc = uimage_push(&s->args, arg);
@@ -1148,7 +1161,8 @@ static int32_t exec_shebang(struct exec_state *s, uint32_t *argc,
     (*argc)++;
 
     exec_keep_script(s);
-    rc = path_from_text(interp, &s->walk, &s->path_end);
+    k_memcpy(s->name, interp, k_strlen(interp) + 1u);
+    rc = path_from_text(EXEC_AT_FDCWD, interp, &s->walk, &s->path_end);
     if (rc != 0) {
         return rc;
     }
@@ -1445,21 +1459,19 @@ static int32_t exec_copy_strings(struct uimage *u, char *const __user *vec, uint
 }
 
 /**
- * Copy the program's path and the vectors of the call `c` onto the new
+ * Copy the program's name and the vectors of the call `c` onto the new
  * stack in `s`, and count them into `s->argc` and `s->envc`, as Linux's
  * `do_execveat_common` does.
  *
  * Both vectors are counted first, and their pointers are measured against
  * the budget `uimage_start` sets from the soft RLIMIT_STACK. The strings
- * follow, the path the caller passed at the top, or `name` in its place
- * when it is not NULL, then the environment and then the arguments, each
- * vector last string first. An empty argv gets one empty string, so a
- * program that starts reading at argv[1] does not read the environment. 0,
- * -E2BIG, -EFAULT or -ENOMEM.
+ * follow, the name `exec_name` left at the top, then the environment and
+ * then the arguments, each vector last string first. An empty argv gets one
+ * empty string, so a program that starts reading at argv[1] does not read
+ * the environment. 0, -E2BIG, -EFAULT or -ENOMEM.
  */
-static int32_t exec_copy_args(struct exec_state *s, const struct exec_call *c, const char *name)
+static int32_t exec_copy_args(struct exec_state *s, const struct exec_call *c)
 {
-    const char __user *user_path = c->path;
     char *const __user *user_argv = c->argv;
     char *const __user *user_envp = c->envp;
     uint32_t *argc = &s->argc;
@@ -1476,7 +1488,7 @@ static int32_t exec_copy_args(struct exec_state *s, const struct exec_call *c, c
         rc = uimage_start(&s->args, USER_ADDR_MAX, limit, *argc, *envc);
     }
     if (rc == 0) {
-        rc = name != NULL ? uimage_push(&s->args, name) : uimage_push_user(&s->args, user_path);
+        rc = uimage_push(&s->args, s->name);
     }
     if (rc == 0) {
         rc = exec_copy_strings(&s->args, user_envp, *envc);
@@ -1843,7 +1855,8 @@ static int32_t exec_open(struct exec_file *f, const char *path, int end, int how
  * through EXEC_SCRIPT_LEVELS scripts in all, as Linux's `exec_binprm`
  * allows; one more, as a chain that loops reaches, is -ELOOP once its
  * interpreter is open. A script execveat reached through a close-on-exec
- * descriptor is -ENOENT, since its interpreter could not open it, as Linux's
+ * descriptor is
+ * -ENOENT, since its interpreter could not open it, as Linux's
  * BINPRM_FLAGS_PATH_INACCESSIBLE has it. 0, -ENOEXEC, -ENOENT, -ELOOP, or an
  * error of the open or the read.
  */
@@ -1871,9 +1884,6 @@ static int32_t exec_script(struct exec_state *s)
         }
         if (rc <= 0) {
             return rc < 0 ? rc : -ENOEXEC;
-        }
-        if (s->path_gone) {
-            return -ENOENT;
         }
         s->id.mode = 0;
         k_memset(&s->id.cap, 0, sizeof(s->id.cap));
@@ -2215,7 +2225,7 @@ static int32_t exec_interp(struct exec_state *s, uintptr_t *base)
     int end;
     int32_t rc;
 
-    rc = path_from_text(s->layout.interp, &s->walk, &end);
+    rc = path_from_text(EXEC_AT_FDCWD, s->layout.interp, &s->walk, &end);
     if (rc != 0) {
         return rc;
     }
@@ -2710,6 +2720,31 @@ static int32_t exec_link_name(struct exec_state *s)
     return 0;
 }
 
+/**
+ * Name the new image of `s`, a program execveat was given by its descriptor
+ * alone, by its file, as Linux's `begin_new_exec` does (`comm_from_dentry`):
+ * by the last name of the program that runs, a script's interpreter, as it is
+ * now or was when it was removed, "memfd:NAME" for a memfd, or by that of the
+ * path the file was opened by where its type keeps no such record. The name
+ * goes into `s->path`, which nothing else reads any more, for `exec_commit`.
+ * May sleep.
+ */
+static void exec_name_file(struct exec_state *s)
+{
+    const struct open_file *file = s->mm->exe_file;
+    const char *memfd = file->vmnt->type == &vfs_tmpfs_type ? tmpfs_label(file->vnode) : NULL;
+    uint64_t dir;
+
+    s->script[0] = '\0';
+    if (memfd != NULL) {
+        k_memcpy(s->path, "memfd:", 7);
+        k_strncpy(s->path + 6, memfd, sizeof(s->path) - 7u);
+    } else if ((file->name == NULL || vfs_name_entry(file->name, file->vmnt, &dir, s->path) != 0) &&
+               s->mm->exe != NULL) {
+        k_strncpy(s->path, s->mm->exe, sizeof(s->path) - 1u);
+    }
+}
+
 int32_t proc_files_unshare(void)
 {
     fd_table_t *own;
@@ -2763,31 +2798,39 @@ static int32_t exec_classify(struct exec_state *s)
  * directory `c->dirfd` is open on, walked to its end, or under
  * AT_SYMLINK_NOFOLLOW with a last component that may not be a link; or,
  * for an empty path with AT_EMPTY_PATH, the file `c->dirfd` is open on,
- * named "/dev/fd/N". AT_EXECFN, the stack's first string, is the caller's
- * path when it is absolute or taken from the working directory, and
- * otherwise "/dev/fd/N/path", or "/dev/fd/N" for the descriptor itself, as
- * Linux's `bprm->filename`; such a name goes into the page `*name`, which
- * the caller gives back, and is NULL for the caller's own. Such a program
+ * named "/dev/fd/N". `s->name`, which AT_EXECFN and a script's interpreter
+ * are given, is the caller's path when it is absolute or taken from the
+ * working directory, and otherwise "/dev/fd/N/path", or "/dev/fd/N" for the
+ * descriptor itself, as Linux's `bprm->filename`. The caller's path is
+ * copied once, so that the name is of the file the walk finds. A program
  * reached through a close-on-exec descriptor has no path the new image
  * could open, which `s->path_gone` records. An empty path with
  * AT_EMPTY_PATH and the working directory names a directory, -EACCES. 0,
  * -EFAULT, -EINVAL for an unknown flag, -EBADF for a descriptor that is not
  * open, -ENOMEM, or the path's error.
  */
-static int32_t exec_name(struct exec_state *s, const struct exec_call *c, int *how, char **name)
+static int32_t exec_name(struct exec_state *s, const struct exec_call *c, int *how)
 {
     fd_entry_t *e;
     char first = 0;
-    int n;
+    uint32_t n = 0;
     int32_t rc;
 
     *how = EXEC_WALK;
-    *name = NULL;
     if (c->path == NULL || copy_from_user(&first, (const void __user *)c->path, 1) != 0) {
         return -EFAULT;
     }
     if ((c->flags & ~(EXEC_AT_SYMLINK_NOFOLLOW | EXEC_AT_EMPTY_PATH)) != 0) {
         return -EINVAL;
+    }
+    s->name = path_buf_get();
+    if (s->name == NULL) {
+        return -ENOMEM;
+    }
+    if (c->dirfd != EXEC_AT_FDCWD && first != '/') {
+        k_memcpy(s->name, "/dev/fd/", 9);
+        k_itoa(c->dirfd, s->name + 8, VFS_PATH_MAX - 8u, 10, false);
+        n = (uint32_t)k_strlen(s->name);
     }
     if (first == '\0' && (c->flags & EXEC_AT_EMPTY_PATH)) {
         if (c->dirfd == EXEC_AT_FDCWD) {
@@ -2798,56 +2841,41 @@ static int32_t exec_name(struct exec_state *s, const struct exec_call *c, int *h
         }
         *how = c->dirfd;
         s->path_end = 0;
-        k_memcpy(s->path, "/dev/fd/", 9);
-        k_itoa(c->dirfd, s->path + 8, sizeof(s->path) - 8u, 10, false);
+        k_memcpy(s->path, s->name, n + 1u);
     } else {
-        s->walk = path_buf_get();
-        if (s->walk == NULL) {
-            return -ENOMEM;
+        if (n != 0) {
+            s->name[n++] = '/';
         }
-        rc = copy_path_exec_at(s->walk, VFS_PATH_MAX, c->dirfd, c->path, &s->path_end);
+        rc = strncpy_from_user(s->name + n, c->path, VFS_PATH_MAX - n);
         if (rc < 0) {
             return rc;
         }
-        k_memcpy(s->path, s->walk, (uint32_t)rc + 1u);
+        rc = path_from_text(c->dirfd, s->name + n, &s->walk, &s->path_end);
+        if (rc != 0) {
+            return rc;
+        }
+        k_memcpy(s->path, s->walk, k_strlen(s->walk) + 1u);
         if (c->flags & EXEC_AT_SYMLINK_NOFOLLOW) {
             *how = EXEC_WALK_NOFOLLOW;
         }
-        if (c->dirfd == EXEC_AT_FDCWD || first == '/') {
-            return 0;
-        }
     }
-    e = fd_get(current_proc->fds, c->dirfd);
-    s->path_gone = e != NULL && (e->flags & FD_FLAG_CLOEXEC) != 0;
-    *name = path_buf_get();
-    if (*name == NULL) {
-        return -ENOMEM;
+    if (n != 0) {
+        e = fd_get(current_proc->fds, c->dirfd);
+        s->path_gone = e != NULL && (e->flags & FD_FLAG_CLOEXEC) != 0;
     }
-    k_memcpy(*name, "/dev/fd/", 9);
-    k_itoa(c->dirfd, *name + 8, VFS_PATH_MAX - 8u, 10, false);
-    if (*how >= 0) {
-        return 0;
-    }
-    n = (int)k_strlen(*name);
-    (*name)[n++] = '/';
-    rc = strncpy_from_user(*name + n, c->path, VFS_PATH_MAX - (uint32_t)n);
-    if (rc < 0) {
-        return rc;
-    }
-    return rc == (int32_t)(VFS_PATH_MAX - (uint32_t)n) ? -ENAMETOOLONG : 0;
+    return 0;
 }
 
 /**
  * Build the image of the program `s` has open in its address space: copy the
- * strings of the call `c`, with `name` for the path when it is not NULL, keep
- * tracers and filters out (`exec_guard`), go on from a `#!` script to its
- * interpreter, choose the ids and the layout, and load it (`exec_build`). The
- * address space and the stack are the call's alone (`exec_space`). 0 or a
- * negative errno.
+ * strings of the call `c`, keep tracers and filters out (`exec_guard`), go on
+ * from a `#!` script to its interpreter, choose the ids and the layout, and
+ * load it (`exec_build`). The address space and the stack are the call's alone
+ * (`exec_space`). 0 or a negative errno.
  */
-static int32_t exec_prepare(struct exec_state *s, const struct exec_call *c, const char *name)
+static int32_t exec_prepare(struct exec_state *s, const struct exec_call *c)
 {
-    int32_t rc = exec_copy_args(s, c, name);
+    int32_t rc = exec_copy_args(s, c);
 
     if (rc == 0) {
         rc = exec_guard(s);
@@ -2887,11 +2915,10 @@ static int32_t exec_prepare(struct exec_state *s, const struct exec_call *c, con
  */
 static int32_t exec_run(isr_params_t *params, struct exec_state *s, const struct exec_call *c)
 {
-    char *name = NULL;
     int how;
     int32_t rc;
 
-    rc = exec_name(s, c, &how, &name);
+    rc = exec_name(s, c, &how);
     if (rc == 0) {
         s->mm = mm_new();
         rc = s->mm == NULL ? -ENOMEM : 0;
@@ -2908,9 +2935,11 @@ static int32_t exec_run(isr_params_t *params, struct exec_state *s, const struct
         rc = exec_link_name(s);
     }
     if (rc == 0) {
-        rc = exec_prepare(s, c, name);
+        rc = exec_prepare(s, c);
     }
-    path_buf_put(name);
+    if (rc == 0 && how >= 0) {
+        exec_name_file(s);
+    }
     exec_file_close(&s->prog);
     if (rc == 0 && exec_commit_check(s) != 0) {
         rc = -ENOMEM;
