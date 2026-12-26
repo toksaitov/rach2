@@ -31,6 +31,7 @@
 #include "proc/elf.h"
 #include "proc/uimage.h"
 #include "proc/wait_queue.h"
+#include "proc/refusal.h"
 #include "lib/krandom.h"
 #include "lib/kerrno.h"
 #include "lib/ksignal.h"
@@ -6587,7 +6588,9 @@ long sys_umount2(isr_params_t *params)
  * goes to the new one, as on Linux. `buf` is a path page. The path and the root
  * are stored together, and only in the record they were read from: a process
  * that changed either meanwhile keeps what it has, and `pivot_next` finds it
- * again while its root is the old one.
+ * again while its root is the old one. The mounts have changed, so a long path
+ * that is refused memory waits for reclaim here (`refusal_wait`), and only
+ * after a wait in vain does the working directory go to the new root.
  */
 static void pivot_one(struct fs_struct *fs, const struct vfs_ref *nref, const struct pivot_old *old,
                       char *buf)
@@ -6597,7 +6600,8 @@ static void pivot_one(struct fs_struct *fs, const struct vfs_ref *nref, const st
     struct vfs_ref root;
     uint32_t since = fs_dirs_read(fs, buf, &root);
     uint32_t cl = (uint32_t)k_strlen(buf);
-    int home = buf[0] == '/' && buf[1] == '\0', at;
+    int home = buf[0] == '/' && buf[1] == '\0', at, rc;
+    uint64_t waited = 0;
 
     if (!vfs_pivot_at(old, &root)) {
         return;
@@ -6624,7 +6628,11 @@ static void pivot_one(struct fs_struct *fs, const struct vfs_ref *nref, const st
     to.cwd = home ? nref : NULL;
     to.root = nref;
     to.since = &since;
-    if (vfs_dirs_store(fs, &to, NULL) == -ENOMEM) {
+    refusals_forget();
+    do {
+        rc = vfs_dirs_store(fs, &to, NULL);
+    } while (rc == -ENOMEM && refusal_wait(&waited));
+    if (rc == -ENOMEM) {
         to.path = "/";
         to.cwd = nref;
         (void)vfs_dirs_store(fs, &to, NULL);
@@ -11825,22 +11833,29 @@ static int32_t cwd_global(char *buf)
  * chroot's walk holds (`dirs_enter`) and, for a first try, only when no name
  * was renamed while the paths were made, so that a rename or a chdir since,
  * which the paths may not show, sends the call round again. Returns 0, or
- * CALL_AGAIN with nothing changed: a working directory whose new path cannot be
- * made, for want of a page or of room, moves to the new root as well.
+ * CALL_AGAIN or -ENOMEM with nothing changed. A working directory whose path
+ * from the root of the mount table has no room moves to the new root as well.
  */
 static int32_t root_enter(const struct vfs_ref *ref, char *buf, const struct vfs_stamp *st)
 {
     struct vfs_dirs_new to = {NULL, NULL, NULL, NULL, NULL};
     char *root = path_buf_get();
-    int32_t rc = root ? cwd_global(buf) : -ENOMEM;
+    int32_t rc = root ? cwd_global(buf) : -ENOMEM, named = rc;
 
-    if (root && vfs_node_path(ref->mnt, ref->node, root, VFS_PATH_MAX) == 0) {
+    if (rc != -ENOMEM) {
+        named = vfs_node_path(ref->mnt, ref->node, root, VFS_PATH_MAX);
+    }
+    if (named == 0) {
         to.root_name = vfs_text_copy(root);
+        named = to.root_name ? 0 : -ENOMEM;
         rc = rc == 0 ? path_strip(buf, root) : rc;
     } else {
         rc = rc == 0 ? -ENOENT : rc;
     }
     path_buf_put(root);
+    if (named == -ENOMEM) {
+        return named;
+    }
     if (st->path && !walk_seen_above_still(st->path)) {
         vfs_text_free(to.root_name);
         return CALL_AGAIN;
@@ -11848,14 +11863,7 @@ static int32_t root_enter(const struct vfs_ref *ref, char *buf, const struct vfs
     to.root = ref;
     to.path = rc == 0 ? buf : "/";
     to.cwd = rc == 0 ? NULL : ref;
-    rc = dirs_enter(&to, st);
-    if (rc == -ENOMEM) {
-        to.root_name = NULL;
-        to.path = "/";
-        to.cwd = ref;
-        rc = dirs_enter(&to, st);
-    }
-    return rc;
+    return dirs_enter(&to, st);
 }
 
 /** chroot(2) to the directory `ref`, which the caller holds and the cached walk
