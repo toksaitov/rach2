@@ -8128,14 +8128,29 @@ long sys_setresgid(isr_params_t *params)
     return gids_commit(c);
 }
 
+/** `cred_prepare` for a call that gives no error: a request that was refused
+ * memory waits for it here and asks again (`mem_call_wait`). NULL once the wait
+ * is over in vain. With no lock held. May sleep. */
+static struct cred *cred_prepare_wait(void)
+{
+    struct cred *c;
+    uint64_t since = 0;
+
+    current_proc->call_refused = 0;
+    while ((c = cred_prepare()) == NULL && current_proc->call_refused && mem_call_wait(&since)) {
+        current_proc->call_refused = 0;
+    }
+    return c;
+}
+
 /**
  * setfsuid's work on the user ID `uid`, as the caller's user namespace
  * names it: it becomes the caller's file-system user ID when it is the
  * caller's real, effective, saved or file-system ID, or the caller holds
  * CAP_SETUID in its user namespace (`id_capable`). The call has no error,
  * as on Linux: an ID that is refused, or that the namespace does not map, -1
- * among them, and one for which memory is short, changes nothing, and the
- * previous file-system user ID comes back either way, as the namespace sees
+ * among them, and one for which a wait finds no memory, changes nothing, and
+ * the previous file-system user ID comes back either way, as the namespace sees
  * it, which is how a program reads it. The ID is the calling thread's alone
  * and stays apart from the effective one until the next call that sets user
  * IDs or an exec (`uids_commit`); a change loses what `cred_commit` takes
@@ -8155,7 +8170,7 @@ static long fsuid_set(uint32_t uid)
     uid = (uint32_t)k;
     if (k >= 0 && uid != was &&
         (uid == old->ruid || uid == old->euid || uid == old->suid || id_capable(CAP_SETUID)) &&
-        (c = cred_prepare()) != NULL) {
+        (c = cred_prepare_wait()) != NULL) {
         caps_fix_setfsuid(c, was, uid);
         c->fsuid = uid;
         c->fs_own |= PROC_FSUID_OWN;
@@ -8177,7 +8192,7 @@ static long fsgid_set(uint32_t gid)
     gid = (uint32_t)k;
     if (k >= 0 && gid != was &&
         (gid == old->rgid || gid == old->egid || gid == old->sgid || id_capable(CAP_SETGID)) &&
-        (c = cred_prepare()) != NULL) {
+        (c = cred_prepare_wait()) != NULL) {
         c->fsgid = gid;
         c->fs_own |= PROC_FSGID_OWN;
         cred_commit(c);
