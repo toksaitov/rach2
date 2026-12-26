@@ -94,6 +94,16 @@ int mem_reclaim_tiny(void)
 __attribute__((weak)) void mem_reclaim_turn(void)
 {}
 
+/** Nobody waits for the pages that reclaim passed over. */
+__attribute__((weak)) void mem_reclaim_busy(void)
+{}
+
+/** No thread reclaims for a memory group. */
+__attribute__((weak)) int mem_reclaim_group(void)
+{
+    return 0;
+}
+
 /** No entry maps the frame. */
 int rmap_unmap(uintptr_t phys, int *freed)
 {

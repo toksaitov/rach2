@@ -100,9 +100,9 @@
  * taken only when free, and never one that an entry maps, a fault or a device
  * holds, or a store made dirty until a pass has written it. Its walk of a
  * file's pages goes on where it ended, also past a try of the lock that failed,
- * and a write-back pass rests with the lock let go once such a try has. One
- * pass of the walk goes at a time, and another beside it ends no round. With
- * --idle-only the rows of that walk run alone.
+ * and a write-back pass, and a write(2) at its end, rests with the lock let go
+ * once such a try has. One pass of the walk goes at a time, and another beside
+ * it ends no round. With --idle-only the rows of that walk run alone.
  *
  * A pass cleans a page as Linux's write-back does, while a writable mapping
  * lives: it takes write access from the shared mapping's entry, and not a
@@ -3073,14 +3073,22 @@ static void idle_place_row(struct vm_file *f)
     ds->sh.npages = 1;
 }
 
-/* The rests of write-back passes for reclaim. */
-static int turns;
+/* The rests of write-back passes and writes for reclaim, and the pages reclaim
+ * passed over that a short wait gives. */
+static int turns, busy_pages;
 
-/** Count a pass's rest, which finds the file's lock free. */
+/** Count a rest, which finds the file's lock free. */
 void mem_reclaim_turn(void)
 {
+    model_ticks++;
     turns++;
     check(file_locked == 0, "a pass rests with the file's lock let go");
+}
+
+/** Count a page that a short wait gives. */
+void mem_reclaim_busy(void)
+{
+    busy_pages++;
 }
 
 /** Reclaim asks for pages while a pass writes one, two ticks on. */
@@ -3130,6 +3138,46 @@ static void idle_rest_rows(struct vm_file *f)
     cpu_table[0].current = NULL;
 }
 
+/** The rests at the end of a write(2) of the file of `f`. */
+static int write_turns(struct vm_file *f)
+{
+    const struct dshare *ds = ((struct filemap *)f)->ds;
+
+    turns = 0;
+    filemap_write_rest(ds->mnt, ds->ino);
+    return turns;
+}
+
+/** A write(2) rests at its end, two ticks, once reclaim has found the file's
+ * lock held, and the writes between two rests go on for two ticks at least. */
+static void write_rest_rows(struct vm_file *f)
+{
+    static struct process self;
+    struct dshare *ds = ((struct filemap *)f)->ds;
+    int same;
+
+    cpu_table[0].current = &self;
+    model_ticks += 2;
+    check(write_turns(f) == 0, "a write that reclaim has not met does not rest");
+    file_locked = 1;
+    busy_pages = 0;
+    check(idle_gives(16, 0, 0, &same) == 0 && busy_pages == 1,
+          "a pass that finds the lock held says that a short wait gives the page");
+    file_locked = 0;
+    self.file_locks = 1;
+    check(write_turns(f) == 0, "a write inside another file's lock does not rest");
+    self.file_locks = 0;
+    check(write_turns(f) == 2 && !ds->wanted, "a write whose lock reclaim found held rests");
+    ds->wanted = 1;
+    check(write_turns(f) == 0 && ds->wanted, "the next goes on, and the wish stands");
+    model_ticks += 2;
+    check(write_turns(f) == 2, "until two ticks have passed");
+    turns = 0;
+    filemap_write_rest(ds->mnt, ds->ino + 1u);
+    check(turns == 0, "a write of a file that no program maps never rests");
+    cpu_table[0].current = NULL;
+}
+
 /** The rows of the walk for the pages that no entry maps. */
 static void idle_rows(void)
 {
@@ -3149,6 +3197,7 @@ static void idle_rows(void)
     idle_walk_rows();
     idle_place_row(f);
     idle_rest_rows(f);
+    write_rest_rows(f);
     model_page = 0;
     f->release(f);
     check(dshare_count == 0, "the release leaves no record");

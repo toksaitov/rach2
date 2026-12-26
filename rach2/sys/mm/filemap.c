@@ -226,9 +226,13 @@ struct dshare {
     void *wr_handle;
     uint32_t passes; /* the passes using `wr_handle` now, under `dshare_lock` */
     /* Reclaim has found the file's lock held since the last rest of a pass
-     * (`dshare_try`, `dshare_rest`). Read and written with no lock: a value
-     * read late costs one rest too many or puts one off. */
+     * or of a write(2) of it (`dshare_try`, `dshare_rest`,
+     * `filemap_write_rest`). Read and written with no lock: a value read late
+     * costs one rest too many or puts one off. */
     volatile int wanted;
+    /* The tick at which the last rest of a write(2) of it ended, cut to a word
+     * that is read and written whole (`filemap_write_rest`). */
+    volatile uint32_t rested;
     /* Where reclaim's walk of its pages goes on (`idle_pages`): the page, 0
      * when none is under way, the frames the table still has from there on,
      * and whether the walk took a page or had to leave one. They stand here,
@@ -277,8 +281,14 @@ struct disk_read {
 #define DSHARE_LEAF       (DSHARE_NODE_BYTES * 8u)
 
 /* The ticks a pass goes on, at the least, before it rests for one for reclaim
- * (`dshare_rest`). */
+ * (`dshare_rest`), and a file's writes between two rests, so that a program of
+ * many small writes keeps half of its time (`filemap_write_rest`). */
 #define DSHARE_REST_AFTER 2u
+
+/* The ticks a write(2) rests at its end once reclaim has found its file's lock
+ * held (`filemap_write_rest`): a thread that reclaims looks again a tick after
+ * it found the lock, so that it has one at the least to work in. */
+#define DSHARE_WRITE_REST 2u
 
 /* The record: the region map's part first, so the one is found from the
  * other, and the copy of the descriptor; for a shared mapping, the pages it
@@ -2849,15 +2859,36 @@ static int disk_give(struct filemap *m, uint32_t pgoff, uintptr_t phys, uint32_t
     return 1;
 }
 
+void filemap_write_rest(const struct vfs_mount *mnt, uint64_t ino)
+{
+    struct dshare *ds = dshare_get(mnt, ino);
+    uint32_t i;
+
+    if (!ds) {
+        return;
+    }
+    if (ds->wanted && current_proc && current_proc->file_locks == 0 &&
+        (uint32_t)tick_count() - ds->rested >= DSHARE_REST_AFTER) {
+        ds->wanted = 0;
+        for (i = 0; i < DSHARE_WRITE_REST; i++) {
+            mem_reclaim_turn();
+        }
+        ds->rested = (uint32_t)tick_count();
+    }
+    dshare_unref(ds);
+}
+
 /** Take the lock of the disk file of `m` for reclaim, only when it is free:
- * 1 when it is taken, which `vfs_node_untry` undoes; else 0, and a pass that
- * holds it soon rests (`dshare_rest`). */
+ * 1 when it is taken, which `vfs_node_untry` undoes; else 0, and a pass or a
+ * write that holds it soon rests (`dshare_rest`, `filemap_write_rest`), for
+ * which the reclaim may wait (`mem_reclaim_busy`). */
 static int dshare_try(const struct filemap *m)
 {
     if (vfs_node_trylock(&m->file)) {
         return 1;
     }
     m->ds->wanted = 1;
+    mem_reclaim_busy();
     return 0;
 }
 
@@ -2879,6 +2910,7 @@ static int disk_reclaim(struct filemap *m, uint32_t pgoff, uintptr_t phys, int *
     if (held && dshare_stored(ds, pgoff)) {
         vfs_node_untry(&m->file);
         writeback_kick_mapped(); /* the flusher writes it; a later scan takes it */
+        mem_reclaim_busy();
         return RMAP_BUSY;
     }
     bits = lru_shadow_bits(phys);
@@ -3157,6 +3189,7 @@ static uint32_t idle_pages(struct filemap *m, int fresh, uint32_t want, uint32_t
             ds->idle_found = 1;
             if (dshare_stored(ds, page)) {
                 writeback_kick_mapped();
+                mem_reclaim_busy();
             } else if (!frame_pinned(phys) && !mem_frame_protected(phys)) {
                 freed += (uint32_t)disk_give(m, page, phys, lru_shadow_bits(phys));
             }

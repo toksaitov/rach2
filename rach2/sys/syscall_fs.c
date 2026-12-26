@@ -1185,6 +1185,7 @@ static int32_t file_write(fd_entry_t *entry, const char __user *buf, uint32_t co
     file_unlock(&state.file, state.own);
     fd_ofd_unlock(ofd);
     if (written > 0) {
+        filemap_write_rest(ofd->vmnt, ofd->ino);
         desc_told(ofd, IN_MODIFY);
     }
     return (int32_t)write_synced(entry, written, &state);
@@ -18931,6 +18932,7 @@ static long iov_file_write(fd_entry_t *entry, uintptr_t addr, int count, long lo
     file_unlock(&state.file, state.own);
     fd_ofd_unlock(ofd);
     if (rc > 0) {
+        filemap_write_rest(ofd->vmnt, ofd->ino);
         desc_told(ofd, IN_MODIFY);
     }
     rc = write_synced(entry, rc, &state);

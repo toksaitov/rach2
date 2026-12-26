@@ -429,6 +429,14 @@ int mem_frame_protected(uintptr_t phys);
 int mem_reclaim_group(void);
 
 /**
+ * Note that the calling thread's reclaim passed over a page that a short wait
+ * gives: one of a file whose lock somebody holds, which reclaim only tries, or
+ * one that the flusher has been asked to write. A turn of kswapd that found
+ * nothing else rests and looks again before it gives up. Any context.
+ */
+void mem_reclaim_busy(void);
+
+/**
  * Whether the free frames and every page reclaim could give back come to
  * less than the high watermark, which no reclaim then reaches, as Linux's
  * file_is_tiny finds the file pages too few to reclaim from

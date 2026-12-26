@@ -119,6 +119,11 @@ static struct spinlock oom_spaces_lock = SPINLOCK_INIT_NAMED("oom_spaces");
  * since its scans pass over the frames of every other group. */
 #define GROUP_PASSES 8u
 
+/* The ticks in a row that a turn of kswapd rests for pages that a short wait
+ * gives (`mem_reclaim_busy`), a tenth of a second, Linux's
+ * VMSCAN_THROTTLE_WRITEBACK. */
+#define KSWAPD_BUSY_RESTS (TICK_HZ / 10u)
+
 /* How long a direct reclaim that got nothing waits for kswapd's progress,
  * a tick, as Linux's VMSCAN_THROTTLE_NOPROGRESS waits a jiffy; and how long
  * a caller of `mem_reclaim`, whose allocation failed, waits for kswapd's
@@ -347,6 +352,11 @@ static struct mem_low_state boot_low;
 static struct mem_low_state *low_state(void)
 {
     return current_proc ? &current_proc->reclaim_low : &boot_low;
+}
+
+void mem_reclaim_busy(void)
+{
+    low_state()->busy++;
 }
 
 /* The working set read back as kswapd, which alone reads its own, and as
@@ -1419,6 +1429,7 @@ static uint32_t reclaim_batch(uint32_t want, struct reclaim_ask *a)
     got = reclaim_batch_round(low, want, a);
     saved.epoch = low->epoch;
     saved.scanned = low->scanned;
+    saved.busy = low->busy;
     *low = saved;
     return got;
 }
@@ -1583,8 +1594,13 @@ static void batch_count(int is_kswapd, uint32_t freed, uint64_t scanned)
  * a batch gives frames again. A batch that gave nothing while pages wait
  * for the swap writer waits for its next run instead (Linux's
  * VMSCAN_THROTTLE_WRITEBACK) and counts toward no depth, since the frames
- * come back once written. The end of the reclaim takes the snapshot of the
- * working set read back (`lru_snapshot_refaults`).
+ * come back once written. A turn that has looked at everything and passed over
+ * pages that a short wait gives, those of a file whose lock somebody held or of
+ * one still to be written (`mem_reclaim_busy`), rests a tick and looks again,
+ * KSWAPD_BUSY_RESTS times in a row at the most: with nothing else to take, a
+ * large write beside a program short of memory made turn after turn fail while
+ * the file's clean pages stood. The end of the reclaim takes the snapshot of
+ * the working set read back (`lru_snapshot_refaults`).
  *
  * The calling process is marked as reclaiming meanwhile, so that the
  * requests a writeback needs come from the reserve even when the caller
@@ -1600,6 +1616,7 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
     struct reclaim_depth depth;
     struct reclaim_ask ask;
     int deep = 0;
+    uint32_t busy = 0, rests = 0;
     uint64_t start;
 
     psi_memstall_enter(&pflags);
@@ -1625,16 +1642,24 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
             if (swap_writeback_wait()) {
                 continue;
             }
+            if (deep && reclaim_depth_reached(&depth)) {
+                if (low_state()->busy == busy || rests == KSWAPD_BUSY_RESTS) {
+                    break;
+                }
+                rests++;
+                deep = 0;
+                mem_reclaim_turn();
+            }
             if (!deep) {
+                busy = low_state()->busy;
                 reclaim_depth(&depth);
                 deep = 1;
-            } else if (reclaim_depth_reached(&depth)) {
-                break;
             }
             sched_give_way();
             continue;
         }
         ask.equal = 0;
+        rests = 0;
         got += freed;
         if (is_kswapd) {
             kswapd_progress++;

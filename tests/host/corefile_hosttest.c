@@ -2305,6 +2305,13 @@ void filemap_disk_written(const struct vfs_mount *mnt, uint64_t ino, uint64_t of
     (void)len;
 }
 
+/** No file is mapped, so that no write rests for reclaim. */
+void filemap_write_rest(const struct vfs_mount *mnt, uint64_t ino)
+{
+    (void)mnt;
+    (void)ino;
+}
+
 /** No row's file has a shared mapping: 0. */
 int filemap_disk_mapped(const struct vfs_mount *mnt, uint64_t ino)
 {

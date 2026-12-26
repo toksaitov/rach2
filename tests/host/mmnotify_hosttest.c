@@ -42,7 +42,8 @@
  * turn of
  * kswapd that gets nothing goes on until their walk has come round: past a run
  * of locked pages to the clean ones behind it, with a share that comes to
- * nothing too, and no longer when a file's lock is held. Two faults of one
+ * nothing too; and while a file's lock is held it looks again each tick for a
+ * tenth of a second. Two faults of one
  * page interleaved across a file's fill, which lets the regions' lock go, map
  * it once, and a device's page taken back during the device's call is asked
  * for again. The first fault of an object that asks it maps its whole region,
@@ -215,11 +216,14 @@ static int swap_on;
 static uint32_t file_share = LRU_SHARE_ONE / 2u;
 static uint32_t unmapped_asked;
 
+static uint64_t model_ticks;
+
 /* The table that the walk of unmapped pages goes over: a run of locked pages
  * and the clean ones behind it, which are frames the walk gives back; whether
- * the file's lock is held; the entry the walk is at and its passes. */
+ * the file's lock is held, and the ticks after which it is let go, 0 for never;
+ * the entry the walk is at, its passes and the ticks waited for the lock. */
 static struct {
-    uint32_t locked, clean, at, passes;
+    uint32_t locked, clean, at, passes, unlock_after, turns;
     uintptr_t *frames;
     int held;
 } walk;
@@ -247,6 +251,7 @@ uint32_t filemap_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *ende
     unmapped_asked = want;
     walk.passes++;
     if (walk.held) {
+        mem_reclaim_busy();
         looks = 1;
         walk.at = walk.locked + walk.clean;
     }
@@ -368,12 +373,18 @@ int wq_wait_event_killable(wait_queue_t *wq, wq_cond_fn cond, void *arg, const c
     return 0;
 }
 
-/** No wait: the model runs one thread, so a shrinker has no other user. */
+/** No wait: the model runs one thread, so a shrinker has no other user; but for
+ * reclaim's wait for the lock of `walk`'s file, during which a tick passes and
+ * the lock may be let go. */
 int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 {
     (void)wq;
     if (!cond(arg)) {
-        __builtin_trap();
+        model_ticks++;
+        if (!walk.held || !cond(arg)) {
+            __builtin_trap();
+        }
+        walk.held = ++walk.turns != walk.unlock_after;
     }
     return 0;
 }
@@ -437,8 +448,6 @@ unsigned long mmu_user_table_pages(const page_dir_t *dir)
 }
 
 /* The time in ticks, which the reap's rows move. */
-static uint64_t model_ticks;
-
 /** The model's time. */
 uint64_t tick_count(void)
 {
@@ -811,8 +820,9 @@ static uint32_t anon_scan(struct mem_shrinker *s, struct mem_shrink_control *sc)
 }
 
 /** One turn of kswapd over a table of `locked` locked pages and, behind them,
- * `clean` of the `n` frames of `taken`, the file's lock held with `held`: the
- * frames it gave back, with the passes of the walk in `walk`. */
+ * `clean` of the `n` frames of `taken`, the file's lock held with `held`, for
+ * that many ticks when it is above 1: the frames it gave back, with the passes
+ * of the walk and the ticks waited in `walk`. */
 static uint32_t kswapd_turn(uint32_t locked, uint32_t clean, uintptr_t *taken, uint32_t n, int held)
 {
     process_t *p = current_proc;
@@ -821,7 +831,8 @@ static uint32_t kswapd_turn(uint32_t locked, uint32_t clean, uintptr_t *taken, u
     walk.locked = locked;
     walk.clean = clean;
     walk.frames = taken + n - clean;
-    walk.held = held;
+    walk.held = held != 0;
+    walk.unlock_after = held > 1 ? (uint32_t)held : 0u;
     held_files = locked + clean;
     current_proc = kswapd_proc;
     kswapd_ran = 0;
@@ -872,8 +883,12 @@ static void kswapd_rows(void)
     n += drain(taken + n, FRAMES - n);
     check(kswapd_turn(LOCKED, 0, taken, n, 0) == 0 && walk.passes == 32,
           "with none behind it the turn ends once the walk has come round");
-    check(kswapd_turn(LOCKED, 1, taken, n, 1) == 0 && walk.passes == 3,
-          "and after a few passes over a file whose lock is held");
+    check(kswapd_turn(LOCKED, 1, taken, n, 1) == 0 && walk.turns == TICK_HZ / 10u,
+          "and after a tenth of a second over a file whose lock stays held");
+    want = (uint32_t)(mem_wmark_high() - frame_free_count());
+    got = kswapd_turn(0, want, taken, n, 3);
+    n -= got;
+    check(got == want && walk.turns == 3, "whose pages it takes once the lock is let go");
     kswapd_proc = NULL;
     mem_start();
     irq_on = 0;

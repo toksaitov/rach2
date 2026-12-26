@@ -181,6 +181,18 @@ int filemap_reclaim(uintptr_t phys, int *freed);
  */
 uint32_t filemap_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *ended, int *same);
 
+/**
+ * Rest for two ticks at the end of a write(2) of the file `ino` of `mnt`, with
+ * every lock of the write let go, when reclaim has found the file's lock held:
+ * reclaim never waits for that lock, and a program that writes a file with one
+ * large call after another lets it go for an instant between two, so that the
+ * file's pages in memory could not be given back while it wrote. Linux's
+ * reclaim takes a folio's own lock alone. Nothing for a file that no program
+ * maps, for one whose last rest ended less than two ticks before, or for a
+ * caller that holds a file's lock. Sleeps.
+ */
+void filemap_write_rest(const struct vfs_mount *mnt, uint64_t ino);
+
 /** Whether the file `ino` of `mnt` has resident pages for any private or
  * shared mapping, a page that a fault of one reads now, or dirty pages its
  * last mapping left, which descriptor writes must update and fsync writes

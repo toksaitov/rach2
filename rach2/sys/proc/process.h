@@ -225,6 +225,8 @@ struct mem_low_state {
     int override;     /* the unprotected pass found too little */
     uint32_t epoch;   /* `low_epoch` (pressure.c) as `scanned` began */
     uint64_t scanned; /* entries its short rounds were let look at since */
+    uint32_t busy;    /* pages its scans passed over that a short wait gives,
+                       * since boot (`mem_reclaim_busy`) */
 };
 
 /* A record on a wait queue: one is in every process record, for the one
