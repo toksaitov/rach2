@@ -1354,13 +1354,6 @@ int filecache_keeps_type(const struct vfs_mount *mnt)
     return 0;
 }
 
-/** Nothing is cached to forget. */
-void filecache_forget_ino(const struct vfs_mount *mnt, uint64_t ino)
-{
-    (void)mnt;
-    (void)ino;
-}
-
 /** Require a live open handle before truncation. */
 int vfs_truncate(struct vfs_mount *mnt, void *at, uint64_t size, int stamp_times)
 {

@@ -35,8 +35,10 @@ int filecache_read_node(struct vfs_mount *mnt, void *node, uint32_t pgoff, void 
  * (`filecache_marked`). The frame stays the cache's too, so
  * its holder changes it only as a write or a truncation of the file changes
  * the file, which then drops the pages it changed from the cache
- * (`filecache_changed`). One look at the file serves the whole range.
- * Returns the frames lent, a bit each.
+ * (`filecache_changed`), or by a shared mapping's stores, while its table has
+ * the page for whoever reads the file (`filemap_read_resident`) and until their
+ * write-back, which is such a write. One look at the file serves the whole
+ * range. Returns the frames lent, a bit each.
  */
 uint32_t filecache_lend(const struct fd_entry *e, uint32_t first, uint32_t count, uintptr_t *phys,
                         uint32_t refs);
@@ -231,11 +233,6 @@ void filecache_before(struct vfs_mount *mnt, void *node, struct filecache_was *w
  */
 void filecache_changed(struct vfs_mount *mnt, void *node, const struct filecache_was *was,
                        uint64_t from, uint64_t to);
-
-/** Drop every page of the file numbered `ino` on `mnt`, as
- * `filecache_forget` does, without asking the file system. May reschedule
- * between batches. */
-void filecache_forget_ino(const struct vfs_mount *mnt, uint64_t ino);
 
 /** Drop every page of the files of `mnt` after the VFS sets VFS_UNMOUNTING
  * and drains its users. May reschedule between batches. */

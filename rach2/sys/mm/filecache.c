@@ -12,22 +12,23 @@
  * file, and keep its others, an allocation and a change of size every page of
  * the file, and an unmount every page of its files; each counts as a change of
  * the file, and a page read while a change of its file ran is not kept, since
- * the read may have seen part of it. A private mapping gets a copy of a cached
- * page. The pages in memory of a disk file that no shared mapping through a
- * writable descriptor maps share the cache's frame, as Linux's page cache gives
- * read(2) and every mapping one folio: the file's pages change only as a write
- * or a truncation changes the file, which drops the pages it changed here
- * after, and such a mapping, whose stores reach the pages before the file,
- * drops them when it is made. Each file that has pages has a record that lists
- * them and holds the size and the modification time they were read at, which a
- * write or a truncation moves to the file's new ones once it has dropped the
- * pages it changed, so a change drops that file's pages without a search of
- * every other file's. The frames are the machine's free memory: the cache takes
- * a new one while the free count is at the high watermark or above and its
- * records fit in an eighth of the heap, and past either uses the frame of its
- * least recently used page, as Linux's page cache fills what the watermarks
- * leave; kswapd and reclaim take frames back, the least recently used first,
- * when the free count falls below the low watermark (`mem_reclaim`).
+ * the read may have seen part of it. The pages in memory of a mapped disk file
+ * share the cache's frames, as Linux's page cache gives read(2) and every
+ * mapping one folio. Such a frame changes as a write or a truncation changes
+ * the file, which drops the pages it changed here after, or by the stores of a
+ * shared mapping, which reach it before the file: whoever reads such a file
+ * looks among the mappings' pages first (`filemap_read_resident`), and the
+ * write-back of the stores is a write. Each file that has pages has a record
+ * that lists them and holds the size and the modification time they were read
+ * at, which a write or a truncation moves to the file's new ones once it has
+ * dropped the pages it changed, so a change drops that file's pages without a
+ * search of every other file's. The frames are the machine's free memory: the
+ * cache takes a new one while the free count is at the high watermark or above
+ * and its records fit in an eighth of the heap, and past either uses the frame
+ * of its least recently used page, as Linux's page cache fills what the
+ * watermarks leave; kswapd and reclaim take frames back, the least recently
+ * used first, when the free count falls below the low watermark
+ * (`mem_reclaim`).
  *
  * The table of the pages and the table of the files each have a list for
  * every four to eight frames the machine has, a power of two set at boot, so
@@ -2200,24 +2201,6 @@ void filecache_changed(struct vfs_mount *mnt, void *node, const struct filecache
     if (file) {
         file->size = f.size;
         file->mtime = f.mtime;
-    }
-    spin_unlock_irqrestore(&fc_lock, flags);
-}
-
-void filecache_forget_ino(const struct vfs_mount *mnt, uint64_t ino)
-{
-    struct fc_inode *file;
-    uint32_t steps = 0, flags;
-
-    if (!buckets) {
-        return;
-    }
-    mnt = vfs_mount_base(mnt);
-    flags = spin_lock_irqsave(&fc_lock);
-    (*fc_changes(mnt, ino))++;
-    file = pages ? fc_find(mnt, ino) : NULL;
-    if (file) {
-        fc_drop_file(file, &steps, &flags);
     }
     spin_unlock_irqrestore(&fc_lock, flags);
 }

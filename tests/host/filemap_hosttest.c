@@ -1072,13 +1072,6 @@ int filecache_keeps_type(const struct vfs_mount *mnt)
     return 0;
 }
 
-/** Nothing is cached to forget. */
-void filecache_forget_ino(const struct vfs_mount *mnt, uint64_t ino)
-{
-    (void)mnt;
-    (void)ino;
-}
-
 /* ---- what no row reaches ---- */
 
 /** Not reached. */
@@ -2084,13 +2077,11 @@ static int fault_cut(void)
 /* The mapping whose file `fault_stored` marks. */
 static struct vm_file *fault_file;
 
-/** A writable shared mapping is made of the file while its page is read, and
- * the cache's pages of it go. */
+/** A writable shared mapping is made of the file while its page is read. */
 static int fault_stored(void)
 {
     ((struct filemap *)fault_file)->ds->stores = 1;
-    model_cached = 0;
-    return 1;
+    return fault_reads();
 }
 
 /** Fault page 1 of `f` with nothing in memory, the cache's read doing
@@ -2163,9 +2154,8 @@ static void fault_read_rows(struct vm_file *f, struct dshare *ds)
           "and so does a fault that may not sleep");
     may_sleep = 1;
     fault_file = f;
-    cache_stores = 0;
-    check(fault_once(f, fault_stored, &phys) == 1 && reads == 1 && cache_stores == 1,
-          "a file that got a writable shared mapping meanwhile is read into a frame of its own");
+    check(fault_once(f, fault_stored, &phys) == 1 && reads == 0 && phys == MODEL_FRAME,
+          "a file that got a writable shared mapping meanwhile has the cache's frame all the same");
     ds->stores = 0;
 }
 
@@ -2409,7 +2399,6 @@ static void other_maps(void)
 {
     other_locks();
     read_map->ds->stores = 1;
-    model_epoch++;
     vfs_node_unlock(&read_map->file);
 }
 
@@ -2576,8 +2565,13 @@ static void unlocked_store_rows(void)
     check(read_once(0, stored_and_gone, &phys) == 1 && read_again(2, 0x77),
           "a page stored into, written back and reclaimed during a read of it is read again");
     check(read_once(1, look_on, &phys) == 1 && read_again(1, 0x5a) && met_notes && met_try &&
-              cache_stores == 1 && cache_keeps == 0 && cache_faults == 0,
-          "a page of such a file is read with the lock let go, and the cache gets a copy");
+              cache_keeps == 1 && cache_faults == 1,
+          "a page of such a file is read with the lock let go, and the cache keeps its frame");
+    model_page = MODEL_OTHER;
+    model_cached = 1;
+    check(read_map->vf.share(&read_map->vf, 0, &phys, 0) == 0 && phys == MODEL_OTHER,
+          "a page in memory, which may hold stores, goes before the cache's frame of it");
+    model_cached = 0;
 }
 
 /* ---- a fault's read of a run of pages into frames of its own ---- */
@@ -2853,33 +2847,6 @@ static void run_failure_rows(void)
           "a fault waits for the answers that come after the call");
 }
 
-/** The runs of a file that a writable shared mapping stores into, whose pages
- * are not the cache's frames. */
-static void run_store_rows(void)
-{
-    uintptr_t phys;
-
-    run_file(MANY_PAGES, 0, 0);
-    check(run_once(RUN_PAGE, run_maps, &phys) == 1 && run_has(4, 36, MANY_PAGES, phys) &&
-              cache_stores == 0,
-          "a run that a writable shared mapping came upon gives the cache no frame");
-    run_file(MANY_PAGES, 0, 0);
-    check(run_once(RUN_PAGE, NULL, &phys) == 1 && run_was(4, 36) && cache_faults == 0 &&
-              cache_stores == 0 && run_has(4, 36, MANY_PAGES, phys),
-          "a file stored into is read so too, with no copy for the cache while memory is short");
-    run_file(MANY_PAGES, 0, 0);
-    model_free = 1000;
-    check(run_once(RUN_PAGE, NULL, &phys) == 1 && run_was(4, 36) && cache_faults == 0 &&
-              cache_stores == 32 && cache_keeps == 0 && run_has(4, 36, MANY_PAGES, phys),
-          "and with copies while it is not");
-    run_file(MANY_PAGES, 0, 0);
-    cache_has = 1u << RUN_PAGE;
-    check(run_once(RUN_PAGE, NULL, &phys) == 1 && runs == 0 && reads == 1,
-          "a page the cache has a copy of is not read with a run");
-    cache_has = 0;
-    read_map->ds->stores = 0;
-}
-
 /** Whether the last window a fault had the cache read is the `count` pages from
  * `start`, without those of `have`, with `mark` marked. */
 static int window_is(const struct filecache_window *w, uint32_t start, uint32_t count,
@@ -2899,6 +2866,24 @@ static int window_was(uint32_t prot, uint32_t start, uint32_t count, uint32_t ha
     (void)run_once(RUN_PAGE, NULL, &phys);
     region_prot = 0;
     return cache_faults == 1 && window_is(&fault_was, start, count, have, mark);
+}
+
+/** The runs of a file that a writable shared mapping stores into. */
+static void run_store_rows(void)
+{
+    uintptr_t phys;
+
+    run_file(MANY_PAGES, 0, 0);
+    check(run_once(RUN_PAGE, run_maps, &phys) == 1 && run_has(4, 36, MANY_PAGES, phys) &&
+              cache_keeps == 32,
+          "a run that a writable shared mapping came upon gives the cache its frames");
+    run_file(MANY_PAGES, 0, 0);
+    check(run_once(RUN_PAGE, NULL, &phys) == 1 && run_was(4, 36) && cache_faults == 1 &&
+              cache_keeps == 32 && run_has(4, 36, MANY_PAGES, phys),
+          "and so does one of a file stored into, which the cache was asked for first");
+    run_file(MANY_PAGES, 0, 0);
+    check(window_was(0, 4, 32, 0, 28), "with the window and the mark of any other");
+    read_map->ds->stores = 0;
 }
 
 /** The window a fault that finds its page absent has the cache read, by what is
@@ -2985,7 +2970,8 @@ static void ahead_rows(void)
     check(ahead_once(8, 0) == 0 && model_mark == 8, "nor by a thread that may not wait");
     cpu_table[0].current->file_locks = 0;
     read_map->ds->stores = 1;
-    check(ahead_once(8, 0) == 0, "nor for a file stored into");
+    check(ahead_once(8, 0) == 1 && window_is(&ahead_was, 12, 32, 0, 12),
+          "a file stored into has its next window started too");
     read_map->ds->stores = 0;
     model_mark = FILECACHE_NO_MARK;
 }
@@ -3076,9 +3062,9 @@ static void unlocked_rows(void)
     unlocked_not_rows();
     unlocked_failure_rows();
     check(
-        read_once(1, other_maps, &phys) == 1 && read_again(1, 0x5a) && cache_stores == 1 &&
-            cache_keeps == 0 && given_epoch == model_epoch - 1u,
-        "a page read while a writable shared mapping is made has a frame that is not the cache's");
+        read_once(1, other_maps, &phys) == 1 && read_again(1, 0x5a) && cache_keeps == 1 &&
+            given_epoch == model_epoch,
+        "a page read while a writable shared mapping is made is the cache's frame like any other");
     read_map->ds->stores = 0;
     run_rows();
     s = filemap_disk_shared(&e);
