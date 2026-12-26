@@ -270,20 +270,27 @@ struct netdev *netif_ns_lo_new(const struct netns *ns)
 }
 
 /** Bring the namespace's `lo` up or down, as netdev.h says. */
-void netif_ns_lo_set_up(struct netdev *nd, int up)
+int netif_ns_lo_set_up(struct netdev *nd, int up)
 {
     uint32_t flags = net_lock();
+    int wants6 = up && !nd6_disabled(nd) && !netdev_addr6_of(nd, ip6_loopback);
+    int rc = wants6 ? netconf_room6(nd) : 0;
 
+    if (rc != 0) {
+        net_unlock(flags);
+        return rc;
+    }
     nd->up = up;
     if (up && nd->ip == 0) {
         nd->ip = 0x7F000001u;
         nd->mask = 0xFF000000u;
     }
-    if (up && !nd6_disabled(nd) && !netdev_addr6_of(nd, ip6_loopback)) {
+    if (wants6) {
         (void)netconf_add_address6(nd, ip6_loopback, 128, NETDEV_A6_PERMANENT,
                                    NETDEV_LIFETIME_FOREVER, NETDEV_LIFETIME_FOREVER);
     }
     net_unlock(flags);
+    return 0;
 }
 
 int net_admin(void)
@@ -417,15 +424,15 @@ static int32_t loopback_set(uint32_t request, const uint8_t *ifr, const struct n
     return request == SIOCSIFFLAGS && (ifr[IFREQ_UNION] & IFF_UP) ? 0 : -EOPNOTSUPP;
 }
 
-/** A setter for a network namespace's `lo`: up or down, or 127.0.0.1 and
- * 255.0.0.0, its only address and mask; anything else is EOPNOTSUPP. */
+/** A setter for a network namespace's `lo`: up or down, with the error of
+ * `netif_ns_lo_set_up`, or 127.0.0.1 and 255.0.0.0, its only address and mask;
+ * anything else is EOPNOTSUPP. */
 static int32_t ns_loopback_set(uint32_t request, const uint8_t *ifr, struct netdev *nd)
 {
     uint32_t v = be32(ifr + IFREQ_SA_ADDR);
 
     if (request == SIOCSIFFLAGS) {
-        netif_ns_lo_set_up(nd, (ifr[IFREQ_UNION] & IFF_UP) != 0);
-        return 0;
+        return netif_ns_lo_set_up(nd, (ifr[IFREQ_UNION] & IFF_UP) != 0);
     }
     if (request == SIOCSIFADDR && v == 0x7F000001u) {
         uint32_t flags = net_lock();

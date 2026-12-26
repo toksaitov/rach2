@@ -3010,7 +3010,7 @@ static int32_t link_set_apply(const uint8_t *req, struct netdev *nd, const struc
         int up = (get32(req + NLMSG_HDRLEN + 8) & IFF_UP) != 0;
 
         if (ns_lo(nd)) {
-            netif_ns_lo_set_up(nd, up);
+            rc = netif_ns_lo_set_up(nd, up);
         } else {
             rc = netconf_set_up(nd, up);
         }
@@ -3032,7 +3032,7 @@ static int32_t link_up_asked(const uint8_t *req, struct netdev *nd)
     if (!(get32(req + NLMSG_HDRLEN + 8) & IFF_UP)) {
         return nd == netdev_loopback() ? -EOPNOTSUPP : 0;
     }
-    return nd->loopback || nd6_disabled(nd) ? 0 : netconf_room6(nd);
+    return nd == netdev_loopback() || nd6_disabled(nd) ? 0 : netconf_room6(nd);
 }
 
 /** RTM_NEWLINK and RTM_SETLINK: first a move to the network namespace of

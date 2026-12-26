@@ -513,10 +513,11 @@ uint32_t netdev_source(const struct netdev *nd, uint32_t hop, int scope)
 }
 
 /** Model netif_ns_lo_set_up with no addresses, routes or sockets. */
-void netif_ns_lo_set_up(struct netdev *nd, int up)
+int netif_ns_lo_set_up(struct netdev *nd, int up)
 {
     (void)nd;
     (void)up;
+    return 0;
 }
 
 /** Model socket_snapshot with no addresses, routes or sockets. */

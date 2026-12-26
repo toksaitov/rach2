@@ -606,8 +606,9 @@ struct netdev *netif_lo_of(const struct netns *ns);
 
 /** Bring the namespace `lo` `nd` up or down. Up gives it 127.0.0.1/8 when it
  * has no IPv4 address and ::1 when IPv6 is not disabled on it
- * (`nd6_disabled`), as Linux's inetdev and addrconf do; down keeps both. */
-void netif_ns_lo_set_up(struct netdev *nd, int up);
+ * (`nd6_disabled`), as Linux's inetdev and addrconf do; down keeps both. 0, or
+ * `netconf_room6`'s error with nothing changed. */
+int netif_ns_lo_set_up(struct netdev *nd, int up);
 
 /** Whether the caller may change its network namespace's interfaces: it
  * holds CAP_NET_ADMIN in the user namespace that owns it. */
