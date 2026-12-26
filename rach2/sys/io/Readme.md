@@ -117,6 +117,7 @@ A device is known by the node it was opened through (`inotify_desc_file`), in `/
 * Five backings report `POLLPRI`: a TCP socket with urgent data; a table of mounts in `/proc` (`/proc/mounts`, `/proc/PID/mounts` and `/proc/PID/mountinfo`) once its namespace's mounts change, as Linux's mounts_poll does; `/dev/kmsg` when the kernel log has passed its reader; a pseudoterminal master in packet mode with status pending; and a V4L2 device once it is gone. On any other file a wait for `POLLPRI` alone ends only at its timeout or a signal.
 * A node of `/proc` or `/sys` can be watched with inotify and reports nothing.
 * On the KRFFS boot root, `mqueue` and cgroup2 the watches of a removed file end at the removal, where Linux waits for the last close: on the first the next file of the name has the same number, and a queue or a group may outlive the mount that its watch is known by.
+* A program that `execve` refuses because it is open for writing (`ETXTBSY`) is not told of, where Linux tells of an open and a close, since the refusal comes before the call keeps the file.
 * A directory that was opened while no watch was on its file system, and removed since, is told of to its own watches alone, since nothing keeps the name it had.
 
 ## Tests
