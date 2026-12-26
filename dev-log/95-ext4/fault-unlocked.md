@@ -206,7 +206,7 @@ On the testing PC, on 2026-12-26, in guests with everything in memory. Each row 
 
 44e44e1c70 is 4e38a9e163 rebased onto the milestone's branch, on `later/fault-unlocked-2`. f4ae89a638 adds #7196's repairs of reclaim, and cd550cbec2, on `later/fault-unlocked-3`, is all of it on the milestone's branch with the two repairs above. df818a7ce6 is 96f860f2e8 before its rebase.
 
-One thing is not explained. In the suite's cases on i686 a whole guest stood still now and then, keys, stick and network alike, mostly for 0.5 to 2 s and once for 4.9 s. The long ones came after the kill, up to a minute later, with 118 MB free or more, when reclaim does not run. They come without the third repair too: 1.4 and 1.3 s in two of three guests that ran beside three with it. The host's own threads were never more than 0.2 s late meanwhile.
+One thing is not explained. In the suite's cases on i686 a whole guest stood still now and then, keys, stick and network alike, mostly for 0.5 to 2 s and once for 4.9 s. All of more than a second but one, of 1.6 s, came after the kill, up to a minute later, with 118 MB free or more, when reclaim does not run. They come without the third repair too: 1.4 and 1.3 s in two of three guests that ran beside three with it, whose longest was 0.7 s. A program on the host that slept 10 ms at a time beside these six was never more than 0.2 s late.
 
 One order of locks was wrong on the way and was found by reading, not by a run: the rule of full swap woke kswapd under the rules' lock, while a unit is judged with that lock taken under the groups' lock, which a wake takes too (c37521857b).
 
