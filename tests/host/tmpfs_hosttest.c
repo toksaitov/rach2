@@ -356,6 +356,13 @@ uintptr_t alloc_user_frame(void)
     return 0;
 }
 
+/** A frame for a page read back from swap, as any other. */
+uintptr_t alloc_swapin_frame(int group)
+{
+    (void)group;
+    return alloc_user_frame();
+}
+
 /** Drop a reference to the frame at `phys`. */
 void free_frame(uintptr_t phys)
 {

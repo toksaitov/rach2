@@ -26,6 +26,12 @@
  * programs map when the one whose entry reclaim could not take ends before
  * the batch's flush, and one that it still maps stays in the cache.
  *
+ * Further rows give the page a memory group. Its slot is charged to the group
+ * from the moment the page has it until its entry goes, whoever holds the frame
+ * by then; a group at its memory.swap.max keeps its page mapped, with no slot
+ * taken; and a page that the pool refuses is one of the group's on its way to
+ * the area, and of no other's.
+ *
  * Returns 0 when every row passes, 1 otherwise.
  */
 #include "mm/swap.c"
@@ -37,6 +43,7 @@ extern void (*host_spin_hook)(struct spinlock *lock); /* before a take (spinlock
 #define PAGE   5u  /* the one that holds the page */
 #define PHYS   ((uintptr_t)PAGE * PAGE_SIZE)
 #define SLOTS  8u /* the area's, the header among them */
+#define GROUP  7  /* the memory group of the rows that have one */
 
 /* The kernel calls no row reaches. */
 #define UNREACHED __builtin_trap()
@@ -49,6 +56,7 @@ size_t _frames_number = FRAMES;
 static int failures;
 static uint32_t refs[FRAMES];
 static uint16_t map[SLOTS];
+static uint16_t groups[SLOTS];
 static int entry;       /* the page's entry maps it */
 static int kept;        /* a second entry maps it, which reclaim cannot take */
 static int batched;     /* reclaim has an unmap batch open */
@@ -57,6 +65,11 @@ static int flush_goes;  /* or as the flush's settling wakes the faults that wait
 static swap_slot_t out; /* the slot the page's entry names, or 0 */
 static int given;       /* another program was given the freed frame */
 static int anon;        /* the frame's mark as an anonymous page */
+static int group;       /* the memory group the frame is charged to */
+static int charged;     /* the slots charged to GROUP */
+static int at_limit;    /* GROUP is at its memory.swap.max */
+static int refusals;    /* the pages it was refused a slot for */
+static int pool_full;   /* the pool takes no page */
 
 /** Report `what` as failed unless `ok`. */
 static void check(int ok, const char *what)
@@ -99,6 +112,52 @@ int paging_frame_anon(uintptr_t phys)
 {
     (void)phys;
     return anon;
+}
+
+/* ---- the memory controller ---- */
+
+int paging_frame_group(uintptr_t phys)
+{
+    (void)phys;
+    return group;
+}
+
+int mem_swap_charge(int id)
+{
+    if (id == GROUP && at_limit) {
+        return -1;
+    }
+    charged += id == GROUP;
+    return 0;
+}
+
+void mem_swap_uncharge(int id)
+{
+    charged -= id == GROUP;
+}
+
+void mem_swap_refused(int id, int limit)
+{
+    refusals += id == GROUP && limit;
+}
+
+void mem_swap_count(int id, int what, int32_t n)
+{
+    (void)id;
+    (void)what;
+    (void)n;
+}
+
+/** Whether `id` is the group `*arg`, for `swap_pending_in`. */
+static int is_group(int id, const void *arg)
+{
+    return id == *(const int *)arg;
+}
+
+/** Whether a page of `id` is on its way to the area. */
+static int pending(int id)
+{
+    return swap_pending_in(is_group, &id);
 }
 
 /* ---- the page's owner, and the program given its frame ---- */
@@ -228,7 +287,7 @@ int zswap_store(swap_slot_t s, uintptr_t phys)
 {
     (void)s;
     (void)phys;
-    return 0;
+    return pool_full ? -ENOSPC : 0;
 }
 
 int zswap_holds(swap_slot_t s)
@@ -266,12 +325,18 @@ static void row(void)
     a->inuse = 0;
     a->cursor = 1;
     a->map = map;
+    a->group = groups;
+    k_memset(slots, 0, sizeof(slots));
+    k_memset(state, 0, sizeof(state));
+    buckets[0] = _cached = _ring_head = _ring_count = 0;
     k_memset(map, 0, sizeof(map));
+    k_memset(groups, 0, sizeof(groups));
     map[0] = SWAP_MAP_BAD;
     refs[PAGE] = 1;
     entry = anon = 1;
     out = 0;
     kept = batched = entry_goes = flush_goes = given = 0;
+    group = charged = at_limit = refusals = pool_full = 0;
     host_spin_hook = NULL;
 }
 
@@ -284,6 +349,48 @@ static void check_given(void)
     check(refs[PAGE] == 1, "and the program given its frame keeps its reference");
     check(!swap_cache_has(PHYS) && swap_areas[0].inuse == 0,
           "and the frame is not in the cache and its slot is free");
+}
+
+/** The rows of a page with a memory group. */
+static void group_rows(void)
+{
+    int freed = 0;
+    swap_slot_t s;
+
+    row();
+    group = GROUP;
+    check(swap_reclaim(PHYS, &freed) == RMAP_UNMAPPED && charged == 1,
+          "the slot of a group's page is charged to the group");
+    s = out;
+    group = 0; /* the frame is another's by now */
+    check(swap_fault_group(s) == GROUP, "which a fault on its entry finds");
+    entry_free();
+    check(charged == 0 && swap_fault_group(s) == 0, "until the entry goes, and to none after");
+
+    row();
+    group = GROUP;
+    entry_goes = 1;
+    (void)swap_reclaim(PHYS, &freed);
+    check(charged == 0, "a slot whose entry goes before the frame is settled is charged no more");
+    check_given();
+
+    row();
+    group = GROUP;
+    at_limit = 1;
+    check(swap_reclaim(PHYS, &freed) == RMAP_KEEP && entry && refs[PAGE] == 1,
+          "a page of a group at its memory.swap.max stays mapped");
+    check(!swap_cache_has(PHYS) && swap_areas[0].inuse == 0 && charged == 0,
+          "with no slot taken or charged");
+    check(refusals == 1, "and the refusal is counted for its limit");
+
+    row();
+    group = GROUP;
+    pool_full = 1;
+    freed = 0;
+    check(!pending(GROUP), "a group with no page on its way to the area has none to wait for");
+    check(swap_reclaim(PHYS, &freed) == RMAP_UNMAPPED && freed == 0 && swap_cache_has(PHYS),
+          "a page the pool refuses waits in the cache for the writer");
+    check(pending(GROUP) && !pending(GROUP + 1), "and its group waits with it, but no other");
 }
 
 int main(void)
@@ -346,6 +453,8 @@ int main(void)
     check(swap_unmap_flushed(PHYS, 0) == 0 && refs[PAGE] == 2 && swap_cache_has(PHYS),
           "and stays in the cache while the second program still maps it");
     check(swap_cache_ready(out), "where mincore finds it in memory");
+
+    group_rows();
 
     if (failures) {
         dprintf(2, "swap-hosttest: result: fail: %d rows\n", failures);

@@ -141,6 +141,21 @@ void swap_unmapped(uintptr_t phys)
     (void)phys;
 }
 
+/** The group of a slot an entry names: none. */
+int swap_fault_group(swap_slot_t s)
+{
+    (void)s;
+    return 0;
+}
+
+/** Whether a frame of a group is on its way to an area: none is. */
+int swap_pending_in(int (*in)(int group, const void *arg), const void *arg)
+{
+    (void)in;
+    (void)arg;
+    return 0;
+}
+
 /** Nothing is written: 0 at once. */
 int swap_writeback_wait(void)
 {

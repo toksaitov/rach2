@@ -852,6 +852,13 @@ int mem_charge(uint32_t pages)
     return 0;
 }
 
+/** 0: no group is charged for a page read back from swap. */
+int mem_charge_swapin(int id)
+{
+    (void)id;
+    return 0;
+}
+
 /** 0: no limit refuses a charge. */
 int mem_charge_to(int id, uint32_t pages)
 {

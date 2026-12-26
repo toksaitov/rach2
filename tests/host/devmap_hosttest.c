@@ -768,6 +768,13 @@ int mem_charge(uint32_t pages)
     return 0;
 }
 
+/** 0: no group is charged for a page read back from swap. */
+int mem_charge_swapin(int id)
+{
+    (void)id;
+    return 0;
+}
+
 /** Nothing: no frame has a charge to give back. */
 void mem_uncharge(int id, uint32_t pages)
 {
