@@ -222,7 +222,7 @@ int diskinfo_format(const struct diskinfo *d, char *buf, int cap)
     put(buf, &n, cap, "\nsectors ");
     put_dec(buf, &n, cap, d->sectors);
     put(buf, &n, cap, "\nraw-batch-sectors ");
-    put_dec(buf, &n, cap, (uint64_t)DEVFS_RAW_BATCH_SECTORS);
+    put_dec(buf, &n, cap, (uint64_t)devfs_raw_batch_sectors());
     put(buf, &n, cap, "\nraw-driver-calls ");
     put_dec(buf, &n, cap, devfs_raw_calls());
     put(buf, &n, cap, "\nmbr-signature ");
