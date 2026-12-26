@@ -838,6 +838,15 @@ uint32_t vfs_ino_err_sample(struct vfs_mount *mnt, uint64_t ino)
     return 0;
 }
 
+/** Whether a file has an error that no close has counted, for a truncation to
+ * nothing: none has, since no row records a write-back error. */
+static int ino_err_lost_take(struct vfs_mount *base, uint64_t ino)
+{
+    (void)base;
+    (void)ino;
+    return 0;
+}
+
 /** Capture a file's last name for a walk: the model's one record, counted, and
  * none for a file of a volume, whose description fd.c ends. */
 int vfs_name_capture_at(const struct vfs_ref *parent, const char *leaf, struct walk_seen *seen,
