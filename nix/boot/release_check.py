@@ -1038,8 +1038,9 @@ class RealRelease(Release):
             raise Failed("the configuration did not take the earlier form: " + str(said))
 
     def rebuilds(self, kind):
+        # Lines before the path name what Nix builds to read (nix/repairs).
         said = self.ask("tail -n 1 /etc/nixos/configuration.nix; "
-                        "nix eval --raw -f /etc/nixos/system.nix toplevel.outPath 2>&1", 1200)
+                        "nix eval --raw -f /etc/nixos/system.nix toplevel.outPath 2>&1 | tail -n 1", 1200)
         if said != "# by the administrator\n" + self.path(kind):
             raise Failed("the machine's configuration gives " + str(said))
 
