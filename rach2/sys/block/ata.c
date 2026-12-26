@@ -908,8 +908,9 @@ static int ata_give_up(struct ata_channel *ch, int held)
  * `-EIO`, without the lock, for a drive that never goes idle. `owned` says that
  * the caller owns the channel: no command is in the drive then but one that was
  * given up, so the drive is reset once more and is `silent`, and until a look
- * finds it idle it is not waited for again. Each command to a dead drive took
- * thirty seconds otherwise, and an unmount has many.
+ * finds it idle it is not waited for again. The sync of a KRFFS root goes on
+ * after a write that failed (`pc_sync`), and would wait thirty seconds for a
+ * dead drive at each run of its dirty pages otherwise.
  *
  * The status is read first under the lock, which an idle drive answers
  * at once. A busy one is waited for without the lock, sleeping where the
