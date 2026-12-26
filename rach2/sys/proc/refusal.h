@@ -1,6 +1,7 @@
 /*
  * refusal.h: the end of a system call that was refused memory and that tells
- * its program so by another error than ENOMEM.
+ * its program so by another error than ENOMEM, and the wait of work that cannot
+ * be undone, so that its call cannot run again.
  */
 
 #ifndef REFUSAL_H
@@ -92,6 +93,36 @@ static __inline__ void call_marks_put(const struct call_marks *was)
         current_proc->call_refused = was->refused;
         current_proc->heap_refused = was->heap;
     }
+}
+
+/** Forget what the running thread was refused so far, so that `refusal_wait`
+ * goes by the next request alone. */
+static __inline__ void refusals_forget(void)
+{
+    if (current_proc) {
+        current_proc->call_refused = 0;
+        current_proc->frame_refused = 0;
+        current_proc->heap_refused = 0;
+    }
+}
+
+/**
+ * Whether work that was just refused memory asks again: once it has waited for
+ * reclaim (`mem_call_wait`, whose `since` this is, 0 at first); 0 when nothing
+ * was refused, for a thread that is ending, or after four seconds. For the part
+ * of a call that has changed something and so cannot run again. With no
+ * spinlock held and no lock that reclaim takes. May sleep.
+ */
+static __inline__ int refusal_wait(uint64_t *since)
+{
+    int again;
+
+    if (!current_proc || !current_proc->call_refused) {
+        return 0;
+    }
+    again = mem_call_wait(since) != 0;
+    refusals_forget();
+    return again;
 }
 
 #endif

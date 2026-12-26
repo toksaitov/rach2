@@ -23,6 +23,7 @@
 #include "input.h"
 #include "mouse.h"
 #include "proc/process.h"
+#include "proc/refusal.h"
 #include "proc/sched.h"
 #include "proc/autogroup.h"
 #include "proc/futex.h"
@@ -8129,16 +8130,15 @@ long sys_setresgid(isr_params_t *params)
 }
 
 /** `cred_prepare` for a call that gives no error: a request that was refused
- * memory waits for it here and asks again (`mem_call_wait`). NULL once the wait
+ * memory waits for it here and asks again (`refusal_wait`). NULL once the wait
  * is over in vain. With no lock held. May sleep. */
 static struct cred *cred_prepare_wait(void)
 {
     struct cred *c;
     uint64_t since = 0;
 
-    current_proc->call_refused = 0;
-    while ((c = cred_prepare()) == NULL && current_proc->call_refused && mem_call_wait(&since)) {
-        current_proc->call_refused = 0;
+    refusals_forget();
+    while ((c = cred_prepare()) == NULL && refusal_wait(&since)) {
     }
     return c;
 }
