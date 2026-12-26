@@ -17,6 +17,7 @@ A file named without a directory is in `rach2/sys/proc/`; other paths are from t
 | File | What it has |
 | --- | --- |
 | `process.h`, `process.c` | The thread's record, `struct process`, the list and pid index of records, the list lock and the records' references, per-user counts, active timers and the reparenting of children |
+| `refusal.h` | What a system call refused memory returns when its program is told another error than `ENOMEM`, or when it may not run again |
 | `cred.h`, `cred.c` | A thread's credentials, `struct cred`, and the lists of groups they share |
 | `tgroup.h` | The thread group: what the threads of one process share |
 | `percpu.h` | Each processor's record, `struct percpu`, and `current_proc` |

@@ -1,4 +1,4 @@
-.Dd December 26, 2026
+.Dd December 27, 2026
 .Dt FCNTL 2
 .Os
 .Sh NAME
@@ -614,7 +614,9 @@ changed.
 No free descriptor exists at or above the requested minimum and below
 the limit.
 .It Bq Er ENOLCK
-The kernel heap has no room for a lock.
+No memory was free for a lock, after a wait of four seconds at most for what
+the kernel can take back from its caches.
+No lock has changed.
 .It Bq Er ENOMEM
 .Dv F_SETPIPE_SZ
 found the kernel heap with no room for the new buffer, or

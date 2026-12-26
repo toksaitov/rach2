@@ -1,4 +1,4 @@
-.Dd September 27, 2026
+.Dd December 27, 2026
 .Dt FLOCK 2
 .Os
 .Sh NAME
@@ -101,7 +101,8 @@ A signal ended the wait.
 .Fa operation
 is not one of the three.
 .It Bq Er ENOLCK
-The kernel heap has no room for the lock.
+No memory was free for the lock, after a wait of four seconds at most for
+what the kernel can take back from its caches.
 .It Bq Er EWOULDBLOCK
 .Dv LOCK_NB
 was given and another description's lock conflicts.

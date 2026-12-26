@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 27, 2026
 .Dt NETLINK 7
 .Os
 .Sh NAME
@@ -230,6 +230,25 @@ gives the length of the datagram waiting and leaves it, which is how
 sizes its buffer.
 Each answer repeats the request's sequence number and the socket's port
 id.
+.Pp
+The answer to a request is queued once it is whole, in datagrams of its own.
+A request for which no memory is free waits for what the kernel can take back
+from its caches and runs again, for four seconds at most, and those after it
+in the same call wait with it.
+Then its answer has the error,
+.Er ENOBUFS
+for an address, a route or a rule, and nothing has changed.
+When there is no memory for the answer itself, the call fails with
+.Er ENOMEM :
+the requests before that one are done and answered, a change that it asked
+for is made, and those after it are not looked at.
+On a socket of
+.Dv NETLINK_GENERIC
+or
+.Dv NETLINK_NETFILTER
+a request that is refused memory has
+.Er ENOMEM
+in its answer at once.
 .Pp
 A request's family, the first byte of its body, chooses the tables:
 .Dv AF_INET

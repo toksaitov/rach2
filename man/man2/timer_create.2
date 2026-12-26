@@ -1,4 +1,4 @@
-.Dd November 12, 2026
+.Dd December 27, 2026
 .Dt TIMER_CREATE 2
 .Os
 .Sh NAME
@@ -268,7 +268,8 @@ returns the negative error number itself.
 .Bl -tag -width EINVAL
 .It Er EAGAIN
 The process has 64 timers, deleted ones whose signals still wait among
-them, or the kernel had no memory for another.
+them, or no memory was free for another, after a wait of four seconds at most
+for what the kernel can take back from its caches.
 .It Er EFAULT
 A structure is not in the caller's memory.
 .It Er EINVAL

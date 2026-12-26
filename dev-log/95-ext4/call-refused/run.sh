@@ -1,7 +1,7 @@
 #!/bin/sh
-# run.sh OUT PROG TAG BITS WORDS: one guest with PROG, call or net, as its init
-# on the kernel OUT/k/TAG.BITS, after build.sh; WORDS go on the kernel's line,
-# as c.load=none. It prints the program's lines and any panic, and leaves the
+# run.sh OUT PROG TAG BITS WORDS: one guest with PROG, call, net or other, as
+# its init on the kernel OUT/k/TAG.BITS, after build.sh; WORDS go on the
+# kernel's line, as c.load=none. It prints the program's lines and any panic, and leaves the
 # console in OUT/r/PROG-TAG-BITS-LOAD.log. MEM is the memory in MiB, 128 unless
 # set, and LIMIT the seconds the guest may take.
 set -eu
@@ -24,4 +24,4 @@ python3 "$top/tests/system/guest_limit.py" "${LIMIT:-70}" "$o.stopped" "$q" -nod
     echo "run: $2 on $3, $4: qemu ended $?: $(tail -n 1 "$o.qemu")"
 rm -f "$o.big" "$o.second"
 echo "== $2 on $3, $4: $5"
-tr -d '\r' < "$o.log" | grep -aE '^(NET|CALL) |panic|BUG|lockdep:' || echo "run: no line of the program"
+tr -d '\r' < "$o.log" | grep -aE '^(NET|CALL|OTHER) |panic|BUG|lockdep:' || echo "run: no line of the program"
