@@ -1325,6 +1325,12 @@ void kfree_pages(void *ptr, uint32_t count)
     }
 }
 
+/** The machine's frames, 64 MiB of them, where a raw batch is a mebibyte. */
+size_t frame_total_count(void)
+{
+    return 16384;
+}
+
 /** The kernel log: discarded in a row that publishes a window, and a
  *  failure in any other. */
 void klog(int level, const char *subsystem, const char *format, ...)
