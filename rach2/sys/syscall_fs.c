@@ -9317,11 +9317,11 @@ static int dir_cursor_valid(fd_entry_t *entry, uint32_t target)
 }
 
 /**
- * SEEK_DATA and SEEK_HOLE, `whence` 3 and 4, from `off` in a file of `size`
- * bytes, into `*at`, as Linux answers them for a file system that keeps no
- * map of its holes: the whole file is data, and its one hole is its end.
- * SEEK_DATA lands at `off` and SEEK_HOLE at the end; an `off` below 0 or at
- * or past the end is -ENXIO. Returns 0 or -ENXIO.
+ * SEEK_DATA and SEEK_HOLE, `whence` 3 and 4, from `off` in a directory of
+ * `size` bytes, into `*at`, as Linux answers them for what has no map of its
+ * holes: the whole of it is data, and its one hole is its end. SEEK_DATA lands
+ * at `off` and SEEK_HOLE at the end; an `off` below 0 or at or past the end is
+ * -ENXIO. Returns 0 or -ENXIO.
  */
 static int seek_data_hole(uint64_t size, long long off, int whence, long long *at)
 {
@@ -9330,6 +9330,19 @@ static int seek_data_hole(uint64_t size, long long off, int whence, long long *a
     }
     *at = whence == 3 ? off : (long long)size;
     return 0;
+}
+
+/** SEEK_DATA and SEEK_HOLE, `whence` 3 and 4, from `off` in the file `ofd` is
+ * open on, into `*at`, as its file system answers them (`vfs_seek_extent`): 0,
+ * -ENXIO for an `off` below 0 or where `vfs_seek_extent` gives it, or the file
+ * system's error. The caller holds the description's lock. May sleep. */
+static int seek_file_extent(const struct open_file *ofd, long long off, int whence, long long *at)
+{
+    uint64_t found = 0;
+    int rc = off < 0 ? -ENXIO : vfs_seek_extent(ofd, whence == 4, (uint64_t)off, &found);
+
+    *at = (long long)found;
+    return rc;
 }
 
 /**
@@ -9616,7 +9629,7 @@ static int64_t seek_ops(fd_entry_t *entry, int64_t offset, int whence, uint64_t 
  * the new offset, or a negative errno with the offset unchanged.
  *
  * A file of a mounted type takes SEEK_SET, SEEK_CUR and SEEK_END, the last from
- * the size its getattr gives, and SEEK_DATA and SEEK_HOLE (`seek_data_hole`);
+ * the size its getattr gives, and SEEK_DATA and SEEK_HOLE (`seek_file_extent`);
  * any other whence, and a place before 0, is -EINVAL. The description's lock
  * covers the position and any size read, so a seek through a shared description
  * waits for a transfer that holds it. The caller has looked up and held
@@ -9697,7 +9710,7 @@ static long lseek_call(isr_params_t *params, fd_entry_t *entry)
         break;
     case 3: /* SEEK_DATA */
     case 4: /* SEEK_HOLE */
-        seek_rc = seek_data_hole(file_size, offset, whence, &at);
+        seek_rc = seek_file_extent(entry->ofd, offset, whence, &at);
         break;
     default:
         at = -1;
@@ -18306,7 +18319,8 @@ static int32_t device_llseek(fd_entry_t *entry, long long off, int whence, long 
  * other descriptor that does not seek, among them a pipe, a socket, a
  * terminal, the mouse and a device; -ENXIO for a disk window whose size
  * cannot be read; -EINVAL for a bad `whence` or a place before 0; -ENXIO
- * for SEEK_DATA or SEEK_HOLE at or past the end of a file;
+ * for SEEK_DATA or SEEK_HOLE at or past the end of a file, or for SEEK_DATA
+ * with no data up to the end;
  * -EOVERFLOW for a place past the largest offset; -EFAULT for a NULL or bad
  * `result`.
  *
@@ -18319,7 +18333,7 @@ static int32_t device_llseek(fd_entry_t *entry, long long off, int whence, long 
  * place another process had already left. SEEK_END reads the size again
  * inside the lock, since another process on the description may extend the
  * file while this call waits for it, and so do SEEK_DATA and SEEK_HOLE
- * (`seek_data_hole`). A NULL `result` is -EFAULT for a file; musl always
+ * (`seek_file_extent`). A NULL `result` is -EFAULT for a file; musl always
  * passes one.
  */
 static long llseek_call(isr_params_t *params, fd_entry_t *entry)
@@ -18395,7 +18409,7 @@ static long llseek_call(isr_params_t *params, fd_entry_t *entry)
         break;
     case 3: /* SEEK_DATA */
     case 4: /* SEEK_HOLE */
-        seek_rc = seek_data_hole(size, off, whence, &new_off);
+        seek_rc = seek_file_extent(entry->ofd, off, whence, &new_off);
         break;
     default:
         fd_ofd_unlock(entry->ofd);

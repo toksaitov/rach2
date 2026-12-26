@@ -609,6 +609,17 @@ struct vfs_ops {
      * knows, at which the caller writes. NULL for a type with no other. */
     int32_t (*append)(struct vfs_mount *mnt, void *handle, const struct kernel_iovec *iov,
                       int count, uint64_t *end);
+    /* The first byte at or after `from` of the regular file open as `handle`
+     * that is data, or with `hole` that lies in a hole, into `*at`, for
+     * lseek(2) with SEEK_DATA and SEEK_HOLE. A hole is what the type knows to
+     * read as zeros without a block of its own, and the end of the file is one;
+     * a byte the type is not sure of is data, since a copy leaves out what it
+     * is told is a hole. 0; -ENXIO when `from` is at or past the end, or no
+     * data follows; or the error of reading the map. Called with no lock of the
+     * file, after what mappings stored in it went to the type
+     * (`vfs_seek_extent`), and may sleep. NULL for a type that keeps no map of
+     * its holes, whose files are data to their ends. */
+    int (*seek_extent)(struct vfs_mount *mnt, void *handle, int hole, uint64_t from, uint64_t *at);
 };
 
 /* `lookup_name`'s answer for a node whose name the name cache may not keep. */
@@ -2726,6 +2737,14 @@ void vfs_uncache(struct vfs_mount *mnt, void *handle, uint64_t offset, uint64_t 
  * there; `offset` for a gone mount and a type without `data_at`, whose
  * every byte counts as held. */
 uint64_t vfs_data_at(struct vfs_mount *mnt, void *handle, uint64_t offset, uint64_t end);
+/** The first byte at or after `from` of the regular file `ofd` is open on that
+ * is data, or with `hole` that lies in a hole, into `*at`, by the type's
+ * `seek_extent` (vfs_seek.c). A file of a type without one, or whose mapped
+ * pages cannot be written to it first, is data to its end, which is a hole. 0,
+ * -ENXIO for a `from` at or past the end or with no data behind it, or an error
+ * of the type's. The caller holds the description and no lock of the file. May
+ * sleep. */
+int vfs_seek_extent(const struct open_file *ofd, int hole, uint64_t from, uint64_t *at);
 /** The type's unlink of `name` in `dir`: 0, -EROFS for a type without
  * `unlink`, -EPERM when the directory or the file is immutable or
  * append-only, or the type's error. A file that backs a loop device loses

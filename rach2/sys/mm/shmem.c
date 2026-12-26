@@ -1119,6 +1119,39 @@ uint64_t shmem_swapped_in(struct shmem *sh, uint32_t first, uint32_t last)
     return *(volatile uint32_t *)&sh->swapped ? count_range(sh, first, last, COUNT_SWAPPED) : 0;
 }
 
+int shmem_seek(struct shmem *sh, int hole, uint64_t from, uint64_t *at)
+{
+    uint64_t size = shmem_size(sh);
+    uint32_t i = (uint32_t)(from >> 12), end = (uint32_t)((size + PAGE_SIZE - 1u) >> 12);
+    uint32_t work, next, flags;
+    int found = 0;
+
+    if (from >= size) {
+        return -ENXIO;
+    }
+    while (!found && i < end) {
+        flags = spin_lock_irqsave(&sh->lock);
+        for (work = 0; work < SHMEM_WALK && !found && i < end; work++) {
+            const uintptr_t *e = slot(sh, i);
+
+            found = (e && *e) == !hole;
+            if (!found) {
+                next = e ? i + 1u : leaf_next(sh, i);
+                i = next > i ? next : end; /* no page past the table */
+            }
+        }
+        spin_unlock_irqrestore(&sh->lock, flags);
+        if (!found && i < end) {
+            sched_service_point();
+        }
+    }
+    if (!found && !hole) {
+        return -ENXIO;
+    }
+    *at = !found ? size : (uint64_t)i << 12 > from ? (uint64_t)i << 12 : from;
+    return 0;
+}
+
 int shmem_deny_writable(struct shmem *sh)
 {
     uint32_t flags = spin_lock_irqsave(&sh->lock);

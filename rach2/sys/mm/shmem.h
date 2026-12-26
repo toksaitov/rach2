@@ -310,6 +310,15 @@ int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t phys);
  */
 uintptr_t shmem_next(struct shmem *sh, uint32_t *pgoff, uint32_t *looks);
 
+/** The first byte at or after `from` in a page the memory has, in a frame or in
+ * swap, or with `hole` in one it has not, into `*at`, for lseek(2) with
+ * SEEK_DATA and SEEK_HOLE, as Linux's `mapping_seek_hole_data` finds it: the
+ * end of the bytes is a hole. A page that `fallocate` made counts as data,
+ * which Linux can tell from it. 0, or -ENXIO when `from` is at or past the end
+ * or no page follows. Gives way in a long walk, so whoever wants one answer for
+ * the whole of it keeps writers out. */
+int shmem_seek(struct shmem *sh, int hole, uint64_t from, uint64_t *at);
+
 /** The first page from `pgoff` on in a leaf the table has, or the table's
  * reach, `npages`, for none: a walk passes the gap between two leaves in one
  * step, however long. */

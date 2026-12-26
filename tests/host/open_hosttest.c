@@ -3624,6 +3624,23 @@ uint64_t vfs_data_at(struct vfs_mount *mnt, void *handle, uint64_t offset, uint6
     return offset;
 }
 
+/* What the file system answers a seek for data or a hole, where and with what
+ * errno, and the last one it was asked for: whether a hole, and from where. */
+static uint64_t extent_at;
+static int extent_error;
+static int extent_hole = -1;
+static uint64_t extent_from;
+
+/** The file system's answer, of which the rows keep what was asked. */
+int vfs_seek_extent(const struct open_file *ofd, int hole, uint64_t from, uint64_t *at)
+{
+    check(ofd->vmnt == &mount && ofd->vnode == &node, "a seek asks for the file it is on");
+    extent_hole = hole;
+    extent_from = from;
+    *at = extent_at;
+    return extent_error;
+}
+
 /** The name of an O_TMPFILE file, which no row makes: -ENOMEM. */
 int vfs_name_capture_deleted(const struct vfs_ref *parent, const char *leaf, struct vfs_name **out)
 {
@@ -3843,6 +3860,42 @@ int32_t pipe_splice_room(fd_entry_t *entry, int nonblock, uint32_t src)
     (void)entry;
     (void)src;
     return nonblock ? -EAGAIN : -EPIPE;
+}
+
+/** SEEK_DATA and SEEK_HOLE go where the file system says, and leave the offset
+ * where it refuses; a place before the file's start is not asked for. */
+static void extent_seeks(void)
+{
+    isr_params_t regs = {0};
+    fd_entry_t *entry;
+
+    row_begin();
+    regs.ebx = model_open();
+    entry = fd_get(proc.fds, (int)regs.ebx);
+    check(entry != NULL, "the seek rows' descriptor");
+    if (entry) {
+        extent_at = 8192;
+        regs.ecx = 100;
+        regs.edx = 3;
+        check(sys_lseek(&regs) == 8192 && entry->ofd->offset == 8192 && extent_hole == 0 &&
+                  extent_from == 100,
+              "SEEK_DATA goes to the data the file system finds");
+        extent_at = 12288;
+        regs.edx = 4;
+        check(sys_lseek(&regs) == 12288 && entry->ofd->offset == 12288 && extent_hole == 1 &&
+                  extent_from == 100,
+              "SEEK_HOLE goes to the hole the file system finds");
+        extent_error = -ENXIO;
+        check(sys_lseek(&regs) == -ENXIO && entry->ofd->offset == 12288,
+              "with nothing found the offset stays");
+        extent_error = 0;
+        extent_hole = -1;
+        regs.ecx = (uint32_t)-1;
+        check(sys_lseek(&regs) == -ENXIO && entry->ofd->offset == 12288 && extent_hole == -1,
+              "a place before the start is ENXIO");
+        check(close_fd((int)regs.ebx) == 0, "the descriptor closes");
+    }
+    row_end();
 }
 
 /** An ordinary open and a proc reopen both install queue operations. */
@@ -6415,6 +6468,7 @@ int main(int argc, char **argv)
         return failures != 0;
     }
     mounted_queue();
+    extent_seeks();
     held_fd_directory();
     held_proc_stat();
     covered_cwd();

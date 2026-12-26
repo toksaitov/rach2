@@ -55,6 +55,7 @@ static void row_barrier(void);
 #include "fs/ext2_names.c"
 #include "fs/ext2_order.c"
 #include "fs/ext2_path.c"
+#include "fs/ext2_seek.c"
 #include "fs/ext2_super.c"
 #include "fs/ext2_sync.c"
 #include "fs/ext2_tx.c"

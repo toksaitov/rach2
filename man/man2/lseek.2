@@ -1,4 +1,4 @@
-.Dd December 25, 2026
+.Dd December 26, 2026
 .Dt LSEEK 2
 .Os
 .Sh NAME
@@ -43,18 +43,25 @@ Move to the first hole at or after
 in a file.
 .El
 .Pp
-No file system here keeps a map of its holes, so, as Linux answers for
-such a file system, the whole of a file is data and its one hole is its
-end:
-.Dv SEEK_DATA
-lands at
-.Fa offset
-and
-.Dv SEEK_HOLE
-at the size, and an
+A hole reads as zeros and has no block of its own, and the end of a file
+is always one, so that a copy need not store what lies in the holes.
+Files of ext2, ext3, ext4 and tmpfs have holes, and a file of an overlay
+those of the file that it shows.
+On ext4 a block that
+.Xr fallocate 2
+set aside is a hole until it is written; on ext2, ext3 and tmpfs it is
+data.
+What was stored through a shared mapping is data at once.
+On the KRFFS root and every other type the whole of a file is data and its
+one hole is its end, as Linux answers for a file system that keeps no map
+of its holes.
+An
 .Fa offset
 below 0 or at or past the size is
-.Er ENXIO .
+.Er ENXIO ,
+and so is
+.Dv SEEK_DATA
+in the last hole of a file.
 Only a file of the KRFFS root or of a mounted file system takes them.
 Other origins are not implemented.
 A negative displacement is permitted if the resulting position is not
@@ -272,7 +279,9 @@ A raw disk window was withdrawn while its descriptor remained open, or a
 .Dv SEEK_DATA
 or
 .Dv SEEK_HOLE
-offset is below 0 or at or past the end of the file.
+offset is below 0 or at or past the end of the file, or no data follows a
+.Dv SEEK_DATA
+offset.
 .It Bq Er EOVERFLOW
 The resulting position of a file, a raw disk window or the boot log
 exceeds the call's representable range.
@@ -285,6 +294,7 @@ There is no current process.
 .El
 .Sh SEE ALSO
 .Xr dup 2 ,
+.Xr fallocate 2 ,
 .Xr getdents64 2 ,
 .Xr open 2 ,
 .Xr read 2 ,

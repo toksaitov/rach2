@@ -17,6 +17,7 @@
  * host-deps: rach2/sys/fs/ext2_map.c rach2/sys/fs/ext2_meta.c
  * host-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
  * host-deps: rach2/sys/fs/ext2_path.c rach2/sys/fs/ext2_super.c
+ * host-deps: rach2/sys/fs/ext2_seek.c
  * host-deps: rach2/sys/fs/ext2_journal.c rach2/sys/fs/jbd2_recover.c
  * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_one.c
  * host-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
@@ -1425,6 +1426,37 @@ static int file_reads(const struct file *f)
     return memcmp(got, f->now, f->size) == 0;
 }
 
+/** Whether SEEK_DATA and SEEK_HOLE cut the file into data and holes, one behind
+ * the other up to its end, with nothing but zeros in the holes. */
+static int file_seeks(const struct file *f)
+{
+    uint64_t at = 0, next = 0;
+    int rc;
+
+    while (at < f->size) {
+        rc = OPS->seek_extent(&mnt, f->open, 0, at, &next);
+        if (rc == -ENXIO) {
+            next = f->size; /* a hole up to the end */
+        } else if (rc != 0 || next < at || next >= f->size) {
+            return 0;
+        }
+        for (; at < next; at++) {
+            if (f->now[at] != 0) {
+                return 0;
+            }
+        }
+        if (at < f->size) {
+            rc = OPS->seek_extent(&mnt, f->open, 1, at, &next);
+            if (rc != 0 || next <= at || next > f->size) {
+                return 0;
+            }
+            at = next;
+        }
+    }
+    return OPS->seek_extent(&mnt, f->open, 0, at, &next) == -ENXIO &&
+           OPS->seek_extent(&mnt, f->open, 1, at, &next) == -ENXIO;
+}
+
 /** Change the file's mode alone. */
 static int file_chmod(struct file *f, uint32_t mode)
 {
@@ -1557,6 +1589,7 @@ static void life_step(int step)
         }
     } else {
         check(file_reads(f), "step %d: a read is not what was written", step);
+        check(file_seeks(f), "step %d: a hole is no hole", step);
     }
     check(rc == 0, "step %d, act %u: %d", step, act, rc);
 }
@@ -2066,12 +2099,16 @@ static uint32_t blocks_free(void)
 static void late_read(const struct file *f)
 {
     void *again = 0;
+    uint64_t at = 0;
     int k;
 
     check(OPS->open(&mnt, f->n, 0, &again) == 0, "a second open");
     for (k = 0; k < 2; k++) {
         check(file_reads(f), "a read of fresh blocks%s", k ? " from the disk" : "");
         check(OPS->data_at(&mnt, f->open, 4096, f->size) == 4096, "fresh blocks are no data");
+        check(OPS->seek_extent(&mnt, f->open, 0, 0, &at) == 0 && at == 0 &&
+                  OPS->seek_extent(&mnt, f->open, 1, 0, &at) == 0 && at == f->size,
+              "fresh blocks are a hole");
         check(OPS->read(&mnt, again, user, 4096, 8192) == 4096 &&
                   memcmp(user, f->now + 8192, 4096) == 0,
               "a second open reads something else");
@@ -3670,6 +3707,96 @@ static void swap_rows(void)
     }
 }
 
+/** The file's data is in the `n` runs of blocks at `runs`, each a first block
+ * and the one behind its last, and all else of it is holes: SEEK_DATA and
+ * SEEK_HOLE say so from the ends of each run and from inside it, and answer
+ * -ENXIO at the end and SEEK_DATA behind the last run. */
+static void hole_runs(const struct file *f, const uint32_t (*runs)[2], int n, const char *what)
+{
+    uint32_t bs = em->block_size, before = 0;
+    uint64_t at;
+    int i;
+
+    for (i = 0; i <= n; i++) {
+        uint64_t first = i < n ? (uint64_t)runs[i][0] * bs : f->size;
+        uint64_t last = i < n ? (uint64_t)runs[i][1] * bs : f->size;
+        int none = i < n ? 0 : -ENXIO;
+
+        last = last < f->size ? last : f->size;
+        at = first;
+        check(before == first ||
+                  (OPS->seek_extent(&mnt, f->open, 0, before, &at) == none && at == first &&
+                   OPS->seek_extent(&mnt, f->open, 0, first - 1, &at) == none && at == first),
+              "%s: data %d is not found from the hole", what, i);
+        check(before == first ||
+                  (OPS->seek_extent(&mnt, f->open, 1, before + 1, &at) == 0 && at == before + 1),
+              "%s: hole %d is not found inside it", what, i);
+        if (i < n) {
+            check(OPS->seek_extent(&mnt, f->open, 0, last - 1, &at) == 0 && at == last - 1,
+                  "%s: data %d is not found inside it", what, i);
+            check(OPS->seek_extent(&mnt, f->open, 1, first, &at) == 0 && at == last,
+                  "%s: the hole behind data %d is at %lu", what, i, (unsigned long)at);
+        }
+        before = (uint32_t)last;
+    }
+    check(file_seeks(f), "%s: a hole is no hole", what);
+}
+
+/** Where a file has its holes: with blocks its map has no place for, fresh
+ * ones, ones that `fallocate` set aside, which are holes until they are written
+ * on ext4 and zeros in blocks on ext3, and ones taken out, before a turn of the
+ * flusher, behind it and behind a sync. */
+static void hole_rows(void)
+{
+    static const int blocks[] = {4096, 1024};
+    static const uint32_t wrote[][2] = {{3, 4}, {40, 42}},
+                          aside[][2] = {{3, 4}, {40, 42}, {55, 56}},
+                          zeros[][2] = {{3, 4}, {40, 42}, {50, 58}},
+                          cut[][2] = {{3, 4}, {41, 42}, {55, 56}}, end[][2] = {{3, 4}, {60, 61}};
+    struct file *f = &files[0];
+    int k, step;
+
+    for (k = 0; k < 2; k++) {
+        uint8_t *made = volume_make(blocks[k], 24);
+        uint64_t at;
+        uint32_t bs;
+
+        volume_mount(made, "holes");
+        bs = em->block_size;
+        check(file_truncate(f, 0) == 0 && file_truncate(f, 60 * bs + 5) == 0, "the empty file");
+        hole_runs(f, wrote, 0, "a file of holes");
+        user_fill(2 * bs);
+        check(file_write(f, 3 * bs + 7, 9) == 9 && file_write(f, 40 * bs, 2 * bs) == (int)(2 * bs),
+              "the writes");
+        for (step = 0; step < 3; step++) {
+            hole_runs(f, wrote, 2, step == 0 ? "written" : step == 1 ? "a turn" : "synced");
+            if (step == 0) {
+                turn();
+            } else {
+                check(OPS->fsync(&mnt, f->open) == 0, "fsync");
+            }
+        }
+        check(OPS->fallocate(&mnt, f->open, 0, 50 * bs, 8 * bs) == 0, "fallocate");
+        hole_runs(f, on_ext4 ? wrote : zeros, on_ext4 ? 2 : 3, "set aside");
+        user_fill(9);
+        check(file_write(f, 55 * bs, 9) == 9, "a write into them");
+        hole_runs(f, on_ext4 ? aside : zeros, 3, "set aside and written");
+        if (on_ext4) {
+            check(file_punch(f, 40 * bs, bs) == 0, "the punch");
+            hole_runs(f, cut, 3, "taken out");
+        }
+        check(file_truncate(f, 20 * bs) == 0 && file_truncate(f, 70 * bs) == 0, "the cut");
+        user_fill(9);
+        check(file_write(f, 60 * bs, 9) == 9, "a write behind the cut");
+        hole_runs(f, end, 2, "cut and grown");
+        f->n->fenced = 1;
+        check(OPS->seek_extent(&mnt, f->open, 0, 0, &at) == -EIO, "a file that is fenced");
+        f->n->fenced = 0;
+        volume_unmount();
+        free(made);
+    }
+}
+
 /** Run the groups, or with --NAME-only the one of that name. */
 int main(int argc, char **argv)
 {
@@ -3683,7 +3810,7 @@ int main(int argc, char **argv)
                   {"grow", grow_rows, 1},   {"stop", stop_rows, 3},     {"late", late_rows, 2},
                   {"told", told_rows, 2},   {"turn", turn_rows, 2},     {"room", room_rows, 2},
                   {"lost", lost_rows, 2},   {"rest", rest_rows, 2},     {"ahead", ahead_rows, 2},
-                  {"leaf", leaf_rows, 2},   {"swap", swap_rows, 2}};
+                  {"leaf", leaf_rows, 2},   {"swap", swap_rows, 2},     {"holes", hole_rows, 3}};
     unsigned i, ran = 0;
     char only[32];
 

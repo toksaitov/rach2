@@ -16,6 +16,7 @@
  * host-deps: rach2/sys/fs/ext2_check.c rach2/sys/fs/ext2_dir.c
  * host-deps: rach2/sys/fs/ext2_file.c rach2/sys/fs/ext2_acl.c
  * host-deps: rach2/sys/fs/ext2_fresh.c
+ * host-deps: rach2/sys/fs/ext2_seek.c
  * host-deps: rach2/sys/fs/ext2_admit.c rach2/sys/fs/ext2_inode.c
  * host-deps: rach2/sys/fs/ext2_map.c rach2/sys/fs/ext2_meta.c
  * host-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c

@@ -9172,6 +9172,7 @@ static const struct vfs_ops devfs_vops = {
     0, /* give */
     0, /* removal_takes */
     0, /* append */
+    0, /* seek_extent */
 };
 
 static const struct vfs_ops procfs_vops = {
@@ -9243,6 +9244,7 @@ static const struct vfs_ops procfs_vops = {
     0, /* give */
     0, /* removal_takes */
     0, /* append */
+    0, /* seek_extent */
 };
 
 static const struct vfs_ops sysfs_vops = {
@@ -9314,6 +9316,7 @@ static const struct vfs_ops sysfs_vops = {
     0, /* give */
     0, /* removal_takes */
     0, /* append */
+    0, /* seek_extent */
 };
 
 /** The constructor of a synthetic mount: its root is a node of the directory

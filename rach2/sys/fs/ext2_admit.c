@@ -752,6 +752,7 @@ static const struct vfs_ops ext2_ops = {
     ext2_give,
     ext2_removal_takes,
     0, /* append */
+    ext2_seek_extent,
 };
 
 const struct vfs_type vfs_ext2_type = {"ext2", ext2_mount, &ext2_ops,         0, 1,

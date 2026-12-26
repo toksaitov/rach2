@@ -535,6 +535,16 @@ static void bytes(void)
     tmpfs_put(&mnt, f);
 }
 
+/** Whether SEEK_DATA, or with `hole` SEEK_HOLE, from `from` in the file `f`
+ *  finds `want`, or -ENXIO where that is `want`. */
+static int seeks(void *f, int hole, uint64_t from, int64_t want)
+{
+    uint64_t at = 0;
+    int rc = tmpfs_seek_extent(&mnt, f, hole, from, &at);
+
+    return want < 0 ? rc == want : rc == 0 && at == (uint64_t)want;
+}
+
 /** Whether the `n` bytes at `p` are all zero. */
 static int all_zero(const char *p, size_t n)
 {
@@ -549,7 +559,9 @@ static int all_zero(const char *p, size_t n)
 /** A file whose first pages are a hole reads them as zeros into a buffer
  *  that held something else, and a write and a read across a page boundary
  *  move every byte: the write takes two frames, and the read returns the
- *  bytes of both pages and the hole's zeros after them. */
+ *  bytes of both pages and the hole's zeros after them. A seek for data and
+ *  for a hole goes by the pages the file has, and in the largest file passes
+ *  the hole's reach of the table without giving way. */
 static void sparse(void)
 {
     static char buf[PAGE_SIZE + 16];
@@ -570,6 +582,13 @@ static void sparse(void)
     CHECK(tmpfs_read(&mnt, f, buf, PAGE_SIZE + 16, 2 * PAGE_SIZE - 4) == PAGE_SIZE + 7 &&
           k_memcmp(buf, "abcdefgh", 8) == 0 && all_zero(buf + 8, PAGE_SIZE - 4) &&
           k_memcmp(buf + PAGE_SIZE + 4, "end", 3) == 0);
+    CHECK(seeks(f, 0, 0, PAGE_SIZE) && seeks(f, 1, 5, 5));
+    CHECK(seeks(f, 0, PAGE_SIZE + 9, PAGE_SIZE + 9) && seeks(f, 1, PAGE_SIZE, 3 * PAGE_SIZE + 3));
+    CHECK(seeks(f, 0, 3 * PAGE_SIZE + 3, -ENXIO) && seeks(f, 1, 3 * PAGE_SIZE + 3, -ENXIO));
+    CHECK(shmem_punch(&((struct tmpfs_node *)f)->data, 2 * PAGE_SIZE, PAGE_SIZE) == 0);
+    CHECK(seeks(f, 1, PAGE_SIZE, 2 * PAGE_SIZE) && seeks(f, 0, 2 * PAGE_SIZE, 3 * PAGE_SIZE));
+    CHECK(tmpfs_truncate(&mnt, f, 5 * PAGE_SIZE, 1) == 0);
+    CHECK(seeks(f, 0, 4 * PAGE_SIZE, -ENXIO) && seeks(f, 1, 3 * PAGE_SIZE, 4 * PAGE_SIZE));
     CHECK(tmpfs_unlink(&mnt, NULL, "s") == 0);
     tmpfs_put(&mnt, f);
     CHECK(frames_in_use() == frames);
@@ -580,6 +599,8 @@ static void sparse(void)
     service_points = 0;
     tmpfs_cachestat(&mnt, f, 0, 0xFFFFFFFEu, &cs);
     CHECK(cs.cache == 1 && cs.dirty == 0 && service_points == 0);
+    CHECK(seeks(f, 0, 1, 1) && seeks(f, 1, 0, PAGE_SIZE) && seeks(f, 0, PAGE_SIZE, -ENXIO));
+    CHECK(seeks(f, 1, SHMEM_MAX_SIZE - 1, SHMEM_MAX_SIZE - 1) && service_points == 0);
     CHECK(tmpfs_unlink(&mnt, NULL, "cache") == 0);
     tmpfs_put(&mnt, f);
     CHECK(frames_in_use() == frames);
@@ -1912,10 +1933,11 @@ static int page_made(struct shmem *sh, uint32_t i)
 /**
  * The nodes of a table. Pages far apart, one at the first page past the reach
  * of each number of levels and one at the last a file may have, are each found
- * again, by a look, a count and a walk with one look for each page and each
- * gap, and no request of the heap is for more than a node. The nodes go with
- * the pages, whichever way each goes: punched, taken, cut by a truncation or
- * freed with the table, and a table with no page has none.
+ * again, by a look, a count, a walk with one look for each page and each gap,
+ * and a seek for data and for the hole behind it, and no request of the heap is
+ * for more than a node. The nodes go with the pages, whichever way each goes:
+ * punched, taken, cut by a truncation or freed with the table, and a table with
+ * no page has none.
  */
 static void table_nodes(void)
 {
@@ -1943,6 +1965,13 @@ static void table_nodes(void)
         CHECK(phys != 0 && at == far[i] && phys == shmem_resident(&sh, far[i]));
         looks += SHMEM_LEAF; /* for the entries of a leaf the walk goes over */
         at = i + 1u < n ? far[i + 1u] & ~(SHMEM_LEAF - 1u) : at;
+    }
+    CHECK(shmem_truncate(&sh, SHMEM_MAX_SIZE) == 0);
+    for (i = 0; i < n; i++) {
+        uint64_t from = i ? (uint64_t)(far[i - 1u] + 1u) * PAGE_SIZE : 0, got = 0;
+
+        CHECK(shmem_seek(&sh, 0, from, &got) == 0 && got == (uint64_t)far[i] * PAGE_SIZE);
+        CHECK(shmem_seek(&sh, 1, got, &got) == 0 && got == (uint64_t)(far[i] + 1u) * PAGE_SIZE);
     }
     had = heap_blocks;
     CHECK(shmem_punch(&sh, (uint64_t)far[4] * PAGE_SIZE, PAGE_SIZE) == 0);

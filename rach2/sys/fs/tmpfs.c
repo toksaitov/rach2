@@ -2574,6 +2574,22 @@ static void tmpfs_cachestat(struct vfs_mount *mnt, void *node, uint64_t first, u
     cs->evicted = shmem_swapped_in(&n->data, (uint32_t)first, (uint32_t)last);
 }
 
+/** The `seek_extent` of tmpfs: a page the file has is data (`shmem_seek`). The
+ * file's lock keeps its writes out from the first look to the last, as Linux's
+ * `shmem_file_llseek` holds the inode's. */
+static int tmpfs_seek_extent(struct vfs_mount *mnt, void *handle, int hole, uint64_t from,
+                             uint64_t *at)
+{
+    struct tmpfs_node *n = handle;
+    int rc;
+
+    (void)mnt;
+    sleep_lock_take(&n->lock);
+    rc = shmem_seek(&n->data, hole, from, at);
+    sleep_lock_give(&n->lock);
+    return rc;
+}
+
 /** Whether `name` begins with `prefix`; the part after it in `*rest`. */
 static int has_prefix(const char *name, const char *prefix, const char **rest)
 {
@@ -2961,6 +2977,7 @@ static const struct vfs_ops tmpfs_ops = {
     0, /* give */
     0, /* removal_takes */
     0, /* append */
+    tmpfs_seek_extent,
 };
 
 const struct vfs_type vfs_tmpfs_type = {"tmpfs", tmpfs_mount,    &tmpfs_ops,   1, 0, 1,

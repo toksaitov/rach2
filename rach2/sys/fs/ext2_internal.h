@@ -1458,6 +1458,9 @@ int ext2_ahead_call(struct ext2_mount *em);
 void ext2_fresh_close(struct ext2_mount *em, struct ext2_node *n);
 void ext2_fresh_turn(struct ext2_mount *em);
 
+/* ext2_seek.c */
+int ext2_seek_extent(struct vfs_mount *mnt, void *handle, int hole, uint64_t from, uint64_t *at);
+
 /* ext2_admit.c */
 int ext2_em_admit(struct ext2_mount *em);
 void ext2_em_enter_node(struct ext2_mount *em, struct ext2_node *n);

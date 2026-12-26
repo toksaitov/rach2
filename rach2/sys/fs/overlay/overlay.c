@@ -354,6 +354,17 @@ static int32_t ovl_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t
     return vfs_read(f->real.vmnt, f->real.fhandle, buf, count, offset);
 }
 
+/** The `seek_extent` of the overlay: the open's own backing file has the holes,
+ * as in Linux's `ovl_llseek`. */
+static int ovl_seek_extent(struct vfs_mount *mnt, void *handle, int hole, uint64_t from,
+                           uint64_t *at)
+{
+    const struct ovl_file *f = handle;
+
+    (void)mnt;
+    return vfs_seek_extent(&f->real, hole, from, at);
+}
+
 int overlay_upper(const struct vfs_mount *mnt, const void *handle)
 {
     const struct ovl_file *f = handle;
@@ -933,6 +944,7 @@ void overlay_start(void)
     ovl_ops.open = ovl_open;
     ovl_ops.release = ovl_release;
     ovl_ops.read = ovl_read;
+    ovl_ops.seek_extent = ovl_seek_extent;
     ovl_ops.write = ovl_write;
     ovl_ops.lock_write = ovl_lock_write;
     ovl_ops.unlock_write = ovl_unlock_write;

@@ -34,6 +34,8 @@ A regular file's bytes are a `struct shmem` (`../mm/shmem.c`, in [../mm/Readme.m
 
 `cachestat` counts resident entries through `shmem_count`, skipping absent leaves and offering scheduling between leaves during a long walk. Both ordinary and secret pages count as clean: Linux's shmem dirty folio bit does not set the page-cache dirty tag that this call counts.
 
+`SEEK_DATA` and `SEEK_HOLE` go by the entries of the tree under the file's `lock` (`shmem_seek`): a page in a frame or in swap is data, one that `fallocate` made too, which Linux calls a hole until it is written.
+
 ### Inodes
 
 A mount has at most the inodes `nr_inodes=` gives, half the machine's pages by default, as Linux's `shmem_default_max_inodes` on a machine with no high memory. As in Linux 6.12, the limit is kept as space, `free_ispace`, of `INODE_SPACE`, 1024 bytes, for each inode: a node takes one from its making to its free, the root's among them, a name of a file past its first another until it is removed, and an extended attribute 40 bytes and its name and value (`XATTR_SPACE`, Linux's `simple_xattr_space`). What does not fit is `ENOSPC`. `statfs` gives the limit and the whole inodes left. A remount refuses a limit below what is taken and one on a mount with none; `nr_inodes=0` lifts it, after which no space is counted. Entry 4, the mount of memfds, has no limit, as Linux's internal `shm_mnt` has none.
