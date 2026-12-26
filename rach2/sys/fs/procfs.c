@@ -13122,8 +13122,8 @@ static int32_t procfs_sys_uevent(int node, int key, int attr, const char *action
     vp.procfile = attr;
     procfs_text_init(&vars);
     rc = procfs_gen_sysfile(&vars, &vp, &got);
-    if (rc >= 0 && vars.nomem) {
-        rc = -ENOMEM;
+    if (vars.nomem) {
+        rc = -ENOMEM; /* the generators of the attributes give -1 for it */
     }
     if (rc >= 0) {
         synth_sys_path(node, key, path, (int)sizeof(path));

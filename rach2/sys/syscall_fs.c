@@ -15435,7 +15435,9 @@ static void handle_pop(struct handle_level *l)
  * Take the entry `de` of the walk's level `depth` of `lv`: put its path in
  * `out` after the level's, and give 1 when it has the inode `ino`; else
  * open it as the next level when it is a directory of the mount of `root`
- * that fits, and give 0. `*depth` is then the deeper level's.
+ * that fits, and give 0. `*depth` is then the deeper level's. -ENOMEM for a
+ * directory that there is no memory to open; one with another error, as a
+ * name removed since, is passed by.
  */
 static int handle_entry(struct handle_level *lv, int *depth, const struct vfs_dirent *de,
                         const struct vfs_ref *root, uint64_t ino, char *out)
@@ -15444,6 +15446,7 @@ static int handle_entry(struct handle_level *lv, int *depth, const struct vfs_di
     uint32_t len = (uint32_t)k_strlen(de->name);
     uint32_t n = l->len + (l->len ? 1u : 0u) + len;
     struct vfs_ref dir;
+    int32_t rc;
 
     if ((de->name[0] == '.' && (!de->name[1] || (de->name[1] == '.' && !de->name[2]))) ||
         n + 1 > VFS_PATH_MAX || (de->ino != ino && !de->is_dir)) {
@@ -15456,15 +15459,17 @@ static int handle_entry(struct handle_level *lv, int *depth, const struct vfs_di
     if (de->ino == ino) {
         return 1;
     }
-    if (*depth + 1 < HANDLE_WALK_DEPTH &&
-        vfs_resolve(&l->dir, de->name, VFS_WALK_NOFOLLOW, &dir, 0, 0) == 0) {
-        if (dir.mnt != root->mnt) {
-            vfs_ref_release(&dir);
-        } else if (handle_push(&lv[*depth + 1], &dir, n) == 0) {
-            (*depth)++;
-        }
+    if (*depth + 1 >= HANDLE_WALK_DEPTH) {
+        return 0;
     }
-    return 0;
+    rc = vfs_resolve(&l->dir, de->name, VFS_WALK_NOFOLLOW, &dir, 0, 0);
+    if (rc == 0 && dir.mnt != root->mnt) {
+        vfs_ref_release(&dir);
+    } else if (rc == 0) {
+        rc = handle_push(&lv[*depth + 1], &dir, n);
+        *depth += rc == 0;
+    }
+    return rc == -ENOMEM ? rc : 0;
 }
 
 /**
@@ -15475,7 +15480,8 @@ static int handle_entry(struct handle_level *lv, int *depth, const struct vfs_di
  * down held and open; a directory that is another mount's place is passed
  * by, as is one past HANDLE_WALK_DEPTH or a path that does not fit. The
  * directories are read as getdents64 reads them, under their type's own lock,
- * and need no other. 0, or -ESTALE when no entry has the inode, or -ENOMEM.
+ * and need no other. 0, or -ESTALE when no entry has the inode, or -ENOMEM,
+ * which ends the walk at once, since the file may be in what it did not read.
  */
 static int32_t handle_find(const struct vfs_ref *root, uint64_t ino, char *out)
 {
@@ -15484,7 +15490,7 @@ static int32_t handle_find(const struct vfs_ref *root, uint64_t ino, char *out)
     struct vfs_ref dir;
     struct vfs_stat st;
     int depth;
-    int32_t rc = -ESTALE;
+    int32_t rc = -ESTALE, got;
 
     out[0] = '\0';
     if (!lv || !de) {
@@ -15494,19 +15500,23 @@ static int32_t handle_find(const struct vfs_ref *root, uint64_t ino, char *out)
     } else if (vfs_enter(root->mnt) == 0) {
         dir = *root;
         vfs_ref_hold(&dir);
-        depth = handle_push(&lv[0], &dir, 0) == 0 ? 0 : -1;
-        while (depth >= 0 && rc != 0) {
+        got = handle_push(&lv[0], &dir, 0);
+        depth = got == 0 ? 0 : -1;
+        while (depth >= 0 && rc == -ESTALE && got != -ENOMEM) {
             struct handle_level *l = &lv[depth];
 
-            if (vfs_readdir(l->dir.mnt, l->h, &l->cursor, de) <= 0) {
+            got = vfs_readdir(l->dir.mnt, l->h, &l->cursor, de);
+            if (got > 0) {
+                got = handle_entry(lv, &depth, de, root, ino, out);
+                rc = got > 0 ? 0 : rc;
+            } else if (got != -ENOMEM) {
                 handle_pop(&lv[depth--]);
-            } else if (handle_entry(lv, &depth, de, root, ino, out)) {
-                rc = 0;
             }
         }
         while (depth >= 0) {
             handle_pop(&lv[depth--]);
         }
+        rc = got == -ENOMEM ? got : rc;
     }
     kfree(lv);
     kfree(de);
@@ -15579,8 +15589,9 @@ static int32_t handle_path(struct vfs_mount *m, uint64_t ino, char *path)
         }
         vfs_ref_release(&root);
     }
-    if (rc == 0 && path_in_root(path) != 0) {
-        rc = -ESTALE;
+    if (rc == 0) {
+        rc = path_in_root(path);
+        rc = rc == 0 || rc == -ENOMEM ? rc : -ESTALE;
     }
     n = rc == 0 ? (uint32_t)k_strlen(path) : 0;
     if (rc == 0 && rel[0] && n + 1 + k_strlen(rel) + 1 > VFS_PATH_MAX) {
