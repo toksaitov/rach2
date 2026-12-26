@@ -47,7 +47,9 @@
  * frees the file; and a descriptor the receive has installed is no longer
  * held in flight. A
  * getsockopt of SO_PEERPIDFD reserves its descriptor as accept does, and one
- * whose copy fails leaves neither it nor the pidfd. A datagram send that finds
+ * whose copy fails leaves neither it nor the pidfd. A receive that is refused
+ * memory for a descriptor waits for it, and a look with MSG_PEEK fails and
+ * leaves the message. A datagram send that finds
  * its peer's queue full and does not wait, or waits no longer, has the next
  * receive wake the sender's pollers once, though none of them polled. The
  * pollers of a datagram's sender are told of room whenever the message is
@@ -1810,6 +1812,58 @@ static void rights_row(void)
     end_row("failed rights");
 }
 
+/** Send the file of a new descriptor over a new stream pair, with the heap to
+ * serve one more request, a receive's copy of its vector, and then none until
+ * a wait gives it `room`. The descriptor is 2. */
+static void rights_short(uint32_t room)
+{
+    int f;
+
+    setup();
+    check(pair(SOCK_STREAM) == 0, "refused rights: a stream pair");
+    f = open_orphan(0);
+    check(f == 2 && send_rights(0, &f, 1) == 1, "refused rights: a descriptor sent");
+    heap_left = 1;
+    wait_heap = (int)room;
+}
+
+/**
+ * A receive of SCM_RIGHTS that is refused memory for the descriptor. The
+ * message is off its queue by then, so the receive waits, once, and installs
+ * it; a wait in vain closes it and sets MSG_CTRUNC. A look with MSG_PEEK that
+ * has no room for its copy is ENOMEM, and the message is there for the next
+ * receive, with its descriptor.
+ */
+static void rights_refused_row(void)
+{
+    int32_t rc;
+
+    rights_short(8);
+    rc = recv_rights(1, AT(2, 0), CMSG_HDR + 4u);
+    check(rc == 1 && memory_waits == 1 && !(recv_flags() & MSG_CTRUNC) &&
+              word(AT(2, CMSG_HDR)) == 3 && fd_at(3)->ofd == fd_at(2)->ofd,
+          "a receive waits for the memory of a descriptor that it took off the queue");
+    end_row("refused rights");
+
+    rights_short(0);
+    rc = recv_rights(1, AT(2, 0), CMSG_HDR + 4u);
+    check(rc == 1 && memory_waits == 1 && (recv_flags() & MSG_CTRUNC) &&
+              fd_at(2)->ofd->refcount == 1,
+          "a receive whose wait gives nothing closes the descriptor and says so");
+    end_row("refused rights in vain");
+
+    rights_short(0);
+    set_header(AT(7, 0), AT(7, 64), AT(7, 96), AT(2, 0), CMSG_HDR + 4u);
+    rc = unix_recvmsg(fd_at(1), AT(7, 0), MSG_PEEK);
+    check(rc == -ENOMEM && fd_at(2)->ofd->refcount == 2,
+          "a look that has no room for the descriptors fails with ENOMEM");
+    heap_left = -1;
+    rc = recv_rights(1, AT(2, 0), CMSG_HDR + 4u);
+    check(rc == 1 && !(recv_flags() & MSG_CTRUNC) && fd_at(3)->ofd == fd_at(2)->ofd,
+          "and leaves the message and its descriptor to the next receive");
+    end_row("refused look");
+}
+
 /**
  * pipe2(2): the copy of the two numbers sleeps, and a sibling's close of
  * either must find nothing; both ends are given once the numbers are
@@ -2875,6 +2929,7 @@ int main(int argc, char **argv)
     accept_row();
     socketpair_row();
     rights_row();
+    rights_refused_row();
     rights_close_row();
     pipe_row();
     connect_row(0);

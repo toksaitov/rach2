@@ -3426,7 +3426,8 @@ static int32_t wait_data(struct unix_sock *s, uint64_t *timeo)
 }
 
 /** Move a message's descriptors into `in`, or with `peek` copies of them;
- * whether it had any. */
+ * whether it had any, or -ENOMEM for no room for the copies, after which the
+ * peek, which has taken nothing, fails and may run again. */
 static int take_fds(struct unix_msg *m, struct unix_in *in, int peek)
 {
     uint32_t i, flags;
@@ -3442,16 +3443,17 @@ static int take_fds(struct unix_msg *m, struct unix_in *in, int peek)
         return 1;
     }
     fds = kmalloc(sizeof(fd_entry_t) * m->flight.nfds);
-    if (fds) {
-        for (i = 0; i < m->flight.nfds; i++) {
-            fds[i] = m->flight.fds[i];
-            flight_hold(&fds[i]);
-        }
-        flags = spin_lock_irqsave(&flight_lock);
-        in->flight.fds = fds;
-        in->flight.nfds = m->flight.nfds;
-        spin_unlock_irqrestore(&flight_lock, flags);
+    if (!fds) {
+        return -ENOMEM;
     }
+    for (i = 0; i < m->flight.nfds; i++) {
+        fds[i] = m->flight.fds[i];
+        flight_hold(&fds[i]);
+    }
+    flags = spin_lock_irqsave(&flight_lock);
+    in->flight.fds = fds;
+    in->flight.nfds = m->flight.nfds;
+    spin_unlock_irqrestore(&flight_lock, flags);
     return 1;
 }
 
@@ -3616,6 +3618,11 @@ static int32_t recv_stream(struct unix_sock *s, int nonblock, const struct kerne
         }
         copied += chunk;
         had_fds = take_fds(m, in, l.peek);
+        if (had_fds < 0) {
+            copied = 0;
+            rc = had_fds;
+            break;
+        }
         if (!l.peek) {
             stream_consume(s, m, chunk);
             wake_writers(s);
@@ -3682,8 +3689,10 @@ static int32_t recv_msg(struct unix_sock *s, int nonblock, const struct kernel_i
         spin_unlock_irqrestore(&s->state_lock, saved);
         in->tsec = m->tsec;
         in->tnsec = m->tnsec;
-        take_fds(m, in, peek);
-        rc = (flags & MSG_TRUNC) ? (int32_t)m->len : (int32_t)chunk;
+        rc = take_fds(m, in, peek);
+        if (rc >= 0) {
+            rc = (flags & MSG_TRUNC) ? (int32_t)m->len : (int32_t)chunk;
+        }
     }
     recv_unlock(s);
     if (!peek) {
@@ -3719,6 +3728,24 @@ static void release_in(struct unix_in *in)
     }
 }
 
+/** Reserve a descriptor for one that a receive took off its queue (`fd_alloc`).
+ * The message is gone, so the call cannot run again as others do: a request
+ * that was refused memory waits for it here and asks again, as Linux's
+ * receive_fd does in its allocator (`memory_wait`). The descriptor, -EMFILE,
+ * -ENFILE, or -ENOMEM once the wait is over in vain. With no lock held. May
+ * sleep. */
+static int rights_fd(void)
+{
+    uint64_t since = 0;
+    int fd;
+
+    refusals_forget();
+    do {
+        fd = fd_alloc(table());
+    } while (fd == -ENOMEM && memory_wait(&since));
+    return fd;
+}
+
 /**
  * Install the received descriptors, as many as the `room` of the control
  * buffer takes, and write their numbers after the header at `at`. Returns
@@ -3739,7 +3766,7 @@ static uint32_t put_rights(uintptr_t at, uint32_t room, struct unix_in *in, int 
     uint32_t given = 0;
 
     while (given < in->flight.nfds && given < room) {
-        int fd = fd_alloc(table());
+        int fd = rights_fd();
         fd_entry_t *slot, copy;
         struct open_file *reserved;
         uint32_t saved;
