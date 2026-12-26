@@ -318,6 +318,8 @@ static void test_pass(void)
         0x80041272, /* BLKGETSIZE64, numbered with i386's size_t */
         0x80041270, /* BLKBSZGET, likewise */
         0x1268,     /* BLKSSZGET */
+        0x5329,     /* CDROM_LOCKDOOR */
+        0x5309,     /* CDROMEJECT */
         0x80247009, /* RTC_RD_TIME */
         0x40045201, /* rfkill's RFKILL_IOCTL_NOINPUT, any 'R' */
         0x80285700, /* WDIOC_GETSUPPORT */
@@ -347,6 +349,9 @@ static void test_pass(void)
         CHECK("a passed request keeps its pointer", native_arg == 0x1234);
         CHECK("a passed request opens no window", !native_in_window && native_calls == 1);
     }
+    fresh();
+    CHECK("CDROM_LOCKDOOR's 0, the unlock, passes as 0",
+          ioctl32(FD_DEV, 0x5329, 0) == 0 && native_calls == 1 && native_arg == 0);
     fresh();
     CHECK("an AF_INET6 address request passes", ioctl32(FD_INET6, 0x8916, 0x1200) == 0);
     CHECK("its in6_ifreq is the caller's", native_arg == 0x1200 && native_cmd == 0x8916);

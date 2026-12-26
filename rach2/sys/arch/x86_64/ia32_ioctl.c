@@ -904,6 +904,7 @@ static const struct family families[] = {
     {0x4D, NULL},    /* 'M', the OSS mixer */
     {0x50, NULL},    /* 'P', the OSS dsp */
     {0x52, NULL},    /* 'R', rfkill */
+    {0x53, NULL},    /* 'S', the CD-ROM's CDROM_LOCKDOOR and CDROMEJECT on a stick */
     {0x54, tty},     /* 'T', terminals and the requests of every descriptor */
     {0x56, NULL},    /* 'V', virtual terminals */
     {0x57, NULL},    /* 'W', watchdog and sw_sync */
