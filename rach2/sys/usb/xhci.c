@@ -163,12 +163,14 @@
  * that takes only 32-bit addresses, one for each piece, taken from the DMA
  * pool when a piece first needs it and kept with the record: an OUT piece is
  * copied in when the transfer is given, and an IN piece, whose `to` is where
- * its bytes go back, NULL for a piece the controller reached directly, is
- * copied back before the transfer's completion is posted. `pieces` is the
- * pieces of the transfer last given. */
+ * its bytes go back, or `frame` the page frame they go to when the transfer
+ * names frames (`xhci_submit_frames`), both 0 for a piece the controller
+ * reached directly, is copied back before the transfer's completion is posted.
+ * `pieces` is the pieces of the transfer last given. */
 struct xhci_bounce {
     uint8_t *page[XHCI_TD_TRBS];
     uint8_t *to[XHCI_TD_TRBS];
+    uintptr_t frame[XHCI_TD_TRBS];
     uint32_t len[XHCI_TD_TRBS];
     uint32_t pieces;
 };
@@ -3240,7 +3242,8 @@ static uint8_t *piece_va(const struct xhci_td *t, const struct piece_walk *w, ui
  * addresses cannot reach, those that end above 4 GiB, through its pages of
  * the DMA pool: a piece's `phys` becomes the page's address, an OUT piece is
  * copied in, and an IN piece's place is kept for `td_unbounce`. `base` is a
- * transfer's buffer; an isochronous record finds its pieces through its
+ * transfer's buffer, NULL for an IN transfer into page frames, whose pieces
+ * are the frames; an isochronous record finds its pieces through its
  * packets. Returns 0, or -1 when a page could not be had, with nothing
  * given to the controller.
  */
@@ -3271,9 +3274,11 @@ static int td_bounce(struct xhci_ctrl *hc, struct xhci_td *t, uint8_t *base, int
     w.within = 0;
     w.pkt = 0;
     for (i = 0; i < pieces; i++) {
-        uint8_t *at = piece_va(t, &w, base, piece_step(t, &w, i, len[i]));
+        uint32_t off = piece_step(t, &w, i, len[i]);
+        uint8_t *at = base ? piece_va(t, &w, base, off) : 0;
 
         b->to[i] = 0;
+        b->frame[i] = 0;
         b->len[i] = len[i];
         if ((uint64_t)phys[i] + len[i] <= XHCI_FOUR_GIB) {
             continue;
@@ -3281,7 +3286,9 @@ static int td_bounce(struct xhci_ctrl *hc, struct xhci_td *t, uint8_t *base, int
         if (!b->page[i] && !(b->page[i] = (uint8_t *)alloc_kernel_frame())) {
             return -1;
         }
-        if (in) {
+        if (!at) {
+            b->frame[i] = phys[i];
+        } else if (in) {
             b->to[i] = at;
         } else {
             for (j = 0; j < len[i]; j++) {
@@ -3307,10 +3314,14 @@ static void td_unbounce(struct xhci_td *t)
     w.pkt = 0;
     for (i = 0; b && i < b->pieces; i++) {
         uint32_t at = piece_step(t, &w, i, b->len[i]);
-        uint32_t limit = t->iso ? t->iso->packets[w.pkt].actual : t->moved;
+        uint32_t limit = t->iso ? t->iso->packets[w.pkt].actual : t->moved, flags = 0;
+        uint8_t *to = b->frame[i] ? kmap_cpu(b->frame[i], &flags) : b->to[i];
 
-        for (j = 0; b->to[i] && j < b->len[i] && at + j < limit; j++) {
-            b->to[i][j] = b->page[i][j];
+        for (j = 0; to && j < b->len[i] && at + j < limit; j++) {
+            to[j] = b->page[i][j];
+        }
+        if (b->frame[i]) {
+            kunmap_cpu(to, flags);
         }
     }
 }
@@ -3446,6 +3457,39 @@ static uintptr_t td_phys(uintptr_t va)
 }
 
 /**
+ * Set `*p` to the pieces of `transfer`: the page-bounded parts of its buffer,
+ * or, with `frames` not NULL, a piece in each of those page frames from its
+ * start, the last one's what is left. Returns 0, or -1 for more pieces than a
+ * record holds, or a page of the buffer without a frame.
+ */
+static int pieces_of(const struct usb_transfer *transfer, const uintptr_t *frames,
+                     struct td_pieces *p)
+{
+    uint32_t most = transfer->setup != 0 ? XHCI_TD_TRBS - 2 : XHCI_TD_TRBS;
+    uint32_t off, chunk;
+
+    p->n = 0;
+    for (off = 0; off < transfer->length; off += chunk) {
+        uintptr_t va = frames ? 0 : (uintptr_t)transfer->buffer + off;
+
+        chunk = PAGE_SIZE - (uint32_t)(va & (PAGE_SIZE - 1));
+        if (chunk > transfer->length - off) {
+            chunk = transfer->length - off;
+        }
+        if (p->n == most) {
+            return -1;
+        }
+        p->phys[p->n] = frames ? frames[p->n] : td_phys(va);
+        if (p->phys[p->n] == 0) {
+            return -1;
+        }
+        p->len[p->n] = chunk;
+        p->n++;
+    }
+    return 0;
+}
+
+/**
  * The TD size field of a block: the packets of the transfer left after it,
  * counted in the endpoint's packet size, at most 31, and 0 on the last
  * block (xHCI 1.2, 4.11.2.4).
@@ -3523,16 +3567,16 @@ static uint32_t *put_pieces(struct xhci_ctrl *hc, int device, uint32_t dci, stru
  * controller may cross after them, and the first block's cycle bit last, so
  * a running endpoint cannot fetch part of a transfer (4.11.7.1); the
  * doorbell follows. Endpoint zero is opened by `xhci_device_address` and not
- * by `xhci_endpoint_open`, so its records are taken here.
+ * by `xhci_endpoint_open`, so its records are taken here. `frames` is
+ * `xhci_submit_frames`', and NULL for a transfer with a buffer.
  */
 static int submit(struct xhci_ctrl *hc, int device, int endpoint,
-                  const struct usb_transfer *transfer)
+                  const struct usb_transfer *transfer, const uintptr_t *frames)
 {
     struct xhci_slot *s;
     struct xhci_td *t;
     uint32_t dci = (uint32_t)endpoint;
     struct td_pieces p;
-    uint32_t off = 0;
     uint32_t blocks;
     uint32_t *first = 0;
 
@@ -3546,26 +3590,7 @@ static int submit(struct xhci_ctrl *hc, int device, int endpoint,
     if (s->ep_state[dci] == XHCI_EP_HALTED || s->ep_state[dci] == XHCI_EP_ERROR) {
         return -1; /* nothing runs until the endpoint is reset or moved on */
     }
-    p.n = 0;
-    while (off < transfer->length) {
-        uintptr_t va = (uintptr_t)transfer->buffer + off;
-        uint32_t chunk = PAGE_SIZE - (uint32_t)(va & (PAGE_SIZE - 1));
-
-        if (chunk > transfer->length - off) {
-            chunk = transfer->length - off;
-        }
-        if (p.n == (transfer->setup != 0 ? XHCI_TD_TRBS - 2 : XHCI_TD_TRBS)) {
-            return -1;
-        }
-        p.phys[p.n] = td_phys(va);
-        if (p.phys[p.n] == 0) {
-            return -1;
-        }
-        p.len[p.n] = chunk;
-        p.n++;
-        off += chunk;
-    }
-    if (transfer->setup == 0 && p.n == 0) {
+    if (pieces_of(transfer, frames, &p) != 0 || (transfer->setup == 0 && p.n == 0)) {
         return -1;
     }
     blocks = transfer->setup != 0 ? 2 + p.n : p.n;
@@ -3581,8 +3606,8 @@ static int submit(struct xhci_ctrl *hc, int device, int endpoint,
         return -1;
     }
     t->iso = 0;
-    if (!ring_room(s, dci, blocks) ||
-        td_bounce(hc, t, transfer->buffer, transfer->direction == USB_DIR_IN, &p) != 0) {
+    if (!ring_room(s, dci, blocks) || td_bounce(hc, t, frames ? 0 : transfer->buffer,
+                                                transfer->direction == USB_DIR_IN, &p) != 0) {
         return -1;
     }
 
@@ -4823,7 +4848,17 @@ int xhci_endpoint_reset(struct xhci_ctrl *hc, int device, int endpoint)
 int xhci_submit(struct xhci_ctrl *hc, int device, int endpoint, const struct usb_transfer *transfer)
 {
     uint32_t flags = spin_lock_irqsave(&hc->lock);
-    int rc = submit(hc, device, endpoint, transfer);
+    int rc = submit(hc, device, endpoint, transfer, 0);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+int xhci_submit_frames(struct xhci_ctrl *hc, int device, int endpoint,
+                       const struct usb_transfer *transfer, const uintptr_t *frames)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = submit(hc, device, endpoint, transfer, frames);
 
     spin_unlock_irqrestore(&hc->lock, flags);
     return rc;

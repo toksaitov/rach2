@@ -1,0 +1,185 @@
+--- a/rach2/sys/block/request.c
++++ b/rach2/sys/block/request.c
+@@ -69,6 +69,8 @@
+ 
+ #include "../cmdline.h"
+ #include "../klog.h"
++#include "../udelay.h"
++#include "usbdisk.h"
+ #include "../kio.h"
+ #include "../lib/kerrno.h"
+ #include "../latency.h"
+@@ -1431,12 +1433,26 @@
+  * has run. A quarantined one ends with `-EIO`, even when its late answer
+  * has come since the tick claimed it, and stays the device's until then.
+  */
++static uint32_t ra_started, ra_ended, ra_failed; /* under the pool's lock */
++extern uint32_t ra_bounced;
++void ra_log(void);
++
++void ra_log(void)
++{
++    klog(KLOG_WARN, "ahead", "started %u ended %u failed %u, through a page below 4 GiB %u",
++         (unsigned)ra_started, (unsigned)ra_ended, (unsigned)ra_failed, (unsigned)ra_bounced);
++}
++
+ static void req_end_async(struct block_request *r, int quarantined)
+ {
+     block_device_t *disk = block_physical(r->device);
+-    uint32_t flags = pool_lock(), us = timer_now_us() - r->taken_us;
++    uint32_t flags, us = timer_now_us() - r->taken_us, down = usbdisk_teardowns();
+     int status = quarantined ? -EIO : r->status;
+ 
++    flags = pool_lock();
++    ra_ended++;
++    ra_failed += status != 0;
++
+     if (quarantined) {
+         release_total++;
+         release_tick = req_ticks;
+@@ -1452,8 +1468,15 @@
+         }
+     }
+     pool_unlock(flags);
+-    r->done_fn(r->done_arg, r->done_index, r->frames,
+-               (r->count + BLOCK_REQ_SECTORS - 1) / BLOCK_REQ_SECTORS, status);
++    if (status == 0 || !kcmdline_has("ra.noend")) {
++        r->done_fn(r->done_arg, r->done_index, r->frames,
++                   (r->count + BLOCK_REQ_SECTORS - 1) / BLOCK_REQ_SECTORS, status);
++    }
++    if (r->status != 0 && kcmdline_has("ra.slowend")) {
++        k_udelay(400000);
++        klog(KLOG_WARN, "ahead", "an end held: its disk is %s",
++             usbdisk_teardowns() == down ? "there" : "RECLAIMED");
++    }
+     flags = pool_lock();
+     req_let_go(r, 1);
+     pool_unlock(flags);
+@@ -1479,6 +1502,7 @@
+     }
+     flags = pool_lock();
+     r->done_fn = done->fn;
++    ra_started++;
+     r->done_arg = done->arg;
+     r->done_index = done->index + index;
+     pool_unlock(flags);
+@@ -1486,6 +1510,7 @@
+     if (device->submit(device, r) != 0) {
+         count_in_flight(device, block_physical(device), -1);
+         flags = pool_lock();
++        ra_started--;
+         req_refused(r);
+         pool_unlock(flags);
+         pool_wake();
+@@ -2237,7 +2262,7 @@
+     for (r = reqs; r; r = r->next) {
+         if (r->device == device &&
+             (r->state == BLOCK_REQ_IN_FLIGHT || r->state == BLOCK_REQ_QUARANTINED ||
+-             (r->done_fn && r->held_by_caller))) {
++             (r->done_fn && r->held_by_caller && !kcmdline_has("ra.oldholds")))) {
+             held++;
+         }
+     }
+--- a/rach2/sys/syscall.c
++++ b/rach2/sys/syscall.c
+@@ -332,6 +332,7 @@
+  * answers `-EINVAL`, because a 0 there would be the one reply a caller could
+  * not tell from a working one.
+  */
++void ra_log(void);
+ long sys_reboot(isr_params_t *params)
+ {
+     uint32_t magic1 = (uint32_t)SC_ARG(params, 0);
+@@ -353,6 +354,7 @@
+         klog_quiet()) {
+         klog_quiet_end("the machine is stopping");
+     }
++    ra_log();
+     switch (cmd) {
+     case REBOOT_CMD_RESTART:
+         kernel_shutdown(POWER_RESTART);
+--- a/rach2/sys/usb/msc.c
++++ b/rach2/sys/usb/msc.c
+@@ -30,6 +30,7 @@
+ 
+ #include "../block/block.h"
+ #include "../block/usbdisk.h"
++#include "../cmdline.h"
+ #include "../klog.h"
+ #include "../lib/kerrno.h"
+ #include "../lib/spinlock.h"
+@@ -519,6 +520,9 @@
+     if (m->state != MSC_STATE_READY) {
+         return MSC_STEP_MS;
+     }
++    if (kcmdline_has("ra.short")) {
++        return 1000u;
++    }
+     return m->flushing && !m->starting && !m->sensing ? MSC_FLUSH_MS : MSC_SERVE_MS;
+ }
+ 
+@@ -956,6 +960,9 @@
+     if (m == 0) {
+         return;
+     }
++    klog(KLOG_WARN, "ahead", "pulled: a read into frames %s, %d behind it",
++         m->request && m->request->frames ? "under way" : "is not under way",
++         m->queue_count + m->intake_count);
+     m->recover = RECOVER_NONE;
+     m->quiescing = 0;
+     if (!m->owned) {
+@@ -1148,8 +1155,11 @@
+  * wrapper read, since the stick still has one to give and it says how much of
+  * the transfer it did.
+  */
+-int msc_completion(const struct usb_completion *completion)
++int msc_completion(const struct usb_completion *given)
+ {
++    static int ra_seen, ra_done;
++    struct usb_completion forced = *given;
++    const struct usb_completion *completion = &forced;
+     struct msc_device *m = by_device_any(completion->hc, completion->device);
+ 
+     if (m == 0 || !m->used) {
+@@ -1204,6 +1214,13 @@
+         return 1;
+     }
+ 
++    if (m->stage == STAGE_DATA && m->frames && ++ra_seen >= 20 && !ra_done &&
++        m->queue_count + m->intake_count > 0 && (kcmdline_has("ra.stall") || kcmdline_has("ra.fail"))) {
++        ra_done = 1;
++        forced.status = kcmdline_has("ra.stall") ? USB_XFER_STALLED : USB_XFER_FAILED;
++        klog(KLOG_WARN, "ahead", "forced: %s of a read into frames, %d behind it",
++             kcmdline_has("ra.stall") ? "a stall" : "a failure", m->queue_count + m->intake_count);
++    }
+     switch (m->stage) {
+     case STAGE_CLASS:
+         m->residue = completion->residual;
+@@ -2174,6 +2191,8 @@
+ static void step_timeout(struct msc_device *m)
+ {
+     klog(KLOG_WARN, "usbdisk", "device %d: a transfer never answered", m->device);
++    klog(KLOG_WARN, "ahead", "silent: a read into frames %s, %d behind it", m->frames ? "under way" : "is not under way",
++         m->queue_count + m->intake_count);
+     if (m->state != MSC_STATE_READY) {
+         m->stage = STAGE_IDLE;
+         refuse_to_core(m, "it stopped answering while it was being brought up");
+--- a/rach2/sys/usb/xhci.c
++++ b/rach2/sys/usb/xhci.c
+@@ -3237,6 +3237,8 @@
+     return t->iso ? t->iso->buffer + t->iso->packets[w->pkt].offset + at : base + at;
+ }
+ 
++uint32_t ra_bounced;
++
+ /**
+  * Move the pieces `p` of record `t` that a controller taking only 32-bit
+  * addresses cannot reach, those that end above 4 GiB, through its pages of
+@@ -3287,6 +3289,7 @@
+             return -1;
+         }
+         if (!at) {
++            ra_bounced++;
+             b->frame[i] = phys[i];
+         } else if (in) {
+             b->to[i] = at;

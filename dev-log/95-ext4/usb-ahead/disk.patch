@@ -1,0 +1,53 @@
+--- a/slowdisk.c
++++ b/slowdisk.c
+@@ -170,6 +170,29 @@
+     return 0;
+ }
+ 
++/** Hold the answer of the N-th read of 64 KiB or more for MS, with HOLD=N:MS,
++ * or refuse it, with FAIL=N. Returns the nanoseconds it is held. */
++static uint64_t forced(struct command *c)
++{
++    static int seen;
++    const char *hold = getenv("HOLD"), *fail = getenv("FAIL");
++    int at = 0, ms = 0;
++
++    if (c->len < 65536) {
++        return 0;
++    }
++    seen++;
++    if (fail && seen == atoi(fail)) {
++        c->error = EIO;
++        fprintf(stderr, "slowdisk: a read of %u bytes refused\n", c->len);
++    }
++    if (!hold || sscanf(hold, "%d:%d", &at, &ms) != 2 || seen != at) {
++        return 0;
++    }
++    fprintf(stderr, "slowdisk: a read of %u bytes held %d ms\n", c->len, ms);
++    return ms * 1000000ull;
++}
++
+ /** Say when the drive answers `c`, which came at `t`, and count its wait. */
+ static void place(struct command *c, uint64_t t)
+ {
+@@ -188,6 +211,7 @@
+             behind = write_free > t ? write_free - t : 0;
+         }
+         c->end = from + (uint64_t)(read_ns + read_byte * c->len + (passes ? 0 : way_to(c->off, c->len)));
++        c->end += forced(c);
+         way[w] = c->end;
+         wait = from - t;
+         s.reads++;
+@@ -282,10 +306,10 @@
+         }
+         a.handle = c->handle;
+         a.error = htobe32((uint32_t)c->error);
+-        if (c->type == 0) {
++        if (c->type == 0 && !c->error) {
+             copy(0, c->off, c->len);
+         }
+-        if (!whole(1, &a, sizeof(a)) || (c->type == 0 && !whole(1, data, c->len))) {
++        if (!whole(1, &a, sizeof(a)) || (c->type == 0 && !c->error && !whole(1, data, c->len))) {
+             return 0;
+         }
+         c->used = 0;

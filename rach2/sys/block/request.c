@@ -2236,7 +2236,8 @@ int block_device_holds(block_device_t *device)
 
     for (r = reqs; r; r = r->next) {
         if (r->device == device &&
-            (r->state == BLOCK_REQ_IN_FLIGHT || r->state == BLOCK_REQ_QUARANTINED)) {
+            (r->state == BLOCK_REQ_IN_FLIGHT || r->state == BLOCK_REQ_QUARANTINED ||
+             (r->done_fn && r->held_by_caller))) {
             held++;
         }
     }

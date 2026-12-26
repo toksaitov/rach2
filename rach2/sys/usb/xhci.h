@@ -575,6 +575,16 @@ int xhci_submit(struct xhci_ctrl *hc, int device, int endpoint,
                 const struct usb_transfer *transfer);
 
 /**
+ * `xhci_submit` of a bulk IN transfer whose bytes go to the page frames
+ * `frames`, the first 4096 of them to the first, and not to a buffer: the
+ * controller is given the frames' addresses, or writes a page of the DMA pool,
+ * from which the bytes are copied, for one it does not reach. The array is read
+ * in the call; the frames are the controller's until the transfer is retired.
+ */
+int xhci_submit_frames(struct xhci_ctrl *hc, int device, int endpoint,
+                       const struct usb_transfer *transfer, const uintptr_t *frames);
+
+/**
  * Queue one isochronous transfer on endpoint handle `endpoint` of `device`
  * and ring its doorbell.
  *

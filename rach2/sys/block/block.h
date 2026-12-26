@@ -61,9 +61,9 @@ struct block_request;
 /* The device's `submit` takes a read whose request names the caller's page
  * frames (`frames`) in place of a buffer of its own, and gives the
  * controller their physical addresses, so that the transfer lands in the
- * caller's pages with no copy: an AHCI disk that reaches every frame and an
- * NVMe namespace, on their interrupts. `block_read_frames` reads any other
- * device through a buffer. */
+ * caller's pages with no copy: an AHCI disk that reaches every frame, an NVMe
+ * namespace and a virtio disk, on their interrupts, and a USB disk.
+ * `block_read_frames` reads any other device through a buffer. */
 #define BLOCK_FRAMES        0x100u
 /* A file system on the device halted after an error (`bcache_halt_writes`):
  * the cache chooses none of its blocks for a write, for a sync, an eviction or
@@ -822,8 +822,9 @@ void block_request_complete(struct block_request *request, uint32_t generation, 
 void block_request_lost(struct block_request *request, uint32_t generation);
 
 /**
- * How many requests are still the device's: in flight, or quarantined with
- * a page the device may yet write into.
+ * How many requests are still the device's: in flight, quarantined with
+ * a page the device may yet write into, or answered to a caller that did not
+ * wait and whose completion, which counts the read on the device, still runs.
  *
  * A device whose driver has gone cannot be freed while either exists, since
  * a late completion names the request and the request names the device.

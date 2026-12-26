@@ -2187,6 +2187,122 @@ static void dma32_transfer_rows(void)
     xhci_dma32 = 0;
 }
 
+/* The frame that the driver has mapped last, and how many it has mapped and
+ * not yet let go of. */
+static uint8_t *frame_page;
+static int frames_mapped;
+
+/** The page of `shadow` that the frame `phys` of `frames_rows` is: its address,
+ * with bit 32 set there when it is to lie past 4 GiB; 0 for none. */
+static uint8_t *page_of_frame(uintptr_t phys)
+{
+    int i;
+
+    for (i = 0; i < 5; i++) {
+        uintptr_t page = (uintptr_t)shadow + (unsigned)i * 4096u;
+
+        if (phys == page || phys == (uintptr_t)((uint64_t)page | 0x100000000ULL)) {
+            return shadow + i * 4096;
+        }
+    }
+    return 0;
+}
+
+/** Map a frame of `frames_rows`. */
+void *kmap_cpu(uintptr_t phys, uint32_t *flags)
+{
+    *flags = 0;
+    frames_mapped++;
+    frame_page = page_of_frame(phys);
+    return frame_page;
+}
+
+/** Let go of what `kmap_cpu` mapped last. */
+void kunmap_cpu(void *va, uint32_t flags)
+{
+    (void)flags;
+    frames_mapped -= va == frame_page;
+}
+
+/** Whether the `length` bytes in the pages of `frames`, each 4096 bytes from
+ * its start, are the medium's from `at` on. */
+static int frames_have(const uintptr_t *frames, uint32_t length, uint32_t at)
+{
+    uint32_t i;
+
+    for (i = 0; i < length; i++) {
+        const uint8_t *page = page_of_frame(frames[i / 4096]);
+
+        if (!page || page[i % 4096] != medium[at + i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/**
+ * Check an IN transfer into page frames (`xhci_submit_frames`), 10 KiB into
+ * three frames that do not follow one another: a block for each frame at its
+ * own address, the last one's length what is left, and the bytes in the frames
+ * and no further. On a controller without AC64, whose frames `high` puts past
+ * 4 GiB, the bytes come through pages of the pool, each frame mapped for its
+ * copy alone.
+ */
+static void frames_rows(int high)
+{
+    uintptr_t up = high ? (uintptr_t)0x100000000ULL : 0; /* bit 32 */
+    struct usb_transfer transfer;
+    struct usb_completion completion;
+    uintptr_t frames[3];
+    uint32_t first, i, at = 0, right = 0;
+
+    xhci_dma32 = high;
+    bulk_pair_up();
+    model_pages_n = 0;
+    for (i = 0; i < POOL_PAGES; i++) {
+        model_page_register(pool[i]);
+    }
+    for (i = 0; i < 3; i++) {
+        uint8_t *page = shadow + (4 - 2 * i) * 4096;
+
+        k_memset(page, 0x5A, 4096);
+        model_page_register(page);
+        frames[i] = (uintptr_t)page | up;
+    }
+    medium_at = 0;
+    transfer.setup = 0;
+    transfer.buffer = 0;
+    transfer.length = 10240;
+    transfer.direction = USB_DIR_IN;
+    transfer.generation = 0x510;
+    first = hc->slots[1].enqueue[3];
+    transfer_answers = 1;
+    CHECK("an IN transfer of 10 KiB into frames is queued",
+          xhci_submit_frames(hc, 1, 3, &transfer, frames) == 0);
+    for (i = 0; i < 3; i++) {
+        const uint32_t *t = block(3, first + i);
+        uint64_t to = (uint64_t)t[0] | ((uint64_t)t[1] << 32);
+
+        right +=
+            (high ? to < 0x100000000ULL || to != (uint64_t)frames[i] : to == (uint64_t)frames[i]) &&
+            (t[2] & 0x1FFFFu) == (i == 2 ? 2048u : 4096u);
+        at += t[2] & 0x1FFFFu;
+    }
+    CHECK("as a block for each frame, the last one's what is left", right == 3 && at == 10240);
+    xhci_events(hc);
+    CHECK("it is reported whole", xhci_poll(hc, &completion) == 1 &&
+                                      completion.status == USB_XFER_OK &&
+                                      completion.length == 10240 && completion.residual == 0);
+    CHECK("and the bytes are in the frames", frames_have(frames, 10240, 0));
+    CHECK("and none past them", shadow[2048] == 0x5A && shadow[4095] == 0x5A);
+    CHECK("with no frame left mapped", frames_mapped == 0);
+    frames[1] = 0;
+    first = hc->slots[1].enqueue[3];
+    CHECK("a list with no frame for a page is refused, and nothing is published",
+          xhci_submit_frames(hc, 1, 3, &transfer, frames) != 0 && hc->slots[1].enqueue[3] == first);
+    xhci_dma32 = 0;
+}
+
 /**
  * Check a control transfer whose data stage crosses two pages on device 1's
  * endpoint zero, which the transfer rows have addressed: a Data Stage block
@@ -2237,6 +2353,8 @@ static void dma32_rows(void)
     dma32_pool_rows();
     dma32_bounce_rows();
     dma32_transfer_rows();
+    frames_rows(0);
+    frames_rows(1);
 }
 
 /**

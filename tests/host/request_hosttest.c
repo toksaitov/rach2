@@ -1350,6 +1350,8 @@ static void async_done(void *arg, uint32_t index, const uintptr_t *frames, uint3
     uint32_t i;
 
     check(arg == &async_calls, "the completion gets the caller's argument");
+    check(block_device_holds(async_held->device) == (req_is_live(async_held) ? 1 : 0),
+          "a read whose completion runs still holds its device, unless it is lost");
     for (i = 0; i < pages; i++) {
         check(frame_refs[frame_index(frames[i])] > 0,
               "a completion is called while the request holds its frames");

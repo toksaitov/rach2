@@ -260,6 +260,8 @@ struct msc_device {
     uint8_t csw[CSW_BYTES];
     uint8_t scratch[64]; /* INQUIRY, REQUEST SENSE and MODE SENSE answers */
     uint8_t *data;
+    const uintptr_t *frames; /* the page frames a request's data goes to in
+                              * place of `data`, or NULL */
     uint32_t data_length;
     int data_in;
     uint32_t residue; /* bytes that did not move, by the wrapper; 0 once
@@ -414,17 +416,26 @@ static struct msc_device *by_device_any(struct xhci_ctrl *hc, int device)
  * Give the controller a transfer under a generation of its own, and keep
  * the generation and the endpoint a completion must have to be this
  * transfer's: a completion for an earlier stage of the same command, on the
- * same endpoint, is told apart by it.
+ * same endpoint, is told apart by it. `frames` are the page frames that take
+ * the bytes in place of the transfer's buffer, or NULL.
  */
-static int submit_expected(struct msc_device *m, int endpoint, struct usb_transfer *transfer)
+static int submit_frames_expected(struct msc_device *m, int endpoint, struct usb_transfer *transfer,
+                                  const uintptr_t *frames)
 {
     transfer->generation = ++tag_seed;
-    if (xhci_submit(m->hc, m->device, endpoint, transfer) != 0) {
+    if ((frames ? xhci_submit_frames(m->hc, m->device, endpoint, transfer, frames)
+                : xhci_submit(m->hc, m->device, endpoint, transfer)) != 0) {
         return -1;
     }
     m->expect_gen = transfer->generation;
     m->expect_ep = endpoint;
     return 0;
+}
+
+/** `submit_frames_expected` of a transfer with a buffer. */
+static int submit_expected(struct msc_device *m, int endpoint, struct usb_transfer *transfer)
+{
+    return submit_frames_expected(m, endpoint, transfer, 0);
 }
 
 /**
@@ -545,6 +556,7 @@ static int command_begin(struct msc_device *m, const uint8_t *cdb, int cdb_lengt
     }
 
     m->data = data;
+    m->frames = 0;
     m->data_moved = 0;
     m->data_length = length;
     m->data_in = data_in;
@@ -579,7 +591,7 @@ static int data_begin(struct msc_device *m)
     transfer.buffer = m->data;
     transfer.length = m->data_length;
     transfer.direction = m->data_in ? USB_DIR_IN : USB_DIR_OUT;
-    if (submit_expected(m, m->data_in ? m->ep_in : m->ep_out, &transfer) != 0) {
+    if (submit_frames_expected(m, m->data_in ? m->ep_in : m->ep_out, &transfer, m->frames) != 0) {
         return -1;
     }
     m->data_gen = transfer.generation;
@@ -1420,12 +1432,15 @@ static int send_mode_sense(struct msc_device *m)
 
 /**
  * READ(10) or WRITE(10), or their sixteen-byte forms on a unit with more
- * sectors than a ten-byte address names, to the unit `m->lun` addresses.
+ * sectors than a ten-byte address names, to the unit `m->lun` addresses. The
+ * data stage, which a later pass begins, reads into the request's page frames
+ * when it has them and no buffer.
  */
 static int send_read_write(struct msc_device *m, struct block_request *r)
 {
     struct msc_lun *u = &m->luns[m->lun];
     uint8_t cdb[16];
+    int length = 10, rc;
 
     block_count_command(); /* reported by /proc/disk: one per READ or WRITE */
     if (u->blocks > 0xFFFFFFFFull) {
@@ -1434,14 +1449,17 @@ static int send_read_write(struct msc_device *m, struct block_request *r)
         write32_be(&cdb[2], (uint32_t)(r->lba >> 32));
         write32_be(&cdb[6], (uint32_t)r->lba);
         write32_be(&cdb[10], r->count);
-        return command_begin(m, cdb, 16, r->page, r->count * MSC_SECTOR_SIZE, !r->write);
+        length = 16;
+    } else {
+        cdb_clear(cdb, 10);
+        cdb[0] = r->write ? SCSI_WRITE_10 : SCSI_READ_10;
+        write32_be(&cdb[2], (uint32_t)r->lba);
+        cdb[7] = (uint8_t)((r->count >> 8) & 0xFF);
+        cdb[8] = (uint8_t)(r->count & 0xFF);
     }
-    cdb_clear(cdb, 10);
-    cdb[0] = r->write ? SCSI_WRITE_10 : SCSI_READ_10;
-    write32_be(&cdb[2], (uint32_t)r->lba);
-    cdb[7] = (uint8_t)((r->count >> 8) & 0xFF);
-    cdb[8] = (uint8_t)(r->count & 0xFF);
-    return command_begin(m, cdb, 10, r->page, r->count * MSC_SECTOR_SIZE, !r->write);
+    rc = command_begin(m, cdb, length, r->page, r->count * MSC_SECTOR_SIZE, !r->write);
+    m->frames = r->frames;
+    return rc;
 }
 
 /** Send START STOP UNIT, which starts a unit that said it waits for that, and
@@ -2444,7 +2462,8 @@ static void publish(struct msc_device *m, int lun)
      * no head to move, and a long window of its slow bytes would hold up the
      * programs started from it. Linux asks neither and takes both for disks
      * that turn (sd_read_block_characteristics, drivers/scsi/sd.c). */
-    u->block.flags = (u->write_protect ? BLOCK_READ_ONLY : 0u) | (u->fixed ? BLOCK_ROTATES : 0u);
+    u->block.flags =
+        BLOCK_FRAMES | (u->write_protect ? BLOCK_READ_ONLY : 0u) | (u->fixed ? BLOCK_ROTATES : 0u);
     u->block.deadline_ticks = 0;            /* the default, past this driver's own limits */
     u->block.sender = m;                    /* its units share one queue */
     u->block.max_sectors = MSC_REQ_SECTORS; /* a 512 KiB request as one command */

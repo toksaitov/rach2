@@ -951,6 +951,34 @@ int xhci_submit(struct xhci_ctrl *hc, int device, int endpoint, const struct usb
     }
 }
 
+static const uintptr_t *frames_given; /* the list the last transfer into frames had */
+static int frames_transfers;          /* and how many there were */
+
+/** Take a transfer into the page frames `frames`, which here are the addresses
+ * of pages: the stick answers into a buffer, whose bytes then go to each page
+ * in turn, as the controller's do. */
+int xhci_submit_frames(struct xhci_ctrl *hc, int device, int endpoint,
+                       const struct usb_transfer *transfer, const uintptr_t *frames)
+{
+    static unsigned char bytes[16 * SECTOR];
+    struct usb_transfer into = *transfer;
+    uint32_t i;
+    int rc;
+
+    if (transfer->buffer != 0 || transfer->length > sizeof(bytes) ||
+        transfer->direction != USB_DIR_IN) {
+        return -1;
+    }
+    frames_given = frames;
+    frames_transfers++;
+    into.buffer = bytes;
+    rc = xhci_submit(hc, device, endpoint, &into);
+    for (i = 0; rc == 0 && cmd.data_done && i < transfer->length; i++) {
+        ((unsigned char *)frames[i / 4096u])[i % 4096u] = bytes[i];
+    }
+    return rc;
+}
+
 static int drops; /* devices handed back to the core */
 
 /** Count a stick the driver handed back to the core. */
@@ -1238,6 +1266,7 @@ static struct block_request *make_request(int write, uint64_t lba, uint32_t coun
     r.lba = lba;
     r.count = count;
     r.page = page;
+    r.frames = 0;
     r.status = 0;
     r.state = BLOCK_REQ_IN_FLIGHT;
     r.generation = 7;
@@ -2238,6 +2267,132 @@ static void mode_refused_rows(void)
           msc_block_device(0)->sector_count == MEDIUM_SECTORS / 2);
 }
 
+/** Fill `r` with a read of 12 sectors at `lba` into the frames `frames`, of
+ * generation `generation`, as `block_read_frames_async` hands one over. */
+static void frames_request(struct block_request *r, uint64_t lba, uintptr_t *frames,
+                           uint32_t generation)
+{
+    *r = *make_request(0, lba, 12, 0);
+    r->frames = frames;
+    r->generation = generation;
+}
+
+/** Return 1 when `page` and the half page `rest` hold the 12 sectors of the
+ * medium from `lba`, and the rest of `rest` is as it was. */
+static int frames_hold(uint64_t lba, const unsigned char *page, const unsigned char *rest)
+{
+    uint32_t i;
+
+    for (i = 0; i < 12 * SECTOR; i++) {
+        if ((i < 4096 ? page[i] : rest[i - 4096]) != dev.medium[lba * SECTOR + i]) {
+            return 0;
+        }
+    }
+    return rest[4095] == 0x5A;
+}
+
+/** Make passes until `want` requests have ended, or 60 have been made. */
+static void pump_until(int want)
+{
+    int i;
+
+    for (i = 0; i < 60 && block.completions < want; i++) {
+        pump(1);
+    }
+}
+
+/** Make `n` passes, a millisecond each. */
+static void passes(int n)
+{
+    while (n-- > 0) {
+        pump(1);
+    }
+}
+
+/** Reads into page frames, two at once as a window read ahead gives them: one
+ * command is under way and the other waits, each lands in its own frames, and a
+ * sense in between goes to the driver's own buffer. Then the data stage of the
+ * first stalls, the stick answers the first with a failure, and the stick is
+ * pulled with one under way and one waiting: each read ends once. */
+static void frames_rows(void)
+{
+    static unsigned char pages[4][4096];
+    static uintptr_t list[2][2];
+    static struct block_request r[2];
+    block_device_t *device = msc_block_device(0);
+    int i, k;
+
+    model_reset();
+    for (i = 0; i < (int)sizeof(dev.medium); i++) {
+        dev.medium[i] = (unsigned char)(i * 7 + (i >> 9) * 31);
+    }
+    CHECK("a stick is taken", msc_attach(0, 1, 0, EP_IN, EP_OUT) == 0);
+    CHECK("and comes up", run_until_settled(200));
+    CHECK("it takes reads into page frames", (device->flags & BLOCK_FRAMES) != 0);
+    for (k = 0; k < 4; k++) {
+        list[k / 2][k % 2] = (uintptr_t)pages[k];
+        for (i = 0; i < 4096; i++) {
+            pages[k][i] = 0x5A;
+        }
+    }
+    block.completions = 0;
+    frames_transfers = 0;
+    frames_request(&r[0], 1, list[0], 21);
+    frames_request(&r[1], 14, list[1], 22);
+    CHECK("two reads into frames are taken",
+          device->submit(device, &r[0]) == 0 && device->submit(device, &r[1]) == 0);
+    pump(1);
+    CHECK("of which one is under way and one waits",
+          sticks[0].request == &r[0] && sticks[0].queue_count == 1);
+    pump_until(1);
+    CHECK("the first ends well, its list the controller's",
+          block.last == &r[0] && block.last_status == 0 && frames_given == list[0]);
+    pump_until(2);
+    CHECK("then the second, each with one data stage",
+          block.completions == 2 && block.last == &r[1] && block.last_status == 0 &&
+              frames_transfers == 2);
+    CHECK("each read has its own sectors, up to its end and no further",
+          frames_hold(1, pages[0], pages[1]) && frames_hold(14, pages[2], pages[3]));
+
+    block.completions = 0;
+    dev.stall_stage = 2;
+    dev.stall_times = 1;
+    CHECK("two more are taken",
+          device->submit(device, &r[0]) == 0 && device->submit(device, &r[1]) == 0);
+    pump_until(1);
+    CHECK("the one whose data stage stalls fails",
+          block.completions == 1 && block.last == &r[0] && block.last_status == -EIO);
+    pump_until(2);
+    passes(10);
+    CHECK("and the one behind it is served, each ended once",
+          block.completions == 2 && block.last == &r[1] && block.last_status == 0);
+
+    block.completions = 0;
+    frames_transfers = 0;
+    dev.fail_next_data = 1;
+    dev.sense_key = 0x03; /* a medium error */
+    CHECK("a read that the stick will fail is taken", device->submit(device, &r[0]) == 0);
+    pump_until(1);
+    passes(10);
+    CHECK("it fails once, and its sense did not go into the frames",
+          block.completions == 1 && block.last_status == -EIO && frames_transfers <= 1);
+    dev.sense_key = 0;
+
+    block.completions = 0;
+    dev.vanish_at = 2;
+    CHECK("two are taken by a stick that goes",
+          device->submit(device, &r[0]) == 0 && device->submit(device, &r[1]) == 0);
+    passes(4);
+    msc_detach(0, 1);
+    CHECK("the one that waits fails at the pull, the one under way is kept",
+          block.completions == 1 && block.last == &r[1] && block.last_status == -EIO);
+    td_retire_all();
+    msc_slot_closed(0, 1);
+    CHECK("until the slot is given back, which fails it",
+          block.completions == 2 && block.last == &r[0] && block.last_status == -EIO);
+    dev.vanish_at = 0;
+}
+
 /**
  * Run the rows and print the result; return 1 when a row failed.
  *
@@ -2566,6 +2721,8 @@ int main(void)
         CHECK("each with its own sector",
               page_a[0] == dev.medium[SECTOR] && page_b[0] == dev.medium[2 * SECTOR]);
     }
+
+    frames_rows();
 
     /* A read whose data stage came up short. */
     model_reset();

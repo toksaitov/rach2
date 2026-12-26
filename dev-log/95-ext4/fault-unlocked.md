@@ -210,6 +210,27 @@ One reader of a file larger than the memory, 128 MB (Linux 150), one processor, 
 | read-only | virtio | 235,100; 228,800 | 200,200; 266,600 | 247,800; 332,400 |
 | read-only | SSD | 163,100; 135,200 | 187,000; 143,500 | 138,200; 134,900 |
 
+### A USB disk
+
+#7216. The reads ahead of a USB disk still waited in the fault that started them, 128 KiB at a time.
+
+* **The cause:** `block_read_frames_async` starts a read without a waiter only on a device that takes page frames (`BLOCK_FRAMES`), and the storage driver took a buffer alone. The fault then read the window itself, through a buffer and a copy.
+* **The change:** `xhci_submit_frames` gives the controller the frames of a bulk transfer, one block for each, and `usb/msc.c` hands a read's frames on to it. The fault starts the window and goes on when its own page is there, as on SATA. The stick still has one command at a time, and the other reads wait in the driver's queue. A controller without 64-bit addresses fills pages below 4 GiB, and the bytes are copied from there. No line of a write or a flush changed.
+* **A fault met on the way:** a disk could be taken down while the end of such a read still used its record. `block_device_holds` counted a read in flight and one given up on, and not one that was answered and whose completion had yet to return. An unmount waits for no such read, so nothing else holds a stick that is pulled then, nor a virtio disk that is unbound, whose reads went this way before. Such a read now counts until its completion has returned.
+
+**In figures,** pages a second of the same readers, file and disk as above, the kernels in turn on 2026-12-26. The stick is the same server without the 8 ms and says that its medium can be taken out. No page was wrong.
+
+| Disk | Readers | Before | #7216 | Linux 6.18.67 |
+|---|---|---|---|---|
+| USB, a head | one | 21,300; 19,600; 21,000 | 25,900; 24,600; 26,100 | 25,100; 25,500; 26,800 |
+| USB, a head | four | 12,300; 14,100; 13,700 | 14,900; 15,800; 15,600 | 12,000; 12,000; 11,800 |
+| USB stick | one | 20,800; 21,100; 20,600; 21,200; 21,000; 19,500 | 19,900; 23,000; 23,000; 23,100; 23,000; 21,200 | 25,500; 25,600 |
+| USB stick | four | 18,300; 20,900; 19,500 | 23,000; 23,200; 19,800 | 25,900; 25,600; 26,100 |
+
+On i686 one reader of the disk with a head has 24,900 and 25,200, where it had 20,200 and 19,700. SATA and virtio, which the change does not touch, stayed as they were: one reader of the SATA disk with a head 34,700 and 34,700 before, 34,600 and 34,800 now, four 19,500 and 19,500 before, 20,100 and 19,000 now; four readers of an SSD on the average of four rounds 204,000 before and 213,000 now, of a virtio disk 419,000 and 426,000.
+
+**What goes wrong under such a read** is forced by [run.py](usb-ahead/run.py), on ext2 with two readers, on a kernel with [force.patch](usb-ahead/force.patch) and a disk with [disk.patch](usb-ahead/disk.patch), while other reads wait behind it: the data stage stalls; it fails, and the class's reset runs; the disk falls silent past the transfer's time; the disk refuses the read; the stick is pulled; it is pulled while its volume is unmounted. Each read started ended once. The pages of a failed one were let go, and the fault that came to one read it again, so that after all but a pull no page was refused or wrong. After a pull the reader gets SIGBUS, the unmount ends, and the next stick is read whole. The first five passed on both architectures as an earlier draft of the program ran them, and all six on x86-64 as kept. A stall, a failure and a pull passed too with every frame above 4 GiB and a controller held to 32 bits. Two controls fail as they must: a kernel that leaves the failed read's completion out stands still, and one without the repair of `block_device_holds`, in which the end of the failed read is held for 0.4 s, takes the disk down before that end has returned.
+
 ### Stores, a power cut and a refused write
 
 The manager asked for more than the speed, since the bytes of such a file now lie in one place where they lay in two.
@@ -220,7 +241,7 @@ The manager asked for more than the speed, since the bytes of such a file now li
 
 ## What it does not do
 
-* On a USB disk each read waits in the fault that starts the window, 128 KiB at a time through a buffer, since the USB driver takes no page frames. The head stays in place meanwhile, which is what counts with several readers. One reader gets 57% to 91% of Linux's rate there.
+* A stick keeps a window of 128 KiB, and one and four readers get 76% to 90% of Linux's rate there.
 * On AHCI a machine of less than some 300 MiB has a shorter request, and so a shorter window, 856 KiB with 128 MiB, since its polled buffer bounds the request.
 * A write-back pass keeps the file's lock while it writes.
 
@@ -332,6 +353,8 @@ On the testing PC, on 2026-12-26, in guests with everything in memory. Each row 
 | the same with the third repair | df818a7ce6 | 4 of 4, after 14 to 21 s |
 | the suite's two cases again, both architectures, with KVM | df818a7ce6 | pass, ended after 7 to 9 s |
 | the same with the buffer cache asked for its part alone | 5bb6e3f06e with the third repair | pass, ended after 7 to 19 s |
+| `msc_hosttest`, `xhci_hosttest` and `request_hosttest` with their new rows; `usb`, `hub`, `usbdisk` and `uvc_hosttest` | #7216 | pass; the old `block_device_holds` fails its row |
+| [run.py](usb-ahead/run.py)'s six cases and its two controls | #7216 | the cases pass, the controls fail |
 | #7171's ten guests of readers, `mapbigmusl` and `wsetmusl`; the LENOVO's settings; 32 MB of swap beside programs that fit | bc02acd83b | nothing ended in 18 guests |
 | the nine host tests that build the cache of buffers, reclaim or `/proc`; four broken copies of `bcache.c` | df818a7ce6 | pass; each copy fails a row |
 

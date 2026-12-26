@@ -261,8 +261,7 @@ rach2/sys/usb/xhci.c:event_dispatch complexity 55 a dispatcher, one arm per comm
 rach2/sys/usb/xhci.c:event_dispatch lines 176 a dispatcher, one arm per command, read as a table
 rach2/sys/usb/xhci.c:ring_put params 9 the parameters are the fields of one command; a struct for them would be filled and unpacked once
 rach2/sys/usb/xhci.c:xhci_own nesting 5 a hardware sequence, the registers written in the order the datasheet requires
-rach2/sys/usb/xhci.c:submit complexity 31 a hardware sequence, the registers written in the order the datasheet requires
-rach2/sys/usb/xhci.c:submit lines 109 a hardware sequence, the registers written in the order the datasheet requires
+rach2/sys/usb/xhci.c:submit complexity 28 a hardware sequence, the registers written in the order the datasheet requires
 
 term/draw.c:draw_cb params 10 the parameters are those of libtsm's tsm_screen_draw_cb, which the library calls
 
