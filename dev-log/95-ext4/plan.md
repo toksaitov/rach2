@@ -788,7 +788,7 @@ The review did not find these three, which came up while the milestone's systems
 | The eject button of the file manager unmounted a USB disk and then showed an error | The disk is flushed and the button succeeds | `7bdf536e32` |
 | A USB stick that was pulled without an eject did not open when it was plugged in again | The desktop finds the old mount and takes it away, and the stick opens | `60562e6a5e` |
 
-Nor did it find these eight, which were repaired on 26 December:
+Nor did it find these ten, which were repaired on 26 December:
 
 | What could go wrong | What holds now | Commits |
 |---|---|---|
@@ -800,6 +800,8 @@ Nor did it find these eight, which were repaired on 26 December:
 | A program that went through a mapped file larger than the memory was slow, since its pages were read one at a time: 12,000 to 17,000 pages a second in 128 MB with two processors | A fault reads up to 32 pages with one request, and the disk's buffers give back their part of the memory: 55,000 to 74,000 pages a second. Linux reads 270,000 to 370,000 there, since it reads ahead of the program ([figures](fault-unlocked.md)) | `4c18eb0d96`, `17848d20df` |
 | When memory was short, an unmount just after a program had let go of a mapped file could say that the volume was busy | The program goes on, or ends, only once the kernel has let go of the file too | `4fe7f4efa2` |
 | When memory was short, a store far out in a mapped file of several TiB could wait without end | The kernel takes at most five small blocks of memory for it, where it took one of up to 32 MiB | `8082c1555c` |
+| A program that filled the memory could stand at its end for a minute and more without being ended, on a busy machine or beside a group with `memory.low` | Reclaim goes on behind the disk's dirty blocks where the batch before it ended, and takes the protected pages when nothing else is left, so that the program is ended | `4e3c658072`, `ee3091be2d` |
+| In the last seconds before such a program was ended, another program could stand for up to 5 seconds at a time | The disk's dirty blocks are written at once when reclaim meets nothing else, and the longest such sleep is under half a second, as on Linux | `96f860f2e8` |
 
 One stays as it is, since Linux does the same harm there and only a person's own command reaches it: who runs `e2fsck` on the file of an ext2 image while the image is mounted to read, and then makes that mount writable, has older blocks written over the repair. The Readme of ext2 says so since `6398e2d8e3`.
 

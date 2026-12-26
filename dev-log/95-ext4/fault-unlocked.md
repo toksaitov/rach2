@@ -160,6 +160,22 @@ The first came once in 32 guests. Eight small programs that map, touch and give 
 * The two are near and not inside each other's spread. Two runs of Linux on the slow disk, minutes apart, gave 56 and 45 to 49.
 * The parts differ more than the sum. In 3 s of four threads on the fast disk Linux's reclaimed for themselves for 4.0 s and waited 1.3 s for pages; before the last two repairs ours waited 7.0 s and reclaimed for 0.1 s, since kswapd reclaims for them.
 
+**A runaway that no rule ended.** On a busy host a program that takes all it can stood at its end for 90 s in the suite's `stall.usb` and `stall.capacity`, and nobody was ended. The rule that ends it for want of memory asks that reclaim have found nothing, and reclaim found something each time. That was three faults of reclaim, found under #7196:
+
+* **Dirty buffers hid the clean ones.** Each batch began at the oldest buffer of the disk's cache, and a batch's worth of dirty ones there was all it saw. It now goes on where the batch before it ended (4e3c658072).
+* **`memory.low` was never given up.** Direct reclaim takes the protected pages once it has looked at the others twice for nothing, and each thread kept that count for itself. A page read back a moment before started it again. The count is now of all threads together (ee3091be2d). The old kernel also ended a program of 330 MB beside 200 MB of protected idle pages in 512 MB, which fits now, as on Linux.
+* **Nobody wrote the dirty buffers.** Near the end the programs' file pages are down to some ten on the lists, and 1,300 to 2,900 buffers are left, nearly all dirty. kswapd wrote about a hundred a second, and each one freed counted as progress, so the end was put off while every program read its own code back page by page. When a batch of Linux's finds dirty pages alone, it wakes the flushers (`shrink_inactive_list`, `mm/vmscan.c:2075`). Ours now does so once 32 buffers in a row were dirty (96f860f2e8).
+
+The third in figures, a runaway in 1 GiB, 4 processors, without swap, beside a program that sleeps 250 ms at a time and says how long it slept at worst:
+
+| | Runaway ended after | Longest sleep |
+|---|---|---|
+| before, 14 guests | 14 to 33 s | 1.6 to 5.2 s |
+| with the repair, 6 guests | 8 to 11 s | 0.28 to 0.47 s |
+| Linux 6.18.67, 4 guests | 11 to 19 s | 0.30 to 0.79 s |
+
+On the head that also asks the buffer cache for its part alone ([The design](#the-design)), four guests side by side: without the repair the runaway was ended after 24 and 21 s with sleeps of 1.9 and 3.0 s, with it after 18 and 15 s with sleeps of 0.36 and 0.43 s.
+
 **A trap for the test.** `stallkillmusl` judged the kill by the time since the first page read back, which says nothing of the rule. At 5000 requests a second a unit stands about the limit on both kernels, and whether it is ended is chance. The test now reads its unit's own figure and wants the end 17 to 25 s after that reached 50%, on a disk of 2000 requests a second, where Linux's unit passes the limit too.
 
 ## What ran
@@ -181,8 +197,16 @@ On the testing PC, on 2026-12-26, in guests with everything in memory. Each row 
 | `machine.large.mapped`, both architectures | f4ae89a638 with #7171's tests | pass |
 | eight loads of a runaway, both architectures, 1 and 4 processors; the LENOVO's settings; 32 MB of swap | cd550cbec2 | 32 of 32 ended, and only it; nothing ended in the other 8 |
 | eight small programs and an idle one beside a runaway with swap, 60 rounds, both architectures; 40 more on the kernel that checks the order of locks | cd550cbec2 | only the runaway ended; no report |
+| `stall.usb` and `stall.capacity` of the suite, both architectures, without KVM | f4ae89a638 | pass, ended after 43 to 71 s |
+| the load of these two by hand beside 8 busy loops, both architectures | cd550cbec2 | 4 of 4 ended, and only the runaway, after 34 to 41 s |
+| the same with the third repair | df818a7ce6 | 4 of 4, after 14 to 21 s |
+| the suite's two cases again, both architectures, with KVM | df818a7ce6 | pass, ended after 7 to 9 s |
+| the same with the buffer cache asked for its part alone | 5bb6e3f06e with the third repair | pass, ended after 7 to 19 s |
+| the nine host tests that build the cache of buffers, reclaim or `/proc`; four broken copies of `bcache.c` | df818a7ce6 | pass; each copy fails a row |
 
-44e44e1c70 is 4e38a9e163 rebased onto the milestone's branch, on `later/fault-unlocked-2`. f4ae89a638 adds #7196's repairs of reclaim, and cd550cbec2, on `later/fault-unlocked-3`, is all of it on the milestone's branch with the two repairs above.
+44e44e1c70 is 4e38a9e163 rebased onto the milestone's branch, on `later/fault-unlocked-2`. f4ae89a638 adds #7196's repairs of reclaim, and cd550cbec2, on `later/fault-unlocked-3`, is all of it on the milestone's branch with the two repairs above. df818a7ce6 is 96f860f2e8 before its rebase.
+
+One thing is not explained. In the suite's cases on i686 a whole guest stood still now and then, keys, stick and network alike, mostly for 0.5 to 2 s and once for 4.9 s. The long ones came after the kill, up to a minute later, with 118 MB free or more, when reclaim does not run. They come without the third repair too: 1.4 and 1.3 s in two of three guests that ran beside three with it. The host's own threads were never more than 0.2 s late meanwhile.
 
 One order of locks was wrong on the way and was found by reading, not by a run: the rule of full swap woke kswapd under the rules' lock, while a unit is judged with that lock taken under the groups' lock, which a wake takes too (c37521857b).
 
