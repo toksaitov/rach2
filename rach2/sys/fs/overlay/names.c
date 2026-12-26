@@ -7,6 +7,7 @@
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
 #include "../../proc/process.h"
+#include "../../proc/refusal.h"
 
 /** Name an attribute that protects a whiteout during a backing change. */
 static const char *pending_attr(const struct ovl_fs *fs)
@@ -428,6 +429,21 @@ static int make_over(struct ovl_fs *fs, struct ovl_node *dir, const struct ovl_c
     return rc;
 }
 
+/** The node of `name`, which the caller has just made in `dir`, held into
+ * `*result`. The entry stands, so a refusal of memory waits here
+ * (`refusal_wait`): the call cannot run again, since it would find its own
+ * entry. Under the lock of the directory alone. 0, or -errno. */
+static int made_node(struct vfs_mount *mnt, struct ovl_node *dir, const char *name, void **result)
+{
+    uint64_t since = 0;
+    int rc;
+
+    do {
+        rc = ovl_lookup(mnt, dir, name, result);
+    } while (rc == -ENOMEM && refusal_wait(&since));
+    return rc;
+}
+
 /** Create an entry, preserving a lower name's suppression on failure. */
 static int make_entry(struct vfs_mount *mnt, void *parent, const struct ovl_create *make,
                       void **result)
@@ -458,7 +474,7 @@ static int make_entry(struct vfs_mount *mnt, void *parent, const struct ovl_crea
         if ((make->mode & OVL_TYPE) == OVL_CHR && make->rdev == 0) {
             *result = NULL;
         } else {
-            rc = ovl_lookup(mnt, dir, make->name, result);
+            rc = made_node(mnt, dir, make->name, result);
         }
     }
     return rc;
