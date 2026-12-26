@@ -237,11 +237,17 @@ static struct {
     int held;
 } walk;
 
+/* The pages the scans of the file lists have looked at, and their count when a
+ * share was first asked for by the kinds' sizes alone, NOT_YET before. */
+#define NOT_YET 0xFFFFFFFFu
+static uint32_t files_looked, equal_at = NOT_YET;
+
 /** `listed_files` pages on the inactive file list, and no other. */
 void lru_counts(struct lru_counts *c)
 {
     k_memset(c, 0, sizeof(*c));
     c->pages[LRU_INACTIVE_FILE] = listed_files;
+    c->scan_file = files_looked;
 }
 
 /** `held_files` frames in the tables of mapped files. */
@@ -313,7 +319,7 @@ int lru_anon_reclaimable(void)
 uint32_t lru_file_share(size_t caches, int equal, size_t *lists)
 {
     (void)caches;
-    (void)equal;
+    equal_at = equal && equal_at == NOT_YET ? files_looked : equal_at;
     *lists = listed_files;
     return swap_on ? file_share : LRU_SHARE_ONE;
 }
@@ -830,12 +836,15 @@ static void unmapped_rows(void)
  * their file lists were. */
 static uint32_t lists_asked, lists_files;
 
-/** Nothing, from page lists that keep what they were asked for. */
+/** Nothing, from page lists that keep what they were asked for, at whose file
+ * pages the scan looks as far as it may. */
 static uint32_t lists_scan(struct mem_shrinker *s, struct mem_shrink_control *sc)
 {
     (void)s;
     lists_asked = sc->want;
     lists_files = sc->file;
+    files_looked += sc->scan;
+    sc->scanned = sc->scan;
     return 0;
 }
 
@@ -975,9 +984,12 @@ static void group_rows(uintptr_t *taken, uint32_t *n)
 /** kswapd's turn goes on past the batches that give nothing to the clean pages
  * behind a run of locked ones, on lists that hold no page; it asks for them too
  * when the file side's share is nothing, and it ends when there are none or
- * none can be reached. */
+ * none can be reached. Batches that give nothing divide by the kinds' sizes
+ * alone at once, and beside a file whose lock is held once the file lists have
+ * turned. */
 static void kswapd_rows(void)
 {
+    static struct mem_shrinker lists = MEM_SHRINKER_INIT("lists", NULL, lists_scan, NULL);
     static uintptr_t taken[FRAMES];
     static struct mem_shrinker anon = MEM_SHRINKER_INIT("anon", NULL, anon_scan, NULL);
     static process_t thread;
@@ -1013,6 +1025,21 @@ static void kswapd_rows(void)
     got = kswapd_turn(0, want, taken, n, 3);
     n -= got;
     check(got == want && walk.turns == 3, "whose pages it takes once the lock is let go");
+    n += drain(taken + n, FRAMES - n);
+    mem_shrinker_register(&lists);
+    listed_files = 4096;
+    files_looked = 0;
+    equal_at = NOT_YET;
+    (void)kswapd_turn(LOCKED, 0, taken, n, 0);
+    check(equal_at != 0 && equal_at < listed_files,
+          "a batch that gives nothing has the next ones divide by the kinds' sizes alone");
+    files_looked = 0;
+    equal_at = NOT_YET;
+    (void)kswapd_turn(LOCKED, 0, taken, n, 1);
+    check(equal_at >= listed_files && equal_at < 2u * listed_files,
+          "and beside a file whose lock is held once the file lists have turned");
+    listed_files = files_looked = 0;
+    mem_shrinker_unregister(&lists);
     group_rows(taken, &n);
     kswapd_proc = NULL;
     mem_start();

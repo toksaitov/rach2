@@ -294,9 +294,9 @@ int lru_anon_reclaimable(void);
  *
  * * all of it while the anonymous lists cannot be reclaimed
  *   (`lru_anon_reclaimable`);
- * * with `equal`, which kswapd sets after a batch that gave nothing, a
- *   share by the kinds' sizes alone, as Linux scans at priority 0
- *   (SCAN_EQUAL), unless vm.swappiness is 0;
+ * * with `equal`, which kswapd sets once its batches give nothing
+ *   (`reclaim_to`), a share by the kinds' sizes alone, as Linux scans at
+ *   priority 0 (SCAN_EQUAL), unless vm.swappiness is 0;
  * * none while the file side and the free frames together are at the high
  *   watermark or below, the inactive anonymous list holds 4096 pages or
  *   more and the anonymous side is not being deactivated (file_is_tiny);

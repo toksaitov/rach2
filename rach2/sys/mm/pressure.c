@@ -1733,6 +1733,20 @@ static void batch_count(int is_kswapd, uint32_t freed, uint64_t scanned)
     spin_unlock_irqrestore(&counts_lock, flags);
 }
 
+/** Whether the scans of the file lists have looked at as many pages as those
+ * lists had at the first call for `*until`, which is 0 before it. */
+static int files_turned(uint64_t *until)
+{
+    struct lru_counts c;
+
+    lru_counts(&c);
+    if (*until == 0) {
+        *until = c.scan_file;
+        *until += c.pages[LRU_INACTIVE_FILE] + c.pages[LRU_ACTIVE_FILE];
+    }
+    return c.scan_file >= *until;
+}
+
 /**
  * Give frames back in batches of RECLAIM_BATCH, each source looking at no
  * more than `scan` entries a batch, until the free count reaches `target`,
@@ -1749,18 +1763,22 @@ static void batch_count(int is_kswapd, uint32_t freed, uint64_t scanned)
  * lists before it counts a failure: a page a program has touched once goes only
  * at its second look, so a runaway's pages give nothing until the list has
  * turned. Each batch after one that gave nothing divides its frames between the
- * kinds by their sizes alone
- * (`lru_file_share`'s `equal`), as Linux scans at its last priority, until
- * a batch gives frames again. A batch that gave nothing while pages wait
- * for the swap writer waits for its next run instead (Linux's
+ * kinds by their sizes alone (`lru_file_share`'s `equal`), as Linux scans at
+ * its last priority, until a batch gives frames again. But a batch that passed
+ * over pages that a short wait gives, those of a file whose lock somebody held
+ * or of one still to be written (`mem_reclaim_busy`), does not say that the
+ * files have nothing, so batches go on as before until the file lists have
+ * turned once (`files_turned`): beside four readers that share a mapped file,
+ * whose lock is held at half of reclaim's tries, such batches sent a program's
+ * memory to swap while the file's old pages stood. A batch that gave nothing
+ * while pages wait for the swap writer waits for its next run instead (Linux's
  * VMSCAN_THROTTLE_WRITEBACK) and counts toward no depth, since the frames
  * come back once written. A turn that has looked at everything and passed over
- * pages that a short wait gives, those of a file whose lock somebody held or of
- * one still to be written (`mem_reclaim_busy`), rests a tick and looks again,
- * KSWAPD_BUSY_RESTS times in a row at the most: with nothing else to take, a
- * large write beside a program short of memory made turn after turn fail while
- * the file's clean pages stood. The end of the reclaim takes the snapshot of
- * the working set read back (`lru_snapshot_refaults`).
+ * such pages of files rests a tick and looks again, KSWAPD_BUSY_RESTS times in
+ * a row at the most: with nothing else to take, a large write beside a program
+ * short of memory made turn after turn fail while the file's clean pages stood.
+ * The end of the reclaim takes the snapshot of the working set read back
+ * (`lru_snapshot_refaults`).
  *
  * The calling process is marked as reclaiming meanwhile, so that the
  * requests a writeback needs come from the reserve even when the caller
@@ -1776,8 +1794,8 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
     struct reclaim_depth depth;
     struct reclaim_ask ask;
     int deep = 0;
-    uint32_t busy = 0, rests = 0;
-    uint64_t start;
+    uint32_t busy = 0, rests = 0, passed;
+    uint64_t start, turn = 0;
 
     psi_memstall_enter(&pflags);
     if (current_proc) {
@@ -1792,13 +1810,14 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
             want = most - got;
         }
         start = ask.scanned;
+        passed = low_state()->busy;
         freed = reclaim_batch(want, &ask);
         batch_count(is_kswapd, freed, ask.scanned - start);
         if (freed == 0) {
             if (!is_kswapd || ask.scanned == start) {
                 break;
             }
-            ask.equal = 1;
+            ask.equal |= low_state()->busy == passed || files_turned(&turn);
             if (swap_writeback_wait()) {
                 continue;
             }
@@ -1819,6 +1838,7 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
             continue;
         }
         ask.equal = 0;
+        turn = 0;
         rests = 0;
         got += freed;
         if (is_kswapd) {
