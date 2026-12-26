@@ -4,9 +4,9 @@ lie there.
 
 fallocate with FALLOC_FL_KEEP_SIZE leaves such a file, on Linux and on Rach2.
 The blocks behind the size are marked unwritten, and then the volume is sound:
-e2fsck must find nothing, and with its repairs allowed must keep every block. One of them that is marked written
-is a fault, and e2fsck must name that one and no other. debugfs makes both
-volumes, so that no system runs.
+e2fsck must find nothing, and with its repairs allowed must keep every block.
+One of them that is marked written is a fault, and e2fsck must name that one
+and no other. debugfs makes both volumes, so that no system runs.
 """
 
 import os
