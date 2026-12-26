@@ -703,7 +703,7 @@ Files and disks:
 | After a read of the disk had failed at a change of an open file, a loss of power could leave blocks written to that file later with what the disk had held there before | The file's inode waits for its data, as any other file's does | `c3f0bbac5c` |
 | After a loss of power a file just removed, or replaced by a rename, could still have its name, with zeros in place of all its bytes past the first 48 KiB | The disk has the removal before the file's list of blocks is cleared there | `6ddb2b808d` |
 | After a loss of power a name just removed, or given to another file by a rename, could lead to an inode already freed, or a file could count fewer names than it had, when the file had been written a moment before or memory was short | The disk has the removal before the lower count | `ea4de482e9`, `685c0ba7e8` |
-| A file that programs had mapped and then removed could, in a rare moment, keep its space on the disk after its last user had gone, and a change that a failed read had kept in memory could miss its store at the file's last close | Each close goes by the count as it is in that step, and the last asks for what the mappings left | `7f1d7889da`, `ecf34cde89` |
+| A file that programs had mapped and then removed could, in a rare moment, keep its space on the disk after its last user had gone, and a change that a failed read had kept in memory could miss its store at the file's last close | Each close goes by the count as it is in that step, and the last asks for what the mappings left | `7f1d7889da`, `ecf34cde89`, `67ed720d18` |
 | When memory ran out in the middle of a rename, or a block could not be read there, the rename failed, but a directory had both its old and its new name, and a file or an empty directory that was to be replaced could be gone; a removal could lose the file's blocks until `e2fsck` ran | The rename and the removal go on without that memory, and wait for the disk in its place. A rename that meets a block it cannot read takes the new name back. Where that fails too, a file counts both names, and a directory keeps both until `e2fsck` runs, which the volume asks for. Neither can be removed before, since the removal of one freed the directory under the other | `8e47b230d1`, `e9c52a2781`, `ca118f8000`, `6efdd77c94`, `4ae18218d0`, `aea0b22dd7` |
 | On a volume without a journal, a file whose rename failed half way at a block that could not be read had both names, as it should. When the old one was then removed, a loss of power within half a minute could leave the file without a name, in `lost+found` after the check | The new name is on the disk's medium before the old one goes | `4ae18218d0` |
 | After a loss of power a file whose owner or mode had just been changed could have a part of the old one beside the new | The disk gets the owner, the group and the mode as one change left them | `21f705863a` |
@@ -784,7 +784,7 @@ The review did not find these three, which came up while the milestone's systems
 | The eject button of the file manager unmounted a USB disk and then showed an error | The disk is flushed and the button succeeds | `7bdf536e32` |
 | A USB stick that was pulled without an eject did not open when it was plugged in again | The desktop finds the old mount and takes it away, and the stick opens | `60562e6a5e` |
 
-Nor did it find these five, which were repaired on 26 December:
+Nor did it find these eight, which were repaired on 26 December:
 
 | What could go wrong | What holds now | Commits |
 |---|---|---|
@@ -793,6 +793,9 @@ Nor did it find these five, which were repaired on 26 December:
 | In the kernel's debug shell, which a start with `rach2.rescue` gives, `exec` ended at once with a fault for a program that needs shared libraries | The program runs, as any other | `dd10b26cf4` |
 | The unmount of an ext2 volume on a slow disk took as long as its blocks one after another, two minutes for 2,000 blocks of 52 ms | Up to six requests are under way at once, and only a block that must follow another waits for it | `16952584ed` |
 | An ext2 volume with blocks of 1 or 2 KiB, which `mke2fs` on Linux gives to every one under 512 MiB, was slow, since each change waited for the disk: 1,000 small files took 2 to 3 seconds | It is written back as one with blocks of 4 KiB, and they take a hundredth of that | `0fa94e6087` |
+| A program that went through a mapped file larger than the memory was slow, since its pages were read one at a time: 12,000 to 17,000 pages a second in 128 MB with two processors | A fault reads up to 32 pages with one request, and the disk's buffers give back their part of the memory: 55,000 to 74,000 pages a second. Linux reads 270,000 to 370,000 there, since it reads ahead of the program ([figures](fault-unlocked.md)) | `4c18eb0d96`, `17848d20df` |
+| When memory was short, an unmount just after a program had let go of a mapped file could say that the volume was busy | The program goes on, or ends, only once the kernel has let go of the file too | `4fe7f4efa2` |
+| When memory was short, a store far out in a mapped file of several TiB could wait without end | The kernel takes at most five small blocks of memory for it, where it took one of up to 32 MiB | `8082c1555c` |
 
 One stays as it is, since Linux does the same harm there and only a person's own command reaches it: who runs `e2fsck` on the file of an ext2 image while the image is mounted to read, and then makes that mount writable, has older blocks written over the repair. The Readme of ext2 says so since `6398e2d8e3`.
 
