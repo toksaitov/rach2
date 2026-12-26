@@ -799,12 +799,14 @@ static char *shm_path(int32_t key)
  * which needs an address; each is EINVAL. SHM_RDONLY maps it read-only,
  * which mprotect cannot undo, and SHM_EXEC executable; the caller must be
  * allowed to read the segment, and to write it without SHM_RDONLY, else
- * EACCES. A removed segment may still be attached, as on Linux.
+ * EACCES. -ENOMEM without memory, its name's (`shm_path`) too. A removed
+ * segment may still be attached, as on Linux.
  */
 static int32_t shm_at(int32_t id, uintptr_t addr, uint32_t flag, uintptr_t *base)
 {
     uint32_t flags;
     struct shm_seg *s = (struct shm_seg *)sysv_find(SYSV_SHM, id, &flags);
+    char *path;
     int32_t key, rc = 0;
     int doomed;
     long at;
@@ -828,13 +830,15 @@ static int32_t shm_at(int32_t id, uintptr_t addr, uint32_t flag, uintptr_t *base
         return rc;
     }
     addr &= ~(uintptr_t)(PAGE_SIZE - 1);
-    at = mmap_shm(s->ofd, addr, s->size,
-                  ((flag & SHM_RDONLY) ? 0u : SHM_MAP_WRITE) |
-                      ((flag & SHM_EXEC) ? SHM_MAP_EXEC : 0u),
-                  addr == 0            ? 0
-                  : (flag & SHM_REMAP) ? 2
-                                       : 1,
-                  shm_path(key));
+    path = shm_path(key);
+    at = !path ? -ENOMEM
+               : mmap_shm(s->ofd, addr, s->size,
+                          ((flag & SHM_RDONLY) ? 0u : SHM_MAP_WRITE) |
+                              ((flag & SHM_EXEC) ? SHM_MAP_EXEC : 0u),
+                          addr == 0            ? 0
+                          : (flag & SHM_REMAP) ? 2
+                                               : 1,
+                          path);
     flags = sysv_lock(&s->perm);
     s->attaching--;
     doomed = (s->perm.mode & SHM_DEST) != 0;

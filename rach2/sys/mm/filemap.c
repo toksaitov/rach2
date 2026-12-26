@@ -3656,18 +3656,19 @@ static const char anon_shared_name[] = "/dev/zero (deleted)";
 struct vm_file *filemap_anon_shared(void)
 {
     struct filemap *m = kzalloc(sizeof(*m));
+    char *path = m ? kmalloc(sizeof(anon_shared_name)) : NULL;
 
-    if (!m) {
+    if (!path) {
+        kfree(m);
         return NULL;
     }
+    k_memcpy(path, anon_shared_name, sizeof(anon_shared_name));
+    m->vf.path = path;
     m->vf.refs = 1;
     m->vf.regions = 1;
     m->vf.share = filemap_share;
     m->vf.around = filemap_around;
     m->vf.release = filemap_release;
-    if ((m->vf.path = kmalloc(sizeof(anon_shared_name))) != NULL) {
-        k_memcpy(m->vf.path, anon_shared_name, sizeof(anon_shared_name));
-    }
     m->sh = &m->own;
     shmem_init(&m->own);
     m->own.maps = 1;
