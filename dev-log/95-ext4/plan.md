@@ -840,7 +840,7 @@ Nor did it find these twenty-seven, which were repaired on 26 December:
 | With `vm.overcommit_memory` at 2, a program that stored into a mapped file in memory stood without end once the limit was reached | It gets `SIGBUS`, as on Linux | `4ad61e7dca` |
 | For want of memory a new name in `/dev/shm`, or in another file system in memory, could be refused as on a full disk | The program is told that memory is short. A new file whose own record finds no room is still refused as on a full disk, as on Linux | `184b6e1350` |
 
-Nor did it find these eight, which were repaired by 27 December:
+Nor did it find these nine, which were repaired by 27 December:
 
 | What could go wrong | What holds now | Commits |
 |---|---|---|
@@ -852,6 +852,7 @@ Nor did it find these eight, which were repaired by 27 December:
 | The `inotify` watch of the directory in `/proc` of a process that had ended was told of the next process with its number | It hears nothing of that process, as on Linux. Only what is done through a descriptor that was opened there before any watch was on `/proc`, its close above all, can still be told to the wrong one, since to know better would cost each such open something with no watch | `e1812f8c9b` |
 | No `inotify` watch was told when the kernel changed a value in `/sys`, but for some of a control group's | A backlight's `actual_brightness` and the files of events of a control group are told, the group's to its directory as well, as on Linux | `c743cd27a7` |
 | `pids.events.local` counted a refused `fork` at the control group that had forked | It is counted at the group whose limit refused it, as on Linux | `c743cd27a7` |
+| Any other call of a program that runs as root, such as a service's, could fail for lack of memory at a moment when no page was free, though the caches held enough, where a user's call waited: with 128 MiB, beside a full cache of files, 43 of 4608 calls on x86-64 and 222 on i686. A pipe, a pseudo-terminal or a directory opened in `/proc`, `/sys` or `/dev` could be refused to anyone as if too many files were open | The call runs again once reclaim has had a turn, for four seconds at most, and then fails, as Linux reclaims before it fails a call. Those three wait in the same way, and say that memory is short when there is none | `097277a19d`, `f54722a3f8` |
 
 One stays as it is, since Linux does the same harm there and only a person's own command reaches it: who runs `e2fsck` on the file of an ext2 image while the image is mounted to read, and then makes that mount writable, has older blocks written over the repair. The Readme of ext2 says so since `6398e2d8e3`.
 
