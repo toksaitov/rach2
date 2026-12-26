@@ -98,8 +98,9 @@ void filecache_ahead(const struct fd_entry *e, const struct filecache_window *w)
 
 /** Take page `pgoff` of the file `ino` of the base mount `mnt` out of the cache
  * when `phys` is its frame, as reclaim does with a page it has taken from the
- * file's mappings: 1 when the frame went back to the allocator with it. The
- * context of `filecache_holds`. */
+ * file's mappings: 1 when the frame went back to the allocator with it, or will
+ * at the flush of the caller's unmap batch (`paging_unref_left`). The context
+ * of `filecache_holds`. */
 int filecache_give(const struct vfs_mount *mnt, uint64_t ino, uint32_t pgoff, uintptr_t phys);
 
 /** Whether the cache keeps the frame `phys` as page `pgoff` of the file

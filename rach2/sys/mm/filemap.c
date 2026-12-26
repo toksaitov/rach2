@@ -2962,7 +2962,10 @@ static int disk_probe(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
  * page cache and reclaim holds (folio_ref_freeze, mm/vmscan.c). The caller
  * holds the file's lock, so no fault takes a new one. The references are
  * read first: the cache may drop its own at any time, and the count then
- * reads too high, never too low.
+ * reads too high, never too low. When the cache turns out not to have the page,
+ * they are read again, since it lets a page and its reference go in one hold of
+ * its lock: without that the page stayed in the table, unmapped, until the walk
+ * of such pages came to it at some later time (`idle_pages`).
  */
 static int dshare_alone(const struct filemap *m, uint32_t pgoff, uintptr_t phys)
 {
@@ -2970,7 +2973,8 @@ static int dshare_alone(const struct filemap *m, uint32_t pgoff, uintptr_t phys)
     uint32_t refs = paging_frame_refs(phys);
 
     return refs == 1 ||
-           (refs == 2 && filecache_holds(vfs_mount_base(real->vmnt), real->ino, pgoff, phys));
+           (refs == 2 && (filecache_holds(vfs_mount_base(real->vmnt), real->ino, pgoff, phys) ||
+                          paging_frame_refs(phys) == 1));
 }
 
 /** Take the frame `phys`, page `pgoff` of the disk file of `m`, which no entry

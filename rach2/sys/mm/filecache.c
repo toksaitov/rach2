@@ -391,13 +391,15 @@ static void fc_unlink(struct fc_page *p)
 }
 
 /** Free `p` after unlinking it. Return 1 when its frame went back to the
- * pool, 0 when a reader still holds it. */
+ * pool, or will at the flush of the running thread's unmap batch, whose
+ * references reclaim's take of the page's entries left there; 0 when a mapping
+ * or a reader still holds it. */
 static int fc_drop(struct fc_page *p)
 {
     uint32_t left;
 
     fc_unlink(p);
-    left = frame_unref(fc_phys(p));
+    left = paging_unref_left(fc_phys(p));
     kfree(p);
     return left == 0;
 }
@@ -653,10 +655,12 @@ static int fc_read(const struct fc_file *f, uint32_t pgoff, uintptr_t phys, void
  * otherwise, so that the cache gives way to what allocations need. A page
  * charged to a group within its memory.low goes to the young end instead, as
  * reclaim passes it over, and NULL comes back when the FC_DROP_BATCH oldest
- * pages were all such. Under `fc_lock`. */
+ * pages were all such. The page is remembered as evicted only when its frame
+ * goes: one that a mapping holds is still in memory. Under `fc_lock`. */
 static struct fc_page *fc_record(int fault)
 {
     struct fc_page *p;
+    uint32_t key;
     size_t free_frames = frame_free_count(), least = fault ? mem_wmark_min() : mem_wmark_high();
     uint32_t looked;
 
@@ -672,10 +676,11 @@ static struct fc_page *fc_record(int fault)
             fc_use(p);
             continue;
         }
-        lru_remember(lru_file_key(p->file->mnt, p->file->ino), p->pgoff, fc_shadow_bits(p));
+        key = lru_file_key(p->file->mnt, p->file->ino);
         fc_unlink(p);
-        /* A reader of the page holds a reference of its own. */
-        free_frame(fc_phys(p));
+        if (frame_unref(fc_phys(p)) == 0) {
+            lru_remember(key, p->pgoff, fc_shadow_bits(p));
+        }
         k_memset(p, 0, sizeof(*p));
         return p;
     }

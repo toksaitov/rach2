@@ -185,6 +185,17 @@ uint32_t frame_unref(uintptr_t phys)
     return frame_refs[i];
 }
 
+/* The frame of which the running thread's unmap batch holds references, and how
+ * many. */
+static uintptr_t batch_frame;
+static uint32_t batch_refs;
+
+/** Drop a reference to the frame at `phys`; those left besides the batch's. */
+uint32_t paging_unref_left(uintptr_t phys)
+{
+    return frame_unref(phys) - (phys == batch_frame ? batch_refs : 0u);
+}
+
 /** Drop a reference to the frame at `phys`. */
 void free_frame(uintptr_t phys)
 {
@@ -552,7 +563,7 @@ static struct fake_file large_file = {10, 1, (FC_DROP_BATCH + 3u) * PAGE_SIZE, 1
 /* What the refault history answers for a page put in, and the bits it was last
  * told of a page that went. */
 static int refault_answer;
-static uint32_t remembered_bits;
+static uint32_t remembered_bits, remembered;
 
 /** The refault history. */
 uint32_t lru_file_key(const void *mnt, uint64_t ino)
@@ -566,6 +577,7 @@ void lru_remember(uint32_t a, uint32_t b, uint32_t bits)
     (void)a;
     (void)b;
     remembered_bits = bits;
+    remembered++;
 }
 
 int lru_refault(uint32_t a, uint32_t b, uintptr_t phys)
@@ -1721,6 +1733,61 @@ static void row_lend_run(void)
     filecache_forget(&mount, &file_c);
 }
 
+/** Take the record of the cache's one page, page 0 of `file_a`, for a new page
+ * while the free count is a frame below the high watermark: the evictions
+ * remembered meanwhile. */
+static uint32_t record_taken(void)
+{
+    static uint8_t held[FRAMES];
+    struct fc_page *p;
+    uint32_t i, flags;
+
+    remembered = 0;
+    for (i = 0; i < FRAMES && frame_free_count() >= mem_wmark_high(); i++) {
+        held[i] = frame_refs[i] == 0;
+        frame_refs[i] += held[i];
+    }
+    flags = spin_lock_irqsave(&fc_lock);
+    p = fc_record(0);
+    spin_unlock_irqrestore(&fc_lock, flags);
+    check(p != NULL && filecache_pages() == 0, "the oldest page's record is taken");
+    kfree(p);
+    while (i-- > 0) {
+        frame_refs[i] -= held[i];
+    }
+    return remembered;
+}
+
+/** Which pages that leave the cache count as evicted: those whose frames go
+ * with them, at once or at the flush of reclaim's unmap batch, and none that a
+ * mapping still holds. */
+static void row_evictions(void)
+{
+    struct fc_file a;
+    struct fc_page *p;
+    uintptr_t phys;
+
+    check(insert_page(&file_a, 0, 0x11, 0) && fc_file_of(&mount, &file_a, &a), "a page is kept");
+    p = fc_lookup(&a, 0);
+    phys = p ? fc_phys(p) : 0;
+    frame_ref(phys); /* an entry's, which reclaim's take left to its batch */
+    batch_frame = phys;
+    batch_refs = 1;
+    check(filecache_give(&mount, file_a.ino, 0, phys) == 1,
+          "a frame that only the unmap batch holds counts as given back");
+    batch_refs = 0;
+    free_frame(phys);
+
+    check(insert_page(&file_a, 0, 0x11, 0), "the page is kept again");
+    p = fc_lookup(&a, 0);
+    phys = p ? fc_phys(p) : 0;
+    frame_ref(phys); /* a mapping's */
+    check(record_taken() == 0, "a record taken from a page that is mapped remembers no eviction");
+    free_frame(phys);
+    check(insert_page(&file_a, 0, 0x11, 0) && record_taken() == 1,
+          "and one taken from a page that nothing maps does");
+}
+
 int main(void)
 {
     mount.type = &vfs_ext2_type;
@@ -1776,5 +1843,6 @@ int main(void)
     row_batched_drop();
     row_batched_holds();
     row_walks_wait();
+    row_evictions();
     return fails != 0;
 }

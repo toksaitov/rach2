@@ -473,6 +473,10 @@ uint32_t paging_unref_left(uintptr_t phys)
     return --reclaim_refs;
 }
 
+/* Set to have the file cache let the model frame go, with its reference, as it
+ * is asked whether it has it, as its own scan on another processor may. */
+static int reclaim_uncaches;
+
 /** Whether the file cache keeps the model frame: `reclaim_cached`. */
 int filecache_holds(const struct vfs_mount *mnt, uint64_t ino, uint32_t pgoff, uintptr_t phys)
 {
@@ -480,6 +484,10 @@ int filecache_holds(const struct vfs_mount *mnt, uint64_t ino, uint32_t pgoff, u
     (void)ino;
     (void)pgoff;
     (void)phys;
+    if (reclaim_uncaches && reclaim_cached) {
+        reclaim_uncaches = reclaim_cached = 0;
+        reclaim_refs--;
+    }
     return reclaim_cached;
 }
 
@@ -3189,6 +3197,9 @@ static void reclaim_rows(void)
           "remembered");
     check(reclaim_leaves(2, 0, 1, &freed) && freed && reclaim_remembered == 1 && !reclaim_cached,
           "and one the file cache holds too leaves both, and its frame goes back at once");
+    reclaim_uncaches = 1;
+    check(reclaim_leaves(2, 0, 1, &freed) && freed && reclaim_remembered == 1 && !reclaim_uncaches,
+          "as does one that the cache lets go while reclaim counts who holds it");
     check(walk_of->holds == 1, "each walk gave its hold back");
     walk_of = NULL;
     model_page = 0;
