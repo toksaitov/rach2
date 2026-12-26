@@ -1451,8 +1451,7 @@ static int32_t disk_read_page(struct filemap *m, uint32_t pgoff, uintptr_t phys)
 }
 
 /* The queues on which faults wait for the end of another's read of a page
- * (`disk_read_wait`), by record and page, as the file page cache has its own.
- * */
+ * (`disk_read_wait`), by record and page. */
 #define DISK_READ_WAITS 64u
 static wait_queue_t disk_read_wqs[DISK_READ_WAITS];
 
