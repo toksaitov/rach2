@@ -5,7 +5,7 @@
  * The caches' target is a quarter of managed memory. The buffer cache grows
  * to half of it at most, and the page cache of a KRFFS root to all of it, or
  * to half the DMA pool when that is less; the file cache takes what free
- * memory is left above the high watermark. They give frames back under
+ * memory is left down to the high watermark. They give frames back under
  * pressure, as Linux's zones do at their watermarks: below the low watermark
  * kswapd, a kernel thread, evicts clean cached pages and buffers, writes
  * dirty ones back and asks the shrinkers drivers registered, a batch at a

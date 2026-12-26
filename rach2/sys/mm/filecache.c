@@ -23,11 +23,11 @@
  * write or a truncation moves to the file's new ones once it has dropped the
  * pages it changed, so a change drops that file's pages without a search of
  * every other file's. The frames are the machine's free memory: the cache takes
- * a new one while the free count is above the high watermark and its records
- * fit in an eighth of the heap, and past either uses the frame of its least
- * recently used page, as Linux's page cache fills what the watermarks leave;
- * kswapd and reclaim take frames back, the least recently used first, when
- * the free count falls below the low watermark (`mem_reclaim`).
+ * a new one while the free count is at the high watermark or above and its
+ * records fit in an eighth of the heap, and past either uses the frame of its
+ * least recently used page, as Linux's page cache fills what the watermarks
+ * leave; kswapd and reclaim take frames back, the least recently used first,
+ * when the free count falls below the low watermark (`mem_reclaim`).
  *
  * The table of the pages and the table of the files each have a list for
  * every four to eight frames the machine has, a power of two set at boot, so
