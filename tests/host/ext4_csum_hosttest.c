@@ -862,6 +862,21 @@ static uint32_t file_ino(void)
  * when the driver gives another. */
 #define NO_ROOM "mounted read-only: the cache has no room for its journal"
 
+/** The value that row `b` writes at `p`: its own, or its complement where a
+ * checksum, which goes by the volume's random UUID, has that value already and
+ * the row would break nothing. */
+static uint32_t broken_value(const struct broken *b, const uint8_t *p)
+{
+    int i;
+
+    for (i = 0; i < b->bytes; i++) {
+        if (b->sums || p[i] != (uint8_t)(b->value >> 8 * i)) {
+            return b->value;
+        }
+    }
+    return ~b->value;
+}
+
 /** One row of `breaks` on the disk, which has the volume whole; `ino` is the
  * inode of file 4. */
 static void broken_row(const struct broken *b, uint32_t ino)
@@ -870,10 +885,11 @@ static void broken_row(const struct broken *b, uint32_t ino)
     uint8_t *p = b->where == IN_SB     ? disk + SB
                  : b->where == IN_DESC ? v_desc(disk, which, &bytes)
                                        : v_slot(disk, which);
+    uint32_t value = broken_value(b, p + b->at);
     int i, rc, file = 0, other = 0;
 
     for (i = 0; i < b->bytes; i++) {
-        p[b->at + (uint32_t)i] = (uint8_t)(b->value >> 8 * i);
+        p[b->at + (uint32_t)i] = (uint8_t)(value >> 8 * i);
     }
     if (b->sums) {
         v_seal(disk, b->where == IN_INODE ? which : 0);
