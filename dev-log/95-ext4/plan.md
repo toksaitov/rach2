@@ -589,7 +589,7 @@ The boot menu:
 Memory and FUSE:
 
 * `sync_file_range` on a FUSE mount has the program that serves it sync the file (`FUSE_FSYNC`), where Linux sends that program the bytes alone. The installed system has it.
-* On i686 the kernel's heap has 256 MiB of addresses whatever the memory, so a request for a small kernel object can be refused with memory free, where Linux's i386 kernel has up to 896 MiB for the same. Another place for the heap needs another layout of i686's addresses. The installed system is x86-64 and has the whole fault that is in the table below.
+* On i686 the kernel's heap has 256 MiB of addresses whatever the memory, where Linux's i386 kernel has up to 896 MiB for the same. When they are used up, a process is ended with memory free, the one whose end gives the most of them back, as Linux ends one when that memory is used up, and a request that the kernel makes for itself or under a lock is refused. Another place for the heap needs another layout of i686's addresses. The installed system is x86-64 and has the whole fault that is in the table below.
 * The rule that ends a program once swap is nearly full, at 90% of its slots, takes the free count under a watermark in the same second as the sign that memory is short, where `systemd-oomd`, whose limit it follows, asks for 90% of the memory used as well. The installed system has it.
 
 KVM:
