@@ -25,9 +25,9 @@
 #define MOST   (4 * CHUNK)
 #define DIR    VOLUME "/p0"
 /* The file that nobody syncs, by its number, and the name that the one whose
- * data the disk refused gets. */
+ * data the disk refused gets, one that replay.py knows for a load's. */
 #define BESIDE 0xbe51deu
-#define LOST   DIR "/lost"
+#define LOST   DIR "/a.fffff"
 
 /* The files that a sync answered for: each one's number is its place. */
 static struct {
