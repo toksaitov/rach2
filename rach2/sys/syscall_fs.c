@@ -38,6 +38,7 @@
 #include "fs/fd.h"
 #include "fs/debugfs.h"
 #include "fs/file.h"
+#include "fs/fasync.h"
 #include "fs/fowner.h"
 #include "dmabuf/dmabuf.h"
 #include "fs/lock.h"
@@ -285,13 +286,14 @@ static int fd_close_locks(const fd_entry_t *e, int installed)
  * descriptor is the last is decided in one atomic step on the count
  * (`fd_ofd_unref_unless_last`), since two descriptors of one description may
  * close at once in two tables; the last takes the description's epoll
- * registrations off the queues of what it names (`epoll_release_file`), before
- * the socket's reference goes, releases the objects and then ends the
- * description. The framebuffer's close drops one open description's ownership
- * reference (display/fbdev.c). The socket reference is counted for each
- * descriptor (`socket_ref` on dup and fork) and is dropped every time, the last
- * after the wait SO_LINGER asks for (`socket_close`). No descriptor is both an
- * object with operations and a socket.
+ * registrations and its record of O_ASYNC off the queues of what it names
+ * (`epoll_release_file`, `fasync_release`), before the socket's reference goes,
+ * releases the objects and then ends the description. The framebuffer's close
+ * drops one open description's ownership reference (display/fbdev.c). The
+ * socket reference is counted for each descriptor (`socket_ref` on dup and
+ * fork) and is dropped every time, the last after the wait SO_LINGER asks for
+ * (`socket_close`). No descriptor is both an object with operations and a
+ * socket.
  *
  * Returns the description when `e` was its last descriptor, for the caller to
  * end by `fd_ofd_unref`, or NULL.
@@ -302,6 +304,7 @@ static struct open_file *fd_release_held(fd_entry_t *e)
 
     if (last) {
         epoll_release_file(e->ofd);
+        fasync_release(e->ofd);
     }
     if (e->type == FD_TYPE_SOCKET && e->sock) {
         socket_close(e->sock);
@@ -1347,7 +1350,8 @@ static int32_t write_allowed(const fd_entry_t *entry)
  * a datagram past 65535 bytes is -EMSGSIZE; a raw, packet or netlink socket
  * sends as `socket_writev` says. A file of a mount is `file_write`'s. The
  * framebuffer has operations of its own (display/fbdev.c), and the console is
- * `console_write`'s.
+ * `console_write`'s. A write of an object with O_ASYNC that found no room for
+ * all its bytes has the owner told of the next (`fasync_wrote`).
  */
 static int32_t write_entry(fd_entry_t *entry, const char __user *buf, size_t requested)
 {
@@ -1373,7 +1377,7 @@ static int32_t write_entry(fd_entry_t *entry, const char __user *buf, size_t req
     count = USER_RW_LEN(requested);
 
     if (entry->ops) {
-        return write_ops(entry, buf, count, requested);
+        return fasync_wrote(entry, write_ops(entry, buf, count, requested), count);
     }
 
     if (entry->type == FD_TYPE_SOCKET) {
@@ -1382,11 +1386,11 @@ static int32_t write_entry(fd_entry_t *entry, const char __user *buf, size_t req
         }
         one.iov_base = (__force uintptr_t)buf;
         one.iov_len = count;
-        return socket_writev(entry, &one, 1);
+        return fasync_wrote(entry, socket_writev(entry, &one, 1), count);
     }
 
     if (entry->type == FD_TYPE_CONSOLE) {
-        return console_write(entry, buf, count);
+        return fasync_wrote(entry, console_write(entry, buf, count), count);
     }
 
     if (entry->type == FD_TYPE_FILE) {
@@ -1745,7 +1749,7 @@ static uint32_t iov_prefix(struct kernel_iovec *iov, int count, int into);
 static long writev_whole(fd_entry_t *entry, uintptr_t addr, int count)
 {
     struct kernel_iovec local[8], *iov = local;
-    long rc;
+    long rc, asked;
 
     if (count > (int)(sizeof(local) / sizeof(local[0]))) {
         iov = kmalloc((size_t)count * sizeof(*iov));
@@ -1753,7 +1757,7 @@ static long writev_whole(fd_entry_t *entry, uintptr_t addr, int count)
             return -ENOMEM;
         }
     }
-    rc = iov_import(iov, addr, count, -1);
+    asked = rc = iov_import(iov, addr, count, -1);
     if (rc > 0 && tap_is(entry)) {
         rc = tap_writev(entry, iov, count, (uint32_t)rc);
     } else if (rc > 0 && fuse_device_is(entry)) {
@@ -1774,6 +1778,7 @@ static long writev_whole(fd_entry_t *entry, uintptr_t addr, int count)
         } else {
             rc = pipe_writev(entry, iov, count);
         }
+        (void)fasync_wrote(entry, (int32_t)rc, (uint32_t)asked);
     }
     if (iov != local) {
         kfree(iov);
@@ -21122,15 +21127,19 @@ static int fcntl_direct_ok(fd_entry_t *entry)
     return fstat_getattr(entry, &kst) == 0 && (kst.st_mode & S_IFMT) == S_IFBLK;
 }
 
-/** F_SETFL on the held descriptor `entry`: set the O_APPEND, O_NONBLOCK and
- * O_DIRECT bits of `arg` on its description, in one atomic step
- * (`fd_ofd_status_set`). 0, -EPERM for a change of O_APPEND on an
- * append-only file, which Linux's setfl refuses either way, or -EINVAL for
- * a change of O_DIRECT on a file that cannot have it (`fcntl_direct_ok`),
- * as Linux's setfl answers after that. */
-static long fcntl_setfl(fd_entry_t *entry, uintptr_t arg)
+/** F_SETFL on the held descriptor `entry`, the caller's `fd`: turn O_ASYNC on
+ * or off as `arg` has it (`fasync_set`), for an object that sends signals, and
+ * set the O_APPEND, O_NONBLOCK and O_DIRECT bits of `arg` on its description,
+ * in one atomic step (`fd_ofd_status_set`). 0, -EPERM for a change of O_APPEND
+ * on an append-only file, which Linux's setfl refuses either way, -EINVAL for a
+ * change of O_DIRECT on a file that cannot have it (`fcntl_direct_ok`), as
+ * Linux's setfl answers after that, or an error of `fasync_set`, with the
+ * other flags as they were. */
+static long fcntl_setfl(int fd, fd_entry_t *entry, uintptr_t arg)
 {
     const uint32_t bits = OFD_APPEND | OFD_NONBLOCK | OFD_DIRECT;
+    int async = (arg & OFD_ASYNC) != 0;
+    long rc;
 
     if (!entry->ofd) {
         return 0;
@@ -21140,6 +21149,12 @@ static long fcntl_setfl(fd_entry_t *entry, uintptr_t arg)
     }
     if (((arg ^ entry->ofd->status_flags) & OFD_DIRECT) && !fcntl_direct_ok(entry)) {
         return -EINVAL;
+    }
+    if (async != fasync_on(entry->ofd) && fasync_has(entry)) {
+        rc = fasync_set(entry, fd, async);
+        if (rc != 0) {
+            return rc;
+        }
     }
     fd_ofd_status_set(entry->ofd, bits, (uint32_t)arg & bits);
     return 0;
@@ -21154,6 +21169,8 @@ enum {
     F_SETFL = 4,
     F_SETOWN = 8,
     F_GETOWN = 9,
+    F_SETSIG = 10,
+    F_GETSIG = 11,
     F_SETOWN_EX = 15,
     F_GETOWN_EX = 16,
     F_DUPFD_CLOEXEC = 1030,
@@ -21195,7 +21212,7 @@ static long fcntl_getown_ex(const fd_entry_t *entry, uintptr_t arg)
     return copy_to_user((void __user *)arg, &ex, sizeof(ex)) != 0 ? -EFAULT : 0;
 }
 
-static long fcntl_cmd(fd_entry_t *entry, int cmd, uintptr_t arg);
+static long fcntl_cmd(int fd, fd_entry_t *entry, int cmd, uintptr_t arg);
 
 /**
  * fcntl64(2) on i386 and fcntl(2) on x86-64: the descriptor, the command
@@ -21226,8 +21243,9 @@ static long fcntl_cmd(fd_entry_t *entry, int cmd, uintptr_t arg);
  *
  * F_SETOWN, F_GETOWN, F_SETOWN_EX and F_GETOWN_EX set and read the owner of
  * the description (fs/fowner.h), whom SIGURG goes to when a stream socket has
- * urgent data. O_ASYNC is ignored, so no SIGIO is sent to anyone, and F_SETSIG
- * is -EINVAL.
+ * urgent data, and the signal that O_ASYNC asks for when it can be read or
+ * written (fs/fasync.h). F_SETSIG and F_GETSIG set and read which signal that
+ * is, 0 for SIGIO; a number that is no signal's is -EINVAL.
  *
  * The record locks are `fcntl_lock`'s and the seals `fcntl_seals`'s.
  * F_GETPIPE_SZ gives a pipe's capacity, which bash asks before it writes a
@@ -21263,14 +21281,15 @@ long sys_fcntl64(isr_params_t *params)
         cmd != F_GETFD && cmd != F_SETFD && cmd != F_GETFL) {
         return -EBADF;
     }
-    return fcntl_cmd(entry, cmd, arg);
+    return fcntl_cmd(fd, entry, cmd, arg);
 }
 
 /**
  * fcntl's command `cmd` with its argument `arg` on the held descriptor
- * `entry`, which `sys_fcntl64` checked, as that function describes it.
+ * `entry`, the caller's `fd`, which `sys_fcntl64` checked, as that function
+ * describes it.
  */
-static long fcntl_cmd(fd_entry_t *entry, int cmd, uintptr_t arg)
+static long fcntl_cmd(int fd, fd_entry_t *entry, int cmd, uintptr_t arg)
 {
     switch (cmd) {
     case F_GETFD:
@@ -21283,6 +21302,7 @@ static long fcntl_cmd(fd_entry_t *entry, int cmd, uintptr_t arg)
         if (entry->ofd) {
             fl |= (int)(entry->ofd->status_flags &
                         (OFD_EXCL | OFD_APPEND | OFD_NONBLOCK | OFD_SYNC | OFD_DIRECT));
+            fl |= fasync_on(entry->ofd) ? OFD_ASYNC : 0;
         }
         if (entry->flags & FD_FLAG_PATH) {
             fl |= O_PATH;
@@ -21290,7 +21310,7 @@ static long fcntl_cmd(fd_entry_t *entry, int cmd, uintptr_t arg)
         return fl;
     }
     case F_SETFL:
-        return fcntl_setfl(entry, arg);
+        return fcntl_setfl(fd, entry, arg);
     case F_SETOWN:
         return fd_own_signed(entry, (int)arg);
     case F_GETOWN:
@@ -21299,6 +21319,10 @@ static long fcntl_cmd(fd_entry_t *entry, int cmd, uintptr_t arg)
         return fcntl_setown_ex(entry, arg);
     case F_GETOWN_EX:
         return fcntl_getown_ex(entry, arg);
+    case F_SETSIG:
+        return entry->ofd ? fown_signo_set(entry->ofd, arg) : 0;
+    case F_GETSIG:
+        return entry->ofd ? fown_signo(entry->ofd) : 0;
     case F_DUPFD:
     case F_DUPFD_CLOEXEC: {
         int newfd;

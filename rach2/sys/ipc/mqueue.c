@@ -304,7 +304,6 @@ static short mq_poll(fd_entry_t *e, short events, struct wait_queue **wq);
 
 #define FIGETBSZ      2u
 #define FIONREAD      0x541bu
-#define FIOASYNC      0x5452u
 #define FIOQSIZE      0x5460u
 #define FS_IOC_FIEMAP 0xc020660bu
 
@@ -316,11 +315,6 @@ static int32_t mq_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     uint64_t allocated = 0;
     int value;
 
-    if (request == FIOASYNC) {
-        if (copy_from_user(&value, (const void __user *)arg, sizeof(value)))
-            return -EFAULT;
-        return value ? -ENOTTY : 0;
-    }
     if (request == FS_IOC_FIEMAP)
         return -EOPNOTSUPP;
     if (request == FIGETBSZ || request == FIONREAD) {

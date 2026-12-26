@@ -9032,6 +9032,34 @@
       "native": {"plan": "native", "fixtures": [{"fixture": "workspace"}]}
     },
     {
+      "case_id": "guest.default.sigiomusl",
+      "behavior": "The owner of a descriptor with O_ASYNC is sent SIGIO, or the signal F_SETSIG chose, when a pipe, a Unix, TCP or UDP socket or a pseudo-terminal can be read or written, as on Linux 6.18.",
+      "units": ["default", "musl/sigiomusl"],
+      "domain": "guest",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}, "qemu": {"kernel": "kernel", "initrd": "test-image", "disks": [], "cpu": "max", "processors": 2, "memory_bytes": 134217728, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": []}},
+      "execution": {"program": "sigiomusl", "stdin": null, "role": "ordinary", "privileges": "any", "isolation": [], "children": "reaped", "cleanup": "the program waits for its children and closes what it opened"},
+      "assertions": [
+        {"assertion_id": "flag", "checks": "F_SETFL and FIOASYNC set and clear O_ASYNC of a pipe, which F_GETFL gives for each descriptor of the description; an eventfd, a regular file and a message queue keep none after F_SETFL and answer FIOASYNC with ENOTTY; F_SETSIG of 65 is EINVAL", "source": "program"},
+        {"assertion_id": "pipe", "checks": "a write to a pipe sends the reader's owner SIGIO with SI_KERNEL and a read the writer's, also when the pipe was not empty; none comes without an owner or once O_ASYNC is cleared", "source": "program"},
+        {"assertion_id": "chosen", "checks": "the signal of F_SETSIG has the code POLL_IN or POLL_OUT, the poll events and the descriptor, and SIGCHLD the code SI_SIGIO", "source": "program"},
+        {"assertion_id": "close", "checks": "the close of a pipe's last writer sends POLL_IN and that of another none; a description sends signals until its last descriptor closes and none after", "source": "program"},
+        {"assertion_id": "owner", "checks": "an owner by thread, by process and by group gets the signal, each process of the group one, and an owner of 0 nobody", "source": "program"},
+        {"assertion_id": "unix", "checks": "data on a Unix stream sends POLL_IN; room sends POLL_OUT after a send that failed with EAGAIN, and none after a send that was taken", "source": "program"},
+        {"assertion_id": "inet", "checks": "a connection to a listening TCP socket, data on a stream and a datagram each send a signal, and a send that was taken none; an accepted socket has no O_ASYNC", "source": "program"},
+        {"assertion_id": "pty", "checks": "O_ASYNC makes the caller the owner of a pseudo-terminal's master and the foreground group that of the slave; the slave's output sends the master's owner POLL_IN, a line of input sends the group SIGIO, and the slave's own writes send it none", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 120000000, "ceiling_us": 600000000}, "stages": {"boot": {"floor_us": 1000000, "initial_us": 60000000, "ceiling_us": 300000000}}},
+      "resources": {"cpu_millis": 2000, "cpu_ceiling_millis": 2000, "memory_bytes": 268435456, "disk_bytes": 0, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [{"name": "sigiomusl", "node": "tests/musl/sigiomusl", "per_architecture": true}, {"name": "kernel", "node": "rach2/kernel", "per_architecture": true}, {"name": "etude-guest", "node": "tools/etude/guest/etude-guest", "per_architecture": true}, {"name": "test-image", "node": "images/test.krffs", "per_architecture": true}],
+      "timing": [],
+      "native": {"plan": "native", "fixtures": [{"fixture": "workspace"}]}
+    },
+    {
       "case_id": "guest.default.privatefilemusl",
       "behavior": "Clean private tmpfs pages see shared stores and descriptor writes; private writes and fork copies stay isolated, truncation removes copies past EOF with SIGBUS, and mappings survive close and unlink.",
       "units": ["default", "musl/privatefilemusl"],

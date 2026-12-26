@@ -785,12 +785,9 @@ static void queue_operations(int fd)
         CHECK(e->ops->ioctl && e->ops->ioctl(e, 0x5460, 16) == 0, "FIOQSIZE succeeds");
         k_memcpy(&allocated, user + 16, sizeof(allocated));
         CHECK(!allocated, "the queue inode has no allocated blocks");
-        CHECK(e->ops->ioctl && e->ops->ioctl(e, 0x5452, 16) == 0, "async is already clear");
         CHECK(e->ops->ioctl && e->ops->ioctl(e, 2, 16) == 0, "FIGETBSZ succeeds");
         k_memcpy(&remaining, user + 16, sizeof(remaining));
         CHECK(remaining == PAGE_SIZE, "the queue block size is one page");
-        CHECK(e->ops->ioctl && e->ops->ioctl(e, 0x5452, 16) == -ENOTTY,
-              "a queue cannot enable async I/O");
         CHECK(e->ops->ioctl && e->ops->ioctl(e, 0xc020660b, 0) == -EOPNOTSUPP,
               "a queue has no extent map");
         CHECK(e->ops->ioctl && e->ops->ioctl(e, 0x1234, 16) == -ENOTTY,

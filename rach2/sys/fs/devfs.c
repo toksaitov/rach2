@@ -1491,7 +1491,7 @@ static const struct file_ops zero_ops = {dev_zero_read, dev_sink_write, dev_poll
 static const struct file_ops full_ops = {dev_zero_read, dev_full_write, dev_poll, dev_notty_ioctl,
                                          NULL,          NULL,           NULL,     0};
 static const struct file_ops rand_ops = {dev_rand_read, dev_sink_write, dev_poll, dev_notty_ioctl,
-                                         NULL,          NULL,           NULL,     0};
+                                         NULL,          NULL,           NULL,     FILE_OPS_ASYNC};
 
 /**
  * read of /dev/bootlog: the kernel's records in its ring, from the boot and
@@ -2129,12 +2129,12 @@ static int32_t dev_rtc_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 }
 
 static const struct file_ops rtc_ops = {dev_rtc_read, dev_rtc_write, dev_rtc_poll, dev_rtc_ioctl,
-                                        NULL,         NULL,          NULL,         0};
+                                        NULL,         NULL,          NULL,         FILE_OPS_ASYNC};
 
 /* The event devices' operations are evdev.c's, under its locks alone, the
  * mixer's mixer.c's and the audio device's dsp.c's. */
 static const struct file_ops evdev_ops = {evdev_read,  evdev_write, evdev_poll, evdev_ioctl,
-                                          evdev_close, NULL,        NULL,       0};
+                                          evdev_close, NULL,        NULL,       FILE_OPS_ASYNC};
 /* /dev/wsim: the medium of a software radio (wsim(4)). */
 static const struct file_ops wsim_ops = {wsim_read,  wsim_write, wsim_poll, wsim_ioctl,
                                          wsim_close, NULL,       NULL,      0};

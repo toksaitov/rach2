@@ -1211,6 +1211,21 @@ void epoll_release_file(struct open_file *ofd)
     (void)ofd;
 }
 
+/** No row gives a description O_ASYNC, so a last close has no record to
+ * take. */
+void fasync_release(struct open_file *ofd)
+{
+    (void)ofd;
+}
+
+/** Nor does a write have an owner to tell of room. */
+int32_t fasync_wrote(struct fd_entry *e, int32_t rc, uint32_t asked)
+{
+    (void)e;
+    (void)asked;
+    return rc;
+}
+
 /** No row waits for a description; a call fails the row. */
 int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 {

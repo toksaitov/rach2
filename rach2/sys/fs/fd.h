@@ -115,6 +115,7 @@ typedef enum {
 #define OFD_APPEND   02000    /* O_APPEND: every write goes to end-of-file */
 #define OFD_NONBLOCK 04000    /* O_NONBLOCK: a would-block returns -EAGAIN */
 #define OFD_DSYNC    010000   /* O_DSYNC: a write ends with an fdatasync */
+#define OFD_ASYNC    020000   /* O_ASYNC as fcntl gives it, which `fasync` stands for */
 #define OFD_SYNC     04010000 /* O_SYNC, O_DSYNC's bit with __O_SYNC: an fsync */
 #define OFD_DIRECT   040000   /* O_DIRECT: reads and writes go around the cache */
 
@@ -312,6 +313,12 @@ struct open_file {
     /* The owner fcntl's F_SETOWN gave the description (fowner.h), with a
      * reference, which the last unref drops; NULL before the first. */
     struct fown *owner;
+    /* The record of O_ASYNC (fasync.h), NULL without the flag, which the
+     * release of the last descriptor takes off the object's queue. */
+    struct fasync *fasync;
+    /* 1 once a write with O_ASYNC found no room, until the owner is told of
+     * some (`fasync_no_room`). */
+    volatile unsigned int no_room;
 };
 
 /* An open(2) made the description, which reports its open and close, and

@@ -36,6 +36,12 @@ in the open file description, as
 does with
 .Dv F_SETFL ,
 and zero clears it.
+.Dv FIOASYNC
+does the same for
+.Dv O_ASYNC ,
+but setting it is
+.Er ENOTTY
+for an object that sends no signal for it.
 They also accept
 .Dv FIOCLEX ,
 which sets the descriptor's close-on-exec flag, and
@@ -53,10 +59,6 @@ returns the inode size less the file position as an int, and
 returns zero allocated bytes as a 64-bit integer.
 .Dv FIGETBSZ
 returns the page size.
-.Dv FIOASYNC
-can clear async mode.
-Setting it returns
-.Er ENOTTY .
 .Dv FS_IOC_FIEMAP
 returns
 .Er EOPNOTSUPP .

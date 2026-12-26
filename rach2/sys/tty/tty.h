@@ -274,6 +274,10 @@ int tty_session_of(const struct tty *t);
  * namespace. */
 uint32_t tty_fg_seen(const struct tty *t);
 
+/** The foreground group of `t` by its kernel id, with the serial of the id's
+ * lifetime in `*serial`, or 0 for none. */
+uint32_t tty_fg_group(struct tty *t, uint64_t *serial);
+
 /**
  * Whether `t` is the controlling terminal of the process of `p`: the
  * terminal of its session, which it has not left by TIOCNOTTY

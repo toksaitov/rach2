@@ -42,6 +42,7 @@
 #include "timer.h"
 #include "vdso.h"
 #include "fs/fd.h"
+#include "fs/fasync.h"
 #include "fs/file.h"
 #include "ipc/pipe.h"
 #include "io/poll.h"
@@ -140,6 +141,8 @@
 #define FIONREAD 0x541B /* Bytes available to read */
 
 #define FIONBIO 0x5421 /* Set or clear O_NONBLOCK */
+
+#define FIOASYNC 0x5452 /* Set or clear O_ASYNC */
 
 #define FIONCLEX 0x5450 /* Clear close-on-exec */
 
@@ -2565,6 +2568,20 @@ static int32_t fd_ioctl_nbio(fd_entry_t *entry, uintptr_t arg)
     return 0;
 }
 
+/** FIOASYNC on the descriptor `fd`, whose entry is `entry`: turn O_ASYNC on
+ * when the int at `arg` is nonzero, and off when it is zero, as Linux's
+ * ioctl_fioasync does for every descriptor before the file's own ioctl. 0,
+ * -EFAULT, or for a change the error of `fasync_set`. */
+static int32_t fd_ioctl_async(fd_entry_t *entry, int fd, uintptr_t arg)
+{
+    int on;
+
+    if (copy_from_user(&on, (const void __user *)arg, sizeof(on)) != 0) {
+        return -EFAULT;
+    }
+    return (on != 0) == fasync_on(entry->ofd) ? 0 : fasync_set(entry, fd, on != 0);
+}
+
 /** The tty behind a descriptor for the shared terminal ioctls: the console for
  * a FD_TYPE_CONSOLE fd, the slave tty for a FD_TYPE_PTS (pty slave) fd and
  * for the device descriptor of a kernel-held slave (pty.h), else NULL. */
@@ -3098,8 +3115,9 @@ long sys_vhangup(isr_params_t *params)
  * request, `ioctl(-1, TCGETS)` included, and an O_PATH one is -EBADF to every
  * request, as on Linux. The requests then go, in order, to: FIOCLEX and
  * FIONCLEX, which set and clear the descriptor's close-on-exec flag, and
- * FIONBIO (`fd_ioctl_nbio`), which every descriptor answers, as Linux's
- * `do_vfs_ioctl` (fs/ioctl.c:809-817); a hung-up terminal description,
+ * FIONBIO and FIOASYNC (`fd_ioctl_nbio`, `fd_ioctl_async`), which every
+ * descriptor answers, as Linux's `do_vfs_ioctl` (fs/ioctl.c:809-817); a hung-up
+ * terminal description,
  * which answers -EIO, or -ENOTTY to TIOCSPGRP; FS_IOC_GETFLAGS and the other
  * file attribute requests (`fs_flags_ioctl`); FICLONE and FICLONERANGE
  * (`fs_clone_ioctl`); FIOSETOWN, SIOCSPGRP, FIOGETOWN and SIOCGPGRP on a
@@ -3120,7 +3138,7 @@ long sys_vhangup(isr_params_t *params)
  * reopened onto a regular file never reaches the speaker. `ioctl_fd` is the
  * call with its arguments taken out of the frame.
  *
- * An object with operations of its own has every request but the first three
+ * An object with operations of its own has every request but the first four
  * go to its `ioctl` (`ioctl_object`), but for a pseudo-terminal's, which go
  * through the whole list (`ioctl_in_turn`), as the console's and those on a
  * file do. A request that no file system answers on a file or a directory
@@ -3166,7 +3184,7 @@ static int32_t pty_master_mode_ioctl(fd_entry_t *entry, uint32_t request, uintpt
     }
 }
 
-/** The requests of `ioctl_fd` after FIOCLEX, FIONCLEX and FIONBIO, on
+/** The requests of `ioctl_fd` after FIOCLEX, FIONCLEX, FIONBIO and FIOASYNC, on
  * `entry`, an open descriptor of the caller's, each asked of in the order
  * `sys_ioctl` gives. */
 static long ioctl_in_turn(fd_entry_t *entry, uint32_t request, uintptr_t arg)
@@ -3223,7 +3241,7 @@ static long ioctl_in_turn(fd_entry_t *entry, uint32_t request, uintptr_t arg)
 }
 
 /**
- * The requests of `ioctl_fd` after FIOCLEX, FIONCLEX and FIONBIO on
+ * The requests of `ioctl_fd` after FIOCLEX, FIONCLEX, FIONBIO and FIOASYNC on
  * `entry`, which has operations of its own: those of an end of a
  * pseudo-terminal are `ioctl_in_turn`'s, and any other's go in Linux's order:
  * FICLONE and FICLONERANGE, which `do_vfs_ioctl` answers for a descriptor of
@@ -3292,6 +3310,9 @@ long ioctl_fd(int fd_num, uint32_t request, uintptr_t arg)
     }
     if (request == FIONBIO) {
         return fd_ioctl_nbio(entry, arg);
+    }
+    if (request == FIOASYNC) {
+        return fd_ioctl_async(entry, fd_num, arg);
     }
     if (fs_ioctl_none(entry, request)) {
         return -ENOTTY;

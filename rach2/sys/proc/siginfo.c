@@ -39,10 +39,8 @@
 #define NSIGPOLL 6
 #define NSIGSYS  2
 
-/* The code of a SIGIO a descriptor's owner is sent, Linux's SI_SIGIO, and
- * the lowest negative code of the run from SI_USER down, SI_DETHREAD, with
+/* The lowest negative code of the run from SI_USER down, SI_DETHREAD, with
  * the one below it whose layout Linux knows, SI_ASYNCNL. */
-#define SI_SIGIO    (-5)
 #define SI_DETHREAD (-7)
 #define SI_ASYNCNL  (-60)
 

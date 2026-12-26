@@ -76,6 +76,9 @@
 #define SI_MESGQ       (-3)
 #define SI_TKILL       (-6)
 #define SI_TIMER       (-2)
+/* The code of a signal F_SETSIG chose, for one whose codes above 0 have
+ * meanings of their own. */
+#define SI_SIGIO       (-5)
 #define ILL_ILLOPN     2
 #define FPE_INTDIV     1
 #define FPE_FLTDIV     3

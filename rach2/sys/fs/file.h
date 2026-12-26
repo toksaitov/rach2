@@ -59,7 +59,7 @@ struct file_ops {
      * -EINVAL for a negative result or an unknown `whence`, -ESPIPE for an
      * object with no position. */
     int64_t (*llseek)(fd_entry_t *e, int64_t offset, int whence);
-    /* FILE_OPS_POSITIONED or 0. */
+    /* FILE_OPS_POSITIONED, FILE_OPS_ASYNC or 0. */
     uint32_t flags;
 };
 
@@ -72,6 +72,10 @@ struct file_ops {
  * stream, which pread64 refuses with ESPIPE.
  */
 #define FILE_OPS_POSITIONED 1u
+
+/* The object sends a signal for O_ASYNC (fasync.h): its `poll` names one queue
+ * for the description's life, whose wakes give the kinds of change. */
+#define FILE_OPS_ASYNC 2u
 
 /** Whether `entry` is a file or a directory, /proc's, /sys's and /dev's
  * directories among them, whose type has no request of its own, and `request`

@@ -780,7 +780,7 @@ static void inotify_close(fd_entry_t *e)
 }
 
 static const struct file_ops inotify_ops = {inotify_read,  NULL, inotify_poll, inotify_ioctl,
-                                            inotify_close, NULL, NULL,         0};
+                                            inotify_close, NULL, NULL,         FILE_OPS_ASYNC};
 
 int inotify_is(int fd)
 {

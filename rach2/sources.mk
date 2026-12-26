@@ -231,6 +231,7 @@ C_SRC_SHARED = kernel.c \
     sys/fs/krffsmount.c \
     sys/fs/fd.c \
     sys/fs/fowner.c \
+    sys/fs/fasync.c \
     sys/fs/lock.c \
     sys/fs/tmpfs.c \
     sys/fs/pathbuf.c \

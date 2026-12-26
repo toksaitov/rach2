@@ -57,6 +57,7 @@
 #include "synthfs.h"
 #include "sysfs.h"
 #include "fd.h"
+#include "fasync.h"
 #include "file.h"
 #include "devfs.h"
 #include "krffs.h"
@@ -13732,6 +13733,7 @@ static int procfs_gen_fdinfo(struct procfs_text *t, int pid, int fd, uint32_t pi
     if (e->ofd) {
         flags |=
             e->ofd->status_flags & (OFD_EXCL | OFD_APPEND | OFD_NONBLOCK | OFD_SYNC | OFD_DIRECT);
+        flags |= fasync_on(e->ofd) ? OFD_ASYNC : 0;
     }
     if (e->flags & FD_FLAG_PATH) {
         flags |= 010000000u;

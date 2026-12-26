@@ -191,6 +191,15 @@ uint32_t tty_fg_seen(const struct tty *t)
     return t->fg_pgid > 0 ? pid_nums_seen(&t->fg_nums, (uint32_t)t->fg_pgid) : 0;
 }
 
+uint32_t tty_fg_group(struct tty *t, uint64_t *serial)
+{
+    uint32_t flags = tty_lock(t), group = t->fg_pgid > 0 ? (uint32_t)t->fg_pgid : 0;
+
+    *serial = t->fg_serial;
+    tty_unlock(t, flags);
+    return group;
+}
+
 int tty_is_ctty(const struct tty *t, const process_t *p)
 {
     return t->sid != 0 && t->sid == (int)p->sid && !p->tg->tty_detached;

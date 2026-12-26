@@ -2687,6 +2687,13 @@ uint32_t timer_now_us(void)
     return us++;
 }
 
+/** No row gives a description O_ASYNC, so a last close has no record to
+ * take. */
+void fasync_release(struct open_file *ofd)
+{
+    (void)ofd;
+}
+
 /** One processor: nothing to wait for. */
 void arch_relax(void)
 {}
