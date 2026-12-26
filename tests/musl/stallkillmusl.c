@@ -47,8 +47,11 @@
  * threads wait for the disk most of the time. In such a unit it stands at 66%
  * here and at 56 to 60% on Linux 6.18; with 5000 requests a second at 50 to
  * 52% here and 45 to 49% there, about the limit, and on a disk as fast as the
- * host's memory at 27% and 31%, where nothing is ended. Under TCG a fault's
- * own work takes as long as its read:
+ * host's memory at 27% and 31%, where nothing is ended. What else the host
+ * does moves the figure by ten points and more, up or down and on Linux too, so
+ * a unit that does not stand at the limit for STALL_LAST seconds within the
+ * wait fails with a line of its own: the rule was not tried. Under TCG a
+ * fault's own work takes as long as its read:
  *
  *     exec /musl/stallkillmusl /dev/disk0p1
  */
@@ -480,7 +483,10 @@ static double watch(pid_t pid, int fd, double start, int *status, double *over)
             died = now() - start;
             kill(pid, SIGKILL);
             waitpid(pid, status, 0);
-            fail("stall: no victim within the wait");
+            fail(*over != 0 && died - *over > STALL_LAST
+                     ? "stall: no victim within the wait, with the unit at the limit"
+                     : "stall: the unit stood too short at the limit within the wait to try "
+                       "the rule");
             break;
         }
         /* interval: the rows read the machine every 100 ms */
