@@ -1,7 +1,8 @@
 #!/bin/sh
 # build.sh TREE OUT: the roots OUT/r/call-64.root and call-32.root with call.c
-# as their init, net-64.root and net-32.root with net.c, and the ext2 volumes
-# for run.sh. TREE is a built tree, for its musl and its KRFFS tools.
+# as their init, net-64.root and net-32.root with net.c, other-64.root and
+# other-32.root with other.c, and the ext2 volumes for run.sh. TREE is a built
+# tree, for its musl and its KRFFS tools.
 set -eu
 S=$(cd "$(dirname "$0")" && pwd)
 T=$(cd "$1" && pwd)
@@ -11,9 +12,10 @@ for bits in 64 32; do
     64) cc=x86_64-elf-gcc m=$T/build/x86_64/vendor-work/musl/install ;;
     *) cc=i686-elf-gcc m=$T/vendor/musl/install ;;
     esac
-    for prog in call net; do
+    for prog in call net other; do
         o=$2/r/$prog-$bits
         "$cc" "-m$bits" -std=gnu11 -static -nostdlib -nostartfiles -O2 -w -isystem "$m/include" \
+            -idirafter /usr/include -idirafter /usr/include/x86_64-linux-gnu \
             -Wl,-z,max-page-size=0x1000 -o "$o" "$m/lib/crt1.o" "$m/lib/crti.o" "$S/$prog.c" \
             "$m/lib/libc.a" "$("$cc" "-m$bits" -print-libgcc-file-name)" "$m/lib/crtn.o"
         printf 'dir 0755 /sbin\ndir 1777 /tmp\nfile 0755 /sbin/init %s\n' "$o" > "$o.list"
