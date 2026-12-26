@@ -1352,9 +1352,10 @@ static int32_t cred_access_attrs(const struct vfs_ref *r, const struct vfs_stat 
 }
 
 /** The fixture has no set-id file to clear before truncation. */
-static int write_kill_setid(struct open_file *ofd)
+static int cut_kill_setid(struct open_file *ofd, uint32_t *events)
 {
     (void)ofd;
+    *events = 0;
     return 0;
 }
 
