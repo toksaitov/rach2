@@ -78,13 +78,17 @@
 #define OOM_HEAP        5 /* "kernel heap": the heap's addresses are used up */
 #define OOM_REASONS     6
 
-/* What a thread's system call was refused (`call_refused` in its record): what
- * its process waits for until it may have it, or a frame of the kernel's when
- * none was free at all, for which the call asks for a while (`mem_call_wait`).
- * Above the two bits of the kind is the errno that the program is told instead
- * of ENOMEM once the wait is over in vain, 0 for none (`call_refused_as`). */
+/* What a thread's system call was refused (`call_refused` in its record):
+ * what its process waits for until it may have it; a frame of the kernel's
+ * when none was free at all, for which the call asks for a while
+ * (`mem_call_wait`); or a page that the call was to bring in, as mlock's or
+ * that of another process, for which it waits as for the first and no longer
+ * than for the second. Above the two bits of the kind is the errno that the
+ * program is told instead of ENOMEM once the wait is over in vain, 0 for
+ * none (`call_refused_as`). */
 #define CALL_REFUSED     1u
 #define CALL_NO_FRAME    2u
+#define CALL_PAGE        3u
 #define CALL_KIND        3u
 #define CALL_ERRNO_SHIFT 2
 
@@ -161,7 +165,10 @@ void mem_fault_end(void);
  * its first wait, whose tick is kept in `*since`, 0 before it. The reserve
  * refuses its process nothing, so no count of free frames says when the call
  * would do, and one that needs more than there is gives all back as it fails
- * and would run again for ever.
+ * and would run again for ever. One refused a page that it was to bring in,
+ * CALL_PAGE, waits as the others and has the same four seconds, after which it
+ * fails as it would at once: no process may be ended for a page that a
+ * privileged process asks for while every frame is held by one that is spared.
  *
  * With interrupts on and no regions' lock or spinlock. May sleep.
  */

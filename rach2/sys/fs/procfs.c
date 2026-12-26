@@ -72,6 +72,7 @@
 #include "../block/usbdisk.h"
 #include "../tty/pty.h"
 #include "../proc/tgroup.h"
+#include "../proc/refusal.h"
 #include "../proc/seccomp.h"
 #include "../proc/ns.h"
 #include "../proc/pidfd.h"
@@ -2080,12 +2081,15 @@ int procfs_own_fd_ref(int fd, struct vfs_ref *out, char *path, int how, struct f
  * read here. Each read stays within one page, so a page the address space
  * cannot read ends the text there and keeps the bytes before it, as Linux's
  * access_remote_vm does; so does SIGKILL ending the wait for the regions'
- * lock, which access_remote_vm waits for with `mmap_read_lock_killable`.
+ * lock, which access_remote_vm waits for with `mmap_read_lock_killable`. A
+ * page refused memory sets `nomem` instead, as an append that finds no room
+ * does, so that the read waits for reclaim and makes its text again.
  */
 static void ap_memory(struct procfs_text *t, struct mm *mm, uintptr_t start, uintptr_t end,
                       int to_nul)
 {
     char chunk[128];
+    int rc;
 
     while (start < end) {
         uintptr_t page_left = (uintptr_t)PAGE_SIZE - (start & ((uintptr_t)PAGE_SIZE - 1));
@@ -2096,7 +2100,9 @@ static void ap_memory(struct procfs_text *t, struct mm *mm, uintptr_t start, uin
         if (n > page_left) {
             n = (uint32_t)page_left;
         }
-        if (paging_access(mm, start, chunk, n, PAGING_ACCESS_KILLABLE) != 0) {
+        rc = paging_access(mm, start, chunk, n, PAGING_ACCESS_KILLABLE);
+        if (rc != 0) {
+            t->nomem |= rc == -ENOMEM;
             return;
         }
         for (i = 0; i < n; i++) {
@@ -2124,12 +2130,13 @@ static void ap_memory(struct procfs_text *t, struct mm *mm, uintptr_t start, uin
  *
  * The address space and its bounds are read from `p` once, before the first
  * read, which may sleep, and one count of that address space is held across
- * every read, since an exec meanwhile gives `p` another.
+ * every read, since an exec meanwhile gives `p` another. A last byte whose page
+ * was refused memory does not tell which of the two shows, and sets `nomem`.
  */
 static int procfs_gen_cmdline(struct procfs_text *t, process_t *p)
 {
     struct mm *mm;
-    int i;
+    int i, rc;
 
     mm = proc_get_mm(p);
     if (mm && mm->arg_end > mm->arg_start) {
@@ -2139,7 +2146,10 @@ static int procfs_gen_cmdline(struct procfs_text *t, process_t *p)
         uintptr_t env_end = mm->env_end;
         char last = '\0';
 
-        if (paging_access(mm, end - 1, &last, 1, PAGING_ACCESS_KILLABLE) != 0 || last == '\0') {
+        rc = paging_access(mm, end - 1, &last, 1, PAGING_ACCESS_KILLABLE);
+        if (rc == -ENOMEM) {
+            t->nomem = 1;
+        } else if (rc != 0 || last == '\0') {
             ap_memory(t, mm, start, end, 0);
         } else {
             if (env_start == end && env_end > end) {
@@ -9977,23 +9987,28 @@ static struct mm *procfs_mem_mm(const struct procfs_file *f);
  * Whether the arguments of `mm`, on which the caller holds a user's count,
  * are as the program was given them, in `*start` and `*end`: their last
  * byte is the NUL of the last one. A program that set a title over them has
- * it elsewhere (`procfs_gen_cmdline`). Reads memory, which may sleep.
+ * it elsewhere (`procfs_gen_cmdline`). -ENOMEM when that byte's page was
+ * refused memory. Reads memory, which may sleep.
  */
 static int cmdline_whole(struct mm *mm, uintptr_t *start, uintptr_t *end)
 {
     char last = '\0';
+    int rc;
 
     *start = mm->arg_start;
     *end = mm->arg_end;
-    return paging_access(mm, *end - 1, &last, 1, PAGING_ACCESS_KILLABLE) != 0 || last == '\0';
+    rc = paging_access(mm, *end - 1, &last, 1, PAGING_ACCESS_KILLABLE);
+    return rc == -ENOMEM ? rc : rc != 0 || last == '\0';
 }
 
 /**
  * Copy to `buf`, at most `count` bytes, the strings of `mm` from `start` to
  * `end` past the description's offset, which moves past what is copied; a
  * page that cannot be read ends them there. Drops the user's count the
- * caller holds on `mm`. The bytes copied, 0 at the end, or -EFAULT when none
- * could be copied.
+ * caller holds on `mm`. The bytes copied, 0 at the end, or, when none could be
+ * copied, -EFAULT, or -ENOMEM for a page refused memory, with which the read
+ * waits for reclaim and runs again (`syscall_refused_again`): 0 would tell the
+ * reader that the strings end there.
  */
 static int32_t procfs_mm_strings(fd_entry_t *e, struct mm *mm, uintptr_t start, uintptr_t end,
                                  char __user *buf, uint32_t count)
@@ -10017,7 +10032,9 @@ static int32_t procfs_mm_strings(fd_entry_t *e, struct mm *mm, uintptr_t start, 
         if (n > PAGE_SIZE - (start & (PAGE_SIZE - 1u))) {
             n = (uint32_t)(PAGE_SIZE - (start & (PAGE_SIZE - 1u)));
         }
-        if (paging_access(mm, start, piece, n, PAGING_ACCESS_KILLABLE) != 0) {
+        rc = paging_access(mm, start, piece, n, PAGING_ACCESS_KILLABLE);
+        if (rc != 0) {
+            rc = rc == -ENOMEM ? rc : 0;
             break;
         }
         if (copy_to_user(buf + done, piece, n) != 0) {
@@ -10037,7 +10054,7 @@ static int32_t procfs_mm_strings(fd_entry_t *e, struct mm *mm, uintptr_t start, 
  * the address space the open allowed as it is then and with no limit on its
  * length, as Linux's `environ_read` does (fs/proc/base.c in 6.12); empty
  * once nothing runs in that address space. The bytes read, 0 at the end, or
- * -EFAULT (`procfs_mm_strings`).
+ * -EFAULT or -ENOMEM (`procfs_mm_strings`).
  */
 static int32_t procfs_environ_read(fd_entry_t *e, char __user *buf, uint32_t count)
 {
@@ -10059,7 +10076,7 @@ static int32_t procfs_environ_read(fd_entry_t *e, char __user *buf, uint32_t cou
  * present address space. A title set over the arguments, and the name of a
  * process that has none, are read from a text (`procfs_gen_cmdline`). The
  * bytes read, 0 at the end, -ESRCH for the arguments of a process that is
- * gone, or -EFAULT when none could be copied.
+ * gone, or -EFAULT or -ENOMEM when none could be copied.
  */
 static int32_t procfs_strings_read(fd_entry_t *e, char __user *buf, uint32_t count)
 {
@@ -10067,6 +10084,7 @@ static int32_t procfs_strings_read(fd_entry_t *e, char __user *buf, uint32_t cou
     uintptr_t start, end;
     process_t *p;
     struct mm *mm;
+    int whole;
 
     if (f->origin_file == SYNTH_PROC_ENVIRON) {
         return procfs_environ_read(e, buf, count);
@@ -10081,9 +10099,10 @@ static int32_t procfs_strings_read(fd_entry_t *e, char __user *buf, uint32_t cou
         mm_put(mm);
         return procfs_read(e, buf, count);
     }
-    if (!cmdline_whole(mm, &start, &end)) {
+    whole = cmdline_whole(mm, &start, &end);
+    if (whole <= 0) {
         mm_put(mm);
-        return procfs_read(e, buf, count);
+        return whole < 0 ? whole : procfs_read(e, buf, count);
     }
     return procfs_mm_strings(e, mm, start, end, buf, count);
 }
@@ -10583,13 +10602,14 @@ static struct mm *procfs_mem_mm(const struct procfs_file *f)
  * transfer goes no further
  * than a page at a time, and all of a page or none of it is done, so one
  * that meets an address no region allows has done every byte before it:
- * those are returned and the offset moves past them. When none could be,
- * -EIO, -EFAULT for the caller's buffer, or -ENOMEM (`paging_access`); 0
- * once nothing runs in the address space; and -EIO for an offset past the
- * machine's addresses, or when SIGKILL ends the wait for the regions' lock,
- * as Linux's mem_rw gives it when access_remote_vm's killable take fails.
- * It has a user's count for the length of the call, which may sleep
- * bringing a page in while the process ends.
+ * those are returned and the offset moves past them. When none could be, -EIO,
+ * or -EFAULT for the caller's buffer; a page refused memory is -EIO too, as
+ * Linux's mem_rw has it, once the call has waited for reclaim
+ * (`call_refused_as`). 0 once nothing runs in the address space; and -EIO for
+ * an offset past the machine's addresses, or when SIGKILL ends the wait for
+ * the regions' lock, as Linux's mem_rw gives it when access_remote_vm's
+ * killable take fails. It has a user's count for the length of the call, which
+ * may sleep bringing a page in while the process ends.
  */
 static int32_t procfs_mem_access(fd_entry_t *e, char __user *dst, const char __user *src,
                                  uint32_t count, int write)
@@ -10627,7 +10647,11 @@ static int32_t procfs_mem_access(fd_entry_t *e, char __user *dst, const char __u
             }
         }
         if (rc != 0) {
-            rc = rc == -EINTR ? -EIO : rc; /* access_remote_vm's 0, mem_rw's -EIO */
+            if (rc == -EINTR) {
+                rc = -EIO; /* access_remote_vm's 0, mem_rw's -EIO */
+            } else if (rc == -ENOMEM) {
+                rc = call_refused_as(-EIO);
+            }
             break;
         }
         done += n;

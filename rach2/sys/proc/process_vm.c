@@ -16,6 +16,7 @@
 #include "percpu.h"
 #include "pidfd.h"
 #include "process.h"
+#include "refusal.h"
 #include "sched.h"
 #include "tgroup.h"
 #include "../arch/arch.h"
@@ -164,6 +165,14 @@ static int32_t pvm_access(const process_t *t, int (*may)(const process_t *, cons
     return rc;
 }
 
+/** The error of a remote page for which `paging_access` gave `rc`: -EFAULT
+ * for one it cannot reach, and for one refused memory too, as Linux tells no
+ * other, but once the call has waited for reclaim (`call_refused_as`). */
+static int32_t pvm_error(int32_t rc)
+{
+    return rc == -ENOMEM ? call_refused_as(-EFAULT) : rc == -EIO ? -EFAULT : rc;
+}
+
 /**
  * Move `n` bytes, within one page on each side, between the caller's `laddr`
  * and `raddr` of `mm`: a read into the caller with `write` 0, a write into
@@ -192,12 +201,11 @@ static int32_t pvm_move(struct mm *mm, uintptr_t laddr, uintptr_t raddr, uint32_
         if (copy_from_user(buf, (const void __user *)laddr, n) != 0) {
             return -EFAULT;
         }
-        rc = paging_access(mm, raddr, buf, n, 1);
-        return rc == -EIO ? -EFAULT : rc;
+        return pvm_error(paging_access(mm, raddr, buf, n, 1));
     }
     rc = paging_access(mm, raddr, buf, n, 0);
     if (rc != 0) {
-        return rc == -EIO ? -EFAULT : rc;
+        return pvm_error(rc);
     }
     return copy_to_user((void __user *)laddr, buf, n) != 0 ? -EFAULT : 0;
 }
@@ -213,7 +221,8 @@ static uintptr_t pvm_min(uintptr_t a, uintptr_t b)
  * `l`, until either side ends or a page fails. Pieces stop at each page of
  * either side, so that a failure leaves every byte before its page moved, as
  * Linux's pinning of whole pages does. Returns the bytes moved, or the
- * error when none were. Give way between pieces, while neither address
+ * error when none were, so that a call that found no memory runs again only
+ * with nothing moved. Give way between pieces, while neither address
  * space's regions are locked.
  */
 static long pvm_copy(struct mm *mm, const struct pvm_vec *l, unsigned long lcnt,

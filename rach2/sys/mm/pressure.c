@@ -3999,18 +3999,35 @@ int mem_limit_room(void)
            charge_ops->oom(limit_group_take(), 1, NULL, 0) == MEM_LIMIT_ROOM;
 }
 
-/** `mem_page_wait` for a page that a pre-fault wants, `fault`, or
- * `mem_call_wait`. */
-static int frames_wait(int fault)
+/* How long a call asks again in all (`ask_over`): twice what the choice of a
+ * victim and the wait for its memory take. */
+#define ASK_TICKS (2u * (OOM_STALL_TICKS + OOM_REAP_WAIT))
+
+/** Whether ASK_TICKS have passed since the first turn of a call that asks again
+ * for memory, whose tick is kept in `*since`, 0 before it. */
+static int ask_over(uint64_t *since)
 {
-    if (current_proc->swapoff) {
+    uint64_t now = tick_count();
+
+    if (*since == 0) {
+        *since = now;
+    }
+    return now - *since >= ASK_TICKS;
+}
+
+/** `mem_page_wait` for a page that a pre-fault wants, `fault`, or
+ * `mem_call_wait`, which ends without the frames once `ask_over` says so of
+ * `since`, when that is not NULL. */
+static int frames_wait(int fault, uint64_t *since)
+{
+    if (current_proc->swapoff || (since && ask_over(since))) {
         return 0;
     }
     if (current_proc->heap_refused != 0) {
         return heap_wait(fault);
     }
     do {
-        if (call_wait_ended()) {
+        if (call_wait_ended() || (since && ask_over(since))) {
             return 0;
         }
         if (refused_reclaim(fault)) {
@@ -4026,27 +4043,14 @@ static int frames_wait(int fault)
 
 int mem_page_wait(void)
 {
-    return frames_wait(1);
+    return frames_wait(1, NULL);
 }
 
-/* How long a call asks again in all (`ask_turn`): twice what the choice of a
- * victim and the wait for its memory take. */
-#define ASK_TICKS (2u * (OOM_STALL_TICKS + OOM_REAP_WAIT))
-
 /** Give reclaim a turn and wait a tick before the current process asks again
- * for memory: 1, or 0 once it is ending or ASK_TICKS have passed since the
- * first turn, whose tick is kept in `*since`. */
+ * for memory: 1, or 0 once it is ending or its time is over (`ask_over`). */
 static int ask_turn(uint64_t *since)
 {
-    uint64_t now = tick_count();
-
-    if (call_wait_ended()) {
-        return 0;
-    }
-    if (*since == 0) {
-        *since = now;
-    }
-    if (now - *since >= ASK_TICKS) {
+    if (call_wait_ended() || ask_over(since)) {
         return 0;
     }
     mem_balance();
@@ -4056,8 +4060,12 @@ static int ask_turn(uint64_t *since)
 
 int mem_call_wait(uint64_t *since)
 {
-    return (current_proc->call_refused & CALL_KIND) == CALL_NO_FRAME ? ask_turn(since)
-                                                                     : frames_wait(0);
+    uint32_t kind = current_proc->call_refused & CALL_KIND;
+
+    if (kind == CALL_NO_FRAME) {
+        return ask_turn(since);
+    }
+    return frames_wait(0, kind == CALL_PAGE ? since : NULL);
 }
 
 int mem_ask_again(uint64_t *since)

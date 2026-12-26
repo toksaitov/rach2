@@ -6,6 +6,7 @@
 
 #include "ns.h"
 #include "pidfd.h"
+#include "refusal.h"
 #include "sched.h"
 #include "sigframe.h"
 #include "tgroup.h"
@@ -935,7 +936,9 @@ static void ptrace_unfreeze(process_t *t)
  * Linux's `ptrace_access_vm`, for an address space that is not dumpable:
  * one that an exec of an image the caller may not read or with ids the
  * caller lacks, a change of the thread's ids, or PR_SET_DUMPABLE made so
- * after the attach. 0, or -EIO or -ENOMEM from `paging_access`.
+ * after the attach. 0, or -EIO; a page that was refused memory has the call
+ * wait for reclaim and run again first, with the tracee's stop let go
+ * (`call_refused_as`). A word stored in part is stored whole by the next run.
  */
 static int32_t tracee_memory(process_t *t, uintptr_t addr, void *word, uint32_t len, int write)
 {
@@ -947,7 +950,7 @@ static int32_t tracee_memory(process_t *t, uintptr_t addr, void *word, uint32_t 
                            PAGING_ACCESS_FORCE | (write ? PAGING_ACCESS_WRITE : 0));
     }
     mm_put(mm);
-    return rc;
+    return rc == -ENOMEM ? call_refused_as(-EIO) : rc;
 }
 
 /** PTRACE_GETSIGINFO and PTRACE_SETSIGINFO: the siginfo of the frozen stop

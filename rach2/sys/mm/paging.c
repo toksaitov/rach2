@@ -20,6 +20,7 @@
 #include "../lib/refcount.h"
 #include "../proc/process.h"
 #include "../proc/ptrace.h"
+#include "../proc/refusal.h"
 #include "../proc/sched.h"
 #include "../proc/smp.h"
 #include "../proc/tgroup.h"
@@ -3111,6 +3112,41 @@ void paging_zap_note(struct mm *mm)
     mm_ptl_unlock(mm, lock);
 }
 
+/** Begin to bring in one page for a system call that waits for memory as it
+ * returns: the marks of the call's earlier refusals go to `*was`, so that
+ * those `bring_end` finds are this page's. */
+static void bring_begin(struct call_marks *was)
+{
+    call_marks_keep(was);
+    refusals_forget();
+}
+
+/**
+ * End what `bring_begin` began, with `rc` the page's 0 or -errno, and return
+ * it: -ENOMEM in place of -EIO when the page was refused memory
+ * (`frame_refused`), as Linux's get_user_pages tells VM_FAULT_OOM from an
+ * address it may not reach. The call is then marked CALL_PAGE, by which it
+ * waits for reclaim and runs again (`syscall_refused_again`), or keeps the mark
+ * of a table that found no frame; a refusal that marked nothing, as a file's
+ * own, marks it as such a one (`mem_no_frame`). After any other result the
+ * marks of `*was` are back.
+ */
+static int bring_end(const struct call_marks *was, int rc)
+{
+    if (rc == -EIO && current_proc && current_proc->frame_refused) {
+        if (!current_proc->call_refused) {
+            mem_no_frame(1);
+        } else if (current_proc->call_refused == CALL_REFUSED) {
+            current_proc->call_refused = CALL_PAGE;
+        }
+        rc = -ENOMEM;
+    }
+    if (rc != -ENOMEM) {
+        call_marks_put(was);
+    }
+    return rc;
+}
+
 /**
  * A region that is private and writable has its pages brought in for a write,
  * which gives each its own frame now, as Linux's populate breaks the sharing
@@ -3118,25 +3154,26 @@ void paging_zap_note(struct mm *mm)
  * made dirty for nothing. A region with no access, device memory or
  * memfd_secret's is passed over, as Linux's populate passes over a VM_IO
  * region and one its get_user_pages refuses, and a guard page stops the
- * populate with -2, as Linux's get_user_pages fails on one. Each
+ * populate with -EFAULT, as Linux's get_user_pages fails on one. Each
  * page brought in counts as a fault (`fault_count`), as Linux counts its
  * populate's. The regions' lock is taken to read, as Linux's __mm_populate
  * takes it after the change that asked for the pages has let it go
  * (mm/gup.c), and each page's region is found again, since the lock may
  * go around a page's fill.
  */
-int vm_populate(uintptr_t start, uintptr_t end)
+int vm_populate(uintptr_t start, uintptr_t end, uintptr_t *at)
 {
+    struct call_marks was;
     struct mm *mm;
     uintptr_t page;
     int rc = 0;
 
     if (!current_proc || !current_proc->mm) {
-        return -1;
+        return -EIO;
     }
     mm = current_proc->mm;
     mmap_read_lock(mm);
-    for (page = start & ~(PAGE_SIZE - 1); rc == 0 && page < end; page += PAGE_SIZE) {
+    for (page = start & ~(PAGE_SIZE - 1); page < end; page += PAGE_SIZE) {
         const vma_t *vma = vm_find(&mm->vm, page);
         int write;
 
@@ -3144,15 +3181,20 @@ int vm_populate(uintptr_t start, uintptr_t end)
             continue;
         }
         if (vm_guarded(&mm->vm, page)) {
-            rc = -2;
+            rc = -EFAULT;
             break;
         }
         write = (vma->prot & VM_PROT_WRITE) && vma->type != VM_SHARED;
-        if (!vm_resolve(page, write)) {
-            rc = -1;
+        bring_begin(&was);
+        rc = bring_end(&was, vm_resolve(page, write) ? 0 : -EIO);
+        if (rc != 0) {
+            break;
         }
     }
     mmap_unlock(mm);
+    if (at) {
+        *at = page;
+    }
     return rc;
 }
 
@@ -3992,6 +4034,7 @@ int paging_access(struct mm *mm, uintptr_t addr, void *buf, uint32_t len, int fl
 {
     int killable = (flags & PAGING_ACCESS_KILLABLE) != 0 && current_proc;
     struct mm *outer = current_proc ? current_proc->access_mm : NULL;
+    struct call_marks was;
     uint8_t *p = buf;
     int rc = 0, lost = 0;
 
@@ -4013,7 +4056,8 @@ int paging_access(struct mm *mm, uintptr_t addr, void *buf, uint32_t len, int fl
             rc = -EINTR;
             break;
         }
-        rc = access_page(mm, addr, p, chunk, flags);
+        bring_begin(&was);
+        rc = bring_end(&was, access_page(mm, addr, p, chunk, flags));
         addr += chunk;
         p += chunk;
         len -= chunk;

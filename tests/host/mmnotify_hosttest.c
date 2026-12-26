@@ -1872,7 +1872,8 @@ static void no_frame_marks(void)
 
 /** A call of root's that found no frame free runs again after a turn of reclaim
  * and a tick, for four seconds from its first wait, and then fails, whatever is
- * free by then; the wait for the reserve has no such end. The reserve is that
+ * free by then; the wait for the reserve has no such end, but for a page that
+ * the call was to bring in. The reserve is that
  * of a machine of 32 MiB, since the pool's own is less than the frames it keeps
  * for the devices. */
 static void no_frame_rows(void)
@@ -1906,6 +1907,12 @@ static void no_frame_rows(void)
     }
     proc_a.call_refused = CALL_REFUSED;
     check(mem_call_wait(&since) == 1, "one that waits for the reserve has no such end");
+    since = 0;
+    proc_a.call_refused = CALL_PAGE | EIO << CALL_ERRNO_SHIFT;
+    check(mem_call_wait(&since) == 1 && since == model_ticks,
+          "one refused a page it was to bring in waits as that one");
+    model_ticks += 4u * TICK_HZ;
+    check(mem_call_wait(&since) == 0, "and fails once four seconds are over");
     proc_a.call_refused = 0;
     check(alloc_frames(FRAMES) == 0 && proc_a.call_refused == 0,
           "a run that is lacking while many frames are free marks nothing");

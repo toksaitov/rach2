@@ -440,13 +440,14 @@ void paging_zap_note(struct mm *mm);
  * mlock calls: those of a private writable region for a write, the others
  * for a read; a region with no access or device memory is passed over.
  * It stops at the first page that cannot be had, since a populate that
- * falls short leaves the rest to be faulted in later: 0; -1 when it
- * stopped short, which mmap ignores and mlock answers with EAGAIN; or -2
- * at a guard page (`vm_guarded`), which Linux's populate refuses with
- * EFAULT and its mlock answers with ENOMEM. It takes
- * the regions' lock to read, so the caller holds none, and may sleep.
+ * falls short leaves the rest to be faulted in later: 0; -ENOMEM when that
+ * page was refused memory, which marks the call (`call_refused`) and waits
+ * for nothing here; -EFAULT at a guard page (`vm_guarded`), as Linux's
+ * populate; or -EIO for any other. mmap ignores all three. The page it stopped
+ * at, or the end, goes to `*at` unless that is NULL. It takes the regions'
+ * lock to read, so the caller holds none, and may sleep.
  */
-int vm_populate(uintptr_t start, uintptr_t end);
+int vm_populate(uintptr_t start, uintptr_t end, uintptr_t *at);
 
 /**
  * Whether the current process may have `pages` more pages locked or pinned
@@ -968,7 +969,11 @@ struct mm;
  * device memory, of memfd_secret or of the vDSO's data pages, [vvar], a
  * page that cannot be backed, and a page of a read-only shared region for a
  * write are -EIO, as Linux's get_user_pages refuses them.
- * Returns 0, -EIO, or -ENOMEM when no temporary mapping was free. It may
+ * Returns 0, -EIO, or -ENOMEM when no temporary mapping was free or a page
+ * was refused memory, which marks the call (`call_refused`): it waits for
+ * nothing here, since the caller may hold locks, and a system call that ends
+ * with -ENOMEM waits as it returns (`mem_call_wait`). The bytes before the
+ * page that failed are read or written. It may
  * sleep, bringing a page in or releasing a file a region let go of
  * meanwhile, and looks each page up again after a sleep.
  *

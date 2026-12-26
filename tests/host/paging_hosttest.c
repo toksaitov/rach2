@@ -106,6 +106,10 @@
  * and with no take that would wait for ever, as Linux's GUP takes the lock
  * again with mmap_read_lock_killable.
  *
+ * Five rows bring in a page of another process or of a lock's range while no
+ * frame is free (`paging_access`, `vm_populate`): the refusal is told from an
+ * address out of reach, and its mark left on the call.
+ *
  * Returns 0 when every row passes, 1 otherwise.
  */
 
@@ -518,14 +522,24 @@ int mem_would_take(int user_page)
     return 1;
 }
 
-/** Nothing: no rule of a sustained stall runs here. */
-void mem_frames_ran_out(void)
-{}
+/* The mark that a user page with no frame free leaves on the call. */
+static uint32_t ran_out_mark;
 
-/** Nothing: the call that found no frame fails. */
+/** Mark the call as the rows ask; no rule of a sustained stall runs here. */
+void mem_frames_ran_out(void)
+{
+    if (current_proc && ran_out_mark) {
+        current_proc->call_refused = ran_out_mark;
+    }
+}
+
+/** Mark the call as one that found no frame. */
 void mem_no_frame(uint32_t count)
 {
     (void)count;
+    if (current_proc) {
+        current_proc->call_refused = CALL_NO_FRAME;
+    }
 }
 
 /* 0: no frame taken calls the watch. */
@@ -1735,6 +1749,84 @@ static void killed_access_rows(void)
     free(dir);
 }
 
+/**
+ * A page that a call brings in while no frame is free: `paging_access` and
+ * `vm_populate` tell want of memory from an address they may not reach, and
+ * leave the mark by which the call waits and runs again, that of a page
+ * (CALL_PAGE), or of a frame when the refusal marked nothing. An address of no
+ * region is -EIO, whatever an earlier request was refused, and leaves that
+ * one's marks.
+ */
+static void refused_page_rows(void)
+{
+    static process_t caller;
+    static struct tgroup group;
+    static struct mm mm;
+    static vma_t vma;
+    static uint32_t marks[RACE_FRAME / PAGE_SIZE / 32u + 1u];
+    page_dir_t *dir = calloc(1, sizeof(*dir));
+    page_table_t *table = calloc(1, sizeof(*table));
+    uintptr_t addr = USER_ADDR_MIN + 0xC00000u, at = 0;
+    uint32_t *had = _frames, *had_marks = _frame_anon;
+    size_t number = _frames_number, i;
+    process_t *was = cpu_table[0].current;
+    char byte = 0;
+
+    for (i = 0; i <= RACE_FRAME / PAGE_SIZE; i++) {
+        race_frames[i] = 1; /* no frame is free */
+    }
+    _frames = race_frames;
+    _frames_number = RACE_FRAME / PAGE_SIZE + 1u;
+    _frame_anon = marks;
+    dir->logical_page_tables[(uint32_t)addr / PAGE_SIZE / 1024u] = table;
+    mm.dir = dir;
+    vma.start = addr;
+    vma.end = addr + 2u * PAGE_SIZE;
+    vma.prot = VM_PROT_READ | VM_PROT_WRITE;
+    vma.type = VM_ANON;
+    mm.vm.first = mm.vm.last = &vma;
+    race_vma = &vma;
+    race_space = &mm.vm;
+    caller.tg = &group;
+    caller.mm = &mm;
+    cpu_table[0].current = &caller;
+
+    ran_out_mark = CALL_REFUSED;
+    check(paging_access(&mm, addr, &byte, 1, 0) == -ENOMEM && caller.call_refused == CALL_PAGE,
+          "an access whose page finds no frame is out of memory, and its call waits");
+    ran_out_mark = 0;
+    caller.call_refused = 0;
+    check(paging_access(&mm, addr, &byte, 1, PAGING_ACCESS_WRITE) == -ENOMEM &&
+              caller.call_refused == CALL_NO_FRAME,
+          "so does that of one whose refusal marked nothing");
+    caller.call_refused = CALL_REFUSED | ENOLCK << CALL_ERRNO_SHIFT;
+    caller.heap_refused = 3;
+    caller.frame_refused = 1;
+    check(paging_access(&mm, vma.end, &byte, 1, 0) == -EIO &&
+              caller.call_refused == (CALL_REFUSED | ENOLCK << CALL_ERRNO_SHIFT) &&
+              caller.heap_refused == 3,
+          "an address of no region is not, and the marks of an earlier refusal stay");
+    ran_out_mark = CALL_REFUSED;
+    check(vm_populate(addr, vma.end, &at) == -ENOMEM && at == addr &&
+              caller.call_refused == CALL_PAGE,
+          "a populate stops at the page that finds no frame, and says so");
+    caller.call_refused = 0;
+    check(vm_populate(vma.end, vma.end + PAGE_SIZE, &at) == 0 && at == vma.end + PAGE_SIZE &&
+              caller.call_refused == 0,
+          "and passes over what no region maps");
+
+    ran_out_mark = 0;
+    cpu_table[0].current = was;
+    race_vma = 0;
+    race_space = 0;
+    _frames = had;
+    _frames_number = number;
+    _frame_anon = had_marks;
+    k_memset(race_frames, 0, sizeof(race_frames));
+    free(table);
+    free(dir);
+}
+
 /** The protection keys are off in the host test, as on a processor without
  * them. */
 int fpu_pkeys(void)
@@ -1797,6 +1889,7 @@ int main(void)
     slot_again_rows();
     lent_page_rows();
     killed_access_rows();
+    refused_page_rows();
     give_way_rows();
     check(boot_carves == 0, "no row reached the boot allocator after the heap exists");
 
