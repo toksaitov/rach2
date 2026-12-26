@@ -630,12 +630,25 @@ static int mq_lookup_allowed(const struct mq_root *r, const char *name)
     return n > MQ_NAME_MAX ? -ENAMETOOLONG : 0;
 }
 
+/** Give the description that `fd` reserves the record of the name `name` of a
+ * queue in the root of `mnt`, before a queue of that name is made: a call
+ * refused memory runs again, and one with O_EXCL would find its own queue.
+ * Under the lock of the namespace, which keeps the name. 0 or -ENOMEM. */
+static int mq_record(int fd, struct vfs_mount *mnt, const char *name)
+{
+    struct vfs_ref root;
+
+    root.mnt = mnt;
+    root.node = mnt->root;
+    return vfs_name_capture(&root, name, &fd_slot(current_proc->fds, fd)->ofd->name);
+}
+
 /** A descriptor open on `q` for the access mode of `oflag`, with its
  * O_NONBLOCK and O_CLOEXEC; it takes a reference to `q`. Inotify hears of the
- * open and, by the record of the queue's name, of what is done through the
- * descriptor until its close, as of an open of the queue's file. Under the lock
- * of the namespace, which keeps the name. Returns the descriptor, or -ENOMEM or
- * `fd_alloc`'s error. */
+ * open and, by the record of the queue's name that the description has
+ * (`mq_record`), of what is done through the descriptor until its close, as of
+ * an open of the queue's file. Under the lock of the namespace, which keeps the
+ * name. Returns the descriptor or a negative errno. */
 static int32_t mq_install(int fd, struct mqueue *q, uint32_t oflag)
 {
     int acc = (int)(oflag & O_ACCMODE);
@@ -644,11 +657,6 @@ static int32_t mq_install(int fd, struct mqueue *q, uint32_t oflag)
     int rc;
 
     file.mnt = q->mnt;
-    file.node = q->root;
-    rc = vfs_name_capture(&file, q->name, &e->ofd->name);
-    if (rc != 0) {
-        return rc;
-    }
     file.node = q;
     if (acc == 1 || acc == 2) {
         rc = fd_ofd_access(e->ofd, &file, 1);
@@ -693,6 +701,9 @@ static int mq_open_named(const char *name, uint32_t oflag, uint32_t mode,
     }
     vfs_ns_lock(mnt);
     rc = mq_lookup_allowed(r, name);
+    if (rc == 0) {
+        rc = mq_record(fd, mnt, name);
+    }
     if (rc != 0) {
         vfs_ns_unlock(mnt);
         fd_free(current_proc->fds, fd);
