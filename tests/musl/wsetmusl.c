@@ -205,15 +205,18 @@ static unsigned long touch_small(unsigned long store, uint32_t seed)
 /** The resident pages of the `pages` pages at `p` (mincore), or -1. */
 static long resident(void *p, unsigned long pages)
 {
-    static unsigned char vec[1u << 20];
-    unsigned long i;
+    static unsigned char vec[1u << 16];
+    unsigned long at, i, part;
     long n = 0;
 
-    if (pages > sizeof(vec) || mincore(p, pages * PAGE, vec) != 0) {
-        return -1;
-    }
-    for (i = 0; i < pages; i++) {
-        n += vec[i] & 1;
+    for (at = 0; at < pages; at += part) {
+        part = pages - at < sizeof(vec) ? pages - at : sizeof(vec);
+        if (mincore((char *)p + at * PAGE, part * PAGE, vec) != 0) {
+            return -1;
+        }
+        for (i = 0; i < part; i++) {
+            n += vec[i] & 1;
+        }
     }
     return n;
 }
