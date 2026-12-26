@@ -1,9 +1,10 @@
 /*
  * Prove memory.high's throttle and reclaim, the reclaim of a mapped file's
  * pages at memory.high and memory.max, the work of a program with a few pages
- * left for files, the end of a runaway read from the disk, and memory.low's
- * protection, as Linux's cgroup v2 gives them, in a disposable
- * RAM boot with swap off or on a partition, and power off.
+ * left for files, the end of a runaway read from the disk, the swap of a group
+ * at memory.max and its count, and memory.low's protection, as Linux's cgroup
+ * v2 gives them, in a disposable RAM boot with swap off or on a partition, and
+ * power off.
  */
 
 #define _GNU_SOURCE
@@ -49,6 +50,11 @@
  * reclaim at memory.max asks for, and the pages of the file it works on. */
 #define FEW_LEFT  8
 #define FEW_PAGES 1024
+
+/* With swap on, what a program in a group of memory.max HIGH_MIB takes, and the
+ * memory.swap.max with which it does not fit. */
+#define SWAP_NEED_MIB 16
+#define SWAP_MAX_MIB  4
 
 /* The neighbour of the throttled groups: its file and anonymous memory. */
 #define NEAR_MIB 4
@@ -696,6 +702,9 @@ static void check_few(void)
     snprintf(limit, sizeof(limit), "%dM\n", HIGH_MIB);
     group("/few");
     set("/few", "memory.max", limit);
+    if (swapping) {
+        set("/few", "memory.swap.max", "0\n"); /* the pages of files are all it can give */
+    }
     worker = spawn("/few", few_worker, HIGH_MIB * MIB);
     ready(&worker, "a program with a few pages left for files does its work");
     check(alive(&worker), "a program with a few pages left lives");
@@ -776,6 +785,9 @@ static void check_runaway(void)
     snprintf(limit, sizeof(limit), "%dM\n", HIGH_MIB);
     group("/runaway");
     set("/runaway", "memory.max", limit);
+    if (swapping) {
+        set("/runaway", "memory.swap.max", "0\n");
+    }
     k = spawn("/runaway", run_runaway, 0);
     check(waitpid(k.pid, &status, 0) == k.pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
           "a runaway read from the disk is ended at its group's limit");
@@ -786,6 +798,113 @@ static void check_runaway(void)
     dprintf(1, "reclaim: the limit refused the runaway %lld times\n", refused);
     check(refused <= HIGH_MIB * MIB / PAGE, "each refusal but the last led to a page");
     remove_group("/runaway");
+}
+
+/* SWAP_NEED_MIB of memory shared with `sharer`. */
+static uint32_t *shared_pages;
+
+/** Write a word of each page of `shared_pages`, say so and end. */
+static void sharer(int in, int out, long unused)
+{
+    long i;
+
+    (void)in;
+    (void)unused;
+    for (i = 0; i < SWAP_NEED_MIB * MIB / PAGE; i++) {
+        shared_pages[i * (PAGE / 4)] = (uint32_t)i + 1u;
+    }
+    say(out, 'r');
+    _exit(0);
+}
+
+/** Wait until no slot of swap is charged to `grp`: the writer lets go of the
+ * pages it has in hand after their program's end. */
+static void swap_gone(const char *grp)
+{
+    while (number(grp, "memory.swap.current", NULL) != 0) {
+        usleep(10000);
+    }
+}
+
+/**
+ * With swap on, a program that needs more than its group's memory.max has the
+ * rest in swap, where memory.swap.current of its group and of the one above
+ * count it; and a file in memory stays counted above once its group is gone,
+ * until its pages are freed.
+ */
+static void check_swapped(void)
+{
+    char limit[32];
+    struct kid k;
+    long long rest = (SWAP_NEED_MIB - HIGH_MIB) * MIB, held, sent;
+
+    snprintf(limit, sizeof(limit), "%dM\n", HIGH_MIB);
+    group("/over");
+    set("/over", "cgroup.subtree_control", "+memory\n");
+    group("/over/swap");
+    set("/over/swap", "memory.max", limit);
+    k = spawn("/over/swap", grower, SWAP_NEED_MIB * MIB / KIB);
+    ready(&k, "a program larger than its group's memory.max goes on in swap");
+    held = number("/over/swap", "memory.swap.current", NULL);
+    check(current("/over/swap") <= HIGH_MIB * MIB, "its group stays within memory.max");
+    check(held >= rest, "memory.swap.current counts the rest");
+    check(number("/over", "memory.swap.current", NULL) == held, "and so it does above");
+    check(number("/over/swap", "memory.swap.peak", NULL) >= held, "memory.swap.peak has it");
+    sent = number("/over/swap", "memory.stat", "\npswpout ") +
+           number("/over/swap", "memory.stat", "\nzswpout ");
+    check(sent >= rest / PAGE, "memory.stat counts the pages sent to swap");
+    say(k.to, 'v');
+    check(hear(k.from) == 'y', "the pages read back hold what was written");
+    check(events("/over/swap", "\nmax ") >= 1, "memory.events counts its limit");
+    check(no_oom("/over/swap"), "a group with room in swap counts no OOM");
+    dprintf(1, "reclaim: at memory.max %lld KiB went to swap in %lld refusals\n", held / KIB,
+            events("/over/swap", "\nmax "));
+    retire(&k);
+    swap_gone("/over/swap");
+
+    shared_pages =
+        mmap(NULL, SWAP_NEED_MIB * MIB, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    check(shared_pages != MAP_FAILED, "map memory to share");
+    k = spawn("/over/swap", sharer, 0);
+    ready(&k, "a program writes shared memory past its group's memory.max");
+    check(waitpid(k.pid, NULL, 0) == k.pid, "it ends");
+    close(k.to);
+    close(k.from);
+    remove_group("/over/swap");
+    check(number("/over", "memory.swap.current", NULL) >= rest,
+          "the swap of a removed group is still counted above it");
+    check(shared_pages[0] == 1u && munmap(shared_pages, SWAP_NEED_MIB * MIB) == 0,
+          "read a page of it and unmap it");
+    swap_gone("/over");
+    remove_group("/over");
+}
+
+/** With swap on, a program that fits neither memory.max nor memory.swap.max is
+ * ended, and memory.swap.events counts why. */
+static void check_swap_max(void)
+{
+    char limit[32];
+    struct kid k;
+    int status;
+
+    group("/capped");
+    snprintf(limit, sizeof(limit), "%dM\n", HIGH_MIB);
+    set("/capped", "memory.max", limit);
+    snprintf(limit, sizeof(limit), "%dM\n", SWAP_MAX_MIB);
+    set("/capped", "memory.swap.max", limit);
+    k = spawn("/capped", grower, SWAP_NEED_MIB * MIB / KIB);
+    check(waitpid(k.pid, &status, 0) == k.pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+          "a program that fits in neither limit is ended");
+    close(k.to);
+    close(k.from);
+    check(events("/capped", "\noom_kill ") == 1, "memory.events counts its end");
+    check(number("/capped", "memory.swap.peak", NULL) == SWAP_MAX_MIB * MIB,
+          "the group's swap came to memory.swap.max and no further");
+    check(number("/capped", "memory.swap.events", "\nmax ") >= 1 &&
+              number("/capped", "memory.swap.events", "\nfail ") >= 1,
+          "memory.swap.events counts the limit");
+    swap_gone("/capped");
+    remove_group("/capped");
 }
 
 /** Take and lock another MiB or page in the load `k`. */
@@ -921,6 +1040,10 @@ int main(int argc, char **argv)
     check_window("memory.max", "\nmax ", 0);
     check_few();
     check_runaway();
+    if (swapping) {
+        check_swapped();
+        check_swap_max();
+    }
     dprintf(1, "reclaim: high passed\n");
     check_low();
 
