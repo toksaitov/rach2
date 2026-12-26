@@ -6,9 +6,10 @@
  * calls by which a thread of QEMU's writes and flushes. What a disk refuses is
  * the end of its file's name:
  *
- *   -data     a write with a sector that begins with REFUSED_DATA, as often as
- *             it comes;
- *   -log      a write into the journal's blocks that holds REFUSED_NAME;
+ *   -data     a write with a sector that begins with REFUSED_DATA, or on KRFFS
+ *             one that holds it, as often as it comes;
+ *   -log      a write into the journal's blocks that holds REFUSED_NAME, or its
+ *             first letters in UTF-16, as FAT and exFAT keep a name;
  *   -place    a write anywhere else that holds it;
  *   -flush    the first flush after a write with a sector that begins with
  *             ARM_THE_FLUSH.
@@ -45,6 +46,14 @@ static const char *name_of(int fd, char *name, size_t len)
     return slash ? slash + 1 : name;
 }
 
+/** Where the `len` bytes at `b` have the name that no disk takes, or NULL. */
+static const char *name_in(const char *b, size_t len)
+{
+    const char *p = memmem(b, len, "REFUSED_NAME", 12);
+
+    return p ? p : memmem(b, len, "R\0E\0F\0U\0S\0", 10);
+}
+
 static int ends(const char *name, const char *with)
 {
     size_t n = strlen(name), w = strlen(with);
@@ -61,6 +70,21 @@ static int in_log(const char *name, off_t at)
     return p && sscanf(p + strlen(name), "=%lld-%lld", &from, &to) == 2 && at >= from && at < to;
 }
 
+/** Whether one of the `len` bytes at `b` is the first of `word`: of a sector's,
+ * or on KRFFS, whose files begin anywhere in one, of any. */
+static int marked(const char *name, const char *b, size_t len, const char *word)
+{
+    size_t n = strlen(word), k;
+
+    if (strncmp(name, "krffs", 5) == 0)
+        return memmem(b, len, word, n) != NULL;
+    for (k = 0; k + SECTOR <= len; k += SECTOR) {
+        if (memcmp(b + k, word, n) == 0)
+            return 1;
+    }
+    return 0;
+}
+
 /** Whether the disk behind `fd` refuses the bytes of `iov`, for its byte `at`. */
 static int refuses(int fd, const struct iovec *iov, int count, off_t at)
 {
@@ -68,7 +92,6 @@ static int refuses(int fd, const struct iovec *iov, int count, off_t at)
     const char *name = name_of(fd, path, sizeof(path));
     int data = ends(name, "-data"), flush = ends(name, "-flush");
     int log = ends(name, "-log"), place = ends(name, "-place");
-    size_t k;
     int i;
 
     if (!data && !flush && !log && !place)
@@ -77,18 +100,16 @@ static int refuses(int fd, const struct iovec *iov, int count, off_t at)
         const char *b = iov[i].iov_base;
 
         if (log || place) {
-            const char *p = memmem(b, iov[i].iov_len, "REFUSED_NAME", 12);
+            const char *p = name_in(b, iov[i].iov_len);
 
             if (p && in_log(name, at + (p - b)) == log)
                 return 1;
             continue;
         }
-        for (k = 0; k + SECTOR <= iov[i].iov_len; k += SECTOR) {
-            if (data && memcmp(b + k, "REFUSED_DATA", 12) == 0)
-                return 1;
-            if (flush && memcmp(b + k, "ARM_THE_FLUSH", 13) == 0)
-                __atomic_store_n(&armed, 1, __ATOMIC_SEQ_CST);
-        }
+        if (data && marked(name, b, iov[i].iov_len, "REFUSED_DATA"))
+            return 1;
+        if (flush && marked(name, b, iov[i].iov_len, "ARM_THE_FLUSH"))
+            __atomic_store_n(&armed, 1, __ATOMIC_SEQ_CST);
     }
     return 0;
 }

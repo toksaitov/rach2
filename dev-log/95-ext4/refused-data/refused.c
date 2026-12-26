@@ -1,10 +1,11 @@
 /*
  * refused.c: as process 1 of a guest, on Rach2 or on Linux, what one write that
- * the disk refuses costs on ext2, ext3 and ext4: which calls hear of it, what
- * the files hold then, and what goes on.
+ * the disk refuses costs on ext2, ext3, ext4, FAT32, exFAT and KRFFS: which
+ * calls hear of it, what the files hold then, and what goes on.
  *
  * run.py starts it with the disks that refuse.c spoils. `rf.disks=` names them
- * in their order, as `ext2-data`, a type and what the disk refuses. A line of
+ * in their order, as `ext2-data`, a type and what the disk refuses, or
+ * `vfat.4k-data` with the size of the clusters behind the type. A line of
  * the result is `refused: DISK: WHAT: ANSWER`, where the answer to a call is 0
  * or the name of its error, and the answer to a look at a file is one letter
  * for each of its blocks:
@@ -94,25 +95,33 @@ static void fill(const char *word)
     }
 }
 
-/** Write blocks [`from`, `to`) of `fd`, with `word` in each. */
+/** Write blocks [`from`, `to`) of `fd`, with `word` in each, all of them though
+ * one fails, whose error it then is. */
 static int put(int fd, int from, int to, const char *word)
 {
+    int e = 0;
+
     fill(word);
     for (; from < to; from++) {
-        if (pwrite(fd, block, BLOCK, (off_t)from * BLOCK) != BLOCK) {
-            return -1;
+        ssize_t n = pwrite(fd, block, BLOCK, (off_t)from * BLOCK);
+
+        if (n != BLOCK && e == 0) {
+            e = n < 0 ? errno : ENOSPC;
         }
     }
-    return 0;
+    errno = e;
+    return e ? -1 : 0;
 }
 
-/** Write a whole file by `fd`, with what the disk refuses in its block BAD. */
+/** Write a whole file by `fd`, with what the disk refuses in its block BAD: the
+ * rest too where the write of that block says so itself. */
 static int put_bad(int fd)
 {
-    return put(fd, 0, BAD, "NEW_DATA") == 0 && put(fd, BAD, BAD + 1, "REFUSED_DATA") == 0 &&
-                   put(fd, BAD + 1, COUNT, "NEW_DATA") == 0
-               ? 0
-               : -1;
+    int before = put(fd, 0, BAD, "NEW_DATA"), bad = put(fd, BAD, BAD + 1, "REFUSED_DATA"), e = errno;
+    int after = put(fd, BAD + 1, COUNT, "NEW_DATA");
+
+    errno = bad != 0 ? e : errno;
+    return before == 0 && bad == 0 && after == 0 ? 0 : -1;
 }
 
 /** The letter of the block just read: of its sectors' own, or `?`. */
@@ -155,7 +164,10 @@ static void store_bad(int fd)
         return;
     }
     to = mmap(0, COUNT * BLOCK, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    need(to != MAP_FAILED, "the mapping");
+    if (to == MAP_FAILED) {
+        answer("a shared mapping to write", -1); /* not on FAT32, exFAT and KRFFS here */
+        return;
+    }
     for (i = 0; i < COUNT; i++) {
         fill(i == BAD ? "REFUSED_DATA" : "NEW_DATA");
         memcpy(to + i * BLOCK, block, BLOCK);
@@ -209,9 +221,18 @@ static void set(const char *file, const char *text)
  * files can get holds its bytes. */
 static void leave_old_bytes(void)
 {
-    int fd = open(path("gone"), O_CREAT | O_RDWR, 0600), n = 0;
+    static char many[64 * BLOCK];
+    int fd = open(path("gone"), O_CREAT | O_RDWR, 0600), n;
 
     need(fd >= 0, "the file to remove");
+    fill("OLD_BYTES");
+    for (n = 0; n < 64; n++) {
+        memcpy(many + n * BLOCK, block, BLOCK);
+    }
+    /* In long writes, since each is one wait for the disk on some types. */
+    for (n = 0; pwrite(fd, many, sizeof(many), (off_t)n * BLOCK) == sizeof(many);) {
+        n += 64;
+    }
     while (put(fd, n, n + 1, "OLD_BYTES") == 0) {
         n++;
     }
@@ -277,6 +298,11 @@ static void data_disk(void)
     answer("O_DIRECT write", put(b, DIRECT, DIRECT + 1, "REFUSED_DATA"));
     answer("O_DIRECT write of what the disk takes", put(b, DIRECT + 1, DIRECT + 2, "NEW_DATA"));
     close(b);
+    b = open(path("over"), O_RDWR | O_SYNC);
+    answer("O_SYNC write", put(b, DIRECT, DIRECT + 1, "REFUSED_DATA"));
+    answer("O_SYNC write of what the disk takes", put(b, DIRECT + 1, DIRECT + 2, "NEW_DATA"));
+    answer("the fsync after it", fsync(b));
+    close(b);
     close(a);
 
     b = open(path("later"), O_CREAT | O_RDWR, 0600);
@@ -298,15 +324,21 @@ static void stop_disk(const char *what)
 
     if (strcmp(what, "flush") == 0) {
         fd = open(path("arm"), O_CREAT | O_RDWR, 0600);
-        need(fd >= 0 && put(fd, 0, 1, "ARM_THE_FLUSH") == 0, "the write that arms");
+        need(fd >= 0, "the file that arms");
+        if (put(fd, 0, 1, "ARM_THE_FLUSH") != 0) {
+            answer("a write that waits for a flush that fails", -1);
+        }
         answer("fsync with a flush that fails", fsync(fd));
         close(fd);
     } else {
         fd = open(path("REFUSED_NAME"), O_CREAT | O_RDWR, 0600);
+        if (fd < 0) {
+            answer("the open that makes the name", fd);
+        }
         dir = open(at, O_RDONLY | O_DIRECTORY);
-        need(fd >= 0 && dir >= 0, "the name");
+        need(dir >= 0, "the directory");
         answer("fsync of the directory with the name", fsync(dir));
-        for (i = 0; i < 3000 && strcmp(what, "place") == 0; i++) {
+        for (i = 0; i < 3000 && strcmp(what, "place") == 0 && strncmp(disk, "ext", 3) == 0; i++) {
             /* Fill the log, until the block has to go to its place. */
             if (fchmod(fd, 0600 + (i & 1)) != 0 || fsync(fd) != 0) {
                 break;
@@ -326,10 +358,10 @@ static void stop_disk(const char *what)
 /** Mount disk `n`, whose type its name begins with. */
 static int mount_disk(int n, int flags)
 {
-    char dev[24], type[5];
+    char dev[24], type[8];
 
     snprintf(dev, sizeof(dev), linux_guest ? "/dev/vd%c" : "/dev/disk%d", linux_guest ? 'a' + n : n);
-    snprintf(type, sizeof(type), "%.4s", disk);
+    snprintf(type, sizeof(type), "%.*s", (int)strcspn(disk, ".-"), disk);
     snprintf(at, sizeof(at), "/mnt/%d", n);
     mkdir(at, 0755);
     return mount(dev, at, type, flags, "");
@@ -337,7 +369,8 @@ static int mount_disk(int n, int flags)
 
 static void start(void)
 {
-    int fd;
+    char module[16];
+    int fd, n;
 
     mkdir("/dev", 0755);
     mkdir("/proc", 0755);
@@ -345,10 +378,13 @@ static void start(void)
     mount("none", "/dev", "devtmpfs", 0, NULL);
     mount("none", "/proc", "proc", 0, NULL);
     mount("none", "/mnt", "tmpfs", 0, NULL);
-    fd = open("/virtio_blk.ko", O_RDONLY);
-    linux_guest = fd >= 0;
+    for (n = 0; snprintf(module, sizeof(module), "/%d.ko", n), (fd = open(module, O_RDONLY)) >= 0;
+         n++) {
+        need(syscall(SYS_finit_module, fd, "", 0) == 0, module);
+        close(fd);
+    }
+    linux_guest = n > 0;
     if (linux_guest) {
-        need(syscall(SYS_finit_module, fd, "", 0) == 0, "the disks' module");
         fd = open("/dev/console", O_RDWR);
         dup2(fd, 1);
     }
