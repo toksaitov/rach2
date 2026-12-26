@@ -1806,7 +1806,9 @@ static int make_by(int how, void *d, void *f)
  * A name the heap cannot serve, each allocation of each way to make one failed
  * in turn, in a directory whose default ACL the new nodes take: ENOSPC when it
  * was the node, as Linux's shmem_get_inode answers, and ENOMEM when it was the
- * ACLs, a link's text, the entry or its name. Nothing is left behind.
+ * ACLs, a link's text, the entry or its name. Nothing is left behind. In a call
+ * that the refusal marked, the node's too is ENOMEM, by which the call waits
+ * and runs again, with ENOSPC kept in the mark for its end.
  */
 static void names_refused(void)
 {
@@ -1829,6 +1831,14 @@ static void names_refused(void)
             }
             CHECK(rc == (n == 1 && how != BY_LINK ? -ENOSPC : -ENOMEM));
             CHECK(heap_blocks == blocks && look(d, "made") == NULL);
+            process.call_refused = CALL_NO_FRAME;
+            heap_fails_in = n;
+            CHECK(make_by(how, d, f) == -ENOMEM);
+            CHECK(process.call_refused >> CALL_ERRNO_SHIFT ==
+                  (n == 1 && how != BY_LINK ? ENOSPC : 0u));
+            CHECK((process.call_refused & CALL_KIND) == CALL_NO_FRAME);
+            CHECK(heap_blocks == blocks && look(d, "made") == NULL);
+            process.call_refused = 0;
         }
         heap_fails_in = 0;
         CHECK(rc == 0 && n - 1 == most[how]);
