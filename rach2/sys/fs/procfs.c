@@ -1437,8 +1437,23 @@ static int node_path_of(const struct open_file *file, const struct vfs_stat *st,
     return rc;
 }
 
+/** The path Linux shows of a memfd, "/memfd:NAME", from the heap: NULL for any
+ * other file, or without room. */
+static char *memfd_path(const struct open_file *file)
+{
+    const char *label = file->vmnt->type == &vfs_tmpfs_type ? tmpfs_label(file->vnode) : NULL;
+    char *path = label ? kmalloc(k_strlen(label) + 8u) : NULL;
+
+    if (path) {
+        k_memcpy(path, "/memfd:", 7);
+        k_memcpy(path + 7, label, k_strlen(label) + 1u);
+    }
+    return path;
+}
+
 /** Reconstruct the executable's present path, or an open file's, from the
- * reader's root (`dpath_seen`), with its description held.
+ * reader's root (`dpath_seen`), with its description held. A memfd has no
+ * path and is deleted, as Linux shows it (`memfd_path`).
  * A named file on a file-locked mount uses the rename sequence and waits
  * for changes with the namespace lock free. Other paths use that lock
  * (`path_ns_lock`), but for a directory's (`dpath_dir`).
@@ -1455,6 +1470,11 @@ static char *exe_file_path(struct open_file *file, int *deleted, int *err)
     *err = 0;
     if (!file || !file->vmnt) {
         return NULL;
+    }
+    path = memfd_path(file);
+    if (path) {
+        *deleted = 1;
+        return path;
     }
     fd_ofd_ref(file);
     if (file->name) {

@@ -2829,7 +2829,10 @@ is one of the program itself, which is how a program runs itself again.
 Reading the link gives the file's present path, after a rename too, and
 for a file whose name has been removed the path it had followed by
 .Ql " (deleted)" ,
-as Linux does.
+as Linux does; a
+.Xr memfd_create 2
+file, which has none, is
+.Ql /memfd: Ns Ar NAME Ns Ql " (deleted)" .
 When the present path cannot be made the link gives the path at which
 .Xr execve 2
 found the file, with each symbolic link in it replaced by its target, as
