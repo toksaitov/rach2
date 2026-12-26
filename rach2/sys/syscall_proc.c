@@ -66,6 +66,7 @@
 #include "fs/vfs.h"
 #include "fs/name.h"
 #include "block/usbdisk.h"
+#include "fs/permission.h"
 #include "fs/procfs.h"
 #include "mm/paging.h"
 #include "mm/pressure.h"
@@ -11890,13 +11891,107 @@ long sys_munlockall(isr_params_t *params)
     return 0;
 }
 
+/* What mincore finds of a page in the page tables: no page in memory, whether
+ * it is in swap or was never brought in; a page; or none in a region of a
+ * file, which is then asked. */
+#define INCORE_OUT 0u
+#define INCORE_IN  1u
+#define INCORE_ASK 2u
+
+/** Whether mincore tells the caller which pages of the mapped file `f` are in
+ * memory: only for a file the caller owns or could write, since the pages of
+ * another tell what other processes read, as Linux's can_do_mincore judges
+ * (mm/mincore.c). Shared anonymous memory has no file to ask about. */
+static int mincore_may(const struct vm_file *f)
+{
+    const fd_entry_t *e = filemap_entry(f);
+    struct vfs_stat st;
+    struct vfs_ref r;
+
+    if (!e || !e->ofd->vmnt) {
+        return 1;
+    }
+    r.mnt = e->ofd->vmnt;
+    r.node = e->ofd->vnode;
+    return vfs_getattr(r.mnt, r.node, &st) == 0 &&
+           (inode_owner_or_capable(st.uid) || cred_access_attrs(&r, &st, CRED_W, 0) == 0);
+}
+
+/** Answer for the `count` pages of the file `f` from `pgoff` on, whose `in` has
+ * what the page tables say: each page they lack by the file's pages in memory
+ * (`filemap_incore`), and every page as in memory when the caller may not know
+ * (`mincore_may`). May sleep. */
+static void mincore_file(const struct vm_file *f, uint32_t pgoff, uint8_t *in, uint32_t count)
+{
+    int may = mincore_may(f);
+    uint32_t i, have = 0;
+
+    for (i = 0; i < count; i++) {
+        if (may && i % 32u == 0) {
+            have = filemap_incore(f, pgoff + i, count - i < 32u ? count - i : 32u);
+        }
+        if (!may) {
+            in[i] = INCORE_IN;
+        } else if (in[i] == INCORE_ASK) {
+            in[i] = (uint8_t)(have >> (i % 32u) & 1u);
+        }
+    }
+}
+
+/**
+ * Fill `in` for the pages of the current process from `addr` on, at most
+ * `count` and none past the end of the region there, as `sys_mincore` answers.
+ * The page tables are read in a read hold of the regions' lock, and the file
+ * is asked with the lock let go, since that may sleep, and only when the
+ * tables lack a page. Returns the pages filled, or 0 when no region has `addr`.
+ */
+static uint32_t mincore_chunk(uintptr_t addr, uint8_t *in, uint32_t count)
+{
+    struct mm *mm = current_proc->mm;
+    struct vm_file *f = NULL;
+    uint32_t i, pgoff = 0, asked = 0;
+    const vma_t *r;
+
+    mmap_read_lock(mm);
+    r = vm_find(&mm->vm, addr);
+    if (!r) {
+        mmap_unlock(mm);
+        return 0;
+    }
+    if (count > (r->end - addr) / PAGE_SIZE) {
+        count = (uint32_t)((r->end - addr) / PAGE_SIZE);
+    }
+    for (i = 0; i < count; i++) {
+        uintptr_t at = addr + (uintptr_t)i * PAGE_SIZE;
+
+        if (paging_user_phys(mm->dir, at) != 0) {
+            in[i] = INCORE_IN;
+        } else {
+            in[i] = r->file && !paging_user_backed(mm->dir, at) ? INCORE_ASK : INCORE_OUT;
+            asked = 1;
+        }
+    }
+    if (r->file && asked) {
+        f = r->file;
+        pgoff = r->pgoff + (uint32_t)((addr - r->start) / PAGE_SIZE);
+        vm_file_get(f);
+    }
+    mmap_unlock(mm);
+    if (f) {
+        mincore_file(f, pgoff, in, count);
+        vm_file_put(f);
+    }
+    return count;
+}
+
 /**
  * mincore takes a page-aligned address, a length and a byte for each page,
- * which gets 1 when the page is in memory and 0 when it has not been brought in
- * yet. The page tables, which stay as long as the address space, are read for
- * some pages at a time in a read hold of the regions' lock, so that an unmap
- * comes before them all or after, and the bytes stored outside it, as Linux's
- * fills a page of bytes at a time (mm/mincore.c).
+ * which gets 1 when the page is in memory and 0 when it is not. A page the
+ * caller has no entry for is in memory when its file has it there
+ * (`mincore_file`), as Linux asks the page cache: one that another process
+ * read, or that a fork left to the child to fault in. The pages are answered
+ * some at a time, and the bytes stored outside every lock, as Linux's fills
+ * a page of bytes at a time (mm/mincore.c).
  * -EINVAL for an address not page-aligned, -ENOMEM for a range with a gap,
  * -EFAULT.
  */
@@ -11904,8 +11999,8 @@ long sys_mincore(isr_params_t *params)
 {
     uintptr_t addr = SC_ARG(params, 0);
     uint8_t in[256];
-    uintptr_t pages, n;
-    uintptr_t i, j, start, end, covered;
+    uintptr_t pages, i, start, end, covered;
+    uint32_t n;
     int32_t rc;
 
     if (!current_proc || !current_proc->mm) {
@@ -11924,19 +12019,19 @@ long sys_mincore(isr_params_t *params)
     if (covered != end - start) {
         return -ENOMEM;
     }
-    pages = (SC_ARG(params, 1) + PAGE_SIZE - 1) / PAGE_SIZE;
-    for (i = 0; i < pages; i += n) {
-        n = pages - i < sizeof(in) ? pages - i : sizeof(in);
-        mmap_read_lock(current_proc->mm);
-        for (j = 0; j < n; j++) {
-            in[j] = paging_user_phys(current_proc->page_dir, addr + (i + j) * PAGE_SIZE) != 0;
+    pages = (end - start) / PAGE_SIZE;
+    for (i = 0; i < pages && rc == 0; i += n) {
+        n = pages - i < sizeof(in) ? (uint32_t)(pages - i) : (uint32_t)sizeof(in);
+        n = mincore_chunk(addr + i * PAGE_SIZE, in, n);
+        if (n == 0) {
+            rc = -ENOMEM; /* unmapped meanwhile */
+        } else if (copy_to_user((void __user *)(SC_ARG(params, 2) + i), in, n) != 0) {
+            rc = -EFAULT;
         }
-        mmap_unlock(current_proc->mm);
-        if (copy_to_user((void __user *)(SC_ARG(params, 2) + i), in, n) != 0) {
-            return -EFAULT;
-        }
+        sched_give_way();
     }
-    return 0;
+    mm_reap();
+    return rc;
 }
 
 /**

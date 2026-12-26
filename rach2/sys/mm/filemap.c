@@ -1800,6 +1800,49 @@ const fd_entry_t *filemap_entry(const struct vm_file *f)
     return &((const struct filemap *)f)->entry;
 }
 
+/** The pages of `filemap_incore` that the type of the file of `m` counts in
+ * memory (`vfs_cachestat`), of those that `in` lacks: asked for the whole run
+ * first, since most runs have none or all. */
+static uint32_t incore_counted(const struct filemap *m, uint32_t first, uint32_t count, uint32_t in)
+{
+    const struct open_file *ofd = m->real->ofd;
+    struct vfs_cachestat cs;
+    uint32_t i, more = 0;
+
+    if (!ofd || !ofd->vmnt) {
+        return 0;
+    }
+    vfs_cachestat(ofd->vmnt, ofd->vnode, first, (uint64_t)first + count - 1u, &cs);
+    if (cs.cache == 0 || cs.cache == count) {
+        return cs.cache ? 0xFFFFFFFFu >> (32u - count) : 0;
+    }
+    for (i = 0; i < count; i++) {
+        if (!(in & (1u << i))) {
+            vfs_cachestat(ofd->vmnt, ofd->vnode, first + i, first + i, &cs);
+            more |= (uint32_t)(cs.cache != 0) << i;
+        }
+    }
+    return more;
+}
+
+uint32_t filemap_incore(const struct vm_file *f, uint32_t first, uint32_t count)
+{
+    const struct filemap *m = (const struct filemap *)f;
+    uint32_t i, in = 0;
+
+    if (f->release != filemap_release) {
+        return 0;
+    }
+    for (i = 0; m->sh && i < count; i++) {
+        in |= (uint32_t)(shmem_resident(m->sh, first + i) != 0) << i;
+    }
+    if (m->sh && !m->ds) {
+        return in;
+    }
+    in |= filecache_has(m->real, first, count);
+    return in == 0xFFFFFFFFu >> (32u - count) ? in : in | incore_counted(m, first, count, in);
+}
+
 int filemap_in_memory(const struct vm_file *f)
 {
     return f && f->share == filemap_share;

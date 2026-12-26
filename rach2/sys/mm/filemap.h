@@ -92,6 +92,20 @@ uint64_t filemap_anon_ino(const struct vm_file *f);
  * that is not a mapped file. It lives as long as a reference to `f`. */
 const fd_entry_t *filemap_entry(const struct vm_file *f);
 
+/**
+ * The pages `first + i`, for `i` below `count`, at most 32, of the file that
+ * `f` maps that are in memory, mapped or not, a bit each, for mincore(2), as
+ * Linux's mincore_page asks the page cache: the pages a file in memory or
+ * shared anonymous memory has, but those in swap, and of any other file those
+ * its mappings share, those the file page cache has and those its type counts
+ * for cachestat(2), a page just written among them. None for a file no cache
+ * keeps, whose next fault reads it again, and for a region object that is not
+ * a mapped file. The answer may be old once it is given, as on Linux. May
+ * sleep; the caller holds a reference to `f`, and neither the regions' lock
+ * nor a file's.
+ */
+uint32_t filemap_incore(const struct vm_file *f, uint32_t first, uint32_t count);
+
 /** Whether the pages `f` maps are memory's own, with no file on a disk
  * behind them: a tmpfs file's, a memfd's, shared anonymous memory's. Linux
  * counts such pages in a process's RssShmem, and a disk file's in RssFile. */

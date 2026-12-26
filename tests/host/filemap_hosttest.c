@@ -25,6 +25,10 @@
  * writable one marks that file and not another of its bucket, and the
  * release of the last mapping of that file clears the mark.
  *
+ * mincore(2) is told of the pages a file in memory's table has, and of those of
+ * a disk file that its mappings share, that the file page cache has or that
+ * the file's type counts, with no page lent or read.
+ *
  * A fault finds a disk file's page in memory under the file's lock, and reads a
  * page that is not there and adds it to the file's pages under the same lock,
  * which it gives back. A hit in the page cache supplies the page without
@@ -641,6 +645,32 @@ uint32_t filecache_lend(const struct fd_entry *e, uint32_t first, uint32_t count
     }
     frame_ref_some(phys, lent, refs_each);
     return lent;
+}
+
+/* The pages of the first 32 that the file page cache has for `filemap_incore`
+ * and those the file's type counts in memory, a bit each, and the questions
+ * put to the type. */
+static uint32_t cache_has, type_has;
+static int type_asks;
+
+/** The pages the row says the cache has. */
+uint32_t filecache_has(const struct fd_entry *e, uint32_t first, uint32_t count)
+{
+    (void)e;
+    return cache_has >> first & 0xFFFFFFFFu >> (32u - count);
+}
+
+/** Count the pages of the range that the row says the type has. */
+void vfs_cachestat(struct vfs_mount *mnt, void *node, uint64_t first, uint64_t last,
+                   struct vfs_cachestat *cs)
+{
+    (void)mnt;
+    (void)node;
+    type_asks++;
+    k_memset(cs, 0, sizeof(*cs));
+    for (; first <= last; first++) {
+        cs->cache += type_has >> first & 1u;
+    }
 }
 
 /** Count a page stored after a file read. */
@@ -1357,6 +1387,65 @@ static void anon_shared_rows(void)
     a->release(a);
     check(shmem_frees == 2 && backing_releases == 1 && maps == NULL,
           "and the last release frees the other memory's pages");
+}
+
+/**
+ * What mincore(2) is told of a file's pages (`filemap_incore`): those of a
+ * file in memory by its table alone, as Linux's mincore_page finds a shmem
+ * folio, and those of a disk file that its mappings share, that the file page
+ * cache has or that its type counts, which is asked for a whole run first and
+ * for single pages only when it has some of them. Nothing is lent or read.
+ */
+static void incore_rows(void)
+{
+    static struct shmem sh;
+    struct vfs_mount disk;
+    struct open_file ofd;
+    fd_entry_t e;
+    struct vm_file *mem, *f;
+    int looks, held;
+
+    model_mount(&disk);
+    k_memset(&ofd, 0, sizeof(ofd));
+    k_memset(&e, 0, sizeof(e));
+    ofd.vmnt = &disk;
+    ofd.ino = 9;
+    e.type = FD_TYPE_FILE;
+    e.ofd = &ofd;
+    mem = filemap_shared(&e, &sh, 0);
+    f = filemap_private(&e, NULL, 1);
+    check(mem && f, "each mapping is made");
+    if (!mem || !f) {
+        return;
+    }
+    looks = cache_reads;
+    held = refs;
+    cache_has = type_has = 0xFFu;
+    model_page = 0;
+    check(filemap_incore(mem, 0, 4) == 0 && type_asks == 0,
+          "a page a file in memory lacks is in no cache either");
+    model_page = MODEL_FRAME;
+    check(filemap_incore(mem, 0, 4) == 0xFu, "and one its table has is in memory");
+    check(filemap_incore(f, 0, 32) == 0xFFFFFFFFu && type_asks == 0,
+          "a page a disk file's mappings share is in memory");
+    model_page = 0;
+    cache_has = 0x5u;
+    type_has = 0;
+    check(filemap_incore(f, 0, 4) == 0x5u && type_asks == 1,
+          "so is one the file page cache has, and the type is asked once for the others");
+    check(filemap_incore(f, 2, 2) == 0x1u, "by the page's number and not its place in the answer");
+    type_has = 0x6u;
+    type_asks = 0;
+    check(filemap_incore(f, 0, 4) == 0x7u && type_asks == 3,
+          "one the type alone counts is in memory, asked for page by page");
+    type_has = 0xFu;
+    type_asks = 0;
+    check(filemap_incore(f, 0, 4) == 0xFu && type_asks == 1, "and a run it has whole at once");
+    check(cache_reads == looks && refs == held, "no page is lent or read");
+    cache_has = type_has = 0;
+    type_asks = 0;
+    mem->release(mem);
+    f->release(f);
 }
 
 /**
@@ -3497,6 +3586,7 @@ int main(int argc, char **argv)
     mapping_permission();
     device_noexec();
     anon_shared_rows();
+    incore_rows();
     disk_stores_rows();
     disk_fault_rows();
     wait_rows();

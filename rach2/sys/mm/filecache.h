@@ -39,6 +39,12 @@ int filecache_read_node(struct vfs_mount *mnt, void *node, uint32_t pgoff, void 
 uint32_t filecache_lend(const struct fd_entry *e, uint32_t first, uint32_t count, uintptr_t *phys,
                         uint32_t refs);
 
+/** The pages `first + i`, for `i` below `count`, at most 32, of the file `e` is
+ * open on that the cache has as the file is now, their reads ended, a bit
+ * each. The pages keep their places in the use order, since mincore(2), which
+ * asks, is no use of them. May sleep, as it asks the file its size. */
+uint32_t filecache_has(const struct fd_entry *e, uint32_t first, uint32_t count);
+
 /**
  * Have page `pgoff` of the file `e` is open on read for a fault of a mapping
  * of the file, and wait for it. When the cache lacks the page, the reads of

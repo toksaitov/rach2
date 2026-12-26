@@ -50,7 +50,8 @@
  * references asked for: the pages of `phys` that are not 0, a page still
  * locked for its read and every page of a file that changed are left as
  * they are, and the pages lent end at the young end of the use order, in
- * the file's order, whether they lay there side by side or apart.
+ * the file's order, whether they lay there side by side or apart. The question
+ * mincore(2) asks (`filecache_has`) tells the same pages and moves none.
  *
  * The batch rows set a batch of four pages, so that the drops cross
  * several holds of `fc_lock`. The interrupt flag's model clears the flag at
@@ -1379,6 +1380,8 @@ static void row_lend_run(void)
     static const uint32_t pages_of[3][5] = {{0, 1, 0, 1, 2}, {0, 1, 2, 0, 1}, {0, 0, 1, 1, 2}};
     uintptr_t phys[3] = {0, 0, 0};
     struct fc_file a, c;
+    struct open_file ofd;
+    struct fd_entry e;
     struct fc_page *p;
     uint32_t i;
 
@@ -1411,9 +1414,18 @@ static void row_lend_run(void)
     free_frame(phys[1]);
     free_frame(phys[2]);
     phys[0] = phys[1] = phys[2] = 0;
+    k_memset(&ofd, 0, sizeof(ofd));
+    k_memset(&e, 0, sizeof(e));
+    ofd.vmnt = &mount;
+    ofd.vnode = &file_a;
+    e.ofd = &ofd;
+    check(filecache_has(&e, 0, 4) == 7u && filecache_has(&e, 2, 2) == 1u &&
+              use_order(apart, pages_of[2], 5),
+          "the pages the cache has are told, and none moves");
     p = fc_lookup(&a, 1);
     if (p) {
         p->pfn |= FC_LOCK;
+        check(filecache_has(&e, 0, 3) == 5u, "a page still being read is not told");
         check(fc_lend(&a, 0, 3, phys, 1) == 5u && phys[1] == 0,
               "a page still being read is not lent");
         p->pfn &= ~FC_LOCK;
@@ -1424,6 +1436,7 @@ static void row_lend_run(void)
     file_a.mtime++;
     check(fc_file_of(&mount, &file_a, &a) && fc_lend(&a, 0, 3, phys, 1) == 0 && phys[0] == 0,
           "no page of a file that changed is lent");
+    check(filecache_has(&e, 0, 3) == 0, "or told");
     filecache_forget(&mount, &file_a);
     filecache_forget(&mount, &file_c);
 }
