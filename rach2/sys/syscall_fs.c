@@ -5215,8 +5215,10 @@ static int name_present(struct vfs_mount *mnt, void *dir, const char *name)
  * `w->st` found, of the permission bits `mode`, for an open with `flags`: the
  * body of `open_create` and of an open's first try. The directory's write bit
  * is checked, and again under its lock, where the type sets `file_locked`
- * (`dir_lock`), and the node is made there by `node_make`. 0 with the node held
- * in `*made` and, with `entry` not NULL, its name's record in `*entry`; 1 when
+ * (`dir_lock`), and the node is made there by `node_make`. The record of its
+ * name comes before it, so that a want of memory makes nothing and the call may
+ * run again: O_EXCL would find the file. 0 with the node held in `*made` and,
+ * with `entry` not NULL, its name's record in `*entry`; 1 when
  * another creator held the lock first and O_EXCL is clear; CALL_AGAIN when what
  * the walk found changed before the lock was taken (`walk_handoff`); or a
  * negative errno: -EROFS under /dev or /proc or on a read-only mount, the
@@ -5226,6 +5228,7 @@ static int create_in(const struct name_walk *w, int flags, uint32_t mode, void *
                      struct vfs_name **entry)
 {
     const struct vfs_ref *parent = &w->dir;
+    struct vfs_name *name = NULL;
     int rc;
 
     if (vfs_synth_vpath(parent->mnt, parent->node)) {
@@ -5239,21 +5242,18 @@ static int create_in(const struct name_walk *w, int flags, uint32_t mode, void *
     if (rc == 0) {
         rc = walk_handoff(&w->st);
     }
+    if (rc == 0 && entry) {
+        rc = vfs_name_capture(parent, w->leaf, &name);
+    }
     if (rc == 0) {
         rc = node_make(parent, w->leaf, mode, 0, &flags, made);
     }
-    if (rc == 0 && entry) {
-        rc = vfs_name_capture(parent, w->leaf, entry);
-        if (rc != 0) {
-            struct vfs_ref child;
-
-            child.mnt = parent->mnt;
-            child.node = *made;
-            vfs_ref_put(&child);
-            rc = -ENOMEM;
-        }
-    }
     vfs_node_unlock(parent);
+    if (rc == 0 && entry) {
+        *entry = name;
+    } else {
+        vfs_name_put(name);
+    }
     return rc == -EEXIST && !(flags & O_EXCL) ? 1 : rc;
 }
 
@@ -5675,6 +5675,35 @@ static int open_direct_refused(struct vfs_mount *mnt, uint32_t mode, int flags)
     return !((mode & S_IFMT) == S_IFDIR && how == VFS_DIRECT_SECTOR);
 }
 
+/** `vfs_getattr` of the file `ref`. With `made`, for a file the call has just
+ * made, one that was refused memory waits for reclaim here and is asked again
+ * alone (`refusal_wait`): the call's second run would find the file there.
+ * The caller holds no lock. May sleep. */
+static int getattr_made(const struct vfs_ref *ref, struct vfs_stat *st, int made)
+{
+    uint64_t since = 0;
+    int rc;
+
+    do {
+        rc = vfs_getattr(ref->mnt, ref->node, st);
+    } while (made && rc == -ENOMEM && refusal_wait(&since));
+    return rc;
+}
+
+/** `vfs_open_node` of the file `ref` into the description `ofd`, which waits
+ * for memory as `getattr_made` does when the open has just made the file
+ * (OFD_WATCH_MADE). */
+static int open_node_made(struct open_file *ofd, const struct vfs_ref *ref, int flags)
+{
+    uint64_t since = 0;
+    int rc;
+
+    do {
+        rc = vfs_open_node(ref->mnt, ref->node, flags, &ofd->fhandle);
+    } while ((ofd->watch_flags & OFD_WATCH_MADE) && rc == -ENOMEM && refusal_wait(&since));
+    return rc;
+}
+
 /**
  * Give the description `ofd` of the file `ref` names its inode number and the
  * path `name`, and `*type` whether the file is a directory, for
@@ -5684,7 +5713,7 @@ static int open_install_kind(const struct vfs_ref *ref, struct open_file *ofd, c
                              fd_type_t *type)
 {
     struct vfs_stat vst;
-    int rc = vfs_getattr(ref->mnt, ref->node, &vst);
+    int rc = getattr_made(ref, &vst, (ofd->watch_flags & OFD_WATCH_MADE) != 0);
 
     if (rc != 0) {
         return rc;
@@ -5750,7 +5779,6 @@ static int32_t open_install(struct vfs_ref *ref, int fd, const char *name, int f
                             const struct vfs_stamp *st)
 {
     fd_entry_t *entry = fd_slot(current_proc->fds, fd);
-    void *node = ref->node;
     fd_type_t type;
     int acc = flags & 3;
     int rc;
@@ -5764,7 +5792,7 @@ static int32_t open_install(struct vfs_ref *ref, int fd, const char *name, int f
         rc = -EINVAL;
     }
     if (rc == 0) {
-        rc = vfs_open_node(ref->mnt, node, flags, &entry->ofd->fhandle);
+        rc = open_node_made(entry->ofd, ref, flags);
     }
     if (rc != 0) {
         fd_free(current_proc->fds, fd);
@@ -5775,7 +5803,7 @@ static int32_t open_install(struct vfs_ref *ref, int fd, const char *name, int f
     entry->ofd->vmnt = ref->mnt;
     vfs_wb_err_sample(ref->mnt, &entry->ofd->wb_seen, &entry->ofd->sb_seen);
     entry->ofd->ino_seen = vfs_ino_err_sample(ref->mnt, entry->ofd->ino);
-    entry->ofd->vnode = node;
+    entry->ofd->vnode = ref->node;
     vfs_desc_open(ref->mnt);
     vfs_leave(ref->mnt);
     entry->flags = fd_open_rights((unsigned)acc);
@@ -7120,7 +7148,7 @@ static int32_t open_make_unlocked(struct vfs_ref *ref, struct vfs_name *entry, i
         if (name) {
             ofd_record_path(e->ofd, name);
         }
-        rc = vfs_open_node(ref->mnt, ref->node, flags, &e->ofd->fhandle);
+        rc = open_node_made(e->ofd, ref, flags);
     }
     if (rc != 0) {
         fd_free(current_proc->fds, fd);
@@ -7651,7 +7679,8 @@ static int32_t open_new_in(struct name_walk *w, int *fd, int flags, uint32_t mod
     }
     file.mnt = w->dir.mnt;
     vfs_ref_put(&w->dir);
-    rc = vfs_getattr(file.mnt, file.node, &st);
+    fd_slot(current_proc->fds, *fd)->ofd->watch_flags = OFD_WATCH_MADE;
+    rc = getattr_made(&file, &st, 1);
     if (rc != 0) {
         vfs_name_put(entry);
         vfs_cached_release(&file);
@@ -25075,7 +25104,7 @@ static uint64_t socket_file_id(const struct vfs_ref *ref, const struct vfs_stat 
 static int32_t socket_file_keep(const struct vfs_ref *ref, uint64_t *id)
 {
     struct vfs_stat st;
-    int rc = vfs_getattr(ref->mnt, ref->node, &st);
+    int rc = getattr_made(ref, &st, 1);
 
     if (rc == 0) {
         *id = socket_file_id(ref, &st);
