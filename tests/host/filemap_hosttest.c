@@ -363,10 +363,15 @@ void vfs_node_lock(const struct vfs_ref *ref)
     file_locked++;
 }
 
+/* The mapping whose pages the row's walk of reclaim looks at, or NULL. */
+static const struct filemap *walk_of;
+
 /** Reclaim's try of the file's lock, which only a holder refuses. */
 int vfs_node_trylock(const struct vfs_ref *ref)
 {
     (void)ref;
+    check(!walk_of || (walk_of->holds == 2 && walk_of->vf.refs == 1),
+          "a walk holds the mapping and takes no reference, which could be the last");
     if (file_locked) {
         return 0;
     }
@@ -913,12 +918,16 @@ void filecache_keep(const struct fd_entry *e, uint32_t pgoff, uintptr_t phys, ui
  * one. */
 static int read_waits, read_wakes;
 
-/* What the other fault does during a wait for its read, which ends it. */
+/* The wakes, whatever they are for. */
+static int model_wakes;
+
+/* What the other fault does during a wait for its read, which ends it, or the
+ * walk of reclaim during a release's wait for its end. */
 static void (*model_wait_hook)(void);
 
-/** Count a wait for another's read, which no lock of a file may be held for,
- * and run the other fault; or give a reader of a run the answers it waits
- * for. */
+/** Count a wait for another's read or for a walk of reclaim, which no lock of a
+ * file may be held for, and run the other; or give a reader of a run the
+ * answers it waits for. */
 int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 {
     void (*hook)(void) = model_wait_hook;
@@ -932,8 +941,8 @@ int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
         return 0;
     }
     read_waits++;
-    check(file_locked == 0, "a fault waits for another's read with the file's lock let go");
-    check(cond(arg) == 0, "while that read goes on");
+    check(file_locked == 0, "a thread waits for another with the file's lock let go");
+    check(cond(arg) == 0, "while that one goes on");
     if (hook) {
         model_wait_hook = NULL;
         hook();
@@ -947,6 +956,7 @@ int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 void wq_wake_all(wait_queue_t *wq)
 {
     (void)wq;
+    model_wakes++;
     read_wakes += file_locked > 0;
 }
 
@@ -1559,16 +1569,6 @@ void vm_file_get(struct vm_file *f)
     f->refs++;
 }
 
-/** A zero-reference mapping is queued for release and cannot be taken. */
-int vm_file_tryget(struct vm_file *f)
-{
-    if (!f->refs) {
-        return 0;
-    }
-    f->refs++;
-    return 1;
-}
-
 /** Queue the last put for a release with no regions' lock held. */
 void vm_file_put(struct vm_file *f)
 {
@@ -1577,13 +1577,6 @@ void vm_file_put(struct vm_file *f)
         f->dead = model_dead;
         model_dead = f;
     }
-}
-
-/** Drop reclaim's reference, whose release, for kmmput, waits for the row's
- * reap. */
-void mm_file_put_async(struct vm_file *f)
-{
-    vm_file_put(f);
 }
 
 /** Run queued releases, including those queued by another release. */
@@ -2861,6 +2854,34 @@ static int reclaim_leaves(uint32_t entries, uint32_t held, int cached, int *free
     return model_page == 0;
 }
 
+/* The mapping `walk_hold_rows` releases, and what is left of it at the end of
+ * the walk that the release waits for. */
+static struct filemap *walked;
+static uint32_t walked_users;
+
+/** The walk's end, for the release that waits. */
+static void walk_ends(void)
+{
+    walked_users = walked->ds->users;
+    walk_put(walked);
+}
+
+/** The release of `f`, the mapping of a disk file, while a walk of reclaim
+ * looks at the file's pages through it waits for the walk's end, and only then
+ * lets the record and the file go. */
+static void walk_hold_rows(struct vm_file *f)
+{
+    int waits = read_waits, wakes = model_wakes;
+
+    walked = (struct filemap *)f;
+    ref_get(&walked->holds);
+    walked_users = 0;
+    model_wait_hook = walk_ends;
+    f->release(f);
+    check(read_waits == waits + 1 && model_wakes == wakes + 1 && walked_users == 1,
+          "a release waits for the walk that uses the mapping, whose end wakes it");
+}
+
 /**
  * What reclaim leaves in the file's pages (`dshare_alone`). A fault of the
  * read-only mapping `f` finds the page and gives the file's lock back;
@@ -2899,6 +2920,7 @@ static void reclaim_rows(void)
     model_page = MODEL_FRAME;
     k_memset(model_bytes, 0x11, sizeof(model_bytes));
     check(f->share(f, 0, &phys) == 0 && phys == MODEL_FRAME, "a fault finds the page in memory");
+    walk_of = (struct filemap *)f;
     check(!reclaim_leaves(1, 1, 0, &freed) && !freed && reclaim_remembered == 0,
           "a page a fault holds and has yet to map stays the file's");
     k_memset(buf, 0x22, sizeof(buf));
@@ -2912,8 +2934,10 @@ static void reclaim_rows(void)
           "remembered");
     check(reclaim_leaves(2, 0, 1, &freed) && !freed && reclaim_remembered == 0,
           "and one the file cache holds leaves the file's pages and stays the cache's");
+    check(walk_of->holds == 1, "each walk gave its hold back");
+    walk_of = NULL;
     model_page = 0;
-    f->release(f);
+    walk_hold_rows(f);
     check(maps == NULL && dshare_count == 0, "the release leaves no mapping");
 }
 
@@ -2972,8 +2996,8 @@ static void idle_page_rows(struct vm_file *f)
     file_locked = 0;
 }
 
-/** Nor does a dirty page go before a pass has written it, or any page through a
- * mapping of the file, `f`, that is on its way out. */
+/** Nor does a dirty page go before a pass has written it. A page may go through
+ * a mapping of the file, `f`, that waits for its release. */
 static void idle_dirty_rows(struct vm_file *f)
 {
     struct dshare *ds = ((struct filemap *)f)->ds;
@@ -2986,8 +3010,9 @@ static void idle_dirty_rows(struct vm_file *f)
               model_page == 0,
           "and goes back once a pass has written it");
     f->refs = 0;
-    check(idle_gives(16, 0, 0, &same) == 0 && model_page != 0 && f->refs == 0,
-          "a mapping whose last hold has gone is not taken again");
+    check(idle_gives(16, 0, 0, &same) == 1 && model_page == 0 && f->refs == 0 &&
+              ((struct filemap *)f)->holds == 1,
+          "a mapping whose last reference has gone gets no new one, and its release waits");
     f->refs = 1;
 }
 

@@ -473,24 +473,15 @@ void mm_put_async(struct mm *mm)
     wq_wake_all(&put_wq);
 }
 
-void mm_file_put_async(struct vm_file *f)
-{
-    vm_file_leave(f);
-    if (vm_file_dead()) {
-        wq_wake_all(&put_wq);
-    }
-}
-
-/** Whether kmmput has a space to end or a file to release. */
+/** Whether kmmput has a space to end. */
 static int put_due(void *arg)
 {
     (void)arg;
-    return put_list != NULL || vm_file_dead();
+    return put_list != NULL;
 }
 
-/** End the spaces left to kmmput so far, and release the files whose last
- * reference a caller that may not sleep dropped. The thread is marked inside a
- * call meanwhile, so that a disk sleeps it for an answer. */
+/** End the spaces left to kmmput so far. The thread is marked inside a call
+ * meanwhile, so that a disk sleeps it for an answer. */
 static void put_pass(void)
 {
     uint32_t flags = spin_lock_irqsave(&put_lock);
@@ -504,12 +495,11 @@ static void put_pass(void)
         next = mm->put_next;
         mm_end(mm);
     }
-    mm_reap();
     current_proc->in_syscall = 0;
     sched_mb();
 }
 
-/** kmmput: a pass whenever there is a space to end or a file to release. */
+/** kmmput: a pass whenever there is a space to end. */
 static void put_main(void)
 {
     arch_irq_enable();

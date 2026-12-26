@@ -1881,26 +1881,11 @@ void vm_file_get(struct vm_file *f)
     check(0, "unexpected hold of a mapping");
 }
 
-/** Fail the row: no row holds a mapping. */
-int vm_file_tryget(struct vm_file *f)
-{
-    (void)f;
-    check(0, "unexpected hold of a mapping");
-    return 0;
-}
-
 /** Fail the row: no row puts a mapping. */
 void vm_file_put(struct vm_file *f)
 {
     (void)f;
     check(0, "unexpected put of a mapping");
-}
-
-/** Fail the row: no row reclaims a page. */
-void mm_file_put_async(struct vm_file *f)
-{
-    (void)f;
-    check(0, "unexpected put of a mapping by reclaim");
 }
 
 /* The caller's buffer that `vfs_read` finds absent at every copy, and the

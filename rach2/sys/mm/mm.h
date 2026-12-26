@@ -330,11 +330,6 @@ void mm_put(struct mm *mm);
  */
 void mm_put_async(struct mm *mm);
 
-/** Drop a reference to the file `f` (`vm_file_put`) for a caller that cannot
- * wait for its release, as a reclaim that met it cannot: when the last ones
- * went meanwhile, kmmput releases it (`vm_file_leave`). Does not sleep. */
-void mm_file_put_async(struct vm_file *f);
-
 /** Start kmmput. */
 void mm_start(void);
 

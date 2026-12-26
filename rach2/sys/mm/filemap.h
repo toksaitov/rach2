@@ -160,8 +160,9 @@ int filemap_disk_pages(const struct vm_file *f);
  * than before on a machine with more to reclaim. Returns what `rmap_unmap`
  * returns, with `*freed` 1 when the frame went back to the allocator, or -1
  * for a frame that is neither. From a thread that holds
- * no page-table lock; nothing here sleeps, and a mapping whose last region
- * goes meanwhile is left to kmmput (`mm_file_put_async`).
+ * no page-table lock; nothing here sleeps, and the release of a mapping whose
+ * last region goes meanwhile waits for the end of the call, so that who unmaps
+ * a file finds it closed.
  */
 int filemap_reclaim(uintptr_t phys, int *freed);
 

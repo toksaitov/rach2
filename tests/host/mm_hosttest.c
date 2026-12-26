@@ -319,12 +319,6 @@ void vm_file_put(struct vm_file *f)
     }
 }
 
-/** `vm_file_put`, which nobody waits after here either. */
-void vm_file_leave(struct vm_file *f)
-{
-    vm_file_put(f);
-}
-
 /** Stop the test: a panic is a failure of the row that made it. */
 void k_panic(const char *str)
 {
@@ -687,25 +681,19 @@ static void count_release(struct vm_file *f)
     released++;
 }
 
-/** A file is released by the thread that drops its last reference, and one
- * whose last reference a caller that may not sleep dropped is left to
- * kmmput. */
+/** A file is released by the reap of the thread that drops its last
+ * reference. */
 static void reap_rows(void)
 {
-    struct vm_file one, two;
-    int before = wakes;
+    struct vm_file one;
 
     k_memset(&one, 0, sizeof(one));
-    k_memset(&two, 0, sizeof(two));
-    one.refs = two.refs = 1;
-    one.release = two.release = count_release;
+    one.refs = 1;
+    one.release = count_release;
     vm_file_put(&one);
+    CHECK(released == 0, "the last put of a file leaves it to the reap");
     mm_reap();
-    CHECK(released == 1, "the last put of a file releases it");
-    mm_file_put_async(&two);
-    CHECK(released == 1 && wakes == before + 1, "a last put that may not sleep wakes kmmput");
-    mm_reap();
-    CHECK(released == 2, "which releases the file");
+    CHECK(released == 1, "which releases it");
     rows++;
 }
 

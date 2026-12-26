@@ -68,22 +68,7 @@ void vm_file_get(struct vm_file *f)
     }
 }
 
-int vm_file_tryget(struct vm_file *f)
-{
-    unsigned int old;
-
-    do {
-        old = f->refs;
-        if (old == 0) {
-            return 0;
-        }
-    } while (arch_atomic_cmpxchg((volatile unsigned int *)&f->refs, old, old + 1u) != old);
-    return 1;
-}
-
-/** Drop a reference to `f`, whose release the thread `by` waits for when this
- * was the last one, NULL for none. */
-static void file_put(struct vm_file *f, struct process *by)
+void vm_file_put(struct vm_file *f)
 {
     unsigned int old;
     uint32_t flags;
@@ -103,23 +88,13 @@ static void file_put(struct vm_file *f, struct process *by)
     flags = spin_lock_irqsave(&vm_dead_lock);
     if (ref_add(&f->refs, -1) == 0) {
         f->dead = vm_dead;
-        f->by = by;
+        f->by = current_proc;
         vm_dead = f;
-        if (by) {
-            by->file_put = 1;
+        if (current_proc) {
+            current_proc->file_put = 1;
         }
     }
     spin_unlock_irqrestore(&vm_dead_lock, flags);
-}
-
-void vm_file_put(struct vm_file *f)
-{
-    file_put(f, current_proc);
-}
-
-void vm_file_leave(struct vm_file *f)
-{
-    file_put(f, NULL);
 }
 
 void vm_file_map(struct vm_file *f)

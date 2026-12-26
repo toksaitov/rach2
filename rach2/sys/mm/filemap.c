@@ -29,6 +29,7 @@
 #include "../lib/kstring.h"
 #include "../lib/kuser.h"
 #include "../lib/rcu.h"
+#include "../lib/refcount.h"
 #include "../lib/spinlock.h"
 #include "filecache.h"
 #include "lru.h"
@@ -294,6 +295,10 @@ struct filemap {
     /* Shared anonymous memory's inode number on the mount
      * `vfs_memfd_mount` has; 0 for any other. */
     uint64_t anon_ino;
+    /* With `ds`: the mapping's own hold, until its release, and one for each
+     * walk of reclaim that looks at the file's pages through it, for which the
+     * release waits (`walks_end`). */
+    volatile unsigned int holds;
 };
 
 /* Every mapping of a file that is neither on a disk, whose record counts its
@@ -2151,6 +2156,41 @@ static uint32_t filemap_around_disk(struct vm_file *f, uint32_t first, uint32_t 
     return lent;
 }
 
+/* The releases that wait for a walk of reclaim (`walks_end`). */
+static wait_queue_t walk_wq;
+
+/** Let go of a walk's hold of `m`, whose release may free it from then on. Does
+ * not sleep. */
+static void walk_put(struct filemap *m)
+{
+    if (ref_put(&m->holds)) {
+        wq_wake_all(&walk_wq);
+    }
+}
+
+/** The wait condition of `walks_end`: no walk holds the mapping `arg`. */
+static int walks_over(void *arg)
+{
+    return ((const struct filemap *)arg)->holds == 0;
+}
+
+/**
+ * Wait until no walk of reclaim looks at the pages of a file through `m`, which
+ * no region maps and no record lists any more, so that no walk can find it. A
+ * walk does not sleep, so the wait is short. Reclaim takes no reference to the
+ * mapping in place of this: the last one would be its own then, and who unmaps
+ * a file and unmounts its volume at once would find the file open and the
+ * volume busy. On Linux too reclaim holds a folio and never the file, and who
+ * ends the inode waits for the folio's lock (truncate_inode_pages_range,
+ * mm/truncate.c).
+ */
+static void walks_end(struct filemap *m)
+{
+    if (!ref_put(&m->holds)) {
+        (void)wq_wait_event_nointr(&walk_wq, walks_over, m);
+    }
+}
+
 /** Free the record of shared anonymous memory whose `rcu` is `head`. */
 static void record_free(struct rcu_head *head)
 {
@@ -2174,7 +2214,8 @@ static void record_free(struct rcu_head *head)
  * the record keeps its own writer (`wr_handle`) and a later pass writes
  * them; a record with no dirty page and no writer lets its writer go
  * (`dshare_settle`). The mapping leaves the record before it lets the
- * descriptor go, whose file's inode number the record is found by.
+ * descriptor go, whose file's inode number the record is found by, and waits
+ * between the two for the walks of reclaim that use it (`walks_end`).
  */
 static void filemap_release(struct vm_file *f)
 {
@@ -2202,6 +2243,7 @@ static void filemap_release(struct vm_file *f)
         ds->sh.maps--;
         ds->shared -= m->shared != 0;
         spin_unlock_irqrestore(&dshare_lock, flags);
+        walks_end(m);
         dshare_settle(ds);
         dshare_put(ds);
     }
@@ -2271,6 +2313,7 @@ static struct filemap *filemap_make(const fd_entry_t *e)
         return NULL;
     }
     m->real = behind ? behind : &m->entry;
+    m->holds = 1;
     m->vf.refs = 1;
     m->vf.regions = 1;
     m->vf.fill = filemap_fill;
@@ -2682,7 +2725,7 @@ void filemap_disk_written(const struct vfs_mount *mnt, uint64_t ino, uint64_t of
 
 /* What `disk_probe` found of a frame's first mapping. */
 struct disk_probe {
-    struct filemap *m; /* its mapping of a disk file, held; NULL for any other */
+    struct filemap *m; /* its mapping of a disk file, held (`holds`); NULL for any other */
     uint32_t pgoff;    /* the file's page it maps there */
     int uncached;      /* a private copy of a file no cache keeps, named `key` */
     uint32_t key;
@@ -2711,7 +2754,7 @@ static int disk_probe(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
     p->pgoff = r->pgoff + (uint32_t)((va - r->start) / PAGE_SIZE);
     if (r->file->share == filemap_share_disk) {
         p->m = (struct filemap *)r->file;
-        vm_file_get(r->file);
+        ref_get(&p->m->holds);
     } else if (!r->file->share && r->file->fill == filemap_fill) {
         p->uncached = fill_uncached((const struct filemap *)r->file, &p->key);
     }
@@ -2810,7 +2853,7 @@ int filemap_reclaim(uintptr_t phys, int *freed)
     rc = rmap_unmap_as(phys, disk_probe, &p, NULL);
     if (p.m) {
         rc = disk_reclaim(p.m, p.pgoff, phys, freed);
-        mm_file_put_async(&p.m->vf);
+        walk_put(p.m);
         return rc;
     }
     if (rc == RMAP_BUSY || !p.uncached) {
@@ -3077,9 +3120,10 @@ static uint32_t idle_pages(struct filemap *m, int fresh, uint32_t want, uint32_t
 /**
  * `idle_pages` of the record `ds`, through one of its mappings, which this
  * holds meanwhile, as `filemap_reclaim` does, since it keeps the file's node,
- * and under the file's lock, taken only when free. `*more` is set when the walk
- * of its pages has not come to its end. A record with no mapping has the dirty
- * pages its last one left, and goes with them.
+ * and under the file's lock, taken only when free. A mapping on the record's
+ * list has its own hold still, since its release takes it off first. `*more` is
+ * set when the walk of its pages has not come to its end. A record with no
+ * mapping has the dirty pages its last one left, and goes with them.
  */
 static uint32_t idle_record(struct dshare *ds, struct idle_walk *w, uint32_t want, uint32_t *looks,
                             int *more)
@@ -3089,7 +3133,9 @@ static uint32_t idle_record(struct dshare *ds, struct idle_walk *w, uint32_t wan
 
     *more = 0;
     flags = spin_lock_irqsave(&dshare_lock);
-    for (m = ds->first; m && !vm_file_tryget(&m->vf); m = m->next) {
+    m = ds->first;
+    if (m) {
+        ref_get(&m->holds);
     }
     spin_unlock_irqrestore(&dshare_lock, flags);
     if (!m) {
@@ -3104,7 +3150,7 @@ static uint32_t idle_record(struct dshare *ds, struct idle_walk *w, uint32_t wan
         w->found = 1;
     }
     w->made = ds->made;
-    mm_file_put_async(&m->vf);
+    walk_put(m);
     return freed;
 }
 
