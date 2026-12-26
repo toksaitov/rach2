@@ -2122,14 +2122,17 @@ static int mount_rw(void)
 }
 
 /**
- * Unmount as the VFS does: prepare the unmount, sync the cache, then drop
- * the root and unmount. Returns the first error of the prepare or the sync.
+ * Unmount as the VFS does: forget the names, prepare the unmount, sync the
+ * cache, then drop the root and unmount. Returns the first error of the prepare
+ * or the sync. A name kept would hold a node that the unmount frees, and every
+ * mount of the test has the one record.
  */
 static int unmount_rw(void)
 {
     int rc = 0;
 
     if (mnt.root) {
+        dcache_forget_mount(&mnt);
         rc = OPS->prepare_unmount(&mnt);
         if (rc == 0) {
             rc = bcache_sync(&dev);
@@ -5107,14 +5110,17 @@ static void reserve_run_row(void)
     check(unmount_rw() == 0, "and that mount unmounts cleanly");
 }
 
+/* More pages than a remount takes to read the volume again, and fewer than that
+ * and a batch. */
+#define REMOUNT_PAGES 64
+
 /**
  * A remount writable whose batch the heap refuses a page of waits for
  * reclaim and asks again (`ext2_writeback_init`). One whose caller is ended
  * in that wait fails with `ENOMEM` and keeps the mount read-only; the next
  * remount, whose reclaim gives the pages back, sets the whole batch up, and
- * a file written through it leaves a clean volume. The heap gives one page
- * and refuses the second each time, so that the failed remount has taken
- * part of a batch.
+ * a file written through it leaves a clean volume. The heap gives REMOUNT_PAGES
+ * each time, which the second reading of the volume and part of a batch take.
  */
 static void remount_nomem_row(void)
 {
@@ -5124,7 +5130,7 @@ static void remount_nomem_row(void)
     wbytes = build_image(wimg, 4096, 128, PROFILE, 16, "tree");
     use_image(wimg, wbytes);
     check(mount_ro() == 0, "the remount volume mounts read-only");
-    kheap_host_pages_left = 1;
+    kheap_host_pages_left = REMOUNT_PAGES;
     pressure_kill = 1;
     rc = OPS->remount(&mnt, rw_flags, NULL);
     pressure_kill = 0;
@@ -5133,7 +5139,7 @@ static void remount_nomem_row(void)
     check(rc == -ENOMEM, "a remount writable ended in its wait for a batch's pages is ENOMEM");
     check(make_file(mnt.root, "refused", &rc) == 0 && rc == -EROFS,
           "and the mount stays read-only");
-    kheap_host_pages_left = 1;
+    kheap_host_pages_left = REMOUNT_PAGES;
     pressure_grant = 1;
     pressure_reclaims = 0;
     rc = OPS->remount(&mnt, rw_flags, NULL);
