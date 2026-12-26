@@ -242,6 +242,13 @@ static void note(const char *fmt, ...)
         return;
 }
 
+/** Note that a fixture of attempt `token` was left, with the reason `why`
+ * unless it is empty. */
+static void note_left(const char *token, const char *why)
+{
+    note("attempt %s: a fixture was left%s%s", token, why[0] ? ": " : "", why);
+}
+
 /** Write all `n` bytes at `p` to `fd`; 0 or -1. */
 static int write_all(int fd, const void *p, size_t n)
 {
@@ -1937,13 +1944,14 @@ static void finish(struct attempt *a)
     char finals[5 * LINE_CAP + 6];
     char end[24];
     char peak[64];
+    char why[FIX_WHY];
     long long cpu;
     long long rss = (long long)a->ru.ru_maxrss;
     int clean = a->fd[1] < 0 && a->fd[2] < 0 && attempt_gone(a);
     int i;
 
-    if (clean && fixture_cleanup(&a->fx, a->dir) < 0) {
-        note("attempt %s: a fixture was left", a->token);
+    if (clean && fixture_cleanup(&a->fx, a->dir, why) < 0) {
+        note_left(a->token, why);
         clean = 0;
     }
     if (a->owned.enabled && !a->owned.ended)
@@ -2092,8 +2100,10 @@ static int abort_spawn(struct attempt *a)
 
 static int failed_fixture(struct attempt *a, int settled)
 {
-    if (settled && fixture_cleanup(&a->fx, a->dir) < 0) {
-        note("run %s: a fixture was left", a->token);
+    char why[FIX_WHY];
+
+    if (settled && fixture_cleanup(&a->fx, a->dir, why) < 0) {
+        note_left(a->token, why);
         settled = 0;
     }
     attempt_record(a, settled ? ST_CLEANED : ST_ENDED, NULL);
@@ -2486,6 +2496,7 @@ static int recorded_active(const char *record)
  */
 static int settle_orphan(const char *token, char *record)
 {
+    char why[FIX_WHY];
     char cmd[24];
     char sess[ETUDE_FRAME_TOKEN_LEN + 1];
     char was[ETUDE_FRAME_TOKEN_LEN + 1] = "-";
@@ -2520,8 +2531,12 @@ static int settle_orphan(const char *token, char *record)
         killed = left > 0 && kill(-(pid_t)child, SIGKILL) == 0;
         gone = left == 0 || attempt_ended((pid_t)child, child_start, killed ? SETTLE_US : 0);
     }
-    if (gone && (path_of(path, "%s/a/%s", opt.state, token) < 0 || fixture_settle(path) < 0))
+    if (gone && path_of(path, "%s/a/%s", opt.state, token) < 0) {
         gone = 0;
+    } else if (gone && fixture_settle(path, why) < 0) {
+        note_left(token, why);
+        gone = 0;
+    }
     snprintf(finals, sizeof(finals),
              "%s %s %s lost -\n%s %s %s 1 - - -\n%s %s %s 2 - - -\n%s %s %s - - - -\n%s %s %s %s\n",
              ETUDE_EV_EXIT, cmd, token, ETUDE_EV_STREAM, cmd, token, ETUDE_EV_STREAM, cmd, token,

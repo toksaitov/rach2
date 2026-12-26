@@ -1526,63 +1526,169 @@ static const char *loop_file(const char *line)
     return line;
 }
 
+/* The sleeps between two looks at a loop device that stays attached, the first
+ * of 10 ms and each twice the one before, some 10 s in all: a program that
+ * opened the node at the device's uevent has let go of it by then, and one that
+ * has not is keeping it. */
+#define LOOP_NAPS 10
+
+/** Whether process `pid` has the node `node` open, by its links in /proc. */
+static int has_open(long pid, const char *node)
+{
+    char path[FIX_PATH];
+    char link[64];
+    struct dirent *e;
+    int found = 0;
+    DIR *d;
+
+    snprintf(path, sizeof(path), "/proc/%ld/fd", pid);
+    d = opendir(path);
+    while (d && !found && (e = readdir(d)) != NULL) {
+        ssize_t n;
+
+        snprintf(path, sizeof(path), "/proc/%ld/fd/%s", pid, e->d_name);
+        n = readlink(path, link, sizeof(link) - 1);
+        link[n > 0 ? n : 0] = '\0';
+        found = strcmp(link, node) == 0;
+    }
+    if (d)
+        closedir(d);
+    return found;
+}
+
+/** Say in `why`, of `cap` bytes, that loop device `n` stayed attached, and
+ * which process has its node open. */
+static void say_held(int n, char *why, size_t cap)
+{
+    char node[32];
+    char path[64];
+    char comm[32] = "?";
+    struct dirent *e;
+    long pid = 0;
+    DIR *d = opendir("/proc");
+
+    snprintf(node, sizeof(node), "/dev/loop%d", n);
+    while (d && pid == 0 && (e = readdir(d)) != NULL)
+        if (atol(e->d_name) > 0 && has_open(atol(e->d_name), node))
+            pid = atol(e->d_name);
+    if (d)
+        closedir(d);
+    if (pid > 0) {
+        int fd;
+        ssize_t len;
+
+        snprintf(path, sizeof(path), "/proc/%ld/comm", pid);
+        fd = open(path, O_RDONLY | O_CLOEXEC);
+        len = fd < 0 ? 0 : read(fd, comm, sizeof(comm) - 1);
+        if (fd >= 0)
+            close(fd);
+        if (len > 0)
+            comm[len - 1] = '\0';
+        snprintf(why, cap, "%s is attached and open in process %ld, %s", node, pid, comm);
+    } else {
+        snprintf(why, cap, "%s is attached, and no process has it open", node);
+    }
+}
+
 /**
- * Detach each loop device that /proc/loop lists on a file under `dir`: those
- * the case's program attached itself and left. A device whose file is on
- * another such device's volume must go first, so each pass detaches what it
- * can and the passes repeat while one detaches something. 0, also where
- * there is no /proc/loop, as on Linux; or -1 when a device on a file under
- * `dir` is left or /proc/loop cannot be read.
+ * Ask for the detach of each loop device that /proc/loop lists on a file under
+ * `full`, and count in `*going` those listed with no file, `(gone)`: one that
+ * another process's last close is letting go of is among them. What the detach
+ * answers is not kept, since 0 may leave it to the last close and an error may
+ * come from a last close under way; the next look tells.
+ *
+ * @return how many are listed on a file under `full`, with the number of the
+ * last in `*last`, 0 where there is no /proc/loop, as on Linux, or -1 when it
+ * cannot be read.
  */
-static int detach_left(const char *dir)
+static int detach_listed(const char *full, int *going, int *last)
+{
+    char text[4096];
+    char *line, *next;
+    size_t len = strlen(full);
+    int fd = open("/proc/loop", O_RDONLY | O_CLOEXEC), left = 0;
+    ssize_t n;
+    int e;
+
+    *going = 0;
+    if (fd < 0)
+        return errno == ENOENT ? 0 : -1;
+    n = read(fd, text, sizeof(text) - 1);
+    e = errno;
+    close(fd);
+    errno = e;
+    if (n < 0)
+        return -1;
+    text[n] = '\0';
+    for (line = text; *line; line = next) {
+        const char *file;
+
+        next = strchr(line, '\n');
+        next = next ? (*next = '\0', next + 1) : line + strlen(line);
+        file = loop_file(line);
+        if (strncmp(line, "loop", 4) != 0 || !file)
+            continue;
+        if (strcmp(file, "(gone)") == 0) {
+            (*going)++;
+        } else if (strncmp(file, full, len) == 0 && file[len] == '/') {
+            *last = atoi(line + 4);
+            detach(*last);
+            left++;
+        }
+    }
+    return left;
+}
+
+/**
+ * Detach each loop device on a file under `dir`, those the case's program
+ * attached itself and left, and wait until the kernel has let go of it. The
+ * kernel leaves a detach to the last close while a program has the node open,
+ * as Linux does, and udevd opens it at the uevent of each attach. A device
+ * whose file is on another such device's volume must go first, so the looks
+ * repeat, at once while one finds fewer than the last and else after a sleep,
+ * at most LOOP_NAPS of them. A device listed with no file is waited for too,
+ * since the next case may ask for its number, but whose it was is not told, so
+ * it is no fault when it stays.
+ *
+ * @return 0, or -1 with the reason in `why`, of `cap` bytes, when a device on a
+ * file under `dir` stays or /proc/loop cannot be read.
+ */
+static int detach_left(const char *dir, char *why, size_t cap)
 {
     char full[PATH_MAX];
-    size_t len;
-    int pass;
+    int naps = 0, before = INT_MAX, last = 0, left, going;
 
-    if (!realpath(dir, full))
+    if (!realpath(dir, full)) {
+        snprintf(why, cap, "%s: %s", dir, strerror(errno));
         return -1;
-    len = strlen(full);
-    for (pass = 0; pass <= FIX_VOLUMES; pass++) {
-        char text[4096];
-        int fd = open("/proc/loop", O_RDONLY | O_CLOEXEC);
-        ssize_t n;
-        int left = 0, gone = 0;
-        char *line, *next;
-
-        if (fd < 0)
-            return errno == ENOENT ? 0 : -1;
-        n = read(fd, text, sizeof(text) - 1);
-        close(fd);
-        if (n < 0)
-            return -1;
-        text[n] = '\0';
-        for (line = text; *line; line = next) {
-            const char *file;
-
-            next = strchr(line, '\n');
-            next = next ? (*next = '\0', next + 1) : line + strlen(line);
-            file = loop_file(line);
-            if (strncmp(line, "loop", 4) != 0 || !file || strncmp(file, full, len) != 0 ||
-                file[len] != '/')
-                continue;
-            if (detach(atoi(line + 4)) == 0)
-                gone++;
-            else
-                left++;
-        }
-        if (left == 0)
-            return 0;
-        if (gone == 0)
-            return -1;
     }
-    return -1;
+    for (;;) {
+        left = detach_listed(full, &going, &last);
+        if (left < 0 || left + going == 0)
+            break;
+        if (left + going >= before) {
+            struct timespec ts;
+            long ms = 10L << naps;
+
+            if (naps++ == LOOP_NAPS)
+                break;
+            ts.tv_sec = ms / 1000;
+            ts.tv_nsec = ms % 1000 * 1000000;
+            nanosleep(&ts, NULL);
+        }
+        before = left + going;
+    }
+    if (left > 0)
+        say_held(last, why, cap);
+    else if (left < 0)
+        snprintf(why, cap, "/proc/loop: %s", strerror(errno));
+    return left == 0 ? 0 : -1;
 }
 
 /** Remove the fixtures of `fx` that need the kernel, as fixture_cleanup
  * says, and the record of what they made once all of it is removed; 0, or
  * -1 when something made could not be removed. */
-static int kernel_cleanup(struct fixtures *fx, const char *dir)
+static int kernel_cleanup(struct fixtures *fx, const char *dir, char *why)
 {
     char path[FIX_PATH];
     int rc = 0, i;
@@ -1600,7 +1706,7 @@ static int kernel_cleanup(struct fixtures *fx, const char *dir)
         rc = -1;
     if (fx->gpumin && restore_gpumins(dir) < 0)
         rc = -1;
-    if (detach_left(dir) < 0)
+    if (detach_left(dir, why, FIX_WHY) < 0)
         rc = -1;
     if (fx->log && keep_log(fx, dir) < 0)
         rc = -1;
@@ -1721,22 +1827,24 @@ int fixture_enter(const struct fixtures *fx, const char *work, char *prog, size_
  * ended: close the pseudo-terminal, unmount what etude-guest mounted, remove
  * the directory `private` of the workspace with all it holds, write back
  * each card's minimum GPU clock as it was before the case, detach the loop
- * devices on files of the attempt, its program's among them, keep
- * the kernel's records as `DIR/log`, and start the desktop's session again
- * when `console` ended its compositor. A mount namespace of the case's
- * own has ended with its last process, and the kernel unmounted its mounts
- * then.
+ * devices on files of the attempt, its program's among them, and wait for
+ * their last close, keep the kernel's records as `DIR/log`, and start the
+ * desktop's session again when `console` ended its compositor. A mount
+ * namespace of the case's own has ended with its last process, and the kernel
+ * unmounted its mounts then.
  *
- * @return 0, or -1 when something made could not be removed.
+ * @return 0, or -1 when something made could not be removed, with the reason
+ * in `why`, of FIX_WHY bytes, for a loop device, and else an empty text there.
  */
-int fixture_cleanup(struct fixtures *fx, const char *dir)
+int fixture_cleanup(struct fixtures *fx, const char *dir, char *why)
 {
+    why[0] = '\0';
     if (fx->pty_master >= 0) {
         close(fx->pty_master);
         fx->pty_master = -1;
     }
 #if FIX_KERNEL
-    return kernel_cleanup(fx, dir);
+    return kernel_cleanup(fx, dir, why);
 #else
     (void)dir;
     return 0;
@@ -1755,9 +1863,10 @@ int fixture_cleanup(struct fixtures *fx, const char *dir)
  * nothing to remove.
  *
  * @return 0, or -1 when something is left, or when the record exists and
- * cannot be read, since the mounts it names are then unknown.
+ * cannot be read, since the mounts it names are then unknown. `why` is as
+ * fixture_cleanup's.
  */
-int fixture_settle(const char *dir)
+int fixture_settle(const char *dir, char *why)
 {
 #if FIX_KERNEL
     char path[FIX_PATH];
@@ -1765,6 +1874,7 @@ int fixture_settle(const char *dir)
     char *line[64];
     int n = read_record(dir, text, sizeof(text), line, 64), rc = 0;
 
+    why[0] = '\0';
     if (n < 0 || fpath(path, "%s/fixtures%s", dir, "") < 0)
         return -1;
     while (n-- > 0) {
@@ -1778,13 +1888,14 @@ int fixture_settle(const char *dir)
         if (strncmp(line[n], "desktop ", 8) == 0 && desktop_start(line[n] + 8) < 0)
             rc = -1;
     }
-    if (detach_left(dir) < 0)
+    if (detach_left(dir, why, FIX_WHY) < 0)
         rc = -1;
     if (rc == 0)
         unlink(path);
     return rc;
 #else
     (void)dir;
+    why[0] = '\0';
     return 0;
 #endif
 }
