@@ -756,7 +756,7 @@ Waits, and calls that answered wrong:
 | A 32-bit program that listed a directory into memory of which it may not write the later part got an error in place of the names before that part | It gets those names, and the next listing goes on behind them | `15a1d57bfc` |
 | A file that one thread closed while another thread of the program called `close_range` could stay open until that call ended, so that a program just written and closed could not be executed at once | `close_range` holds none of the descriptors it closes or marks, and the close ends the file's use | `0046972252` |
 | A mount of an ext2 volume for writing could be refused for lack of memory while the caches held enough of it, when the free memory stood at the reserve, as on a machine of 32 MiB | The mount asks again for a page it was refused once reclaim has had a turn | `a80563b6d6` |
-| A group of processes, a service's, a container's or a terminal session's, could get as little as half of its share of a busy processor, for as long as it ran there | A group's load goes from a processor that its processes have left, and its weight is computed again at the end of each of its turns | `6649c10421`, `f2033183a2` |
+| A group of processes, a service's, a container's or a terminal session's, could get as little as half of its share of a busy processor, for as long as it ran there | A group's load goes from a processor that its processes have left, and its weight is computed again at the end of each of its turns | `bf08d998cb`, `7945d73d3f` |
 | mount(8) said that `/proc/mounts` leaves out a file system's own options | The page has what is shown | `c0b680ba89` |
 
 The review did not find these three, which came up while the milestone's systems were used on 25 December:
