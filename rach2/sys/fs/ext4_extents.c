@@ -491,6 +491,82 @@ static uint32_t tree_longest(int unwritten)
     return unwritten ? TREE_WRITTEN - 1 : TREE_WRITTEN;
 }
 
+/** `ext4_extent_hide` for the first missing stretch of extent `*i` of the leaf
+ * `p`, with `*i` moved to the piece that ends with it, so that the next look is
+ * at what follows. 1 when there was one, or 0. */
+static int extent_hide(const struct ext2_mount *em, uint8_t *p, uint32_t *i)
+{
+    uint8_t *raw = p + (*i + 1) * TREE_ENTRY;
+    struct tree_extent e, put[3];
+    uint32_t count, in, k, n = 0, all = tree_count(p), room = tree_room(p) - all;
+    ext2_blk_t at;
+
+    tree_extent_get(p, *i, &e);
+    at = e.phys;
+    count = e.count;
+    if (e.unwritten || !ext2_refused_missing(em, 0, 0, &at, &count)) {
+        return 0;
+    }
+    in = (uint32_t)(at - e.phys);
+    count = count < tree_longest(1) ? count : tree_longest(1);
+    if ((uint32_t)(in > 0) + (in + count < e.count) > room) {
+        /* The bytes before the stretch may be ones a sync has answered for. */
+        if (in > 0 && room == 0) {
+            e.count = in;
+            tree_extent_put(raw, &e);
+            return 1;
+        }
+        count = e.count - in < tree_longest(1) ? e.count - in : tree_longest(1);
+        e.count = in + count;
+    }
+    if (in > 0) {
+        put[n] = e;
+        put[n++].count = in;
+        ++*i;
+    }
+    put[n].index = e.index + in;
+    put[n].count = count;
+    put[n].phys = e.phys + in;
+    put[n++].unwritten = 1;
+    if (in + count < e.count) {
+        put[n].index = e.index + in + count;
+        put[n].count = e.count - in - count;
+        put[n].phys = e.phys + in + count;
+        put[n++].unwritten = 0;
+    }
+    k_memmove(raw + n * TREE_ENTRY, raw + TREE_ENTRY,
+              (size_t)(p + (all + 1) * TREE_ENTRY - (raw + TREE_ENTRY)));
+    for (k = 0; k < n; k++) {
+        tree_extent_put(raw + k * TREE_ENTRY, &put[k]);
+    }
+    LE16_PUT(p + 2, all + n - 1);
+    return 1;
+}
+
+/* The sum of a leaf begins with its inode's number and generation, which the
+ * bytes do not have. A CRC is linear, so the sum changes by the difference of
+ * the two CRCs from 0, whatever it begins with. */
+int ext4_extent_hide(const struct ext2_mount *em, uint8_t *p, int root)
+{
+    uint32_t most = root ? TREE_ROOT_ROOM : tree_block_room(em), i, size, was = 0;
+    int changed = 0;
+
+    if (tree_head_fault(p, most) || tree_height(p) != 0 || tree_entries_fault(em, 0, p)) {
+        return 0;
+    }
+    size = (tree_room(p) + 1) * TREE_ENTRY;
+    if (!root && em->csum.on) {
+        was = crc32c(0, p, size);
+    }
+    for (i = 0; i < tree_count(p); i++) {
+        changed |= extent_hide(em, p, &i);
+    }
+    if (changed && !root && em->csum.on) {
+        LE32_PUT(p + size, ext2_le32(p + size) ^ was ^ crc32c(0, p, size));
+    }
+    return changed;
+}
+
 /** Whether extent `b` goes on where `a` ends, in the file and on the volume, in
  * the same state, and one extent has room for both; `a` then is that one. */
 static int tree_join(struct tree_extent *a, const struct tree_extent *b)
@@ -1018,7 +1094,7 @@ static int fill_zero(struct ext2_mount *em, struct ext2_node *n, const struct tr
             return n->fenced ? -EIO : !ext2_admits(em) ? -EROFS : -EINTR;
         }
         rc = ext2_write_owned(em, n->ino, (e->phys + at) << em->block_shift, 0,
-                              take << em->block_shift, WRITE_KIND(READ_DATA));
+                              take << em->block_shift, WRITE_KIND(READ_DATA) | WRITE_FRESH);
         at += take;
         ext2_em_balance(em);
         sched_service_point();

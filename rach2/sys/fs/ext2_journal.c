@@ -576,7 +576,7 @@ void ext2_log_init(struct ext2_mount *em)
 static int log_open(struct ext2_mount *em, uint32_t share)
 {
     static const struct jbd2_ops ops = {ext2_commit_data, log_stopped, log_committed, log_aborted,
-                                        0};
+                                        ext2_refused_image};
     struct jbd2_setup setup;
     struct jbd2 *j;
     uint32_t flags;

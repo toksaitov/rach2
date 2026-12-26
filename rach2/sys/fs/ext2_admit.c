@@ -615,7 +615,8 @@ static uint64_t admit_data_at(struct vfs_mount *mnt, void *handle, uint64_t offs
  * cache still has to write of the block goes out before the answer, which is
  * that write's error if it fails: fallocate(2) leaves the cache alone, and the
  * bytes of the file that had the block before would land on what swap writes
- * there. */
+ * there. A file whose data the disk refused gives -EIO until that data is given
+ * up, which may take the block out of the file. */
 static int admit_bmap(struct vfs_mount *mnt, void *node, uint32_t index, uint64_t *block,
                       uint32_t *size)
 {
@@ -625,6 +626,7 @@ static int admit_bmap(struct vfs_mount *mnt, void *node, uint32_t index, uint64_
 
     ext2_em_enter_node(em, node);
     rc = ext2_writes(em) ? ext2_fresh_end(em, node) : 0;
+    rc = rc == 0 && ext2_refused_of(em, ((struct ext2_node *)node)->ino) ? -EIO : rc;
     rc = rc == 0 ? ext2_map_find(em, node, index, 1, &run) : rc;
     *block = rc == 0 ? run.phys : 0;
     if (*block != 0) {

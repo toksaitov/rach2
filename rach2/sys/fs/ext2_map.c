@@ -559,6 +559,61 @@ int ext2_punch(struct ext2_mount *em, struct ext2_node *n, uint32_t keep)
     return rc;
 }
 
+/* What `ext2_blocks_lose` changes for a run of PUNCH_SMALL blocks: two pointer
+ * blocks, two groups with a bitmap and a descriptor each, and the inode's
+ * store. */
+#define LOSE_ROOM (2 + 2 * 2 + EXT2_STORE_ROOM)
+
+/**
+ * Take the blocks of `n`, a file with pointers, from data index `index` on out
+ * of it, one run of `count` or the first PUNCH_SMALL of them, so that they read
+ * as zeros: the disk refused what was written there (ext2_refused.c). The
+ * pointers and the blocks go in the order of `ext2_punch`. The caller holds
+ * `n`'s lock or is the gate's owner, and the batch does not hold `n`. How many
+ * went, or -errno.
+ */
+int ext2_blocks_lose(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_t count)
+{
+    uint32_t blocks[PUNCH_SMALL], i;
+    struct punch_list list;
+    struct ext2_tx tx;
+    int rc = ext2_tx_begin(em, &tx, LOSE_ROOM, 0), err;
+
+    if (rc != 0) {
+        return rc;
+    }
+    list.blocks = blocks;
+    list.count = 0;
+    list.cap = PUNCH_SMALL;
+    for (i = 0; rc == 0 && i < count && list.count < list.cap; i++) {
+        struct map_slot s;
+
+        rc = map_look(em, n, index + i, &s);
+        if (rc == 0 && s.block != 0) {
+            rc = s.slot_at != 0 ? punch_clear(em, n, s.slot_at) : 0;
+            rc = rc == PUNCH_STUCK ? -EIO : rc;
+        }
+        if (rc == 0 && s.block != 0) {
+            uint32_t *slot = s.slot_at != 0 ? &s.block : &n->block[index + i];
+
+            blocks[list.count++] = s.block;
+            ext2_node_slot_set(n, slot, s.slot_at, 0);
+            ext2_node_blocks_sub(n, em->block_size / 512);
+        }
+    }
+    err = ext2_inode_write(em, n, 0, WRITE_FIRST);
+    err = err == 0 ? ext2_em_sync(em) : err;
+    if (err == 0) {
+        punch_settle(em, &list);
+        err = ext2_punch_free(em, n, &list);
+    }
+    err = err == 0 ? ext2_em_sync(em) : err;
+    ext2_tx_note(em, n, 1);
+    ext2_tx_end(&tx);
+    rc = rc != 0 ? rc : err;
+    return rc != 0 ? rc : (int)i;
+}
+
 /** Point the slot at byte `slot_at` of a pointer block of `owner`'s tree,
  * at `level` there, to block `b`, as `ext2_map_alloc` does. 0, or -errno. */
 static int map_point(struct ext2_mount *em, uint32_t owner, uint64_t slot_at, uint32_t b, int level)
@@ -621,7 +676,7 @@ static int map_zero(struct ext2_mount *em, const struct ext2_node *n, uint32_t b
     if (ext2_em_strict(em)) {
         if (level || owner) {
             return ext2_write_owned(em, owner, off, 0, em->block_size,
-                                    WRITE_LEVEL(level) | WRITE_THROUGH);
+                                    WRITE_LEVEL(level) | WRITE_THROUGH | WRITE_FRESH);
         }
         return ext2_write_headed(em, off, head, sizeof(head), WRITE_THROUGH);
     }
@@ -629,7 +684,8 @@ static int map_zero(struct ext2_mount *em, const struct ext2_node *n, uint32_t b
         return -EROFS;
     }
     if (level || owner) {
-        rc = ext2_write_owned(em, owner, off, 0, em->block_size, level ? WRITE_KIND(READ_MAP) : 0);
+        rc = ext2_write_owned(em, owner, off, 0, em->block_size,
+                              level ? WRITE_KIND(READ_MAP) : WRITE_FRESH);
     } else {
         rc = ext2_write_headed(em, off, head, sizeof(head), 0);
     }
@@ -1358,7 +1414,7 @@ static int fallocate_tree(struct ext2_mount *em, struct ext2_node *n, uint32_t m
     }
     n->data_changes++;
     if (rc == 0 && ext2_em_strict(em)) {
-        rc = ext2_node_commit(em, n, 0);
+        rc = ext2_node_commit_strict(em, n);
     }
     return rc;
 }

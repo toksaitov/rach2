@@ -100,6 +100,16 @@ int ext4_extent_shift(struct ext2_mount *em, struct ext2_node *n, uint32_t from,
  * block for the tree, with nothing moved; or -errno. */
 int ext4_extent_collapse(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t to);
 
+/** Make unwritten, in the node `p` that is on its way into the log, the blocks
+ * whose data is missing (`ext2_refused_missing`), with the checksum of a block
+ * made anew. `root` says that `p` is the root in an inode, whose sum is the
+ * caller's; any other bytes than those of a sound leaf stay. A leaf with room
+ * for one piece more has the rest of the extent unwritten too. One with none
+ * ends the extent before those blocks, which are then marked in the bitmap and
+ * in no tree, or has all of it unwritten when it begins with them. 1 when that
+ * changed the node, or 0. */
+int ext4_extent_hide(const struct ext2_mount *em, uint8_t *p, int root);
+
 /** The check and the checksum of a tree's block, for the row META_EXTENT of
  * `meta_rules`. The check gives -EUCLEAN for damage, which it logs; whoever
  * loads the block reports it, once it holds no buffer. */

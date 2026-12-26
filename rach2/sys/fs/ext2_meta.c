@@ -685,13 +685,18 @@ static int file_data(uint32_t owner, int level, int kind)
 /** Mark to be written the volume's blocks that hold the bytes [`at`, `at` +
  * `len`) of the held buffer `b`, data of file `owner` on a volume with a
  * journal: those alone, since another block of the buffer may be another
- * file's, whose commit looks for its own mark, or the journal's. */
+ * file's, whose commit looks for its own mark, or the journal's. `fresh` says
+ * that the blocks are new to the file or unwritten so far (`bcache_data`). */
 void ext2_data_mark(const struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t len,
-                    uint32_t owner)
+                    uint32_t owner, int fresh)
 {
     uint32_t mask = em->block_size - 1, first = at & ~mask;
 
-    bcache_dirty_part(b, first, ((at + len + mask) & ~mask) - first, owner);
+    len = ((at + len + mask) & ~mask) - first;
+    bcache_dirty_part(b, first, len, owner);
+    if (owner) {
+        bcache_data(b, first, len, owner, fresh);
+    }
 }
 
 /**
@@ -728,6 +733,24 @@ static int write_mark(struct ext2_mount *em, struct bbuf *b, uint32_t owner, int
         bcache_dirty(b);
     }
     return 0;
+}
+
+/** `write_mark` for a request `sync` with all its bits, on a volume without a
+ * journal, whose buffers are blocks of the volume: the cache hears first whose
+ * data the block is, or that it is none. */
+static int write_told(struct ext2_mount *em, struct bbuf *b, uint32_t owner, int sync)
+{
+    int level = (sync >> 4) & 15, kind = (sync >> 8) & 15, rc;
+
+    if (owner && level == 0) {
+        bcache_data(b, 0, b->bytes, file_data(owner, level, kind) ? owner : 0,
+                    (sync & WRITE_FRESH) != 0);
+    }
+    rc = write_mark(em, b, owner, sync & WRITE_WAY, level, kind);
+    if (sync & WRITE_AFTER_NAMES) {
+        bcache_after_names(b);
+    }
+    return rc;
 }
 
 /**
@@ -837,9 +860,9 @@ static void bytes_take(struct write_bytes *from, uint8_t *to, uint32_t len)
 static int write_run(struct ext2_mount *em, uint32_t owner, uint64_t off, struct write_bytes *from,
                      uint32_t len, int sync)
 {
-    int level = (sync >> 4) & 15, kind = (sync >> 8) & 15, names = sync & WRITE_AFTER_NAMES;
+    int level = (sync >> 4) & 15, kind = (sync >> 8) & 15, rc = 0;
     int logged = em->journal && !file_data(owner, level, kind);
-    int rc = 0;
+    int durable = (sync & WRITE_WAY) == WRITE_DURABLE && !logged && !ext2_em_strict(em);
 
     if (!ext2_writes(em)) {
         klog(KLOG_WARN, "ext2", "write refused: the mount is read-only: block %llu",
@@ -851,13 +874,11 @@ static int write_run(struct ext2_mount *em, uint32_t owner, uint64_t off, struct
              off >> em->block_shift);
         return -EIO;
     }
-    sync &= WRITE_WAY;
     while (rc == 0 && len > 0) {
         uint64_t blk = off >> em->cache_shift;
         uint32_t at = (uint32_t)off & (em->cache_bytes - 1);
         uint32_t take = em->cache_bytes - at;
         struct bbuf *b;
-        int later;
 
         if (take > len) {
             take = len;
@@ -891,19 +912,15 @@ static int write_run(struct ext2_mount *em, uint32_t owner, uint64_t off, struct
         bytes_take(from, b->data + at, take);
         b->checked &= ~checked_sectors(at, take);
         (void)ext2_writeback_copy(em, off, b->data + at, take, 1);
-        later = sync == WRITE_DURABLE && !logged && !ext2_em_strict(em);
         if (logged) {
             (void)ext2_tx_dirty(em, b, at, take);
         } else if (em->journal) {
-            ext2_data_mark(em, b, at, take, owner);
+            ext2_data_mark(em, b, at, take, owner, (sync & WRITE_FRESH) != 0);
         } else {
-            rc = write_mark(em, b, owner, sync, level, kind);
-            if (names) {
-                bcache_after_names(b);
-            }
+            rc = write_told(em, b, owner, sync);
         }
         bcache_release(b);
-        if (rc == 0 && later) {
+        if (rc == 0 && durable) {
             rc = durable_write(em, blk);
         }
         off += take;
@@ -1229,7 +1246,7 @@ int ext2_meta_put(struct ext2_meta *m, int changed)
             meta_rules[m->kind].seal(m);
         }
         if (em->log.used && !em->journal) {
-            ext2_data_mark(em, m->b, m->at, em->block_size, 0);
+            ext2_data_mark(em, m->b, m->at, em->block_size, 0, 0);
         } else if (!ext2_tx_dirty(em, m->b, m->at, em->block_size)) {
             rc = write_mark(em, m->b, 0, WRITE_THROUGH, 0, meta_rules[m->kind].read);
         }

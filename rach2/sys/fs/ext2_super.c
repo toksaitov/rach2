@@ -159,6 +159,32 @@ int ext2_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
     return 0;
 }
 
+/* The rounds the end of the mount's writes makes for data the disk refuses. */
+#define FINISH_ROUNDS 4
+
+/**
+ * `ext2_sync_volume` for the end of the mount's writes, with what the disk
+ * refuses of files' data given up (`ext2_refused_settle`) and the changes that
+ * makes synced in turn, until nothing is left. The work that does so otherwise
+ * rests when it returns, but for the gate's owner, whose gate keeps it out.
+ * What the rounds leave is a failure of the volume. 0 or -errno.
+ */
+static int sync_settled(struct vfs_mount *mnt, int *settle, int owner)
+{
+    struct ext2_mount *em = ext2_em_of(mnt);
+    int rc = ext2_sync_volume(mnt, settle, owner), i, again;
+
+    for (i = 0; rc == 0 && bcache_refused(em->dev, 0) != 0; i++) {
+        rc = i < FINISH_ROUNDS ? ext2_refused_settle(em, owner) : -EIO;
+        rc = rc != 0 ? ext2_writeback_error(em, rc) : ext2_sync_volume(mnt, &again, owner);
+        *settle = *settle != 0 || rc != 0 ? *settle : again;
+    }
+    if (!owner) {
+        ext2_refused_rest(em);
+    }
+    return rc;
+}
+
 /**
  * `finish_writes` on a volume with a journal: everything synced, then the
  * journal's last commit and its end, and only then the marks of a volume in use
@@ -170,7 +196,7 @@ int ext2_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
 static int finish_logged(struct vfs_mount *mnt, int owner)
 {
     struct ext2_mount *em = ext2_em_of(mnt);
-    int settle, rc = ext2_sync_volume(mnt, &settle, owner);
+    int settle, rc = sync_settled(mnt, &settle, owner);
 
     if (rc != 0 || em->mode != EXT2_MODE_RW) {
         return rc;
@@ -185,7 +211,7 @@ static int finish_logged(struct vfs_mount *mnt, int owner)
 /**
  * The end of a writable mount's writes, for an unmount and, with `readonly`
  * set, a remount read-only, on a volume with a journal by `finish_logged` and
- * else as follows: `ext2_sync_volume`, by the gate's owner when `owner` is set,
+ * else as follows: `sync_settled`, by the gate's owner when `owner` is set,
  * as a remount and a shutdown are, which holds the final puts back from here on
  * (`ext2_em_hold`) and stores every marked node, and then, on a mount that
  * keeps its superblock's state (`ext2_keeps_state`), the valid bit set again
@@ -223,7 +249,7 @@ static int finish_writes(struct vfs_mount *mnt, int readonly, int owner)
     if (em->log.used) {
         return finish_logged(mnt, owner);
     }
-    rc = ext2_sync_volume(mnt, &settle, owner);
+    rc = sync_settled(mnt, &settle, owner);
     if (rc != 0 || em->mode != EXT2_MODE_RW) {
         return rc;
     }
@@ -511,10 +537,11 @@ static int remount_logged(struct ext2_mount *em)
  * ends, but for one of a volume checked meanwhile (`checked_since`). The writes
  * the batch accepted before the fault (`ext2_mark_error`) are drained, the
  * final puts left on the list reaped, the kept frees dropped with their blocks
- * taken (`ext2_late_drop`), and every marked node stored (`ext2_nodes_settle`),
- * a directory whose growth failed to store it among them, with the mount
- * writing for the purpose (`em->opening`), whether it was stopped or read-only
- * after a remount whose settle failed; then the final puts are held back
+ * taken (`ext2_late_drop`), every marked node stored (`ext2_nodes_settle`), a
+ * directory whose growth failed to store it among them, and the names of data
+ * the disk refused taken out (`ext2_refused_settle`), with the mount writing
+ * for the purpose (`em->opening`), whether it was stopped or read-only after a
+ * remount whose settle failed; then the final puts are held back
  * (`ext2_em_hold`), and a node still marked refuses the check
  * (`nodes_unstored`), so that the check reads the volume the nodes leave. The
  * volume is then read again (`volume_again`), since `e2fsck` may have repaired
@@ -561,6 +588,9 @@ static int remount_writable(struct ext2_mount *em)
     ext2_late_drop(em);
     if (rc == 0) {
         rc = ext2_nodes_settle(em, 1);
+    }
+    if (rc == 0) {
+        rc = ext2_refused_settle(em, 1);
     }
     if (rc == 0) {
         ext2_em_hold(em);
@@ -889,6 +919,7 @@ void ext2_unmount(struct vfs_mount *mnt)
 {
     struct ext2_mount *em = ext2_em_of(mnt);
 
+    ext2_refused_end(em);
     bcache_sync_last(em->dev, 0, 0, 0);
     if (vfs_mount_gone(mnt) && em->wb && em->wb->count) {
         (void)ext2_writeback_error(em, -EIO);
@@ -2297,6 +2328,7 @@ int ext2_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags, const
             bcache_sync_owners(dev, table_owners);
             bcache_sync_slots(dev, em->inode_size);
         }
+        ext2_refused_begin(em);
     }
     return rc;
 }

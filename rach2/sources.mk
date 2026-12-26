@@ -113,6 +113,7 @@ C_SRC_SHARED = kernel.c \
     sys/fs/ext2_order.c \
     sys/fs/ext2_orphan.c \
     sys/fs/ext2_path.c \
+    sys/fs/ext2_refused.c \
     sys/fs/ext2_seek.c \
     sys/fs/ext2_super.c \
     sys/fs/ext2_sync.c \

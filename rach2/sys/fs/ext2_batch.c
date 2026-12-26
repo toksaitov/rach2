@@ -604,6 +604,7 @@ static int writeback_prepare_data(struct ext2_mount *em, uint32_t owner, uint32_
         data = &wb->data[i];
         data->data = wb->slot[i];
         data->dirty = 0;
+        data->fresh = 0;
         if (!plan->fresh && len != em->block_size) {
             b = ext2_block_get(em, READ_DATA, owner, plan->block, &rc);
             if (!b) {
@@ -620,6 +621,7 @@ static int writeback_prepare_data(struct ext2_mount *em, uint32_t owner, uint32_
     }
     plan->data = &wb->data[i];
     plan->data->owner = owner;
+    plan->data->fresh |= plan->fresh;
     return 0;
 }
 
@@ -854,7 +856,8 @@ static uint32_t writeback_dirty(const struct ext2_writeback *wb)
  * pointer block at the level its stage is for, a block of its file, or a
  * shared block, which clears a tag a freed block kept. A buffer of several
  * blocks has no level, since the others' bytes are no pointers: a journal
- * orders the writes of such a volume. */
+ * orders the writes of such a volume. Whose data a block has goes with it
+ * (`bcache_data`). */
 static void drain_mark(const struct ext2_mount *em, struct bbuf *b, const struct ext2_image *im)
 {
     if (em->block_size == em->cache_bytes && im->stage >= WB_LEAF && im->stage < WB_FEATURE) {
@@ -863,6 +866,9 @@ static void drain_mark(const struct ext2_mount *em, struct bbuf *b, const struct
         bcache_dirty_owned(b, im->owner);
     } else {
         bcache_dirty(b);
+    }
+    if (im->stage == WB_DATA && im->owner) {
+        bcache_data(b, cache_at(em, im->block), em->block_size, im->owner, im->fresh);
     }
 }
 

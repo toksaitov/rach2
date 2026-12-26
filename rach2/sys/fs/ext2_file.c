@@ -851,7 +851,7 @@ static int truncate_logged(struct ext2_mount *em, struct ext2_node *n, uint64_t 
         rc = ext2_fresh_end(em, n);
     }
     if (rc == 0 && ext2_em_strict(em)) {
-        rc = ext2_node_commit(em, n, 0);
+        rc = ext2_node_commit_strict(em, n);
     }
     return rc;
 }
@@ -1026,7 +1026,7 @@ static int32_t piece_buffer(struct ext2_piece *p, uint64_t off, uint32_t head, u
         k_memset(b->data + in + got, 0, len - got + tail);
     }
     if (fresh || got > 0) {
-        ext2_data_mark(p->em, b, from, in + (fresh ? len + tail : got) - from, p->n->ino);
+        ext2_data_mark(p->em, b, from, in + (fresh ? len + tail : got) - from, p->n->ino, fresh);
     }
     bcache_release(b);
     if (current_proc) {
@@ -1046,7 +1046,7 @@ static int piece_zero(struct ext2_piece *p, const struct ext2_run *run, uint64_t
 {
     uint64_t end = (run->phys + run->count) << p->em->block_shift;
     int rc = off < end ? ext2_write_owned(p->em, p->n->ino, off, 0, (uint32_t)(end - off),
-                                          WRITE_KIND(READ_DATA))
+                                          WRITE_KIND(READ_DATA) | WRITE_FRESH)
                        : 0;
 
     if (rc != 0) {
@@ -1457,7 +1457,7 @@ static int32_t write_logged(struct ext2_mount *em, struct ext2_node *n, const ui
     }
     kfree(p.spare);
     if (done > 0 && ext2_em_strict(em)) {
-        rc = ext2_node_commit(em, n, 0);
+        rc = ext2_node_commit_strict(em, n);
         done = rc == 0 ? done : 0;
     }
     return done > 0 ? (int32_t)done : rc;
@@ -1503,9 +1503,8 @@ static int write_begins(struct ext2_mount *em, struct ext2_node *n, uint64_t off
 }
 
 /**
- * The `write` of `vfs_ops`: `count` bytes from `buf` at `offset`, through
- * the file-write batch, under the node's lock, which the caller may hold
- * already.
+ * `ext2_file_write` of the `count` bytes at `in`, which its limits allow, on a
+ * volume without a journal: through the file-write batch.
  *
  * A write whose first block finds no room is ENOSPC with nothing changed
  * (`write_begins`), and one that finds none for a later block ends short there,
@@ -1535,31 +1534,14 @@ static int write_begins(struct ext2_mount *em, struct ext2_node *n, uint64_t off
  * the locks let go, and the rest of the write is decided again from there; when
  * the caller holds the file's lock, or another, which this cannot give back,
  * the write ends short at that page, 0 bytes for the first, and the caller
- * brings the page in (`user_refault`). A write that starts below the volume's
- * file limit and crosses it is clipped at the limit, and one that starts at or
- * past it is -EFBIG, as Linux's `generic_write_check_limits` does with
- * `s_maxbytes`. A fenced node (`n->fenced`) is -EIO, since the batch's drain
- * would store it. On a volume with a journal there is no batch, and
- * `write_logged` does all of this. Returns the bytes accepted, -EISDIR,
- * -EFBIG, -EIO, -EROFS, -ENOSPC, -EFAULT, -EINTR, or -errno. The caller holds
- * the node's lock, and no handle.
+ * brings the page in (`user_refault`). Returns as `ext2_file_write`.
  */
-int32_t ext2_file_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
-                        uint64_t offset)
+static int32_t write_batched(struct ext2_mount *em, struct ext2_node *n, const uint8_t *in,
+                             uint32_t count, uint64_t offset)
 {
-    struct ext2_mount *em = ext2_em_of(mnt);
-    struct ext2_node *n = handle;
-    const uint8_t *in = buf;
     uint32_t done = 0, pieces = 0;
-    int rc = write_limits(em, n, &count, offset), synchronous, refaults = 0;
+    int rc, synchronous, refaults = 0;
 
-    if (rc != 0 || count == 0) {
-        return rc;
-    }
-    ext2_assert_node_locked(n);
-    if (em->journal) {
-        return write_logged(em, n, in, count, offset);
-    }
 again:
     if (!ext2_admits(em)) {
         rc = -EROFS;
@@ -1615,6 +1597,36 @@ out:
         (void)ext2_writeback_error(em, rc);
     }
     return done ? (int32_t)done : rc;
+}
+
+/**
+ * The `write` of `vfs_ops`: `count` bytes from `buf` at `offset`, through the
+ * file-write batch (`write_batched`) or, on a volume with a journal, which has
+ * none, through the cache (`write_logged`). A write that starts below the
+ * volume's file limit and crosses it is clipped at the limit, and one that
+ * starts at or past it is -EFBIG, as Linux's `generic_write_check_limits` does
+ * with `s_maxbytes`. A fenced node (`n->fenced`) is -EIO, since the batch's
+ * drain would store it, and so is a write on a strict mount to a file with
+ * data that the disk refused. Returns the bytes accepted, -EISDIR, -EFBIG,
+ * -EIO, -EROFS, -ENOSPC, -EFAULT, -EINTR, or -errno. The caller holds the
+ * node's lock, and no handle.
+ */
+int32_t ext2_file_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
+                        uint64_t offset)
+{
+    struct ext2_mount *em = ext2_em_of(mnt);
+    struct ext2_node *n = handle;
+    int32_t done = write_limits(em, n, &count, offset);
+
+    if (done != 0 || count == 0) {
+        return done;
+    }
+    ext2_assert_node_locked(n);
+    if (em->journal) {
+        return write_logged(em, n, buf, count, offset);
+    }
+    done = write_batched(em, n, buf, count, offset);
+    return done > 0 && ext2_em_strict(em) && ext2_refused_of(em, n->ino) ? -EIO : done;
 }
 
 /** `ext2_file_write` under the lock of node `handle`, which the caller may hold

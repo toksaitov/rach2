@@ -394,11 +394,22 @@ int ext2_node_commit(struct ext2_mount *em, struct ext2_node *n, int data_only)
     if (rc == 0) {
         rc = ext2_tx_wait(em, tid);
     }
+    rc = rc == 0 ? ext2_refused_relog(em, j) : rc;
     if (rc == 0 && !flushes) {
         rc = bcache_flush(em->dev);
     }
     ext2_journal_let(em);
     return rc;
+}
+
+/** `ext2_node_commit` for a call that changed the data of `n` on a strict
+ * mount, under the node's lock: -EIO too when the disk refused some of it,
+ * which is no failure of the mount. */
+int ext2_node_commit_strict(struct ext2_mount *em, struct ext2_node *n)
+{
+    int rc = ext2_node_commit(em, n, 0);
+
+    return rc == 0 && ext2_refused_of(em, n->ino) ? -EIO : rc;
 }
 
 /**
@@ -437,6 +448,7 @@ static int sync_logged(struct ext2_mount *em, int *settle, int owner)
     if (rc == 0) {
         rc = ext2_commit_all(em);
     }
+    rc = rc == 0 ? ext2_refused_relog(em, j) : rc;
     if (rc == 0 && !flushes) {
         rc = bcache_flush(em->dev);
     }
@@ -487,7 +499,9 @@ int ext2_data_place(struct ext2_mount *em, struct ext2_node *n)
  * `em->super`, under which that remount ends it, as Linux orders
  * `sync_filesystem` and a remount by `s_umount`. A mount made read-only or
  * stopped meanwhile keeps its superblock as it was written, and no write is
- * refused. On a volume with a journal `sync_logged` does all of this.
+ * refused. On a volume with a journal `sync_logged` does all of this. A file
+ * whose data the disk refused has its error by the return, which is not the
+ * sync's (`ext2_refused_tell`).
  */
 int ext2_sync_volume(struct vfs_mount *mnt, int *settle, int owner)
 {
@@ -497,6 +511,7 @@ int ext2_sync_volume(struct vfs_mount *mnt, int *settle, int owner)
     *settle = 0;
     if (em->log.used || em->journal) {
         rc = sync_logged(em, settle, owner);
+        ext2_refused_tell(em);
         return rc != 0 ? ext2_writeback_error(em, rc) : 0;
     }
     rc = ext2_writeback_drain(em);
@@ -516,7 +531,9 @@ int ext2_sync_volume(struct vfs_mount *mnt, int *settle, int owner)
         }
         ext2_super_unlock(em);
     }
-    return rc != 0 ? ext2_writeback_error(em, rc) : ext2_em_write_out(mnt);
+    rc = rc != 0 ? ext2_writeback_error(em, rc) : ext2_em_write_out(mnt);
+    ext2_refused_tell(em);
+    return rc;
 }
 
 /**
@@ -939,13 +956,16 @@ static int node_wants_device(const struct ext2_mount *em, const struct ext2_node
  * dependencies under its write lock and holds each buffer across that check
  * and its write. A writer dirties and lists a block before storing a pointer
  * to it, so a concurrent store either precedes the table write and has its
- * dependencies checked, or waits for the held buffer. 0, or -errno.
+ * dependencies checked, or waits for the held buffer. The table block may have
+ * gone without a pointer whose data the disk refused (`bcache_refusals`), so
+ * the next `fdatasync` writes it again when there is or was such data. 0, or
+ * -errno.
  */
 static int node_write_out(struct vfs_mount *mnt, struct ext2_node *n, int data_only)
 {
     struct ext2_mount *em = ext2_em_of(mnt);
-    uint64_t table = ext2_inode_offset(em, n->ino) >> em->cache_shift;
-    int whole = 0, with_table, device, rc;
+    uint64_t table = ext2_inode_offset(em, n->ino) >> em->cache_shift, before, after;
+    int whole = 0, with_table, device, rc, lacks = bcache_refused(em->dev, &before) != 0;
     uint32_t flags;
 
     rc = node_write_ready(em, n, &whole);
@@ -980,9 +1000,11 @@ static int node_write_out(struct vfs_mount *mnt, struct ext2_node *n, int data_o
     if (device) {
         ext2_device_write_end(em);
     }
+    lacks |= bcache_refused(em->dev, &after) != 0 || after != before;
     flags = spin_lock_irqsave(&em->share_lock);
     if (with_table) {
         n->table_writing--;
+        n->dirty_meta |= lacks;
     }
     if (rc != 0) {
         n->shared_over = 1;
@@ -1027,7 +1049,7 @@ static int node_write_out(struct vfs_mount *mnt, struct ext2_node *n, int data_o
  * blocks has its data written before they are told to the volume, so that the
  * commit that has them, which others wait for too, has little of it left.
  */
-static int file_sync(struct vfs_mount *mnt, void *handle, int data_only)
+static int file_write_out(struct vfs_mount *mnt, void *handle, int data_only)
 {
     struct ext2_mount *em = ext2_em_of(mnt);
     struct ext2_node *n = handle;
@@ -1055,9 +1077,20 @@ static int file_sync(struct vfs_mount *mnt, void *handle, int data_only)
         klog(KLOG_WARN, "ext2", "fsync: a write of the device failed");
         ext2_mark_error(em);
     }
-    if (rc == 0 && n) {
+    if (rc == 0 && n && !ext2_refused_of(em, n->ino)) {
         n->data_synced = changes;
     }
+    return rc;
+}
+
+/** `file_write_out`, with the error of each file whose data the disk refused
+ * set before it returns, for `vfs_fsync`'s caller to report
+ * (`ext2_refused_tell`): it is no error of the call, which others share. */
+static int file_sync(struct vfs_mount *mnt, void *handle, int data_only)
+{
+    int rc = file_write_out(mnt, handle, data_only);
+
+    ext2_refused_tell(ext2_em_of(mnt));
     return rc;
 }
 
@@ -1085,8 +1118,8 @@ int ext2_fdatasync(struct vfs_mount *mnt, void *handle)
  * for an `fsync` or the write-back. The blocks of a directory or a symbolic
  * link are the volume's and not a file's data, as on Linux, and stay. A mount
  * that does not write is an `fdatasync`'s, which tries the device again. The
- * caller holds no lock and no handle. 0, or -errno, recorded as the batch's
- * error.
+ * caller holds no lock and no handle. Data the disk refuses is the file's error
+ * (`ext2_refused_tell`). 0, or -errno, recorded as the batch's error.
  */
 int ext2_write_data(struct vfs_mount *mnt, struct ext2_node *n)
 {
@@ -1106,5 +1139,6 @@ int ext2_write_data(struct vfs_mount *mnt, struct ext2_node *n)
         }
         rc = ext2_commit_data(em, n->ino, 0, ~(uint64_t)0);
     }
+    ext2_refused_tell(em);
     return rc != 0 ? ext2_writeback_error(em, rc) : 0;
 }

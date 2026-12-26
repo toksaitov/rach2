@@ -771,7 +771,8 @@ static int closed_write(struct ext2_mount *em, uint32_t ino)
 
 /** Write to the device the files `closed_look` gave but `ino`, each alone, or
  * the whole device as a sync does when one had no place in the list or cannot
- * go alone. The caller flushes. 0, or -errno. */
+ * go alone. The caller flushes. 0, or -errno, -EIO when the disk refused bytes
+ * of one of them, which may be the copy of what the caller removes. */
 static int closed_commit(struct ext2_mount *em, const struct ext2_closed *list, uint64_t over,
                          uint32_t ino)
 {
@@ -782,7 +783,13 @@ static int closed_commit(struct ext2_mount *em, const struct ext2_closed *list, 
             rc = closed_write(em, list[i].ino);
         }
     }
-    return rc == 1 ? bcache_sync(em->dev) : rc;
+    rc = rc == 1 ? bcache_sync(em->dev) : rc;
+    for (i = 0; rc == 0 && i < EXT2_CLOSED; i++) {
+        if (list[i].ino != 0 && list[i].ino != ino && ext2_refused_of(em, list[i].ino)) {
+            rc = -EIO;
+        }
+    }
+    return rc;
 }
 
 /**
@@ -839,8 +846,14 @@ static int names_commit(struct ext2_mount *em, uint64_t blk, uint32_t ino)
 int ext2_give(struct vfs_mount *mnt)
 {
     struct ext2_mount *em = ext2_em_of(mnt);
+    int rc;
 
-    return em->journal ? ext2_sync(mnt) : names_commit(em, ~(uint64_t)0, 0);
+    if (em->journal) {
+        return ext2_sync(mnt);
+    }
+    rc = names_commit(em, ~(uint64_t)0, 0);
+    ext2_refused_tell(em);
+    return rc;
 }
 
 /**
@@ -1204,7 +1217,8 @@ int ext2_dir_remove_kept(struct ext2_mount *em, struct ext2_node *d, uint32_t at
  * the branch naming a commit the disk did not have. The flush covers the
  * raised count of `n`, so the entry needs none of its own. The writes go
  * under the rename's locks, as all of a strict mount do, whose drained batch
- * leaves nothing older behind. 0, or -errno.
+ * leaves nothing older behind. 0, or -errno, -EIO when the disk refused bytes
+ * of `n`, so that the file whose name it would take stays.
  */
 static int older_commit(struct ext2_mount *em, struct ext2_node *n)
 {
@@ -1213,6 +1227,9 @@ static int older_commit(struct ext2_mount *em, struct ext2_node *n)
     if (rc == 0 && !ext2_em_strict(em)) {
         rc = bcache_sync(em->dev);
         rc = rc != 0 ? rc : bcache_flush(em->dev);
+    }
+    if (rc == 0 && ext2_refused_of(em, n->ino)) {
+        return -EIO;
     }
     if (rc == 0) {
         n->data_synced = n->data_changes;

@@ -1012,25 +1012,8 @@ static struct ext2_node *node_join(struct ext2_mount *em, struct ext2_node *n, i
     return 0;
 }
 
-/**
- * The node for inode `ino`, held once more if the mount has it in memory and
- * loaded into a new record otherwise; NULL with `*rc` set, -ENOMEM when the
- * heap has no room, -ESTALE for a freed inode (`inode_load`, `node_outlive`),
- * which the caller reports when it read the number under its directory's lock
- * (`ext2_stale`), or the load's -errno. The record is published N_LOADING
- * before the load, which sleeps in the cache, so that a second lookup meanwhile
- * waits for it and does not make another; a node on its way out is waited for,
- * and the inode then looked up anew, but for a linked one left on `em->reap` to
- * be stored, which is taken back (`node_revive`). The caller may hold node
- * locks: the load holds none, and a node that dies holds none it needs. The
- * caller holds no spinlock.
- *
- * The walk gate's WALK_GATE_LOAD comes once the record for a cold inode is
- * made and before it is published, where a test may stop a lookup in the
- * window its directory's lock is let go without making a second lookup wait
- * for it; the search then runs again, since the stop sleeps.
- */
-struct ext2_node *ext2_node_for(struct ext2_mount *em, uint32_t ino, int *rc)
+/** `ext2_node_for`, and `ext2_node_try` for `wait` 0. */
+static struct ext2_node *node_for(struct ext2_mount *em, uint32_t ino, int wait, int *rc)
 {
     struct ext2_node *fresh = 0;
     struct node_answer a;
@@ -1040,7 +1023,7 @@ struct ext2_node *ext2_node_for(struct ext2_mount *em, uint32_t ino, int *rc)
     for (;;) {
         found = node_look(em, ino, fresh, &a);
         if (found == NODE_LEAVES) {
-            *rc = node_outlive(em, &a);
+            *rc = wait ? node_outlive(em, &a) : -ESTALE;
             if (*rc != 0) {
                 break;
             }
@@ -1070,6 +1053,37 @@ struct ext2_node *ext2_node_for(struct ext2_mount *em, uint32_t ino, int *rc)
         *rc = a.rc;
     }
     return 0;
+}
+
+/**
+ * The node for inode `ino`, held once more if the mount has it in memory and
+ * loaded into a new record otherwise; NULL with `*rc` set, -ENOMEM when the
+ * heap has no room, -ESTALE for a freed inode (`inode_load`, `node_outlive`),
+ * which the caller reports when it read the number under its directory's lock
+ * (`ext2_stale`), or the load's -errno. The record is published N_LOADING
+ * before the load, which sleeps in the cache, so that a second lookup meanwhile
+ * waits for it and does not make another; a node on its way out is waited for,
+ * and the inode then looked up anew, but for a linked one left on `em->reap` to
+ * be stored, which is taken back (`node_revive`). The caller may hold node
+ * locks: the load holds none, and a node that dies holds none it needs. The
+ * caller holds no spinlock.
+ *
+ * The walk gate's WALK_GATE_LOAD comes once the record for a cold inode is
+ * made and before it is published, where a test may stop a lookup in the
+ * window its directory's lock is let go without making a second lookup wait
+ * for it; the search then runs again, since the stop sleeps.
+ */
+struct ext2_node *ext2_node_for(struct ext2_mount *em, uint32_t ino, int *rc)
+{
+    return node_for(em, ino, 1, rc);
+}
+
+/** `ext2_node_for` that waits for no node on its way out, whose inode is going
+ * too: -ESTALE, as for one that has gone. For the gate's owner, which holds
+ * such nodes back, and for a caller it may wait for. */
+struct ext2_node *ext2_node_try(struct ext2_mount *em, uint32_t ino, int *rc)
+{
+    return node_for(em, ino, 0, rc);
 }
 
 /** The `hold` of `vfs_ops`: one more hold on `node`, which the caller or the
