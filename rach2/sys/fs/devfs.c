@@ -1221,8 +1221,8 @@ static int32_t loop_node_write(fd_entry_t *e, const char __user *out, uint32_t c
  * writing; the rest are `loop_ioctl`'s, and a request that is not a loop
  * one is the disk ioctls' of every device node. The two are -EPERM for a
  * caller that is not privileged, -EFAULT, -EINVAL for a block size or a
- * flag they do not take, -EBADF for a descriptor not open on a file, or
- * `loop_attach_file`'s error.
+ * flag they do not take, -EBADF for a descriptor not open on a file,
+ * -ENOMEM without memory for the path, or `loop_attach_file`'s error.
  */
 static int32_t loop_node_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 {
@@ -1262,6 +1262,7 @@ static int32_t loop_node_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     len =
         rc == 0 ? procfs_readlink_fd((int)current_proc->pid, (int)fd, path, (int)sizeof(path)) : 0;
     if (len < 0) {
+        rc = len == -ENOMEM ? len : rc;
         len = 0; /* the name is only reported; the file is the description's */
     }
     path[len < (int)sizeof(path) ? len : (int)sizeof(path) - 1] = '\0';
