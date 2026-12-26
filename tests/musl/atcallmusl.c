@@ -9,7 +9,9 @@
  * row. The errors are the ones Linux returns: a descriptor that is not open
  * or not a directory, a flag the call does not take, unlink of a directory
  * and rmdir of a file, and for renameat2 with RENAME_NOREPLACE a new name
- * that exists, which must leave both files as they were. fchdir enters a
+ * that exists, which must leave both files as they were. An unknown flag of
+ * renameat2 is EINVAL on every root, and so are RENAME_EXCHANGE and
+ * RENAME_WHITEOUT but on ext3 and ext4, where both work. fchdir enters a
  * directory of the root, of /dev and of /proc through descriptors and reads
  * the result back with getcwd. On the tmpfs of /dev/shm, renameat2 swaps
  * two names with RENAME_EXCHANGE and leaves a whiteout with
@@ -29,6 +31,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <mntent.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -136,7 +139,8 @@ static const struct {
     {"noreplace-free", "renameat2 RENAME_NOREPLACE onto a free name"},
     {"renameat2-replace", "renameat2 without flags does not replace"},
     {"renameat2-einval",
-     "renameat2 RENAME_EXCHANGE, RENAME_WHITEOUT or an unknown flag on the root is not EINVAL"},
+     "renameat2 with an unknown flag on the root is not EINVAL, or RENAME_EXCHANGE or "
+     "RENAME_WHITEOUT does not do there what the root's type does"},
     {"exchange-enoent", "renameat2 RENAME_EXCHANGE onto a missing name is not ENOENT"},
     {"renameat-ebadf", "renameat through a descriptor that is not open is not EBADF"},
     {"fchdir-root-dir", "fchdir to a directory of the root"},
@@ -302,6 +306,61 @@ static int mkdir_unlink_rows(int dirfd, int filefd)
     return 0;
 }
 
+/** Whether the root's file system takes RENAME_EXCHANGE and RENAME_WHITEOUT,
+ * by the type of the last mount on `/`: ext3 and ext4, whose journal keeps
+ * either whole, do, and ext2 and KRFFS do not. */
+static int root_takes_flags(void)
+{
+    FILE *mounts = setmntent("/proc/self/mounts", "r");
+    struct mntent *m;
+    int takes = 0;
+
+    if (!mounts) {
+        return 0;
+    }
+    while ((m = getmntent(mounts)) != NULL) {
+        if (strcmp(m->mnt_dir, "/") == 0) {
+            takes = strcmp(m->mnt_type, "ext3") == 0 || strcmp(m->mnt_type, "ext4") == 0;
+        }
+    }
+    endmntent(mounts);
+    return takes;
+}
+
+/** Whether the file at `path` is a whiteout, the character device 0:0. */
+static int is_whiteout(const char *path)
+{
+    struct stat st;
+
+    return lstat(path, &st) == 0 && S_ISCHR(st.st_mode) && st.st_rdev == 0;
+}
+
+/**
+ * Check the flags of renameat2 on the root through `bfd`, the directory
+ * WORK/b with y, whose text is x, and g, whose text is f. A root that takes
+ * the flags swaps the two and swaps them back, and moves y to w with a
+ * whiteout left at y, which w then replaces; any other refuses both flags
+ * with EINVAL. Every root refuses an unknown flag. Returns whether all held,
+ * with both files as they were.
+ */
+static int root_flags_row(int bfd)
+{
+    if (!refused(syscall(SYS_renameat2, bfd, "y", bfd, "w", 8), EINVAL)) {
+        return 0;
+    }
+    if (!root_takes_flags()) {
+        return refused(syscall(SYS_renameat2, bfd, "y", bfd, "g", RENAME_EXCHANGE), EINVAL) &&
+               refused(syscall(SYS_renameat2, bfd, "y", bfd, "w", RENAME_WHITEOUT), EINVAL);
+    }
+    return syscall(SYS_renameat2, bfd, "y", bfd, "g", RENAME_EXCHANGE) == 0 &&
+           has_text(WORK "/b/y", "f") && has_text(WORK "/b/g", "x") &&
+           syscall(SYS_renameat2, bfd, "g", bfd, "y", RENAME_EXCHANGE) == 0 &&
+           has_text(WORK "/b/y", "x") && has_text(WORK "/b/g", "f") &&
+           syscall(SYS_renameat2, bfd, "y", bfd, "w", RENAME_WHITEOUT) == 0 &&
+           has_text(WORK "/b/w", "x") && is_whiteout(WORK "/b/y") &&
+           renameat(bfd, "w", bfd, "y") == 0 && has_text(WORK "/b/y", "x");
+}
+
 /**
  * Check renameat and renameat2 between descriptors on two directories made in
  * `dirfd`, which are removed again. Returns 0, or 1 once the failure is
@@ -336,9 +395,7 @@ static int rename_rows(int dirfd)
         rc = fail(NOREPLACE_FREE);
     } else if (syscall(SYS_renameat2, bfd, "z", bfd, "y", 0) != 0 || !has_text(WORK "/b/y", "x")) {
         rc = fail(RENAMEAT2_REPLACE);
-    } else if (!refused(syscall(SYS_renameat2, bfd, "y", bfd, "g", RENAME_EXCHANGE), EINVAL) ||
-               !refused(syscall(SYS_renameat2, bfd, "y", bfd, "w", RENAME_WHITEOUT), EINVAL) ||
-               !refused(syscall(SYS_renameat2, bfd, "y", bfd, "w", 8), EINVAL)) {
+    } else if (!root_flags_row(bfd)) {
         rc = fail(RENAMEAT2_EINVAL);
     } else if (!refused(syscall(SYS_renameat2, bfd, "y", bfd, "w", RENAME_EXCHANGE), ENOENT)) {
         rc = fail(EXCHANGE_ENOENT);
@@ -348,6 +405,7 @@ static int rename_rows(int dirfd)
     close(afd);
     close(bfd);
     unlink(WORK "/b/g");
+    unlink(WORK "/b/w");
     unlink(WORK "/b/y");
     rmdir(WORK "/a");
     rmdir(WORK "/b");

@@ -4600,7 +4600,7 @@
         {"assertion_id": "noreplace-enoent", "checks": "Renameat2 RENAME_NOREPLACE of a missing name is ENOENT.", "source": "program"},
         {"assertion_id": "noreplace-free", "checks": "Renameat2 RENAME_NOREPLACE onto a free name moves the file.", "source": "program"},
         {"assertion_id": "renameat2-replace", "checks": "Renameat2 without flags replaces an existing name.", "source": "program"},
-        {"assertion_id": "renameat2-einval", "checks": "On the root, whose type takes neither, renameat2 with RENAME_EXCHANGE of two names that exist or RENAME_WHITEOUT is EINVAL, and so is an unknown flag.", "source": "program"},
+        {"assertion_id": "renameat2-einval", "checks": "On the root, renameat2 with an unknown flag is EINVAL. RENAME_EXCHANGE of two names that exist and RENAME_WHITEOUT work where the root is ext3 or ext4, and are EINVAL on any other type.", "source": "program"},
         {"assertion_id": "exchange-enoent", "checks": "Renameat2 with RENAME_EXCHANGE onto a missing name is ENOENT.", "source": "program"},
         {"assertion_id": "renameat-ebadf", "checks": "Renameat through a descriptor that is not open is EBADF.", "source": "program"},
         {"assertion_id": "fchdir-root-dir", "checks": "Fchdir through a descriptor on /atcall makes getcwd give /atcall.", "source": "program"},
