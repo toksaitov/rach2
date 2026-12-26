@@ -549,7 +549,9 @@ static void lost_rename(const struct shape *s, const uint8_t *made)
 }
 
 /** A failed write of the journal, of a block of the volume's own or of a flush
- * stops the mount as before, whatever is refused beside it. */
+ * stops the mount as before, whatever is refused beside it. With no journal
+ * the unmount tries all of it again, on a disk that works again by then, and
+ * loses nothing. */
 static void lost_stop(const struct shape *s, const uint8_t *made)
 {
     static const char *const kinds[] = {"", "the log", "metadata", "a flush"};
@@ -578,9 +580,15 @@ static void lost_stop(const struct shape *s, const uint8_t *made)
         (void)volume_unmount();
         dev.flags &= ~(uint32_t)BLOCK_WRITE_FAILED;
         step = "the volume afterwards";
-        known[1].lax = s->features ? 0 : LAX_OWN;
+        known[1].lax = 0;
         /* A mount that stops between two commits leaves the pointers. */
-        known[0].lax = s->features && !lost_tree(s) ? LAX_ANY : LAX_OWN;
+        known[0].lax = lost_tree(s) ? LAX_OWN : LAX_ANY;
+        if (!s->features) {
+            known[0].lax = 0;
+            known[0].must = known[1].must = 1;
+            known[0].least = 9000;
+            known[1].least = LOST_OTHER;
+        }
         (s->features ? cut_judge : plain_judge)(disk, known, "the end");
     }
 }

@@ -804,7 +804,8 @@ fail:
  * mount's life, the error bit set in memory, the mount made read-only, its
  * `write_error` set when it has none, and the failure recorded for each
  * description's next fsync and syncfs to report (`vfs_wb_err_set`). An open
- * journal is aborted, so that no later commit has what the failure left out. A
+ * journal is aborted, so that no later commit has what the failure left out;
+ * without one the next sync tries again what the disk refused before. A
  * memory refusal alone is returned without recording a failure. Returns `rc`.
  */
 int ext2_writeback_error(struct ext2_mount *em, int rc)
@@ -828,6 +829,7 @@ int ext2_writeback_error(struct ext2_mount *em, int rc)
         klog(KLOG_WARN, "ext2", "writeback: error %d: remounting read-only", -rc);
     }
     vfs_wb_err_set(em->mnt, rc);
+    bcache_refused_again(em->dev);
     j = ext2_journal_try(em);
     if (j) {
         jbd2_abort(j, rc);

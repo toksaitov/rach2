@@ -901,8 +901,9 @@ void bcache_data(struct bbuf *b, uint32_t at, uint32_t len, uint32_t file, int f
  * Have a request of `dev` that fails with files' data be that data's loss
  * alone. `refusal` is called with `arg` at each such failure and answers
  * whether to go on so, or 0 to have it be the volume's failure; it is called
- * once more, its answer unused, when the data of a buffer is refused for good,
- * so that what it starts finds that data. `names`, for a device without a
+ * once more when the data of a buffer is refused for good, so that what it
+ * starts finds that data, and on a device without a journal 0 has it go again
+ * (`bcache_refused_again`). `names`, for a device without a
  * journal, takes out of `data`, the bytes of block `blk` of the cache and of
  * pointer level `level`, 0 for a block written last, the names of blocks whose
  * data is missing (`bcache_missing`, for 64 blocks at most): 1 when that
@@ -940,6 +941,13 @@ int bcache_missing(block_device_t *dev, uint32_t file, int refused, uint64_t *lb
  * it has there. The caller has seen to it that the volume names none of it that
  * is missing. */
 void bcache_refused_end(block_device_t *dev, uint32_t file, uint64_t upto);
+
+/** The volume on `dev` has failed otherwise than by a write of the cache, which
+ * sees to this itself. Without a journal the data the disk refused is dirty
+ * again, for the next sync to try with the rest, since the disk may have
+ * refused everything for a while. With one nothing changes: no write
+ * follows. */
+void bcache_refused_again(block_device_t *dev);
 
 /*
  * A device with a journal (jbd2.h). A block that a transaction has changed goes

@@ -2384,10 +2384,41 @@ static int sync_leaves(const struct bbuf *b, const struct sync_scope *scope)
     return scope->hold && (block_last(b) || (scope->hold_afters && b->order == BCACHE_ORDER_AFTER));
 }
 
+/** The volume on `dev` has failed. Without a journal each later sync tries what
+ * is dirty again, and the data that the disk refused before goes with it, as
+ * the disk may have refused everything for a while. Both locks are held. */
+static void refused_dirty(block_device_t *dev)
+{
+    struct bbuf *b, *next;
+
+    for (b = dev->journal_wrote ? 0 : dev->refused; b; b = next) {
+        uint32_t sectors = b->refused, file = 0, i;
+        int was = b->dirty;
+
+        next = b->refused_next;
+        if (!sectors) {
+            continue;
+        }
+        for (i = 0; file == 0; i++) {
+            file = (sectors & (1u << i)) ? b->file[i / BCACHE_FILE_SECTORS] : 0;
+        }
+        refused_set(b, 0, b->missing);
+        sectors_dirty(b, sectors);
+        b->mixed =
+            (was && (b->mixed || b->owner != file)) || sectors_of(b, sectors, file) != sectors;
+        b->owner = b->mixed ? 0 : file;
+        kin_update(b);
+        if (!barred(b)) {
+            fit_go(b);
+        }
+    }
+}
+
 /**
  * Mark `dev` as failed in a write, and with it `b`, the first buffer of the
  * request that failed, or NULL for a flush, under `cache_spin`, since a
- * release reads both (`write_barred`); `wb_lock` is held.
+ * release reads both (`write_barred`); `wb_lock` is held. Without a journal
+ * what the disk refused goes again (`refused_dirty`).
  */
 static void write_failed_mark(block_device_t *dev, struct bbuf *b)
 {
@@ -2401,6 +2432,7 @@ static void write_failed_mark(block_device_t *dev, struct bbuf *b)
         b->write_failed = 1;
         b->nameless = 0; /* the device may have it */
     }
+    refused_dirty(dev);
     cache_unlock(flags);
 }
 
@@ -2434,13 +2466,15 @@ static int data_alone(block_device_t *dev, uint32_t *row)
 
 /** The disk has refused `sectors` of `b`, all of them files' data, which stood
  * so at the mark `version`: no write takes them again, unless `b` was marked
- * since. The file system is told last, since a work that it started at the
- * failure may have looked before. `wb_lock` is held, and `b`. */
+ * since or the volume failed meanwhile (`refused_dirty`). The file system is
+ * told last, since a work that it started at the failure may have looked
+ * before. `wb_lock` is held, and `b`. */
 static void data_refused(struct bbuf *b, uint32_t sectors, uint64_t version)
 {
     uint32_t flags = cache_lock();
     block_device_t *dev = b->dev;
-    int set = dev && !b->discard && b->touched == version && b->dirty;
+    int set = dev && !b->discard && b->touched == version && b->dirty &&
+              (dev->journal_wrote || !(dev->flags & BLOCK_WRITE_FAILED));
 
     if (set) {
         sectors &= valid_sectors(b);
@@ -2456,8 +2490,10 @@ static void data_refused(struct bbuf *b, uint32_t sectors, uint64_t version)
         }
     }
     cache_unlock(flags);
-    if (set) {
-        (void)dev->refusal(dev->refusal_arg);
+    if (set && !dev->refusal(dev->refusal_arg)) {
+        flags = cache_lock();
+        refused_dirty(dev);
+        cache_unlock(flags);
     }
 }
 
@@ -7415,7 +7451,7 @@ uint32_t bcache_refused_untold(block_device_t *dev)
         uint32_t i;
 
         for (i = 0; file == 0 && i < BCACHE_BLOCK_SECTORS; i++) {
-            file = b->untold & (1u << i) ? b->file[i / BCACHE_FILE_SECTORS] : 0;
+            file = (b->untold & (1u << i)) ? b->file[i / BCACHE_FILE_SECTORS] : 0;
         }
         b->untold &= file ? ~sectors_of(b, b->untold, file) : ~0u;
     }
@@ -7431,7 +7467,7 @@ uint32_t bcache_refused_file(block_device_t *dev, uint32_t after)
     wb_take();
     for (b = dev->refused; b; b = b->refused_next) {
         for (i = 0; i < BCACHE_BLOCK_SECTORS; i++) {
-            uint32_t f = b->refused & (1u << i) ? b->file[i / BCACHE_FILE_SECTORS] : 0;
+            uint32_t f = (b->refused & (1u << i)) ? b->file[i / BCACHE_FILE_SECTORS] : 0;
 
             file = f > after && (file == 0 || f < file) ? f : file;
         }
@@ -7534,6 +7570,17 @@ void bcache_refused_end(block_device_t *dev, uint32_t file, uint64_t upto)
         }
         cache_unlock(flags);
     }
+    wb_give();
+}
+
+void bcache_refused_again(block_device_t *dev)
+{
+    uint32_t flags;
+
+    wb_take();
+    flags = cache_lock();
+    refused_dirty(dev);
+    cache_unlock(flags);
     wb_give();
 }
 

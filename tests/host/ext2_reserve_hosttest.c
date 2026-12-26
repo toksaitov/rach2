@@ -704,6 +704,12 @@ void bcache_refused_end(block_device_t *dev, uint32_t inode, uint64_t upto)
     __builtin_trap();
 }
 
+/** No data was refused, so none goes again. */
+void bcache_refused_again(block_device_t *dev)
+{
+    (void)dev;
+}
+
 /** As `bcache_dirty_count`. */
 uint32_t bcache_capacity(void)
 {
