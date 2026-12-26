@@ -155,27 +155,34 @@ int kheap_refused(int clear)
     return 0;
 }
 
-/** Nothing, from a cache that holds no page. */
+/* The frames that the file page cache was last asked for, the pages it might
+ * let go for them, and the frames it still gives. */
+static uint32_t cache_asked, cache_turns, cache_gives;
+
+/** As many of `cache_gives` as it is asked for, of which nothing is freed. */
 uint32_t filecache_scan(uint32_t want, uint32_t turn, uint32_t scan, uint32_t *scanned, int *same)
 {
-    (void)want;
-    (void)turn;
+    uint32_t gives = want < cache_gives ? want : cache_gives;
+
     (void)scan;
     (void)scanned;
-    *same = 1;
-    return 0;
-}
-
-/** No change. */
-uint64_t filecache_changes(void)
-{
-    return 0;
+    cache_asked = want;
+    cache_turns = turn;
+    cache_gives -= gives;
+    *same = gives == 0;
+    return gives;
 }
 
 /* The pages of the file page cache, and the frames that it, the tables of
  * mapped files or both hold. */
 static uint32_t cached_files;
 static size_t file_frames;
+
+/** A change for each of the cache's pages. */
+uint64_t filecache_changes(void)
+{
+    return cached_files;
+}
 
 /** `cached_files` pages. */
 uint32_t filecache_pages(void)
@@ -814,6 +821,62 @@ static void unmapped_rows(void)
     held_files = listed_files = 0;
     swap_on = irq_on = in_call = 0;
     proc_a_cred.euid = 0;
+    for (i = 0; i < n; i++) {
+        free_frame(taken[i]);
+    }
+}
+
+/* The frames that the page lists were last asked for, and those of them that
+ * their file lists were. */
+static uint32_t lists_asked, lists_files;
+
+/** Nothing, from page lists that keep what they were asked for. */
+static uint32_t lists_scan(struct mem_shrinker *s, struct mem_shrink_control *sc)
+{
+    (void)s;
+    lists_asked = sc->want;
+    lists_files = sc->file;
+    return 0;
+}
+
+/** The file page cache is asked for its part of the file side's share by all
+ * its pages and may let go as many and no more, and the page lists make up on
+ * their file lists what it fell short of, so that the anonymous lists are asked
+ * for their own part alone. A frame that the cache and the lists both have
+ * counts once in what reclaim could free. */
+static void share_rows(void)
+{
+    static struct mem_shrinker lists = MEM_SHRINKER_INIT("lists", NULL, lists_scan, NULL);
+    static uintptr_t taken[FRAMES];
+    uint32_t n = drain(taken, FRAMES), i, batch;
+    size_t before = frame_free_count();
+
+    mem_shrinker_register(&lists);
+    proc_a_cred.euid = 1000;
+    irq_on = in_call = swap_on = 1;
+    batch = mem_wmark_high() - before < 32u ? (uint32_t)(mem_wmark_high() - before) : 32u;
+    cached_files = 2048;
+    listed_files = 3072;
+    file_frames = 4096;
+    mem_balance();
+    check(cache_asked == batch / 4u && cache_turns == cache_asked,
+          "the cache is asked for its part of the file side and passes no more pages");
+    check(lists_asked == batch && lists_files == batch / 2u,
+          "the file lists owe what the cache did not give, and the anonymous ones their own part");
+    cached_files++;
+    cache_gives = batch / 4u;
+    mem_balance();
+    check(lists_asked == batch - batch / 4u && lists_files == batch / 4u,
+          "and the rest of the file side when it gave its part");
+    mem_shrinker_unregister(&lists);
+    swap_on = irq_on = in_call = 0;
+    proc_a_cred.euid = 0;
+    cached_files = (uint32_t)(mem_wmark_high() - before) - 1u;
+    listed_files = held_files = file_frames = cached_files;
+    check(mem_reclaim_tiny(), "a file's frame counts once in what reclaim could free");
+    listed_files = held_files = file_frames = ++cached_files;
+    check(!mem_reclaim_tiny(), "and one more reaches the high watermark");
+    listed_files = held_files = file_frames = cached_files = 0;
     for (i = 0; i < n; i++) {
         free_frame(taken[i]);
     }
@@ -1557,6 +1620,7 @@ int main(int argc, char **argv)
     paging_rows();
     shrinker_rows();
     unmapped_rows();
+    share_rows();
     file_frames_rows();
     kswapd_rows();
     buffer_rows();

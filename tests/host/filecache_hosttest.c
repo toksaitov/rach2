@@ -1788,6 +1788,35 @@ static void row_evictions(void)
           "and one taken from a page that nothing maps does");
 }
 
+/** The scan lets go no more pages than its turn, mapped ones, which give no
+ * frame, among them: those behind them, just read ahead, stay. */
+static void row_turn(void)
+{
+    struct fc_file a;
+    const struct fc_page *p;
+    uintptr_t mapped[4];
+    uint32_t i, scanned = 0;
+    int same;
+
+    for (i = 0; i < 6; i++) {
+        check(insert_page(&file_a, i, 0x20u + i, 0), "a page is read ahead");
+    }
+    check(fc_file_of(&mount, &file_a, &a), "the file has its pages");
+    for (i = 0; i < 4; i++) {
+        p = fc_lookup(&a, i);
+        mapped[i] = p ? fc_phys(p) : 0;
+        frame_ref(mapped[i]);
+    }
+    check(filecache_scan(2, 4, FRAMES, &scanned, &same) == 0 && filecache_pages() == 2 &&
+              fc_lookup(&a, 4) && fc_lookup(&a, 5),
+          "a turn of four pages passes the four mapped ones and leaves the two behind them");
+    check(filecache_scan(2, 2, FRAMES, &scanned, &same) == 2 && filecache_pages() == 0,
+          "and the next takes those");
+    for (i = 0; i < 4; i++) {
+        free_frame(mapped[i]);
+    }
+}
+
 int main(void)
 {
     mount.type = &vfs_ext2_type;
@@ -1795,6 +1824,7 @@ int main(void)
     init_filecache();
     check(buckets != NULL, "the tables are made");
     row_at_high();
+    row_turn();
 
     check(insert_page(&file_a, 0, 0x11, 0) && filecache_pages() == 1,
           "a page is kept under a new record");
