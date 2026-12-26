@@ -785,6 +785,14 @@ The review did not find these three, which came up while the milestone's systems
 | The eject button of the file manager unmounted a USB disk and then showed an error | The disk is flushed and the button succeeds | `7bdf536e32` |
 | A USB stick that was pulled without an eject did not open when it was plugged in again | The desktop finds the old mount and takes it away, and the stick opens | `60562e6a5e` |
 
+Nor did it find these three, which were repaired on 26 December:
+
+| What could go wrong | What holds now | Commits |
+|---|---|---|
+| On a full disk TinyCC left a program, an object or a library cut short and said that it had succeeded | It names the file and the reason, ends with status 1 and removes the file. A device or a pipe that the output names stays | `3fec983a23` |
+| When a crashed program's core file met a full disk, or 16 TiB in `/dev/shm`, it was cut short and nothing said so | The kernel's log has the program, the place and the error | `d768b9c242` |
+| In the kernel's debug shell, which a start with `rach2.rescue` gives, `exec` ended at once with a fault for a program that needs shared libraries | The program runs, as any other | `dd10b26cf4` |
+
 One stays as it is, since Linux does the same harm there and only a person's own command reaches it: who runs `e2fsck` on the file of an ext2 image while the image is mounted to read, and then makes that mount writable, has older blocks written over the repair. The Readme of ext2 says so since `6398e2d8e3`.
 
 Two more are in comments of the kernel alone, `d217aa5248`. What the installed system has open besides, not found by this review, is in the record of the fix-up, [2026-12-23-leftovers.md](../fixups/2026-12-23-leftovers.md).
