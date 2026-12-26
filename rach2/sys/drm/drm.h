@@ -107,7 +107,9 @@ struct sysfs_pci_ident;
  * the last put takes the object off the device's lists under that lock
  * before it frees it. A device's, a syncobj's, a fence's and a dma-buf's
  * `refs` change atomically too, and a lookup by handle takes its reference
- * under the table's lock (`drm_handle_find_get`).
+ * under the table's lock (`drm_handle_find_get`). An export that finds an
+ * object's weak `dma_buf` takes a reference the same way, only while the
+ * count is not 0 (`dma_buf_ref_unless_zero`).
  *
  * References. Each object counts its holders in `refs`, and the last put
  * frees it:
@@ -545,12 +547,13 @@ struct drm_gem_object_funcs {
  * 0 until MAP_DUMB or a driver asks (`drm_gem_create_mmap_offset`).
  * `dma_buf` is the dma-buf exported of it, kept so that a second export
  * and a self-import find it again; the dma-buf holds a reference on the
- * object, not the other way. `import` is the dma-buf it was made from,
- * held. `resv` is its implicit fences, or its import's. `no_export` is set
- * by a driver whose object PRIME may not export, which then answers
- * EINVAL, as Linux's i915 refuses its userptr objects. `spaces` is the list
- * of the address spaces that may map the object, for the mappings whose
- * operations name `drm_gem_object_spaces`, so that `drm_gem_object_zap`
+ * object, not the other way, so it may name one whose last reference has
+ * gone until that one's release clears it. `import` is the dma-buf it was
+ * made from, held. `resv` is its implicit fences, or its import's.
+ * `no_export` is set by a driver whose object PRIME may not export, which
+ * then answers EINVAL, as Linux's i915 refuses its userptr objects. `spaces`
+ * is the list of the address spaces that may map the object, for the mappings
+ * whose operations name `drm_gem_object_spaces`, so that `drm_gem_object_zap`
  * walks those alone; i915's objects keep one of their own.
  */
 struct drm_gem_object {

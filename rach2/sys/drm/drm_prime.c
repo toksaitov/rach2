@@ -24,7 +24,8 @@ static int32_t prime_mmap(struct dma_buf *buf, vma_t *vma)
 }
 
 /** Clear the weak export pointer, if it still names `buf`, before
- * releasing the exporter's object. */
+ * releasing the exporter's object. An export made since the last put of
+ * `buf` has put its own buffer there. */
 static void prime_release(struct dma_buf *buf)
 {
     struct drm_gem_object *obj = buf->priv;
@@ -73,7 +74,11 @@ static uint32_t prime_cached(struct drm_file *file, const struct dma_buf *buf)
  * *err set to that refusal or -ENOMEM. The weak `dma_buf` is read and
  * set under the device's `object_lock`, as Linux's export under
  * `object_name_lock` (drm_prime.c:455-470), so that two exports at once
- * keep one buffer; the loser's put finds the pointer not its own.
+ * keep one buffer; the loser's put finds the pointer not its own. The
+ * pointer holds no reference, where Linux's holds one while the object has
+ * a handle, so a buffer whose last reference has gone, which `prime_release`
+ * is about to take off the object, counts as none, and the new export takes
+ * its place.
  */
 static struct dma_buf *prime_export(struct drm_gem_object *obj, uint32_t flags, int32_t *err)
 {
@@ -81,7 +86,7 @@ static struct dma_buf *prime_export(struct drm_gem_object *obj, uint32_t flags, 
     struct dma_buf *buf, *won;
     uint32_t irq = spin_lock_irqsave(&dev->object_lock);
 
-    buf = dma_buf_ref(obj->import ? obj->import : obj->dma_buf);
+    buf = obj->import ? dma_buf_ref(obj->import) : dma_buf_ref_unless_zero(obj->dma_buf);
     spin_unlock_irqrestore(&dev->object_lock, irq);
     if (buf) {
         return buf;
@@ -98,7 +103,7 @@ static struct dma_buf *prime_export(struct drm_gem_object *obj, uint32_t flags, 
     buf->read_only = !(flags & DRM_RDWR);
     buf->map_flags = obj->map_wc ? VM_PROT_WC : 0;
     irq = spin_lock_irqsave(&dev->object_lock);
-    won = dma_buf_ref(obj->dma_buf);
+    won = dma_buf_ref_unless_zero(obj->dma_buf);
     if (!won) {
         obj->dma_buf = buf;
     }

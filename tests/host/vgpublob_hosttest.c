@@ -71,6 +71,12 @@ struct dma_buf *dma_buf_ref(struct dma_buf *buf)
     return buf;
 }
 
+/** Take a reference unless the last has gone, as dmabuf.c's. */
+struct dma_buf *dma_buf_ref_unless_zero(struct dma_buf *buf)
+{
+    return buf && buf->refs ? dma_buf_ref(buf) : NULL;
+}
+
 /** The PRIME cache of the handle `id`, with a reference, or NULL. */
 struct dma_buf *drm_handle_prime_get(struct drm_handles *t, uint32_t id)
 {

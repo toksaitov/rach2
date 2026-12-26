@@ -1,8 +1,8 @@
 /* PRIME sharing, cache identity and lifetimes over the real GEM and dma-buf
- * code, the cache's set by handle id and its hash's growth, and vgem's
- * fences on a buffer another device imports, with their calls' locks;
- * frames, descriptor tables, device regions and the commit worker are host
- * models.
+ * code, the cache's set by handle id and its hash's growth, an export during
+ * the last put of an earlier dma-buf, and vgem's fences on a buffer another
+ * device imports, with their calls' locks; frames, descriptor tables, device
+ * regions and the commit worker are host models.
  * host-deps: rach2/sys/tick.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
@@ -952,6 +952,96 @@ static void cache_growth(void)
     CHECK(!exporter.objects && locks_free(), "the exports go with their handles");
 }
 
+/* The handle `b` has to the object of the two rows below, and the
+ * descriptor of the export made through it. */
+static uint32_t beside_handle;
+static int beside_fd;
+
+/** The release of a fence that a dma-buf's polls listened on, which the
+ * buffer's last put drops before it releases the exporter: export the
+ * object again from there. */
+static void export_beside(struct dma_fence *f)
+{
+    (void)f;
+    beside_fd = export_fd(&b, beside_handle, DRM_RDWR);
+}
+
+/** An export made while the last put of the object's earlier dma-buf runs
+ * makes a buffer of its own, which that put's release leaves in place. */
+static void export_beside_release(void)
+{
+    static const struct dma_fence_ops ops = {NULL, NULL, NULL, export_beside, NULL, NULL, 0};
+    static struct dma_fence f;
+    uint32_t handle;
+    struct drm_gem_object *obj = new_object(&handle);
+    struct dma_buf *first, *second;
+    int fd;
+
+    CHECK(!drm_gem_handle_create(&b, obj, &beside_handle), "a second file's handle");
+    fd = export_fd(&a, handle, DRM_RDWR);
+    first = slots[fd].priv;
+    dma_fence_init(&f, &ops, dma_fence_context_alloc(1), 1);
+    first->poll_fences[0] = &f;
+    fd_free(&table, fd);
+    beside_fd = -1;
+    drm_gem_handle_delete(&a, handle);
+    CHECK(beside_fd >= 0, "an export during the last put");
+    second = slots[beside_fd].priv;
+    CHECK(second != first, "an export takes no buffer whose last reference has gone");
+    if (second != first) {
+        CHECK(obj->dma_buf == second && second->refs == 2 && obj->refs == 2,
+              "the earlier buffer's release leaves the new one and its references");
+        fd = export_fd(&b, beside_handle, 0);
+        CHECK(slots[fd].priv == second, "a later export finds the new buffer");
+        fd_free(&table, fd);
+    }
+    fd_free(&table, beside_fd);
+    drm_gem_release(&b);
+    CHECK(!exporter.objects && locks_free(), "both buffers and the object go");
+}
+
+/** A driver's `export`, which may sleep, so that another file's export comes
+ * between this one's two looks at the object: make it, and leave its buffer
+ * as a last put does before its release. */
+static int32_t export_between(struct drm_gem_object *obj)
+{
+    if (beside_fd < 0) {
+        beside_fd = 0;
+        beside_fd = export_fd(&b, beside_handle, DRM_RDWR);
+        obj->dma_buf->refs = 0;
+    }
+    return 0;
+}
+
+/** The second look, after the buffer is made, takes none whose last
+ * reference has gone either. */
+static void export_after_release(void)
+{
+    static struct drm_gem_object_funcs funcs;
+    uint32_t handle;
+    struct drm_gem_object *obj = new_object(&handle);
+    struct dma_buf *first, *second;
+    int fd;
+
+    funcs = *obj->funcs;
+    funcs.export = export_between;
+    obj->funcs = &funcs;
+    CHECK(!drm_gem_handle_create(&b, obj, &beside_handle), "a second file's handle");
+    beside_fd = -1;
+    fd = export_fd(&a, handle, DRM_RDWR);
+    first = slots[beside_fd].priv;
+    second = slots[fd].priv;
+    CHECK(second != first && obj->dma_buf == second && second->refs == 2,
+          "the new buffer takes the place of one whose last reference has gone");
+    first->refs = second == first ? first->refs + 2 : 2;
+    fd_free(&table, beside_fd);
+    drm_gem_release(&b);
+    CHECK(obj->dma_buf == second, "the earlier buffer's release leaves the new one");
+    fd_free(&table, fd);
+    drm_gem_release(&a);
+    CHECK(!exporter.objects && locks_free(), "both buffers and the object go");
+}
+
 /** Attach a vgem fence to `handle`, returning the ioctl's result. */
 static int32_t vgem_attach(struct drm_file *file, uint32_t handle, uint32_t flags, uint32_t *id)
 {
@@ -1100,6 +1190,8 @@ int main(void)
     one_import();
     cache_by_id();
     cache_growth();
+    export_beside_release();
+    export_after_release();
     unmappable();
     vgem_fences();
     CHECK(exporter.refs == 1 && importer.refs == 1, "device references return to baseline");
