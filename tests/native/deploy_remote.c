@@ -1,6 +1,7 @@
 /* Deployment-only SSH commands. Case control and verdicts stay in etude. */
 #define _POSIX_C_SOURCE 200809L
 #include "deploy.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -224,50 +225,78 @@ static int run_account(struct nd_deploy *d, char *out, size_t size)
         c->account, c->account, c->account, c->ids, c->account, c->account, c->account, c->account);
 }
 
-/* The collection's command line. Under systemd the root's mounts are shared,
- * and a case's mount, of a volume or of its own /proc, would appear in every
- * namespace of the machine and stay there; so on such a root the collection
- * runs in a mount namespace whose mounts are private. */
+/**
+ * Write the names of the run's cases, one a line, to LOGS/cases, the standard
+ * input of the run's command, and its path to `path` of `size` bytes; 1, or 0
+ * with a line on stderr that says why not.
+ */
+static int run_cases(struct nd_deploy *d, char *path, size_t size)
+{
+    const struct nd_config *c = &d->c;
+    FILE *file;
+    int n, ok = 1;
+    if (!nd_format(path, size, "%s/cases", c->logs))
+        return 0;
+    file = fopen(path, "w");
+    if (file != NULL) {
+        for (n = 0; n < c->ncases; n++)
+            ok &= fprintf(file, "%s\n", c->cases[n]) >= 0;
+        ok &= fclose(file) == 0;
+    }
+    if (file == NULL || !ok) {
+        fprintf(stderr, "native-deploy: refused: cannot write %s: %s\n", path, strerror(errno));
+        return 0;
+    }
+    return 1;
+}
+
+/* The collection's command line. The names of its cases come on standard input
+ * and not in the command, since Dropbear refuses a command past 9000
+ * characters and the setup takes most of them. They are counted, since a list
+ * cut short would leave cases out and an empty one stands for every case;
+ * nd_options has checked that no name has a character that the shell reads.
+ * Under systemd the root's mounts are shared, and a case's mount, of a volume
+ * or of its own /proc, would appear in every namespace of the machine and stay
+ * there; so on such a root the collection runs in a mount namespace whose
+ * mounts are private. */
 static int run_arguments(struct nd_deploy *d, char *command, size_t size)
 {
     const struct nd_config *c = &d->c;
     const char *build = !strcmp(c->architecture, "i686") ? "build" : "build/x86_64";
-    char words[4096] = "", account[4096];
-    size_t used = 0;
-    int n;
-    for (n = 0; n < c->ncases; n++) {
-        int count = snprintf(words + used, sizeof(words) - used, " %s", c->cases[n]);
-        if (count < 0 || (size_t)count >= sizeof(words) - used)
-            return 0;
-        used += (size_t)count;
-    }
+    char account[4096];
     if (!run_account(d, account, sizeof(account)))
         return 0;
-    return nd_format(command, size,
-                     "private=; %sif awk '$5 == \"/\" && / shared:/ { s = 1 } END { exit !s }' "
-                     "/proc/self/mountinfo; then private='unshare -m --propagation private'; fi; "
-                     "exec $private \"$dest/tree/%s/tests/native/etude\" run native %s "
-                     "--tree \"$dest/tree\" --arch '%s' "
-                     "--guest \"$dest/tree/%s/tools/etude/guest/etude-guest\" "
-                     "--state '%s/state' --stage \"$dest/stage\" --results '%s/results-%s' "
-                     "--run '%s' --purpose '%s' --machine-id '%s' --kernel-sha256 '%s' --peer "
-                     "'%s:%u' --outside-peer '%s' --interface '%s' "
-                     "--address '%s' --gateway '%s' --far '%s' --empty '%s' --silent '%s' --%s",
-                     account, build, !strcmp(c->mode, "proof") ? "proof" : "", c->architecture,
-                     build, c->target, c->target, c->run, c->run, c->purpose, c->mac, c->kernel_sha,
-                     c->peer, c->echo_port, c->peer, c->interface, c->network, c->gateway, c->far,
-                     c->empty, c->silent, words);
+    return nd_format(
+        command, size,
+        "private=; names=$(cat); set -- $names; test $# -eq %d || { "
+        "printf 'native-deploy: refused: %%s of the names of %d cases came\\n' $# >&2; "
+        "exit 1; }; "
+        "%sif awk '$5 == \"/\" && / shared:/ { s = 1 } END { exit !s }' "
+        "/proc/self/mountinfo; then private='unshare -m --propagation private'; fi; "
+        "exec $private \"$dest/tree/%s/tests/native/etude\" run native %s "
+        "--tree \"$dest/tree\" --arch '%s' "
+        "--guest \"$dest/tree/%s/tools/etude/guest/etude-guest\" "
+        "--state '%s/state' --stage \"$dest/stage\" --results '%s/results-%s' "
+        "--run '%s' --purpose '%s' --machine-id '%s' --kernel-sha256 '%s' --peer "
+        "'%s:%u' --outside-peer '%s' --interface '%s' "
+        "--address '%s' --gateway '%s' --far '%s' --empty '%s' --silent '%s' "
+        "-- \"$@\"",
+        c->ncases, c->ncases, account, build, !strcmp(c->mode, "proof") ? "proof" : "",
+        c->architecture, build, c->target, c->target, c->run, c->run, c->purpose, c->mac,
+        c->kernel_sha, c->peer, c->echo_port, c->peer, c->interface, c->network, c->gateway, c->far,
+        c->empty, c->silent);
 }
 int nd_run(struct nd_deploy *d)
 {
     struct nd_process *process = NULL;
-    char guard[4096], setup[8192], arguments[8192], command[24576];
+    char guard[4096], setup[8192], arguments[8192], command[24576], cases[4096];
     if (!nd_identity(d, guard, sizeof(guard)) || !run_setup(d, setup, sizeof(setup)) ||
         !run_arguments(d, arguments, sizeof(arguments)) ||
-        !nd_format(command, sizeof(command), "%s%s%s", guard, setup, arguments))
+        !nd_format(command, sizeof(command), "%s%s%s", guard, setup, arguments) ||
+        !run_cases(d, cases, sizeof(cases)))
         return -1;
     d->remote_started = 1;
-    return nd_ssh(d, "collection", command, NULL, &process);
+    return nd_ssh(d, "collection", command, cases, &process);
 }
 /* Stop this deployment's controller and remove its claim. Every look at the
  * claim holds flock(1) on STATE/collection.serial, as the setup does, which

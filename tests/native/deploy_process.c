@@ -8,6 +8,11 @@
 #include <string.h>
 extern char **environ;
 volatile sig_atomic_t nd_interrupted;
+/**
+ * Format into `out` of `size` bytes; 1, or 0 with a line on stderr that says
+ * how much did not fit and how the text begins, so that no caller refuses a
+ * path or a command without a word.
+ */
 int nd_format(char *out, size_t size, const char *format, ...)
 {
     va_list arguments;
@@ -15,7 +20,11 @@ int nd_format(char *out, size_t size, const char *format, ...)
     va_start(arguments, format);
     n = vsnprintf(out, size, format, arguments);
     va_end(arguments);
-    return n >= 0 && (size_t)n < size;
+    if (n >= 0 && (size_t)n < size)
+        return 1;
+    fprintf(stderr, "native-deploy: refused: %d characters, where %lu fit: %.60s...\n", n,
+            (unsigned long)size - 1, out);
+    return 0;
 }
 static int registered(void *ctx, const char *id, const struct etude_pid *keeper,
                       const struct etude_pid *process)
