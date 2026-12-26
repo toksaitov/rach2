@@ -152,9 +152,9 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Found: 2026-12-25 on the testing PC, milestone 95, task #7137: `ext2_attrs_hosttest` failed 26,360 rows in the Rach2 guest and none on Linux. The guest has no `/etc/mke2fs.conf`, and the defaults compiled into our `mke2fs` leave `ext_attr` out.
 * Reproduction: `mke2fs -t ext4 -O ^ext_attr v.img 8M`; `debugfs -w -R 'write FILE f' v.img`; `debugfs -w -R 'ea_set /f user.a 1' v.img`; `debugfs -R 'ea_get /f user.a' v.img`. With `ext_attr` the last prints `user.a (1) = "1"`.
 * Evidence: both runs on Ubuntu with 1.47.2 on 2026-12-25, and the test's volume with 1.47.4.
-* Rach2: `ext2_attrs_hosttest.c` names `ext_attr` for its volumes, and ends when a volume does not have what debugfs was told to write.
+* Rach2: `missing-attributes.patch` of `vendor/e2fsprogs` has each of the four give the error, with a test of it for upstream's `make check`, `d_xattr_missing`. `ext2_attrs_hosttest.c` names `ext_attr` for its volumes, and ends when a volume does not have what debugfs was told to write.
 * Status: unreported.
-* Next: `xattrs.c` on the branch master, read on 2026-12-25 at `76b5934a82da`, is that of 1.47.4; look through the list's archive, then report it to linux-ext4 with the steps.
+* Next: `xattrs.c` on the branch master, read on 2026-12-25 at `76b5934a82da`, is that of 1.47.4; look through the list's archive, then report it to linux-ext4 with the steps and the patch.
 
 ## TinyCC reports success for a program it could not write
 

@@ -5,3 +5,4 @@ write-error.patch
 orphan-truncate.patch
 torn-super.patch
 leaf-behind-size.patch
+missing-attributes.patch
