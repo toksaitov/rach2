@@ -99,16 +99,17 @@ int netlink_open(struct socket *sock, int protocol);
  * netlink_kernel_create makes one: NETLINK_NETFILTER, 12, for nftables,
  * among them. This file keeps the protocol's sockets, their port ids,
  * groups and queues, as for NETLINK_GENERIC, whose group 1 to 32 a bind or
- * NETLINK_ADD_MEMBERSHIP joins unchecked; the part answers each request
- * with `netlink_proto_reply`, `netlink_proto_unicast`,
- * `netlink_proto_multicast` and `netlink_ack`.
+ * NETLINK_ADD_MEMBERSHIP joins unchecked; the part answers each request by
+ * `netlink_answer`, and sends its notices with `netlink_proto_unicast` and
+ * `netlink_proto_multicast`.
  */
 struct netlink_proto {
     int protocol; /* the NETLINK_ number, below NETLINK_PROTO_LIMIT */
     /* Answer the request `req` of `len` bytes, its header included, sent on
      * `sock` bound to `portid`, in process context with no lock held:
      * 0 once its answer is queued, or a negative errno that fails the
-     * send, as `genl_dispatch` does. */
+     * send, as `genl_dispatch` does; the send does not run again for want
+     * of memory, which `netlink_answer` waits for. */
     int (*request)(struct socket *sock, uint32_t portid, const uint8_t *req, unsigned len);
     /* The socket bound to `portid` closed; NULL for a part that keeps
      * nothing for a port. Called with no lock held. */
@@ -267,10 +268,12 @@ void netlink_note_recv(struct socket *sock, uint32_t len);
 int netlink_genl_reply(struct socket *sock, uint32_t portid, const uint8_t *data, unsigned len);
 int netlink_genl_multicast(uint32_t group, const uint8_t *data, unsigned len);
 /** Queue one generic datagram for the socket of `portid`; 0, -ECONNREFUSED
- * when there is none, -EMSGSIZE or -ENOBUFS. Takes net_lock. */
+ * when there is none, -EMSGSIZE, or -ENOBUFS when it misses it, as a member of
+ * a group does (`netlink_proto_multicast`). Takes net_lock. */
 int netlink_genl_unicast(uint32_t portid, const uint8_t *data, unsigned len);
 
-/** Queue the answer `data` of `len` bytes, one or more messages, on `sock`
+/** Add the answer `data` of `len` bytes, one or more messages, to the one the
+ * current thread makes (`netlink_answer`), or queue it, on `sock`
  * of NETLINK_GENERIC or a registered protocol, bound to `portid`, which each
  * message's header gets as its port id. Returns 0, -ENOENT when `sock` is
  * not bound to `portid`, -EMSGSIZE or -ENOMEM. Takes net_lock. */
@@ -284,8 +287,39 @@ int netlink_proto_multicast(int protocol, uint32_t group, const uint8_t *data, u
 /** Queue `data` on the socket of `protocol` bound to `portid`, as
  * `netlink_genl_unicast` does for NETLINK_GENERIC. Takes net_lock. */
 int netlink_proto_unicast(int protocol, uint32_t portid, const uint8_t *data, unsigned len);
-/** Queue NLMSG_ERROR for a bounded request, honoring CAP_ACK and EXT_ACK. */
+/** Queue NLMSG_ERROR for a bounded request, honoring CAP_ACK and EXT_ACK.
+ * Return 0, -ENOENT for a closed socket, -EMSGSIZE or -ENOMEM. */
 int netlink_ack(struct socket *sock, const uint8_t *req, int error, const char *detail,
                 unsigned bad_offset);
+
+/* A request of NETLINK_GENERIC or a registered protocol while it is answered.
+ * The first four members are the caller's; `run` sets the others for the error
+ * it returns, and finds them empty each time it begins. */
+struct netlink_request {
+    struct socket *sock;
+    uint32_t portid;
+    const uint8_t *req; /* its header, whose nlmsg_len is at most `len` */
+    unsigned len;
+    const uint8_t *failed; /* the message at fault, for a batch; `req` at first */
+    const char *detail;    /* static text on the error, or NULL */
+    unsigned bad;          /* the offset of the attribute at fault, or 0 */
+};
+
+/**
+ * Answer the request `r` by `run`, and queue its answer whole or not at all.
+ *
+ * What `run` gives `netlink_proto_reply` and `netlink_ack` is kept until it
+ * returns: 0 for an answer that is complete, 1 for one that a positive
+ * acknowledgement ends, or a negative errno, whose message is then the whole
+ * answer. -ENOMEM says that it changed nothing: when a refusal marked the call
+ * it runs again after a wait for reclaim, for four seconds at most. So a `run`
+ * that changes something asks for all its memory first, its replies' too. For
+ * the acknowledgement of one that is done only that memory is waited for.
+ *
+ * Returns 0, or -ENOENT for a closed socket or -ENOMEM with nothing queued; the
+ * call is not marked, so that the send does not run again. Process context
+ * with no lock held; may sleep.
+ */
+int netlink_answer(struct netlink_request *r, int (*run)(struct netlink_request *r));
 
 #endif /* _NETLINK_H_ */

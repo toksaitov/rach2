@@ -456,6 +456,22 @@ int netlink_ack(struct socket *sock, const uint8_t *req, int error, const char *
     return 0;
 }
 
+/** Answer a request as the transport does with memory to be had: what it gave
+ * before an error is dropped. */
+int netlink_answer(struct netlink_request *r, int (*run)(struct netlink_request *r))
+{
+    int rc;
+
+    r->failed = r->req;
+    r->detail = 0;
+    r->bad = 0;
+    rc = run(r);
+    if (rc < 0) {
+        n_replies = 0;
+    }
+    return rc ? netlink_ack(r->sock, r->failed, rc < 0 ? rc : 0, r->detail, r->bad) : 0;
+}
+
 /* ---- requests, built as libnl builds them ---- */
 
 static uint8_t req[1024];

@@ -246,9 +246,10 @@ On a socket of
 .Dv NETLINK_GENERIC
 or
 .Dv NETLINK_NETFILTER
-a request that is refused memory has
-.Er ENOMEM
-in its answer at once.
+a request waits in the same way, and the error in its answer is
+.Er ENOMEM .
+A batch of nftables is one request: it changes the rules once it has all its
+memory, or not at all.
 .Pp
 A request's family, the first byte of its body, chooses the tables:
 .Dv AF_INET

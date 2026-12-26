@@ -103,6 +103,9 @@ Other members continue to receive.
 (5), set to a nonzero integer, suppresses the error but does not prevent
 dropped events.
 A consumer that loses events must obtain a new dump.
+An event for which no memory is free reaches the socket later, as
+.Xr netlink 7
+says of a notification.
 .Sh DUMPS AND ERRORS
 A dump carries
 .Dv NLM_F_MULTI
@@ -112,6 +115,9 @@ whose 32-bit payload is zero on success or a negative error number.
 Read until that terminal message; a dump may span several datagrams.
 It serves as a successful dump's acknowledgement.
 Handlers run during the send, and the datagrams wait in the socket's queue.
+A request for which no memory is free runs again, for four seconds at most,
+and its answer is queued whole; then it has
+.Er ENOMEM .
 .Pp
 A failed request receives
 .Dv NLMSG_ERROR

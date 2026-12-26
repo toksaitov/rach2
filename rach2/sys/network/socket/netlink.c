@@ -284,6 +284,14 @@ struct nl_group {
     uint32_t id;
 };
 
+/* The answer of a request while the thread `by` makes it (`netlink_answer`):
+ * the datagrams it has so far, which the queue gets together. */
+struct nl_answer {
+    struct nl_answer *next;
+    const process_t *by;
+    struct nl_dgram *made, **end; /* oldest first, and the link after the last */
+};
+
 /* The part of a socket that is netlink's. The members set at its making,
  * `sock`, `protocol`, `seen` and `ns`, do not change; the others change under
  * net_lock, and are read in a bracket, or alone as one word. */
@@ -316,8 +324,8 @@ struct netlink_state {
      * `rq.count`, which a wait and a poll read. */
     struct nl_dgram *head, *tail;
     uint32_t queued;
-    uint32_t answers; /* the answers queued one by one so far (`enqueue`) */
-    uint32_t late;    /* the place, plus one, of the first late notice it is owed */
+    struct nl_answer *open; /* the answers being made, one a thread at most */
+    uint32_t late;          /* the place, plus one, of the first late notice it is owed */
     /* The `group`, the sender's port and its ids of the datagram read last,
      * for the receive that read it, which has the socket. */
     uint32_t last_group;
@@ -750,13 +758,44 @@ static int enqueue_group(struct netlink_state *st, const uint8_t *data, uint32_t
     return rc;
 }
 
-/** Queue an answer, as `enqueue_group` with no group, and count it. */
-static int enqueue(struct netlink_state *st, const uint8_t *data, uint32_t len)
+/** Free the datagrams of the list `*made`, which no queue has. */
+static void dgrams_free(struct nl_dgram **made)
 {
-    int rc = enqueue_group(st, data, len, 0);
+    struct nl_dgram *d;
 
-    st->answers += rc == 0;
-    return rc;
+    while ((d = *made) != 0) {
+        *made = d->next;
+        kfree(d);
+    }
+}
+
+/** Queue the datagrams of the list `*made` on `st`. The caller holds
+ * net_lock. */
+static void dgrams_queue(struct netlink_state *st, struct nl_dgram **made)
+{
+    struct nl_dgram *d;
+
+    while ((d = *made) != 0) {
+        *made = d->next;
+        d->next = 0;
+        dgram_queue(st, d);
+    }
+}
+
+/** Add the datagram `d`, on no list, to the answer that the current thread
+ * makes on `st`, or queue it when there is none. The caller holds net_lock. */
+static void answer_add(struct netlink_state *st, struct nl_dgram *d)
+{
+    struct nl_answer *a;
+
+    for (a = st->open; a && a->by != current_proc; a = a->next) {
+    }
+    if (a) {
+        *a->end = d;
+        a->end = &d->next;
+    } else {
+        dgram_queue(st, d);
+    }
 }
 
 /** Queue a generic reply for the same socket and port that sent the request.
@@ -766,31 +805,37 @@ int netlink_genl_reply(struct socket *sock, uint32_t portid, const uint8_t *data
     return netlink_proto_reply(sock, portid, data, len);
 }
 
+/** Write `portid` into the header of each whole message of `d`, which a filter
+ * may have cut. */
+static void dgram_address(struct nl_dgram *d, uint32_t portid)
+{
+    uint8_t *copy = (uint8_t *)(d + 1);
+    uint32_t at = 0;
+
+    while (at + NLMSG_HDRLEN <= d->len) {
+        uint32_t size = get32(copy + at);
+
+        if (size < NLMSG_HDRLEN || size > d->len - at) {
+            break;
+        }
+        put32(copy + at + 12, portid);
+        at += (size + 3u) & ~3u;
+    }
+}
+
 int netlink_proto_reply(struct socket *sock, uint32_t portid, const uint8_t *data, unsigned len)
 {
     struct netlink_state *st = state_of(sock);
+    struct nl_dgram *d = 0;
     uint32_t flags = net_lock();
     int rc = -ENOENT;
 
     if (st && (st->protocol == NETLINK_GENERIC || proto_of(st->protocol)) && st->pid == portid) {
-        struct nl_dgram *was = st->tail;
-
-        rc = len <= NL_DGRAM_MAX ? enqueue(st, data, len) : -EMSGSIZE;
-        if (!rc && st->tail != was) {
-            uint8_t *copy = (uint8_t *)(st->tail + 1);
-            unsigned at;
-
-            len = st->tail->len; /* a filter may have cut it */
-            for (at = 0; at + NLMSG_HDRLEN <= len;) {
-                unsigned size = get32(copy + at);
-
-                if (size < NLMSG_HDRLEN || size > len - at) {
-                    break;
-                }
-                put32(copy + at + 12, portid);
-                at += (size + 3u) & ~3u;
-            }
-        }
+        rc = len <= NL_DGRAM_MAX ? dgram_make(st, data, len, 0, &d) : -EMSGSIZE;
+    }
+    if (d) {
+        dgram_address(d, portid);
+        answer_add(st, d);
     }
     net_unlock(flags);
     return rc;
@@ -809,6 +854,7 @@ int netlink_proto_reply(struct socket *sock, uint32_t portid, const uint8_t *dat
 struct late_notice {
     uint32_t len;
     uint32_t group;
+    uint32_t portid; /* of the one socket it is for, or 0 for the group's */
     int protocol;
 };
 
@@ -824,25 +870,23 @@ static uint32_t late_size(uint32_t len)
     return (uint32_t)sizeof(struct late_notice) + ((len + 3u) & ~3u);
 }
 
-/** Keep a notice for those who are owed it: its place plus one, or 0 when there
- * is no room. */
-static uint32_t late_keep(int protocol, uint32_t group, const uint8_t *data, uint32_t len)
+/** Keep the notice `n`, whose bytes are at `data`, for those who are owed it:
+ * its place plus one, or 0 when there is no room. */
+static uint32_t late_keep(const struct late_notice *n, const uint8_t *data)
 {
-    struct late_notice *n = (struct late_notice *)(void *)(late_room + late_used / 4);
+    struct late_notice *kept = (struct late_notice *)(void *)(late_room + late_used / 4);
     uint32_t place = late_used + 1;
 
-    if (late_size(len) > LATE_BYTES - late_used) {
+    if (late_size(n->len) > LATE_BYTES - late_used) {
         return 0;
     }
     if (late_used == 0) {
         late_since = tick_count();
         svc_timer_in(&late_timer, MS_TO_TICKS(20));
     }
-    n->len = len;
-    n->group = group;
-    n->protocol = protocol;
-    k_memcpy(n + 1, data, len);
-    late_used += late_size(len);
+    *kept = *n;
+    k_memcpy(kept + 1, data, n->len);
+    late_used += late_size(n->len);
     return place;
 }
 
@@ -870,7 +914,8 @@ static int late_give(struct netlink_state *st)
     while (at < late_used) {
         const struct late_notice *n = (const struct late_notice *)(void *)(late_room + at / 4);
 
-        if (n->protocol == st->protocol && in_group(st, n->group)) {
+        if (n->protocol == st->protocol &&
+            (n->portid ? n->portid == st->pid : in_group(st, n->group))) {
             if (queue_full(st, n->len)) {
                 queue_overrun(st);
             } else if (enqueue_group(st, (const uint8_t *)(n + 1), n->len, n->group) != 0) {
@@ -910,6 +955,35 @@ static void late_run(void)
     }
 }
 
+/** Queue the notice `n`, whose bytes are at `data`, on `st`, or keep it for the
+ * socket when there is no memory: `*place` is its place once it is kept, 0
+ * before. Returns 0, or -ENOBUFS when the socket misses it, its queue or the
+ * room of the late notices being full. The caller holds net_lock. */
+static int notice_give(struct netlink_state *st, const struct late_notice *n, const uint8_t *data,
+                       uint32_t *place)
+{
+    if (!st->late) {
+        if (queue_full(st, n->len)) {
+            queue_overrun(st);
+            return -ENOBUFS;
+        }
+        if (enqueue_group(st, data, n->len, n->group) == 0) {
+            return 0;
+        }
+    }
+    if (!*place) {
+        *place = late_keep(n, data);
+    }
+    if (!*place) {
+        queue_overrun(st);
+        return -ENOBUFS;
+    }
+    if (!st->late) {
+        st->late = *place;
+    }
+    return 0;
+}
+
 /**
  * Send a copy of the `len` bytes at `data` to every socket of `protocol` of the
  * first network namespace that is in `group`. One whose queue is full misses
@@ -920,31 +994,19 @@ static void late_run(void)
 static int group_send(int protocol, uint32_t group, const uint8_t *data, uint32_t len)
 {
     struct netlink_state *st;
-    uint32_t flags = net_lock(), place = 0;
+    struct late_notice n;
+    uint32_t flags, place = 0;
     int rc = 0;
 
+    n.len = len;
+    n.group = group;
+    n.portid = 0;
+    n.protocol = protocol;
+    flags = net_lock();
     for (st = states; st; st = st->next) {
-        if (st->protocol != protocol || !st->seen || !in_group(st, group)) {
-            continue;
-        }
-        if (!st->late) {
-            if (queue_full(st, len)) {
-                queue_overrun(st);
-                rc = -ENOBUFS;
-                continue;
-            }
-            if (enqueue_group(st, data, len, group) == 0) {
-                continue;
-            }
-        }
-        if (!place) {
-            place = late_keep(protocol, group, data, len);
-        }
-        if (!place) {
-            queue_overrun(st);
+        if (st->protocol == protocol && st->seen && in_group(st, group) &&
+            notice_give(st, &n, data, &place) != 0) {
             rc = -ENOBUFS;
-        } else if (!st->late) {
-            st->late = place;
         }
     }
     net_unlock(flags);
@@ -966,7 +1028,8 @@ int netlink_proto_multicast(int protocol, uint32_t group, const uint8_t *data, u
 /** Queue one generic datagram for the socket bound to `portid`, as a family
  * sends an event to the one listener that asked for it. Return 0,
  * -ECONNREFUSED when no generic socket has that port, -EMSGSIZE, or -ENOBUFS
- * when its queue is full, which is also recorded on the socket. */
+ * when its queue is full, which is also recorded on the socket. One for which
+ * no memory is free gets it late, as a member of a group does. */
 int netlink_genl_unicast(uint32_t portid, const uint8_t *data, unsigned len)
 {
     return netlink_proto_unicast(NETLINK_GENERIC, portid, data, len);
@@ -975,37 +1038,35 @@ int netlink_genl_unicast(uint32_t portid, const uint8_t *data, unsigned len)
 int netlink_proto_unicast(int protocol, uint32_t portid, const uint8_t *data, unsigned len)
 {
     struct netlink_state *st;
-    uint32_t flags;
+    struct late_notice n;
+    uint32_t flags, place = 0;
     int rc = -ECONNREFUSED;
 
     if (len > NL_DGRAM_MAX) {
         return -EMSGSIZE;
     }
+    n.len = len;
+    n.group = 0;
+    n.portid = portid;
+    n.protocol = protocol;
     flags = net_lock();
-    for (st = states; st; st = st->next) {
-        if (st->protocol != protocol || !portid || st->pid != portid) {
-            continue;
+    for (st = states; st && portid; st = st->next) {
+        if (st->protocol == protocol && st->pid == portid) {
+            rc = notice_give(st, &n, data, &place);
+            break;
         }
-        if (queue_full(st, len) || enqueue(st, data, len) != 0) {
-            rc = -ENOBUFS;
-            queue_overrun(st);
-        } else {
-            rc = 0;
-        }
-        break;
     }
     net_unlock(flags);
     return rc;
 }
 
 /** Build Linux's error envelope, with optional echo and extended attributes.
- * req contains its complete bounded nlmsg_len bytes. Return delivery status.
- * A request that was carried out, `error` 0, is not carried out again for want
- * of memory for this answer (`call_refused_forget`). */
+ * req contains its complete bounded nlmsg_len bytes. Return delivery status. */
 int netlink_ack(struct socket *sock, const uint8_t *req, int error, const char *detail,
                 unsigned bad_offset)
 {
     struct netlink_state *st = state_of(sock);
+    struct nl_dgram *d = 0;
     struct genl_msg msg;
     unsigned echo, base, cap;
     uint8_t *buf;
@@ -1019,9 +1080,6 @@ int netlink_ack(struct socket *sock, const uint8_t *req, int error, const char *
     cap = base + 512u;
     buf = kzalloc(cap);
     if (!buf) {
-        if (!error) {
-            call_refused_forget();
-        }
         return -ENOMEM;
     }
     genl_msg_init(&msg, buf, cap);
@@ -1047,14 +1105,89 @@ int netlink_ack(struct socket *sock, const uint8_t *req, int error, const char *
     {
         uint32_t flags = net_lock();
 
-        rc = msg.error ? msg.error : enqueue(st, buf, msg.len);
+        rc = msg.error ? msg.error : dgram_make(st, buf, msg.len, 0, &d);
+        if (d) {
+            answer_add(st, d);
+        }
         net_unlock(flags);
-    }
-    if (rc && !error) {
-        call_refused_forget();
     }
     kfree(buf);
     return rc;
+}
+
+/** Begin the answer `a` that the current thread makes on `st`. */
+static void answer_begin(struct netlink_state *st, struct nl_answer *a)
+{
+    uint32_t flags = net_lock();
+
+    a->by = current_proc;
+    a->made = 0;
+    a->end = &a->made;
+    a->next = st->open;
+    st->open = a;
+    net_unlock(flags);
+}
+
+/** Free what there is of the answer `a`, for one that starts afresh. */
+static void answer_drop(struct nl_answer *a)
+{
+    dgrams_free(&a->made);
+    a->end = &a->made;
+}
+
+/** End the answer `a` and queue on `st` what it has. */
+static void answer_end(struct netlink_state *st, struct nl_answer *a)
+{
+    struct nl_answer **link;
+    uint32_t flags = net_lock();
+
+    for (link = &st->open; *link != a; link = &(*link)->next) {
+    }
+    *link = a->next;
+    dgrams_queue(st, &a->made);
+    net_unlock(flags);
+}
+
+/*
+ * A request refused memory runs again by itself, once the thread has waited
+ * for some (`refusal_wait`), for four seconds at most with the wait for its
+ * acknowledgement's memory. The send does not, since the requests before it in
+ * the send are done.
+ */
+int netlink_answer(struct netlink_request *r, int (*run)(struct netlink_request *r))
+{
+    struct netlink_state *st = state_of(r->sock);
+    struct nl_answer a;
+    uint64_t since = 0;
+    int rc, sent = 0;
+
+    if (!st) {
+        return -ENOENT;
+    }
+    answer_begin(st, &a);
+    do {
+        call_refused_forget();
+        answer_drop(&a);
+        r->failed = r->req;
+        r->detail = 0;
+        r->bad = 0;
+        rc = run(r);
+    } while (rc == -ENOMEM && refusal_wait(&since));
+    if (rc < 0) {
+        answer_drop(&a);
+    }
+    if (rc) {
+        do {
+            call_refused_forget();
+            sent = netlink_ack(r->sock, r->failed, rc < 0 ? rc : 0, r->detail, r->bad);
+        } while (sent == -ENOMEM && refusal_wait(&since));
+    }
+    if (sent) {
+        answer_drop(&a);
+    }
+    answer_end(st, &a);
+    call_refused_forget();
+    return sent;
 }
 
 /** Finish the datagram built so far, if it has anything, and start the next.
@@ -1086,12 +1219,7 @@ static void nl_flush(struct nl_build *b)
 /** Free what there is of the answer, for one that starts afresh. */
 static void nl_drop(struct nl_build *b)
 {
-    struct nl_dgram *d;
-
-    while ((d = b->made) != 0) {
-        b->made = d->next;
-        kfree(d);
-    }
+    dgrams_free(&b->made);
     b->made_end = &b->made;
     b->len = 0;
     b->failed = NL_WHOLE;
@@ -1102,13 +1230,8 @@ static void nl_drop(struct nl_build *b)
 static void nl_give(struct nl_build *b)
 {
     uint32_t flags = net_lock();
-    struct nl_dgram *d;
 
-    while ((d = b->made) != 0) {
-        b->made = d->next;
-        d->next = 0;
-        dgram_queue(state_of(b->sock), d);
-    }
+    dgrams_queue(state_of(b->sock), &b->made);
     b->made_end = &b->made;
     net_unlock(flags);
 }
@@ -4400,9 +4523,6 @@ static int32_t dispatch_each(struct socket *sock, uint32_t portid, const uint8_t
         if (get16(buf + at + 6) & NLM_F_REQUEST) {
             rc = fn(sock, portid, buf + at, mlen);
             if (rc < 0) {
-                if (at != 0) {
-                    call_refused_forget(); /* the requests before it are done */
-                }
                 return rc;
             }
         }
@@ -4521,7 +4641,6 @@ int32_t netlink_send_to(struct socket *sock, const uint8_t *buf, uint32_t len,
                         const struct nl_dest *dst)
 {
     struct netlink_state *st = state_of(sock);
-    uint32_t answers = st->answers;
     int lent;
     int32_t rc;
 
@@ -4534,9 +4653,6 @@ int32_t netlink_send_to(struct socket *sock, const uint8_t *buf, uint32_t len,
     rc = send_in(sock, st, buf, len);
     if (lent) {
         net_ns_return();
-    }
-    if (rc < 0 && st->answers != answers) {
-        call_refused_forget(); /* a listing queued in part is not begun again */
     }
     return rc;
 }

@@ -1312,11 +1312,13 @@ static void close_told(void)
 static int waits, waits_left;
 
 /** Count a call's wait for memory, which ends with some while `waits_left`
- * lasts and must hold neither the network's lock nor the configuration's. */
+ * lasts and must hold neither the network's lock, the configuration's nor a
+ * family's. */
 int mem_call_wait(uint64_t *since)
 {
     (void)since;
-    CHECK(!lock_depth && (process.call_refused & CALL_KIND) == CALL_NO_FRAME);
+    CHECK(!lock_depth && !family_held);
+    CHECK((process.call_refused & CALL_KIND) == CALL_NO_FRAME);
     net_config_lock();
     net_config_unlock();
     waits++;
@@ -1464,29 +1466,98 @@ static void refuse_on(void)
     mark_refused();
 }
 
-/** A listing of the generic families that is refused memory from each
- * allocation on in turn: the call may run again, marked, while the socket has
- * none of it. */
-static void refused_listing(struct socket *generic)
+/** Send the `len` bytes of `request` on the generic socket, the `fail`th
+ * allocation refused and `left` waits ending with memory. */
+static int32_t generic_send(struct socket *generic, unsigned len, long fail, int left)
 {
-    int32_t rc = -1;
-    int some = 0, n;
+    int32_t rc;
+
+    process.call_refused = 0;
+    waits = 0;
+    waits_left = left;
+    kheap_host_fail_in = fail;
+    rc = netlink_send(generic, request, len);
+    CHECK(!process.call_refused && !state_of(generic)->open);
+    return rc;
+}
+
+/** Make two requests in one send that echo a number and ask to be
+ * acknowledged; the length of both. */
+static unsigned two_echoes(void)
+{
+    make_request(family.id, 1, 4, 32);
+    put16(request + 24, 8);
+    put16(request + 26, 1);
+    put32(request + 28, 0x12345678);
+    k_memcpy(request + 32, request, 32);
+    return 64;
+}
+
+/** Take `n` whole answers of `two_echoes`, a reply and its acknowledgement
+ * each, and no more. */
+static void echoed(struct socket *generic, int n)
+{
+    while (n--) {
+        CHECK(take(generic) == 32 && get16(received + 4) == family.id);
+        CHECK(take(generic) == 36 && get32(received + 16) == 0);
+    }
+    CHECK(netlink_pending(generic) == -1);
+}
+
+/** Generic requests refused memory at each allocation in turn: with memory
+ * after a wait each is answered once and whole, and one that is done only has
+ * its acknowledgement asked for again; without, the refused one alone has
+ * ENOMEM in its answer, or, when that finds no memory either, nothing. */
+static void refused_generic(struct socket *generic)
+{
+    unsigned len = two_echoes();
     long fail;
+    int before, n;
 
     drain(generic);
-    kheap_host_refusing = refuse_on;
-    for (fail = 1; rc < 0; fail++) {
-        make_request(0x10, 3, NLM_F_DUMP, 20);
-        process.call_refused = 0;
-        kheap_host_fail_in = fail;
-        rc = netlink_send(generic, request, 20);
-        kheap_host_fail_in = 0;
-        n = netlink_pending(generic) >= 0;
-        CHECK(rc > 0 || !process.call_refused == n);
-        some += rc < 0 && n;
-        drain(generic);
+    kheap_host_refusing = mark_refused;
+    for (fail = 1;; fail++) {
+        before = calls;
+        CHECK(generic_send(generic, len, fail, 1) == (int32_t)len);
+        echoed(generic, 2);
+        if (kheap_host_fail_in) {
+            break;
+        }
+        /* Each has its attributes, its reply, and two for the last message. */
+        CHECK(waits == 1 && calls == before + 2 + ((fail - 1) % 4 == 1));
     }
-    CHECK(some > 0 && fail > 3);
+    CHECK(fail == 9 && waits == 0);
+    before = calls;
+    CHECK(generic_send(generic, len, 6, 0) == (int32_t)len && calls == before + 2);
+    CHECK(take(generic) == 32 && take(generic) == 36 && get32(received + 16) == 0);
+    CHECK(take(generic) == 36 && (int32_t)get32(received + 16) == -ENOMEM);
+    CHECK(netlink_pending(generic) == -1);
+    CHECK(generic_send(generic, len, 7, 0) == -ENOMEM && waits == 1);
+    echoed(generic, 1);
+    kheap_host_refusing = refuse_on;
+    CHECK(generic_send(generic, len, 1, 0) == -ENOMEM && netlink_pending(generic) == -1);
+    kheap_host_refusing = mark_refused;
+    for (fail = 1;; fail++) { /* a dump of the families, then one of a family's own */
+        make_request(GENL_ID_CTRL, 3, NLM_F_DUMP, 20);
+        CHECK(generic_send(generic, 20, fail, 1) == 20 && waits == !kheap_host_fail_in);
+        for (n = 0; netlink_pending(generic) >= 0; n++) {
+            (void)take(generic);
+        }
+        CHECK(n == 3 && get16(received + 4) == NLMSG_DONE);
+        if (kheap_host_fail_in) {
+            break;
+        }
+    }
+    CHECK(fail == 6); /* the attributes, the buffer and three datagrams */
+    completed = 0;
+    make_request(family.id, 2, NLM_F_DUMP, 24);
+    CHECK(generic_send(generic, 24, 4, 1) == 24 && waits == 1 && completed == 2);
+    CHECK(take(generic) == 32 && get32(received + 28) == 0);
+    CHECK(take(generic) == 32 && get32(received + 28) == 1);
+    CHECK(take(generic) == 20 && netlink_pending(generic) == -1);
+    completed = 1;
+    kheap_host_fail_in = 0;
+    kheap_host_refusing = 0;
 }
 
 /** A dump of a hundred rules and more that is refused memory for its second
@@ -1559,16 +1630,9 @@ static void refused_requests(struct socket *route, struct socket *generic)
     for (p = 5000; p < 5011; p++) {
         rule_gone(route, p);
     }
-    make_request(0x10, 3, NLM_F_ACK, 24);
-    kheap_host_fail_in = 1;
-    CHECK(netlink_ack(route, request, -EINVAL, 0, 0) == -ENOMEM && process.call_refused);
-    for (fail = 1; fail < 3; fail++) { /* its message, then its datagram */
-        kheap_host_fail_in = fail;
-        CHECK(netlink_ack(route, request, 0, 0, 0) == -ENOMEM && !process.call_refused);
-    }
     CHECK(rules_added() == 0 && netlink_pending(route) == -1);
-    refused_listing(generic);
     kheap_host_refusing = 0;
+    refused_generic(generic);
     refused_links(route);
 }
 
@@ -1660,6 +1724,19 @@ static void late_notices(void)
     one.rcvbuf = 150;
     CHECK(notice(1) == 0 && notice(2) == -ENOBUFS && one.so_error == ENOBUFS && !late_used);
     heard(&one, 1, 1);
+    one.sockflags = 0;
+    one.so_error = 0;
+    k_memset(request, 0, 100);
+    put32(request + 8, 7);
+    short_from(1); /* an event for one port */
+    CHECK(netlink_proto_unicast(NETLINK_ROUTE, state_of(&one)->pid, request, 100) == 0);
+    CHECK(netlink_proto_unicast(NETLINK_ROUTE, 0, request, 100) == -ECONNREFUSED);
+    CHECK(late_used && netlink_pending(&one) == -1);
+    short_from(0);
+    CHECK(notice(8) == 0);
+    late_after(20);
+    heard(&one, 7, 8);
+    CHECK(!late_used && !one.so_error);
     netlink_close(&one);
 }
 

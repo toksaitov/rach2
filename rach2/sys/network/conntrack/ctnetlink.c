@@ -4,6 +4,7 @@
 #include "../net.h"
 #include "../net_hook.h"
 #include "../core/byteorder.h"
+#include "../filter/nfnetlink.h"
 #include "../ip/ip.h"
 #include "../ip6/ip6.h"
 #include "../socket/genetlink.h"
@@ -22,7 +23,6 @@
 #define NLM_F_MULTI 2u
 #define NLM_F_ACK   4u
 #define NLM_F_DUMP  0x300u
-#define NFGEN_LEN   20u
 
 #define CTA_TUPLE_ORIG  1u
 #define CTA_TUPLE_REPLY 2u
@@ -161,50 +161,57 @@ static int cta_read_tuple(struct ct_tuple *t, int family, const struct nlattr *a
     return cta_read_proto(t, tuple[CTA_TUPLE_PROTO]);
 }
 
-/** Send one coherent snapshot and the multipart terminator. A connection
- * may expire after the snapshot; deletion by tuple and ID checks again. */
-static int ctn_dump(struct socket *sock, uint32_t portid, const struct netns *ns, int family,
-                    uint32_t seq)
+/** Send one row of a dump. */
+static int ctn_row(const struct netlink_request *r, const struct ct_row *row, uint32_t seq)
 {
     struct genl_family header;
-    struct ct_row *rows;
-    int count = ct_snapshot(ns, family, &rows);
     struct genl_msg m;
     uint8_t buffer[256];
-    int i, rc = 0;
+    int rc;
 
-    if (count < 0) {
-        return count;
-    }
     k_memset(&header, 0, sizeof(header));
     header.id = CT_NEW_MSG;
-    for (i = 0; i < count && !rc; i++) {
-        const struct ct_row *row = &rows[i];
-        uint8_t af = row->tuple[0].family == NET_HOOK_IPV4 ? AF_INET : AF_INET6;
+    genl_msg_init(&m, buffer, sizeof(buffer));
+    (void)genl_msg_begin(&m, &header, row->tuple[0].family == NET_HOOK_IPV4 ? AF_INET : AF_INET6,
+                         seq, NLM_F_MULTI, NULL);
+    cta_put_tuple(&m, CTA_TUPLE_ORIG, &row->tuple[0]);
+    cta_put_tuple(&m, CTA_TUPLE_REPLY, &row->tuple[1]);
+    cta_put32(&m, CTA_STATUS, row->status);
+    cta_put32(&m, CTA_TIMEOUT, row->seconds);
+    cta_put32(&m, CTA_MARK, row->mark);
+    cta_put32(&m, CTA_ID, row->id);
+    rc = genl_msg_end(&m);
+    return rc ? rc : netlink_proto_reply(r->sock, r->portid, m.data, m.len);
+}
 
-        genl_msg_init(&m, buffer, sizeof(buffer));
-        (void)genl_msg_begin(&m, &header, af, seq, NLM_F_MULTI, NULL);
-        cta_put_tuple(&m, CTA_TUPLE_ORIG, &row->tuple[0]);
-        cta_put_tuple(&m, CTA_TUPLE_REPLY, &row->tuple[1]);
-        cta_put32(&m, CTA_STATUS, row->status);
-        cta_put32(&m, CTA_TIMEOUT, row->seconds);
-        cta_put32(&m, CTA_MARK, row->mark);
-        cta_put32(&m, CTA_ID, row->id);
-        rc = genl_msg_end(&m);
-        if (!rc) {
-            rc = netlink_proto_reply(sock, portid, m.data, m.len);
+/** Send one coherent snapshot and the multipart terminator. A connection
+ * may expire after the snapshot; deletion by tuple and ID checks again. */
+static int ctn_dump(const struct netlink_request *r, int family)
+{
+    struct genl_family header;
+    struct ct_rows *rows, *part;
+    struct genl_msg m;
+    uint8_t buffer[32];
+    uint32_t seq = nfnl_dword(r->req + 8);
+    unsigned i;
+    int rc = ct_snapshot(r->sock->ns, family, &rows);
+
+    for (part = rows; part && !rc; part = part->next) {
+        for (i = 0; i < part->count && !rc; i++) {
+            rc = ctn_row(r, &part->row[i], seq);
         }
     }
-    kfree(rows);
+    ct_rows_free(rows);
     if (rc) {
         return rc;
     }
-    genl_msg_init(&m, buffer, sizeof(buffer));
+    k_memset(&header, 0, sizeof(header));
     header.id = NLMSG_DONE;
+    genl_msg_init(&m, buffer, sizeof(buffer));
     /* The generic header's four zero bytes are NLMSG_DONE's zero error. */
     (void)genl_msg_begin(&m, &header, 0, seq, NLM_F_MULTI, NULL);
     (void)genl_msg_end(&m);
-    return netlink_proto_reply(sock, portid, m.data, m.len);
+    return netlink_proto_reply(r->sock, r->portid, m.data, m.len);
 }
 
 /** Delete the selected flow. Deleting by a copied dump entry is safe even
@@ -240,15 +247,14 @@ static int ctn_delete(const struct netns *ns, int family, const uint8_t *data, u
     return rc;
 }
 
-int ctnetlink_request(struct socket *sock, uint32_t portid, const uint8_t *req, unsigned len)
+int ctnetlink_request(const struct netlink_request *r)
 {
-    unsigned msg = (unsigned)req[4] | ((unsigned)req[5] << 8);
-    unsigned flags = (unsigned)req[6] | ((unsigned)req[7] << 8);
-    uint32_t seq;
+    const uint8_t *req = r->req;
+    unsigned msg = nfnl_word(req + 4), flags = nfnl_word(req + 6);
     int family, rc;
 
-    if (len < NFGEN_LEN || req[17] || read16be(req + 18)) {
-        return netlink_ack(sock, req, -EINVAL, NULL, 0);
+    if (r->len < NFNL_HEADER_SIZE || req[17] || read16be(req + 18)) {
+        return -EINVAL;
     }
     switch (req[16]) {
     case AF_UNSPEC:
@@ -261,15 +267,13 @@ int ctnetlink_request(struct socket *sock, uint32_t portid, const uint8_t *req, 
         family = NET_HOOK_IPV6;
         break;
     default:
-        return netlink_ack(sock, req, -EAFNOSUPPORT, NULL, 0);
+        return -EAFNOSUPPORT;
     }
-    if (msg == CT_GET_MSG && (flags & NLM_F_DUMP) == NLM_F_DUMP && len == NFGEN_LEN) {
-        seq = (uint32_t)req[8] | ((uint32_t)req[9] << 8) | ((uint32_t)req[10] << 16) |
-              ((uint32_t)req[11] << 24);
-        rc = ctn_dump(sock, portid, sock->ns, family, seq);
-        return rc ? netlink_ack(sock, req, rc, NULL, 0) : 0;
+    if (msg == CT_GET_MSG && (flags & NLM_F_DUMP) == NLM_F_DUMP && r->len == NFNL_HEADER_SIZE) {
+        return ctn_dump(r, family);
     }
-    rc = msg == CT_DELETE_MSG ? ctn_delete(sock->ns, family, req + NFGEN_LEN, len - NFGEN_LEN)
-                              : -EOPNOTSUPP;
-    return rc || (flags & NLM_F_ACK) ? netlink_ack(sock, req, rc, NULL, 0) : 0;
+    rc = msg == CT_DELETE_MSG
+             ? ctn_delete(r->sock->ns, family, req + NFNL_HEADER_SIZE, r->len - NFNL_HEADER_SIZE)
+             : -EOPNOTSUPP;
+    return rc ? rc : (flags & NLM_F_ACK) != 0;
 }

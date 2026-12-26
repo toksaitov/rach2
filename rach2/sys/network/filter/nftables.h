@@ -5,7 +5,7 @@
 #include "../../lib/kint.h"
 
 struct netns;
-struct socket;
+struct netlink_request;
 struct genl_msg;
 struct nlattr;
 
@@ -25,15 +25,17 @@ void nft_reply_begin(struct genl_msg *msg, unsigned type, uint8_t family, uint32
 
 #define NFNL_SUBSYS_NFTABLES 10u
 
-/** Answer one bounded nf_tables query. Mutations require a batch. The
- * caller has checked the sender's network namespace and CAP_NET_ADMIN, and has
- * the lock of the requests (`nfnl_lock`). */
-int nft_request(struct socket *sock, uint32_t port, const uint8_t *req, unsigned len);
+/** Carry out one bounded nf_tables query, for `netlink_answer`. Mutations
+ * require a batch. The caller has checked the sender's network namespace and
+ * CAP_NET_ADMIN, and has the lock of the requests (`nfnl_lock`). */
+int nft_request(const struct netlink_request *r);
 
-/** Apply the bounded messages between BATCH_BEGIN and BATCH_END as one
- * transaction. No change is visible on failure. Returns the result of
- * queueing the acknowledgements for the send. Called as `nft_request`. */
-int nft_batch(struct socket *sock, uint32_t port, const uint8_t *begin, const uint8_t *end);
+/** Apply the bounded messages between BATCH_BEGIN, the start of `r`, and
+ * BATCH_END, `end`, as one transaction, for `netlink_answer`. The echoes and
+ * acknowledgements are made before the rules change, so that a batch refused
+ * memory for them too has changed nothing. No change is visible on failure,
+ * and `r->failed` is then the message at fault. Called as `nft_request`. */
+int nft_batch(struct netlink_request *r, const uint8_t *end);
 
 /** Free the ruleset of a namespace that has ended and through which no packet
  * goes any more, before its address is reused. Process context without

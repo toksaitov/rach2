@@ -8,6 +8,7 @@
 #include "../socket/netlink.h"
 #include "../socket/socket.h"
 #include "../../lib/kerrno.h"
+#include "../../lib/kstring.h"
 #include "../../proc/mutex.h"
 #include "../../proc/ns.h"
 #include "../../proc/process.h"
@@ -67,95 +68,111 @@ static int nfnl_validate(const uint8_t *buf, unsigned len)
     return len ? -EINVAL : 0;
 }
 
-/** Give one complete normal message to its subsystem. */
-static int nfnl_message(struct socket *sock, uint32_t port, const uint8_t *req, unsigned size)
+/** Carry out one complete normal message, `r`, in its subsystem, as
+ * `netlink_answer` has it done, with the lock of the requests. */
+static int nfnl_message(struct netlink_request *r)
 {
-    unsigned subsystem = nfnl_word(req + 4) >> 8;
+    unsigned subsystem = nfnl_word(r->req + 4) >> 8;
+    int rc = -EOPNOTSUPP;
 
-    if (!(nfnl_word(req + 6) & NFNL_F_REQUEST)) {
+    if (!(nfnl_word(r->req + 6) & NFNL_F_REQUEST)) {
         return 0;
     }
+    nfnl_lock();
     if (subsystem == NFNL_SUBSYS_CT) {
-        return ctnetlink_request(sock, port, req, size);
+        rc = ctnetlink_request(r);
+    } else if (subsystem == NFNL_SUBSYS_NFTABLES) {
+        rc = nft_request(r);
     }
-    if (subsystem == NFNL_SUBSYS_NFTABLES) {
-        return nft_request(sock, port, req, size);
-    }
-    return netlink_ack(sock, req, -EOPNOTSUPP, NULL, 0);
+    nfnl_unlock();
+    return rc;
 }
 
-/** Require a closed nftables transaction containing only its own requests.
- * The caller has checked all message lengths and padding. */
-static int nfnl_batch(struct socket *sock, uint32_t port, const uint8_t *buf, unsigned len)
+/** Require a closed nftables transaction containing only its own requests, the
+ * whole send `r`, and carry it out as one request. The caller has checked all
+ * message lengths and padding. */
+static int nfnl_batch(struct netlink_request *r)
 {
-    unsigned size = nfnl_dword(buf);
+    const uint8_t *begin = r->req;
+    unsigned size = nfnl_dword(begin);
     unsigned at = (size + 3u) & ~3u;
+    int rc;
 
-    if (size < NFNL_HEADER_SIZE || buf[17] || !(nfnl_word(buf + 6) & NFNL_F_REQUEST) ||
-        read16be(buf + 18) != NFNL_SUBSYS_NFTABLES) {
-        return netlink_ack(sock, buf, -EINVAL, NULL, 0);
+    if (size < NFNL_HEADER_SIZE || begin[17] || !(nfnl_word(begin + 6) & NFNL_F_REQUEST) ||
+        read16be(begin + 18) != NFNL_SUBSYS_NFTABLES) {
+        return -EINVAL;
     }
-    while (at < len) {
-        const uint8_t *req = buf + at;
+    while (at < r->len) {
+        const uint8_t *req = begin + at;
         unsigned type = nfnl_word(req + 4);
 
         size = nfnl_dword(req);
+        r->failed = req;
         if (size < NFNL_HEADER_SIZE || !(nfnl_word(req + 6) & NFNL_F_REQUEST)) {
-            return netlink_ack(sock, req, -EINVAL, NULL, 0);
+            return -EINVAL;
         }
         if (type == NFNL_BATCH_END) {
-            if (size != NFNL_HEADER_SIZE || size != len - at || req[17]) {
-                return netlink_ack(sock, req, -EINVAL, NULL, 0);
+            if (size != NFNL_HEADER_SIZE || size != r->len - at || req[17]) {
+                return -EINVAL;
             }
-            return nft_batch(sock, port, buf, req);
+            nfnl_lock();
+            rc = nft_batch(r, req);
+            nfnl_unlock();
+            return rc;
         }
         if (type >> 8 != NFNL_SUBSYS_NFTABLES) {
-            return netlink_ack(sock, req, -EOPNOTSUPP, NULL, 0);
+            return -EOPNOTSUPP;
         }
         at += (size + 3u) & ~3u;
     }
-    return netlink_ack(sock, buf, -EINVAL, NULL, 0);
+    r->failed = begin;
+    return -EINVAL;
 }
 
-/** Answer the messages of a send whose lengths have been checked. The caller
- * has the lock of the requests. */
-static int nfnl_messages(struct socket *sock, uint32_t port, const uint8_t *buf, unsigned len)
+/** Refuse a send whose sender may not make it. */
+static int nfnl_denied(struct netlink_request *r)
 {
-    int rc;
+    (void)r;
+    return -EPERM;
+}
 
+/** Answer an entire send, honoring socket namespace and capability: a batch as
+ * one request, else each message as one, which may wait for memory with the
+ * messages before it done. */
+static int nfnl_receive(struct socket *sock, uint32_t port, const uint8_t *buf, unsigned len)
+{
+    const struct netns *ns = current_proc ? proc_netns(current_proc) : &init_netns;
+    struct netlink_request r;
+    int rc = nfnl_validate(buf, len);
+
+    if (rc || !len) {
+        return rc;
+    }
+    k_memset(&r, 0, sizeof(r));
+    r.sock = sock;
+    r.portid = port;
+    r.req = buf;
+    r.len = len;
+    if (sock->ns != (ns == &init_netns ? NULL : ns) || !net_admin()) {
+        return netlink_answer(&r, nfnl_denied);
+    }
     if (nfnl_word(buf + 4) == NFNL_BATCH_BEGIN) {
-        return nfnl_batch(sock, port, buf, len);
+        return netlink_answer(&r, nfnl_batch);
     }
     while (len) {
-        unsigned size = nfnl_dword(buf);
-        unsigned aligned = (size + 3u) & ~3u;
+        unsigned aligned;
 
-        rc = nfnl_message(sock, port, buf, size);
-        if (rc || size == len) {
+        r.req = buf;
+        r.len = nfnl_dword(buf);
+        aligned = (r.len + 3u) & ~3u;
+        rc = netlink_answer(&r, nfnl_message);
+        if (rc || r.len == len) {
             return rc;
         }
         buf += aligned;
         len -= aligned;
     }
     return 0;
-}
-
-/** Answer an entire send, honoring socket namespace and capability. */
-static int nfnl_receive(struct socket *sock, uint32_t port, const uint8_t *buf, unsigned len)
-{
-    const struct netns *ns = current_proc ? proc_netns(current_proc) : &init_netns;
-    int rc = nfnl_validate(buf, len);
-
-    if (rc || !len) {
-        return rc;
-    }
-    if (sock->ns != (ns == &init_netns ? NULL : ns) || !net_admin()) {
-        return netlink_ack(sock, buf, -EPERM, NULL, 0);
-    }
-    nfnl_lock();
-    rc = nfnl_messages(sock, port, buf, len);
-    nfnl_unlock();
-    return rc;
 }
 
 void nfnetlink_start(void)

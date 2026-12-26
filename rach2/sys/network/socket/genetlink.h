@@ -61,10 +61,14 @@ struct genl_ops {
     const struct nla_policy *policy; /* maxattr+1 entries; NULL uses family's */
     /** Process one request; info and attributes borrow its datagram.
      * Return 0 or negative errno. Explicit replies use genl_reply; dispatch
-     * sends the requested ACK, or an error, after return. No retained info. */
+     * sends the requested ACK, or an error in place of any reply, after
+     * return. -ENOMEM says that nothing was changed: the request then runs
+     * again once there is memory (`netlink_answer`), so one that changes
+     * something makes its reply first. No retained info. */
     int (*doit)(const struct genl_info *info);
     /** Append complete messages to msg, advancing dump->args only after a
-     * message fits. Return 1 for more, 0 when complete or negative errno.
+     * message fits. Return 1 for more, 0 when complete or negative errno,
+     * -ENOMEM as for doit, after which the dump begins again.
      * Never emit NLMSG_DONE: dispatch owns framing and terminal errors. */
     int (*dumpit)(struct genl_dump *dump, struct genl_msg *msg);
     /** Optional cleanup after success, error or socket close; called once

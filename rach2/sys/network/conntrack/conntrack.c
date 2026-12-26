@@ -802,48 +802,65 @@ void ct_ns_gone(const struct netns *ns)
     spin_unlock(&ct_lock);
 }
 
-int ct_snapshot(const struct netns *ns, int family, struct ct_row **rows)
+void ct_rows_free(struct ct_rows *rows)
 {
+    while (rows) {
+        struct ct_rows *next = rows->next;
+
+        kfree(rows);
+        rows = next;
+    }
+}
+
+/** Copy the flow `f` into `*out` at the tick `now`. */
+static void ct_row_fill(struct ct_row *out, const struct ct_flow *f, uint64_t now)
+{
+    out->tuple[0] = f->dir[0].tuple;
+    out->tuple[1] = f->dir[1].tuple;
+    out->id = f->id;
+    out->mark = f->mark;
+    out->status = IPS_CONFIRMED | (f->seen_reply ? IPS_SEEN_REPLY : 0) |
+                  (f->nat & CT_NAT_SRC ? IPS_SRC_NAT : 0) | (f->nat & CT_NAT_DST ? IPS_DST_NAT : 0);
+    if (f->ack == 3 || (f->dir[0].tuple.proto == IP_PROTO_UDP && f->seen_reply)) {
+        out->status |= IPS_ASSURED;
+    }
+    out->seconds = (f->expires - (uint32_t)now + TICK_HZ - 1) / TICK_HZ;
+}
+
+int ct_snapshot(const struct netns *ns, int family, struct ct_rows **rows)
+{
+    struct ct_rows **link = rows, *part = NULL;
     struct ct_domain *d;
     struct ct_flow *f;
-    struct ct_row *out;
-    unsigned n = 0, cap;
-    uint64_t now;
     uint32_t lock = net_lock();
+    uint64_t now = tick_count();
+    int rc = 0;
 
     *rows = NULL;
     d = ct_domain_find(ns);
-    cap = d ? d->count : 0;
-    if (!cap) {
-        net_unlock(lock);
-        return 0;
-    }
-    out = kmalloc(cap * sizeof(*out));
-    if (!out) {
-        net_unlock(lock);
-        return -ENOMEM;
-    }
-    now = tick_count();
-    for (f = d->flows; f; f = f->next) {
+    for (f = d ? d->flows : NULL; f; f = f->next) {
         if (ct_ended(f, now) || (family != -1 && f->dir[0].tuple.family != family)) {
             continue;
         }
-        out[n].tuple[0] = f->dir[0].tuple;
-        out[n].tuple[1] = f->dir[1].tuple;
-        out[n].id = f->id;
-        out[n].mark = f->mark;
-        out[n].status = IPS_CONFIRMED | (f->seen_reply ? IPS_SEEN_REPLY : 0) |
-                        (f->nat & CT_NAT_SRC ? IPS_SRC_NAT : 0) |
-                        (f->nat & CT_NAT_DST ? IPS_DST_NAT : 0);
-        if (f->ack == 3 || (f->dir[0].tuple.proto == IP_PROTO_UDP && f->seen_reply)) {
-            out[n].status |= IPS_ASSURED;
+        if (!part || part->count == CT_ROWS) {
+            part = kmalloc(sizeof(*part));
+            if (!part) {
+                rc = -ENOMEM;
+                break;
+            }
+            part->next = NULL;
+            part->count = 0;
+            *link = part;
+            link = &part->next;
         }
-        out[n].seconds = (f->expires - (uint32_t)now + TICK_HZ - 1) / TICK_HZ;
-        n++;
+        ct_row_fill(&part->row[part->count++], f, now);
     }
     net_unlock(lock);
-    *rows = out;
-    return (int)n;
+    if (rc) {
+        ct_rows_free(*rows);
+        *rows = NULL;
+    }
+    return rc;
 }
 
 int ct_delete(const struct netns *ns, const struct ct_tuple *tuple, const uint32_t *id)

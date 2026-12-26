@@ -826,7 +826,9 @@ static int control(const struct genl_info *info, uint8_t *buf)
 }
 
 /** Run a dump to completion, with each callback's messages in one datagram.
- * Dispatch retains the request and family through sleeping handlers. */
+ * Dispatch retains the request and family through sleeping handlers. An error
+ * ends the dump's answer, but for -ENOMEM, which is returned: the dump has
+ * changed nothing and can run again. */
 static int run_dump(struct genl_info *info, const struct genl_ops *op, uint8_t *buf,
                     const struct family_entry *entry)
 {
@@ -870,11 +872,7 @@ static int run_dump(struct genl_info *info, const struct genl_ops *op, uint8_t *
         op->done(&dump);
         family_unlock(info->family);
     }
-    {
-        int sent = dump_done(info, rc);
-
-        return sent;
-    }
+    return rc == -ENOMEM ? rc : dump_done(info, rc);
 }
 
 /**
@@ -932,7 +930,12 @@ static int op_get(const struct genl_info *info, const struct genl_ops **op, cons
     return 0;
 }
 
-int genl_dispatch(struct socket *sock, uint32_t portid, const uint8_t *req, unsigned len)
+/**
+ * Carry out one complete generic-netlink request for `netlink_answer`, which
+ * runs it again when it found no memory. Any other error of a dump is told by
+ * the dump's last message.
+ */
+static int request_run(struct netlink_request *r)
 {
     static const struct nla_policy ctrl_policy[8] = {
         {GENL_NLA_UNSPEC, 0, 0}, {GENL_NLA_U16, 0, 0},   {GENL_NLA_STRING, 1, GENL_NAMSIZ},
@@ -943,37 +946,38 @@ int genl_dispatch(struct socket *sock, uint32_t portid, const uint8_t *req, unsi
     const struct genl_ops *op = 0;
     const struct nla_policy *policy;
     const struct nlattr **attrs = 0;
+    const uint8_t *req = r->req;
     uint8_t *buf = 0;
-    const char *detail = 0;
-    unsigned bad = 0, offset;
-    int rc = -ENOENT, sent;
+    unsigned offset;
+    int rc = -ENOENT, dump;
 
     k_memset(&info, 0, sizeof(info));
-    info.socket = sock;
-    info.portid = portid;
+    info.socket = r->sock;
+    info.portid = r->portid;
     info.seq = read32(req + 8);
     info.flags = (uint16_t)read16(req + 6);
-    info.extack = &detail;
-    info.bad_offset = &bad;
+    info.extack = &r->detail;
+    info.bad_offset = &r->bad;
+    dump = (info.flags & DUMP) == DUMP;
     info.family = family_get(read16(req + 4), &entry);
     if (!info.family) {
-        detail = "unknown generic-netlink family";
+        r->detail = "unknown generic-netlink family";
         goto out;
     }
     offset = 20u + aligned(info.family->hdrsize);
-    if (len < offset) {
+    if (r->len < offset) {
         rc = -EINVAL;
-        detail = "short generic-netlink header";
+        r->detail = "short generic-netlink header";
         goto out;
     }
     info.cmd = req[16];
     info.version = req[17];
     info.userhdr = req + 20;
     info.payload = req + offset;
-    info.payload_len = len - offset;
+    info.payload_len = r->len - offset;
     policy = info.family == &controller ? ctrl_policy : info.family->policy;
     if (entry) {
-        rc = op_get(&info, &op, &detail);
+        rc = op_get(&info, &op, &r->detail);
         if (rc) {
             goto out;
         }
@@ -987,13 +991,13 @@ int genl_dispatch(struct socket *sock, uint32_t portid, const uint8_t *req, unsi
         goto out;
     }
     info.attrs = attrs;
-    rc = nla_parse(info.payload, info.payload_len, policy, info.family->maxattr, attrs, &bad);
+    rc = nla_parse(info.payload, info.payload_len, policy, info.family->maxattr, attrs, &r->bad);
     if (rc) {
-        bad += offset;
-        detail = "invalid generic-netlink attribute";
+        r->bad += offset;
+        r->detail = "invalid generic-netlink attribute";
         goto out;
     }
-    if (!entry || (info.flags & DUMP) == DUMP) {
+    if (!entry || dump) {
         buf = kmalloc(MSG_CAP);
         if (!buf) {
             rc = -ENOMEM;
@@ -1006,15 +1010,22 @@ int genl_dispatch(struct socket *sock, uint32_t portid, const uint8_t *req, unsi
         family_unlock(info.family);
     }
 out:
-    if (rc || ((info.flags & ACK) && (info.flags & DUMP) != DUMP)) {
-        sent = netlink_ack(sock, req, rc, detail, bad);
-    } else {
-        sent = 0;
-    }
     kfree(buf);
     kfree(attrs);
     if (entry) {
         family_drop(entry);
     }
-    return sent;
+    return rc ? rc : (info.flags & ACK) && !dump;
+}
+
+int genl_dispatch(struct socket *sock, uint32_t portid, const uint8_t *req, unsigned len)
+{
+    struct netlink_request r;
+
+    k_memset(&r, 0, sizeof(r));
+    r.sock = sock;
+    r.portid = portid;
+    r.req = req;
+    r.len = len;
+    return netlink_answer(&r, request_run);
 }

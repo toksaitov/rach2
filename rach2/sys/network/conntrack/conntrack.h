@@ -5,8 +5,8 @@
 #include "../../lib/kint.h"
 
 struct net_pkt;
+struct netlink_request;
 struct netns;
-struct socket;
 
 /* The bits returned by nftables' ct state expression. */
 #define CT_INVALID     1u
@@ -56,6 +56,15 @@ struct ct_row {
     uint32_t seconds; /* time left, rounded up */
 };
 
+/* A part of a table's copy, which fits a page: a long run of the heap's pages
+ * may be lacking while there is memory. */
+#define CT_ROWS 40u
+struct ct_rows {
+    struct ct_rows *next;
+    unsigned count;
+    struct ct_row row[CT_ROWS];
+};
+
 /** Find IPv4 or IPv6's upper-layer header in a datagram or a bounded quote
  * of one. Returns 1 with the addresses, protocol, offset and length set,
  * 0 for a fragment, or -EINVAL for a malformed header. */
@@ -99,10 +108,13 @@ int ct_nat_bind(struct net_pkt *pkt, int source, const struct ct_nat_range *rang
 int ct_nat_active(void);
 
 /** Copy the live connections of one namespace and address family.
- * Family -1 takes both. On success the caller owns *rows (NULL for an
- * empty table) and receives its count. Returns -ENOMEM on allocation
- * failure. Process context without net_lock. */
-int ct_snapshot(const struct netns *ns, int family, struct ct_row **rows);
+ * Family -1 takes both. Returns 0 with the parts in `*rows`, NULL for an empty
+ * table, which the caller frees with `ct_rows_free`, or -ENOMEM with NULL
+ * there. Process context without net_lock. */
+int ct_snapshot(const struct netns *ns, int family, struct ct_rows **rows);
+
+/** Free the parts of a copy, or nothing for NULL. */
+void ct_rows_free(struct ct_rows *rows);
 
 /** Remove one connection matching the directional tuple and *id, or of any
  * ID with a NULL id. Return 0 or -ENOENT. The caller holds net_lock. */
@@ -114,8 +126,8 @@ void ct_ns_gone(const struct netns *ns);
 /** Register the connection confirmation hooks at boot. */
 void ct_start(void);
 
-/** Answer one bounded ctnetlink message. The transport has checked the
- * sender's privilege and namespace. Returns 0 or a reply queue error. */
-int ctnetlink_request(struct socket *sock, uint32_t portid, const uint8_t *req, unsigned len);
+/** Carry out one bounded ctnetlink message, for `netlink_answer`. The
+ * transport has checked the sender's privilege and namespace. */
+int ctnetlink_request(const struct netlink_request *r);
 
 #endif

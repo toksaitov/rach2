@@ -14,7 +14,6 @@
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
-#include "../../proc/refusal.h"
 
 #define NFT_NEW_TABLE 0u
 #define NFT_GET_TABLE 1u
@@ -627,15 +626,17 @@ static int nft_get_sets(struct socket *sock, uint32_t port, const uint8_t *req, 
     return -ENOENT;
 }
 
-int nft_request(struct socket *sock, uint32_t port, const uint8_t *req, unsigned len)
+int nft_request(const struct netlink_request *r)
 {
+    struct socket *sock = r->sock;
     const struct nft_config *c;
-    unsigned op = req[4], flags = nfnl_word(req + 6);
-    uint32_t seq = nfnl_dword(req + 8);
+    const uint8_t *req = r->req;
+    unsigned op = req[4], flags = nfnl_word(req + 6), len = r->len;
+    uint32_t port = r->portid, seq = nfnl_dword(req + 8);
     int rc;
 
     if (len < NFNL_HEADER_SIZE || req[17] || (req[16] && !nft_family(req[16]))) {
-        return netlink_ack(sock, req, -EINVAL, NULL, 0);
+        return -EINVAL;
     }
     c = *nft_config_slot(sock->ns);
     switch (op) {
@@ -665,9 +666,7 @@ int nft_request(struct socket *sock, uint32_t port, const uint8_t *req, unsigned
         rc = -EOPNOTSUPP;
         break;
     }
-    return rc || ((flags & NFNL_F_ACK) && (flags & NFNL_F_DUMP) != NFNL_F_DUMP)
-               ? netlink_ack(sock, req, rc, NULL, 0)
-               : 0;
+    return rc ? rc : (flags & NFNL_F_ACK) && (flags & NFNL_F_DUMP) != NFNL_F_DUMP;
 }
 
 /** Create a table in the batch copy, or update the named table's userdata. */
@@ -1371,10 +1370,10 @@ static void nft_publish(struct nft_config **slot, struct nft_config *config)
     nft_free(old);
 }
 
-/** Echo one committed rule, including the handle chosen by the kernel. */
-static int nft_rule_echo(struct socket *sock, uint32_t port, unsigned at, uint32_t seq)
+/** Echo one new rule of `config`, including the handle chosen by the kernel. */
+static int nft_rule_echo(const struct netlink_request *r, const struct nft_config *config,
+                         unsigned at, uint32_t seq)
 {
-    const struct nft_config *config = *nft_config_slot(sock->ns);
     const struct nft_table *table;
 
     for (table = config->tables; table; table = table->next) {
@@ -1386,7 +1385,7 @@ static int nft_rule_echo(struct socket *sock, uint32_t port, unsigned at, uint32
             for (rule = chain->rules; rule; rule = rule->next) {
                 if (rule->echo_at == at) {
                     rule->echo_at = 0;
-                    return nft_reply_rule(sock, port, chain, rule, seq, 0);
+                    return nft_reply_rule(r->sock, r->portid, chain, rule, seq, 0);
                 }
             }
         }
@@ -1394,77 +1393,71 @@ static int nft_rule_echo(struct socket *sock, uint32_t port, unsigned at, uint32
     return 0;
 }
 
-/** Queue the batch's result after deciding whether to commit it. An
- * unsuccessful batch returns only its first error and no success acks. A
- * committed one is not run again for want of memory for its echoes
- * (`call_refused_forget`), which would add its rules twice. */
-static int nft_batch_reply(struct socket *sock, uint32_t port, const uint8_t *begin,
-                           const uint8_t *end, const uint8_t *failed, int error)
+/** Make the answer of the batch from `r->req` to `end`, whose changes are in
+ * `config` and which only its commit is left of: the echoes and
+ * acknowledgements that its messages ask for. Returns 0 or a negative errno. */
+static int nft_batch_reply(const struct netlink_request *r, const uint8_t *end,
+                           const struct nft_config *config)
 {
-    const uint8_t *req = begin;
+    const uint8_t *begin = r->req, *req = begin;
 
-    if (error) {
-        return netlink_ack(sock, failed, error, NULL, 0);
-    }
     for (;;) {
         unsigned flags = nfnl_word(req + 6);
-        int rc;
+        int rc = 0;
 
         if (req != begin && req != end && req[4] == NFT_NEW_RULE && (flags & NFNL_F_ECHO)) {
-            rc = nft_rule_echo(sock, port, (unsigned)(req - begin), nfnl_dword(req + 8));
-            if (rc) {
-                call_refused_forget();
-                return rc;
-            }
+            rc = nft_rule_echo(r, config, (unsigned)(req - begin), nfnl_dword(req + 8));
         }
-        if (flags & NFNL_F_ACK) {
-            rc = netlink_ack(sock, req, 0, NULL, 0);
-            if (rc) {
-                return rc;
-            }
+        if (!rc && (flags & NFNL_F_ACK)) {
+            rc = netlink_ack(r->sock, req, 0, NULL, 0);
         }
-        if (req == end) {
-            return 0;
+        if (rc || req == end) {
+            return rc;
         }
         req += (nfnl_dword(req) + 3u) & ~3u;
     }
 }
 
-int nft_batch(struct socket *sock, uint32_t port, const uint8_t *begin, const uint8_t *end)
+int nft_batch(struct netlink_request *r, const uint8_t *end)
 {
-    struct nft_config **slot = nft_config_slot(sock->ns);
+    struct nft_config **slot = nft_config_slot(r->sock->ns);
     struct nft_config *config;
-    const uint8_t *req;
+    const uint8_t *begin = r->req, *req;
     int rc = nft_batch_generation(begin, *slot);
 
+    r->failed = begin;
     if (rc) {
-        return netlink_ack(sock, begin, rc, NULL, 0);
+        return rc;
     }
     if (!*slot && config_count == NFT_NS_MAX) {
-        return netlink_ack(sock, begin, -ENOSPC, NULL, 0);
+        return -ENOSPC;
     }
-    config = nft_copy(*slot, sock->ns);
+    config = nft_copy(*slot, r->sock->ns);
     if (!config) {
-        return netlink_ack(sock, begin, -ENOMEM, NULL, 0);
+        return -ENOMEM;
     }
     req = begin + ((nfnl_dword(begin) + 3u) & ~3u);
     for (; req < end; req += (nfnl_dword(req) + 3u) & ~3u) {
+        r->failed = req;
         rc = nft_apply(config, req, nfnl_dword(req), (unsigned)(req - begin));
         if (rc) {
             break;
         }
     }
     if (!rc) {
+        r->failed = begin;
         rc = nft_check(config);
-        req = begin;
+    }
+    if (!rc) {
+        rc = nft_batch_reply(r, end, config);
     }
     if (rc) {
         nft_free(config);
-    } else {
-        nft_build_hooks(config);
-        nft_publish(slot, config);
+        return rc;
     }
-    return nft_batch_reply(sock, port, begin, end, req, rc);
+    nft_build_hooks(config);
+    nft_publish(slot, config);
+    return 0;
 }
 
 /** Apply base chains in order and replay confirmed NAT at the first NAT
