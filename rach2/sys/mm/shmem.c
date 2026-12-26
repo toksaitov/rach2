@@ -32,9 +32,9 @@
 #define IS_SWAP(v) (((pte_t)(v) & PTE_SWAPMARK) != 0)
 
 /* The bit of an entry that names a frame for a page that `shmem_allocate` set
- * aside and nobody has written or mapped since, whose frame holds zeros. Linux
- * tells such a page by its folio, which is not up to date. The bit goes with
- * the frame, so that the entry of a slot never has it. */
+ * aside and nobody has written, mapped or asked for again since, whose frame
+ * holds zeros. Linux tells such a page by its folio, which is not up to date.
+ * The bit goes with the frame, so that the entry of a slot never has it. */
 #define SET_ASIDE ((uintptr_t)1)
 
 /* The entry `v` without that bit: the frame's address, a slot's entry or 0. */
@@ -1301,37 +1301,69 @@ uintptr_t shmem_next(struct shmem *sh, uint32_t *pgoff, uint32_t *looks)
 
 /** The first page from `i` to `last` that the table of `sh` has neither in a
  * frame nor in swap, or the page after `last`, or after the SHMEM_WALK pages
- * that one hold of the lock looks at. */
+ * that one hold of the lock looks at. A page it passes counts as set aside no
+ * more, unless the call that failed last made it (`undone_from`). */
 static uint32_t first_missing(struct shmem *sh, uint32_t i, uint32_t last)
 {
     uint32_t work, flags = spin_lock_irqsave(&sh->lock);
 
     for (work = 0; work < SHMEM_WALK && i <= last; work++, i++) {
-        const uintptr_t *e = slot(sh, i);
+        uintptr_t *e = slot(sh, i);
 
         if (!e || !*e) {
             break;
+        }
+        if (i < sh->undone_from || i >= sh->undone_to) {
+            *e = UNMARKED(*e);
         }
     }
     spin_unlock_irqrestore(&sh->lock, flags);
     return i;
 }
 
+/** Note that `shmem_allocate` from page `first` on failed at page `i`, for the
+ * call that asks again. */
+static void allocate_failed(struct shmem *sh, uint32_t first, uint32_t i)
+{
+    uint32_t flags = spin_lock_irqsave(&sh->lock);
+
+    if (i > first) {
+        sh->undone_from = first;
+        sh->undone_to = i;
+    }
+    spin_unlock_irqrestore(&sh->lock, flags);
+}
+
+/** Note that `shmem_allocate` of the pages `first` to `last` has them all, so
+ * that the next call is their second. */
+static void allocate_done(struct shmem *sh, uint32_t first, uint32_t last)
+{
+    uint32_t flags = spin_lock_irqsave(&sh->lock);
+
+    if (first < sh->undone_to && last >= sh->undone_from) {
+        sh->undone_from = 0;
+        sh->undone_to = 0;
+    }
+    spin_unlock_irqrestore(&sh->lock, flags);
+}
+
 int shmem_allocate(struct shmem *sh, uint64_t off, uint64_t len)
 {
-    uint32_t i, next, last;
+    uint32_t first, i, next, last;
 
     if (off >= SHMEM_MAX_SIZE || len > SHMEM_MAX_SIZE - off) {
         return -EFBIG;
     }
+    first = (uint32_t)(off >> 12);
     last = (uint32_t)((off + len - 1u) >> 12);
-    for (i = (uint32_t)(off >> 12); i <= last; i = next) {
+    for (i = first; i <= last; i = next) {
         next = first_missing(sh, i, last);
         if (next == i) {
             int err = -ENOSPC, major = 0;
             uintptr_t phys = page_at(sh, i, TAKE_ASIDE, &err, &major);
 
             if (phys == 0) {
+                allocate_failed(sh, first, i);
                 return err;
             }
             free_frame(phys);
@@ -1341,6 +1373,7 @@ int shmem_allocate(struct shmem *sh, uint64_t off, uint64_t len)
             sched_give_way();
         }
     }
+    allocate_done(sh, first, last);
     return 0;
 }
 

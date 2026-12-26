@@ -50,7 +50,9 @@ those of the file that it shows.
 On ext4 and tmpfs a block that
 .Xr fallocate 2
 set aside is a hole until it is written, and on tmpfs data also once a mapping
-has read it or it went to swap; on ext2 and ext3 it is data.
+has read it, a second
+.Xr fallocate 2
+has asked for it or it went to swap; on ext2 and ext3 it is data.
 What was stored through a shared mapping is data at once.
 On the KRFFS root and every other type the whole of a file is data and its
 one hole is its end, as Linux answers for a file system that keeps no map

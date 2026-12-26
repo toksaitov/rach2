@@ -916,7 +916,8 @@ A page in swap is in memory while the kernel has a copy of it there too, one
 not written out yet or one that another process read back.
 A page of a tmpfs file that
 .Xr fallocate 2
-set aside is not in memory until it is written, as on Linux.
+set aside is not in memory until it is written or set aside again, as on
+Linux.
 The pages of a file that the caller neither owns nor may write are all
 reported as 1, since they would tell what other processes read.
 A file system that keeps no file pages in memory has only those the process

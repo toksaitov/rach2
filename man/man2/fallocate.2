@@ -25,7 +25,8 @@ mount's
 as on Linux.
 Each stays a hole to
 .Xr lseek 2 ,
-so that a copy need not store it, until it is written.
+so that a copy need not store it, until it is written or a second call asks
+for it.
 There
 .Dv FALLOC_FL_PUNCH_HOLE
 with

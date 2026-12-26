@@ -152,7 +152,8 @@ or 0 for both on a mount with no inode limit.
 A regular file's pages are made when it is first written or mapped, so a
 hole costs nothing, and a file reaches 16 TiB less a page.
 .Xr fallocate 2
-makes pages, which count as a hole until they are written, and punches holes,
+makes pages, which count as a hole until they are written or asked for again,
+and punches holes,
 and
 .Xr fcntl 2
 seals a file, as on Linux.

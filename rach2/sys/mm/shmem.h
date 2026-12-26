@@ -107,6 +107,10 @@ struct shmem {
     uint32_t levels; /* the nodes from the top one to a leaf, both counted */
     uint32_t npages; /* the pages the levels reach, 0 for a table with none */
     uint32_t held;   /* the frames the table holds */
+    /* The pages [undone_from, undone_to) that the last `shmem_allocate` to
+     * fail passed or made, both 0 for none. Linux frees what such a call made;
+     * here it stays, a hole still for the call that asks again. */
+    uint32_t undone_from, undone_to;
     /* The file's size in bytes, changed by `shmem_size_set` alone, and read
      * without the lock by `shmem_size`: two words on i686, whose change
      * `size_moves` counts, odd during one. */
@@ -315,9 +319,9 @@ uintptr_t shmem_next(struct shmem *sh, uint32_t *pgoff, uint32_t *looks);
  * swap, or with `hole` in one it has not, into `*at`, for lseek(2) with
  * SEEK_DATA and SEEK_HOLE, as Linux's `mapping_seek_hole_data` finds it: the
  * end of the bytes is a hole. A page that `shmem_allocate` set aside is a hole
- * until it is written, mapped or taken to swap. 0, or -ENXIO when `from` is at
- * or past the end or no page follows. Gives way in a long walk, so whoever
- * wants one answer for the whole of it keeps writers out. */
+ * until it is written, mapped, set aside again or taken to swap. 0, or -ENXIO
+ * when `from` is at or past the end or no page follows. Gives way in a long
+ * walk, so whoever wants one answer for the whole of it keeps writers out. */
 int shmem_seek(struct shmem *sh, int hole, uint64_t from, uint64_t *at);
 
 /** The first page from `pgoff` on in a leaf the table has, or the table's
@@ -329,13 +333,13 @@ uint32_t shmem_next_leaf(struct shmem *sh, uint32_t pgoff);
  * nor in swap a zeroed frame, as fallocate(2) does, and leave the size as it
  * is, giving way after every SHMEM_WALK pages; 0, or the errors of
  * `shmem_write`. A page made here is marked as set aside, which it stays until
- * a write or a call that gives its frame out to be mapped (`shmem_get_page`,
- * `shmem_adopt`) takes it; `shmem_read` and `shmem_resident` leave it so. Linux
- * takes the mark off when the page is allocated a second time, so that the undo
- * of a failure leaves it; here nothing is undone and it stays. The pages made
- * before an error stay, so that a call that waited for memory and runs again
- * goes on behind them, and it reads none that went to swap back, or it would
- * take the frames it waited for. */
+ * a write, a call that gives its frame out to be mapped (`shmem_get_page`,
+ * `shmem_adopt`) or a second call of this one takes it, as Linux's shmem has it
+ * (`shmem_get_folio_gfp`); `shmem_read` and `shmem_resident` leave it so. The
+ * pages made before an error stay, so that a call that waited for memory and
+ * runs again goes on behind them, and count as made by it (`undone_from`). It
+ * reads none that went to swap back, or it would take the frames it waited
+ * for. */
 int shmem_allocate(struct shmem *sh, uint64_t off, uint64_t len);
 
 /** Make [off, off + len) read as zeros, as a punched hole does: a page it

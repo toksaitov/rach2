@@ -80,7 +80,8 @@
  * as Linux's pipe_read answers before its copy. A pty master
  * reads the slave's last output and then EIO once the slave has closed.
  * posix_fallocate gives a file in /dev/shm its pages, the size and the blocks
- * of the range, which are a hole to lseek until they are written, and answers
+ * of the range, which are a hole to lseek until they are written or a second
+ * call meets them, and answers
  * EOPNOTSUPP for a file of KRFFS or of /proc open for writing, after which
  * glibc's writes the range itself, EBADF for one open only for reading, EINVAL
  * for a length of 0, ESPIPE for a pipe, and EOPNOTSUPP for a mode Linux does
@@ -139,6 +140,7 @@
  * `pipe-read-null-eagain`, `pipe-read-null-eof`, `pty-hangup-eio`,
  * `fallocate-krffs`, `fallocate-ebadf`, `fallocate-einval`, `fallocate-espipe`,
  * `fallocate-mode`, `fallocate-proc`, `fallocate-shm`, `fallocate-hole`,
+ * `fallocate-again`,
  * `adjtimex`, `clock-adjtime`, `listxattr`, `getxattr-absent`,
  * `lsetxattr-enoent`, `readahead-fadvise`, `fadvise-espipe`,
  * `noctty-session`, `maxrss-self`,
@@ -2406,8 +2408,46 @@ static int reserves_hole(void)
 }
 
 /**
+ * Check that the pages of a file in /dev/shm that a second fallocate meets
+ * again are data, and those it makes a hole: the first makes the pages 0 to 3,
+ * the second 2 to 5, and the third, which keeps the size, 5 and 6. A page
+ * punched and made again is a hole. Returns 0, or 1 after the failure is
+ * printed.
+ */
+static int reserves_again(void)
+{
+    int fd = open("/dev/shm/callsmusl.again", O_CREAT | O_RDWR | O_TRUNC, 0600), bad;
+    unsigned char in[8] = {0};
+    char *map = MAP_FAILED;
+
+    bad = fd < 0 || ftruncate(fd, 8 * 4096) != 0 || fallocate(fd, 0, 0, 4 * 4096) != 0 ||
+          !data_lies(fd, 0, -1, 0) || fallocate(fd, 0, 2 * 4096, 4 * 4096) != 0 ||
+          !data_lies(fd, 0, 2 * 4096, 4 * 4096) || !data_lies(fd, 4 * 4096, -1, 0) ||
+          fallocate(fd, FALLOC_FL_KEEP_SIZE, 5 * 4096, 2 * 4096) != 0 ||
+          !data_lies(fd, 4 * 4096, 5 * 4096, 6 * 4096) || !data_lies(fd, 6 * 4096, -1, 0);
+    if (!bad) {
+        map = mmap(NULL, 8 * 4096, PROT_READ, MAP_SHARED, fd, 0);
+    }
+    if (map != MAP_FAILED) {
+        bad = mincore(map, 8 * 4096, in) != 0 || (in[1] & 1) || !(in[2] & 1) || !(in[3] & 1) ||
+              (in[4] & 1) || !(in[5] & 1) || (in[6] & 1);
+        munmap(map, 8 * 4096);
+        bad = bad ||
+              fallocate(fd, FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE, 2 * 4096, 4096) != 0 ||
+              fallocate(fd, 0, 2 * 4096, 4096) != 0 || !data_lies(fd, 0, 3 * 4096, 4 * 4096);
+    }
+    if (bad || map == MAP_FAILED) {
+        return fail("pages in /dev/shm that a second fallocate met are not data");
+    }
+    held();
+    close(fd);
+    unlink("/dev/shm/callsmusl.again");
+    return 0;
+}
+
+/**
  * Check posix_fallocate and fallocate on a KRFFS file in /tmp, a pipe and a
- * /proc file, then the rows of `reserves_shm` and `reserves_hole`. Returns 0,
+ * /proc file, then the rows of `reserves_shm` and those after it. Returns 0,
  * or 1 after the failure is printed.
  */
 static int reserves(void)
@@ -2450,7 +2490,7 @@ static int reserves(void)
     close(ro);
     close(p[0]);
     close(p[1]);
-    return reserves_shm() || reserves_hole();
+    return reserves_shm() || reserves_hole() || reserves_again();
 }
 
 /* The counts of SIGVTALRM and SIGPROF that on_vtalrm and on_prof took. */
@@ -3819,7 +3859,8 @@ static void plan(void)
                                          "fallocate-mode",
                                          "fallocate-proc",
                                          "fallocate-shm",
-                                         "fallocate-hole"};
+                                         "fallocate-hole",
+                                         "fallocate-again"};
 
     report_begin(report_case(environ, "guest.default.callsmusl"));
 #if defined __x86_64__

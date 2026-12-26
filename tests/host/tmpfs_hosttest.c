@@ -1343,7 +1343,7 @@ static void allocation(void)
  * The pages that fallocate sets aside. They are the file's, by its frames and
  * by cachestat, but a hole to a seek and not in memory for mincore, as on
  * Linux: until each is written, stored into through a mapping or taken by a
- * driver. A read, a second fallocate, a hole punched into a part of one or
+ * driver. A read, a fallocate beside it, a hole punched into a part of one or
  * into a mapped file, and a truncation inside one leave it a hole. A read of a
  * mapping is lent no such page beside its own, and the frame of one is whole
  * wherever it is given out.
@@ -1363,7 +1363,8 @@ static void set_aside(void)
     CHECK(cs.cache == 4 && shmem_resident(sh, 1) != 0 && shmem_resident(sh, 1) % PAGE_SIZE == 0);
     k_memset(buf, 0x5A, sizeof(buf));
     CHECK(tmpfs_read(&mnt, f, buf, 8, PAGE_SIZE - 4) == 8 && all_zero(buf, 8));
-    CHECK(tmpfs_fallocate(&mnt, f, 0, 0, 5 * PAGE_SIZE) == 0 && frames_in_use() == frames + 5);
+    CHECK(tmpfs_fallocate(&mnt, f, 0, 4 * PAGE_SIZE, PAGE_SIZE) == 0 &&
+          frames_in_use() == frames + 5);
     CHECK(seeks(f, 0, 0, -ENXIO));
     CHECK(tmpfs_write(&mnt, f, "x", 1, PAGE_SIZE) == 1 && frames_in_use() == frames + 5);
     CHECK(seeks(f, 0, 0, PAGE_SIZE) && seeks(f, 1, PAGE_SIZE, 2 * PAGE_SIZE));
@@ -1381,6 +1382,42 @@ static void set_aside(void)
     sh->maps--;
     CHECK(seeks(f, 0, 0, PAGE_SIZE) && tmpfs_fallocate(&mnt, f, 0x03, 0, PAGE_SIZE) == 0);
     CHECK(frames_in_use() == frames + 3 && tmpfs_unlink(&mnt, NULL, "aside") == 0);
+    tmpfs_put(&mnt, f);
+    CHECK(frames_in_use() == frames);
+}
+
+/**
+ * A second fallocate makes the pages that the first set aside data, and those
+ * it makes itself a hole, as on Linux. One that fails leaves the pages it made
+ * a hole, for the call that asks again as for its caller, those it met data;
+ * the call after the one that succeeds is then their second. A failure at the
+ * first page of another range forgets nothing.
+ */
+static void set_aside_again(void)
+{
+    void *f = make(NULL, "again", 0644);
+    struct shmem *sh = tmpfs_shmem(f);
+    int frames = frames_in_use();
+    size_t most = sh->quota->limit;
+
+    CHECK(tmpfs_fallocate(&mnt, f, 0, 0, 2 * PAGE_SIZE) == 0 && seeks(f, 0, 0, -ENXIO));
+    CHECK(tmpfs_fallocate(&mnt, f, 0, PAGE_SIZE, 2 * PAGE_SIZE) == 0);
+    CHECK(seeks(f, 0, 0, PAGE_SIZE) && seeks(f, 1, PAGE_SIZE, 2 * PAGE_SIZE));
+    CHECK(seeks(f, 0, 2 * PAGE_SIZE, -ENXIO) && shmem_incore(sh, 1) && !shmem_incore(sh, 0));
+
+    CHECK(tmpfs_truncate(&mnt, f, 0, 1) == 0 && tmpfs_truncate(&mnt, f, 8 * PAGE_SIZE, 1) == 0);
+    CHECK(tmpfs_fallocate(&mnt, f, 0, PAGE_SIZE, PAGE_SIZE) == 0);
+    sh->quota->limit = sh->quota->used + 3;
+    CHECK(tmpfs_fallocate(&mnt, f, 0, 0, 6 * PAGE_SIZE) == -ENOSPC &&
+          frames_in_use() == frames + 4);
+    CHECK(seeks(f, 0, 0, PAGE_SIZE) && seeks(f, 0, 2 * PAGE_SIZE, -ENXIO));
+    CHECK(tmpfs_fallocate(&mnt, f, 0, 7 * PAGE_SIZE, PAGE_SIZE) == -ENOSPC);
+    sh->quota->limit = most;
+    CHECK(tmpfs_fallocate(&mnt, f, 0, 0, 6 * PAGE_SIZE) == 0 && frames_in_use() == frames + 6);
+    CHECK(seeks(f, 0, 0, PAGE_SIZE) && seeks(f, 0, 2 * PAGE_SIZE, -ENXIO));
+    CHECK(tmpfs_fallocate(&mnt, f, 0, 0, 6 * PAGE_SIZE) == 0);
+    CHECK(seeks(f, 0, 0, 0) && seeks(f, 1, 0, 6 * PAGE_SIZE));
+    CHECK(tmpfs_unlink(&mnt, NULL, "again") == 0);
     tmpfs_put(&mnt, f);
     CHECK(frames_in_use() == frames);
 }
@@ -2387,6 +2424,7 @@ int main(void)
     limit_options();
     allocation();
     set_aside();
+    set_aside_again();
     unreadable_tail();
     give_way_per_walk();
     rename_exchange();
