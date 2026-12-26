@@ -141,12 +141,13 @@ int mem_oom_fault(void);
 void mem_fault_end(void);
 
 /**
- * Wait for memory for a system call of the current process that failed with
- * ENOMEM after a frame or a run of the kernel heap's pages was refused it
- * (`call_refused` in its record), as `mem_oom_fault` waits for a refused fault:
- * reclaim, the end of a victim when reclaim makes no progress, and a wait of a
- * tick for kswapd, until the reserve no longer refuses the process a frame or
- * the heap has the run. Returns 1 when the call should run again, as Linux's
+ * Wait for memory for a system call of the current process, or an entry of
+ * io_uring it submits, that failed with ENOMEM after a frame or a run of the
+ * kernel heap's pages was refused it (`call_refused` in its record), as
+ * `mem_oom_fault` waits for a refused fault: reclaim, the end of a victim when
+ * reclaim makes no progress, and a wait of a tick for kswapd, until the reserve
+ * no longer refuses the process a frame or the heap has the run. Returns 1 when
+ * the call or the entry should run again, as Linux's
  * allocator waits in reclaim and fails no small allocation; 0 once the process
  * is a victim or on its way out or SIGKILL is pending, when the heap is short
  * and no process may be ended for it or none would help, and at once for one

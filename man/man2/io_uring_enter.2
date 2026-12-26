@@ -1,4 +1,4 @@
-.Dd December 17, 2026
+.Dd December 27, 2026
 .Dt IO_URING_ENTER 2
 .Os
 .Sh NAME
@@ -27,6 +27,14 @@ ring was created with
 .Dv IORING_SETUP_SUBMIT_ALL ;
 the count returned includes it.
 An operation that fails as it runs ends no submission.
+One that finds no memory free waits for the kernel to reclaim some and runs
+again, and the entries after it wait with it.
+After four seconds with none for the kernel's own use it completes with
+.Er ENOMEM ,
+and at a limit it does so at once.
+A page of a file in memory is waited for as
+.Xr write 2
+waits for it.
 A full completion queue stops submission until the caller advances its
 completion head.
 .Pp

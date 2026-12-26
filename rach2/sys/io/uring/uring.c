@@ -9,6 +9,7 @@
 #include "../../lib/refcount.h"
 #include "../../mm/kheap.h"
 #include "../../mm/paging.h"
+#include "../../mm/pressure.h"
 #include "../../mm/usercopy.h"
 #include "../../mm/vm.h"
 #include "../../proc/process.h"
@@ -554,6 +555,32 @@ static int32_t run_sqe(struct uring *ring, const struct uring_sqe *sqe, const vo
     return 0;
 }
 
+/**
+ * `run_sqe`, again while the entry ends with ENOMEM after memory was refused
+ * the thread for it (`call_refused` in its record), once reclaim has had a turn
+ * (`mem_call_wait`), as Linux's allocator reclaims before it fails a request.
+ * The dispatcher cannot do it, since the entry has left the queue and the call
+ * returns the count of those consumed. An operation that fails so has given
+ * back what it had and changed nothing. A limit marks nothing, and its error
+ * stands at once. The caller holds no lock but the descriptors of its call.
+ * Only a submission comes here: the worker and a completion ask for no memory.
+ */
+static int32_t run_sqe_waiting(struct uring *ring, const struct uring_sqe *sqe, const void *command,
+                               int last, int *queued)
+{
+    process_t *p = current_proc;
+    uint64_t since = 0;
+    int32_t rc;
+
+    p->heap_tries = 0;
+    do {
+        p->call_refused = 0;
+        p->heap_refused = 0;
+        rc = run_sqe(ring, sqe, command, last, queued);
+    } while (rc == -ENOMEM && p->call_refused && mem_call_wait(&since));
+    return rc;
+}
+
 /* What `sqe_take` found: nothing in the batch, no room for a completion, an
  * index outside the entries, or an entry, the last of which has the last
  * slot. */
@@ -626,8 +653,8 @@ static long submit(struct uring *ring, uint32_t count)
         rc = sqe_check(ring, &sqe.base);
         refused = rc != 0;
         if (!refused) {
-            rc = run_sqe(ring, &sqe.base, sqe.extended + URING_CMD_OFFSET, found == SQE_LAST,
-                         &queued);
+            rc = run_sqe_waiting(ring, &sqe.base, sqe.extended + URING_CMD_OFFSET,
+                                 found == SQE_LAST, &queued);
         }
         if (!queued) {
             uring_complete(ring, sqe.base.user_data, rc);
