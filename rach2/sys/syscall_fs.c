@@ -6726,9 +6726,10 @@ static int named_dir(const char *name, const struct vfs_mount *mnt, uint64_t ino
  * that the cache does not have, by the open's `name`, or with NULL the path the
  * description has recorded, when that names the file opened (`named_dir`). The
  * record follows the entry's renames, as Linux's dentry does. A directory being
- * renamed gets none, and is looked for at each event (`inotify_desc_dir`). The
- * record is stored whole, since a descriptor already published may be used by
- * another thread, whose report reads it with no lock.
+ * renamed gets none, and is looked for at each event (`inotify_desc_dir`), and
+ * one removed by now has its record from that (`fd_ofd_place`). The record is
+ * stored whole, since a descriptor already published may be used by another
+ * thread, whose report reads it with no lock.
  */
 static void open_record_place(struct open_file *ofd, const char *name)
 {
@@ -6740,7 +6741,7 @@ static void open_record_place(struct open_file *ofd, const char *name)
     uint64_t ino;
     int asked = -1;
 
-    if (ofd->name) {
+    if (ofd->name || ofd->place) {
         return;
     }
     mnt = inotify_desc_file(ofd, &ino);
@@ -6760,8 +6761,9 @@ static void open_record_place(struct open_file *ofd, const char *name)
         }
         path_buf_put(page);
     }
-    k_barrier();
-    ofd->place = place;
+    if (place && !fd_ofd_place(ofd, place)) {
+        vfs_name_put(place);
+    }
 }
 
 /**
@@ -6926,8 +6928,8 @@ static void open_done_node(fd_entry_t *e, const char *name, int flags)
     if ((!ofd->dev_mnt && !ofd->synth_mnt) || e->type == FD_TYPE_PTM) {
         return;
     }
-    ofd->watch_flags = OFD_WATCH_OPEN | ((e->flags & FD_FLAG_WRITE) ? OFD_WATCH_WRITE : 0u) |
-                       (e->type == FD_TYPE_SYNTH_DIR ? OFD_WATCH_DIR : 0u);
+    fd_ofd_watched(ofd, OFD_WATCH_OPEN | ((e->flags & FD_FLAG_WRITE) ? OFD_WATCH_WRITE : 0u) |
+                            (e->type == FD_TYPE_SYNTH_DIR ? OFD_WATCH_DIR : 0u));
     if (inotify_mount_watched(ofd->dev_mnt ? ofd->dev_mnt : ofd->synth_mnt)) {
         open_record_place(ofd, name);
         inotify_desc(ofd, IN_OPEN);
@@ -6966,9 +6968,9 @@ static void open_done(int fd, const char *name, int flags)
     truncated = (flags & O_TRUNC) && !(ofd->watch_flags & OFD_WATCH_MADE) &&
                 (e->flags & FD_FLAG_WRITE) && e->type == FD_TYPE_FILE;
     cut = IN_MODIFY | ((ofd->watch_flags & OFD_WATCH_SETID) ? IN_ATTRIB : 0u);
-    ofd->watch_flags = OFD_WATCH_OPEN | ((e->flags & FD_FLAG_WRITE) ? OFD_WATCH_WRITE : 0u) |
-                       (e->type == FD_TYPE_DIR ? OFD_WATCH_DIR : 0u) |
-                       (pipe_is(e) ? OFD_WATCH_FIFO : 0u);
+    fd_ofd_watched(ofd, OFD_WATCH_OPEN | ((e->flags & FD_FLAG_WRITE) ? OFD_WATCH_WRITE : 0u) |
+                            (e->type == FD_TYPE_DIR ? OFD_WATCH_DIR : 0u) |
+                            (pipe_is(e) ? OFD_WATCH_FIFO : 0u));
     if (truncated && !file_locks_changes(ofd->vmnt)) {
         filemap_file_truncated(ofd->vmnt, ofd->ino, 0); /* else under the file's lock */
     }
@@ -7065,8 +7067,8 @@ static int32_t open_install_unlocked(int fd, const char *name, int flags, struct
         }
     }
     events = (e->ofd->watch_flags & OFD_WATCH_SETID) ? IN_ATTRIB : 0u;
-    e->ofd->watch_flags = OFD_WATCH_OPEN | ((e->flags & FD_FLAG_WRITE) ? OFD_WATCH_WRITE : 0u) |
-                          (e->type == FD_TYPE_DIR ? OFD_WATCH_DIR : 0u);
+    fd_ofd_watched(e->ofd, OFD_WATCH_OPEN | ((e->flags & FD_FLAG_WRITE) ? OFD_WATCH_WRITE : 0u) |
+                               (e->type == FD_TYPE_DIR ? OFD_WATCH_DIR : 0u));
     if (inotify_mount_watched(e->ofd->vmnt)) {
         open_record_place(e->ofd, name);
         desc_told(e->ofd, IN_OPEN);

@@ -81,6 +81,13 @@ struct ofd_list {
 
 static struct ofd_list ofd_lists[NR_CPUS];
 
+/* How many descriptions are open on a directory, by a hash of its node
+ * (`dir_slot`), so that the removal of one that nobody has open, as nearly
+ * every one is, reads no list of descriptions. */
+#define DIR_SLOTS 1024u
+
+static uint32_t dir_opens[DIR_SLOTS];
+
 /* Guards the access counts, a spinlock taken with interrupts off below a
  * table's lock. An open that only reads takes it nowhere. */
 static struct spinlock ofd_lock = SPINLOCK_INIT;
@@ -665,6 +672,86 @@ int fd_node_named(struct vfs_mount *mnt, void *node, const struct vfs_name *but)
     return named && !same;
 }
 
+/** The count of the descriptions open on the directory `node`, and on others of
+ * its slot. */
+static uint32_t *dir_slot(const void *node)
+{
+    uint32_t h = (uint32_t)((uintptr_t)node >> 4) * 2654435761u;
+
+    return &dir_opens[(h >> 16) & (DIR_SLOTS - 1u)];
+}
+
+void fd_ofd_watched(struct open_file *ofd, uint32_t flags)
+{
+    if (ofd->vmnt && (flags & ~ofd->watch_flags & OFD_WATCH_DIR)) {
+        count_add(dir_slot(ofd->vnode), 1);
+    }
+    ofd->watch_flags = flags;
+}
+
+int fd_dir_opens(const void *node)
+{
+    return *(const volatile uint32_t *)dir_slot(node) != 0;
+}
+
+/** Whether `ofd` is open on the directory `node` of the file system of the base
+ * mount `base` without a record of its entry. */
+static int dir_unplaced(const struct open_file *ofd, const struct vfs_mount *base, const void *node)
+{
+    return ofd->vmnt && ofd->vnode == node && vfs_mount_base(ofd->vmnt) == base && !ofd->name &&
+           !ofd->place;
+}
+
+int fd_ofd_place(struct open_file *ofd, struct vfs_name *place)
+{
+    struct ofd_list *list = ofd_rec_of(ofd)->list;
+    uint32_t flags = spin_lock_irqsave(&list->lock);
+    int free = !ofd->place;
+
+    if (free) {
+        ofd->place = place;
+    }
+    spin_unlock_irqrestore(&list->lock, flags);
+    return free;
+}
+
+struct vfs_mount *fd_dir_unplaced(struct vfs_mount *mnt, const void *node)
+{
+    const struct vfs_mount *base = vfs_mount_base(mnt);
+    struct vfs_mount *on = NULL;
+    const struct ofd_rec *rec;
+    uint32_t flags, i;
+
+    for (i = 0; i < NR_CPUS && !on; i++) {
+        flags = spin_lock_irqsave(&ofd_lists[i].lock);
+        for (rec = ofd_lists[i].first; rec && !on; rec = rec->next) {
+            if (dir_unplaced(&rec->ofd, base, node)) {
+                on = rec->ofd.vmnt;
+                vfs_desc_open(on);
+            }
+        }
+        spin_unlock_irqrestore(&ofd_lists[i].lock, flags);
+    }
+    return on;
+}
+
+void fd_dir_place(const struct vfs_mount *mnt, const void *node, struct vfs_name *place)
+{
+    const struct vfs_mount *base = vfs_mount_base(mnt);
+    struct ofd_rec *rec;
+    uint32_t flags, i;
+
+    for (i = 0; i < NR_CPUS; i++) {
+        flags = spin_lock_irqsave(&ofd_lists[i].lock);
+        for (rec = ofd_lists[i].first; rec; rec = rec->next) {
+            if (rec->ofd.vmnt == mnt && dir_unplaced(&rec->ofd, base, node)) {
+                rec->ofd.place = vfs_name_ref(place);
+            }
+        }
+        spin_unlock_irqrestore(&ofd_lists[i].lock, flags);
+    }
+}
+
 /** Let go of one reference to `t`, and of its base's with the last. */
 static void opened_put(struct open_text *t)
 {
@@ -793,6 +880,9 @@ void fd_ofd_unref(struct open_file *ofd)
             rec->list->count--;
             spin_unlock_irqrestore(&rec->list->lock, flags);
             ofd_name_left(ofd);
+            if (ofd->vmnt && (ofd->watch_flags & OFD_WATCH_DIR)) {
+                count_add(dir_slot(ofd->vnode), -1);
+            }
             if (ofd->vmnt) {
                 struct vfs_mount *mnt = ofd->vmnt;
                 void *node = ofd->vnode;

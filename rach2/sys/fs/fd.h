@@ -290,7 +290,9 @@ struct open_file {
      * directory or of a node of /dev, /proc or /sys, which have no `name`,
      * so that the watches of the directory it is in now hear of what is done
      * through it. The open makes the record while a watch is on the file
-     * system, and the last unref, which reports the close, puts it. */
+     * system, the removal of a directory for every description open on it
+     * without one (`fd_ofd_place`), and the last unref, which reports the
+     * close, puts it. */
     uint32_t watch_flags;
     struct vfs_name *place;
     /* For a description of a terminal, the console or a pty's slave, the
@@ -913,6 +915,28 @@ int fd_node_busy(struct vfs_mount *mnt, void *node);
  * and none holds it by the entry of `but`, which may be NULL
  * (`vfs_name_unused`). */
 int fd_node_named(struct vfs_mount *mnt, void *node, const struct vfs_name *but);
+
+/** Give the description `ofd` of an open that succeeded its OFD_WATCH_* bits
+ * `flags`, and count it among those of a directory with OFD_WATCH_DIR
+ * (`fd_dir_opens`). */
+void fd_ofd_watched(struct open_file *ofd, uint32_t flags);
+
+/** Whether a description of the directory `node` may be open: 0 is sure. Takes
+ * no lock. */
+int fd_dir_opens(const void *node);
+
+/** Give `ofd`, which has no `place`, the record `place`, with the caller's
+ * reference: 1, or 0 with nothing taken when it has one by now. */
+int fd_ofd_place(struct open_file *ofd, struct vfs_name *place);
+
+/** The mount, with a reference for `vfs_desc_drop`, of a description open on
+ * the directory `node` of the file system `mnt` shows that has no record of an
+ * entry, or NULL when there is none. Reads every description. */
+struct vfs_mount *fd_dir_unplaced(struct vfs_mount *mnt, const void *node);
+
+/** Give each description of the mount `mnt` open on the directory `node` that
+ * has no record of an entry a reference to `place`. */
+void fd_dir_place(const struct vfs_mount *mnt, const void *node, struct vfs_name *place);
 
 /** 1 if `fd` is open and not closing, 0 otherwise. */
 int fd_is_valid(fd_table_t *table, int fd);

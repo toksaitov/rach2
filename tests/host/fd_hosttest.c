@@ -512,6 +512,12 @@ void vfs_tree_closed(struct mntns *ns)
     (void)ns;
 }
 
+/** Take a mount hold for a caller: none is counted here. */
+void vfs_desc_open(struct vfs_mount *mnt)
+{
+    (void)mnt;
+}
+
 /** A file system's close, which has nothing to release. */
 void vfs_desc_close(struct vfs_mount *mnt, void *node, void *handle)
 {

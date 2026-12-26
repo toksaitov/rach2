@@ -248,6 +248,12 @@ void vfs_tree_closed(struct mntns *ns)
     (void)ns;
 }
 
+/** Take a mount hold for a caller: none is counted here. */
+void vfs_desc_open(struct vfs_mount *mnt)
+{
+    (void)mnt;
+}
+
 #ifndef KRFFS_OPEN_TEST
 /** Release the open and the hold of the node at the description's last
  * close. */

@@ -9981,6 +9981,12 @@ int inotify_desc_wanted(struct open_file *ofd, uint32_t mask)
     return 0;
 }
 
+/** Take a mount hold for a caller: none is counted here. */
+void vfs_desc_open(struct vfs_mount *mnt)
+{
+    (void)mnt;
+}
+
 /** A mount is its own base here: no row makes a bind mount. */
 const struct vfs_mount *vfs_mount_base(const struct vfs_mount *m)
 {

@@ -6657,22 +6657,88 @@ static uint32_t guard_node(struct vfs_mount *mnt, void *node)
     return watched_node(mnt, node, &st) == 0 ? guard_flags(&st) : 0u;
 }
 
+/** The node of the entry `name` of `dir`, whose names the caller's lock keeps,
+ * where a walk would find it, for the caller's RCU read section: 0, -ENOENT, or
+ * -EAGAIN for one that must be looked up. */
+static int entry_rcu(struct vfs_mount *mnt, void *dir, const char *name, void **found)
+{
+    struct vfs_mount *base = mount_base(mnt);
+    const struct vfs_ops *ops = base->type->ops;
+
+    dir = dir ? dir : base->root;
+    return ops->lookup_rcu ? ops->lookup_rcu(base, dir, name, found)
+                           : dcache_lookup_rcu(base, dir, name, found, NULL);
+}
+
+/** The directory that is the entry `name` of `dir`, held, when a description
+ * may be open on it (`fd_dir_opens`), for `dir_unnamed` once the entry is gone;
+ * else NULL. */
+static void *dir_opened(struct vfs_mount *mnt, void *dir, const char *name)
+{
+    void *found;
+    int rc, opened;
+
+    rcu_read_lock();
+    rc = entry_rcu(mnt, dir, name, &found);
+    opened = rc == 0 ? fd_dir_opens(found) : rc == -EAGAIN;
+    rcu_read_unlock();
+    if (!opened || !mnt->type->ops->lookup ||
+        mnt->type->ops->lookup(mount_base(mnt), dir, name, &found) != 0) {
+        return NULL;
+    }
+    if (!fd_dir_opens(found)) {
+        node_put(mnt, found);
+        return NULL;
+    }
+    return found;
+}
+
+/**
+ * Give the descriptions open on the directory `node`, whose entry `name` of
+ * `dir` was removed with `gone` set, the record of that entry where they have
+ * none, since no open made one before a watch was on the file system, so that
+ * the watches of `dir` hear of what is done through them until the last close,
+ * as Linux's dentry keeps its parent and its name. The record is one for each
+ * mount they are open by. `node` is what `dir_opened` gave, and is let go of.
+ * Without memory for a record nothing is told. May sleep.
+ */
+static void dir_unnamed(struct vfs_mount *mnt, void *dir, const char *name, void *node, int gone)
+{
+    struct vfs_name *place;
+    struct vfs_ref parent;
+    int rc = 0;
+
+    if (!node) {
+        return;
+    }
+    parent.node = dir ? dir : mount_base(mnt)->root;
+    while (gone && rc == 0 && (parent.mnt = fd_dir_unplaced(mnt, node)) != NULL) {
+        rc = vfs_name_capture_deleted(&parent, name, &place);
+        if (rc == 0 && place) {
+            fd_dir_place(parent.mnt, node, place);
+        } else {
+            rc = -ENOMEM;
+        }
+        vfs_name_put(place);
+        vfs_desc_drop(parent.mnt);
+    }
+    node_put(mnt, node);
+}
+
 /** The immutable and append-only flags of the entry `name` of `dir`, whose
  * names the caller's lock keeps; 0 for no such entry. On a type whose names a
  * walk reads under RCU, the name's node is read where that walk would find it,
  * with no hold taken. */
 static uint32_t guard_entry(struct vfs_mount *mnt, void *dir, const char *name)
 {
-    struct vfs_mount *base = mount_base(mnt);
-    const struct vfs_ops *ops = base->type->ops;
+    const struct vfs_ops *ops = mnt->type->ops;
     struct vfs_stat st;
     void *found;
     int rc = -EAGAIN;
 
     if (ops->walk_attrs) {
         rcu_read_lock();
-        rc = ops->lookup_rcu ? ops->lookup_rcu(base, dir ? dir : base->root, name, &found)
-                             : dcache_lookup_rcu(base, dir ? dir : base->root, name, &found, NULL);
+        rc = entry_rcu(mnt, dir, name, &found);
         if (rc == 0) {
             ops->walk_attrs(found, &st);
         }
@@ -7171,7 +7237,7 @@ int vfs_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode)
 static int rmdir_change(struct vfs_mount *mnt, void *dir, const char *name, struct vfs_ref *child)
 {
     struct vfs_stat was, parent;
-    void *victim;
+    void *victim, *opened;
     int watched;
     int rc;
 
@@ -7183,6 +7249,7 @@ static int rmdir_change(struct vfs_mount *mnt, void *dir, const char *name, stru
     }
     watched = inotify_mount_watched(mnt) && watched_entry(mnt, dir, name, &was, NULL) == 0 &&
               watched_node(mnt, dir, &parent) == 0;
+    opened = dir_opened(mnt, dir, name);
     name_begin(mnt, dir, name, 1);
     names_begin(mnt, 1, WALK_COUNTED);
     victim = dcache_forget_victim(mount_base(mnt), dir, name);
@@ -7196,6 +7263,7 @@ static int rmdir_change(struct vfs_mount *mnt, void *dir, const char *name, stru
     }
     name_end(mnt, dir, name);
     names_end(mnt, WALK_COUNTED);
+    dir_unnamed(mnt, dir, name, opened, rc == 0);
     if (rc == 0 && watched) {
         watch_removed(mnt, parent.ino, name, IN_ISDIR, child);
     }
@@ -7604,9 +7672,7 @@ static void rename_watched(const struct vfs_ref *opar, const char *oldname,
 /** Tell inotify of the rename that `w` was found for, an exchange with `swap`,
  * which was made, each file by the number it has now, in the order of Linux's
  * `fsnotify_move`. The watches of a replaced file end as a removed one's do
- * (`unlink_change`), `users` being the records of its name; where the file
- * moved took its number, they have heard and ended already
- * (`krffs_node_ino`). */
+ * (`unlink_change`), `users` being the records of its name. */
 static void rename_told(struct vfs_mount *mnt, const char *oldname, const char *newname, int swap,
                         int users, struct rename_watch *w)
 {
@@ -7617,7 +7683,7 @@ static void rename_told(struct vfs_mount *mnt, const char *oldname, const char *
     watched_again(mnt, w->held[1], &w->replaced);
     inotify_child(mnt, w->from.ino, oldname, IN_MOVED_FROM | isdir, cookie);
     inotify_child(mnt, w->to.ino, newname, IN_MOVED_TO | isdir, cookie);
-    if (w->had_target && !swap && w->replaced.ino != w->moved.ino) {
+    if (w->had_target && !swap) {
         inotify_file(mnt, w->replaced.ino, IN_ATTRIB);
     }
     inotify_file(mnt, w->moved.ino, IN_MOVE_SELF);
@@ -7658,7 +7724,7 @@ static int rename_change(const struct vfs_ref *opar, const char *oldname,
     int same;
     int swap = (flags & VFS_RENAME_EXCHANGE) != 0;
     struct vfs_rename_hold *moves;
-    void *victim;
+    void *victim, *opened;
     int users = 0;
     int rc;
 
@@ -7672,6 +7738,7 @@ static int rename_change(const struct vfs_ref *opar, const char *oldname,
         return -EINVAL;
     }
     rename_watched(opar, oldname, npar, newname, &watch);
+    opened = swap ? NULL : dir_opened(mnt, newdir, newname);
     moves = rename_moves_dir(opar, oldname, npar, newname, swap, h);
     name_begin(mnt, olddir, oldname, 1);
     name_begin(mnt, newdir, newname, 1);
@@ -7699,6 +7766,7 @@ static int rename_change(const struct vfs_ref *opar, const char *oldname,
     name_end(mnt, newdir, newname);
     name_end(mnt, olddir, oldname);
     names_end(mnt, WALK_RENAME);
+    dir_unnamed(mnt, newdir, newname, opened, rc == 0 && !same);
     if (rc == 0 && watch.told) {
         rename_told(mnt, oldname, newname, swap, users, &watch);
     }
