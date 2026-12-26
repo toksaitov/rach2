@@ -484,6 +484,28 @@ static int full_rows(void)
     return bad;
 }
 
+/** What `bootctl status` prints of a block's boot words is the word alone, with
+ *  either kind of line end behind it. Returns how many checks failed. */
+static int word_rows(void)
+{
+    static const char *const texts[] = {"    multiboot2 /k rach2.fsck=U,V\r\n    boot\r\n",
+                                        "    multiboot2 /k rach2.fsck=U,V\n    boot\n",
+                                        "    multiboot2 /k rach2.fsck=U,V a=1\n",
+                                        "    multiboot2 /k rach2.fsck=U,V"};
+    uint32_t i, at;
+    int len, bad = 0;
+
+    for (i = 0; i < sizeof(texts) / sizeof(texts[0]); i++) {
+        menu_len = (uint32_t)strlen(texts[i]);
+        memcpy(menu, texts[i], menu_len);
+        if (!menu_boot_word("rach2.fsck=", 0, menu_len, &at, &len) || at != 18 || len != 14) {
+            fprintf(stderr, "  FAIL: a boot word that status prints: %u\n", (unsigned)i);
+            bad++;
+        }
+    }
+    return bad + menu_boot_word("rach2.rootimage=", 0, menu_len, &at, &len);
+}
+
 /** Run the rows. Returns 1 when a check failed, else 0. */
 int main(void)
 {
@@ -499,6 +521,7 @@ int main(void)
         fails += user_rows(marked_menus[i / 2], (int)(i % 2));
     }
     fails += read_rows();
+    fails += word_rows();
     fails += full_rows();
     fails += config_rows();
     if (fails == 0) {

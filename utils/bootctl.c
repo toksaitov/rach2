@@ -1413,24 +1413,38 @@ static void print_left(void)
     }
 }
 
+/**
+ * Find the first boot word that begins with `key` in `menu` between `from` and
+ * `to`, as an offset in `*at`, with its length, which a line's end of either
+ * kind bounds as a blank does. Returns 1, or 0 when there is none.
+ */
+static int menu_boot_word(const char *key, uint32_t from, uint32_t to, uint32_t *at, int *len)
+{
+    uint32_t n = (uint32_t)strlen(key), end;
+
+    for (; from + n <= to; from++) {
+        if (memcmp(menu + from, key, n) == 0) {
+            for (end = from + n; end < to && !isspace(menu[end]); end++) {
+            }
+            *at = from;
+            *len = (int)(end - from);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /** Print what `rach2.rootimage=` the trial block in `menu` names, as
  *  `bootctl: trial root: SPEC:/PATH`; nothing when it has no block. */
 static void print_trial_root(void)
 {
     static const char key[] = "rach2.rootimage=";
-    uint32_t from, to, at, end;
+    uint32_t from, to, at;
+    int len;
 
-    if (!trial_block(&from, &to)) {
-        return;
-    }
-    for (at = from; at + sizeof(key) - 1 <= to; at++) {
-        if (memcmp(menu + at, key, sizeof(key) - 1) == 0) {
-            at += sizeof(key) - 1;
-            for (end = at; end < to && menu[end] != ' ' && menu[end] != '\n'; end++) {
-            }
-            printf("bootctl: trial root: %.*s\n", (int)(end - at), (const char *)menu + at);
-            return;
-        }
+    if (trial_block(&from, &to) && menu_boot_word(key, from, to, &at, &len)) {
+        printf("bootctl: trial root: %.*s\n", len - (int)strlen(key),
+               (const char *)menu + at + strlen(key));
     }
 }
 
@@ -1463,21 +1477,14 @@ static int fsck_armed_at(unsigned long *armed)
  *  at T`; nothing when it has no block. */
 static void print_fsck_check(void)
 {
-    static const char key[] = "rach2.fsck=";
-    uint32_t from, to, at, end;
+    uint32_t from, to, at;
     unsigned long armed;
+    int len;
 
-    if (!fsck_block(&from, &to) || !fsck_armed_at(&armed)) {
-        return;
-    }
-    for (at = from; at + sizeof(key) - 1 <= to; at++) {
-        if (memcmp(menu + at, key, sizeof(key) - 1) == 0) {
-            for (end = at; end < to && menu[end] != ' ' && menu[end] != '\n'; end++) {
-            }
-            printf("bootctl: recovery's check: %.*s, armed at %lu\n", (int)(end - at),
-                   (const char *)menu + at, armed);
-            return;
-        }
+    if (fsck_block(&from, &to) && fsck_armed_at(&armed) &&
+        menu_boot_word("rach2.fsck=", from, to, &at, &len)) {
+        printf("bootctl: recovery's check: %.*s, armed at %lu\n", len, (const char *)menu + at,
+               armed);
     }
 }
 
