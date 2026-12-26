@@ -35,7 +35,7 @@ make()
         dd if=/dev/urandom "of=/mnt/An old film.bin" bs=1024 count=$((free - 6144)) 2> /dev/null
         cp "$FILES/A letter.txt" /mnt/
     else
-        cp -r "$FILES"/* /mnt/ && chmod -R u+w /mnt
+        cp -R "$FILES"/* /mnt/ && chmod -R u+w /mnt
         ln -s Photos/doom.png "/mnt/The newest photo.png"
         dd if=/dev/urandom of=/mnt/Film.bin bs=1M count=60 2> /dev/null
         # Enough names that ext3 and ext4 give the directory an index of
