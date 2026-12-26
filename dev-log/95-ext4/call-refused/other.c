@@ -3,7 +3,10 @@
  * timer_create (EAGAIN), the netlink requests that add an address, a route or a
  * rule (ENOBUFS in the answer), and two that gave another error for it,
  * open_by_handle_at of a file down a tree (ESTALE) and a write to a uevent file
- * (EPERM), which root alone makes. The kernel's line sets the load:
+ * (EPERM), which root alone makes; and the requests whose answer had ENOMEM at
+ * once, of generic netlink, of nftables, a batch that adds a rule and has it
+ * echoed, and of connection tracking, whose answers are checked to be whole and
+ * to come once. The kernel's line sets the load:
  *
  *   c.load=burst  four processes of root fill pipes and close them again and
  *                 again beside a full file cache, which takes the last frames
@@ -11,10 +14,15 @@
  *                 namespace of its own, make the calls
  *   c.load=heard  the same four beside a process that adds rules and one that
  *                 passes events on as udevd does, and a listener to each
+ *   c.load=scan   the same four beside a process that starts scans of a
+ *                 software radio and aborts them, and a listener to the scans,
+ *                 to which each start and each abort is an event
+ *   c.load=once   no load: each request of the last three kinds a hundred
+ *                 times, for a kernel that refuses each request for memory once
  *   c.load=none   a process of root that may not be ended takes every frame
  *                 with pipes it fills, and then makes each call until one fails
  *                 and times that one; a request that waits is ended by SIGKILL
- *   c.time=N      seconds of the first two, 15 unless given
+ *   c.time=N      seconds of the first three, 15 unless given
  *   c.first=N     the first kind that c.load=none makes, in the order of
  *                 `other_names`, 0 unless given, for a part of it alone
  *
@@ -26,18 +34,23 @@
 #include "call.c"
 #undef main
 #include <arpa/inet.h>
+#include <net/if.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <sched.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/syscall.h>
 
 #define FRA_PRIORITY 6
 #define HELD         300 /* what a caller has of one kind before it lets go */
 
-enum { RECORD, FLOCK, TIMER, ROUTE, RULE, ADDR, HANDLE, UEVENT, OTHERS };
+#define CALLERS      9
+
+enum { RECORD, FLOCK, TIMER, ROUTE, RULE, ADDR, HANDLE, UEVENT, GENERIC, BATCH, FLOWS, OTHERS };
 static const char *other_names[OTHERS] = { "fcntl", "flock", "timer_create", "route", "rule", "address",
-                                            "open_by_handle_at", "uevent" };
+                                            "open_by_handle_at", "uevent", "generic netlink", "nftables",
+                                            "connections" };
 
 struct others {
     volatile unsigned long calls[OTHERS], failed[OTHERS], errors[OTHERS][140];
@@ -193,10 +206,162 @@ static void found_start(const char *top)
     }
 }
 
+static int gen = -1, nf = -1, families; /* the sockets, and nlctrl's families */
+static unsigned short wifi;              /* nl80211's id */
+
+/* Put a message of `type` at `at`, with four bytes that begin its body, 0 but
+ * for the first two in `lead`, and return it; attributes go after it. */
+static struct ask *put(char *at, int type, int flags, int lead)
+{
+    struct ask *a = (struct ask *)at;
+
+    memset(a, 0, sizeof(*a));
+    a->h.nlmsg_len = NLMSG_LENGTH(4);
+    a->h.nlmsg_type = (unsigned short)type;
+    a->h.nlmsg_flags = (unsigned short)(NLM_F_REQUEST | flags);
+    a->body[0] = (char)lead;
+    a->body[1] = (char)(lead >> 8);
+    return a;
+}
+
+/* Send the `len` bytes at `out` on `fd` and read all that is queued then: the
+ * messages of `type`, `*rows`, and one that ends them, an error or the end of a
+ * dump. 0, the error, 1000 more for one of the send, 3000 for an answer that is
+ * not whole or has more. */
+static int answer(int fd, const char *out, unsigned len, int type, int *rows)
+{
+    static char in[1 << 16];
+    struct nlmsghdr *h;
+    int left, ends = 0, error = 0, more = 0;
+
+    *rows = 0;
+    if (send(fd, out, len, 0) < 0) {
+        return 1000 + errno;
+    }
+    while ((left = (int)recv(fd, in, sizeof(in), MSG_DONTWAIT)) > 0) {
+        for (h = (struct nlmsghdr *)in; NLMSG_OK(h, left); h = NLMSG_NEXT(h, left)) {
+            if (h->nlmsg_type == NLMSG_ERROR || h->nlmsg_type == NLMSG_DONE) {
+                error = -*(int *)NLMSG_DATA(h);
+                ends++;
+            } else if (h->nlmsg_type == type && !ends) {
+                ++*rows;
+            } else {
+                more = 1;
+            }
+        }
+    }
+    return ends != 1 || more ? 3000 : error;
+}
+
+/* A batch of nftables with the message `type` and what `kind` puts after it. */
+static int batch(int type, int flags, int *rows)
+{
+    static char out[2048];
+    static const char counter[] = "counter";
+    struct rtattr *list, *one;
+    struct ask *a = put(out, 16, 0, 0);
+    unsigned at = a->h.nlmsg_len;
+
+    a->body[2] = 0;
+    a->body[3] = 10; /* the subsystem, in network order */
+    a = put(out + at, type, flags | NLM_F_ACK, 2 /* IPv4 */);
+    ask_attr(a, 1, "t7", 3);
+    if (type != 0xa00) {
+        ask_attr(a, type == 0xa03 ? 3 : 2, "c7", 3);
+    }
+    if (type == 0xa06) { /* a rule that counts */
+        list = (struct rtattr *)((char *)a + a->h.nlmsg_len);
+        ask_attr(a, 4 | NLA_F_NESTED, "", 0);
+        one = (struct rtattr *)((char *)a + a->h.nlmsg_len);
+        ask_attr(a, 1 | NLA_F_NESTED, "", 0);
+        ask_attr(a, 1, counter, sizeof(counter));
+        ask_attr(a, 2 | NLA_F_NESTED, "", 0);
+        list->rta_len = (unsigned short)((char *)a + a->h.nlmsg_len - (char *)list);
+        one->rta_len = (unsigned short)((char *)a + a->h.nlmsg_len - (char *)one);
+    }
+    at += a->h.nlmsg_len;
+    a = put(out + at, 17, 0, 0);
+    a->body[3] = 10;
+    return answer(nf, out, at + a->h.nlmsg_len, 0xa06, rows);
+}
+
+/* The rules there are, or -1. */
+static int rules(void)
+{
+    char out[sizeof(struct ask)];
+    int rows;
+
+    return answer(nf, out, put(out, 0xa07, NLM_F_DUMP, 2)->h.nlmsg_len, 0xa06, &rows) ? -1 : rows;
+}
+
+/* Make the request `i` of `kind`, or with `add` 0 undo the rules, all with the
+ * first: 0 or the error of `answer`. */
+static int answered(int kind, int i, int add)
+{
+    char out[sizeof(struct ask)];
+    struct ask *a;
+    int rows, rc;
+
+    if (kind == BATCH) {
+        rc = add ? batch(0xa06, NLM_F_CREATE | NLM_F_APPEND | NLM_F_ECHO, &rows) : i ? 0 : batch(0xa08, 0, &rows);
+        return !rc && add && rows != 1 ? 3000 : rc;
+    }
+    if (!add) {
+        return 0;
+    }
+    if (kind == FLOWS) {
+        return answer(nf, out, put(out, 0x101, NLM_F_DUMP, 0)->h.nlmsg_len, 0x100, &rows);
+    }
+    if (i % 2) { /* the features of nl80211, an answer and its acknowledgement */
+        rc = answer(gen, out, put(out, wifi, NLM_F_ACK, 95)->h.nlmsg_len, wifi, &rows);
+        return !rc && rows != 1 ? 3000 : rc;
+    }
+    a = put(out, 16, NLM_F_DUMP, 3); /* CTRL_CMD_GETFAMILY */
+    rc = answer(gen, out, a->h.nlmsg_len, 16, &rows);
+    families = rows > families ? rows : families;
+    return !rc && rows != families ? 3000 : rc;
+}
+
+/* Open the sockets, find nl80211, make a table and a chain, and send datagrams
+ * to forty ports for the connection table. */
+static void requests_start(void)
+{
+    char out[sizeof(struct ask)], in[8192], *found;
+    struct sockaddr_in to = { AF_INET };
+    struct ask *a = put(out, 16, 0, 3);
+    int i, tries, rows, fd = socket(AF_INET, SOCK_DGRAM, 0);
+
+    gen = socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC);
+    nf = socket(AF_NETLINK, SOCK_RAW, NETLINK_NETFILTER);
+    ask_attr(a, 2, "nl80211", 8);
+    for (i = 0; !wifi && i < 100; i++) { /* a kernel that does not wait has more than one try */
+        send(gen, out, a->h.nlmsg_len, 0);
+        found = recv(gen, in, sizeof(in), 0) > 0 ? in + NLMSG_LENGTH(4) : NULL;
+        if (found && ((struct nlmsghdr *)in)->nlmsg_type == 16) {
+            wifi = *(unsigned short *)(found + 4); /* its id is the first attribute */
+        }
+    }
+    while (recv(gen, in, sizeof(in), MSG_DONTWAIT) > 0) {
+    }
+    for (i = tries = 0; tries < 100 && (tries == 0 || i); tries++) {
+        i = batch(0xa00, NLM_F_CREATE, &rows);
+        i = i ? i : batch(0xa03, NLM_F_CREATE, &rows);
+    }
+    if (!wifi || i) {
+        printf("OTHER no family or chain: %u, %d\n", wifi, i);
+    }
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    for (i = 0; i < 40; i++) {
+        to.sin_port = htons((unsigned short)(20000 + i));
+        sendto(fd, "x", 1, 0, (struct sockaddr *)&to, sizeof(to));
+    }
+    close(fd);
+}
+
 /* Whether `kind` takes any number, and not one below HELD alone. */
 static int any_number(int kind)
 {
-    return kind == RECORD || (kind >= ROUTE && kind <= ADDR);
+    return kind == RECORD || (kind >= ROUTE && kind <= ADDR) || kind == BATCH;
 }
 
 /* Take the `i`th of `kind`, or with `add` 0 let it go: 0 or its error. */
@@ -225,6 +390,10 @@ static int other(int kind, int i, int add)
         return held_open[i] < 0 ? errno : 0;
     case UEVENT:
         return add && write(uevent_fd, "change", 6) != 6 ? errno : 0;
+    case GENERIC:
+    case BATCH:
+    case FLOWS:
+        return answered(kind, i, add);
     default:
         return net_one(kind, i, add);
     }
@@ -313,6 +482,7 @@ static void filler(void)
  * sends that failed. */
 struct heard {
     volatile unsigned long read, missed, sent, unsent;
+    volatile int stop; /* the sender has sent enough */
 };
 static struct heard *heard;
 
@@ -323,16 +493,19 @@ static void listener(struct heard *h, int protocol, unsigned groups)
 {
     static char got[1 << 16];
     struct sockaddr_nl at = { AF_NETLINK, 0, 0, groups };
-    int room = 8 << 20, fd = socket(AF_NETLINK, SOCK_RAW, protocol);
+    int i, room = 8 << 20, fd = socket(AF_NETLINK, SOCK_RAW, protocol);
 
     if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &room, sizeof(room)) != 0 ||
         bind(fd, (struct sockaddr *)&at, sizeof(at)) != 0) {
         perror("OTHER listener");
     }
+    for (i = 1; protocol == NETLINK_GENERIC && i < 60; i++) { /* those there are, the scans' among them */
+        setsockopt(fd, 270 /* SOL_NETLINK */, NETLINK_ADD_MEMBERSHIP, &i, sizeof(i));
+    }
     mlockall(MCL_CURRENT);
     for (;;) {
         if (recv(fd, got, sizeof(got), MSG_DONTWAIT) >= 0) {
-            h->read++;
+            h->read += protocol != NETLINK_GENERIC || (got[16] >= 33 && got[16] <= 35); /* of a scan */
         } else if (errno == EAGAIN) {
             usleep(50000);
         } else {
@@ -361,6 +534,95 @@ static void event_sender(struct heard *h)
     }
 }
 
+/* Send the nl80211 command `cmd` for the interface `index`, or for none with
+ * 0: 0 or its error. */
+static int wifi_ask(int cmd, int index)
+{
+    char out[sizeof(struct ask)];
+    struct ask *a = put(out, wifi, NLM_F_ACK, cmd);
+    int rows;
+
+    if (index) {
+        ask_attr(a, 3, &index, 4);
+    }
+    return answer(gen, out, a->h.nlmsg_len, wifi, &rows);
+}
+
+/* Make a software radio and bring its interface up: its index. */
+static int radio(void)
+{
+    struct ifreq r;
+    int fd = open("/dev/wsim", O_RDWR | O_NONBLOCK), s = socket(AF_INET, SOCK_DGRAM, 0);
+
+    memset(&r, 0, sizeof(r));
+    strcpy(r.ifr_name, "wlan0");
+    r.ifr_flags = IFF_UP;
+    if (fd < 0 || ioctl(s, SIOCSIFFLAGS, &r) != 0 || ioctl(s, SIOCGIFINDEX, &r) != 0) {
+        perror("OTHER radio");
+        return 0;
+    }
+    close(s);
+    return r.ifr_ifindex;
+}
+
+/* Start a scan and abort it until told to stop. Its start and its end, by the
+ * abort or by itself, are an event each. */
+static void scans(struct heard *h)
+{
+    struct timespec gap = { 0, 1000000 };
+    int index = radio(), rc;
+
+    requests_start();
+    mlockall(MCL_CURRENT);
+    while (!h->stop) {
+        rc = wifi_ask(33, index); /* TRIGGER_SCAN */
+        h->sent += rc ? 0 : 2;
+        h->unsent += rc == ENOMEM || rc == 1000 + ENOMEM;
+        nanosleep(&gap, NULL);
+        rc = wifi_ask(114, index); /* ABORT_SCAN */
+        h->unsent += rc == ENOMEM || rc == 1000 + ENOMEM;
+        nanosleep(&gap, NULL);
+    }
+    while (wifi_ask(114, index) == ENOMEM) {
+    }
+    h->stop = 2;
+    for (;;) {
+        pause();
+    }
+}
+
+/* Each request of the last three kinds a hundred times, by a process that is
+ * not the first, and what its answers said. */
+static void other_once(void)
+{
+    int k, i, rc, bad, last;
+    pid_t pid = fork();
+
+    if (pid != 0) {
+        waitpid(pid, &rc, 0);
+        printf("OTHER ended with %#x\n", rc);
+        return;
+    }
+    requests_start();
+    for (k = GENERIC; k < OTHERS; k++) {
+        for (i = bad = last = 0; i < 100; i++) {
+            rc = other(k, i, 1);
+            bad += rc != 0;
+            last = rc ? rc : last;
+        }
+        printf("OTHER %s: %d of 100 failed%s%s\n", other_names[k], bad, bad ? ", the last with " : "",
+               bad ? last >= 3000 ? "an answer that is not whole" : strerror(last % 1000) : "");
+        if (k == BATCH) {
+            for (rc = 100 - bad, i = -1, last = 0; i < 0 && last < 100; last++) {
+                i = rules();
+            }
+            printf("OTHER rules: %d there, %d answered for\n", i, rc);
+        }
+    }
+    fflush(stdout);
+    _exit(0);
+}
+
 static void other_burst(int seconds, int hear)
 {
     pid_t pids[16];
@@ -368,12 +630,20 @@ static void other_burst(int seconds, int hear)
     int i, k, e, n = 0;
 
     fill(field("/proc/meminfo", "MemTotal"));
-    for (i = 0; !hear && i < 7; i++) { /* root's locks, timers and requests, the user's, and root's files */
+    for (i = 0; !hear && i < CALLERS; i++) { /* root's locks, timers and requests, the user's, root's files,
+                                              * and the last three kinds, root's and the user's */
         pids[n] = fork();
         if (pids[n++] == 0) {
             if (i == 6) {
                 found_start("/tmp/mnt");
                 other_caller(&counts[i], HANDLE, UEVENT);
+            }
+            if (i > 6) {
+                if (i == 8) {
+                    user_start();
+                }
+                requests_start();
+                other_caller(&counts[i], GENERIC, FLOWS);
             }
             files();
             if (i >= 3) {
@@ -390,6 +660,16 @@ static void other_burst(int seconds, int hear)
     for (i = 0; hear && i < 4; i++) {
         pids[n] = fork();
         if (pids[n++] == 0) {
+            if (hear == 2) {
+                if (i == 0) {
+                    listener(&heard[0], NETLINK_GENERIC, 0);
+                }
+                usleep(200000);
+                if (i == 1) {
+                    scans(&heard[0]);
+                }
+                pause();
+            }
             if (i == 0) { /* the group of IPv4's rules */
                 listener(&heard[0], NETLINK_ROUTE, 1u << 7);
             } else if (i == 1) {
@@ -414,6 +694,12 @@ static void other_burst(int seconds, int hear)
         usleep(50000);
         fill(8192);
     }
+    if (hear == 2) { /* let the listener read all it is sent */
+        for (heard->stop = 1; heard->stop == 1;) {
+            usleep(10000);
+        }
+        usleep(500000);
+    }
     for (i = 0; i < n; i++) {
         if (waitpid(pids[i], NULL, WNOHANG) != 0) {
             printf("OTHER process %d ended\n", i);
@@ -422,11 +708,11 @@ static void other_burst(int seconds, int hear)
         waitpid(pids[i], NULL, 0);
     }
     for (k = 0; k < OTHERS; k++) {
-        for (i = 0; i < 7; i++) {
+        for (i = 0; i < CALLERS; i++) {
             if (counts[i].calls[k] == 0) {
                 continue;
             }
-            printf("OTHER %s %s: %lu calls, %lu failed", i < 3 || i == 6 ? "root" : "user", other_names[k],
+            printf("OTHER %s %s: %lu calls, %lu failed", i < 3 || i == 6 || i == 7 ? "root" : "user", other_names[k],
                    counts[i].calls[k], counts[i].failed[k]);
             for (e = 0; e < 140; e++) {
                 if (counts[i].errors[k][e]) {
@@ -439,7 +725,10 @@ static void other_burst(int seconds, int hear)
             printf(", longest %.2f s\n", counts[i].worst);
         }
     }
-    if (hear) {
+    if (hear == 2) {
+        printf("OTHER events of scans: %lu made, %lu read, ENOBUFS %lu; %lu requests refused memory\n",
+               heard[0].sent, heard[0].read, heard[0].missed, heard[0].unsent);
+    } else if (hear) {
         printf("OTHER notices of rules: %lu read, ENOBUFS %lu\n", heard[0].read, heard[0].missed);
         printf("OTHER events to a monitor: %lu sent, %lu failed, %lu read, ENOBUFS %lu\n",
                heard[1].sent, heard[1].unsent, heard[1].read, heard[1].missed);
@@ -472,6 +761,7 @@ static void other_none(void)
         files();
         net_start();
         found_start("/tmp/shm");
+        requests_start();
         for (k = 0; k < OTHERS; k++) {
             other(k, 0, 1);
             other(k, 0, 0);
@@ -529,6 +819,7 @@ static void other_none(void)
     files();
     net_start();
     found_start("/tmp/shm");
+    requests_start();
     for (k = 0; k < OTHERS; k++) {
         for (i = 0, error = 0; i < 70 && !error; i++) {
             t = now();
@@ -562,8 +853,10 @@ int main(void)
     }
     if (strstr(cmd, "c.load=none")) {
         other_none();
+    } else if (strstr(cmd, "c.load=once")) {
+        other_once();
     } else {
-        other_burst(option("c.time=", 15), strstr(cmd, "c.load=heard") != NULL);
+        other_burst(option("c.time=", 15), strstr(cmd, "c.load=heard") ? 1 : strstr(cmd, "c.load=scan") ? 2 : 0);
     }
     printf("OTHER end\n");
     fflush(stdout);
