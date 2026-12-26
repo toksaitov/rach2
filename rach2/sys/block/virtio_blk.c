@@ -165,11 +165,12 @@ struct vblk_queue {
 /**
  * A virtio block device and the disk it is. `lock`, taken with interrupts
  * off inside a queue's lock or alone, covers `wseq`, the disk's
- * `unflushed`, `pollers`, the capacity and `disk`; `dead` and `closed` are
- * set once, under it, and read anywhere. `dev` is the transport's record
- * until the removal lets it go: a caller reaches it under a queue's lock
- * with the disk not dead, or counted in `pollers`, which the removal waits
- * for. The record is never freed: a disk that has gone keeps answering EIO
+ * `unflushed`, `pollers`, the capacity and `disk`; `dead`, `halted` and
+ * `closed` are set once, under it, and read anywhere. `dev` is the
+ * transport's record until the removal lets it go: a caller reaches it under
+ * a queue's lock with the disk not dead, or counted in `pollers`, which the
+ * removal waits for. The record is never freed: a disk that has gone keeps
+ * answering EIO
  * to whatever still names it, and the record serves a new device once
  * nothing holds the disk. `used`, `up` and `gone` change under `vblk_mutex`,
  * as does whose record it is.
@@ -184,6 +185,8 @@ struct vblk {
     int started;   /* on its interrupts */
     int gone;      /* removed from the transport */
     volatile int dead;
+    volatile int halted;       /* the device was stopped and every command it
+                                * had is answered (`vblk_halt`) */
     volatile int closed;       /* shutting down: no new command is taken */
     volatile int config_dirty; /* the configuration changed, and its read
                                 * waits for a thread (`vblk_work`) */
@@ -1205,7 +1208,8 @@ static int vblk_mark_dead(struct vblk *vb)
  * when the reset does not end (`virtio_halt`), so that it writes into no
  * buffer it was given again; then answer every request in a slot or
  * waiting with EIO and mark every polled command done, whose caller frees
- * its slot. Returns `virtio_halt`'s result, and counts in `*lost`, when it
+ * its slot. `vb` is `halted` then, which a shutdown waits for on another
+ * processor. Returns `virtio_halt`'s result, and counts in `*lost`, when it
  * is not NULL, the commands the device had not answered.
  */
 static int vblk_halt(struct vblk *vb, int *lost)
@@ -1238,6 +1242,9 @@ static int vblk_halt(struct vblk *vb, int *lost)
         vblk_start_next(q);
         spin_unlock_irqrestore(&q->lock, flags);
     }
+    flags = spin_lock_irqsave(&vb->lock);
+    vb->halted = 1;
+    spin_unlock_irqrestore(&vb->lock, flags);
     if (lost) {
         *lost = n;
     }
@@ -1426,10 +1433,34 @@ void virtio_blk_park(void)
 }
 
 /**
+ * Wait until `vb`, which another caller took out of use, is `halted`: that
+ * caller may be stopping the device on another processor, which the machine's
+ * stop would halt in the middle of it, with a device that still reaches memory
+ * when its reset does not end. A reset ends or is given up within 100 ms. A
+ * caller that does not get there in five seconds was switched away from for
+ * good, and the device is stopped here in its place.
+ */
+static void vblk_halt_wait(struct vblk *vb)
+{
+    uint32_t steps = VBLK_CMD_STEPS_MASKED;
+
+    while (!vb->halted && --steps != 0) {
+        vblk_poll_step();
+    }
+    if (!vb->halted) {
+        klog(KLOG_WARN, "virtio-blk", "%s: shutdown: its reset was left unfinished; reset again",
+             vb->name);
+        (void)vblk_halt(vb, 0);
+    }
+}
+
+/**
  * Stop `vb`'s device for the machine's stop. New commands are refused, the
  * commands the device has and the requests that wait are finished, a write
  * with its flush, a cache still marked unflushed is flushed, and the
- * device is reset (`vblk_halt`), with a record of what the reset found.
+ * device is reset (`vblk_halt`), with a record of what the reset found. A
+ * disk already out of use is left once its device is stopped
+ * (`vblk_halt_wait`).
  * The wait for the device is bounded as a polled command's is, so that a
  * device that never answers cannot keep the machine up.
  */
@@ -1441,6 +1472,7 @@ static void vblk_shutdown_one(struct vblk *vb)
     flags = spin_lock_irqsave(&vb->lock);
     if (vb->dead || vb->closed) {
         spin_unlock_irqrestore(&vb->lock, flags);
+        vblk_halt_wait(vb);
         return;
     }
     vb->closed = 1;
@@ -1471,7 +1503,8 @@ static void vblk_shutdown_one(struct vblk *vb)
     }
     vblk_poller_out(vb);
     if (!vblk_mark_dead(vb)) {
-        return; /* a command went unanswered, and the disk was reset for it */
+        vblk_halt_wait(vb); /* a command went unanswered, and the disk is reset for it */
+        return;
     }
     rc = vblk_halt(vb, &lost);
     if (rc == 0 && lost == 0) {

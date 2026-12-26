@@ -1779,6 +1779,81 @@ static void shutdown(void)
           "and the other disk is reset as well");
 }
 
+/** The other processor of `shutdown_beside_kill`, which has taken disk 0 out of
+ * use: it has the device stopped at the hundredth step of the shutdown. */
+static void other_halts(void)
+{
+    if (delays == 100) {
+        other_halted = 1;
+        (void)vblk_halt(&vblks[0], 0);
+    }
+}
+
+/** The same processor, which takes the disk out of use only at the shutdown's
+ * tenth step, in its wait for the commands under way. */
+static void other_kills(void)
+{
+    if (delays == 10) {
+        (void)vblk_mark_dead(&vblks[0]);
+    }
+    other_halts();
+}
+
+/**
+ * The machine's stop beside a caller on another processor that takes the disk
+ * out of use: the shutdown returns only once that caller has stopped the
+ * device, whether it began before the shutdown or in its wait, and stops the
+ * device itself when that caller never does. A disk stopped long before is not
+ * waited for.
+ */
+static void shutdown_beside_kill(void)
+{
+    static uint8_t buf[512];
+    static struct block_request r;
+    struct model *m = &models[0];
+    int late, resets;
+
+    for (late = 0; late < 2; late++) {
+        model_reset(1);
+        (void)virtio_blk_init();
+        virtio_blk_start();
+        m->hold = 1;
+        request_init(&r, 1, 0, 1, buf, 0);
+        (void)disk0()->submit(disk0(), &r);
+        if (!late) {
+            (void)vblk_mark_dead(&vblks[0]);
+        }
+        other_halted = 0;
+        delays = 0;
+        delay_hook = late ? other_kills : other_halts;
+        resets = m->resets;
+        virtio_blk_shutdown();
+        delay_hook = 0;
+        check(other_halted && delays >= 100 && m->status == 0 && r.state == 1 && r.status == -EIO,
+              late ? "a kill in the shutdown's wait has stopped the device when it returns"
+                   : "a kill begun before the shutdown has stopped the device when it returns");
+        check(m->resets == resets + 1, "which the shutdown did not reset again");
+    }
+    delays = 0;
+    virtio_blk_shutdown();
+    check(delays == 0, "a disk whose device is stopped is not waited for");
+
+    model_reset(1);
+    (void)virtio_blk_init();
+    virtio_blk_start();
+    m->hold = 1;
+    request_init(&r, 1, 0, 1, buf, 0);
+    (void)disk0()->submit(disk0(), &r);
+    (void)vblk_mark_dead(&vblks[0]);
+    delays = 0;
+    resets = m->resets;
+    virtio_blk_shutdown();
+    check(delays >= VBLK_CMD_STEPS_MASKED - 1 && m->resets == resets + 1 && m->status == 0 &&
+              r.state == 1 && r.status == -EIO,
+          "a kill that never ends is waited for, and the shutdown then stops the device");
+    check(logged("virtio0: shutdown: its reset was left unfinished"), "which the log records");
+}
+
 /**
  * A polled disk with a cache, of a transport with no interrupt or under
  * rach2.vblkpoll, has a flush, so that `block_flush` reaches the device
@@ -2066,6 +2141,7 @@ int main(void)
     late_bind();
     size_max();
     shutdown();
+    shutdown_beside_kill();
     polled_flush();
     failed_writes();
     whole_sizes();
