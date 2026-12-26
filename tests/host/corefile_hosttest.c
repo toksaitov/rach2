@@ -875,6 +875,13 @@ int vfs_node_err_check(struct vfs_mount *mnt, void *node, uint64_t ino, uint32_t
     return vfs_ino_err_check(mnt, ino, seen);
 }
 
+/** No write of the model type waits for a disk. */
+int vfs_write_waits(const struct vfs_mount *mnt)
+{
+    (void)mnt;
+    return 0;
+}
+
 /** The model type counts no calls in progress. */
 void vfs_leave(struct vfs_mount *mnt)
 {
