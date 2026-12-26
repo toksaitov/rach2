@@ -12,7 +12,7 @@ On ext4 nearly every cut after the first writes was such a state, and on ext2 an
 
 A run that finds the entry at its size has `e2fsck -fn` write its log of problems, which gives each a code and an inode. When all of them are of the kinds above, `growroot` runs `e2fsck -f -y` in place of `-p` and goes on. Any other problem ends the run as before, and so does one on the run that changes the entry, since that volume was not grown yet.
 
-`e2fsck -fn` named a wrong resize inode and ended with 0, and it started over without end on a group whose descriptor names no bitmap; `vendor/e2fsprogs/patches/read-only-check.patch` repairs both ([upstream.md](upstream.md#e2fsck--n-ends-with-status-0-on-a-resize-inode-it-found-not-valid)).
+`e2fsck -fn` named a wrong resize inode, or a wrong checksum of a descriptor, and ended with 0, and it started over without end on a group whose descriptor names no bitmap; `vendor/e2fsprogs/patches/read-only-check.patch` repairs both ([upstream.md](upstream.md#e2fsck--n-ends-with-status-0-on-a-resize-inode-it-found-not-valid)).
 
 ## What ran
 

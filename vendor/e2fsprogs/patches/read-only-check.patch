@@ -2,10 +2,12 @@ e2fsck -n: what it found and left, and tables that it may not move.
 
 The passes begin with the volume marked valid, and an answer of "no" takes
 the mark away, by which the end says that errors are left. The mark was made
-after the look at the resize inode, so that `e2fsck -fn` asked whether to
-make a wrong one again, answered "no" itself and ended with status 0. The
-mark is made before that look now, and after the superblock's checks, which
-take it away to ask for a full check.
+after the looks at the group descriptors and at the resize inode, so that
+`e2fsck -fn` named a wrong checksum of a descriptor or a wrong resize inode,
+answered "no" itself and ended with status 0. The mark is made between the
+two now, and not when a "no" left a problem of the first. The first also
+takes it away for a wrong count alone, to ask for a full check, and that
+goes on as before.
 
 A group whose descriptor names no block for its bitmaps or its inodes gets
 new ones at the end of pass 1, and the check starts over. With -n nothing of
@@ -13,6 +15,16 @@ that reaches the disk, so the check met the same group and started over
 without end. It goes on with -n now, and ends where it would read the
 bitmaps, with "illegal bitmap block(s)" and status 12.
 
+--- a/e2fsck/e2fsck.h
++++ b/e2fsck/e2fsck.h
+@@ -210,6 +210,7 @@
+ #define E2F_FLAG_TIME_INSANE	0x2000 /* Time is insane */
+ #define E2F_FLAG_PROBLEMS_FIXED	0x4000 /* At least one problem was fixed */
+ #define E2F_FLAG_ALLOC_OK	0x8000 /* Can we allocate blocks? */
++#define E2F_FLAG_PROBLEM_LEFT	0x10000 /* A "no" left a problem as it was */
+ 
+ #define E2F_RESET_FLAGS (E2F_FLAG_TIME_INSANE | E2F_FLAG_PROBLEMS_FIXED)
+ 
 --- a/e2fsck/pass1.c
 +++ b/e2fsck/pass1.c
 @@ -2112,7 +2112,7 @@
@@ -24,21 +36,42 @@ bitmaps, with "illegal bitmap block(s)" and status 12.
  		handle_fs_bad_blocks(ctx);
  
  	/* We don't need the block_ea_map any more */
+--- a/e2fsck/problem.c
++++ b/e2fsck/problem.c
+@@ -2650,8 +2650,10 @@
+ 		} else
+ 			answer = ask(ctx, (ptr->prompt == PROMPT_NULL) ? "" :
+ 				     _(prompt[(int) ptr->prompt]), def_yn);
+-		if (!answer && !(ptr->flags & PR_NO_OK))
++		if (!answer && !(ptr->flags & PR_NO_OK)) {
+ 			ext2fs_unmark_valid(fs);
++			ctx->flags |= E2F_FLAG_PROBLEM_LEFT;
++		}
+ 
+ 		if (print_answer) {
+ 			if (!suppress)
 --- a/e2fsck/unix.c
 +++ b/e2fsck/unix.c
-@@ -2014,6 +2014,11 @@
+@@ -2010,10 +2010,18 @@
+ 	if (ctx->superblock)
+ 		set_latch_flags(PR_LATCH_RELOC, PRL_LATCHED, 0);
+ 	ext2fs_mark_valid(fs);
++	ctx->flags &= ~E2F_FLAG_PROBLEM_LEFT;
+ 	check_super_block(ctx);
  	if (ctx->flags & E2F_FLAG_SIGNAL_MASK)
  		fatal_error(ctx, 0);
  	check_if_skip(ctx);
 +
 +	/*
-+	 * Mark the system as valid, 'til proven otherwise
++	 * Mark the system as valid, 'til proven otherwise, unless
++	 * check_super_block() found a problem that was left as it was
 +	 */
-+	ext2fs_mark_valid(fs);
++	if (!(ctx->flags & E2F_FLAG_PROBLEM_LEFT))
++		ext2fs_mark_valid(fs);
  	check_resize_inode(ctx);
  	if (bad_blocks_file)
  		read_bad_blocks_file(ctx, bad_blocks_file, replace_bad_blocks);
-@@ -2022,11 +2027,6 @@
+@@ -2022,11 +2030,6 @@
  	if (ctx->flags & E2F_FLAG_SIGNAL_MASK)
  		fatal_error(ctx, 0);
  
@@ -52,7 +85,7 @@ bitmaps, with "illegal bitmap block(s)" and status 12.
  		log_out(ctx, _("%s: %s while reading bad blocks inode\n"),
 --- a/tests/f_resize_inode_no/expect
 +++ b/tests/f_resize_inode_no/expect
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,55 @@
 +e2fsck -fn
 +Resize inode not valid.  Recreate? no
 +
@@ -94,13 +127,27 @@ bitmaps, with "illegal bitmap block(s)" and status 12.
 +Exit status is 0
 +e2fsck -fn, lost descriptors
 +0
++e2fsck -fn, wrong checksum
++One or more block group descriptor checksums are invalid.  Fix? no
++
++Group descriptor 0 checksum is 0x0000, should be 0x3e20.  IGNORED.
++Pass 1: Checking inodes, blocks, and sizes
++Pass 2: Checking directory structure
++Pass 3: Checking directory connectivity
++Pass 4: Checking reference counts
++Pass 5: Checking group summary information
++
++test_filesys: ********** WARNING: Filesystem still has errors **********
++
++test_filesys: 11/8192 files (9.1% non-contiguous), 1547/8192 blocks
++Exit status is 4
 --- a/tests/f_resize_inode_no/name
 +++ b/tests/f_resize_inode_no/name
 @@ -0,0 +1 @@
-+e2fsck -n leaves a resize inode and lost descriptors, and says so
++e2fsck -n leaves wrong descriptors and a wrong resize inode, and says so
 --- a/tests/f_resize_inode_no/script
 +++ b/tests/f_resize_inode_no/script
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,50 @@
 +if ! test -x $DEBUGFS_EXE; then
 +	echo "$test_name: $test_description: skipped (no debugfs)"
 +	return 0
@@ -131,6 +178,15 @@ bitmaps, with "illegal bitmap block(s)" and status 12.
 +echo "e2fsck -fn, lost descriptors" >> $OUT.new
 +$FSCK -fn -N test_filesys $TMPFILE 2>&1 | head -1000 | \
 +	grep -c "^Restarting" >> $OUT.new
++
++# A descriptor whose checksum is wrong, which is found before the passes.
++rm -f $TMPFILE
++dd if=/dev/zero of=$TMPFILE bs=1k count=0 seek=32768 > /dev/null 2>&1
++$MKE2FS -Fq -t ext4 -b 4096 -O ^metadata_csum,^64bit,uninit_bg -U 1b70f75c-7193-4c1e-9d0a-5e2f5c6b1a02 $TMPFILE > /dev/null 2>&1
++printf '\0\0' | dd of=$TMPFILE bs=1 seek=4126 conv=notrunc > /dev/null 2>&1
++echo "e2fsck -fn, wrong checksum" >> $OUT.new
++$FSCK -fn -N test_filesys $TMPFILE >> $OUT.new 2>&1
++echo "Exit status is $?" >> $OUT.new
 +
 +sed -f $cmd_dir/filter.sed $OUT.new > $OUT
 +rm -f $TMPFILE $OUT.new
