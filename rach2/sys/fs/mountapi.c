@@ -482,7 +482,8 @@ static int config_create(struct fs_context *fc)
 }
 
 /** FSCONFIG_CMD_RECONFIGURE: change the file system as the context says. One
- * that was picked needs the privilege a remount does. */
+ * that was picked needs the privilege a remount does. A change that memory was
+ * short for leaves the context as it was, as `config_create` does. */
 static int config_change(struct fs_context *fc)
 {
     int rc;
@@ -495,7 +496,7 @@ static int config_change(struct fs_context *fc)
     }
     rc = vfs_fs_reconfigure(fc->base, fc->flags, fc->mask, fc->options);
     if (rc != 0) {
-        fc->phase = FS_FAILED;
+        fc->phase = rc == -ENOMEM ? FS_RECONF_PARAMS : FS_FAILED;
         return rc;
     }
     context_clean(fc, FS_AWAITING_RECONF);
