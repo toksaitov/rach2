@@ -59,16 +59,16 @@ That is what Linux has from the folio's lock and the invalidate lock together. O
    * Otherwise the page joins the table and the cache. Whether as the cache's frame or as a copy is decided only now.
 5. After two marked reads it reads under the lock, as today, so that a program that writes the page all the time cannot hold the fault up forever. The page's blocks are then in memory as a rule. It does so as well when it has a frame and no temporary mapping of it: on i686 each read under way holds one of a fixed number, and under the lock there is one read of the file at a time.
 
-**The window** (`disk_run_fetch`, #7192, in the same release). With the design above alone a page was still read by itself, through the disk's buffers, whenever the cache got no frame or a writable shared mapping existed. The fault now reads the absent pages round its own too, each into a frame of its own:
+**The run** (`disk_run_fetch`, #7192, in the same release). With the design above alone a page was still read by itself, through the disk's buffers, whenever the cache got no frame or a writable shared mapping existed. The fault now reads the absent pages round its own too, each into a frame of its own:
 
 * From 16 pages before the fault's page, 32 in all, up to the first page that is in memory or being read. After 100 misses in excess of the hits, the page alone, as with the cache's window.
 * The note covers the run and has a mark for each page, so a write of one page costs that page alone. Pages that are marked, failed or brought by another fault meanwhile are left out. When the fault's own page is among them, steps 2 to 5 read it by itself.
 * The frames are taken down to 32 below the min watermark, first for the pages behind the fault's. The next fault finds the free count short and reclaims before it holds any lock.
 * `read_frames` starts the transfers under the file system's own lock and returns, and the fault waits for them with no lock at all.
 * The bytes past the end that the file had as the read began are cleared before the page joins. A file that grew has zeros there, or a write that marked the page.
-* While the free count is under the high watermark, the cache is not asked first. It would give the run a few of its oldest frames, and the rest would be read page by page.
+* While the free count was under the high watermark, the cache was not asked first, since it gave a few of its oldest frames and the rest was read page by page. #7202 changed that: the cache now gives a fault's window frames down to the same 32 below the min watermark, and the run is left to a file stored into and to a page the cache did not bring. [The next window](#the-next-window) says why.
 
-**The blocks that say where the file lies** went from memory at each batch of reclaim, once the window was in. Without swap kswapd asked the buffer cache for the whole batch before anything else. Each window then waited for those blocks to be read again, under the file's lock; reclaim found the lock held at 97 to 99 of 100 looks, got nothing and took the blocks again. With four readers at 128 MB that made the window slower than no window. Each cache is now asked for its part by its size, as with swap (`sources_round`, `pressure.c`), and only a round of direct reclaim that found nothing asks them for all.
+**The blocks that say where the file lies** went from memory at each batch of reclaim, once the run was in. Without swap kswapd asked the buffer cache for the whole batch before anything else. Each run then waited for those blocks to be read again, under the file's lock; reclaim found the lock held at 97 to 99 of 100 looks, got nothing and took the blocks again. With four readers at 128 MB that made the run slower than none. Each cache is now asked for its part by its size, as with swap (`sources_round`, `pressure.c`), and only a round of direct reclaim that found nothing asks them for all.
 
 **Who marks,** always under the file's lock:
 
@@ -108,10 +108,64 @@ A file that grows needs no mark: a page under way has no stores of a mapping, an
 | **A device that is gone** | The read fails with EIO |
 | **SIGKILL** | The read and the wait go to their end, as Linux's read does; both end with the disk's answer |
 
+## The next window
+
+#7202, the second line that #7192 left. Until then a fault waited for its whole window, and the next one was asked for only by the fault that found nothing in memory.
+
+**What the measurement showed.** The old kernel had no request at the disk for 77% of a run of one reader. Its 9,600 requests had 19 pages each. Linux made 7,700 of 198 pages, since it takes a window of 8 MiB on a disk that says it rotates and names no best size (`optimal_io_size`), as QEMU's do. That window is most of the four to five times in the last table of [What ran](#what-ran). On an SSD, as in the LENOVO, Linux's window is 128 KiB like ours, and with that Linux is some 1.3 times the old kernel. The rest was in three places: the wait for each window, the file's lock, which reclaim found held in 60 to 92% of its tries, and the flushes of other processors' translations.
+
+**The mark** (`disk_window`, `disk_read_ahead`). A window has a mark on one of its pages, a bit of the page's record in the file cache. The fault that comes to that page takes the mark away and starts the next window without a wait, as `do_async_mmap_readahead` does.
+
+* A miss reads the 32 pages round it, marked at the first page of the last quarter. A window the mark starts is the next 32 pages from the first one missing, marked there, so one request is always a whole window ahead.
+* A window round a miss ends at the first page in memory on either side. Linux goes on past such pages. At random most of a file is in memory, and with the longer window such a reader got a quarter fewer pages.
+* A window ahead does go over up to four pages in memory between two that are missing, with one request and one frame for the bytes nobody needs. Reclaim leaves such holes, and a request costs more than a few pages.
+* A marked page is never mapped round another's fault. Its own fault has to come.
+* A file that has missed often is read a page at a time, as before. `MADV_RANDOM` reads the page alone and starts nothing, `MADV_SEQUENTIAL` reads 32 pages from the fault on, and a program's text has a window without a mark, all as on Linux. The two advices were accepted and forgotten before. `smaps` now shows them as `rr` and `sr`.
+* While a fault that a group's `memory.max` refused waits for its frame, its thread reads pages alone and starts no window ([the controllers' Readme](../../rach2/sys/proc/controllers/Readme.md)).
+
+**Short memory.** The window takes frames down to 32 below the min watermark, like the run before it. With the read's rule, the high watermark, it got no frame as long as kswapd worked, which is all the time for a file larger than memory.
+
+**The file's lock.** Reclaim only tries the lock, since it may not sleep there. Several readers hold it most of the time, each for a moment, and a page that reclaim leaves for that goes back to the young end of its list. It then stays as a hole in what the next pass has to read. Reclaim now waits up to 20 us for the lock (`dshare_try`), and after a wait in vain not again until it has found the lock free at once. A page it takes also leaves the file cache in the same step (`disk_give`), where the frame came back only when the cache's own list came to it.
+
+**The flushes.** With four readers and little memory, 60 to 80% of all four processors went into `smp_tlb_shootdown_spaces` on a busy host. Each batch of 32 pages that a processor reclaims ends with a flush on the others, and one lock covered each flush from the request to the last answer. Linux has no such lock. Each processor now counts the full flushes asked of it and those it has answered. A sender adds one, sends an interrupt only when no answer is outstanding, and waits for its own number. One flush answers all who asked before it.
+
+**The races** of a window that nobody waits for:
+
+| Meanwhile | What happens |
+|---|---|
+| **A write or a cut** of a page being read ahead | It drops the page from the cache, and the read's end finds no page of that frame there and changes nothing. A window whose pages join the cache only after the change is refused by the file's count of changes |
+| **A fault** of a page being read ahead | It finds the page locked in the cache, waits for that page alone and is minor |
+| **Two faults** of the marked page | One takes the mark, under the cache's lock. The other finds none |
+| **A read that fails** | Its pages leave the cache. The fault that comes to one reads it itself and gets the error |
+| **Reclaim** of a page read ahead and not yet used | It may go, as any page of the cache. The fault then misses |
+| **A first writable shared mapping** | It drops the cache's pages of the file. No window ahead is started from then on |
+| **The last mapping's end, an unmount** | The fault that starts the window holds the mapping until every request is with the disk. After that a request names no mapping and has a reference to each of its frames, as one of read(2)'s windows |
+| **A flush asked during another's answer** | The processor reads the count again after a full barrier, and flushes again |
+
+**In figures,** pages a second, on 2026-12-26. The guests ran one at a time in turns, on disks in the host's memory. 5e2620cc1e is the milestone without #7202. Linux 6.18.67 has 22 MB more, and takes a window of 128 KiB on an SSD and of 8 MiB on these disks.
+
+| Guest | 5e2620cc1e | a533680600 | Linux, 128 KiB | Linux, 8 MiB |
+|---|---|---|---|---|
+| one reader, 128 MB, 2 processors, AHCI | 132,000; 143,000 | 157,000; 160,000 | 169,000 | 375,000 |
+| the same, virtio | 191,000 | 258,000 | 251,000 | 389,000; 427,000 |
+| the same, virtio, ext4 | 167,000; 183,000 | 253,000; 213,000 | 344,000; 276,000 | |
+| the same, virtio, i686 | 123,000; 168,000 | 219,000; 247,000 | | |
+| the same, virtio, through a writable descriptor | 168,000; 213,000 | 199,000; 200,000 | 308,000; 311,000 | |
+| the same, virtio, at random | 44,000; 22,000; 26,000 | 44,000; 43,000; 21,000 | 8,000 | |
+| four readers beside 200 MB in use, the LENOVO's settings, 512 MB, 4 processors, virtio | 177,000 to 289,000 in 4 runs | 355,000 to 388,000 in 4 | 640,000 to 671,000 in 3 | 684,000 |
+| memory to spare: one reader, a file of 640 MB once, 1 GiB, AHCI | 158,000; 180,000 | 242,000; 281,000 | 190,000; 227,000 | 891,000; 876,000 |
+| the same, four readers, 4 processors, virtio | 1,021,000 | 1,100,000; 1,039,000 | 1,630,000 | 1,589,000 |
+
+No page was wrong in any run.
+
+The host's other work decides much. These runs are from times when a guest's processors waited for one of the host's in at most 7% of their time. With half of the time lost so, four readers get 50,000 pages with the old kernel, 50,000 to 59,000 with the window ahead alone, 65,000 to 83,000 with the flush's repair too, and Linux 148,000. The figures of #7192 below are from such times.
+
+What is left between us and Linux with four readers and little memory is in two places, by samples of the processors: reclaim's wait for the file's lock, some 14%, and the other program's memory, which goes to the compressed swap and comes back, some 15%.
+
 ## What it does not do
 
-* A fault waits for its whole window, and no window is read ahead of the program, so one request is under way for each reader. Linux starts the next window before the program comes to it. That and the next point are the distance that is left.
-* Reclaim leaves some pages of an earlier pass in memory, and a window ends in front of the first of them. A window that steps over them was tried and was slower, with more and smaller requests.
+* A file that a shared mapping through a writable descriptor has mapped is still read one run at a time, each waited for. Its pages in memory are copies of the cache's, so a window ahead in the cache would have each page twice. One reader in order gets some 200,000 pages a second there, as before, and Linux 310,000.
+* The most a window takes is 128 KiB, for every disk. Linux 6.18 takes 8 MiB on a disk that says it rotates and names no best size, as QEMU's do.
 * A write-back pass keeps the file's lock while it writes.
 
 ## The rows of the host test
@@ -128,7 +182,9 @@ A file that grows needs no mark: a page under way has no stores of a mapping, an
 * a thread that holds a file's lock, and one that holds a namespace's;
 * no note left after any of them, and each frame given back once.
 
-For the window the model has a file of 48 pages with a frame and a count of references for each: the run's bounds, too few frames, a page of it written, cut off, brought by another or failed, the fault's own among them, a call that starts only some pages or none, answers that come after the call, the end of the file, and a file stored into. `mmnotify_hosttest` has the rows of the buffer cache's part.
+For the run the model has a file of 48 pages with a frame and a count of references for each: the run's bounds, too few frames, a page of it written, cut off, brought by another or failed, the fault's own among them, a call that starts only some pages or none, answers that come after the call, the end of the file, and a file stored into. `mmnotify_hosttest` has the rows of the buffer cache's part.
+
+For the next window: `filemap_hosttest` has the pages and the mark of each kind of window, what starts one ahead and what does not, and reclaim's wait for the lock; `filecache_hosttest` has the mark's life in the cache, the reads over holes, a window ahead whose pages a write drops, and the frames a fault's window may take; `smp_hosttest` has the flush: no lock held, one interrupt and one flush for two who ask, a flush asked during another's answer, the counts' wrap, and a processor that goes offline.
 
 ## The rules that end a program
 
@@ -215,7 +271,7 @@ The cases now ask QEMU ten times a second and print each time in which the guest
 
 One order of locks was wrong on the way and was found by reading, not by a run: the rule of full swap woke kswapd under the rules' lock, while a unit is judged with that lock taken under the groups' lock, which a wake takes too (c37521857b).
 
-The window and the buffer cache's part (#7192), pages a second of readers of a mapped file larger than memory. The three kernels ran at the same time in guests of their own, on a disk in the host's memory and a host with other work, so that two runs differ by a third:
+The run and the buffer cache's part (#7192), pages a second of readers of a mapped file larger than memory. The three kernels ran at the same time in guests of their own, on a disk in the host's memory and a host with other work, so that two runs differ by a third:
 
 | Guest | 9d4c6aa024 | with both | Linux 6.18.67 |
 |---|---|---|---|
@@ -228,7 +284,18 @@ The window and the buffer cache's part (#7192), pages a second of readers of a m
 | one reader through a writable descriptor, i686, ext4 | 46,600 | 86,300 | |
 | one reader at random | 3,600 | 4,400 | |
 
-No page was wrong and no program ended in any of them. The last five rows are one run each, before the last change of the buffer cache's part. 21 copies of `filemap.c` with one step of the window taken out each fail a row of the host test, and three of `pressure.c`.
+No page was wrong and no program ended in any of them. The last five rows are one run each, before the last change of the buffer cache's part. 21 copies of `filemap.c` with one step of the run taken out each fail a row of the host test, and three of `pressure.c`.
+
+For [the next window](#the-next-window) (#7202), whose figures stand there:
+
+| What | Code | Result |
+|---|---|---|
+| the host tests of every file that builds the changed ones, 48; 30 copies of `filemap.c` and `filecache.c` and 12 of `smp.c` with one step taken out | 831f2945f2 | pass; each copy fails a row |
+| `memcallmusl` whole, with the marks of a region in `smaps`, both architectures | daba97caa6 | pass, and on Linux |
+| `smptlbmusl`, 4 processors, both architectures and the kernel that checks the order of locks | a533680600 | the counts of flushes and interrupts as before, no report |
+| one, four and eight readers at the LENOVO's settings, in a group and in the root group | a533680600 | nothing ended, no page wrong |
+| `mapbigmusl` and `wsetmusl`, both architectures, `e2fsck` after each | a533680600 | pass, no page wrong or old |
+| the LENOVO's settings with 1 GiB of swap, and with 32 MB beside programs that fit, both architectures, 1 and 4 processors | a533680600 | nothing ended in 8 guests |
 
 ## What is left to run
 
