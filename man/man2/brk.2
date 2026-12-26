@@ -858,10 +858,21 @@ brings the pages in at their first touch;
 .Fn munlockall ,
 call 153, unlocks every region and ends
 .Dv MCL_FUTURE .
+A page that finds no memory waits for what the kernel can take back from
+its caches, for four seconds at most in which no page comes in.
+.Fn mlock
+and
+.Fn mlock2
+then fail with
+.Er EAGAIN ,
+the range locked and the pages before that one in memory;
+.Fn mlockall
+goes on past it and succeeds, as on Linux, and the page comes in at its
+first touch.
 .Dv MAP_LOCKED
 locks a new mapping as
 .Fn mlock
-would.
+would, but waits for no memory and leaves out what finds none.
 The bytes locked are VmLck of
 .Pa /proc/PID/status
 and the Locked line of each locked region in

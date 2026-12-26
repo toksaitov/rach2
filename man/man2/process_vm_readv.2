@@ -1,4 +1,4 @@
-.Dd November 10, 2026
+.Dd December 27, 2026
 .Dt PROCESS_VM_READV 2
 .Os
 .Sh NAME
@@ -77,6 +77,10 @@ user.
 .It Bq Er EFAULT
 A vector cannot be read, a buffer of the caller runs past user space, or
 the first page to copy could not be read or written, on either side.
+A page of
+.Fa pid
+that finds no memory is such a one, as on Linux, once the call has waited
+for what the kernel can take back from its caches, for four seconds at most.
 .It Bq Er EINVAL
 .Fa flags
 is not 0, a side has more than 1024 buffers, or a length is negative as a

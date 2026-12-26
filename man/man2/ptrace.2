@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 27, 2026
 .Dt PTRACE 2
 .Os
 .Sh NAME
@@ -729,7 +729,9 @@ at a stop that has no siginfo.
 An unknown request, a
 .Vt struct user
 offset out of range or not a word's, a register value the kernel refuses,
-a signal past 64, a memory address no mapping allows, or
+a signal past 64, a memory address no mapping allows, a page of the
+tracee's that finds no memory though the call waited four seconds for what
+the kernel can take back from its caches, or
 .Dv PTRACE_INTERRUPT
 or
 .Dv PTRACE_LISTEN

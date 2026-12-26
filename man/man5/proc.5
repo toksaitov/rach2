@@ -3716,6 +3716,13 @@ without privilege in the parent, as Linux allows.
 .It Pa /proc/PID/environ
 The environment strings of the initial stack, each ended by a NUL, read
 from the process's memory as it is now, whole and from any offset.
+A read of it or of
+.Pa cmdline
+that needs a page of the process for which there is no memory waits as one of
+.Pa mem
+does, and then fails with
+.Er ENOMEM ,
+where Linux ends the text there.
 It and
 .Pa auxv
 have mode 0400: only the owner, or a caller with privilege over files, may
@@ -3749,6 +3756,10 @@ read-only or
 shared one.
 A transfer that runs into such an address returns the bytes it did
 before it, as on Linux, and moves the offset past them.
+So does one that reaches a page which finds no memory; when that is its
+first page it waits for what the kernel can take back from its caches, for
+four seconds at most, and then fails with
+.Er EIO .
 The file has mode 0600, and opening it needs the owner's access or
 privilege over files, and then what
 .Pa environ
