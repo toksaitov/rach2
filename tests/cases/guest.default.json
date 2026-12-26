@@ -7643,7 +7643,8 @@
         {"assertion_id": "process-mrelease", "checks": "process_mrelease is EINVAL for a flag, EBADF for a descriptor that is no pidfd, EINVAL for the caller and for a child alive, 0 or ESRCH for a child killed by SIGKILL, and ESRCH once it is reaped.", "source": "program"},
         {"assertion_id": "wipe-on-fork", "checks": "After MADV_WIPEONFORK over the first of two written pages, which shows wf in smaps, a child of fork and its own child read zeros there and the second page's byte, the parent keeps its byte, and after MADV_KEEPONFORK a child reads it; MADV_WIPEONFORK over shared anonymous memory and a private mapping of a memfd is EINVAL.", "source": "program"},
         {"assertion_id": "account", "checks": "Private anonymous read-write pages show ac in smaps; after mprotect(PROT_READ) the page never touched and the page only read lose it, and the page written and then dropped with MADV_DONTNEED keeps it, as does the unwritten second of two pages split from the written first by MADV_DONTFORK; a written MADV_WIPEONFORK page made read-only keeps it, and so does a child of fork through an mprotect(PROT_READ) that changes nothing.", "source": "program"},
-        {"assertion_id": "read-order", "checks": "MADV_SEQUENTIAL over the middle of three pages shows sr in smaps on that page alone and MADV_RANDOM rr in its place, which a child of fork has too; MADV_NORMAL clears both and joins the pages again, and splits nothing where there was no mark.", "source": "program"}
+        {"assertion_id": "read-order", "checks": "MADV_SEQUENTIAL over the middle of three pages shows sr in smaps on that page alone and MADV_RANDOM rr in its place, which a child of fork has too; MADV_NORMAL clears both and joins the pages again, and splits nothing where there was no mark.", "source": "program"},
+        {"assertion_id": "leave-out", "checks": "MADV_DONTDUMP over the middle of three pages shows dd in smaps on that page alone, which a child of fork has too; MADV_DODUMP clears it and joins the pages again, clears the mark a mapping of memfd_secret has from mmap on, and is EINVAL over the vDSO.", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},
@@ -8227,7 +8228,7 @@
     },
     {
       "case_id": "guest.default.coremusl",
-      "behavior": "A child that aborts under RLIMIT_CORE leaves an ELF core of the architecture in place of a symbolic link, with the child's NT_PRSTATUS, NT_PRPSINFO, NT_AUXV and data; a limit of two pages cuts the file short with holes and no WCOREDUMP; a process of two threads has a status for each; a limit of 0 and a process that is not dumpable leave none; and the zero a dump writes at its end counts toward the limit. It works in /dev/shm/coremusl.d, a tmpfs, so it needs no argument.",
+      "behavior": "A child that aborts under RLIMIT_CORE leaves an ELF core of the architecture in place of a symbolic link, with the child's NT_PRSTATUS, NT_PRPSINFO, NT_AUXV and data; a limit of two pages cuts the file short with holes and no WCOREDUMP; a process of two threads has a status for each; the memory MADV_DONTDUMP marked is left out; a limit of 0 and a process that is not dumpable leave none; and the zero a dump writes at its end counts toward the limit. It works in /dev/shm/coremusl.d, a tmpfs, so it needs no argument.",
       "units": ["default", "musl/coremusl"],
       "domain": "guest",
       "architectures": ["i686", "x86_64"],
@@ -8259,6 +8260,8 @@
         {"assertion_id": "threads-regs", "checks": "The spinning thread's register in its status matches the count it stored before its memory was copied.", "source": "program"},
         {"assertion_id": "segv-core", "checks": "A child that makes a system call and then writes to address 0 ends by SIGSEGV with WCOREDUMP, and its core is read.", "source": "program"},
         {"assertion_id": "segv-orig", "checks": "Its NT_PRSTATUS has SIGSEGV and -1 in orig_eax or orig_rax, not the number of the call before the fault.", "source": "program"},
+        {"assertion_id": "dump-marks", "checks": "MADV_DONTDUMP over four of seven written pages, MADV_DODUMP over one of the four, an mprotect of another and an mremap of a third succeed.", "source": "program"},
+        {"assertion_id": "dump-left-out", "checks": "The core of a child of fork that aborts has the words of the pages without the mark, and no byte of the others, whose segments tell their size.", "source": "program"},
         {"assertion_id": "limit-zero", "checks": "A child whose limit is 0 leaves no file and no WCOREDUMP.", "source": "program"},
         {"assertion_id": "not-dumpable", "checks": "A child that is not dumpable leaves no file and no WCOREDUMP.", "source": "program"},
         {"assertion_id": "hole-dirs", "checks": "The directories of the two counting children are made.", "source": "program"},

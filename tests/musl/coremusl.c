@@ -26,6 +26,12 @@
  * One whose limit is 0, and one that is not dumpable, leave no file and no
  * WCOREDUMP.
  *
+ * Of seven written pages that a child has from its parent, the parent marked
+ * four with MADV_DONTDUMP, cleared one of the four again with MADV_DODUMP, made
+ * one read-only and moved one with mremap. The child's core has the bytes of
+ * the four without the mark and none of the other three, whose segments still
+ * tell their size.
+ *
  * A dump whose last readable region ends in a page never touched is given
  * a zero at its last byte, so the file has its whole length, and that zero
  * counts toward the limit. Two children show it. Each maps two pages over
@@ -172,6 +178,8 @@ enum {
     THREADS_REGS,
     SEGV_CORE,
     SEGV_ORIG,
+    DUMP_MARKS,
+    DUMP_LEFT_OUT,
     LIMIT_ZERO,
     NOT_DUMPABLE,
     HOLE_DIRS,
@@ -182,12 +190,13 @@ enum {
 };
 
 static const char *const check_ids[CHECKS] = {
-    "dir-path",          "dir-and-link", "abort-core",    "file-where-link", "read-core",
-    "elf-header",        "one-note",     "prstatus",      "prpsinfo",        "auxv",
-    "segments-inside",   "mark",         "two-page",      "read-short",      "short-header",
-    "short-notes-whole", "short-notes",  "short-cut",     "short-limit",     "threads-core",
-    "threads-status",    "threads-regs", "segv-core",     "segv-orig",       "limit-zero",
-    "not-dumpable",      "hole-dirs",    "hole-children", "hole-count",      "hole-zero",
+    "dir-path",          "dir-and-link", "abort-core",   "file-where-link", "read-core",
+    "elf-header",        "one-note",     "prstatus",     "prpsinfo",        "auxv",
+    "segments-inside",   "mark",         "two-page",     "read-short",      "short-header",
+    "short-notes-whole", "short-notes",  "short-cut",    "short-limit",     "threads-core",
+    "threads-status",    "threads-regs", "segv-core",    "segv-orig",       "dump-marks",
+    "dump-left-out",     "limit-zero",   "not-dumpable", "hole-dirs",       "hole-children",
+    "hole-count",        "hole-zero",
 };
 
 /** In the process that began the report, report every check before `check`
@@ -858,6 +867,94 @@ static int segv_row(void)
     return 0;
 }
 
+/* The pages of `dump_row`, and those whose memory its core lacks. */
+#define DUMP_PAGES  7
+#define DUMP_OUT(i) ((i) == 1 || (i) == 3 || (i) == 5)
+
+/**
+ * How the core at `CORE_PATH` has the page at `at`: 1 with the word `word` at
+ * its start, 0 with no byte of it in a segment that covers it, and -1
+ * otherwise.
+ */
+static int page_in_core(const volatile void *at, uint32_t word)
+{
+    size_t size;
+    unsigned char *core = slurp(CORE_PATH, &size);
+    const Ehdr *eh = (const Ehdr *)core;
+    uintptr_t addr = (uintptr_t)at;
+    int i, has = -1;
+
+    if (!core || size < sizeof(*eh) || eh->e_phoff + (size_t)eh->e_phnum * sizeof(Phdr) > size) {
+        free(core);
+        return -1;
+    }
+    for (i = 0; i < eh->e_phnum; i++) {
+        const Phdr *ph = (const Phdr *)(core + eh->e_phoff) + i;
+        uint32_t got;
+
+        if (ph->p_type != PT_LOAD || addr < ph->p_vaddr || addr - ph->p_vaddr >= ph->p_memsz) {
+            continue;
+        }
+        if (ph->p_filesz == 0) {
+            has = 0;
+        } else if (addr - ph->p_vaddr + 4096u <= ph->p_filesz &&
+                   (size_t)ph->p_offset + ph->p_filesz <= size) {
+            memcpy(&got, core + ph->p_offset + (addr - ph->p_vaddr), sizeof(got));
+            has = got == word ? 1 : -1;
+        }
+    }
+    free(core);
+    return has;
+}
+
+/**
+ * Check that a core leaves out the memory MADV_DONTDUMP marked: of seven
+ * pages, with a word each, the pages 1 to 3 and 5 are marked, 2 is cleared
+ * again by MADV_DODUMP, 3 made read-only and 5 moved by mremap, and a child of
+ * fork, which has the marks too, aborts. Returns 0, or 1 after the failure is
+ * printed.
+ */
+static int dump_row(void)
+{
+    volatile uint32_t *at[DUMP_PAGES];
+    char *m =
+        mmap(NULL, DUMP_PAGES * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char *to = mmap(NULL, 3 * 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int i, status;
+    pid_t child;
+
+    if (m == MAP_FAILED || to == MAP_FAILED) {
+        return fail(DUMP_MARKS, "the pages to mark");
+    }
+    for (i = 0; i < DUMP_PAGES; i++) {
+        at[i] = (volatile uint32_t *)(void *)(m + i * 4096);
+        *at[i] = MARK + (uint32_t)i;
+    }
+    if (madvise(m + 4096, 3 * 4096, MADV_DONTDUMP) != 0 ||
+        madvise(m + 5 * 4096, 4096, MADV_DONTDUMP) != 0 ||
+        madvise(m + 2 * 4096, 4096, MADV_DODUMP) != 0 ||
+        mprotect(m + 3 * 4096, 4096, PROT_READ) != 0 ||
+        mremap(m + 5 * 4096, 4096, 4096, MREMAP_MAYMOVE | MREMAP_FIXED, to + 4096) != to + 4096) {
+        return fail(DUMP_MARKS, "a call that marks the pages");
+    }
+    at[5] = (volatile uint32_t *)(void *)(to + 4096);
+    child = abort_child(RLIM_INFINITY, 1, &status);
+    if (child < 0 || !WIFSIGNALED(status) || !WCOREDUMP(status)) {
+        return fail(DUMP_LEFT_OUT, "a process with marked pages left no core");
+    }
+    errno = 0;
+    for (i = 0; i < DUMP_PAGES; i++) {
+        if (page_in_core(at[i], MARK + (uint32_t)i) != !DUMP_OUT(i)) {
+            return fail(DUMP_LEFT_OUT, DUMP_OUT(i) ? "the core has a page of MADV_DONTDUMP"
+                                                   : "the core lacks a page with no mark");
+        }
+    }
+    munmap(m, DUMP_PAGES * 4096);
+    munmap(to, 3 * 4096);
+    unlink(CORE_PATH);
+    return 0;
+}
+
 /**
  * Check the children that leave no core file: one whose limit is 0 and one
  * that is not dumpable. Returns 0, or 1 after the failure is printed.
@@ -922,7 +1019,7 @@ int main(int argc, char **argv)
         return 1;
     }
     unlink(CORE_PATH);
-    if (segv_row() != 0 || no_core_rows() != 0 || hole_row() != 0) {
+    if (segv_row() != 0 || dump_row() != 0 || no_core_rows() != 0 || hole_row() != 0) {
         return 1;
     }
     rmdir(DIR_PATH);

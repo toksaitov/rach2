@@ -1,4 +1,4 @@
-.Dd December 26, 2026
+.Dd December 27, 2026
 .Dt BRK 2
 .Os
 .Sh NAME
@@ -632,6 +632,26 @@ gives a marked mapping the
 flag.
 Either splits a mapping the range cuts.
 .Pp
+.Dv MADV_DONTDUMP
+(16) marks the range so that a core file
+.Pq Xr core 5
+leaves its memory out, as on Linux, for a buffer too large to be written or
+a key that no file should have.
+.Xr fork 2 ,
+.Fn mprotect
+and
+.Fn mremap
+keep the mark.
+.Dv MADV_DODUMP
+(17) clears it, and with it the mark that a mapping of
+.Xr memfd_secret 2
+has from the start; over a device object's mapping and the vDSO it is refused.
+.Pa /proc/ Ns Ar pid Ns Pa /smaps
+gives a marked mapping the
+.Ql dd
+flag.
+Either splits a mapping the range cuts.
+.Pp
 .Dv MADV_GUARD_INSTALL
 (102), which Linux 6.13 added and glibc 2.44 uses for the guard
 below each new thread's stack, makes the range a guard region: its pages
@@ -1032,6 +1052,8 @@ an advice it does not accept, as above, or
 or
 .Dv MADV_DOFORK
 over a device object's mapping,
+.Dv MADV_DODUMP
+over one or the vDSO,
 .Dv MADV_COLD
 or
 .Dv MADV_PAGEOUT
@@ -1107,7 +1129,7 @@ or
 was refused by the overcommit policy.
 Unmapping, or
 .Fn madvise Ns 's
-fork or reading advice, cannot obtain an entry needed to split an area, or its
+fork, core file or reading advice, cannot obtain an entry needed to split an area, or its
 guard advice cannot obtain room for the guard's record.
 A page of an
 .Fn mprotect ,

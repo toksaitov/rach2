@@ -1,4 +1,4 @@
-.Dd November 11, 2026
+.Dd December 27, 2026
 .Dt CORE 5
 .Os
 .Sh NAME
@@ -188,7 +188,13 @@ with the region's protection.
 A readable region has all its bytes in the file, from an offset aligned
 to a page; a
 .Dv PROT_NONE
-region has none.
+region has none, and neither has one that
+.Xr madvise 2 Ns 's
+.Dv MADV_DONTDUMP
+marked or a mapping of
+.Xr memfd_secret 2 ,
+which are marked from the start: the segment still tells the region's size.
+The vDSO is written whatever its mark, as on Linux.
 A page of a mapped file the process never touched is read from the file,
 as Linux reads it, so that a debugger finds the file's bytes in the core;
 a page of anonymous memory it never touched is a hole in the file, and
@@ -249,10 +255,14 @@ The core file, in the working directory of the process that left it.
 aborts children in a directory of
 .Pa /dev/shm ,
 where a link has the name, and reads the notes and the memory of the file
-one leaves; a child whose limit is two pages leaves a file cut short, and
+one leaves, which lacks the pages that
+.Dv MADV_DONTDUMP
+marked; a child whose limit is two pages leaves a file cut short, and
 one whose limit is 0, or which is not dumpable, leaves none.
 .Sh SEE ALSO
 .Xr futex 2 ,
+.Xr madvise 2 ,
+.Xr memfd_secret 2 ,
 .Xr prctl 2 ,
 .Xr prlimit64 2 ,
 .Xr sigaction 2 ,

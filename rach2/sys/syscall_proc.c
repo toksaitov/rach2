@@ -8924,8 +8924,9 @@ struct map_source {
  * The rules of a mapping through `e` of a file whose memory is `sh`, when
  * it is a file of memfd_secret: shared alone, else -EINVAL, and never
  * executable, else -EPERM, as Linux's noexec mount of the files answers
- * first; the region gets VM_PROT_SECRET in `src`. 0 or the error; 0 for
- * any other file.
+ * first; the region gets VM_PROT_SECRET in `src`, and VM_PROT_DONTDUMP as
+ * Linux's secretmem_mmap_prepare marks it. 0 or the error; 0 for any other
+ * file.
  */
 static int32_t mmap_secret(const fd_entry_t *e, struct shmem *sh, int shared,
                            struct map_source *src)
@@ -8939,7 +8940,7 @@ static int32_t mmap_secret(const fd_entry_t *e, struct shmem *sh, int shared,
     if (!shared) {
         return -EINVAL;
     }
-    src->prot |= VM_PROT_SECRET;
+    src->prot |= VM_PROT_SECRET | VM_PROT_DONTDUMP;
     return 0;
 }
 
@@ -10197,6 +10198,8 @@ long sys_mremap(isr_params_t *params)
 #define MADV_REMOVE          9
 #define MADV_DONTFORK        10
 #define MADV_DOFORK          11
+#define MADV_DONTDUMP        16
+#define MADV_DODUMP          17
 #define MADV_WIPEONFORK      18
 #define MADV_KEEPONFORK      19
 #define MADV_COLD            20
@@ -10232,17 +10235,22 @@ static int madvise_wipe_allowed(const vma_t *r)
            !(r->prot & VM_PROT_IO);
 }
 
+/** Whether Linux marks the region `r` VM_SPECIAL: device memory and the vDSO's
+ * two regions. */
+static int madvise_special(const vma_t *r)
+{
+    return (r->prot & (VM_PROT_IO | VM_PROT_VVAR)) || vdso_region_name(r->file);
+}
+
 /**
  * Whether the region `r` may hold guard pages, as Linux 6.18's
- * is_valid_guard_vma has it: any but device memory and the vDSO's two
- * regions, which Linux marks VM_SPECIAL, and for a guard's `install` none
- * that is locked, whose pages Linux will not drop, memfd_secret's among
- * them, which Linux maps locked.
+ * is_valid_guard_vma has it: any that is not special (`madvise_special`), and
+ * for a guard's `install` none that is locked, whose pages Linux will not
+ * drop, memfd_secret's among them, which Linux maps locked.
  */
 static int madvise_guard_allowed(const vma_t *r, int install)
 {
-    return !(r->prot & (VM_PROT_IO | VM_PROT_VVAR)) && !vdso_region_name(r->file) &&
-           !(install && (r->prot & (VM_PROT_LOCKED | VM_PROT_SECRET)));
+    return !madvise_special(r) && !(install && (r->prot & (VM_PROT_LOCKED | VM_PROT_SECRET)));
 }
 
 int madvise_refused(vm_space_t *vm, uintptr_t start, uintptr_t end, uint32_t advice)
@@ -10253,7 +10261,7 @@ int madvise_refused(vm_space_t *vm, uintptr_t start, uintptr_t end, uint32_t adv
     uintptr_t at;
 
     if (!drop && !guard && advice != MADV_WIPEONFORK && advice != MADV_DONTNEED_LOCKED &&
-        advice != MADV_DOFORK) {
+        advice != MADV_DOFORK && advice != MADV_DODUMP) {
         return 0;
     }
     for (at = start; at < end; at = vm_find(vm, at)->end) {
@@ -10264,6 +10272,8 @@ int madvise_refused(vm_space_t *vm, uintptr_t start, uintptr_t end, uint32_t adv
             refused = !madvise_guard_allowed(r, advice == MADV_GUARD_INSTALL);
         } else if (advice == MADV_WIPEONFORK) {
             refused = !madvise_wipe_allowed(r);
+        } else if (advice == MADV_DODUMP) {
+            refused = madvise_special(r);
         } else {
             refused = (r->prot & VM_PROT_IO) || (drop && (r->prot & VM_PROT_LOCKED));
         }
@@ -10344,6 +10354,11 @@ static int madvise_marks(uint32_t advice, uint32_t *set, uint32_t *clear)
     case MADV_KEEPONFORK:
         *clear = VM_PROT_WIPEONFORK;
         *set = advice == MADV_WIPEONFORK ? *clear : 0u;
+        return 1;
+    case MADV_DONTDUMP:
+    case MADV_DODUMP:
+        *clear = VM_PROT_DONTDUMP;
+        *set = advice == MADV_DONTDUMP ? *clear : 0u;
         return 1;
     case MADV_HUGEPAGE:
     case MADV_NOHUGEPAGE:
@@ -10540,15 +10555,19 @@ static long madvise_locked(isr_params_t *params, vm_space_t *vm)
  * that a fork's child gets them without their pages, reading zeros, and
  * MADV_KEEPONFORK clears the mark (VM_PROT_WIPEONFORK, vm.h); WIPEONFORK is
  * EINVAL over a region that is not private anonymous memory, as on Linux, and
- * either is ENOMEM when a region cannot be split. MADV_HUGEPAGE marks the
- * regions so that their faults and khugepaged may give them huge pages while
- * `enabled` is madvise, and MADV_NOHUGEPAGE marks them so that neither does,
- * each clearing the other's mark and leaving device memory as it is
- * (VM_PROT_HUGEPAGE, vm.h); either is ENOMEM when a region cannot be split, and
- * leaves the huge pages there. MADV_COLLAPSE makes each 2 MiB of private
- * anonymous memory in the range one huge page now, whatever `enabled` says
- * (`madvise_collapse`); it is EINVAL over a region that cannot hold one, and
- * changes nothing on i686. MADV_GUARD_INSTALL makes the range's pages guard
+ * either is ENOMEM when a region cannot be split. MADV_DONTDUMP marks the
+ * regions so that a core file leaves their memory out (VM_PROT_DONTDUMP, vm.h),
+ * and MADV_DODUMP clears the mark, memfd_secret's too, whose pages a core file
+ * has as a hole then; DODUMP is EINVAL over device memory and the vDSO, as on
+ * Linux for VM_SPECIAL, and either is ENOMEM when a region cannot be split.
+ * MADV_HUGEPAGE marks the regions so that their faults and khugepaged may give
+ * them huge pages while `enabled` is madvise, and MADV_NOHUGEPAGE marks them so
+ * that neither does, each clearing the other's mark and leaving device memory
+ * as it is (VM_PROT_HUGEPAGE, vm.h); either is ENOMEM when a region cannot be
+ * split, and leaves the huge pages there. MADV_COLLAPSE makes each 2 MiB of
+ * private anonymous memory in the range one huge page now, whatever `enabled`
+ * says (`madvise_collapse`); it is EINVAL over a region that cannot hold one,
+ * and changes nothing on i686. MADV_GUARD_INSTALL makes the range's pages guard
  * pages (`vm_guard_set`, vm.h), which lose their frames and whose every access
  * is SIGSEGV with SEGV_MAPERR, and MADV_GUARD_REMOVE makes them ordinary pages
  * again, which read as zeros in anonymous memory and as the file in a mapping

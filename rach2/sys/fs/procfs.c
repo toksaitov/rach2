@@ -3084,9 +3084,9 @@ static void ap_smaps_may(struct procfs_text *t, const vma_t *r)
  * Linux's VM_ bits: access and possible access (`ap_smaps_may`), then gd 0x100,
  * pf 0x400, lo 0x2000, io 0x4000, sr 0x8000 and rr 0x10000 (MADV_SEQUENTIAL and
  * MADV_RANDOM), dc 0x20000, de 0x40000, lf 0x80000, ac 0x100000, nr 0x200000,
- * wf 0x2000000, dd 0x4000000, hg 0x20000000 and nh 0x40000000 (MADV_HUGEPAGE
- * and MADV_NOHUGEPAGE), then sl. The vDSO's [vdso] is de, and its [vvar] pf io
- * de dd, as Linux's special mappings are.
+ * wf 0x2000000, dd 0x4000000 (MADV_DONTDUMP), hg 0x20000000 and nh 0x40000000
+ * (MADV_HUGEPAGE and MADV_NOHUGEPAGE), then sl. The vDSO's [vdso] is de, and
+ * its [vvar] pf io de dd, as Linux's special mappings are.
  */
 static void ap_smaps_flags(struct procfs_text *t, const vma_t *r)
 {
@@ -3110,7 +3110,7 @@ static void ap_smaps_flags(struct procfs_text *t, const vma_t *r)
     ap_str(t, (r->prot & VM_PROT_ACCOUNT) ? " ac" : "");
     ap_str(t, (r->prot & VM_PROT_NORESERVE) ? " nr" : "");
     ap_str(t, (r->prot & VM_PROT_WIPEONFORK) ? " wf" : "");
-    ap_str(t, io || (r->prot & VM_PROT_SECRET) ? " dd" : "");
+    ap_str(t, io || (r->prot & VM_PROT_DONTDUMP) ? " dd" : "");
     ap_str(t, (r->prot & VM_PROT_HUGEPAGE) ? " hg" : "");
     ap_str(t, (r->prot & VM_PROT_NOHUGEPAGE) ? " nh" : "");
     ap_str(t, (r->prot & VM_PROT_SEALED) ? " sl" : "");

@@ -625,7 +625,37 @@ static void run_account_drop(void)
 }
 
 /**
- * Check the free range `vm_find_free` finds and a hole it uses again, the
+ * Check the mark of a core file's left-out memory, VM_PROT_DONTDUMP, that
+ * `vm_advise` sets and clears: it splits a region the range cuts, stays through
+ * mprotect, a new mapping beside it that lacks it stays apart, a fork's copy
+ * has it, and its removal joins the regions again.
+ */
+static void dump_mark_rows(void)
+{
+    const uint32_t rw = VM_PROT_READ | VM_PROT_WRITE, mark = VM_PROT_DONTDUMP;
+    vm_space_t p = {0}, c = {0};
+
+    vm_init(&p);
+    CHECK(vm_insert(&p, 0x70000, 0x73000, rw, VM_ANON) == 0);
+    CHECK(vm_advise(&p, 0x71000, 0x73000, mark, mark) == 0);
+    CHECK(p.count == 2 && region_at(&p, 0)->prot == rw && region_at(&p, 1)->prot == (rw | mark));
+    CHECK(vm_protect(&p, 0x71000, 0x72000, VM_PROT_READ) == 0);
+    CHECK(p.count == 3 && region_at(&p, 1)->prot == (VM_PROT_READ | mark));
+    CHECK(vm_insert(&p, 0x73000, 0x74000, rw, VM_ANON) == 0);
+    CHECK(p.count == 4 && region_at(&p, 3)->prot == rw);
+    CHECK(vm_copy(&c, &p) == 0 && c.count == 4 && region_at(&c, 2)->prot == (rw | mark));
+    CHECK(vm_protect(&p, 0x71000, 0x72000, rw) == 0 && p.count == 3);
+    CHECK(vm_advise(&p, 0x70000, 0x74000, 0, mark) == 0);
+    CHECK(p.count == 1 && region_at(&p, 0)->prot == rw);
+    tree_check(&c);
+    tree_check(&p);
+    vm_free(&c);
+    vm_free(&p);
+}
+
+/**
+ * Check the mark of memory that a core file leaves out, by `dump_mark_rows`,
+ * the free range `vm_find_free` finds and a hole it uses again, the
  * fallback of `vm_find_mmap` to a gap across the top-down search's base, and
  * the gap a growing stack leaves above another mapping. The guard below the
  * stack's limit that `mmap_place` and `mmap_free` keep is checked in the
@@ -633,6 +663,7 @@ static void run_account_drop(void)
  */
 static void run_mapping_edges(void)
 {
+    dump_mark_rows();
     hole_rows();
 
     /* The free range. */

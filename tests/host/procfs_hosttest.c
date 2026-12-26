@@ -3152,8 +3152,13 @@ static void smaps_flags_rows(void)
     smaps_flags_row(VM_FILE, VM_PROT_READ, NULL, "VmFlags: rd mr mw me\n");
     smaps_flags_row(VM_SHARED, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_IO | VM_PROT_DONTFORK, NULL,
                     "VmFlags: rd wr sh mr mw me ms pf io dc de dd\n");
-    smaps_flags_row(VM_SHARED, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_SECRET | VM_PROT_LOCKED, NULL,
-                    "VmFlags: rd wr sh mr mw ms lo dd\n");
+    smaps_flags_row(VM_SHARED,
+                    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_SECRET | VM_PROT_LOCKED |
+                        VM_PROT_DONTDUMP,
+                    NULL, "VmFlags: rd wr sh mr mw ms lo dd\n");
+    smaps_flags_row(VM_ANON,
+                    VM_PROT_READ | VM_PROT_WIPEONFORK | VM_PROT_DONTDUMP | VM_PROT_HUGEPAGE, NULL,
+                    "VmFlags: rd mr mw me wf dd hg\n");
     smaps_flags_row(VM_ANON,
                     VM_PROT_READ | VM_PROT_LOCKED | VM_PROT_LOCKONFAULT | VM_PROT_WIPEONFORK |
                         VM_PROT_SEALED,

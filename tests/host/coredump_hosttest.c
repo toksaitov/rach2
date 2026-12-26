@@ -25,6 +25,9 @@
  * state, marks itself parked and wakes the dumping thread before it waits,
  * and the wait goes on until the core is written.
  *
+ * A region marked VM_PROT_DONTDUMP has a program header and none of its bytes,
+ * unless it is the vDSO's.
+ *
  * A page of a mapped file the process never touched is read for the file,
  * where one of anonymous memory is a hole. A hole goes on past the page
  * tables the process lacks, in pieces of at most 1 GiB, and ends where a table
@@ -144,6 +147,15 @@ int vdso_is_data(const struct vm_file *f)
 {
     (void)f;
     return 0;
+}
+
+/* The file of the vDSO, which a row has a region map. */
+static struct vm_file vdso_file;
+
+/** The name of a region of the vDSO's file, NULL for any other. */
+const char *vdso_region_name(const struct vm_file *f)
+{
+    return f == &vdso_file ? "[vdso]" : NULL;
 }
 
 /** Count a point where the dump gives way. */
@@ -383,6 +395,26 @@ static void file_pages_read(void)
           "a page of a mapped file the process never touched is read from the file");
 }
 
+/** A region marked VM_PROT_DONTDUMP keeps its header, its size among it, and
+ * has none of its bytes in the file; the vDSO's region has them all the
+ * same. */
+static void marked_left_out(void)
+{
+    uint32_t second = 52u + 2u * 32u, third = 52u + 3u * 32u;
+
+    regions_set(4);
+    model_regions[1].prot |= VM_PROT_DONTDUMP;
+    model_regions[2].prot |= VM_PROT_DONTDUMP;
+    model_regions[2].file = &vdso_file;
+    CHECK(dump(0) == 0 && get16(44) == 5, "the file of a marked region is written");
+    CHECK(get32(second + 16) == 0 && get32(second + 20) == PAGE_SIZE,
+          "a marked region has its size and no bytes");
+    CHECK(get32(third + 4) == 8192 && get32(third + 16) == 2u * PAGE_SIZE,
+          "the vDSO's has its bytes whatever its mark");
+    CHECK(file_len == 16384 && file[4096] == 0x48 && file[8192] == 0x4C,
+          "and the pages behind a marked region take its place");
+}
+
 /* What `put_sparse` has seen: the bytes so far, the largest hole, the
  * places of the last pages written, and how many. */
 static uint64_t sparse_len, sparse_at[8];
@@ -545,6 +577,7 @@ int main(void)
     sibling.tg = &group;
     regions_taken_once();
     file_pages_read();
+    marked_left_out();
     sparse_region_steps();
     threads_park_first();
     thread_parks();
@@ -556,8 +589,9 @@ int main(void)
     if (failures) {
         return 1;
     }
-    printf("coredump-test: pass: the regions taken once, the pages of a mapped file, the "
-           "steps over a sparse region, the wait for the threads to park, a thread's parking and "
+    printf("coredump-test: pass: the regions taken once, the pages of a mapped file, "
+           "a marked region left out, the steps over a sparse region, the wait for the threads to "
+           "park, a thread's parking and "
            "the extended numbering\n");
     return 0;
 }

@@ -568,10 +568,11 @@ uint8_t *core_notes(int signo, uint32_t *size)
 
 /** The bytes of region `r` the file has: all of a readable region, none of
  * one that is not, as Linux leaves a PROT_NONE reservation out, and none of
- * device memory or of memfd_secret's, which Linux leaves out too. */
+ * device memory or of a region marked VM_PROT_DONTDUMP, by madvise or as
+ * memfd_secret's, which Linux leaves out too. */
 static uintptr_t region_file_size(const struct core_region *r)
 {
-    return (r->prot & VM_PROT_READ) && !(r->prot & (VM_PROT_IO | VM_PROT_SECRET))
+    return (r->prot & VM_PROT_READ) && !(r->prot & (VM_PROT_IO | VM_PROT_DONTDUMP))
                ? r->end - r->start
                : 0u;
 }
@@ -650,7 +651,9 @@ static void region_write(struct core_out *o, struct mm *mm, const struct core_re
 }
 
 /** The regions of `vm` as the file records them, `*count` of them, in an
- * array from the heap the caller frees; NULL when the heap has no room. */
+ * array from the heap the caller frees; NULL when the heap has no room. The
+ * vDSO's are recorded without VM_PROT_DONTDUMP, since Linux dumps them whatever
+ * madvise marked (always_dump_vma). */
 static struct core_region *regions_take(const vm_space_t *vm, uint32_t *count)
 {
     struct core_region *regions = kmalloc((vm->count + 1u) * sizeof(*regions));
@@ -664,6 +667,9 @@ static struct core_region *regions_take(const vm_space_t *vm, uint32_t *count)
         regions[i].start = r->start;
         regions[i].end = r->end;
         regions[i].prot = r->prot;
+        if (vdso_region_name(r->file)) {
+            regions[i].prot &= ~(uint32_t)VM_PROT_DONTDUMP;
+        }
         regions[i].of_file = r->file != NULL;
         regions[i].holes = vdso_is_data(r->file);
     }
