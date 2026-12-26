@@ -1481,13 +1481,14 @@ static int robust_exec(void)
  * thread ends, and the child runs the first one's program. The tracer sees
  * the thread exit with status 0, not die of SIGKILL, since a thread another
  * thread's execve ends takes 0 as its code, as Linux's do_group_exit gives it
- * while group_exec_task is set and ptrace(2) says. The program reads a line
- * before it exits, which the probe writes once it has that status, since a
- * wait after the process's end reports the process's status for the thread, as
- * Linux's wait_task_zombie does. A second call that ran and waited for the
- * first would never end, and would leave the probe's wait asleep. Errno is
- * cleared first, so a wrong status is not printed with the errno of an earlier
- * call. Returns 0, or 1 after the failure is printed.
+ * while group_exec_task is set and ptrace(2) says. The program, this one with
+ * `row=line`, as the test image's shell has no `read`, reads a line before it
+ * exits, which the probe writes once it has that status, since a wait after the
+ * process's end reports the process's status for the thread, as Linux's
+ * wait_task_zombie does. A second call that ran and waited for the first would
+ * never end, and would leave the probe's wait asleep. Errno is cleared first,
+ * so a wrong status is not printed with the errno of an earlier call. Returns
+ * 0, or 1 after the failure is printed.
  */
 static int two_execs(void)
 {
@@ -1507,7 +1508,7 @@ static int two_execs(void)
             dup2(go[0], 0) != 0) {
             _exit(4);
         }
-        execl("/bin/sh", "sh", "-c", "read x; exit 9", (char *)0);
+        execl("/proc/self/exe", "threadmusl", "row=line", (char *)0);
         _exit(5);
     }
     close(go[0]);
@@ -1561,6 +1562,11 @@ int main(int argc, char **argv)
     probe_args(argc, argv);
     if (strcmp(probe_arg("row", ""), "framebuffer") == 0) {
         return framebuffer_alone();
+    }
+    if (strcmp(probe_arg("row", ""), "line") == 0) {
+        char line;
+
+        return read(0, &line, 1) == 1 ? 9 : 10;
     }
     report_begin(report_case(environ, "guest.default.threadmusl"));
     mine = 1;
