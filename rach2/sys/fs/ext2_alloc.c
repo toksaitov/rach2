@@ -635,17 +635,14 @@ static int bit_put(struct ext2_mount *em, uint32_t g, int which, uint32_t index,
  * the bit covers stays taken and the free goes on, as one whose look found
  * the bitmap unread does, as Linux's `ext2_free_blocks` keeps its bitmap's
  * buffer through the free (fs/ext2/balloc.c:521) and so meets no second
- * read. A failed device is -errno. With a journal a block is held back first,
- * by every free there is (`held_add`). The caller holds the group's lock.
+ * read. A failed device is -errno. With a journal the caller has a block held
+ * back first (`held_add`) unless nothing on the disk names it. The caller holds
+ * the group's lock.
  */
 static int bit_clear(struct ext2_mount *em, uint32_t g, int which, uint32_t index, int how)
 {
-    int rc;
+    int rc = bit_write(em, g, which, index, 0, how);
 
-    if (em->journal && which == EXT2_BLOCK_BITMAP) {
-        held_add(em, g, index, 1);
-    }
-    rc = bit_write(em, g, which, index, 0, how);
     return rc == -EIO && !ext2_failed(em) ? 2 : rc;
 }
 
@@ -1243,10 +1240,13 @@ static void block_free_refused(struct ext2_mount *em, ext2_blk_t b, int cleared)
  * not hold data, or whose bit is clear already, is refused
  * (`block_free_refused`), and one whose bitmap cannot be read, at the look
  * or again at the clear, left taken (`free_ready`, `bit_clear`), the
- * read reported. 0, -EIO for a block out of range, or the -errno of a
- * failed device or of the journal.
+ * read reported. With a journal the block is held back until the commit
+ * (`held_add`), unless it is `unnamed`: taken since the last commit, with
+ * nothing that names it, so that no stop brings back a file that has it.
+ * 0, -EIO for a block out of range, or the -errno of a failed device or of
+ * the journal.
  */
-static int block_free(struct ext2_mount *em, ext2_blk_t b)
+static int block_free(struct ext2_mount *em, ext2_blk_t b, int unnamed)
 {
     int how = ext2_em_strict(em) ? WRITE_THROUGH : WRITE_AFTER;
     uint32_t g, i;
@@ -1269,6 +1269,9 @@ static int block_free(struct ext2_mount *em, ext2_blk_t b)
     if (rc != 0) {
         ext2_group_unlock(em, g);
         return rc < 0 ? rc : 0;
+    }
+    if (em->journal && !unnamed) {
+        held_add(em, g, i, 1);
     }
     rc = bit_clear(em, g, EXT2_BLOCK_BITMAP, i, how);
     if (rc > 0) {
@@ -1696,7 +1699,7 @@ static int attr_let_logged(struct ext2_mount *em, uint32_t ino, ext2_blk_t b)
         }
     } else if (rc == 0) {
         rc = ext2_tx_forget(em, b);
-        rc = rc == 0 ? block_free(em, b) : rc;
+        rc = rc == 0 ? block_free(em, b, 0) : rc;
     }
     return rc;
 }
@@ -1775,7 +1778,7 @@ int ext2_attr_release(struct ext2_mount *em, uint32_t ino, ext2_blk_t b)
             rc = 0;
         }
     } else if (rc == 0) {
-        rc = block_free(em, b);
+        rc = block_free(em, b, 0);
     }
     ext2_group_unlock(em, g);
     return rc;
@@ -1809,7 +1812,8 @@ void ext2_group_fetch(struct ext2_mount *em, ext2_blk_t hint)
  * or that a mount that writes nothing cannot make, leaves a lost block for
  * e2fsck, logged as `ext2: block B: not freed after its operation failed`. With
  * a journal the block may have been written as metadata in the caller's handle,
- * so the journal gives that up first (`ext2_tx_untake`), or it stays taken;
+ * so the journal gives that up first (`ext2_tx_untake`), or it stays taken; it
+ * is given out again before the commit, unlike a block that a file had;
  * a fault it met was reported where it arose, by the reader, the write
  * funnel (`ext2_write_owned`) or `block_free_refused`, and a failed write is
  * recorded as one. The caller holds no group's lock.
@@ -1822,7 +1826,7 @@ void ext2_block_unwind(struct ext2_mount *em, ext2_blk_t b)
         rc = ext2_tx_untake(em, b);
         if (rc == 0) {
             ext2_group_fetch(em, b);
-            rc = block_free(em, b);
+            rc = block_free(em, b, 1);
         }
     }
     if (rc != 0) {
@@ -1948,6 +1952,9 @@ static int punch_free_now(struct ext2_mount *em, struct ext2_node *n, struct pun
             }
             if (skip) {
                 continue;
+            }
+            if (em->journal) {
+                held_add(em, g, bit, 1);
             }
             err = bit_clear(em, g, EXT2_BLOCK_BITMAP, bit, WRITE_AFTER);
             if (err == 1) {

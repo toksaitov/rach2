@@ -2618,6 +2618,56 @@ static uint8_t *volume_fill(const uint8_t *made, int left)
 }
 
 /**
+ * Blocks that an operation took and gives back are given out again before the
+ * commit, on the volume `full`: no file had them, and what the operation wrote
+ * into them as a directory's is in no log. Each write is a stop, after which
+ * the file that has them next has its own bytes.
+ */
+static void unnamed_row(const uint8_t *full)
+{
+    ext2_blk_t first = 0;
+    struct ext2_meta m;
+    struct ext2_tx tx;
+    struct file f;
+    int i, count, n;
+
+    memset(known, 0, sizeof(known));
+    known[2].may = known[2].must = 1;
+    known[2].least = known[2].most = 60 * 1024;
+    row_begin(full, "held");
+    step = "take what an operation gave back";
+    went(volume_mount(&vfs_ext3_type, 0, ""), "the mount");
+    went(ext2_tx_begin(em, &tx, 12, 0), "a handle");
+    count = ext2_alloc_run(em, em->first_data, EXT2_ALLOC_LOW, 4, &first);
+    check(count > 0, "no block is taken: %d", count);
+    for (i = 0; i < count; i++) {
+        went(ext2_meta_get_node(em, META_DIR, mnt.root, first + (uint32_t)i, META_NEW, &m),
+             "a new block");
+        memset(m.data, 0x5A, em->block_size);
+        went(ext2_meta_put(&m, 1), "a change of it");
+        freed[i] = (uint32_t)first + (uint32_t)i;
+    }
+    nfreed = count;
+    while (count > 0) {
+        ext2_block_unwind(em, first + (uint32_t)--count);
+    }
+    ext2_tx_end(&tx);
+    check(!ext2_held_any(em), "blocks that no file had are held back");
+    ext2_count_blocks(em, 0, first);
+    went(file_create(&f, 4), "a create");
+    went(file_write(&f, 0, 5 * 1024), "a write");
+    n = file_blocks(&f, taken, 256);
+    check(n == 5 && blocks_shared(taken, n, freed, nfreed) == nfreed,
+          "only %d of %d blocks given back are given out", blocks_shared(taken, n, freed, nfreed),
+          nfreed);
+    went(file_sync(&f, 5 * 1024), "an fsync");
+    file_close(&f);
+    step = "unmount";
+    went(volume_unmount(), "the unmount");
+    past_judge(full);
+}
+
+/**
  * A block freed is not given out in the same transaction, nor in the next while
  * the first commits, and is after the commit. The volume is so full that the
  * freed blocks are most of those there are, and a write that needs them waits
@@ -2675,6 +2725,7 @@ static void held_rows(void)
     step = "unmount";
     went(volume_unmount(), "the unmount");
     past_judge(full);
+    unnamed_row(full);
     free(full);
     free(made);
 }

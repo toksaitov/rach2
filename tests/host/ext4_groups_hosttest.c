@@ -803,6 +803,29 @@ static void run_unused(ext2_blk_t at)
     tx_holds = 0;
 }
 
+/** Blocks that an operation took and gives back, which no commit has named, are
+ * given out again in the same transaction. */
+static void run_unnamed(ext2_blk_t at)
+{
+    uint64_t had = ext2_free_blocks(em);
+    struct ext2_tx t;
+    ext2_blk_t b;
+    int i;
+
+    tx_holds = 1;
+    check(run_take(at, 0, 3, &b) == 3 && b == at, "three blocks");
+    (void)ext2_tx_begin(em, &t, 3, 0);
+    for (i = 3; i-- > 0;) {
+        ext2_block_unwind(em, at + (uint32_t)i);
+    }
+    ext2_tx_end(&t);
+    check(ext2_free_blocks(em) == had && !ext2_held_any(em), "blocks given back are held back");
+    check(run_take(at, 0, 3, &b) == 3 && b == at, "blocks given back are not given out");
+    check(run_give(at, 3, 0) == 3 && ext2_held_any(em), "blocks of a file are not held back");
+    (void)ext2_tx_wait(em, 0);
+    tx_holds = 0;
+}
+
 /** Blocks freed twice, and a group whose count is lower than its bitmap has. */
 static void run_damage(ext2_blk_t at)
 {
@@ -887,6 +910,7 @@ static void runs_rows(void)
     run_edges();
     run_held(third + 200);
     run_unused(third + 200);
+    run_unnamed(third + 200);
     run_damage(third + 300);
     run_spare(third + 400);
     run_pointers(third + 100);
