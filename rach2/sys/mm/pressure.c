@@ -2037,25 +2037,25 @@ struct stall_reading {
  * second, so that a load that held the pressure past the limit while it wrote
  * memory out does not bring its time to a stall that follows. The pressure is
  * the time some processor was full of the stall (`psi_mem_full_avg10`), as the
- * stalled unit's own pressure counts it, whatever the other processors ran: the
- * machine's figure, which weighs each processor's share, stays at half or under
- * on two processors while kswapd runs or waits beside a thread that stalls
- * throughout. The free count under the min watermark with nothing sent
- * to swap, or a user page that found no frame at all, stands for the working
- * set thrown out though little of it is read back: the faults that would read
- * it wait for frames, and the few that reclaim gives each second, writing a few
- * pages to swap, end every row of direct reclaims without progress before it is
- * long enough to choose a victim (`direct_reclaim`). A second with no frame
- * keeps the rule's time but does not start it, which a load that spends the
- * reserve as it fills memory would otherwise do before any of the working set
- * is thrown out. A victim due wakes kswapd, whatever its failures, to end it
- * (`stall_act`). A victim chosen for the machine's shortage for any reason
- * starts the rule's time again (`oom_kill`): the averages hold for some seconds
- * the stall its end relieved, and the rule ended a second program a few seconds
- * after reclaim's victim of no progress. A reading that finds swap nearly full
- * and memory short in its second makes a victim due at once instead, as
- * SWAP_FULL_TENTHS says, which no later reading of the stall cancels. The
- * watch's, under `rules_lock`.
+ * stalled unit's own pressure counts it, whatever the other processors ran and
+ * without the reclaim of kswapd, a kernel thread and in no unit: the machine's
+ * figure, which weighs each processor's share, stays at half or under on two
+ * processors while kswapd runs or waits beside a thread that stalls throughout.
+ * The free count under the min watermark with nothing sent to swap, or a user
+ * page that found no frame at all, stands for the working set thrown out though
+ * little of it is read back: the faults that would read it wait for frames, and
+ * the few that reclaim gives each second, writing a few pages to swap, end
+ * every row of direct reclaims without progress before it is long enough to
+ * choose a victim (`direct_reclaim`). A second with no frame keeps the rule's
+ * time but does not start it, which a load that spends the reserve as it fills
+ * memory would otherwise do before any of the working set is thrown out. A
+ * victim due wakes kswapd, whatever its failures, to end it (`stall_act`). A
+ * victim chosen for the machine's shortage for any reason starts the rule's
+ * time again (`oom_kill`): the averages hold for some seconds the stall its end
+ * relieved, and the rule ended a second program a few seconds after reclaim's
+ * victim of no progress. A reading that finds swap nearly full and memory short
+ * in its second makes a victim due at once instead, as SWAP_FULL_TENTHS says,
+ * which no later reading of the stall cancels. The watch's, under `rules_lock`.
  */
 static void stall_judge(uint64_t now, const struct stall_reading *r)
 {

@@ -94,9 +94,15 @@ static uint32_t lim_run, lim_io, lim_sleep;
  * Under `psi_lock`. */
 static uint32_t mem_woken, mem_woken_lim;
 
+/* The kernel threads among those counts, which `any` leaves out: those of
+ * `nr_mem_run`, `nr_mem_io` and `nr_mem_sleep`, those of `mem_woken`, and all
+ * of them that are ready or running. Under `psi_lock`. */
+static uint32_t kt_run, kt_io, kt_sleep, kt_woken, kt_ready;
+
 /* The processors in each state, of `of` that have a thread to run or one
  * stalled, and the processors some and full of memory's stall with the
- * stalls for a group's limit left out, which `any` counts. */
+ * stalls for a group's limit and those of kernel threads left out, which
+ * `any` counts. */
 struct psi_shares {
     uint32_t share[PSI_STATES], of;
     uint32_t short_some, short_full;
@@ -119,8 +125,9 @@ static int clock_started;
 
 /* The whole machine's states and the clock when their totals were last
  * brought up to date; and, in the memory states of `any`, the time in which
- * the state held on some processor, whatever the others ran, for a stall
- * other than a group's limit, with its averages (`psi_mem_full_avg10`).
+ * the state held on some processor, whatever the others ran, for a stall of
+ * a program's other than for a group's limit, with its averages
+ * (`psi_mem_full_avg10`).
  * Under `psi_lock`. */
 static struct psi_avgs sys, any;
 static uint64_t counted_at;
@@ -212,23 +219,25 @@ static void psi_count(void)
  * task's TSK_MEMSTALL whether or not it runs, and without them a stall whose
  * threads all waited for one lock counted nothing. Those asleep in a throttle
  * or a disk's wait that are ready or running (PSI_TF_WOKEN) are among the
- * ready, and count as stalled and not as work. The same is done again with the
- * stalls for a group's limit left out, those that run counted as work and
- * those that sleep as idle, for `any`. Under `psi_lock`.
+ * ready, and count as stalled and not as work. For `any`, the same is done
+ * with the stalls for a group's limit left out, those that run counted as work
+ * and those that sleep as idle, and as if the kernel threads that stall were
+ * not there. Under `psi_lock`.
  */
 static void psi_share(struct psi_shares *s)
 {
     uint32_t cpus = (uint32_t)smp_cpu_count(), ready = sched_nr_runnable(), mem, work, asleep, n;
-    uint32_t run = nr_mem_run - lim_run, sleep = nr_mem_sleep - lim_sleep;
-    uint32_t waits = nr_mem_io - lim_io + sleep, woken, others;
+    uint32_t run = nr_mem_run - lim_run - kt_run, sleep = nr_mem_sleep - lim_sleep - kt_sleep;
+    uint32_t waits = nr_mem_io - lim_io - kt_io + sleep, woken, others;
+    uint32_t its = ready - lesser(kt_ready, ready); /* with no such kernel thread */
 
     ready_seen = ready;
-    woken = lesser(lesser(mem_woken - mem_woken_lim, waits), ready);
-    others = ready - woken;
+    woken = lesser(lesser(mem_woken - mem_woken_lim - kt_woken, waits), its);
+    others = its - woken;
     mem = run + waits;
     work = others > run ? others - run : 0;
     asleep = run > others ? run - others : 0;
-    n = lesser(ready + asleep + nr_io + sleep - woken, cpus);
+    n = lesser(its + asleep + nr_io - kt_io + sleep - woken, cpus);
     s->short_some = lesser(mem, n);
     s->short_full = lesser(mem, n - lesser(work, n));
     waits = nr_mem_io + nr_mem_sleep;
@@ -397,17 +406,20 @@ static int psi_may_mark(void)
 /** PSI_TF_WOKEN for a thread with the marks `f`, ready or running when
  * `ready`: set when it is stalled on memory and marked asleep in a throttle
  * or waiting for a disk, and yet ready, woken and not yet past its mark or
- * not yet asleep, as Linux's TSK_MEMSTALL_RUNNING; else 0. */
+ * not yet asleep, as Linux's TSK_MEMSTALL_RUNNING, and for a kernel thread
+ * stalled on memory whenever it is ready; else 0. */
 static uint32_t psi_woken(uint32_t f, int ready)
 {
-    return ready && (f & PSI_TF_MEM) && (f & (PSI_TF_SLEEP | PSI_TF_IO)) ? PSI_TF_WOKEN : 0;
+    return ready && (f & PSI_TF_MEM) && (f & (PSI_TF_SLEEP | PSI_TF_IO | PSI_TF_KTHREAD))
+               ? PSI_TF_WOKEN
+               : 0;
 }
 
 /** Add a thread with the marks `f` to the counts, `d` 1, or take it off
  * them, `d` 0xFFFFFFFF. Under `psi_lock`. */
 static void psi_tally(uint32_t f, uint32_t d)
 {
-    uint32_t lim = (f & PSI_TF_LIMIT) ? d : 0;
+    uint32_t lim = (f & PSI_TF_LIMIT) ? d : 0, kt = (f & PSI_TF_KTHREAD) ? d : 0;
 
     if (f & PSI_TF_IO) {
         nr_io += d;
@@ -418,16 +430,24 @@ static void psi_tally(uint32_t f, uint32_t d)
     if (f & PSI_TF_IO) {
         nr_mem_io += d;
         lim_io += lim;
+        kt_io += kt;
     } else if (f & PSI_TF_SLEEP) {
         nr_mem_sleep += d;
         lim_sleep += lim;
+        kt_sleep += kt;
     } else {
         nr_mem_run += d;
         lim_run += lim;
+        kt_run += kt;
     }
-    if (f & PSI_TF_WOKEN) {
+    if (!(f & PSI_TF_WOKEN)) {
+        return;
+    }
+    kt_ready += kt;
+    if (f & (PSI_TF_SLEEP | PSI_TF_IO)) {
         mem_woken += d;
         mem_woken_lim += lim;
+        kt_woken += kt;
     }
 }
 
@@ -477,7 +497,8 @@ static void psi_mark(process_t *p, uint32_t f, int ready)
 static void psi_group_stall(uint64_t now);
 
 /** Mark the calling thread stalled on memory, with `lim` PSI_TF_LIMIT for
- * a stall for its group's limit or 0, as `psi_memstall_enter` says. */
+ * a stall for its group's limit or 0, as `psi_memstall_enter` says. A kernel
+ * thread is in no group and has no such limit. */
 static void psi_stall_enter(unsigned long *pflags, uint32_t lim)
 {
     uint32_t flags;
@@ -488,6 +509,9 @@ static void psi_stall_enter(unsigned long *pflags, uint32_t lim)
         return;
     }
     *pflags = 0;
+    if (proc_is_kthread(current_proc)) {
+        lim = PSI_TF_KTHREAD;
+    }
     flags = spin_lock_irqsave(&psi_lock);
     psi_mark(current_proc, current_proc->psi_flags | PSI_TF_MEM | lim, 1);
     now = psi_clock();
@@ -509,7 +533,8 @@ void psi_memstall_leave(unsigned long *pflags)
         return;
     }
     flags = spin_lock_irqsave(&psi_lock);
-    psi_mark(current_proc, current_proc->psi_flags & ~(PSI_TF_MEM | PSI_TF_LIMIT), 1);
+    psi_mark(current_proc, current_proc->psi_flags & ~(PSI_TF_MEM | PSI_TF_LIMIT | PSI_TF_KTHREAD),
+             1);
     now = psi_clock();
     spin_unlock_irqrestore(&psi_lock, flags);
     psi_group_stall(now);

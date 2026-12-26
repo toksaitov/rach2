@@ -166,18 +166,18 @@ extern volatile uint32_t mem_watch_below;
  * watermark, and ten times a second while the heap alone is short. Any
  * context, under the frames' lock or the heap's.
  *
- * It wakes kswapd if the free count is below the low watermark,
- * for an allocation that passed no `mem_short`, and judges the rule of a
- * sustained stall, as systemd-oomd judges a unit's memory pressure with
- * Fedora's limit of 50% for 20 s: once memory's full pressure over ten
- * seconds (`psi_mem_full_avg10`) has stood at 50% or more for 20 s, with
- * the free count under the low watermark, or under the high one while
- * kswapd reclaims, and the working set thrown out within every 10 s of
- * them, a page of it read back (workingset_activate_anon
- * and _file, `lru_counts`) or a second under the min watermark with nothing
- * sent to swap, and over the 20 s read back at a 256th of memory at
- * least or left with such a second within every 10 s, a victim is due, and
- * kswapd or the next caller of `mem_balance` ends it.
+ * It wakes kswapd if the free count is below the low watermark, for an
+ * allocation that passed no `mem_short`, and judges the rule of a sustained
+ * stall, as systemd-oomd judges a unit's memory pressure with Fedora's limit of
+ * 50% for 20 s: once memory's full pressure over ten seconds, kswapd's own
+ * reclaim left out (`psi_mem_full_avg10`), has stood at 50% or more for 20 s,
+ * with the free count under the low watermark, or under the high one while
+ * kswapd reclaims, and the working set thrown out within every 10 s of them, a
+ * page of it read back (workingset_activate_anon and _file, `lru_counts`) or a
+ * second under the min watermark with nothing sent to swap, and over the 20 s
+ * read back at a 256th of memory at least or left with such a second within
+ * every 10 s, a victim is due, and kswapd or the next caller of `mem_balance`
+ * ends it.
  */
 void mem_watch_low(void);
 
