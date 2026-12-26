@@ -73,12 +73,8 @@
 #define TUN_NO_PI   0x1000
 #define FUSE_INIT   26u
 
-/* The head of a request that /dev/fuse gives, and that of its answer. */
-struct fuse_ask {
-    uint32_t len, opcode;
-    uint64_t unique, node;
-    uint32_t uid, gid, pid, extensions;
-};
+/* The answer to a request of /dev/fuse, whose own head has its opcode in the
+ * second word and its identity in the next two. */
 struct fuse_told {
     uint32_t len;
     int32_t error;
@@ -492,24 +488,20 @@ static void pty_row(void)
  * the longest write, another with ENOENT. Returns its opcode. */
 static uint32_t serve_one(int fd)
 {
-    static union {
-        struct fuse_ask ask;
-        char wire[16384];
-    } in;
+    static uint32_t in[4096];
     struct fuse_told out;
-    ssize_t n = read(fd, &in, sizeof(in));
 
-    CHECK(n >= (ssize_t)sizeof(in.ask));
+    CHECK(read(fd, in, sizeof(in)) >= 40);
     memset(&out, 0, sizeof(out));
-    out.unique = in.ask.unique;
-    out.error = in.ask.opcode == FUSE_INIT ? 0 : -ENOENT;
-    out.len = in.ask.opcode == FUSE_INIT ? sizeof(out) : sizeof(out) - sizeof(out.body);
+    memcpy(&out.unique, in + 2, sizeof(out.unique));
+    out.error = in[1] == FUSE_INIT ? 0 : -ENOENT;
+    out.len = in[1] == FUSE_INIT ? sizeof(out) : sizeof(out) - sizeof(out.body);
     out.body[0] = 7;
     out.body[1] = 31;
     out.body[5] = 4096;
     out.body[6] = 1;
     CHECK(write(fd, &out, out.len) == (ssize_t)out.len);
-    return in.ask.opcode;
+    return in[1];
 }
 
 /** The row `fuse`. */
