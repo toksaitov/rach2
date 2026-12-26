@@ -260,6 +260,24 @@ void tg_set_shares(struct task_group *tg, unsigned long shares)
 }
 
 /**
+ * Take the load that `se` has just brought to its queue, or taken from it,
+ * up through its groups, and put the queue and its parents on their
+ * processor's leaf list, as Linux's propagate_entity_cfs_rq (fair.c). A
+ * sleeping thread's load joins a queue on which the thread is never queued
+ * when it wakes on another processor. Off the list that queue is passed by
+ * the decay (`pelt_update_blocked`), so its part of the group's load would
+ * stay for good, and `calc_group_shares` would hold back the group's share
+ * for it on the processor where the thread runs. With sched_lock held.
+ */
+static void tg_propagate(struct sched_entity *se)
+{
+    fair_leaf_add(se->cfs_rq);
+    for (se = se->parent; se; se = se->parent) {
+        fair_hooks.load_update(se->cfs_rq, se, FAIR_LOAD_UPDATE_TG);
+    }
+}
+
+/**
  * Move `p`'s entity to the queue of the group `fair_task_group` names, on
  * its processor, and let go of `p`'s lock and `sched_lock`, which the caller
  * took with the interrupt flag `flags` (`sched_thread_lock`), as Linux's
@@ -301,6 +319,7 @@ static void tg_requeue(struct process *p, uint32_t flags)
     }
     if (fair && se->avg.last_update_time && fair_hooks.load_update) {
         fair_hooks.load_update(se->cfs_rq, se, FAIR_LOAD_DETACH);
+        tg_propagate(se);
     }
     if (fair) {
         se->avg.last_update_time = 0;
@@ -308,6 +327,7 @@ static void tg_requeue(struct process *p, uint32_t flags)
     fair_set_task_rq(p, cpu);
     if (fair && fair_hooks.load_update) {
         fair_hooks.load_update(se->cfs_rq, se, FAIR_LOAD_ATTACH);
+        tg_propagate(se);
     }
     if (queued && !delayed) {
         fair_enqueue(p, FAIR_ENQ_RESTORE);

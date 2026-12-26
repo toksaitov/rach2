@@ -464,6 +464,79 @@ static void row_free_after_queues(void)
     teardown();
 }
 
+/**
+ * A thread that sleeps on processor 1 joins a group there and wakes on
+ * processor 0, beside the thread of a group of three times the share, while
+ * processor 1 stays idle and only decays what it has. The load that the
+ * sleeper brought to the group's queue on processor 1 goes, so that the
+ * group's whole share is on processor 0 and the two groups run 1:3.
+ */
+static void row_sleeper_joins(void)
+{
+    struct task_group *tg, *big;
+    uint64_t a0 = 0, b0 = 0;
+    int i;
+
+    setup(2);
+    tg = tg_create();
+    big = tg_create();
+    CHECK(tg && big, "two groups");
+    if (!tg || !big) {
+        return;
+    }
+    tg_set_shares(big, 3 * NICE_0_LOAD);
+    thread_new(0, 0, 1, 0);
+    thread_new(1, 1, 0, 0);
+    thread_start(&threads[0], &threads[0]);
+    thread_start(&threads[1], &threads[1]);
+    tg_set_cgroup(&threads[1], big);
+    run_cpu(1, 20000000u, 100000u);
+    lock_depth++;
+    model_clock(1);
+    CHECK(fair_dequeue(&threads[0], FAIR_DEQ_SLEEP) == 1, "the thread leaves its queue to sleep");
+    fair_put_prev(&threads[0]);
+    running[1] = NULL;
+    threads[0].state = PROC_BLOCKED;
+    lock_depth--;
+
+    tg_set_cgroup(&threads[0], tg);
+    CHECK(tg->load_avg > 0 && tg->load_avg == (long)tg->cfs_rq[1]->tg_load_avg_contrib,
+          "the sleeper's load joins its group on processor 1");
+    clock_ns[1] += 4000000u;
+    lock_depth++;
+    model_clock(1);
+    model_clock(0);
+    fair_migrate(&threads[0], 0);
+    threads[0].cpu = 0;
+    threads[0].state = PROC_READY;
+    fair_enqueue(&threads[0], FAIR_ENQ_WAKE | FAIR_ENQ_MIGRATED);
+    lock_depth--;
+
+    for (i = 0; i < 100; i++) {
+        if (i == 10) {
+            a0 = threads[0].se.sum_exec_runtime;
+            b0 = threads[1].se.sum_exec_runtime;
+        }
+        run_cpu(0, 32000000u, 100000u);
+        clock_ns[1] += 32000000u;
+        model_clock(1);
+        (void)pelt_update_blocked(1, clock_ns[1], 0);
+    }
+    CHECK(tg->cfs_rq[1]->tg_load_avg_contrib == 0 && !tg->cfs_rq[1]->on_list,
+          "the load it left on processor 1 decays");
+    CHECK(tg->load_avg == (long)tg->cfs_rq[0]->tg_load_avg_contrib,
+          "the group's load is what it has on processor 0");
+    CHECK(
+        ratio_near(threads[0].se.sum_exec_runtime - a0, threads[1].se.sum_exec_runtime - b0, 1, 3),
+        "the groups run by their shares, 1:3");
+    stop_cpu(0);
+    tg_set_cgroup(&threads[0], NULL);
+    tg_set_cgroup(&threads[1], NULL);
+    tg_free(tg);
+    tg_free(big);
+    teardown();
+}
+
 /** A group's nice value gives its share, and the checks of
  * /proc/PID/autogroup's write hold. */
 static void row_nice(void)
@@ -527,7 +600,8 @@ static void row_clone_fails(void)
     teardown();
 }
 
-/** Run every row, or with `--clone-only` the failed clone's row alone. */
+/** Run every row, or with `--clone-only` the failed clone's row alone, or
+ * with `--join-only` the sleeper's that joins a group. */
 int main(int argc, char **argv)
 {
     if (argc == 2 && __builtin_strcmp(argv[1], "--clone-only") == 0) {
@@ -535,10 +609,16 @@ int main(int argc, char **argv)
         dprintf(1, "autogroup-hosttest: clone: %s\n", failures ? "fail" : "pass");
         return failures != 0;
     }
+    if (argc == 2 && __builtin_strcmp(argv[1], "--join-only") == 0) {
+        row_sleeper_joins();
+        dprintf(1, "autogroup-hosttest: join: %s\n", failures ? "fail" : "pass");
+        return failures != 0;
+    }
     row_two_sessions(1);
     row_two_sessions(0);
     row_setsid_threads();
     row_free_after_queues();
+    row_sleeper_joins();
     row_nice();
     row_clone_fails();
     if (!failures) {
