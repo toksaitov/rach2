@@ -390,16 +390,19 @@ struct ext2_handle {
     struct ext2_node *node;
 };
 
-/* The word `refs` of a node: its holds in the low bits, and above them three
- * marks, each the copy of a field of the node. A put with no lock lowers the
- * count only from a word with no mark (`ext2_put_unless_last`), and a mark
- * changes in an atomic step of the word, so a put that read the word before
- * the change does not lower the count after it. */
-#define EXT2_REF_HOLDS    0x1FFFFFFFu
+/* The word `refs` of a node: its holds in the low bits, and above them four
+ * marks, three of them the copies of a field of the node. A put with no lock
+ * lowers the count only from a word with no mark (`ext2_put_unless_last`), and
+ * a mark changes in an atomic step of the word, so a put that read the word
+ * before the change does not lower the count after it. */
+#define EXT2_REF_HOLDS    0x0FFFFFFFu
+/* A put of the removed file has asked for the record of its mappings, and
+ * nobody has opened the file since (`node_put`). */
+#define EXT2_REF_ASKED    0x10000000u
 #define EXT2_REF_KEPT     0x20000000u /* `kept` is not 0 */
 #define EXT2_REF_MADE     0x40000000u /* `name_made` */
 #define EXT2_REF_UNLINKED 0x80000000u /* `unlinked` */
-#define EXT2_REF_MARKS    (EXT2_REF_KEPT | EXT2_REF_MADE | EXT2_REF_UNLINKED)
+#define EXT2_REF_MARKS    (EXT2_REF_ASKED | EXT2_REF_KEPT | EXT2_REF_MADE | EXT2_REF_UNLINKED)
 
 /* An inode in memory, from the heap, on its mount's list and in its hash. */
 struct ext2_node {
@@ -1255,6 +1258,7 @@ void ext2_table_unlock(struct ext2_mount *em, uint32_t flags);
 struct ext2_node *ext2_node_find(struct ext2_mount *em, uint32_t ino);
 int ext2_node_there(struct ext2_mount *em, uint32_t ino);
 uint32_t ext2_node_ref(struct ext2_node *n, int delta);
+void ext2_node_opened(struct ext2_node *n);
 void ext2_node_unlinked_set(struct ext2_node *n, int on);
 int ext2_node_hold_live(struct ext2_node *n);
 int ext2_node_take_owed(struct ext2_mount *em, struct ext2_node *n);

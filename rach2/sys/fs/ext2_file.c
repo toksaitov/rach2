@@ -37,7 +37,7 @@ int ext2_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
     } else {
         *handle = &n->file_handle;
     }
-    ext2_node_ref(n, 1);
+    ext2_node_opened(n);
     return 0;
 }
 

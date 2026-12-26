@@ -507,6 +507,9 @@ void vfs_ino_forget(struct vfs_mount *mnt, uint64_t ino)
  * unlinked file (`lifecycle_record_row`), and the calls that let it go. */
 static void *evict_node, *evict_handle;
 static int evict_calls;
+/* What another holder does behind the look for a record that finds none, once.
+ * */
+static void (*evict_rival)(void);
 
 /** Let the record's writer go, as filemap.c's `filemap_evict_unlinked`
  * does at the put that leaves only its two holds: its handle released and
@@ -514,9 +517,14 @@ static int evict_calls;
 void filemap_evict_unlinked(struct vfs_mount *mnt, uint64_t ino, void *node)
 {
     void *handle = evict_handle;
+    void (*rival)(void) = evict_rival;
 
     (void)ino;
     if (node != evict_node || !handle) {
+        evict_rival = 0;
+        if (rival) {
+            rival();
+        }
         return;
     }
     evict_calls++;
@@ -11086,6 +11094,51 @@ static void drained_record_row(void)
     check(unmount_rw() == 0 && e2fsck_clean(wimg), "and the volume is clean");
 }
 
+/**
+ * A put of a removed file that three hold, which finds no record of its
+ * mappings, while one of the other two maps the file, with a store that no
+ * write-back can put on the volume, and both go: the count is three again when
+ * the put lowers it, and it must look for the record once more, or the file
+ * keeps its block and its inode until the flusher's next pass.
+ */
+static void asked_record_row(void)
+{
+    struct vfs_statfs before, after;
+    unsigned char data[4096];
+    int rc;
+
+    wbytes = build_image(wimg, 4096, 128, PROFILE, 16, "tree");
+    use_image(wimg, wbytes);
+    stop_after = -1;
+    evict_handle = 0;
+    memset(data, 0x3C, sizeof(data));
+    drained =
+        mount_rw() == 0 && OPS->statfs(&mnt, &before) == 0 ? make_file(mnt.root, "asked", &rc) : 0;
+    if (!drained || write_at(drained, data, sizeof(data), 0) != 0) {
+        check(0, "the asked record's file is made and written");
+        unmount_image();
+        return;
+    }
+    OPS->hold(&mnt, drained);
+    OPS->hold(&mnt, drained);
+    check(OPS->unlink(&mnt, mnt.root, "asked") == 0 && (drained->refs & EXT2_REF_HOLDS) == 3,
+          "a removed file has three holders and no record");
+    evict_node = 0;
+    evict_calls = 0;
+    evict_rival = raced_map;
+    OPS->put(&mnt, drained);
+    check(
+        !evict_rival && raced_rc == 0,
+        "the file is mapped, and the others go, between the put's look for a record and its step");
+    check(evict_calls == 1 && !evict_handle, "and the put looks again and lets the record go");
+    evict_rival = 0;
+    raced_record_end();
+    check(OPS->statfs(&mnt, &after) == 0 && after.bfree == before.bfree &&
+              after.ffree == before.ffree,
+          "so that the file's block and its inode are free at once");
+    check(unmount_rw() == 0 && e2fsck_clean(wimg), "and the volume is clean");
+}
+
 /** The rows of a put whose count another holder changed and put back between
  * the put's look and its step, and of the puts that must look for the record
  * of a removed file's mappings after others went. */
@@ -11095,6 +11148,7 @@ static void raced_put_rows(void)
     raced_closed_row();
     reaped_record_row();
     drained_record_row();
+    asked_record_row();
 }
 
 /**

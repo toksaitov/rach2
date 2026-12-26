@@ -178,6 +178,15 @@ void ext2_node_unlinked_set(struct ext2_node *n, int on)
     node_mark(n, EXT2_REF_UNLINKED, on);
 }
 
+/** Take the hold of a new handle on `n`, which the caller holds, and say that
+ * the file may have a record of its mappings that no put has asked for
+ * (EXT2_REF_ASKED). */
+void ext2_node_opened(struct ext2_node *n)
+{
+    ext2_node_ref(n, 1);
+    node_mark(n, EXT2_REF_ASKED, 0);
+}
+
 /** Take a hold on `n`, which the caller found and need not hold, unless its
  * last hold has gone: 1, or 0 with nothing changed. The caller keeps the
  * node's memory meanwhile, by `em->table_lock` or an RCU read section, as
@@ -1327,14 +1336,20 @@ static int node_unref_from(struct ext2_mount *em, struct ext2_node *n, unsigned 
  * (EXT2_REF_UNLINKED), and looked at again when it has changed, by a put
  * beside this one, by the record's or by the call that removes the last name:
  * of any puts at the same time one finds itself the third. The batch is
- * drained before that look, since the drain sleeps: a record made meanwhile,
- * with two other holds given back, leaves the word as it was, and a look from
- * before the drain would lower it with the record not asked.
+ * drained before that look, since the drain sleeps.
+ *
+ * A record may get its writer behind the question whether there is one, and two
+ * other holds be given back, which leaves the count as it was. The put
+ * therefore marks the word before it asks (EXT2_REF_ASKED), in one step from
+ * the word it looked at, and the open of the writer's handle takes the mark
+ * away (`ext2_node_opened`): the step that lowers the count then fails, and the
+ * put asks again. No other put can set the mark again meanwhile, since the
+ * count is three with this put's hold and the writer's two.
  */
 static void node_put(struct ext2_mount *em, struct ext2_node *n, int failed)
 {
     volatile unsigned int *p = (volatile unsigned int *)&n->refs;
-    unsigned int seen;
+    unsigned int seen, asked;
 
     do {
         seen = *p;
@@ -1342,8 +1357,14 @@ static void node_put(struct ext2_mount *em, struct ext2_node *n, int failed)
             (void)ext2_writeback_drain(em);
             seen = *p;
         }
-        if ((seen & EXT2_REF_UNLINKED) && (seen & EXT2_REF_HOLDS) == 3) {
-            filemap_evict_unlinked(em->mnt, n->ino, n);
+        while ((seen & EXT2_REF_UNLINKED) && (seen & EXT2_REF_HOLDS) == 3) {
+            asked = seen | EXT2_REF_ASKED;
+            if (arch_atomic_cmpxchg(p, seen, asked) == seen) {
+                filemap_evict_unlinked(em->mnt, n->ino, n);
+                seen = asked;
+                break;
+            }
+            seen = *p;
         }
     } while (!node_unref_from(em, n, seen, failed));
 }
