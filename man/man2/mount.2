@@ -1114,8 +1114,11 @@ There is no current process.
 .It Bq Er EUCLEAN
 The journal of an ext3 or ext4 volume holds changes to replay and is damaged,
 or lies elsewhere after its replay.
-A remount to make such a mount writable found another volume on the device
-than the one that was mounted, or changes to replay.
+A remount to make an ext2, ext3 or ext4 mount writable found another volume on
+the device than the one that was mounted, or changes to replay;
+or an inode in use had changed on the disk, as when e2fsck repairs the file of
+a mounted image;
+or e2fsck had checked the volume since a fault stopped the mount.
 .El
 .Sh SEE ALSO
 .Xr fsopen 2 ,

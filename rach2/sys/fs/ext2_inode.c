@@ -1939,6 +1939,70 @@ int ext2_inode_ready(struct ext2_mount *em, const struct ext2_node *n, uint64_t 
     return rc != 0 ? rc : ext2_meta_put(&m, 0);
 }
 
+/**
+ * The node on the mount's list after `at`, or the first for a NULL `at`, that
+ * somebody holds, held once more for the caller, or NULL. A dying node is
+ * passed over: it is the inode of a removed file, which no lookup finds. `at`,
+ * which the caller holds and gives back, keeps the place in the list.
+ */
+static struct ext2_node *node_after(struct ext2_mount *em, const struct ext2_node *at)
+{
+    uint32_t flags = ext2_table_lock(em);
+    struct ext2_node *n = at ? at->next : em->nodes;
+
+    while (n && !ext2_node_hold_live(n)) {
+        n = n->next;
+    }
+    ext2_table_unlock(em, flags);
+    return n;
+}
+
+/**
+ * Compare each inode in memory with its slot on the volume, for a remount to
+ * write that has just read the volume again (`volume_again`). One whose fields
+ * differ, but for its times, was changed there by somebody else, and a store of
+ * the node would put back what it was. The node of an open file cannot be
+ * loaded anew, since a writer that waits for the remount may hold its lock. A
+ * load under way is waited for, which may have read the slot before the cache
+ * was dropped. The caller has closed the mount to writers (`ext2_em_close`), no
+ * node owes a store, and it holds no file lock. 0; -EUCLEAN, logged as `ext2:
+ * remount: inode N: in use and changed on the disk`; or the read's -errno.
+ */
+int ext2_nodes_same(struct ext2_mount *em)
+{
+    uint8_t was[EXT2_SLOT], now[EXT2_SLOT];
+    struct ext2_node *at = 0, *n;
+    int rc = 0;
+
+    while (rc == 0 && (n = node_after(em, at)) != 0) {
+        if (at) {
+            ext2_put(em->mnt, at);
+        }
+        at = n;
+        while (!node_settled(n)) {
+            wq_wait_event_nointr(&em->node_wq, node_settled, n);
+        }
+        if (n->state != N_LIVE) {
+            continue;
+        }
+        rc = slot_read(em, READ_QUIET, n->ino, was, em->inode_size);
+        if (rc == 0) {
+            k_memcpy(now, was, em->inode_size);
+            inode_encode(em, n, now);
+            if (inode_field_changed(was, now, em->inode_size) ||
+                ext2_attrs_inside(em, n, was) != n->attrs_inside) {
+                klog(KLOG_WARN, "ext2", "remount: inode %d: in use and changed on the disk",
+                     (int)n->ino);
+                rc = -EUCLEAN;
+            }
+        }
+    }
+    if (at) {
+        ext2_put(em->mnt, at);
+    }
+    return rc;
+}
+
 /** The store of `n` found a field changed in memory without the mark: log it,
  * report it, and fence the node (`n->fenced`). The caller holds no buffer.
  * -EIO. */

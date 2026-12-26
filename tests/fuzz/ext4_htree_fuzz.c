@@ -47,6 +47,7 @@
  * fuzz-deps: tests/host/compat/dcache_none.c tests/host/compat/psi_none.c
  * fuzz-deps: tests/host/compat/filemap_none.c
  * fuzz-deps: tests/host/compat/jbd2_abort_host.c
+ * fuzz-deps: tests/host/compat/filecache_none.c
  */
 #include "../../rach2/sys/fs/ext2_internal.h"
 #include "../../rach2/sys/fs/crc32c.h"

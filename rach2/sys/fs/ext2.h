@@ -40,7 +40,8 @@
  * -ENOMEM. It mounts read-only, with the reason recorded, a volume with an
  * unknown read-only-compatible feature, one whose journal cannot be used, and
  * one with a journal whose valid bit is clear. A remount to writable of a
- * volume that its features or its journal keep read-only is -EROFS. A volume
+ * volume that its features or its journal keep read-only is -EROFS, and of one
+ * that somebody else changed under an inode in use -EUCLEAN. A volume
  * without a journal that has blocks below 4096 bytes is written as on a mount
  * with `dirsync`, each change on the device before the next.
  *

@@ -39,6 +39,7 @@
  * host-deps: tests/host/compat/dcache_none.c tests/host/compat/psi_none.c
  * host-deps: tests/host/compat/jbd2_abort_host.c
  * host-deps: tests/host/compat/filemap_none.c
+ * host-deps: tests/host/compat/filecache_none.c
  *
  * Each volume has small groups, most of which mke2fs has only marked as never
  * used, and the test fills all that such a mark says nothing of, the bitmaps

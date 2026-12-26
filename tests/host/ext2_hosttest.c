@@ -43,6 +43,7 @@
  * host-deps: tests/host/compat/ids_root.c tests/host/compat/walkseq_host.c
  * host-deps: tests/host/compat/psi_none.c tests/host/compat/overlay_none.c
  * host-deps: tests/host/compat/filemap_none.c tests/host/compat/writes_none.c
+ * host-deps: tests/host/compat/filecache_none.c
  * host-first: its interruption matrices run for minutes
  *
  * The volumes are made here from a staged tree by the host's mke2fs with the
@@ -11894,6 +11895,7 @@ static void time_rows(void)
 #include "ext2_newname_rows.h"
 #include "ext2_keptname_rows.h"
 #include "ext2_refused_rows.h"
+#include "ext2_again_rows.h"
 #include "ext2_dir_hint_rows.h"
 #include "ext2_dir_room_rows.h"
 #include "ext2_dir_share_rows.h"
@@ -11952,6 +11954,7 @@ static const struct {
     {"--kept-names-only", kept_rows},
     {"--lost-names-only", kept_lost_rows},
     {"--refused-names-only", refused_rows},
+    {"--again-only", again_rows},
 };
 
 /* The rows that walk a stop after each write, which run the longest: about
@@ -12124,6 +12127,7 @@ int main(int argc, char **argv)
     newname_rows();
     kept_rows();
     refused_rows();
+    again_rows();
     long_finish(pids);
 
 finish:

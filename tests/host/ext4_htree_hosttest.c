@@ -39,6 +39,7 @@
  * host-deps: tests/host/compat/dcache_none.c tests/host/compat/psi_none.c
  * host-deps: tests/host/compat/filemap_none.c
  * host-deps: tests/host/compat/jbd2_abort_host.c
+ * host-deps: tests/host/compat/filecache_none.c
  *
  * The rows change one directory, `d`, name by name. In place of ext2_tx.c
  * stands a model of the journal: a handle counts the blocks it changes against

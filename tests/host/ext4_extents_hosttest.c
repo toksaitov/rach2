@@ -37,6 +37,7 @@
  * host-deps: tests/host/compat/dcache_none.c tests/host/compat/psi_none.c
  * host-deps: tests/host/compat/filemap_none.c
  * host-deps: tests/host/compat/jbd2_abort_host.c
+ * host-deps: tests/host/compat/filecache_none.c
  *
  * The volume is a file mapped into the test, so that mke2fs, debugfs and e2fsck
  * work on the bytes the driver does. A reader of the test's own, which shares

@@ -795,11 +795,14 @@ struct ext2_mount {
     uint32_t compat, incompat, ro_compat;
     uint32_t new_extra; /* the i_extra_isize of an inode made here, 0 on 128-byte inodes */
     uint32_t state;     /* s_state: EXT2_VALID_FS and EXT2_ERROR_FS */
-    /* With a journal, `state` as the superblock was last read or stored: an
-     * error bit that this lacks is known in memory alone. And s_lastcheck as
-     * it was read, which `e2fsck` changes. */
+    /* `state` as the superblock was last read or stored: an error bit that this
+     * lacks is known in memory alone. And s_lastcheck as it was read, which
+     * `e2fsck` changes. */
     uint32_t state_stored, last_check;
-    volatile unsigned int dir_check_epoch; /* odd during a check, even between checks */
+    /* Odd while a check may repair the volume or a remount reads it again, and
+     * even between: what a node keeps of blocks that were read in another
+     * epoch, a directory's summaries and path and a file's run, is not used. */
+    volatile unsigned int dir_check_epoch;
     /* What a fault met at run time does, an EXT2_ERRORS_ value: s_errors,
      * or `errors=` of the mount's or a remount's options; 0 only before
      * the constructor reads the superblock. */
@@ -1267,6 +1270,7 @@ int ext2_extra_has(const struct ext2_node *n, uint32_t end);
 int ext2_fast_link(const struct ext2_mount *em, const struct ext2_node *n);
 int ext2_inode_load(struct ext2_mount *em, uint32_t ino, struct ext2_node *n);
 int ext2_inode_check_load(struct ext2_mount *em, uint32_t ino, struct ext2_node *n);
+int ext2_nodes_same(struct ext2_mount *em);
 int ext2_stale(struct ext2_mount *em, uint32_t ino);
 struct ext2_node *ext2_node_for(struct ext2_mount *em, uint32_t ino, int *rc);
 void ext2_put(struct vfs_mount *mnt, void *node);

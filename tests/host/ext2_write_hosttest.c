@@ -36,6 +36,7 @@
  * host-deps: tests/host/compat/fsize_none.c tests/host/compat/spin_none.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/dcache_none.c tests/host/compat/psi_none.c
+ * host-deps: tests/host/compat/filecache_none.c
  *
  * Every free block of a new volume holds the bytes OLD, another user's, which
  * no row writes. The disk has a cache of its own, which a flush alone puts on

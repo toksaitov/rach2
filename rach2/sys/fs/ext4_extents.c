@@ -395,6 +395,7 @@ int ext4_extent_find(struct ext2_mount *em, const struct ext2_node *n, uint32_t 
                      uint32_t most, struct ext2_run *run)
 {
     struct ext4_extent_cache found = n->extent;
+    uint32_t epoch = em->dir_check_epoch;
     struct tree_path path;
     int rc;
 
@@ -402,7 +403,7 @@ int ext4_extent_find(struct ext2_mount *em, const struct ext2_node *n, uint32_t 
         run->count = 0;
         return -EFBIG;
     }
-    if (index - found.index < found.count) {
+    if (index - found.index < found.count && found.epoch == epoch) {
         run_from(&found, index, most, run);
         return 0;
     }
@@ -422,6 +423,7 @@ int ext4_extent_find(struct ext2_mount *em, const struct ext2_node *n, uint32_t 
         found.count = (path.after.count != 0 ? path.after.index : path.end) - found.index;
         found.state = EXT2_RUN_HOLE;
     }
+    found.epoch = epoch;
     run_from(&found, index, most, run);
     if ((n->mode & S_IFMT_) == S_IFREG_) {
         /* What is kept is no part of the file, which `const` speaks of. */
@@ -858,13 +860,14 @@ static int tree_start(struct tree_change *c, struct ext2_mount *em, struct ext2_
 }
 
 /** Keep the extent `e` of the regular file `n` for the next look-up. */
-static void tree_keep(struct ext2_node *n, const struct tree_extent *e)
+static void tree_keep(const struct ext2_mount *em, struct ext2_node *n, const struct tree_extent *e)
 {
     if ((n->mode & S_IFMT_) == S_IFREG_) {
         n->extent.phys = e->phys;
         n->extent.index = e->index;
         n->extent.count = e->count;
         n->extent.state = e->unwritten ? EXT2_RUN_UNWRITTEN : 0;
+        n->extent.epoch = em->dir_check_epoch;
     }
 }
 
@@ -928,7 +931,7 @@ static int tree_take(struct ext2_mount *em, struct ext2_node *n, uint32_t index,
         }
         return rc;
     }
-    tree_keep(n, &e);
+    tree_keep(em, n, &e);
     run->phys = first;
     run->count = (uint32_t)got;
     run->state = EXT2_RUN_NEW | (unwritten ? EXT2_RUN_UNWRITTEN : 0);
@@ -970,7 +973,7 @@ static int tree_mark(struct ext2_mount *em, struct ext2_node *n, uint32_t index,
     tree_edit_make(&c, put, i, 1);
     rc = tree_change(&c, ext2_alloc_hint(em));
     if (rc == 0) {
-        tree_keep(n, &put[made]);
+        tree_keep(em, n, &put[made]);
         run->count = count;
         run->state = unwritten ? EXT2_RUN_UNWRITTEN : 0;
     }

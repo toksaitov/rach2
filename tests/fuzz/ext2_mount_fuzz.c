@@ -64,6 +64,7 @@
  * fuzz-deps: tests/host/compat/spinlock_host.c tests/host/compat/rcu_none.c
  * fuzz-deps: tests/host/compat/dcache_none.c tests/host/compat/psi_none.c
  * fuzz-deps: tests/host/compat/filemap_none.c
+ * fuzz-deps: tests/host/compat/filecache_none.c
  */
 #include "../../rach2/sys/block/disk.h"
 #include "../../rach2/sys/fs/ext2.h"

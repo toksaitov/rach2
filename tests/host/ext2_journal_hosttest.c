@@ -42,6 +42,7 @@
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/dcache_none.c tests/host/compat/psi_none.c
  * host-deps: tests/host/compat/filemap_none.c tests/host/compat/sparse_host.c
+ * host-deps: tests/host/compat/filecache_none.c
  *
  * One thread does everything: no thread of the journal runs, so whoever waits
  * for a commit makes it (`jbd2_turn_here`).
@@ -1636,6 +1637,116 @@ static void damaged_mended(const struct shape *s, int inodes)
     went(volume_unmount(), "the last unmount");
     busy_judge("mended");
     free(made);
+}
+
+static uint32_t name_ino(void *dir, const char *name, uint32_t *links);
+
+/** A file is open on a mount to read while `e2fsck` mends its count of links.
+ * A remount to write is refused, since a store of the inode in memory would put
+ * the wrong count back, and is made once the file is closed. */
+static void changed_open(const struct shape *s)
+{
+    uint8_t *made = volume_make(s);
+    void *node = 0;
+    uint32_t ino, links;
+    int rc;
+
+    row_begin(made, s->name);
+    recording = 0;
+    step = "an open file mended";
+    went(volume_mount(s->type, 0, ""), "the mount");
+    name_make(mnt.root, "a", 5000);
+    ino = name_ino(mnt.root, "a", &links);
+    went(volume_unmount(), "the unmount");
+    wr16(v_inode(disk, ino) + 26, 3);
+    went(volume_mount(s->type, VFS_MS_RDONLY, ""), "a mount to read");
+    went(OPS->lookup(&mnt, mnt.root, "a", &node), "the look-up");
+    wr16(v_inode(disk, ino) + 26, 1);
+    records[0] = 0;
+    rc = OPS->remount(&mnt, 0, "");
+    check(rc == -EUCLEAN && strstr(records, "in use and changed on the disk") != 0,
+          "a remount to write with the file open: %d: %s", rc, records);
+    check(em->mode == EXT2_MODE_RO && !v_needs(disk), "a refused remount left the mode %d",
+          em->mode);
+    OPS->put(&mnt, node);
+    went(OPS->remount(&mnt, 0, ""), "a remount to write once it is closed");
+    mnt.flags &= ~VFS_MS_RDONLY;
+    name_remove(mnt.root, "a", 0);
+    went(volume_unmount(), "the last unmount");
+    busy_judge("removed");
+    free(made);
+}
+
+/** A file whose tree has a leaf of its own is open on a mount to read, and the
+ * run read last is kept with its inode. The leaf then has the blocks of the
+ * first two runs the other way round, as `e2fsck` gives a file a new block for
+ * one that two files had: the inode is as it was, and after a remount to write
+ * a read goes by the leaf on the disk. */
+static void changed_leaf(const struct shape *s)
+{
+    uint8_t *made = volume_make(s), *leaf, was[4];
+    static uint8_t got[4096];
+    void *node = 0, *open = 0;
+    struct ext2_run run;
+    uint32_t ino, i;
+
+    row_begin(made, s->name);
+    recording = 0;
+    step = "a leaf changed";
+    went(volume_mount(s->type, 0, ""), "the mount");
+    name_make(mnt.root, "a", (uint32_t)s->block);
+    went(OPS->lookup(&mnt, mnt.root, "a", &node), "the look-up");
+    ino = ((struct ext2_node *)node)->ino;
+    went(OPS->open(&mnt, node, 1, &open), "the open");
+    for (i = 2; i < 14; i += 2) {
+        OPS->lock_node(&mnt, node);
+        went(OPS->write(&mnt, open, bytes + i * 100, (uint32_t)s->block, i * (uint32_t)s->block),
+             "a write");
+        OPS->unlock_node(&mnt, node);
+    }
+    OPS->release(&mnt, open);
+    OPS->put(&mnt, node);
+    went(volume_unmount(), "the unmount");
+    went(volume_mount(s->type, VFS_MS_RDONLY, ""), "a mount to read");
+    went(OPS->lookup(&mnt, mnt.root, "a", &node), "the look-up");
+    went(OPS->open(&mnt, node, 0, &open), "the open");
+    went(OPS->read(&mnt, open, got, (uint32_t)s->block, 0), "a read");
+    check(memcmp(got, bytes, (size_t)s->block) == 0, "the first block reads wrong");
+    OPS->lock_node(&mnt, node);
+    went(ext2_map_find(em, node, 0, 1, &run), "a look at the map");
+    OPS->unlock_node(&mnt, node);
+    check(rd16(v_inode(disk, ino) + 40 + 6) == 1, "the tree has no leaf");
+    leaf = disk + (unsigned long)rd32(v_inode(disk, ino) + 40 + 12 + 4) * (unsigned long)s->block;
+    memcpy(was, leaf + 12 + 8, 4);
+    memcpy(leaf + 12 + 8, leaf + 24 + 8, 4);
+    memcpy(leaf + 24 + 8, was, 4);
+    went(OPS->remount(&mnt, 0, ""), "a remount to write");
+    mnt.flags &= ~VFS_MS_RDONLY;
+    OPS->lock_node(&mnt, node);
+    went(ext2_map_find(em, node, 0, 1, &run), "a look at the map");
+    OPS->unlock_node(&mnt, node);
+    check(run.phys == rd32(leaf + 12 + 8), "the map goes by the leaf as it was");
+    went(OPS->read(&mnt, open, got, (uint32_t)s->block, 0), "a read");
+    check(memcmp(got, bytes + 200, (size_t)s->block) == 0, "the file reads as it was");
+    OPS->release(&mnt, open);
+    OPS->put(&mnt, node);
+    went(volume_unmount(), "the last unmount");
+    busy_judge("read");
+    free(made);
+}
+
+/** The rows of a volume that somebody else changed under a mount to read, which
+ * is then made to write. */
+static void changed_rows(void)
+{
+    static const int four[] = {FOUR_SUMLESS, FOUR_SUMLESS + 1};
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        changed_open(&shapes[i]);
+        changed_open(&fours[four[i]]);
+        changed_leaf(&fours[four[i]]);
+    }
 }
 
 /** A volume whose descriptors say that every block and inode of a group is
@@ -3502,6 +3613,7 @@ int main(int argc, char **argv)
                   {"--each-only", each_rows},
                   {"--tail-only", tail_rows},
                   {"--busy-only", busy_rows},
+                  {"--changed-only", changed_rows},
                   {"--sums-only", sums_rows},
                   {"--far-only", far_rows}};
     unsigned i, ran = 0;
