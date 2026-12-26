@@ -1257,6 +1257,26 @@ void filecache_store(const struct fd_entry *e, uint32_t pgoff, uintptr_t phys, u
     (void)epoch;
 }
 
+/** Have no page. */
+uint32_t filecache_has(const struct fd_entry *e, uint32_t first, uint32_t count)
+{
+    (void)e;
+    (void)first;
+    (void)count;
+    return 0;
+}
+
+/** Count no page. */
+void vfs_cachestat(struct vfs_mount *mnt, void *node, uint64_t first, uint64_t last,
+                   struct vfs_cachestat *cs)
+{
+    (void)mnt;
+    (void)node;
+    (void)first;
+    (void)last;
+    k_memset(cs, 0, sizeof(*cs));
+}
+
 /** Lend no page. */
 uint32_t filecache_lend(const struct fd_entry *e, uint32_t first, uint32_t count, uintptr_t *phys,
                         uint32_t refs_each)

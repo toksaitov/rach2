@@ -918,6 +918,24 @@ uint32_t filecache_lend(const struct fd_entry *e, uint32_t first, uint32_t count
                : 0;
 }
 
+uint32_t filecache_has(const struct fd_entry *e, uint32_t first, uint32_t count)
+{
+    const struct fc_page *p;
+    struct fc_file f;
+    uint32_t i, has = 0, flags;
+
+    if (!pages || !e->ofd || !fc_file_of(e->ofd->vmnt, e->ofd->vnode, &f)) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&fc_lock);
+    for (i = 0; i < count; i++) {
+        p = fc_lookup(&f, first + i);
+        has |= (uint32_t)(p && !(p->pfn & FC_LOCK)) << i;
+    }
+    spin_unlock_irqrestore(&fc_lock, flags);
+    return has;
+}
+
 int filecache_holds(const struct vfs_mount *mnt, uint64_t ino, uint32_t pgoff, uintptr_t phys)
 {
     const struct fc_page *p;

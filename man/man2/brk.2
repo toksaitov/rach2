@@ -868,7 +868,13 @@ over a locked region fail with
 .Pp
 .Fn mincore ,
 call 218, stores a byte for each page of a page-aligned range the
-mappings cover: 1 for a page in memory and 0 for one not yet brought in.
+mappings cover: 1 for a page in memory and 0 for one that is not.
+A page of a mapped file is in memory when the kernel has it there, whether or
+not the process has touched it, so the call tells how much of a file is cached.
+The pages of a file that the caller neither owns nor may write are all
+reported as 1, since they would tell what other processes read.
+A file system that keeps no file pages in memory has only those the process
+has touched.
 .Ss Limits
 The soft
 .Dv RLIMIT_AS
@@ -938,9 +944,9 @@ It also maps eight anonymous read-write pages, checks their contents,
 and unmaps them, and takes the room between the break and the mmap base
 with reservations until one is placed below the break.
 .Pa tests/musl/callsmusl.c
-locks and unlocks a mapped range, is refused one with a gap, and reads a
-touched page's residency with
-.Fn mincore .
+locks and unlocks a mapped range, is refused one with a gap, and reads with
+.Fn mincore
+the residency of a touched page and of a file's pages never touched.
 .Sh DIAGNOSTICS
 An unsuccessful VMA insertion by
 .Nm mmap2
