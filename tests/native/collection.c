@@ -307,8 +307,10 @@ static int requested(const struct nc_inventory *i, int argc, char **argv, int fi
             return 0;
         }
         for (int old = first; old < n; old++)
-            if (!strcmp(argv[old], argv[n]))
+            if (!strcmp(argv[old], argv[n])) {
+                fprintf(stderr, "native: case named twice: %s\n", argv[n]);
                 return 0;
+            }
     }
     return 1;
 }
