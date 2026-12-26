@@ -72,14 +72,17 @@ struct lock_req {
  * A record lock request `cmd` (LOCK_GET, LOCK_SET or LOCK_WAIT) on the file
  * `key`, for the calling thread's descriptor table, or with `ofd` non-NULL
  * for that open file description; a lock set records the calling process's
- * id for LOCK_GET to report. Returns 0 or -errno.
+ * id for LOCK_GET to report. Returns 0 or -errno; when the heap has no room,
+ * with nothing changed, -ENOLCK or the -ENOMEM of a call that waits and runs
+ * again (`call_refused_as`).
  */
 int32_t lock_record(const struct lock_key *key, struct open_file *ofd, int cmd,
                     struct lock_req *req);
 
 /**
  * flock(2): `op` is LOCK_SH, LOCK_EX or LOCK_UN, with LOCK_NB for no wait,
- * by the description `ofd` of the file `key`. Returns 0 or -errno.
+ * by the description `ofd` of the file `key`. Returns 0 or -errno; when the
+ * heap has no room, as `lock_record`.
  */
 int32_t lock_flock(const struct lock_key *key, struct open_file *ofd, int op);
 

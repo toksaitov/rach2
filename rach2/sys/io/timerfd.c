@@ -12,6 +12,7 @@
 #include "../fs/fd.h"
 #include "../fs/file.h"
 #include "../proc/process.h"
+#include "../proc/refusal.h"
 #include "../proc/sched.h"
 #include "../proc/tgroup.h"
 #include "../proc/waketime.h"
@@ -2055,7 +2056,7 @@ long sys_timer_create(struct isr_params *params)
     }
     t = kzalloc(sizeof(*t));
     if (!t) {
-        return -EAGAIN;
+        return call_refused_as(-EAGAIN);
     }
     hrtimer_init(&t->hr, ktimer_run);
     if (ptimer_clock(t, clock) != 0) {

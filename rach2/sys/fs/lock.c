@@ -5,6 +5,7 @@
 #include "lock.h"
 
 #include "../proc/process.h"
+#include "../proc/refusal.h"
 #include "../proc/wait_queue.h"
 #include "../mm/kheap.h"
 #include "../lib/kerrno.h"
@@ -207,8 +208,8 @@ struct record_want {
 #define RECORD_SPARES 2
 
 /**
- * Make the RECORD_SPARES records of `spare` from the heap. 0, or -ENOLCK
- * with none taken.
+ * Make the RECORD_SPARES records of `spare` from the heap. 0, or the call's
+ * result, ENOLCK or a wait for memory (`call_refused_as`), with none taken.
  */
 static int32_t record_spares(struct file_lock **spare)
 {
@@ -220,7 +221,7 @@ static int32_t record_spares(struct file_lock **spare)
             while (i > 0) {
                 kfree(spare[--i]);
             }
-            return -ENOLCK;
+            return call_refused_as(-ENOLCK);
         }
     }
     return 0;
@@ -416,8 +417,8 @@ int32_t lock_record(const struct lock_key *key, struct open_file *ofd, int cmd,
     }
     spare[0] = spare[1] = NULL;
     if ((req->type != F_UNLCK || req->start != 0 || req->end != LOCK_EOF) &&
-        record_spares(spare) != 0) {
-        return -ENOLCK;
+        (rc = record_spares(spare)) != 0) {
+        return rc;
     }
     if (req->type != F_UNLCK) {
         lock_mark(ofd);
@@ -554,7 +555,7 @@ int32_t lock_flock(const struct lock_key *key, struct open_file *ofd, int op)
     if (want.type != F_UNLCK) {
         spare = kzalloc(sizeof(*spare));
         if (!spare) {
-            return -ENOLCK;
+            return call_refused_as(-ENOLCK);
         }
         lock_mark(ofd);
     }
