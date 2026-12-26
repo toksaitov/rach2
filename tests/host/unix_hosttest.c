@@ -449,8 +449,9 @@ void mem_balance(void)
 {}
 
 /** Count a wait for a frame: 1 with `wait_frames` more, or 0 with none. */
-int mem_call_wait(void)
+int mem_call_wait(uint64_t *since)
 {
+    (void)since;
     memory_waits++;
     frames_left += wait_frames;
     return wait_frames != 0;

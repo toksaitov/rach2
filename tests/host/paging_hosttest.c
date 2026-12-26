@@ -522,6 +522,12 @@ int mem_would_take(int user_page)
 void mem_frames_ran_out(void)
 {}
 
+/** Nothing: the call that found no frame fails. */
+void mem_no_frame(uint32_t count)
+{
+    (void)count;
+}
+
 /* 0: no frame taken calls the watch. */
 volatile uint32_t mem_watch_below;
 

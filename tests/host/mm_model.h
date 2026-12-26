@@ -799,9 +799,16 @@ int mem_would_take(int user_page)
 void mem_frames_ran_out(void)
 {}
 
-/** 0: memory is never short, so no frame is refused and nothing waits. */
-int mem_call_wait(void)
+/** Nothing: the call that found no frame fails. */
+void mem_no_frame(uint32_t count)
 {
+    (void)count;
+}
+
+/** 0: memory is never short, so no frame is refused and nothing waits. */
+int mem_call_wait(uint64_t *since)
+{
+    (void)since;
     return 0;
 }
 

@@ -1697,11 +1697,13 @@ static int heap_fault(void)
  * `throttled`. The victim ends in the tick `ends` of them. */
 static int heap_call(uint32_t ends)
 {
+    uint64_t since = 0;
+
     heap_ended = -1;
     throttled = 0;
     ends_at = ends;
     mem_heap_refused(5);
-    return mem_call_wait();
+    return mem_call_wait(&since);
 }
 
 /* The processes the heap's rows may end, and what they are. */
@@ -1846,6 +1848,71 @@ static void ask_rows(void)
     }
 }
 
+/** What a request of root's that finds no frame at all marks, from the call
+ * itself, from a reclaim it began and in a swapoff. No frame is free. */
+static void no_frame_marks(void)
+{
+    proc_a.call_refused = 0;
+    check(alloc_frame() == 0 && proc_a.call_refused == CALL_NO_FRAME,
+          "a call of root's that finds no frame free is marked");
+    proc_a.call_refused = 0;
+    check(alloc_frames(4) == 0 && proc_a.call_refused == CALL_NO_FRAME, "for a run too");
+    proc_a.call_refused = 0;
+    check(alloc_frame_below(PAGE_SIZE * 64u) == 0 && proc_a.call_refused == CALL_NO_FRAME,
+          "and for a frame below a limit");
+    proc_a.call_refused = 0;
+    proc_a.reclaiming = 1;
+    check(alloc_frame() == 0 && proc_a.call_refused == 0,
+          "a request of the reclaim it began marks nothing");
+    proc_a.reclaiming = 0;
+    proc_a.swapoff = 1;
+    check(alloc_frame() == 0 && proc_a.call_refused == 0, "nor does one of a swapoff");
+    proc_a.swapoff = 0;
+}
+
+/** A call of root's that found no frame free runs again after a turn of reclaim
+ * and a tick, for four seconds from its first wait, and then fails, whatever is
+ * free by then; the wait for the reserve has no such end. The reserve is that
+ * of a machine of 32 MiB, since the pool's own is less than the frames it keeps
+ * for the devices. */
+static void no_frame_rows(void)
+{
+    static uintptr_t taken[FRAMES];
+    uint32_t n = 0, i;
+    uint64_t since = 0;
+    uintptr_t managed = _managed_frames;
+
+    while ((taken[n] = alloc_frame()) != 0) {
+        n++;
+    }
+    _managed_frames = 4u * FRAMES;
+    irq_on = in_call = 1;
+    no_frame_marks();
+    model_ticks++;
+    throttled = cache_asked = 0;
+    cached_files = file_frames = held_files = listed_files = 1024;
+    proc_a.call_refused = CALL_NO_FRAME;
+    check(mem_call_wait(&since) == 1 && since == model_ticks && throttled != 0 && cache_asked != 0,
+          "the call runs again after reclaim and a tick");
+    model_ticks += 4u * TICK_HZ - 1u;
+    check(mem_call_wait(&since) == 1, "until four seconds are over");
+    model_ticks++;
+    throttled = cache_asked = 0;
+    check(mem_call_wait(&since) == 0 && throttled == 0 && cache_asked == 0,
+          "and then fails at once");
+    cached_files = file_frames = held_files = listed_files = 0;
+    for (i = 0; i < n; i++) {
+        free_frame(taken[i]);
+    }
+    proc_a.call_refused = CALL_REFUSED;
+    check(mem_call_wait(&since) == 1, "one that waits for the reserve has no such end");
+    proc_a.call_refused = 0;
+    check(alloc_frames(FRAMES) == 0 && proc_a.call_refused == 0,
+          "a run that is lacking while many frames are free marks nothing");
+    _managed_frames = managed;
+    irq_on = in_call = 0;
+}
+
 /** A page of a file counts once in what programs can still have, whether the
  * file page cache has it, a mapped file's table, both, or a mapping alone. */
 static void file_frames_rows(void)
@@ -1887,6 +1954,7 @@ int main(int argc, char **argv)
     unmapped_rows();
     share_rows();
     ask_rows();
+    no_frame_rows();
     file_frames_rows();
     kswapd_rows();
     buffer_rows();
