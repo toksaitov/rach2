@@ -6597,9 +6597,10 @@ int vfs_numbers_move(const struct vfs_mount *m)
 }
 
 /**
- * The attributes of the entry `name` of `dir`, into `st`; 0, or -1 when there
- * is none. With `held` not NULL, the entry's node is left there, held until
- * `watched_put`, or NULL without one.
+ * The attributes of the entry `name` of `dir`, into `st`; 0, -ENOMEM when the
+ * lookup was refused memory, or -1 when there is none. With `held` not NULL,
+ * the entry's node is left there, held until `watched_put`, or NULL without
+ * one.
  */
 static int watched_entry(struct vfs_mount *mnt, void *dir, const char *name, struct vfs_stat *st,
                          void **held)
@@ -6610,9 +6611,9 @@ static int watched_entry(struct vfs_mount *mnt, void *dir, const char *name, str
     if (held) {
         *held = NULL;
     }
-    if (!mnt->type->ops->lookup ||
-        mnt->type->ops->lookup(mount_base(mnt), dir, name, &found) != 0) {
-        return -1;
+    rc = mnt->type->ops->lookup ? mnt->type->ops->lookup(mount_base(mnt), dir, name, &found) : -1;
+    if (rc != 0) {
+        return rc == -ENOMEM ? rc : -1;
     }
     rc = watched_node(mnt, found, st);
     if (rc == 0 && held) {
@@ -7139,6 +7140,30 @@ uint64_t vfs_data_at(struct vfs_mount *mnt, void *handle, uint64_t offset, uint6
     return mnt->type->ops->data_at(mount_base(mnt), handle, offset, end);
 }
 
+/** Find, before the entry `name` of `dir` is removed, what inotify is then
+ * told: the entry's attributes into `was`, with its node in `*held` as
+ * `watched_entry` leaves it when `held` is not NULL, and the directory's into
+ * `parent`. 1; 0 with no watch or nothing to tell; or -ENOMEM, and the caller
+ * fails before it has changed anything, so that the call waits for reclaim and
+ * runs again. */
+static int removal_watched(struct vfs_mount *mnt, void *dir, const char *name, struct vfs_stat *was,
+                           void **held, struct vfs_stat *parent)
+{
+    int rc;
+
+    if (held) {
+        *held = NULL;
+    }
+    if (!inotify_mount_watched(mnt)) {
+        return 0;
+    }
+    rc = watched_entry(mnt, dir, name, was, held);
+    if (rc != 0) {
+        return rc == -ENOMEM ? rc : 0;
+    }
+    return watched_node(mnt, dir, parent) == 0;
+}
+
 /** The body of `vfs_unlink_name`, inside `change_begin`. A file's links have
  * changed, which Linux reports to its watches with IN_ATTRIB, before the
  * directory hears of the removal. */
@@ -7160,9 +7185,10 @@ static int unlink_change(struct vfs_mount *mnt, void *dir, const char *name, int
     if (missing && mnt->type->ops->unlink_absent) {
         return mnt->type->ops->unlink_absent(mount_base(mnt));
     }
-    watched = !missing && inotify_mount_watched(mnt) &&
-              watched_entry(mnt, dir, name, &was, &held) == 0 &&
-              watched_node(mnt, dir, &parent) == 0;
+    watched = missing ? 0 : removal_watched(mnt, dir, name, &was, &held, &parent);
+    if (watched < 0) {
+        return watched;
+    }
     name_begin(mnt, dir, name, 1);
     names_begin(mnt, 1, WALK_COUNTED);
     dcache_forget(mount_base(mnt), dir, name);
@@ -7253,8 +7279,10 @@ static int rmdir_change(struct vfs_mount *mnt, void *dir, const char *name, stru
     if (guard_node(mnt, dir) || guard_entry(mnt, dir, name)) {
         return -EPERM; /* may_delete's rule */
     }
-    watched = inotify_mount_watched(mnt) && watched_entry(mnt, dir, name, &was, NULL) == 0 &&
-              watched_node(mnt, dir, &parent) == 0;
+    watched = removal_watched(mnt, dir, name, &was, NULL, &parent);
+    if (watched < 0) {
+        return watched;
+    }
     opened = dir_opened(mnt, dir, name);
     name_begin(mnt, dir, name, 1);
     names_begin(mnt, 1, WALK_COUNTED);
@@ -7556,30 +7584,30 @@ void vfs_binds_renamed(const struct vfs_rename_hold *h)
     kfree(now);
 }
 
-/** The hold `h` of the rename of `oldname` in `opar`, or with `swap` of the
- * exchange with `newname` in `npar`, when it is to move a directory that may be
- * above a mount or the source of a bind, and NULL otherwise: by the nodes the
- * hold has locked, or on a type whose nodes have no locks by a lookup, once
- * `places_on` finds one. */
-static struct vfs_rename_hold *rename_moves_dir(const struct vfs_ref *opar, const char *oldname,
-                                                const struct vfs_ref *npar, const char *newname,
-                                                int swap, struct vfs_rename_hold *h)
+/** Whether the rename of `oldname` in `opar`, or with `swap` the exchange with
+ * `newname` in `npar`, whose hold is `h`, is to move a directory that may be
+ * above a mount or the source of a bind: by the nodes the hold has locked, or
+ * on a type whose nodes have no locks by a lookup, once `places_on` finds one.
+ * 1, 0, or -ENOMEM. */
+static int rename_moves_dir(const struct vfs_ref *opar, const char *oldname,
+                            const struct vfs_ref *npar, const char *newname, int swap,
+                            const struct vfs_rename_hold *h)
 {
     struct vfs_mount *mnt = opar->mnt;
     struct vfs_stat st;
-    int moves;
+    int rc;
 
     if (!h || vfs_file_locked(mnt)) {
-        return h && h->dirs ? h : NULL;
+        return h && h->dirs;
     }
     if (!places_on(mount_base(mnt))) {
-        return NULL;
+        return 0;
     }
-    moves = watched_entry(mnt, opar->node, oldname, &st, NULL) == 0 && watched_isdir(&st);
-    if (!moves && swap) {
-        moves = watched_entry(mnt, npar->node, newname, &st, NULL) == 0 && watched_isdir(&st);
+    rc = watched_entry(mnt, opar->node, oldname, &st, NULL);
+    if (swap && rc != -ENOMEM && !(rc == 0 && watched_isdir(&st))) {
+        rc = watched_entry(mnt, npar->node, newname, &st, NULL);
     }
-    return moves ? h : NULL;
+    return rc == -ENOMEM ? rc : rc == 0 && watched_isdir(&st);
 }
 
 /** Note in the hold `h` of the rename of `oldname` in `opar` to `newname` in
@@ -7657,22 +7685,31 @@ struct rename_watch {
 
 /** Find in `w`, before the rename of `oldname` in `opar` to `newname` in
  * `npar`, what `rename_told` then reports: nothing with no watch, and nothing
- * when both names are one file's, whose rename changes nothing. */
-static void rename_watched(const struct vfs_ref *opar, const char *oldname,
-                           const struct vfs_ref *npar, const char *newname, struct rename_watch *w)
+ * when both names are one file's, whose rename changes nothing. 0, or -ENOMEM
+ * with nothing held, and the rename fails before it has changed anything. */
+static int rename_watched(const struct vfs_ref *opar, const char *oldname,
+                          const struct vfs_ref *npar, const char *newname, struct rename_watch *w)
 {
     struct vfs_mount *mnt = opar->mnt;
+    int rc;
 
-    w->held[0] = w->held[1] = NULL;
+    w->held[1] = NULL;
     w->had_target = 0;
-    w->told = inotify_mount_watched(mnt) &&
-              watched_entry(mnt, opar->node, oldname, &w->moved, &w->held[0]) == 0 &&
-              watched_node(mnt, opar->node, &w->from) == 0 &&
-              watched_node(mnt, npar->node, &w->to) == 0;
+    w->told = removal_watched(mnt, opar->node, oldname, &w->moved, &w->held[0], &w->from);
+    if (w->told < 0) {
+        return w->told;
+    }
+    w->told = w->told && watched_node(mnt, npar->node, &w->to) == 0;
     if (w->told) {
-        w->had_target = watched_entry(mnt, npar->node, newname, &w->replaced, &w->held[1]) == 0;
+        rc = watched_entry(mnt, npar->node, newname, &w->replaced, &w->held[1]);
+        if (rc == -ENOMEM) {
+            watched_put(mnt, w->held[0]);
+            return rc;
+        }
+        w->had_target = rc == 0;
         w->told = !w->had_target || w->replaced.ino != w->moved.ino;
     }
+    return 0;
 }
 
 /** Tell inotify of the rename that `w` was found for, an exchange with `swap`,
@@ -7743,9 +7780,13 @@ static int rename_change(const struct vfs_ref *opar, const char *oldname,
     if (flags && !vfs_renames_flags(mnt)) {
         return -EINVAL;
     }
-    rename_watched(opar, oldname, npar, newname, &watch);
+    rc = rename_moves_dir(opar, oldname, npar, newname, swap, h);
+    moves = rc > 0 ? h : NULL;
+    rc = rc >= 0 ? rename_watched(opar, oldname, npar, newname, &watch) : rc;
+    if (rc != 0) {
+        return rc;
+    }
     opened = swap ? NULL : dir_opened(mnt, newdir, newname);
-    moves = rename_moves_dir(opar, oldname, npar, newname, swap, h);
     name_begin(mnt, olddir, oldname, 1);
     name_begin(mnt, newdir, newname, 1);
     names_begin(mnt, 1, WALK_RENAME);
