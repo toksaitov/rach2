@@ -33,10 +33,10 @@
  * mounted volume fails, the mount goes read-only, /proc/mounts says so,
  * and the next write answers EROFS.
  *
- * `lagprobe latefail [TYPE]`, under a later `rach2.blockfail`: a file is
- * created, written and synced until a write fails. The mount goes read-only
- * and unmounts with its dirty flag still set. The type is vfat unless TYPE
- * names another.
+ * `lagprobe latefail [TYPE]`, under a later `rach2.blockfail`: files are
+ * created until a write fails, which is one of the volume's own structures.
+ * The mount goes read-only and unmounts with its dirty flag still set. The
+ * type is vfat unless TYPE names another.
  *
  * `lagprobe writers [TYPE]`: two children write files on the lagged volume,
  * FAT32 or the type TYPE names, while the parent syncs it; each file reads
@@ -551,13 +551,15 @@ static void run_blockfail(void)
 }
 
 /** `lagprobe latefail [TYPE]`, under the lag with a later write failing: the
- * create succeeds, so the dirty flag was written; then 4 KiB at a time is
- * written and synced until the device fails a write. The mount goes
- * read-only, and the unmount succeeds; the suite then reads the dirty flag
- * from the disk, which the driver does not clear on a read-only mount. */
+ * first create succeeds, so the dirty flag was written; then empty files are
+ * made until the device fails a write. Each write of a create is the volume's
+ * own: one of a file's data that fails once is sent again and costs nothing.
+ * The mount goes read-only, and the unmount succeeds; the suite then reads the
+ * dirty flag from the disk, which the driver does not clear on a read-only
+ * mount. */
 static void run_latefail(void)
 {
-    static char block[4096];
+    char path[] = "/lb/LATE00.TXT";
     int fd, i, rc = 0;
 
     if (syscall2(SYS_MKDIR, (long)"/lb", 0755) != 0) {
@@ -566,18 +568,18 @@ static void run_latefail(void)
     if (syscall5(SYS_MOUNT, (long)"/dev/disk0p2", (long)"/lb", (long)volume_type, 0, 0) != 0) {
         fail("the writable mount through the lag");
     }
-    fd = syscall3(SYS_OPEN, (long)"/lb/LATE.TXT", O_WRONLY | O_CREAT, 0644);
-    if (fd < 0) {
-        fail("the create before the failure");
-    }
-    for (i = 0; i < (int)sizeof(block); i++) {
-        block[i] = (char)('a' + i % 26);
-    }
     for (i = 0; i < 64 && rc == 0; i++) {
-        rc = syscall3(SYS_WRITE, fd, (long)block, (int)sizeof(block));
-        rc = rc == (int)sizeof(block) ? syscall1(SYS_FSYNC, fd) : (rc < 0 ? rc : -EIO);
+        path[8] = (char)('0' + i / 10);
+        path[9] = (char)('0' + i % 10);
+        fd = syscall3(SYS_OPEN, (long)path, O_WRONLY | O_CREAT, 0644);
+        if (fd >= 0) {
+            syscall1(SYS_CLOSE, fd);
+        } else if (i == 0) {
+            fail("the create before the failure");
+        } else {
+            rc = fd;
+        }
     }
-    syscall1(SYS_CLOSE, fd);
     if (rc == 0) {
         fail("no write to the volume failed");
     }

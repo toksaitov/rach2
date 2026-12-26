@@ -365,7 +365,7 @@
     },
     {
       "case_id": "machine.exfat.latefail",
-      "behavior": "a write that fails after the mount set VolumeDirty makes the exFAT mount read-only, the mount still unmounts, and VolumeDirty stays set on the disk",
+      "behavior": "a write of a directory that fails after the mount set VolumeDirty makes the exFAT mount read-only, the mount still unmounts, and VolumeDirty stays set on the disk",
       "units": ["exfat"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
@@ -415,7 +415,7 @@
       "assertions": [
         {
           "assertion_id": "latefail",
-          "checks": "lagprobe latefail exfat exits 0 after LAGPROBE OK: a file is created and written and synced until a write fails, /proc/mounts then says the mount is read-only, and the mount unmounts",
+          "checks": "lagprobe latefail exfat exits 0 after LAGPROBE OK: files are created until a write fails, /proc/mounts then says the mount is read-only, and the mount unmounts",
           "source": "scenario"
         },
         {

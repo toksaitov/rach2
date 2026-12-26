@@ -624,7 +624,7 @@
     },
     {
       "case_id": "machine.mount.latefail",
-      "behavior": "a write the device fails after the FAT32 volume's dirty flag is on the disk puts the mount read-only with a record, and the volume unmounts with the flag still set",
+      "behavior": "a write of a directory that the device fails after the FAT32 volume's dirty flag is on the disk puts the mount read-only with a record, and the volume unmounts with the flag still set",
       "units": ["mount"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
