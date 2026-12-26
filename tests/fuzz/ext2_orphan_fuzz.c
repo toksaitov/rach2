@@ -268,8 +268,8 @@ void ext2_tx_end(struct ext2_tx *t)
 /** The superblock alone may change in no handle, for a report of damage. */
 int ext2_tx_access(struct ext2_mount *mount, struct bbuf *b, uint32_t at, uint32_t len, int fresh)
 {
-    uint64_t blk = ((uint64_t)b->blk * BCACHE_BLOCK_BYTES + at) / SIZE;
-    uint64_t last = ((uint64_t)b->blk * BCACHE_BLOCK_BYTES + at + len - 1) / SIZE;
+    uint64_t blk = ((uint64_t)b->blk * mount->cache_bytes + at) / SIZE;
+    uint64_t last = ((uint64_t)b->blk * mount->cache_bytes + at + len - 1) / SIZE;
     uint32_t i;
 
     (void)fresh;
