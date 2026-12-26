@@ -3459,9 +3459,13 @@ static int32_t fork_shares(process_t *child, process_t *parent, uint32_t flags)
  * in the child's address space through its regions, in a writable one only,
  * a private page taking a copy of its own and a shared one written in place,
  * and in the parent's. A failed store leaves the word as it was, as Linux's
- * does. Either store may sleep, bringing a page in.
+ * does, but for one that was refused memory in the child's: that is -ENOMEM,
+ * before the parent's word is stored, so that the fork gives the child back,
+ * waits for reclaim and runs again (`syscall_refused_again`), where Linux's
+ * child waits in the fault of its own store. 0 otherwise. Either store may
+ * sleep, bringing a page in.
  */
-static void fork_store_ids(process_t *child, const struct fork_req *req)
+static int32_t fork_store_ids(process_t *child, const struct fork_req *req)
 {
     uint32_t pid = pid_seen_by(child, child->pid);
     const vma_t *r;
@@ -3473,7 +3477,11 @@ static void fork_store_ids(process_t *child, const struct fork_req *req)
         writable = r && (r->prot & VM_PROT_WRITE);
         mmap_unlock(child->mm);
         if (writable) {
-            (void)paging_access(child->mm, req->settid, &pid, sizeof(pid), 1);
+            current_proc->call_refused = 0; /* of a request that something else served */
+            if (paging_access(child->mm, req->settid, &pid, sizeof(pid), 1) != 0 &&
+                current_proc->call_refused) {
+                return -ENOMEM;
+            }
         }
     }
     child->clear_child_tid = req->cleartid;
@@ -3481,6 +3489,7 @@ static void fork_store_ids(process_t *child, const struct fork_req *req)
         pid = pid_seen(child->pid);
         (void)copy_to_user((void __user *)req->ptid, &pid, sizeof(pid));
     }
+    return 0;
 }
 
 /**
@@ -3624,7 +3633,10 @@ static process_t *fork_build(process_t *parent, const struct fork_req *req, int3
     if (rc != 0) {
         goto fail;
     }
-    fork_store_ids(child, req);
+    rc = fork_store_ids(child, req);
+    if (rc != 0) {
+        goto fail;
+    }
     return child;
 
 fail:
