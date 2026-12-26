@@ -142,6 +142,30 @@ void frame_ref_some(const uintptr_t *phys, uint32_t which, uint32_t refs_each)
     }
 }
 
+/* The frames that the cache has said it holds (`lru_file_hold`). */
+static unsigned char file_held[FRAMES];
+static uint32_t files_held;
+
+/** Record that the cache holds the frame at `phys`, which it did not. */
+void lru_file_hold(uintptr_t phys, uint32_t holder)
+{
+    uint32_t i = frame_index(phys);
+
+    check(holder == LRU_FILE_CACHE && !file_held[i], "a frame joins the files' count once");
+    file_held[i] = 1;
+    files_held++;
+}
+
+/** Record that the cache lets go of the frame at `phys`, which it held. */
+void lru_file_drop(uintptr_t phys, uint32_t holder)
+{
+    uint32_t i = frame_index(phys);
+
+    check(holder == LRU_FILE_CACHE && file_held[i], "a frame leaves the files' count once");
+    file_held[i] = 0;
+    files_held--;
+}
+
 /** Drop a reference to the frame at `phys`; the references left. */
 uint32_t frame_unref(uintptr_t phys)
 {
@@ -151,6 +175,7 @@ uint32_t frame_unref(uintptr_t phys)
     if (frame_refs[i] > 0) {
         frame_refs[i]--;
     }
+    check(frame_refs[i] > 0 || !file_held[i], "no free frame is in the files' count");
     return frame_refs[i];
 }
 
@@ -1472,6 +1497,8 @@ int main(void)
     check(reads_as(&file_a, 1, 0x44) && !reads_as(&file_a, 0, 0x33),
           "which has the new page and not the old");
 
+    check(files_held == filecache_pages(), "the files' count has the cache's pages");
+
     row_holds_frame();
     row_lend_run();
     row_readahead_locks();
@@ -1484,6 +1511,7 @@ int main(void)
     filecache_forget_mount(&mount);
     check(filecache_pages() == 0 && frame_free_count() == FRAMES,
           "every frame goes back with the mount's pages");
+    check(files_held == 0, "and none stays in the files' count");
     mount.state = VFS_ACTIVE;
     row_batched_drop();
     row_batched_holds();

@@ -145,6 +145,23 @@ void lru_make_anon(uintptr_t phys);
  */
 void lru_set_anon_reclaim(int (*reclaim)(uintptr_t phys, int *freed));
 
+/* Who holds a frame as a page of a file: the file page cache, and the table of
+ * the pages of a mapped file on a disk, which the cache lends its frames. */
+#define LRU_FILE_CACHE 1u
+#define LRU_FILE_TABLE 2u
+
+/** Record that `holder`, LRU_FILE_CACHE or LRU_FILE_TABLE, has taken the frame
+ * at `phys` as a page of a file. Any context. */
+void lru_file_hold(uintptr_t phys, uint32_t holder);
+
+/** Record that `holder` lets the frame at `phys` go, before it gives up its
+ * reference. Any context. */
+void lru_file_drop(uintptr_t phys, uint32_t holder);
+
+/** The frames that the file page cache, a mapped file's table or both hold,
+ * each once; 0 while the lists are off. Any context. */
+size_t lru_file_frames(void);
+
 /*
  * The refault history, Linux's workingset (mm/workingset.c). Whoever evicts
  * a page that may come back, a file's page or an anonymous page

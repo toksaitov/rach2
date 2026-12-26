@@ -574,6 +574,9 @@ static void fill_entry(struct shmem *sh, uintptr_t *e, uint32_t i, uintptr_t phy
         sh->commit++;
     }
     own(sh, i, phys);
+    if (sh->disk) {
+        lru_file_hold(phys, LRU_FILE_TABLE);
+    }
 }
 
 /** Empty the entry `e` of `sh`: a slot of swap it names goes back, and a
@@ -594,6 +597,9 @@ static uintptr_t clear_entry(struct shmem *sh, uintptr_t *e)
         return 0;
     }
     disown(sh, v);
+    if (sh->disk) {
+        lru_file_drop(v, LRU_FILE_TABLE);
+    }
     sh->held--;
     return v;
 }
