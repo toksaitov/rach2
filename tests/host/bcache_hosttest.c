@@ -2805,6 +2805,84 @@ static void image_victim_rows(void)
     bcache_set_limit(BCACHE_BUFFERS);
 }
 
+/** The buffers a batch of `scan` looks and `want` frames gave back, with what
+ * it wrote and looked at and whether it looked at them all. */
+static uint32_t batch(uint32_t want, uint32_t scan, int can_write, uint32_t *written,
+                      uint32_t *scanned, int *same)
+{
+    *written = 0;
+    *scanned = 0;
+    *same = -1;
+    return bcache_scan(want, scan, can_write, written, scanned, same);
+}
+
+/** Whether block `blk` of `dev` is in the cache, asked by the reads a get of it
+ * makes. */
+static int cached(block_device_t *dev, uint64_t blk)
+{
+    int before = reads_made;
+
+    bcache_release(bcache_get(dev, blk));
+    return reads_made == before;
+}
+
+/** Empty the cache, then fill it with `dirty` dirty blocks of `wide` from 100
+ * on, the oldest, and `clean` clean ones from 200 on. */
+static void batch_fill(unsigned dirty, unsigned clean)
+{
+    uint32_t written = 0;
+    unsigned i;
+
+    bcache_sync(&wide);
+    bcache_invalidate(&wide);
+    bcache_shrink(0xFFFFFFFFu, 0, &written);
+    check(bcache_resident() == 0, "the cache is empty before the batches");
+    for (i = 0; i < dirty; i++) {
+        dirty_for(&wide, 100 + i, 0, 0);
+    }
+    for (i = 0; i < clean; i++) {
+        bcache_release(bcache_get_blank(&wide, 200 + i));
+    }
+}
+
+/**
+ * The rows of reclaim's batches, each of which looks at a part of the release
+ * order: one goes on where the last stopped, so that a run of dirty buffers
+ * longer than a batch does not hide the clean ones behind it; a buffer written
+ * clean behind that place is the next to go; and the writing pass comes once
+ * the batches have looked at every buffer and found none to free.
+ */
+static void batch_rows(void)
+{
+    uint32_t written, scanned, got;
+    int same;
+
+    bcache_set_limit(64);
+    batch_fill(20, 6);
+    got = batch(4, 8, 0, &written, &scanned, &same);
+    check(got == 0 && scanned == 8 && same == 0, "a batch of 8 meets 8 of 20 dirty buffers");
+    got = batch(4, 8, 0, &written, &scanned, &same);
+    check(got == 0 && scanned == 8 && same == 0, "the next one the 8 after them");
+    got = batch(4, 8, 0, &written, &scanned, &same);
+    check(got == 4 && scanned == 8 && !cached(&wide, 200), "and the third the clean ones behind");
+    check(bcache_sync(&wide) == 0, "the dirty buffers are written");
+    got = batch(1, 8, 0, &written, &scanned, &same);
+    check(got == 1 && scanned == 1 && !cached(&wide, 100), "the oldest of them goes next");
+
+    batch_fill(20, 0);
+    got = batch(2, 8, 1, &written, &scanned, &same);
+    check(got == 0 && written == 0, "a batch that may write leaves dirty buffers");
+    got = batch(2, 8, 1, &written, &scanned, &same);
+    check(got == 0 && written == 0, "while the batches have not looked at all");
+    got = batch(2, 8, 1, &written, &scanned, &same);
+    check(got == 2 && written == 2, "and writes the frames it wants once they have");
+    got = batch(2, 32, 0, &written, &scanned, &same);
+    check(got == 0 && scanned == 18 && same == 1, "a batch looks at no buffer twice, and says so");
+    bcache_sync(&wide);
+    bcache_invalidate(&wide);
+    bcache_set_limit(BCACHE_BUFFERS);
+}
+
 /** The rows of a file's own writeback, of the blocks written last and what
  * they name, of pointer blocks, of the reserve, of a reclaim after a failed
  * write, of a sort's service point, and of the orders met and the images
@@ -2826,6 +2904,7 @@ static void writeback_rows(void)
     written_read_rows();
     pointer_wait_rows();
     reserve_rows();
+    batch_rows();
     heap_full_rows();
     barred_rows();
     run_flush_rows();

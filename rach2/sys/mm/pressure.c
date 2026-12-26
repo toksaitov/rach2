@@ -819,13 +819,11 @@ int mem_would_take(int user_page)
     return may_take(user_page, &floor, &turn);
 }
 
-/** The buffer cache as a source: its walks start at its oldest buffer, so
- * a second pass at once would look at the same buffers. */
+/** The buffer cache as a source. */
 static uint32_t bcache_source(struct mem_shrinker *s, struct mem_shrink_control *sc)
 {
     (void)s;
-    sc->same = 1;
-    return bcache_scan(sc->want, sc->scan, sc->may_sleep, &sc->written, &sc->scanned);
+    return bcache_scan(sc->want, sc->scan, sc->may_sleep, &sc->written, &sc->scanned, &sc->same);
 }
 
 /** The buffer cache's count of changes (`bcache_changes`). */

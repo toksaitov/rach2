@@ -130,6 +130,13 @@ static struct bbuf *bufs;     /* every buffer, newest first, linked both ways */
 static uint32_t nbufs;        /* how many */
 static struct bbuf *lru_head; /* the keyed buffers, least recently released first */
 static struct bbuf *lru_tail;
+/* Where reclaim's next batch goes on in the release order (`scan_clean`), or
+ * NULL for the oldest buffer: the batches so far could free no older one, and
+ * an older one that is written clean takes its place (`set_clean`). And how
+ * many buffers the batches have looked at since the last one they could free.
+ * Under `cache_spin`. */
+static struct bbuf *scan_from;
+static uint32_t scan_dry;
 static struct bbuf *empties;      /* the buffers keyed to nothing */
 static uint32_t nempties;         /* how many */
 static struct dirty_list dirties; /* the dirty buffers but the firsts */
@@ -485,6 +492,13 @@ static struct bbuf *index_find(const block_device_t *dev, uint64_t blk)
 /* A release leaves a buffer where it is among the last 1/LRU_NEAR of all. */
 #define LRU_NEAR 8u
 
+/** Whether `b` is on the release order, which a buffer made empty or freed
+ * leaves; `cache_spin` is held. */
+static int on_lru(const struct bbuf *b)
+{
+    return b->lru_prev != 0 || lru_head == b;
+}
+
 /** Take `b` off the release order; a buffer not on it is left alone. */
 static void lru_del(struct bbuf *b)
 {
@@ -494,6 +508,9 @@ static void lru_del(struct bbuf *b)
         lru_head = b->lru_next;
     } else {
         return;
+    }
+    if (scan_from == b) {
+        scan_from = b->lru_next;
     }
     if (b->lru_next) {
         b->lru_next->lru_prev = b->lru_prev;
@@ -744,6 +761,9 @@ static void set_clean(struct bbuf *b)
     waits_clear(b);
     ndirty--;
     dirty_unlink(b);
+    if (scan_from && on_lru(b) && (int32_t)(b->stamp - scan_from->stamp) < 0) {
+        scan_from = b;
+    }
 }
 
 /*
@@ -897,13 +917,6 @@ static void buffers_reap(struct bbuf **reap)
  * Linux's LRU scan takes SWAP_CLUSTER_MAX pages at a time under `lru_lock`
  * (mm/vmscan.c:5729). */
 #define WALK_BATCH 32
-
-/** Whether `b` is on the release order, which a buffer made empty or freed
- * leaves; `cache_spin` is held. */
-static int on_lru(const struct bbuf *b)
-{
-    return b->lru_prev != 0 || lru_head == b;
-}
 
 /**
  * Let `cache_spin`, taken with `flags`, go between two batches of a walk,
@@ -7623,8 +7636,9 @@ static int shrink_written(struct bbuf *b, int wrote)
 uint32_t bcache_shrink(uint32_t want, int can_write, uint32_t *written)
 {
     uint32_t scanned = 0;
+    int same;
 
-    return bcache_scan(want, 0xFFFFFFFFu, can_write, written, &scanned);
+    return bcache_scan(want, 0xFFFFFFFFu, can_write, written, &scanned, &same);
 }
 
 uint64_t bcache_changes(void)
@@ -7667,23 +7681,38 @@ static uint32_t scan_empties(uint32_t want, uint32_t scan, uint32_t *got, uint32
     return flags;
 }
 
-/** The walk of the release order for `bcache_scan`, oldest first: frees
+/**
+ * The walk of the release order for `bcache_scan`, oldest first: frees
  * clean buffers nobody holds or waits for and no journal keeps, as
  * `scan_empties` frees the empties. It ends where the buffer it goes on from
- * left the order while `cache_spin` was let go. */
+ * left the order while `cache_spin` was let go. A batch goes on from where the
+ * one before it stopped (`scan_from`), and after the youngest from the oldest,
+ * looking at no buffer twice, as Linux's scan of a list moves the pages it
+ * cannot free out of its way: begun at the oldest each time, the batches met
+ * the same run of dirty buffers and never the clean ones behind it. A walk with
+ * no limit begins at the oldest and leaves the batches' place alone.
+ */
 static uint32_t scan_clean(uint32_t want, uint32_t scan, uint32_t *got, uint32_t *seen,
                            struct bbuf **reap, uint32_t flags)
 {
-    struct bbuf *b, *next;
-    uint32_t n = 0;
+    int batch = scan != 0xFFFFFFFFu;
+    struct bbuf *b = batch && scan_from ? scan_from : lru_head, *next;
+    uint32_t n = 0, most = nbufs - nempties;
 
-    for (b = lru_head; b && *got < want && *seen < scan; b = next) {
+    for (; b && *got < want && *seen < scan && n < most; b = next) {
         next = b->lru_next;
+        if (batch) {
+            scan_from = next;
+            next = next ? next : lru_head;
+            scan_dry++;
+        }
         stat_visits++;
         (*seen)++;
         if (!b->dirty && b->holder == -1 && b->waiters == 0 && b->readers == 0 && !pinned(b)) {
+            next = next == b ? 0 : next;
             buffer_unlink(b, reap);
             (*got)++;
+            scan_dry = 0;
         }
         if (++n % WALK_BATCH == 0 && next) {
             flags = walk_pause(next, reap, flags);
@@ -7738,29 +7767,35 @@ static uint32_t scan_dirty(uint32_t want, uint32_t scan, int budget, uint32_t *w
 /* The walks count each buffer they look at against `scan`, and the writing
  * pass, whose walks `shrink_dirty` makes, adds what they looked at by the
  * visits counted meanwhile; under a budget it makes no more writes than
- * the buffers still wanted. */
+ * the buffers still wanted. A batch that used up its `scan` leaves the writing
+ * pass out, unless the batches have looked at every buffer since the last one
+ * they could free (`scan_dry`): then only a write gives one back, and the pass
+ * may look at `scan` more. */
 uint32_t bcache_scan(uint32_t want, uint32_t scan, int can_write, uint32_t *written,
-                     uint32_t *scanned)
+                     uint32_t *scanned, int *same)
 {
     struct bbuf *reap = 0;
-    uint32_t got = 0, flags, seen = 0;
-    int budget = (int)nbufs * 2;
+    uint32_t got = 0, flags, seen = 0, left;
+    int budget = (int)nbufs * 2, dry;
     uint64_t visits;
 
     flags = cache_lock();
     flags = scan_empties(want, scan, &got, &seen, &reap, flags);
     flags = scan_clean(want, scan, &got, &seen, &reap, flags);
+    dry = scan_dry >= nbufs - nempties;
+    *same = seen >= nbufs;
     cache_unlock(flags);
     buffers_reap(&reap);
     *scanned += seen;
-    if (!can_write || got >= want || seen >= scan) {
+    left = seen < scan ? scan - seen : dry ? scan : 0;
+    if (!can_write || got >= want || left == 0) {
         return got;
     }
     if (scan != 0xFFFFFFFFu && budget > (int)(want - got)) {
         budget = (int)(want - got);
     }
     visits = stat_visits;
-    got += scan_dirty(want - got, scan - seen, budget, written);
+    got += scan_dirty(want - got, left, budget, written);
     *scanned += (uint32_t)(stat_visits - visits);
     return got;
 }
