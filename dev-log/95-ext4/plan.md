@@ -841,6 +841,7 @@ Nor did it find these twenty-seven, which were repaired on 26 December:
 | `/data` could fill up with no word on the desktop until a program failed to save a file | A notice comes when 1 GiB is left, and another at 64 MiB | `6711486955` |
 | When memory was short, a program that wrote a file in memory, as in `/dev/shm`, was told that the disk is full, though swap could have made room | The write waits until there is room, as on Linux, and a program is ended only when nothing else gives any | `e0efd4de34` |
 | Such a write by a service or a container at its memory limit failed in the same way, while most of what it held was pages of files that can be read again | Those pages are given back first | `e0efd4de34` |
+| A program in a service or a container with a limit on its memory was ended when it needed more, though swap had room | Its memory goes to swap, which counts for the service or the container and can have a limit of its own, and a program is ended only when neither has room, as on Linux | `ff2eb19fec`, `147d196c17` |
 | With `vm.overcommit_memory` at 2, a program that stored into a mapped file in memory stood without end once the limit was reached | It gets `SIGBUS`, as on Linux | `4ad61e7dca` |
 | For want of memory a new name in `/dev/shm`, or in another file system in memory, could be refused as on a full disk | The program is told that memory is short. A new file whose own record finds no room is still refused as on a full disk, as on Linux | `184b6e1350` |
 
