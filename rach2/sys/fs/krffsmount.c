@@ -190,32 +190,39 @@ static struct krffs_inode *inode_add(struct krffs_volume *vol, struct krffs_inod
     return other;
 }
 
+/** Make `n`, a blank record from the heap, that of the node at `at`, held, into
+ * `*node`, or free it for the record the node has by now: 0, or -EIO for a
+ * header that cannot be read, with `n` freed. Under `ring`, shared or alone. */
+static int inode_begin(struct krffs_volume *vol, uint64_t at, struct krffs_inode *n, void **node)
+{
+    krffs_node_t head;
+
+    if (krffs_head(vol->fs, at, &head) != 0) {
+        kfree(n);
+        return -EIO;
+    }
+    n->vol = vol;
+    n->refs = 1;
+    n->offset = at;
+    sleep_lock_init(&n->write, &write_record, 0);
+    inode_attrs(n, &head);
+    *node = inode_add(vol, n);
+    return 0;
+}
+
 /** The record of the node at `at`, made when it has none, held, into `*node`:
  * 0, -ENOMEM, or -EIO for a header that cannot be read. Under `ring`, shared
  * or alone. */
 static int inode_for(struct krffs_volume *vol, uint64_t at, void **node)
 {
     struct krffs_inode *n = inode_find(vol, at);
-    krffs_node_t head;
 
-    if (!n) {
-        n = kzalloc(sizeof(*n));
-        if (!n) {
-            return -ENOMEM;
-        }
-        if (krffs_head(vol->fs, at, &head) != 0) {
-            kfree(n);
-            return -EIO;
-        }
-        n->vol = vol;
-        n->refs = 1;
-        n->offset = at;
-        sleep_lock_init(&n->write, &write_record, 0);
-        inode_attrs(n, &head);
-        n = inode_add(vol, n);
+    if (n) {
+        *node = n;
+        return 0;
     }
-    *node = n;
-    return 0;
+    n = kzalloc(sizeof(*n));
+    return n ? inode_begin(vol, at, n, node) : -ENOMEM;
 }
 
 /** Take the record `n` off the list. Under `lock`. */
@@ -1310,13 +1317,15 @@ static void maker_gid(const struct krffs_inode *d, uint32_t *gid, uint32_t *bit)
  * A name that is already there answers -EEXIST. The core would answer
  * success, which would make this a creation of somebody else's file: its
  * mode, its owner and the caller's O_EXCL all belong to the open that finds
- * it. Otherwise 0, -ENAMETOOLONG for a path that does not fit, `made_errno`'s
- * answer for a creation that failed in the core, or -EIO when the new node
- * cannot be found or its owner or its id stored.
+ * it. Otherwise 0, -ENAMETOOLONG for a path that does not fit, -ENOMEM with
+ * nothing made, since the record's room is taken first and the call may so run
+ * again, `made_errno`'s answer for a creation that failed in the core, or -EIO
+ * when the new node cannot be found or its owner or its id stored.
  */
 static int make_node(struct krffs_inode *d, const char *name, uint32_t mode, void **node)
 {
     struct krffs_volume *vol = d->vol;
+    struct krffs_inode *record = NULL;
     int root = is_boot_root(vol);
     uint32_t type = mode & KRFFS_S_IFMT;
     char path[256];
@@ -1333,6 +1342,9 @@ static int make_node(struct krffs_inode *d, const char *name, uint32_t mode, voi
     }
     if (rc == -EIO) {
         return rc;
+    }
+    if (node && !(record = kzalloc(sizeof(*record)))) {
+        return -ENOMEM;
     }
     maker_gid(d, &gid, &bit);
     set.uid = maker_uid();
@@ -1351,6 +1363,7 @@ static int make_node(struct krffs_inode *d, const char *name, uint32_t mode, voi
                                          set.gid);
     }
     if (rc != 0) {
+        kfree(record);
         return made_errno(rc);
     }
     if (!root && !node) {
@@ -1359,9 +1372,10 @@ static int make_node(struct krffs_inode *d, const char *name, uint32_t mode, voi
     made = krffs_child_at(vol->fs, d->offset, name);
     if (made == KRFFS_NO_NODE ||
         (root && (krffs_set_new_owner(vol->fs, made, &set) != 0 || number_apart(vol, made) != 0))) {
+        kfree(record);
         return -EIO;
     }
-    return node ? inode_for(vol, made, node) : 0;
+    return node ? inode_begin(vol, made, record, node) : 0;
 }
 
 /** Create the regular file `name` in `dir`, made by `make_node`, with its

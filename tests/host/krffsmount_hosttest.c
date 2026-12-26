@@ -103,14 +103,19 @@ static void check(int ok, const char *what)
     }
 }
 
-/** Allocate zeroed host storage. */
+/* Set to have `kmalloc`, or the next `kzalloc`, refuse, as a kernel short of
+ * memory does. */
+static int kmalloc_refuses, kzalloc_refuses;
+
+/** Allocate zeroed host storage, or NULL once for `kzalloc_refuses`. */
 void *kzalloc(size_t size)
 {
+    if (kzalloc_refuses) {
+        kzalloc_refuses = 0;
+        return NULL;
+    }
     return calloc(1, size);
 }
-
-/* Set to have `kmalloc` refuse, as a kernel short of memory does. */
-static int kmalloc_refuses;
 
 /** Allocate host storage, zeroed as `kzalloc` does, or NULL while
  * `kmalloc_refuses`. */
@@ -1310,6 +1315,10 @@ static void setgid_group(void)
     kv_put(&mount, node);
     kv_put(&mount, dir);
     vfs_ns_lock(&mount);
+    kzalloc_refuses = 1;
+    check(kv_create(&mount, mount.root, "plain", 0644, &node) == -ENOMEM &&
+              kv_lookup(&mount, mount.root, "plain", &node) == -ENOENT,
+          "a creation that finds no memory for the file's record makes no file");
     check(kv_create(&mount, mount.root, "plain", 0644, &node) == 0, "a file is made in the root");
     vfs_ns_unlock(&mount);
     check(kv_getattr(&mount, node, &st) == 0 && st.gid == 1000,
