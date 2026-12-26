@@ -23,9 +23,11 @@
  * a file of mode 0040 by the 100th of its groups and not without it; a
  * child's list is its own; user 1000 may not set it. A #! line of 200 bytes
  * runs, its argument's inner blanks kept; one whose interpreter's name runs
- * past 256 bytes is ENOEXEC; five scripts, each the interpreter of the one
- * before, run the program with every path in order, named by the first
- * script; six, or a script that names itself, are ELOOP.
+ * past 256 bytes is ENOEXEC; one that names its interpreter by a relative path
+ * runs it from the working directory, and is ENOENT in a directory where that
+ * path leads nowhere; five scripts, each the interpreter of the one before,
+ * run the program with every path in order, named by the first script; six, or
+ * a script that names itself, are ELOOP.
  *
  * Namespaces and isolation: unshare(CLONE_NEWCGROUP) gives a new
  * /proc/self/ns/cgroup and setns returns to the first; a clone with the flag
@@ -122,6 +124,7 @@
 #define LONG_SCRIPT  "/tmp/isomusl.long"
 #define CUT_SCRIPT   "/tmp/isomusl.cut"
 #define SELF_SCRIPT  "/tmp/isomusl.self"
+#define CWD_SCRIPT   "/tmp/isomusl.cwd"
 #define SCRIPT_STEM  "/tmp/isomusl.s"
 #define SCRIPTS      6
 #define LONG_ARG     "long arg  kept"
@@ -163,6 +166,7 @@ enum {
     GROUPS_USER,
     SHEBANG_LONG,
     SHEBANG_CUT,
+    SHEBANG_CWD,
     SHEBANG_NESTED,
     SHEBANG_LOOP,
     CGROUPNS_UNSHARE,
@@ -197,6 +201,7 @@ static const struct {
     {"groups-user", "user 1000 set its groups"},
     {"shebang-long", "a #! line of 200 bytes did not run with its argument"},
     {"shebang-cut", "a #! line whose interpreter's name passes 256 bytes was not ENOEXEC"},
+    {"shebang-cwd", "a #! line did not take a relative interpreter from the working directory"},
     {"shebang-nested", "five nested scripts did not run the program with every path"},
     {"shebang-loop", "six nested scripts or a script naming itself were not ELOOP"},
     {"cgroupns-unshare", "unshare and setns of a cgroup namespace did not move the link"},
@@ -228,6 +233,7 @@ static void cleanup(void)
     unlink(LONG_SCRIPT);
     unlink(CUT_SCRIPT);
     unlink(SELF_SCRIPT);
+    unlink(CWD_SCRIPT);
     for (i = 1; i <= SCRIPTS; i++) {
         snprintf(path, sizeof(path), "%s%d", SCRIPT_STEM, i);
         unlink(path);
@@ -495,6 +501,13 @@ static int image_long(void)
     return probe_words() == 3 && word_is(2, LONG_SCRIPT) && word_is(3, "x");
 }
 
+/** The interpreter that a #! line names by a relative path: the script's path,
+ * then the argument the exec gave. */
+static int image_cwd(void)
+{
+    return probe_words() == 3 && word_is(2, CWD_SCRIPT) && word_is(3, "x");
+}
+
 /** The program at the end of scripts 2 to SCRIPTS: their paths, last
  * first, then the argument the exec gave, and comm the first script's
  * name. */
@@ -548,6 +561,8 @@ static int judge_image(const char *role)
         ok = image_persona(0);
     } else if (strcmp(role, LONG_ARG) == 0) {
         ok = image_long();
+    } else if (strcmp(role, "cwd") == 0) {
+        ok = image_cwd();
     } else if (strcmp(role, "chain") == 0) {
         ok = image_chain();
     } else {
@@ -913,6 +928,40 @@ static int row_shebang_cut(void)
     return ok;
 }
 
+/** The first child of the shebang-cwd row: exec the script in the root, from
+ * where its relative path leads to the program. */
+static int shebang_cwd(void)
+{
+    char *argv[3] = {CWD_SCRIPT, "x", NULL};
+
+    if (chdir("/") == 0) {
+        execv(CWD_SCRIPT, argv);
+    }
+    return 0;
+}
+
+/** The second child: in /tmp the path leads nowhere. */
+static int shebang_elsewhere(void)
+{
+    char *argv[3] = {CWD_SCRIPT, "x", NULL};
+
+    return chdir("/tmp") == 0 && refused(execv(CWD_SCRIPT, argv), ENOENT);
+}
+
+/** The shebang-cwd row: a #! line that names the program by its path without
+ * the first slash. */
+static int row_shebang_cwd(void)
+{
+    char line[128];
+    int ok;
+
+    snprintf(line, sizeof(line), "#!%s cwd\n", self + 1);
+    ok = write_file(CWD_SCRIPT, line, 0755) == 0 && in_child(shebang_cwd) &&
+         in_child(shebang_elsewhere);
+    unlink(CWD_SCRIPT);
+    return ok;
+}
+
 /** Write scripts 1 to SCRIPTS, each the interpreter of the one before and
  * the last run by the program in the role "chain", and the script that
  * names itself. 0, or -1. */
@@ -1215,13 +1264,13 @@ static int row_personality_exec(void)
 
 /* The rows, in the order of the checks. */
 static int (*const rows[CHECKS])(void) = {
-    row_keepcaps,        row_keepcaps_exec, row_securebits_lock,  row_noroot_exec,
-    row_no_setuid_fixup, row_bounding_exec, row_per_operation,    row_ambient_service,
-    row_privilege_drop,  row_groups_many,   row_groups_limit,     row_groups_access,
-    row_groups_fork,     row_groups_user,   row_shebang_long,     row_shebang_cut,
-    row_shebang_nested,  row_shebang_loop,  row_cgroupns_unshare, row_cgroupns_clone,
-    row_cgroupns_user,   row_uid_fork,      row_fd_proc,          row_fd_exec,
-    row_terminal,        row_seccomp_exec,  row_personality_exec,
+    row_keepcaps,        row_keepcaps_exec,  row_securebits_lock, row_noroot_exec,
+    row_no_setuid_fixup, row_bounding_exec,  row_per_operation,   row_ambient_service,
+    row_privilege_drop,  row_groups_many,    row_groups_limit,    row_groups_access,
+    row_groups_fork,     row_groups_user,    row_shebang_long,    row_shebang_cut,
+    row_shebang_cwd,     row_shebang_nested, row_shebang_loop,    row_cgroupns_unshare,
+    row_cgroupns_clone,  row_cgroupns_user,  row_uid_fork,        row_fd_proc,
+    row_fd_exec,         row_terminal,       row_seccomp_exec,    row_personality_exec,
 };
 
 /** Run the isolation checks, or judge the exec child's image when the

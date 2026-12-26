@@ -44,8 +44,8 @@
  *
  * The directory watched is /dev/shm/inotifymusl, or the one the argument
  * `dir=PATH` names, which must be on a tmpfs, as a native run gives it under
- * the case's own (tests/native/Readme.md). A second one, which may be on any
- * file system, is made in the working directory.
+ * the case's own, by a relative path (tests/native/Readme.md). A second one,
+ * which may be on any file system, is made in the working directory.
  *
  * With the argument `run` the program is the one that the check of execve runs:
  * it writes a byte to its output and ends once it has read from its input.
@@ -1148,7 +1148,8 @@ static int run(void)
  * program "p/a" with it, which is removed meanwhile: "p" and the program's own
  * watch hear of its open and reads, "p" of the script's open and close, and
  * once the child has ended both hear of the program's close, with which its
- * watch ends. Returns 0, or 1 once the failure is reported. */
+ * watch ends. A child whose execve fails ends with the call's errno. Returns 0,
+ * or 1 once the failure is reported. */
 static int program_run(int fd)
 {
     static const struct want begun[] = {{1, IN_OPEN, "b"},
@@ -1159,7 +1160,7 @@ static int program_run(int fd)
     static const struct want ended[] = {{2, IN_ATTRIB, ""},         {1, IN_DELETE, "a"},
                                         {1, IN_CLOSE_NOWRITE, "a"}, {2, IN_CLOSE_NOWRITE, ""},
                                         {2, IN_DELETE_SELF, ""},    {2, IN_IGNORED, ""}};
-    int in[2], out[2], status = 0;
+    int in[2], out[2], status = 0, ran;
     pid_t child;
     char c;
 
@@ -1172,21 +1173,21 @@ static int program_run(int fd)
         if (close(in[1]) == 0 && dup2(in[0], 0) == 0 && dup2(out[1], 1) == 1) {
             execl(at("p/b"), "b", (char *)NULL);
         }
-        _exit(127);
+        _exit(errno);
     }
     close(in[0]);
     close(out[1]);
-    if (read(out[0], &c, 1) != 1) {
-        status = fail(PROGRAM_RUN);
-    } else {
+    ran = read(out[0], &c, 1) == 1;
+    if (ran) {
         status = expect(fd, begun, COUNT(begun), PROGRAM_RUN);
     }
-    if (status == 0 && unlink(at("p/a")) != 0) {
+    if (ran && status == 0 && unlink(at("p/a")) != 0) {
         status = fail(PROGRAM_RUN);
     }
     close(in[1]);
     close(out[0]);
     if (waitpid(child, &in[0], 0) != child || (status == 0 && in[0] != 0)) {
+        errno = ran ? errno : WEXITSTATUS(in[0]);
         return status ? 1 : fail(PROGRAM_RUN);
     }
     return status || expect(fd, ended, COUNT(ended), PROGRAM_RUN);
@@ -1198,8 +1199,14 @@ static int program_run(int fd)
 static int alone(int (*row)(int fd), int check)
 {
     int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    int rc = fd < 0 || mkdir(at("p"), 0755) != 0 || mkdir(HERE, 0755) != 0 ? fail(check) : row(fd);
+    int rc = 1;
 
+    if (fd < 0 || mkdir(at("p"), 0755) != 0 || mkdir(HERE, 0755) != 0) {
+        fail(check);
+    } else {
+        errno = 0; /* the row before removed names that were not there */
+        rc = row(fd);
+    }
     close(fd);
     unlink(at("p/a"));
     unlink(at("p/b"));
