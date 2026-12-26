@@ -37,6 +37,7 @@ GNU_RECIPES = $(wildcard vendor/gnu/ports/*.sh)
 # The sources of each stamp, which mk/gnu-image.mk also reads.
 GNU_TOOLCHAIN_SOURCES = vendor/gnu/build_toolchain.sh vendor/gnu/arch.sh vendor/gnu/fetch.sh
 GNU_PORTS_SOURCES = vendor/gnu/build_port.sh vendor/gnu/fetch.sh vendor/gnu/sources.txt $(GNU_RECIPES) \
+    vendor/gnu/ports/util-linux-fstype-list.patch \
     vendor/hostap/connection-failed-rescan.patch vendor/hostap/ctrl-iface-wait-fromlen.patch
 
 .PHONY: gnu-toolchain gnu-ports

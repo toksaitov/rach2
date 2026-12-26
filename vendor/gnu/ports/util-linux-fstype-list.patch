@@ -1,0 +1,21 @@
+findmnt --verify and a list of types in fstab.
+
+fstab(5) lets the third field name several types with commas between, of
+which mount(8) tries each. verify_fstype compared the whole field with the
+type on the disk, and warned of a line that mounts. A list goes to
+match_fstype now, by which mount judges one. A field of one type does not,
+since match_fstype reads the "no" of "none" as a denial.
+
+--- a/misc-utils/findmnt-verify.c
++++ b/misc-utils/findmnt-verify.c
+@@ -473,7 +473,9 @@
+ 		if (type && strcmp(type, "ntfs3") == 0)
+ 			type = "ntfs";
+ 
+-		if (type && !isauto && strcmp(type, realtype) != 0) {
++		/* fstab may name several types, of which mount tries each */
++		if (type && !isauto && strcmp(type, realtype) != 0
++		    && !(strchr(type, ',') && match_fstype(realtype, type))) {
+ 			verify_warn(vfy, _("%s does not match with on-disk %s"), type, realtype);
+ 			goto done;
+ 		}

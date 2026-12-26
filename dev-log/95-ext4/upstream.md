@@ -140,10 +140,10 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Fails: `findmnt --verify` says `[W] ext4,ext3,ext2 does not match with on-disk ext4` for a line of `/etc/fstab` whose third field names several types, the volume's among them. fstab(5) allows such a list, "More than one type may be specified in a comma-separated list", and mount(8) tries each. `verify_fstype` compares the whole field with the one name that libblkid gives, by `strcmp` (`misc-utils/findmnt-verify.c:476`). It is a warning, so the exit status stays 0.
 * Found: 2026-12-25 on the testing PC, milestone 95, task #7058, when the rows of `tests/run gnu` were read against the branch: `/etc/fstab` of the GNU root gives `ext4,ext3,ext2` since `bc20a3a0c1`.
 * Reproduction: `mke2fs -t ext4 v.img 8M`; a file `f` with the line `/full/path/v.img /mnt ext4,ext3,ext2 loop,noauto 0 0`; `findmnt --verify -F f`. With `ext4` alone in the third field the warning is gone, and the other one, that the source is a regular file, stays.
-* Evidence: both runs on Ubuntu with 2.41.3 on 2026-12-25, as the reproduction has them. The row itself has not run since its text was changed.
-* Rach2: nothing to work around. The row `utillinux` of `tests/system/gnu_rows.sh` expects the warning, `8ef6f83097`.
+* Evidence: both runs on Ubuntu with 2.41.3 on 2026-12-25, as the reproduction has them; and in the GNU root on Rach2 on 2026-12-26, with 2.42.4 and a data partition, a warning for each of the two lines of `/etc/fstab`, where the patched program says `Success, no errors or warnings detected`. The builds of both architectures still warn of a list without the type on the disk.
+* Rach2: `ports/util-linux-fstype-list.patch` of `vendor/gnu` gives a list to `match_fstype`, by which `mount` judges one, and the row `utillinux` of `tests/system/gnu_rows.sh` expects no warning. The NixOS system keeps nixpkgs' program, since its `/etc/fstab` names one type in a line, `auto` for the root.
 * Status: unreported.
-* Next: the function on the branch master, read on 2026-12-25 at `1bd40cb3c9d8`, still compares the whole field; look through the project's issues, then report it with the two runs.
+* Next: the function on the branch master, read on 2026-12-25 at `1bd40cb3c9d8`, still compares the whole field; look through the project's issues, then report it with the two runs and the patch.
 
 ## debugfs drops an attribute without a word on a volume that lacks the feature
 
