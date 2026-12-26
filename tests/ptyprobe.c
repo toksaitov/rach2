@@ -45,12 +45,12 @@
  * anything, so that the echo the parent checks is never settled while the
  * child has ECHO off. Every wait ends on what it waits for or on evidence
  * that it cannot come: the readiness line or the child's exit, a reader's
- * state S in /proc/PID/stat or its exit, a released reader's exit or its
- * sleep again after the hangup. No wait counts its looks or its time; the
- * case's watchdog ends a run that stalls. A process closes the ends of a
- * pipe that it does not use, so that a read sees the end of a writer that
- * failed, and SIGPIPE is ignored, so that a write to a reader that failed
- * returns. Prints
+ * state S in /proc/PID/stat or its exit, a released reader's exit. No wait
+ * counts its looks or its time; the case's watchdog ends a run that stalls,
+ * as one does whose hangup leaves a reader blocked. A process closes the
+ * ends of a pipe that it does not use, so that a read sees the end of a
+ * writer that failed, and SIGPIPE is ignored, so that a write to a reader
+ * that failed returns. Prints
  * "PTYPROBE START", then "PTYPROBE OK" or "PTYPROBE FAIL (why)".
  * Freestanding; direct system calls (probe.h).
  *
@@ -436,9 +436,10 @@ static char child_state(int pid)
 /**
  * Wait until the reader `pid` is in state S. A reader closes its master and
  * reads, and has nothing else to sleep on, so state S means it is blocked in
- * its read. Returns 1 then, and 0 once it is a zombie or its stat file
- * cannot be opened, since it can then no longer block. The probe yields
- * between looks, and their number decides nothing.
+ * its read, on the terminal or behind another reader of it. Returns 1 then,
+ * and 0 once it is a zombie or its stat file cannot be opened, since it can
+ * then no longer block. The probe yields between looks, and their number
+ * decides nothing.
  */
 static int reader_blocked(int pid)
 {
@@ -450,33 +451,6 @@ static int reader_blocked(int pid)
             return 1;
         }
         if (state == 0 || state == 'Z') {
-            return 0;
-        }
-        yield();
-    }
-}
-
-/**
- * Wait until the reader `pid`, blocked before the master closed, is reaped
- * with `*status` filled: 1. Returns 0 when it is seen in state S, or its
- * stat file cannot be opened, before it is reaped.
- *
- * Closing the master wakes the slave's readers before close returns
- * (`tty_hangup`), and a released reader reads the end of input twice and
- * exits without sleeping again, so a reader seen asleep after the close was
- * not released and never will be. Until it is reaped or seen asleep, the
- * probe yields and looks again.
- */
-static int reader_released(int pid, int *status)
-{
-    char state;
-
-    for (;;) {
-        if (sys_waitpid(pid, status, WNOHANG) == pid) {
-            return 1;
-        }
-        state = child_state(pid);
-        if (state == 0 || state == 'S') {
             return 0;
         }
         yield();
@@ -503,6 +477,13 @@ static void stop_readers(int *pids)
  * Close the master of a new pair with two canonical readers blocked on the
  * slave, and require the end of input in both, on a first read and again on
  * a second. Returns 1 when both readers saw it, else 0.
+ *
+ * One reader sleeps on the terminal and the other on the lock of its readers
+ * (`pts_read`), so the close wakes the first, whose return lets the second
+ * read, and either may sleep again behind the other before its second read.
+ * State S after the close therefore does not mean that a reader was left
+ * blocked. Only its exit is judged: the probe waits for it, and the case's
+ * watchdog ends a run in which a reader never returns.
  *
  * The slave becomes the probe's controlling terminal, and closing the master
  * sends SIGHUP to its foreground group, the probe and both readers. The probe
@@ -554,12 +535,12 @@ static int hangup_readers(int block_hup)
     sys_close(master);
     master = -1;
     for (i = 0; i < 2; i++) {
-        if (!reader_released(pids[i], &status)) {
-            puts("PTYPROBE FAIL (hangup releases both blocked readers)\n");
+        if (sys_waitpid(pids[i], &status, 0) != pids[i]) {
             goto done;
         }
         pids[i] = 0;
         if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            puts("PTYPROBE FAIL (a blocked reader did not read the end of input twice)\n");
             goto done;
         }
     }
