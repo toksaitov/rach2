@@ -105,7 +105,8 @@ uint32_t net_rule_default_priority(const struct netns *ns, uint8_t family);
  * Add the rule `r` after those of its priority. With `excl`, a rule that
  * differs from it in nothing but who made it is EEXIST. Returns 0,
  * -EINVAL for a NET_RULE_GOTO whose target is not past its priority, or a
- * NET_RULE_TO_TBL of no table, or -ENOBUFS.
+ * NET_RULE_TO_TBL of no table, or -ENOBUFS, noted by `call_refused_note`, when
+ * the heap has no room for it.
  */
 int net_rule_add(const struct net_rule *r, int excl);
 

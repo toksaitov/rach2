@@ -35,7 +35,7 @@ int netdev_addr4_room(struct netdev *nd, int n)
      * kmalloc gives, then the three arrays of words. */
     block = kmalloc((size_t)room * (sizeof(*block) + 3 * sizeof(uint32_t)));
     if (!block)
-        return -ENOBUFS;
+        return call_refused_note(-ENOBUFS);
     if (nd->naddr2) {
         uint32_t *words = (uint32_t *)(void *)(block + room);
         k_memcpy(block, nd->addr4_more, (size_t)nd->naddr2 * sizeof(*block));
@@ -73,7 +73,7 @@ int netdev_addr6_room(struct netdev *nd, int n)
     }
     more = kmalloc((size_t)room * sizeof(*more));
     if (!more)
-        return -ENOBUFS;
+        return call_refused_note(-ENOBUFS);
     if (nd->naddr6)
         k_memcpy(more, nd->addr6, (size_t)nd->naddr6 * sizeof(*more));
     kfree(nd->addr6);
@@ -97,6 +97,29 @@ static int group_slot(const struct netdev *nd, const uint8_t *group)
     return -1;
 }
 
+int netdev_group6_room(struct netdev *nd, int n)
+{
+    struct netdev_group6 *more;
+    int room = nd->room_group6 ? nd->room_group6 : 8;
+
+    while (room - nd->ngroup6 < n) {
+        if (room > 0x7fffffff / 2 / (int)sizeof(*more))
+            return -ENOBUFS;
+        room *= 2;
+    }
+    if (room == nd->room_group6)
+        return 0;
+    more = kmalloc((size_t)room * sizeof(*more));
+    if (!more)
+        return call_refused_note(-ENOBUFS);
+    if (nd->ngroup6)
+        k_memcpy(more, nd->group6, (size_t)nd->ngroup6 * sizeof(*more));
+    kfree(nd->group6);
+    nd->group6 = more;
+    nd->room_group6 = room;
+    return 0;
+}
+
 int netdev_join6(struct netdev *nd, const uint8_t *group)
 {
     int i;
@@ -109,20 +132,8 @@ int netdev_join6(struct netdev *nd, const uint8_t *group)
         nd->group6[i].refs++;
         return 0;
     }
-    if (nd->ngroup6 == nd->room_group6) {
-        struct netdev_group6 *more;
-        int room = nd->room_group6 ? nd->room_group6 * 2 : 8;
-
-        if (nd->room_group6 > 0x7fffffff / 2 / (int)sizeof(*more))
-            return -ENOBUFS;
-        more = kmalloc((size_t)room * sizeof(*more));
-        if (!more)
-            return call_refused_note(-ENOBUFS);
-        if (nd->ngroup6)
-            k_memcpy(more, nd->group6, (size_t)nd->ngroup6 * sizeof(*more));
-        kfree(nd->group6);
-        nd->group6 = more;
-        nd->room_group6 = room;
+    if (netdev_group6_room(nd, 1) != 0) {
+        return -ENOBUFS;
     }
     k_memcpy(nd->group6[nd->ngroup6].addr, group, 16);
     nd->group6[nd->ngroup6].refs = 1;

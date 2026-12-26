@@ -177,6 +177,13 @@ int netconf_del_address6(struct netdev *nd, const uint8_t *addr)
     return -EADDRNOTAVAIL;
 }
 
+/** An interface has room for any address. */
+int netconf_room6(struct netdev *nd)
+{
+    (void)nd;
+    return 0;
+}
+
 /** Cards are not brought up again in this model. */
 int netconf_set_up(struct netdev *nd, int up)
 {

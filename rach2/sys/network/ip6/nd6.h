@@ -133,6 +133,9 @@ int nd6_conf_get(int which, int key, int32_t *value);
  * as setting the next advertisement's, where Linux waits for the next, so that
  * start-up need not race the first router. Writing forwarding, disable_ipv6 or
  * use_tempaddr of `all` writes it of `default` and of every interface too.
+ * Returns 0, -ENODEV for no such interface, -EINVAL for a value out of range,
+ * or, with nothing written, `call_refused_as` of -ENOBUFS when the heap has no
+ * room for the addresses and groups the write gives.
  * Process context with no lock of the network's; takes the configuration's lock
  * and net_lock.
  */

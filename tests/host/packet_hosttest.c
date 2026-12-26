@@ -35,7 +35,8 @@
  * The send rows run `ip_tx` against the same recorders: the MTU on every
  * path, with the fragments of a datagram past it, datagrams held on an ARP
  * miss while the card's MTU falls, or until the search for the next hop is
- * answered or fails, a driver's refusal, the
+ * answered or fails, a driver's refusal, the heap's and what it has the
+ * sending call do, the
  * loopback backlog filled past its limit, an echo answered through it at a
  * limit of 0, its drain ended by its budgets of datagrams and of time
  * on pit.c's stopwatch, over a reference counter of the PM timer's rate
@@ -62,6 +63,7 @@ extern int memcmp(const void *a, const void *b, unsigned long n);
 #include "../../rach2/sys/network/ip/ip.h"
 #include "../../rach2/sys/network/net.h"
 #include "../../rach2/sys/proc/percpu.h"
+#include "../../rach2/sys/proc/refusal.h"
 #include "../../rach2/sys/lib/kirq.h"
 #include "../../rach2/sys/arch/arch.h"
 #include "../../rach2/sys/timer.h"
@@ -387,10 +389,16 @@ uint64_t tick_div64(uint64_t n, uint64_t d, uint64_t *rem)
     return n / d;
 }
 
+static int udp_refused; /* `udp_rx` finds no memory for the datagram while set */
+
 /** Record and count a UDP datagram received; return 0. */
 int udp_rx(const uint8_t *iph, const uint8_t *data, uint16_t len)
 {
     (void)iph;
+    if (udp_refused) {
+        current_proc->call_refused = CALL_REFUSED;
+        current_proc->heap_refused = 1;
+    }
     if (to_udp < UDP_SEEN_MAX) {
         udp_seen[to_udp].number = len >= 2 ? (uint16_t)((data[0] << 8) | data[1]) : 0;
         udp_seen[to_udp].len = len;
@@ -660,6 +668,7 @@ int netdev_running(const struct netdev *nd)
  * the last one. */
 static int tx_answer;
 static unsigned tx_frames;
+static unsigned tx_refused_at; /* the frame the driver finds no memory for, or 0 */
 static uint16_t tx_len, tx_longest;
 static struct netdev *tx_card;
 static uint8_t tx_frame[64];
@@ -703,6 +712,11 @@ int netdev_tx(struct netdev *nd, const uint8_t *frame, uint16_t len)
     }
     tx_len = len;
     tx_frames++;
+    if (tx_frames == tx_refused_at) {
+        current_proc->call_refused = CALL_NO_FRAME;
+        (void)call_refused_note(-ENOBUFS); /* as `ip_loop_put_frame` for veth */
+        return NETDEV_TX_DROPPED;
+    }
     return tx_answer;
 }
 
@@ -1377,6 +1391,96 @@ static void test_tx_errors(void)
                      0) == 0 &&
               tx_frames == 5 && read16be(ip_tx_buf + 6) == 0);
     arp_known = 0;
+}
+
+extern long kheap_host_fail_in;
+
+/**
+ * Send 100 bytes to `dst` from a call whose next block the heap refuses, as
+ * its allocator marks it, and return what `ip_tx` answers.
+ */
+static int tx_refused(process_t *thread, uint32_t dst)
+{
+    static uint8_t payload[100];
+    int r;
+
+    thread->call_refused = CALL_NO_FRAME;
+    kheap_host_fail_in = 1;
+    r = ip_tx(dst, IP_PROTO_UDP, payload, sizeof(payload), IP_TTL_DEFAULT);
+    CHECK("the send asks the heap for a block", kheap_host_fail_in == 0);
+    kheap_host_fail_in = 0;
+    return r;
+}
+
+/**
+ * Check what a send that finds no memory leaves for its system call to judge
+ * (refusal.h). The error stays ENOBUFS, by which TCP sends a segment again, and
+ * the mark keeps it, so that the call waits and runs again: for a datagram to
+ * this machine, and for one held for ARP, which was lost in silence. A full
+ * queue's ENOBUFS keeps nothing, even beside an older mark, nor does a send of
+ * which a fragment has left, nor one of an interrupt handler. What a delivery
+ * is refused leaves the marks of the thread that drains as they were.
+ */
+static void test_tx_refused(void)
+{
+    static process_t thread;
+    static uint8_t big[3000];
+
+    reset();
+    loop_reset();
+    ip_hold_forget(0);
+    cpu_table[0].current = &thread;
+    tx_answer = NETDEV_TX_OK;
+    CHECK("a datagram to this machine that no memory holds is ENOBUFS",
+          tx_refused(&thread, net_ip_addr) == -ENOBUFS);
+    CHECK("for which the call waits and runs again", call_refused_end(-ENOBUFS) == -ENOMEM);
+    CHECK("and another error of the call is its own", call_refused_end(-EPERM) == -EPERM);
+
+    arp_known = 0;
+    tx_frames = arp_requests = 0;
+    CHECK("a datagram that no memory holds until ARP answers is ENOBUFS",
+          tx_refused(&thread, 0x0A000202u) == -ENOBUFS);
+    CHECK("asks for no address", arp_requests == 0 && tx_frames == 0);
+    CHECK("and has the call run again too", call_refused_end(-ENOBUFS) == -ENOMEM);
+
+    thread.irq_depth = 1;
+    CHECK("an interrupt's send that no memory holds is ENOBUFS",
+          tx_refused(&thread, net_ip_addr) == -ENOBUFS);
+    thread.irq_depth = 0;
+    CHECK("and names no error of the call it interrupted", thread.call_refused == CALL_NO_FRAME);
+
+    arp_known = 1;
+    tx_answer = NETDEV_TX_DROPPED;
+    CHECK("a full queue beside an older mark is ENOBUFS",
+          ip_tx(0x0A000202u, IP_PROTO_UDP, big, 100, IP_TTL_DEFAULT) == -ENOBUFS);
+    CHECK("which the call returns at once", call_refused_end(-ENOBUFS) == -ENOBUFS);
+
+    tx_answer = NETDEV_TX_OK;
+    tx_frames = 0;
+    tx_refused_at = 1;
+    CHECK("a datagram whose first fragment no memory holds is ENOBUFS",
+          ip_tx(0x0A000202u, IP_PROTO_UDP, big, sizeof(big), IP_TTL_DEFAULT) == -ENOBUFS);
+    CHECK("and is sent again", tx_frames == 1 && call_refused_end(-ENOBUFS) == -ENOMEM);
+    tx_frames = 0;
+    tx_refused_at = 2;
+    CHECK("one whose second fragment no memory holds is ENOBUFS",
+          ip_tx(0x0A000202u, IP_PROTO_UDP, big, sizeof(big), IP_TTL_DEFAULT) == -ENOBUFS);
+    CHECK("and is not sent again, since the first has left",
+          tx_frames == 2 && call_refused_end(-ENOBUFS) == -ENOBUFS && thread.call_refused == 0);
+    tx_refused_at = 0;
+
+    to_udp = 0;
+    (void)ip_tx(net_ip_addr, IP_PROTO_UDP, big, 100, IP_TTL_DEFAULT);
+    thread.call_refused = CALL_NO_FRAME;
+    thread.heap_refused = 5;
+    udp_refused = 1;
+    ip_loop_drain_from(IP_LOOP_FROM_CALL);
+    udp_refused = 0;
+    CHECK("a delivery that finds no memory leaves the draining thread's marks as they were",
+          to_udp == 1 && thread.call_refused == CALL_NO_FRAME && thread.heap_refused == 5);
+    arp_known = 0;
+    cpu_table[0].current = 0;
+    loop_reset();
 }
 
 /**
@@ -2189,6 +2293,7 @@ int main(void)
     deliver(f, n + 28);
     CHECK("ARP reaches the ARP parser", to_arp == 1);
 
+    test_tx_refused();
     test_source_on();
     test_tx_group_lo();
     test_tx_group_ttl0();

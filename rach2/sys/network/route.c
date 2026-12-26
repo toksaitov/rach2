@@ -29,6 +29,7 @@
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "../mm/kheap.h"
+#include "../proc/refusal.h"
 
 /* An added route: datagrams for `dst`/`mask` leave by `nd`, to `gw`, or on
  * the link when it is 0, at `metric`; `lo` for a route of a type that has
@@ -805,7 +806,7 @@ int netdev_local_route_change(struct netdev *nd, const struct netdev_rt *r, int 
         if (found && !replace)
             return -EEXIST;
         if (slot < 0 && (slot = added_free()) < 0)
-            return -ENOBUFS;
+            return call_refused_note(-ENOBUFS);
         if (found)
             remove_local(dev_of(ns, row.ifindex), &row);
     }
@@ -873,7 +874,7 @@ int netdev_route_change(struct netdev *nd, const struct netdev_rt *r, int del, i
         slot = i;
     }
     if (slot < 0 && (slot = added_free()) < 0)
-        return -ENOBUFS;
+        return call_refused_note(-ENOBUFS);
     if (generated)
         remove_generated(generated, &old);
     added_store(slot, nd, &row);

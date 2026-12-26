@@ -372,8 +372,8 @@ struct netdev {
     int naddr6, room6;
 
     /* The `ngroup6` IPv6 multicast groups the interface is a member of, in
-     * an array of `room_group6` that `netdev_join6` grows. A datagram to a
-     * group is accepted on an interface that is a member; the cards
+     * an array of `room_group6` that `netdev_group6_room` grows. A datagram to
+     * a group is accepted on an interface that is a member; the cards
      * themselves pass every multicast frame. */
     struct netdev_group6 *group6;
     int ngroup6, room_group6;
@@ -856,8 +856,9 @@ int netdev_has_link_route(const struct netdev *nd, uint32_t dst, uint32_t mask);
  * metric, by any interface, is changed to this one instead of refused.
  * Returns 0, or -EINVAL for a mask that is not contiguous or a destination
  * with bits outside it, -ENETUNREACH for a gateway none of `nd`'s subnets
- * has, -EEXIST for an added route of that prefix and metric, -ENOBUFS
- * when the heap has no room for it. Call under net_lock.
+ * has, -EEXIST for an added route of that prefix and metric, -ENOBUFS, noted
+ * by `call_refused_note`, when the heap has no room for it. Call under
+ * net_lock.
  */
 int netdev_route_add(struct netdev *nd, uint32_t dst, uint32_t mask, uint32_t gw, uint32_t metric,
                      int replace);
@@ -979,16 +980,17 @@ static __inline__ uint32_t netdev_addr_local(const struct netdev *nd, int a, int
  * Give `nd` room for at least `n` IPv4 addresses after its first, keeping
  * those it holds; with `n` of 0 and none held, free the room. The room
  * grows by doubling, so that adding addresses one at a time copies each a
- * bounded number of times. Returns 0, or -ENOBUFS when the heap has no
- * room, as Linux's inet_rtm_newaddr answers it, leaving `nd` as it was.
- * The caller holds net_lock.
+ * bounded number of times. Returns 0, or -ENOBUFS, noted by
+ * `call_refused_note`, when the heap has no room, as Linux's inet_rtm_newaddr
+ * answers it, leaving `nd` as it was. The caller holds net_lock.
  */
 int netdev_addr4_room(struct netdev *nd, int n);
 
 /**
  * Give `nd` room for at least `n` IPv6 addresses, keeping those it holds;
- * with `n` of 0 and none held, free the room. Returns 0, or -ENOBUFS when
- * the heap has no room, leaving `nd` as it was. The caller holds net_lock.
+ * with `n` of 0 and none held, free the room. Returns 0, or -ENOBUFS, noted by
+ * `call_refused_note`, when the heap has no room, leaving `nd` as it was. The
+ * caller holds net_lock.
  */
 int netdev_addr6_room(struct netdev *nd, int n);
 
@@ -1038,6 +1040,11 @@ int netdev_holds6(struct netdev *nd, const uint8_t *addr);
 /** The interface of the network namespace `ip_ns`, a card's or its `lo`,
  * that is up and holds `addr` as `netdev_holds6` judges, or NULL. */
 struct netdev *netdev_owner6(const uint8_t *addr);
+
+/** Give `nd` room for `n` more IPv6 multicast groups than it is a member of.
+ * Returns 0, or -ENOBUFS, noted by `call_refused_note`, when the heap has no
+ * room, leaving `nd` as it was. The caller holds net_lock. */
+int netdev_group6_room(struct netdev *nd, int n);
 
 /**
  * Make `nd` a member of the IPv6 multicast group `group`, or count one more

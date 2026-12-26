@@ -555,6 +555,30 @@ static void if_set(struct netdev *nd, int key, int32_t value)
     nd6_by_count(0);
 }
 
+/** Make room for what the value `value` of the setting `key` gives the
+ * interfaces `which` names: their addresses when it enables IPv6, the group of
+ * all routers when it has them forward (`netconf_room6`). 0 or -ENOBUFS. The
+ * caller has the configuration's lock. */
+static int conf_room(int which, int key, int32_t value)
+{
+    const struct netns *here = net_ns_here();
+    struct netdev *nd = which >= 1 ? netdev_seen_by_index(which) : 0;
+    int i;
+
+    if ((key != ND6_DISABLE_IPV6 || value) && (key != ND6_FORWARDING || !value)) {
+        return 0;
+    }
+    if (nd) {
+        return netconf_room6(nd);
+    }
+    for (i = 0; which == ND6_CONF_ALL && i < netdev_listed() && i < NETDEV_MAX + 1; i++) {
+        if (netdev_at(i)->ns == here && netconf_room6(netdev_at(i)) != 0) {
+            return -ENOBUFS;
+        }
+    }
+    return which == ND6_CONF_ALL && here ? netconf_room6(netif_lo_of(here)) : 0;
+}
+
 /** `nd6_conf_set` for a key there is, with the configuration's lock held, which
  * keeps the interface and the settings `which` names. */
 static int conf_set(int which, int key, int32_t value)
@@ -609,9 +633,12 @@ int nd6_conf_set(int which, int key, int32_t value)
         return -EINVAL;
     }
     net_config_lock();
-    rc = conf_set(which, key, value);
+    rc = conf_room(which, key, value);
+    if (rc == 0) {
+        rc = conf_set(which, key, value);
+    }
     net_config_unlock();
-    return rc;
+    return call_refused_end(rc);
 }
 
 int nd6_secret_set(int which, const uint8_t *secret)

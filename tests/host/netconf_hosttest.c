@@ -270,6 +270,13 @@ uint64_t tick_count(void)
     return kernel_ticks;
 }
 
+/** The table has room for any IPv6 route. */
+int route6_room(int n)
+{
+    (void)n;
+    return 0;
+}
+
 /** No IPv4 test adds IPv6 routes. */
 void route6_address_update(struct netdev *nd, const struct netdev_addr6 *old,
                            const struct netdev_addr6 *a)

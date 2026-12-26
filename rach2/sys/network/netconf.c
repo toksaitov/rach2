@@ -24,6 +24,7 @@
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "../mm/kheap.h"
+#include "../proc/refusal.h"
 #include "../timer.h"
 
 /* The first interface's configuration, the SLIRP network until the boot line
@@ -1143,6 +1144,21 @@ int netconf_set_gateway(struct netdev *nd, uint32_t gw)
     return rc;
 }
 
+int netconf_room6(struct netdev *nd)
+{
+    uint32_t lock = net_lock();
+    int rc = netdev_addr6_room(nd, nd->naddr6 + 1);
+
+    if (rc == 0) {
+        rc = netdev_group6_room(nd, 3);
+    }
+    if (rc == 0) {
+        rc = route6_room(2);
+    }
+    net_unlock(lock);
+    return rc;
+}
+
 /**
  * A card's address joins its solicited-node group, which neighbour
  * discovery asks for it on, and is tentative until duplicate detection
@@ -1174,7 +1190,7 @@ int netconf_insert_address6(struct netdev *nd, const uint8_t *addr, int prefix, 
     lock = net_lock();
     if (netdev_addr6_of(nd, addr)) {
         rc = -EEXIST;
-    } else if (netdev_addr6_room(nd, nd->naddr6 + 1)) {
+    } else if (netconf_room6(nd) != 0) {
         rc = -ENOBUFS;
     } else if (!nd->loopback && !nd->l3) {
         ip6_solicited_node(addr, group);
@@ -1298,7 +1314,8 @@ static void link_local_up(struct netdev *nd)
     net_unlock(lock);
 }
 
-/** The driver hears of the change first and may refuse it; neighbour
+/** Room for the address of an interface that comes up is made before anything
+ * changes. The driver hears of the change next and may refuse it; neighbour
  * discovery then starts on a card that comes up and forgets what it learned
  * on one that goes down. */
 int netconf_set_up(struct netdev *nd, int up)
@@ -1308,6 +1325,9 @@ int netconf_set_up(struct netdev *nd, int up)
 
     net_assert_config();
     up = up ? 1 : 0;
+    if (up && !nd->loopback && !nd6_disabled(nd) && netconf_room6(nd) != 0) {
+        return -ENOBUFS;
+    }
     if (up != was && nd->ops && nd->ops->set_up) {
         rc = nd->ops->set_up(nd->dev, up);
         if (rc) {

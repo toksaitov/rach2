@@ -218,6 +218,13 @@ void netconf_lifetimes_start(void);
 int netconf_insert_address6(struct netdev *nd, const uint8_t *addr, int prefix, int flags,
                             uint32_t valid, uint32_t preferred);
 
+/** Make room for one more IPv6 address of `nd` with what comes with it: its
+ * solicited-node group and those of all nodes and all routers, and the routes
+ * to its prefix and its peer. A change that gives an address makes the room
+ * first, so that it is refused whole and its system call can run again.
+ * Returns 0, or -ENOBUFS, noted by `call_refused_note`. Takes `net_lock`. */
+int netconf_room6(struct netdev *nd);
+
 /**
  * Give `nd` the IPv6 address `addr` with the on-link prefix of `prefix`
  * bits, the state `flags` (NETDEV_A6_NODAD and NETDEV_A6_PERMANENT are
@@ -233,8 +240,9 @@ int netconf_insert_address6(struct netdev *nd, const uint8_t *addr, int prefix, 
  *         an interface with IPv6 disabled (`nd6_disabled`); EINVAL for
  *         a prefix past 128, a preferred lifetime past the valid one or a
  *         valid one of 0, ::, a group, an IPv4-mapped address, or ::1 on a
- *         card; EEXIST for an address `nd` holds; ENOBUFS when the
- *         heap has no room for the address or its group.
+ *         card; EEXIST for an address `nd` holds; ENOBUFS, noted by
+ *         `call_refused_note`, when the heap has no room for the address,
+ *         its group or its routes, with nothing changed.
  */
 int netconf_add_address6(struct netdev *nd, const uint8_t *addr, int prefix, int flags,
                          uint32_t valid, uint32_t preferred);
@@ -256,10 +264,11 @@ int netconf_del_address6(struct netdev *nd, const uint8_t *addr);
  * it already or has IPv6 disabled, and starts neighbour discovery
  * (`nd6_if_up`); one that goes down forgets what it learned from its
  * routers and neighbours (`nd6_if_down`). A caller refuses to take `lo`
- * down. A change of state is first offered to the driver's `set_up`, whose
- * refusal is returned with nothing changed, and -ENODEV with `nd` freed;
- * otherwise returns 0. Called with interrupts on, or off at boot for a card
- * whose driver has no `set_up`.
+ * down. Room for the address comes first, -ENOBUFS when there is none
+ * (`netconf_room6`). A change of state is then offered to the driver's
+ * `set_up`, whose refusal is returned with nothing changed, and -ENODEV with
+ * `nd` freed; otherwise returns 0. Called with interrupts on, or off at boot
+ * for a card whose driver has no `set_up`.
  */
 int netconf_set_up(struct netdev *nd, int up);
 

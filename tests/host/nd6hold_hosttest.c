@@ -278,6 +278,13 @@ int netconf_del_address6(struct netdev *nd, const uint8_t *addr)
     return -1;
 }
 
+/** An interface has room for any address. */
+int netconf_room6(struct netdev *nd)
+{
+    (void)nd;
+    return 0;
+}
+
 int netconf_set_up(struct netdev *nd, int up)
 {
     (void)nd;

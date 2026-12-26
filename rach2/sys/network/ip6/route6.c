@@ -18,6 +18,7 @@
 #include "../../lib/kstring.h"
 #include "../../timer.h"
 #include "../../mm/kheap.h"
+#include "../../proc/refusal.h"
 
 /* A route of the table; `nd` is NULL in a free entry, and `lo` for a
  * route of a type that has no interface. `expires` is the whole tick count
@@ -326,15 +327,12 @@ static int find(uint32_t table, const struct netdev *nd, const uint8_t *dst, int
     return -1;
 }
 
-/** A free entry of the table, made by doubling it when every entry is
- * taken; -1 when the heap has no room. */
-static int free_slot(void)
+/** Double the table's room for routes. Returns 0, or -1 with the table as it
+ * was when the heap has no room. */
+static int table_grow(void)
 {
-    int i, next;
+    int next;
     struct route6 *rows;
-    for (i = 0; i < table_size; i++)
-        if (!table6[i].nd)
-            return i;
     if ((unsigned)table_size > 0x7fffffffu / sizeof(*rows) / 2)
         return -1;
     next = table_size * 2;
@@ -346,7 +344,32 @@ static int free_slot(void)
         kfree(table6);
     table6 = rows;
     table_size = next;
-    return i;
+    return 0;
+}
+
+/** A free entry of the table, made by doubling it when every entry is
+ * taken; -1 when the heap has no room. */
+static int free_slot(void)
+{
+    int i;
+    for (i = 0; i < table_size; i++)
+        if (!table6[i].nd)
+            return i;
+    return table_grow() == 0 ? i : -1;
+}
+
+int route6_room(int n)
+{
+    int i, unused = 0;
+    for (i = 0; i < table_size; i++)
+        unused += !table6[i].nd;
+    while (unused < n) {
+        i = table_size;
+        if (table_grow() != 0)
+            return call_refused_note(-ENOBUFS);
+        unused += table_size - i;
+    }
+    return 0;
 }
 
 /** Set the end of `r`'s life, a tick count, or 0 for none, and tell the
@@ -589,7 +612,7 @@ int route6_change_row(struct netdev *nd, const struct route6_row *input, int del
         i = free_slot();
     if (i < 0) {
         net_unlock(lock);
-        return -ENOBUFS;
+        return call_refused_note(-ENOBUFS);
     }
     if (generated)
         generated_local(ns, nd, &selector, 1);

@@ -25,6 +25,7 @@
 #include "../mm/usercopy.h"
 #include "../fs/fd.h"
 #include "../proc/process.h"
+#include "../proc/refusal.h"
 #include "../proc/ns.h"
 #include "../proc/percpu.h"
 #include "../mm/kheap.h"
@@ -603,7 +604,7 @@ static int32_t ifreq_ioctl(uint32_t request, uintptr_t arg)
         net_config_lock();
         rc = ifreq_set(request, ifr);
         net_config_unlock();
-        return rc;
+        return call_refused_end(rc);
     }
     flags = net_enter();
     rc = ifreq_get(request, ifr);
@@ -694,7 +695,7 @@ static int32_t route_ioctl(uint32_t request, uintptr_t arg)
         net_unlock(flags);
     }
     net_config_unlock();
-    return rc;
+    return call_refused_end(rc);
 }
 
 /** Store the mapping the SIOCSARP request `req` names, on `nd` or, when that is
@@ -894,7 +895,7 @@ static int32_t in6_addr_ioctl(uint32_t request, uintptr_t arg)
     net_config_lock();
     rc = in6_addr_change(request, &r);
     net_config_unlock();
-    return rc;
+    return call_refused_end(rc);
 }
 
 /** Add or remove the route `r` names, as `in6_route_ioctl` says. The caller has
@@ -951,7 +952,7 @@ static int32_t in6_route_ioctl(uint32_t request, uintptr_t arg)
     net_config_lock();
     rc = in6_route_change(request, &r);
     net_config_unlock();
-    return rc;
+    return call_refused_end(rc);
 }
 
 int32_t netif_ioctl(uint32_t request, uintptr_t arg, int family, int *handled)

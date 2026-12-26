@@ -83,6 +83,10 @@ struct netdev *route6_lookup(const uint8_t *dst, int ifindex, uint8_t *via);
  */
 struct netdev *route6_lookup_mark(const uint8_t *dst, int ifindex, uint32_t mark, uint8_t *via);
 
+/** Make room for `n` more routes in the table. Returns 0, or -ENOBUFS, noted by
+ * `call_refused_note`, when the heap has none. Called under net_lock. */
+int route6_room(int n);
+
 /** Apply the new address's prefix and peer routes under net_lock.
  * old is the current address record for a replacement, NULL for creation. */
 void route6_address_update(struct netdev *nd, const struct netdev_addr6 *old,
@@ -131,7 +135,8 @@ struct netdev *route6_resolve_mark(const uint8_t *dst, int ifindex, uint32_t mar
 /** Apply a netlink or ioctl route under net_lock. A zero metric, protocol
  * or type in a deletion omits that selector. Replacement validates the new
  * route before removing the old one. A route of a type with no interface
- * takes `lo` as `nd`. */
+ * takes `lo` as `nd`. With no room for the route it is -ENOBUFS, noted by
+ * `call_refused_note`, with nothing changed. */
 int route6_change_row(struct netdev *nd, const struct route6_row *r, int del, int replace);
 
 /**

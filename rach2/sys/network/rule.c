@@ -8,6 +8,7 @@
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "../mm/kheap.h"
+#include "../proc/refusal.h"
 
 /* RTPROT_KERNEL, which Linux gives the rules a namespace starts with. */
 #define RULE_PROTO_KERNEL 2
@@ -187,7 +188,7 @@ static int rule_room(void)
     size = rules_size * 2;
     more = kzalloc((size_t)size * sizeof(*more));
     if (!more) {
-        return -ENOBUFS;
+        return call_refused_note(-ENOBUFS);
     }
     k_memcpy(more, rules, (size_t)nrules * sizeof(*more));
     if (rules != initial_rules) {

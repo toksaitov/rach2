@@ -392,6 +392,29 @@ static void error_rows(void)
     raw_unregister(&a);
 }
 
+extern long kheap_host_fail_in;
+
+/** A raw socket whose record the heap refuses is not registered: its call is
+ * told to wait and run again and, once it has waited in vain, fails with
+ * ENOBUFS, which a caller that no refusal marked is given at once. */
+static void refused_rows(void)
+{
+    static struct socket sock;
+    static process_t thread;
+
+    kheap_host_fail_in = 1;
+    CHECK(raw_register(&sock, 1, 0) == -ENOBUFS, "with no mark a refusal is ENOBUFS at once");
+    cpu_table[0].current = &thread;
+    thread.call_refused = CALL_NO_FRAME;
+    kheap_host_fail_in = 1;
+    CHECK(raw_register(&sock, 1, 0) == -ENOMEM, "a marked one has the call run again");
+    CHECK(call_refused_is(-ENOBUFS), "and keeps ENOBUFS for its end");
+    kheap_host_fail_in = 0;
+    CHECK(raw_register(&sock, 1, 0) == 0, "and its next run registers the socket");
+    raw_unregister(&sock);
+    cpu_table[0].current = 0;
+}
+
 /** Run the rows; return 0 when every one passes and 1 otherwise. */
 int main(void)
 {
@@ -436,6 +459,7 @@ int main(void)
     port_rows();
     namespace_rows();
     error_rows();
+    refused_rows();
     printf("raw-hosttest: result: %s: %d failures\n", failures ? "fail" : "pass", failures);
     return failures ? 1 : 0;
 }
