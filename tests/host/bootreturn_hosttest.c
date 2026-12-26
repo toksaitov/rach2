@@ -3,8 +3,8 @@
  * candidate's root image did not come up, and the blocks `bootctl` puts in a
  * menu that a loss of power cut short, in a block of its own or in a command of
  * the user's, what it reads of a menu with a block that is not whole, what a
- * loss of power leaves of an entry behind a block that is replaced, and the end
- * `bootctl config` gives a menu.
+ * loss of power leaves of an entry behind a block that is replaced, a slot that
+ * the next command mends, and the end `bootctl config` gives a menu.
  *
  * host-tools: mkfatfixture
  * host-deps: tests/host/compat/command_host.c tools/etude/capture.c
@@ -402,8 +402,12 @@ static const struct {
      TEXT(USER MINE ROOT_IF ROOT_END)},
     {"a last line that has no newline", TEXT(USER ROOT_HEAD "# bootctl rootimage: end"),
      TEXT(USER ROOT_HEAD "# bootctl rootimage: end")},
-    {"a line joined to a whole block", TEXT(USER "echo a \\\n" ROOT),
-     TEXT(USER "echo a \\\n" ROOT)},
+    {"a line joined to a whole block", TEXT(USER "echo a \\\n" ROOT), TEXT(USER ROOT)},
+    {"the end of a line joined to a whole block, and an entry behind it",
+     TEXT("set a=1; echo a \\\n" FSCK_HEAD IF_FSCK FSCK_TAIL MINE),
+     TEXT("set a=1; \n#######\n" FSCK_HEAD IF_FSCK FSCK_TAIL MINE)},
+    {"an if of a person's around a whole block", TEXT(USER "if true; then\n" ROOT "fi\n" MINE),
+     TEXT(USER "if true; then\n" ROOT "fi\n" MINE)},
     {"a line joined to a block without its last line",
      TEXT(USER "echo a \\\n" FSCK_HEAD IF_FSCK "    boot\nfi\n"), TEXT(USER)},
 };
@@ -485,6 +489,57 @@ static int read_rows(void)
     }
     close(devfd);
     devfd = -1;
+    return bad;
+}
+
+/* Menus in which GRUB runs a part of a block at every start, and what the next
+ * command that writes the disk leaves of each in the slot, without the comments
+ * that say what was taken out. */
+static const struct {
+    const char *name;
+    const char *text, *left;
+    int notes;
+} mend_rows_of[] = {
+    {"a line joined to recovery's check", USER "echo a \\\n" FSCK_HEAD IF_FSCK FSCK_TAIL,
+     USER FSCK_HEAD IF_FSCK FSCK_TAIL, 1},
+    {"the same with an entry behind it", USER "echo a \\\n" FSCK_HEAD IF_FSCK FSCK_TAIL MINE,
+     USER "########\n" FSCK_HEAD IF_FSCK FSCK_TAIL MINE, 1},
+    {"a whole menu", USER FSCK_HEAD IF_FSCK FSCK_TAIL MINE, USER FSCK_HEAD IF_FSCK FSCK_TAIL MINE,
+     0},
+};
+
+/** Open the disk for a command that writes, with each menu of `mend_rows_of` in
+ *  the slot, which is mended then, and for `status`, which leaves it. Returns
+ *  how many rows failed. */
+static int mend_rows(void)
+{
+    uint32_t i, size;
+    int bad = 0, read_only, wrong;
+
+    for (i = 0; i < 2 * sizeof(mend_rows_of) / sizeof(mend_rows_of[0]); i++) {
+        const char *text = mend_rows_of[i / 2].text, *left = mend_rows_of[i / 2].left;
+
+        read_only = i % 2 == 0;
+        size = (uint32_t)strlen(text);
+        wrong = open_volume() != 0 ||
+                bootslot_write_menu(&bs, (const uint8_t *)text, size, errbuf, sizeof(errbuf)) != 0;
+        close(devfd);
+        wrong |= read_only ? open_partition(O_RDONLY) != 0 || slot_read() != 0 || menu_read() != 0
+                           : open_slot() != 0;
+        wrong |= note_count != mend_rows_of[i / 2].notes ||
+                 bootslot_read_menu(&bs, menu, errbuf, sizeof(errbuf)) != 0;
+        close(devfd);
+        devfd = -1;
+        for (menu_len = bs.menu.size; menu_len > 0 && menu[menu_len - 1] == '#'; menu_len--) {
+        }
+        menu_pack();
+        left = read_only ? text : left;
+        if (wrong || menu_len != strlen(left) || memcmp(menu, left, menu_len) != 0) {
+            fprintf(stderr, "  FAIL: %s, %s\n", mend_rows_of[i / 2].name,
+                    read_only ? "read" : "mended");
+            bad++;
+        }
+    }
     return bad;
 }
 
@@ -685,6 +740,7 @@ int main(void)
         fails += user_rows(marked_menus[i / 2], (int)(i % 2));
     }
     fails += read_rows();
+    fails += mend_rows();
     fails += behind_rows();
     fails += word_rows();
     fails += full_rows();

@@ -486,7 +486,7 @@ static void slot_unread(void)
  * two in its cache in any order, so each write is on the medium when it
  * returns (O_DSYNC). Returns 0, or -1 having said why.
  */
-static int open_slot(void)
+static int open_volume(void)
 {
     if (open_partition(O_RDWR | O_DSYNC) != 0) {
         return -1;
@@ -763,22 +763,31 @@ static int menu_ours(uint32_t at)
  * Take the bytes of `menu` from `from` to `to`, whose last ends a line or a
  * command, out. With a person's text behind them they become a comment of their
  * length, so that no write of the slot moves that text, which a loss of power
- * could then leave in neither place. What is only bootctl's own moves up.
+ * could then leave in neither place. What is only bootctl's own moves up. A
+ * line that `from` is inside of ends there.
  */
 static void menu_take(uint32_t from, uint32_t to)
 {
     size_t mark = strlen(TAKEN_BEGIN);
+    uint32_t line = from > 0 && menu[from - 1] != '\n';
     int i, n = 0;
 
     if (taken_count < TAKEN_MAX && !menu_ours(to)) {
         memset(menu + from, '#', to - from);
-        if (to - from > mark && (from == 0 || menu[from - 1] == '\n')) {
-            memcpy(menu + from, TAKEN_BEGIN, mark);
+        /* Not as a sector's last byte: `slot_comment` wants a `#` there. */
+        if (line && from % BOOTSLOT_SECTOR != BOOTSLOT_SECTOR - 1) {
+            menu[from] = '\n';
+        }
+        if (to - from > mark + line && (!line || menu[from] == '\n')) {
+            memcpy(menu + from + line, TAKEN_BEGIN, mark);
         }
         menu[to - 1] = '\n';
         taken[taken_count].from = from;
         taken[taken_count++].to = to;
         return;
+    }
+    if (line) {
+        menu[from++] = '\n';
     }
     memmove(menu + from, menu + to, menu_len - to);
     menu_len -= to - from;
@@ -1281,14 +1290,88 @@ static void menu_uncut(void)
     }
 }
 
+/* What `menu_read` found in the slot that a person is to know: its kind, and
+ * how its first line begins. */
+enum {
+    NOTE_JOINED /* a line without an end that a block's first command joined */
+};
+#define NOTES_MAX 4
+static struct {
+    int kind;
+    char text[64];
+} notes[NOTES_MAX];
+static int note_count;
+
+/** Note the line at `at` in `menu` as one of `kind`, a NOTE_ value. */
+static void menu_note(int kind, uint32_t at)
+{
+    size_t n = 0;
+
+    if (note_count == NOTES_MAX) {
+        return;
+    }
+    while (at < menu_len && isblank(menu[at])) {
+        at++;
+    }
+    for (; at < menu_len && isprint(menu[at]) && n + 1 < sizeof(notes[0].text); at++) {
+        notes[note_count].text[n++] = (char)menu[at];
+    }
+    notes[note_count].text[n] = '\0';
+    notes[note_count++].kind = kind;
+}
+
+/** Print what `menu_read` noted to `out`. `mended` says that the slot has been
+ *  written without it, as the next command that writes does. */
+static void print_notes(FILE *out, int mended)
+{
+    const char *goes = mended ? "it is taken out" : "the next command that writes takes it out";
+    int i;
+
+    for (i = 0; i < note_count; i++) {
+        fprintf(out,
+                "bootctl: boot.cfg: the line \"%s\" has no end, and GRUB takes the start of the "
+                "block behind it for a part of it and runs the rest at every start; %s\n",
+                notes[i].text, goes);
+    }
+}
+
+/**
+ * Take out of `menu` each command without an end that has a whole block behind
+ * it, such as a line whose `\` joins the block to it, when GRUB is through
+ * with the command inside that block: it drops the command there and runs what
+ * is left of the block at every start. An older `bootctl` put a block behind
+ * such a line.
+ */
+static void menu_unjoin(void)
+{
+    uint32_t at = 0, end, open, len;
+
+    while ((at = menu_mark(at, TRIAL_BEGIN, FSCK_BEGIN)) < menu_len) {
+        end = menu_next(menu_line(at, menu_at(at, TRIAL_BEGIN) ? TRIAL_END : FSCK_END));
+        len = menu_len;
+        menu_len = at;
+        open = script_read(0, 0);
+        menu_len = len;
+        if (open < at && script_read(open, 1) < end) {
+            menu_note(NOTE_JOINED, open);
+            menu_take(open, at);
+            at = open;
+        } else {
+            at = end;
+        }
+    }
+}
+
 /**
  * Read the menu slot of the open volume into `menu`, its length into
- * `menu_len`. What a loss of power cut short is left out. A command that has no
- * end, the user's or a block's, goes with all that was written behind it since
- * (`script_read`): GRUB takes that for a part of the open command and runs
- * none of it, as it would run no block put there now. A block that has lost its
- * last line, there or before, goes alone (`menu_uncut`). Returns 0, or -1 with
- * the reason in `errbuf`: the disk has no slot, or it does not read.
+ * `menu_len`. What a loss of power cut short is left out. A command that has
+ * no end, the user's or a block's, goes with all that was written behind it
+ * since (`script_read`): GRUB takes that for a part of the open command and
+ * runs none of it, as it would run no block put there now. A block that has
+ * lost its last line, there or before, goes alone (`menu_uncut`). What makes
+ * GRUB run a part of a block at every start is left out too, and noted
+ * (`menu_unjoin`). Returns 0, or -1 with the reason in `errbuf`: the disk has
+ * no slot, or it does not read.
  */
 static int menu_read(void)
 {
@@ -1307,6 +1390,7 @@ static int menu_read(void)
         return -1;
     }
     taken_count = 0;
+    note_count = 0;
     menu_len = bs.menu.size;
     while (menu_len > 0 && menu[menu_len - 1] == '#') {
         menu_len--;
@@ -1316,14 +1400,13 @@ static int menu_read(void)
         menu_len = script_read(0, 0);
         menu_uncut();
     } while (menu_len < len);
+    menu_unjoin();
     return 0;
 }
 
 /** Take every block out of `menu` that opens with a line beginning `begin` and
- *  closes with the line `end`, since GRUB would run an older one of two first,
- *  and then a command that is open at the end, such as a line whose `\` had
- *  joined the block to it, since the next block would join it too. Returns
- *  whether there was a block. */
+ *  closes with the line `end`, since GRUB would run an older one of two first.
+ *  Returns whether there was a block. */
 static int menu_drop(const char *begin, const char *end)
 {
     uint32_t from, to;
@@ -1333,7 +1416,6 @@ static int menu_drop(const char *begin, const char *end)
         menu_take(from, to);
         had = 1;
     }
-    menu_len = script_read(0, 0);
     return had;
 }
 
@@ -1480,6 +1562,23 @@ static int menu_store(void)
         rc = -1;
     }
     return rc;
+}
+
+/**
+ * `open_volume`, and then write the menu slot without what makes GRUB run a
+ * part of a block at every start, saying so, since such a machine comes to its
+ * system no more. A slot that does not take the write is said and fails
+ * nothing, since the command may be about something else.
+ */
+static int open_slot(void)
+{
+    if (open_volume() != 0) {
+        return -1;
+    }
+    if (bs.have_menu && menu_read() == 0 && note_count > 0) {
+        print_notes(stderr, menu_store() == 0);
+    }
+    return 0;
 }
 
 /** Take the comments that stand where blocks were out of `menu`, for the room
@@ -1854,6 +1953,7 @@ static int cmd_status(void)
         print_trial_root();
         print_fsck_check();
         print_left();
+        print_notes(stdout, 0);
     }
     print_booted();
     print_slot_size();
@@ -2169,7 +2269,7 @@ static int cmd_config(const char *path, int check)
     if (check) {
         return 0;
     }
-    if (open_slot() != 0) {
+    if (open_volume() != 0) {
         return 1;
     }
     if (!bs.have_menu) {

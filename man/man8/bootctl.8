@@ -308,6 +308,16 @@ takes its place, so that no write moves that text and a power cut leaves it
 whole.
 These comments go when the slot has no room for a new block; the text behind
 them moves up then, and a power cut in that one write can lose it.
+When a line without an end stands in front of a block, as an older
+.Nm
+could leave it, GRUB takes the start of the block for a part of that line and
+runs the rest of the block at every start.
+Each command that writes the disk but
+.Cm config
+first takes such a line out of the slot, and says which:
+.Dl bootctl: boot.cfg: the line \(dqTEXT\(dq has no end, and GRUB takes the start of the block behind it for a part of it and runs the rest at every start; it is taken out
+.Cm status
+says so too and leaves it.
 A faulty line that is not the file's unended last one stays, since GRUB
 drops it and goes on at the next.
 A NUL in the slot ends its line there, as it does for GRUB, and stays too.
