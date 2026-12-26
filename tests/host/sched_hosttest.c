@@ -1733,6 +1733,66 @@ static void slice_events(void)
 }
 
 /**
+ * A group's entity whose weight was computed while the group had as much load
+ * on another processor, half its share, gets the whole share once that load
+ * has gone, though no tick ever falls into its turns: the slice's event ends
+ * each of them, and runs the class's tick as Linux's hrtick does. The group
+ * beside it has three times the share.
+ */
+static void slice_groups(void)
+{
+    struct task_group *tg, *big;
+    uint64_t ran[2];
+    unsigned i;
+
+    clock_ns = 1000000000u;
+    setup();
+    for (i = 2; i < 7; i++) {
+        block(&procs[i], PROC_BLOCKED);
+    }
+    irq_flags = 0;
+    tg = tg_create();
+    big = tg_create();
+    CHECK(tg && big, "two groups");
+    if (!tg || !big) {
+        return;
+    }
+    tg_set_shares(big, 3 * NICE_0_LOAD);
+    tg->load_avg += NICE_0_LOAD;
+    tg_set_cgroup(&procs[0], tg);
+    tg_set_cgroup(&procs[1], big);
+    CHECK(tg->se[0]->load.weight < NICE_0_LOAD * 3 / 4,
+          "a group with load on another processor has part of its share here");
+    tg->load_avg -= NICE_0_LOAD;
+    ran[0] = ran[1] = 0;
+    for (i = 0; i < 400; i++) {
+        if (i == 200) {
+            ran[0] = procs[0].se.sum_exec_runtime;
+            ran[1] = procs[1].se.sum_exec_runtime;
+        }
+        slice_event = 0;
+        sched_slice_rearm();
+        if (slice_event > (int64_t)clock_ns) {
+            clock_ns = (uint64_t)slice_event;
+            sched_slice_rearm();
+        }
+        if (current_proc->need_resched) {
+            schedule();
+        }
+    }
+    ran[0] = procs[0].se.sum_exec_runtime - ran[0];
+    ran[1] = procs[1].se.sum_exec_runtime - ran[1];
+    CHECK(tg->se[0]->load.weight == NICE_0_LOAD,
+          "the slice's event gives the group its whole share once the load has gone");
+    CHECK(ran[0] * 5 < ran[1] * 2 && ran[0] * 7 > ran[1] * 2, "and the groups run 1:3");
+    tg_set_cgroup(&procs[0], NULL);
+    tg_set_cgroup(&procs[1], NULL);
+    tg_free(tg);
+    tg_free(big);
+    clock_ns = 0;
+}
+
+/**
  * Within the slice the tick takes a queued real-time thread only when it
  * outranks the current one: an equal SCHED_RR peer waits for the slice, as
  * Linux requeues an RR thread only once its time slice has run out
@@ -2740,6 +2800,12 @@ int main(int argc, char **argv)
         dprintf(1, "sched-hosttest: idle: %s\n", failures ? "fail" : "pass");
         return failures != 0;
     }
+    if (argc == 2 && __builtin_strcmp(argv[1], "--slice-only") == 0) {
+        slice_events();
+        slice_groups();
+        dprintf(1, "sched-hosttest: slice: %s\n", failures ? "fail" : "pass");
+        return failures != 0;
+    }
     if (argc == 2 && __builtin_strcmp(argv[1], "--policy-only") == 0) {
         policy_rows();
         active_push();
@@ -2773,6 +2839,7 @@ int main(int argc, char **argv)
     clock_once();
     tick_slice();
     slice_events();
+    slice_groups();
     tick_rr();
     tick_rt();
     rt_run_time();
