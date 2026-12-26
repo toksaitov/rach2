@@ -30,8 +30,9 @@
  * coordinates, waited on an in-fence or the framebuffer's pending write,
  * and NONBLOCK (76-5a.2); SETCRTC, SETPLANE, the cursor, PAGE_FLIP,
  * DIRTYFB, DPMS through OBJ_SETPROPERTY and SETPROPERTY, and SETGAMMA, each
- * as a commit (76-5a.3); and a file's release, which takes its framebuffer
- * off the screen and frees its blobs.
+ * as a commit (76-5a.3); GETCONNECTOR and RMFB refused memory, which run
+ * again as if they had not run; and a file's release, which takes its
+ * framebuffer off the screen and frees its blobs.
  *
  * Returns 0 when every row passes, 1 otherwise.
  */
@@ -901,6 +902,48 @@ static void row_setplane(void)
           "SETPLANE of framebuffer 0 turns it off");
 }
 
+/** GETCONNECTOR and RMFB with each of their requests for memory refused in
+ * turn: the call that runs again finds the room it gave for encoders as it
+ * was, since the record goes back after an error too, and a framebuffer that
+ * is still on the screen and still the file's. */
+static void row_refused(void)
+{
+    struct drm_mode_get_connector c;
+    struct drm_mode_modeinfo modes[2];
+    struct drm_mode_set_plane s;
+    int32_t rc = -ENOMEM;
+    uint32_t id;
+    int n;
+
+    k_memset(&c, 0, sizeof(c));
+    c.connector_id = hdmi.base.id;
+    c.modes_ptr = UPTR(modes);
+    c.count_modes = 2;
+    fail_after = 0;
+    CHECK(drm_mode_getconnector(&dev, &c, &fa) == -ENOMEM && c.count_encoders == 0,
+          "GETCONNECTOR refused memory leaves the room for encoders as given");
+    fail_after = -1;
+    CHECK(drm_mode_getconnector(&dev, &c, &fa) == 0 && c.count_encoders == 1,
+          "GETCONNECTOR runs again with no room for encoders");
+    id = addfb2(h_cursor, 64, 64, DRM_FORMAT_XRGB8888, 64 * 4, 0);
+    k_memset(&s, 0, sizeof(s));
+    s.plane_id = overlay.base.id;
+    s.crtc_id = crtc0.base.id;
+    s.fb_id = id;
+    s.crtc_w = s.crtc_h = 64;
+    s.src_w = s.src_h = 64u << 16;
+    CHECK(drm_mode_setplane(&dev, &s, &fa) == 0 && overlay.state->fb, "an overlay for RMFB");
+    for (n = 0; rc == -ENOMEM && n < 32; n++) {
+        fail_after = n;
+        rc = rmfb(&fa, id);
+        fail_after = -1;
+        CHECK(rc == 0 || (rc == -ENOMEM && overlay.state->fb && overlay.state->fb->base.id == id),
+              "RMFB refused memory leaves the framebuffer as it was");
+    }
+    CHECK(rc == 0 && n > 1 && !overlay.state->fb, "RMFB takes the framebuffer off the screen");
+    CHECK(rmfb(&fa, id) == -ENOENT, "and its ID is gone");
+}
+
 /** CURSOR and CURSOR2 through the cursor plane. */
 static void row_cursor(void)
 {
@@ -1121,6 +1164,7 @@ int main(void)
     row_atomic();
     row_setcrtc();
     row_setplane();
+    row_refused();
     row_cursor();
     row_page_flip();
     row_dirtyfb();

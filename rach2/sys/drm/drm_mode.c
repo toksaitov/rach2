@@ -1741,11 +1741,14 @@ static void fb_remove(struct drm_framebuffer *fb)
 }
 
 /** RMFB, Linux's drm_mode_rmfb: remove a framebuffer the caller owns from
- * the display, and its ID once nothing holds it. */
+ * the display, and its ID once nothing holds it. -ENOMEM, with nothing
+ * changed, when the commit that takes it off the display finds no memory, so
+ * that the call runs again and does not leave it there. */
 int32_t drm_mode_rmfb_ioctl(struct drm_device *dev, void *data, struct drm_file *file)
 {
     uint32_t *fb_id = (uint32_t *)data;
     struct drm_framebuffer *fb;
+    int32_t rc = 0;
 
     if (!drm_core_check_feature(dev, DRIVER_MODESET)) {
         return -EOPNOTSUPP;
@@ -1754,10 +1757,20 @@ int32_t drm_mode_rmfb_ioctl(struct drm_device *dev, void *data, struct drm_file 
     if (!fb) {
         return -ENOENT;
     }
-    if (fb_disown(file, fb) != 0) {
+    if (fb->owner != file) {
         drm_framebuffer_put(fb);
         return -ENOENT;
     }
+    if (fb->base.refs > 2) { /* more than its owner's and this call's */
+        drm_modeset_lock_nointr(dev);
+        rc = remove_fb_from_planes(fb);
+        drm_modeset_unlock(dev);
+    }
+    if (rc == -ENOMEM) {
+        drm_framebuffer_put(fb);
+        return rc;
+    }
+    (void)fb_disown(file, fb);
     drm_framebuffer_put(fb);
     fb_remove(fb);
     return 0;
@@ -2780,14 +2793,14 @@ int32_t drm_mode_getconnector(struct drm_device *dev, void *data, struct drm_fil
             n++;
         }
     }
-    req->count_encoders = count;
     req->connector_id = connector->base.id;
     req->connector_type = connector->connector_type;
     req->connector_type_id = connector->connector_type_id;
     rc = getconnector_locked(dev, connector, file, req, &modes);
     if (rc != 0) {
-        return rc;
+        return rc; /* the record goes back, and gives the next run its room */
     }
+    req->count_encoders = count;
     if (modes) {
         rc = copy_to_user((void __user *)(uintptr_t)req->modes_ptr, modes,
                           req->count_modes * sizeof(*modes)) != 0
