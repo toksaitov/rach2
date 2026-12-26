@@ -22,10 +22,10 @@
  *
  * The rows: the descriptor's check, a type no family holds and the
  * requests refused; the families that pass, with the pointer as it was;
- * chattr's numbers; BLKGETSIZE, BLKRAGET and HDIO_GETGEO; LOOP_SET_STATUS
- * and LOOP_GET_STATUS with `loop_info`; the bit sets of evdev; AUDIO_WRITE;
- * KVM's dirty log; the interface requests with the 32-byte `ifreq`,
- * SIOCETHTOOL with its 32-bit pointer, SIOCGIFCONF, and the routes of
+ * chattr's numbers; BLKGETSIZE, BLKRAGET, BLKFRAGET and HDIO_GETGEO;
+ * LOOP_SET_STATUS and LOOP_GET_STATUS with `loop_info`; the bit sets of evdev;
+ * AUDIO_WRITE; KVM's dirty log; the interface requests with the 32-byte
+ * `ifreq`, SIOCETHTOOL with its 32-bit pointer, SIOCGIFCONF, and the routes of
  * AF_INET and AF_INET6; and the DRM core's VERSION, GET_UNIQUE, GET_CLIENT,
  * GET_STATS, SET_UNIQUE, UPDATE_DRAW, WAIT_VBLANK, ADDFB2 and GETFB2, a
  * driver's request and a request that passes.
@@ -338,6 +338,8 @@ static void test_pass(void)
         0x8004E500, /* FUSE_DEV_IOC_CLONE */
         0x4010E501, /* FUSE_DEV_IOC_BACKING_OPEN */
         0x4004E502, /* FUSE_DEV_IOC_BACKING_CLOSE */
+        0xC02063A0, /* X86_IOC_RDMSR_REGS */
+        0xC02063A1, /* X86_IOC_WRMSR_REGS */
     };
     int i;
 
@@ -377,7 +379,7 @@ static void test_fs_attr(void)
     }
 }
 
-/** BLKGETSIZE, BLKRAGET and HDIO_GETGEO, in i386's sizes. */
+/** BLKGETSIZE, BLKRAGET, BLKFRAGET and HDIO_GETGEO, in i386's sizes. */
 static void test_block(void)
 {
     fresh();
@@ -400,6 +402,11 @@ static void test_block(void)
     CHECK("BLKRAGET gives 4 bytes", U(0x1004)[0] == 0xEE);
     fresh();
     CHECK("BLKRAGET into a null pointer is EINVAL", ioctl32(FD_DEV, 0x1263, 0) == -EINVAL);
+    fresh();
+    reply64(0, 256);
+    reply_len = 8;
+    CHECK("BLKFRAGET answers", ioctl32(FD_DEV, 0x1265, 0x1000) == 0 && get32(0x1000) == 256);
+    CHECK("BLKFRAGET gives 4 bytes", U(0x1004)[0] == 0xEE);
     fresh();
     native_rc = -ENOTTY;
     CHECK("BLKRAGET of another device is its answer", ioctl32(FD_DEV, 0x1263, 0) == -ENOTTY);

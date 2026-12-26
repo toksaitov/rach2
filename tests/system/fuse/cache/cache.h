@@ -41,7 +41,8 @@
  * directory "d" of ENTRIES files "e000" on, the link "l" to "f", the file
  * "acl" with an ACL, the file O_TMPFILE makes, the directory "m" and the
  * file "new" CREATE makes, "signal", which it makes as a signal comes, as MKNOD
- * makes "node", and "mute", whose attributes the daemon never gives. */
+ * makes "node", "mute", whose attributes the daemon never gives, and "reused",
+ * whose number the daemon gives to one file after another. */
 #define NODE_F     2u
 #define NODE_G     3u
 #define NODE_D     4u
@@ -52,6 +53,7 @@
 #define NODE_N     9u
 #define NODE_S     10u
 #define NODE_U     11u
+#define NODE_R     12u
 #define NODE_E     16u
 #define ENTRIES    300u
 #define NODES      (NODE_E + ENTRIES)
@@ -97,6 +99,7 @@ struct shared {
     uint32_t change_held;    /* it is held */
     uint32_t changes;        /* the held ones carried out, the change time of "g" */
     uint32_t muted;          /* the attributes of "mute" were asked for */
+    uint32_t reused;         /* the generation of "reused", a directory from 3 on */
     uint32_t write_at[8];    /* each one's offset */
     uint32_t write_len[8];   /* and length */
     unsigned char content[FILE_SIZE];

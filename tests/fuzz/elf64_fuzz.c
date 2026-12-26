@@ -413,8 +413,8 @@ static void check_layout(const elf_layout_t *l, int interp)
     }
     for (i = 0; i < ELF_INTERP_MAX && l->interp[i] != '\0'; i++) {
     }
-    if (i == ELF_INTERP_MAX || l->interp[0] != '/') {
-        reject("an interpreter that is not an absolute path within the limit");
+    if (i == ELF_INTERP_MAX) {
+        reject("an interpreter whose path has no end within the limit");
     }
 }
 

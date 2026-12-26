@@ -109,6 +109,24 @@ int ext2_tx_begin(struct ext2_mount *em, struct ext2_tx *tx, uint32_t blocks, ui
     return tx_start(em, tx, blocks, revokes);
 }
 
+/** Whether a transaction of `em`'s journal that has nothing else holds `blocks`
+ * changed blocks and `revokes` releases, so that a handle can be opened with
+ * that room (`ext2_tx_begin`): 1, also without a journal, or 0. What it holds
+ * may shrink afterwards, when another volume with a journal is mounted. */
+int ext2_tx_holds(struct ext2_mount *em, uint32_t blocks, uint32_t revokes)
+{
+    struct jbd2 *j = em->journal;
+    uint32_t flags, most;
+
+    if (!j) {
+        return 1;
+    }
+    flags = spin_lock_irqsave(&j->lock);
+    most = j->most;
+    spin_unlock_irqrestore(&j->lock, flags);
+    return jbd2_tx_cost(j, blocks, revokes) <= most;
+}
+
 /**
  * Room for `blocks` more blocks and `revokes` more releases in the caller's
  * open handle on `em`, never by a wait. 0, also without a journal; 1 when there

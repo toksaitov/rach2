@@ -896,9 +896,11 @@ static void window_print(const char *phase, const struct window *w, double t)
            workers[first_program].pid ? majflt(workers[first_program].pid) : 0);
 }
 
-/** Sample free memory every 250 ms for `seconds`, reaping the workers that
- * die, and print a line every five seconds: free memory's least and most,
- * what MemAvailable offers, the holder, the work done and the longest of the
+/** Sample free memory every 250 ms for `seconds`, and in the capacity mode
+ * for as long after that as the holder lives, which the kernel owes a kill
+ * however late a busy host brings it there. Reap the workers that die, and
+ * print a line every five seconds: free memory's least and most, what
+ * MemAvailable offers, the holder, the work done and the longest of the
  * sampler's own sleeps, which a stall stretches. */
 static void sample(const char *phase, int seconds)
 {
@@ -907,7 +909,7 @@ static void sample(const char *phase, int seconds)
 
     window_start(&w, last);
     record("phase %s at %.1f s", phase, last);
-    while (last < end) {
+    while (last < end || (capacity && workers[0].pid > 0)) {
         unsigned long long free_kib;
         double t, slept;
 

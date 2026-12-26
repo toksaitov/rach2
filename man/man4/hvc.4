@@ -302,10 +302,6 @@ Linux names no generic port on the boot line, and its
 .Pa /dev/virtio-ports
 names are links that udev makes.
 .Sh BUGS
-A port has no
-.Dv O_ASYNC ,
-since no file has yet, so its data sends no
-.Dv SIGIO .
 There is no
 .Pa /proc/consoles ,
 and the port has no entry under

@@ -40,6 +40,11 @@
  * when it is another boot_id, and a journal's lock kept while a process whose
  * arguments are `etude run native` runs, but not for a shell whose script
  * only names them. A journal's lock whose owner file is empty is cleared.
+ *
+ * The run's command must stay as short with 600 named cases as with none, the
+ * machine's side of it must read every name from standard input and refuse a
+ * list cut short or lost, and a list that cannot be written must end the run
+ * with a line that says so and nothing sent.
  */
 #define _POSIX_C_SOURCE 200809L
 #include <fcntl.h>
@@ -74,6 +79,7 @@ static int failures;
 static const char *stop_mkdir;  /* a path ending that ends the process at its mkdir */
 static const char *stop_unlink; /* likewise at its unlink */
 static char sent[32768];        /* the command nd_ssh was given last */
+static char sent_input[4096];   /* and the file of its standard input */
 
 #define CHECK(cond, what)                                                   \
     do {                                                                    \
@@ -94,15 +100,15 @@ int nd_format(char *out, size_t size, const char *format, ...)
     return n >= 0 && (size_t)n < size;
 }
 
-/** Keep `command` in `sent` in place of running it over SSH; 0. */
+/** Keep `command` and `input` in place of running it over SSH; 0. */
 int nd_ssh(struct nd_deploy *d, const char *name, const char *command, const char *input,
            struct nd_process **process)
 {
     (void)d;
     (void)name;
-    (void)input;
     *process = NULL;
     snprintf(sent, sizeof(sent), "%s", command);
+    snprintf(sent_input, sizeof(sent_input), "%s", input ? input : "/dev/null");
     return 0;
 }
 
@@ -208,6 +214,30 @@ static const char *tree(const char *row)
     return target;
 }
 
+/** Fill `d` with a deployment to `target` of the `ncases` names `cases`,
+ * whose logs go to `target` too. */
+static void deployment(struct nd_deploy *d, const char *target, char **cases, int ncases)
+{
+    memset(d, 0, sizeof(*d));
+    d->c.mode = "full";
+    d->c.host = "machine";
+    d->c.mac = "02:00:00:00:00:01";
+    d->c.slot = "a";
+    d->c.target = d->c.logs = target;
+    d->c.run = "r1";
+    d->c.peer = d->c.network = d->c.interface = d->c.gateway = "x";
+    d->c.far = d->c.empty = d->c.silent = "x";
+    d->c.architecture = "i686";
+    d->c.purpose = "test";
+    d->c.cases = cases;
+    d->c.ncases = ncases;
+    d->c.uid = 1000;
+    snprintf(d->c.nonce, sizeof(d->c.nonce), "%s", TOKEN);
+    snprintf(d->c.archive_sha, sizeof(d->c.archive_sha), "%s", ARCHIVE);
+    snprintf(d->c.kernel_sha, sizeof(d->c.kernel_sha), "%s", ARCHIVE);
+    sent[0] = '\0';
+}
+
 /** Write the setup of a deployment to `target` as the file `script`. */
 static void script_write(const char *target, const char *script)
 {
@@ -215,22 +245,7 @@ static void script_write(const char *target, const char *script)
     struct nd_deploy d;
     char guard[4096], *end, *a, *b, *c, *a2;
     FILE *f;
-    memset(&d, 0, sizeof(d));
-    d.c.mode = "full";
-    d.c.host = "machine";
-    d.c.mac = "02:00:00:00:00:01";
-    d.c.slot = "a";
-    d.c.target = target;
-    d.c.run = "r1";
-    d.c.peer = d.c.network = d.c.interface = d.c.gateway = d.c.far = d.c.empty = d.c.silent = "x";
-    d.c.architecture = "i686";
-    d.c.purpose = "test";
-    d.c.cases = cases;
-    d.c.uid = 1000;
-    snprintf(d.c.nonce, sizeof(d.c.nonce), "%s", TOKEN);
-    snprintf(d.c.archive_sha, sizeof(d.c.archive_sha), "%s", ARCHIVE);
-    snprintf(d.c.kernel_sha, sizeof(d.c.kernel_sha), "%s", ARCHIVE);
-    sent[0] = '\0';
+    deployment(&d, target, cases, 0);
     if (nd_run(&d) != 0 || !nd_identity(&d, guard, sizeof(guard)) ||
         strncmp(sent, guard, strlen(guard)) || (end = strstr(sent, "private=; ")) == NULL) {
         fprintf(stderr, "etude-nativedeploy-test: the run's command has no setup\n");
@@ -279,6 +294,28 @@ static int setup(const char *target, const char *bin, const char *out)
     while (waitpid(pid, &status, 0) < 0)
         ;
     return status;
+}
+
+/** Run `script` in /bin/sh with its standard input from `input` and its
+ * output in `out`; whether it exited 0. */
+static int shell(const char *script, const char *input, const char *out)
+{
+    pid_t pid;
+    int status;
+    fflush(NULL);
+    pid = fork();
+    if (pid < 0)
+        exit(2);
+    if (pid == 0) {
+        if (!freopen(input, "r", stdin) || !freopen(out, "w", stdout) ||
+            dup2(fileno(stdout), 2) < 0)
+            _exit(127);
+        execl("/bin/sh", "sh", "-c", script, (char *)NULL);
+        _exit(127);
+    }
+    while (waitpid(pid, &status, 0) < 0)
+        ;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
 /** Whether the file `path` holds `text`. */
@@ -773,6 +810,66 @@ static void collection_rows(const char *plain)
     CHECK(!locked(t) && no_journal(t), "the setup keeps a lock its journal names");
 }
 
+#define NAMES 600 /* names of 16 characters, more than Dropbear's 9000 */
+
+/** Send a run a long list of cases, and read it as the machine does. */
+static void list_rows(void)
+{
+    static char text[NAMES][20], *cases[NAMES];
+    char out[1024], compare[2100], *script, *begin, *end;
+    const char *t = tree("list");
+    struct nd_deploy d;
+    size_t none;
+    pid_t pid;
+    int n, status;
+
+    for (n = 0; n < NAMES; n++) {
+        fix_format(text[n], sizeof(text[n]), "musl/case%07d", n);
+        cases[n] = text[n];
+    }
+    deployment(&d, t, cases, 0);
+    CHECK(nd_run(&d) == 0, "a run of every case is refused");
+    none = strlen(sent);
+    deployment(&d, t, cases, NAMES);
+    CHECK(nd_run(&d) == 0, "a run of 600 named cases is refused");
+    CHECK(strlen(sent) < none + 16, "the run's command grows with its list of cases");
+    begin = strstr(sent, "private=; ");
+    end = begin ? strstr(begin, "if id '") : NULL;
+    CHECK(end != NULL, "the run's command reads no list before it makes the account");
+    if (end == NULL)
+        return;
+    *end = '\0';
+    script = malloc(strlen(begin) + 64);
+    if (script == NULL)
+        exit(2);
+    sprintf(script, "set -eu; %sprintf '%%s\\n' \"$@\"", begin);
+    fix_format(out, sizeof(out), "%s/out", t);
+    CHECK(shell(script, sent_input, out), "the machine refuses the whole list");
+    fix_format(compare, sizeof(compare), "cmp -s '%s' '%s'", sent_input, out);
+    CHECK(system(compare) == 0, "the machine reads other names than the run's");
+    put(sent_input, "musl/case0000000\nmusl/case0000001\n");
+    CHECK(!shell(script, sent_input, out) && says(out, "refused: 2 of the names of 600 cases came"),
+          "the machine takes a list cut short");
+    put(sent_input, "");
+    CHECK(!shell(script, sent_input, out) && says(out, "refused: 0 of the names of 600 cases came"),
+          "the machine takes a lost list for every case");
+    free(script);
+
+    /* A list that cannot be written ends the run before it is sent. */
+    d.c.logs = fix_path("list/absent");
+    sent[0] = '\0';
+    fflush(NULL);
+    pid = fork();
+    if (pid < 0)
+        exit(2);
+    if (pid == 0)
+        _exit(freopen(out, "w", stderr) && nd_run(&d) == -1 && !sent[0] && !fflush(stderr) ? 0 : 1);
+    while (waitpid(pid, &status, 0) < 0)
+        ;
+    CHECK(status == 0 && says(out, "refused: cannot write "),
+          "a list that cannot be written ends the run without a word");
+}
+
 int main(void)
 {
     const char *plain = fix_path("plain"), *killer = fix_path("kill");
@@ -784,6 +881,7 @@ int main(void)
     collection_rows(plain);
     stop_rows(plain);
     live_rows(plain);
+    list_rows();
     if (failures)
         return failures > 255 ? 255 : failures;
     fix_passed();

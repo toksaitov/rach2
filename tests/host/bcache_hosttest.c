@@ -599,10 +599,10 @@ static void dirty_it(void *arg)
 /**
  * Check a sync on `wide` made a write-through disk (`BLOCK_WRITE_THROUGH`).
  *
- * The sync writes without the disk's flush, but the `first`, block 135,
- * with it, so the `after` at block 140 that follows it needs no flush of
- * its own, and flushes once at its end. A failure of the flush at the
- * sync's end is recorded against the device as a failed write is.
+ * The sync writes without the disk's flush, the `first`, block 135, too,
+ * flushes before the `after` at block 140 that follows it, and once at its
+ * end. A failure of the flush at the sync's end is recorded against the
+ * device as a failed write is.
  */
 static void write_through_rows(void)
 {
@@ -618,11 +618,11 @@ static void write_through_rows(void)
         bcache_release(b);
     }
     watch_blk = 135;
-    watch_flags = BLOCK_REQ_NOFLUSH;
+    watch_flags = 0;
     blockmax_flushes = 0;
-    check(bcache_sync(&wide) == 0 && blockmax_flushes == 1,
-          "a sync on a write-through disk flushes once, at its end");
-    check(watch_flags == 0, "and writes a `first` with the flush");
+    check(bcache_sync(&wide) == 0 && blockmax_flushes == 2,
+          "a sync on a write-through disk flushes before an `after`, and at its end");
+    check(watch_flags == BLOCK_REQ_NOFLUSH, "and writes a `first` without the flush");
     b = bcache_get(&wide, 7);
     b->data[0] = 0xB1;
     bcache_dirty(b);
@@ -720,7 +720,8 @@ static void owned_mark_rows(void)
 /** Check an owned sync's order, the last of `owned_rows`: an `after` of the
  * owner's goes after the firsts of other owners marked before it, which are
  * written without the flush, with one flush between them and it, and not
- * after one marked later; a `first` of the owner's own keeps its flush. */
+ * after one marked later; a `first` of the owner's own goes without the flush
+ * too. */
 static void owned_order_rows(void)
 {
     dirty_for(&vast, 80, 9, BCACHE_ORDER_FIRST);
@@ -740,8 +741,8 @@ static void owned_order_rows(void)
     dirty_for(&vast, 93, 7, BCACHE_ORDER_FIRST);
     writes_made = 0;
     check(bcache_sync_owned(&vast, 7) == 0 && writes_made == 1 && writes_lba[0] == 93 * 8 &&
-              writes_flags[0] == 0,
-          "a `first` of the owner's own is written with the flush");
+              writes_flags[0] == BLOCK_REQ_NOFLUSH,
+          "a `first` of the owner's own is written without the flush");
 }
 
 /**
@@ -1855,8 +1856,12 @@ static int sort_read(block_device_t *d, uint64_t lba, uint32_t count, void *buf)
     return -5;
 }
 
-static block_device_t sorted = {
-    512, SORT_DEVICE * 8u, BLOCK_FAULT_SAFE, 0, 0, 2048, sort_read, sort_write, 0, 0, 0, 0};
+static block_device_t sorted = {.sector_size = 512,
+                                .sector_count = SORT_DEVICE * 8u,
+                                .flags = BLOCK_FAULT_SAFE,
+                                .max_sectors = 2048,
+                                .read = sort_read,
+                                .write = sort_write};
 
 /** Say that no block written last names the plain blocks' owner, 9, so that
  * only the sync's hold, and no block's wait, keeps them ahead. */
@@ -2805,6 +2810,135 @@ static void image_victim_rows(void)
     bcache_set_limit(BCACHE_BUFFERS);
 }
 
+/** The buffers a batch of `scan` looks and `want` frames gave back, with what
+ * it wrote and looked at and whether it looked at them all. */
+static uint32_t batch(uint32_t want, uint32_t scan, int can_write, uint32_t *written,
+                      uint32_t *scanned, int *same)
+{
+    *written = 0;
+    *scanned = 0;
+    *same = -1;
+    return bcache_scan(want, scan, can_write, written, scanned, same);
+}
+
+/** Whether block `blk` of `dev` is in the cache, asked by the reads a get of it
+ * makes. */
+static int cached(block_device_t *dev, uint64_t blk)
+{
+    int before = reads_made;
+
+    bcache_release(bcache_get(dev, blk));
+    return reads_made == before;
+}
+
+/** Empty the cache, then fill it with `dirty` dirty blocks of `wide` from 100
+ * on, the oldest, and `clean` clean ones from 200 on. */
+static void batch_fill(unsigned dirty, unsigned clean)
+{
+    uint32_t written = 0;
+    unsigned i;
+
+    bcache_sync(&wide);
+    bcache_invalidate(&wide);
+    bcache_shrink(0xFFFFFFFFu, 0, &written);
+    check(bcache_resident() == 0, "the cache is empty before the batches");
+    for (i = 0; i < dirty; i++) {
+        dirty_for(&wide, 100 + i, 0, 0);
+    }
+    for (i = 0; i < clean; i++) {
+        bcache_release(bcache_get_blank(&wide, 200 + i));
+    }
+}
+
+/**
+ * The rows of reclaim's batches, each of which looks at a part of the release
+ * order: one goes on where the last stopped, so that a run of dirty buffers
+ * longer than a batch does not hide the clean ones behind it; a buffer written
+ * clean behind that place is the next to go; and the writing pass comes once
+ * the batches have looked at every buffer and found none to free.
+ */
+static void batch_rows(void)
+{
+    uint32_t written, scanned, got;
+    int same;
+
+    bcache_set_limit(64);
+    batch_fill(20, 6);
+    got = batch(4, 8, 0, &written, &scanned, &same);
+    check(got == 0 && scanned == 8 && same == 0, "a batch of 8 meets 8 of 20 dirty buffers");
+    got = batch(4, 8, 0, &written, &scanned, &same);
+    check(got == 0 && scanned == 8 && same == 0, "the next one the 8 after them");
+    got = batch(4, 8, 0, &written, &scanned, &same);
+    check(got == 4 && scanned == 8 && !cached(&wide, 200), "and the third the clean ones behind");
+    check(bcache_sync(&wide) == 0, "the dirty buffers are written");
+    got = batch(1, 8, 0, &written, &scanned, &same);
+    check(got == 1 && scanned == 1 && !cached(&wide, 100), "the oldest of them goes next");
+
+    batch_fill(20, 0);
+    got = batch(2, 8, 1, &written, &scanned, &same);
+    check(got == 0 && written == 0, "a batch that may write leaves dirty buffers");
+    got = batch(2, 8, 1, &written, &scanned, &same);
+    check(got == 0 && written == 0, "while the batches have not looked at all");
+    got = batch(2, 8, 1, &written, &scanned, &same);
+    check(got == 2 && written == 2, "and writes the frames it wants once they have");
+    got = batch(2, 32, 0, &written, &scanned, &same);
+    check(got == 0 && scanned == 18 && same == 1, "a batch looks at no buffer twice, and says so");
+    bcache_sync(&wide);
+    bcache_invalidate(&wide);
+    bcache_set_limit(BCACHE_BUFFERS);
+}
+
+static int wants; /* the calls that asked the flusher for every dirty buffer */
+
+/** Count a call that asks the flusher for every dirty buffer. */
+static void count_want(void)
+{
+    wants++;
+}
+
+/**
+ * The rows of reclaim's word to the flusher: 32 dirty buffers met one after
+ * another ask it once to write them all, whichever batches met them, and a
+ * clean one between them starts the run again. A walk with no limit, which may
+ * write them itself, asks for nothing.
+ */
+static void stuck_rows(void)
+{
+    uint32_t written, scanned;
+    unsigned i;
+    int same;
+
+    bcache_set_limit(128);
+    bcache_set_flusher(NULL, count_want);
+    batch_fill(40, 0);
+    wants = 0;
+    (void)batch(4, 31, 0, &written, &scanned, &same);
+    check(wants == 0, "31 dirty buffers ask the flusher for nothing");
+    (void)batch(4, 1, 0, &written, &scanned, &same);
+    check(wants == 1, "the next one, in a batch of its own, asks for all");
+    (void)batch(4, 31, 0, &written, &scanned, &same);
+    check(wants == 1, "and 31 more for nothing again");
+
+    batch_fill(20, 1);
+    for (i = 0; i < 20; i++) {
+        dirty_for(&wide, 300 + i, 0, 0);
+    }
+    (void)batch(1, 8, 0, &written, &scanned, &same);
+    wants = 0;
+    (void)batch(2, 40, 0, &written, &scanned, &same);
+    check(wants == 0, "a clean buffer between two runs of dirty ones ends the first");
+
+    batch_fill(40, 0);
+    (void)batch(1, 1, 0, &written, &scanned, &same);
+    wants = 0;
+    (void)bcache_shrink(4, 0, &written);
+    check(wants == 0, "a walk with no limit asks for nothing");
+    bcache_set_flusher(NULL, NULL);
+    bcache_sync(&wide);
+    bcache_invalidate(&wide);
+    bcache_set_limit(BCACHE_BUFFERS);
+}
+
 /** The rows of a file's own writeback, of the blocks written last and what
  * they name, of pointer blocks, of the reserve, of a reclaim after a failed
  * write, of a sort's service point, and of the orders met and the images
@@ -2826,6 +2960,8 @@ static void writeback_rows(void)
     written_read_rows();
     pointer_wait_rows();
     reserve_rows();
+    batch_rows();
+    stuck_rows();
     heap_full_rows();
     barred_rows();
     run_flush_rows();
@@ -3277,9 +3413,9 @@ static void pause_release(void)
  * A miss on a cache whose every buffer but one is held,
  * and that one dirty with its write failed: hit and let go at every pause of
  * the search, it stays unfit, so its releases are no progress, and the miss
- * fails after its sixteen retries while the hits go on. Each retry follows
- * a service point, where the write lock may go to a writer; the seventeenth
- * turn, which fails, gives way to nobody.
+ * has a buffer made past the limit after its sixteen retries while the hits go
+ * on. Each retry follows a service point, where the write lock may go to a
+ * writer; the seventeenth turn, the last, gives way to nobody.
  */
 static void victim_unfit_rows(void)
 {
@@ -3301,8 +3437,9 @@ static void victim_unfit_rows(void)
     pause_hits = 1000;
     restore_hook = hit_x;
     b = bcache_get_blank(&vast, 100);
-    check(b == 0 && pause_hits > 0,
-          "a miss fails while an unfit buffer is hit and let go at each pause of its search");
+    check(b != 0 && pause_hits > 0 && bcache_resident() == 41,
+          "a miss has a buffer made while an unfit one is hit and let go at each pause of its "
+          "search");
     check(service_points - points == 16, "and each of its sixteen retries follows a service point");
     restore_hook = 0;
     pause_hits = 0;
@@ -3371,7 +3508,8 @@ static void victim_dirty_and_irq_rows(void)
  * and let go at each of sixty pauses, more than the sixteen retries of a
  * turn with nothing let go, it stays behind every turn, and the miss still
  * takes it once the hits stop, since a turn with a release is progress. A
- * miss with every buffer held fails once its turns let nothing go.
+ * miss with every buffer held has one made once its turns let nothing go, and
+ * the next miss takes that one.
  */
 static void victim_pause_rows(void)
 {
@@ -3404,7 +3542,14 @@ static void victim_pause_rows(void)
 
     pause_fill(0);
     b = bcache_get_blank(&vast, 100);
-    check(b == 0, "a miss with every buffer held fails once its turns let nothing go");
+    check(b != 0 && bcache_resident() == 41,
+          "a miss with every buffer held has one made once its turns let nothing go");
+    if (b) {
+        bcache_release(b);
+    }
+    b = bcache_get_blank(&vast, 101);
+    check(b != 0 && bcache_resident() == 41 && !bcache_cached(&vast, 100),
+          "and the next miss takes that one again");
     if (b) {
         bcache_release(b);
     }
@@ -3440,8 +3585,11 @@ static int roomy_write(block_device_t *d, uint64_t lba, uint32_t count, const vo
     return -5;
 }
 
-static block_device_t roomy = {
-    512, ROOMY_BLOCKS * 8u, BLOCK_FAULT_SAFE, 0, 0, 0, roomy_read, roomy_write, 0, 0, 0, 0};
+static block_device_t roomy = {.sector_size = 512,
+                               .sector_count = ROOMY_BLOCKS * 8u,
+                               .flags = BLOCK_FAULT_SAFE,
+                               .read = roomy_read,
+                               .write = roomy_write};
 
 /* The index's buckets before the move, the blocks keyed before the one
  * whose keying starts it, and how many of those and that one a lookup
@@ -3597,6 +3745,96 @@ static void drop_rows(void)
     }
     check(!bcache_cached(&fake, 5) && bcache_invalidate(&fake) == 0,
           "which drops it, leaving the device nothing");
+}
+
+/** Dirty the whole of block `blk` of `d` with `byte`, in the place `order`. */
+static void block_mark(block_device_t *d, uint64_t blk, int byte, int order)
+{
+    struct bbuf *b = bcache_get(d, blk);
+
+    __builtin_memset(b->data, byte, b->bytes);
+    bcache_dirty_ordered(b, order);
+    bcache_release(b);
+}
+
+/**
+ * The size a mount gives the blocks of its device (`bcache_set_block`): none
+ * but 1, 2 and 4 KiB, and not with a buffer held; and each block at its own
+ * place on the device, in a read of one and in a run of reads, with a short
+ * last one. Leaves the device with blocks of `bytes`.
+ */
+static void block_size_reads(uint32_t bytes)
+{
+    uint32_t n = bytes / 512, sectors = (uint32_t)wide.sector_count, i;
+    unsigned char *image = wide.drvdata;
+    struct bbuf *b;
+    int right = 1;
+
+    check(bcache_invalidate(&wide) == 0, "a device with small blocks starts empty");
+    for (i = 0; i < sectors; i++) {
+        __builtin_memset(image + i * 512, (int)(i % 251), 512);
+    }
+    b = bcache_get(&wide, 3);
+    check(bcache_set_block(&wide, 512) == -EINVAL && bcache_set_block(&wide, 3000) == -EINVAL &&
+              bcache_set_block(&wide, 8192) == -EINVAL,
+          "a block is of 1, 2 or 4 KiB");
+    check(bcache_set_block(&wide, bytes) == -EBUSY && b->bytes == 4096,
+          "and stays as it is while a buffer is held");
+    bcache_release(b);
+    check(bcache_set_block(&wide, bytes) == 0 && !bcache_cached(&wide, 3),
+          "the new size leaves no buffer of the old one");
+    for (i = 0; i < 40; i++) {
+        b = bcache_get(&wide, i);
+        right &= b && b->bytes == bytes && b->data[0] == i * n % 251 &&
+                 b->data[bytes - 1] == (i * n + n - 1) % 251;
+        if (b) {
+            bcache_release(b);
+        }
+    }
+    check(right, "each block has its own sectors, read alone and in a run");
+    wide.sector_count = sectors - 1;
+    b = bcache_get(&wide, sectors / n - 1);
+    check(b && b->bytes == bytes - 512 && bcache_get(&wide, sectors / n) == 0,
+          "the last block ends with the device");
+    if (b) {
+        bcache_release(b);
+    }
+    wide.sector_count = sectors;
+}
+
+/**
+ * The writes of a device with blocks of `bytes`: two blocks of one page in the
+ * order they were given, the later before the earlier, and neighbours of no
+ * order in one run; and 4 KiB again after either way to drop its buffers.
+ */
+static void block_size_writes(uint32_t bytes)
+{
+    uint32_t n = bytes / 512, i;
+    unsigned char *image = wide.drvdata;
+    struct bbuf *b;
+
+    writes_made = 0;
+    block_mark(&wide, 9, 0xB9, BCACHE_ORDER_FIRST);
+    block_mark(&wide, 8, 0xB8, BCACHE_ORDER_AFTER);
+    check(bcache_sync(&wide) == 0 && writes_made == 2 && writes_lba[0] == 9u * n &&
+              writes_lba[1] == 8u * n && writes_counts[0] == n && writes_counts[1] == n,
+          "two blocks of one page are written each by itself, in their order");
+    writes_made = 0;
+    for (i = 20; i < 25; i++) {
+        block_mark(&wide, i, (int)(0xC0 + i), 0);
+    }
+    check(bcache_sync(&wide) == 0 && writes_made == 1 && writes_lba[0] == 20u * n &&
+              writes_counts[0] == 5u * n && image[20 * bytes] == 0xC0 + 20 &&
+              image[25 * bytes - 1] == 0xC0 + 24 && image[25 * bytes] == 25 * n % 251,
+          "and neighbours of no order in one run");
+    check(bcache_invalidate(&wide) == 0 && (b = bcache_get(&wide, 1)) != 0 && b->bytes == 4096,
+          "the drop of the buffers gives the block its 4 KiB again");
+    bcache_release(b);
+    check(bcache_invalidate(&wide) == 0 && bcache_set_block(&wide, bytes) == 0 &&
+              bcache_drop(&wide) == 0 && (b = bcache_get(&wide, 1)) != 0 && b->bytes == 4096,
+          "and so does the unmount's");
+    bcache_release(b);
+    check(bcache_invalidate(&wide) == 0, "the device with small blocks is left empty");
 }
 
 /** Run the rows of the pauses. */
@@ -4266,6 +4504,10 @@ int main(int argc, char **argv)
     release_wake_rows();
     pause_rows();
     drop_rows();
+    block_size_reads(1024);
+    block_size_writes(1024);
+    block_size_reads(2048);
+    block_size_writes(2048);
     share_rows();
     check(wb_depth == 0, "every call gives the write lock back");
 

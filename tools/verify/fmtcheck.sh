@@ -11,9 +11,9 @@
 #
 # The formatter knows `%d %u %b %o %x %X %p %s %c %%`, each with an optional
 # `0` flag and one decimal digit of width before the letter, and `l` or `z`
-# before the letter of a numeric conversion. Anything else, `%llx`, `%hd` and
-# the rest, is a finding here. The check reads the string literals of the
-# calls to klog, klog_v, console_printf and k_printf in rach2/.
+# before the letter of a numeric conversion, and `ll` before `u`. Anything else,
+# `%llx`, `%hd` and the rest, is a finding here. The check reads the string
+# literals of the calls to klog, klog_v, console_printf and k_printf in rach2/.
 #
 # FILE arguments, relative to the tree's root, limit the check to those files.
 #
@@ -40,7 +40,7 @@ for f; do
             }
             while (match(text, /%/)) {
                 rest = substr(text, RSTART + 1)
-                if (rest != "" && rest !~ /^0?[1-9]?[lz]?[duboxX]/ && rest !~ /^0?[1-9]?[psc%]/) {
+                if (rest != "" && rest !~ /^0?[1-9]?[lz]?[duboxX]/ && rest !~ /^0?[1-9]?(llu|[psc%])/) {
                     printf "fmtcheck: %s:%d: %%%s is not a conversion this formatter has\n", \
                         file, NR, substr(rest, 1, 2)
                     bad++

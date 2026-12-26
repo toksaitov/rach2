@@ -35,9 +35,8 @@ import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import zoom  # noqa: E402 pylint: disable=wrong-import-position
-from zoom import (KEY_ENTER, KEY_LEFTMETA, KEYS, Desktop, Failed, as_user,  # noqa: E402
-                  environment, keyboard, kernel_log, pause, press, processes, say,
-                  session_start, current, window_of)
+from zoom import (Desktop, Failed, as_user, environment, keyboard, kernel_log,  # noqa: E402
+                  pause, press, processes, say, session_start, current)
 
 zoom.OUT = Path("/tmp/steam-probe")
 
@@ -209,51 +208,12 @@ class Case:
             raise Failed("the compositor, pid %d, runs as uid %d" % (pid, owner))
         return "%s generation %s, compositor %d as uid %d" % (SESSION, generation, pid, owner)
 
-    def settled(self):
-        """Give the screen once two captures half a second apart are the
-        same."""
-        last = self.desk.capture()
-        while True:
-            pause(0.5)
-            now = self.desk.capture()
-            if now.rgb == last.rgb:
-                return now
-            last = now
-
-    def drawn(self):
-        """Give the screen once the desktop is drawn: settled, with
-        xfdesktop's backdrop in the screen's bottom-right corner, as zoom.py
-        waits for it."""
-        while True:
-            now = self.settled()
-            if now.pixel(now.width - 1, now.height - 1) != (0, 0, 0):
-                return now
-
     def launch(self, shot=None):
-        """Open the session's menu with its key, type Steam's name and press
-        Enter, as zoom.py starts Zoom; save the menu as `shot`, when given."""
+        """Start Steam from the session's menu, by its key and Steam's name;
+        save the menu as `shot`, when given."""
         if self.desk is None:
             raise Failed("no session to start Steam in")
-        device = keyboard()
-        before = self.drawn()
-        shown = None
-        while shown is None:
-            press(device, [KEY_LEFTMETA])
-            for _ in range(10):
-                now = self.settled()
-                try:
-                    window_of(before, now)
-                except Failed:
-                    continue
-                shown = now
-                break
-        press(device, [KEYS[c] for c in "steam"])
-        typed = self.settled()
-        while typed.rgb == shown.rgb:
-            typed = self.settled()
-        if shot is not None:
-            typed.save(shot)
-        press(device, [KEY_ENTER])
+        self.desk.start("steam", [("typed", shot)] if shot else ())
 
     def scan(self):
         """Record Steam's processes and the toplevels, saying each new
@@ -285,7 +245,7 @@ class Case:
         while "Steam" not in [t for t, _ in self.desk.toplevels(0.5)]:
             if pid not in dialogs():
                 raise Failed("rach2-steam's dialog, pid %d, ended before its window showed" % pid)
-        self.settled().save(shot)
+        self.desk.settled().save(shot)
         device = keyboard()
         press(device, [KEY_ESC])
         for _ in range(100):
@@ -351,7 +311,7 @@ class Case:
                 record("waiting", "%d processes of Steam's, %d bytes under %s, toplevels %s" %
                        (len(now), tree_bytes(STEAM), STEAM,
                         sorted(t for t, _ in self.desk.toplevels(0.2))))
-        image = self.settled()
+        image = self.desk.settled()
         image.save(shot)
         return image
 

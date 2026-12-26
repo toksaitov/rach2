@@ -11,6 +11,7 @@
 #include "../../lib/kerrno.h"
 #include "../../lib/kirq.h"
 #include "../../lib/spinlock.h"
+#include "../../mm/filemap.h"
 #include "../../mm/kheap.h"
 #include "../../mm/paging.h"
 #include "../../mm/pressure.h"
@@ -27,25 +28,31 @@
  * MEMCG_IDS - 1, and fit the frame allocator's 16-bit charges. */
 #define MEMCG_IDS 16384u
 
-/* The passes of the file cache's reclaim a group's limit asks for before
- * it ends a victim, the pages each asks for past the shortfall, and the
- * most it asks for. */
-#define RECLAIM_PASSES 8
-#define RECLAIM_BATCH  256u
-#define RECLAIM_MOST   65536u
+/* The pages a reclaim at a group's memory.max asks for: those of a refused
+ * fault, SWAP_CLUSTER_MAX, and for a write of the limit what the charge is over
+ * it and RECLAIM_BATCH more, up to RECLAIM_MOST; and how long the reclaims that
+ * find nothing wait for pages that a short wait gives (`mem_reclaim_busy`), a
+ * second, as the machine's own before a victim (OOM_STALL_TICKS). */
+#define FAULT_PAGES   32u
+#define RECLAIM_BATCH 256u
+#define RECLAIM_MOST  65536u
+#define BUSY_TICKS    TICK_HZ
+
+/* MAX_RECLAIM_RETRIES (mm/internal.h): the reclaims that find nothing, after
+ * the first such one, before a process sleeps for its group's memory.high or a
+ * victim is ended for its memory.max. */
+#define RECLAIM_RETRIES 16
 
 /* Linux's memory.high penalty (mm/memcontrol.c): the overage's fixed
  * point, the scaling of its square into ticks, the charge batch a
  * process's own share is counted against, the longest sleep, two seconds,
- * and the shortest worth taking, a hundredth of a second; and the reclaims
- * in a row that free nothing before the sleep, MAX_RECLAIM_RETRIES, and the
- * pages each after the first asks for, SWAP_CLUSTER_MAX. */
+ * and the shortest worth taking, a hundredth of a second; and the pages each
+ * reclaim after the first asks for, SWAP_CLUSTER_MAX. */
 #define DELAY_PRECISION_SHIFT 20
 #define DELAY_SCALING_SHIFT   14
 #define CHARGE_BATCH          64u
 #define HIGH_DELAY_MOST       (2u * TICK_HZ)
 #define HIGH_DELAY_LEAST      (TICK_HZ / 100u)
-#define HIGH_RETRIES          16
 #define HIGH_RETRY_PAGES      32u
 
 /* memory.events, in the order the file gives them. */
@@ -89,6 +96,9 @@ struct memcg {
     uint64_t local[EV_COUNT];               /* here alone */
     uint32_t oom_group;
     uint16_t id;
+    /* Where the walk of its frames in mapped files' pages goes on, which
+     * `filemap_scan_group` moves. */
+    struct filemap_hand hand;
     /* The CH_ bits of the files whose counts changed since their watchers
      * were last told, and the next record on `changed_list` while any is
      * set; under `memcg_lock`. A record on the list is not freed. */
@@ -550,17 +560,19 @@ static void notify_main(void)
     }
 }
 
-/** Whether `pages` more fit `over` and each record above it now. */
-static int room_for(struct memcg *over, uint64_t pages)
+/** The first record at or above `m` that `pages` more would put over its limit
+ * now that every stock is given back, or NULL. The caller holds the group of
+ * `m`, which keeps those above it and their records. */
+static struct memcg *no_room(struct memcg *m, uint64_t pages)
 {
+    struct memcg *over;
     uint32_t flags;
-    int fits;
 
     stocks_drain();
     flags = spin_lock_irqsave(&memcg_lock);
-    fits = over_limit(over, pages) == NULL;
+    over = over_limit(m, pages);
     spin_unlock_irqrestore(&memcg_lock, flags);
-    return fits;
+    return over;
 }
 
 /**
@@ -581,7 +593,7 @@ static int group_oom(struct memcg *over, uint64_t pages)
     if (!mem_oom_begin(in_group, over->group)) {
         return 1;
     }
-    if (room_for(over, pages)) {
+    if (!no_room(over, pages)) {
         mem_oom_end();
         return 1;
     }
@@ -611,62 +623,107 @@ static int group_oom(struct memcg *over, uint64_t pages)
     return rc;
 }
 
-/**
- * Drop pages of the file cache, which stay charged to the group that read
- * them, until `pages` more fit `m` and each record above it, as Linux's
- * try_charge reclaims before it ends a victim; at most RECLAIM_PASSES
- * passes, each asking for what the first record over its limit is short of
- * and RECLAIM_BATCH pages more, or one batch of 32 for a refused fault.
- * Returns the record still over its limit,
- * or NULL. The caller holds the group of `m`, which keeps the groups above it
- * and their records.
- */
-static struct memcg *reclaim_until(struct memcg *m, uint64_t pages, int direct)
-{
-    struct memcg *over;
-    uint64_t short_by;
-    uint32_t flags, want;
-    int pass, passes = direct ? 1 : RECLAIM_PASSES;
+/* What `reclaim_until` makes room for. */
+#define FOR_LIMIT  0 /* a write of memory.max */
+#define FOR_CALL   1 /* a call that was refused a page */
+#define FOR_CHARGE 2 /* a refused fault, whose pages are charged at once */
 
-    for (pass = 0;; pass++) {
+/**
+ * Take pages of files back from the group of the first record at or above `m`
+ * that `pages` more would put over its limit, whichever group below it they are
+ * charged to, until they fit each (`mem_reclaim_in_whole`), as Linux's
+ * try_charge_memcg reclaims before it ends a victim and memory_max_write before
+ * the write returns; `why` is one of the FOR_ values, and FOR_CHARGE charges
+ * the pages to `m` as soon as they fit, so that no other thread takes the room.
+ * Its anonymous pages stay: a page in swap is charged to no group, so a runaway
+ * that a limit should end would fill swap first.
+ *
+ * Returns NULL once they fit, however few pages each reclaim found, or the
+ * record still over its limit when a signal came, SIGKILL for a fault or a
+ * call, or nothing is left to take: RECLAIM_RETRIES reclaims and one more found
+ * nothing, as many as Linux makes. Each comes a tick after one that found
+ * nothing. Meanwhile the pages that no scan can find reach their lists: those
+ * in the faults of the group's other threads, and those another reclaim has
+ * taken off to judge. Four threads that share eight pages have them all there
+ * at times, and on a busy machine for longer than a few ticks.
+ *
+ * The caller holds the group of `m`, which keeps the groups above it and their
+ * records.
+ */
+static struct memcg *reclaim_until(struct memcg *m, uint32_t pages, int why)
+{
+    uint64_t until = tick_count() + BUSY_TICKS, short_by;
+    struct mem_target t;
+    struct memcg *over;
+    uint32_t flags, want = FAULT_PAGES;
+    int retries = RECLAIM_RETRIES;
+
+    t.in = in_group;
+    t.files = 1;
+    for (;;) {
         stocks_drain();
         flags = spin_lock_irqsave(&memcg_lock);
         over = over_limit(m, pages);
         short_by = over ? over->usage + pages - over->max : 0;
+        t.arg = over ? over->group : NULL;
+        if (!over && why == FOR_CHARGE) {
+            add(m, pages);
+            high_batch(m, pages);
+        }
         spin_unlock_irqrestore(&memcg_lock, flags);
-        want = short_by < RECLAIM_MOST ? (uint32_t)short_by + RECLAIM_BATCH : RECLAIM_MOST;
-        if (!over || pass == passes || !mem_reclaim_cache(direct ? 32u : want)) {
+        if (!over) {
+            return NULL;
+        }
+        if (why == FOR_LIMIT ? signal_pending() : signal_kill_pending()) {
             return over;
+        }
+        if (why == FOR_LIMIT) {
+            want = short_by < RECLAIM_MOST ? (uint32_t)short_by + RECLAIM_BATCH : RECLAIM_MOST;
+        }
+        t.hand = &over->hand;
+        if (mem_reclaim_in_whole(&t, want, until) == 0) {
+            if (retries-- == 0) {
+                return over;
+            }
+            mem_reclaim_turn();
         }
     }
 }
 
-/** `oom` of mem_charge_ops: a fault refused for a group's limit reclaims
- * the file cache and then ends a victim inside the group; one with no
- * victim to end, or that the reclaim made room for, waits and retries, as
- * Linux's does. The caller's group is held meanwhile, since another thread may
- * move the caller out of it. */
-static int mc_oom(void)
+/** `oom` of mem_charge_ops: a fault or a call refused for a group's limit takes
+ * pages of files back from the group until its `pages` fit, and ends a victim
+ * inside it only when there are none left (`reclaim_until`); one with no victim
+ * to end waits and tries again, as Linux's does. When the caller `stands`, the
+ * pages that are left do it no good, and a victim is ended at once. The
+ * caller's group is held meanwhile, since another thread may move the caller
+ * out of it: a fault's pages stay charged to the group it was in, as Linux's
+ * do. */
+static int mc_oom(uint32_t pages, int *id, int stands)
 {
     struct cgroup *group;
     struct memcg *over, *m;
-    int full;
+    int rc = MEM_LIMIT_NONE;
 
     if (!ids) {
-        return 0;
+        return MEM_LIMIT_NONE;
     }
     group = cgroup_member_get(current_proc);
     m = rec_of(group);
-    full = !room_for(m, 1);
-    if (full) {
-        over = reclaim_until(m, 1, 1);
-        if (over) {
-            (void)group_oom(over, 1);
+    over = no_room(m, pages);
+    if (over) {
+        if (!stands) {
+            over = reclaim_until(m, pages, id ? FOR_CHARGE : FOR_CALL);
+        }
+        rc = over ? MEM_LIMIT_WAIT : MEM_LIMIT_ROOM;
+        if (over && !signal_kill_pending()) {
+            (void)group_oom(over, pages);
+        } else if (!over && id) {
+            *id = m->id;
         }
         events_flush();
     }
     cgroup_put(group);
-    return full;
+    return rc;
 }
 
 /** Whether the record `m` is protected: it and each record above it but
@@ -750,6 +807,7 @@ static uint32_t reclaim_high(struct memcg *m, uint32_t want)
     int over;
 
     t.in = in_group;
+    t.files = 0;
     for (; m && m->parent; m = m->parent) {
         flags = spin_lock_irqsave(&memcg_lock);
         over = m->group && m->high != CTL_MAX && m->usage > m->high;
@@ -759,6 +817,7 @@ static uint32_t reclaim_high(struct memcg *m, uint32_t want)
         spin_unlock_irqrestore(&memcg_lock, flags);
         if (over) {
             t.arg = m->group;
+            t.hand = &m->hand;
             got += mem_reclaim_in(&t, want);
         }
     }
@@ -800,7 +859,7 @@ static uint32_t mc_high_delay(uint32_t pages)
     struct cgroup *group;
     struct memcg *m;
     uint32_t ask = pages, got, ticks;
-    int retries = HIGH_RETRIES;
+    int retries = RECLAIM_RETRIES;
 
     if (!ids) {
         return 0;
@@ -1087,12 +1146,12 @@ static int32_t limit_write(struct cgroup *group, const char *buf, uint32_t count
 }
 
 /**
- * Set memory.max. A limit below the present charge reclaims the file cache
- * and ends victims inside the group, one at a time, each after the last has
- * exited, until the charge fits, no victim is left to end or a signal comes
- * for the writer, as Linux's memory_max_write loops, so that a group whose
- * processes no longer fault does not stay above its limit. The open file holds
- * the group.
+ * Set memory.max. A limit below the present charge takes the group's pages of
+ * files back and then ends victims inside it, one at a time, each after the
+ * last has exited, until the charge fits, no victim is left to end or a signal
+ * comes for the writer, as Linux's memory_max_write loops, so that a group
+ * whose processes no longer fault does not stay above its limit. The open file
+ * holds the group.
  */
 static int32_t max_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
 {
@@ -1104,8 +1163,8 @@ static int32_t max_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
         return rc;
     }
     for (;;) {
-        over = reclaim_until(rec_of(g), 0, 0);
-        if (!over || !group_oom(over, 0) || signal_pending()) {
+        over = reclaim_until(rec_of(g), 0, FOR_LIMIT);
+        if (!over || signal_pending() || !group_oom(over, 0)) {
             break;
         }
         current_proc->sched_yielded = 1;

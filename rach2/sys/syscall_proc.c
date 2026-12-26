@@ -54,6 +54,7 @@
 #include "ipc/pipe.h"
 #include "io/poll.h"
 #include "io/anon.h"
+#include "io/inotify.h"
 #include "tty/tty.h"
 #include "tty/pty.h"
 #include "rtc.h"
@@ -66,6 +67,7 @@
 #include "fs/vfs.h"
 #include "fs/name.h"
 #include "block/usbdisk.h"
+#include "fs/permission.h"
 #include "fs/procfs.h"
 #include "mm/paging.h"
 #include "mm/pressure.h"
@@ -873,6 +875,9 @@ struct exec_state {
     struct exec_setid id;
     struct uimage args;
     struct mm *mm; /* the new image's address space until it commits */
+    /* The scripts the exec went through, the first first, closed at its end as
+     * Linux's `exec_binprm` closes them; NULL after the last. */
+    struct open_file *scripts[EXEC_SCRIPT_LEVELS + 1];
     uint32_t argc;
     uint32_t envc;
     /* The credentials the new image runs with, a copy of the caller's in
@@ -907,11 +912,17 @@ struct exec_state {
     int path_end;              /* how `path` named a directory by its end */
     char path[VFS_PATH_MAX];
     /* `path` in a path page that keeps the directory a relative path starts
-     * at (`path_buf_set_dir`), for the program's walk; NULL once walked. */
+     * at (`path_buf_set_dir`), for the walk of the program or of an
+     * interpreter; NULL once walked. */
     char *walk;
+    /* The name of the file open in `prog`, in a path page, as Linux's
+     * bprm->interp has it: the program's as `exec_name` leaves it, and then
+     * that of each interpreter as its script's line has it. */
+    char *name;
     /* The base name of the first `#!` script, which names the new image's
      * comm in place of its interpreters', as Linux names it by
-     * bprm->filename; empty for a program run directly. */
+     * bprm->filename; empty for a program run directly or named by its
+     * descriptor alone (`exec_name_file`). */
     char script[16];
     char shebang_line[EXEC_SHEBANG_MAX + 1];
 };
@@ -943,16 +954,17 @@ static void exec_unguard(struct exec_state *s)
     }
 }
 
-/** Give back the current process's exec workspace, if it has one: the hold
- * on tracers and filters, the file held open, the frames of a stack no page
- * directory took, the address space of an image that did not commit, the
- * references to the files the images map, which their regions hold on their
- * own, the storage of a descriptor table it did not install, which holds no
- * references, the hold on CLONE_FS, the credentials of an image that did not
- * commit, and the workspace itself. */
+/** Give back the current process's exec workspace, if it has one: the hold on
+ * tracers and filters, the file held open, the frames of a stack no page
+ * directory took, the scripts it went through, the address space of an image
+ * that did not commit, the references to the files the images map, which their
+ * regions hold on their own, the storage of a descriptor table it did not
+ * install, which holds no references, the hold on CLONE_FS, the credentials of
+ * an image that did not commit, and the workspace itself. */
 static void exec_release(void)
 {
     struct exec_state *s = current_proc->exec_ws;
+    int i;
 
     if (s == NULL) {
         return;
@@ -966,6 +978,9 @@ static void exec_release(void)
     }
     exec_file_close(&s->prog);
     uimage_release(&s->args);
+    for (i = 0; i <= EXEC_SCRIPT_LEVELS; i++) {
+        fd_ofd_unref(s->scripts[i]);
+    }
     mm_put(s->mm);
     vm_file_put(s->img.file);
     vm_file_put(s->iimg.file);
@@ -974,6 +989,7 @@ static void exec_release(void)
         fd_table_delete(s->files);
     }
     path_buf_put(s->walk);
+    path_buf_put(s->name);
     cred_put(s->cred);
     kfree(s);
     current_proc->exec_ws = NULL;
@@ -1073,24 +1089,31 @@ static char *shebang_end(char *b)
  * with no end inside the buffer before or within the interpreter's name is
  * -ENOEXEC, since a truncated name may name a different program that
  * exists; an argument is cut at the buffer's end, as the interpreter can
- * read the line again itself. The interpreter is named by an absolute path.
+ * read the line again itself.
  *
  * The arguments on the new stack are rewritten as Linux's `load_script`
- * rewrites them: argv[0] is taken away, and the script's path, the argument
+ * rewrites them: argv[0] is taken away, and the script's name, the argument
  * and the interpreter are put below the rest, under the limits the caller's
- * strings met. The caller's `path` becomes the interpreter's, and the first
- * script's base name is kept in `script` for the new image's comm. The
- * script is read through `read` over `ctx`, which `exec_script` makes
- * `exec_file_read` over the program it opened.
+ * strings met. The script's name, `s->name`, is the path the caller passed,
+ * or "/dev/fd/N" and what follows for a descriptor of execveat's, and that
+ * of a script that is an interpreter the text of the line before; it then
+ * becomes the interpreter's, as `path` does, and the first script's base name
+ * is kept in `script` for the new image's comm. The script is read through
+ * `read` over `ctx`, which `exec_script` makes `exec_file_read` over the
+ * program it opened.
  *
- * The interpreter's path is made canonical, as a path from a caller is, with
- * `s->path_end` saying how it named a directory by its end
- * (`canonicalize_named`), which the open of the interpreter answers for.
+ * The interpreter's path is made canonical, as a path from a caller is, a
+ * relative one joined to the working directory, of execveat too, as Linux
+ * opens it (`path_from_text`): `s->walk` is the page for its walk, and
+ * `s->path_end` says how it named a directory by its end, which the open of
+ * the interpreter answers for.
  *
  * @param argc the argument count, updated when the vector grows.
  * @return 1 when rewritten, 0 when the file is not a script, or a negative
- *         errno for one whose line has no end or names nothing or a
- *         relative path, or whose arguments no longer fit.
+ *         errno for one whose line has no end or names nothing, whose name
+ *         the exec closes (`path_gone`, -ENOENT), whose arguments no longer
+ *         fit, or whose interpreter's path has no page or is too long once
+ *         joined.
  */
 static int32_t exec_shebang(struct exec_state *s, uint32_t *argc,
                             int (*read)(void *, void *, uint32_t, uint32_t), void *ctx)
@@ -1117,13 +1140,13 @@ static int32_t exec_shebang(struct exec_state *s, uint32_t *argc,
     if (arg != NULL) {
         *sep = '\0';
     }
-    if (interp[0] != '/') {
-        return -ENOEXEC; /* an interpreter is named by an absolute path */
+    if (s->path_gone) {
+        return -ENOENT;
     }
 
     rc = uimage_drop_first(&s->args);
     if (rc == 0) {
-        rc = uimage_push(&s->args, s->path);
+        rc = uimage_push(&s->args, s->name);
     }
     if (rc == 0 && arg != NULL) {
         rc = uimage_push(&s->args, arg);
@@ -1138,10 +1161,13 @@ static int32_t exec_shebang(struct exec_state *s, uint32_t *argc,
     (*argc)++;
 
     exec_keep_script(s);
-    k_strncpy(s->path, interp, sizeof(s->path) - 1);
-    s->path[sizeof(s->path) - 1] = '\0';
-    rc = canonicalize_named(s->path, &s->path_end);
-    return rc < 0 ? rc : 1;
+    k_memcpy(s->name, interp, k_strlen(interp) + 1u);
+    rc = path_from_text(EXEC_AT_FDCWD, interp, &s->walk, &s->path_end);
+    if (rc != 0) {
+        return rc;
+    }
+    k_memcpy(s->path, s->walk, k_strlen(s->walk) + 1u);
+    return 1;
 }
 
 /** Whether the kernel's user id `uid` is root in the caller's user
@@ -1433,21 +1459,19 @@ static int32_t exec_copy_strings(struct uimage *u, char *const __user *vec, uint
 }
 
 /**
- * Copy the program's path and the vectors of the call `c` onto the new
+ * Copy the program's name and the vectors of the call `c` onto the new
  * stack in `s`, and count them into `s->argc` and `s->envc`, as Linux's
  * `do_execveat_common` does.
  *
  * Both vectors are counted first, and their pointers are measured against
  * the budget `uimage_start` sets from the soft RLIMIT_STACK. The strings
- * follow, the path the caller passed at the top, or `name` in its place
- * when it is not NULL, then the environment and then the arguments, each
- * vector last string first. An empty argv gets one empty string, so a
- * program that starts reading at argv[1] does not read the environment. 0,
- * -E2BIG, -EFAULT or -ENOMEM.
+ * follow, the name `exec_name` left at the top, then the environment and
+ * then the arguments, each vector last string first. An empty argv gets one
+ * empty string, so a program that starts reading at argv[1] does not read
+ * the environment. 0, -E2BIG, -EFAULT or -ENOMEM.
  */
-static int32_t exec_copy_args(struct exec_state *s, const struct exec_call *c, const char *name)
+static int32_t exec_copy_args(struct exec_state *s, const struct exec_call *c)
 {
-    const char __user *user_path = c->path;
     char *const __user *user_argv = c->argv;
     char *const __user *user_envp = c->envp;
     uint32_t *argc = &s->argc;
@@ -1464,7 +1488,7 @@ static int32_t exec_copy_args(struct exec_state *s, const struct exec_call *c, c
         rc = uimage_start(&s->args, USER_ADDR_MAX, limit, *argc, *envc);
     }
     if (rc == 0) {
-        rc = name != NULL ? uimage_push(&s->args, name) : uimage_push_user(&s->args, user_path);
+        rc = uimage_push(&s->args, s->name);
     }
     if (rc == 0) {
         rc = exec_copy_strings(&s->args, user_envp, *envc);
@@ -1576,13 +1600,34 @@ int32_t exec_map_file(const struct vfs_ref *ref, const struct vfs_stat *vst, str
     return *map ? 0 : -ENOMEM;
 }
 
-/** Transfer the resolved entry, or share the descriptor execution selected. */
+/** The description of the file that `exec_open` opened last for the new address
+ * space `mm`: its interpreter's, or its program's until it has one. */
+static struct open_file *exec_file_kept(const struct mm *mm)
+{
+    return mm->interp_file ? mm->interp_file : mm->exe_file;
+}
+
+/** Tell inotify of `mask`, of the file `exec_open` opened last for `mm`. */
+static void exec_told(const struct mm *mm, uint32_t mask)
+{
+    struct open_file *file = exec_file_kept(mm);
+
+    if (inotify_desc_wanted(file, mask)) {
+        inotify_desc(file, mask);
+    }
+}
+
+/** Transfer the resolved entry, or share the descriptor execution selected. The
+ * file is open from here on for inotify, which hears of its close when the last
+ * address space that keeps it goes, as on Linux. */
 static void exec_keep_entry(struct mm *keep, const struct open_file *link, struct vfs_name **entry)
 {
-    struct open_file *file = keep->interp_file ? keep->interp_file : keep->exe_file;
+    struct open_file *file = exec_file_kept(keep);
 
     file->name = *entry ? *entry : vfs_name_ref(link ? link->name : NULL);
     *entry = NULL;
+    file->watch_flags = OFD_WATCH_OPEN;
+    exec_told(keep, IN_OPEN);
 }
 
 /* How `exec_open` finds the file: by a walk of its path that follows every
@@ -1634,7 +1679,9 @@ static int exec_is_link(const struct vfs_ref *ref)
  * of the node that a change of them holds, as Linux's bprm_fill_uid does
  * (fs/exec.c): the bits may have come since the first judgement, with a mode
  * that keeps the caller out. A caller kept out now runs the program without
- * them.
+ * them. Called once no writer can open the file (`exec_keep`), since a write
+ * takes the bits off: judged before, they would go to an image of the bytes
+ * that a writer put in the file in between.
  */
 static void exec_judge_setid(const struct vfs_ref *ref, struct vfs_stat *st)
 {
@@ -1675,7 +1722,6 @@ static int32_t exec_check(struct exec_file *f, const struct vfs_ref *ref, struct
     }
     if (rc == 0) {
         f->ref = *ref;
-        exec_judge_setid(ref, vst);
     }
     return rc;
 }
@@ -1774,6 +1820,7 @@ static int32_t exec_open(struct exec_file *f, const char *path, int end, int how
     vfs_name_put(entry);
     path_buf_put(real);
     if (rc == 0 && id != NULL) {
+        exec_judge_setid(&ref, &vst);
         k_memset(&id->cap, 0, sizeof(id->cap));
         if (!nosuid) {
             filecap_read(&ref, proc_userns(current_proc), &id->cap);
@@ -1803,14 +1850,16 @@ static int32_t exec_open(struct exec_file *f, const char *path, int end, int how
  * and the interpreter is opened in the script's place, as the program the
  * new address space keeps and is named by, which is Linux's exe for a
  * script: its open (`exec_keep`) replaces the script's name, the one its
- * descriptor gave among them. A set-id script runs as its invoker, as on
- * Linux, since the interpreter can be made to read a different file than
- * the one whose bits were checked; the interpreter's own bits are not read
- * either, which Linux would apply. An interpreter may itself be a script,
- * through EXEC_SCRIPT_LEVELS scripts in all, as Linux's `exec_binprm`
- * allows; one more, as a chain that loops reaches, is -ELOOP once its
- * interpreter is open. A script execveat reached through a close-on-exec
- * descriptor is -ENOENT, since its interpreter could not open it, as Linux's
+ * descriptor gave among them. The set-id bits and capabilities in `s->id`
+ * are those of the last file opened, the program that runs, as Linux's
+ * `bprm_creds_from_file` takes them from bprm->file: the interpreter's count
+ * as those of a program run directly, and a set-id script gives nothing,
+ * since the interpreter can be made to read a different file than the one
+ * whose bits were checked. An interpreter may itself be a script, through
+ * EXEC_SCRIPT_LEVELS scripts in all, as Linux's `exec_binprm` allows; one
+ * more, as a chain that loops reaches, is -ELOOP once its interpreter is
+ * open. A script execveat reached through a close-on-exec descriptor is
+ * -ENOENT, since its interpreter could not open it, as Linux's
  * BINPRM_FLAGS_PATH_INACCESSIBLE has it. 0, -ENOEXEC, -ENOENT, -ELOOP, or an
  * error of the open or the read.
  */
@@ -1821,8 +1870,12 @@ static int32_t exec_script(struct exec_state *s)
     int32_t rc;
 
     for (level = 1;; level++) {
-        if (exec_file_read(&s->prog, &ehdr, sizeof(ehdr), 0) == (int)sizeof(ehdr) &&
-            elf_valid_exec(&ehdr, sizeof(ehdr))) {
+        int got = exec_file_read(&s->prog, &ehdr, sizeof(ehdr), 0);
+
+        if (got > 0) {
+            exec_told(s->mm, IN_ACCESS);
+        }
+        if (got == (int)sizeof(ehdr) && elf_valid_exec(&ehdr, sizeof(ehdr))) {
             return 0;
         }
         if (s->prog.err) {
@@ -1835,14 +1888,12 @@ static int32_t exec_script(struct exec_state *s)
         if (rc <= 0) {
             return rc < 0 ? rc : -ENOEXEC;
         }
-        if (s->path_gone) {
-            return -ENOENT;
-        }
-        s->id.mode = 0;
-        k_memset(&s->id.cap, 0, sizeof(s->id.cap));
         exec_file_close(&s->prog);
-        mm_exe_close(s->mm);
-        rc = exec_open(&s->prog, s->path, s->path_end, EXEC_WALK, NULL, s->mm);
+        s->scripts[level - 1] = s->mm->exe_file;
+        s->mm->exe_file = NULL;
+        rc = exec_open(&s->prog, s->walk, s->path_end, EXEC_WALK, &s->id, s->mm);
+        path_buf_put(s->walk);
+        s->walk = NULL;
         if (rc != 0) {
             return rc;
         }
@@ -2133,6 +2184,21 @@ static int exec_load(struct exec_state *s, uintptr_t bias, elf_image_t *img)
     return rc;
 }
 
+/** Whether the file `s` has open ends within an ELF header of the program's
+ * class. */
+static int exec_file_short(struct exec_state *s)
+{
+    Elf_Ehdr eh;
+    int size = (int)sizeof(eh);
+
+#if ELF_IA32
+    if (s->layout.cls == ELFCLASS32) {
+        size = (int)sizeof(Elf32_Ehdr);
+    }
+#endif
+    return exec_file_read(&s->prog, &eh, (uint32_t)size, 0) < size;
+}
+
 /**
  * Load the interpreter the program's PT_INTERP names into the new address
  * space, as Linux's `load_elf_interp` loads it: a position-independent one,
@@ -2142,15 +2208,17 @@ static int exec_load(struct exec_state *s, uintptr_t bias, elf_image_t *img)
  * AT_BASE, is the distance it was moved by. The interpreter's file takes the
  * program's place in `s->prog`.
  *
- * The path is held to the rule execve's own is (`canonicalize_named`), in
- * the one walk of the open: one that names a directory by its end must
- * reach one, so a file so named is -ENOTDIR and a directory the open's
- * -EACCES, as Linux's open of the interpreter answers. 0, -ENOENT, -ENOTDIR,
- * -EACCES, -ELIBBAD for a file that is not an interpreter this kernel loads
- * or one of another class than the program's, an i386 interpreter of an
- * x86-64 program or the reverse, -ENOMEM for one that would cover the
- * program or for memory its load could not have, -EIO or a mount's error
- * for a read that failed.
+ * The path is held to the rule execve's own is (`path_from_text`), in the one
+ * walk of the open: a relative one starts at the working directory, and one
+ * that names a directory by its end must reach one, so a file so named is
+ * -ENOTDIR and a directory the open's -EACCES, as Linux's open of the
+ * interpreter answers. The address space keeps the path as walked. 0, -ENOENT,
+ * -ENOTDIR, -EACCES, -ELIBBAD for a file that is not an interpreter this kernel
+ * loads or one of another class than the program's, an i386 interpreter of an
+ * x86-64 program or the reverse, -ENOMEM for one that would cover the program
+ * or for memory its load could not have, -EIO for a file shorter than an ELF
+ * header, as Linux's `elf_read` has it, or for a read that failed, or a mount's
+ * error for one.
  */
 static int32_t exec_interp(struct exec_state *s, uintptr_t *base)
 {
@@ -2158,12 +2226,15 @@ static int32_t exec_interp(struct exec_state *s, uintptr_t *base)
     int end;
     int32_t rc;
 
-    rc = canonicalize_named(s->layout.interp, &end);
-    if (rc < 0) {
+    rc = path_from_text(EXEC_AT_FDCWD, s->layout.interp, &s->walk, &end);
+    if (rc != 0) {
         return rc;
     }
     exec_file_close(&s->prog);
-    rc = exec_open(&s->prog, s->layout.interp, end, EXEC_WALK, NULL, s->mm);
+    rc = exec_open(&s->prog, s->walk, end, EXEC_WALK, NULL, s->mm);
+    mm_set_interp(s->mm, s->walk);
+    path_buf_put(s->walk);
+    s->walk = NULL;
     if (rc != 0) {
         return rc;
     }
@@ -2172,8 +2243,10 @@ static int32_t exec_interp(struct exec_state *s, uintptr_t *base)
     }
     rc = elf_read_layout(exec_file_read, &s->prog, 0, &s->ilayout);
     if (rc != 0) {
-        return exec_load_err(&s->prog, rc, -ELIBBAD);
+        return exec_load_err(&s->prog, rc, exec_file_short(s) ? -EIO : -ELIBBAD);
     }
+    exec_told(s->mm, IN_ACCESS); /* the header, then the program headers */
+    exec_told(s->mm, IN_ACCESS);
     if (s->ilayout.cls != s->layout.cls) {
         return -ELIBBAD;
     }
@@ -2332,9 +2405,6 @@ static int32_t exec_build(struct exec_state *s)
     s->mm->start_brk = s->mm->vm.heap_start;
     s->mm->start_stack = s->args.sp;
     k_memcpy(s->mm->auxv, s->args.auxv, sizeof(s->mm->auxv));
-    if (s->layout.interp[0] != '\0') {
-        mm_set_interp(s->mm, s->layout.interp);
-    }
     return 0;
 }
 
@@ -2651,6 +2721,31 @@ static int32_t exec_link_name(struct exec_state *s)
     return 0;
 }
 
+/**
+ * Name the new image of `s`, a program execveat was given by its descriptor
+ * alone, by its file, as Linux's `begin_new_exec` does (`comm_from_dentry`):
+ * by the last name of the program that runs, a script's interpreter, as it is
+ * now or was when it was removed, "memfd:NAME" for a memfd, or by that of the
+ * path the file was opened by where its type keeps no such record. The name
+ * goes into `s->path`, which nothing else reads any more, for `exec_commit`.
+ * May sleep.
+ */
+static void exec_name_file(struct exec_state *s)
+{
+    const struct open_file *file = s->mm->exe_file;
+    const char *memfd = file->vmnt->type == &vfs_tmpfs_type ? tmpfs_label(file->vnode) : NULL;
+    uint64_t dir;
+
+    s->script[0] = '\0';
+    if (memfd != NULL) {
+        k_memcpy(s->path, "memfd:", 7);
+        k_strncpy(s->path + 6, memfd, sizeof(s->path) - 7u);
+    } else if ((file->name == NULL || vfs_name_entry(file->name, file->vmnt, &dir, s->path) != 0) &&
+               s->mm->exe != NULL) {
+        k_strncpy(s->path, s->mm->exe, sizeof(s->path) - 1u);
+    }
+}
+
 int32_t proc_files_unshare(void)
 {
     fd_table_t *own;
@@ -2678,7 +2773,9 @@ int32_t proc_fs_unshare(void)
  * class whether it is an i386 program, which the x86-64 kernel runs beside
  * its own (`s->compat`), as Linux's binfmt handlers each recognize their
  * class, before the layout is chosen. 0, -ENOEXEC for a file that is not a
- * program this kernel loads, or a read's error (`exec_load_err`).
+ * program this kernel loads, or a read's error (`exec_load_err`). Inotify is
+ * told of two reads as Linux makes them, of the program headers and of the
+ * interpreter's path; that of the header was `exec_script`'s.
  */
 static int32_t exec_classify(struct exec_state *s)
 {
@@ -2686,6 +2783,10 @@ static int32_t exec_classify(struct exec_state *s)
 
     if (rc != 0) {
         return exec_load_err(&s->prog, rc, -ENOEXEC);
+    }
+    exec_told(s->mm, IN_ACCESS);
+    if (s->layout.interp[0] != '\0') {
+        exec_told(s->mm, IN_ACCESS);
     }
     s->compat = s->layout.cls != ELF_CLASS;
     return 0;
@@ -2698,31 +2799,39 @@ static int32_t exec_classify(struct exec_state *s)
  * directory `c->dirfd` is open on, walked to its end, or under
  * AT_SYMLINK_NOFOLLOW with a last component that may not be a link; or,
  * for an empty path with AT_EMPTY_PATH, the file `c->dirfd` is open on,
- * named "/dev/fd/N". AT_EXECFN, the stack's first string, is the caller's
- * path when it is absolute or taken from the working directory, and
- * otherwise "/dev/fd/N/path", or "/dev/fd/N" for the descriptor itself, as
- * Linux's `bprm->filename`; such a name goes into the page `*name`, which
- * the caller gives back, and is NULL for the caller's own. Such a program
+ * named "/dev/fd/N". `s->name`, which AT_EXECFN and a script's interpreter
+ * are given, is the caller's path when it is absolute or taken from the
+ * working directory, and otherwise "/dev/fd/N/path", or "/dev/fd/N" for the
+ * descriptor itself, as Linux's `bprm->filename`. The caller's path is
+ * copied once, so that the name is of the file the walk finds. A program
  * reached through a close-on-exec descriptor has no path the new image
  * could open, which `s->path_gone` records. An empty path with
  * AT_EMPTY_PATH and the working directory names a directory, -EACCES. 0,
  * -EFAULT, -EINVAL for an unknown flag, -EBADF for a descriptor that is not
  * open, -ENOMEM, or the path's error.
  */
-static int32_t exec_name(struct exec_state *s, const struct exec_call *c, int *how, char **name)
+static int32_t exec_name(struct exec_state *s, const struct exec_call *c, int *how)
 {
     fd_entry_t *e;
     char first = 0;
-    int n;
+    uint32_t n = 0;
     int32_t rc;
 
     *how = EXEC_WALK;
-    *name = NULL;
     if (c->path == NULL || copy_from_user(&first, (const void __user *)c->path, 1) != 0) {
         return -EFAULT;
     }
     if ((c->flags & ~(EXEC_AT_SYMLINK_NOFOLLOW | EXEC_AT_EMPTY_PATH)) != 0) {
         return -EINVAL;
+    }
+    s->name = path_buf_get();
+    if (s->name == NULL) {
+        return -ENOMEM;
+    }
+    if (c->dirfd != EXEC_AT_FDCWD && first != '/') {
+        k_memcpy(s->name, "/dev/fd/", 9);
+        k_itoa(c->dirfd, s->name + 8, VFS_PATH_MAX - 8u, 10, false);
+        n = (uint32_t)k_strlen(s->name);
     }
     if (first == '\0' && (c->flags & EXEC_AT_EMPTY_PATH)) {
         if (c->dirfd == EXEC_AT_FDCWD) {
@@ -2733,56 +2842,41 @@ static int32_t exec_name(struct exec_state *s, const struct exec_call *c, int *h
         }
         *how = c->dirfd;
         s->path_end = 0;
-        k_memcpy(s->path, "/dev/fd/", 9);
-        k_itoa(c->dirfd, s->path + 8, sizeof(s->path) - 8u, 10, false);
+        k_memcpy(s->path, s->name, n + 1u);
     } else {
-        s->walk = path_buf_get();
-        if (s->walk == NULL) {
-            return -ENOMEM;
+        if (n != 0) {
+            s->name[n++] = '/';
         }
-        rc = copy_path_exec_at(s->walk, VFS_PATH_MAX, c->dirfd, c->path, &s->path_end);
+        rc = strncpy_from_user(s->name + n, c->path, VFS_PATH_MAX - n);
         if (rc < 0) {
             return rc;
         }
-        k_memcpy(s->path, s->walk, (uint32_t)rc + 1u);
+        rc = path_from_text(c->dirfd, s->name + n, &s->walk, &s->path_end);
+        if (rc != 0) {
+            return rc;
+        }
+        k_memcpy(s->path, s->walk, k_strlen(s->walk) + 1u);
         if (c->flags & EXEC_AT_SYMLINK_NOFOLLOW) {
             *how = EXEC_WALK_NOFOLLOW;
         }
-        if (c->dirfd == EXEC_AT_FDCWD || first == '/') {
-            return 0;
-        }
     }
-    e = fd_get(current_proc->fds, c->dirfd);
-    s->path_gone = e != NULL && (e->flags & FD_FLAG_CLOEXEC) != 0;
-    *name = path_buf_get();
-    if (*name == NULL) {
-        return -ENOMEM;
+    if (n != 0) {
+        e = fd_get(current_proc->fds, c->dirfd);
+        s->path_gone = e != NULL && (e->flags & FD_FLAG_CLOEXEC) != 0;
     }
-    k_memcpy(*name, "/dev/fd/", 9);
-    k_itoa(c->dirfd, *name + 8, VFS_PATH_MAX - 8u, 10, false);
-    if (*how >= 0) {
-        return 0;
-    }
-    n = (int)k_strlen(*name);
-    (*name)[n++] = '/';
-    rc = strncpy_from_user(*name + n, c->path, VFS_PATH_MAX - (uint32_t)n);
-    if (rc < 0) {
-        return rc;
-    }
-    return rc == (int32_t)(VFS_PATH_MAX - (uint32_t)n) ? -ENAMETOOLONG : 0;
+    return 0;
 }
 
 /**
  * Build the image of the program `s` has open in its address space: copy the
- * strings of the call `c`, with `name` for the path when it is not NULL, keep
- * tracers and filters out (`exec_guard`), go on from a `#!` script to its
- * interpreter, choose the ids and the layout, and load it (`exec_build`). The
- * address space and the stack are the call's alone (`exec_space`). 0 or a
- * negative errno.
+ * strings of the call `c`, keep tracers and filters out (`exec_guard`), go on
+ * from a `#!` script to its interpreter, choose the ids and the layout, and
+ * load it (`exec_build`). The address space and the stack are the call's alone
+ * (`exec_space`). 0 or a negative errno.
  */
-static int32_t exec_prepare(struct exec_state *s, const struct exec_call *c, const char *name)
+static int32_t exec_prepare(struct exec_state *s, const struct exec_call *c)
 {
-    int32_t rc = exec_copy_args(s, c, name);
+    int32_t rc = exec_copy_args(s, c);
 
     if (rc == 0) {
         rc = exec_guard(s);
@@ -2822,11 +2916,10 @@ static int32_t exec_prepare(struct exec_state *s, const struct exec_call *c, con
  */
 static int32_t exec_run(isr_params_t *params, struct exec_state *s, const struct exec_call *c)
 {
-    char *name = NULL;
     int how;
     int32_t rc;
 
-    rc = exec_name(s, c, &how, &name);
+    rc = exec_name(s, c, &how);
     if (rc == 0) {
         s->mm = mm_new();
         rc = s->mm == NULL ? -ENOMEM : 0;
@@ -2843,9 +2936,11 @@ static int32_t exec_run(isr_params_t *params, struct exec_state *s, const struct
         rc = exec_link_name(s);
     }
     if (rc == 0) {
-        rc = exec_prepare(s, c, name);
+        rc = exec_prepare(s, c);
     }
-    path_buf_put(name);
+    if (rc == 0 && how >= 0) {
+        exec_name_file(s);
+    }
     exec_file_close(&s->prog);
     if (rc == 0 && exec_commit_check(s) != 0) {
         rc = -ENOMEM;
@@ -3112,6 +3207,12 @@ static int fork_fs(process_t *child, process_t *parent, uint32_t flags)
     return busy ? -EAGAIN : 0;
 }
 
+/* The most threads of a user whatever RLIMIT_NPROC says: small processes, of
+ * some 16 pages of the kernel heap each for the stack and its guard, the page
+ * tables and the records, that take half of the addresses the layout gives it.
+ * 2048 on i686, and out of reach on x86-64. */
+#define NPROC_MOST (KVA_HEAP_SIZE / PAGE_SIZE / 2u / 16u)
+
 /**
  * RLIMIT_NPROC for a fork or a clone by `parent`, whose new record is
  * `child`: the threads of its real user, the child included, against its
@@ -3122,20 +3223,27 @@ static int fork_fs(process_t *child, process_t *parent, uint32_t flags)
  * with setuid counts for that user. The child is charged before it is judged,
  * as Linux's copy_process looks at the limit after copy_creds, so that threads
  * that fork at once cannot pass the limit together; two of them may both be
- * refused where one had room. A SCHED_DEADLINE parent without
- * SCHED_RESET_ON_FORK may not fork at all, as Linux's sched_fork refuses it.
- * 0, or -EAGAIN.
+ * refused where one had room. NPROC_MOST bounds them too, as threads-max does
+ * on Linux: a user's forks would else fill the heap of i686, and each process
+ * of another user ended for it (OOM_HEAP) would make room for the next ones.
+ * A SCHED_DEADLINE parent without SCHED_RESET_ON_FORK may not fork at all, as
+ * Linux's sched_fork refuses it. 0, or -EAGAIN.
  */
 static int32_t fork_nproc(const process_t *child, const process_t *parent)
 {
+    unsigned long most = parent->rlim[RLIM_NPROC].cur;
+
     if (parent->sched_policy == SCHED_DEADLINE && !parent->sched_reset) {
         return -EAGAIN; /* Linux's sched_fork refuses a deadline thread's child */
     }
-    if (parent->cred->ruid == 0 || parent->rlim[RLIM_NPROC].cur == RLIM_INFINITY ||
-        proc_capable(parent, CAP_SYS_RESOURCE) || proc_capable(parent, CAP_SYS_ADMIN)) {
+    if (parent->cred->ruid == 0 || proc_capable(parent, CAP_SYS_RESOURCE) ||
+        proc_capable(parent, CAP_SYS_ADMIN)) {
         return 0;
     }
-    return proc_user_records(child) > parent->rlim[RLIM_NPROC].cur ? -EAGAIN : 0;
+    if (most > NPROC_MOST) {
+        most = NPROC_MOST;
+    }
+    return proc_user_records(child) > most ? -EAGAIN : 0;
 }
 
 /**
@@ -10079,6 +10187,9 @@ long sys_mremap(isr_params_t *params)
     return rc;
 }
 
+#define MADV_NORMAL          0
+#define MADV_RANDOM          1
+#define MADV_SEQUENTIAL      2
 #define MADV_DONTNEED        4
 #define MADV_FREE            8
 #define MADV_HUGEPAGE        14
@@ -10207,56 +10318,83 @@ static void madvise_guard_identity(vm_space_t *vm, uintptr_t start, uintptr_t en
     }
 }
 
-/** The mark of a region (vm.h) that `advice` sets or clears: VM_PROT_DONTFORK
- * for MADV_DONTFORK and MADV_DOFORK, VM_PROT_WIPEONFORK for MADV_WIPEONFORK
- * and MADV_KEEPONFORK, or 0. */
-static uint32_t madvise_mark_bit(uint32_t advice)
+/** The marks of a region (vm.h) that `advice` sets, in `*set`, and those it
+ * clears first, in `*clear`: 1, or 0 for an advice that marks none.
+ * MADV_HUGEPAGE and MADV_NOHUGEPAGE mark none where the page directory maps no
+ * huge page (MMU_HUGE 0). */
+static int madvise_marks(uint32_t advice, uint32_t *set, uint32_t *clear)
 {
+    *set = 0;
+    *clear = VM_PROT_SEQREAD | VM_PROT_RANDREAD;
     switch (advice) {
+    case MADV_NORMAL:
+        return 1;
+    case MADV_SEQUENTIAL:
+        *set = VM_PROT_SEQREAD;
+        return 1;
+    case MADV_RANDOM:
+        *set = VM_PROT_RANDREAD;
+        return 1;
     case MADV_DONTFORK:
     case MADV_DOFORK:
-        return VM_PROT_DONTFORK;
+        *clear = VM_PROT_DONTFORK;
+        *set = advice == MADV_DONTFORK ? *clear : 0u;
+        return 1;
     case MADV_WIPEONFORK:
     case MADV_KEEPONFORK:
-        return VM_PROT_WIPEONFORK;
+        *clear = VM_PROT_WIPEONFORK;
+        *set = advice == MADV_WIPEONFORK ? *clear : 0u;
+        return 1;
+    case MADV_HUGEPAGE:
+    case MADV_NOHUGEPAGE:
+        *clear = VM_PROT_HUGEPAGE | VM_PROT_NOHUGEPAGE;
+        *set = advice == MADV_HUGEPAGE ? VM_PROT_HUGEPAGE : VM_PROT_NOHUGEPAGE;
+        return MMU_HUGE;
     default:
         return 0;
     }
 }
 
-/**
- * Set or clear the mark of the regions of `vm` over [addr, end) that
- * `advice` names: the fork marks of `madvise_mark_bit`, or MADV_HUGEPAGE's
- * and MADV_NOHUGEPAGE's, each of which clears the other and wakes
- * khugepaged for the first, and which change nothing where the page
- * directory maps no huge page (MMU_HUGE 0). A huge page across an edge of
- * the range where the change made one region two is split, as Linux splits
- * one across a region it splits (vma_adjust_trans_huge). 0, or -1 when a
- * region cannot be split.
- */
-static int madvise_mark(vm_space_t *vm, uintptr_t addr, uintptr_t end, uint32_t advice)
+/** Whether a region that meets [addr, end), which regions of `vm` cover, has
+ * marks other than `set` among those `clear` names, so that an advice that
+ * changes nothing splits nothing, as Linux's madvise_update_vma leaves a region
+ * whose flags stay as they are. */
+static int madvise_changes(vm_space_t *vm, uintptr_t addr, uintptr_t end, uint32_t set,
+                           uint32_t clear)
 {
-    uint32_t set, clear;
+    const vma_t *r;
 
-    if (advice == MADV_HUGEPAGE || advice == MADV_NOHUGEPAGE) {
-        if (!MMU_HUGE) {
-            return 0;
+    for (r = vm_lower(vm, addr); r && r->start < end; r = vm_next(r)) {
+        if ((r->prot & clear) != set) {
+            return 1;
         }
-        set = advice == MADV_HUGEPAGE ? VM_PROT_HUGEPAGE : VM_PROT_NOHUGEPAGE;
-        clear = VM_PROT_HUGEPAGE | VM_PROT_NOHUGEPAGE;
-    } else {
-        int on = advice == MADV_DONTFORK || advice == MADV_WIPEONFORK;
-
-        set = on ? madvise_mark_bit(advice) : 0u;
-        clear = on ? 0u : madvise_mark_bit(advice);
-        mm_note_anon(current_proc->mm, addr, end);
     }
-    if (vm_advise(vm, addr, end, set, clear) != 0) {
+    return 0;
+}
+
+/**
+ * Give the regions of `vm` over [addr, end) the marks `set` in place of those
+ * `clear` names, as `advice` asks (`madvise_marks`); MADV_HUGEPAGE wakes
+ * khugepaged. A huge page across an edge of the range where the change made
+ * one region two is split, as Linux splits one across a region it splits
+ * (vma_adjust_trans_huge). 0, or -1 when a region cannot be split.
+ */
+static int madvise_mark(vm_space_t *vm, uintptr_t addr, uintptr_t end, uint32_t advice,
+                        uint32_t set, uint32_t clear)
+{
+    int rc = 0;
+
+    if (madvise_changes(vm, addr, end, set, clear)) {
+        if (advice != MADV_HUGEPAGE && advice != MADV_NOHUGEPAGE) {
+            mm_note_anon(current_proc->mm, addr, end);
+        }
+        rc = vm_advise(vm, addr, end, set, clear);
         paging_huge_split_edges(current_proc->mm, addr, end);
+    }
+    if (rc != 0) {
         vma_exhausted("madvise");
         return -1;
     }
-    paging_huge_split_edges(current_proc->mm, addr, end);
     if (advice == MADV_HUGEPAGE) {
         thp_policy_changed();
     }
@@ -10339,7 +10477,7 @@ static int madvise_collapse(struct mm *mm, uintptr_t start, uintptr_t end)
 static long madvise_locked(isr_params_t *params, vm_space_t *vm)
 {
     uintptr_t addr = SC_ARG(params, 0);
-    uint32_t advice = (uint32_t)SC_ARG(params, 2);
+    uint32_t advice = (uint32_t)SC_ARG(params, 2), set, clear;
     uintptr_t len, end;
 
     if ((addr & (PAGE_SIZE - 1)) != 0 || addr > USER_ADDR_MAX ||
@@ -10371,9 +10509,8 @@ static long madvise_locked(isr_params_t *params, vm_space_t *vm)
             mmn_notify(current_proc->mm, MMN_DROP, addr, end);
             unmap_user_range(current_proc->mm, addr, end);
         }
-    } else if (madvise_mark_bit(advice) != 0 || advice == MADV_HUGEPAGE ||
-               advice == MADV_NOHUGEPAGE) {
-        if (madvise_mark(vm, addr, end, advice) != 0) {
+    } else if (madvise_marks(advice, &set, &clear)) {
+        if (madvise_mark(vm, addr, end, advice, set, clear) != 0) {
             return -ENOMEM;
         }
     } else if (advice == MADV_DONTNEED || advice == MADV_DONTNEED_LOCKED || advice == MADV_FREE) {
@@ -10402,29 +10539,32 @@ static long madvise_locked(isr_params_t *params, vm_space_t *vm)
  * ENOMEM when a region cannot be split. MADV_WIPEONFORK marks the regions so
  * that a fork's child gets them without their pages, reading zeros, and
  * MADV_KEEPONFORK clears the mark (VM_PROT_WIPEONFORK, vm.h); WIPEONFORK is
- * EINVAL over a region that is not private anonymous memory, as on Linux,
- * and either is ENOMEM when a region cannot be split. MADV_HUGEPAGE marks
- * the regions so that their faults and khugepaged may give them huge pages
- * while `enabled` is madvise, and MADV_NOHUGEPAGE marks them so that
- * neither does, each clearing the other's mark and leaving device memory as
- * it is (VM_PROT_HUGEPAGE, vm.h); either is ENOMEM when a region cannot be
- * split, and leaves the huge pages there. MADV_COLLAPSE makes each 2 MiB
- * of private anonymous memory in the range one huge page now, whatever
- * `enabled` says (`madvise_collapse`); it is EINVAL over a region that
- * cannot hold one, and changes nothing on i686. MADV_GUARD_INSTALL
- * makes the range's pages guard pages (`vm_guard_set`, vm.h), which lose
- * their frames and whose every access is SIGSEGV with SEGV_MAPERR, and
- * MADV_GUARD_REMOVE makes them ordinary pages again, which read as zeros in
- * anonymous memory and as the file in a mapping of one; both are EINVAL over
- * a region that may not hold a guard (`madvise_guard_allowed`) and ENOMEM
- * when the record of the guards has no room. As Linux 6.13 and later mark
- * guard pages in the page tables, no region is split, so a guard adds
- * nothing to /proc/PID/maps or to the count vm.max_map_count bounds. Any
- * other advice `madvise_known` takes changes nothing, and the rest is
- * EINVAL, as Linux refuses an advice it does not define. A range with a
- * page in no region is ENOMEM, as in Linux. A range that runs past user
- * space is EINVAL, judged by the length as given: a length within a page of
- * 4 GiB rounds up to 0, which would pass for an empty range.
+ * EINVAL over a region that is not private anonymous memory, as on Linux, and
+ * either is ENOMEM when a region cannot be split. MADV_HUGEPAGE marks the
+ * regions so that their faults and khugepaged may give them huge pages while
+ * `enabled` is madvise, and MADV_NOHUGEPAGE marks them so that neither does,
+ * each clearing the other's mark and leaving device memory as it is
+ * (VM_PROT_HUGEPAGE, vm.h); either is ENOMEM when a region cannot be split, and
+ * leaves the huge pages there. MADV_COLLAPSE makes each 2 MiB of private
+ * anonymous memory in the range one huge page now, whatever `enabled` says
+ * (`madvise_collapse`); it is EINVAL over a region that cannot hold one, and
+ * changes nothing on i686. MADV_GUARD_INSTALL makes the range's pages guard
+ * pages (`vm_guard_set`, vm.h), which lose their frames and whose every access
+ * is SIGSEGV with SEGV_MAPERR, and MADV_GUARD_REMOVE makes them ordinary pages
+ * again, which read as zeros in anonymous memory and as the file in a mapping
+ * of one; both are EINVAL over a region that may not hold a guard
+ * (`madvise_guard_allowed`) and ENOMEM when the record of the guards has no
+ * room. As Linux 6.13 and later mark guard pages in the page tables, no region
+ * is split, so a guard adds nothing to /proc/PID/maps or to the count
+ * vm.max_map_count bounds. MADV_SEQUENTIAL and MADV_RANDOM mark the regions so
+ * that a fault of a disk file's page there reads the pages from its own on, or
+ * its own alone, in place of those round it (VM_PROT_SEQREAD, vm.h), and
+ * MADV_NORMAL clears both marks; each is ENOMEM when a region cannot be split.
+ * Any other advice `madvise_known` takes changes nothing, and the rest is
+ * EINVAL, as Linux refuses an advice it does not define. A range with a page in
+ * no region is ENOMEM, as in Linux. A range that runs past user space is
+ * EINVAL, judged by the length as given: a length within a page of 4 GiB rounds
+ * up to 0, which would pass for an empty range.
  */
 long sys_madvise(isr_params_t *params)
 {
@@ -11890,13 +12030,107 @@ long sys_munlockall(isr_params_t *params)
     return 0;
 }
 
+/* What mincore finds of a page in the page tables: no page in memory, whether
+ * it is in swap alone or was never brought in; a page, mapped or in the swap
+ * cache; or none in a region of a file, which is then asked. */
+#define INCORE_OUT 0u
+#define INCORE_IN  1u
+#define INCORE_ASK 2u
+
+/** Whether mincore tells the caller which pages of the mapped file `f` are in
+ * memory: only for a file the caller owns or could write, since the pages of
+ * another tell what other processes read, as Linux's can_do_mincore judges
+ * (mm/mincore.c). Shared anonymous memory has no file to ask about. */
+static int mincore_may(const struct vm_file *f)
+{
+    const fd_entry_t *e = filemap_entry(f);
+    struct vfs_stat st;
+    struct vfs_ref r;
+
+    if (!e || !e->ofd->vmnt) {
+        return 1;
+    }
+    r.mnt = e->ofd->vmnt;
+    r.node = e->ofd->vnode;
+    return vfs_getattr(r.mnt, r.node, &st) == 0 &&
+           (inode_owner_or_capable(st.uid) || cred_access_attrs(&r, &st, CRED_W, 0) == 0);
+}
+
+/** Answer for the `count` pages of the file `f` from `pgoff` on, whose `in` has
+ * what the page tables say: each page they lack by the file's pages in memory
+ * (`filemap_incore`), and every page as in memory when the caller may not know
+ * (`mincore_may`). May sleep. */
+static void mincore_file(const struct vm_file *f, uint32_t pgoff, uint8_t *in, uint32_t count)
+{
+    int may = mincore_may(f);
+    uint32_t i, have = 0;
+
+    for (i = 0; i < count; i++) {
+        if (may && i % 32u == 0) {
+            have = filemap_incore(f, pgoff + i, count - i < 32u ? count - i : 32u);
+        }
+        if (!may) {
+            in[i] = INCORE_IN;
+        } else if (in[i] == INCORE_ASK) {
+            in[i] = (uint8_t)(have >> (i % 32u) & 1u);
+        }
+    }
+}
+
+/**
+ * Fill `in` for the pages of the current process from `addr` on, at most
+ * `count` and none past the end of the region there, as `sys_mincore` answers.
+ * The page tables are read in a read hold of the regions' lock, and the file
+ * is asked with the lock let go, since that may sleep, and only when the
+ * tables lack a page. Returns the pages filled, or 0 when no region has `addr`.
+ */
+static uint32_t mincore_chunk(uintptr_t addr, uint8_t *in, uint32_t count)
+{
+    struct mm *mm = current_proc->mm;
+    struct vm_file *f = NULL;
+    uint32_t i, pgoff = 0, asked = 0;
+    const vma_t *r;
+
+    mmap_read_lock(mm);
+    r = vm_find(&mm->vm, addr);
+    if (!r) {
+        mmap_unlock(mm);
+        return 0;
+    }
+    if (count > (r->end - addr) / PAGE_SIZE) {
+        count = (uint32_t)((r->end - addr) / PAGE_SIZE);
+    }
+    for (i = 0; i < count; i++) {
+        int have = paging_user_incore(mm->dir, addr + (uintptr_t)i * PAGE_SIZE);
+
+        if (have > 0) {
+            in[i] = INCORE_IN;
+        } else {
+            in[i] = r->file && have < 0 ? INCORE_ASK : INCORE_OUT;
+            asked = 1;
+        }
+    }
+    if (r->file && asked) {
+        f = r->file;
+        pgoff = r->pgoff + (uint32_t)((addr - r->start) / PAGE_SIZE);
+        vm_file_get(f);
+    }
+    mmap_unlock(mm);
+    if (f) {
+        mincore_file(f, pgoff, in, count);
+        vm_file_put(f);
+    }
+    return count;
+}
+
 /**
  * mincore takes a page-aligned address, a length and a byte for each page,
- * which gets 1 when the page is in memory and 0 when it has not been brought in
- * yet. The page tables, which stay as long as the address space, are read for
- * some pages at a time in a read hold of the regions' lock, so that an unmap
- * comes before them all or after, and the bytes stored outside it, as Linux's
- * fills a page of bytes at a time (mm/mincore.c).
+ * which gets 1 when the page is in memory and 0 when it is not. A page the
+ * caller has no entry for is in memory when its file has it there
+ * (`mincore_file`), as Linux asks the page cache: one that another process
+ * read, or that a fork left to the child to fault in. The pages are answered
+ * some at a time, and the bytes stored outside every lock, as Linux's fills
+ * a page of bytes at a time (mm/mincore.c).
  * -EINVAL for an address not page-aligned, -ENOMEM for a range with a gap,
  * -EFAULT.
  */
@@ -11904,8 +12138,8 @@ long sys_mincore(isr_params_t *params)
 {
     uintptr_t addr = SC_ARG(params, 0);
     uint8_t in[256];
-    uintptr_t pages, n;
-    uintptr_t i, j, start, end, covered;
+    uintptr_t pages, i, start, end, covered;
+    uint32_t n;
     int32_t rc;
 
     if (!current_proc || !current_proc->mm) {
@@ -11924,19 +12158,19 @@ long sys_mincore(isr_params_t *params)
     if (covered != end - start) {
         return -ENOMEM;
     }
-    pages = (SC_ARG(params, 1) + PAGE_SIZE - 1) / PAGE_SIZE;
-    for (i = 0; i < pages; i += n) {
-        n = pages - i < sizeof(in) ? pages - i : sizeof(in);
-        mmap_read_lock(current_proc->mm);
-        for (j = 0; j < n; j++) {
-            in[j] = paging_user_phys(current_proc->page_dir, addr + (i + j) * PAGE_SIZE) != 0;
+    pages = (end - start) / PAGE_SIZE;
+    for (i = 0; i < pages && rc == 0; i += n) {
+        n = pages - i < sizeof(in) ? (uint32_t)(pages - i) : (uint32_t)sizeof(in);
+        n = mincore_chunk(addr + i * PAGE_SIZE, in, n);
+        if (n == 0) {
+            rc = -ENOMEM; /* unmapped meanwhile */
+        } else if (copy_to_user((void __user *)(SC_ARG(params, 2) + i), in, n) != 0) {
+            rc = -EFAULT;
         }
-        mmap_unlock(current_proc->mm);
-        if (copy_to_user((void __user *)(SC_ARG(params, 2) + i), in, n) != 0) {
-            return -EFAULT;
-        }
+        sched_give_way();
     }
-    return 0;
+    mm_reap();
+    return rc;
 }
 
 /**

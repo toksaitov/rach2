@@ -403,9 +403,12 @@ struct usb_device_state {
     int abandoned;
     uint32_t short_by; /* bytes the last control transfer came back short */
     /* A quiesce in progress on this device's endpoint `quiesce_dci`: 1 with
-     * the stop or the reset out, 2 with the dequeue out. */
+     * the stop or the reset out, 2 with the dequeue out, 3 with the reset of
+     * the data toggle out, which one begun by a reset, `quiesce_reset`, does
+     * not need. */
     int quiesce_stage;
     int quiesce_dci;
+    int quiesce_reset;
     /* The completion waiting for this device's control endpoint; a HID
      * interface's report completion waits in its `usb_hid_if`. They are put
      * there by the one drain in `usb_core_step`: a device that polled the
@@ -5016,21 +5019,53 @@ void usb_core_reset(void)
     core_ms = 0;
 }
 
+/** End the quiesce of `d`'s endpoint `quiesce_dci`, and give its command turn
+ * back. */
+static void quiesce_end(struct usb_device_state *d)
+{
+    xhci_endpoint_quiescing(d->hc, d->slot, d->quiesce_dci, 0);
+    d->quiesce_stage = 0;
+    enumerating[bus_of(d)] = -1;
+}
+
+/**
+ * Issue the first command of a quiesce of `d`'s endpoint `endpoint`, whose turn
+ * `d` has, by the endpoint's state as the controller last reported it: a
+ * running one is stopped, a halted one reset, and a stopped one or one in the
+ * Error state needs neither (xHCI 1.2, 4.6.9, 4.6.8, 4.6.10). Returns 0 when it
+ * was issued.
+ */
+static int quiesce_begin(struct usb_device_state *d, int endpoint)
+{
+    int state = xhci_endpoint_state(d->hc, d->slot, endpoint);
+
+    d->quiesce_dci = endpoint;
+    d->quiesce_reset = state == XHCI_EP_HALTED;
+    d->quiesce_stage = 1;
+    if (state == XHCI_EP_HALTED) {
+        return xhci_endpoint_reset(d->hc, d->slot, endpoint);
+    }
+    if (state == XHCI_EP_STOPPED || state == XHCI_EP_ERROR) {
+        d->quiesce_stage = 2;
+        return xhci_endpoint_dequeue_here(d->hc, d->slot, endpoint);
+    }
+    return xhci_endpoint_stop(d->hc, d->slot, endpoint);
+}
+
 /**
  * The controller takes one command at a time and the core is what shares it
  * out, so a class driver that issued its own would take the answer to
  * somebody else's. This takes the same turn enumeration takes, and holds it
  * from the first command to the answer of the last.
  *
- * The first command depends on the endpoint's state as the controller last
- * reported it: a running one is stopped, a halted one reset, and a stopped
- * one or one in the Error state needs neither (xHCI 1.2, 4.6.9, 4.6.8,
- * 4.6.10). Nothing is submitted on the endpoint from the first call, the wait
- * for the turn included, so the dequeue pointer is set past every block the
- * driver queued. A device has one quiesce at a time: a call for another of
- * its endpoints waits until it ends.
+ * Nothing is submitted on the endpoint from the first call, the wait for the
+ * turn included, so the dequeue pointer is set past every block the driver
+ * queued. The transfers are retired once it is, and before the toggle's reset,
+ * which `clear` asks for and a halted endpoint's own reset has done already. A
+ * device has one quiesce at a time: a call for another of its endpoints waits
+ * until it ends.
  */
-int usb_core_endpoint_quiesce(struct xhci_ctrl *hc, int device, int endpoint)
+static int endpoint_quiesce(struct xhci_ctrl *hc, int device, int endpoint, int clear)
 {
     int i;
 
@@ -5038,14 +5073,12 @@ int usb_core_endpoint_quiesce(struct xhci_ctrl *hc, int device, int endpoint)
         struct usb_device_state *d = dev_at(i);
         struct usb_command_result result;
         int answer;
-        int rc;
+        int rc = 0;
 
         if (d->state == ST_FREE || d->hc != hc || d->slot != device) {
             continue;
         }
         if (d->quiesce_stage == 0) {
-            int state;
-
             xhci_endpoint_quiescing(d->hc, device, endpoint, 1);
             if (enumerating[bus_of(d)] >= 0 && enumerating[bus_of(d)] != i) {
                 return 0; /* another device has this controller's command ring */
@@ -5054,63 +5087,49 @@ int usb_core_endpoint_quiesce(struct xhci_ctrl *hc, int device, int endpoint)
                 return 0;
             }
             enumerating[bus_of(d)] = i;
-            d->quiesce_dci = endpoint;
-            state = xhci_endpoint_state(d->hc, device, endpoint);
-            if (state == XHCI_EP_HALTED) {
-                rc = xhci_endpoint_reset(d->hc, device, endpoint);
-                d->quiesce_stage = 1;
-            } else if (state == XHCI_EP_STOPPED || state == XHCI_EP_ERROR) {
-                rc = xhci_endpoint_dequeue_here(d->hc, device, endpoint);
-                d->quiesce_stage = 2;
-            } else {
-                rc = xhci_endpoint_stop(d->hc, device, endpoint);
-                d->quiesce_stage = 1;
+            rc = quiesce_begin(d, endpoint);
+        } else {
+            if (d->quiesce_dci != endpoint) {
+                return 0; /* another endpoint of the device is being quiesced */
             }
-            if (rc != 0) {
-                d->quiesce_stage = 0;
-                xhci_endpoint_quiescing(d->hc, device, endpoint, 0);
-                enumerating[bus_of(d)] = -1;
+            answer = command_result(d, &result);
+            if (answer == 0) {
+                return 0;
+            }
+            if (answer < 0 || result.status != USB_XFER_OK) {
+                quiesce_end(d);
                 return -1;
             }
-            d->deadline = core_ms + STEP_MS;
-            return 0;
+            if (d->quiesce_stage == 2) {
+                xhci_endpoint_retire_all(d->hc, device, endpoint);
+            }
+            if (d->quiesce_stage == 3 ||
+                (d->quiesce_stage == 2 && (!clear || d->quiesce_reset || endpoint == 1))) {
+                quiesce_end(d);
+                return 1;
+            }
+            d->quiesce_stage++;
+            rc = d->quiesce_stage == 2 ? xhci_endpoint_dequeue_here(d->hc, device, endpoint)
+                                       : xhci_endpoint_toggle_reset(d->hc, device, endpoint);
         }
-        if (d->quiesce_dci != endpoint) {
-            return 0; /* a quiesce of another endpoint of the device is in progress */
-        }
-        answer = command_result(d, &result);
-        if (answer == 0) {
-            return 0;
-        }
-        if (answer < 0 || result.status != USB_XFER_OK) {
-            d->quiesce_stage = 0;
-            xhci_endpoint_quiescing(d->hc, device, endpoint, 0);
-            enumerating[bus_of(d)] = -1;
+        if (rc != 0) {
+            quiesce_end(d);
             return -1;
         }
-        if (d->quiesce_stage == 1) {
-            if (xhci_endpoint_dequeue_here(d->hc, device, endpoint) != 0) {
-                d->quiesce_stage = 0;
-                xhci_endpoint_quiescing(d->hc, device, endpoint, 0);
-                enumerating[bus_of(d)] = -1;
-                return -1;
-            }
-            d->quiesce_stage = 2;
-            d->deadline = core_ms + STEP_MS;
-            return 0;
-        }
-        xhci_endpoint_retire_all(d->hc, device, endpoint);
-        xhci_endpoint_quiescing(d->hc, device, endpoint, 0);
-        d->quiesce_stage = 0;
-        enumerating[bus_of(d)] = -1;
-        return 1;
+        d->deadline = core_ms + STEP_MS;
+        return 0;
     }
     return -1;
 }
 
+int usb_core_endpoint_quiesce(struct xhci_ctrl *hc, int device, int endpoint)
+{
+    return endpoint_quiesce(hc, device, endpoint, 0);
+}
+
 int usb_core_clear_halt(struct xhci_ctrl *hc, int device, int endpoint)
 {
-    return usb_core_endpoint_quiesce(hc, device, endpoint);
+    return endpoint_quiesce(hc, device, endpoint, 1);
 }
 
 /** Whether the device `d` is being enumerated, recovered or closed: in any

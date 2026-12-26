@@ -341,6 +341,7 @@ const struct vfs_type vfs_ext2_type = {"ext2", 0, &model_ext2_ops, 0};
 /* tmpfs's type, which no mount of the rows has. */
 const struct vfs_type vfs_tmpfs_type = {"tmpfs", 0, &model_type_ops, 0};
 const struct vfs_type vfs_devfs_type = {"devfs", 0, &model_type_ops, 0};
+const struct vfs_type vfs_devpts_type = {"devpts", 0, &model_type_ops, 0};
 static const struct vfs_type mounted_type = {.ops = &model_type_ops};
 static struct vfs_mount mount;
 static struct vfs_mount cwd_proc = {.type = &vfs_procfs_type};
@@ -1112,12 +1113,24 @@ int vfs_setattr(struct vfs_mount *mnt, void *at, int what, const struct vfs_stat
     return 0;
 }
 
+/** The change that tells inotify nothing, as `vfs_setattr` here tells it. */
+int vfs_setattr_untold(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st)
+{
+    return vfs_setattr(mnt, node, what, st);
+}
+
 /** The model has no extended attributes; keep the VFS default answers. */
 int vfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
 {
     (void)mnt;
     (void)node;
     return arg->op == VFS_XATTR_LIST ? 0 : -EOPNOTSUPP;
+}
+
+/** The same without inotify, which hears of nothing here. */
+int vfs_xattr_untold(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
+{
+    return vfs_xattr(mnt, node, arg);
 }
 
 /** This type's open cuts nothing, so the truncation always follows it. */
@@ -1257,6 +1270,26 @@ void filecache_store(const struct fd_entry *e, uint32_t pgoff, uintptr_t phys, u
     (void)epoch;
 }
 
+/** Have no page. */
+uint32_t filecache_has(const struct fd_entry *e, uint32_t first, uint32_t count)
+{
+    (void)e;
+    (void)first;
+    (void)count;
+    return 0;
+}
+
+/** Count no page. */
+void vfs_cachestat(struct vfs_mount *mnt, void *node, uint64_t first, uint64_t last,
+                   struct vfs_cachestat *cs)
+{
+    (void)mnt;
+    (void)node;
+    (void)first;
+    (void)last;
+    k_memset(cs, 0, sizeof(*cs));
+}
+
 /** Lend no page. */
 uint32_t filecache_lend(const struct fd_entry *e, uint32_t first, uint32_t count, uintptr_t *phys,
                         uint32_t refs_each)
@@ -1285,16 +1318,54 @@ int filecache_keeps(const struct fd_entry *e)
     return 0;
 }
 
+/** Frames enough for the file page cache to be asked first. */
+size_t frame_free_count(void)
+{
+    return 2;
+}
+
+/** The high mark, below those frames. */
+size_t mem_wmark_high(void)
+{
+    return 1;
+}
+
 /** Not reached, since no file's pages are kept. */
-int filecache_fault(const struct fd_entry *e, uint32_t pgoff, uint32_t start, uint32_t count,
-                    uint32_t have)
+int filecache_fault(const struct fd_entry *e, uint32_t pgoff, const struct filecache_window *w)
 {
     (void)e;
     (void)pgoff;
-    (void)start;
-    (void)count;
-    (void)have;
+    (void)w;
     return 0;
+}
+
+/** Mark no page. */
+int filecache_marked(const struct fd_entry *e, uint32_t pgoff)
+{
+    (void)e;
+    (void)pgoff;
+    return 0;
+}
+
+/** Have no page. */
+void filecache_present(const struct fd_entry *e, struct filecache_window *w)
+{
+    (void)e;
+    (void)w;
+}
+
+/** A window of 32 pages. */
+uint32_t filecache_window_pages(const struct fd_entry *e)
+{
+    (void)e;
+    return 32;
+}
+
+/** Not reached, since no page is marked. */
+void filecache_ahead(const struct fd_entry *e, const struct filecache_window *w)
+{
+    (void)e;
+    (void)w;
 }
 
 /** The cache keeps no type's files. */
@@ -1302,13 +1373,6 @@ int filecache_keeps_type(const struct vfs_mount *mnt)
 {
     (void)mnt;
     return 0;
-}
-
-/** Nothing is cached to forget. */
-void filecache_forget_ino(const struct vfs_mount *mnt, uint64_t ino)
-{
-    (void)mnt;
-    (void)ino;
 }
 
 /** Require a live open handle before truncation. */
@@ -1643,8 +1707,22 @@ void inotify_desc(struct open_file *ofd, uint32_t mask)
     (void)mask;
 }
 
+/** Report no event: nothing is watched. */
+void inotify_desc_change(struct open_file *ofd, uint32_t mask)
+{
+    (void)ofd;
+    (void)mask;
+}
+
+/** Report no event: nothing is watched. */
+void inotify_desc_dir(struct open_file *ofd, uint32_t mask)
+{
+    (void)ofd;
+    (void)mask;
+}
+
 /** No open is a watched file's, so none records its directory. */
-struct vfs_mount *inotify_desc_file(const struct open_file *ofd, uint64_t *ino)
+struct vfs_mount *inotify_desc_file(struct open_file *ofd, uint64_t *ino)
 {
     (void)ofd;
     *ino = 0;
@@ -1659,7 +1737,7 @@ int inotify_mount_watched(const struct vfs_mount *mnt)
 }
 
 /** No row's description has an event a watch wants. */
-int inotify_desc_wanted(const struct open_file *ofd, uint32_t mask)
+int inotify_desc_wanted(struct open_file *ofd, uint32_t mask)
 {
     (void)ofd;
     (void)mask;
@@ -1674,13 +1752,15 @@ int inotify_is(int fd)
 }
 
 /** Add no watch: EINVAL. */
-int32_t inotify_watch(int fd, struct vfs_mount *mnt, uint64_t ino, int isdir, uint32_t mask)
+int32_t inotify_watch(int fd, struct vfs_mount *mnt, uint64_t ino, int isdir, uint32_t mask,
+                      uint32_t seen)
 {
     (void)fd;
     (void)mnt;
     (void)ino;
     (void)isdir;
     (void)mask;
+    (void)seen;
     return -EINVAL;
 }
 
@@ -1703,6 +1783,12 @@ uintptr_t shmem_resident(struct shmem *sh, uint32_t pgoff)
         return (uintptr_t)resident_pages[1];
     }
     return 0;
+}
+
+/** Whether page `pgoff` of the file has a frame. */
+int shmem_incore(struct shmem *sh, uint32_t pgoff)
+{
+    return shmem_resident(sh, pgoff) != 0;
 }
 
 /** `shmem_resident` of each page, with a reference for the mapping. */
@@ -1843,26 +1929,11 @@ void vm_file_get(struct vm_file *f)
     check(0, "unexpected hold of a mapping");
 }
 
-/** Fail the row: no row holds a mapping. */
-int vm_file_tryget(struct vm_file *f)
-{
-    (void)f;
-    check(0, "unexpected hold of a mapping");
-    return 0;
-}
-
 /** Fail the row: no row puts a mapping. */
 void vm_file_put(struct vm_file *f)
 {
     (void)f;
     check(0, "unexpected put of a mapping");
-}
-
-/** Fail the row: no row reclaims a page. */
-void mm_file_put_async(struct vm_file *f)
-{
-    (void)f;
-    check(0, "unexpected put of a mapping by reclaim");
 }
 
 /* The caller's buffer that `vfs_read` finds absent at every copy, and the
@@ -1977,16 +2048,15 @@ int vm_prefault_range(uintptr_t start, size_t len, int write)
     return 1;
 }
 
+/** `vm_prefault_range`, whose pages are all there here. */
+int vm_prefault_part(uintptr_t addr, uintptr_t len, int write)
+{
+    return vm_prefault_range(addr, len, write);
+}
+
 /** No row queues a real mapping's last reference. */
 void vm_file_reap(void)
 {}
-
-/** A quota with room, since no row maps a shared page. */
-int shmem_quota_full(const struct shmem *sh)
-{
-    (void)sh;
-    return 0;
-}
 
 /** Fail the row: no shared page is mapped. */
 int shmem_get_page(struct shmem *sh, uint32_t pgoff, int sized, uintptr_t *phys)
@@ -2632,6 +2702,21 @@ int vfs_iterate(struct vfs_mount *mnt, void *handle, uint32_t *cursor, vfs_diren
 /** No row puts a file in an epoll set, so a last close has no
  * registration to take. */
 void epoll_release_file(struct open_file *ofd)
+{
+    (void)ofd;
+}
+
+/** The microseconds, one for each look at them. */
+uint32_t timer_now_us(void)
+{
+    static uint32_t us;
+
+    return us++;
+}
+
+/** No row gives a description O_ASYNC, so a last close has no record to
+ * take. */
+void fasync_release(struct open_file *ofd)
 {
     (void)ofd;
 }
@@ -3468,8 +3553,9 @@ int vfs_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode)
 }
 
 /** Remove the directory `name` of `dir` of the file-locked model. */
-int vfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
+int vfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name, struct vfs_ref *child)
 {
+    (void)child;
     if (mnt == &fl_mount) {
         check(fl_holds(dir), "an rmdir holds its parent's lock");
         return fl_remove(dir, name, 1);
@@ -3504,8 +3590,10 @@ int vfs_given_write(const struct vfs_mount *mnt)
 }
 
 /** Take the name `name` off a file in `dir` of the file-locked model. */
-int vfs_unlink_name(struct vfs_mount *mnt, void *dir, const char *name, int missing)
+int vfs_unlink_name(struct vfs_mount *mnt, void *dir, const char *name, int missing,
+                    struct vfs_ref *child)
 {
+    (void)child;
     (void)missing;
     if (mnt == &fl_mount) {
         check(fl_holds(dir), "an unlink holds its parent's lock");
@@ -3597,6 +3685,23 @@ uint64_t vfs_data_at(struct vfs_mount *mnt, void *handle, uint64_t offset, uint6
     (void)handle;
     (void)end;
     return offset;
+}
+
+/* What the file system answers a seek for data or a hole, where and with what
+ * errno, and the last one it was asked for: whether a hole, and from where. */
+static uint64_t extent_at;
+static int extent_error;
+static int extent_hole = -1;
+static uint64_t extent_from;
+
+/** The file system's answer, of which the rows keep what was asked. */
+int vfs_seek_extent(const struct open_file *ofd, int hole, uint64_t from, uint64_t *at)
+{
+    check(ofd->vmnt == &mount && ofd->vnode == &node, "a seek asks for the file it is on");
+    extent_hole = hole;
+    extent_from = from;
+    *at = extent_at;
+    return extent_error;
 }
 
 /** The name of an O_TMPFILE file, which no row makes: -ENOMEM. */
@@ -3818,6 +3923,62 @@ int32_t pipe_splice_room(fd_entry_t *entry, int nonblock, uint32_t src)
     (void)entry;
     (void)src;
     return nonblock ? -EAGAIN : -EPIPE;
+}
+
+/** SEEK_DATA and SEEK_HOLE go where the file system says, and leave the offset
+ * where it refuses; a place before the file's start is not asked for. */
+static void extent_seeks(void)
+{
+    isr_params_t regs = {0};
+    fd_entry_t *entry;
+
+    row_begin();
+    regs.ebx = model_open();
+    entry = fd_get(proc.fds, (int)regs.ebx);
+    check(entry != NULL, "the seek rows' descriptor");
+    if (entry) {
+        extent_at = 8192;
+        regs.ecx = 100;
+        regs.edx = 3;
+        check(sys_lseek(&regs) == 8192 && entry->ofd->offset == 8192 && extent_hole == 0 &&
+                  extent_from == 100,
+              "SEEK_DATA goes to the data the file system finds");
+        extent_at = 12288;
+        regs.edx = 4;
+        check(sys_lseek(&regs) == 12288 && entry->ofd->offset == 12288 && extent_hole == 1 &&
+                  extent_from == 100,
+              "SEEK_HOLE goes to the hole the file system finds");
+        extent_error = -ENXIO;
+        check(sys_lseek(&regs) == -ENXIO && entry->ofd->offset == 12288,
+              "with nothing found the offset stays");
+        extent_error = 0;
+        extent_hole = -1;
+        regs.ecx = (uint32_t)-1;
+        check(sys_lseek(&regs) == -ENXIO && entry->ofd->offset == 12288 && extent_hole == -1,
+              "a place before the start is ENXIO");
+        check(close_fd((int)regs.ebx) == 0, "the descriptor closes");
+    }
+    row_end();
+}
+
+/** statx has the time a file was made and its bit in the mask where the type
+ * keeps it, and neither where it does not. */
+static void birth_times(void)
+{
+    struct linux_statx sx;
+    struct kstat st;
+
+    k_memset(&st, 0, sizeof(st));
+    statx_from_kstat(&sx, &st);
+    check(!(sx.stx_mask & STATX_BTIME) && sx.stx_btime.tv_sec == 0,
+          "a type that keeps no such time says so in the mask");
+    st.st_btime = 5000000000ll;
+    st.st_btime_nsec = 7;
+    st.st_btime_known = 1;
+    statx_from_kstat(&sx, &st);
+    check((sx.stx_mask & STATX_BTIME) && sx.stx_btime.tv_sec == 5000000000ll &&
+              sx.stx_btime.tv_nsec == 7,
+          "statx has the time the file was made whole");
 }
 
 /** An ordinary open and a proc reopen both install queue operations. */
@@ -5643,9 +5804,9 @@ static void mapped_snapshot(void)
               dshare_dirty(&race_ds) == 0 && mapped_reads == 0,
           "and the page's write-back keeps the descriptor's write");
     (void)dshare_unmark_from(&race_ds, 0);
-    kfree(race_ds.stored);
+    dshare_marks_free(race_ds.stored, race_ds.levels);
     race_ds.stored = NULL;
-    race_ds.nstored = 0;
+    race_ds.levels = 0;
     race_ds.wr_node = race_ds.wr_handle = NULL;
     mapped_write_row = race_row = race_mapped = mapped_write_ready = 0;
     dshare_stores_in[dshare_index(77)] = 0;
@@ -5716,9 +5877,9 @@ static void cut_end(int fd)
 
     check(cut_locks == 0, "the call gives the file's lock back");
     (void)dshare_unmark_from(&race_ds, 0);
-    kfree(race_ds.stored);
+    dshare_marks_free(race_ds.stored, race_ds.levels);
     race_ds.stored = NULL;
-    race_ds.nstored = 0;
+    race_ds.levels = 0;
     cut_row = race_mapped = 0;
     truncate_error = 0;
     dshare_stores_in[dshare_index(77)] = 0;
@@ -5742,7 +5903,7 @@ static long cut_length(int fd, int call, uint64_t length)
     }
     ref.mnt = &race_mount;
     ref.node = &node;
-    return truncate_ref(&ref, (long long)length, NULL);
+    return truncate_ref(&ref, NULL, (long long)length, NULL);
 }
 
 /**
@@ -6390,6 +6551,8 @@ int main(int argc, char **argv)
         return failures != 0;
     }
     mounted_queue();
+    extent_seeks();
+    birth_times();
     held_fd_directory();
     held_proc_stat();
     covered_cwd();
@@ -6453,6 +6616,20 @@ void inotify_file(struct vfs_mount *mnt, uint64_t ino, uint32_t mask)
     (void)mnt;
     (void)ino;
     (void)mask;
+}
+
+/** No row's file is watched. */
+void inotify_node(struct vfs_mount *mnt, void *node, uint32_t mask)
+{
+    (void)mnt;
+    (void)node;
+    (void)mask;
+}
+
+/** No file changes its number: 0. */
+uint32_t inotify_renumbers(void)
+{
+    return 0;
 }
 
 /** The file model has no parent watches to notify. */

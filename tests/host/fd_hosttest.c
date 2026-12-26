@@ -430,12 +430,17 @@ void inotify_desc(struct open_file *ofd, uint32_t mask)
 /* The events the watches of a watched file system ask for, of any file. */
 static uint32_t watches_want;
 
+/** Whether a watch is on the file system of `mnt`, as inotify.c answers. */
+int inotify_mount_watched(const struct vfs_mount *mnt)
+{
+    return mnt && vfs_mount_base(mnt)->inotify_watched != 0;
+}
+
 /** Whether a watch may want one of the events `mask` of `ofd`: when its file
  * system is watched and the watches ask for one, as inotify.c answers. */
-int inotify_desc_wanted(const struct open_file *ofd, uint32_t mask)
+int inotify_desc_wanted(struct open_file *ofd, uint32_t mask)
 {
-    return ofd->vmnt && vfs_mount_base(ofd->vmnt)->inotify_watched != 0 &&
-           (watches_want & mask) != 0;
+    return inotify_mount_watched(ofd->vmnt) && (watches_want & mask) != 0;
 }
 
 /** End the test with a failure: no row reaches a panic. */

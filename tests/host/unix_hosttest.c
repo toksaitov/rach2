@@ -59,6 +59,11 @@
  * model's clock, queues bytes or has a sibling take the signal, and the
  * deadline each wait arms is kept, so that the rows of SO_RCVTIMEO and
  * SO_SNDTIMEO judge the time limit by ticks.
+ *
+ * Page frames are pages of the model with a count of those left, and the
+ * heap may be told that it is short or refuse a request, so that the rows of
+ * a message's memory see its data in frames, whole after a receive in parts,
+ * and each frame back after a receive, a refusal and a fault.
  */
 #include "ipc/unix.c"
 #include "ipc/pipe.c"
@@ -315,11 +320,21 @@ void *k_memset(void *ptr, int c, size_t n)
     return ptr;
 }
 
+/* The requests that the heap serves before it refuses one, or -1 for no
+ * end, and whether it is short of a share of its region (`kheap_lacks`). */
+static int heap_left = -1;
+static uint32_t heap_short;
+
 /** The kernel heap over the host's; `live` counts the blocks it has out. */
 void *kmalloc(size_t size)
 {
-    void *p = malloc(size ? size : 1u);
+    void *p;
 
+    if (heap_left == 0) {
+        return NULL;
+    }
+    heap_left -= heap_left > 0;
+    p = malloc(size ? size : 1u);
     if (p) {
         live++;
     }
@@ -344,6 +359,109 @@ void kfree(void *p)
         live--;
         free(p);
     }
+}
+
+/** The pages the heap's region lacks, whatever the share: `heap_short`. */
+uint32_t kheap_lacks(uint32_t share)
+{
+    (void)share;
+    return heap_short;
+}
+
+/* The page frames, a physical address the frame's number times PAGE_SIZE,
+ * the first 1; how many may still be taken, of which none is left when a
+ * group's limit or the reserve refuses one; and the most out at once. */
+#define FRAMES 8
+static uint8_t frame_mem[FRAMES][PAGE_SIZE];
+static int frame_used[FRAMES];
+static int frames_left = FRAMES, frames_out, frames_most;
+/* The waits for memory, and what each gives: frames, requests of the heap,
+ * or nothing, after which the call goes without. */
+static int memory_waits, wait_frames, wait_heap;
+/* Set while no slot is free for a temporary mapping. */
+static int no_slots;
+
+/** A frame, charged to nobody here, or 0 with the refusal noted. */
+uintptr_t alloc_user_frame(void)
+{
+    int i;
+
+    for (i = 0; frames_left > 0 && i < FRAMES; i++) {
+        if (!frame_used[i]) {
+            frame_used[i] = 1;
+            frames_left--;
+            frames_out++;
+            frames_most = frames_out > frames_most ? frames_out : frames_most;
+            return (uintptr_t)(i + 1) * PAGE_SIZE;
+        }
+    }
+    current_proc->frame_refused = 1;
+    return 0;
+}
+
+/** Give back the frame `phys`, which must be out. */
+void free_frame(uintptr_t phys)
+{
+    uintptr_t i = phys / PAGE_SIZE - 1u;
+
+    if (check(i < FRAMES && frame_used[i], "a frame is given back once")) {
+        frame_used[i] = 0;
+        frames_left++;
+        frames_out--;
+    }
+}
+
+/** The frame's page, or NULL while no slot is free. */
+void *kmap_temp(uintptr_t phys)
+{
+    return no_slots ? NULL : frame_mem[phys / PAGE_SIZE - 1u];
+}
+
+/** Nothing to unmap. */
+void kunmap_temp(void *va)
+{
+    (void)va;
+}
+
+/* Whether the processor's own mapping is held, across which nothing may
+ * sleep. */
+static int cpu_mapped;
+
+/** The frame's page, held until `kunmap_cpu`. */
+void *kmap_cpu(uintptr_t phys, uint32_t *flags)
+{
+    *flags = 0;
+    check(!cpu_mapped, "the processor's mapping is held once");
+    cpu_mapped = 1;
+    return frame_mem[phys / PAGE_SIZE - 1u];
+}
+
+/** Let go of the processor's mapping. */
+void kunmap_cpu(void *va, uint32_t flags)
+{
+    (void)va;
+    (void)flags;
+    cpu_mapped = 0;
+}
+
+/** Memory is never low before a request here. */
+void mem_balance(void)
+{}
+
+/** Count a wait for a frame: 1 with `wait_frames` more, or 0 with none. */
+int mem_call_wait(void)
+{
+    memory_waits++;
+    frames_left += wait_frames;
+    return wait_frames != 0;
+}
+
+/** Count a wait for the heap: `wait_heap`, the requests it then serves. */
+uint32_t mem_heap_room(void)
+{
+    memory_waits++;
+    heap_left = wait_heap;
+    return (uint32_t)wait_heap;
 }
 
 /**
@@ -1366,6 +1484,12 @@ static void setup(void)
     k_memset(own_deadline, 0, sizeof(own_deadline));
     self.wakeup_tick = 0;
     self.restart_kind = RESTART_SYS;
+    heap_left = -1;
+    heap_short = 0;
+    frames_left = FRAMES;
+    frames_most = 0;
+    memory_waits = wait_frames = wait_heap = 0;
+    no_slots = 0;
 }
 
 /**
@@ -1472,7 +1596,7 @@ static void end_row(const char *name)
         }
     }
     if (unix_count() || pipes || reapers || live != 0 || i < SOCKFILES || files_found != 0 ||
-        process_holds != 0) {
+        process_holds != 0 || frames_out != 0) {
         dprintf(2, "unix-hosttest: fail: the %s row leaves something allocated\n", name);
         failures++;
     }
@@ -2111,6 +2235,118 @@ static void vector_write_row(void)
     end_row("stream vector write");
 }
 
+/* The bytes of a message of the rows below: two pages and a part. */
+#define LONG_BYTES (2u * PAGE_SIZE + 1000u)
+
+/** Write LONG_BYTES bytes at page 0, no two pages of them alike. */
+static void long_text(void)
+{
+    uint32_t i;
+
+    for (i = 0; i < LONG_BYTES; i++) {
+        user(AT(0, 10))[i] = (uint8_t)(i * 7u + i / 251u);
+    }
+}
+
+/** Receive `n` bytes with `flags` over `fd` to page 3, and say whether they
+ * are those that `long_text` wrote from `off` on. */
+static int long_part(int fd, uint32_t off, uint32_t n, int flags)
+{
+    uint32_t i;
+
+    k_memset(user(AT(3, 0)), 0, 2u * PAGE_SIZE);
+    if (unix_recvfrom(fd_at(fd), AT(3, 5), n, flags | MSG_DONTWAIT, 0, 0) != (int32_t)n) {
+        return 0;
+    }
+    for (i = 0; i < n && user(AT(3, 5))[i] == user(AT(0, 10))[off + i]; i++) {
+    }
+    return i == n;
+}
+
+/**
+ * A long message while the heap is short. Its data is in frames, one for
+ * each page of it, and a stream reader has it whole in parts that end and
+ * begin inside a page, after a look at it that takes nothing; so it has with
+ * no slot free for a temporary mapping (`slots` 0), when no copy to the
+ * reader sleeps with the processor's mapping held. A short message, or a long
+ * one while the heap has room, takes no frame.
+ */
+static void frames_row(int type, int slots)
+{
+    int stream = type == SOCK_STREAM;
+
+    setup();
+    long_text();
+    no_slots = !slots;
+    check(pair(type) == 0, "frames: a pair");
+    check(unix_sendto(fd_at(0), AT(0, 10), LONG_BYTES, 0, 0, 0) == (int32_t)LONG_BYTES &&
+              frames_most == 0 && (!stream || long_part(1, 0, 5000, 0)),
+          "a long message lies in the heap while that has room");
+    check(!stream || long_part(1, 5000, LONG_BYTES - 5000, 0), "frames: the rest of it");
+    if (!stream) {
+        check(unix_recvfrom(fd_at(1), AT(3, 0), 1, MSG_DONTWAIT, 0, 0) == 1, "frames: it is taken");
+    }
+    heap_short = 1;
+    check(send_text(0, "short") == 5 && frames_most == 0 &&
+              unix_recvfrom(fd_at(1), AT(3, 0), 5, MSG_DONTWAIT, 0, 0) == 5 &&
+              bytes_are(AT(3, 0), "short"),
+          "a short message lies in the heap though that is short");
+    check(unix_sendto(fd_at(0), AT(0, 10), LONG_BYTES, 0, 0, 0) == (int32_t)LONG_BYTES &&
+              frames_out == 3 && live > 0,
+          "a long message takes a frame for each page once the heap is short");
+    check(long_part(1, 0, 7000, MSG_PEEK) && frames_out == 3, "a look at it takes nothing");
+    if (stream) {
+        check(long_part(1, 0, 3000, 0) && long_part(1, 3000, 1500, 0) &&
+                  long_part(1, 4500, LONG_BYTES - 4500, 0),
+              "a stream reader has it whole, in parts that cross its pages");
+    } else {
+        check(long_part(1, 0, 7000, 0), "a datagram's reader has its first bytes");
+    }
+    check(frames_out == 0 && !cpu_mapped, "and its frames went back with the last byte");
+    check(unix_sendto(fd_at(0), AT(0, 10), LONG_BYTES, 0, 0, 0) == (int32_t)LONG_BYTES &&
+              frames_out == 3,
+          "frames: one more, which nobody reads");
+    end_row(slots ? "frames" : "frames without a slot");
+}
+
+/**
+ * A send whose memory is refused. It waits for a frame that it lacks and
+ * keeps those it has, so that three frames that come one at a time are
+ * enough for it, and fails with ENOBUFS, with each frame back, when a wait
+ * gives nothing. A short message waits for the heap likewise. A fault in the
+ * middle of the copy gives the frames back too.
+ */
+static void refused_row(void)
+{
+    setup();
+    long_text();
+    check(pair(SOCK_STREAM) == 0, "refused: a pair");
+    heap_short = 1;
+    frames_left = 0;
+    wait_frames = 1;
+    check(unix_sendto(fd_at(0), AT(0, 10), LONG_BYTES, 0, 0, 0) == (int32_t)LONG_BYTES &&
+              memory_waits == 3 && long_part(1, 0, 5000, 0),
+          "a send waits for each frame it lacks and keeps those it has");
+    check(long_part(1, 5000, LONG_BYTES - 5000, 0) && frames_out == 0, "refused: the rest of it");
+    frames_left = 2;
+    wait_frames = memory_waits = 0;
+    check(unix_sendto(fd_at(0), AT(0, 10), LONG_BYTES, 0, 0, 0) == -ENOBUFS && memory_waits == 1 &&
+              frames_out == 0 && frames_left == 2,
+          "a send whose wait gives no frame fails with ENOBUFS and gives back what it had");
+    frames_left = FRAMES;
+    heap_left = memory_waits = 0;
+    wait_heap = 1;
+    check(send_text(0, "ab") == 2 && memory_waits == 1, "a short message waits for the heap");
+    heap_left = wait_heap = 0;
+    check(send_text(0, "cd") == -ENOBUFS, "and fails with ENOBUFS when that has no room");
+    heap_left = -1;
+    pages[2] = PAGE_ABSENT;
+    check(unix_sendto(fd_at(0), AT(0, 10), LONG_BYTES, 0, 0, 0) == -EFAULT && frames_most == 3 &&
+              frames_out == 0,
+          "a send whose bytes fault on their last page gives its frames back");
+    end_row("refused");
+}
+
 /** `m` itself: no row makes a bind mount, so a mount is its own base. */
 const struct vfs_mount *vfs_mount_base(const struct vfs_mount *m)
 {
@@ -2655,6 +2891,11 @@ int main(int argc, char **argv)
     peerpidfd_row();
     vector_row();
     vector_write_row();
+    frames_row(SOCK_STREAM, 1);
+    frames_row(SOCK_STREAM, 0);
+    frames_row(SOCK_DGRAM, 1);
+    frames_row(SOCK_DGRAM, 0);
+    refused_row();
     mutex_signal_row();
     timeo_row();
     room_row(0);

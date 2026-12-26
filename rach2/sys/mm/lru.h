@@ -145,6 +145,23 @@ void lru_make_anon(uintptr_t phys);
  */
 void lru_set_anon_reclaim(int (*reclaim)(uintptr_t phys, int *freed));
 
+/* Who holds a frame as a page of a file: the file page cache, and the table of
+ * the pages of a mapped file on a disk, which the cache lends its frames. */
+#define LRU_FILE_CACHE 1u
+#define LRU_FILE_TABLE 2u
+
+/** Record that `holder`, LRU_FILE_CACHE or LRU_FILE_TABLE, has taken the frame
+ * at `phys` as a page of a file. Any context. */
+void lru_file_hold(uintptr_t phys, uint32_t holder);
+
+/** Record that `holder` lets the frame at `phys` go, before it gives up its
+ * reference. Any context. */
+void lru_file_drop(uintptr_t phys, uint32_t holder);
+
+/** The frames that the file page cache, a mapped file's table or both hold,
+ * each once; 0 while the lists are off. Any context. */
+size_t lru_file_frames(void);
+
 /*
  * The refault history, Linux's workingset (mm/workingset.c). Whoever evicts
  * a page that may come back, a file's page or an anonymous page
@@ -158,10 +175,16 @@ void lru_set_anon_reclaim(int (*reclaim)(uintptr_t phys, int *freed));
  * had it been active. /proc/vmstat counts both under Linux's names.
  */
 
-/* What `lru_shadow_bits` gives: a swap-backed page, and one that was in
- * the working set, on an active list, since it was last mapped. */
+/* What `lru_shadow_bits` gives: a swap-backed page; one that was in the working
+ * set, on an active list, since it was last mapped; and a file page that a scan
+ * came to in its turn and could not take, for its file's lock or a space's was
+ * held, so that it went a turn of the inactive list later. Such a page came
+ * back early only because it went late: four readers of one mapped file larger
+ * than memory hold its lock at half of reclaim's tries, and the return of each
+ * ended the rule that takes file pages alone (`lru_file_share`) for 2 s. */
 #define LRU_SHADOW_ANON       1u
 #define LRU_SHADOW_WORKINGSET 2u
+#define LRU_SHADOW_LATE       4u
 
 /** The first word that names a page of a file for `lru_remember` and
  * `lru_refault`, from its base mount `mnt` and inode number `ino`, the same
@@ -179,51 +202,63 @@ uint32_t lru_shadow_bits(uintptr_t phys);
 void lru_freed(uintptr_t phys);
 
 /** Remember that the page named by `a` and `b` was evicted with `bits` from
- * `lru_shadow_bits`, and move the clock. Any context. */
+ * `lru_shadow_bits`, and move the clock. A page that went late
+ * (LRU_SHADOW_LATE) is remembered as of the turn it was due in, as many
+ * evictions ago as the inactive file list has pages, which a turn of it frees
+ * at the most. Any context. */
 void lru_remember(uint32_t a, uint32_t b, uint32_t bits);
 
 /** The page named by `a` and `b` is back in the frame at `phys`, read from
  * the disk and not yet mapped: count the refault when its eviction is
  * remembered, and have the frame join an active list when the eviction was
- * recent. Returns 1 when it was recent, 0 otherwise. Any context. */
+ * recent. Returns 0 when it was not, LRU_REFAULT_RECENT when it was, and
+ * LRU_REFAULT_WORKINGSET when the page was besides on an active list since it
+ * was last read, as Linux marks such a folio PG_workingset before its read. Any
+ * context. */
+#define LRU_REFAULT_RECENT     1
+#define LRU_REFAULT_WORKINGSET 2
 int lru_refault(uint32_t a, uint32_t b, uintptr_t phys);
 
 /** `lru_refault` of each page `first + i` of the file `a` that bit i of
  * `which` names, in the frame `phys[i]`. */
 void lru_refault_run(uint32_t a, uint32_t first, uint32_t which, const uintptr_t *phys);
 
-/** Whether the page named by `a` and `b`, about to be read from the disk,
- * went recently enough that `lru_refault` would activate it, so that the
- * read is a stall of memory (psi.h). Looks, and changes nothing. Any
- * context. */
-int lru_refault_recent(uint32_t a, uint32_t b);
+/** Whether `lru_refault` would answer LRU_REFAULT_WORKINGSET for the page named
+ * by `a` and `b`, about to be read from the disk, so that the read is a stall
+ * of memory (psi.h). The first return of a page is none, however soon: it may
+ * be used no more, and only what was in use and went is a loss of the working
+ * set. Looks, and changes nothing. Any context. */
+int lru_refault_workingset(uint32_t a, uint32_t b);
 
 /**
  * Age the lists and reclaim up to `want` frames from their inactive tails,
  * looking at no more than `scan` pages, half of them on each kind's lists while
  * both are scanned, as Linux's shrink_lruvec does at one priority: the file
  * lists for `file` of them, and the anonymous ones, while they can be reclaimed
- * (`lru_anon_reclaimable`), for the rest and for what the file lists could not
- * give; otherwise the file lists are asked for all of `want`, as Linux scans
- * only the file lists once swap is full (SCAN_FILE). The anonymous lists'
- * shortfall is not asked of the file lists, as Linux scans each kind only as
- * far as get_scan_count set. No list gives the call more pages to look at than
- * it held when the call began, as Linux's shrink_lruvec takes from each list no
- * more than get_scan_count set from its size, so that a page one pass moved to
- * another list, or to its own list's head, is not judged again in the same
- * call: the second look of the file lists would otherwise deactivate and free a
- * page the first look activated, before anything could touch it again, and a
- * reclaimer whose own pages are all that is left would free each page it needs
- * next. An anonymous page that goes to swap comes back to the allocator once it
- * is written, so the count leaves it out. Each scan of an inactive list notes
- * its cost (`lru_note_cost`): the pages it sent to swap, and the pages it
- * looked at and kept. Returns the frames given back to the allocator and adds
- * the pages looked at to `*scanned`. From a thread that holds no spinlock;
- * nothing here sleeps. With `give_way`, which kswapd's pass sets, it may
- * switch to another thread every few pages that reclaim tries, since each page
- * may wait for every processor's flush of its translations, and every 32 pages
- * a scan looks at (`sched_give_way`); the caller then holds no lock.
+ * (`lru_anon_reclaimable`), for the rest; otherwise the file lists are asked
+ * for all of `want`, as Linux scans only the file lists once swap is full
+ * (SCAN_FILE), and so they are for a `file` of LRU_FILES_ALONE, whatever swap
+ * has. Neither kind is asked for what the other could not give, as Linux scans
+ * each only as far as get_scan_count set, but in a reclaim for a group, the
+ * size of whose kinds nobody knows: its anonymous pages make up for its file
+ * pages. No list gives the call more pages to look at than it held when the
+ * call began, as Linux's shrink_lruvec takes from each list no more than
+ * get_scan_count set from its size, so that a page one pass moved to another
+ * list, or to its own list's head, is not judged again in the same call: the
+ * second look of the file lists would otherwise deactivate and free a page the
+ * first look activated, before anything could touch it again, and a reclaimer
+ * whose own pages are all that is left would free each page it needs next. An
+ * anonymous page that goes to swap comes back to the allocator once it is
+ * written, so the count leaves it out. Each scan of an inactive list notes its
+ * cost (`lru_note_cost`): the pages it sent to swap, and the pages it looked at
+ * and kept. Returns the frames given back to the allocator and adds the pages
+ * looked at to `*scanned`. From a thread that holds no spinlock; nothing here
+ * sleeps. With `give_way`, which kswapd's pass sets, it may switch to another
+ * thread every few pages that reclaim tries, since each page may wait for every
+ * processor's flush of its translations, and every 32 pages a scan looks at
+ * (`sched_give_way`); the caller then holds no lock.
  */
+#define LRU_FILES_ALONE 0xFFFFFFFFu
 uint32_t lru_shrink(uint32_t want, uint32_t file, uint32_t scan, int give_way, uint32_t *scanned);
 
 /*
@@ -259,9 +294,9 @@ int lru_anon_reclaimable(void);
  *
  * * all of it while the anonymous lists cannot be reclaimed
  *   (`lru_anon_reclaimable`);
- * * with `equal`, which kswapd sets after a batch that gave nothing, a
- *   share by the kinds' sizes alone, as Linux scans at priority 0
- *   (SCAN_EQUAL), unless vm.swappiness is 0;
+ * * with `equal`, which kswapd sets once its batches give nothing
+ *   (`reclaim_to`), a share by the kinds' sizes alone, as Linux scans at
+ *   priority 0 (SCAN_EQUAL), unless vm.swappiness is 0;
  * * none while the file side and the free frames together are at the high
  *   watermark or below, the inactive anonymous list holds 4096 pages or
  *   more and the anonymous side is not being deactivated (file_is_tiny);

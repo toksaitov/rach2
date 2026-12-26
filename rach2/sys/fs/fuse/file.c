@@ -142,7 +142,7 @@ int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
     struct fuse_node *n = node ? node : mnt->root;
     struct fuse_file *f;
     int dir = n->type == FUSE_MODE_DIR, made;
-    int rc = fuse_permission(n->fs);
+    int rc = fuse_node_permission(n);
 
     if (rc == 0 && !n->attr_known && fuse_wb_on(n)) {
         rc = fuse_attr_update(n);
@@ -303,7 +303,8 @@ static int passes(const struct fuse_file *f)
 /** Read through the cache of pages, straight from the daemon for a file
  * that moves its bytes past it, or from the backing file of a passthrough
  * file, as Linux's `fuse_file_read_iter`: FOPEN_DIRECT_IO before
- * passthrough, and passthrough before O_DIRECT. */
+ * passthrough, and passthrough before O_DIRECT. A node that is `stale` has no
+ * bytes to give, those kept among them. */
 int32_t fuse_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count, uint64_t offset)
 {
     struct fuse_file *f = handle;
@@ -311,6 +312,9 @@ int32_t fuse_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count
     int rc;
 
     (void)mnt;
+    if (f->node->stale) {
+        return -EIO;
+    }
     if (!count) {
         return 0;
     }
@@ -423,6 +427,9 @@ int32_t fuse_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_
     int rc;
 
     (void)mnt;
+    if (f->node->stale) {
+        return -EIO;
+    }
     if (passes(f)) {
         one.iov_base = (uintptr_t)buf;
         one.iov_len = count;
@@ -446,6 +453,9 @@ int32_t fuse_append(struct vfs_mount *mnt, void *handle, const struct kernel_iov
     struct fuse_file *f = handle;
 
     (void)mnt;
+    if (f->node->stale) {
+        return -EIO;
+    }
     if (!passes(f)) {
         return -EOPNOTSUPP;
     }
@@ -482,7 +492,8 @@ int fuse_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_
 /** The close-time flush: with the writeback cache, the node's dirty pages
  * and times written back and an error of any write-back since the last
  * report answered, before FLUSH, which FOPEN_NOFLUSH then does not stop,
- * as Linux's `fuse_flush`. The times' failure is a write-back's. */
+ * as Linux's `fuse_flush`. The times' failure is a write-back's. The close of a
+ * file that is `stale` is -EIO and sends nothing, its dirty pages lost. */
 int fuse_flush(struct vfs_mount *mnt, void *handle, const void *owner)
 {
     struct fuse_file *f = handle;
@@ -495,6 +506,10 @@ int fuse_flush(struct vfs_mount *mnt, void *handle, const void *owner)
     (void)owner;
     if (n->type == FUSE_MODE_DIR) {
         return 0;
+    }
+    if (n->stale) {
+        (void)fuse_wb_settle(f);
+        return -EIO;
     }
     if (fuse_wb_on(n)) {
         (void)fuse_writeback(n, f, 1); /* a failure is recorded for the report */
@@ -526,7 +541,7 @@ int fuse_flush(struct vfs_mount *mnt, void *handle, const void *owner)
  * bytes in the backing file, since a daemon may leave FSYNC out, or answer it
  * with nothing done, for writes it never saw. Linux syncs that file for a write
  * with O_SYNC, O_DSYNC or their flags of pwritev2(2), which come here too, and
- * leaves fsync(2) to the daemon. */
+ * leaves fsync(2) to the daemon. That of a node that is `stale` is -EIO. */
 static int sync_handle(struct fuse_file *f, uint32_t datasync)
 {
     struct fuse_args args = {0};
@@ -540,6 +555,9 @@ static int sync_handle(struct fuse_file *f, uint32_t datasync)
 
     if (!dir && fuse_wb_on(f->node)) {
         rc = fuse_wb_sync(f);
+    }
+    if (f->node->stale) {
+        return -EIO;
     }
     if (rc == 0 && f->backing) {
         rc = fuse_backing_sync(f, (int)datasync);
@@ -611,7 +629,7 @@ int fuse_fallocate(struct vfs_mount *mnt, void *handle, uint32_t mode, uint64_t 
     struct fuse_node *n = f->node;
     struct fuse_fallocate_in in;
     struct fuse_args args = {0};
-    int rc = fuse_permission(n->fs);
+    int rc = fuse_node_permission(n);
 
     (void)mnt;
     if (rc != 0) {
@@ -859,6 +877,9 @@ int fuse_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor, struct v
     uint64_t offset = 0;
     int rc, len;
 
+    if (f->node->stale) {
+        return -EIO;
+    }
     if (!dir) {
         dir = kzalloc(sizeof(*dir));
         if (!dir) {

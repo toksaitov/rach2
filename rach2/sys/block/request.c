@@ -24,7 +24,8 @@
  * pool refuses takes the one request kept back for it, or waits until that
  * one is free, as Linux's mempools keep writeback going. A transfer that
  * failed answers `EIO`. The deadline of a request starts when it is
- * taken, not when its caller began to wait. A request past its deadline is
+ * taken, not when its caller began to wait, or when its driver sends it, on a
+ * device whose driver says so (`sender`). A request past its deadline is
  * still waited for: the deadline is a period, and only a request unanswered
  * through a bounded number of periods in a row is given up, a number that
  * begins again once when its device was reset for it.
@@ -887,7 +888,7 @@ static int take_allowed(const block_device_t *owner, uint32_t mine, int wait, in
 
 /** `req_lock` held. Make `r`, just taken, a transfer of `count` sectors at
  * `lba` on `device`, accounted to `owner`, a write when `write` is 1. Its
- * deadline starts now. */
+ * deadline starts now, and again when its driver sends it (`sender`). */
 static void req_start(struct block_request *r, block_device_t *device, block_device_t *owner,
                       int write, uint64_t lba, uint32_t count)
 {
@@ -904,6 +905,7 @@ static void req_start(struct block_request *r, block_device_t *device, block_dev
     r->taken_tick = req_clock();
     r->deadline = r->taken_tick + req_period(device);
     r->overdue = 0;
+    r->unsent = owner->sender != NULL;
     r->periods = 0;
     r->late = 0;
     r->again = 0;
@@ -1220,6 +1222,24 @@ static void journal_asked(block_device_t *device, uint64_t lba, uint64_t count)
 #endif
 }
 
+/**
+ * What a write of `req_flags` that `device` has answered owes for the writes
+ * before it. One without `BLOCK_REQ_NOFLUSH` puts them on the medium too, so on
+ * a disk that lost some from its cache it ends with `-EIO`, once for each view
+ * (`block_restart_told`), as the flush it stands for does. A disk with no
+ * `flush` answers no request before it is on the medium.
+ */
+static int writes_lost(block_device_t *device, uint32_t req_flags)
+{
+    const block_device_t *disk = block_submitter(device);
+
+    if ((req_flags & (BLOCK_REQ_NOFLUSH | BLOCK_REQ_VOLATILE)) || !disk || !disk->flush ||
+        !(disk->flags & BLOCK_WRITE_THROUGH)) {
+        return 0;
+    }
+    return block_restart_told(device);
+}
+
 int block_request_flags(block_device_t *device, int write, uint64_t lba, uint32_t count,
                         void *buffer, uint32_t req_flags)
 {
@@ -1237,6 +1257,9 @@ int block_request_flags(block_device_t *device, int write, uint64_t lba, uint32_
     count_in_flight(device, disk, 1);
     rc = transfer(device, write, lba, count, buffer, req_flags);
     count_in_flight(device, disk, -1);
+    if (rc == 0 && write) {
+        rc = writes_lost(device, req_flags);
+    }
     if (rc == 0) {
         uint32_t us = timer_now_us() - start;
 
@@ -1678,7 +1701,7 @@ int block_writes_end(struct block_writes *set, int wait, int *status)
     block_device_t *device = set->device, *disk = block_physical(device);
     int place = writes_answered(set);
     struct block_request *r;
-    uint32_t flags, us;
+    uint32_t flags, us, req_flags;
 
     if (place < 0 && wait && set->n > 0) {
         int io = psi_io_enter();
@@ -1700,6 +1723,7 @@ int block_writes_end(struct block_writes *set, int wait, int *status)
     r->waiter = NULL;
     us = timer_now_us() - r->taken_us;
     *status = r->state == BLOCK_REQ_DONE ? r->status : -EIO;
+    req_flags = r->flags;
     if (r->state == BLOCK_REQ_QUARANTINED) {
         release_total++;
         release_tick = req_ticks;
@@ -1712,6 +1736,9 @@ int block_writes_end(struct block_writes *set, int wait, int *status)
     req_let_go(r, 1);
     pool_unlock(flags);
     pool_wake();
+    if (*status == 0) {
+        *status = writes_lost(device, req_flags);
+    }
     return place;
 }
 
@@ -1926,11 +1953,17 @@ static int flush_device(block_device_t *device)
 
 int block_flush(block_device_t *device)
 {
-    device = block_submitter(device);
-    if (!device || block_flush_skips(device)) {
-        return 0; /* nothing of its own to flush, or nothing unflushed */
+    block_device_t *disk = block_submitter(device);
+    int rc = 0, told;
+
+    if (!disk || !disk->flush) {
+        return 0; /* nothing of its own to flush */
     }
-    return flush_device(device);
+    if (!block_flush_skips(disk)) {
+        rc = flush_device(disk);
+    }
+    told = block_restart_told(device); /* after it, for a restart in the flush */
+    return rc != 0 ? rc : told;
 }
 
 /**
@@ -2203,7 +2236,8 @@ int block_device_holds(block_device_t *device)
 
     for (r = reqs; r; r = r->next) {
         if (r->device == device &&
-            (r->state == BLOCK_REQ_IN_FLIGHT || r->state == BLOCK_REQ_QUARANTINED)) {
+            (r->state == BLOCK_REQ_IN_FLIGHT || r->state == BLOCK_REQ_QUARANTINED ||
+             (r->done_fn && r->held_by_caller))) {
             held++;
         }
     }
@@ -2272,16 +2306,40 @@ uint32_t block_release_tick(void)
     return release_tick;
 }
 
+/**
+ * `req_lock` held. Whether `r` waits in its driver's queue behind a request
+ * that is out and still waited for. Behind one that was given up on it does
+ * not, so that it ends too when the driver never gets to it.
+ */
+static int behind_another(const struct block_request *r)
+{
+    const struct block_request *other;
+
+    if (!r->unsent) {
+        return 0;
+    }
+    for (other = reqs; other; other = other->next) {
+        if (other->state == BLOCK_REQ_IN_FLIGHT && !other->unsent &&
+            other->owner->sender == r->owner->sender) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /** `req_lock` held. Whether a period of `r`'s deadline is over, in which case
  * it is counted, the next begins now, and a device with a `late` is to be told,
  * counted in `*late`. A request given up on has periods too, until its answer.
- */
+ * One that waits behind another has none, and is looked at a period later. */
 static int period_over(struct block_request *r, int *late)
 {
     if ((int32_t)(req_ticks - r->deadline) < 0) {
         return 0;
     }
     r->deadline = req_ticks + req_period(r->device);
+    if (behind_another(r)) {
+        return 0;
+    }
     r->periods++;
     if (r->owner->late) {
         r->late = 1;
@@ -2451,6 +2509,16 @@ void block_request_tick(void)
     if (last) {
         give_up();
     }
+}
+
+void block_request_sent(struct block_request *request)
+{
+    uint32_t flags = pool_lock();
+
+    request->unsent = 0;
+    request->overdue = 0;
+    request->deadline = req_clock() + req_period(request->device);
+    pool_unlock(flags);
 }
 
 /** Return the next service deadline for the stopped idle tick. */

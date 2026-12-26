@@ -14,6 +14,7 @@
  * host-deps: rach2/sys/fs/ext2_check.c rach2/sys/fs/ext2_dir.c
  * host-deps: rach2/sys/fs/ext2_file.c rach2/sys/fs/ext2_acl.c
  * host-deps: rach2/sys/fs/ext2_fresh.c
+ * host-deps: rach2/sys/fs/ext2_seek.c
  * host-deps: rach2/sys/fs/ext2_admit.c rach2/sys/fs/ext2_inode.c
  * host-deps: rach2/sys/fs/ext2_map.c rach2/sys/fs/ext2_meta.c
  * host-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
@@ -23,6 +24,7 @@
  * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_one.c
  * host-deps: rach2/sys/fs/ext2_sync.c
  * host-deps: rach2/sys/fs/ext2_orphan.c rach2/sys/fs/crc32c.c
+ * host-deps: rach2/sys/fs/ext2_refused.c
  * host-deps: rach2/sys/fs/ext4_extents.c rach2/sys/fs/ext4_htree.c
  * host-deps: rach2/sys/fs/ext4_hash.c rach2/sys/fs/ext4_csum.c
  * host-deps: rach2/sys/fs/ext2.c rach2/sys/fs/bcache.c rach2/sys/fs/fatcommon.c
@@ -39,6 +41,7 @@
  * host-deps: tests/host/compat/dcache_none.c tests/host/compat/psi_none.c
  * host-deps: tests/host/compat/jbd2_abort_host.c
  * host-deps: tests/host/compat/filemap_none.c
+ * host-deps: tests/host/compat/filecache_none.c
  *
  * Each volume has small groups, most of which mke2fs has only marked as never
  * used, and the test fills all that such a mark says nothing of, the bitmaps
@@ -49,6 +52,9 @@
  * on volumes of each form; e2fsck judges them on the way.
  *
  * marks: a file takes its own group alone.
+ *
+ * Volumes with `uninit_bg`, the older checksum of the descriptors alone, are
+ * among them.
  *
  * damage: a bitmap with a bad checksum and a descriptor that contradicts it;
  * the driver must say so once and go to another group.
@@ -82,6 +88,7 @@ struct shape {
 
 #define FEATURES "none,has_journal,ext_attr,filetype,sparse_super,large_file,extent,extra_isize"
 #define SUMS     ",metadata_csum"
+#define OLDER    ",uninit_bg" /* only the descriptors have sums, by a CRC-16 */
 
 static const struct shape shapes[] = {
     {"4K", 4096, SUMS, 512, 0, 256},
@@ -92,6 +99,9 @@ static const struct shape shapes[] = {
     {"2K, flexible", 2048, SUMS ",64bit,flex_bg", 1024, 4, 256},
     {"1K", 1024, SUMS, 1024, 0, 256},
     {"1K, flexible", 1024, SUMS ",64bit,flex_bg,resize_inode", 1024, 4, 256},
+    {"4K, older sums", 4096, OLDER, 512, 0, 256},
+    {"4K, older sums, flexible", 4096, OLDER ",flex_bg,resize_inode,huge_file", 512, 4, 256},
+    {"1K, older sums, 64 bits", 1024, OLDER ",64bit", 1024, 0, 256},
 };
 #define SHAPES ((int)(sizeof(shapes) / sizeof(shapes[0])))
 
@@ -151,14 +161,24 @@ static uint32_t v_seed(const uint8_t *v)
     return rd32(v + SB + 96) & 0x2000 ? rd32(v + SB + 624) : slow_crc(~0u, v + SB + 104, 16);
 }
 
+/** Whether the descriptors of `v` have checksums, and the marks a meaning. */
+static int v_summed(const uint8_t *v)
+{
+    return (rd32(v + SB + 100) & (EXT2_RO_METADATA_CSUM | EXT2_RO_UNINIT_BG)) != 0;
+}
+
 /** Make the checksum of group `g`'s descriptor right in `v`, and with `bitmaps`
- * those of its bitmaps in it. */
+ * those of its bitmaps in it, which only `metadata_csum` has. */
 static void v_seal(uint8_t *v, uint32_t g, int bitmaps)
 {
     static const uint8_t none[2];
     uint32_t bytes = v_desc_bytes(v), sum, i;
     uint8_t *gd = v_desc(v, g), number[4];
 
+    if (!(rd32(v + SB + 100) & EXT2_RO_METADATA_CSUM)) {
+        wr16(gd + 30, slow_desc_crc16(v, g, gd, bytes));
+        return;
+    }
     for (i = 0; bitmaps && i < 2; i++) {
         sum = slow_crc(v_seed(v), v_table(v, g, (int)i * 4), rd32(v + SB + 32 + i * 8) / 8);
         wr16(gd + 24 + i * 2, sum);
@@ -178,7 +198,7 @@ static int v_spoil(uint8_t *v)
     uint32_t bs = v_block(v), ipg = rd32(v + SB + 40), per = bs / 256, g, used, at;
     int marked = 0;
 
-    if (!(rd32(v + SB + 100) & 0x400)) {
+    if (!v_summed(v)) {
         return 0;
     }
     for (g = 0; g < v_groups(v); g++) {
@@ -297,7 +317,7 @@ static uint32_t marked(uint32_t bits)
 {
     uint32_t g, n = 0;
 
-    for (g = 0; em->csum.on && g < em->groups; g++) {
+    for (g = 0; ext4_groups_summed(&em->csum) && g < em->groups; g++) {
         n += (ext2_le16(ext2_gd(em, g) + EXT2_GD_FLAGS) & bits) != 0;
     }
     return n;
@@ -331,8 +351,7 @@ static void fill_row(const struct shape *s)
     int spoilt = v_spoil(v), files = 0, i, rc = 0;
     uint32_t left;
 
-    check((spoilt > 2) == (strstr(s->features, SUMS) != 0), "%s: %d groups marked", s->name,
-          spoilt);
+    check((spoilt > 2) == v_summed(v), "%s: %d groups marked", s->name, spoilt);
     (void)sound(v, s->name);
     (void)volume_mount(v, 1);
     while (rc == 0) {
@@ -469,7 +488,10 @@ static void marks_rows(void)
     marks_row(shape_named("4K"));
     marks_row(shape_named("4K, flexible"));
     marks_row(shape_named("1K, flexible"));
+    marks_row(shape_named("4K, older sums"));
+    marks_row(shape_named("1K, older sums, 64 bits"));
     data_row(shape_named("4K"));
+    data_row(shape_named("4K, older sums"));
 }
 
 /* ---- damage ---- */
@@ -630,6 +652,7 @@ static void damage_rows(void)
     }
     counts_row(shape_named("4K, flexible"));
     counts_row(shape_named("1K"));
+    counts_row(shape_named("4K, older sums, flexible"));
 }
 
 /* ---- failures ---- */
@@ -709,6 +732,7 @@ static void failures_rows(void)
 {
     failures_shape(shape_named("4K, 64 bits"));
     failures_shape(shape_named("1K, flexible"));
+    failures_shape(shape_named("4K, older sums"));
 }
 
 /* ---- runs ---- */
@@ -801,6 +825,29 @@ static void run_unused(ext2_blk_t at)
     tx_holds = 0;
 }
 
+/** Blocks that an operation took and gives back, which no commit has named, are
+ * given out again in the same transaction. */
+static void run_unnamed(ext2_blk_t at)
+{
+    uint64_t had = ext2_free_blocks(em);
+    struct ext2_tx t;
+    ext2_blk_t b;
+    int i;
+
+    tx_holds = 1;
+    check(run_take(at, 0, 3, &b) == 3 && b == at, "three blocks");
+    (void)ext2_tx_begin(em, &t, 3, 0);
+    for (i = 3; i-- > 0;) {
+        ext2_block_unwind(em, at + (uint32_t)i);
+    }
+    ext2_tx_end(&t);
+    check(ext2_free_blocks(em) == had && !ext2_held_any(em), "blocks given back are held back");
+    check(run_take(at, 0, 3, &b) == 3 && b == at, "blocks given back are not given out");
+    check(run_give(at, 3, 0) == 3 && ext2_held_any(em), "blocks of a file are not held back");
+    (void)ext2_tx_wait(em, 0);
+    tx_holds = 0;
+}
+
 /** Blocks freed twice, and a group whose count is lower than its bitmap has. */
 static void run_damage(ext2_blk_t at)
 {
@@ -872,6 +919,54 @@ static void run_pointers(ext2_blk_t at)
     check(run_give(at + 65, 1, 0) == 1, "the block in the way");
 }
 
+/* Pages 8 to 23 of the file of pointers read ahead: how many have ended, and
+ * how many of them before the block of pointers was in the cache. */
+static uint32_t ahead_ended, ahead_before;
+
+/** Count the `count` pages that end; `arg` is the file's node. */
+static void ahead_end(void *arg, uint32_t index, const uintptr_t *frames, uint32_t count,
+                      int status)
+{
+    const struct ext2_node *n = arg;
+
+    (void)index;
+    (void)frames;
+    check(status == 0, "a page read ahead: %d", status);
+    ahead_ended += count;
+    ahead_before += bcache_cached(em->dev, n->block[EXT2_NDIR]) ? 0 : count;
+}
+
+/** A read ahead starts the pages it has the places of before it waits for the
+ * block of pointers that maps the next, in the file `run_pointers` made, on a
+ * volume mounted anew. */
+static void run_ahead(void)
+{
+    static uint8_t page[2 * PAGE_SIZE];
+    uintptr_t frames[16];
+    struct block_frames_done done;
+    void *node = 0, *open = 0;
+    uint32_t i;
+    int rc;
+
+    for (i = 0; i < 16; i++) {
+        frames[i] = ((uintptr_t)page + PAGE_SIZE - 1) & ~(uintptr_t)(PAGE_SIZE - 1);
+    }
+    check(OPS->lookup(&mnt, mnt.root, "pointers", &node) == 0, "the file: %.120s", records);
+    check(OPS->open(&mnt, node, 0, &open) == 0, "its open");
+    check(!bcache_cached(em->dev, ((struct ext2_node *)node)->block[EXT2_NDIR]),
+          "the block of pointers is in the cache of a new mount");
+    ahead_ended = ahead_before = 0;
+    done.fn = ahead_end;
+    done.arg = node;
+    done.index = 0;
+    rc = OPS->read_frames(&mnt, open, 8, 16, frames, &done);
+    check(rc == 16 && ahead_ended == 16 && ahead_before == 4,
+          "a read ahead over a block of pointers: %d, %u pages, %u before it", rc, ahead_ended,
+          ahead_before);
+    OPS->release(&mnt, open);
+    OPS->put(&mnt, node);
+}
+
 /** The runs of a volume without `flex_bg`, and of one whose third group begins
  * with free blocks: one goes over the group's edge only when it is freed. */
 static void runs_rows(void)
@@ -885,10 +980,16 @@ static void runs_rows(void)
     run_edges();
     run_held(third + 200);
     run_unused(third + 200);
+    run_unnamed(third + 200);
     run_damage(third + 300);
     run_spare(third + 400);
     run_pointers(third + 100);
     judged("4K", "with runs taken and freed");
+    volume_unmount();
+    free(v);
+    v = disk_copy();
+    (void)volume_mount(v, 1);
+    run_ahead();
     volume_unmount();
     free(v);
 

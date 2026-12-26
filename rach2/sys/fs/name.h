@@ -41,13 +41,26 @@ int vfs_name_deleted(const struct vfs_name *name);
  * for the caller to let go of by `vfs_desc_close`. */
 void vfs_name_dir(const struct vfs_name *name, struct vfs_ref *dir);
 
-/** The entry `name` records as it is now, when its directory is on the mount
- * `mnt`: the directory's inode number in `*dir_ino` and the entry's own name in
- * `leaf`, of VFS_NAME_MAX + 1 bytes. 0, or -1 for a directory on another mount
- * or one whose attributes cannot be read. The caller holds `name`. It may
- * sleep. */
-int vfs_name_entry(const struct vfs_name *name, const struct vfs_mount *mnt, uint64_t *dir_ino,
+/** The entry `name` records as it is now, a removed one as it last was, when
+ * its directory is on the mount `mnt`: the directory's inode number in
+ * `*dir_ino` and the entry's own name in `leaf`, of VFS_NAME_MAX + 1 bytes. 0,
+ * or -1 for a directory on another mount or one whose number cannot be read.
+ * The record keeps the number, which is asked for once in each directory. The
+ * caller holds `name`. It may sleep. */
+int vfs_name_entry(struct vfs_name *name, const struct vfs_mount *mnt, uint64_t *dir_ino,
                    char *leaf);
+
+/** A word made of the inode number `ino`, never 0, for `vfs_name_dir_fold`. */
+uint32_t vfs_ino_fold(uint64_t ino);
+
+/** Whether the directory `name` is in is on the mount `mnt`, with the
+ * `vfs_ino_fold` of its number in `*fold`, or 0 there until `vfs_name_entry`
+ * has asked for the number. Takes no lock, so that a read or a write of the
+ * file may ask each time. */
+int vfs_name_dir_fold(const struct vfs_name *name, const struct vfs_mount *mnt, uint32_t *fold);
+
+/** Whether `name`, not deleted, is the entry `leaf` of the directory `dir`. */
+int vfs_name_is(const struct vfs_name *name, const struct vfs_ref *dir, const char *leaf);
 
 /* Read the selected entry's path. On a file-locked mount, enter without inode
  * or namespace locks. A change during a sleeping walk restarts it with changes
@@ -55,12 +68,17 @@ int vfs_name_entry(const struct vfs_name *name, const struct vfs_mount *mnt, uin
  * leaf. Return 0 or a negative errno. */
 int vfs_name_path(struct vfs_name *name, void *node, char *out, uint32_t cap, int *deleted);
 
+/** Whether `a` and `b` record one entry, which has been removed: the same name
+ * in the same directory. The caller holds both; it takes no lock. */
+int vfs_name_alike(const struct vfs_name *a, const struct vfs_name *b);
+
 /* Namespace notifications run only after successful mutation, under its
- * lock. A same-inode rename leaves both original entries unchanged. */
-void vfs_name_unlink(struct vfs_mount *mnt, void *dir, const char *leaf);
+ * lock. A same-inode rename leaves both original entries unchanged. The unlink
+ * and the rename return how many records named the entry removed or replaced:
+ * 0 when no open file and no walk holds the file by it. */
+int vfs_name_unlink(struct vfs_mount *mnt, void *dir, const char *leaf);
 int vfs_name_same(struct vfs_mount *mnt, void *from, const char *old, void *to, const char *leaf);
-void vfs_name_rename(struct vfs_mount *mnt, void *from, const char *old, void *to,
-                     const char *leaf);
+int vfs_name_rename(struct vfs_mount *mnt, void *from, const char *old, void *to, const char *leaf);
 /* After renameat2's RENAME_EXCHANGE: a record of `old` in `from` names
  * `leaf` in `to`, and one of `leaf` in `to` names `old` in `from`. */
 void vfs_name_exchange(struct vfs_mount *mnt, void *from, const char *old, void *to,

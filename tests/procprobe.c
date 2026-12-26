@@ -3126,17 +3126,15 @@ static void snapshot_rows(void)
  * sides had the same owner. The child holds the listener from the moment it
  * says it exists until the table has been read.
  *
- * A closed connection stays in the table while it finishes closing, and its
- * socket is detached the moment the descriptor goes, so the row must still
- * have its owner and its inode, which reading them through the socket could
- * not give. The connection that the child has not accepted has the inode 0
- * throughout, since a socket is numbered at accept(2), as on Linux.
+ * A closed connection stays in the table while it finishes closing. Its row
+ * has the inode 0 from then on, as Linux's `sock_orphan` leaves it. The
+ * connection that the child has not accepted has the inode 0 throughout, since
+ * a socket is numbered at accept(2), as on Linux.
  */
 static void connection_owner_rows(void)
 {
-    static const char peer[] = " 0100007F:1F91 "; /* 127.0.0.1:8081 */
-    char row[40], was[16], now[16];
-    int len, had;
+    char port[7], live[10], local[16], row[40], was[16], now[16];
+    int had;
     unsigned long args[6];
     unsigned char sa[16];
     struct handshake h;
@@ -3210,18 +3208,21 @@ static void connection_owner_rows(void)
                   ends_with(buf, n, "\n") && contains(buf, n, " 100 0 0 10 0 wnd="),
                   "a table with several rows still ends with a whole row");
 
-    /* The connecting socket's row is the established one to port 8081. */
-    len = line_field(buf, n, ":1F91 01 ", 1, row, (int)(sizeof(row) - sizeof(peer)));
-    had = len > 0 && line_field(buf, n, ":1F91 01 ", 9, was, (int)sizeof(was)) > 0;
-    for (i = 0; had && i < (int)sizeof(peer); i++) {
-        row[len + i] = peer[i];
+    /* The connecting socket's row is the established one to the listener's
+     * port, and is found again by both its addresses, whatever its state. */
+    port_text(port, 8081);
+    join3(live, (int)sizeof(live), port, "01 ", "");
+    had = line_field(buf, n, live, 1, local, (int)sizeof(local)) > 0 &&
+          line_field(buf, n, live, 9, was, (int)sizeof(was)) > 0;
+    if (had) {
+        join3(row, (int)sizeof(row), local, " 0100007F", port);
     }
     syscall1(SYS_CLOSE, cfd);
     n = slurp("/proc/net/tcp", buf, (int)sizeof(buf));
     check("owner-detached-inode",
           had && !same_str(was, "0") && line_field(buf, n, row, 9, now, (int)sizeof(now)) > 0 &&
-              same_str(was, now),
-          "a row whose socket is detached still reports its inode");
+              same_str(now, "0"),
+          "a row whose socket is closed reports the inode 0");
     handshake_release(&h);
     check("owner-child-exit",
           listener_pid > 0 &&

@@ -37,7 +37,7 @@ int ext2_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
     } else {
         *handle = &n->file_handle;
     }
-    ext2_node_ref(n, 1);
+    ext2_node_opened(n);
     return 0;
 }
 
@@ -89,9 +89,20 @@ static int user_refault(struct ext2_node *n, const void *addr, uint32_t len, int
         return 0;
     }
     ext2_node_unlock(n);
-    rc = vm_prefault_range((uintptr_t)addr, len, write) ? 1 : -EFAULT;
+    rc = vm_prefault_part((uintptr_t)addr, len, write) ? 1 : -EFAULT;
     ext2_node_lock(n);
     return rc;
+}
+
+/** Where the data of `n` ends for a reader: at its size, or at the largest size
+ * a file may have (`ext2_size_limit`), which a file of ext2 from another system
+ * may pass. Nothing has a place in the map behind it, where Linux ends a read
+ * too (`filemap_read`). The caller holds `n`'s lock. */
+static uint64_t data_end(const struct ext2_mount *em, const struct ext2_node *n)
+{
+    uint64_t limit = ext2_size_limit(em, n);
+
+    return n->size < limit ? n->size : limit;
 }
 
 /**
@@ -133,7 +144,7 @@ static int read_missing(struct ext2_mount *em, const struct ext2_node *n, uint64
     if (rc != 0 || b == 0) {
         return rc;
     }
-    *blk = (b << em->block_shift) >> BCACHE_BLOCK_SHIFT;
+    *blk = (b << em->block_shift) >> em->cache_shift;
     return !ext2_writeback_has(em, (uint32_t)b) && !bcache_cached(em->dev, *blk);
 }
 
@@ -192,11 +203,11 @@ static int32_t read_piece(struct ext2_mount *em, const struct ext2_node *n, uint
         return got > 0 ? (int32_t)got : -EFAULT;
     }
     off = (b << em->block_shift) + ((uint32_t)at & (em->block_size - 1));
-    in = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
+    in = (uint32_t)off & (em->cache_bytes - 1);
     if (ext2_writeback_give(em, (uint32_t)b, (uint32_t)at & (em->block_size - 1), dst, &got)) {
         return got > 0 ? (int32_t)got : -EFAULT;
     }
-    buf = ext2_cache_get(em, off >> BCACHE_BLOCK_SHIFT, 0, &rc);
+    buf = ext2_cache_get(em, off >> em->cache_shift, 0, &rc);
     if (!buf) {
         return rc;
     }
@@ -210,9 +221,9 @@ static int32_t read_piece(struct ext2_mount *em, const struct ext2_node *n, uint
 }
 
 /**
- * The `read` of `vfs_ops`: up to `count` bytes at `offset`, ending at the size,
- * the batch's pending writes included and a hole, or a block nobody wrote yet,
- * read as zeros, under the
+ * The `read` of `vfs_ops`: up to `count` bytes at `offset`, ending at the size
+ * or the largest size a file may have (`data_end`), the batch's pending writes
+ * included and a hole, or a block nobody wrote yet, read as zeros, under the
  * node's lock, which a block the cache lacks on the way to the data lets go
  * (`read_fetch`); the access time does not change. A page of the buffer that is
  * not present at the copy is brought in with the lock let go (`user_refault`),
@@ -229,6 +240,7 @@ int32_t ext2_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count
     struct ext2_mount *em = ext2_em_of(mnt);
     struct ext2_node *n = handle;
     uint8_t *out = buf;
+    uint64_t end;
     uint32_t done = 0;
     int32_t rc;
     int fetches = 0, refaults = 0;
@@ -238,7 +250,7 @@ int32_t ext2_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count
     }
     ext2_node_lock(n);
     rc = n->fenced ? -EIO : 0;
-    while (rc == 0 && done < count && offset + done < n->size) {
+    while (rc == 0 && done < count && offset + done < (end = data_end(em, n))) {
         uint64_t at = offset + done;
         uint32_t take = em->block_size - ((uint32_t)at & (em->block_size - 1));
 
@@ -251,8 +263,8 @@ int32_t ext2_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count
         if (take > count - done) {
             take = count - done;
         }
-        if (take > n->size - at) {
-            take = (uint32_t)(n->size - at);
+        if (take > end - at) {
+            take = (uint32_t)(end - at);
         }
         rc = read_piece(em, n, at, out + done, take);
         if (rc == -EFAULT) {
@@ -302,20 +314,20 @@ int32_t ext2_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count
 static int frame_blocks(struct ext2_mount *em, const struct ext2_node *n, uint32_t pg,
                         uint64_t *first)
 {
-    uint32_t at = (uint32_t)(((uint64_t)pg * PAGE_SIZE) >> em->block_shift);
+    uint64_t at = ((uint64_t)pg * PAGE_SIZE) >> em->block_shift;
     uint32_t per = em->block_size < PAGE_SIZE ? (uint32_t)PAGE_SIZE >> em->block_shift : 1u;
-    uint64_t end = (n->size + em->block_size - 1) >> em->block_shift;
+    uint64_t end = (data_end(em, n) + em->block_size - 1) >> em->block_shift;
     ext2_blk_t b0 = 0, b = 0;
     uint32_t i;
     int rc;
 
     *first = 0;
     for (i = 0; i < per; i++) {
-        rc = (uint64_t)at + i < end ? data_block(em, n, at + i, &b) : 0;
+        rc = at + i < end ? data_block(em, n, (uint32_t)(at + i), &b) : 0;
         if (rc != 0) {
             return rc;
         }
-        b = (uint64_t)at + i < end ? b : 0;
+        b = at + i < end ? b : 0;
         if (i == 0) {
             b0 = b;
         } else if (b != (b0 == 0 ? 0 : b0 + i)) {
@@ -354,13 +366,43 @@ static int frame_plan(struct ext2_mount *em, const struct ext2_node *n, uint32_t
     off = b << em->block_shift;
     for (k = 0; k < (uint32_t)PAGE_SIZE >> em->block_shift; k++) {
         if (ext2_writeback_has(em, (uint32_t)(b + k)) ||
-            bcache_cached(em->dev, ((b + k) << em->block_shift) >> BCACHE_BLOCK_SHIFT)) {
+            bcache_cached(em->dev, ((b + k) << em->block_shift) >> em->cache_shift)) {
             *plan = EXT2_PAGE_COPY;
             return 0;
         }
     }
     *plan = off >> 9; /* sectors of 512 bytes */
     return 0;
+}
+
+/** Whether page `pg` of `n` begins with the first block that another block of
+ * pointers maps: that block lies as a rule between this page and the one before
+ * it, and is read with a wait when the cache does not hold it. */
+static int frame_map_turns(const struct ext2_mount *em, const struct ext2_node *n, uint32_t pg)
+{
+    uint64_t off = (uint64_t)pg * PAGE_SIZE, at = off >> em->block_shift;
+
+    return !ext4_has_tree(em, n) && at >= EXT2_NDIR && (at << em->block_shift) == off &&
+           ((at - EXT2_NDIR) & (em->block_size / 4u - 1u)) == 0;
+}
+
+/** Plan the `left` pages of `n` from page `pg` (`frame_plan`), up to the first
+ * with an error, which `*err` gets, and up to the first after `pg` that another
+ * block of pointers maps, which the next plan begins with once these pages are
+ * read or started. The pages planned. */
+static uint32_t frames_plan(struct ext2_mount *em, const struct ext2_node *n, uint32_t pg,
+                            uint32_t left, uint64_t *plan, int *err)
+{
+    uint32_t i;
+
+    *err = 0;
+    for (i = 0; i < left && !(i > 0 && frame_map_turns(em, n, pg + i)); i++) {
+        *err = frame_plan(em, n, pg + i, &plan[i]);
+        if (*err != 0) {
+            break;
+        }
+    }
+    return i;
 }
 
 /* The pages one call of `frame_fill` reads and how. */
@@ -536,7 +578,11 @@ static uint32_t frame_fill(const struct frame_read *fr, uint32_t pg, uint32_t le
  * answer is the pages started, its completion being called for each as
  * `frame_fill` says, from page `first` on as `vfs_ops` says; a read still in
  * flight then holds no lock, and a free of its blocks waits for it instead
- * (`ext2_punch`).
+ * (`ext2_punch`). The pages in front of one that another block of pointers maps
+ * (`frame_map_turns`) are started before that block is read, as the pages
+ * Linux's `mpage_readahead` has gathered go to the disk when its reader sleeps
+ * for the block (`sched_submit_work`, kernel/sched/core.c), so that a disk that
+ * turns reads the three in their order on it.
  */
 int32_t ext2_read_frames(struct vfs_mount *mnt, void *handle, uint32_t first, uint32_t count,
                          const uintptr_t *frames, const struct block_frames_done *done_with)
@@ -561,7 +607,7 @@ int32_t ext2_read_frames(struct vfs_mount *mnt, void *handle, uint32_t first, ui
         }
     }
     ext2_node_lock(n);
-    size = n->size;
+    size = data_end(em, n);
     pages = (uint32_t)((size + PAGE_SIZE - 1) >> 12);
     rc = n->fenced ? -EIO : 0;
     if (rc != 0 || first >= pages) {
@@ -576,12 +622,7 @@ int32_t ext2_read_frames(struct vfs_mount *mnt, void *handle, uint32_t first, ui
     }
     while (done < count) {
         left = count - done < room ? count - done : room;
-        for (i = 0; i < left; i++) {
-            rc = frame_plan(em, n, first + done + i, &plan[i]);
-            if (rc != 0) {
-                break;
-            }
-        }
+        i = frames_plan(em, n, first + done, left, plan, &rc);
         if (i == 0) {
             break;
         }
@@ -810,7 +851,7 @@ static int truncate_logged(struct ext2_mount *em, struct ext2_node *n, uint64_t 
         rc = ext2_fresh_end(em, n);
     }
     if (rc == 0 && ext2_em_strict(em)) {
-        rc = ext2_node_commit(em, n, 0);
+        rc = ext2_node_commit_strict(em, n);
     }
     return rc;
 }
@@ -835,11 +876,11 @@ static int truncate_logged(struct ext2_mount *em, struct ext2_node *n, uint64_t 
  * end (`ext2_tail_clear`), leaves the gap a hole, and on a strict mount puts
  * the zeroed tail a shrink may have left unsynced on the disk before the size
  * covers it. A growth past the volume's file limit is -EFBIG; a shrink is not
- * checked against it, so a file larger than the limit, which a volume may hold
- * from another system, can still be cut, as Linux's `inode_newsize_ok` checks
- * `s_maxbytes` only for growth. On a volume with a journal `truncate_logged`
- * does all but the checks. 0, -EINVAL for a file
- * that is not regular, -EFBIG, -EROFS, or -errno.
+ * checked against it, so a file larger than the limit, which a volume mounted
+ * as ext2 may hold from another system (`inode_load`), can still be cut, as
+ * Linux's `inode_newsize_ok` checks `s_maxbytes` only for growth. On a volume
+ * with a journal `truncate_logged` does all but the checks. 0, -EINVAL for a
+ * file that is not regular, -EFBIG, -EROFS, or -errno.
  */
 int ext2_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_times)
 {
@@ -881,7 +922,7 @@ int ext2_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_
                 rc = ext2_write_owned(em, n->ino, at + in, 0, em->block_size - in,
                                       WRITE_KIND(READ_DATA));
                 /* After the zeros: who takes the list writes them. */
-                ext2_node_share(em, n, (uint32_t)(at >> BCACHE_BLOCK_SHIFT));
+                ext2_node_share(em, n, (uint32_t)(at >> em->cache_shift));
             }
         }
         if (rc == 0 && keep < 0xFFFFFFFFu) {
@@ -956,18 +997,18 @@ static uint32_t user_present(const uint8_t *src, uint32_t len)
 static int32_t piece_buffer(struct ext2_piece *p, uint64_t off, uint32_t head, uint32_t len,
                             uint32_t tail, int fresh)
 {
-    uint64_t blk = off >> BCACHE_BLOCK_SHIFT;
-    uint32_t in = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1), from = in, got;
-    int blank = fresh && head + len + tail == BCACHE_BLOCK_BYTES, rc;
+    uint32_t whole = p->em->cache_bytes, in = (uint32_t)off & (whole - 1), from = in, got;
+    uint64_t blk = off >> p->em->cache_shift;
+    int blank = fresh && head + len + tail == whole, rc;
     const uint8_t *src = p->src + p->done;
     struct bbuf *b;
 
-    if (!fresh && len == BCACHE_BLOCK_BYTES && !bcache_cached(p->em->dev, blk)) {
-        p->spare = p->spare ? p->spare : kmalloc(BCACHE_BLOCK_BYTES);
+    if (!fresh && len == whole && !bcache_cached(p->em->dev, blk)) {
+        p->spare = p->spare ? p->spare : kmalloc(whole);
         if (p->spare) {
             len -= (uint32_t)copy_from_buffer(p->spare, src, len, BUFFER_NOFAULT);
             src = p->spare;
-            blank = len == BCACHE_BLOCK_BYTES;
+            blank = len == whole;
         }
     }
     b = ext2_cache_get(p->em, blk, blank, &rc);
@@ -985,7 +1026,7 @@ static int32_t piece_buffer(struct ext2_piece *p, uint64_t off, uint32_t head, u
         k_memset(b->data + in + got, 0, len - got + tail);
     }
     if (fresh || got > 0) {
-        ext2_data_mark(p->em, b, from, in + (fresh ? len + tail : got) - from, p->n->ino);
+        ext2_data_mark(p->em, b, from, in + (fresh ? len + tail : got) - from, p->n->ino, fresh);
     }
     bcache_release(b);
     if (current_proc) {
@@ -1005,7 +1046,7 @@ static int piece_zero(struct ext2_piece *p, const struct ext2_run *run, uint64_t
 {
     uint64_t end = (run->phys + run->count) << p->em->block_shift;
     int rc = off < end ? ext2_write_owned(p->em, p->n->ino, off, 0, (uint32_t)(end - off),
-                                          WRITE_KIND(READ_DATA))
+                                          WRITE_KIND(READ_DATA) | WRITE_FRESH)
                        : 0;
 
     if (rc != 0) {
@@ -1034,7 +1075,7 @@ static int piece_run(struct ext2_piece *p, const struct ext2_run *run)
     left = left < p->len - p->done ? left : p->len - p->done;
     tail = fresh ? (0u - (in + left)) & (bs - 1) : 0;
     while (rc == 0 && left > 0) {
-        uint32_t take = BCACHE_BLOCK_BYTES - ((uint32_t)off & (BCACHE_BLOCK_BYTES - 1)) - head;
+        uint32_t whole = p->em->cache_bytes, take = whole - ((uint32_t)off & (whole - 1)) - head;
         int32_t got;
 
         take = take < left ? take : left;
@@ -1073,7 +1114,8 @@ static int piece_name(struct ext2_piece *p)
  * has the commit wait for the piece's data, and so has a block to be written
  * for the first time. With its last blocks a late piece that makes the file
  * longer may take some for the writes behind it (`ext2_ahead_most`). 0; 1 when
- * the handle has no room for one more change of the map; or -errno.
+ * the handle has no room for one more change of the map, or the tree's leaf has
+ * none for one more extent of a late piece (`fresh_fits`); or -errno.
  */
 static int piece_map(struct ext2_piece *p, uint32_t index, uint32_t most, struct ext2_run *run)
 {
@@ -1083,7 +1125,7 @@ static int piece_map(struct ext2_piece *p, uint32_t index, uint32_t most, struct
     if (rc != 0 || !(run->state & (EXT2_RUN_HOLE | EXT2_RUN_UNWRITTEN))) {
         return rc;
     }
-    rc = p->late ? 0 : piece_name(p);
+    rc = p->late ? ext4_extent_full(p->em, p->n, index, 1) : piece_name(p);
     if (rc == 0 && p->mapped) {
         rc = ext2_tx_more(p->em, EXT2_MAP_ROOM, 0);
     }
@@ -1218,13 +1260,13 @@ static void piece_fetch(struct ext2_mount *em, struct ext2_node *n, uint64_t at,
     uint64_t end = at + len;
     ext2_blk_t b;
 
-    if (((uint32_t)at & (BCACHE_BLOCK_BYTES - 1)) != 0 &&
+    if (((uint32_t)at & (em->cache_bytes - 1)) != 0 &&
         data_block(em, n, (uint32_t)(at >> em->block_shift), &b) == 0 && b != 0) {
-        ext2_volume_fetch(em, (b << em->block_shift) >> BCACHE_BLOCK_SHIFT);
+        ext2_volume_fetch(em, (b << em->block_shift) >> em->cache_shift);
     }
-    if (((uint32_t)end & (BCACHE_BLOCK_BYTES - 1)) != 0 && end < n->size &&
+    if (((uint32_t)end & (em->cache_bytes - 1)) != 0 && end < n->size &&
         data_block(em, n, (uint32_t)((end - 1) >> em->block_shift), &b) == 0 && b != 0) {
-        ext2_volume_fetch(em, (b << em->block_shift) >> BCACHE_BLOCK_SHIFT);
+        ext2_volume_fetch(em, (b << em->block_shift) >> em->cache_shift);
     }
 }
 
@@ -1332,6 +1374,23 @@ static int piece_refault(struct ext2_node *n, const uint8_t *src, uint32_t len)
     return rc == -EFAULT && first < len ? user_refault(n, src, first, 0) : rc;
 }
 
+/** Look for room for piece `p`, whose first block the volume has none for, with
+ * no handle open. The `first` time of a write that is what other files have
+ * ahead and what was freed since the last commit; after it, for a block that
+ * `fallocate` reserved, a tree that needs none (`ext4_extent_fill`). 0 to try
+ * the piece again, or -errno. */
+static int piece_room(const struct ext2_piece *p, int first)
+{
+    int rc;
+
+    if (first) {
+        (void)ext2_ahead_call(p->em);
+        return ext2_commit_all(p->em);
+    }
+    rc = ext4_extent_fill(p->em, p->n, (uint32_t)(p->at >> p->em->block_shift));
+    return rc == 1 ? 0 : rc == 0 ? -ENOSPC : rc;
+}
+
 /**
  * `ext2_file_write` on a volume with a journal, whose changes the batch must
  * not hold back: `count` bytes at `offset`, in pieces of EXT2_PIECE, each in a
@@ -1341,7 +1400,9 @@ static int piece_refault(struct ext2_node *n, const uint8_t *src, uint32_t len)
  * ENOSPC is met at the block that is not to be had, and the write ends short
  * there, as Linux's ext4 does; other files may have blocks ahead, and blocks
  * freed since the last commit are not given out before it, so the first time
- * those are called back, a commit is waited for and the piece tried again. The
+ * those are called back, a commit is waited for and the piece tried again. A
+ * write into blocks that `fallocate` reserved may lack one for the tree alone:
+ * then the extent they are in is filled first (`ext4_extent_fill`). The
  * blocks a file with an extent tree gets are told to the volume once their data
  * is on the disk (ext2_fresh.c). On a strict mount the bytes and the inode are
  * on the medium at the return. The bytes written, or -errno for none.
@@ -1390,16 +1451,13 @@ static int32_t write_logged(struct ext2_mount *em, struct ext2_node *n, const ui
                 break;
             }
             rc = rc == 1 ? 0 : rc;
-        } else if (got == -ENOSPC && commits++ == 0) {
-            (void)ext2_ahead_call(em);
-            rc = ext2_commit_all(em);
         } else {
-            rc = got;
+            rc = got == -ENOSPC ? piece_room(&p, commits++ == 0) : got;
         }
     }
     kfree(p.spare);
     if (done > 0 && ext2_em_strict(em)) {
-        rc = ext2_node_commit(em, n, 0);
+        rc = ext2_node_commit_strict(em, n);
         done = rc == 0 ? done : 0;
     }
     return done > 0 ? (int32_t)done : rc;
@@ -1431,16 +1489,30 @@ static int write_limits(struct ext2_mount *em, const struct ext2_node *n, uint32
     return 0;
 }
 
+/** Whether a write of `count` bytes to `n` at `offset`, on a volume without a
+ * journal, finds room to begin: 0 when the volume has the blocks for all of it,
+ * or else those for its first block; -ENOSPC; or the errors of
+ * `ext2_writeback_space`. The look at the whole makes the kept frees when the
+ * volume is that short (`ext2_blocks_fit`), before a block is refused. */
+static int write_begins(struct ext2_mount *em, struct ext2_node *n, uint64_t offset, uint32_t count)
+{
+    uint32_t first = em->block_size - ((uint32_t)offset & (em->block_size - 1));
+    int rc = ext2_writeback_space(em, n, offset, count);
+
+    return rc == -ENOSPC && first < count ? ext2_writeback_space(em, n, offset, first) : rc;
+}
+
 /**
- * The `write` of `vfs_ops`: `count` bytes from `buf` at `offset`, through
- * the file-write batch, under the node's lock, which the caller may hold
- * already.
+ * `ext2_file_write` of the `count` bytes at `in`, which its limits allow, on a
+ * volume without a journal: through the file-write batch.
  *
- * ENOSPC is decided first, for the whole write (`ext2_writeback_space`). An
- * overwrite inside the file's blocks or a contiguous append joins the batch
- * a block at a time; any other write drains the batch before it and after
- * each block. The batch drains too when its bytes, images or inodes run out,
- * and a piece that finds it full waits for one drain (`ext2_writeback_fit`).
+ * A write whose first block finds no room is ENOSPC with nothing changed
+ * (`write_begins`), and one that finds none for a later block ends short there,
+ * as Linux's `generic_perform_write` does (mm/filemap.c). An overwrite inside
+ * the file's blocks or a contiguous append joins the batch a block at a time;
+ * any other write drains the batch before it and after each block. The batch
+ * drains too when its bytes, images or inodes run out, and a piece that finds
+ * it full waits for one drain (`ext2_writeback_fit`).
  * A piece refused for a pending SIGKILL ends the write with the bytes
  * accepted, or -EINTR for none, as Linux's `generic_perform_write` checks
  * `fatal_signal_pending`, so that a killed writer does not wait out the
@@ -1462,37 +1534,20 @@ static int write_limits(struct ext2_mount *em, const struct ext2_node *n, uint32
  * the locks let go, and the rest of the write is decided again from there; when
  * the caller holds the file's lock, or another, which this cannot give back,
  * the write ends short at that page, 0 bytes for the first, and the caller
- * brings the page in (`user_refault`). A write that starts below the volume's
- * file limit and crosses it is clipped at the limit, and one that starts at or
- * past it is -EFBIG, as Linux's `generic_write_check_limits` does with
- * `s_maxbytes`. A fenced node (`n->fenced`) is -EIO, since the batch's drain
- * would store it. On a volume with a journal there is no batch, and
- * `write_logged` does all of this. Returns the bytes accepted, -EISDIR,
- * -EFBIG, -EIO, -EROFS, -ENOSPC, -EFAULT, -EINTR, or -errno. The caller holds
- * the node's lock, and no handle.
+ * brings the page in (`user_refault`). Returns as `ext2_file_write`.
  */
-int32_t ext2_file_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
-                        uint64_t offset)
+static int32_t write_batched(struct ext2_mount *em, struct ext2_node *n, const uint8_t *in,
+                             uint32_t count, uint64_t offset)
 {
-    struct ext2_mount *em = ext2_em_of(mnt);
-    struct ext2_node *n = handle;
-    const uint8_t *in = buf;
     uint32_t done = 0, pieces = 0;
-    int rc = write_limits(em, n, &count, offset), synchronous, refaults = 0;
+    int rc, synchronous, refaults = 0;
 
-    if (rc != 0 || count == 0) {
-        return rc;
-    }
-    ext2_assert_node_locked(n);
-    if (em->journal) {
-        return write_logged(em, n, in, count, offset);
-    }
 again:
     if (!ext2_admits(em)) {
         rc = -EROFS;
         goto out;
     }
-    rc = ext2_writeback_space(em, n, offset + done, count - done);
+    rc = write_begins(em, n, offset + done, count - done);
     if (rc != 0) {
         goto out;
     }
@@ -1544,6 +1599,36 @@ out:
     return done ? (int32_t)done : rc;
 }
 
+/**
+ * The `write` of `vfs_ops`: `count` bytes from `buf` at `offset`, through the
+ * file-write batch (`write_batched`) or, on a volume with a journal, which has
+ * none, through the cache (`write_logged`). A write that starts below the
+ * volume's file limit and crosses it is clipped at the limit, and one that
+ * starts at or past it is -EFBIG, as Linux's `generic_write_check_limits` does
+ * with `s_maxbytes`. A fenced node (`n->fenced`) is -EIO, since the batch's
+ * drain would store it, and so is a write on a strict mount to a file with
+ * data that the disk refused. Returns the bytes accepted, -EISDIR, -EFBIG,
+ * -EIO, -EROFS, -ENOSPC, -EFAULT, -EINTR, or -errno. The caller holds the
+ * node's lock, and no handle.
+ */
+int32_t ext2_file_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
+                        uint64_t offset)
+{
+    struct ext2_mount *em = ext2_em_of(mnt);
+    struct ext2_node *n = handle;
+    int32_t done = write_limits(em, n, &count, offset);
+
+    if (done != 0 || count == 0) {
+        return done;
+    }
+    ext2_assert_node_locked(n);
+    if (em->journal) {
+        return write_logged(em, n, buf, count, offset);
+    }
+    done = write_batched(em, n, buf, count, offset);
+    return done > 0 && ext2_em_strict(em) && ext2_refused_of(em, n->ino) ? -EIO : done;
+}
+
 /** `ext2_file_write` under the lock of node `handle`, which the caller may hold
  * already. */
 int32_t ext2_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
@@ -1578,13 +1663,14 @@ void ext2_uncache(struct vfs_mount *mnt, void *node, uint64_t offset, uint64_t l
         return;
     }
     ext2_node_lock(n);
-    end = len > n->size || offset > n->size - len ? n->size : offset + len;
+    end = data_end(em, n);
+    end = len > end || offset > end - len ? end : offset + len;
     for (at = offset & ~(uint64_t)(em->block_size - 1u); at < end; at += em->block_size) {
         if (data_block(em, n, (uint32_t)(at >> em->block_shift), &b) != 0) {
             break;
         }
         if (b != 0) {
-            bcache_forget(em->dev, (b << em->block_shift) >> BCACHE_BLOCK_SHIFT);
+            bcache_forget(em->dev, (b << em->block_shift) >> em->cache_shift);
         }
     }
     ext2_node_unlock(n);
@@ -1602,15 +1688,17 @@ uint64_t ext2_data_at(struct vfs_mount *mnt, void *node, uint64_t offset, uint64
 {
     struct ext2_mount *em = ext2_em_of(mnt);
     struct ext2_node *n = node;
-    uint64_t at = offset & ~(uint64_t)(em->block_size - 1u);
+    uint64_t at = offset & ~(uint64_t)(em->block_size - 1u), stop;
     struct ext2_run run;
 
     if ((n->mode & S_IFMT_) != S_IFREG_ || offset >= end) {
         return offset;
     }
     ext2_node_lock(n);
-    while (at < end) {
-        uint64_t left = ((end - 1) >> em->block_shift) - (at >> em->block_shift) + 1;
+    stop = ext2_size_limit(em, n);
+    stop = end < stop ? end : stop;
+    while (at < stop) {
+        uint64_t left = ((stop - 1) >> em->block_shift) - (at >> em->block_shift) + 1;
 
         if (ext2_map_find(em, n, (uint32_t)(at >> em->block_shift),
                           left < 0xFFFFFFFFu ? (uint32_t)left : 0xFFFFFFFFu, &run) != 0 ||
@@ -1620,7 +1708,7 @@ uint64_t ext2_data_at(struct vfs_mount *mnt, void *node, uint64_t offset, uint64
         at += (uint64_t)run.count << em->block_shift;
     }
     ext2_node_unlock(n);
-    return at < offset ? offset : at < end ? at : end;
+    return at < offset ? offset : at < stop ? at : end;
 }
 
 /* The walk of a file's map by `ext2_cachestat`, in the order of its blocks. A
@@ -1679,7 +1767,7 @@ static void cache_lost(struct ext2_cache_walk *walk, uint32_t index, uint32_t co
 static void cache_data(struct ext2_cache_walk *walk, ext2_blk_t block, uint32_t index)
 {
     struct ext2_mount *em = walk->em;
-    uint64_t key = (block << em->block_shift) >> BCACHE_BLOCK_SHIFT;
+    uint64_t key = (block << em->block_shift) >> em->cache_shift;
     int pending = ext2_writeback_has(em, (uint32_t)block);
     int state = pending ? pending : bcache_state(em->dev, key);
 
@@ -1700,17 +1788,18 @@ void ext2_cachestat(struct vfs_mount *mnt, void *node, uint64_t first, uint64_t 
     struct ext2_node *n = node;
     struct ext2_mount *em = ext2_em_of(mnt);
     struct ext2_cache_walk walk;
-    uint64_t index, end;
+    uint64_t index, end, size;
     uint32_t i;
     int rc = 0;
 
     ext2_node_lock(n);
-    if (n->size == 0 || first > (n->size - 1u) >> 12) {
+    size = data_end(em, n);
+    if (size == 0 || first > (size - 1u) >> 12) {
         ext2_node_unlock(n);
         return;
     }
-    if (last > (n->size - 1u) >> 12) {
-        last = (n->size - 1u) >> 12;
+    if (last > (size - 1u) >> 12) {
+        last = (size - 1u) >> 12;
     }
     k_memset(&walk, 0, sizeof(walk));
     walk.em = em;
@@ -1718,8 +1807,8 @@ void ext2_cachestat(struct vfs_mount *mnt, void *node, uint64_t first, uint64_t 
     walk.perpage = 4096u / em->block_size;
     index = first * walk.perpage;
     end = (last + 1u) * walk.perpage;
-    if (end > ((n->size - 1u) >> em->block_shift) + 1u) {
-        end = ((n->size - 1u) >> em->block_shift) + 1u;
+    if (end > ((size - 1u) >> em->block_shift) + 1u) {
+        end = ((size - 1u) >> em->block_shift) + 1u;
     }
     while (index < end && (rc == 0 || rc == -EAGAIN)) {
         uint32_t most = end - index < 0xFFFFFFFFu ? (uint32_t)(end - index) : 0xFFFFFFFFu;

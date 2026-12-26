@@ -9,6 +9,7 @@
     ../../../nix/apps/blender
     ../../../nix/apps/java
     ../../../nix/apps/prism/appimage.nix
+    ../../../nix/desktop/disk-notice
     ../../../nix/python
   ];
 

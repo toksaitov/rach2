@@ -1,6 +1,6 @@
 # Several writes on the disk at once
 
-The buffer cache had one write on the disk at a time and slept until it was answered. It now has up to six for the blocks that no order binds to one another: those of a volume with a journal, whose commits keep the order, and those of a replay ([vfs.Readme.md](../../rach2/sys/fs/vfs.Readme.md#a-device-with-a-journal)). A volume without a journal is written as before.
+The buffer cache had one write on the disk at a time and slept until it was answered. It now has up to six for the blocks that no order binds to one another: those of a volume with a journal, whose commits keep the order, and those of a replay ([vfs.Readme.md](../../rach2/sys/fs/vfs.Readme.md#a-device-with-a-journal)). A `sync` and an unmount of a volume without a journal have several out since 26 December, [below](#a-volume-without-a-journal).
 
 ## What it gains
 
@@ -36,9 +36,36 @@ A set has six writes, two fewer than a device's share of the request pool. The b
 
 The last is what the cache does: the copy gains, and the `fsync` pays nothing for it.
 
+## A volume without a journal
+
+There a block may have to follow another, so a `sync`, and an unmount with it, sent one request and waited for its answer before the next. Since 26 December a pass sends every block that waits for nothing at that time, up to six requests at once, and a block that must follow another goes once the disk has that one ([vfs.Readme.md](../../rach2/sys/fs/vfs.Readme.md#the-buffer-cache)). The unmount of ext2 with blocks of 4 KiB on a disk that answers each request after 5 ms, one guest for each number, on x86-64:
+
+| What the unmount has to write | Before | After | Linux |
+|---|---:|---:|---:|
+| 2,500 inodes with a new mode, each in a block of its own | 1,058 ms | 223 ms | 51 ms |
+| the same inodes, their files removed | 1,200 ms | 251 ms | 74 ms |
+| 200 new directories with 10 files each | 3,552 ms | 308 ms | 81 ms |
+| 60 new files of 8 blocks far apart, each with its pointer blocks | 4,901 ms | 909 ms | 151 ms |
+
+* On i686 they are 1,070, 1,218, 3,601 and 4,955 ms before, and 236, 265, 306 and 854 after. The tree of new directories goes out in 240 writes, where it took 657.
+* On a disk that answers at once the four take 27, 35, 35 and 108 ms, where they took 53, 116, 130 and 179.
+* `e2fsck -fn` found each volume clean.
+
+### Blocks of 1 and 2 KiB
+
+The cache kept every device in blocks of 4 KiB. A buffer of a volume with smaller ones held several of them, which the order of writes has to tell apart, so such a volume was written as one mounted with `sync`, each change out before the next. The mount now gives the cache the volume's own block (`bcache_set_block`), as Linux's does with `sb_set_blocksize`, and the volume is written back in the order of one with 4 KiB. On a disk that answers at once, one guest for each number, on x86-64:
+
+| | 1 KiB, before | 1 KiB, after | 1 KiB, Linux | 2 KiB, before | 2 KiB, after |
+|---|---:|---:|---:|---:|---:|
+| 1,000 files of 3,000 bytes made | 2,285 ms | 14 ms | 20 ms | 2,818 ms | 11 ms |
+| 64 MiB written | 565 ms | 241 ms | 63 ms | 475 ms | 138 ms |
+| the 1,000 files removed | 1,985 ms | 16 ms | 4 ms | 2,700 ms | 10 ms |
+
+The `sync`s behind them, which had nothing left to write, now take 2 to 24 ms. On i686 the three are 22, 265 and 17 ms with 1 KiB, where they were 2,857, 820 and 2,581, and 14, 152 and 12 with 2 KiB. A volume with a journal keeps the 4 KiB in the cache, since its journal keeps the order.
+
 ## What is left
 
-A commit writes its part of the log one request after the other, and reads and writes on a volume without a journal are as they were.
+A commit writes its part of the log one request after the other, and reads are as they were.
 
 ## The proof
 
@@ -48,7 +75,9 @@ A commit writes its part of the log one request after the other, and reads and w
 * **Cuts of the power,** with what was written between two flushes lost in part and in another order (`tests/system/ext4`), each sampled to about a minute: `runtime`, `full` and `again` on both types, `revoke` on ext3, `beside`, `ops`, `largest`, `held` and `writing` on ext4, `again` and `full` with blocks of 1 KiB, 300 to 600 cuts each; `runtime`, `full`, `again` and `beside` on i686, 200 each; and ten turns with Linux on each type with the plug pulled. With the final bound `runtime` on both types, and `full`, `again`, `beside` and `writing` on ext4, ran again.
 * **Requests that fail:** every kind of `fails` and each request of a mount, on both types, and on i686 on ext4.
 * **The lock checker's kernel** reported nothing in 14 of these loads.
-* **A volume without a journal:** the requests of `../94-big-lock/syncs/order.sh` on ext2 and FAT32 are the same, block for block, with the kernel before and the one after, and `ext2cut`'s `runtime`, `ops` and `saves` pass.
+* **A volume without a journal** kept its requests, block for block, in the change for the journal: those of `../94-big-lock/syncs/order.sh` on ext2 and FAT32 were the same with the kernel before and the one after.
+* **Its own several writes,** of 26 December: `bcache_order_hosttest.c` draws changes and the orders among them, has the disk answer in any order and keep what it answered in a cache of its own, and judges at the end of each write that all it must follow was on the medium when it was sent. `ext2cut` passes on x86-64 with every load it has, and on i686 with `tree`, `runtime`, `moves`, `saves`, `ops`, `renames` and `mapped`.
+* **Blocks of 1 and 2 KiB:** `bcache_hosttest.c` has the rows of the block's size. `ext2cut` has seven cases of its own for them, `ops-1k`, `ops-2k`, `closed-1k`, `commits-1k`, `again-1k`, `truncs-1k` and `mapped-1k`, which pass on x86-64, and with 1 KiB the ordinary loads `tree`, `runtime`, `locks`, `names`, `places`, `mix`, `moves`, `closed`, `ops`, `ops-moves` and `renames` pass too. On i686 `closed-1k`, `truncs-1k`, `mapped-1k`, `ops-1k`, and `tree`, `runtime`, `mix`, `names` and `ops` with 1 KiB pass.
 
 ## Running it
 

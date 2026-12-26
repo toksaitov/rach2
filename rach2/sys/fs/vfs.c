@@ -13,6 +13,7 @@
 #include "../arch/arch.h"
 #include "../klog.h"
 #include "../lib/kerrno.h"
+#include "../lib/kstd.h"
 #include "../lib/kstring.h"
 #include "../mm/pagecache.h"
 #include "../mm/paging.h"
@@ -2832,28 +2833,103 @@ static void cached_put(struct vfs_mount *mnt, void *node)
     mnt->type->ops->put(mount_base(mnt), node);
 }
 
-int vfs_dir_entry(struct vfs_mount *mnt, const void *node, uint64_t *dir_ino, char *leaf)
+/** `dir_entry` where the name cache has no name of the directory, on a type
+ * whose names it never keeps among others: the last name of the path that the
+ * type gives the directory, and its "..". A rename between the two may give
+ * the directory's new name with its old place, as Linux's `__fsnotify_parent`
+ * takes `d_parent` before the name. */
+static int asked_entry(struct vfs_mount *base, void *node, struct vfs_ref *dir, char *leaf)
 {
-    struct vfs_stat st;
-    void *dir;
-    int rc;
+    char *path = path_buf_get();
+    uint32_t end, from, i;
+    int rc = path ? base->type->ops->path(base, node, path, VFS_PATH_MAX) : -ENOMEM;
 
+    if (rc == 0) {
+        end = (uint32_t)k_strlen(path);
+        from = 0;
+        for (i = 0; i < end; i++) {
+            from = path[i] == '/' ? i + 1 : from;
+        }
+        if (end - from > VFS_NAME_MAX) {
+            rc = -ENAMETOOLONG;
+        } else {
+            k_memcpy(leaf, path + from, end - from + 1u);
+            rc = base->type->ops->lookup(base, node, "..", &dir->node);
+        }
+    }
+    path_buf_put(path);
+    return rc == 0 ? 0 : rc == -ENOENT ? 1 : -1;
+}
+
+static int dev_entry(struct vfs_mount *base, const void *node, struct vfs_ref *dir, char *leaf);
+
+/** The directory that the directory or the device `node` of `mnt` is in, held
+ * in `*dir`, and its name there in `leaf`: 0, or what `vfs_dir_entry`
+ * answers. */
+static int dir_entry(struct vfs_mount *mnt, void *node, struct vfs_ref *dir, char *leaf)
+{
+    dir->mnt = mnt;
     if (node == mount_base(mnt)->root) {
         return 1;
     }
     if (mnt->type == &vfs_tmpfs_type) {
-        return tmpfs_dir_entry(mount_base(mnt), node, dir_ino, leaf);
+        return tmpfs_dir_entry(mount_base(mnt), node, &dir->node, leaf);
     }
-    if (dcache_parent_of(mount_base(mnt), node, &dir, leaf, VFS_NAME_MAX + 1) < 0) {
-        return -1;
+    if (mnt->type == &vfs_devfs_type || mnt->type == &vfs_devpts_type) {
+        return dev_entry(mount_base(mnt), node, dir, leaf);
     }
-    rc = vfs_getattr(mnt, dir, &st);
-    cached_put(mnt, dir);
+    if (dcache_parent_of(mount_base(mnt), node, &dir->node, leaf, VFS_NAME_MAX + 1) >= 0) {
+        return 0;
+    }
+    return mnt->type->ops->path ? asked_entry(mount_base(mnt), node, dir, leaf) : -1;
+}
+
+int vfs_dir_entry(struct vfs_mount *mnt, void *node, uint64_t *dir_ino, char *leaf)
+{
+    struct vfs_ref dir;
+    int rc = dir_entry(mnt, node, &dir, leaf);
+
+    if (rc == 0) {
+        rc = vfs_node_ino(mnt, dir.node, dir_ino) == 0 ? 0 : -1;
+        vfs_ref_put(&dir);
+    }
+    return rc;
+}
+
+/** The entry's changes are noted before the record is made, which is refused
+ * when one is under way or came between, since it might take the record for
+ * that of the entry it replaced. A change that begins later finds the record on
+ * its list, and one that ended before the note shows in the second look. */
+int vfs_dir_name(struct vfs_mount *mnt, void *node, struct vfs_name **out)
+{
+    char leaf[VFS_NAME_MAX + 1];
+    struct walk_seen seen;
+    struct vfs_ref dir;
+    int noted, rc;
+
+    *out = NULL;
+    rc = dir_entry(mnt, node, &dir, leaf);
     if (rc != 0) {
-        return -1;
+        return rc;
     }
-    *dir_ino = st.ino;
-    return 0;
+    (void)walk_seen_begin(&seen, NULL);
+    noted = walk_cacheable(mount_base(mnt)) ? dcache_seen(&seen, mount_base(mnt), dir.node, leaf)
+                                            : walk_seen_others(&seen);
+    rc = noted ? vfs_name_capture_at(&dir, leaf, &seen, out) : -EAGAIN;
+    vfs_ref_put(&dir);
+    if (rc != 0 || !*out) {
+        return rc == -EAGAIN ? rc : -1;
+    }
+    rc = dir_entry(mnt, node, &dir, leaf);
+    if (rc == 0) {
+        rc = vfs_name_is(*out, &dir, leaf) ? 0 : -EAGAIN;
+        vfs_ref_put(&dir);
+    }
+    if (rc != 0) {
+        vfs_name_put(*out);
+        *out = NULL;
+    }
+    return rc;
 }
 
 /** Enter `mnt` and hold `node` on it for a cached walk, into `cur`, when the
@@ -3742,7 +3818,8 @@ static int walk_follow(struct walk *w, void *found, const struct vfs_stat *st, c
  * a link, a regular file, FIFO, socket or device node, whose descriptor
  * rebuilds its path from the entry, as an O_PATH one that a bind names through
  * /proc/self/fd does, and the attributes of the directory. A directory has its
- * own path (`vfs_node_path`), and a link is followed past or names no file. A
+ * own path (`vfs_node_path`), and the entry of a link, which is the path's end
+ * only for a walk that follows none there, is for VFS_WALK_LINK alone. A
  * walk that never goes in WALK_BIG keeps none of a type of tables, whose open
  * files have none, and of a file O_CREAT
  * opens in a sticky directory it notes that directory's mode and owner. The
@@ -3763,7 +3840,8 @@ static int walk_keep_last(struct walk *w, void *found, const char *leaf, const s
         rc = walk_attrs(mnt, found, &own);
         st = &own;
     }
-    entry = entry && rc == 0 && !VFS_IS_DIR(st->mode) && (st->mode & VFS_S_IFMT) != VFS_S_IFLNK;
+    entry = entry && rc == 0 && !VFS_IS_DIR(st->mode) &&
+            ((st->mode & VFS_S_IFMT) != VFS_S_IFLNK || (w->flags & VFS_WALK_LINK));
     if (entry && w->cached) {
         entry = !walk_by_table(mnt);
     }
@@ -4971,7 +5049,7 @@ static __inline__ int resolve_once(struct walk *w, const struct vfs_ref *start, 
 
     if (!path || !vfs_root_mounted() || (!start && path_buf_start(path, &held, &rest) != 0) ||
         (flags & ~(VFS_WALK_NOFOLLOW | VFS_WALK_REAL_IDS | VFS_WALK_CREATE | VFS_WALK_TABLES |
-                   VFS_WALK_GONE)) ||
+                   VFS_WALK_GONE | VFS_WALK_LINK)) ||
         (current_proc && current_proc->walk_replay)) {
         return VFS_CACHED_MISS;
     }
@@ -5523,9 +5601,12 @@ int32_t vfs_append(struct vfs_mount *mnt, void *handle, const struct kernel_iove
     return n;
 }
 
+static int ino_err_lost_take(struct vfs_mount *base, uint64_t ino);
+
 int vfs_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_times)
 {
     struct filecache_was was;
+    struct vfs_stat st;
     int rc;
 
     walk_gate(WALK_GATE_EFFECT);
@@ -5542,6 +5623,10 @@ int vfs_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_t
     rc = mnt->type->ops->truncate(mount_base(mnt), handle, size, stamp_times);
     filecache_changed(mnt, handle_node(mnt, handle), &was, size < was.size ? size : was.size,
                       ~(uint64_t)0);
+    if (rc == 0 && size == 0 && mount_base(mnt)->ino_errs &&
+        vfs_getattr(mnt, handle_node(mnt, handle), &st) == 0) {
+        (void)ino_err_lost_take(mount_base(mnt), st.ino); /* a new copy begins */
+    }
     return rc;
 }
 
@@ -5671,7 +5756,11 @@ struct vfs_ino_err {
     struct vfs_ino_err *next;
     uint64_t ino;
     uint32_t seq; /* as `wb_err` */
+    int lost;     /* no close since the error has counted it for a removal on
+                   * another volume (`vfs_given`), nor was the file emptied */
 };
+
+static void given_lose(struct vfs_mount *base, int known);
 
 /** The sequence of the file `ino` of the base mount `base`, or NULL. The
  * caller holds `wb_err_lock`. */
@@ -5694,6 +5783,7 @@ void vfs_ino_err_set(struct vfs_mount *mnt, uint64_t ino, int rc)
     struct vfs_mount *base = mount_base(mnt);
     struct vfs_ino_err *spare = NULL, *e;
     uint32_t flags;
+    int known;
 
     if (rc >= 0 || -rc > (int)WB_ERR_MASK) {
         rc = -EIO;
@@ -5713,10 +5803,37 @@ void vfs_ino_err_set(struct vfs_mount *mnt, uint64_t ino, int rc)
         e = spare;
         spare = NULL;
     }
+    known = e != NULL;
+    if (known) {
+        e->lost = 1;
+    }
     wb_err_record(e ? &e->seq : &base->wb_err, rc);
     wb_err_record(&base->sb_wb_err, rc);
     spin_unlock_irqrestore(&wb_err_lock, flags);
     kfree(spare);
+    given_lose(base, known);
+}
+
+/** Whether the file `ino` of the base mount `base` has an error that no close
+ * has counted yet (`lost`), which then has. The lock is taken only on a file
+ * system that has had an error in some file. */
+static int ino_err_lost_take(struct vfs_mount *base, uint64_t ino)
+{
+    struct vfs_ino_err *e;
+    uint32_t flags;
+    int lost;
+
+    if (!*(struct vfs_ino_err *const volatile *)&base->ino_errs) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&wb_err_lock);
+    e = ino_err_find(base, ino);
+    lost = e && e->lost;
+    if (lost) {
+        e->lost = 0;
+    }
+    spin_unlock_irqrestore(&wb_err_lock, flags);
+    return lost;
 }
 
 /** The lock is taken only on a file system that has had an error in some
@@ -5858,6 +5975,21 @@ int vfs_fdatasync(struct vfs_mount *mnt, void *handle, uint32_t *seen)
         return -EIO;
     }
     return sync_handle(mnt, handle, ops->fdatasync ? ops->fdatasync : ops->fsync, seen);
+}
+
+int vfs_write_data(struct vfs_mount *mnt, void *handle)
+{
+    const struct vfs_ops *ops = mnt->type->ops;
+    int (*op)(struct vfs_mount *mnt, void *handle);
+
+    if (vfs_mount_gone(mnt)) {
+        return -EIO;
+    }
+    op = ops->write_data ? ops->write_data : ops->fdatasync ? ops->fdatasync : ops->fsync;
+    if (op) {
+        return op(mount_base(mnt), handle);
+    }
+    return mnt->dev ? bcache_sync_unflushed(mnt->dev) : 0;
 }
 
 void vfs_mount_flags_set(struct vfs_mount *m, uint32_t mask, uint32_t flags)
@@ -6105,7 +6237,21 @@ static uint32_t given_bit(void)
     return current_proc ? 1u << (current_proc->sid % 32u) : 1u;
 }
 
-void vfs_given(struct vfs_mount *mnt)
+/** Have the next removal on another volume by each session that gave files to
+ * `base` fail, or by any session when the file that lost bytes has no record
+ * (`known` 0) for its close to find. */
+static void given_lose(struct vfs_mount *base, int known)
+{
+    uint32_t flags = spin_lock_irqsave(&given_lock);
+
+    base->given_lost |= known ? base->given_by : ~0u;
+    spin_unlock_irqrestore(&given_lock, flags);
+}
+
+/* The session is noted before the look at the file's record, and the error of a
+ * file is in its record before the look at the sessions (`vfs_ino_err_set`), so
+ * that of a close and an error at once one finds the other. */
+void vfs_given(struct vfs_mount *mnt, uint64_t ino)
 {
     uint32_t bit = given_bit();
     uint32_t flags = spin_lock_irqsave(&given_lock);
@@ -6113,13 +6259,20 @@ void vfs_given(struct vfs_mount *mnt)
     mnt->given_by |= bit;
     mnt->given_new |= bit;
     spin_unlock_irqrestore(&given_lock, flags);
+    if (ino_err_lost_take(mnt, ino)) {
+        flags = spin_lock_irqsave(&given_lock);
+        mnt->given_lost |= bit;
+        spin_unlock_irqrestore(&given_lock, flags);
+    }
 }
 
 /** Whether `m`, a record of the table or NULL, is the base mount of another
  * volume than that of `base`, to which the session of `bit` gave files. */
 static int given_other(const struct vfs_mount *m, const struct vfs_mount *base, uint32_t bit)
 {
-    return m && m != base && !m->bind_of && (*(const volatile uint32_t *)&m->given_by & bit) != 0;
+    const volatile struct vfs_mount *v = m;
+
+    return m && m != base && !m->bind_of && ((v->given_by | v->given_lost) & bit) != 0;
 }
 
 int vfs_removal_waits(struct vfs_mount *mnt, void *dir, void *node, const char *name)
@@ -6169,7 +6322,7 @@ static int given_idle(void *arg)
 static int given_begin(struct vfs_mount *m, uint32_t bit)
 {
     uint32_t flags = spin_lock_irqsave(&given_lock);
-    int rc = m->giving ? -EAGAIN : (m->given_by & bit) != 0;
+    int rc = m->giving ? -EAGAIN : ((m->given_by | m->given_lost) & bit) != 0;
 
     if (rc == 1) {
         m->giving = 1;
@@ -6182,8 +6335,10 @@ static int given_begin(struct vfs_mount *m, uint32_t bit)
 /** Put on the medium what was given to `m`, which the caller has entered, for
  * a removal of the session `bit`. The sessions that gave nothing since the
  * write began are let go; after a failure only the caller's own, so that each
- * other one is told by a write of its own. One thread writes at a time, and the
- * others wait for its end and look again. Sleeps. */
+ * other one is told by a write of its own. A file that lost bytes, now or
+ * before, fails one call of each session it may be of (`given_lost`). One
+ * thread writes at a time, and the others wait for its end and look again.
+ * Sleeps. */
 static int given_write(struct vfs_mount *m, uint32_t bit)
 {
     uint32_t flags;
@@ -6198,6 +6353,8 @@ static int given_write(struct vfs_mount *m, uint32_t bit)
     rc = vfs_mount_gone(m) || !m->type->ops->give ? -EIO : m->type->ops->give(m);
     flags = spin_lock_irqsave(&given_lock);
     m->given_by &= m->given_new | (rc == 0 ? 0 : ~bit);
+    rc = rc == 0 && (m->given_lost & bit) != 0 ? -EIO : rc;
+    m->given_lost &= ~bit;
     m->giving = 0;
     spin_unlock_irqrestore(&given_lock, flags);
     wq_wake_all(&given_wq);
@@ -6310,6 +6467,21 @@ int vfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
     return mnt->type->ops->getattr(mount_base(mnt), node, st);
 }
 
+int vfs_node_ino(struct vfs_mount *mnt, void *node, uint64_t *ino)
+{
+    struct vfs_stat st;
+    int rc;
+
+    if (mnt->type->ops->known_ino) {
+        return mnt->type->ops->known_ino(node, ino);
+    }
+    rc = vfs_getattr(mnt, node, &st);
+    if (rc == 0) {
+        *ino = st.ino;
+    }
+    return rc;
+}
+
 /* The attributes the wrappers read for inotify and for the inode flags.
  * Those inotify reports are read only while a watch exists
  * (`inotify_watches`). */
@@ -6322,20 +6494,58 @@ static int watched_node(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
                                                                                               : -1;
 }
 
-/** The attributes of the entry `name` of `dir`, into `st`; 0, or -1 when
- * there is none. */
-static int watched_entry(struct vfs_mount *mnt, void *dir, const char *name, struct vfs_stat *st)
+int vfs_numbers_move(const struct vfs_mount *m)
+{
+    return m->type == &vfs_vfat_type || m->type == &vfs_exfat_type ||
+           m->type == &vfs_krffs_volume_type || m->type == &vfs_krffs_type;
+}
+
+/**
+ * The attributes of the entry `name` of `dir`, into `st`; 0, or -1 when there
+ * is none. With `held` not NULL, the entry's node is left there, held until
+ * `watched_put`, or NULL without one.
+ */
+static int watched_entry(struct vfs_mount *mnt, void *dir, const char *name, struct vfs_stat *st,
+                         void **held)
 {
     void *found;
     int rc;
 
+    if (held) {
+        *held = NULL;
+    }
     if (!mnt->type->ops->lookup ||
         mnt->type->ops->lookup(mount_base(mnt), dir, name, &found) != 0) {
         return -1;
     }
     rc = watched_node(mnt, found, st);
-    node_put(mnt, found);
+    if (rc == 0 && held) {
+        *held = found;
+    } else {
+        node_put(mnt, found);
+    }
     return rc;
+}
+
+/** Read the number that the node `held` has after the change of its name into
+ * `st->ino`, where that may be another (`vfs_numbers_move`); nothing for NULL
+ * (`watched_entry`). */
+static void watched_again(struct vfs_mount *mnt, void *held, struct vfs_stat *st)
+{
+    struct vfs_stat now;
+
+    if (held && vfs_numbers_move(mnt) && watched_node(mnt, held, &now) == 0) {
+        st->ino = now.ino;
+    }
+}
+
+/** Give back the node `held`, or NULL, that `watched_entry` left, once inotify
+ * was told: with the last hold on a removed file its watches end. */
+static void watched_put(struct vfs_mount *mnt, void *held)
+{
+    if (held) {
+        node_put(mnt, held);
+    }
 }
 
 /** The immutable and append-only flags among the attributes `st`, 0 for a type
@@ -6379,7 +6589,7 @@ static uint32_t guard_entry(struct vfs_mount *mnt, void *dir, const char *name)
         rcu_read_unlock();
     }
     if (rc == -EAGAIN) {
-        rc = watched_entry(mnt, dir, name, &st);
+        rc = watched_entry(mnt, dir, name, &st, NULL);
     }
     return rc == 0 ? guard_flags(&st) : 0u;
 }
@@ -6401,25 +6611,29 @@ static void watch_made(struct vfs_mount *mnt, void *dir, const char *name, uint3
     }
 }
 
-/**
- * Tell inotify that the entry `name` of the directory `dir_ino` is gone,
- * and `was` is what it named: a file's links changed, as Linux reports with
- * IN_ATTRIB, and a directory, or a file with no link left, is gone itself.
- * Linux reports that of a file at its last close; here it is at its last
- * link's removal.
- */
-static void watch_removed(struct vfs_mount *mnt, uint64_t dir_ino, const char *name,
-                          const struct vfs_stat *was)
+void vfs_name_unused(struct vfs_mount *mnt, void *node, const struct vfs_name *name)
 {
-    uint32_t isdir = watched_isdir(was);
+    struct vfs_stat st;
 
-    if (!isdir) {
-        inotify_file(mnt, was->ino, IN_ATTRIB);
+    if (watched_node(mnt, node, &st) == 0 && st.nlink == 0 && fd_node_named(mnt, node, name)) {
+        inotify_gone(mnt, st.ino);
+    }
+}
+
+/**
+ * Tell inotify that the entry `name` of the directory `dir_ino`, a
+ * directory's when `isdir` is IN_ISDIR and else 0, is gone, once the removal's
+ * last hold on what it named, `child` or NULL, is let go of: the watches of a
+ * directory, or of a file with no link left, end with its last hold, at the
+ * last close when it is open (`inotify_gone`).
+ */
+static void watch_removed(struct vfs_mount *mnt, uint64_t dir_ino, const char *name, uint32_t isdir,
+                          struct vfs_ref *child)
+{
+    if (child) {
+        vfs_child_unlock(child);
     }
     inotify_child(mnt, dir_ino, name, IN_DELETE | isdir, 0);
-    if (isdir || was->nlink <= 1) {
-        inotify_gone(mnt, was->ino);
-    }
 }
 
 uint32_t vfs_setattr_events(int what)
@@ -6442,9 +6656,8 @@ uint32_t vfs_setattr_events(int what)
     return mask;
 }
 
-int vfs_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st)
+int vfs_setattr_untold(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st)
 {
-    struct vfs_stat now;
     int rc;
 
     walk_gate(WALK_GATE_EFFECT);
@@ -6464,11 +6677,18 @@ int vfs_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_st
     if (what & VFS_SET_SIZE) {
         filecache_forget(mnt, node);
     }
+    return rc;
+}
+
+int vfs_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st)
+{
+    int rc = vfs_setattr_untold(mnt, node, what, st);
+
     if (rc == 0 && inotify_watches) {
         uint32_t events = vfs_setattr_events(what);
 
-        if (events && watched_node(mnt, node, &now) == 0) {
-            inotify_file(mnt, now.ino, events);
+        if (events) {
+            inotify_node(mnt, node, events);
         }
     }
     return rc;
@@ -6757,11 +6977,16 @@ uint64_t vfs_data_at(struct vfs_mount *mnt, void *handle, uint64_t offset, uint6
     return mnt->type->ops->data_at(mount_base(mnt), handle, offset, end);
 }
 
-/** The body of `vfs_unlink_name`, inside `change_begin`. */
-static int unlink_change(struct vfs_mount *mnt, void *dir, const char *name, int missing)
+/** The body of `vfs_unlink_name`, inside `change_begin`. A file's links have
+ * changed, which Linux reports to its watches with IN_ATTRIB, before the
+ * directory hears of the removal. */
+static int unlink_change(struct vfs_mount *mnt, void *dir, const char *name, int missing,
+                         struct vfs_ref *child)
 {
     struct vfs_stat was, parent;
+    void *held = NULL;
     int watched;
+    int users = 0;
     int rc;
 
     if (!mnt->type->ops->unlink) {
@@ -6773,7 +6998,8 @@ static int unlink_change(struct vfs_mount *mnt, void *dir, const char *name, int
     if (missing && mnt->type->ops->unlink_absent) {
         return mnt->type->ops->unlink_absent(mount_base(mnt));
     }
-    watched = !missing && inotify_watches && watched_entry(mnt, dir, name, &was) == 0 &&
+    watched = !missing && inotify_mount_watched(mnt) &&
+              watched_entry(mnt, dir, name, &was, &held) == 0 &&
               watched_node(mnt, dir, &parent) == 0;
     name_begin(mnt, dir, name, 1);
     names_begin(mnt, 1, WALK_COUNTED);
@@ -6783,24 +7009,34 @@ static int unlink_change(struct vfs_mount *mnt, void *dir, const char *name, int
     names_begin(mnt, 0, WALK_COUNTED);
     name_left(mnt, dir, name, NULL, rc == 0);
     if (rc == 0) {
-        vfs_name_unlink(mnt, dir, name);
+        users = vfs_name_unlink(mnt, dir, name);
     }
     name_end(mnt, dir, name);
     names_end(mnt, WALK_COUNTED);
-    if (rc == 0 && watched) {
-        watch_removed(mnt, parent.ino, name, &was);
+    watched = watched && rc == 0;
+    if (watched) {
+        watched_again(mnt, held, &was);
+        inotify_file(mnt, was.ino, IN_ATTRIB);
+        if (users == 0) {
+            vfs_name_unused(mnt, held, NULL);
+        }
+    }
+    watched_put(mnt, held);
+    if (watched) {
+        watch_removed(mnt, parent.ino, name, 0, child);
     }
     return rc;
 }
 
-int vfs_unlink_name(struct vfs_mount *mnt, void *dir, const char *name, int missing)
+int vfs_unlink_name(struct vfs_mount *mnt, void *dir, const char *name, int missing,
+                    struct vfs_ref *child)
 {
     int rc;
 
     walk_gate(WALK_GATE_EFFECT);
     rc = change_begin(mnt);
     if (rc == 0) {
-        rc = unlink_change(mnt, dir, name, missing);
+        rc = unlink_change(mnt, dir, name, missing, child);
         fd_mount_write_end(mnt);
     }
     return rc;
@@ -6842,7 +7078,7 @@ int vfs_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode)
 }
 
 /** The body of `vfs_rmdir`, inside `change_begin`. */
-static int rmdir_change(struct vfs_mount *mnt, void *dir, const char *name)
+static int rmdir_change(struct vfs_mount *mnt, void *dir, const char *name, struct vfs_ref *child)
 {
     struct vfs_stat was, parent;
     void *victim;
@@ -6855,7 +7091,7 @@ static int rmdir_change(struct vfs_mount *mnt, void *dir, const char *name)
     if (guard_node(mnt, dir) || guard_entry(mnt, dir, name)) {
         return -EPERM; /* may_delete's rule */
     }
-    watched = inotify_watches && watched_entry(mnt, dir, name, &was) == 0 &&
+    watched = inotify_mount_watched(mnt) && watched_entry(mnt, dir, name, &was, NULL) == 0 &&
               watched_node(mnt, dir, &parent) == 0;
     name_begin(mnt, dir, name, 1);
     names_begin(mnt, 1, WALK_COUNTED);
@@ -6865,22 +7101,25 @@ static int rmdir_change(struct vfs_mount *mnt, void *dir, const char *name)
     names_begin(mnt, 0, WALK_COUNTED);
     name_left(mnt, dir, name, NULL, rc == 0);
     dcache_forget_dir(mount_base(mnt), victim);
+    if (rc == 0) {
+        vfs_name_unlink(mnt, dir, name);
+    }
     name_end(mnt, dir, name);
     names_end(mnt, WALK_COUNTED);
     if (rc == 0 && watched) {
-        watch_removed(mnt, parent.ino, name, &was);
+        watch_removed(mnt, parent.ino, name, IN_ISDIR, child);
     }
     return rc;
 }
 
-int vfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
+int vfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name, struct vfs_ref *child)
 {
     int rc;
 
     walk_gate(WALK_GATE_EFFECT);
     rc = change_begin(mnt);
     if (rc == 0) {
-        rc = rmdir_change(mnt, dir, name);
+        rc = rmdir_change(mnt, dir, name, child);
         fd_mount_write_end(mnt);
     }
     return rc;
@@ -6901,7 +7140,7 @@ static int rename_guarded(struct vfs_mount *mnt, void *olddir, const char *oldna
     if (guard_node(mnt, olddir) || guard_entry(mnt, olddir, oldname) || (to & VFS_FL_IMMUTABLE)) {
         return 1;
     }
-    if (watched_entry(mnt, newdir, newname, &st) != 0) {
+    if (watched_entry(mnt, newdir, newname, &st, NULL) != 0) {
         return 0;
     }
     return (to & VFS_FL_APPEND) || guard_entry(mnt, newdir, newname);
@@ -7172,9 +7411,9 @@ static struct vfs_rename_hold *rename_moves_dir(const struct vfs_ref *opar, cons
     if (!places_on(mount_base(mnt))) {
         return NULL;
     }
-    moves = watched_entry(mnt, opar->node, oldname, &st) == 0 && watched_isdir(&st);
+    moves = watched_entry(mnt, opar->node, oldname, &st, NULL) == 0 && watched_isdir(&st);
     if (!moves && swap) {
-        moves = watched_entry(mnt, npar->node, newname, &st) == 0 && watched_isdir(&st);
+        moves = watched_entry(mnt, npar->node, newname, &st, NULL) == 0 && watched_isdir(&st);
     }
     return moves ? h : NULL;
 }
@@ -7243,6 +7482,67 @@ int vfs_renames_flags(const struct vfs_mount *mnt)
     return mnt->type->ops->rename_flags && vfs_mount_base(mnt)->sb_renames != VFS_RENAMES_PLAIN;
 }
 
+/* What a rename is to tell inotify, as `rename_watched` found it. */
+struct rename_watch {
+    int told;                  /* it changes a name, and a watch exists */
+    int had_target;            /* the new name has a file, which is replaced or swapped */
+    struct vfs_stat moved, to; /* the file of the old name, and the new directory */
+    struct vfs_stat replaced, from;
+    void *held[2]; /* the nodes of `moved` and `replaced` (`watched_entry`), or NULL */
+};
+
+/** Find in `w`, before the rename of `oldname` in `opar` to `newname` in
+ * `npar`, what `rename_told` then reports: nothing with no watch, and nothing
+ * when both names are one file's, whose rename changes nothing. */
+static void rename_watched(const struct vfs_ref *opar, const char *oldname,
+                           const struct vfs_ref *npar, const char *newname, struct rename_watch *w)
+{
+    struct vfs_mount *mnt = opar->mnt;
+
+    w->held[0] = w->held[1] = NULL;
+    w->had_target = 0;
+    w->told = inotify_mount_watched(mnt) &&
+              watched_entry(mnt, opar->node, oldname, &w->moved, &w->held[0]) == 0 &&
+              watched_node(mnt, opar->node, &w->from) == 0 &&
+              watched_node(mnt, npar->node, &w->to) == 0;
+    if (w->told) {
+        w->had_target = watched_entry(mnt, npar->node, newname, &w->replaced, &w->held[1]) == 0;
+        w->told = !w->had_target || w->replaced.ino != w->moved.ino;
+    }
+}
+
+/** Tell inotify of the rename that `w` was found for, an exchange with `swap`,
+ * which was made, each file by the number it has now, in the order of Linux's
+ * `fsnotify_move`. The watches of a replaced file end as a removed one's do
+ * (`unlink_change`), `users` being the records of its name; where the file
+ * moved took its number, they have heard and ended already
+ * (`krffs_node_ino`). */
+static void rename_told(struct vfs_mount *mnt, const char *oldname, const char *newname, int swap,
+                        int users, struct rename_watch *w)
+{
+    uint32_t cookie = inotify_cookie();
+    uint32_t isdir = watched_isdir(&w->moved);
+
+    watched_again(mnt, w->held[0], &w->moved);
+    watched_again(mnt, w->held[1], &w->replaced);
+    inotify_child(mnt, w->from.ino, oldname, IN_MOVED_FROM | isdir, cookie);
+    inotify_child(mnt, w->to.ino, newname, IN_MOVED_TO | isdir, cookie);
+    if (w->had_target && !swap && w->replaced.ino != w->moved.ino) {
+        inotify_file(mnt, w->replaced.ino, IN_ATTRIB);
+    }
+    inotify_file(mnt, w->moved.ino, IN_MOVE_SELF);
+    if (w->held[1] && !swap && users == 0) {
+        vfs_name_unused(mnt, w->held[1], NULL);
+    }
+    if (w->had_target && swap) {
+        cookie = inotify_cookie();
+        isdir = watched_isdir(&w->replaced);
+        inotify_child(mnt, w->to.ino, newname, IN_MOVED_FROM | isdir, cookie);
+        inotify_child(mnt, w->from.ino, oldname, IN_MOVED_TO | isdir, cookie);
+        inotify_file(mnt, w->replaced.ino, IN_MOVE_SELF);
+    }
+}
+
 /**
  * The rename of `vfs_rename` and `vfs_rename_flags`, inside `change_begin`:
  * with `flags` 0 the type's `rename`, and otherwise its `rename_flags`, which
@@ -7252,7 +7552,9 @@ int vfs_renames_flags(const struct vfs_mount *mnt)
  * replaced: both names keep their entries in the name cache's eyes and the
  * records of open files swap names (`vfs_name_exchange`), and inotify is told
  * of two moves, each with its own cookie, as Linux's `vfs_rename` calls
- * `fsnotify_move` once for each name (fs/namei.c in 6.12). The whiteout of
+ * `fsnotify_move` once for each name (fs/namei.c in 6.12). A rename to another
+ * name of the same file, or to the name itself, changes nothing and is told to
+ * nobody, as Linux's returns before it tells anyone. The whiteout of
  * VFS_RENAME_WHITEOUT is told of no creation, as Linux's tmpfs makes it
  * without one.
  */
@@ -7262,11 +7564,12 @@ static int rename_change(const struct vfs_ref *opar, const char *oldname,
 {
     struct vfs_mount *mnt = opar->mnt;
     void *olddir = opar->node, *newdir = npar->node;
-    struct vfs_stat moved, replaced, from, to;
-    int watched, had_target = 0, same;
+    struct rename_watch watch;
+    int same;
     int swap = (flags & VFS_RENAME_EXCHANGE) != 0;
     struct vfs_rename_hold *moves;
     void *victim;
+    int users = 0;
     int rc;
 
     if (!mnt->type->ops->rename) {
@@ -7278,12 +7581,7 @@ static int rename_change(const struct vfs_ref *opar, const char *oldname,
     if (flags && !vfs_renames_flags(mnt)) {
         return -EINVAL;
     }
-    watched = inotify_watches && watched_entry(mnt, olddir, oldname, &moved) == 0 &&
-              watched_node(mnt, olddir, &from) == 0 && watched_node(mnt, newdir, &to) == 0;
-    if (watched) {
-        had_target =
-            watched_entry(mnt, newdir, newname, &replaced) == 0 && replaced.ino != moved.ino;
-    }
+    rename_watched(opar, oldname, npar, newname, &watch);
     moves = rename_moves_dir(opar, oldname, npar, newname, swap, h);
     name_begin(mnt, olddir, oldname, 1);
     name_begin(mnt, newdir, newname, 1);
@@ -7304,35 +7602,18 @@ static int rename_change(const struct vfs_ref *opar, const char *oldname,
         if (swap) {
             vfs_name_exchange(mnt, olddir, oldname, newdir, newname);
         } else {
-            vfs_name_rename(mnt, olddir, oldname, newdir, newname);
+            users = vfs_name_rename(mnt, olddir, oldname, newdir, newname);
         }
         rename_note(opar, oldname, npar, newname, swap, moves);
     }
     name_end(mnt, newdir, newname);
     name_end(mnt, olddir, oldname);
     names_end(mnt, WALK_RENAME);
-    if (rc == 0 && watched) {
-        uint32_t cookie = inotify_cookie();
-        uint32_t isdir = watched_isdir(&moved);
-
-        inotify_child(mnt, from.ino, oldname, IN_MOVED_FROM | isdir, cookie);
-        inotify_child(mnt, to.ino, newname, IN_MOVED_TO | isdir, cookie);
-        inotify_file(mnt, moved.ino, IN_MOVE_SELF);
-        if (had_target && swap) {
-            cookie = inotify_cookie();
-            isdir = watched_isdir(&replaced);
-            inotify_child(mnt, to.ino, newname, IN_MOVED_FROM | isdir, cookie);
-            inotify_child(mnt, from.ino, oldname, IN_MOVED_TO | isdir, cookie);
-            inotify_file(mnt, replaced.ino, IN_MOVE_SELF);
-        } else if (had_target) {
-            if (!watched_isdir(&replaced)) {
-                inotify_file(mnt, replaced.ino, IN_ATTRIB);
-            }
-            if (watched_isdir(&replaced) || replaced.nlink <= 1) {
-                inotify_gone(mnt, replaced.ino);
-            }
-        }
+    if (rc == 0 && watch.told) {
+        rename_told(mnt, oldname, newname, swap, users, &watch);
     }
+    watched_put(mnt, watch.held[0]);
+    watched_put(mnt, watch.held[1]);
     return rc;
 }
 
@@ -8172,6 +8453,36 @@ static int synth_lookup_rest(struct vfs_mount *mnt, const char *rest, uint32_t l
     tail.end = rest + len;
     tail.use_real = use_real;
     return synth_rest(mnt, prefix, &tail, node, left);
+}
+
+/** `dir_entry` for a device of /dev or of a devpts, by the name its node was
+ * classified by, below /dev; -1 for any other node there. */
+static int dev_entry(struct vfs_mount *base, const void *node, struct vfs_ref *dir, char *leaf)
+{
+    const struct vpath *vp = &((const struct synth_node *)node)->vp;
+    const char *name = vp->name, *left;
+    char number[12];
+    uint32_t from = 0, i;
+
+    if (vp->kind == VNODE_PTS) {
+        k_itoa(PTS_NUMBER(vp->pts_index), number, sizeof(number), 10, false);
+        name = PTS_NUMBER(vp->pts_index) == PTY_KERNEL_INDEX ? "ptmx" : number;
+    } else if (vp->kind != VNODE_DEV) {
+        return -1;
+    }
+    for (i = 0; name[i]; i++) {
+        from = name[i] == '/' ? i + 1 : from;
+    }
+    if (i - from > VFS_NAME_MAX) {
+        return -1;
+    }
+    k_memcpy(leaf, name + from, i - from + 1u);
+    if (from == 0) {
+        dir->node = base->root;
+        synth_hold(base, dir->node);
+        return 0;
+    }
+    return synth_lookup_rest(base, name, from - 1u, &dir->node, &left, 0) == 0 ? 0 : -1;
 }
 
 /** Let the VFS handle dot and dot-dot on a retained process directory. */
@@ -9093,6 +9404,9 @@ static const struct vfs_ops devfs_vops = {
     0, /* give */
     0, /* removal_takes */
     0, /* append */
+    0, /* seek_extent */
+    0, /* write_data */
+    0, /* known_ino */
 };
 
 static const struct vfs_ops procfs_vops = {
@@ -9164,6 +9478,9 @@ static const struct vfs_ops procfs_vops = {
     0, /* give */
     0, /* removal_takes */
     0, /* append */
+    0, /* seek_extent */
+    0, /* write_data */
+    0, /* known_ino */
 };
 
 static const struct vfs_ops sysfs_vops = {
@@ -9235,6 +9552,9 @@ static const struct vfs_ops sysfs_vops = {
     0, /* give */
     0, /* removal_takes */
     0, /* append */
+    0, /* seek_extent */
+    0, /* write_data */
+    0, /* known_ino */
 };
 
 /** The constructor of a synthetic mount: its root is a node of the directory
@@ -13500,11 +13820,8 @@ void vfs_dirs_put(struct fs_struct *fs)
     vfs_text_free(fs->root_name);
 }
 
-int vfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
+int vfs_xattr_untold(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
 {
-    struct vfs_stat st;
-    int rc;
-
     if (vfs_mount_gone(mnt))
         return -EIO;
     if (!mnt->type->ops->xattr)
@@ -13515,7 +13832,14 @@ int vfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
         if (guard_node(mnt, node))
             return -EPERM;
     }
-    rc = mnt->type->ops->xattr(mount_base(mnt), node, arg);
+    return mnt->type->ops->xattr(mount_base(mnt), node, arg);
+}
+
+int vfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
+{
+    struct vfs_stat st;
+    int rc = vfs_xattr_untold(mnt, node, arg);
+
     if (rc == 0 && arg->op >= VFS_XATTR_SET && inotify_watches && watched_node(mnt, node, &st) == 0)
         inotify_file(mnt, st.ino, IN_ATTRIB);
     return rc;

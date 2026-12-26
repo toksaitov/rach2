@@ -1,4 +1,4 @@
-.Dd December 20, 2026
+.Dd December 26, 2026
 .Dt LIMITS 7
 .Os
 .Sh NAME
@@ -26,6 +26,10 @@ thread of a process counting, as on Linux.
 Fork and clone return
 .Er EAGAIN
 when the soft limit is reached.
+On i686 a user has at most 2048 threads whatever the limit, so that they take
+no more than about half of the kernel's heap, as the threads of a Linux
+machine are bounded by
+.Pa /proc/sys/kernel/threads-max .
 Real user ID 0 is exempt.
 A setuid operation that changes the real user ID moves the thread to the
 new user's count.

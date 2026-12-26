@@ -77,6 +77,46 @@ int ext2_memory_wait(const struct ext2_mount *em)
     return 1;
 }
 
+/* The tables a mount keeps may take this part of the frames and of the heap. */
+#define EXT2_TABLE_SHARE 4
+
+/** Whether the descriptors in memory and the map of the volume's own blocks,
+ * which grow with the volume, stay within their share of the machine
+ * (EXT2_TABLE_SHARE). */
+static int tables_fit(const struct ext2_mount *em)
+{
+    uint32_t pages = em->groups / EXT2_GD_PAGE + em->zones.pages;
+
+    return pages <= frame_total_count() / EXT2_TABLE_SHARE &&
+           pages <= kheap_region_pages() / EXT2_TABLE_SHARE;
+}
+
+/**
+ * Whether a mount, or a remount to write, asks again for the memory that a step
+ * of it was refused, which answered `rc`: after -ENOMEM, once reclaim has had a
+ * turn (`ext2_memory_wait`), since the heap refuses a page at the reserve
+ * without reclaiming, while the caches still hold frames, where Linux's
+ * allocator reclaims first. 0 for another `rc`, for a caller that is being
+ * ended, where no wait may be made or would help, and for a volume whose tables
+ * need more than their share of the machine, which reclaim may never give.
+ */
+int ext2_mount_again(const struct ext2_mount *em, int rc)
+{
+    return rc == -ENOMEM && tables_fit(em) && !ext2_write_killed() && ext2_memory_wait(em);
+}
+
+/** `size` bytes of zeros for a mount, asked for until the heap has them
+ * (`ext2_mount_again`), or NULL. */
+void *ext2_mount_zalloc(const struct ext2_mount *em, uint32_t size)
+{
+    void *p;
+
+    do {
+        p = kzalloc(size);
+    } while (!p && ext2_mount_again(em, -ENOMEM));
+    return p;
+}
+
 struct bbuf *ext2_cache_get(struct ext2_mount *em, uint64_t blk, int blank, int *rc)
 {
     struct bbuf *b;
@@ -114,7 +154,7 @@ static struct bbuf *volume_get(struct ext2_mount *em, uint64_t blk, int *rc)
  * are smaller it may have a part, and the rest is still to be read. */
 static int batch_has(struct ext2_mount *em, uint64_t blk)
 {
-    return em->block_size == BCACHE_BLOCK_BYTES && ext2_writeback_has(em, (uint32_t)blk);
+    return em->block_size == em->cache_bytes && ext2_writeback_has(em, (uint32_t)blk);
 }
 
 /** Whether a plan may go on to write a block it read none of: -EAGAIN with
@@ -192,7 +232,7 @@ int ext2_zone_check(struct ext2_mount *em, uint32_t ino, const char *what, ext2_
     if (ext2_run_ok(em, ino, b, 1)) {
         return 0;
     }
-    klog(KLOG_WARN, "ext2", "inode %d: %s %lu is out of range", (int)ino, what, (unsigned long)b);
+    klog(KLOG_WARN, "ext2", "inode %d: %s %llu is out of range", (int)ino, what, (uint64_t)b);
     ext2_mark_error(em);
     return -EIO;
 }
@@ -214,10 +254,10 @@ static int read_failed(struct ext2_mount *em, int kind, uint32_t ino, ext2_blk_t
         return rc;
     }
     if (ino != 0) {
-        klog(KLOG_WARN, "ext2", "inode %d: %s %lu cannot be read", (int)ino, read_rules[kind].what,
-             (unsigned long)b);
+        klog(KLOG_WARN, "ext2", "inode %d: %s %llu cannot be read", (int)ino, read_rules[kind].what,
+             (uint64_t)b);
     } else {
-        klog(KLOG_WARN, "ext2", "%s %lu cannot be read", read_rules[kind].what, (unsigned long)b);
+        klog(KLOG_WARN, "ext2", "%s %llu cannot be read", read_rules[kind].what, (uint64_t)b);
     }
     ext2_mark_error(em);
     return rc;
@@ -239,8 +279,8 @@ struct bbuf *ext2_block_get(struct ext2_mount *em, int kind, uint32_t ino, ext2_
     if (*rc != 0) {
         return 0;
     }
-    buf = volume_get(em, off >> BCACHE_BLOCK_SHIFT, rc);
-    if (buf && ((uint32_t)off & (BCACHE_BLOCK_BYTES - 1)) + em->block_size > buf->bytes) {
+    buf = volume_get(em, off >> em->cache_shift, rc);
+    if (buf && ((uint32_t)off & (em->cache_bytes - 1)) + em->block_size > buf->bytes) {
         bcache_release(buf);
         buf = 0;
         *rc = -EIO;
@@ -281,13 +321,13 @@ static struct bbuf *cache_share(struct ext2_mount *em, int kind, uint64_t blk)
 struct bbuf *ext2_block_share(struct ext2_mount *em, int kind, ext2_blk_t b, const uint8_t **data)
 {
     uint64_t off = (uint64_t)b * em->block_size;
-    uint32_t in = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
+    uint32_t in = (uint32_t)off & (em->cache_bytes - 1);
     struct bbuf *buf;
 
     if (ext2_writeback_has(em, (uint32_t)b)) {
         return 0;
     }
-    buf = cache_share(em, kind, off >> BCACHE_BLOCK_SHIFT);
+    buf = cache_share(em, kind, off >> em->cache_shift);
     if (buf && in + em->block_size > buf->bytes) {
         bcache_unshare(buf);
         return 0;
@@ -320,8 +360,8 @@ int ext2_read_bytes(struct ext2_mount *em, int kind, uint32_t ino, uint64_t off,
         return rc;
     }
     while (len > 0) {
-        uint64_t blk = off >> BCACHE_BLOCK_SHIFT;
-        uint32_t in = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
+        uint64_t blk = off >> em->cache_shift;
+        uint32_t in = (uint32_t)off & (em->cache_bytes - 1);
         uint32_t take = em->block_size - ((uint32_t)off & (em->block_size - 1));
         struct bbuf *b;
 
@@ -425,9 +465,9 @@ int ext2_gds_make(struct ext2_mount *em)
     uint32_t pages = (em->groups + EXT2_GD_PAGE - 1) / EXT2_GD_PAGE, i;
 
     ext2_gds_free(em);
-    em->gd = kzalloc((pages + 1) * (uint32_t)sizeof(em->gd[0])); /* a NULL ends it */
+    em->gd = ext2_mount_zalloc(em, (pages + 1) * (uint32_t)sizeof(em->gd[0])); /* a NULL ends it */
     for (i = 0; em->gd && i < pages; i++) {
-        em->gd[i] = kzalloc(sizeof(struct ext2_gd_page));
+        em->gd[i] = ext2_mount_zalloc(em, sizeof(struct ext2_gd_page));
         if (!em->gd[i]) {
             ext2_gds_free(em);
         }
@@ -538,13 +578,17 @@ uint32_t ext2_group_blocks(const struct ext2_mount *em, uint32_t g)
  * volume, to `t`, a map of the volume's own (`em->zones`) or what goes into it,
  * as those of inode `ino` or EXT2_ZONE_TABLE. A run that goes on where the last
  * one added ended joins it, so the caller adds what lies together one after the
- * other. Until `ext2_zones_settle` the map answers nothing. 0, -EFBIG for more
- * runs than the map may have, or -ENOMEM.
+ * other. Until `ext2_zones_settle` the map answers nothing. A page the heap
+ * refuses is asked for again (`ext2_mount_again`), and those the map has taken
+ * stay in it meanwhile. 0, -EFBIG for more runs than the map may have, or
+ * -ENOMEM.
  */
-int ext2_zone_add(struct jbd2_table *t, ext2_blk_t first, uint32_t count, uint32_t ino)
+int ext2_zone_add(const struct ext2_mount *em, struct jbd2_table *t, ext2_blk_t first,
+                  uint32_t count, uint32_t ino)
 {
     struct jbd2_run *last = t->count != 0 ? jbd2_table_at(t, t->count - 1) : 0;
     struct jbd2_run run;
+    int rc;
 
     if (last && last->block == ino && last->phys + last->count == first &&
         last->count <= 0xFFFFFFFFu - count) {
@@ -554,7 +598,10 @@ int ext2_zone_add(struct jbd2_table *t, ext2_blk_t first, uint32_t count, uint32
     run.phys = first;
     run.block = ino;
     run.count = count;
-    return jbd2_table_add(t, &run, EXT2_ZONE_PAGES);
+    do {
+        rc = jbd2_table_add(t, &run, EXT2_ZONE_PAGES);
+    } while (ext2_mount_again(em, rc));
+    return rc;
 }
 
 /**
@@ -571,8 +618,8 @@ int ext2_zones_settle(struct jbd2_table *t)
     for (i = 0; i < t->count; i++) {
         run = *jbd2_table_at(t, i);
         if (last && run.phys - last->phys < last->count) {
-            klog(KLOG_WARN, "ext2", "block %lu is in two of the volume's own tables",
-                 (unsigned long)run.phys);
+            klog(KLOG_WARN, "ext2", "block %llu is in two of the volume's own tables",
+                 (uint64_t)run.phys);
             return -EUCLEAN;
         }
         if (last && last->block == run.block && last->phys + last->count == run.phys &&
@@ -638,13 +685,18 @@ static int file_data(uint32_t owner, int level, int kind)
 /** Mark to be written the volume's blocks that hold the bytes [`at`, `at` +
  * `len`) of the held buffer `b`, data of file `owner` on a volume with a
  * journal: those alone, since another block of the buffer may be another
- * file's, whose commit looks for its own mark, or the journal's. */
+ * file's, whose commit looks for its own mark, or the journal's. `fresh` says
+ * that the blocks are new to the file or unwritten so far (`bcache_data`). */
 void ext2_data_mark(const struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t len,
-                    uint32_t owner)
+                    uint32_t owner, int fresh)
 {
     uint32_t mask = em->block_size - 1, first = at & ~mask;
 
-    bcache_dirty_part(b, first, ((at + len + mask) & ~mask) - first, owner);
+    len = ((at + len + mask) & ~mask) - first;
+    bcache_dirty_part(b, first, len, owner);
+    if (owner) {
+        bcache_data(b, first, len, owner, fresh);
+    }
 }
 
 /**
@@ -683,6 +735,24 @@ static int write_mark(struct ext2_mount *em, struct bbuf *b, uint32_t owner, int
     return 0;
 }
 
+/** `write_mark` for a request `sync` with all its bits, on a volume without a
+ * journal, whose buffers are blocks of the volume: the cache hears first whose
+ * data the block is, or that it is none. */
+static int write_told(struct ext2_mount *em, struct bbuf *b, uint32_t owner, int sync)
+{
+    int level = (sync >> 4) & 15, kind = (sync >> 8) & 15, rc;
+
+    if (owner && level == 0) {
+        bcache_data(b, 0, b->bytes, file_data(owner, level, kind) ? owner : 0,
+                    (sync & WRITE_FRESH) != 0);
+    }
+    rc = write_mark(em, b, owner, sync & WRITE_WAY, level, kind);
+    if (sync & WRITE_AFTER_NAMES) {
+        bcache_after_names(b);
+    }
+    return rc;
+}
+
 /**
  * Put the cache block `blk`, which a WRITE_DURABLE on a mount that writes back
  * has just left dirty, on the medium: written after everything it waits for
@@ -717,12 +787,13 @@ static uint32_t checked_sectors(uint32_t at, uint32_t len)
  * of its old bytes, and the next to read it finds it damaged. The rows of
  * `meta_rules` with a seal, but for the directories, whose kind the target of a
  * symbolic link has too, and the nodes of extent trees and the orphan file,
- * which have that of the pointer blocks: nobody writes those here. */
+ * which have that of the pointer blocks: nobody writes those here. With
+ * `uninit_bg` the descriptors alone have a sum. */
 static int write_unsealed(const struct ext2_mount *em, int kind)
 {
     static const uint8_t sealed[READ_KINDS] = {0, 0, 1, 1, 1, 1, 0, 0, 1, 1};
 
-    return em->journal && em->csum.on && sealed[kind];
+    return em->journal && (em->csum.on ? sealed[kind] : em->csum.old && kind == READ_DESC);
 }
 
 /* The bytes `write_run` has yet to write: `left` from `src`, then zeros. */
@@ -789,34 +860,32 @@ static void bytes_take(struct write_bytes *from, uint8_t *to, uint32_t len)
 static int write_run(struct ext2_mount *em, uint32_t owner, uint64_t off, struct write_bytes *from,
                      uint32_t len, int sync)
 {
-    int level = (sync >> 4) & 15, kind = (sync >> 8) & 15, names = sync & WRITE_AFTER_NAMES;
+    int level = (sync >> 4) & 15, kind = (sync >> 8) & 15, rc = 0;
     int logged = em->journal && !file_data(owner, level, kind);
-    int rc = 0;
+    int durable = (sync & WRITE_WAY) == WRITE_DURABLE && !logged && !ext2_em_strict(em);
 
     if (!ext2_writes(em)) {
-        klog(KLOG_WARN, "ext2", "write refused: the mount is read-only: block %d",
-             (int)(off >> em->block_shift));
+        klog(KLOG_WARN, "ext2", "write refused: the mount is read-only: block %llu",
+             off >> em->block_shift);
         return -EROFS;
     }
     if (write_unsealed(em, kind)) {
-        klog(KLOG_CRIT, "ext2", "block %lu is written without its checksum: refused",
-             (unsigned long)(off >> em->block_shift));
+        klog(KLOG_CRIT, "ext2", "block %llu is written without its checksum: refused",
+             off >> em->block_shift);
         return -EIO;
     }
-    sync &= WRITE_WAY;
     while (rc == 0 && len > 0) {
-        uint64_t blk = off >> BCACHE_BLOCK_SHIFT;
-        uint32_t at = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
-        uint32_t take = BCACHE_BLOCK_BYTES - at;
+        uint64_t blk = off >> em->cache_shift;
+        uint32_t at = (uint32_t)off & (em->cache_bytes - 1);
+        uint32_t take = em->cache_bytes - at;
         struct bbuf *b;
-        int later;
 
         if (take > len) {
             take = len;
         }
-        b = ext2_cache_get(em, blk, take == BCACHE_BLOCK_BYTES, &rc);
+        b = ext2_cache_get(em, blk, take == em->cache_bytes, &rc);
         if (!b) {
-            if (take < BCACHE_BLOCK_BYTES) {
+            if (take < em->cache_bytes) {
                 (void)read_failed(em, kind, 0, off >> em->block_shift, rc);
             }
             break;
@@ -843,19 +912,15 @@ static int write_run(struct ext2_mount *em, uint32_t owner, uint64_t off, struct
         bytes_take(from, b->data + at, take);
         b->checked &= ~checked_sectors(at, take);
         (void)ext2_writeback_copy(em, off, b->data + at, take, 1);
-        later = sync == WRITE_DURABLE && !logged && !ext2_em_strict(em);
         if (logged) {
             (void)ext2_tx_dirty(em, b, at, take);
         } else if (em->journal) {
-            ext2_data_mark(em, b, at, take, owner);
+            ext2_data_mark(em, b, at, take, owner, (sync & WRITE_FRESH) != 0);
         } else {
-            rc = write_mark(em, b, owner, sync, level, kind);
-            if (names) {
-                bcache_after_names(b);
-            }
+            rc = write_told(em, b, owner, sync);
         }
         bcache_release(b);
-        if (rc == 0 && later) {
+        if (rc == 0 && durable) {
             rc = durable_write(em, blk);
         }
         off += take;
@@ -886,8 +951,8 @@ static int name_unhad(const struct bbuf *b, uint64_t dirtied)
 int ext2_write_unnamed(struct ext2_mount *em, uint64_t off, const void *src, uint32_t len,
                        uint64_t dirtied)
 {
-    uint64_t blk = off >> BCACHE_BLOCK_SHIFT;
-    uint32_t at = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
+    uint64_t blk = off >> em->cache_shift;
+    uint32_t at = (uint32_t)off & (em->cache_bytes - 1);
     struct bbuf *b;
     int rc = 0;
 
@@ -983,38 +1048,65 @@ static const struct meta_rule {
 };
 
 /* Beside the sectors, `bbuf.checked` has the kind each block of the buffer was
- * checked as, 4 bits for each KiB from bit 16 on, in those of its first. */
+ * checked as, 4 bits for each KiB from bit 16 on, in those of its first. The
+ * bits these leave have the owner (`checked_owner`). */
 #define CHECKED_KIND_SHIFT(at) (16u + (at) / 1024u * 4u)
 
-/** Whether the volume's block at byte `at` of `b`, held or shared, was checked
- * as one of kind `kind` since its bytes came from the disk or from another
- * writer. On a damaged volume one block may stand in two maps, and what is
- * sound as one kind says nothing of another. */
-int ext2_meta_sound(const struct ext2_mount *em, const struct bbuf *b, uint32_t at, int kind)
+/** The bits of `bbuf.checked` that say as whose the block at byte `at` was
+ * checked: of a directory's or a tree's on a volume with checksums, which begin
+ * with the inode's number, the low 20 bits of `ino` for a block of 4 KiB, 8 for
+ * one of 2 KiB and 2 for one of 1 KiB, and none of any other. */
+static uint32_t checked_owner(const struct ext2_mount *em, uint32_t at, int kind, uint32_t ino)
 {
-    uint32_t bits = checked_sectors(at, em->block_size);
+    uint32_t i = at >> em->block_shift;
 
-    return (b->checked & bits) == bits &&
-           ((b->checked >> CHECKED_KIND_SHIFT(at)) & 15u) == (uint32_t)kind;
+    if (!em->csum.on || (kind != META_DIR && kind != META_EXTENT)) {
+        return 0;
+    }
+    if (em->block_size == 1024) {
+        return (ino & 3u) << (8 + i * 2);
+    }
+    if (em->block_size == 2048) {
+        return (ino & 15u) << (8 + i * 4) | (ino >> 4 & 15u) << (20 + i * 8);
+    }
+    return (ino & 0xFFu) << 8 | (ino >> 8 & 0xFFFu) << 20;
 }
 
-/** Note that the block of `m` is sound as one of its kind (`ext2_meta_sound`).
+/** Whether the volume's block at byte `at` of `b`, held or shared, was checked
+ * as one of kind `kind` that inode `ino` has since its bytes came from the disk
+ * or from another writer. On a damaged volume one block may stand in two maps,
+ * and what is sound as one kind says nothing of another, nor a checksum that is
+ * one file's of the next, which would change and free the first one's blocks
+ * through it. */
+int ext2_meta_sound(const struct ext2_mount *em, const struct bbuf *b, uint32_t at, int kind,
+                    uint32_t ino)
+{
+    uint32_t bits = checked_sectors(at, em->block_size), shift = CHECKED_KIND_SHIFT(at);
+
+    return (b->checked & bits) == bits && ((b->checked >> shift) & 15u) == (uint32_t)kind &&
+           (b->checked & checked_owner(em, at, kind, ~0u)) == checked_owner(em, at, kind, ino);
+}
+
+/** Note that the block of `m` is sound as one of its kind and its inode's
+ * (`ext2_meta_sound`).
  * One of the journal's map or of the orphan file's is not noted: it may name
  * blocks that no other inode may (`ext2_run_ok`). */
 static void meta_checked_set(struct ext2_meta *m)
 {
     uint32_t shift = CHECKED_KIND_SHIFT(m->at);
+    uint32_t owners = checked_owner(m->em, m->at, m->kind, ~0u);
 
     if (m->kind == META_EXTENT && (m->ino == m->em->journal_ino || m->ino == m->em->orphan_ino)) {
         return;
     }
-    m->b->checked = (m->b->checked & ~(15u << shift)) | (uint32_t)m->kind << shift |
+    m->b->checked = (m->b->checked & ~(15u << shift | owners)) | (uint32_t)m->kind << shift |
+                    checked_owner(m->em, m->at, m->kind, m->ino) |
                     checked_sectors(m->at, m->em->block_size);
 }
 
 /** Make the block of `m`, held, ready for its use: sound, by its kind's check
- * when it was not checked as that kind (`ext2_meta_sound`), and with the
- * journal's leave when the caller changes it. 0 or -errno. */
+ * when it was not checked as that kind for that inode (`ext2_meta_sound`), and
+ * with the journal's leave when the caller changes it. 0 or -errno. */
 static int meta_ready(struct ext2_meta *m)
 {
     const struct meta_rule *rule = &meta_rules[m->kind];
@@ -1024,7 +1116,7 @@ static int meta_ready(struct ext2_meta *m)
     if (m->at + size > m->b->bytes) {
         return -EIO;
     }
-    if (m->use != META_NEW && !ext2_meta_sound(m->em, m->b, m->at, m->kind)) {
+    if (m->use != META_NEW && !ext2_meta_sound(m->em, m->b, m->at, m->kind, m->ino)) {
         rc = rule->check ? rule->check(m) : 0;
     }
     if (rc == 0 && m->use != META_READ) {
@@ -1045,26 +1137,25 @@ static int meta_hold(struct ext2_mount *em, int kind, ext2_blk_t blk, int use, s
 {
     uint32_t ino = m->ino;
     uint64_t off = (uint64_t)blk << em->block_shift;
-    uint64_t cached = off >> BCACHE_BLOCK_SHIFT;
+    uint64_t cached = off >> em->cache_shift;
     int read = meta_rules[kind].read, rc = 0;
 
     m->b = 0;
     if (use != META_READ && !ext2_writes(em)) {
-        klog(KLOG_WARN, "ext2", "write refused: the mount is read-only: block %lu",
-             (unsigned long)blk);
+        klog(KLOG_WARN, "ext2", "write refused: the mount is read-only: block %llu", (uint64_t)blk);
         return -EROFS;
     }
     if (ext2_writeback_has(em, (uint32_t)blk)) {
-        klog(KLOG_WARN, "ext2", "block %lu is in the write batch", (unsigned long)blk);
+        klog(KLOG_WARN, "ext2", "block %llu is in the write batch", (uint64_t)blk);
         return -EIO;
     }
     m->em = em;
     m->kind = kind;
     m->use = use;
     m->blk = blk;
-    m->at = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
+    m->at = (uint32_t)off & (em->cache_bytes - 1);
     if (use == META_NEW) {
-        m->b = ext2_cache_get(em, cached, em->block_size == BCACHE_BLOCK_BYTES, &rc);
+        m->b = ext2_cache_get(em, cached, em->block_size == em->cache_bytes, &rc);
     } else {
         rc = read_before(em, read, ino, blk);
         if (rc == 0) {
@@ -1125,8 +1216,8 @@ int ext2_meta_get(struct ext2_mount *em, int kind, uint32_t ino, ext2_blk_t blk,
                   struct ext2_meta *m)
 {
     if (kind == META_DIR || kind == META_EXTENT) {
-        klog(KLOG_WARN, "ext2", "block %lu of kind %d is asked for without its node: refused",
-             (unsigned long)blk, kind);
+        klog(KLOG_WARN, "ext2", "block %llu of kind %d is asked for without its node: refused",
+             (uint64_t)blk, kind);
         m->b = 0;
         return -EIO;
     }
@@ -1155,7 +1246,7 @@ int ext2_meta_put(struct ext2_meta *m, int changed)
             meta_rules[m->kind].seal(m);
         }
         if (em->log.used && !em->journal) {
-            ext2_data_mark(em, m->b, m->at, em->block_size, 0);
+            ext2_data_mark(em, m->b, m->at, em->block_size, 0, 0);
         } else if (!ext2_tx_dirty(em, m->b, m->at, em->block_size)) {
             rc = write_mark(em, m->b, 0, WRITE_THROUGH, 0, meta_rules[m->kind].read);
         }

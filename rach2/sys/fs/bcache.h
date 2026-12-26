@@ -25,7 +25,9 @@
  * `sync` and an unmount end with it. A dirty victim is written before its
  * buffer is reused. A write that fails, by either path, is recorded
  * against the device through `vfs_device_failed`: the mounts on it go
- * read-only, and the buffer stays dirty for a later sync to try again.
+ * read-only, and the buffer stays dirty for a later sync to try again. Where
+ * the file system asks for it (`bcache_refusals`), a write of a file's data
+ * that fails twice is that file's loss alone, and all else goes on.
  *
  * A held buffer is busy: a second process that asks for it sleeps on the
  * buffer's queue and is woken at release, as Linux's `lock_buffer` sleeps.
@@ -62,9 +64,13 @@
  * the same. The most is half the caches' target, or what
  * `bcache_set_limit` says. */
 #define BCACHE_MIN_BUFFERS   16
-#define BCACHE_BLOCK_SECTORS 8u
+#define BCACHE_BLOCK_PLACES  3u
+#define BCACHE_BLOCK_SECTORS (1u << BCACHE_BLOCK_PLACES)
 #define BCACHE_BLOCK_BYTES   (BCACHE_BLOCK_SECTORS * BLOCK_SECTOR_SIZE)
 #define BCACHE_HOLD_MAX      4
+/* The least part of a buffer that is one file's (`bcache_data`): the smallest
+ * block of a volume, in sectors. */
+#define BCACHE_FILE_SECTORS  2u
 /* A dirty buffer's place in its device's writeback: a `first` buffer reaches
  * the device before any `after` buffer of the device marked after it,
  * whichever path writes; 0 is no place. The marks clear with the write. */
@@ -79,7 +85,8 @@ struct bbuf {
     struct bbuf *prev;   /* the buffer before it on that list, or NULL */
     struct bbuf *hnext;  /* the next buffer in its hash bucket */
     block_device_t *dev; /* NULL: the buffer is empty */
-    uint64_t blk;        /* block index on dev, in 8-sector units */
+    uint64_t blk;        /* block index on dev, in blocks of 8 sectors, or of
+                          * fewer after `bcache_set_block` */
     uint8_t *data;       /* BCACHE_BLOCK_BYTES, only the tail sectors valid
                           * on a short last block */
     uint32_t bytes;      /* valid bytes: a whole block, or the short tail */
@@ -155,9 +162,25 @@ struct bbuf {
     void *journal;              /* the journal's record of its blocks, for
                                  * its use; while it is set the buffer keeps
                                  * its block */
-    wait_queue_t wq;            /* who waits for the hold to end */
-    struct bbuf *hold_next;     /* the next buffer its holder holds */
-    struct bbuf *lru_prev;      /* the keyed buffers in release order, oldest first */
+    /* What the disk refuses of files' data (`bcache_refusals`), a bit for each
+     * sector: the file whose data each part is, or 0; those of blocks new to
+     * the file, which the disk has not had yet; those it refused, which no
+     * write takes; those of them that `bcache_refused_untold` has yet to give;
+     * and those of new blocks that it refused and has not had since. Then
+     * whether its next write goes alone, since a run with it failed, the count
+     * of refusals at its last, and its place among the device's. */
+    uint32_t file[BCACHE_BLOCK_SECTORS / BCACHE_FILE_SECTORS];
+    uint32_t unhad;
+    uint32_t refused;
+    uint32_t untold;
+    uint32_t missing;
+    int alone;
+    uint64_t refusal;
+    struct bbuf *refused_next;
+    struct bbuf *refused_prev;
+    wait_queue_t wq;        /* who waits for the hold to end */
+    struct bbuf *hold_next; /* the next buffer its holder holds */
+    struct bbuf *lru_prev;  /* the keyed buffers in release order, oldest first */
     struct bbuf *lru_next;
     struct bbuf *empty_next; /* the next buffer keyed to nothing */
     struct bbuf *dirty_prev; /* its dirty list, by class, latest first */
@@ -195,8 +218,14 @@ struct bcache_waits {
  * buffer and on the write of a dirty victim, and panics when the caller
  * breaks a hold rule.
  *
- * @return the buffer, held; NULL for a block past the device's end, a
- *         failed read, or a full cache with no buffer it may write.
+ * A cache whose buffers others hold passes its limit by the one buffer, or,
+ * when they are dirty or the heap is low, is waited for unless the caller's own
+ * holds or locks forbid it.
+ *
+ * @return the buffer, held; NULL for a block past the device's end, a failed
+ *         read, or a full cache with no buffer it may write: a journal keeps
+ *         them, or a failed write bars theirs; and with interrupts off, where
+ *         it cannot sleep, for one with no clean buffer that nobody holds.
  */
 struct bbuf *bcache_get(block_device_t *dev, uint64_t blk);
 
@@ -614,8 +643,8 @@ void bcache_sync_owners(block_device_t *dev,
  * its own, `bytes` long, the owners `bcache_sync_owners` gives one after
  * another from the block's first byte, as the inodes of a table block are:
  * what `bcache_order_slot` and `bcache_sync_slot` need. 0, as
- * `bcache_sync_last` leaves it, gives none. `bytes` divides
- * BCACHE_BLOCK_BYTES and is at least BCACHE_SLOT_LEAST.
+ * `bcache_sync_last` leaves it, gives none. `bytes` divides the device's
+ * block in the cache and is at least BCACHE_SLOT_LEAST.
  */
 #define BCACHE_SLOT_LEAST 128
 void bcache_sync_slots(block_device_t *dev, uint32_t bytes);
@@ -822,19 +851,6 @@ int bcache_wait_unheld_killable(block_device_t *dev, uint64_t blk);
 int bcache_sync_unflushed(block_device_t *dev);
 
 /**
- * `bcache_sync_unflushed` for a caller that knows that no order binds one dirty
- * block of `dev` to another, as those of a journal's replay, which its flush
- * covers as a whole: the disk has several writes at once and answers them in
- * any order. A block with an order all the same is written in it. On a device
- * with a journal (`bcache_journal`) every sync and write back goes so, since
- * the journal's commits keep the order there.
- *
- * Every write has ended when the call returns. When one fails, the others end
- * as they will, no more are sent, and the answer is the first error.
- */
-int bcache_sync_several(block_device_t *dev);
-
-/**
  * Write the dirty blocks of `dev`, a device with a journal, among the `n`
  * numbers at `blk`, which rise, each once: what each has to go to its place,
  * without the disk's flush, several writes at once and neighbours in one. A
@@ -845,6 +861,93 @@ int bcache_sync_several(block_device_t *dev);
  *         device a write of which has failed; or the first failure's -errno.
  */
 int bcache_write_blocks(block_device_t *dev, const uint64_t *blk, uint32_t n);
+
+/*
+ * A file's data that the disk refuses. A disk that is well may fail a request:
+ * a transfer to a stick goes wrong once, or a loop device's file finds no room.
+ * A file system that names whose data it marks (`bcache_data`) and asks for it
+ * (`bcache_refusals`) then loses that data and no more. The buffers of a
+ * request that failed go again, each alone, and what fails there too is
+ * refused: no write takes it any more, and its buffer keeps its block, so that
+ * a reader finds the bytes. The writer or the sync that met it goes on.
+ *
+ * The file system then tells each file its error (`bcache_refused_untold`), has
+ * the volume name no new block of a file without its data (`bcache_missing`),
+ * since the disk has another file's old bytes there, and gives the data up
+ * (`bcache_refused_end`). A write of the same bytes before that clears them of
+ * the refusal and is tried like any other.
+ *
+ * On a device without a journal nothing waits for refused data. A block that
+ * names some goes to the disk as a copy without those names and stays dirty, so
+ * that it goes again, whole once the data has been written or as the file
+ * system leaves it.
+ *
+ * A failed write of anything else, a failed flush, and any failure on a device
+ * that is gone, halted, under repair or marked failed are the volume's as
+ * before (`vfs_device_failed`). So is a refusal once a quarter of the cache
+ * holds such data.
+ */
+
+/** Say whose data the bytes [`at`, `at` + `len`) of the held buffer `b` are,
+ * whole sectors of blocks marked or about to be written through: the file
+ * `file`, the same number for all its data on the device, or 0 for none.
+ * `fresh` says that the blocks are new to the file or read as zeros so far, so
+ * that the disk has other bytes there. A later mark by `bcache_dirty_owned` or
+ * `bcache_dirty_part` for an owner keeps what was said, and any other ends
+ * it. */
+void bcache_data(struct bbuf *b, uint32_t at, uint32_t len, uint32_t file, int fresh);
+
+/**
+ * Have a request of `dev` that fails with files' data be that data's loss
+ * alone. `refusal` is called with `arg` at each such failure and answers
+ * whether to go on so, or 0 to have it be the volume's failure; it is called
+ * once more when the data of a buffer is refused for good, so that what it
+ * starts finds that data, and on a device without a journal 0 has it go again
+ * (`bcache_refused_again`). `names`, for a device without a
+ * journal, takes out of `data`, the bytes of block `blk` of the cache and of
+ * pointer level `level`, 0 for a block written last, the names of blocks whose
+ * data is missing (`bcache_missing`, for 64 blocks at most): 1 when that
+ * changed them, or 0. Both run under the cache's write lock with buffers held,
+ * and must not sleep. A NULL `refusal` ends it and forgets what was refused. 0,
+ * or -ENOMEM with nothing changed.
+ */
+int bcache_refusals(block_device_t *dev, int (*refusal)(void *arg),
+                    int (*names)(void *arg, uint64_t blk, int level, uint8_t *data), void *arg);
+
+/** How many buffers of `dev` have data refused, or missing since a refusal
+ * (`bcache_missing`), with the count of refusals so far in `*upto` unless
+ * NULL. */
+uint32_t bcache_refused(const block_device_t *dev, uint64_t *upto);
+
+/** A file of `dev` with data refused since it was last given here, or 0: each
+ * refusal is given once, for the file's next `fsync` to report. */
+uint32_t bcache_refused_untold(block_device_t *dev);
+
+/** The file of `dev` with the lowest number above `after` that has refused
+ * data, or 0. */
+uint32_t bcache_refused_file(block_device_t *dev, uint32_t after);
+
+/**
+ * The first stretch, among the `*count` sectors of `dev` from `*lba` on, of
+ * data of `file`, or of any file for 0, that the disk refused and has had
+ * neither before nor since, in blocks new to the file. With `refused` set only
+ * what no write is to try again. 1 with the stretch in `*lba` and `*count`, or
+ * 0 with none.
+ */
+int bcache_missing(block_device_t *dev, uint32_t file, int refused, uint64_t *lba, uint64_t *count);
+
+/** Give up the data of `file` on `dev` that was refused up to the count of
+ * refusals `upto` (`bcache_refused`) and is refused still: the disk keeps what
+ * it has there. The caller has seen to it that the volume names none of it that
+ * is missing. */
+void bcache_refused_end(block_device_t *dev, uint32_t file, uint64_t upto);
+
+/** The volume on `dev` has failed otherwise than by a write of the cache, which
+ * sees to this itself. Without a journal the data the disk refused is dirty
+ * again, for the next sync to try with the rest, since the disk may have
+ * refused everything for a while. With one nothing changes: no write
+ * follows. */
+void bcache_refused_again(block_device_t *dev);
 
 /*
  * A device with a journal (jbd2.h). A block that a transaction has changed goes
@@ -936,8 +1039,9 @@ void bcache_journal_check(block_device_t *dev, uint64_t lba, uint64_t count);
  * of one is out; 0 otherwise. Both walks let the cache's lock go between
  * batches, so a buffer of `dev` taken behind the first walk may be held or
  * dirty when the second reaches it: a held one is dropped at its release, and a
- * dirty one is left for its write. The caller has stopped every use of `dev`,
- * so that neither comes but by a race.
+ * dirty one is left for its write. With 0 the device's blocks in the cache are
+ * BCACHE_BLOCK_BYTES long again. The caller has stopped every use of `dev`, so
+ * that neither comes but by a race.
  */
 int bcache_invalidate(block_device_t *dev);
 
@@ -950,11 +1054,26 @@ int bcache_invalidate(block_device_t *dev);
  * as Linux's `kill_block_super` goes on past a failed `sync_blockdev` and
  * `invalidate_bdev` passes over a busy page (fs/super.c:1722). The count of
  * dirty buffers given up. The device is not marked failed or gone, so it
- * can be mounted again. The caller has stopped every use of `dev` and
+ * can be mounted again, and its blocks in the cache are BCACHE_BLOCK_BYTES
+ * long again. The caller has stopped every use of `dev` and
  * written what could be written; a buffer still dirty is one whose write
  * failed, or one held back behind it by the cache's order.
  */
 int bcache_drop(block_device_t *dev);
+
+/**
+ * Have the cache keep `dev` in blocks of `bytes` bytes, 1024, 2048 or
+ * BCACHE_BLOCK_BYTES, until its buffers are dropped (`bcache_drop`,
+ * `bcache_invalidate`): every `blk` counts such blocks then, and a buffer has
+ * as many bytes, though it takes a page of memory still. A file system without
+ * a journal asks for its volume's own block at the mount, before it writes, as
+ * Linux's `sb_set_blocksize` drops the device's buffers and sets their size
+ * (block/bdev.c): the cache orders writes by the buffer, and of two blocks in
+ * one buffer each may have to come before the other. 0; -EINVAL for another
+ * size; or -EBUSY, as `bcache_invalidate` gives it. The caller has stopped
+ * every use of `dev`.
+ */
+int bcache_set_block(block_device_t *dev, uint32_t bytes);
 
 /**
  * A file system on `dev` halted after an error: choose none of the device's
@@ -1009,10 +1128,18 @@ uint32_t bcache_shrink(uint32_t want, int can_write, uint32_t *written);
 /**
  * `bcache_shrink` that looks at no more than about `scan` buffers, those it
  * leaves included, and writes no more than `want` back: reclaim's batch.
- * Adds the buffers it looked at to `*scanned`.
+ * Each batch goes on in the release order from where the one before it stopped,
+ * so that one behind a run of buffers that cannot go is reached; with
+ * `can_write` it writes dirty ones back only once it, or the batches since the
+ * last that freed a clean one, have looked at them all. Adds the buffers it
+ * looked at to `*scanned`, and sets `*same` to whether it looked at every one,
+ * so that a second batch at once would only look at the same. Once the batches
+ * have met 32 dirty buffers one after another, the flusher is asked to write
+ * every dirty one (`bcache_set_flusher`), as Linux's reclaim wakes its flushers
+ * when all it took off a list was dirty (shrink_inactive_list, mm/vmscan.c).
  */
 uint32_t bcache_scan(uint32_t want, uint32_t scan, int can_write, uint32_t *written,
-                     uint32_t *scanned);
+                     uint32_t *scanned, int *same);
 
 /** A count that moves whenever a buffer may have become one a shrink can
  * give back: one made, let go by its holder or written clean. */
@@ -1057,9 +1184,11 @@ extern unsigned long vm_dirty_bytes;
 
 /** Name the call that wakes the flusher when a dirty mark makes the first
  * dirty buffer of a clean cache or leaves the dirty buffers at or past the
- * background threshold; NULL names none. The call runs under the cache's
- * write lock and must not sleep. */
-void bcache_set_flusher(void (*kick)(void));
+ * background threshold, and as `want` the one that has it write every dirty
+ * buffer, when reclaim's batches have met nothing else (`bcache_scan`); NULL
+ * names none. The first runs under the cache's write lock, the second under
+ * no lock of the cache's, and neither may sleep. */
+void bcache_set_flusher(void (*kick)(void), void (*want)(void));
 
 /** Name the check the cache makes before it reads a block from its device,
  * in the thread that waits for the read: a nonzero answer takes the read as

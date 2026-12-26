@@ -26,13 +26,13 @@ void ext2_writeback_free(struct ext2_writeback *wb)
 /** The cache's block that holds block `block` of the volume. */
 static uint64_t cache_block(const struct ext2_mount *em, uint32_t block)
 {
-    return ((uint64_t)block << em->block_shift) >> BCACHE_BLOCK_SHIFT;
+    return ((uint64_t)block << em->block_shift) >> em->cache_shift;
 }
 
 /** Where block `block` of the volume begins in its block of the cache. */
 static uint32_t cache_at(const struct ext2_mount *em, uint32_t block)
 {
-    return (uint32_t)((uint64_t)block << em->block_shift) & (BCACHE_BLOCK_BYTES - 1);
+    return (uint32_t)((uint64_t)block << em->block_shift) & (em->cache_bytes - 1);
 }
 
 /** The batch's image of the volume's block `block`, metadata or data, or NULL;
@@ -604,6 +604,7 @@ static int writeback_prepare_data(struct ext2_mount *em, uint32_t owner, uint32_
         data = &wb->data[i];
         data->data = wb->slot[i];
         data->dirty = 0;
+        data->fresh = 0;
         if (!plan->fresh && len != em->block_size) {
             b = ext2_block_get(em, READ_DATA, owner, plan->block, &rc);
             if (!b) {
@@ -620,6 +621,7 @@ static int writeback_prepare_data(struct ext2_mount *em, uint32_t owner, uint32_
     }
     plan->data = &wb->data[i];
     plan->data->owner = owner;
+    plan->data->fresh |= plan->fresh;
     return 0;
 }
 
@@ -727,9 +729,9 @@ static void writeback_fetch(struct ext2_mount *em, struct ext2_node *n, uint64_t
 {
     ext2_blk_t block = 0;
 
-    ext2_volume_fetch(em, ext2_inode_offset(em, n->ino) >> BCACHE_BLOCK_SHIFT);
+    ext2_volume_fetch(em, ext2_inode_offset(em, n->ino) >> em->cache_shift);
     if (ext2_block_at(em, n, (uint32_t)(offset >> em->block_shift), &block) == 0 && block != 0 &&
-        len != BCACHE_BLOCK_BYTES) {
+        len != em->cache_bytes) {
         ext2_volume_fetch(em, cache_block(em, (uint32_t)block));
     }
     ext2_group_fetch(em, ext2_alloc_hint(em));
@@ -802,7 +804,8 @@ fail:
  * mount's life, the error bit set in memory, the mount made read-only, its
  * `write_error` set when it has none, and the failure recorded for each
  * description's next fsync and syncfs to report (`vfs_wb_err_set`). An open
- * journal is aborted, so that no later commit has what the failure left out. A
+ * journal is aborted, so that no later commit has what the failure left out;
+ * without one the next sync tries again what the disk refused before. A
  * memory refusal alone is returned without recording a failure. Returns `rc`.
  */
 int ext2_writeback_error(struct ext2_mount *em, int rc)
@@ -826,6 +829,7 @@ int ext2_writeback_error(struct ext2_mount *em, int rc)
         klog(KLOG_WARN, "ext2", "writeback: error %d: remounting read-only", -rc);
     }
     vfs_wb_err_set(em->mnt, rc);
+    bcache_refused_again(em->dev);
     j = ext2_journal_try(em);
     if (j) {
         jbd2_abort(j, rc);
@@ -853,16 +857,20 @@ static uint32_t writeback_dirty(const struct ext2_writeback *wb)
 /** Mark dirty the held buffer `b` that a drain copied image `im` into: a
  * pointer block at the level its stage is for, a block of its file, or a
  * shared block, which clears a tag a freed block kept. A buffer of several
- * blocks has no level, since the others' bytes are no pointers: such a mount is
- * strict, and what the block names is on the medium already. */
+ * blocks has no level, since the others' bytes are no pointers: a journal
+ * orders the writes of such a volume. Whose data a block has goes with it
+ * (`bcache_data`). */
 static void drain_mark(const struct ext2_mount *em, struct bbuf *b, const struct ext2_image *im)
 {
-    if (em->block_size == BCACHE_BLOCK_BYTES && im->stage >= WB_LEAF && im->stage < WB_FEATURE) {
+    if (em->block_size == em->cache_bytes && im->stage >= WB_LEAF && im->stage < WB_FEATURE) {
         bcache_dirty_pointer(b, im->owner, im->stage - WB_LEAF + 1);
     } else if (im->owner || b->owner) {
         bcache_dirty_owned(b, im->owner);
     } else {
         bcache_dirty(b);
+    }
+    if (im->stage == WB_DATA && im->owner) {
+        bcache_data(b, cache_at(em, im->block), em->block_size, im->owner, im->fresh);
     }
 }
 
@@ -1004,7 +1012,7 @@ static void drain_inode_marks(struct ext2_mount *em, const struct ext2_image *im
 static struct bbuf *drain_buffer(struct ext2_mount *em, uint32_t block, int *rc)
 {
     struct bbuf *b =
-        ext2_cache_get(em, cache_block(em, block), em->block_size == BCACHE_BLOCK_BYTES, rc);
+        ext2_cache_get(em, cache_block(em, block), em->block_size == em->cache_bytes, rc);
 
     if (b && cache_at(em, block) + em->block_size > b->bytes) {
         bcache_release(b);
@@ -1484,7 +1492,7 @@ int ext2_writeback_room(struct ext2_mount *em, int synchronous)
  * buffer needs pages next to another's. The heap refuses a page at the
  * reserve without reclaiming, and the batch takes EXT2_WB_DATA + EXT2_WB_META
  * of them in a row, so a refused page is asked for again once reclaim has had
- * a turn (`ext2_memory_wait`), as Linux's allocator reclaims before it refuses
+ * a turn (`ext2_mount_again`), as Linux's allocator reclaims before it refuses
  * a page: on a machine of 32 MiB a mount failed here with the caches holding
  * 168 frames. A mount that cannot have them all, its caller being ended or the
  * device lost, fails with ENOMEM, gives back what it took and leaves `em->wb`
@@ -1493,7 +1501,7 @@ int ext2_writeback_room(struct ext2_mount *em, int synchronous)
  */
 int ext2_writeback_init(struct ext2_mount *em)
 {
-    struct ext2_writeback *wb = kzalloc(sizeof(*wb));
+    struct ext2_writeback *wb = ext2_mount_zalloc(em, sizeof(*wb));
     int i;
 
     if (!wb) {
@@ -1503,7 +1511,7 @@ int ext2_writeback_init(struct ext2_mount *em)
     for (i = 0; i < EXT2_WB_DATA + EXT2_WB_META; i++) {
         do {
             wb->slot[i] = kalloc_pages(1, 0);
-        } while (!wb->slot[i] && !ext2_write_killed() && ext2_memory_wait(em));
+        } while (!wb->slot[i] && ext2_mount_again(em, -ENOMEM));
         if (!wb->slot[i]) {
             ext2_writeback_free(wb);
             return -ENOMEM;

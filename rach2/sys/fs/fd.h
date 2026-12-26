@@ -115,6 +115,7 @@ typedef enum {
 #define OFD_APPEND   02000    /* O_APPEND: every write goes to end-of-file */
 #define OFD_NONBLOCK 04000    /* O_NONBLOCK: a would-block returns -EAGAIN */
 #define OFD_DSYNC    010000   /* O_DSYNC: a write ends with an fdatasync */
+#define OFD_ASYNC    020000   /* O_ASYNC as fcntl gives it, which `fasync` stands for */
 #define OFD_SYNC     04010000 /* O_SYNC, O_DSYNC's bit with __O_SYNC: an fsync */
 #define OFD_DIRECT   040000   /* O_DIRECT: reads and writes go around the cache */
 
@@ -140,21 +141,16 @@ struct vfs_name;
  * ahead is the `size` pages from `start`, and the reader's arrival at the
  * first of its last `async_size` pages, which carries the cache's mark,
  * starts the next window without waiting for it. Zero at the open but for
- * `prev_pos`. `ra_pages` and `random` are words that fadvise64 stores without
+ * `prev_pos`. `twice` and `random` are words that fadvise64 stores without
  * the description's lock, as Linux's `generic_fadvise` does.
  */
-/* The pages of the default readahead window: Linux's VM_READAHEAD_PAGES,
- * 128 KiB (include/linux/pagemap.h:1375), which `bdi_init` gives every
- * device (mm/backing-dev.c:1037). */
-#define FILE_RA_PAGES 32u
-
 struct file_ra_state {
     uint32_t start;      /* the first page of the last window */
     uint32_t size;       /* its pages */
     uint32_t async_size; /* the pages at its end that start the next one */
-    /* The most pages a window takes: 0 for FILE_RA_PAGES, and twice that
-     * after POSIX_FADV_SEQUENTIAL. */
-    uint32_t ra_pages;
+    /* 1 after POSIX_FADV_SEQUENTIAL: the most pages a window takes are twice
+     * the device's (`block_ahead_sectors`), as Linux doubles `ra_pages`. */
+    uint32_t twice;
     /* The byte after the last one a read took, all ones at the open, as
      * Linux's `file_ra_state_init` sets it (mm/readahead.c:138-142). */
     uint64_t prev_pos;
@@ -241,7 +237,9 @@ struct open_file {
     void *fhandle;
     /* With `vmnt`, the inode number the file had when it was opened: the key
      * a FIFO's pipe is found by, and the file's locks, on a type other than
-     * KRFFS, FAT32 and exFAT, which find both by `vnode` instead. */
+     * KRFFS, FAT32, exFAT and FUSE's, which find both by `vnode` instead.
+     * Without `vmnt`, the number of a device's node, once inotify has asked
+     * for it (OFD_WATCH_INO). */
     uint64_t ino;
     /* The description lock: read, write, lseek, getdents64 and ftruncate
      * hold the description for the length of the operation, so a sharer
@@ -288,14 +286,13 @@ struct open_file {
      * to `unpin`; NULL for every other description. */
     void *pin;
     /* What inotify reports of the description (`io/inotify.h`): the
-     * OFD_WATCH_* bits an open sets, and, for an open made while a watch
-     * existed, the inode number of the directory the file was opened in
-     * and its name there, from the heap, so that the directory's watches
-     * hear of its reads, writes and close. The last unref reports the close
-     * and frees the name. */
+     * OFD_WATCH_* bits an open sets, and the record of the entry of a
+     * directory or of a device in /dev, which have no `name`, so that the
+     * watches of the directory it is in now hear of what is done through it.
+     * The open makes the record while a watch is on the file system, and the
+     * last unref, which reports the close, puts it. */
     uint32_t watch_flags;
-    uint64_t parent_ino;
-    char *leaf;
+    struct vfs_name *place;
     /* For a description of a terminal, the console or a pty's slave, the
      * terminal's count of vhangups when it was opened; a later vhangup
      * leaves it hung up (`tty_desc_hung`), unless `tty_console`. */
@@ -312,15 +309,27 @@ struct open_file {
     /* The owner fcntl's F_SETOWN gave the description (fowner.h), with a
      * reference, which the last unref drops; NULL before the first. */
     struct fown *owner;
+    /* The record of O_ASYNC (fasync.h), NULL without the flag, which the
+     * release of the last descriptor takes off the object's queue. */
+    struct fasync *fasync;
+    /* 1 once a write with O_ASYNC found no room, until the owner is told of
+     * some (`fasync_no_room`). */
+    volatile unsigned int no_room;
 };
 
 /* An open(2) made the description, which reports its open and close, and
  * made it for writing; the file it is open on is a directory; the open
- * created the file, which the open's own report reads and clears. */
+ * created the file, which the open's own report reads and clears; the file is
+ * a FIFO, whose reads and writes its directory does not hear of; `ino` is the
+ * number of a device's node, which inotify asked for; and the open's O_TRUNC
+ * took the file's set-id bits, which its report reads and clears. */
 #define OFD_WATCH_OPEN  1u
 #define OFD_WATCH_WRITE 2u
 #define OFD_WATCH_DIR   4u
 #define OFD_WATCH_MADE  8u
+#define OFD_WATCH_FIFO  16u
+#define OFD_WATCH_INO   32u
+#define OFD_WATCH_SETID 64u
 
 /*
  * A file descriptor: what it refers to and the descriptor's own flags. A
@@ -383,6 +392,7 @@ static __inline__ unsigned fd_access_mode(const fd_entry_t *e)
 #define FD_MODE_RAW_POS  0x08u /* the offset is a raw disk window's `raw_offset` */
 #define FD_MODE_UNSIGNED 0x10u /* offsets are unsigned (FMODE_UNSIGNED_OFFSET) */
 #define FD_MODE_POS_HELD 0x20u /* an ops-backed transfer holds the description */
+#define FD_MODE_TOLD     0x40u /* inotify may hear of its reads and writes */
 
 /* The most chunks a table has (fd.c), enough for FD_NR_OPEN_MAX. */
 #define FD_CHUNKS 22
@@ -897,6 +907,11 @@ void fd_ofd_unlock(struct open_file *ofd);
  * a write or a truncation is for the length of its call: what an attachment
  * of the file asks before it takes the file. */
 int fd_node_busy(struct vfs_mount *mnt, void *node);
+
+/** Whether a description holds the file (`mnt`, `node`) by a directory entry,
+ * and none holds it by the entry of `but`, which may be NULL
+ * (`vfs_name_unused`). */
+int fd_node_named(struct vfs_mount *mnt, void *node, const struct vfs_name *but);
 
 /** 1 if `fd` is open and not closing, 0 otherwise. */
 int fd_is_valid(fd_table_t *table, int fd);

@@ -39,6 +39,7 @@ let
       ../../man/man1/opencode.1
       ../../man/man1/prism-appimage.1
       ../../man/man1/prismlauncher.1
+      ../../man/man1/rach2-disk-notice.1
       ../../man/man1/rach2-game.1
       ../../man/man1/rach2-labwc-settings.1
       ../../man/man1/rach2-language.1
@@ -74,8 +75,10 @@ let
       (lib.fileset.fileFilter (file: file.hasExt "nix") ../../tests/system/lenovo-visit)
       ../../tools/nix/space.sh
       ../../utils
+      ../../vendor/e2fsprogs/patches
       ../../vendor/gnu/desktop
       ../../vendor/gnu/desktops/xfce
+      ../../vendor/gnu/etc/gitconfig
       ../../vendor/gnu/games/rach2-game.sh
       ../../vendor/gnu/proton/dinput-shutdown.patch
       ../../vendor/gnu/proton/prepare_dinput.py

@@ -615,7 +615,8 @@ static uint64_t admit_data_at(struct vfs_mount *mnt, void *handle, uint64_t offs
  * cache still has to write of the block goes out before the answer, which is
  * that write's error if it fails: fallocate(2) leaves the cache alone, and the
  * bytes of the file that had the block before would land on what swap writes
- * there. */
+ * there. A file whose data the disk refused gives -EIO until that data is given
+ * up, which may take the block out of the file. */
 static int admit_bmap(struct vfs_mount *mnt, void *node, uint32_t index, uint64_t *block,
                       uint32_t *size)
 {
@@ -625,10 +626,11 @@ static int admit_bmap(struct vfs_mount *mnt, void *node, uint32_t index, uint64_
 
     ext2_em_enter_node(em, node);
     rc = ext2_writes(em) ? ext2_fresh_end(em, node) : 0;
+    rc = rc == 0 && ext2_refused_of(em, ((struct ext2_node *)node)->ino) ? -EIO : rc;
     rc = rc == 0 ? ext2_map_find(em, node, index, 1, &run) : rc;
     *block = rc == 0 ? run.phys : 0;
     if (*block != 0) {
-        uint64_t blk = (*block << em->block_shift) >> BCACHE_BLOCK_SHIFT;
+        uint64_t blk = (*block << em->block_shift) >> em->cache_shift;
 
         rc = bcache_state(em->dev, blk) == 2 ? bcache_sync_block(em->dev, blk) : 0;
     }
@@ -660,6 +662,12 @@ static int open_fdatasync(struct vfs_mount *mnt, void *handle)
     struct ext2_handle *h = handle;
 
     return ext2_fdatasync(mnt, h ? h->node : 0);
+}
+
+/** The `write_data` of `vfs_ops`, on the node held by the open handle. */
+static int open_write_data(struct vfs_mount *mnt, void *handle)
+{
+    return ext2_write_data(mnt, ((struct ext2_handle *)handle)->node);
 }
 
 /** The `read_frames` of `vfs_ops`, on the node held by the open handle. */
@@ -752,6 +760,9 @@ static const struct vfs_ops ext2_ops = {
     ext2_give,
     ext2_removal_takes,
     0, /* append */
+    ext2_seek_extent,
+    open_write_data,
+    0, /* known_ino */
 };
 
 const struct vfs_type vfs_ext2_type = {"ext2", ext2_mount, &ext2_ops,         0, 1,

@@ -140,13 +140,20 @@
  * them. */
 #define VM_PROT_HUGEPAGE    0x1000000u
 #define VM_PROT_NOHUGEPAGE  0x2000000u
+/* Kept the same way: MADV_SEQUENTIAL or MADV_RANDOM said how the region will be
+ * read, as Linux's VM_SEQ_READ and VM_RAND_READ, by which a fault of a disk
+ * file's page chooses the pages to read with it (`disk_window`, filemap.c).
+ * Each clears the other and MADV_NORMAL both. */
+#define VM_PROT_SEQREAD     0x4000000u
+#define VM_PROT_RANDREAD    0x8000000u
 /* Whether the protection `prot` has Linux's VM_READ: PROT_READ was asked. */
 #define VM_READABLE(prot)   (((prot) & (VM_PROT_READ | VM_PROT_NOREAD)) == VM_PROT_READ)
 /* The bits a change of the access bits keeps. */
 #define VM_PROT_KEPT                                                                              \
     (VM_PROT_NOWRITE | VM_PROT_NOEXEC | VM_PROT_IO | VM_PROT_WC | VM_PROT_UC | VM_PROT_DONTFORK | \
      VM_PROT_LOCKS | VM_PROT_SEALED | VM_PROT_SECRET | VM_PROT_WIPEONFORK | VM_PROT_PKEY |        \
-     VM_PROT_ACCOUNT | VM_PROT_NORESERVE | VM_PROT_VVAR | VM_PROT_HUGEPAGE | VM_PROT_NOHUGEPAGE)
+     VM_PROT_ACCOUNT | VM_PROT_NORESERVE | VM_PROT_VVAR | VM_PROT_HUGEPAGE | VM_PROT_NOHUGEPAGE | \
+     VM_PROT_SEQREAD | VM_PROT_RANDREAD)
 
 /* The kind of a region, which /proc/PID/maps reports and the fault, fork
  * and brk paths read. */
@@ -182,7 +189,9 @@ typedef enum {
  * region writes it in place and a private region copies it on its first
  * write. It returns 0 for a resident page, 1 after a file-system read,
  * -ENXIO past EOF, or another negative errno when no page can be had, and
- * may sleep. A device region's `device`, set by `vm_device_map` alone,
+ * may sleep. `prot` is the region's protection, whose VM_PROT_SEQREAD,
+ * VM_PROT_RANDREAD and VM_PROT_EXEC tell a disk file which pages to read
+ * besides. A device region's `device`, set by `vm_device_map` alone,
  * gives the physical address of page `pgoff` in `*phys` and returns 0, -1
  * when the object has no page there now, which raises SIGBUS, or 1 to run
  * the access again, as `struct vm_device_ops`'s `page` says; it may sleep.
@@ -213,7 +222,7 @@ struct vm_spaces;
 struct vm_file {
     uint32_t refs;
     int (*fill)(struct vm_file *f, uint32_t pgoff, uintptr_t phys);
-    int (*share)(struct vm_file *f, uint32_t pgoff, uintptr_t *phys);
+    int (*share)(struct vm_file *f, uint32_t pgoff, uintptr_t *phys, uint32_t prot);
     void (*release)(struct vm_file *f);
     char *path;           /* the file's path for /proc/PID/maps, or NULL */
     struct vm_file *dead; /* the next file waiting for `vm_file_reap` */
@@ -624,12 +633,6 @@ int vm_device_access(struct vm_file *f, uint64_t offset, void *buf, uint32_t len
 /** Take a reference to `f`; NULL is ignored. */
 void vm_file_get(struct vm_file *f);
 
-/** Take a reference to `f` unless its last one has gone, as Linux's
- * get_file_rcu: 1 when taken, 0 for a file that waits for `vm_file_reap`.
- * For a walk that finds `f` with no reference of its own, since a region's
- * last put runs under the regions' lock alone. */
-int vm_file_tryget(struct vm_file *f);
-
 /** Drop a reference to `f`; NULL is ignored. The last one does not release
  * the file but puts it on the list `vm_file_reap` empties, so that a change
  * to the regions never sleeps part way through. The count falls to 0 under
@@ -638,10 +641,6 @@ int vm_file_tryget(struct vm_file *f);
  * The calling thread's next `mm_reap` returns once the file is released,
  * whichever thread does that. */
 void vm_file_put(struct vm_file *f);
-
-/** `vm_file_put` for a caller that does not wait for the release, nor does
- * its next `mm_reap`. */
-void vm_file_leave(struct vm_file *f);
 
 /** Take a reference to `f` for a region that maps it, or for the mapping a
  * call makes or moves; NULL is ignored. A record is made with the first. */
@@ -749,13 +748,13 @@ int vm_protect_key(vm_space_t *vm, uintptr_t start, uintptr_t end, uint32_t prot
 
 /**
  * Set the bits `set` and clear the bits `clear` of VM_PROT_DONTFORK,
- * VM_PROT_SEALED, VM_PROT_WIPEONFORK, VM_PROT_HUGEPAGE and VM_PROT_NOHUGEPAGE
- * in the protection of each region of [start, end), which regions must
- * cover without a gap, splitting and merging as `vm_protect` does; the two
- * of huge pages leave device memory and the vDSO's data page as they are,
- * as Linux's hugepage_madvise passes over VM_SPECIAL. Returns 0; -1 for a
- * gap; -2 when a split has no room. An error leaves the regions as they
- * were.
+ * VM_PROT_SEALED, VM_PROT_WIPEONFORK, VM_PROT_HUGEPAGE, VM_PROT_NOHUGEPAGE,
+ * VM_PROT_SEQREAD and VM_PROT_RANDREAD in the protection of each region of
+ * [start, end), which regions must cover without a gap, splitting and merging
+ * as `vm_protect` does; the two of huge pages leave device memory and the
+ * vDSO's data page as they are, as Linux's hugepage_madvise passes over
+ * VM_SPECIAL. Returns 0; -1 for a gap; -2 when a split has no room. An error
+ * leaves the regions as they were.
  */
 int vm_advise(vm_space_t *vm, uintptr_t start, uintptr_t end, uint32_t set, uint32_t clear);
 

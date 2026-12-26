@@ -98,7 +98,7 @@ Cases of `tests/run nix-boot` but for the second. They had run on #7006, but for
 
 ## Volumes without a journal
 
-`ext2cut`'s `runtime`: 6,052 cuts after the split at hour zero (b368ded17d), 6,028 at 76cc90fea5 and 5,977 at 1ca29500b0.
+`ext2cut`'s `runtime`: 6,052 cuts after the split at hour zero (b368ded17d), 6,028 at 76cc90fea5, 5,977 at 1ca29500b0, and 5,977 at 0fa94e6087, with several writes at once and the volume's own block in the cache. The other loads of that day are in [several-writes.md](several-writes.md#the-proof).
 
 ## Turns with Linux
 

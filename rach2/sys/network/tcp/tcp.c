@@ -6866,7 +6866,8 @@ int tcp_snapshot(struct tcp_row **rows)
             out[n].backlog = SOCK_ACCEPT_BACKLOG - 1;
         }
         out[n].uid = t->uid;
-        out[n].inode = t->inode;
+        out[n].inode = t->sock && t->state != TCP_TIME_WAIT ? t->inode : 0;
+        out[n].cookie = t->inode;
         out[n].snd_wnd = t->snd_wnd;
         out[n].cwnd = t->cwnd;
         out[n].in_flight = tcp_span(t->snd_nxt, t->snd_una);

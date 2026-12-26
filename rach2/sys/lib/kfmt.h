@@ -32,7 +32,8 @@ typedef void (*putc_fn_t)(char);
  * and the letter, and are padded on the left to that width, so `%02x`
  * writes a byte as two hex digits. A numeric conversion takes an `l` before
  * its letter for a long or an unsigned long, and a `z` for a `size_t` or a
- * `ssize_t`, which are as wide as a long; without one it reads an int. `ap`
+ * `ssize_t`, which are as wide as a long; without one it reads an int. `%u`
+ * alone takes `ll` too, for a `uint64_t`, such as the number of a block. `ap`
  * is consumed left to right; a character is read as `int`, which is what
  * the call passed.
  *

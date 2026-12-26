@@ -221,6 +221,7 @@ int xhci_device_packet_size(struct xhci_ctrl *hc, int device, int max_packet)
 #define CMD_ENABLE   5
 #define CMD_OPEN     6
 #define CMD_RECONFIG 7
+#define CMD_TOGGLE   8
 static struct {
     int pending;   /* a command issued and not yet answered */
     int answer;    /* 1 to answer it with `status`, 0 to leave it */
@@ -342,9 +343,10 @@ static int request(int brequest, int desc_type, int windex)
 
 /*
  * Issue a command on `endpoint`, with the preconditions the driver keeps: a
- * stop is issued only on a running endpoint, a reset only on a halted one,
- * a dequeue only on one that is stopped or in the Error state (xHCI 1.2,
- * 4.6.9, 4.6.8, 4.6.10); the endpoint's state moves on with the command's
+ * stop is issued only on a running endpoint, a reset only on a halted one, the
+ * toggle's reset only on a stopped one, and a dequeue only on one that is
+ * stopped or in the Error state (xHCI 1.2, 4.6.9, 4.6.8, 4.6.10); the
+ * endpoint's state moves on with the command's
  * success.
  */
 static int ring_issue(int what, int endpoint)
@@ -354,6 +356,7 @@ static int ring_issue(int what, int endpoint)
     }
     if ((what == CMD_STOP && ring.ep_state != XHCI_EP_RUNNING) ||
         (what == CMD_RESET && ring.ep_state != XHCI_EP_HALTED) ||
+        (what == CMD_TOGGLE && ring.ep_state != XHCI_EP_STOPPED) ||
         (what == CMD_DEQUEUE && ring.ep_state != XHCI_EP_STOPPED &&
          ring.ep_state != XHCI_EP_ERROR)) {
         return -1;
@@ -365,7 +368,7 @@ static int ring_issue(int what, int endpoint)
     ring.count++;
     ring.pending = 1;
     ring.last_what = what;
-    cm_log("?sRqxeoC"[what]);
+    cm_log("?sRqxeoCt"[what]);
     return 0;
 }
 
@@ -464,6 +467,9 @@ int xhci_command_done(struct xhci_ctrl *hc, struct usb_command_result *out)
 
         if (what == CMD_STOP || what == CMD_RESET || what == CMD_DEQUEUE) {
             ring.ep_state = XHCI_EP_STOPPED;
+        }
+        if (what == CMD_TOGGLE) {
+            ring.ep_state = XHCI_EP_RUNNING;
         }
     }
     return ring.status == USB_XFER_OK ? 1 : -1;
@@ -761,6 +767,12 @@ int xhci_endpoint_dequeue_here(struct xhci_ctrl *hc, int device, int endpoint)
 {
     (void)device;
     return ring_issue(CMD_DEQUEUE, endpoint);
+}
+/** Issue the reset of the data toggle, recorded as `CMD_TOGGLE`. */
+int xhci_endpoint_toggle_reset(struct xhci_ctrl *hc, int device, int endpoint)
+{
+    (void)device;
+    return ring_issue(CMD_TOGGLE, endpoint);
 }
 /** Return the endpoint's state as the row set it in `ring.ep_state`. */
 int xhci_endpoint_state(struct xhci_ctrl *hc, int device, int endpoint)
@@ -1116,6 +1128,75 @@ static struct usb_device_state *hid_at(int i, int slot, int protocol)
     d->hid->at[0].ep_dci = 3;
     d->hid->at[0].live = 1;
     return d;
+}
+
+/**
+ * Check `usb_core_clear_halt` on `endpoint` of a stick, which is in the state
+ * `state`: it issues the `n` commands of `want`, one a call, each once the last
+ * was answered, and is done with the last answer, with the transfers retired
+ * once and the turn given back.
+ */
+static void clear_row(const char *what, int state, int endpoint, const int *want, int n)
+{
+    int i, ok;
+
+    usb_core_reset();
+    ring_reset();
+    (void)stick_at(0, ST_RUNNING, 1);
+    ring.ep_state = state;
+    ok = usb_core_clear_halt(the_ctrl, 1, endpoint) == 0 && ring.quiescing_on == 1;
+    for (i = 0; i < n; i++) {
+        ok = ok && ring.count == i + 1 && ring.issued[i] == want[i] &&
+             ring.endpoint[i] == endpoint && enumerating[0] == 0 && ring.quiescing_off == 0;
+        ok = ok && usb_core_clear_halt(the_ctrl, 1, endpoint) == 0 && ring.count == i + 1;
+        ring.answer = 1;
+        ok = ok && usb_core_clear_halt(the_ctrl, 1, endpoint) == (i + 1 == n);
+    }
+    CHECK(what, ok && ring.count == n && ring.retired_all == 1 && ring.quiescing_off == 1 &&
+                    enumerating[0] == -1);
+}
+
+/**
+ * Check the clear of an endpoint whose device begins its data toggle again. The
+ * reset of a halted endpoint begins the controller's too, and any other has it
+ * begun by a command of its own, but for the control endpoint, which has none.
+ * One that is refused or fails gives the turn back.
+ */
+static void clear_rows(void)
+{
+    static const int running[] = {CMD_STOP, CMD_DEQUEUE, CMD_TOGGLE};
+    static const int halted[] = {CMD_RESET, CMD_DEQUEUE};
+    int way;
+
+    clear_row("the clear of a running endpoint begins its toggle again", XHCI_EP_RUNNING, 4,
+              running, 3);
+    clear_row("and so does that of a stopped one", XHCI_EP_STOPPED, 4, &running[1], 2);
+    clear_row("and of one in the Error state", XHCI_EP_ERROR, 3, &running[1], 2);
+    clear_row("a halted one's reset has done it", XHCI_EP_HALTED, 3, halted, 2);
+    clear_row("and the control endpoint has none", XHCI_EP_RUNNING, 1, running, 2);
+    clear_row("halted or not", XHCI_EP_HALTED, 1, halted, 2);
+
+    for (way = 0; way < 3; way++) {
+        usb_core_reset();
+        ring_reset();
+        (void)stick_at(0, ST_RUNNING, 1);
+        ring.ep_state = XHCI_EP_STOPPED;
+        CHECK("the dequeue goes out", usb_core_clear_halt(the_ctrl, 1, 3) == 0);
+        ring.answer = 1;
+        ring.refuse_issue = way == 0;
+        CHECK("the toggle's reset goes out, or is refused",
+              usb_core_clear_halt(the_ctrl, 1, 3) == (way == 0 ? -1 : 0));
+        if (way == 1) {
+            ring.answer = 1;
+            ring.status = USB_XFER_FAILED;
+        } else {
+            core_ms += STEP_MS;
+        }
+        CHECK("and fails the clear when it fails or is never answered",
+              way == 0 || usb_core_clear_halt(the_ctrl, 1, 3) == -1);
+        CHECK("with the turn given back",
+              enumerating[0] == -1 && ring.quiescing_off == 1 && dev_at(0)->quiesce_stage == 0);
+    }
 }
 
 /**
@@ -2984,6 +3065,7 @@ int main(int argc, char **argv)
     }
 
     quiesce_rows();
+    clear_rows();
     slot_timeout_rows();
     leds_rows();
     long_report_rows();

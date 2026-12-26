@@ -92,6 +92,20 @@ uint64_t filemap_anon_ino(const struct vm_file *f);
  * that is not a mapped file. It lives as long as a reference to `f`. */
 const fd_entry_t *filemap_entry(const struct vm_file *f);
 
+/**
+ * The pages `first + i`, for `i` below `count`, at most 32, of the file that
+ * `f` maps that are in memory, mapped or not, a bit each, for mincore(2), as
+ * Linux's mincore_page asks the page cache: the pages a file in memory or
+ * shared anonymous memory has, those in the swap cache among them
+ * (`shmem_incore`), and of any other file those its mappings share, those the
+ * file page cache has and those its type counts for cachestat(2), a page just
+ * written among them. None for a file no cache keeps, whose next fault reads it
+ * again, and for a region object that is not a mapped file. The answer may be
+ * old once it is given, as on Linux. May sleep; the caller holds a reference to
+ * `f`, and neither the regions' lock nor a file's.
+ */
+uint32_t filemap_incore(const struct vm_file *f, uint32_t first, uint32_t count);
+
 /** Whether the pages `f` maps are memory's own, with no file on a disk
  * behind them: a tmpfs file's, a memfd's, shared anonymous memory's. Linux
  * counts such pages in a process's RssShmem, and a disk file's in RssFile. */
@@ -146,8 +160,9 @@ int filemap_disk_pages(const struct vm_file *f);
  * than before on a machine with more to reclaim. Returns what `rmap_unmap`
  * returns, with `*freed` 1 when the frame went back to the allocator, or -1
  * for a frame that is neither. From a thread that holds
- * no page-table lock; nothing here sleeps, and a mapping whose last region
- * goes meanwhile is left to kmmput (`mm_file_put_async`).
+ * no page-table lock; nothing here sleeps, and the release of a mapping whose
+ * last region goes meanwhile waits for the end of the call, so that who unmaps
+ * a file finds it closed.
  */
 int filemap_reclaim(uintptr_t phys, int *freed);
 
@@ -166,11 +181,52 @@ int filemap_reclaim(uintptr_t phys, int *freed);
  */
 uint32_t filemap_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *ended, int *same);
 
-/** Whether the file `ino` of `mnt` has resident pages for any private or shared
- * mapping, or dirty pages its last mapping left, which descriptor writes must
- * update and fsync writes (`filemap_sync_file`). Asked under the file's lock
- * (`vfs_node_lock`), a no stays true until it is let go, since a page joins a
- * file's pages only at a fault, which takes that lock. */
+/* A place in a walk over the pages of one file: the page, 0 when the walk
+ * begins anew, the frames the file's table still has from there on, and whether
+ * the walk took a page or had to leave one. */
+struct filemap_place {
+    uint32_t page, left;
+    int found;
+};
+
+/* Where the walk of a memory group over the files' pages goes on: the files
+ * still to come, by the place of their records, and the place in the file whose
+ * record has the number `made`. All zeros at the start. */
+struct filemap_hand {
+    uint32_t bucket;
+    uint64_t below, made;
+    struct filemap_place at;
+};
+
+/**
+ * `filemap_scan` for the memory group the calling thread reclaims for
+ * (`mem_reclaim_in`), whose pages alone it takes, from the group's own place
+ * `hand`, which it moves: the machine's walk takes other pages, and its rounds,
+ * by which a turn of kswapd ends, must not count a walk that left them. It
+ * waits for the lock of a file that is held, two ticks in all. With interrupts
+ * on, in a process that holds no lock.
+ */
+uint32_t filemap_scan_group(struct filemap_hand *hand, uint32_t want, uint32_t scan,
+                            uint32_t *scanned, int *ended);
+
+/**
+ * Rest for two ticks at the end of a write(2) of the file `ino` of `mnt`, with
+ * every lock of the write let go, when reclaim has found the file's lock held:
+ * reclaim never waits for that lock, and a program that writes a file with one
+ * large call after another lets it go for an instant between two, so that the
+ * file's pages in memory could not be given back while it wrote. Linux's
+ * reclaim takes a folio's own lock alone. Nothing for a file that no program
+ * maps, for one whose last rest ended less than two ticks before, or for a
+ * caller that holds a file's lock. Sleeps.
+ */
+void filemap_write_rest(const struct vfs_mount *mnt, uint64_t ino);
+
+/** Whether the file `ino` of `mnt` has resident pages for any private or
+ * shared mapping, a page that a fault of one reads now, or dirty pages its
+ * last mapping left, which descriptor writes must update and fsync writes
+ * (`filemap_sync_file`). Asked under the file's lock (`vfs_node_lock`), a no
+ * stays true until it is let go, since a page joins a file's pages only at a
+ * fault, which takes that lock. */
 int filemap_disk_mapped(const struct vfs_mount *mnt, uint64_t ino);
 
 /** Whether the pages in memory of the disk file `ino` of `mnt` may hold
@@ -205,6 +261,7 @@ int filemap_memory_shared_writable(const struct vfs_mount *mnt, void *node);
  * into the file's pages in memory, clean or dirty, setting no dirty bit, since
  * the file has the bytes: every byte a write puts in the file is in the pages
  * before the file's lock goes, so that no write-back puts older bytes over it.
+ * A fault that reads one of the pages with the lock let go reads it again.
  * The caller holds the file's lock, and made the write from `buf` under the
  * same hold of it. Does not sleep or allocate. */
 void filemap_disk_written(const struct vfs_mount *mnt, uint64_t ino, uint64_t off, const void *buf,
@@ -250,7 +307,9 @@ int32_t filemap_read_resident(const struct open_file *ofd, uint64_t off, char *d
 
 /** After a truncation of the file `ino` of `mnt` to `size`, free the pages
  * in memory past the new end, which are first taken out of every mapping
- * (`shmem_truncate`), and clear their dirty bits; the pages that the mappings
+ * (`shmem_truncate`), and clear their dirty bits; a fault that reads one of
+ * them, or the page with the new end, with the file's lock let go looks at the
+ * size again and reads anew what is left. The pages that the mappings
  * of a file with no record hold past it, such as one of the RAM root, are
  * taken out of them too, private copies among them. The caller holds the
  * file's lock, or the mount's namespace lock on a type whose changes take
@@ -271,9 +330,10 @@ void filemap_file_grows(struct vfs_mount *mnt, void *node, uint64_t to);
 
 /** After a hole was punched in the file `ino` of `mnt`, or a range of it
  * zeroed, make the `len` bytes at `off` zeros in the file's pages in memory,
- * where mappings show them. The caller holds the file's lock and has written
- * the dirty pages under it before the change (`filemap_write_file`), so that
- * none holds a store the file lacks. */
+ * where mappings show them, and have a fault that reads one of the pages with
+ * the file's lock let go read it again. The caller holds the file's lock and
+ * has written the dirty pages under it before the change
+ * (`filemap_write_file`), so that none holds a store the file lacks. */
 void filemap_file_zeroed(const struct vfs_mount *mnt, uint64_t ino, uint64_t off, uint64_t len);
 
 /** For fsync of the file `ofd` is open on, write the file's dirty pages

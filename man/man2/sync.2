@@ -39,6 +39,13 @@ Buffers whose writes fail remain dirty for a later attempt, until the
 unmount drops them unwritten.
 A failed buffer write makes mounts on that device read-only for the
 rest of their lifetime.
+On ext2, ext3 and ext4 a failed write of a file's data does not: once the
+disk has refused the data twice it is lost, and the file system goes on.
+The error is recorded for the file and for
+.Fn syncfs
+as that of a shared mapping's page is, below.
+Bytes written over older ones of the file then leave the older ones on the
+disk, and bytes written where the file had none read as zeros.
 .Pp
 .Fn syncfs
 flushes everything
@@ -187,7 +194,8 @@ failure once, even when a later write of the same blocks succeeds.
 A description opened after a failure reports it only when no
 description has reported it yet.
 Two calls on one description at once report it once between them.
-The first failure also keeps the mount read-only until it is unmounted.
+The first failure also keeps the mount read-only until it is unmounted, but
+for one of a file's data on ext2, ext3 and ext4.
 .Pp
 .Fn fdatasync
 runs the file system's fdatasync operation where it has one, and
@@ -229,11 +237,32 @@ length or a range past the largest offset is
 and an object other than a regular file, directory, block device or
 symbolic link
 .Er ESPIPE .
-With
 .Dv SYNC_FILE_RANGE_WRITE
-it writes out the whole file's data, as
+gives the device the changed data of the whole file, which covers the
+range, and returns once the device has answered, where Linux may return
+with the writes under way.
+As on Linux it neither commits a journal nor flushes the device's cache,
+and it writes no inode, so the data is on stable storage only after a later
+.Fn fsync
+or
+.Fn fdatasync .
+A program with many files to sync calls it on each and then
+.Fn fsync
+on one, whose flush serves them all where the file system has a journal.
+A file system with no such step of its own, as KRFFS and a
+.Cm fuse
+mount, does what
 .Fn fdatasync
-does, which covers the range.
+does.
+.Dv SYNC_FILE_RANGE_WAIT_BEFORE
+and
+.Dv SYNC_FILE_RANGE_WAIT_AFTER
+have no write to wait for.
+Either has the call report a write-back error, once for the description,
+as
+.Fn fsync
+does; without one the error is left for the next
+.Fn fsync .
 .Sh RETURN VALUES
 .Fn sync
 has no return value; its kernel call always returns 0.

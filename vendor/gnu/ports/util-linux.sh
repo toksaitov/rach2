@@ -20,7 +20,8 @@
 # before pkg-config, and in a cross build takes the build host's script when
 # no prefixed one exists; a Debian or Ubuntu host's answers -ltinfo, which the
 # root's ncurses does not have, since its terminfo layer is in libncursesw.
-# The root's own script answers instead.
+# The root's own script answers instead. The patch keeps findmnt --verify from
+# warning of a line of /etc/fstab that names several types.
 VERSION=2.42.4
 DEPENDS=ncurses
 CACHE="NCURSESW6_CONFIG=$ROOT/usr/bin/ncursesw6-config"
@@ -31,6 +32,14 @@ CONFIGURE_ARGS="--bindir=/usr/bin --sbindir=/usr/sbin --libdir=/usr/lib --disabl
 --disable-setpriv --disable-kill --disable-uuidd --without-python --without-systemd \
 --without-udev --without-selinux --without-audit --without-readline --without-cap-ng \
 --without-btrfs --without-cryptsetup --without-econf --without-libmagic --enable-newgrp"
+
+port_build()
+{
+    patch -d "$SRC" -p1 -F 0 --forward --silent <"$DIR/ports/util-linux-fstype-list.patch"
+    configure_autoconf
+    # shellcheck disable=SC2046 # one word or none
+    make $(libtool_static)
+}
 
 port_install()
 {

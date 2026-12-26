@@ -2,6 +2,7 @@
 
 #include "fusefs.h"
 
+#include "../../io/inotify.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../lib/rcu.h"
@@ -49,9 +50,14 @@ struct fuse_node *fuse_node_find(struct fuse_fs *fs, uint64_t id)
 {
     struct fuse_node *n;
 
-    for (n = *node_bucket(fs, id); n && n->id != id; n = n->next) {
+    for (n = *node_bucket(fs, id); n && (n->id != id || n->stale); n = n->next) {
     }
     return n;
+}
+
+int fuse_node_permission(const struct fuse_node *n)
+{
+    return n->stale ? -EIO : fuse_permission(n->fs);
 }
 
 /** Allocate a node and add it to the mount's table of held identities. */
@@ -119,12 +125,27 @@ static void attrs_end(const struct fuse_node *n)
     }
 }
 
+/** Free the records of names from `*at` on, none of a request still out. */
+static void gone_free(struct fuse_gone **at)
+{
+    struct fuse_gone *g;
+
+    while ((g = *at) != NULL) {
+        *at = g->next;
+        kfree(g);
+    }
+}
+
 /** End the node `n`, whose last hold has gone, under the lock: its parent,
- * whose hold is the caller's from here, or NULL. */
+ * whose hold is the caller's from here, or NULL. The watches of a file with no
+ * name left end, unless its number is another file's by now. */
 static struct fuse_node *node_end(struct fuse_node *n)
 {
     struct fuse_node *parent = n->parent;
 
+    if (n->removed && !n->stale && n->fs->mnt) {
+        inotify_gone(n->fs->mnt, n->attr.ino);
+    }
     attrs_end(n);
     *n->link = n->next;
     if (n->next) {
@@ -132,6 +153,7 @@ static struct fuse_node *node_end(struct fuse_node *n)
     }
     fuse_made_drop(n);
     fuse_cache_free(n);
+    gone_free(&n->gone);
     forget(n->fs, n->id, n->lookups);
     call_rcu(&n->rcu, node_free);
     return parent;
@@ -174,13 +196,14 @@ static struct fuse_node *kept_take(struct fuse_fs *fs, struct fuse_node **at)
 /** Whether `n`, whose last hold the caller gives back under the lock, is kept
  * for the failure it has to tell (`fuse_put`): the hold is the list's then, and
  * the node longest on a full list ends. One with no name left is not, by the
- * removals seen here or by the count of links the daemon gave. */
+ * removals seen here or by the count of links the daemon gave, nor one whose
+ * identity is another file's. */
 static int node_keep(struct fuse_node *n)
 {
     struct fuse_fs *fs = n->fs;
     struct fuse_node **at = &fs->kept;
 
-    if (n->kept || n->removed || !n->attr.nlink || n->refs != 1 || !fuse_wb_untold(n)) {
+    if (n->kept || n->removed || n->stale || !n->attr.nlink || n->refs != 1 || !fuse_wb_untold(n)) {
         return 0;
     }
     node_renew(n);
@@ -217,13 +240,102 @@ static void kept_end(struct fuse_node *n)
 void fuse_name_gone(struct fuse_node *n)
 {
     if (n->attr.nlink) {
-        n->attr.nlink--;
+        n->attr.nlink = n->type == FUSE_MODE_DIR ? 0 : n->attr.nlink - 1;
     }
     if (!n->attr.nlink) {
         n->removed = 1;
         if (n->kept) {
             kept_end(n);
         }
+    }
+}
+
+/* The most names that a node remembers as taken here. A DELETE comes soon after
+ * the change that it tells of, if at all. */
+#define FUSE_GONE_MOST 16u
+
+/** The link that holds the record of `name` in the directory `dir` among those
+ * of `n`, or the link at their end. */
+static struct fuse_gone **gone_slot(struct fuse_node *n, uint64_t dir, const char *name)
+{
+    struct fuse_gone **at = &n->gone;
+
+    while (*at && ((*at)->dir != dir || !same_name((const char *)(*at + 1), name))) {
+        at = &(*at)->next;
+    }
+    return at;
+}
+
+/** Remember that a request about to go to the daemon takes `name` in `dir`
+ * from `n`: the record, for `gone_end`. NULL, and nothing is remembered, for
+ * no node, for one whose names nobody counts, which any but a file of the
+ * writeback cache is, and when the heap has no room, so that a DELETE counts.
+ * */
+static struct fuse_gone *gone_begin(struct fuse_node *n, const struct fuse_node *dir,
+                                    const char *name)
+{
+    uint32_t len = (uint32_t)k_strlen(name) + 1u, i;
+    struct fuse_gone **at, *g;
+
+    if (!n || !fuse_wb_on(n) || !(g = kmalloc(sizeof(*g) + len))) {
+        return NULL;
+    }
+    fuse_gone_back(n, dir->id, name);
+    g->next = n->gone;
+    g->dir = dir->id;
+    g->out = 1;
+    g->told = 0;
+    k_memcpy((char *)(g + 1), name, len);
+    n->gone = g;
+    at = &g->next;
+    for (i = 1; *at && i < FUSE_GONE_MOST; i++) {
+        at = &(*at)->next;
+    }
+    gone_free(at);
+    return g;
+}
+
+/** End the record `g` that `gone_begin` gave for `n`, or NULL, with the answer
+ * `rc` of the request: whether the name is gone, by the request or, when that
+ * failed, by the daemon itself, whose DELETE came meanwhile. The record stays
+ * for a DELETE that has yet to come. */
+static int gone_end(struct fuse_node *n, struct fuse_gone *g, int rc)
+{
+    struct fuse_gone **at = n ? &n->gone : NULL;
+    int told = g && g->told;
+
+    if (g) {
+        g->out = 0;
+    }
+    if (told || (g && rc != 0)) {
+        while (*at != g) {
+            at = &(*at)->next;
+        }
+        *at = g->next;
+        kfree(g);
+    }
+    return rc == 0 || told;
+}
+
+int fuse_gone_told(struct fuse_node *n, uint64_t dir, const char *name)
+{
+    struct fuse_gone *g = *gone_slot(n, dir, name);
+
+    if (g && g->out) {
+        g->told = 1;
+    } else if (g) {
+        fuse_gone_back(n, dir, name);
+    }
+    return g != NULL;
+}
+
+void fuse_gone_back(struct fuse_node *n, uint64_t dir, const char *name)
+{
+    struct fuse_gone **at = gone_slot(n, dir, name), *g = *at;
+
+    if (g && !g->out) {
+        *at = g->next;
+        kfree(g);
     }
 }
 
@@ -285,11 +397,35 @@ static int set_parent(struct vfs_mount *mnt, struct fuse_node *node, struct fuse
     return 0;
 }
 
-/** Validate an inode type before using the daemon's attributes in the VFS. */
-static int type_valid(uint32_t type)
+/** Whether the daemon's attributes have a type and numbers in range, for use in
+ * the VFS. */
+static int attr_valid(const struct fuse_attr *attr)
 {
-    return type == 0010000u || type == 0020000u || type == FUSE_MODE_DIR || type == 0060000u ||
-           type == FUSE_MODE_REG || type == FUSE_MODE_LINK || type == 0140000u;
+    uint32_t type = attr->mode & FUSE_MODE_TYPE;
+
+    return (type == 0010000u || type == 0020000u || type == FUSE_MODE_DIR || type == 0060000u ||
+            type == FUSE_MODE_REG || type == FUSE_MODE_LINK || type == 0140000u) &&
+           attr->size <= 0x7fffffffffffffffull && attr->atime_nsec < 1000000000u &&
+           attr->mtime_nsec < 1000000000u && attr->ctime_nsec < 1000000000u;
+}
+
+/** Set `n` apart from the file that has its identity by now, as Linux's
+ * `fuse_make_bad` does: whoever holds it gets EIO for each use, since a request
+ * would reach the other file, and a write-back fails so. A directory loses its
+ * place and the names kept in it. Nothing kept for its failure alone stays. */
+static void node_outdate(struct vfs_mount *mnt, struct fuse_node *n)
+{
+    if (n->kept) {
+        kept_end(n);
+        return;
+    }
+    fuse_hold(mnt, n);
+    n->stale = 1;
+    if (n->type == FUSE_MODE_DIR) {
+        fuse_names_drop_dir(n);
+        set_parent(mnt, n, NULL, NULL);
+    }
+    fuse_put(mnt, n);
 }
 
 /** Take the attributes of the entry `out` of `n`, of a request sent at
@@ -332,12 +468,12 @@ int fuse_take_entry(struct vfs_mount *mnt, struct fuse_node *dir, const char *na
         return -ENOENT;
     }
     n = fuse_node_find(fs, out->nodeid);
-    if (n && n->kept && type_valid(type) && (n->type != type || n->generation != out->generation)) {
-        kept_end(n); /* the identity is another file's by now */
-        n = fuse_node_find(fs, out->nodeid);
+    if (n && n->id != FUSE_ROOT && attr_valid(&out->attr) &&
+        (n->type != type || n->generation != out->generation)) {
+        node_outdate(mnt, n);
+        n = NULL;
     }
-    if (!type_valid(type) ||
-        (n && (n->type != type || (n->id != FUSE_ROOT && n->generation != out->generation)))) {
+    if (!attr_valid(&out->attr) || (n && n->type != type)) {
         rc = -EIO;
     } else if (!n && !(n = node_new(fs, out->nodeid, type))) {
         rc = -ENOMEM;
@@ -382,7 +518,7 @@ static int entry_call(struct vfs_mount *mnt, struct fuse_node *dir, uint32_t op,
     uint32_t epoch = dir->fs->names_epoch;
     uint64_t version = dir->fs->attr_version;
     void *n;
-    int rc = fuse_permission(dir->fs);
+    int rc = fuse_node_permission(dir);
 
     if (rc == 0) {
         rc = fuse_conn_ready(fc);
@@ -444,7 +580,7 @@ int fuse_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
         : d->id == FUSE_ROOT ? d
                              : NULL;
     if (n) {
-        rc = fuse_permission(d->fs);
+        rc = fuse_node_permission(d);
         if (rc == 0) {
             fuse_hold(mnt, n);
             *node = n;
@@ -452,7 +588,7 @@ int fuse_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
         return rc;
     }
     if (!dot_name(name)) {
-        rc = fuse_permission(d->fs);
+        rc = fuse_node_permission(d);
         if (rc != 0) {
             return rc;
         }
@@ -483,9 +619,7 @@ static int import_attr(struct fuse_node *n, const struct fuse_attr *attr, struct
 {
     struct userns *ns = fuse_conn_userns(n->fs->conn);
 
-    if ((attr->mode & FUSE_MODE_TYPE) != n->type || attr->size > 0x7fffffffffffffffull ||
-        attr->atime_nsec >= 1000000000u || attr->mtime_nsec >= 1000000000u ||
-        attr->ctime_nsec >= 1000000000u) {
+    if ((attr->mode & FUSE_MODE_TYPE) != n->type || !attr_valid(attr)) {
         return -EIO;
     }
     k_memset(st, 0, sizeof(*st));
@@ -508,7 +642,7 @@ static int import_attr(struct fuse_node *n, const struct fuse_attr *attr, struct
 }
 
 /** Put `fresh` in the node, for readers without the lock whole in its mode and
- * owner (`fuse_walk_attrs`). */
+ * owner (`fuse_walk_attrs`) and in its number (`fuse_known_ino`). */
 static void attr_store(struct fuse_node *n, const struct vfs_stat *fresh)
 {
     n->attr_seq++;
@@ -536,6 +670,24 @@ void fuse_walk_attrs(void *node, struct vfs_stat *st)
     st->flags_known = 0;
 }
 
+int fuse_known_ino(const void *node, uint64_t *ino)
+{
+    const struct fuse_node *n = node;
+    const volatile struct vfs_stat *attr = &n->attr;
+    uint32_t seq;
+
+    if (!*(const volatile int *)&n->attr_known) {
+        return -1;
+    }
+    do {
+        seq = n->attr_seq;
+        k_barrier();
+        *ino = attr->ino;
+        k_barrier();
+    } while ((seq & 1u) || seq != n->attr_seq);
+    return 0;
+}
+
 int fuse_attr_take(struct fuse_node *n, const struct fuse_attr *attr, uint64_t sec, uint32_t nsec,
                    uint64_t version, struct vfs_stat *st)
 {
@@ -559,6 +711,9 @@ int fuse_attr_take(struct fuse_node *n, const struct fuse_attr *attr, uint64_t s
     }
     if (known && version < n->attr_version) {
         return 0;
+    }
+    if (n->removing) {
+        fresh.nlink = n->attr.nlink;
     }
     attr_store(n, &fresh);
     n->attr_known = 1;
@@ -684,7 +839,7 @@ int fuse_attr_update(struct fuse_node *n)
 int fuse_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 {
     struct fuse_node *n = node ? node : mnt->root;
-    int rc = fuse_permission(n->fs);
+    int rc = fuse_node_permission(n);
 
     if (rc != 0) {
         return rc;
@@ -766,7 +921,7 @@ int fuse_set_attrs(struct fuse_node *n, struct fuse_file *f, int what, const str
     struct fuse_setattr_in in;
     struct vfs_stat after;
     uint64_t size = n->attr.size;
-    int wb = fuse_wb_on(n), rc = fuse_permission(n->fs);
+    int wb = fuse_wb_on(n), rc = fuse_node_permission(n);
 
     if (rc != 0) {
         return rc;
@@ -971,7 +1126,7 @@ int fuse_create_open(struct vfs_mount *mnt, void *dir, const char *name, uint32_
     struct fuse_node *d = dir ? dir : mnt->root;
     struct fuse_fs *fs = d->fs;
     int *none = name ? &fs->no_create : &fs->no_tmpfile;
-    int rc = fuse_permission(fs);
+    int rc = fuse_node_permission(d);
 
     if (rc == 0) {
         rc = fuse_conn_ready(fs->conn);
@@ -1032,8 +1187,11 @@ int fuse_link(struct vfs_mount *mnt, void *dir, const char *name, void *node)
     struct fuse_args args = {0};
     uint64_t version;
     void *linked = NULL;
-    int rc;
+    int rc = fuse_node_permission(n);
 
+    if (rc != 0) {
+        return rc;
+    }
     args.in = &n->id;
     args.len = sizeof(n->id);
     args.data = name;
@@ -1043,6 +1201,9 @@ int fuse_link(struct vfs_mount *mnt, void *dir, const char *name, void *node)
     version = n->attr_version;
     rc = entry_call(mnt, d, FUSE_LINK, &args, name, &linked);
     attr_change_end(n, version, linked == n);
+    if (rc == 0) {
+        fuse_gone_back(n, d->id, name);
+    }
     fuse_put(mnt, linked);
     return rc;
 }
@@ -1054,10 +1215,11 @@ int fuse_readlink(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
 {
     struct fuse_node *n = node;
     struct fuse_args args = {0};
-    int rc = fuse_permission(mnt->priv);
+    int rc = fuse_node_permission(node);
     uint32_t len;
     int i;
 
+    (void)mnt;
     if (rc != 0 || !cap) {
         return rc ? rc : -ENAMETOOLONG;
     }
@@ -1142,15 +1304,16 @@ static int files_held(const struct fuse_fs *fs)
 }
 
 /** `named`, and by a LOOKUP for a name the cache lacks while the mount holds a
- * file it may be of (`files_held`), so that a file removed while it is open is
- * known for one when it closes (`fuse_name_gone`). */
+ * file it may be of (`files_held`) or has a watch, so that a file removed while
+ * it is open is known for one when it closes (`fuse_name_gone`). */
 static struct fuse_node *named_or_asked(struct vfs_mount *mnt, struct fuse_node *dir,
                                         const char *name)
 {
     struct fuse_node *n = named(dir, name);
     void *asked = NULL;
 
-    if (!n && files_held(dir->fs) && fuse_lookup(mnt, dir, name, &asked) == 0) {
+    if (!n && (files_held(dir->fs) || inotify_mount_watched(mnt)) &&
+        fuse_lookup(mnt, dir, name, &asked) == 0) {
         n = asked;
     }
     return n;
@@ -1166,6 +1329,15 @@ static void named_changed(struct vfs_mount *mnt, struct fuse_node *n)
     }
 }
 
+/** Note that a request that takes a name of `n`, or of NULL, is out, or no
+ * more. */
+static void set_removing(struct fuse_node *n, int out)
+{
+    if (n) {
+        n->removing = out;
+    }
+}
+
 /** Remove one name and detach a directory's held path on success. The
  * name leaves the cache before the request and again after it, so that no
  * lookup answered meanwhile keeps it; the directory's and the removed
@@ -1175,16 +1347,20 @@ static int remove_name(struct vfs_mount *mnt, struct fuse_node *dir, const char 
 {
     struct fuse_args args = {0};
     struct fuse_node *n, *victim;
-    int rc = fuse_permission(dir->fs);
+    struct fuse_gone *gone;
+    int rc = fuse_node_permission(dir);
 
     if (rc != 0) {
         return rc;
     }
     victim = op == FUSE_RMDIR ? named(dir, name) : named_or_asked(mnt, dir, name);
     fuse_name_drop(dir, name);
+    gone = gone_begin(victim, dir, name);
+    set_removing(victim, 1);
     args.in = name;
     args.len = (uint32_t)k_strlen(name) + 1;
     rc = fuse_call(dir->fs->conn, op, dir->id, &args);
+    set_removing(victim, 0);
     fuse_name_drop(dir, name);
     dir->attr_until = 0;
     if (rc == 0 && op == FUSE_RMDIR) {
@@ -1193,10 +1369,13 @@ static int remove_name(struct vfs_mount *mnt, struct fuse_node *dir, const char 
             fuse_hold(mnt, n);
             fuse_names_drop_dir(n);
             set_parent(mnt, n, NULL, NULL);
+            if (n != victim) {
+                fuse_name_gone(n);
+            }
             fuse_put(mnt, n);
         }
     }
-    if (rc == 0 && victim) {
+    if (gone_end(victim, gone, rc) && victim) {
         fuse_name_gone(victim);
     }
     named_changed(mnt, victim);
@@ -1265,6 +1444,53 @@ static struct fuse_node *rename_over(struct vfs_mount *mnt, struct fuse_node *di
     return over;
 }
 
+/* The names that a rename takes from two files, for the DELETEs that may tell
+ * of it: its own old one from the file renamed, and the new one from the file
+ * that had it. */
+struct rename_names {
+    struct fuse_node *moved, *over; /* held, or NULL */
+    struct fuse_gone *left, *lost;
+    int counted; /* `over` has a link less at the end */
+};
+
+/** Note that the rename of `from` in `d` to `to` in `target`, with `flags`, is
+ * about to go to the daemon. Two names of one file both stay. */
+static void rename_begin(struct rename_names *r, const struct fuse_node *d, const char *from,
+                         const struct fuse_node *target, const char *to, uint32_t flags)
+{
+    int apart = r->over != r->moved;
+
+    r->left = apart ? gone_begin(r->moved, d, from) : NULL;
+    r->lost = apart ? gone_begin(r->over, target, to) : NULL;
+    r->counted = apart && r->over && !(flags & VFS_RENAME_EXCHANGE);
+    set_removing(r->counted ? r->over : NULL, 1);
+}
+
+/** Count the names of the two files after the answer `rc`. A rename leaves the
+ * file its count of links and gives it the new name, and an exchange gives the
+ * other the old one. After a failure a name is gone only by the daemon's
+ * DELETE. */
+static void rename_end(struct rename_names *r, const struct fuse_node *d, const char *from,
+                       const struct fuse_node *target, const char *to, int rc)
+{
+    int left = gone_end(r->moved, r->left, rc) && rc != 0;
+    int lost = gone_end(r->over, r->lost, rc) && (rc != 0 || r->counted);
+
+    set_removing(r->over, 0);
+    if (rc == 0 && r->moved) {
+        fuse_gone_back(r->moved, target->id, to);
+    }
+    if (rc == 0 && r->over && !r->counted) {
+        fuse_gone_back(r->over, d->id, from);
+    }
+    if (left) {
+        fuse_name_gone(r->moved);
+    }
+    if (lost) {
+        fuse_name_gone(r->over);
+    }
+}
+
 /** Rename with RENAME, or RENAME2 for flags. Both names leave the cache
  * before the request and after it, and the attributes of both directories
  * and of the two nodes the names named expire. A name renamed to itself is
@@ -1276,7 +1502,8 @@ int fuse_rename_flags(struct vfs_mount *mnt, void *old, const char *from, void *
 {
     struct fuse_node *d = old ? old : mnt->root;
     struct fuse_node *target = newdir ? newdir : mnt->root;
-    struct fuse_node *moved, *over, *replaced;
+    struct fuse_node *replaced;
+    struct rename_names files;
     void *itself = NULL;
     char names[2 * (VFS_NAME_MAX + 1)];
     struct fuse_args args = {0};
@@ -1286,8 +1513,11 @@ int fuse_rename_flags(struct vfs_mount *mnt, void *old, const char *from, void *
     } in;
     uint32_t first = (uint32_t)k_strlen(from) + 1;
     uint32_t second = (uint32_t)k_strlen(to) + 1;
-    int rc = fuse_permission(d->fs);
+    int rc = fuse_node_permission(d);
 
+    if (rc == 0) {
+        rc = fuse_node_permission(target);
+    }
     if (rc != 0) {
         return rc;
     }
@@ -1309,11 +1539,12 @@ int fuse_rename_flags(struct vfs_mount *mnt, void *old, const char *from, void *
     args.len = flags ? sizeof(in) : sizeof(in.dir);
     args.data = names;
     args.data_len = first + second;
-    over = named_or_asked(mnt, target, to);
-    moved = over ? named_or_asked(mnt, d, from) : named(d, from);
+    files.over = named_or_asked(mnt, target, to);
+    files.moved = named_or_asked(mnt, d, from);
     replaced = rename_over(mnt, d, from, target, to);
     fuse_name_drop(d, from);
     fuse_name_drop(target, to);
+    rename_begin(&files, d, from, target, to, flags);
     rc = fuse_call(d->fs->conn, flags ? FUSE_RENAME2 : FUSE_RENAME, d->id, &args);
     fuse_name_drop(d, from);
     fuse_name_drop(target, to);
@@ -1321,13 +1552,14 @@ int fuse_rename_flags(struct vfs_mount *mnt, void *old, const char *from, void *
     target->attr_until = 0;
     if (rc == 0) {
         rename_paths(d, from, target, to, replaced, flags);
-        if (over && over != moved && !(flags & VFS_RENAME_EXCHANGE)) {
-            fuse_name_gone(over);
-        }
+    }
+    rename_end(&files, d, from, target, to, rc);
+    if (replaced && replaced != files.over && !replaced->parent) {
+        fuse_name_gone(replaced);
     }
     fuse_put(mnt, replaced);
-    named_changed(mnt, moved);
-    named_changed(mnt, over);
+    named_changed(mnt, files.moved);
+    named_changed(mnt, files.over);
     return rc;
 }
 

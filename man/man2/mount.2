@@ -716,17 +716,23 @@ gives a volume:
 .Ql orphan_file ,
 .Ql metadata_csum
 and
-.Ql metadata_csum_seed .
+.Ql metadata_csum_seed ,
+and
+.Ql uninit_bg ,
+which it gave before 2016 in place of the last two.
 It mounts read-only, and says why in the kernel's log, a volume without a
 journal that has features
 .Ql ext2
 does not write; one with
-.Ql uninit_bg ,
 .Ql bigalloc ,
 .Ql quota ,
 .Ql project
 or
-.Ql verity ;
+.Ql verity ,
+or with both
+.Ql uninit_bg
+and
+.Ql metadata_csum ;
 and one with a damaged group descriptor, which
 .Xr e2fsck 8
 repairs.
@@ -834,6 +840,11 @@ A volume with a journal is not checked by the kernel.
 One that was to be mounted writable, and whose group descriptors, journal or
 orphan file are damaged, is mounted read-only with its error bit set, so that
 e2fsck checks it.
+One whose orphan file has a block that is damaged is refused with
+.Er EIO ,
+also a mount to read, and gets its error bit too;
+.Ql ro,noload
+reads it.
 .Pp
 A fault an ext2 mount meets later sets the error bit on a writable
 mount and then, as Linux's
@@ -1114,8 +1125,11 @@ There is no current process.
 .It Bq Er EUCLEAN
 The journal of an ext3 or ext4 volume holds changes to replay and is damaged,
 or lies elsewhere after its replay.
-A remount to make such a mount writable found another volume on the device
-than the one that was mounted, or changes to replay.
+A remount to make an ext2, ext3 or ext4 mount writable found another volume on
+the device than the one that was mounted, or changes to replay;
+or an inode in use had changed on the disk, as when e2fsck repairs the file of
+a mounted image;
+or e2fsck had checked the volume since a fault stopped the mount.
 .El
 .Sh SEE ALSO
 .Xr fsopen 2 ,

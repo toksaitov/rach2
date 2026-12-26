@@ -5,12 +5,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
-static int case_line(struct nc_inventory *i, const char *text)
+/**
+ * Read `text`, one whole case, into `i`. A case that `arch:` gives to another
+ * architecture than `arch`, the collection's, is read and left out. Return 1,
+ * or 0 for a case that fits no form or whose name is taken.
+ */
+static int case_line(struct nc_inventory *i, const char *text, const char *arch)
 {
     struct nc_case *c;
     char *word, *save = NULL;
     size_t n;
-    int command = 0;
+    int command = 0, other = 0;
     if (i->ncases == NC_CASE_MAX)
         return 0;
     c = &i->cases[i->ncases];
@@ -35,6 +40,10 @@ static int case_line(struct nc_inventory *i, const char *text)
             if (c->argc + 1 == NC_WORD_MAX)
                 return 0;
             c->argv[c->argc++] = word;
+        } else if (!strncmp(word, "arch:", 5)) {
+            if (strcmp(word + 5, "i686") && strcmp(word + 5, "x86_64"))
+                return 0;
+            other = strcmp(word + 5, arch) != 0;
         } else {
             if (c->nfixtures == NC_WORD_MAX)
                 return 0;
@@ -43,10 +52,19 @@ static int case_line(struct nc_inventory *i, const char *text)
     }
     if (!command || !c->argc)
         return 0;
+    if (other) {
+        free(c->line);
+        memset(c, 0, sizeof(*c));
+        return 1;
+    }
     i->ncases++;
     return 1;
 }
-static int cases_file(struct nc_inventory *i, const char *path)
+/**
+ * Read the cases of the file `path` for the architecture `arch` into `i`.
+ * Return 1, or 0 with the line at fault named on stderr.
+ */
+static int cases_file(struct nc_inventory *i, const char *path, const char *arch)
 {
     FILE *fp = fopen(path, "r");
     char line[8192], joined[32768] = "";
@@ -73,7 +91,7 @@ static int cases_file(struct nc_inventory *i, const char *path)
             continue;
         }
         at = joined + strspn(joined, " \t");
-        if (*at && !case_line(i, at)) {
+        if (*at && !case_line(i, at, arch)) {
             ok = 0;
             break;
         }
@@ -197,7 +215,7 @@ int nc_inventory_read(struct nc_inventory *out, const struct nc_config *conf, in
     memset(out, 0, sizeof(*out));
     for (n = 0; n < sizeof(files) / sizeof(files[0]); n++) {
         snprintf(path, sizeof(path), "%s/%s", conf->inventory, files[n]);
-        if (!cases_file(out, path))
+        if (!cases_file(out, path, conf->arch))
             return 0;
     }
     return out->ncases && auxiliary(out, conf, 0) && (!with_roots || auxiliary(out, conf, 1));

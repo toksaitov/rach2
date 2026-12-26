@@ -101,12 +101,12 @@ const char *tmpfs_label(void *node);
 
 /**
  * The directory the directory `node` of `mnt`, which the caller holds, is in,
- * its inode number into `*dir_ino`, and the name it has there, into `leaf` of
+ * held for the caller in `*dir`, and the name it has there, into `leaf` of
  * VFS_NAME_MAX + 1 bytes, both of one moment: 0, or 1 for the root and a
  * removed directory, which are in none. Takes no lock but a spinlock of the
  * mount's.
  */
-int tmpfs_dir_entry(struct vfs_mount *mnt, const void *node, uint64_t *dir_ino, char *leaf);
+int tmpfs_dir_entry(struct vfs_mount *mnt, const void *node, void **dir, char *leaf);
 
 /**
  * A new inode number of `mnt`, which no node of it is given, for an object

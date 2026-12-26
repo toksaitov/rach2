@@ -205,14 +205,23 @@ full_names() {
     [ "$ARCH" != x86_64 ] || echo bigmem
 }
 
+# Name FROM/CASE, what a failed case left in FROM of DIR, in the `kept` of the
+# architecture's directory TO by a link and not a copy, since a case leaves
+# its disks, gigabytes each. A name that is there already stays, as it does
+# when a stop comes after the links or when TO's `kept` is a link to FROM.
+name_kept() { # name_kept FROM CASE TO
+    [ -e "$3/kept/$2" ] || [ -L "$3/kept/$2" ] || ln -s "../../$1/$2" "$3/kept/$2"
+}
+
 # Give each architecture its directory, DIR/full-ARCH, as a run of that
 # architecture alone leaves it: the log; the standard error, without the
 # lines of the other architecture's suites; the names that DIR/failed gives
-# as `ARCH:NAME`; the kept logs of its cases, those of no architecture and
-# those of no case going to both; and once the run has finished, `done`,
-# beside `skipped` for one that had nothing to run. The ia32 profile's
-# directory, DIR/full-ia32, has the log, the profile's own standard error and
-# kept logs, and the names that DIR/failed gives as `ia32:NAME`.
+# as `ARCH:NAME`; links to what its cases left in DIR/kept, what is of no
+# architecture and what is of no case going to both; and once the run has
+# finished, `done`, beside `skipped` for one that had nothing to run. The ia32
+# profile's directory, DIR/full-ia32, has the log, the profile's own standard
+# error, links to what its cases left in DIR/kept-ia32, and the names that
+# DIR/failed gives as `ia32:NAME`.
 share() { # share [finished]
     for a in i686 x86_64 ia32; do
         d=$out/full-$a
@@ -222,7 +231,7 @@ share() { # share [finished]
         if [ "$a" = ia32 ]; then
             cp "$out/err-ia32" "$d/err"
             for k in "$out"/kept-ia32/*; do
-                [ ! -e "$k" ] || cp -R "$k" "$d/kept/"
+                [ ! -e "$k" ] || name_kept kept-ia32 "${k##*/}" "$d"
             done
         else
             o=x86_64
@@ -232,7 +241,7 @@ share() { # share [finished]
                 [ -e "$k" ] || continue
                 case ${k##*/} in
                     tests.$o.* | *.$o.r[0-9]*) ;;
-                    *) cp -R "$k" "$d/kept/" ;;
+                    *) name_kept kept "${k##*/}" "$d" ;;
                 esac
             done
         fi

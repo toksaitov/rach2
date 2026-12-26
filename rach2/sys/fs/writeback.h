@@ -21,7 +21,9 @@
  * flush after each run. The first dirty buffer of a clean cache wakes it
  * too, and while any buffer is dirty it wakes a 32nd of the expiry period
  * apart to read the cache's count of marks, which stands for the time a
- * buffer went dirty.
+ * buffer went dirty. Reclaim wakes it too when its batches meet nothing but
+ * dirty buffers (`bcache_scan`), and it writes every one, whatever its age, as
+ * Linux's flushers do for WB_REASON_VMSCAN.
  *
  * Durability is the syncs': `fsync`, `fdatasync`, `sync`, `syncfs`, `msync`
  * with MS_SYNC, O_SYNC and O_DSYNC writes, an unmount and a shutdown write

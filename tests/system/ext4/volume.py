@@ -5,7 +5,7 @@ what ext4 adds: descriptors of 64 bytes, block numbers past 32 bits, extent
 trees with unwritten extents, attributes inside the inode, and the two forms
 of the list of orphans. A hashed directory is read as the plain one its
 blocks also are. The reader writes nothing; `mended` has e2fsck end a volume's
-orphans and says what else it had to mend.
+orphans and says what else it had to mend, and `refused` asks the host's own.
 """
 
 import os
@@ -67,6 +67,18 @@ def mended(path, orphans):
             faults.append("e2fsck: " + line)
     if status not in (0, 1):
         faults.append("e2fsck -fy exits %d" % status)
+    return faults
+
+
+def refused(path):
+    """What the host's own e2fsck -f, which has none of the patches of
+    vendor/e2fsprogs, finds wrong with the volume in the file `path`, whose
+    orphans are ended. It changes nothing."""
+    status, said = tool("e2fsck", "-fn", "-E", "no_optimize_extents", path)
+    faults = ["the host's e2fsck: " + line for line in said.splitlines()
+              if not QUIET.fullmatch(line)]
+    if status != 0:
+        faults.append("the host's e2fsck -fn exits %d" % status)
     return faults
 
 

@@ -1,9 +1,10 @@
 /*
  * large_scenario.c: the scenario of machine.large, a file of 256 MiB on ext2
  * and on exFAT, a mebibyte astride the 4 GiB line of a sparse ext2 file, a
- * write past each format's limit refused by name, and an ext2 file read
- * twice through the file page cache, on volumes that the independent tools
- * make in an empty AHCI disk and check after the machine.
+ * write past each format's limit refused by name, an ext2 file read twice
+ * through the file page cache, and one larger than memory read through a
+ * mapping beside its writers, on volumes that the independent tools make in
+ * an empty AHCI disk and check after the machine.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -396,6 +397,46 @@ static void cache(struct lc *l)
 }
 
 /**
+ * Run case `mapped`: the volume made by mke2fs; mapbigmusl at the debug shell
+ * of machine `mapped`, which reads a file a quarter larger than its memory
+ * through a shared mapping, alone and then beside two processes that write the
+ * file, with an idle program that must live; and `e2fsck -fn` on the volume
+ * after the machine. A kernel whose reclaim cannot reach the pages of a file
+ * that is being read ends one of the programs. Assertion `mapped-exit` holds
+ * when the kernel's record of the program's exit gives status 0, and
+ * `mapped-ok` when it says MAPBIGMUSL OK and never MAPBIGMUSL FAIL.
+ */
+static void mapped(struct lc *l)
+{
+    char *path = disk_path(l), at_offset[PATH_LEN], why[200];
+    char *fsck[] = {"e2fsck", "-fn", at_offset, NULL};
+    struct etude_case_machine *m;
+    const char *failed;
+    uint64_t at;
+    char *w;
+
+    if (path == NULL)
+        return;
+    snprintf(at_offset, sizeof(at_offset), "%s?offset=" EXT2_OFFSET, path);
+    ext2_volume(l, path, 0);
+    if ((m = lc_shell(l, "mapped", "mapped", &at)) == NULL)
+        return;
+    w = lc_run(l, m, "mapped", "exec /musl/mapbigmusl /dev/disk0p1\r", &at, "mapped-exit");
+    if (w == NULL)
+        return;
+    failed = strstr(w, "MAPBIGMUSL FAIL");
+    if (failed != NULL)
+        snprintf(why, sizeof(why), "the program says %.*s", (int)strcspn(failed, "\r\n"), failed);
+    else
+        snprintf(why, sizeof(why), "the program never says MAPBIGMUSL OK");
+    lc_assert(l, "mapped-ok", failed == NULL && strstr(w, "MAPBIGMUSL OK") != NULL, why);
+    free(w);
+    if (!lc_wait(l, m, "Type 'help'", &at, NULL) || !lc_wait(l, m, "\n> ", &at, NULL))
+        return;
+    check(l, m, fsck);
+}
+
+/**
  * Run case `exfat`: the volume made by the host's own exFAT formatter
  * through fstool; the file written, and read back in a second boot; a write
  * at the largest offset a seek can name, which ends past 2^63 - 1 and is
@@ -455,6 +496,7 @@ int etude_scenario(struct etude_case *c)
     static const char *const fat32_ids[] = {"volume", "limit-exit", "limit-ok", "limit-named",
                                             NULL};
     static const char *const cache_ids[] = {"volume", "cache-exit", "cache-ok", "fsck", NULL};
+    static const char *const mapped_ids[] = {"volume", "mapped-exit", "mapped-ok", "fsck", NULL};
     const char *name = case_name(c);
     struct lc l;
 
@@ -470,6 +512,9 @@ int etude_scenario(struct etude_case *c)
     } else if (strcmp(name, "cache") == 0) {
         lc_begin(&l, c, cache_ids);
         cache(&l);
+    } else if (strcmp(name, "mapped") == 0) {
+        lc_begin(&l, c, mapped_ids);
+        mapped(&l);
     } else {
         return 1;
     }

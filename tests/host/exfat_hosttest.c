@@ -362,7 +362,11 @@ static void settle(void)
     }
 }
 
-static block_device_t dev = {512, 32768u, BLOCK_FAULT_SAFE, 0, 0, 0, img_read, img_write, 0, 0, 0};
+static block_device_t dev = {.sector_size = 512,
+                             .sector_count = 32768u,
+                             .flags = BLOCK_FAULT_SAFE,
+                             .read = img_read,
+                             .write = img_write};
 
 /** A transfer of the block layer, through the device's own read or
  *  write. */
@@ -911,6 +915,28 @@ static void damaged_rows(void)
     }
     unmount_image();
     check(mount_image(VFS_MS_RDONLY, "nosuch=1") == -EINVAL, "an unknown option is EINVAL");
+}
+
+/** The time a file was made is its entry's creation time, taken back to UTC;
+ * the root, which has no entry, has none. */
+static void birth_rows(void)
+{
+    struct vfs_stat st;
+    void *n;
+    int err;
+
+    load("--zoned");
+    check(mount_image(VFS_MS_RDONLY, "") == 0, "timestamps with a zone mount for the creation");
+    n = walk("/hello.txt", &err);
+    check(n && OPS->getattr(&mnt, n, &st) == 0 && st.btime_known && st.btime_sec == st.ctime_sec &&
+              st.btime_nsec == 340000000,
+          "a file says when it was made");
+    if (n) {
+        OPS->put(&mnt, n);
+    }
+    check(OPS->getattr(&mnt, mnt.root, &st) == 0 && !st.btime_known,
+          "the root does not say when it was made");
+    unmount_image();
 }
 
 /** An independent volume produced during preparation mounts and has every
@@ -2153,6 +2179,7 @@ static void undo_check(const char *what)
 }
 
 #include "fat_undo_rows.h"
+#include "fat_number_rows.h"
 
 /** Whether the file `name` of the root is on the mount with `size` bytes. */
 static int sized(const char *name, uint64_t size)
@@ -3308,6 +3335,14 @@ int main(int argc, char **argv)
         printf("exfat_hosttest: %s\n", fails == 0 ? "OK" : "failed");
         return fails != 0;
     }
+    if (argc > 1 && strcmp(argv[1], "--numbers-only") == 0) {
+        number_rows();
+        printf("exfat_hosttest: %s\n", fails == 0 ? "OK" : "failed");
+        if (fails == 0) {
+            fix_passed();
+        }
+        return fails != 0;
+    }
     if (argc > 1 && strcmp(argv[1], "--undo-only") == 0) {
         undo_rows();
         replace_rows();
@@ -3329,6 +3364,7 @@ int main(int argc, char **argv)
     well_formed_rows("--big-upcase", "the streamed up-case table");
     well_formed_rows("--uncompressed-upcase", "the indexed up-case table");
     damaged_rows();
+    birth_rows();
     external_rows();
     write_rows();
     move_rows();
@@ -3339,6 +3375,7 @@ int main(int argc, char **argv)
     mkdir_fail_row(0);
     mkdir_fail_row(1);
     undo_rows();
+    number_rows();
     replace_rows();
     full_set_rows();
     scan_cost_rows();

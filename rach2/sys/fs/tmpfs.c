@@ -148,7 +148,8 @@ struct tmpfs_node {
     uint32_t fsflags; /* the inode flags it has, of FL_MODIFIABLE */
     uint64_t ino;
     int64_t atime, atime_ns, mtime, mtime_ns, ctime, ctime_ns;
-    struct shmem data; /* a regular file's bytes */
+    int64_t btime, btime_ns; /* when it was made, set once */
+    struct shmem data;       /* a regular file's bytes */
     char *target;
     char *label;                /* a memfd's name, for /proc/PID/fd; NULL for a named file */
     struct secret_user *secret; /* memfd_secret's: its pages' count; or NULL */
@@ -403,6 +404,8 @@ static struct tmpfs_node *new_node(struct vfs_mount *mnt, const struct tmpfs_nod
     n->data.commit_each = 1;
     shmem_set_swap(&n->data, (mode & T_IFMT) == T_IFREG && !tm->noswap);
     stamp(n, STAMP_A | STAMP_M | STAMP_C);
+    n->btime = n->ctime;
+    n->btime_ns = n->ctime_ns;
     return n;
 }
 
@@ -443,19 +446,30 @@ static void discard(struct tmpfs_node *n)
  * `new_node` of `mode`, which no umask has been applied to, for a name or an
  * O_TMPFILE file in `dir`: it takes the ACLs `dir`'s default ACL gives it,
  * or loses the umask's bits where `dir` has none, as Linux's
- * `simple_acl_create`.
+ * `simple_acl_create`. 0 with the node in `*node`; -ENOSPC when `new_node`
+ * gives none, for want of room in the heap too, as Linux's shmem_get_inode
+ * answers for an inode (mm/shmem.c); or the error of the ACLs, -ENOMEM when
+ * the heap has no room for them.
  */
-static struct tmpfs_node *new_child(struct vfs_mount *mnt, const struct tmpfs_node *dir,
-                                    uint32_t mode)
+static int new_child(struct vfs_mount *mnt, const struct tmpfs_node *dir, uint32_t mode,
+                     struct tmpfs_node **node)
 {
     struct tmpfs_node *n = new_node(mnt, dir, mode);
+    int rc;
 
-    if (n && (posix_acl_copy(&n->acl.dflt, &dir->acl.dflt) != 0 ||
-              posix_acl_inherit(&n->acl, &n->mode) != 0)) {
-        discard(n);
-        return NULL;
+    if (!n) {
+        return -ENOSPC;
     }
-    return n;
+    rc = posix_acl_copy(&n->acl.dflt, &dir->acl.dflt);
+    if (rc == 0) {
+        rc = posix_acl_inherit(&n->acl, &n->mode);
+    }
+    if (rc != 0) {
+        discard(n);
+        return rc;
+    }
+    *node = n;
+    return 0;
 }
 
 /** The pages of memfd_secret the current process lets its user hold: its
@@ -549,10 +563,8 @@ static int node_drop(struct tmpfs_node *n)
  * way every leaf (`shmem_free_yielding`): no mapping reaches them, since a
  * mapping holds its file. May sleep, and may run under the locks of other
  * nodes; a caller that changes two names puts the node they leave once both
- * are in place, since that may take long. The watches a freed node still has
- * end, those of a watch added while its last name went, on the mount `mnt`,
- * NULL for a caller that takes a name away, which tells them itself
- * (`vfs_unlink`).
+ * are in place, since that may take long. The watches of a freed node end, on
+ * the mount `mnt`, NULL at an unmount, which has ended them.
  */
 static void node_put(struct vfs_mount *mnt, struct tmpfs_node *n)
 {
@@ -759,14 +771,15 @@ static void link_entry(struct tmpfs_node *d, struct tmpfs_dirent *e, struct tmpf
     stamp(d, STAMP_M | STAMP_C);
 }
 
-/** Add the name `name` for `n` at the end of `d`: 0, or -ENOSPC when the
- * heap has no room for the entry. */
+/** Add the name `name` for `n` at the end of `d`: 0, or -ENOMEM when the
+ * heap has no room for the entry, as Linux answers when it has none for a
+ * dentry (d_alloc, fs/dcache.c). */
 static int add_entry(struct tmpfs_node *d, const char *name, struct tmpfs_node *n)
 {
     struct tmpfs_dirent *e = new_entry(name);
 
     if (!e) {
-        return -ENOSPC;
+        return -ENOMEM;
     }
     link_entry(d, e, n, 0);
     return 0;
@@ -1085,6 +1098,9 @@ static int tmpfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
     } else {
         st->nlink = removed(n) ? 0u : 2u + n->subdirs;
     }
+    st->btime_sec = n->btime;
+    st->btime_nsec = n->btime_ns;
+    st->btime_known = 1;
     st->ino = n->ino;
     st->rdev = n->rdev;
     if (is_dir(n)) {
@@ -1411,8 +1427,8 @@ static int tmpfs_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor,
  * regular file for none, with the device number `rdev` for a device. The
  * node comes back held. A directory and a symbolic link have operations of
  * their own and are -EINVAL here; a removed `dir` is -ENOENT, a name
- * already there -EEXIST, and a heap with no room or a mount with no inode
- * left -ENOSPC.
+ * already there -EEXIST, and no node -ENOSPC or -ENOMEM (`new_child`,
+ * `add_entry`).
  */
 static int make_node(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode,
                      uint32_t rdev, void **node)
@@ -1434,9 +1450,9 @@ static int make_node(struct vfs_mount *mnt, void *dir, const char *name, uint32_
     if (type == T_IFDIR || type == T_IFLNK) {
         return -EINVAL;
     }
-    n = new_child(mnt, d, type | (mode & 07777u));
-    if (!n) {
-        return -ENOSPC;
+    rc = new_child(mnt, d, type | (mode & 07777u), &n);
+    if (rc != 0) {
+        return rc;
     }
     if (type == T_IFCHR || type == T_IFBLK) {
         n->rdev = rdev;
@@ -1478,13 +1494,13 @@ static int tmpfs_unlink(struct vfs_mount *mnt, void *dir, const char *name)
     if (is_dir(e->node)) {
         return -EISDIR;
     }
-    node_put(NULL, remove_entry(d, e, 0));
+    node_put(mnt, remove_entry(d, e, 0));
     return 0;
 }
 
 /** The `mkdir` of tmpfs: a new directory `name` in `dir` with the permission
  * bits of `mode`, owned as `new_node` says; -ENOENT for a removed `dir`,
- * -EEXIST, or -ENOSPC when the heap has no room or the mount no inode. */
+ * -EEXIST, or -ENOSPC or -ENOMEM for no node (`new_child`, `add_entry`). */
 static int tmpfs_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode)
 {
     struct tmpfs_node *d = dir_of(mnt, dir);
@@ -1497,9 +1513,9 @@ static int tmpfs_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint3
     if (find(d, name)) {
         return -EEXIST;
     }
-    n = new_child(mnt, d, T_IFDIR | (mode & 07777u));
-    if (!n) {
-        return -ENOSPC;
+    rc = new_child(mnt, d, T_IFDIR | (mode & 07777u), &n);
+    if (rc != 0) {
+        return rc;
     }
     rc = add_entry(d, name, n);
     if (rc != 0) {
@@ -1537,7 +1553,7 @@ static int tmpfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
     if (full) {
         return -ENOTEMPTY;
     }
-    node_put(NULL, n);
+    node_put(mnt, n);
     return 0;
 }
 
@@ -1561,7 +1577,7 @@ static int is_above(const struct tmpfs_node *a, const struct tmpfs_node *d)
  * file or an empty directory there, for `tmpfs_rename` and
  * `tmpfs_rename_flags`; a rename of a name to another name of the same node
  * does nothing. The new name's entry is taken from the heap before either
- * directory changes, so a rename the heap cannot serve answers -ENOSPC with
+ * directory changes, so a rename the heap cannot serve answers -ENOMEM with
  * both names as they were. The replaced node, or NULL, is left held in
  * `*replaced` for the caller to put once every name it changes is in
  * place, as Linux frees the target's pages at its last iput
@@ -1606,7 +1622,7 @@ static int move_name(struct vfs_mount *mnt, void *olddir, const char *oldname, v
     }
     e = new_entry(newname);
     if (!e) {
-        return -ENOSPC;
+        return -ENOMEM;
     }
     (void)remove_entry(od, from, 1);
     *replaced = to ? remove_entry(nd, to, 0) : NULL;
@@ -1622,7 +1638,7 @@ static int tmpfs_rename(struct vfs_mount *mnt, void *olddir, const char *oldname
     struct tmpfs_node *replaced;
     int rc = move_name(mnt, olddir, oldname, newdir, newname, &replaced);
 
-    node_put(NULL, replaced);
+    node_put(mnt, replaced);
     return rc;
 }
 
@@ -1698,8 +1714,8 @@ static int exchange(struct tmpfs_node *od, const char *oldname, struct tmpfs_nod
  * owned as a new node is, before the replaced node is put, as Linux's
  * `shmem_whiteout` makes it before the move (mm/shmem.c:3497-3525 in
  * 6.12), so that no walk finds the old name missing. The whiteout, with an
- * inode of the mount, and its entry are taken first, so that a rename the
- * heap or the mount cannot serve is -ENOSPC with nothing changed. A rename
+ * inode of the mount, and its entry are taken first, so that a rename that
+ * gets no node, -ENOSPC, or no entry, -ENOMEM, changes nothing. A rename
  * of a name to another name of the same node does nothing and leaves no
  * whiteout. -EINVAL for any other flag; else the errors of `exchange` or
  * `move_name`.
@@ -1725,12 +1741,13 @@ static int tmpfs_rename_flags(struct vfs_mount *mnt, void *olddir, const char *o
         return 0;
     }
     w = new_node(mnt, od, T_IFCHR);
-    e = w ? new_entry(oldname) : NULL;
-    if (!e) {
-        if (w) {
-            discard(w);
-        }
+    if (!w) {
         return -ENOSPC;
+    }
+    e = new_entry(oldname);
+    if (!e) {
+        discard(w);
+        return -ENOMEM;
     }
     rc = move_name(mnt, olddir, oldname, newdir, newname, &replaced);
     if (rc != 0) {
@@ -1740,7 +1757,7 @@ static int tmpfs_rename_flags(struct vfs_mount *mnt, void *olddir, const char *o
         return rc;
     }
     link_entry(od, e, w, 0);
-    node_put(NULL, replaced);
+    node_put(mnt, replaced);
     return 0;
 }
 
@@ -1748,9 +1765,10 @@ static int tmpfs_rename_flags(struct vfs_mount *mnt, void *olddir, const char *o
  * which has a new change time; -ENOENT for a removed `dir` and for a file
  * with no name left that is not an O_TMPFILE file still `linkable`, as
  * Linux's `vfs_link` refuses one (fs/namei.c in 6.12), -EPERM for a
- * directory, -EEXIST, or -ENOSPC. A name past the file's first takes an
- * inode of the mount, as in Linux's shmem_link, since each pins memory
- * until it is removed; the first name of a file that has none does not.
+ * directory, -EEXIST, or -ENOMEM (`add_entry`). A name past the file's first
+ * takes an inode of the mount, as in Linux's shmem_link, since each pins memory
+ * until it is removed, and is -ENOSPC when none is left; the first name of a
+ * file that has none does not.
  * The link ends `linkable`. */
 static int tmpfs_link(struct vfs_mount *mnt, void *dir, const char *name, void *node)
 {
@@ -1785,20 +1803,21 @@ static int tmpfs_link(struct vfs_mount *mnt, void *dir, const char *name, void *
 
 /** The `tmpfile` of tmpfs: a regular file with the permission bits of
  * `mode` and no name, owned as `new_node` says, held once, and `linkable`
- * as asked; -ENOENT for a removed `dir`, or -ENOSPC when the heap has no
- * room. Its last put frees it (`node_put`), as Linux's `shmem_tmpfile`
+ * as asked; -ENOENT for a removed `dir`, or -ENOSPC or -ENOMEM for no node
+ * (`new_child`). Its last put frees it (`node_put`), as Linux's `shmem_tmpfile`
  * leaves the inode to its file (mm/shmem.c in 6.12). */
 static int tmpfs_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int linkable, void **node)
 {
     struct tmpfs_node *d = dir_of(mnt, dir);
     struct tmpfs_node *n;
+    int rc;
 
     if (removed(d)) {
         return -ENOENT;
     }
-    n = new_child(mnt, d, T_IFREG | (mode & 07777u));
-    if (!n) {
-        return -ENOSPC;
+    rc = new_child(mnt, d, T_IFREG | (mode & 07777u), &n);
+    if (rc != 0) {
+        return rc;
     }
     n->refs = 1;
     n->linkable = linkable != 0;
@@ -2053,7 +2072,7 @@ static int tmpfs_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap
     return 0;
 }
 
-int tmpfs_dir_entry(struct vfs_mount *mnt, const void *node, uint64_t *dir_ino, char *leaf)
+int tmpfs_dir_entry(struct vfs_mount *mnt, const void *node, void **dir, char *leaf)
 {
     struct tmpfs_mount *tm = (struct tmpfs_mount *)mnt->priv;
     const struct tmpfs_node *n = (const struct tmpfs_node *)node;
@@ -2061,7 +2080,8 @@ int tmpfs_dir_entry(struct vfs_mount *mnt, const void *node, uint64_t *dir_ino, 
     int rc = n->self ? 0 : 1;
 
     if (rc == 0) {
-        *dir_ino = n->parent->ino;
+        (void)node_ref(n->parent, 1);
+        *dir = n->parent;
         k_memcpy(leaf, n->self->name, k_strlen(n->self->name) + 1u);
     }
     spin_unlock_irqrestore(&tm->walk, flags);
@@ -2069,8 +2089,9 @@ int tmpfs_dir_entry(struct vfs_mount *mnt, const void *node, uint64_t *dir_ino, 
 }
 
 /** The `symlink` of tmpfs: a link `name` in `dir`, mode 0777, to a copy of
- * `target`; -ENOENT for a removed `dir`, -EEXIST, or -ENOSPC when the heap
- * has no room or the mount no inode. */
+ * `target`; -ENOENT for a removed `dir`, -EEXIST, -ENOSPC for no node, as
+ * `new_child` answers, or -ENOMEM when the heap has no room for the text or
+ * the entry. */
 static int tmpfs_symlink(struct vfs_mount *mnt, void *dir, const char *name, const char *target)
 {
     struct tmpfs_node *d = dir_of(mnt, dir);
@@ -2091,7 +2112,7 @@ static int tmpfs_symlink(struct vfs_mount *mnt, void *dir, const char *name, con
     n->target = kmalloc(len + 1u);
     if (!n->target) {
         discard(n);
-        return -ENOSPC;
+        return -ENOMEM;
     }
     k_memcpy(n->target, target, len + 1u);
     rc = add_entry(d, name, n);
@@ -2574,6 +2595,22 @@ static void tmpfs_cachestat(struct vfs_mount *mnt, void *node, uint64_t first, u
     cs->evicted = shmem_swapped_in(&n->data, (uint32_t)first, (uint32_t)last);
 }
 
+/** The `seek_extent` of tmpfs: a page the file has is data (`shmem_seek`). The
+ * file's lock keeps its writes out from the first look to the last, as Linux's
+ * `shmem_file_llseek` holds the inode's. */
+static int tmpfs_seek_extent(struct vfs_mount *mnt, void *handle, int hole, uint64_t from,
+                             uint64_t *at)
+{
+    struct tmpfs_node *n = handle;
+    int rc;
+
+    (void)mnt;
+    sleep_lock_take(&n->lock);
+    rc = shmem_seek(&n->data, hole, from, at);
+    sleep_lock_give(&n->lock);
+    return rc;
+}
+
 /** Whether `name` begins with `prefix`; the part after it in `*rest`. */
 static int has_prefix(const char *name, const char *prefix, const char **rest)
 {
@@ -2961,6 +2998,9 @@ static const struct vfs_ops tmpfs_ops = {
     0, /* give */
     0, /* removal_takes */
     0, /* append */
+    tmpfs_seek_extent,
+    0, /* write_data */
+    0, /* known_ino */
 };
 
 const struct vfs_type vfs_tmpfs_type = {"tmpfs", tmpfs_mount,    &tmpfs_ops,   1, 0, 1,

@@ -559,6 +559,61 @@ int ext2_punch(struct ext2_mount *em, struct ext2_node *n, uint32_t keep)
     return rc;
 }
 
+/* What `ext2_blocks_lose` changes for a run of PUNCH_SMALL blocks: two pointer
+ * blocks, two groups with a bitmap and a descriptor each, and the inode's
+ * store. */
+#define LOSE_ROOM (2 + 2 * 2 + EXT2_STORE_ROOM)
+
+/**
+ * Take the blocks of `n`, a file with pointers, from data index `index` on out
+ * of it, one run of `count` or the first PUNCH_SMALL of them, so that they read
+ * as zeros: the disk refused what was written there (ext2_refused.c). The
+ * pointers and the blocks go in the order of `ext2_punch`. The caller holds
+ * `n`'s lock or is the gate's owner, and the batch does not hold `n`. How many
+ * went, or -errno.
+ */
+int ext2_blocks_lose(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_t count)
+{
+    uint32_t blocks[PUNCH_SMALL], i;
+    struct punch_list list;
+    struct ext2_tx tx;
+    int rc = ext2_tx_begin(em, &tx, LOSE_ROOM, 0), err;
+
+    if (rc != 0) {
+        return rc;
+    }
+    list.blocks = blocks;
+    list.count = 0;
+    list.cap = PUNCH_SMALL;
+    for (i = 0; rc == 0 && i < count && list.count < list.cap; i++) {
+        struct map_slot s;
+
+        rc = map_look(em, n, index + i, &s);
+        if (rc == 0 && s.block != 0) {
+            rc = s.slot_at != 0 ? punch_clear(em, n, s.slot_at) : 0;
+            rc = rc == PUNCH_STUCK ? -EIO : rc;
+        }
+        if (rc == 0 && s.block != 0) {
+            uint32_t *slot = s.slot_at != 0 ? &s.block : &n->block[index + i];
+
+            blocks[list.count++] = s.block;
+            ext2_node_slot_set(n, slot, s.slot_at, 0);
+            ext2_node_blocks_sub(n, em->block_size / 512);
+        }
+    }
+    err = ext2_inode_write(em, n, 0, WRITE_FIRST);
+    err = err == 0 ? ext2_em_sync(em) : err;
+    if (err == 0) {
+        punch_settle(em, &list);
+        err = ext2_punch_free(em, n, &list);
+    }
+    err = err == 0 ? ext2_em_sync(em) : err;
+    ext2_tx_note(em, n, 1);
+    ext2_tx_end(&tx);
+    rc = rc != 0 ? rc : err;
+    return rc != 0 ? rc : (int)i;
+}
+
 /** Point the slot at byte `slot_at` of a pointer block of `owner`'s tree,
  * at `level` there, to block `b`, as `ext2_map_alloc` does. 0, or -errno. */
 static int map_point(struct ext2_mount *em, uint32_t owner, uint64_t slot_at, uint32_t b, int level)
@@ -621,7 +676,7 @@ static int map_zero(struct ext2_mount *em, const struct ext2_node *n, uint32_t b
     if (ext2_em_strict(em)) {
         if (level || owner) {
             return ext2_write_owned(em, owner, off, 0, em->block_size,
-                                    WRITE_LEVEL(level) | WRITE_THROUGH);
+                                    WRITE_LEVEL(level) | WRITE_THROUGH | WRITE_FRESH);
         }
         return ext2_write_headed(em, off, head, sizeof(head), WRITE_THROUGH);
     }
@@ -629,12 +684,13 @@ static int map_zero(struct ext2_mount *em, const struct ext2_node *n, uint32_t b
         return -EROFS;
     }
     if (level || owner) {
-        rc = ext2_write_owned(em, owner, off, 0, em->block_size, level ? WRITE_KIND(READ_MAP) : 0);
+        rc = ext2_write_owned(em, owner, off, 0, em->block_size,
+                              level ? WRITE_KIND(READ_MAP) : WRITE_FRESH);
     } else {
         rc = ext2_write_headed(em, off, head, sizeof(head), 0);
     }
-    for (blk = off >> BCACHE_BLOCK_SHIFT;
-         rc == 0 && blk <= (off + em->block_size - 1) >> BCACHE_BLOCK_SHIFT; blk++) {
+    for (blk = off >> em->cache_shift;
+         rc == 0 && blk <= (off + em->block_size - 1) >> em->cache_shift; blk++) {
         rc = bcache_sync_block(em->dev, blk);
     }
     return rc;
@@ -1111,11 +1167,11 @@ int ext2_tail_clear(struct ext2_mount *em, struct ext2_node *n)
         return rc == -EFBIG ? 0 : rc;
     }
     off = (run.phys << em->block_shift) + in;
-    b = ext2_cache_get(em, off >> BCACHE_BLOCK_SHIFT, 0, &rc);
+    b = ext2_cache_get(em, off >> em->cache_shift, 0, &rc);
     if (!b) {
         return rc;
     }
-    at = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
+    at = (uint32_t)off & (em->cache_bytes - 1);
     while (left > 0 && b->data[at] == 0) {
         at++;
         left--;
@@ -1130,7 +1186,7 @@ int ext2_tail_clear(struct ext2_mount *em, struct ext2_node *n)
         ext2_tx_end(&tx);
     }
     if (rc == 0 && !em->journal) {
-        ext2_node_share(em, n, (uint32_t)(off >> BCACHE_BLOCK_SHIFT));
+        ext2_node_share(em, n, (uint32_t)(off >> em->cache_shift));
     }
     return rc;
 }
@@ -1145,15 +1201,16 @@ struct file_range {
     uint64_t grow;        /* the size to come, or 0 for one that stays */
 };
 
-/** Give the blocks [`*from`, `to`) of the range's file, as `how` says
+/** Give the blocks [`from`, `to`) of the range's file, as `how` says
  * (EXT2_MAP_RESERVE or EXT4_MAP_ZERO), storage that reads as zeros, one run in
- * a handle, and set `*from` to the first without. 0; -EINTR for a killed
- * caller; -EROFS; or -errno. */
-static int range_take(const struct file_range *r, uint32_t *from, uint32_t to, int how)
+ * a handle. A size to come grows with each run, in its handle, as on Linux, so
+ * that a stop between two leaves no block, and no leaf of the tree, behind the
+ * end. 0; -EINTR for a killed caller; -EROFS; or -errno. */
+static int range_take(const struct file_range *r, uint32_t from, uint32_t to, int how)
 {
     int rc = 0, err, tries = 0;
 
-    while (rc == 0 && *from < to) {
+    while (rc == 0 && from < to) {
         struct ext2_run run;
         struct ext2_tx tx;
 
@@ -1164,9 +1221,17 @@ static int range_take(const struct file_range *r, uint32_t *from, uint32_t to, i
         if (rc != 0) {
             return rc;
         }
-        rc = ext4_extent_map(r->em, r->n, *from, to - *from, how, &run);
+        rc = r->grow != 0 ? ext2_large_ready(r->em, r->n, r->grow) : 0;
+        rc = rc == 0 ? ext4_extent_map(r->em, r->n, from, to - from, how, &run) : rc;
         if (rc == 0) {
-            *from += run.count;
+            uint64_t size;
+
+            from += run.count;
+            size = (uint64_t)from << r->em->block_shift;
+            size = size < r->grow ? size : r->grow;
+            if (size > r->n->size) {
+                ext2_node_size_set(r->n, size);
+            }
         }
         err = r->n->fenced ? 0 : ext2_inode_store(r->em, r->n);
         ext2_tx_note(r->em, r->n, 1);
@@ -1215,11 +1280,9 @@ static int range_edges(const struct file_range *r)
 }
 
 /** End a change of the range that gave `rc` with a handle of its own, the last:
- * the edges zeroed with `edges`, the size grown to `r->grow` or as far as block
- * `reached`, 0 for no block had, and the times. 0, `rc` or -errno. */
-static int range_end(const struct file_range *r, uint32_t reached, int edges, int rc)
+ * the edges zeroed with `edges`, and the times. 0, `rc` or -errno. */
+static int range_end(const struct file_range *r, int edges, int rc)
 {
-    uint64_t size = (uint64_t)reached << r->em->block_shift;
     struct ext2_tx tx;
     int err;
 
@@ -1231,10 +1294,6 @@ static int range_end(const struct file_range *r, uint32_t reached, int edges, in
         return rc != 0 ? rc : err;
     }
     rc = rc == 0 && edges ? range_edges(r) : rc;
-    size = size < r->grow ? size : r->grow;
-    if (size > r->n->size) {
-        ext2_node_size_set(r->n, size);
-    }
     ext2_stamp(r->n, T_MTIME | T_CTIME);
     err = ext2_inode_store(r->em, r->n);
     ext2_tx_note(r->em, r->n, 1);
@@ -1247,17 +1306,16 @@ static int range_end(const struct file_range *r, uint32_t reached, int edges, in
  * was room, as on Linux. 0 or -errno. */
 static int range_fill(const struct file_range *r, int zero)
 {
-    uint32_t begin = (uint32_t)(r->at >> r->em->block_shift), reached = begin, whole = r->first;
+    uint32_t begin = (uint32_t)(r->at >> r->em->block_shift);
     int rc = 0;
 
     if (!zero || r->first != begin || r->last != r->to) {
-        rc = range_take(r, &reached, r->to, EXT2_MAP_RESERVE);
+        rc = range_take(r, begin, r->to, EXT2_MAP_RESERVE);
     }
     if (zero && rc == 0) {
-        rc = range_take(r, &whole, r->last, EXT4_MAP_ZERO);
-        reached = reached > whole ? reached : whole;
+        rc = range_take(r, r->first, r->last, EXT4_MAP_ZERO);
     }
-    return range_end(r, reached > begin ? reached : 0, zero, rc);
+    return range_end(r, zero, rc);
 }
 
 /** `fallocate` with FALLOC_FL_PUNCH_HOLE: the range reads as zeros and has no
@@ -1274,7 +1332,7 @@ static int range_punch(struct file_range *r)
         r->last = r->to = size_to;
         r->end = (uint64_t)size_to << r->em->block_shift;
     }
-    return range_end(r, 0, 1, range_drop(r));
+    return range_end(r, 1, range_drop(r));
 }
 
 /** `fallocate` with FALLOC_FL_COLLAPSE_RANGE: what is behind the range takes
@@ -1282,14 +1340,16 @@ static int range_punch(struct file_range *r)
  * whole blocks or one that reaches the end; or -errno. */
 static int range_collapse(const struct file_range *r)
 {
-    int rc;
+    int rc, tries = 0;
 
     if ((((uint32_t)r->at | (uint32_t)r->end) & (r->em->block_size - 1)) != 0 ||
         r->end >= r->n->size) {
         return -EINVAL;
     }
-    rc = range_drop(r);
-    return rc != 0 ? rc : ext4_extent_shift(r->em, r->n, r->last, r->last - r->first, 1);
+    do {
+        rc = ext4_extent_collapse(r->em, r->n, r->first, r->last);
+    } while (ext2_space_again(r->em, rc, &tries));
+    return rc;
 }
 
 /** `fallocate` with FALLOC_FL_INSERT_RANGE: a hole as long as the range is put
@@ -1354,7 +1414,7 @@ static int fallocate_tree(struct ext2_mount *em, struct ext2_node *n, uint32_t m
     }
     n->data_changes++;
     if (rc == 0 && ext2_em_strict(em)) {
-        rc = ext2_node_commit(em, n, 0);
+        rc = ext2_node_commit_strict(em, n);
     }
     return rc;
 }

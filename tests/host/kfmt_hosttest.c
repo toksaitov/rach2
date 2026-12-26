@@ -93,6 +93,12 @@ int main(void)
     row("4294967295", "%lu", 1, 4294967295ul);
     row("  9", "%3u", 1, 9u);
 
+    /* And one past 32 bits, whose argument is 64 bits wide on every machine. */
+    row("4294967296 x", "%llu %s", 2, 1ull << 32, (char *)"x");
+    row("18446744073709551615", "%llu", 1, ~0ull);
+    row("10000000000000000000", "%llu", 1, 10000000000000000000ull);
+    row("0 7", "%llu %d", 2, 0ull, 7);
+
     /* The `0` flag and the width, which a PCI address needs. */
     row("0f", "%02x", 1, 15);
     row("00", "%02x", 1, 0);

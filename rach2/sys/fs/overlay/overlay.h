@@ -38,6 +38,7 @@ struct ovl_node {
     volatile unsigned int refs;
     volatile unsigned int first; /* first visible backing node, 0 for the upper */
     unsigned int end;            /* the layers from here on do not merge */
+    int ended;                   /* OVL_UNNAMED or OVL_ENDED once its name is removed, else 0 */
     /* Held by the one that copies the file up (`ovl_copy_up`), as Linux's
      * `ovl_inode` has a lock for it. While it is held with no upper inode set,
      * the node has the parent and the name it was made with. Taken under the
@@ -136,8 +137,15 @@ struct ovl_node *ovl_node_up(struct ovl_node *node);
  * has `fs->tree`, under which it asked the layers. */
 struct ovl_node *ovl_node_add(struct ovl_node *node);
 
-/** Forget a name while retaining the node for its existing holders. */
-void ovl_forget(struct ovl_node *node);
+/* A node's `ended`: the file had other links when this name was removed, or
+ * this was its last, with which its watches end whatever count of links a lower
+ * layer keeps. */
+#define OVL_UNNAMED 1
+#define OVL_ENDED   2
+
+/** Forget a name while retaining the node for its existing holders; with
+ * `last` the file has no other, and its watches end with the node. */
+void ovl_forget(struct ovl_node *node, int last);
 
 /** Give the node in the table the name `name` in `dir`, both held by the
  * caller, and tell the walks when `dir` is another directory than before

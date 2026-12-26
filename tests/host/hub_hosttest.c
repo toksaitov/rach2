@@ -716,6 +716,14 @@ int xhci_endpoint_dequeue_here(struct xhci_ctrl *hc, int device, int endpoint)
     return 0;
 }
 
+/** Reset the data toggle of an endpoint, which succeeds. */
+int xhci_endpoint_toggle_reset(struct xhci_ctrl *hc, int device, int endpoint)
+{
+    (void)endpoint;
+    command_ok(device);
+    return 0;
+}
+
 /** Return `XHCI_EP_RUNNING`: no endpoint halts here. */
 int xhci_endpoint_state(struct xhci_ctrl *hc, int device, int endpoint)
 {

@@ -84,6 +84,7 @@
 #include "bcache.h"
 #include "ext2_journal.h"
 #include "ext2_orphan.h"
+#include "ext2_refused.h"
 #include "ext4_csum.h"
 #include "ext4_extents.h"
 #include "ext4_htree.h"
@@ -152,8 +153,7 @@
 /* Directories climbed by `ext2_path` and by the rename check that a directory
  * is not moved below itself: a directory deeper than this has no path of
  * VFS_PATH_MAX bytes, since each level is a slash and at least one byte. */
-#define PATH_DEPTH         (VFS_PATH_MAX / 2)
-#define BCACHE_BLOCK_SHIFT 12 /* log2 of BCACHE_BLOCK_BYTES */
+#define PATH_DEPTH (VFS_PATH_MAX / 2)
 
 /*
  * The fields of a large inode past its first 128 bytes, as offsets from the
@@ -391,16 +391,19 @@ struct ext2_handle {
     struct ext2_node *node;
 };
 
-/* The word `refs` of a node: its holds in the low bits, and above them three
- * marks, each the copy of a field of the node. A put with no lock lowers the
- * count only from a word with no mark (`ext2_put_unless_last`), and a mark
- * changes in an atomic step of the word, so a put that read the word before
- * the change does not lower the count after it. */
-#define EXT2_REF_HOLDS    0x1FFFFFFFu
+/* The word `refs` of a node: its holds in the low bits, and above them four
+ * marks, three of them the copies of a field of the node. A put with no lock
+ * lowers the count only from a word with no mark (`ext2_put_unless_last`), and
+ * a mark changes in an atomic step of the word, so a put that read the word
+ * before the change does not lower the count after it. */
+#define EXT2_REF_HOLDS    0x0FFFFFFFu
+/* A put of the removed file has asked for the record of its mappings, and
+ * nobody has opened the file since (`node_put`). */
+#define EXT2_REF_ASKED    0x10000000u
 #define EXT2_REF_KEPT     0x20000000u /* `kept` is not 0 */
 #define EXT2_REF_MADE     0x40000000u /* `name_made` */
 #define EXT2_REF_UNLINKED 0x80000000u /* `unlinked` */
-#define EXT2_REF_MARKS    (EXT2_REF_KEPT | EXT2_REF_MADE | EXT2_REF_UNLINKED)
+#define EXT2_REF_MARKS    (EXT2_REF_ASKED | EXT2_REF_KEPT | EXT2_REF_MADE | EXT2_REF_UNLINKED)
 
 /* An inode in memory, from the heap, on its mount's list and in its hash. */
 struct ext2_node {
@@ -629,6 +632,9 @@ struct ext2_dir_handle {
  * on a mount that writes back: the block goes to the medium after the removal,
  * which is on the device by then (`bcache_after_names`). */
 #define WRITE_AFTER_NAMES  (1 << 12)
+/* Added to the above for a file's data in a block that is new to the file, or
+ * that it has as unwritten: the disk has other bytes there (`bcache_data`). */
+#define WRITE_FRESH        (1 << 13)
 
 /*
  * The file-write batch's limits: the bytes it takes, its data and metadata
@@ -661,6 +667,7 @@ struct ext2_image {
     int stage;
     int dirty;
     uint32_t owner; /* the inode a data or pointer block is of, or 0 */
+    int fresh;      /* a data block new to its file */
     uint8_t *data;
 };
 
@@ -776,8 +783,12 @@ struct ext2_mount {
 #endif
     uint32_t block_size;
     uint32_t block_shift; /* log2 of the block size: the kernel has no 64-bit division */
-    uint64_t file_limit;  /* the largest regular file with pointers (`ext2_file_limit`) */
-    ext2_blk_t blocks;    /* the superblock's count */
+    /* The bytes of a block of the cache on the volume's device, and their log2:
+     * the volume's own block, or 4 KiB with a journal (`cache_fit`). */
+    uint32_t cache_bytes;
+    uint32_t cache_shift;
+    uint64_t file_limit; /* the largest regular file with pointers (`ext2_file_limit`) */
+    ext2_blk_t blocks;   /* the superblock's count */
     /* Its inode count, first data block, blocks and inodes per group, inode
      * size and first unreserved inode; the groups. */
     uint32_t inodes, first_data, bpg, ipg, groups, inode_size, first_ino;
@@ -792,11 +803,14 @@ struct ext2_mount {
     uint32_t compat, incompat, ro_compat;
     uint32_t new_extra; /* the i_extra_isize of an inode made here, 0 on 128-byte inodes */
     uint32_t state;     /* s_state: EXT2_VALID_FS and EXT2_ERROR_FS */
-    /* With a journal, `state` as the superblock was last read or stored: an
-     * error bit that this lacks is known in memory alone. And s_lastcheck as
-     * it was read, which `e2fsck` changes. */
+    /* `state` as the superblock was last read or stored: an error bit that this
+     * lacks is known in memory alone. And s_lastcheck as it was read, which
+     * `e2fsck` changes. */
     uint32_t state_stored, last_check;
-    volatile unsigned int dir_check_epoch; /* odd during a check, even between checks */
+    /* Odd while a check may repair the volume or a remount reads it again, and
+     * even between: what a node keeps of blocks that were read in another
+     * epoch, a directory's summaries and path and a file's run, is not used. */
+    volatile unsigned int dir_check_epoch;
     /* What a fault met at run time does, an EXT2_ERRORS_ value: s_errors,
      * or `errors=` of the mount's or a remount's options; 0 only before
      * the constructor reads the superblock. */
@@ -845,6 +859,7 @@ struct ext2_mount {
     /* What the parts of ext4 keep of the mount, each in the header of its own
      * file. */
     struct ext2_orphans orphans;
+    struct ext2_refused refused;
     struct ext4_csum_seed csum;
     struct ext4_hash_seed hash;
     /* The blocks freed in transactions that have not committed, `held_count`
@@ -1249,6 +1264,7 @@ void ext2_table_unlock(struct ext2_mount *em, uint32_t flags);
 struct ext2_node *ext2_node_find(struct ext2_mount *em, uint32_t ino);
 int ext2_node_there(struct ext2_mount *em, uint32_t ino);
 uint32_t ext2_node_ref(struct ext2_node *n, int delta);
+void ext2_node_opened(struct ext2_node *n);
 void ext2_node_unlinked_set(struct ext2_node *n, int on);
 int ext2_node_hold_live(struct ext2_node *n);
 int ext2_node_take_owed(struct ext2_mount *em, struct ext2_node *n);
@@ -1264,8 +1280,10 @@ int ext2_extra_has(const struct ext2_node *n, uint32_t end);
 int ext2_fast_link(const struct ext2_mount *em, const struct ext2_node *n);
 int ext2_inode_load(struct ext2_mount *em, uint32_t ino, struct ext2_node *n);
 int ext2_inode_check_load(struct ext2_mount *em, uint32_t ino, struct ext2_node *n);
+int ext2_nodes_same(struct ext2_mount *em);
 int ext2_stale(struct ext2_mount *em, uint32_t ino);
 struct ext2_node *ext2_node_for(struct ext2_mount *em, uint32_t ino, int *rc);
+struct ext2_node *ext2_node_try(struct ext2_mount *em, uint32_t ino, int *rc);
 void ext2_put(struct vfs_mount *mnt, void *node);
 void ext2_node_relist(struct ext2_mount *em, struct ext2_node *n);
 struct ext2_time ext2_time_fit(const struct ext2_node *n, uint32_t extra_end, int64_t sec,
@@ -1295,6 +1313,7 @@ int ext2_release_inode(struct ext2_mount *em, struct ext2_node *n);
 
 /* ext2_tx.c: handles on the journal; without one each does nothing */
 int ext2_tx_begin(struct ext2_mount *em, struct ext2_tx *tx, uint32_t blocks, uint32_t revokes);
+int ext2_tx_holds(struct ext2_mount *em, uint32_t blocks, uint32_t revokes);
 int ext2_tx_more(struct ext2_mount *em, uint32_t blocks, uint32_t revokes);
 int ext2_tx_room(struct ext2_mount *em, uint32_t blocks, uint32_t revokes);
 void ext2_tx_end(struct ext2_tx *tx);
@@ -1312,7 +1331,8 @@ int ext2_orphan_add(struct ext2_mount *em, struct ext2_node *n);
 int ext2_orphan_del(struct ext2_mount *em, struct ext2_node *n);
 
 /* ext2_meta.c */
-int ext2_meta_sound(const struct ext2_mount *em, const struct bbuf *b, uint32_t at, int kind);
+int ext2_meta_sound(const struct ext2_mount *em, const struct bbuf *b, uint32_t at, int kind,
+                    uint32_t ino);
 int ext2_meta_get(struct ext2_mount *em, int kind, uint32_t ino, ext2_blk_t blk, int use,
                   struct ext2_meta *m);
 int ext2_meta_get_node(struct ext2_mount *em, int kind, const struct ext2_node *n, ext2_blk_t blk,
@@ -1320,6 +1340,8 @@ int ext2_meta_get_node(struct ext2_mount *em, int kind, const struct ext2_node *
 int ext2_meta_put(struct ext2_meta *m, int changed);
 int ext2_device_lost(const struct ext2_mount *em);
 int ext2_memory_wait(const struct ext2_mount *em);
+int ext2_mount_again(const struct ext2_mount *em, int rc);
+void *ext2_mount_zalloc(const struct ext2_mount *em, uint32_t size);
 void ext2_plan_begin(struct ext2_mount *em, int tries);
 uint64_t ext2_plan_end(struct ext2_mount *em);
 int ext2_zone_check(struct ext2_mount *em, uint32_t ino, const char *what, ext2_blk_t b);
@@ -1369,7 +1391,8 @@ uint32_t ext2_group_blocks(const struct ext2_mount *em, uint32_t g);
 int ext2_has_super(const struct ext2_mount *em, uint32_t g);
 uint32_t ext2_gd_blocks(const struct ext2_mount *em);
 uint32_t ext2_inode_table_blocks(const struct ext2_mount *em);
-int ext2_zone_add(struct jbd2_table *t, ext2_blk_t first, uint32_t count, uint32_t ino);
+int ext2_zone_add(const struct ext2_mount *em, struct jbd2_table *t, ext2_blk_t first,
+                  uint32_t count, uint32_t ino);
 int ext2_zones_settle(struct jbd2_table *t);
 int ext2_run_ok(const struct ext2_mount *em, uint32_t ino, ext2_blk_t blk, uint32_t count);
 int ext2_data_run_ok(const struct ext2_mount *em, ext2_blk_t blk, uint32_t count);
@@ -1380,7 +1403,7 @@ int ext2_write_bytes(struct ext2_mount *em, uint64_t off, const void *src, uint3
 int ext2_write_headed(struct ext2_mount *em, uint64_t off, const void *head, uint32_t len,
                       int sync);
 void ext2_data_mark(const struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t len,
-                    uint32_t owner);
+                    uint32_t owner, int fresh);
 int ext2_write_unnamed(struct ext2_mount *em, uint64_t off, const void *src, uint32_t len,
                        uint64_t dirtied);
 
@@ -1394,6 +1417,7 @@ int ext2_block_at(struct ext2_mount *em, const struct ext2_node *n, uint32_t ind
                   ext2_blk_t *out);
 uint32_t ext2_pointer_levels(const struct ext2_mount *em, uint32_t index);
 int ext2_punch(struct ext2_mount *em, struct ext2_node *n, uint32_t keep);
+int ext2_blocks_lose(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_t count);
 int ext2_map_alloc(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_t *out,
                    int *fresh);
 int ext2_bytes_zero(struct ext2_mount *em, struct ext2_node *n, uint64_t at, uint32_t len);
@@ -1418,9 +1442,11 @@ void ext2_node_share_group(struct ext2_mount *em, struct ext2_node *n, uint32_t 
 int ext2_node_write_marked(struct ext2_mount *em, struct ext2_node *n);
 int ext2_fsync(struct vfs_mount *mnt, void *handle);
 int ext2_fdatasync(struct vfs_mount *mnt, void *handle);
+int ext2_write_data(struct vfs_mount *mnt, struct ext2_node *n);
 int ext2_commit_data(void *arg, uint64_t file, uint64_t first, uint64_t last);
 int ext2_commit_all(struct ext2_mount *em);
 int ext2_node_commit(struct ext2_mount *em, struct ext2_node *n, int data_only);
+int ext2_node_commit_strict(struct ext2_mount *em, struct ext2_node *n);
 int ext2_data_place(struct ext2_mount *em, struct ext2_node *n);
 
 /* ext2_fresh.c */
@@ -1440,7 +1466,11 @@ void ext2_ahead_use(struct ext2_node *n, uint32_t count);
 int ext2_ahead_back(struct ext2_mount *em, struct ext2_node *n);
 int ext2_ahead_call(struct ext2_mount *em);
 void ext2_fresh_close(struct ext2_mount *em, struct ext2_node *n);
+void ext2_fresh_write(struct ext2_mount *em, struct ext2_node *n);
 void ext2_fresh_turn(struct ext2_mount *em);
+
+/* ext2_seek.c */
+int ext2_seek_extent(struct vfs_mount *mnt, void *handle, int hole, uint64_t from, uint64_t *at);
 
 /* ext2_admit.c */
 int ext2_em_admit(struct ext2_mount *em);
@@ -1494,7 +1524,15 @@ int ext2_dir_add(struct ext2_mount *em, struct ext2_node *d, const char *name, s
 int ext2_dir_remove_new(struct ext2_mount *em, struct ext2_node *d, uint32_t at, uint32_t prev_at,
                         const struct ext2_scan *sc, struct ext2_node *gone);
 int ext2_dir_is_empty(struct ext2_mount *em, const struct ext2_node *d, int *empty);
-int ext2_dir_set_dotdot(struct ext2_mount *em, struct ext2_node *d, uint32_t parent);
+
+/* Where the `..` entry of a directory is, once `ext2_dir_set_dotdot` found it:
+ * the byte of the directory and that of the volume, 0 before. */
+struct ext2_dots {
+    uint32_t at;
+    uint64_t off;
+};
+int ext2_dir_set_dotdot(struct ext2_mount *em, struct ext2_node *d, uint32_t parent,
+                        struct ext2_dots *dots);
 int ext2_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node);
 int ext2_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor, struct vfs_dirent *ent);
 int ext2_iterate(struct vfs_mount *mnt, void *handle, uint32_t *cursor, vfs_dirent_put put,
@@ -1550,7 +1588,7 @@ int ext2_dir_remove_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at, 
                        const struct ext2_scan *sc, struct ext2_node *gone);
 int ext2_dir_remove_kept(struct ext2_mount *em, struct ext2_node *d, uint32_t at, uint32_t prev_at,
                          const struct ext2_scan *sc, const struct ext2_node *gone);
-int ext2_dir_replace(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
+int ext2_dir_replace(struct ext2_mount *em, struct ext2_node *d, uint64_t off,
                      const struct ext2_scan *sc, struct ext2_node *n);
 int ext2_give(struct vfs_mount *mnt);
 int ext2_removal_takes(struct vfs_mount *mnt, void *dir, void *node);

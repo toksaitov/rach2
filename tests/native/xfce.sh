@@ -35,14 +35,15 @@
 #                    the file LOG, which the user opens; $started is then its
 #                    pid, the command's own and not a subshell's, so that
 #                    end_pids ends it, and session_stop ends it as well
-#   press            write key presses to the keyboard's event device, as
-#                    `deskprobe.py keys` reads them
 #   capture FILE     the whole screen as a PNG, by xfce4-screenshooter, which
 #                    asks labwc for the output
 #   toplevels        the session's windows, `toplevel APP_ID<TAB>TITLE` each
 #   has_toplevel     whether a window has the app id or the title given
-#   open_menu NAME   open the Whisker menu by its key, the left Super key,
-#                    type NAME and start the entry it finds with Enter
+#   open_menu NAME   once the desktop is drawn, open the Whisker menu by its
+#                    key, the left Super key, type NAME and start the entry it
+#                    finds with Enter, as tests/graphics/zoom.py starts Zoom:
+#                    the screen says when the menu is open and lists NAME. A
+#                    case that calls it has that file in its workspace
 #   new_log LAST     the kernel's lines after the line LAST
 #   linux_figure KEY Linux's figure KEY of the file $linux, the stack's
 #                    reference (tests/graphics/ref/lenovo-desktops/linux), or
@@ -59,7 +60,7 @@ linux=${linux:-}
 here=$(pwd)
 probe=$here/deskprobe.py
 out=$here/out
-uid='' kbd='' session_pid='' started='' helpers=''
+uid='' session_pid='' started='' helpers=''
 found_session='' found_choice='' session_touched=0
 
 # wait_n TRIES TEST...: run TEST every 0.1 s until it succeeds, TRIES times
@@ -232,30 +233,6 @@ in_session()
     helpers="$helpers $started"
 }
 
-# keyboard: set $kbd to the keyboard's event device: the first that udev
-# calls a keyboard, the AT keyboard before any other.
-keyboard()
-{
-    kbd=''
-    for node in /dev/input/event*; do
-        [ -c "$node" ] || continue
-        udevadm info --query=property --name="$node" 2> /dev/null |
-            grep -qx 'ID_INPUT_KEYBOARD=1' || continue
-        name=$(cat "/sys/class/input/${node##*/}/device/name" 2> /dev/null) || name=''
-        case $name in
-            'AT Translated Set 2 keyboard') kbd=$node; break ;;
-            *) [ -n "$kbd" ] || kbd=$node ;;
-        esac
-    done
-    [ -n "$kbd" ]
-}
-
-press()
-{
-    [ -n "$kbd" ] || keyboard || { echo "$tag: keys: no keyboard among /dev/input/event*" >&2; return 1; }
-    python3 "$probe" keys "$kbd" "$@"
-}
-
 capture()
 {
     rm -f "$1"
@@ -296,9 +273,7 @@ manager_idle()
 open_menu()
 {
     wait_for panel_up || { echo "$tag: menu: xfce4-panel is not on the session bus" >&2; return 1; }
-    # labwc runs the menu on the key's release; the menu maps and takes
-    # the keys a second later at most.
-    press super wait:2 "text:$1" wait:1 enter
+    python3 -B "$here/zoom.py" menu "$1"
 }
 
 new_log()

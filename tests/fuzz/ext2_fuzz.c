@@ -8,6 +8,7 @@
  * fuzz-deps: rach2/sys/fs/ext2_check.c rach2/sys/fs/ext2_dir.c
  * fuzz-deps: rach2/sys/fs/ext2_file.c rach2/sys/fs/ext2_acl.c
  * fuzz-deps: rach2/sys/fs/ext2_fresh.c
+ * fuzz-deps: rach2/sys/fs/ext2_seek.c
  * fuzz-deps: rach2/sys/fs/ext2_admit.c rach2/sys/fs/ext2_inode.c
  * fuzz-deps: rach2/sys/fs/ext2_map.c rach2/sys/fs/ext2_meta.c
  * fuzz-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
@@ -16,6 +17,7 @@
  * fuzz-deps: tests/host/compat/disks_one.c tests/host/compat/work_none.c
  * fuzz-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
  * fuzz-deps: rach2/sys/fs/ext2_tx.c rach2/sys/fs/ext2_orphan.c
+ * fuzz-deps: rach2/sys/fs/ext2_refused.c
  * fuzz-deps: rach2/sys/fs/crc32c.c
  * fuzz-deps: rach2/sys/fs/jbd2_tx.c rach2/sys/fs/jbd2_revoke.c
  * fuzz-deps: tests/host/compat/jbd2_commit_none.c
@@ -37,6 +39,7 @@
  * fuzz-deps: tests/host/compat/dcache_none.c
  * fuzz-deps: tests/host/compat/filemap_none.c
  * fuzz-deps: tests/host/compat/psi_none.c
+ * fuzz-deps: tests/host/compat/filecache_none.c
  */
 #include "../../rach2/sys/fs/ext2.h"
 #include "ext2_common.h"

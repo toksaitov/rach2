@@ -79,6 +79,8 @@ case "$kind" in
         mkmbr=$1
         base=$2
         cp -c "$base" "$new" 2>/dev/null || cp "$base" "$new"
+        # A run leaves the artifacts it used read-only, and the copy is too.
+        chmod u+w "$new"
         "$mkmbr" --lba --id "$grow_id" "$new" "$grow_start:$((grow_sectors - grow_start)):83" > /dev/null
         ;;
     target)

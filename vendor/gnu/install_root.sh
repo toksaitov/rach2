@@ -52,6 +52,8 @@
 #             rebuilt xdg-desktop-portal-wlr of portal-wlr/ in place of the
 #             closure's, and when GNU_XFW is 1 the rebuilt libxfce4windowing
 #             of libxfce4windowing/ in the same way
+#   glib      libgio with the repair of a failed save, when GNU_GLIB is 1, in
+#             place of Debian's, the i386 layer's too
 #   apps      the packages of the apps layer that GNU_APPS lists, each staged
 #             in apps/NAME as the agents' are, on x86-64 only
 #
@@ -160,6 +162,10 @@ if [ "${GNU_PORTAL_WLR:-}" = 1 ] && [ ! -d "$OUT/portal-wlr" ]; then
 fi
 if [ "${GNU_XFW:-}" = 1 ] && [ ! -d "$OUT/libxfce4windowing" ]; then
     echo "gnu: install: no $OUT/libxfce4windowing; run make ARCH=x86_64 gnu-libxfce4windowing" >&2
+    exit 1
+fi
+if [ "${GNU_GLIB:-}" = 1 ] && [ ! -d "$OUT/glib" ]; then
+    echo "gnu: install: no $OUT/glib; run make ARCH=$RACH2_ARCH gnu-glib" >&2
     exit 1
 fi
 if [ "${GNU_VK_GL_CTS:-}" = 1 ] && [ ! -d "$OUT/vk-gl-cts" ]; then
@@ -607,6 +613,21 @@ for name in ${GNU_APPS:-}; do
     install_part "apps/$name"
 done
 
+# The rebuilt libgio (glib/Readme.md), of the version Debian's closures have,
+# once every closure is in. The i386 one goes where the i386 layer is, or the
+# root is i686's.
+if [ "${GNU_GLIB:-}" = 1 ]; then
+    lib=libgio-2.0.so.0.8400.4
+    for d in $libdirs; do
+        if [ ! -f "$TREE/$d/$lib" ] || [ "$(readlink "$TREE/$d/libgio-2.0.so.0")" != "$lib" ]; then
+            echo "gnu: install: refused: the root's libgio in $d is not $lib, which glib/ is rebuilt from" >&2
+            exit 1
+        fi
+        cp "$OUT/glib/$d/$lib" "$TREE/$d/$lib"
+        echo "gnu: install: glib: $d/$lib"
+    done
+fi
+
 # bash is /bin/bash, cc is GCC and vi is Vim, as on a Debian system. The
 # links are relative, so they resolve wherever the volume is mounted. bash is
 # /bin/sh too, a second name of its file, since the set-id guard requires the
@@ -721,16 +742,17 @@ ln -s /etc/ssl/private "$TREE/usr/lib/ssl/private"
 
 # The service, protocol and network names glibc's getservbyname,
 # getprotobyname and getnetbyname read, which Debian's netbase gives, from
-# IANA's numbers in vendor/gnu/etc; and the zone the clocks show, Etc/UTC, as
-# /etc/localtime and /etc/timezone name it on Debian, which rach2-install and
-# tools/image/mkdisk_grub.sh replace with a machine's own.
-for f in services protocols networks timezone localtime; do
+# IANA's numbers in vendor/gnu/etc; Git's configuration from there; and the
+# zone the clocks show, Etc/UTC, as /etc/localtime and /etc/timezone name it on
+# Debian, which rach2-install and tools/image/mkdisk_grub.sh replace with a
+# machine's own.
+for f in services protocols networks gitconfig timezone localtime; do
     if [ -e "$TREE/etc/$f" ] || [ -L "$TREE/etc/$f" ]; then
         echo "gnu: install: refused: /etc/$f is already in the tree" >&2
         exit 1
     fi
 done
-for f in services protocols networks; do
+for f in services protocols networks gitconfig; do
     cp "$DIR/etc/$f" "$TREE/etc/$f"
     chmod 0644 "$TREE/etc/$f"
 done

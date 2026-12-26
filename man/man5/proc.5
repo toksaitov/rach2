@@ -1,4 +1,4 @@
-.Dd December 25, 2026
+.Dd December 26, 2026
 .Dt PROC 5
 .Os
 .Sh NAME
@@ -578,10 +578,11 @@ pgsteal_anon and pgsteal_file, the pages the scans of the inactive lists
 looked at and freed, of each kind; pageoutrun, the background thread's
 turns; oom_kill, the processes the kernel has chosen to end when memory
 ran out; oom_kill_stall, oom_kill_no_progress, oom_kill_out_of_memory,
-oom_kill_memory_max and oom_kill_swap, which Linux does not have, those of
-them chosen for a sustained stall, for reclaim that made no progress, for a
-fault that found no memory left, for a group's memory.max and for swap 90%
-used while memory was short; oom_refused, the allocations
+oom_kill_memory_max, oom_kill_swap and oom_kill_heap, which Linux does not
+have, those of them chosen for a sustained stall, for reclaim that made no
+progress, for a fault that found no memory left, for a group's memory.max, for
+swap 90% used while memory was short and for a kernel heap with no addresses
+left, which only i686's can be; oom_refused, the allocations
 refused when no process could be ended; and unevictable_pgs_culled and unevictable_pgs_rescued, the pages
 put on the unevictable list and taken back off it, since boot; then the
 events of transparent huge pages the kernel counts:
@@ -920,9 +921,11 @@ and
 give resident buffer-cache memory and the memory of the page caches: the
 disk window's, and the file page cache's, the pages of ext2 files that
 .Xr read 2 ,
-exec and private mappings read, kept while memory is free, and the
+exec and private mappings read, kept while memory is free, the pages of
+files that only a mapping still holds, and the
 resident pages of tmpfs files, memfds and shared memory, as Linux counts
 them.
+A page that both the cache and a mapping hold counts once.
 .Li Shmem
 is the memory of those last pages alone, which reclaim sends to swap
 rather than drops, so that
@@ -1238,7 +1241,9 @@ The timer pair is
 .Ql 00:00000000 ;
 the retransmission count has eight hexadecimal digits.
 User ID and inode are decimal; timeout is zero.
-User ID and inode remain available while the connection is closing.
+The inode is 0 for a connection whose socket has been closed, in TIME_WAIT
+and for one not accepted yet, as on Linux; the user ID remains until the
+connection has ended.
 .Pp
 After the inode, each row has the fixed fields
 .Ql 1 0000000000000000 100 0 0 10 0
@@ -1751,7 +1756,8 @@ Linux keeps it;
 20, the per cent of the buffer cache's limit, the most memory dirty data
 can hold, and of the slots of the page cache of a KRFFS root on a disk,
 past which the flusher writes back and past which a writer writes back
-itself, each from 0 to 100;
+itself, each from 0 to 100; when memory is short and reclaim finds nothing
+but dirty buffers the flusher writes them all, whatever the share;
 .Pa vm/dirty_background_bytes
 and
 .Pa vm/dirty_bytes ,
@@ -2823,7 +2829,10 @@ is one of the program itself, which is how a program runs itself again.
 Reading the link gives the file's present path, after a rename too, and
 for a file whose name has been removed the path it had followed by
 .Ql " (deleted)" ,
-as Linux does.
+as Linux does; a
+.Xr memfd_create 2
+file, which has none, is
+.Ql /memfd: Ns Ar NAME Ns Ql " (deleted)" .
 When the present path cannot be made the link gives the path at which
 .Xr execve 2
 found the file, with each symbolic link in it replaced by its target, as
@@ -3163,6 +3172,15 @@ for a mapping of a device object,
 for a locked region,
 .Ql io ,
 again for a mapping of a device object,
+.Ql sr
+and
+.Ql rr
+for a range
+.Xr madvise 2 Ns 's
+.Dv MADV_SEQUENTIAL
+or
+.Dv MADV_RANDOM
+marked,
 .Ql dc
 for a range
 .Xr madvise 2 Ns 's

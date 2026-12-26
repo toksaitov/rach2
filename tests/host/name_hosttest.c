@@ -119,6 +119,15 @@ int vfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
     __builtin_trap();
 }
 
+/** No row's watch asks where a file is. */
+int vfs_node_ino(struct vfs_mount *mnt, void *node, uint64_t *ino)
+{
+    (void)mnt;
+    (void)node;
+    (void)ino;
+    __builtin_trap();
+}
+
 static int dir_node, file_node, root_node;
 static const char *file_leaf;
 static char parent_path[] = "/r/p/a";

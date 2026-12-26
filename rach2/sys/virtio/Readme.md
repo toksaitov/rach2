@@ -75,7 +75,7 @@ Interrupts follow Linux's virtio_pci: an MSI-X entry for the configuration and o
 * Split virtqueues only: `VIRTIO_F_RING_PACKED` and `VIRTIO_F_NOTIFICATION_DATA` are not taken, nor is a queue reset of its own.
 * A queue has at most 128 entries, or 1024 on a legacy device, and a buffer in an indirect table at most `indirect_len` segments, 16 unless its driver asks for up to 1024, or 256 on a transport that gives no runs.
 * A device has at most `VIRTIO_MAX_QUEUES`, 1024, queues, QEMU's most, and the devices 32 interrupt slots among them: a device of 8 queues takes 9, and one of more queues than the free slots shares one vector among its queues.
-* A vport descriptor has no `O_ASYNC`, which no Rach2 file has yet (fcntl(2)), so a port's data raises no `SIGIO` as Linux's `port_fops_fasync` does; `splice` reaches a port through the generic copy, not Linux's page moves.
+* `splice` reaches a port through the generic copy, not Linux's page moves.
 * The kernel's debug shell runs no thread while it waits for a line, so khvcd acts on a port the host adds or removes, and moves an hvc terminal's bytes, only while a program runs; a program that writes to an hvc terminal and exits to it calls tcdrain first, as `hvcmusl`'s `tty` mode does.
 * A port's name longer than Linux's `NAME_MAX`, 255 bytes, has no `/dev/virtio-ports` name, as udev can make no link of it, and the ports of a device past the 145 that have majors have no vport node.
 * The device-specific fields are read and written as they are, which is right on the little-endian processors Rach2 runs on.

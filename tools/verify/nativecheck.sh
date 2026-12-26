@@ -6,10 +6,11 @@
 # tests/native/machine, and a program with a case has no such line. Each case
 # is `case NAME FIXTURE... -- PROGRAM [ARGUMENT...]`, NAME is PROGRAM with an
 # optional `.VARIANT`, and no two cases share a NAME; each fixture fits its
-# form; the files it stages exist; and the ids, ports and images it names are
-# those of tests/native/maps, whose new ids, ports and image names are each
-# given once. tests/native/Readme.md gives the format. NATIVECHECK_ROOT, when
-# set, is the tree to check in place of this one.
+# form; the files it stages exist; its program and those it stages are built
+# for both architectures, or for the one that `arch:` names; and the ids, ports
+# and images it names are those of tests/native/maps, whose new ids, ports and
+# image names are each given once. tests/native/Readme.md gives the format.
+# NATIVECHECK_ROOT, when set, is the tree to check in place of this one.
 set -eu
 REPO=${NATIVECHECK_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}
 WORK=
@@ -28,12 +29,13 @@ for arch in i686 x86_64; do
     make -s --no-print-directory -C "$REPO/tests" -f Makefile -f - ARCH=$arch nativecheck-list <<'MK'
 .PHONY: nativecheck-list
 nativecheck-list:
-	@printf '%s\n' $(PROGS)
+	@printf '%s $(ARCH)\n' $(PROGS)
 MK
 done | sort -u > "$WORK/built"
 for source in "$REPO"/tests/musl/*.c; do
     [ -f "$source" ] || continue
-    printf 'musl/%s\n' "$(basename "$source" .c)" >> "$WORK/built"
+    program=$(basename "$source" .c)
+    printf 'musl/%s i686\nmusl/%s x86_64\n' "$program" "$program" >> "$WORK/built"
 done
 (cd "$NATIVE" && find . -type f | sed 's|^\./|native/|') > "$WORK/files"
 # The cases, one a line with continuations joined and comments removed, each
@@ -59,7 +61,7 @@ awk '
             if (kind == "port" && !(item[i] in portnew)) fail(where, "a port not in maps: " item[i])
             if (kind == "image" && !(item[i] in imagetype)) fail(where, "an image not in maps: " item[i])
             if (kind == "stage") {
-                if (item[i] in built) staged[item[i]] = 1
+                if (item[i] in built) { staged[item[i]] = 1; uses[++nuses] = item[i] }
                 else if (!(item[i] in files) || item[i] !~ /^native\//) fail(where, "a staged file that is not built or in tests/native: " item[i])
             }
         }
@@ -85,10 +87,16 @@ awk '
         }
         else if (f ~ /^peer:(echo|dgram-outside|network)$/) once(where, "peer")
         else if (f ~ /^env:[A-Za-z_][A-Za-z0-9_]*(=.*)?$/) { }
+        else if (f ~ /^arch:(i686|x86_64)$/) { once(where, "arch"); arch = p[2] }
         else if (f ~ /^end:signal:[1-9][0-9]?$/ && p[3] <= 64) once(where, "end")
         else fail(where, "a fixture that fits no form: " f)
     }
-    FILENAME == ARGV[1] { built[$1] = 1; next }
+    function everywhere(where, a,    i) {
+        if (arch != "" && arch != a) return
+        for (i = 1; i <= nuses; i++)
+            if (!((uses[i], a) in builtfor)) fail(where, "a program that is not built for " a ", with no arch: for the other: " uses[i])
+    }
+    FILENAME == ARGV[1] { built[$1] = 1; builtfor[$1, $2] = 1; next }
     FILENAME == ARGV[2] { files[$1] = 1; next }
     FILENAME == ARGV[3] {
         if ($0 ~ /^#/ || $0 !~ /[^ \t]/) next
@@ -135,7 +143,12 @@ awk '
         cased[program] = 1
         split("", seen)
         volumes = 0
+        arch = ""
+        nuses = 0
+        if (program in built) uses[++nuses] = program
         for (i = 4; i < dash; i++) fixture(where, $i)
+        everywhere(where, "i686")
+        everywhere(where, "x86_64")
         if (volumes > 4) fail(where, "more volumes and roots than the four loop devices")
     }
     END {

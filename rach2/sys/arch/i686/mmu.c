@@ -14,7 +14,6 @@
 
 #include "../arch.h"
 
-#include "../../klog.h"
 #include "../../mm/kheap.h"
 #include "../../mm/paging.h"
 #include "../../proc/sched.h"
@@ -376,7 +375,9 @@ uintptr_t mmu_user_skip(page_dir_t *dir, uintptr_t va, uintptr_t end)
  * describes. A table `clone_page_directory` shares with the kernel
  * directory is never one of a process's own: with `create` it is copied,
  * so per-process mappings stay isolated; a missing table is allocated; an
- * existing private table is made user-accessible in the directory.
+ * existing private table is made user-accessible in the directory. The heap
+ * logs a table it refuses, a few times in some seconds, since a refused fault
+ * asks again.
  */
 pte_t *mmu_user_table(page_dir_t *dir, uintptr_t va, int create)
 {
@@ -392,7 +393,6 @@ pte_t *mmu_user_table(page_dir_t *dir, uintptr_t va, int create)
         uint32_t i;
 
         if (!new_table) {
-            klog(KLOG_ERR, "vm", "user table: the kernel page table did not copy");
             return NULL;
         }
         for (i = 0; i < 1024; i++) {
@@ -405,8 +405,6 @@ pte_t *mmu_user_table(page_dir_t *dir, uintptr_t va, int create)
     } else if (!table) {
         table = alloc_page_table();
         if (!table) {
-            klog(KLOG_ERR, "vm", "user table: no table could be allocated for index %d",
-                 (int)table_index);
             return NULL;
         }
         dir->phys_page_tables[table_index] = (uint32_t)table_phys(table) | PTE_P | PTE_W | PTE_U;

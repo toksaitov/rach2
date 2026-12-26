@@ -123,6 +123,11 @@ static struct {
     int back_at_reset;  /* until its class reset */
     int sense_lost;     /* the wrapper after the next sense has the wrong signature */
     int sense_unsent;   /* the next REQUEST SENSE cannot be handed over */
+    int sense_refused;  /* the next REQUEST SENSE fails */
+    int miscounts;      /* the residue of a command that moved every byte */
+    int miscounts_from; /* and only from this command of the SCSI set on: 0 for
+                         * each, 0x28 for a stick that counts INQUIRY and READ
+                         * CAPACITY rightly */
     int sense_key;      /* what the next REQUEST SENSE answers with, or 0 */
     int sense_asc;      /* and its additional sense code */
     int sense_short;    /* how many of the 18 bytes it leaves out */
@@ -686,6 +691,12 @@ static int scsi_carried_out(void)
             return 1;
         }
         return 0;
+    case 0x03: /* REQUEST SENSE */
+        if (dev.sense_refused) {
+            dev.sense_refused = 0;
+            return 1;
+        }
+        return 0;
     case 0x12: /* INQUIRY, whose serial page a stick may not have */
         if ((cmd.cdb[1] & 1) && dev.no_serial_page) {
             dev.sense_key = 0x05; /* illegal request */
@@ -778,6 +789,24 @@ static void class_reset(const struct usb_transfer *transfer)
     }
     answer(EP_CONTROL, dev.reset_stalls ? USB_XFER_STALLED : USB_XFER_OK, 0, 0,
            transfer->generation);
+}
+
+/** Return the residue of the command in flight: what its data stage left, or,
+ * of one that left nothing, what a stick that counts wrongly gives. */
+static uint32_t wrapper_residue(void)
+{
+    uint32_t wrong = (uint32_t)dev.miscounts;
+
+    if (dev.residue_over) {
+        return cmd.length + 512u;
+    }
+    if (csw_residue_zero) {
+        return 0;
+    }
+    if (cmd.residue != 0 || !cmd.data_done || cmd.cdb[0] < dev.miscounts_from) {
+        return cmd.residue;
+    }
+    return wrong;
 }
 
 /** Return the signature of the next status wrapper, a wrong one once for
@@ -909,7 +938,7 @@ int xhci_submit(struct xhci_ctrl *hc, int device, int endpoint, const struct usb
 
         wr32(&w[0], wrapper_signature());
         wr32(&w[4], dev.bad_tag ? cmd.tag + 1u : cmd.tag);
-        wr32(&w[8], dev.residue_over ? cmd.length + 512u : (csw_residue_zero ? 0u : cmd.residue));
+        wr32(&w[8], wrapper_residue());
         csw_residue_zero = 0;
         w[12] = (unsigned char)(dev.bad_status ? 9 : (dev.phase_error ? 2 : status));
         dev.bad_tag = 0;
@@ -920,6 +949,34 @@ int xhci_submit(struct xhci_ctrl *hc, int device, int endpoint, const struct usb
         dev.short_status = 0;
         return 0;
     }
+}
+
+static const uintptr_t *frames_given; /* the list the last transfer into frames had */
+static int frames_transfers;          /* and how many there were */
+
+/** Take a transfer into the page frames `frames`, which here are the addresses
+ * of pages: the stick answers into a buffer, whose bytes then go to each page
+ * in turn, as the controller's do. */
+int xhci_submit_frames(struct xhci_ctrl *hc, int device, int endpoint,
+                       const struct usb_transfer *transfer, const uintptr_t *frames)
+{
+    static unsigned char bytes[16 * SECTOR];
+    struct usb_transfer into = *transfer;
+    uint32_t i;
+    int rc;
+
+    if (transfer->buffer != 0 || transfer->length > sizeof(bytes) ||
+        transfer->direction != USB_DIR_IN) {
+        return -1;
+    }
+    frames_given = frames;
+    frames_transfers++;
+    into.buffer = bytes;
+    rc = xhci_submit(hc, device, endpoint, &into);
+    for (i = 0; rc == 0 && cmd.data_done && i < transfer->length; i++) {
+        ((unsigned char *)frames[i / 4096u])[i % 4096u] = bytes[i];
+    }
+    return rc;
 }
 
 static int drops; /* devices handed back to the core */
@@ -1030,6 +1087,24 @@ void block_request_complete(struct block_request *request, uint32_t generation, 
         request->status = status;
         request->state = BLOCK_REQ_DONE;
     }
+}
+
+/* The requests whose time the driver began, in order, and how many commands
+ * the stick had been sent before each. */
+static struct {
+    struct block_request *request;
+    int before;
+} begun[4];
+static int begins;
+
+/** Note that the time of `request` begins. */
+void block_request_sent(struct block_request *request)
+{
+    if (begins < 4) {
+        begun[begins].request = request;
+        begun[begins].before = commands_counted;
+    }
+    begins++;
 }
 
 #include "../../rach2/sys/usb/msc.c"
@@ -1191,6 +1266,7 @@ static struct block_request *make_request(int write, uint64_t lba, uint32_t coun
     r.lba = lba;
     r.count = count;
     r.page = page;
+    r.frames = 0;
     r.status = 0;
     r.state = BLOCK_REQ_IN_FLIGHT;
     r.generation = 7;
@@ -1460,6 +1536,7 @@ static void fixed_disk_rows(void)
     dev.fixed = 1;
     CHECK("a hard disk is taken", msc_attach(0, 1, 0, EP_IN, EP_OUT) == 0);
     CHECK("and comes up", run_until_settled(200));
+    CHECK("as one that turns", (msc_block_device(0)->flags & BLOCK_ROTATES) != 0);
     CHECK("a write to it answered with a changed medium is sent again",
           write_after(0, 3, 0x5A, 1, 0x28) == 0 && dev.medium[3 * SECTOR] == 0x5A && drops == 0);
     CHECK("and one after a write not flushed fails",
@@ -1788,7 +1865,9 @@ static void sense_table_rows(void)
         const char *want;
     } table[] = {
         {"no sense", {0x70, 0x00, 0x00, 0}, 0, "aaa aaa aaa aaa"},
-        {"a sense that did not come", {0x70, 0x06, 0x28, 0}, 18, "fff fff fff fff"},
+        {"a sense that did not come", {0x70, 0x06, 0x28, 0}, 18, "lll lll fff lll"},
+        {"one cut short before its key", {0x70, 0x06, 0x28, 0}, 16, "lll lll fff lll"},
+        {"the same in descriptors", {0x72, 0x06, 0x28, 0}, 17, "lll lll fff lll"},
         {"recovered", {0x70, 0x01, 0x17, 0}, 0, "ddd ddd ddd ddd"},
         {"recovered, in descriptors", {0x72, 0x01, 0x17, 0}, 0, "ddd ddd ddd ddd"},
         {"recovered, in no known format", {0x00, 0x01, 0x17, 0}, 0, "fff fff fff fff"},
@@ -1807,6 +1886,8 @@ static void sense_table_rows(void)
         {"waiting for a start", {0x70, 0x02, 0x04, 2}, 0, "sss sss sss sss"},
         {"waiting for a person", {0x70, 0x02, 0x04, 3}, 0, "fff fff fff fff"},
         {"no medium", {0x70, 0x02, 0x3A, 0}, 0, "nnn nnn nnn nnn"},
+        {"no medium, cut short before it", {0x70, 0x02, 0x3A, 0}, 6, "nnn nnn fff fff"},
+        {"not ready, with no reason", {0x70, 0x02, 0x00, 0}, 0, "fff fff fff fff"},
         {"a medium error", {0x70, 0x03, 0x11, 0}, 0, "fff fff fff fff"},
         {"a hardware error", {0x70, 0x04, 0x44, 0}, 0, "fff fff fff fff"},
         {"one with a code of 0x15, in descriptors", {0x72, 0x04, 0x15, 0}, 0, "fff fff fff fff"},
@@ -1953,6 +2034,14 @@ static void absent_medium_rows(void)
 
     attach_units(1);
     meet(0x70, 0x02, 0x3A, 0);
+    dev.sense_short = 8;
+    CHECK("a write to a reader that may have no card fails", served_kind(1) == -EIO && drops == 0);
+    dev.sense_short = 0;
+    CHECK("and the next is not sent to the card that is in it by then",
+          served_kind(1) == -EIO && dev.sent == 1 && dev.medium[9 * SECTOR] != 0x5A && drops == 1);
+
+    attach_units(1);
+    meet(0x70, 0x02, 0x3A, 0);
     meet(0x70, 0x06, 0x28, 0);
     CHECK("a flush with no card fails", served_kind(2) == -EIO && drops == 0);
     CHECK("and the next is told of the new one", served_kind(2) == -EIO && drops == 1);
@@ -2049,6 +2138,108 @@ static void lost_sense_rows(void)
     CHECK("in 90 seconds hands the stick to the core", !still_out(50) && drops == 1);
 }
 
+/** A card changed in a reader whose answer to why it refused a write is cut
+ * short, `left` of its 18 bytes missing, or, for -1, refused as well. The
+ * attention is told once, so the write after it would meet nothing. */
+static void partial_sense_rows(void)
+{
+    int left;
+
+    for (left = -1; left <= 18; left++) {
+        attach_units(1);
+        dev.sense_refused = left < 0;
+        dev.sense_short = left < 0 ? 0 : left;
+        meet(0x70, 0x06, 0x28, 0);
+        if (served_kind(1) != -EIO || served_kind(1) != -EIO || dev.sent != 1 ||
+            dev.medium[9 * SECTOR] == 0x5A || drops != 1) {
+            printf("  FAIL: a write reached the changed card with %d bytes of the sense gone\n",
+                   left);
+            fails++;
+        }
+    }
+}
+
+/**
+ * A stick that gives a residue though every byte moved. Its answers to INQUIRY
+ * and READ CAPACITY tell, and from then on what moved counts: a read, a write
+ * and a flush are done, and a data stage that came up short still fails. One
+ * that counts those two rightly has its residue believed.
+ */
+static void miscounting_stick_rows(void)
+{
+    static const int residues[] = {1, 13, 31, 36, 512, 100000};
+    unsigned i;
+
+    for (i = 0; i < sizeof(residues) / sizeof(residues[0]); i++) {
+        model_reset();
+        dev.miscounts = residues[i];
+        CHECK("a stick that counts wrongly is taken", msc_attach(0, 1, 0, EP_IN, EP_OUT) == 0);
+        if (!run_until_settled(200) || dev.resets != 0) {
+            CHECK("and comes up with no recovery", 0);
+            continue;
+        }
+        CHECK("and is known by it", sticks[0].miscounts);
+        CHECK("a write to it is done", served_kind(1) == 0 && dev.medium[9 * SECTOR] == 0x5A);
+        CHECK("and a read", served_kind(0) == 0);
+        CHECK("and a flush", served_kind(2) == 0 && dev.syncs == 1 && dev.resets == 0);
+        dev.residue = 100;
+        CHECK("but not a read that moved a part of its bytes", served_kind(0) == -EIO);
+        meet(0x70, 0x06, 0x29, 0);
+        CHECK("and a sense of it is read whole", served_kind(1) == 0 && drops == 0);
+    }
+
+    model_reset();
+    dev.miscounts = 1;
+    dev.miscounts_from = 0x28;
+    CHECK("a stick that counts its first answers rightly is taken",
+          msc_attach(0, 1, 0, EP_IN, EP_OUT) == 0);
+    CHECK("and comes up", run_until_settled(200) && !sticks[0].miscounts);
+    CHECK("and a residue of its write is believed", served_kind(1) == -EIO);
+
+    attach_units(1);
+    CHECK("and a stick that counts rightly is not taken for one that does not",
+          !sticks[0].miscounts);
+}
+
+/** The time of a request begins when its command is sent, once for all of its
+ * tries, and not while it waits behind another, of another unit too. */
+static void queued_time_rows(void)
+{
+    static unsigned char page[3][SECTOR];
+    static struct block_request r[3];
+    int i;
+
+    attach_units(2);
+    CHECK("the units of a stick have one sender",
+          msc_lun_device(0, 0)->sender != 0 &&
+              msc_lun_device(0, 0)->sender == msc_lun_device(0, 1)->sender);
+    meet(0x70, 0x06, 0x29, 0);
+    begins = 0;
+    commands_counted = 0;
+    block.completions = 0;
+    for (i = 0; i < 3; i++) {
+        block_device_t *device = msc_lun_device(0, i & 1);
+
+        r[i] = *make_request(1, (uint32_t)i, 1, page[i]);
+        CHECK("a write is taken", device->submit(device, &r[i]) == 0);
+    }
+    CHECK("and the time of none has begun", begins == 0);
+    pump(1);
+    CHECK("the first is sent, and its time alone begins",
+          begins == 1 && begun[0].request == &r[0] && commands_counted == 1);
+    for (i = 0; i < 200 && block.completions == 0; i++) {
+        pump(1);
+    }
+    CHECK("it is sent twice, and its time began once",
+          block.completions == 1 && r[0].status == 0 && begins <= 2 && begun[1].before != 1);
+    for (i = 0; i < 200 && block.completions < 3; i++) {
+        pump(1);
+    }
+    CHECK("each other's time began at its own command",
+          block.completions == 3 && begins == 3 && begun[1].request == &r[1] &&
+              begun[1].before == 2 && begun[2].request == &r[2] && begun[2].before == 3);
+}
+
 /** A stick that refuses MODE SENSE, and takes no next command until it has been
  * asked why, as many do; and one whose card is changed just then. */
 static void mode_refused_rows(void)
@@ -2074,6 +2265,132 @@ static void mode_refused_rows(void)
     CHECK("and comes up", run_until_settled(200) && dev.modes == 2);
     CHECK("with the size of the card that is in it now",
           msc_block_device(0)->sector_count == MEDIUM_SECTORS / 2);
+}
+
+/** Fill `r` with a read of 12 sectors at `lba` into the frames `frames`, of
+ * generation `generation`, as `block_read_frames_async` hands one over. */
+static void frames_request(struct block_request *r, uint64_t lba, uintptr_t *frames,
+                           uint32_t generation)
+{
+    *r = *make_request(0, lba, 12, 0);
+    r->frames = frames;
+    r->generation = generation;
+}
+
+/** Return 1 when `page` and the half page `rest` hold the 12 sectors of the
+ * medium from `lba`, and the rest of `rest` is as it was. */
+static int frames_hold(uint64_t lba, const unsigned char *page, const unsigned char *rest)
+{
+    uint32_t i;
+
+    for (i = 0; i < 12 * SECTOR; i++) {
+        if ((i < 4096 ? page[i] : rest[i - 4096]) != dev.medium[lba * SECTOR + i]) {
+            return 0;
+        }
+    }
+    return rest[4095] == 0x5A;
+}
+
+/** Make passes until `want` requests have ended, or 60 have been made. */
+static void pump_until(int want)
+{
+    int i;
+
+    for (i = 0; i < 60 && block.completions < want; i++) {
+        pump(1);
+    }
+}
+
+/** Make `n` passes, a millisecond each. */
+static void passes(int n)
+{
+    while (n-- > 0) {
+        pump(1);
+    }
+}
+
+/** Reads into page frames, two at once as a window read ahead gives them: one
+ * command is under way and the other waits, each lands in its own frames, and a
+ * sense in between goes to the driver's own buffer. Then the data stage of the
+ * first stalls, the stick answers the first with a failure, and the stick is
+ * pulled with one under way and one waiting: each read ends once. */
+static void frames_rows(void)
+{
+    static unsigned char pages[4][4096];
+    static uintptr_t list[2][2];
+    static struct block_request r[2];
+    block_device_t *device = msc_block_device(0);
+    int i, k;
+
+    model_reset();
+    for (i = 0; i < (int)sizeof(dev.medium); i++) {
+        dev.medium[i] = (unsigned char)(i * 7 + (i >> 9) * 31);
+    }
+    CHECK("a stick is taken", msc_attach(0, 1, 0, EP_IN, EP_OUT) == 0);
+    CHECK("and comes up", run_until_settled(200));
+    CHECK("it takes reads into page frames", (device->flags & BLOCK_FRAMES) != 0);
+    for (k = 0; k < 4; k++) {
+        list[k / 2][k % 2] = (uintptr_t)pages[k];
+        for (i = 0; i < 4096; i++) {
+            pages[k][i] = 0x5A;
+        }
+    }
+    block.completions = 0;
+    frames_transfers = 0;
+    frames_request(&r[0], 1, list[0], 21);
+    frames_request(&r[1], 14, list[1], 22);
+    CHECK("two reads into frames are taken",
+          device->submit(device, &r[0]) == 0 && device->submit(device, &r[1]) == 0);
+    pump(1);
+    CHECK("of which one is under way and one waits",
+          sticks[0].request == &r[0] && sticks[0].queue_count == 1);
+    pump_until(1);
+    CHECK("the first ends well, its list the controller's",
+          block.last == &r[0] && block.last_status == 0 && frames_given == list[0]);
+    pump_until(2);
+    CHECK("then the second, each with one data stage",
+          block.completions == 2 && block.last == &r[1] && block.last_status == 0 &&
+              frames_transfers == 2);
+    CHECK("each read has its own sectors, up to its end and no further",
+          frames_hold(1, pages[0], pages[1]) && frames_hold(14, pages[2], pages[3]));
+
+    block.completions = 0;
+    dev.stall_stage = 2;
+    dev.stall_times = 1;
+    CHECK("two more are taken",
+          device->submit(device, &r[0]) == 0 && device->submit(device, &r[1]) == 0);
+    pump_until(1);
+    CHECK("the one whose data stage stalls fails",
+          block.completions == 1 && block.last == &r[0] && block.last_status == -EIO);
+    pump_until(2);
+    passes(10);
+    CHECK("and the one behind it is served, each ended once",
+          block.completions == 2 && block.last == &r[1] && block.last_status == 0);
+
+    block.completions = 0;
+    frames_transfers = 0;
+    dev.fail_next_data = 1;
+    dev.sense_key = 0x03; /* a medium error */
+    CHECK("a read that the stick will fail is taken", device->submit(device, &r[0]) == 0);
+    pump_until(1);
+    passes(10);
+    CHECK("it fails once, and its sense did not go into the frames",
+          block.completions == 1 && block.last_status == -EIO && frames_transfers <= 1);
+    dev.sense_key = 0;
+
+    block.completions = 0;
+    dev.vanish_at = 2;
+    CHECK("two are taken by a stick that goes",
+          device->submit(device, &r[0]) == 0 && device->submit(device, &r[1]) == 0);
+    passes(4);
+    msc_detach(0, 1);
+    CHECK("the one that waits fails at the pull, the one under way is kept",
+          block.completions == 1 && block.last == &r[1] && block.last_status == -EIO);
+    td_retire_all();
+    msc_slot_closed(0, 1);
+    CHECK("until the slot is given back, which fails it",
+          block.completions == 2 && block.last == &r[0] && block.last_status == -EIO);
+    dev.vanish_at = 0;
 }
 
 /**
@@ -2161,6 +2478,7 @@ int main(void)
     CHECK("and no write protection", (msc_block_device(0)->flags & BLOCK_READ_ONLY) == 0);
     CHECK("and it is not fault-safe, since it sleeps its caller",
           (msc_block_device(0)->flags & BLOCK_FAULT_SAFE) == 0);
+    CHECK("nor a disk that turns", (msc_block_device(0)->flags & BLOCK_ROTATES) == 0);
 
     /* A read of one page, and a write of one sector read back. */
     {
@@ -2404,6 +2722,8 @@ int main(void)
               page_a[0] == dev.medium[SECTOR] && page_b[0] == dev.medium[2 * SECTOR]);
     }
 
+    frames_rows();
+
     /* A read whose data stage came up short. */
     model_reset();
     CHECK("a stick is taken", msc_attach(0, 1, 0, EP_IN, EP_OUT) == 0);
@@ -2590,6 +2910,8 @@ int main(void)
     fixed_disk_rows();
     odd_sense_rows();
     miscounted_sense_rows();
+    miscounting_stick_rows();
+    queued_time_rows();
     deferred_sense_rows();
     sense_table_rows();
     sense_order_rows();
@@ -2597,6 +2919,7 @@ int main(void)
     absent_medium_rows();
     lost_answer_rows();
     lost_sense_rows();
+    partial_sense_rows();
     mode_refused_rows();
 
     /* The flush's three answers. */

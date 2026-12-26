@@ -877,10 +877,11 @@ $(LOAD_DISK): $(MKMBR)
 # case of tests/cases/machine.conload.json, which etude runs on a copy of the
 # load suite's disk, and has no target here.
 
-# `tests/run fatwrite`: FAT32 written from a program, read back after a
-# reboot, judged by the host's walk, mtools and fsck.fat where the host has
-# it, taken through a crash and its repair, written from BusyBox, and written
-# by two processes under the lag. They are the machine cases of
+# `tests/run fatwrite`: FAT32 written from a program, with an inotify watch
+# that follows a file through a rename, read back after a reboot, judged by
+# the host's walk, mtools and fsck.fat where the host has it, taken through a
+# crash and its repair, written from BusyBox, and written by two processes
+# under the lag. They are the machine cases of
 # tests/cases/machine.fatwrite.json, which etude runs, and have no target
 # here. Each case boots a private copy of this disk: the test disk with an
 # empty FAT32 volume of 14 MiB in its second partition, at sector 100352.
@@ -2098,7 +2099,9 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # synced alone, in directories made a moment before and once their nodes have
 # left memory, commits of the host's git, which syncs nothing, each followed by
 # nothing, by another program's fdatasync, by a sync or by the write-back,
-# whose branch must name a whole commit at every cut, synced files linked into
+# whose branch must name a whole commit at every cut, and commits that make a
+# packed branch's name anew and get a tag, by git as our systems configure it,
+# whose names must lead to whole objects too, synced files linked into
 # a new copy of a runtime as Steam's container does, whose names are then
 # removed or renamed out of it beside another process's syncs, names of synced
 # files and of directories removed and given again in another block of the
@@ -2122,7 +2125,7 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # file beside its syncs, its unmaps, a moving end and the reclaim of its pages,
 # after which every sector must be whole and as new as the last sync that
 # returned; shorter loads of these kinds on volumes with blocks of 1 and 2 KiB,
-# where each change is on the disk before the next; and the next mount and a
+# each block in a buffer of the cache by itself; and the next mount and a
 # fill of a volume one such cut left, which the kernel's check must repair; and
 # on both architectures the next mount of volumes that a stop in a directory's
 # rename left with both its names, or with the new name and the old `..`, also
@@ -2165,25 +2168,28 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # over the bytes of an old file, judged the same way, with files written in part
 # that another user reads meanwhile, who must see no byte of another file, six
 # files saved by renames of which the last alone is synced, every operation once
-# more while memory is short, a volume with a journal in a file of another one,
-# while memory is short too, and again with a cache smaller than a quarter of
-# either journal and the outer volume full, and a disk that fails one request,
+# more while memory is short, the stores through shared mappings of ext2cut, a
+# volume with a journal in a file of another one, while memory is short too, and
+# again with a cache smaller than a quarter of either journal and the outer
+# volume full, and a disk that fails one request,
 # of a writer, whom it must be told and whose synced files Linux must find
-# behind the failure, and of each of the mounts of a volume that was cut; and on
-# ext4 files that are written at the flusher's turns and closed, that get a name
-# while they are written, and whose note of fresh blocks is full; and some of
-# these loads on ext3 and on ext4 with blocks of 1 and 2 KiB. They are the cases
-# of tests/cases/host.ext4cut.json, each a case of tests/system/ext4/check.py,
-# whose Linux guest and replay are made below and whose Rach2 guest is
-# ext2cut's.
+# behind the failure, where a file's data that fails costs that file alone and
+# any other request stops the volume, and of each of the mounts of a volume that
+# was cut; and on ext4 files that are written at the flusher's turns and closed,
+# that get a name while they are written, and whose note of fresh blocks is
+# full; and some of these loads on ext3 and on ext4 with blocks of 1 and 2 KiB.
+# They are the cases of tests/cases/host.ext4cut.json, each a case of
+# tests/system/ext4/check.py, whose Linux guest and replay are made below and
+# whose Rach2 guest is ext2cut's.
 #
 # `tests/run ahcisafe`: the data a disk on QEMU's AHCI controller keeps while
 # eight writers, half through the page cache with an fdatasync after every
 # eighth write and half with O_DIRECT, write numbered blocks of their own files,
 # each sector holding its writer, block, write and checksum: through a write
-# QEMU's blkdebug fails, which only its writer may see as EIO, a write held past
-# the request deadline until every writer has stopped with EIO, a reset of the
-# machine with commands in flight, and a power cut the moment an fdatasync
+# that QEMU's blkdebug fails for good, which its writer alone must see, as EIO,
+# writes that it fails once and five times, which none may see, a write held
+# past the request deadline until every writer has stopped with EIO, a reset of
+# the machine with commands in flight, and a power cut the moment an fdatasync
 # returns, judged at every flush of QEMU's log of the writes; every block is
 # read back by the guest and the host and must hold a whole record of its own,
 # at least as new as the last write a sync acknowledged. They are the cases of

@@ -304,6 +304,32 @@ $(GNU_XFW_STAMP): $(GNU_XFW_SOURCES) | $(SHA256TOOL) $(ETUDE)
 	@test -f $(GNU_OUT)/libxfce4windowing/usr/lib/x86_64-linux-gnu/libxfce4windowing-0.so.0.0.0 || \
 	    { echo "gnu: libxfce4windowing: the stage has no usr/lib/x86_64-linux-gnu/libxfce4windowing-0.so.0.0.0" >&2; exit 1; }
 
+# GLib's libgio, rebuilt from Debian's source package with the repair of a
+# failed save in the same builder guest (vendor/gnu/glib), for both
+# architectures, which mk/gnu-image.mk stages in place of Debian's: i386's for
+# an i686 root and, with amd64's, for an x86-64 one, whose i386 layer has it.
+# Where the builder guest does not run, the step stages GNU_GLIB_LIBS, the
+# libraries such a build made, as portal-wlr's stages its package.
+GNU_GLIB_STAMP = $(GNU_OUT)/glib.stamp
+GNU_STEP_STAMPS += $(GNU_GLIB_STAMP)
+GNU_GLIB_LIBS := $(addprefix vendor/gnu/downloads/,$(shell awk 'NF == 2 && $$2 ~ /^lib/ { print $$2 }' \
+                     vendor/gnu/glib/libs.sha256))
+GNU_GLIB_SOURCES = $(addprefix vendor/gnu/glib/,build_glib.sh sources.txt libs.sha256 failed-replace.patch) \
+                   vendor/gnu/debian/fetch_asset.sh \
+                   $(addprefix tests/graphics/debian-ref/,debian-ref.sh image packages setup.sh.in \
+                       user-data.in meta-data network-config) \
+                   tests/graphics/guest-env.sh rach2/qemu_devices.sh
+
+.PHONY: gnu-glib
+gnu-glib: $(GNU_GLIB_STAMP)
+
+$(GNU_GLIB_STAMP): $(GNU_GLIB_SOURCES) | $(SHA256TOOL) $(ETUDE)
+	@rm -f $@
+	@$(GNU_ASSET_STEP) -n gnu-glib -t $@ $(STEP_INPUTS) -o glib -o work/glib \
+	    -- $(call GNU_STEP_RUN,vendor/gnu/glib/build_glib.sh $(GNU_GLIB_STAGE))
+	@test -f $(GNU_OUT)/glib/usr/lib/i386-linux-gnu/libgio-2.0.so.0.8400.4 || \
+	    { echo "gnu: glib: the stage has no usr/lib/i386-linux-gnu/libgio-2.0.so.0.8400.4" >&2; exit 1; }
+
 # VK-GL-CTS 1.4.1.1 and 1.4.7.1, deqp-vk and glcts for the surfaceless EGL
 # target, built in the same builder guest as IGT's tests
 # (vendor/gnu/vk-gl-cts/build_vk_gl_cts.sh), for x86-64 alone and only where

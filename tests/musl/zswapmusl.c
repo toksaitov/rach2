@@ -14,8 +14,8 @@
  * with EINVAL, while a threshold of 101 is taken, as Linux takes any
  * unsigned int. It sets max_pool_percent to POOL_PERCENT, so that the pool
  * fills, swapon adds DEVICE, and WORKERS processes, 2 when it is not given,
- * each write WORKER_MIB of anonymous memory, a page of each of four kinds in
- * turn:
+ * write LOAD_TIMES the free memory of the start between them, a page of each
+ * of four kinds in turn:
  *
  *     same    one 32-bit word repeated, zero on every other one, which the
  *             pool keeps with no object
@@ -31,8 +31,12 @@
  * writes a new version into every third page, from a different first page
  * each round, and reads and checks every page again: together the workers
  * hold more than the machine's memory, so that each pass pushes the others'
- * pages and its own out again. Meanwhile the parent reads the pool's counts
- * every 50 ms and keeps the most pages and same-filled pages it held.
+ * pages and its own out again. The pool keeps four pages, one of each kind,
+ * in some 2500 bytes, so it reaches POOL_PERCENT of memory once pages of
+ * about half of memory are out; a load of a fixed size would do that or not
+ * by the size of the RAM root beside it. Meanwhile the parent reads the
+ * pool's counts every 50 ms and keeps the most pages, same-filled pages and
+ * bytes it held.
  *
  * Then: the pool must have taken pages (zswpout), given them back to faults
  * (zswpin), held same-filled pages, refused the random ones as poor, hit
@@ -69,7 +73,7 @@
 #include <unistd.h>
 
 #define PAGE         4096ul
-#define WORKER_MIB   64ul
+#define LOAD_TIMES   2ul
 #define ROUNDS       3
 #define POOL_PERCENT "8"
 #define OFF_MIB      24ul
@@ -237,13 +241,13 @@ static int page_holds(const unsigned char *p, unsigned worker, unsigned long pag
 }
 
 /**
- * Worker `worker`: write its pages, check them, and over ROUNDS rounds give
- * every third page a new version and check every page again. Exits 0, or 1
- * after printing the first page that was wrong.
+ * Worker `worker`: write its `pages` pages, check them, and over ROUNDS
+ * rounds give every third page a new version and check every page again.
+ * Exits 0, or 1 after printing the first page that was wrong.
  */
-static void worker_main(unsigned worker)
+static void worker_main(unsigned worker, unsigned long pages)
 {
-    unsigned long pages = WORKER_MIB * 1024ul * 1024ul / PAGE, page;
+    unsigned long page;
     unsigned char *base =
         mmap(NULL, pages * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     unsigned char *version;
@@ -357,22 +361,37 @@ static void check_params(void)
     }
 }
 
+/** The pages each of `workers` workers writes: its share of LOAD_TIMES the
+ * memory free now, or none, a failed check, when that cannot be read. */
+static unsigned long pages_each(unsigned workers)
+{
+    long free_kb = field("/proc/meminfo", "MemFree");
+
+    if (free_kb <= 0) {
+        miss("/proc/meminfo has no MemFree");
+        return 0;
+    }
+    return (unsigned long)free_kb / (PAGE / 1024ul) * LOAD_TIMES / workers;
+}
+
 /** Run `workers` workers, reading the pool's counts until they end, and
  * check what they did. */
 static void run_workers(unsigned workers)
 {
     pid_t pid[WORKERS_MOST];
-    long most_stored = 0, most_same = 0, wb0 = count("written_back_pages");
+    long most_stored = 0, most_same = 0, most_size = 0, wb0 = count("written_back_pages");
     long hit0 = count("pool_limit_hit"), poor0 = count("reject_compress_poor");
     long out0 = field("/proc/vmstat", "zswpout"), in0 = field("/proc/vmstat", "zswpin");
     long pout0 = field("/proc/vmstat", "pswpout");
+    unsigned long pages = pages_each(workers);
     unsigned i, left = workers;
     int settle;
 
+    printf("zswapmusl: %u workers of %lu pages each\n", workers, pages);
     for (i = 0; i < workers; i++) {
         pid[i] = fork();
         if (pid[i] == 0) {
-            worker_main(i);
+            worker_main(i, pages);
         }
         if (pid[i] < 0) {
             miss("fork of a worker failed");
@@ -399,12 +418,15 @@ static void run_workers(unsigned workers)
         most_stored = v > most_stored ? v : most_stored;
         v = count("same_filled_pages");
         most_same = v > most_same ? v : most_same;
+        v = count("pool_total_size");
+        most_size = v > most_size ? v : most_size;
         /* interval: the pool's counts are read every 50 ms */
         nanosleep(&ts, NULL);
     }
     progress("workers done");
-    printf("zswapmusl: the pool held at most %ld pages, %ld of them same-filled\n", most_stored,
-           most_same);
+    printf("zswapmusl: the pool held at most %ld pages, %ld of them same-filled, and %ld kB, "
+           "with a limit of " POOL_PERCENT "%% of %ld kB\n",
+           most_stored, most_same, most_size / 1024, field("/proc/meminfo", "MemTotal"));
     if (field("/proc/vmstat", "zswpout") <= out0) {
         miss("the pool took no page (zswpout)");
     }

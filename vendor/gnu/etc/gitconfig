@@ -1,0 +1,11 @@
+# Git's configuration for every account of the machine.
+#
+# By default Git syncs its packs, and neither the objects that `git add` and
+# `git commit` write nor the names that lead to them. On a volume without a
+# journal a loss of power within half a minute can then leave a new branch or
+# tag without its commit. With `committed` Git syncs each object before the
+# name that leads to it. An empty value, in ~/.gitconfig or in a repository's
+# own configuration, gives Git's default back, with which `git add` of a
+# thousand files is many times as fast.
+[core]
+	fsync = committed

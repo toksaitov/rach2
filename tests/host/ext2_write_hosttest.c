@@ -17,10 +17,12 @@
  * host-deps: rach2/sys/fs/ext2_map.c rach2/sys/fs/ext2_meta.c
  * host-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
  * host-deps: rach2/sys/fs/ext2_path.c rach2/sys/fs/ext2_super.c
+ * host-deps: rach2/sys/fs/ext2_seek.c
  * host-deps: rach2/sys/fs/ext2_journal.c rach2/sys/fs/jbd2_recover.c
  * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_one.c
  * host-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
  * host-deps: rach2/sys/fs/ext2_orphan.c rach2/sys/fs/crc32c.c
+ * host-deps: rach2/sys/fs/ext2_refused.c
  * host-deps: rach2/sys/fs/ext4_extents.c rach2/sys/fs/ext4_htree.c
  * host-deps: rach2/sys/fs/ext4_hash.c rach2/sys/fs/ext4_csum.c
  * host-deps: rach2/sys/fs/ext2.c rach2/sys/fs/bcache.c rach2/sys/fs/fatcommon.c
@@ -36,6 +38,7 @@
  * host-deps: tests/host/compat/fsize_none.c tests/host/compat/spin_none.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/dcache_none.c tests/host/compat/psi_none.c
+ * host-deps: tests/host/compat/filecache_none.c
  *
  * Every free block of a new volume holds the bytes OLD, another user's, which
  * no row writes. The disk has a cache of its own, which a flush alone puts on
@@ -57,10 +60,10 @@
  * the data goes out or behind it (`turn_data`).
  *
  * The groups run alone with --NAME-only: life, beside, shared, uncut, fault,
- * full, wide, sync, place, grow and stop on ext3, of which life, fault, full,
- * wide and stop run on ext4 too, alone with --NAME4-only, and late, told,
- * turn, room, lost, rest, ahead and swap on ext4. The test includes no hosted
- * header, as ext2_hosttest.c does not.
+ * full, wide, sync, place, grow, stop, holes and range on ext3, of which life,
+ * fault, full, wide, stop, holes and range run on ext4 too, alone with
+ * --NAME4-only, and late, told, turn, room, lost, rest, ahead, leaf and swap
+ * on ext4. The test includes no hosted header, as ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/fs/ext2_internal.h"
 #include "../../rach2/sys/fs/ext4_extents.h"
@@ -68,6 +71,7 @@
 #include "../../rach2/sys/mm/usercopy.h"
 #include "../../rach2/sys/proc/tgroup.h"
 #include "command_host.h"
+#include "work_one.h"
 #include "ext2_journal_model.h"
 #include "fixdir_host.h"
 
@@ -229,7 +233,7 @@ size_t copy_to_buffer(void *dst, const void *src, size_t n, int fault)
 /** Bring in the pages of [`addr`, `addr` + `len`), as page faults do, which may
  * wait for a commit or for a file's lock. 0 at the page that is not the
  * program's. */
-int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
+int vm_prefault_part(uintptr_t addr, uintptr_t len, int write)
 {
     uintptr_t page = (addr - (uintptr_t)user) / 4096,
               last = (addr + len - 1 - (uintptr_t)user) / 4096;
@@ -526,7 +530,9 @@ struct model_tx {
     int nfiles;
     uint64_t file[TX_FILES];
 };
+static int on_ext4; /* the volumes to make have extents */
 static struct model_tx running, closed;
+static struct model_tx kept; /* the blocks whose log lacks names the cache has */
 static struct jbd2 journal;
 static struct jbd2_tx running_tx, closed_tx;
 
@@ -596,8 +602,9 @@ static void commit_close(void)
 
 /** End the commit: the data of the files named, the flush, the log, and the
  * blocks in their places, which stay the cache's when the next transaction has
- * them already; the blocks freed in it may be taken again. An aborted journal
- * gets nothing. */
+ * them already, or when the log has them without the names of refused data
+ * (`ext2_refused_image`); the blocks freed in it may be taken again. An aborted
+ * journal gets nothing. */
 static void commit_finish(void)
 {
     uint32_t i, at, bs = em->block_size;
@@ -614,13 +621,17 @@ static void commit_finish(void)
     }
     for (i = 0; i < closed.n; i++) {
         uint64_t off = closed.blk[i] * bs;
+        int differs = !journal.error && ext2_refused_image(em, closed.blk[i], closed.bytes[i]) > 0;
 
         if (!journal.error) {
             memcpy(disk + off, closed.bytes[i], bs);
             memcpy(medium + off, closed.bytes[i], bs);
         }
         free(closed.bytes[i]);
-        if (tx_find(&running, closed.blk[i]) == running.n) {
+        if (differs && tx_find(&running, closed.blk[i]) == running.n) {
+            kept.blk[kept.n++] = closed.blk[i];
+            journal.nkept = kept.n;
+        } else if (tx_find(&running, closed.blk[i]) == running.n) {
             struct bbuf *b = block_get(closed.blk[i], &at);
 
             bcache_journal_drop(b, at, bs);
@@ -650,8 +661,10 @@ static void commit_judged(void)
         work();
     }
     commit_finish();
-    nothing_old(medium, "a stop after a commit");
-    nothing_old(disk, "a stop after a commit, all writes there");
+    if (on_ext4 || bcache_refused(&dev, 0) == 0) { /* a pointer is logged as it is */
+        nothing_old(medium, "a stop after a commit");
+        nothing_old(disk, "a stop after a commit, all writes there");
+    }
     if (watched >= 0) {
         (void)file_begun(medium, &files[watched]);
     }
@@ -701,6 +714,15 @@ int ext2_tx_begin(struct ext2_mount *m, struct ext2_tx *t, uint32_t blocks, uint
     }
     t->em = m;
     return 0;
+}
+
+/** A handle has the room it asks for. */
+int ext2_tx_holds(struct ext2_mount *m, uint32_t blocks, uint32_t revokes)
+{
+    (void)m;
+    (void)blocks;
+    (void)revokes;
+    return 1;
 }
 
 int ext2_tx_more(struct ext2_mount *m, uint32_t blocks, uint32_t revokes)
@@ -889,6 +911,22 @@ int jbd2_open(const struct jbd2_setup *setup, struct jbd2 **out)
     return -EIO;
 }
 
+/** A block that the log has otherwise than the cache, once each. */
+int jbd2_kept(struct jbd2 *j, uint64_t *blk)
+{
+    uint32_t i;
+
+    for (i = 0; i < kept.n && tx_find(&running, kept.blk[i]) < running.n; i++) {
+    }
+    if (i == kept.n) {
+        return 0;
+    }
+    *blk = kept.blk[i];
+    kept.blk[i] = kept.blk[--kept.n];
+    j->nkept = kept.n;
+    return 1;
+}
+
 /** Not reached, as `jbd2_open`. */
 int jbd2_close(struct jbd2 *j)
 {
@@ -1036,8 +1074,6 @@ int filemap_write_file(const struct vfs_mount *m, uint64_t ino)
 }
 
 /* ---- volumes ---- */
-
-static int on_ext4; /* the volumes to make have extents */
 
 /** Read the file `path` whole into new memory, its length into `*bytes`. */
 static uint8_t *image_read(const char *path, uint64_t *bytes)
@@ -1273,6 +1309,7 @@ static void volume_mount(const uint8_t *made, const char *name)
     bcache_sync(&dev);
     memset(&journal, 0, sizeof(journal));
     memset(&running_tx, 0, sizeof(running_tx));
+    kept.n = 0;
     running_tx.tid = 100;
     journal.done_tid = 99;
     journal.running = &running_tx;
@@ -1415,6 +1452,37 @@ static int file_reads(const struct file *f)
     return memcmp(got, f->now, f->size) == 0;
 }
 
+/** Whether SEEK_DATA and SEEK_HOLE cut the file into data and holes, one behind
+ * the other up to its end, with nothing but zeros in the holes. */
+static int file_seeks(const struct file *f)
+{
+    uint64_t at = 0, next = 0;
+    int rc;
+
+    while (at < f->size) {
+        rc = OPS->seek_extent(&mnt, f->open, 0, at, &next);
+        if (rc == -ENXIO) {
+            next = f->size; /* a hole up to the end */
+        } else if (rc != 0 || next < at || next >= f->size) {
+            return 0;
+        }
+        for (; at < next; at++) {
+            if (f->now[at] != 0) {
+                return 0;
+            }
+        }
+        if (at < f->size) {
+            rc = OPS->seek_extent(&mnt, f->open, 1, at, &next);
+            if (rc != 0 || next <= at || next > f->size) {
+                return 0;
+            }
+            at = next;
+        }
+    }
+    return OPS->seek_extent(&mnt, f->open, 0, at, &next) == -ENXIO &&
+           OPS->seek_extent(&mnt, f->open, 1, at, &next) == -ENXIO;
+}
+
 /** Change the file's mode alone. */
 static int file_chmod(struct file *f, uint32_t mode)
 {
@@ -1538,8 +1606,11 @@ static void life_step(int step)
     } else if (act == 10) {
         rc = file_chmod(f, 0600 + roll(8));
     } else if (act < 14) {
-        rc = act == 11 ? OPS->fdatasync(&mnt, f->open) : OPS->fsync(&mnt, f->open);
-        check(file_equal(medium, f), "step %d: a synced file is not on the medium", step);
+        rc = act == 11   ? OPS->fdatasync(&mnt, f->open)
+             : act == 12 ? OPS->fsync(&mnt, f->open)
+                         : OPS->write_data(&mnt, f->open);
+        check(act == 13 || file_equal(medium, f), "step %d: a synced file is not on the medium",
+              step);
     } else if (act == 14) {
         rc = OPS->sync(&mnt);
         for (i = 0; i < FILES; i++) {
@@ -1547,6 +1618,7 @@ static void life_step(int step)
         }
     } else {
         check(file_reads(f), "step %d: a read is not what was written", step);
+        check(file_seeks(f), "step %d: a hole is no hole", step);
     }
     check(rc == 0, "step %d, act %u: %d", step, act, rc);
 }
@@ -1809,10 +1881,12 @@ static void full_rows(void)
 /** A write to free blocks that lie by themselves in many groups, whose handle
  * outgrows its first room, or ends where it gets no more. The commit after the
  * cut lets the write have them before the blocks kept for nodes, which are one
- * run. */
+ * run. On ext4, where a handle ends with the leaf of the tree that it fills,
+ * the blocks lie so far apart that there are two in a group. */
 static void wide_rows(void)
 {
     static const int large[] = {2, 4, 5};
+    uint32_t apart = (on_ext4 ? 125 : 15) * 1024, len = (on_ext4 ? 60 : 400) * 1024;
     uint8_t *made = volume_grouped(1024, 256, 10);
     int k, i, rc;
 
@@ -1822,9 +1896,9 @@ static void wide_rows(void)
         for (i = 0; rc > 0; i++) {
             struct file *f = &files[large[i % 3]];
 
-            user_fill(15 * 1024);
+            user_fill(apart);
             rc = file_write(&files[0], files[0].size, 1024);
-            rc = rc > 0 ? file_write(f, f->size, 15 * 1024) : rc;
+            rc = rc > 0 ? file_write(f, f->size, apart) : rc;
         }
         check(rc == -ENOSPC, "the volume did not fill: %d", rc);
         check(file_truncate(&files[0], 0) == 0, "the cut");
@@ -1832,9 +1906,9 @@ static void wide_rows(void)
         commit_each = 1;
         more_says = k;
         widest = 0;
-        user_fill(400 * 1024);
-        rc = file_write(&files[1], files[1].size, 400 * 1024);
-        check(rc == 400 * 1024, "the write: %d", rc);
+        user_fill(len);
+        rc = file_write(&files[1], files[1].size, len);
+        check(rc == (int)len, "the write: %d", rc);
         check(k ? widest <= EXT2_MAP_ROOM + 3 : widest > EXT2_MAP_ROOM + 3, "the widest handle: %u",
               widest);
         volume_unmount();
@@ -1966,6 +2040,100 @@ static void sync_rows(void)
     free(made);
 }
 
+/** The write of sync_file_range(2) for the file: 0, with no flush, no commit
+ * and nothing left of the file for a second one. */
+static void range_written(struct file *f, const char *what)
+{
+    long flushed = flushes, wrote;
+    uint32_t done = journal.done_tid;
+
+    check(OPS->write_data(&mnt, f->open) == 0, "%s: the write", what);
+    wrote = writes;
+    check(OPS->write_data(&mnt, f->open) == 0 && writes == wrote,
+          "%s: a second write of the same data wrote %ld times", what, writes - wrote);
+    check(flushes == flushed && journal.done_tid == done, "%s: %ld flushes, commit %u after %u",
+          what, flushes - flushed, journal.done_tid, done);
+}
+
+/** Have the fsync of another file commit, and find that the commit had none of
+ * file `f` left to write and that the medium has the file whole. */
+static void range_kept(struct file *f, const char *what)
+{
+    long wrote = writes;
+
+    check(!file_equal(medium, f), "%s: on the medium with no flush", what);
+    check(file_chmod(&files[1], 0600 + roll(64)) == 0, "a mode");
+    check(OPS->fsync(&mnt, files[1].open) == 0 && writes == wrote, "%s: the commit wrote %ld times",
+          what, writes - wrote);
+    check(file_equal(medium, f), "%s: the commit has not the file as it was written", what);
+    sound(medium, what);
+}
+
+extern int around_ino_err; /* of ext2_around_host.c, with the next */
+extern uint64_t around_ino_err_of;
+
+/** The disk has refused the bytes of `f` from `from` on, and takes writes
+ * again: the file has its error and nothing else has one, no block of its own
+ * that lacks its bytes is there as written, and the bytes go when they are
+ * written once more. */
+static void bytes_lost(struct file *f, uint32_t from, const char *what)
+{
+    uint32_t bs = em->block_size, at, len = f->size - from;
+
+    check(around_ino_err == -EIO && around_ino_err_of == f->ino, "%s: error %d of file %u", what,
+          around_ino_err, (unsigned)around_ino_err_of);
+    around_ino_err = 0;
+    check(em->mode == EXT2_MODE_RW && !ext2_failed(em) && journal.error == 0,
+          "%s: the mount has failed", what);
+    work_one_run();
+    check(bcache_refused(&dev, 0) == 0 && !work_one_waits(), "%s: bytes are refused still", what);
+    for (at = (from + bs - 1) / bs; at < (f->size + bs - 1) / bs; at++) {
+        check(!v_data(medium, f->ino, at), "%s: block %u is there", what, at);
+    }
+    memset(f->now + from, 0, len);
+    check(file_begun(medium, f) == f->size, "%s: the size", what);
+    sound(medium, what);
+    user_fill(len);
+    check(file_write(f, from, len) == (int)len, "%s: the bytes again", what);
+    check(OPS->fsync(&mnt, f->open) == 0 && around_ino_err == 0 && file_equal(medium, f),
+          "%s: their fsync", what);
+    sound(medium, what);
+}
+
+/** What sync_file_range(2) writes goes to the disk with no flush and no
+ * commit, and is in the next commit whole, whosever that is. What the disk
+ * refuses of it is the file's loss alone. */
+static void range_rows(void)
+{
+    static const int blocks[] = {4096, 1024};
+    struct file *f = &files[0];
+    int k;
+
+    for (k = 0; k < 2; k++) {
+        uint8_t *made = volume_make(blocks[k], 24);
+
+        volume_mount(made, "range");
+        file_append(f, 300000);
+        range_written(f, "an append");
+        range_kept(f, "an append");
+        user_fill(50000);
+        check(file_write(f, 4096, 50000) == 50000, "the overwrite");
+        commit_judged();
+        range_written(f, "an overwrite");
+        check(file_equal(disk, f), "an overwrite is not on the disk");
+        range_kept(f, "an overwrite");
+
+        file_append(f, 50000);
+        unwritten = 1;
+        check(OPS->write_data(&mnt, f->open) == 0, "a write that the disk refuses");
+        check(OPS->fsync(&mnt, f->open) == 0, "the fsync after a refused write");
+        unwritten = 0;
+        bytes_lost(f, f->size - 50000, "a refused range");
+        volume_unmount();
+        free(made);
+    }
+}
+
 /** The pages that a mapping wrote over a hole get their blocks and are named to
  * the commit, and a file without such pages costs nothing. */
 static void place_rows(void)
@@ -2054,12 +2222,16 @@ static uint32_t blocks_free(void)
 static void late_read(const struct file *f)
 {
     void *again = 0;
+    uint64_t at = 0;
     int k;
 
     check(OPS->open(&mnt, f->n, 0, &again) == 0, "a second open");
     for (k = 0; k < 2; k++) {
         check(file_reads(f), "a read of fresh blocks%s", k ? " from the disk" : "");
         check(OPS->data_at(&mnt, f->open, 4096, f->size) == 4096, "fresh blocks are no data");
+        check(OPS->seek_extent(&mnt, f->open, 0, 0, &at) == 0 && at == 0 &&
+                  OPS->seek_extent(&mnt, f->open, 1, 0, &at) == 0 && at == f->size,
+              "fresh blocks are a hole");
         check(OPS->read(&mnt, again, user, 4096, 8192) == 4096 &&
                   memcmp(user, f->now + 8192, 4096) == 0,
               "a second open reads something else");
@@ -2566,7 +2738,42 @@ static void room_writers(const uint8_t *made)
     volume_unmount();
 }
 
-/** Fresh blocks on a volume without a free one. */
+/** Writes into blocks that `fallocate` reserved, whose extent each would cut in
+ * two or three, on a volume without a block for a node of the tree: all go in,
+ * and no stop leaves another's bytes where the volume was told of more blocks
+ * than were written. An extent that reaches past the file's end takes none. */
+static void room_reserved(const uint8_t *made)
+{
+    struct file *f = &files[0], *past = &files[1];
+    uint32_t bs, i;
+    int rc = 0;
+
+    volume_mount(made, "writes into reserved blocks");
+    bs = em->block_size;
+    check(file_truncate(f, 0) == 0 && file_truncate(past, 0) == 0, "the files are not empty");
+    check(OPS->fallocate(&mnt, f->open, 0, 0, 600 * bs) == 0, "the blocks reserved");
+    f->size = 600 * bs;
+    for (i = 0; i < 4 && rc == 0; i++) {
+        rc = OPS->fallocate(&mnt, past->open, 1, 20ul * i * bs, 10 * bs);
+    }
+    check(rc == 0, "the blocks past an end: %d", rc);
+    full_fill();
+    room_fill();
+    commit_each = 1;
+    for (i = 0; i < 90; i++) {
+        user_fill(2 * bs);
+        rc = file_write(f, roll(599) * bs + (i % 3 ? 0 : 1 + roll(bs)), i % 5 ? 100 : bs);
+        check(rc == (i % 5 ? 100 : (int)bs), "write %u: %d", i, rc);
+    }
+    check(file_reads(f), "the file reads otherwise");
+    rc = file_write(past, 5 * bs, bs);
+    check(rc == -ENOSPC && past->size == 0, "a write into an extent past the end: %d", rc);
+    commit_each = 0;
+    room_nodes(1);
+    volume_unmount();
+}
+
+/** Fresh and reserved blocks on a volume without a free one. */
 static void room_rows(void)
 {
     static const int blocks[] = {4096, 1024};
@@ -2577,13 +2784,11 @@ static void room_rows(void)
 
         room_beside(made);
         room_split(made);
+        room_reserved(made);
         room_writers(made);
         free(made);
     }
 }
-
-extern int around_ino_err; /* of ext2_around_host.c, with the next */
-extern uint64_t around_ino_err_of;
 
 static void rest_extents(struct file *f);
 
@@ -2653,8 +2858,9 @@ static void lost_journal(void)
     journal.error = -EIO;
 }
 
-/** What a failure leaves: data the disk refuses, a journal that stops between
- * the data and the marks, and no memory for the note. */
+/** What a failure leaves: data the disk refuses, in the flusher's turn, in an
+ * fsync or before a sync of the volume, which is the file's loss; a journal
+ * that stops between the data and the marks; and no memory for the note. */
 static void lost_rows(void)
 {
     uint8_t *made = volume_make(4096, 24);
@@ -2668,20 +2874,15 @@ static void lost_rows(void)
         unwritten = 1;
         if (k != 1) {
             turn();
-            unwritten = 0;
-            commit_late(f, 0, "a turn whose writes failed");
+            commit_judged();
+            sound(medium, "a turn whose writes failed");
         }
-        check(k != 2 || OPS->sync(&mnt) == -EIO, "sync after a refused turn");
-        rc = OPS->fsync(&mnt, f->open);
-        unwritten = 0;
-        check(rc == -EIO, "data that the disk refused: %d", rc);
-        rc = OPS->fsync(&mnt, f->open);
-        check(rc == -EIO, "the same with the next fsync: %d", rc);
-        commit_judged();
-        check(file_begun(medium, f) == 0, "a refused fsync gave the file its size");
-        sound(medium, "after the refusal");
+        rc = k == 2 ? OPS->sync(&mnt) : OPS->fsync(&mnt, f->open);
+        check(rc == 0, "a sync of data that the disk refused: %d", rc);
         check(file_reads(f), "the data is no longer in memory");
-        volume_stopped();
+        unwritten = 0;
+        bytes_lost(f, 0, k ? "a refused fsync" : "a refused turn");
+        volume_unmount();
     }
 
     lost_trees(made);
@@ -3378,6 +3579,194 @@ static void ahead_rows(void)
     turn_deeds(1);
 }
 
+/* ---- the leaves of a large tree ---- */
+
+/* The extents that a leaf holds in blocks of 1 KiB, and the leaves from which
+ * on their index has a block of its own, since the inode names four. The host's
+ * e2fsck refuses a tree so high with a leaf farther behind the size than its
+ * end (dev-log/95-ext4/upstream.md). */
+#define LEAF_HOLDS 84
+#define LEAF_HIGH  5
+
+/* What a walk over the leaves of a file on a volume found. */
+struct leaf_walk {
+    uint32_t end;    /* the first block behind the file's size there */
+    uint32_t leaves; /* seen so far */
+    uint32_t held;   /* the extents in the last of them */
+    uint32_t behind; /* those but the first that begin at `end` or farther */
+};
+
+/** Count the leaves below the index node at `node` of the volume `v`. */
+static void leaf_count(const uint8_t *v, const uint8_t *node, struct leaf_walk *w)
+{
+    uint32_t k;
+
+    for (k = 1; k <= rd16(node + 2); k++) {
+        const uint8_t *below = v_named(v, node + k * 12 + 4);
+
+        if (!below || rd16(below) != 0xF30A || rd16(below + 6) + 1 != rd16(node + 6)) {
+            check(0, "entry %u of an index names no node", k);
+        } else if (rd16(below + 6) != 0) {
+            leaf_count(v, below, w);
+        } else {
+            w->behind += w->leaves > 0 && rd32(node + k * 12) >= w->end;
+            w->leaves++;
+            w->held = rd16(below + 2);
+        }
+    }
+}
+
+/** The leaves of file 0 on the medium, none of which but the first may begin
+ * behind the size that the file has there. */
+static struct leaf_walk leaves(const char *what)
+{
+    const uint8_t *slot = v_inode(medium, files[0].ino);
+    uint32_t bs = em->block_size;
+    struct leaf_walk w;
+
+    memset(&w, 0, sizeof(w));
+    w.end = (rd32(slot + 4) + bs - 1) / bs;
+    if (rd16(slot + 46) != 0) {
+        leaf_count(medium, slot + 40, &w);
+    }
+    check(w.behind == 0, "%s: %u of %u leaves begin behind block %u, the file's end", what,
+          w.behind, w.leaves, w.end);
+    return w;
+}
+
+/** Give the empty file 0 `count` blocks, each `step` behind the one before, so
+ * an extent for each, and sync it. */
+static void leaf_fill(uint32_t count, uint32_t step)
+{
+    uint32_t i;
+
+    for (i = 0; i < count; i++) {
+        note_write(step * i);
+    }
+    check(OPS->fsync(&mnt, files[0].open) == 0 && file_equal(medium, &files[0]), "the fsync");
+}
+
+/** A file of single blocks, with a stop after each: none leaves a leaf behind
+ * the size, and e2fsck is asked wherever there is a new one and before the
+ * next. Most of the commits wait for no data. */
+static void leaf_grow(const uint8_t *made)
+{
+    uint32_t i, had = 0, late = 0;
+
+    volume_mount(made, "a leaf for a growing file");
+    for (i = 0; i < (LEAF_HIGH + 1) * LEAF_HOLDS + 40; i++) {
+        struct leaf_walk w;
+
+        note_write(2 * i);
+        commit_judged();
+        late += !commit_named(&files[0]);
+        (void)file_begun(medium, &files[0]);
+        w = leaves("a commit");
+        if (w.leaves != had || i % LEAF_HOLDS == LEAF_HOLDS / 2) {
+            sound(medium, "a stop at a new leaf");
+        }
+        had = w.leaves;
+    }
+    check(had == LEAF_HIGH + 2, "the file has %u leaves", had);
+    check(late > i * 9 / 10, "%u of %u commits waited for no data", late, i);
+    volume_unmount();
+}
+
+/** A write in a hole of a full leaf, beside no other block, whose split makes a
+ * leaf in the middle of the tree, while the file's end is fresh: the volume is
+ * told all of it first. */
+static void leaf_hole(const uint8_t *made)
+{
+    struct file *f = &files[0];
+    uint32_t had;
+
+    volume_mount(made, "a hole in a full leaf");
+    leaf_fill(LEAF_HIGH * LEAF_HOLDS + 10, 4);
+    had = leaves("the fsync").leaves;
+    note_write(f->size / em->block_size + 1);
+    commit_judged();
+    check(!commit_named(f) && !file_equal(medium, f), "the end is told");
+    note_write(4 * (LEAF_HOLDS + 10) + 2);
+    commit_judged();
+    check(commit_named(f) && file_equal(medium, f), "the new leaf came before the file's end");
+    check(leaves("the split").leaves == had + 1, "the leaf did not split");
+    sound(medium, "the split");
+    volume_unmount();
+}
+
+/** The flusher's turn on a file with blocks ahead, whose extent it cuts in two:
+ * in a leaf with room for one more entry it tells the whole file, with its data
+ * named to the commit, and in one with room for two only what it wrote. */
+static void leaf_turn(const uint8_t *made)
+{
+    struct file *f = &files[0];
+    uint32_t k;
+
+    for (k = 0; k < 2; k++) {
+        struct leaf_walk w;
+
+        volume_mount(made, k ? "a turn in a leaf with room" : "a turn in a leaf about full");
+        leaf_fill(LEAF_HIGH * LEAF_HOLDS - 2 - k, 2);
+        ahead_grow(f);
+        commit_judged();
+        w = leaves("before the turn");
+        check(w.leaves == LEAF_HIGH && w.held == LEAF_HOLDS - 1 - k,
+              "leaf %u has %u extents before the turn", w.leaves, w.held);
+        check(!commit_named(f) && !file_equal(medium, f), "the end is told");
+        turn();
+        commit_judged();
+        check(commit_named(f) == (k == 0), "the data was %snamed to the commit", k ? "" : "not ");
+        check(file_equal(medium, f), "the turn left the file behind");
+        check(leaves("the turn").leaves == LEAF_HIGH, "the turn made a leaf");
+        sound(medium, "the turn");
+        volume_unmount();
+    }
+}
+
+/** `fallocate` of single blocks behind the end, and the same with zeros, with a
+ * stop after each handle: the size goes up in the one that takes the block. */
+static void leaf_reserve(const uint8_t *made)
+{
+    static const uint32_t modes[] = {0, 0x10}; /* none, and FALLOC_FL_ZERO_RANGE */
+    struct file *f = &files[0];
+    uint32_t k, i;
+
+    for (k = 0; k < 2; k++) {
+        uint32_t bs, had;
+
+        volume_mount(made, k ? "zeros in a new leaf" : "fallocate in a new leaf");
+        bs = em->block_size;
+        leaf_fill(LEAF_HIGH * LEAF_HOLDS - 1, 2);
+        had = leaves("the fsync").leaves;
+        commit_each = 1;
+        sound_each = 1;
+        for (i = 0; i < 4; i++) {
+            uint32_t at = f->size + bs;
+            int rc = OPS->fallocate(&mnt, f->open, modes[k], at, bs);
+
+            check(rc == 0, "block %u: %d", at / bs, rc);
+            f->size = at + bs;
+            (void)leaves("fallocate");
+        }
+        commit_each = 0;
+        sound_each = 0;
+        check(leaves("the last").leaves == had + 1, "fallocate made no leaf");
+        volume_unmount();
+    }
+}
+
+/** No stop leaves a leaf of a file's tree behind the size. */
+static void leaf_rows(void)
+{
+    uint8_t *made = volume_make(1024, ahead_mib(1024));
+
+    leaf_grow(made);
+    leaf_hole(made);
+    leaf_turn(made);
+    leaf_reserve(made);
+    free(made);
+}
+
 /** A swap file that has blocks of a cut file, which was written over just
  * before: what swap puts there past the cache stays, whatever the cache still
  * had to write of the file that is gone. */
@@ -3434,6 +3823,101 @@ static void swap_rows(void)
     }
 }
 
+/** The file's data is in the `n` runs of blocks at `runs`, each a first block
+ * and the one behind its last, and all else of it is holes: SEEK_DATA and
+ * SEEK_HOLE say so from the ends of each run and from inside it, and answer
+ * -ENXIO at the end and SEEK_DATA behind the last run. */
+static void hole_runs(const struct file *f, const uint32_t (*runs)[2], int n, const char *what)
+{
+    uint32_t bs = em->block_size, before = 0;
+    uint64_t at;
+    int i;
+
+    for (i = 0; i <= n; i++) {
+        uint64_t first = i < n ? (uint64_t)runs[i][0] * bs : f->size;
+        uint64_t last = i < n ? (uint64_t)runs[i][1] * bs : f->size;
+        int none = i < n ? 0 : -ENXIO;
+
+        last = last < f->size ? last : f->size;
+        at = first;
+        check(before == first ||
+                  (OPS->seek_extent(&mnt, f->open, 0, before, &at) == none && at == first &&
+                   OPS->seek_extent(&mnt, f->open, 0, first - 1, &at) == none && at == first),
+              "%s: data %d is not found from the hole", what, i);
+        check(before == first ||
+                  (OPS->seek_extent(&mnt, f->open, 1, before + 1, &at) == 0 && at == before + 1),
+              "%s: hole %d is not found inside it", what, i);
+        if (i < n) {
+            check(OPS->seek_extent(&mnt, f->open, 0, last - 1, &at) == 0 && at == last - 1,
+                  "%s: data %d is not found inside it", what, i);
+            check(OPS->seek_extent(&mnt, f->open, 1, first, &at) == 0 && at == last,
+                  "%s: the hole behind data %d is at %lu", what, i, (unsigned long)at);
+        }
+        before = (uint32_t)last;
+    }
+    check(file_seeks(f), "%s: a hole is no hole", what);
+}
+
+/** Where a file has its holes, and when it was made: with blocks its map has no
+ * place for, fresh ones, ones that `fallocate` set aside, which are holes until
+ * they are written on ext4 and zeros in blocks on ext3, and ones taken out,
+ * before a turn of the flusher, behind it and behind a sync. */
+static void hole_rows(void)
+{
+    static const int blocks[] = {4096, 1024};
+    static const uint32_t wrote[][2] = {{3, 4}, {40, 42}},
+                          aside[][2] = {{3, 4}, {40, 42}, {55, 56}},
+                          zeros[][2] = {{3, 4}, {40, 42}, {50, 58}},
+                          cut[][2] = {{3, 4}, {41, 42}, {55, 56}}, end[][2] = {{3, 4}, {60, 61}};
+    struct file *f = &files[0];
+    int k, step;
+
+    for (k = 0; k < 2; k++) {
+        uint8_t *made = volume_make(blocks[k], 24);
+        struct vfs_stat st;
+        uint64_t at;
+        uint32_t bs;
+
+        volume_mount(made, "holes");
+        bs = em->block_size;
+        memset(&st, 0, sizeof(st));
+        check(OPS->getattr(&mnt, f->n, &st) == 0 && st.btime_known &&
+                  (uint32_t)st.btime_sec == rd32(v_inode(disk, f->ino) + 0x90),
+              "the time the file was made");
+        check(file_truncate(f, 0) == 0 && file_truncate(f, 60 * bs + 5) == 0, "the empty file");
+        hole_runs(f, wrote, 0, "a file of holes");
+        user_fill(2 * bs);
+        check(file_write(f, 3 * bs + 7, 9) == 9 && file_write(f, 40 * bs, 2 * bs) == (int)(2 * bs),
+              "the writes");
+        for (step = 0; step < 3; step++) {
+            hole_runs(f, wrote, 2, step == 0 ? "written" : step == 1 ? "a turn" : "synced");
+            if (step == 0) {
+                turn();
+            } else {
+                check(OPS->fsync(&mnt, f->open) == 0, "fsync");
+            }
+        }
+        check(OPS->fallocate(&mnt, f->open, 0, 50 * bs, 8 * bs) == 0, "fallocate");
+        hole_runs(f, on_ext4 ? wrote : zeros, on_ext4 ? 2 : 3, "set aside");
+        user_fill(9);
+        check(file_write(f, 55 * bs, 9) == 9, "a write into them");
+        hole_runs(f, on_ext4 ? aside : zeros, 3, "set aside and written");
+        if (on_ext4) {
+            check(file_punch(f, 40 * bs, bs) == 0, "the punch");
+            hole_runs(f, cut, 3, "taken out");
+        }
+        check(file_truncate(f, 20 * bs) == 0 && file_truncate(f, 70 * bs) == 0, "the cut");
+        user_fill(9);
+        check(file_write(f, 60 * bs, 9) == 9, "a write behind the cut");
+        hole_runs(f, end, 2, "cut and grown");
+        f->n->fenced = 1;
+        check(OPS->seek_extent(&mnt, f->open, 0, 0, &at) == -EIO, "a file that is fenced");
+        f->n->fenced = 0;
+        volume_unmount();
+        free(made);
+    }
+}
+
 /** Run the groups, or with --NAME-only the one of that name. */
 int main(int argc, char **argv)
 {
@@ -3447,7 +3931,8 @@ int main(int argc, char **argv)
                   {"grow", grow_rows, 1},   {"stop", stop_rows, 3},     {"late", late_rows, 2},
                   {"told", told_rows, 2},   {"turn", turn_rows, 2},     {"room", room_rows, 2},
                   {"lost", lost_rows, 2},   {"rest", rest_rows, 2},     {"ahead", ahead_rows, 2},
-                  {"swap", swap_rows, 2}};
+                  {"leaf", leaf_rows, 2},   {"swap", swap_rows, 2},     {"holes", hole_rows, 3},
+                  {"range", range_rows, 3}};
     unsigned i, ran = 0;
     char only[32];
 

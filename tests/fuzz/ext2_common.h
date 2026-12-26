@@ -65,7 +65,7 @@ int timer_cycles_agree(void)
 }
 
 /** Return 1: nothing the walk passes is ever absent. */
-int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
+int vm_prefault_part(uintptr_t addr, uintptr_t len, int write)
 {
     (void)addr;
     (void)len;
@@ -112,9 +112,10 @@ void vfs_ino_err_set(struct vfs_mount *mnt, uint64_t ino, int rc)
 
 /** A file given to the volume, for which a removal on another waits: none
  * does, since an input has one volume. */
-void vfs_given(struct vfs_mount *mnt)
+void vfs_given(struct vfs_mount *mnt, uint64_t ino)
 {
     (void)mnt;
+    (void)ino;
 }
 
 /** Whether the mount's device has gone, by the device's own mark. */

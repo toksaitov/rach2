@@ -50,7 +50,7 @@ static int order_after(struct ext2_mount *em, uint64_t blk)
  */
 static int inode_order(struct ext2_mount *em, uint32_t ino)
 {
-    uint64_t blk = ext2_inode_offset(em, ino) >> BCACHE_BLOCK_SHIFT;
+    uint64_t blk = ext2_inode_offset(em, ino) >> em->cache_shift;
     int rc = bcache_order_slot(em->dev, blk, ino);
 
     if (rc == 0) {
@@ -101,8 +101,8 @@ static int inode_order(struct ext2_mount *em, uint32_t ino)
  */
 int ext2_dir_commit(struct ext2_mount *em, uint64_t off, uint32_t len, int how)
 {
-    uint64_t blk = off >> BCACHE_BLOCK_SHIFT;
-    uint64_t end = (off + len - 1) >> BCACHE_BLOCK_SHIFT;
+    uint64_t blk = off >> em->cache_shift;
+    uint64_t end = (off + len - 1) >> em->cache_shift;
     int rc = 0;
 
     if (!cache_orders(em)) {
@@ -445,7 +445,7 @@ int ext2_removals_commit(struct ext2_mount *em)
  */
 int ext2_removal_order(struct ext2_mount *em, const struct ext2_node *d, uint64_t off)
 {
-    uint64_t own = off >> BCACHE_BLOCK_SHIFT;
+    uint64_t own = off >> em->cache_shift;
     uint32_t blk = removal_block(em, d->ino);
     uint64_t at;
     int rc;
@@ -594,7 +594,7 @@ static int name_keeps_bytes(struct ext2_mount *em, const struct ext2_node *n)
     }
     return n->size != 0 || n->data_changes > 1 ||
            (!n->made_here &&
-            bcache_dirtied(em->dev, ext2_inode_offset(em, n->ino) >> BCACHE_BLOCK_SHIFT) != 0);
+            bcache_dirtied(em->dev, ext2_inode_offset(em, n->ino) >> em->cache_shift) != 0);
 }
 
 /**
@@ -621,7 +621,7 @@ static void name_only(struct ext2_mount *em, const struct ext2_node *d, struct e
     }
     if (em->journal) {
         n->made_here |= first;
-        vfs_given(em->mnt);
+        vfs_given(em->mnt, n->ino);
         return;
     }
     flags = spin_lock_irqsave(&em->newdir_lock);
@@ -654,7 +654,7 @@ static void name_only(struct ext2_mount *em, const struct ext2_node *d, struct e
     em->only_at = at > em->only_at ? at : em->only_at;
     em->only_names++;
     spin_unlock_irqrestore(&em->newdir_lock, flags);
-    vfs_given(em->mnt);
+    vfs_given(em->mnt, n->ino);
 }
 
 /** Note that node `n` leaves memory, and with it the mark of its file's names,
@@ -696,7 +696,7 @@ void ext2_closed_note(struct ext2_mount *em, struct ext2_node *n)
         return;
     }
     if (em->journal || changes == n->data_closed) {
-        vfs_given(em->mnt);
+        vfs_given(em->mnt, n->ino);
         return;
     }
     at = bcache_marks();
@@ -714,7 +714,7 @@ void ext2_closed_note(struct ext2_mount *em, struct ext2_node *n)
     }
     n->data_closed = changes; /* listed by now, for another close that reads it */
     spin_unlock_irqrestore(&em->newdir_lock, flags);
-    vfs_given(em->mnt);
+    vfs_given(em->mnt, n->ino);
 }
 
 /** Copy the files listed with bytes the medium may lack to `list`, of
@@ -764,14 +764,15 @@ static void closed_forget(struct ext2_mount *em, const struct ext2_closed *list,
  */
 static int closed_write(struct ext2_mount *em, uint32_t ino)
 {
-    int rc = bcache_sync_slot(em->dev, ext2_inode_offset(em, ino) >> BCACHE_BLOCK_SHIFT, ino);
+    int rc = bcache_sync_slot(em->dev, ext2_inode_offset(em, ino) >> em->cache_shift, ino);
 
     return rc != 0 ? rc : bcache_sync_owned(em->dev, ino);
 }
 
 /** Write to the device the files `closed_look` gave but `ino`, each alone, or
  * the whole device as a sync does when one had no place in the list or cannot
- * go alone. The caller flushes. 0, or -errno. */
+ * go alone. The caller flushes. 0, or -errno, -EIO when the disk refused bytes
+ * of one of them, which may be the copy of what the caller removes. */
 static int closed_commit(struct ext2_mount *em, const struct ext2_closed *list, uint64_t over,
                          uint32_t ino)
 {
@@ -782,7 +783,13 @@ static int closed_commit(struct ext2_mount *em, const struct ext2_closed *list, 
             rc = closed_write(em, list[i].ino);
         }
     }
-    return rc == 1 ? bcache_sync(em->dev) : rc;
+    rc = rc == 1 ? bcache_sync(em->dev) : rc;
+    for (i = 0; rc == 0 && i < EXT2_CLOSED; i++) {
+        if (list[i].ino != 0 && list[i].ino != ino && ext2_refused_of(em, list[i].ino)) {
+            rc = -EIO;
+        }
+    }
+    return rc;
 }
 
 /**
@@ -839,8 +846,14 @@ static int names_commit(struct ext2_mount *em, uint64_t blk, uint32_t ino)
 int ext2_give(struct vfs_mount *mnt)
 {
     struct ext2_mount *em = ext2_em_of(mnt);
+    int rc;
 
-    return em->journal ? ext2_sync(mnt) : names_commit(em, ~(uint64_t)0, 0);
+    if (em->journal) {
+        return ext2_sync(mnt);
+    }
+    rc = names_commit(em, ~(uint64_t)0, 0);
+    ext2_refused_tell(em);
+    return rc;
 }
 
 /**
@@ -864,7 +877,7 @@ int ext2_give(struct vfs_mount *mnt)
 static void name_note(struct ext2_mount *em, struct ext2_node *d, const struct ext2_node *n,
                       uint64_t off, uint32_t len, int how)
 {
-    uint64_t blk = off >> BCACHE_BLOCK_SHIFT;
+    uint64_t blk = off >> em->cache_shift;
     uint64_t dirtied;
     int i;
 
@@ -872,7 +885,7 @@ static void name_note(struct ext2_mount *em, struct ext2_node *d, const struct e
         return;
     }
     if (how != DIR_BACK || n->nlink != 1 || ext2_em_strict(em) ||
-        em->block_size != BCACHE_BLOCK_BYTES || (off + len - 1) >> BCACHE_BLOCK_SHIFT != blk) {
+        em->block_size != em->cache_bytes || (off + len - 1) >> em->cache_shift != blk) {
         d->named_dirtied = 0;
         return;
     }
@@ -918,7 +931,7 @@ int ext2_name_unwritten(struct ext2_mount *em, struct ext2_node *d, const struct
         return 0;
     }
     d->named_ino[i] = 0;
-    return d->named_blk == off >> BCACHE_BLOCK_SHIFT &&
+    return d->named_blk == off >> em->cache_shift &&
            bcache_dirtied(em->dev, d->named_blk) == dirtied;
 }
 
@@ -983,8 +996,8 @@ int ext2_free_follows(const struct ext2_mount *em, const struct ext2_node *n)
 int ext2_name_commit(struct ext2_mount *em, struct ext2_node *d, struct ext2_node *n, uint64_t off,
                      uint32_t len, int how)
 {
-    uint64_t blk = off >> BCACHE_BLOCK_SHIFT;
-    uint64_t end = (off + len - 1) >> BCACHE_BLOCK_SHIFT;
+    uint64_t blk = off >> em->cache_shift;
+    uint64_t end = (off + len - 1) >> em->cache_shift;
     int rc;
 
     if (em->journal) {
@@ -1005,10 +1018,10 @@ int ext2_name_commit(struct ext2_mount *em, struct ext2_node *d, struct ext2_nod
     }
     name_note(em, d, n, off, len, rc == 0 ? how : DIR_NOW);
     if (!ext2_em_strict(em)) {
-        name_only(em, d, n, off >> BCACHE_BLOCK_SHIFT, end);
+        name_only(em, d, n, off >> em->cache_shift, end);
     }
     if (rc == 0 && (n->mode & S_IFMT_) == S_IFDIR_) {
-        ext2_newdir_named(em, n->ino, d->ino, off >> BCACHE_BLOCK_SHIFT);
+        ext2_newdir_named(em, n->ino, d->ino, off >> em->cache_shift);
     }
     return rc;
 }
@@ -1125,7 +1138,7 @@ static int removal_first(struct ext2_mount *em, const struct ext2_node *gone,
     if (!gone || gone->nlink != 1 || !name_keeps_bytes(em, gone)) {
         return 0;
     }
-    return names_commit(em, r->off >> BCACHE_BLOCK_SHIFT, gone->ino);
+    return names_commit(em, r->off >> em->cache_shift, gone->ino);
 }
 
 /**
@@ -1179,7 +1192,7 @@ int ext2_dir_remove_kept(struct ext2_mount *em, struct ext2_node *d, uint32_t at
     int kept;
 
     rc = rc == 0 ? removal_first(em, gone, &r) : rc;
-    kept = rc == 0 ? removal_keep(em, d, r.off >> BCACHE_BLOCK_SHIFT) : rc;
+    kept = rc == 0 ? removal_keep(em, d, r.off >> em->cache_shift) : rc;
     if (kept < 0) {
         return kept;
     }
@@ -1204,7 +1217,8 @@ int ext2_dir_remove_kept(struct ext2_mount *em, struct ext2_node *d, uint32_t at
  * the branch naming a commit the disk did not have. The flush covers the
  * raised count of `n`, so the entry needs none of its own. The writes go
  * under the rename's locks, as all of a strict mount do, whose drained batch
- * leaves nothing older behind. 0, or -errno.
+ * leaves nothing older behind. 0, or -errno, -EIO when the disk refused bytes
+ * of `n`, so that the file whose name it would take stays.
  */
 static int older_commit(struct ext2_mount *em, struct ext2_node *n)
 {
@@ -1214,6 +1228,9 @@ static int older_commit(struct ext2_mount *em, struct ext2_node *n)
         rc = bcache_sync(em->dev);
         rc = rc != 0 ? rc : bcache_flush(em->dev);
     }
+    if (rc == 0 && ext2_refused_of(em, n->ino)) {
+        return -EIO;
+    }
     if (rc == 0) {
         n->data_synced = n->data_changes;
     }
@@ -1221,35 +1238,31 @@ static int older_commit(struct ext2_mount *em, struct ext2_node *n)
 }
 
 /**
- * Point the entry `sc` at byte `at` of `d` at node `n` in place of the inode
- * it names, for a rename over a file: the inode number and the file type, 0
- * on a volume without the filetype feature, go in one write of the entry's
- * 8-byte header, as Linux's `ext2_set_link` sets both and commits them as
- * one chunk (fs/ext2/dir.c:463-465 in Linux 6.12.115), so that no stop on a
- * strict mount leaves the entry naming `n` with the old type, which e2fsck
- * calls a fault when a link is renamed over a regular file. The name and the
- * record's length stay, and so the block's summary holds. On a mount that
- * writes back the entry waits for `n`'s inode (`ext2_name_settle`) and is on
- * the device when the call returns, before the old inode loses its count. It is
- * so there ahead of every older change still in memory, and those go first when
- * `n` has changes of its own that no `fsync` covered (`older_commit`). A
- * program that synced `n`, as an editor does, has said what its name depends
- * on, and waits for nothing else. With a journal the entry waits for nothing
- * and nothing for it: its commit comes after those of all older changes, and
- * has the bytes of the blocks new to `n` first. The caller holds the locks of
- * `d` and `n`. 0, or -errno, with the entry as it was when an older change
- * could not be written.
+ * Point the entry `sc` of `d`, at byte `off` of the volume
+ * (`ext2_dir_block_at`), at node `n` in place of the inode it names, for a
+ * rename over a file: the inode number and the file type, 0 on a volume without
+ * the filetype feature, go in one write of the entry's 8-byte header, as
+ * Linux's `ext2_set_link` sets both and commits them as one chunk
+ * (fs/ext2/dir.c:463-465 in Linux 6.12.115), so that no stop on a strict mount
+ * leaves the entry naming `n` with the old type, which e2fsck calls a fault
+ * when a link is renamed over a regular file. The name and the record's length
+ * stay, and so the block's summary holds. On a mount that writes back the entry
+ * waits for `n`'s inode (`ext2_name_settle`) and is on the device when the call
+ * returns, before the old inode loses its count. It is so there ahead of every
+ * older change still in memory, and those go first when `n` has changes of its
+ * own that no `fsync` covered (`older_commit`). A program that synced `n`, as
+ * an editor does, has said what its name depends on, and waits for nothing
+ * else. With a journal the entry waits for nothing and nothing for it: its
+ * commit comes after those of all older changes, and has the bytes of the
+ * blocks new to `n` first. The caller holds the locks of `d` and `n`. 0, or
+ * -errno, with the entry as it was when an older change could not be written.
  */
-int ext2_dir_replace(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
+int ext2_dir_replace(struct ext2_mount *em, struct ext2_node *d, uint64_t off,
                      const struct ext2_scan *sc, struct ext2_node *n)
 {
-    uint64_t off;
     uint8_t raw[8];
-    int rc = ext2_dir_block_at(em, d, at, &off);
+    int rc = ext2_name_settle(em, d, n);
 
-    if (rc == 0) {
-        rc = ext2_name_settle(em, d, n);
-    }
     if (rc == 0 && !em->journal && n->data_changes != n->data_synced) {
         rc = older_commit(em, n);
     }
@@ -1264,7 +1277,7 @@ int ext2_dir_replace(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
     rc = ext2_dir_write(em, d, off, raw, 8);
     rc = rc == 0 ? ext2_dir_commit(em, off, 8, DIR_NOW) : rc;
     if (rc == 0 && !ext2_em_strict(em)) {
-        name_only(em, d, n, off >> BCACHE_BLOCK_SHIFT, off >> BCACHE_BLOCK_SHIFT);
+        name_only(em, d, n, off >> em->cache_shift, off >> em->cache_shift);
     }
     return rc;
 }

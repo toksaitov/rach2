@@ -49,6 +49,7 @@ struct fuse_request {
     uint64_t interrupted;  /* identity named by an INTERRUPT */
     int result;
     int noreply;
+    int signalled; /* its INTERRUPT is due once the daemon has it (`has_request`) */
     /* What a request sent in the background calls once it ends
      * (`fuse_send_background`), with `done_argument`; NULL for none. */
     void (*done)(void *argument);
@@ -575,6 +576,35 @@ int fuse_dequeue(struct fuse_conn *fc, uint32_t room, const struct fuse_in **mes
     return rc;
 }
 
+/** Queue the interruption of the request `unique`, which the daemon has.
+ * With no memory for it the request goes on without one. */
+static void interrupt_request(struct fuse_conn *fc, uint64_t unique)
+{
+    struct fuse_args args = {0};
+    struct fuse_request *r;
+
+    args.in = &unique;
+    args.len = sizeof(unique);
+    r = enqueue(fc, FUSE_INTERRUPT, 0, &args);
+
+    if (r) {
+        r->interrupted = unique;
+        offer(fc, r, 0);
+    }
+}
+
+/** Mark `r` as with the daemon, which may answer it from now on, and send the
+ * INTERRUPT of a signal that came to its client before (`request_wait`): an
+ * INTERRUPT ahead of its request would name one the daemon does not know. */
+static void has_request(struct fuse_conn *fc, struct fuse_request *r)
+{
+    r->state = FUSE_DELIVERED;
+    if (r->signalled) {
+        r->signalled = 0;
+        interrupt_request(fc, r->in.unique);
+    }
+}
+
 void fuse_delivered(struct fuse_conn *fc, struct fuse_request *r, int error)
 {
     fuse_conn_enter(fc);
@@ -584,7 +614,7 @@ void fuse_delivered(struct fuse_conn *fc, struct fuse_request *r, int error)
         } else if (error || r->noreply) {
             complete(fc, r, error);
         } else {
-            r->state = FUSE_DELIVERED;
+            has_request(fc, r);
         }
     }
     request_put(r);
@@ -625,7 +655,7 @@ const struct fuse_in *fuse_conn_uring_take(struct fuse_conn *fc, unsigned int qi
 
     for (r = fc->first; r; r = r->next) {
         if (r->state == FUSE_QUEUED && r->ring_qid == qid + 1u) {
-            r->state = FUSE_DELIVERED;
+            has_request(fc, r);
             *op_size = r->op_size;
             return &r->in;
         }
@@ -754,22 +784,6 @@ static void init_reply(struct fuse_conn *fc, const void *body, uint32_t len, int
     init_limits(fc, &out, len);
     fc->state = FUSE_READY;
     wq_wake_all(&fc->clients);
-}
-
-/** Queue the interruption of an already delivered or delivering request. */
-static void interrupt_request(struct fuse_conn *fc, uint64_t unique)
-{
-    struct fuse_args args = {0};
-    struct fuse_request *r;
-
-    args.in = &unique;
-    args.len = sizeof(unique);
-    r = enqueue(fc, FUSE_INTERRUPT, 0, &args);
-
-    if (r) {
-        r->interrupted = unique;
-        offer(fc, r, 0);
-    }
 }
 
 #define FUSE_NAME_LIMIT 1024u /* Linux's FUSE_NAME_MAX */
@@ -1053,7 +1067,7 @@ int fuse_conn_ready(struct fuse_conn *fc)
         return -ENOTCONN;
     }
     if (!init_done(fc)) {
-        rc = fuse_conn_wait(fc, &fc->clients, init_done, fc, FUSE_WAIT_SIGNAL, "fuse_wait_init");
+        rc = fuse_conn_wait(fc, &fc->clients, init_done, fc, FUSE_WAIT_KILL, "fuse_wait_init");
     }
     return rc ? rc : fc->error;
 }
@@ -1066,11 +1080,15 @@ static int request_room(void *argument)
     return fc->state == FUSE_DEAD || fc->count < fc->limit;
 }
 
-/** Wait for room for one more request, as `how` says: 0 or -EINTR. */
+/** Wait for room for one more request, which SIGKILL ends unless `how` is a
+ * write-back's: 0 or -EINTR. */
 static int room_wait(struct fuse_conn *fc, enum fuse_wait how)
 {
     int rc = 0;
 
+    if (how == FUSE_WAIT_SIGNAL) {
+        how = FUSE_WAIT_KILL;
+    }
     while (rc == 0 && !request_room(fc)) {
         rc = fuse_conn_wait(fc, &fc->clients, request_room, fc, how, "fuse_wait_room");
     }
@@ -1085,10 +1103,12 @@ static int request_done(void *argument)
     return r->state == FUSE_DONE;
 }
 
-/** Wait first for a reply or signal. Once the daemon has the request, send
- * INTERRUPT and wait for its answer to the original request or SIGKILL, so
- * that the client's death ends the wait even if the daemon gives no reply. A
- * request that waits otherwise (`enum fuse_wait`) has no INTERRUPT. */
+/** Wait for the answer to `r` as `how` says, and return it. A signal other
+ * than SIGKILL has the daemon sent an INTERRUPT, at once or as soon as it has
+ * the request (`has_request`), and the wait goes on: the daemon alone knows
+ * whether the work can be cut short, and answers EINTR if it is. SIGKILL ends
+ * the wait, so that a client can die though its daemon gives no answer, and
+ * takes back a request not yet delivered. */
 static int request_wait(struct fuse_conn *fc, struct fuse_request *r, enum fuse_wait how)
 {
     int rc = 0;
@@ -1096,13 +1116,17 @@ static int request_wait(struct fuse_conn *fc, struct fuse_request *r, enum fuse_
     if (r->state != FUSE_DONE) {
         rc = fuse_conn_wait(fc, &fc->clients, request_done, r, how, "request_wait_answer");
     }
-    if (how == FUSE_WAIT_SIGNAL && rc != 0 && r->state != FUSE_DONE && r->state != FUSE_QUEUED) {
-        interrupt_request(fc, r->in.unique);
+    if (how == FUSE_WAIT_SIGNAL && rc != 0 && r->state != FUSE_DONE) {
+        if (r->state == FUSE_DELIVERED) {
+            interrupt_request(fc, r->in.unique);
+        } else {
+            r->signalled = 1;
+        }
         fuse_conn_wait(fc, &fc->clients, request_done, r, FUSE_WAIT_KILL, "request_wait_answer");
     }
     if (r->state != FUSE_DONE) {
         end_interrupt(fc, r->in.unique, 1);
-        complete(fc, r, rc ? rc : -EINTR);
+        complete(fc, r, -EINTR);
     }
     return r->result;
 }

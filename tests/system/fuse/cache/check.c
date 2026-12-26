@@ -4,9 +4,10 @@
  * notifications that drop or fill them, READDIRPLUS's lookup references
  * matched by forgets, asynchronous reads, transfers past 128 KiB, lookups at
  * once in one directory, the cut of O_TRUNC that OPEN carries, `..`, which
- * asks the daemon nothing, and RELEASE, which nothing waits for; attrs.c
- * checks the attributes. The daemon is a child that counts what reaches it in
- * memory it shares with init, which checks the counts.
+ * asks the daemon nothing, RELEASE, which nothing waits for, and a node
+ * number the daemon gives again while its file is open; attrs.c checks the
+ * attributes. The daemon is a child that counts what reaches it in memory it
+ * shares with init, which checks the counts.
  */
 
 #define _GNU_SOURCE
@@ -95,6 +96,9 @@ static void attrs(uint64_t id, struct fuse_attr *a)
     } else if (id == NODE_L) {
         a->mode = 0120777;
         a->size = 1;
+    } else if (id == NODE_R) {
+        a->mode = sh->reused < 3 ? 0100644 : 0040755;
+        a->size = 4;
     } else {
         a->mode = 0100644;
         a->size = id == NODE_G ? 4 : 0;
@@ -105,7 +109,7 @@ static void attrs(uint64_t id, struct fuse_attr *a)
 /** The validity, in seconds, of node `id`'s name and attributes. */
 static uint64_t valid(uint64_t id)
 {
-    return id == NODE_G || id == NODE_S || id == NODE_U ? 0 : LONG_VALID;
+    return id == NODE_G || id == NODE_S || id == NODE_U || id == NODE_R ? 0 : LONG_VALID;
 }
 
 /** Fill `e` with the entry of node `id`, or of an absent name for 0. */
@@ -115,7 +119,7 @@ void entry(uint64_t id, struct fuse_entry_out *e)
     e->entry_valid = LONG_VALID;
     if (id) {
         e->nodeid = id;
-        e->generation = 1;
+        e->generation = id == NODE_R ? sh->reused : 1;
         e->entry_valid = valid(id);
         e->attr_valid = valid(id);
         attrs(id, &e->attr);
@@ -140,6 +144,9 @@ static uint64_t named(uint64_t parent, const char *name)
         }
         if (!strcmp(name, "l")) {
             return NODE_L;
+        }
+        if (!strcmp(name, "reused")) {
+            return NODE_R;
         }
         if (attrs_named(name)) {
             return attrs_named(name);
@@ -223,7 +230,7 @@ static struct fuse_in held_read;
 static struct fuse_io_in held_io;
 
 /** Answer the READ `in`, with the arguments `io_in`: the bytes of "f", or
- * of "g" or "acl". */
+ * of "g", "acl" or the file that is "reused" by now. */
 static void read_answer(const struct fuse_in *in, const struct fuse_io_in *io_in)
 {
     struct fuse_io_in io = *io_in;
@@ -240,9 +247,15 @@ static void read_answer(const struct fuse_in *in, const struct fuse_io_in *io_in
     if (in->nodeid == NODE_F && !sh->cut && io.offset < FILE_SIZE) {
         len = FILE_SIZE - (uint32_t)io.offset < io.size ? FILE_SIZE - (uint32_t)io.offset : io.size;
         memcpy(answer_buf, (const void *)(sh->content + io.offset), len);
-    } else if ((in->nodeid == NODE_G || in->nodeid == NODE_A) && io.offset < 4) {
+    } else if ((in->nodeid == NODE_G || in->nodeid == NODE_A || in->nodeid == NODE_R) &&
+               io.offset < 4) {
+        const char *text = in->nodeid == NODE_G   ? "gee\n"
+                           : in->nodeid == NODE_A ? "acl\n"
+                           : sh->reused == 1      ? "one\n"
+                                                  : "two\n";
+
         len = 4 - (uint32_t)io.offset < io.size ? 4 - (uint32_t)io.offset : io.size;
-        memcpy(answer_buf, (in->nodeid == NODE_G ? "gee\n" : "acl\n") + io.offset, len);
+        memcpy(answer_buf, text + io.offset, len);
     }
     answer(in, 0, answer_buf, len);
 }
@@ -926,6 +939,57 @@ static void check_truncate(void)
     dprintf(1, "fuse cache: O_TRUNC carried by OPEN passed\n");
 }
 
+/** The requests so far that name a file for its bytes or attributes. */
+static uint32_t uses(void)
+{
+    return sh->ops[FUSE_READ] + sh->ops[FUSE_WRITE] + sh->ops[FUSE_GETATTR] +
+           sh->ops[FUSE_SETATTR] + sh->ops[FUSE_FLUSH] + sh->ops[FUSE_FSYNC];
+}
+
+/** The daemon gives the node number of a file open here to another file, of
+ * another generation and then of another type. The new file is found and read
+ * at once; each use of the old one is EIO and sends no request, which would
+ * reach the new one, but for the RELEASE of its handle; and FORGET gives back
+ * every reference. */
+static void check_reused(void)
+{
+    uint32_t releases = sh->ops[FUSE_RELEASE], used;
+    struct stat st;
+    char buf[4];
+    int old, fd;
+
+    sh->reused = 1;
+    old = open(PLACE "/reused", O_RDWR);
+    require(old >= 0 && pread(old, buf, 4, 0) == 4 && !memcmp(buf, "one\n", 4),
+            "read the first file");
+    sh->reused = 2;
+    require(stat(PLACE "/reused", &st) == 0 && S_ISREG(st.st_mode),
+            "stat a file that has the number of one in use");
+    fd = open(PLACE "/reused", O_RDWR);
+    require(fd >= 0 && pread(fd, buf, 4, 0) == 4 && !memcmp(buf, "two\n", 4),
+            "read the second file");
+    used = uses();
+    require(fstat(old, &st) == -1 && errno == EIO, "fstat of the first file");
+    require(pread(old, buf, 4, 0) == -1 && errno == EIO, "a read of the first file");
+    require(pwrite(old, buf, 4, 0) == -1 && errno == EIO, "a write of the first file");
+    require(ftruncate(old, 0) == -1 && errno == EIO, "a cut of the first file");
+    require(fsync(old) == -1 && errno == EIO, "a sync of the first file");
+    require(close(old) == -1 && errno == EIO, "the close of the first file");
+    settle();
+    require(uses() == used && sh->ops[FUSE_RELEASE] == releases + 1,
+            "the first file sends its RELEASE and nothing else");
+    require(fstat(fd, &st) == 0 && st.st_size == 4, "the second file is whole");
+    sh->reused = 3;
+    require(stat(PLACE "/reused", &st) == 0 && S_ISDIR(st.st_mode),
+            "stat a directory that has the number of a file in use");
+    require(fstat(fd, &st) == -1 && errno == EIO, "fstat of the second file");
+    require(close(fd) == -1 && errno == EIO, "the close of the second file");
+    inval_entry(FUSE_ROOT, 0, "reused");
+    settle();
+    require(sh->lookups[NODE_R] == sh->forgets[NODE_R], "FORGET gives back each file's references");
+    dprintf(1, "fuse cache: a node number given again passed\n");
+}
+
 /** Mount, serve from a child, check each part, and power off. */
 int main(void)
 {
@@ -965,6 +1029,7 @@ int main(void)
     check_readdirplus();
     check_transfers();
     check_parallel();
+    check_reused();
     check_attrs();
     check_truncate();
     require(umount(PLACE) == 0, "unmount");

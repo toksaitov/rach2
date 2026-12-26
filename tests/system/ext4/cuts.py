@@ -492,6 +492,7 @@ class Judge:
         if half:
             return None, faults
         faults += volume.mended(file.path, orphans)
+        faults += run.check.ended(file.path)
         found, bad, kept = read_files(run, file.map, cut, want)
         self.synced += kept
         return found, faults + bad

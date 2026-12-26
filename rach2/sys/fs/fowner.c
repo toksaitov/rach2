@@ -1,5 +1,5 @@
-/* fowner.c: the owner of an open file description, whom SIGURG goes to, as
- * fowner.h describes it. */
+/* fowner.c: the owner of an open file description, whom SIGURG and SIGIO go to,
+ * as fowner.h describes it. */
 
 #include "fowner.h"
 
@@ -37,6 +37,7 @@ struct fown {
     struct fown *next;            /* the next on that list */
     struct spinlock lock;         /* over `who`; nothing is taken under it */
     struct fown_who who;
+    volatile int signo; /* F_SETSIG's, for O_ASYNC, or 0 for SIGIO */
 };
 
 struct fown *fown_get(struct fown *f)
@@ -129,11 +130,25 @@ static int32_t fown_find(struct fown_who *who, uint32_t nr)
     return rc;
 }
 
+/** Make `to`, with the caller's ids as the setter's, what `f` names; with
+ * `unowned`, only if it names nobody. */
+static void fown_store(struct fown *f, struct fown_who *to, int unowned)
+{
+    uint32_t flags;
+
+    to->uid = current_proc->cred->ruid;
+    to->euid = current_proc->cred->euid;
+    flags = spin_lock_irqsave(&f->lock);
+    if (!unowned || f->who.id == 0) {
+        f->who = *to;
+    }
+    spin_unlock_irqrestore(&f->lock, flags);
+}
+
 int32_t fown_set(struct open_file *ofd, int type, int who)
 {
     struct fown *f = fown_of(ofd);
     struct fown_who to;
-    uint32_t flags;
     int32_t rc;
 
     if (!f) {
@@ -146,13 +161,50 @@ int32_t fown_set(struct open_file *ofd, int type, int who)
         if (rc != 0) {
             return rc;
         }
-        to.uid = current_proc->cred->ruid;
-        to.euid = current_proc->cred->euid;
     }
-    flags = spin_lock_irqsave(&f->lock);
-    f->who = to;
-    spin_unlock_irqrestore(&f->lock, flags);
+    fown_store(f, &to, 0);
     return 0;
+}
+
+int32_t fown_set_default(struct open_file *ofd, uint32_t group, uint64_t serial)
+{
+    struct fown *f = fown_of(ofd);
+    struct fown_who to;
+
+    if (!f) {
+        return -ENOMEM;
+    }
+    k_memset(&to, 0, sizeof(to));
+    if (group != 0) {
+        to.type = FOWN_GROUP;
+        to.id = group;
+        to.serial = serial;
+    } else {
+        to.type = FOWN_PROCESS;
+        (void)fown_find(&to, pid_seen(current_proc->tgid));
+    }
+    fown_store(f, &to, 1);
+    return 0;
+}
+
+int32_t fown_signo_set(struct open_file *ofd, uintptr_t signo)
+{
+    struct fown *f;
+
+    if (signo > KSIG_MAX) {
+        return -EINVAL;
+    }
+    f = fown_of(ofd);
+    if (!f) {
+        return -ENOMEM;
+    }
+    f->signo = (int)signo;
+    return 0;
+}
+
+int fown_signo(const struct open_file *ofd)
+{
+    return ofd->owner ? ofd->owner->signo : 0;
 }
 
 uint32_t fown_read(const struct open_file *ofd, int *type)
@@ -219,32 +271,60 @@ static void fown_signal_group(const struct fown_who *who, int signo, const struc
     tasklist_read_unlock(flags);
 }
 
-/** Send `signo` from the kernel to whom `f` names, as Linux's send_sigurg. */
-static void fown_signal(struct fown *f, int signo)
+/** Send `signo` with `info` to whom `f` names, as Linux's send_sigurg and
+ * send_sigio do. */
+static void fown_signal(struct fown *f, int signo, const struct k_siginfo *info)
 {
     struct fown_who who = fown_who(f);
-    struct k_siginfo info;
     process_t *p;
 
     if (who.id == 0) {
         return;
     }
-    k_memset(&info, 0, sizeof(info));
-    info.code = SI_KERNEL;
     if (who.type == FOWN_GROUP) {
-        fown_signal_group(&who, signo, &info);
+        fown_signal_group(&who, signo, info);
         return;
     }
     rcu_read_lock();
     p = fown_task(&who);
     if (p && fown_may(&who, p)) {
         if (who.type == FOWN_THREAD) {
-            signal_post_thread(p, signo, &info);
+            signal_post_thread(p, signo, info);
         } else {
-            signal_post_info(p, signo, &info);
+            signal_post_info(p, signo, info);
         }
     }
     rcu_read_unlock();
+}
+
+/** Whether the codes above 0 of `signo` have meanings of their own, Linux's
+ * sig_specific_sicodes but for SIGIO, whose are the POLL_ ones. */
+static int signo_has_codes(int signo)
+{
+    return signo == SIGILL || signo == SIGFPE || signo == SIGSEGV || signo == SIGBUS ||
+           signo == SIGTRAP || signo == SIGCHLD || signo == SIGSYS;
+}
+
+void fown_signal_io(const struct open_file *ofd, int fd, int code, uint32_t band)
+{
+    struct fown *f = ofd->owner;
+    struct k_siginfo info;
+    int signo;
+
+    if (!f) {
+        return;
+    }
+    signo = f->signo;
+    k_memset(&info, 0, sizeof(info));
+    if (signo == 0) {
+        info.code = SI_KERNEL;
+        fown_signal(f, SIGIO, &info);
+        return;
+    }
+    info.code = signo_has_codes(signo) ? SI_SIGIO : code;
+    info.pid = band; /* the place of si_band, and `status` that of si_fd */
+    info.status = fd;
+    fown_signal(f, signo, &info);
 }
 
 void fown_owe_urgent(struct fown *f)
@@ -270,12 +350,16 @@ void fown_wait_sent(const struct fown *f)
  * the owner was read owes another. */
 void fown_post(struct fown *owed)
 {
+    struct k_siginfo info;
+
+    k_memset(&info, 0, sizeof(info));
+    info.code = SI_KERNEL;
     while (owed) {
         struct fown *f = owed;
 
         owed = f->next;
         (void)ref_cmpxchg(&f->owed, 1, 0);
-        fown_signal(f, SIGURG);
+        fown_signal(f, SIGURG, &info);
         (void)ref_add(&f->unsent, (unsigned int)-1);
         fown_put(f);
     }

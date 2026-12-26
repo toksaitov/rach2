@@ -316,7 +316,7 @@ size_t copy_from_buffer(void *dst, const void *src, size_t n, int fault)
 }
 
 /** Bring the absent page in, which may wait for another file's lock. */
-int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
+int vm_prefault_part(uintptr_t addr, uintptr_t len, int write)
 {
     CHECK(buffer_is_user(addr) && len > 0 && !write, "the memory brought in");
     CHECK(write_held && !node_held, "a fault with the node lock let go and the write lock held");
@@ -591,7 +591,7 @@ void filemap_file_grows(struct vfs_mount *mnt, void *of, uint64_t from)
 }
 
 /** A watch asks for `watched`. */
-int inotify_desc_wanted(const struct open_file *ofd, uint32_t mask)
+int inotify_desc_wanted(struct open_file *ofd, uint32_t mask)
 {
     return ofd == &daemon_ofd && (watched & mask) != 0;
 }

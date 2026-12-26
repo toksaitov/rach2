@@ -63,7 +63,7 @@ static int gd_ready(struct ext2_mount *em, uint32_t g)
 /** The block of the cache that holds group `g`'s descriptor. */
 static uint32_t gd_cache_block(const struct ext2_mount *em, uint32_t g)
 {
-    return (uint32_t)(ext2_gd_at(em, g) >> BCACHE_BLOCK_SHIFT);
+    return (uint32_t)(ext2_gd_at(em, g) >> em->cache_shift);
 }
 
 /**
@@ -337,14 +337,14 @@ static int bits_first_clear(struct ext2_mount *em, ext2_blk_t bitmap_block, uint
 }
 
 /** Whether nobody has written the bitmap of group `g` that `which` names, so
- * that its block holds anything. On a volume with checksums mke2fs only marks
- * the bitmaps of a group it puts nothing in, and the first use makes them
+ * that its block holds anything. Where descriptors have checksums mke2fs only
+ * marks the bitmaps of a group it puts nothing in, and the first use makes them
  * (`bitmap_make`). */
 static int bitmap_unmade(const struct ext2_mount *em, uint32_t g, int which)
 {
     uint32_t flag = which == EXT2_BLOCK_BITMAP ? EXT2_GD_BLOCK_UNINIT : EXT2_GD_INODE_UNINIT;
 
-    return em->csum.on && (ext2_le16(ext2_gd(em, g) + EXT2_GD_FLAGS) & flag) != 0;
+    return ext4_groups_summed(&em->csum) && (ext2_le16(ext2_gd(em, g) + EXT2_GD_FLAGS) & flag) != 0;
 }
 
 /** `bits_first_clear` of the bitmap of group `g` that `which` names and nobody
@@ -438,8 +438,8 @@ static int bitmap_check(struct ext2_mount *em, uint32_t g)
     }
     *state |= EXT2_GROUP_CHECKED;
     if (rc == 0) {
-        klog(KLOG_WARN, "ext2", "group %d: block bitmap %lu does not mark the group's tables used",
-             (int)g, (unsigned long)bitmap);
+        klog(KLOG_WARN, "ext2", "group %d: block bitmap %llu does not mark the group's tables used",
+             (int)g, (uint64_t)bitmap);
         ext2_mark_error(em);
     }
     return 0;
@@ -480,7 +480,7 @@ static int bitmap_sum_check(struct ext2_mount *em, uint32_t g, int which, ext2_b
     int rc, sound = 0;
 
     if (buf) {
-        sound = ext2_meta_sound(em, buf, (uint32_t)(bits - buf->data), kind);
+        sound = ext2_meta_sound(em, buf, (uint32_t)(bits - buf->data), kind, g);
         bcache_unshare(buf);
     }
     if (sound) {
@@ -635,17 +635,14 @@ static int bit_put(struct ext2_mount *em, uint32_t g, int which, uint32_t index,
  * the bit covers stays taken and the free goes on, as one whose look found
  * the bitmap unread does, as Linux's `ext2_free_blocks` keeps its bitmap's
  * buffer through the free (fs/ext2/balloc.c:521) and so meets no second
- * read. A failed device is -errno. With a journal a block is held back first,
- * by every free there is (`held_add`). The caller holds the group's lock.
+ * read. A failed device is -errno. With a journal the caller has a block held
+ * back first (`held_add`) unless nothing on the disk names it. The caller holds
+ * the group's lock.
  */
 static int bit_clear(struct ext2_mount *em, uint32_t g, int which, uint32_t index, int how)
 {
-    int rc;
+    int rc = bit_write(em, g, which, index, 0, how);
 
-    if (em->journal && which == EXT2_BLOCK_BITMAP) {
-        held_add(em, g, index, 1);
-    }
-    rc = bit_write(em, g, which, index, 0, how);
     return rc == -EIO && !ext2_failed(em) ? 2 : rc;
 }
 
@@ -721,7 +718,7 @@ static uint32_t bitmap_cache_block(struct ext2_mount *em, uint32_t g, int which,
 {
     uint64_t at = ext2_gd_place(em, g, which) * em->block_size;
 
-    return (uint32_t)((at + index / 8) >> BCACHE_BLOCK_SHIFT);
+    return (uint32_t)((at + index / 8) >> em->cache_shift);
 }
 
 /**
@@ -866,7 +863,7 @@ static int bitmap_make(struct ext2_mount *em, uint32_t g, int which)
  * volume does not say, and all count as used, whose table mke2fs zeroed. */
 static uint32_t inodes_used(const struct ext2_mount *em, uint32_t g)
 {
-    if (!em->csum.on) {
+    if (!ext4_groups_summed(&em->csum)) {
         return em->ipg;
     }
     return bitmap_unmade(em, g, EXT2_INODE_BITMAP)
@@ -1006,8 +1003,8 @@ int ext2_block_refused(struct ext2_mount *em, uint32_t g, uint32_t bit)
     if (rc != 0) {
         return rc;
     }
-    klog(KLOG_WARN, "ext2", "block %lu is free in its bitmap but holds the volume's tables",
-         (unsigned long)b);
+    klog(KLOG_WARN, "ext2", "block %llu is free in its bitmap but holds the volume's tables",
+         (uint64_t)b);
     ext2_mark_error(em);
     return 1;
 }
@@ -1226,7 +1223,7 @@ static int run_alloc(struct ext2_mount *em, ext2_blk_t hint, int what, uint32_t 
  * buffer. */
 static void block_free_refused(struct ext2_mount *em, ext2_blk_t b, int cleared)
 {
-    klog(KLOG_WARN, "ext2", "free of block %lu, %s", (unsigned long)b,
+    klog(KLOG_WARN, "ext2", "free of block %llu, %s", (uint64_t)b,
          cleared ? "whose bit is clear" : "which is out of range");
     ext2_mark_error(em);
 }
@@ -1243,10 +1240,13 @@ static void block_free_refused(struct ext2_mount *em, ext2_blk_t b, int cleared)
  * not hold data, or whose bit is clear already, is refused
  * (`block_free_refused`), and one whose bitmap cannot be read, at the look
  * or again at the clear, left taken (`free_ready`, `bit_clear`), the
- * read reported. 0, -EIO for a block out of range, or the -errno of a
- * failed device or of the journal.
+ * read reported. With a journal the block is held back until the commit
+ * (`held_add`), unless it is `unnamed`: taken since the last commit, with
+ * nothing that names it, so that no stop brings back a file that has it.
+ * 0, -EIO for a block out of range, or the -errno of a failed device or of
+ * the journal.
  */
-static int block_free(struct ext2_mount *em, ext2_blk_t b)
+static int block_free(struct ext2_mount *em, ext2_blk_t b, int unnamed)
 {
     int how = ext2_em_strict(em) ? WRITE_THROUGH : WRITE_AFTER;
     uint32_t g, i;
@@ -1269,6 +1269,9 @@ static int block_free(struct ext2_mount *em, ext2_blk_t b)
     if (rc != 0) {
         ext2_group_unlock(em, g);
         return rc < 0 ? rc : 0;
+    }
+    if (em->journal && !unnamed) {
+        held_add(em, g, i, 1);
     }
     rc = bit_clear(em, g, EXT2_BLOCK_BITMAP, i, how);
     if (rc > 0) {
@@ -1329,7 +1332,7 @@ static void turn_note(struct ext2_mount *em, uint32_t g, uint32_t ino, int fresh
     uint64_t dirtied = bcache_dirtied(em->dev, blk);
     uint32_t flags, k;
 
-    if (em->block_size != BCACHE_BLOCK_BYTES) {
+    if (em->block_size != em->cache_bytes) {
         return;
     }
     flags = spin_lock_irqsave(&em->count_lock);
@@ -1683,7 +1686,7 @@ static int attr_let_logged(struct ext2_mount *em, uint32_t ino, ext2_blk_t b)
         (void)ext2_meta_put(&m, 0);
     }
     if (rc == -EUCLEAN || rc == -EIO) {
-        klog(KLOG_WARN, "ext2", "inode %d: attribute block %lu %s", (int)ino, (unsigned long)b,
+        klog(KLOG_WARN, "ext2", "inode %d: attribute block %llu %s", (int)ino, (uint64_t)b,
              rc == -EIO ? "cannot be read" : "has no valid header");
         ext2_mark_error(em);
         return 0;
@@ -1696,7 +1699,7 @@ static int attr_let_logged(struct ext2_mount *em, uint32_t ino, ext2_blk_t b)
         }
     } else if (rc == 0) {
         rc = ext2_tx_forget(em, b);
-        rc = rc == 0 ? block_free(em, b) : rc;
+        rc = rc == 0 ? block_free(em, b, 0) : rc;
     }
     return rc;
 }
@@ -1750,11 +1753,11 @@ int ext2_attr_release(struct ext2_mount *em, uint32_t ino, ext2_blk_t b)
         }
         rc = ext2_read_reclaim(em, READ_ATTR_FREE, ino, at, raw, sizeof(raw));
         if (rc != 0 || ext2_le32(raw + 4) > 1 ||
-            bcache_order(em->dev, at >> BCACHE_BLOCK_SHIFT) != BCACHE_ORDER_AFTER) {
+            bcache_order(em->dev, at >> em->cache_shift) != BCACHE_ORDER_AFTER) {
             break;
         }
         ext2_group_unlock(em, g);
-        rc = bcache_sync_block(em->dev, at >> BCACHE_BLOCK_SHIFT);
+        rc = bcache_sync_block(em->dev, at >> em->cache_shift);
         if (rc != 0) {
             return rc;
         }
@@ -1762,8 +1765,8 @@ int ext2_attr_release(struct ext2_mount *em, uint32_t ino, ext2_blk_t b)
     if (rc == 1) {
         rc = 0;
     } else if (rc == 0 && (ext2_le32(raw) != EXT2_XATTR_MAGIC || ext2_le32(raw + 8) != 1)) {
-        klog(KLOG_WARN, "ext2", "inode %d: attribute block %lu has no valid header", (int)ino,
-             (unsigned long)b);
+        klog(KLOG_WARN, "ext2", "inode %d: attribute block %llu has no valid header", (int)ino,
+             (uint64_t)b);
         ext2_mark_error(em);
     } else if (rc == 0 && ext2_le32(raw + 4) > 1) {
         refs = ext2_le32(raw + 4);
@@ -1775,7 +1778,7 @@ int ext2_attr_release(struct ext2_mount *em, uint32_t ino, ext2_blk_t b)
             rc = 0;
         }
     } else if (rc == 0) {
-        rc = block_free(em, b);
+        rc = block_free(em, b, 0);
     }
     ext2_group_unlock(em, g);
     return rc;
@@ -1809,7 +1812,8 @@ void ext2_group_fetch(struct ext2_mount *em, ext2_blk_t hint)
  * or that a mount that writes nothing cannot make, leaves a lost block for
  * e2fsck, logged as `ext2: block B: not freed after its operation failed`. With
  * a journal the block may have been written as metadata in the caller's handle,
- * so the journal gives that up first (`ext2_tx_untake`), or it stays taken;
+ * so the journal gives that up first (`ext2_tx_untake`), or it stays taken; it
+ * is given out again before the commit, unlike a block that a file had;
  * a fault it met was reported where it arose, by the reader, the write
  * funnel (`ext2_write_owned`) or `block_free_refused`, and a failed write is
  * recorded as one. The caller holds no group's lock.
@@ -1822,12 +1826,11 @@ void ext2_block_unwind(struct ext2_mount *em, ext2_blk_t b)
         rc = ext2_tx_untake(em, b);
         if (rc == 0) {
             ext2_group_fetch(em, b);
-            rc = block_free(em, b);
+            rc = block_free(em, b, 1);
         }
     }
     if (rc != 0) {
-        klog(KLOG_WARN, "ext2", "block %lu: not freed after its operation failed",
-             (unsigned long)b);
+        klog(KLOG_WARN, "ext2", "block %llu: not freed after its operation failed", (uint64_t)b);
     }
 }
 
@@ -1949,6 +1952,9 @@ static int punch_free_now(struct ext2_mount *em, struct ext2_node *n, struct pun
             }
             if (skip) {
                 continue;
+            }
+            if (em->journal) {
+                held_add(em, g, bit, 1);
             }
             err = bit_clear(em, g, EXT2_BLOCK_BITMAP, bit, WRITE_AFTER);
             if (err == 1) {
@@ -2152,8 +2158,8 @@ static int group_free_run(struct ext2_mount *em, uint32_t ino, uint32_t g, uint3
     }
     ext2_group_unlock(em, g);
     if ((uint32_t)freed < count) {
-        klog(KLOG_WARN, "ext2", "inode %d: free of %d blocks from %lu on, %d of them free already",
-             (int)ino, (int)count, (unsigned long)first, (int)count - freed);
+        klog(KLOG_WARN, "ext2", "inode %d: free of %d blocks from %llu on, %d of them free already",
+             (int)ino, (int)count, (uint64_t)first, (int)count - freed);
         ext2_mark_error(em);
     }
     return rc;

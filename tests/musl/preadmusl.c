@@ -60,8 +60,8 @@
  * do not take with EOPNOTSUPP. On an append-only file (chattr +a), which a
  * root of ext2 run as root lets the probe make, NOAPPEND is EPERM to both
  * calls and F_SETFL may not change O_APPEND, as Linux 6.12's
- * kiocb_set_rw_flags and setfl answer. sync_file_range flushes a range of
- * the file, and refuses a descriptor that is not open with EBADF before its
+ * kiocb_set_rw_flags and setfl answer. sync_file_range writes a range of
+ * the file out, and refuses a descriptor that is not open with EBADF before its
  * flags and /dev/null with ESPIPE.
  * noappend-seal refuses a vector that would grow a six-byte sealed memfd
  * and allows one within its size. The four append-fault rows use writev,
@@ -660,13 +660,16 @@ static int vector_flag_rows(void)
     }
     null = open("/dev/null", O_RDWR);
     ok = sync_file_range(fd, 0, 5, SYNC_FILE_RANGE_WRITE) == 0 &&
+         sync_file_range(fd, 0, 0,
+                         SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE |
+                             SYNC_FILE_RANGE_WAIT_AFTER) == 0 &&
          refused(sync_file_range(999, -1, 0, 0x100), EBADF) &&
          refused(sync_file_range(fd, 0, 0, 0x100), EINVAL) && null >= 0 &&
          refused(sync_file_range(null, 0, 0, 0), ESPIPE);
     close(null);
     close(fd);
     if (!ok) {
-        return fail("sync_file_range flushes a file and refuses in Linux's order");
+        return fail("sync_file_range writes a file out and refuses in Linux's order");
     }
     report_held();
     return 0;

@@ -1,7 +1,9 @@
 /*
- * Prove memory.high's throttle and reclaim and memory.low's protection, as
- * Linux's cgroup v2 gives them, in a disposable RAM boot with swap off or on
- * a partition, and power off.
+ * Prove memory.high's throttle and reclaim, the reclaim of a mapped file's
+ * pages at memory.high and memory.max, the work of a program with a few pages
+ * left for files, the end of a runaway read from the disk, and memory.low's
+ * protection, as Linux's cgroup v2 gives them, in a disposable
+ * RAM boot with swap off or on a partition, and power off.
  */
 
 #define _GNU_SOURCE
@@ -42,6 +44,11 @@
 /* The slack a group reclaimed toward memory.high may stay above it: what a
  * charge batch and the pages a reclaim finds under writeback leave. */
 #define HIGH_SLACK (1 * MIB)
+
+/* The pages that the program short of them has left for files, fewer than one
+ * reclaim at memory.max asks for, and the pages of the file it works on. */
+#define FEW_LEFT  8
+#define FEW_PAGES 1024
 
 /* The neighbour of the throttled groups: its file and anonymous memory. */
 #define NEAR_MIB 4
@@ -387,6 +394,108 @@ static void file_reader(int in, int out, long unused)
     (void)hear(in);
 }
 
+/** A group's reader through a mapping: map the file "high" a MiB at a time and
+ * read each page, twice over, while one page of it stays mapped, so that the
+ * pages the window has left are the file's still and no entry maps them; say
+ * so, and wait. */
+static void window_reader(int in, int out, long unused)
+{
+    int fd = open(DATA "/high", O_RDONLY), pass;
+    volatile uint32_t *p;
+    long at, i;
+
+    (void)unused;
+    if (fd < 0 || mmap(NULL, PAGE, PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED) {
+        _exit(93);
+    }
+    for (pass = 0; pass < 2; pass++) {
+        for (at = 0; at < HIGH_FILE_MIB * MIB; at += MIB) {
+            p = mmap(NULL, MIB, PROT_READ, MAP_SHARED, fd, at);
+            if (p == MAP_FAILED) {
+                _exit(95);
+            }
+            for (i = 0; i < MIB / PAGE; i++) {
+                if (p[i * (PAGE / 4)] != (uint32_t)(at / PAGE + i)) {
+                    _exit(94);
+                }
+            }
+            munmap((void *)p, MIB);
+        }
+    }
+    say(out, 'r');
+    (void)hear(in);
+}
+
+/** Whether the numbers of the `n` pages of the file "high" from page `first` on
+ * are at `p`. */
+static int numbered(const volatile uint32_t *p, long first, long n)
+{
+    long i;
+
+    for (i = 0; i < n; i++) {
+        if (p[i * (PAGE / 4)] != (uint32_t)(first + i)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/** The program with few pages: take anonymous memory until its group has
+ * FEW_LEFT pages below its limit, and then work on more pages of files than
+ * that in each way that takes some: read a mapping twice, store to a private
+ * one, whose pages each need a second for the copy, read(2) the file, write(2)
+ * it from the mapping, more than fits at once, and write to a file in memory,
+ * which keeps the half of them. Say so, and wait. */
+static void few_worker(int in, int out, long limit)
+{
+    static char buf[4 * PAGE];
+    int fd = open(DATA "/high", O_RDONLY), copy = open(DATA "/copy", O_RDWR | O_CREAT, 0644);
+    int memory = memfd_create("few", 0);
+    volatile uint32_t *file, *own_copy;
+    volatile char *fill;
+    long i, left = FEW_PAGES * PAGE;
+    ssize_t n;
+
+    file = mmap(NULL, FEW_PAGES * PAGE, PROT_READ, MAP_SHARED, fd, 0);
+    own_copy = mmap(NULL, FEW_PAGES * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    fill = mmap(NULL, limit, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (fd < 0 || copy < 0 || memory < 0 || file == MAP_FAILED || own_copy == MAP_FAILED ||
+        fill == MAP_FAILED) {
+        _exit(93);
+    }
+    memset(buf, 1, sizeof(buf)); /* its pages are the program's own, not of the few */
+    for (i = 0; i < limit && current("/few") < limit - FEW_LEFT * PAGE; i += PAGE) {
+        fill[i] = 1;
+    }
+    if (!numbered(file, 0, FEW_PAGES) || !numbered(file, 0, FEW_PAGES)) {
+        _exit(94);
+    }
+    for (i = 0; i < FEW_PAGES; i++) {
+        own_copy[i * (PAGE / 4) + 1] = 1;
+        if (own_copy[i * (PAGE / 4)] != (uint32_t)i ||
+            madvise((void *)(own_copy + i * (PAGE / 4)), PAGE, MADV_DONTNEED) != 0) {
+            _exit(95);
+        }
+    }
+    for (i = 0; i < FEW_PAGES; i += (long)sizeof(buf) / PAGE) {
+        if (read(fd, buf, sizeof(buf)) != (ssize_t)sizeof(buf) ||
+            !numbered((const uint32_t *)buf, i, (long)sizeof(buf) / PAGE)) {
+            _exit(96);
+        }
+    }
+    while (left > 0 && (n = write(copy, (const char *)file + FEW_PAGES * PAGE - left, left)) > 0) {
+        left -= n;
+    }
+    if (left != 0) {
+        _exit(97);
+    }
+    if (write(memory, buf, sizeof(buf)) != (ssize_t)sizeof(buf)) {
+        _exit(98);
+    }
+    say(out, 'r');
+    (void)hear(in);
+}
+
 /** A throttled group's grower: touch `kib` KiB of anonymous memory, say
  * so, and on 'v' say whether it still holds what was written. */
 static void grower(int in, int out, long kib)
@@ -545,6 +654,140 @@ static void check_high(void)
     remove_group("/anon");
 }
 
+/**
+ * A group that reads a mapped file larger than its limit `name`, memory.high or
+ * memory.max, through a window gives back the pages the window has left, and
+ * reads the file to its end: at memory.max no process is ended. The file is
+ * written anew first, so that none of its pages is cached and charged to a
+ * group that read it before.
+ */
+static void check_window(const char *name, const char *key, long slack)
+{
+    char limit[32];
+    struct kid reader;
+
+    make_file("high", HIGH_FILE_MIB);
+    snprintf(limit, sizeof(limit), "%dM\n", HIGH_MIB);
+    group("/window");
+    set("/window", name, limit);
+    reader = spawn("/window", window_reader, 0);
+    ready(&reader, "the reader reads its mapped file through a window twice");
+    check(alive(&reader), "the reader through a window lives past its group's limit");
+    check(events("/window", key) >= 1, "memory.events counts the limit for the window's group");
+    check(current("/window") <= HIGH_MIB * MIB + slack,
+          "the mapped file's pages that nothing maps are reclaimed at the limit");
+    check(no_oom("/window"), "the window's group counts no OOM");
+    retire(&reader);
+    remove_group("/window");
+}
+
+/**
+ * A program whose group is at its memory.max goes on while the group has any
+ * page of a file to give, though there are fewer than a reclaim asks for: each
+ * gives the place of the next. No process is ended and no call fails. The file
+ * is written anew first, as `check_window`'s is.
+ */
+static void check_few(void)
+{
+    char limit[32];
+    struct kid worker;
+
+    make_file("high", HIGH_FILE_MIB);
+    snprintf(limit, sizeof(limit), "%dM\n", HIGH_MIB);
+    group("/few");
+    set("/few", "memory.max", limit);
+    worker = spawn("/few", few_worker, HIGH_MIB * MIB);
+    ready(&worker, "a program with a few pages left for files does its work");
+    check(alive(&worker), "a program with a few pages left lives");
+    check(events("/few", "\nmax ") >= FEW_PAGES / FEW_LEFT,
+          "memory.events counts the refusals of the group with a few pages left");
+    check(no_oom("/few"), "the group with a few pages left counts no OOM");
+    dprintf(1, "reclaim: with %d pages left the limit refused %lld times\n", FEW_LEFT,
+            events("/few", "\nmax "));
+    retire(&worker);
+    remove_group("/few");
+    check(unlink(DATA "/copy") == 0, "remove the copy");
+}
+
+/** Run this program again from the data partition as the runaway. */
+static void run_runaway(int in, int out, long unused)
+{
+    (void)in;
+    (void)out;
+    (void)unused;
+    execl(DATA "/runaway", "runaway", "runaway", (char *)NULL);
+    _exit(91);
+}
+
+/* Pages of the program that the runaway reads between two pages it takes, as a
+ * larger one runs all over its text, and the count of those it took, in a page
+ * that it so has a private copy of. */
+static const volatile unsigned char own[32][PAGE] = {{1}};
+static volatile long runaway_took = 1;
+
+/** Take memory without end. */
+static void runaway(void)
+{
+    size_t i;
+
+    for (;;) {
+        (void)touch(PAGE);
+        for (i = 0; i < sizeof(own) / sizeof(own[0]); i++) {
+            runaway_took += own[i][0] + 1;
+        }
+    }
+}
+
+/** Copy this program to the data partition, and mount that anew, so that who
+ * runs the copy reads its pages from the disk and is charged for them. */
+static void copy_program(void)
+{
+    static char block[65536];
+    int from = open("/proc/self/exe", O_RDONLY);
+    int to = open(DATA "/runaway", O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    ssize_t n;
+
+    check(from >= 0 && to >= 0, "open the program and its copy");
+    while ((n = read(from, block, sizeof(block))) > 0) {
+        check(write(to, block, (size_t)n) == n, "copy the program");
+    }
+    check(n == 0 && fsync(to) == 0, "copy all of the program");
+    close(from);
+    close(to);
+    check(umount(DATA) == 0 && mount(FILES_DEV, DATA, "ext2", 0, NULL) == 0,
+          "mount the data partition again");
+}
+
+/**
+ * A program that takes memory without end is ended at its group's memory.max,
+ * also when the last pages of files in the group are its own: those come back
+ * from the disk each time that reclaim takes them, so that reclaim never fails.
+ * What reclaim gives back must go to the page that was refused, so the limit
+ * refuses no more often than it has pages.
+ */
+static void check_runaway(void)
+{
+    char limit[32];
+    struct kid k;
+    long long refused;
+    int status;
+
+    copy_program();
+    snprintf(limit, sizeof(limit), "%dM\n", HIGH_MIB);
+    group("/runaway");
+    set("/runaway", "memory.max", limit);
+    k = spawn("/runaway", run_runaway, 0);
+    check(waitpid(k.pid, &status, 0) == k.pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+          "a runaway read from the disk is ended at its group's limit");
+    close(k.to);
+    close(k.from);
+    check(events("/runaway", "\noom_kill ") == 1, "memory.events counts its end");
+    refused = events("/runaway", "\nmax ");
+    dprintf(1, "reclaim: the limit refused the runaway %lld times\n", refused);
+    check(refused <= HIGH_MIB * MIB / PAGE, "each refusal but the last led to a page");
+    remove_group("/runaway");
+}
+
 /** Take and lock another MiB or page in the load `k`. */
 static void step(const struct kid *k, char cmd)
 {
@@ -643,9 +886,14 @@ static void swap_on(void)
 
 /** Prove memory.high and memory.low, report to the console and power off.
  * Exits with failure when a check or the power-off fails. */
-int main(void)
+int main(int argc, char **argv)
 {
-    int fd = open("/dev/console", O_RDWR);
+    int fd;
+
+    if (argc == 2 && strcmp(argv[1], "runaway") == 0) {
+        runaway();
+    }
+    fd = open("/dev/console", O_RDWR);
 
     if (fd >= 0) {
         dup2(fd, 1);
@@ -669,6 +917,10 @@ int main(void)
     dprintf(1, "reclaim: ready with swap %s\n", swapping ? "on a partition" : "off");
 
     check_high();
+    check_window("memory.high", "\nhigh ", HIGH_SLACK);
+    check_window("memory.max", "\nmax ", 0);
+    check_few();
+    check_runaway();
     dprintf(1, "reclaim: high passed\n");
     check_low();
 

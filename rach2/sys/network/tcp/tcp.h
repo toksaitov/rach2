@@ -613,10 +613,11 @@ struct tcb {
     uint16_t late_mtu;
 
     /*
-     * The owner and the socket's inode number, for /proc/net/tcp, copied
-     * from the socket: `sock` is NULL once the descriptor is closed, and a
-     * block in a closing state would otherwise report owner 0, root, and
-     * socket 0 for what an ordinary account opened.
+     * The owner and the socket's inode number, copied from the socket:
+     * `sock` is NULL once the descriptor is closed, and a block in a closing
+     * state would otherwise report owner 0, root, for what an ordinary
+     * account opened, and lose the cookie that a diagnostic request names it
+     * by.
      */
     uint32_t uid;
     uint32_t inode;
@@ -949,7 +950,11 @@ struct tcp_row {
     uint32_t rxq;     /* bytes queued to read; for a listener, connections to accept */
     uint32_t backlog; /* for a listener, the most connections it queues */
     uint32_t uid;
+    /* The socket's number while a program has it, and 0 once its last
+     * descriptor is closed and in TIME_WAIT, as Linux's `sock_i_ino` gives it;
+     * and the number it had, for SO_COOKIE's place in a diagnostic message. */
     uint32_t inode;
+    uint32_t cookie;
     /* This stack's own view, after Linux's columns: the peer's window, the
      * congestion window, the bytes in flight, the bytes not yet sent, the
      * retransmission and zero-window timers, the ticks left on each, at

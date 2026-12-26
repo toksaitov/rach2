@@ -124,7 +124,7 @@ struct n_tty {
     unsigned int rq_head; /* monotonic; slot = head & (SIZE-1) */
     unsigned int rq_tail;
     int rq_mid;           /* the last canonical read stopped inside a line */
-    int eof;              /* a pending end-of-file: a VEOF on an empty line, or a hangup */
+    int eof;              /* a pending end-of-file: a VEOF on an empty line */
     unsigned int eof_pos; /* the rq stream position of the pending EOF */
     /* Output is stopped, by VSTOP under IXON or by TCOOFF: writes wait and
      * echo is held in `echo_buf` until it restarts. */
@@ -231,9 +231,8 @@ void n_tty_hold_echo(struct n_tty *t, unsigned char c);
  * Whether the terminal is readable to poll(2): nonzero if so, 0 if not.
  *
  * In canonical mode any queued byte is readable, and a pending EOF is too (the
- * read returns 0). In raw mode a pending EOF (a hangup: the master closed) is
- * readable as well, so a blocked reader drains the queue and then returns 0
- * instead of waiting for VMIN bytes that will never arrive; otherwise it is
+ * read returns 0). In raw mode an EOF still pending from canonical mode is
+ * readable as well; otherwise it is
  * readable with VMIN bytes when VMIN is above 0 and VTIME is 0, and otherwise
  * with one byte, as Linux's input_available_p has it, so a program that polls
  * a VMIN 0 terminal for keys sees none until one comes. A read's own test is

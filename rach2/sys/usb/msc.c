@@ -98,6 +98,10 @@
 #define SENSE_UNIT_ATTENTION  0x06
 #define SENSE_ABORTED_COMMAND 0x0B
 
+/* The lengths of INQUIRY's standard answer and of READ CAPACITY(10)'s. */
+#define INQUIRY_BYTES  36
+#define CAPACITY_BYTES 8
+
 /* The bit of the second byte of INQUIRY's standard answer that a unit whose
  * medium can be taken out sets (SPC-4, 6.4.2). */
 #define INQUIRY_REMOVABLE 0x80
@@ -208,8 +212,9 @@ struct msc_lun {
     int fixed;       /* its medium cannot be taken out, by INQUIRY's RMB bit */
     int lost;        /* its medium is no longer the one it was published with
                       * (`unit_lost`): every request for it fails */
-    int absent;      /* it said that it has no medium (`sense_done`): the next
-                      * request only asks whether one is in it */
+    int absent;      /* it said that it has no medium, or may have said so
+                      * (`sense_done`): the next request only asks whether one
+                      * is in it */
     int write_lost;  /* a write answered as done has failed since
                       * (`deferred_noted`): the next flush fails */
     char serial[64]; /* the unit's serial page, or empty when it has none */
@@ -255,12 +260,17 @@ struct msc_device {
     uint8_t csw[CSW_BYTES];
     uint8_t scratch[64]; /* INQUIRY, REQUEST SENSE and MODE SENSE answers */
     uint8_t *data;
+    const uintptr_t *frames; /* the page frames a request's data goes to in
+                              * place of `data`, or NULL */
     uint32_t data_length;
     int data_in;
-    uint32_t residue;
-    int status;      /* the status byte of the wrapper that ended the command */
-    int csw_retried; /* the command in flight had its status wrapper cleared once */
-    int sensing;     /* the command in flight is the REQUEST SENSE for the request */
+    uint32_t residue; /* bytes that did not move, by the wrapper; 0 once
+                       * `miscounts` */
+    int miscounts;    /* its wrappers count bytes that moved as not moved
+                       * (`residue_take`): only what moved counts */
+    int status;       /* the status byte of the wrapper that ended the command */
+    int csw_retried;  /* the command in flight had its status wrapper cleared once */
+    int sensing;      /* the command in flight is the REQUEST SENSE for the request */
     /* The request in flight: how often its command was sent again, of
      * `MSC_TRIES`; the milliseconds since it was first sent; that its unit is
      * to be told to start before it is sent again, or is being told; that the
@@ -406,17 +416,26 @@ static struct msc_device *by_device_any(struct xhci_ctrl *hc, int device)
  * Give the controller a transfer under a generation of its own, and keep
  * the generation and the endpoint a completion must have to be this
  * transfer's: a completion for an earlier stage of the same command, on the
- * same endpoint, is told apart by it.
+ * same endpoint, is told apart by it. `frames` are the page frames that take
+ * the bytes in place of the transfer's buffer, or NULL.
  */
-static int submit_expected(struct msc_device *m, int endpoint, struct usb_transfer *transfer)
+static int submit_frames_expected(struct msc_device *m, int endpoint, struct usb_transfer *transfer,
+                                  const uintptr_t *frames)
 {
     transfer->generation = ++tag_seed;
-    if (xhci_submit(m->hc, m->device, endpoint, transfer) != 0) {
+    if ((frames ? xhci_submit_frames(m->hc, m->device, endpoint, transfer, frames)
+                : xhci_submit(m->hc, m->device, endpoint, transfer)) != 0) {
         return -1;
     }
     m->expect_gen = transfer->generation;
     m->expect_ep = endpoint;
     return 0;
+}
+
+/** `submit_frames_expected` of a transfer with a buffer. */
+static int submit_expected(struct msc_device *m, int endpoint, struct usb_transfer *transfer)
+{
+    return submit_frames_expected(m, endpoint, transfer, 0);
 }
 
 /**
@@ -537,6 +556,7 @@ static int command_begin(struct msc_device *m, const uint8_t *cdb, int cdb_lengt
     }
 
     m->data = data;
+    m->frames = 0;
     m->data_moved = 0;
     m->data_length = length;
     m->data_in = data_in;
@@ -571,7 +591,7 @@ static int data_begin(struct msc_device *m)
     transfer.buffer = m->data;
     transfer.length = m->data_length;
     transfer.direction = m->data_in ? USB_DIR_IN : USB_DIR_OUT;
-    if (submit_expected(m, m->data_in ? m->ep_in : m->ep_out, &transfer) != 0) {
+    if (submit_frames_expected(m, m->data_in ? m->ep_in : m->ep_out, &transfer, m->frames) != 0) {
         return -1;
     }
     m->data_gen = transfer.generation;
@@ -1080,6 +1100,32 @@ int msc_waiting(void)
 }
 
 /**
+ * Take the residue of the status wrapper just read, and 0 for a stick that
+ * counts wrongly. A stick that did an INQUIRY for 36 bytes or a READ
+ * CAPACITY(10), whose answers have a fixed length, moved all of it and still
+ * has a residue gives one that means nothing, here and for every later command,
+ * as Linux learns of it (`usb_stor_Bulk_transport`,
+ * drivers/usb/storage/transport.c). From then on a command is whole when its
+ * bytes moved, which the controller counts.
+ */
+static void residue_take(struct msc_device *m)
+{
+    int inquiry = m->cbw[15] == SCSI_INQUIRY && m->data_length == INQUIRY_BYTES;
+    int capacity = m->cbw[15] == SCSI_READ_CAPACITY && m->data_length == CAPACITY_BYTES;
+
+    m->residue = read32(&m->csw[8]);
+    if (!m->miscounts && m->residue != 0 && m->csw[12] == CSW_GOOD && (inquiry || capacity) &&
+        m->data_moved == m->data_length) {
+        klog(KLOG_INFO, "usbdisk", "device %d: it counts bytes that moved as not moved: %d of %d",
+             m->device, (int)m->residue, (int)m->data_length);
+        m->miscounts = 1;
+    }
+    if (m->miscounts) {
+        m->residue = 0;
+    }
+}
+
+/**
  * A gone stick's completions are taken and dropped until its slot is given
  * back; after that the controller can post nothing of its own, and a
  * completion naming the slot is a new device's. A completion for a submission
@@ -1247,7 +1293,7 @@ int msc_completion(const struct usb_completion *completion)
             recover_begin(m, "the device reported a phase error");
             return 1;
         }
-        m->residue = read32(&m->csw[8]);
+        residue_take(m);
         if (m->residue > m->data_length) {
             recover_begin(m, "the status wrapper claimed more residue than the transfer had");
             return 1;
@@ -1316,15 +1362,15 @@ static int send_request_sense(struct msc_device *m)
     return command_begin(m, cdb, 6, m->scratch, 18, 1);
 }
 
-/** Send INQUIRY for its 36-byte standard answer into `scratch`. */
+/** Send INQUIRY for its standard answer into `scratch`. */
 static int send_inquiry(struct msc_device *m)
 {
     uint8_t cdb[6];
 
     cdb_clear(cdb, 6);
     cdb[0] = SCSI_INQUIRY;
-    cdb[4] = 36;
-    return command_begin(m, cdb, 6, m->scratch, 36, 1);
+    cdb[4] = INQUIRY_BYTES;
+    return command_begin(m, cdb, 6, m->scratch, INQUIRY_BYTES, 1);
 }
 
 /** INQUIRY's vital product data page 0x80, the unit serial number, which
@@ -1348,7 +1394,7 @@ static int send_inquiry_serial(struct msc_device *m)
     return command_begin(m, cdb, 6, m->scratch, 64, 1);
 }
 
-/** Send READ CAPACITY(10), whose 8-byte answer is the last block's address
+/** Send READ CAPACITY(10), whose answer is the last block's address
  * and the block size. */
 static int send_read_capacity(struct msc_device *m)
 {
@@ -1356,7 +1402,7 @@ static int send_read_capacity(struct msc_device *m)
 
     cdb_clear(cdb, 10);
     cdb[0] = SCSI_READ_CAPACITY;
-    return command_begin(m, cdb, 10, m->scratch, 8, 1);
+    return command_begin(m, cdb, 10, m->scratch, CAPACITY_BYTES, 1);
 }
 
 /** READ CAPACITY(16), for a unit whose ten-byte answer was all ones. */
@@ -1386,12 +1432,15 @@ static int send_mode_sense(struct msc_device *m)
 
 /**
  * READ(10) or WRITE(10), or their sixteen-byte forms on a unit with more
- * sectors than a ten-byte address names, to the unit `m->lun` addresses.
+ * sectors than a ten-byte address names, to the unit `m->lun` addresses. The
+ * data stage, which a later pass begins, reads into the request's page frames
+ * when it has them and no buffer.
  */
 static int send_read_write(struct msc_device *m, struct block_request *r)
 {
     struct msc_lun *u = &m->luns[m->lun];
     uint8_t cdb[16];
+    int length = 10, rc;
 
     block_count_command(); /* reported by /proc/disk: one per READ or WRITE */
     if (u->blocks > 0xFFFFFFFFull) {
@@ -1400,14 +1449,17 @@ static int send_read_write(struct msc_device *m, struct block_request *r)
         write32_be(&cdb[2], (uint32_t)(r->lba >> 32));
         write32_be(&cdb[6], (uint32_t)r->lba);
         write32_be(&cdb[10], r->count);
-        return command_begin(m, cdb, 16, r->page, r->count * MSC_SECTOR_SIZE, !r->write);
+        length = 16;
+    } else {
+        cdb_clear(cdb, 10);
+        cdb[0] = r->write ? SCSI_WRITE_10 : SCSI_READ_10;
+        write32_be(&cdb[2], (uint32_t)r->lba);
+        cdb[7] = (uint8_t)((r->count >> 8) & 0xFF);
+        cdb[8] = (uint8_t)(r->count & 0xFF);
     }
-    cdb_clear(cdb, 10);
-    cdb[0] = r->write ? SCSI_WRITE_10 : SCSI_READ_10;
-    write32_be(&cdb[2], (uint32_t)r->lba);
-    cdb[7] = (uint8_t)((r->count >> 8) & 0xFF);
-    cdb[8] = (uint8_t)(r->count & 0xFF);
-    return command_begin(m, cdb, 10, r->page, r->count * MSC_SECTOR_SIZE, !r->write);
+    rc = command_begin(m, cdb, length, r->page, r->count * MSC_SECTOR_SIZE, !r->write);
+    m->frames = r->frames;
+    return rc;
 }
 
 /** Send START STOP UNIT, which starts a unit that said it waits for that, and
@@ -1578,8 +1630,9 @@ static void serve_end(struct msc_device *m, int status)
 /* What a sense says, in either of its formats. */
 struct msc_sense {
     int key;      /* the sense key, or -1 when it did not arrive */
-    int asc;      /* the additional sense code, 0 when it was not given */
+    int asc;      /* the additional sense code, 0 when it did not arrive */
     int ascq;     /* and its qualifier */
+    int coded;    /* the additional sense code arrived */
     int current;  /* it is about the command it follows */
     int deferred; /* it is about an earlier one */
 };
@@ -1609,7 +1662,8 @@ static void sense_read(const struct msc_device *m, int status, struct msc_sense 
     }
     given = given < moved ? given : moved;
     s->key = given > key ? (m->scratch[key] & 0x0F) : -1;
-    s->asc = given > asc ? m->scratch[asc] : 0;
+    s->coded = given > asc;
+    s->asc = s->coded ? m->scratch[asc] : 0;
     s->ascq = given > asc + 1 ? m->scratch[asc + 1] : 0;
     s->current = s->key >= 0 && (code == SENSE_CURRENT || code == SENSE_CURRENT_DESCRIPTOR);
     s->deferred = s->key >= 0 && (code == SENSE_DEFERRED || code == SENSE_DEFERRED_DESCRIPTOR);
@@ -1619,6 +1673,14 @@ static void sense_read(const struct msc_device *m, int status, struct msc_sense 
 static int sense_no_medium(const struct msc_sense *s)
 {
     return s->key == SENSE_NOT_READY && s->asc == ASC_NO_MEDIUM;
+}
+
+/** Whether `s`, of the unit served, may have said that its medium is gone: it
+ * is not ready, it did not come as far as the reason, and its medium can be
+ * taken out. */
+static int medium_may_be_gone(const struct msc_device *m, const struct msc_sense *s)
+{
+    return s->key == SENSE_NOT_READY && !s->coded && !m->luns[m->lun].fixed;
 }
 
 /** Whether `s` says that the unit does nothing before START STOP UNIT. */
@@ -1756,9 +1818,14 @@ static int serve_again(struct msc_device *m, const struct msc_sense *s)
  * be another than the one its holders know.
  *
  * After a lost answer (`unanswered`) the sense says only whether the unit still
- * has its medium and its writes, and the request fails. A sense that is lost
- * itself, the CSW_PHASE_ERROR here, may have been any, so it is taken for an
- * attention without a code (`medium_lost`).
+ * has its medium and its writes, and the request fails. The unit gives a sense
+ * once, so what did not arrive of it is never told again and is taken for the
+ * worst that it may have been: a sense without its key, which was lost, refused
+ * or cut short, for an attention without a code (`medium_lost`), and a unit not
+ * ready for a reason that did not arrive for one without a medium
+ * (`medium_may_be_gone`). Linux resets the port after a sense it could not get
+ * (`usb_stor_invoke_transport`, drivers/usb/storage/transport.c) and learns
+ * of another medium from the attention that follows.
  */
 static void sense_done(struct msc_device *m, int status)
 {
@@ -1770,9 +1837,10 @@ static void sense_done(struct msc_device *m, int status)
     m->sensing = 0;
     m->starting = 0;
     m->refused = s.key == SENSE_ILLEGAL_REQUEST && s.deferred;
-    if (sense_no_medium(&s)) {
+    if (sense_no_medium(&s) || medium_may_be_gone(m, &s)) {
         if (!u->absent) {
-            klog(KLOG_WARN, "usbdisk", "device %d: lun %d: its medium is gone", m->device, m->lun);
+            klog(KLOG_WARN, "usbdisk", "device %d: lun %d: its medium %s gone", m->device, m->lun,
+                 s.coded ? "is" : "may be");
         }
         u->absent = 1;
         serve_end(m, -EIO);
@@ -1794,7 +1862,7 @@ static void sense_done(struct msc_device *m, int status)
         serve_end(m, 0);
         return;
     }
-    if ((s.key == SENSE_UNIT_ATTENTION || status == CSW_PHASE_ERROR) && medium_lost(m, s.asc)) {
+    if ((s.key == SENSE_UNIT_ATTENTION || s.key < 0) && medium_lost(m, s.asc)) {
         unit_lost(m);
         return;
     }
@@ -1880,7 +1948,9 @@ static void served_done(struct msc_device *m, int status)
  * sent once more too, and anything else fails the request. A request whose
  * answer was lost fails, after the same question. A request is good only when
  * the wrapper or that sense says so and the data stage moved every byte, since
- * a wrapper claiming no residue over a short data stage is not a whole read.
+ * a wrapper claiming no residue over a short data stage is not a whole read. A
+ * residue over a whole data stage fails it too, but on a stick known to count
+ * wrongly (`residue_take`).
  */
 static void step_command_done(struct msc_device *m)
 {
@@ -2137,7 +2207,8 @@ static int initialization_expired(struct msc_device *m, uint32_t elapsed_ms)
 }
 
 /** Serve the oldest waiting request when the stick is ready, idle and not
- * recovering, or fail it when its unit is `lost`. */
+ * recovering, or fail it when its unit is `lost`. Its time begins here, and
+ * not while it waited behind the others (`block_request_sent`). */
 static void msc_start_next(struct msc_device *m)
 {
     int flush = 0;
@@ -2154,6 +2225,7 @@ static void msc_start_next(struct msc_device *m)
     m->spent = 0;
     m->refused = 0;
     m->unanswered = 0;
+    block_request_sent(next);
     if (m->luns[m->lun].lost || send_served(m) != 0) {
         serve_end(m, -EIO);
     }
@@ -2386,8 +2458,14 @@ static void publish(struct msc_device *m, int lun)
 
     u->block.sector_size = u->block_size;
     u->block.sector_count = u->blocks;
-    u->block.flags = u->write_protect ? BLOCK_READ_ONLY : 0u;
+    /* A disk whose medium stays in it may be a hard disk in a case. A stick has
+     * no head to move, and a long window of its slow bytes would hold up the
+     * programs started from it. Linux asks neither and takes both for disks
+     * that turn (sd_read_block_characteristics, drivers/scsi/sd.c). */
+    u->block.flags =
+        BLOCK_FRAMES | (u->write_protect ? BLOCK_READ_ONLY : 0u) | (u->fixed ? BLOCK_ROTATES : 0u);
     u->block.deadline_ticks = 0;            /* the default, past this driver's own limits */
+    u->block.sender = m;                    /* its units share one queue */
     u->block.max_sectors = MSC_REQ_SECTORS; /* a 512 KiB request as one command */
     u->block.read = 0;
     u->block.write = 0;

@@ -9,7 +9,7 @@
  * interrupts off may read or write a page at any time after. `nvme_start`
  * then moves the namespaces to requests completed by the controller's
  * message, MSI-X or MSI, and keeps the polled transfers for the fault path.
- * `sys/block/Readme.md` describes the queues, the two paths and the recovery.
+ * `sys/block/Readme.md` describes the queues, the two paths and the reset.
  */
 #ifndef _NVME_H_
 #define _NVME_H_

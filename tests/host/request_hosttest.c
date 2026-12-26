@@ -699,6 +699,76 @@ static void advance(unsigned ticks)
     }
 }
 
+/** Answer `r`, and take the answer as its caller does: 1 when it is good. */
+static int queue_answer(struct block_request *r, uint32_t gen)
+{
+    int status = 1;
+
+    block_request_complete(r, gen, 0);
+    return block_request_ended(r, gen, output, &status) && status == 0;
+}
+
+/**
+ * The time of requests that a driver sends one at a time, for two units of one
+ * stick and a device beside them, with four periods of four ticks: it begins
+ * when a request is sent, and neither the wait behind another nor the time of
+ * another stick's is a part of it. Behind a request that was given up on, or
+ * with none out, the wait has an end too. The clock begins at `start`.
+ */
+static void queue_deadlines(uint32_t start)
+{
+    block_device_t unit[2], beside;
+    struct block_request *front, *behind, *far;
+    uint32_t gf, gb, gr;
+    int round;
+
+    check(live == 0, "the stick's rows start with no live request");
+    req_ticks = start;
+    unit[0] = other;
+    unit[0].deadline_ticks = unit[0].deadline_limit = 4;
+    unit[0].sender = unit;
+    unit[1] = beside = unit[0];
+    beside.sender = &beside;
+
+    front = begin(&unit[0], &gf);
+    behind = begin(&unit[1], &gb);
+    block_request_sent(front);
+    for (round = 0; round < 3; round++) {
+        advance(15);
+        check(front->state == BLOCK_REQ_IN_FLIGHT && front->overdue == 3,
+              "a request that was sent has all of its periods from then on");
+        check(behind->state == BLOCK_REQ_IN_FLIGHT && behind->overdue == 0,
+              "and one that waits behind it has lost none");
+        check(queue_answer(front, gf), "the first is answered in time");
+        front = behind;
+        gf = gb;
+        behind = begin(&unit[round & 1], &gb);
+        block_request_sent(front);
+    }
+
+    advance(16);
+    check(front->state == BLOCK_REQ_QUARANTINED && behind->state == BLOCK_REQ_IN_FLIGHT,
+          "a silent stick's first request is given up on, and not the one behind it");
+    advance(16);
+    check(behind->state == BLOCK_REQ_QUARANTINED && unit[0].stalled + unit[1].stalled != 0,
+          "which ends too, its periods after those of the first");
+    block_request_complete(front, gf, 0);
+    block_request_sent(behind);
+    check(behind->state == BLOCK_REQ_QUARANTINED, "one given up on stays so when it is sent");
+    block_request_complete(behind, gb, 0);
+    check(block_request_ended(front, gf, output, &round) && round == -EIO &&
+              block_request_ended(behind, gb, output, &round) && round == -EIO && live == 0,
+          "both callers have their failure, and nothing is left");
+
+    far = begin(&beside, &gr);
+    behind = begin(&unit[0], &gb);
+    block_request_sent(far);
+    advance(15);
+    check(behind->state == BLOCK_REQ_IN_FLIGHT && behind->overdue == 3,
+          "a request that is never sent has its periods, whatever another stick does");
+    check(queue_answer(behind, gb) && queue_answer(far, gr), "both are answered");
+}
+
 /** Consume a held read and its duplicate, checking its bytes and result. */
 static void answer_read(struct block_request *r, uint32_t gen)
 {
@@ -1190,7 +1260,7 @@ static void frames_wait(wait_queue_t *wq, wq_cond_fn cond, void *arg)
  * that a frame the caller let go of is not freed, nor read into again,
  * while the device may still write it, as Linux leaves a folio locked until
  * its bio ends. The caller then reads the page again into a new frame, as a
- * fault does (`disk_page_read`).
+ * fault does (`disk_page_fetch`).
  */
 static void frames_read(void)
 {
@@ -1280,6 +1350,8 @@ static void async_done(void *arg, uint32_t index, const uintptr_t *frames, uint3
     uint32_t i;
 
     check(arg == &async_calls, "the completion gets the caller's argument");
+    check(block_device_holds(async_held->device) == (req_is_live(async_held) ? 1 : 0),
+          "a read whose completion runs still holds its device, unless it is lost");
     for (i = 0; i < pages; i++) {
         check(frame_refs[frame_index(frames[i])] > 0,
               "a completion is called while the request holds its frames");
@@ -1588,6 +1660,91 @@ static void write_sets(void)
     cpu_table[0].current = 0;
     check(live == 0 && quarantined_count == 0 && record_count == 0 && frame_count == 0,
           "the sets' rows leave no request behind");
+}
+
+static int lost_in_flush; /* the disk starts again by itself in its next flush */
+
+/** A disk that answers in the call, and may start again in a flush. */
+static int cache_submit(block_device_t *dev, struct block_request *r)
+{
+    own_submits++;
+    if ((r->flags & BLOCK_REQ_FLUSH) && lost_in_flush) {
+        lost_in_flush = 0;
+        dev->restarts++;
+    }
+    block_request_complete(r, r->generation, 0);
+    return 0;
+}
+
+/** Send one write of a set on `device` with `req_flags`, and return its
+ *  status. */
+static int set_write(block_device_t *device, uint32_t req_flags)
+{
+    struct block_writes set;
+    uint8_t *data;
+    int place, status = 1;
+
+    check(block_writes_open(&set, device), "a disk with a cache has sets");
+    place = block_writes_begin(&set, 3, 1, &data);
+    check(place >= 0 && block_writes_send(&set, place, req_flags) == 0 &&
+              block_writes_end(&set, 0, &status) == place,
+          "a set's write is answered");
+    return status;
+}
+
+/**
+ * A disk that lost the writes in its cache, which its driver counted: the next
+ * flush through each view of it fails, once, whether the disk has anything to
+ * flush or not, and so does a write that stands for a flush. A write that owes
+ * its flush, and one that owes none, are answered.
+ */
+static void lost_cache(void)
+{
+    block_device_t own = other;
+    block_partition_t one, two;
+    process_t process;
+    int asked;
+
+    own.flags = BLOCK_WRITE_THROUGH;
+    own.submit = own.flush = cache_submit;
+    own.unflushed = 0;
+    own.restarts = own.restarts_told = 0;
+    block_partition_init(&one, &own, 10, 100);
+    block_partition_init(&two, &own, 200, 100);
+    k_memset(&process, 0, sizeof(process));
+    process.in_syscall = 1;
+    cpu_table[0].current = &process;
+    asked = own_submits;
+    check(block_flush(&one.device) == 0 && own_submits == asked,
+          "a disk with nothing in its cache is not asked to flush it");
+    own.restarts = 1;
+    check(block_request_flags(&one.device, 1, 0, 1, output, BLOCK_REQ_NOFLUSH) == 0 &&
+              block_request_flags(&one.device, 1, 0, 1, output, BLOCK_REQ_VOLATILE) == 0 &&
+              block_request(&one.device, 0, 0, 1, output) == 0,
+          "after a loss a write without a flush, and a read, are answered");
+    check(block_request(&one.device, 1, 0, 1, output) == -EIO, "a write with one fails");
+    check(block_request(&one.device, 1, 0, 1, output) == 0 && block_flush(&one.device) == 0,
+          "once");
+    asked = own_submits;
+    check(block_flush(&two.device) == -EIO && own_submits == asked,
+          "the other view's flush fails too, with nothing left to flush");
+    check(block_flush(&two.device) == 0, "once");
+
+    own.unflushed = 1;
+    lost_in_flush = 1;
+    check(block_flush(&one.device) == -EIO && own_submits == asked + 1,
+          "a flush in which the disk starts again fails, though the disk answers it");
+    check(set_write(&two.device, BLOCK_REQ_NOFLUSH) == 0, "a set's write without a flush does not");
+    check(set_write(&two.device, 0) == -EIO && set_write(&two.device, 0) == 0,
+          "a set's write with one does, once");
+
+    own.restarts++;
+    own.flush = 0;
+    check(block_request(&own, 1, 0, 1, output) == 0 && block_flush(&own) == 0,
+          "a disk that flushes each write itself reports its losses itself");
+    cpu_table[0].current = 0;
+    check(live == 0 && record_count == 0 && frame_count == 0,
+          "the lost cache's rows leave no request behind");
 }
 
 static struct block_request *late_held[3]; /* what the disk keeps, in turn */
@@ -2041,6 +2198,8 @@ int main(void)
     interrupt_path();
     deadline_edges(100);
     deadline_edges(0xFFFFFFF8u);
+    queue_deadlines(100);
+    queue_deadlines(0xFFFFFFF8u);
     skipped_ticks();
     moved_clock();
     flush_deadlines();
@@ -2051,6 +2210,7 @@ int main(void)
     async_quarantine();
     async_settle();
     write_sets();
+    lost_cache();
     late_writes();
     late_tells();
     lost_requests();

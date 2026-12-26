@@ -7,7 +7,11 @@
  * with the free blocks of the first pass poisoned for AddressSanitizer, so
  * that a free that walks the class's other free blocks stops the test. The
  * stack rows run as two processors in turn, each with free blocks of its
- * own, and the mark rows free what is free already.
+ * own, and the mark rows free what is free already. The open rows have pages
+ * free one by one and no run among them: a run of the reserve opened then
+ * serves kernel stacks and single pages, none of them the cache's, takes them
+ * back and closes, and half of the reserve is never opened. The told rows see
+ * which refusals reach the thread that waits.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c
@@ -21,7 +25,9 @@
  * small region, 8192 pages, of which the reserve is 4096, with its page map
  * in the image. The region is 260 MiB of host memory, so that the last rows
  * give the heap the whole of it, more than KHEAP_FLOOR, whose page map is
- * then in the region's own first pages. The size the boot gives the heap is
+ * then in the region's own first pages. The spill rows give the small region
+ * as many pages past it as it has itself, by way of the frames the model says
+ * are managed; every other row has none. The size the boot gives the heap is
  * checked on i686's region and on x86-64's, at the sizes of memory a machine
  * has: an eighth, the floor and the cap.
  */
@@ -63,6 +69,15 @@ static unsigned char heap_mem[KVA_HEAP_SIZE] __attribute__((aligned(4096)));
  * given, for the row about a shortage inside a run. */
 static unsigned frames_out;
 static unsigned frame_limit = 0xffffffffu;
+
+/* The frames the allocator manages, by which the heap sizes its spill. */
+static size_t managed;
+
+/** The frames managed. */
+size_t frame_total_count(void)
+{
+    return managed;
+}
 
 /* The region's pages that have a mapping, as the kernel directory's page
  * tables would say: the guard rows read it, and `kfree_guarded` asks it
@@ -135,13 +150,18 @@ void unmap_kernel_frame(uintptr_t va)
     mapped[region_page(va)] = 0;
 }
 
-/* What `premap_kernel_window` was last asked for: the heap's tables. */
+/* What `premap_kernel_window` was last asked for, the heap's tables, and
+ * whether it has no frame for them. */
 static uintptr_t premapped_va;
 static size_t premapped_size;
+static int premap_short;
 
-/** Keep the range asked for: 0. */
+/** Keep the range asked for: 0, or -1 for `premap_short`. */
 int premap_kernel_window(uintptr_t va_start, size_t size)
 {
+    if (premap_short) {
+        return -1;
+    }
     premapped_va = va_start;
     premapped_size = size;
     return 0;
@@ -207,6 +227,16 @@ void mem_watch_low(void)
 
 /* The shrinker the heap registered, which the kept rows call as reclaim. */
 static struct mem_shrinker *shrinker;
+
+/* The run the heap last had none of, as its thread is told, and how often. */
+static unsigned told_run, tells;
+
+/** Keep the length of the run. */
+void mem_heap_refused(uint32_t count)
+{
+    told_run = count;
+    tells++;
+}
 
 /** Keep `s` as the one shrinker. */
 void mem_shrinker_register(struct mem_shrinker *s)
@@ -522,6 +552,133 @@ static void region_rows(void)
     CHECK(kmalloc((size_t)KVA_HEAP_SIZE) == 0, "an object the size of the region is refused");
 }
 
+/** The address of page `n` of the spill of a small region. */
+static char *spill_at(unsigned n)
+{
+    return (char *)KVA_HEAP + (uintptr_t)(REGION_PAGES + n) * PAGE_SIZE;
+}
+
+/** The spill serves the kinds of run that a full region has none for: a run
+ * of the reserve's size once the reserve is out, a kernel stack with its
+ * guard, consecutive frames and a page of the cache; the count of frames
+ * taken is then what it was. The region is full. */
+static void spill_kinds(void)
+{
+    void *runs[KHEAP_RUNS + 1];
+    unsigned k, before = frames_out, in = 0;
+    char *stack, *again, *contig, *cache;
+    uintptr_t phys = 0;
+
+    for (k = 0; k <= KHEAP_RUNS; k++) {
+        runs[k] = kalloc_pages(KHEAP_RUN_PAGES, 0);
+        in += (uintptr_t)runs[k] >= RESERVE_BASE && (char *)runs[k] < spill_at(0);
+    }
+    CHECK(in == KHEAP_RUNS && (char *)runs[KHEAP_RUNS] >= spill_at(0),
+          "a large run comes from the reserve first and then from the spill");
+    for (k = 0; k <= KHEAP_RUNS; k++) {
+        if (runs[k]) {
+            kfree_pages(runs[k], KHEAP_RUN_PAGES);
+        }
+    }
+    CHECK(run_bits == 0, "and each goes back to where it came from");
+    stack = kalloc_guarded(4);
+    CHECK(stack > spill_at(0) && !mapped[region_page((uintptr_t)stack) - 1],
+          "a kernel stack comes from the spill with its guard");
+    if (stack) {
+        kfree_guarded(stack, 4);
+    }
+    again = kalloc_guarded(4);
+    CHECK(again == stack, "and its run, given back, is the next stack's");
+    if (again) {
+        kfree_guarded(again, 4);
+    }
+    contig = kalloc_contig(3, &phys);
+    cache = kalloc_cache_page();
+    CHECK(contig >= spill_at(0) && phys != 0 && cache >= spill_at(0),
+          "and so do consecutive frames and a page of the cache");
+    if (contig) {
+        kfree_pages(contig, 3);
+    }
+    if (cache) {
+        kfree_pages(cache, 1);
+    }
+    settle();
+    CHECK(frames_out == before && spill_held == 0, "and every frame of the spill went back");
+}
+
+/**
+ * The spill. A region that has addresses past it serves what fits first, and
+ * a page past its last comes from the spill, whose page tables are made
+ * KHEAP_GRAIN at a time as it gets there; without a frame for a table the
+ * request is refused and nothing is held. What the spill holds counts as
+ * taken, and not in what the region lacks. A page of the region that comes
+ * free is taken before the spill's next, and two beside each other are found
+ * after a search that found none. With the spill full too, a request is
+ * refused as one that found no run.
+ */
+static void spill_rows(void)
+{
+    unsigned n, base = REGION_PAGES - RESERVE_PAGES;
+    char *a, *b;
+    uint32_t lacks, held;
+    size_t used;
+
+    frames_out = 0;
+    managed = REGION_PAGES;
+    kheap_init(SMALL_REGION);
+    CHECK(premapped_va == KVA_HEAP && premapped_size == SMALL_REGION &&
+              kheap_region_pages() == REGION_PAGES,
+          "the boot makes the region's tables and none of the spill's");
+    for (n = 0; n < base; n++) {
+        singles[n] = kalloc_pages(1, 0);
+    }
+    CHECK((uintptr_t)singles[base - 1] == RESERVE_BASE - PAGE_SIZE, "the region serves first");
+    lacks = kheap_lacks(KHEAP_LOW_SHARE);
+    (void)kheap_refused(1);
+    klogs = 0;
+    premap_short = 1;
+    CHECK(kalloc_pages(1, 0) == 0 && frames_out == base && !kheap_refused(0) && klogs == 1,
+          "with no frame for a table a request is refused, for want of a frame");
+    premap_short = 0;
+    a = kalloc_pages(1, 0);
+    CHECK(a == spill_at(0) && premapped_va == (uintptr_t)a && premapped_size == KHEAP_GRAIN,
+          "the page past a full region is the spill's first, with a grain of tables");
+    b = kalloc_pages(KHEAP_GRAIN / PAGE_SIZE, 0);
+    kheap_stats(&held, &used);
+    CHECK(premapped_va == (uintptr_t)spill_at(KHEAP_GRAIN / PAGE_SIZE) && held == frames_out &&
+              kheap_lacks(KHEAP_LOW_SHARE) == lacks,
+          "which counts as held and not in what the region lacks");
+    if (b) {
+        kfree_pages(b, KHEAP_GRAIN / PAGE_SIZE);
+    }
+    kfree_pages(singles[8], 1);
+    settle();
+    b = kalloc_pages(1, 0);
+    CHECK(b == (char *)singles[8],
+          "a page of the region that came free is taken before the spill's");
+    b = kalloc_pages(2, 0);
+    CHECK(b >= spill_at(0), "two pages beside each other come from the spill");
+    kfree_pages(b, 2);
+    kfree_pages(singles[20], 1);
+    kfree_pages(singles[21], 1);
+    settle();
+    b = kalloc_pages(2, 0);
+    CHECK(b == (char *)singles[20], "until the region has two again");
+    kfree_pages(a, 1);
+    settle();
+    CHECK(spill_held == 0, "the spill's last page went back");
+    spill_kinds();
+    a = kalloc_pages(REGION_PAGES, 0);
+    CHECK(a == spill_at(0) && !kheap_refused(0), "the whole spill is one run");
+    CHECK(kalloc_pages(1, 0) == 0 && kheap_refused(0), "and past it a request finds no run");
+    kfree_pages(a, REGION_PAGES);
+    kfree_pages(b, 2);
+    singles[20] = singles[21] = 0;
+    give_singles(base);
+    CHECK(frames_out == 0, "and every frame went back");
+    managed = 0;
+}
+
 /* A large object of three pages with its header. */
 #define THREE_PAGES (3u * PAGE_SIZE - KHEAP_HDR)
 
@@ -763,6 +920,181 @@ static void watch_rows(void)
     CHECK(watch_asks == 4, "a page given back asks for none");
 }
 
+/** The runs whose bits are set in `bits`, `run_bits` or `open_bits`. */
+static unsigned runs_out(uint32_t bits)
+{
+    unsigned n = 0;
+
+    for (; bits != 0; bits &= bits - 1u) {
+        n++;
+    }
+    return n;
+}
+
+/** Fill the region up to the reserve and give back `free_pages` of its pages,
+ * each between two that stay. The count of `singles` taken. */
+static unsigned scatter(unsigned free_pages)
+{
+    unsigned n, i;
+
+    kheap_init(SMALL_REGION);
+    n = take_singles();
+    for (i = 0; i < free_pages; i++) {
+        kfree_pages(singles[2 * i], 1);
+        singles[2 * i] = 0;
+    }
+    settle();
+    return n;
+}
+
+/**
+ * A run of the reserve opened for a waiting request. `kheap_finds` counts the
+ * scattered pages and finds no run for a stack among them. No run is opened
+ * while fewer pages are free than it has. The one opened serves a stack, whose
+ * free is taken, and closes with it. Pages at its start, with the last page of
+ * a closed one below them, have no guard.
+ */
+static void open_rows(void)
+{
+    unsigned n, before = frames_out; /* an earlier region's map */
+    uint32_t room = 0;
+    char *stack, *plain;
+
+    n = scatter(KHEAP_RUN_PAGES - 1u);
+    CHECK(kheap_finds(1, &room) && room == KHEAP_RUN_PAGES - 1u && !kheap_finds(5, &room),
+          "255 scattered pages are counted, and hold no run of five");
+    CHECK(kheap_finds(KHEAP_RUN_LEAST, &room), "a run of 64 is had from the reserve");
+    CHECK(!kheap_open_run() && run_bits == 0, "no run is opened for fewer pages than it has");
+    give_singles(n);
+
+    n = scatter(KHEAP_RUN_PAGES);
+    CHECK(kheap_open_run() && runs_out(run_bits) == 1 && kheap_finds(5, &room) &&
+              room == 2u * KHEAP_RUN_PAGES,
+          "with 256 scattered pages one is opened, and has a run of five");
+    klogs = 0;
+    stack = kalloc_guarded(4);
+    CHECK(stack != 0 && (uintptr_t)stack >= RESERVE_BASE, "a stack comes from the open run");
+    kfree_guarded(stack, 4);
+    settle();
+    CHECK(klogs == 0 && frames_out == before + n - KHEAP_RUN_PAGES, "its free is taken");
+    CHECK(run_bits == 0 && open_bits == 0 && !kheap_finds(5, &room) && room == KHEAP_RUN_PAGES,
+          "and the run is the reserve's again");
+
+    CHECK(kheap_open_run(), "it is opened again");
+    plain = kalloc_pages(4, 0);
+    klogs = 0;
+    kfree_guarded(plain, 4);
+    CHECK((uintptr_t)plain == RESERVE_BASE + (KHEAP_RUNS - 1u) * KHEAP_RUN_PAGES * PAGE_SIZE &&
+              klogs == 1 && frames_out == before + n - KHEAP_RUN_PAGES + 4u,
+          "four pages at its start, above a closed run, have no guard and are kept");
+    kfree_pages(plain, 4);
+    give_singles(n);
+    CHECK(run_bits == 0 && frames_out == before, "and all of it goes back");
+}
+
+/** Who takes the pages of an open run: the buffer cache none, which has the
+ * scattered pages alone, and everybody else a single page once those are gone;
+ * a run of 256 pages still comes from a closed one. */
+static void open_single_rows(void)
+{
+    static void *cache[KHEAP_RUN_PAGES];
+    unsigned n = scatter(KHEAP_RUN_PAGES), i, in = 0;
+    void *one, *big;
+
+    CHECK(kheap_open_run(), "a run is opened beside the cache");
+    for (i = 0; i < KHEAP_RUN_PAGES; i++) {
+        cache[i] = kalloc_cache_page();
+        in += cache[i] != 0 && (uintptr_t)cache[i] < RESERVE_BASE;
+    }
+    CHECK(in == KHEAP_RUN_PAGES && kalloc_cache_page() == 0,
+          "which takes the scattered pages and none of the open run");
+    for (i = 0; i < KHEAP_RUN_PAGES; i++) {
+        kfree_pages(cache[i], 1);
+    }
+    settle();
+    for (i = 0; i < KHEAP_RUN_PAGES; i++) {
+        singles[2 * i] = kalloc_pages(1, 0);
+        in -= singles[2 * i] != 0 && (uintptr_t)singles[2 * i] < RESERVE_BASE;
+    }
+    one = kalloc_pages(1, 0);
+    big = kalloc_pages(KHEAP_RUN_PAGES, 0);
+    CHECK(in == 0 && one != 0 && (uintptr_t)one >= RESERVE_BASE,
+          "a single page is taken there once none is free below it");
+    CHECK(big != 0 && (uintptr_t)big >= RESERVE_BASE && runs_out(run_bits) == 2 &&
+              runs_out(open_bits) == 1,
+          "and a run of 256 pages from a closed one");
+    kfree_pages(big, KHEAP_RUN_PAGES);
+    kfree_pages(one, 1);
+    CHECK(kalloc_cache_page() == 0 && run_bits == 0,
+          "the page given back there is not the cache's, whose request closes the run");
+    give_singles(n);
+}
+
+/** Half of the reserve is never opened, and pages or a stack across two open
+ * runs close both. */
+static void open_most_rows(void)
+{
+    unsigned n = scatter(KHEAP_RUN_PAGES), i;
+    char *big, *stack;
+
+    for (i = 0; i <= KHEAP_RUNS && kheap_open_run(); i++) {
+    }
+    CHECK(i == KHEAP_RUNS / 2u && runs_out(open_bits) == i,
+          "half of the reserve is opened and no more");
+    big = kalloc_pages(KHEAP_RUN_PAGES + 44u, 0);
+    CHECK((uintptr_t)big >= RESERVE_BASE, "300 pages lie across two open runs");
+    kfree_pages(big, KHEAP_RUN_PAGES + 44u);
+    settle();
+    CHECK(runs_out(open_bits) == KHEAP_RUNS / 2u - 2u && run_bits == open_bits,
+          "and both close with them");
+    big = kalloc_pages(KHEAP_RUN_PAGES - 2u, 0);
+    stack = kalloc_guarded(4);
+    kfree_pages(big, KHEAP_RUN_PAGES - 2u);
+    settle();
+    CHECK(stack == big + (KHEAP_RUN_PAGES - 1u) * PAGE_SIZE &&
+              runs_out(open_bits) == KHEAP_RUNS / 2u - 2u,
+          "a stack lies across the next two and keeps them open");
+    kfree_guarded(stack, 4);
+    settle();
+    CHECK(runs_out(open_bits) == KHEAP_RUNS / 2u - 4u && run_bits == open_bits,
+          "and both close with it");
+    give_singles(n);
+}
+
+/** Which refusals the waiting thread is told of: a run of pages, a stack with
+ * its guard and a small object's page that the region has no room for, and
+ * neither a quiet request, one of the buffer cache's nor a want of frames. */
+static void told_rows(void)
+{
+    unsigned n;
+    void *run;
+
+    n = scatter(KHEAP_RUN_PAGES);
+    tells = 0;
+    CHECK(kalloc_pages_try(3, 0) == 0 && tells == 0, "a quiet refusal is told to nobody");
+    CHECK(kalloc_pages(3, 0) == 0 && tells == 1 && told_run == 3, "one of three pages is");
+    CHECK(kalloc_guarded(4) == 0 && tells == 2 && told_run == 5, "a stack's counts its guard");
+    CHECK(kmalloc(2 * PAGE_SIZE) == 0 && tells == 3 && told_run == 3,
+          "and a large object's its header");
+    give_singles(n);
+
+    kheap_init(SMALL_REGION);
+    n = take_singles();
+    tells = 0;
+    CHECK(kalloc_cache_page() == 0 && tells == 0, "the cache's is told to nobody");
+    CHECK(kmalloc(16) == 0 && tells == 1 && told_run == 1, "a small object's is one page");
+    give_singles(n);
+    tells = 0;
+    frame_limit = frames_out + 2;
+    CHECK(kalloc_pages(3, 0) == 0 && kalloc_guarded(4) == 0 && tells == 0,
+          "and a want of frames is told to nobody here");
+    frame_limit = 0xffffffffu;
+    run = kalloc_pages(3, 0);
+    CHECK(run != 0 && tells == 0, "nor is a request that is met");
+    kfree_pages(run, 3);
+    settle();
+}
+
 /** A region with many pages free and no three beside each other: a request of
  * three is refused and notes it for kswapd, with one look asked for until the
  * note is taken, and so is a kernel stack's. One that asks quietly, one the
@@ -799,6 +1131,16 @@ static void refused_rows(void)
     frame_limit = frames_out + 2;
     CHECK(kalloc_pages(3, 0) == 0 && !kheap_refused(0), "and neither does a want of frames");
     frame_limit = 0xffffffffu;
+}
+
+/** The rows of a refusal: what it notes, who is told and what is opened. */
+static void waiting_rows(void)
+{
+    refused_rows();
+    told_rows();
+    open_rows();
+    open_single_rows();
+    open_most_rows();
 }
 
 #define MASS_BLOCKS 240000u
@@ -1166,8 +1508,9 @@ int main(int argc, char **argv)
     ends_rows();
     size_rows();
     region_rows();
+    spill_rows();
     watch_rows();
-    refused_rows();
+    waiting_rows();
     stack_rows();
     last_block_rows();
     mark_rows();

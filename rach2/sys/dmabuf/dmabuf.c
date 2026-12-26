@@ -232,6 +232,19 @@ struct dma_buf *dma_buf_ref(struct dma_buf *b)
     return b;
 }
 
+struct dma_buf *dma_buf_ref_unless_zero(struct dma_buf *b)
+{
+    uint32_t old;
+    if (!b)
+        return NULL;
+    do {
+        old = b->refs;
+        if (old == 0)
+            return NULL;
+    } while (arch_atomic_cmpxchg((volatile unsigned int *)&b->refs, old, old + 1u) != old);
+    return b;
+}
+
 /** Release completion watches and exporter storage after the last holder. */
 void dma_buf_put(struct dma_buf *b)
 {

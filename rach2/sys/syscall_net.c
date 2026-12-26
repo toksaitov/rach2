@@ -27,6 +27,7 @@
 #include "lib/ksignal.h"
 #include "fs/fd.h"
 #include "fs/file.h"
+#include "fs/fasync.h"
 #include "fs/fowner.h"
 #include "ipc/pipe.h"
 #include "io/poll.h"
@@ -6422,6 +6423,17 @@ static int recv_finds_empty(int call, const unsigned long *args, const fd_entry_
            user_span_ok(args[1], USER_RW_LEN(args[2]));
 }
 
+/** The result `rc` of the sub-call `call` on the socket `e`, returned as it is:
+ * a send that found no room has the owner of a socket with O_ASYNC told of the
+ * next (`fasync_no_room`). */
+static int32_t send_ended(int call, fd_entry_t *e, int32_t rc)
+{
+    if (e && rc == -EAGAIN && (call == SC_SEND || call == SC_SENDTO || call == SC_SENDMSG)) {
+        fasync_no_room(e);
+    }
+    return rc;
+}
+
 /**
  * Run socket sub-call `call` with its arguments `args`, for socketcall and
  * for the direct socket calls. A call on an AF_UNIX socket, or one that
@@ -6458,12 +6470,12 @@ int32_t socket_call(int call, unsigned long *args)
     e = (call != SC_SOCKET && current_proc) ? fd_get(current_proc->fds, (int)args[0])
                                             : (fd_entry_t *)0;
     if (e && e->type == FD_TYPE_UNIX) {
-        return socket_by_family(call, e, args, 1);
+        return send_ended(call, e, socket_by_family(call, e, args, 1));
     }
     if (recv_finds_empty(call, args, e)) {
         return -EAGAIN;
     }
-    return socket_by_family(call, e, args, 0);
+    return send_ended(call, e, socket_by_family(call, e, args, 0));
 }
 
 /** The body of the direct socket calls: the same sub-calls with their

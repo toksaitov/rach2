@@ -14,6 +14,7 @@
  * host-deps: rach2/sys/fs/ext2_check.c rach2/sys/fs/ext2_dir.c
  * host-deps: rach2/sys/fs/ext2_file.c rach2/sys/fs/ext2_acl.c
  * host-deps: rach2/sys/fs/ext2_fresh.c
+ * host-deps: rach2/sys/fs/ext2_seek.c
  * host-deps: rach2/sys/fs/ext2_admit.c rach2/sys/fs/ext2_inode.c
  * host-deps: rach2/sys/fs/ext2_map.c rach2/sys/fs/ext2_meta.c
  * host-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
@@ -22,6 +23,7 @@
  * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_one.c
  * host-deps: rach2/sys/fs/ext2_sync.c
  * host-deps: rach2/sys/fs/ext2_orphan.c rach2/sys/fs/crc32c.c
+ * host-deps: rach2/sys/fs/ext2_refused.c
  * host-deps: rach2/sys/fs/ext4_extents.c rach2/sys/fs/ext4_htree.c
  * host-deps: rach2/sys/fs/ext4_hash.c rach2/sys/fs/ext4_csum.c
  * host-deps: rach2/sys/fs/ext2.c rach2/sys/fs/bcache.c rach2/sys/fs/fatcommon.c
@@ -38,6 +40,7 @@
  * host-deps: tests/host/compat/dcache_none.c tests/host/compat/psi_none.c
  * host-deps: tests/host/compat/jbd2_abort_host.c
  * host-deps: tests/host/compat/filemap_none.c
+ * host-deps: tests/host/compat/filecache_none.c
  *
  * debugfs gives files attributes and ACLs in both places, two of them one
  * block together. The test keeps for each file what it has and in which place

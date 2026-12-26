@@ -39,7 +39,6 @@ rach2/kernel.c:process_command complexity 122 a dispatcher, one arm per command,
 rach2/kernel.c:process_command lines 408 a dispatcher, one arm per command, read as a table
 rach2/kernel.c:process_command nesting 6 a dispatcher, one arm per command, read as a table
 rach2/kernel.c:root_spec_matches complexity 31 a parser over an external format, one check per field in the format's order
-rach2/kernel.c:boot_stack params 7 the parameters are the parts of one new image's stack: its space, arguments, environment, image and auxiliary vector
 
 rach2/sys/arch/i686/systab.c:arch_syscall_init lines 342 a table, one entry per system call number
 
@@ -262,8 +261,7 @@ rach2/sys/usb/xhci.c:event_dispatch complexity 55 a dispatcher, one arm per comm
 rach2/sys/usb/xhci.c:event_dispatch lines 176 a dispatcher, one arm per command, read as a table
 rach2/sys/usb/xhci.c:ring_put params 9 the parameters are the fields of one command; a struct for them would be filled and unpacked once
 rach2/sys/usb/xhci.c:xhci_own nesting 5 a hardware sequence, the registers written in the order the datasheet requires
-rach2/sys/usb/xhci.c:submit complexity 31 a hardware sequence, the registers written in the order the datasheet requires
-rach2/sys/usb/xhci.c:submit lines 109 a hardware sequence, the registers written in the order the datasheet requires
+rach2/sys/usb/xhci.c:submit complexity 28 a hardware sequence, the registers written in the order the datasheet requires
 
 term/draw.c:draw_cb params 10 the parameters are those of libtsm's tsm_screen_draw_cb, which the library calls
 
@@ -830,7 +828,6 @@ utils/dhcpmsg.c:dhcp_parse lines 122 one procedure over a file format, in the or
 utils/dhcpmsg.c:dhcp_parse nesting 5 one procedure over a file format, in the order the format is read
 
 utils/growroot.c:main complexity 72 one procedure over a file format, in the order the format is read
-utils/growroot.c:main lines 110 one procedure over a file format, in the order the format is read
 
 utils/growset.c:main complexity 63 one procedure over a file format, in the order the format is read
 utils/growset.c:main lines 206 one procedure over a file format, in the order the format is read

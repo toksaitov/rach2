@@ -312,8 +312,11 @@ int elf_read_layout(elf_read_fn readfn, void *ctx, int interp, elf_layout_t *out
             if (rc != 0) {
                 return rc;
             }
-            if (out->interp[ph->p_filesz - 1] != '\0' || out->interp[0] != '/') {
+            if (out->interp[ph->p_filesz - 1] != '\0') {
                 return -ENOEXEC;
+            }
+            if (out->interp[0] == '\0') {
+                return -EACCES; /* Linux opens the working directory by it */
             }
         }
     }

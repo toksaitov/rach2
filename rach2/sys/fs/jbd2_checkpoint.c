@@ -46,15 +46,15 @@ void jbd2_wrote(void *arg, struct bbuf *b, uint32_t sectors, uint64_t version, i
 }
 
 /** Put into `to` the numbers of the first BATCH buffers whose blocks `tx` waits
- * for, but for those that a younger transaction keeps. Returns how many such
- * blocks there are in all. */
+ * for, but for those that a younger transaction keeps or is to log again.
+ * Returns how many such blocks there are in all. */
 static uint32_t batch_gather(struct jbd2 *j, const struct jbd2_tx *tx, uint64_t *to)
 {
     uint32_t flags = spin_lock_irqsave(&j->lock), n = 0;
     const struct jbd2_block *jb;
 
     for (jb = tx->places; jb; jb = jb->after) {
-        if (!jb->tx) {
+        if (!jb->tx && !jb->kept) {
             if (n < BATCH) {
                 to[n] = jb->b->blk;
             }
@@ -97,11 +97,11 @@ static uint32_t batch_once(uint64_t *v, uint32_t n)
 }
 
 /** Write the blocks of `tx` to their places, but for those that a younger
- * transaction keeps, a batch at a time in rising order. The transaction's
- * commit is on the medium, so no order binds them, and the disk has several at
- * once. Each batch leaves fewer, since only a commit gives a transaction more
- * of them; otherwise the cache and the journal disagree on what was written,
- * and the log must stay. */
+ * transaction keeps or is to log again, a batch at a time in rising order. The
+ * transaction's commit is on the medium, so no order binds them, and the disk
+ * has several at once. Each batch leaves fewer, since only a commit gives a
+ * transaction more of them; otherwise the cache and the journal disagree on
+ * what was written, and the log must stay. */
 static int tx_place(struct jbd2 *j, const struct jbd2_tx *tx)
 {
     uint64_t *blk = (uint64_t *)(void *)((struct jbd2_commit *)j->commit)->page;
@@ -136,20 +136,41 @@ static int tx_waits(struct jbd2 *j, const struct jbd2_tx *tx)
     return waits;
 }
 
+int jbd2_held_up(struct jbd2 *j)
+{
+    uint32_t flags = spin_lock_irqsave(&j->lock);
+    const struct jbd2_tx *tx = j->placing;
+    const struct jbd2_block *jb;
+    int held;
+
+    while (tx && tx->nplaces == 0) {
+        tx = tx->next;
+    }
+    for (jb = tx ? tx->places : 0; jb && jb->kept && !jb->tx; jb = jb->after) {
+    }
+    held = tx && !jb;
+    spin_unlock_irqrestore(&j->lock, flags);
+    return held;
+}
+
 /** Give back the records of transactions that wait for no block any more but
- * stand behind one that does: their part of the log is counted to that one. */
+ * stand behind one that does: their part of the log is counted to that one. The
+ * lock keeps out who walks the list beside the thread (`jbd2_kept`). */
 static void placing_join(struct jbd2 *j)
 {
     struct jbd2_commit *c = j->commit;
     struct jbd2_tx *tx = j->placing, *next;
+    uint32_t flags;
 
     while (tx && (next = tx->next) != 0) {
         if (tx_waits(j, next)) {
             tx = next;
             continue;
         }
+        flags = spin_lock_irqsave(&j->lock);
         tx->log_count += next->log_count;
         tx->next = next->next;
+        spin_unlock_irqrestore(&j->lock, flags);
         c->waiting--;
         jbd2_tx_drop(next);
     }

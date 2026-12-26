@@ -26,18 +26,6 @@ void psi_memstall_limit_leave(unsigned long *pflags)
     (void)pflags;
 }
 
-/** Mark a sleep inside a memory stall: nothing counted. */
-int psi_memsleep_enter(void)
-{
-    return 0;
-}
-
-/** End a sleep inside a memory stall. */
-void psi_memsleep_leave(int token)
-{
-    (void)token;
-}
-
 /** Mark a wait for a disk: nothing counted. */
 int psi_io_enter(void)
 {
@@ -50,10 +38,20 @@ void psi_io_leave(int token)
     (void)token;
 }
 
-/** No time stalled on memory. */
-uint32_t psi_mem_full_avg10(void)
+/** No unit to judge. */
+void psi_units_judge(void (*judge)(uint32_t unit, uint32_t full, struct psi_hold *hold, void *arg),
+                     void *arg)
 {
-    return 0;
+    (void)judge;
+    (void)arg;
+}
+
+/** Every thread is in the one unit. */
+int psi_unit_holds(uint32_t unit, const struct process *p)
+{
+    (void)unit;
+    (void)p;
+    return 1;
 }
 
 /** Nothing to follow. */

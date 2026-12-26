@@ -48,8 +48,14 @@ struct dma_buf {
  * resv is borrowed, or NULL for a reservation owned by the new buffer. */
 struct dma_buf *dma_buf_export(uint64_t size, const struct dma_buf_ops *ops, void *priv,
                                struct dma_resv *resv);
-/** Take a reference, accepting NULL. */
+/** Take a reference to buf, which the caller holds one to, accepting NULL. */
 struct dma_buf *dma_buf_ref(struct dma_buf *buf);
+/** Take a reference unless the last has gone, as Linux's
+ * get_dma_buf_unless_doomed (vmwgfx/ttm_object.c:472): buf, or NULL for NULL
+ * and for a buffer whose release is under way. For a caller that reaches buf
+ * through a pointer that holds none, under a lock that the exporter's release
+ * takes to clear that pointer, so that the record is still there to read. */
+struct dma_buf *dma_buf_ref_unless_zero(struct dma_buf *buf);
 /** Release a reference, accepting NULL. */
 void dma_buf_put(struct dma_buf *buf);
 /** Install a descriptor holding its own reference; flags is O_CLOEXEC or 0.

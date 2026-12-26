@@ -189,7 +189,9 @@ An attach waits until no thread of the target's process is inside
 .Xr execve 2 ,
 which chooses the IDs of the new image by the tracer the thread has: for
 a caller of its own without effective user ID 0, it ignores set-ID bits
-under such a tracer.
+under a tracer that was not privileged when it attached, or, with
+.Dv PTRACE_TRACEME ,
+when the caller was not, as on Linux.
 The caller's rights are then judged over the image the target runs.
 A signal ends the wait, and the call starts again after its handler.
 A thread of the caller's own process, a kernel thread and a thread already

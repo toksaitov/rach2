@@ -38,7 +38,10 @@ program's fdatasync of a file as old as the volume, a sync, or the write-back:
 git syncs nothing by itself, so a cut may lose the last commits, but at every
 cut `git fsck` must find each object the branch reaches and `git log` the
 commits from the first to the branch's, at a cut after each write too. The case
-`runtime` sets up a runtime four times as Steam's container does at each start:
+`tags` has git pack the branch before each commit and tag the commit, so that
+the names of both are new and nothing on the disk orders them behind their
+objects: there git has the configuration of our systems, which syncs both. The
+case `runtime` sets up a runtime four times as Steam's container does at each start:
 it removes the last copy, links 120 synced files into a new one, makes files
 and a directory there and removes them, and then removes names of the copy,
 renames them out of it, or removes the file's older name first, while another
@@ -111,11 +114,10 @@ the last flush lost in turn, and each volume a cut leaves that e2fsck -fn
 passes is then mounted, as the installed system mounts it, so that the kernel's
 check repairs it, and judged again. The cases whose names end in -1k or -2k
 run shorter loads of the same kinds on a volume with blocks of 1 or 2 KiB,
-which ext2 writes as on a mount with `sync`, each change on the medium before
-the next, since a buffer of its cache has several of their blocks. Each case
-has a shape of the machine and the volume (SHAPE): the guest's memory and
-processors, the disk's bus and queue, and the volume's features, size, blocks,
-groups and inodes.
+which the cache keeps in buffers of that size, so that ext2 orders their writes
+as it does those of 4 KiB. Each case has a shape of the machine and the volume
+(SHAPE): the guest's memory and processors, the disk's bus and queue, and the
+volume's features, size, blocks, groups and inodes.
 
 Each time the guest names a synced file, with its size and the digest of its
 bytes, and before it changes one or moves it to another name, which waits for
@@ -234,6 +236,8 @@ import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+# What the GNU root and the installed system give git as /etc/gitconfig.
+GITCONFIG = os.path.join(REPO, "vendor/gnu/etc/gitconfig")
 sys.dont_write_bytecode = True
 sys.path.insert(0, HERE)
 sys.path.insert(1, os.path.join(REPO, "tools/setup"))
@@ -305,6 +309,7 @@ CASES = {
     "places-flusher": ("cut.places=600 cut.flusher", {}, True),
     "closed": ("cut.closed=192", {"mib": 16}, True),
     "commits": ("cut.commits=12", {"mib": 16, "git": 32}, True),
+    "tags": ("cut.commits=12 cut.tags cut.shipped", {"mib": 16, "git": 32}, True),
     "runtime": ("cut.runtime=4", {"volume": "data"}, True),
     "again": ("cut.again=40", {"mib": 16}, "every"),
     "locks": ("cut.n=1000 cut.rounds=2 cut.every=50 cut.locks", {}, False),
@@ -322,8 +327,8 @@ CASES = {
                {"mib": 16, "memory": 96, "cpus": 4}, True),
     "renames-beside": ("cut.load=renames cut.rounds=4 cut.beside=2", {"mib": 16, "cpus": 4},
                        "every"),
-    # On blocks smaller than a buffer of the cache, where each change goes to
-    # the medium by itself: loads made shorter, since each has a flush.
+    # On blocks smaller than a page, which the cache keeps in buffers of their
+    # size: shorter loads, since the order is the one of the cases above.
     "ops-1k": (FEW_OPS, {"volume": "data", "share": 4, "block": 1024}, True),
     "ops-2k": (FEW_OPS, {"volume": "data", "share": 4, "block": 2048}, True),
     "closed-1k": ("cut.closed=48", {"mib": 16, "block": 1024}, True),
@@ -380,15 +385,18 @@ def hold_judge():
 
 def run(argv, **kw):
     """Run a tool of e2fsprogs with its output kept; raise Failed when it
-    fails."""
+    fails, or when e2fsck -fn says that the checksum of a group's descriptor is
+    wrong, after which it may still end with 0."""
     env = dict(os.environ, E2FSPROGS_FAKE_TIME="1700000000", LC_ALL="C",
                E2FSCK_CONFIG="/dev/null")
     p = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT, check=False, **kw)
+    said = p.stdout.decode("latin-1")
     if p.returncode != 0:
-        raise Failed("%s exits %d: %s" % (argv[0], p.returncode,
-                                           p.stdout.decode("latin-1").strip()[-300:]))
-    return p.stdout.decode("latin-1")
+        raise Failed("%s exits %d: %s" % (argv[0], p.returncode, said.strip()[-300:]))
+    if "descriptor checksums are invalid" in said:
+        raise Failed("%s: %s" % (argv[0], said.strip()[:300]))
+    return said
 
 
 def make_volume(work, path, shape):
@@ -415,14 +423,15 @@ def make_volume(work, path, shape):
 
 def make_git(path, mib):
     """Make at `path` a volume of `mib` MiB with the host's git, the
-    libraries it asks for and their loader, all in its root, for the load
-    `commits`."""
+    libraries it asks for, their loader and the configuration our systems give
+    git, all in its root, for the load `commits`."""
     git = shutil.which("git")
     if git is None:
         raise Failed("there is no git on this host")
     with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) as top:
         shutil.copyfile(git, os.path.join(top, "git"))
         os.chmod(os.path.join(top, "git"), 0o755)
+        shutil.copyfile(GITCONFIG, os.path.join(top, "gitconfig"))
         for name, lib in re.findall(r"^\s*(\S+)(?: => (\S+))? \(0x", run(["ldd", git]), re.M):
             if (lib or name).startswith("/"):
                 shutil.copyfile(lib or name, os.path.join(top, os.path.basename(name)))

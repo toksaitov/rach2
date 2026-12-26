@@ -1,4 +1,4 @@
-.Dd December 20, 2026
+.Dd December 26, 2026
 .Dt GIT 1
 .Os
 .Sh NAME
@@ -78,6 +78,20 @@ or
 .Pa /var ,
 where the sandbox has the root's files in place of the system's; then it
 starts in the home and says so on standard error.
+.Pp
+.Nm
+syncs each object it writes before the branch or tag that leads to it, so
+that a loss of power leaves no name without its commit:
+.Pa /etc/gitconfig
+sets
+.Cm core.fsync
+to
+.Ql committed ,
+where Git's own default syncs packs alone.
+That costs a sync for each object, seconds for thousands of files added
+at once.
+.Ql git -c core.fsync= add \&.
+adds them with Git's default.
 .Sh FILES
 .Bl -tag -width Ds
 .It Pa /run/rach2-gnu
@@ -85,7 +99,9 @@ the GNU root, as the installed system sees it
 .It Pa /usr/bin/git
 the program, in the root
 .It Pa /etc/gitconfig
-the root's settings for every user
+the root's settings for every user,
+.Cm core.fsync
+among them
 .It Pa ~/.gitconfig
 the user's settings, the credential helper among them
 .El

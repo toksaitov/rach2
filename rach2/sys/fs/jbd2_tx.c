@@ -173,6 +173,9 @@ static void block_place(struct jbd2_block *jb, struct jbd2_tx *tx)
     }
     tx->places = jb;
     tx->nplaces++;
+    if (jb->kept) {
+        tx->j->nkept++;
+    }
 }
 
 /** Let no checkpoint wait for `jb`. */
@@ -195,6 +198,9 @@ static void block_unplace(struct jbd2_block *jb)
     jb->after = jb->before = 0;
     jb->place_tx = 0;
     tx->nplaces--;
+    if (jb->kept) {
+        tx->j->nkept--;
+    }
 }
 
 /** Hand `jb` from the transaction that had it to the younger one that has
@@ -926,7 +932,8 @@ static struct jbd2_block *block_first(struct jbd2_tx *tx, int places, struct bbu
 }
 
 /* A block whose buffer cannot be had stays on the checkpoint's list, so that
- * the log keeps it for a replay. */
+ * the log keeps it for a replay, and so does one that the log has otherwise
+ * than its buffer (`kept`). */
 void jbd2_tx_done(struct jbd2_tx *tx)
 {
     struct jbd2 *j = tx->j;
@@ -941,7 +948,7 @@ void jbd2_tx_done(struct jbd2_tx *tx)
         int forgotten = jb->forgotten;
 
         if (block_end(tx, jb, 0) && !forgotten && b) {
-            uint64_t version = bcache_journal_let(b, at, bytes);
+            uint64_t version = jb->kept ? 0 : bcache_journal_let(b, at, bytes);
 
             flags = spin_lock_irqsave(&j->lock);
             jb->version = version;
@@ -963,6 +970,23 @@ void jbd2_tx_done(struct jbd2_tx *tx)
         j->committing = 0;
     }
     spin_unlock_irqrestore(&j->lock, flags);
+}
+
+int jbd2_kept(struct jbd2 *j, uint64_t *blk)
+{
+    uint32_t flags = spin_lock_irqsave(&j->lock);
+    const struct jbd2_block *jb = 0;
+    const struct jbd2_tx *tx;
+
+    for (tx = j->nkept ? j->placing : 0; tx && !jb; tx = tx->next) {
+        for (jb = tx->places; jb && (!jb->kept || jb->tx); jb = jb->after) {
+        }
+    }
+    if (jb) {
+        *blk = jb->blk;
+    }
+    spin_unlock_irqrestore(&j->lock, flags);
+    return jb != 0;
 }
 
 void jbd2_tx_placed(struct jbd2_block *jb)

@@ -562,9 +562,10 @@ static struct {
 } disk;
 
 /** Lend page `pgoff` of the file in memory. */
-static int disk_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys)
+static int disk_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys, uint32_t prot)
 {
     (void)f;
+    (void)prot;
     frame_ref(disk.page[pgoff]);
     *phys = disk.page[pgoff];
     return 0;

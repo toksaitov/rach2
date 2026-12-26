@@ -61,9 +61,9 @@ struct block_request;
 /* The device's `submit` takes a read whose request names the caller's page
  * frames (`frames`) in place of a buffer of its own, and gives the
  * controller their physical addresses, so that the transfer lands in the
- * caller's pages with no copy: an AHCI disk that reaches every frame and an
- * NVMe namespace, on their interrupts. `block_read_frames` reads any other
- * device through a buffer. */
+ * caller's pages with no copy: an AHCI disk that reaches every frame, an NVMe
+ * namespace and a virtio disk, on their interrupts, and a USB disk.
+ * `block_read_frames` reads any other device through a buffer. */
 #define BLOCK_FRAMES        0x100u
 /* A file system on the device halted after an error (`bcache_halt_writes`):
  * the cache chooses none of its blocks for a write, for a sync, an eviction or
@@ -78,6 +78,10 @@ struct block_request;
  * commands. The request pool sends a volatile write to it in shorter pieces
  * while it has reads (request.c, `volatile_most`). */
 #define BLOCK_ONE_AT_A_TIME 0x800u
+/* The disk turns, or does not say that it has no platters, so that a request
+ * away from the last one costs its head a way: Linux's BLK_FEAT_ROTATIONAL. A
+ * window read ahead is longer there (`block_ahead_sectors`). */
+#define BLOCK_ROTATES       0x1000u
 
 /**
  * A sector-addressed storage device behind a small table of functions.
@@ -106,7 +110,14 @@ struct block_device {
     uint32_t deadline_limit; /* periods in a row a request is waited for
                               * before it is given up; 0 means the default of
                               * four */
-    uint32_t max_sectors;    /* the most one request may move; 0 means a page */
+    /* What serves this device's requests one at a time from a queue of its
+     * own, and says when it sends each (`block_request_sent`): a USB stick,
+     * whose units share it. The periods of a request then begin when it is
+     * sent, as Linux's do at `blk_mq_start_request`, and none of them passes
+     * while another of the same sender is out and still waited for. NULL
+     * where they begin when the request is taken. */
+    const void *sender;
+    uint32_t max_sectors; /* the most one request may move; 0 means a page */
     int (*read)(block_device_t *device, uint64_t lba, uint32_t count, void *buffer);
     int (*write)(block_device_t *device, uint64_t lba, uint32_t count, const void *buffer);
     /* Start one request and return; the device reports the end through
@@ -171,6 +182,13 @@ struct block_device {
      * USB stick any write, and no flush has reached the disk since. Set and
      * cleared by its driver. */
     volatile int unflushed;
+    /* How often the disk was found to have started again by itself, its power
+     * lost and back, with writes in its cache that no flush had put on the
+     * medium: they are gone, though it answered them. Counted by its driver.
+     * `restarts_told` is the count that whoever writes through this device, a
+     * disk or a view of one, was last told of (`block_restart_told`). */
+    volatile uint32_t restarts;
+    uint32_t restarts_told;
     /* The device stopped answering: every slot of the request pool it held
      * went through its deadline periods unanswered. Its waiters were
      * released with `EIO` and a new request is refused with `EIO`, until a
@@ -219,6 +237,10 @@ struct block_device {
     uint64_t writes_unflushed;
     uint64_t writes_flushed;
     uint64_t writes_lost;
+    /* How often the cache's block, BCACHE_BLOCK_BYTES, is halved on this
+     * device: 0, or 1 or 2 while a volume of smaller blocks is mounted
+     * (`bcache_set_block`). Under the cache's lock. */
+    uint32_t cache_halved;
     /* The buffers that a write of the cache's holds, from before its request
      * until after the answer, under the cache's lock too. An older image of a
      * block that a write had when the device went is counted here alone. */
@@ -238,6 +260,23 @@ struct block_device {
     void *journal_arg;
     block_device_t *journal_next;
     uint32_t journal_largest;
+    /* What the buffer cache asks when the disk refuses a file's data, or NULL
+     * for a file system for which that is the volume's failure
+     * (`bcache_refusals`); what takes the names of such data out of a copy of a
+     * block, with a page for the copy and whether a write has it; their
+     * argument; the buffers with data refused, and how many; the count of
+     * refusals; and the requests refused in a row, with `stats.writes` at the
+     * last. */
+    int (*refusal)(void *arg);
+    int (*names)(void *arg, uint64_t blk, int level, uint8_t *data);
+    uint8_t *names_page;
+    int names_busy;
+    void *refusal_arg;
+    struct bbuf *refused;
+    uint32_t nrefused;
+    uint64_t refusals;
+    uint32_t refused_row;
+    uint32_t refused_at;
 };
 
 /**
@@ -304,6 +343,16 @@ static __inline__ int block_flush_skips(const block_device_t *device)
  * may lose `BLOCK_FAULT_SAFE` when it goes over to its interrupts.
  */
 uint32_t block_flags(block_device_t *device);
+
+/**
+ * Tell whoever writes through `device`, a disk or a partition view of one, of
+ * the disk's restarts (`restarts`): `-EIO` when there was one since this was
+ * last asked of `device`, and 0 otherwise. The driver's own error reaches one
+ * caller, and the disk may have two file systems on it: each view's next flush,
+ * or write that stands for one, fails once by this, as each file open in Linux
+ * is told once of a write-back that failed (lib/errseq.c).
+ */
+int block_restart_told(block_device_t *device);
 
 /**
  * How many devices are under `device`, following its backing chain.
@@ -524,6 +573,7 @@ struct block_request {
     uint32_t deadline;   /* tick at which the next period ends */
     uint32_t taken_tick; /* the deadlines' clock when it was taken */
     uint32_t overdue;    /* periods passed unanswered */
+    int unsent;          /* its device's `sender` has yet to send it */
     uint32_t periods;    /* as many, but counted on after a reset of its device
                           * and once it is given up on */
     int late;            /* a period passed, and the device is yet to be told */
@@ -587,6 +637,17 @@ struct block_request {
  * `BLOCK_REQ_MAX_SECTORS`, or a page's worth when that is 0. */
 uint32_t block_max_sectors(block_device_t *device);
 
+/* The sectors a window read ahead takes on a disk that names nothing better,
+ * 128 KiB: Linux's VM_READAHEAD_PAGES (include/linux/pagemap.h:1375). */
+#define BLOCK_AHEAD_SECTORS 256u
+
+/** The sectors a window read ahead takes on `device`, as Linux's
+ * `blk_apply_bdi_limits` chooses them (block/blk-settings.c:63-86):
+ * BLOCK_AHEAD_SECTORS, or on a disk that turns (BLOCK_ROTATES) twice the most
+ * that one request moves, when that is more. No driver here learns the size a
+ * disk names as its best, which Linux takes twice of on any disk. */
+uint32_t block_ahead_sectors(block_device_t *device);
+
 /**
  * Transfer `count` whole sectors, sleeping the caller when the device does.
  *
@@ -599,7 +660,8 @@ uint32_t block_max_sectors(block_device_t *device);
  * when as many requests are live as the limit allows or the device holds
  * its share,
  * and sleeps between `submit` and the completion or the end of the device's
- * deadline periods, the first of which starts when the request is taken.
+ * deadline periods, the first of which starts when the request is taken, or
+ * when a device with a `sender` sends it.
  * Returns 0 or a negative errno; a request unanswered through its periods
  * is `-EIO` with the request quarantined, and so is a stalled device. So is a
  * write that shares a sector with one given up on that the device still has,
@@ -685,7 +747,9 @@ void block_settle(block_device_t *device, uint64_t lba, uint64_t count);
  * only. The flush goes to the device a partition view stands on. A device
  * with no `flush` has nothing of its own to flush, and a write-through disk
  * with no write answered unflushed has nothing to put out; either answers 0
- * at once. A stick's flush is `SYNCHRONIZE CACHE` and a disk's `FLUSH CACHE
+ * at once. After a restart in which the disk lost writes it had answered, the
+ * first flush through each view of it ends with `-EIO` (`block_restart_told`).
+ * A stick's flush is `SYNCHRONIZE CACHE` and a disk's `FLUSH CACHE
  * EXT`; the mounts call this after the buffer cache has written back, at an
  * unmount, a sync and an fsync, because a volume whole on the wire is not
  * yet whole on the medium, and the cache calls it at the end of a sync that
@@ -758,13 +822,24 @@ void block_request_complete(struct block_request *request, uint32_t generation, 
 void block_request_lost(struct block_request *request, uint32_t generation);
 
 /**
- * How many requests are still the device's: in flight, or quarantined with
- * a page the device may yet write into.
+ * How many requests are still the device's: in flight, quarantined with
+ * a page the device may yet write into, or answered to a caller that did not
+ * wait and whose completion, which counts the read on the device, still runs.
  *
  * A device whose driver has gone cannot be freed while either exists, since
  * a late completion names the request and the request names the device.
  */
 int block_device_holds(block_device_t *device);
+
+/**
+ * Begin the deadline periods of `request` now: the driver of a device with a
+ * `sender` calls it just before it sends the request's first command, from any
+ * context, with locks of its own held or none. A driver that bounds the tries
+ * of a request itself calls it for each command, so that every one has all the
+ * periods; where it calls nothing for a command sent again, as the USB stick's,
+ * the tries share them.
+ */
+void block_request_sent(struct block_request *request);
 
 /** Advance the request deadlines; the timer calls it once per tick. */
 void block_request_tick(void);

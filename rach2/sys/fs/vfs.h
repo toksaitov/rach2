@@ -157,6 +157,11 @@ struct vfs_stat {
     int64_t mtime_nsec;
     int64_t ctime_sec;
     int64_t ctime_nsec;
+    /* When the file was made, on a type that keeps it: one that does not leaves
+     * the three as they are, so whoever reads them clears them first. */
+    int64_t btime_sec;
+    int64_t btime_nsec;
+    uint32_t btime_known;
     uint64_t blocks;
     uint32_t blocks_known;
     uint32_t flags;            /* the inode flags of FS_IOC_GETFLAGS */
@@ -609,6 +614,28 @@ struct vfs_ops {
      * knows, at which the caller writes. NULL for a type with no other. */
     int32_t (*append)(struct vfs_mount *mnt, void *handle, const struct kernel_iovec *iov,
                       int count, uint64_t *end);
+    /* The first byte at or after `from` of the regular file open as `handle`
+     * that is data, or with `hole` that lies in a hole, into `*at`, for
+     * lseek(2) with SEEK_DATA and SEEK_HOLE. A hole is what the type knows to
+     * read as zeros without a block of its own, and the end of the file is one;
+     * a byte the type is not sure of is data, since a copy leaves out what it
+     * is told is a hole. 0; -ENXIO when `from` is at or past the end, or no
+     * data follows; or the error of reading the map. Called with no lock of the
+     * file, after what mappings stored in it went to the type
+     * (`vfs_seek_extent`), and may sleep. NULL for a type that keeps no map of
+     * its holes, whose files are data to their ends. */
+    int (*seek_extent)(struct vfs_mount *mnt, void *handle, int hole, uint64_t from, uint64_t *at);
+    /* Give the device what the cache has dirty of the file open as `handle`,
+     * for sync_file_range(2), and wait for its answers, with no commit of a
+     * journal and no flush of the disk's cache, so that a stop may still take
+     * it back. 0, or -errno. NULL for a type with no such step, whose
+     * `fdatasync` or `fsync` then does more. */
+    int (*write_data)(struct vfs_mount *mnt, void *handle);
+    /* The inode number `node` has, from memory, into `*ino`, for a type whose
+     * `getattr` may ask a program that serves the mount: the one it gave last.
+     * 0, or -1 before it gave one. Takes no lock and does not sleep. NULL for
+     * any other type (`vfs_node_ino`). */
+    int (*known_ino)(const void *node, uint64_t *ino);
 };
 
 /* `lookup_name`'s answer for a node whose name the name cache may not keep. */
@@ -936,10 +963,11 @@ struct vfs_mount {
     uint64_t aged;
     /* On the base mount, the sessions whose programs have put files here that
      * the medium may lack, each the bit of its number modulo 32, and of them
-     * those since the last write for a removal on another volume began; and
-     * whether such a write is under way (`vfs_given_write`): under
-     * `given_lock` (vfs.c). */
-    uint32_t given_by, given_new;
+     * those since the last write for a removal on another volume began; those
+     * that a removal is to tell of a file here that lost bytes
+     * (`vfs_ino_err_set`); and whether such a write is under way
+     * (`vfs_given_write`): under `given_lock` (vfs.c). */
+    uint32_t given_by, given_new, given_lost;
     int giving;
     int claim; /* the devfs claim on the source's sectors, or -1 */
     /* The source string mount(2) was given, for /proc/mounts: a string of
@@ -1073,6 +1101,10 @@ struct vfs_ref {
  * it (`vfs_synth_vpath`); any other gets none, but may get a file of a mount
  * below them. */
 #define VFS_WALK_TABLES   0x1000
+/* With VFS_WALK_NOFOLLOW, the entry the caller asked for is kept for a link at
+ * the end of the path too: for a change of the link itself, which inotify tells
+ * its directory of. */
+#define VFS_WALK_LINK     0x2000
 
 /** Whether the relative path `path` has no name in it, only "." and slashes,
  * and so names the directory it starts from. */
@@ -1539,6 +1571,14 @@ struct vfs_mount *vfs_root_mount(void);
  * leave memory. May sleep; the caller holds no spinlock and no namespace
  * lock. */
 void vfs_root_forget_names(void);
+
+/** Whether the inode number of a file of `m` changes while the file is there,
+ * of which its driver tells inotify each time (`inotify_renumber`): on FAT32
+ * and exFAT it is the file's place in a directory, which a rename and a removal
+ * change, on a KRFFS volume the node's place, which a write that grows the file
+ * changes too, and on the boot root it is made from the directory and the name,
+ * which a rename changes. A directory's number stays but on a KRFFS volume. */
+int vfs_numbers_move(const struct vfs_mount *m);
 
 /** Add `delta` to the count of inotify watches on the base mount `m`
  * (`inotify_watched`), whose record the table holds. Takes
@@ -2395,6 +2435,8 @@ void vfs_sb_err_set(struct vfs_mount *mnt, int rc);
  * another file of the file system hears nothing of it. When the heap has
  * no room for the file's sequence, the file system's `wb_err` takes the
  * error instead. A positive `rc` or one past the errno bits records EIO.
+ * The next removal on another volume by each session that gave this one files
+ * fails too, since the file may be a copy of what it removes (`vfs_given`).
  * Not for interrupt context, since it may allocate the file's sequence.
  */
 void vfs_ino_err_set(struct vfs_mount *mnt, uint64_t ino, int rc);
@@ -2492,11 +2534,12 @@ int vfs_sync_all(const struct vfs_mount *asked);
  * cache record it. */
 void vfs_writeback_all(uint64_t before, uint64_t since);
 
-/** Note that the calling program has just named or closed a file on the base
- * mount `mnt` that the medium may lack: a removal on another volume by a
- * program of the same session then waits for it (`vfs_given_write`). Called
- * once the file system would find the file for its `give`. */
-void vfs_given(struct vfs_mount *mnt);
+/** Note that the calling program has just named or closed the file `ino` on the
+ * base mount `mnt`, which the medium may lack: a removal on another volume by a
+ * program of the same session then waits for it (`vfs_given_write`), and fails
+ * when the file has lost bytes (`vfs_ino_err_set`). Called once the file system
+ * would find the file for its `give`. */
+void vfs_given(struct vfs_mount *mnt, uint64_t ino);
 
 /** Whether the removal of a name of `node` from the directory `dir` of `mnt`,
  * both locked where the type locks them, is to wait for `vfs_given_write`: it
@@ -2512,7 +2555,8 @@ int vfs_removal_waits(struct vfs_mount *mnt, void *dir, void *node, const char *
  * and a removal, is on one of the two after a power cut. A mount whose unmount
  * has not decided is entered, and one whose unmount writes is waited for. The
  * caller holds no lock of a file system. 0, or the first error, which each
- * volume gives once: the caller then leaves the file.
+ * volume gives once: the caller then leaves the file. A volume that wrote all
+ * but lost bytes of a file that may be one of them is -EIO too.
  */
 int vfs_given_write(const struct vfs_mount *mnt);
 
@@ -2634,6 +2678,11 @@ int vfs_fsync(struct vfs_mount *mnt, void *handle, uint32_t *seen);
 /** `vfs_fsync` by the type's fdatasync, or by its fsync for a type without
  * one. 0 or a negative errno. */
 int vfs_fdatasync(struct vfs_mount *mnt, void *handle, uint32_t *seen);
+/** The type's `write_data`, or for a type without one its fdatasync or fsync,
+ * or a write of the device's dirty buffers. No cursor of a description moves,
+ * so a failure that is recorded is still told by the next fsync. 0 or a
+ * negative errno. */
+int vfs_write_data(struct vfs_mount *mnt, void *handle);
 /** Whether a write to the file of `mnt` open as `handle` is to a mount with
  * `sync`, and so ends with the file's fdatasync: `mnt`, or for a file of an
  * overlay the mount of the file behind it (`overlay_behind`), on the upper
@@ -2644,6 +2693,12 @@ int vfs_write_syncs(const struct vfs_mount *mnt, void *handle);
  * device has gone, -EIO for any node but the mount's root, which the type
  * holds in memory. May sleep. */
 int vfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st);
+
+/** The inode number of `node` of `mnt`, which the caller holds, into `*ino`:
+ * `getattr`'s, but with no request to a program that serves the mount, whose
+ * last word for it is the answer (`known_ino`). 0, or a negative number for one
+ * that is not known. May sleep. */
+int vfs_node_ino(struct vfs_mount *mnt, void *node, uint64_t *ino);
 /** The type's setattr of the fields `what` gives: 0, -EBUSY for a size change
  * of a file that backs a loop device, whose length is the device's, -EROFS for
  * a type without `setattr`, -EPERM for a change other than of the flags to an
@@ -2651,6 +2706,9 @@ int vfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st);
  * the file's own inotify watches; the caller, which knows the name, tells its
  * directory's. */
 int vfs_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st);
+/** `vfs_setattr` with nobody told: for a caller that knows the entry, and tells
+ * the directory's watches first and then the file's own, as Linux does. */
+int vfs_setattr_untold(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st);
 /** The inotify events of a setattr of `what`, by Linux's `fsnotify_change`:
  * the size and the modification time alone are a change of the data, and
  * both times together are utime's change of the attributes; 0 for none. */
@@ -2721,21 +2779,41 @@ void vfs_uncache(struct vfs_mount *mnt, void *handle, uint64_t offset, uint64_t 
  * there; `offset` for a gone mount and a type without `data_at`, whose
  * every byte counts as held. */
 uint64_t vfs_data_at(struct vfs_mount *mnt, void *handle, uint64_t offset, uint64_t end);
+/** The first byte at or after `from` of the regular file `ofd` is open on that
+ * is data, or with `hole` that lies in a hole, into `*at`, by the type's
+ * `seek_extent` (vfs_seek.c). A file of a type without one, or whose mapped
+ * pages cannot be written to it first, is data to its end, which is a hole. 0,
+ * -ENXIO for a `from` at or past the end or with no data behind it, or an error
+ * of the type's. The caller holds the description and no lock of the file. May
+ * sleep. */
+int vfs_seek_extent(const struct open_file *ofd, int hole, uint64_t from, uint64_t *at);
 /** The type's unlink of `name` in `dir`: 0, -EROFS for a type without
  * `unlink`, -EPERM when the directory or the file is immutable or
  * append-only, or the type's error. A file that backs a loop device loses
  * its name and the attachment's open keeps the node, as Linux's loop device
  * keeps the inode. If `missing` is set, the
  * caller has already found that the name is absent and still holds the
- * directory's node lock. */
-int vfs_unlink_name(struct vfs_mount *mnt, void *dir, const char *name, int missing);
+ * directory's node lock. `child` is the caller's lock and hold on the file
+ * (`vfs_child_lock`), or NULL without one: while a watch is on the file system
+ * they are let go here, so that the watches of a file nobody else holds end
+ * before those of the directory hear of the removal, as on Linux. */
+int vfs_unlink_name(struct vfs_mount *mnt, void *dir, const char *name, int missing,
+                    struct vfs_ref *child);
 /** The type's mkdir of `name` in `dir`: 0, -EROFS for a type without
  * `mkdir`, or the type's error. */
 int vfs_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode);
 /** The type's rmdir of `name` in `dir`: 0, -EROFS for a type without
  * `rmdir`, -EPERM when the directory or the one removed is immutable or
- * append-only, or the type's error. */
-int vfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name);
+ * append-only, or the type's error. `child` is `vfs_unlink_name`'s. */
+int vfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name, struct vfs_ref *child);
+/** End the watches of the file `node`, which the caller holds, if it has no
+ * link left and descriptions hold it by other removed names but none by `name`,
+ * the one just let go of, or NULL for one that nothing held: Linux ends a
+ * file's watches with the first of its names to go once the last link has
+ * (`dentry_unlink_inode`, fs/dcache.c), though the file is open by another. A
+ * file with one name keeps its watches to its last hold (`inotify_gone`). The
+ * caller asks only while a watch is on the file system. It may sleep. */
+void vfs_name_unused(struct vfs_mount *mnt, void *node, const struct vfs_name *name);
 /**
  * The type's rename of `oldname` in `opar` to `newname` in `npar`: 0,
  * -EROFS for a type without `rename`, -EPERM by Linux's rules for the
@@ -2815,13 +2893,20 @@ int vfs_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t cap);
 /**
  * The directory the directory `node` of `mnt`, which the caller holds, is in,
  * its inode number into `*dir_ino`, and the name it has there, into `leaf` of
- * VFS_NAME_MAX + 1 bytes, as the name cache has them (`dcache_parent_of`), or
- * the type's own tree on a tmpfs, as Linux reads a dentry's `d_parent` and
- * `d_name`: 0; 1 for a directory that is in none, the root of the file system
- * or a removed one of a tmpfs; or -1 when the cache has no such name, on a type
- * that keeps none there among others. May sleep.
+ * VFS_NAME_MAX + 1 bytes, as Linux reads a dentry's `d_parent` and `d_name`: as
+ * the name cache has them (`dcache_parent_of`), or the type itself, on a tmpfs
+ * and for a name that the cache does not have. For a device of /dev or of a
+ * devpts, by the name it was found by, which no rename changes there. 0; 1 for
+ * a directory that is in none, the root of the file system or a removed one; or
+ * -1 when the name cannot be had. May sleep.
  */
-int vfs_dir_entry(struct vfs_mount *mnt, const void *node, uint64_t *dir_ino, char *leaf);
+int vfs_dir_entry(struct vfs_mount *mnt, void *node, uint64_t *dir_ino, char *leaf);
+
+/** A record (name.h) of the entry `vfs_dir_entry` finds, into `*out`: 0; what
+ * that answers; -EAGAIN beside a change of the entry, of which the record might
+ * not be told as it should; or -1 without memory. NULL in `*out` but for 0. May
+ * sleep. */
+int vfs_dir_name(struct vfs_mount *mnt, void *node, struct vfs_name **out);
 
 /**
  * The path of the caller's root from the root of the mount table, into `out` of
@@ -2915,5 +3000,7 @@ int vfs_may_access(struct vfs_mount *mnt, void *node, const struct vfs_stat *st,
  * Unsupported types list empty and return -EOPNOTSUPP otherwise. Enforces
  * read-only and inode flags. */
 int vfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg);
+/** `vfs_xattr` with nobody told, as `vfs_setattr_untold`. */
+int vfs_xattr_untold(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg);
 
 #endif /* _VFS_H_ */

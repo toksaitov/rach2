@@ -36,6 +36,12 @@ in the open file description, as
 does with
 .Dv F_SETFL ,
 and zero clears it.
+.Dv FIOASYNC
+does the same for
+.Dv O_ASYNC ,
+but setting it is
+.Er ENOTTY
+for an object that sends no signal for it.
 They also accept
 .Dv FIOCLEX ,
 which sets the descriptor's close-on-exec flag, and
@@ -53,10 +59,6 @@ returns the inode size less the file position as an int, and
 returns zero allocated bytes as a 64-bit integer.
 .Dv FIGETBSZ
 returns the page size.
-.Dv FIOASYNC
-can clear async mode.
-Setting it returns
-.Er ENOTTY .
 .Dv FS_IOC_FIEMAP
 returns
 .Er EOPNOTSUPP .
@@ -566,12 +568,21 @@ A count larger than 4294967295 is refused.
 .It Dv BLKSSZGET , BLKPBSZGET
 Requests 0x1268 and 0x127b write the logical and the physical sector
 size, 512, as an int.
-.It Dv BLKROGET , BLKRAGET , BLKBSZGET
-Requests 0x125e, 0x1263 and 0x80041270 (0x80081270 from a 64-bit header)
-write, as an int, 1 for a loop device attached read-only and 0 otherwise,
-a read-ahead of 256 sectors, and a block size of 4096, which
+.It Dv BLKROGET , BLKRAGET , BLKFRAGET , BLKBSZGET
+Request 0x125e writes, as an int, 1 for a loop device attached read-only
+and 0 otherwise.
+Requests 0x1263 and 0x1265 write, as a long, the sectors that a file on the
+disk has read ahead, 256 or, on a disk that turns, twice what one request
+moves
+.Pq Pa read_ahead_kb No in Xr sysfs 5 ,
+and are
+.Er EINVAL
+for a null
+.Fa arg .
+Request 0x80041270 (0x80081270 from a 64-bit header) writes, as an int, a
+block size of 4096.
 .Ic blockdev
-reports.
+reports them.
 .It Dv BLKRRPART
 Request 0x125f rereads the partition table on a whole-disk node.
 A partition node does not accept it.

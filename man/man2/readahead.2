@@ -40,12 +40,16 @@ of 0:
 .Bl -tag -width "POSIX_FADV_SEQUENTIAL"
 .It Dv POSIX_FADV_NORMAL
 Reads of the descriptor are read ahead in windows of normally at most
-128 KiB.
+128 KiB, and on a disk that turns of at most twice what one request to it
+moves, 2 MiB for most
+.Pq Pa read_ahead_kb No in Xr sysfs 5 ,
+but there of no more than a sixteenth of the memory that is free or the page
+cache's.
 .It Dv POSIX_FADV_RANDOM
 A read that misses the page cache reads the pages it asks for and no
 more.
 .It Dv POSIX_FADV_SEQUENTIAL
-Windows of normally at most 256 KiB, and no
+Windows of twice that, and no
 .Dv POSIX_FADV_RANDOM .
 .It Dv POSIX_FADV_WILLNEED
 The range's pages are read into the page cache without waiting, at most

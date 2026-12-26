@@ -185,6 +185,11 @@ uint8_t *volume_make(int block, const char *features, int file, int mib);
 /** The CRC-32C of `len` bytes at `p` from `crc`, a bit at a time. */
 uint32_t slow_crc(uint32_t crc, const uint8_t *p, uint32_t len);
 
+/** The checksum that Linux's `ext4_group_desc_csum` gives the descriptor `gd`
+ * of `bytes` bytes, group `g`'s of the volume `v` with `uninit_bg` and without
+ * `metadata_csum`: a CRC-16, taken a bit at a time. */
+uint32_t slow_desc_crc16(const uint8_t *v, uint32_t g, const uint8_t *gd, uint32_t bytes);
+
 /* The mount, its driver's part, and the journal, whose address alone counts:
  * a row gives it to the mount or takes it away with `ext2_journal_model`. */
 extern struct vfs_mount mnt;

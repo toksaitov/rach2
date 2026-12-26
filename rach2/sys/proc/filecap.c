@@ -125,7 +125,7 @@ int filecap_kill(struct vfs_mount *mnt, void *node)
     k_memset(&arg, 0, sizeof(arg));
     arg.op = VFS_XATTR_GET;
     arg.name = FILECAP_NAME;
-    if (vfs_xattr(mnt, node, &arg) < 0) {
+    if (vfs_xattr_untold(mnt, node, &arg) < 0) {
         return 0;
     }
     arg.op = VFS_XATTR_REMOVE;

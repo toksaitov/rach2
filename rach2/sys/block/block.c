@@ -67,12 +67,31 @@ static int block_partition_write_cached(block_device_t *device, uint64_t lba, ui
                                             buffer);
 }
 
-/** The view's `flush_now`: the backing device's. */
+int block_restart_told(block_device_t *device)
+{
+    block_device_t *disk = device;
+    uint32_t restarts;
+
+    while (disk->read == block_partition_read) {
+        disk = ((block_partition_t *)disk)->backing;
+    }
+    restarts = disk->restarts;
+    if (device->restarts_told == restarts) {
+        return 0;
+    }
+    device->restarts_told = restarts;
+    return -EIO;
+}
+
+/** The view's `flush_now`: the backing device's, and `-EIO` too for a restart
+ * of the disk that this view was not told of. */
 static int block_partition_flush_now(block_device_t *device)
 {
     block_partition_t *partition = (block_partition_t *)device;
+    int rc = partition->backing->flush_now(partition->backing);
+    int told = block_restart_told(device);
 
-    return partition->backing->flush_now(partition->backing);
+    return rc != 0 ? rc : told;
 }
 
 /** Pass a sleeping request to the backing device with the view's offset
@@ -109,6 +128,15 @@ uint32_t block_max_sectors(block_device_t *device)
     }
     return device->max_sectors > BLOCK_REQ_MAX_SECTORS ? BLOCK_REQ_MAX_SECTORS
                                                        : device->max_sectors;
+}
+
+uint32_t block_ahead_sectors(block_device_t *device)
+{
+    uint32_t twice = 2u * block_max_sectors(device);
+
+    return (block_flags(device) & BLOCK_ROTATES) && twice > BLOCK_AHEAD_SECTORS
+               ? twice
+               : BLOCK_AHEAD_SECTORS;
 }
 
 /** Pass a flush to the backing device; installed only when it has one. */
@@ -148,6 +176,7 @@ void block_partition_init(block_partition_t *partition, block_device_t *backing,
     partition->device.write_cached = backing->write_cached ? block_partition_write_cached : 0;
     partition->device.flush_now = backing->flush_now ? block_partition_flush_now : 0;
     partition->device.drvdata = partition;
+    (void)block_restart_told(&partition->device); /* none before the view is its */
 }
 
 int block_ready(void)

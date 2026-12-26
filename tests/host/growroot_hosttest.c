@@ -7,9 +7,10 @@
  * The source is included with its system calls replaced. Device calls are
  * answered from memory and the /proc files from temporary host streams. The
  * table reread fails with EBUSY, stopping the run after the write, or
- * succeeds and publishes the new size. A measured run forks real children,
- * and the replacement `execve` changes counters shared with the parent for
- * each tool it stands for, apart from the calls that measure them.
+ * succeeds and publishes the new size. A run that gets past the table forks
+ * real children, and the replacement `execve` changes counters shared with
+ * the parent for each tool it stands for, apart from the calls that measure
+ * them, and writes the log of problems that the first check is to have.
  */
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
@@ -25,7 +26,11 @@
 
 static unsigned char initial[512], current[512], written[512];
 static int read_fault, writer_reads, writes, rereads, failures, opens;
-static int complete; /* nonzero: the reread succeeds and the run completes */
+static int complete;         /* nonzero: the reread succeeds and the run completes */
+static int filled;           /* nonzero: the entry has its last size before the run */
+static const char *problems; /* what the first check logs, or NULL */
+static int check_status;     /* and its exit status */
+static const char *repair;   /* the argument the second check must have */
 static pid_t parent_pid;
 
 /* The machine's counters, in a mapping the forked children share. */
@@ -62,7 +67,8 @@ static FILE *fake_fopen(const char *path, const char *mode)
                 "disk 0 ahci 0 131072 mbr fixture\n"
                 "part 0 1 2048 %u mbr:83\n"
                 "disk-commands %llu\ndisk-flushes %llu\n",
-                complete && rereads ? 129024u : 16384u, meter->commands, meter->flushes);
+                filled || (complete && rereads) ? 129024u : 16384u, meter->commands,
+                meter->flushes);
     } else {
         CHECK(0, "only the memory and disk inventories are opened");
     }
@@ -154,10 +160,13 @@ static int fake_ioctl(int fd, unsigned long request, ...)
     return -1;
 }
 
-/** Count releases of the three substituted descriptors. */
+/** Count releases of the three substituted descriptors, and close an end of
+ *  the pipe that the problems go through. */
 static int fake_close(int fd)
 {
-    CHECK(fd >= 10 && fd <= 12, "only substituted descriptors are closed");
+    if (fd < 10 || fd > 12) {
+        return close(fd);
+    }
     opens--;
     return 0;
 }
@@ -172,27 +181,61 @@ static int fake_clock_gettime(clockid_t id, struct timespec *t)
     return 0;
 }
 
+/** Say whether `args` are the words of `want`, both ended by NULL. */
+static int same_words(char *const args[], const char *const want[])
+{
+    int i;
+
+    for (i = 0; args[i] != NULL && want[i] != NULL; i++) {
+        if (strcmp(args[i], want[i]) != 0) {
+            return 0;
+        }
+    }
+    return args[i] == NULL && want[i] == NULL;
+}
+
 /**
- * Stand for a tool in a forked child: the first two calls must run
- * `e2fsck -fn` and then `e2fsck -fp` on the root, the third `resize2fs`.
- * Each charges its own commands, flushes and time to the shared counters
- * and exits 0; a call with other arguments, or from the parent, is counted
- * in `bad_args` and exits 125. The parent sees the counts only through the
- * shared mapping, once `waitpid` has collected the child.
+ * Say whether the check that writes nothing was started as growroot must start
+ * it, and write the row's `problems` to the log that its words name.
+ */
+static int readonly_check(const char *path, char *const args[])
+{
+    char text[64];
+    const char *const want[] = {"e2fsck", "-E", text, "-fn", "/dev/disk0p1", NULL};
+    int log = -1;
+
+    if (args[0] == NULL || args[1] == NULL || args[2] == NULL ||
+        sscanf(args[2], "problem_log=/proc/self/fd/%d", &log) != 1) {
+        return 0;
+    }
+    snprintf(text, sizeof(text), "problem_log=/proc/self/fd/%d", log);
+    return strcmp(path, "/sbin/e2fsck") == 0 && same_words(args, want) &&
+           (!problems || dprintf(log, "%s", problems) > 0);
+}
+
+/**
+ * Stand for a tool in a forked child: the first call must run `e2fsck -fn`
+ * on the root with a problem log in an open descriptor, the second e2fsck
+ * with `repair`, the third `resize2fs`. The first writes `problems` to its
+ * log and exits with `check_status`, the others exit 0. Each charges its own
+ * commands, flushes and time to the shared counters; a call with other
+ * arguments, or from the parent, is counted in `bad_args` and exits 125. The
+ * parent sees the counts only through the shared mapping, once `waitpid` has
+ * collected the child.
  */
 static int fake_execve(const char *path, char *const args[], char *const env[])
 {
+    const char *const mend[] = {"e2fsck", repair, "/dev/disk0p1", NULL};
+    const char *const grow[] = {"resize2fs", "/dev/disk0p1", NULL};
     int n = meter->tools;
     int ok = getpid() != parent_pid && env != NULL;
 
-    if (n < 2) {
-        ok = ok && strcmp(path, "/sbin/e2fsck") == 0 && strcmp(args[0], "e2fsck") == 0 &&
-             strcmp(args[1], n ? "-fp" : "-fn") == 0 && strcmp(args[2], "/dev/disk0p1") == 0 &&
-             args[3] == NULL;
+    if (n == 0) {
+        ok = ok && readonly_check(path, args);
+    } else if (n == 1) {
+        ok = ok && strcmp(path, "/sbin/e2fsck") == 0 && same_words(args, mend);
     } else {
-        ok = ok && n == 2 && strcmp(path, "/sbin/resize2fs") == 0 &&
-             strcmp(args[0], "resize2fs") == 0 && strcmp(args[1], "/dev/disk0p1") == 0 &&
-             args[2] == NULL;
+        ok = ok && n == 2 && strcmp(path, "/sbin/resize2fs") == 0 && same_words(args, grow);
     }
     if (!ok) {
         meter->bad_args++;
@@ -202,7 +245,7 @@ static int fake_execve(const char *path, char *const args[], char *const env[])
     meter->flushes += n == 0 ? 0 : n == 1 ? 2 : 3;
     meter->us += n == 0 ? 40000 : n == 1 ? 50000 : 60000;
     meter->tools++;
-    _exit(0);
+    _exit(n == 0 ? check_status : 0);
 }
 
 #define clock_gettime fake_clock_gettime
@@ -253,6 +296,9 @@ static void fixture(void)
     memcpy(current, initial, sizeof(current));
     memset(written, 0, sizeof(written));
     read_fault = writer_reads = writes = rereads = opens = complete = 0;
+    filled = check_status = 0;
+    problems = NULL;
+    repair = "-fp";
     memset(meter, 0, sizeof(*meter));
     meter->us = 1000000;
     meter->commands = 100;
@@ -338,6 +384,63 @@ static void measured_run(void)
     fclose(output);
 }
 
+/**
+ * Run growroot over the volume of a row: `again` says that the entry has its
+ * size already, `status` and `log` what the first check ends with and logs,
+ * and `second` the argument of the second check, or NULL when the run must
+ * stop with status 1 after the first. The table is written only on a first
+ * run.
+ */
+static void volume(const char *row, int again, int status, const char *log, const char *second)
+{
+    char *args[] = {"growroot", "MBRID=1,1", NULL};
+    int rc;
+
+    fixture();
+    complete = 1;
+    filled = again;
+    if (again) {
+        put32(initial + 446 + 12, 129024);
+        memcpy(current, initial, sizeof(current));
+    }
+    problems = log;
+    check_status = status;
+    repair = second ? second : "";
+    fflush(stdout);
+    rc = growroot_main(2, args);
+    CHECK(rc == (second ? 0 : 1) && meter->tools == (second ? 3 : 1) && meter->bad_args == 0, row);
+    CHECK(writes == !again && opens == 0, "only a first run writes the table");
+}
+
+/**
+ * Judge volumes by the problems e2fsck logs. The first log is that of a grow
+ * stopped inside resize2fs: the resize inode, pass 5 and the clock.
+ */
+static void volumes(void)
+{
+#define CUT                                                            \
+    "<problem_log time=\"1\">\n<header code=\"0x010000\"/>\n"          \
+    "<problem code=\"0x000030\" answer=\"0\" ino=\"7\"/>\n"            \
+    "<problem code=\"0x000031\" answer=\"0\"/>\n"                      \
+    "<problem code=\"0x01000e\" answer=\"0\" ino=\"7\" blk=\"99\"/>\n" \
+    "<problem code=\"0x05000d\" answer=\"0\" ino=\"3\" ino2=\"4\"/>\n"
+    static const char other[] =
+        CUT "<problem code=\"0x01000e\" answer=\"0\" ino=\"12\" ino2=\"7\"/>\n";
+    static const char name[] = CUT "<problem code=\"0x020004\" answer=\"0\" ino=\"7\"/>\n";
+    static const char clock[] = "<problem code=\"0x000032\" answer=\"0\"/>\n";
+
+    volume("what a cut grow leaves is mended by the next run", 1, 4, CUT, "-fy");
+    volume("so is a resize inode that the check passes with status 0", 1, 0, CUT, "-fy");
+    volume("a first run mends nothing", 0, 4, CUT, NULL);
+    volume("a wrong block of a file is refused", 1, 4, other, NULL);
+    volume("a wrong name is refused", 1, 4, name, NULL);
+    volume("a check that did not end is refused", 1, 12, CUT, NULL);
+    volume("a failure that logs nothing is refused", 1, 4, NULL, NULL);
+    volume("a sound volume is grown again without a repair", 1, 0, NULL, "-fp");
+    volume("a clock that is behind is no fault", 1, 0, clock, "-fp");
+#undef CUT
+}
+
 /** Put entry `n` of `t` over sectors `first` to `last`, used, or clear it
  *  when `last` is below `first`. */
 static void gpt_entry(struct gptdisk *t, int n, unsigned long long first, unsigned long long last)
@@ -386,8 +489,8 @@ static void gpt_bounds(void)
  * failed or short writer read; and a changed disk id, signature, partition
  * type, start or length, or a new or extended partition in the space to
  * grow into, each of which stops the run before the write. Then the rows of
- * `measured_run` and `gpt_bounds`. Returns 0 when every check passed, 1 when
- * one failed, and 2 when the shared counters cannot be made.
+ * `measured_run`, `volumes` and `gpt_bounds`. Returns 0 when every check
+ * passed, 1 when one failed, and 2 when the shared counters cannot be made.
  */
 int main(void)
 {
@@ -447,13 +550,14 @@ int main(void)
     put32(current + 462 + 12, 4096);
     refused("an extended partition in the grow space makes no write");
     measured_run();
+    volumes();
     gpt_bounds();
     munmap(meter, sizeof(*meter));
     fclose(shared);
     if (failures) {
         return 1;
     }
-    puts("growroot-test: result: ten table cases, three GUID table bounds and four measured "
-         "phases passed");
+    puts("growroot-test: result: ten table cases, nine volumes, three GUID table bounds and four "
+         "measured phases passed");
     return 0;
 }

@@ -17,7 +17,9 @@
  * asked to drop the page; an idle processor that kept the directory loaded is
  * not interrupted and has it marked stale, which its next switch to a thread of
  * the directory answers by loading it again; a processor in another directory
- * is left alone; and before the directory is freed, the idle processor that
+ * is left alone; a drop of every translation is asked for with no lock held,
+ * answered once for all who ask, and sent no second interrupt while an answer
+ * is outstanding; and before the directory is freed, the idle processor that
  * kept it is interrupted and gives it up for the kernel's. A stop asks every
  * other processor and waits a second for one that does not stop, then sends it
  * an NMI, which the real `smp_stop_nmi` takes, run as that processor; each
@@ -180,22 +182,32 @@ void platform_cpu_nmi(int cpu)
     }
 }
 
+static int ipi_locked;     /* `ipi_lock` was held as an interrupt was sent */
+static int late_ipi;       /* a processor whose interrupt is still to come, or 0 */
+static int loads[NR_CPUS]; /* the loads of its space, each a drop of all translations */
+/* The processor that asks for a drop during the next load, or 0, and the
+ * interrupts it has to send. */
+static int asks_in_load;
+static uint64_t asked_send;
+
 /** Count an interrupt sent to `cpu` and answer its requests at once: a
- * stop, when `takes_stop` says so, and a function to run, by the real
- * `smp_ipi` run there; a page to drop, and a directory to give up for
- * the kernel's, as `smp_service` would. When `goes_offline` says so, the
- * processor goes offline instead and answers nothing. */
+ * stop, when `takes_stop` says so, a function to run and a drop of every
+ * translation, by the real `smp_ipi` run there; a page to drop, and a
+ * directory to give up for the kernel's, as `smp_service` would. When
+ * `goes_offline` says so, the processor goes offline instead and answers
+ * nothing. */
 void platform_cpu_ipi(int cpu)
 {
     struct percpu *c = &cpu_table[cpu];
 
     ipis[cpu]++;
     relax_turns = 0;
+    ipi_locked |= ipi_lock.locked != 0;
     if (goes_offline[cpu]) {
         c->online = 0;
         return;
     }
-    if ((c->stop_request && takes_stop[cpu]) || c->call_fn) {
+    if ((c->stop_request && takes_stop[cpu]) || c->call_fn || c->tlb_asked != c->tlb_done) {
         run_as(cpu, interrupt);
         return;
     }
@@ -378,11 +390,16 @@ unsigned int arch_atomic_xchg(volatile unsigned int *p, unsigned int value)
  * fails the row instead of stalling the suite, which sets no time limit.
  * Linux's CSD lock debugging reports a call whose wait passes its bound in
  * the same way (`csd_lock_wait_toolong`, kernel/smp.c:229-312, 318-331).
+ * Before that, the interrupt that `late_ipi` holds back arrives.
  */
 void arch_relax(void)
 {
-    int c;
+    int c = late_ipi;
 
+    if (c != 0) {
+        late_ipi = 0;
+        platform_cpu_ipi(c);
+    }
     if (++relax_turns <= RELAX_BOUND) {
         return;
     }
@@ -392,6 +409,7 @@ void arch_relax(void)
             cpu_table[c].online = 0;
             cpu_table[c].call_fn = NULL;
             cpu_table[c].tlb_request = 0;
+            cpu_table[c].tlb_done = cpu_table[c].tlb_asked;
             cpu_table[c].barrier_request = 0;
             cpu_table[c].space_drop = NULL;
         }
@@ -416,10 +434,21 @@ uintptr_t arch_space_root(void)
     return 0;
 }
 
-/** Nothing: the host has no translation root. */
+/** Count the load, which drops every translation of the processor that runs,
+ * and have processor `asks_in_load` ask it for another meanwhile, once. */
 void arch_space_load(uintptr_t root)
 {
+    unsigned int was = host_cpu;
+    int asker = asks_in_load;
+
     (void)root;
+    loads[host_cpu]++;
+    if (asker != 0) {
+        asks_in_load = 0;
+        host_cpu = (unsigned int)asker;
+        (void)tlb_ask((int)was, &asked_send);
+        host_cpu = was;
+    }
 }
 
 /** Nothing: the host has no TLB. */
@@ -466,6 +495,73 @@ static void place(int c, page_dir_t *dir, process_t *p)
     cpu_table[c].space_stale = 0;
     ipis[c] = 0;
     ipi_page[c] = 0;
+}
+
+/** Put the four processors as `main` does, with no request made and nothing
+ * counted. */
+static void place_all(void)
+{
+    place(0, DIR_A, &self);
+    place(1, DIR_A, &user_a);
+    place(2, DIR_A, &idle2);
+    place(3, DIR_B, &user_b);
+    k_memset(loads, 0, sizeof(loads));
+    ipi_locked = 0;
+}
+
+/** A drop of every translation, by its two counts at each processor. */
+static void row_spaces(void)
+{
+    const struct page_dir *both[2];
+    uint32_t shot, sent;
+
+    both[0] = DIR_A;
+    both[1] = DIR_B;
+    place_all();
+    shot = smp_tlb_count(0);
+    sent = smp_tlb_count(1);
+    irqs_off = 0;
+    smp_tlb_shootdown_spaces(both, 2);
+    check(ipis[1] == 1 && ipis[3] == 1 && loads[1] == 1 && loads[3] == 1 && !irqs_off,
+          "each processor that runs one of a batch's spaces drops every translation");
+    check(ipis[2] == 0 && cpu_table[2].space_stale && ipis[0] == 0 && loads[0] == 0,
+          "an idle one is marked, and the caller asks itself nothing");
+    check(!ipi_locked && smp_tlb_count(0) == shot + 1u && smp_tlb_count(1) == sent + 2u,
+          "no lock is held meanwhile, and one shootdown counted with two interrupts");
+    smp_tlb_shootdown(DIR_B, CPU_TLB_ALL, 0);
+    check(ipis[3] == 2 && ipis[1] == 1 && !ipi_locked, "nor for all the pages of one space");
+    smp_tlb_shootdown_spaces(both, -1);
+    check(ipis[1] == 2 && ipis[2] == 1 && ipis[3] == 3 && loads[2] == 1,
+          "with every space each processor online is asked, an idle one too");
+
+    place_all();
+    asked_send = 0;
+    asks_in_load = 3;
+    smp_tlb_shootdown_spaces(both, 1);
+    check(ipis[1] == 1 && asked_send == 0 && loads[1] == 2 &&
+              cpu_table[1].tlb_done == cpu_table[1].tlb_asked,
+          "one asked during a drop sends no interrupt and is answered by a second drop");
+
+    place_all();
+    (void)tlb_ask(1, &asked_send);
+    check(asked_send == (uint64_t)1 << 1, "one that finds nothing outstanding sends one");
+    late_ipi = 1;
+    smp_tlb_shootdown_spaces(both, 1);
+    check(ipis[1] == 1 && loads[1] == 1 && cpu_table[1].tlb_done == cpu_table[1].tlb_asked,
+          "and who asks before that arrives waits for it, with one drop for the two");
+
+    place_all();
+    cpu_table[1].tlb_asked = cpu_table[1].tlb_done = ~0u;
+    (void)tlb_ask(1, &asked_send);
+    late_ipi = 1;
+    smp_tlb_shootdown_spaces(both, 1);
+    check(ipis[1] == 1 && loads[1] == 1 && cpu_table[1].tlb_done == 1, "also as the counts wrap");
+    goes_offline[1] = 1;
+    smp_tlb_shootdown_spaces(both, 1);
+    check(ipis[1] == 2 && loads[1] == 1 && !irqs_off,
+          "the wait for a processor that goes offline ends");
+    goes_offline[1] = 0;
+    cpu_table[1].tlb_asked = cpu_table[1].tlb_done;
 }
 
 /**
@@ -621,6 +717,9 @@ int main(void)
         "before a directory is freed, an idle processor that kept it gives it up for the kernel's");
     check(ipis[1] == 0 && ipis[3] == 0 && cpu_table[1].space == DIR_B,
           "a release leaves processors in other directories alone");
+
+    row_spaces();
+    place_all();
 
     row_stop();
     row_stop_in_wait();

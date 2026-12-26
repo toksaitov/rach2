@@ -3,16 +3,17 @@
 # in the recovery machine's RAM root, which prints the disk's counters from
 # /proc/disk before and after each run of the tool it replaces.
 #
-# Installed as /sbin/e2fsck, for -fn or -fp, or as /sbin/resize2fs, it runs
-# the tool moved to NAME.actual and exits with its status, or with 125 when a
-# counter read fails or the command line is another. `grow-tool whole EDGE`
-# prints the counters for the start or the end of the whole grow. Each read
-# is one `grow-witness:` line, which checkers/grow_measure.awk compares with
+# Installed as /sbin/e2fsck, for -fn, which growroot gives after -E and the
+# log of the problems, or -fp, or as /sbin/resize2fs, it runs the tool moved
+# to NAME.actual and exits with its status, or with 125 when a counter read
+# fails or the command line is another. `grow-tool whole EDGE` prints the
+# counters for the start or the end of the whole grow. Each read is one
+# `grow-witness:` line, which checkers/grow_measure.awk compares with
 # growroot's own samples.
 name=${0##*/}
-case "$name:$1" in
+case "$name:$1${3:+ $3}" in
     grow-tool:whole) phase=whole ;;
-    e2fsck:-fn) phase=check-readonly ;;
+    e2fsck:-fn | "e2fsck:-E -fn") phase=check-readonly ;;
     e2fsck:-fp) phase=check-repair ;;
     resize2fs:*) phase=resize ;;
     *) exit 125 ;;

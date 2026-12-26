@@ -301,11 +301,12 @@ static int leaf_grow(struct shmem *sh, uint32_t i, uintptr_t **spare)
 
 /**
  * Make the leaf that holds page `i`, and the nodes above it: 0, though another
- * may have made them meanwhile, or -ENOSPC with no memory or for a page past
- * those a file in memory may have. Each node is allocated with no lock held,
- * clean buffers given back for it when the heap has no room
- * (`mem_heap_room`), and put in place under the table's lock, where one is
- * still missing. A refusal leaves no node without an entry behind.
+ * may have made them meanwhile, or -ENOMEM with no memory, or -EFBIG for a page
+ * past those a file in memory may have, as Linux's shmem_get_folio_gfp answers
+ * both (mm/shmem.c). Each node is allocated with no lock held, clean buffers
+ * given back for it when the heap has no room (`mem_heap_room`), and put in
+ * place under the table's lock, where one is still missing. A refusal leaves
+ * no node without an entry behind.
  */
 static int make_leaf(struct shmem *sh, uint32_t i)
 {
@@ -314,7 +315,7 @@ static int make_leaf(struct shmem *sh, uint32_t i)
     int made;
 
     if (i >= SHMEM_MAX_PAGES) {
-        return -ENOSPC;
+        return -EFBIG;
     }
     for (;;) {
         flags = spin_lock_irqsave(&sh->lock);
@@ -332,7 +333,7 @@ static int make_leaf(struct shmem *sh, uint32_t i)
         }
     }
     leaf_drop(sh, i);
-    return -ENOSPC;
+    return -ENOMEM;
 }
 
 /** The condition of the wait of `shmem_set_swap`: no walk holds `arg`. */
@@ -495,11 +496,6 @@ static int quota_filled(const struct shmem_quota *q, size_t used)
     return q->cap ? used >= q->cap() : limit && used >= limit;
 }
 
-int shmem_quota_full(const struct shmem *sh)
-{
-    return sh->quota && quota_filled(sh->quota, *(volatile const size_t *)&sh->quota->used);
-}
-
 /** Take a page of the quota `q`: 1, or 0 when it has no room. The look at
  * the limit and the count are one step, so that files that grow at once
  * never pass it. */
@@ -574,6 +570,9 @@ static void fill_entry(struct shmem *sh, uintptr_t *e, uint32_t i, uintptr_t phy
         sh->commit++;
     }
     own(sh, i, phys);
+    if (sh->disk) {
+        lru_file_hold(phys, LRU_FILE_TABLE);
+    }
 }
 
 /** Empty the entry `e` of `sh`: a slot of swap it names goes back, and a
@@ -594,6 +593,9 @@ static uintptr_t clear_entry(struct shmem *sh, uintptr_t *e)
         return 0;
     }
     disown(sh, v);
+    if (sh->disk) {
+        lru_file_drop(v, LRU_FILE_TABLE);
+    }
     sh->held--;
     return v;
 }
@@ -743,12 +745,13 @@ static int page_look(struct shmem *sh, uint32_t i, int sized, uintptr_t *spare, 
 /** The frame of page `i`, with a reference taken for the caller, made and
  * zeroed when there is none and read back when it is in swap (`swap_in`),
  * with `*major` set when it was read from its slot; 0 with `*err` -ENXIO
- * with `sized` when the page is past the size, -ENOSPC when the quota or the
- * table has no room or `i` is past the pages a file in memory may have,
- * since a mapping asks for its page by an offset the caller chose, -ENOMEM
- * when no frame can be had, or -EIO. What a page needs is allocated with no
- * lock held, which may sleep, so the entry is looked at again after. A refusal
- * leaves no leaf made for the page behind. */
+ * with `sized` when the page is past the size, -EFBIG when it is past the
+ * pages a file in memory may have, since a mapping asks for its page by an
+ * offset the caller chose, -ENOSPC when the quota has no room or the
+ * overcommit policy refuses the page (`charge`), -ENOMEM when no frame or no
+ * node of the table can be had, or -EIO. What a page needs is allocated with
+ * no lock held, which may sleep, so the entry is looked at again after. A
+ * refusal leaves no leaf made for the page behind. */
 static uintptr_t page_at(struct shmem *sh, uint32_t i, int sized, int *err, int *major)
 {
     uintptr_t spare = 0, v = 0;
@@ -845,6 +848,20 @@ int32_t shmem_read(struct shmem *sh, void *buf, uint32_t count, uint64_t off)
     return (int32_t)done;
 }
 
+/** `page_at` for page `i` that a system call writes: one that the group's
+ * memory.max refused is asked for again while the group gives pages of files
+ * back for it (`mem_limit_room`). A fault does so once it has let go the
+ * regions' lock, which keeps reclaim from the pages of its own space. */
+static uintptr_t page_to_write(struct shmem *sh, uint32_t i, int *err, int *major)
+{
+    uintptr_t phys;
+
+    do {
+        phys = page_at(sh, i, 0, err, major);
+    } while (!phys && *err == -ENOMEM && mem_limit_room());
+    return phys;
+}
+
 int32_t shmem_write(struct shmem *sh, const void *buf, uint32_t count, uint64_t off)
 {
     const uint8_t *in = (const uint8_t *)buf;
@@ -858,7 +875,7 @@ int32_t shmem_write(struct shmem *sh, const void *buf, uint32_t count, uint64_t 
         uint32_t i = (uint32_t)((off + done) / PAGE_SIZE);
         uint32_t at = (uint32_t)((off + done) % PAGE_SIZE);
         uint32_t take = PAGE_SIZE - at, left;
-        uintptr_t phys = page_at(sh, i, 0, &err, &major);
+        uintptr_t phys = page_to_write(sh, i, &err, &major);
         uint8_t *page;
 
         if (take > count - done) {
@@ -870,7 +887,7 @@ int32_t shmem_write(struct shmem *sh, const void *buf, uint32_t count, uint64_t 
         page = kmap_temp(phys);
         if (!page) {
             free_frame(phys);
-            err = -ENOSPC;
+            err = -ENOMEM;
             break;
         }
         left = (uint32_t)copy_from_buffer(page + at, in + done, take, BUFFER_NOFAULT);
@@ -887,10 +904,7 @@ int32_t shmem_write(struct shmem *sh, const void *buf, uint32_t count, uint64_t 
             return (int32_t)done;
         }
     }
-    if (done || count == 0) {
-        return (int32_t)done;
-    }
-    return err == -EIO ? err : -ENOSPC;
+    return done || count == 0 ? (int32_t)done : err;
 }
 
 /* The pages one hold of a table's lock frees at most, as Linux's folio
@@ -1039,6 +1053,16 @@ uintptr_t shmem_resident(struct shmem *sh, uint32_t pgoff)
     return v;
 }
 
+int shmem_incore(struct shmem *sh, uint32_t pgoff)
+{
+    uint32_t flags = spin_lock_irqsave(&sh->lock);
+    const uintptr_t *e = slot(sh, pgoff);
+    uintptr_t v = e ? *e : 0;
+
+    spin_unlock_irqrestore(&sh->lock, flags);
+    return IS_SWAP(v) ? swap_cache_ready(swap_slot_of((pte_t)v)) : v != 0;
+}
+
 uint32_t shmem_lend_run(struct shmem *sh, uint32_t first, uint32_t count, int sized,
                         uintptr_t *phys)
 {
@@ -1101,6 +1125,39 @@ uint64_t shmem_count(struct shmem *sh, uint32_t first, uint32_t last)
 uint64_t shmem_swapped_in(struct shmem *sh, uint32_t first, uint32_t last)
 {
     return *(volatile uint32_t *)&sh->swapped ? count_range(sh, first, last, COUNT_SWAPPED) : 0;
+}
+
+int shmem_seek(struct shmem *sh, int hole, uint64_t from, uint64_t *at)
+{
+    uint64_t size = shmem_size(sh);
+    uint32_t i = (uint32_t)(from >> 12), end = (uint32_t)((size + PAGE_SIZE - 1u) >> 12);
+    uint32_t work, next, flags;
+    int found = 0;
+
+    if (from >= size) {
+        return -ENXIO;
+    }
+    while (!found && i < end) {
+        flags = spin_lock_irqsave(&sh->lock);
+        for (work = 0; work < SHMEM_WALK && !found && i < end; work++) {
+            const uintptr_t *e = slot(sh, i);
+
+            found = (e && *e) == !hole;
+            if (!found) {
+                next = e ? i + 1u : leaf_next(sh, i);
+                i = next > i ? next : end; /* no page past the table */
+            }
+        }
+        spin_unlock_irqrestore(&sh->lock, flags);
+        if (!found && i < end) {
+            sched_service_point();
+        }
+    }
+    if (!found && !hole) {
+        return -ENXIO;
+    }
+    *at = !found ? size : (uint64_t)i << 12 > from ? (uint64_t)i << 12 : from;
+    return 0;
 }
 
 int shmem_deny_writable(struct shmem *sh)
@@ -1220,23 +1277,45 @@ uintptr_t shmem_next(struct shmem *sh, uint32_t *pgoff, uint32_t *looks)
     return phys;
 }
 
+/** The first page from `i` to `last` that the table of `sh` has neither in a
+ * frame nor in swap, or the page after `last`, or after the SHMEM_WALK pages
+ * that one hold of the lock looks at. */
+static uint32_t first_missing(struct shmem *sh, uint32_t i, uint32_t last)
+{
+    uint32_t work, flags = spin_lock_irqsave(&sh->lock);
+
+    for (work = 0; work < SHMEM_WALK && i <= last; work++, i++) {
+        const uintptr_t *e = slot(sh, i);
+
+        if (!e || !*e) {
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&sh->lock, flags);
+    return i;
+}
+
 int shmem_allocate(struct shmem *sh, uint64_t off, uint64_t len)
 {
-    uint32_t i, last;
+    uint32_t i, next, last;
 
     if (off >= SHMEM_MAX_SIZE || len > SHMEM_MAX_SIZE - off) {
         return -EFBIG;
     }
     last = (uint32_t)((off + len - 1u) >> 12);
-    for (i = (uint32_t)(off >> 12); i <= last; i++) {
-        int err = -ENOSPC, major = 0;
-        uintptr_t phys = page_at(sh, i, 0, &err, &major);
+    for (i = (uint32_t)(off >> 12); i <= last; i = next) {
+        next = first_missing(sh, i, last);
+        if (next == i) {
+            int err = -ENOSPC, major = 0;
+            uintptr_t phys = page_at(sh, i, 0, &err, &major);
 
-        if (phys == 0) {
-            return err == -EIO ? -EIO : -ENOSPC;
+            if (phys == 0) {
+                return err;
+            }
+            free_frame(phys);
+            next = i + 1u;
         }
-        free_frame(phys);
-        if (i % SHMEM_WALK == SHMEM_WALK - 1u) {
+        if (next / SHMEM_WALK != i / SHMEM_WALK) {
             sched_give_way();
         }
     }

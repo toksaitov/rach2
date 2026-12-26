@@ -9,7 +9,8 @@
 #   desktops.sh screencast LINUX
 #
 # Run as root by etude-guest in the case's workspace, which holds xfce.sh,
-# deskprobe.py and frame.py, and the ScreenCast test's sources and scripts,
+# deskprobe.py and frame.py, for `xfce` also tests/graphics/zoom.py, which
+# opens the menu, and the ScreenCast test's sources and scripts,
 # pattern.c, pattern.h, consumer.c, cc.sh and run.sh of
 # tests/graphics/screencast, which the script compiles with the root's GCC.
 # LINUX, tests/graphics/ref/lenovo-desktops/linux, has Linux's figures.
@@ -262,7 +263,7 @@ client=''
 # menu
 foot_up() { has_toplevel app foot; }
 ! foot_up || fail "menu: a foot window is there before the menu started one"
-open_menu Foot || fail "menu: the keys were not written"
+open_menu Foot || fail "menu: the menu did not start foot"
 wait_for foot_up || fail "menu: no foot window appeared: $(toplevels 2>&1 | tr '\n' ' ')"
 foot=$(pgrep -u "$uid" -x foot | head -n 1) || foot=''
 [ -n "$foot" ] || fail "menu: no foot process of uid $uid"

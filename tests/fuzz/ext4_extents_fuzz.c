@@ -23,6 +23,7 @@
  * fuzz-deps: rach2/sys/fs/ext2_check.c rach2/sys/fs/ext2_dir.c
  * fuzz-deps: rach2/sys/fs/ext2_file.c rach2/sys/fs/ext2_acl.c
  * fuzz-deps: rach2/sys/fs/ext2_fresh.c
+ * fuzz-deps: rach2/sys/fs/ext2_seek.c
  * fuzz-deps: rach2/sys/fs/ext2_admit.c rach2/sys/fs/ext2_inode.c
  * fuzz-deps: rach2/sys/fs/ext2_map.c rach2/sys/fs/ext2_meta.c
  * fuzz-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
@@ -31,6 +32,7 @@
  * fuzz-deps: tests/host/compat/disks_one.c tests/host/compat/work_none.c
  * fuzz-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
  * fuzz-deps: rach2/sys/fs/ext2_orphan.c rach2/sys/fs/crc32c.c
+ * fuzz-deps: rach2/sys/fs/ext2_refused.c
  * fuzz-deps: tests/host/compat/jbd2_abort_host.c
  * fuzz-deps: rach2/sys/fs/ext4_extents.c rach2/sys/fs/ext4_htree.c
  * fuzz-deps: rach2/sys/fs/ext4_hash.c rach2/sys/fs/ext4_csum.c
@@ -50,6 +52,7 @@
  * fuzz-deps: tests/host/compat/dcache_none.c
  * fuzz-deps: tests/host/compat/filemap_none.c
  * fuzz-deps: tests/host/compat/psi_none.c
+ * fuzz-deps: tests/host/compat/filecache_none.c
  */
 #include "../../rach2/sys/fs/ext2_internal.h"
 #include "../../rach2/sys/fs/crc32c.h"
@@ -212,6 +215,13 @@ int ext2_tx_begin(struct ext2_mount *mount, struct ext2_tx *t, uint32_t blocks, 
     return 0;
 }
 
+/** A handle has the room it asks for, up to the blocks it is counted by. */
+int ext2_tx_holds(struct ext2_mount *mount, uint32_t blocks, uint32_t revokes)
+{
+    (void)revokes;
+    return !mount->journal || blocks <= BLOCKS;
+}
+
 int ext2_tx_more(struct ext2_mount *mount, uint32_t blocks, uint32_t revokes)
 {
     (void)mount;
@@ -248,8 +258,8 @@ void ext2_tx_end(struct ext2_tx *t)
 /** The superblock alone may change in no handle, for a report of damage. */
 int ext2_tx_access(struct ext2_mount *mount, struct bbuf *b, uint32_t at, uint32_t len, int fresh)
 {
-    uint64_t blk = ((uint64_t)b->blk * BCACHE_BLOCK_BYTES + at) / SIZE;
-    uint64_t last = ((uint64_t)b->blk * BCACHE_BLOCK_BYTES + at + len - 1) / SIZE;
+    uint64_t blk = ((uint64_t)b->blk * mount->cache_bytes + at) / SIZE;
+    uint64_t last = ((uint64_t)b->blk * mount->cache_bytes + at + len - 1) / SIZE;
     uint32_t i;
 
     (void)fresh;

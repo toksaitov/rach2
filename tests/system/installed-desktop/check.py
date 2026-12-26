@@ -560,15 +560,28 @@ def case_languages(m):
 
 
 def case_full(m):
-    """A text saved over its file on a full volume leaves the file as it was,
-    and is written once there is room."""
+    """The session shows a notice of a full volume until there is room, and a
+    text saved over its file there leaves the file as it was, and is written
+    once there is room."""
     m.start()
     m.run("login")
     m.settled()
+    # The session's own watch, of /data.
+    m.until("pgrep -u test -xf rach2-disk-notice > /dev/null")
     # A file whose group its user may not give is written in its place.
     m.root("mkdir /home/test/full && mount -t tmpfs -o size=1M tmpfs /home/test/full && "
            "cd /home/test/full && echo before > note.txt && chown -R test:users . && "
            "{ dd if=/dev/zero of=rest bs=4k 2> /dev/null; [ -s rest ]; }")
+    # A second watch, of this volume, takes the place of the session's.
+    empty = m.steady(PANEL, None, "the desktop holds still")
+    m.run("app", "rach2-disk-notice", "/home/test/full")
+    m.changes(empty, PANEL, None, "the notice of the full volume")
+    want("the watches", m.root("pgrep -u test -af '^rach2-disk-notice' | cut -d' ' -f2-"),
+         "rach2-disk-notice /home/test/full")
+    m.root("mv /home/test/full/rest /run/rest")
+    m.restored(empty, PANEL, None, "the notice leaves the screen")
+    m.root("mv /run/rest /home/test/full/rest; [ -s /home/test/full/rest ]")
+    m.changes(empty, PANEL, None, "the notice of the volume that is full again")
     m.run("app", "mousepad", "/home/test/full/note.txt")
     m.window("note.txt")
     m.run("type", "after ")

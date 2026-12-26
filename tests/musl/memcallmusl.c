@@ -95,6 +95,12 @@
  * a split shares it. A written MADV_WIPEONFORK page made read-only keeps it,
  * and so does a child of fork through an mprotect that changes nothing.
  *
+ * `read-order`: over the middle of three pages, MADV_SEQUENTIAL shows `sr` in
+ * smaps and MADV_RANDOM `rr`, each without the other's and on that page alone,
+ * a child of fork has them too, and MADV_NORMAL clears both and joins the
+ * pages again; an advice that changes nothing over a part of a region splits
+ * nothing.
+ *
  * Prints `MEMCALLMUSL OK` and exits 0 when every part held, and prints
  * `MEMCALLMUSL FAIL (detail)` for each failed check and exits 1 otherwise.
  */
@@ -967,6 +973,61 @@ static void mrelease_rows(void)
     close(self);
 }
 
+/** Whether the page `at` shows of the two flags of reading `sr` and `rr` in
+ * smaps only `flag`, or neither for "". */
+static int read_flag(const char *at, const char *flag)
+{
+    return has_flag(at, "sr") == (strcmp(flag, "sr") == 0) &&
+           has_flag(at, "rr") == (strcmp(flag, "rr") == 0);
+}
+
+/** Whether the regions of [at, at + 3 pages) are one, by where the line of
+ * maps for each page begins. */
+static int one_region(const char *at)
+{
+    char first[512], last[512];
+
+    return region_line(at, 0, first, sizeof(first)) == 0 &&
+           region_line(at + 2 * PAGE, 0, last, sizeof(last)) == 0 && strcmp(first, last) == 0;
+}
+
+/** The marks of MADV_SEQUENTIAL and MADV_RANDOM, which each clears of the other
+ * and MADV_NORMAL of both. */
+static void read_order_rows(void)
+{
+    char *m = anon(3, PROT_READ | PROT_WRITE);
+    pid_t pid;
+
+    if (m == NULL) {
+        miss("mmap");
+        return;
+    }
+    expect("MADV_NORMAL of a page never marked", madvise(m + PAGE, PAGE, MADV_NORMAL), 0, 0);
+    if (!one_region(m) || !read_flag(m + PAGE, "")) {
+        miss("MADV_NORMAL that changes nothing leaves one region with no mark");
+    }
+    expect("MADV_SEQUENTIAL", madvise(m + PAGE, PAGE, MADV_SEQUENTIAL), 0, 0);
+    if (!read_flag(m, "") || !read_flag(m + PAGE, "sr") || !read_flag(m + 2 * PAGE, "")) {
+        miss("smaps shows sr on the page read in order alone");
+    }
+    expect("MADV_RANDOM", madvise(m + PAGE, PAGE, MADV_RANDOM), 0, 0);
+    if (!read_flag(m, "") || !read_flag(m + PAGE, "rr") || one_region(m)) {
+        miss("smaps shows rr in place of sr");
+    }
+    pid = fork();
+    if (pid == 0) {
+        _exit(read_flag(m + PAGE, "rr") ? 0 : 1);
+    }
+    if (pid < 0 || reap(pid) != 0) {
+        miss("a child of fork has the mark");
+    }
+    expect("MADV_NORMAL", madvise(m, 3 * PAGE, MADV_NORMAL), 0, 0);
+    if (!read_flag(m + PAGE, "") || !one_region(m)) {
+        miss("MADV_NORMAL clears the mark and joins the pages");
+    }
+    munmap(m, 3 * PAGE);
+}
+
 int main(int argc, char **argv)
 {
     const char *kernel = getenv("ETUDE_KERNEL");
@@ -1003,6 +1064,8 @@ int main(int argc, char **argv)
     report_part("account");
     account_rows();
     account_fork_row();
+    report_part("read-order");
+    read_order_rows();
     report_finish();
     if (failures != 0) {
         return 1;

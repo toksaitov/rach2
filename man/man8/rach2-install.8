@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 26, 2026
 .Dt RACH2-INSTALL 8
 .Os
 .Sh NAME
@@ -284,6 +284,16 @@ or
 that
 .Fl -data-type
 names.
+A file system of an earlier installation that begins in the same place, as
+it does when the root is given the size it had, is checked with
+.Ql e2fsck -fp
+and kept with its files.
+The screen before the question that starts the writing says so when the disk
+has such a partition, and the installer says when it has kept one:
+.Dl rach2-install: /dev/diskNp6 has its file system already, which is kept with its files
+Over one that the check does not mend
+.Xr mke2fs 8
+asks first whether to proceed.
 .It
 Grow the root, if requested, with
 .Xr growroot 8
@@ -294,6 +304,19 @@ prints, as
 up to the data partition when there is one, and into the rest of the
 disk otherwise.
 .El
+.Pp
+An installation writes the image and what new file systems need, and no more.
+What was elsewhere on the disk is out of the new system's reach, or in the
+data partition kept, but still there for whoever reads the disk itself.
+Before a computer or a disk is given away, start the stick, write zeros over
+the whole disk, and only then install:
+.Dl dd if=/dev/zero of=/dev/diskN bs=1M
+.Xr dd 1
+ends with
+.Ql No space left on device
+at the end of the disk.
+An SSD can keep old blocks where no write reaches them; its maker's erase
+command clears those too.
 .Pp
 The recovery partition is the FAT32 volume among the first four partitions
 that holds

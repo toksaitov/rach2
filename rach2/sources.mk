@@ -82,6 +82,7 @@ C_SRC_SHARED = kernel.c \
     sys/fs/vfs.c \
     sys/fs/fsize.c \
     sys/fs/vfs_ns.c \
+    sys/fs/vfs_seek.c \
     sys/fs/vfs_prop.c \
     sys/fs/mountapi.c \
     sys/fs/nsfs.c \
@@ -112,6 +113,8 @@ C_SRC_SHARED = kernel.c \
     sys/fs/ext2_order.c \
     sys/fs/ext2_orphan.c \
     sys/fs/ext2_path.c \
+    sys/fs/ext2_refused.c \
+    sys/fs/ext2_seek.c \
     sys/fs/ext2_super.c \
     sys/fs/ext2_sync.c \
     sys/fs/ext2_tx.c \
@@ -229,6 +232,7 @@ C_SRC_SHARED = kernel.c \
     sys/fs/krffsmount.c \
     sys/fs/fd.c \
     sys/fs/fowner.c \
+    sys/fs/fasync.c \
     sys/fs/lock.c \
     sys/fs/tmpfs.c \
     sys/fs/pathbuf.c \

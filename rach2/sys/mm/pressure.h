@@ -5,7 +5,7 @@
  * The caches' target is a quarter of managed memory. The buffer cache grows
  * to half of it at most, and the page cache of a KRFFS root to all of it, or
  * to half the DMA pool when that is less; the file cache takes what free
- * memory is left above the high watermark. They give frames back under
+ * memory is left down to the high watermark. They give frames back under
  * pressure, as Linux's zones do at their watermarks: below the low watermark
  * kswapd, a kernel thread, evicts clean cached pages and buffers, writes
  * dirty ones back and asks the shrinkers drivers registered, a batch at a
@@ -74,8 +74,9 @@
 #define OOM_NO_PROGRESS 1 /* "no progress": reclaims gave nothing (`mem_balance`) */
 #define OOM_EXHAUSTED   2 /* "out of memory": a fault found no frame left */
 #define OOM_MEMORY_MAX  3 /* "memory.max": a group's limit (`mem_charge_ops`) */
-#define OOM_SWAP        4 /* "swap": swap nearly full, memory short (`mem_watch_low`) */
-#define OOM_REASONS     5
+#define OOM_SWAP        4 /* "swap": swap and memory nearly full (pressure.c) */
+#define OOM_HEAP        5 /* "kernel heap": the heap's addresses are used up */
+#define OOM_REASONS     6
 
 struct process;
 struct mm;
@@ -108,31 +109,70 @@ int mem_oom_adjust(struct process *p, int value);
 /** Register /proc/PID/oom_score at boot (component.h). */
 void mem_start(void);
 
-/** Handle a refused user fault, with no lock held:
- * a fault a group's memory.max refused ends a victim inside the group
- * (`mem_charge_ops`); another reclaims a batch, waiting a tick for kswapd
- * when that gave nothing, and ends a victim anywhere when the stall has
- * lasted (`mem_watch_low`), or once reclaim has made no progress for a second
- * with no frame left and no pages being written to swap
- * (`swap_writeback_wait`), whose writes free frames. The instruction
- * retries after reclaim, while the writes go on, or while a victim exits. */
-void mem_oom_fault(void);
+/** Handle a refused user fault, with no lock held: a fault a group's memory.max
+ * refused has the group give pages of files back, or ends a victim inside it
+ * (`mem_charge_ops`); another reclaims a batch, waiting a tick for kswapd when
+ * that gave nothing, and ends a victim anywhere when the stall has lasted
+ * (`mem_watch_low`), or once reclaim has made no progress for a second with no
+ * frame left and no pages being written to swap (`swap_writeback_wait`), whose
+ * writes free frames. A fault that the kernel heap had no run of pages for, as
+ * a page table (`mem_heap_refused`), has clean buffers taken back, and when
+ * there are none ends the process whose end gives the heap the most, which is
+ * waited for before another is ended. Returns 1 when the group made room: the
+ * frames the fault needs are charged, one more than at its last refusal,
+ * FAULT_NEEDS at the most, and the caller resolves it again at once, which
+ * takes them (`mem_charge`), and `refused_row` in its record has counted the
+ * refusal. With the row at STAND_REFUSALS a victim is ended whatever the group
+ * could give. 0 otherwise, after which the instruction retries, after reclaim,
+ * while the writes go on, or while a victim exits. The caller ends the fault
+ * with `mem_fault_end`. */
+int mem_oom_fault(void);
+
+/** Give back the frames charged ahead for the current thread's fault that it
+ * did not take, as it ends, whatever came of it. Any context that may charge.
+ */
+void mem_fault_end(void);
 
 /**
- * Wait for frames for a system call of the current process that failed with
- * ENOMEM after a frame was refused it (`call_refused` in its record), or
- * for a user page that a call's pre-fault was refused a frame for
- * (`vm_prefault_range`), as `mem_oom_fault` waits for a refused fault:
- * reclaim, the end of a victim when reclaim makes no progress, and a wait
- * of a tick for kswapd, until the reserve no longer refuses the process a
- * frame. Returns 1 when the call or the page's resolution should run
- * again, as Linux's allocator waits in reclaim and fails no small
- * allocation; 0 once the process is a victim or on its way out or SIGKILL
- * is pending, and at once for one reading pages back for swapoff, whose
- * shortage fails the swapoff. With interrupts on and no regions' lock or
- * spinlock. May sleep.
+ * Wait for memory for a system call of the current process that failed with
+ * ENOMEM after a frame or a run of the kernel heap's pages was refused it
+ * (`call_refused` in its record), as `mem_oom_fault` waits for a refused fault:
+ * reclaim, the end of a victim when reclaim makes no progress, and a wait of a
+ * tick for kswapd, until the reserve no longer refuses the process a frame or
+ * the heap has the run. Returns 1 when the call should run again, as Linux's
+ * allocator waits in reclaim and fails no small allocation; 0 once the process
+ * is a victim or on its way out or SIGKILL is pending, when the heap is short
+ * and no process may be ended for it or none would help, and at once for one
+ * reading pages back for swapoff, whose shortage fails the swapoff. With
+ * interrupts on and no regions' lock or spinlock. May sleep.
  */
 int mem_call_wait(void);
+
+/** Have the group of the calling process, a call of which was just refused a
+ * page for the file cache, give pages of files back when it is at its
+ * memory.max: 1 when it has room now, and the caller asks again, 0 when it is
+ * not at its limit or had none to give, after which a victim inside it may have
+ * been ended. With no spinlock held. May sleep. */
+int mem_limit_room(void);
+
+/** `mem_call_wait` for a user page that a call's pre-fault was refused a frame
+ * for (`vm_prefault_range`), whose next resolution takes the frames that a
+ * group at its memory.max has charged for it, as `mem_oom_fault` says. */
+int mem_page_wait(void);
+
+/**
+ * Mark the current thread as refused a run of `count` pages by the kernel
+ * heap, which has no such run though frames may be free: i686's heap has 256
+ * MiB of addresses whatever the memory. Its page fault (`mem_oom_fault`), or
+ * its system call when that fails with ENOMEM (`mem_call_wait`), then waits for
+ * the heap: clean buffers are taken back for it (`mem_heap_room`), and once
+ * that gives nothing the process whose end gives the heap the most is ended. A
+ * run of more than HEAP_WAIT_RUN pages marks nothing, since nobody is ended for
+ * one, as Linux's allocator fails a request past PAGE_ALLOC_COSTLY_ORDER, and
+ * nor does a request of an interrupt handler. The request itself is refused all
+ * the same, since it may come under any lock. Any context.
+ */
+void mem_heap_refused(uint32_t count);
 
 /** Frames the caches together aim to hold at most while memory is short, a
  * quarter of what the frame allocator manages. The buffer cache is given
@@ -152,6 +192,29 @@ size_t mem_wmark_min(void);
 size_t mem_wmark_low(void);
 size_t mem_wmark_high(void);
 
+/**
+ * The frames that hold pages of files on disks, each once: those of the page
+ * caches, those that only the table of a mapped file still holds, since the
+ * file page cache may let go of a page that a program maps, and a private
+ * mapping's own copies of pages of a file that has no table, as far as the file
+ * lists show more pages than the tables hold. Linux's two file lists hold them
+ * all, a locked page aside, which counts here. Any context.
+ */
+size_t mem_file_frames(void);
+
+/**
+ * The frames programs can still have without swap, /proc/meminfo's
+ * MemAvailable: the free ones, those of the buffer cache, those of files' pages
+ * (`mem_file_frames`) and those of the heap's freed runs, all of which reclaim
+ * gives back, as Linux's si_mem_available adds its reclaimable kernel memory,
+ * less the high watermark, the reserve among it, which no program is given, as
+ * Linux takes off `totalreserve_pages`; never below 0. Linux keeps back up to
+ * half of the caches as well, for the working set they hold, which here would
+ * move the figure as frames pass between the free count and the caches, and the
+ * leak probes judge it across such moves. Any context.
+ */
+size_t mem_available(void);
+
 /* The free count below which a frame taken calls `mem_watch_low`: 0 while the
  * watch looks at every tick already, and nothing need call it. */
 extern volatile uint32_t mem_watch_below;
@@ -166,18 +229,17 @@ extern volatile uint32_t mem_watch_below;
  * watermark, and ten times a second while the heap alone is short. Any
  * context, under the frames' lock or the heap's.
  *
- * It wakes kswapd if the free count is below the low watermark,
- * for an allocation that passed no `mem_short`, and judges the rule of a
- * sustained stall, as systemd-oomd judges a unit's memory pressure with
- * Fedora's limit of 50% for 20 s: once memory's full pressure over ten
- * seconds (`psi_mem_full_avg10`) has stood at 50% or more for 20 s, with
- * the free count under the low watermark, or under the high one while
- * kswapd reclaims, and the working set thrown out within every 10 s of
- * them, a page of it read back (workingset_activate_anon
- * and _file, `lru_counts`) or a second under the min watermark with nothing
- * sent to swap, and over the 20 s read back at a 256th of memory at
- * least or left with such a second within every 10 s, a victim is due, and
- * kswapd or the next caller of `mem_balance` ends it.
+ * It wakes kswapd if the free count is below the low watermark, for an
+ * allocation that passed no `mem_short`, and judges the rule of a sustained
+ * stall, as systemd-oomd judges each unit by its own memory pressure with
+ * Fedora's limit of 50% for 20 s: once a unit's full pressure over ten seconds
+ * (`psi_units_judge`) has stood at 50% or more for 20 s, with the free count
+ * under the low watermark, or under the high one while kswapd reclaims, and the
+ * working set thrown out within every 10 s of them, a page of it read back
+ * (workingset_activate_anon and _file, `lru_counts`) or a second under the min
+ * watermark with nothing sent to swap, and over the 20 s read back at a 256th
+ * of memory at least or left with such a second within every 10 s, a victim in
+ * that unit is due, and kswapd or the next caller of `mem_balance` ends it.
  */
 void mem_watch_low(void);
 
@@ -242,6 +304,8 @@ struct mem_shrink_control {
     uint32_t want;    /* frames asked for */
     uint32_t file;    /* of them, those the page lists ask of their file
                        * lists, the rest of the anonymous ones (lru.h) */
+    uint32_t turn;    /* the most entries the file page cache lets go for them,
+                       * those whose frames stay in use too (filecache.h) */
     uint32_t scan;    /* the most entries to look at */
     uint32_t scanned; /* entries looked at, set by `scan` */
     uint32_t written; /* dirty entries written back, set by `scan` */
@@ -354,10 +418,13 @@ int mem_short(void);
  *   takes the scheduler's lock and the controller's spinlock.
  * uncharge: give back `pages` frames charged to `id`, from any context,
  *   with the frame allocator's lock held.
- * oom: for a refused fault: 1 when the calling process's
- *   group is at its limit and the file cache's reclaim has made room, or a
- *   victim inside it has been chosen or is still exiting; 0 to leave the
- *   fault to the machine's own path.
+ * oom: for a refused fault or call, whose next try needs `pages` frames at
+ *   once: MEM_LIMIT_ROOM when the calling process's group was at its limit and
+ *   has room for them now, having given pages of files back
+ *   (`mem_reclaim_in_whole`), and then, unless `id` is NULL, they are charged
+ *   to the group whose id is in `*id`; MEM_LIMIT_WAIT when a victim inside it
+ *   has been chosen or is still exiting, with nothing taken back when `stands`
+ *   is nonzero; MEM_LIMIT_NONE to leave the fault to the machine's own path.
  * group_of: the id of the group of the process `p`, whose frames `charge`
  *   charges there. It takes no lock and is called under spinlocks.
  * protected: whether the frames charged to `id` lie within memory.low, of
@@ -372,11 +439,14 @@ int mem_short(void);
  *   the ticks it should sleep, Linux's penalty, or 0. With interrupts on, at
  *   the process's return to user mode.
  */
+#define MEM_LIMIT_NONE 0
+#define MEM_LIMIT_WAIT 1
+#define MEM_LIMIT_ROOM 2
 struct mem_charge_ops {
     int (*charge)(uint32_t pages);
     int (*charge_to)(int id, uint32_t pages);
     void (*uncharge)(int id, uint32_t pages);
-    int (*oom)(void);
+    int (*oom)(uint32_t pages, int *id, int stands);
     int (*group_of)(const struct process *p);
     int (*protected)(int id);
     void (*low_breached)(void);
@@ -387,9 +457,12 @@ struct mem_charge_ops {
  * The frames a reclaim for a memory group may take: those whose group's id
  * `in` answers nonzero for, given `arg` (`mem_reclaim_in`).
  */
+struct filemap_hand;
 struct mem_target {
     int (*in)(int group, const void *arg);
     const void *arg;
+    int files;                 /* pages of files alone, and no anonymous page to swap */
+    struct filemap_hand *hand; /* the group's place in the files' pages (filemap.h) */
 };
 
 /**
@@ -405,6 +478,15 @@ int mem_frame_protected(uintptr_t phys);
 /** Whether the calling thread reclaims for a memory group
  * (`mem_reclaim_in`). Any context. */
 int mem_reclaim_group(void);
+
+/**
+ * Note that the calling thread's reclaim passed over a page that a short wait
+ * gives: one of a file whose lock somebody holds, which reclaim only tries, one
+ * that is being read, or one that the flusher has been asked to write. A turn
+ * of kswapd and a reclaim at a group's memory.max that found nothing else rest
+ * and look again before they give up. Any context.
+ */
+void mem_reclaim_busy(void);
 
 /**
  * Whether the free frames and every page reclaim could give back come to
@@ -434,8 +516,10 @@ int mem_frame_low(uintptr_t phys);
 
 /**
  * Take back up to `want` frames charged inside the group `t` names, from the
- * file cache and from the page lists, an anonymous page to swap while an
- * area takes pages, whatever the free count, as Linux's
+ * file cache, from the pages of mapped files that no program has in its tables
+ * (`filemap_scan_group`) and from the page lists, an anonymous page to swap
+ * while an area takes pages, unless `t` asks for files' pages alone, whatever
+ * the free count, as Linux's
  * try_to_free_mem_cgroup_pages reclaims a memory cgroup's own lists. The
  * scans pass over every other frame to the young end, and over no frame
  * for memory.low, which guards only against the machine's reclaim; they
@@ -449,21 +533,21 @@ int mem_frame_low(uintptr_t phys);
 uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want);
 
 /**
+ * `mem_reclaim_in` for a group at its memory.max: with nothing back it goes on
+ * until every page of each source was looked at twice, as a round of Linux's
+ * try_charge_memcg goes through a group's whole lists, and then until the tick
+ * `until` while pages stay only for a short wait (`mem_reclaim_busy`). A
+ * SIGKILL ends it. Returns the frames freed.
+ */
+uint32_t mem_reclaim_in_whole(const struct mem_target *t, uint32_t want, uint64_t until);
+
+/**
  * At the return to user mode of a process whose charges went past
  * memory.high (WORK_MEMHIGH): reclaim for its group and sleep the penalty
  * the controller gives, at most two seconds, as Linux's
  * mem_cgroup_handle_over_high. With interrupts on.
  */
 void mem_high_return(void);
-
-/**
- * Drop up to `want` clean pages of the file cache, the least recently used
- * first, whatever the free count: the reclaim a memory group's limit asks
- * for before it ends a victim, since the cache's pages stay charged to the
- * group that read them, as Linux's try_to_free_mem_cgroup_pages. The pages
- * may be any group's. Returns the frames freed. With no spinlock held.
- */
-uint32_t mem_reclaim_cache(uint32_t want);
 
 /**
  * Take a batch of clean buffers back from the buffer cache, whose pages are
@@ -480,7 +564,9 @@ uint32_t mem_heap_room(void);
  * allocator's table of the charge of each frame. Returns 0 or -ENOMEM. */
 int mem_charge_register(const struct mem_charge_ops *ops);
 
-/** `charge` of the registered controller, or 0 before one registers. */
+/** `charge` of the registered controller, or 0 before one registers. The
+ * frames charged ahead for the thread's fault are taken first
+ * (`mem_oom_fault`), and their group's id is returned. */
 int mem_charge(uint32_t pages);
 
 /** `charge_to` of the registered controller: 0, also for an `id` of 0 and
@@ -503,8 +589,8 @@ void mem_uncharge(int id, uint32_t pages);
  * `mem_oom_end`, or 0 when the caller is to wait and try its allocation again,
  * since the pages of an earlier victim among them are still to come back or
  * another thread chooses. An earlier victim's do while a process that uses its
- * space can run to its end, its last user is freeing it, or a reap of a space
- * that only holders keep has just given them back or waits a second at most for
+ * space can run to its end, its last user is freeing it, or a reap gives them
+ * back, for a second at most, has just done so or waits a second at most for
  * the space's regions' lock (`mem_oom_reap`). The reap may sleep; the choice is
  * only tried for, so the caller may hold a lock that another chooser waits for.
  * With no spinlock held, in a process.

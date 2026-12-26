@@ -383,6 +383,13 @@ static const char jump3_line[] =
 static const char jump4_line[] = "printf 'printf(\"%%d %%d %%d %%d\\\\n\",l<m,c&&l<m,(l==m)||l!=m,"
                                  "(char)(l+c)+(z!=c));return 0;}\\n' >> /tmp/jump.c";
 static const char jump_built_line[] = "tcc -static -o /tmp/jump /tmp/jump.c && echo JUMP\"\"BUILT";
+/* The compile whose file is cut at 4 KiB, the write past them failing with
+ * EFBIG since the signal is ignored, and one to a device always full. */
+static const char cut_line[] =
+    "(trap '' XFSZ; ulimit -f 8; tcc -static -o /tmp/cut /tmp/hello.c > /tmp/cut.out 2>&1; "
+    "echo CUT\"\"RC=$?); cat /tmp/cut.out; [ ! -e /tmp/cut ] && echo CUT\"\"GONE";
+static const char full_line[] = "tcc -c -o /dev/full /tmp/hello.c > /tmp/full.out 2>&1; "
+                                "echo FULL\"\"RC=$?; cat /tmp/full.out";
 
 /**
  * Report a refusal of the compiler, which the last line asked for: assertion
@@ -537,6 +544,21 @@ static void language(struct shell *s)
         "a call whose arguments are pending jumps did not give GCC's result");
 }
 
+/** Run step `full`: a program that cannot be written whole, at a limit of the
+ * file's size and on a full device, is an error with its reason, and leaves no
+ * file. */
+static void cut_short(struct shell *s)
+{
+    net_step(&s->u, "full");
+    type(s, cut_line);
+    refused(s, "cut-refused", "CUTRC=1", "cut-reason", "could not write '/tmp/cut': File too large",
+            "a program cut short at the limit of a file's size");
+    has(s, "cut-removed", "CUTGONE", "the compiler left the program it could not write whole");
+    type(s, full_line);
+    refused(s, "full-refused", "FULLRC=1", "full-reason",
+            "could not write '/dev/full': No space left on device", "an object on a full device");
+}
+
 /**
  * Run case `compile`, as the test account and not as root, since a compiler
  * on the machine must work for an ordinary user: the sysroot must be
@@ -644,6 +666,7 @@ static void compile(struct shell *s)
         "int");
 
     language(s);
+    cut_short(s);
 
     net_step(&s->u, "end");
     finish(s, "finished");

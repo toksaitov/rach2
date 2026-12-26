@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -94,18 +95,29 @@ static void map_file(int reopen)
     memset(stored, 0, sizeof(stored));
 }
 
+/** The page faults of the process so far. */
+static long faults(void)
+{
+    struct rusage ru;
+
+    require(getrusage(RUSAGE_SELF, &ru) == 0, "getrusage");
+    return ru.ru_minflt + ru.ru_majflt;
+}
+
 /** Count the pages from `lo` to `hi` - 1 that reclaim took: those this mapping
- * has stored to and has no entry of now, since mincore(2) asks the caller's
- * own entries and a write-back leaves an entry in place without its write
- * access. */
+ * has stored to and has no entry of now, so that a read of one faults, since a
+ * write-back leaves an entry in place without its write access. mincore(2)
+ * would not tell: it reports a page that another process brought back. */
 static void count_taken(long lo, long hi)
 {
-    unsigned char in[SLOT_PAGES + TAIL_PAGES];
-    long g, n = 0;
+    long g, before, n = 0;
 
-    require(mincore((char *)map + lo * CHUNK, (size_t)(hi - lo) * CHUNK, in) == 0, "mincore");
     for (g = lo; g < hi; g++) {
-        n += stored[g] && !(in[g - lo] & 1);
+        if (stored[g]) {
+            before = faults();
+            (void)map[g * CHUNK / 4];
+            n += faults() != before;
+        }
         stored[g] = 0;
     }
     __sync_fetch_and_add(&shared->taken, n);

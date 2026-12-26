@@ -221,10 +221,12 @@ struct unmap_batch;
  * thread's count of its short rounds before it may take protected
  * frames, kept across its batches (`reclaim_batch`). */
 struct mem_low_state {
-    int passed;       /* a source passed over a protected frame */
+    uint32_t passed;  /* protected frames its round's sources passed over */
     int override;     /* the unprotected pass found too little */
     uint32_t epoch;   /* `low_epoch` (pressure.c) as `scanned` began */
     uint64_t scanned; /* entries its short rounds were let look at since */
+    uint32_t busy;    /* pages its scans passed over that a short wait gives,
+                       * since boot (`mem_reclaim_busy`) */
 };
 
 /* A record on a wait queue: one is in every process record, for the one
@@ -558,16 +560,16 @@ struct process {
     /* What the thread stalls on now, for pressure stall information
      * (mm/psi.h): PSI_TF_MEM while it reclaims or reads back its working
      * set, PSI_TF_IO while it waits for a disk. The thread changes it, and
-     * a wake or a switch its PSI_TF_WOKEN, under psi.c's lock. */
+     * a wake or a switch its PSI_TF_READY, under psi.c's lock. */
     uint32_t psi_flags;
     /* Its place among the threads that PSI_TF_MEM or PSI_TF_IO marks, for the
      * samples of the groups, under psi.c's lock. A thread ends outside every
      * stall, so none is freed while it is there. */
     struct process *psi_next, **psi_at;
     /* What its groups' pressure counts for the thread now (psi.c,
-     * `psi_group_bits`), the group whose chain it is counted in and the
-     * number of the sample of the groups that counted it, or the stall's
-     * start or end that did since. Under psi.c's `groups_lock`. */
+     * `psi_group_bits`), the group whose chain it is counted in and the number
+     * of the sample of the groups that counted it, or the wake, the switch or
+     * the stall's start or end that did since. Under psi.c's `groups_lock`. */
     uint32_t psi_group_bits;
     uint32_t psi_group_gen;
     const struct cgroup *psi_group_in;
@@ -593,6 +595,25 @@ struct process {
     /* The frame allocator refused this thread a user page since its last
      * page fault began: the fault is one of memory, not of the address. */
     uint32_t frame_refused;
+    /* The frames the fault under way needs, as far as a group at its
+     * memory.max has refused it: 0 before the first refusal, and one more with
+     * each (`mem_oom_fault`). */
+    uint32_t limit_needs;
+    /* Those of them that are charged and not taken yet, and the id of the
+     * group they are charged to. The fault takes them (`mem_charge`) and gives
+     * back what it leaves (`mem_fault_end`), so none outlives it. */
+    uint32_t kept_pages;
+    int kept_group;
+    /* The refusals at a memory.max in a row, each with room made after it,
+     * whose faults found the registers that `refused_regs` sums: those of one
+     * instruction, or one access of the kernel's, that has not come to its end
+     * since. 0 for none (`user_fault_done`). */
+    uint32_t refused_row;
+    uint32_t refused_regs;
+    /* Nonzero while the fault under way reads its page of a file alone
+     * (`disk_reads_round`): one that a memory.max refused, or another of an
+     * instruction in such a row. */
+    uint32_t reads_alone;
     /* Nonzero while a fault of the thread's own access to user memory in the
      * kernel is not to be resolved and ends the access, as under Linux's
      * pagefault_disable (`get_user_u32_nofault`, BUFFER_NOFAULT). */
@@ -603,10 +624,21 @@ struct process {
      * Only the thread itself reads or writes it. */
     uint32_t frame_turn;
     /* A frame was refused this thread at the reserve (`mem_may_take`), or
-     * none was free for its user page, since its system call's handler last
-     * began: a call that then fails with ENOMEM waits for reclaim and runs
-     * again (`mem_call_wait`). Only the thread itself reads or writes it. */
+     * none was free for its user page, or its memory group's limit refused one
+     * (`mem_charge`), or the kernel heap had no short run of pages for it
+     * (`mem_heap_refused`), since its system call's handler last began: a call
+     * that then fails with ENOMEM waits for reclaim and runs again
+     * (`mem_call_wait`). Only the thread itself reads or writes it. */
     uint32_t call_refused;
+    /* The pages in a row that the kernel heap last had no run of for this
+     * thread, since its last page fault or its system call's handler began
+     * (`mem_heap_refused`), 0 for none: a refusal is then one of the heap's
+     * addresses, which the free frames say nothing of. */
+    uint32_t heap_refused;
+    /* The waits for the heap that the thread's system call began with the run
+     * it was refused there, since the call began: a call that gives back what
+     * it had as it fails, and needs more than is free (`heap_wait`). */
+    uint32_t heap_tries;
     /* A device object or a file had no page for this thread's access, or a
      * page could not be read from its file or from swap, since its last page
      * fault began (`device_fault`, `file_fault`, `share_failed`,

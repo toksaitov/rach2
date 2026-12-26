@@ -7,14 +7,15 @@
  * and /proc/self/exe in the new image names the copy. A copy on a tmpfs,
  * which keeps the path a descriptor was opened by, runs and is named by that
  * path, and a script there that names the copy as its interpreter runs the
- * copy, which /proc/self/exe then names. A run by a path through symbolic
- * links there, relative and absolute, one to a directory with a `..` after
- * it, is named by the file's path with no link in it, as realpath(3) gives
- * it. The rules a path meets are met
- * through a descriptor too: a directory, a file without an execute bit, a
- * file on a tmpfs mounted noexec and a pipe are refused with EACCES; a
- * set-user-ID copy owned by root gives uid 1000 an effective uid of 0, and
- * on a tmpfs mounted nosuid it does not.
+ * copy, which /proc/self/exe then names, and gives uid 1000 the copy's
+ * set-user-ID bit, but not that of a copy on a tmpfs mounted nosuid. A run
+ * by a path through symbolic links there, relative and absolute, one to a
+ * directory with a `..` after it, is named by the file's path with no link in
+ * it, as realpath(3) gives it. The rules a path meets are met through a
+ * descriptor too: a directory, a file without an execute bit, a file on a
+ * tmpfs mounted noexec and a pipe are refused with EACCES; a set-user-ID copy
+ * owned by root gives uid 1000 an effective uid of 0, and on a tmpfs mounted
+ * nosuid it does not.
  *
  * The program execs copies of itself. With no arguments, or with only
  * NAME=VALUE ones, it is the parent and runs the checks, each exec in a forked
@@ -63,6 +64,7 @@ static const char *const SELF = "/musl/fdexecmusl";
 #define MNT        "/tmp/fdexec"
 #define MNT_COPY   MNT "/bin"
 #define MNT_SCRIPT MNT "/script"
+#define MNT_NOSUID MNT "/script-nosuid"
 #define NOEXEC     "/tmp/fdexec-noexec"
 #define NOSUID     "/tmp/fdexec-nosuid"
 
@@ -73,12 +75,12 @@ static const char *const SELF = "/musl/fdexecmusl";
 #define ST_EUID   21
 
 /* The assertions, a check each, in the order the parent makes them. */
-static const char *const assertion_id[] = {"copy-root",     "read-descriptor", "opath-descriptor",
-                                           "open-unlink",   "unlinked-run",    "dir-eacces",
-                                           "no-x-eacces",   "pipe2",           "pipe-eacces",
-                                           "mount-tmpfs",   "copy-tmpfs",      "make-links",
-                                           "links-exe",     "tmpfs-exe",       "script-exe",
-                                           "noexec-eacces", "setuid-euid",     "nosuid-euid"};
+static const char *const assertion_id[] = {
+    "copy-root",    "read-descriptor", "opath-descriptor", "open-unlink",
+    "unlinked-run", "dir-eacces",      "no-x-eacces",      "pipe2",
+    "pipe-eacces",  "mount-tmpfs",     "copy-tmpfs",       "make-links",
+    "links-exe",    "tmpfs-exe",       "script-exe",       "noexec-eacces",
+    "setuid-euid",  "nosuid-euid",     "script-euid"};
 
 /** Report one failed check, end the report at the assertion that `what`
  * fails, and return 1, the probe's failure status. */
@@ -301,8 +303,8 @@ static int through_links(void)
  * through links runs it; a script whose interpreter is that copy, which
  * /proc/self/exe then names; a copy on a tmpfs mounted noexec refused; and a
  * set-user-ID copy owned by root, which gives uid 1000 an effective uid of
- * 0 and on a tmpfs mounted nosuid does not. 0, or the probe's failure
- * status.
+ * 0 and on a tmpfs mounted nosuid does not, run by its descriptor and as a
+ * script's interpreter. 0, or the probe's failure status.
  */
 static int on_tmpfs(void)
 {
@@ -318,7 +320,8 @@ static int on_tmpfs(void)
     }
     report_held();
     if (copy_self(MNT_COPY, 04755) != 0 || write_script(MNT_SCRIPT, MNT_COPY) != 0 ||
-        copy_self(NOEXEC "/bin", 0755) != 0 || copy_self(NOSUID "/bin", 04755) != 0) {
+        write_script(MNT_NOSUID, NOSUID "/bin") != 0 || copy_self(NOEXEC "/bin", 0755) != 0 ||
+        copy_self(NOSUID "/bin", 04755) != 0) {
         return fail("copy the program to the tmpfs");
     }
     report_held();
@@ -357,6 +360,13 @@ static int on_tmpfs(void)
         return fail("a set-user-ID copy on a nosuid mount changed the effective uid");
     }
     report_held();
+    if (run_exec(MNT_SCRIPT, other, "euid", "0") != 0) {
+        return fail("a script's set-user-ID interpreter had no effective uid 0");
+    }
+    if (run_exec(MNT_NOSUID, other, "euid", other_text) != 0) {
+        return fail("a script's interpreter on a nosuid mount changed the effective uid");
+    }
+    report_held();
     return 0;
 }
 
@@ -366,7 +376,7 @@ static int image(int argc, char **argv)
     char exe[256];
     ssize_t n;
 
-    if (argc >= 2 && strncmp(argv[1], "/proc/self/fd/", 14) == 0) {
+    if (argc >= 2 && argv[1][0] == '/') {
         argc--;
         argv++;
     }

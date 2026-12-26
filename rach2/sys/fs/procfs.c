@@ -57,6 +57,7 @@
 #include "synthfs.h"
 #include "sysfs.h"
 #include "fd.h"
+#include "fasync.h"
 #include "file.h"
 #include "devfs.h"
 #include "krffs.h"
@@ -1436,8 +1437,23 @@ static int node_path_of(const struct open_file *file, const struct vfs_stat *st,
     return rc;
 }
 
+/** The path Linux shows of a memfd, "/memfd:NAME", from the heap: NULL for any
+ * other file, or without room. */
+static char *memfd_path(const struct open_file *file)
+{
+    const char *label = file->vmnt->type == &vfs_tmpfs_type ? tmpfs_label(file->vnode) : NULL;
+    char *path = label ? kmalloc(k_strlen(label) + 8u) : NULL;
+
+    if (path) {
+        k_memcpy(path, "/memfd:", 7);
+        k_memcpy(path + 7, label, k_strlen(label) + 1u);
+    }
+    return path;
+}
+
 /** Reconstruct the executable's present path, or an open file's, from the
- * reader's root (`dpath_seen`), with its description held.
+ * reader's root (`dpath_seen`), with its description held. A memfd has no
+ * path and is deleted, as Linux shows it (`memfd_path`).
  * A named file on a file-locked mount uses the rename sequence and waits
  * for changes with the namespace lock free. Other paths use that lock
  * (`path_ns_lock`), but for a directory's (`dpath_dir`).
@@ -1454,6 +1470,11 @@ static char *exe_file_path(struct open_file *file, int *deleted, int *err)
     *err = 0;
     if (!file || !file->vmnt) {
         return NULL;
+    }
+    path = memfd_path(file);
+    if (path) {
+        *deleted = 1;
+        return path;
     }
     fd_ofd_ref(file);
     if (file->name) {
@@ -3060,13 +3081,12 @@ static void ap_smaps_may(struct procfs_text *t, const vma_t *r)
 /**
  * Append the VmFlags line of smaps for the region `r`, the names Linux's
  * show_smap_vma_flags gives the flags this kernel keeps, in the order of
- * Linux's VM_ bits: access and possible access (`ap_smaps_may`), then gd
- * 0x100, pf 0x400, lo 0x2000, io 0x4000, dc 0x20000, de 0x40000, lf
- * 0x80000, ac 0x100000, nr 0x200000, wf 0x2000000, dd 0x4000000, hg
- * 0x20000000 and nh 0x40000000 (MADV_HUGEPAGE and MADV_NOHUGEPAGE), then
- * sl.
- * The vDSO's [vdso] is de,
- * and its [vvar] pf io de dd, as Linux's special mappings are.
+ * Linux's VM_ bits: access and possible access (`ap_smaps_may`), then gd 0x100,
+ * pf 0x400, lo 0x2000, io 0x4000, sr 0x8000 and rr 0x10000 (MADV_SEQUENTIAL and
+ * MADV_RANDOM), dc 0x20000, de 0x40000, lf 0x80000, ac 0x100000, nr 0x200000,
+ * wf 0x2000000, dd 0x4000000, hg 0x20000000 and nh 0x40000000 (MADV_HUGEPAGE
+ * and MADV_NOHUGEPAGE), then sl. The vDSO's [vdso] is de, and its [vvar] pf io
+ * de dd, as Linux's special mappings are.
  */
 static void ap_smaps_flags(struct procfs_text *t, const vma_t *r)
 {
@@ -3082,6 +3102,8 @@ static void ap_smaps_flags(struct procfs_text *t, const vma_t *r)
     ap_str(t, io ? " pf" : "");
     ap_str(t, (r->prot & VM_PROT_LOCKED) ? " lo" : "");
     ap_str(t, io ? " io" : "");
+    ap_str(t, (r->prot & VM_PROT_SEQREAD) ? " sr" : "");
+    ap_str(t, (r->prot & VM_PROT_RANDREAD) ? " rr" : "");
     ap_str(t, (r->prot & VM_PROT_DONTFORK) ? " dc" : "");
     ap_str(t, io || vdso ? " de" : "");
     ap_str(t, (r->prot & VM_PROT_LOCKONFAULT) ? " lf" : "");
@@ -5363,63 +5385,57 @@ static void ap_frames_as_kb(struct procfs_text *t, size_t frames)
  * Render /proc/meminfo from the physical frame pool.
  *
  * The pool is the whole of what this machine manages, so MemTotal and MemFree
- * are the two counts outright. Buffers and Cached are what the buffer cache
- * and the page caches hold, the disk window's and the file page cache's, and
+ * are the two counts outright. Buffers is what the buffer cache holds, Cached
+ * the pages of files, the disk window's, the file page cache's and those that
+ * only a mapping of the file still holds (`mem_file_frames`), and
  * KReclaimable the heap's freed runs it keeps mapped for reuse
  * (`kheap_reclaimable`), all of which reclaim gives back under pressure, so
- * MemAvailable is the free count and the three together, as Linux's
- * si_mem_available adds its reclaimable kernel memory, less the high
- * watermark, the reserve among it, which no program is given, as Linux
- * takes off `totalreserve_pages`; never below 0. Linux keeps back up to half
- * of the caches as well, for the working set they hold, which here would
- * move the figure as frames pass between the free count and the caches, and
- * the leak probes judge it across such moves. Shmem is the frames of tmpfs
- * files, memfds, System V segments and shared anonymous memory (mm/shmem.h),
- * which Cached includes, as Linux's does, but not MemAvailable, since only
- * swap can take them. SwapCached, which IGT
- * adds to Cached, is the frames the swap cache holds, and SwapTotal and
- * SwapFree the slots of the swap areas and the free ones (mm/swap.h), and
- * Zswap and Zswapped the frames zswap's pool takes and the pages it holds
- * in them (mm/zswap.h).
- * Active and Inactive, with their anon and file parts, and
+ * MemAvailable counts them with the free frames (`mem_available`). Shmem is
+ * the frames of tmpfs files, memfds, System V segments and shared anonymous
+ * memory (mm/shmem.h), which Cached includes, as Linux's does, but not
+ * MemAvailable, since only swap can take them. SwapCached, which IGT adds to
+ * Cached, is the frames the swap cache holds, and SwapTotal and SwapFree the
+ * slots of the swap areas and the free ones (mm/swap.h), and Zswap and
+ * Zswapped the frames zswap's pool takes and the pages it holds in them
+ * (mm/zswap.h). Active and Inactive, with their anon and file parts, and
  * Unevictable are the page lists (mm/lru.h), which hold the pages processes
  * map: Linux's lists hold its page cache's unmapped pages too, which here
- * Cached counts alone. HeapPages and HeapUsed are the kernel heap's pages
- * and the bytes in use inside it, for a test that makes and frees objects and
- * requires the heap back where it started. RcuPending counts queued
- * callbacks that have yet to return. RmapRecords counts the reverse map's
- * records, one for each user entry that maps a counted frame, RmapLost the
- * mappings since boot that no record could be had for, and RmapStale the
- * records a walk found naming another frame, which a missed change of an
- * entry would leave (mm/rmap.h). LowTotal and LowFree are the window's
- * frames, the memory below HARD_MEMORY_LIMIT that a device can be given and
- * `alloc_kernel_frame` takes from, under Linux's names for its low memory: a
- * test watches LowFree for the pool whose end makes a driver's allocation
- * fail. AnonHugePages is the memory transparent huge pages map, 2 MiB for each
- * one however many address spaces map it, the huge zero page aside
- * (`thp_mapped`). CommitLimit and Committed_AS are the overcommit policy's
- * limit and the pages committed (mm/commit.h, `vm_commit_pages`), which
- * Linux gives under the same names whatever the policy. Slab, last, is the
- * heap's pages but the buffer cache's, which the heap holds and Buffers
- * counts, in kilobytes: the kernel's own objects as Linux's slab holds them,
- * which BusyBox's nmeter adds to MemFree, Buffers and Cached, and subtracts
- * from MemTotal, for the memory in use. Every count is taken before the first
- * append, which may take a page for the heap.
+ * only Cached counts. HeapPages and HeapUsed are the kernel heap's pages and
+ * the bytes in use inside it, for a test that makes and frees objects and
+ * requires the heap back where it started. RcuPending counts queued callbacks
+ * that have yet to return. RmapRecords counts the reverse map's records, one
+ * for each user entry that maps a counted frame, RmapLost the mappings since
+ * boot that no record could be had for, and RmapStale the records a walk found
+ * naming another frame, which a missed change of an entry would leave
+ * (mm/rmap.h). LowTotal and LowFree are the window's frames, the memory below
+ * HARD_MEMORY_LIMIT that a device can be given and `alloc_kernel_frame` takes
+ * from, under Linux's names for its low memory: a test watches LowFree for the
+ * pool whose end makes a driver's allocation fail. AnonHugePages is the memory
+ * transparent huge pages map, 2 MiB for each one however many address spaces
+ * map it, the huge zero page aside (`thp_mapped`). CommitLimit and
+ * Committed_AS are the overcommit policy's limit and the pages committed
+ * (mm/commit.h, `vm_commit_pages`), which Linux gives under the same names
+ * whatever the policy. Slab, last, is the heap's pages but the buffer cache's,
+ * which the heap holds and Buffers counts, in kilobytes: the kernel's own
+ * objects as Linux's slab holds them, which BusyBox's nmeter adds to MemFree,
+ * Buffers and Cached, and subtracts from MemTotal, for the memory in use.
+ * Every count is taken before the first append, which may take a page for the
+ * heap.
  */
 static int procfs_gen_meminfo(struct procfs_text *t)
 {
     size_t total = frame_total_count();
     size_t free_frames = frame_free_total();
-    size_t kept = mem_wmark_high();
+    size_t available = mem_available();
     size_t low_total = frame_window_total_count();
     size_t low_free = frame_window_free_count();
     uint32_t buffers = bcache_resident();
-    uint32_t cached = pc_resident() + filecache_pages();
+    size_t cached = mem_file_frames();
     uint32_t kreclaim = kheap_reclaimable();
     uint32_t anon_huge = thp_mapped();
     uint32_t rcu_pending = rcu_callbacks_pending();
     uint32_t heap_pages = 0;
-    size_t heap_bytes = 0, available;
+    size_t heap_bytes = 0;
     size_t commit_limit_frames = commit_limit();
     size_t committed = vm_commit_pages();
     struct lru_counts lru;
@@ -5440,8 +5456,7 @@ static int procfs_gen_meminfo(struct procfs_text *t)
     ap_str(t, "MemFree:        ");
     ap_frames_as_kb(t, free_frames);
     ap_str(t, "MemAvailable:   ");
-    available = free_frames + buffers + cached + kreclaim;
-    ap_frames_as_kb(t, available > kept ? available - kept : 0);
+    ap_frames_as_kb(t, available);
     ap_str(t, "Buffers:        ");
     ap_frames_as_kb(t, buffers);
     ap_str(t, "Cached:         ");
@@ -5577,7 +5592,7 @@ static void gen_workingset(struct procfs_text *t, const struct lru_counts *lru)
 /** Append /proc/vmstat's lines of reclaim, pgsteal_kswapd to oom_kill, from
  * `mem_pressure_counts` and the scans of the page lists in `lru`, in
  * Linux's order; then, which Linux does not have, the victims of each
- * reason (pressure.h, OOM_STALL to OOM_SWAP) and the allocations
+ * reason (pressure.h, OOM_STALL to OOM_HEAP) and the allocations
  * refused with no victim to end. */
 static void gen_reclaim(struct procfs_text *t, const struct lru_counts *lru)
 {
@@ -5597,9 +5612,10 @@ static void gen_reclaim(struct procfs_text *t, const struct lru_counts *lru)
                                         "oom_kill_out_of_memory",
                                         "oom_kill_memory_max",
                                         "oom_kill_swap",
+                                        "oom_kill_heap",
                                         "oom_refused"};
     struct mem_pressure_counts pressure;
-    uint64_t n[17];
+    uint64_t n[18];
     int i;
 
     mem_pressure_counts(&pressure);
@@ -5619,8 +5635,9 @@ static void gen_reclaim(struct procfs_text *t, const struct lru_counts *lru)
     n[13] = pressure.oom_kills_by[OOM_EXHAUSTED];
     n[14] = pressure.oom_kills_by[OOM_MEMORY_MAX];
     n[15] = pressure.oom_kills_by[OOM_SWAP];
-    n[16] = pressure.oom_refused;
-    for (i = 0; i < 17; i++) {
+    n[16] = pressure.oom_kills_by[OOM_HEAP];
+    n[17] = pressure.oom_refused;
+    for (i = 0; i < 18; i++) {
         ap_ch(t, '\n');
         ap_str(t, names[i]);
         ap_ch(t, ' ');
@@ -7157,11 +7174,11 @@ static int procfs_gen_netarp(struct procfs_text *t)
  *
  * The state numbers are Linux's, which this stack's own enumeration does not
  * match, so they are mapped (`tcp_state_to_linux`): a reader prints the name
- * for the number it is given. `uid` and `inode` come from the block rather
- * than from its socket, which is cleared while a connection is still
- * closing. A listener's local address is the one it was bound to, 0.0.0.0
- * for one bound to INADDR_ANY. After Linux's columns each line has this
- * stack's own, as `struct tcp_row` describes them: the peer's window, the
+ * for the number it is given. `uid` comes from the block rather than from its
+ * socket, which is cleared while a connection is still closing, and `inode` is
+ * then 0, as on Linux. A listener's local address is the one it was bound to,
+ * 0.0.0.0 for one bound to INADDR_ANY. After Linux's columns each line has
+ * this stack's own, as `struct tcp_row` describes them: the peer's window, the
  * congestion window, the bytes in flight and unsent, the two timers, and the
  * transmits the driver refused and for how long.
  */
@@ -8318,18 +8335,38 @@ static void ap_loopattr(struct procfs_text *t, int key, const char *name)
     }
 }
 
+/** Render the attribute `name` of a queue that differs between disks, from the
+ * disk's `row`: 1, or 0 with nothing written for any other name. */
+static int ap_queueattr(struct procfs_text *t, const struct devfs_disk_row *row, const char *name)
+{
+    if (same_word(name, "discard_max_bytes")) {
+        ap_u64(t, row->discard_bytes);
+    } else if (same_word(name, "discard_granularity")) {
+        ap_u32(t, row->discard_bytes != 0 ? (uint32_t)BLOCK_SECTOR_SIZE : 0u);
+    } else if (same_word(name, "max_sectors_kb")) {
+        ap_u32(t, row->request_sectors / 2u);
+    } else if (same_word(name, "read_ahead_kb")) {
+        ap_u32(t, row->ahead_sectors / 2u);
+    } else if (same_word(name, "rotational")) {
+        ap_u32(t, (uint32_t)row->rotates);
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
 /**
  * Render the attribute `attr` of the /sys directory `node` of the disk node
  * `key`, as Linux's files of the same names give it for lsblk and the
  * programs like it: a disk's or a partition's numbers, size in 512-byte
  * sectors, first sector and number, a disk's range of minor numbers and
- * whether it is a removable stick, its uevent; its queue's sizes, a transfer
- * of at most 128 KiB, the discard its device takes, in 512-byte pieces, and
- * no scheduler; its device's model,
- * serial number and vendor, "USB" or "ATA"; and a loop device's `loop`
- * attributes (`ap_loopattr`). Another attribute of a disk, a partition or
- * a queue is 0, and a device's revision is empty. -ENOENT for no such
- * attribute or disk node.
+ * whether it is a removable stick, its uevent; its queue's sizes, the most
+ * one request moves and a file has read ahead, whether the disk turns, the
+ * discard its device takes, in 512-byte pieces, and no scheduler; its device's
+ * model, serial number and vendor, "USB" or "ATA"; and a loop device's `loop`
+ * attributes (`ap_loopattr`). Another attribute of a disk, a partition or a
+ * queue is 0, and a device's revision is empty. -ENOENT for no such attribute
+ * or disk node.
  */
 static int procfs_gen_blockattr(struct procfs_text *t, int node, int key, int attr)
 {
@@ -8369,20 +8406,13 @@ static int procfs_gen_blockattr(struct procfs_text *t, int node, int key, int at
                                               : "");
     } else if (node == SYSFS_BLOCK_LOOP) {
         ap_loopattr(t, key, name);
-    } else if (same_word(name, "discard_max_bytes")) {
-        ap_u64(t, row.discard_bytes);
-    } else if (same_word(name, "discard_granularity")) {
-        ap_u32(t, row.discard_bytes != 0 ? (uint32_t)BLOCK_SECTOR_SIZE : 0u);
-    } else {
+    } else if (!ap_queueattr(t, &row, name)) {
         static const char *const fixed[][2] = {{"range", "16"},
                                                {"ext_range", "256"},
                                                {"capability", "50"},
                                                {"scheduler", "[none]"},
                                                {"zoned", "none"},
-                                               {"max_sectors_kb", "128"},
                                                {"nr_requests", "4"},
-                                               {"read_ahead_kb", "128"},
-                                               {"rotational", "1"},
                                                {"hw_sector_size", "512"},
                                                {"logical_block_size", "512"},
                                                {"physical_block_size", "512"},
@@ -13738,6 +13768,7 @@ static int procfs_gen_fdinfo(struct procfs_text *t, int pid, int fd, uint32_t pi
     if (e->ofd) {
         flags |=
             e->ofd->status_flags & (OFD_EXCL | OFD_APPEND | OFD_NONBLOCK | OFD_SYNC | OFD_DIRECT);
+        flags |= fasync_on(e->ofd) ? OFD_ASYNC : 0;
     }
     if (e->flags & FD_FLAG_PATH) {
         flags |= 010000000u;

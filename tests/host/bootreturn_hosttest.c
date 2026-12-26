@@ -1,9 +1,11 @@
 /**
  * bootreturn_hosttest.c: `bootctl return` on the fallback after the
  * candidate's root image did not come up, and the blocks `bootctl` puts in a
- * menu that a loss of power cut short, in a block of its own or in a command of
- * the user's, what it reads of a menu with a block that is not whole, and the
- * end `bootctl config` gives a menu.
+ * menu that a loss of power cut short, in a block of its own or in a command
+ * of the user's, what it reads of a menu with a block that is not whole, what
+ * a loss of power leaves of an entry behind a block that is replaced, a slot
+ * with a line joined to a block or the rest of one, which the next command
+ * mends, and the end `bootctl config` gives a menu.
  *
  * host-tools: mkfatfixture
  * host-deps: tests/host/compat/command_host.c tools/etude/capture.c
@@ -18,12 +20,47 @@
  * rows give it. The host has no root image under /data, so a row that comes as
  * far as the image finds nothing to mend there.
  */
-#define main bootctl_main
+#include <sys/types.h>
+#include <unistd.h>
+
+static ssize_t slot_write(int fd, const void *buf, size_t len);
+
+#define main  bootctl_main
+#define write slot_write
 #include "../../utils/bootctl.c"
+#undef write
 #undef main
 
 #include "command_host.h"
 #include "fixdir_host.h"
+
+/* The menu slot as each write of one sector left it, while `kept_on`, which a
+ * loss of power behind that write leaves too. */
+#define SLOT_BYTES 8192
+#define KEPT_MAX   256
+static uint8_t kept[KEPT_MAX][SLOT_BYTES];
+static int kept_count, kept_on;
+
+/** The write that `bootctl.c` calls: keeps the slot behind it. */
+static ssize_t slot_write(int fd, const void *buf, size_t len)
+{
+    ssize_t n = write(fd, buf, len);
+    uint32_t i, each = bs.cluster_sectors;
+
+    if (!kept_on || len != BOOTSLOT_SECTOR || kept_count == KEPT_MAX) {
+        return n;
+    }
+    for (i = 0; i < SLOT_BYTES / BOOTSLOT_SECTOR; i++) {
+        off_t lba = bs.data_start + (bs.menu.chain[i / each] - 2) * each + i % each;
+
+        if (pread(fd, kept[kept_count] + i * BOOTSLOT_SECTOR, BOOTSLOT_SECTOR,
+                  lba * BOOTSLOT_SECTOR) != BOOTSLOT_SECTOR) {
+            return -1;
+        }
+    }
+    kept_count++;
+    return n;
+}
 
 /* The environment block a boot of the fallback finds, NULL for a key that is
  * not there, and what `return` is to do. */
@@ -323,6 +360,31 @@ static int user_rows(const char *marked, int cr)
 #define ROOT     ROOT_HEAD ROOT_IF ROOT_END
 #define MINE_IF  "if\n    true; then\n    boot\nfi\n"
 
+/* The blocks' lines as `bootctl` writes them, for the menus that have a part of
+ * a block only, and comments that put a cut in one at a sector's start. */
+#define LOAD_REST    "payload=auto; fi\n    boot\n"
+#define TRIAL_NAME   "# bootctl rootimage: one boot of a root image\n"
+#define TRIAL_SEARCH "    search --no-floppy --fs-uuid --set=root A-1\n"
+#define TRIAL_LOAD                                                                     \
+    TRIAL_SEARCH                                                                       \
+    "    multiboot2 /boot/kernel rach2.rootimage=UUID=A-1:/r.img rach2.slot=trialroot" \
+    " a=1\n    if [ \"$grub_platform\" = pc ]; then set gfx" LOAD_REST
+#define TRIAL_ENTRY                                                                              \
+    "menuentry \"Rach2 once from the root image UUID=A-1:/r.img\" --id trialroot {\n" TRIAL_LOAD \
+    "}\n"
+#define TRIAL_IF                                       \
+    "if [ \"${next_entry}\" = \"trialroot\" ]; then\n" \
+    "    set next_entry=\n    save_env next_entry\n" TRIAL_LOAD "fi\n"
+#define CHECK_LOAD                                                                                 \
+    TRIAL_SEARCH "    multiboot2 /boot/recovery rach2.root=ram rach2.slot=recovery rach2.fsck=A\n" \
+                 "    module2 /boot/recovery.krffs\n"                                              \
+                 "    if [ \"$grub_platform\" = pc ]; then set gfx" LOAD_REST                      \
+                 "fi\n# bootctl fsck: end\n"
+#define CHECK_SET "    set next_entry=\n    save_env next_entry\n" CHECK_LOAD
+#define PAD8      "########"
+#define PAD64     PAD8 PAD8 PAD8 PAD8 PAD8 PAD8 PAD8 PAD8
+#define PAD384    PAD64 PAD64 PAD64 PAD64 PAD64 PAD64
+
 /* Menus as a write that was cut off, or a person, may have left them in the
  * slot, and what is read of each. */
 static const struct {
@@ -358,16 +420,20 @@ static const struct {
      TEXT(USER ROOT_HEAD "if [ \"${next_entry}\" = \"trialroot\" ]; then\n    boot\nfi; echo b\n"),
      TEXT(USER " echo b\n")},
     {"the start of one block and the end of the other",
-     TEXT(USER FSCK_HEAD IF_FSCK
-          "    save_env nepayload=auto; fi\n    boot\n}\n" ROOT_IF ROOT_END MINE),
-     TEXT(USER MINE)},
+     TEXT(USER PAD384 PAD8 PAD8 PAD8 "\n" FSCK_HEAD IF_FSCK "    save_env ne" LOAD_REST
+                                     "}\n" TRIAL_IF ROOT_END MINE),
+     TEXT(USER PAD384 PAD8 PAD8 PAD8 "\n" MINE)},
     {"a person's entry between the two",
-     TEXT(USER FSCK_HEAD IF_FSCK "    boot\nfi\n" MINE ROOT_IF ROOT_END),
-     TEXT(USER MINE ROOT_IF ROOT_END)},
+     TEXT(USER FSCK_HEAD IF_FSCK "    boot\nfi\n" MINE ROOT_IF ROOT_END), TEXT(USER MINE)},
+    {"a last line alone", TEXT(USER ROOT_END MINE), TEXT(USER MINE)},
     {"a last line that has no newline", TEXT(USER ROOT_HEAD "# bootctl rootimage: end"),
      TEXT(USER ROOT_HEAD "# bootctl rootimage: end")},
-    {"a line joined to a whole block", TEXT(USER "echo a \\\n" ROOT),
-     TEXT(USER "echo a \\\n" ROOT)},
+    {"a line joined to a whole block", TEXT(USER "echo a \\\n" ROOT), TEXT(USER ROOT)},
+    {"the end of a line joined to a whole block, and an entry behind it",
+     TEXT("set a=1; echo a \\\n" FSCK_HEAD IF_FSCK FSCK_TAIL MINE),
+     TEXT("set a=1; \n#######\n" FSCK_HEAD IF_FSCK FSCK_TAIL MINE)},
+    {"an if of a person's around a whole block", TEXT(USER "if true; then\n" ROOT "fi\n" MINE),
+     TEXT(USER "if true; then\n" ROOT "fi\n" MINE)},
     {"a line joined to a block without its last line",
      TEXT(USER "echo a \\\n" FSCK_HEAD IF_FSCK "    boot\nfi\n"), TEXT(USER)},
 };
@@ -397,6 +463,24 @@ static int menu_clear(const char *line)
     return clear;
 }
 
+/** Whether GRUB runs a `boot` of `menu` as it reads it, one that is in no `if`,
+ *  entry or function, so that each start goes there and shows no menu. */
+static int menu_boots(void)
+{
+    uint32_t at = 0, next, p;
+
+    while (at < menu_len && (next = script_read(at, 1)) > at) {
+        for (p = at; p < next && (menu[p] == '#' || isspace(menu[p]));) {
+            p = menu[p] == '#' ? menu_next(p) : p + 1;
+        }
+        if (next - p > 4 && memcmp(menu + p, "boot", 4) == 0 && !isalnum(menu[p + 4])) {
+            return 1;
+        }
+        at = next;
+    }
+    return 0;
+}
+
 /** Read each menu of `left_rows` from the slot, and put both of bootctl's
  *  blocks in, of which the menu then has one each, whatever it had before, and
  *  the last lines that had no block. Returns how many rows failed. */
@@ -416,12 +500,14 @@ static int read_rows(void)
             bad++;
             continue;
         }
+        menu_pack(); /* the comments in place of what was taken out */
         trial = 1 + menu_count(TRIAL_END) - menu_count(TRIAL_BEGIN);
         check = 1 + menu_count(FSCK_END) - menu_count(FSCK_BEGIN);
         if (menu_len != left_rows[i].left_len || memcmp(menu, left_rows[i].left, menu_len) != 0 ||
-            block_put(0) != 0 || block_put(1) != 0 || menu_count(TRIAL_BEGIN) != 1 ||
-            menu_count(TRIAL_END) != trial || menu_count(FSCK_BEGIN) != 1 ||
-            menu_count(FSCK_END) != check || !menu_clear(TRIAL_BEGIN) || !menu_clear(FSCK_BEGIN) ||
+            menu_load() != 0 || block_put(0) != 0 || block_put(1) != 0 ||
+            menu_count(TRIAL_BEGIN) != 1 || menu_count(TRIAL_END) != trial ||
+            menu_count(FSCK_BEGIN) != 1 || menu_count(FSCK_END) != check ||
+            !menu_clear(TRIAL_BEGIN) || !menu_clear(FSCK_BEGIN) ||
             menu_open((const char *)menu, menu_len) != 0) {
             fprintf(stderr, "  FAIL: %s\n", left_rows[i].name);
             bad++;
@@ -429,6 +515,214 @@ static int read_rows(void)
     }
     close(devfd);
     devfd = -1;
+    return bad;
+}
+
+/* Menus in which GRUB runs a part of a block at every start, and what the next
+ * command that writes the disk leaves of each in the slot, without the comments
+ * that say what was taken out. */
+static const struct {
+    const char *name;
+    const char *text, *left;
+    int notes;
+} mend_rows_of[] = {
+    {"a line joined to recovery's check", USER "echo a \\\n" FSCK_HEAD IF_FSCK FSCK_TAIL,
+     USER FSCK_HEAD IF_FSCK FSCK_TAIL, 1},
+    {"the same with an entry behind it", USER "echo a \\\n" FSCK_HEAD IF_FSCK FSCK_TAIL MINE,
+     USER "########\n" FSCK_HEAD IF_FSCK FSCK_TAIL MINE, 1},
+    {"the end of a trial root", USER MINE "    save_env next_entry\n" TRIAL_LOAD "fi\n" ROOT_END,
+     USER MINE, 1},
+    {"the end of a check", USER MINE CHECK_LOAD, USER MINE, 1},
+    {"the end of a block in front of an entry", USER CHECK_LOAD MINE, USER MINE, 1},
+    {"the end of a block behind the start of a comment",
+     USER PAD384 PAD64 PAD8 PAD8 PAD8 PAD8 PAD8
+     "#######\n# h2 once from the root image UUID=A-1:/r.img\" --id trialroot {\n" TRIAL_LOAD
+     "}\n" TRIAL_IF ROOT_END MINE,
+     USER PAD384 PAD64 PAD8 PAD8 PAD8 PAD8 PAD8 "#######\n# \n" MINE, 1},
+    {"the end of a block that ends a person's entry",
+     USER "menuentry two {\n    linux /v\n" TRIAL_SEARCH "    boot\n}\n" TRIAL_IF ROOT_END, USER,
+     1},
+    {"a trial root without its first line", USER TRIAL_ENTRY TRIAL_IF ROOT_END, USER TRIAL_ENTRY,
+     2},
+    {"a check behind three letters of an entry",
+     USER PAD384 PAD64 "\n" TRIAL_NAME "men"
+                       "entry}\" = \"fsck\" ]; then\n" CHECK_SET,
+     USER PAD384 PAD64 "\n", 1},
+    {"a check cut in its first line",
+     USER PAD384 PAD64 PAD8 PAD8
+     "####\n# bootctl fsck: armed at 1766ve_env next_entry\n" CHECK_LOAD,
+     USER PAD384 PAD64 PAD8 PAD8 "####\n", 1},
+    {"the end of an entry of a person's", USER "    linux /v\n    boot\n}\n" MINE,
+     USER "    linux /v\n    boot\n}\n" MINE, 1},
+    {"the same with no kernel", USER "    boot\n}\n" MINE, USER "    boot\n}\n" MINE, 0},
+    {"a person's kernel started at once", USER "linux /v\nboot\n" MINE,
+     USER "linux /v\nboot\n" MINE, 0},
+    {"whole blocks", USER TRIAL_NAME TRIAL_ENTRY TRIAL_IF ROOT_END FSCK_HEAD IF_FSCK CHECK_SET MINE,
+     USER TRIAL_NAME TRIAL_ENTRY TRIAL_IF ROOT_END FSCK_HEAD IF_FSCK CHECK_SET MINE, 0},
+    {"a whole menu", USER FSCK_HEAD IF_FSCK FSCK_TAIL MINE, USER FSCK_HEAD IF_FSCK FSCK_TAIL MINE,
+     0},
+};
+
+/** Whether GRUB would run the entry MINE in every slot that `kept` has, each as
+ *  a loss of power behind one write leaves it. */
+static int kept_mine(void)
+{
+    int i, clear = 1;
+
+    for (i = 0; i < kept_count; i++) {
+        memcpy(menu, kept[i], SLOT_BYTES);
+        for (menu_len = SLOT_BYTES; menu_len > 0 && menu[menu_len - 1] == '#'; menu_len--) {
+        }
+        clear &= menu_count("menuentry mine {") == 1 && menu_clear("menuentry mine {");
+    }
+    return clear;
+}
+
+/** Open the disk for a command that writes, with each menu of `mend_rows_of` in
+ *  the slot, which is mended then, and for `status`, which leaves it. An entry
+ *  behind what is taken out is there after each write. Returns how many rows
+ *  failed. */
+static int mend_rows(void)
+{
+    uint32_t i, size;
+    int bad = 0, read_only, wrong;
+
+    for (i = 0; i < 2 * sizeof(mend_rows_of) / sizeof(mend_rows_of[0]); i++) {
+        const char *text = mend_rows_of[i / 2].text, *left = mend_rows_of[i / 2].left;
+
+        read_only = i % 2 == 0;
+        size = (uint32_t)strlen(text);
+        wrong = open_volume() != 0 ||
+                bootslot_write_menu(&bs, (const uint8_t *)text, size, errbuf, sizeof(errbuf)) != 0;
+        close(devfd);
+        kept_count = 0;
+        kept_on = 1;
+        wrong |= read_only ? open_partition(O_RDONLY) != 0 || slot_read() != 0 || menu_read() != 0
+                           : open_slot() != 0;
+        kept_on = 0;
+        wrong |= note_count != mend_rows_of[i / 2].notes ||
+                 (strstr(text, "menuentry mine {") != NULL && !kept_mine()) ||
+                 bootslot_read_menu(&bs, menu, errbuf, sizeof(errbuf)) != 0;
+        close(devfd);
+        devfd = -1;
+        for (menu_len = bs.menu.size; menu_len > 0 && menu[menu_len - 1] == '#'; menu_len--) {
+        }
+        menu_pack();
+        left = read_only ? text : left;
+        if (wrong || menu_len != strlen(left) || memcmp(menu, left, menu_len) != 0) {
+            fprintf(stderr, "  FAIL: %s, %s\n", mend_rows_of[i / 2].name,
+                    read_only ? "read" : "mended");
+            bad++;
+        }
+    }
+    return bad;
+}
+
+/** Put `text` at the end of the menu slot, as a person's edit does. Returns 0,
+ *  or -1. */
+static int person_put(const char *text)
+{
+    return menu_load() != 0 || menu_add(text, strlen(text), "a person's entry") != 0 ||
+                   bootslot_write_menu(&bs, menu, menu_len, errbuf, sizeof(errbuf)) != 0
+               ? -1
+               : 0;
+}
+
+/* How each thing of a person's begins that `behind_rows` has in the slot: one
+ * in front of the blocks, and three pieces behind them. */
+static const char *const heads[] = {"set timeout=5\n", "menuentry 'my", "menuentry two",
+                                    "set mine=2\n", "menuentry three"};
+#define HEADS 5
+
+/** Make the slot of `behind_rows`: a line, the trial root's block, an entry,
+ *  recovery's check, another, the line of the volumes left with faults, and a
+ *  third. Returns 0, or -1. */
+static int behind_put(void)
+{
+    static const char left[] = "01234567-89ab-cdef-0123-456789abcdef";
+
+    if (open_slot() != 0 || bootslot_write_menu(&bs, (const uint8_t *)USER, sizeof(USER) - 1,
+                                                errbuf, sizeof(errbuf)) != 0) {
+        return -1;
+    }
+    if (menu_load() != 0 || block_put(0) != 0 ||
+        person_put(
+            "menuentry 'my \"one\"' {\n    linux /vmlinuz a=1 \\\n        b=2\n    boot\n}\n") !=
+            0 ||
+        menu_load() != 0 || block_put(1) != 0 ||
+        person_put("menuentry two {\n    boot\n}\nset mine=2\n") != 0) {
+        return -1;
+    }
+    return menu_load() != 0 || left_put(left) != 0 || menu_store() != 0
+               ? -1
+               : person_put("menuentry three { boot; }\n");
+}
+
+/** Check the slot as each write kept it: GRUB would run each of `heads`, once,
+ *  and start no block by itself. Returns how many checks failed. */
+static int kept_rows(void)
+{
+    int n, i, bad = 0;
+
+    for (n = 0; n < kept_count; n++) {
+        memcpy(menu, kept[n], SLOT_BYTES);
+        menu_len = SLOT_BYTES;
+        if (menu_boots()) {
+            fprintf(stderr, "  FAIL: a loss of power behind write %d starts a block\n", n + 1);
+            bad++;
+        }
+        for (i = 0; i < HEADS; i++) {
+            if (menu_count(heads[i]) != 1 || !menu_clear(heads[i])) {
+                fprintf(stderr, "  FAIL: a loss of power behind write %d loses %s\n", n + 1,
+                        heads[i]);
+                bad++;
+            }
+        }
+    }
+    return bad;
+}
+
+/** How many of `menu`'s two blocks are not in it once, for GRUB to run. */
+static int block_faults(void)
+{
+    return (menu_count(TRIAL_BEGIN) != 1 || !menu_clear(TRIAL_BEGIN)) +
+           (menu_count(FSCK_BEGIN) != 1 || !menu_clear(FSCK_BEGIN));
+}
+
+/**
+ * Replace both of bootctl's blocks and take the line of the volumes left with
+ * faults out, where a person has put an entry behind each: no write loses an
+ * entry (`kept_rows`), and all end where they were. Then replace them with one
+ * more line behind each time, until the slot has no room for the comments left
+ * in the blocks' places: the comments go, and the blocks and lines are there.
+ * Returns how many checks failed.
+ */
+static int behind_rows(void)
+{
+    uint32_t at[HEADS];
+    int i, bad = behind_put() != 0;
+
+    for (i = 0; i < HEADS; i++) {
+        at[i] = menu_line(0, heads[i]);
+    }
+    kept_on = 1;
+    bad += menu_load() != 0 || left_put("") != 0 || block_put(0) != 0 || block_put(1) != 0 ||
+           block_put(1) != 0 || block_put(0) != 0;
+    kept_on = 0;
+    for (i = 0; i < HEADS; i++) {
+        bad += menu_line(0, heads[i]) != at[i];
+    }
+    bad += block_faults() + (kept_count < 20) + kept_rows();
+    bad += menu_load() != 0;
+    for (i = 0; i < 6; i++) {
+        bad += block_put(i % 2) != 0 || person_put("set mine=3\n") != 0 || menu_load() != 0;
+    }
+    bad += block_faults() + (menu_count("set mine=3\n") != 6);
+    close(devfd);
+    devfd = -1;
+    if (bad) {
+        fprintf(stderr, "  FAIL: entries of a person's behind blocks: %d\n", bad);
+    }
     return bad;
 }
 
@@ -484,6 +778,28 @@ static int full_rows(void)
     return bad;
 }
 
+/** What `bootctl status` prints of a block's boot words is the word alone, with
+ *  either kind of line end behind it. Returns how many checks failed. */
+static int word_rows(void)
+{
+    static const char *const texts[] = {"    multiboot2 /k rach2.fsck=U,V\r\n    boot\r\n",
+                                        "    multiboot2 /k rach2.fsck=U,V\n    boot\n",
+                                        "    multiboot2 /k rach2.fsck=U,V a=1\n",
+                                        "    multiboot2 /k rach2.fsck=U,V"};
+    uint32_t i, at;
+    int len, bad = 0;
+
+    for (i = 0; i < sizeof(texts) / sizeof(texts[0]); i++) {
+        menu_len = (uint32_t)strlen(texts[i]);
+        memcpy(menu, texts[i], menu_len);
+        if (!menu_boot_word("rach2.fsck=", 0, menu_len, &at, &len) || at != 18 || len != 14) {
+            fprintf(stderr, "  FAIL: a boot word that status prints: %u\n", (unsigned)i);
+            bad++;
+        }
+    }
+    return bad + menu_boot_word("rach2.rootimage=", 0, menu_len, &at, &len);
+}
+
 /** Run the rows. Returns 1 when a check failed, else 0. */
 int main(void)
 {
@@ -499,6 +815,9 @@ int main(void)
         fails += user_rows(marked_menus[i / 2], (int)(i % 2));
     }
     fails += read_rows();
+    fails += mend_rows();
+    fails += behind_rows();
+    fails += word_rows();
     fails += full_rows();
     fails += config_rows();
     if (fails == 0) {

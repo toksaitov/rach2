@@ -2,8 +2,9 @@
  * grow_measured.c: the scenario of machine.grow.measured: growroot on the
  * recovery system grows a 1 GiB ext2 root to the end of a 16 GiB disk at
  * the memory the grow was measured to need, writing only inside the set
- * growset computes; and the same grow stopped inside resize2fs at a write
- * it reports is finished by running growroot again.
+ * growset computes; and the same grow stopped inside resize2fs, at the first
+ * added group and at the block of the resize inode, is finished by running
+ * growroot again.
  */
 #include <inttypes.h>
 #include <stdio.h>
@@ -168,6 +169,84 @@ static uint32_t descriptor_table(struct etude_case *c, const char *one)
     return itable;
 }
 
+/** Give the 32-bit word at byte `at` of the `len` bytes at `b`, 0 past them. */
+static uint32_t word_at(const unsigned char *b, size_t len, uint64_t at)
+{
+    if (b == NULL || at + 4 > len)
+        return 0;
+    return (uint32_t)b[at] | (uint32_t)b[at + 1] << 8 | (uint32_t)b[at + 2] << 16 |
+           (uint32_t)b[at + 3] << 24;
+}
+
+/**
+ * Give the double indirect block of the resize inode, 7, of the volume whose
+ * first group is the file `head`: the only block the inode names itself.
+ */
+static uint32_t resize_block(const char *head)
+{
+    size_t len = 0;
+    unsigned char *b = (unsigned char *)read_file(head, &len);
+    uint32_t inode_size = word_at(b, len, 1024 + 88) & 0xffff;
+    uint64_t inode = (uint64_t)word_at(b, len, 4096 + 8) * 4096 + 6 * (uint64_t)inode_size;
+    uint32_t block = word_at(b, len, inode + 40 + 13 * 4);
+
+    free(b);
+    return block;
+}
+
+/**
+ * Stop a grow on the overlay `three` as resize2fs clears `block`, the resize
+ * inode's, to make that inode again; then check the volume and run growroot
+ * once more.
+ */
+static int resize_inode_step(struct etude_case *c, uint32_t block)
+{
+    static const char *const disks[] = {"three", NULL};
+    char why[300], *out = NULL;
+    int st, stopped, said, mended, grown, clean;
+    struct drive d;
+
+    if (etude_step(c, "resize-inode") != ETUDE_OK)
+        return 1;
+    grow_boot(&d, c, "recovery", disks, "~ #");
+    if (block == 0 && !d.failed) {
+        d.failed = 1;
+        snprintf(d.why, sizeof(d.why), "the volume's head names no block of the resize inode");
+    }
+    st = grow_shell(&d, "GROW", &out,
+                    "TEST_IO_BLOCK=%" PRIu32 " TEST_IO_WRITE_ABORT=1 growroot MBRID=%s,1", block,
+                    ID);
+    snprintf(why, sizeof(why), "Aborting due to I/O to block %" PRIu32, block);
+    stopped = st == 1 && out != NULL && strstr(out, why) != NULL;
+    free(out);
+    out = NULL;
+    st = grow_shell(&d, "FSCK", &out, "/sbin/e2fsck -fn /dev/disk0p1");
+    said = st == 4 && out != NULL && strstr(out, "Resize inode not valid") != NULL &&
+           strstr(out, "Filesystem still has errors") != NULL;
+    free(out);
+    out = NULL;
+    snprintf(why, sizeof(why), "e2fsck -fn ended with status %d over a wrong resize inode", st);
+    st = grow_shell(&d, "GROW", &out, "growroot MBRID=%s,1", ID);
+    mended = out != NULL && strstr(out, "growroot: check: /dev/disk0p1 has only what a grow that "
+                                        "was cut leaves") != NULL;
+    grown = st == 0 && out != NULL && strstr(out, grown_line) != NULL;
+    free(out);
+    clean = fsck_clean(&d);
+    drive_stop(&d);
+    if (drive_halted())
+        return 1;
+    grow_assert(c, "inode-stopped", stopped,
+                d.failed ? d.why : "resize2fs did not stop at the resize inode's block");
+    grow_assert(c, "inode-said", said, d.failed ? d.why : why);
+    grow_assert(c, "inode-mended", mended,
+                d.failed ? d.why : "growroot run again did not say what the cut grow left");
+    grow_assert(c, "inode-grown", grown,
+                d.failed ? d.why : "growroot run again did not grow the volume");
+    grow_assert(c, "inode-clean", clean,
+                d.failed ? d.why : "e2fsck -fn found the volume not clean");
+    return 0;
+}
+
 static int measured_records(struct etude_case *c, const char *measures)
 {
     size_t len = 0;
@@ -187,15 +266,18 @@ static int measured_records(struct etude_case *c, const char *measures)
  * Grow on the overlay `one`, judge its writes and its measures, write a file
  * at the end of the grown volume, read the descriptor of the first added
  * group, and stop a grow on the overlay `two` inside resize2fs at the first
- * write of that group's inode table.
+ * write of that group's inode table, and one on `three` at the resize inode.
  */
 int etude_scenario(struct etude_case *c)
 {
     static const char *const one_disks[] = {"one", NULL}, *const two_disks[] = {"two", NULL};
-    static const char *const every[] = {
-        "measured-image", "grown",       "entry",          "clean",   "inside-set",     "measures",
-        "end-file",       "end-clean",   "descriptor",     "stopped", "stopped-report", "refused",
-        "finished",       "rerun-entry", "finished-clean", NULL};
+    static const char *const every[] = {"measured-image", "grown",          "entry",
+                                        "clean",          "inside-set",     "measures",
+                                        "end-file",       "end-clean",      "descriptor",
+                                        "stopped",        "stopped-report", "refused",
+                                        "finished",       "rerun-entry",    "finished-clean",
+                                        "inode-stopped",  "inode-said",     "inode-mended",
+                                        "inode-grown",    "inode-clean",    NULL};
     const char *base = etude_artifact(c, "base"), *one;
     char why[300], last_text[32] = "", head[1024], map[1024], measures[1024], *image, *text = NULL;
     char *out = NULL;
@@ -377,6 +459,8 @@ int etude_scenario(struct etude_case *c)
         "growroot run again did not find the entry already at the disk's end");
     grow_assert(c, "finished-clean", clean,
                 d.failed ? d.why : "e2fsck -fn found the volume not clean");
+    if (resize_inode_step(c, resize_block(head)) != 0)
+        return 1;
     grow_clean();
     return 0;
 }

@@ -268,8 +268,12 @@ static int disk_write(block_device_t *d, uint64_t lba, uint32_t count, const voi
  * the flags, the deadline's period and its periods, the most sectors a
  * request moves, the two polled calls, the two a sleeping device has, the
  * device this one's bytes live on, and the driver's own pointer. */
-static block_device_t disk = {
-    512, DISK_SECTORS, BLOCK_FAULT_SAFE, 0, 0, RUN_SECTORS, disk_read, disk_write, 0, 0, 0, 0};
+static block_device_t disk = {.sector_size = 512,
+                              .sector_count = DISK_SECTORS,
+                              .flags = BLOCK_FAULT_SAFE,
+                              .max_sectors = RUN_SECTORS,
+                              .read = disk_read,
+                              .write = disk_write};
 
 /** A block request, made here by calling the device's polled read or write
  *  directly, in place of the kernel's request pool. */

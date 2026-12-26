@@ -1,0 +1,149 @@
+debugfs and the attributes of a volume that lacks the feature.
+
+ext2fs_xattrs_open refuses a volume that has neither ext_attr nor
+inline_data. ea_set, ea_get, ea_rm and ea_list returned past their message
+then, so that a value was dropped without a word. Each gives the error now,
+as it does the others. stat, which prints the attributes of every inode it
+shows, stays silent.
+
+--- a/debugfs/xattrs.c
++++ b/debugfs/xattrs.c
+@@ -90,7 +90,8 @@
+ 	return 0;
+ }
+ 
+-void dump_inode_attributes(FILE *out, ext2_ino_t ino)
++/* Print the attributes of `ino`, if it has any, and give the error met. */
++static errcode_t list_attributes(FILE *out, ext2_ino_t ino)
+ {
+ 	struct ext2_xattr_handle *h;
+ 	size_t sz;
+@@ -98,7 +99,7 @@
+ 
+ 	err = ext2fs_xattrs_open(current_fs, ino, &h);
+ 	if (err)
+-		return;
++		return err;
+ 
+ 	err = ext2fs_xattrs_read(h);
+ 	if (err)
+@@ -110,17 +111,22 @@
+ 
+ 	fprintf(out, "Extended attributes:\n");
+ 	err = ext2fs_xattrs_iterate(h, dump_attr, out);
+-	if (err)
+-		goto out;
+ 
+ out:
+-	err = ext2fs_xattrs_close(&h);
++	(void) ext2fs_xattrs_close(&h);
++	return err;
++}
++
++void dump_inode_attributes(FILE *out, ext2_ino_t ino)
++{
++	(void) list_attributes(out, ino);
+ }
+ 
+ void do_list_xattr(int argc, ss_argv_t argv, int sci_idx EXT2FS_ATTR((unused)),
+ 		   void *infop EXT2FS_ATTR((unused)))
+ {
+ 	ext2_ino_t ino;
++	errcode_t err;
+ 
+ 	if (argc != 2) {
+ 		printf("%s: Usage: %s <file>\n", argv[0],
+@@ -135,7 +141,9 @@
+ 	if (!ino)
+ 		return;
+ 
+-	dump_inode_attributes(stdout, ino);
++	err = list_attributes(stdout, ino);
++	if (err)
++		com_err(argv[0], err, "while listing extended attributes");
+ }
+ 
+ void do_get_xattr(int argc, ss_argv_t argv, int sci_idx EXT2FS_ATTR((unused)),
+@@ -197,8 +205,10 @@
+ 		goto out2;
+ 
+ 	err = ext2fs_xattrs_open(current_fs, ino, &h);
+-	if (err)
+-		goto out2;
++	if (err) {
++		com_err(argv[0], err, "while getting extended attribute");
++		goto out2;
++	}
+ 
+ 	err = ext2fs_xattrs_flags(h, &handle_flags, NULL);
+ 	if (err)
+@@ -287,8 +297,10 @@
+ 		goto out2;
+ 
+ 	err = ext2fs_xattrs_open(current_fs, ino, &h);
+-	if (err)
+-		goto out2;
++	if (err) {
++		com_err(argv[0], err, "while setting extended attribute");
++		goto out2;
++	}
+ 
+ 	err = ext2fs_xattrs_flags(h, &handle_flags, NULL);
+ 	if (err)
+@@ -345,8 +357,10 @@
+ 		return;
+ 
+ 	err = ext2fs_xattrs_open(current_fs, ino, &h);
+-	if (err)
+-		return;
++	if (err) {
++		com_err(argv[0], err, "while removing extended attribute");
++		return;
++	}
+ 
+ 	err = ext2fs_xattrs_read(h);
+ 	if (err)
+--- /dev/null
++++ b/tests/d_xattr_missing/expect
+@@ -0,0 +1,8 @@
++ea_set / user.joe smith
++ea_set: Filesystem is missing ext_attr or inline_data feature while setting extended attribute
++ea_get / user.joe
++ea_get: Filesystem is missing ext_attr or inline_data feature while getting extended attribute
++ea_list /
++ea_list: Filesystem is missing ext_attr or inline_data feature while listing extended attributes
++ea_rm / user.joe
++ea_rm: Filesystem is missing ext_attr or inline_data feature while removing extended attribute
+--- /dev/null
++++ b/tests/d_xattr_missing/name
+@@ -0,0 +1 @@
++attributes in debugfs without the feature
+--- /dev/null
++++ b/tests/d_xattr_missing/script
+@@ -0,0 +1,26 @@
++if ! test -x $DEBUGFS_EXE; then
++	echo "$test_name: $test_description: skipped (no debugfs)"
++	return 0
++fi
++
++OUT=$test_name.log
++EXP=$test_dir/expect
++
++dd if=/dev/zero of=$TMPFILE bs=1k count=512 > /dev/null 2>&1
++$MKE2FS -Fq -b 1024 -O ^ext_attr $TMPFILE 512 > /dev/null 2>&1
++
++for cmd in "ea_set / user.joe smith" "ea_get / user.joe" "ea_list /" \
++	"ea_rm / user.joe"; do
++	echo "$cmd"
++	$DEBUGFS -w -R "$cmd" $TMPFILE 2>&1
++done | sed -f $cmd_dir/filter.sed > $OUT
++
++rm -f $TMPFILE
++if cmp -s $OUT $EXP; then
++	echo "$test_name: $test_description: ok"
++	touch $test_name.ok
++else
++	echo "$test_name: $test_description: failed"
++	diff $DIFF_OPTS $EXP $OUT > $test_name.failed
++fi
++unset OUT EXP cmd

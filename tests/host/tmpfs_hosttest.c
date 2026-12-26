@@ -319,12 +319,32 @@ static int frame_index(uintptr_t phys)
     return (int)(phys / PAGE_SIZE) - 1;
 }
 
+/* The next frames that a group's limit refuses, and how often the group makes
+ * room for one yet. */
+static int frames_refused, limit_rooms;
+
+/** Whether the group made room, which it does `limit_rooms` times. */
+int mem_limit_room(void)
+{
+    if (limit_rooms == 0) {
+        return 0;
+    }
+    limit_rooms--;
+    return 1;
+}
+
 /** A free frame of the pool, filled with 0xA5 and with one reference.
- *  Returns its physical address, or 0 when the pool has none free. */
+ *  Returns its physical address, or 0 when it is refused or the pool has none
+ *  free, with the system call marked as refused one. */
 uintptr_t alloc_user_frame(void)
 {
     int i;
 
+    if (frames_refused > 0) {
+        frames_refused--;
+        process.call_refused = 1;
+        return 0;
+    }
     for (i = 0; i < POOL; i++) {
         if (refs[i] == 0) {
             refs[i] = 1;
@@ -332,6 +352,7 @@ uintptr_t alloc_user_frame(void)
             return (uintptr_t)(i + 1) * PAGE_SIZE;
         }
     }
+    process.call_refused = 1;
     return 0;
 }
 
@@ -529,10 +550,23 @@ static void bytes(void)
     CHECK(tmpfs_truncate(&mnt, f, SHMEM_MAX_SIZE + 1ULL, 1) == -EFBIG);
     CHECK(tmpfs_getattr(&mnt, f, &st) == 0 && st.size == 8192 && st.mtime_sec == clock_sec - 1 &&
           st.ctime_sec == clock_sec - 1);
+    CHECK(st.btime_known && st.btime_sec == clock_sec - 1);
     CHECK(tmpfs_truncate(&mnt, f, 3, 1) == 0 && frames_in_use() == 1);
     CHECK(tmpfs_truncate(&mnt, f, 10, 1) == 0);
     CHECK(tmpfs_read(&mnt, f, buf, 10, 0) == 10 && k_memcmp(buf, "hel\0\0\0\0\0\0\0", 10) == 0);
+    CHECK(tmpfs_getattr(&mnt, f, &st) == 0 && st.ctime_sec == clock_sec &&
+          st.btime_sec == clock_sec - 1);
     tmpfs_put(&mnt, f);
+}
+
+/** Whether SEEK_DATA, or with `hole` SEEK_HOLE, from `from` in the file `f`
+ *  finds `want`, or -ENXIO where that is `want`. */
+static int seeks(void *f, int hole, uint64_t from, int64_t want)
+{
+    uint64_t at = 0;
+    int rc = tmpfs_seek_extent(&mnt, f, hole, from, &at);
+
+    return want < 0 ? rc == want : rc == 0 && at == (uint64_t)want;
 }
 
 /** Whether the `n` bytes at `p` are all zero. */
@@ -549,7 +583,9 @@ static int all_zero(const char *p, size_t n)
 /** A file whose first pages are a hole reads them as zeros into a buffer
  *  that held something else, and a write and a read across a page boundary
  *  move every byte: the write takes two frames, and the read returns the
- *  bytes of both pages and the hole's zeros after them. */
+ *  bytes of both pages and the hole's zeros after them. A seek for data and
+ *  for a hole goes by the pages the file has, and in the largest file passes
+ *  the hole's reach of the table without giving way. */
 static void sparse(void)
 {
     static char buf[PAGE_SIZE + 16];
@@ -570,6 +606,13 @@ static void sparse(void)
     CHECK(tmpfs_read(&mnt, f, buf, PAGE_SIZE + 16, 2 * PAGE_SIZE - 4) == PAGE_SIZE + 7 &&
           k_memcmp(buf, "abcdefgh", 8) == 0 && all_zero(buf + 8, PAGE_SIZE - 4) &&
           k_memcmp(buf + PAGE_SIZE + 4, "end", 3) == 0);
+    CHECK(seeks(f, 0, 0, PAGE_SIZE) && seeks(f, 1, 5, 5));
+    CHECK(seeks(f, 0, PAGE_SIZE + 9, PAGE_SIZE + 9) && seeks(f, 1, PAGE_SIZE, 3 * PAGE_SIZE + 3));
+    CHECK(seeks(f, 0, 3 * PAGE_SIZE + 3, -ENXIO) && seeks(f, 1, 3 * PAGE_SIZE + 3, -ENXIO));
+    CHECK(shmem_punch(&((struct tmpfs_node *)f)->data, 2 * PAGE_SIZE, PAGE_SIZE) == 0);
+    CHECK(seeks(f, 1, PAGE_SIZE, 2 * PAGE_SIZE) && seeks(f, 0, 2 * PAGE_SIZE, 3 * PAGE_SIZE));
+    CHECK(tmpfs_truncate(&mnt, f, 5 * PAGE_SIZE, 1) == 0);
+    CHECK(seeks(f, 0, 4 * PAGE_SIZE, -ENXIO) && seeks(f, 1, 3 * PAGE_SIZE, 4 * PAGE_SIZE));
     CHECK(tmpfs_unlink(&mnt, NULL, "s") == 0);
     tmpfs_put(&mnt, f);
     CHECK(frames_in_use() == frames);
@@ -580,6 +623,8 @@ static void sparse(void)
     service_points = 0;
     tmpfs_cachestat(&mnt, f, 0, 0xFFFFFFFEu, &cs);
     CHECK(cs.cache == 1 && cs.dirty == 0 && service_points == 0);
+    CHECK(seeks(f, 0, 1, 1) && seeks(f, 1, 0, PAGE_SIZE) && seeks(f, 0, PAGE_SIZE, -ENXIO));
+    CHECK(seeks(f, 1, SHMEM_MAX_SIZE - 1, SHMEM_MAX_SIZE - 1) && service_points == 0);
     CHECK(tmpfs_unlink(&mnt, NULL, "cache") == 0);
     tmpfs_put(&mnt, f);
     CHECK(frames_in_use() == frames);
@@ -935,10 +980,8 @@ static void removed_directory(void)
 }
 
 /**
- * The watches of a file whose last name goes while a caller holds it end with
- * the last hold, since one may have been added meanwhile, and only on a mount
- * that has a watch. A removal that frees the file itself tells nobody here:
- * `vfs_unlink` does.
+ * The watches of a file whose last name goes end with its last hold, at the
+ * removal when nobody has it, and only on a mount that has a watch.
  */
 static void last_put_ends_watches(void)
 {
@@ -956,16 +999,16 @@ static void last_put_ends_watches(void)
     tmpfs_put(&mnt, f);
     CHECK(told_gone == 1 && last_gone == st.ino);
     tmpfs_put(&mnt, make(NULL, "wf", 0644));
-    CHECK(tmpfs_unlink(&mnt, NULL, "wf") == 0 && told_gone == 1);
+    CHECK(tmpfs_unlink(&mnt, NULL, "wf") == 0 && told_gone == 2);
     watched = 0;
     f = make(NULL, "wf", 0644);
     CHECK(tmpfs_unlink(&mnt, NULL, "wf") == 0);
     tmpfs_put(&mnt, f);
-    CHECK(told_gone == 1);
+    CHECK(told_gone == 2);
 }
 
 /**
- * A rename the heap cannot serve is ENOSPC and changes nothing, whether the
+ * A rename the heap cannot serve is ENOMEM and changes nothing, whether the
  * allocation of its entry or of its name fails: a directory with a file in
  * it keeps its old name and the file, and the new name is not made.
  */
@@ -977,9 +1020,9 @@ static void rename_refused(void)
     d = look(NULL, "old");
     f = make(d, "inside", 0644);
     heap_fails_in = 1;
-    CHECK(tmpfs_rename(&mnt, NULL, "old", NULL, "a-longer-name") == -ENOSPC);
+    CHECK(tmpfs_rename(&mnt, NULL, "old", NULL, "a-longer-name") == -ENOMEM);
     heap_fails_in = 2;
-    CHECK(tmpfs_rename(&mnt, NULL, "old", NULL, "a-longer-name") == -ENOSPC);
+    CHECK(tmpfs_rename(&mnt, NULL, "old", NULL, "a-longer-name") == -ENOMEM);
     heap_fails_in = 0;
     CHECK(look(NULL, "a-longer-name") == NULL);
     again = look(NULL, "old");
@@ -1289,14 +1332,34 @@ static void allocation(void)
     CHECK(frames_in_use() == frames);
 }
 
+/* The slot every entry names and the frame the swap cache has for it
+ * (swap_none.c). */
+extern swap_slot_t host_swap_slot;
+extern uintptr_t host_swap_frame;
+
+/** Put page `i` of `sh`, which is in a frame, in swap, as `shmem_reclaim`
+ * does: its entry names a slot in the frame's place. The frame it had. */
+static uintptr_t swapped_out(struct shmem *sh, uint32_t i)
+{
+    uintptr_t *e = slot(sh, i), phys = *e;
+
+    *e = (uintptr_t)PTE_SWAPMARK;
+    sh->held--;
+    sh->swapped++;
+    _swapped++;
+    disown(sh, phys);
+    free_frame(phys);
+    return phys;
+}
+
 /**
- * A page in swap that cannot be read back, as every entry is here, since
- * swap_none.c names no slot: a truncation that would zero its part past a
+ * A page in swap is in memory for mincore while the swap cache has it, and
+ * not in swap alone. One that cannot be read back, as every entry is here,
+ * since swap_none.c names no slot: a truncation that would zero its part past a
  * smaller end, and a hole that ends inside it, fail with EIO and leave the
  * page and the size as they were, so that no growth later reads its old
  * bytes past the end. A growth and a hole that covers the page whole read
- * nothing; once the hole has taken the slot, the truncation is made. The
- * entry takes the frame's place as `shmem_reclaim` puts it there.
+ * nothing; once the hole has taken the slot, the truncation is made.
  */
 static void unreadable_tail(void)
 {
@@ -1309,13 +1372,15 @@ static void unreadable_tail(void)
     CHECK(sh != NULL && tmpfs_write(&mnt, f, "abcdefgh", 8, PAGE_SIZE + 100) == 8);
     e = slot(sh, 1);
     CHECK(e != NULL && *e != 0 && !IS_SWAP(*e) && frames_in_use() == frames + 1);
-    phys = *e;
-    *e = (uintptr_t)PTE_SWAPMARK;
-    sh->held--;
-    sh->swapped++;
-    _swapped++;
-    disown(sh, phys);
-    free_frame(phys);
+    CHECK(shmem_incore(sh, 1) && !shmem_incore(sh, 0));
+    phys = swapped_out(sh, 1);
+    CHECK(!shmem_incore(sh, 1));
+    host_swap_slot = 1;
+    CHECK(!shmem_incore(sh, 1));
+    host_swap_frame = phys;
+    CHECK(shmem_incore(sh, 1) && !shmem_resident(sh, 1));
+    host_swap_slot = 0;
+    host_swap_frame = 0;
     CHECK(tmpfs_truncate(&mnt, f, PAGE_SIZE + 102, 1) == -EIO && sh->size == PAGE_SIZE + 108 &&
           IS_SWAP(*slot(sh, 1)));
     CHECK(tmpfs_fallocate(&mnt, f, 0x03, PAGE_SIZE + 102, 2) == -EIO && IS_SWAP(*slot(sh, 1)));
@@ -1456,7 +1521,8 @@ static void rename_exchange(void)
 /**
  * renameat2's RENAME_WHITEOUT. "wf" moves to "wg", and "wf" is then a
  * character device 0:0 of mode 0 with one link. A rename the heap cannot
- * serve, at each of its allocations, is ENOSPC with both names as they
+ * serve is ENOSPC at the whiteout's node, the first of its allocations, and
+ * ENOMEM at each of the four for the two entries, with both names as they
  * were. A rename of a file over a directory is EISDIR, and of a directory
  * over one that is not empty ENOTEMPTY, each with no whiteout made.
  */
@@ -1476,7 +1542,8 @@ static void rename_whiteout(void)
           st.rdev == 0 && st.nlink == 1);
     for (n = 1; n <= 5; n++) {
         heap_fails_in = n;
-        CHECK(tmpfs_rename_flags(&mnt, d, "wg", d, "wh", VFS_RENAME_WHITEOUT) == -ENOSPC);
+        CHECK(tmpfs_rename_flags(&mnt, d, "wg", d, "wh", VFS_RENAME_WHITEOUT) ==
+              (n == 1 ? -ENOSPC : -ENOMEM));
         heap_fails_in = 0;
         CHECK(put_is(look(d, "wg"), w) && put_is(look(d, "wh"), NULL));
     }
@@ -1614,6 +1681,74 @@ static void acls(void)
     tmpfs_put(&mnt, d);
     CHECK(tmpfs_rmdir(&mnt, NULL, "acld") == 0);
     process_fs.umask = 0;
+}
+
+/* The ways a name is made, of a new node but for the link. */
+enum { BY_CREATE, BY_MKNOD, BY_MKDIR, BY_SYMLINK, BY_LINK, MAKERS };
+
+/** Make the name "made" in `d` in the way `how`, a link to `f`. */
+static int make_by(int how, void *d, void *f)
+{
+    void *n = NULL;
+    int rc;
+
+    switch (how) {
+    case BY_MKDIR:
+        return tmpfs_mkdir(&mnt, d, "made", 0755);
+    case BY_SYMLINK:
+        return tmpfs_symlink(&mnt, d, "made", "target");
+    case BY_LINK:
+        return tmpfs_link(&mnt, d, "made", f);
+    case BY_MKNOD:
+        rc = tmpfs_mknod(&mnt, d, "made", T_IFIFO | 0644u, 0, &n);
+        break;
+    default:
+        rc = tmpfs_create(&mnt, d, "made", 0644, &n);
+        break;
+    }
+    if (rc == 0) {
+        tmpfs_put(&mnt, n);
+    }
+    return rc;
+}
+
+/**
+ * A name the heap cannot serve, each allocation of each way to make one failed
+ * in turn, in a directory whose default ACL the new nodes take: ENOSPC when it
+ * was the node, as Linux's shmem_get_inode answers, and ENOMEM when it was the
+ * ACLs, a link's text, the entry or its name. Nothing is left behind.
+ */
+static void names_refused(void)
+{
+    static const int most[MAKERS] = {5, 5, 5, 4, 2};
+    unsigned char v[44];
+    void *d, *f;
+    int how, n, rc, blocks;
+
+    CHECK(tmpfs_mkdir(&mnt, NULL, "nr", 0755) == 0);
+    d = look(NULL, "nr");
+    f = make(d, "f", 0644);
+    CHECK(xattr(d, VFS_XATTR_SET, POSIX_ACL_DEFAULT_NAME, v, acl_of(v, 6, 6), 0) == 0);
+    for (how = 0; how < MAKERS; how++) {
+        blocks = heap_blocks;
+        for (n = 1; n < 10; n++) {
+            heap_fails_in = n;
+            rc = make_by(how, d, f);
+            if (heap_fails_in != 0) {
+                break;
+            }
+            CHECK(rc == (n == 1 && how != BY_LINK ? -ENOSPC : -ENOMEM));
+            CHECK(heap_blocks == blocks && look(d, "made") == NULL);
+        }
+        heap_fails_in = 0;
+        CHECK(rc == 0 && n - 1 == most[how]);
+        CHECK((how == BY_MKDIR ? tmpfs_rmdir : tmpfs_unlink)(&mnt, d, "made") == 0);
+        CHECK(heap_blocks == blocks);
+    }
+    CHECK(tmpfs_unlink(&mnt, d, "f") == 0);
+    tmpfs_put(&mnt, f);
+    tmpfs_put(&mnt, d);
+    CHECK(tmpfs_rmdir(&mnt, NULL, "nr") == 0);
 }
 
 /** A name as a cached walk takes it: `tmpfs_lookup_rcu`, then
@@ -1898,10 +2033,11 @@ static int page_made(struct shmem *sh, uint32_t i)
 /**
  * The nodes of a table. Pages far apart, one at the first page past the reach
  * of each number of levels and one at the last a file may have, are each found
- * again, by a look, a count and a walk with one look for each page and each
- * gap, and no request of the heap is for more than a node. The nodes go with
- * the pages, whichever way each goes: punched, taken, cut by a truncation or
- * freed with the table, and a table with no page has none.
+ * again, by a look, a count, a walk with one look for each page and each gap,
+ * and a seek for data and for the hole behind it, and no request of the heap is
+ * for more than a node. The nodes go with the pages, whichever way each goes:
+ * punched, taken, cut by a truncation or freed with the table, and a table with
+ * no page has none.
  */
 static void table_nodes(void)
 {
@@ -1929,6 +2065,13 @@ static void table_nodes(void)
         CHECK(phys != 0 && at == far[i] && phys == shmem_resident(&sh, far[i]));
         looks += SHMEM_LEAF; /* for the entries of a leaf the walk goes over */
         at = i + 1u < n ? far[i + 1u] & ~(SHMEM_LEAF - 1u) : at;
+    }
+    CHECK(shmem_truncate(&sh, SHMEM_MAX_SIZE) == 0);
+    for (i = 0; i < n; i++) {
+        uint64_t from = i ? (uint64_t)(far[i - 1u] + 1u) * PAGE_SIZE : 0, got = 0;
+
+        CHECK(shmem_seek(&sh, 0, from, &got) == 0 && got == (uint64_t)far[i] * PAGE_SIZE);
+        CHECK(shmem_seek(&sh, 1, got, &got) == 0 && got == (uint64_t)(far[i] + 1u) * PAGE_SIZE);
     }
     had = heap_blocks;
     CHECK(shmem_punch(&sh, (uint64_t)far[4] * PAGE_SIZE, PAGE_SIZE) == 0);
@@ -1989,6 +2132,108 @@ static void nodes_refused(void)
     CHECK(page_made(&sh, last) && rooms == 0 && room_asks == 1);
     shmem_free(&sh);
     CHECK(heap_blocks == blocks && frames_in_use() == 0);
+}
+
+/** Leave `n` frames of the pool free: the frames taken for it are put in
+ * `taken`, and their number is returned. */
+static int take_all_but(int n, uintptr_t *taken)
+{
+    int count = 0;
+
+    while ((int)frame_free_count() > n) {
+        taken[count++] = alloc_user_frame();
+    }
+    return count;
+}
+
+/** The answers of a write of a page, of `shmem_allocate` for it and of a fault
+ * on it are `err` for page 8 of `sh`, which has none, with a system call marked
+ * for a wait when `waits`. */
+static void refused_with(struct shmem *sh, int err, uint32_t waits)
+{
+    const uint64_t at = 8 * PAGE_SIZE;
+    int blocks = heap_blocks, frames = frames_in_use(), way, rc;
+    uintptr_t phys = 0;
+
+    for (way = 0; way < 3; way++) {
+        process.call_refused = 0;
+        rc = way == 0   ? shmem_write(sh, "abcdefg", 8, at)
+             : way == 1 ? shmem_allocate(sh, at, PAGE_SIZE)
+                        : shmem_get_page(sh, 8, 0, &phys);
+        CHECK(rc == err && phys == 0 && process.call_refused == waits);
+        CHECK(heap_blocks == blocks && frames_in_use() == frames);
+    }
+    process.call_refused = 0;
+}
+
+/**
+ * What a page that cannot be had answers. With no frame it is ENOMEM, and the
+ * call is marked, whoever refused the frame, so that the dispatcher waits for
+ * reclaim and runs it again; with no room in the heap it is ENOMEM too; with
+ * the quota full ENOSPC; and past the largest file EFBIG. An allocation that
+ * ran out keeps the pages it got, and the next goes on behind them and reads
+ * none that is in swap back: page 1's slot could not be read here.
+ */
+static void memory_refused(void)
+{
+    struct shmem_quota full = {1, 1, NULL};
+    uintptr_t taken[POOL], phys;
+    struct shmem sh;
+    int n;
+
+    k_memset(&sh, 0, sizeof(sh));
+    shmem_init(&sh);
+    n = take_all_but(0, taken);
+    refused_with(&sh, -ENOMEM, 1);
+    sh.quota = &full;
+    refused_with(&sh, -ENOSPC, 0);
+    sh.quota = NULL;
+    while (n) {
+        free_frame(taken[--n]);
+    }
+    heap_fails_in = 1;
+    CHECK(shmem_write(&sh, "abcdefg", 8, 0) == -ENOMEM && heap_fails_in == 0);
+    heap_fails_in = 1;
+    CHECK(shmem_allocate(&sh, 0, PAGE_SIZE) == -ENOMEM && heap_fails_in == 0);
+    CHECK(shmem_get_page(&sh, SHMEM_MAX_PAGES, 0, &phys) == -EFBIG);
+
+    n = take_all_but(3, taken);
+    CHECK(shmem_allocate(&sh, 0, 5 * PAGE_SIZE) == -ENOMEM && process.call_refused == 1);
+    CHECK(shmem_count(&sh, 0, 8) == 3 && shmem_resident(&sh, 2) != 0);
+    phys = swapped_out(&sh, 1);
+    CHECK(phys != 0 && shmem_allocate(&sh, 0, 5 * PAGE_SIZE) == -ENOMEM);
+    CHECK(shmem_resident(&sh, 3) != 0 && IS_SWAP(*slot(&sh, 1)));
+    free_frame(taken[--n]);
+    CHECK(shmem_allocate(&sh, 0, 5 * PAGE_SIZE) == 0);
+    CHECK(shmem_resident(&sh, 4) != 0 && IS_SWAP(*slot(&sh, 1)) && sh.swapped == 1);
+    while (n) {
+        free_frame(taken[--n]);
+    }
+    process.call_refused = 0;
+    shmem_free(&sh);
+    CHECK(frames_in_use() == 0);
+}
+
+/** A page that a group's limit refuses a write is asked for again as long as
+ * the group makes room, and had then, so that the write does not end short of
+ * it; with no room it does, or fails when it got none. */
+static void pages_refused(void)
+{
+    static char two[2 * PAGE_SIZE];
+    struct shmem sh;
+
+    k_memset(&sh, 0, sizeof(sh));
+    shmem_init(&sh);
+    frames_refused = limit_rooms = 2;
+    CHECK(shmem_write(&sh, two, sizeof(two), 0) == (int32_t)sizeof(two));
+    CHECK(frames_refused == 0 && limit_rooms == 0 && frames_in_use() == 2);
+    frames_refused = 2;
+    limit_rooms = 1;
+    CHECK(shmem_write(&sh, two, 1, 2 * PAGE_SIZE) == -ENOMEM && limit_rooms == 0);
+    CHECK(frames_in_use() == 2);
+    process.call_refused = 0;
+    shmem_free(&sh);
+    CHECK(frames_in_use() == 0);
 }
 
 /** The frames that the tables of disk files hold, as reclaim asks for them. */
@@ -2057,6 +2302,8 @@ int main(void)
     next_frame();
     table_nodes();
     nodes_refused();
+    memory_refused();
+    pages_refused();
     disk_count();
     CHECK(tmpfs_mount(&mnt, NULL, 0, "size=1m,mode=0755") == 0);
     CHECK(tmpfs_getattr(&mnt, mnt.root, &st) == 0 && st.mode == (T_IFDIR | 0755u) && st.nlink == 2);
@@ -2081,6 +2328,7 @@ int main(void)
     flags();
     attributes();
     acls();
+    names_refused();
     walk_permission();
     inodes();
     limit_options();

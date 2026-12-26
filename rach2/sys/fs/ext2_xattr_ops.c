@@ -131,8 +131,8 @@ static int place_judged(struct ext2_mount *em, const struct ext2_node *n,
     if (at->inside) {
         klog(KLOG_WARN, "ext2", "inode %d: the attributes inside it are malformed", (int)n->ino);
     } else {
-        klog(KLOG_WARN, "ext2", "inode %d: attribute block %lu is malformed", (int)n->ino,
-             (unsigned long)n->file_acl);
+        klog(KLOG_WARN, "ext2", "inode %d: attribute block %llu is malformed", (int)n->ino,
+             (uint64_t)n->file_acl);
     }
     ext2_mark_error(em);
     return rc;

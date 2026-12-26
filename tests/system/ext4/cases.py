@@ -30,7 +30,10 @@ class Check:
                      "nodelalloc,dioread_lock" not in run.words)
         # Rach2 reserves the blocks of a file with pointers by a writing of
         # zeros; on a disk of old bytes a block of zeros is a written one.
-        self.zeroed = not self.linux and "cut.fs=ext3" in run.words and "old=1" in run.words
+        # A page of a shared mapping goes out with the zeros of its hole when
+        # the write-back comes between the fault of a store and the store.
+        self.zeroed = not self.linux and "cut.fs=ext3" in run.words and "old=1" in run.words or \
+            "cut.load=mapped" in run.words
 
     def reader(self, img):
         """A reader of the replayed volume `img`."""
@@ -53,6 +56,11 @@ class Check:
     def before(self, reader, cut, want, orphans):
         """The faults of a volume once it was replayed, which `reader` reads,
         with `orphans` on its lists."""
+        return []
+
+    def ended(self, path):
+        """The faults of the volume in the file `path`, whose orphans were
+        just ended, by a program that reads it whole."""
         return []
 
     def after(self, reader, found, cut, want):
@@ -229,7 +237,13 @@ class Held(Check):
 
 
 class Half(Check):
-    """A truncation that takes several transactions."""
+    """A truncation that takes several transactions, of a file whose extent
+    tree has two levels of index blocks when the volume's blocks are small."""
+
+    def ended(self, path):
+        """An e2fsck without our patches takes a leaf that begins behind the
+        file's size for damage in such a tree. Rach2 leaves none there."""
+        return [] if self.linux else volume.refused(path)
 
     def needed(self):
         """Some cuts between the commit of each transaction that leaves a

@@ -36,7 +36,7 @@ The sizes are from bf4907495c on. Four commits before it gave the cache its queu
 
 * The data of a transaction's files is on the disk before its commit block. So are its copies and revokes, by a flush before the block. A second flush follows it before anybody is answered.
 * A block goes to its place only after the commit that has it, by whichever path of the cache. Its room in the log is free only after the block is in place, a flush, the superblock and another flush.
-* The disk has several of the cache's writes at once on a volume with a journal and in a replay, and ends them in any order. Whatever must follow a write, a flush, a commit block, an ordered block, begins only once the disk has answered all that were out, and so does the return of the call. Nobody waits for a buffer with a write of its own out. A volume without a journal is written one request after the other, as before.
+* The disk has several of the cache's writes at once on a volume with a journal and in a replay, and ends them in any order. Whatever must follow a write, a flush, a commit block, an ordered block, begins only once the disk has answered all that were out, and so does the return of the call. Nobody waits for a buffer with a write of its own out. On a volume without a journal a `sync` has several out as well, but never a block together with one that it must follow.
 * A freed block of metadata is revoked, and is given out again only after the commit of its free.
 * A handle asks for all its room before the first byte changes. It waits for no commit, no node's lock and no page of a caller's buffer. A step after the first change cannot fail, or it stops the journal.
 * A release in several handles leaves the volume whole between any two, with the file noted as an orphan.
@@ -70,7 +70,7 @@ The order is a node's lock, the handle, the attributes' lock, a group's or the o
 
 ### Volumes without a journal
 
-ext2 keeps its order of writes, block for block. The driver now has both ways in one function in many places (`em->journal`, `ext2_em_strict`), and a change for the journal must leave the other as it was. Blocks of 1 and 2 KiB without a journal are written one change after another.
+ext2 keeps its order of writes: which block must be on the disk before which. Since 26 December the blocks that wait for nothing go several at once. The driver now has both ways in one function in many places (`em->journal`, `ext2_em_strict`), and a change for the journal must leave the other as it was. The cache has such a volume in its own blocks of 1, 2 or 4 KiB (`bcache_set_block`, `em->cache_bytes`), so that a buffer is never two blocks of it, and has one with a journal in 4 KiB.
 
 ### Both architectures
 
@@ -97,18 +97,18 @@ Block numbers have 64 bits (`ext2_blk_t`), and an i686 `long`, `size_t` and `%lu
 1. **A commit answered for that is not whole on the disk,** or a block in its place before its commit. A cut then loses what `fsync` promised or mixes two states, and nothing checks the volume afterwards. `jbd2_commit.c`, `jbd2_checkpoint.c`, and in `bcache.c` every path that writes.
 2. **A block with two owners:** a free without its revoke, or a block given out before the free is committed. `ext2_tx_forget`, `jbd2_revoke.c`, `ext2_alloc.c`, `ext2_punch`.
 3. **The change of the installed volumes,** which happens once, on the only machine. `tools/lenovo/ext4move/movelib`.
-4. **Old bytes shown to another user.** `ext2_fresh.c`, `ext4_extents.c`, the direct read in `ext2_file.c`.
+4. **Old bytes shown to another user.** `ext2_fresh.c`, `ext2_refused.c` with `extent_hide` in `ext4_extents.c`, the direct read in `ext2_file.c`.
 5. **A volume made to hurt:** a stick that anybody may plug in. `jbd2_recover.c`, `ext2_super.c`, `ext4_extents.c`, `ext4_htree.c`, `ext2_orphan.c`, `ext2xattr.c`.
 6. **A wait in a circle** between a file's lock, a commit and a full cache, above all with a volume on a loop device on a volume with a journal, which is what an installed system is.
 
 ## What is known and stays
 
 * The data is `ordered` alone. A volume that asks for another way is mounted so, with a line in the log.
-* `meta_bg`, `mmp`, `ea_inode`, `inline_data`, `large_dir`, `casefold` and `encrypt` are refused. `uninit_bg`, `bigalloc`, `quota`, `project`, `verity` and ext4 without a journal are read and not written. More than 524,288 groups, 64 TiB with blocks of 4 KiB, are refused, since all descriptors are in memory.
+* `meta_bg`, `mmp`, `ea_inode`, `inline_data`, `large_dir`, `casefold` and `encrypt` are refused. `bigalloc`, `quota`, `project`, `verity`, `uninit_bg` beside `metadata_csum` and ext4 without a journal are read and not written. `uninit_bg` alone is written, with its CRC-16 in each group's descriptor (`desc_sum` in `ext4_csum.c`). More than 524,288 groups, 64 TiB with blocks of 4 KiB, are refused, since all descriptors are in memory.
 * A file that was being written at a cut has what the flusher had told by the last commit.
-* A failed write of a file's data aborts the journal, where Linux goes on.
-* `SEEK_HOLE` calls a whole file data, and there is no `FIEMAP`. `statx` gives no time of birth, and `O_ASYNC` sends no signal.
+* A failed write of a file's data costs that file those bytes and nothing else, as on Linux, and never shows it another file's, which Linux's ext2 and ext3 do ([refused-data.md](refused-data.md)). On ext3 a stop between the commit that names the block and the next one still can, since a pointer has no unwritten state. A failed write or flush of the log, of metadata or of a checkpoint aborts the journal.
+* There is no `FIEMAP`.
 * On i686 a message names a block past 2^32 by its low 32 bits.
-* ext2 with blocks under 4 KiB is slow, and on ext3 an `fsync` beside a large copy waits for the copy's blocks, some 98 ms ([write-cost.md](write-cost.md)).
+* On ext3 an `fsync` beside a large copy waits for the copy's blocks, some 98 ms ([write-cost.md](write-cost.md)).
 * The faults of e2fsprogs, Linux, QEMU, GLib and Thunar that were met are in [upstream.md](upstream.md), none reported yet.
 * The list on #7007 has the rest, each with its place and what a repair takes.

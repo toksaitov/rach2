@@ -66,6 +66,7 @@ struct jbd2_block {
     int forgotten;  /* freed in `tx`: neither logged nor put in its place */
     int next_fresh; /* the same two in `next_tx` */
     int next_forgotten;
+    int kept; /* the log has it otherwise than its buffer (`image` of the ops) */
     /* The version of the bytes `place_tx` left, for `jbd2_wrote`, or 0 while a
      * younger transaction keeps them from their place. */
     uint64_t version;
@@ -121,8 +122,9 @@ struct jbd2_tx {
 struct jbd2_ops {
     /** Put the bytes [`first`, `last`] of file `file` on the device, those of
      * mapped pages too, and wait for them, without the disk's flush. The commit
-     * calls it with no lock, and it takes none of a node. 0 or -errno, which
-     * aborts the journal. */
+     * calls it with no lock, and it takes none of a node. 0, also when the disk
+     * refused some of them and the loss is the file's alone (`image`); or
+     * -errno, which aborts the journal. */
     int (*data)(void *arg, uint64_t file, uint64_t first, uint64_t last);
     /** Why the file system refuses changes, a negative errno, or 0. The commit
      * asks once its transaction's last handle has ended and before anything is
@@ -137,6 +139,13 @@ struct jbd2_ops {
     /** The journal was aborted with `error`: note it in memory, as the mount
      * writes nothing more. Must not sleep or wait for a write. */
     void (*aborted)(void *arg, int error);
+    /** Have `data`, the bytes of block `blk` on their way into the log, name no
+     * block whose data the disk refused. 1 when that changed them, 0 when not;
+     * or -errno, which aborts the journal. The block in the cache still names
+     * it, so a changed one stays from its place, and the log keeps its copy,
+     * until the file system has logged it again (`jbd2_kept`). With no lock,
+     * after `data` of every file; it waits for nothing. NULL for none. */
+    int (*image)(void *arg, uint64_t blk, uint8_t *data);
 };
 
 /* The journal of a mounted volume. */
@@ -158,6 +167,7 @@ struct jbd2 {
     struct jbd2_tx *running;    /* or NULL until a handle opens */
     struct jbd2_tx *committing; /* or NULL */
     struct jbd2_tx *placing;    /* committed, their blocks not all in place, oldest first */
+    uint32_t nkept;             /* of those blocks, what the log has otherwise than its buffer */
     uint32_t next_tid;
     uint32_t asked_tid; /* commit up to this one now */
     /* The free blocks a start waits for, or 0. The thread checkpoints up to it,
@@ -259,9 +269,9 @@ int jbd2_forget(struct jbd2_handle *h, uint64_t blk);
 
 /** Block `blk`, which was taken in `h`, is given back in it: the running
  * transaction no longer logs it if it did. It needs no revoke and so no room,
- * which a transaction that closes has not: whoever freed the block last revoked
- * its older copies, and that is committed, since no block is given out before.
- * The caller holds no buffer. 0, or `j->error`. */
+ * which a transaction that closes has not: whoever freed the block last from a
+ * file revoked its older copies, and that is committed, since no such block is
+ * given out before. The caller holds no buffer. 0, or `j->error`. */
 int jbd2_untake(struct jbd2_handle *h, uint64_t blk);
 
 /** The bytes [`first`, `last`] of file `file` are to be on the disk before
@@ -363,6 +373,16 @@ int jbd2_commit_wait(struct jbd2 *j, uint32_t tid);
 int jbd2_sync(struct jbd2 *j);
 
 /**
+ * A block that the log has otherwise than the cache (`image` of the ops) and no
+ * running transaction has taken: 1 with its number in `*blk`, or 0 with none.
+ * Its transaction keeps its part of the log until the file system has changed
+ * the block in a handle or marked it so with its bytes as they are, and that
+ * one's commit has logged it whole. A start that finds no room in the log for
+ * such blocks alone aborts the journal.
+ */
+int jbd2_kept(struct jbd2 *j, uint64_t *blk);
+
+/**
  * Make a turn of the journal's thread in the caller, who waits for one, where
  * no thread runs: at boot, before the first program, and once the scheduler is
  * off. Returns whether it did; otherwise the caller sleeps and the thread does
@@ -389,6 +409,10 @@ void jbd2_abort(struct jbd2 *j, int error);
  * its flush, and only then the room. For the journal's thread. 0, or the error
  * after which the tail stays and the journal is aborted. */
 int jbd2_checkpoint(struct jbd2 *j, uint32_t room);
+
+/** Whether the oldest transaction with blocks out of their places waits for
+ * those alone that the file system is to log again (`jbd2_kept`). */
+int jbd2_held_up(struct jbd2 *j);
 
 /** The cache wrote the sectors `sectors` of the buffer `b`, whose records are
  * in `b->journal`, in their places, as they stood at the mark `version`, with

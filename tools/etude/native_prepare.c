@@ -188,26 +188,33 @@ static void push(char ***v, size_t *n, const char *word)
     *v = grown;
 }
 
+/* Free what the case `k` holds. */
+static void case_free(struct np_case *k)
+{
+    free(k->name);
+    for (size_t j = 0; j < k->nfixtures; j++)
+        free(k->fixtures[j]);
+    for (size_t j = 0; j < k->nargv; j++)
+        free(k->argv[j]);
+    free(k->fixtures);
+    free(k->argv);
+}
+
 static void cases_free(struct np_case *k, size_t n)
 {
-    for (size_t i = 0; i < n; i++) {
-        free(k[i].name);
-        for (size_t j = 0; j < k[i].nfixtures; j++)
-            free(k[i].fixtures[j]);
-        for (size_t j = 0; j < k[i].nargv; j++)
-            free(k[i].argv[j]);
-        free(k[i].fixtures);
-        free(k[i].argv);
-    }
+    for (size_t i = 0; i < n; i++)
+        case_free(&k[i]);
     free(k);
 }
 
-/* Read one case line: `case`, the name, the fixtures, `--`, and the command. */
-static int case_line(char *line, struct np_case **cases, size_t *n, const char *file)
+/* Read one case line: `case`, the name, the fixtures, `--`, and the command.
+ * A case that `arch:` gives to another architecture than `arch` is left out. */
+static int case_line(char *line, struct np_case **cases, size_t *n, const char *file,
+                     const char *arch)
 {
     char *save = NULL, *w;
     struct np_case k;
-    int command = 0;
+    int command = 0, other = 0, known = 1;
 
     memset(&k, 0, sizeof(k));
     w = strtok_r(line, " \t\r", &save);
@@ -229,8 +236,20 @@ static int case_line(char *line, struct np_case **cases, size_t *n, const char *
             command = 1;
         else if (command)
             push(&k.argv, &k.nargv, w);
-        else
+        else if (!strncmp(w, "arch:", 5)) {
+            known = !strcmp(w + 5, "i686") || !strcmp(w + 5, "x86_64");
+            other = strcmp(w + 5, arch) != 0;
+        } else
             push(&k.fixtures, &k.nfixtures, w);
+    }
+    if (!known) {
+        fprintf(stderr, "etude native: tests/native/%s: unknown architecture: %s\n", file, k.name);
+        case_free(&k);
+        return -1;
+    }
+    if (other) {
+        case_free(&k);
+        return 0;
     }
     struct np_case *v = realloc(*cases, (*n + 1) * sizeof(*v));
     if (!v)
@@ -282,7 +301,7 @@ static int read_cases(const struct np_context *c, struct np_case **cases, size_t
             jbuf_puts(&pending, line);
             if (pending.len == 0)
                 continue;
-            bad = case_line(pending.data, cases, n, files[f]);
+            bad = case_line(pending.data, cases, n, files[f], c->arch);
             pending.len = 0;
             pending.data[0] = 0;
         }

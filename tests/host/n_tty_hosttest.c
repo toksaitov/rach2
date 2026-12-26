@@ -576,9 +576,9 @@ static void flow_stops(void)
  *
  * A control character set to 0 is disabled, the _POSIX_VDISABLE convention, so
  * a NUL is not read as that character: not as VINTR, VEOF or VERASE. In raw
- * mode a hangup, the master's close, sets the end of file, which reads as
- * readable, so that a blocked reader returns 0 rather than wait for VMIN bytes
- * that will not come; bytes still queued are read first. A canonical line
+ * mode an end of file still pending from canonical mode reads as readable, so
+ * that a reader returns 0 rather than wait for VMIN bytes; bytes still queued
+ * are read first. A canonical line
  * longer than the buffer is capped, its terminator still lands, and the read
  * returns the capped line at once.
  */
@@ -954,17 +954,17 @@ int main(void)
     feed(&t, &cp, 0);
     CHECK(t.line_len == 3); /* 'a', 'b', and the NUL, nothing erased */
 
-    /* raw mode: a hangup sets EOF, which reads as readable. */
+    /* raw mode: an EOF left from canonical mode reads as readable. */
     n_tty_init(&t);
     cap_reset(&cp);
     t.tio.c_lflag &= ~(ICANON | ISIG | ECHO);
     t.tio.c_cc[VMIN] = 1;
-    CHECK(n_tty_readable(&t) == 0);               /* empty, no hangup: blocks */
-    t.eof = 1;                                    /* tty_hangup marks EOF */
+    CHECK(n_tty_readable(&t) == 0);               /* empty, no EOF: blocks */
+    t.eof = 1;                                    /* as VEOF marks it */
     CHECK(n_tty_readable(&t) == 1);               /* now readable... */
     CHECK(n_tty_read(&t, buf, sizeof(buf)) == 0); /* ...and reads as EOF */
 
-    /* A hangup with bytes still queued drains them first, then reads 0. */
+    /* An EOF behind bytes still queued drains them first, then reads 0. */
     n_tty_init(&t);
     cap_reset(&cp);
     t.tio.c_lflag &= ~(ICANON | ISIG | ECHO);
@@ -974,7 +974,7 @@ int main(void)
     CHECK(n_tty_readable(&t) == 1); /* the queued byte, despite VMIN 3 */
     n = n_tty_read(&t, buf, sizeof(buf));
     CHECK(n == 1 && buf[0] == 'a');
-    CHECK(n_tty_read(&t, buf, sizeof(buf)) == 0); /* then persistent EOF */
+    CHECK(n_tty_read(&t, buf, sizeof(buf)) == 0); /* then the EOF */
 
     long_line();
     flow_control();

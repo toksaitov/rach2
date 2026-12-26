@@ -1,0 +1,59 @@
+g_file_replace_contents and a failed write.
+
+The function writes a temporary file and renames it over the old one as it
+closes the stream. It closed the stream of a failed write in the same way, so
+that a full disk left the file empty, or with the bytes that found room. Both
+forms of the function now close it with a cancelled cancellable, which removes
+the temporary file and leaves the old one as it was.
+
+This is GLib's commit fd3c6a067d843771643bfcc2b581680319ce233a of 2026-12-15,
+in 2.91.1, for the source of 2.90.1, whose second hunk stands otherwise, and
+without its test. Drop it with a GLib that has the commit.
+
+--- a/gio/gfile.c
++++ b/gio/gfile.c
+@@ -8606,8 +8606,15 @@
+ 
+   if (remainder > 0 && res < 0)
+     {
+-      /* Ignore errors on close */
+-      g_output_stream_close (G_OUTPUT_STREAM (out), cancellable, NULL);
++      GCancellable *abort_replace = g_cancellable_new ();
++
++      /* Close with a cancelled cancellable so that the replace is aborted:
++       * otherwise the partially written temporary file (for example after
++       * ENOSPC) would be renamed over the original contents.
++       * Ignore errors on close. */
++      g_cancellable_cancel (abort_replace);
++      g_output_stream_close (G_OUTPUT_STREAM (out), abort_replace, NULL);
++      g_object_unref (abort_replace);
+       g_object_unref (out);
+ 
+       /* error is set already */
+@@ -8673,15 +8680,25 @@
+ 
+   if (write_size <= 0)
+     {
++      GCancellable *abort_replace = NULL;
++
+       /* Error or EOF, close the file */
+       if (write_size < 0)
+         {
+           data->failed = TRUE;
+           g_task_return_error (data->task, error);
++
++          /* Close with a cancelled cancellable so that the replace is
++           * aborted: otherwise the partially written temporary file (for
++           * example after ENOSPC) would be renamed over the original
++           * contents. */
++          abort_replace = g_cancellable_new ();
++          g_cancellable_cancel (abort_replace);
+         }
+       g_output_stream_close_async (stream, 0,
+-                                   g_task_get_cancellable (data->task),
++                                   abort_replace ? abort_replace : g_task_get_cancellable (data->task),
+                                    replace_contents_close_callback, data);
++      g_clear_object (&abort_replace);
+     }
+   else if (write_size > 0)
+     {

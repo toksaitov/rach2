@@ -27,8 +27,9 @@ finds each of the faults that journal.py and cuts.py can build in: the log of
 the load that forces a fault must pass without it and fail with it; or
 rach2-FS-fails-KIND, in which the disk fails one request of that kind of
 disk.py's under a writer, who must be told, must write nothing in place from
-then on and must keep each file it had synced, where Linux, which mounts what
-the failure left, finds them too, and without its -KIND stands for them all; or
+then on, but for `data`, which costs one file those bytes and nothing else, and
+must keep each file it had synced, where Linux, which mounts what the failure
+left, finds them too, and without its -KIND stands for them all; or
 rach2-FS-mounts, in which it fails one request after the other of the mounts of
 a volume that was cut, and of their ends; or FS-turns, FS being ext2 too, in
 which Linux and Rach2 write one volume TURNS times each, one after the other:
@@ -36,7 +37,8 @@ each checks what is there before it changes it, and after each the host reads
 every file and e2fsck -fn is clean; or FS-pulled, FS being ext3 or ext4, in
 which they do so and each turn ends with a pulled plug, so that each replays the
 journal of the other: what it then finds must be what e2fsprogs' replay of the
-same cut leaves; or FS-trees and rach2-FS-trees, in which Linux or Rach2 fills,
+same cut leaves, and ext4-older-pulled does it on a volume with the features of
+OLDER, in 16 groups; or FS-trees and rach2-FS-trees, in which Linux or Rach2 fills,
 cuts and empties the volumes of trees.py, or those that --only names, and both
 must see the same on them each time, FS-crowd, with a directory of 65,301
 others, and FS-wide, on a volume of 20 TiB; or rach2-ext4-damage, in which Rach2
@@ -118,6 +120,10 @@ FEATURES = {
              "flex_bg,metadata_csum_seed,sparse_super,large_file,huge_file,dir_nlink,extra_isize,"
              "metadata_csum"),
 }
+# Those that mke2fs gave ext4 before e2fsprogs 1.43, with checksums in the
+# groups' descriptors alone.
+OLDER = ("none,has_journal,ext_attr,resize_inode,dir_index,filetype,extent,flex_bg,sparse_super,"
+         "large_file,huge_file,uninit_bg,dir_nlink,extra_isize")
 # The guest, its volume, the bytes of the volume's block and the most cuts, as a
 # case changes them. A `strict` case asks that a file's data come before its
 # size, synced or not, as Rach2's driver has it: Linux's ext4 then mounts with
@@ -127,9 +133,10 @@ FEATURES = {
 # Rach2 writes do. With `inner` the volume has another of the same type and that
 # many MiB in its file /inner.img, for a loop device of Rach2's. A `slow` case's
 # disk writes that many KiB in a second, so that a load can do something while
-# it writes.
+# it writes. An `older` one's volume has the features of OLDER, and groups so
+# small that mke2fs leaves most of them marked as never used.
 SHAPE = {"memory": 256, "cpus": 2, "mib": VOLUME_MIB, "block": 4096, "git": 0, "strict": 0,
-         "old": 0, "inner": 0, "slow": 0, "cuts": 1000, "journal": JOURNAL}
+         "old": 0, "inner": 0, "slow": 0, "cuts": 1000, "journal": JOURNAL, "older": 0}
 STRICT = "nodelalloc,dioread_lock"
 OLD = (b"the bytes of a file that was removed long ago\n" * 90)[:4096]
 
@@ -177,8 +184,12 @@ LOADS = {
     "stranger": ("cut.load=stranger", {}),
     # Those of ops.c with memory short.
     "ops-pressure": (OPS + " cut.spare=1024 cut.taken=1000 cut.flusher", {"memory": 96}),
+    # That of maps.c, stores through shared mappings, with memory short.
+    "mapped": ("cut.load=mapped cut.rounds=4 cut.steps=20 cut.leave=512 cut.high=512 cut.taken=100",
+               {"memory": 96, "cpus": 4}),
 }
-OURS = ("upon", "tight", "ops-pressure", "writing", "growing", "naming", "runs", "stranger")
+OURS = ("upon", "tight", "ops-pressure", "mapped", "writing", "growing", "naming", "runs",
+        "stranger")
 # Those of them that need a file with an extent tree.
 TREES = ("writing", "growing", "naming", "runs")
 # The bytes of a block that the end of a case's name asks for, where they are
@@ -225,8 +236,10 @@ def make_volume(path, fs, shape):
     """Make at `path` the volume a case of `fs` and `shape` starts from."""
     block = shape["block"]
     argv = ["mke2fs", "-q", "-F", "-t", fs, "-b", str(block), "-I", "256", "-U", UUID,
-            "-O", FEATURES[fs], "-m", "0", "-E",
+            "-O", OLDER if shape["older"] else FEATURES[fs], "-m", "0", "-E",
             "hash_seed=%s,root_owner=0:0,lazy_itable_init=0,lazy_journal_init=0" % UUID]
+    if shape["older"]:
+        argv += ["-g", "1024"]
     if fs != "ext2":
         argv += ["-J", "size=%d" % (shape["journal"] * block >> 20)]
     ext2cut.run(argv + [path, "%dM" % shape["mib"]])
@@ -461,15 +474,20 @@ def run_fails(name, work, how):
           % (len(disk.writes), len(fell), fell[0][:3] if fell else None, len(files)), flush=True)
     # Between the call that told and the end of the mount.
     late = [w for w in disk.between(1, 2) if w[0] in ("log", "data", "place")]
-    if late:
+    if kind == "data":
+        if not any(w[0] == "log" for w in late):
+            raise Failed("nothing was committed after a file had lost data")
+        ext2cut.run([volume.E2FSCK, "-fn", after])
+    elif late:
         raise Failed("%d writes after the failure was told, the first %s" % (len(late), late[0]))
     # A disk that works again gets the journal's note of the error, flushed.
     behind = [w[0] for w in disk.writes[disk.writes.index(fell[0]) + 1:disk.arms[2]]]
-    if kind not in ("head", "gone") and \
+    if kind not in ("head", "gone", "data") and \
             "flush" not in behind[behind.index("head") if "head" in behind else len(behind):]:
         raise Failed("the error was not noted in the journal and flushed")
     # The last file is one made after the failure, when the disk works again.
-    before = list(files.items())[:None if kind == "gone" else -1]
+    # The one before it had lost data, which was written once more.
+    before = list(files.items())[:{"gone": None, "data": -2}.get(kind, -1)]
     found_by_linux(work, how, fs, after, dict(before))
     if kind == "gone":
         ext2cut.run([volume.E2FSCK, "-y", "-E", "journal_only", path])
@@ -651,7 +669,7 @@ def run_pulled(name, work, how):
     that leaves what it must is taken again from the same volume."""
     fs = parts(name)[1]
     left = os.path.join(work, "left.img")
-    make_volume(left, fs, dict(SHAPE, old=1))
+    make_volume(left, fs, dict(SHAPE, old=1, older=int("-older-" in name)))
     files = {}
     for turn in range(1, 2 * TURNS + 1):
         writer, (state, then) = "linux" if turn % 2 else "rach2", PULLED[(turn - 1) // 2]
@@ -755,7 +773,8 @@ def names():
     broken = list(OURS) + ["mounts"] + ["fails-" + kind for kind in FAILS]
     ours = ["rach2-%s-%s" % (fs, load) for load in broken for fs in ("ext3", "ext4")
             if fs == "ext4" or load not in TREES]
-    turns = ["%s-turns" % fs for fs in FEATURES] + ["ext3-pulled", "ext4-pulled"]
+    turns = ["%s-turns" % fs for fs in FEATURES] + ["ext3-pulled", "ext4-pulled",
+                                                     "ext4-older-pulled"]
     grown = [who + "%s-trees" % fs for fs in trees.SHAPES for who in ("", "rach2-")]
     grown += ["ext4-crowd", "rach2-ext4-crowd", "ext4-wide", "rach2-ext4-wide",
               "rach2-ext4-damage", "ext4-behind"]

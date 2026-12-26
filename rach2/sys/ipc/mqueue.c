@@ -41,6 +41,7 @@
 #include "../fs/permission.h"
 #include "../fs/vfs.h"
 #include "../fs/walkseq.h"
+#include "../io/inotify.h"
 #include "../io/poll.h"
 #include "../mm/kheap.h"
 #include "../mm/usercopy.h"
@@ -304,7 +305,6 @@ static short mq_poll(fd_entry_t *e, short events, struct wait_queue **wq);
 
 #define FIGETBSZ      2u
 #define FIONREAD      0x541bu
-#define FIOASYNC      0x5452u
 #define FIOQSIZE      0x5460u
 #define FS_IOC_FIEMAP 0xc020660bu
 
@@ -316,11 +316,6 @@ static int32_t mq_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     uint64_t allocated = 0;
     int value;
 
-    if (request == FIOASYNC) {
-        if (copy_from_user(&value, (const void __user *)arg, sizeof(value)))
-            return -EFAULT;
-        return value ? -ENOTTY : 0;
-    }
     if (request == FS_IOC_FIEMAP)
         return -EOPNOTSUPP;
     if (request == FIGETBSZ || request == FIONREAD) {
@@ -1664,7 +1659,9 @@ static int mq_unlink_allowed(const struct mq_root *r, struct mqueue *q)
     return 0;
 }
 
-/** Remove a name after the root's search, write and sticky checks. */
+/** Remove a name after the root's search, write and sticky checks. The watches
+ * of the queue's file hear of it and end here, though a descriptor may hold the
+ * queue, since that outlives the mount that a watch is kept by. */
 static int mqfs_unlink(struct vfs_mount *mnt, void *dir, const char *name)
 {
     struct mqueue *q;
@@ -1685,6 +1682,8 @@ static int mqfs_unlink(struct vfs_mount *mnt, void *dir, const char *name)
     rc = mq_unlink_allowed(r, q);
     if (rc == 0) {
         mq_unname(q);
+        inotify_file(mnt, q->ino, IN_ATTRIB);
+        inotify_gone(mnt, q->ino);
     }
     mq_put(q);
     return rc;
@@ -1886,6 +1885,9 @@ static const struct vfs_ops mqfs_ops = {
     0, /* give */
     0, /* removal_takes */
     0, /* append */
+    0, /* seek_extent */
+    0, /* write_data */
+    0, /* known_ino */
 };
 
 const struct vfs_type vfs_mqueue_type = {"mqueue", mqfs_mount, &mqfs_ops,       1,           0,

@@ -1,19 +1,20 @@
 /**
  * fatwriteprobe: FAT32 written from a program, read back after a reboot.
  *
- * `fatwriteprobe write` mounts /dev/disk0p2 on /fw for writing and puts on
- * it a 64 KiB file of a pattern, a long-named file, a directory with a
- * file inside, a renamed file, a removed file, and a file that is fsynced;
- * then it unmounts cleanly. `fatwriteprobe readback`, on the next boot,
- * mounts the volume and requires every byte and name; the host reads the
- * same volume with mtools and the check. `fatwriteprobe crash` rewrites
- * two hundred files until the machine is killed, and says so once the first
- * is written, which is where the case kills it; `fatwriteprobe repair` mounts
- * what that left, which runs the check, and counts what survived. A second
- * argument names the type to mount in place of `vfat`, as the exfat suite
- * runs the same modes with `exfat`. `fatwriteprobe write-readback` is `write`
- * and then `readback`, with an unmount and a new mount in place of the
- * reboot, for a run that cannot boot again.
+ * `fatwriteprobe write` mounts /dev/disk0p2 on /fw for writing and puts on it a
+ * 64 KiB file of a pattern, a long-named file, a directory with a file inside,
+ * a renamed file, a removed file, and a file that is fsynced, has an inotify
+ * watch follow a file through a rename and its removal while it is open
+ * (`watch_follows`), and unmounts cleanly. `fatwriteprobe readback`, on the
+ * next boot, mounts the volume and requires every byte and name; the host reads
+ * the same volume with mtools and the check. `fatwriteprobe crash` rewrites two
+ * hundred files until the machine is killed, and says so once the first is
+ * written, which is where the case kills it; `fatwriteprobe repair` mounts what
+ * that left, which runs the check, and counts what survived. A second argument
+ * names the type to mount in place of `vfat`, as the exfat suite runs the same
+ * modes with `exfat`. `fatwriteprobe write-readback` is `write` and then
+ * `readback`, with an unmount and a new mount in place of the reboot, for a run
+ * that cannot boot again.
  *
  * The mount directory is fw in the working directory, which is `/` on the
  * test image. A native run gives the volume as a loop device
@@ -55,6 +56,27 @@
 #define ENAMETOOLONG 36
 
 #define STATFS_MAGIC_VFAT 0x4d44
+
+/* inotify(7)'s numbers, asm-x86/unistd_32.h and unistd_64.h. */
+#if defined(__x86_64__)
+#define SYS_INOTIFY_ADD_WATCH 254
+#define SYS_INOTIFY_INIT1     294
+#else
+#define SYS_INOTIFY_ADD_WATCH 292
+#define SYS_INOTIFY_INIT1     332
+#endif
+
+#define IN_MODIFY        0x002
+#define IN_CLOSE_NOWRITE 0x010
+#define IN_DELETE_SELF   0x400
+#define IN_NONBLOCK      04000
+#define IN_ISDIR         0x40000000
+
+/* The words of an event before its name, and which of them are the mask and the
+ * bytes of the name, which fill whole events' words. */
+#define EVENT_WORDS 4
+#define EVENT_MASK  1
+#define EVENT_LEN   3
 
 /** exit(2) with `status`; does not return. */
 static void sys_exit(int status) __attribute__((noreturn));
@@ -177,6 +199,66 @@ static int read_file(const char *path, void *dst, int cap)
     return n < 0 ? n : total;
 }
 
+/** Read the events that the inotify instance `in` has queued: their masks in
+ * one, or 0 for none. */
+static unsigned events(int in)
+{
+    static unsigned queued[64 * EVENT_WORDS];
+    unsigned mask = 0;
+    int i, n;
+
+    n = syscall3(SYS_READ, in, (long)queued, sizeof(queued));
+    for (i = 0; i < n / (int)sizeof(queued[0]);) {
+        mask |= queued[i + EVENT_MASK];
+        i += EVENT_WORDS + (int)(queued[i + EVENT_LEN] / sizeof(queued[0]));
+    }
+    return mask;
+}
+
+/** Require that a watch of a file hears of that file alone once a rename has
+ * given its directory entry to the next file, whose number is then the one that
+ * the first file had, and that it ends when the file, removed while it is open,
+ * is closed; and that a directory which was open before any watch is told of to
+ * the directory it is in. Both files are removed. */
+static void watch_follows(void)
+{
+    int dir = syscall3(SYS_OPEN, (long)FW "/Sub Dir", O_RDONLY, 0);
+    int in = syscall1(SYS_INOTIFY_INIT1, IN_NONBLOCK);
+    int fd;
+
+    if (write_file(FW "/watched.txt", "w", 1) != 0 ||
+        (fd = syscall3(SYS_OPEN, (long)FW "/watched.txt", O_WRONLY, 0)) < 0 ||
+        syscall3(SYS_INOTIFY_ADD_WATCH, in, (long)FW "/watched.txt", IN_MODIFY | IN_DELETE_SELF) <
+            0) {
+        fail("the watched file");
+    }
+    if (syscall2(SYS_RENAME, (long)FW "/watched.txt", (long)FW "/Sub Dir/moved.txt") != 0 ||
+        write_file(FW "/watched.txt", "other", 5) != 0) {
+        fail("the file in the place of the watched one");
+    }
+    if (events(in) != 0) {
+        fail("a watch told of the file that took its file's place");
+    }
+    if (syscall3(SYS_WRITE, fd, (long)"x", 1) != 1 || events(in) != IN_MODIFY) {
+        fail("a watch not told of a write to its file after a rename");
+    }
+    if (syscall1(SYS_UNLINK, (long)FW "/watched.txt") != 0 || events(in) != 0) {
+        fail("a watch told of the removal of another file");
+    }
+    if (syscall1(SYS_UNLINK, (long)FW "/Sub Dir/moved.txt") != 0 || events(in) != 0) {
+        fail("a watch ended by the removal of a file that is open");
+    }
+    syscall1(SYS_CLOSE, fd);
+    if (!(events(in) & IN_DELETE_SELF)) {
+        fail("a watch not told of the end of its file at the close");
+    }
+    if (dir < 0 || syscall3(SYS_INOTIFY_ADD_WATCH, in, (long)FW, IN_CLOSE_NOWRITE) < 0 ||
+        syscall1(SYS_CLOSE, dir) != 0 || events(in) != (IN_CLOSE_NOWRITE | IN_ISDIR)) {
+        fail("a watch not told of a directory that was open before it");
+    }
+    syscall1(SYS_CLOSE, in);
+}
+
 /** The `write` mode: mount the volume writable, make each file of the set,
  * and unmount it. */
 static void mode_write(void)
@@ -206,6 +288,7 @@ static void mode_write(void)
         syscall1(SYS_UNLINK, (long)FW "/gone.txt") != 0) {
         fail("the removed file");
     }
+    watch_follows();
     fd = syscall3(SYS_OPEN, (long)FW "/synced.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0 || syscall3(SYS_WRITE, fd, (long)"synced", 6) != 6 || syscall1(SYS_FSYNC, fd) != 0) {
         fail("the fsynced file");

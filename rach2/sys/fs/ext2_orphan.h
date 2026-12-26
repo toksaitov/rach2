@@ -67,12 +67,12 @@ void ext2_orphans_init(struct ext2_mount *em);
 /**
  * Read where the volume notes its orphans: the head of the list and, with the
  * feature `orphan_file`, that file, whose blocks are found and each judged by
- * its magic and checksum. For a mount that is to write, once the journal is
- * replayed and the superblock's fields, the descriptors and the checksums' seed
- * are read, and before `ext2_orphan_end`; it may be called again. Writes
- * nothing. 0; -EIO for an orphan file that is damaged, logged and reported,
- * after which the volume is not to be written, as Linux refuses the mount; or
- * -errno.
+ * its magic and checksum. For a mount that is to write, and to judge the file
+ * for one that is to read, once the journal is replayed and the superblock's
+ * fields, the descriptors and the checksums' seed are read, and before
+ * `ext2_orphan_end`; it may be called again. Writes nothing. 0; -EIO for an
+ * orphan file that is damaged, logged and reported, after which the volume is
+ * not to be written, as Linux refuses the mount; or -errno.
  */
 int ext2_orphan_open(struct ext2_mount *em);
 

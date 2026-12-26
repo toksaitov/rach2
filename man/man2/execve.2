@@ -30,7 +30,8 @@ which it places at
 .Ad 0x08000000 .
 A program with a
 .Dv PT_INTERP
-segment names its interpreter, the dynamic linker, by absolute path.
+segment names its interpreter, the dynamic linker, by its path, a relative
+one from the working directory of the caller, as on Linux.
 The kernel loads the interpreter too, a position-independent one just
 below
 .Ad 0xB0000000 ,
@@ -200,7 +201,10 @@ names is held to the same rule.
 .Ss Interpreter scripts
 A file beginning with
 .Ql #!
-names an interpreter by an absolute path on its first line.
+names an interpreter by its path on its first line.
+A relative path is taken from the working directory of the caller, of
+.Fn execveat
+too, and not from the script's directory, as on Linux.
 Spaces and tabs before the path are skipped.
 The remainder after the interpreter path, with surrounding spaces and
 tabs removed and those within it kept, is at most one argument.
@@ -217,18 +221,19 @@ interpreter [argument] script original-arguments...
 .Pp
 The original
 .Fa argv Ns [0]
-is omitted; the supplied script path, made absolute with repeated slashes
-and dot components removed, is inserted instead.
+is omitted; the script's path as the caller passed it, or the name
+.Fn execveat
+gives it, described below, is inserted instead, as on Linux.
 The strings added count against the same limits as the caller's.
-Linux inserts the script path as the caller passed it.
 The process is named by the script's base name, as
 .Pa /proc/self/comm
 and
 .Dv PR_GET_NAME
 give it, and not by the interpreter's, as on Linux.
 An interpreter may itself be a script, five scripts in all, as on Linux:
-each adds its interpreter, argument and path before the arguments of the
-one before, and the process is named by the first script.
+each adds its interpreter, argument and path, as the line before names it,
+before the arguments of the one before, and the process is named by the
+first script.
 A sixth, as a script that names itself reaches, fails with
 .Er ELOOP .
 The interpreter is checked for execute permission and loaded as an ELF
@@ -257,8 +262,12 @@ A mount with
 suppresses both changes, and so does the no_new_privs bit of
 .Xr prctl 2 .
 For a caller whose effective user ID is not 0, so does a tracer of the
-calling thread whose effective user ID is not 0, which could change the
-new image's memory and registers at the stop the exec makes for it, as
+calling thread that attached without
+.Dv CAP_SYS_PTRACE ,
+or by a
+.Dv PTRACE_TRACEME
+of a thread without it, as on Linux, which could change the new image's
+memory and registers at the stop the exec makes for it, as
 .Xr ptrace 2
 describes, and so act with the image's IDs.
 An attach to a thread of the process waits until the call has replaced the
@@ -281,7 +290,7 @@ by a thread that shares its directories fails with
 so no such sharing begins once the call has chosen the IDs.
 Linux suppresses the changes in these two cases for a caller without
 .Dv CAP_SETUID ,
-judging a tracer by the credentials it had when it attached, and refuses
+and refuses
 .Dv CLONE_FS
 during any
 .Fn execve
@@ -291,8 +300,10 @@ and a filter with
 .Dv SECCOMP_FILTER_FLAG_TSYNC
 .Pq Xr seccomp 2
 waits for the call in the same way, as on Linux.
-Script execution applies neither the script's nor the interpreter's
-set-ID bits.
+For a script they are the bits and the file capabilities of the
+interpreter, the last one where an interpreter is a script, and of the mount
+it is on, under the same rules; those of the script itself have no effect,
+as on Linux.
 Real IDs are unchanged; saved IDs become the resulting effective IDs.
 The initial stack's
 .Dv AT_SECURE
@@ -374,7 +385,8 @@ A descriptor opened with
 .Dv O_PATH
 runs its file, and so does one whose file has lost its name.
 The file is held to the rules its own path would be: execute permission,
-the noexec and nosuid flags of the mount it is on, and its set-ID bits.
+the noexec and nosuid flags of the mount it is on, and its set-ID bits,
+or for a script those of its interpreter.
 A descriptor of a directory, a pipe, a socket, a device or a node of
 .Pa /dev
 or
@@ -452,6 +464,14 @@ otherwise
 or
 .Pa /dev/fd/ Ns Ar dirfd
 for the descriptor itself, as on Linux.
+An image run by the descriptor itself takes its name, which
+.Xr prctl 2
+reads, from its program's file, the interpreter's for a script: the file's
+present name, the last it had when it was removed, or
+.Ql memfd: Ns Ar NAME
+for a
+.Xr memfd_create 2
+file.
 When that descriptor is marked
 .Dv FD_CLOEXEC
 the new image could not open that name, and a script so named fails with
@@ -663,8 +683,15 @@ A directory, a copy without an execute bit, a copy on a tmpfs mounted
 and a pipe must be refused with
 .Er EACCES ,
 and a set-user-ID copy owned by root must give user 1000 an effective
-user ID of 0, except on a tmpfs mounted
+user ID of 0, as a script's interpreter too, except on a tmpfs mounted
 .Dv MS_NOSUID .
+.Pp
+.Pa tests/musl/isomusl.c
+runs scripts by paths of each kind, whose interpreter must be given the
+path as passed, and one whose interpreter is a set-user-ID root program,
+which must give user 1000 an effective user ID of 0 and
+.Dv AT_SECURE ,
+but not under no_new_privs.
 .Pp
 .Pa tests/musl/prctlmusl.c
 runs a copy of itself that renames its file, puts a script at the old
@@ -688,7 +715,9 @@ limit as described above, a string exceeds 131072 bytes, or the strings a
 script adds do not fit.
 .It Bq Er EACCES
 Search or execute permission was denied, the program or interpreter is
-a directory or on a noexec mount, its path resolves into a synthetic
+a directory or on a noexec mount, a
+.Dv PT_INTERP
+path is empty, the path resolves into a synthetic
 mount other than to a link of
 .Pa /proc/ Ns Ar pid Ns Pa /fd
 whose descriptor is open on a file, or another user's descriptor was
@@ -722,7 +751,10 @@ was given a flag other than
 and
 .Dv AT_EMPTY_PATH .
 .It Bq Er EIO
-Reading the program or file system metadata failed, or the device was removed.
+Reading the program or file system metadata failed, the device was removed,
+or the interpreter a
+.Dv PT_INTERP
+names is shorter than an ELF header.
 .It Bq Er ELIBBAD
 The interpreter a
 .Dv PT_INTERP
@@ -750,9 +782,9 @@ interpreter path or a
 path does not exist.
 .It Bq Er ENOEXEC
 The executable header is invalid and no valid interpreter line is present,
-the interpreter path is empty or relative or runs past the first 256
-bytes, the last script's interpreter is not a valid ELF executable, or a segment is malformed or lies outside the addresses a
-user image may take: from
+the interpreter path is empty or runs past the first 256 bytes, the last
+script's interpreter is not a valid ELF executable, or a segment is
+malformed or lies outside the addresses a user image may take: from
 .Ad 0x04000000
 to
 .Ad 0xBFFFF000

@@ -37,6 +37,9 @@ static int dev = -1;
 static int rp[2], wp[2];
 static int s_fd = -1, p_fd = -1;
 
+/* Whether this is the daemon of STACKED. */
+static int stacked;
+
 /* A request, up to a WRITE of MAX_WRITE bytes, and an answer's bytes. */
 static union {
     struct fuse_in in;
@@ -187,7 +190,8 @@ static uint32_t take(void)
     return (uint32_t)n;
 }
 
-/** INIT: minor 40, larger writes, and passthrough at a depth of 1. */
+/** INIT: minor 40, larger writes, and passthrough at a depth of 1, or of 2 for
+ * the mount that passes through to a file of the first. */
 static void do_init(const struct fuse_in *in)
 {
     struct fuse_init_in init;
@@ -203,7 +207,7 @@ static void do_init(const struct fuse_in *in)
     out.max_readahead = init.max_readahead;
     out.flags = FUSE_BIG_WRITES | FUSE_MAX_PAGES | FUSE_INIT_EXT;
     out.flags2 = FUSE_PASSTHROUGH2;
-    out.max_stack_depth = 1;
+    out.max_stack_depth = stacked ? 2 : 1;
     out.max_write = MAX_WRITE;
     out.max_pages = MAX_PAGES;
     out.time_gran = 1;
@@ -325,9 +329,9 @@ static void serve(void)
 
             memset(&out, 0, sizeof(out));
             out.fh = in->nodeid;
-            if (in->nodeid == NODE_P && sh->pass) {
+            if (in->nodeid == NODE_P && (stacked || sh->pass)) {
                 out.flags = FOPEN_PASSTHROUGH;
-                out.backing_id = sh->backing_id;
+                out.backing_id = stacked ? sh->stacked_id : sh->backing_id;
             }
             answer(in, 0, &out, sizeof(out));
             break;
@@ -739,6 +743,73 @@ static void check_writer(void)
     dprintf(1, "fuse io: passthrough to a backing file passed\n");
 }
 
+/** Write and append `text` through "p" of STACKED, whose device is `top` and
+ * which passes through to "p" of PLACE and that to the file at `path`, and find
+ * the bytes in the file. The file is written by its own name first, so that a
+ * kernel that checks the order of its locks has met those of its file system by
+ * themselves. */
+static void through_two(int top, const char *path, const char *text)
+{
+    struct backing_map map;
+    size_t len = strlen(text);
+    char got[64];
+    int file = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644), below, fd;
+    int32_t id;
+
+    require(file >= 0 && write(file, "first", 5) == 5, "write the file below both mounts");
+    id = backing_open(NULL, 0, file, 0);
+    require(id > 0, "register it with the first mount");
+    sh->backing_id = id;
+    sh->pass = 1;
+    below = open(PLACE "/p", O_RDWR);
+    memset(&map, 0, sizeof(map));
+    map.fd = below;
+    sh->stacked_id = below >= 0 ? ioctl(top, BACKING_OPEN, &map) : -1;
+    require(sh->stacked_id > 0, "register the first mount's file with the second");
+    fd = open(STACKED "/p", O_RDWR);
+    require(fd >= 0 && pwrite(fd, text, len, 0) == (ssize_t)len && fsync(fd) == 0,
+            "write through both mounts");
+    require(fcntl(fd, F_SETFL, O_APPEND) == 0 && write(fd, text, len) == (ssize_t)len,
+            "append through both mounts");
+    require(pread(file, got, sizeof(got), 0) == (ssize_t)(2 * len) && !memcmp(got, text, len) &&
+                !memcmp(got + len, text, len) &&
+                pread(fd, got, sizeof(got), 0) == (ssize_t)(2 * len),
+            "the bytes are in the file below, and read back");
+    require(ioctl(top, BACKING_CLOSE, &sh->stacked_id) == 0 && close(fd) == 0 &&
+                close(below) == 0 && ioctl(dev, BACKING_CLOSE, &id) == 0 && close(file) == 0,
+            "close the file at each mount");
+    sh->pass = 0;
+    settle();
+}
+
+/** A mount whose file passes through to a file of another FUSE mount, which
+ * passes through in its turn, to a tmpfs, whose files have a lock each, and to
+ * the RAM root, whose mount has one. */
+static void check_stacked(void)
+{
+    struct statfs st;
+    pid_t daemon;
+    int top, status;
+
+    sh->splice = 0;
+    settle();
+    top = mount_fuse(STACKED);
+    daemon = fork();
+    require(daemon >= 0, "fork the daemon of the upper mount");
+    if (!daemon) {
+        stacked = 1;
+        dev = top;
+        serve();
+    }
+    require(statfs(STACKED, &st) == 0, "statfs the upper mount");
+    through_two(top, BACKING "/t", "tmpfs file");
+    through_two(top, "/t.file", "root's file");
+    require(umount(STACKED) == 0, "unmount the upper mount");
+    close(top);
+    require(waitpid(daemon, &status, 0) == daemon && status == 0, "reap its daemon");
+    dprintf(1, "fuse io: passthrough to a file that passes through passed\n");
+}
+
 /** Answer the request of the second daemon, which takes passthrough at a
  * depth past Linux's limit: INIT, the root's attributes and STATFS. */
 static void depth_answer(int fd, const struct fuse_in *in)
@@ -857,6 +928,7 @@ int main(void)
     check_passthrough();
     check_writer();
     check_mapped();
+    check_stacked();
     check_depth();
     require(umount(PLACE) == 0, "unmount");
     require(waitpid(daemon, &status, 0) == daemon && status == 0, "reap the daemon");

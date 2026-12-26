@@ -285,7 +285,7 @@ int fuse_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
 {
     struct fuse_node *n = node ? node : mnt->root;
     int index = posix_acl_index(arg->name);
-    int rc = fuse_permission(n->fs);
+    int rc = fuse_node_permission(n);
 
     if (rc != 0) {
         return rc;
@@ -319,6 +319,9 @@ int fuse_check_acl(struct vfs_mount *mnt, void *node, int want, int use_real)
     }
     if (want & VFS_MAY_NOT_BLOCK) {
         return -ECHILD;
+    }
+    if (n->stale) {
+        return -EIO;
     }
     rc = acl_read(n, POSIX_ACL_ACCESS_NAME, &a);
     if (rc == -EOPNOTSUPP) {

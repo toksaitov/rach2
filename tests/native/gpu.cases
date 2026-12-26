@@ -374,7 +374,7 @@ case desktops/xfce alone log \
     file:tests/native/xfce.sh file:tests/native/deskprobe.py file:tests/graphics/runners/frame.py \
     file:tests/graphics/screencast/pattern.c file:tests/graphics/screencast/pattern.h \
     file:tests/graphics/screencast/consumer.c file:tests/graphics/screencast/cc.sh \
-    file:tests/graphics/screencast/run.sh \
+    file:tests/graphics/screencast/run.sh file:tests/graphics/zoom.py \
     -- native/desktops.sh xfce
 case desktops/screencast alone log \
     file:tests/native/xfce.sh file:tests/native/deskprobe.py file:tests/graphics/runners/frame.py \

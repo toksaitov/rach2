@@ -71,6 +71,24 @@ struct dma_buf *dma_buf_ref(struct dma_buf *buf)
     return buf;
 }
 
+/** A handle to `obj` made with the PRIME cache `buf`, as drm_gem.c's. */
+int32_t drm_gem_handle_create_prime(struct drm_file *file, struct drm_gem_object *obj,
+                                    struct dma_buf *buf, uint32_t *handle)
+{
+    int32_t rc = drm_gem_handle_create(file, obj, handle);
+
+    if (rc == 0) {
+        model_handle(&file->objects, *handle)->prime = dma_buf_ref(buf);
+    }
+    return rc;
+}
+
+/** Take a reference unless the last has gone, as dmabuf.c's. */
+struct dma_buf *dma_buf_ref_unless_zero(struct dma_buf *buf)
+{
+    return buf && buf->refs ? dma_buf_ref(buf) : NULL;
+}
+
 /** The PRIME cache of the handle `id`, with a reference, or NULL. */
 struct dma_buf *drm_handle_prime_get(struct drm_handles *t, uint32_t id)
 {

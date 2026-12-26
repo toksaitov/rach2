@@ -174,7 +174,18 @@ the id is that of the mount the descriptor was opened through, even when
 another mount now covers its path.
 A descriptor of no mount, a pipe, a socket or an anonymous one, gets no
 .Dv STATX_MNT_ID .
-It reports no birth time and one attribute,
+It reports as well, asked or not,
+.Dv STATX_BTIME ,
+0x800, with the time the file was made in
+.Va stx_btime ,
+which stays as it is when the file is written, renamed or given other
+times.
+Files of ext2, ext3 and ext4 have it when their inode has room for it, as
+one of 256 bytes has, those of tmpfs always, those of FAT32 and exFAT all
+but the root directory, and one of an overlay when the file that it shows
+has.
+For any other the bit is clear and the time is 0.
+Of the attributes it reports one,
 .Dv STATX_ATTR_MOUNT_ROOT ,
 0x2000, in
 .Va stx_attributes_mask
@@ -291,13 +302,17 @@ The link count is 1 and the size is the directory entry's stored size.
 Modification time has two-second precision, access time has date precision,
 and creation time is reported as
 .Va st_ctim
+and
+.Va stx_btime
 with hundredths of a second.
 Stored times are interpreted as UTC.
 .It exFAT
 Owner, group, permissions, and link count follow the FAT32 rules.
 The size is the stored data length.
 Creation time is reported as
-.Va st_ctim .
+.Va st_ctim
+and
+.Va stx_btime .
 Creation and modification times include the stored 10 ms increments.
 A valid stored UTC offset is applied; otherwise the time is treated as UTC.
 .El

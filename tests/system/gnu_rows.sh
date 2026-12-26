@@ -297,7 +297,7 @@ row_curl() {
 }
 
 # git makes a repository with one commit, clones it, and finds a Perl
-# pattern with git grep -P.
+# pattern with git grep -P. The root's configuration has it sync its objects.
 row_git() {
     local git=(git -c user.name=rach2 -c user.email=root@rach2)
 
@@ -309,6 +309,7 @@ row_git() {
     runs "git clone" "${git[@]}" clone -q "$WORK/repo" "$WORK/clone"
     same "the clone's file" "$(cat "$WORK/clone/file" 2>&1)" "git row"
     same "git grep -P" "$(git -C "$WORK/repo" grep -oP 'g\w+(?= row)')" "file:git"
+    same "git config core.fsync" "$(git config --system core.fsync)" "committed"
 }
 
 # coreutils: its version, a pipeline, a digest, dates in the zones of the
@@ -600,17 +601,14 @@ row_utillinux() {
     has "lsblk" "$(lsblk -dno NAME,TYPE)" "disk"
     same "findmnt" "$(findmnt -no FSTYPE /)" "ext2"
     # libblkid names ext4 an ext2 volume with extra_isize, as mkext2.sh
-    # makes every root, and findmnt compares that name with the whole list
-    # of types /etc/fstab gives, so the root's line has one warning.
+    # makes every root, which is one of the types /etc/fstab lists for it.
     # On a disk without the data partition, util-linux calls its line, which
     # has no noauto, an error, although init passes over it for its nofail.
     verify=$(findmnt --verify 2>&1)
-    has "findmnt --verify of /etc/fstab" "$verify" \
-        "[W] ext4,ext3,ext2 does not match with on-disk ext4"
     if [ -n "$(blkid -L 'Rach2 data' 2>/dev/null)" ]; then
-        has "findmnt --verify of /etc/fstab" "$verify" "0 parse errors, 0 errors,"
+        same "findmnt --verify of /etc/fstab" "$verify" "Success, no errors or warnings detected"
     else
-        has "findmnt --verify of /etc/fstab" "$verify" "0 parse errors, 1 error, 1 warning"
+        has "findmnt --verify of /etc/fstab" "$verify" "0 parse errors, 1 error, 0 warnings"
         has "findmnt --verify of /etc/fstab" "$verify" \
             "[E] unreachable on boot required source: LABEL=Rach2 data"
     fi
@@ -1169,6 +1167,28 @@ if __name__ == "__main__":
     runs "venv" python3.14 -m venv --without-pip "$WORK/venv"
     same "the venv's python" "$("$WORK/venv/bin/python" -c 'import sys; print(sys.prefix)')" "$WORK/venv"
     same "the byte code's flags" "$(python3.14 -c 'import importlib.util as u, traceback; print(open(u.cache_from_source(traceback.__file__), "rb").read(5)[4])')" "3"
+}
+
+# GLib's g_file_replace_contents, with which the desktop's programs save a
+# file: a save that finds no room, here past the limit of a file's size, says
+# so and leaves the old file, with no other beside it (vendor/gnu/glib).
+row_glib() {
+    local save='import ctypes, resource, signal, sys
+gio = ctypes.CDLL("libgio-2.0.so.0")
+gio.g_file_new_for_path.restype = ctypes.c_void_p
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
+file = ctypes.c_void_p(gio.g_file_new_for_path(sys.argv[1].encode()))
+text = b"x" * int(sys.argv[2])
+print(gio.g_file_replace_contents(file, text, ctypes.c_size_t(len(text)), None, 0, 0, None, None, None))'
+
+    mkdir "$WORK/saves"
+    printf 'old text\n' > "$WORK/saves/note"
+    same "a save with no room" "$(python3 -c "$save" "$WORK/saves/note" 8192)" "0"
+    same "the file after it" "$(head -c 20 "$WORK/saves/note")" "old text"
+    same "the directory after it" "$(ls -A "$WORK/saves")" "note"
+    same "a save with room" "$(python3 -c "$save" "$WORK/saves/note" 100)" "1"
+    same "the file's size after it" "$(stat -c %s "$WORK/saves/note")" "100"
 }
 
 # GnuPG makes a key, signs with it and verifies the signature, and encrypts

@@ -38,6 +38,7 @@
 #include "fs/fd.h"
 #include "fs/debugfs.h"
 #include "fs/file.h"
+#include "fs/fasync.h"
 #include "fs/fowner.h"
 #include "dmabuf/dmabuf.h"
 #include "fs/lock.h"
@@ -165,13 +166,14 @@ struct fd_kept {
  * socket bound to it, is found by the file's node, on a type whose inode number
  * does not stay with the file, but which has one record per file while it is
  * held: KRFFS, the boot root or a mounted volume, where the number is the
- * file's place or made from its name, and FAT32 and exFAT, where it is the
- * file's directory entry.
+ * file's place or made from its name, FAT32 and exFAT, where it is the file's
+ * directory entry, and FUSE's, where the program that serves the mount may give
+ * a new file the number of a removed one that is still open.
  */
 static int mnt_files_by_node(const struct vfs_mount *mnt)
 {
     return mnt->type == &vfs_krffs_type || mnt->type == &vfs_krffs_volume_type ||
-           mnt->type == &vfs_vfat_type || mnt->type == &vfs_exfat_type;
+           mnt->type == &vfs_vfat_type || mnt->type == &vfs_exfat_type || vfs_served(mnt);
 }
 
 /**
@@ -181,13 +183,14 @@ static int mnt_files_by_node(const struct vfs_mount *mnt)
  * socket, a device or a terminal, with no mount, so that two opens of one
  * object share their locks as two opens of a file do.
  *
- * A file of KRFFS, FAT32 or exFAT is named by its node, which is the file
+ * A file of KRFFS, FAT32, exFAT or FUSE is named by its node, which is the file
  * itself while a description has it. Its inode number would not do: the KRFFS
  * root numbers a file by its directory and the hash of its name, which a rename
  * changes and two names can share, a KRFFS volume by the node's offset, which a
- * move changes, and FAT32 and exFAT by the file's directory entry, which a
- * rename changes. A file of another type is named by the inode number its
- * description recorded at the open, which stays with the file.
+ * move changes, FAT32 and exFAT by the file's directory entry, which a rename
+ * changes, and a FUSE server as it likes. A file of another type is named by
+ * the inode number its description recorded at the open, which stays with the
+ * file.
  */
 static void fd_lock_key(const fd_entry_t *e, struct lock_key *key)
 {
@@ -285,13 +288,14 @@ static int fd_close_locks(const fd_entry_t *e, int installed)
  * descriptor is the last is decided in one atomic step on the count
  * (`fd_ofd_unref_unless_last`), since two descriptors of one description may
  * close at once in two tables; the last takes the description's epoll
- * registrations off the queues of what it names (`epoll_release_file`), before
- * the socket's reference goes, releases the objects and then ends the
- * description. The framebuffer's close drops one open description's ownership
- * reference (display/fbdev.c). The socket reference is counted for each
- * descriptor (`socket_ref` on dup and fork) and is dropped every time, the last
- * after the wait SO_LINGER asks for (`socket_close`). No descriptor is both an
- * object with operations and a socket.
+ * registrations and its record of O_ASYNC off the queues of what it names
+ * (`epoll_release_file`, `fasync_release`), before the socket's reference goes,
+ * releases the objects and then ends the description. The framebuffer's close
+ * drops one open description's ownership reference (display/fbdev.c). The
+ * socket reference is counted for each descriptor (`socket_ref` on dup and
+ * fork) and is dropped every time, the last after the wait SO_LINGER asks for
+ * (`socket_close`). No descriptor is both an object with operations and a
+ * socket.
  *
  * Returns the description when `e` was its last descriptor, for the caller to
  * end by `fd_ofd_unref`, or NULL.
@@ -302,6 +306,7 @@ static struct open_file *fd_release_held(fd_entry_t *e)
 
     if (last) {
         epoll_release_file(e->ofd);
+        fasync_release(e->ofd);
     }
     if (e->type == FD_TYPE_SOCKET && e->sock) {
         socket_close(e->sock);
@@ -428,14 +433,33 @@ static int ops_offset_moves(const fd_entry_t *entry)
 }
 
 /**
+ * Whether inotify may hear of the reads and writes of `e`: of the file of a
+ * mount, a FIFO's among them, and of a device opened by its node, but of no
+ * pseudo-terminal's master, which its openers share, as Linux's ptmx_open sets
+ * FMODE_NONOTIFY. Asked once, for FD_MODE_TOLD (`fd_mode`).
+ */
+static int rw_is_told(const fd_entry_t *e)
+{
+    const struct open_file *ofd = e->ofd;
+    const struct vfs_mount *mnt = ofd ? ofd->synth_mnt : NULL;
+
+    if (!ofd || e->type == FD_TYPE_PTM) {
+        return 0;
+    }
+    return ofd->vmnt || ofd->dev_mnt ||
+           (mnt && (mnt->type == &vfs_devfs_type || mnt->type == &vfs_devpts_type));
+}
+
+/**
  * The FD_MODE_* bits of `e` (fd.h), decided now from its type, object, device
  * row and mounts, which stay as the open set them while it is open, as Linux's
  * do_dentry_open sets f_mode and FMODE_STREAM, and FMODE_UNSIGNED_OFFSET is set
  * by the open of /dev/mem and /proc/PID/mem: whether pread64 takes it
  * (`pio_seekable_of`); whether a read or write checks its end at an offset,
  * which a stream and a directory do not; which offset, a raw window's own or
- * the description's; whether that offset is unsigned; and whether an ops-backed
- * transfer holds the description (`ops_offset_moves`).
+ * the description's; whether that offset is unsigned; whether an ops-backed
+ * transfer holds the description (`ops_offset_moves`); and whether inotify may
+ * hear of its reads and writes (`rw_is_told`).
  */
 static uint32_t fd_mode_of(fd_entry_t *e)
 {
@@ -456,24 +480,40 @@ static uint32_t fd_mode_of(fd_entry_t *e)
     if (ops_offset_moves(e)) {
         mode |= FD_MODE_POS_HELD;
     }
+    if (rw_is_told(e)) {
+        mode |= FD_MODE_TOLD;
+    }
     return mode;
 }
 
-/**
- * The FD_MODE_* bits of `e`, decided by the first call that asks
- * (`fd_mode_of`) and kept in the entry for the rest. Two sharers of a table
- * that ask at once each store the same word, so the store takes no lock; a
- * copy of the entry made before it decides again.
- */
-static uint32_t fd_mode(const fd_entry_t *e)
+/** The caller's descriptor `fd`, or NULL for one that is not open. */
+static __inline__ fd_entry_t *caller_fd(int fd)
+{
+    const process_t *p = current_proc;
+
+    return p ? fd_get(p->fds, fd) : NULL;
+}
+
+/** Decide the FD_MODE_* bits of `e` (`fd_mode_of`), keep them in the entry and
+ * return them. Two sharers of a table that ask at once each store the same
+ * word, so the store takes no lock; a copy of the entry made before it decides
+ * again. */
+static uint32_t fd_mode_set(const fd_entry_t *e)
+{
+    uint32_t mode = fd_mode_of((fd_entry_t *)(uintptr_t)e);
+
+    ((fd_entry_t *)(uintptr_t)e)->mode = mode;
+    return mode;
+}
+
+/** The FD_MODE_* bits of `e`, decided by the first call that asks
+ * (`fd_mode_set`) and read by the rest, those of every read and write among
+ * them. */
+static __inline__ uint32_t fd_mode(const fd_entry_t *e)
 {
     uint32_t mode = e->mode;
 
-    if (!(mode & FD_MODE_SET)) {
-        mode = fd_mode_of((fd_entry_t *)(uintptr_t)e);
-        ((fd_entry_t *)(uintptr_t)e)->mode = mode;
-    }
-    return mode;
+    return (mode & FD_MODE_SET) ? mode : fd_mode_set(e);
 }
 
 /** Whether pread64 can read `entry` at an offset, or it is a stream that
@@ -514,7 +554,7 @@ static int rw_end_past(fd_entry_t *entry, uint64_t pos, uint64_t count)
  * transfer asks again under the description's lock, since a sharer's seek
  * can move the offset while the buffer is faulted in (`file_read`).
  */
-static int32_t rw_offset_end(fd_entry_t *entry, size_t count)
+static __inline__ int32_t rw_offset_end(fd_entry_t *entry, size_t count)
 {
     const uint64_t max = 0x7FFFFFFFFFFFFFFFull;
     uint32_t mode;
@@ -538,11 +578,9 @@ static struct open_file *ops_offset_held(fd_entry_t *entry)
     return (fd_mode(entry) & FD_MODE_POS_HELD) ? entry->ofd : NULL;
 }
 
-/** Dispatch an ops-backed write, holding the description of one whose write
- * uses its offset (`ops_offset_held`); -EBADF for a descriptor not open for
- * writing, and -EINVAL for an object without a write, such as an epoll set,
- * as Linux's vfs_write tests FMODE_CAN_WRITE after FMODE_WRITE, or for an
- * end of `asked` bytes, the request before its cut, past 2^63-1 at the
+/** Dispatch an ops-backed write that `write_allowed` lets through, holding the
+ * description of one whose write uses its offset (`ops_offset_held`); -EINVAL
+ * for an end of `asked` bytes, the request before its cut, past 2^63-1 at the
  * offset the held description has under its lock (`rw_offset_end`), which a
  * sharer's seek may have moved since the caller's check. */
 static int32_t write_ops(fd_entry_t *entry, const char __user *buf, uint32_t count, size_t asked)
@@ -550,9 +588,6 @@ static int32_t write_ops(fd_entry_t *entry, const char __user *buf, uint32_t cou
     struct open_file *held = ops_offset_held(entry);
     int32_t rc;
 
-    if (!(entry->flags & FD_FLAG_WRITE)) {
-        return -EBADF;
-    }
     if (held) {
         fd_ofd_lock(held);
         if (rw_offset_end(entry, asked) != 0) {
@@ -560,7 +595,7 @@ static int32_t write_ops(fd_entry_t *entry, const char __user *buf, uint32_t cou
             return -EINVAL;
         }
     }
-    rc = entry->ops->write ? entry->ops->write(entry, buf, count) : -EINVAL;
+    rc = entry->ops->write(entry, buf, count);
     if (held) {
         fd_ofd_unlock(held);
     }
@@ -568,16 +603,66 @@ static int32_t write_ops(fd_entry_t *entry, const char __user *buf, uint32_t cou
 }
 
 static int write_kill_setid(struct open_file *ofd);
+static int cut_kill_setid(struct open_file *ofd, uint32_t *events);
 static void attr_told_desc(struct open_file *ofd, uint32_t mask);
 
 /** Report the events `mask` of the description `ofd` to inotify, only when a
- * watch may want one of them (`inotify_desc_wanted`), under inotify's own lock:
- * a file's number and directory the description has, and a device's node is
- * asked for its own (`vfs_getattr`). */
+ * watch may want one of them (`inotify_desc_wanted`). The caller holds no lock
+ * of the file. May sleep. */
 static void desc_told(struct open_file *ofd, uint32_t mask)
 {
     if (inotify_desc_wanted(ofd, mask)) {
         inotify_desc(ofd, mask);
+    }
+}
+
+/** Whether a watch is on the file system of the file or the device node `ofd`
+ * is open on: `inotify_mount_watched`, written out here for the path of every
+ * read and write. The caller has seen FD_MODE_TOLD, which says that the
+ * description has a mount. */
+static __inline__ int desc_watched(const struct open_file *ofd)
+{
+    const struct vfs_mount *mnt = ofd->vmnt      ? ofd->vmnt
+                                  : ofd->dev_mnt ? ofd->dev_mnt
+                                                 : ofd->synth_mnt;
+    const struct vfs_mount *of = rcu_dereference(struct vfs_mount, mnt->bind_of);
+
+    return *(volatile const int *)&(of ? of : mnt)->inotify_watched != 0;
+}
+
+/** Report the event `mask` of a read or a write through `entry` that moved
+ * bytes, once a call, as Linux's vfs_read and its fellows do once the file's
+ * own method has answered. One test for a descriptor inotify hears nothing of,
+ * a pipe's, a socket's or a /proc file's (FD_MODE_TOLD), and for another one
+ * comparison more while no watch is on its file system. The caller holds no
+ * lock of the file. May sleep. */
+static __inline__ void entry_told(const fd_entry_t *entry, uint32_t mask)
+{
+    if ((fd_mode(entry) & FD_MODE_TOLD) && desc_watched(entry->ofd)) {
+        desc_told(entry->ofd, mask);
+    }
+}
+
+/** `entry_told` for a call on `entry` that takes a vector and answered `rc`,
+ * which it returns: a read is told of at the end of the file and for a vector
+ * of no bytes too, as Linux's vfs_readv tells of any answer but an error and
+ * its vfs_writev of bytes alone (fs/read_write.c in 6.18). */
+static long vector_told(const fd_entry_t *entry, int write, long rc)
+{
+    if (write ? rc > 0 : rc >= 0) {
+        entry_told(entry, write ? IN_MODIFY : IN_ACCESS);
+    }
+    return rc;
+}
+
+/** `desc_told` for a truncation, by ftruncate(2) or O_TRUNC
+ * (`inotify_desc_change`), with the `events` of the set-id bits it took
+ * (`cut_kill_setid`) in the same report, since Linux's `do_truncate` makes both
+ * changes by one `notify_change`. */
+static void desc_cut_told(struct open_file *ofd, uint32_t events)
+{
+    if (inotify_desc_wanted(ofd, IN_MODIFY | events)) {
+        inotify_desc_change(ofd, IN_MODIFY | events);
     }
 }
 
@@ -932,7 +1017,7 @@ static int32_t file_write_pieces(fd_entry_t *entry, struct file_write_state *sta
             break;
         }
         vfs_node_unlock(&state->file);
-        n = vm_prefault_range(from + done, count - done, 0) ? 0 : -EFAULT;
+        n = vm_prefault_part(from + done, count - done, 0) ? 0 : -EFAULT;
         vfs_node_lock(&state->file);
         if (n == 0) {
             n = write_kill_setid(entry->ofd);
@@ -1185,7 +1270,7 @@ static int32_t file_write(fd_entry_t *entry, const char __user *buf, uint32_t co
     file_unlock(&state.file, state.own);
     fd_ofd_unlock(ofd);
     if (written > 0) {
-        desc_told(ofd, IN_MODIFY);
+        filemap_write_rest(ofd->vmnt, ofd->ino);
     }
     return (int32_t)write_synced(entry, written, &state);
 }
@@ -1301,17 +1386,22 @@ static int32_t rw_buffer_range(uintptr_t addr, size_t count)
 /** Check the descriptor's write access before its buffer or vector.
  * Return -EBADF for a missing descriptor, O_PATH, no write access or an
  * unsupported kind, -EINVAL for an object without a write method, or 0.
- * A socket's send checks its protocol after this, as Linux's does. */
+ * A socket's send checks its protocol after this, as Linux's does. It is all a
+ * writev(2) of no bytes asks, which is 0 for /dev/full and an unconnected
+ * datagram socket, since Linux's `vfs_writev` then calls no write. */
 static int32_t write_allowed(const fd_entry_t *entry)
 {
-    if (!entry || (entry->flags & FD_FLAG_PATH)) {
+    if (!entry) {
         return -EBADF;
     }
     if (entry->ops) {
-        if (!(entry->flags & FD_FLAG_WRITE)) {
+        if ((entry->flags & (FD_FLAG_PATH | FD_FLAG_WRITE)) != FD_FLAG_WRITE) {
             return -EBADF;
         }
         return entry->ops->write ? 0 : -EINVAL;
+    }
+    if (entry->flags & FD_FLAG_PATH) {
+        return -EBADF;
     }
     if (entry->type == FD_TYPE_SOCKET) {
         return entry->sock ? 0 : -EBADF;
@@ -1332,7 +1422,7 @@ static int32_t write_allowed(const fd_entry_t *entry)
  * The shared body of write(2) and of each element of writev(2). Returns the
  * bytes written or a negative errno: -EBADF for a descriptor that is not
  * open, not open for writing, or of a kind with no write, and -EINVAL for
- * one open for writing whose object has no write method (`write_ops`).
+ * one open for writing whose object has no write method (`write_allowed`).
  * After those checks, rw_buffer_range checks the original range and count,
  * and rw_offset_end the end at the description's offset, -EINVAL past
  * 2^63-1, before USER_RW_MAX limits the transfer.
@@ -1346,19 +1436,17 @@ static int32_t write_allowed(const fd_entry_t *entry)
  * a datagram past 65535 bytes is -EMSGSIZE; a raw, packet or netlink socket
  * sends as `socket_writev` says. A file of a mount is `file_write`'s. The
  * framebuffer has operations of its own (display/fbdev.c), and the console is
- * `console_write`'s.
+ * `console_write`'s. A write of an object with O_ASYNC that found no room for
+ * all its bytes has the owner told of the next (`fasync_wrote`). inotify hears
+ * nothing of the write, which is one of several to a call that copies or takes
+ * a vector; `write_entry` tells of its own.
  */
-static int32_t write_entry(fd_entry_t *entry, const char __user *buf, size_t requested)
+static int32_t write_untold(fd_entry_t *entry, const char __user *buf, size_t requested)
 {
     struct kernel_iovec one;
     uint32_t count;
-    int32_t rc;
+    int32_t rc = write_allowed(entry);
 
-    if (!current_proc) {
-        return -ESRCH;
-    }
-
-    rc = write_allowed(entry);
     if (rc != 0) {
         return rc;
     }
@@ -1372,7 +1460,7 @@ static int32_t write_entry(fd_entry_t *entry, const char __user *buf, size_t req
     count = USER_RW_LEN(requested);
 
     if (entry->ops) {
-        return write_ops(entry, buf, count, requested);
+        return fasync_wrote(entry, write_ops(entry, buf, count, requested), count);
     }
 
     if (entry->type == FD_TYPE_SOCKET) {
@@ -1381,11 +1469,11 @@ static int32_t write_entry(fd_entry_t *entry, const char __user *buf, size_t req
         }
         one.iov_base = (__force uintptr_t)buf;
         one.iov_len = count;
-        return socket_writev(entry, &one, 1);
+        return fasync_wrote(entry, socket_writev(entry, &one, 1), count);
     }
 
     if (entry->type == FD_TYPE_CONSOLE) {
-        return console_write(entry, buf, count);
+        return fasync_wrote(entry, console_write(entry, buf, count), count);
     }
 
     if (entry->type == FD_TYPE_FILE) {
@@ -1395,20 +1483,16 @@ static int32_t write_entry(fd_entry_t *entry, const char __user *buf, size_t req
     return -EBADF;
 }
 
-/**
- * Whether descriptor `entry`, NULL for one that is not open, takes a write,
- * asked without writing, for a writev(2) of no bytes, which Linux answers with
- * 0 once the file is known to be open for writing and to have a write
- * (`vfs_writev`), never calling the write itself: /dev/full and an unconnected
- * datagram socket return 0 there. Returns 0, or -EBADF for a descriptor that is
- * not open, is an O_PATH one, is not open for writing, or is of a kind with no
- * write, and -EINVAL for one open for writing whose object has no write method,
- * as an epoll set has none, which Linux tests after the mode (FMODE_CAN_WRITE):
- * the refusals `write_entry` gives before it writes.
- */
-static int32_t write_check(const fd_entry_t *entry)
+/** `write_untold` for a call that is one write, whose bytes it reports to
+ * inotify as IN_MODIFY (`entry_told`). */
+static int32_t write_entry(fd_entry_t *entry, const char __user *buf, size_t requested)
 {
-    return current_proc ? write_allowed(entry) : -ESRCH;
+    int32_t rc = write_untold(entry, buf, requested);
+
+    if (rc > 0) {
+        entry_told(entry, IN_MODIFY);
+    }
+    return rc;
 }
 
 static int size_guarded(struct vfs_mount *mnt, void *node);
@@ -1436,6 +1520,7 @@ long ksys_ftruncate(int fd, long long length)
 {
     fd_entry_t *entry;
     struct vfs_ref file;
+    uint32_t events = 0;
     int own, ns;
     int rc, kill = 0;
 
@@ -1478,7 +1563,7 @@ long ksys_ftruncate(int fd, long long length)
         rc = vfs_truncate(entry->ofd->vmnt, entry->ofd->fhandle, (uint64_t)length, 1);
     }
     if (rc == 0) {
-        kill = write_kill_setid(entry->ofd);
+        kill = cut_kill_setid(entry->ofd, &events);
     }
     size_ns_unlock(entry->ofd, ns);
     if (own) {
@@ -1490,7 +1575,7 @@ long ksys_ftruncate(int fd, long long length)
         if (!own) {
             filemap_file_truncated(entry->ofd->vmnt, entry->ofd->ino, (uint64_t)length);
         }
-        desc_told(entry->ofd, IN_MODIFY);
+        desc_cut_told(entry->ofd, events);
     }
     return rc != 0 ? rc : kill;
 }
@@ -1509,7 +1594,7 @@ long sys_ftruncate(isr_params_t *params)
  * fdget_pos. */
 long sys_write(isr_params_t *params)
 {
-    fd_entry_t *e = current_proc ? fd_get(current_proc->fds, (int)SC_ARG(params, 0)) : NULL;
+    fd_entry_t *e = caller_fd((int)SC_ARG(params, 0));
 
     return write_entry(e, (const char __user *)SC_ARG(params, 1), SC_ARG(params, 2));
 }
@@ -1622,7 +1707,7 @@ static int32_t iov_seal_grow(const struct open_file *ofd, uint64_t pos, uint32_t
 
 /**
  * Write the `iovcnt` elements of the vector at `iov_user`, which
- * `iov_import` checked, to `entry`, one at a time by `write_entry`, and return
+ * `iov_import` checked, to `entry`, one at a time by `write_untold`, and return
  * the bytes written. A short write ends the call, as writev does. A fault
  * or a failed write ends the call too: with the error when nothing was
  * written yet, and otherwise with the bytes before it, as a short write
@@ -1650,7 +1735,7 @@ static int32_t writev_elements(fd_entry_t *entry, uintptr_t iov_user, int iovcnt
         if (!user_access_ok(iov.iov_base, len)) {
             return (total > 0) ? total : -EFAULT;
         }
-        r = write_entry(entry, (const char __user *)iov.iov_base, len);
+        r = write_untold(entry, (const char __user *)iov.iov_base, len);
         if (r < 0) {
             return (total > 0) ? total : r;
         }
@@ -1680,7 +1765,7 @@ static int block_vec_misaligned(fd_entry_t *entry, uintptr_t iov_user, int count
     uint64_t at, size, left;
     int i;
 
-    if (!entry || !entry->ofd || !(entry->ofd->status_flags & OFD_DIRECT) ||
+    if (!entry->ofd || !(entry->ofd->status_flags & OFD_DIRECT) ||
         !devfs_fd_raw_size(entry, &size)) {
         return 0;
     }
@@ -1744,7 +1829,7 @@ static uint32_t iov_prefix(struct kernel_iovec *iov, int count, int into);
 static long writev_whole(fd_entry_t *entry, uintptr_t addr, int count)
 {
     struct kernel_iovec local[8], *iov = local;
-    long rc;
+    long rc, asked;
 
     if (count > (int)(sizeof(local) / sizeof(local[0]))) {
         iov = kmalloc((size_t)count * sizeof(*iov));
@@ -1752,14 +1837,16 @@ static long writev_whole(fd_entry_t *entry, uintptr_t addr, int count)
             return -ENOMEM;
         }
     }
-    rc = iov_import(iov, addr, count, -1);
-    if (rc > 0 && tap_is(entry)) {
-        rc = tap_writev(entry, iov, count, (uint32_t)rc);
-    } else if (rc > 0 && fuse_device_is(entry)) {
-        rc = fuse_device_writev(entry, iov, count, (uint32_t)rc);
-    } else if (rc > 0) {
+    asked = rc = iov_import(iov, addr, count, -1);
+    if (rc > 0) {
         if (entry->type == FD_TYPE_SOCKET) {
             rc = socket_writev(entry, iov, count);
+        } else if (pipe_is(entry)) {
+            rc = pipe_writev(entry, iov, count);
+        } else if (tap_is(entry)) {
+            rc = tap_writev(entry, iov, count, (uint32_t)rc);
+        } else if (fuse_device_is(entry)) {
+            rc = fuse_device_writev(entry, iov, count, (uint32_t)rc);
         } else if (entry->type == FD_TYPE_CONSOLE) {
             rc = console_writev(entry, iov, count);
         } else if (pty_slave_tty(entry)) {
@@ -1768,11 +1855,10 @@ static long writev_whole(fd_entry_t *entry, uintptr_t addr, int count)
             rc = pty_master_writev(entry, iov, count);
         } else if (entry->type == FD_TYPE_UNIX) {
             rc = unix_writev(entry, iov, count, (uint32_t)rc);
-        } else if (kmsg_is(entry)) {
-            rc = kmsg_writev(iov, count);
         } else {
-            rc = pipe_writev(entry, iov, count);
+            rc = kmsg_writev(iov, count);
         }
+        (void)fasync_wrote(entry, (int32_t)rc, (uint32_t)asked);
     }
     if (iov != local) {
         kfree(iov);
@@ -1796,8 +1882,8 @@ static long writev_whole(fd_entry_t *entry, uintptr_t addr, int count)
  * (`writev_elements`). The vector is checked whole first (`iov_import`), and
  * its total cut at MAX_RW_COUNT. The descriptor is checked before the count and
  * the vector, as Linux tests FMODE_WRITE first, and a vector of no bytes then
- * returns 0 without a write (`write_check`). Returns the bytes written, or a
- * negative errno: -EBADF or -EINVAL for a descriptor `write_check` refuses,
+ * returns 0 without a write (`write_allowed`). Returns the bytes written, or a
+ * negative errno: -EBADF or -EINVAL for a descriptor `write_allowed` refuses,
  * -EINVAL for a count below 0 or past IOV_MAX_LOCAL, a negative length or a
  * total whose end at the description's offset passes 2^63-1 (`rw_offset_end`),
  * -EFAULT for a vector or a range outside user space, -EPERM for a vector of
@@ -1810,7 +1896,7 @@ static long writev(fd_entry_t *entry, uintptr_t iov_user, int iovcnt)
     long wanted;
     int32_t rc;
 
-    rc = write_check(entry);
+    rc = write_allowed(entry);
     if (rc != 0) {
         return rc;
     }
@@ -1846,9 +1932,9 @@ static long writev(fd_entry_t *entry, uintptr_t iov_user, int iovcnt)
  * whatever another sharer of the table puts in its place. */
 long sys_writev(isr_params_t *params)
 {
-    fd_entry_t *e = current_proc ? fd_get(current_proc->fds, (int)SC_ARG(params, 0)) : NULL;
+    fd_entry_t *e = caller_fd((int)SC_ARG(params, 0));
 
-    return writev(e, SC_ARG(params, 1), (int)SC_ARG(params, 2));
+    return vector_told(e, 1, writev(e, SC_ARG(params, 1), (int)SC_ARG(params, 2)));
 }
 
 /* Linux open flags */
@@ -3261,38 +3347,53 @@ struct file_walk {
  * errno; CALL_AGAIN when a change on its own path came meanwhile
  * (`walk_seen_raced`), for another try; or CALL_LOCKED for a path the walk does
  * not finish, one to a node of those three without that flag, and one to such a
- * node by a path that names a directory.
+ * node by a path that names a directory. With `entry`, the entry the walk ended
+ * at goes there, held, for `change_told`: NULL for a directory, and for a file
+ * bound over the name.
  */
-static int32_t file_walk(int dirfd, const char *raw, int follow, int flags, struct file_walk *w)
+static int32_t file_walk_entry(int dirfd, const char *raw, int follow, int flags,
+                               struct file_walk *w, struct vfs_name **entry)
 {
     struct vfs_stat st;
     int32_t rc;
 
     w->dir = 0;
+    if (entry) {
+        *entry = NULL;
+        flags |= VFS_WALK_LINK;
+    }
     rc = walk_text_begin(dirfd, raw, &w->dir, &w->up);
     if (rc != 0) {
         return rc;
     }
     rc = resolve_unlocked(NULL, &w->up, flags | (follow || w->dir ? 0 : VFS_WALK_NOFOLLOW), &w->ref,
-                          NULL);
+                          entry);
     if (rc != 0) {
         return rc != VFS_CACHED_MISS ? rc : walk_seen_raced(&w->up.seen) ? CALL_AGAIN : CALL_LOCKED;
     }
     if (w->dir && vfs_synth_vpath(w->ref.mnt, w->ref.node)) {
-        vfs_cached_release(&w->ref);
-        return CALL_LOCKED;
-    }
-    if (w->dir) {
+        rc = CALL_LOCKED;
+    } else if (w->dir) {
         rc = vfs_getattr(w->ref.mnt, w->ref.node, &st);
         rc = rc != 0 ? rc : (st.mode & S_IFMT) == S_IFDIR ? 0 : -ENOTDIR;
-        if (rc != 0) {
-            vfs_cached_release(&w->ref);
-            return rc;
+    }
+    if (rc != 0) {
+        if (entry) {
+            vfs_name_put(*entry);
+            *entry = NULL;
         }
+        vfs_cached_release(&w->ref);
+        return rc;
     }
     vfs_stamp_init(&w->st, w->up.seen.seq, 1);
     w->st.path = &w->up.seen;
     return 0;
+}
+
+/** `file_walk_entry` for a caller that needs no entry. */
+static int32_t file_walk(int dirfd, const char *raw, int follow, int flags, struct file_walk *w)
+{
+    return file_walk_entry(dirfd, raw, follow, flags, w, NULL);
 }
 
 /** `path_from_user_dir` for a caller that does not ask how the path ends. */
@@ -3306,12 +3407,15 @@ int copy_path_cwd(char *pathbuf, uint32_t size, const char __user *upath, int *e
     return copy_path_at(pathbuf, size, AT_FDCWD, upath, end);
 }
 
-int copy_path_exec_at(char *pathbuf, uint32_t size, int dirfd, const char __user *upath, int *end)
+int path_from_text(int dirfd, const char *text, char **out, int *end)
 {
-    return copy_path_at(pathbuf, size, dirfd, upath, end);
+    return path_from_text_dir(dirfd, text, out, end);
 }
 
-int canonicalize_named(char *path, int *end)
+/** Make the absolute path `path` canonical in place, as `copy_path_at` makes
+ * one, with `*end` saying how it named a directory by its end and a last "."
+ * put back. Returns the length. */
+static int canonicalize_named(char *path, int *end)
 {
     int len;
 
@@ -3708,15 +3812,17 @@ static uint32_t write_setid_bits(uint32_t mode, uint32_t uid, uint32_t gid)
  * Clear the set-id bits and remove the file capabilities before changing a held
  * file's data or size; CAP_FSETID keeps the former alone. The caller holds the
  * file's write and node locks where its type has them. Returns 0, or the error
- * of reading or storing either.
+ * of reading or storing either, with inotify's events of the change in
+ * `*events`, which the caller reports with those of its own.
  */
-static int write_kill_setid(struct open_file *ofd)
+static int cut_kill_setid(struct open_file *ofd, uint32_t *events)
 {
     struct vfs_mount *mnt = ofd->vmnt;
     struct vfs_stat st;
     uint32_t clear;
     int rc;
 
+    *events = 0;
     rc = filecap_kill(mnt, ofd->vnode);
     if (rc != 0 || (!current_proc->cred->userns && cap_holds(current_proc, CAP_FSETID))) {
         return rc;
@@ -3730,9 +3836,20 @@ static int write_kill_setid(struct open_file *ofd)
         return 0;
     }
     st.mode &= ~clear;
-    rc = vfs_setattr(mnt, ofd->vnode, VFS_SET_MODE, &st);
-    if (rc == 0) {
-        attr_told_desc(ofd, IN_ATTRIB);
+    rc = vfs_setattr_untold(mnt, ofd->vnode, VFS_SET_MODE, &st);
+    *events = rc == 0 ? IN_ATTRIB : 0;
+    return rc;
+}
+
+/** `cut_kill_setid` before a write, whose change of the mode is told at once,
+ * ahead of the write's own event, as Linux's `file_remove_privs` tells it. */
+static int write_kill_setid(struct open_file *ofd)
+{
+    uint32_t events;
+    int rc = cut_kill_setid(ofd, &events);
+
+    if (events) {
+        attr_told_desc(ofd, events);
     }
     return rc;
 }
@@ -4010,13 +4127,14 @@ static int attr_read_only(struct vfs_mount *mnt)
  * (`vfs_setattr`), as a writer of the mount: one that a remount has made
  * read-only since the call began is -EROFS here too, and none becomes so
  * before the store is made (`fd_mount_write_begin`). The caller holds the
- * file's lock and has made the call's checks. 0 or a negative errno. */
+ * file's lock and has made the call's checks, and tells inotify of the change
+ * once the lock is let go of. 0 or a negative errno. */
 static int32_t attr_store(const struct vfs_ref *ref, int what, const struct vfs_stat *st)
 {
     int32_t rc = fd_mount_write_begin(ref->mnt);
 
     if (rc == 0) {
-        rc = vfs_setattr(ref->mnt, ref->node, what, st);
+        rc = vfs_setattr_untold(ref->mnt, ref->node, what, st);
         fd_mount_write_end(ref->mnt);
     }
     return rc;
@@ -5428,12 +5546,14 @@ static int open_mounted_node(struct vfs_ref *ref, int flags)
  * changed before the lock was taken (`walk_handoff`), but never once the
  * open itself has cut the file (`vfs_open_cut`), since another walk could
  * cut a second one. May sleep, and takes `ofd` because the descriptor table
- * may move meanwhile.
+ * may move meanwhile. The description notes that the set-id bits went
+ * (OFD_WATCH_SETID), for the report of the open, which comes first.
  */
 static int open_truncate(struct open_file *ofd, struct vfs_mount *mnt, const struct vfs_stamp *st)
 {
     struct vfs_ref file;
     int own = file_lock(ofd, &file);
+    uint32_t events = 0;
     int rc, kill = 0;
 
     rc = st && !vfs_open_cut(mnt, ofd->fhandle) ? walk_handoff(st) : 0;
@@ -5443,7 +5563,8 @@ static int open_truncate(struct open_file *ofd, struct vfs_mount *mnt, const str
     }
     rc = vfs_truncate(mnt, ofd->fhandle, 0, 1);
     if (rc == 0) {
-        kill = write_kill_setid(ofd);
+        kill = cut_kill_setid(ofd, &events);
+        ofd->watch_flags |= events ? OFD_WATCH_SETID : 0u;
     }
     if (own) {
         truncate_pages(ofd, ofd->ino, 0, rc);
@@ -6573,159 +6694,127 @@ static int entry_is(const struct vfs_ref *parent, const char *leaf, const char *
 /**
  * Find, for inotify, the directory the path `name` is in and its last
  * component, when that component names the file `ino` of `mnt`: copy the
- * component to `leaf`, of VFS_NAME_MAX + 1 bytes, and the directory's inode
- * number to `*dir_ino`, and return 0; -1 otherwise. A name whose last
- * component is a link the call followed finds nothing, where Linux would
+ * component to `leaf`, of VFS_NAME_MAX + 1 bytes, and return 0 with the
+ * directory in `*parent` for the caller to release; -1 otherwise. A name whose
+ * last component is a link the call followed finds nothing, where Linux would
  * report to the target's directory.
  */
-static int named_parent(const char *name, const struct vfs_mount *mnt, uint64_t ino, char *leaf,
-                        uint64_t *dir_ino)
+static int named_dir(const char *name, const struct vfs_mount *mnt, uint64_t ino, char *leaf,
+                     struct vfs_ref *parent)
 {
-    struct vfs_ref parent;
-    struct vfs_stat dir;
-    int rc = -1;
-
-    if (vfs_resolve(0, name, VFS_WALK_PARENT, &parent, leaf, VFS_NAME_MAX + 1) != 0) {
+    if (vfs_resolve(0, name, VFS_WALK_PARENT, parent, leaf, VFS_NAME_MAX + 1) != 0) {
         return -1;
     }
-    if (parent.mnt == mnt && leaf[0] != '\0' && !leaf_is_dot(leaf) &&
-        vfs_getattr(parent.mnt, parent.node, &dir) == 0 && entry_is(&parent, leaf, name, ino)) {
-        *dir_ino = dir.ino;
-        rc = 0;
+    if (parent->mnt == mnt && leaf[0] != '\0' && !leaf_is_dot(leaf) &&
+        entry_is(parent, leaf, name, ino)) {
+        return 0;
     }
-    vfs_ref_release(&parent);
-    return rc;
+    vfs_ref_release(parent);
+    return -1;
 }
 
 /**
- * Record in `ofd`, for inotify, the directory the file opened is in and its
- * name there: those of the entry the open's walk recorded (`vfs_name_entry`),
- * so that a file opened through a symbolic link reports to the directory it is
- * in, as Linux's dentry has its parent; a directory's from the name cache or
- * its tmpfs (`vfs_dir_entry`), whatever name it was opened by; or for any other
- * description those of the open's `name`, or with NULL those of the path the
- * description has recorded, when they are the file opened (`named_parent`). The
- * name is stored last, since a descriptor already published may be used by
- * another thread, whose report reads it with no lock (`desc_told`,
- * `attr_told_desc`).
+ * Record in `ofd`, for inotify, the entry of the file opened where its walk
+ * kept none (`ofd->name`): a directory's as the name cache or its tmpfs has it,
+ * whatever name it was opened by (`vfs_dir_name`), and a device's, or a
+ * directory's that the cache does not have, by the open's `name`, or with NULL
+ * the path the description has recorded, when that names the file opened
+ * (`named_dir`). The record follows the entry's renames, as Linux's dentry
+ * does. A directory being renamed gets none, and is looked for at each event
+ * (`inotify_desc_dir`). The record is stored whole, since a descriptor already
+ * published may be used by another thread, whose report reads it with no lock.
  */
-static void open_record_parent(struct open_file *ofd, const char *name)
+static void open_record_place(struct open_file *ofd, const char *name)
 {
-    char *page = NULL, *copy;
+    struct vfs_name *place = NULL;
+    char *page = NULL;
     char leaf[VFS_NAME_MAX + 1];
+    struct vfs_ref parent;
     struct vfs_mount *mnt;
-    uint64_t dir_ino = 0, ino;
-    uint32_t len;
-    int rc;
+    uint64_t ino;
 
+    if (ofd->name) {
+        return;
+    }
     mnt = inotify_desc_file(ofd, &ino);
     if (!mnt) {
         return;
     }
-    rc = ofd->name                            ? vfs_name_entry(ofd->name, mnt, &dir_ino, leaf)
-         : (ofd->watch_flags & OFD_WATCH_DIR) ? vfs_dir_entry(mnt, ofd->vnode, &dir_ino, leaf)
-                                              : -1;
-    if (rc < 0 && !ofd->name) {
+    if (!(ofd->watch_flags & OFD_WATCH_DIR) || vfs_dir_name(mnt, ofd->vnode, &place) == -1) {
         name = name ? name : opened_name(ofd, &page);
-        rc = named_parent(name, mnt, ino, leaf, &dir_ino);
+        if (named_dir(name, mnt, ino, leaf, &parent) == 0) {
+            (void)vfs_name_capture(&parent, leaf, &place);
+            vfs_ref_release(&parent);
+        }
         path_buf_put(page);
     }
-    if (rc != 0) {
-        return;
-    }
-    len = (uint32_t)k_strlen(leaf);
-    copy = kmalloc(len + 1);
-    if (copy) {
-        k_memcpy(copy, leaf, len + 1);
-        ofd->parent_ino = dir_ino;
-        k_barrier();
-        ofd->leaf = copy;
-    }
+    k_barrier();
+    ofd->place = place;
 }
 
 /**
- * Tell inotify of the change `mask` to the attributes of the file (`mnt`,
- * `node`), which the path `name` named: the watches of its directory hear of
- * it under its last component, as Linux's `fsnotify_parent` tells them; the
- * file's own watches heard of it from `vfs_setattr`. Nothing while there is no
- * watch, or for a mask of no event. The caller holds a reference to the
- * node.
+ * Tell inotify of the change `mask` of the attributes or the length of the file
+ * `ref`, which the caller holds and no lock of: the watches of the directory it
+ * is in first, under its name there, and then its own, as Linux's `fsnotify`
+ * goes from the parent to the inode. `entry` is the entry at which the walk
+ * that found the file ended, so a change through symbolic links is told where
+ * the file really is, as Linux's `notify_change` has the dentry the links led
+ * to. Without one a directory or a device of /dev is looked for
+ * (`vfs_dir_entry`), and of any other file its own watches alone hear. Nothing
+ * while no watch is on the file system, or for a mask of no event. May sleep.
  */
-static void attr_told(const char *name, struct vfs_mount *mnt, void *node, uint32_t mask)
+static void change_told(const struct vfs_ref *ref, struct vfs_name *entry, uint32_t mask)
 {
     char leaf[VFS_NAME_MAX + 1];
     struct vfs_stat st;
-    uint64_t dir_ino;
-    char *cwd = NULL;
+    uint64_t dir_ino = 0;
+    uint32_t type;
+    int rc = -1;
 
-    if (!inotify_watches || mask == 0 || vfs_getattr(mnt, node, &st) != 0) {
+    if (mask == 0 || !inotify_mount_watched(ref->mnt) ||
+        vfs_getattr(ref->mnt, ref->node, &st) != 0) {
         return;
     }
-    if (!name) {
-        cwd = path_buf_get();
-        if (!cwd)
-            return;
-        proc_cwd_read(current_proc, cwd);
-        name = cwd;
-    }
-    if (named_parent(name, mnt, st.ino, leaf, &dir_ino) == 0) {
-        inotify_child(mnt, dir_ino, leaf, mask | ((st.mode & S_IFMT) == S_IFDIR ? IN_ISDIR : 0u),
-                      0);
-    }
-    path_buf_put(cwd);
-}
-
-/**
- * `attr_told` for a change made through the description `ofd`: its
- * directory's watches hear of it when its open recorded the directory and
- * name (`open_record_parent`). Takes inotify's lock alone.
- */
-static void attr_told_desc(struct open_file *ofd, uint32_t mask)
-{
-    if (!inotify_watches || mask == 0 || !ofd || !ofd->vmnt) {
-        return;
-    }
-    if (ofd->leaf) {
-        inotify_child(ofd->vmnt, ofd->parent_ino, ofd->leaf,
-                      mask | ((ofd->watch_flags & OFD_WATCH_DIR) ? IN_ISDIR : 0u), 0);
-    }
-}
-
-/**
- * `attr_told`, the file's own watches left out, for a change of the file that
- * `w` found by the path `raw`, relative to `dirfd`: its directory is walked to
- * by one cached walk (`name_walk`), and by a second try for a path that walk
- * does not finish. Nothing is walked while no watch is on the file's file
- * system, or for a path that ends in ".", which names no entry.
- */
-static void attr_told_walked(int dirfd, char *raw, const struct file_walk *w, uint32_t mask)
-{
-    struct name_walk at;
-    struct vfs_stat st, dir;
-    char *path;
-    int32_t rc = CALL_AGAIN;
-    int tries, end;
-
-    if (mask == 0 || w->dir == PATH_END_DOT || !inotify_mount_watched(w->ref.mnt) ||
-        vfs_getattr(w->ref.mnt, w->ref.node, &st) != 0) {
-        return;
-    }
-    for (tries = 0; rc == CALL_AGAIN && tries < NAME_TRIES; tries++) {
-        rc = name_walk(dirfd, raw, 0, &at);
+    type = st.mode & S_IFMT;
+    if (entry) {
+        rc = vfs_name_entry(entry, ref->mnt, &dir_ino, leaf);
+    } else if (type == S_IFDIR ||
+               ((type == S_IFCHR || type == S_IFBLK) && vfs_synth_vpath(ref->mnt, ref->node))) {
+        rc = vfs_dir_entry(ref->mnt, ref->node, &dir_ino, leaf);
     }
     if (rc == 0) {
-        if (at.dir.mnt == w->ref.mnt && vfs_getattr(at.dir.mnt, at.dir.node, &dir) == 0 &&
-            entry_is(&at.dir, at.leaf, NULL, st.ino)) {
-            inotify_child(at.dir.mnt, dir.ino, at.leaf,
-                          mask | ((st.mode & S_IFMT) == S_IFDIR ? IN_ISDIR : 0u), 0);
-        }
-        name_walk_end(&at);
-    } else if (rc == CALL_AGAIN || rc == CALL_LOCKED) {
-        if (path_from_text_dir(dirfd, raw, &path, &end) == 0) {
-            attr_told(path_name(path), w->ref.mnt, w->ref.node, mask);
-            path_buf_put(path);
-        }
+        inotify_child(ref->mnt, dir_ino, leaf, mask | (type == S_IFDIR ? IN_ISDIR : 0u), 0);
     }
+    inotify_node(ref->mnt, ref->node, mask);
+}
+
+/** `change_told` for a change made through the description `ofd`: the watches
+ * of the directory its file is in now hear of it, and then the file's own
+ * (`inotify_desc_change`). */
+static void attr_told_desc(struct open_file *ofd, uint32_t mask)
+{
+    if (ofd && mask != 0) {
+        inotify_desc_change(ofd, mask);
+    }
+}
+
+/** `resolve_named` for a call that changes the file it finds, with the entry
+ * the walk ended at in `*entry`, held, while there is a watch to tell of the
+ * change (`change_told`), and NULL otherwise. */
+static int32_t resolve_changed(const char *name, int walk, int dir, struct vfs_ref *ref,
+                               struct vfs_name **entry)
+{
+    *entry = NULL;
+    return name && inotify_watches
+               ? resolve_named_entry(name, walk | VFS_WALK_LINK, dir, ref, NULL, entry)
+               : resolve_named(name, walk, dir, ref);
+}
+
+/** Give back what `resolve_changed` found. */
+static void changed_release(struct vfs_ref *ref, struct vfs_name *entry)
+{
+    vfs_name_put(entry);
+    vfs_ref_release(ref);
 }
 
 /* What a call does to the attributes of the file `ref`, which its walk of stamp
@@ -6751,19 +6840,21 @@ typedef int32_t (*attr_locked_t)(const char *path, int dir, int follow, const vo
 static int32_t attr_change_unlocked(int dirfd, char *raw, int follow, attr_change_t change,
                                     const void *arg)
 {
+    struct vfs_name *entry = NULL;
     struct file_walk w;
     uint32_t events = 0;
     int32_t rc = CALL_AGAIN;
     int tries;
 
     for (tries = 0; rc == CALL_AGAIN && tries < NAME_TRIES; tries++) {
-        rc = file_walk(dirfd, raw, follow, 0, &w);
+        rc = file_walk_entry(dirfd, raw, follow, 0, &w, inotify_watches ? &entry : NULL);
         if (rc == 0) {
             walk_gate(WALK_GATE_HANDOFF);
             rc = change(&w.ref, follow, arg, &events, &w.st);
             if (rc == 0) {
-                attr_told_walked(dirfd, raw, &w, events);
+                change_told(&w.ref, entry, events);
             }
+            vfs_name_put(entry);
             vfs_cached_release(&w.ref);
         }
     }
@@ -6808,18 +6899,22 @@ static int open_is_tmpfile(int flags)
 }
 
 /** `open_done` for a device, the descriptor `e`, which its open keeps the
- * node of (`inotify_desc_file`): its description reports the open, and its
- * last close, by which udev learns that a disk it watches was written. */
-static void open_done_device(const fd_entry_t *e, const char *name)
+ * node of (`inotify_desc_file`): its description reports the open, its reads
+ * and writes, and its last close, by which udev learns that a disk it watches
+ * was written. A pseudo-terminal's master reports none of them (`rw_is_told`).
+ * The mode bits are asked for again, since the descriptor was published before
+ * its description had the node. */
+static void open_done_device(fd_entry_t *e, const char *name)
 {
     struct open_file *ofd = e->ofd;
 
-    if (!ofd->dev_mnt && !ofd->synth_mnt) {
+    e->mode = 0;
+    if ((!ofd->dev_mnt && !ofd->synth_mnt) || e->type == FD_TYPE_PTM) {
         return;
     }
     ofd->watch_flags = OFD_WATCH_OPEN | ((e->flags & FD_FLAG_WRITE) ? OFD_WATCH_WRITE : 0u);
     if (inotify_mount_watched(ofd->dev_mnt ? ofd->dev_mnt : ofd->synth_mnt)) {
-        open_record_parent(ofd, name);
+        open_record_place(ofd, name);
         inotify_desc(ofd, IN_OPEN);
     }
 }
@@ -6827,19 +6922,21 @@ static void open_done_device(const fd_entry_t *e, const char *name)
 /**
  * What the open that made the descriptor `fd` from `name`, leading '/'
  * stripped, tells the shared mappings of the file, which lose the pages an
- * O_TRUNC truncation freed, and inotify: the open, after that truncation of
- * a file the open did not create.
+ * O_TRUNC truncation freed, and inotify: the open, and then that truncation of
+ * a file the open did not create, the order in which Linux's `do_open` has
+ * them.
  *
  * The description records whether it was opened for writing, which its
- * close reports, and, while a watch exists, its directory and name
- * (`open_record_parent`), so that the directory's watches hear of what is
- * done through it.
+ * close reports, and, while a watch exists, the entry of a directory
+ * (`open_record_place`), so that the watches of the directory it is in hear of
+ * what is done through it.
  */
 static void open_done(int fd, const char *name, int flags)
 {
     fd_entry_t *e = fd_get(current_proc->fds, fd);
     struct open_file *ofd = e ? e->ofd : NULL;
     int truncated;
+    uint32_t cut;
 
     if (!ofd || (e->flags & FD_FLAG_PATH)) {
         return;
@@ -6850,19 +6947,21 @@ static void open_done(int fd, const char *name, int flags)
     }
     truncated = (flags & O_TRUNC) && !(ofd->watch_flags & OFD_WATCH_MADE) &&
                 (e->flags & FD_FLAG_WRITE) && e->type == FD_TYPE_FILE;
+    cut = IN_MODIFY | ((ofd->watch_flags & OFD_WATCH_SETID) ? IN_ATTRIB : 0u);
     ofd->watch_flags = OFD_WATCH_OPEN | ((e->flags & FD_FLAG_WRITE) ? OFD_WATCH_WRITE : 0u) |
-                       (e->type == FD_TYPE_DIR ? OFD_WATCH_DIR : 0u);
+                       (e->type == FD_TYPE_DIR ? OFD_WATCH_DIR : 0u) |
+                       (pipe_is(e) ? OFD_WATCH_FIFO : 0u);
     if (truncated && !file_locks_changes(ofd->vmnt)) {
         filemap_file_truncated(ofd->vmnt, ofd->ino, 0); /* else under the file's lock */
     }
     if (!inotify_mount_watched(ofd->vmnt)) {
         return;
     }
-    open_record_parent(ofd, name);
-    if (truncated) {
-        inotify_desc(ofd, IN_MODIFY);
-    }
+    open_record_place(ofd, name);
     inotify_desc(ofd, IN_OPEN);
+    if (truncated) {
+        inotify_desc_change(ofd, cut);
+    }
 }
 
 /* Flags excluded from the ordinary cached file open. O_PATH has its own
@@ -6920,9 +7019,9 @@ static int32_t open_make_unlocked(struct vfs_ref *ref, struct vfs_name *entry, i
  * `name` and `flags`. For O_TRUNC the file is cut first, by the stamp of the
  * walk that noted `seen`, NULL for a file the open made, which has nothing to
  * cut (`open_truncate`). What `open_done` does for such an open, the
- * description's watch flags, its directory while a watch is on the file's file
- * system (`open_record_parent`) and inotify's reports of the cut and of the
- * open (`desc_told`), is done before the entry is published, as Linux's
+ * description's watch flags, a directory's entry while a watch is on its file
+ * system (`open_record_place`) and inotify's reports of the open and of the
+ * cut (`desc_told`), is done before the entry is published, as Linux's
  * `vfs_open` reports the open before `fd_install` (fs/open.c): once published,
  * another thread may close the descriptor and open another file in its slot.
  * The descriptor, or a negative errno with everything given back, CALL_AGAIN
@@ -6932,6 +7031,7 @@ static int32_t open_install_unlocked(int fd, const char *name, int flags, struct
 {
     fd_entry_t *e = fd_slot(current_proc->fds, fd);
     int cut = seen && (flags & O_TRUNC);
+    uint32_t events;
 
     if (cut) {
         struct vfs_stamp walk;
@@ -6946,14 +7046,15 @@ static int32_t open_install_unlocked(int fd, const char *name, int flags, struct
             return rc;
         }
     }
+    events = (e->ofd->watch_flags & OFD_WATCH_SETID) ? IN_ATTRIB : 0u;
     e->ofd->watch_flags = OFD_WATCH_OPEN | ((e->flags & FD_FLAG_WRITE) ? OFD_WATCH_WRITE : 0u) |
                           (e->type == FD_TYPE_DIR ? OFD_WATCH_DIR : 0u);
     if (inotify_mount_watched(e->ofd->vmnt)) {
-        open_record_parent(e->ofd, name);
-        if (cut) {
-            desc_told(e->ofd, IN_MODIFY);
-        }
+        open_record_place(e->ofd, name);
         desc_told(e->ofd, IN_OPEN);
+        if (cut) {
+            desc_cut_told(e->ofd, events);
+        }
     }
     fd_install(current_proc->fds, fd);
     return fd;
@@ -8627,8 +8728,8 @@ long sys_readahead(isr_params_t *params)
 /**
  * The advice a description keeps sets its readahead (`ofd->ra`), as Linux's
  * `generic_fadvise` sets `f_ra.ra_pages` and FMODE_RANDOM (mm/fadvise.c:
- * 76-98): POSIX_FADV_NORMAL the default window and no RANDOM, RANDOM a read
- * of what is asked alone, and SEQUENTIAL twice the default window and no
+ * 76-98): POSIX_FADV_NORMAL the disk's window and no RANDOM, RANDOM a read
+ * of what is asked alone, and SEQUENTIAL twice the disk's window and no
  * RANDOM. WILLNEED queues the range's reads and DONTNEED drops its pages
  * from the file page cache (`filecache_willneed`, `filecache_dontneed`);
  * NOREUSE changes nothing, as on Linux, whose flag only its page ageing
@@ -8664,14 +8765,14 @@ long ksys_fadvise64(int fd, long long offset, long long len, uint32_t advice)
     }
     switch (advice) {
     case POSIX_FADV_NORMAL_:
-        ofd->ra.ra_pages = 0;
+        ofd->ra.twice = 0;
         ofd->ra.random = 0;
         break;
     case POSIX_FADV_RANDOM_:
         ofd->ra.random = 1;
         break;
     case POSIX_FADV_SEQUENTIAL_:
-        ofd->ra.ra_pages = 2u * FILE_RA_PAGES;
+        ofd->ra.twice = 1;
         ofd->ra.random = 0;
         break;
     case POSIX_FADV_WILLNEED_:
@@ -8994,7 +9095,7 @@ static int xattr_change(const struct vfs_ref *ref, const struct vfs_stamp *st,
     if (rc == 0)
         rc = xattr_access(ref, arg);
     if (rc == 0)
-        rc = vfs_xattr(ref->mnt, ref->node, arg);
+        rc = vfs_xattr_untold(ref->mnt, ref->node, arg);
     vfs_node_unlock(ref);
     fd_mount_write_end(ref->mnt);
     return rc;
@@ -9025,7 +9126,7 @@ static int xattr_on(const struct vfs_ref *ref, const struct vfs_stamp *st, struc
 }
 
 /** `xattr_on` of the object the descriptor `e` is open on, a copy that holds it
- * (`fd_peek_hold`) and is given back here. */
+ * (`fd_peek_hold`) and is given back here, with a change told to inotify. */
 static int xattr_on_fd(fd_entry_t *e, const struct vfs_stamp *st, struct xattr_args *a)
 {
     struct vfs_ref ref = {NULL, NULL};
@@ -9033,6 +9134,8 @@ static int xattr_on_fd(fd_entry_t *e, const struct vfs_stamp *st, struct xattr_a
 
     if (rc == 0) {
         rc = xattr_on(&ref, st, a);
+        if (rc == 0 && a->attr.op >= VFS_XATTR_SET)
+            attr_told_desc(e->ofd, IN_ATTRIB);
         vfs_leave(ref.mnt);
     } else if (rc == 1) {
         rc = xattr_none(a);
@@ -9042,17 +9145,22 @@ static int xattr_on_fd(fd_entry_t *e, const struct vfs_stamp *st, struct xattr_a
 }
 
 /** `xattr_on` of what a walk of stamp `st` found in `ref`, which keeps its
- * hold. A link of /proc/PID/fd, followed as `how` says, leads to its open file,
- * a device udev opened with O_PATH among them. */
-static int xattr_found(const struct vfs_ref *ref, int how, const struct vfs_stamp *st,
-                       struct xattr_args *a)
+ * hold, by the entry `entry` or NULL, with a change told to inotify. A link of
+ * /proc/PID/fd, followed as `how` says, leads to its open file, a device udev
+ * opened with O_PATH among them. */
+static int xattr_found(const struct vfs_ref *ref, struct vfs_name *entry, int how,
+                       const struct vfs_stamp *st, struct xattr_args *a)
 {
     const struct vpath *vp = how == XATTR_FOLLOW ? vfs_synth_vpath(ref->mnt, ref->node) : NULL;
     fd_entry_t src;
     int rc;
 
-    if (!vp || vp->kind != VNODE_PROC_FD_LINK)
-        return xattr_on(ref, st, a);
+    if (!vp || vp->kind != VNODE_PROC_FD_LINK) {
+        rc = xattr_on(ref, st, a);
+        if (rc == 0 && a->attr.op >= VFS_XATTR_SET)
+            change_told(ref, entry, IN_ATTRIB);
+        return rc;
+    }
     rc = proc_fd_entry(vp, &src);
     return rc != 0 ? rc : xattr_on_fd(&src, st, a);
 }
@@ -9061,17 +9169,21 @@ static int xattr_found(const struct vfs_ref *ref, int how, const struct vfs_stam
  * which one cached walk finds (`file_walk`), walking again while changes on its
  * path come between its walk and its change: its answer, or CALL_LOCKED with
  * nothing done, for `xattr_locked`. */
-static int xattr_unlocked(const char *raw, int how, struct xattr_args *a)
+static int xattr_unlocked(char *raw, int how, struct xattr_args *a)
 {
+    int set = a->attr.op >= VFS_XATTR_SET;
+    struct vfs_name *entry = NULL;
     struct file_walk w;
     int rc = CALL_AGAIN, tries;
 
     for (tries = 0; rc == CALL_AGAIN && tries < NAME_TRIES; tries++) {
-        rc = file_walk(AT_FDCWD, raw, how == XATTR_FOLLOW, VFS_WALK_TABLES, &w);
+        rc = file_walk_entry(AT_FDCWD, raw, how == XATTR_FOLLOW, VFS_WALK_TABLES, &w,
+                             set && inotify_watches ? &entry : NULL);
         if (rc == 0) {
-            if (a->attr.op >= VFS_XATTR_SET)
+            if (set)
                 walk_gate(WALK_GATE_HANDOFF);
-            rc = xattr_found(&w.ref, how, &w.st, a);
+            rc = xattr_found(&w.ref, entry, how, &w.st, a);
+            vfs_name_put(entry);
             vfs_cached_release(&w.ref);
         }
     }
@@ -9082,6 +9194,7 @@ static int xattr_unlocked(const char *raw, int how, struct xattr_args *a)
  * with waits. */
 static int xattr_locked(const char *raw, int how, struct xattr_args *a)
 {
+    struct vfs_name *entry;
     struct vfs_stamp st;
     struct vfs_ref ref;
     char *path;
@@ -9091,15 +9204,16 @@ static int xattr_locked(const char *raw, int how, struct xattr_args *a)
         rc = path_from_text_dir(AT_FDCWD, raw, &path, &dir);
         if (rc != 0)
             break;
-        rc = resolve_named(path_name(path), how == XATTR_LINK ? VFS_WALK_NOFOLLOW : 0, dir, &ref);
-        path_buf_put(path);
+        rc = resolve_changed(path_name(path), how == XATTR_LINK ? VFS_WALK_NOFOLLOW : 0, dir, &ref,
+                             &entry);
         if (rc == 0) {
             vfs_stamp_init(&st, 0, 0);
             if (a->attr.op >= VFS_XATTR_SET)
                 walk_taken(&st);
-            rc = xattr_found(&ref, how, &st, a);
-            vfs_ref_release(&ref);
+            rc = xattr_found(&ref, entry, how, &st, a);
+            changed_release(&ref, entry);
         }
+        path_buf_put(path);
     } while (rc == CALL_AGAIN);
     return rc;
 }
@@ -9316,11 +9430,11 @@ static int dir_cursor_valid(fd_entry_t *entry, uint32_t target)
 }
 
 /**
- * SEEK_DATA and SEEK_HOLE, `whence` 3 and 4, from `off` in a file of `size`
- * bytes, into `*at`, as Linux answers them for a file system that keeps no
- * map of its holes: the whole file is data, and its one hole is its end.
- * SEEK_DATA lands at `off` and SEEK_HOLE at the end; an `off` below 0 or at
- * or past the end is -ENXIO. Returns 0 or -ENXIO.
+ * SEEK_DATA and SEEK_HOLE, `whence` 3 and 4, from `off` in a directory of
+ * `size` bytes, into `*at`, as Linux answers them for what has no map of its
+ * holes: the whole of it is data, and its one hole is its end. SEEK_DATA lands
+ * at `off` and SEEK_HOLE at the end; an `off` below 0 or at or past the end is
+ * -ENXIO. Returns 0 or -ENXIO.
  */
 static int seek_data_hole(uint64_t size, long long off, int whence, long long *at)
 {
@@ -9329,6 +9443,19 @@ static int seek_data_hole(uint64_t size, long long off, int whence, long long *a
     }
     *at = whence == 3 ? off : (long long)size;
     return 0;
+}
+
+/** SEEK_DATA and SEEK_HOLE, `whence` 3 and 4, from `off` in the file `ofd` is
+ * open on, into `*at`, as its file system answers them (`vfs_seek_extent`): 0,
+ * -ENXIO for an `off` below 0 or where `vfs_seek_extent` gives it, or the file
+ * system's error. The caller holds the description's lock. May sleep. */
+static int seek_file_extent(const struct open_file *ofd, long long off, int whence, long long *at)
+{
+    uint64_t found = 0;
+    int rc = off < 0 ? -ENXIO : vfs_seek_extent(ofd, whence == 4, (uint64_t)off, &found);
+
+    *at = (long long)found;
+    return rc;
 }
 
 /**
@@ -9615,7 +9742,7 @@ static int64_t seek_ops(fd_entry_t *entry, int64_t offset, int whence, uint64_t 
  * the new offset, or a negative errno with the offset unchanged.
  *
  * A file of a mounted type takes SEEK_SET, SEEK_CUR and SEEK_END, the last from
- * the size its getattr gives, and SEEK_DATA and SEEK_HOLE (`seek_data_hole`);
+ * the size its getattr gives, and SEEK_DATA and SEEK_HOLE (`seek_file_extent`);
  * any other whence, and a place before 0, is -EINVAL. The description's lock
  * covers the position and any size read, so a seek through a shared description
  * waits for a transfer that holds it. The caller has looked up and held
@@ -9696,7 +9823,7 @@ static long lseek_call(isr_params_t *params, fd_entry_t *entry)
         break;
     case 3: /* SEEK_DATA */
     case 4: /* SEEK_HOLE */
-        seek_rc = seek_data_hole(file_size, offset, whence, &at);
+        seek_rc = seek_file_extent(entry->ofd, offset, whence, &at);
         break;
     default:
         at = -1;
@@ -9996,9 +10123,9 @@ static int file_try_read_hit(fd_entry_t *entry, char __user *buf, uint32_t count
  * bytes read, 0 at the end of the file, or a negative errno: -EBADF for a
  * descriptor not open for reading or on no file, -EINVAL for that end past
  * 2^63-1, -EFAULT for a first byte the caller cannot write where the file has a
- * byte to read (`file_read_unwritable`), or the type's error. A read of a byte
- * or more reports IN_ACCESS to inotify. The pages mappings of the file hold are
- * read from memory (`file_read_locked`).
+ * byte to read (`file_read_unwritable`), or the type's error. inotify hears of
+ * the read from the caller. The pages mappings of the file hold are read from
+ * memory (`file_read_locked`).
  *
  * A regular ext2 file is read through the file page cache
  * (`filecache_file_read`), which keeps each page it reads. A buffered read
@@ -10046,9 +10173,6 @@ static int32_t file_read(fd_entry_t *entry, char __user *buf, uint32_t count, co
         ofd->offset += (uint64_t)bytes_read;
     }
     fd_ofd_unlock(ofd);
-    if (bytes_read > 0) {
-        desc_told(ofd, IN_ACCESS);
-    }
     return bytes_read;
 }
 
@@ -10230,17 +10354,15 @@ static int32_t read_allowed(const fd_entry_t *entry)
  * directory, of a mount or of the synthetic trees, is -EISDIR whatever the
  * count, as Linux's generic_read_dir answers, and a descriptor of any other
  * kind -EBADF.
+ *
+ * inotify hears nothing of the read, which is one of several to a call that
+ * takes a vector; `read_entry` tells of its own.
  */
-static int32_t read_entry(fd_entry_t *entry, char __user *buf, size_t requested)
+static int32_t read_untold(fd_entry_t *entry, char __user *buf, size_t requested)
 {
     uint32_t count;
-    int32_t rc;
+    int32_t rc = read_allowed(entry);
 
-    if (!current_proc) {
-        return -EFAULT;
-    }
-
-    rc = read_allowed(entry);
     if (rc != 0) {
         return rc;
     }
@@ -10283,6 +10405,18 @@ static int32_t read_entry(fd_entry_t *entry, char __user *buf, size_t requested)
     return -EBADF;
 }
 
+/** `read_untold` for a call that is one read, whose bytes it reports to inotify
+ * as IN_ACCESS (`entry_told`). */
+static int32_t read_entry(fd_entry_t *entry, char __user *buf, size_t requested)
+{
+    int32_t rc = read_untold(entry, buf, requested);
+
+    if (rc > 0) {
+        entry_told(entry, IN_ACCESS);
+    }
+    return rc;
+}
+
 /**
  * Whether a read(2) of `requested` bytes of `e` at `buf` finds a TCP socket
  * empty and does not wait, by O_NONBLOCK: the answer is -EAGAIN. Takes no
@@ -10309,7 +10443,7 @@ static int read_finds_empty(const fd_entry_t *e, uintptr_t buf, size_t requested
  */
 long sys_read(isr_params_t *params)
 {
-    fd_entry_t *e = current_proc ? fd_get(current_proc->fds, (int)SC_ARG(params, 0)) : NULL;
+    fd_entry_t *e = caller_fd((int)SC_ARG(params, 0));
 
     if (read_finds_empty(e, SC_ARG(params, 1), SC_ARG(params, 2))) {
         return -EAGAIN;
@@ -10330,7 +10464,7 @@ long sys_read(isr_params_t *params)
  * eventfd or an input device, can lose its bytes to another reader between the
  * question and the read, and a blocking read then waits for the next, as
  * Linux's do_loop_readv_writev, which asks nothing, waits in every later
- * element. Any other descriptor is read by `read_entry`.
+ * element. Any other descriptor is read by `read_untold`.
  *
  * A terminal answers 0 whatever it has. Its read returns one line, and a
  * second line in the next buffer would answer a question the reader did not
@@ -10357,7 +10491,7 @@ static int32_t read_ready(fd_entry_t *entry, char __user *buf, uint32_t count)
         return read_ops(entry, buf, count, count);
     }
 
-    return read_entry(entry, buf, count);
+    return read_untold(entry, buf, count);
 }
 
 /**
@@ -10612,7 +10746,7 @@ static long readv_elements(fd_entry_t *entry, const struct kernel_iovec *iov, in
             if (len == 0) {
                 len = iov[i].iov_len < wanted ? (uint32_t)iov[i].iov_len : wanted;
             }
-            r = read_entry(entry, buf, len);
+            r = read_untold(entry, buf, len);
             if (r < 0) {
                 return (total > 0) ? (long)total : r;
             }
@@ -10677,12 +10811,11 @@ static long readv(fd_entry_t *entry, uintptr_t iov_user, int iovcnt)
         }
     }
     wanted = iov_import(iov, iov_user, iovcnt, -1);
-    if (wanted > 0 && (rw_offset_end(entry, (size_t)wanted) != 0 ||
-                       block_vec_misaligned(entry, iov_user, iovcnt, -1))) {
-        wanted = -EINVAL;
-    }
     if (wanted > 0) {
-        wanted = readv_elements(entry, iov, iovcnt, (uint32_t)wanted);
+        wanted = rw_offset_end(entry, (size_t)wanted) != 0 ||
+                         block_vec_misaligned(entry, iov_user, iovcnt, -1)
+                     ? -EINVAL
+                     : readv_elements(entry, iov, iovcnt, (uint32_t)wanted);
     }
     if (iov != local) {
         kfree(iov);
@@ -10694,9 +10827,9 @@ static long readv(fd_entry_t *entry, uintptr_t iov_user, int iovcnt)
  * descriptor is looked up once, as `sys_writev` does. */
 long sys_readv(isr_params_t *params)
 {
-    fd_entry_t *e = current_proc ? fd_get(current_proc->fds, (int)SC_ARG(params, 0)) : NULL;
+    fd_entry_t *e = caller_fd((int)SC_ARG(params, 0));
 
-    return readv(e, SC_ARG(params, 1), (int)SC_ARG(params, 2));
+    return vector_told(e, 0, readv(e, SC_ARG(params, 1), (int)SC_ARG(params, 2)));
 }
 
 /**
@@ -11861,6 +11994,11 @@ struct kstat {
     uint32_t st_mtime_nsec;
     int64_t st_ctime;
     uint32_t st_ctime_nsec;
+    /* When the file was made, which statx reports; `st_btime_known` is 0 for an
+     * object or a type that keeps no such time. */
+    int64_t st_btime;
+    uint32_t st_btime_nsec;
+    uint32_t st_btime_known;
     /* The id of the mount the file is on, as /proc/PID/mountinfo gives it,
      * which statx reports; 0 for an object on no mount of the table. */
     uint32_t st_mnt_id;
@@ -12055,6 +12193,9 @@ static int32_t vfs_fill_stat64(struct kstat *kst, const struct vfs_ref *r)
     kst->st_mtime_nsec = (uint32_t)st.mtime_nsec;
     kst->st_ctime = st.ctime_sec;
     kst->st_ctime_nsec = (uint32_t)st.ctime_nsec;
+    kst->st_btime = st.btime_sec;
+    kst->st_btime_nsec = (uint32_t)st.btime_nsec;
+    kst->st_btime_known = st.btime_known;
     kst->st_gen = st.generation_known ? st.generation : 0;
     return 0;
 }
@@ -14537,14 +14678,49 @@ static int32_t fstat_getattr(fd_entry_t *entry, struct kstat *kst)
     return fstat_fill(entry, kst);
 }
 
+/* The flags of sync_file_range(2). */
+#define SYNC_FILE_RANGE_WAIT_BEFORE 1u
+#define SYNC_FILE_RANGE_WRITE       2u
+#define SYNC_FILE_RANGE_WAIT_AFTER  4u
+
+/**
+ * The work of sync_file_range(2) with `flags` on the file of a mount that `ofd`
+ * is open on. SYNC_FILE_RANGE_WRITE gives the device the file's data, that of
+ * its shared mappings included, with no commit and no flush (`vfs_write_data`):
+ * the whole file's, which covers the range, since the cache knows a block's
+ * file and not its place there. The writes are answered at the return, so
+ * neither flag that waits has anything left to wait for. Either has the call
+ * report, once to the description, a write-back error recorded since it last
+ * looked, as Linux's `file_check_and_advance_wb_err` does in
+ * `file_fdatawait_range` (mm/filemap.c); without one the description's cursors
+ * stay, so that its next fsync tells the error. 0 or a negative errno.
+ */
+static long range_sync(struct open_file *ofd, uint32_t flags)
+{
+    int32_t rc = 0, wrote, kept;
+
+    if (flags & SYNC_FILE_RANGE_WRITE) {
+        rc = filemap_sync_file(ofd);
+        wrote = vfs_write_data(ofd->vmnt, ofd->fhandle);
+        rc = rc != 0 ? rc : wrote;
+    }
+    if (flags & (SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WAIT_AFTER)) {
+        kept = vfs_fsync_error(ofd->vmnt, &ofd->wb_seen);
+        rc = rc != 0 ? rc : kept;
+        kept = vfs_ino_err_check(ofd->vmnt, ofd->ino, &ofd->ino_seen);
+        rc = rc != 0 ? rc : kept;
+    }
+    return rc;
+}
+
 /**
  * Validate sync_file_range's descriptor, range and inode kind, in Linux's
- * order, then flush the file's data for WRITE (bit 1) as fdatasync does
- * (`sync_entry`). All writes here finish synchronously, so the WAIT_BEFORE and
- * WAIT_AFTER bits need no separate wait. Returns 0, -EBADF for an absent or
- * O_PATH descriptor, -EINVAL for flags outside 0..7 or a negative or
- * overflowing range, -ESPIPE for an inode other than a regular file, directory,
- * block device or symlink, or a flush error.
+ * order, then do its work on a file of a mount (`range_sync`). Any other
+ * descriptor has nothing to write: a raw disk node's writes go to the device
+ * before they return. Returns 0, -EBADF for an absent or O_PATH descriptor,
+ * -EINVAL for flags outside 0..7 or a negative or overflowing range, -ESPIPE
+ * for an inode other than a regular file, directory, block device or symlink,
+ * or the error of a write.
  */
 long ksys_sync_file_range(int fd, int64_t off, int64_t len, uint32_t flags)
 {
@@ -14571,10 +14747,7 @@ long ksys_sync_file_range(int fd, int64_t off, int64_t len, uint32_t flags)
     if (kind != S_IFREG && kind != S_IFDIR && kind != S_IFBLK && kind != 0120000u) {
         return -ESPIPE;
     }
-    if (!(flags & 2u)) {
-        return 0;
-    }
-    return sync_entry(entry, vfs_fdatasync);
+    return entry->ofd && entry->ofd->vmnt ? range_sync(entry->ofd, flags) : 0;
 }
 
 /** sync_file_range(2) with one register each for its 64-bit range. */
@@ -14719,24 +14892,16 @@ static int32_t stat_at_text(int dirfd, const char *raw, int flags, struct kstat 
     return rc;
 }
 
-/** Whether the inode `ino` of the mount `m`, which the caller holds, is the
- * mount's root, which stays the same while the mount lasts. */
-static int mount_root_is(struct vfs_mount *m, uint64_t ino)
-{
-    struct vfs_stat st;
-
-    k_memset(&st, 0, sizeof(st));
-    return vfs_getattr(m, m->root, &st) == 0 && st.ino == ino;
-}
-
 /**
  * The first try of `stat_at_text`: a descriptor with AT_EMPTY_PATH, or a path a
  * cached walk finishes (`vfs_resolve_cached`), absolute or relative to the
  * working or a descriptor's directory (`walk_text_begin`), as Linux's
  * `vfs_statx` walks a path under RCU first (fs/namei.c:2651-2653). `*root`,
  * unless `root` is NULL, takes whether the file is the root of its mount, as
- * `stat_mount_root` gives it: a node of /proc, /sys or /dev is judged by its
- * class (`vfs_synth_is_root`), and a description of one that keeps no node is
+ * `stat_mount_root` gives it: a node of a mounted type is the root when it is
+ * the mount's, as Linux's `path_mounted` compares the dentries, with nothing
+ * asked of the type; a node of /proc, /sys or /dev is judged by its class
+ * (`vfs_synth_is_root`); and a description of one that keeps no node is
  * left to `stat_mount_root`. 0, a negative errno, or CALL_LOCKED with nothing
  * done but `*kst` written, for `stat_at_text`.
  */
@@ -14758,7 +14923,7 @@ static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct ks
             return rc;
         }
         if (file_attrs_mount(entry)) {
-            *root = mount_root_is(entry->ofd->vmnt, kst->st_ino);
+            *root = entry->ofd->vnode == entry->ofd->vmnt->root;
         } else if (kst->st_mnt_id == 0) {
             *root = 0;
         } else if (entry->ofd && entry->ofd->synth_mnt) {
@@ -14797,7 +14962,7 @@ static int32_t stat_cached_path(struct unlocked_path *up, int dir, int follow, s
     if (rc == 0 && root) {
         *root = by_id ? stat_mount_root(kst)
                 : vp  ? vfs_synth_is_root(ref.mnt, ref.node)
-                      : mount_root_is(ref.mnt, kst->st_ino);
+                      : ref.node == ref.mnt->root;
     }
     vfs_cached_release(&ref);
     if (rc == 0 && dir && (kst->st_mode & S_IFMT) != S_IFDIR) {
@@ -14857,10 +15022,11 @@ long sys_fstatat64(isr_params_t *params)
  * answer, and both at once are EINVAL. */
 #define AT_STATX_SYNC_TYPE 0x6000
 
-/* The attributes statx reports, the mount id among them when the file is
- * on a mount of the table, and the mask bit reserved for a larger
- * structure, which is EINVAL. */
+/* The attributes statx reports, the time the file was made among them when its
+ * type keeps it and the mount id when the file is on a mount of the table, and
+ * the mask bit reserved for a larger structure, which is EINVAL. */
 #define STATX_BASIC_STATS 0x7FFu
+#define STATX_BTIME       0x800u
 #define STATX_MNT_ID      0x1000u
 #define STATX_MOUNT_ROOT  0x2000u /* STATX_ATTR_MOUNT_ROOT, an attribute */
 #define STATX_RESERVED    0x80000000u
@@ -14918,8 +15084,9 @@ static uint32_t dev_minor(uint64_t dev)
  * Put the attributes of `st` into `sx` as statx reports them: the basic
  * set, the owner and group the caller's user namespace sees, the device
  * numbers split into their major and minor numbers, the times whole, as
- * the signed 64-bit seconds the file system stores, on i386 as on x86-64,
- * and the mount id with STATX_MNT_ID when the file has one.
+ * the signed 64-bit seconds the file system stores, on i386 as on x86-64, the
+ * time the file was made with STATX_BTIME when it is known, and the mount id
+ * with STATX_MNT_ID when the file has one.
  */
 static void statx_from_kstat(struct linux_statx *sx, const struct kstat *st)
 {
@@ -14943,6 +15110,11 @@ static void statx_from_kstat(struct linux_statx *sx, const struct kstat *st)
     sx->stx_rdev_minor = dev_minor(st->st_rdev);
     sx->stx_dev_major = dev_major(st->st_dev);
     sx->stx_dev_minor = dev_minor(st->st_dev);
+    if (st->st_btime_known) {
+        sx->stx_mask |= STATX_BTIME;
+        sx->stx_btime.tv_sec = st->st_btime;
+        sx->stx_btime.tv_nsec = st->st_btime_nsec;
+    }
     if (st->st_mnt_id != 0) {
         sx->stx_mask |= STATX_MNT_ID;
         sx->stx_mnt_id = st->st_mnt_id;
@@ -14967,7 +15139,8 @@ static struct vfs_mount *mount_entered(uint32_t id)
 }
 
 /** Whether the file of the attributes `st` is the root of the mount it is
- * on, by its inode number, which no other node of the mount has. The mount is
+ * on, by its inode number, which no other node of the mount has. A program that
+ * serves the mount is not asked for its root's (`vfs_node_ino`). The mount is
  * the one of its number now: no more than a flag is wrong when it was unmounted
  * since the attributes were read and another has the number. */
 static int stat_mount_root(const struct kstat *st)
@@ -14975,14 +15148,19 @@ static int stat_mount_root(const struct kstat *st)
     struct vfs_mount *m = mount_entered((uint32_t)st->st_mnt_id);
     struct kstat root;
     struct vfs_ref ref;
+    uint64_t ino;
     int is = 0;
 
     if (m) {
         ref.mnt = m;
         ref.node = m->root;
         vfs_ref_hold(&ref);
-        k_memset(&root, 0, sizeof(root));
-        is = ref_stat(&ref, 0, &root) == 0 && root.st_ino == st->st_ino;
+        if (vfs_synth_vpath(m, ref.node)) {
+            k_memset(&root, 0, sizeof(root));
+            is = ref_stat(&ref, 0, &root) == 0 && root.st_ino == st->st_ino;
+        } else {
+            is = vfs_node_ino(m, ref.node, &ino) == 0 && ino == st->st_ino;
+        }
         vfs_ref_release(&ref);
     }
     return is;
@@ -14993,9 +15171,10 @@ static int stat_mount_root(const struct kstat *st)
  *
  * The attributes are fstatat64's, found by `stat_at_text` for the same path and
  * flags, in struct statx: the basic set of STATX_BASIC_STATS whatever `mask`
- * asks for, since the kernel may report more than it is asked, and the id of
- * the file's mount, STATX_MNT_ID, as /proc/PID/mountinfo gives it, for a file
- * on a mount of the table, with no birth time and, of the attributes,
+ * asks for, since the kernel may report more than it is asked, and as well
+ * unasked the time the file was made, STATX_BTIME, on a type that keeps it, and
+ * the id of the file's mount, STATX_MNT_ID, as /proc/PID/mountinfo gives it,
+ * for a file on a mount of the table. Of the attributes it has
  * STATX_ATTR_MOUNT_ROOT alone, set for the root of a mount. The two sync flags
  * are accepted and change nothing; both at once, a flag fstatat64 does not
  * take, or STATX__RESERVED in `mask` is EINVAL. On i386 GNU libc and musl call
@@ -15796,8 +15975,9 @@ static int32_t watch_synth(const struct vpath *vp, const struct synth_owner *own
  * Add a watch of the file `ref`, which the caller holds, for the events of
  * `mask` to the inotify instance at `fd`: the watch's descriptor or a negative
  * errno. The path named a directory by its end with `dir`. The hold on the file
- * keeps its number, so that the last name that goes meanwhile ends the watch
- * once the hold is given back (`inotify_gone`). May sleep.
+ * keeps its number, or on a type where a rename changes it has the watch
+ * follow (`inotify_renumber`), so that the last name that goes meanwhile ends
+ * the watch once the hold is given back (`inotify_gone`). May sleep.
  */
 static int32_t watch_node(int fd, const struct vfs_ref *ref, int dir, uint32_t mask)
 {
@@ -15805,19 +15985,27 @@ static int32_t watch_node(int fd, const struct vfs_ref *ref, int dir, uint32_t m
     int follow = dir || !(mask & IN_DONT_FOLLOW);
     struct vfs_stat st;
     uint64_t ino = 0;
+    uint32_t seen;
     int isdir = 0;
     int32_t rc;
 
     dir = dir || (mask & IN_ONLYDIR);
-    if (vp) {
-        rc = watch_synth(vp, vfs_proc_dir_owner(ref), follow, dir, &ino, &isdir);
-    } else {
-        rc = vfs_getattr(ref->mnt, ref->node, &st);
-        ino = st.ino;
-        isdir = (st.mode & S_IFMT) == S_IFDIR;
-        rc = rc != 0 ? rc : dir && !isdir ? -ENOTDIR : cred_access_attrs(ref, &st, CRED_R, 0);
-    }
-    return rc != 0 ? rc : inotify_watch(fd, ref->mnt, ino, isdir, mask);
+    do {
+        seen = inotify_renumbers();
+        if (vp) {
+            rc = watch_synth(vp, vfs_proc_dir_owner(ref), follow, dir, &ino, &isdir);
+        } else {
+            rc = vfs_getattr(ref->mnt, ref->node, &st);
+            ino = st.ino;
+            isdir = (st.mode & S_IFMT) == S_IFDIR;
+            rc = rc != 0 ? rc : dir && !isdir ? -ENOTDIR : cred_access_attrs(ref, &st, CRED_R, 0);
+        }
+        if (rc != 0) {
+            return rc;
+        }
+        rc = inotify_watch(fd, ref->mnt, ino, isdir, mask, seen);
+    } while (rc == -EAGAIN);
+    return rc;
 }
 
 /** `watch_node`, into `*rc`, of the file or directory that the descriptor of
@@ -16446,12 +16634,13 @@ static int32_t do_chmod(const char *name, uint32_t mode, int dir, int follow)
 {
     struct vpath vp;
     const struct vpath *svp;
+    struct vfs_name *entry;
     struct vfs_ref ref;
     struct vfs_stamp st;
     int32_t rc;
 
 again:
-    rc = resolve_named(name, follow ? 0 : VFS_WALK_NOFOLLOW, dir, &ref);
+    rc = resolve_changed(name, follow ? 0 : VFS_WALK_NOFOLLOW, dir, &ref, &entry);
     if (rc != 0) {
         return rc;
     }
@@ -16460,7 +16649,7 @@ again:
     if (svp && svp->kind == VNODE_PROC_FD_LINK && (follow || dir)) {
         vp = *svp;
         rc = chmod_proc_link(&vp, mode);
-        vfs_ref_release(&ref);
+        changed_release(&ref, entry);
         return rc;
     }
     if (svp && svp->kind == VNODE_PROC_FD_LINK) {
@@ -16468,17 +16657,17 @@ again:
 
         rc = proc_fd_link_lookup(svp, &ks, 0);
         if (rc != 0) {
-            vfs_ref_release(&ref);
+            changed_release(&ref, entry);
             return rc;
         }
     }
     if (attr_read_only(ref.mnt)) {
-        vfs_ref_release(&ref);
+        changed_release(&ref, entry);
         return -EROFS;
     }
     if (svp) {
         vp = *svp;
-        vfs_ref_release(&ref);
+        changed_release(&ref, entry);
         if (!follow && !dir && synth_is_link(&vp)) {
             return -EOPNOTSUPP; /* a link's mode does not change, as on Linux */
         }
@@ -16490,9 +16679,9 @@ again:
     }
     rc = chmod_vfs(&ref, mode, !follow, &st);
     if (rc == 0) {
-        attr_told(name, ref.mnt, ref.node, IN_ATTRIB);
+        change_told(&ref, entry, IN_ATTRIB);
     }
-    vfs_ref_release(&ref);
+    changed_release(&ref, entry);
     if (rc == CALL_AGAIN) {
         goto again;
     }
@@ -16615,7 +16804,7 @@ static int32_t chown_vfs(const struct vfs_ref *ref, uint32_t uid, uint32_t gid, 
                 rc = filecap_kill(ref->mnt, ref->node);
             }
             if (rc == 0) {
-                rc = vfs_setattr(ref->mnt, ref->node, *what, &vst);
+                rc = vfs_setattr_untold(ref->mnt, ref->node, *what, &vst);
             }
             fd_mount_write_end(ref->mnt);
         }
@@ -16673,6 +16862,7 @@ static int32_t do_chown(const char *name, uint32_t uid, uint32_t gid, int follow
 {
     struct vpath vp;
     const struct vpath *svp;
+    struct vfs_name *entry;
     struct vfs_ref ref;
     struct vfs_stamp st;
     struct chown_ids to; /* the kernel's, of `uid` and `gid` */
@@ -16682,7 +16872,7 @@ static int32_t do_chown(const char *name, uint32_t uid, uint32_t gid, int follow
 again:
     to.uid = uid;
     to.gid = gid;
-    rc = resolve_named(name, follow ? 0 : VFS_WALK_NOFOLLOW, dir, &ref);
+    rc = resolve_changed(name, follow ? 0 : VFS_WALK_NOFOLLOW, dir, &ref, &entry);
     if (rc != 0) {
         return rc;
     }
@@ -16691,7 +16881,7 @@ again:
     if (svp && svp->kind == VNODE_PROC_FD_LINK && (follow || dir)) {
         vp = *svp;
         rc = chown_proc_follow(&vp, uid, gid);
-        vfs_ref_release(&ref);
+        changed_release(&ref, entry);
         return rc;
     }
     if (svp && svp->kind == VNODE_PROC_FD_LINK) {
@@ -16707,12 +16897,12 @@ again:
             rc = chown_proc_link(&vp, NULL, &ks, to.uid, to.gid);
         }
         mutex_unlock(&proc_link_chown);
-        vfs_ref_release(&ref);
+        changed_release(&ref, entry);
         return rc;
     }
     rc = attr_read_only(ref.mnt) ? -EROFS : chown_ids_named(&to.uid, &to.gid);
     if (rc != 0) {
-        vfs_ref_release(&ref);
+        changed_release(&ref, entry);
         return rc;
     }
     if (svp) {
@@ -16720,11 +16910,11 @@ again:
 
         if (own) {
             rc = chown_fixed(own->uid, own->gid, to.uid, to.gid);
-            vfs_ref_release(&ref);
+            changed_release(&ref, entry);
             return rc;
         }
         vp = *svp;
-        vfs_ref_release(&ref);
+        changed_release(&ref, entry);
         rc = walk_handoff(&st);
         if (rc == CALL_AGAIN) {
             goto again;
@@ -16733,9 +16923,9 @@ again:
     }
     rc = chown_vfs(&ref, to.uid, to.gid, &what, &st);
     if (rc == 0) {
-        attr_told(name, ref.mnt, ref.node, vfs_setattr_events(what));
+        change_told(&ref, entry, vfs_setattr_events(what));
     }
-    vfs_ref_release(&ref);
+    changed_release(&ref, entry);
     if (rc == CALL_AGAIN) {
         goto again;
     }
@@ -17257,15 +17447,19 @@ static int32_t truncate_checks(const struct vfs_ref *ref)
  * reserved for execution gives -ETXTBSY, as on Linux. Under the file's locks,
  * and before the truncation, the call checks that nothing has changed what a
  * path names since its walk (`walk_handoff`). Its mappings lose the pages past
- * the new end before the file's lock goes (`truncate_pages`).
+ * the new end before the file's lock goes (`truncate_pages`). `entry` is the
+ * entry at which the walk ended, or NULL, by which inotify's watches of the
+ * file's directory hear of the change (`change_told`).
  */
-static int32_t truncate_ref(struct vfs_ref *ref, long long length, const struct vfs_stamp *st)
+static int32_t truncate_ref(struct vfs_ref *ref, struct vfs_name *entry, long long length,
+                            const struct vfs_stamp *st)
 {
-    struct vfs_ref file;
+    struct vfs_ref file, held;
     struct open_file *desc = NULL;
     struct vfs_stat now;
     int32_t rc = truncate_checks(ref);
     int own, ns, kill = 0;
+    uint32_t events = 0;
 
     if (rc == 0) {
         desc = fd_ofd_new();
@@ -17301,19 +17495,51 @@ static int32_t truncate_ref(struct vfs_ref *ref, long long length, const struct 
         rc = vfs_truncate(desc->vmnt, desc->fhandle, (uint64_t)length, 0);
     }
     if (rc == 0) {
-        kill = write_kill_setid(desc);
+        kill = cut_kill_setid(desc, &events);
     }
     size_ns_unlock(desc, ns);
     if ((rc == 0 || own) && vfs_getattr(desc->vmnt, desc->vnode, &now) == 0) {
         truncate_pages(desc, now.ino, (uint64_t)length, rc);
-        if (rc == 0 && inotify_watches) {
-            inotify_file(desc->vmnt, now.ino, IN_MODIFY);
-        }
     }
     file_unlock(&file, own);
     fd_ofd_unlock(desc);
+    if (rc == 0) {
+        held.mnt = desc->vmnt;
+        held.node = desc->vnode;
+        change_told(&held, entry, IN_MODIFY | events);
+    }
     fd_ofd_unref(desc);
     return rc != 0 ? rc : kill;
+}
+
+/**
+ * truncate(2) of a followed /proc/PID/fd/N link `vp`: the file its descriptor
+ * is open on, for reading alone too, by the rules of its own mode
+ * (`truncate_ref`), as Linux follows the link to the descriptor's path. -EINVAL
+ * for a descriptor on no file of a mount, 0 or another negative errno.
+ */
+static int32_t truncate_proc_link(const struct vpath *vp, long long length)
+{
+    struct vfs_ref ref;
+    fd_entry_t src;
+    int32_t rc = proc_fd_follow(vp, &src, 0);
+
+    if (rc != 0) {
+        return rc;
+    }
+    rc = src.type == FD_TYPE_DIR || src.type == FD_TYPE_SYNTH_DIR ? -EISDIR : -EINVAL;
+    if (src.type == FD_TYPE_FILE && fd_attr_file(&src, &ref)) {
+        rc = vfs_enter_held(ref.mnt);
+        if (rc == 0) {
+            vfs_ref_hold(&ref);
+            rc = truncate_ref(&ref, src.ofd->name, length, NULL);
+            if (ref.mnt) {
+                vfs_ref_release(&ref);
+            }
+        }
+    }
+    fd_peek_drop(&src);
+    return rc;
 }
 
 /**
@@ -17326,17 +17552,25 @@ static int32_t truncate_ref(struct vfs_ref *ref, long long length, const struct 
  */
 static int32_t truncate_path(const char *path, long long length, int dir)
 {
+    const struct vpath *svp;
+    struct vfs_name *entry;
     struct vfs_ref ref;
     struct vfs_stamp stamp;
     int32_t rc;
 
     do {
-        rc = resolve_named(path_name(path), 0, dir, &ref);
+        rc = resolve_changed(path_name(path), 0, dir, &ref, &entry);
         if (rc != 0) {
             return rc;
         }
         walk_taken(&stamp);
-        rc = truncate_ref(&ref, length, &stamp);
+        svp = vfs_synth_vpath(ref.mnt, ref.node);
+        if (svp && svp->kind == VNODE_PROC_FD_LINK) {
+            rc = truncate_proc_link(svp, length);
+        } else {
+            rc = truncate_ref(&ref, entry, length, &stamp);
+        }
+        vfs_name_put(entry);
         if (ref.mnt) {
             vfs_ref_release(&ref);
         }
@@ -17352,15 +17586,17 @@ static int32_t truncate_path(const char *path, long long length, int dir)
  */
 static int32_t truncate_unlocked(const char *raw, long long length)
 {
+    struct vfs_name *entry = NULL;
     struct file_walk w;
     int32_t rc = CALL_AGAIN;
     int tries;
 
     for (tries = 0; rc == CALL_AGAIN && tries < NAME_TRIES; tries++) {
-        rc = file_walk(AT_FDCWD, raw, 1, 0, &w);
+        rc = file_walk_entry(AT_FDCWD, raw, 1, 0, &w, inotify_watches ? &entry : NULL);
         if (rc == 0) {
             walk_gate(WALK_GATE_HANDOFF);
-            rc = truncate_ref(&w.ref, length, &w.st);
+            rc = truncate_ref(&w.ref, entry, length, &w.st);
+            vfs_name_put(entry);
             vfs_cached_release(&w.ref);
         }
     }
@@ -18296,7 +18532,8 @@ static int32_t device_llseek(fd_entry_t *entry, long long off, int whence, long 
  * other descriptor that does not seek, among them a pipe, a socket, a
  * terminal, the mouse and a device; -ENXIO for a disk window whose size
  * cannot be read; -EINVAL for a bad `whence` or a place before 0; -ENXIO
- * for SEEK_DATA or SEEK_HOLE at or past the end of a file;
+ * for SEEK_DATA or SEEK_HOLE at or past the end of a file, or for SEEK_DATA
+ * with no data up to the end;
  * -EOVERFLOW for a place past the largest offset; -EFAULT for a NULL or bad
  * `result`.
  *
@@ -18309,7 +18546,7 @@ static int32_t device_llseek(fd_entry_t *entry, long long off, int whence, long 
  * place another process had already left. SEEK_END reads the size again
  * inside the lock, since another process on the description may extend the
  * file while this call waits for it, and so do SEEK_DATA and SEEK_HOLE
- * (`seek_data_hole`). A NULL `result` is -EFAULT for a file; musl always
+ * (`seek_file_extent`). A NULL `result` is -EFAULT for a file; musl always
  * passes one.
  */
 static long llseek_call(isr_params_t *params, fd_entry_t *entry)
@@ -18385,7 +18622,7 @@ static long llseek_call(isr_params_t *params, fd_entry_t *entry)
         break;
     case 3: /* SEEK_DATA */
     case 4: /* SEEK_HOLE */
-        seek_rc = seek_data_hole(size, off, whence, &new_off);
+        seek_rc = seek_file_extent(entry->ofd, off, whence, &new_off);
         break;
     default:
         fd_ofd_unlock(entry->ofd);
@@ -18440,9 +18677,6 @@ static int32_t pio_check(fd_entry_t *entry, int write, uintptr_t buf, size_t cou
     if (pos < 0) {
         return -EINVAL;
     }
-    if (!current_proc) {
-        return -ESRCH;
-    }
     if (!entry || (entry->flags & FD_FLAG_PATH)) {
         return -EBADF;
     }
@@ -18471,8 +18705,7 @@ static int32_t pio_check(fd_entry_t *entry, int write, uintptr_t buf, size_t cou
 static int32_t pio_entry(int fd, int write, uintptr_t buf, size_t count, long long pos,
                          fd_entry_t **out)
 {
-    return pio_check(current_proc ? fd_get(current_proc->fds, fd) : NULL, write, buf, count, pos,
-                     out);
+    return pio_check(caller_fd(fd), write, buf, count, pos, out);
 }
 
 /**
@@ -18501,9 +18734,10 @@ static void pio_view(fd_entry_t *entry, uint64_t at, fd_entry_t *view, struct op
 /**
  * A regular file is read at the offset under the description's lock, as read(2)
  * reads it, and a device, a /proc snapshot or a debugfs file, whose
- * operations read, through `pio_view`. `e` is the caller's lookup.
+ * operations read, through `pio_view`. `e` is the caller's lookup. inotify
+ * hears nothing of it; `pread_at` tells of its own.
  */
-static long pread_at(fd_entry_t *e, char __user *buf, size_t requested, long long pos)
+static long pread_untold(fd_entry_t *e, char __user *buf, size_t requested, long long pos)
 {
     uint64_t at = (uint64_t)pos;
     fd_entry_t *entry = NULL;
@@ -18525,10 +18759,22 @@ static long pread_at(fd_entry_t *e, char __user *buf, size_t requested, long lon
     return entry->ops->read(&view, buf, count);
 }
 
+/** `pread_untold` for a call that is one read, reported to inotify
+ * (`entry_told`). */
+static long pread_at(fd_entry_t *e, char __user *buf, size_t requested, long long pos)
+{
+    long rc = pread_untold(e, buf, requested, pos);
+
+    if (rc > 0) {
+        entry_told(e, IN_ACCESS);
+    }
+    return rc;
+}
+
 /** Write at the offset through file_write or a device's private view,
  * after checking the original request as pread64 does. `e` is the caller's
- * lookup. */
-static long pwrite_at(fd_entry_t *e, const char __user *buf, size_t requested, long long pos)
+ * lookup. inotify hears nothing of it; `pwrite_at` tells of its own. */
+static long pwrite_untold(fd_entry_t *e, const char __user *buf, size_t requested, long long pos)
 {
     uint64_t at = (uint64_t)pos;
     fd_entry_t *entry = NULL;
@@ -18550,10 +18796,22 @@ static long pwrite_at(fd_entry_t *e, const char __user *buf, size_t requested, l
     return entry->ops->write(&view, buf, count);
 }
 
+/** `pwrite_untold` for a call that is one write, reported to inotify
+ * (`entry_told`). */
+static long pwrite_at(fd_entry_t *e, const char __user *buf, size_t requested, long long pos)
+{
+    long rc = pwrite_untold(e, buf, requested, pos);
+
+    if (rc > 0) {
+        entry_told(e, IN_MODIFY);
+    }
+    return rc;
+}
+
 /** `pread_at` on the descriptor looked up once. */
 long ksys_pread64(int fd, char __user *buf, size_t requested, long long pos)
 {
-    fd_entry_t *e = current_proc ? fd_get(current_proc->fds, fd) : NULL;
+    fd_entry_t *e = caller_fd(fd);
 
     return pread_at(e, buf, requested, pos);
 }
@@ -18561,7 +18819,7 @@ long ksys_pread64(int fd, char __user *buf, size_t requested, long long pos)
 /** `pwrite_at` on the descriptor looked up once. */
 long ksys_pwrite64(int fd, const char __user *buf, size_t requested, long long pos)
 {
-    fd_entry_t *e = current_proc ? fd_get(current_proc->fds, fd) : NULL;
+    fd_entry_t *e = caller_fd(fd);
 
     return pwrite_at(e, buf, requested, pos);
 }
@@ -18594,12 +18852,13 @@ static long long pos_from_hilo(unsigned long high, unsigned long low)
 
 /**
  * Move the first `wanted` bytes of the checked vector at `iov_user` from or,
- * with `write`, to `fd` at `pos`, element by element through `ksys_pread64`
- * or `ksys_pwrite64`, each at the position the ones before it reached. A
- * short transfer ends the call, and an error after bytes moved returns
- * those bytes. Returns the bytes moved or the first element's error.
+ * with `write`, to the descriptor `e`, which the caller holds, at `pos`,
+ * element by element (`pread_untold`, `pwrite_untold`), each at the position
+ * the ones before it reached. A short transfer ends the call, and an error
+ * after bytes moved returns those bytes. Returns the bytes moved or the first
+ * element's error.
  */
-static long iov_at_move(int fd, uintptr_t iov_user, int iovcnt, long long pos, int write,
+static long iov_at_move(fd_entry_t *e, uintptr_t iov_user, int iovcnt, long long pos, int write,
                         uint32_t wanted)
 {
     struct kernel_iovec iov;
@@ -18618,8 +18877,8 @@ static long iov_at_move(int fd, uintptr_t iov_user, int iovcnt, long long pos, i
         }
         len = iov.iov_len < wanted - (uint32_t)total ? (uint32_t)iov.iov_len
                                                      : wanted - (uint32_t)total;
-        r = write ? ksys_pwrite64(fd, (const char __user *)iov.iov_base, len, pos)
-                  : ksys_pread64(fd, (char __user *)iov.iov_base, len, pos);
+        r = write ? pwrite_untold(e, (const char __user *)iov.iov_base, len, pos)
+                  : pread_untold(e, (char __user *)iov.iov_base, len, pos);
         if (r < 0) {
             return total > 0 ? total : r;
         }
@@ -18634,8 +18893,10 @@ static long iov_at_move(int fd, uintptr_t iov_user, int iovcnt, long long pos, i
 
 /**
  * The elements of the vector at `iov_user` read from or, with `write`, written
- * to `fd` at the position `pos`, which the descriptor's own offset does not
- * follow. The position and the descriptor are checked first (`pio_entry`), as
+ * to the descriptor `e`, the caller's lookup, at the position `pos`, which the
+ * descriptor's own offset does not follow. inotify hears of it from the caller
+ * (`vector_told`). The position and the descriptor are checked first
+ * (`pio_check`), as
  * Linux's do_preadv and vfs_readv, or do_pwritev and vfs_writev, test them
  * before the vector, a directory's EISDIR left to its read. A file of a
  * mount takes the vector whole, as Linux's vfs_iter_read and
@@ -18656,11 +18917,11 @@ static long iov_at_move(int fd, uintptr_t iov_user, int iovcnt, long long pos, i
  * against growth of which no whole 2 MiB chunk before the end fits, as
  * Linux takes the vector as one stream; or the first element's error.
  */
-static long iov_at(int fd, uintptr_t iov_user, int iovcnt, long long pos, int write)
+static long iov_at(fd_entry_t *e, uintptr_t iov_user, int iovcnt, long long pos, int write)
 {
-    fd_entry_t *entry = NULL, *held;
+    fd_entry_t *entry = NULL;
     uint32_t wanted;
-    long rc = pio_entry(fd, write, 0, 0, pos, &entry);
+    long rc = pio_check(e, write, 0, 0, pos, &entry);
     int dir = rc == -EISDIR, mounted;
 
     if (rc != 0 && !dir) {
@@ -18669,12 +18930,10 @@ static long iov_at(int fd, uintptr_t iov_user, int iovcnt, long long pos, int wr
     if (iovcnt < 0 || iovcnt > IOV_MAX_LOCAL) {
         return -EINVAL;
     }
-    held = entry;
-    entry = write ? entry : NULL;
-    if (iov_append_file(entry)) {
+    mounted = !dir && iov_mount_file(entry);
+    if (write && mounted && (entry->ofd->status_flags & OFD_APPEND)) {
         return iov_file_write(entry, iov_user, iovcnt, pos, 1);
     }
-    mounted = !dir && iov_mount_file(held);
     rc = iov_import(NULL, iov_user, iovcnt, mounted ? -1 : !write);
     if (rc < 0) {
         return rc;
@@ -18684,27 +18943,30 @@ static long iov_at(int fd, uintptr_t iov_user, int iovcnt, long long pos, int wr
         if (dir) {
             return 0;
         }
-        return write ? ksys_pwrite64(fd, NULL, 0, pos) : ksys_pread64(fd, NULL, 0, pos);
+        return write ? pwrite_untold(e, NULL, 0, pos) : pread_untold(e, NULL, 0, pos);
     }
-    if (rw_end_past(held, (uint64_t)pos, (uint64_t)wanted)) {
+    if (rw_end_past(entry, (uint64_t)pos, (uint64_t)wanted)) {
         return -EINVAL;
     }
     if (mounted) {
-        return write ? iov_file_write(held, iov_user, iovcnt, pos, 0)
-                     : iov_file_read(held, iov_user, iovcnt, pos);
+        return write ? iov_file_write(entry, iov_user, iovcnt, pos, 0)
+                     : iov_file_read(entry, iov_user, iovcnt, pos);
     }
-    if (block_vec_misaligned(held, iov_user, iovcnt, pos)) {
+    if (entry && block_vec_misaligned(entry, iov_user, iovcnt, pos)) {
         return -EINVAL;
     }
-    return iov_at_move(fd, iov_user, iovcnt, pos, write, wanted);
+    return iov_at_move(e, iov_user, iovcnt, pos, write, wanted);
 }
 
 /** `iov_at` with the arguments of preadv or, with `write`, pwritev in
  * `params`. */
 static long piov(isr_params_t *params, int write)
 {
-    return iov_at((int)SC_ARG(params, 0), SC_ARG(params, 1), (int)SC_ARG(params, 2),
-                  pos_from_hilo(SC_ARG(params, 4), SC_ARG(params, 3)), write);
+    fd_entry_t *e = caller_fd((int)SC_ARG(params, 0));
+
+    return vector_told(e, write,
+                       iov_at(e, SC_ARG(params, 1), (int)SC_ARG(params, 2),
+                              pos_from_hilo(SC_ARG(params, 4), SC_ARG(params, 3)), write));
 }
 
 /** preadv(2): the descriptor, the vector, its count and the position as two
@@ -18931,7 +19193,7 @@ static long iov_file_write(fd_entry_t *entry, uintptr_t addr, int count, long lo
     file_unlock(&state.file, state.own);
     fd_ofd_unlock(ofd);
     if (rc > 0) {
-        desc_told(ofd, IN_MODIFY);
+        filemap_write_rest(ofd->vmnt, ofd->ino);
     }
     rc = write_synced(entry, rc, &state);
 out:
@@ -18984,8 +19246,7 @@ static long iov_file_elements_read(struct open_file *ofd, const struct kernel_io
  * an O_DIRECT read whose vector or offset breaks the alignment rules, judged
  * over the whole vector before an element moves, `direct_read_refused`'s answer
  * when it refuses; for no writable byte, `file_read_unwritable`'s; otherwise
- * the elements' read (`iov_file_elements_read`). A read of a byte or more
- * reports IN_ACCESS to inotify.
+ * the elements' read (`iov_file_elements_read`).
  */
 static long iov_file_read_locked(fd_entry_t *entry, const struct kernel_iovec *iov, int count,
                                  long long pos, uint32_t wanted, uint32_t room)
@@ -19008,9 +19269,6 @@ static long iov_file_read_locked(fd_entry_t *entry, const struct kernel_iovec *i
         rc = iov_file_elements_read(ofd, iov, count, pos);
     }
     fd_ofd_unlock(ofd);
-    if (rc > 0) {
-        desc_told(ofd, IN_ACCESS);
-    }
     return rc;
 }
 
@@ -19038,7 +19296,7 @@ static long iov_file_read_locked(fd_entry_t *entry, const struct kernel_iovec *i
  * for no file, or the type's error. The end check and the file's end come
  * before that -EFAULT, as Linux's rw_verify_area and filemap_read run
  * before any copy.
- * A read of a byte or more reports IN_ACCESS to inotify. May sleep.
+ * inotify hears of the read from the caller (`vector_told`). May sleep.
  */
 static long iov_file_read(fd_entry_t *entry, uintptr_t addr, int count, long long pos)
 {
@@ -19076,7 +19334,9 @@ static long iov_file_read(fd_entry_t *entry, uintptr_t addr, int count, long lon
     return rc;
 }
 
-/** The transfer of `fd_ring_rw`, whose checks have passed. */
+/** The transfer of `fd_ring_rw`, whose checks have passed and which tells
+ * inotify of it: of a read whatever it answered but an error, as Linux's
+ * `io_req_io_end` tells of any (io_uring/rw.c in 6.18). */
 static int32_t ring_rw(fd_entry_t *e, uintptr_t addr, uint32_t count, int64_t pos, int write,
                        int vector)
 {
@@ -19088,11 +19348,11 @@ static int32_t ring_rw(fd_entry_t *e, uintptr_t addr, uint32_t count, int64_t po
                      : (int32_t)iov_file_read(e, addr, (int)count, pos);
     }
     if (pos >= 0) {
-        return write ? (int32_t)pwrite_at(e, (const char __user *)addr, count, pos)
-                     : (int32_t)pread_at(e, (char __user *)addr, count, pos);
+        return write ? (int32_t)pwrite_untold(e, (const char __user *)addr, count, pos)
+                     : (int32_t)pread_untold(e, (char __user *)addr, count, pos);
     }
-    return write ? write_entry(e, (const char __user *)addr, count)
-                 : read_entry(e, (char __user *)addr, count);
+    return write ? write_untold(e, (const char __user *)addr, count)
+                 : read_untold(e, (char __user *)addr, count);
 }
 
 int32_t fd_ring_rw(fd_entry_t *e, uintptr_t addr, uint32_t count, int64_t pos, int write,
@@ -19110,7 +19370,7 @@ int32_t fd_ring_rw(fd_entry_t *e, uintptr_t addr, uint32_t count, int64_t pos, i
     if (!iov_mount_file(e)) {
         return -EOPNOTSUPP;
     }
-    return ring_rw(e, addr, count, pos, write, vector);
+    return (int32_t)vector_told(e, write, ring_rw(e, addr, count, pos, write, vector));
 }
 
 int32_t fd_ring_sync(fd_entry_t *e, int data)
@@ -19219,7 +19479,7 @@ static long rwv2_transfer(isr_params_t *params, fd_entry_t *entry, uintptr_t add
     } else if (pos == -1) {
         rc = write ? writev(entry, addr, count) : readv(entry, addr, count);
     } else {
-        rc = iov_at(fd, addr, count, pos, write);
+        rc = iov_at(entry ? entry : fd_get(current_proc->fds, fd), addr, count, pos, write);
     }
     if (rc > 0 && write && entry && (flags & (RWF_DSYNC | RWF_SYNC))) {
         long synced = sync_entry(entry, (flags & RWF_SYNC) ? vfs_fsync : vfs_fdatasync);
@@ -19298,7 +19558,7 @@ out:
     if (iov != local) {
         kfree(iov);
     }
-    return rc;
+    return entry ? vector_told(entry, write, rc) : rc;
 }
 
 /** preadv2(2): preadv's arguments followed by per-call flags. */
@@ -19800,8 +20060,8 @@ static void copy_buf_put(char *buf)
  * page of the source the bytes come from, whose first byte lies `src` bytes
  * into its page (`pipe_splice_write`); to a regular file at `*at` when `at` is
  * not NULL, as pwrite64 writes; and otherwise as write(2) writes, at the
- * description's offset and by its O_NONBLOCK. Returns the bytes written or a
- * negative errno.
+ * description's offset and by its O_NONBLOCK. inotify hears of the whole copy
+ * from its call. Returns the bytes written or a negative errno.
  */
 static int32_t copy_put(fd_entry_t *out, const char *buf, uint32_t n, const uint64_t *at,
                         uint32_t src)
@@ -19812,7 +20072,7 @@ static int32_t copy_put(fd_entry_t *out, const char *buf, uint32_t n, const uint
     if (at) {
         return file_write(out, (const char __force __user *)buf, n, at, n);
     }
-    return write_entry(out, (const char __force __user *)buf, n);
+    return write_untold(out, (const char __force __user *)buf, n);
 }
 
 /**
@@ -19939,6 +20199,29 @@ static int32_t copy_pos_done(fd_entry_t *e, uintptr_t uoff, int narrow, uint64_t
     return 0;
 }
 
+/** Tell inotify of a splice from `in` to `out` that answered `rc`, which it
+ * returns: the write first, as Linux's `do_splice` tells of it, since the
+ * output's own method may have. */
+static long splice_told(const fd_entry_t *in, const fd_entry_t *out, long rc)
+{
+    if (rc > 0) {
+        entry_told(out, IN_MODIFY);
+        entry_told(in, IN_ACCESS);
+    }
+    return rc;
+}
+
+/** Tell inotify of a sendfile, a copy_file_range or a tee from `in` to `out`
+ * that answered `rc`, which it returns: the read first, as Linux does. */
+static long copy_told(const fd_entry_t *in, const fd_entry_t *out, long rc)
+{
+    if (rc > 0) {
+        entry_told(in, IN_ACCESS);
+        entry_told(out, IN_MODIFY);
+    }
+    return rc;
+}
+
 static long splice_file(const isr_params_t *params, fd_entry_t *in, fd_entry_t *out);
 
 /**
@@ -20002,7 +20285,9 @@ long sys_splice(isr_params_t *params)
         return -EBADF;
     }
     if (pipe_is(in) && pipe_is(out)) {
-        return pipe_tee(in, out, len, nonblock || copy_nonblock(in) || copy_nonblock(out), 1);
+        return splice_told(
+            in, out,
+            pipe_tee(in, out, len, nonblock || copy_nonblock(in) || copy_nonblock(out), 1));
     }
     return splice_file(params, in, out);
 }
@@ -20141,6 +20426,7 @@ static int32_t splice_from_pipe(fd_entry_t *in, fd_entry_t *out, uintptr_t uoff_
     }
     rc = copy_from_pipe(in, out, uoff_out ? &pos : NULL, len, nonblock || copy_nonblock(in), buf);
     copy_buf_put(buf);
+    (void)splice_told(in, out, rc);
     if (rc > 0 && uoff_out && copy_off_put(uoff_out, 0, pos) != 0) {
         return -EFAULT;
     }
@@ -20165,11 +20451,13 @@ static long splice_file(const isr_params_t *params, fd_entry_t *in, fd_entry_t *
     if (in->ops == &mq_ops || out->ops == &mq_ops)
         return splice_queue(in, out, uoff_in, uoff_out, nonblock);
     if (pipe_is(in) && fuse_device_is(out)) {
-        return uoff_out ? -EINVAL : fuse_device_splice_write(in, out, len);
+        return uoff_out ? -EINVAL : splice_told(in, out, fuse_device_splice_write(in, out, len));
     }
     if (pipe_is(out) && fuse_device_is(in)) {
         return uoff_in ? -EINVAL
-                       : fuse_device_splice_read(in, out, len, nonblock || copy_nonblock(out));
+                       : splice_told(
+                             in, out,
+                             fuse_device_splice_read(in, out, len, nonblock || copy_nonblock(out)));
     }
     if (pipe_is(in)) {
         return splice_from_pipe(in, out, uoff_out, len, nonblock);
@@ -20179,7 +20467,7 @@ static long splice_file(const isr_params_t *params, fd_entry_t *in, fd_entry_t *
         if (uoff_in) {
             return rc != 0 ? rc : -EINVAL;
         }
-        return splice_socket(in, out, len, nonblock);
+        return splice_told(in, out, splice_socket(in, out, len, nonblock));
     }
     if (!pipe_is(out) || copy_regular(in) != 0) {
         return -EINVAL;
@@ -20198,6 +20486,7 @@ static long splice_file(const isr_params_t *params, fd_entry_t *in, fd_entry_t *
     }
     rc = copy_from_file(in, &pos, out, NULL, len, nonblock || copy_nonblock(out), buf);
     copy_buf_put(buf);
+    (void)splice_told(in, out, rc);
     if (rc > 0 && copy_pos_done(in, uoff_in, 0, pos) != 0) {
         return -EFAULT;
     }
@@ -20239,8 +20528,10 @@ long sys_tee(isr_params_t *params)
     if (!pipe_is(in) || !pipe_is(out)) {
         return -EINVAL;
     }
-    return pipe_tee(in, out, len,
-                    (flags & SPLICE_F_NONBLOCK) || copy_nonblock(in) || copy_nonblock(out), 0);
+    return copy_told(
+        in, out,
+        pipe_tee(in, out, len,
+                 (flags & SPLICE_F_NONBLOCK) || copy_nonblock(in) || copy_nonblock(out), 0));
 }
 
 /* The bytes vmsplice moves from a pipe through the kernel stack at a time. */
@@ -20384,8 +20675,12 @@ long sys_vmsplice(isr_params_t *params)
         return -EBADF;
     }
     nonblock = (flags & SPLICE_F_NONBLOCK) != 0;
-    return write ? vmsplice_write(e, uiov, (int)cnt, (uint32_t)wanted, nonblock)
-                 : vmsplice_read(e, uiov, (int)cnt, (uint32_t)wanted, nonblock);
+    wanted = write ? vmsplice_write(e, uiov, (int)cnt, (uint32_t)wanted, nonblock)
+                   : vmsplice_read(e, uiov, (int)cnt, (uint32_t)wanted, nonblock);
+    if (wanted > 0) {
+        entry_told(e, write ? IN_MODIFY : IN_ACCESS);
+    }
+    return wanted;
 }
 
 /**
@@ -20452,6 +20747,7 @@ static long sendfile_run(fd_entry_t *in, fd_entry_t *out, uintptr_t uoff, uint32
     rc = copy_from_file(in, &pos, out, NULL, count,
                         copy_nonblock(in) || (pipe_is(out) && copy_nonblock(out)), buf);
     copy_buf_put(buf);
+    (void)copy_told(in, out, rc);
     if (rc > 0 && copy_pos_done(in, uoff, narrow, pos) != 0) {
         return -EFAULT;
     }
@@ -20567,6 +20863,7 @@ static long copy_range(fd_entry_t *in, uintptr_t uoff_in, fd_entry_t *out, uintp
     }
     rc = copy_from_file(in, &pos_in, out, &pos_out, len, 0, buf);
     copy_buf_put(buf);
+    (void)copy_told(in, out, rc);
     if (rc > 0 && (copy_pos_done(in, uoff_in, 0, pos_in) != 0 ||
                    copy_pos_done(out, uoff_out, 0, pos_out) != 0)) {
         return -EFAULT;
@@ -21049,15 +21346,19 @@ static int fcntl_direct_ok(fd_entry_t *entry)
     return fstat_getattr(entry, &kst) == 0 && (kst.st_mode & S_IFMT) == S_IFBLK;
 }
 
-/** F_SETFL on the held descriptor `entry`: set the O_APPEND, O_NONBLOCK and
- * O_DIRECT bits of `arg` on its description, in one atomic step
- * (`fd_ofd_status_set`). 0, -EPERM for a change of O_APPEND on an
- * append-only file, which Linux's setfl refuses either way, or -EINVAL for
- * a change of O_DIRECT on a file that cannot have it (`fcntl_direct_ok`),
- * as Linux's setfl answers after that. */
-static long fcntl_setfl(fd_entry_t *entry, uintptr_t arg)
+/** F_SETFL on the held descriptor `entry`, the caller's `fd`: turn O_ASYNC on
+ * or off as `arg` has it (`fasync_set`), for an object that sends signals, and
+ * set the O_APPEND, O_NONBLOCK and O_DIRECT bits of `arg` on its description,
+ * in one atomic step (`fd_ofd_status_set`). 0, -EPERM for a change of O_APPEND
+ * on an append-only file, which Linux's setfl refuses either way, -EINVAL for a
+ * change of O_DIRECT on a file that cannot have it (`fcntl_direct_ok`), as
+ * Linux's setfl answers after that, or an error of `fasync_set`, with the
+ * other flags as they were. */
+static long fcntl_setfl(int fd, fd_entry_t *entry, uintptr_t arg)
 {
     const uint32_t bits = OFD_APPEND | OFD_NONBLOCK | OFD_DIRECT;
+    int async = (arg & OFD_ASYNC) != 0;
+    long rc;
 
     if (!entry->ofd) {
         return 0;
@@ -21067,6 +21368,12 @@ static long fcntl_setfl(fd_entry_t *entry, uintptr_t arg)
     }
     if (((arg ^ entry->ofd->status_flags) & OFD_DIRECT) && !fcntl_direct_ok(entry)) {
         return -EINVAL;
+    }
+    if (async != fasync_on(entry->ofd) && fasync_has(entry)) {
+        rc = fasync_set(entry, fd, async);
+        if (rc != 0) {
+            return rc;
+        }
     }
     fd_ofd_status_set(entry->ofd, bits, (uint32_t)arg & bits);
     return 0;
@@ -21081,6 +21388,8 @@ enum {
     F_SETFL = 4,
     F_SETOWN = 8,
     F_GETOWN = 9,
+    F_SETSIG = 10,
+    F_GETSIG = 11,
     F_SETOWN_EX = 15,
     F_GETOWN_EX = 16,
     F_DUPFD_CLOEXEC = 1030,
@@ -21122,7 +21431,7 @@ static long fcntl_getown_ex(const fd_entry_t *entry, uintptr_t arg)
     return copy_to_user((void __user *)arg, &ex, sizeof(ex)) != 0 ? -EFAULT : 0;
 }
 
-static long fcntl_cmd(fd_entry_t *entry, int cmd, uintptr_t arg);
+static long fcntl_cmd(int fd, fd_entry_t *entry, int cmd, uintptr_t arg);
 
 /**
  * fcntl64(2) on i386 and fcntl(2) on x86-64: the descriptor, the command
@@ -21153,8 +21462,9 @@ static long fcntl_cmd(fd_entry_t *entry, int cmd, uintptr_t arg);
  *
  * F_SETOWN, F_GETOWN, F_SETOWN_EX and F_GETOWN_EX set and read the owner of
  * the description (fs/fowner.h), whom SIGURG goes to when a stream socket has
- * urgent data. O_ASYNC is ignored, so no SIGIO is sent to anyone, and F_SETSIG
- * is -EINVAL.
+ * urgent data, and the signal that O_ASYNC asks for when it can be read or
+ * written (fs/fasync.h). F_SETSIG and F_GETSIG set and read which signal that
+ * is, 0 for SIGIO; a number that is no signal's is -EINVAL.
  *
  * The record locks are `fcntl_lock`'s and the seals `fcntl_seals`'s.
  * F_GETPIPE_SZ gives a pipe's capacity, which bash asks before it writes a
@@ -21190,14 +21500,15 @@ long sys_fcntl64(isr_params_t *params)
         cmd != F_GETFD && cmd != F_SETFD && cmd != F_GETFL) {
         return -EBADF;
     }
-    return fcntl_cmd(entry, cmd, arg);
+    return fcntl_cmd(fd, entry, cmd, arg);
 }
 
 /**
  * fcntl's command `cmd` with its argument `arg` on the held descriptor
- * `entry`, which `sys_fcntl64` checked, as that function describes it.
+ * `entry`, the caller's `fd`, which `sys_fcntl64` checked, as that function
+ * describes it.
  */
-static long fcntl_cmd(fd_entry_t *entry, int cmd, uintptr_t arg)
+static long fcntl_cmd(int fd, fd_entry_t *entry, int cmd, uintptr_t arg)
 {
     switch (cmd) {
     case F_GETFD:
@@ -21210,6 +21521,7 @@ static long fcntl_cmd(fd_entry_t *entry, int cmd, uintptr_t arg)
         if (entry->ofd) {
             fl |= (int)(entry->ofd->status_flags &
                         (OFD_EXCL | OFD_APPEND | OFD_NONBLOCK | OFD_SYNC | OFD_DIRECT));
+            fl |= fasync_on(entry->ofd) ? OFD_ASYNC : 0;
         }
         if (entry->flags & FD_FLAG_PATH) {
             fl |= O_PATH;
@@ -21217,7 +21529,7 @@ static long fcntl_cmd(fd_entry_t *entry, int cmd, uintptr_t arg)
         return fl;
     }
     case F_SETFL:
-        return fcntl_setfl(entry, arg);
+        return fcntl_setfl(fd, entry, arg);
     case F_SETOWN:
         return fd_own_signed(entry, (int)arg);
     case F_GETOWN:
@@ -21226,6 +21538,10 @@ static long fcntl_cmd(fd_entry_t *entry, int cmd, uintptr_t arg)
         return fcntl_setown_ex(entry, arg);
     case F_GETOWN_EX:
         return fcntl_getown_ex(entry, arg);
+    case F_SETSIG:
+        return entry->ofd ? fown_signo_set(entry->ofd, arg) : 0;
+    case F_GETSIG:
+        return entry->ofd ? fown_signo(entry->ofd) : 0;
     case F_DUPFD:
     case F_DUPFD_CLOEXEC: {
         int newfd;
@@ -21395,7 +21711,7 @@ static int32_t unlink_locked(const struct vfs_ref *parent, const char *leaf, int
             rc = vfs_removal_waits(parent->mnt, parent->node, victim.node, leaf) ? UNLINK_WAITS : 0;
         }
         if (rc == 0) {
-            rc = vfs_unlink_name(parent->mnt, parent->node, leaf, missing);
+            rc = vfs_unlink_name(parent->mnt, parent->node, leaf, missing, &victim);
         }
     }
     vfs_child_unlock(&victim);
@@ -21521,9 +21837,42 @@ struct core_file {
     uint64_t written;
 };
 
+/* The records of core files their file systems cut short: at most
+ * CORE_CUT_BURST in CORE_CUT_WINDOW ticks, Linux's ten in five seconds of
+ * `coredump_report_failure`, since any program can cause one. */
+#define CORE_CUT_WINDOW (5u * TICK_HZ)
+#define CORE_CUT_BURST  10u
+
+/**
+ * Log that the file `cf` writes took no more of the current process's core at
+ * its place, for the -errno `error`: a full disk, or the largest size the file
+ * system gives a file, 16 TiB less a page on a tmpfs. The wait status has only
+ * the core bit left out, as at RLIMIT_CORE, which the user chose and which
+ * makes no record.
+ */
+static void core_cut(const struct core_file *cf, int32_t error)
+{
+    static uint64_t window;
+    static uint32_t lines;
+    uint64_t now = tick_count();
+
+    if (now - window >= CORE_CUT_WINDOW) {
+        window = now;
+        lines = 0;
+    }
+    if (lines >= CORE_CUT_BURST) {
+        return;
+    }
+    lines++;
+    klog(KLOG_WARN, "core", "cut short: pid %d (%s): the file takes nothing at %lu KiB: error %d",
+         (int)current_proc->tgid, current_proc->comm, (unsigned long)(cf->pos / 1024u),
+         (int)-error);
+}
+
 /** The core file's writer for `core_write`: `len` bytes of `buf` at the
  * file's place, or a hole of `len` bytes for a null `buf`. Returns 0 or the
- * write's error; a short write is a full disk, -ENOSPC. Each piece takes
+ * write's error, which it logs (`core_cut`); a short write is a full disk,
+ * -ENOSPC. Each piece takes
  * the file's write lock and then its node lock (`vfs_write_lock`), as
  * write(2) does, so that it never lands between the pieces of another
  * process's write. A file a loop
@@ -21564,11 +21913,12 @@ static int32_t core_file_put(void *ctx, const void *buf, uint32_t len)
         }
         vfs_node_unlock(&file);
         vfs_write_unlock(&file);
-        if (n < 0) {
-            return n;
+        if (n >= 0 && (uint32_t)n != len) {
+            n = -ENOSPC;
         }
-        if ((uint32_t)n != len) {
-            return -ENOSPC;
+        if (n < 0) {
+            core_cut(cf, n);
+            return n;
         }
         cf->end = cf->pos + len;
         cf->written += len;
@@ -21976,7 +22326,7 @@ static int32_t rmdir_in(const struct vfs_ref *parent, const char *leaf, const ch
             rc = walk_handoff(st);
         }
         if (rc == 0) {
-            rc = vfs_rmdir(parent->mnt, parent->node, leaf);
+            rc = vfs_rmdir(parent->mnt, parent->node, leaf, &victim);
         }
         vfs_child_unlock(&victim);
         vfs_node_unlock(parent);
@@ -22627,7 +22977,7 @@ static int32_t utimes_node(struct vfs_mount *mnt, void *node, const struct utime
  * The inotify events of a change of the times `times`, which `utimes_node`
  * takes: both times are IN_ATTRIB, the access time alone IN_ACCESS and the
  * modification time alone IN_MODIFY, as `vfs_setattr_events` gives them. The
- * directory's watches are told them by the callers.
+ * callers tell them.
  */
 static uint32_t utimes_events(const struct utime_spec *times)
 {
@@ -22698,12 +23048,13 @@ static int32_t utimes_fd(fd_entry_t *entry, const struct utime_spec *times, int 
 static int32_t utimes_path(const char *path, int dir, int follow, const struct utime_spec *times)
 {
     const struct vpath *svp;
+    struct vfs_name *entry;
     struct vfs_ref ref;
     struct vfs_stamp st;
     int32_t rc;
 
 again:
-    rc = resolve_named(path, follow ? 0 : VFS_WALK_NOFOLLOW, dir, &ref);
+    rc = resolve_changed(path, follow ? 0 : VFS_WALK_NOFOLLOW, dir, &ref, &entry);
     if (rc != 0) {
         return rc;
     }
@@ -22718,7 +23069,7 @@ again:
             rc = utimes_fd(&src, times, 1);
             fd_peek_drop(&src);
         }
-        vfs_ref_release(&ref);
+        changed_release(&ref, entry);
         return rc;
     }
     rc = 0;
@@ -22731,9 +23082,9 @@ again:
         rc = utimes_node(ref.mnt, ref.node, times, &st);
     }
     if (rc == 0) {
-        attr_told(path, ref.mnt, ref.node, utimes_events(times));
+        change_told(&ref, entry, utimes_events(times));
     }
-    vfs_ref_release(&ref);
+    changed_release(&ref, entry);
     if (rc == CALL_AGAIN) {
         goto again;
     }
@@ -24304,22 +24655,28 @@ static long getdents_fill(struct open_file *ofd, char *buf, uint32_t count, int 
  * offset on, and moves the offset past each. A record's `d_type` is the type
  * the file system gives the entry, DT_UNKNOWN where it gives none, and never
  * DT_REG for anything but a regular file. Returns the bytes written, 0 only
- * at the end of the directory, or a negative errno: -EFAULT for a NULL or
- * bad buffer of a nonzero size; -EBADF for a descriptor that is not open or
- * is an O_PATH one; -ENOTDIR for one that is no directory; -EINVAL when the
- * first record does not fit, as for a size of 0 before the end; -EIO before
- * the root file system is mounted; or, with nothing written, the file
- * system's error. A size of 0 checks no buffer, as on Linux.
+ * at the end of the directory, or a negative errno: -EBADF for a descriptor
+ * that is not open or is an O_PATH one; -ENOTDIR for one that is no directory;
+ * -EINVAL when the first record does not fit, as for a size of 0 before the
+ * end; -EFAULT when the memory of the first record cannot be written; -EIO
+ * before the root file system is mounted; or, with nothing written, the file
+ * system's error.
  *
  * Records are built in kernel memory and copied out, those of a mounted
- * directory in batches (`getdents_fill`), and the whole buffer is checked and
- * faulted in first, so a copy part way through does not meet an unmapped page.
- * A directory of /dev, /proc or /sys lists from the process table and the
- * device registry (`synth_getdents`).
+ * directory in batches (`getdents_fill`). The buffer is judged by those copies
+ * alone, as Linux's filldir64 judges it (fs/readdir.c): the records before
+ * memory that cannot be written are returned, and at the end of the directory
+ * the buffer is not looked at. A directory of /dev, /proc or /sys lists from
+ * the process table and the device registry (`synth_getdents`).
  *
  * Any other directory is read under the description's lock through its type's
  * `readdir`, whose cursor is the type's own. An offset past 0xFFFFFFFF lies
  * past the directory's end (`dir_past_end`).
+ *
+ * inotify hears of each read of a mounted directory as IN_ACCESS, one that
+ * finds the end, a record that does not fit or memory it cannot write among
+ * them, since Linux's `iterate_dir` tells it whatever `iterate_shared`
+ * answered, but not of one of a removed directory, which it refuses before.
  *
  * The offset takes the cursor only with the records copied, so an entry that
  * does not fit is read again by the next call. A cursor is not a count of
@@ -24335,11 +24692,6 @@ static long getdents(int fd_num, char *buf, uint32_t count, int format)
     if (!current_proc) {
         return -EFAULT;
     }
-    if (format == DIRENT_NATIVE && count > 0 &&
-        (!buf || !user_buffer_ok((uintptr_t)buf, count, 1))) {
-        return -EFAULT;
-    }
-
     entry = fd_get(current_proc->fds, fd_num);
     if (!entry || (entry->flags & FD_FLAG_PATH)) {
         return -EBADF;
@@ -24376,6 +24728,9 @@ static long getdents(int fd_num, char *buf, uint32_t count, int format)
         fd_ofd_lock(ofd);
         n = getdents_fill(ofd, buf, count, format);
         fd_ofd_unlock(ofd);
+        if (n != -ENOENT && n != -EIO) {
+            desc_told(ofd, IN_ACCESS);
+        }
         return n;
     }
 }

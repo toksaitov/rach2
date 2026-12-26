@@ -43,6 +43,10 @@
  * one with a mount below it. Below a mount unmounted with MNT_DETACH, and
  * outside the caller's root, getcwd(2) puts "(unreachable)" before the path,
  * which the C library answers with ENOENT, and the links give the path alone.
+ * The path outside the root is the one from the top of the mounts, which is
+ * longer than the probe's own when its root was entered by chroot, as a
+ * native run's is: it ends with the probe's path of the directory, and
+ * leads to the directory from the top.
  *
  * Prints "PROCLINKMUSL OK" on success and "PROCLINKMUSL FAIL (detail)"
  * otherwise. Uids 1000 and 1001 are the NEW of each when a native run gives
@@ -69,6 +73,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -229,7 +234,7 @@ static int through(int d)
  * reads `want`. */
 static int reads(int dir, const char *path, const char *want)
 {
-    char target[256];
+    char target[PATH_MAX];
     ssize_t n = readlinkat(dir, path, target, sizeof(target));
 
     return n == (ssize_t)strlen(want) && memcmp(target, want, (size_t)n) == 0;
@@ -1056,18 +1061,29 @@ static int cwd_said(int fd, const char *want)
     return cwd_is(want) && reads(AT_FDCWD, "/proc/self/cwd", want) && link_is(fd, want);
 }
 
+/** Whether getcwd(2) gives "(unreachable)" and a path, which goes into `path`
+ * of PATH_MAX bytes, and the C library's getcwd ENOENT. */
+static int cwd_marked(char *path)
+{
+    static const char mark[] = "(unreachable)";
+    size_t len = sizeof(mark) - 1;
+    char raw[PATH_MAX];
+    long n = syscall(SYS_getcwd, raw, sizeof(raw));
+
+    if (n <= (long)len || n != (long)strlen(raw) + 1 || strncmp(raw, mark, len) != 0) {
+        return 0;
+    }
+    strcpy(path, raw + len);
+    return getcwd(raw, sizeof(raw)) == NULL && errno == ENOENT;
+}
+
 /** Whether getcwd(2) gives "(unreachable)" and `want`, and the C library's
  * getcwd ENOENT. */
 static int cwd_unreachable(const char *want)
 {
-    char raw[128], path[128];
-    long n = syscall(SYS_getcwd, raw, sizeof(raw));
+    char path[PATH_MAX];
 
-    snprintf(path, sizeof(path), "(unreachable)%s", want);
-    if (n != (long)strlen(path) + 1 || strcmp(raw, path) != 0) {
-        return 0;
-    }
-    return getcwd(raw, sizeof(raw)) == NULL && errno == ENOENT;
+    return cwd_marked(path) && strcmp(path, want) == 0;
 }
 
 /**
@@ -1112,12 +1128,39 @@ static int cwd_renamed(void)
     return 0;
 }
 
+/** Whether `path` ends with `end`. */
+static int ends_with(const char *path, const char *end)
+{
+    size_t len = strlen(path), tail = strlen(end);
+
+    return len >= tail && strcmp(path + len - tail, end) == 0;
+}
+
+/** Whether the absolute `path`, followed from the top of the mounts, leads to
+ * the directory open as `dir`. The working directory, outside the root, climbs
+ * to that top, since ".." stops only there and at the root. */
+static int leads_from_top(const char *path, int dir)
+{
+    struct stat want, got;
+    int up;
+
+    for (up = 0; !same_file(".", ".."); up++) {
+        if (up == PATH_MAX || chdir("..") != 0) {
+            return 0;
+        }
+    }
+    return path[0] == '/' && fstat(dir, &want) == 0 && stat(path + 1, &got) == 0 &&
+           got.st_dev == want.st_dev && got.st_ino == want.st_ino;
+}
+
 /** Check in a child the path of a working directory outside the root that
  * chroot gave it, entered through a descriptor opened before: the path from
- * the root above it, marked by getcwd(2) and plain in the link. Returns 0, or
- * 1 after printing the failure. */
+ * the top of the mounts, marked by getcwd(2) and plain in the link, which
+ * ends with the probe's own path of the directory and leads to it. Returns 0,
+ * or 1 after printing the failure. */
 static int cwd_outside(void)
 {
+    char path[PATH_MAX];
     pid_t pid;
     int self, out, st;
 
@@ -1131,10 +1174,13 @@ static int cwd_outside(void)
         if (self < 0 || out < 0 || chroot(TOP "/r") != 0 || fchdir(out) != 0) {
             _exit(2);
         }
-        if (!cwd_unreachable(TOP "/a3")) {
+        if (!cwd_marked(path) || !ends_with(path, TOP "/a3")) {
             _exit(3);
         }
-        _exit(reads(self, "cwd", TOP "/a3") ? 0 : 4);
+        if (!reads(self, "cwd", path)) {
+            _exit(4);
+        }
+        _exit(leads_from_top(path, out) ? 0 : 5);
     }
     st = pid < 0 ? -1 : child_status(pid);
     if (st != 0) {

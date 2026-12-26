@@ -54,7 +54,7 @@ struct fown;
  * and when `smp_service` gives it up at a request whose sender waits for
  * it; another processor reads it to choose whom a shootdown interrupts
  * (proc/smp.c). Another processor writes only the requests and, by
- * compare-and-exchange, `idle_poll`.
+ * compare-and-exchange, `tlb_asked` and `idle_poll`.
  */
 struct percpu {
     struct process *current;               /* the process this processor runs */
@@ -76,6 +76,8 @@ struct percpu {
     volatile unsigned int tlb_request;     /* drop the translations from `tlb_page` */
     volatile uintptr_t tlb_page;           /* a user page, or CPU_TLB_ALL */
     volatile uintptr_t tlb_end;            /* the end of the pages from `tlb_page` */
+    volatile unsigned int tlb_asked;       /* drops of every translation asked of it, counted */
+    volatile unsigned int tlb_done;        /* the last of those it has answered */
     volatile unsigned int stop_request;    /* stop for good */
     volatile unsigned int barrier_request; /* pass a barrier: SMP_BARRIER_ */
     volatile unsigned int stopped;         /* it took the stop: no more writes */

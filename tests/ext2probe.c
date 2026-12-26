@@ -677,19 +677,30 @@ static void cost_rows(void)
 #define NAMES_CHILDREN 4   /* processes that walk together */
 
 /* The name cache's counts of /proc/stat: lookups it answered, and those it
- * passed to ext2, each a read of a directory. */
+ * passed to a file system, on ext2 each a read of a directory. */
 struct name_counts {
     unsigned hits;
     unsigned misses;
 };
 
-/** The name cache's counts now. */
+/**
+ * The name cache's counts now, read from the start of one descriptor that
+ * stays open, which makes the text again and looks no name up. An open of
+ * /proc/stat for each reading would count itself: the cache asks for the
+ * name again once a table of /proc, /sys or /dev has changed, as while the
+ * drivers of a machine that has just booted add their devices.
+ */
 static struct name_counts name_counts(void)
 {
     static char text[8192];
+    static int fd = -1;
     struct name_counts counts;
-    int n = read_all("/proc/stat", text, sizeof(text) - 1);
+    int n;
 
+    if (fd < 0) {
+        fd = syscall3(SYS_OPEN, (long)"/proc/stat", O_RDONLY, 0);
+    }
+    n = fd < 0 ? fd : probe_pread(fd, text, sizeof(text) - 1, 0);
     if (n <= 0 || n == (int)sizeof(text) - 1) {
         fail("reading /proc/stat");
     }

@@ -15,14 +15,16 @@
  * host-deps: rach2/sys/fs/ext2_check.c rach2/sys/fs/ext2_dir.c
  * host-deps: rach2/sys/fs/ext2_file.c rach2/sys/fs/ext2_acl.c
  * host-deps: rach2/sys/fs/ext2_fresh.c
+ * host-deps: rach2/sys/fs/ext2_seek.c
  * host-deps: rach2/sys/fs/ext2_admit.c rach2/sys/fs/ext2_inode.c
  * host-deps: rach2/sys/fs/ext2_map.c rach2/sys/fs/ext2_meta.c
  * host-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
  * host-deps: rach2/sys/fs/ext2_path.c rach2/sys/fs/ext2_super.c
  * host-deps: rach2/sys/fs/ext2_journal.c rach2/sys/fs/jbd2_recover.c
- * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_none.c
+ * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_one.c
  * host-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
  * host-deps: rach2/sys/fs/ext2_tx.c rach2/sys/fs/ext2_orphan.c
+ * host-deps: rach2/sys/fs/ext2_refused.c
  * host-deps: rach2/sys/fs/crc32c.c
  * host-deps: rach2/sys/fs/jbd2_tx.c rach2/sys/fs/jbd2_revoke.c
  * host-deps: tests/host/compat/jbd2_commit_none.c
@@ -43,6 +45,7 @@
  * host-deps: tests/host/compat/ids_root.c tests/host/compat/walkseq_host.c
  * host-deps: tests/host/compat/psi_none.c tests/host/compat/overlay_none.c
  * host-deps: tests/host/compat/filemap_none.c tests/host/compat/writes_none.c
+ * host-deps: tests/host/compat/filecache_none.c
  * host-first: its interruption matrices run for minutes
  *
  * The volumes are made here from a staged tree by the host's mke2fs with the
@@ -341,7 +344,7 @@ int wq_wait_event(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 }
 
 /* The bytes of a user buffer a row has made absent, [gone_from, gone_to),
-   at which a copy ends until `vm_prefault_range` brings them in, and the
+   at which a copy ends until `vm_prefault_part` brings them in, and the
    prefaults asked for. Empty, every buffer is present. `buffer_faults`
    counts the copies that asked for a fault, which the driver's locks
    forbid. */
@@ -384,7 +387,7 @@ size_t copy_from_buffer(void *dst, const void *src, size_t n, int fault)
 
 /** Count the prefault and bring the absent bytes in when the range meets
  * them; always 1. */
-int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
+int vm_prefault_part(uintptr_t addr, uintptr_t len, int write)
 {
     (void)write;
     prefaults++;
@@ -434,12 +437,16 @@ void vfs_wb_err_set(struct vfs_mount *m, int rc)
     wb_err_last = rc;
 }
 
-/** Nothing: only a file with fresh blocks has it called, on ext4. */
+/* The last file whose own error was set, and the error. */
+static uint64_t ino_err_of;
+static int ino_err_last;
+
+/** Keep the error of a file whose data the disk refused. */
 void vfs_ino_err_set(struct vfs_mount *m, uint64_t ino, int rc)
 {
     (void)m;
-    (void)ino;
-    (void)rc;
+    ino_err_of = ino;
+    ino_err_last = rc;
 }
 
 /* The times the driver told the VFS of a file the medium may lack
@@ -447,9 +454,10 @@ void vfs_ino_err_set(struct vfs_mount *m, uint64_t ino, int rc)
 static int given_told;
 
 /** Count a file given to the volume, for which a removal on another waits. */
-void vfs_given(struct vfs_mount *m)
+void vfs_given(struct vfs_mount *m, uint64_t ino)
 {
     (void)m;
+    (void)ino;
     given_told++;
 }
 
@@ -506,6 +514,8 @@ void vfs_ino_forget(struct vfs_mount *mnt, uint64_t ino)
  * unlinked file (`lifecycle_record_row`), and the calls that let it go. */
 static void *evict_node, *evict_handle;
 static int evict_calls;
+/* What another holder does, once, behind a look that finds no record. */
+static void (*evict_rival)(void);
 
 /** Let the record's writer go, as filemap.c's `filemap_evict_unlinked`
  * does at the put that leaves only its two holds: its handle released and
@@ -513,9 +523,14 @@ static int evict_calls;
 void filemap_evict_unlinked(struct vfs_mount *mnt, uint64_t ino, void *node)
 {
     void *handle = evict_handle;
+    void (*rival)(void) = evict_rival;
 
     (void)ino;
     if (node != evict_node || !handle) {
+        evict_rival = 0;
+        if (rival) {
+            rival();
+        }
         return;
     }
     evict_calls++;
@@ -588,6 +603,7 @@ void sched_service_point(void)
 
 /* A refusal row gives the heap pages back at the first reclaim. */
 extern long kheap_host_pages_left;
+extern long kheap_host_fail_in; /* the block that fails, from 1 */
 static int pressure_grant, pressure_reclaims, pressure_kill;
 
 /** The pressure row's reclaim makes the next allocation possible, or with
@@ -884,7 +900,8 @@ void rtc_realtime(int64_t *seconds, int64_t *nanoseconds)
     *nanoseconds = clock_nanos;
 }
 
-static block_device_t dev = {512, 0, BLOCK_FAULT_SAFE, 0, 0, 0, img_read, img_write, 0, 0, 0};
+static block_device_t dev = {
+    .sector_size = 512, .flags = BLOCK_FAULT_SAFE, .read = img_read, .write = img_write};
 
 /** Call the device's read or write. */
 int block_request(block_device_t *device, int write, uint64_t lba, uint32_t count, void *data)
@@ -1396,6 +1413,14 @@ static void against_reader(const char *img)
     "sparse_super,large_file,filetype,^dir_index,resize_inode,^ext_attr,^has_journal," \
     "^extent,^64bit,^flex_bg,^metadata_csum,^huge_file,^dir_nlink,extra_isize"
 
+/* PROFILE with a journal, and with the main features of `mke2fs -t ext4`. */
+#define PROFILE_EXT3                                                                  \
+    "sparse_super,large_file,filetype,^dir_index,resize_inode,^ext_attr,has_journal," \
+    "^extent,^64bit,^flex_bg,^metadata_csum,^huge_file,^dir_nlink,^extra_isize"
+#define PROFILE_EXT4                                                                \
+    "sparse_super,large_file,filetype,dir_index,resize_inode,ext_attr,has_journal," \
+    "extent,64bit,flex_bg,metadata_csum,huge_file,dir_nlink,extra_isize"
+
 /**
  * Stage the tree in the fixture directory: files, links, a sparse file and a
  * directory of 300 entries; and, in a tree of its own, a sparse file of
@@ -1626,8 +1651,8 @@ static void read_rows(const char *img, uint64_t bytes, const char *what, int on_
 
 /**
  * Read the 1 KiB volume: a byte through each pointer level and a hole. The
- * volume is written as a mount with `sync` is, since a buffer has several of
- * its blocks and the cache could keep no order between them.
+ * mount writes back, as one of 4 KiB blocks does, with a buffer of the cache
+ * for each block, so that the cache can keep an order between them.
  */
 static void levels_rows(const char *img, uint64_t bytes)
 {
@@ -1636,11 +1661,12 @@ static void levels_rows(const char *img, uint64_t bytes)
 
     use_image(img, bytes);
     check(mount_image() == 0, "the 1 KiB volume mounts");
-    check((mnt.flags & VFS_MS_RDONLY) == 0 && ext2_em_strict(mnt.priv),
-          "and is written in the strict way");
     if (!mnt.root) {
         return;
     }
+    check((mnt.flags & VFS_MS_RDONLY) == 0 && !ext2_em_strict(mnt.priv) &&
+              ((struct ext2_mount *)mnt.priv)->cache_bytes == 1024,
+          "and writes back, in buffers of a block each");
     n = walk("/levels", &err);
     if (n) {
         unsigned char b[1];
@@ -2113,14 +2139,17 @@ static int mount_rw(void)
 }
 
 /**
- * Unmount as the VFS does: prepare the unmount, sync the cache, then drop
- * the root and unmount. Returns the first error of the prepare or the sync.
+ * Unmount as the VFS does: forget the names, prepare the unmount, sync the
+ * cache, then drop the root and unmount. Returns the first error of the prepare
+ * or the sync. A name kept would hold a node that the unmount frees, and every
+ * mount of the test has the one record.
  */
 static int unmount_rw(void)
 {
     int rc = 0;
 
     if (mnt.root) {
+        dcache_forget_mount(&mnt);
         rc = OPS->prepare_unmount(&mnt);
         if (rc == 0) {
             rc = bcache_sync(&dev);
@@ -2148,10 +2177,11 @@ static void *make_file(void *dir, const char *name, int *rc)
 }
 
 /**
- * Write `len` bytes at `off` through a description opened for writing.
- * Returns 0, a negative errno, or -1 for a short write.
+ * Write `len` bytes at `off` of `node` through a handle of its own; the count
+ * that went in, less than `len` when the volume had no room for the rest, or a
+ * negative errno.
  */
-static int write_at(void *node, const void *buf, uint32_t len, uint64_t off)
+static int32_t write_some(void *node, const void *buf, uint32_t len, uint64_t off)
 {
     void *h;
     int32_t got;
@@ -2162,6 +2192,17 @@ static int write_at(void *node, const void *buf, uint32_t len, uint64_t off)
     }
     got = OPS->write(&mnt, h, buf, len, off);
     OPS->release(&mnt, h);
+    return got;
+}
+
+/**
+ * Write `len` bytes at `off` through a description opened for writing.
+ * Returns 0, a negative errno, or -1 for a short write.
+ */
+static int write_at(void *node, const void *buf, uint32_t len, uint64_t off)
+{
+    int32_t got = write_some(node, buf, len, off);
+
     return got < 0 ? got : (got == (int32_t)len ? 0 : -1);
 }
 
@@ -3708,17 +3749,18 @@ static void default_mount_row(void)
 }
 
 /** Whether the last captured write of the superblock's block, on a volume of
- * 16 MiB and in a buffer of 4 KiB, has the valid bit as `valid` and is
+ * 16 MiB and `block` bytes to a block, has the valid bit as `valid` and is
  * followed by a flush, with none of the captured writes after it. */
-static int state_flushed(int valid)
+static int state_flushed(int block, int valid)
 {
     int at = last_write_of(0);
     const unsigned char *sb;
 
-    if (at < 0 || at != wlog_n - 1 || wlog_lba[at] != 0 || !wlog_data[at] || wlog_overflow) {
+    if (at < 0 || at != wlog_n - 1 || wlog_lba[at] != (uint64_t)(1024 / block) * 2 ||
+        !wlog_data[at] || wlog_overflow) {
         return 0;
     }
-    sb = wlog_data[at] + 1024;
+    sb = wlog_data[at] + 1024 % block;
     return (sb[58] & 1) == valid && flush_n > 0 && flush_log[flush_n - 1] == wlog_n;
 }
 
@@ -3727,29 +3769,27 @@ static int state_flushed(int valid)
  * its own cache and is not write-through, as a USB stick: the valid bit is off
  * the medium before the mount takes its first change, so that a stick pulled
  * after one is checked at its next mount, and the bit set again at the unmount
- * is on it when the unmount's first step returns. On a volume of 4 KiB blocks
- * with `sync` and on one of 1 KiB blocks, which is strict without it.
+ * is on it when the unmount's first step returns. On volumes of 4 KiB and of
+ * 1 KiB blocks.
  */
 static void strict_state_row(void)
 {
-    static const struct {
-        int block;
-        uint32_t flags;
-    } vols[] = {{4096, VFS_MS_SYNCHRONOUS}, {1024, 0}};
+    static const int blocks[] = {4096, 1024};
     unsigned i;
     int rc;
 
-    for (i = 0; i < sizeof(vols) / sizeof(vols[0]); i++) {
-        wbytes = build_image(wimg, vols[i].block, 128, PROFILE, 16, "tree");
+    for (i = 0; i < sizeof(blocks) / sizeof(blocks[0]); i++) {
+        wbytes = build_image(wimg, blocks[i], 128, PROFILE, 16, "tree");
         use_image(wimg, wbytes);
         wlog_reset();
         wlog_capture = 1;
-        rc = mount_flags(vols[i].flags);
+        rc = mount_flags(VFS_MS_SYNCHRONOUS);
         check(rc == 0 && ext2_em_strict(mnt.priv), "the strict volume mounts");
         if (rc == 0) {
-            check(state_flushed(0), "the cleared valid bit is flushed before the mount returns");
+            check(state_flushed(blocks[i], 0),
+                  "the cleared valid bit is flushed before the mount returns");
             wlog_reset();
-            check(OPS->prepare_unmount(&mnt) == 0 && state_flushed(1),
+            check(OPS->prepare_unmount(&mnt) == 0 && state_flushed(blocks[i], 1),
                   "and the bit set at the unmount is flushed when its first step returns");
         }
         wlog_capture = 0;
@@ -4411,7 +4451,7 @@ static void cache_partial_row(void)
     check(ext2_fixture_debugfs(wimg, cmd, 1, 0), "debugfs writes the file on the 1 KiB volume");
     check(debugfs_numbers("stat /partial-cache", "(IND):", ind, 1) == 1,
           "debugfs names the file's indirect block");
-    partial_pointer = (ind[0] << 10) / BCACHE_BLOCK_BYTES;
+    partial_pointer = ind[0];
     use_image(wimg, wbytes);
     check(mount_image() == 0, "the partial-page cache volume mounts");
     node = walk("/partial-cache", &rc);
@@ -4983,6 +5023,7 @@ static void overlap_punch_row(void)
 #include "ext2_batch_lifecycle.h"
 #include "ext2_node_rows.h"
 #include "ext2_lock_rows.h"
+#include "work_one.h"
 #include "ext2_fsync_rows.h"
 #include "ext2_order_rows.h"
 #include "ext2_pair_rows.h"
@@ -5099,14 +5140,17 @@ static void reserve_run_row(void)
     check(unmount_rw() == 0, "and that mount unmounts cleanly");
 }
 
+/* More pages than a remount takes to read the volume again, and fewer than that
+ * and a batch. */
+#define REMOUNT_PAGES 64
+
 /**
  * A remount writable whose batch the heap refuses a page of waits for
  * reclaim and asks again (`ext2_writeback_init`). One whose caller is ended
  * in that wait fails with `ENOMEM` and keeps the mount read-only; the next
  * remount, whose reclaim gives the pages back, sets the whole batch up, and
- * a file written through it leaves a clean volume. The heap gives one page
- * and refuses the second each time, so that the failed remount has taken
- * part of a batch.
+ * a file written through it leaves a clean volume. The heap gives REMOUNT_PAGES
+ * each time, which the second reading of the volume and part of a batch take.
  */
 static void remount_nomem_row(void)
 {
@@ -5116,7 +5160,7 @@ static void remount_nomem_row(void)
     wbytes = build_image(wimg, 4096, 128, PROFILE, 16, "tree");
     use_image(wimg, wbytes);
     check(mount_ro() == 0, "the remount volume mounts read-only");
-    kheap_host_pages_left = 1;
+    kheap_host_pages_left = REMOUNT_PAGES;
     pressure_kill = 1;
     rc = OPS->remount(&mnt, rw_flags, NULL);
     pressure_kill = 0;
@@ -5125,7 +5169,7 @@ static void remount_nomem_row(void)
     check(rc == -ENOMEM, "a remount writable ended in its wait for a batch's pages is ENOMEM");
     check(make_file(mnt.root, "refused", &rc) == 0 && rc == -EROFS,
           "and the mount stays read-only");
-    kheap_host_pages_left = 1;
+    kheap_host_pages_left = REMOUNT_PAGES;
     pressure_grant = 1;
     pressure_reclaims = 0;
     rc = OPS->remount(&mnt, rw_flags, NULL);
@@ -5142,14 +5186,71 @@ static void remount_nomem_row(void)
     check(unmount_rw() == 0 && e2fsck_clean(wimg), "and the volume unmounts clean");
 }
 
+/** Mount the volume made with `features`, by the type `type` and with
+ * `flags`, once for each page of the heap that the mount takes, up to
+ * `most`, and once for each of its blocks, which the heap refuses that once:
+ * each time the mount asks again after one reclaim (`ext2_mount_again`) and
+ * succeeds. The block that is refused first is the mount's own record, which
+ * fails it with `ENOMEM`. */
+static void mount_memory_rows(const struct vfs_type *type, int inode, const char *features,
+                              uint32_t flags, long most)
+{
+    long k, pages = 0, blocks = 0;
+    int rc, hit = 1;
+
+    wbytes = build_image(wimg, 4096, inode, features, 16, "tree");
+    mounted_as = type;
+    for (k = 0; hit && k < most; k++) {
+        use_image(wimg, wbytes);
+        kheap_host_pages_left = k;
+        pressure_grant = 1;
+        pressure_reclaims = 0;
+        rc = mount_flags(flags);
+        pressure_grant = 0;
+        kheap_host_pages_left = -1;
+        hit = pressure_reclaims != 0;
+        pages += hit;
+        check(rc == 0 && pressure_reclaims <= 1, "a mount has its refused page after one reclaim");
+        if (rc == 0) {
+            unmount_image();
+        }
+    }
+    check(pages >= 3, "a mount takes three pages or more for the map of its own blocks");
+    for (k = 1, hit = 1; hit; k++) {
+        use_image(wimg, wbytes);
+        kheap_host_fail_in = k;
+        rc = mount_flags(flags);
+        hit = kheap_host_fail_in == 0;
+        kheap_host_fail_in = 0;
+        blocks += hit;
+        check(rc == (k == 1 ? -ENOMEM : 0), "a mount asks again for a refused block");
+        if (rc == 0) {
+            unmount_image();
+        }
+    }
+    mounted_as = &vfs_ext2_type;
+    check(blocks >= 4, "the record, a block of descriptors, their table and a page of it");
+}
+
+/** A mount as each type, to read, and one of ext2 to write, whose memory the
+ * heap refuses once. */
+static void mount_nomem_rows(void)
+{
+    mount_memory_rows(&vfs_ext2_type, 128, PROFILE, VFS_MS_RDONLY, 64);
+    mount_memory_rows(&vfs_ext2_type, 128, PROFILE, 0, 8);
+    mount_memory_rows(&vfs_ext3_type, 128, PROFILE_EXT3, VFS_MS_RDONLY, 64);
+    mount_memory_rows(&vfs_ext4_type, 256, PROFILE_EXT4, VFS_MS_RDONLY, 64);
+}
+
 /**
  * The write batch's rows: the rows of ext2_batch_cases.h and
  * ext2_batch_lifecycle.h, `batch_rows_under` and the cross-call order rows
  * at 16 and 512 buffers, from blocks 11, 1035 and 2059, then the default
  * mount, an rmdir of a held directory, a remount, a remount the heap cannot
- * give a batch, the failed drain and flush rows, the unlocked sync, and on a
- * mount that writes back a batch kept across namespace calls, a drain past
- * dirty victims and two interleaved truncates.
+ * give a batch, mounts it refuses each page and each block once, the failed
+ * drain and flush rows, the unlocked sync, and on a mount that writes back a
+ * batch kept across namespace calls, a drain past dirty victims and two
+ * interleaved truncates.
  */
 static void batch_rows(void)
 {
@@ -5185,6 +5286,7 @@ static void batch_rows(void)
     remount_row();
     reused_ino_row();
     remount_nomem_row();
+    mount_nomem_rows();
     batch_error_row();
     for (barrier = 1; barrier <= 5; barrier++) {
         batch_flush_error_row(barrier, 0);
@@ -7168,19 +7270,16 @@ static int fill_volume(void)
     int rc;
     void *n = make_file(mnt.root, "fill", &rc);
     uint64_t off = 0;
+    int32_t got;
 
     if (!n) {
         return rc;
     }
-    for (;;) {
-        rc = write_at(n, pattern, 4096, off);
-        if (rc != 0) {
-            break;
-        }
-        off += 4096;
+    while ((got = write_some(n, pattern, 4096, off)) > 0) {
+        off += (uint32_t)got;
     }
     OPS->put(&mnt, n);
-    return rc == -ENOSPC ? 0 : rc;
+    return got == -ENOSPC ? 0 : (got == 0 ? -1 : got);
 }
 
 /** Make a tree volume with its state 0, not valid, and `script` applied. */
@@ -9867,8 +9966,15 @@ int inotify_mount_watched(const struct vfs_mount *mnt)
     return 0;
 }
 
+/** Do nothing: no row watches a file that is removed. */
+void inotify_gone(struct vfs_mount *mnt, uint64_t ino)
+{
+    (void)mnt;
+    (void)ino;
+}
+
 /** No row's description has an event a watch wants. */
-int inotify_desc_wanted(const struct open_file *ofd, uint32_t mask)
+int inotify_desc_wanted(struct open_file *ofd, uint32_t mask)
 {
     (void)ofd;
     (void)mask;
@@ -11085,6 +11191,51 @@ static void drained_record_row(void)
     check(unmount_rw() == 0 && e2fsck_clean(wimg), "and the volume is clean");
 }
 
+/**
+ * A put of a removed file that three hold, which finds no record of its
+ * mappings, while one of the other two maps the file, with a store that no
+ * write-back can put on the volume, and both go: the count is three again when
+ * the put lowers it, and it must look for the record once more, or the file
+ * keeps its block and its inode until the flusher's next pass.
+ */
+static void asked_record_row(void)
+{
+    struct vfs_statfs before, after;
+    unsigned char data[4096];
+    int rc;
+
+    wbytes = build_image(wimg, 4096, 128, PROFILE, 16, "tree");
+    use_image(wimg, wbytes);
+    stop_after = -1;
+    evict_handle = 0;
+    memset(data, 0x3C, sizeof(data));
+    drained =
+        mount_rw() == 0 && OPS->statfs(&mnt, &before) == 0 ? make_file(mnt.root, "asked", &rc) : 0;
+    if (!drained || write_at(drained, data, sizeof(data), 0) != 0) {
+        check(0, "the asked record's file is made and written");
+        unmount_image();
+        return;
+    }
+    OPS->hold(&mnt, drained);
+    OPS->hold(&mnt, drained);
+    check(OPS->unlink(&mnt, mnt.root, "asked") == 0 && (drained->refs & EXT2_REF_HOLDS) == 3,
+          "a removed file has three holders and no record");
+    evict_node = 0;
+    evict_calls = 0;
+    evict_rival = raced_map;
+    OPS->put(&mnt, drained);
+    check(
+        !evict_rival && raced_rc == 0,
+        "the file is mapped, and the others go, between the put's look for a record and its step");
+    check(evict_calls == 1 && !evict_handle, "and the put looks again and lets the record go");
+    evict_rival = 0;
+    raced_record_end();
+    check(OPS->statfs(&mnt, &after) == 0 && after.bfree == before.bfree &&
+              after.ffree == before.ffree,
+          "so that the file's block and its inode are free at once");
+    check(unmount_rw() == 0 && e2fsck_clean(wimg), "and the volume is clean");
+}
+
 /** The rows of a put whose count another holder changed and put back between
  * the put's look and its step, and of the puts that must look for the record
  * of a removed file's mappings after others went. */
@@ -11094,6 +11245,7 @@ static void raced_put_rows(void)
     raced_closed_row();
     reaped_record_row();
     drained_record_row();
+    asked_record_row();
 }
 
 /**
@@ -11894,6 +12046,7 @@ static void time_rows(void)
 #include "ext2_newname_rows.h"
 #include "ext2_keptname_rows.h"
 #include "ext2_refused_rows.h"
+#include "ext2_again_rows.h"
 #include "ext2_dir_hint_rows.h"
 #include "ext2_dir_room_rows.h"
 #include "ext2_dir_share_rows.h"
@@ -11952,6 +12105,7 @@ static const struct {
     {"--kept-names-only", kept_rows},
     {"--lost-names-only", kept_lost_rows},
     {"--refused-names-only", refused_rows},
+    {"--again-only", again_rows},
 };
 
 /* The rows that walk a stop after each write, which run the longest: about
@@ -12124,6 +12278,7 @@ int main(int argc, char **argv)
     newname_rows();
     kept_rows();
     refused_rows();
+    again_rows();
     long_finish(pids);
 
 finish:

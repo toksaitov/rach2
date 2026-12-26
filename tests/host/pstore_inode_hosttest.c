@@ -1,14 +1,17 @@
-/* Check the inode size and saved record of a pstore file after truncation.
+/* Check the inode size and saved record of a pstore file after truncation, and
+ * that a removed file's watches end with its last hold.
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c rach2/sys/lib/kstd.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
  * host-deps: tests/host/compat/mutex_none.c tests/host/compat/rcu_none.c
- * host-deps: tests/host/compat/kirq_none.c
+ * host-deps: tests/host/compat/kirq_none.c tests/host/compat/inotify_count.c
  */
 static void pstore_start(void);
 #include "pstore/inode.c"
 
 extern int printf(const char *, ...);
+extern unsigned int host_watch_ends; /* the counts of compat/inotify_count.c */
+extern uint64_t host_watch_ended;
 static int64_t clock_sec = 12;
 
 static struct vfs_mount shared;
@@ -91,6 +94,22 @@ static int mount_options(void)
     return ok;
 }
 
+/** Whether the watches of a file end with the second of its two holds, by its
+ * number. */
+static int watches_end(void)
+{
+    struct pstore_file *f = kzalloc(sizeof(*f));
+
+    f->ino = 7;
+    f->refs = 2;
+    ps_put(&shared, f);
+    if (host_watch_ends != 0) {
+        return 0;
+    }
+    ps_put(&shared, f);
+    return host_watch_ends == 1 && host_watch_ended == 7;
+}
+
 /** Resize the inode by path and by descriptor and read the saved bytes. */
 int main(void)
 {
@@ -112,7 +131,7 @@ int main(void)
     ok = ok && ps_getattr(NULL, &f, &st) == 0 && st.size == 0 && st.mtime_sec == 12 &&
          st.ctime_sec == 12 && ps_read(NULL, &f, result, sizeof(result), 0) == 3 &&
          __builtin_memcmp(result, "log", 3) == 0;
-    ok = ok && mount_options();
+    ok = ok && mount_options() && watches_end();
     printf("pstore-inode: result: %s\n", ok ? "pass" : "fail");
     return !ok;
 }

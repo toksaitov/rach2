@@ -96,10 +96,11 @@ int fuse_wb_sync(struct fuse_file *f)
 }
 
 /** The handle a write-back of `n` goes through: `f` when it may write, or
- * else the first of the node's writers, or NULL when none is open. */
+ * else the first of the node's writers, or NULL when none is open or a WRITE
+ * would reach another file (`stale`). */
 static struct fuse_file *wb_writer(struct fuse_node *n, struct fuse_file *f)
 {
-    return f && (f->flags & FUSE_O_ACCMODE) ? f : n->writers;
+    return n->stale ? NULL : f && (f->flags & FUSE_O_ACCMODE) ? f : n->writers;
 }
 
 /* A run of dirty pages on its way to the daemon. */
@@ -214,7 +215,8 @@ static int wb_times(struct fuse_node *n, struct fuse_file *f)
 {
     int rc;
 
-    if (!n->times_dirty) {
+    if (!n->times_dirty || n->stale) {
+        n->times_dirty = 0;
         return 0;
     }
     n->times_dirty = 0;

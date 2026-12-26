@@ -439,16 +439,21 @@ void terminate_current_process(int32_t signo)
     (void)signo;
 }
 
-/** Nothing: memory is never short, so no fault finds itself without a
- * frame. */
-void mem_oom_fault(void)
-{}
-
-/** 0: memory is never short, so no pre-fault waits for a frame. */
-int mem_call_wait(void)
+/** 0: memory is never short, so no fault finds itself without a frame. */
+int mem_oom_fault(void)
 {
     return 0;
 }
+
+/** 0: memory is never short, so no pre-fault waits for a frame. */
+int mem_page_wait(void)
+{
+    return 0;
+}
+
+/** Nothing: no fault has frames charged ahead. */
+void mem_fault_end(void)
+{}
 
 /* The one region of the fault-race rows, in the space whose regions are
  * `race_space`, or NULL for none. */
@@ -1284,10 +1289,11 @@ static int race_marks;
 
 /** The page of `race_file`: `RACE_FRAME`, in memory, so 0, with a reference
  * for the mapping, as filemap.c's share gives one. */
-static int race_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys)
+static int race_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys, uint32_t prot)
 {
     (void)f;
     (void)pgoff;
+    (void)prot;
     *phys = RACE_FRAME;
     frame_ref(RACE_FRAME);
     return 0;
@@ -1463,7 +1469,8 @@ static void slot_taken_again(struct mm *mm)
  * A swap entry's fault whose slot is given to another page while the fault
  * holds the frame it found: the entry reads the same, and the fault maps
  * nothing, gives the frame back without the anonymous mark and resolves
- * again. With the cache's frame unchanged it maps the frame.
+ * again. With the cache's frame unchanged it maps the frame. Before it, what
+ * the page's entry tells mincore at each stage (`paging_user_incore`).
  */
 static void slot_again_rows(void)
 {
@@ -1493,9 +1500,17 @@ static void slot_again_rows(void)
     host_swap_get = slot_frame_get;
     mmap_read_lock(&mm);
 
+    *e = 0;
+    check(paging_user_incore(dir, addr) == -1, "a page never touched has no entry for mincore");
+    *e = entry;
+    check(paging_user_incore(dir, addr) == 0, "one in swap alone is not in memory");
+    host_swap_frame = RACE_FRAME;
+    check(paging_user_incore(dir, addr) == 1, "and one the swap cache has is");
+    *e = RACE_FRAME | PTE_NONE;
+    check(paging_user_incore(dir, addr) == 1, "as is one mapped with no access");
+
     RACE_REFS = 1;
     race_frames[RACE_FRAME / PAGE_SIZE - 1u] = 1;
-    host_swap_frame = RACE_FRAME;
     host_ptl_hook = slot_taken_again;
     *e = entry;
     check(swap_fault(&mm, &vma, addr, 0, entry) == -1 && *e == entry && !host_ptl_hook,
@@ -1627,10 +1642,11 @@ static int kill_pending(void)
  * let go: meanwhile another thread takes that lock to write and keeps it,
  * as its own mmap would, and sends the reader SIGKILL, here or while the
  * reader waits for the lock again. */
-static int kill_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys)
+static int kill_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys, uint32_t prot)
 {
     (void)f;
     (void)pgoff;
+    (void)prot;
     kill_shares++;
     check(!mmap_held(&kill_mm, 0), "the fault lets the regions' lock go across the share");
     host_write_held = &kill_mm;

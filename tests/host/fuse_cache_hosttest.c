@@ -9,6 +9,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/rcu_none.c tests/host/compat/kirq_none.c
+ * host-deps: tests/host/compat/inotify_count.c
  *
  * The daemon is a model behind `fuse_call`, `fuse_submit` and `fuse_finish`:
  * one file's bytes, and the entry the next LOOKUP answers with. A READ's
@@ -31,7 +32,10 @@
  * file, and by the close. A file with no name left is not kept for that: one
  * removed while it was open, by the last of its names, by the daemon or never
  * named. Nor does one whose identity the daemon gives to another file keep that
- * file out, or one whose RELEASE is still out at the unmount stay behind. A
+ * file out, or one whose RELEASE is still out at the unmount stay behind. When
+ * the daemon does so with a file or a directory still in use, the entry has a
+ * node of its own, and each use of the old one is EIO and asks the daemon
+ * nothing. A
  * LOOKUP that the last close of its file overtakes leaves the file no older
  * size, nor one that another LOOKUP overtakes too any older attributes, and no
  * GETATTR that the daemon took before a chmod or a link brings back those of
@@ -56,6 +60,9 @@ extern int dprintf(int fd, const char *format, ...);
 extern int posix_memalign(void **p, unsigned long align, unsigned long size);
 extern void free(void *p);
 extern long kheap_host_blocks; /* the blocks of the heap in use */
+extern int host_watched;       /* the counts of compat/inotify_count.c */
+extern unsigned int host_watch_ends;
+extern uint64_t host_watch_ended;
 
 #define CHECK(c, detail)                                           \
     do {                                                           \
@@ -97,6 +104,14 @@ static int sb_errors;
  * a node. */
 static uint32_t links = 1, mode = 0644;
 static uint64_t generation;
+
+/* The references to the file's identity that FORGET gave back, and the requests
+ * for it that `fuse_call` has answered. */
+static uint64_t forgotten;
+static int asked;
+
+/* What the daemon answers an UNLINK with, 0 or an error. */
+static int no_removal;
 
 /* The attributes of the file that a GETATTR just before the last SETATTR or
  * LINK got, and the count of changes when it was sent. */
@@ -282,6 +297,7 @@ int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fus
     uint32_t taken[2] = {0, 0};
 
     (void)fc;
+    asked += node == FILE_ID;
     switch (op) {
     case FUSE_LOOKUP:
         k_memcpy(args->out, &entry, sizeof(entry));
@@ -353,6 +369,9 @@ int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fus
         k_memcpy(args->out, taken, sizeof(taken));
         let_in();
         return sizeof(taken);
+    case FUSE_UNLINK:
+        let_in();
+        return no_removal;
     case FUSE_RENAME:
     case FUSE_RENAME2:
         renames++;
@@ -399,12 +418,11 @@ int fuse_finish(struct fuse_conn *fc, struct fuse_request *request, const struct
     return len;
 }
 
-/** The daemon keeps no count of its nodes. */
+/** The daemon counts what comes back of its file. */
 int fuse_forget(struct fuse_conn *fc, uint64_t node, uint64_t count)
 {
     (void)fc;
-    (void)node;
-    (void)count;
+    forgotten += node == FILE_ID ? count : 0;
     return 0;
 }
 
@@ -1198,8 +1216,9 @@ static void refused_at_last(void)
     fuse_put(&mnt, file);
 }
 
-/** Tell of the removal of "f", the file's name, by the daemon itself. */
-static void deleted_there(void)
+/** Tell of the removal of the file's name `name`, of one letter, as the daemon
+ * does. */
+static void deleted(const char *name)
 {
     struct {
         struct fuse_notify_delete_out out;
@@ -1210,8 +1229,26 @@ static void deleted_there(void)
     gone.out.parent = FUSE_ROOT;
     gone.out.child = FILE_ID;
     gone.out.namelen = 1;
-    k_strncpy((char *)(&gone.out + 1), "f", sizeof(gone.name));
+    k_strncpy((char *)(&gone.out + 1), name, sizeof(gone.name));
     CHECK(fuse_notify(&fs, FUSE_NOTIFY_DELETE, &gone, sizeof(gone)) == 0, "DELETE");
+}
+
+/** Tell of the removal of "f". */
+static void deleted_there(void)
+{
+    deleted("f");
+}
+
+/** Take the attributes of the file while its count of links is one less than
+ * before, as a GETATTR gets them that the daemon answers between the removal
+ * of a name and the answer to the UNLINK. */
+static void counted_meanwhile(void)
+{
+    struct vfs_stat st;
+
+    links = 1;
+    file->attr_until = 0;
+    CHECK(fuse_getattr(&mnt, file, &st) == 0 && st.nlink == 1, "a GETATTR while the UNLINK is out");
 }
 
 /** Whether nothing of the file is left here, so that the daemon has had its
@@ -1300,6 +1337,102 @@ static void refused_with_no_name(void)
     links = 1;
 }
 
+/** Begin with a file open that has the names "f" and "g", each good for
+ * `seconds`. */
+static void two_names(uint32_t seconds)
+{
+    links = 2;
+    begin(0);
+    fuse_put(&mnt, look_up(root, "f", FILE_ID, seconds));
+    fuse_put(&mnt, look_up(root, "g", FILE_ID, seconds));
+}
+
+/** Remove "f", one of the file's two names. */
+static void one_removed(void)
+{
+    CHECK(fuse_unlink(&mnt, root, "f") == 0 && file->attr.nlink == 1, "the removal of one name");
+    links = 1;
+}
+
+/** Let the last hold of the file go with a failure to tell, and check that the
+ * file is kept for it, or with `left` 0 that it is not, and end the row. */
+static void name_left(int left, const char *name)
+{
+    refused_at_last();
+    fuse_names_drop(&fs);
+    CHECK(left ? fs.kept == file && fs.kept_count == 1 : file_gone(), name);
+    fuse_kept_drop(&fs);
+    links = 1;
+}
+
+/** A name that goes counts once, whatever tells of it: the attributes taken
+ * while the UNLINK is out, or the daemon's DELETE, which comes while the
+ * request is out, after it, or after the file's last close. So a file with a
+ * name left is kept for its failure. A name that comes back counts again. */
+static void one_name_left(void)
+{
+    uint32_t seconds;
+
+    two_names(60);
+    meanwhile = counted_meanwhile;
+    one_removed();
+    name_left(1, "one name of two, removed beside a GETATTR, leaves one");
+
+    for (seconds = 0; seconds <= 60; seconds += 60) {
+        two_names(seconds);
+        serve_entry(FILE_ID, seconds);
+        meanwhile = deleted_there;
+        one_removed();
+        name_left(1, "one removed while the daemon tells of it leaves one");
+        two_names(seconds);
+        serve_entry(FILE_ID, seconds);
+        one_removed();
+        deleted_there();
+        name_left(1, "and so does one that it tells of later");
+    }
+    two_names(60);
+    one_removed();
+    refused_at_last();
+    fuse_names_drop(&fs);
+    deleted_there();
+    CHECK(fs.kept == file, "or that it tells of once the file is closed");
+    deleted("g");
+    CHECK(file_gone(), "but the last name takes the file");
+    links = 1;
+
+    begin(0);
+    fuse_put(&mnt, look_up(root, "f", FILE_ID, 60));
+    serve_entry(0, 60);
+    CHECK(fuse_rename(&mnt, root, "f", root, "h") == 0, "a rename to a name that is free");
+    deleted_there();
+    name_left(1, "whose old name the daemon says is gone leaves the new one");
+
+    begin(0);
+    fuse_put(&mnt, look_up(root, "f", FILE_ID, 60));
+    no_removal = -ENOENT;
+    meanwhile = deleted_there;
+    CHECK(fuse_unlink(&mnt, root, "f") == -ENOENT, "a removal the daemon has forestalled");
+    no_removal = 0;
+    name_left(0, "leaves no name");
+
+    two_names(60);
+    one_removed();
+    serve_entry(FILE_ID, 60);
+    CHECK(fuse_link(&mnt, root, "f", file) == 0 && file->attr.nlink == 2, "and the name again");
+    links = 1;
+    deleted_there();
+    CHECK(file->attr.nlink == 1, "whose removal by the daemon counts");
+    links = 0;
+    deleted("g");
+    name_left(0, "as does that of the last name");
+
+    two_names(60);
+    counted_meanwhile();
+    deleted_there();
+    CHECK(file->attr.nlink == 1, "a DELETE told after its removal was counted");
+    name_left(1, "leaves the name that stands");
+}
+
 /** The daemon gives the identity of a file kept for its failure to another
  * file, by another generation, and to one of another type: each is found, and
  * has no failure to tell. A notification of the kept one finds no node. */
@@ -1325,6 +1458,111 @@ static void refused_then_replaced(void)
     CHECK(fuse_lookup(&mnt, root, "f", &found) == 0 && !fs.kept, "a file of another type");
     fuse_put(&mnt, found);
     CHECK(file_gone(), "and each goes with its last hold");
+}
+
+/** The daemon gives the identity of a file still open here, with bytes to send
+ * and its name kept, to another file: each has a node, the new one is used and
+ * hears the daemon's notifications, and every use of the old one is EIO and
+ * reaches the daemon with nothing, where its bytes would go to the other file.
+ * An entry with attributes out of range changes nothing. */
+static void replaced_in_use(void)
+{
+    struct fuse_node *old, *later;
+    struct vfs_stat st;
+    void *found = NULL;
+
+    begin(1);
+    old = file;
+    fuse_put(&mnt, look_up(root, "f", FILE_ID, 60));
+    CHECK(fuse_wb_write(&writer, "xyz", 3, 0) == 3, "a write to a file");
+    forgotten = 0;
+    generation = 7;
+    serve_entry(FILE_ID, 0);
+    entry.attr.mtime_nsec = 1000000000u;
+    CHECK(fuse_lookup(&mnt, root, "g", &found) == -EIO && !old->stale && forgotten == 1,
+          "an entry out of range leaves the file its identity");
+    later = look_up(root, "g", FILE_ID, 0);
+    CHECK(later && later != old && later->generation == 7 && !later->dirty_count,
+          "another file of its identity has a node of its own");
+    CHECK(fuse_getattr(&mnt, later, &st) == 0 && fuse_node_find(&fs, FILE_ID) == later,
+          "which answers");
+    file = later;
+    invalidate();
+    file = old;
+    CHECK(!fuse_fresh(later->attr_until) && old->dirty_count == 1, "and hears the daemon");
+
+    asked = 0;
+    refusal = -EIO; /* the failure syncfs hears of, though no WRITE meets it */
+    CHECK(fuse_getattr(&mnt, old, &st) == -EIO, "a stat of the old one");
+    k_memset(&st, 0, sizeof(st));
+    CHECK(fuse_set_attrs(old, NULL, VFS_SET_SIZE, &st) == -EIO, "its truncation");
+    CHECK(fuse_link(&mnt, root, "h", old) == -EIO, "a link to it");
+    CHECK(fuse_writeback(old, &writer, 1) == -EIO && !old->dirty_count, "its write-back");
+    CHECK(fuse_wb_report(old) == -EIO, "which its close tells");
+    CHECK(fuse_wb_write(&writer, "xyz", 3, 0) == 3, "a write that was under way");
+    fuse_wb_release(&writer);
+    refusal = 0;
+    CHECK(!asked && all(served, 'c', FUSE_PAGE), "the daemon hears nothing of it");
+
+    found = look_up(root, "f", FILE_ID, 0);
+    CHECK(found == later, "its name, though its time is not over, is asked for again");
+    fuse_put(&mnt, found);
+    forgotten = 0;
+    fuse_put(&mnt, old);
+    CHECK(forgotten == 2 && !fs.kept, "it goes with its last hold, and what the daemon counts");
+    fuse_put(&mnt, later);
+    CHECK(forgotten == 4 && file_gone(), "and so does the other");
+    generation = 0;
+}
+
+/** The same of a directory, with a name kept in it, that is a file by now: it
+ * has no place left, gives its parent's hold back once, and has no names. */
+static void replaced_directory(void)
+{
+    unsigned int before = root->refs;
+    struct fuse_node *d = look_up(root, "d", DIR_ID, 60), *n;
+    char path[16];
+    void *found = NULL;
+
+    (void)look_up(d, "gone", 0, 60);
+    CHECK(fuse_path(&mnt, d, path, sizeof(path)) == 0, "a directory's path");
+    serve_entry(DIR_ID, 0);
+    entry.attr.mode = FUSE_MODE_REG | 0644u;
+    CHECK(fuse_lookup(&mnt, root, "f", &found) == 0 && found != d, "a file of its identity");
+    CHECK(fuse_path(&mnt, d, path, sizeof(path)) == -ENOENT, "leaves it no path");
+    CHECK(fuse_lookup(&mnt, d, "gone", (void **)&n) == -EIO &&
+              fuse_lookup(&mnt, d, "..", (void **)&n) == -EIO,
+          "nor names");
+    CHECK(fuse_unlink(&mnt, d, "gone") == -EIO && fuse_mkdir(&mnt, d, "new", 0700) == -EIO &&
+              fuse_rename(&mnt, root, "f", d, "f") == -EIO,
+          "nor takes any");
+    fuse_put(&mnt, d);
+    fuse_put(&mnt, found);
+    fuse_names_drop(&fs);
+    CHECK(root->refs == before && !fuse_node_find(&fs, DIR_ID), "and it goes with its last hold");
+}
+
+/** The watches of a file end with its last hold once its last name is removed,
+ * though the name was not kept: at the close, not at the UNLINK, and not when a
+ * second name is left. */
+static void watches_end(void)
+{
+    host_watched = 1;
+    host_watch_ends = 0;
+    begin(0);
+    serve_entry(FILE_ID, 0);
+    CHECK(fuse_unlink(&mnt, root, "f") == 0 && host_watch_ends == 0, "the watches of an open file");
+    fuse_wb_release(&writer);
+    fuse_put(&mnt, file);
+    CHECK(host_watch_ends == 1 && host_watch_ended == entry.attr.ino, "end at its close");
+    links = 2;
+    begin(0);
+    CHECK(fuse_unlink(&mnt, root, "f") == 0, "the removal of one name of two");
+    fuse_wb_release(&writer);
+    fuse_put(&mnt, file);
+    CHECK(host_watch_ends == 1, "ends none");
+    links = 1;
+    host_watched = 0;
 }
 
 /** Another thread closes the file, whose bytes the daemon takes only then. */
@@ -1602,7 +1840,11 @@ int main(void)
     refused_write_back();
     refused_then_expired();
     refused_with_no_name();
+    watches_end();
+    one_name_left();
     refused_then_replaced();
+    replaced_in_use();
+    replaced_directory();
     overtaken_lookup(0);
     overtaken_lookup(1);
     overtaken_twice();

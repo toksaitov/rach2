@@ -13,6 +13,7 @@
 #define BACKING "/b" /* the tmpfs of the daemon's own files */
 #define DISK    "/d" /* the ext2 disk of a backing file */
 #define WRITTEN "/n" /* the tmpfs of a backing file whose writers are counted */
+#define STACKED "/t" /* the mount whose "p" passes through to that of PLACE */
 
 #define FUSE_GETXATTR     22u
 #define FUSE_FALLOCATE    43u
@@ -25,6 +26,10 @@
 #define FUSE_WRITE_CACHE  1u
 #define FUSE_ATTR_MTIME   0x020u
 #define FUSE_ATTR_CTIME   0x400u
+
+/* The kinds of notification used here, Linux's `enum fuse_notify_code`. */
+#define FUSE_NOTIFY_INVAL_ENTRY 3
+#define FUSE_NOTIFY_DELETE      6
 
 /* The nodes: "s", whose bytes are /b/s and move by splice; "p", which
  * passes through to /b/p or another backing file; "w", whose pages the
@@ -84,12 +89,14 @@ struct shared {
     uint32_t pass;          /* OPEN of "p" answers FOPEN_PASSTHROUGH */
     uint32_t attrs_stand;   /* the attributes given stand for a day */
     int32_t backing_id;     /* with the backing file of this identity */
+    int32_t stacked_id;     /* the same of the daemon of STACKED, which always does */
     uint32_t wb_offered;    /* INIT offered FUSE_WRITEBACK_CACHE */
     uint32_t wb_writes;     /* WRITEs of "w" that carry FUSE_WRITE_CACHE */
     uint32_t wb_plain;      /* WRITEs of "w" that do not */
     uint32_t wb_reads;      /* READs of "w" */
     uint32_t wb_fail;       /* answer WRITEs of "w" with EIO */
     uint32_t wb_ino;        /* the inode number of "w" and "big", 0 for their own */
+    uint32_t wb_two;        /* "w" has a second name, "w2", and neither is kept */
     uint32_t wb_fail_times; /* answer SETATTRs of its times with EIO */
     uint32_t wb_slow;       /* leave each request queued a few milliseconds */
     uint32_t wb_hold;       /* keep the answer to a WRITE of "w" while set */

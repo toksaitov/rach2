@@ -184,7 +184,7 @@ static int32_t dev_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 {
     uint64_t size;
 
-    if (request == 0x125Eu || request == 0x1263u || request == 0x80041270u ||
+    if (request == 0x125Eu || request == 0x1263u || request == 0x1265u || request == 0x80041270u ||
         request == 0x80081270u) {
         return dev_block_info(e, request, arg);
     }
@@ -1491,7 +1491,7 @@ static const struct file_ops zero_ops = {dev_zero_read, dev_sink_write, dev_poll
 static const struct file_ops full_ops = {dev_zero_read, dev_full_write, dev_poll, dev_notty_ioctl,
                                          NULL,          NULL,           NULL,     0};
 static const struct file_ops rand_ops = {dev_rand_read, dev_sink_write, dev_poll, dev_notty_ioctl,
-                                         NULL,          NULL,           NULL,     0};
+                                         NULL,          NULL,           NULL,     FILE_OPS_ASYNC};
 
 /**
  * read of /dev/bootlog: the kernel's records in its ring, from the boot and
@@ -2129,12 +2129,12 @@ static int32_t dev_rtc_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 }
 
 static const struct file_ops rtc_ops = {dev_rtc_read, dev_rtc_write, dev_rtc_poll, dev_rtc_ioctl,
-                                        NULL,         NULL,          NULL,         0};
+                                        NULL,         NULL,          NULL,         FILE_OPS_ASYNC};
 
 /* The event devices' operations are evdev.c's, under its locks alone, the
  * mixer's mixer.c's and the audio device's dsp.c's. */
 static const struct file_ops evdev_ops = {evdev_read,  evdev_write, evdev_poll, evdev_ioctl,
-                                          evdev_close, NULL,        NULL,       0};
+                                          evdev_close, NULL,        NULL,       FILE_OPS_ASYNC};
 /* /dev/wsim: the medium of a software radio (wsim(4)). */
 static const struct file_ops wsim_ops = {wsim_read,  wsim_write, wsim_poll, wsim_ioctl,
                                          wsim_close, NULL,       NULL,      0};
@@ -2440,7 +2440,9 @@ static int disk_node_among(int i, int of)
     return node->part != 0 && devfs_disk_whole(i) == of;
 }
 
-/** Loop device `j`'s row: 1, or 0 with nothing attached to it. */
+/** Loop device `j`'s row, with the window and the requests of a disk that does
+ * not rotate, since its flags have no BLOCK_ROTATES: 1, or 0 with nothing
+ * attached to it. */
 static int loop_disk_row(int j, struct devfs_disk_row *row)
 {
     const struct devfs_entry *dev = loop_entry(j);
@@ -2452,6 +2454,8 @@ static int loop_disk_row(int j, struct devfs_disk_row *row)
     row->major = dev->major;
     row->minor = dev->minor;
     row->whole = DISK_NODES_CAP + j;
+    row->request_sectors = BLOCK_AHEAD_SECTORS;
+    row->ahead_sectors = BLOCK_AHEAD_SECTORS;
     return 1;
 }
 
@@ -2503,6 +2507,11 @@ static void disk_node_row(int i, struct devfs_disk_row *row)
     k_memcpy(row->model, d->model, sizeof(row->model));
     k_memcpy(row->serial, d->serial, sizeof(row->serial));
     row->discard_bytes = disk_discard_bytes(node->disk);
+    if (d->backing) {
+        row->request_sectors = block_max_sectors(d->backing);
+        row->ahead_sectors = block_ahead_sectors(d->backing);
+        row->rotates = (block_flags(d->backing) & BLOCK_ROTATES) != 0;
+    }
     row->stats = dev->stats;
     if (node->alias) {
         stats_add(&row->stats, &node->alias->stats);
@@ -4324,22 +4333,31 @@ static int32_t dev_getgeo(fd_entry_t *e, uintptr_t arg)
     return copy_to_user((void __user *)arg, &geo, sizeof(geo)) != 0 ? -EFAULT : 0;
 }
 
-/** BLKROGET, BLKRAGET and BLKBSZGET of a disk or loop node: read-only only
- * for a loop device attached so, 256 sectors of read-ahead and 4096-byte
- * blocks; an int each, but the read-ahead, which Linux gives as a long. 0,
- * -ENOTTY for a device with no size or /dev/mem, or -EFAULT. */
+/** BLKROGET, BLKRAGET, BLKFRAGET and BLKBSZGET of a disk or loop node:
+ * read-only only for a loop device attached so, the sectors a file on the disk
+ * has read ahead (`block_ahead_sectors`), for the device and for its files
+ * alike as on Linux, and 4096-byte blocks; an int each, but the read-ahead,
+ * which Linux gives as a long. 0, -ENOTTY for a device with no size or
+ * /dev/mem, -EINVAL for the read-ahead into a null pointer, or -EFAULT. */
 static int32_t dev_block_info(fd_entry_t *e, uint32_t request, uintptr_t arg)
 {
     uint64_t size;
     const block_device_t *loop =
         e->dev && e->dev->ops == &loop_ops ? loop_attached_at(devfs_loop_index(e->dev)) : 0;
     int32_t v = request == 0x125Eu ? (loop && (loop->flags & BLOCK_READ_ONLY) ? 1 : 0) : 4096;
-    long readahead = 256;
+    struct disk_window *w = e->dev ? raw_window_of(e->dev) : NULL;
+    long readahead = BLOCK_AHEAD_SECTORS;
 
     if (!devfs_fd_raw_size(e, &size) || e->dev->ops == &mem_ops) {
         return -ENOTTY;
     }
-    if (request == 0x1263u) {
+    if (request == 0x1263u || request == 0x1265u) {
+        if (!arg) {
+            return -EINVAL;
+        }
+        if (w && w->present) {
+            readahead = (long)block_ahead_sectors(&w->part.device);
+        }
         return copy_to_user((void __user *)arg, &readahead, sizeof(readahead)) != 0 ? -EFAULT : 0;
     }
     return copy_to_user((void __user *)arg, &v, sizeof(v)) != 0 ? -EFAULT : 0;

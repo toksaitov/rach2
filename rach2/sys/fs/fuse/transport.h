@@ -89,7 +89,7 @@ void fuse_conn_limit_pages(struct fuse_conn *fc, uint32_t pages);
  * by root, open to every user, with `default_permissions`, SYNCFS for
  * sync(2) and DESTROY at the unmount. The connection starts here and the
  * call waits for INIT's answer. 0 with a reference of the mount's own taken;
- * or a negative errno, -EINTR for a signal, with the connection aborted and
+ * or a negative errno, -EINTR for SIGKILL, with the connection aborted and
  * no reference taken. The transport's file system type has the operations
  * `fuse_mount_ops` gives, its unmount calling theirs first.
  */

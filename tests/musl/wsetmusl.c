@@ -21,7 +21,8 @@
  *   page of the large file with write(2) every 1024 pages, half the file
  *   ahead of the reader, and stores into a page of the small mapping at
  *   each of its turns. Every page read holds its pattern. The first pass
- *   counts no refault; each later one counts refaults of the large file,
+ *   may count refaults, as Linux does, since writing the file pushed out the
+ *   pages it wrote first; the later ones count refaults of the large file,
  *   none of them near enough to join an active list; the small file stays
  *   resident (mincore) and touched alone refaults nothing; the large one
  *   is not resident whole.
@@ -205,15 +206,18 @@ static unsigned long touch_small(unsigned long store, uint32_t seed)
 /** The resident pages of the `pages` pages at `p` (mincore), or -1. */
 static long resident(void *p, unsigned long pages)
 {
-    static unsigned char vec[1u << 20];
-    unsigned long i;
+    static unsigned char vec[1u << 16];
+    unsigned long at, i, part;
     long n = 0;
 
-    if (pages > sizeof(vec) || mincore(p, pages * PAGE, vec) != 0) {
-        return -1;
-    }
-    for (i = 0; i < pages; i++) {
-        n += vec[i] & 1;
+    for (at = 0; at < pages; at += part) {
+        part = pages - at < sizeof(vec) ? pages - at : sizeof(vec);
+        if (mincore((char *)p + at * PAGE, part * PAGE, vec) != 0) {
+            return -1;
+        }
+        for (i = 0; i < part; i++) {
+            n += vec[i] & 1;
+        }
     }
     return n;
 }
@@ -305,9 +309,6 @@ static void check_passes(void)
         printf("wsetmusl: pass %u: refaults +%ld, activated +%ld, pgsteal_file %ld\n", round,
                refaults[round] - refaults[round - 1], activates[round] - activates[round - 1],
                vmstat("pgsteal_file"));
-    }
-    if (refaults[1] - refaults[0] > (long)(big_pages / 64)) {
-        miss("the first pass counted refaults");
     }
     if (refaults[PASSES] - refaults[1] < (long)(big_pages / 4)) {
         miss("the later passes counted too few refaults of the large file");

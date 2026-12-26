@@ -140,10 +140,14 @@ for what that leaves at status 4, without running either.
 .Xr growroot 8
 first runs
 .Ql e2fsck -f -n
-and stops on a nonzero status.
+and stops on a nonzero status, unless the volume was grown before and
+everything found is what a grow that was cut leaves.
 It then runs
-.Ql e2fsck -f -p
-and accepts statuses 0, 1, and 2 before running
+.Ql e2fsck -f -p ,
+or
+.Ql e2fsck -f -y
+after a grow that was cut, and accepts statuses 0, 1, and 2 before
+running
 .Xr resize2fs 8 .
 .Sh OPTIONS
 .Bl -tag -width Ds

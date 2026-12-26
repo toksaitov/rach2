@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 26, 2026
 .Dt VIRTIOFS 5
 .Os
 .Sh NAME
@@ -76,9 +76,9 @@ reads anew at the guest's next open, and every change is seen a second
 after the guest last asked.
 .Pp
 The call waits for the daemon's first answer before it returns, so a
-daemon that does not answer keeps the caller waiting; a signal ends the
-wait and the mount with
-.Er EINTR .
+daemon that does not answer keeps the caller waiting until
+.Dv SIGKILL ,
+which ends the wait and the mount.
 A request the daemon never answers keeps its caller waiting until
 .Dv SIGKILL ;
 .Xr umount2 2
@@ -117,8 +117,6 @@ No device has the tag, or an option was given.
 The device is mounted already.
 .It Bq Er EIO
 The device's queues could not be started again after an unmount.
-.It Bq Er EINTR
-A signal came before the daemon's first answer.
 .It Bq Er ECONNABORTED
 A forced unmount ended a request in flight.
 .It Bq Er ENOTCONN

@@ -1,4 +1,4 @@
-.Dd December 20, 2026
+.Dd December 26, 2026
 .Dt MEMORY 7
 .Os
 .Sh NAME
@@ -49,20 +49,28 @@ private anonymous pages, and those of shared memory, tmpfs files and
 memfds, to swap, which the next access reads back, as
 .Xr swapon 2
 describes, and waits for those writes before it ends a process.
-It also ends one, the same way, when memory's full pressure over ten
-seconds, as
-.Pa /proc/pressure/memory
-counts it for the processor that stalls, has stood at 50% or more for 20
+It also ends one when the full pressure on memory of a unit over ten
+seconds, as the
+.Pa memory.pressure
+of its group shows it but for the stalls for a group's own limit, has stood
+at 50% or more for 20
 seconds while free memory went under the low watermark, or stood under the
 high watermark while kswapd reclaimed toward it, and the working set was
 thrown out, its pages read back or left with free memory under the min
 watermark and nothing sent to swap, or with no free frame at all, within
 every 10 seconds, as
-systemd-oomd ends a unit with Fedora's limit; it ends none while free
-memory is back at the high watermark, since the shortage is over.
-It ends one at once when 90% of swap is used while free memory is under
-the low watermark, or under the high one while kswapd reclaims, as
-systemd-oomd's SwapUsedLimit ends a unit, choosing among the processes
+systemd-oomd ends a unit with Fedora's limit.
+A unit is a control group right below the root, such as
+.Pa system.slice ,
+with all the groups under it, or the programs in the root group itself, and
+the process ended is one of the unit's.
+The kernel ends none when free
+memory is back at twice the high watermark, or at the high watermark after a
+second in which it was not short, since the shortage is over.
+It ends one at once when more than 90% of swap is used and more than 90%
+of memory, MemTotal less the MemAvailable of
+.Pa /proc/meminfo ,
+as systemd-oomd's SwapUsedLimit ends a unit, choosing among the processes
 whose memory holds more than a twentieth of swap; then it ends no other
 for swap until less than 90% of swap is used again.
 The kernel log names each process ended, with the reason: stall, no
@@ -109,8 +117,9 @@ send again.
 The kernel heap supplies process records, sockets, requests and buffers.
 Its region is 256 MiB on i686.
 On x86-64 it is sized at boot to an eighth of the memory, 256 MiB at the
-least and 512 GiB at the most.
-The buffer cache holds at most half of it.
+least and 512 GiB at the most, and the heap goes on past it, up to the size
+of the memory, when the region is full.
+The buffer cache holds at most half of the region.
 .Pa /proc/meminfo
 reports memory totals.
 .Pp

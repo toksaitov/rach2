@@ -1388,20 +1388,24 @@ static void hangup_action(void)
     ptm_close(&master);
 }
 
-/** A slave reader whose master closes returns 0, and the reads after it
- * return 0 without waiting, though the canonical EOF mark was taken. */
+/** A slave reader whose master closes gets EIO, as Linux's n_tty_read looks
+ * at TTY_OTHER_CLOSED, and the reads after it are of a hung-up description and
+ * return 0 without waiting. */
 static void hangup_read(void)
 {
+    static struct open_file description;
     char out[4];
 
     setup_pair();
     consumer.sid = 5;
     consumer.tgid = consumer.pid = consumer.pgid = 6;
     pair.slave.ldisc.tio.c_lflag |= ICANON;
+    description.tty_hangups = pair.slave.vhangups;
+    slave.ofd = &description;
     scheduled_action = hangup_action;
     wake_detail = "the master's close wakes the slave reader";
-    CHECK(pts_read(&slave, out, sizeof(out)) == 0 && switches == 1,
-          "a slave reader whose master closes reads 0");
+    CHECK(pts_read(&slave, out, sizeof(out)) == -EIO && switches == 1,
+          "a slave reader whose master closes reads EIO");
     CHECK(pts_read(&slave, out, sizeof(out)) == 0 && switches == 1,
           "a slave read after the master's close reads 0 at once");
 }
@@ -2961,10 +2965,9 @@ static void slave_ends(void)
     pts_close(&slave);
 }
 
-/** The master writes its last line and closes. */
+/** The master closes. */
 static void master_ends(void)
 {
-    CHECK(ptm_write(&master, "line\n", 5) == 5, "the master writes before it closes");
     ptm_close(&master);
 }
 
@@ -2989,17 +2992,16 @@ static void ring_flush(void)
     CHECK(ptm_flush(&pair, 0) == 0, "the master flushes its input");
 }
 
-/** Read the end that `master_reads` names until its reads end, with -EIO or 0,
- * and return the bytes read before, or -1 when they do not end. */
-static int read_to_end(int master_reads)
+/** Read the master until its reads end with -EIO, and return the bytes read
+ * before, or -1 when they do not end. */
+static int master_to_end(void)
 {
     char out[8];
     int i, rc, got = 0;
 
     for (i = 0; i < 16; i++) {
-        rc =
-            master_reads ? ptm_read(&master, out, sizeof(out)) : pts_read(&slave, out, sizeof(out));
-        if (rc == (master_reads ? -EIO : 0)) {
+        rc = ptm_read(&master, out, sizeof(out));
+        if (rc == -EIO) {
             return got;
         }
         got += rc > 0 ? rc : 0;
@@ -3017,13 +3019,16 @@ static void beside_rows(void)
     for (at = 1; at <= 6; at++) {
         beside_pair(0);
         beside(slave_ends, at);
-        CHECK(read_to_end(1) == 4, "the master reads the slave's last words before its close");
-
-        beside_pair(1);
-        beside(master_ends, at);
-        CHECK(read_to_end(0) == 5, "the slave reads the master's last line before its close");
+        CHECK(master_to_end() == 4, "the master reads the slave's last words before its close");
     }
     for (at = 1; at <= 2; at++) {
+        beside_pair(1);
+        CHECK(ptm_write(&master, "line\n", 5) == 5, "the master writes its last line");
+        beside(master_ends, at);
+        rc = pts_read(&slave, long_piece, sizeof(long_piece));
+        CHECK(rc == (at == 1 ? -EIO : 5) && pts_read(&slave, long_piece, 1) == 0,
+              "the master's close beside a slave's read takes the line and gives EIO or leaves it");
+
         beside_pair(1);
         CHECK(ptm_write(&master, "abc\n", 4) == 4, "a line is there to read");
         beside(settings_flush, at);

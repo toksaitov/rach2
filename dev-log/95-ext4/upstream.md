@@ -75,7 +75,7 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Found: 2026-12-26 on the testing PC, milestone 95, task #7145: a power cut on Rach2 between the mapping of a block and the size, in the case `rach2-half-1k` of `tests/run ext4cut`.
 * Reproduction: on an ext4 volume of 1 KiB blocks write 400 blocks, each followed by a hole of one, then give the file 100 more such blocks behind its size, by `fallocate` with `FALLOC_FL_KEEP_SIZE` or by that command of `debugfs`; run `e2fsck -fn`.
 * Evidence: Linux 6.12.107 made the volume so by `fallocate`, and 1.47.4 and 1.47.2 both refused it. On the volume of the cut `e2fsck -p` replays the journal and says `clean`, as it does with the patch, since it makes no full check; `-f -y` takes 87 of 24,104 blocks in use, and with the patch none.
-* Rach2: `leaf-behind-size.patch` of `vendor/e2fsprogs` lets an index entry end behind the size and holds the entries below it against the size, so that a block there that is marked written is still a fault. The case `ext4-behind` of `tests/run ext4cut` has a volume of each kind, and the judge of that suite runs the patched program.
+* Rach2: `leaf-behind-size.patch` of `vendor/e2fsprogs` lets an index entry end behind the size and holds the entries below it against the size, so that a block there that is marked written is still a fault. The case `ext4-behind` of `tests/run ext4cut` has a volume of each kind, and the judge of that suite runs the patched program. Since #7177 the driver leaves such a leaf only by `FALLOC_FL_KEEP_SIZE`, as Linux does ([size-with-mapping.md](size-with-mapping.md)).
 * Status: unreported.
 * Next: read `pass1.c` and `extent.c` on the branch master, look through the list's archive, then report it to linux-ext4 with the steps.
 
@@ -119,9 +119,9 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Found: 2026-12-25 on the testing PC, milestone 95, task #7016, in the trial of the user test's step with a full `/data`: Mousepad 0.7.0 saved a changed text over its file, said `Error writing to file: No space left on device`, and left the file with 0 bytes. The same save on Linux 6.18.67, on the same disk, did the same.
 * Reproduction: fill the volume of the home as an ordinary user, open a text of that volume in Mousepad, type a word and press Ctrl+S.
 * Evidence: `strace` of the save has `write(12, ..., 26) = -1 ENOSPC`, `fsync(12) = 0` and `rename(".../.goutputstream-DIWU03", ".../note.txt") = 0`, in that order.
-* Rach2: `nix/desktop/mousepad-failed-save.patch` has Mousepad write the file itself and close the stream of a failed write as cancelled, as GLib's repair does; the case `full` of `tests/run installed-desktop` is this save. A patch of GLib would build almost every program of the desktop anew, so the other callers keep the fault: a program that keeps its settings in a file of GLib's, as Mousepad does in `~/.config/Mousepad/settings.conf`, loses them when it changes one on a full disk.
+* Rach2: `nix/repairs/glib-failed-replace.patch` is the repair for 2.90.1, and `nix/repairs` puts the GLib that has it into the finished system, for the programs of 64 and of 32 bits, with nothing else compiled anew. The case `full` of `tests/run installed-desktop` is this save. `vendor/gnu/glib` rebuilds the `libgio` of Debian's 2.84.4 with it for the GNU root, amd64 and i386. A program of an account's own profile, Steam's runtime, an AppImage and a container bring a GLib of their own, which keeps the fault.
 * Status: fixed upstream in 2.91.1, commit fd3c6a067d843771643bfcc2b581680319ce233a of 2026-12-15. The branch `glib-2-90` did not have it on 2026-12-25, at 2.90.3.
-* Next: take it with the next pin of nixpkgs that has it, and drop the patch of Mousepad then; if that stays on 2.90, ask for the commit on `glib-2-90`.
+* Next: take it with the next pin of nixpkgs, or of the Debian snapshot, that has it, and drop that patch then; if that stays on 2.90, ask for the commit on `glib-2-90`.
 
 ## Thunar stays in the folder of a disk that was pulled out
 
@@ -140,10 +140,10 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Fails: `findmnt --verify` says `[W] ext4,ext3,ext2 does not match with on-disk ext4` for a line of `/etc/fstab` whose third field names several types, the volume's among them. fstab(5) allows such a list, "More than one type may be specified in a comma-separated list", and mount(8) tries each. `verify_fstype` compares the whole field with the one name that libblkid gives, by `strcmp` (`misc-utils/findmnt-verify.c:476`). It is a warning, so the exit status stays 0.
 * Found: 2026-12-25 on the testing PC, milestone 95, task #7058, when the rows of `tests/run gnu` were read against the branch: `/etc/fstab` of the GNU root gives `ext4,ext3,ext2` since `bc20a3a0c1`.
 * Reproduction: `mke2fs -t ext4 v.img 8M`; a file `f` with the line `/full/path/v.img /mnt ext4,ext3,ext2 loop,noauto 0 0`; `findmnt --verify -F f`. With `ext4` alone in the third field the warning is gone, and the other one, that the source is a regular file, stays.
-* Evidence: both runs on Ubuntu with 2.41.3 on 2026-12-25, as the reproduction has them. The row itself has not run since its text was changed.
-* Rach2: nothing to work around. The row `utillinux` of `tests/system/gnu_rows.sh` expects the warning, `8ef6f83097`.
+* Evidence: both runs on Ubuntu with 2.41.3 on 2026-12-25, as the reproduction has them; and in the GNU root on Rach2 on 2026-12-26, with 2.42.4 and a data partition, a warning for each of the two lines of `/etc/fstab`, where the patched program says `Success, no errors or warnings detected`. The builds of both architectures still warn of a list without the type on the disk.
+* Rach2: `ports/util-linux-fstype-list.patch` of `vendor/gnu` gives a list to `match_fstype`, by which `mount` judges one, and the row `utillinux` of `tests/system/gnu_rows.sh` expects no warning. The NixOS system keeps nixpkgs' program, since its `/etc/fstab` names one type in a line, `auto` for the root.
 * Status: unreported.
-* Next: the function on the branch master, read on 2026-12-25 at `1bd40cb3c9d8`, still compares the whole field; look through the project's issues, then report it with the two runs.
+* Next: the function on the branch master, read on 2026-12-25 at `1bd40cb3c9d8`, still compares the whole field; look through the project's issues, then report it with the two runs and the patch.
 
 ## debugfs drops an attribute without a word on a volume that lacks the feature
 
@@ -152,9 +152,9 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Found: 2026-12-25 on the testing PC, milestone 95, task #7137: `ext2_attrs_hosttest` failed 26,360 rows in the Rach2 guest and none on Linux. The guest has no `/etc/mke2fs.conf`, and the defaults compiled into our `mke2fs` leave `ext_attr` out.
 * Reproduction: `mke2fs -t ext4 -O ^ext_attr v.img 8M`; `debugfs -w -R 'write FILE f' v.img`; `debugfs -w -R 'ea_set /f user.a 1' v.img`; `debugfs -R 'ea_get /f user.a' v.img`. With `ext_attr` the last prints `user.a (1) = "1"`.
 * Evidence: both runs on Ubuntu with 1.47.2 on 2026-12-25, and the test's volume with 1.47.4.
-* Rach2: `ext2_attrs_hosttest.c` names `ext_attr` for its volumes, and ends when a volume does not have what debugfs was told to write.
+* Rach2: `missing-attributes.patch` of `vendor/e2fsprogs` has each of the four give the error, with a test of it for upstream's `make check`, `d_xattr_missing`. `ext2_attrs_hosttest.c` names `ext_attr` for its volumes, and ends when a volume does not have what debugfs was told to write.
 * Status: unreported.
-* Next: `xattrs.c` on the branch master, read on 2026-12-25 at `76b5934a82da`, is that of 1.47.4; look through the list's archive, then report it to linux-ext4 with the steps.
+* Next: `xattrs.c` on the branch master, read on 2026-12-25 at `76b5934a82da`, is that of 1.47.4; look through the list's archive, then report it to linux-ext4 with the steps and the patch.
 
 ## TinyCC reports success for a program it could not write
 
@@ -162,10 +162,21 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Fails: on a full disk the compiler leaves a program or an object cut short and ends with status 0. `tcc_write_elf_file` calls `fclose` and returns 0 without a look at its result (`tccelf.c:2007`), and `tcc_output_elf` passes over that of each `fwrite` and `fputc` (`tccelf.c:1930` to `1972`). `make` then takes the file for made, and the program fails when it is run.
 * Found: 2026-12-26 on the testing PC, milestone 95, task #7146: the x86-64 case `machine.tcc.compile` built its programs on a disk of 48 MiB with 116 KiB free. Two of them had about 1 KiB and would not run.
 * Reproduction: fill a small file system to some KiB, then `tcc -o /mnt/p p.c; echo $?; ls -l /mnt/p`.
-* Evidence: the case's record of that run, which no commit keeps, and the source of 0.9.27.
-* Rach2: nothing in TinyCC. The disk of the case has 60 MiB since `105bb0c143`.
-* Status: unreported.
-* Next: read `tcc_write_elf_file` on the project's branch mob, which was not done, then report it or send a patch that gives an error when a write or the close fails and removes the file.
+* Evidence: the case's record of that run, which no commit keeps, and the source of 0.9.27. Forced on 2026-12-26 on a tmpfs of 64 KiB with 4 KiB free, by the i386 and the x86-64 compiler: a program and an object of 20 KiB, a library, the text of `-E` in a file and on standard output, and the rules of `-MD` each ended with status 0, the files with 0 or 4,096 bytes. With the patch each is an error with its reason, and no file is left.
+* Rach2: `vendor/tcc/rach2-write-errors.patch` ends every output with a look at its writes and its close, and removes one cut short. The disk of the case has 60 MiB since `105bb0c143`.
+* Status: unreported. The owner has it that nothing is posted to the project.
+* Next: `tccelf.c` on the branch mob, read on 2026-12-26, still passes over every `fwrite`, `fputc` and `fclose` of its output; it reports only an open or an `fdopen` that fails. A patch for mob would be the local one, made anew for its source.
+
+## TinyCC removes a device that its output names
+
+* Project: TinyCC 0.9.27, as above.
+* Fails: `tcc -c -o /dev/null p.c`, run by root, removes `/dev/null` and writes a regular file there, since `tcc_write_elf_file` unlinks whatever has the output's name before it opens it (`tccelf.c:1988`). GNU ld unlinks only a regular file or a symbolic link (`unlink_if_ordinary`).
+* Found: 2026-12-26 on the testing PC, milestone 95, task #7178: read in the function while the fault above was repaired, and then forced.
+* Reproduction: `mkfifo f; tcc -c -o f p.c & cat f > o; ls -l f`, which needs no root.
+* Evidence: with the steps above both compilers left a regular file in the pipe's place and its reader got nothing; with the patch the pipe is there and the reader has the object.
+* Rach2: `unlink_output` in `vendor/tcc/rach2-write-errors.patch` removes only a regular file or a symbolic link.
+* Status: unreported. The owner has it that nothing is posted to the project.
+* Next: the branch mob, read on 2026-12-26, has the same `unlink`.
 
 ## TinyCC's x86-64 call skips the copy of a structure before an argument x && y
 
@@ -203,10 +214,32 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 ## e2fsck -n ends with status 0 on a resize inode it found not valid
 
 * Project: e2fsprogs 1.47.4, `e2fsprogs-1.47.4.tar.gz` with SHA-256 `da274408...3b96`, which `vendor/e2fsprogs` pins; Ubuntu's 1.47.2 does the same.
-* Fails: `e2fsck -fn` of a volume whose resize inode names none of the reserved descriptor blocks prints "Resize inode not valid.  Recreate? no" and ends with status 0, with no warning that errors are left. `main` looks at the resize inode (`e2fsck/unix.c:1889`), where the answer "no" takes the volume's valid mark away (`e2fsck/problem.c:2648`), and then marks the volume valid for the passes (`unix.c:1900`), so the test at the end (`unix.c:2145`) finds nothing left. With `-p` the same volume ends with status 4, since the problem is not one that `-p` may repair (`problem.c:354` and `2620`).
-* Found: 2026-12-26 on the testing PC, milestone 95, task #7153: a grow in recovery was stopped while `resize2fs` wrote the resize inode anew. `fix_resize_inode` sets the inode's count to one block and zeroes its double indirect block before it makes the inode again (`resize/resize2fs.c:2818` and `2834`). Rach2's check at the mount reported the blocks that inode no longer named, and `e2fsck -fn` ended with 0.
-* Reproduction: `mke2fs -q -t ext2 -b 1024 v.img 16M`; `debugfs -R 'stat <7>' v.img` names the block after `(DIND)`; `debugfs -w -R 'sif <7> blocks 2' v.img`; `dd if=/dev/zero of=v.img bs=1024 seek=BLOCK count=1 conv=notrunc`; `e2fsck -fn v.img; echo $?` prints the question and 0, and `e2fsck -fp v.img; echo $?` prints 4.
+* Fails: `e2fsck -fn` of a volume whose resize inode names none of the reserved descriptor blocks prints "Resize inode not valid.  Recreate? no" and ends with status 0, with no warning that errors are left. `main` looks at the resize inode (`e2fsck/unix.c:1889`), where the answer "no" takes the volume's valid mark away (`e2fsck/problem.c:2648`), and then marks the volume valid for the passes (`unix.c:1900`), so the test at the end (`unix.c:2145`) finds nothing left. With `-p` the same volume ends with status 4, since the problem is not one that `-p` may repair (`problem.c:354` and `2620`). A wrong checksum of a group's descriptor is lost the same way: `check_super_block` finds it and takes the valid mark away (`e2fsck/super.c:1160` and `1166`) before the same line of `main` puts it back, so `-fn` prints "One or more block group descriptor checksums are invalid.  Fix? no" and ends with 0.
+* Found: 2026-12-26 on the testing PC, milestone 95, task #7153: a grow in recovery was stopped while `resize2fs` wrote the resize inode anew. `fix_resize_inode` sets the inode's count to one block and zeroes its double indirect block before it makes the inode again (`resize/resize2fs.c:2818` and `2834`). Rach2's check at the mount reported the blocks that inode no longer named, and `e2fsck -fn` ended with 0. The descriptor's checksum was met the same day in task #7208, where a driver made to leave out the checksum of `uninit_bg` passed a host test that read the status alone.
+* Reproduction: `mke2fs -q -t ext2 -b 1024 v.img 16M`; `debugfs -R 'stat <7>' v.img` names the block after `(DIND)`; `debugfs -w -R 'sif <7> blocks 2' v.img`; `dd if=/dev/zero of=v.img bs=1024 seek=BLOCK count=1 conv=notrunc`; `e2fsck -fn v.img; echo $?` prints the question and 0, and `e2fsck -fp v.img; echo $?` prints 4. For a descriptor: `mke2fs -q -t ext4 -b 4096 -O ^metadata_csum,^metadata_csum_seed,^orphan_file,^64bit,uninit_bg w.img 32M`; `printf '\0\0' | dd of=w.img bs=1 seek=4126 conv=notrunc`; `e2fsck -fn w.img; echo $?` prints the question and 0.
 * Evidence: the steps above on Ubuntu with 1.47.2 on 2026-12-26; in a Rach2 guest with 1.47.4, the volume of a grow stopped by `TEST_IO_BLOCK=5 TEST_IO_WRITE_ABORT=1 growroot`, whose record no commit keeps; the row `resize_unnamed_row` of `tests/host/ext2_hosttest.c`.
-* Rach2: nothing in e2fsprogs. The mount's check counts such blocks by themselves and marks the volume for e2fsck since `e43615f5b1`. `growroot` run again on such a volume stops at its `e2fsck -f -p` and does not grow it.
-* Status: unreported.
-* Next: read `unix.c` on the branch master, which was not done; then report it to linux-ext4 with the steps.
+* Rach2: `vendor/e2fsprogs/patches/read-only-check.patch` marks the volume valid between the looks at the descriptors and at the resize inode, and leaves the mark away when a "no" left a problem of the descriptors, with the test `f_resize_inode_no` in upstream's form. A wrong free count of the superblock alone still ends with 0, as upstream's `f_readonly_fsck` asks. The host tests run the host's e2fsck, so `run` of `tests/system/ext2cut/check.py` and `sound` of `tests/host/compat/ext2_volume_host.c` look for the words on the descriptors beside the status. The mount's check counts such blocks by themselves and marks the volume for e2fsck since `e43615f5b1`, and `growroot` run again on such a volume mends it and grows it.
+* Status: unreported. `unix.c` on the branch master, read on 2026-12-26, has the same order.
+* Next: report it to linux-ext4 with the steps and the patch.
+
+## e2fsck -n starts over without end on a group whose descriptor names no bitmap
+
+* Project: e2fsprogs 1.47.4, `e2fsprogs-1.47.4.tar.gz` with SHA-256 `da274408...3b96`, which `vendor/e2fsprogs` pins.
+* Fails: `e2fsck -fn` of a volume whose superblock does not open and whose first backup has descriptors of zeros behind it prints pass 1 and "Restarting e2fsck from the beginning..." again and again and never ends. A descriptor that names no block for a bitmap or for the inodes sets `invalid_bitmaps`; at the end of pass 1 `handle_fs_bad_blocks` (`e2fsck/pass1.c:2116`) gives the group new blocks and asks for a new start. With `-n` nothing of that is written, so the next start reads the same descriptors.
+* Found: 2026-12-26 on the testing PC, milestone 95, task #7193, among the states of a grow that was cut once in `resize2fs` and once more in the `e2fsck -fy` that mends it.
+* Reproduction: `mke2fs -q -t ext2 -b 1024 -N 256 v.img 32M`; `dd if=/dev/zero of=v.img bs=1 seek=1080 count=2 conv=notrunc` takes the magic number; `dd if=/dev/zero of=v.img bs=1 seek=8390720 count=64 conv=notrunc` takes the first descriptors behind the backup in block 8193; `timeout 10 e2fsck -fn v.img | grep -c ^Restarting`.
+* Evidence: the test `f_resize_inode_no` of the patch below, whose last line is 0 with the patch and the number of starts in 1,000 lines without it.
+* Rach2: `vendor/e2fsprogs/patches/read-only-check.patch` leaves out the new blocks and the new start when nothing may be written. The check then ends where it would read the bitmaps, with status 12.
+* Status: unreported. `pass1.c` on the branch master, read on 2026-12-26, has the same lines.
+* Next: report it to linux-ext4 with the steps and the patch.
+
+## KVM under Hyper-V stands at a software interrupt it delivers again
+
+* Project: the virtualization of the testing PC: WSL's Linux 6.18.58.1-microsoft-standard-WSL2, `kvm_amd` on Hyper-V's nested SVM, on an AMD Ryzen 9 7950X3D, with QEMU 10.2.1. The lines below are of Linux 6.18.58, since Rach2 keeps the source of neither layer.
+* Fails: a processor of the guest stays at one `int $0x80` for up to 3 s, taken out of the guest by interrupts of the host 160,000 to 190,000 times a second, and takes no interrupt of its own meanwhile. When a fault in the nested page tables breaks off the delivery of a software interrupt, KVM delivers it again itself (`svm_complete_interrupts`, `arch/x86/kvm/svm/svm.c:4196`). If an interrupt for the guest is pending too, it asks for an exit right after that delivery (`kvm_check_and_inject_events`, `arch/x86/kvm/x86.c:10405`), which `svm_vcpu_run` makes by a rescheduling interrupt to its own processor (`svm.c:4315`). That relies on the order the comment at `svm.c:4307` gives, that the event is delivered before an external interrupt ends the run. Under Hyper-V the exit comes first and gives the event back undelivered, so KVM begins again with the same state. Whether KVM may rely on that order, or Hyper-V breaks it, is not settled here.
+* Found: 2026-12-26 on the testing PC, milestone 95, task #7203: guests of `machine.stall.usb` on i686 stood still, with keys, a USB stick and the network, for 0.26 s and for 0.7 s, 10.6 and 5.7 s after the kernel had ended a process.
+* Reproduction: build [`int80.c`](stands/int80.c) as a static i686 program and make it `/init` of an initramfs; build [`shake.c`](stands/shake.c) as a shared library; run `SHAKE=1000 LD_PRELOAD=./shake.so qemu-system-x86_64 -accel kvm -cpu max -smp 4 -m 512M -kernel VMLINUZ -initrd INITRD -append console=ttyS0 -serial stdio -display none -no-reboot` with a kernel of Linux that runs i686 programs. The program prints each second how long its calls stood. QMP's `query-stats` of the vCPUs gives `irq_exits`, which rises by over 100 a millisecond in a stand and by some 1 otherwise.
+* Evidence: each guest watched every 10 ms. Debian's 6.12.107 with the i686 program, stopped after 25 s, when it had not got through its 12 s: 34 times over 40 host interrupts a millisecond for 10 ms or longer, 11.4 s over its four processors, the longest 2.97 s. Rach2's i686 kernel: 15 times, the longest 0.16 s. With the x86-64 program, which enters by `syscall`, on either kernel, and with either i686 guest without `shake.c`: none. In the stands `KVM_GET_VCPU_EVENTS` gives 0x80 as the number of the queued interrupt, which only the delivery again sets, and the program counter is at the `int $0x80`. The host's count of rescheduling interrupts rose by 39,823 on that processor in 210 ms.
+* Rach2: nothing in the kernel. The cases of `tests/run stall` print when the guest itself stood, so that a lost key press of that time is not taken for the kernel's.
+* Status: unreported. A search of the web on 2026-12-26 found no report of it.
+* Next: run the reproduction on an AMD host without Hyper-V, where the order should hold, and on an Intel host under Hyper-V, where KVM can ask for the exit by the preemption timer; then report it to kvm@vger.kernel.org and, if the order is Hyper-V's to keep, to Microsoft through WSL's issues.

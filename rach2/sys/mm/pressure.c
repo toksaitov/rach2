@@ -72,8 +72,8 @@ static uint64_t oom_kills_by[OOM_REASONS], oom_refused;
 
 /* The reasons as the kernel log names them, in the order of their OOM_
  * values. */
-static const char *const oom_reason_names[OOM_REASONS] = {"stall", "no progress", "out of memory",
-                                                          "memory.max", "swap"};
+static const char *const oom_reason_names[OOM_REASONS] = {
+    "stall", "no progress", "out of memory", "memory.max", "swap", "kernel heap"};
 
 /* The choice of a victim, one at a time, as Linux's oom_lock (mm/oom_kill.c):
  * only ever tried for (`mem_oom_begin`), since the caller may hold locks that
@@ -83,6 +83,13 @@ static const char *const oom_reason_names[OOM_REASONS] = {"stall", "no progress"
 static struct mutex oom_lock;
 static volatile uint32_t oom_chosen;
 
+/* The space of the last victim ended for the kernel heap, its record held, or
+ * NULL, and the tick of its kill, under `oom_lock`. What it gives the heap, its
+ * page tables above all, comes back as its last user frees it and not at a
+ * reap, after which `mem_oom_begin` waits for it no more. */
+static struct mm *heap_victim;
+static uint64_t heap_victim_at;
+
 /* The spaces of the victims whose pages a choice waits for, the newest
  * first, under `oom_spaces_lock`: each from its kill until its last user has
  * freed it (`mem_oom_freed`) or a reap has taken its private pages, the
@@ -90,9 +97,9 @@ static volatile uint32_t oom_chosen;
 static struct mm *oom_spaces;
 static struct spinlock oom_spaces_lock = SPINLOCK_INIT_NAMED("oom_spaces");
 
-/* How long a choice waits for a space that no process uses, while the
- * space's regions' lock refuses its reap: a second, as Linux's reaper tries
- * ten times a tenth of a second apart before it sets MMF_OOM_SKIP
+/* How long a choice waits for a space while the space's regions' lock refuses
+ * its reap, and again while a reap is under way: a second, as Linux's reaper
+ * tries ten times a tenth of a second apart before it sets MMF_OOM_SKIP
  * (mm/oom_kill.c). */
 #define OOM_REAP_WAIT TICK_HZ
 
@@ -118,6 +125,27 @@ static struct spinlock oom_spaces_lock = SPINLOCK_INIT_NAMED("oom_spaces");
  * (`mem_reclaim_in`), each source looking at KSWAPD_SCAN entries a batch,
  * since its scans pass over the frames of every other group. */
 #define GROUP_PASSES 8u
+
+/* The sources such a reclaim asks: the file cache, the pages of mapped files
+ * that no entry maps, and the page lists. */
+#define GROUP_CACHE    0
+#define GROUP_UNMAPPED 1
+#define GROUP_LISTS    2
+#define GROUP_SOURCES  3
+
+/* The most frames a fault needs at once: one for a page of a file that is not
+ * in memory, and one for the private copy that a store makes of it. */
+#define FAULT_NEEDS 2u
+
+/* The refusals at a group's memory.max in a row, each after which the group
+ * gave pages back, at which an instruction that has not ended meanwhile stands
+ * (`refused_row`): twice the pages of a gather of 16 elements that all cross a
+ * page's end, more than any other needs. */
+#define STAND_REFUSALS 64u
+
+/* The ticks in a row that a turn of kswapd rests for such pages, a tenth of a
+ * second, Linux's VMSCAN_THROTTLE_WRITEBACK. */
+#define KSWAPD_BUSY_RESTS (TICK_HZ / 10u)
 
 /* How long a direct reclaim that got nothing waits for kswapd's progress,
  * a tick, as Linux's VMSCAN_THROTTLE_NOPROGRESS waits a jiffy; and how long
@@ -152,44 +180,43 @@ static struct spinlock oom_spaces_lock = SPINLOCK_INIT_NAMED("oom_spaces");
 #define OOM_STALL_TICKS TICK_HZ
 
 /* The rule of a sustained stall (`stall_note`), systemd-oomd's limit on a
- * unit's memory pressure as Fedora sets it: memory's full pressure over ten
- * seconds at STALL_FULL_PCT per cent or more for STALL_TICKS, read once a
- * second, while memory is short and the working set is thrown out, each seen
- * within the last STALL_WINDOW, and over the STALL_TICKS the working set
- * read back at a STALL_REFAULT_PART of memory at least, or left with no
- * frame to come back to. Short is the free count under the low watermark at
- * some tick, or under the high watermark while kswapd reclaims toward it:
- * the allocation that takes the count under the low watermark wakes
- * kswapd, which keeps it between the two marks while the working set is
- * thrown out, so that a tick seldom finds it under the low one. Thrown out
- * is a page of the working set read back, or a second
- * with the free count under the min watermark at some tick and no page sent
- * to swap, written to an area or stored in zswap's pool, or a second in which
- * a user page found no free frame at all; no frame to come back to is one of
- * the last two within every STALL_WINDOW of the STALL_TICKS. The free count
- * is a sample of one tick, which a batch of reclaim or of the swap writer
- * lifts past a mark for a moment, so it is judged over the window of the
- * pressure itself. A burst that gives its memory back does not last that
- * long, a load that writes its memory out as it goes reads none of it back
- * and has its free count under the min watermark only while it writes to
- * swap, and a working set that no longer fits, whose pages reclaim evicts
- * and the faults read straight back or wait for frames that reclaim gives a
- * few at a time, does both. A second in which reclaim sent out at least
- * memory's frames over STALL_SENT_PART, and STALL_PROGRESS_PART times as
- * many pages as were read back from swap, with no second of the last
- * STALL_WINDOW that left the working set without a frame, is one of
- * progress, which starts the rule's time again. A load that fills memory
- * holds the pressure over the limit while it fills, and reads back a few
- * pages of the programs beside it while it writes its own out, one for
- * every 35 or more it sends; a working set that no longer fits reads back
- * one for every 3 to 7 it sends, each to be sent out again. The file pages
- * read back do not count, since the programs beside a load that fills
- * memory read theirs back as often as a thrash does. A page counts once as
- * it leaves for swap, written to an area or stored in the pool, and not
- * again when the pool writes it to its slot. Once swap is full the slots
- * that pages read back free let a few pages a second go out, where a load
- * that fills memory sends some 14,000 a second to the LENOVO's disk; the
- * part is a 256th of memory over ten seconds. */
+ * unit's memory pressure as Fedora sets it: the full pressure of a unit, a
+ * group right below the root or the programs in the root group itself
+ * (`psi_units_judge`), over ten seconds at STALL_FULL_PCT per cent or more for
+ * STALL_TICKS, read once a second, while memory is short and the working set is
+ * thrown out, each seen within the last STALL_WINDOW, and over the STALL_TICKS
+ * the working set read back at a STALL_REFAULT_PART of memory at least, or left
+ * with no frame to come back to. Short is the free count under the low
+ * watermark at some tick, or under the high watermark while kswapd reclaims
+ * toward it: the allocation that takes the count under the low watermark wakes
+ * kswapd, which keeps it between the two marks while the working set is thrown
+ * out, so that a tick seldom finds it under the low one. Thrown out is a page
+ * of the working set read back, or a second with the free count under the min
+ * watermark at some tick and no page sent to swap, written to an area or stored
+ * in zswap's pool, or a second in which a user page found no free frame at all;
+ * no frame to come back to is one of the last two within every STALL_WINDOW of
+ * the STALL_TICKS. The free count is a sample of one tick, which a batch of
+ * reclaim or of the swap writer lifts past a mark for a moment, so it is judged
+ * over the window of the pressure itself. A burst that gives its memory back
+ * does not last that long, a load that writes its memory out as it goes reads
+ * none of it back and has its free count under the min watermark only while it
+ * writes to swap, and a working set that no longer fits, whose pages reclaim
+ * evicts and the faults read straight back or wait for frames that reclaim
+ * gives a few at a time, does both. A second in which reclaim sent out at least
+ * memory's frames over STALL_SENT_PART, and STALL_PROGRESS_PART times as many
+ * pages as were read back from swap, with no second of the last STALL_WINDOW
+ * that left the working set without a frame, is one of progress, which starts
+ * the rule's time again. A load that fills memory holds the pressure over the
+ * limit while it fills, and reads back a few pages of the programs beside it
+ * while it writes its own out, one for every 35 or more it sends; a working set
+ * that no longer fits reads back one for every 3 to 7 it sends, each to be sent
+ * out again. The file pages read back do not count, since the programs beside a
+ * load that fills memory read theirs back as often as a thrash does. A page
+ * counts once as it leaves for swap, written to an area or stored in the pool,
+ * and not again when the pool writes it to its slot. Once swap is full the
+ * slots that pages read back free let a few pages a second go out, where a load
+ * that fills memory sends some 14,000 a second to the LENOVO's disk; the part
+ * is a 256th of memory over ten seconds. */
 #define STALL_FULL_PCT      50u
 #define STALL_TICKS         (20u * TICK_HZ)
 #define STALL_WINDOW        (10u * TICK_HZ)
@@ -198,18 +225,19 @@ static struct spinlock oom_spaces_lock = SPINLOCK_INIT_NAMED("oom_spaces");
 #define STALL_SENT_PART     2560u
 
 /* The rule of swap nearly full (`stall_note`), systemd-oomd's SwapUsedLimit of
- * 90%: a reading that finds SWAP_FULL_TENTHS of swap's slots used, with memory
- * short in its second, makes a victim due at once, chosen among the spaces that
- * hold more than a twentieth of swap, as systemd-oomd chooses among the groups
- * that hold over 5% of it (`mem_oom_kill_in`). A runaway fills swap as it fills
- * memory, and each page it sends out is progress to the rule of a sustained
- * stall, whose time starts only once swap is full and nothing more goes out; in
- * its 20 s the runaway takes every frame reclaim gives back, and the desktop
- * beside it takes no input. systemd-oomd asks for memory 90% used as well;
- * short is the kernel's own sign of that, and a machine whose memory has room
- * loses nothing, whatever its swap holds. After a victim, or none, the rule
- * waits until a reading finds swap under the limit again, since pages in swap
- * that no process owns, a tmpfs file's, would otherwise end a process each
+ * 90%: a reading that finds more than SWAP_FULL_TENTHS of swap's slots used and
+ * of memory too, by what /proc/meminfo's MemAvailable leaves (`mem_available`),
+ * makes a victim due at once, chosen among the spaces that hold more than a
+ * twentieth of swap, as systemd-oomd chooses among the groups that hold over 5%
+ * of it (`mem_oom_kill_in`). A runaway fills swap as it fills memory, and each
+ * page it sends out is progress to the rule of a sustained stall, whose time
+ * starts only once swap is full and nothing more goes out; in its 20 s the
+ * runaway takes every frame reclaim gives back, and the desktop beside it takes
+ * no input. A machine whose memory has room loses nothing, whatever its swap
+ * holds, as pages that no program has used for days leave it full while the
+ * free count passes under a watermark each second. After a victim, or none, the
+ * rule waits until a reading finds swap under the limit again, since pages in
+ * swap that no process owns, a tmpfs file's, would otherwise end a process each
  * second. */
 #define SWAP_FULL_TENTHS 9u
 
@@ -275,25 +303,27 @@ static volatile unsigned int direct_active;
 /* The rule of a sustained stall (`stall_note`): the tick of its last reading,
  * the working set read back and the pages sent to swap by then, and whether a
  * tick since found memory short and the free count under the min watermark; the
- * last tick that found memory short, and the last readings that found the
+ * last second with a tick that found memory short, by the reading at its end,
+ * and whether the last one had one; the last readings that found the
  * working set read back, found a second under the min watermark with nothing
- * sent to swap, and found a second in which a user page had no frame; whether
- * the rule has held since the tick `stall_since_tick`, the working set read
- * back by then, and whether no frame was left to come back to throughout; what
- * the reading that made a victim due found, for the log, and its rule,
- * OOM_STALL or OOM_SWAP; and whether one is due. Under `rules_lock`, but for
- * `stall_bare`, which `mem_frames_ran_out` sets in any context, and the first
- * look at `stall_due`. */
+ * sent to swap, and found a second in which a user page had no frame; the count
+ * of the rule's restarts, from 1, by which a unit's hold is known to have ended
+ * (`struct psi_hold`); what the reading that made a victim due found, for the
+ * log, with the unit, and its rule, OOM_STALL or OOM_SWAP; and whether one is
+ * due. Under `rules_lock`, but for `stall_bare`, which `mem_frames_ran_out`
+ * sets in any context, and the first look at `stall_due`. */
 static uint64_t stall_read_at, stall_last, stall_out;
-static int stall_short, stall_scant;
+static int stall_short, stall_scant, stall_lately;
 static volatile int stall_bare;
 static uint64_t stall_short_at, stall_back_at, stall_scant_at, stall_bare_at;
-static uint64_t stall_since_tick, stall_base;
-static int stall_held, stall_starved;
-static uint32_t due_full, due_ticks;
+static uint32_t stall_round = 1;
+static uint32_t due_full, due_ticks, due_unit;
 static uint64_t due_refaults, due_swap_used, due_swap_total;
 static int due_starved, due_reason;
 static volatile int stall_due;
+/* The unit whose victim is chosen for OOM_STALL (`oom_consider`). Under
+ * `oom_lock`. */
+static uint32_t stall_unit;
 /* Whether the rule of swap nearly full may make a victim due, from a
  * reading that found swap under its limit to the next victim it chooses.
  * Under `rules_lock`. */
@@ -328,6 +358,13 @@ static volatile uint32_t frames_kept_until;
 static volatile uint32_t rank_second = 1;
 static uint64_t rank_read_at;
 
+/* The frames within memory.low that the rounds of all threads passed over
+ * since the free count was last at the min watermark, less LOW_GIVES for each
+ * frame those rounds gave back (`low_worn`). Under `counts_lock`, but for the
+ * first look. */
+#define LOW_GIVES 16u
+static volatile uint32_t low_passed;
+
 /* The rounds of the sources, by any thread, that met their request: each
  * starts every thread's count of short rounds again (`mem_low_state`,
  * `reclaim_batch`). Moved by an atomic step. */
@@ -338,6 +375,11 @@ static struct mem_low_state boot_low;
 static struct mem_low_state *low_state(void)
 {
     return current_proc ? &current_proc->reclaim_low : &boot_low;
+}
+
+void mem_reclaim_busy(void)
+{
+    low_state()->busy++;
 }
 
 /* The working set read back as kswapd, which alone reads its own, and as
@@ -623,6 +665,28 @@ size_t mem_wmark_high(void)
     return wmark_high;
 }
 
+size_t mem_file_frames(void)
+{
+    size_t held = lru_file_frames(), cached = filecache_pages(), listed;
+    struct shmem_counts tables;
+    struct lru_counts lists;
+
+    lru_counts(&lists);
+    shmem_counts(&tables);
+    listed = lists.pages[LRU_INACTIVE_FILE] + lists.pages[LRU_ACTIVE_FILE];
+    return pc_resident() + (held > cached ? held : cached) +
+           (listed > tables.disk ? listed - tables.disk : 0);
+}
+
+size_t mem_available(void)
+{
+    size_t kept = mem_wmark_high();
+    size_t frames =
+        frame_free_total() + bcache_resident() + mem_file_frames() + kheap_reclaimable();
+
+    return frames > kept ? frames - kept : 0;
+}
+
 /** Mark the current thread's system call as refused a frame, for
  * `mem_call_wait`, unless it reads pages back for swapoff, whose shortage
  * fails the swapoff (`process.h`, `swapoff`). */
@@ -630,6 +694,19 @@ static void call_refused(void)
 {
     if (current_proc && !in_interrupt() && !current_proc->swapoff) {
         current_proc->call_refused = 1;
+    }
+}
+
+/* The longest run of the kernel heap's pages that a fault or a system call
+ * waits for: the eight of Linux's PAGE_ALLOC_COSTLY_ORDER, and a stack's
+ * guard. */
+#define HEAP_WAIT_RUN 9u
+
+void mem_heap_refused(uint32_t count)
+{
+    if (current_proc && !in_interrupt() && count <= HEAP_WAIT_RUN) {
+        current_proc->heap_refused = count;
+        call_refused();
     }
 }
 
@@ -795,13 +872,11 @@ int mem_would_take(int user_page)
     return may_take(user_page, &floor, &turn);
 }
 
-/** The buffer cache as a source: its walks start at its oldest buffer, so
- * a second pass at once would look at the same buffers. */
+/** The buffer cache as a source. */
 static uint32_t bcache_source(struct mem_shrinker *s, struct mem_shrink_control *sc)
 {
     (void)s;
-    sc->same = 1;
-    return bcache_scan(sc->want, sc->scan, sc->may_sleep, &sc->written, &sc->scanned);
+    return bcache_scan(sc->want, sc->scan, sc->may_sleep, &sc->written, &sc->scanned, &sc->same);
 }
 
 /** The buffer cache's count of changes (`bcache_changes`). */
@@ -815,7 +890,7 @@ static uint64_t bcache_source_changes(struct mem_shrinker *s)
 static uint32_t filecache_source(struct mem_shrinker *s, struct mem_shrink_control *sc)
 {
     (void)s;
-    return filecache_scan(sc->want, sc->scan, &sc->scanned, &sc->same);
+    return filecache_scan(sc->want, sc->turn, sc->scan, &sc->scanned, &sc->same);
 }
 
 /** The file cache's changes, and every frame whose last user entry went,
@@ -883,8 +958,9 @@ static uint64_t unmapped_source_changes(struct mem_shrinker *s)
 
 /* The caches, and the pages of mapped files that are on no list, the last,
  * which reclaim asks before the registered shrinkers. */
-#define CACHE_SOURCES   4
-#define UNMAPPED_SOURCE 3
+#define CACHE_SOURCES    4
+#define FILECACHE_SOURCE 1
+#define UNMAPPED_SOURCE  3
 static struct mem_shrinker cache_sources[CACHE_SOURCES] = {
     MEM_SHRINKER_INIT("bcache", NULL, bcache_source, bcache_source_changes),
     MEM_SHRINKER_INIT("filecache", NULL, filecache_source, filecache_source_changes),
@@ -892,12 +968,14 @@ static struct mem_shrinker cache_sources[CACHE_SOURCES] = {
     MEM_SHRINKER_INIT("unmapped", NULL, unmapped_source, unmapped_source_changes)};
 
 /* What the rounds of one batch of reclaim share: the entries each source
- * may look at; whether it may write back and sleep, kswapd's; whether the
- * frames go to the two kinds of pages by their sizes alone
+ * may look at, and those the file page cache may let go for the frames it is
+ * asked for now (`cache_turn`); whether it may write back and sleep, kswapd's;
+ * whether the frames go to the two kinds of pages by their sizes alone
  * (`lru_file_share`'s `equal`); and the dirty entries written back and the
  * entries looked at so far, which the reclaim's thread alone adds up. */
 struct reclaim_ask {
     uint32_t scan;
+    uint32_t turn;
     int can_write;
     int equal;
     uint32_t written;
@@ -941,7 +1019,8 @@ static uint32_t source_ask(struct mem_shrinker *s, uint32_t want, uint32_t file,
     struct mem_low_state *low = low_state();
     uint64_t changes = s->changes ? s->changes(s) : 0;
     uint32_t freed, start, took, flags;
-    int passed = low->passed, can_write = a->can_write;
+    uint32_t passed = low->passed;
+    int can_write = a->can_write;
 
     if (source_skipped(s, changes, can_write)) {
         return 0;
@@ -949,6 +1028,7 @@ static uint32_t source_ask(struct mem_shrinker *s, uint32_t want, uint32_t file,
     k_memset(&sc, 0, sizeof(sc));
     sc.want = want;
     sc.file = file;
+    sc.turn = a->turn;
     sc.scan = a->scan;
     sc.may_sleep = can_write;
     low->passed = 0;
@@ -969,14 +1049,14 @@ static uint32_t source_ask(struct mem_shrinker *s, uint32_t want, uint32_t file,
     s->counts.written += sc.written;
     if (freed == 0) {
         s->counts.fruitless++;
-        /* The pass marks it through `low_state` (`mem_frame_protected`). */
-        if (sc.same && s->changes && !low_state()->passed) {
+        /* The pass counts them through `low_state` (`mem_frame_protected`). */
+        if (sc.same && s->changes && low_state()->passed == 0) {
             s->idle[can_write] = 1;
             s->idle_at[can_write] = changes;
         }
     }
     spin_unlock_irqrestore(&counts_lock, flags);
-    low->passed |= passed;
+    low->passed += passed;
     a->written += sc.written;
     a->scanned += sc.scanned;
     return freed;
@@ -1000,16 +1080,50 @@ static size_t unmapped_pages(void)
     return files.disk > listed + least ? files.disk - listed : least;
 }
 
-/** The pages the source `i` of `cache_sources` holds, which reclaim
- * counts with the file lists (`lru_file_share`), as /proc/meminfo counts
- * the caches' in Buffers and Cached. */
+/** The frames that files have in memory, mapped or not, each once: the file
+ * page cache lends its own to a mapped file's table (`lru_file_frames`). While
+ * the lists are off, which count them, what the larger of the two holds. */
+static size_t files_held(void)
+{
+    struct shmem_counts files;
+    size_t held = lru_file_frames(), cached = filecache_pages();
+
+    shmem_counts(&files);
+    held = held > cached ? held : cached;
+    return held > files.disk ? held : files.disk;
+}
+
+/** The file page cache's pages that no entry maps, for the file side's size:
+ * the lists have the others, and counted twice they would make the anonymous
+ * side seem half of what it is and the inactive file pages never few beside the
+ * active ones. Nothing counts them, so they are the frames of files that are
+ * neither on the file lists nor unmapped in a file's table, and an eighth of
+ * the cache's pages at the least, as `unmapped_pages` has it. */
+static size_t cached_unmapped(void)
+{
+    size_t cached = filecache_pages(), held = files_held(), other;
+    struct shmem_counts files;
+    struct lru_counts lru;
+
+    shmem_counts(&files);
+    lru_counts(&lru);
+    other = lru.pages[LRU_INACTIVE_FILE] + lru.pages[LRU_ACTIVE_FILE];
+    other = files.disk > other ? files.disk : other;
+    held = held > other ? held - other : 0;
+    held = held > cached / 8u ? held : cached / 8u;
+    return held < cached ? held : cached;
+}
+
+/** The pages of the source `i` of `cache_sources` that reclaim counts with the
+ * file lists (`lru_file_share`), as /proc/meminfo counts the caches' in Buffers
+ * and Cached. */
 static size_t cache_pages(int i)
 {
     switch (i) {
     case 0:
         return bcache_resident();
-    case 1:
-        return filecache_pages();
+    case FILECACHE_SOURCE:
+        return cached_unmapped();
     case 2:
         return pc_resident();
     default:
@@ -1024,15 +1138,13 @@ static size_t cache_pages(int i)
  * kswapd's turn has just freed among them, which only kswapd's call of the
  * heap's shrinker gives back, as Linux's allocator drains its per-CPU lists
  * (drain_all_pages) before it judges zone_reclaimable_pages against min. The
- * pages of mapped files that no entry maps are on no list: what the files hold
- * (`shmem_counts`) beyond the pages of files that the lists have, locked ones
+ * pages of files that no entry maps are on no list: what the files hold
+ * (`files_held`) beyond the pages of files that the lists have, locked ones
  * among them, which is never too many. */
 static size_t reclaimable_frames(void)
 {
+    size_t n, listed, held = files_held();
     struct lru_counts c;
-    struct shmem_counts files;
-    size_t n, listed;
-    int i;
 
     lru_counts(&c);
     n = c.pages[LRU_INACTIVE_FILE] + c.pages[LRU_ACTIVE_FILE] + kheap_reclaimable();
@@ -1040,16 +1152,13 @@ static size_t reclaimable_frames(void)
     if (lru_anon_reclaimable()) {
         n += c.pages[LRU_INACTIVE_ANON] + c.pages[LRU_ACTIVE_ANON];
     }
-    for (i = 0; i < UNMAPPED_SOURCE; i++) {
-        n += cache_pages(i);
-    }
-    shmem_counts(&files);
-    return n + (files.disk > listed ? files.disk - listed : 0);
+    n += bcache_resident() + pc_resident();
+    return n + (held > listed ? held - listed : 0);
 }
 
 /* What each source of the file side owes of a frame from the batches before,
- * in 1/LRU_SHARE_ONE frames: the caches', in their order, then the file
- * lists' (`file_part`). Under `counts_lock`. */
+ * in 1/LRU_SHARE_ONE frames: the caches', in their order, then the whole
+ * side's (`file_part`). Under `counts_lock`. */
 static uint32_t file_carry[CACHE_SOURCES + 1];
 
 /** The frames of a batch of `want` that a source of the file side, which
@@ -1066,6 +1175,30 @@ static uint32_t file_part(uint32_t want, uint32_t share, size_t size, size_t fil
     owed = (uint64_t)want * tick_div64((uint64_t)share * size, file, NULL) + *carry;
     *carry = (uint32_t)owed & (LRU_SHARE_ONE - 1u);
     return (uint32_t)(owed >> LRU_SHARE_SHIFT);
+}
+
+/* The pages that the scan of an inactive list judges for each frame asked for,
+ * at the most (`lru_shrink`), which the file page cache may let go as well once
+ * a batch gave nothing. */
+#define TURN_LOOKS 4u
+
+/**
+ * The pages the file page cache may let go for the `part` frames it owes
+ * (`filecache_scan`'s `turn`). As many: `part` is the cache's size in the file
+ * side's, mapped pages and all, so its order turns once while the lists' scans
+ * take as many pages as they hold, which look at each page twice at the most.
+ * After a batch that gave nothing (`a->equal`) as many as the lists judge then,
+ * so that kswapd's turn, which ends once those have gone round twice
+ * (`reclaim_depth`), has seen the cache's pages too. And all it may look at
+ * while the thread's rounds fall short with pages within memory.low about,
+ * which `protect_scan` counts on.
+ */
+static uint32_t cache_turn(uint32_t part, const struct reclaim_ask *a)
+{
+    if (low_state()->scanned != 0) {
+        return a->scan;
+    }
+    return a->equal ? part * TURN_LOOKS : part;
 }
 
 /* The names one batch of kswapd's looks at (`names_ask`): with one for each
@@ -1106,54 +1239,63 @@ static void names_ask(void)
 /**
  * Ask the caches, the unmapped pages of mapped files after them, and then each
  * registered shrinker until `want` frames came back, the page lists last;
- * returns how many came back. While the anonymous lists can be reclaimed
- * (`lru_anon_reclaimable`), each of the first four is asked for its part of the
- * file side's share (`lru_file_share`, with `a->equal`), by its size, and the
- * page lists for their file lists' part and the rest of `want` of their
- * anonymous lists, so that every source of the file side turns over at one
- * rate, as Linux's page cache and its buffers age on the same file lists. Were
+ * returns how many came back. Each of the first four is asked for its part of
+ * the file side's share (`lru_file_share`, with `a->equal`), by its size, and
+ * the page lists for what that leaves of the share, of their file lists, and
+ * for the rest of `want`, the anonymous side's own share, of their anonymous
+ * ones, so that every source of the file side turns over at one rate, as
+ * Linux's page cache and its buffers age on the same file lists. The file page
+ * cache's part is by all its pages, those that entries map too, since its order
+ * has them all, and it lets go as many and no more (`cache_turn`): most give
+ * no frame, which their file lists then owe. Asked of the anonymous lists
+ * instead, what the caches fell short of sent a program's memory to swap beside
+ * any large read through a mapping, whatever share the file side had. Were
  * the unmapped pages asked for all of `want`, a file that a program reads
  * through a moving window would go while cold anonymous pages stood; after a
  * batch that gave nothing they are asked for one frame at the least, since
- * kswapd's turn waits for their walk to come round. Otherwise the four are
- * asked in their order for all of `want`, then the page lists' file lists,
- * since nothing is weighed against them. The name cache is asked first in a
- * round that may write, kswapd's (`names_ask`).
+ * kswapd's turn waits for their walk to come round.
+ *
+ * While the anonymous lists cannot be reclaimed (`lru_anon_reclaimable`), the
+ * share is all of `want`, and the page lists are asked for whatever the four
+ * did not give. Were the buffer cache asked for all of `want` first, the few
+ * buffers that say where a mapped file lies would go at each batch, and each
+ * read of that file would wait for them under the file's lock, which keeps
+ * reclaim from its pages: the batches would then give nothing and take those
+ * buffers again. Only a round of direct reclaim that found no frame asks the
+ * four in their order for all of `want`, since a program may be ended after it;
+ * kswapd goes on past its rounds that give nothing (`reclaim_to`). The name
+ * cache is asked first in a round that may write, kswapd's (`names_ask`).
  */
 static uint32_t sources_round(uint32_t want, struct reclaim_ask *a)
 {
     struct mem_shrinker *s;
     size_t size[CACHE_SOURCES], caches = 0, lists;
-    uint32_t got = 0, share, owed[CACHE_SOURCES], part, file = want, flags;
+    uint32_t got = 0, share, owed[CACHE_SOURCES], part, side, flags;
     int i;
 
     if (a->can_write) {
         names_ask();
     }
-    if (!lru_anon_reclaimable()) {
-        for (i = 0; i < CACHE_SOURCES && got < want; i++) {
-            got += source_ask(&cache_sources[i], want - got, 0, a);
+    for (i = 0; i < CACHE_SOURCES; i++) {
+        size[i] = cache_pages(i);
+        caches += size[i];
+    }
+    share = lru_file_share(caches, a->equal, &lists);
+    flags = spin_lock_irqsave(&counts_lock);
+    size[FILECACHE_SOURCE] = filecache_pages();
+    for (i = 0; i < CACHE_SOURCES; i++) {
+        owed[i] = file_part(want, share, size[i], caches + lists, &file_carry[i]);
+    }
+    side = file_part(want, share, 1, 1, &file_carry[CACHE_SOURCES]);
+    spin_unlock_irqrestore(&counts_lock, flags);
+    for (i = 0; i < CACHE_SOURCES; i++) {
+        part = owed[i] < want - got ? owed[i] : want - got;
+        if (i == UNMAPPED_SOURCE && part == 0 && a->equal && got < want) {
+            part = 1;
         }
-    } else {
-        for (i = 0; i < CACHE_SOURCES; i++) {
-            size[i] = cache_pages(i);
-            caches += size[i];
-        }
-        share = lru_file_share(caches, a->equal, &lists);
-        flags = spin_lock_irqsave(&counts_lock);
-        for (i = 0; i < CACHE_SOURCES; i++) {
-            owed[i] = file_part(want, share, size[i], caches + lists, &file_carry[i]);
-        }
-        file = file_part(want, share, lists, caches + lists, &file_carry[CACHE_SOURCES]);
-        spin_unlock_irqrestore(&counts_lock, flags);
-        for (i = 0; i < CACHE_SOURCES; i++) {
-            part = owed[i] < want - got ? owed[i] : want - got;
-            if (i == UNMAPPED_SOURCE && part == 0 && a->equal && got < want) {
-                part = 1;
-            }
-            if (part != 0) {
-                got += source_ask(&cache_sources[i], part, 0, a);
-            }
+        if (part != 0) {
+            a->turn = cache_turn(part, a);
+            got += source_ask(&cache_sources[i], part, 0, a);
         }
     }
     for (s = shrinker_first(); s; s = shrinker_next(s)) {
@@ -1161,7 +1303,13 @@ static uint32_t sources_round(uint32_t want, struct reclaim_ask *a)
             shrinker_put(s);
             break;
         }
-        got += source_ask(s, want - got, file, a);
+        got += source_ask(s, want - got, side > got ? side - got : 0, a);
+    }
+    if (got == 0 && !a->can_write && !lru_anon_reclaimable()) {
+        a->turn = a->scan;
+        for (i = 0; i < CACHE_SOURCES && got < want; i++) {
+            got += source_ask(&cache_sources[i], want - got, 0, a);
+        }
     }
     return got;
 }
@@ -1183,6 +1331,39 @@ static uint64_t protect_scan(uint32_t scan)
         lists = 2u * (lists + c.pages[LRU_INACTIVE_ANON] + c.pages[LRU_ACTIVE_ANON]);
     }
     return 2u * (filecache_pages() + lists + scan);
+}
+
+/**
+ * Count a round that passed over `passed` frames within memory.low and gave
+ * back `got`, and say whether the frames outside memory.low are worn out: with
+ * the free count under the min watermark all the while, the rounds of all
+ * threads passed over as many protected frames as two looks at every entry come
+ * to (`protect_scan`), past LOW_GIVES for each frame they gave back. A round
+ * that gives back what faults read a moment ago meets its request and starts
+ * every thread's own count again: with nothing else left outside memory.low,
+ * the programs beside a runaway lived on such frames, the runaway waited at the
+ * reserve, and the protected frames, which nothing took, counted as frames
+ * reclaim could give back, so that no process was ended. Such rounds pass over
+ * some 50 protected frames and more for each frame they get. Linux calls the
+ * pressure critical when reclaim gets fewer than one page in 20 it looks at
+ * (vmpressure_level_critical, mm/vmpressure.c).
+ */
+static int low_worn(uint32_t passed, uint32_t got, uint32_t scan)
+{
+    uint64_t need, sum, paid = (uint64_t)got * LOW_GIVES;
+    int over = frame_free_count() >= wmark_min;
+    uint32_t flags;
+
+    if (passed == 0 && low_passed == 0) {
+        return 0;
+    }
+    need = protect_scan(scan);
+    flags = spin_lock_irqsave(&counts_lock);
+    sum = over ? 0 : (uint64_t)low_passed + passed;
+    sum = sum > paid ? sum - paid : 0;
+    low_passed = (uint32_t)(sum < need ? sum : need);
+    spin_unlock_irqrestore(&counts_lock, flags);
+    return sum >= need;
 }
 
 /* The counts of the inactive lists' scans at which a turn of kswapd has
@@ -1268,6 +1449,8 @@ static int reclaim_depth_reached(const struct reclaim_depth *d)
  * reclaim makes one round a batch and, once its count is reached, takes the
  * protected frames and starts its count again, as each of Linux's
  * do_try_to_free_pages calls makes its whole pass before memcg_low_reclaim.
+ * While the frames outside memory.low are worn out (`low_worn`), it takes the
+ * protected ones after each such round, whatever its count.
  * In the stall suite's capacity case, where the caches gave a frame or two
  * a round outside memory.low, every batch after the count took protected
  * frames and fed the holder with them, 647 breaches in 20 s, until the
@@ -1285,10 +1468,13 @@ static uint32_t reclaim_batch_round(struct mem_low_state *low, uint32_t want, st
     struct swap_counts swapped;
     uint64_t need = 0;
     uint32_t got, freed;
+    int worn;
 
     for (;;) {
         low->passed = 0;
         got = sources_round(want, a);
+        /* The round counts them through `low_state` (`mem_frame_protected`). */
+        worn = low_worn(low_state()->passed, got, a->scan);
         if (got >= want) {
             (void)ref_add(&low_epoch, 1u);
             return got;
@@ -1296,8 +1482,7 @@ static uint32_t reclaim_batch_round(struct mem_low_state *low, uint32_t want, st
         if (got != 0 && a->can_write) {
             return got;
         }
-        /* The round marks it through `low_state` (`mem_frame_protected`). */
-        if (!low_state()->passed) {
+        if (low_state()->passed == 0) {
             return got;
         }
         swap_counts(&swapped);
@@ -1313,7 +1498,7 @@ static uint32_t reclaim_batch_round(struct mem_low_state *low, uint32_t want, st
         }
         low->scanned += a->scan;
         if (!a->can_write) {
-            if (low->scanned < need) {
+            if (!worn && low->scanned < need) {
                 return got;
             }
             break;
@@ -1346,6 +1531,7 @@ static uint32_t reclaim_batch(uint32_t want, struct reclaim_ask *a)
     got = reclaim_batch_round(low, want, a);
     saved.epoch = low->epoch;
     saved.scanned = low->scanned;
+    saved.busy = low->busy;
     *low = saved;
     return got;
 }
@@ -1364,7 +1550,7 @@ int mem_frame_protected(uintptr_t phys)
     }
     id = paging_frame_group(phys);
     if (id > 0 && charge_ops->protected(id)) {
-        low->passed = 1;
+        low->passed++;
         return 1;
     }
     return 0;
@@ -1382,54 +1568,79 @@ int mem_reclaim_group(void)
     return current_proc && current_proc->reclaim_for;
 }
 
+/* What a reclaim for a group may still look at: the entries of each source, and
+ * how often its walk of the unmapped pages has come to the end of the files,
+ * after the second of which it has seen each file whole, wherever it began. */
+struct group_depth {
+    uint32_t left[GROUP_SOURCES];
+    uint32_t ends;
+};
+
 /**
- * One scan of `source`, the file cache (0) or the page lists (1), for up to
- * `want` frames within what is left of `*budget` entries, which it takes
- * what it looked at from; a scan that looked at nothing ends the budget.
+ * One scan of `source` for the group `t`, for up to `want` frames within what
+ * is left of its entries in `d`, from which it takes what it looked at. A scan
+ * that looked at nothing ends them, but for the walk of the unmapped pages,
+ * which may stand behind the last file as it begins and ends at its second end.
  * Returns the frames freed. The scan of the lists gives way as it goes, since
  * the caller holds nothing.
  */
-static uint32_t group_scan(int source, uint32_t want, uint32_t *budget)
+static uint32_t group_scan(const struct mem_target *t, int source, uint32_t want,
+                           struct group_depth *d)
 {
-    uint32_t seen = 0, scan = *budget < KSWAPD_SCAN ? *budget : KSWAPD_SCAN, freed, file, flags;
-    int same;
+    uint32_t *left = &d->left[source], seen = 0, freed, file, flags;
+    uint32_t scan = *left < KSWAPD_SCAN ? *left : KSWAPD_SCAN;
+    int same, ended, over;
 
-    if (source == 0) {
-        freed = filecache_scan(want, scan, &seen, &same);
+    if (source == GROUP_CACHE) {
+        freed = filecache_scan(want, want, scan, &seen, &same);
+        over = seen == 0;
+    } else if (source == GROUP_UNMAPPED) {
+        freed = filemap_scan_group(t->hand, want, scan, &seen, &ended);
+        d->ends += (uint32_t)ended;
+        over = d->ends >= 2u;
     } else {
         /* The lists are every group's, so their sizes and costs say nothing
          * of this one's; the file lists' share is vm.swappiness's alone. */
-        file = want - want * (uint32_t)vm_swappiness / 200u;
+        file = t->files ? LRU_FILES_ALONE : want - want * (uint32_t)vm_swappiness / 200u;
         freed = lru_shrink(want, file, scan, 1, &seen);
+        over = seen == 0;
     }
-    *budget = seen == 0 || seen >= *budget ? 0 : *budget - seen;
+    *left = over || seen >= *left ? 0 : *left - seen;
     flags = spin_lock_irqsave(&counts_lock);
     scanned_direct += seen;
     spin_unlock_irqrestore(&counts_lock, flags);
     return freed;
 }
 
-uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
+/**
+ * Take back up to `want` frames of the group `t`, looking at no more than `d`
+ * says, a batch of each source at a time. Once some came back it ends after as
+ * many rounds as those take and GROUP_PASSES more: its caller sees whether they
+ * are enough, and the rest of a depth of whole lists would only look for more.
+ * Returns the frames freed.
+ */
+static uint32_t group_reclaim(const struct mem_target *t, uint32_t want, struct group_depth *d)
 {
-    uint32_t got = 0, ask, freed, flags;
-    uint32_t budget[2] = {GROUP_PASSES * KSWAPD_SCAN, GROUP_PASSES * KSWAPD_SCAN};
+    uint32_t got = 0, ask, freed, flags, rounds = 0;
+    uint32_t most = want / RECLAIM_BATCH + GROUP_PASSES;
     unsigned long pflags;
+    int i;
 
-    if (!current_proc || want == 0) {
-        return 0;
-    }
     psi_memstall_limit_enter(&pflags);
     current_proc->reclaiming++;
     current_proc->reclaim_for = t;
-    while (got < want && (budget[0] != 0 || budget[1] != 0)) {
+    while (got < want && (got == 0 || rounds < most) &&
+           (d->left[GROUP_CACHE] | d->left[GROUP_UNMAPPED] | d->left[GROUP_LISTS]) != 0) {
         ask = want - got < RECLAIM_BATCH ? want - got : RECLAIM_BATCH;
-        freed = budget[0] != 0 ? group_scan(0, ask, &budget[0]) : 0;
-        if (freed < ask && budget[1] != 0) {
-            sched_give_way();
-            freed += group_scan(1, ask - freed, &budget[1]);
+        freed = 0;
+        for (i = 0; i < GROUP_SOURCES && freed < ask; i++) {
+            if (d->left[i] != 0) {
+                freed += group_scan(t, i, ask - freed, d);
+                sched_give_way();
+            }
         }
         got += freed;
-        sched_give_way();
+        rounds++;
     }
     current_proc->reclaim_for = NULL;
     current_proc->reclaiming--;
@@ -1438,6 +1649,55 @@ uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
     spin_unlock_irqrestore(&counts_lock, flags);
     psi_memstall_limit_leave(&pflags);
     return got;
+}
+
+uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
+{
+    struct group_depth d;
+    int i;
+
+    if (!current_proc || want == 0) {
+        return 0;
+    }
+    for (i = 0; i < GROUP_SOURCES; i++) {
+        d.left[i] = GROUP_PASSES * KSWAPD_SCAN;
+    }
+    d.ends = 0;
+    return group_reclaim(t, want, &d);
+}
+
+/** Two looks at each page, since one that an entry reached is judged again
+ * before it goes: the lists' twice over, as a scan of them for a group shares
+ * its looks between the active list and the inactive one. */
+uint32_t mem_reclaim_in_whole(const struct mem_target *t, uint32_t want, uint64_t until)
+{
+    struct lru_counts c;
+    struct group_depth d;
+    uint32_t got, busy;
+
+    if (!current_proc || want == 0) {
+        return 0;
+    }
+    for (;;) {
+        lru_counts(&c);
+        busy = low_state()->busy;
+        d.left[GROUP_CACHE] = 2u * filecache_pages() + KSWAPD_SCAN;
+        d.left[GROUP_UNMAPPED] = 0xFFFFFFFFu; /* to the second end */
+        d.left[GROUP_LISTS] =
+            4u * (uint32_t)(c.pages[LRU_INACTIVE_FILE] + c.pages[LRU_ACTIVE_FILE]) +
+            2u * KSWAPD_SCAN;
+        if (!t->files) {
+            d.left[GROUP_LISTS] +=
+                4u * (uint32_t)(c.pages[LRU_INACTIVE_ANON] + c.pages[LRU_ACTIVE_ANON]);
+        }
+        d.ends = 0;
+        got = group_reclaim(t, want, &d);
+        if (got != 0 || low_state()->busy == busy || tick_count() >= until ||
+            signal_kill_pending()) {
+            return got;
+        }
+        mem_reclaim_turn();
+    }
 }
 
 /** Log a reclaim that gave `got` frames back, `written` of them written back,
@@ -1489,6 +1749,20 @@ static void batch_count(int is_kswapd, uint32_t freed, uint64_t scanned)
     spin_unlock_irqrestore(&counts_lock, flags);
 }
 
+/** Whether the scans of the file lists have looked at as many pages as those
+ * lists had at the first call for `*until`, which is 0 before it. */
+static int files_turned(uint64_t *until)
+{
+    struct lru_counts c;
+
+    lru_counts(&c);
+    if (*until == 0) {
+        *until = c.scan_file;
+        *until += c.pages[LRU_INACTIVE_FILE] + c.pages[LRU_ACTIVE_FILE];
+    }
+    return c.scan_file >= *until;
+}
+
 /**
  * Give frames back in batches of RECLAIM_BATCH, each source looking at no
  * more than `scan` entries a batch, until the free count reaches `target`,
@@ -1505,13 +1779,22 @@ static void batch_count(int is_kswapd, uint32_t freed, uint64_t scanned)
  * lists before it counts a failure: a page a program has touched once goes only
  * at its second look, so a runaway's pages give nothing until the list has
  * turned. Each batch after one that gave nothing divides its frames between the
- * kinds by their sizes alone
- * (`lru_file_share`'s `equal`), as Linux scans at its last priority, until
- * a batch gives frames again. A batch that gave nothing while pages wait
- * for the swap writer waits for its next run instead (Linux's
+ * kinds by their sizes alone (`lru_file_share`'s `equal`), as Linux scans at
+ * its last priority, until a batch gives frames again. But a batch that passed
+ * over pages that a short wait gives, those of a file whose lock somebody held
+ * or of one still to be written (`mem_reclaim_busy`), does not say that the
+ * files have nothing, so batches go on as before until the file lists have
+ * turned once (`files_turned`): beside four readers that share a mapped file,
+ * whose lock is held at half of reclaim's tries, such batches sent a program's
+ * memory to swap while the file's old pages stood. A batch that gave nothing
+ * while pages wait for the swap writer waits for its next run instead (Linux's
  * VMSCAN_THROTTLE_WRITEBACK) and counts toward no depth, since the frames
- * come back once written. The end of the reclaim takes the snapshot of the
- * working set read back (`lru_snapshot_refaults`).
+ * come back once written. A turn that has looked at everything and passed over
+ * such pages of files rests a tick and looks again, KSWAPD_BUSY_RESTS times in
+ * a row at the most: with nothing else to take, a large write beside a program
+ * short of memory made turn after turn fail while the file's clean pages stood.
+ * The end of the reclaim takes the snapshot of the working set read back
+ * (`lru_snapshot_refaults`).
  *
  * The calling process is marked as reclaiming meanwhile, so that the
  * requests a writeback needs come from the reserve even when the caller
@@ -1527,7 +1810,8 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
     struct reclaim_depth depth;
     struct reclaim_ask ask;
     int deep = 0;
-    uint64_t start;
+    uint32_t busy = 0, rests = 0, passed;
+    uint64_t start, turn = 0;
 
     psi_memstall_enter(&pflags);
     if (current_proc) {
@@ -1542,26 +1826,36 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
             want = most - got;
         }
         start = ask.scanned;
+        passed = low_state()->busy;
         freed = reclaim_batch(want, &ask);
         batch_count(is_kswapd, freed, ask.scanned - start);
         if (freed == 0) {
             if (!is_kswapd || ask.scanned == start) {
                 break;
             }
-            ask.equal = 1;
+            ask.equal |= low_state()->busy == passed || files_turned(&turn);
             if (swap_writeback_wait()) {
                 continue;
             }
+            if (deep && reclaim_depth_reached(&depth)) {
+                if (low_state()->busy == busy || rests == KSWAPD_BUSY_RESTS) {
+                    break;
+                }
+                rests++;
+                deep = 0;
+                mem_reclaim_turn();
+            }
             if (!deep) {
+                busy = low_state()->busy;
                 reclaim_depth(&depth);
                 deep = 1;
-            } else if (reclaim_depth_reached(&depth)) {
-                break;
             }
             sched_give_way();
             continue;
         }
         ask.equal = 0;
+        turn = 0;
+        rests = 0;
         got += freed;
         if (is_kswapd) {
             kswapd_progress++;
@@ -1606,7 +1900,6 @@ static void reclaim_throttle(uint32_t ticks, int refused)
 {
     uint64_t until[3];
     unsigned long pflags;
-    int asleep;
 
     if (!current_proc || proc_is_kthread(current_proc) || !kirq_enabled() || in_interrupt()) {
         sched_give_way();
@@ -1617,11 +1910,9 @@ static void reclaim_throttle(uint32_t ticks, int refused)
     until[2] = refused;
     count_one(&throttles);
     psi_memstall_enter(&pflags);
-    asleep = psi_memsleep_enter();
     (void)proc_wait_set(until[0], 0, 0, 0);
     (void)wq_wait_event_killable(&throttle_wq, throttle_done, until, "reclaim_throttle");
     (void)proc_wait_set(0, 0, 0, 0);
-    psi_memsleep_leave(asleep);
     psi_memstall_leave(&pflags);
 }
 
@@ -1681,33 +1972,6 @@ uint32_t mem_reclaim(void)
     return mem_reclaim_room(0);
 }
 
-/** The caller is marked as reclaiming, as in `mem_reclaim`; the cache is
- * asked a batch at a time. */
-uint32_t mem_reclaim_cache(uint32_t want)
-{
-    uint32_t got = 0, freed, scanned, ask;
-    int same;
-
-    if (current_proc) {
-        current_proc->reclaiming++;
-    }
-    while (got < want) {
-        ask = want - got < RECLAIM_BATCH ? want - got : RECLAIM_BATCH;
-        scanned = 0;
-        freed =
-            filecache_scan(ask, want <= RECLAIM_BATCH ? DIRECT_SCAN : KSWAPD_SCAN, &scanned, &same);
-        batch_count(0, freed, scanned);
-        got += freed;
-        if (freed == 0 || want <= RECLAIM_BATCH) {
-            break;
-        }
-    }
-    if (current_proc) {
-        current_proc->reclaiming--;
-    }
-    return got;
-}
-
 /** The pages of the working set read back since boot: those whose recent
  * eviction the refault history found (`lru_refault`), Linux's
  * workingset_activate_anon and workingset_activate_file. Any context. */
@@ -1732,7 +1996,7 @@ int mem_kswapd_failed(void)
 /** The working set read back since `*seen`, which moves to now: what a
  * reclaim gave back that came back at once, so that reclaim that only
  * churns the working set makes no progress. A page counts whose eviction was
- * recent, within the size of the active lists (`lru_refault_recent`); while
+ * recent, within the size of the active lists (`lru_refault`); while
  * reclaim has only a few pages left (`mem_reclaim_tiny`), whose active list
  * may be empty, every page whose eviction the history holds. */
 static uint64_t reclaim_churn(struct churn_seen *seen)
@@ -1965,6 +2229,7 @@ static int stall_progress(uint64_t now, uint64_t sent, uint64_t back, uint64_t b
  * all, sent, and a user page with no frame; then start the next second's. */
 static void stall_mark(uint64_t now, uint64_t read, uint64_t out)
 {
+    stall_lately = stall_short;
     if (stall_short) {
         stall_short_at = now;
     }
@@ -1984,121 +2249,149 @@ static void stall_mark(uint64_t now, uint64_t read, uint64_t out)
     stall_out = out;
 }
 
-/** Make a victim due, and wake kswapd to end it, as `stall_note` does. */
+/** Wake kswapd to end the victim that is due. Not under `rules_lock`, which
+ * `unit_judge` takes under a lock that a wake takes. */
 static void stall_wake(void)
 {
-    stall_due = 1;
     if (kswapd) {
         kswapd_woken = 1;
         wq_wake_all(&kswapd_wq);
     }
 }
 
-/** Judge the rule of swap nearly full at the reading of `now`, with swap's
- * counts in `swapped`, as SWAP_FULL_TENTHS says: 1 when it made a victim
- * due, which ends the reading. The watch's, under `rules_lock`. */
-static int swap_note(uint64_t now, const struct swap_counts *swapped)
+/** Whether `left` of `total` is so little that more than SWAP_FULL_TENTHS is
+ * used. */
+static int nearly_full(uint64_t left, uint64_t total)
 {
-    uint64_t used = swapped->total - swapped->free;
+    return left * 10u < total * (10u - SWAP_FULL_TENTHS);
+}
 
-    if (!swapped->total || used * 10u < swapped->total * SWAP_FULL_TENTHS) {
+/** Judge the rule of swap nearly full, with swap's counts in `swapped` and
+ * `available` frames for programs to have (`mem_available`), as
+ * SWAP_FULL_TENTHS says: 1 when it made a victim due, which ends the reading.
+ * The watch's, under `rules_lock`. */
+static int swap_note(const struct swap_counts *swapped, size_t available)
+{
+    if (!nearly_full(swapped->free, swapped->total)) {
         swap_armed = 1;
         return 0;
     }
-    if (!swap_armed || stall_due || stall_short_at != now) {
+    if (!swap_armed || stall_due || !nearly_full(available, frame_total_count())) {
         return 0;
     }
     swap_armed = 0;
     due_reason = OOM_SWAP;
-    due_swap_used = used;
+    due_swap_used = swapped->total - swapped->free;
     due_swap_total = swapped->total;
-    stall_wake();
+    stall_due = 1;
     return 1;
 }
 
 /* What the rules judge once a second (`stall_note`), read before `rules_lock`
- * is taken. */
+ * is taken, and what the machine's reading says to the units'. */
 struct stall_reading {
-    uint32_t full;              /* memory's full pressure over ten seconds, per cent */
+    uint64_t now;               /* the tick of the reading */
     uint64_t read;              /* the pages of the working set read back */
     uint64_t sent;              /* the pages sent out for swap, each once */
     struct swap_counts swapped; /* swap's counts, the pool's stores among those
                                  * sent out */
     struct zswap_counts pooled; /* the pool's */
+    uint64_t bare;              /* the last second with no frame to come back to */
+    int calm;                   /* no unit's time runs */
+    int fresh;                  /* a unit's time may start */
+    int made;                   /* a rule made a victim due */
 };
 
 /**
- * Judge the rule of a sustained stall at the reading `r` of the tick `now`, as
- * pressure.h says of `mem_watch_low`. The pressure is read once a second, and
- * the rule's time starts again at a reading that finds the pressure under
- * STALL_FULL_PCT, or no look that found memory short, or neither sign of the
- * working set thrown out, within the last STALL_WINDOW, or a second of progress
- * (`stall_progress`); it starts only at a reading that finds a sign of its own
- * second, so that a load that held the pressure past the limit while it wrote
- * memory out does not bring its time to a stall that follows. The pressure is
- * the time some processor was full of the stall (`psi_mem_full_avg10`), as the
- * stalled unit's own pressure counts it, whatever the other processors ran: the
- * machine's figure, which weighs each processor's share, stays at half or under
- * on two processors while kswapd runs or waits beside a thread that stalls
- * throughout. The free count under the min watermark with nothing sent
- * to swap, or a user page that found no frame at all, stands for the working
- * set thrown out though little of it is read back: the faults that would read
- * it wait for frames, and the few that reclaim gives each second, writing a few
- * pages to swap, end every row of direct reclaims without progress before it is
- * long enough to choose a victim (`direct_reclaim`). A second with no frame
- * keeps the rule's time but does not start it, which a load that spends the
- * reserve as it fills memory would otherwise do before any of the working set
- * is thrown out. A victim due wakes kswapd, whatever its failures, to end it
- * (`stall_act`). A victim chosen for the machine's shortage for any reason
- * starts the rule's time again (`oom_kill`): the averages hold for some seconds
- * the stall its end relieved, and the rule ended a second program a few seconds
- * after reclaim's victim of no progress. A reading that finds swap nearly full
- * and memory short in its second makes a victim due at once instead, as
- * SWAP_FULL_TENTHS says, which no later reading of the stall cancels. The
- * watch's, under `rules_lock`.
+ * Judge what the rule of a sustained stall asks of the machine at the reading
+ * `r`, as pressure.h says of `mem_watch_low`, for `unit_judge`. No unit's time
+ * runs (`calm`) at a reading that finds no look that found memory short, or
+ * neither sign of the working set thrown out, within the last STALL_WINDOW, or
+ * a second of progress (`stall_progress`), or that swap is nearly full, which
+ * makes a victim due at once instead, as SWAP_FULL_TENTHS says, and which no
+ * later reading of the stall cancels. A unit's time starts only at a reading
+ * that finds a sign of its own second (`fresh`), so that a load that held the
+ * pressure past the limit while it wrote memory out does not bring its time to
+ * a stall that follows. The free count under the min watermark with nothing
+ * sent to swap, or a user page that found no frame at all, stands for the
+ * working set thrown out though little of it is read back: the faults that
+ * would read it wait for frames, and the few that reclaim gives each second,
+ * writing a few pages to swap, end every row of direct reclaims without
+ * progress before it is long enough to choose a victim (`direct_reclaim`). A
+ * second with no frame keeps the time but does not start it, which a load that
+ * spends the reserve as it fills memory would otherwise do before any of the
+ * working set is thrown out. The watch's, under `rules_lock`.
  */
-static void stall_judge(uint64_t now, const struct stall_reading *r)
+static void stall_judge(struct stall_reading *r)
 {
-    uint64_t read = r->read, part, sign, bare;
-    int fresh, progress;
+    uint64_t now = r->now, sign;
+    int progress;
 
-    stall_mark(now, read, r->swapped.pswpout);
-    fresh = stall_back_at == now || stall_scant_at == now;
-    bare = stall_scant_at > stall_bare_at ? stall_scant_at : stall_bare_at;
-    sign = stall_back_at > bare ? stall_back_at : bare;
-    progress = stall_progress(now, r->sent, r->swapped.pswpin + r->pooled.zswpin, bare);
-    if (swap_note(now, &r->swapped)) {
-        return;
-    }
-    if (r->full < STALL_FULL_PCT || now - stall_short_at >= STALL_WINDOW ||
-        now - sign >= STALL_WINDOW || progress || (!stall_held && !fresh)) {
-        stall_held = 0;
-        if (due_reason == OOM_STALL) {
+    stall_mark(now, r->read, r->swapped.pswpout);
+    r->fresh = stall_back_at == now || stall_scant_at == now;
+    r->bare = stall_scant_at > stall_bare_at ? stall_scant_at : stall_bare_at;
+    sign = stall_back_at > r->bare ? stall_back_at : r->bare;
+    progress = stall_progress(now, r->sent, r->swapped.pswpin + r->pooled.zswpin, r->bare);
+    r->calm = now - stall_short_at >= STALL_WINDOW || now - sign >= STALL_WINDOW || progress;
+    r->made = 0;
+}
+
+/** Whether the hold `h` of a unit has lasted STALL_TICKS at the reading `r`,
+ * and over that time the working set was read back at a STALL_REFAULT_PART of
+ * memory at least, or left with no frame to come back to. */
+static int unit_over(const struct psi_hold *h, const struct stall_reading *r)
+{
+    uint64_t held = r->now - h->since, part = frame_total_count() / STALL_REFAULT_PART;
+
+    return held >= STALL_TICKS && (h->starved || (r->read - h->base) * STALL_TICKS >= part * held);
+}
+
+/**
+ * Judge the rule of a sustained stall for the unit `unit`, whose figure is
+ * `full` per cent, at the reading `arg`, once `stall_judge` has judged the
+ * machine's part of it: `psi_units_judge` calls it for each. The unit's time,
+ * in `*h`, starts again at a reading that finds its figure under
+ * STALL_FULL_PCT. The figure is the unit's own, as systemd-oomd reads it: the
+ * machine's counts kswapd, which reclaims for a program that keeps running,
+ * and a stall in one unit is hidden there by the work of another. A victim due
+ * is one of the unit (`stall_act`), and the first unit found over the limit
+ * has it. A victim chosen for the machine's shortage for any reason starts
+ * every unit's time again (`oom_kill`): the averages hold for some seconds the
+ * stall its end relieved, and the rule ended a second program a few seconds
+ * after reclaim's victim of no progress. The watch's, under the groups' lock
+ * of psi.c; takes `rules_lock`.
+ */
+static void unit_judge(uint32_t unit, uint32_t full, struct psi_hold *h, void *arg)
+{
+    struct stall_reading *r = arg;
+
+    spin_lock(&rules_lock);
+    if (r->calm || full < STALL_FULL_PCT || (h->round != stall_round && !r->fresh)) {
+        h->round = 0;
+        if (due_reason == OOM_STALL && due_unit == unit) {
             stall_due = 0;
         }
-        return;
+    } else if (h->round != stall_round) {
+        h->round = stall_round;
+        h->since = r->now;
+        h->base = r->read;
+        h->starved = 1;
+    } else {
+        if (r->now - (r->bare > h->since ? r->bare : h->since) >= STALL_WINDOW) {
+            h->starved = 0;
+        }
+        if (!stall_due && unit_over(h, r)) {
+            due_reason = OOM_STALL;
+            due_unit = unit;
+            due_full = full;
+            due_ticks = (uint32_t)(r->now - h->since);
+            due_refaults = r->read - h->base;
+            due_starved = h->starved;
+            stall_due = 1;
+            r->made = 1;
+        }
     }
-    if (!stall_held) {
-        stall_held = 1;
-        stall_since_tick = now;
-        stall_base = read;
-        stall_starved = 1;
-        return;
-    }
-    if (now - (bare > stall_since_tick ? bare : stall_since_tick) >= STALL_WINDOW) {
-        stall_starved = 0;
-    }
-    part = frame_total_count() / STALL_REFAULT_PART;
-    if (stall_due || now - stall_since_tick < STALL_TICKS ||
-        (!stall_starved && (read - stall_base) * STALL_TICKS < part * (now - stall_since_tick))) {
-        return;
-    }
-    due_reason = OOM_STALL;
-    due_full = r->full;
-    due_ticks = (uint32_t)(now - stall_since_tick);
-    due_refaults = read - stall_base;
-    due_starved = stall_starved;
-    stall_wake();
+    spin_unlock(&rules_lock);
 }
 
 /** Note what the free count `free` says of the second under way, and judge the
@@ -2107,6 +2400,7 @@ static void stall_note(size_t free)
 {
     uint64_t now = tick_count();
     struct stall_reading r;
+    size_t available;
 
     if (free < wmark_low || (kswapd_busy && free < wmark_high)) {
         stall_short = 1;
@@ -2118,23 +2412,32 @@ static void stall_note(size_t free)
         return;
     }
     stall_read_at = now;
-    r.full = psi_mem_full_avg10();
+    r.now = now;
     r.read = working_set_read_back();
     swap_counts(&r.swapped);
     zswap_counts(&r.pooled);
     r.sent = r.swapped.pswpout + r.pooled.zswpout - r.pooled.zswpwb;
     r.swapped.pswpout += r.pooled.zswpout;
+    available = mem_available();
     spin_lock(&rules_lock);
-    stall_judge(now, &r);
+    stall_judge(&r);
+    if (swap_note(&r.swapped, available)) {
+        r.calm = 1;
+        r.made = 1;
+    }
     spin_unlock(&rules_lock);
+    psi_units_judge(unit_judge, &r);
+    if (r.made) {
+        stall_wake();
+    }
 }
 
-/** Start the stall rule's time again, with no victim due. */
+/** Start the stall rule's time again in every unit, with no victim due. */
 static void stall_restart(void)
 {
     uint32_t flags = spin_lock_irqsave(&rules_lock);
 
-    stall_held = 0;
+    stall_round++;
     stall_due = 0;
     spin_unlock_irqrestore(&rules_lock, flags);
 }
@@ -2242,26 +2545,50 @@ void mem_watch_low(void)
  * log. */
 struct stall_found {
     int reason;    /* OOM_STALL or OOM_SWAP */
-    uint32_t full; /* memory's full pressure, per cent */
+    uint32_t unit; /* the unit that stalls, for OOM_STALL */
+    uint32_t full; /* its memory's full pressure, per cent */
     uint32_t ticks;
     uint64_t refaults, swap_used, swap_total;
     int starved;
 };
 
+/** Whether the shortage that made a victim due is over. Swap's is once swap or
+ * memory is no longer nearly full, by `swapped` and `available` as `swap_note`
+ * reads them: the victim of another rule may have given its memory back since,
+ * before its swap. A stall's is with the free count at twice the high
+ * watermark, which only a program's end or a file's leaves, or at the mark with
+ * memory short at no look of the second the rule read last nor since. The mark
+ * alone does not say so: kswapd, which asks here, has often just brought the
+ * count to it for programs that take it all again. Under `rules_lock`. */
+static int shortage_over(const struct swap_counts *swapped, size_t available)
+{
+    size_t free = frame_free_count();
+
+    if (due_reason == OOM_SWAP) {
+        return !nearly_full(swapped->free, swapped->total) ||
+               !nearly_full(available, frame_total_count());
+    }
+    return free >= 2u * wmark_high || (free >= wmark_high && !stall_lately && !stall_short);
+}
+
 /** Whether a victim is due (`stall_note`), with what its rule read in `*d`.
- * With the free count at the high watermark or above once the processors'
- * lists are given back, the shortage the rule read is over, and none is due;
+ * Once the shortage is over, with the processors' lists given back, none is;
  * the rule stays held, or swap's armed, for the next reading to judge. */
 static int stall_take(struct stall_found *d)
 {
+    struct swap_counts swapped;
+    size_t available;
     uint32_t flags;
     int due;
 
-    if (stall_due) {
-        (void)paging_lists_drain();
+    if (!stall_due) {
+        return 0;
     }
+    (void)paging_lists_drain();
+    swap_counts(&swapped);
+    available = mem_available();
     flags = spin_lock_irqsave(&rules_lock);
-    if (stall_due && frame_free_count() >= wmark_high) {
+    if (stall_due && shortage_over(&swapped, available)) {
         stall_due = 0;
         if (due_reason == OOM_SWAP) {
             swap_armed = 1;
@@ -2269,6 +2596,7 @@ static int stall_take(struct stall_found *d)
     }
     due = stall_due;
     d->reason = due_reason;
+    d->unit = due_unit;
     d->full = due_full;
     d->ticks = due_ticks;
     d->refaults = due_refaults;
@@ -2283,15 +2611,16 @@ static int oom_end_any(int reason);
 
 /**
  * End the victim of a sustained stall, or of swap nearly full, when one is due
- * (`stall_take`), and log what the rule read first. While an earlier victim's
- * pages are still to come back, the choice waits for them, and while another
- * thread chooses, it is left to that one (`mem_oom_begin`), after which the
- * rule is asked again whether a victim is still due. A victim, or none that
- * may be ended, starts the rule's time again, so that the next waits for
- * another STALL_TICKS. A shortage that is over ends no process, as
- * systemd-oomd ends no unit whose memory nothing reclaims:
- * the averages hold a stall for some seconds after its end, and the loads that
- * brought it may have ended already.
+ * (`stall_take`), and log what the rule read first. A stall's victim is one of
+ * the unit that stalls, as systemd-oomd chooses below the unit it judges.
+ * While an earlier victim's pages are still to come back, the choice waits for
+ * them, and while another thread chooses, it is left to that one
+ * (`mem_oom_begin`), after which the rule is asked again whether a victim is
+ * still due. A victim, or none that may be ended, starts the rule's time
+ * again, so that the next waits for another STALL_TICKS. A shortage that is
+ * over ends no process, as systemd-oomd ends no unit whose memory nothing
+ * reclaims: the averages hold a stall for some seconds after its end, and the
+ * loads that brought it may have ended already.
  */
 static void stall_act(void)
 {
@@ -2315,6 +2644,7 @@ static void stall_act(void)
                  (long)frame_free_count(), d.starved ? "min" : "low",
                  (long)(d.starved ? wmark_min : wmark_low));
         }
+        stall_unit = d.unit;
         if (oom_end_any(d.reason) == 0) {
             klog(KLOG_WARN, "memory", "oom: %s: no process may be ended",
                  oom_reason_names[d.reason]);
@@ -2554,7 +2884,6 @@ void mem_high_return(void)
     uint32_t pages = current_proc->memcg_high, ticks;
     uint64_t until;
     unsigned long pflags;
-    int asleep;
 
     current_proc->memcg_high = 0;
     if (pages == 0 || !charge_ops || !charge_ops->high_delay || current_proc->tg->exiting) {
@@ -2566,11 +2895,9 @@ void mem_high_return(void)
     }
     until = tick_count() + ticks;
     psi_memstall_limit_enter(&pflags);
-    asleep = psi_memsleep_enter();
     (void)proc_wait_set(until, 0, 0, 0);
     (void)wq_wait_event_killable(&high_wq, high_done, &until, "memcg_high");
     (void)proc_wait_set(0, 0, 0, 0);
-    psi_memsleep_leave(asleep);
     psi_memstall_limit_leave(&pflags);
 }
 
@@ -2689,6 +3016,22 @@ static int64_t oom_badness(const process_t *p, size_t total)
     unsigned long pages = mm_resident(mm) + mm_swapents(mm) + mmu_user_table_pages(mm->dir);
 
     return (int64_t)pages + (int64_t)p->tg->oom_score_adj * (int64_t)(total / 1000u);
+}
+
+/** The pages of the kernel heap that the end of `p`'s process gives back, as
+ * far as its space tells: the page tables and the directory, a stack with its
+ * guard and a record for each thread, and the regions. What its descriptors
+ * hold is not counted, as Linux's badness does not count it either. The
+ * adjustment weighs as in `oom_badness`, by the heap's region in place of
+ * memory. The caller holds the record's lock. */
+static int64_t oom_heap_pages(const process_t *p)
+{
+    const struct mm *mm = p->mm;
+    unsigned long pages = mmu_user_table_pages(mm->dir) + 2u;
+
+    pages += (unsigned long)mm->users * (KERNEL_STACK_SIZE / PAGE_SIZE + 2u);
+    pages += (unsigned long)mm->vm.cap * sizeof(vma_t) / PAGE_SIZE;
+    return (int64_t)pages + (int64_t)p->tg->oom_score_adj * (int64_t)(kheap_region_pages() / 1000u);
 }
 
 unsigned long mem_oom_score(const struct process *p)
@@ -2888,9 +3231,10 @@ static void oom_choice_drop(struct oom_choice *c)
     k_memset(c, 0, sizeof(*c));
 }
 
-/** Make the process that the record `p` stands for the choice `c` if it may
- * be ended for `reason` among `member`'s (`mem_oom_kill_in`) and scores
- * above the choice so far. The caller holds the list lock. */
+/** Make the process that the record `p` stands for the choice `c` if it may be
+ * ended for `reason` among `member`'s (`mem_oom_kill_in`), for OOM_STALL among
+ * those of the unit `stall_unit`, and scores above the choice so far, for
+ * OOM_HEAP by what the heap gets back. The caller holds the list lock. */
 static void oom_consider(process_t *p, int reason, int (*member)(int group, const void *arg),
                          const void *arg, struct oom_choice *c)
 {
@@ -2898,7 +3242,8 @@ static void oom_consider(process_t *p, int reason, int (*member)(int group, cons
     int64_t score;
     uint32_t flags;
 
-    if (!signal_process_target(p) || p->tg->exiting || (member && !member(oom_group_of(p), arg))) {
+    if (!signal_process_target(p) || p->tg->exiting || (member && !member(oom_group_of(p), arg)) ||
+        (reason == OOM_STALL && !psi_unit_holds(stall_unit, p))) {
         return;
     }
     t = oom_candidate(p, &flags);
@@ -2907,7 +3252,7 @@ static void oom_consider(process_t *p, int reason, int (*member)(int group, cons
     }
     if (!t->mm->oom_victim &&
         (reason != OOM_SWAP || mm_swapents(t->mm) * 20u > swap_total_pages())) {
-        score = oom_badness(t, frame_total_count());
+        score = reason == OOM_HEAP ? oom_heap_pages(t) : oom_badness(t, frame_total_count());
         if ((!c->thread || score > c->score) && oom_may_kill_space(t->mm)) {
             oom_choice_drop(c);
             c->thread = (process_t *)(unsigned long)t;
@@ -2938,7 +3283,7 @@ static void oom_kill(const struct oom_choice *c, int reason)
 
     flags = spin_lock_irqsave(&oom_spaces_lock);
     mm->oom_group = oom_group_of(victim);
-    mm->oom_refused = 0;
+    mm->reap_since = 0;
     if (arch_atomic_cmpxchg(&mm->oom_victim, 0, MM_OOM_VICTIM) == 0) {
         mm_hold(mm);
         mm->oom_next = oom_spaces;
@@ -2950,6 +3295,12 @@ static void oom_kill(const struct oom_choice *c, int reason)
     count_one(&oom_kills_by[reason]);
     if (reason != OOM_MEMORY_MAX) {
         stall_restart();
+    }
+    if (reason == OOM_HEAP) {
+        mm_hold(mm);
+        mm_unhold(heap_victim);
+        heap_victim = mm;
+        heap_victim_at = tick_count();
     }
     info.code = SI_KERNEL;
     klog(KLOG_WARN, "memory",
@@ -2976,6 +3327,21 @@ static void oom_kill(const struct oom_choice *c, int reason)
     tasklist_read_unlock(flags);
 }
 
+/** The ticks for which a choice has waited for a reap of `mm`, from now on when
+ * it is the first to wait or, with `begins`, when a reap begins. */
+static uint64_t reap_waited(struct mm *mm, int begins)
+{
+    uint32_t flags = spin_lock_irqsave(&oom_spaces_lock);
+    uint64_t now = tick_count(), waited;
+
+    if (begins || mm->reap_since == 0) {
+        mm->reap_since = now;
+    }
+    waited = now - mm->reap_since;
+    spin_unlock_irqrestore(&oom_spaces_lock, flags);
+    return waited;
+}
+
 /** A region removed whole keeps every other region where it is
  * (`vm_detach`), so the next one is taken before the removal. */
 int mem_oom_reap(struct mm *mm, int try)
@@ -2988,6 +3354,8 @@ int mem_oom_reap(struct mm *mm, int try)
         return 0;
     }
     if (!mm->reaped) {
+        (void)reap_waited(mm, 1);
+        k_barrier();
         mm->reaped = 1;
         paging_zap_note(mm);
         for (r = vm_first(&mm->vm); r; r = next) {
@@ -3002,6 +3370,8 @@ int mem_oom_reap(struct mm *mm, int try)
                 unmap_user_range(mm, r->start, r->end);
             }
         }
+        k_barrier();
+        mm->reap_over = 1;
     }
     mmap_unlock(mm);
     return 1;
@@ -3010,14 +3380,16 @@ int mem_oom_reap(struct mm *mm, int try)
 /**
  * Whether the pages of the victim's space `mm` are still to come back: 1
  * while a process that uses it can run to its end or its last user frees
- * it, 0 once a reap has taken them. A space that only holders keep, a
- * reader of the victim's memory or khugepaged, or whose every user sleeps
- * where SIGKILL cannot end it, is reaped now, as Linux's reaper reaps it
- * whatever holds it, and the answer is 1 so that the fault tries again with
- * the pages back. A reap the regions' lock refuses is waited for, by a
- * space that no process uses, for OOM_REAP_WAIT from the first refusal,
- * since its holder may never let the lock go, and not at all by one whose
- * users sleep, as before there was a reap.
+ * it, or while a reap takes them, 0 once a reap has. A reap of 460 MiB lasts
+ * some milliseconds, in which memory is as short as before. A space that only
+ * holders keep, a reader of the victim's memory or khugepaged, or whose every
+ * user sleeps, is reaped now, as Linux's reaper reaps it whatever holds it,
+ * and the answer is 1 so that the fault tries again with the pages back. A
+ * thread that waits in reclaim counts as asleep until it runs again, though
+ * SIGKILL has woken it. A choice waits OOM_REAP_WAIT at most from the first
+ * reap the regions' lock refuses, since its holder may never let it go, and as
+ * long from the start of one, which a device that maps the pages may hold up;
+ * the pages a longer one has given back end the shortage themselves.
  *
  * The reap may sleep, so the caller has no choice of a victim begun. The
  * caller may be a fault, which enters with interrupts off and outside any
@@ -3029,21 +3401,20 @@ int mem_oom_reap(struct mm *mm, int try)
 static int oom_space_dying(struct mm *mm)
 {
     const process_t *p;
-    int users = 0, reaped;
-    uint32_t irq, in_call, flags;
-    uint64_t now, waited = 0;
+    int reaped;
+    uint32_t irq, in_call;
 
-    if (mm->reaped) {
+    if (mm->reap_over) {
         return 0;
+    }
+    if (mm->reaped) {
+        return reap_waited(mm, 0) < OOM_REAP_WAIT;
     }
     irq = tasklist_read_lock();
     proc_for_each(p)
     {
-        if (p->state != PROC_UNUSED && p->mm == mm) {
-            if (!p->uninterruptible) {
-                break;
-            }
-            users++;
+        if (p->state != PROC_UNUSED && p->mm == mm && !p->uninterruptible) {
+            break;
         }
     }
     tasklist_read_unlock(irq);
@@ -3054,21 +3425,12 @@ static int oom_space_dying(struct mm *mm)
     in_call = current_proc->in_syscall;
     current_proc->in_syscall = 1;
     arch_irq_enable();
-    reaped = mem_oom_reap(mm, 1);
-    if (!reaped) {
-        flags = spin_lock_irqsave(&oom_spaces_lock);
-        now = tick_count();
-        if (mm->oom_refused == 0) {
-            mm->oom_refused = now;
-        }
-        waited = now - mm->oom_refused;
-        spin_unlock_irqrestore(&oom_spaces_lock, flags);
-    }
+    reaped = mem_oom_reap(mm, 1) || reap_waited(mm, 0) < OOM_REAP_WAIT;
     mm_put(mm);
     mm_reap();
     kirq_restore(irq);
     current_proc->in_syscall = in_call;
-    return reaped || (users == 0 && waited < OOM_REAP_WAIT);
+    return reaped;
 }
 
 /** The place of `mm` on the list of the victims' spaces, or the list's end.
@@ -3094,7 +3456,7 @@ static struct mm *oom_space_from(struct mm *mm, int (*member)(int group, const v
 
     for (; mm; mm = next) {
         next = mm->oom_next;
-        if (mm->reaped) {
+        if (mm->reap_over) {
             *oom_space_link(mm) = next;
             mm_unhold(mm);
         } else if (!member || member(mm->oom_group, arg)) {
@@ -3108,8 +3470,8 @@ static struct mm *oom_space_from(struct mm *mm, int (*member)(int group, const v
 /**
  * Whether the pages of a victim among `member`'s are still to come back: a
  * process that uses its space can run to its end, its last user is freeing it,
- * or a reap of a space that only holders keep has just given them back or waits
- * a second at most for the space's regions' lock (`mem_oom_reap`).
+ * or a reap gives them back, for a second at most, has just done so or waits a
+ * second at most for the space's regions' lock (`mem_oom_reap`).
  *
  * `oom_space_dying` may sleep, so the walk holds the space's record across it
  * and not the list's lock: the space's last user may free it and
@@ -3317,7 +3679,17 @@ int mem_charge_register(const struct mem_charge_ops *ops)
 
 int mem_charge(uint32_t pages)
 {
-    return charge_ops ? charge_ops->charge(pages) : 0;
+    int id;
+
+    if (current_proc && current_proc->kept_pages >= pages) {
+        current_proc->kept_pages -= pages;
+        return current_proc->kept_group;
+    }
+    id = charge_ops ? charge_ops->charge(pages) : 0;
+    if (id < 0 && pages == 1u) {
+        call_refused(); /* a huge page's place is taken by small ones */
+    }
+    return id;
 }
 
 int mem_charge_to(int id, uint32_t pages)
@@ -3332,40 +3704,7 @@ void mem_uncharge(int id, uint32_t pages)
     }
 }
 
-/** The reclaim of a refused fault or call: a victim of a sustained stall
- * first when one is due, then the group's own path for a refusal of
- * memory.max (`mem_charge_ops`), or else, while the caller may take no
- * frame, a direct batch, and a victim anywhere once reclaim has made no
- * progress with no frame left and no pages being written to swap. */
-static void refused_reclaim(void)
-{
-    if (stall_due) {
-        stall_act();
-    }
-    if (!(charge_ops && charge_ops->oom()) && paging_frames_exhausted()) {
-        wmark_ready();
-        kswapd_wake();
-        /* Pages on their way to swap free frames once written. */
-        if (direct_reclaim() && paging_frames_exhausted() && !swap_writeback_wait()) {
-            balance_kill(OOM_EXHAUSTED);
-        }
-    }
-}
-
-void mem_oom_fault(void)
-{
-    if (current_proc->tg->exiting || current_proc->mm->oom_victim) {
-        return;
-    }
-    refused_reclaim();
-    if (!current_proc->mm->oom_victim) {
-        reclaim_throttle(THROTTLE_TICKS, 1);
-        current_proc->sched_yielded = 1;
-        schedule();
-    }
-}
-
-/** Whether the current thread's wait for frames is over without them: its
+/** Whether the current thread's wait for memory is over without it: its
  * process is a victim or on its way out, or SIGKILL is pending for it. */
 static int call_wait_ended(void)
 {
@@ -3374,20 +3713,227 @@ static int call_wait_ended(void)
     return p->tg->exiting || (p->mm && p->mm->oom_victim) || signal_kill_pending();
 }
 
-int mem_call_wait(void)
+/** Whether what the last victim ended for the kernel heap holds of it is still
+ * to come back, for which a choice waits OOM_REAP_WAIT at most. The caller has
+ * the choice. */
+static int heap_victim_left(void)
+{
+    if (heap_victim && (heap_victim->oom_victim == MM_OOM_ENDED ||
+                        tick_count() - heap_victim_at >= OOM_REAP_WAIT)) {
+        mm_unhold(heap_victim);
+        heap_victim = NULL;
+    }
+    return heap_victim != NULL;
+}
+
+/** End the process whose end gives the kernel heap the most (`oom_heap_pages`),
+ * unless an earlier victim is waited for, another thread chooses, or the heap
+ * has a run of `want` pages by now, which spares nobody for a call that
+ * `stands`: 1 when it has, 0 when the caller is to wait and look again, and -1
+ * when no process may be ended. */
+static int heap_kill(uint32_t want, int stands)
+{
+    uint32_t room;
+    int rc = 0;
+
+    if (!mem_oom_begin(NULL, NULL)) {
+        return 0;
+    }
+    if (!heap_victim_left()) {
+        if (!stands && kheap_finds(want, &room)) {
+            rc = 1;
+        } else if (!mem_oom_kill_in(OOM_HEAP, NULL, NULL, NULL)) {
+            rc = -1;
+        }
+    }
+    mem_oom_end();
+    return rc;
+}
+
+/**
+ * Make room in the kernel heap for a run of `want` pages that it refused a
+ * fault or a call: clean buffers are taken back until the heap has one, or all
+ * of them for a call that `stands` (`heap_wait`). Once there are none to take,
+ * a run of the heap's reserve is opened when the free pages lie scattered
+ * (`kheap_open_run`), and otherwise a victim is ended, whose stack is a run, as
+ * Linux's __alloc_pages_may_oom ends one when a 32-bit kernel's low memory is
+ * used up, whatever is free above it.
+ * Returns 1 when the heap has the run, 0 when the caller is to wait a tick and
+ * look again, and -1 when a call is to fail: no process may be ended, or it
+ * stands with one page in KHEAP_LOW_SHARE free, more than any call needs.
+ */
+static int heap_reclaim(uint32_t want, int stands)
+{
+    uint32_t room;
+
+    do {
+        if (kheap_finds(want, &room) && !stands) {
+            return 1;
+        }
+    } while (mem_heap_room() != 0);
+    if (!stands && want > 1u && kheap_open_run()) {
+        return 1;
+    }
+    if (stands && room >= kheap_region_pages() / KHEAP_LOW_SHARE) {
+        return -1;
+    }
+    return heap_kill(want, stands);
+}
+
+/**
+ * The wait of `frames_wait` for a run of pages that the kernel heap refused
+ * (`heap_reclaim`): 1 when the caller is to ask again, 0 when a call is to fail
+ * or the process ends.
+ *
+ * A call gives back what it had as it fails, so that one which needs more than
+ * is free, as the fork of a process with many page tables, finds the run it was
+ * refused here each time and is refused again. After RECLAIM_RETRIES such waits
+ * it stands, and room is made for it all the same. Linux's fork keeps what it
+ * has while its allocator waits.
+ */
+static int heap_wait(int fault)
+{
+    process_t *p = current_proc;
+    uint32_t want = p->heap_refused, room;
+    int stands = 0, got;
+
+    p->heap_refused = 0;
+    if (!fault && kheap_finds(want, &room)) {
+        stands = ++p->heap_tries > RECLAIM_RETRIES;
+        if (p->heap_tries > 1u) {
+            reclaim_throttle(THROTTLE_TICKS, 1);
+        }
+    }
+    while (!call_wait_ended()) {
+        got = heap_reclaim(want, stands);
+        if (got > 0 || (got < 0 && !fault)) {
+            return got > 0;
+        }
+        stands = 0;
+        reclaim_throttle(THROTTLE_TICKS, 1);
+    }
+    return 0;
+}
+
+/** The reclaim of a refused fault, `fault`, or call: a victim of a sustained
+ * stall first when one is due, then the group's own path for a refusal of
+ * memory.max (`mem_charge_ops`), or else, while the caller may take no frame, a
+ * direct batch, and a victim anywhere once reclaim has made no progress with no
+ * frame left and no pages being written to swap. Returns 1 when the group has
+ * room now, so that the caller tries again at once: a wait of a tick for each
+ * batch held a group that reads a file at its limit to some 30 MB a second. The
+ * frames a fault needs are then charged ahead, for its next try alone: a fault
+ * that a limit refuses once more needs one more than it had. One that still has
+ * some was refused by the machine. An instruction that stands (STAND_REFUSALS)
+ * has a victim ended instead. */
+static int refused_reclaim(int fault)
+{
+    process_t *p = current_proc;
+    int limit = MEM_LIMIT_NONE, id = 0;
+    uint32_t needs = 1, want;
+
+    if (stall_due) {
+        stall_act();
+    }
+    if (p->heap_refused != 0) {
+        want = p->heap_refused;
+        p->heap_refused = 0;
+        return heap_reclaim(want, 0) > 0;
+    }
+    if (fault && p->limit_needs != 0) {
+        needs = p->limit_needs < FAULT_NEEDS ? p->limit_needs + 1u : FAULT_NEEDS;
+    }
+    if (charge_ops && p->kept_pages == 0) {
+        limit =
+            charge_ops->oom(needs, fault ? &id : NULL, fault && p->refused_row >= STAND_REFUSALS);
+    }
+    if (limit == MEM_LIMIT_NONE && paging_frames_exhausted()) {
+        wmark_ready();
+        kswapd_wake();
+        /* Pages on their way to swap free frames once written. */
+        if (direct_reclaim() && paging_frames_exhausted() && !swap_writeback_wait()) {
+            balance_kill(OOM_EXHAUSTED);
+        }
+    }
+    if (limit != MEM_LIMIT_ROOM) {
+        p->refused_row = 0;
+        return 0;
+    }
+    if (fault) {
+        p->refused_row++;
+        p->reads_alone = 1;
+        p->limit_needs = needs;
+        p->kept_pages = needs;
+        p->kept_group = id;
+    }
+    return 1;
+}
+
+int mem_oom_fault(void)
+{
+    if (current_proc->tg->exiting || current_proc->mm->oom_victim) {
+        return 0;
+    }
+    if (refused_reclaim(1)) {
+        return 1;
+    }
+    if (!current_proc->mm->oom_victim) {
+        reclaim_throttle(THROTTLE_TICKS, 1);
+        current_proc->sched_yielded = 1;
+        schedule();
+    }
+    return 0;
+}
+
+void mem_fault_end(void)
+{
+    uint32_t pages = current_proc->kept_pages;
+
+    current_proc->kept_pages = 0;
+    current_proc->limit_needs = 0;
+    current_proc->reads_alone = 0;
+    if (pages != 0) {
+        mem_uncharge(current_proc->kept_group, pages);
+    }
+}
+
+int mem_limit_room(void)
+{
+    return charge_ops && current_proc && !proc_is_kthread(current_proc) &&
+           charge_ops->oom(1, NULL, 0) == MEM_LIMIT_ROOM;
+}
+
+/** `mem_page_wait` for a page that a pre-fault wants, `fault`, or
+ * `mem_call_wait`. */
+static int frames_wait(int fault)
 {
     if (current_proc->swapoff) {
         return 0;
+    }
+    if (current_proc->heap_refused != 0) {
+        return heap_wait(fault);
     }
     do {
         if (call_wait_ended()) {
             return 0;
         }
-        refused_reclaim();
+        if (refused_reclaim(fault)) {
+            continue;
+        }
         if (call_wait_ended()) {
             return 0;
         }
         reclaim_throttle(THROTTLE_TICKS, 1);
     } while (!mem_would_take(0));
     return !call_wait_ended();
+}
+
+int mem_call_wait(void)
+{
+    return frames_wait(0);
+}
+
+int mem_page_wait(void)
+{
+    return frames_wait(1);
 }

@@ -391,20 +391,62 @@ static int poll_opens(void)
     return reader_hangup();
 }
 
+/* The steps of `alias_try`, a row each, and what the failure of each says. */
+#define ALIAS_STEPS 4
+static const char *const alias_fault[ALIAS_STEPS] = {
+    "statfs before the FIFOs", "an end through a bind of a FIFO unlinked through its source",
+    "the FIFOs held through a bind took no space statfs counts",
+    "the last close through a bind did not free unlinked FIFOs"};
+
+/* The tries of `alias_try`. Whoever runs the program may keep its output on
+ * the root, as etude's agent does, and what it writes there within a try is
+ * missing from the count: the records of the rows before this one take two
+ * blocks, all that a try allows for. A try reports nothing, so that this comes
+ * to an end, while nodes that a close does not free are missing after each. */
+#define ALIAS_TRIES 8
+
+/** Open ALIASES ends through the bind, each on a FIFO unlinked through the
+ * source, and close them, with the root's free space read before, between and
+ * after. The steps that held, up to ALIAS_STEPS. */
+static int alias_try(void)
+{
+    struct statfs before, held, after;
+    char src[64], dst[64];
+    int ends[ALIASES];
+    int i, steps;
+
+    if (statfs("/tmp", &before) != 0) {
+        return 0;
+    }
+    for (i = 0; i < ALIASES; i++) {
+        snprintf(src, sizeof(src), BIND_SRC "/o%d", i);
+        snprintf(dst, sizeof(dst), BIND_DST "/o%d", i);
+        if (mkfifo(src, 0600) != 0 || (ends[i] = open(dst, O_RDWR)) < 0 || unlink(src) != 0) {
+            return 1;
+        }
+    }
+    steps = statfs("/tmp", &held) == 0 && held.f_bfree + 8 <= before.f_bfree ? 3 : 2;
+    for (i = 0; i < ALIASES; i++) {
+        close(ends[i]);
+    }
+    if (steps == 3 && statfs("/tmp", &after) == 0 && after.f_bfree + 2 >= before.f_bfree) {
+        steps = ALIAS_STEPS;
+    }
+    return steps;
+}
+
 /**
  * Check a FIFO of the KRFFS root through a bind of its directory: a writer
  * through the bind joins a reader through the source. Then ends opened
  * through the bind, each on a FIFO unlinked through the source, keep the
  * FIFOs' nodes until their close, which frees them: statfs counts the space
- * taken while the ends are open and the same space back after. Returns 0, or
- * 1 once the failure is reported.
+ * taken while the ends are open and the same space back after (`alias_try`).
+ * Returns 0, or 1 once the failure is reported.
  */
 static int aliased(void)
 {
-    struct statfs before, held, after;
-    char src[64], dst[64], buf[4];
-    int ends[ALIASES];
-    int r, w, i;
+    char buf[4];
+    int r, w, i, done = 0;
 
     if (mkdir(BIND_SRC, 0755) != 0 || mkdir(BIND_DST, 0755) != 0 ||
         mount(BIND_SRC, BIND_DST, NULL, MS_BIND, NULL) != 0) {
@@ -423,29 +465,21 @@ static int aliased(void)
     row_held();
     close(w);
     close(r);
-    if (unlink(BIND_SRC "/f") != 0 || statfs("/tmp", &before) != 0) {
-        return fail("statfs before the FIFOs");
+    if (unlink(BIND_SRC "/f") != 0) {
+        return fail("the FIFO's name goes");
     }
-    row_held();
-    for (i = 0; i < ALIASES; i++) {
-        snprintf(src, sizeof(src), BIND_SRC "/o%d", i);
-        snprintf(dst, sizeof(dst), BIND_DST "/o%d", i);
-        if (mkfifo(src, 0600) != 0 || (ends[i] = open(dst, O_RDWR)) < 0 || unlink(src) != 0) {
-            return fail("an end through a bind of a FIFO unlinked through its source");
+    for (i = 0; i < ALIAS_TRIES; i++) {
+        done = alias_try();
+        if (done < 2 || done == ALIAS_STEPS) {
+            break; /* no count missed */
         }
     }
-    row_held();
-    if (statfs("/tmp", &held) != 0 || held.f_bfree + 8 > before.f_bfree) {
-        return fail("the FIFOs held through a bind took no space statfs counts");
+    for (i = 0; i < done; i++) {
+        row_held();
     }
-    row_held();
-    for (i = 0; i < ALIASES; i++) {
-        close(ends[i]);
+    if (done < ALIAS_STEPS) {
+        return fail(alias_fault[done]);
     }
-    if (statfs("/tmp", &after) != 0 || after.f_bfree + 2 < before.f_bfree) {
-        return fail("the last close through a bind did not free unlinked FIFOs");
-    }
-    row_held();
     if (umount2(BIND_DST, 0) != 0 || rmdir(BIND_DST) != 0 || rmdir(BIND_SRC) != 0) {
         return fail("the bind unmounts and its directories go");
     }

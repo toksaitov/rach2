@@ -10,7 +10,9 @@ prints `zoom: result: NAME: ...` when it held or `zoom: failed: NAME: ...`
 when it did not, and then `zoom: done: NAME`; it exits 0 when all held. The
 zoom family's scenario follows the rows as its steps and judges the result
 lines. The start case's preview row says on stderr what its waits see, as
-Start.preview says.
+Start.preview says. `zoom.py menu NAME` starts the program NAME from the menu
+of the Xfce session that runs, as the start case starts Zoom, and exits 0 once
+Enter is pressed on its entry; the native cases start foot with it.
 
 The probe runs as root and acts on the session from outside it, as a person
 at the machine does: it presses keys by writing them to the keyboard's event
@@ -71,6 +73,30 @@ SETTINGS_LEFT, SETTINGS_UP = 42, 57
 # tabs, with a margin of two pixels.
 VIDEO_LEFT, VIDEO_DOWN = 98, 155
 PREVIEW = (286, 42, 768, 314)
+
+# Xfce's desktop drawn, on the screen: the panel along the top edge and the
+# dock in the middle of the bottom one, each a bar of one colour through at
+# least one BAR_PART of the screen's first or last row, and the first icon,
+# which gives at least ICON_PIXELS pixels with more blue than red to the
+# columns left of a tenth of the width, in the rows from a 25th to a quarter of
+# the height, where the wallpaper has none.
+BAR_PART = 8
+ICON_COLUMNS, ICON_TOP, ICON_BOTTOM = 10, 25, 4
+ICON_PIXELS = 500
+
+# The Whisker menu's place: under the panel, whose height is less than one
+# PANEL_PART of the screen's, and at most MENU_LEFT pixels from the left edge.
+# The entry it selects among those that match what is typed is a bar of
+# 44 rows across it; with no match, a notice of 36 rows stands over the bar.
+PANEL_PART = 16
+MENU_LEFT = 8
+ENTRY_ROWS = range(16, 64)
+
+# How many settled captures a press of the menu's key, or a name typed, has to
+# show on the screen before the key is pressed again, and how many presses that
+# show no menu with the program fail the row.
+LOOKS = 10
+PRESSES = 10
 
 # How far, in pixels, the camera's picture may run past PREVIEW on each side.
 # Zoom draws vtest's frames 5 rows below it, and they change with every
@@ -577,6 +603,72 @@ class Desktop:
             os.close(fd)
         return Image.of_shm(fmt, width, height, stride, data, got.get("flags", 0) & 1)
 
+    def settled(self):
+        """Give the screen once two captures half a second apart are the
+        same."""
+        last = self.capture()
+        while True:
+            pause(0.5)
+            now = self.capture()
+            if now.rgb == last.rgb:
+                return now
+            last = now
+
+    def drawn(self):
+        """Give the screen once Xfce's desktop is drawn: settled, with its
+        panel, its dock and its first icon. The panel takes the menu's key only
+        once it is up, and what the desktop still draws changes the screen as
+        much as the menu does and takes the keyboard from it."""
+        while True:
+            now = self.settled()
+            if now.desktop():
+                return now
+
+    def look(self, test):
+        """Give the first of LOOKS settled captures that `test` takes, or
+        None."""
+        for _ in range(LOOKS):
+            now = self.settled()
+            if test(now):
+                return now
+        return None
+
+    def start(self, name, shots=()):
+        """Start a program from the session's menu, as a person does: open the
+        menu with its key, type `name` and press Enter once the menu has
+        selected an entry that matches. The key is pressed again when no menu
+        shows at its place, or when the menu lists no match, which then closes
+        it, and PRESSES presses in vain fail the row. Save the drawn desktop,
+        the open menu and the menu with the name as those of `shots` that say
+        `desktop`, `menu` and `typed`, a pair (which, file name) each. Give the
+        drawn desktop."""
+        device, shots = keyboard(), dict(shots)
+
+        def keep(which, image):
+            """Save `image` when `shots` has a name for it."""
+            if which in shots:
+                image.save(shots[which])
+
+        before = self.drawn()
+        keep("desktop", before)
+        for _ in range(PRESSES):
+            press(device, [KEY_LEFTMETA])
+            shown = self.look(lambda now: menu_of(before, now))
+            if shown is None:
+                note("desktop: menu: not at its place after its key")
+                continue
+            keep("menu", shown)
+            press(device, [KEYS[c] for c in name.lower()])
+            typed = self.look(lambda now, shown=shown: lists_entry(before, shown, now))
+            if typed is None:
+                note("desktop: menu: no entry for %s after the name" % name)
+                continue
+            keep("typed", typed)
+            press(device, [KEY_ENTER])
+            return before
+        raise Failed("the session's menu showed no entry for %s in %d presses of its key" %
+                     (name, PRESSES))
+
 
 class Image:
     """A screen capture: `width` by `height` pixels of red, green and blue
@@ -653,6 +745,27 @@ class Image:
         return len({self.row(y)[x * 3:x * 3 + 3]
                     for y in range(top, bottom + 1) for x in range(left, right + 1)})
 
+    def bar(self, y):
+        """Give how many pixels in a row through the middle of row `y` have the
+        middle one's colour."""
+        row, middle = self.row(y), self.width // 2
+        colour, left, right = self.pixel(middle, y), middle, middle + 1
+        while left > 0 and tuple(row[left * 3 - 3:left * 3]) == colour:
+            left -= 1
+        while right < self.width and tuple(row[right * 3:right * 3 + 3]) == colour:
+            right += 1
+        return right - left
+
+    def desktop(self):
+        """Give whether the screen shows Xfce's panel, dock and first icon. A
+        last row of one colour from end to end is no dock."""
+        dock, blue_pixels = self.bar(self.height - 1), 0
+        for y in range(self.height // ICON_TOP, self.height // ICON_BOTTOM):
+            row = self.row(y)[:self.width // ICON_COLUMNS * 3]
+            blue_pixels += sum(b > r for r, b in zip(row[::3], row[2::3]))
+        return (self.bar(0) >= self.width // BAR_PART and
+                self.width // BAR_PART <= dock < self.width and blue_pixels >= ICON_PIXELS)
+
     def changed(self, other):
         """Give, for each row and each column, how many of its pixels differ
         from `other`'s."""
@@ -684,6 +797,37 @@ def window_of(before, after):
     if across is None or down is None:
         raise Failed("the screen shows no new window")
     return across[0], down[0], across[1], down[1]
+
+
+def menu_of(before, after):
+    """Give the rectangle of the session's menu when `after` shows it and
+    `before`, the drawn desktop, does not, or None. The menu hangs under the
+    panel from the screen's left edge, at least a quarter of the screen high
+    and at most three quarters wide; a new window elsewhere is not the menu,
+    nor are panels that come, whose change begins at the screen's first row."""
+    try:
+        left, top, right, bottom = window_of(before, after)
+    except Failed:
+        return None
+    if left > MENU_LEFT or not 0 < top <= after.height // PANEL_PART:
+        return None
+    if bottom - top < after.height // 4 or right > after.width * 3 // 4:
+        return None
+    return left, top, right, bottom
+
+
+def lists_entry(before, opened, typed):
+    """Give whether `typed` shows the menu at the place it has in `opened`, the
+    menu as it opened over the desktop `before`, with an entry selected for what
+    was typed since: one bar across the menu, and no notice over it that
+    nothing matches."""
+    box = menu_of(before, opened)
+    if menu_of(before, typed) != box:
+        return False
+    left, top, right, bottom = box
+    across = [y for y in range(top, bottom + 1)
+              if typed.differing(opened, (left, y, right, y)) * 4 >= (right - left + 1) * 3]
+    return len(across) in ENTRY_ROWS
 
 
 # ---------------------------------------------------------------------------
@@ -855,59 +999,10 @@ class Start(Case):
         self.before = None
         self.box = None
 
-    def settled(self):
-        """Give the screen once two captures half a second apart are the
-        same."""
-        last = self.desk.capture()
-        while True:
-            pause(0.5)
-            now = self.desk.capture()
-            if now.rgb == last.rgb:
-                return now
-            last = now
-
-    def drawn(self):
-        """Give the screen once the desktop is drawn: settled, with
-        xfdesktop's backdrop in the screen's bottom-right corner, which no
-        panel or icon covers. Until xfdesktop draws it, the corner is black,
-        as labwc leaves what no client covers; a slow guest draws the
-        backdrop seconds after the panel, so the screen settles before it,
-        and its arrival is as large a change as the menu."""
-        while True:
-            now = self.settled()
-            if now.pixel(now.width - 1, now.height - 1) != (0, 0, 0):
-                return now
-
     def launch(self):
-        """Open the session's menu with its key, type Zoom's name and press
-        Enter, and wait for Zoom's toplevel."""
-        device = keyboard()
+        """Start Zoom from the session's menu, by its key and Zoom's name."""
         self.log_mark = len(kernel_log())
-        # A session that serves may still be drawing its desktop, and its
-        # panel takes the menu's key only once it is up: begin from the
-        # drawn desktop, and press the key again when no menu-sized change
-        # follows within ten settled captures.
-        self.before = self.drawn()
-        self.before.save("desktop")
-        shown = None
-        while shown is None:
-            press(device, [KEY_LEFTMETA])
-            for _ in range(10):
-                now = self.settled()
-                try:
-                    window_of(self.before, now)
-                except Failed:
-                    continue
-                shown = now
-                break
-        shown.save("menu")
-        press(device, [KEYS[c] for c in "zoom"])
-        # The menu lists what matches once the screen settles again.
-        typed = self.settled()
-        while typed.rgb == shown.rgb:
-            typed = self.settled()
-        typed.save("typed")
-        press(device, [KEY_ENTER])
+        self.before = self.desk.start("zoom", [(n, n) for n in ("desktop", "menu", "typed")])
 
     def window(self):
         """Zoom, started from its desktop entry by the menu, maps its
@@ -1707,14 +1802,21 @@ class Meeting(Case):
 
 
 def main():
-    """Run the case the arguments name."""
+    """Run the case the arguments name, or start the program NAME from the menu
+    of the session that runs."""
     command, args = sys.argv[1], sys.argv[2:]
     if command == "start":
         failures = Start(int(args[0]) if args else 300, etude=True).run()
     elif command == "meeting":
         failures = Meeting().run()
+    elif command == "menu" and len(args) == 1:
+        try:
+            Desktop(environment("xfce4-panel")).start(args[0])
+        except Failed as e:
+            sys.exit("zoom: menu: %s" % e)
+        return
     else:
-        sys.exit("usage: zoom.py start [IDLE_SECONDS] | meeting")
+        sys.exit("usage: zoom.py start [IDLE_SECONDS] | meeting | menu NAME")
     say("zoom: result: %s: %s" % (command, "pass" if failures == 0 else "fail"))
     sys.exit(0 if failures == 0 else 1)
 

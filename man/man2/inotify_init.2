@@ -1,4 +1,4 @@
-.Dd October 1, 2026
+.Dd December 26, 2026
 .Dt INOTIFY_INIT 2
 .Os
 .Sh NAME
@@ -53,8 +53,14 @@ the call fails instead.
 A watch with
 .Dv IN_ONESHOT
 goes after its first event.
+A watch with
 .Dv IN_EXCL_UNLINK
-is accepted and changes nothing.
+hears nothing more of what is done through a descriptor once the name it was
+opened by is removed, but for a change of the file's attributes and a
+truncation by
+.Xr ftruncate 2
+or
+.Dv O_TRUNC .
 Descriptors count up from 1.
 .Fn inotify_rm_watch ,
 number 293 on i386 and 255 on x86-64, removes the watch
@@ -63,28 +69,29 @@ number 293 on i386 and 255 on x86-64, removes the watch
 A watch of a file reports these events of the file itself:
 .Bl -tag -width IN_CLOSE_NOWRITE
 .It Dv IN_ACCESS
-A read of it.
+A read of it, or a listing of a directory by
+.Xr getdents 2 ,
+one that finds no more names too.
 .It Dv IN_MODIFY
 A write, a truncation, or an open with
 .Dv O_TRUNC
 of a file the open did not create.
 .It Dv IN_ATTRIB
-A change of its mode, owner or times, or of its count of links.
+A change of its mode, owner or times, of an extended attribute, or of its
+count of links.
 .It Dv IN_OPEN , IN_CLOSE_WRITE , IN_CLOSE_NOWRITE
 An
 .Xr open 2 ,
 and the last close of what it opened, for writing or not.
-These are all that a device node of
-.Pa /dev
-or one that
-.Xr mknod 2
-made reports of itself.
 .It Dv IN_MOVE_SELF
 A rename of it.
+A rename to the name it has, or to another link of the same file, changes
+nothing and reports nothing.
 .It Dv IN_DELETE_SELF
-The removal of its last link, or of the directory.
-On ext2 a watch added after that, through a descriptor still open on the
-file, reports it at the last close.
+The end of the file: its last link, or the directory, is removed, and
+nothing has it open or mapped, runs it, or has it as its working directory.
+The removal of the last link of a file in use is an
+.Dv IN_ATTRIB .
 .El
 .Pp
 A watch of a directory reports the same of the directory, and these of
@@ -106,7 +113,7 @@ An event about a directory has
 .Dv IN_ISDIR .
 When a watch goes, by
 .Fn inotify_rm_watch ,
-by its file's removal, or by the
+by the end of its file, or by the
 .Xr umount 2
 of its file's file system, which first queues
 .Dv IN_UNMOUNT ,
@@ -151,19 +158,24 @@ where root may change them, as
 .Xr proc 5
 says.
 .Pp
-Where Linux differs: a device node reports no
-.Dv IN_ACCESS
+The reads and writes of a device node or a FIFO are reported to its own
+watches, and not to its directory's.
+A program that
+.Xr execve 2
+runs is opened and read by the call, and closed when the last process that
+runs it ends.
+.Pp
+Where Linux differs: a node of
+.Pa /proc
 or
-.Dv IN_MODIFY ;
-a file is gone for its watches when its last link
-is removed, where Linux waits for its last close; the events of a file
-reach the watch of its directory through the name a call gave, and
-through a descriptor only when it was opened while a watch existed, so a
-file opened before any watch existed, and one whose attributes a call
-changes through a symbolic link, are reported to the file's own
-watches alone; and a watch is found by the
-file's inode number, which a rename changes on a FAT volume, so a watch
-of a file there does not follow it.
+.Pa /sys
+reports nothing;
+on the KRFFS boot root, in an
+.Li mqueue
+file system and in cgroup2 a file is gone for its watches when its last link
+is removed, where Linux waits for its last close; and what is done through a
+descriptor of a directory that was opened while its file system had no watch
+and is removed since is reported to the directory's own watches alone.
 .Sh RETURN VALUES
 .Fn inotify_init ,
 .Fn inotify_init1

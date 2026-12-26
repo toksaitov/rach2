@@ -1038,8 +1038,9 @@ class RealRelease(Release):
             raise Failed("the configuration did not take the earlier form: " + str(said))
 
     def rebuilds(self, kind):
+        # Lines before the path name what Nix builds to read (nix/repairs).
         said = self.ask("tail -n 1 /etc/nixos/configuration.nix; "
-                        "nix eval --raw -f /etc/nixos/system.nix toplevel.outPath 2>&1", 1200)
+                        "nix eval --raw -f /etc/nixos/system.nix toplevel.outPath 2>&1 | tail -n 1", 1200)
         if said != "# by the administrator\n" + self.path(kind):
             raise Failed("the machine's configuration gives " + str(said))
 
@@ -1282,10 +1283,13 @@ def case_next(r):
 def collected(r):
     """After the later release of `case_next`: the image and the machine's
     configuration are the first one's, and its system and this one are all that
-    the collection left."""
+    the collection left, but for the ones without repairs that these were made
+    of, which they keep (nix/repairs)."""
     if r.ask("cat /var/mine") != "kept":
         raise Failed("the image was replaced")
-    left = r.ask("ls -d /nix/store/*-nixos-system-*; "
+    left = r.ask("for s in /nix/store/*-nixos-system-*; do "
+                 "cat /nix/store/*-nixos-system-*/etc/nixos/repaired-from 2> /dev/null | "
+                 "grep -qx $s || echo $s; done; "
                  "for l in /nix/var/nix/profiles/system-*-link; do readlink $l; done")
     if sorted((left or "").split()) != sorted([r.path("good"), r.path("good2")] * 2):
         raise Failed("the collection left " + str(left))

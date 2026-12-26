@@ -479,7 +479,7 @@ static void group_inode_row(void)
         return;
     }
     group_pause_block =
-        (ext2_gd_place(em, g + 1, EXT2_INODE_BITMAP) * em->block_size) >> BCACHE_BLOCK_SHIFT;
+        (ext2_gd_place(em, g + 1, EXT2_INODE_BITMAP) * em->block_size) >> em->cache_shift;
     group_paused = 0;
     group_b_rc = -1;
     group_b_ino = 0;

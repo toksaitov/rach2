@@ -1012,18 +1012,27 @@ static int share_around(struct mm *mm, uintptr_t page, struct vm_file *f, pte_t 
     return 1;
 }
 
+/* What a fault asks a file for: page `pgoff` of `f`, for a region of
+ * protection `prot`, and with `mark`, for a shared store, its frame validated
+ * and marked too. */
+struct share_ask {
+    struct vm_file *f;
+    uint32_t pgoff;
+    uint32_t prot;
+    int mark;
+};
+
 /**
- * Borrow page `pgoff` of `f` and, with `mark`, validate and mark its frame
- * before a shared store. A nonnegative share result gives `*phys` a held
- * frame; a negative errno leaves no hold for the caller to release.
+ * Borrow the page `*ask` names. A nonnegative share result gives `*phys` a
+ * held frame; a negative errno leaves no hold for the caller to release.
  */
-static int fault_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys, int mark)
+static int fault_share(const struct share_ask *ask, uintptr_t *phys)
 {
-    int got = f->share(f, pgoff, phys);
+    int got = ask->f->share(ask->f, ask->pgoff, phys, ask->prot);
     int rc;
 
-    if (got >= 0 && mark) {
-        rc = f->mkwrite(f, pgoff, *phys);
+    if (got >= 0 && ask->mark) {
+        rc = ask->f->mkwrite(ask->f, ask->pgoff, *phys);
         if (rc != 0) {
             free_frame(*phys);
             return rc;
@@ -1052,13 +1061,12 @@ static pte_t shared_flags(uint32_t prot, int private, int write, int notify)
 
 /**
  * Run `fault_share` with the regions' lock let go, as `file_fault`'s fill
- * runs, the caller holding `f`. 0 with `*got` the share's result, and
+ * runs, the caller holding the file. 0 with `*got` the share's result, and
  * `*phys` a held frame when that is nonnegative; 1 when the lock could not
  * be let go; -1, with no frame held, when a killable access lost the lock,
  * before the share or in taking it again after.
  */
-static int share_unlocked(struct mm *mm, struct vm_file *f, uint32_t pgoff, uintptr_t *phys,
-                          int mark, int *got)
+static int share_unlocked(struct mm *mm, const struct share_ask *ask, uintptr_t *phys, int *got)
 {
     if (access_lost()) {
         return -1;
@@ -1066,7 +1074,7 @@ static int share_unlocked(struct mm *mm, struct vm_file *f, uint32_t pgoff, uint
     if (!callback_begin(mm)) {
         return 1;
     }
-    *got = fault_share(f, pgoff, phys, mark);
+    *got = fault_share(ask, phys);
     if (callback_end(mm) != 0) {
         if (*got >= 0) {
             free_frame(*phys);
@@ -1079,8 +1087,9 @@ static int share_unlocked(struct mm *mm, struct vm_file *f, uint32_t pgoff, uint
 /**
  * Mark the fault whose share of a file page gave `got` for the handler. Out
  * of memory for -ENOMEM, and for any error but -ENXIO while the free count
- * is under the min watermark, since the buffer cache reports its shortage as
- * -EIO: the handler then makes room and the access runs again
+ * is under the min watermark or once the kernel heap refused this fault a
+ * request, since the buffer cache reports its shortage as -EIO: the handler
+ * then makes room and the access runs again
  * (`mem_oom_fault`), as Linux's filemap_fault answers a failed allocation
  * with VM_FAULT_OOM. SIGBUS for every other error, a page past EOF (-ENXIO)
  * and one the file system could not read among them, as filemap_fault
@@ -1093,7 +1102,8 @@ static void share_failed(int got)
         return;
     }
     if (got == -ENOMEM ||
-        (got != -ENXIO && (frame_free_count() < mem_wmark_min() || paging_frames_exhausted()))) {
+        (got != -ENXIO && (current_proc->heap_refused != 0 ||
+                           frame_free_count() < mem_wmark_min() || paging_frames_exhausted()))) {
         table_refused();
     } else {
         current_proc->bus_fault = 1;
@@ -1172,6 +1182,7 @@ static int shared_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int wri
     int notify = !private && (prot & VM_PROT_WRITE) && f->mkwrite;
     int joins = f->cut_spaces || (notify && write);
     pte_t flags = shared_flags(prot, private, write, notify);
+    struct share_ask ask;
     int got = 0, rc = 1;
 
     vm_file_get(f);
@@ -1184,7 +1195,11 @@ static int shared_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int wri
         vm_file_put(f);
         return got > 0;
     }
-    rc = share_unlocked(mm, f, pgoff, &phys, notify && write, &got);
+    ask.f = f;
+    ask.pgoff = pgoff;
+    ask.prot = prot;
+    ask.mark = notify && write;
+    rc = share_unlocked(mm, &ask, &phys, &got);
     if (rc != 0) {
         vm_file_put(f);
         return rc < 0 ? -1 : 0;
@@ -2594,6 +2609,18 @@ static void swap_fault_drop(uintptr_t phys, int cached)
     frame_unref(phys);
 }
 
+/** Mark the fault whose page could not be read from its slot: out of memory
+ * when the kernel heap had no page for the request, so that it runs again once
+ * room is made (`mem_oom_fault`), and SIGBUS for every other failure. */
+static void swap_read_failed(void)
+{
+    if (current_proc && current_proc->heap_refused != 0) {
+        table_refused();
+    } else if (current_proc) {
+        current_proc->bus_fault = 1;
+    }
+}
+
 /**
  * Bring back the page at `addr` of `mm`, whose entry is the swap entry
  * `pte`, from the swap cache or from its slot (swap.h), and map it with the
@@ -2618,8 +2645,8 @@ static void swap_fault_drop(uintptr_t phys, int cached)
  * is mapped and allows the access; -1 to resolve again: the entry or the
  * slot's frame changed, a read was waited for, or a write found the page
  * shared, whose copy the next try makes; 0 when no frame could be had, or
- * the read failed, which sets `bus_fault`, as Linux answers a page it could
- * not read with VM_FAULT_SIGBUS: a page is never zeroed in its place.
+ * the read failed (`swap_read_failed`), as Linux answers a page it could not
+ * read with VM_FAULT_SIGBUS: a page is never zeroed in its place.
  */
 static int swap_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int write, pte_t pte)
 {
@@ -2671,9 +2698,7 @@ static int swap_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int write
         }
         if (rc != 0) {
             free_frame(phys);
-            if (current_proc) {
-                current_proc->bus_fault = 1;
-            }
+            swap_read_failed();
             return 0;
         }
         major = 1;
@@ -2944,7 +2969,7 @@ static int range_ready(struct mm *mm, uintptr_t start, uintptr_t end, int write)
 
 /** Let `mm`'s regions' lock go, which the caller holds once to read
  * (`mmap_may_drop`), wait for the frames a page that was
- * refused one needs (`mem_call_wait`), and take the regions' lock again
+ * refused one needs (`mem_page_wait`), and take the regions' lock again
  * (`relock`): 1 when the page is to be brought in again, 0 once the wait
  * ended without the frames, or -EINTR with the lock let go. */
 static int refused_unlocked(struct mm *mm)
@@ -2952,12 +2977,44 @@ static int refused_unlocked(struct mm *mm)
     int again;
 
     mmap_unlock(mm);
-    again = mem_call_wait();
+    again = mem_page_wait();
     if (relock(mm, 0) != 0) {
         return -EINTR;
     }
     return again;
 }
+
+/** Bring in the page at `page` of `mm`, the current process's, for
+ * `prefault_locked`: 1, or 0 for an access that is not allowed or a page that
+ * cannot be had. One refused a frame waits for reclaim with the regions' lock
+ * let go, when the caller allows it, and is resolved again, with the frames a
+ * group at its memory.max has charged for it, which counts in `*refused`; with
+ * `cut` it is left out instead, and -1 returned. */
+static int prefault_page(struct mm *mm, uintptr_t page, int write, int cut, uint32_t *refused)
+{
+    int ok;
+
+    do {
+        current_proc->frame_refused = 0;
+        current_proc->heap_refused = 0;
+        ok = vm_resolve(page, write);
+        if (!ok && current_proc->frame_refused && cut) {
+            return -1;
+        }
+    } while (!ok && current_proc->frame_refused && !access_lost() && mmap_may_drop(mm) &&
+             refused_unlocked(mm) > 0);
+    if (current_proc->limit_needs != 0) {
+        (*refused)++;
+        mem_fault_end();
+        current_proc->refused_row = 0;
+    }
+    return ok;
+}
+
+/* The times that a range is brought in whole while a group's memory.max refuses
+ * some of its pages: once more than a range that fits needs, when another
+ * thread takes a page of it. */
+#define PREFAULT_PASSES 2
 
 /** `vm_prefault_range`'s resolution of [addr, end) of `mm`, the current
  * process's, whose regions' lock the caller holds to read. A range whose
@@ -2965,29 +3022,33 @@ static int refused_unlocked(struct mm *mm)
  * are, is answered by one check, since resolving a present page changes
  * nothing; Linux's copy_user_generic touches the range with no check at
  * all and resolves only a page that faults (arch/x86/include/asm/
- * uaccess_64.h:119-131). A page refused a frame (`frame_refused`) waits
- * for reclaim with the lock let go, when the caller allows it, and the
- * range is brought in again, as a copy's fault waits (`fault_oom`) and
- * Linux's allocator waits in reclaim under get_user_pages; the caller
- * answers -EFAULT only once the wait ends without the frames. */
-static int prefault_locked(struct mm *mm, uintptr_t addr, uintptr_t end, int write)
+ * uaccess_64.h:119-131). A page refused a frame waits for reclaim
+ * (`prefault_page`), as a copy's fault waits (`fault_oom`) and Linux's
+ * allocator waits in reclaim under get_user_pages; the caller answers -EFAULT
+ * only once the wait ends without the frames. A range larger than what a group
+ * at its memory.max has left for files is never there whole, since each page
+ * takes the frame of one before it: after PREFAULT_PASSES passes over it the
+ * answer is 1 all the same. With `part` the range ends at the first page but
+ * its first that is refused a frame. */
+static int prefault_locked(struct mm *mm, uintptr_t addr, uintptr_t end, int write, int part)
 {
-    uintptr_t page;
-    int ok = 1;
+    uintptr_t first = addr & ~(PAGE_SIZE - 1), page;
+    uint32_t refused = 0;
+    int ok = 1, passes = 0;
 
     if (range_ready(mm, addr, end, write)) {
         return 1;
     }
     do {
-        for (page = addr & ~(PAGE_SIZE - 1); ok && page < end; page += PAGE_SIZE) {
-            current_proc->frame_refused = 0;
-            ok = vm_resolve(page, write);
+        for (page = first; ok && page < end; page += PAGE_SIZE) {
+            ok = prefault_page(mm, page, write, part && page != first, &refused);
+            if (ok < 0) {
+                end = page;
+            }
         }
-        if (!ok && current_proc->frame_refused && !access_lost() && mmap_may_drop(mm)) {
-            ok = refused_unlocked(mm) > 0;
-        }
-    } while (ok && !range_ready(mm, addr, end, write));
-    return ok;
+        passes += refused != 0;
+    } while (ok && passes < PREFAULT_PASSES && !range_ready(mm, addr, end, write));
+    return ok != 0;
 }
 
 /**
@@ -2999,7 +3060,7 @@ static int prefault_locked(struct mm *mm, uintptr_t addr, uintptr_t end, int wri
  * the loop would end early and leave its tail unbacked. A kernel buffer the
  * thread opened to the checks (`user_window_open`) is present already.
  */
-int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
+static int prefault_range(uintptr_t addr, uintptr_t len, int write, int part)
 {
     uintptr_t end = addr + len;
     struct mm *mm;
@@ -3016,9 +3077,19 @@ int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
     }
     mm = current_proc->mm;
     mmap_read_lock(mm);
-    ok = prefault_locked(mm, addr, end, write);
+    ok = prefault_locked(mm, addr, end, write, part);
     mmap_unlock(mm);
-    return ok > 0;
+    return ok;
+}
+
+int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
+{
+    return prefault_range(addr, len, write, 0);
+}
+
+int vm_prefault_part(uintptr_t addr, uintptr_t len, int write)
+{
+    return prefault_range(addr, len, write, 1);
 }
 
 void paging_zap_note(struct mm *mm)
@@ -4094,6 +4165,7 @@ static int fault_resolve(isr_params_t *params, uintptr_t addr, int write, int *k
 
     current_proc->access_mm = NULL; /* a fault takes no lock killably */
     current_proc->frame_refused = 0;
+    current_proc->heap_refused = 0;
     current_proc->bus_fault = 0;
     current_proc->fault_retry = 0;
     if (FRAME_IRQ_ON(params)) {
@@ -4121,50 +4193,99 @@ static int fault_resolve(isr_params_t *params, uintptr_t addr, int write, int *k
 }
 
 /** Run the OOM retry after a refused fault has released its region lock.
- * Use the interrupted code's interrupt state, as fault_resolve does. */
-static void fault_oom(isr_params_t *params)
+ * Use the interrupted code's interrupt state, as fault_resolve does. Returns 1
+ * when the fault is to be resolved again at once (`mem_oom_fault`). */
+static int fault_oom(isr_params_t *params)
 {
     uint32_t was_in_call = current_proc->in_syscall;
+    int raised = FRAME_IRQ_ON(params) && !kirq_enabled();
+    int again;
 
     current_proc->in_syscall = 1;
-    if (FRAME_IRQ_ON(params)) {
+    if (raised) {
         arch_irq_enable();
     }
-    mem_oom_fault();
-    arch_irq_disable();
+    again = mem_oom_fault();
+    if (raised) {
+        arch_irq_disable();
+    }
     current_proc->in_syscall = was_in_call;
+    return again;
+}
+
+/** A sum of the registers in the frame `params` that a program or the kernel's
+ * copies count and point with, the instruction's address and the program's
+ * stack pointer among them, by which `user_fault_done` knows an instruction
+ * that has not ended since its last fault. */
+static uint32_t frame_sum(const isr_params_t *params)
+{
+    const uint32_t *w = (const uint32_t *)params;
+    uint32_t sum = (uint32_t)FRAME_PC(params), i;
+
+    for (i = 0; i < offsetof(isr_params_t, vector) / sizeof(*w); i++) {
+        sum = sum * 31u + w[i];
+    }
+    return FAULT_USER(params) ? sum * 31u + (uint32_t)FRAME_SP(params) : sum;
 }
 
 /**
- * Resolve a fault at `addr`, a user address of the current process, which
- * has an address space (`fault_resolve`, whose `key` and `mapped` these
- * are). Returns 1 when nothing more is to be done: the page is mapped and
- * the instruction runs again, an allocation refused during a sleepable
- * kernel copy is to run again after OOM reclaim, or a user's fault is to
- * run again after its
- * signals (`fault_retry`), or a fault in the kernel's own access to user
- * memory resumes at the access's fixup, which ends it (`arch_user_fixup`);
- * 0 when the fault goes on to be ended. While the thread's `user_nofault` is
- * set, such an access ends at once, with nothing resolved and no lock taken,
- * since it may run under a spinlock, as Linux's kernel faults with page
- * faults disabled do (arch/x86/mm/fault.c:1270-1273).
+ * Resolve a fault at `addr`, a user address of the current process, which has
+ * an address space (`fault_resolve`, whose `key` and `mapped` these are).
+ * Returns 1 when nothing more is to be done: the page is mapped and the
+ * instruction runs again, an access refused a frame, a user's or a sleepable
+ * kernel copy's, is to run again after OOM reclaim (`fault_oom`), or a user's
+ * fault is to run again after its signals (`fault_retry`), or a fault in the
+ * kernel's own access to user memory resumes at the access's fixup, which ends
+ * it (`arch_user_fixup`); 0 when the fault goes on to be ended. While the
+ * thread's `user_nofault` is set, such an access ends at once, with nothing
+ * resolved and no lock taken, since it may run under a spinlock, as Linux's
+ * kernel faults with page faults disabled do (arch/x86/mm/fault.c:1270-1273).
+ *
+ * A fault that a group's memory.max refused is resolved again here once the
+ * group has made room, with the frames charged for it, as Linux charges again
+ * within the fault (try_charge_memcg): run again, the instruction would first
+ * fault on its own page, when reclaim took that, and the room would go to it.
+ *
+ * An instruction needs all its pages at once, its text and what it reads and
+ * writes, and in a group that has fewer left for files it never ends: each
+ * page that comes from the disk takes the frame of another. Its faults find the
+ * same registers each time, so such refusals are counted in `refused_row`, by
+ * which `mem_oom_fault` ends the row. Linux has no such count, and a runaway
+ * that is down to the pages of its own program reads them for seconds there.
  */
 static int user_fault_done(isr_params_t *params, uintptr_t addr, int write, int *key, int *mapped)
 {
-    if (!FAULT_USER(params) && current_proc->user_nofault) {
+    int user = FAULT_USER(params), done;
+    int waits = user || (FRAME_IRQ_ON(params) && current_proc->irq_depth == 0);
+    uint32_t call_heap = current_proc->heap_refused; /* the call's that this may interrupt */
+
+    if (!user && current_proc->user_nofault) {
         return arch_user_fixup(params);
     }
-    if (fault_resolve(params, addr, write, key, mapped)) {
+    if (current_proc->refused_row != 0) {
+        if (current_proc->refused_regs == frame_sum(params)) {
+            current_proc->reads_alone = 1;
+        } else {
+            current_proc->refused_row = 0;
+        }
+    }
+    do {
+        done = fault_resolve(params, addr, write, key, mapped);
+    } while (!done && waits && current_proc->frame_refused && fault_oom(params));
+    current_proc->heap_refused = call_heap;
+    if (current_proc->reads_alone != 0) {
+        current_proc->refused_regs = frame_sum(params);
+        mem_fault_end();
+    }
+    if (done) {
         return 1;
     }
-    if (FAULT_USER(params)) {
-        return current_proc->fault_retry != 0;
+    if (user) {
+        return current_proc->fault_retry != 0 || current_proc->frame_refused != 0;
     }
-    if (current_proc->frame_refused && FRAME_IRQ_ON(params) && current_proc->irq_depth == 0) {
-        fault_oom(params);
-        if (!current_proc->tg->exiting && !current_proc->mm->oom_victim) {
-            return 1;
-        }
+    if (waits && current_proc->frame_refused && !current_proc->tg->exiting &&
+        !current_proc->mm->oom_victim) {
+        return 1;
     }
     return arch_user_fixup(params);
 }
@@ -4251,12 +4372,8 @@ static void page_fault(isr_params_t *params, uintptr_t fault_address)
     }
 
     if (user_mode && have_user_proc) {
-        if (in_user_range && current_proc->frame_refused) {
-            fault_oom(params);
-        } else {
-            fault_signal(params, fault_address, write, in_user_range && current_proc->bus_fault,
-                         in_user_range ? key : -1, mapped);
-        }
+        fault_signal(params, fault_address, write, in_user_range && current_proc->bus_fault,
+                     in_user_range ? key : -1, mapped);
         return;
     }
 
@@ -5648,6 +5765,16 @@ int paging_user_backed(page_dir_t *dir, uintptr_t va)
     return PTE_MAPPED(e) || PTE_IS_SWAP(e);
 }
 
+int paging_user_incore(page_dir_t *dir, uintptr_t va)
+{
+    pte_t e = user_entry(dir, va);
+
+    if (PTE_IS_SWAP(e)) {
+        return swap_cache_ready(swap_slot_of(e));
+    }
+    return PTE_MAPPED(e) ? 1 : -1;
+}
+
 /**
  * The leaf table of `dir` for the user address `va`, with the end of the span
  * it covers in `*next`; or NULL, with the end of the span around `va` whose
@@ -5845,6 +5972,7 @@ int paging_swap_unuse(struct mm *mm, int area)
     while (rc == 0 && (va = swap_next_of(mm, va, area)) != 0) {
         if (current_proc) {
             current_proc->frame_refused = 0;
+            current_proc->heap_refused = 0;
             current_proc->bus_fault = 0;
         }
         if (!swap_unuse_page(mm, va, area)) {

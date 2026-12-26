@@ -13,6 +13,7 @@
  * host-deps: rach2/sys/fs/ext2_check.c rach2/sys/fs/ext2_dir.c
  * host-deps: rach2/sys/fs/ext2_file.c rach2/sys/fs/ext2_acl.c
  * host-deps: rach2/sys/fs/ext2_fresh.c
+ * host-deps: rach2/sys/fs/ext2_seek.c
  * host-deps: rach2/sys/fs/ext2_admit.c rach2/sys/fs/ext2_inode.c
  * host-deps: rach2/sys/fs/ext2_map.c rach2/sys/fs/ext2_meta.c
  * host-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
@@ -21,6 +22,7 @@
  * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_one.c
  * host-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
  * host-deps: rach2/sys/fs/ext2_orphan.c rach2/sys/fs/crc32c.c
+ * host-deps: rach2/sys/fs/ext2_refused.c
  * host-deps: rach2/sys/fs/ext4_extents.c rach2/sys/fs/ext4_htree.c
  * host-deps: rach2/sys/fs/ext4_hash.c rach2/sys/fs/ext4_csum.c
  * host-deps: rach2/sys/fs/ext2.c rach2/sys/fs/bcache.c rach2/sys/fs/fatcommon.c
@@ -37,6 +39,7 @@
  * host-deps: tests/host/compat/dcache_none.c tests/host/compat/psi_none.c
  * host-deps: tests/host/compat/filemap_none.c
  * host-deps: tests/host/compat/jbd2_abort_host.c
+ * host-deps: tests/host/compat/filecache_none.c
  *
  * The volume is a file mapped into the test, so that mke2fs, debugfs and e2fsck
  * work on the bytes the driver does. A reader of the test's own, which shares
@@ -308,9 +311,10 @@ void vfs_ino_err_set(struct vfs_mount *m, uint64_t ino, int rc)
     (void)rc;
 }
 
-void vfs_given(struct vfs_mount *m)
+void vfs_given(struct vfs_mount *m, uint64_t ino)
 {
     (void)m;
+    (void)ino;
 }
 
 int vfs_mount_gone(const struct vfs_mount *m)
@@ -325,6 +329,13 @@ void vfs_ino_forget(struct vfs_mount *m, uint64_t ino)
     (void)ino;
 }
 
+/** Nothing: no file is watched. */
+void inotify_gone(struct vfs_mount *m, uint64_t ino)
+{
+    (void)m;
+    (void)ino;
+}
+
 void filemap_evict_unlinked(struct vfs_mount *m, uint64_t ino, void *node)
 {
     (void)m;
@@ -332,7 +343,7 @@ void filemap_evict_unlinked(struct vfs_mount *m, uint64_t ino, void *node)
     (void)node;
 }
 
-int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
+int vm_prefault_part(uintptr_t addr, uintptr_t len, int write)
 {
     (void)addr;
     (void)len;
@@ -494,6 +505,10 @@ static int tx_poor;
  * on a volume in use; otherwise its end gives them back. */
 static int tx_holds;
 
+/* What a row does after each end of a handle, where a commit may find the
+ * volume, or NULL. */
+static void (*tx_seen)(void);
+
 /** Let the cache have the buffers of a handle that ends. */
 static void tx_let(void)
 {
@@ -515,6 +530,13 @@ int ext2_tx_begin(struct ext2_mount *em, struct ext2_tx *t, uint32_t blocks, uin
     }
     t->em = em;
     return 0;
+}
+
+/** A handle has as much room as the journal's share of the cache. */
+int ext2_tx_holds(struct ext2_mount *em, uint32_t blocks, uint32_t revokes)
+{
+    (void)revokes;
+    return !em->journal || blocks <= host_cache_target / 2;
 }
 
 int ext2_tx_more(struct ext2_mount *em, uint32_t blocks, uint32_t revokes)
@@ -548,6 +570,9 @@ int ext2_tx_room(struct ext2_mount *em, uint32_t blocks, uint32_t revokes)
     }
     tx_ends -= tx_ends > 0;
     tx_let();
+    if (tx_seen) {
+        tx_seen();
+    }
     tx.forgot = 0;
     tx.room = blocks;
     tx.revokes = revokes;
@@ -562,6 +587,9 @@ void ext2_tx_end(struct ext2_tx *t)
     t->em = 0;
     if (tx.depth == 0) {
         tx_let();
+        if (tx_seen) {
+            tx_seen();
+        }
     }
 }
 
@@ -1673,7 +1701,7 @@ static void table_judge(struct ext2_node *n, const char *what)
 }
 
 /** Begin a table for inode `ino`, which has no block: its node, with the size
- * of the largest file, so that no block lies past its end. */
+ * of the volume's largest file, so that no block lies past its end. */
 static struct ext2_node *table_begin(uint32_t ino)
 {
     uint32_t blocks = rd32(disk + SB + 4);
@@ -1691,7 +1719,7 @@ static struct ext2_node *table_begin(uint32_t ino)
     }
     ext2_node_lock(n);
     (void)ext2_tx_begin(em, &t, 2, 0);
-    ext2_node_size_set(n, (uint64_t)0xFFFFFFFFu * v_block());
+    ext2_node_size_set(n, ext2_size_limit(em, n));
     check(ext2_inode_store(em, n) == 0, "the size is not stored");
     ext2_tx_end(&t);
     return n;
@@ -1856,7 +1884,7 @@ static void random_volume(uint32_t bs, int mib, uint32_t steps, uint32_t reach, 
     char what[80];
 
     tree_make(1024);
-    volume_make(bs, ",metadata_csum", mib, 0);
+    volume_make(bs, ",metadata_csum,huge_file", mib, 0);
     debugfs("write /dev/null file");
     ino = v_find("file");
     volume_mount();
@@ -1902,13 +1930,16 @@ static void random_rows(void)
     random_volume(1024, 16, 20000, 60, 8);
 }
 
+#define SMALL ",^huge_file" /* files of 2 TiB at most */
+
 /** Mount a new volume of `mib` MiB, with blocks of `bs` bytes, checksums in its
- * trees and an empty file, and begin the file's table. */
+ * trees, the features `features` and an empty file, and begin the file's table.
+ * Without SMALL among them a file may have 2^32 - 1 blocks. */
 static struct ext2_node *file_begin(uint32_t bs, const char *features, int mib)
 {
     char names[160];
 
-    snprintf(names, sizeof(names), ",metadata_csum%s", features);
+    snprintf(names, sizeof(names), ",metadata_csum,huge_file%s", features);
     volume_make(bs, names, mib, 0);
     debugfs("write /dev/null file");
     volume_mount();
@@ -2786,7 +2817,7 @@ static const struct {
 /** A new empty file of a volume of `mib` MiB, whose node nobody has locked. */
 static struct ext2_node *form_begin(uint32_t bs, int mib)
 {
-    struct ext2_node *n = file_begin(bs, "", mib);
+    struct ext2_node *n = file_begin(bs, SMALL, mib);
 
     ext2_node_unlock(n);
     check(ext2_truncate(&mnt, n, 0, 1) == 0, "the cut to nothing");
@@ -2967,6 +2998,116 @@ static void bytes_rows(void)
     }
 }
 
+/* ---- what a stop leaves of a range taken out or put in ---- */
+
+#define WHOLE_BLOCKS 12000u
+
+/* What a file maps, by the volume: its size, and for each block twice the
+ * volume's block with 1 more for an unwritten one, or 0. */
+struct whole_map {
+    uint64_t size;
+    uint64_t at[WHOLE_BLOCKS];
+};
+
+/* The file that a range is taken out of or put in: as it was, as it is to be,
+ * and as an end of a handle finds it; the ends seen, and those that found it
+ * neither way. */
+static struct {
+    uint32_t ino;
+    struct whole_map was, will, now;
+    uint32_t ends, parts;
+} whole;
+
+/** Read what the file maps on the volume into `m`. */
+static void whole_read(struct whole_map *m)
+{
+    const uint8_t *slot = v_inode(whole.ino);
+    struct ref r;
+    uint32_t i, k;
+
+    volume_sync();
+    memset(m, 0, sizeof(*m));
+    m->size = rd32(slot + 4) | (uint64_t)rd32(slot + 108) << 32;
+    ref_read(&r, whole.ino);
+    check(!r.fault && r.end <= WHOLE_BLOCKS, "the end of a handle: a bad %s, %lu blocks",
+          r.fault ? r.fault : "end", (unsigned long)r.end);
+    for (i = 0; i < r.n && !r.fault && r.end <= WHOLE_BLOCKS; i++) {
+        for (k = 0; k < r.e[i].count; k++) {
+            m->at[r.e[i].index + k] = (r.e[i].phys + k) * 2 + (uint32_t)r.e[i].unwritten;
+        }
+    }
+    ref_free(&r);
+}
+
+/** Judge the file at the end of a handle. */
+static void whole_seen(void)
+{
+    whole_read(&whole.now);
+    whole.ends++;
+    whole.parts += memcmp(&whole.now, &whole.was, sizeof(whole.now)) != 0 &&
+                   memcmp(&whole.now, &whole.will, sizeof(whole.now)) != 0;
+}
+
+/** Take a range of the file `n` out, or put one in, by chance, while a handle
+ * gets no more room than it began with after a few leaves. */
+static void whole_change(struct ext2_node *n)
+{
+    uint32_t bs = v_block(), end = (uint32_t)(n->size / bs), from = chance(end - 1);
+    uint32_t by = 1 + chance(chance(3) ? 9 : end / 2), rest = end - from, parts = whole.parts;
+    int down = from + by < end && (chance(2) || end + by > WHOLE_BLOCKS), rc;
+
+    by = down || end + by <= WHOLE_BLOCKS ? by : 1;
+    whole_read(&whole.was);
+    memset(&whole.will, 0, sizeof(whole.will));
+    memcpy(whole.will.at, whole.was.at, from * sizeof(whole.will.at[0]));
+    whole.will.size = down ? whole.was.size - by * bs : whole.was.size + by * bs;
+    memcpy(whole.will.at + from + (down ? 0 : by), whole.was.at + from + (down ? by : 0),
+           (rest - (down ? by : 0)) * sizeof(whole.will.at[0]));
+    tx_tight = chance(3) ? (long)chance(6) : -1;
+    tx_seen = whole_seen;
+    rc = ext2_fallocate(&mnt, n, down ? COLLAPSE : INSERT, (uint64_t)from * bs, (uint64_t)by * bs);
+    tx_seen = 0;
+    tx_tight = -1;
+    whole_read(&whole.now);
+    check(rc == 0 && memcmp(&whole.now, &whole.will, sizeof(whole.now)) == 0,
+          "%u blocks at %u of %u, down %d: %d, size %lu: %.120s", by, from, end, down, rc,
+          (unsigned long)whole.now.size, records);
+    check(whole.parts == parts, "%u blocks at %u of %u, down %d: done in part at %u ends", by, from,
+          end, down, whole.parts - parts);
+}
+
+/** A range taken out of a file or put in, whose tree a transaction holds: the
+ * end of each handle, after which the power may go, finds the file as it was or
+ * as it is to be. */
+static void whole_rows(void)
+{
+    static const struct {
+        uint32_t bs, pieces, steps;
+    } files[] = {{1024, 2, 40}, {4096, 3, 40}, {1024, 300, 60}, {1024, 2400, 60}};
+    uint32_t target = host_cache_target, v, i;
+
+    host_cache_target = 2 * TX_BLOCKS;
+    for (v = 0; v < sizeof(files) / sizeof(files[0]); v++) {
+        struct ext2_node *n = form_begin(files[v].bs, 32);
+        uint32_t bs = files[v].bs;
+        int fell = fails;
+
+        whole.ino = n->ino;
+        whole.ends = whole.parts = 0;
+        for (i = 0; i < files[v].pieces; i++) {
+            check(ext2_fallocate(&mnt, n, 0, 4ul * i * bs, 3 * bs) == 0, "piece %u", i);
+        }
+        for (i = 0; i < files[v].steps && n->size > 2 * bs && fails < fell + 3; i++) {
+            whole_change(n);
+        }
+        printf("%u ranges of a file of %u pieces: %u ends of a handle, %u in part\n", i,
+               files[v].pieces, whole.ends, whole.parts);
+        ext2_node_lock(n);
+        file_end(n, "ranges taken out and put in");
+    }
+    host_cache_target = target;
+}
+
 /* ---- the largest files ---- */
 
 /** The end of the longest file of `most` bytes, on a volume of `bs`-byte blocks
@@ -3033,7 +3174,7 @@ static struct ext2_node *count_set(struct ext2_node *n, uint32_t low, uint32_t h
  * bits and the flag that say nothing of it on a volume without `huge_file`. */
 static void wide_count(int huge, int whole)
 {
-    struct ext2_node *n = file_begin(1024, huge ? ",huge_file" : "", 16);
+    struct ext2_node *n = file_begin(1024, huge ? "" : SMALL, 16);
     uint8_t *slot = v_inode(n->ino);
     uint64_t want = ((uint64_t)(huge ? 3 : 0) << 32 | 0xFFFFFFF0u) << (huge && whole);
     struct vfs_stat st;
@@ -3065,7 +3206,7 @@ static void wide_count(int huge, int whole)
     file_end(n, "a wide count");
 }
 
-#define PLAIN ",^metadata_csum,^extent,^has_journal" /* a volume of ext2 */
+#define PLAIN SMALL ",^metadata_csum,^extent,^has_journal" /* a volume of ext2 */
 
 /** A file whose count of blocks has room for one more gets one, by either map,
  * and the next is -EFBIG, with nothing taken. Not `logged` is a volume without
@@ -3073,7 +3214,7 @@ static void wide_count(int huge, int whole)
 static void wide_full(uint32_t bs, int pointers, int logged)
 {
     static uint8_t some[4096];
-    struct ext2_node *n = file_begin(bs, logged ? "" : PLAIN, 16);
+    struct ext2_node *n = file_begin(bs, logged ? SMALL : PLAIN, 16);
     uint32_t each = bs / 512, full = 0xFFFFFFFFu - (each - 1), at;
     struct ext2_run run;
     uint64_t left;
@@ -3112,13 +3253,13 @@ static void wide_full(uint32_t bs, int pointers, int logged)
 /** The largest files and the largest counts of blocks. */
 static void wide_rows(void)
 {
-    wide_end(1024, "", 0, 0x7FFFFFFFull << 10);
-    wide_end(1024, ",huge_file", 0, 0xFFFFFFFFull << 10);
-    wide_end(4096, "", 0, 0x1FFFFFFFull << 12);
-    wide_end(4096, ",huge_file", 0, 0xFFFFFFFFull << 12);
-    wide_end(1024, ",huge_file", 1, 17247252480ull);
-    wide_end(4096, "", 1, 2196873666560ull);
-    wide_end(4096, ",huge_file", 1, 4402345721856ull);
+    wide_end(1024, SMALL, 0, 0x7FFFFFFFull << 10);
+    wide_end(1024, "", 0, 0xFFFFFFFFull << 10);
+    wide_end(4096, SMALL, 0, 0x1FFFFFFFull << 12);
+    wide_end(4096, "", 0, 0xFFFFFFFFull << 12);
+    wide_end(1024, "", 1, 17247252480ull);
+    wide_end(4096, SMALL, 1, 2196873666560ull);
+    wide_end(4096, "", 1, 4402345721856ull);
     wide_count(0, 0);
     wide_count(0, 1);
     wide_count(1, 0);
@@ -3260,7 +3401,7 @@ static void ends_release(void)
 static void ends_insert(void)
 {
     static const uint64_t sizes[] = {(uint64_t)3 << 40, 0xFFFFFFFFFFFFFC00ull};
-    struct ext2_node *n = file_begin(1024, "", 16);
+    struct ext2_node *n = file_begin(1024, SMALL, 16);
     unsigned i;
     int rc;
 
@@ -3650,7 +3791,7 @@ int main(int argc, char **argv)
         {"failures", failures_rows}, {"stops", stops_rows},   {"directory", directory_rows},
         {"bytes", bytes_rows},       {"moves", moves_rows},   {"ranges", ranges_rows},
         {"wide", wide_rows},         {"far", far_rows},       {"given", given_rows},
-        {"large", large_rows},       {"ends", ends_rows}};
+        {"large", large_rows},       {"ends", ends_rows},     {"whole", whole_rows}};
     char flag[32];
     unsigned i;
 

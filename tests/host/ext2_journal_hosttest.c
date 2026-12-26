@@ -14,12 +14,14 @@
  * host-deps: rach2/sys/fs/ext2_check.c rach2/sys/fs/ext2_dir.c
  * host-deps: rach2/sys/fs/ext2_file.c rach2/sys/fs/ext2_acl.c
  * host-deps: rach2/sys/fs/ext2_fresh.c
+ * host-deps: rach2/sys/fs/ext2_seek.c
  * host-deps: rach2/sys/fs/ext2_admit.c rach2/sys/fs/ext2_inode.c
  * host-deps: rach2/sys/fs/ext2_map.c rach2/sys/fs/ext2_meta.c
  * host-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
  * host-deps: rach2/sys/fs/ext2_path.c rach2/sys/fs/ext2_super.c
  * host-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
  * host-deps: rach2/sys/fs/ext2_orphan.c rach2/sys/fs/ext2_journal.c
+ * host-deps: rach2/sys/fs/ext2_refused.c
  * host-deps: rach2/sys/fs/ext2_tx.c rach2/sys/fs/crc32c.c
  * host-deps: rach2/sys/fs/jbd2_tx.c rach2/sys/fs/jbd2_revoke.c
  * host-deps: rach2/sys/fs/jbd2_commit.c rach2/sys/fs/jbd2_checkpoint.c
@@ -42,6 +44,7 @@
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/dcache_none.c tests/host/compat/psi_none.c
  * host-deps: tests/host/compat/filemap_none.c tests/host/compat/sparse_host.c
+ * host-deps: tests/host/compat/filecache_none.c
  *
  * One thread does everything: no thread of the journal runs, so whoever waits
  * for a commit makes it (`jbd2_turn_here`).
@@ -65,8 +68,10 @@
  * held, late, near, moved, taken, first, memory, abort, ends, half, unread,
  * error, error-again, damage, panic, options, and of volumes with the features
  * of ext4 four, four-list, four-small, each, tail, busy and sums, and far on
- * sparse ones of nearly 16 TiB and of more. The test includes no hosted header,
- * as ext2_hosttest.c does not.
+ * sparse ones of nearly 16 TiB and of more; and of bytes of a file that the
+ * disk refuses (ext2_lost_rows.h) lost-over, lost-new, lost-close, lost-pieces,
+ * lost-full and lost-other. The test includes no hosted header, as
+ * ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/block/disk.h"
 #include "../../rach2/sys/fs/ext2.h"
@@ -205,7 +210,7 @@ void klog(int level, const char *sys, const char *fmt, ...)
 }
 
 /** Every page of the program's buffer is there: 1. */
-int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
+int vm_prefault_part(uintptr_t addr, uintptr_t len, int write)
 {
     (void)addr;
     (void)len;
@@ -239,6 +244,17 @@ static long fail_at = -1;   /* the number of the one that fails, or -1 */
 static int failed;          /* that one came */
 static int power_off;       /* the writes from now on are lost, and nobody is told */
 static uint64_t unread[2];  /* the sectors whose reads fail, or 0 */
+/* The file, or -1, whose bytes from the first to the second the disk refuses,
+ * how often yet or -1 for ever, how often it has, and the file whose bytes the
+ * first of those sectors had, from 1. */
+static int refuse_file = -1, refuse_times, refusals, refused_over;
+static uint32_t refuse_from, refuse_to;
+/* What else it refuses, once: a write of the journal, a write that has neither
+ * that nor bytes of a file, or a flush. */
+#define REFUSE_LOG   1
+#define REFUSE_META  2
+#define REFUSE_FLUSH 3
+static int refuse_kind;
 static void (*in_commit)(void); /* the row's work inside a commit, at its first write to the log */
 
 static struct vfs_mount mnt;
@@ -251,6 +267,36 @@ static int fails_now(void)
 
     failed |= now;
     return now;
+}
+
+/** Whether the disk refuses the write of `buf`, which has bytes of the file and
+ * the stretch that the row names: a sector outside the journal that begins with
+ * a word of `bytes_of` there. */
+static int refuses(uint64_t lba, uint32_t count, const uint8_t *buf)
+{
+    uint32_t i;
+
+    for (i = 0; ((refuse_file >= 0 && refuse_times != 0) || refuse_kind) && i < count; i++) {
+        const uint8_t *p = buf + i * 512;
+        uint32_t at = ((uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)(p[2] & 0x7F) << 16) * 4;
+        int log = in_journal && in_journal[lba + i];
+
+        if (refuse_kind == (log ? REFUSE_LOG : p[3] == 0 || at % 512 != 0 ? REFUSE_META : -1)) {
+            refuse_kind = 0;
+            refusals++;
+            return 1;
+        }
+        if (p[3] != refuse_file + 1 || at % 512 != 0 || at < refuse_from || at >= refuse_to ||
+            log || refuse_times == 0) {
+            continue;
+        }
+        if (refusals++ == 0) {
+            refused_over = disk[(lba + i) * 512 + 3];
+        }
+        refuse_times -= refuse_times > 0;
+        return 1;
+    }
+    return 0;
 }
 
 /** Note a write, or a flush with a NULL `bytes`. */
@@ -287,11 +333,13 @@ static int disk_read(block_device_t *d, uint64_t lba, uint32_t count, void *buf)
 }
 
 /** Stop at a write of `lba` sent once the mount has failed, but to the journal,
- * or in a panic to the superblock. */
+ * or in a panic to the superblock. A mount with no journal writes what it has
+ * to at the next sync. */
 static void disk_sent(uint64_t lba, uint32_t count)
 {
     (void)count;
-    check(!mnt.write_error || (in_journal && in_journal[lba]) || (panic_waited && lba <= 2),
+    check(!mnt.write_error || (em && !em->journal) || (in_journal && in_journal[lba]) ||
+              (panic_waited && lba <= 2),
           "a write at sector %lu after the mount failed", (unsigned long)lba);
 }
 
@@ -313,7 +361,7 @@ static int disk_write(block_device_t *d, uint64_t lba, uint32_t count, const voi
     if (!blockmax_answering) {
         disk_sent(lba, count);
     }
-    if (fails_now()) {
+    if (fails_now() || refuses(lba, count, buf)) {
         return -EIO;
     }
     if (power_off) {
@@ -330,7 +378,11 @@ static void disk_flush(void)
 {
     check(blockmax_out == 0, "a flush begins with a write of the cache out");
     blockmax_flush_hook = disk_flush;
-    blockmax_flush_rc = fails_now() ? -EIO : 0;
+    blockmax_flush_rc = fails_now() || refuse_kind == REFUSE_FLUSH ? -EIO : 0;
+    if (refuse_kind == REFUSE_FLUSH) {
+        refuse_kind = 0;
+        refusals++;
+    }
     if (blockmax_flush_rc == 0) {
         note(0, 0, 0);
     }
@@ -477,6 +529,7 @@ static const struct shape shapes[] = {
 #define SHAPES 4 /* those with a journal */
 static const struct shape plain[] = {{"4 KiB, no journal", 4096, 10, 0, &vfs_ext2_type},
                                      {"4 KiB, no journal, as ext4", 4096, 10, 0, &vfs_ext4_type}};
+static const struct shape plain_small = {"1 KiB, no journal", 1024, 8, 0, &vfs_ext2_type, 0, 0};
 
 /* Volumes with the features of ext4: each alone, and all that mke2fs gives a
  * volume by default. */
@@ -699,11 +752,16 @@ static int volume_unmount(void)
 
 #define FILES 10
 
-/* What is known of a file: whether it may be there and must, and the least and
- * the most bytes it has then. */
+/* What is known of a file: whether it may be there and must, the least and the
+ * most bytes it has then, those of which time (`bytes_gen`), and how exactly.
+ * One not known exactly may end with its last block, as e2fsck has it when the
+ * blocks reached the disk before the size, and has its bytes of either time
+ * from `sure_from` to `sure`. */
+#define LAX_OWN 1 /* each word is the file's of either time, or 0 */
+#define LAX_ANY 2 /* another file's too, which `foreign_seen` counts */
 struct known {
-    uint8_t may, must;
-    uint32_t least, most;
+    uint8_t may, must, lax;
+    uint32_t least, most, gen, sure_from, sure;
 };
 static struct known known[FILES + 1]; /* the last a filler, which no one judges */
 
@@ -733,6 +791,13 @@ struct file {
 
 static uint8_t bytes[1 << 20], back[1 << 20];
 
+/* The bit of each word that tells a file's second bytes from its first, for
+ * `bytes_gen`. */
+#define GEN 0x800000u
+static uint32_t bytes_gen;
+
+static int foreign_seen; /* the looks at a file that found another's bytes */
+
 /** Fill `bytes` with what file `number` has at `at`: words that no other file
  * and no other place has. */
 static void bytes_of(int number, uint32_t at, uint32_t len)
@@ -740,7 +805,7 @@ static void bytes_of(int number, uint32_t at, uint32_t len)
     uint32_t i;
 
     for (i = 0; i < len; i += 4) {
-        wr32(bytes + i, (uint32_t)(number + 1) << 24 | (at + i) / 4);
+        wr32(bytes + i, (uint32_t)(number + 1) << 24 | bytes_gen | (at + i) / 4);
     }
 }
 
@@ -851,6 +916,30 @@ static int all_sync(const int *sizes)
     return rc;
 }
 
+/** Whether the `size` bytes in `back` are what `want` allows a file whose own
+ * are in `bytes`. */
+static int bytes_allowed(const struct known *want, uint32_t size)
+{
+    uint32_t i, foreign = 0;
+
+    if (!want->lax) {
+        return memcmp(back, bytes, size) == 0;
+    }
+    for (i = 0; i + 4 <= size; i += 4) {
+        uint32_t word = rd32(back + i);
+        int own = (word & ~GEN) == (rd32(bytes + i) & ~GEN);
+
+        if (!own && i >= want->sure_from && i < want->sure) {
+            return 0;
+        }
+        if (!own && word != 0) {
+            foreign++;
+        }
+    }
+    foreign_seen += foreign != 0;
+    return foreign == 0 || want->lax == LAX_ANY;
+}
+
 /** Whether each file of the mounted volume is one that `want` allows: it is
  * there or not, long enough, and has its own bytes. */
 static void files_judge(const struct known *want, const char *what)
@@ -860,7 +949,7 @@ static void files_judge(const struct known *want, const char *what)
     for (i = 0; i < FILES; i++) {
         struct vfs_stat st;
         void *node, *open;
-        uint32_t size;
+        uint32_t size, most;
         int32_t got;
         int rc = OPS->lookup(&mnt, mnt.root, name_of(i), &node);
 
@@ -872,12 +961,16 @@ static void files_judge(const struct known *want, const char *what)
         memset(&st, 0, sizeof(st));
         rc = OPS->getattr(&mnt, node, &st);
         size = (uint32_t)st.size;
-        check(rc == 0 && size >= want[i].least && size <= want[i].most,
-              "%s: file %d has %u bytes, not %u to %u", what, i, size, want[i].least, want[i].most);
+        most = want[i].lax ? (want[i].most + em->block_size - 1) & ~(em->block_size - 1)
+                           : want[i].most;
+        check(rc == 0 && size >= want[i].least && size <= most,
+              "%s: file %d has %u bytes, not %u to %u", what, i, size, want[i].least, most);
         if (OPS->open(&mnt, node, 0, &open) == 0) {
             got = size <= sizeof(back) ? OPS->read(&mnt, open, back, size, 0) : -1;
+            bytes_gen = want[i].gen;
             bytes_of(i, 0, size <= sizeof(back) ? size : 0);
-            check(got == (int32_t)size && memcmp(back, bytes, size) == 0,
+            bytes_gen = 0;
+            check(got == (int32_t)size && bytes_allowed(&want[i], size),
                   "%s: file %d has another's bytes", what, i);
             OPS->release(&mnt, open);
         }
@@ -891,20 +984,33 @@ static long cuts, replays;
 
 /** Whether the line at `line` of e2fsck's is about the superblock's own free
  * counts, which a mount writes at its end alone and sums up at its start, as
- * Linux's does. */
+ * Linux's does; or offers to shorten a tree that has nothing wrong. */
 static int count_line(const char *line)
 {
+    const char *shorter = strstr(line, ") could be shorter."), *end = strstr(line, "\n");
+
     return strncmp(line, "Free blocks count wrong (", 25) == 0 ||
-           strncmp(line, "Free inodes count wrong (", 25) == 0;
+           strncmp(line, "Free inodes count wrong (", 25) == 0 ||
+           (strncmp(line, "Inode ", 6) == 0 && shorter && (!end || shorter < end));
 }
+
+/* A tree of the row may leave out blocks that its file has in the bitmap and in
+ * its count, for want of room in a full node (`ext4_extent_hide`). */
+static int leaves_out;
 
 /** Whether the line is about what a removed file leaves whose place on the
  * orphans' list was given up: its inode, marks in the bitmaps too many, none
  * too few, the counts of its group, which go with the bitmaps, and its place in
- * the orphan file. */
+ * the orphan file; or with `leaves_out` a file's count of blocks too high. */
 static int orphan_line(const char *line)
 {
     const char *end = strstr(line, "\n"), *plus = strstr(line, "+");
+    unsigned ino, is, should;
+
+    if (leaves_out &&
+        sscanf(line, "Inode %u, i_blocks is %u, should be %u.", &ino, &is, &should) == 3) {
+        return is > should;
+    }
 
     if (strncmp(line, "Deleted inode ", 14) == 0 ||
         strncmp(line, "Feature orphan_present is set but ", 34) == 0 ||
@@ -968,15 +1074,15 @@ static int v_error(uint8_t *v)
 static void cut_judge(uint8_t *v, const struct known *want, const char *what)
 {
     const char *said, *fault;
-    int rc, needs = v_needs(v), lost = v_error(v),
+    int rc, needs = v_needs(v), lost = v_error(v), more = lost || leaves_out,
             orphans = rd32(v + SB + 232) != 0 || (rd32(v + SB + 100) & 0x10000) != 0;
 
     cuts++;
     replays += needs;
     check(rd16(v + SB + 58) & 1, "%s: the valid bit is clear", what);
     said = fsck(v, needs || orphans ? "-fy" : "-fn", &rc);
-    fault = fault_in(said, lost);
-    check(!fault && (needs || !strstr(said, "recover")) && (needs || orphans || rc == 0),
+    fault = fault_in(said, more);
+    check(!fault && (needs || !strstr(said, "recover")) && (needs || orphans || more || rc == 0),
           "%s: %s: e2fsck says %d: %.250s", what, needs ? "to replay" : "no mark", rc,
           fault ? fault : said);
     disk_load(v);
@@ -989,14 +1095,52 @@ static void cut_judge(uint8_t *v, const struct known *want, const char *what)
         check(!lost || (v_error(disk) && rd32(v_journal(disk) + 32) == 0),
               "%s: the error did not go from the journal into the state", what);
         said = fsck(disk, "-fn", &rc);
-        fault = fault_in(said, lost);
-        check(lost ? !fault : rc == 0, "%s: after a mount e2fsck says %d: %.250s", what, rc,
+        fault = fault_in(said, more);
+        check(more ? !fault : rc == 0, "%s: after a mount e2fsck says %d: %.250s", what, rc,
               fault ? fault : said);
     }
 }
 
+/** Judge `v` as `cut_judge` does a volume with no journal: nobody finds another
+ * file's bytes, neither a mount to read of the volume as it is, nor one to
+ * write, whose own check goes before, nor one after e2fsck, which repairs it
+ * with nothing left to do. */
+static void plain_judge(uint8_t *v, const struct known *want, const char *what)
+{
+    const char *said;
+    uint8_t *mended;
+    int rc, k;
+
+    cuts++;
+    for (k = 0; k < 2; k++) {
+        disk_load(v);
+        rc = volume_mount(&vfs_ext2_type, k ? 0 : VFS_MS_RDONLY, "");
+        check(rc == 0 && (!k || em->mode == EXT2_MODE_RW), "%s: a mount to %s: %d: %.250s", what,
+              k ? "write" : "read", rc, records);
+        if (rc == 0) {
+            files_judge(want, what);
+            (void)volume_unmount();
+        }
+    }
+    said = fsck(v, "-fy", &rc);
+    check(rc >= 0 && rc < 4, "%s: e2fsck says %d: %.250s", what, rc, said);
+    mended = image_read(fix_path("judged.img"), &disk_bytes);
+    disk_load(mended);
+    free(mended);
+    rc = volume_mount(&vfs_ext2_type, 0, "");
+    check(rc == 0 && em->mode == EXT2_MODE_RW, "%s: the mount: %d: %.250s", what, rc, records);
+    if (rc == 0) {
+        files_judge(want, what);
+        check(volume_unmount() == 0, "%s: the unmount: %.200s", what, records);
+    }
+}
+
+/* Who judges the stops of `past_judge`. */
+static void (*judge_stop)(uint8_t *v, const struct known *want, const char *what) = cut_judge;
+
 /** Judge a loss of power at each event of the row, which began with the volume
- * `from`. */
+ * `from`. A volume with no journal has its order by the writes alone, so its
+ * disk keeps those it has answered. */
 static void past_judge(const uint8_t *from)
 {
     uint8_t *flushed = memory(disk_bytes), *cut = memory(disk_bytes);
@@ -1016,12 +1160,12 @@ static void past_judge(const uint8_t *from)
         if (e && e->bytes) {
             memcpy(cut, flushed, disk_bytes);
             for (k = since; k < i; k++) {
-                if (k == i - 1 || roll(2)) {
+                if (k == i - 1 || judge_stop == plain_judge || roll(2)) {
                     memcpy(cut + past[k].lba * 512, past[k].bytes,
                            (unsigned long)past[k].count * 512);
                 }
             }
-            cut_judge(cut, promises[at].known, what);
+            judge_stop(cut, promises[at].known, what);
             continue;
         }
         for (k = since; k < i; k++) {
@@ -1031,7 +1175,7 @@ static void past_judge(const uint8_t *from)
             }
         }
         if (since < i - 1 || i == 0) {
-            cut_judge(flushed, promises[at].known, what);
+            judge_stop(flushed, promises[at].known, what);
         }
         since = i;
     }
@@ -1638,6 +1782,386 @@ static void damaged_mended(const struct shape *s, int inodes)
     free(made);
 }
 
+static uint32_t name_ino(void *dir, const char *name, uint32_t *links);
+static void debugfs_ask(uint8_t *v, const char *asks);
+static void unread_make(void *dir, const char *name, int is_dir);
+
+/** A file is open on a mount to read while `e2fsck` mends its count of links.
+ * A remount to write is refused, since a store of the inode in memory would put
+ * the wrong count back, and is made once the file is closed. */
+static void changed_open(const struct shape *s)
+{
+    uint8_t *made = volume_make(s);
+    void *node = 0;
+    uint32_t ino, links;
+    int rc;
+
+    row_begin(made, s->name);
+    recording = 0;
+    step = "an open file mended";
+    went(volume_mount(s->type, 0, ""), "the mount");
+    name_make(mnt.root, "a", 5000);
+    ino = name_ino(mnt.root, "a", &links);
+    went(volume_unmount(), "the unmount");
+    wr16(v_inode(disk, ino) + 26, 3);
+    went(volume_mount(s->type, VFS_MS_RDONLY, ""), "a mount to read");
+    went(OPS->lookup(&mnt, mnt.root, "a", &node), "the look-up");
+    wr16(v_inode(disk, ino) + 26, 1);
+    records[0] = 0;
+    rc = OPS->remount(&mnt, 0, "");
+    check(rc == -EUCLEAN && strstr(records, "in use and changed on the disk") != 0,
+          "a remount to write with the file open: %d: %s", rc, records);
+    check(em->mode == EXT2_MODE_RO && !v_needs(disk), "a refused remount left the mode %d",
+          em->mode);
+    OPS->put(&mnt, node);
+    went(OPS->remount(&mnt, 0, ""), "a remount to write once it is closed");
+    mnt.flags &= ~VFS_MS_RDONLY;
+    name_remove(mnt.root, "a", 0);
+    went(volume_unmount(), "the last unmount");
+    busy_judge("removed");
+    free(made);
+}
+
+/** A file whose tree has a leaf of its own is open on a mount to read, and the
+ * run read last is kept with its inode. The leaf then has the blocks of the
+ * first two runs the other way round, as `e2fsck` gives a file a new block for
+ * one that two files had: the inode is as it was, and after a remount to write
+ * a read goes by the leaf on the disk. */
+static void changed_leaf(const struct shape *s)
+{
+    uint8_t *made = volume_make(s), *leaf, was[4];
+    static uint8_t got[4096];
+    void *node = 0, *open = 0;
+    struct ext2_run run;
+    uint32_t ino, i;
+
+    row_begin(made, s->name);
+    recording = 0;
+    step = "a leaf changed";
+    went(volume_mount(s->type, 0, ""), "the mount");
+    name_make(mnt.root, "a", (uint32_t)s->block);
+    went(OPS->lookup(&mnt, mnt.root, "a", &node), "the look-up");
+    ino = ((struct ext2_node *)node)->ino;
+    went(OPS->open(&mnt, node, 1, &open), "the open");
+    for (i = 2; i < 14; i += 2) {
+        OPS->lock_node(&mnt, node);
+        went(OPS->write(&mnt, open, bytes + i * 100, (uint32_t)s->block, i * (uint32_t)s->block),
+             "a write");
+        OPS->unlock_node(&mnt, node);
+    }
+    OPS->release(&mnt, open);
+    OPS->put(&mnt, node);
+    went(volume_unmount(), "the unmount");
+    went(volume_mount(s->type, VFS_MS_RDONLY, ""), "a mount to read");
+    went(OPS->lookup(&mnt, mnt.root, "a", &node), "the look-up");
+    went(OPS->open(&mnt, node, 0, &open), "the open");
+    went(OPS->read(&mnt, open, got, (uint32_t)s->block, 0), "a read");
+    check(memcmp(got, bytes, (size_t)s->block) == 0, "the first block reads wrong");
+    OPS->lock_node(&mnt, node);
+    went(ext2_map_find(em, node, 0, 1, &run), "a look at the map");
+    OPS->unlock_node(&mnt, node);
+    check(rd16(v_inode(disk, ino) + 40 + 6) == 1, "the tree has no leaf");
+    leaf = disk + (unsigned long)rd32(v_inode(disk, ino) + 40 + 12 + 4) * (unsigned long)s->block;
+    memcpy(was, leaf + 12 + 8, 4);
+    memcpy(leaf + 12 + 8, leaf + 24 + 8, 4);
+    memcpy(leaf + 24 + 8, was, 4);
+    went(OPS->remount(&mnt, 0, ""), "a remount to write");
+    mnt.flags &= ~VFS_MS_RDONLY;
+    OPS->lock_node(&mnt, node);
+    went(ext2_map_find(em, node, 0, 1, &run), "a look at the map");
+    OPS->unlock_node(&mnt, node);
+    check(run.phys == rd32(leaf + 12 + 8), "the map goes by the leaf as it was");
+    went(OPS->read(&mnt, open, got, (uint32_t)s->block, 0), "a read");
+    check(memcmp(got, bytes + 200, (size_t)s->block) == 0, "the file reads as it was");
+    OPS->release(&mnt, open);
+    OPS->put(&mnt, node);
+    went(volume_unmount(), "the last unmount");
+    busy_judge("read");
+    free(made);
+}
+
+/** Set the size of the file "a" of the volume on the disk to `size` and mount
+ * it with `flags`. What the look-up of the file says, with its node in `*node`.
+ * */
+static int large_opened(const struct shape *s, uint64_t size, uint32_t flags, void **node)
+{
+    char asks[64];
+
+    snprintf(asks, sizeof(asks), "sif /a size %llu\n", (unsigned long long)size);
+    debugfs_ask(disk, asks);
+    records[0] = 0;
+    went(volume_mount(s->type, flags, "errors=continue"), "a mount");
+    *node = 0;
+    return OPS->lookup(&mnt, mnt.root, "a", node);
+}
+
+/** A file of the largest size its map may have opens. One of a block more is
+ * damaged on ext3 and ext4, and one of 2^63 bytes on ext2 too. On ext2 the
+ * other opens and reads nothing past the limit: its 2^32nd block has the number
+ * 0 in 32 bits, and must not give what the first has. It can be cut. */
+static void large_file(const struct shape *s)
+{
+    static uint8_t page[4096];
+    const uintptr_t frame = (uintptr_t)page;
+    uint8_t *made = volume_make(s), got[16];
+    int two = s->type == &vfs_ext2_type, rc, k;
+    uint64_t limit, wraps = (uint64_t)s->block << 32;
+    void *node, *open = 0;
+
+    row_begin(made, s->name);
+    recording = 0;
+    step = "a large file";
+    went(volume_mount(s->type, 0, ""), "the mount");
+    name_make(mnt.root, "a", 5000);
+    went(OPS->lookup(&mnt, mnt.root, "a", &node), "the look-up");
+    limit = ext2_size_limit(em, node);
+    OPS->put(&mnt, node);
+    went(volume_unmount(), "the unmount");
+    for (k = 0; k < 3; k++) {
+        uint64_t size = k == 0   ? limit
+                        : k == 1 ? (two ? wraps + 4096 : limit + (uint32_t)s->block)
+                                 : (uint64_t)1 << 63;
+        int opens = k == 0 || (k == 1 && two);
+
+        rc = large_opened(s, size, VFS_MS_RDONLY, &node);
+        check(rc == (opens ? 0 : -EIO), "a file of %llu bytes: %d", (unsigned long long)size, rc);
+        check((strstr(records, "its size is past the largest") != 0) == !opens,
+              "a file of %llu bytes: %.200s", (unsigned long long)size, records);
+        if (rc == 0) {
+            went(OPS->open(&mnt, node, 0, &open), "the open");
+            check(OPS->read(&mnt, open, got, 16, 0) == 16 && memcmp(got, bytes, 16) == 0,
+                  "the first bytes read wrong");
+            rc = OPS->read(&mnt, open, got, 16, size - 100);
+            check(rc == (k == 0 ? 16 : 0), "a read at the end of %llu bytes: %d",
+                  (unsigned long long)size, rc);
+            check(OPS->data_at(&mnt, open, wraps, wraps + 4096) == wraps + 4096,
+                  "the file has data past the largest");
+            memset(page, 1, sizeof(page));
+            rc = OPS->read_frames(&mnt, open, 1, 1, &frame, 0);
+            check(rc == 1 && memcmp(page, bytes + 4096, 5000 - 4096) == 0,
+                  "the second page into a frame: %d", rc);
+            if (wraps >> 12 <= 0xFFFFFFFFu) {
+                rc = OPS->read_frames(&mnt, open, (uint32_t)(wraps >> 12), 1, &frame, 0);
+                check(rc == 0, "a page past the largest into a frame: %d", rc);
+            }
+            OPS->release(&mnt, open);
+            OPS->put(&mnt, node);
+        }
+        went(volume_unmount(), "its unmount");
+    }
+    went(two ? large_opened(s, limit + 8192, 0, &node) : large_opened(s, limit, 0, &node),
+         "the look-up");
+    went(OPS->open(&mnt, node, 1, &open), "the open");
+    went(OPS->truncate(&mnt, open, 5000, 1), "a cut");
+    OPS->release(&mnt, open);
+    OPS->put(&mnt, node);
+    went(volume_unmount(), "the last unmount");
+    busy_judge("cut");
+    free(made);
+}
+
+/** Whether block `b` of the volume `v` is taken in its group's bitmap. */
+static int owner_taken(const uint8_t *v, uint32_t b)
+{
+    uint32_t bs = v_block(v), first = rd32(v + SB + 20), group = (b - first) / rd32(v + SB + 32);
+    uint32_t size = rd32(v + SB + 96) & 0x80 ? rd16(v + SB + 254) : 32; /* 64bit */
+    const uint8_t *desc = v + (uint64_t)(first + 1) * bs + group * size;
+    uint32_t bit = (b - first) % rd32(v + SB + 32);
+
+    return v[(uint64_t)rd32(desc) * bs + bit / 8] >> bit % 8 & 1;
+}
+
+/** Whether file `name` reads as `bytes` has it, at the six places `owner_rows`
+ * wrote; the first error, or 1 for other bytes. */
+static int owner_read(const char *name)
+{
+    void *node = 0, *open = 0;
+    int i, rc = OPS->lookup(&mnt, mnt.root, name, &node);
+
+    if (rc != 0) {
+        return rc;
+    }
+    went(OPS->open(&mnt, node, 0, &open), "the open");
+    for (i = 0; i < 6 && rc == 0; i++) {
+        uint64_t at = (uint64_t)i * 2 * em->block_size;
+
+        rc = OPS->read(&mnt, open, back, 100, at);
+        rc = rc < 0 ? rc : rc != 100 || memcmp(back, bytes + at + (uint8_t)name[0], 100) != 0;
+    }
+    OPS->release(&mnt, open);
+    OPS->put(&mnt, node);
+    return rc;
+}
+
+/** What a look for `name` in the directory `dir` of the root says. */
+static int owner_name(const char *dir, const char *name)
+{
+    void *d = 0, *node = 0;
+    int rc = OPS->lookup(&mnt, mnt.root, dir, &d);
+
+    if (rc != 0) {
+        return rc;
+    }
+    rc = OPS->lookup(&mnt, d, name, &node);
+    if (rc == 0) {
+        OPS->put(&mnt, node);
+    }
+    OPS->put(&mnt, d);
+    return rc;
+}
+
+/** On a volume with checksums whose file "b" was given the leaf of file "a",
+ * and whose directory "e" the block of "d", the first of each is whole and the
+ * second answers -EIO, whichever is read first, and a removal of "b" gives back
+ * no block of "a". */
+static void owner_rows(void)
+{
+    static const char *const names[] = {"a", "b"};
+    int i, k, second;
+
+    for (i = 0; i < 6; i++) {
+        const struct shape *s = &fours[i / 2];
+        uint8_t *made = volume_make(s);
+        uint32_t inos[4], links;
+        char asks[128];
+        void *node = 0, *open = 0, *dir = 0;
+
+        second = i & 1;
+        row_begin(made, s->name);
+        recording = 0;
+        step = second ? "the second owner first" : "the first owner first";
+        went(volume_mount(s->type, 0, ""), "the mount");
+        for (k = 0; k < 2; k++) {
+            int j;
+
+            name_make(mnt.root, names[k], 0);
+            went(OPS->lookup(&mnt, mnt.root, names[k], &node), "a lookup");
+            went(OPS->open(&mnt, node, 1, &open), "the open");
+            for (j = 0; j < 6; j++) {
+                uint64_t at = (uint64_t)j * 2 * em->block_size;
+
+                OPS->lock_node(&mnt, node);
+                check(OPS->write(&mnt, open, bytes + at + (uint8_t)names[k][0], 100, at) == 100,
+                      "a write");
+                OPS->unlock_node(&mnt, node);
+            }
+            OPS->release(&mnt, open);
+            OPS->put(&mnt, node);
+            unread_make(mnt.root, k ? "e" : "d", 1);
+            went(OPS->lookup(&mnt, mnt.root, k ? "e" : "d", &dir), "a lookup");
+            name_make(dir, k ? "in-e" : "in-d", 0);
+            OPS->put(&mnt, dir);
+        }
+        inos[0] = name_ino(mnt.root, "a", &links);
+        inos[1] = name_ino(mnt.root, "b", &links);
+        inos[2] = name_ino(mnt.root, "d", &links);
+        inos[3] = name_ino(mnt.root, "e", &links);
+        went(volume_unmount(), "the unmount");
+        check(rd16(v_inode(disk, inos[0]) + 40 + 6) == 1, "the file's tree has no leaf");
+        snprintf(asks, sizeof(asks), "sif <%u> block[4] %u\nsif <%u> block[5] %u\n", inos[1],
+                 rd32(v_inode(disk, inos[0]) + 40 + 16), inos[3],
+                 rd32(v_inode(disk, inos[2]) + 40 + 20));
+        debugfs_ask(disk, asks);
+        went(volume_mount(s->type, 0, "errors=continue"), "the second mount");
+        for (k = 0; k < 4; k++) {
+            int at = (k & 1) ^ second, rc;
+
+            rc = k < 2 ? owner_read(names[at]) : owner_name(at ? "e" : "d", "in-d");
+            check(rc == (at ? -EIO : 0), "%s %s: %d: %.200s", k < 2 ? "file" : "directory",
+                  k < 2 ? names[at]
+                  : at  ? "e"
+                        : "d",
+                  rc, records);
+        }
+        OPS->lock_node(&mnt, mnt.root);
+        (void)OPS->unlink(&mnt, mnt.root, "b");
+        OPS->unlock_node(&mnt, mnt.root);
+        check(owner_read("a") == 0, "the first file after the removal of the second");
+        (void)volume_unmount();
+        for (k = 0; k < 6; k++) {
+            uint32_t b = v_map(disk, inos[0], (uint32_t)k * 2);
+
+            check(b != 0 && owner_taken(disk, b), "block %u of the first file was given back", b);
+        }
+        free(made);
+    }
+}
+
+/** The rows of a file as large as its map allows and larger. */
+static void large_rows(void)
+{
+    static const int four[] = {0, 1, FOUR_SUMLESS, 6};
+    unsigned i;
+
+    large_file(&plain[0]);
+    large_file(&plain_small);
+    large_file(&shapes[0]);
+    large_file(&shapes[1]);
+    for (i = 0; i < sizeof(four) / sizeof(four[0]); i++) {
+        large_file(&fours[four[i]]);
+    }
+}
+
+/** Whether the file "a" has the first `size` of `bytes`. */
+static int unread_same(uint32_t size)
+{
+    void *node = 0, *open = 0;
+    int32_t got;
+
+    went(OPS->lookup(&mnt, mnt.root, "a", &node), "the look-up");
+    went(OPS->open(&mnt, node, 0, &open), "the open");
+    memset(back, 0, size);
+    got = OPS->read(&mnt, open, back, size, 0);
+    OPS->release(&mnt, open);
+    OPS->put(&mnt, node);
+    return got == (int32_t)size && memcmp(back, bytes, size) == 0;
+}
+
+/** A remount to write whose second reading of the volume `s` fails, since the
+ * superblock is none by then, leaves a mount that reads on, and that is made to
+ * write once the superblock is there again. */
+static void changed_unread(const struct shape *s)
+{
+    uint8_t *made = volume_make(s);
+
+    row_begin(made, s->name);
+    recording = 0;
+    step = "a superblock that is none";
+    went(volume_mount(s->type, 0, ""), "the mount");
+    name_make(mnt.root, "a", 300000);
+    went(volume_unmount(), "the unmount");
+    went(volume_mount(s->type, VFS_MS_RDONLY, ""), "the mount to read");
+    check(unread_same(300000), "the file before the remount");
+    disk[SB + 56] ^= 1;
+    check(OPS->remount(&mnt, 0, "") == -EINVAL, "the remount is not refused: %.200s", records);
+    check(unread_same(300000), "the file after a remount that was refused");
+    disk[SB + 56] ^= 1;
+    went(OPS->remount(&mnt, 0, ""), "the second remount");
+    mnt.flags &= ~VFS_MS_RDONLY;
+    check(unread_same(300000), "the file after the remount");
+    name_make(mnt.root, "b", 5000);
+    went(volume_unmount(), "the last unmount");
+    busy_judge("the end");
+    free(made);
+}
+
+/** The rows of a volume that somebody else changed under a mount to read, which
+ * is then made to write. */
+static void changed_rows(void)
+{
+    static const int four[] = {FOUR_SUMLESS, FOUR_SUMLESS + 1};
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        changed_open(&shapes[i]);
+        changed_open(&fours[four[i]]);
+        changed_leaf(&fours[four[i]]);
+    }
+    changed_unread(&plain[0]);
+    changed_unread(&plain_small);
+    changed_unread(&shapes[0]);
+}
+
 /** A volume whose descriptors say that every block and inode of a group is
  * free, more than there are: a removal counts none past the group's size, so
  * that the volume mounts again, and marks it for `e2fsck`. */
@@ -2235,6 +2759,56 @@ static uint8_t *volume_fill(const uint8_t *made, int left)
 }
 
 /**
+ * Blocks that an operation took and gives back are given out again before the
+ * commit, on the volume `full`: no file had them, and what the operation wrote
+ * into them as a directory's is in no log. Each write is a stop, after which
+ * the file that has them next has its own bytes.
+ */
+static void unnamed_row(const uint8_t *full)
+{
+    ext2_blk_t first = 0;
+    struct ext2_meta m;
+    struct ext2_tx tx;
+    struct file f;
+    int i, count, n;
+
+    memset(known, 0, sizeof(known));
+    known[2].may = known[2].must = 1;
+    known[2].least = known[2].most = 60 * 1024;
+    row_begin(full, "held");
+    step = "take what an operation gave back";
+    went(volume_mount(&vfs_ext3_type, 0, ""), "the mount");
+    went(ext2_tx_begin(em, &tx, 12, 0), "a handle");
+    count = ext2_alloc_run(em, em->first_data, EXT2_ALLOC_LOW, 4, &first);
+    check(count > 0, "no block is taken: %d", count);
+    for (i = 0; i < count; i++) {
+        went(ext2_meta_get_node(em, META_DIR, mnt.root, first + (uint32_t)i, META_NEW, &m),
+             "a new block");
+        memset(m.data, 0x5A, em->block_size);
+        went(ext2_meta_put(&m, 1), "a change of it");
+        freed[i] = (uint32_t)first + (uint32_t)i;
+    }
+    nfreed = count;
+    while (count > 0) {
+        ext2_block_unwind(em, first + (uint32_t)--count);
+    }
+    ext2_tx_end(&tx);
+    check(!ext2_held_any(em), "blocks that no file had are held back");
+    ext2_count_blocks(em, 0, first);
+    went(file_create(&f, 4), "a create");
+    went(file_write(&f, 0, 5 * 1024), "a write");
+    n = file_blocks(&f, taken, 256);
+    check(n == 5 && blocks_shared(taken, n, freed, nfreed) == nfreed,
+          "only %d of %d blocks given back are given out", blocks_shared(taken, n, freed, nfreed),
+          nfreed);
+    went(file_sync(&f, 5 * 1024), "an fsync");
+    file_close(&f);
+    step = "unmount";
+    went(volume_unmount(), "the unmount");
+    past_judge(full);
+}
+
+/**
  * A block freed is not given out in the same transaction, nor in the next while
  * the first commits, and is after the commit. The volume is so full that the
  * freed blocks are most of those there are, and a write that needs them waits
@@ -2292,6 +2866,7 @@ static void held_rows(void)
     step = "unmount";
     went(volume_unmount(), "the unmount");
     past_judge(full);
+    unnamed_row(full);
     free(full);
     free(made);
 }
@@ -2471,30 +3046,22 @@ static void abort_rows(void)
     check(stops > 40, "only %d failures left a journal to replay", stops);
 }
 
-/** Set the error bit in the superblock of the volume `v`, in its place, and
- * `count` errors with a first and a last one, each at a time, an inode, a block
- * and a line of its own. The last is past 2106, so that its time has a high
- * byte, which lies apart from the rest. */
-static void debugfs_error(uint8_t *v, int count)
+/** Have debugfs do the requests `asks`, one on a line, to the volume `v` in its
+ * place. */
+static void debugfs_ask(uint8_t *v, const char *asks)
 {
-    const char *path = fix_path("marked.img"), *asks = fix_path("marks");
-    const char *argv[] = {host_tool_path("debugfs"), "-w", "-f", asks, path, 0};
+    const char *path = fix_path("marked.img"), *file = fix_path("marks");
+    const char *argv[] = {host_tool_path("debugfs"), "-w", "-f", file, path, 0};
     static char out[4096];
     uint64_t bytes;
     uint8_t *made;
-    void *f = fopen(asks, "w");
+    void *f = fopen(file, "w");
 
     if (!f) {
-        printf("ext2_journal_hosttest: %s did not open\n", asks);
+        printf("ext2_journal_hosttest: %s did not open\n", file);
         exit(1);
     }
-    snprintf(out, sizeof(out),
-             "ssv state 3\nssv error_count %d\nssv first_error_time 20011122334455\n"
-             "ssv first_error_ino 12\nssv first_error_block 3456\nssv first_error_line 78\n"
-             "ssv last_error_time 21501122334455\nssv last_error_ino 13\n"
-             "ssv last_error_block 6543\nssv last_error_line 87\n",
-             count);
-    fputs(out, f);
+    fputs(asks, f);
     fclose(f);
     image_write(path, v);
     if (host_command(argv, 0, "/dev/null", out, sizeof(out)) != 0) {
@@ -2504,6 +3071,23 @@ static void debugfs_error(uint8_t *v, int count)
     made = image_read(path, &bytes);
     memcpy(v, made, disk_bytes);
     free(made);
+}
+
+/** Set the error bit in the superblock of the volume `v`, in its place, and
+ * `count` errors with a first and a last one, each at a time, an inode, a block
+ * and a line of its own. The last is past 2106, so that its time has a high
+ * byte, which lies apart from the rest. */
+static void debugfs_error(uint8_t *v, int count)
+{
+    char asks[1024];
+
+    snprintf(asks, sizeof(asks),
+             "ssv state 3\nssv error_count %d\nssv first_error_time 20011122334455\n"
+             "ssv first_error_ino 12\nssv first_error_block 3456\nssv first_error_line 78\n"
+             "ssv last_error_time 21501122334455\nssv last_error_ino 13\n"
+             "ssv last_error_block 6543\nssv last_error_line 87\n",
+             count);
+    debugfs_ask(v, asks);
 }
 
 extern void (*rtc_hook)(void); /* called by the next `rtc_realtime` */
@@ -2598,24 +3182,24 @@ static void ends_rows(void)
     ends_failed(&shapes[2]);
 }
 
-static struct file beside_fails; /* the file whose bytes cannot be written */
-
-/** The write-back of another file's bytes, which the disk refuses once. */
+/** The write-back of what the last commit changed, of which the disk refuses
+ * the first write. */
 static void beside_write(void)
 {
     asked = 0;
     fail_at = 0;
     failed = 0;
-    (void)bcache_sync_owned(&dev, ((struct ext2_node *)beside_fails.node)->ino);
+    (void)bcache_sync(&dev);
     fail_at = -1;
 }
 
 /**
- * Bytes of a file that waited in the cache fail to be written while another
- * file loses its name, between the removal of the entry and the change of the
- * inode. The mount refuses the rest of the call's changes, so what its handle
- * has made is half of an unlink, and the next commit must leave it out: the
- * volume is as the last commit left it, with the file.
+ * A block of the volume's own that waited in the cache for the write to its
+ * place fails to be written while a file loses its name, between the removal of
+ * the entry and the change of the inode. The mount refuses the rest of the
+ * call's changes, so what its handle has made is half of an unlink, and the
+ * next commit must leave it out: the volume is as the last commit left it, with
+ * the file.
  */
 static void half_rows(void)
 {
@@ -2624,7 +3208,7 @@ static void half_rows(void)
 
     for (i = 0; i < SHAPES; i++) {
         uint8_t *made = volume_make(&shapes[i]);
-        struct file f;
+        struct file f, other;
 
         memset(known, 0, sizeof(known));
         row_begin(made, "half");
@@ -2633,18 +3217,17 @@ static void half_rows(void)
         went(file_create(&f, 0), "a create");
         went(file_write(&f, 0, 3000), "a write");
         file_close(&f);
-        went(file_create(&beside_fails, 1), "a create");
-        went(file_write(&beside_fails, 0, 9000), "a write");
+        went(file_create(&other, 1), "a create");
+        went(file_write(&other, 0, 9000), "a write");
         went(all_sync(sizes), "a sync");
-        went(file_write(&beside_fails, 0, 9000), "a write in place");
         step = "a write fails in an unlink";
         tolerant = 1;
         rtc_hook = beside_write;
         (void)file_remove(0);
-        check(!rtc_hook && failed && !(mnt.flags & VFS_MS_RDONLY), "void: no write failed");
+        check(!rtc_hook && failed && mnt.write_error, "void: no write failed");
         known[0].must = 1; /* nothing after the last sync is on the disk */
         check(jbd2_sync(em->journal) != 0, "half of an unlink is committed: %.300s", records);
-        file_close(&beside_fails);
+        file_close(&other);
         (void)volume_unmount();
         dev.flags &= ~(uint32_t)BLOCK_WRITE_FAILED;
         step = "after it";
@@ -2800,7 +3383,9 @@ static const char *unread_begin(int what, int is_dir, uint8_t **made, void **dir
 static void unread_end(uint8_t *made, void *dir, void *node)
 {
     OPS->put(&mnt, node);
-    OPS->put(&mnt, dir);
+    if (dir) {
+        OPS->put(&mnt, dir);
+    }
     went(volume_unmount(), "the unmount");
     busy_judge("the end");
     free(made);
@@ -2856,9 +3441,9 @@ static void unread_mend(void *dir, const char *name)
  * from one take of a lock on, each in its turn. The rename is done, or fails
  * with the read's error and leaves each name as it was; some fail with the new
  * name written, which the next commit shows, since it has their two changes of
- * that name's block. Where the pointer block cannot be read the new name cannot
- * be taken back, and both stay with a count for each: a removal of one leaves a
- * file to the other, and a directory has neither removed.
+ * that name's block. Where the pointer block cannot be read a new name that was
+ * free cannot be taken back, and both stay with a count for each: a removal of
+ * one leaves a file to the other, and a directory has neither removed.
  */
 static void unread_rename(int what, int is_dir, int over)
 {
@@ -2884,7 +3469,7 @@ static void unread_rename(int what, int is_dir, int over)
         back += rc != 0 && written != before;
         from = name_ino(dir, "from", &links);
         to = name_ino(dir, name, &links);
-        if (what == UNREAD_MAP && rc == -EIO && from == was && to == was) {
+        if (what == UNREAD_MAP && !over && rc == -EIO && from == was && to == was) {
             check(links == had + 1, "turn %d: two names and a count of %u", k, links);
             twice++;
             if (is_dir) {
@@ -2903,7 +3488,7 @@ static void unread_rename(int what, int is_dir, int over)
         check(rc == 0 ? from == 0 && to == was : rc == -EIO && from == was && to == other,
               "turn %d: rc %d, inode %u under the old name, %u under the new", k, rc, from, to);
     }
-    check(rc == 0 && back > 0 && (what != UNREAD_MAP || twice > 0),
+    check(rc == 0 && back > 0 && (what != UNREAD_MAP || over || twice > 0),
           "rc %d after %d turns, %d with the new name written, %d with both", rc, k, back, twice);
     unread_end(made, dir, node);
 }
@@ -2911,52 +3496,134 @@ static void unread_rename(int what, int is_dir, int over)
 /**
  * Exchange "from" with the file of another block of its directory, as
  * `unread_rename` renames it. The exchange is done, or fails with the read's
- * error and leaves each name as it was. Where the pointer block cannot be read
- * the name written first may not be pointed back: "from"'s file then has both
- * with a count of two, and the other file has none and keeps its count, which
- * the row lowers, as e2fsck would, to give it its name again.
+ * error and leaves each name as it was.
  */
 static void unread_exchange(int what)
 {
-    uint32_t was, other, from, to, links, had;
-    int k, rc = -EIO, twice = 0;
+    uint32_t was, other, from, to, links;
+    int k, rc = -EIO;
     const char *name;
     uint8_t *made;
-    void *dir = 0, *node = 0, *victim = 0;
+    void *dir = 0, *node = 0;
 
     step = "an exchange";
     name = unread_begin(what, 0, &made, &dir, &node);
-    was = name_ino(dir, "from", &had);
+    was = name_ino(dir, "from", &links);
     other = name_ino(dir, name, &links);
-    went(OPS->lookup(&mnt, dir, name, &victim), "a lookup");
-    OPS->lock_node(&mnt, dir);
-    went(OPS->link(&mnt, dir, "kept", victim), "a link");
-    OPS->unlock_node(&mnt, dir);
     for (k = 1; rc != 0 && k < 4000; k++) {
         rc = unread_try(dir, name, what, 1, k);
         from = name_ino(dir, "from", &links);
         to = name_ino(dir, name, &links);
-        if (what == UNREAD_MAP && rc == -EIO && from == was && to == was) {
-            twice++;
-            check(links == had + 1, "turn %d: two names and a count of %u", k, links);
-            name_remove(dir, name, 0);
-            from = name_ino(dir, "from", &links);
-            check(links == had, "turn %d: one name and a count of %u", k, links);
-            check(((struct ext2_node *)victim)->nlink == 2, "turn %d: the other file's count", k);
-            ext2_node_nlink_set(victim, 1);
-            OPS->lock_node(&mnt, dir);
-            went(OPS->link(&mnt, dir, name, victim), "a link");
-            OPS->unlock_node(&mnt, dir);
-            to = name_ino(dir, name, &links);
-        }
         check(rc == 0 ? from == other && to == was : rc == -EIO && from == was && to == other,
               "turn %d: rc %d, inode %u under the first name, %u under the second", k, rc, from,
               to);
     }
-    check(rc == 0 && (what != UNREAD_MAP || twice > 0),
-          "rc %d after %d turns, %d with both names one file's", rc, k, twice);
-    OPS->put(&mnt, victim);
+    check(rc == 0, "rc %d after %d turns", rc, k);
     unread_end(made, dir, node);
+}
+
+/** The inode that `..` of the directory `d` names. */
+static uint32_t unread_parent(struct ext2_node *d)
+{
+    struct ext2_scan sc;
+    uint32_t at, prev;
+    int rc;
+
+    OPS->lock_node(&mnt, d);
+    rc = ext2_dir_find(em, d, "..", &at, &prev, &sc);
+    OPS->unlock_node(&mnt, d);
+    check(rc == 1, "a look for '..': %d", rc);
+    return rc == 1 ? sc.ino : 0;
+}
+
+/**
+ * Move the directory "from" of "a" to the name "to" of "b", which is free, or
+ * with `how` 1 an empty directory, or with 2 one to exchange. The map of "from"
+ * has a leaf, and neither that nor the block of "a" can be read from one take
+ * of a lock on, each in its turn. The move is done, or fails with the read's
+ * error, and each directory's `..` names the parent that has its name.
+ */
+static void unread_move(int how)
+{
+    static const char *const hows[] = {"a move", "a move over another", "an exchange of parents"};
+    const struct shape *s = &fours[8];
+    uint8_t *made = volume_make(s);
+    void *a = 0, *b = 0, *n = 0, *other = 0, *beside = 0, *f = 0;
+    uint32_t links, i, from, to, was, had, ups[2];
+    int k, rc = -EIO, undone = 0;
+
+    memset(known, 0, sizeof(known));
+    row_begin(made, s->name);
+    recording = 0;
+    step = hows[how];
+    went(volume_mount(s->type, 0, ""), "the mount");
+    unread_make(mnt.root, "a", 1);
+    unread_make(mnt.root, "b", 1);
+    unread_make(mnt.root, "beside", 1);
+    unread_make(mnt.root, "f", 0);
+    went(OPS->lookup(&mnt, mnt.root, "a", &a), "a lookup");
+    went(OPS->lookup(&mnt, mnt.root, "b", &b), "a lookup");
+    went(OPS->lookup(&mnt, mnt.root, "beside", &beside), "a lookup");
+    went(OPS->lookup(&mnt, mnt.root, "f", &f), "a lookup");
+    unread_make(a, "from", 1);
+    went(OPS->lookup(&mnt, a, "from", &n), "a lookup");
+    if (how != 0) {
+        unread_make(b, "to", 1);
+        went(OPS->lookup(&mnt, b, "to", &other), "a lookup");
+    }
+    for (i = 2; i < 12; i++) {
+        unread_fill(n, f, i);
+        unread_fill(beside, f, i);
+    }
+    went(OPS->sync(&mnt), "a sync");
+    went(bcache_sync(&dev), "a write-back");
+    was = ((struct ext2_node *)n)->ino;
+    had = name_ino(b, "to", &links);
+    unread_next[0] = rd32(v_inode(disk, was) + 40 + 16);
+    unread_next[1] = v_map(disk, ((struct ext2_node *)a)->ino, 0);
+    check(rd16(v_inode(disk, was) + 40 + 6) == 1, "the directory's tree has no leaf");
+    unread_next[0] *= em->block_size / 512;
+    unread_next[1] *= em->block_size / 512;
+    for (k = 1; rc != 0 && k < 4000; k++) {
+        long before = written;
+
+        went(OPS->sync(&mnt), "a sync");
+        went(bcache_sync(&dev), "a write-back");
+        undone += rc != 0 && k > 1 && written != before;
+        records[0] = 0;
+        unread_in = k;
+        host_spin_hook = unread_turn;
+        OPS->lock_node(&mnt, a);
+        OPS->lock_node(&mnt, b);
+        sleep_lock_take(&mnt.rename);
+        rc = how == 2 ? OPS->rename_flags(&mnt, a, "from", b, "to", VFS_RENAME_EXCHANGE)
+                      : OPS->rename(&mnt, a, "from", b, "to");
+        sleep_lock_give(&mnt.rename);
+        OPS->unlock_node(&mnt, b);
+        OPS->unlock_node(&mnt, a);
+        host_spin_hook = 0;
+        memset(unread, 0, sizeof(unread));
+        from = name_ino(a, "from", &links);
+        to = name_ino(b, "to", &links);
+        ups[0] = unread_parent(n);
+        ups[1] = how == 2 ? unread_parent(other) : 0;
+        check(rc == 0 ? from == (how == 2 ? had : 0) && to == was
+                      : rc == -EIO && from == was && to == had,
+              "turn %d: rc %d, inode %u under the old name, %u under the new", k, rc, from, to);
+        check(ups[0] == ((struct ext2_node *)(rc == 0 ? b : a))->ino &&
+                  (how != 2 || ups[1] == ((struct ext2_node *)(rc == 0 ? a : b))->ino),
+              "turn %d: rc %d, '..' of the first is %u, of the other %u: %.200s", k, rc, ups[0],
+              ups[1], records);
+    }
+    check(rc == 0 && undone > 0, "rc %d after %d turns, %d undone", rc, k, undone);
+    if (other) {
+        OPS->put(&mnt, other);
+    }
+    OPS->put(&mnt, n);
+    OPS->put(&mnt, beside);
+    OPS->put(&mnt, b);
+    OPS->put(&mnt, a);
+    unread_end(made, 0, f);
 }
 
 /** Rename each of many long names of a file in one directory with an index,
@@ -3000,9 +3667,9 @@ static void split_renames(void)
 }
 
 /** `unread_rename` of a file and of a directory, to a free name and over
- * another, in a directory without an index and in one with it, and to a free
- * name where the pointer block goes; `unread_exchange` in each of the three;
- * and `split_renames`. */
+ * another, in a directory without an index and in one with it, and where the
+ * pointer block goes; `unread_exchange` in each of the three; `unread_move` in
+ * its three ways; and `split_renames`. */
 static void unread_rows(void)
 {
     int i;
@@ -3010,10 +3677,14 @@ static void unread_rows(void)
     for (i = 0; i < 8; i++) {
         unread_rename(i >> 2, i & 1, i >> 1 & 1);
     }
-    unread_rename(UNREAD_MAP, 0, 0);
-    unread_rename(UNREAD_MAP, 1, 0);
+    for (i = 0; i < 4; i++) {
+        unread_rename(UNREAD_MAP, i & 1, i >> 1);
+    }
     for (i = UNREAD_BLOCK; i <= UNREAD_MAP; i++) {
         unread_exchange(i);
+    }
+    for (i = 0; i < 3; i++) {
+        unread_move(i);
     }
     split_renames();
 }
@@ -3345,6 +4016,59 @@ static void damage_rows(void)
     }
 }
 
+/** An orphan file with a block whose magic or checksum is wrong refuses a mount
+ * to write and one to read, with nothing written but the superblock, whose
+ * error bit then sends the volume to e2fsck: `e2fsck -p` leaves it whole. A
+ * device that takes no write gets none, and `noload` reads the volume. */
+static void orphan_damage_rows(void)
+{
+    static const char *const asks[] = {"a mount to write", "a mount to read", "a device to read",
+                                       "noload"};
+    static const int at[] = {8, 4}; /* the magic's and the checksum's place from the end */
+    int i;
+
+    for (i = 0; i < 16; i++) {
+        const struct shape *s = i >> 3 ? &shapes[3] : &fours[0];
+        int ask = i & 3, wrong = i >> 2 & 1, reads = ask == 3 || (wrong && i >> 3), rc, clean;
+        uint8_t *v = volume_make(s), *mended;
+        uint32_t bs = v_block(v), k = v_map(v, rd32(v + SB + 640), 1);
+        const char *said;
+        uint64_t bytes;
+
+        v[(uint64_t)(k + 1) * bs - (uint32_t)at[wrong]] ^= 1;
+        row_begin(v, s->name);
+        recording = 0;
+        step = asks[ask];
+        written = 0;
+        dev.flags |= ask == 2 ? BLOCK_READ_ONLY : 0;
+        rc = volume_mount(s->type, ask == 1 || ask == 3 ? VFS_MS_RDONLY : 0,
+                          ask == 3 ? "noload" : "");
+        check(rc == (reads ? 0 : -EIO), "damage %d: %d: %.300s", wrong, rc, records);
+        check(reads || strstr(records, wrong ? "bad checksum" : "bad magic") != 0,
+              "damage %d: no reason is given: %.300s", wrong, records);
+        check(reads || ask == 0 || strstr(records, "ro,noload") != 0, "no way out is given");
+        if (rc == 0) {
+            went(volume_unmount(), "the unmount");
+        }
+        dev.flags &= ~(uint32_t)BLOCK_READ_ONLY;
+        clean = reads || ask == 2;
+        check(v_error(disk) == !clean, "damage %d: the error on the disk is %d", wrong,
+              v_error(disk));
+        check(!(ask >= 2) || written == 0, "%ld writes", written);
+        check(memcmp(disk + 4096, v + 4096, disk_bytes - 4096) == 0 || reads,
+              "damage %d: a block changed", wrong);
+        if (!clean) {
+            said = fsck(disk, "-p", &rc);
+            check(rc == 1, "e2fsck -p says %d: %.250s", rc, said);
+            mended = image_read(fix_path("judged.img"), &bytes);
+            said = fsck(mended, "-fn", &rc);
+            check(rc == 0, "e2fsck -p left faults: %d: %.250s", rc, said);
+            free(mended);
+        }
+        free(v);
+    }
+}
+
 /** Meet damage on a mount with `errors=panic`. Whether the kernel stopped. */
 static int panicked(void)
 {
@@ -3470,6 +4194,9 @@ static void options_rows(void)
     free(stopped);
 }
 
+static int lost_stops; /* the looks of a group at a stop that found old bytes */
+#include "ext2_lost_rows.h"
+
 /** Run the groups, or with --NAME-only the one of that name. */
 int main(int argc, char **argv)
 {
@@ -3494,6 +4221,7 @@ int main(int argc, char **argv)
                   {"--error-only", error_rows},
                   {"--error-again-only", error_again_rows},
                   {"--damage-only", damage_rows},
+                  {"--orphan-damage-only", orphan_damage_rows},
                   {"--panic-only", panic_rows},
                   {"--options-only", options_rows},
                   {"--four-only", four_rows},
@@ -3502,8 +4230,17 @@ int main(int argc, char **argv)
                   {"--each-only", each_rows},
                   {"--tail-only", tail_rows},
                   {"--busy-only", busy_rows},
+                  {"--changed-only", changed_rows},
+                  {"--large-only", large_rows},
+                  {"--owner-only", owner_rows},
                   {"--sums-only", sums_rows},
-                  {"--far-only", far_rows}};
+                  {"--far-only", far_rows},
+                  {"--lost-over-only", lost_over_rows},
+                  {"--lost-new-only", lost_new_rows},
+                  {"--lost-close-only", lost_close_rows},
+                  {"--lost-pieces-only", lost_pieces_rows},
+                  {"--lost-full-only", lost_full_rows},
+                  {"--lost-other-only", lost_other_rows}};
     unsigned i, ran = 0;
 
     host_command_server();

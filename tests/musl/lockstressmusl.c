@@ -69,8 +69,12 @@
  *            (drivers/gpu/drm/vgem/vgem_fence.c:154-158), and poll the
  *            buffer's dma-buf; with no fence the dma-buf is readable and
  *            writable, and a write fence leaves it neither until it is
- *            signalled (drivers/dma-buf/dma-buf.c:253-321). Not run without
- *            a vgem device, which the kernel registers at startup.
+ *            signalled (drivers/dma-buf/dma-buf.c:253-321); then four
+ *            threads import the dma-buf on one file and close the handle
+ *            each gets, often one that another thread's import is making,
+ *            and every import succeeds, as Linux's do
+ *            (drm_gem_prime_fd_to_handle). Not run without a vgem device,
+ *            which the kernel registers at startup.
  *
  * The report's group `vgem` is `present`, with the drm mode's assertion, or
  * `absent` without it.
@@ -118,8 +122,11 @@ extern char **environ;
 #define STAT_FILES            16
 #define REAP_BATCH            8
 #define VGEM_FENCE_WRITE      1u
+#define DR_IMPORTS            10 /* the imports of a thread for each round of fences */
 #define DRM_IOCTL_VERSION     _IOWR('d', 0x00, struct drm_version)
+#define DRM_IOCTL_GEM_CLOSE   _IOW('d', 0x09, struct drm_gem_close)
 #define DRM_IOCTL_PRIME_H2FD  _IOWR('d', 0x2d, struct drm_prime_handle)
+#define DRM_IOCTL_PRIME_FD2H  _IOWR('d', 0x2e, struct drm_prime_handle)
 #define DRM_IOCTL_DUMB        _IOWR('d', 0xb2, struct drm_mode_create_dumb)
 #define DRM_IOCTL_VGEM_ATTACH _IOWR('d', 0x41, struct drm_vgem_fence_attach)
 #define DRM_IOCTL_VGEM_SIGNAL _IOW('d', 0x42, struct drm_vgem_fence_signal)
@@ -133,6 +140,9 @@ struct drm_version {
     char *date;
     size_t desc_len;
     char *desc;
+};
+struct drm_gem_close {
+    uint32_t handle, pad;
 };
 struct drm_prime_handle {
     uint32_t handle, flags;
@@ -1954,7 +1964,8 @@ static void mode_stat(void)
 }
 
 /* ------------------------------------------------------------------------
- * drm: DRM BUSY against submission on vgem.
+ * drm: DRM BUSY against submission, and PRIME imports against closes, on
+ * vgem.
  */
 
 static int dr_fd = -1, dr_buf = -1;
@@ -2053,6 +2064,29 @@ static void *dr_thread(void *arg)
     return NULL;
 }
 
+/** Import the dma-buf and close the handle it gave, which another thread may
+ * have closed already, since all of them get the same one. */
+static void *dr_import_thread(void *arg)
+{
+    struct drm_prime_handle h;
+    struct drm_gem_close c;
+    long k;
+
+    pin((int)(intptr_t)arg);
+    memset(&c, 0, sizeof(c));
+    for (k = 0; k < DR_IMPORTS * dr_rounds; k++) {
+        memset(&h, 0, sizeof(h));
+        h.fd = dr_buf;
+        if (ioctl(dr_fd, DRM_IOCTL_PRIME_FD2H, &h) != 0) {
+            fail("PRIME_FD_TO_HANDLE number %ld beside closes: %s", k, strerror(errno));
+            return NULL;
+        }
+        c.handle = h.handle;
+        ioctl(dr_fd, DRM_IOCTL_GEM_CLOSE, &c);
+    }
+    return NULL;
+}
+
 /** Poll the dma-buf without waiting and check its answer against `want`;
  * 0 or -1. */
 static int dr_poll_is(short want, const char *when)
@@ -2070,14 +2104,16 @@ static int dr_poll_is(short want, const char *when)
 }
 
 /** The drm mode: the dma-buf's answers with and without a write fence,
- * then the three threads, then the buffer idle again. */
+ * then the three threads, then the buffer idle again, and last the imports
+ * beside closes, once the buffer has no handle that they would find. */
 static void mode_drm(void)
 {
     struct drm_mode_create_dumb d;
     struct drm_prime_handle h;
     struct drm_vgem_fence_attach a;
     struct drm_vgem_fence_signal s;
-    pthread_t t[3];
+    struct drm_gem_close c;
+    pthread_t t[4];
     int i;
 
     dr_fd = dr_open();
@@ -2144,6 +2180,15 @@ static void mode_drm(void)
     }
     printf("lockstressmusl: drm: %ld polls; ioctl requests: attach 0x%lx, signal 0x%lx\n", dr_polls,
            (unsigned long)DRM_IOCTL_VGEM_ATTACH, (unsigned long)DRM_IOCTL_VGEM_SIGNAL);
+    memset(&c, 0, sizeof(c));
+    c.handle = dr_handle;
+    if (ioctl(dr_fd, DRM_IOCTL_GEM_CLOSE, &c) != 0) {
+        fail("GEM_CLOSE: %s", strerror(errno));
+        goto out;
+    }
+    if (start_threads(t, 4, dr_import_thread) == 0) {
+        join_threads(t, 4);
+    }
 out:
     if (dr_buf >= 0) {
         close(dr_buf);

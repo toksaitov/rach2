@@ -10,11 +10,12 @@
  * many processors had one, so that on one processor the times are Linux's
  * own and on several they are what Linux's per-processor sum gives with
  * the threads spread evenly. A thread stalls on memory while it reclaims
- * (kswapd and direct reclaim) or reads back a page of its working set that
- * the file cache evicted or reclaim wrote to swap; on the disks while it
- * waits for a request; on a processor while it is ready and another runs.
- * The averages over 10, 60 and 300 seconds are folded every two seconds, as
- * Linux folds them.
+ * (kswapd and direct reclaim) or reads back, or waits for, a page of the
+ * working set: one that was active before the file cache evicted it or
+ * reclaim wrote it to swap, and that came back soon. It stalls on the disks
+ * while it waits for a request, and on a processor while it is ready and
+ * another runs. The averages over 10, 60 and 300 seconds are folded every
+ * two seconds, as Linux folds them.
  *
  * A cgroup's pressure, its memory.pressure, io.pressure and cpu.pressure,
  * is taken from samples of its threads' states every second tick while some
@@ -34,14 +35,12 @@
 #define PSI_CPU 2
 
 /* The bits of a thread's `psi_flags`: stalled on memory, waiting for a
- * disk, asleep while stalled on memory, stalled on memory for its group's
- * limit (`psi_memstall_limit_enter`), and ready or running while stalled on
- * memory and marked asleep or waiting for a disk (`psi_sched_note`). */
+ * disk, stalled on memory for its group's limit (`psi_memstall_limit_enter`),
+ * and ready or running while stalled on memory (`psi_sched_note`). */
 #define PSI_TF_MEM   1u
 #define PSI_TF_IO    2u
-#define PSI_TF_SLEEP 4u
-#define PSI_TF_LIMIT 8u
-#define PSI_TF_WOKEN 16u
+#define PSI_TF_LIMIT 4u
+#define PSI_TF_READY 8u
 
 /* The most bytes `psi_text` writes, its terminating 0 among them. */
 #define PSI_TEXT_MAX 160
@@ -61,8 +60,8 @@ void psi_memstall_leave(unsigned long *pflags);
 /** Mark the calling thread as stalled on memory for its group's limit, as
  * `psi_memstall_enter` does, while it reclaims for the group or sleeps in
  * memory.high's throttle: the stall counts in /proc/pressure and in each
- * group's memory.pressure, as Linux counts it, but not in the figure of
- * the machine's shortage (`psi_mem_full_avg10`). A thread already stalled
+ * group's memory.pressure, as Linux counts it, but not in the figure the
+ * rule of a sustained stall reads (`psi_units_judge`). A thread already stalled
  * stays as it was. */
 void psi_memstall_limit_enter(unsigned long *pflags);
 
@@ -77,18 +76,11 @@ int psi_io_enter(void);
 /** End the wait `psi_io_enter` began. */
 void psi_io_leave(int token);
 
-/** Mark the calling thread, stalled on memory, as asleep, as a throttle's
- * wait is, so that it counts as a thread with work although it is not
- * ready: returns what `psi_memsleep_leave` takes. */
-int psi_memsleep_enter(void);
-
-/** End the sleep `psi_memsleep_enter` began. */
-void psi_memsleep_leave(int token);
-
 /** A cgroup's record of pressure, which its group keeps in `psi` and
- * frees with `psi_group_free`: NULL when the heap has no room. Takes a
+ * frees with `psi_group_free`: NULL when the heap has no room. `unit` is
+ * nonzero for a group right below the root (`psi_units_judge`). Takes a
  * spinlock. */
-void *psi_group_new(void);
+void *psi_group_new(int unit);
 
 /** Free the record `psi_group_new` gave, once a grace period of RCU has passed
  * since a thread was in its group. */
@@ -99,24 +91,41 @@ void psi_group_free(void *group);
  * PSI_TEXT_MAX bytes; returns its length. NULL is the machine's. */
 uint32_t psi_text(void *group, int res, char *buf);
 
-/** The per cent of the last ten seconds in which some processor was full
- * of memory's stall, whatever the other processors ran: a thread stalled on
- * memory and no thread that does work had that processor, the avg10 of a
- * "full" line folded as /proc/pressure's are. /proc/pressure/memory's
- * "full" line weighs each processor's share instead, as Linux's does, so
- * that on two processors it stays at half or under while a thread stalls
- * throughout beside one that does not, as a stalled unit's own pressure
- * would not. A stall for a group's limit counts here as the work or the
- * idle sleep it is to the machine, which is not short of memory for it.
- * Any context. */
-uint32_t psi_mem_full_avg10(void);
+/* How long the rule of a sustained stall has held for a unit, which the rule
+ * alone reads and writes (pressure.c, `unit_judge`): the tick since which it
+ * holds, the pages of the working set read back by then, the count of the
+ * rule's restarts at which it began, 0 while it does not hold, and whether no
+ * frame was left to come back to throughout. All 0 in a new unit. */
+struct psi_hold {
+    uint64_t since, base;
+    uint32_t round;
+    int starved;
+};
 
 /**
- * Follow a change of the scheduler's: `p` was made ready or switched away
- * from, and the threads ready to run may have changed in number. `p`'s
- * PSI_TF_WOKEN is set while it is ready or running, stalled on memory and
- * marked asleep or waiting for a disk, so that it counts as stalled and not
- * as work, as Linux counts a woken task in its stall as
+ * Call `judge` for every unit with its number, its figure and its hold, under
+ * the groups' lock, with interrupts off. A unit is what systemd-oomd judges by
+ * its own pressure: a group right below the root, as system.slice and
+ * user.slice are, with the groups under it; and, as one more, the programs in
+ * the root group itself, which on a system without groups are all of them. The
+ * figure is the avg10 of the "full" line of the unit's memory.pressure, in per
+ * cent, but for the stalls for a group's limit, which count as the work or the
+ * idle sleep they are to the machine: it is not short of memory for them. A
+ * kernel thread, kswapd at its reclaim, is in no unit. Any context.
+ */
+void psi_units_judge(void (*judge)(uint32_t unit, uint32_t full, struct psi_hold *hold, void *arg),
+                     void *arg);
+
+/** Whether the thread `p` is in the unit of the number `unit`, which no other
+ * unit has had or will have. Any context. */
+int psi_unit_holds(uint32_t unit, const struct process *p);
+
+/**
+ * Follow a change of the scheduler's: `p` was made ready, switched away from or
+ * switched to, and the threads ready to run may have changed in number. `p`'s
+ * PSI_TF_READY is set while it is ready or running and stalled on memory, so
+ * that it counts as stalled and not as work, and cleared while it sleeps, so
+ * that no other thread's work is taken for its stall, as Linux counts a task as
  * TSK_MEMSTALL_RUNNING; and when the states move, the time since the last
  * change is added to the states that held, as Linux's psi_task_change and
  * psi_task_switch count at every enqueue, dequeue and switch. A processor

@@ -1,7 +1,8 @@
 /**
  * ext2_reserve_hosttest.c: the blocks a write of rach2/sys/fs/ext2.c
- * reserves: the count it needs, pointer blocks included, decided before any
- * byte is taken, and the reserved blocks kept from a caller who is not root;
+ * reserves: the count it needs, pointer blocks included, what it writes when
+ * that is not there, and the reserved blocks kept from a caller who is not
+ * root;
  * what the batch and the allocators read and write under their locks,
  * `em->batch` and the groups'; and that a
  * change of a file is admitted only once it has the file's lock; a sync
@@ -16,11 +17,12 @@
  * host-deps: rach2/sys/fs/crc32c.c rach2/sys/fs/jbd2_recover.c
  * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_none.c
  * host-deps: tests/host/compat/spin_none.c tests/host/compat/spinlock_host.c
- * host-deps: tests/host/compat/atomic_host.c
+ * host-deps: tests/host/compat/atomic_host.c tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/fsize_none.c tests/host/compat/ids_root.c
  * host-deps: tests/host/compat/walkseq_host.c tests/host/compat/buffer_kernel.c
  * host-deps: tests/host/compat/dcache_none.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/filemap_none.c
+ * host-deps: tests/host/compat/filecache_none.c
  *
  * The test includes the driver's files whole. The mount, a group of 64 blocks
  * and an inode are built in memory, over a cache model with one buffer for each
@@ -54,10 +56,12 @@ static void row_barrier(void);
 #include "fs/ext2_names.c"
 #include "fs/ext2_order.c"
 #include "fs/ext2_path.c"
+#include "fs/ext2_seek.c"
 #include "fs/ext2_super.c"
 #include "fs/ext2_sync.c"
 #include "fs/ext2_tx.c"
 #include "fs/ext2_orphan.c"
+#include "fs/ext2_refused.c"
 #include "fs/ext4_csum.c"
 #include "fs/ext4_extents.c"
 #include "fs/ext4_hash.c"
@@ -320,7 +324,7 @@ int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 }
 
 /** Return 1: nothing here is ever absent. */
-int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
+int vm_prefault_part(uintptr_t addr, uintptr_t len, int write)
 {
     (void)addr;
     (void)len;
@@ -620,10 +624,90 @@ int bcache_drop(block_device_t *dev)
     return 0;
 }
 
+/** No row mounts a volume, which alone sets the cache's block. */
+int bcache_set_block(block_device_t *dev, uint32_t bytes)
+{
+    (void)dev;
+    (void)bytes;
+    check(0, "no mount sets the cache's block");
+    return -EBUSY;
+}
+
 /** Nothing is dirty: only a replay asks, and no row has a journal. */
 uint32_t bcache_dirty_count(void)
 {
     return 0;
+}
+
+/** Nothing: the model's disk refuses no data, so nobody asks whose it is. */
+void bcache_data(struct bbuf *b, uint32_t at, uint32_t len, uint32_t inode, int fresh)
+{
+    (void)b;
+    (void)at;
+    (void)len;
+    (void)inode;
+    (void)fresh;
+}
+
+/** Nothing asked for: 0. */
+int bcache_refusals(block_device_t *dev, int (*refusal)(void *arg),
+                    int (*names)(void *arg, uint64_t blk, int level, uint8_t *data), void *arg)
+{
+    (void)dev;
+    (void)refusal;
+    (void)names;
+    (void)arg;
+    return 0;
+}
+
+/** No data is refused: 0. */
+uint32_t bcache_refused(const block_device_t *dev, uint64_t *upto)
+{
+    (void)dev;
+    if (upto) {
+        *upto = 0;
+    }
+    return 0;
+}
+
+/** Not reached, as the next: no data is refused. */
+uint32_t bcache_refused_untold(block_device_t *dev)
+{
+    (void)dev;
+    __builtin_trap();
+}
+
+uint32_t bcache_refused_file(block_device_t *dev, uint32_t after)
+{
+    (void)dev;
+    (void)after;
+    __builtin_trap();
+}
+
+/** Nothing is missing: 0. */
+int bcache_missing(block_device_t *dev, uint32_t inode, int refused, uint64_t *lba, uint64_t *count)
+{
+    (void)dev;
+    (void)inode;
+    (void)refused;
+    (void)lba;
+    (void)count;
+    return 0;
+}
+
+/** Not reached: no data is refused. */
+void bcache_refused_end(block_device_t *dev, uint32_t inode, uint64_t upto)
+{
+    (void)dev;
+    (void)inode;
+    (void)upto;
+    __builtin_trap();
+}
+
+/** No data was refused, so none goes again. */
+void bcache_refused_again(block_device_t *dev)
+{
+    (void)dev;
 }
 
 /** As `bcache_dirty_count`. */
@@ -762,13 +846,21 @@ int vfs_mount_gone(const struct vfs_mount *m)
 }
 
 /** Do nothing: no row removes a file of another volume. */
-void vfs_given(struct vfs_mount *mnt)
+void vfs_given(struct vfs_mount *mnt, uint64_t ino)
 {
     (void)mnt;
+    (void)ino;
 }
 
 /** Do nothing: no row records a file's own write-back error. */
 void vfs_ino_forget(struct vfs_mount *mnt, uint64_t ino)
+{
+    (void)mnt;
+    (void)ino;
+}
+
+/** Nothing: no file is watched. */
+void inotify_gone(struct vfs_mount *mnt, uint64_t ino)
 {
     (void)mnt;
     (void)ino;
@@ -952,13 +1044,6 @@ int bcache_sync_unflushed(block_device_t *dev)
 {
     (void)dev;
     unflushed_syncs++;
-    return 0;
-}
-
-/** Succeed: a replay's sync, and no volume of the model has a journal. */
-int bcache_sync_several(block_device_t *dev)
-{
-    (void)dev;
     return 0;
 }
 
@@ -1149,6 +1234,8 @@ static void reset(uint32_t available)
     volume.mnt = &mount;
     volume.block_size = 4096;
     volume.block_shift = 12;
+    volume.cache_bytes = BCACHE_BLOCK_BYTES;
+    volume.cache_shift = 12;
     volume.file_limit = (uint64_t)1 << 41;
     volume.blocks = volume.bpg = TEST_BLOCKS;
     volume.ipg = volume.inodes = 32;
@@ -1180,41 +1267,61 @@ static void reset(uint32_t available)
     k_memset(payload, 0x6b, sizeof(payload));
 }
 
+/** Whether a write of `len` bytes at `offset` by a caller who is not root is
+ * `ENOSPC` with nothing written, counted or changed. */
+static int refused_whole(uint64_t offset, uint32_t len)
+{
+    struct ext2_node before = file;
+    uint64_t had = volume.free_blocks;
+    int pending = batch.count, rc;
+
+    writes = 0;
+    k_memcpy(saved, disk, sizeof(saved));
+    rc = ext2_write(&mount, &file, payload, len, offset);
+    before.lock = file.lock; /* its place counters move with each take */
+    return rc == -ENOSPC && writes == 0 && volume.free_blocks == had &&
+           memcmp(&before, &file, sizeof(file)) == 0 && memcmp(saved, disk, sizeof(saved)) == 0 &&
+           batch.count == pending;
+}
+
 /**
  * Write two blocks from each start in `rows`, which crosses a boundary
  * between pointer levels or between indirect blocks and needs `needed`
- * blocks, data and pointer blocks together. With one block too few above
- * the 8 reserved, a caller who is not root gets `ENOSPC` with nothing
- * written, counted or changed, and root may take a reserved block. With
- * exactly enough, the write takes them all, each missing pointer block
- * counted once, and reads back, and an overwrite needs no free block.
+ * blocks, data and pointer blocks together, `begins` of them for the first.
+ * With one too few for the first above the 8 reserved, a caller who is not
+ * root gets `ENOSPC` with nothing changed. With one too few for both, the
+ * write is of the first block, which reads back, and the rest is refused, and
+ * root may take a reserved block for it. With exactly enough, the write takes
+ * them all, each missing pointer block counted once, and reads back, and an
+ * overwrite needs no free block.
  */
 static void boundary_rows(void)
 {
     static const struct {
-        uint32_t first, needed;
-    } rows[] = {{11, 3},      {1035, 5},           {2059, 5},
-                {1049611, 7}, {1049612 + 1023, 6}, {1049612 + 1048575, 7}};
+        uint32_t first, needed, begins;
+    } rows[] = {{11, 3, 1},      {1035, 5, 2},           {2059, 5, 3},
+                {1049611, 7, 3}, {1049612 + 1023, 6, 4}, {1049612 + 1048575, 7, 4}};
     unsigned i;
 
     for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
         uint64_t offset = (uint64_t)rows[i].first * 4096;
-        struct ext2_node before;
-        int rc;
+        uint32_t rest = sizeof(payload) - 4096;
 
+        reset(8 + rows[i].begins - 1);
+        check(refused_whole(offset, sizeof(payload)),
+              "a write without room for its first block changes nothing");
         reset(8 + rows[i].needed - 1);
-        before = file;
-        k_memcpy(saved, disk, sizeof(saved));
-        rc = ext2_write(&mount, &file, payload, sizeof(payload), offset);
-        before.lock = file.lock; /* its place counters move with each take */
-        check(rc == -ENOSPC && writes == 0 && volume.free_blocks == 8 + rows[i].needed - 1 &&
-                  memcmp(&before, &file, sizeof(file)) == 0 &&
-                  memcmp(saved, disk, sizeof(saved)) == 0 && batch.count == 0,
-              "boundary shortage is refused before accepting bytes");
-        check(volume.free_blocks >= volume.r_blocks,
-              "unprivileged boundary write preserves reserved blocks");
+        k_memset(result, 0, sizeof(result));
+        check(ext2_write(&mount, &file, payload, sizeof(payload), offset) == 4096 &&
+                  file.size == offset + 4096 && file.blocks == rows[i].begins * 8 &&
+                  volume.free_blocks == 8 + rows[i].needed - 1 - rows[i].begins,
+              "a write without room for its second block writes the first");
+        check(ext2_read_data(&volume, &file, offset, result, 4096, 0) == 0 &&
+                  memcmp(result, payload, 4096) == 0,
+              "the block that fitted reads back");
+        check(refused_whole(offset + 4096, rest), "the rest is refused and changes nothing");
         process_cred.euid = 0;
-        check(ext2_write(&mount, &file, payload, sizeof(payload), offset) == sizeof(payload) &&
+        check(ext2_write(&mount, &file, payload + 4096, rest, offset + 4096) == (int32_t)rest &&
                   volume.free_blocks == 7,
               "root may allocate the reserved boundary block");
 

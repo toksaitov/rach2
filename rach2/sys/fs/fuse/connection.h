@@ -92,14 +92,19 @@ uint32_t fuse_conn_device_drop(struct fuse_conn *fc);
  * give another connection. */
 int fuse_conn_unused(const struct fuse_conn *fc);
 
-/** Wait for INIT, then return 0, -EINTR, or the error of initialization. */
+/** Wait for INIT, then return 0, -EINTR when SIGKILL ended the wait, or the
+ * error of initialization. */
 int fuse_conn_ready(struct fuse_conn *fc);
 
 /* What ends a wait for room or for an answer before the answer comes; the
- * connection's end always does. */
+ * connection's end always does. A signal that kills by its default action
+ * counts as SIGKILL. */
 enum fuse_wait {
-    FUSE_WAIT_SIGNAL, /* a signal, which interrupts the request */
-    FUSE_WAIT_KILL,   /* SIGKILL alone */
+    /* SIGKILL alone; any other signal has the daemon sent an INTERRUPT, whose
+     * answer may then be EINTR, as in Linux's `request_wait_answer`. In
+     * `fuse_conn_wait`, which sends nothing, any signal. */
+    FUSE_WAIT_SIGNAL,
+    FUSE_WAIT_KILL, /* SIGKILL alone, and the daemon is told of no signal */
     /* Nothing, for the requests of a write-back, whose loss would lose what
      * a write has already returned for, as Linux's write-back waits. Such a
      * request also takes the connection's spare when the heap has no room

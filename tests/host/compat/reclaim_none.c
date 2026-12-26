@@ -51,6 +51,20 @@ void lru_refault_run(uint32_t a, uint32_t first, uint32_t which, const uintptr_t
     (void)phys;
 }
 
+/** No count of the frames that files hold is kept. */
+__attribute__((weak)) void lru_file_hold(uintptr_t phys, uint32_t holder)
+{
+    (void)phys;
+    (void)holder;
+}
+
+/** Nor of those they let go. */
+__attribute__((weak)) void lru_file_drop(uintptr_t phys, uint32_t holder)
+{
+    (void)phys;
+    (void)holder;
+}
+
 /** The cache keeps no frame. */
 __attribute__((weak)) int filecache_holds(const struct vfs_mount *mnt, uint64_t ino, uint32_t pgoff,
                                           uintptr_t phys)
@@ -62,8 +76,19 @@ __attribute__((weak)) int filecache_holds(const struct vfs_mount *mnt, uint64_t 
     return 0;
 }
 
+/** Nor does it give one back. */
+__attribute__((weak)) int filecache_give(const struct vfs_mount *mnt, uint64_t ino, uint32_t pgoff,
+                                         uintptr_t phys)
+{
+    (void)mnt;
+    (void)ino;
+    (void)pgoff;
+    (void)phys;
+    return 0;
+}
+
 /** No eviction is remembered, so none is recent. */
-int lru_refault_recent(uint32_t a, uint32_t b)
+int lru_refault_workingset(uint32_t a, uint32_t b)
 {
     (void)a;
     (void)b;
@@ -79,6 +104,22 @@ int mem_reclaim_tiny(void)
 /** Reclaim never finds a lock held, so that no pass rests for it. */
 __attribute__((weak)) void mem_reclaim_turn(void)
 {}
+
+/** Nobody waits for the pages that reclaim passed over. */
+__attribute__((weak)) void mem_reclaim_busy(void)
+{}
+
+/** 0: no group's limit refuses a page here. */
+__attribute__((weak)) int mem_limit_room(void)
+{
+    return 0;
+}
+
+/** No thread reclaims for a memory group. */
+__attribute__((weak)) int mem_reclaim_group(void)
+{
+    return 0;
+}
 
 /** No entry maps the frame. */
 int rmap_unmap(uintptr_t phys, int *freed)

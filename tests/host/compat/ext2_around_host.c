@@ -123,9 +123,10 @@ void vfs_ino_err_set(struct vfs_mount *m, uint64_t ino, int rc)
 }
 
 /** Nothing: a test has one volume. */
-void vfs_given(struct vfs_mount *m)
+void vfs_given(struct vfs_mount *m, uint64_t ino)
 {
     (void)m;
+    (void)ino;
 }
 
 /** The device stays: 0. */
@@ -137,6 +138,13 @@ int vfs_mount_gone(const struct vfs_mount *m)
 
 /** Nothing: no file has an error of its own kept. */
 void vfs_ino_forget(struct vfs_mount *m, uint64_t ino)
+{
+    (void)m;
+    (void)ino;
+}
+
+/** Nothing: no file is watched. */
+void inotify_gone(struct vfs_mount *m, uint64_t ino)
 {
     (void)m;
     (void)ino;

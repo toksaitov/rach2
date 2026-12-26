@@ -7,18 +7,48 @@
  * linked, unlinked, and a directory made and removed with IN_ISDIR. A watch of
  * the file itself reports its attribute change, its opens and closes, the move
  * of it, the changes of its links, and its removal, after which the watch is
- * gone with IN_IGNORED. A read too small for the next event is EINVAL, an empty
- * queue of a nonblocking instance is EAGAIN, FIONREAD gives the bytes a read
- * returns, and poll shows when an event is queued. A second watch of the same
- * file changes the first and returns its descriptor, with IN_MASK_CREATE it
- * fails with EEXIST, a one-shot watch is removed after its first event, and
- * inotify_rm_watch queues IN_IGNORED. inotify_init made with inline assembly
+ * gone with IN_IGNORED. A rename to the same name, or to the file's other name,
+ * changes nothing and reports nothing. A read too small for the next event is
+ * EINVAL, an empty queue of a nonblocking instance is EAGAIN, FIONREAD gives
+ * the bytes a read returns, and poll shows when an event is queued. A second
+ * watch of the same file changes the first and returns its descriptor, with
+ * IN_MASK_CREATE it fails with EEXIST, a one-shot watch is removed after its
+ * first event, and inotify_rm_watch queues IN_IGNORED. What a program does
+ * through a descriptor is told to the directory its file is in at that moment,
+ * under the name the file has there: a file opened before the watch, renamed,
+ * moved to another directory or exchanged with another, one opened by the
+ * second of its two names, and a directory; and one whose name was removed
+ * under the name it had, but for what a watch with IN_EXCL_UNLINK leaves out,
+ * which is not a truncation. A directory hears of each getdents of it, and a
+ * file of each extended attribute set or removed. The watch of a file or of a
+ * directory with no name left ends when its last descriptor is closed and its
+ * last mapping is gone. A device and a directory that were open before the
+ * watch, the directory by its path or as ".", are told to the directory they
+ * are in. A file made with the name of a removed one that is open tells the
+ * watch of the removed one nothing.
+ *
+ * The watches of a removed file or directory that nobody has open end before
+ * its directory hears of the removal, and those of a file with two removed
+ * names with the first name let go of, though the file is open by the other.
+ * The reads and writes of a FIFO and of a device are told to its own watches
+ * and not to its directory's, and a pseudo-terminal's master tells nothing. A
+ * truncation by path and a change of attributes, by the file's own path, a
+ * symbolic link or the link of /proc/self/fd, are told to the directory the
+ * file is in under its name there, and then to the file. execve tells of the
+ * open and the reads of a script and of its program, of the script's close and,
+ * once the process that runs it ends, of the program's.
+ *
+ * inotify_init made with inline assembly
  * leaves the caller's EBX, which i386 code keeps its global offset table in, as
  * it was, and on x86-64 its RDI, where inotify_init1 takes its flags.
  *
  * The directory watched is /dev/shm/inotifymusl, or the one the argument
  * `dir=PATH` names, which must be on a tmpfs, as a native run gives it under
- * the case's own (tests/native/Readme.md).
+ * the case's own, by a relative path (tests/native/Readme.md). A second one,
+ * which may be on any file system, is made in the working directory.
+ *
+ * With the argument `run` the program is the one that the check of execve runs:
+ * it writes a byte to its output and ends once it has read from its input.
  *
  * Prints `INOTIFYMUSL OK` and exits 0 on success, and prints
  * `INOTIFYMUSL FAIL (detail)` and exits 1 otherwise. Writes etude's report
@@ -29,11 +59,18 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/sendfile.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include "../probe_args.h"
@@ -44,6 +81,18 @@ extern char **environ;
 /* On tmpfs, which has hard links, where the KRFFS root has none. */
 static const char *dir_path = "/dev/shm/inotifymusl";
 #define DIR_PATH dir_path
+
+/* The flag of renameat2 that swaps two names, which musl does not declare. */
+#define SWAP_NAMES 2
+
+/* What the directories of `opened` are watched for: what is done to a file
+ * through a descriptor. */
+#define DONE (IN_MODIFY | IN_ACCESS | IN_ATTRIB | IN_CLOSE)
+
+/* The directory of `alone` on the file system of the working
+ * directory, the KRFFS root in the guest, which has no name cache of its own
+ * tree (`vfs_dir_entry`). */
+#define HERE "inotifymusl.d"
 
 /**
  * The path of `name` in `DIR_PATH`, in one of four buffers used in turn, so
@@ -65,6 +114,10 @@ struct want {
     unsigned int mask;
     const char *name;
 };
+
+/* How `expect_as` compares: NAMED passes over an event under a name that no
+ * event wanted has, that of another program's file. */
+#define NAMED 1
 
 /* The checks, one assertion each, in the order the program makes them, and
  * the text it prints for each that fails. */
@@ -92,6 +145,32 @@ enum {
     ONESHOT_WATCH,
     POLL_READABLE,
     ONESHOT_EVENTS,
+    OPENED_WATCHES,
+    OPENED_EARLY,
+    OPENED_RENAMED,
+    OPENED_MOVED,
+    OPENED_EXCHANGED,
+    OPENED_SECOND_NAME,
+    OPENED_REMOVED,
+    OPENED_EXCL_UNLINK,
+    OPENED_DIRECTORY,
+    READ_DIRECTORY,
+    REMOVED_DIRECTORY,
+    SET_ATTRIBUTE,
+    CUT_REMOVED,
+    REMOVED_OPEN,
+    REMOVED_MAPPED,
+    REPLACED_OPEN,
+    DEVICE_EARLY,
+    DIRECTORY_EARLY,
+    NAME_AGAIN,
+    REMOVED_ORDER,
+    TWO_NAMES,
+    FIFO_USED,
+    DEVICE_USED,
+    CUT_BY_PATH,
+    CHANGED_BY_LINK,
+    PROGRAM_RUN,
     CHECKS
 };
 
@@ -122,6 +201,32 @@ static const struct {
     {"oneshot-watch", "a one-shot watch"},
     {"poll-readable", "an instance with an event did not poll readable"},
     {"oneshot-events", "a one-shot watch"},
+    {"opened-watches", "two directories to watch"},
+    {"opened-early", "a file opened before the watch"},
+    {"opened-renamed", "a file renamed while it is open"},
+    {"opened-moved", "a file moved to another directory while it is open"},
+    {"opened-exchanged", "two open files that exchanged names"},
+    {"opened-second-name", "a file opened by the second of its names"},
+    {"opened-removed", "a file removed while it is open"},
+    {"opened-excl-unlink", "a file removed while it is open, under IN_EXCL_UNLINK"},
+    {"opened-directory", "a directory moved and removed while it is open"},
+    {"read-directory", "a directory that is read"},
+    {"removed-directory", "a directory removed while it is open"},
+    {"set-attribute", "an extended attribute set and removed"},
+    {"cut-removed", "a removed file that is truncated, under IN_EXCL_UNLINK"},
+    {"removed-open", "a watched file removed while it is open"},
+    {"removed-mapped", "a watched file removed while it is mapped"},
+    {"replaced-open", "a watched file replaced by a rename while it is open"},
+    {"device-early", "a device opened before the watch"},
+    {"directory-early", "a directory opened before the watch"},
+    {"name-again", "a new file with the name of a removed one that is open"},
+    {"removed-order", "a file and a directory removed while nobody has them open"},
+    {"two-names", "a file whose two names are removed, open by both and by one"},
+    {"fifo-used", "a FIFO read and written"},
+    {"device-used", "devices read and written"},
+    {"cut-by-path", "a file truncated by its path and by a link"},
+    {"changed-by-link", "a file whose attributes are changed through a link"},
+    {"program-run", "a script and its program run by execve"},
 };
 
 /** In the process that began the report, report every check before `check`
@@ -161,18 +266,35 @@ static int fail(int check)
     return fail_as(check, checks[check].text);
 }
 
+/** Whether the event `ev`, the `i`th read, is the `i`th of the `n` of `w`: 1, 0
+ * when that is another event or there is none, and -1 for one that NAMED in
+ * `how` passes over. */
+static int wanted(const struct inotify_event *ev, const struct want *w, int n, int i, int how)
+{
+    const char *name = ev->len ? ev->name : "";
+    int named = 0, k;
+
+    for (k = 0; k < n; k++) {
+        named |= strcmp(name, w[k].name) == 0;
+    }
+    if ((how & NAMED) && !named) {
+        return -1;
+    }
+    return i < n && ev->wd == w[i].wd && ev->mask == w[i].mask && strcmp(name, w[i].name) == 0;
+}
+
 /**
- * Read the queue of `fd` and compare it with the `n` events of `w`, the
- * cookies of each IN_MOVED_FROM and the IN_MOVED_TO after it equal and not
- * zero, every other cookie zero, as the check `check`. Returns 0, or 1 after
- * naming the event that differed.
+ * Read the queue of `fd` and compare it, as `how` says, with the `n` events of
+ * `w`, the cookies of each IN_MOVED_FROM and the IN_MOVED_TO after
+ * it equal and not zero, every other cookie zero, as the check `check`. Returns
+ * 0, or 1 after naming the event that differed.
  */
-static int expect(int fd, const struct want *w, int n, int check)
+static int expect_as(int fd, const struct want *w, int n, int check, int how)
 {
     const char *what = checks[check].text;
     char buf[4096] __attribute__((aligned(8)));
     char *p;
-    int avail = -1, i = 0;
+    int avail = -1, i = 0, k;
     unsigned int cookie = 0;
     ssize_t got;
 
@@ -180,19 +302,25 @@ static int expect(int fd, const struct want *w, int n, int check)
         return fail_as(check, "FIONREAD");
     }
     got = read(fd, buf, sizeof buf);
-    if (got < 0 || got != avail) {
+    if (got < 0 || (got != avail && !(how & NAMED))) {
         return fail(check);
     }
-    for (p = buf; p < buf + got; i++) {
+    for (p = buf; p < buf + got; p += sizeof(struct inotify_event) + (size_t)avail) {
         struct inotify_event *ev = (struct inotify_event *)p;
         const char *name = ev->len ? ev->name : "";
 
-        if (i == n || ev->wd != w[i].wd || ev->mask != w[i].mask || strcmp(name, w[i].name) != 0) {
+        avail = (int)ev->len;
+        k = wanted(ev, w, n, i, how);
+        if (k < 0) {
+            continue;
+        }
+        if (k == 0) {
             printf("INOTIFYMUSL FAIL (%s: event %d is wd %d mask %#x name \"%s\")\n", what, i,
                    ev->wd, ev->mask, name);
             report_at(check, what);
             return 1;
         }
+        i++;
         if (ev->mask & IN_MOVED_FROM) {
             cookie = ev->cookie;
         }
@@ -200,7 +328,6 @@ static int expect(int fd, const struct want *w, int n, int check)
                                                        : ev->cookie != 0) {
             return fail_as(check, "a cookie did not pair a move's two events");
         }
-        p += sizeof *ev + ev->len;
     }
     if (i != n) {
         return fail(check);
@@ -208,11 +335,17 @@ static int expect(int fd, const struct want *w, int n, int check)
     return 0;
 }
 
+/** `expect_as` for the events in their order. */
+static int expect(int fd, const struct want *w, int n, int check)
+{
+    return expect_as(fd, w, n, check, 0);
+}
+
 /**
  * Watch `DIR_PATH` and a file in it on the instance `fd`, make the calls
- * watched, and compare the events queued. The directory's watch descriptor,
- * which must be 1, is left in `*wd`. Returns 0, or 1 once the failure is
- * reported.
+ * watched, and compare the events queued.
+ * The directory's watch descriptor, which must be 1, is left in `*wd`. Returns
+ * 0, or 1 once the failure is reported.
  */
 static int events(int fd, int *wd)
 {
@@ -233,7 +366,8 @@ static int events(int fd, int *wd)
     }
     f = open(at("a"), O_RDONLY);
     if (chmod(at("a"), 0600) != 0 || f < 0 || read(f, &c, 1) != 1 || close(f) != 0 ||
-        rename(at("a"), at("b")) != 0 || link(at("b"), at("c")) != 0 || unlink(at("c")) != 0 ||
+        rename(at("a"), at("b")) != 0 || rename(at("b"), at("b")) != 0 ||
+        link(at("b"), at("c")) != 0 || rename(at("b"), at("c")) != 0 || unlink(at("c")) != 0 ||
         unlink(at("b")) != 0 || mkdir(at("d"), 0755) != 0 || rmdir(at("d")) != 0) {
         return fail(CALLS_WATCHED);
     }
@@ -242,14 +376,14 @@ static int events(int fd, int *wd)
                                         {1, IN_OPEN, "a"},
                                         {1, IN_MODIFY, "a"},
                                         {1, IN_CLOSE_WRITE, "a"},
-                                        {2, IN_OPEN, ""},
                                         {1, IN_OPEN, "a"},
-                                        {2, IN_ATTRIB, ""},
+                                        {2, IN_OPEN, ""},
                                         {1, IN_ATTRIB, "a"},
-                                        {2, IN_ACCESS, ""},
+                                        {2, IN_ATTRIB, ""},
                                         {1, IN_ACCESS, "a"},
-                                        {2, IN_CLOSE_NOWRITE, ""},
+                                        {2, IN_ACCESS, ""},
                                         {1, IN_CLOSE_NOWRITE, "a"},
+                                        {2, IN_CLOSE_NOWRITE, ""},
                                         {1, IN_MOVED_FROM, "a"},
                                         {1, IN_MOVED_TO, "b"},
                                         {2, IN_MOVE_SELF, ""},
@@ -258,9 +392,9 @@ static int events(int fd, int *wd)
                                         {2, IN_ATTRIB, ""},
                                         {1, IN_DELETE, "c"},
                                         {2, IN_ATTRIB, ""},
-                                        {1, IN_DELETE, "b"},
                                         {2, IN_DELETE_SELF, ""},
                                         {2, IN_IGNORED, ""},
+                                        {1, IN_DELETE, "b"},
                                         {1, IN_CREATE | IN_ISDIR, "d"},
                                         {1, IN_DELETE | IN_ISDIR, "d"}};
 
@@ -386,10 +520,725 @@ static int register_kept(void)
 }
 #endif
 
+/** Write a byte to the file open as `f`, read one and set its mode: 0, or -1
+ * with errno. */
+static int use(int f)
+{
+    char c;
+
+    return write(f, "x", 1) == 1 && pread(f, &c, 1, 0) == 1 ? fchmod(f, 0600) : -1;
+}
+
+/** Use the file open as `f`, and close it when `last`, and compare what that
+ * queues on the instance `fd` with the events of the watch `wd` under `name`,
+ * as the check `check`. Returns 0, or 1 once the failure is reported. */
+static int use_told(int fd, int f, int last, int wd, const char *name, int check)
+{
+    struct want w[4] = {
+        {0, IN_MODIFY, ""}, {0, IN_ACCESS, ""}, {0, IN_ATTRIB, ""}, {0, IN_CLOSE_WRITE, ""}};
+    int i;
+
+    for (i = 0; i < 4; i++) {
+        w[i].wd = wd;
+        w[i].name = name;
+    }
+    if (use(f) != 0 || (last && close(f) != 0)) {
+        return fail(check);
+    }
+    return expect(fd, w, last ? 4 : 3, check);
+}
+
+/** The checks of `opened` whose file is renamed, on the instance `fd`: the
+ * directories "p" and "q" become its watches 1 and 2, and the file is left open
+ * as `*f`, with the name "p/d". Returns 0, or 1 once the failure is
+ * reported. */
+static int opened_moves(int fd, int *f)
+{
+    int g;
+
+    if (mkdir(at("p"), 0755) != 0 || mkdir(at("q"), 0755) != 0 ||
+        (*f = open(at("p/a"), O_CREAT | O_RDWR, 0600)) < 0 ||
+        inotify_add_watch(fd, at("p"), DONE) != 1 || inotify_add_watch(fd, at("q"), DONE) != 2) {
+        return fail(OPENED_WATCHES);
+    }
+    if (use_told(fd, *f, 0, 1, "a", OPENED_EARLY)) {
+        return 1;
+    }
+    if (rename(at("p/a"), at("p/b")) != 0) {
+        return fail(OPENED_RENAMED);
+    }
+    if (use_told(fd, *f, 0, 1, "b", OPENED_RENAMED)) {
+        return 1;
+    }
+    if (rename(at("p/b"), at("q/c")) != 0) {
+        return fail(OPENED_MOVED);
+    }
+    if (use_told(fd, *f, 0, 2, "c", OPENED_MOVED)) {
+        return 1;
+    }
+    g = open(at("p/d"), O_CREAT | O_RDWR, 0600);
+    if (g < 0 ||
+        syscall(SYS_renameat2, AT_FDCWD, at("p/d"), AT_FDCWD, at("q/c"), SWAP_NAMES) != 0) {
+        return fail(OPENED_EXCHANGED);
+    }
+    return use_told(fd, *f, 0, 1, "d", OPENED_EXCHANGED) ||
+           use_told(fd, g, 1, 2, "c", OPENED_EXCHANGED);
+}
+
+/** The checks of `opened` whose names are removed, on the instance `fd`, with
+ * the file "p/d" open as `f`, which is closed. Returns 0, or 1 once the failure
+ * is reported. */
+static int opened_removals(int fd, int f)
+{
+    static const struct want excl[] = {{1, IN_ATTRIB, "a"}};
+    int g;
+
+    if (link(at("p/d"), at("q/e")) != 0 || (g = open(at("q/e"), O_RDWR)) < 0) {
+        return fail(OPENED_SECOND_NAME);
+    }
+    if (use_told(fd, g, 1, 2, "e", OPENED_SECOND_NAME)) {
+        return 1;
+    }
+    if (unlink(at("p/d")) != 0) {
+        return fail(OPENED_REMOVED);
+    }
+    if (use_told(fd, f, 1, 1, "d", OPENED_REMOVED)) {
+        return 1;
+    }
+    f = open(at("p/a"), O_CREAT | O_RDWR, 0600);
+    if (f < 0 || inotify_add_watch(fd, at("p"), DONE | IN_EXCL_UNLINK) != 1) {
+        return fail(OPENED_EXCL_UNLINK);
+    }
+    if (use_told(fd, f, 0, 1, "a", OPENED_EXCL_UNLINK)) {
+        return 1;
+    }
+    if (unlink(at("p/a")) != 0 || use(f) != 0 || close(f) != 0) {
+        return fail(OPENED_EXCL_UNLINK);
+    }
+    return expect(fd, excl, 1, OPENED_EXCL_UNLINK);
+}
+
+/** The check of `opened` of a directory, "p/s", on the instance `fd`. Returns
+ * 0, or 1 once the failure is reported. */
+static int opened_directory(int fd)
+{
+    static const struct want moved[] = {{2, IN_ATTRIB | IN_ISDIR, "t"},
+                                        {2, IN_CLOSE_NOWRITE | IN_ISDIR, "t"}};
+    int f;
+
+    if (mkdir(at("p/s"), 0755) != 0 || (f = open(at("p/s"), O_RDONLY | O_DIRECTORY)) < 0 ||
+        rename(at("p/s"), at("q/t")) != 0 || fchmod(f, 0700) != 0 || rmdir(at("q/t")) != 0 ||
+        close(f) != 0) {
+        return fail(OPENED_DIRECTORY);
+    }
+    return expect(fd, moved, 2, OPENED_DIRECTORY);
+}
+
+/** Check, on an instance of its own and with no other watch, what the watches
+ * of two directories hear of descriptors whose files have other names than when
+ * they were opened, and remove all it made. Returns 0, or 1 once the failure is
+ * reported. */
+static int opened(void)
+{
+    static const char *const files[] = {"p/a", "p/b", "p/d", "q/c", "q/e"};
+    static const char *const dirs[] = {"p/s", "q/t", "p", "q"};
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    unsigned int i;
+    int f, rc;
+
+    rc = fd < 0 ? fail(OPENED_WATCHES)
+                : opened_moves(fd, &f) || opened_removals(fd, f) || opened_directory(fd);
+    for (i = 0; i < sizeof files / sizeof files[0]; i++) {
+        unlink(at(files[i]));
+    }
+    for (i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
+        rmdir(at(dirs[i]));
+    }
+    close(fd);
+    return rc;
+}
+
+/** The size of the array `a`, for `expect`. */
+#define COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
+
+/** On the instance `fd`, the directory "p/s" is read until its end, and once
+ * into memory too small for an entry, which each tell it and "p" of a read;
+ * then it is removed, and a read of it, now ENOENT, tells nobody, and its watch
+ * ends with its close. Returns 0, or 1 once the failure is reported. */
+static int read_directory(int fd)
+{
+    static const struct want reads[] = {
+        {1, IN_OPEN | IN_ISDIR, "s"},   {2, IN_OPEN | IN_ISDIR, ""},
+        {1, IN_ACCESS | IN_ISDIR, "s"}, {2, IN_ACCESS | IN_ISDIR, ""},
+        {1, IN_ACCESS | IN_ISDIR, "s"}, {2, IN_ACCESS | IN_ISDIR, ""},
+        {1, IN_ACCESS | IN_ISDIR, "s"}, {2, IN_ACCESS | IN_ISDIR, ""}};
+    static const struct want removed[] = {{1, IN_DELETE | IN_ISDIR, "s"}};
+    static const struct want closed[] = {{1, IN_CLOSE_NOWRITE | IN_ISDIR, "s"},
+                                         {2, IN_CLOSE_NOWRITE | IN_ISDIR, ""},
+                                         {2, IN_DELETE_SELF, ""},
+                                         {2, IN_IGNORED, ""}};
+    char buf[512] __attribute__((aligned(8)));
+    int d;
+
+    if (mkdir(at("p/s"), 0755) != 0 || inotify_add_watch(fd, at("p"), IN_ALL_EVENTS) != 1 ||
+        inotify_add_watch(fd, at("p/s"), IN_ALL_EVENTS) != 2 ||
+        (d = open(at("p/s"), O_RDONLY | O_DIRECTORY)) < 0 ||
+        syscall(SYS_getdents64, d, buf, sizeof buf) <= 0 ||
+        syscall(SYS_getdents64, d, buf, sizeof buf) != 0 || lseek(d, 0, SEEK_SET) != 0 ||
+        syscall(SYS_getdents64, d, buf, 1) != -1 || errno != EINVAL) {
+        return fail(READ_DIRECTORY);
+    }
+    if (expect(fd, reads, COUNT(reads), READ_DIRECTORY)) {
+        return 1;
+    }
+    if (rmdir(at("p/s")) != 0 || syscall(SYS_getdents64, d, buf, sizeof buf) != -1 ||
+        errno != ENOENT) {
+        return fail(REMOVED_DIRECTORY);
+    }
+    if (expect(fd, removed, COUNT(removed), REMOVED_DIRECTORY)) {
+        return 1;
+    }
+    return close(d) != 0 ? fail(REMOVED_DIRECTORY)
+                         : expect(fd, closed, COUNT(closed), REMOVED_DIRECTORY);
+}
+
+/** On the instance `fd`, the file "p/a" has an extended attribute set and
+ * removed through a descriptor and by its path, of which "p" and the file each
+ * hear, and not of a read of one or of the removal of one it does not have.
+ * Returns 0, or 1 once the failure is reported. */
+static int set_attribute(int fd)
+{
+    static const struct want w[] = {{1, IN_ATTRIB, "a"}, {2, IN_ATTRIB, ""},  {1, IN_ATTRIB, "a"},
+                                    {2, IN_ATTRIB, ""},  {1, IN_ATTRIB, "a"}, {2, IN_ATTRIB, ""},
+                                    {1, IN_ATTRIB, "a"}, {2, IN_ATTRIB, ""}};
+    int f = open(at("p/a"), O_CREAT | O_RDWR, 0600);
+    char c;
+
+    if (f < 0 || inotify_add_watch(fd, at("p"), IN_ALL_EVENTS) != 1 ||
+        inotify_add_watch(fd, at("p/a"), IN_ALL_EVENTS) != 2 ||
+        fsetxattr(f, "user.a", "1", 1, 0) != 0 || fgetxattr(f, "user.a", &c, 1) != 1 ||
+        fremovexattr(f, "user.a") != 0 || fremovexattr(f, "user.a") != -1 || errno != ENODATA ||
+        setxattr(at("p/a"), "user.b", "2", 1, 0) != 0 || lremovexattr(at("p/a"), "user.b") != 0) {
+        return fail(SET_ATTRIBUTE);
+    }
+    if (expect(fd, w, COUNT(w), SET_ATTRIBUTE)) {
+        return 1;
+    }
+    return close(f) != 0 ? fail(SET_ATTRIBUTE) : 0;
+}
+
+/** On the instance `fd`, the file "p/a" and its directory are watched with
+ * IN_EXCL_UNLINK, and the file is removed: they hear of ftruncate and of
+ * O_TRUNC, and not of the write, the open and the closes beside them. Returns
+ * 0, or 1 once the failure is reported. */
+static int cut_removed(int fd)
+{
+    static const struct want one[] = {{1, IN_MODIFY, "a"}, {2, IN_MODIFY, ""}};
+    static const struct want end[] = {{2, IN_DELETE_SELF, ""}, {2, IN_IGNORED, ""}};
+    const uint32_t mask = IN_MODIFY | IN_OPEN | IN_CLOSE | IN_DELETE_SELF | IN_EXCL_UNLINK;
+    int f = open(at("p/a"), O_CREAT | O_RDWR, 0600), g;
+    char again[32];
+
+    if (f < 0 || inotify_add_watch(fd, at("p"), mask) != 1 ||
+        inotify_add_watch(fd, at("p/a"), mask) != 2 || unlink(at("p/a")) != 0 ||
+        write(f, "xyz", 3) != 3 || ftruncate(f, 1) != 0) {
+        return fail(CUT_REMOVED);
+    }
+    if (expect(fd, one, COUNT(one), CUT_REMOVED)) {
+        return 1;
+    }
+    snprintf(again, sizeof again, "/proc/self/fd/%d", f);
+    if ((g = open(again, O_WRONLY | O_TRUNC)) < 0 || close(g) != 0) {
+        return fail(CUT_REMOVED);
+    }
+    if (expect(fd, one, COUNT(one), CUT_REMOVED)) {
+        return 1;
+    }
+    return close(f) != 0 ? fail(CUT_REMOVED) : expect(fd, end, COUNT(end), CUT_REMOVED);
+}
+
+/** On the instance `fd`, the watched file "p/a" is removed with two descriptors
+ * open on it: its watch ends when the second is closed, after the close.
+ * Returns 0, or 1 once the failure is reported. */
+static int removed_open(int fd)
+{
+    static const struct want removed[] = {{2, IN_ATTRIB, ""}, {1, IN_DELETE, "a"}};
+    static const struct want closed[] = {{1, IN_CLOSE_WRITE, "a"},
+                                         {2, IN_CLOSE_WRITE, ""},
+                                         {2, IN_DELETE_SELF, ""},
+                                         {2, IN_IGNORED, ""}};
+    int f = open(at("p/a"), O_CREAT | O_RDWR, 0600), g = open(at("p/a"), O_RDWR);
+
+    if (f < 0 || g < 0 || inotify_add_watch(fd, at("p"), IN_ALL_EVENTS) != 1 ||
+        inotify_add_watch(fd, at("p/a"), IN_ALL_EVENTS) != 2 || unlink(at("p/a")) != 0) {
+        return fail(REMOVED_OPEN);
+    }
+    if (expect(fd, removed, COUNT(removed), REMOVED_OPEN)) {
+        return 1;
+    }
+    if (close(f) != 0) {
+        return fail(REMOVED_OPEN);
+    }
+    if (expect(fd, closed, 2, REMOVED_OPEN)) {
+        return 1;
+    }
+    return close(g) != 0 ? fail(REMOVED_OPEN) : expect(fd, closed, COUNT(closed), REMOVED_OPEN);
+}
+
+/** On the instance `fd`, the watched file "p/a" is removed and its descriptor
+ * closed while it is mapped: the mapping keeps the open file, so that its close
+ * is told and its watch ends at munmap. Returns 0, or 1 once the failure is
+ * reported. */
+static int removed_mapped(int fd)
+{
+    static const struct want removed[] = {{1, IN_ATTRIB, ""}};
+    static const struct want ended[] = {
+        {1, IN_CLOSE_WRITE, ""}, {1, IN_DELETE_SELF, ""}, {1, IN_IGNORED, ""}};
+    int f = open(at("p/a"), O_CREAT | O_RDWR, 0600);
+    void *map = MAP_FAILED;
+
+    if (f < 0 || ftruncate(f, 4096) != 0 ||
+        (map = mmap(NULL, 4096, PROT_READ, MAP_SHARED, f, 0)) == MAP_FAILED ||
+        inotify_add_watch(fd, at("p/a"), IN_ALL_EVENTS) != 1 || unlink(at("p/a")) != 0 ||
+        close(f) != 0) {
+        return fail(REMOVED_MAPPED);
+    }
+    if (expect(fd, removed, COUNT(removed), REMOVED_MAPPED)) {
+        return 1;
+    }
+    return munmap(map, 4096) != 0 ? fail(REMOVED_MAPPED)
+                                  : expect(fd, ended, COUNT(ended), REMOVED_MAPPED);
+}
+
+/** On the instance `fd`, "p/b" is renamed over the watched and open "p/a",
+ * whose watch ends at its close, under the name it had. Returns 0, or 1 once
+ * the failure is reported. */
+static int replaced_open(int fd)
+{
+    static const struct want moved[] = {
+        {1, IN_MOVED_FROM, "b"}, {1, IN_MOVED_TO, "a"}, {2, IN_ATTRIB, ""}, {3, IN_MOVE_SELF, ""}};
+    static const struct want closed[] = {{1, IN_CLOSE_WRITE, "a"},
+                                         {2, IN_CLOSE_WRITE, ""},
+                                         {2, IN_DELETE_SELF, ""},
+                                         {2, IN_IGNORED, ""}};
+    int f = open(at("p/a"), O_CREAT | O_RDWR, 0600);
+
+    if (f < 0 || close(open(at("p/b"), O_CREAT | O_RDWR, 0600)) != 0 ||
+        inotify_add_watch(fd, at("p"), IN_ALL_EVENTS) != 1 ||
+        inotify_add_watch(fd, at("p/a"), IN_ALL_EVENTS) != 2 ||
+        inotify_add_watch(fd, at("p/b"), IN_ALL_EVENTS) != 3 || rename(at("p/b"), at("p/a")) != 0) {
+        return fail(REPLACED_OPEN);
+    }
+    if (expect(fd, moved, COUNT(moved), REPLACED_OPEN)) {
+        return 1;
+    }
+    return close(f) != 0 ? fail(REPLACED_OPEN) : expect(fd, closed, COUNT(closed), REPLACED_OPEN);
+}
+
+/** On the instance `fd`, /dev and /dev/full, which was open before, hear of its
+ * close. Returns 0, or 1 once the failure is reported. */
+static int device_early(int fd)
+{
+    static const struct want w[] = {{1, IN_CLOSE_NOWRITE, "full"}, {2, IN_CLOSE_NOWRITE, ""}};
+    int f = open("/dev/full", O_RDONLY);
+
+    if (f < 0 || inotify_add_watch(fd, "/dev", IN_CLOSE) != 1 ||
+        inotify_add_watch(fd, "/dev/full", IN_CLOSE) != 2 || close(f) != 0) {
+        return fail(DEVICE_EARLY);
+    }
+    return expect_as(fd, w, COUNT(w), DEVICE_EARLY, NAMED);
+}
+
+/** On the instance `fd`, the directory `dir`, with no watch on its file system,
+ * has the directory "s" made in it and opened by its path and as ".", and then
+ * hears, as its watch `wd`, of a read and the close of each. The directory "s"
+ * is removed. Returns 0, or 1 once the failure is reported. */
+static int directory_early_in(int fd, const char *dir, int wd)
+{
+    struct want w[] = {{0, IN_ACCESS | IN_ISDIR, "s"},
+                       {0, IN_CLOSE_NOWRITE | IN_ISDIR, "s"},
+                       {0, IN_ACCESS | IN_ISDIR, "s"},
+                       {0, IN_CLOSE_NOWRITE | IN_ISDIR, "s"}};
+    char path[300], buf[512] __attribute__((aligned(8)));
+    int back = open(".", O_RDONLY | O_DIRECTORY), d[2] = {-1, -1}, i;
+
+    snprintf(path, sizeof path, "%s/s", dir);
+    if (back < 0 || mkdir(path, 0755) != 0 || (d[0] = open(path, O_RDONLY | O_DIRECTORY)) < 0 ||
+        chdir(path) != 0 || (d[1] = open(".", O_RDONLY | O_DIRECTORY)) < 0 || fchdir(back) != 0 ||
+        close(back) != 0 || inotify_add_watch(fd, dir, IN_ACCESS | IN_CLOSE) != wd) {
+        return fail(DIRECTORY_EARLY);
+    }
+    for (i = 0; i < 4; i++) {
+        w[i].wd = wd;
+    }
+    for (i = 0; i < 2; i++) {
+        if (syscall(SYS_getdents64, d[i], buf, sizeof buf) < 0 || close(d[i]) != 0) {
+            return fail(DIRECTORY_EARLY);
+        }
+    }
+    return rmdir(path) != 0 ? fail(DIRECTORY_EARLY) : expect(fd, w, COUNT(w), DIRECTORY_EARLY);
+}
+
+/** On the instance `fd`, the file "a" of the directory `dir` is watched and
+ * removed while it is open, and the watch hears of no write to the next file of
+ * that name, which the KRFFS root gives the number of the first. The next file
+ * is left, for `alone` to remove. Returns 0, or 1 once the failure is
+ * reported. */
+static int name_again_in(int fd, const char *dir)
+{
+    char path[300], buf[1024] __attribute__((aligned(8)));
+    uint32_t heard = 0;
+    ssize_t n, i;
+    int f, g;
+
+    snprintf(path, sizeof path, "%s/a", dir);
+    f = open(path, O_CREAT | O_RDWR, 0600);
+    if (f < 0 || inotify_add_watch(fd, path, IN_MODIFY) < 0 || unlink(path) != 0 ||
+        (g = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600)) < 0 || write(g, "x", 1) != 1 ||
+        close(g) != 0) {
+        return fail(NAME_AGAIN);
+    }
+    n = read(fd, buf, sizeof buf);
+    for (i = 0; i < n;) {
+        const struct inotify_event *ev = (const struct inotify_event *)(buf + i);
+
+        heard |= ev->mask;
+        i += (ssize_t)(sizeof *ev + ev->len);
+    }
+    return (heard & IN_MODIFY) || close(f) != 0 ? fail(NAME_AGAIN) : 0;
+}
+
+/** `directory_early_in` on the instance `fd` for "p" and for `HERE`. Returns 0,
+ * or 1 once the failure is reported. */
+static int directory_early(int fd)
+{
+    return directory_early_in(fd, at("p"), 1) || directory_early_in(fd, HERE, 2);
+}
+
+/** `name_again_in` on the instance `fd` for "p" and for `HERE`. Returns 0, or 1
+ * once the failure is reported. */
+static int name_again(int fd)
+{
+    return name_again_in(fd, at("p")) || name_again_in(fd, HERE);
+}
+
+/** On the instance `fd`, the directory `dir`, on whose file system no watch is,
+ * has a file "a" and a directory "s", all three watched, the first as `wd`,
+ * and both are removed while nobody has them open: the watches of each end
+ * before `dir` hears that it is gone. Returns 0, or 1 once the failure is
+ * reported. */
+static int removed_order_in(int fd, const char *dir, int wd)
+{
+    struct want w[] = {{1, IN_ATTRIB, ""},
+                       {1, IN_DELETE_SELF, ""},
+                       {1, IN_IGNORED, ""},
+                       {0, IN_DELETE, "a"},
+                       {2, IN_DELETE_SELF, ""},
+                       {2, IN_IGNORED, ""},
+                       {0, IN_DELETE | IN_ISDIR, "s"}};
+    char file[300], sub[300];
+    int i;
+
+    snprintf(file, sizeof file, "%s/a", dir);
+    snprintf(sub, sizeof sub, "%s/s", dir);
+    if (close(open(file, O_CREAT | O_WRONLY, 0600)) != 0 || mkdir(sub, 0755) != 0 ||
+        inotify_add_watch(fd, dir, IN_ALL_EVENTS) != wd ||
+        inotify_add_watch(fd, file, IN_ALL_EVENTS) != wd + 1 ||
+        inotify_add_watch(fd, sub, IN_ALL_EVENTS) != wd + 2 || unlink(file) != 0 ||
+        rmdir(sub) != 0) {
+        return fail(REMOVED_ORDER);
+    }
+    for (i = 0; i < COUNT(w); i++) {
+        w[i].wd += wd;
+    }
+    return expect(fd, w, COUNT(w), REMOVED_ORDER);
+}
+
+/** `removed_order_in` on the instance `fd` for "p" and for `HERE`. Returns 0,
+ * or 1 once the failure is reported. */
+static int removed_order(int fd)
+{
+    return removed_order_in(fd, at("p"), 1) || removed_order_in(fd, HERE, 4);
+}
+
+/** On the instance `fd`, the watched file "p/a" has the second name "p/b", and
+ * both are removed. While it is open by both, the first close ends its watch,
+ * and "p" alone hears of the other; while it is open by "p/a" alone, the
+ * removal of "p/b" ends it. Returns 0, or 1 once the failure is reported. */
+static int two_names(int fd)
+{
+    static const struct want both[] = {{2, IN_ATTRIB, ""},       {1, IN_DELETE, "a"},
+                                       {2, IN_ATTRIB, ""},       {1, IN_DELETE, "b"},
+                                       {1, IN_CLOSE_WRITE, "b"}, {2, IN_CLOSE_WRITE, ""},
+                                       {2, IN_DELETE_SELF, ""},  {2, IN_IGNORED, ""},
+                                       {1, IN_MODIFY, "a"},      {1, IN_CLOSE_WRITE, "a"}};
+    static const struct want one[] = {
+        {3, IN_ATTRIB, ""},  {1, IN_DELETE, "a"}, {3, IN_ATTRIB, ""},      {3, IN_DELETE_SELF, ""},
+        {3, IN_IGNORED, ""}, {1, IN_DELETE, "b"}, {1, IN_CLOSE_WRITE, "a"}};
+    int f, g;
+
+    f = open(at("p/a"), O_CREAT | O_RDWR, 0600);
+    if (f < 0 || link(at("p/a"), at("p/b")) != 0 || (g = open(at("p/b"), O_RDWR)) < 0 ||
+        inotify_add_watch(fd, at("p"), IN_ALL_EVENTS) != 1 ||
+        inotify_add_watch(fd, at("p/a"), IN_ALL_EVENTS) != 2 || unlink(at("p/a")) != 0 ||
+        unlink(at("p/b")) != 0 || close(g) != 0 || write(f, "x", 1) != 1 || close(f) != 0) {
+        return fail(TWO_NAMES);
+    }
+    if (expect(fd, both, COUNT(both), TWO_NAMES)) {
+        return 1;
+    }
+    if (inotify_add_watch(fd, at("p"), IN_DELETE | IN_CLOSE) != 1 ||
+        (f = open(at("p/a"), O_CREAT | O_RDWR, 0600)) < 0 || link(at("p/a"), at("p/b")) != 0 ||
+        inotify_add_watch(fd, at("p/a"), IN_ALL_EVENTS) != 3 || unlink(at("p/a")) != 0 ||
+        unlink(at("p/b")) != 0 || close(f) != 0) {
+        return fail(TWO_NAMES);
+    }
+    return expect(fd, one, COUNT(one), TWO_NAMES);
+}
+
+/** On the instance `fd`, the FIFO "p/a" is written and read by each of write,
+ * read, writev and readv, has nothing to read, and is sent the file "p/b": its
+ * own watch hears of what was done, and "p" of the read of "p/b" and of the
+ * closes. Returns 0, or 1 once the failure is reported. */
+static int fifo_used(int fd)
+{
+    static const struct want w[] = {
+        {2, IN_MODIFY, ""},         {2, IN_ACCESS, ""},       {2, IN_MODIFY, ""},
+        {2, IN_ACCESS, ""},         {1, IN_ACCESS, "b"},      {2, IN_MODIFY, ""},
+        {1, IN_CLOSE_NOWRITE, "b"}, {1, IN_CLOSE_WRITE, "a"}, {2, IN_CLOSE_WRITE, ""}};
+    char text[4] = "abc";
+    struct iovec v;
+    off_t from = 0;
+    int f, g;
+
+    v.iov_base = text;
+    v.iov_len = 3;
+    if (mkfifo(at("p/a"), 0600) != 0 || (f = open(at("p/a"), O_RDWR | O_NONBLOCK)) < 0 ||
+        (g = open(at("p/b"), O_CREAT | O_WRONLY, 0600)) < 0 || write(g, "xyz", 3) != 3 ||
+        close(g) != 0 || (g = open(at("p/b"), O_RDONLY)) < 0 ||
+        inotify_add_watch(fd, at("p"), IN_ALL_EVENTS) != 1 ||
+        inotify_add_watch(fd, at("p/a"), IN_ALL_EVENTS) != 2 || write(f, text, 3) != 3 ||
+        read(f, text, 3) != 3 || writev(f, &v, 1) != 3 || readv(f, &v, 1) != 3 ||
+        read(f, text, 1) != -1 || errno != EAGAIN || sendfile(f, g, &from, 3) != 3 ||
+        close(g) != 0 || close(f) != 0) {
+        return fail(FIFO_USED);
+    }
+    return expect(fd, w, COUNT(w), FIFO_USED);
+}
+
+/** On the instance `fd`, /dev/zero is written, /dev/full read and then written,
+ * which fails, and a pseudo-terminal's master opened and closed: the devices'
+ * own watches hear of the write and the read, and /dev of neither. Returns 0,
+ * or 1 once the failure is reported. */
+static int device_used(int fd)
+{
+    static const struct want w[] = {{1, IN_OPEN, "zero"},        {2, IN_OPEN, ""},
+                                    {1, IN_OPEN, "full"},        {3, IN_OPEN, ""},
+                                    {2, IN_MODIFY, ""},          {3, IN_ACCESS, ""},
+                                    {1, IN_CLOSE_WRITE, "zero"}, {2, IN_CLOSE_WRITE, ""},
+                                    {1, IN_CLOSE_WRITE, "full"}, {3, IN_CLOSE_WRITE, ""}};
+    char c = 0;
+    int f, g, m;
+
+    if (inotify_add_watch(fd, "/dev", IN_ALL_EVENTS) != 1 ||
+        inotify_add_watch(fd, "/dev/zero", IN_ALL_EVENTS) != 2 ||
+        inotify_add_watch(fd, "/dev/full", IN_ALL_EVENTS) != 3 ||
+        inotify_add_watch(fd, "/dev/ptmx", IN_ALL_EVENTS) != 4 ||
+        (f = open("/dev/zero", O_RDWR)) < 0 || (g = open("/dev/full", O_RDWR)) < 0 ||
+        write(f, &c, 1) != 1 || read(g, &c, 1) != 1 || write(g, &c, 1) != -1 || errno != ENOSPC ||
+        (m = open("/dev/ptmx", O_RDWR | O_NOCTTY)) < 0 || close(m) != 0 || close(f) != 0 ||
+        close(g) != 0) {
+        return fail(DEVICE_USED);
+    }
+    return expect_as(fd, w, COUNT(w), DEVICE_USED, NAMED);
+}
+
+/** Make the file "p/a" and the symbolic link "p/s/k" to it, and watch "p", the
+ * file and "p/s" on the instance `fd` as 1, 2 and 3: the file's descriptor, or
+ * -1 with errno. */
+static int linked(int fd)
+{
+    int f = open(at("p/a"), O_CREAT | O_RDWR, 0600);
+
+    return f >= 0 && mkdir(at("p/s"), 0755) == 0 && symlink("../a", at("p/s/k")) == 0 &&
+                   inotify_add_watch(fd, at("p"), IN_ALL_EVENTS) == 1 &&
+                   inotify_add_watch(fd, at("p/a"), IN_ALL_EVENTS) == 2 &&
+                   inotify_add_watch(fd, at("p/s"), IN_ALL_EVENTS) == 3
+               ? f
+               : -1;
+}
+
+/** On the instance `fd`, the file "p/a" is truncated by its path, by the link
+ * "p/s/k" and by its descriptor's link in /proc: "p" and the file hear of each.
+ * Returns 0, or 1 once the failure is reported. */
+static int cut_by_path(int fd)
+{
+    static const struct want w[] = {{1, IN_MODIFY, "a"}, {2, IN_MODIFY, ""},  {1, IN_MODIFY, "a"},
+                                    {2, IN_MODIFY, ""},  {1, IN_MODIFY, "a"}, {2, IN_MODIFY, ""}};
+    char again[32];
+    int f = linked(fd);
+
+    snprintf(again, sizeof again, "/proc/self/fd/%d", f);
+    if (f < 0 || truncate(at("p/a"), 9) != 0 || truncate(at("p/s/k"), 5) != 0 ||
+        truncate(again, 1) != 0) {
+        return fail(CUT_BY_PATH);
+    }
+    if (expect(fd, w, COUNT(w), CUT_BY_PATH)) {
+        return 1;
+    }
+    return close(f) != 0 ? fail(CUT_BY_PATH) : 0;
+}
+
+/** On the instance `fd`, the mode, the owner, a time and an extended attribute
+ * of the file "p/a" are changed through the link "p/s/k", of which "p" and the
+ * file hear, and the owner of the link itself, of which "p/s" does. Returns 0,
+ * or 1 once the failure is reported. */
+static int changed_by_link(int fd)
+{
+    static const struct want w[] = {{1, IN_ATTRIB, "a"}, {2, IN_ATTRIB, ""},  {1, IN_ATTRIB, "a"},
+                                    {2, IN_ATTRIB, ""},  {1, IN_MODIFY, "a"}, {2, IN_MODIFY, ""},
+                                    {1, IN_ATTRIB, "a"}, {2, IN_ATTRIB, ""},  {3, IN_ATTRIB, "k"}};
+    static const struct timespec written[2] = {{0, UTIME_OMIT}, {1, 0}};
+    int f = linked(fd);
+
+    if (f < 0 || chmod(at("p/s/k"), 0640) != 0 || chown(at("p/s/k"), getuid(), getgid()) != 0 ||
+        utimensat(AT_FDCWD, at("p/s/k"), written, 0) != 0 ||
+        setxattr(at("p/s/k"), "user.a", "1", 1, 0) != 0 ||
+        lchown(at("p/s/k"), getuid(), getgid()) != 0) {
+        return fail(CHANGED_BY_LINK);
+    }
+    if (expect(fd, w, COUNT(w), CHANGED_BY_LINK)) {
+        return 1;
+    }
+    return close(f) != 0 ? fail(CHANGED_BY_LINK) : 0;
+}
+
+/** Copy this program to "p/a" and make "p/b" a script that it runs, with the
+ * argument `run`: 0, or -1 with errno. */
+static int script_made(void)
+{
+    static char buf[65536];
+    char line[300];
+    int from = open("/proc/self/exe", O_RDONLY), to = open(at("p/a"), O_CREAT | O_WRONLY, 0700);
+    int n = snprintf(line, sizeof line, "#!%s run\n", at("p/a"));
+    ssize_t got = -1;
+
+    while (from >= 0 && to >= 0 && (got = read(from, buf, sizeof buf)) > 0) {
+        if (write(to, buf, (size_t)got) != got) {
+            return -1;
+        }
+    }
+    if (got != 0 || close(from) != 0 || close(to) != 0 ||
+        (to = open(at("p/b"), O_CREAT | O_WRONLY, 0700)) < 0) {
+        return -1;
+    }
+    return write(to, line, (size_t)n) == n ? close(to) : -1;
+}
+
+/** What the program does with the argument `run`: tell that it runs, and end
+ * once its input is closed. */
+static int run(void)
+{
+    char c = 0;
+
+    return write(1, &c, 1) == 1 && read(0, &c, 1) == 0 ? 0 : 1;
+}
+
+/** On the instance `fd`, a child runs the script "p/b" by execve and the
+ * program "p/a" with it, which is removed meanwhile: "p" and the program's own
+ * watch hear of its open and reads, "p" of the script's open and close, and
+ * once the child has ended both hear of the program's close, with which its
+ * watch ends. A child whose execve fails ends with the call's errno. Returns 0,
+ * or 1 once the failure is reported. */
+static int program_run(int fd)
+{
+    static const struct want begun[] = {{1, IN_OPEN, "b"},
+                                        {1, IN_OPEN, "a"},
+                                        {2, IN_OPEN, ""},
+                                        {2, IN_ACCESS, ""},
+                                        {1, IN_CLOSE_NOWRITE, "b"}};
+    static const struct want ended[] = {{2, IN_ATTRIB, ""},         {1, IN_DELETE, "a"},
+                                        {1, IN_CLOSE_NOWRITE, "a"}, {2, IN_CLOSE_NOWRITE, ""},
+                                        {2, IN_DELETE_SELF, ""},    {2, IN_IGNORED, ""}};
+    int in[2], out[2], status = 0, ran;
+    pid_t child;
+    char c;
+
+    if (script_made() != 0 || pipe(in) != 0 || pipe(out) != 0 ||
+        inotify_add_watch(fd, at("p"), IN_OPEN | IN_CLOSE | IN_DELETE) != 1 ||
+        inotify_add_watch(fd, at("p/a"), IN_ALL_EVENTS) != 2 || (child = fork()) < 0) {
+        return fail(PROGRAM_RUN);
+    }
+    if (child == 0) {
+        if (close(in[1]) == 0 && dup2(in[0], 0) == 0 && dup2(out[1], 1) == 1) {
+            execl(at("p/b"), "b", (char *)NULL);
+        }
+        _exit(errno);
+    }
+    close(in[0]);
+    close(out[1]);
+    ran = read(out[0], &c, 1) == 1;
+    if (ran) {
+        status = expect(fd, begun, COUNT(begun), PROGRAM_RUN);
+    }
+    if (ran && status == 0 && unlink(at("p/a")) != 0) {
+        status = fail(PROGRAM_RUN);
+    }
+    close(in[1]);
+    close(out[0]);
+    if (waitpid(child, &in[0], 0) != child || (status == 0 && in[0] != 0)) {
+        errno = ran ? errno : WEXITSTATUS(in[0]);
+        return status ? 1 : fail(PROGRAM_RUN);
+    }
+    return status || expect(fd, ended, COUNT(ended), PROGRAM_RUN);
+}
+
+/** Run `row` on an instance of its own with the directories "p" and `HERE` made
+ * for it, and remove what it made. Returns what it does, or 1 once a failure is
+ * reported, as the check `check`. */
+static int alone(int (*row)(int fd), int check)
+{
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    int rc = 1;
+
+    if (fd < 0 || mkdir(at("p"), 0755) != 0 || mkdir(HERE, 0755) != 0) {
+        fail(check);
+    } else {
+        errno = 0; /* the row before removed names that were not there */
+        rc = row(fd);
+    }
+    close(fd);
+    unlink(at("p/a"));
+    unlink(at("p/b"));
+    unlink(HERE "/a");
+    unlink(at("p/s/k"));
+    rmdir(at("p/s"));
+    rmdir(at("p"));
+    rmdir(HERE "/s");
+    rmdir(HERE);
+    return rc;
+}
+
+/** Run each of the rows above. Returns 0, or 1 once a failure is reported. */
+static int ends(void)
+{
+    return alone(read_directory, READ_DIRECTORY) || alone(set_attribute, SET_ATTRIBUTE) ||
+           alone(cut_removed, CUT_REMOVED) || alone(removed_open, REMOVED_OPEN) ||
+           alone(removed_mapped, REMOVED_MAPPED) || alone(replaced_open, REPLACED_OPEN) ||
+           alone(device_early, DEVICE_EARLY) || alone(directory_early, DIRECTORY_EARLY) ||
+           alone(name_again, NAME_AGAIN) || alone(removed_order, REMOVED_ORDER) ||
+           alone(two_names, TWO_NAMES) || alone(fifo_used, FIFO_USED) ||
+           alone(device_used, DEVICE_USED) || alone(cut_by_path, CUT_BY_PATH) ||
+           alone(changed_by_link, CHANGED_BY_LINK) || alone(program_run, PROGRAM_RUN);
+}
+
 int main(int argc, char **argv)
 {
     int fd, wd;
 
+    if (argc > 1 && strcmp(argv[1], "run") == 0) {
+        return run();
+    }
     probe_args(argc, argv);
     report_begin(report_case(environ, "guest.default.inotifymusl"));
     dir_path = probe_arg("dir", dir_path);
@@ -405,6 +1254,9 @@ int main(int argc, char **argv)
     unlink(at("e"));
     unlink(at("f"));
     unlink(at("g"));
+    if (opened() || ends()) {
+        return 1;
+    }
     rmdir(DIR_PATH);
     report_at(CHECKS, NULL);
     printf("INOTIFYMUSL OK\n");
