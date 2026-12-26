@@ -601,13 +601,13 @@ int32_t fuse_backing_read(struct fuse_file *f, void *buf, uint32_t count, uint64
  * kept of the node, cut there at the caller's RLIMIT_FSIZE. The locks are held
  * from before that end is read to after the last element. The bytes go into the
  * pages mappings hold too. `*offset` moves past the bytes written, the size
- * kept grows to it, the attributes expire and the pages the write covers go. On
- * a backing mount with `sync`, or an overlay with its upper layer on one, the
- * write ends with that file's sync. The bytes written, or the backing file's
- * error, -EBUSY for one that a loop device stands on, -EFBIG for an append at
- * the limit, -EPERM for a write in place of a file that is append-only, and
- * -EINTR for a SIGKILL that ended the wait for a lock of a file served by
- * another daemon. May sleep.
+ * kept grows to it, the attributes expire and the pages the write covers go. A
+ * backing mount with `sync` has the call that writes end with the file's sync
+ * (`vfs_write_syncs`), once it holds no lock. The bytes written, or the backing
+ * file's error, -EBUSY for one that a loop device stands on, -EFBIG for an
+ * append at the limit, -EPERM for a write in place of a file that is
+ * append-only, and -EINTR for a SIGKILL that ended the wait for a lock of a
+ * file served by another daemon. May sleep.
  */
 int32_t fuse_backing_write(struct fuse_file *f, const struct kernel_iovec *iov, int count,
                            uint64_t *offset, int append);

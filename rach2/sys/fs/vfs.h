@@ -2720,7 +2720,8 @@ int vfs_data_error(struct vfs_mount *mnt, void *handle);
  * `sync`, and so ends with the file's fdatasync: `mnt`, or for a file of an
  * overlay the mount of the file behind it (`overlay_behind`), on the upper
  * layer, through which Linux's `ovl_write_iter` writes and which syncs by its
- * own mount. In syscall_fs.c. */
+ * own mount, or for a passthrough file of FUSE that of its backing file
+ * (`fuse_backing_behind`). In syscall_fs.c. */
 int vfs_write_syncs(const struct vfs_mount *mnt, void *handle);
 /** The type's getattr, or -EINVAL for a type without one. On a mount whose
  * device has gone, -EIO for any node but the mount's root, which the type

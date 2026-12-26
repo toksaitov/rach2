@@ -9,6 +9,7 @@ struct fd_entry;
 struct fuse_conn;
 struct kernel_iovec;
 struct open_file;
+struct vfs_mount;
 
 /** Register /dev/fuse at boot. */
 int fuse_device_register(void);
@@ -79,5 +80,10 @@ int32_t fuse_device_splice_write(struct fd_entry *in, struct fd_entry *e, uint32
  * other descriptor. The file holds the description while it is open.
  */
 struct open_file *fuse_map_backing(const struct fd_entry *e);
+
+/** For a passthrough file of FUSE, open as `*handle` on `*mnt`, put the mount
+ * and the handle of its backing file there and return 1; 0 for any other file,
+ * with both as they were. The caller holds the file open. */
+int fuse_backing_behind(const struct vfs_mount **mnt, void **handle);
 
 #endif /* _FUSE_DEVICE_H_ */

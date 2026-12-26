@@ -21,6 +21,7 @@
 #include "mouse.h"
 #include "evdev.h"
 #include "proc/process.h"
+#include "proc/refusal.h"
 #include "proc/sched.h"
 #include "proc/tgroup.h"
 #include "proc/ns.h"
@@ -1145,6 +1146,9 @@ int vfs_write_syncs(const struct vfs_mount *mnt, void *handle)
     const struct fd_entry *behind;
 
     while (!(vfs_mount_base(mnt)->flags & VFS_MS_SYNCHRONOUS)) {
+        if (fuse_backing_behind(&mnt, &handle)) {
+            continue;
+        }
         behind = overlay_behind(mnt, handle);
         if (!behind) {
             return 0;
@@ -1156,16 +1160,19 @@ int vfs_write_syncs(const struct vfs_mount *mnt, void *handle)
 }
 
 /** `sync_entry` at the end of a write through `entry` whose bytes are in the
- * file. One that fails takes the mark of a refusal off the call
- * (`call_refused`), which would run again and write them twice. */
+ * file. One that was refused memory waits for reclaim here and is asked again
+ * alone (`refusal_wait`), as Linux's waits in the allocation, and not the
+ * write, which would write them twice. ENOMEM once that wait is over in vain.
+ * The caller holds no lock. May sleep. */
 static long sync_written(fd_entry_t *entry,
                          int (*sync_op)(struct vfs_mount *mnt, void *handle, uint32_t *seen))
 {
-    long rc = sync_entry(entry, sync_op);
+    uint64_t since = 0;
+    long rc;
 
-    if (rc < 0) {
-        current_proc->call_refused = 0;
-    }
+    do {
+        rc = sync_entry(entry, sync_op);
+    } while (rc == -ENOMEM && refusal_wait(&since));
     return rc;
 }
 
@@ -22071,7 +22078,7 @@ out:
             rc = cf.written < most ? core_file_put(&cf, &zero, 1) : -EFBIG;
         }
         if (cf.written > 0 && vfs_write_syncs(cf.ofd->vmnt, cf.ofd->fhandle)) {
-            int32_t synced = (int32_t)sync_entry(entry, vfs_fdatasync);
+            int32_t synced = (int32_t)sync_written(entry, vfs_fdatasync);
 
             rc = rc != 0 ? rc : synced;
         }

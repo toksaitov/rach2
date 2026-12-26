@@ -2456,22 +2456,38 @@ int filemap_sync_file(const struct open_file *ofd)
     return 0;
 }
 
-/* The syncs asked of the model file, and what they answer. */
-static int file_fsyncs, file_fdatasyncs, file_sync_answer;
+/* The syncs asked of the model file, what they answer, how many of them are
+ * refused memory first, and how many turns of reclaim a refused one may have.
+ */
+static int file_fsyncs, file_fdatasyncs, file_sync_answer, file_sync_refusals, reclaim_turns;
 static uint32_t file_synced; /* `file_written` at the last fdatasync */
 
-/** Count an fsync of the model file, whose ENOMEM is a refusal that marks the
- * call. */
+/** The next answer of a sync, whose refusal marks the call. */
+static int sync_answered(void)
+{
+    if (file_sync_refusals == 0) {
+        return file_sync_answer;
+    }
+    file_sync_refusals--;
+    current_proc->call_refused = 1;
+    return -ENOMEM;
+}
+
+/** The wait of a refused call: `reclaim_turns` find something. */
+int mem_call_wait(uint64_t *since)
+{
+    (void)since;
+    return reclaim_turns > 0 && reclaim_turns-- > 0;
+}
+
+/** Count an fsync of the model file. */
 int vfs_fsync(struct vfs_mount *mnt, void *handle, uint32_t *seen)
 {
     (void)mnt;
     (void)handle;
     (void)seen;
     file_fsyncs++;
-    if (file_sync_answer == -ENOMEM) {
-        current_proc->call_refused = 1;
-    }
-    return file_sync_answer;
+    return sync_answered();
 }
 
 /** Count an fdatasync of the model file. */
@@ -2482,7 +2498,7 @@ int vfs_fdatasync(struct vfs_mount *mnt, void *handle, uint32_t *seen)
     (void)seen;
     file_fdatasyncs++;
     file_synced = file_written;
-    return file_sync_answer;
+    return sync_answered();
 }
 
 /** The cache drop of an O_DIRECT write, which no row opens. */
@@ -3261,6 +3277,14 @@ struct fd_entry *model_behind(const struct vfs_mount *mnt, void *handle)
     return mnt == &mount ? behind : NULL;
 }
 
+/** No file of the model passes through to another. */
+int fuse_backing_behind(const struct vfs_mount **mnt, void **handle)
+{
+    (void)mnt;
+    (void)handle;
+    return 0;
+}
+
 /** Whether the end of a write of 8 bytes, on a mount with `flags` through a
  * description with `status`, answers `want` after `fsyncs` and `fdatasyncs`. */
 static int write_ends(uint32_t flags, uint32_t status, long want, int fsyncs, int fdatasyncs)
@@ -3311,10 +3335,15 @@ static void write_synced_rows(void)
     file_sync_answer = -EIO;
     check(write_ends(VFS_MS_SYNCHRONOUS, 0, -EIO, 0, 1),
           "a sync that fails is the answer of the write on a mount with sync");
-    file_sync_answer = -ENOMEM;
-    check(write_ends(0, OFD_SYNC, -ENOMEM, 1, 0) && current_proc->call_refused == 0,
-          "a write whose sync was refused memory is not run again");
     file_sync_answer = 0;
+    file_sync_refusals = 2;
+    reclaim_turns = 5;
+    check(write_ends(0, OFD_SYNC, 8, 3, 0) && current_proc->call_refused == 0 && reclaim_turns == 3,
+          "a sync refused memory is asked again alone, and the write answers its count");
+    file_sync_refusals = 3;
+    reclaim_turns = 2;
+    check(write_ends(0, OFD_DSYNC, -ENOMEM, 0, 3) && current_proc->call_refused == 0,
+          "a wait that ends in vain is ENOMEM, and the write is not run again");
 }
 
 /** fsync and fdatasync of a raw disk node have the disk flush its cache, once

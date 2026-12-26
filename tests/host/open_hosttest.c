@@ -239,6 +239,14 @@ static struct vm_file *filemap_anon_shared(void);
 static void filemap_shmem_cut(struct shmem *sh, uint32_t first);
 #include "syscall_fs.c"
 
+/** No file of the model passes through to another. */
+int fuse_backing_behind(const struct vfs_mount **mnt, void **handle)
+{
+    (void)mnt;
+    (void)handle;
+    return 0;
+}
+
 /** No row advises a read: nothing to queue. */
 void filecache_willneed(struct open_file *ofd, uint64_t offset, uint64_t len)
 {

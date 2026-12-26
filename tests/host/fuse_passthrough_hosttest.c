@@ -540,17 +540,6 @@ int vfs_write_data(struct vfs_mount *mnt, void *handle, uint64_t from, uint64_t 
     return sync_noted('w');
 }
 
-/* The backing file is an overlay's, whose upper layer is on a mount with
- * `sync`. */
-static int upper_syncs;
-
-/** Whether a write to the file ends with its fdatasync. */
-int vfs_write_syncs(const struct vfs_mount *mnt, void *handle)
-{
-    CHECK(handle == &opened, "the mounts are asked by the file's own open");
-    return (mnt->flags & VFS_MS_SYNCHRONOUS) != 0 || upper_syncs;
-}
-
 /** No write-back has failed. */
 void vfs_wb_err_sample(struct vfs_mount *mnt, uint32_t *of_file, uint32_t *of_fs)
 {
@@ -881,6 +870,8 @@ static void read_row(void)
  * write on a mount with `sync`. */
 static void sync_row(void)
 {
+    const struct vfs_mount *behind = &passing;
+    void *handle = &file;
     uint64_t at = 0;
 
     CHECK(begin(100, 2u) == 0, "a file opened to write");
@@ -888,18 +879,14 @@ static void sync_row(void)
           "a sync writes the pages of the mappings and then the file");
     CHECK(fuse_backing_sync(&file, 1) == 0 && k_bytes_same(syncs, "pspd", 5),
           "or the file's data alone");
-    CHECK(write_user(10, &at, 0) == 10 && synced == 4, "a write syncs nothing");
     disk.flags = VFS_MS_SYNCHRONOUS;
-    CHECK(write_user(10, &at, 0) == 10 && k_bytes_same(syncs, "pspdpd", 7),
-          "but on a mount with sync");
+    CHECK(write_user(10, &at, 0) == 10 && synced == 4,
+          "a write syncs nothing under its locks, on a mount with sync either");
     disk.flags = 0;
-    upper_syncs = 1;
-    CHECK(write_user(10, &at, 0) == 10 && k_bytes_same(syncs, "pspdpdpd", 9),
-          "or to an overlay whose upper layer is on one");
-    upper_syncs = 0;
-    disk.flags = VFS_MS_SYNCHRONOUS;
-    sync_error = -EIO;
-    CHECK(write_user(10, &at, 0) == -EIO && at == 40, "whose failure is the write's");
+    CHECK(fuse_backing_behind(&behind, &handle) == 1 && behind == &disk && handle == &opened,
+          "the end of the write asks the backing file's mount and syncs by its open");
+    CHECK(fuse_backing_behind(&behind, &handle) == 0 && behind == &disk && handle == &opened,
+          "and a file of another type is its own");
     end();
     (void)begin(100, 2u);
     own_error = -ENOSPC;

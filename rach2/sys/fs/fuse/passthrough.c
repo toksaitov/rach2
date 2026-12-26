@@ -404,6 +404,19 @@ void fuse_file_io_release(struct fuse_file *f)
     backing_leave(n, b);
 }
 
+int fuse_backing_behind(const struct vfs_mount **mnt, void **handle)
+{
+    const struct fuse_file *f = *handle;
+
+    if (!f || !fuse_mount_is(vfs_mount_base(*mnt)) || f->node->type != FUSE_MODE_REG ||
+        !f->backing) {
+        return 0;
+    }
+    *mnt = f->backing->ofd->vmnt;
+    *handle = f->backing_handle;
+    return 1;
+}
+
 struct open_file *fuse_map_backing(const fd_entry_t *e)
 {
     const struct fuse_file *f;
@@ -697,7 +710,7 @@ int32_t fuse_backing_write(struct fuse_file *f, const struct kernel_iovec *iov, 
     struct vfs_ref file;
     uint32_t bytes = 0;
     int32_t rc;
-    int depth, i, synced = 0;
+    int depth, i;
 
     for (i = 0; i < count; i++) {
         bytes += (uint32_t)iov[i].iov_len;
@@ -728,8 +741,5 @@ int32_t fuse_backing_write(struct fuse_file *f, const struct kernel_iovec *iov, 
         n->attr.size = *offset;
     }
     fuse_attr_changed(n);
-    if (vfs_write_syncs(file.mnt, f->backing_handle)) {
-        synced = fuse_backing_sync(f, 1);
-    }
-    return synced != 0 ? synced : rc;
+    return rc;
 }
