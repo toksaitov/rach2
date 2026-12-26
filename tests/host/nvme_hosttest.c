@@ -1003,6 +1003,16 @@ void block_request_complete(struct block_request *request, uint32_t generation, 
     }
 }
 
+/** Tell a view of the disk's restarts, here of the disk itself, as block.c
+ *  does. */
+int block_restart_told(block_device_t *device)
+{
+    int told = device->restarts_told != device->restarts;
+
+    device->restarts_told = device->restarts;
+    return told ? -EIO : 0;
+}
+
 /* The disk registrations, and what the last one gave: its transport,
    location and size, and the model string of its IDENTIFY words. */
 static unsigned registered;
@@ -1862,9 +1872,10 @@ static void row_late_at_once(void)
     model_reset();
     m.drop_io = 1;
     dev = late_begin(1, 60);
+    dev->unflushed = 1;
     csts |= 2u;
-    CHECK("a failed controller is reset after one period",
-          period(dev, 1, 30) == 1 && disables == 1 &&
+    CHECK("a failed controller is reset after one period, its cache taken for lost",
+          period(dev, 1, 30) == 1 && disables == 1 && dev->restarts == 1 && !dev->unflushed &&
               was_logged("recovery: the controller reported a fatal status"));
     m.drop_io = 0;
     (void)run_timer(10);
@@ -1881,6 +1892,39 @@ static void row_late_at_once(void)
           nvme_ctrls[0].dead && all_done(1, -EIO) &&
               was_logged("recovery: the controller does not answer; resetting") &&
               was_logged("recovery: failed: the controller does not answer"));
+}
+
+/** The controller starts again by itself, disabled and with its cache lost: the
+ * flush in flight is sent again and answered, and the writes it was for are
+ * reported lost, once. */
+static void row_restarted(void)
+{
+    block_device_t *dev;
+    int pass;
+
+    for (pass = 0; pass < 2; pass++) {
+        model_reset();
+        dev = late_begin(0, 0);
+        make_requests(1, 70, 1, pass ? BLOCK_REQ_NOFLUSH : 0);
+        (void)dev->submit(dev, &reqs[0]);
+        handler(0);
+        m.drop_n = 1;
+        make_requests(1, 0, 1, 0);
+        (void)dev->flush(dev, &reqs[0]);
+        cc = csts = 0;
+        q[0].live = q[1].live = 0;
+        CHECK("a controller that started again is reset after one period",
+              period(dev, 1, 30) == 1 && was_logged("the controller started again by itself"));
+        (void)run_timer(10);
+        handler(0);
+        CHECK("and the flush is sent again and answered",
+              ndone == 2 && done[1].status == 0 && !dev->unflushed);
+        CHECK("the writes in its cache are lost, when there were any",
+              (int)dev->restarts == pass &&
+                  was_logged("namespace 1: the writes in the disk's cache may be lost") == pass);
+        CHECK("which the next flush by polling says, once",
+              dev->flush_now(dev) == (pass ? -EIO : 0) && dev->flush_now(dev) == 0);
+    }
 }
 
 /** The steps of a reset: a controller on its way up is let finish before it is
@@ -2083,6 +2127,7 @@ int main(void)
     row_late_after_polled();
     row_late_no_reset();
     row_late_at_once();
+    row_restarted();
     row_reset_steps();
     row_scan();
     row_identify_timeout();

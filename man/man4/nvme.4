@@ -88,6 +88,12 @@ or it has failed, started again by itself or gone from the bus.
 Its queues are created again, and every command it held is sent once more; one
 that a second reset takes back fails with
 .Er EIO .
+.It Ql nvme: N: namespace M: the writes in the disk's cache may be lost
+The controller failed or started again by itself after it had answered writes
+that no flush had put on the medium.
+The next flush of each file system on the namespace fails with
+.Er EIO ,
+once.
 .It Ql nvme: N: recovery: the controller answers again
 The reset is over.
 .It Ql nvme: N: recovery: failed: reason; the controller is out of use

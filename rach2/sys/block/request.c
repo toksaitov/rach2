@@ -1220,6 +1220,24 @@ static void journal_asked(block_device_t *device, uint64_t lba, uint64_t count)
 #endif
 }
 
+/**
+ * What a write of `req_flags` that `device` has answered owes for the writes
+ * before it. One without `BLOCK_REQ_NOFLUSH` puts them on the medium too, so on
+ * a disk that lost some from its cache it ends with `-EIO`, once for each view
+ * (`block_restart_told`), as the flush it stands for does. A disk with no
+ * `flush` answers no request before it is on the medium.
+ */
+static int writes_lost(block_device_t *device, uint32_t req_flags)
+{
+    const block_device_t *disk = block_submitter(device);
+
+    if ((req_flags & (BLOCK_REQ_NOFLUSH | BLOCK_REQ_VOLATILE)) || !disk || !disk->flush ||
+        !(disk->flags & BLOCK_WRITE_THROUGH)) {
+        return 0;
+    }
+    return block_restart_told(device);
+}
+
 int block_request_flags(block_device_t *device, int write, uint64_t lba, uint32_t count,
                         void *buffer, uint32_t req_flags)
 {
@@ -1237,6 +1255,9 @@ int block_request_flags(block_device_t *device, int write, uint64_t lba, uint32_
     count_in_flight(device, disk, 1);
     rc = transfer(device, write, lba, count, buffer, req_flags);
     count_in_flight(device, disk, -1);
+    if (rc == 0 && write) {
+        rc = writes_lost(device, req_flags);
+    }
     if (rc == 0) {
         uint32_t us = timer_now_us() - start;
 
@@ -1678,7 +1699,7 @@ int block_writes_end(struct block_writes *set, int wait, int *status)
     block_device_t *device = set->device, *disk = block_physical(device);
     int place = writes_answered(set);
     struct block_request *r;
-    uint32_t flags, us;
+    uint32_t flags, us, req_flags;
 
     if (place < 0 && wait && set->n > 0) {
         int io = psi_io_enter();
@@ -1700,6 +1721,7 @@ int block_writes_end(struct block_writes *set, int wait, int *status)
     r->waiter = NULL;
     us = timer_now_us() - r->taken_us;
     *status = r->state == BLOCK_REQ_DONE ? r->status : -EIO;
+    req_flags = r->flags;
     if (r->state == BLOCK_REQ_QUARANTINED) {
         release_total++;
         release_tick = req_ticks;
@@ -1712,6 +1734,9 @@ int block_writes_end(struct block_writes *set, int wait, int *status)
     req_let_go(r, 1);
     pool_unlock(flags);
     pool_wake();
+    if (*status == 0) {
+        *status = writes_lost(device, req_flags);
+    }
     return place;
 }
 
@@ -1926,11 +1951,17 @@ static int flush_device(block_device_t *device)
 
 int block_flush(block_device_t *device)
 {
-    device = block_submitter(device);
-    if (!device || block_flush_skips(device)) {
-        return 0; /* nothing of its own to flush, or nothing unflushed */
+    block_device_t *disk = block_submitter(device);
+    int rc = 0, told;
+
+    if (!disk || !disk->flush) {
+        return 0; /* nothing of its own to flush */
     }
-    return flush_device(device);
+    if (!block_flush_skips(disk)) {
+        rc = flush_device(disk);
+    }
+    told = block_restart_told(device); /* after it, for a restart in the flush */
+    return rc != 0 ? rc : told;
 }
 
 /**

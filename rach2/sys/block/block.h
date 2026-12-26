@@ -320,9 +320,9 @@ uint32_t block_flags(block_device_t *device);
  * Tell whoever writes through `device`, a disk or a partition view of one, of
  * the disk's restarts (`restarts`): `-EIO` when there was one since this was
  * last asked of `device`, and 0 otherwise. The driver's own error reaches one
- * caller, and the disk may have two file systems on it: each view's next flush
- * fails once by this, as each file open in Linux is told once of a write-back
- * that failed (lib/errseq.c).
+ * caller, and the disk may have two file systems on it: each view's next flush,
+ * or write that stands for one, fails once by this, as each file open in Linux
+ * is told once of a write-back that failed (lib/errseq.c).
  */
 int block_restart_told(block_device_t *device);
 
@@ -706,7 +706,9 @@ void block_settle(block_device_t *device, uint64_t lba, uint64_t count);
  * only. The flush goes to the device a partition view stands on. A device
  * with no `flush` has nothing of its own to flush, and a write-through disk
  * with no write answered unflushed has nothing to put out; either answers 0
- * at once. A stick's flush is `SYNCHRONIZE CACHE` and a disk's `FLUSH CACHE
+ * at once. After a restart in which the disk lost writes it had answered, the
+ * first flush through each view of it ends with `-EIO` (`block_restart_told`).
+ * A stick's flush is `SYNCHRONIZE CACHE` and a disk's `FLUSH CACHE
  * EXT`; the mounts call this after the buffer cache has written back, at an
  * unmount, a sync and an fsync, because a volume whole on the wire is not
  * yet whole on the medium, and the cache calls it at the end of a sync that

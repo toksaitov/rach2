@@ -1597,6 +1597,26 @@ static void nvme_give_up(struct nvme_ctrl *c, const char *why)
     nvme_start_next(c);
 }
 
+/** `c` failed as a whole, or started again by itself, and may have lost what
+ * was in its cache: count that for whoever wrote it (`restarts` in block.h),
+ * since the flush that is sent again would answer for writes that are gone.
+ * `sq_lock` is held. */
+static void nvme_cache_lost(struct nvme_ctrl *c)
+{
+    int i;
+
+    for (i = 0; i < c->nns; i++) {
+        struct nvme_ns *ns = &c->ns[i];
+
+        if (ns->dev.unflushed) {
+            ns->dev.unflushed = 0;
+            ns->dev.restarts++;
+            klog(KLOG_ERR, "nvme", "%d: namespace %d: the writes in the disk's cache may be lost",
+                 c->number, (int)ns->nsid);
+        }
+    }
+}
+
 static void nvme_reset_run(void);
 static struct svc_timer nvme_reset_timer = SVC_TIMER_INIT(nvme_reset_run);
 
@@ -1621,6 +1641,9 @@ static void nvme_reset_begin(struct nvme_ctrl *c, const char *why)
     uint64_t now = rtc_ticks_now();
 
     klog(KLOG_WARN, "nvme", "%d: recovery: %s; resetting the controller", c->number, why);
+    if (!(control & NVME_CC_EN) || (csts & NVME_CSTS_CFS)) {
+        nvme_cache_lost(c);
+    }
     if (!c->silent) {
         c->silent = 1;
         c->silent_at = now;
@@ -2003,10 +2026,15 @@ static int nvme_write_cached(block_device_t *device, uint64_t lba, uint32_t coun
     return rc;
 }
 
-/** The device's `flush_now`: a Flush by polling (`nvme_flush_polled`). */
+/** The device's `flush_now`: a Flush by polling (`nvme_flush_polled`), and
+ * `-EIO` too when writes were lost from the disk's cache since the last
+ * (`block_restart_told`). */
 static int nvme_flush_now(block_device_t *device)
 {
-    return nvme_flush_polled((struct nvme_ns *)device->drvdata);
+    int rc = nvme_flush_polled((struct nvme_ns *)device->drvdata);
+    int told = block_restart_told(device);
+
+    return rc != 0 ? rc : told;
 }
 
 /** Flush the disk's cache by polling, clearing the unflushed mark as a
