@@ -591,7 +591,6 @@ Memory and FUSE:
 
 * On a FUSE mount whose program gives a new file the number of one that was removed and is still open, the two share their locks of `flock` and `fcntl`, which are found by the number (`fd_lock_key`), where Linux keeps them apart. The installed system has it.
 * `sync_file_range` on a FUSE mount has the program that serves it sync the file (`FUSE_FSYNC`), where Linux sends that program the bytes alone. The installed system has it.
-* A write to a file in memory for which the kernel has no memory left gets `ENOSPC`, and a store into its mapping `SIGBUS`, where Linux gives `ENOMEM` and waits. The installed system has it.
 * On i686 the kernel's heap has 256 MiB of addresses whatever the memory, so a request for a small kernel object can be refused with memory free, where Linux's i386 kernel has up to 896 MiB for the same. Another place for the heap needs another layout of i686's addresses. The installed system is x86-64 and has the whole fault that is in the table below.
 * The rule that ends a program once swap is nearly full, at 90% of its slots, takes the free count under a watermark in the same second as the sign that memory is short, where `systemd-oomd`, whose limit it follows, asks for 90% of the memory used as well. The installed system has it.
 
@@ -800,7 +799,7 @@ The review did not find these three, which came up while the milestone's systems
 | The eject button of the file manager unmounted a USB disk and then showed an error | The disk is flushed and the button succeeds | `7bdf536e32` |
 | A USB stick that was pulled without an eject did not open when it was plugged in again | The desktop finds the old mount and takes it away, and the stick opens | `60562e6a5e` |
 
-Nor did it find these twenty, which were repaired on 26 December:
+Nor did it find these twenty-four, which were repaired on 26 December:
 
 | What could go wrong | What holds now | Commits |
 |---|---|---|
@@ -824,6 +823,10 @@ Nor did it find these twenty, which were repaired on 26 December:
 | The installer said that it erases everything on the disk, but a data partition of an earlier installation stayed there with its files, for whoever got the computer next | The installer names such a partition before it writes and says when it keeps it, and its page says how to clear a disk before it is given away | `40a239945a` |
 | A new installation on a machine that had lost its power could ask whether to make a new file system over `/data`, though only its journal had to be replayed. A yes took every file on it | The installer replays the journal and mends the volume before it looks, and keeps the files | `40a239945a` |
 | `/data` could fill up with no word on the desktop until a program failed to save a file | A notice comes when 1 GiB is left, and another at 64 MiB | `6711486955` |
+| When memory was short, a program that wrote a file in memory, as in `/dev/shm`, was told that the disk is full, though swap could have made room | The write waits until there is room, as on Linux, and a program is ended only when nothing else gives any | `e0efd4de34` |
+| Such a write by a service or a container at its memory limit failed in the same way, while most of what it held was pages of files that can be read again | Those pages are given back first | `e0efd4de34` |
+| With `vm.overcommit_memory` at 2, a program that stored into a mapped file in memory stood without end once the limit was reached | It gets `SIGBUS`, as on Linux | `4ad61e7dca` |
+| For want of memory a new name in `/dev/shm`, or in another file system in memory, could be refused as on a full disk | The program is told that memory is short. A new file whose own record finds no room is still refused as on a full disk, as on Linux | `184b6e1350` |
 
 One stays as it is, since Linux does the same harm there and only a person's own command reaches it: who runs `e2fsck` on the file of an ext2 image while the image is mounted to read, and then makes that mount writable, has older blocks written over the repair. The Readme of ext2 says so since `6398e2d8e3`.
 
