@@ -26,18 +26,6 @@ void psi_memstall_limit_leave(unsigned long *pflags)
     (void)pflags;
 }
 
-/** Mark a sleep inside a memory stall: nothing counted. */
-int psi_memsleep_enter(void)
-{
-    return 0;
-}
-
-/** End a sleep inside a memory stall. */
-void psi_memsleep_leave(int token)
-{
-    (void)token;
-}
-
 /** Mark a wait for a disk: nothing counted. */
 int psi_io_enter(void)
 {

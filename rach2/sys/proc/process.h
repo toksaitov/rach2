@@ -558,7 +558,7 @@ struct process {
     /* What the thread stalls on now, for pressure stall information
      * (mm/psi.h): PSI_TF_MEM while it reclaims or reads back its working
      * set, PSI_TF_IO while it waits for a disk. The thread changes it, and
-     * a wake or a switch its PSI_TF_WOKEN, under psi.c's lock. */
+     * a wake or a switch its PSI_TF_READY, under psi.c's lock. */
     uint32_t psi_flags;
     /* Its place among the threads that PSI_TF_MEM or PSI_TF_IO marks, for the
      * samples of the groups, under psi.c's lock. A thread ends outside every
