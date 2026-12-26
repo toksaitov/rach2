@@ -566,7 +566,7 @@ The end owed the fix-up of 23 and 24 December a review, and this was it. Its eig
 
 ### What stays
 
-No finding stays open. What was known before the review is in [its brief](review-brief.md#what-is-known-and-stays). These came up beside the findings. What of them is a fault of a file system or touches the safety of data is repaired before the release, from #7104 on, and its line leaves the list with its repair. By reading, one of the others goes further than an error or a wait: the flush of a disk that started again by itself is answered as done, as on Linux. None of the rest loses data without an error, stops the system or opens a hole. Most are a difference from Linux. A line says whether the installed system, `c6294dd20f`, has it.
+No finding stays open. What was known before the review is in [its brief](review-brief.md#what-is-known-and-stays). These came up beside the findings. What of them is a fault of a file system or touches the safety of data is repaired before the release, from #7104 on, and its line leaves the list with its repair. By reading, one of the others goes further than an error or a wait: the flush of a SATA disk that started again by itself is answered as done, as on Linux. None of the rest loses data without an error, stops the system or opens a hole. Most are a difference from Linux. A line says whether the installed system, `c6294dd20f`, has it.
 
 Files and volumes:
 
@@ -576,17 +576,15 @@ Files and volumes:
 
 Disks:
 
-* A command that an NVMe disk never answers is given up after two minutes, but the controller is not reset for it, as Linux does after 30 s. That reset is of the whole controller, with every disk on it. The place of such a write takes no other until the disk has answered, or was reset. The program hears of the error. The installed system has it.
 * One error in passing, of the SATA link or of a stick's transfer, fails the request, where Linux tries again. For a stick that is on purpose: the lost answer may have said that the card was changed. The program hears of the error. The installed system has it.
 * A SATA port whose command engine does not stop holds the machine for up to three seconds at each error, and for up to fourteen when a queued command failed and each step after it finds the engine running, where Linux sleeps meanwhile. The installed system stops for good there.
 * A SATA disk that is away after a reset has its link reset no second time where the driver polls: at a start before the interrupts are on, on a controller with no interrupt for the driver, and with `rach2.ahcipoll`. Each command waits for the disk and then fails. The program hears of the error. The installed system never resets the link there.
 * A write that waited more than half a minute behind others, and whose command a SATA disk then loses, is given up on after its two minutes, just before the reset that would send it again. The program hears of the error. The installed system has the whole fault that is in the table below.
 * A SATA disk that needs more than 29 seconds to come back from a reset of its link has the link reset again then, which begins its start anew, and is given up at the third such reset, where Linux gives its last try 35 seconds. The program hears of the error. The installed system gives such a disk up after five seconds.
 * A SATA disk that fails its queued commands just as it takes one more has its link reset before the log of the failure is asked for. When it then needs some seconds to come back, the machine stands for up to seven, once, and the commands under way fail, where Linux sends them again. The program hears of the error. The installed system stands for up to ten there.
-* The flush of a disk on the old ATA driver that started again by itself in the middle of it is answered as done, though what was in the disk's cache is gone. Linux sends the flush again, which then succeeds, and tells nothing either. The installed system has it.
+* What a SATA disk had in its cache when its power dipped for a moment is gone, and the next flush is answered as done. Linux tells nothing either. Found by reading, and written on #7187, which has the driver. The installed system has it.
 * After a stick's reset the controller's data toggle is not reset with the stick's, so one more request can fail. A repair needs a new command to the controller and a real stick to prove it. The program hears of the error. The installed system has it.
 * A stick whose status counts bytes of a read or a write as not moved, though all were, has that request failed. Linux learns from the answers to `INQUIRY` and `READ CAPACITY` that such a stick counts wrongly, and goes by what moved. The program hears of the error. The installed system has it.
-* A dead disk with data still to write holds up a restart for some minutes in the unmount. The installed system has it.
 
 The boot menu:
 
@@ -686,6 +684,10 @@ Files and disks:
 | A `sync` could be answered as good though a disk on the old ATA driver had failed to write out its cache | The failure reaches the `sync` | `28aeccbff8` |
 | A write to a disk on the old ATA driver that was gone, or a read of its last sector, could be answered as done | Only a disk that says it is ready has ended a command well | `bc67585646`, `b15a702160`, `45ca11c178` |
 | A write to a disk on the old ATA driver that started again by itself in the middle of it, as after a dip of its power, could be answered as done | The controller must say too that the disk has ended the transfer, or the write fails | `477f036417`, `3aec13c8f7`, `ca726983d1` |
+| What was just saved could be gone though its `fsync` had been answered, when a disk on the old ATA driver started again by itself before or in the flush of its cache | The disk's registers tell of the start, and the next `fsync` fails, once for each volume on the disk | `a4c155cce2` |
+| An NVMe disk that lost a single command took no more writes at that place until the next start, and one that had failed or started again by itself answered nothing more, though the disk was sound, and its volume became read-only | The controller is reset once a command has had no answer for a minute, and at once when it has failed, and what was under way runs again. When it may have lost what was in its cache, the next `fsync` fails, once for each volume | `1046dda2b5`, `362b2610a9` |
+| With a dead disk on NVMe or the old ATA driver under a KRFFS root, a restart waited half a minute for each piece that was still to write | The disk is given up after one minute on the old ATA driver and after two at most on NVMe, and the restart goes on | `95c5a3d1a0`, `1046dda2b5` |
+| A virtual machine could be switched off in the middle of taking a disk out of use on another processor, with the disk still able to reach the memory | The power off waits until the disk is out of use, and after five seconds takes it out of use itself | `2070ec8e1d` |
 | On an old computer whose disk moves its data through the processor, a sector could be moved before the disk was ready for it | The disk has its time after each sector | `477f036417` |
 | A write that a disk on the old ATA driver had done could be answered as failed, when a program's read of a bad place on the same disk failed in the same moment, and the volume became read-only | Each command is judged by its own end | `4952dea807` |
 | The first `fsync` on a USB stick that has no cache, and counts the bytes of short answers wrongly, failed, and its volume became read-only | The stick's reason counts by the length it gives itself, as on Linux | `5de6772912` |
