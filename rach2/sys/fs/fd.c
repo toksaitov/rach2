@@ -750,10 +750,6 @@ void fd_ofd_unref(struct open_file *ofd)
             if ((ofd->watch_flags & OFD_WATCH_OPEN) && inotify_desc_wanted(ofd, close_event(ofd))) {
                 inotify_desc(ofd, close_event(ofd));
             }
-            vfs_name_put(ofd->name);
-            ofd->name = NULL;
-            vfs_name_put(ofd->place);
-            ofd->place = NULL;
             fd_opened_drop(ofd);
             fown_put(ofd->owner);
             ofd->owner = NULL;
@@ -791,6 +787,13 @@ void fd_ofd_unref(struct open_file *ofd)
                 ofd->synth_node = NULL;
                 vfs_desc_close(ref.mnt, ref.node, NULL);
             }
+            /* After the file, as Linux's `__dentry_kill` lets go of the parent
+             * last, so that the watches of a removed file end before those of
+             * its removed directory. */
+            vfs_name_put(ofd->name);
+            ofd->name = NULL;
+            vfs_name_put(ofd->place);
+            ofd->place = NULL;
             if (ofd->tree) {
                 vfs_tree_closed(ofd->tree);
                 ofd->tree = NULL;

@@ -563,10 +563,8 @@ static int node_drop(struct tmpfs_node *n)
  * way every leaf (`shmem_free_yielding`): no mapping reaches them, since a
  * mapping holds its file. May sleep, and may run under the locks of other
  * nodes; a caller that changes two names puts the node they leave once both
- * are in place, since that may take long. The watches a freed node still has
- * end, those of a watch added while its last name went, on the mount `mnt`,
- * NULL for a caller that takes a name away, which tells them itself
- * (`vfs_unlink`).
+ * are in place, since that may take long. The watches of a freed node end, on
+ * the mount `mnt`, NULL at an unmount, which has ended them.
  */
 static void node_put(struct vfs_mount *mnt, struct tmpfs_node *n)
 {
@@ -1496,7 +1494,7 @@ static int tmpfs_unlink(struct vfs_mount *mnt, void *dir, const char *name)
     if (is_dir(e->node)) {
         return -EISDIR;
     }
-    node_put(NULL, remove_entry(d, e, 0));
+    node_put(mnt, remove_entry(d, e, 0));
     return 0;
 }
 
@@ -1555,7 +1553,7 @@ static int tmpfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
     if (full) {
         return -ENOTEMPTY;
     }
-    node_put(NULL, n);
+    node_put(mnt, n);
     return 0;
 }
 
@@ -1640,7 +1638,7 @@ static int tmpfs_rename(struct vfs_mount *mnt, void *olddir, const char *oldname
     struct tmpfs_node *replaced;
     int rc = move_name(mnt, olddir, oldname, newdir, newname, &replaced);
 
-    node_put(NULL, replaced);
+    node_put(mnt, replaced);
     return rc;
 }
 
@@ -1759,7 +1757,7 @@ static int tmpfs_rename_flags(struct vfs_mount *mnt, void *olddir, const char *o
         return rc;
     }
     link_entry(od, e, w, 0);
-    node_put(NULL, replaced);
+    node_put(mnt, replaced);
     return 0;
 }
 

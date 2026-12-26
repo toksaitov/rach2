@@ -511,6 +511,9 @@ static int node_unlinks(struct ex_mount *em, int is_dir, uint32_t dir_cluster, u
         file_renumbered(em, dir_cluster, index, dir_cluster, gone);
     }
     spin_unlock_irqrestore(&em->lock, flags);
+    if (!n) {
+        inotify_gone(em->mnt, fat_inode(is_dir, first, dir_cluster, is_dir ? index : gone));
+    }
     return n != 0;
 }
 
@@ -557,8 +560,8 @@ static int node_leaves(struct ex_mount *em, struct ex_node *n)
 /**
  * The `put` of `vfs_ops`: drop a hold on `node`, and free it with the last,
  * giving back the hold a removed directory has on its parent, which may be the
- * last of that one too. The watches added since the removal end then, before
- * the clusters, the first of which is a directory's number, can be another's.
+ * last of that one too. The watches of an unlinked node end then, before the
+ * clusters, the first of which is a directory's number, can be another's.
  *
  * An unlinked node's clusters are freed at its last put, under the mount's
  * namespace lock. Its set went at the unlink, so a crash before this leaves

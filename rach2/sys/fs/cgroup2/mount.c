@@ -508,7 +508,7 @@ static int cg2_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_
     return rc;
 }
 
-/** Notify watchers on the group's removed control files. */
+/** Notify the watchers of a removed group's directory and control files. */
 static void files_gone(struct cgroup *group);
 
 /** Remove an empty named child and retire its control files. */
@@ -675,18 +675,20 @@ static void population_changed(struct cgroup *group)
     vfs_type_visit(&cg2_type, ino_changed, &ino);
 }
 
-/** Discard the watches on one mount of the control files of the group `arg`. */
+/** End the watches on one mount of the directory and the control files of the
+ * group `arg`. */
 static void files_gone_from(struct vfs_mount *mnt, void *arg)
 {
     const struct cgroup_controller *c;
-    unsigned int file = 1;
+    unsigned int file = 0;
 
     for (; file < CG2_CONTROLLER_FILE || controller_file(file - CG2_CONTROLLER_FILE, &c); file++) {
         inotify_gone(mnt, node_ino(arg, file));
     }
 }
 
-/** Discard watches on control files that disappeared with their group. */
+/** End the watches of a removed group. An open descriptor of it does not delay
+ * that, since the group may outlive the mount. */
 static void files_gone(struct cgroup *group)
 {
     vfs_type_visit(&cg2_type, files_gone_from, group);

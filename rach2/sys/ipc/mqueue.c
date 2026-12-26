@@ -41,6 +41,7 @@
 #include "../fs/permission.h"
 #include "../fs/vfs.h"
 #include "../fs/walkseq.h"
+#include "../io/inotify.h"
 #include "../io/poll.h"
 #include "../mm/kheap.h"
 #include "../mm/usercopy.h"
@@ -1658,7 +1659,9 @@ static int mq_unlink_allowed(const struct mq_root *r, struct mqueue *q)
     return 0;
 }
 
-/** Remove a name after the root's search, write and sticky checks. */
+/** Remove a name after the root's search, write and sticky checks. The watches
+ * of the queue's file hear of it and end here, though a descriptor may hold the
+ * queue, since that outlives the mount that a watch is kept by. */
 static int mqfs_unlink(struct vfs_mount *mnt, void *dir, const char *name)
 {
     struct mqueue *q;
@@ -1679,6 +1682,8 @@ static int mqfs_unlink(struct vfs_mount *mnt, void *dir, const char *name)
     rc = mq_unlink_allowed(r, q);
     if (rc == 0) {
         mq_unname(q);
+        inotify_file(mnt, q->ino, IN_ATTRIB);
+        inotify_gone(mnt, q->ino);
     }
     mq_put(q);
     return rc;

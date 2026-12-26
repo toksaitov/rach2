@@ -653,7 +653,7 @@ static int remove_entry(struct vfs_mount *mnt, void *parent, const char *name, i
         ovl_upper_hold(fs, n, &victim); /* an open may have copied it up until now */
         rc = remove_name(fs, dir, name, n, directory);
         if (!rc) {
-            ovl_forget(n);
+            ovl_forget(n, directory || st.nlink <= 1);
         }
         up_write(&fs->tree);
         ovl_put_real(victim.mnt, victim.node);
@@ -808,6 +808,7 @@ static int move_node(struct vfs_mount *mnt, const struct ovl_rename *r)
 {
     struct ovl_fs *fs = mnt->priv;
     struct vfs_ref node, to, from, old;
+    struct vfs_stat was;
     int rc = ovl_copy_up(mnt, r->node, &node);
 
     if (rc) {
@@ -821,10 +822,13 @@ static int move_node(struct vfs_mount *mnt, const struct ovl_rename *r)
     ovl_upper_hold(fs, r->node->parent, &from);
     down_write(&fs->tree);
     ovl_upper_hold(fs, r->old, &old);
+    if (!r->old || mnt->type->ops->getattr(mnt, r->old, &was) != 0) {
+        was.nlink = 0;
+    }
     rc = move_upper(fs, r);
     if (!rc) {
         if (r->old) {
-            ovl_forget(r->old);
+            ovl_forget(r->old, r->directory || was.nlink <= 1);
         }
         ovl_node_move(r->node, r->to, r->name);
     }

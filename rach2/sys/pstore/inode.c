@@ -8,6 +8,7 @@
 #include "../fs/synthfs.h"
 #include "../fs/sysfs.h"
 #include "../fs/vfs.h"
+#include "../io/inotify.h"
 #include "../klog.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
@@ -218,13 +219,14 @@ static int ps_hold_unless_gone(struct vfs_mount *mnt, void *node)
     return f == &root || ref_get_live(&f->refs);
 }
 
-/** The `put` of pstore: an unlinked file goes with its last hold. */
+/** The `put` of pstore: an unlinked file goes with its last hold, and its
+ * watches. */
 static void ps_put(struct vfs_mount *mnt, void *node)
 {
     struct pstore_file *f = node_of(node);
 
-    (void)mnt;
     if (f != &root && ref_put(&f->refs)) {
+        inotify_gone(mnt, f->ino);
         call_rcu(&f->rcu, file_free);
     }
 }

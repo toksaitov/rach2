@@ -348,8 +348,9 @@ static int deliver(struct watch *w, uint32_t mask, uint32_t cookie, const char *
     return 0;
 }
 
-/** Tell the watches of the file `ino` of `mnt` of `mask`. Under
- * `watch_lock`. */
+/** Tell the watches of the file `ino` of `mnt` of `mask`, with IN_ISDIR for a
+ * directory's but in IN_MOVE_SELF, which Linux gives no such bit
+ * (`inotify_handle_inode_event`). Under `watch_lock`. */
 static void file_told(struct vfs_mount *mnt, uint64_t ino, uint32_t mask)
 {
     const struct vfs_mount *base = vfs_mount_base(mnt);
@@ -358,7 +359,7 @@ static void file_told(struct vfs_mount *mnt, uint64_t ino, uint32_t mask)
     for (w = by_file[file_slot(base, ino)]; w; w = next) {
         next = w->fnext;
         if (w->mnt == base && w->ino == ino) {
-            (void)deliver(w, mask | (w->isdir ? IN_ISDIR : 0u), 0, NULL);
+            (void)deliver(w, mask | (w->isdir && !(mask & IN_MOVE_SELF) ? IN_ISDIR : 0u), 0, NULL);
         }
     }
 }
@@ -493,6 +494,12 @@ static struct vfs_mount *desc_mount(const struct open_file *ofd)
     return ofd->vmnt ? ofd->vmnt : ofd->dev_mnt ? ofd->dev_mnt : ofd->synth_mnt;
 }
 
+/** The node on `desc_mount`. */
+static void *desc_node(const struct open_file *ofd)
+{
+    return ofd->vmnt ? ofd->vnode : ofd->dev_mnt ? ofd->dev_node : ofd->synth_node;
+}
+
 /** The record of the entry `ofd` was opened by, which follows its renames, or
  * NULL for none. */
 static struct vfs_name *desc_name(const struct open_file *ofd)
@@ -502,14 +509,15 @@ static struct vfs_name *desc_name(const struct open_file *ofd)
 
 /** What the watches of the directory that the file of `ofd`, on `mnt`, is in
  * now may ask for: every event while the directory's number is not known. A
- * directory without a record is looked for at each event. Takes no lock. */
+ * directory and a device without a record are looked for at each event. Takes
+ * no lock. */
 static uint32_t dir_wants(const struct open_file *ofd, const struct vfs_mount *mnt)
 {
     const struct vfs_name *name = desc_name(ofd);
     uint32_t fold;
 
     if (!name) {
-        return (ofd->watch_flags & OFD_WATCH_DIR) ? IN_ALL_EVENTS : 0u;
+        return !ofd->vmnt || (ofd->watch_flags & OFD_WATCH_DIR) ? IN_ALL_EVENTS : 0u;
     }
     if (!vfs_name_dir_fold(name, mnt, &fold)) {
         return 0;
@@ -538,14 +546,13 @@ int inotify_desc_wanted(const struct open_file *ofd, uint32_t mask)
 struct vfs_mount *inotify_desc_file(const struct open_file *ofd, uint64_t *ino)
 {
     struct vfs_mount *mnt = desc_mount(ofd);
-    void *node = ofd->dev_mnt ? ofd->dev_node : ofd->synth_node;
     struct vfs_stat st;
 
     if (ofd->vmnt) {
         *ino = desc_ino(ofd);
         return ofd->vmnt;
     }
-    if (!inotify_mount_watched(mnt) || vfs_getattr(mnt, node, &st) != 0 ||
+    if (!inotify_mount_watched(mnt) || vfs_getattr(mnt, desc_node(ofd), &st) != 0 ||
         ((st.mode & S_IFMT) != S_IFCHR && (st.mode & S_IFMT) != S_IFBLK)) {
         return NULL;
     }
@@ -565,16 +572,15 @@ void inotify_desc_dir(struct open_file *ofd, uint32_t mask)
         return;
     }
     rc = name ? vfs_name_entry(name, mnt, &dir_ino, leaf)
-              : vfs_dir_entry(mnt, ofd->vnode, &dir_ino, leaf);
+              : vfs_dir_entry(mnt, desc_node(ofd), &dir_ino, leaf);
     if (rc == 0) {
         inotify_child(mnt, dir_ino, leaf,
                       mask | ((ofd->watch_flags & OFD_WATCH_DIR) ? IN_ISDIR : 0u), 0);
     }
 }
 
-void inotify_desc(struct open_file *ofd, uint32_t mask)
+void inotify_desc_change(struct open_file *ofd, uint32_t mask)
 {
-    const struct vfs_name *name;
     struct vfs_mount *mnt;
     uint64_t ino;
     uint32_t seen;
@@ -582,10 +588,7 @@ void inotify_desc(struct open_file *ofd, uint32_t mask)
     if (!ofd || !inotify_watches) {
         return;
     }
-    name = desc_name(ofd);
-    if (name && vfs_name_deleted(name)) {
-        mask |= IN_EXCL_UNLINK;
-    }
+    inotify_desc_dir(ofd, mask);
     do {
         seen = inotify_renumbers();
         mnt = inotify_desc_file(ofd, &ino);
@@ -593,19 +596,30 @@ void inotify_desc(struct open_file *ofd, uint32_t mask)
             return;
         }
     } while (!file_told_since(mnt, ino, mask, seen));
-    inotify_desc_dir(ofd, mask);
 }
 
+void inotify_desc(struct open_file *ofd, uint32_t mask)
+{
+    const struct vfs_name *name = ofd ? desc_name(ofd) : NULL;
+
+    inotify_desc_change(ofd, mask | (name && vfs_name_deleted(name) ? IN_EXCL_UNLINK : 0u));
+}
+
+/** The count of the mount's watches is read first, since every end of a removed
+ * file comes here. */
 void inotify_gone(struct vfs_mount *mnt, uint64_t ino)
 {
     const struct vfs_mount *base = vfs_mount_base(mnt);
     struct watch *w, *next;
-    uint32_t flags = spin_lock_irqsave(&watch_lock);
+    uint32_t flags;
 
+    if (!inotify_mount_watched(base)) {
+        return;
+    }
+    flags = spin_lock_irqsave(&watch_lock);
     for (w = by_file[file_slot(base, ino)]; w; w = next) {
         next = w->fnext;
-        if (w->mnt == base && w->ino == ino &&
-            !deliver(w, IN_DELETE_SELF | (w->isdir ? IN_ISDIR : 0u), 0, NULL)) {
+        if (w->mnt == base && w->ino == ino && !deliver(w, IN_DELETE_SELF, 0, NULL)) {
             drop(w);
         }
     }

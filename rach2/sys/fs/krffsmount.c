@@ -17,6 +17,7 @@
 #include "../lib/rcu.h"
 #include "../lib/refcount.h"
 #include "../mm/kheap.h"
+#include "../io/inotify.h"
 #include "../mm/pagecache.h"
 #include "../block/block.h"
 #include "bcache.h"
@@ -407,8 +408,32 @@ static void kv_halted(krffs_mount_t *fs)
     vfs_mount_halted(vol->mnt);
 }
 
+/** The number of the node at `at` of `vol`, whose header is `head`, as
+ * `kv_getattr` says. */
+static uint64_t node_number(const struct krffs_volume *vol, const krffs_node_t *head, uint64_t at)
+{
+    return is_boot_root(vol) ? krffs_node_ino(head) : at + 1;
+}
+
+/** Tell inotify that the name of the file at `at` of `vol`, whose header is
+ * `head`, goes: its links change, and its watches end when nobody holds it
+ * (`held` 0). On the boot root they end either way, since the next file of the
+ * name has its number (`krffs_node_ino`). Under `ring` held alone. */
+static void name_goes(struct krffs_volume *vol, const krffs_node_t *head, uint64_t at, int held)
+{
+    uint64_t ino = node_number(vol, head, at);
+
+    if ((!held || is_boot_root(vol)) && inotify_mount_watched(vol->mnt)) {
+        inotify_file(vol->mnt, ino, IN_ATTRIB);
+        inotify_gone(vol->mnt, ino);
+    }
+}
+
 /** The volume's `on_move`: the node at `from` is at `to` now, or was cut, and
- * its record says so before its old room can be another's (`kv_read`). */
+ * its record says so before its old room can be another's (`kv_read`). On a
+ * volume inotify hears that its number, the place, is another
+ * (`inotify_renumber`). Under `ring` held alone, which `kv_getattr` shares to
+ * read the place. */
 static void kv_moved(krffs_mount_t *fs, uint64_t from, uint64_t to)
 {
     struct krffs_volume *vol = fs->owner;
@@ -420,6 +445,9 @@ static void kv_moved(krffs_mount_t *fs, uint64_t from, uint64_t to)
         n->changes++;
     }
     spin_unlock_irqrestore(&vol->lock, flags);
+    if (from != to && !is_boot_root(vol)) {
+        inotify_renumber(vol->mnt, from + 1, to + 1, 0);
+    }
 }
 
 /** The volume's `ring`: take the lock of the headers alone, or give it back. */
@@ -477,7 +505,9 @@ static int kv_put_unless_last(struct vfs_mount *mnt, void *node)
  * writable. On a read-only mount the node stays, without a name, for a later
  * repair (`krffs_repair_at` or `fsck.krffs`). Takes the namespace lock to
  * free the node, so the caller does not have `ring`. Nothing finds the node by
- * then, with no name and no record, and nothing moves it.
+ * then, with no name and no record, and nothing moves it. The watches of a node
+ * without a name end before its place, the number on a volume, can be
+ * another's; on the boot root they have ended (`name_goes`).
  */
 static void kv_put(struct vfs_mount *mnt, void *node)
 {
@@ -487,6 +517,9 @@ static void kv_put(struct vfs_mount *mnt, void *node)
     (void)mnt;
     if (ref_put_unless_last(&n->refs) || !inode_leaves(vol, n)) {
         return;
+    }
+    if (n->nameless && !is_boot_root(vol)) {
+        inotify_gone(vol->mnt, n->offset + 1);
     }
     if (n->nameless && vol->writable && !(vol->mnt->flags & VFS_MS_RDONLY)) {
         vfs_ns_lock(vol->mnt);
@@ -672,7 +705,7 @@ static int kv_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
     st->nlink = !root && KRFFS_IS_DIR(head.mode) ? 2 : 1;
     st->uid = head.uid;
     st->gid = head.gid;
-    st->ino = root ? krffs_node_ino(&head) : at + 1;
+    st->ino = node_number(n->vol, &head, at);
     st->size = head.data_size;
     st->atime_sec = head.access_time.seconds;
     st->atime_nsec = head.access_time.nanoseconds;
@@ -1230,6 +1263,7 @@ static int unlink_in(struct krffs_inode *d, const char *name, struct krffs_inode
     }
     *held = inode_find(vol, at);
     krffs_stamp_parent(vol->fs, at);
+    name_goes(vol, &head, at, *held != NULL);
     if (!*held) {
         return krffs_remove_at(vol->fs, at) == 0 ? 0 : -EIO;
     }
@@ -1320,6 +1354,7 @@ static int rmdir_in(struct vfs_mount *mnt, struct krffs_inode *d, const char *na
     if (*held) {
         inode_goes(*held);
     }
+    inotify_gone(mnt, node_number(vol, &head, at));
     return 0;
 }
 
@@ -1362,13 +1397,33 @@ struct held_node {
 };
 
 /** Whether somebody holds the node at `offset`, for `krffs_rename_err`, with
- * its record held in `arg` when somebody does. */
+ * its record held in `arg` when somebody does. Nothing refuses the rename any
+ * more, so that inotify hears of the replaced file here (`name_goes`). */
 static int kv_held(void *arg, uint64_t offset)
 {
     struct held_node *h = arg;
+    krffs_node_t head;
 
     h->n = inode_find(h->vol, offset);
+    if (krffs_head(h->vol->fs, offset, &head) == 0) {
+        name_goes(h->vol, &head, offset, h->n != NULL);
+    }
     return h->n != NULL;
+}
+
+/** Tell inotify that the file of the boot root `vol` that had the number `was`
+ * is `name` in `d` now, which gives it another (`krffs_node_ino`). Under `ring`
+ * held alone. */
+static void root_renumbered(struct krffs_volume *vol, uint64_t was, const struct krffs_inode *d,
+                            const char *name)
+{
+    krffs_node_t head;
+    int rc;
+    uint64_t at = krffs_child_at_err(vol->fs, d->offset, name, &rc);
+
+    if (at != KRFFS_NO_NODE && krffs_head(vol->fs, at, &head) == 0) {
+        inotify_renumber(vol->mnt, was, krffs_node_ino(&head), 0);
+    }
 }
 
 /** `kv_rename` from `od` to `nd`, under `ring` held alone, with `*held` as in
@@ -1384,6 +1439,7 @@ static int rename_in(struct krffs_inode *od, const char *oldname, struct krffs_i
     uint64_t orphaned;
     uint64_t src;
     uint64_t dst;
+    uint64_t was;
     int rc = join(od, oldname, from, sizeof(from));
 
     if (rc == 0) {
@@ -1402,6 +1458,7 @@ static int rename_in(struct krffs_inode *od, const char *oldname, struct krffs_i
     if (KRFFS_IS_DIR(head.mode)) {
         return -EPERM;
     }
+    was = node_number(vol, &head, src);
     dst = krffs_child_at_err(vol->fs, nd->offset, newname, &rc);
     if (dst == KRFFS_NO_NODE && rc == -EIO) {
         return rc;
@@ -1420,6 +1477,9 @@ static int rename_in(struct krffs_inode *od, const char *oldname, struct krffs_i
     *held = to_go.n;
     if (orphaned != KRFFS_NO_NODE) {
         inode_unnamed(to_go.n);
+    }
+    if (rc == 0 && is_boot_root(vol) && inotify_mount_watched(vol->mnt)) {
+        root_renumbered(vol, was, nd, newname);
     }
     return rc == 0 ? 0 : -EIO;
 }

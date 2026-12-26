@@ -5,6 +5,7 @@
 
 #include "../ext2.h"
 #include "../walkseq.h"
+#include "../../io/inotify.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../lib/refcount.h"
@@ -118,10 +119,21 @@ static void name_free(struct ovl_node *n, char *name)
     }
 }
 
-/** Give back a hold on `n`. The last takes the name out of the table, puts the
- * backing nodes and gives back the hold on the parent, which may be the last of
- * that one too. */
-static void drop(struct ovl_node *n)
+/** End the watches on `mnt` of the file of `n`, whose last hold has gone. */
+static void watches_end(struct vfs_mount *mnt, struct ovl_node *n)
+{
+    struct vfs_stat st;
+
+    if (inotify_mount_watched(mnt) && mnt->type->ops->getattr(mnt, n, &st) == 0) {
+        inotify_gone(mnt, st.ino);
+    }
+}
+
+/** Give back a hold on `n`, a node of the mount `mnt`, which may be NULL for a
+ * directory with a name. The last ends the watches of a removed file, takes the
+ * name out of the table, puts the backing nodes and gives back the hold on the
+ * parent, which may be the last of that one too. */
+static void drop(struct vfs_mount *mnt, struct ovl_node *n)
 {
     while (n && ref_put(&n->refs)) {
         struct ovl_fs *fs = n->fs;
@@ -131,6 +143,9 @@ static void drop(struct ovl_node *n)
 
         name_out(n);
         spin_unlock_irqrestore(&fs->lock, flags);
+        if (n->ended && mnt) {
+            watches_end(mnt, n);
+        }
         name_free(n, n->name);
         for (i = 0; i < fs->layers; i++) {
             if (n->real[i] && closes(fs, i)) {
@@ -214,11 +229,12 @@ struct ovl_node *ovl_node_add(struct ovl_node *node)
     return n;
 }
 
-void ovl_forget(struct ovl_node *node)
+void ovl_forget(struct ovl_node *node, int last)
 {
     uint32_t flags = spin_lock_irqsave(&node->fs->lock);
 
     name_out(node);
+    node->ended = last;
     spin_unlock_irqrestore(&node->fs->lock, flags);
 }
 
@@ -242,7 +258,7 @@ void ovl_node_move(struct ovl_node *node, struct ovl_node *dir, char *name)
     }
     spin_unlock_irqrestore(&fs->lock, flags);
     name_free(node, was);
-    drop(old);
+    drop(NULL, old);
 }
 
 void ovl_hold(struct vfs_mount *mnt, void *node)
@@ -260,8 +276,7 @@ static int ovl_hold_unless_gone(struct vfs_mount *mnt, void *node)
 
 void ovl_put(struct vfs_mount *mnt, void *node)
 {
-    (void)mnt;
-    drop(node);
+    drop(mnt, node);
 }
 
 /** The `put_unless_last` of the overlay: 1 with one hold fewer, or 0 with

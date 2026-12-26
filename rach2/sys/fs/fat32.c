@@ -440,9 +440,9 @@ static void file_renumbered(struct fat_mount *fm, uint32_t dir_cluster, uint32_t
  * node unlinked, whose last put frees the chain, and with a directory's parent
  * `up` held by it; or 0, for the caller to free the chain. A file takes another
  * `index`, since its inode number would else be that of the next file with the
- * entry, and its watches go with it, also with no node, so that they hear
- * nothing of that file. Under `names`, which keeps a lookup from making the
- * node anew. */
+ * entry, and its watches go with it, so that they hear nothing of that file.
+ * Watches with no node end here, before the chain can be another's. Under
+ * `names`, which keeps a lookup from making the node anew. */
 static int node_unlinks(struct fat_mount *fm, int is_dir, uint32_t dir_cluster, uint32_t index,
                         uint32_t first, struct fat_node *up)
 {
@@ -464,6 +464,9 @@ static int node_unlinks(struct fat_mount *fm, int is_dir, uint32_t dir_cluster, 
         file_renumbered(fm, dir_cluster, index, dir_cluster, gone, 0);
     }
     spin_unlock_irqrestore(&fm->lock, flags);
+    if (!n) {
+        inotify_gone(fm->mnt, fat_inode(is_dir, first, dir_cluster, is_dir ? index : gone));
+    }
     return n != 0;
 }
 
@@ -509,8 +512,8 @@ static int free_chain(struct fat_mount *fm, uint32_t first);
  * The `put` operation: drop a reference, and at the last one free the
  * node, with its chain when it is unlinked, and give back the hold a removed
  * directory has on its parent, which may be the last of that one too. The
- * watches added since the removal end then, before the chain, whose first
- * cluster is a directory's number, can be another's.
+ * watches of an unlinked node end then, before the chain, whose first cluster
+ * is a directory's number, can be another's.
  *
  * The entry of an unlinked file went at the unlink, so a crash before the
  * chain is freed here leaks its clusters. Takes the mount's namespace lock

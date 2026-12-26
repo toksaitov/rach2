@@ -1567,9 +1567,12 @@ struct vfs_mount *vfs_root_mount(void);
  * lock. */
 void vfs_root_forget_names(void);
 
-/** Whether the inode number of a file of `m` is its place in a directory,
- * which a rename and a removal change: on FAT32 and exFAT, whose drivers tell
- * inotify of each change (`inotify_renumber`). A directory's number stays. */
+/** Whether the inode number of a file of `m` changes while the file is there,
+ * of which its driver tells inotify each time (`inotify_renumber`): on FAT32
+ * and exFAT it is the file's place in a directory, which a rename and a removal
+ * change, on a KRFFS volume the node's place, which a write that grows the file
+ * changes too, and on the boot root it is made from the directory and the name,
+ * which a rename changes. A directory's number stays but on a KRFFS volume. */
 int vfs_numbers_move(const struct vfs_mount *m);
 
 /** Add `delta` to the count of inotify watches on the base mount `m`
@@ -2866,19 +2869,20 @@ int vfs_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t cap);
 /**
  * The directory the directory `node` of `mnt`, which the caller holds, is in,
  * its inode number into `*dir_ino`, and the name it has there, into `leaf` of
- * VFS_NAME_MAX + 1 bytes, as the name cache has them (`dcache_parent_of`), or
- * the type's own tree on a tmpfs, as Linux reads a dentry's `d_parent` and
- * `d_name`: 0; 1 for a directory that is in none, the root of the file system
- * or a removed one of a tmpfs; or -1 when the cache has no such name, on a type
- * that keeps none there among others. May sleep.
+ * VFS_NAME_MAX + 1 bytes, as Linux reads a dentry's `d_parent` and `d_name`: as
+ * the name cache has them (`dcache_parent_of`), or the type itself, on a tmpfs
+ * and for a name that the cache does not have. For a device of /dev or of a
+ * devpts, by the name it was found by, which no rename changes there. 0; 1 for
+ * a directory that is in none, the root of the file system or a removed one; or
+ * -1 when the name cannot be had. May sleep.
  */
-int vfs_dir_entry(struct vfs_mount *mnt, const void *node, uint64_t *dir_ino, char *leaf);
+int vfs_dir_entry(struct vfs_mount *mnt, void *node, uint64_t *dir_ino, char *leaf);
 
 /** A record (name.h) of the entry `vfs_dir_entry` finds, into `*out`: 0; what
  * that answers; -EAGAIN beside a change of the entry, of which the record might
  * not be told as it should; or -1 without memory. NULL in `*out` but for 0. May
  * sleep. */
-int vfs_dir_name(struct vfs_mount *mnt, const void *node, struct vfs_name **out);
+int vfs_dir_name(struct vfs_mount *mnt, void *node, struct vfs_name **out);
 
 /**
  * The path of the caller's root from the root of the mount table, into `out` of

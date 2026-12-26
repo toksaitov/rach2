@@ -2,6 +2,7 @@
 
 #include "fusefs.h"
 
+#include "../../io/inotify.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../lib/rcu.h"
@@ -136,11 +137,15 @@ static void gone_free(struct fuse_gone **at)
 }
 
 /** End the node `n`, whose last hold has gone, under the lock: its parent,
- * whose hold is the caller's from here, or NULL. */
+ * whose hold is the caller's from here, or NULL. The watches of a file with no
+ * name left end, unless its number is another file's by now. */
 static struct fuse_node *node_end(struct fuse_node *n)
 {
     struct fuse_node *parent = n->parent;
 
+    if (n->removed && !n->stale && n->fs->mnt) {
+        inotify_gone(n->fs->mnt, n->attr.ino);
+    }
     attrs_end(n);
     *n->link = n->next;
     if (n->next) {
@@ -235,7 +240,7 @@ static void kept_end(struct fuse_node *n)
 void fuse_name_gone(struct fuse_node *n)
 {
     if (n->attr.nlink) {
-        n->attr.nlink--;
+        n->attr.nlink = n->type == FUSE_MODE_DIR ? 0 : n->attr.nlink - 1;
     }
     if (!n->attr.nlink) {
         n->removed = 1;
@@ -1299,15 +1304,16 @@ static int files_held(const struct fuse_fs *fs)
 }
 
 /** `named`, and by a LOOKUP for a name the cache lacks while the mount holds a
- * file it may be of (`files_held`), so that a file removed while it is open is
- * known for one when it closes (`fuse_name_gone`). */
+ * file it may be of (`files_held`) or has a watch, so that a file removed while
+ * it is open is known for one when it closes (`fuse_name_gone`). */
 static struct fuse_node *named_or_asked(struct vfs_mount *mnt, struct fuse_node *dir,
                                         const char *name)
 {
     struct fuse_node *n = named(dir, name);
     void *asked = NULL;
 
-    if (!n && files_held(dir->fs) && fuse_lookup(mnt, dir, name, &asked) == 0) {
+    if (!n && (files_held(dir->fs) || inotify_mount_watched(mnt)) &&
+        fuse_lookup(mnt, dir, name, &asked) == 0) {
         n = asked;
     }
     return n;
@@ -1363,6 +1369,9 @@ static int remove_name(struct vfs_mount *mnt, struct fuse_node *dir, const char 
             fuse_hold(mnt, n);
             fuse_names_drop_dir(n);
             set_parent(mnt, n, NULL, NULL);
+            if (n != victim) {
+                fuse_name_gone(n);
+            }
             fuse_put(mnt, n);
         }
     }
@@ -1545,6 +1554,9 @@ int fuse_rename_flags(struct vfs_mount *mnt, void *old, const char *from, void *
         rename_paths(d, from, target, to, replaced, flags);
     }
     rename_end(&files, d, from, target, to, rc);
+    if (replaced && replaced != files.over && !replaced->parent) {
+        fuse_name_gone(replaced);
+    }
     fuse_put(mnt, replaced);
     named_changed(mnt, files.moved);
     named_changed(mnt, files.over);

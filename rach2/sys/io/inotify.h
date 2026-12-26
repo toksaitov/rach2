@@ -72,14 +72,14 @@ int inotify_mount_watched(const struct vfs_mount *mnt);
 
 /**
  * Whether a watch may want one of the events `mask` of the description `ofd`
- * (`inotify_desc`): 0 when none asks for it of the file, nor of the
- * directory it is in, as Linux's `__fsnotify_parent` and `fsnotify`
- * read the inode's `i_fsnotify_mask` before any lock (fs/notify/fsnotify.c).
- * Takes no lock and does not sleep. A device's answer is whether its
- * node's file system is watched at all. The answer 1 may be for another
- * file's watch, whose slot of the table the file shares, and is given while the
- * directory's number is not known, for the first event after a rename to
- * another directory among others.
+ * (`inotify_desc`): 0 when none asks for it of the file, nor of the directory
+ * it is in, as Linux's `__fsnotify_parent` and `fsnotify` read the inode's
+ * `i_fsnotify_mask` before any lock (fs/notify/fsnotify.c). Takes no lock and
+ * does not sleep, but to read a number that may have changed
+ * (`vfs_numbers_move`). A device's answer is whether its node's file system is
+ * watched at all. The answer 1 may be for another file's watch, whose slot of
+ * the table the file shares, and is given while the directory's number is not
+ * known, for the first event after a rename to another directory among others.
  */
 int inotify_desc_wanted(const struct open_file *ofd, uint32_t mask);
 
@@ -92,7 +92,7 @@ extern int inotify_max_user_watches;
 extern int inotify_max_queued_events;
 
 /** An event of the file `ino` of `mnt` itself, to its own watches: IN_ISDIR
- * is added for a watch of a directory. */
+ * is added for a watch of a directory, but to IN_MOVE_SELF. */
 void inotify_file(struct vfs_mount *mnt, uint64_t ino, uint32_t mask);
 
 /** `inotify_file` for the file `node` of `mnt`, which the caller holds, by the
@@ -128,12 +128,19 @@ void inotify_child(struct vfs_mount *mnt, uint64_t dir_ino, const char *name, ui
  */
 struct vfs_mount *inotify_desc_file(const struct open_file *ofd, uint64_t *ino);
 
-/** An event of an open file or device (`inotify_desc_file`): to its own
- * watches and to its directory's (`inotify_desc_dir`), but not to those with
- * IN_EXCL_UNLINK once the name it was opened by is gone; nothing while there is
- * no watch, or for a description of anything else. The caller holds no lock of
- * the file. May sleep. */
+/** An event of an open file or device (`inotify_desc_file`): to its
+ * directory's watches (`inotify_desc_dir`) and then to its own, but not to
+ * those with IN_EXCL_UNLINK once the name it was opened by is gone; nothing
+ * while there is no watch, or for a description of anything else. The caller
+ * holds no lock of the file. May sleep. */
 void inotify_desc(struct open_file *ofd, uint32_t mask);
+
+/** `inotify_desc` for a change that Linux makes by `notify_change`, that of the
+ * size by ftruncate(2) or O_TRUNC: the watches with IN_EXCL_UNLINK hear of it
+ * after the name is gone too, since `fsnotify_change` gives the entry and no
+ * path (include/linux/fsnotify.h in 6.18), of which alone `fsnotify` asks
+ * whether it is unlinked. */
+void inotify_desc_change(struct open_file *ofd, uint32_t mask);
 
 /**
  * An event of the file of `ofd` to the watches of the directory it is in alone:
@@ -141,16 +148,21 @@ void inotify_desc(struct open_file *ofd, uint32_t mask);
  * taken the entry since, and under its name there, as Linux's
  * `__fsnotify_parent` asks the opened dentry at that moment
  * (fs/notify/fsnotify.c in 6.18). An entry that was removed or replaced has the
- * directory and the name it had last. A directory opened while no watch was on
- * its file system is told of where the name cache finds it (`vfs_dir_entry`).
+ * directory and the name it had last. A directory or a device in /dev opened
+ * while no watch was on its file system is told of where that has it now
+ * (`vfs_dir_entry`).
  * A change of attributes is told by this alone, since `vfs_setattr` told the
  * file's own watches, and also to the watches with IN_EXCL_UNLINK, as on Linux.
  * The caller holds no lock of the file. May sleep.
  */
 void inotify_desc_dir(struct open_file *ofd, uint32_t mask);
 
-/** The file `ino` of `mnt` has no name left: IN_DELETE_SELF to its watches,
- * then IN_IGNORED, and the watches go. */
+/** The file `ino` of `mnt` has ended, with no name and no holder left:
+ * IN_DELETE_SELF to its watches, then IN_IGNORED, and the watches go. A type
+ * whose names are removed calls it at the last put of a removed file, before
+ * the number can be another's, or at the removal where a removed file does not
+ * keep its number or its mount: the KRFFS boot root, mqueue and cgroup2.
+ * Nothing while no watch is on the file system. */
 void inotify_gone(struct vfs_mount *mnt, uint64_t ino);
 
 /** `mnt` is being unmounted: IN_UNMOUNT, with IN_ISDIR for a directory, and
