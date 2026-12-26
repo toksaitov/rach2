@@ -963,6 +963,9 @@ receive fails with
 as Linux's does when its buffer is full, unless it set
 .Dv NETLINK_NO_ENOBUFS ;
 the receives after it go on with what is queued.
+A notification for which no memory is free reaches the socket later, in its
+order, as soon as there is some; after four seconds with none the socket has
+missed it in the same way.
 Generic netlink also takes
 .Dv NETLINK_CAP_ACK
 and

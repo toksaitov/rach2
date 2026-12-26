@@ -204,7 +204,7 @@ struct nl_dest {
  * in it, and a datagram to a port to that socket, as udevd passes uevents
  * on to libudev's monitors: `len`, -EPERM for a sender without the
  * privilege, -ECONNREFUSED for a port no socket has, -EMSGSIZE past
- * NL_DGRAM_MAX bytes, or -ENOMEM. */
+ * NL_DGRAM_MAX bytes, or -ENOMEM, when no socket has got it. */
 int32_t netlink_send_to(struct socket *sock, const uint8_t *buf, uint32_t len,
                         const struct nl_dest *dst);
 
@@ -277,8 +277,9 @@ int netlink_genl_unicast(uint32_t portid, const uint8_t *data, unsigned len);
 int netlink_proto_reply(struct socket *sock, uint32_t portid, const uint8_t *data, unsigned len);
 /** Queue `data` on every socket of `protocol` in the first namespace that
  * has joined `group`; a socket whose queue is full misses it and its next
- * receive fails with ENOBUFS, unless it set NETLINK_NO_ENOBUFS. Returns 0,
- * -EMSGSIZE, or -ENOBUFS when one missed it. Takes net_lock. */
+ * receive fails with ENOBUFS, unless it set NETLINK_NO_ENOBUFS, and one for
+ * which no memory is free gets it late, within four seconds, or misses it too.
+ * Returns 0, -EMSGSIZE, or -ENOBUFS when one missed it. Takes net_lock. */
 int netlink_proto_multicast(int protocol, uint32_t group, const uint8_t *data, unsigned len);
 /** Queue `data` on the socket of `protocol` bound to `portid`, as
  * `netlink_genl_unicast` does for NETLINK_GENERIC. Takes net_lock. */

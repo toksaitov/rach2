@@ -1572,6 +1572,129 @@ static void refused_requests(struct socket *route, struct socket *generic)
     refused_links(route);
 }
 
+#define LATE_GROUP 20 /* a group nothing in the model sends to */
+
+/** Send the notice `n`, 100 bytes, to the group of `late_notices`. */
+static int notice(unsigned n)
+{
+    static uint8_t msg[100];
+
+    put32(msg, sizeof(msg));
+    put32(msg + 8, n);
+    return group_send(NETLINK_ROUTE, LATE_GROUP, msg, sizeof(msg));
+}
+
+/** Check that `sock` has the notices from `first` to `last` and no more. */
+static void heard(struct socket *sock, unsigned first, unsigned last)
+{
+    for (; first <= last; first++) {
+        CHECK(take(sock) == 100 && get32(received + 8) == first);
+    }
+    CHECK(netlink_pending(sock) == -1);
+}
+
+/** Refuse every allocation from the `fail`th on, or none for 0. */
+static void short_from(long fail)
+{
+    kheap_host_refusing = fail ? refuse_on : 0;
+    kheap_host_fail_in = fail;
+}
+
+/** Run the timer of the late notices after `ms`. */
+static void late_after(unsigned ms)
+{
+    kernel_ticks += MS_TO_TICKS(ms);
+    (void)svc_timers_pass();
+}
+
+/** Two listeners of a group, for which memory is short: what one has not got
+ * it gets later, in order, and it is told ENOBUFS after four seconds without
+ * memory, when the room of late notices is full, or at once at its own
+ * bound. */
+static void late_notices(void)
+{
+    struct socket one, two;
+    unsigned n, kept;
+
+    k_memset(&one, 0, sizeof(one));
+    k_memset(&two, 0, sizeof(two));
+    CHECK(netlink_open(&one, NETLINK_ROUTE) == 0 && netlink_open(&two, NETLINK_ROUTE) == 0);
+    CHECK(netlink_bind(&one, 0, GROUP_BIT(LATE_GROUP)) == 0);
+    CHECK(netlink_bind(&two, 0, GROUP_BIT(LATE_GROUP)) == 0);
+    CHECK(notice(1) == 0 && !late_used);
+    short_from(2); /* the socket made last is asked for first */
+    CHECK(notice(2) == 0 && late_used);
+    short_from(0);
+    CHECK(notice(3) == 0);
+    heard(&two, 1, 3);
+    CHECK(netlink_pending(&one) == 100 && one.rq.count == 1);
+    short_from(1);
+    late_after(20);
+    CHECK(one.rq.count == 1 && svc_timer_left(&late_timer) == MS_TO_TICKS(20));
+    short_from(2);
+    late_after(20); /* one of the two */
+    CHECK(one.rq.count == 2 && late_used);
+    short_from(0);
+    late_after(20);
+    heard(&one, 1, 3);
+    CHECK(!late_used && svc_timer_left(&late_timer) == -1 && !one.so_error && !two.so_error);
+    short_from(1);
+    CHECK(notice(4) == 0);
+    late_after(3980);
+    CHECK(!one.so_error && !two.so_error && late_used);
+    late_after(20);
+    CHECK(one.so_error == ENOBUFS && two.so_error == ENOBUFS && !late_used);
+    CHECK(netlink_pending(&one) == -1 && svc_timer_left(&late_timer) == -1);
+    one.so_error = two.so_error = 0;
+    for (n = 5; notice(n) == 0; n++) {
+    }
+    kept = LATE_BYTES / late_size(100);
+    CHECK(n == 5 + kept && one.so_error == ENOBUFS && two.so_error == ENOBUFS);
+    netlink_close(&two); /* one that is owed some */
+    short_from(0);
+    late_after(20);
+    heard(&one, 5, n - 1);
+    CHECK(!late_used);
+    one.so_error = 0;
+    one.sockflags |= SOCK_F_RCVBUF;
+    one.rcvbuf = 150;
+    CHECK(notice(1) == 0 && notice(2) == -ENOBUFS && one.so_error == ENOBUFS && !late_used);
+    heard(&one, 1, 1);
+    netlink_close(&one);
+}
+
+/** A send to two monitors of uevents gives both the datagram or, when the
+ * second copy finds no memory, neither, and is marked to run again. */
+static void uevent_copies(void)
+{
+    static const uint8_t event[] = "add@/devices/model";
+    struct nl_dest to = {0, 2, 1, {7, 8, 9}};
+    struct socket from, one, two;
+    int32_t cred[3];
+
+    k_memset(&from, 0, sizeof(from));
+    k_memset(&one, 0, sizeof(one));
+    k_memset(&two, 0, sizeof(two));
+    CHECK(netlink_open(&from, NETLINK_KOBJECT_UEVENT) == 0);
+    CHECK(netlink_open(&one, NETLINK_KOBJECT_UEVENT) == 0 && netlink_bind(&one, 0, 2) == 0);
+    CHECK(netlink_open(&two, NETLINK_KOBJECT_UEVENT) == 0 && netlink_bind(&two, 0, 2) == 0);
+    CHECK(netlink_bind(&from, 0, 0) == 0);
+    process.call_refused = 0;
+    short_from(2);
+    CHECK(netlink_send_to(&from, event, sizeof(event), &to) == -ENOMEM && process.call_refused);
+    short_from(0);
+    CHECK(netlink_pending(&one) == -1 && netlink_pending(&two) == -1);
+    CHECK(netlink_send_to(&from, event, sizeof(event), &to) == (int32_t)sizeof(event));
+    CHECK(take(&one) == (int)sizeof(event) && received[0] == event[0]);
+    CHECK(netlink_last_sender(&one, cred) == state_of(&from)->pid && cred[2] == 9);
+    CHECK(take(&two) == (int)sizeof(event) && netlink_last_group(&two) == 2);
+    CHECK(!one.so_error && !two.so_error);
+    process.call_refused = 0;
+    netlink_close(&from);
+    netlink_close(&one);
+    netlink_close(&two);
+}
+
 /** Register a family and run every row, releasing all sockets and storage. */
 int main(void)
 {
@@ -1625,6 +1748,8 @@ int main(void)
     watch_stops_test(&watch);
     stats_test(&route);
     refused_requests(&route, &a);
+    late_notices();
+    uevent_copies();
     close_told();
     old_id = family.id;
     genl_unregister_family(&family);
