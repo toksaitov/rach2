@@ -1836,37 +1836,50 @@ int ext2_dir_is_empty(struct ext2_mount *em, const struct ext2_node *d, int *emp
     }
 }
 
-/** Make the `..` entry of directory `d` name `parent`, with WRITE_THROUGH; 0,
- * -EIO for a directory without one, which is damage (`ext2_dir_damaged`), or
- * -errno. */
-int ext2_dir_set_dotdot(struct ext2_mount *em, struct ext2_node *d, uint32_t parent)
+/** Find the `..` entry of directory `d` into `*dots`. 0, -EIO for a directory
+ * without one, which is damage (`ext2_dir_damaged`), or -errno. */
+static int dotdot_find(struct ext2_mount *em, const struct ext2_node *d, struct ext2_dots *dots)
 {
     uint32_t cursor = 0;
     struct ext2_scan sc;
-    uint8_t raw[4];
-    uint64_t off;
-    int rc;
 
     for (;;) {
-        uint32_t here = cursor;
-        int got = ext2_dir_scan(em, d, &cursor, &sc);
+        int got;
 
+        dots->at = cursor;
+        got = ext2_dir_scan(em, d, &cursor, &sc);
         if (got <= 0) {
             return got < 0 ? got : ext2_dir_damaged(em, d->ino, "it has no '..'");
         }
         if (sc.ino != 0 && ext2_names_equal(sc.name, "..")) {
-            rc = ext2_dir_block_at(em, d, here, &off);
-            if (rc == 0) {
-                rc = ext2_dir_settle(em, d);
-            }
-            if (rc != 0) {
-                return rc;
-            }
-            ext2_dir_changed(d);
-            ext2_dir_forget(em, d, here);
-            LE32_PUT(raw, parent);
-            rc = ext2_dir_write(em, d, off, raw, 4);
-            return rc == 0 ? ext2_dir_commit(em, off, 4, DIR_ORDER) : rc;
+            return ext2_dir_block_at(em, d, dots->at, &dots->off);
         }
     }
+}
+
+/** Make the `..` entry of directory `d` name `parent`, with WRITE_THROUGH. The
+ * first call, with `dots->off` 0, looks for it into `*dots`, so that the call
+ * that points it back asks nothing of the map of `d`, which may not be readable
+ * by then: in the same handle that one fails for a stopped journal alone.
+ * `dots->off` stays 0 when the first call fails before it writes. The caller
+ * holds `d`'s lock from the first call to the last. 0, the errors of
+ * `dotdot_find`, or -errno. */
+int ext2_dir_set_dotdot(struct ext2_mount *em, struct ext2_node *d, uint32_t parent,
+                        struct ext2_dots *dots)
+{
+    uint8_t raw[4];
+    int first = dots->off == 0, rc = first ? dotdot_find(em, d, dots) : 0;
+
+    if (rc == 0) {
+        rc = ext2_dir_settle(em, d);
+    }
+    if (rc != 0) {
+        dots->off = first ? 0 : dots->off;
+        return rc;
+    }
+    ext2_dir_changed(d);
+    ext2_dir_forget(em, d, dots->at);
+    LE32_PUT(raw, parent);
+    rc = ext2_dir_write(em, d, dots->off, raw, 4);
+    return rc == 0 ? ext2_dir_commit(em, dots->off, 4, DIR_ORDER) : rc;
 }

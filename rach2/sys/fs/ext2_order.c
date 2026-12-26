@@ -1221,35 +1221,31 @@ static int older_commit(struct ext2_mount *em, struct ext2_node *n)
 }
 
 /**
- * Point the entry `sc` at byte `at` of `d` at node `n` in place of the inode
- * it names, for a rename over a file: the inode number and the file type, 0
- * on a volume without the filetype feature, go in one write of the entry's
- * 8-byte header, as Linux's `ext2_set_link` sets both and commits them as
- * one chunk (fs/ext2/dir.c:463-465 in Linux 6.12.115), so that no stop on a
- * strict mount leaves the entry naming `n` with the old type, which e2fsck
- * calls a fault when a link is renamed over a regular file. The name and the
- * record's length stay, and so the block's summary holds. On a mount that
- * writes back the entry waits for `n`'s inode (`ext2_name_settle`) and is on
- * the device when the call returns, before the old inode loses its count. It is
- * so there ahead of every older change still in memory, and those go first when
- * `n` has changes of its own that no `fsync` covered (`older_commit`). A
- * program that synced `n`, as an editor does, has said what its name depends
- * on, and waits for nothing else. With a journal the entry waits for nothing
- * and nothing for it: its commit comes after those of all older changes, and
- * has the bytes of the blocks new to `n` first. The caller holds the locks of
- * `d` and `n`. 0, or -errno, with the entry as it was when an older change
- * could not be written.
+ * Point the entry `sc` of `d`, at byte `off` of the volume
+ * (`ext2_dir_block_at`), at node `n` in place of the inode it names, for a
+ * rename over a file: the inode number and the file type, 0 on a volume without
+ * the filetype feature, go in one write of the entry's 8-byte header, as
+ * Linux's `ext2_set_link` sets both and commits them as one chunk
+ * (fs/ext2/dir.c:463-465 in Linux 6.12.115), so that no stop on a strict mount
+ * leaves the entry naming `n` with the old type, which e2fsck calls a fault
+ * when a link is renamed over a regular file. The name and the record's length
+ * stay, and so the block's summary holds. On a mount that writes back the entry
+ * waits for `n`'s inode (`ext2_name_settle`) and is on the device when the call
+ * returns, before the old inode loses its count. It is so there ahead of every
+ * older change still in memory, and those go first when `n` has changes of its
+ * own that no `fsync` covered (`older_commit`). A program that synced `n`, as
+ * an editor does, has said what its name depends on, and waits for nothing
+ * else. With a journal the entry waits for nothing and nothing for it: its
+ * commit comes after those of all older changes, and has the bytes of the
+ * blocks new to `n` first. The caller holds the locks of `d` and `n`. 0, or
+ * -errno, with the entry as it was when an older change could not be written.
  */
-int ext2_dir_replace(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
+int ext2_dir_replace(struct ext2_mount *em, struct ext2_node *d, uint64_t off,
                      const struct ext2_scan *sc, struct ext2_node *n)
 {
-    uint64_t off;
     uint8_t raw[8];
-    int rc = ext2_dir_block_at(em, d, at, &off);
+    int rc = ext2_name_settle(em, d, n);
 
-    if (rc == 0) {
-        rc = ext2_name_settle(em, d, n);
-    }
     if (rc == 0 && !em->journal && n->data_changes != n->data_synced) {
         rc = older_commit(em, n);
     }

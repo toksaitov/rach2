@@ -1429,6 +1429,8 @@ struct ext2_rename_names {
     struct ext2_scan osc, nsc; /* their entries */
     uint32_t oat, oprev;       /* the bytes of their directories where these are */
     uint32_t nat, nprev;
+    uint64_t ooff, noff; /* and the bytes of the volume, asked before a name changes, so
+                          * that what takes a change back asks no map */
 };
 
 /** Report to the mount's policy that a rename which failed left inode `ino` as
@@ -1463,26 +1465,26 @@ static void rename_twice(struct ext2_mount *em, struct ext2_node *n)
 
 /**
  * Take back the new name that `rename_dir` gave directory `n`, after a failure
- * to take the old one, which stands at byte `was` of the volume, where
- * `rename_find` found it: `..` names the old parent again when it was `pointed`
- * at the new one, then the new entry goes, after the old one and its path
+ * to take the old one, which stands where `rename_find` found it: `..` names
+ * the old parent again when it was pointed at the new one, which `dots` tells,
+ * then the new entry goes, after the old one and its path
  * (`ext2_path_commit`), and then the new parent's count falls, which was raised
  * for `n` when the parents differ. A failure here leaves both names and the
  * higher count, and is reported (`rename_twice`). The victim of the rename is
  * gone and stays so.
  */
-static void rename_dir_back(const struct ext2_rename_names *r, struct ext2_node *n, uint64_t was,
-                            int pointed)
+static void rename_dir_back(const struct ext2_rename_names *r, struct ext2_node *n,
+                            struct ext2_dots *dots)
 {
     struct ext2_mount *em = r->em;
     struct ext2_scan sc;
     uint32_t at, prev;
     int rc;
 
-    ext2_newdir_named(em, n->ino, r->od->ino, was >> em->cache_shift);
+    ext2_newdir_named(em, n->ino, r->od->ino, r->ooff >> em->cache_shift);
     rc = ext2_path_commit(em, n);
-    if (rc == 0 && pointed) {
-        rc = ext2_dir_set_dotdot(em, n, r->od->ino);
+    if (rc == 0 && dots->off != 0) {
+        rc = ext2_dir_set_dotdot(em, n, r->od->ino, dots);
     }
     if (rc == 0) {
         at = r->nd->add_from;
@@ -1498,37 +1500,35 @@ static void rename_dir_back(const struct ext2_rename_names *r, struct ext2_node 
 }
 
 /**
- * The rename of directory `n` from `r->oldname` in `r->od` to `r->newname`
- * in `r->nd`, over the empty directory `victim` at `nsc`, `nat` and `nprev`
- * when it is not NULL, for `ext2_rename`, whose caller holds every lock:
- * `n`'s change time stored, as Linux's `ext2_rename` marks the moved inode,
- * the victim removed as rmdir removes it, the new parent's count lowered
- * for the victim's `..`, then the new entry, after the whole path to it
+ * The rename of directory `n` from `r->oldname` in `r->od` to `r->newname` in
+ * `r->nd`, over the empty directory `victim` at `nsc`, `nat` and `nprev` when
+ * it is not NULL, for `ext2_rename`, whose caller holds every lock: `n`'s
+ * change time stored, as Linux's `ext2_rename` marks the moved inode, the
+ * victim removed as rmdir removes it, the new parent's count lowered for the
+ * victim's `..`, then the new entry, after the whole path to it
  * (`ext2_path_commit`), then, when the parents differ, the new parent's count
  * raised and ordered before what follows (`ext2_inode_commit`) and `..`
- * rewritten, then the old entry removed and the old parent's count lowered
- * when the parents differ. So a stop leaves no count below its names, and
- * of two names both in the tree from the root, where the check at the next
- * mount keeps the one its `..` bears out (`check_extra`). The new entry waits
- * for `n`'s part of the table block (`ext2_name_settle`), which the store has
- * just changed, so the disk is flushed before the entry: a removal of the same
- * name by an operation before, from another block of `nd`, which may still be
- * in the disk's own cache, is on the medium first. Else a loss of power could
- * leave both entries, and a lookup find the old one and `n` no more. A file's
- * rename has this from its raised count. Within one parent the count falls by
- * one, for the victim; between two, the new parent's is unchanged with a victim
- * and the old parent's falls by one, as Linux's `ext2_rename` leaves `new_dir`
- * with a target and drops `old_dir` (fs/ext2/namei.c:354-396). A failed store
- * of a count or of times after an entry change is on the device fails nothing:
- * the node keeps its mark, which its next store settles, and the change goes on
- * the medium (`removal_secure`). Memory short fails nothing once the new entry
- * is written (`write_run`); a block that cannot be read may, and the new name
- * is then taken back (`rename_dir_back`), for which the old entry's place on
- * the volume is asked first, since the block of `od`'s map that has it may be
- * the one that cannot be read. 0, -ENOENT, -EMLINK when the parents differ,
- * there is no victim and the new parent's count would pass 65000, as Linux
- * tests it only when the new name is no directory (fs/namei.c:5090-5093), or
- * -errno.
+ * rewritten, then the old entry removed and the old parent's count lowered when
+ * the parents differ. So a stop leaves no count below its names, and of two
+ * names both in the tree from the root, where the check at the next mount keeps
+ * the one its `..` bears out (`check_extra`). The new entry waits for `n`'s
+ * part of the table block (`ext2_name_settle`), which the store has just
+ * changed, so the disk is flushed before the entry: a removal of the same name
+ * by an operation before, from another block of `nd`, which may still be in the
+ * disk's own cache, is on the medium first. Else a loss of power could leave
+ * both entries, and a lookup find the old one and `n` no more. A file's rename
+ * has this from its raised count. Within one parent the count falls by one, for
+ * the victim; between two, the new parent's is unchanged with a victim and the
+ * old parent's falls by one, as Linux's `ext2_rename` leaves `new_dir` with a
+ * target and drops `old_dir` (fs/ext2/namei.c:354-396). A failed store of a
+ * count or of times after an entry change is on the device fails nothing: the
+ * node keeps its mark, which its next store settles, and the change goes on the
+ * medium (`removal_secure`). Memory short fails nothing once the new entry is
+ * written (`write_run`); a block that cannot be read may, and the new name is
+ * then taken back (`rename_dir_back`). 0, -ENOENT, -EMLINK when the parents
+ * differ, there is no victim and the new parent's count would pass 65000, as
+ * Linux tests it only when the new name is no directory (fs/namei.c:5090-5093),
+ * or -errno.
  */
 static int rename_dir(const struct ext2_rename_names *r, struct ext2_node *n,
                       struct ext2_node *victim, const struct ext2_scan *nsc, uint32_t nat,
@@ -1538,18 +1538,15 @@ static int rename_dir(const struct ext2_rename_names *r, struct ext2_node *n,
     struct ext2_node *od = r->od;
     struct ext2_node *nd = r->nd;
     struct ext2_scan osc;
+    struct ext2_dots dots = {0, 0};
     uint32_t oat = r->oat, oprev;
-    uint64_t was;
-    int rc, pointed = 0;
+    int rc;
 
     if (od != nd && !victim && dir_full(em, nd)) {
         return -EMLINK;
     }
-    rc = ext2_dir_block_at(em, od, oat, &was);
-    if (rc == 0) {
-        ext2_stamp(n, T_CTIME);
-        rc = ext2_inode_store(em, n);
-    }
+    ext2_stamp(n, T_CTIME);
+    rc = ext2_inode_store(em, n);
     if (rc != 0) {
         return rc;
     }
@@ -1580,16 +1577,15 @@ static int rename_dir(const struct ext2_rename_names *r, struct ext2_node *n,
             rc = ext2_inode_commit(em, nd);
         }
         if (rc == 0) {
-            rc = ext2_dir_set_dotdot(em, n, nd->ino);
+            rc = ext2_dir_set_dotdot(em, n, nd->ino, &dots);
         }
-        pointed = rc == 0;
     }
     if (rc == 0) {
         rc = ext2_dir_find_from(em, od, r->oldname, &oat, &oprev, &osc);
         rc = rc > 0 ? ext2_dir_remove_at(em, od, oat, oprev, &osc, 0) : rc < 0 ? rc : -ENOENT;
     }
     if (rc != 0) {
-        rename_dir_back(r, n, was, pointed);
+        rename_dir_back(r, n, &dots);
         return rc;
     }
     dir_lose_parent(em, od, od != nd);
@@ -1665,28 +1661,27 @@ static int rename_file_old(const struct ext2_rename_names *r, struct ext2_node *
 
 /**
  * The rename of file `n` from `r->oldname` in `r->od` to `r->newname` in
- * `r->nd`, over the file `victim` whose entry is `nsc` at `nat` when it is
- * not NULL, for `ext2_rename`, whose caller holds every lock: the count
- * raised and stored, the new entry written (`ext2_dir_add`) or the victim's
- * pointed at `n` (`ext2_dir_replace`) after it, the victim's count lowered as
- * unlink lowers it, the old entry removed and the count lowered again. The
- * old entry goes after the whole path of the new one (`ext2_path_commit`), and
- * a victim with other names loses this one after those (`ext2_links_commit`). A
- * rename to a free name of the same directory adds the new entry with no order
- * (DIR_MOVE): when it went into the old entry's block, the removal of a name
- * the device never had stays in the cache as an unlink's does
- * (`ext2_name_unwritten`), and the block's one write takes both changes; else
- * the new entry is ordered before the removal, as for a move between
- * directories. A failed store of a count or of times after an entry change is
- * on the device fails nothing: the node keeps its mark, which its next store
- * settles, and for a count the change goes on the medium (`removal_secure`), so
- * a rename whose entries both changed succeeds. One that cannot take the old
- * name leaves both, as a `link` does, and notes the new one as a link's
- * (`ext2_link_mark`), so that the old one is not removed before the medium has
- * it. 0, -ENOENT, or -errno.
+ * `r->nd`, over the file `victim` whose entry is `r->nsc` when it is not NULL,
+ * for `ext2_rename`, whose caller holds every lock: the count raised and
+ * stored, the new entry written (`ext2_dir_add`) or the victim's pointed at `n`
+ * (`ext2_dir_replace`) after it, the victim's count lowered as unlink lowers
+ * it, the old entry removed and the count lowered again. The old entry goes
+ * after the whole path of the new one (`ext2_path_commit`), and a victim with
+ * other names loses this one after those (`ext2_links_commit`). A rename to a
+ * free name of the same directory adds the new entry with no order (DIR_MOVE):
+ * when it went into the old entry's block, the removal of a name the device
+ * never had stays in the cache as an unlink's does (`ext2_name_unwritten`), and
+ * the block's one write takes both changes; else the new entry is ordered
+ * before the removal, as for a move between directories. A failed store of a
+ * count or of times after an entry change is on the device fails nothing: the
+ * node keeps its mark, which its next store settles, and for a count the change
+ * goes on the medium (`removal_secure`), so a rename whose entries both changed
+ * succeeds. One that cannot take the old name leaves both, as a `link` does,
+ * and notes the new one as a link's (`ext2_link_mark`), so that the old one is
+ * not removed before the medium has it. 0, -ENOENT, or -errno.
  */
 static int rename_file(const struct ext2_rename_names *r, struct ext2_node *n,
-                       struct ext2_node *victim, const struct ext2_scan *nsc, uint32_t nat)
+                       struct ext2_node *victim)
 {
     struct ext2_mount *em = r->em;
     struct ext2_node *nd = r->nd;
@@ -1704,7 +1699,7 @@ static int rename_file(const struct ext2_rename_names *r, struct ext2_node *n,
         ext2_node_nlink_set(n, n->nlink - 1);
         return rc;
     }
-    rc = victim ? ext2_dir_replace(em, nd, nat, nsc, n)
+    rc = victim ? ext2_dir_replace(em, nd, r->noff, &r->nsc, n)
                 : ext2_dir_add(em, nd, r->newname, n, move ? DIR_MOVE : DIR_ORDER, NULL);
     if (rc != 0) {
         ext2_node_nlink_set(n, n->nlink - 1);
@@ -1725,8 +1720,8 @@ static int rename_file(const struct ext2_rename_names *r, struct ext2_node *n,
  * Take back the new name of `r->n`, which `rename_entries` gave it in the
  * caller's handle, after a failure to take the old one: the entry points at the
  * victim again or goes. The blocks it changes are the handle's already, so only
- * damage can stop it, or a block of the directory's map that cannot be read.
- * Then both names stay (`rename_twice`).
+ * damage can stop it, or for a name that was free a block of the directory's
+ * map that cannot be read. Then both names stay (`rename_twice`).
  */
 static void rename_back(const struct ext2_rename_names *r)
 {
@@ -1735,7 +1730,7 @@ static void rename_back(const struct ext2_rename_names *r)
     int rc;
 
     if (r->victim) {
-        rc = ext2_dir_replace(r->em, r->nd, r->nat, &r->nsc, r->victim);
+        rc = ext2_dir_replace(r->em, r->nd, r->noff, &r->nsc, r->victim);
     } else {
         at = r->nd->add_from;
         rc = ext2_dir_find_from(r->em, r->nd, r->newname, &at, &prev, &sc);
@@ -1757,21 +1752,25 @@ static void rename_back(const struct ext2_rename_names *r)
 static int rename_entries(const struct ext2_rename_names *r, int moves, struct ext2_node *device)
 {
     struct ext2_mount *em = r->em;
+    struct ext2_dots dots = {0, 0};
     struct ext2_scan sc;
     uint32_t at, prev;
-    int rc = moves ? ext2_dir_set_dotdot(em, r->n, r->nd->ino) : 0;
+    uint64_t off;
+    int rc = moves ? ext2_dir_set_dotdot(em, r->n, r->nd->ino, &dots) : 0;
 
     if (rc != 0) {
         return rc;
     }
-    rc = r->victim ? ext2_dir_replace(em, r->nd, r->nat, &r->nsc, r->n)
+    rc = r->victim ? ext2_dir_replace(em, r->nd, r->noff, &r->nsc, r->n)
                    : ext2_dir_add(em, r->nd, r->newname, r->n, DIR_BACK, NULL);
     if (rc == 0) {
         at = r->oat;
         rc = ext2_dir_find_from(em, r->od, r->oldname, &at, &prev, &sc);
-        if (rc > 0) {
-            rc = device ? ext2_dir_replace(em, r->od, at, &sc, device)
-                        : ext2_dir_remove_at(em, r->od, at, prev, &sc, 0);
+        if (rc > 0 && device) {
+            rc = ext2_dir_block_at(em, r->od, at, &off);
+            rc = rc == 0 ? ext2_dir_replace(em, r->od, off, &sc, device) : rc;
+        } else if (rc > 0) {
+            rc = ext2_dir_remove_at(em, r->od, at, prev, &sc, 0);
         } else {
             rc = rc < 0 ? rc : ext2_dir_damaged(em, r->od->ino, "a renamed entry is gone");
         }
@@ -1779,7 +1778,7 @@ static int rename_entries(const struct ext2_rename_names *r, int moves, struct e
             rename_back(r);
         }
     }
-    if (rc != 0 && moves && ext2_dir_set_dotdot(em, r->n, r->od->ino) != 0) {
+    if (rc != 0 && moves && ext2_dir_set_dotdot(em, r->n, r->od->ino, &dots) != 0) {
         rename_left(em, r->n->ino, "with a wrong '..'");
     }
     return rc;
@@ -1871,31 +1870,35 @@ static int rename_logged(const struct ext2_rename_names *r, int whiteout)
 }
 
 /** Step `step` of the exchange `r`, or with `back` its undoing: 0 and 1 point
- * the `..` of either directory at its new parent, when the parents differ, and
- * 2 and 3 the entry of either name at the other's inode. 0 or -errno. */
-static int exchange_step(const struct ext2_rename_names *r, int step, int back)
+ * the `..` of either directory at its new parent, when the parents differ, at
+ * `dots[step]`, and 2 and 3 the entry of either name at the other's inode. 0 or
+ * -errno. */
+static int exchange_step(const struct ext2_rename_names *r, struct ext2_dots *dots, int step,
+                         int back)
 {
     struct ext2_node *moved = step == 0 ? r->n : r->victim;
     struct ext2_node *to = (step == 0) != back ? r->nd : r->od;
 
     if (step >= 2) {
-        return step == 2 ? ext2_dir_replace(r->em, r->nd, r->nat, &r->nsc, back ? r->victim : r->n)
-                         : ext2_dir_replace(r->em, r->od, r->oat, &r->osc, back ? r->n : r->victim);
+        return step == 2
+                   ? ext2_dir_replace(r->em, r->nd, r->noff, &r->nsc, back ? r->victim : r->n)
+                   : ext2_dir_replace(r->em, r->od, r->ooff, &r->osc, back ? r->n : r->victim);
     }
     if (r->od == r->nd || !is_dir_node(moved)) {
         return 0;
     }
-    return ext2_dir_set_dotdot(r->em, moved, to->ino);
+    return ext2_dir_set_dotdot(r->em, moved, to->ino, &dots[step]);
 }
 
 /** Undo the steps of the exchange `r` before `step`, which failed, the last one
- * first. One whose undoing fails too is reported (`rename_left`): a wrong `..`,
- * or both names left to `r->n` (`rename_twice`) and none to the victim, which
- * keeps its count, so that e2fsck gives it a name in lost+found. */
-static void exchange_back(const struct ext2_rename_names *r, int step)
+ * first. The blocks are the handle's and their places known, so that a stopped
+ * journal or damage alone stops it, which is reported (`rename_left`): a wrong
+ * `..`, or both names left to `r->n` (`rename_twice`) and none to the victim,
+ * which keeps its count, so that e2fsck gives it a name in lost+found. */
+static void exchange_back(const struct ext2_rename_names *r, struct ext2_dots *dots, int step)
 {
     while (step-- > 0) {
-        if (exchange_step(r, step, 1) == 0) {
+        if (exchange_step(r, dots, step, 1) == 0) {
             continue;
         }
         if (step < 2) {
@@ -1915,12 +1918,13 @@ static void exchange_back(const struct ext2_rename_names *r, int step)
  */
 static int exchange_entries(const struct ext2_rename_names *r)
 {
+    struct ext2_dots dots[2] = {{0, 0}, {0, 0}};
     int step, rc = 0;
 
     for (step = 0; step < 4; step++) {
-        rc = exchange_step(r, step, 0);
+        rc = exchange_step(r, dots, step, 0);
         if (rc != 0) {
-            exchange_back(r, step);
+            exchange_back(r, dots, step);
             break;
         }
     }
@@ -2008,12 +2012,20 @@ static int rename_find(struct vfs_mount *mnt, struct ext2_rename_names *r)
         return rc < 0 ? rc : -ENOENT;
     }
     r->nat = r->nprev = 0;
+    r->noff = 0;
     have_new = ext2_dir_find(em, r->nd, r->newname, &r->nat, &r->nprev, &r->nsc);
     if (have_new < 0) {
         return have_new;
     }
     if (have_new && r->nsc.ino == r->osc.ino) {
         return 0;
+    }
+    rc = ext2_dir_block_at(em, r->od, r->oat, &r->ooff);
+    if (rc == 0 && have_new) {
+        rc = ext2_dir_block_at(em, r->nd, r->nat, &r->noff);
+    }
+    if (rc != 0) {
+        return rc;
     }
     r->n = ext2_node_for(em, r->osc.ino, &rc);
     if (!r->n) {
@@ -2079,7 +2091,7 @@ static int rename_locked(const struct ext2_rename_names *r, uint32_t flags)
     } else if (is_dir_node(n)) {
         rc = rename_dir(r, n, victim, &r->nsc, r->nat, r->nprev);
     } else {
-        rc = rename_file(r, n, victim, &r->nsc, r->nat);
+        rc = rename_file(r, n, victim);
     }
     if (dirs) {
         ext2_dir_moved(r->em);

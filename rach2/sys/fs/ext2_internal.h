@@ -1502,7 +1502,15 @@ int ext2_dir_add(struct ext2_mount *em, struct ext2_node *d, const char *name, s
 int ext2_dir_remove_new(struct ext2_mount *em, struct ext2_node *d, uint32_t at, uint32_t prev_at,
                         const struct ext2_scan *sc, struct ext2_node *gone);
 int ext2_dir_is_empty(struct ext2_mount *em, const struct ext2_node *d, int *empty);
-int ext2_dir_set_dotdot(struct ext2_mount *em, struct ext2_node *d, uint32_t parent);
+
+/* Where the `..` entry of a directory is, once `ext2_dir_set_dotdot` found it:
+ * the byte of the directory and that of the volume, 0 before. */
+struct ext2_dots {
+    uint32_t at;
+    uint64_t off;
+};
+int ext2_dir_set_dotdot(struct ext2_mount *em, struct ext2_node *d, uint32_t parent,
+                        struct ext2_dots *dots);
 int ext2_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node);
 int ext2_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor, struct vfs_dirent *ent);
 int ext2_iterate(struct vfs_mount *mnt, void *handle, uint32_t *cursor, vfs_dirent_put put,
@@ -1558,7 +1566,7 @@ int ext2_dir_remove_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at, 
                        const struct ext2_scan *sc, struct ext2_node *gone);
 int ext2_dir_remove_kept(struct ext2_mount *em, struct ext2_node *d, uint32_t at, uint32_t prev_at,
                          const struct ext2_scan *sc, const struct ext2_node *gone);
-int ext2_dir_replace(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
+int ext2_dir_replace(struct ext2_mount *em, struct ext2_node *d, uint64_t off,
                      const struct ext2_scan *sc, struct ext2_node *n);
 int ext2_give(struct vfs_mount *mnt);
 int ext2_removal_takes(struct vfs_mount *mnt, void *dir, void *node);
