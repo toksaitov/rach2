@@ -7252,7 +7252,9 @@ int vfs_renames_flags(const struct vfs_mount *mnt)
  * replaced: both names keep their entries in the name cache's eyes and the
  * records of open files swap names (`vfs_name_exchange`), and inotify is told
  * of two moves, each with its own cookie, as Linux's `vfs_rename` calls
- * `fsnotify_move` once for each name (fs/namei.c in 6.12). The whiteout of
+ * `fsnotify_move` once for each name (fs/namei.c in 6.12). A rename to another
+ * name of the same file, or to the name itself, changes nothing and is told to
+ * nobody, as Linux's returns before it tells anyone. The whiteout of
  * VFS_RENAME_WHITEOUT is told of no creation, as Linux's tmpfs makes it
  * without one.
  */
@@ -7281,8 +7283,8 @@ static int rename_change(const struct vfs_ref *opar, const char *oldname,
     watched = inotify_watches && watched_entry(mnt, olddir, oldname, &moved) == 0 &&
               watched_node(mnt, olddir, &from) == 0 && watched_node(mnt, newdir, &to) == 0;
     if (watched) {
-        had_target =
-            watched_entry(mnt, newdir, newname, &replaced) == 0 && replaced.ino != moved.ino;
+        had_target = watched_entry(mnt, newdir, newname, &replaced) == 0;
+        watched = !had_target || replaced.ino != moved.ino;
     }
     moves = rename_moves_dir(opar, oldname, npar, newname, swap, h);
     name_begin(mnt, olddir, oldname, 1);

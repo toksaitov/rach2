@@ -7,14 +7,16 @@
  * linked, unlinked, and a directory made and removed with IN_ISDIR. A watch of
  * the file itself reports its attribute change, its opens and closes, the move
  * of it, the changes of its links, and its removal, after which the watch is
- * gone with IN_IGNORED. A read too small for the next event is EINVAL, an empty
- * queue of a nonblocking instance is EAGAIN, FIONREAD gives the bytes a read
- * returns, and poll shows when an event is queued. A second watch of the same
- * file changes the first and returns its descriptor, with IN_MASK_CREATE it
- * fails with EEXIST, a one-shot watch is removed after its first event, and
- * inotify_rm_watch queues IN_IGNORED. inotify_init made with inline assembly
- * leaves the caller's EBX, which i386 code keeps its global offset table in, as
- * it was, and on x86-64 its RDI, where inotify_init1 takes its flags.
+ * gone with IN_IGNORED. A rename to the same name, or to the file's other name,
+ * changes nothing and reports nothing. A read too small for the next event is
+ * EINVAL, an empty queue of a nonblocking instance is EAGAIN, FIONREAD gives
+ * the bytes a read returns, and poll shows when an event is queued. A second
+ * watch of the same file changes the first and returns its descriptor, with
+ * IN_MASK_CREATE it fails with EEXIST, a one-shot watch is removed after its
+ * first event, and inotify_rm_watch queues IN_IGNORED. inotify_init made with
+ * inline assembly leaves the caller's EBX, which i386 code keeps its global
+ * offset table in, as it was, and on x86-64 its RDI, where inotify_init1 takes
+ * its flags.
  *
  * The directory watched is /dev/shm/inotifymusl, or the one the argument
  * `dir=PATH` names, which must be on a tmpfs, as a native run gives it under
@@ -233,7 +235,8 @@ static int events(int fd, int *wd)
     }
     f = open(at("a"), O_RDONLY);
     if (chmod(at("a"), 0600) != 0 || f < 0 || read(f, &c, 1) != 1 || close(f) != 0 ||
-        rename(at("a"), at("b")) != 0 || link(at("b"), at("c")) != 0 || unlink(at("c")) != 0 ||
+        rename(at("a"), at("b")) != 0 || rename(at("b"), at("b")) != 0 ||
+        link(at("b"), at("c")) != 0 || rename(at("b"), at("c")) != 0 || unlink(at("c")) != 0 ||
         unlink(at("b")) != 0 || mkdir(at("d"), 0755) != 0 || rmdir(at("d")) != 0) {
         return fail(CALLS_WATCHED);
     }
