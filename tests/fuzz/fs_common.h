@@ -119,6 +119,37 @@ void inotify_gone(struct vfs_mount *mnt, uint64_t ino)
     (void)ino;
 }
 
+/** The change of a file's number, with no error kept for any. */
+void vfs_ino_renumber(struct vfs_mount *mnt, uint64_t was, uint64_t now, int swap)
+{
+    (void)mnt;
+    (void)was;
+    (void)now;
+    (void)swap;
+}
+
+/** The end of a file's number. */
+void vfs_ino_forget(struct vfs_mount *mnt, uint64_t ino)
+{
+    (void)mnt;
+    (void)ino;
+}
+
+/** A lost write of a file: ignored. */
+void vfs_ino_err_set(struct vfs_mount *mnt, uint64_t ino, int rc)
+{
+    (void)mnt;
+    (void)ino;
+    (void)rc;
+}
+
+/** A lost write of a file nobody holds: ignored. */
+void vfs_sb_err_set(struct vfs_mount *mnt, int rc)
+{
+    (void)mnt;
+    (void)rc;
+}
+
 /** A failed device request: ignored. */
 void vfs_device_failed(block_device_t *d, uint64_t lba, int rc)
 {

@@ -10,6 +10,7 @@
  * host-cflags: -I tools/etude/include
  * host-deps: rach2/sys/fs/exfat.c rach2/sys/fs/bcache.c rach2/sys/block/chain.c
  * host-deps: rach2/sys/fs/fatcommon.c rach2/sys/fs/fatchange.c
+ * host-deps: rach2/sys/fs/refused.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/devmodel.c
  * host-deps: tests/host/compat/pressure_host.c tests/host/compat/fixdir_host.c
@@ -32,9 +33,11 @@
 
 #include "../../rach2/sys/fs/exfat.h"
 #include "../../rach2/sys/fs/bcache.h"
+#include "../../rach2/sys/fs/fatcommon.h"
 #include "../../rach2/sys/lib/kerrno.h"
 #include "../../rach2/sys/proc/process.h"
 #include "devmodel.h"
+#include "refuse_write.h"
 #include "fixdir_host.h"
 #include "command_host.h"
 
@@ -318,6 +321,9 @@ static int img_write(block_device_t *d, uint64_t lba, uint32_t count, const void
     }
     int rc;
 
+    if (fails_again(lba, count) || refuse_write(lba, count, buf)) {
+        return -5;
+    }
     if (stop_after >= 0 && writes_made >= stop_after) {
         return -5;
     }
@@ -339,6 +345,7 @@ static int img_write(block_device_t *d, uint64_t lba, uint32_t count, const void
         return -5;
     }
     if (write_fail_in > 0 && --write_fail_in == 0) {
+        fail_write(lba, count);
         return -5;
     }
     writes_made++;
@@ -2181,6 +2188,23 @@ static void undo_check(const char *what)
 #include "fat_undo_rows.h"
 #include "fat_number_rows.h"
 
+/** The cluster of the sector `lba` of the image, by the boot sector's heap and
+ * sectors in a cluster. */
+static uint32_t refused_cluster(uint32_t lba)
+{
+    return ((lba - rd32(image + 88)) >> image[109]) + 2;
+}
+
+#include "fat_refused_rows.h"
+
+/** The volume of the refused rows, whose clusters are blocks of the cache. */
+static void refused_all(void)
+{
+    static const char *const opts[] = {"--junk"};
+
+    refused_rows(opts, 1);
+}
+
 /** Whether the file `name` of the root is on the mount with `size` bytes. */
 static int sized(const char *name, uint64_t size)
 {
@@ -3343,6 +3367,11 @@ int main(int argc, char **argv)
         }
         return fails != 0;
     }
+    if (argc > 1 && strcmp(argv[1], "--refused-only") == 0) {
+        refused_all();
+        printf("exfat_hosttest: %s\n", fails == 0 ? "OK" : "failed");
+        return fails != 0;
+    }
     if (argc > 1 && strcmp(argv[1], "--undo-only") == 0) {
         undo_rows();
         replace_rows();
@@ -3376,6 +3405,7 @@ int main(int argc, char **argv)
     mkdir_fail_row(1);
     undo_rows();
     number_rows();
+    refused_all();
     replace_rows();
     full_set_rows();
     scan_cost_rows();

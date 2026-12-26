@@ -13,7 +13,6 @@
 
 #include "fat32.h"
 
-#include "../io/inotify.h"
 #include "../mm/kheap.h"
 
 #include "../klog.h"
@@ -30,6 +29,7 @@
 #include "fat32name.h"
 #include "fatchange.h"
 #include "fatcommon.h"
+#include "refused.h"
 #include "sleeplock.h"
 #include "walkseq.h"
 
@@ -424,14 +424,14 @@ static struct fat_node *node_find(struct fat_mount *fm, int is_dir, uint32_t dir
     return n;
 }
 
-/** Tell inotify that the file whose place was the entry `index` of the
+/** Tell the VFS that the file whose place was the entry `index` of the
  * directory at `dir_cluster` has the place `to_index` of `to_cluster`, and with
- * `swap` the file of that place the first one (`inotify_renumber`). Under
+ * `swap` the file of that place the first one (`vfs_ino_renumber`). Under
  * `lock`, in the hold that moves the node. */
 static void file_renumbered(struct fat_mount *fm, uint32_t dir_cluster, uint32_t index,
                             uint32_t to_cluster, uint32_t to_index, int swap)
 {
-    inotify_renumber(fm->mnt, fat_inode(0, 0, dir_cluster, index),
+    vfs_ino_renumber(fm->mnt, fat_inode(0, 0, dir_cluster, index),
                      fat_inode(0, 0, to_cluster, to_index), swap);
 }
 
@@ -440,8 +440,8 @@ static void file_renumbered(struct fat_mount *fm, uint32_t dir_cluster, uint32_t
  * node unlinked, whose last put frees the chain, and with a directory's parent
  * `up` held by it; or 0, for the caller to free the chain. A file takes another
  * `index`, since its inode number would else be that of the next file with the
- * entry, and its watches go with it, so that they hear nothing of that file.
- * Watches with no node end here, before the chain can be another's. Under
+ * entry, and its watches and errors go with it, so that they are not that
+ * file's. Those with no node end here, before the chain can be another's. Under
  * `names`, which keeps a lookup from making the node anew. */
 static int node_unlinks(struct fat_mount *fm, int is_dir, uint32_t dir_cluster, uint32_t index,
                         uint32_t first, struct fat_node *up)
@@ -465,7 +465,7 @@ static int node_unlinks(struct fat_mount *fm, int is_dir, uint32_t dir_cluster, 
     }
     spin_unlock_irqrestore(&fm->lock, flags);
     if (!n) {
-        inotify_gone(fm->mnt, fat_inode(is_dir, first, dir_cluster, is_dir ? index : gone));
+        vfs_ino_forget(fm->mnt, fat_inode(is_dir, first, dir_cluster, is_dir ? index : gone));
     }
     return n != 0;
 }
@@ -512,8 +512,8 @@ static int free_chain(struct fat_mount *fm, uint32_t first);
  * The `put` operation: drop a reference, and at the last one free the
  * node, with its chain when it is unlinked, and give back the hold a removed
  * directory has on its parent, which may be the last of that one too. The
- * watches of an unlinked node end then, before the chain, whose first cluster
- * is a directory's number, can be another's.
+ * watches and errors of an unlinked node end then, before the chain, whose
+ * first cluster is a directory's number, can be another's.
  *
  * The entry of an unlinked file went at the unlink, so a crash before the
  * chain is freed here leaks its clusters. Takes the mount's namespace lock
@@ -531,8 +531,8 @@ static void fat_put(struct vfs_mount *mnt, void *node)
             return;
         }
         up = n->up; /* a removal could set it until the node left */
-        if (n->unlinked && inotify_mount_watched(mnt)) {
-            inotify_gone(mnt, fat_inode(n->is_dir, n->first, n->dir_cluster, n->index));
+        if (n->unlinked) {
+            vfs_ino_forget(mnt, fat_inode(n->is_dir, n->first, n->dir_cluster, n->index));
         }
         if (n->unlinked && n->first != 0) {
             vfs_ns_lock(mnt);
@@ -771,9 +771,9 @@ static struct fat_node *node_for(struct fat_mount *fm, uint32_t dir_cluster,
 
 /* ---- writing ----
  *
- * Metadata goes through `bcache_write` and reaches the disk before the call
- * returns, in call order; data goes through `bcache_dirty_owned` and is
- * written back. The order of writes for each operation is the one
+ * Metadata goes through `bcache_write_beside` and reaches the disk before the
+ * call returns, in call order; data is dirtied for its file (`refused_dirty`)
+ * and written back. The order of writes for each operation is the one
  * fat32.Readme.md gives: a crash between two of them may leak clusters and
  * never cross-links them, and an entry never names a cluster that is free.
  */
@@ -807,6 +807,31 @@ static void put32(uint8_t *p, uint32_t v)
     p[3] = (uint8_t)(v >> 24);
 }
 
+/** The disk refused data of the file whose first cluster is `first`, which is
+ * told so by its next `fsync`: the `tell` of `refused_settle` on the mount
+ * `arg`. A file with no node has only the file system's error. Under the
+ * namespace lock, so that the file keeps its number. */
+static void file_lost(void *arg, uint32_t first)
+{
+    struct fat_mount *fm = arg;
+    uint32_t flags = spin_lock_irqsave(&fm->lock);
+    const struct fat_node *n = fm->nodes;
+    uint64_t ino = 0;
+
+    while (n && (n->is_dir || n->first != first)) {
+        n = n->next;
+    }
+    if (n) {
+        ino = fat_inode(0, 0, n->dir_cluster, n->index);
+    }
+    spin_unlock_irqrestore(&fm->lock, flags);
+    if (n) {
+        vfs_ino_err_set(fm->mnt, ino, -EIO);
+    } else {
+        vfs_sb_err_set(fm->mnt, -EIO);
+    }
+}
+
 /**
  * Write back everything dirty on the volume's device and then have the
  * device put it on the medium: the point in the order of writes where what
@@ -814,12 +839,14 @@ static void put32(uint8_t *p, uint32_t v)
  *
  * A disk whose driver flushes its cache after each write, as the ATA, AHCI
  * and NVMe drivers do for a write sent without `BLOCK_REQ_NOFLUSH`, has
- * nothing more to flush; a USB stick is sent a flush.
+ * nothing more to flush; a USB stick is sent a flush. A file's data that the
+ * disk refuses is that file's error and no failure here.
  */
 static int sync_disk(struct fat_mount *fm)
 {
     int rc = bcache_sync(fm->dev);
 
+    refused_settle(fm->dev, 0, file_lost, fm);
     return rc != 0 ? rc : bcache_flush(fm->dev);
 }
 
@@ -833,21 +860,30 @@ static uint32_t file_owner(const struct fat_mount *fm, uint32_t first)
     return first;
 }
 
-/** Give the device the dirty blocks of the file whose first cluster is `first`,
- * and then the shared blocks, without a flush. Other files' dirty blocks stay
- * dirty; `first` 0 is no file. 0 or a negative errno. */
-static int write_file(struct fat_mount *fm, uint32_t first)
+/** Give the device the dirty blocks of the file `n`, whose first cluster is or
+ * will be `first`, and then the shared blocks, without a flush. Other files'
+ * dirty blocks stay dirty; `first` 0 is a file with none. 0; or -EIO when the
+ * disk refused data of the file, which its next `fsync` on each description
+ * also reports, or the negative errno of a failure of the volume. */
+static int write_file(struct fat_mount *fm, const struct fat_node *n, uint32_t first)
 {
     int rc = first != 0 ? bcache_sync_owned(fm->dev, file_owner(fm, first)) : 0;
 
-    return rc != 0 ? rc : bcache_sync_owned(fm->dev, FAT_OWNER_SHARED);
+    if (rc == 0) {
+        rc = bcache_sync_owned(fm->dev, FAT_OWNER_SHARED);
+    }
+    if (refused_settle(fm->dev, first, file_lost, fm)) {
+        vfs_ino_err_set(fm->mnt, fat_inode(0, 0, n->dir_cluster, n->index), -EIO);
+        rc = rc != 0 ? rc : -EIO;
+    }
+    return rc;
 }
 
 /** The barrier of one file: `write_file`, and then the device puts what it was
  * given on the medium. 0 or a negative errno. */
-static int sync_file(struct fat_mount *fm, uint32_t first)
+static int sync_file(struct fat_mount *fm, const struct fat_node *n, uint32_t first)
 {
-    int rc = write_file(fm, first);
+    int rc = write_file(fm, n, first);
 
     return rc != 0 ? rc : bcache_flush(fm->dev);
 }
@@ -855,15 +891,18 @@ static int sync_file(struct fat_mount *fm, uint32_t first)
 /**
  * Store `len` bytes of `src`, or zeros when `src` is NULL, at byte offset
  * `off` of the volume, one cache block at a time: written through for an
- * `owner` of `FAT_THROUGH`, else dirtied for that owner. 0 or a negative
- * errno.
+ * `owner` of `FAT_THROUGH`, else dirtied for that owner. They are data in one
+ * cluster of the file whose first cluster is `file`, or the volume's own for
+ * 0. 0 or a negative errno.
  *
  * A whole block is taken blank rather than read, since all of its bytes
  * are replaced.
  */
-static int fat_put_bytes(struct fat_mount *fm, uint64_t off, const void *src, uint32_t len,
-                         uint32_t owner)
+static int store_bytes(struct fat_mount *fm, uint64_t off, const void *src, uint32_t len,
+                       uint32_t owner, uint32_t file)
 {
+    uint32_t cbytes = cluster_bytes(fm);
+    uint64_t from = off - ((uint32_t)(off - cluster_offset(fm, 2)) & (cbytes - 1));
     const uint8_t *in = src;
 
     while (len > 0) {
@@ -890,10 +929,15 @@ static int fat_put_bytes(struct fat_mount *fm, uint64_t off, const void *src, ui
         } else {
             k_memset(b->data + at, 0, take);
         }
-        if (owner == FAT_THROUGH) {
-            rc = bcache_write(b);
+        if (file) {
+            refused_dirty(b, from, cbytes, file, owner);
         } else {
-            bcache_dirty_owned(b, owner);
+            refused_none(b, at, take);
+            if (owner == FAT_THROUGH) {
+                rc = bcache_write_beside(b);
+            } else {
+                bcache_dirty_owned(b, owner);
+            }
         }
         bcache_release(b);
         if (rc != 0) {
@@ -903,6 +947,23 @@ static int fat_put_bytes(struct fat_mount *fm, uint64_t off, const void *src, ui
         len -= take;
     }
     return 0;
+}
+
+/** `store_bytes` for the volume's own bytes: a FAT, a directory, the boot
+ * sector or FSInfo. */
+static int fat_put_bytes(struct fat_mount *fm, uint64_t off, const void *src, uint32_t len,
+                         uint32_t owner)
+{
+    return store_bytes(fm, off, src, len, owner, 0);
+}
+
+/** `store_bytes` for data of the file whose first cluster is or will be `file`:
+ * `len` bytes at offset `in` of its cluster `cluster`, dirtied for
+ * writeback. */
+static int fat_put_data(struct fat_mount *fm, uint32_t cluster, uint32_t in, const void *src,
+                        uint32_t len, uint32_t file)
+{
+    return store_bytes(fm, cluster_offset(fm, cluster) + in, src, len, file_owner(fm, file), file);
 }
 
 /** The byte offset on the volume of the entry for `cluster` in FAT `copy`. */
@@ -957,7 +1018,7 @@ static int fat_flush_block(struct fat_mount *fm, uint64_t blk)
     if (!b) {
         return -EIO;
     }
-    rc = bcache_write(b);
+    rc = bcache_write_beside(b);
     bcache_release(b);
     return rc;
 }
@@ -1156,6 +1217,7 @@ static int alloc_cluster(struct fat_mount *fm, struct fat_batch *batch, uint32_t
 static int alloc_run(struct fat_mount *fm, uint32_t n, int zero, uint32_t file, uint32_t *first,
                      uint32_t *last)
 {
+    uint32_t cbytes = cluster_bytes(fm);
     struct fat_batch batch;
     uint32_t prev = 0;
     uint32_t i;
@@ -1181,10 +1243,10 @@ static int alloc_run(struct fat_mount *fm, uint32_t n, int zero, uint32_t file, 
             break;
         }
         if (zero) {
-            uint32_t owner = file != 0 ? file : (prev != 0 ? *first : c);
+            uint32_t of = file != 0 ? file : (prev != 0 ? *first : c);
 
-            rc = fat_put_bytes(fm, cluster_offset(fm, c), 0, cluster_bytes(fm),
-                               zero == 2 ? FAT_THROUGH : file_owner(fm, owner));
+            rc = zero == 2 ? fat_put_bytes(fm, cluster_offset(fm, c), 0, cbytes, FAT_THROUGH)
+                           : fat_put_data(fm, c, 0, 0, cbytes, of);
         }
         if (rc == 0 && prev != 0) {
             rc = fat_batch_set(fm, &batch, prev, c);
@@ -2174,8 +2236,7 @@ static int put_file_bytes(struct fat_mount *fm, struct fat_node *n, uint32_t fil
         if (rc != 0) {
             return rc == -ENXIO ? -EIO : rc;
         }
-        rc = fat_put_bytes(fm, cluster_offset(fm, cluster) + in, buf ? buf + done : 0, take,
-                           file_owner(fm, file));
+        rc = fat_put_data(fm, cluster, in, buf ? buf + done : 0, take, file);
         if (rc != 0) {
             return rc;
         }
@@ -2245,13 +2306,14 @@ static void node_cut(struct fat_node *n, uint32_t size, uint32_t keep)
  * data reaches the disk, the run is joined to the old tail and the join
  * flushed, and the entry is written last with the size.
  *
- * A failure before the join frees the run. A join whose write, in either
- * FAT, or whose flush fails is undone by `unjoin_run`, which keeps the run
- * when the tail cannot be ended again in every copy, as lost clusters a
- * check frees, rather than leave a chain that runs into free clusters. A
- * failure of the entry write leaves the run beyond the size: a surplus tail
- * when it was joined, lost clusters when it was to be the first. A file is
- * at most 4 GiB less a byte; a write past it is -EFBIG.
+ * A failure before the join frees the run, that of data the disk refused among
+ * them (`sync_file`), which leaves the size and the mount as they were. A join
+ * whose write, in either FAT, or whose flush fails is undone by `unjoin_run`,
+ * which keeps the run when the tail cannot be ended again in every copy, as
+ * lost clusters a check frees, rather than leave a chain that runs into free
+ * clusters. A failure of the entry write leaves the run beyond the size: a
+ * surplus tail when it was joined, lost clusters when it was to be the first. A
+ * file is at most 4 GiB less a byte; a write past it is -EFBIG.
  */
 static int32_t fat_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
                          uint64_t offset)
@@ -2318,7 +2380,7 @@ static int32_t fat_write(struct vfs_mount *mnt, void *handle, const void *buf, u
     if (rc != 0) {
         goto undo;
     }
-    rc = sync_file(fm, file);
+    rc = sync_file(fm, n, file);
     if (rc != 0) {
         goto undo;
     }
@@ -2441,7 +2503,7 @@ static int fat_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int 
 
             rc = put_file_bytes(fm, n, n->first, n->size, 0, (uint32_t)(gap_end - n->size));
             if (rc == 0) {
-                rc = sync_file(fm, n->first);
+                rc = sync_file(fm, n, n->first);
             }
             if (rc != 0) {
                 if (run_first) {
@@ -2451,7 +2513,7 @@ static int fat_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int 
             }
         }
         if (run_first != 0) {
-            rc = sync_file(fm, have > 0 ? n->first : run_first);
+            rc = sync_file(fm, n, have > 0 ? n->first : run_first);
             if (rc != 0) {
                 free_chain(fm, run_first);
                 goto out;
@@ -2575,7 +2637,7 @@ static int fat_fsync(struct vfs_mount *mnt, void *handle)
     int rc;
 
     vfs_ns_lock(mnt);
-    rc = sync_file(fm, n->first);
+    rc = sync_file(fm, n, n->first);
     vfs_ns_unlock(mnt);
     return rc;
 }
@@ -2587,7 +2649,7 @@ static int fat_write_data(struct vfs_mount *mnt, void *handle)
     int rc;
 
     vfs_ns_lock(mnt);
-    rc = write_file(fm_of(mnt), n->first);
+    rc = write_file(fm_of(mnt), n, n->first);
     vfs_ns_unlock(mnt);
     return rc;
 }
@@ -3426,6 +3488,7 @@ static void fat_unmount(struct vfs_mount *mnt)
 {
     struct fat_mount *fm = fm_of(mnt);
 
+    refused_end(fm->dev);
     mnt->priv = 0;
     mnt->root = 0;
     mount_free(fm);
@@ -4026,6 +4089,9 @@ static int fat_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags,
     } else {
         mnt->show_options = fat_options;
         mnt->names_after_call = 1; /* a walk elsewhere does not wait for this device */
+        if (fm->writable) {
+            refused_begin(dev);
+        }
     }
     return rc;
 }

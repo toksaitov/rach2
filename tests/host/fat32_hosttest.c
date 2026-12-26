@@ -12,7 +12,7 @@
  * host-cflags: -I tools/etude/include
  * host-deps: rach2/sys/fs/fat32.c rach2/sys/fs/bcache.c rach2/sys/block/chain.c
  * host-deps: rach2/sys/fs/fat32name.c rach2/sys/fs/fatcommon.c
- * host-deps: rach2/sys/fs/fatchange.c
+ * host-deps: rach2/sys/fs/fatchange.c rach2/sys/fs/refused.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/devmodel.c
  * host-deps: tests/host/compat/pressure_host.c tests/host/compat/fixdir_host.c
@@ -45,6 +45,7 @@
 #include "../../rach2/sys/lib/kerrno.h"
 #include "../../rach2/sys/proc/process.h"
 #include "devmodel.h"
+#include "refuse_write.h"
 #include "fixdir_host.h"
 #include "command_host.h"
 #include "mkfatfixture.h"
@@ -323,6 +324,9 @@ static int img_write(block_device_t *d, uint64_t lba, uint32_t count, const void
     if (loop_holds > 0) {
         through_loop();
     }
+    if (fails_again(lba, count) || refuse_write(lba, count, buf)) {
+        return -5;
+    }
 
     if (join_faults > 0 && join_in(join_copy, lba, count, buf) != 0) {
         join_faults--;
@@ -349,6 +353,7 @@ static int img_write(block_device_t *d, uint64_t lba, uint32_t count, const void
     }
     if (write_fail_in > 0 && --write_fail_in == 0) {
         faults_fired++;
+        fail_write(lba, count);
         return -5;
     }
     if (stop_after >= 0 && writes_made >= stop_after) {
@@ -3431,6 +3436,58 @@ static void undo_check(const char *what)
 #include "fat_undo_rows.h"
 #include "fat_number_rows.h"
 
+/** The sector of cluster 2, from the image's boot sector. */
+static uint32_t data_start_of(void)
+{
+    return (uint32_t)(image[14] | image[15] << 8) + image[16] * get32(image + 36);
+}
+
+/** The cluster of the sector `lba` of the image. */
+static uint32_t refused_cluster(uint32_t lba)
+{
+    return (lba - data_start_of()) / image[13] + 2;
+}
+
+#include "fat_refused_rows.h"
+
+/** A truncation that grows a file writes zeros, which the disk refuses: the
+ * file keeps its size, no cluster is lost, and the volume goes on. */
+static void refused_zeros_row(const char *opt)
+{
+    void *file, *other, *h;
+    struct vfs_stat st;
+    uint32_t used;
+
+    if (!refused_setup(opt, REFUSED_OLD, &file, &other)) {
+        return;
+    }
+    settle();
+    used = used_clusters();
+    refuse_from = data_start_of();
+    refuse_to = IMG_BYTES / 512;
+    check(OPS->open(&mnt, file, 0, &h) == 0 && OPS->truncate(&mnt, h, 40000, 1) == -EIO &&
+              refused_writes_made > 0,
+          "a truncation whose zeros the disk refuses fails");
+    OPS->release(&mnt, h);
+    refuse_from = refuse_to = 0;
+    check(!refused_stopped() && refused_told(file) == 1, "with an error for the file alone");
+    check(OPS->getattr(&mnt, file, &st) == 0 && st.size == REFUSED_OLD, "and its old size");
+    settle();
+    check(used_clusters() == used, "and the clusters it took are free again");
+    refused_again(file, other, "the volume of the refused zeros has nothing to find");
+    unmount_image();
+}
+
+/** The volumes of the refused rows: clusters of a sector and of a block. */
+static void refused_all(void)
+{
+    static const char *const opts[] = {"--junk", "--junk8"};
+
+    refused_rows(opts, 2);
+    refused_zeros_row(opts[0]);
+    refused_zeros_row(opts[1]);
+}
+
 /* The neighbour of `neighbour_rows`: a file of this many cache blocks. */
 #define NEIGHBOUR_BLOCKS 64u
 
@@ -3737,6 +3794,11 @@ int main(int argc, char **argv)
         }
         return fails != 0;
     }
+    if (argc > 1 && streq(argv[1], "--refused-only")) {
+        refused_all();
+        printf("fat32_hosttest: %s\n", fails == 0 ? "OK" : "failed");
+        return fails != 0;
+    }
     if (argc > 1 && streq(argv[1], "--undo-only")) {
         undo_rows();
         printf("fat32_hosttest: %s\n", fails == 0 ? "OK" : "failed");
@@ -3772,6 +3834,7 @@ int main(int argc, char **argv)
     mkdir_fail_row(1);
     undo_rows();
     number_rows();
+    refused_all();
     check(sleep_locks_held == 0, "every lock is given back");
     if (fails == 0) {
         printf("fat32_hosttest: OK\n");

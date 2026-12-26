@@ -9,6 +9,7 @@
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "bcache.h"
+#include "refused.h"
 
 void fat_change_begin(struct fat_change *c, struct block_device *dev, const char *type)
 {
@@ -73,7 +74,8 @@ int fat_change_write(struct fat_change *c, int durable)
             break; /* this place has its old bytes */
         }
         k_memcpy(b->data + s->off % BCACHE_BLOCK_BYTES, s->now, s->len);
-        rc = bcache_write(b);
+        refused_none(b, (uint32_t)(s->off % BCACHE_BLOCK_BYTES), s->len);
+        rc = bcache_write_beside(b);
         bcache_release(b);
         if (rc == 0 && (durable || done + 1 < c->n)) {
             rc = bcache_flush(c->dev);

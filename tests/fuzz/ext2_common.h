@@ -102,14 +102,6 @@ void vfs_wb_err_set(struct vfs_mount *mnt, int rc)
     (void)rc;
 }
 
-/** Nothing, as `vfs_wb_err_set`. */
-void vfs_ino_err_set(struct vfs_mount *mnt, uint64_t ino, int rc)
-{
-    (void)mnt;
-    (void)ino;
-    (void)rc;
-}
-
 /** A file given to the volume, for which a removal on another waits: none
  * does, since an input has one volume. */
 void vfs_given(struct vfs_mount *mnt, uint64_t ino)
@@ -122,14 +114,6 @@ void vfs_given(struct vfs_mount *mnt, uint64_t ino)
 int vfs_mount_gone(const struct vfs_mount *m)
 {
     return m->dev && (m->dev->flags & BLOCK_GONE);
-}
-
-/** The free of a file's own write-back error sequence: nothing, since no
- * input records one. */
-void vfs_ino_forget(struct vfs_mount *mnt, uint64_t ino)
-{
-    (void)mnt;
-    (void)ino;
 }
 
 /** The put of an unlinked file a shared mapping's record holds: nothing,
