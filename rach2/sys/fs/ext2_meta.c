@@ -192,7 +192,7 @@ int ext2_zone_check(struct ext2_mount *em, uint32_t ino, const char *what, ext2_
     if (ext2_run_ok(em, ino, b, 1)) {
         return 0;
     }
-    klog(KLOG_WARN, "ext2", "inode %d: %s %lu is out of range", (int)ino, what, (unsigned long)b);
+    klog(KLOG_WARN, "ext2", "inode %d: %s %llu is out of range", (int)ino, what, (uint64_t)b);
     ext2_mark_error(em);
     return -EIO;
 }
@@ -214,10 +214,10 @@ static int read_failed(struct ext2_mount *em, int kind, uint32_t ino, ext2_blk_t
         return rc;
     }
     if (ino != 0) {
-        klog(KLOG_WARN, "ext2", "inode %d: %s %lu cannot be read", (int)ino, read_rules[kind].what,
-             (unsigned long)b);
+        klog(KLOG_WARN, "ext2", "inode %d: %s %llu cannot be read", (int)ino, read_rules[kind].what,
+             (uint64_t)b);
     } else {
-        klog(KLOG_WARN, "ext2", "%s %lu cannot be read", read_rules[kind].what, (unsigned long)b);
+        klog(KLOG_WARN, "ext2", "%s %llu cannot be read", read_rules[kind].what, (uint64_t)b);
     }
     ext2_mark_error(em);
     return rc;
@@ -571,8 +571,8 @@ int ext2_zones_settle(struct jbd2_table *t)
     for (i = 0; i < t->count; i++) {
         run = *jbd2_table_at(t, i);
         if (last && run.phys - last->phys < last->count) {
-            klog(KLOG_WARN, "ext2", "block %lu is in two of the volume's own tables",
-                 (unsigned long)run.phys);
+            klog(KLOG_WARN, "ext2", "block %llu is in two of the volume's own tables",
+                 (uint64_t)run.phys);
             return -EUCLEAN;
         }
         if (last && last->block == run.block && last->phys + last->count == run.phys &&
@@ -794,13 +794,13 @@ static int write_run(struct ext2_mount *em, uint32_t owner, uint64_t off, struct
     int rc = 0;
 
     if (!ext2_writes(em)) {
-        klog(KLOG_WARN, "ext2", "write refused: the mount is read-only: block %d",
-             (int)(off >> em->block_shift));
+        klog(KLOG_WARN, "ext2", "write refused: the mount is read-only: block %llu",
+             off >> em->block_shift);
         return -EROFS;
     }
     if (write_unsealed(em, kind)) {
-        klog(KLOG_CRIT, "ext2", "block %lu is written without its checksum: refused",
-             (unsigned long)(off >> em->block_shift));
+        klog(KLOG_CRIT, "ext2", "block %llu is written without its checksum: refused",
+             off >> em->block_shift);
         return -EIO;
     }
     sync &= WRITE_WAY;
@@ -1077,12 +1077,11 @@ static int meta_hold(struct ext2_mount *em, int kind, ext2_blk_t blk, int use, s
 
     m->b = 0;
     if (use != META_READ && !ext2_writes(em)) {
-        klog(KLOG_WARN, "ext2", "write refused: the mount is read-only: block %lu",
-             (unsigned long)blk);
+        klog(KLOG_WARN, "ext2", "write refused: the mount is read-only: block %llu", (uint64_t)blk);
         return -EROFS;
     }
     if (ext2_writeback_has(em, (uint32_t)blk)) {
-        klog(KLOG_WARN, "ext2", "block %lu is in the write batch", (unsigned long)blk);
+        klog(KLOG_WARN, "ext2", "block %llu is in the write batch", (uint64_t)blk);
         return -EIO;
     }
     m->em = em;
@@ -1152,8 +1151,8 @@ int ext2_meta_get(struct ext2_mount *em, int kind, uint32_t ino, ext2_blk_t blk,
                   struct ext2_meta *m)
 {
     if (kind == META_DIR || kind == META_EXTENT) {
-        klog(KLOG_WARN, "ext2", "block %lu of kind %d is asked for without its node: refused",
-             (unsigned long)blk, kind);
+        klog(KLOG_WARN, "ext2", "block %llu of kind %d is asked for without its node: refused",
+             (uint64_t)blk, kind);
         m->b = 0;
         return -EIO;
     }

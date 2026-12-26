@@ -226,8 +226,8 @@ int ext4_extent_check(const struct ext2_meta *m)
         why = tree_entries_fault(m->em, m->ino, p);
     }
     if (why) {
-        klog(KLOG_WARN, "ext2", "inode %d: extent block %lu has %s", (int)m->ino,
-             (unsigned long)m->blk, why);
+        klog(KLOG_WARN, "ext2", "inode %d: extent block %llu has %s", (int)m->ino, (uint64_t)m->blk,
+             why);
         return -EUCLEAN;
     }
     return 0;
@@ -366,8 +366,8 @@ static int tree_find(struct ext2_mount *em, const struct ext2_node *n, uint32_t 
         (void)ext2_meta_put(&m, 0);
     }
     if (why) {
-        klog(KLOG_WARN, "ext2", "inode %d: extent node %lu of level %d has %s", (int)n->ino,
-             (unsigned long)blk, level, why);
+        klog(KLOG_WARN, "ext2", "inode %d: extent node %llu of level %d has %s", (int)n->ino,
+             (uint64_t)blk, level, why);
         ext2_mark_error(em);
         return -EIO;
     }
@@ -602,8 +602,8 @@ static int tree_given(const struct tree_change *c, ext2_blk_t blk, uint32_t coun
     if (node == 0) {
         return 0;
     }
-    klog(KLOG_WARN, "ext2", "inode %d: extent block %lu is free in the bitmap", (int)c->n->ino,
-         (unsigned long)node);
+    klog(KLOG_WARN, "ext2", "inode %d: extent block %llu is free in the bitmap", (int)c->n->ino,
+         (uint64_t)node);
     ext2_mark_error(c->em);
     return -EIO;
 }

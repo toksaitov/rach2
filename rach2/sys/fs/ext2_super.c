@@ -1553,10 +1553,9 @@ static int group_judge(const struct ext2_mount *em, uint32_t g)
     }
     if (bb < lo || bb >= hi || ib < lo || ib >= hi || it < lo || it >= hi || tables > hi - it) {
         klog(KLOG_WARN, "ext2",
-             "refused: group %d: bitmaps at %lu and %lu, table at %lu, "
-             "in blocks %lu to %lu",
-             (int)g, (unsigned long)bb, (unsigned long)ib, (unsigned long)it, (unsigned long)lo,
-             (unsigned long)hi);
+             "refused: group %d: bitmaps at %llu and %llu, table at %llu, "
+             "in blocks %llu to %llu",
+             (int)g, (uint64_t)bb, (uint64_t)ib, (uint64_t)it, (uint64_t)lo, (uint64_t)hi);
         return -EINVAL;
     }
     if (ext2_gd_count(gd, EXT2_GD_FREE_BLOCKS) > ext2_group_blocks(em, g) ||
@@ -2207,8 +2206,8 @@ static int ext2_mount_on(struct ext2_mount *em, struct vfs_mount *mnt, block_dev
     }
     mnt->root = root;
     mnt->sb_renames = em->log.used ? VFS_RENAMES_WHOLE : VFS_RENAMES_PLAIN;
-    klog(KLOG_INFO, "ext2", "mounted: %lu blocks of %d, %d inodes, %d groups%s",
-         (unsigned long)em->blocks, (int)em->block_size, (int)em->inodes, (int)em->groups,
+    klog(KLOG_INFO, "ext2", "mounted: %llu blocks of %d, %d inodes, %d groups%s",
+         (uint64_t)em->blocks, (int)em->block_size, (int)em->inodes, (int)em->groups,
          em->mode != EXT2_MODE_RW ? ", read-only" : "");
     return 0;
 }

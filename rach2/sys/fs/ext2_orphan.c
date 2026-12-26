@@ -245,11 +245,11 @@ int ext2_orphan_check(const struct ext2_meta *m)
     const uint8_t *tail = m->data + m->em->block_size - ORPHAN_TAIL;
 
     if (ext2_le32(tail) != ORPHAN_MAGIC) {
-        klog(KLOG_WARN, "ext2", "orphan file: block %d: bad magic", (int)m->blk);
+        klog(KLOG_WARN, "ext2", "orphan file: block %llu: bad magic", (uint64_t)m->blk);
         return -EIO;
     }
     if (m->em->csum.on && ext2_le32(tail + 4) != orphan_block_sum(m)) {
-        klog(KLOG_WARN, "ext2", "orphan file: block %d: bad checksum", (int)m->blk);
+        klog(KLOG_WARN, "ext2", "orphan file: block %llu: bad checksum", (uint64_t)m->blk);
         return -EIO;
     }
     return 0;
@@ -272,7 +272,7 @@ static int orphan_block_get(struct ext2_mount *em, uint32_t i, int use, struct e
     int rc = ext2_meta_get(em, META_ORPHAN, all->file_ino, all->blocks[i], use, m);
 
     if (rc == -EIO) {
-        klog(KLOG_WARN, "ext2", "orphan file: block %d cannot be used", (int)all->blocks[i]);
+        klog(KLOG_WARN, "ext2", "orphan file: block %llu cannot be used", (uint64_t)all->blocks[i]);
         ext2_mark_error(em);
     }
     return rc;
@@ -342,8 +342,8 @@ static int orphan_file_add(struct ext2_mount *em, struct ext2_orphan *o)
     place = orphan_place(&m, 0, 0);
     if (place == all->per) {
         (void)ext2_meta_put(&m, 0);
-        klog(KLOG_WARN, "ext2", "orphan file: block %d is full, with a place counted free",
-             (int)all->blocks[i]);
+        klog(KLOG_WARN, "ext2", "orphan file: block %llu is full, with a place counted free",
+             (uint64_t)all->blocks[i]);
         ext2_mark_error(em);
         return -EIO;
     }
@@ -575,8 +575,8 @@ static int orphan_file_map(struct ext2_mount *em, struct ext2_node *n)
         }
         for (k = 0; k < run.count && i < all->count; k++, i++) {
             if (orphan_block_twice(all->blocks, i, run.phys + k)) {
-                klog(KLOG_WARN, "ext2", "orphan file: block %d is in it twice",
-                     (int)(run.phys + k));
+                klog(KLOG_WARN, "ext2", "orphan file: block %llu is in it twice",
+                     (uint64_t)run.phys + k);
                 return -EIO;
             }
             all->blocks[i] = run.phys + k;

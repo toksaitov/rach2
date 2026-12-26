@@ -116,7 +116,7 @@ int ext2_dir_check(const struct ext2_meta *m)
     }
     at = dir_sum(m, &sum);
     if (at == 0 || ext2_le32(m->data + at) != sum) {
-        klog(KLOG_WARN, "ext2", "directory %d: block %d: %s", (int)m->ino, (int)m->blk,
+        klog(KLOG_WARN, "ext2", "directory %d: block %llu: %s", (int)m->ino, (uint64_t)m->blk,
              at == 0 ? "no place for a checksum" : "bad checksum");
         return -EIO;
     }

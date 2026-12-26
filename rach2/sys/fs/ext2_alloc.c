@@ -438,8 +438,8 @@ static int bitmap_check(struct ext2_mount *em, uint32_t g)
     }
     *state |= EXT2_GROUP_CHECKED;
     if (rc == 0) {
-        klog(KLOG_WARN, "ext2", "group %d: block bitmap %lu does not mark the group's tables used",
-             (int)g, (unsigned long)bitmap);
+        klog(KLOG_WARN, "ext2", "group %d: block bitmap %llu does not mark the group's tables used",
+             (int)g, (uint64_t)bitmap);
         ext2_mark_error(em);
     }
     return 0;
@@ -1006,8 +1006,8 @@ int ext2_block_refused(struct ext2_mount *em, uint32_t g, uint32_t bit)
     if (rc != 0) {
         return rc;
     }
-    klog(KLOG_WARN, "ext2", "block %lu is free in its bitmap but holds the volume's tables",
-         (unsigned long)b);
+    klog(KLOG_WARN, "ext2", "block %llu is free in its bitmap but holds the volume's tables",
+         (uint64_t)b);
     ext2_mark_error(em);
     return 1;
 }
@@ -1226,7 +1226,7 @@ static int run_alloc(struct ext2_mount *em, ext2_blk_t hint, int what, uint32_t 
  * buffer. */
 static void block_free_refused(struct ext2_mount *em, ext2_blk_t b, int cleared)
 {
-    klog(KLOG_WARN, "ext2", "free of block %lu, %s", (unsigned long)b,
+    klog(KLOG_WARN, "ext2", "free of block %llu, %s", (uint64_t)b,
          cleared ? "whose bit is clear" : "which is out of range");
     ext2_mark_error(em);
 }
@@ -1683,7 +1683,7 @@ static int attr_let_logged(struct ext2_mount *em, uint32_t ino, ext2_blk_t b)
         (void)ext2_meta_put(&m, 0);
     }
     if (rc == -EUCLEAN || rc == -EIO) {
-        klog(KLOG_WARN, "ext2", "inode %d: attribute block %lu %s", (int)ino, (unsigned long)b,
+        klog(KLOG_WARN, "ext2", "inode %d: attribute block %llu %s", (int)ino, (uint64_t)b,
              rc == -EIO ? "cannot be read" : "has no valid header");
         ext2_mark_error(em);
         return 0;
@@ -1762,8 +1762,8 @@ int ext2_attr_release(struct ext2_mount *em, uint32_t ino, ext2_blk_t b)
     if (rc == 1) {
         rc = 0;
     } else if (rc == 0 && (ext2_le32(raw) != EXT2_XATTR_MAGIC || ext2_le32(raw + 8) != 1)) {
-        klog(KLOG_WARN, "ext2", "inode %d: attribute block %lu has no valid header", (int)ino,
-             (unsigned long)b);
+        klog(KLOG_WARN, "ext2", "inode %d: attribute block %llu has no valid header", (int)ino,
+             (uint64_t)b);
         ext2_mark_error(em);
     } else if (rc == 0 && ext2_le32(raw + 4) > 1) {
         refs = ext2_le32(raw + 4);
@@ -1826,8 +1826,7 @@ void ext2_block_unwind(struct ext2_mount *em, ext2_blk_t b)
         }
     }
     if (rc != 0) {
-        klog(KLOG_WARN, "ext2", "block %lu: not freed after its operation failed",
-             (unsigned long)b);
+        klog(KLOG_WARN, "ext2", "block %llu: not freed after its operation failed", (uint64_t)b);
     }
 }
 
@@ -2152,8 +2151,8 @@ static int group_free_run(struct ext2_mount *em, uint32_t ino, uint32_t g, uint3
     }
     ext2_group_unlock(em, g);
     if ((uint32_t)freed < count) {
-        klog(KLOG_WARN, "ext2", "inode %d: free of %d blocks from %lu on, %d of them free already",
-             (int)ino, (int)count, (unsigned long)first, (int)count - freed);
+        klog(KLOG_WARN, "ext2", "inode %d: free of %d blocks from %llu on, %d of them free already",
+             (int)ino, (int)count, (uint64_t)first, (int)count - freed);
         ext2_mark_error(em);
     }
     return rc;

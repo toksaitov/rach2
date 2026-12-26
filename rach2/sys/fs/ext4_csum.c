@@ -177,8 +177,8 @@ static uint32_t attr_sum(const struct ext2_meta *m)
 int ext4_attr_check(const struct ext2_meta *m)
 {
     if (m->em->csum.on && ext2_le32(m->data + ATTR_CSUM) != attr_sum(m)) {
-        klog(KLOG_WARN, "ext2", "inode %d: attribute block %lu has a bad checksum", (int)m->ino,
-             (unsigned long)m->blk);
+        klog(KLOG_WARN, "ext2", "inode %d: attribute block %llu has a bad checksum", (int)m->ino,
+             (uint64_t)m->blk);
         return -EUCLEAN;
     }
     return 0;
@@ -226,8 +226,8 @@ int ext4_bitmap_check(const struct ext2_meta *m)
         (m->em->desc_size < EXT2_GD_BYTES || ext2_le16(at + DESC_HIGH) == sum >> 16)) {
         return 0;
     }
-    klog(KLOG_WARN, "ext2", "group %d: %s bitmap %lu has a bad checksum", (int)m->ino,
-         m->kind == META_BLOCK_BITMAP ? "block" : "inode", (unsigned long)m->blk);
+    klog(KLOG_WARN, "ext2", "group %d: %s bitmap %llu has a bad checksum", (int)m->ino,
+         m->kind == META_BLOCK_BITMAP ? "block" : "inode", (uint64_t)m->blk);
     return -EUCLEAN;
 }
 
