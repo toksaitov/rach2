@@ -237,6 +237,20 @@ static int take_subtype(struct vfs_mount *mnt, const struct fuse_options *o)
     return 0;
 }
 
+/** Give the namespace lock of `mnt`, a mount being made, whose lock nobody has
+ * taken, a class of its own for the lock checker. A write through passthrough
+ * holds it while it takes the locks of the backing file, which on some types
+ * are a file's write lock and then their mount's namespace lock. */
+static void mount_lock_class(struct vfs_mount *mnt)
+{
+#ifdef RACH2_LOCKDEP
+    static struct lockdep_key key;
+
+    lockdep_init_map(&mnt->ns.dep, "fuse mount", &key);
+#endif
+    (void)mnt;
+}
+
 /** Attach a fresh device connection and send INIT without waiting for the
  * daemon. It may start serving only after its mount helper has returned.
  * The device must have been opened in the mounter's user namespace, as
@@ -259,6 +273,7 @@ static int fuse_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags
     }
     wait_queue_init(&fs->dirs);
     wait_queue_init(&fs->wb_wait);
+    mount_lock_class(mnt);
     fs->mnt = mnt;
     fs->conn = fuse_device_conn((int)o.fd);
     if (!fs->conn) {
@@ -316,6 +331,7 @@ int fuse_mount_conn(struct vfs_mount *mnt, struct fuse_conn *fc)
     }
     wait_queue_init(&fs->dirs);
     wait_queue_init(&fs->wb_wait);
+    mount_lock_class(mnt);
     fs->mnt = mnt;
     fs->conn = fc;
     fs->default_permissions = 1;

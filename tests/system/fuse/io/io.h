@@ -13,6 +13,7 @@
 #define BACKING "/b" /* the tmpfs of the daemon's own files */
 #define DISK    "/d" /* the ext2 disk of a backing file */
 #define WRITTEN "/n" /* the tmpfs of a backing file whose writers are counted */
+#define STACKED "/t" /* the mount whose "p" passes through to that of PLACE */
 
 #define FUSE_GETXATTR     22u
 #define FUSE_FALLOCATE    43u
@@ -84,6 +85,7 @@ struct shared {
     uint32_t pass;          /* OPEN of "p" answers FOPEN_PASSTHROUGH */
     uint32_t attrs_stand;   /* the attributes given stand for a day */
     int32_t backing_id;     /* with the backing file of this identity */
+    int32_t stacked_id;     /* the same of the daemon of STACKED, which always does */
     uint32_t wb_offered;    /* INIT offered FUSE_WRITEBACK_CACHE */
     uint32_t wb_writes;     /* WRITEs of "w" that carry FUSE_WRITE_CACHE */
     uint32_t wb_plain;      /* WRITEs of "w" that do not */

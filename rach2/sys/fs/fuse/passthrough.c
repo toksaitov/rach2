@@ -658,6 +658,25 @@ int fuse_backing_sync(struct fuse_file *f, int data_only)
     return rc != 0 ? rc : kept;
 }
 
+/** Take the node lock of the backing file `file` for a write through a mount
+ * whose own the caller holds: 0, or -EINTR without it when SIGKILL ends the
+ * wait, `vfs_node_unlock` to follow either way. A FUSE mount has one such lock
+ * for all its files, so for the lock checker one that passes through in its
+ * turn is of a subclass by its depth, which is below that of the mount above
+ * it: 1 for a depth of 1, then 2 for none, and 0 for the lock a system call
+ * takes. */
+static int backing_lock(const struct vfs_ref *file)
+{
+    int rc;
+
+    if (fuse_mount_is(vfs_mount_base(file->mnt))) {
+        sleep_lock_subclass(FUSE_STACK_MOST - fuse_stack_depth(file->mnt));
+    }
+    rc = vfs_node_lock_killable(file);
+    sleep_lock_subclass(0);
+    return rc;
+}
+
 int32_t fuse_backing_write(struct fuse_file *f, const struct kernel_iovec *iov, int count,
                            uint64_t *offset, int append)
 {
@@ -679,7 +698,7 @@ int32_t fuse_backing_write(struct fuse_file *f, const struct kernel_iovec *iov, 
         return -EPERM; /* F_SETFL, which took O_APPEND away, asked the daemon's file alone */
     }
     vfs_write_lock(&file);
-    rc = vfs_node_lock_killable(&file);
+    rc = backing_lock(&file);
     if (rc == 0) {
         rc = append ? backing_append(f, &file, iov, count, bytes, offset)
                     : backing_write_vector(f, &file, iov, count, bytes, *offset);
