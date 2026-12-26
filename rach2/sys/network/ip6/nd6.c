@@ -10,6 +10,7 @@
 #include "../../lib/krandom.h"
 #include "../../lib/ksha256.h"
 #include "../../mm/kheap.h"
+#include "../../proc/refusal.h"
 #include "../../klog.h"
 #include "../../timer.h"
 #include "nd6.h"
@@ -1022,7 +1023,7 @@ int nd6_output(struct netdev *out, const uint8_t *hop, const uint8_t *dgram, uin
     copy = kmalloc(len);
     if (!copy) {
         net_mib6.ip6_out_discards++;
-        return -ENOBUFS;
+        return call_refused_note(-ENOBUFS);
     }
     k_memcpy(copy, dgram, len);
     return miss(out, hop, e, copy, len, mtu);
@@ -1044,7 +1045,7 @@ int nd6_output_whole(struct netdev *out, const uint8_t *hop, const uint8_t *hdr,
     copy = kmalloc(len);
     if (!copy) {
         net_mib6.ip6_out_discards++;
-        return -ENOBUFS;
+        return call_refused_note(-ENOBUFS);
     }
     k_memcpy(copy, hdr, IP6_HDR_SIZE);
     k_memcpy(copy + IP6_HDR_SIZE, payload, plen);

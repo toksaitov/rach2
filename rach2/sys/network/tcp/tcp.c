@@ -54,6 +54,7 @@
 #include "../../mm/usercopy.h"
 #include "../../panic.h"
 #include "../../proc/percpu.h"
+#include "../../proc/refusal.h"
 #include "../../fs/fowner.h"
 #include "../../timer.h"
 
@@ -3799,7 +3800,7 @@ int tcp_listen(struct socket *sock, uint16_t port)
     uint32_t flags, held;
 
     if (!tcb) {
-        return -ENOBUFS;
+        return call_refused_as(-ENOBUFS);
     }
     held = net_enter(); /* for the namespace, which may end */
     tcb->family = sock->family;
@@ -3911,7 +3912,7 @@ int tcp_connect(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port)
     }
     if (!tcb) {
         net_unlock(flags);
-        return -ENOBUFS;
+        return call_refused_as(-ENOBUFS);
     }
 
     tcb->family = sock->family;

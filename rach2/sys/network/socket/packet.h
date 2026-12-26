@@ -74,8 +74,8 @@ int packet_ifindex(struct socket *sock);
  * the other card's traffic. The socket's own `protocol` decides what of that
  * it is offered.
  *
- * Returns 0, -ENODEV for an index no interface has, or -ENOBUFS with no
- * memory. Takes `net_lock` itself.
+ * Returns 0, -ENODEV for an index no interface has, or `call_refused_as` of
+ * -ENOBUFS with no memory. Takes `net_lock` itself.
  */
 int packet_bind(struct socket *sock, int ifindex);
 

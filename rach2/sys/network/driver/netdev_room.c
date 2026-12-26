@@ -9,6 +9,7 @@
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
+#include "../../proc/refusal.h"
 
 int netdev_addr4_room(struct netdev *nd, int n)
 {
@@ -116,7 +117,7 @@ int netdev_join6(struct netdev *nd, const uint8_t *group)
             return -ENOBUFS;
         more = kmalloc((size_t)room * sizeof(*more));
         if (!more)
-            return -ENOBUFS;
+            return call_refused_note(-ENOBUFS);
         if (nd->ngroup6)
             k_memcpy(more, nd->group6, (size_t)nd->ngroup6 * sizeof(*more));
         kfree(nd->group6);

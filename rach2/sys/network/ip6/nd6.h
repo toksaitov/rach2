@@ -198,8 +198,9 @@ void nd6_rx(struct netdev *nd, const uint8_t *src, const uint8_t *dst, uint8_t h
  * be cut: a fragment, MLD's or a raw one with its own header. Should the
  * link's MTU fall below the datagram while it is held, it leaves in
  * fragments of the link's MTU, or is dropped, counted in FragFails, when it
- * may not be cut. Returns 0, or -ENOBUFS when the card refused the frame.
- * Called from `ip6_tx` with interrupts off.
+ * may not be cut. Returns 0, or -ENOBUFS when the card refused the frame, the
+ * cache has no entry for the hop, or no memory holds the datagram, noted by
+ * `call_refused_note`. Called from `ip6_tx` with interrupts off.
  */
 int nd6_output(struct netdev *out, const uint8_t *hop, const uint8_t *dgram, uint16_t len,
                uint32_t mtu);

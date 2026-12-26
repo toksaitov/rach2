@@ -8,6 +8,7 @@
  * host-deps: rach2/sys/network/socket/sockfilter.c
  * host-deps: rach2/sys/network/net_hook.c tests/host/compat/net_beside_none.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
+ * host-deps: tests/host/compat/current_none.c
  *
  * A datagram of the protocol a socket registered is queued, whole, with its
  * source, on the socket's own queue, and wakes the socket for data alone, so

@@ -16,6 +16,7 @@
 #include "input.h"
 #include "mouse.h"
 #include "proc/process.h"
+#include "proc/refusal.h"
 #include "proc/ns.h"
 #include "proc/cgroup/cgroup.h"
 #include "proc/device-bpf/devbpf.h"
@@ -194,10 +195,12 @@ struct kernel_mmsghdr {
 
 /**
  * Answer a send of `len` bytes that IP or UDP answered with `r`: `len`, or
- * `r` when it is an error other than -ENOBUFS.
+ * `r` when it is an error other than the -ENOBUFS of a full queue.
  *
- * -ENOBUFS says that a full driver queue lost the datagram, or that no
- * memory held it for the loopback backlog.
+ * -ENOBUFS says that a full driver queue lost the datagram, or that no memory
+ * was free to hold it, for which the call waits and sends it again, and fails
+ * with it in the end (`call_refused_end`), as a send does on Linux, which takes
+ * the memory before it hands the datagram on.
  * A datagram may be lost on the way in any case, and the sender's own timer
  * covers it. Linux, whose device queue stands in front of its driver, tells
  * a raw or UDP socket nothing of it without IP_RECVERR, and BusyBox ping
@@ -205,6 +208,7 @@ struct kernel_mmsghdr {
  */
 static int32_t dgram_sent(int r, int32_t len)
 {
+    r = call_refused_end(r);
     return r < 0 && r != -ENOBUFS ? r : len;
 }
 
@@ -263,7 +267,7 @@ static int32_t dgram_send(struct socket *sock, net_addr_t dst_ip, uint16_t dst_p
         return -EMSGSIZE;
     }
     if (sock->local_port == 0 && udp_bind_ephemeral(sock) == 0) {
-        return -EAGAIN;
+        return call_refused_as(-EAGAIN);
     }
     if (sock->shutdown & SOCK_SEND_SHUTDOWN) {
         return -EPIPE;
@@ -916,7 +920,7 @@ static int32_t bind_inet(struct socket *sock, net_addr_t ip, uint16_t port)
         if (port == 0) {
             if (udp_bind_ephemeral(sock) == 0) {
                 sock->local_ip = sock->family == AF_INET6 ? net_addr6(ip6_any, 0) : net_addr4(0);
-                return -EADDRINUSE;
+                return call_refused_as(-EADDRINUSE);
             }
             return 0;
         }
@@ -1435,7 +1439,7 @@ static int32_t packet_sendto(struct socket *sock, const struct dgram_msg *m, uin
                          (uint16_t)m->len);
         kfree(frame);
     }
-    return rc;
+    return call_refused_end(rc);
 }
 
 /**
@@ -2294,7 +2298,7 @@ static int32_t do_connect(fd_entry_t *entry, uintptr_t sa_ptr, int addrlen)
         }
         if (!entry->sock->local_port && !udp_bind_ephemeral(entry->sock)) {
             net_unlock(held);
-            return -EAGAIN;
+            return call_refused_as(-EAGAIN);
         }
         entry->sock->remote_ip = dst_ip;
         entry->sock->remote_port = dst_port;
@@ -2967,7 +2971,8 @@ static int32_t tcp_option_get(const struct socket *sock, int optname, int *val)
  * may not name (`socket_iface6`) or no route in the socket's network
  * namespace, -EADDRINUSE for a group the
  * socket has joined there, -EADDRNOTAVAIL for a leave of one it has not,
- * or -ENOBUFS past SOCK_GROUPS6 memberships or the interface's groups.
+ * -ENOBUFS past SOCK_GROUPS6 memberships or the interface's groups, or the
+ * -ENOMEM of `call_refused_end` with no memory for the interface's list.
  */
 static int32_t group6_change(struct socket *sock, int join, uintptr_t optval_ptr, int optlen)
 {
@@ -3030,7 +3035,7 @@ static int32_t group6_change(struct socket *sock, int join, uintptr_t optval_ptr
         }
     }
     net_unlock(flags);
-    return r;
+    return call_refused_end(r);
 }
 
 /** Whether `optname` is an option of SOL_IPV6 that `ipv6_set` keeps. */

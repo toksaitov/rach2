@@ -785,8 +785,8 @@ void tcp_port_unhold(uint16_t port);
  * Make `sock` a listener on `port`, at the address it bound or any, or on
  * the next ephemeral port when `port` is 0, and set `sock->local_port` to
  * the port. Returns 0, -EADDRINUSE when a listener has the port at an
- * address that meets this one or no ephemeral port is free, or -ENOBUFS with
- * no memory for a control block.
+ * address that meets this one or no ephemeral port is free, or
+ * `call_refused_as` of -ENOBUFS with no memory for a control block.
  */
 int tcp_listen(struct socket *sock, uint16_t port);
 
@@ -800,7 +800,8 @@ int tcp_listen(struct socket *sock, uint16_t port);
  * one that is not this machine's, -ENETUNREACH for an IPv4 group, which no
  * connection reaches, as on Linux, -EADDRINUSE when the socket's port already
  * has a connection to that peer, -EADDRNOTAVAIL when no ephemeral port is
- * free, or -ENOBUFS with no memory for a control block or its receive ring.
+ * free, or `call_refused_as` of -ENOBUFS with no memory for a control block or
+ * its receive ring, in which case nothing was sent and `sock` is as it was.
  */
 int tcp_connect(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port);
 

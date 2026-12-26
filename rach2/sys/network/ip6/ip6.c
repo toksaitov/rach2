@@ -24,6 +24,7 @@
 #include "../socket/raw.h"
 #include "../../proc/percpu.h"
 #include "../../mm/kheap.h"
+#include "../../proc/refusal.h"
 
 union net_mib6_cpu net_mib6_cpus[NR_CPUS] __attribute__((aligned(64)));
 
@@ -581,7 +582,7 @@ static int ip6_out_whole(struct netdev *out, const uint8_t *via, const uint8_t *
     const uint8_t *dst = dg + 24;
     uint32_t mtu = ip6_path_mtu(out, dst);
     uint8_t *copy = 0;
-    int r;
+    int r, looped;
 
     if (len > mtu) {
         if (dg[6] == IP6_NH_HOPOPTS) {
@@ -591,7 +592,7 @@ static int ip6_out_whole(struct netdev *out, const uint8_t *via, const uint8_t *
             copy = kmalloc(len);
             if (!copy) {
                 net_mib6.ip6_out_discards++;
-                return -ENOBUFS;
+                return call_refused_note(-ENOBUFS);
             }
             k_memcpy(copy, dg, len);
             dg = copy;
@@ -612,10 +613,18 @@ static int ip6_out_whole(struct netdev *out, const uint8_t *via, const uint8_t *
     if ((opts & IP6_TXF_LOOP) && !out->loopback && ip6_is_multicast(dst) &&
         netdev_member6(out, dst)) {
         /* The copy is this machine's to receive whether or not the wire
-         * takes the original, as Linux loops it back before the card. */
-        if (ip_loop_put_on(dg, len, out->index) != 0) {
+         * takes the original, as Linux loops it back before the card, and
+         * Linux takes it with GFP_ATOMIC. */
+        looped = ip_loop_put_on(dg, len, out->index) == 0;
+        if (!looped) {
             net_mib6.ip6_out_discards++;
+            call_refused_forget();
         }
+        r = ip6_emit(out, via, dg, len, dg[6] == IP6_NH_HOPOPTS ? 0 : mtu);
+        if (r != 0 && looped) {
+            call_refused_forget();
+        }
+        return r;
     }
     return ip6_emit(out, via, dg, len, dg[6] == IP6_NH_HOPOPTS ? 0 : mtu);
 }
@@ -742,7 +751,7 @@ static int ip6_tx_hooked(struct netdev *out, uint8_t *via, const uint8_t *payloa
 
     if (!dg) {
         net_mib6.ip6_out_discards++;
-        return -ENOBUFS;
+        return call_refused_note(-ENOBUFS);
     }
     if (dg != ip6_tx_buf) {
         k_memcpy(dg, ip6_tx_buf, hlen);
@@ -891,7 +900,7 @@ int ip6_tx_whole(const uint8_t *dg, uint32_t len, const uint8_t *dst, int ifinde
     copy = len <= sizeof(ip6_tx_buf) ? ip6_tx_buf : kmalloc(len);
     if (!copy) {
         net_mib6.ip6_out_discards++;
-        return -ENOBUFS;
+        return call_refused_note(-ENOBUFS);
     }
     k_memcpy(copy, dg, len);
     r = ip6_hooks_tx(&out, via, copy, len, ifindex, 0);

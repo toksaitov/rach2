@@ -1042,8 +1042,8 @@ struct netdev *netdev_owner6(const uint8_t *addr);
 /**
  * Make `nd` a member of the IPv6 multicast group `group`, or count one more
  * join of a group it is a member of. Returns 0, -EINVAL for an address that
- * is no group or a NULL `nd`, or -ENOBUFS when the heap has no room for
- * another group. Call under net_lock.
+ * is no group or a NULL `nd`, or -ENOBUFS, noted by `call_refused_note`, when
+ * the heap has no room for another group. Call under net_lock.
  */
 int netdev_join6(struct netdev *nd, const uint8_t *group);
 

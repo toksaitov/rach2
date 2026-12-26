@@ -13,6 +13,7 @@
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
+#include "../../proc/refusal.h"
 #include "../../serial.h"
 #include "../../proc/wait_queue.h"
 
@@ -115,7 +116,7 @@ int packet_bind(struct socket *sock, int ifindex)
     b = kzalloc(sizeof(*b));
     if (!b) {
         net_unlock(flags);
-        return -ENOBUFS;
+        return call_refused_as(-ENOBUFS);
     }
     b->sock = sock;
     b->ifindex = ifindex;

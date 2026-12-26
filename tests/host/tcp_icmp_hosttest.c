@@ -10,6 +10,7 @@
  * host-deps: rach2/sys/lib/rbtree.c tests/host/compat/svctimer_host.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
  * host-deps: rach2/sys/network/net_hook.c tests/host/compat/net_beside_none.c
+ * host-deps: tests/host/compat/current_none.c
  *
  * A router or the peer's host answers a segment it cannot deliver with an
  * ICMP or ICMPv6 error that quotes the segment's ports and sequence.

@@ -35,6 +35,7 @@
 #include "../../lib/kstring.h"
 #include "../../lib/refcount.h"
 #include "../../mm/kheap.h"
+#include "../../proc/refusal.h"
 #include "../../timer.h"
 
 /**
@@ -357,11 +358,11 @@ static struct ip_hold *ip_hold_of(const struct netdev *out, uint32_t hop)
  * when it leaves, or 0 for one that may not be cut. The first datagram to
  * wait for `hop` starts its search with an ARP request, and a later one
  * joins the search under way and asks nothing, as Linux's
- * __neigh_event_send does. A datagram no memory holds is dropped, as a send
- * promises no delivery.
+ * __neigh_event_send does. Returns 0, or -ENOBUFS for a datagram no memory
+ * holds, which is dropped.
  */
-static void ip_hold_put(struct netdev *out, uint32_t hop, const uint8_t *hdr,
-                        const uint8_t *payload, uint16_t plen, uint32_t mtu)
+static int ip_hold_put(struct netdev *out, uint32_t hop, const uint8_t *hdr, const uint8_t *payload,
+                       uint16_t plen, uint32_t mtu)
 {
     uint16_t hlen = (uint16_t)((hdr[0] & 0x0F) * 4);
     uint16_t len = (uint16_t)(hlen + plen);
@@ -374,7 +375,7 @@ static void ip_hold_put(struct netdev *out, uint32_t hop, const uint8_t *hdr,
 
     if (!copy) {
         net_mib.ip_out_discards++;
-        return;
+        return call_refused_note(-ENOBUFS);
     }
     for (i = 0; i < IP_HOLD_SLOTS; i++) {
         struct ip_hold *c = &ip_hold[i];
@@ -405,6 +406,7 @@ static void ip_hold_put(struct netdev *out, uint32_t hop, const uint8_t *hdr,
     if (!search) {
         arp_request(out, hop);
     }
+    return 0;
 }
 
 /** Send the held datagram `h`, taken out of its slot, by `nd` to `mac`, as
@@ -813,7 +815,7 @@ int ip_loop_put_parts(const uint8_t *hdr, uint32_t hlen, const uint8_t *payload,
     }
     d = kmalloc(sizeof(*d) + total_len);
     if (!d) {
-        return -ENOBUFS;
+        return call_refused_note(-ENOBUFS);
     }
     at = (uint8_t *)(d + 1);
     k_memcpy(at, hdr, hlen);
@@ -845,7 +847,7 @@ int ip_loop_put_frame(struct netdev *to, const uint8_t *frame, uint32_t len)
     }
     d = kmalloc(sizeof(*d) + len);
     if (!d) {
-        return -ENOBUFS;
+        return call_refused_note(-ENOBUFS);
     }
     k_memcpy(d + 1, frame, len);
     d->dev = to;
@@ -980,8 +982,7 @@ static int ip_emit(struct netdev *out, uint32_t route_ip, uint32_t dst_ip, const
     if (!to && arp_lookup(out, route_ip, dst_mac)) {
         to = dst_mac;
     } else if (!to) {
-        ip_hold_put(out, route_ip, buf, buf + hlen, (uint16_t)(len - hlen), mtu);
-        return 0;
+        return ip_hold_put(out, route_ip, buf, buf + hlen, (uint16_t)(len - hlen), mtu);
     }
     sent = ethernet_tx(out, to, ETH_TYPE_IP, buf, len);
     if (sent == ETHERNET_TX_TOOLONG) {
@@ -1027,8 +1028,8 @@ static void ip_options_later(uint8_t *h, uint32_t hlen)
  * fragment keeps `hdr`'s MF, so that a fragment forwarded is cut again as
  * RFC 791 cuts it; fragments after the first carry only the options to be
  * copied (`ip_options_later`). The first fragment that cannot leave ends
- * the send, counted in FragFails. Returns 0, -EMSGSIZE or -ENOBUFS, as
- * `ip_tx_opts` says.
+ * the send, counted in FragFails, which is not made again once one has left.
+ * Returns 0, -EMSGSIZE or -ENOBUFS, as `ip_tx_opts` says.
  */
 static int ip_fragment_to(struct netdev *out, const uint8_t *mac, const uint8_t *hdr,
                           const uint8_t *payload, uint16_t plen, uint32_t mtu, uint8_t *buf)
@@ -1059,6 +1060,9 @@ static int ip_fragment_to(struct netdev *out, const uint8_t *mac, const uint8_t 
         sent = ethernet_tx(out, mac, ETH_TYPE_IP, buf, (uint16_t)(hlen + n));
         if (sent != NETDEV_TX_OK) {
             net_mib.ip_frag_fails++;
+            if (off != 0) {
+                call_refused_forget();
+            }
             if (sent == ETHERNET_TX_TOOLONG) {
                 return -EMSGSIZE;
             }
@@ -1089,8 +1093,7 @@ static int ip_fragment(struct netdev *out, uint32_t route_ip, uint32_t src, uint
         return ip_fragment_to(out, to, hdr, payload, plen, mtu, ip_tx_buf);
     }
     if (!arp_lookup(out, route_ip, mac)) {
-        ip_hold_put(out, route_ip, hdr, payload, plen, mtu);
-        return 0;
+        return ip_hold_put(out, route_ip, hdr, payload, plen, mtu);
     }
     return ip_fragment_to(out, mac, hdr, payload, plen, mtu, ip_tx_buf);
 }
@@ -1125,14 +1128,13 @@ static int ip_out_whole(struct netdev *out, uint32_t hop, const uint8_t *dg, uin
     if (!to && arp_lookup(out, hop, mac)) {
         to = mac;
     } else if (!to) {
-        ip_hold_put(out, hop, dg, dg + hlen, (uint16_t)(len - hlen), mtu);
-        return 0;
+        return ip_hold_put(out, hop, dg, dg + hlen, (uint16_t)(len - hlen), mtu);
     }
     if (dg == ip_tx_buf) {
         copy = kmalloc(len);
         if (!copy) {
             net_mib.ip_out_discards++;
-            return -ENOBUFS;
+            return call_refused_note(-ENOBUFS);
         }
         k_memcpy(copy, dg, len);
         dg = copy;
@@ -1334,7 +1336,7 @@ static int ip_tx_hooked(struct netdev *out, uint32_t hop, const uint8_t *payload
 
     if (!dg) {
         net_mib.ip_out_discards++;
-        return -ENOBUFS;
+        return call_refused_note(-ENOBUFS);
     }
     room = dg == ip_tx_buf ? ETH_MTU : len;
     if (dg != ip_tx_buf) {
@@ -1414,9 +1416,10 @@ done:
  * ARP is reported sent, since a datagram lost when no reply comes is not an
  * error a sender is told about. A frame `ethernet_tx` finds too long is
  * EMSGSIZE, which no retry passes, and a frame the driver refused is
- * ENOBUFS. With no packet hook to see it, a datagram is never gathered
- * whole: its header and payload go onto the loopback backlog in two parts,
- * and its fragments are cut from the payload where it lies.
+ * ENOBUFS, as is want of memory, for which the call that sends waits
+ * (`call_refused_note`). With no packet hook to see it, a datagram is never
+ * gathered whole: its header and payload go onto the loopback backlog in two
+ * parts, and its fragments are cut from the payload where it lies.
  */
 int ip_tx_opts(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payload, uint16_t plen,
                uint8_t ttl, int pmtudisc, int ifindex)
@@ -1828,17 +1831,22 @@ static int loop_drain_begin(struct loop_queue *q, int from)
  * the drain up under the queue's lock, so a timer or an idle wait that is
  * refused the drain leaves what is there to the other, or to whom that one
  * leaves it, and a thread's return waits for its own (`loop_drain_begin`).
+ *
+ * A thread that waits inside its call may be the one that drains, and what a
+ * delivery is refused is no refusal of that call (`call_marks_keep`).
  */
 static int loop_drain(struct loop_queue *q, int from)
 {
     int budget = netdev_budget, spent, work;
     uint32_t usecs = netdev_budget_usecs < 0 ? 0u : (uint32_t)netdev_budget_usecs;
     struct timer_watch watch;
+    struct call_marks marks;
     unsigned cpu = arch_cpu_id();
 
     if (!loop_drain_begin(q, from)) {
         return 0;
     }
+    call_marks_keep(&marks);
     loop_softnet[cpu].n.draining = q;
     timer_watch_start(&watch);
     for (;;) {
@@ -1859,6 +1867,7 @@ static int loop_drain(struct loop_queue *q, int from)
         loop_ask_drain(q, loop_queue_of(current_proc) ? 0 : current_proc);
     }
     spin_unlock(&q->lock);
+    call_marks_put(&marks);
     return 1;
 }
 

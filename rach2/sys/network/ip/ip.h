@@ -203,9 +203,11 @@ int ip_tx_from(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payl
  * refused it, as its ip_finish_output does. Returns a negative errno
  * for what the caller must hear about: -EMSGSIZE for a payload past
  * IP_PAYLOAD_MAX, or past the MTU under IP_PMTUDISC_DO or PROBE, counted
- * in FragFails; -ENETUNREACH for a destination with no route, -ENOBUFS when
- * no memory holds a datagram for the loopback backlog or the driver did not
- * take a frame; -EOPNOTSUPP for a broadcast of
+ * in FragFails; -ENETUNREACH for a destination with no route, -ENOBUFS when the
+ * driver did not take a frame, or when no memory holds a datagram for the
+ * loopback backlog or for the ARP reply, which the mark of the caller's system
+ * call keeps unless a fragment has left (`call_refused_note`); -EOPNOTSUPP for
+ * a broadcast of
  * anything but UDP; and -EINVAL for a datagram from 127/8 to an address
  * that is not this machine's, which no card may carry. A datagram is sent in
  * the network namespace `ip_ns`, by its interfaces, routes and rules; in a
@@ -359,8 +361,9 @@ void ip_pmtu_ns_gone(const struct netns *ns);
  * the input queue, those no drain has taken yet, which drops it, counts the
  * drop on this processor and as `lo`'s receive drop and logs the first, as
  * Linux's loopback_xmit ignores the drop of enqueue_to_backlog; -EMSGSIZE
- * past `lo`'s MTU, NETDEV_LOOPBACK_MTU; or -ENOBUFS when no memory holds
- * the datagram. Called with interrupts off.
+ * past `lo`'s MTU, NETDEV_LOOPBACK_MTU; or -ENOBUFS, noted by
+ * `call_refused_note`, when no memory holds the datagram. Called with
+ * interrupts off.
  */
 int ip_loop_put(const uint8_t *dgram, uint32_t total_len);
 
@@ -381,8 +384,9 @@ int ip_loop_put_parts(const uint8_t *hdr, uint32_t hlen, const uint8_t *payload,
  * ETH_MTU, on the loopback backlog for `ethernet_rx` to take on `to`, as
  * Linux's veth_xmit hands a frame to its peer through netif_rx: a send
  * never runs the receive of the frame inside itself. Returns 0, or -ENOBUFS
- * when no memory holds it or more than `netdev_max_backlog` wait on the
- * input queue, which counts as a receive drop of `to`. Called with
+ * when no memory holds it, noted by `call_refused_note`, or when more than
+ * `netdev_max_backlog` wait on the input queue, which counts as a receive drop
+ * of `to`. Called with
  * interrupts off.
  */
 int ip_loop_put_frame(struct netdev *to, const uint8_t *frame, uint32_t len);

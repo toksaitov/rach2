@@ -9,6 +9,7 @@
 #include "../../lib/kstring.h"
 #include "../../lib/krandom.h"
 #include "../../mm/kheap.h"
+#include "../../proc/refusal.h"
 #include "../../timer.h"
 #include "ip6.h"
 #include "icmp6.h"
@@ -400,7 +401,7 @@ int frag6_output(struct netdev *out, const uint8_t *via, const uint8_t *src, con
         buf = kmalloc(mtu);
         if (!buf) {
             net_mib6.ip6_frag_fails++;
-            return -ENOBUFS;
+            return call_refused_note(-ENOBUFS);
         }
     }
     for (off = 0; off < plen; off += unit) {
@@ -417,6 +418,9 @@ int frag6_output(struct netdev *out, const uint8_t *via, const uint8_t *src, con
         r = ip6_emit(out, via, buf, IP6_HDR_SIZE + IP6_FRAG_HDR_SIZE + n, 0);
         if (r != 0) {
             net_mib6.ip6_frag_fails++;
+            if (off != 0) {
+                call_refused_forget(); /* a part has left */
+            }
             break;
         }
         net_mib6.ip6_frag_creates++;

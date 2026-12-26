@@ -18,6 +18,7 @@
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
+#include "../../proc/refusal.h"
 #include "../../serial.h"
 #include "../../proc/wait_queue.h"
 
@@ -70,7 +71,7 @@ int raw_register(struct socket *sock, uint8_t proto, int echo)
     b = kzalloc(sizeof(*b));
     if (!b) {
         net_unlock(flags);
-        return -ENOBUFS;
+        return call_refused_as(-ENOBUFS);
     }
     b->sock = sock;
     b->proto = proto;

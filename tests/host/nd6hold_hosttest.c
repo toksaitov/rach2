@@ -8,6 +8,7 @@
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/svctimer_host.c
  * host-deps: tests/host/compat/ip_tx_none.c tests/host/compat/net_beside_none.c
  * host-deps: tests/host/compat/net_config_none.c
+ * host-deps: tests/host/compat/current_none.c
  *
  * The neighbour cache holds the datagrams to a hop while it solicits the
  * hop's address. A datagram of 6000 bytes leaves a card of MTU 1500 as five

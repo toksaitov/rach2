@@ -11,6 +11,7 @@
  * host-deps: tests/host/compat/net_config_none.c
  * host-deps: tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/bind_host.c
+ * host-deps: tests/host/compat/current_none.c
  *
  * The table is small and it decides three things no single driver can be
  * asked about: which card a machine with more than one gets, what happens to

@@ -78,9 +78,9 @@ struct sock_dgram;
  * Register `sock` to receive protocol `proto` of IPv4, or of IPv6 when
  * `sock` is an AF_INET6 socket, as an ICMP datagram socket with an echo
  * identifier of its own when `echo` is set, or change the protocol of a
- * registration it has. Returns 0, or -ENOBUFS with no memory. Called when
- * the socket is created, since a raw socket's protocol is chosen there and
- * not by a later bind. Takes `net_lock` itself.
+ * registration it has. Returns 0, or `call_refused_as` of -ENOBUFS with no
+ * memory. Called when the socket is created, since a raw socket's protocol is
+ * chosen there and not by a later bind. Takes `net_lock` itself.
  */
 int raw_register(struct socket *sock, uint8_t proto, int echo);
 

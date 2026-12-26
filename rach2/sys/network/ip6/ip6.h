@@ -291,8 +291,10 @@ void ip6_rx(struct netdev *nd, const uint8_t *data, uint16_t len);
  * where the namespace has more than one card, or for a source that is not this
  * machine's, -ENETUNREACH for a destination no route reaches,
  * -EADDRNOTAVAIL when the interface has no source address to use, or
- * -ENOBUFS when no memory holds a datagram for the loopback backlog or the
- * driver did not take a frame.
+ * -ENOBUFS when the driver did not take a frame, or when no memory holds a
+ * datagram for the loopback backlog or for its neighbour's answer, which the
+ * mark of the caller's system call keeps unless a part of the datagram has left
+ * (`call_refused_note`).
  *
  * The datagram is built in a buffer of this file's, so the caller has
  * interrupts off (a bracket of net.h in a system call).
