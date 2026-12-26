@@ -450,7 +450,7 @@ static int checked_since(struct ext2_mount *em)
     if (em->mode != EXT2_MODE_STOPPED && nodes_unlinked(em) == 0) {
         return 0;
     }
-    bcache_forget(em->dev, 1024 >> BCACHE_BLOCK_SHIFT);
+    bcache_forget(em->dev, 1024 >> em->cache_shift);
     rc = ext2_read_bytes(em, READ_QUIET, 0, 1024 + 64, raw, sizeof(raw));
     if (rc == 0 && ext2_le32(raw) != em->last_check) {
         klog(KLOG_WARN, "ext2", "remount: the volume was checked since it was stopped: unmount it");
@@ -1789,6 +1789,21 @@ static int cache_fit(struct ext2_mount *em)
     return 0;
 }
 
+/** Have the cache keep the volume of `em` in the blocks it had (`cache_fit`),
+ * after its buffers were dropped, which ends that, and the volume could not be
+ * read again: the mount goes on reading by the keys of its own size. Nobody
+ * holds a buffer of it and none is dirty, so this does not fail. */
+static void cache_restore(struct ext2_mount *em)
+{
+    int rc = bcache_set_block(em->dev, em->cache_bytes);
+
+    if (rc != 0) {
+        klog(KLOG_CRIT, "ext2", "remount: the cache's blocks are not %d bytes again (%d)",
+             (int)em->cache_bytes, rc);
+        ext2_mark_error(em);
+    }
+}
+
 /**
  * Read the superblock and the group descriptors into `em`, for a mount asked
  * for with `flags`, each field checked before anything uses it. It may be asked
@@ -1940,6 +1955,9 @@ static int volume_again(struct ext2_mount *em, const char **why)
         dcache_forget_mount(em->mnt);
         vfs_seq_end();
         rc = volume_read(now, 0, why);
+        if (now->cache_bytes != em->cache_bytes) {
+            cache_restore(em);
+        }
     }
     if (rc == 0) {
         rc = zones_inodes(now, why);

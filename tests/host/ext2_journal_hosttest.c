@@ -478,6 +478,7 @@ static const struct shape shapes[] = {
 #define SHAPES 4 /* those with a journal */
 static const struct shape plain[] = {{"4 KiB, no journal", 4096, 10, 0, &vfs_ext2_type},
                                      {"4 KiB, no journal, as ext4", 4096, 10, 0, &vfs_ext4_type}};
+static const struct shape plain_small = {"1 KiB, no journal", 1024, 8, 0, &vfs_ext2_type, 0, 0};
 
 /* Volumes with the features of ext4: each alone, and all that mke2fs gives a
  * volume by default. */
@@ -1948,16 +1949,58 @@ static void owner_rows(void)
 static void large_rows(void)
 {
     static const int four[] = {0, 1, FOUR_SUMLESS, 6};
-    static const struct shape small = {"1 KiB, no journal", 1024, 8, 0, &vfs_ext2_type, 0, 0};
     unsigned i;
 
     large_file(&plain[0]);
-    large_file(&small);
+    large_file(&plain_small);
     large_file(&shapes[0]);
     large_file(&shapes[1]);
     for (i = 0; i < sizeof(four) / sizeof(four[0]); i++) {
         large_file(&fours[four[i]]);
     }
+}
+
+/** Whether the file "a" has the first `size` of `bytes`. */
+static int unread_same(uint32_t size)
+{
+    void *node = 0, *open = 0;
+    int32_t got;
+
+    went(OPS->lookup(&mnt, mnt.root, "a", &node), "the look-up");
+    went(OPS->open(&mnt, node, 0, &open), "the open");
+    memset(back, 0, size);
+    got = OPS->read(&mnt, open, back, size, 0);
+    OPS->release(&mnt, open);
+    OPS->put(&mnt, node);
+    return got == (int32_t)size && memcmp(back, bytes, size) == 0;
+}
+
+/** A remount to write whose second reading of the volume `s` fails, since the
+ * superblock is none by then, leaves a mount that reads on, and that is made to
+ * write once the superblock is there again. */
+static void changed_unread(const struct shape *s)
+{
+    uint8_t *made = volume_make(s);
+
+    row_begin(made, s->name);
+    recording = 0;
+    step = "a superblock that is none";
+    went(volume_mount(s->type, 0, ""), "the mount");
+    name_make(mnt.root, "a", 300000);
+    went(volume_unmount(), "the unmount");
+    went(volume_mount(s->type, VFS_MS_RDONLY, ""), "the mount to read");
+    check(unread_same(300000), "the file before the remount");
+    disk[SB + 56] ^= 1;
+    check(OPS->remount(&mnt, 0, "") == -EINVAL, "the remount is not refused: %.200s", records);
+    check(unread_same(300000), "the file after a remount that was refused");
+    disk[SB + 56] ^= 1;
+    went(OPS->remount(&mnt, 0, ""), "the second remount");
+    mnt.flags &= ~VFS_MS_RDONLY;
+    check(unread_same(300000), "the file after the remount");
+    name_make(mnt.root, "b", 5000);
+    went(volume_unmount(), "the last unmount");
+    busy_judge("the end");
+    free(made);
 }
 
 /** The rows of a volume that somebody else changed under a mount to read, which
@@ -1972,6 +2015,9 @@ static void changed_rows(void)
         changed_open(&fours[four[i]]);
         changed_leaf(&fours[four[i]]);
     }
+    changed_unread(&plain[0]);
+    changed_unread(&plain_small);
+    changed_unread(&shapes[0]);
 }
 
 /** A volume whose descriptors say that every block and inode of a group is
