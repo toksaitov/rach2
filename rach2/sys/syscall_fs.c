@@ -21521,9 +21521,42 @@ struct core_file {
     uint64_t written;
 };
 
+/* The records of core files their file systems cut short: at most
+ * CORE_CUT_BURST in CORE_CUT_WINDOW ticks, Linux's ten in five seconds of
+ * `coredump_report_failure`, since any program can cause one. */
+#define CORE_CUT_WINDOW (5u * TICK_HZ)
+#define CORE_CUT_BURST  10u
+
+/**
+ * Log that the file `cf` writes took no more of the current process's core at
+ * its place, for the -errno `error`: a full disk, or the largest size the file
+ * system gives a file, 16 TiB less a page on a tmpfs. The wait status has only
+ * the core bit left out, as at RLIMIT_CORE, which the user chose and which
+ * makes no record.
+ */
+static void core_cut(const struct core_file *cf, int32_t error)
+{
+    static uint64_t window;
+    static uint32_t lines;
+    uint64_t now = tick_count();
+
+    if (now - window >= CORE_CUT_WINDOW) {
+        window = now;
+        lines = 0;
+    }
+    if (lines >= CORE_CUT_BURST) {
+        return;
+    }
+    lines++;
+    klog(KLOG_WARN, "core", "cut short: pid %d (%s): the file takes nothing at %lu KiB: error %d",
+         (int)current_proc->tgid, current_proc->comm, (unsigned long)(cf->pos / 1024u),
+         (int)-error);
+}
+
 /** The core file's writer for `core_write`: `len` bytes of `buf` at the
  * file's place, or a hole of `len` bytes for a null `buf`. Returns 0 or the
- * write's error; a short write is a full disk, -ENOSPC. Each piece takes
+ * write's error, which it logs (`core_cut`); a short write is a full disk,
+ * -ENOSPC. Each piece takes
  * the file's write lock and then its node lock (`vfs_write_lock`), as
  * write(2) does, so that it never lands between the pieces of another
  * process's write. A file a loop
@@ -21564,11 +21597,12 @@ static int32_t core_file_put(void *ctx, const void *buf, uint32_t len)
         }
         vfs_node_unlock(&file);
         vfs_write_unlock(&file);
-        if (n < 0) {
-            return n;
+        if (n >= 0 && (uint32_t)n != len) {
+            n = -ENOSPC;
         }
-        if ((uint32_t)n != len) {
-            return -ENOSPC;
+        if (n < 0) {
+            core_cut(cf, n);
+            return n;
         }
         cf->end = cf->pos + len;
         cf->written += len;

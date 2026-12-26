@@ -36,8 +36,9 @@
  * frees what the descriptor holds. With a limit of the bytes the dump writes
  * before the zero at its end, the zero must not be written, the file must end
  * with the last page written and the call must answer EFBIG; with one byte
- * more, the zero is written at the file's last byte. On a mount with `sync`
- * one fdatasync must follow the last byte.
+ * more, the zero is written at the file's last byte. A file that takes no more
+ * must make a record, ten at most in five seconds, and the limit none. On a
+ * mount with `sync` one fdatasync must follow the last byte.
  *
  * The refault rows write 32 bytes through `file_lock` and
  * `file_write_locked` as on a type that sets `file_locked`, whose file has
@@ -248,6 +249,9 @@ static int cwd_node, core_node;
 static int core_made, opens, releases, ns_depth;
 static uint8_t file[MODEL_LENGTH];
 static uint32_t file_len, file_written;
+/* The most bytes the model gives the file, as a full disk or a type's largest
+ * size does. */
+static uint32_t file_room = MODEL_LENGTH;
 
 /* What the process sharing the table does while the dump waits, and what
  * its calls answered. */
@@ -272,6 +276,25 @@ static int caps_next, caps_left;
  * ran; and how often the buffer was brought in. */
 static void (*competitor)(void);
 static int competitor_runs, prefaults;
+
+/* The records the kernel made, and the uptime in ticks, which a row sets. */
+static int records;
+static uint64_t ticks;
+
+/** Count a record. */
+void klog(int level, const char *subsystem, const char *format, ...)
+{
+    (void)level;
+    (void)subsystem;
+    (void)format;
+    records++;
+}
+
+/** The uptime the row set. */
+uint64_t tick_count(void)
+{
+    return ticks;
+}
 
 /** Record every failed invariant. */
 static void check(int ok, const char *what)
@@ -901,7 +924,7 @@ int32_t vfs_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t
         sharer_writes++;
         return (int32_t)count;
     }
-    if (offset + count > sizeof(file)) {
+    if (offset + count > file_room) {
         return -EFBIG;
     }
     if (row_buf && absent_at != NO_ABSENT && (const char *)buf <= row_buf + absent_at &&
@@ -2808,6 +2831,49 @@ static void trailing_zero_limit(void)
     row_end();
 }
 
+/**
+ * A file that takes no more of the dump makes one record and answers the
+ * write's error, a refused zero at the file's end too, and a dump the limit
+ * cuts makes none, nor does a whole one. Of thirty such dumps at one moment ten
+ * make a record, and one five seconds later makes one again.
+ */
+static void core_cut_rows(void)
+{
+    int i;
+
+    ticks = 100u * TICK_HZ;
+    records = 0;
+    row_begin();
+    check(fs_core_file(SIGABRT, 0xFFFFFFFFu) == 0 && records == 0, "a whole core makes no record");
+    row_end();
+    row_begin();
+    check(fs_core_file(SIGABRT, MODEL_HEADER) == -EFBIG && records == 0,
+          "a core the limit cut makes no record");
+    row_end();
+    file_room = PAGE_SIZE;
+    row_begin();
+    check(fs_core_file(SIGABRT, 0xFFFFFFFFu) == -EFBIG && records == 1,
+          "a core whose file takes no more makes one record");
+    row_end();
+    file_room = 2u * PAGE_SIZE;
+    row_begin();
+    check(fs_core_file(SIGABRT, 0xFFFFFFFFu) == -EFBIG && records == 2,
+          "and so does one whose file does not take the zero at its end");
+    row_end();
+    for (i = 0; i < 28; i++) {
+        row_begin();
+        check(fs_core_file(SIGABRT, 0xFFFFFFFFu) == -EFBIG, "each of thirty cut cores says so");
+        row_end();
+    }
+    check(records == 10, "thirty cut cores at one moment make ten records");
+    ticks += 5u * TICK_HZ;
+    row_begin();
+    check(fs_core_file(SIGABRT, 0xFFFFFFFFu) == -EFBIG && records == 11,
+          "five seconds later a cut core makes one again");
+    row_end();
+    file_room = MODEL_LENGTH;
+}
+
 /** Whether a dump of at most `limit` bytes on a mount with `flags`, whose
  * syncs answer `answer`, ends with `want` after `syncs` fdatasyncs, the last
  * with every byte of the file written. */
@@ -3194,6 +3260,7 @@ int main(int argc, char **argv)
     mount.type = &model_type;
     sharer_finds_no_descriptor();
     trailing_zero_limit();
+    core_cut_rows();
     core_synced_rows();
     refault_rows();
     append_vector_row();
