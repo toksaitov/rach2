@@ -4205,20 +4205,17 @@ static void procfs_asound_path(struct procfs_text *t, int file)
 }
 
 /**
- * Append to `t` the /proc link target of the descriptor `e` of a file of
- * /proc or /sys, rebuilt from its origin: a global file's path, a file of
- * /proc/net, a sysfs attribute, a sysctl, or a file of a process's or a
- * task's directory, with the ids the reader sees.
+ * Append to `t` the path from the root of the mount table of the file of /proc
+ * or /sys that `pf` has the origin of: a global file's path, a file of
+ * /proc/net, a sysfs attribute, a sysctl, or a file of the directory of the
+ * process or thread `id`, a number the reader sees, as is `task`, the thread's
+ * process, or 0.
  */
-static void proc_file_target(struct procfs_text *t, const fd_entry_t *e)
+static void proc_origin_path(struct procfs_text *t, const struct procfs_file *pf, uint32_t id,
+                             uint32_t task)
 {
-    struct procfs_file *pf = (struct procfs_file *)e->priv;
-    const char *path;
+    const char *path = procfs_global_fd_path(pf->origin_file);
 
-    if (!pf) {
-        return;
-    }
-    path = procfs_global_fd_path(pf->origin_file);
     if (path) {
         ap_str(t, path);
         return;
@@ -4245,7 +4242,8 @@ static void proc_file_target(struct procfs_text *t, const fd_entry_t *e)
     }
     if (pf->origin_file == SYNTH_SYS_UEVENT) {
         char where[256];
-        int node = pf->origin_task >> 8;
+        int node = pf->origin_task >> 8, attr = pf->origin_task & 255;
+        const char *name = node == SYSFS_PCI_DEVICE ? sysfs_pci_attr(attr) : sysfs_attr(node, attr);
 
         synth_sys_path(node, pf->origin_pid, where, (int)sizeof(where));
         ap_str(t, where);
@@ -4253,8 +4251,7 @@ static void proc_file_target(struct procfs_text *t, const fd_entry_t *e)
             return; /* the path of the table's file itself */
         }
         ap_ch(t, '/');
-        ap_str(t, sysfs_attr(node, pf->origin_task & 255) ? sysfs_attr(node, pf->origin_task & 255)
-                                                          : "uevent");
+        ap_str(t, name ? name : "uevent");
         return;
     }
     if (pf->origin_file == SYNTH_PROC_SYSCTL) {
@@ -4265,13 +4262,32 @@ static void proc_file_target(struct procfs_text *t, const fd_entry_t *e)
         return;
     }
     ap_str(t, "/proc/");
-    if (pf->origin_task != 0) {
-        ap_u32(t, procfs_pid_number((uint32_t)pf->origin_task, pf->vp.view.pidns_ino));
+    if (task != 0) {
+        ap_u32(t, task);
         ap_str(t, "/task/");
     }
-    ap_u32(t, procfs_pid_number((uint32_t)pf->origin_pid, pf->vp.view.pidns_ino));
+    ap_u32(t, id);
+    if (pf->vp.kind == VNODE_PROC_FDINFO) {
+        ap_str(t, "/fdinfo/");
+        ap_u32(t, (uint32_t)pf->vp.procfd);
+        return;
+    }
     ap_ch(t, '/');
     ap_str(t, procfs_pid_file_name(pf->origin_file));
+}
+
+/** Append to `t` the /proc link target of the descriptor `e` of a file of
+ * /proc or /sys, rebuilt from its origin with the ids the reader sees. */
+static void proc_file_target(struct procfs_text *t, const fd_entry_t *e)
+{
+    const struct procfs_file *pf = (const struct procfs_file *)e->priv;
+
+    if (pf) {
+        proc_origin_path(t, pf, procfs_pid_number((uint32_t)pf->origin_pid, pf->vp.view.pidns_ino),
+                         pf->origin_task
+                             ? procfs_pid_number((uint32_t)pf->origin_task, pf->vp.view.pidns_ino)
+                             : 0u);
+    }
 }
 
 /**
@@ -14256,6 +14272,33 @@ static void procfs_note_origin(struct procfs_file *f, const struct vpath *vp, in
     } else {
         f->origin_file = vp->procfile;
     }
+}
+
+int procfs_file_path(const struct vpath *vp, char *out, int cap)
+{
+    struct procfs_file f;
+    struct procfs_text t;
+    int rc;
+
+    k_memset(&f, 0, sizeof(f));
+    procfs_note_origin(&f, vp, 0,
+                       vp->kind == VNODE_PROC_SYS_FILE ? vp->sysent
+                       : vp->kind == VNODE_SYS_FILE    ? vp->syskey
+                                                       : vp->pid);
+    if (vp->kind == VNODE_PROC_IRQ_FILE) {
+        f.origin_file = SYNTH_PROC_IRQ_AFFINITY;
+        f.origin_task = vp->procfile;
+    }
+    procfs_text_init(&t);
+    proc_origin_path(&t, &f, (uint32_t)(vp->tid ? vp->tid : vp->pid),
+                     vp->tid ? (uint32_t)vp->pid : 0u);
+    rc = t.nomem ? -ENOMEM : t.len < cap ? 0 : -ENAMETOOLONG;
+    if (rc == 0) {
+        k_memcpy(out, t.buf, (size_t)t.len);
+        out[t.len] = '\0';
+    }
+    kfree(t.buf);
+    return rc;
 }
 
 /** Whether the file `vp` is a table of mounts. */

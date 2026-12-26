@@ -42,6 +42,12 @@ void procfs_put_u64(struct procfs_text *t, uint64_t v);
 int proc_held_dir_permission(const struct vpath *vp, const struct synth_owner *own, int want,
                              int real);
 
+/** The inode number that stat reports of the node of /proc or /sys in `ref`,
+ * which the caller holds, a device's link of /sys taken for the directory it
+ * leads to, into `*ino`: 0, or a negative errno for one that is gone. May
+ * sleep. In syscall_fs.c. */
+int synth_node_ino(const struct vfs_ref *ref, uint64_t *ino);
+
 /* st_dev for /proc nodes, distinct from KRFFS (0) and devfs (DEVFS_FSID). */
 #define PROCFS_FSID 6u
 /* The device number /sys reports for its nodes. */
@@ -185,6 +191,12 @@ int procfs_readlink_fd(int pid, int fd, char *buf, int cap);
  * no lock.
  */
 int procfs_object_path(const struct fd_entry *e, char *buf, int cap);
+
+/** The path of the file `vp` of /proc or /sys, no directory and no link, from
+ * the root of the mount table, with the ids of its mount's PID namespace, into
+ * `out` of `cap` bytes: 0, -ENAMETOOLONG or -ENOMEM. Whether the file is still
+ * there is for the caller to ask. */
+int procfs_file_path(const struct vpath *vp, char *out, int cap);
 
 /**
  * The target of /proc/<pid>/exe, the path of the program `pid` runs, into

@@ -2706,8 +2706,9 @@ int vfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st);
 
 /** The inode number of `node` of `mnt`, which the caller holds, into `*ino`:
  * `getattr`'s, but with no request to a program that serves the mount, whose
- * last word for it is the answer (`known_ino`). 0, or a negative number for one
- * that is not known. May sleep. */
+ * last word for it is the answer (`known_ino`), and of /proc and /sys, whose
+ * `getattr` has none, stat's (`synth_node_ino`). 0, or a negative number for
+ * one that is not known. May sleep. */
 int vfs_node_ino(struct vfs_mount *mnt, void *node, uint64_t *ino);
 /** The type's setattr of the fields `what` gives: 0, -EBUSY for a size change
  * of a file that backs a loop device, whose length is the device's, -EROFS for
@@ -2905,8 +2906,8 @@ int vfs_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t cap);
  * its inode number into `*dir_ino`, and the name it has there, into `leaf` of
  * VFS_NAME_MAX + 1 bytes, as Linux reads a dentry's `d_parent` and `d_name`: as
  * the name cache has them (`dcache_parent_of`), or the type itself, on a tmpfs
- * and for a name that the cache does not have. For a device of /dev or of a
- * devpts, by the name it was found by, which no rename changes there. 0; 1 for
+ * and for a name that the cache does not have. For any node of /dev, /proc or
+ * /sys, by the path its tables give it, which no rename changes there. 0; 1 for
  * a directory that is in none, the root of the file system or a removed one; or
  * -1 when the name cannot be had. May sleep.
  */

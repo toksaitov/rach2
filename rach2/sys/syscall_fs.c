@@ -434,20 +434,16 @@ static int ops_offset_moves(const fd_entry_t *entry)
 
 /**
  * Whether inotify may hear of the reads and writes of `e`: of the file of a
- * mount, a FIFO's among them, and of a device opened by its node, but of no
- * pseudo-terminal's master, which its openers share, as Linux's ptmx_open sets
- * FMODE_NONOTIFY. Asked once, for FD_MODE_TOLD (`fd_mode`).
+ * mount, a FIFO's among them, of a device opened by its node, and of a file or
+ * a directory of /proc or /sys, but of no pseudo-terminal's master, which its
+ * openers share, as Linux's ptmx_open sets FMODE_NONOTIFY. Asked once, for
+ * FD_MODE_TOLD (`fd_mode`).
  */
 static int rw_is_told(const fd_entry_t *e)
 {
     const struct open_file *ofd = e->ofd;
-    const struct vfs_mount *mnt = ofd ? ofd->synth_mnt : NULL;
 
-    if (!ofd || e->type == FD_TYPE_PTM) {
-        return 0;
-    }
-    return ofd->vmnt || ofd->dev_mnt ||
-           (mnt && (mnt->type == &vfs_devfs_type || mnt->type == &vfs_devpts_type));
+    return ofd && e->type != FD_TYPE_PTM && (ofd->vmnt || ofd->dev_mnt || ofd->synth_mnt);
 }
 
 /**
@@ -616,8 +612,8 @@ static void desc_told(struct open_file *ofd, uint32_t mask)
     }
 }
 
-/** Whether a watch is on the file system of the file or the device node `ofd`
- * is open on: `inotify_mount_watched`, written out here for the path of every
+/** Whether a watch is on the file system of the file or the node `ofd` is open
+ * on: `inotify_mount_watched`, written out here for the path of every
  * read and write. The caller has seen FD_MODE_TOLD, which says that the
  * description has a mount. */
 static __inline__ int desc_watched(const struct open_file *ofd)
@@ -633,9 +629,9 @@ static __inline__ int desc_watched(const struct open_file *ofd)
 /** Report the event `mask` of a read or a write through `entry` that moved
  * bytes, once a call, as Linux's vfs_read and its fellows do once the file's
  * own method has answered. One test for a descriptor inotify hears nothing of,
- * a pipe's, a socket's or a /proc file's (FD_MODE_TOLD), and for another one
- * comparison more while no watch is on its file system. The caller holds no
- * lock of the file. May sleep. */
+ * a pipe's or a socket's (FD_MODE_TOLD), and for another one comparison more
+ * while no watch is on its file system. The caller holds no lock of the file.
+ * May sleep. */
 static __inline__ void entry_told(const fd_entry_t *entry, uint32_t mask)
 {
     if ((fd_mode(entry) & FD_MODE_TOLD) && desc_watched(entry->ofd)) {
@@ -6716,13 +6712,14 @@ static int named_dir(const char *name, const struct vfs_mount *mnt, uint64_t ino
 /**
  * Record in `ofd`, for inotify, the entry of the file opened where its walk
  * kept none (`ofd->name`): a directory's as the name cache or its tmpfs has it,
- * whatever name it was opened by (`vfs_dir_name`), and a device's, or a
- * directory's that the cache does not have, by the open's `name`, or with NULL
- * the path the description has recorded, when that names the file opened
- * (`named_dir`). The record follows the entry's renames, as Linux's dentry
- * does. A directory being renamed gets none, and is looked for at each event
- * (`inotify_desc_dir`). The record is stored whole, since a descriptor already
- * published may be used by another thread, whose report reads it with no lock.
+ * and that of any node of /dev, /proc or /sys as their tables do, whatever name
+ * it was opened by (`vfs_dir_name`), and another device's, or a directory's
+ * that the cache does not have, by the open's `name`, or with NULL the path the
+ * description has recorded, when that names the file opened (`named_dir`). The
+ * record follows the entry's renames, as Linux's dentry does. A directory being
+ * renamed gets none, and is looked for at each event (`inotify_desc_dir`). The
+ * record is stored whole, since a descriptor already published may be used by
+ * another thread, whose report reads it with no lock.
  */
 static void open_record_place(struct open_file *ofd, const char *name)
 {
@@ -6732,6 +6729,7 @@ static void open_record_place(struct open_file *ofd, const char *name)
     struct vfs_ref parent;
     struct vfs_mount *mnt;
     uint64_t ino;
+    int asked = -1;
 
     if (ofd->name) {
         return;
@@ -6740,7 +6738,12 @@ static void open_record_place(struct open_file *ofd, const char *name)
     if (!mnt) {
         return;
     }
-    if (!(ofd->watch_flags & OFD_WATCH_DIR) || vfs_dir_name(mnt, ofd->vnode, &place) == -1) {
+    if (ofd->synth_mnt) {
+        asked = vfs_dir_name(mnt, ofd->synth_node, &place);
+    } else if (ofd->watch_flags & OFD_WATCH_DIR) {
+        asked = vfs_dir_name(mnt, ofd->vnode, &place);
+    }
+    if (asked == -1) {
         name = name ? name : opened_name(ofd, &page);
         if (named_dir(name, mnt, ino, leaf, &parent) == 0) {
             (void)vfs_name_capture(&parent, leaf, &place);
@@ -6898,13 +6901,15 @@ static int open_is_tmpfile(int flags)
     return (flags & (O_TMPFILE_BIT | O_PATH)) == O_TMPFILE_BIT;
 }
 
-/** `open_done` for a device, the descriptor `e`, which its open keeps the
- * node of (`inotify_desc_file`): its description reports the open, its reads
- * and writes, and its last close, by which udev learns that a disk it watches
- * was written. A pseudo-terminal's master reports none of them (`rw_is_told`).
- * The mode bits are asked for again, since the descriptor was published before
- * its description had the node. */
-static void open_done_device(fd_entry_t *e, const char *name)
+/** `open_done`, with the `flags` of the open, for the descriptor `e` of a node
+ * of /dev, /proc or /sys, or of another device's, which its open keeps
+ * (`inotify_desc_file`): its description reports the open, the O_TRUNC of a
+ * file of /proc or /sys, which has nothing to cut and is a change all the same
+ * to Linux's `do_truncate`, its reads and writes, and its last close, by which
+ * udev learns that a disk it watches was written. A pseudo-terminal's master
+ * reports none of them (`rw_is_told`). The mode bits are asked for again, since
+ * the descriptor was published before its description had the node. */
+static void open_done_node(fd_entry_t *e, const char *name, int flags)
 {
     struct open_file *ofd = e->ofd;
 
@@ -6912,10 +6917,14 @@ static void open_done_device(fd_entry_t *e, const char *name)
     if ((!ofd->dev_mnt && !ofd->synth_mnt) || e->type == FD_TYPE_PTM) {
         return;
     }
-    ofd->watch_flags = OFD_WATCH_OPEN | ((e->flags & FD_FLAG_WRITE) ? OFD_WATCH_WRITE : 0u);
+    ofd->watch_flags = OFD_WATCH_OPEN | ((e->flags & FD_FLAG_WRITE) ? OFD_WATCH_WRITE : 0u) |
+                       (e->type == FD_TYPE_SYNTH_DIR ? OFD_WATCH_DIR : 0u);
     if (inotify_mount_watched(ofd->dev_mnt ? ofd->dev_mnt : ofd->synth_mnt)) {
         open_record_place(ofd, name);
         inotify_desc(ofd, IN_OPEN);
+        if ((flags & O_TRUNC) && (e->flags & FD_FLAG_WRITE) && e->type == FD_TYPE_PROC) {
+            inotify_desc_change(ofd, IN_MODIFY);
+        }
     }
 }
 
@@ -6942,7 +6951,7 @@ static void open_done(int fd, const char *name, int flags)
         return;
     }
     if (!ofd->vmnt) {
-        open_done_device(e, name);
+        open_done_node(e, name, flags);
         return;
     }
     truncated = (flags & O_TRUNC) && !(ofd->watch_flags & OFD_WATCH_MADE) &&
@@ -12847,6 +12856,23 @@ static int32_t synth_stat_ref(const struct vfs_ref *ref, const struct vpath *vp,
     return own ? stat_held_proc_dir(vp, own, kst) : synth_stat(vp, kst, follow);
 }
 
+int synth_node_ino(const struct vfs_ref *ref, uint64_t *ino)
+{
+    const struct synth_owner *own = vfs_proc_dir_owner(ref);
+    struct kstat st;
+    int32_t rc;
+
+    if (own) {
+        *ino = own->ino;
+        return 0;
+    }
+    rc = synth_stat_node(vfs_synth_vpath(ref->mnt, ref->node), &st, 1, 0);
+    if (rc == 0) {
+        *ino = st.st_ino;
+    }
+    return rc;
+}
+
 /** Whether the synthetic node `vp` is a block device, a disk or a loop
  * device of /dev, as its stat reports it. */
 static int synth_is_block(const struct vpath *vp)
@@ -16108,11 +16134,10 @@ static int32_t watch_locked(int fd, const char *raw, uint32_t mask)
  * with its own errors. A /proc/PID/fd/N link that is followed watches the file
  * or directory its descriptor is open on (`watch_linked`), as Linux does, so
  * that `udevadm settle`'s watch of /run/udev through an O_PATH descriptor
- * hears the queue's removal. A device node of /dev reports its opens and
- * closes, as udev watches a disk's (`open_done_device`); any other node of
- * /dev, /proc or /sys can be watched and reports nothing, since no call that
- * changes one tells inotify. What `watch_unlocked` leaves has a second try
- * (`watch_locked`).
+ * hears the queue's removal. A node of /dev, /proc or /sys reports its opens,
+ * reads, writes and closes, as udev watches a disk's (`open_done_node`), and
+ * nothing of a value that the kernel changes. What `watch_unlocked` leaves has
+ * a second try (`watch_locked`).
  */
 long sys_inotify_add_watch(isr_params_t *params)
 {
@@ -24679,10 +24704,10 @@ static long getdents_fill(struct open_file *ofd, char *buf, uint32_t count, int 
  * `readdir`, whose cursor is the type's own. An offset past 0xFFFFFFFF lies
  * past the directory's end (`dir_past_end`).
  *
- * inotify hears of each read of a mounted directory as IN_ACCESS, one that
- * finds the end, a record that does not fit or memory it cannot write among
- * them, since Linux's `iterate_dir` tells it whatever `iterate_shared`
- * answered, but not of one of a removed directory, which it refuses before.
+ * inotify hears of each read of a directory as IN_ACCESS, one that finds the
+ * end, a record that does not fit or memory it cannot write among them, since
+ * Linux's `iterate_dir` tells it whatever `iterate_shared` answered, but not of
+ * one of a removed directory, which it refuses before.
  *
  * The offset takes the cursor only with the records copied, so an entry that
  * does not fit is read again by the next call. A cursor is not a count of
@@ -24713,6 +24738,7 @@ static long getdents(int fd_num, char *buf, uint32_t count, int format)
         fd_ofd_lock(entry->ofd);
         n = synth_getdents(entry, buf, count, format);
         fd_ofd_unlock(entry->ofd);
+        entry_told(entry, IN_ACCESS);
         return n;
     }
 

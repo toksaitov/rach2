@@ -2861,11 +2861,11 @@ static int asked_entry(struct vfs_mount *base, void *node, struct vfs_ref *dir, 
     return rc == 0 ? 0 : rc == -ENOENT ? 1 : -1;
 }
 
-static int dev_entry(struct vfs_mount *base, const void *node, struct vfs_ref *dir, char *leaf);
+static int table_entry(struct vfs_mount *base, void *node, struct vfs_ref *dir, char *leaf);
 
-/** The directory that the directory or the device `node` of `mnt` is in, held
- * in `*dir`, and its name there in `leaf`: 0, or what `vfs_dir_entry`
- * answers. */
+/** The directory that the directory `node` of `mnt`, or any node of /dev, /proc
+ * or /sys, is in, held in `*dir`, and its name there in `leaf`: 0, or what
+ * `vfs_dir_entry` answers. */
 static int dir_entry(struct vfs_mount *mnt, void *node, struct vfs_ref *dir, char *leaf)
 {
     dir->mnt = mnt;
@@ -2875,8 +2875,8 @@ static int dir_entry(struct vfs_mount *mnt, void *node, struct vfs_ref *dir, cha
     if (mnt->type == &vfs_tmpfs_type) {
         return tmpfs_dir_entry(mount_base(mnt), node, &dir->node, leaf);
     }
-    if (mnt->type == &vfs_devfs_type || mnt->type == &vfs_devpts_type) {
-        return dev_entry(mount_base(mnt), node, dir, leaf);
+    if (vfs_synth_vpath(mnt, node)) {
+        return table_entry(mount_base(mnt), node, dir, leaf);
     }
     if (dcache_parent_of(mount_base(mnt), node, &dir->node, leaf, VFS_NAME_MAX + 1) >= 0) {
         return 0;
@@ -2911,6 +2911,11 @@ int vfs_dir_name(struct vfs_mount *mnt, void *node, struct vfs_name **out)
     rc = dir_entry(mnt, node, &dir, leaf);
     if (rc != 0) {
         return rc;
+    }
+    if (vfs_synth_vpath(mnt, node)) { /* no call changes such an entry */
+        rc = vfs_name_capture(&dir, leaf, out);
+        vfs_ref_put(&dir);
+        return rc == 0 && *out ? 0 : -1;
     }
     (void)walk_seen_begin(&seen, NULL);
     noted = walk_cacheable(mount_base(mnt)) ? dcache_seen(&seen, mount_base(mnt), dir.node, leaf)
@@ -6480,10 +6485,16 @@ int vfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 int vfs_node_ino(struct vfs_mount *mnt, void *node, uint64_t *ino)
 {
     struct vfs_stat st;
+    struct vfs_ref ref;
     int rc;
 
     if (mnt->type->ops->known_ino) {
         return mnt->type->ops->known_ino(node, ino);
+    }
+    if (mnt->type == &vfs_procfs_type || mnt->type == &vfs_sysfs_type) {
+        ref.mnt = mnt; /* whose getattr gives the walk a mode alone */
+        ref.node = node;
+        return synth_node_ino(&ref, ino);
     }
     rc = vfs_getattr(mnt, node, &st);
     if (rc == 0) {
@@ -8106,6 +8117,7 @@ static int made_getattr(int id, struct vfs_stat *st)
     st->nlink = a.nlink;
     st->uid = a.uid;
     st->gid = a.gid;
+    st->ino = a.ino;
     return 0;
 }
 
@@ -8568,6 +8580,61 @@ static void synth_held_text(const struct vfs_ref *cur, const struct vpath *vp, c
     else
         synth_vpath_dir(vp, out, VFS_PATH_MAX);
     k_memmove(out, out + 1, k_strlen(out));
+}
+
+/**
+ * `dir_entry` for a node of /dev, /proc or /sys, whose directory is had from
+ * its path by the tables, with no walk and so no check of the caller, as Linux
+ * reads a dentry's `d_parent`. -1 for a node that is gone.
+ */
+static int table_entry(struct vfs_mount *base, void *node, struct vfs_ref *dir, char *leaf)
+{
+    const struct vpath *vp = vfs_synth_vpath(base, node);
+    const char *top = synth_base(base);
+    struct vfs_ref at;
+    struct vpath above;
+    char *path;
+    uint32_t end = 0, i;
+    int rc = -1;
+
+    if (vp->kind == VNODE_DEV || vp->kind == VNODE_PTS) {
+        return dev_entry(base, node, dir, leaf);
+    }
+    at.mnt = base;
+    at.node = node;
+    path = path_buf_get();
+    if (!path || synth_held_gone(&at, vp)) {
+        path_buf_put(path);
+        return -1;
+    }
+    if (synth_dir_kind(vp->kind) || vp->kind == VNODE_DEV_MADE) {
+        synth_held_text(&at, vp, path);
+        rc = 0;
+    } else if (procfs_file_path(vp, path, VFS_PATH_MAX) == 0) {
+        k_memmove(path, path + 1, k_strlen(path));
+        rc = 0;
+    }
+    for (i = 0; rc == 0 && path[i]; i++) {
+        end = path[i] == '/' ? i : end;
+    }
+    if (rc != 0 || end == 0 || i - end - 1 > VFS_NAME_MAX) {
+        path_buf_put(path);
+        return -1;
+    }
+    k_memcpy(leaf, path + end + 1, i - end);
+    path[end] = '\0';
+    if (streq(path, top)) {
+        dir->node = base->root;
+        synth_hold(base, dir->node);
+    } else {
+        synth_at(vfs_synth_view(base), path, &above);
+        synth_made(path, &above);
+        rc = synth_dir_kind(above.kind) || above.kind == VNODE_DEV_MADE
+                 ? synth_take(&above, &dir->node)
+                 : -1;
+    }
+    path_buf_put(path);
+    return rc == 0 ? 0 : -1;
 }
 
 /** Whether the directory `cur` holds, of class `vp`, is still there and
