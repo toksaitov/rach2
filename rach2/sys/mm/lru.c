@@ -125,18 +125,17 @@ static size_t _cache_pages;
 static uint64_t _refaults_seen[2];
 static uint64_t _refaults_at;
 
-/*
- * The evictions remembered, Linux's shadow entries (mm/workingset.c): for
- * each page evicted, its key, a hash of what names the page, never 0, and
- * the clock when it went. The clock, Linux's nonresident_age, moves at each
- * eviction and at each activation of a page that came back. A page that
- * comes back finds its record and measures how far the clock has moved
- * since: the evictions and activations in between, the refault distance,
- * which against the pages of the active lists tells whether it would have
- * stayed had it been active. A slot keeps the last eviction that hashes to
- * it, as Linux's shadow nodes give way under their own shrinker. NULL when
- * the heap had no room, and nothing is remembered.
- */
+/* The evictions remembered, Linux's shadow entries (mm/workingset.c): for each
+ * page evicted, its key, a hash of what names the page, never 0, and the clock
+ * when it went. The clock, Linux's nonresident_age, moves at each eviction and
+ * at each activation: of a page that came back, of one a scan puts or keeps on
+ * an active list, and of one a call read twice (`note_active`). A page that
+ * comes back finds its record and measures how far the clock has moved since,
+ * in evictions and activations, the refault distance, which against the pages
+ * of the active lists tells whether it would have stayed had it been active. A
+ * slot keeps the last eviction that hashes to it, as Linux's shadow nodes give
+ * way under their own shrinker. NULL when the heap had no room, and nothing is
+ * remembered. */
 struct lru_shadow {
     uint32_t key;
     uint32_t value; /* the clock above SHADOW_CLOCK bits, and LRU_SHADOW_* */
@@ -403,6 +402,20 @@ static void count(uint64_t *e, uint32_t n)
     spin_unlock_irqrestore(&lru_lock, flags);
 }
 
+/** Count `activated` pages that joined an active list for their use, and move
+ * the refault history's clock by them and by the `kept` ones that a scan of an
+ * active list left on it, as Linux's move_folios_to_lru and
+ * workingset_activation do: each takes a place that an evicted page would have
+ * needed to stay. Without them an eviction seems more recent than it is. */
+static void note_active(uint32_t activated, uint32_t kept)
+{
+    uint32_t flags = spin_lock_irqsave(&lru_lock);
+
+    _events.activate += activated;
+    _clock += activated + kept;
+    spin_unlock_irqrestore(&lru_lock, flags);
+}
+
 /** The list a frame of the kind `anon` joins, active or not. */
 static int list_for(int anon, int active)
 {
@@ -636,7 +649,7 @@ void lru_mark_accessed(uintptr_t phys)
     if (l < 0) { /* in a batch: it joins the active list from there */
         if (!(s & LRU_ACTIVATE) &&
             state_change(f, s, (s & ~LRU_REFERENCED) | LRU_ACTIVATE | LRU_WORKINGSET)) {
-            count(&_events.activate, 1);
+            note_active(1, 0);
         }
         return;
     }
@@ -647,6 +660,7 @@ void lru_mark_accessed(uintptr_t phys)
         unlink(f, l);
         link_head(f, list_for(l == LRU_INACTIVE_ANON, 1), ~LRU_REFERENCED);
         _events.activate++;
+        _clock++;
     }
     spin_unlock_irqrestore(&lru_lock, flags);
 }
@@ -1149,6 +1163,7 @@ static uint32_t shrink_active(int anon, uint32_t nr, struct shrink_call *c)
     }
     count(&_events.refill, i);
     count(&_events.deactivate, deactivated);
+    note_active(0, rotated);
     lru_note_cost(1, 0, rotated);
     return i;
 }
@@ -1275,7 +1290,7 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t w
     freed += batch_flush(&c->batch, 0);
     count(anon ? &_events.scan_anon : &_events.scan_file, i);
     count(anon ? &_events.steal_anon : &_events.steal_file, freed);
-    count(&_events.activate, activated);
+    note_active(activated, 0);
     lru_note_cost(!anon, out, judged > freed ? judged - freed : 0u);
     *seen += i;
     return freed;
