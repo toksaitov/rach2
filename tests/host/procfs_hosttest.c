@@ -5692,6 +5692,19 @@ static void input_devices(uint32_t gen)
     input_present[0] = input_present[1] = 1;
 }
 
+/* The key masks of the rows' keyboard and mouse as Linux prints them, in words
+ * of the kernel's long, which is the build's here, and in 32-bit words to an
+ * i386 program. */
+#define KEYBOARD_KEYS_32 "4 2000000 3803078 f800d001 feffffdf ffefffff ffffffff fffffffe"
+#define MOUSE_KEYS_32    "1f0000 0 0 0 0 0 0 0 0"
+#ifdef __LP64__
+#define KEYBOARD_KEYS "402000000 3803078f800d001 feffffdfffefffff fffffffffffffffe"
+#define MOUSE_KEYS    "1f0000 0 0 0 0"
+#else
+#define KEYBOARD_KEYS KEYBOARD_KEYS_32
+#define MOUSE_KEYS    MOUSE_KEYS_32
+#endif
+
 /* The entries the input rows find. */
 static int in_class, in_kbd, in_mouse, in_serio, in_iface;
 
@@ -5813,14 +5826,14 @@ static void bus_input_rows(void)
     char want[2048];
 
     __builtin_snprintf(want, sizeof(want),
-                       "%sB: KEY=402000000 3803078f800d001 feffffdfffefffff fffffffffffffffe\n"
-                       "B: MSC=10\nB: LED=7\n\n%sB: KEY=1f0000 0 0 0 0\nB: REL=1943\n\n",
+                       "%sB: KEY=" KEYBOARD_KEYS "\nB: MSC=10\nB: LED=7\n\n%sB: KEY=" MOUSE_KEYS
+                       "\nB: REL=1943\n\n",
                        kbd, mouse);
     check(bus_input_reads(EVDEV_PROC_DEVICES, want),
           "/proc/bus/input/devices gives each device's record as Linux's input core does");
     __builtin_snprintf(want, sizeof(want),
-                       "%sB: KEY=4 2000000 3803078 f800d001 feffffdf ffefffff ffffffff fffffffe\n"
-                       "B: MSC=10\nB: LED=7\n\n%sB: KEY=1f0000 0 0 0 0 0 0 0 0\nB: REL=1943\n\n",
+                       "%sB: KEY=" KEYBOARD_KEYS_32
+                       "\nB: MSC=10\nB: LED=7\n\n%sB: KEY=" MOUSE_KEYS_32 "\nB: REL=1943\n\n",
                        kbd, mouse);
     compat_caller = 1;
     check(bus_input_reads(EVDEV_PROC_DEVICES, want), "and its masks in 32-bit words to i386");
@@ -5839,19 +5852,16 @@ static void input_file_rows(void)
     int caps = child(in_kbd, "capabilities"), mcaps = child(in_mouse, "capabilities");
     char text[2048];
 
-    check(reg_is(child(caps, "ev"), "120013\n") &&
-              reg_is(child(caps, "key"),
-                     "402000000 3803078f800d001 feffffdfffefffff fffffffffffffffe\n") &&
+    check(reg_is(child(caps, "ev"), "120013\n") && reg_is(child(caps, "key"), KEYBOARD_KEYS "\n") &&
               reg_is(child(caps, "msc"), "10\n") && reg_is(child(caps, "led"), "7\n") &&
               reg_is(child(caps, "rel"), "0\n") && reg_is(child(caps, "sw"), "0\n"),
           "a keyboard's capability masks read as Linux prints them");
-    check(reg_is(child(mcaps, "ev"), "7\n") && reg_is(child(mcaps, "key"), "1f0000 0 0 0 0\n") &&
+    check(reg_is(child(mcaps, "ev"), "7\n") && reg_is(child(mcaps, "key"), MOUSE_KEYS "\n") &&
               reg_is(child(mcaps, "rel"), "1943\n") && reg_is(child(in_mouse, "properties"), "1\n"),
           "and a mouse's, with its buttons, wheels and pointer property");
     compat_caller = 1;
-    check(reg_is(child(caps, "key"),
-                 "4 2000000 3803078 f800d001 feffffdf ffefffff ffffffff fffffffe\n") &&
-              reg_is(child(mcaps, "key"), "1f0000 0 0 0 0 0 0 0 0\n"),
+    check(reg_is(child(caps, "key"), KEYBOARD_KEYS_32 "\n") &&
+              reg_is(child(mcaps, "key"), MOUSE_KEYS_32 "\n"),
           "to an i386 program in 32-bit words");
     compat_caller = 0;
     check(reg_is(child(in_kbd, "name"), "AT Translated Set 2 keyboard\n") &&
@@ -5865,7 +5875,7 @@ static void input_file_rows(void)
           "the modalias names each code in capitals");
     check(reg_is(child(in_mouse, "uevent"),
                  "PRODUCT=3/627/1/0\nNAME=\"USB HIDBP Mouse 0627:0001\"\nPHYS=\"usb-1/input0\"\n"
-                 "PROP=1\nEV=7\nKEY=1f0000 0 0 0 0\nREL=1943\nMODALIAS=input:b0003v0627p0001e0000-"
+                 "PROP=1\nEV=7\nKEY=" MOUSE_KEYS "\nREL=1943\nMODALIAS=input:b0003v0627p0001e0000-"
                  "e0,1,2,k110,111,112,113,114,r0,1,6,8,B,C,amlsfw\n"),
           "a mouse's uevent has the variables Linux's input core gives");
     check(reg_text(child(in_kbd, "uevent"), text, (int)sizeof(text)) > 0 &&
