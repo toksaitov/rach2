@@ -264,6 +264,8 @@ struct mem_shrink_control {
     uint32_t want;    /* frames asked for */
     uint32_t file;    /* of them, those the page lists ask of their file
                        * lists, the rest of the anonymous ones (lru.h) */
+    uint32_t turn;    /* the most entries the file page cache lets go for them,
+                       * those whose frames stay in use too (filecache.h) */
     uint32_t scan;    /* the most entries to look at */
     uint32_t scanned; /* entries looked at, set by `scan` */
     uint32_t written; /* dirty entries written back, set by `scan` */

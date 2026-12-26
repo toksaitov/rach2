@@ -1364,7 +1364,7 @@ static uint32_t shrink_kind(int anon, uint32_t want, uint32_t scan, uint32_t *se
 
 uint32_t lru_shrink(uint32_t want, uint32_t file, uint32_t scan, int give_way, uint32_t *scanned)
 {
-    uint32_t freed = 0, file_seen = 0, anon_seen = 0, flags;
+    uint32_t freed = 0, file_seen = 0, anon_seen = 0, rest, flags;
     struct shrink_call c;
     int l, anon = file != LRU_FILES_ALONE && lru_anon_reclaimable();
 
@@ -1389,8 +1389,9 @@ uint32_t lru_shrink(uint32_t want, uint32_t file, uint32_t scan, int give_way, u
     if (file) {
         freed = shrink_kind(0, file, scan, &file_seen, &c);
     }
-    if (anon && freed < want) {
-        freed += shrink_kind(1, want - freed, scan, &anon_seen, &c);
+    rest = want - (mem_reclaim_group() ? (freed < want ? freed : want) : file);
+    if (anon && rest) {
+        freed += shrink_kind(1, rest, scan, &anon_seen, &c);
     }
     if (freed < want) {
         rescue();

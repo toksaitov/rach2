@@ -258,11 +258,17 @@ uint32_t filecache_shrink(uint32_t want);
 /**
  * `filecache_shrink` that looks at no more than `scan` pages, the oldest
  * first, passing over a page within its group's memory.low
- * (`mem_frame_protected`): reclaim's batch. Adds the pages it looked at to
- * `*scanned`, and sets `*same` when it looked at every page the cache held.
- * Interrupts are let in between batches.
+ * (`mem_frame_protected`), and takes no more than `turn` pages out of the
+ * cache, those whose frames stay with a mapping or a reader among them:
+ * reclaim's batch. A mapped page gives no frame here, since the page lists have
+ * it (lru.h), so a scan that went on for its frames past every such page would
+ * come to those just read ahead, which nothing maps yet, and their reader would
+ * read them again; `turn` keeps the cache's order turning no faster than the
+ * lists do, so that such a page has as long as on Linux's one inactive list.
+ * Adds the pages it looked at to `*scanned`, and sets `*same` when it looked at
+ * every page the cache held. Interrupts are let in between batches.
  */
-uint32_t filecache_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *same);
+uint32_t filecache_scan(uint32_t want, uint32_t turn, uint32_t scan, uint32_t *scanned, int *same);
 
 /** A count that moves whenever a page is put in the cache. */
 uint64_t filecache_changes(void);

@@ -156,9 +156,10 @@ int kheap_refused(int clear)
 }
 
 /** Nothing, from a cache that holds no page. */
-uint32_t filecache_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *same)
+uint32_t filecache_scan(uint32_t want, uint32_t turn, uint32_t scan, uint32_t *scanned, int *same)
 {
     (void)want;
+    (void)turn;
     (void)scan;
     (void)scanned;
     *same = 1;
