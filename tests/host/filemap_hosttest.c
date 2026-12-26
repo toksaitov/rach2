@@ -63,7 +63,8 @@
  * in memory, with a mark, or what the region's advice or its text's protection
  * makes of it; and a fault that comes to a mark starts the next window without
  * a wait, but for a region read at random, a file stored into, a thread that
- * may not wait and where nothing is left to read.
+ * may not wait and where nothing is left to read. Reclaim waits a moment for a
+ * file's lock, and not again after a wait in vain until it finds the lock free.
  *
  * For a file stored into, or when the cache brings nothing, the fault reads a
  * run of pages round its own first, each into a frame of its own: 16 before it
@@ -394,6 +395,24 @@ void vfs_node_untry(const struct vfs_ref *ref)
     file_locked--;
 }
 
+/* The microseconds, one for each look at them, and the turns of a wait without
+ * sleep, at the last of which, when a row sets it, the lock's holder goes. */
+static uint32_t model_us, relaxes, relax_free;
+
+/** The microseconds. */
+uint32_t timer_now_us(void)
+{
+    return model_us++;
+}
+
+/** Count a turn of the wait. */
+void arch_relax(void)
+{
+    if (++relaxes == relax_free) {
+        file_locked = 0;
+    }
+}
+
 /* The clock, which the rows of a pass's rest move. */
 static uint64_t model_ticks;
 
@@ -462,6 +481,17 @@ int filecache_holds(const struct vfs_mount *mnt, uint64_t ino, uint32_t pgoff, u
     (void)pgoff;
     (void)phys;
     return reclaim_cached;
+}
+
+/** Drop the file cache's reference of the model frame, if it is one: whether it
+ * was the last. */
+int filecache_give(const struct vfs_mount *mnt, uint64_t ino, uint32_t pgoff, uintptr_t phys)
+{
+    if (!filecache_holds(mnt, ino, pgoff, phys)) {
+        return 0;
+    }
+    reclaim_cached = 0;
+    return --reclaim_refs == 0;
 }
 
 /** Take the model page out of the file's pages, which only reclaim does. */
@@ -2920,6 +2950,38 @@ static void ahead_rows(void)
     model_mark = FILECACHE_NO_MARK;
 }
 
+/** Reclaim's try of the lock of the file of `read_map`, which its holder has
+ * and gives back after `turns_of` turns of the wait, or never with 0. */
+static int try_held(uint32_t turns_of)
+{
+    int got;
+
+    file_locked = 1;
+    relaxes = 0;
+    relax_free = turns_of;
+    got = dshare_try(read_map);
+    file_locked = 0;
+    relax_free = 0;
+    return got;
+}
+
+/** How long reclaim waits for a file's lock (`dshare_try`). */
+static void try_rows(void)
+{
+    struct dshare *ds = read_map->ds;
+
+    ds->wanted = ds->crowded = 0;
+    check(try_held(3) == 1 && relaxes == 3 && !ds->wanted,
+          "reclaim waits for a file's lock that comes free in a moment");
+    check(try_held(0) == 0 && relaxes > 3 && relaxes <= DSHARE_SPIN_US && ds->wanted,
+          "gives one that does not up, and asks a pass for a rest");
+    check(try_held(3) == 0 && relaxes == 0, "does not wait the next time");
+    check(dshare_try(read_map) == 1, "until it finds the lock free");
+    file_locked = 0;
+    check(try_held(3) == 1 && relaxes == 3, "and waits again after that");
+    ds->wanted = 0;
+}
+
 /** A fault reads the pages round its own into frames of its own when the cache
  * brings none (`disk_run_fetch`), through the mapping `read_map`. */
 static void run_rows(void)
@@ -2927,6 +2989,7 @@ static void run_rows(void)
     many = 1;
     window_rows();
     ahead_rows();
+    try_rows();
     run_window_rows();
     run_frame_rows();
     run_race_rows();
@@ -3087,13 +3150,13 @@ static void reclaim_rows(void)
     filemap_disk_written(&disk, 11, 0, buf, sizeof(buf));
     check(model_bytes[0] == 0x22 && model_bytes[15] == 0x22 && model_bytes[16] == 0x11,
           "so that a write before the fault maps it is in the frame it maps");
-    check(!reclaim_leaves(1, 1, 1, &freed) && !freed,
+    check(!reclaim_leaves(1, 1, 1, &freed) && !freed && reclaim_cached,
           "and stays when the file cache holds the frame as well");
     check(reclaim_leaves(2, 0, 0, &freed) && freed && reclaim_remembered == 1,
           "a page that its entries alone held leaves, its frame goes back and its eviction is "
           "remembered");
-    check(reclaim_leaves(2, 0, 1, &freed) && !freed && reclaim_remembered == 0,
-          "and one the file cache holds leaves the file's pages and stays the cache's");
+    check(reclaim_leaves(2, 0, 1, &freed) && freed && reclaim_remembered == 1 && !reclaim_cached,
+          "and one the file cache holds too leaves both, and its frame goes back at once");
     check(walk_of->holds == 1, "each walk gave its hold back");
     walk_of = NULL;
     model_page = 0;
@@ -3138,8 +3201,8 @@ static void idle_page_rows(struct vm_file *f)
     check(idle_gives(16, 0, 0, &same) == 1 && model_page == 0 && reclaim_remembered == 1 && !same &&
               file_locked == 0 && f->refs == 1,
           "a page no entry maps goes back while another mapping of its file lives");
-    check(idle_gives(16, 0, 1, &same) == 0 && model_page == 0 && reclaim_refs == 1,
-          "one the file cache holds too stays the cache's alone");
+    check(idle_gives(16, 0, 1, &same) == 1 && model_page == 0 && reclaim_refs == 0,
+          "and so does one the file cache holds too");
     reclaim_entries = 1;
     check(idle_gives(16, 0, 0, &same) == 0 && model_page != 0 && same,
           "one an entry maps is left to the page lists, and nothing is left to look at");

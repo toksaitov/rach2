@@ -230,6 +230,9 @@ struct dshare {
      * `filemap_write_rest`). Read and written with no lock: a value read late
      * costs one rest too many or puts one off. */
     volatile int wanted;
+    /* Reclaim has waited for the file's lock in vain since it last found it
+     * free at once, and does not wait again (`dshare_try`). As `wanted`. */
+    volatile int crowded;
     /* The tick at which the last rest of a write(2) of it ended, cut to a word
      * that is read and written whole (`filemap_write_rest`). */
     volatile uint32_t rested;
@@ -2977,8 +2980,13 @@ static int dshare_alone(const struct filemap *m, uint32_t pgoff, uintptr_t phys)
  * clean and not pinned. */
 static int disk_give(struct filemap *m, uint32_t pgoff, uintptr_t phys, uint32_t bits)
 {
-    if (!dshare_alone(m, pgoff, phys) || !shmem_take(&m->ds->sh, pgoff, phys) ||
-        paging_unref_left(phys) != 0) {
+    const struct open_file *real = m->real->ofd;
+
+    if (!dshare_alone(m, pgoff, phys) || !shmem_take(&m->ds->sh, pgoff, phys)) {
+        return 0;
+    }
+    if (paging_unref_left(phys) != 0 &&
+        !filecache_give(vfs_mount_base(real->vmnt), real->ino, pgoff, phys)) {
         return 0;
     }
     lru_remember(dshare_key(m), pgoff, bits);
@@ -3004,16 +3012,41 @@ void filemap_write_rest(const struct vfs_mount *mnt, uint64_t ino)
     dshare_unref(ds);
 }
 
-/** Take the lock of the disk file of `m` for reclaim, only when it is free:
- * 1 when it is taken, which `vfs_node_untry` undoes; else 0, and a pass or a
- * write that holds it soon rests (`dshare_rest`, `filemap_write_rest`), for
- * which the reclaim may wait (`mem_reclaim_busy`). */
+/* The microseconds reclaim waits for a file's lock (`dshare_try`): longer than
+ * a fault holds it to find a page in memory or to put a window's request
+ * together, and too short to matter where the holder has gone to sleep. */
+#define DSHARE_SPIN_US 20u
+
+/**
+ * Take the lock of the disk file of `m` for reclaim: 1 when it is taken, which
+ * `vfs_node_untry` undoes; else 0, and a pass or a write that holds it soon
+ * rests (`dshare_rest`, `filemap_write_rest`), for which the reclaim may wait
+ * (`mem_reclaim_busy`). A lock that is held is waited for without sleep for
+ * DSHARE_SPIN_US, since several processors that read a file through mappings of
+ * it hold its lock most of the time, each for a moment, and a page left for
+ * that goes back to the young end of its list, out of its order, and stays as a
+ * hole in what the next pass over the file has to read. After a wait in vain
+ * there is none until a try finds the lock free at once. Linux's reclaim needs
+ * no lock of the file, only the folio's and for a moment the file's tree of
+ * pages (__remove_mapping, mm/vmscan.c).
+ */
 static int dshare_try(const struct filemap *m)
 {
+    struct dshare *ds = m->ds;
+    uint32_t start;
+
     if (vfs_node_trylock(&m->file)) {
+        ds->crowded = 0;
         return 1;
     }
-    m->ds->wanted = 1;
+    for (start = timer_now_us(); !ds->crowded && timer_now_us() - start < DSHARE_SPIN_US;) {
+        arch_relax();
+        if (vfs_node_trylock(&m->file)) {
+            return 1;
+        }
+    }
+    ds->crowded = 1;
+    ds->wanted = 1;
     mem_reclaim_busy();
     return 0;
 }

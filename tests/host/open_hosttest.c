@@ -2679,6 +2679,14 @@ void epoll_release_file(struct open_file *ofd)
     (void)ofd;
 }
 
+/** The microseconds, one for each look at them. */
+uint32_t timer_now_us(void)
+{
+    static uint32_t us;
+
+    return us++;
+}
+
 /** One processor: nothing to wait for. */
 void arch_relax(void)
 {}
