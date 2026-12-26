@@ -259,7 +259,9 @@ int shmem_get_page(struct shmem *sh, uint32_t pgoff, int sized, uintptr_t *phys)
 uintptr_t shmem_resident(struct shmem *sh, uint32_t pgoff);
 
 /** Whether page `pgoff` of the memory is in memory, for mincore(2): in a frame
- * of its own, or in swap with its page in the swap cache still or again. */
+ * of its own, unless it is only set aside (`shmem_allocate`), as Linux's
+ * mincore_page passes over a folio not up to date, or in swap with its page in
+ * the swap cache still or again. */
 int shmem_incore(struct shmem *sh, uint32_t pgoff);
 
 /** The entries of the inclusive range [first, last] that name a slot of
@@ -280,8 +282,8 @@ uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys);
 
 /** The frame of each of the `count` pages, at most 32, from `first` on, in
  * `phys[i]`, with a reference taken for the caller's mapping, or 0 for a page
- * with none, in swap, or, with `sized`, past the size. All are of one
- * moment. Returns the pages with a frame, a bit each. */
+ * with none, in swap, only set aside, or, with `sized`, past the size. All are
+ * of one moment. Returns the pages with a frame, a bit each. */
 uint32_t shmem_lend_run(struct shmem *sh, uint32_t first, uint32_t count, int sized,
                         uintptr_t *phys);
 
@@ -312,10 +314,10 @@ uintptr_t shmem_next(struct shmem *sh, uint32_t *pgoff, uint32_t *looks);
 /** The first byte at or after `from` in a page the memory has, in a frame or in
  * swap, or with `hole` in one it has not, into `*at`, for lseek(2) with
  * SEEK_DATA and SEEK_HOLE, as Linux's `mapping_seek_hole_data` finds it: the
- * end of the bytes is a hole. A page that `fallocate` made counts as data,
- * which Linux can tell from it. 0, or -ENXIO when `from` is at or past the end
- * or no page follows. Gives way in a long walk, so whoever wants one answer for
- * the whole of it keeps writers out. */
+ * end of the bytes is a hole. A page that `shmem_allocate` set aside is a hole
+ * until it is written, mapped or taken to swap. 0, or -ENXIO when `from` is at
+ * or past the end or no page follows. Gives way in a long walk, so whoever
+ * wants one answer for the whole of it keeps writers out. */
 int shmem_seek(struct shmem *sh, int hole, uint64_t from, uint64_t *at);
 
 /** The first page from `pgoff` on in a leaf the table has, or the table's
@@ -326,9 +328,14 @@ uint32_t shmem_next_leaf(struct shmem *sh, uint32_t pgoff);
 /** Give every page of [off, off + len) that the memory has neither in a frame
  * nor in swap a zeroed frame, as fallocate(2) does, and leave the size as it
  * is, giving way after every SHMEM_WALK pages; 0, or the errors of
- * `shmem_write`. The pages made before an error stay, so that a call that
- * waited for memory and runs again goes on behind them, and it reads none that
- * went to swap back, or it would take the frames it waited for. */
+ * `shmem_write`. A page made here is marked as set aside, which it stays until
+ * a write or a call that gives its frame out to be mapped (`shmem_get_page`,
+ * `shmem_adopt`) takes it; `shmem_read` and `shmem_resident` leave it so. Linux
+ * takes the mark off when the page is allocated a second time, so that the undo
+ * of a failure leaves it; here nothing is undone and it stays. The pages made
+ * before an error stay, so that a call that waited for memory and runs again
+ * goes on behind them, and it reads none that went to swap back, or it would
+ * take the frames it waited for. */
 int shmem_allocate(struct shmem *sh, uint64_t off, uint64_t len);
 
 /** Make [off, off + len) read as zeros, as a punched hole does: a page it

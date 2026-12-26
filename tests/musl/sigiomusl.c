@@ -26,6 +26,14 @@
  *   pty       a master's O_ASYNC makes the caller its owner and tells of the
  *             slave's output; a slave's makes the foreground group its owner
  *             and tells of a line, but not of the terminal's own writes
+ *   fuse      /dev/fuse refuses O_ASYNC with EPERM before its mount, and then
+ *             sends POLL_IN for a request and for the end of the mount
+ *   tap       /dev/net/tun takes O_ASYNC before TUNSETIFF, makes the caller its
+ *             owner, and sends POLL_IN for a datagram the interface is given,
+ *             and none once the flag is off
+ *
+ * The last two run as root, in namespaces of mounts and of the network that
+ * the program makes for itself.
  *
  * A signal that should not have come is looked for once a later one, of a pipe
  * that always tells (`settle`), has come on the same processor.
@@ -38,6 +46,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mqueue.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sched.h>
@@ -48,6 +57,7 @@
 #include <string.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -56,6 +66,21 @@
 
 #define CHOSEN (SIGRTMIN + 1) /* the rows' signal by F_SETSIG */
 #define LATER  (SIGRTMIN + 2) /* `settle`'s */
+
+/* Linux's numbers, which musl's headers leave out. */
+#define TUNSETIFF   0x400454caU
+#define TUN_IFF_TUN 0x0001
+#define TUN_NO_PI   0x1000
+#define FUSE_INIT   26u
+
+/* The answer to a request of /dev/fuse, whose own head has its opcode in the
+ * second word and its identity in the next two. */
+struct fuse_told {
+    uint32_t len;
+    int32_t error;
+    uint64_t unique;
+    uint32_t body[16]; /* INIT's answer */
+};
 
 static const char *row;
 static int later[2]; /* the pipe of `settle` */
@@ -455,13 +480,122 @@ static void pty_row(void)
     }
     CHECK(status == 0);
     close(m);
+    drain();
+    held();
+}
+
+/** Read the request of `fd` and answer it: INIT with the version and a page as
+ * the longest write, another with ENOENT. Returns its opcode. */
+static uint32_t serve_one(int fd)
+{
+    static uint32_t in[4096];
+    struct fuse_told out;
+
+    CHECK(read(fd, in, sizeof(in)) >= 40);
+    memset(&out, 0, sizeof(out));
+    memcpy(&out.unique, in + 2, sizeof(out.unique));
+    out.error = in[1] == FUSE_INIT ? 0 : -ENOENT;
+    out.len = in[1] == FUSE_INIT ? sizeof(out) : sizeof(out) - sizeof(out.body);
+    out.body[0] = 7;
+    out.body[1] = 31;
+    out.body[5] = 4096;
+    out.body[6] = 1;
+    CHECK(write(fd, &out, out.len) == (ssize_t)out.len);
+    return in[1];
+}
+
+/** The row `fuse`. */
+static void fuse_row(void)
+{
+    int fd = open("/dev/fuse", O_RDWR), on = 1, status = -1;
+    char dir[] = "/tmp/sigiomusl.XXXXXX", name[64], options[80];
+    pid_t child;
+
+    row = "fuse";
+    CHECK(fd >= 0 && mkdtemp(dir) != NULL);
+    CHECK(fcntl(fd, F_SETFL, O_ASYNC) == -1 && errno == EPERM);
+    CHECK(ioctl(fd, FIOASYNC, &on) == -1 && errno == EPERM);
+    CHECK((fcntl(fd, F_GETFL) & O_ASYNC) == 0);
+    (void)snprintf(options, sizeof(options), "fd=%d,rootmode=40000,user_id=0,group_id=0", fd);
+    CHECK(mount("sigiomusl", dir, "fuse", 0, options) == 0);
+    CHECK(serve_one(fd) == FUSE_INIT);
+    ask(fd, CHOSEN);
+    CHECK(!owed(CHOSEN));
+    child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        (void)snprintf(name, sizeof(name), "%s/none", dir);
+        _exit(access(name, F_OK) == -1 && errno == ENOENT ? 0 : 1);
+    }
+    told(fd, POLL_IN, POLLIN | POLLRDNORM);
+    CHECK(serve_one(fd) != FUSE_INIT);
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    drain();
+    CHECK(umount(dir) == 0);
+    told(fd, POLL_IN, POLLIN | POLLRDNORM);
+    CHECK(read(fd, options, sizeof(options)) == -1 && (errno == ENODEV || errno == EINVAL));
+    close(fd);
+    drain();
+    CHECK(rmdir(dir) == 0);
+    held();
+}
+
+/** Set the address `address` of the interface of `ifr` by `request`, of the
+ * socket `s`. */
+static void set_address(int s, struct ifreq *ifr, unsigned long request, const char *address)
+{
+    struct sockaddr_in a;
+
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    CHECK(inet_pton(AF_INET, address, &a.sin_addr) == 1);
+    memcpy(&ifr->ifr_addr, &a, sizeof(a));
+    CHECK(ioctl(s, request, ifr) == 0);
+}
+
+/** The row `tap`. */
+static void tap_row(void)
+{
+    int fd = open("/dev/net/tun", O_RDWR), s = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in to;
+    struct ifreq ifr;
+    char frame[2048];
+
+    row = "tap";
+    CHECK(fd >= 0 && s >= 0 && fcntl(fd, F_GETOWN) == 0);
+    CHECK(fcntl(fd, F_SETFL, O_ASYNC | O_NONBLOCK) == 0 && fcntl(fd, F_GETOWN) == getpid());
+    CHECK((fcntl(fd, F_GETFL) & O_ASYNC) != 0 && fcntl(fd, F_SETSIG, CHOSEN) == 0);
+    memset(&ifr, 0, sizeof(ifr));
+    strcpy(ifr.ifr_name, "sigio0");
+    ifr.ifr_flags = (short)(TUN_IFF_TUN | TUN_NO_PI);
+    CHECK(ioctl(fd, TUNSETIFF, &ifr) == 0);
+    set_address(s, &ifr, SIOCSIFADDR, "192.0.2.1");
+    set_address(s, &ifr, SIOCSIFNETMASK, "255.255.255.0");
+    ifr.ifr_flags = IFF_UP | IFF_RUNNING;
+    CHECK(ioctl(s, SIOCSIFFLAGS, &ifr) == 0);
+    drain();
+    while (read(fd, frame, sizeof(frame)) > 0) {
+    }
+    CHECK(errno == EAGAIN);
+    memset(&to, 0, sizeof(to));
+    to.sin_family = AF_INET;
+    to.sin_port = htons(9);
+    CHECK(inet_pton(AF_INET, "192.0.2.2", &to.sin_addr) == 1);
+    CHECK(sendto(s, "d", 1, 0, (struct sockaddr *)&to, sizeof(to)) == 1);
+    told(fd, POLL_IN, POLLIN | POLLRDNORM);
+    CHECK(read(fd, frame, sizeof(frame)) > 0);
+    CHECK(fcntl(fd, F_SETFL, O_NONBLOCK) == 0);
+    drain();
+    CHECK(sendto(s, "d", 1, 0, (struct sockaddr *)&to, sizeof(to)) == 1 && !owed(CHOSEN));
+    close(fd);
+    close(s);
     held();
 }
 
 int main(void)
 {
-    static const char *const path[] = {"flag",  "pipe", "chosen", "close",
-                                       "owner", "unix", "inet",   "pty"};
+    static const char *const path[] = {"flag", "pipe", "chosen", "close", "owner",
+                                       "unix", "inet", "pty",    "fuse",  "tap"};
     static const int blocked[] = {SIGIO, SIGCHLD};
     cpu_set_t one;
     sigset_t set;
@@ -493,6 +627,11 @@ int main(void)
     unix_row();
     inet_row();
     pty_row();
+    row = "namespaces";
+    CHECK(unshare(CLONE_NEWNS | CLONE_NEWNET) == 0);
+    CHECK(mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) == 0);
+    fuse_row();
+    tap_row();
     report_end();
     printf("SIGIOMUSL OK\n");
     return 0;

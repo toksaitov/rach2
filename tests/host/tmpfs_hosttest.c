@@ -1332,6 +1332,52 @@ static void allocation(void)
     CHECK(frames_in_use() == frames);
 }
 
+/**
+ * The pages that fallocate sets aside. They are the file's, by its frames and
+ * by cachestat, but a hole to a seek and not in memory for mincore, as on
+ * Linux: until each is written, stored into through a mapping or taken by a
+ * driver. A read, a second fallocate, a hole punched into a part of one or
+ * into a mapped file, and a truncation inside one leave it a hole. A read of a
+ * mapping is lent no such page beside its own, and the frame of one is whole
+ * wherever it is given out.
+ */
+static void set_aside(void)
+{
+    char buf[8];
+    void *f = make(NULL, "aside", 0644);
+    struct shmem *sh = tmpfs_shmem(f);
+    int frames = frames_in_use();
+    struct vfs_cachestat cs = {0};
+    uintptr_t phys[4], one = 0;
+
+    CHECK(tmpfs_fallocate(&mnt, f, 0, 0, 4 * PAGE_SIZE) == 0 && frames_in_use() == frames + 4);
+    CHECK(seeks(f, 0, 0, -ENXIO) && seeks(f, 1, 7, 7) && !shmem_incore(sh, 0));
+    tmpfs_cachestat(&mnt, f, 0, 3, &cs);
+    CHECK(cs.cache == 4 && shmem_resident(sh, 1) != 0 && shmem_resident(sh, 1) % PAGE_SIZE == 0);
+    k_memset(buf, 0x5A, sizeof(buf));
+    CHECK(tmpfs_read(&mnt, f, buf, 8, PAGE_SIZE - 4) == 8 && all_zero(buf, 8));
+    CHECK(tmpfs_fallocate(&mnt, f, 0, 0, 5 * PAGE_SIZE) == 0 && frames_in_use() == frames + 5);
+    CHECK(seeks(f, 0, 0, -ENXIO));
+    CHECK(tmpfs_write(&mnt, f, "x", 1, PAGE_SIZE) == 1 && frames_in_use() == frames + 5);
+    CHECK(seeks(f, 0, 0, PAGE_SIZE) && seeks(f, 1, PAGE_SIZE, 2 * PAGE_SIZE));
+    CHECK(shmem_incore(sh, 1) && !shmem_incore(sh, 2));
+    CHECK(shmem_lend_run(sh, 0, 4, 1, phys) == 2u && phys[1] == shmem_resident(sh, 1));
+    free_frame(phys[1]);
+    CHECK(shmem_get_page(sh, 2, 1, &one) == 0 && one != 0 && one == shmem_resident(sh, 2));
+    free_frame(one);
+    CHECK(seeks(f, 1, PAGE_SIZE, 3 * PAGE_SIZE) && seeks(f, 0, 3 * PAGE_SIZE, -ENXIO));
+    CHECK(tmpfs_fallocate(&mnt, f, 0x03, 3 * PAGE_SIZE + 8, 8) == 0);
+    CHECK(tmpfs_truncate(&mnt, f, 3 * PAGE_SIZE + 100, 1) == 0 && frames_in_use() == frames + 4);
+    CHECK(tmpfs_truncate(&mnt, f, 4 * PAGE_SIZE, 1) == 0 && seeks(f, 0, 3 * PAGE_SIZE, -ENXIO));
+    sh->maps++;
+    CHECK(tmpfs_fallocate(&mnt, f, 0x03, 0, PAGE_SIZE) == 0 && frames_in_use() == frames + 4);
+    sh->maps--;
+    CHECK(seeks(f, 0, 0, PAGE_SIZE) && tmpfs_fallocate(&mnt, f, 0x03, 0, PAGE_SIZE) == 0);
+    CHECK(frames_in_use() == frames + 3 && tmpfs_unlink(&mnt, NULL, "aside") == 0);
+    tmpfs_put(&mnt, f);
+    CHECK(frames_in_use() == frames);
+}
+
 /* The slot every entry names and the frame the swap cache has for it
  * (swap_none.c). */
 extern swap_slot_t host_swap_slot;
@@ -2333,6 +2379,7 @@ int main(void)
     inodes();
     limit_options();
     allocation();
+    set_aside();
     unreadable_tail();
     give_way_per_walk();
     rename_exchange();

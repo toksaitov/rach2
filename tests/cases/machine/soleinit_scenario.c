@@ -100,6 +100,7 @@ static const struct sole {
       {"passthrough-stacked", "fuse io: passthrough to a file that passes through passed"},
       {"depth", "fuse io: a depth past the limit passed"},
       {"writeback", "fuse io: writes kept in pages and written back passed"},
+      {"range", "fuse io: sync_file_range sends the pages of its range passed"},
       {"errors", "fuse io: a failed write-back reported once passed"},
       {"one-number", "fuse io: locks of two files of one inode number passed"},
       {"statx", "fuse io: a statx that asks once passed"},

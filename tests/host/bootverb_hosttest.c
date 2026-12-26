@@ -61,9 +61,9 @@ static enum bootverb parse(char *a1, char *a2, char *a3, const char **arg)
 static void check_known(void)
 {
     static const char *const names[] = {
-        "status",     "commit", "cancel",    "kernel",  "config",      "trial",
-        "env",        "grub",   "fallback",  "booted",  "image",       "fsck",
-        "generation", "return", "rootimage", "checked", "check-config"};
+        "status",     "commit", "cancel",    "kernel",  "config",       "trial",
+        "env",        "grub",   "fallback",  "booted",  "image",        "fsck",
+        "generation", "return", "rootimage", "checked", "check-config", "mend"};
     unsigned i;
 
     for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -73,7 +73,7 @@ static void check_known(void)
 }
 
 /** Check `fsck`, which takes one operand, the volumes' UUIDs, and returns
- *  it, and `checked`, which takes them or none. */
+ *  it, `checked`, which takes them or none, and `mend`, which takes none. */
 static void check_fsck(void)
 {
     static char list[] = "0e7a3c1d-6f52-4b8e-9d10-2a5c4e6f8b90";
@@ -90,6 +90,9 @@ static void check_fsck(void)
           "checked with the volumes left returns the list");
     CHECK(parse((char *)"checked", list, list, &arg) == BOOTVERB_NONE,
           "checked with a surplus operand is refused");
+    CHECK(parse((char *)"mend", 0, 0, &arg) == BOOTVERB_MEND && arg == 0,
+          "mend is a verb with no operand");
+    CHECK(parse((char *)"mend", list, 0, &arg) == BOOTVERB_NONE, "mend with an operand is refused");
 }
 
 /** Check the verbs of the candidate's root image: `image` and `generation`

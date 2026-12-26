@@ -77,10 +77,11 @@ int inotify_mount_watched(const struct vfs_mount *mnt);
  * it is in, as Linux's `__fsnotify_parent` and `fsnotify` read the inode's
  * `i_fsnotify_mask` before any lock (fs/notify/fsnotify.c). Takes no lock and
  * does not sleep, but to read a number that may have changed
- * (`vfs_numbers_move`), and that of a device's node for its first event. The
- * answer 1 may be for another file's watch, whose slot of the table the file
- * shares, and is given while the directory's number is not known, for the first
- * event after a rename to another directory among others.
+ * (`vfs_numbers_move`), and that of a node of /dev, /proc or /sys, or of
+ * another device's, for its first event. The answer 1 may be for another
+ * file's watch, whose slot of the table the file shares, and is given while the
+ * directory's number is not known, for the first event after a rename to
+ * another directory among others.
  */
 int inotify_desc_wanted(struct open_file *ofd, uint32_t mask);
 
@@ -123,18 +124,18 @@ void inotify_child(struct vfs_mount *mnt, uint64_t dir_ino, const char *name, ui
 /**
  * The file a watch knows the description `ofd` by: its mount, with its inode
  * number in `*ino`, or NULL for none. It is the file of a mount the
- * description is open on, or, for a device, the node it was opened through,
- * in /dev or made by mknod, while its mount is watched. Reads the node's
- * attributes, which may sleep.
+ * description is open on, or the node of /dev, /proc or /sys, or, for a device,
+ * the one made by mknod, that it was opened through, while its mount is
+ * watched. Reads the node's attributes, which may sleep.
  */
 struct vfs_mount *inotify_desc_file(struct open_file *ofd, uint64_t *ino);
 
-/** An event of an open file or device (`inotify_desc_file`): to its
- * directory's watches (`inotify_desc_dir`) and then to its own, but not to
- * those with IN_EXCL_UNLINK once the name it was opened by is gone; nothing
- * while there is no watch, or for a description of anything else. IN_ACCESS and
- * IN_MODIFY of a FIFO or a device go to its own watches alone, as on Linux. The
- * caller holds no lock of the file. May sleep. */
+/** An event of an open file (`inotify_desc_file`): to its directory's watches
+ * (`inotify_desc_dir`) and then to its own, but not to those with
+ * IN_EXCL_UNLINK once the name it was opened by is gone; nothing while there is
+ * no watch, or for a description of anything else. IN_ACCESS and IN_MODIFY of a
+ * FIFO or a device go to its own watches alone, as on Linux. The caller holds
+ * no lock of the file. May sleep. */
 void inotify_desc(struct open_file *ofd, uint32_t mask);
 
 /** `inotify_desc` for a change that Linux makes by `notify_change`, that of the
@@ -150,12 +151,11 @@ void inotify_desc_change(struct open_file *ofd, uint32_t mask);
  * taken the entry since, and under its name there, as Linux's
  * `__fsnotify_parent` asks the opened dentry at that moment
  * (fs/notify/fsnotify.c in 6.18). An entry that was removed or replaced has the
- * directory and the name it had last. A directory or a device in /dev opened
- * while no watch was on its file system is told of where that has it now
- * (`vfs_dir_entry`).
- * A change of attributes is told by this alone, since `vfs_setattr` told the
- * file's own watches, and also to the watches with IN_EXCL_UNLINK, as on Linux.
- * The caller holds no lock of the file. May sleep.
+ * directory and the name it had last. A directory or a node of /dev, /proc or
+ * /sys opened while no watch was on its file system is told of where that has
+ * it now (`vfs_dir_entry`). A change of attributes is told by this alone, since
+ * `vfs_setattr` told the file's own watches, and also to the watches with
+ * IN_EXCL_UNLINK, as on Linux. The caller holds no lock of the file. May sleep.
  */
 void inotify_desc_dir(struct open_file *ofd, uint32_t mask);
 

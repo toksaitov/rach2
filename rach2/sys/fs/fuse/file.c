@@ -590,6 +590,26 @@ int fuse_fdatasync(struct vfs_mount *mnt, void *handle)
     return sync_handle(handle, 1);
 }
 
+/** Send the daemon the dirty pages that have bytes of [from, end), in WRITEs
+ * with no FSYNC after them, as Linux's sync_file_range has `fuse_writepages`
+ * do, and wait for the answers. No page is dirty without the writeback cache,
+ * and the bytes of a passthrough file are its backing file's to write. */
+int fuse_write_range(struct vfs_mount *mnt, void *handle, uint64_t from, uint64_t end)
+{
+    struct fuse_file *f = handle;
+    uint64_t first = from / FUSE_PAGE, last = (end - 1u) / FUSE_PAGE;
+
+    (void)mnt;
+    if (f->backing) {
+        return fuse_backing_write_data(f, from, end);
+    }
+    if (from >= end || first > FUSE_LAST_PAGE || !fuse_wb_on(f->node)) {
+        return 0;
+    }
+    return fuse_writeback_range(f->node, f, (uint32_t)first,
+                                last < FUSE_LAST_PAGE ? (uint32_t)last : FUSE_LAST_PAGE);
+}
+
 /** Whether the file open as `handle` may be mapped, as Linux's
  * `fuse_file_mmap` judges: a passthrough file maps its backing file
  * (`fuse_map_backing`), any other file of a node in passthrough is

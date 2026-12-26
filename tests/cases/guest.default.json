@@ -6164,7 +6164,7 @@
     },
     {
       "case_id": "guest.default.inotifymusl",
-      "behavior": "inotify reports the events of a watched directory and of a watched file in Linux's order and form, with Linux's errors for a short read, an empty queue and bad watches, a second watch, IN_MASK_CREATE, IN_ONESHOT and inotify_rm_watch, and poll shows a queued event; what is done through a descriptor is told to the directory its file is in then, under the name it has there, a read of a directory among them; the watch of a file or directory with no name left ends at its last close, before its directory hears of the removal; the reads and writes of a FIFO and of a device are told to its own watches alone, a truncation by path and a change of attributes through a link to the directory of the file, and the open, the reads and the close of a program that execve runs to the program and its directory. It works in /dev/shm/inotifymusl, a tmpfs with hard links, and in inotifymusl.d on the KRFFS root, so it needs no argument.",
+      "behavior": "inotify reports the events of a watched directory and of a watched file in Linux's order and form, with Linux's errors for a short read, an empty queue and bad watches, a second watch, IN_MASK_CREATE, IN_ONESHOT and inotify_rm_watch, and poll shows a queued event; what is done through a descriptor is told to the directory its file is in then, under the name it has there, a read of a directory among them; the watch of a file or directory with no name left ends at its last close, before its directory hears of the removal; the reads and writes of a FIFO and of a device are told to its own watches alone, the opens, reads, writes and closes of a file of /proc or /sys to its directory too, a truncation by path and a change of attributes through a link to the directory of the file, and the open, the reads and the close of a program that execve runs to the program and its directory. It works in /dev/shm/inotifymusl, a tmpfs with hard links, and in inotifymusl.d on the KRFFS root, so it needs no argument.",
       "units": ["default", "musl/inotifymusl"],
       "domain": "guest",
       "architectures": ["i686", "x86_64"],
@@ -6218,6 +6218,7 @@
         {"assertion_id": "two-names", "checks": "The watch of a file whose two names are removed ends with the first name let go of, by a close or by the removal, and the directory hears of the descriptor of the other.", "source": "program"},
         {"assertion_id": "fifo-used", "checks": "A FIFO's write, read, writev, readv and sendfile are told to its own watch and not to its directory's, and a read that is EAGAIN to nobody.", "source": "program"},
         {"assertion_id": "device-used", "checks": "A write to /dev/zero and a read of /dev/full are told to the device's own watch and not to that of /dev, and a write that is ENOSPC and a pseudo-terminal's master to nobody.", "source": "program"},
+        {"assertion_id": "table-used", "checks": "The read and close of /proc/self/comm, open before the watches, its open with O_TRUNC, a write and the close, and the open, the listing and the close of a directory of /sys and of a file in it, are told to the directory of each file and to its own watch.", "source": "program"},
         {"assertion_id": "cut-by-path", "checks": "Truncate by a file's path, by a symbolic link and by its link in /proc/self/fd tells IN_MODIFY to the directory the file is in and then to the file.", "source": "program"},
         {"assertion_id": "changed-by-link", "checks": "Chmod, chown, utimensat and setxattr through a symbolic link are told to the directory of the file and then to the file, and lchown of the link to the directory of the link.", "source": "program"},
         {"assertion_id": "program-run", "checks": "Execve of a script tells of the script's open and close and of its program's open and reads, and the program's close is told, and the watch of the removed program ends, once the process that runs it does.", "source": "program"}
@@ -7643,7 +7644,8 @@
         {"assertion_id": "process-mrelease", "checks": "process_mrelease is EINVAL for a flag, EBADF for a descriptor that is no pidfd, EINVAL for the caller and for a child alive, 0 or ESRCH for a child killed by SIGKILL, and ESRCH once it is reaped.", "source": "program"},
         {"assertion_id": "wipe-on-fork", "checks": "After MADV_WIPEONFORK over the first of two written pages, which shows wf in smaps, a child of fork and its own child read zeros there and the second page's byte, the parent keeps its byte, and after MADV_KEEPONFORK a child reads it; MADV_WIPEONFORK over shared anonymous memory and a private mapping of a memfd is EINVAL.", "source": "program"},
         {"assertion_id": "account", "checks": "Private anonymous read-write pages show ac in smaps; after mprotect(PROT_READ) the page never touched and the page only read lose it, and the page written and then dropped with MADV_DONTNEED keeps it, as does the unwritten second of two pages split from the written first by MADV_DONTFORK; a written MADV_WIPEONFORK page made read-only keeps it, and so does a child of fork through an mprotect(PROT_READ) that changes nothing.", "source": "program"},
-        {"assertion_id": "read-order", "checks": "MADV_SEQUENTIAL over the middle of three pages shows sr in smaps on that page alone and MADV_RANDOM rr in its place, which a child of fork has too; MADV_NORMAL clears both and joins the pages again, and splits nothing where there was no mark.", "source": "program"}
+        {"assertion_id": "read-order", "checks": "MADV_SEQUENTIAL over the middle of three pages shows sr in smaps on that page alone and MADV_RANDOM rr in its place, which a child of fork has too; MADV_NORMAL clears both and joins the pages again, and splits nothing where there was no mark.", "source": "program"},
+        {"assertion_id": "leave-out", "checks": "MADV_DONTDUMP over the middle of three pages shows dd in smaps on that page alone, which a child of fork has too; MADV_DODUMP clears it and joins the pages again, clears the mark a mapping of memfd_secret has from mmap on, and is EINVAL over the vDSO.", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},
@@ -8142,6 +8144,7 @@
         {"assertion_id": "fallocate-mode", "checks": "fallocate with a mode Linux does not take is EOPNOTSUPP before the check that the descriptor is open for writing.", "source": "program"},
         {"assertion_id": "fallocate-proc", "checks": "posix_fallocate of a /proc file open for writing is EOPNOTSUPP.", "source": "program"},
         {"assertion_id": "fallocate-shm", "checks": "posix_fallocate in /dev/shm gives the file the range's pages, its size and its blocks.", "source": "program"},
+        {"assertion_id": "fallocate-hole", "checks": "The pages posix_fallocate gives a file in /dev/shm are a hole to lseek, before and after a read, until each is written or stored into through a mapping.", "source": "program"},
         {"assertion_id": "adjtimex", "checks": "adjtimex reads an unsynchronized clock with its 10 ms tick.", "source": "program"},
         {"assertion_id": "clock-adjtime", "checks": "clock_adjtime of CLOCK_MONOTONIC is EOPNOTSUPP.", "source": "program"},
         {"assertion_id": "listxattr", "checks": "listxattr of a regular file gives an empty list.", "source": "program"},
@@ -8227,7 +8230,7 @@
     },
     {
       "case_id": "guest.default.coremusl",
-      "behavior": "A child that aborts under RLIMIT_CORE leaves an ELF core of the architecture in place of a symbolic link, with the child's NT_PRSTATUS, NT_PRPSINFO, NT_AUXV and data; a limit of two pages cuts the file short with holes and no WCOREDUMP; a process of two threads has a status for each; a limit of 0 and a process that is not dumpable leave none; and the zero a dump writes at its end counts toward the limit. It works in /dev/shm/coremusl.d, a tmpfs, so it needs no argument.",
+      "behavior": "A child that aborts under RLIMIT_CORE leaves an ELF core of the architecture in place of a symbolic link, with the child's NT_PRSTATUS, NT_PRPSINFO, NT_AUXV and data; a limit of two pages cuts the file short with holes and no WCOREDUMP; a process of two threads has a status for each; the memory MADV_DONTDUMP marked is left out; a limit of 0 and a process that is not dumpable leave none; and the zero a dump writes at its end counts toward the limit. It works in /dev/shm/coremusl.d, a tmpfs, so it needs no argument.",
       "units": ["default", "musl/coremusl"],
       "domain": "guest",
       "architectures": ["i686", "x86_64"],
@@ -8259,6 +8262,8 @@
         {"assertion_id": "threads-regs", "checks": "The spinning thread's register in its status matches the count it stored before its memory was copied.", "source": "program"},
         {"assertion_id": "segv-core", "checks": "A child that makes a system call and then writes to address 0 ends by SIGSEGV with WCOREDUMP, and its core is read.", "source": "program"},
         {"assertion_id": "segv-orig", "checks": "Its NT_PRSTATUS has SIGSEGV and -1 in orig_eax or orig_rax, not the number of the call before the fault.", "source": "program"},
+        {"assertion_id": "dump-marks", "checks": "MADV_DONTDUMP over four of seven written pages, MADV_DODUMP over one of the four, an mprotect of another and an mremap of a third succeed.", "source": "program"},
+        {"assertion_id": "dump-left-out", "checks": "The core of a child of fork that aborts has the words of the pages without the mark, and no byte of the others, whose segments tell their size.", "source": "program"},
         {"assertion_id": "limit-zero", "checks": "A child whose limit is 0 leaves no file and no WCOREDUMP.", "source": "program"},
         {"assertion_id": "not-dumpable", "checks": "A child that is not dumpable leaves no file and no WCOREDUMP.", "source": "program"},
         {"assertion_id": "hole-dirs", "checks": "The directories of the two counting children are made.", "source": "program"},
@@ -9065,7 +9070,7 @@
     },
     {
       "case_id": "guest.default.sigiomusl",
-      "behavior": "The owner of a descriptor with O_ASYNC is sent SIGIO, or the signal F_SETSIG chose, when a pipe, a Unix, TCP or UDP socket or a pseudo-terminal can be read or written, as on Linux 6.18.",
+      "behavior": "The owner of a descriptor with O_ASYNC is sent SIGIO, or the signal F_SETSIG chose, when a pipe, a Unix, TCP or UDP socket, a pseudo-terminal, /dev/fuse or a TUN can be read or written, as on Linux 6.18.",
       "units": ["default", "musl/sigiomusl"],
       "domain": "guest",
       "architectures": ["i686", "x86_64"],
@@ -9080,7 +9085,9 @@
         {"assertion_id": "owner", "checks": "an owner by thread, by process and by group gets the signal, each process of the group one, and an owner of 0 nobody", "source": "program"},
         {"assertion_id": "unix", "checks": "data on a Unix stream sends POLL_IN; room sends POLL_OUT after a send that failed with EAGAIN, and none after a send that was taken", "source": "program"},
         {"assertion_id": "inet", "checks": "a connection to a listening TCP socket, data on a stream and a datagram each send a signal, and a send that was taken none; an accepted socket has no O_ASYNC", "source": "program"},
-        {"assertion_id": "pty", "checks": "O_ASYNC makes the caller the owner of a pseudo-terminal's master and the foreground group that of the slave; the slave's output sends the master's owner POLL_IN, a line of input sends the group SIGIO, and the slave's own writes send it none", "source": "program"}
+        {"assertion_id": "pty", "checks": "O_ASYNC makes the caller the owner of a pseudo-terminal's master and the foreground group that of the slave; the slave's output sends the master's owner POLL_IN, a line of input sends the group SIGIO, and the slave's own writes send it none", "source": "program"},
+        {"assertion_id": "fuse", "checks": "O_ASYNC on /dev/fuse is EPERM before a mount uses it, by F_SETFL and FIOASYNC; then a request sends its owner POLL_IN, and so does the unmount, after which a read fails", "source": "program"},
+        {"assertion_id": "tap", "checks": "O_ASYNC set on /dev/net/tun before TUNSETIFF makes the caller its owner; a datagram routed to the TUN sends POLL_IN, and none once O_ASYNC is cleared", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},

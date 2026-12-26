@@ -1,4 +1,4 @@
-.Dd December 25, 2026
+.Dd December 27, 2026
 .Dt INIT 8
 .Os
 .Sh NAME
@@ -229,6 +229,10 @@ that has an ext2, ext3 or ext4 volume.
 With
 .Ql rach2.fsck= Ns Ar UUID Ns Op , Ns Ar UUID ...
 it runs
+.Ql bootctl mend ,
+since a menu that an older
+.Xr bootctl 8
+wrote can send every start here, and then
 .Ql e2fsck -p
 on each of those partitions whose volume has one of the UUIDs, and
 then restarts the machine once each volume was found and checked to a
@@ -910,6 +914,7 @@ init: e2fsck: UUIDS: checked; restarting
 init: e2fsck: UUID: no volume of this UUID checked below status 4
 init: e2fsck: UUIDS: not every volume checked; recovery stays up
 init: e2fsck: UUIDS: not every volume mended; restarting all the same
+init: e2fsck: bootctl mend failed (status 0xN)
 init: e2fsck: bootctl checked failed (status 0xN)
 .Ed
 .Pp

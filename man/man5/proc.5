@@ -1,4 +1,4 @@
-.Dd December 26, 2026
+.Dd December 27, 2026
 .Dt PROC 5
 .Os
 .Sh NAME
@@ -3211,9 +3211,11 @@ for a range
 .Dv MADV_WIPEONFORK
 marked,
 .Ql dd
-for a mapping of a device object or
-.Xr memfd_secret 2 ,
-which a core file leaves out,
+for a mapping of a device object and for a range
+.Dv MADV_DONTDUMP
+marked, as one of
+.Xr memfd_secret 2
+is from the start, which a core file leaves out,
 .Ql hg
 and
 .Ql nh

@@ -669,19 +669,19 @@ int fuse_cache_dirty(struct fuse_node *n, uint32_t index, uint32_t at, const voi
     return 0;
 }
 
-uint32_t fuse_cache_mark(struct fuse_node *n)
+uint32_t fuse_cache_mark(struct fuse_node *n, uint32_t first, uint32_t last)
 {
     struct fuse_page *p;
     uint32_t marked = 0;
 
     for (p = n->pages; p; p = p->sibling) {
-        p->towrite = p->dirty;
-        marked += (uint32_t)p->dirty;
+        p->towrite = p->dirty && p->index >= first && p->index <= last;
+        marked += (uint32_t)p->towrite;
     }
     return marked;
 }
 
-uint32_t fuse_cache_run(const struct fuse_node *n, uint32_t most, uint32_t *first)
+uint32_t fuse_cache_run(const struct fuse_node *n, uint32_t most, uint32_t last, uint32_t *first)
 {
     const struct fuse_page *p, *low = NULL;
     uint32_t k;
@@ -698,7 +698,7 @@ uint32_t fuse_cache_run(const struct fuse_node *n, uint32_t most, uint32_t *firs
     p = low;
     for (k = 0; k < most && p && p->dirty; p = page_find(n, *first + k)) {
         k++;
-        if (*first + k == 0) {
+        if (*first + k - 1u >= last) {
             break;
         }
     }

@@ -488,7 +488,8 @@ static uint64_t desc_ino(const struct open_file *ofd)
                                                                                        : ofd->ino;
 }
 
-/** The mount of the file or the device node `ofd` is open on, or NULL. */
+/** The mount of the file, the device node or the node of /dev, /proc or /sys
+ * `ofd` is open on, or NULL. */
 static struct vfs_mount *desc_mount(const struct open_file *ofd)
 {
     return ofd->vmnt ? ofd->vmnt : ofd->dev_mnt ? ofd->dev_mnt : ofd->synth_mnt;
@@ -509,8 +510,8 @@ static struct vfs_name *desc_name(const struct open_file *ofd)
 
 /** What the watches of the directory that the file of `ofd`, on `mnt`, is in
  * now may ask for: every event while the directory's number is not known. A
- * directory and a device without a record are looked for at each event. Takes
- * no lock. */
+ * directory, a device and a file of /proc or /sys without a record are looked
+ * for at each event. Takes no lock. */
 static uint32_t dir_wants(const struct open_file *ofd, const struct vfs_mount *mnt)
 {
     const struct vfs_name *name = desc_name(ofd);
@@ -526,27 +527,38 @@ static uint32_t dir_wants(const struct open_file *ofd, const struct vfs_mount *m
 }
 
 /**
- * The number of the device's node on `mnt` that `ofd`, which has no `vmnt`, is
- * open on, into `*ino`: 1, or 0 for a node that is no device, as one of /proc.
- * It stays the node's while the description holds it, so the first event asks
- * for it and keeps it, and those of each read and write after that read a word.
- * Two that ask at once store the same number. May sleep.
+ * The number of the node on `mnt` that `ofd`, which has no `vmnt`, is open on,
+ * into `*ino`: 1, or 0 for one that is gone. It stays the node's while the
+ * description holds it, so the first event asks for it and keeps it, and those
+ * of each read and write after that read a word. Two that ask at once store the
+ * same number. May sleep.
  */
-static int device_ino(struct open_file *ofd, struct vfs_mount *mnt, uint64_t *ino)
+static int node_ino(struct open_file *ofd, struct vfs_mount *mnt, uint64_t *ino)
 {
-    struct vfs_stat st;
+    uint64_t now;
 
     if (!(ofd->watch_flags & OFD_WATCH_INO)) {
-        if (vfs_getattr(mnt, desc_node(ofd), &st) != 0 ||
-            ((st.mode & S_IFMT) != S_IFCHR && (st.mode & S_IFMT) != S_IFBLK)) {
+        if (vfs_node_ino(mnt, desc_node(ofd), &now) != 0) {
             return 0;
         }
-        ofd->ino = st.ino;
+        ofd->ino = now;
         k_barrier(); /* another thread's event reads the number by the flag */
         ofd->watch_flags |= OFD_WATCH_INO;
     }
     *ino = ofd->ino;
     return 1;
+}
+
+/** Whether `ofd` is open on a FIFO or a device: with no `vmnt`, on anything but
+ * a directory or a file of /proc or /sys. */
+static int desc_special(const struct open_file *ofd)
+{
+    const struct vfs_mount *mnt = ofd->synth_mnt;
+
+    if (ofd->vmnt || (ofd->watch_flags & OFD_WATCH_DIR)) {
+        return (ofd->watch_flags & OFD_WATCH_FIFO) != 0;
+    }
+    return ofd->dev_mnt || !mnt || (mnt->type != &vfs_procfs_type && mnt->type != &vfs_sysfs_type);
 }
 
 /** Whether the watches of the directory hear of the events `mask` of `ofd`: not
@@ -555,7 +567,7 @@ static int device_ino(struct open_file *ofd, struct vfs_mount *mnt, uint64_t *in
  * leaves out a special file (fs/notify/fsnotify.c:273-281 of 6.18). */
 static int dir_hears(const struct open_file *ofd, uint32_t mask)
 {
-    return (ofd->vmnt && !(ofd->watch_flags & OFD_WATCH_FIFO)) || !(mask & (IN_ACCESS | IN_MODIFY));
+    return !(mask & (IN_ACCESS | IN_MODIFY)) || !desc_special(ofd);
 }
 
 int inotify_desc_wanted(struct open_file *ofd, uint32_t mask)
@@ -571,7 +583,7 @@ int inotify_desc_wanted(struct open_file *ofd, uint32_t mask)
         seen = inotify_renumbers();
         if (ofd->vmnt) {
             ino = desc_ino(ofd);
-        } else if (!device_ino(ofd, mnt, &ino)) {
+        } else if (!node_ino(ofd, mnt, &ino)) {
             return 0;
         }
         wants = file_wants[file_slot(vfs_mount_base(mnt), ino)];
@@ -590,7 +602,7 @@ struct vfs_mount *inotify_desc_file(struct open_file *ofd, uint64_t *ino)
         *ino = desc_ino(ofd);
         return mnt;
     }
-    return inotify_mount_watched(mnt) && device_ino(ofd, mnt, ino) ? mnt : NULL;
+    return inotify_mount_watched(mnt) && node_ino(ofd, mnt, ino) ? mnt : NULL;
 }
 
 void inotify_desc_dir(struct open_file *ofd, uint32_t mask)

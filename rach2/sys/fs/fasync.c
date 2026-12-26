@@ -5,12 +5,14 @@
 #include "fd.h"
 #include "file.h"
 #include "fowner.h"
+#include "fuse/device.h"
 #include "../arch/arch.h"
 #include "../hrtimer.h"
 #include "../io/poll.h"
 #include "../ipc/pipe.h"
 #include "../lib/kerrno.h"
 #include "../mm/kheap.h"
+#include "../network/driver/tap.h"
 #include "../proc/sched.h"
 #include "../proc/wait_queue.h"
 #include "../syscall_internal.h"
@@ -150,6 +152,9 @@ int32_t fasync_set(fd_entry_t *e, int fd, int on)
     if (ofd->fasync) {
         return 0;
     }
+    if (fuse_device_unmounted(e)) {
+        return -EPERM;
+    }
     fa = kzalloc(sizeof(*fa));
     if (!fa) {
         return -ENOMEM;
@@ -162,7 +167,7 @@ int32_t fasync_set(fd_entry_t *e, int fd, int on)
     fa->each_room = pipe_is(e);
     fa->want = WQ_HANGUP | ((e->flags & FD_FLAG_READ) ? WQ_DATA : 0u) |
                ((e->flags & FD_FLAG_WRITE) ? WQ_ROOM : 0u);
-    if (fa->tty || pty_master_link(e)) {
+    if (fa->tty || pty_master_link(e) || tap_is(e)) {
         group = fa->tty ? tty_fg_group(fa->tty, &serial) : 0;
         rc = fown_set_default(ofd, group, serial);
         if (rc != 0) {

@@ -1,4 +1,4 @@
-.Dd December 17, 2026
+.Dd December 27, 2026
 .Dt RECOVERY 7
 .Os
 .Sh NAME
@@ -130,7 +130,12 @@ it ends with status 4, and
 at recovery's prompt answers yes to every question.
 With
 .Ql rach2.fsck= Ns Ar UUID Ns Op , Ns Ar UUID ...
-in its place, init checks only the partitions whose volume has one of those UUIDs, and restarts the machine once each was found and checked to a
+in its place, init first takes out of the boot menu what an older
+.Xr bootctl 8
+or a loss of power left there that would lead every start here
+.Pq Ql bootctl mend .
+Then it checks only the partitions whose volume has one of those UUIDs, and
+restarts the machine once each was found and checked to a
 status below 4; otherwise recovery stays up for a person.
 The installed system arms that boot with
 .Ql bootctl fsck

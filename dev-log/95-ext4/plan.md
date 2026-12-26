@@ -468,7 +468,7 @@ They run side by side, in memory, on volumes of 64 to 512 MiB, and each fault is
 ## Left out
 
 * Writing ext4 without a journal, `data=writeback`, `data=journal`.
-* `FIEMAP`, and `SEEK_HOLE` that knows of holes. Today's answer, the whole file is data, stays right.
+* `FIEMAP`. `SEEK_HOLE` stood here too, and came with the milestone all the same, in `cb27ce5b93`.
 * Fast commits, a journal on another device, quotas, encryption, verity, case folding, inline data, clusters of blocks.
 * Growing a mounted volume, and defragmentation.
 * Taking out today's order for volumes without a journal. It is as safe as what would replace it, and the way to ext4 does not need it.
@@ -570,27 +570,23 @@ No finding stays open. What was known before the review is in [its brief](review
 
 Files and volumes:
 
-* On ext4, a directory whose blocks lie in more than four pieces, and whose move to another directory fails, can be left with a `..` that leads there, when the block that lists its pieces cannot be read any more. It has its old name, and the volume asks for `e2fsck`, which mends it. The installed system has no ext4.
+* On ext4, a move that fails, and whose undoing the disk refuses too, leaves the file or the directory with both names. Both lead to it, and the volume asks for `e2fsck`, which mends it. The installed system has no ext4.
 
 Disks:
 
 * One error in passing of a stick's transfer fails the request, where Linux tries again. That is on purpose: the lost answer may have said that the card was changed. The program hears of the error. The installed system has it.
 * A SATA disk that says neither in its statistics nor in its SMART data how often it was powered on is taken to have kept its cache when its power dipped for a moment, as Linux takes every disk, and the next flush is answered as done. The start's log names such a disk. The installed system asks no disk.
 * A flush that a SATA disk itself failed is not sent again, where Linux sends it. That is on purpose: a disk may drop what it could not write from its cache, and answers the next flush well. The program hears of the error. The installed system has it.
-* After errors of a SATA link in a row its speed stays, and commands stay queued, where Linux lowers the one and gives up the other. A request that fails six times in a row fails for the program. The installed system fails it at the first.
 * After a stick's reset the controller's data toggle begins again with the stick's, by a command that QEMU's controller carries out. That a real stick then takes the next request is not proved, since QEMU keeps no toggle. A stick that still differs fails that request, and the program hears of it. The installed system does not send the command.
 
 The boot menu:
 
 * The rest of an entry of a person's own, whose start a loss of power took, can start its kernel at every start with no menu shown. Nothing tells it from commands that were written so. `bootctl status` and each command that writes the disk name it, and it stays until `bootctl config` puts a menu in. The entry of a trial root's block that lost its first line alone stays too, and is named once. This milestone's `bootctl` leaves no such rest. The installed system has it.
 * A menu slot that has no room for a new block gets some by taking out the comments that stand where older blocks were, and an entry that a person has put behind one moves up then. A loss of power in that one write can leave the slot without it. The menu in front of the comment stays.
-* A slot that an older `bootctl` left with a part of recovery's check that GRUB runs at every start is mended by the next `bootctl` command that writes the disk. Recovery gives one itself only for a check that was armed for a root image. After `bootctl fsck` by hand each start goes to recovery until a person gives such a command there. The installed system has it.
 
-Memory and FUSE:
+Memory:
 
-* `sync_file_range` on a FUSE mount has the program that serves it sync the file (`FUSE_FSYNC`), where Linux sends that program the bytes alone. The installed system has it.
 * On i686 the kernel's heap has 256 MiB of addresses whatever the memory, where Linux's i386 kernel has up to 896 MiB for the same. When they are used up, a process is ended with memory free, the one whose end gives the most of them back, as Linux ends one when that memory is used up, and a request that the kernel makes for itself or under a lock is refused. Another place for the heap needs another layout of i686's addresses. The installed system is x86-64 and has the whole fault that is in the table below.
-* The rule that ends a program once swap is nearly full, at 90% of its slots, takes the free count under a watermark in the same second as the sign that memory is short, where `systemd-oomd`, whose limit it follows, asks for 90% of the memory used as well. The installed system has it.
 
 KVM:
 
@@ -599,7 +595,7 @@ KVM:
 Calls and `/proc`:
 
 * When the master of a pseudo-terminal closes, the group in the foreground is sent `SIGHUP` and `SIGCONT` at once, with the session's leader, where Linux sends the group its two when the leader ends. A program that outlives its shell there is ended a moment sooner. The installed system tells the leader only when it is in that group.
-* The signal of `O_ASYNC` tells the end of a connection as input (`POLL_IN`), where Linux may say `POLL_HUP`, and `/dev/fuse` and a tap device send none. The installed system sends none at all.
+* The signal of `O_ASYNC` tells the end of a connection as input (`POLL_IN`), where Linux may say `POLL_HUP`. The installed system sends no signal for `O_ASYNC`.
 
 ### Repaired on the last night
 
@@ -653,6 +649,8 @@ Files and disks:
 | A write that had waited more than half a minute for a slow SATA disk, and that the disk then lost, failed after two minutes, and the volume became read-only | The two minutes begin with each command that is sent, so that a lost one is sent again first | `eea6b05ea3`, `5ed44b00ff` |
 | After an error of a SATA disk the whole machine could stand still for some seconds, up to ten when several commands were under way | The disk is waited for beside the programs, and the machine stands for two thousandths of a second at most | `e631ae5be2` |
 | A SATA disk that needed longer to come back after an error was given up until the next start, though it was sound | It has a minute, and its link is reset three times more meanwhile, as on Linux, also early in the start and on a controller without an interrupt | `2cb78f6dab`, `c5cb45dace` |
+| A SATA disk behind a bad cable failed every request whose errors came back at each try, since the link kept its speed and commands stayed queued | After several errors or lost commands the disk is sent one command at a time, and its link is slowed from 6 Gb/s to 3 and to 1.5, by the same counts and times as on Linux, and what failed is sent again. The start's log names each step. A disk that answers nothing more at all is given up after 6 minutes, or after 18 when every step has to be tried first | `d58f5ef72b` |
+| What a SATA disk had answered and not yet written could be gone without an error, when the disk started again by itself in the moment after one of several commands under way had failed | The disk's link is reset, and the disk is asked whether it lost its power, as after any other start of its own | `8b952cd7ce` |
 | A guest whose host had slept could have its root read-only until the next start, though its disk was sound | The sleep costs one of the four waits of 30 seconds that a disk is given, and not all of them; on the old ATA driver it costs one second of 30 | `c33dc9a01d`, `ea136279c6` |
 | A sound volume could be reported as damaged, and so be checked at the next start or become read-only | The search for a file's name goes on at a whole entry after a change of the directory | `38b9852b57` |
 | A volume whose check in recovery was cut short, for want of memory or by a signal, say, was passed over from then on as one with faults that only a person can mend, though the check could have mended it | Such a check says nothing of the volume, and the next restarts try it again, three times at most | `5befeaea48`, `5361bf86a1` |
@@ -777,8 +775,9 @@ Waits, and calls that answered wrong:
 | A program that listed a directory into memory of which it may not write the later part got an error in place of the names before that part | It gets those names, and the next listing goes on behind them | `0af4c3c649` |
 | After the window of a terminal was closed, a program that read from it got the end of its input, as from a person's Ctrl-D, could still read what had been typed before and set the terminal's modes, and the shell of the session was told only when it was in the foreground | A read under way fails with `EIO`, later ones give the end, what was typed is dropped, the modes cannot be set, and the shell gets `SIGHUP` | `5b74e1f1f1` |
 | A program that waits with `poll` on the terminal of a program that had ended was told that there was more to read, where each read failed | It is told of the hang-up alone once the output is read | `c2b10cfef3` |
-| A program that asks for a signal when a file has input (`O_ASYNC`, `F_SETSIG`, `FIOASYNC`) got none, and the calls failed or passed over the wish | The owner gets the signal from a pipe, a socket, a terminal, an event device, an `inotify` descriptor and a virtio port | `80c53958a1` |
+| A program that asks for a signal when a file has input (`O_ASYNC`, `F_SETSIG`, `FIOASYNC`) got none, and the calls failed or passed over the wish | The owner gets the signal from a pipe, a socket, a terminal, an event device, an `inotify` descriptor, a virtio port, the `/dev/fuse` of a mount and a tap device | `80c53958a1`, `e5a548253d` |
 | `sync_file_range`, with which `git` and databases have a file's data written before they ask for it to be safe, was an `fdatasync` of the whole file: 1,000 small files with one `fsync` behind them took 1.6 seconds on ext2, in a guest whose disk answers at once | It writes the data and leaves the journal and the disk's cache to the next `fsync`. The same files take 0.15 seconds on ext2, and 0.2 on ext4, where they took 0.8 | `57453e8d17` |
+| `sync_file_range` on a FUSE mount had the program that serves it save the whole file | That program is sent the bytes of the range alone, as on Linux | `6bf055adeb` |
 | `getcwd` in a `/proc`, a `/sys`, a `/dev` or a `/dev/pts` that is mounted at no path gave a path that leads elsewhere | It begins with `(unreachable)`, as on Linux | `3b0f728ef5` |
 | `/proc/net/tcp` named the socket of a connection whose program had closed it, until the connection ended | It has 0 there | `55d664a432` |
 | A 32-bit program could not read or write a processor's registers by the group calls of `/dev/cpu/N/msr`, and no program got a disk's read-ahead from `BLKFRAGET` | Both answer | `bb65bd9912`, `20f374caaa` |
@@ -791,6 +790,7 @@ Waits, and calls that answered wrong:
 | No `inotify` watch was told that a directory was listed, nor a directory's that an extended attribute of a file in it was changed, nor one with `IN_EXCL_UNLINK` that a removed file was cut by `ftruncate` | Each is told, as on Linux | `f85575d416` |
 | What was done through a device that a program had opened before the watch was told to no directory's watch, and the same of a directory on KRFFS, FAT32, exFAT and FUSE | It is told to the watch of the directory that the device or the directory is in | `707723689e` |
 | Nobody that watched a device or a FIFO with `inotify` was told of its reads and writes | Its own watches are told, and its directory's are not, as on Linux; of 17 kinds of read, write and seek that were counted on both architectures, none runs an instruction more than before while there is no watch | `8dc66d2924`, `7b1dbf61a1` |
+| A program could watch a file or a directory of `/proc` or `/sys` with `inotify` and was told nothing; and the link in `/proc/PID/fd` of an open `fdinfo` file named `/proc/PID/stat`, and that of an attribute of a PCI device its `uevent` | Its opens, its reads and writes, the listings of a directory and the closes are told, to the directory as well, as on Linux, and each link names its file. With no watch a read of such a file runs some 15 instructions more, and one of any other file none | `5be41b387e` |
 | A `truncate` of a path, and a change of attributes through a symbolic link, were told to the `inotify` watch of the file and not to that of the directory it is in | Both are told, the directory first, as on Linux | `c92e8d0396` |
 | The close of a program that `execve` had run was told to no `inotify` watch, nor the open and the reads of a program | Each is told, the close when the last process that runs the program ends, as on Linux | `2ed8066b2e` |
 | The `inotify` watches of a removed file that nobody had open ended after its directory had heard of the removal, and those of a file with two removed names, open by both, at the last close by either | They end before the directory hears of the removal, and with the first of the two names to be let go of, as on Linux | `036db23aa7` |
@@ -819,8 +819,9 @@ Nor did it find these twenty-seven, which were repaired on 26 December:
 | A program that went through a mapped file larger than the memory was slow, since its pages were read one at a time: 12,000 to 17,000 pages a second in 128 MB with two processors | A fault reads up to 32 pages with one request, the next 32 are asked for before the program comes to them, and the disk's buffers give back their part of the memory: 157,000 to 258,000 pages a second on a quiet host, as Linux with the window it takes on an SSD. With four such programs it is over half of Linux's rate ([figures](fault-unlocked.md#the-next-window)) | `4c18eb0d96`, `17848d20df`, `7b66d39239`, `f495ed33ef`, `cfcdf57c5b` |
 | A program that went through a file it had mapped for writing was half as fast, 109,000 to 163,000 pages a second, since none of the file was read before the program came to it | It is read ahead as any other file, 286,000 to 371,000 pages a second, as on Linux ([figures](fault-unlocked.md#a-disk-that-turns)) | `1dd3347619` |
 | On a hard disk, SATA or USB, several programs that read large files at once spent most of the disk's time on moving its head, since it was read 128 KiB at a time | 2 MiB at a time, 1 MiB on USB, as Linux's rule has it: four readers get two to four times as much, one up to twice as much. An SSD and a stick are read as before | `7cca8c0f6e`, `beed71b7f2` |
-| A program that read a large mapped file from a USB disk stood still for each piece that was read ahead, and got a fifth less than on Linux | The next piece is read while the program goes on: 25,000 pages a second from a hard disk of 150 MB/s where it was 21,000, as on Linux ([figures](fault-unlocked.md#a-usb-disk)) | #7216 |
+| A program that read a large mapped file from a USB disk stood still for each piece that was read ahead, and got a fifth less than on Linux | The next piece is read while the program goes on: 25,000 pages a second from a hard disk of 150 MB/s where it was 21,000, as on Linux ([figures](fault-unlocked.md#a-usb-disk)) | `e7fe4c4a51` |
 | Beside programs that read mapped files larger than the memory, the memory of another program went to swap again and again while it was in use, and the program ran at a quarter of its speed | Its memory stays, as on Linux, and the readers are no slower | `095a160a06`, `d95c5d8f38`, `6792b5168f` |
+| Beside a program that read a large file, another program was ended when swap was 90% full, though half of the memory held pages of that file, which the kernel could have dropped | A program is ended for full swap only when more than 90% of the memory is used too, as `systemd-oomd` has it | `5edf1c7c08` |
 | When memory was short, an unmount just after a program had let go of a mapped file could say that the volume was busy | The program goes on, or ends, only once the kernel has let go of the file too | `4fe7f4efa2` |
 | When memory was short, a store far out in a mapped file of several TiB could wait without end | The kernel takes at most five small blocks of memory for it, where it took one of up to 32 MiB | `8082c1555c` |
 | A program that filled the memory could stand at its end for a minute and more without being ended, on a busy machine or beside a group with `memory.low` | Reclaim goes on behind the disk's dirty blocks where the batch before it ended, and takes the protected pages when nothing else is left, so that the program is ended | `4e3c658072`, `ee3091be2d` |
@@ -839,6 +840,14 @@ Nor did it find these twenty-seven, which were repaired on 26 December:
 | Such a write by a service or a container at its memory limit failed in the same way, while most of what it held was pages of files that can be read again | Those pages are given back first | `e0efd4de34` |
 | With `vm.overcommit_memory` at 2, a program that stored into a mapped file in memory stood without end once the limit was reached | It gets `SIGBUS`, as on Linux | `4ad61e7dca` |
 | For want of memory a new name in `/dev/shm`, or in another file system in memory, could be refused as on a full disk | The program is told that memory is short. A new file whose own record finds no room is still refused as on a full disk, as on Linux | `184b6e1350` |
+
+Nor did it find these three, which were repaired on 27 December:
+
+| What could go wrong | What holds now | Commits |
+|---|---|---|
+| A program's core file had the memory that the program had asked by `MADV_DONTDUMP` to leave out, though the call said that it had succeeded | The memory is left out, as on Linux, until `MADV_DODUMP` takes the mark away, and `/proc/PID/smaps` shows the mark | `637a861248` |
+| A copy of a file in `/dev/shm` with space that `fallocate` had set aside took that space too, as zeros | Space that nobody has written is a hole to a program that asks, as on Linux, so that a copy leaves it out | `a82f44f2c0` |
+| After `bootctl fsck` by hand, a boot menu that an older `bootctl` had left with a line ending in a backslash led to recovery at every start, until another command was given there | Recovery takes that line out itself and the next start is the system's. The rest of the menu stays byte for byte, and a whole menu is not written | `196ec10050` |
 
 One stays as it is, since Linux does the same harm there and only a person's own command reaches it: who runs `e2fsck` on the file of an ext2 image while the image is mounted to read, and then makes that mount writable, has older blocks written over the repair. The Readme of ext2 says so since `6398e2d8e3`.
 

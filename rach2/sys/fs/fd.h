@@ -238,8 +238,8 @@ struct open_file {
     /* With `vmnt`, the inode number the file had when it was opened: the key
      * a FIFO's pipe is found by, and the file's locks, on a type other than
      * KRFFS, FAT32, exFAT and FUSE's, which find both by `vnode` instead.
-     * Without `vmnt`, the number of a device's node, once inotify has asked
-     * for it (OFD_WATCH_INO). */
+     * Without `vmnt`, the number of a device's node, or of one of /proc or
+     * /sys, once inotify has asked for it (OFD_WATCH_INO). */
     uint64_t ino;
     /* The description lock: read, write, lseek, getdents64 and ftruncate
      * hold the description for the length of the operation, so a sharer
@@ -287,10 +287,10 @@ struct open_file {
     void *pin;
     /* What inotify reports of the description (`io/inotify.h`): the
      * OFD_WATCH_* bits an open sets, and the record of the entry of a
-     * directory or of a device in /dev, which have no `name`, so that the
-     * watches of the directory it is in now hear of what is done through it.
-     * The open makes the record while a watch is on the file system, and the
-     * last unref, which reports the close, puts it. */
+     * directory or of a node of /dev, /proc or /sys, which have no `name`,
+     * so that the watches of the directory it is in now hear of what is done
+     * through it. The open makes the record while a watch is on the file
+     * system, and the last unref, which reports the close, puts it. */
     uint32_t watch_flags;
     struct vfs_name *place;
     /* For a description of a terminal, the console or a pty's slave, the
@@ -321,8 +321,9 @@ struct open_file {
  * made it for writing; the file it is open on is a directory; the open
  * created the file, which the open's own report reads and clears; the file is
  * a FIFO, whose reads and writes its directory does not hear of; `ino` is the
- * number of a device's node, which inotify asked for; and the open's O_TRUNC
- * took the file's set-id bits, which its report reads and clears. */
+ * number of a device's node, or of one of /proc or /sys, which inotify asked
+ * for; and the open's O_TRUNC took the file's set-id bits, which its report
+ * reads and clears. */
 #define OFD_WATCH_OPEN  1u
 #define OFD_WATCH_WRITE 2u
 #define OFD_WATCH_DIR   4u

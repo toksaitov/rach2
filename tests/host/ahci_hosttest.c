@@ -52,8 +52,14 @@ static uint32_t det_one_ports;
    limits it to 1 to `steady_spd`, and then reads that speed. */
 static int link_flaps;
 static uint32_t steady_spd;
-/* Port 0's COMRESETs. */
+/* The fastest speed that port 0's link runs at, as SSTS.SPD has it, below which
+   its PxSCTL.SPD may hold it; and the changes of that limit written with the PHY
+   on, PxSCTL.DET not 4 before and after. */
+static uint32_t link_speed;
+static unsigned live_limits;
+/* Port 0's COMRESETs, and the PxSCTL.SPD of the first eight. */
 static unsigned p0_resets;
+static uint8_t p0_reset_spd[8];
 /* The starts of port 0's command engine with the device busy, PxTFD with BSY or
    DRQ, which AHCI 1.3.1, 10.3.1, forbids. */
 static unsigned busy_starts;
@@ -91,6 +97,9 @@ static unsigned logged_command;
 static const char *logged_why;
 /* The tag a queued command's failure logged, from the device's log. */
 static int logged_tag = -1;
+/* How often the log said that the queuing ended, and that the link's speed was
+   limited. */
+static int logged_queue, logged_speed;
 /* Commands issued, those issued while port 0's bit of IS was still set, and
    the block layer's completions. */
 static unsigned issued;
@@ -128,6 +137,8 @@ static void (*on_errors_clear)(void);
 /* Whether port 0 waits for its device's signature after a COMRESET, its
    PxTFD busy, until PxSERR.DIAG.X is cleared with the link up. */
 static int signature_held;
+/* Whether that signature never comes. */
+static int signature_never;
 
 #define R_CAP  0x00
 #define R_GHC  0x04
@@ -303,24 +314,29 @@ static void model_cmd(uint32_t base, uint32_t v)
 
 /**
  * Write `v` to the PxSCTL of the port whose registers start at `base`: DET 1
- * takes the link down, and DET 0 brings it up when `link_comes_up`, unless
- * the port is one of `empty_ports`, to DET 1 for one of `det_one_ports`, and
- * for port 0 at a steady speed (`link_steady`) to DET 3 at that speed. Port
- * 1's COMRESET is stamped in `p1_reset_at`, and port 0's are counted in
- * `p0_resets` and passed to `on_comreset`. The device answers port 0's with
- * COMINIT, PxSERR.DIAG.X, and its signature is held back (`signature_held`). A
- * stuck engine that a COMRESET helps, `engine_stuck` 2, stops at port 0's.
+ * takes the link down, and DET 0 brings it up when `link_comes_up`, unless the
+ * port is one of `empty_ports`, to DET 1 for one of `det_one_ports`, and for
+ * port 0 to DET 3 at the speed that PxSCTL.SPD allows, `link_speed` at most.
+ * Port 1's COMRESET is stamped in `p1_reset_at`, and port 0's are counted in
+ * `p0_resets`, their limit kept in `p0_reset_spd`, and passed to `on_comreset`;
+ * a limit changed with the PHY on is counted in `live_limits`. The device
+ * answers port 0's with COMINIT, PxSERR.DIAG.X, and its signature is held back
+ * (`signature_held`). A stuck engine that a COMRESET helps, `engine_stuck` 2,
+ * stops at port 0's.
  */
 static void model_sctl(uint32_t base, uint32_t v)
 {
-    uint32_t bit = 1u << ((base - P0) / 0x80);
+    uint32_t bit = 1u << ((base - P0) / 0x80), spd = (v >> 4) & 0xFu;
 
+    live_limits += base == P0 && ((reg[P0 + P_SCTL] ^ v) & 0xF0u) != 0 &&
+                   ((reg[P0 + P_SCTL] & 0xFu) != 4u || (v & 0xFu) != 4u);
     reg[base + P_SCTL] = v;
     if ((v & 0xFu) == 1u) {
         reg[base + P_SSTS] = 0x000u;
         if (base == P1) {
             p1_reset_at = ++model_seq;
         } else {
+            p0_reset_spd[p0_resets % 8] = (uint8_t)spd;
             p0_resets++;
             if (engine_stuck == 2 && (reg[base + P_CMD] & (CMD_ST | CMD_CR)) == CMD_CR) {
                 engine_stuck = 0;
@@ -331,10 +347,8 @@ static void model_sctl(uint32_t base, uint32_t v)
             }
         }
     } else if ((v & 0xFu) == 0u && link_comes_up && !(empty_ports & bit)) {
-        reg[base + P_SSTS] = (det_one_ports & bit) ? 0x001u : 0x123u;
-        if (base == P0 && link_flaps && link_steady()) {
-            reg[base + P_SSTS] = 0x103u | (v & 0xF0u);
-        }
+        spd = spd != 0 && spd < link_speed ? spd : link_speed;
+        reg[base + P_SSTS] = (det_one_ports & bit) ? 0x001u : 0x103u | (spd << 4);
         if (base == P0) {
             reg[base + P_SERR] |= SERR_X;
             reg[base + P_TFD] = 0x80;
@@ -354,7 +368,7 @@ static void model_clear(uint32_t off, uint32_t v)
     }
     if (off == P0 + P_SERR && signature_held && !(reg[off] & SERR_X)) {
         signature_held = 0;
-        reg[P0 + P_TFD] = 0x50;
+        reg[P0 + P_TFD] = signature_never ? 0x80 : 0x50;
     }
 }
 
@@ -701,6 +715,8 @@ void klog(int level, const char *subsystem, const char *format, ...)
         return;
     }
     ahci_warnings++;
+    logged_queue += strcmp(format, "port %d: too many errors: NCQ off, one command at a time") == 0;
+    logged_speed += strcmp(format, "port %d: limiting the link to %s") == 0;
     logged_command = 0;
     logged_why = NULL;
     if (strcmp(format, "port %d: command 0x%X failed: %s") == 0) {
@@ -1108,13 +1124,15 @@ static void model_reset(void)
     on_sact_read = 0;
     on_comreset = 0;
     on_engine_stop = on_errors_clear = 0;
-    signature_held = 0;
+    signature_held = signature_never = 0;
     reset_completes = 1;
     handoff_answers = 1;
     link_comes_up = 1;
     empty_ports = det_one_ports = 0;
     link_flaps = 0;
     steady_spd = 0;
+    link_speed = 2;
+    live_limits = 0;
     p0_resets = busy_starts = running_starts = 0;
     model_seq = p0_sig_read_at = p1_reset_at = 0;
     delays = 0;
@@ -1133,7 +1151,8 @@ static void model_reset(void)
     for (i = 0; i < 2; i++) {
         ahci_disks[i].down = ahci_disks[i].halting = ahci_disks[i].asked = 0;
         ahci_disks[i].relink = ahci_disks[i].relinked = ahci_disks[i].questioned = 0;
-        ahci_disks[i].resets = ahci_disks[i].away = 0;
+        ahci_disks[i].resets = ahci_disks[i].lowered = 0;
+        ahci_disks[i].away = 0;
         ahci_disks[i].pace = 0;
         ahci_disks[i].tried = 0;
         ahci_disks[i].recv_fis[AHCI_RFIS_STATUS] = 0x50;
@@ -2708,10 +2727,11 @@ static void identify_only(void)
 }
 
 /**
- * Check a device that comes back from each reset and still answers nothing: its
- * command runs again once, and at the second reset ends with EIO, once; the
- * third reset with no command ended gives the port up, and all that waits and
- * all that comes later ends with EIO, with no reset more.
+ * Check a device that comes back from each reset and still answers nothing, on
+ * a link at its lowest speed: its command runs again once, and at the second
+ * reset ends with EIO, once, and so does the next at the fourth, which gives
+ * the port up, since no command ended between them. All that comes later ends
+ * with EIO, with no reset more.
  */
 static void late_silent_rows(void)
 {
@@ -2723,6 +2743,7 @@ static void late_silent_rows(void)
     }
     on_comreset = device_revived;
     on_command_issued = identify_only;
+    d->spd = d->speed = 1;
     late_submit(d, 0);
     ticks_now += 89 * TICK_HZ;
     (void)late_period(d, 3);
@@ -2743,8 +2764,13 @@ static void late_silent_rows(void)
     ticks_now += 89 * TICK_HZ;
     next.periods = 3;
     (void)ahci_late(&d->dev);
-    CHECK("the third reset in a row gives the port up, and the request ends with EIO",
-          p0_resets == 3 && d->dead && completed == 2 && last_completed == &next &&
+    CHECK("the next request runs again after the third",
+          p0_resets == 3 && !d->dead && completed == 1 && d->active == &next);
+    ticks_now += 89 * TICK_HZ;
+    next.periods = 6;
+    (void)ahci_late(&d->dev);
+    CHECK("the fourth reset in a row gives the port up, and the request ends with EIO",
+          p0_resets == 4 && d->dead && completed == 2 && last_completed == &next &&
               last_status == -EIO && !d->active);
     issued = 0;
     next.again = 0;
@@ -2752,7 +2778,7 @@ static void late_silent_rows(void)
     ticks_now += 300 * TICK_HZ;
     (void)ahci_late(&d->dev);
     CHECK("a later one ends at once, with nothing sent and no reset",
-          completed == 3 && last_status == -EIO && issued == 0 && p0_resets == 3);
+          completed == 3 && last_status == -EIO && issued == 0 && p0_resets == 4);
     d->dead = 0;
 }
 
@@ -3933,6 +3959,43 @@ static void power_state(int says, int lost, int unflushed, int state)
           d->dev.restarts == (lost && unflushed && says != 0));
 }
 
+/**
+ * Check a disk that loses its power while the log of a queued command's failure
+ * is awaited: its COMINIT has the link reset, the commands in flight run again,
+ * and the writes in its cache are counted as lost. The log of the disk that
+ * started again is empty, and would name the command of tag 0.
+ */
+static void power_log_rows(void)
+{
+    struct ahci_disk *d = power_port(AHCI_COUNT_LOG, 1);
+    int i, well = 1;
+
+    if (!d) {
+        return;
+    }
+    for (i = 0; i < 4; i++) {
+        (void)ncq_submit(i, 100u * (uint32_t)(i + 1), 0, 0);
+    }
+    command_completes = 0;
+    model_ncq_fail(1);
+    ahci_handler(0);
+    (void)look_on(d, 2);
+    CHECK("the log is awaited", d->down && d->asked == AHCI_ASK_LOG && p0_resets == 0);
+    ncq_failed_tag = -1;
+    k_memset((void *)(uintptr_t)d->logbuf, 0, 512);
+    power_cominit(1);
+    reg[P0 + P_TFD] = 0x50; /* its signature's */
+    command_completes = 1;
+    power_settle();
+    for (i = 0; i < 4; i++) {
+        well &= ncq_answered(i, 0);
+    }
+    CHECK("a COMINIT beside the log has the link reset, once, and every command runs again",
+          p0_resets == 1 && well && !d->dead && !d->down);
+    CHECK("and the writes that the disk lost with its power are told", d->dev.restarts == 1);
+    CHECK("and the command's failure counts, once", d->failures == 1);
+}
+
 /** Port 0's disk loses its power and has it again. */
 static void power_dips(void)
 {
@@ -4091,9 +4154,10 @@ static void power_refused_rows(void)
 }
 
 /**
- * Check a device that sends a COMINIT at every flush: the third reset gives its
- * port up, and the flush ends with EIO, polled or not. One that sends them with
- * no command out keeps its port however many come.
+ * Check a device that sends a COMINIT at every flush: its link, at 3 Gb/s, is
+ * slowed at the second, and the fourth after that gives its port up, and the
+ * flush ends with EIO, polled or not. One that sends them with no command out
+ * keeps its port however many come.
  */
 static void power_endless_rows(void)
 {
@@ -4115,7 +4179,8 @@ static void power_endless_rows(void)
         } else {
             CHECK("and a polled one", ahci_flush_now(&d->dev) == -EIO);
         }
-        CHECK("with the port given up at the third reset", d->dead && p0_resets == 3);
+        CHECK("with the port given up at the sixth reset",
+              d->dead && p0_resets == 6 && d->spd == 1);
         d->dead = d->resets = 0;
     }
     d = power_port(AHCI_COUNT_LOG, 1);
@@ -4184,6 +4249,7 @@ static void power_rows(void)
     int says, i;
 
     power_start_rows();
+    power_log_rows();
     power_place_rows();
     for (says = 0; says <= AHCI_COUNT_SMART; says++) {
         for (i = 0; i < 28; i++) {
@@ -4257,26 +4323,28 @@ static void sent_rows(void)
 
 /* The ways in which a command fails in the retry rows: the bits of PxIS and of
    PxTFD, its status and error, that it ends with, none for one that moved no
-   byte; whether the link must be reset; and whether a read or a write that
-   failed so is not sent again. */
+   byte; whether the link must be reset; whether a read or a write that failed
+   so is not sent again; and the failure in a row that slows the link, 0 for
+   none (`retry_slows`). */
 static const struct retry_error {
     const char *name;
     uint32_t is;
     uint32_t tfd;
     int link;
     int final;
+    int slows;
 } retry_errors[] = {
-    {"an aborted command", 0x40000000u, 0x0441, 0, 0},
-    {"an address that is not found", 0x40000000u, 0x1041, 0, 0},
-    {"a device fault", 0x40000000u, 0x4060, 0, 0},
-    {"a transfer that moved nothing", 0, 0x0050, 0, 0},
-    {"a wrong checksum", 0x40000000u, 0x8441, 1, 0},
-    {"an error of the link", 0x08000000u, 0x0050, 1, 0},
-    {"an error of the host's bus", 0x20000000u, 0x0050, 1, 0},
-    {"wrong data from the host's bus", 0x10000000u, 0x0050, 1, 0},
-    {"an error of a device still at work", 0x40000000u, 0x0459, 1, 0},
-    {"a sector that cannot be read", 0x40000000u, 0x4041, 0, 1},
-    {"a missing address mark", 0x40000000u, 0x0141, 0, 1},
+    {"an aborted command", 0x40000000u, 0x0441, 0, 0, 7},
+    {"an address that is not found", 0x40000000u, 0x1041, 0, 0, 0},
+    {"a device fault", 0x40000000u, 0x4060, 0, 0, 7},
+    {"a transfer that moved nothing", 0, 0x0050, 0, 0, 0},
+    {"a wrong checksum", 0x40000000u, 0x8441, 1, 0, 2},
+    {"an error of the link", 0x08000000u, 0x0050, 1, 0, 2},
+    {"an error of the host's bus", 0x20000000u, 0x0050, 1, 0, 0},
+    {"wrong data from the host's bus", 0x10000000u, 0x0050, 1, 0, 0},
+    {"an error of a device still at work", 0x40000000u, 0x0459, 1, 0, 2},
+    {"a sector that cannot be read", 0x40000000u, 0x4041, 0, 1, 0},
+    {"a missing address mark", 0x40000000u, 0x0141, 0, 1, 0},
 };
 #define RETRY_ERRORS (sizeof(retry_errors) / sizeof(retry_errors[0]))
 
@@ -4357,18 +4425,56 @@ static int retry_again(void)
     return flush ? retry_error->link : !retry_error->final;
 }
 
-/** Whether a command that fails `retry_times` times was sent as often as it
- *  should be, `n` of them one after the other, with a reset of the link after
- *  each failure that asks for one and none else. */
-static int retry_counts(unsigned n)
+/** The failure in a row that slows the link, 0 for none. An error of the link
+ *  does at the second, or at the fourth once data has moved, as before the
+ *  flush half of a write; an error of the device's own only at the seventh once
+ *  data has moved, as when a request before ended well. */
+static int retry_slows(void)
 {
-    unsigned times = (unsigned)retry_times, sends = times <= AHCI_TRIES ? times + 1 : times;
-    unsigned failures = times;
+    if (retry_error->slows == 7) {
+        return retry_times <= AHCI_TRIES ? 7 : 0;
+    }
+    return retry_error->slows && retry_what == RETRY_HALF ? 4 : retry_error->slows;
+}
+
+/** How often a command is sent whose failures come after `before` others of its
+ *  kind: `AHCI_TRIES` times again after the first, or after the one that slows
+ *  the link. */
+static int retry_sent(int before)
+{
+    int slows = retry_slows(), most = 1 + AHCI_TRIES;
 
     if (!retry_again()) {
-        sends = failures = 1;
+        return 1;
     }
-    return retry_sends == n * sends && p0_resets == (retry_error->link ? n * failures : 0);
+    if (slows > before && slows - before <= most) {
+        most = slows - before + AHCI_TRIES;
+    }
+    return retry_times < most ? retry_times + 1 : most;
+}
+
+/** How a request ends whose failures come after `before` others. */
+static int retry_end(int before)
+{
+    return retry_times < retry_sent(before) ? 0 : -EIO;
+}
+
+/** Whether the commands of `n` requests, one after the other, were sent as
+ * often
+ *  as they should be, with a reset of the link after each failure that asks for
+ *  one, and else only for a lower speed. */
+static int retry_counts(int n)
+{
+    int i, sends = 0, bad = 0, resets;
+
+    for (i = 0; i < n; i++) {
+        int sent = retry_sent(bad);
+
+        sends += sent;
+        bad += retry_times < sent ? retry_times : sent;
+    }
+    resets = retry_error->link ? bad : retry_slows() && bad >= retry_slows();
+    return retry_sends == (unsigned)sends && p0_resets == (unsigned)resets;
 }
 
 /** Request `r`, of generation `generation`, for what fails in the row. */
@@ -4395,7 +4501,8 @@ static void retry_submit(struct ahci_disk *d, struct block_request *r, uint32_t 
 static void retry_requests(void)
 {
     struct ahci_disk *d = retry_port();
-    int i, end = retry_again() && retry_times <= AHCI_TRIES ? 0 : -EIO;
+    int i, end = retry_end(0),
+           next = retry_end(retry_times < retry_sent(0) ? retry_times : retry_sent(0));
 
     if (!d) {
         return;
@@ -4408,10 +4515,10 @@ static void retry_requests(void)
     }
     RETRY_CHECK("each request ends once, as it should",
                 completed == 2 && gen_answers[1] == 1 && gen_answers[2] == 1 &&
-                    gen_status[1] == end && gen_status[2] == end && lost == 0);
+                    gen_status[1] == end && gen_status[2] == next && lost == 0);
     RETRY_CHECK("after as many tries and resets as it should", retry_counts(2));
     RETRY_CHECK("a flush that failed is still owed",
-                d->dev.unflushed == (end != 0 || retry_what < RETRY_FLUSH));
+                d->dev.unflushed == (retry_what < RETRY_FLUSH || (end != 0 && next != 0)));
     RETRY_CHECK("the port goes on, no engine started with its device busy",
                 !d->active && !d->queue_head && !d->dead && !d->down && d->alone == 0 &&
                     busy_starts == 0 && (reg[P0 + P_CMD] & CMD_ST));
@@ -4422,7 +4529,7 @@ static void retry_polled(void)
 {
     static uint8_t buf[512];
     struct ahci_disk *d = retry_port();
-    int rc, end = retry_again() && retry_times <= AHCI_TRIES ? 0 : -EIO;
+    int rc, end = retry_end(0);
 
     if (!d) {
         return;
@@ -4445,25 +4552,26 @@ static void retry_polled(void)
 
 /**
  * Check each error on each command that runs alone, once, as often as a command
- * is sent again, and once more. One that passes is not seen by the caller; one
- * that stays ends with EIO after `AHCI_TRIES` tries; a sector that the device
- * cannot read, and a flush that the device itself failed, end at the first. An
- * error of the link has it reset before each try. The command may stay in its
+ * is sent again, once more, and always. One that passes is not seen by the
+ * caller; one that stays ends with EIO after `AHCI_TRIES` tries, which begin
+ * anew when too many errors slow the link; a sector that the device cannot
+ * read, and a flush that the device itself failed, end at the first. An error
+ * of the link has it reset before each try. The command may stay in its
  * slot or leave it, but for one that ended with no error. The error register
  * says nothing without ERR in the status, as beside a device fault.
  */
 static void retry_rows(void)
 {
-    static const int often[3] = {1, AHCI_TRIES, AHCI_TRIES + 1};
+    static const int often[4] = {1, AHCI_TRIES, AHCI_TRIES + 1, 1000};
     unsigned e;
     int i;
 
     for (e = 0; e < RETRY_ERRORS; e++) {
         retry_error = &retry_errors[e];
-        for (i = 0; i < RETRY_WHATS * 3 * 2; i++) {
+        for (i = 0; i < RETRY_WHATS * 4 * 2; i++) {
             retry_what = i % RETRY_WHATS;
-            retry_times = often[i / RETRY_WHATS % 3];
-            retry_held = i >= RETRY_WHATS * 3;
+            retry_times = often[i / RETRY_WHATS % 4];
+            retry_held = i >= RETRY_WHATS * 4;
             if (retry_error->is || (!retry_held && retry_what < RETRY_FLUSH)) {
                 retry_requests();
                 retry_polled();
@@ -4477,7 +4585,9 @@ static void retry_rows(void)
  * Check a queued command that the device failed for a reason that may pass, as
  * its log says: it runs again first, alone, and the others behind it, after a
  * reset of the link when the log tells of a wrong checksum. It ends well, or
- * after `AHCI_TRIES` tries with EIO, and the others well in either case.
+ * with EIO after `AHCI_TRIES` tries from its second failure on, which slowed
+ * the link or, when the device failed it, ended the queuing; and the others
+ * well in either case.
  */
 static void ncq_again_rows(void)
 {
@@ -4486,7 +4596,7 @@ static void ncq_again_rows(void)
     for (row = 0; row < 4; row++) {
         struct ahci_disk *d = ncq_port();
         int link = row & 1, stays = row >> 1;
-        unsigned tries = stays ? AHCI_TRIES : 1;
+        unsigned tries = stays ? 1 + AHCI_TRIES : 1;
 
         CHECK("the row of a queued command that runs again starts a port", d != 0);
         if (!d) {
@@ -4517,7 +4627,8 @@ static void ncq_again_rows(void)
               p0_resets == (link ? 1 + (stays ? tries : 0) : 0) &&
                   alone_count == 1 + tries + 3 + p0_resets && alone_beside == 0);
         (void)ncq_submit(4, 500, 0, 0);
-        CHECK("and the next read goes queued", ncq_held == 0x1u && ncq_bad == 0);
+        CHECK("and the next read goes queued, unless the queuing ended",
+              ncq_held == (stays && !link ? 0u : 1u) && ncq_bad == 0);
     }
     ticks_now = 0;
 }
@@ -4563,11 +4674,593 @@ static void ncq_link_rows(void)
     ticks_now = 0;
 }
 
+/* The rows of the steps by which too many failures lower a port's setting: what
+   the device answers to each command that moves data, in order, and what the
+   driver lowers after each answer, for a disk that queues and for one that runs
+   one command at a time. The counts and the times are those of
+   `ata_eh_speed_down_verdict` (drivers/ata/libata-eh.c, in 6.18.67).
+
+   Answers: `.` the command ends well; `L` an interface error, `C` a wrong
+   checksum, `D` and `P` an aborted command with SERR.ERR.T and .P, `X` a
+   COMINIT; `T` none in time, `S` none with the disk not busy, `E` none with
+   SERR.ERR.T, `R` an aborted command with a breach of the link's
+   protocol, `W` an error with DRQ, `Y` an error without DRDY; `A` an aborted
+   command, `F` a device fault; `U` a sector that cannot be read, `I` one that is
+   not found, `M` a missing address mark, `B` and `b` the errors of the host's
+   bus. Between them `m` is a minute since the row's first failure or the last
+   `m`, and `t` a tick more.
+
+   Steps: `-` none, `q` the queuing ends, `s` the link is slowed, from 6 Gb/s to
+   3 and to 1.5, and `x` the port is given up. The link runs at `link`, as
+   SSTS.SPD has it, with no limit, at 6 Gb/s for 0; and with `no_log` the disk
+   keeps no log of queued commands. */
+static const struct setting_row {
+    const char *answers;
+    const char *queued;
+    const char *alone;
+    uint8_t link;
+    uint8_t no_log;
+} setting_rows[] = {
+    /* Of a disk that has moved no data two are too many, and go on counting. */
+    {"LLLLLLLL", "-ss-----", "-ss-----"},
+    {"CDPL", "-ss-", "-ss-"},
+    {"AAAAAAAAAAAA", "-q----------", "------------"},
+    {"FA", "-q", "--"},
+    {"TTT", "-qs", "-ss"},
+    {"SST", "-qs", "-ss"},
+    {"EE", "-s", "-s"},
+    {"WYR", "-qs", "-ss"},
+    {"RL", "-s", "-s"},
+    {"LA", "--", "--"},
+    {"ALA", "--q", "---"},
+    {"XXXXXXX", "-ss---x", "-ss---x"},
+    /* Of one that has, four, or seven of the device's, and the count begins
+       anew after each step. */
+    {".LLLLLLLLL", "----s---s-", "----s---s-"},
+    {".L.C.D.P.L.L.L.L", "-------s-------s", "-------s-------s"},
+    {".AAAAA", "----q-", "------"},
+    {".A.A.A.A", "-------q", "--------"},
+    {".A.A.A.A.A.A.A.A.A.A.A", "-------q-------------s", "-------------s--------"},
+    {".TTTTTTT", "----q-ss", "----s---"},
+    {".T.T.T.T", "-------q", "-------s"},
+    {".EEEE", "----s", "----s"},
+    {".D.D.D.D", "-------s", "-------s"},
+    {".TLATA", "-----q", "------"},
+    {".TLWL", "----s", "----s"},
+    {"L.LLL", "----s", "----s"},
+    {".XXXXXXXXXXXX", "----s---s---x", "----s---s---x"},
+    /* A link that runs slower than it may, which is slowed from there. */
+    {"LLL", "-s-", "-s-", 2},
+    {"LLL", "---", "---", 1},
+    {".A.A.A.AXXXX", "-------q---x", "-----------x", 1},
+    /* A disk whose failed queued command nothing names. */
+    {".A.A.A.A", "-------q", "--------", 0, 1},
+    {"AA", "-q", "--", 0, 1},
+    /* More than are kept. */
+    {".LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL", "----s---s--------------------------------",
+     "----s---s--------------------------------"},
+    /* What the disk explains, and the host's bus, never count. */
+    {"UUUUUUUU", "--------", "--------"},
+    {"IIIIIIII", "--------", "--------"},
+    {"MMMMMMMM", "--------", "--------"},
+    {"BBBBbbbb", "--------", "--------"},
+    {".UUUUUUUU", "---------", "---------"},
+    {".LULIL", "------", "------"},
+    /* Five minutes and ten, to the tick. */
+    {"LmmmmmL", "-s", "-s"},
+    {"LmmmmmtL", "--", "--"},
+    {".LLLmmmmmmmmmmL", "----s", "----s"},
+    {".LLLmmmmmmmmmmtL", "-----", "-----"},
+};
+#define SETTING_ROWS (sizeof(setting_rows) / sizeof(setting_rows[0]))
+
+/* The row under way: the next answer and the step it is due, the setting after
+   the last answer, a minute's mark, and whether the step of the last answer is
+   still to be looked at; and the answers whose step was wrong. */
+static const char *setting_answer, *setting_step;
+static uint32_t setting_speed;
+static int setting_depth, setting_open;
+static uint64_t setting_mark;
+static unsigned setting_wrong;
+/* The status and error of the queued command that failed, for the log. */
+static uint8_t setting_status;
+
+/** The speed that `d`'s port allows its link, `link_speed` at most. */
+static uint32_t setting_limit(const struct ahci_disk *d)
+{
+    return d->spd && d->spd < link_speed ? d->spd : link_speed;
+}
+
+/** Look at the step after the last answer, as the next command is issued and
+ * what  that answer began is over: the driver lowered what the row says, and
+ * logged it
+ *  once, and the link runs at the speed it may. */
+static void setting_look(struct ahci_disk *d)
+{
+    int queue = setting_depth > 0 && d->depth == 0, slow = setting_limit(d) < setting_speed;
+    char step = d->dead ? 'x' : queue ? 'q' : slow ? 's' : '-';
+
+    if (!setting_open) {
+        return;
+    }
+    setting_open = 0;
+    setting_wrong += step != *setting_step || (queue && slow) || logged_queue != queue ||
+                     logged_speed != slow || (slow && setting_speed - setting_limit(d) != 1) ||
+                     d->dev.one_at_a_time != (d->depth == 0) ||
+                     (!d->dead && ahci_link_speed(0) != setting_limit(d));
+    setting_step++;
+    setting_speed = setting_limit(d);
+    setting_depth = d->depth;
+    logged_queue = logged_speed = 0;
+}
+
+/** The next answer of the row, `.` after its end, with the time gone on to it.
+ * */
+static char setting_next(struct ahci_disk *d)
+{
+    char answer;
+
+    setting_look(d);
+    if (*setting_answer == 'm') {
+        setting_mark = d->failure[0].tick;
+    }
+    while (*setting_answer == 'm' || *setting_answer == 't') {
+        setting_mark += *setting_answer == 'm' ? 60u * TICK_HZ : 1u;
+        ticks_now = setting_mark;
+        setting_answer++;
+    }
+    answer = *setting_answer;
+    if (!answer) {
+        return '.';
+    }
+    setting_answer++;
+    setting_open = 1;
+    return answer;
+}
+
+/** Put `answer`, one of a failure, in port 0's registers, for the command of
+ *  `tag` when it is queued and for the one that runs alone when `tag` is -1. */
+static void setting_fail(char answer, int tag)
+{
+    struct ahci_disk *d = &ahci_disks[0];
+    uint32_t is = AHCI_PxIS_TFES, tfd = 0x0441, serr = 0;
+
+    switch (answer) {
+    case 'L':
+        is = AHCI_PxIS_IFS;
+        tfd = 0x50;
+        break;
+    case 'B':
+        is = AHCI_PxIS_HBFS;
+        tfd = 0x50;
+        break;
+    case 'b':
+        is = AHCI_PxIS_HBDS;
+        tfd = 0x50;
+        break;
+    case 'C':
+        tfd = 0x8441;
+        break;
+    case 'D':
+        serr = 0x100;
+        break;
+    case 'P':
+        serr = 0x200;
+        break;
+    case 'R':
+        serr = 0x400;
+        break;
+    case 'W':
+        tfd = 0x0459;
+        break;
+    case 'Y':
+        tfd = 0x0401;
+        break;
+    case 'F':
+        tfd = 0x4060;
+        break;
+    case 'U':
+        tfd = 0x4041;
+        break;
+    case 'I':
+        tfd = 0x1041;
+        break;
+    case 'M':
+        tfd = 0x0141;
+        break;
+    default:
+        break;
+    }
+    if (tag >= 0 && is == AHCI_PxIS_TFES && ncq_no_log) {
+        model_qemu_fail(tag);
+    } else if (tag >= 0 && is == AHCI_PxIS_TFES) {
+        model_ncq_fail(tag);
+        setting_status = answer == 'F' ? 0x60 : 0x41;
+        ncq_error = (uint8_t)(tfd >> 8);
+    }
+    d->recv_fis[AHCI_RFIS_STATUS] = (uint8_t)tfd;
+    d->recv_fis[AHCI_RFIS_STATUS + 1] = (uint8_t)(tfd >> 8);
+    reg[P0 + P_TFD] = tfd;
+    reg[P0 + P_IS] |= is;
+    reg[P0 + P_SERR] |= serr;
+    reg[R_IS] |= 1u;
+}
+
+/** Whether `answer` leaves the command out. */
+static int setting_mute(char answer)
+{
+    return answer == 'T' || answer == 'S' || answer == 'E' || answer == 'X';
+}
+
+/** Leave the command that is out on port 0 without an answer, as `answer` says.
+ * */
+static void setting_silent(char answer)
+{
+    reg[P0 + P_TFD] = answer == 'S' ? 0x50 : 0xD0;
+    if (answer == 'X') {
+        reg[P0 + P_SERR] |= SERR_X;
+        reg[R_IS] |= 1u;
+    } else if (answer == 'E') {
+        reg[P0 + P_SERR] |= 0x100;
+    }
+}
+
+/** Answer the command just issued alone on port 0: a question well, and one
+ * that
+ *  moves data as the row says. */
+static void setting_alone(void)
+{
+    struct ahci_disk *d = &ahci_disks[0];
+    uint8_t op = d->cmdtable[0][2];
+    char answer;
+
+    immediate_interrupt = 1;
+    ncq_alone_done();
+    reg[P0 + P_TFD] = 0x50;
+    if (op == ATA_READ_LOG_EXT && ncq_no_log) {
+        setting_fail('A', -1);
+    } else if (op == ATA_READ_LOG_EXT) {
+        d->logbuf[2] = setting_status;
+    }
+    if (op != ATA_READ_DMA_EXT && op != ATA_WRITE_DMA_EXT) {
+        return;
+    }
+    answer = setting_next(d);
+    if (setting_mute(answer)) {
+        immediate_interrupt = 0;
+        reg[P0 + P_CI] = 1;
+        setting_silent(answer);
+    } else if (answer != '.') {
+        setting_fail(answer, -1);
+    }
+}
+
+/** Answer the queued command that is out on port 0 as the row says. */
+static void setting_queued(void)
+{
+    int tag = 0;
+    char answer = setting_next(&ahci_disks[0]);
+
+    while (!(ncq_held & (1u << tag))) {
+        tag++;
+    }
+    if (answer == '.') {
+        model_ncq_end(1u << tag);
+    } else if (setting_mute(answer)) {
+        setting_silent(answer);
+    } else {
+        setting_fail(answer, tag);
+    }
+}
+
+/** Port 0 for the row `row`, on a controller of 6 Gb/s, `queued` or not; NULL
+ *  when it does not start. */
+static struct ahci_disk *setting_port(const struct setting_row *row, int queued)
+{
+    struct ahci_disk *d = ncq_port();
+
+    if (!d) {
+        return NULL;
+    }
+    link_speed = row->link ? row->link : 3;
+    reg[P0 + P_SSTS] = 0x103u | (link_speed << 4);
+    ncq_no_log = row->no_log;
+    d->dev.late = ahci_late;
+    if (ahci_port_start(d) != 0) {
+        return NULL;
+    }
+    d->depth = queued ? AHCI_TAGS : 0;
+    d->dev.one_at_a_time = !queued;
+    on_command_issued = setting_alone;
+    setting_answer = row->answers;
+    setting_step = queued ? row->queued : row->alone;
+    setting_speed = link_speed;
+    setting_depth = d->depth;
+    setting_open = logged_queue = logged_speed = 0;
+    setting_wrong = 0;
+    p0_resets = 0;
+    ticks_now = 1000u * TICK_HZ;
+    return d;
+}
+
+/** Whether the row went as it says: every answer given and each followed by its
+ *  step, no request lost, and each limit written with the PHY off. */
+static int setting_went(struct ahci_disk *d)
+{
+    setting_look(d);
+    if (!*setting_answer && !*setting_step && !setting_wrong && lost == 0 && live_limits == 0 &&
+        busy_starts == 0 && running_starts == 0 && ncq_bad == 0 && alone_beside == 0) {
+        d->dead = 0;
+        return 1;
+    }
+    printf("  at \"%s\", \"%s\": %u wrong, limit %u, depth %d, %u resets, live %u\n",
+           setting_answer, setting_step, setting_wrong, (unsigned)d->spd, d->depth, p0_resets,
+           live_limits);
+    d->dead = 0;
+    return 0;
+}
+
+/** Run the row on requests, a read at a time, each sent again as the driver
+ *  does, until its answers are given; 1 when it went as it says. */
+static int setting_requests(const struct setting_row *row, int queued)
+{
+    struct ahci_disk *d = setting_port(row, queued);
+    int i, n = 0, once = 1;
+
+    if (!d) {
+        return 0;
+    }
+    for (i = 0; i < 400 && (*setting_answer || setting_open) && !d->dead; i++) {
+        if (completed == (unsigned)n) {
+            once &= n == 0 || gen_answers[(100u + (uint32_t)((n - 1) % 12)) % 64] == 1;
+            (void)ncq_submit(n % 12, 100u, 0, 0);
+            n++;
+        }
+        if (ncq_held) {
+            setting_queued();
+        }
+        if ((d->active || d->sactive) && !(reg[R_IS] & 1u)) {
+            ticks_now += 90u * TICK_HZ;
+            ncq_req[(n - 1) % 12].periods += 3;
+            (void)ahci_late(&d->dev);
+        }
+        ahci_handler(0);
+        (void)look_on(d, 5u * TICK_HZ);
+    }
+    return setting_went(d) && once;
+}
+
+/** Run the row on polled reads, which have no queue. */
+static int setting_polled(const struct setting_row *row)
+{
+    static uint8_t buf[512];
+    struct ahci_disk *d = setting_port(row, 0);
+    int i;
+
+    if (!d) {
+        return 0;
+    }
+    for (i = 0; i < 400 && (*setting_answer || setting_open) && !d->dead; i++) {
+        (void)ahci_read(&d->dev, 100, 1, buf);
+    }
+    return setting_went(d);
+}
+
+/**
+ * Check what is lowered after each failure (`setting_rows`), on queued
+ * commands, on requests that run alone, and on polled commands; the log says it
+ * once.
+ */
+static void setting_step_rows(void)
+{
+    unsigned i;
+
+    for (i = 0; i < SETTING_ROWS; i++) {
+        const struct setting_row *row = &setting_rows[i];
+        int queued = setting_requests(row, 1), alone = setting_requests(row, 0);
+
+        if (!queued || !alone || !setting_polled(row)) {
+            printf("  FAIL: \"%s\" lowers the setting step by step, %s\n", row->answers,
+                   !queued  ? "queued"
+                   : !alone ? "alone"
+                            : "polled");
+            fails++;
+        }
+    }
+    ticks_now = 0;
+}
+
+/** Run the row on a port whose requests are a write, a flush, a write of the
+ * same  sector and a read of it, each command that moves data failing at the
+ * link four
+ *  times; 1 when they end in the order they came, each once and well, with the
+ *  link at its lowest speed. */
+static int setting_order(int queued)
+{
+    static const struct setting_row row = {"LLLL.LLLL.LLLL.", "-ss------------", "-ss------------"};
+    struct ahci_disk *d = setting_port(&row, queued);
+    int i, ends = 0, ordered = 1;
+
+    if (!d) {
+        return 0;
+    }
+    (void)ncq_submit(0, 100, 1, BLOCK_REQ_NOFLUSH);
+    (void)ahci_flush_submit(&d->dev, ncq_request(1, 0, 0, 0));
+    (void)ncq_submit(2, 100, 1, BLOCK_REQ_NOFLUSH);
+    (void)ncq_submit(3, 100, 0, 0);
+    for (i = 0; i < 100 && ends < 4; i++) {
+        if (ncq_held) {
+            setting_queued();
+        }
+        ahci_handler(0);
+        (void)look_on(d, 5u * TICK_HZ);
+        while (ends < 4 && gen_answers[(100u + (uint32_t)ends) % 64] != 0) {
+            ends++;
+        }
+        ordered &= completed == (unsigned)ends;
+    }
+    for (i = 0; i < 4; i++) {
+        ordered &= ncq_answered(i, 0);
+    }
+    setting_open = 0;
+    return ordered && !*setting_answer && !setting_wrong && d->spd == 1 && d->dev.unflushed &&
+           alone_beside == 0 && ncq_bad == 0;
+}
+
+/** A COMRESET after which port 0's device stays busy: its signature never
+ * comes. */
+static void device_busy_on(void)
+{
+    signature_never = 1;
+}
+
+/** A COMRESET after which port 0's link runs at 3 Gb/s, and stays down after
+ * the
+ *  next. */
+static void link_worsens(void)
+{
+    link_comes_up = p0_resets == 1;
+    link_speed = 2;
+}
+
+/**
+ * Check the speed at which the link of a disk that does not come back is reset
+ * again, as `ata_eh_reset` and `ata_eh_handle_dev_fail` choose it: a step lower
+ * each time when the link stays down; from the third reset on when the disk is
+ * there and answers no question; and at the last when it stays busy. Then the
+ * port is given up. A link that ran at 3 Gb/s when the disk was last there,
+ * with no limit, is slowed from that speed.
+ */
+static void setting_away_rows(void)
+{
+    static const struct setting_row row = {"LL", "--", "--"};
+    static const uint8_t speeds[4][AHCI_AWAY_TRIES + 1] = {
+        {0, 2, 1, 1}, {0, 0, 2, 1}, {0, 0, 0, 2}, {0, 0, 1, 1, 1}};
+    static void (*const comes[4])(void) = {ncq_comreset, device_mute, device_busy_on, link_worsens};
+    int away;
+    unsigned i, same, resets;
+
+    for (away = 0; away < 4; away++) {
+        struct ahci_disk *d = setting_port(&row, 0);
+
+        CHECK("the row of a disk that stays away starts a port", d != 0);
+        if (!d) {
+            return;
+        }
+        d->proved = 1;
+        on_comreset = comes[away];
+        link_comes_up = away != 0;
+        (void)ncq_submit(0, 100, 0, 0);
+        ahci_handler(0);
+        (void)look_on(d, 120u * TICK_HZ);
+        resets = AHCI_AWAY_TRIES + (away == 3);
+        if (away == 3) {
+            ahci_handler(0);
+            (void)look_on(d, 120u * TICK_HZ);
+        }
+        for (i = 0, same = 0; i < resets; i++) {
+            same += p0_reset_spd[i] == speeds[away][i];
+        }
+        CHECK("a disk that stays away has its link reset at the speeds of Linux's",
+              same == resets && p0_resets == resets && live_limits == 0);
+        CHECK("and then its port is given up", d->dead && ncq_answered(0, -EIO));
+        d->dead = 0;
+    }
+}
+
+/** The disk refuses the command just issued, a question, as one it does not
+ *  know. */
+static void question_refused(void)
+{
+    setting_fail('A', -1);
+}
+
+/**
+ * Check that a request without an answer at the time-out that lowers the
+ * setting runs again at the new one, though it had run twice, and ends well
+ * there.
+ */
+static void setting_again_rows(void)
+{
+    static const struct setting_row rows[2] = {{"TT.", "-q-", "-s-"}, {"TTT.", "-qs-", "-ss-"}};
+    int i;
+
+    for (i = 0; i < 4; i++) {
+        CHECK("a request runs again at each lowered setting, and ends well",
+              setting_requests(&rows[i & 1], i >> 1) && ncq_answered(0, 0));
+    }
+}
+
+/**
+ * Check what is no failure of a port: a command that a polled caller could wait
+ * for less than five seconds, one taken back for such a caller, and a question
+ * that the disk refuses. A command that had its five seconds is one, and so is
+ * an error of the link under a question. The next start of the port forgets
+ * them all.
+ */
+static void setting_count_rows(void)
+{
+    static const struct setting_row row = {"TT", "--", "--"};
+    static uint8_t buf[512];
+    struct ahci_disk *d = setting_port(&row, 0);
+    uint32_t steps, i;
+
+    CHECK("the row of what counts starts a port", d != 0);
+    if (!d) {
+        return;
+    }
+    for (i = 0; i < 2; i++) {
+        steps = AHCI_CMD_STEPS_MASKED - 1 + i;
+        CHECK("a polled read without an answer fails",
+              ahci_claim(d, ATA_READ_DMA_EXT, &steps) == 0 &&
+                  ahci_command_claimed(d, ATA_READ_DMA_EXT, 0, 1, buf, 512, 0, &steps) == -EIO);
+        ahci_release(d);
+        CHECK("and counts when it had five seconds", d->failures == i);
+        steps = AHCI_CMD_STEPS;
+        CHECK("and the port recovers", ahci_port_wait(d, &steps) == 0);
+    }
+    d = setting_port(&row, 0);
+    if (!d) {
+        return;
+    }
+    (void)ncq_submit(0, 100, 0, 0);
+    CHECK("a read taken back after five seconds for a polled command does not count",
+          ahci_run_command(d, ATA_IDENTIFY, 0, 0, buf, 512, 0) == 0 && p0_resets == 1 &&
+              d->failures == 0);
+    d = setting_port(&row, 0);
+    if (!d) {
+        return;
+    }
+    on_command_issued = question_refused;
+    CHECK("nor does a question that the disk refuses",
+          ahci_run_command(d, ATA_IDENTIFY, 0, 0, buf, 512, 0) == -EIO && d->failures == 0);
+    d = setting_port(&row, 0);
+    if (!d) {
+        return;
+    }
+    CHECK("and a flush that ends well says nothing of data", ahci_flush_now(&d->dev) == 0);
+    (void)ahci_flush_submit(&d->dev, ncq_request(0, 0, 0, 0));
+    ahci_handler(0);
+    CHECK("polled or not", ncq_answered(0, 0) && !d->proved);
+    d->proved = d->unread = d->lowered = 1;
+    d->failures = 7;
+    CHECK("and a port that starts has no failure and no data behind it",
+          ahci_port_start(d) == 0 && !d->proved && !d->unread && !d->lowered && d->failures == 0);
+    d->active = 0;
+    ticks_now = 0;
+}
+
 /** Check native command queuing. */
 static void ncq_rows(void)
 {
     ncq_again_rows();
     ncq_link_rows();
+    setting_step_rows();
+    CHECK("requests end in the order they came as the link is slowed, queued", setting_order(1));
+    CHECK("and alone", setting_order(0));
+    setting_again_rows();
+    setting_away_rows();
+    setting_count_rows();
     ncq_depth_rows();
     ncq_issue_rows();
     ncq_order_rows();
@@ -5038,7 +5731,7 @@ static void engine_lost(void)
 
 /**
  * Check a device that refuses IDENTIFY after each reset, with an engine that
- * each time stops only with another: those resets count too, so that the third
+ * each time stops only with another: those resets count too, so that the fourth
  * gives the port up, whose requests end with EIO. Its engine has stopped, so
  * none is lost.
  */
@@ -5057,8 +5750,11 @@ static void engine_refused_again(void)
     ENGINE_CHECK("a second refusal is waited for", d->down && !d->dead && completed == 0);
     engine_stuck = 2;
     (void)look_on(d, 3 * TICK_HZ);
-    ENGINE_CHECK("and gives the port up at the third reset",
-                 d->dead && !d->stuck && p0_resets == 3 && lost == 0 && completed == 2 &&
+    ENGINE_CHECK("and a third", d->down && !d->dead && p0_resets == 3 && completed == 0);
+    engine_stuck = 2;
+    (void)look_on(d, 3 * TICK_HZ);
+    ENGINE_CHECK("and gives the port up at the fourth reset",
+                 d->dead && !d->stuck && p0_resets == 4 && lost == 0 && completed == 2 &&
                      ncq_answered(0, -EIO) && ncq_answered(1, -EIO) && running_starts == 0);
 }
 

@@ -116,6 +116,26 @@ static int op_fdatasync(struct vfs_mount *mnt, void *handle)
     return rc;
 }
 
+/** Send the daemon a range of a file's data. */
+static int op_write_range(struct vfs_mount *mnt, void *handle, uint64_t from, uint64_t end)
+{
+    struct fuse_conn *fc = enter(mnt);
+    int rc = fuse_write_range(mnt, handle, from, end);
+
+    fuse_conn_leave(fc);
+    return rc;
+}
+
+/** Tell the handle of a write-back that failed. */
+static int op_data_error(struct vfs_mount *mnt, void *handle)
+{
+    struct fuse_conn *fc = enter(mnt);
+    int rc = fuse_wb_tell(handle);
+
+    fuse_conn_leave(fc);
+    return rc;
+}
+
 /** Tell the daemon of a close. */
 static int op_flush(struct vfs_mount *mnt, void *handle, const void *owner)
 {
@@ -377,4 +397,6 @@ void fuse_ops_fill(struct vfs_ops *ops)
     ops->sync = op_sync;
     ops->xattr = op_xattr;
     ops->known_ino = fuse_known_ino;
+    ops->write_range = op_write_range;
+    ops->data_error = op_data_error;
 }

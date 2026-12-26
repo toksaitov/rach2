@@ -13,6 +13,7 @@
 #include "../../lib/kerrno.h"
 #include "../../lib/krandom.h"
 #include "../../lib/kstring.h"
+#include "../../lib/rcu.h"
 #include "../../lib/spinlock.h"
 #include "../../mm/kheap.h"
 #include "../../mm/usercopy.h"
@@ -138,7 +139,7 @@ struct tap {
     int ring_kept; /* an interface was registered with the ring, which stays */
     uint16_t len[TAP_RING];
     uint32_t head, count;
-    wait_queue_t wq; /* the reader and the pollers wait here */
+    struct tap_file *file; /* the open that holds it, while `attached` */
     /* Two frame buffers kept between calls, one for a read and one for a
      * write, so that neither allocates for each frame. */
     uint8_t *spare[2];
@@ -157,8 +158,19 @@ static struct tap *taps;
  * the open file description has it as its `priv`, so that a descriptor
  * duplicated before TUNSETIFF shares the interface the call gives. */
 struct tap_file {
-    struct tap *t; /* the interface; NULL before TUNSETIFF */
+    struct rcu_head rcu; /* first, for the free after a grace period */
+    struct tap *t;       /* the interface; NULL before TUNSETIFF */
+    /* The reader and the pollers wait here, and an O_ASYNC of the open stands
+     * here, before TUNSETIFF as after it. */
+    wait_queue_t wq;
 };
+
+/** Free the open whose record is at `head`, once no frame's sender can be at
+ * its queue (`tap_tx`). */
+static void tap_file_free(struct rcu_head *head)
+{
+    kfree(head);
+}
 
 /** The interface of the descriptor `e`, an open of /dev/net/tun, or NULL
  * before TUNSETIFF and once its namespace ended. */
@@ -311,20 +323,23 @@ static int tap_backend_give(struct tap *t, const uint8_t *f, uint16_t len)
  *
  * A frame sent while no descriptor holds the interface, or while the ring
  * is full, is dropped, which the caller counts. Called from system calls
- * and interrupt handlers; it does not sleep.
+ * and interrupt handlers; it does not sleep. The open may close once the
+ * ring's lock is let go, so the wake is in a reader's section of RCU.
  */
 static int tap_tx(void *dev, const uint8_t *data, uint16_t len)
 {
     struct tap *t = (struct tap *)dev;
+    struct tap_file *file = 0;
     uint32_t flags;
-    int queued = 0;
 
     if (len > TAP_FRAME || len < ETH_HDR_SIZE) {
         return NETDEV_TX_DROPPED;
     }
+    rcu_read_lock();
     flags = spin_lock_irqsave(&tap_lock);
     if (t->backend && t->attached && t->count == 0 && tap_backend_give(t, data, len)) {
         spin_unlock_irqrestore(&tap_lock, flags);
+        rcu_read_unlock();
         return NETDEV_TX_OK;
     }
     if (t->attached && t->frames && t->count < TAP_RING) {
@@ -333,13 +348,14 @@ static int tap_tx(void *dev, const uint8_t *data, uint16_t len)
         k_memcpy(t->frames + slot * TAP_STRIDE, data, len);
         t->len[slot] = len;
         t->count++;
-        queued = 1;
+        file = t->file;
     }
     spin_unlock_irqrestore(&tap_lock, flags);
-    if (queued) {
-        wq_wake(&t->wq, WQ_DATA);
+    if (file) {
+        wq_wake(&file->wq, WQ_DATA);
     }
-    return queued ? NETDEV_TX_OK : NETDEV_TX_DROPPED;
+    rcu_read_unlock();
+    return file ? NETDEV_TX_OK : NETDEV_TX_DROPPED;
 }
 
 /** The driver table's `link`: the carrier is the descriptor. The speed is
@@ -655,6 +671,7 @@ static int32_t tap_set_iff(fd_entry_t *e, uintptr_t arg)
         t->head = 0;
         t->count = 0;
         t->attached = 1;
+        t->file = file;
         t->flags = (uint16_t)((t->flags & (TAP_IFF_TUN | TAP_IFF_TAP)) | (flags & TAP_KEPT));
         spin_unlock_irqrestore(&tap_lock, irq);
         netdev_carrier_changed(&t->nd);
@@ -718,7 +735,7 @@ static int32_t tap_take(fd_entry_t *e, struct tap **tp, uint8_t **bp, uint32_t *
             return 0;
         }
         r = gone ? -EBADFD : (e->ofd->status_flags & OFD_NONBLOCK) ? -EAGAIN : 0;
-        if (r == 0 && wq_wait_event(&t->wq, tap_readable, t) < 0) {
+        if (r == 0 && wq_wait_event(&((struct tap_file *)e->priv)->wq, tap_readable, t) < 0) {
             r = -EINTR;
         }
         if (r != 0) {
@@ -1207,16 +1224,16 @@ static int32_t tap_write(fd_entry_t *e, const char __user *buf, uint32_t count)
 }
 
 /** A descriptor is readable with a frame queued and always writable; one
- * with no interface reports an error, as Linux's does. */
+ * with no interface reports an error, as Linux's does. The queue is the
+ * open's from its beginning to its end. */
 static short tap_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
     struct tap *t = tap_file_of(e);
 
+    *wq = &((struct tap_file *)e->priv)->wq;
     if (!t) {
-        *wq = 0;
         return POLLERR;
     }
-    *wq = &t->wq;
     return (short)(events & ((t->count ? POLLIN : 0) | POLLOUT));
 }
 
@@ -1390,13 +1407,14 @@ static int32_t tap_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
  */
 static void tap_close(fd_entry_t *e)
 {
-    struct tap *t = e->priv ? ((struct tap_file *)e->priv)->t : 0;
+    struct tap_file *file = (struct tap_file *)e->priv;
+    struct tap *t = file ? file->t : 0;
     struct tap_backend *b;
     uint32_t flags;
 
-    kfree(e->priv);
     e->priv = 0;
     if (!t) {
+        kfree(file);
         return;
     }
     net_config_lock();
@@ -1404,10 +1422,12 @@ static void tap_close(fd_entry_t *e)
         t->gone = 0;
         t->used = 0;
         net_config_unlock();
+        call_rcu(&file->rcu, tap_file_free);
         return;
     }
     flags = spin_lock_irqsave(&tap_lock);
     t->attached = 0;
+    t->file = 0;
     t->count = 0;
     b = t->backend;
     t->backend = 0;
@@ -1415,7 +1435,8 @@ static void tap_close(fd_entry_t *e)
         b->gone(b);
     }
     spin_unlock_irqrestore(&tap_lock, flags);
-    wq_wake_all(&t->wq);
+    wq_wake_all(&file->wq);
+    call_rcu(&file->rcu, tap_file_free);
     netdev_carrier_changed(&t->nd);
     klog(KLOG_INFO, "tap", "%s: detached", t->nd.name);
     if (!t->persist) {
@@ -1427,6 +1448,7 @@ static void tap_close(fd_entry_t *e)
 void tap_ns_gone(const struct netns *ns)
 {
     struct tap_backend *b;
+    struct tap_file *file;
     struct tap *t;
     uint32_t flags;
     int held;
@@ -1437,8 +1459,10 @@ void tap_ns_gone(const struct netns *ns)
         }
         flags = spin_lock_irqsave(&tap_lock);
         held = t->attached;
+        file = t->file;
         t->gone = held;
         t->attached = 0;
+        t->file = 0;
         t->count = 0;
         b = t->backend;
         t->backend = 0;
@@ -1446,7 +1470,9 @@ void tap_ns_gone(const struct netns *ns)
             b->gone(b);
         }
         spin_unlock_irqrestore(&tap_lock, flags);
-        wq_wake_all(&t->wq);
+        if (file) {
+            wq_wake_all(&file->wq);
+        }
         tap_remove(t);
         t->used = held;
     }
@@ -1456,7 +1482,7 @@ void tap_ns_gone(const struct netns *ns)
  * the configuration's lock, and an option of the interface is one word, which a
  * frame reads once. */
 static const struct file_ops tap_file_ops = {tap_read,  tap_write, tap_poll, tap_ioctl,
-                                             tap_close, NULL,      NULL,     0};
+                                             tap_close, NULL,      NULL,     FILE_OPS_ASYNC};
 
 int tap_is(const struct fd_entry *e)
 {

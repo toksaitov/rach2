@@ -31,6 +31,15 @@
  * (`swap_pte`), and not a frame, whose low bits are 0. */
 #define IS_SWAP(v) (((pte_t)(v) & PTE_SWAPMARK) != 0)
 
+/* The bit of an entry that names a frame for a page that `shmem_allocate` set
+ * aside and nobody has written or mapped since, whose frame holds zeros. Linux
+ * tells such a page by its folio, which is not up to date. The bit goes with
+ * the frame, so that the entry of a slot never has it. */
+#define SET_ASIDE ((uintptr_t)1)
+
+/* The entry `v` without that bit: the frame's address, a slot's entry or 0. */
+#define UNMARKED(v) ((v) & ~SET_ASIDE)
+
 /* The tables that are `swap`, with the holds of the walks of them (`unuse`),
  * under `swappable_lock`, which is taken with no table's lock held. */
 static struct shmem *_swappable;
@@ -580,7 +589,7 @@ static void fill_entry(struct shmem *sh, uintptr_t *e, uint32_t i, uintptr_t phy
  * gives the page's charge back (`uncharge`). Under the table's lock. */
 static uintptr_t clear_entry(struct shmem *sh, uintptr_t *e)
 {
-    uintptr_t v = *e;
+    uintptr_t v = UNMARKED(*e);
 
     *e = 0;
     if (sh->commit_each) {
@@ -668,13 +677,13 @@ static int past_size(const struct shmem *sh, uint32_t i)
     return (uint64_t)i * PAGE_SIZE >= sh->size;
 }
 
-/** The entry of page `i` of `sh`, 0 for one with none, a frame's with a
+/** The entry of page `i` of `sh`, 0 for one with none, or its frame, with a
  * reference taken for the caller. */
 static uintptr_t entry_get(struct shmem *sh, uint32_t i)
 {
     uint32_t flags = spin_lock_irqsave(&sh->lock);
     const uintptr_t *e = slot(sh, i);
-    uintptr_t v = e ? *e : 0;
+    uintptr_t v = e ? UNMARKED(*e) : 0;
 
     if (v && !IS_SWAP(v)) {
         frame_ref(v);
@@ -705,6 +714,11 @@ static int frame_get_back(struct shmem *sh, uint32_t i, uintptr_t *phys)
     }
 }
 
+/* How `page_at` takes a page: only within the size, and for `shmem_allocate`,
+ * which marks a page it makes as set aside and leaves the mark of another. */
+#define TAKE_SIZED 1u
+#define TAKE_ASIDE 2u
+
 /** What one look of `page_at` at an entry found. */
 #define LOOK_FRAME 0 /* its frame, a reference taken */
 #define LOOK_SWAP  1 /* its slot of swap */
@@ -714,15 +728,17 @@ static int frame_get_back(struct shmem *sh, uint32_t i, uintptr_t *phys)
 
 /** Look at page `i` of `sh` in one hold of the lock, for `page_at`, and put
  * the frame `*spare`, charged and with a reference for the table, in an
- * empty entry, which leaves it 0. `*v` is the entry. */
-static int page_look(struct shmem *sh, uint32_t i, int sized, uintptr_t *spare, uintptr_t *v)
+ * empty entry, which leaves it 0. A page taken without TAKE_ASIDE is about to
+ * be written or mapped, so it counts as set aside no more. `*v` is the entry,
+ * the frame for LOOK_FRAME. */
+static int page_look(struct shmem *sh, uint32_t i, uint32_t how, uintptr_t *spare, uintptr_t *v)
 {
     uint32_t flags = spin_lock_irqsave(&sh->lock);
     uintptr_t *e = slot(sh, i);
     int got = LOOK_FRAME;
 
     *v = e ? *e : 0;
-    if (sized && past_size(sh, i)) {
+    if ((how & TAKE_SIZED) && past_size(sh, i)) {
         got = LOOK_PAST;
     } else if (!e) {
         got = LOOK_LEAF;
@@ -732,10 +748,14 @@ static int page_look(struct shmem *sh, uint32_t i, int sized, uintptr_t *spare, 
         got = LOOK_EMPTY;
     } else {
         if (*v == 0) {
-            *v = *spare;
+            fill_entry(sh, e, i, *spare);
+            *e |= SET_ASIDE;
             *spare = 0;
-            fill_entry(sh, e, i, *v);
         }
+        if (!(how & TAKE_ASIDE)) {
+            *e = UNMARKED(*e);
+        }
+        *v = UNMARKED(*e);
         frame_ref(*v);
     }
     spin_unlock_irqrestore(&sh->lock, flags);
@@ -745,20 +765,20 @@ static int page_look(struct shmem *sh, uint32_t i, int sized, uintptr_t *spare, 
 /** The frame of page `i`, with a reference taken for the caller, made and
  * zeroed when there is none and read back when it is in swap (`swap_in`),
  * with `*major` set when it was read from its slot; 0 with `*err` -ENXIO
- * with `sized` when the page is past the size, -EFBIG when it is past the
+ * with TAKE_SIZED when the page is past the size, -EFBIG when it is past the
  * pages a file in memory may have, since a mapping asks for its page by an
  * offset the caller chose, -ENOSPC when the quota has no room or the
  * overcommit policy refuses the page (`charge`), -ENOMEM when no frame or no
  * node of the table can be had, or -EIO. What a page needs is allocated with
  * no lock held, which may sleep, so the entry is looked at again after. A
  * refusal leaves no leaf made for the page behind. */
-static uintptr_t page_at(struct shmem *sh, uint32_t i, int sized, int *err, int *major)
+static uintptr_t page_at(struct shmem *sh, uint32_t i, uint32_t how, int *err, int *major)
 {
     uintptr_t spare = 0, v = 0;
     int rc = 0;
 
     while (rc >= 0) {
-        int got = page_look(sh, i, sized, &spare, &v);
+        int got = page_look(sh, i, how, &spare, &v);
 
         if (got == LOOK_FRAME) {
             break;
@@ -1032,7 +1052,7 @@ int shmem_get_page(struct shmem *sh, uint32_t pgoff, int sized, uintptr_t *phys)
 {
     int err = -ENOSPC, major = 0;
 
-    *phys = page_at(sh, pgoff, sized, &err, &major);
+    *phys = page_at(sh, pgoff, sized ? TAKE_SIZED : 0, &err, &major);
     return *phys ? major : err;
 }
 
@@ -1047,7 +1067,7 @@ uintptr_t shmem_resident(struct shmem *sh, uint32_t pgoff)
 {
     uint32_t flags = spin_lock_irqsave(&sh->lock);
     const uintptr_t *e = slot(sh, pgoff);
-    uintptr_t v = e && !IS_SWAP(*e) ? *e : 0;
+    uintptr_t v = e && !IS_SWAP(*e) ? UNMARKED(*e) : 0;
 
     spin_unlock_irqrestore(&sh->lock, flags);
     return v;
@@ -1060,7 +1080,7 @@ int shmem_incore(struct shmem *sh, uint32_t pgoff)
     uintptr_t v = e ? *e : 0;
 
     spin_unlock_irqrestore(&sh->lock, flags);
-    return IS_SWAP(v) ? swap_cache_ready(swap_slot_of((pte_t)v)) : v != 0;
+    return IS_SWAP(v) ? swap_cache_ready(swap_slot_of((pte_t)v)) : v != 0 && !(v & SET_ASIDE);
 }
 
 uint32_t shmem_lend_run(struct shmem *sh, uint32_t first, uint32_t count, int sized,
@@ -1071,7 +1091,8 @@ uint32_t shmem_lend_run(struct shmem *sh, uint32_t first, uint32_t count, int si
 
     for (i = 0; i < count; i++) {
         e = e && (first + i) % SHMEM_LEAF != 0 ? e + 1 : slot(sh, first + i);
-        phys[i] = e && !IS_SWAP(*e) && !(sized && past_size(sh, first + i)) ? *e : 0;
+        phys[i] =
+            e && !IS_SWAP(*e) && !(*e & SET_ASIDE) && !(sized && past_size(sh, first + i)) ? *e : 0;
         have |= (uint32_t)(phys[i] != 0) << i;
     }
     frame_ref_some(phys, have, 1);
@@ -1106,7 +1127,7 @@ static uint64_t count_range(struct shmem *sh, uint32_t first, uint32_t last, int
             }
             for (i = at % SHMEM_LEAF; i < SHMEM_LEAF && at <= last; i++, at++) {
                 count += frames[i] != 0 && !IS_SWAP(frames[i]) == (what != COUNT_SWAPPED) &&
-                         (what != COUNT_PINNED || frame_pinned(frames[i]));
+                         (what != COUNT_PINNED || frame_pinned(UNMARKED(frames[i])));
             }
         }
         spin_unlock_irqrestore(&sh->lock, flags);
@@ -1142,7 +1163,7 @@ int shmem_seek(struct shmem *sh, int hole, uint64_t from, uint64_t *at)
         for (work = 0; work < SHMEM_WALK && !found && i < end; work++) {
             const uintptr_t *e = slot(sh, i);
 
-            found = (e && *e) == !hole;
+            found = (e && *e && !(*e & SET_ASIDE)) == !hole;
             if (!found) {
                 next = e ? i + 1u : leaf_next(sh, i);
                 i = next > i ? next : end; /* no page past the table */
@@ -1203,6 +1224,7 @@ uint32_t shmem_adopt_run(struct shmem *sh, uint32_t first, uint32_t which, uintp
         if (!e) {
             phys[i] = 0;
         } else if (*e && !IS_SWAP(*e)) {
+            *e = UNMARKED(*e); /* the caller maps it */
             phys[i] = *e;
             frame_ref(phys[i]);
         } else {
@@ -1244,7 +1266,7 @@ int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
 {
     uint32_t flags = spin_lock_irqsave(&sh->lock);
     uintptr_t *e = slot(sh, pgoff), *nodes = NULL;
-    int took = e && phys && *e == phys;
+    int took = e && phys && UNMARKED(*e) == phys;
 
     if (took) {
         (void)clear_entry(sh, e);
@@ -1267,7 +1289,7 @@ uintptr_t shmem_next(struct shmem *sh, uint32_t *pgoff, uint32_t *looks)
     while (phys == 0 && *looks != 0 && *pgoff < sh->npages) {
         const uintptr_t *e = slot(sh, *pgoff);
 
-        phys = e && !IS_SWAP(*e) ? *e : 0;
+        phys = e && !IS_SWAP(*e) ? UNMARKED(*e) : 0;
         if (phys == 0) {
             *pgoff = e ? *pgoff + 1u : leaf_next(sh, *pgoff);
         }
@@ -1307,7 +1329,7 @@ int shmem_allocate(struct shmem *sh, uint64_t off, uint64_t len)
         next = first_missing(sh, i, last);
         if (next == i) {
             int err = -ENOSPC, major = 0;
-            uintptr_t phys = page_at(sh, i, 0, &err, &major);
+            uintptr_t phys = page_at(sh, i, TAKE_ASIDE, &err, &major);
 
             if (phys == 0) {
                 return err;
@@ -1371,7 +1393,7 @@ static int punch_page(struct shmem *sh, uint32_t i, uint32_t from, uint32_t to, 
         nodes = nodes_cut(sh, i);
         freed = 1;
     } else if (*v) {
-        uint8_t *page = kmap_cpu(*v, &irq);
+        uint8_t *page = kmap_cpu(UNMARKED(*v), &irq);
 
         k_memset(page + from, 0, to - from);
         kunmap_cpu(page, irq);
@@ -1478,7 +1500,7 @@ static int reclaim_page(struct shmem *sh, uint32_t i, uintptr_t phys)
     swap_slot_t s;
     int rc, batched;
 
-    if (!e || *e != phys) {
+    if (!e || UNMARKED(*e) != phys) {
         return RMAP_KEEP;
     }
     if (sh->locked) {
@@ -1565,7 +1587,7 @@ static void own_table(struct shmem *sh)
         at = leaf_next(sh, at);
         for (e = slot(sh, at); e; e = (++at % SHMEM_LEAF) ? e + 1 : NULL) {
             if (*e && !IS_SWAP(*e)) {
-                own_frame(sh, at, *e);
+                own_frame(sh, at, UNMARKED(*e));
             }
         }
         spin_unlock_irqrestore(&sh->lock, flags);

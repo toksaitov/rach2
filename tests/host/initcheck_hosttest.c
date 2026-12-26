@@ -3,7 +3,8 @@
  * host-deps: tests/host/compat/fixdir_host.c
  *
  * initcheck_hosttest.c: what recovery's check of the volumes that the boot line
- * names records of each end that e2fsck can have.
+ * names records of each end that e2fsck can have, behind the mending of the
+ * boot menu.
  *
  * `utils/init.c` is included whole, as the recovery build, over two volumes and
  * a root image in the fixture directory. The execs, mount, umount, kill, sync,
@@ -46,6 +47,7 @@
 #define DATA_ID  "55555555-5555-5555-5555-555555555555"
 #define IMAGE_ID "77777777-7777-7777-7777-777777777777"
 #define RETURNS  " rach2.fsckreturn"
+#define UNMENDED " unmended" /* `bootctl mend` fails */
 
 /* The boot's line after the two volumes, the ends of e2fsck, and what the
  * check then is to do. */
@@ -54,7 +56,7 @@ static const struct row {
     const char *words;
     int root, data, image; /* e2fsck's status on each, or KILLED or UNSTARTED */
     int restarts;
-    const char *log; /* what ran, in order */
+    const char *log; /* what ran, in order, behind `bootctl mend` */
 } rows[] = {
     {"all are mended", RETURNS, 1, 0, 1, 1, "e2fsck root\ne2fsck data\ne2fsck image\nchecked\n"},
     {"an error of e2fsck's own", RETURNS, 8, 0, 0, 1,
@@ -77,6 +79,8 @@ static const struct row {
      "e2fsck root\ne2fsck data\nchecked " ROOT_ID "\n"},
     {"killed in a check at once", "", 0, KILLED, 0, 0, "e2fsck root\ne2fsck data\n"},
     {"mended in a check at once", "", 1, 1, 1, 1, "e2fsck root\ne2fsck data\ne2fsck image\n"},
+    {"a boot menu that is not mended", UNMENDED, 0, 1, 0, 1,
+     "e2fsck root\ne2fsck data\ne2fsck image\n"},
 };
 
 /* The row under way. */
@@ -129,7 +133,8 @@ static void put_log(const char *word, const char *what)
 }
 
 /** init's execve and execv: e2fsck ends as the row says of the file it is
- * given, and `bootctl checked` succeeds, each with its line in the log. Any
+ * given, `bootctl checked` succeeds, and `bootctl mend` too unless the row's
+ * words have UNMENDED, each with its line in the log. Any
  * other program ends the child with 98 and is not started. */
 static int check_execve(const char *path, char *const argv[], char *const envp[])
 {
@@ -137,6 +142,10 @@ static int check_execve(const char *path, char *const argv[], char *const envp[]
     int end;
 
     (void)envp;
+    if (strcmp(path, "/bin/bootctl") == 0 && strcmp(argv[1], "mend") == 0 && argv[2] == NULL) {
+        put_log("mend", "");
+        _exit(strstr(Row->words, UNMENDED) != NULL ? 1 : 0);
+    }
     if (strcmp(path, "/bin/bootctl") == 0 && strcmp(argv[1], "checked") == 0) {
         put_log("checked", argv[2] != NULL ? argv[2] : "");
         _exit(0);
@@ -330,7 +339,7 @@ static int run(const struct row *r)
         fclose(f);
     }
     bad = !WIFEXITED(status) || WEXITSTATUS(status) != (r->restarts ? 90 : 0) ||
-          strcmp(log, r->log) != 0;
+          strncmp(log, "mend\n", 5) != 0 || strcmp(log + 5, r->log) != 0;
     if (bad) {
         fprintf(stderr, "  FAIL: %s: ended with 0x%x after\n%s", r->name, (unsigned)status, log);
     }

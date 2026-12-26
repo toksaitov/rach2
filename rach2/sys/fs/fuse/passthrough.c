@@ -658,6 +658,18 @@ int fuse_backing_sync(struct fuse_file *f, int data_only)
     return rc != 0 ? rc : kept;
 }
 
+int fuse_backing_write_data(struct fuse_file *f, uint64_t from, uint64_t end)
+{
+    struct fuse_conn *fc = f->node->fs->conn;
+    const struct open_file *ofd = f->backing->ofd;
+    int depth = fuse_conn_pause(fc);
+    int pages = filemap_write_file(ofd->vmnt, ofd->ino);
+    int rc = vfs_write_data(ofd->vmnt, f->backing_handle, from, end);
+
+    fuse_conn_resume(fc, depth);
+    return pages != 0 ? pages : rc;
+}
+
 /** Take the node lock of the backing file `file` for a write through a mount
  * whose own the caller holds: 0, or -EINTR without it when SIGKILL ends the
  * wait, `vfs_node_unlock` to follow either way. A FUSE mount has one such lock

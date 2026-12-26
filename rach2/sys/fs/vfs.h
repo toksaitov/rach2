@@ -629,13 +629,20 @@ struct vfs_ops {
      * for sync_file_range(2), and wait for its answers, with no commit of a
      * journal and no flush of the disk's cache, so that a stop may still take
      * it back. 0, or -errno. NULL for a type with no such step, whose
-     * `fdatasync` or `fsync` then does more. */
+     * `fdatasync` or `fsync` then does more, unless it has `write_range`. */
     int (*write_data)(struct vfs_mount *mnt, void *handle);
     /* The inode number `node` has, from memory, into `*ino`, for a type whose
      * `getattr` may ask a program that serves the mount: the one it gave last.
      * 0, or -1 before it gave one. Takes no lock and does not sleep. NULL for
      * any other type (`vfs_node_ino`). */
     int (*known_ino)(const void *node, uint64_t *ino);
+    /* `write_data` of the bytes [from, end) alone, or of a little more, for a
+     * type that knows where in the file its changed pages are. */
+    int (*write_range)(struct vfs_mount *mnt, void *handle, uint64_t from, uint64_t end);
+    /* The failure of a write-back of the file open as `handle` that the handle
+     * has not been told of, for a type that keeps those with the file, and tell
+     * it: 0, or -errno. */
+    int (*data_error)(struct vfs_mount *mnt, void *handle);
 };
 
 /* `lookup_name`'s answer for a node whose name the name cache may not keep. */
@@ -2678,11 +2685,14 @@ int vfs_fsync(struct vfs_mount *mnt, void *handle, uint32_t *seen);
 /** `vfs_fsync` by the type's fdatasync, or by its fsync for a type without
  * one. 0 or a negative errno. */
 int vfs_fdatasync(struct vfs_mount *mnt, void *handle, uint32_t *seen);
-/** The type's `write_data`, or for a type without one its fdatasync or fsync,
- * or a write of the device's dirty buffers. No cursor of a description moves,
- * so a failure that is recorded is still told by the next fsync. 0 or a
- * negative errno. */
-int vfs_write_data(struct vfs_mount *mnt, void *handle);
+/** The type's `write_range` of the bytes [from, end), or its `write_data` of
+ * the whole file, or for a type with neither its fdatasync or fsync, or a write
+ * of the device's dirty buffers. No cursor of a description moves, so a failure
+ * that is recorded is still told by the next fsync. 0 or a negative errno. */
+int vfs_write_data(struct vfs_mount *mnt, void *handle, uint64_t from, uint64_t end);
+/** The type's `data_error`, 0 for a type without one, whose write-backs that
+ * failed `vfs_fsync_error` and `vfs_ino_err_check` tell. */
+int vfs_data_error(struct vfs_mount *mnt, void *handle);
 /** Whether a write to the file of `mnt` open as `handle` is to a mount with
  * `sync`, and so ends with the file's fdatasync: `mnt`, or for a file of an
  * overlay the mount of the file behind it (`overlay_behind`), on the upper
@@ -2696,8 +2706,9 @@ int vfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st);
 
 /** The inode number of `node` of `mnt`, which the caller holds, into `*ino`:
  * `getattr`'s, but with no request to a program that serves the mount, whose
- * last word for it is the answer (`known_ino`). 0, or a negative number for one
- * that is not known. May sleep. */
+ * last word for it is the answer (`known_ino`), and of /proc and /sys, whose
+ * `getattr` has none, stat's (`synth_node_ino`). 0, or a negative number for
+ * one that is not known. May sleep. */
 int vfs_node_ino(struct vfs_mount *mnt, void *node, uint64_t *ino);
 /** The type's setattr of the fields `what` gives: 0, -EBUSY for a size change
  * of a file that backs a loop device, whose length is the device's, -EROFS for
@@ -2895,8 +2906,8 @@ int vfs_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t cap);
  * its inode number into `*dir_ino`, and the name it has there, into `leaf` of
  * VFS_NAME_MAX + 1 bytes, as Linux reads a dentry's `d_parent` and `d_name`: as
  * the name cache has them (`dcache_parent_of`), or the type itself, on a tmpfs
- * and for a name that the cache does not have. For a device of /dev or of a
- * devpts, by the name it was found by, which no rename changes there. 0; 1 for
+ * and for a name that the cache does not have. For any node of /dev, /proc or
+ * /sys, by the path its tables give it, which no rename changes there. 0; 1 for
  * a directory that is in none, the root of the file system or a removed one; or
  * -1 when the name cannot be had. May sleep.
  */

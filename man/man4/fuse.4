@@ -90,6 +90,14 @@ gives one whole reply, its vector gathered into one message of at most 1028
 KiB.
 A nonblocking read with no pending request returns
 .Er EAGAIN .
+Once the descriptor serves a mount it takes
+.Dv O_ASYNC
+.Pq Xr fcntl 2 ,
+and its owner is then sent a signal for each request that a read would get and
+for the end of the connection; before that
+.Dv O_ASYNC
+is
+.Er EPERM .
 An invalid reply header returns
 .Er EINVAL .
 A reply with a stale identity returns
@@ -273,6 +281,10 @@ at every close, before a change of size,
 .Dv FOPEN_DIRECT_IO
 or
 .Xr fallocate 2 ,
+at
+.Xr sync_file_range 2 ,
+which sends those of its range and no
+.Dv FUSE_FSYNC ,
 at
 .Xr syncfs 2
 and the unmount, when the dirty pages of all mounts pass 1/64 of memory,

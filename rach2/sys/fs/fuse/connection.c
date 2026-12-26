@@ -388,7 +388,9 @@ static void complete(struct fuse_conn *fc, struct fuse_request *r, int result)
 /** End negotiation and all outstanding requests, waking every waiter. A
  * request under way ends with ECONNABORTED and a later one with `error`, as
  * Linux's `fuse_abort_conn` ends its lists and `fuse_get_req` refuses a
- * request on a connection that is no longer connected. */
+ * request on a connection that is no longer connected. The end is input to the
+ * device's pollers, whose reads fail from here on, so an O_ASYNC there tells of
+ * it as POLL_IN, as Linux's `fuse_abort_conn` does by `kill_fasync`. */
 static void abort_with(struct fuse_conn *fc, int error)
 {
     if (fc->state == FUSE_DEAD) {
@@ -402,7 +404,7 @@ static void abort_with(struct fuse_conn *fc, int error)
     if (fc->flags2 & FUSE_OVER_IO_URING) {
         fuse_uring_abort(fc);
     }
-    wq_wake(&fc->device, WQ_HANGUP);
+    wq_wake(&fc->device, WQ_DATA | WQ_HANGUP);
     wq_wake_all(&fc->clients);
     if (fc->kick) {
         fc->kick(fc->argument);

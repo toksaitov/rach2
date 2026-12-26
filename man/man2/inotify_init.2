@@ -160,16 +160,26 @@ says.
 .Pp
 The reads and writes of a device node or a FIFO are reported to its own
 watches, and not to its directory's.
+Those of a file of
+.Pa /proc
+or
+.Pa /sys
+are reported to both, with its opens, its closes and the listings of a
+directory there, but nothing is reported when the kernel changes a value that
+such a file shows.
 A program that
 .Xr execve 2
 runs is opened and read by the call, and closed when the last process that
 runs it ends.
 .Pp
-Where Linux differs: a node of
-.Pa /proc
-or
+Where Linux differs: a few files of
 .Pa /sys
-reports nothing;
+report an
+.Dv IN_MODIFY
+when the kernel changes what they show;
+a watch of a file or a directory of
+.Pa /proc/ Ns Ar pid
+hears nothing of the next process with that number;
 on the KRFFS boot root, in an
 .Li mqueue
 file system and in cgroup2 a file is gone for its watches when its last link

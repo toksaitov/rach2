@@ -1,13 +1,13 @@
 /*
  * Check FUSE's writeback cache from process 1 (check.c): writes kept in pages
- * and written back by fsync, close, syncfs, the dirty limit and reclaim, a
- * failed write-back reported once, also to an open that comes after the close
- * of a file that lost one of two names, and before direct I/O, the locks of two
- * files of one inode number, what a statx asks the daemon, a write past
- * the last page the cache can name, times sent again after a failure, signals
- * during a write-back, a truncation of dirty pages, and the daemon's death
- * with a page dirty. The daemon is a child that counts what reaches it in
- * memory it shares with init.
+ * and written back by fsync, close, syncfs, the dirty limit and reclaim, the
+ * pages of a range alone by sync_file_range, a failed write-back reported once,
+ * also to an open that comes after the close of a file that lost one of two
+ * names, and before direct I/O, the locks of two files of one inode number,
+ * what a statx asks the daemon, a write past the last page the cache can name,
+ * times sent again after a failure, signals during a write-back, a truncation
+ * of dirty pages, and the daemon's death with a page dirty. The daemon is a
+ * child that counts what reaches it in memory it shares with init.
  */
 
 #define _GNU_SOURCE
@@ -387,6 +387,78 @@ static void check_kept(void)
             "and the times by SETATTR");
     require(close(fd) == 0, "close w");
     dprintf(1, "fuse io: writes kept in pages and written back passed\n");
+}
+
+/** Fill page `index` of "w" with `c` through `fd`. */
+static void put_page(int fd, uint32_t index, int c)
+{
+    static unsigned char page[4096];
+
+    memset(page, c, sizeof(page));
+    require(pwrite(fd, page, sizeof(page), (off_t)index * 4096) == sizeof(page), "write a page");
+}
+
+/** Whether page `index` of "w" at the daemon has `c` from end to end. */
+static int served(uint32_t index, int c)
+{
+    const volatile unsigned char *p = sh->wb + index * 4096u;
+    uint32_t i;
+
+    for (i = 0; i < 4096 && p[i] == c; i++) {
+    }
+    return i == 4096;
+}
+
+/** sync_file_range with SYNC_FILE_RANGE_WRITE sends the dirty pages that the
+ * range touches in WRITEs, and not the one beside them, no time and no FSYNC;
+ * again, or for a range with no dirty page, it sends nothing; a length of 0
+ * means to the end. A refused page is reported by a call with a flag that
+ * waits, once to each description, and then not by its fsync. */
+static void check_range(void)
+{
+    uint32_t writes, syncs, times;
+    int fd = open(WPLACE "/w", O_RDWR), other = open(WPLACE "/w", O_RDWR);
+
+    require(fd >= 0 && other >= 0, "open w for its ranges");
+    put_page(fd, 0, 'a');
+    put_page(fd, 2, 'b');
+    put_page(fd, 3, 'c');
+    writes = sh->wb_writes;
+    syncs = sh->ops[FUSE_FSYNC];
+    times = sh->wb_settimes;
+    require(sync_file_range(fd, 8192, 4096, SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER) ==
+                0,
+            "sync_file_range of a page");
+    require(served(2, 'b') && sh->wb_writes == writes + 1, "sends that page");
+    require(!served(0, 'a') && !served(3, 'c'), "and no other");
+    require(sync_file_range(fd, 8192, 4096, SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER) ==
+                    0 &&
+                sync_file_range(fd, 1 << 20, 4096, SYNC_FILE_RANGE_WRITE) == 0 &&
+                sh->wb_writes == writes + 1,
+            "a range with no dirty page sends nothing");
+    require(sync_file_range(fd, 12288 + 5, 1,
+                            SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE |
+                                SYNC_FILE_RANGE_WAIT_AFTER) == 0 &&
+                served(3, 'c') && !served(0, 'a') && sh->wb_writes == writes + 2,
+            "a byte of a page sends the page");
+    require(sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER) == 0 &&
+                served(0, 'a') && sh->wb_writes == writes + 3,
+            "a length of 0 means to the end");
+    require(sh->ops[FUSE_FSYNC] == syncs && sh->wb_settimes == times, "with no FSYNC and no times");
+
+    sh->wb_fail = 1;
+    put_page(fd, 1, 'd');
+    require(sync_file_range(fd, 4096, 4096, SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER) ==
+                    -1 &&
+                errno == EIO,
+            "a refused page is reported");
+    sh->wb_fail = 0;
+    require(sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WAIT_BEFORE) == 0 && fsync(fd) == 0, "once");
+    require(sync_file_range(other, 0, 0, SYNC_FILE_RANGE_WAIT_BEFORE) == -1 && errno == EIO &&
+                fsync(other) == 0,
+            "and once to another description, by a call that only waits");
+    require(close(fd) == 0 && close(other) == 0, "close w after its ranges");
+    dprintf(1, "fuse io: sync_file_range sends the pages of its range passed\n");
 }
 
 /** A write-back the daemon refuses: fsync reports it once to each
@@ -954,6 +1026,7 @@ void check_writeback(void)
     }
     close(wdev);
     check_kept();
+    check_range();
     check_errors();
     check_one_number();
     check_statx();

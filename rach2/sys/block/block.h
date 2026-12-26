@@ -73,11 +73,6 @@ struct block_request;
 #define BLOCK_WRITES_HALTED 0x200u
 /* While repairing metadata, the first cache write error halts the device. */
 #define BLOCK_RECOVERING    0x400u
-/* The device runs one command at a time, so that a read waits for the whole
- * transfer ahead of it: an AHCI disk on its interrupts without queued
- * commands. The request pool sends a volatile write to it in shorter pieces
- * while it has reads (request.c, `volatile_most`). */
-#define BLOCK_ONE_AT_A_TIME 0x800u
 /* The disk turns, or does not say that it has no platters, so that a request
  * away from the last one costs its head a way: Linux's BLK_FEAT_ROTATIONAL. A
  * window read ahead is longer there (`block_ahead_sectors`). */
@@ -189,6 +184,13 @@ struct block_device {
      * disk or a view of one, was last told of (`block_restart_told`). */
     volatile uint32_t restarts;
     uint32_t restarts_told;
+    /* The device runs one command at a time, so that a read waits for the
+     * whole transfer ahead of it: an AHCI disk on its interrupts without queued
+     * commands, or one that has lost them after errors. The request pool sends
+     * a volatile write to it in shorter pieces while it has reads (request.c,
+     * `volatile_most`). Set by its driver at any time, and so not in `flags`,
+     * which others store to under locks of their own. */
+    volatile int one_at_a_time;
     /* The device stopped answering: every slot of the request pool it held
      * went through its deadline periods unanswered. Its waiters were
      * released with `EIO` and a new request is refused with `EIO`, until a
@@ -678,7 +680,7 @@ int block_request(block_device_t *device, int write, uint64_t lba, uint32_t coun
  * device that is not write-through and a read ignore it.
  * `BLOCK_REQ_VOLATILE` is `BLOCK_REQ_NOFLUSH` for a write that owes no
  * flush, which a fault-safe disk with `write_cached` honours too; through
- * the request pool such a write to a `BLOCK_ONE_AT_A_TIME` disk goes in
+ * the request pool such a write to a `one_at_a_time` disk goes in
  * pieces of 128 KiB while the disk has had a read in the last 100 ms, so
  * that a read waits for one piece and not for the whole write.
  */

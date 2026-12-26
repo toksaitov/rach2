@@ -101,6 +101,12 @@
  * pages again; an advice that changes nothing over a part of a region splits
  * nothing.
  *
+ * `leave-out`: over the middle of three pages, MADV_DONTDUMP shows `dd` in
+ * smaps on that page alone, and a child of fork has the mark; MADV_DODUMP
+ * clears it and joins the pages again, and takes it off a mapping of
+ * memfd_secret, which has it from mmap on. Over the vDSO DONTDUMP is taken and
+ * DODUMP is EINVAL.
+ *
  * Prints `MEMCALLMUSL OK` and exits 0 when every part held, and prints
  * `MEMCALLMUSL FAIL (detail)` for each failed check and exits 1 otherwise.
  */
@@ -116,6 +122,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/fsuid.h>
+#include <sys/auxv.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -1028,6 +1035,52 @@ static void read_order_rows(void)
     munmap(m, 3 * PAGE);
 }
 
+/** The mark of MADV_DONTDUMP, which MADV_DODUMP clears. */
+static void leave_out_rows(void)
+{
+    char *m = anon(3, PROT_READ | PROT_WRITE);
+    char *vdso = (char *)(uintptr_t)getauxval(AT_SYSINFO_EHDR);
+    int fd = (int)syscall(NR_MEMFD_SECRET, 0ul);
+    char *secret = fd >= 0 && ftruncate(fd, (off_t)PAGE) == 0
+                       ? mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
+                       : MAP_FAILED;
+    pid_t pid;
+
+    if (m == NULL || secret == MAP_FAILED) {
+        miss("mmap of the regions");
+        return;
+    }
+    close(fd);
+    expect("MADV_DONTDUMP", madvise(m + PAGE, PAGE, MADV_DONTDUMP), 0, 0);
+    if (has_flag(m, "dd") || !has_flag(m + PAGE, "dd") || has_flag(m + 2 * PAGE, "dd")) {
+        miss("smaps shows dd on the marked page alone");
+    }
+    pid = fork();
+    if (pid == 0) {
+        _exit(has_flag(m + PAGE, "dd") ? 0 : 1);
+    }
+    if (pid < 0 || reap(pid) != 0) {
+        miss("a child of fork has the mark");
+    }
+    expect("MADV_DODUMP", madvise(m, 3 * PAGE, MADV_DODUMP), 0, 0);
+    if (has_flag(m + PAGE, "dd") || !one_region(m)) {
+        miss("MADV_DODUMP clears the mark and joins the pages");
+    }
+    if (!has_flag(secret, "dd")) {
+        miss("smaps shows dd on a mapping of memfd_secret");
+    }
+    expect("MADV_DODUMP of memfd_secret", madvise(secret, PAGE, MADV_DODUMP), 0, 0);
+    if (has_flag(secret, "dd")) {
+        miss("MADV_DODUMP clears the mark of memfd_secret");
+    }
+    if (vdso != NULL) {
+        expect("MADV_DONTDUMP of the vDSO", madvise(vdso, PAGE, MADV_DONTDUMP), 0, 0);
+        expect("MADV_DODUMP of the vDSO", madvise(vdso, PAGE, MADV_DODUMP), 0, EINVAL);
+    }
+    munmap(secret, PAGE);
+    munmap(m, 3 * PAGE);
+}
+
 int main(int argc, char **argv)
 {
     const char *kernel = getenv("ETUDE_KERNEL");
@@ -1066,6 +1119,8 @@ int main(int argc, char **argv)
     account_fork_row();
     report_part("read-order");
     read_order_rows();
+    report_part("leave-out");
+    leave_out_rows();
     report_finish();
     if (failures != 0) {
         return 1;
