@@ -14,7 +14,7 @@
 
 #include "lifecycle.h"
 
-#define MAX_PARTS 15
+#define MAX_PARTS 17
 
 /* A case: the start of the line that names a failure, and its parts in
  * order, each an assertion and the line that its pass prints. */
@@ -61,6 +61,7 @@ static const struct sole {
      {{"handshake", "fuse: INIT and reply validation passed"},
       {"transport", "fuse: descriptor passing, owner gate and interprocess I/O passed"},
       {"control-abort", "fuse: descriptor passing, owner gate and interprocess I/O passed"},
+      {"signals", "fuse: signals to clients that wait passed"},
       {"fuseblk", "fuse: fuseblk sends DESTROY at the unmount"},
       {"outlast", "fuse: a look-up that outlasts an unmount ends the mount"},
       {"default-permissions", "fuse: an ordinary user's mount with default_permissions passed"},
@@ -77,6 +78,7 @@ static const struct sole {
       {"readdirplus", "fuse cache: READDIRPLUS and its references passed"},
       {"transfers", "fuse cache: transfers of MAX_PAGES and asynchronous reads passed"},
       {"parallel-lookups", "fuse cache: lookups at once in one directory passed"},
+      {"reused-number", "fuse cache: a node number given again passed"},
       {"attributes", "fuse cache: extended attributes passed"},
       {"acls", "fuse cache: ACLs of two users and two namespaces across a change of owner passed"},
       {"files", "fuse cache: O_TMPFILE, the umask and fallocate passed"},
@@ -95,9 +97,11 @@ static const struct sole {
       {"registration", "fuse io: what registration refuses passed"},
       {"passthrough", "fuse io: passthrough to a backing file passed"},
       {"passthrough-mapped", "fuse io: passthrough to a mapped file of a disk passed"},
+      {"passthrough-stacked", "fuse io: passthrough to a file that passes through passed"},
       {"depth", "fuse io: a depth past the limit passed"},
       {"writeback", "fuse io: writes kept in pages and written back passed"},
       {"errors", "fuse io: a failed write-back reported once passed"},
+      {"two-names", "fuse io: a failed write-back of a file with one name removed passed"},
       {"direct", "fuse io: direct I/O after a failed write-back passed"},
       {"times", "fuse io: times sent again after a failure passed"},
       {"signals", "fuse io: write-backs under signals and syncfs passed"},
