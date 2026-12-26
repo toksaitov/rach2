@@ -1,11 +1,12 @@
 #!/bin/sh
 # nativecheck_test.sh: check tools/verify/nativecheck.sh on a small tree in
-# twenty-two cases: complete cases pass, and a program with no case and no
+# twenty-six cases: complete cases pass, and a program with no case and no
 # reason, a program with a case and a reason, a reason for a program that is
 # not built, a case named for another program, a case named twice, a fixture
 # that fits no form, an id, a port or an image that maps lacks, a volume of
 # another type than its image, a staged file that is missing, a port mapped
-# twice, invalid account declarations and more volumes than loop devices fail.
+# twice, invalid account declarations, more volumes than loop devices, and a
+# program built for one architecture in a case for both or for the other fail.
 set -eu
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=
@@ -106,4 +107,24 @@ printf 'account other 60001\n' >> "$WORK/tests/native/maps"
 check 1 'an account declared twice'
 sed 's/account test 60000/account test 61000/' "$WORK/good-maps" > "$WORK/tests/native/maps"
 check 1 'an account uid used by the id map'
-echo "nativecheck-test: passed: 22 cases"
+cp "$WORK/good-maps" "$WORK/tests/native/maps"
+cat > "$WORK/tests/Makefile" <<'EOF'
+PROGS = alpha beta gamma
+ifeq ($(ARCH),x86_64)
+PROGS += wide
+endif
+EOF
+cases "$good
+case wide -- wide"
+check 1 'a program of one architecture in a case for both'
+cases "$good
+case wide arch:x86_64 -- wide"
+check 0 'a program of one architecture in a case for it'
+cases "$good
+case wide arch:i686 -- wide"
+check 1 'a program of one architecture in a case for the other'
+cases "$good
+case wide arch:x86_64 -- wide
+case alpha.y stage:wide -- alpha"
+check 1 'a staged program of one architecture in a case for both'
+echo "nativecheck-test: passed: 26 cases"
