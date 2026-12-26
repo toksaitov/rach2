@@ -632,7 +632,7 @@ static void run_account_drop(void)
  */
 static void dump_mark_rows(void)
 {
-    const uint32_t rw = VM_PROT_READ | VM_PROT_WRITE, mark = VM_PROT_DONTDUMP;
+    const uint32_t rw = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_ACCOUNT, mark = VM_PROT_DONTDUMP;
     vm_space_t p = {0}, c = {0};
 
     vm_init(&p);
@@ -644,7 +644,7 @@ static void dump_mark_rows(void)
     CHECK(vm_insert(&p, 0x73000, 0x74000, rw, VM_ANON) == 0);
     CHECK(p.count == 4 && region_at(&p, 3)->prot == rw);
     CHECK(vm_copy(&c, &p) == 0 && c.count == 4 && region_at(&c, 2)->prot == (rw | mark));
-    CHECK(vm_protect(&p, 0x71000, 0x72000, rw) == 0 && p.count == 3);
+    CHECK(vm_protect(&p, 0x71000, 0x72000, VM_PROT_READ | VM_PROT_WRITE) == 0 && p.count == 3);
     CHECK(vm_advise(&p, 0x70000, 0x74000, 0, mark) == 0);
     CHECK(p.count == 1 && region_at(&p, 0)->prot == rw);
     tree_check(&c);
