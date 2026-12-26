@@ -64,8 +64,10 @@
 #include "../arch/arch.h"
 #include "../klog.h"
 
-/* The fewest lists that each table has. */
-#define FC_MIN_LISTS 1024u
+/* The fewest lists that the pages' table has, and the pages' lists for each
+ * list of the files' table. */
+#define FC_MIN_LISTS  1024u
+#define FC_FILE_SHARE 4u
 
 /* The pages a run read in one call holds on the stack: Linux's default
  * readahead window. */
@@ -150,7 +152,7 @@ static uintptr_t fc_phys(const struct fc_page *p)
 static struct spinlock fc_lock = SPINLOCK_INIT_NAMED("filecache");
 static struct fc_page **buckets;
 static struct fc_inode **files;
-static uint32_t table_mask; /* the lists of each table, less one */
+static uint32_t table_mask; /* the lists of the pages' table, less one */
 static struct fc_page *oldest, *youngest;
 static uint32_t pages;
 static uint32_t most;               /* the most pages whose records the heap gives */
@@ -190,18 +192,23 @@ static int fc_file_of(struct vfs_mount *mnt, void *node, struct fc_file *f)
     return 1;
 }
 
+/* The pages' table has about a list for each frame, so that a cache which fills
+ * memory finds a page, or that it has none, in a step or two: each page read in
+ * or given back is looked for under `fc_lock`, in records that a turn of memory
+ * has left cold. Its 8 bytes for each frame on x86-64 are what the tree of a
+ * file's pages costs Linux, a node of 576 bytes for 64. */
 void init_filecache(void)
 {
     uint32_t lists = FC_MIN_LISTS, record = 16u;
 
-    while (lists < 0x40000000u && (size_t)lists * 2u <= frame_total_count() / 4u) {
+    while (lists < 0x40000000u && (size_t)lists * 2u <= frame_total_count()) {
         lists *= 2u;
     }
     while (record < sizeof(struct fc_page)) {
         record *= 2u;
     }
     buckets = kzalloc(lists * sizeof(*buckets));
-    files = kzalloc(lists * sizeof(*files));
+    files = kzalloc(lists / FC_FILE_SHARE * sizeof(*files));
     if (!buckets || !files) {
         kfree(buckets);
         kfree(files);
@@ -236,7 +243,7 @@ static struct fc_page **fc_bucket(const struct vfs_mount *mnt, uint64_t ino, uin
 /** The slot of `files` for the file `ino` of `mnt`. */
 static uint32_t fc_slot(const struct vfs_mount *mnt, uint64_t ino)
 {
-    return fc_hash(mnt, ino) & table_mask;
+    return fc_hash(mnt, ino) & (table_mask / FC_FILE_SHARE);
 }
 
 /** The counter of changes of the file `ino` of `mnt`. */
