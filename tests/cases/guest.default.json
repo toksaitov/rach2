@@ -6986,7 +6986,7 @@
         {"assertion_id": "statfs-before", "checks": "the FIFO is unlinked and statfs of /tmp reads the free blocks", "source": "program"},
         {"assertion_id": "alias-ends", "checks": "48 FIFOs are each made through the source, opened through the bind and unlinked through the source", "source": "program"},
         {"assertion_id": "alias-space", "checks": "while their ends are open, statfs counts at least 8 fewer free blocks", "source": "program"},
-        {"assertion_id": "alias-freed", "checks": "after the last close through the bind, statfs counts the blocks free again, within 2", "source": "program"},
+        {"assertion_id": "alias-freed", "checks": "after the last close through the bind, statfs counts the blocks free again, within 2, in one of eight tries at the most, since the agent keeps the output on the same root", "source": "program"},
         {"assertion_id": "bind-umount", "checks": "the bind unmounts and both directories are removed", "source": "program"}
       ],
       "branches": [],
