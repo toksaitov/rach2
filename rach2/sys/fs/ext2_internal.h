@@ -1144,8 +1144,10 @@ struct ext2_room {
 #define DIR_NOW   2 /* on the device before the call returns */
 /* A rename's new name in the old one's directory: kept as DIR_BACK, with the
  * directory's notes left as they are (`name_note`), so that the removal of
- * the old name can still be proven unwritten (`rename_file`). */
+ * the old name can still be proven unwritten (`rename_file`), and on the medium
+ * before a record in another sector leads to it (`dirent_split`). */
 #define DIR_MOVE  3
+#define DIR_SURE  4 /* on the medium before the call returns */
 
 /*
  * One load and one store for each kind of metadata block (`ext2_meta_get`,
@@ -1585,6 +1587,8 @@ int ext2_free_follows(const struct ext2_mount *em, const struct ext2_node *n);
 int ext2_name_commit(struct ext2_mount *em, struct ext2_node *d, struct ext2_node *n, uint64_t off,
                      uint32_t len, int how);
 int ext2_inode_commit(struct ext2_mount *em, const struct ext2_node *n);
+int ext2_dir_remove_unhad(struct ext2_mount *em, struct ext2_node *d, uint32_t at, uint32_t prev_at,
+                          const struct ext2_scan *sc, const struct ext2_node *gone);
 int ext2_dir_remove_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at, uint32_t prev_at,
                        const struct ext2_scan *sc, struct ext2_node *gone);
 int ext2_dir_remove_kept(struct ext2_mount *em, struct ext2_node *d, uint32_t at, uint32_t prev_at,

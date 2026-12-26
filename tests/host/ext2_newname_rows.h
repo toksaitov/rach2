@@ -4,8 +4,10 @@
  * the device has never had a name in (`ext2_dir_remove_new`): it writes nothing
  * and waits for nothing, and no state a power cut can leave has a file
  * without a name or a name's older file; for the removal of a file that was
- * copied, which leaves the file or its copy; and for a name added to the block
- * of a removal kept back, which goes with no write made for the removal.
+ * copied, which leaves the file or its copy; for a name added to the block
+ * of a removal kept back, which goes with no write made for the removal; and
+ * for a rename within a block, which leaves the file a name when the disk
+ * writes a part of the block alone.
  */
 #ifndef EXT2_NEWNAME_ROWS_H_
 #define EXT2_NEWNAME_ROWS_H_
@@ -13,6 +15,7 @@
 static unsigned char *newname_before; /* the medium when a capture began */
 static int newname_stops; /* judge what a stop of the kernel leaves, no cut of the power */
 static int newname_freed; /* a row takes a file's last name: allow the last two findings below */
+static int newname_twice; /* a row renames a directory: judge by `newname_twice_findings` */
 
 /* What e2fsck may repair after a cut: the counts and bitmaps, and an inode
  * without a name, which a make leaves whose inode is written first and a
@@ -32,6 +35,19 @@ static const char *const newname_stop_findings[] = {
     "Free inodes count wrong",  "Free blocks count wrong",  "Directories count wrong",
     "Block bitmap differences", "Inode bitmap differences", "Inode # ref count is",
     "Unattached inode",         "Inode #, i_blocks is",
+};
+
+/* What a cut leaves of a directory's rename: the counts and bitmaps, and both
+ * names ("Entry 'newnnn' in /d (324) is a link to directory /d/old (325)."), of
+ * which the check at a mount keeps one. */
+static const char *const newname_twice_findings[] = {
+    "Free inodes count wrong",
+    "Free blocks count wrong",
+    "Directories count wrong",
+    "Block bitmap differences",
+    "Inode bitmap differences",
+    "Inode # ref count is",
+    "Entry 'newn",
 };
 
 /** The files' contents: 'a' and up by number. */
@@ -122,6 +138,9 @@ static int newname_state_ok(const unsigned char *m, int (*named)(void))
          (newname_stops
               ? findings_among(newname_stop_findings,
                                sizeof(newname_stop_findings) / sizeof(newname_stop_findings[0]))
+          : newname_twice
+              ? findings_among(newname_twice_findings,
+                               sizeof(newname_twice_findings) / sizeof(newname_twice_findings[0]))
               : findings_among(newname_findings,
                                sizeof(newname_findings) / sizeof(newname_findings[0]) -
                                    (newname_freed ? 0 : 2)));
@@ -562,6 +581,224 @@ static void newname_given_row(void)
     wlog_reset();
 }
 
+/* The sectors of a directory's block, each of which a disk writes whole. */
+#define TORN_SECTORS 8
+
+/* The new name of `newname_torn_row`, of which a part of the block has its
+ * beginning alone where it crosses into the next sector, and the length of the
+ * names beside it. */
+#define TORN_NAME 100
+
+/* The length of the name before the new one's place in TORN_SPLIT: it begins in
+ * one sector and its record's end, where the new entry goes, is in the next, in
+ * the middle of what a longer name has left there. */
+#define TORN_SHORT 72
+
+/** The name of TORN_NAME letters that begins with `head`, in a buffer the next
+ * call for another `which`, 0 or 1, keeps. */
+static const char *torn_name(int which, const char *head)
+{
+    static char names[2][TORN_NAME + 1];
+
+    memset(names[which], 'n', TORN_NAME);
+    __builtin_memcpy(names[which], head, strlen(head));
+    return names[which];
+}
+
+/* What `newname_torn_row` renames, and where to. */
+#define TORN_BEHIND 0 /* a file, to a name behind its old one */
+#define TORN_AHEAD  1 /* a file, to a name in a hole before it */
+#define TORN_OVER   2 /* a file, over another behind it */
+#define TORN_DIR    3 /* a directory with a file in it, to a name behind */
+#define TORN_SPLIT  4 /* a file, to a name ahead split off an entry of the sector before */
+static int torn_way;
+
+/** Whether what `newname_torn_row` renamed has its old name or its new one,
+ * with its bytes, and under the new name of a file it goes over nothing is but
+ * that file or itself. */
+static int newname_torn(void)
+{
+    const char *in = torn_way == TORN_DIR ? "/f" : "";
+    char old[16], new[TORN_NAME + 16];
+
+    snprintf(old, sizeof(old), "/d/old%s", in);
+    snprintf(new, sizeof(new), "/d/%s%s", torn_name(0, "new"), in);
+    if (torn_way == TORN_OVER && newname_is(new, 2)) {
+        return newname_is(old, 0);
+    }
+    return newname_is(new, 0) || (torn_way != TORN_OVER && newname_is(old, 0));
+}
+
+/** Make in `d` what `newname_torn_row` renames, "old". 0, or an error. */
+static int torn_make(void *d)
+{
+    void *sub;
+    int rc;
+
+    if (torn_way != TORN_DIR) {
+        return newname_file(d, "old", 0);
+    }
+    sub = newname_dir(d, "old", "/d/old");
+    rc = newname_file(sub, "f", 0);
+    newname_put_dir(sub);
+    return rc;
+}
+
+/** The bytes that the captured write `k` has for sector `lba` of the disk, or
+ * NULL. */
+static const unsigned char *torn_sector(int k, uint64_t lba)
+{
+    return lba >= wlog_lba[k] && lba < wlog_lba[k] + wlog_count[k]
+               ? wlog_data[k] + (lba - wlog_lba[k]) * 512
+               : 0;
+}
+
+/**
+ * Judge every state in which a cut during the captured write `k` can leave the
+ * block at sector `lba` of the medium `durable`, whose disk answered the writes
+ * from `begin` on without a flush: each sector as it was or as any of those
+ * writes has it, with the writes of other blocks, or without them. Counts the
+ * states in `*states`. Returns whether all pass (`newname_state_ok`).
+ */
+static int torn_states_ok(const unsigned char *durable, unsigned char *trial, uint64_t lba,
+                          int begin, int k, int *states)
+{
+    const unsigned char *had[TORN_SECTORS][8];
+    int n[TORN_SECTORS], at[TORN_SECTORS], s, i, j, others, ok = 1;
+
+    for (s = 0; s < TORN_SECTORS; s++) {
+        had[s][0] = durable + (lba + s) * 512;
+        n[s] = 1;
+        for (i = begin; i <= k; i++) {
+            const unsigned char *now = torn_sector(i, lba + s);
+
+            for (j = 0; now && j < n[s] && memcmp(had[s][j], now, 512) != 0; j++) {
+            }
+            if (now && j == n[s] && j < 8) {
+                had[s][n[s]++] = now;
+            }
+        }
+    }
+    for (others = 0; ok && others < 2; others++) {
+        __builtin_memcpy(trial, durable, (unsigned long)wbytes);
+        for (i = begin; others && i < k; i++) {
+            newname_put(trial, i);
+        }
+        memset(at, 0, sizeof(at));
+        for (s = 0; ok && s < TORN_SECTORS;) {
+            for (s = 0; s < TORN_SECTORS; s++) {
+                __builtin_memcpy(trial + (lba + s) * 512, had[s][at[s]], 512);
+            }
+            ok = newname_state_ok(trial, newname_torn);
+            ++*states;
+            for (s = 0; s < TORN_SECTORS && ++at[s] == n[s]; s++) {
+                at[s] = 0;
+            }
+        }
+    }
+    return ok;
+}
+
+/**
+ * A rename within a block of a directory, `way` of TORN_, of what is long on
+ * the medium, on a disk that writes sectors of 512 bytes whole and no more. The
+ * hole of TORN_AHEAD crosses from one sector into the next. Whatever part of
+ * each write of the block the medium has when the power goes, what was renamed
+ * has a name, since the new one is on the medium before the old one goes
+ * (`moved_first`).
+ */
+static void newname_torn_row(int way)
+{
+    static const char *const ways[] = {"of a file to a name behind", "of a file to a name ahead",
+                                       "of a file over another", "of a directory",
+                                       "of a file to a name ahead in the next sector"};
+    unsigned long bytes;
+    unsigned char *durable = 0, *trial = 0;
+    char pad[TORN_NAME + 1];
+    uint64_t lba = 0;
+    void *d = 0;
+    int ahead = way == TORN_AHEAD || way == TORN_SPLIT;
+    int i, k, begin = 0, end, states = 0, writes = 0, ok = 0, rc = -EINVAL;
+
+    torn_way = way;
+    newname_twice = way == TORN_DIR;
+    if (flush_row_mount()) {
+        d = newname_dir(mnt.root, "d", "/d");
+        rc = d && !ahead ? torn_make(d) : d ? 0 : -EINVAL;
+        rc = rc == 0 ? newname_file(mnt.root, "pads", 1) : rc;
+        for (i = 0; rc == 0 && i < 12; i++) {
+            snprintf(pad, sizeof(pad), "pad%02d", i);
+            __builtin_memcpy(pad, torn_name(1, pad), sizeof(pad));
+            rc = newname_link("/pads", d, pad);
+        }
+        if (rc == 0 && ahead) {
+            rc = torn_make(d);
+            rc = rc == 0 ? OPS->unlink(&mnt, d, torn_name(1, "pad04")) : rc;
+        }
+        if (rc == 0 && way == TORN_SPLIT) {
+            rc = OPS->unlink(&mnt, d, torn_name(1, "pad05"));
+            snprintf(pad, sizeof(pad), "%.*s", TORN_SHORT, torn_name(1, "short"));
+            rc = rc == 0 ? newname_link("/pads", d, pad) : rc;
+        } else if (rc == 0 && way == TORN_OVER) {
+            rc = newname_file(d, torn_name(0, "new"), 2);
+        }
+        lba = d ? (uint64_t)((const struct ext2_node *)d)->block[0] * TORN_SECTORS : 0;
+        check(rc == 0 && OPS->sync(&mnt) == 0 && newname_capture(),
+              "a name and twelve beside it made and synced in a directory");
+        rc = rc == 0 ? OPS->rename(&mnt, d, "old", d, torn_name(0, "new")) : rc;
+        check(rc == 0 && newname_torn() && newname_absent("/d/old") && OPS->sync(&mnt) == 0,
+              "renamed within its block, and the volume syncs");
+        newname_put_dir(d);
+    }
+    wlog_capture = 0;
+    end = wlog_n;
+    flush_row_end();
+    wlog_n = end;
+    bytes = (unsigned long)wbytes;
+    durable = malloc(bytes);
+    trial = malloc(bytes);
+    if (rc == 0 && durable && trial && newname_before && !wlog_overflow) {
+        __builtin_memcpy(durable, newname_before, bytes);
+        ok = 1;
+    }
+    for (i = 0; ok && i <= flush_n; i++) {
+        end = i < flush_n && flush_log[i] < wlog_n ? flush_log[i] : wlog_n;
+        for (k = begin; ok && k < end; k++) {
+            if (torn_sector(k, lba)) {
+                writes++;
+                ok = torn_states_ok(durable, trial, lba, begin, k, &states);
+            }
+        }
+        for (k = begin; ok && k < end; k++) {
+            newname_put(durable, k);
+        }
+        begin = end > begin ? end : begin;
+    }
+    printf("ext2-newname: result: a rename %s within a block: %d writes of it, %d states judged\n",
+           ways[way], writes, states);
+    check(
+        ok && writes == (ahead ? 3 : 2),
+        "each part of the block's writes, the new name's, that of the record before it in another "
+        "sector and the removal's, that a cut of the power leaves on the medium has what was "
+        "renamed under one name or the other");
+    newname_twice = 0;
+    free(durable);
+    free(trial);
+    free(newname_before);
+    newname_before = 0;
+    wlog_reset();
+}
+
+/** The renames within a block, each part of whose writes a cut may leave. */
+static void newname_torn_rows(void)
+{
+    newname_torn_row(TORN_BEHIND);
+    newname_torn_row(TORN_AHEAD);
+    newname_torn_row(TORN_OVER);
+    newname_torn_row(TORN_DIR);
+    newname_torn_row(TORN_SPLIT);
+}
+
 /** The rows of the removal of names the device has never had, and of what
  * goes before the removal of one it has. */
 static void newname_rows(void)
@@ -576,6 +813,7 @@ static void newname_rows(void)
     newname_copied_row(0, 1);
     newname_ahead_row();
     newname_given_row();
+    newname_torn_rows();
 }
 
 #endif

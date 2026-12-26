@@ -92,7 +92,11 @@ static int inode_order(struct ext2_mount *em, uint32_t ino)
  * which carries orders.
  *
  * A name added takes DIR_ORDER when the operation's next step depends on
- * it, as a rename's removal of the old name does, and DIR_BACK when it is
+ * it in another block, as a rename's removal of the old name does, and
+ * DIR_SURE when that step changes the same block: the cache writes the newest
+ * state of a block in the place of an older one, and asks for no flush between
+ * two writes of one block, while a disk may keep some of its sectors and lose
+ * the others with its power. It takes DIR_BACK when it is
  * the last step that matters, as in a create: the entry then waits for the
  * inode it names (`order_after` in `ext2_inode_commit`), and nothing waits for
  * the entry. So a create returns without a write of the device, as on
@@ -112,10 +116,10 @@ int ext2_dir_commit(struct ext2_mount *em, uint64_t off, uint32_t len, int how)
         return -EROFS;
     }
     for (; rc == 0 && how != DIR_BACK && blk <= end; blk++) {
-        rc = how == DIR_NOW ? bcache_sync_block_ordered(em->dev, blk) : 0;
-        rc = rc == 0 ? order_after(em, blk) : rc;
+        rc = how == DIR_NOW || how == DIR_SURE ? bcache_sync_block_ordered(em->dev, blk) : 0;
+        rc = rc == 0 && how != DIR_SURE ? order_after(em, blk) : rc;
     }
-    return rc;
+    return rc == 0 && how == DIR_SURE ? bcache_flush(em->dev) : rc;
 }
 
 /*
@@ -1143,34 +1147,55 @@ static int removal_first(struct ext2_mount *em, const struct ext2_node *gone,
 
 /**
  * Remove the entry `sc` at byte `at` of `d`, whose predecessor in its block is
+ * at `prev_at`, in the cache alone, when the device has never had it: `gone`,
+ * which it names, is among `d`'s notes (`ext2_name_noted`), and no write of the
+ * block came since (`ext2_write_unnamed`, which looks and writes under one hold
+ * of the block). Nothing waits for the removal then. 0; 1 with nothing removed,
+ * when the device may have the name; or -errno.
+ */
+int ext2_dir_remove_unhad(struct ext2_mount *em, struct ext2_node *d, uint32_t at, uint32_t prev_at,
+                          const struct ext2_scan *sc, const struct ext2_node *gone)
+{
+    struct ext2_removal r;
+    int rc = 1;
+
+    if (ext2_name_noted(em, d, gone)) {
+        rc = removal_ready(em, d, at, prev_at, sc, &r);
+        rc = rc == 0 ? ext2_write_unnamed(em, r.off, r.raw, r.len, d->named_dirtied) : rc;
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    ext2_dir_hint_removed(em, d, at, r.room);
+    (void)ext2_name_unwritten(em, d, gone, r.off);
+    return ext2_dir_commit(em, r.off, r.len, DIR_BACK);
+}
+
+/**
+ * Remove the entry `sc` at byte `at` of `d`, whose predecessor in its block is
  * at `prev_at` (`removal_ready`), kept in the cache when `ext2_name_unwritten`
  * proves the device never had it. `gone` is the node if this was its only name
  * before the operation, or NULL to require the removal on the device. An
  * unlink's, with a count of 1 still, whose name the device may have, goes
  * after the names it waits for (`removal_first`), and in the cache only when
- * no write of the block came since `ext2_name_noted` answered. 0, or -errno.
+ * no write of the block came since `ext2_name_noted` answered
+ * (`ext2_dir_remove_unhad`). 0, or -errno.
  */
 int ext2_dir_remove_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at, uint32_t prev_at,
                        const struct ext2_scan *sc, struct ext2_node *gone)
 {
     struct ext2_removal r;
-    int rc = removal_ready(em, d, at, prev_at, sc, &r);
+    int rc = 1;
 
-    if (rc != 0) {
+    if (gone && gone->nlink == 1) {
+        rc = ext2_dir_remove_unhad(em, d, at, prev_at, sc, gone);
+    }
+    if (rc != 1) {
         return rc;
     }
-    rc = 1;
-    if (gone && gone->nlink == 1 && ext2_name_noted(em, d, gone)) {
-        rc = ext2_write_unnamed(em, r.off, r.raw, r.len, d->named_dirtied);
-        if (rc == 0) {
-            ext2_dir_hint_removed(em, d, at, r.room);
-        }
-    }
-    if (rc == 1) {
-        rc = removal_first(em, gone, &r);
-        rc = rc == 0 ? removal_write(em, d, at, &r) : rc;
-    }
-
+    rc = removal_ready(em, d, at, prev_at, sc, &r);
+    rc = rc == 0 ? removal_first(em, gone, &r) : rc;
+    rc = rc == 0 ? removal_write(em, d, at, &r) : rc;
     if (rc != 0) {
         return rc;
     }

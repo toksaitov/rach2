@@ -1370,9 +1370,10 @@ static int dirent_write(struct ext2_mount *em, const struct ext2_node *d, uint64
 }
 
 /**
- * Split the entry `old` of directory `d` at `off` for the new entry `entry`, of
- * `len` bytes with the rest of `old`'s record, which goes behind `old`'s name.
- * 0, or -errno.
+ * Split the entry `old` of directory `d` at `off` for the new entry `entry`,
+ * whose record is the rest of `old`'s and which goes behind `old`'s name.
+ * `moved` is the node that a rename within `d` gives the entry to, or NULL for
+ * any other. 0, or -errno.
  *
  * A sector is the unit the disk writes whole, so when the two headers and
  * the new name lie in one, one write does both; and so does one on a volume
@@ -1382,25 +1383,38 @@ static int dirent_write(struct ext2_mount *em, const struct ext2_node *d, uint64
  * where the new one begins; a stop between the two leaves the old entry
  * spanning its record and the new one unreachable, which is the volume as
  * it was.
+ *
+ * A mount that writes back takes both to the disk in one write of the block. A
+ * loss of power in it can leave the short header with no entry behind it, and
+ * no way to the names after that. For `moved`, whose old name may be one of
+ * those, the entry is therefore on the medium before the header is shortened,
+ * unless the device has never had the old name.
  */
 static int dirent_split(struct ext2_mount *em, const struct ext2_node *d, uint64_t off,
-                        const struct ext2_scan *old, const uint8_t *entry, uint32_t len)
+                        const struct ext2_scan *old, const uint8_t *entry,
+                        const struct ext2_node *moved)
 {
     uint8_t pair[2 * (8 + EXT2_NAME_MAX + 4)];
     uint32_t used = ext2_dirent_len(old->name_len);
+    uint32_t len = ext2_dirent_len(entry[6]);
     int rc;
 
+    dirent_encode(pair, old->ino, used, old->name, old->name_len, old->type);
     if (em->journal || (off >> 9) == ((off + used + len - 1) >> 9)) {
-        dirent_encode(pair, old->ino, used, old->name, old->name_len, old->type);
         k_memcpy(pair + used, entry, len);
         return ext2_dir_write(em, d, off, pair, used + len);
     }
     rc = ext2_dir_write(em, d, off + used, entry, len);
-    if (rc != 0) {
-        return rc;
+    if (rc == 0 && moved) {
+        rc = ext2_name_noted(em, d, moved)
+                 ? ext2_write_unnamed(em, off, pair, used, d->named_dirtied)
+                 : 1;
+        if (rc != 1) {
+            return rc;
+        }
+        rc = ext2_dir_commit(em, off + used, len, DIR_SURE);
     }
-    used = dirent_encode(pair, old->ino, used, old->name, old->name_len, old->type);
-    return ext2_dir_write(em, d, off, pair, used);
+    return rc == 0 ? ext2_dir_write(em, d, off, pair, used) : rc;
 }
 
 /**
@@ -1719,7 +1733,6 @@ int ext2_dir_add(struct ext2_mount *em, struct ext2_node *d, const char *name, s
     const struct ext2_scan *sc;
     struct ext2_room here;
     uint8_t entry[8 + EXT2_NAME_MAX + 4];
-    uint32_t used;
     uint64_t off;
     int rc;
 
@@ -1756,9 +1769,9 @@ int ext2_dir_add(struct ext2_mount *em, struct ext2_node *d, const char *name, s
     if (sc->ino == 0) {
         rc = dirent_write(em, d, off, n, sc->rec_len, name);
     } else {
-        used = dirent_encode(entry, n->ino, ext2_dirent_room(sc), name, name_len,
-                             (em->incompat & EXT2_INCOMPAT_FILETYPE) ? ext2_ftype_of(n->mode) : 0);
-        rc = dirent_split(em, d, off, sc, entry, used);
+        dirent_encode(entry, n->ino, ext2_dirent_room(sc), name, name_len,
+                      (em->incompat & EXT2_INCOMPAT_FILETYPE) ? ext2_ftype_of(n->mode) : 0);
+        rc = dirent_split(em, d, off, sc, entry, how == DIR_MOVE ? n : NULL);
     }
     return rc == 0 ? ext2_name_commit(em, d, n, off, sc->rec_len, how) : rc;
 }
