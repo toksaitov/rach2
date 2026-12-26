@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 
 static const char *env(const char *key)
@@ -198,7 +199,9 @@ static int tests(int argc, char **argv)
     while (p) {
         char file[8192];
         snprintf(file, sizeof(file), "%s/%s", failed, p);
-        if (!fx_mkdir(file)) {
+        if (!fx_mkdir(file) ||
+            (size_t)snprintf(file, sizeof(file), "%s/%s/disk", failed, p) >= sizeof(file) ||
+            !fx_text(file, "a disk\n")) {
             free(keep);
             return 2;
         }
@@ -477,15 +480,37 @@ static int cut_row(struct run_fixture *r, const struct cut_case *test)
     return fx_check(f, ok, test->name);
 }
 
+/** Check that the case NAME of FROM, `kept` or `kept-ia32`, is in the `kept`
+ * of full-ARCH by a relative link to the one disk the case left. */
+static int kept_once(struct run_fixture *r, const char *arch, const char *from, const char *name)
+{
+    char here[512], there[8192], target[512], wanted[512];
+    struct stat one, two;
+    ssize_t n;
+    snprintf(here, sizeof(here), "full-%s/kept/%s", arch, name);
+    snprintf(wanted, sizeof(wanted), "../../%s/%s", from, name);
+    n = readlink(output_path(r, here), target, sizeof(target) - 1);
+    target[n < 0 ? 0 : n] = 0;
+    snprintf(there, sizeof(there), "%s/%s/%s/disk", r->output, from, name);
+    strcat(here, "/disk");
+    return fx_check(r->f,
+                    !strcmp(target, wanted) && !stat(there, &one) &&
+                        !stat(output_path(r, here), &two) && one.st_dev == two.st_dev &&
+                        one.st_ino == two.st_ino,
+                    "a kept case has its disk once");
+}
+
 static int cut_rows(struct run_fixture *r)
 {
     int ok = 1;
     r->suites = "";
     ok = cut_row(r, &(const struct cut_case){"killed set shells", "style step", "style", "143"}) &&
          ok;
+    r->keep = "tests.i686-x86_64.T.1.guest.default.boot.i686.r0";
     ok = cut_row(r, &(const struct cut_case){"killed set alone", "style self", "style", "143"}) &&
-         fx_exists(output_path(r, "full-i686/log")) &&
+         fx_exists(output_path(r, "full-i686/log")) && kept_once(r, "i686", "kept", r->keep) &&
          !fx_exists(output_path(r, "full-i686/done")) && ok;
+    r->keep = "";
     ok = cut_row(r,
                  &(const struct cut_case){"killed run parent", "style parent", "style", "none"}) &&
          ok;
@@ -537,6 +562,10 @@ static int directory_words(struct run_fixture *r, const char *directory, const c
 static int both_kept(struct run_fixture *r)
 {
     int ok = 1;
+    ok = kept_once(r, "i686", "kept", "tests.i686-x86_64.T.1.guest.default.boot.i686.r0") &&
+         kept_once(r, "x86_64", "kept", "tests.i686-x86_64.T.1.guest.fpu.xsave.x86_64.r0") &&
+         kept_once(r, "i686", "kept", "tests.i686-x86_64.T.1.host.none.r0") &&
+         kept_once(r, "x86_64", "kept", "tests.i686-x86_64.T.1.host.none.r0");
     ok = directory_words(r, output_path(r, "full-i686/kept"),
                          "tests.i686-x86_64.T.1.guest.default.boot.i686.r0 "
                          "tests.i686-x86_64.T.1.host.none.r0") &&
@@ -659,6 +688,7 @@ static int ia32_rows(struct run_fixture *r)
          !fx_exists(output_path(r, "full-ia32/skipped")) &&
          directory_words(r, output_path(r, "full-ia32/kept"),
                          "tests.i686.T.1.guest.default.boot.r0") &&
+         kept_once(r, "ia32", "kept-ia32", "tests.i686.T.1.guest.default.boot.r0") &&
          directory_words(r, output_path(r, "full-i686/kept"), "") && ok;
     c.name = "ia32: chosen suites, a build failed";
     c.failed = "x86_64:build ia32:build";
