@@ -464,6 +464,12 @@ const char *sysfs_attr(int node, int n)
     return node == SYSFS_NET_STATS && n >= 0 && n < 10 ? "statistic" : 0;
 }
 
+/** The one attribute of a PCI function that these rows name. */
+const char *sysfs_pci_attr(int attr)
+{
+    return attr == SYSFS_PCI_CONFIG ? "config" : 0;
+}
+
 /** The interface `iface` at 0, else NULL. */
 struct netdev *netdev_at(int n)
 {
@@ -2582,11 +2588,14 @@ static void task_owners(void)
     space.dumpable = saved_dumpable;
 }
 
-/** An open descriptor has its link, and one a close has marked, whose
+/** An open descriptor has its link, that of an fdinfo file and of a PCI
+ * function's attribute the file's own name, and one a close has marked, whose
  * release waits for another thread's call or is under way, has none. */
 static void descriptor_links(void)
 {
-    char buf[32];
+    static struct procfs_file file;
+    char buf[64];
+    int n;
 
     process.fds = &table;
     table.chunks[0] = entries;
@@ -2596,6 +2605,22 @@ static void descriptor_links(void)
     check(procfs_readlink_fd(7, 0, buf, (int)sizeof(buf)) == 8 &&
               __builtin_memcmp(buf, "pipe:[0]", 8) == 0,
           "an open descriptor has its link");
+    entries[0].type = FD_TYPE_PROC;
+    entries[0].priv = &file;
+    file.origin_pid = file.vp.pid = 7;
+    file.vp.kind = VNODE_PROC_FDINFO;
+    file.vp.procfd = 31;
+    n = procfs_readlink_fd(7, 0, buf, (int)sizeof(buf));
+    check(n == 17 && __builtin_memcmp(buf, "/proc/7/fdinfo/31", 17) == 0,
+          "an open fdinfo file is named by its descriptor's number");
+    file.vp.kind = VNODE_SYS_FILE;
+    file.origin_file = SYNTH_SYS_UEVENT;
+    file.origin_task = SYSFS_PCI_DEVICE << 8 | SYSFS_PCI_CONFIG;
+    n = procfs_readlink_fd(7, 0, buf, (int)sizeof(buf));
+    check(n >= 7 && __builtin_memcmp(buf + n - 7, "/config", 7) == 0,
+          "an open attribute of a PCI function has its own name");
+    entries[0].type = FD_TYPE_PIPE;
+    entries[0].priv = NULL;
     entries[0].flags |= FD_FLAG_CLOSING;
     check(procfs_readlink_fd(7, 0, buf, (int)sizeof(buf)) == -ENOENT,
           "a closed descriptor has no link");
