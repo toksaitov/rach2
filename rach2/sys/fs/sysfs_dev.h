@@ -1,6 +1,7 @@
 /*
  * sysfs_dev.h: the devices udev finds in /sys beside the ones drivers
- * publish themselves, and the uevents of those that come and go.
+ * publish themselves, the uevents of those that come and go, and the word of
+ * a value there that the kernel changed.
  */
 #ifndef _SYSFS_DEV_H_
 #define _SYSFS_DEV_H_
@@ -45,5 +46,12 @@ void sysfs_dev_sync(void);
  * for nothing else brings a pass. Any context, under no lock of row 11 of the
  * order or later (proc/Readme.md). */
 void sysfs_dev_kick(void);
+
+/** Tell the inotify watches of the /sys file `attr` (`sysfs_attr`) of the
+ * directory `node` and `key`, and before them those of the directory, that the
+ * kernel changed the file's value, as Linux's sysfs_notify does. For the
+ * attributes Linux calls it on, and no other. Any context, no spinlock held;
+ * with no watch it does nothing. */
+void sysfs_notify(int node, int key, int attr);
 
 #endif /* _SYSFS_DEV_H_ */

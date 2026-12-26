@@ -300,15 +300,57 @@ static void pids_child(long unused)
     _exit(n);
 }
 
-/** pids.max refuses a fork and a thread past it, counts the refusals, and
- * takes a new limit at once. */
+/** Read the events of the instance `fd` until each of the `n` files of `names`
+ * was told to the watch 1, of their directory, under its name, and to its own,
+ * the watch after that of the file before. */
+static void told_both(int fd, const char *const *names, int n)
+{
+    char buf[4096] __attribute__((aligned(8)));
+    unsigned int need = (1u << (2 * n)) - 1u;
+    struct pollfd p = {fd, POLLIN, 0};
+    int i;
+
+    while (need != 0) {
+        char *at = buf;
+        ssize_t got;
+
+        check(poll(&p, 1, -1) == 1, "poll the watches");
+        got = read(fd, buf, sizeof(buf));
+        check(got > 0, "read the events");
+        while (at < buf + got) {
+            const struct inotify_event *ev = (const struct inotify_event *)at;
+
+            for (i = 0; i < n; i++) {
+                if (ev->wd == 1 && ev->len != 0 && strcmp(ev->name, names[i]) == 0) {
+                    need &= ~(1u << (2 * i));
+                } else if (ev->wd == i + 2) {
+                    need &= ~(2u << (2 * i));
+                }
+            }
+            at += sizeof(*ev) + ev->len;
+        }
+    }
+}
+
+/** pids.max refuses a fork and a thread past it in the group below, counts the
+ * refusals in the files of events of the group whose limit it is, tells them to
+ * the watches of the files and of their directory, and takes a new limit at
+ * once. */
 static void check_pids(void)
 {
-    const char *g = CG "/pids";
+    static const char *const files[] = {"pids.events", "pids.events.local"};
+    const char *g = CG "/pids", *in = CG "/pids/in";
+    int status, notify;
     pid_t pid;
-    int status;
 
     group(g);
+    check(put(CG "/pids/cgroup.subtree_control", "+pids\n") == 0, "pids for the group below");
+    group(in);
+    notify = inotify_init1(IN_NONBLOCK);
+    check(inotify_add_watch(notify, g, IN_MODIFY) == 1 &&
+              inotify_add_watch(notify, CG "/pids/pids.events", IN_MODIFY) == 2 &&
+              inotify_add_watch(notify, CG "/pids/pids.events.local", IN_MODIFY) == 3,
+          "watch the files of events");
     {
         char buf[16];
 
@@ -316,21 +358,27 @@ static void check_pids(void)
         check(strcmp(buf, "max\n") == 0, "pids.max starts at max");
     }
     check(put(CG "/pids/pids.max", "4\n") == 0, "set pids.max");
-    pid = start_in(g, pids_child, 0);
+    pid = start_in(in, pids_child, 0);
     status = reap(pid);
     check(WIFEXITED(status) && WEXITSTATUS(status) == 3, "three forks under a limit of four");
+    told_both(notify, files, 2);
+    close(notify);
     check(number(CG "/pids/pids.current", NULL) == 3, "the paused children count");
     check(number(CG "/pids/pids.events", "max ") >= 2, "the refusals count");
+    check(number(CG "/pids/pids.events.local", "max ") >= 2, "they count at the limit's group");
+    check(number(CG "/pids/in/pids.events", "max ") == 0 &&
+              number(CG "/pids/in/pids.events.local", "max ") == 0,
+          "they do not count at the group that forks");
     check(number(CG "/pids/pids.peak", NULL) == 4, "the peak is the limit");
     check(put(CG "/pids/pids.max", "6\n") == 0, "raise pids.max");
-    pid = start_in(g, pids_child, 0);
+    pid = start_in(in, pids_child, 0);
     status = reap(pid);
     check(WIFEXITED(status) && WEXITSTATUS(status) == 2, "two more forks under the new limit");
     check(put(CG "/pids/pids.max", "max\n") == 0, "lift pids.max");
     check(put(CG "/pids/cgroup.kill", "1\n") == 0, "kill the children");
     drain(g);
     check(number(CG "/pids/pids.current", NULL) == 0, "the count returns to 0");
-    check(rmdir(g) == 0, "remove the pids group");
+    check(rmdir(in) == 0 && rmdir(g) == 0, "remove the pids groups");
 }
 
 /** Fork once with the memory held, so that both share its pages; each says

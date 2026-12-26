@@ -15,6 +15,7 @@
 #include "../../mm/kheap.h"
 #include "../../mm/psi.h"
 #include "../../panic.h"
+#include "../controllers/controllers.h"
 #include "../mutex.h"
 #include "../proc_hooks.h"
 #include "../process.h"
@@ -38,7 +39,7 @@ static struct spinlock css_set_lock = SPINLOCK_INIT_NAMED("css_set_lock");
  * Written under `css_set_lock`. */
 static volatile uint32_t rename_seq;
 
-/* The groups whose cgroup.events changed since their watchers were told, each
+/* The groups whose events files changed since their watchers were told, each
  * with a reference, under `css_set_lock`; and those whose last reference went,
  * under `dead_lock`, under which nothing is taken. The hierarchy's thread
  * (`work_main`) reads both without a lock as a hint. */
@@ -207,21 +208,22 @@ static void dead_pass(void)
     }
 }
 
-void cgroup_events_mark(struct cgroup *group)
+void cgroup_events_mark(struct cgroup *group, unsigned int what)
 {
     if (!group->changed) {
         cgroup_get(group);
-        group->changed = 1;
         group->changed_next = changed_groups;
         changed_groups = group;
     }
+    group->changed |= what;
 }
 
-/** Tell the watchers of the groups noted so far, each kept by the reference
- * it was noted with. */
+/** Tell the watchers of the files noted so far, whose groups are each kept by
+ * the reference it was noted with. */
 static void events_flush(void)
 {
     struct cgroup *group;
+    unsigned int what = 0;
     uint32_t flags;
 
     for (;;) {
@@ -229,15 +231,17 @@ static void events_flush(void)
         group = changed_groups;
         if (group) {
             changed_groups = group->changed_next;
+            what = group->changed;
             group->changed = 0;
         }
         css_set_lock_give(flags);
         if (!group) {
             return;
         }
-        if (population_notify) {
+        if ((what & CGROUP_TELL_EVENTS) && population_notify) {
             population_notify(group);
         }
+        pids_events_told(group, what);
         cgroup_put(group);
     }
 }
@@ -638,7 +642,7 @@ static void population_add(struct cgroup *group, struct cgroup *stop, int n)
 
         group->populated += n;
         if ((old == 0) != (group->populated == 0)) {
-            cgroup_events_mark(group);
+            cgroup_events_mark(group, CGROUP_TELL_EVENTS);
         }
     }
 }
@@ -868,6 +872,7 @@ static int group_can_fork(struct process *parent, struct process *child, uint32_
     css_set_lock_give(flags);
     if (rc) {
         fork_over();
+        cgroup_events_tell();
     }
     return rc;
 }

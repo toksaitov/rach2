@@ -5,7 +5,6 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kstd.c
  * host-deps: rach2/sys/lib/kctypes.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/kirq_none.c
- * host-deps: tests/host/compat/devkick_none.c
  *
  * The rows: a console blank turns a backlight with a switch off by it,
  * its level kept, and gives one without a switch the level 0; one whose
@@ -14,7 +13,10 @@
  * and is not counted as darkening the screen; the unblank gives each its
  * level again, and the panic's unblank does too, through each driver's
  * `panic_on`, leaving a backlight whose driver has none, or that bl_power
- * turned off, as it is; and a driver's own change of the level runs under
+ * turned off, as it is; a number written to brightness is told to the watches
+ * of actual_brightness, one past the highest level too, and no other write is,
+ * as Linux's backlight_device_set_brightness tells it; and a driver's own
+ * change of the level runs under
  * the class's lock, which a write of the level waits for, and the class
  * takes the level it returns, or keeps its own for a negative return.
  *
@@ -84,6 +86,41 @@ void klog(int level, const char *subsystem, const char *format, ...)
 /** No driver to probe. */
 void intelbl_init(void)
 {}
+
+/** Nothing: no thread looks at the tables. */
+void sysfs_dev_kick(void)
+{}
+
+/* The words that a value of /sys changed, and the last one's file. */
+static int told, told_node, told_key, told_attr;
+
+/** Count the word, for no watch. */
+void sysfs_notify(int node, int key, int attr)
+{
+    told++;
+    told_node = node;
+    told_key = key;
+    told_attr = attr;
+}
+
+/** The writes of the backlight 1 that the watches of actual_brightness hear
+ * of. */
+static void row_told(void)
+{
+    told = 0;
+    CHECK(backlight_store(1, BACKLIGHT_BRIGHTNESS, "7", 1) == 0 && told == 1 &&
+              told_node == SYSFS_BACKLIGHT && told_key == 1 && told_attr == BACKLIGHT_ACTUAL,
+          "a level written is told of");
+    CHECK(backlight_store(1, BACKLIGHT_BRIGHTNESS, "7", 1) == 0 && told == 2,
+          "the same level written again is told of");
+    CHECK(backlight_store(1, BACKLIGHT_BRIGHTNESS, "101", 3) == -EINVAL && told == 3,
+          "a level past the highest is refused and told of");
+    CHECK(backlight_store(1, BACKLIGHT_BRIGHTNESS, "x", 1) == -EINVAL && told == 3,
+          "a text that is no number is told to nobody");
+    CHECK(backlight_store(1, BACKLIGHT_POWER, "4", 1) == 0 &&
+              backlight_store(1, BACKLIGHT_POWER, "0", 1) == 0 && told == 3,
+          "bl_power is told to nobody");
+}
 
 /** The three backlights through a blank, an unblank and a panic's
  * unblank. */
@@ -178,6 +215,7 @@ static void row_lit_only(void)
 int main(void)
 {
     row_blank();
+    row_told();
     row_lit_only();
     row_driver_change();
     if (failures == 0) {

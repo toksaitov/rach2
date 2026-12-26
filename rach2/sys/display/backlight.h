@@ -160,7 +160,9 @@ int backlight_show(int i, int attr, char *out, int cap);
  * `len` bytes at `text`, a number as Linux's kstrtoul reads it with base 0
  * (`k_strtoul`); the caller has checked that the writer is privileged.
  * brightness takes 0 to max_brightness, and bl_power BACKLIGHT_ON or
- * BACKLIGHT_OFF. Returns 0, -EINVAL for text that is no such value,
+ * BACKLIGHT_OFF. A number written to brightness is told to the watches of
+ * actual_brightness (`sysfs_notify`), even one past the highest level, as on
+ * Linux. No spinlock held. Returns 0, -EINVAL for text that is no such value,
  * -ERANGE for a number past an unsigned long, or -ENODEV for no such
  * backlight or a read-only attribute.
  */

@@ -86,7 +86,7 @@ static void refresh(struct cgroup *group, const struct process *gone)
 
     if (frozen != group->frozen) {
         group->frozen = frozen;
-        cgroup_events_mark(group);
+        cgroup_events_mark(group, CGROUP_TELL_EVENTS);
     }
 }
 

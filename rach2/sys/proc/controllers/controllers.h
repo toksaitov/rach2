@@ -41,6 +41,11 @@ int ctl_parse_max(const char *s, uint32_t len, uint64_t *out);
 /** Register the process controller (pids.c). */
 int pids_register(void);
 
+/** Tell the watches of those of the group's pids.events and pids.events.local
+ * that `what` names (CGROUP_TELL_*, tree.h) that they changed. In the
+ * hierarchy's thread, which holds the group. */
+void pids_events_told(struct cgroup *group, unsigned int what);
+
 /** Register the memory controller and its charges of frames (memory.c). */
 int memory_register(void);
 

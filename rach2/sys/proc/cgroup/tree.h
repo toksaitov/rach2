@@ -55,7 +55,7 @@ struct cgroup {
     volatile unsigned int refs;  /* The holders, the tree among them. */
     struct cgroup *dead_next;    /* The next group to free (`dead_lock`). */
     struct cgroup *changed_next; /* The next group whose events changed. */
-    int changed;                 /* It is on that list, which holds it. */
+    unsigned int changed;        /* Which (CGROUP_TELL_*); 0 off that list. */
     unsigned int threads;        /* Threads here, by `cgroup_counted`. */
     unsigned int populated;      /* Those here and below. */
     unsigned int subdirs;        /* Direct children. */
@@ -92,11 +92,16 @@ void cgroup_attach_unlock(void);
 uint32_t css_set_lock_take(void);
 void css_set_lock_give(uint32_t flags);
 
-/** Note that the group's cgroup.events changed, for `cgroup_events_tell`.
- * Under `css_set_lock`. */
-void cgroup_events_mark(struct cgroup *group);
+/* The files of a group whose change its watchers are told of. */
+#define CGROUP_TELL_EVENTS     1u /* cgroup.events */
+#define CGROUP_TELL_PIDS       2u /* pids.events */
+#define CGROUP_TELL_PIDS_LOCAL 4u /* pids.events.local */
 
-/** Have the hierarchy's thread tell the watchers of each group noted by
+/** Note that the files `what` of the group changed, for `cgroup_events_tell`.
+ * Under `css_set_lock`. */
+void cgroup_events_mark(struct cgroup *group, unsigned int what);
+
+/** Have the hierarchy's thread tell the watchers of each file noted by
  * `cgroup_events_mark`, as Linux leaves it to kernfs_notify's work. The caller
  * holds no spinlock. */
 void cgroup_events_tell(void);

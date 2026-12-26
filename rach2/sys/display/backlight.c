@@ -5,6 +5,7 @@
 
 #include "backlight.h"
 
+#include "../fs/synthfs.h"
 #include "../fs/sysfs_dev.h"
 #include "../klog.h"
 #include "../lib/kdef.h"
@@ -293,8 +294,12 @@ int backlight_store(int i, int attr, const char *text, int len)
     if (rc != 0) {
         return rc;
     }
-    if (attr == BACKLIGHT_BRIGHTNESS ? n > (unsigned long)b->max
-                                     : n != BACKLIGHT_ON && n != BACKLIGHT_OFF) {
+    if (attr == BACKLIGHT_BRIGHTNESS && n > (unsigned long)b->max) {
+        /* backlight_device_set_brightness tells of a refused level too. */
+        sysfs_notify(SYSFS_BACKLIGHT, i, BACKLIGHT_ACTUAL);
+        return -EINVAL;
+    }
+    if (attr == BACKLIGHT_POWER && n != BACKLIGHT_ON && n != BACKLIGHT_OFF) {
         return -EINVAL;
     }
     v = (int)n;
@@ -309,5 +314,8 @@ int backlight_store(int i, int attr, const char *text, int len)
     spin_unlock_irqrestore(&lock, flags);
     klog(KLOG_DEBUG, "backlight", "%s: %s %d by a write", b->name,
          attr == BACKLIGHT_BRIGHTNESS ? "level" : "bl_power", v);
+    if (attr == BACKLIGHT_BRIGHTNESS) {
+        sysfs_notify(SYSFS_BACKLIGHT, i, BACKLIGHT_ACTUAL);
+    }
     return 0;
 }

@@ -6,10 +6,13 @@
 #include "sysfs_dev.h"
 
 #include "devfs.h"
+#include "procfs.h"
 #include "synthfs.h"
 #include "sysfs.h"
+#include "vfs.h"
 #include "../arch/arch.h"
 #include "../display/backlight.h"
+#include "../io/inotify.h"
 #include "../klog.h"
 #include "../lib/kerrno.h"
 #include "../lib/kirq.h"
@@ -917,4 +920,33 @@ void sysfs_dev_start(void)
     sched_make_ready(p);
     kirq_restore(flags);
     klog(KLOG_DEBUG, "sysfs", "kueventd: pid %d", (int)p->pid);
+}
+
+/* A file of /sys whose value changed. */
+struct told {
+    int node, key, attr;
+};
+
+/** Tell the watches on one mount of sysfs of the file `arg`. */
+static void told_on(struct vfs_mount *mnt, void *arg)
+{
+    const struct told *t = arg;
+
+    if (inotify_mount_watched(mnt)) {
+        inotify_child(mnt, sysfs_ino(t->node, t->key, 0), sysfs_attr(t->node, t->attr), IN_MODIFY,
+                      0);
+        inotify_file(mnt, sysfs_ino(t->node, t->key, 1 + t->attr), IN_MODIFY);
+    }
+}
+
+void sysfs_notify(int node, int key, int attr)
+{
+    struct told t;
+
+    if (inotify_watches != 0) {
+        t.node = node;
+        t.key = key;
+        t.attr = attr;
+        vfs_type_visit(&vfs_sysfs_type, told_on, &t);
+    }
 }

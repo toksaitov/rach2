@@ -32,6 +32,13 @@ nothing on the screen.
 .It Pa actual_brightness
 The level the hardware has: the level set, or, while the backlight is off,
 0 on a backlight that has no switch of its own.
+An
+.Xr inotify_init 2
+watch of it hears
+.Dv IN_MODIFY
+when a level is written to
+.Pa brightness ,
+as on Linux.
 .It Pa bl_power
 0 while root leaves the backlight on and 4 once root turns it off, as
 Linux's

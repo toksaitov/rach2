@@ -657,18 +657,46 @@ static int cg2_option(const char *key, const char *value)
 static const struct vfs_type cg2_type = {"cgroup2", cg2_mount, &cg2_ops,        1,          0,
                                          0,         0,         VFS_DIRECT_NONE, cg2_option, 0};
 
-/** Tell the watchers of the inode `*ino` on one mount that it changed. */
-static void ino_changed(struct vfs_mount *mnt, void *ino)
+/* A file of a group whose text changed: the inodes of the group's directory and
+ * of the file, and the file's name. */
+struct changed_file {
+    uint64_t dir, ino;
+    const char *name;
+};
+
+/** Tell the watches on one mount of the file `arg` that it changed, those of
+ * its directory first, as Linux's kernfs_notify_workfn does. */
+static void changed_on(struct vfs_mount *mnt, void *arg)
 {
-    inotify_file(mnt, *(const uint64_t *)ino, IN_MODIFY);
+    const struct changed_file *f = arg;
+
+    if (inotify_mount_watched(mnt)) {
+        inotify_child(mnt, f->dir, f->name, IN_MODIFY, 0);
+        inotify_file(mnt, f->ino, IN_MODIFY);
+    }
 }
 
-/** Notify on each independently mounted view of the changed events inode. */
+/** Tell the watches on each independently mounted view that `file` of the
+ * group changed, when the group has it. */
+static void file_changed(struct cgroup *group, unsigned int file)
+{
+    struct changed_file f;
+
+    if (inotify_watches == 0) {
+        return;
+    }
+    f.dir = node_ino(group, CG2_DIR);
+    f.ino = node_ino(group, file);
+    f.name = file_name(group, file);
+    if (f.name) {
+        vfs_type_visit(&cg2_type, changed_on, &f);
+    }
+}
+
+/** Tell of a change of the group's cgroup.events. */
 static void population_changed(struct cgroup *group)
 {
-    uint64_t ino = node_ino(group, CG2_EVENTS);
-
-    vfs_type_visit(&cg2_type, ino_changed, &ino);
+    file_changed(group, CG2_EVENTS);
 }
 
 /** `cgroup_clone_into` under `cgroup_mutex`. */
@@ -718,7 +746,6 @@ int cgroup_clone_into(struct process *child, int fd)
 void cgroup2_file_changed(struct cgroup *group, const struct cgroup_file *file)
 {
     const struct cgroup_controller *c;
-    uint64_t ino;
     unsigned int i;
 
     for (i = 0; controller_file(i, &c); i++) {
@@ -726,11 +753,9 @@ void cgroup2_file_changed(struct cgroup *group, const struct cgroup_file *file)
             break;
         }
     }
-    if (!controller_file(i, &c) || group->removed) {
-        return;
+    if (controller_file(i, &c) && !group->removed) {
+        file_changed(group, CG2_CONTROLLER_FILE + i);
     }
-    ino = node_ino(group, CG2_CONTROLLER_FILE + i);
-    vfs_type_visit(&cg2_type, ino_changed, &ino);
 }
 
 int cgroup2_fd_group(int fd, struct cgroup **out)

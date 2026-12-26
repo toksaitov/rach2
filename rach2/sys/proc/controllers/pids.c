@@ -6,6 +6,8 @@
 
 #include "controllers.h"
 
+#include "../../fs/cgroup2/cgroup2.h"
+#include "../../io/inotify.h"
 #include "../../lib/kerrno.h"
 #include "../cgroup/tree.h"
 #include "../process.h"
@@ -17,7 +19,7 @@ struct pids_state {
     uint64_t peak;   /* the most `count` has been */
     uint64_t max;    /* the limit, CTL_MAX for none */
     uint64_t events; /* forks refused for this group's limit or one below */
-    uint64_t local;  /* forks in this group refused for any limit */
+    uint64_t local;  /* forks refused for this group's limit alone */
 };
 
 static const struct cgroup_controller pids_controller;
@@ -79,10 +81,20 @@ static int pids_online(struct cgroup *group, void *state)
     return 0;
 }
 
+/** Count one more in `*events`, the figure of the file `what` of the group,
+ * and note it for the file's watches, if there are any. */
+static void count_event(struct cgroup *group, uint64_t *events, unsigned int what)
+{
+    ++*events;
+    if (inotify_watches != 0) {
+        cgroup_events_mark(group, what);
+    }
+}
+
 /** Admit a new thread unless it would take a group past its limit, as
- * Linux's pids_try_charge: EAGAIN, counted in pids.events of the group
- * whose limit it met and of those above it, and in pids.events.local of
- * the forking group. */
+ * Linux's pids_try_charge: EAGAIN, counted in pids.events.local of the group
+ * whose limit it met, and in pids.events of that group and of those above it,
+ * as Linux's pids_event counts it on the unified hierarchy. */
 static int pids_can_fork(struct cgroup *group, struct process *child)
 {
     struct cgroup *g;
@@ -96,9 +108,9 @@ static int pids_can_fork(struct cgroup *group, struct process *child)
         }
     }
     if (g) {
-        pids_of(group)->local++;
+        count_event(g, &pids_of(g)->local, CGROUP_TELL_PIDS_LOCAL);
         for (; cgroup_parent(g); g = cgroup_parent(g)) {
-            pids_of(g)->events++;
+            count_event(g, &pids_of(g)->events, CGROUP_TELL_PIDS);
         }
         return -EAGAIN;
     }
@@ -210,11 +222,25 @@ static int32_t local_read(struct cgroup *group, void *state, void *buf, uint32_t
     return (int32_t)t.used;
 }
 
+/* Where `pids_files` has the files of events. */
+#define FILE_EVENTS 1
+#define FILE_LOCAL  2
+
 static const struct cgroup_file pids_files[] = {
     {"pids.current", 0444, current_read, NULL},    {"pids.events", 0444, events_read, NULL},
     {"pids.events.local", 0444, local_read, NULL}, {"pids.max", 0644, max_read, max_write},
     {"pids.peak", 0444, peak_read, NULL},
 };
+
+void pids_events_told(struct cgroup *group, unsigned int what)
+{
+    if (what & CGROUP_TELL_PIDS) {
+        cgroup2_file_changed(group, &pids_files[FILE_EVENTS]);
+    }
+    if (what & CGROUP_TELL_PIDS_LOCAL) {
+        cgroup2_file_changed(group, &pids_files[FILE_LOCAL]);
+    }
+}
 
 static const struct cgroup_controller pids_controller = {"pids",
                                                          pids_files,
