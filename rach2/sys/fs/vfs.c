@@ -11507,11 +11507,13 @@ int vfs_pts_peer(struct vfs_mount *mnt, int number, struct vfs_ref *out, char **
     len = (uint32_t)k_strlen(place);
     len -= len > 0 && place[len - 1] == '/';
     *path = kmalloc(len + 1 + (uint32_t)k_strlen(digits) + 1);
-    if (*path) {
-        k_memcpy(*path, place, len);
-        (*path)[len] = '/';
-        k_memcpy(*path + len + 1, digits, (uint32_t)k_strlen(digits) + 1);
+    if (!*path) {
+        vfs_ref_release(out);
+        return -ENOMEM;
     }
+    k_memcpy(*path, place, len);
+    (*path)[len] = '/';
+    k_memcpy(*path + len + 1, digits, (uint32_t)k_strlen(digits) + 1);
     return 0;
 }
 

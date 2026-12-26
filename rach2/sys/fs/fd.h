@@ -803,10 +803,10 @@ void fd_ofd_ref(struct open_file *ofd);
 
 /** Record in `ofd`, in place of what it had, the path "/" and the `len` bytes
  * at `name`, below that of the description `below` unless that is NULL. No
- * path is left when the heap has no room, or `below` has none or is
- * OPEN_TEXT_DEPTH deep. No other thread may use `ofd` yet. */
-void fd_opened_set(struct open_file *ofd, const struct open_file *below, const char *name,
-                   uint32_t len);
+ * path is left when `below` has none or is OPEN_TEXT_DEPTH deep, or for
+ * -ENOMEM; else 0. No other thread may use `ofd` yet. */
+int fd_opened_set(struct open_file *ofd, const struct open_file *below, const char *name,
+                  uint32_t len);
 
 /** Leave `ofd` with no path recorded. */
 void fd_opened_drop(struct open_file *ofd);

@@ -3532,14 +3532,14 @@ static uint32_t path_object_link(char *path, struct vpath *vp)
  * description or a working directory records then names the object, and not
  * a descriptor of the process that walked it, which may be closed or reused.
  * A link whose text is no absolute path, a process gone, and a result too
- * long for the page leave the rest of `path` as it is.
+ * long for the page leave the rest of `path` as it is. 0, or -ENOMEM.
  */
-static void path_expand_links(char *path)
+static int32_t path_expand_links(char *path)
 {
     struct vpath vp;
     char *text = NULL;
     uint32_t at;
-    int n, links;
+    int n = 0, links;
 
     for (links = 0; links < VFS_LINK_MAX; links++) {
         const fd_table_t *fds;
@@ -3551,7 +3551,7 @@ static void path_expand_links(char *path)
             break;
         }
         if (!text && !(text = path_buf_get())) {
-            break;
+            return -ENOMEM;
         }
         pid = procfs_resolve_id(&vp);
         p = pid < 0 ? NULL : get_process_ref((uint32_t)pid);
@@ -3566,7 +3566,8 @@ static void path_expand_links(char *path)
                 fds == current_proc->fds ? fd_get(current_proc->fds, vp.procfd) : NULL;
 
             if (own && (own->type == FD_TYPE_DIR || own->type == FD_TYPE_SYNTH_DIR)) {
-                n = fd_dir_path(own, text, VFS_PATH_MAX, NULL) == 0 ? (int)k_strlen(text) : -1;
+                n = fd_dir_path(own, text, VFS_PATH_MAX, NULL);
+                n = n == 0 ? (int)k_strlen(text) : n;
             } else {
                 n = procfs_readlink_fd(pid, vp.procfd, text, VFS_PATH_MAX);
             }
@@ -3581,6 +3582,7 @@ static void path_expand_links(char *path)
         collapse_dots(path);
     }
     path_buf_put(text);
+    return n == -ENOMEM ? n : 0;
 }
 
 /**
@@ -3588,17 +3590,26 @@ static void path_expand_links(char *path)
  * stripped, records: with the links of /proc it went through replaced by the
  * paths of their objects (`path_expand_links`) and without the last "." that
  * `path_put_dot` put back. Its `*lenp` bytes are in `name`, or in a path page
- * left in `*page`, which the caller gives back, NULL for none.
+ * left in `*page`, which the caller gives back, NULL for none. NULL without
+ * memory.
  */
 static const char *recorded_text(const char *name, uint32_t *lenp, char **page)
 {
     char *full = NULL;
     uint32_t len = (uint32_t)k_strlen(name);
 
-    if (name_has_objects(name) && len + 2 <= VFS_PATH_MAX && (full = path_buf_get()) != NULL) {
+    *page = NULL;
+    if (name_has_objects(name) && len + 2 <= VFS_PATH_MAX) {
+        full = path_buf_get();
+        if (!full) {
+            return NULL;
+        }
         full[0] = '/';
         k_memcpy(full + 1, name, len + 1);
-        path_expand_links(full);
+        if (path_expand_links(full) != 0) {
+            path_buf_put(full);
+            return NULL;
+        }
         name = full + 1;
         len = (uint32_t)k_strlen(name);
     }
@@ -3621,7 +3632,11 @@ static void ofd_record_path(struct open_file *ofd, const char *name)
     uint32_t len;
     const char *text = recorded_text(name, &len, &page);
 
-    fd_opened_set(ofd, NULL, text, len);
+    if (text) {
+        (void)fd_opened_set(ofd, NULL, text, len);
+    } else {
+        fd_opened_drop(ofd);
+    }
     path_buf_put(page);
 }
 
@@ -3684,18 +3699,25 @@ static void synth_mount_record(int fd, const struct vfs_ref *ref, const struct v
     ofd->synth_mnt = root.mnt;
 }
 
+static int32_t close_fd(int fd);
+
 /** Give the description of `fd`, a directory that a followed /proc/PID/fd
  * link opened anew, the name `path` of the descriptor it reopens, as Linux's
- * reopen keeps the source's mount and dentry. A NULL `path`, or no room in
- * the heap, leaves the path the directory's kind gives. */
-static void synth_dir_name(int fd, const char *path)
+ * reopen keeps the source's mount and dentry. A NULL `path` leaves the path
+ * the directory's kind gives. `fd`, which may be an open's error, or -ENOMEM
+ * with the descriptor closed. */
+static int32_t synth_dir_name(int32_t fd, const char *path)
 {
     fd_entry_t *e = fd >= 0 ? fd_slot(current_proc->fds, fd) : NULL;
 
     if (!e || e->type != FD_TYPE_SYNTH_DIR || !e->ofd || !path) {
-        return;
+        return fd;
     }
-    fd_opened_set(e->ofd, NULL, path + 1, (uint32_t)k_strlen(path + 1));
+    if (fd_opened_set(e->ofd, NULL, path + 1, (uint32_t)k_strlen(path + 1)) != 0) {
+        (void)close_fd(fd);
+        return -ENOMEM;
+    }
+    return fd;
 }
 
 /**
@@ -3726,24 +3748,30 @@ static void synth_dir_name(int fd, const char *path)
  * reopen keeps the source's mount and dentry, and an O_PATH open shares the
  * source's description, whose name is the source's too. runc compares the
  * two names when it opens a mount point again after a mount.
+ *
+ * Returns `fd`, which may be the open's error, or -ENOMEM with the descriptor
+ * closed, so that the open waits for reclaim and runs again.
  */
-static void synth_path_record(int fd, const struct vpath *vp, int flags, int permanent,
-                              const char *name)
+static int32_t synth_path_record(int32_t fd, const struct vpath *vp, int flags, int permanent,
+                                 const char *name)
 {
     fd_entry_t *e = fd >= 0 ? fd_slot(current_proc->fds, fd) : NULL;
     char *root = NULL, *page;
     const char *text;
     uint32_t len, rl;
-    int made = 1;
+    int made = 1, rc = 0;
 
     if (!e || !e->ofd || synth_follows_link(vp, flags) ||
         (e->type != FD_TYPE_SYNTH_PATH && (permanent || e->type != FD_TYPE_SYNTH_DIR))) {
-        return;
+        return fd;
     }
     text = recorded_text(name[0] == '/' ? name + 1 : name, &len, &page);
-    if (name[0] != '/' && current_proc->fs->root_mnt) {
+    if (!text) {
+        rc = -ENOMEM;
+    } else if (name[0] != '/' && current_proc->fs->root_mnt) {
         root = path_buf_get();
-        made = root && procfs_root_path(root) == 0;
+        rc = root ? procfs_root_path(root) : -ENOMEM;
+        made = rc == 0;
         rl = made ? (uint32_t)k_strlen(root) : 0;
         if (rl > 1) {
             made = rl + (len > 0 ? len + 1 : 0) < VFS_PATH_MAX;
@@ -3758,13 +3786,18 @@ static void synth_path_record(int fd, const struct vpath *vp, int flags, int per
             len = rl - 1;
         }
     }
-    if (made) {
-        fd_opened_set(e->ofd, NULL, text, len);
+    if (rc != -ENOMEM && made) {
+        rc = fd_opened_set(e->ofd, NULL, text, len);
     } else {
         fd_opened_drop(e->ofd);
     }
     path_buf_put(root);
     path_buf_put(page);
+    if (rc == -ENOMEM) {
+        (void)close_fd(fd);
+        return rc;
+    }
+    return fd;
 }
 
 /* The file open_by_handle_at must open: the file system's base mount, which
@@ -4339,8 +4372,7 @@ static int32_t proc_fd_open_from(fd_entry_t *src, int flags)
             const struct vpath *dir = vfs_synth_vpath(ref.mnt, ref.node);
             rc = synth_open_dir(dir, flags, own);
             synth_mount_record(rc, &ref, dir, flags);
-            synth_dir_name(rc, fd_opened_whole(src->ofd));
-            return rc;
+            return synth_dir_name(rc, fd_opened_whole(src->ofd));
         }
     }
     if (src->type == FD_TYPE_DEVICE && src->dev) {
@@ -5949,8 +5981,7 @@ static int open_found(struct vfs_ref *ref, const struct vfs_stat *dir, int flags
         rc = rc == 0 ? open_synth_node(ref, &vpc, flags) : rc;
         synth_mount_record(rc, ref, &vpc, flags);
         vfs_ref_release(ref);
-        synth_path_record(rc, &vpc, flags, permanent, name);
-        return rc;
+        return synth_path_record(rc, &vpc, flags, permanent, name);
     }
     rc = (flags & (O_CREAT | O_EXCL)) == O_CREAT ? may_create_in_sticky(ref, dir->mode, dir->uid)
                                                  : 0;
@@ -7257,7 +7288,7 @@ static int32_t open_name_unlocked(struct open_file *ofd, const struct vfs_mount 
         if (!mnt->type->ops->path) {
             return CALL_LOCKED;
         }
-        fd_opened_set(ofd, up->below, up->walk, (uint32_t)k_strlen(up->walk));
+        (void)fd_opened_set(ofd, up->below, up->walk, (uint32_t)k_strlen(up->walk));
         return 0;
     }
     rc = unlocked_path_text(path, up);
@@ -7290,7 +7321,7 @@ static int32_t open_cached_table(struct vfs_ref *ref, char *path, int flags, str
     current_proc->walk_consume = NULL;
     synth_mount_record(rc, ref, &vp, flags);
     vfs_cached_release(ref);
-    synth_path_record(rc, &vp, flags, permanent, name);
+    rc = synth_path_record(rc, &vp, flags, permanent, name);
     if (rc >= 0) {
         open_done(rc, name, flags);
     }
@@ -7641,8 +7672,6 @@ static int32_t open_new_unlocked(int dirfd, char *raw, int flags, uint32_t mode,
     }
     return rc;
 }
-
-static int32_t close_fd(int fd);
 
 /** `below_stands` of the answer `fd` of an open, a descriptor or an error, with
  * the descriptor closed when it does not stand. A file that the path reached by
@@ -13488,8 +13517,7 @@ static int32_t synth_path_install(struct vfs_ref *ref, const struct vpath *vp, c
 
     synth_mount_record(rc, ref, &vpc, flags);
     vfs_ref_release(ref);
-    synth_path_record(rc, &vpc, flags, permanent, name);
-    return rc;
+    return synth_path_record(rc, &vpc, flags, permanent, name);
 }
 
 int32_t mount_open_root(struct vfs_mount *m, int flags)

@@ -763,14 +763,16 @@ static void opened_put(struct open_text *t)
     }
 }
 
-void fd_opened_set(struct open_file *ofd, const struct open_file *below, const char *name,
-                   uint32_t len)
+int fd_opened_set(struct open_file *ofd, const struct open_file *below, const char *name,
+                  uint32_t len)
 {
     struct open_text *base = below ? below->opened : NULL;
     struct open_text *t = NULL;
+    int rc = 0;
 
     if (!below || (base && base->depth < OPEN_TEXT_DEPTH)) {
         t = kmalloc(sizeof(*t) + len + 1);
+        rc = t ? 0 : -ENOMEM;
     }
     if (t) {
         t->refs = 1;
@@ -787,6 +789,7 @@ void fd_opened_set(struct open_file *ofd, const struct open_file *below, const c
     opened_put(ofd->opened);
     k_barrier(); /* another thread may read the name of the descriptor */
     ofd->opened = t;
+    return rc;
 }
 
 void fd_opened_drop(struct open_file *ofd)

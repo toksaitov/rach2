@@ -1167,17 +1167,21 @@ static int pty_open_ask(const struct pts_ask *ask, int flags);
  * through (`vfs_pts_peer`), as Linux's peer has the master's mount, so that
  * /proc/PID/fd/N leads a bind to it: runc binds the peer over a container's
  * /dev/console so. A master that names no devpts gives a slave that names
- * no node. The descriptor or a negative errno.
+ * no node. The descriptor or a negative errno, -ENOMEM with nothing opened.
  */
 static int32_t pty_open_peer(const fd_entry_t *m, struct pty *p, int flags)
 {
     struct pts_ask ask;
     struct vfs_ref node;
     char *path = NULL;
-    int named = m->ofd && m->ofd->synth_mnt &&
-                vfs_pts_peer(m->ofd->synth_mnt, PTS_NUMBER(p->index), &node, &path) == 0;
-    int32_t fd;
+    int32_t fd = m->ofd && m->ofd->synth_mnt
+                     ? vfs_pts_peer(m->ofd->synth_mnt, PTS_NUMBER(p->index), &node, &path)
+                     : -ENOENT;
+    int named = fd == 0;
 
+    if (fd == -ENOMEM) {
+        return fd;
+    }
     k_memset(&ask, 0, sizeof(ask));
     ask.held = p;
     ask.node = named ? &node : NULL;
@@ -1845,6 +1849,12 @@ static int pty_open_ask(const struct pts_ask *ask, int flags)
     if (fd == 0) {
         fd = fd_alloc(current_proc->fds);
     }
+    if (fd >= 0 && node && ask->path &&
+        fd_opened_set(fd_slot(current_proc->fds, fd)->ofd, NULL, ask->path + 1,
+                      (uint32_t)k_strlen(ask->path + 1)) != 0) {
+        fd_free(current_proc->fds, fd);
+        fd = -ENOMEM;
+    }
     rc = pts_open_end(p, fd, flags, fd < 0 || vfs_consume_still());
     if (rc != 0) {
         if (fd >= 0) {
@@ -1874,9 +1884,6 @@ static int pty_open_ask(const struct pts_ask *ask, int flags)
         vfs_desc_open(node->mnt);
         e->ofd->synth_mnt = node->mnt;
         e->ofd->synth_node = node->node;
-        if (ask->path) {
-            fd_opened_set(e->ofd, NULL, ask->path + 1, (uint32_t)k_strlen(ask->path + 1));
-        }
     }
     fd_install(current_proc->fds, fd);
     return fd;
