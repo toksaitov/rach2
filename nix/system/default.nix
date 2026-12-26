@@ -39,6 +39,7 @@ let
       ../../man/man1/opencode.1
       ../../man/man1/prism-appimage.1
       ../../man/man1/prismlauncher.1
+      ../../man/man1/rach2-disk-notice.1
       ../../man/man1/rach2-game.1
       ../../man/man1/rach2-labwc-settings.1
       ../../man/man1/rach2-language.1

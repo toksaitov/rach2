@@ -105,15 +105,15 @@
     },
     {
       "case_id": "host.installed-desktop.full",
-      "behavior": "a text saved over its file on a full volume leaves the file as it was, and is written once there is room",
-      "units": ["nix/desktop", "nix-init", "tests/system/installed-desktop/check.py"],
+      "behavior": "the session shows a notice of a full volume until there is room, and a text saved over its file there leaves the file as it was, and is written once there is room",
+      "units": ["nix/desktop", "nix/desktop/disk-notice", "nix-init", "tests/system/installed-desktop/check.py"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["installed-desktop", "full"], "inputs": {}, "repetitions": 1, "seed": null},
       "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3", "ssh"], "features": {}},
       "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, whose directory it keeps after a failure"},
       "assertions": [
-        {"assertion_id": "passed", "checks": "Mousepad says that the save failed; the file then has its old text, with nothing beside it but the file that fills the volume; and after that one's removal the same save writes the new text", "source": "program"}
+        {"assertion_id": "passed", "checks": "the session runs rach2-disk-notice; one started for the full volume takes its place and shows a notice, which goes when the file that fills the volume is moved away and comes again with it; Mousepad says that the save failed; the file then has its old text, with nothing beside it but the file that fills the volume; and after that one's removal the same save writes the new text", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},

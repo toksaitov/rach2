@@ -1,0 +1,75 @@
+.Dd December 26, 2026
+.Dt RACH2-DISK-NOTICE 1
+.Os
+.Sh NAME
+.Nm rach2-disk-notice
+.Nd say on the desktop that the disk is almost full
+.Sh SYNOPSIS
+.Nm
+.Op Ar DIRECTORY
+.Sh DESCRIPTION
+.Nm
+belongs to the NixOS system, where every session of Xfce, at the machine
+and over the remote desktop, starts it.
+It looks every 10 seconds at the room left on the volume that holds
+.Ar DIRECTORY ,
+.Pa /data
+by default, where the homes, the installed programs and the system's image
+are, and has the desktop show a notice before a program fails to save a
+file:
+.Bl -tag -width Ds
+.It The disk is almost full
+A twentieth of the volume or less is free, and 1 GiB or less.
+.It The disk is full
+One part in 320 of the volume or less is free, and 64 MiB or less.
+This notice takes the place of the first.
+.El
+.Pp
+The free room is what an ordinary user can fill, as
+.Xr df 1
+shows it under
+.Sq Available .
+A notice stays until it is closed, and each comes once.
+When twice the room of its bound is free again,
+.Nm
+takes the notice back, and a volume that fills once more brings a new one.
+The words are in English, Russian or Kyrgyz, by the language of the
+session.
+.Pp
+A session has one watch: a second one that is started takes the place of the
+first, whose notice goes.
+.Pp
+Started with no
+.Ar DIRECTORY
+in the trial of a system, whose kernel line has
+.Ql rach2.slot=trialroot ,
+it shows nothing and exits.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /etc/xdg/autostart/rach2-disk-notice.desktop
+the entry by which a session starts it
+.El
+.Sh EXIT STATUS
+.Nm
+runs until its session ends.
+It exits 0 when another watch takes its place and in a trial, 1 when the
+volume or the session's bus cannot be reached, and 2 after a wrong command
+line.
+.Sh EXAMPLES
+Watch the volume of a USB disk in place of
+.Pa /data
+until the session ends:
+.Dl rach2-disk-notice /run/media/desktop/USB
+.Sh DIAGNOSTICS
+.Bl -diag
+.It rach2-disk-notice: DIRECTORY: N of N bytes left
+A notice was shown.
+.It rach2-disk-notice: Notify: REASON
+The notification service did not take the notice, which is tried again at the
+next look.
+.It rach2-disk-notice: a trial of a system shows no notice
+.El
+.Sh SEE ALSO
+.Xr df 1 ,
+.Xr rach2-profile 1 ,
+.Xr statfs 2
