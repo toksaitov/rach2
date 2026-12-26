@@ -60,6 +60,7 @@ musl/keygennoent noentropy
 musl/smpmusl smp
 musl/punchmusl punch
 musl/pagecachemusl large
+musl/mapbigmusl large
 musl/clockloadmusl clock
 musl/textbusymusl textbusy
 musl/bindholdmusl textbusy
