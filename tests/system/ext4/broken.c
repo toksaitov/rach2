@@ -153,6 +153,22 @@ static void go_on(void)
         require(make_kept(), "a file after the loss");
 }
 
+/** Write the bytes of file `id` under the name LOST once more, now that the
+ * disk takes them, sync it and tell the host of the file. */
+static void lost_again(unsigned id)
+{
+    static char buf[MOST];
+    struct stat st;
+    int fd = open(LOST, O_RDWR);
+
+    require(fd >= 0 && fstat(fd, &st) == 0, LOST);
+    records(buf, id, 1, 0, (long)st.st_size);
+    require(pwrite(fd, buf, (size_t)st.st_size, 0) == st.st_size && fsync(fd) == 0,
+            "the lost bytes, written again");
+    say("ext2cut: synced f %s %ld %08lx\n", LOST, (long)st.st_size, sum_of(fd, (long)st.st_size));
+    require(close(fd) == 0 && zeros_of(LOST, id, 1) == 0, LOST);
+}
+
 /** The first file of a volume, `cut.first=` of them, each synced. */
 void first_load(void)
 {
@@ -205,7 +221,8 @@ static void refused(void)
  *
  * With `data` for PLACE the file alone loses what the disk refused. Changes go
  * on, a file that is written before each of the others and never synced has its
- * last bytes in the next mount, and the one that lost some has zeros for them.
+ * last bytes in the next mount, and the one that lost some has zeros for them
+ * until they are written again.
  */
 void broken_load(void)
 {
@@ -256,6 +273,7 @@ void broken_load(void)
         if (zeros == 0)
             fail("void: the file that lost bytes has all");
         say("ext2cut: did lose %ld\n", zeros);
+        lost_again(lost);
     }
     /* The refused file's name may be there. */
     had++;

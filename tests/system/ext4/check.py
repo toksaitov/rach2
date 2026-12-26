@@ -486,7 +486,8 @@ def run_fails(name, work, how):
             "flush" not in behind[behind.index("head") if "head" in behind else len(behind):]:
         raise Failed("the error was not noted in the journal and flushed")
     # The last file is one made after the failure, when the disk works again.
-    before = list(files.items())[:None if kind == "gone" else -1]
+    # The one before it had lost data, which was written once more.
+    before = list(files.items())[:{"gone": None, "data": -2}.get(kind, -1)]
     found_by_linux(work, how, fs, after, dict(before))
     if kind == "gone":
         ext2cut.run([volume.E2FSCK, "-y", "-E", "journal_only", path])
