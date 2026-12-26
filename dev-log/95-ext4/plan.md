@@ -92,7 +92,7 @@ So the sign that a volume needs recovery is `needs_recovery` and no longer the v
 
 #### Errors
 
-* **What aborts:** a failed write or flush in the journal, of a file's ordered data, in a checkpoint, or in a replay. Linux goes on after a failed data write unless told otherwise; we do not, since the commit would name a block with another file's old bytes.
+* **What aborts:** a failed write or flush in the journal, in a checkpoint, or in a replay. A failed write of a file's data was among them until #7207, since the commit would name a block with another file's old bytes. Now the file alone loses the bytes, as on Linux, and the log's copy does not name the block as written ([refused-data.md](refused-data.md)).
 * **After an abort** nothing is written in place, not by calls under way either: today's `ext2_writes` stays true on a stopped mount (`ext2.c:3866`), so a journaled mount gets its own answer. The tail is not moved past what a checkpoint failed to write.
 * **Everybody who waits wakes with the error,** and `fsync`, `syncfs` and the mount upon a loop device get it.
 * **Marking an error waits for nothing.** `ext2_mark_error` writes the superblock and waits for it today. Inside a handle that would be a wait for the handle's own commit, so a journaled mount notes the error in the journal's superblock and in memory.
