@@ -297,6 +297,8 @@ For [the next window](#the-next-window) (#7202), whose figures stand there:
 | `mapbigmusl` and `wsetmusl`, both architectures, `e2fsck` after each | a533680600 | pass, no page wrong or old |
 | the LENOVO's settings with 1 GiB of swap, and with 32 MB beside programs that fit, both architectures, 1 and 4 processors | a533680600 | nothing ended in 8 guests |
 
+daba97caa6, a533680600 and 831f2945f2 are f495ed33ef, cfcdf57c5b and 16faade339 after the rebase.
+
 ## What is left to run
 
 1. **Races in guests:** faults of a file's pages against `write`, `ftruncate`, `fallocate`, `msync` and reclaim on the same pages, with the disk held back, on ext2, ext4 and an overlay's upper file, each page checked for bytes that are old or not the file's. Then `ext2cut`'s mapped load. So far these races are forced in the host test alone.
