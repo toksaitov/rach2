@@ -11304,14 +11304,18 @@ static int32_t chdir_mounted(const struct vfs_ref *ref, char *path, int via_fd)
     if (via_fd) {
         return cwd_enter_fd(ref, path);
     }
-    path_expand_links(path);
+    rc = path_expand_links(path);
+    named = path_buf_get();
+    if (rc != 0 || !named) {
+        path_buf_put(named);
+        return -ENOMEM;
+    }
     collapse_dots(path);
-    named = ref->mnt->type->ops->path ? path_buf_get() : NULL;
-    if (named && vfs_node_path(ref->mnt, ref->node, named, VFS_PATH_MAX) == 0 &&
-        path_in_root(named) == 0) {
-        rc = cwd_enter(named, ref->mnt, ref->node);
-    } else {
-        rc = cwd_enter(path, ref->mnt, ref->node);
+    rc = ref->mnt->type->ops->path ? vfs_node_path(ref->mnt, ref->node, named, VFS_PATH_MAX)
+                                   : -ENOENT;
+    rc = rc == 0 ? path_in_root(named) : rc;
+    if (rc != -ENOMEM) {
+        rc = cwd_enter(rc == 0 ? named : path, ref->mnt, ref->node);
     }
     path_buf_put(named);
     return rc;
