@@ -585,6 +585,75 @@ static void lost_stop(const struct shape *s, const uint8_t *made)
     }
 }
 
+/* A cache block of the volume past what the row below needs, and the two inodes
+ * that share it. */
+#define HALVES_BLOCK 900
+#define HALVES_ONE   101
+#define HALVES_OTHER 102
+
+/** The `refusal` and `names` of the row below, whose block names nothing. */
+static int halves_refused(void *arg)
+{
+    (void)arg;
+    return 1;
+}
+
+static int halves_names(void *arg, uint64_t blk, int level, uint8_t *data)
+{
+    (void)arg;
+    (void)blk;
+    (void)level;
+    (void)data;
+    return 0;
+}
+
+/** Give one half of the row's block to an inode, with its bytes in it, and mark
+ * the whole block, as the write batch does on a volume of small blocks. */
+static void halves_put(struct bbuf *b, int half)
+{
+    bytes_of(half, 0, 2048);
+    memcpy(b->data + half * 2048, bytes, 2048);
+    bcache_dirty_owned(b, half ? HALVES_OTHER : HALVES_ONE);
+    bcache_data(b, (uint32_t)half * 2048, 2048, half ? HALVES_OTHER : HALVES_ONE, 1);
+}
+
+/** Two files' new blocks in one buffer of the cache, on a device without a
+ * journal, of which the disk refuses one. The other's is on the disk, waits for
+ * a flush as any write does, and is missing no more when it was before. */
+static void lost_halves(const uint8_t *made)
+{
+    uint32_t file, half;
+    struct bbuf *b;
+
+    row = "two files in one block";
+    disk_load(made);
+    dev.flags |= BLOCK_WRITE_THROUGH; /* it has a cache, which a flush empties */
+    went(bcache_refusals(&dev, halves_refused, halves_names, 0), "the refusals");
+    for (half = 0; half < 2; half++) {
+        uint64_t unflushed = dev.writes_unflushed, lba = 0, count = disk_bytes / 512;
+
+        step = half ? "the second refused" : "the first refused";
+        lost_refuse((int)half, 0, 2048, -1);
+        b = bcache_get(&dev, HALVES_BLOCK);
+        halves_put(b, 0);
+        halves_put(b, 1);
+        bcache_release(b);
+        went(bcache_sync_block_ordered(&dev, HALVES_BLOCK), "the write");
+        check(refusals > 0, "void: nothing was refused");
+        check(dev.writes_unflushed != unflushed, "the write of a half counts for no flush");
+        file = half ? HALVES_ONE : HALVES_OTHER;
+        check(!bcache_missing(&dev, file, 0, &lba, &count), "the half that went is missing");
+        lba = 0;
+        count = disk_bytes / 512;
+        file = half ? HALVES_OTHER : HALVES_ONE;
+        check(bcache_missing(&dev, file, 0, &lba, &count) && count == 4,
+              "the refused half is not missing");
+    }
+    lost_refuse(-1, 0, 0, 0);
+    (void)bcache_refusals(&dev, 0, 0, 0);
+    disk_load(made);
+}
+
 /** The calls that meet refused bytes, and what still stops a mount. */
 static void lost_other_rows(void)
 {
@@ -593,6 +662,9 @@ static void lost_other_rows(void)
     for (i = 0; i < LOST_SHAPES; i++) {
         uint8_t *made = lost_volume(lost_shapes[i]);
 
+        if (i == 0) {
+            lost_halves(made);
+        }
         lost_calls(lost_shapes[i], made);
         lost_again(lost_shapes[i], made);
         lost_rename(lost_shapes[i], made);

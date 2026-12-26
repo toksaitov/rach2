@@ -3263,6 +3263,21 @@ static void written_anew(struct bbuf *b)
     cache_unlock(flags);
 }
 
+/** The disk took `sectors` of the held `b` and refused the others: a write that
+ * waits for a flush, as the request that asked for one may have been another
+ * part's, and nothing of them is missing. `wb_lock` is held. */
+static void rest_written(struct bbuf *b, uint32_t sectors)
+{
+    uint32_t flags;
+
+    if (sectors) {
+        count_written(b->dev, &b, 1, unflushed_flags(b->dev));
+        flags = cache_lock();
+        refused_clear(b, sectors);
+        cache_unlock(flags);
+    }
+}
+
 /**
  * Write the buffer `b`, which the caller holds, to the device with the
  * request `flags`, with `wb_lock` given up for the request. The bytes of an
@@ -3309,6 +3324,7 @@ static int write_buffer_flags(struct bbuf *b, uint32_t flags)
         write_failed_mark(b->dev, t);
         block_failed(b, rc);
     } else if (refused) {
+        rest_written(b, valid_sectors(b) & ~refused);
         data_refused(b, refused, version);
     } else {
         images_written(b, t, flags);
