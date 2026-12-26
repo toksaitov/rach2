@@ -1,4 +1,4 @@
-.Dd December 25, 2026
+.Dd December 27, 2026
 .Dt IOCTL 2
 .Os
 .Sh NAME
@@ -913,6 +913,9 @@ A card takes an MTU from 68 to 1500 and
 .Li lo
 only 65536; any other is
 .Er EINVAL .
+An address or a card set up for which the kernel finds no memory is
+.Er ENOBUFS
+after a wait of four seconds, with nothing changed.
 The queries and setters see the interfaces of the caller's network
 namespace alone.
 In a namespace other than the first, privilege in the user namespace that
@@ -961,6 +964,9 @@ A gateway needs a link route through the selected interface or the call returns
 .Er ENETUNREACH ,
 a route already there
 .Er EEXIST ,
+one the kernel has no memory for
+.Er ENOBUFS
+after a wait of four seconds,
 and removing one that is not there
 .Er ESRCH .
 .Pp
@@ -985,7 +991,8 @@ a prefix past 128
 as is a group, :: or ::1 on a card, an address it has already
 .Er EEXIST ,
 one the kernel has no memory for
-.Er ENOBUFS ,
+.Er ENOBUFS
+after a wait of four seconds,
 any on an interface whose
 .Va disable_ipv6
 is 1

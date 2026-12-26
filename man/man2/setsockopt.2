@@ -1,4 +1,4 @@
-.Dd December 25, 2026
+.Dd December 27, 2026
 .Dt SETSOCKOPT 2
 .Os
 .Sh NAME
@@ -774,7 +774,8 @@ The socket has joined the group on that interface already.
 The socket is no member of the group it leaves.
 .It Bq Er ENOBUFS
 The socket holds eight memberships, or the kernel has no memory for
-another group of the interface.
+another group of the interface, for which the call waits first, four seconds
+at most.
 .It Bq Er ENODATA
 .Dv SO_PEERGROUPS
 or

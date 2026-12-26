@@ -1,4 +1,4 @@
-.Dd December 24, 2026
+.Dd December 27, 2026
 .Dt SOCKET 2
 .Os
 .Sh NAME
@@ -247,6 +247,8 @@ socket type is not accepted, or a raw protocol is below 0 or above 255.
 The process has no free descriptor below its limit.
 .It Bq Er ENOBUFS
 The raw registration and receive queue cannot be allocated.
+The call waits first for what the kernel can take back from its caches, for
+four seconds at most.
 .It Bq Er ENOMEM
 The socket object, a larger descriptor table or an open file description
 cannot be allocated.

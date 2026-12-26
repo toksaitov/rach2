@@ -1967,6 +1967,10 @@ or
 .Pa disable_ipv6
 whose number is refused returns its whole count and stores the value
 the file had, as Linux's handlers of them do.
+One that finds no memory for the addresses it gives the interfaces fails
+with
+.Er ENOBUFS
+after a wait of four seconds and changes nothing.
 A write to
 .Pa forwarding ,
 .Pa disable_ipv6

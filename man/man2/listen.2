@@ -1,4 +1,4 @@
-.Dd December 20, 2026
+.Dd December 27, 2026
 .Dt LISTEN 2
 .Os
 .Sh NAME
@@ -109,6 +109,8 @@ The socketcall argument array cannot be read from user memory.
 The socket is already listening or has a TCP control block.
 .It Bq Er ENOBUFS
 The kernel could not allocate a TCP control block.
+The call waits first for what the kernel can take back from its caches, for
+four seconds at most.
 .It Bq Er ENOTSOCK
 .Fa fd
 does not refer to a socket.

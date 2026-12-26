@@ -1,4 +1,4 @@
-.Dd December 24, 2026
+.Dd December 27, 2026
 .Dt BIND 2
 .Os
 .Sh NAME
@@ -176,6 +176,8 @@ socket is a TCP socket that has a port already, from a bind, a listen or a
 connect, as on Linux.
 .It Er ENOBUFS
 Memory for a packet-socket binding cannot be allocated.
+The call waits first for what the kernel can take back from its caches, for
+four seconds at most.
 .It Er ENODEV
 The packet address names an interface index other than zero or an
 existing interface.
