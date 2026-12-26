@@ -2745,13 +2745,14 @@ static int away_over(struct ahci_disk *d)
 {
     uint64_t from = ticks_now;
     unsigned resets = p0_resets;
+    const uint32_t time = ahci_away_ticks[d->away];
 
     while (d->down && p0_resets == resets && look_in != 0) {
         ticks_now += look_in;
         look_in = 0;
         ahci_look_run();
     }
-    return ticks_now - from >= AHCI_AWAY_TICKS && ticks_now - from <= AHCI_AWAY_TICKS + TICK_HZ;
+    return ticks_now - from >= time && ticks_now - from <= time + TICK_HZ;
 }
 
 /**
@@ -2763,6 +2764,7 @@ static int away_over(struct ahci_disk *d)
 static void late_away_rows(void)
 {
     struct ahci_disk *d;
+    uint64_t from;
     unsigned i;
     int back;
 
@@ -2777,19 +2779,22 @@ static void late_away_rows(void)
         ticks_now += 90 * TICK_HZ;
         (void)late_period(d, 3);
         delays = 0;
-        for (i = 1; i <= AHCI_RESETS; i++) {
-            link_comes_up = back && i == AHCI_RESETS;
+        from = ticks_now;
+        for (i = 1; i < AHCI_AWAY_TRIES; i++) {
+            link_comes_up = back && i + 1 == AHCI_AWAY_TRIES;
             CHECK("the link of a device that stays away is reset again once its time is over",
                   p0_resets == i && away_over(d) && p0_resets == i + 1);
         }
         CHECK("with its request waiting, and no wait but that of each COMRESET",
-              completed == 0 && delays == AHCI_RESETS * 200u &&
+              completed == 0 && delays == (AHCI_AWAY_TRIES - 1) * 200u &&
                   (back ? d->active : d->queue_head) == &active_request);
         if (back) {
             late_answer();
             late_answer();
         } else {
-            CHECK("no reset follows the last", away_over(d) && p0_resets == AHCI_RESETS + 1);
+            CHECK("no reset follows the last", away_over(d) && p0_resets == AHCI_AWAY_TRIES);
+            CHECK("and all of them have taken a minute",
+                  ticks_now - from >= 60 * TICK_HZ && ticks_now - from <= 64 * TICK_HZ);
         }
         CHECK("which ends it well with the device back, and else with EIO",
               completed == 1 && last_status == (back ? 0 : -EIO) && !d->active && !d->queue_head &&
@@ -2923,7 +2928,7 @@ static void late_identify_rows(void)
           delays == 200 && look_in == 1 && reg[P0 + P_CI] == 1u &&
               d->cmdtable[0][2] == ATA_IDENTIFY);
     issued = delays = 0;
-    for (i = 0; i < 20u * TICK_HZ && delays == 0; i++) {
+    for (i = 0; i < 9u * TICK_HZ && delays == 0; i++) {
         ticks_now++;
         ahci_look_run();
     }
@@ -2931,7 +2936,7 @@ static void late_identify_rows(void)
           delays == 0 && issued == 0 && look_in == 1 && d->down && p0_resets == 1);
     identify_answered();
     ahci_look_run();
-    CHECK("the look that finds it, 20 seconds on, sends the write again, with no reset more",
+    CHECK("the look that finds it, 9 seconds on, sends the write again, with no reset more",
           !d->down && d->active == &active_request && p0_resets == 1 && completed == 0);
     d->active = 0;
 
@@ -3013,13 +3018,13 @@ static void late_mute_rows(void)
         if (!d) {
             return;
         }
-        for (i = 1; i <= AHCI_RESETS; i++) {
+        for (i = 1; i < AHCI_AWAY_TRIES; i++) {
             CHECK("the link of a device that does not say which it is is reset again",
                   away_over(d) && p0_resets == i + 1);
         }
         issued = 0;
         CHECK("it is asked anew, and then the port is given up, and the write ends with EIO",
-              away_over(d) && p0_resets == AHCI_RESETS + 1 && d->dead && completed == 1 &&
+              away_over(d) && p0_resets == AHCI_AWAY_TRIES && d->dead && completed == 1 &&
                   last_status == -EIO && !d->queue_head && (issued != 0) == refuses);
         CHECK("with no wait but that of each COMRESET", delays == p0_resets * 200);
         d->dead = d->resets = 0;
@@ -3035,7 +3040,7 @@ static void late_mute_rows(void)
     late_submit(d, 0);
     ticks_now += 90 * TICK_HZ;
     (void)late_period(d, 3);
-    (void)look_on(d, AHCI_AWAY_TICKS - TICK_HZ);
+    (void)look_on(d, ahci_away_ticks[0] - TICK_HZ);
     link_comes_up = 1;
     reg[P0 + P_SSTS] = 0x123;
     reg[P0 + P_TFD] = 0x50;
@@ -3053,14 +3058,13 @@ static void late_mute_rows(void)
     d->resets = 0;
 }
 
-/** The COMRESETs of the polled rows after which the device answers again, 0 for
- *  none of them. */
+/** The COMRESET of the polled rows after which the device answers again. */
 static unsigned polled_helps;
 
 /** A COMRESET after which the device stays away, until the `polled_helps`th. */
 static void polled_comreset(void)
 {
-    link_comes_up = polled_helps && p0_resets >= polled_helps;
+    link_comes_up = p0_resets >= polled_helps;
     command_completes = link_comes_up;
 }
 
@@ -3075,19 +3079,18 @@ static void polled_comreset(void)
 static void polled_away_rows(void)
 {
     static uint8_t buf[512];
-    const unsigned time = AHCI_AWAY_TICKS * (AHCI_TICK_US / 10u);
     struct ahci_disk *d;
-    unsigned tries;
+    unsigned masked;
 
-    for (polled_helps = 0; polled_helps <= AHCI_RESETS + 1; polled_helps++) {
-        int well = polled_helps != 0;
+    for (polled_helps = 2; polled_helps <= AHCI_AWAY_TRIES + 1; polled_helps++) {
+        int well = polled_helps <= AHCI_AWAY_TRIES;
+        unsigned resets = well ? polled_helps : AHCI_AWAY_TRIES, time = 0, n;
 
-        if (polled_helps == 1) {
-            continue;
+        for (n = 0; n < polled_helps - 1; n++) {
+            time += ahci_away_ticks[n] * (AHCI_TICK_US / 10u);
         }
-        for (tries = 1; tries <= 100; tries += 99) {
+        for (masked = 0; masked < 2; masked++) {
             int rc = -EIO;
-            unsigned n;
 
             d = silent_port(1);
             if (!d) {
@@ -3099,20 +3102,18 @@ static void polled_away_rows(void)
             CHECK("the reset under a polled command leaves the device away",
                   p0_resets == 1 && d->down);
             delays = 0;
-            interrupts_masked = tries > 1;
-            for (n = 0; n < tries && rc != 0 && !d->dead; n++) {
+            interrupts_masked = masked;
+            for (n = 0; n < (masked ? 100 : 1) && rc != 0 && !d->dead; n++) {
                 rc = ahci_run_command(d, ATA_READ_DMA_EXT, 0, 1, buf, sizeof(buf), 0);
             }
             interrupts_masked = 0;
             CHECK("polled commands reset the link of a device that is away until it is back",
                   rc == (well ? 0 : -EIO) && d->dead == !well && !d->polling &&
-                      p0_resets == (well ? polled_helps : AHCI_RESETS + 1));
+                      p0_resets == resets);
             CHECK("after the time it has each time, whatever the clock says",
-                  delays >= time * (well ? polled_helps - 1 : AHCI_RESETS + 1) &&
-                      delays <= (time + 1000) * (well ? polled_helps - 1 : AHCI_RESETS + 1));
+                  delays >= time && delays <= time + 1000 * resets);
             CHECK("in one command, or in several of five seconds with interrupts off",
-                  tries == 1 ? n == 1
-                             : n == (delays + AHCI_CMD_STEPS_MASKED - 1) / AHCI_CMD_STEPS_MASKED);
+                  n == (masked ? delays / AHCI_CMD_STEPS_MASKED + 1 : 1));
             d->dead = 0;
         }
     }
@@ -3634,12 +3635,12 @@ static struct ahci_disk *ncq_lost_port(void)
 
 /**
  * Check a port whose link does not come up at once after the reset of a failure
- * that no log names. A sound disk may need longer to start: its
- * signature, seconds later, answers no request, and starts the flush that
- * waited, once the disk has said which it is. For a disk that stays away the
- * link is reset again at each period, and at the third the port is given up:
- * the flush ends with EIO, and so do a read and a polled flush after it, the
- * disk stays unflushed, and no command is issued.
+ * that no log names. A sound disk may need longer to start: its signature,
+ * seconds later, answers no request, and starts the flush that waited, once the
+ * disk has said which it is. For a disk that stays away the link is reset again
+ * each time its time is over, and then the port is given up: the flush ends
+ * with EIO, and so do a read and a polled flush after it, the disk stays
+ * unflushed, and no command is issued.
  */
 static void ncq_dead_rows(void)
 {
@@ -3669,14 +3670,13 @@ static void ncq_dead_rows(void)
         return;
     }
     resets = p0_resets;
-    for (i = 1; i <= 3; i++) {
-        CHECK("until the third period the flush waits", d->queue_head == &ncq_req[1] && !d->dead);
-        ticks_now += 30 * TICK_HZ;
-        ncq_req[1].periods = i;
-        (void)ahci_late(&d->dev);
+    for (i = 1; i <= AHCI_AWAY_TRIES; i++) {
+        CHECK("until the time after the last reset is over the flush waits",
+              d->queue_head == &ncq_req[1] && !d->dead && away_over(d));
     }
     CHECK("which gives the port up, and the flush ends with EIO",
-          p0_resets == resets + 2 && d->dead && ncq_answered(1, -EIO) && d->dev.unflushed);
+          p0_resets == resets + AHCI_AWAY_TRIES - 1 && d->dead && ncq_answered(1, -EIO) &&
+              d->dev.unflushed);
     (void)ncq_submit(2, 200, 0, 0);
     CHECK("a read ends with EIO at once", ncq_answered(2, -EIO) && !d->active && !d->queue_head);
     CHECK("so does a polled flush, and no command was issued",

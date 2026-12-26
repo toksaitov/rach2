@@ -180,10 +180,15 @@
    signature before it can read what it answers with. */
 #define AHCI_ASK_TICKS (5u * TICK_HZ)
 
-/* The ticks a device has to come back from a reset before its link is reset
-   again (`ahci_away_long`). Linux gives its resets 10, 10 and 35 s
-   (`ata_eh_reset_timeouts`). */
-#define AHCI_AWAY_TICKS (29u * TICK_HZ)
+/* The ticks a device has to come back after each reset of its link in a row
+   (`ahci_away_long`): those of Linux's `ata_eh_reset_timeouts`
+   (drivers/ata/libata-eh.c:81), of which the first two are enough for most
+   disks to spin up, the third is for one that needs more than 30 seconds of
+   rest, and the fourth is a last chance. The minute they take is less than the
+   periods of a request that waits. */
+#define AHCI_AWAY_TRIES 4u
+static const uint32_t ahci_away_ticks[AHCI_AWAY_TRIES] = {10u * TICK_HZ, 10u * TICK_HZ,
+                                                          35u * TICK_HZ, 5u * TICK_HZ};
 
 /* The ticks after which a command on the interrupt-driven path is taken for one
    that the device will not answer, when a period of its request ends
@@ -201,8 +206,8 @@
 #define AHCI_LATE_TICKS   (89u * TICK_HZ)
 #define AHCI_LATE_PERIODS 3u
 
-/* The resets a port gets for a device that stays silent or away, with no
-   command ended between them; at the next one the port is given up. */
+/* The resets a port gets for a device that comes back from each and answers no
+   command between them; at the next one the port is given up. */
 #define AHCI_RESETS 2
 
 /* The steps of a polled command's wait from one read of the port's
@@ -393,9 +398,10 @@ struct ahci_disk {
     /* The resets made since the device last ended a command, for a command it
      * did not answer (`ahci_start_over`) or that met a COMINIT
      * (`ahci_restarted`), or an engine that a question it refused left running;
-     * and those made for a device that did not come back. */
+     * and how often the link was reset again for a device that did not come
+     * back. */
     int resets;
-    int away;
+    uint32_t away;
     /* When the engine was told to stop, or the link reset under it; when the
      * link's last reset at run time let the device start; when the device was
      * first asked after it (`questioned`), or for its log; and when it refused
@@ -2011,23 +2017,24 @@ static void ahci_refused(struct ahci_disk *d, uint32_t pace)
 
 /**
  * Look whether the device of `d`'s port, whose link was reset, has had its time
- * since then: `AHCI_AWAY_TICKS` to come back, and `AHCI_ASK_TICKS` from the
+ * since then: `ahci_away_ticks` to come back, and `AHCI_ASK_TICKS` from the
  * first question on to say which disk it is. The link is then reset again, or
- * the port given up when `AHCI_RESETS` resets more have not brought the device.
+ * the port given up after the last of `AHCI_AWAY_TRIES` resets.
  * Every look at such a port ends here, those of a polled caller too, so that a
  * device is reset again with no timer and no request's period to do it. Returns
  * 0 while the device has time left, and else 1.
  */
 static int ahci_away_long(struct ahci_disk *d)
 {
-    if (ahci_age(d, &d->reset_at) < AHCI_AWAY_TICKS ||
+    if (ahci_age(d, &d->reset_at) < ahci_away_ticks[d->away] ||
         (d->questioned && ahci_age(d, &d->asked_at) < AHCI_ASK_TICKS)) {
         return 0;
     }
-    if (++d->away > AHCI_RESETS) {
+    if (d->away + 1u == AHCI_AWAY_TRIES) {
         ahci_port_end(d, "the device did not come back");
         return 1;
     }
+    d->away++;
     klog(KLOG_WARN, "ahci", "port %d: the device is not back: the link is reset again", d->port);
     ahci_recover(d, AHCI_RELINK, d->held);
     return 1;
