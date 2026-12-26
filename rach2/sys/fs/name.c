@@ -522,19 +522,23 @@ int vfs_name_same(struct vfs_mount *mnt, void *from, const char *old, void *to, 
     struct vfs_ref a, b;
     struct vfs_mount *base = name_base(mnt);
     uint32_t flags = dirs_lock(from, to);
-    int same = 0, named = name_find(NULL, mnt, from, old) || name_find(NULL, mnt, to, leaf);
+    int rc, named = name_find(NULL, mnt, from, old) || name_find(NULL, mnt, to, leaf);
 
     dirs_unlock(from, to, flags);
-    if (!named || base->type->ops->lookup(base, from, old, &a.node) != 0) {
-        return 0;
+    rc = named ? base->type->ops->lookup(base, from, old, &a.node) : -ENOENT;
+    if (rc != 0) {
+        return rc == -ENOMEM ? rc : 0;
     }
     a.mnt = b.mnt = mnt;
-    if (base->type->ops->lookup(base, to, leaf, &b.node) == 0) {
-        same = same_node(mnt, a.node, b.node);
+    rc = base->type->ops->lookup(base, to, leaf, &b.node);
+    if (rc == 0) {
+        rc = same_node(mnt, a.node, b.node);
         vfs_ref_put(&b);
+    } else {
+        rc = rc == -ENOMEM ? rc : 0;
     }
     vfs_ref_put(&a);
-    return same;
+    return rc;
 }
 
 /** Take the records of the entry `leaf` in `dir` off their list, into a

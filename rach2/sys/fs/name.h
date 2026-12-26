@@ -77,6 +77,10 @@ int vfs_name_alike(const struct vfs_name *a, const struct vfs_name *b);
  * and the rename return how many records named the entry removed or replaced:
  * 0 when no open file and no walk holds the file by it. */
 int vfs_name_unlink(struct vfs_mount *mnt, void *dir, const char *leaf);
+
+/** Whether the entries `old` of `from` and `leaf` of `to` are one inode, when a
+ * record names either: 1 or 0, or -ENOMEM, with which the caller fails its
+ * rename before it has changed anything. Under the namespace lock. */
 int vfs_name_same(struct vfs_mount *mnt, void *from, const char *old, void *to, const char *leaf);
 int vfs_name_rename(struct vfs_mount *mnt, void *from, const char *old, void *to, const char *leaf);
 /* After renameat2's RENAME_EXCHANGE: a record of `old` in `from` names

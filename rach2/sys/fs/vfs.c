@@ -7855,7 +7855,9 @@ static int rename_change(const struct vfs_ref *opar, const char *oldname,
     names_begin(mnt, 1, WALK_RENAME);
     same = vfs_name_same(mnt, olddir, oldname, newdir, newname);
     victim = renamed_forget(opar, oldname, npar, newname, swap);
-    if (flags) {
+    if (same < 0) {
+        rc = same;
+    } else if (flags) {
         rc = mnt->type->ops->rename_flags(mount_base(mnt), olddir, oldname, newdir, newname, flags);
     } else {
         rc = mnt->type->ops->rename(mount_base(mnt), olddir, oldname, newdir, newname);
