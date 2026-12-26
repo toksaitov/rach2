@@ -1,10 +1,10 @@
 # When the volume learns the size of a growing file
 
-After a power cut under a program that writes a large file in many pieces, an `e2fsck` without our patch called the volume damaged and with `-y` took blocks from the file ([upstream.md](upstream.md#e2fsck-clears-a-leaf-of-an-extent-tree-that-lies-behind-the-size)). There were two ways out in the plan: our `e2fsck` in NixOS, or Linux's order in the driver. Reading both drivers gave a third, smaller than either, which is on the branch `later/size-with-mapping`.
+After a power cut under a program that writes a large file in many pieces, an `e2fsck` without our patch called the volume damaged and with `-y` took blocks from the file ([upstream.md](upstream.md#e2fsck-clears-a-leaf-of-an-extent-tree-that-lies-behind-the-size)). There were two ways out in the plan: our `e2fsck` in NixOS, or Linux's order in the driver. Reading both drivers gave a third, smaller than either, which is in the driver since #7177.
 
-**Recommended:** the third way. A file's tree gets no new leaf while the volume lacks a part of the file. Then every `e2fsck` takes the volume, a cut still leaves a growing file shorter and whole, and no promise changes. Linux's order would put zeros at the end of such a file and would need half of the same rule besides.
+**Taken:** the third way. A file's tree gets no new leaf while the volume lacks a part of the file. Then every `e2fsck` takes the volume, a cut still leaves a growing file shorter and whole, and no promise changes. Linux's order would put zeros at the end of such a file and would need half of the same rule besides.
 
-Linux is 6.12.115 here, e2fsprogs 1.47.4. Nothing has run: all of this is from the sources. With 5f63925424 both kernels link, and so do the eleven host tests and five fuzzers that name a changed file of the driver.
+Linux is 6.12.115 here, e2fsprogs 1.47.4. What is said of the two drivers is from their sources; what ran is [at the end](#what-ran).
 
 ## What e2fsck refuses
 
@@ -73,21 +73,26 @@ A node is made in two places (`tree_node_new`, called by `tree_node_change` for 
 * **Its commit.** The way asks for none. The data is named, and the next commit, whoever asks for it, writes it out.
 * **Memory.** The data is in the cache already and the marks change nodes that are there or are read. A handle that finds no memory waits for reclaim (`ext2_memory_wait`), as every handle here, before the piece has taken anything.
 
-## What has to run
+## What ran
 
-Nothing has. Before this goes into a release:
+All of it on 26 December 2026, with the kernel of 570d9ec9a8 as BEFORE and the same with this change as AFTER.
 
-* `ext2_write_hosttest`, whole on both architectures. Its new group `leaf` (`--leaf-only`) writes a file of six full leaves with a stop after each write, fills a hole of a full leaf, has the flusher divide an extent in a leaf with room for one entry and for two, and calls `fallocate` across a new leaf with a stop after each handle. Its own reader looks for a leaf behind the size and the host's `e2fsck`, which has no patch, judges the volume. By reading, all of these but the one with room for two fail on the driver as it was.
-* `ext4_extents_hosttest`, for `fallocate`.
-* `ext4cut`: `rach2-half-1k`, whose volumes the host's own `e2fsck -fn` now checks after ours at each cut, with `rach2-ext3-half` and `rach2-ext4-half`; then the rules that did not change, `writing`, `growing`, `naming` and `runs`; then all of it once.
-* The cost, by the group `pieces` of [`write-cost/writecost.c`](write-cost/writecost.c), which has not run either. BEFORE is the kernel of 5f63925424 and AFTER that of this branch, by turns:
+* **The host test** `ext2_write_hosttest`, in its new group `leaf` (`--leaf-only`): it writes a file of six full leaves with a stop after each write, fills a hole of a full leaf, has the flusher divide an extent in a leaf with room for one entry and for two, and calls `fallocate` across a new leaf with a stop after each handle. Its own reader looks for a leaf behind the size, and the host's `e2fsck`, which has no patch, judges the volume. BEFORE fails from the second leaf on, AFTER passes, and so do the groups `late`, `told`, `turn`, `room`, `lost`, `rest`, `ahead` and `swap`, and every group of `ext4_extents_hosttest`.
+* **The power cuts** of `rach2-ext4-half-1k`, whose load writes the first half of its file by single writes beside a process that syncs, and whose volumes the host's own `e2fsck -fn` checks after ours. Without the syncs the load forced nothing, and BEFORE passed. With them BEFORE leaves a volume that this `e2fsck` refuses, `end of extent exceeds allowed value`, in at least 6 of 400 cuts on x86-64 and 3 of 100 on i686; AFTER leaves none in 400 on either. The rules that did not change, `writing`, `growing`, `naming` and `runs`, pass 200 cuts each on both architectures.
+* **The cost,** by the group `pieces` of [`write-cost/writecost.c`](write-cost/writecost.c), one run of each kernel side by side on a busy host:
+
+| Case | BEFORE | AFTER |
+|---|---|---|
+| `apart`, a file of 20,000 pieces by writes | 884 ms | 886 ms |
+| `steps`, one by `fallocate` | 59 ms | 55 ms |
+| `brim`, small writes at the end behind a full leaf, each | 0.87 us | 1.74 us |
+| `room`, the same with room for two in the leaf | 0.68 us | 0.75 us |
+| `brim-beside`, another file's `fsync` beside 64 KiB written there | 4.6 ms, 34 sectors | 4.5 ms, 192 sectors |
+
+So the cost is where it was looked for: while the last leaf is exactly full, a commit takes the file's new data with it. The command is
 
 ```
-for k in 1 2 3; do for v in BEFORE AFTER; do
-    sh dev-log/95-ext4/write-cost/run.sh rach2 $v ext4 build/tmp/pieces.$v.$k wc.only=pieces wc.rounds=1
-done; done
+sh dev-log/95-ext4/write-cost/run.sh rach2 KERNEL ext4 build/tmp/pieces wc.only=pieces wc.rounds=1
 ```
-
-`apart` is a file of 20,000 pieces by writes and `steps` one by `fallocate`: the first has the commit for each leaf, and the second must cost what it did, since the size goes into an inode that the handle stores anyway. `brim` is the file whose last leaf is exactly full and `room` the same with two pieces fewer, each with small writes at its end, and then beside another file's `fsync`. AFTER must show more writes for `brim` than for `room`, and BEFORE about the same for both. When AFTER shows no difference, the leaf was not full and the reading says nothing.
 
 Not read: `mballoc.c`, for the blocks Linux keeps ahead, and Linux's fast commit.

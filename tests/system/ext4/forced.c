@@ -414,17 +414,20 @@ static int cut_beside(int fd, long long size)
 }
 
 /**
- * Cut a file of SCATTERED blocks, each with a pointer block or an extent of
- * its own, to a half and then to nothing beside a process that syncs, for
- * `cut.rounds=` rounds and until HALVES of the truncations have had a sync
- * inside: each of those takes several transactions, and the volume must know at
- * each of them that it is not done.
+ * Make a file of SCATTERED blocks, each with a pointer block or an extent of
+ * its own, and cut it to a half and then to nothing, all beside a process that
+ * syncs, for `cut.rounds=` rounds and until HALVES of the truncations have had
+ * a sync inside: each of those takes several transactions, and the volume must
+ * know at each of them that it is not done. Its first half is written before
+ * anything is reserved there, since fallocate has the volume told the file's
+ * size: so commits fall behind new leaves of the tree while the size waits.
  */
 static void half_load(void)
 {
     long rounds = opt("cut.rounds=", 2), r, i, k, bs;
     unsigned id;
     int fd, can = 1, halves = 0;
+    pid_t pid;
 
     begin(0);
     bs = block_bytes();
@@ -432,12 +435,17 @@ static void half_load(void)
     for (r = 0; r < rounds || (halves < HALVES && r < 4 * rounds); r++) {
         id = next++;
         fd = make(id, 0);
-        for (i = 0; i < SCATTERED; i++) {
+        pid = syncs();
+        for (i = 0; i < SCATTERED / 2; i++)
             put(fd, id, 1, (long long)i * STRIDE * CHUNK, CHUNK);
+        for (i = 0; i < SCATTERED; i++) {
+            if (i >= SCATTERED / 2)
+                put(fd, id, 1, (long long)i * STRIDE * CHUNK, CHUNK);
             for (k = CHUNK / bs; can && k < RESERVED * CHUNK / bs; k += 2)
                 can = fallocate(fd, 0, (long long)i * STRIDE * CHUNK + (k + 1) * bs, bs) == 0;
             require(can || errno == EOPNOTSUPP, "fallocate");
         }
+        end_process(pid, "end the syncs");
         require(fsync(fd) == 0, path(id));
         sync_names();
         told(id, fd, STRIDE);

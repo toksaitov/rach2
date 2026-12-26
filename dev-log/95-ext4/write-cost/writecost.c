@@ -261,11 +261,13 @@ static int pieces(const char *name, long round, long n, int steps)
  * then beside the syncs of another file. */
 static void brim(const char *name, long round, long room)
 {
-    int fd = pieces(NULL, round, 5 * LEAF_HOLDS - room, 0), other, i;
+    int other = make("/mnt/other", O_TRUNC), fd, i;
     char beside[32];
     double at, then;
     long from[2];
 
+    synced(other); /* its block is not the one behind the file's end */
+    fd = pieces(NULL, round, 5 * LEAF_HOLDS - room, 0);
     need(lseek(fd, 0, SEEK_END) > 0, "lseek");
     disk_counts(from);
     at = now();
@@ -276,7 +278,6 @@ static void brim(const char *name, long round, long room)
     told(name, round, i, then - at, now() - then);
     counted(name, round, i, from);
     snprintf(beside, sizeof(beside), "%s-beside", name);
-    other = make("/mnt/other", O_TRUNC);
     disk_counts(from);
     for (i = 0; i < 300; i++) {
         need(write(fd, block, 65536) == 65536, beside);
