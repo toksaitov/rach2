@@ -588,14 +588,18 @@ void sched_service_point(void)
 
 /* A refusal row gives the heap pages back at the first reclaim. */
 extern long kheap_host_pages_left;
-static int pressure_grant, pressure_reclaims;
+static int pressure_grant, pressure_reclaims, pressure_kill;
 
-/** The pressure row's reclaim makes the next allocation possible. */
+/** The pressure row's reclaim makes the next allocation possible, or with
+ * `pressure_kill` set delivers SIGKILL to the process that waits for it. */
 void mem_balance(void)
 {
     if (pressure_grant && kheap_host_pages_left == 0) {
         pressure_reclaims++;
         kheap_host_pages_left = -1;
+    }
+    if (pressure_kill) {
+        current_proc->sig_pending |= KSIG_BIT(SIGKILL);
     }
 }
 
@@ -5096,11 +5100,13 @@ static void reserve_run_row(void)
 }
 
 /**
- * A remount writable whose batch the heap cannot give fails with `ENOMEM`
- * and keeps the mount read-only; the next remount, with the heap restored,
- * sets the whole batch up, and a file written through it leaves a clean
- * volume. The heap gives one page and refuses the second, so that the
- * failed remount has taken part of a batch.
+ * A remount writable whose batch the heap refuses a page of waits for
+ * reclaim and asks again (`ext2_writeback_init`). One whose caller is ended
+ * in that wait fails with `ENOMEM` and keeps the mount read-only; the next
+ * remount, whose reclaim gives the pages back, sets the whole batch up, and
+ * a file written through it leaves a clean volume. The heap gives one page
+ * and refuses the second each time, so that the failed remount has taken
+ * part of a batch.
  */
 static void remount_nomem_row(void)
 {
@@ -5111,12 +5117,22 @@ static void remount_nomem_row(void)
     use_image(wimg, wbytes);
     check(mount_ro() == 0, "the remount volume mounts read-only");
     kheap_host_pages_left = 1;
+    pressure_kill = 1;
     rc = OPS->remount(&mnt, rw_flags, NULL);
+    pressure_kill = 0;
+    current_proc->sig_pending &= ~KSIG_BIT(SIGKILL);
     kheap_host_pages_left = -1;
-    check(rc == -ENOMEM, "a remount writable without the pages of a batch is ENOMEM");
+    check(rc == -ENOMEM, "a remount writable ended in its wait for a batch's pages is ENOMEM");
     check(make_file(mnt.root, "refused", &rc) == 0 && rc == -EROFS,
           "and the mount stays read-only");
-    check(OPS->remount(&mnt, rw_flags, NULL) == 0, "the next remount writable succeeds");
+    kheap_host_pages_left = 1;
+    pressure_grant = 1;
+    pressure_reclaims = 0;
+    rc = OPS->remount(&mnt, rw_flags, NULL);
+    pressure_grant = 0;
+    kheap_host_pages_left = -1;
+    check(rc == 0 && pressure_reclaims == 1,
+          "the next remount writable has its refused page after one reclaim");
     mnt.flags = rw_flags;
     f = make_file(mnt.root, "after", &rc);
     check(f && write_at(f, pattern, 5000, 0) == 0, "and a file is written through its batch");
