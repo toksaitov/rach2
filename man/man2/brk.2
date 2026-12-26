@@ -1,4 +1,4 @@
-.Dd December 20, 2026
+.Dd December 26, 2026
 .Dt BRK 2
 .Os
 .Sh NAME
@@ -685,6 +685,25 @@ stops with
 .Er EPERM ,
 the mappings below it in the range advised first, as on Linux.
 .Pp
+.Dv MADV_SEQUENTIAL
+(2) and
+.Dv MADV_RANDOM
+(1) say how the range will be read, as on Linux.
+A fault that has to read a page of a disk file reads the pages round it
+too; in a range marked with the first it reads the pages from its own on,
+up to 128 KiB, and in one marked with the second its own page alone.
+Each clears the other's mark, and
+.Dv MADV_NORMAL
+(0) clears both;
+.Pa /proc/ Ns Ar pid Ns Pa /smaps
+gives a marked mapping the
+.Ql sr
+or the
+.Ql rr
+flag.
+Any of the three splits a mapping that the range cuts, where it changes a
+mark.
+.Pp
 .Dv MADV_HUGEPAGE
 (14) marks the mappings so that, while
 .Pa /sys/kernel/mm/transparent_hugepage/enabled
@@ -1086,7 +1105,7 @@ or
 was refused by the overcommit policy.
 Unmapping, or
 .Fn madvise Ns 's
-fork advice, cannot obtain an entry needed to split an area, or its
+fork or reading advice, cannot obtain an entry needed to split an area, or its
 guard advice cannot obtain room for the guard's record.
 A page of an
 .Fn mprotect ,

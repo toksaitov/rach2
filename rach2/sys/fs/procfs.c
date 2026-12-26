@@ -3060,13 +3060,12 @@ static void ap_smaps_may(struct procfs_text *t, const vma_t *r)
 /**
  * Append the VmFlags line of smaps for the region `r`, the names Linux's
  * show_smap_vma_flags gives the flags this kernel keeps, in the order of
- * Linux's VM_ bits: access and possible access (`ap_smaps_may`), then gd
- * 0x100, pf 0x400, lo 0x2000, io 0x4000, dc 0x20000, de 0x40000, lf
- * 0x80000, ac 0x100000, nr 0x200000, wf 0x2000000, dd 0x4000000, hg
- * 0x20000000 and nh 0x40000000 (MADV_HUGEPAGE and MADV_NOHUGEPAGE), then
- * sl.
- * The vDSO's [vdso] is de,
- * and its [vvar] pf io de dd, as Linux's special mappings are.
+ * Linux's VM_ bits: access and possible access (`ap_smaps_may`), then gd 0x100,
+ * pf 0x400, lo 0x2000, io 0x4000, sr 0x8000 and rr 0x10000 (MADV_SEQUENTIAL and
+ * MADV_RANDOM), dc 0x20000, de 0x40000, lf 0x80000, ac 0x100000, nr 0x200000,
+ * wf 0x2000000, dd 0x4000000, hg 0x20000000 and nh 0x40000000 (MADV_HUGEPAGE
+ * and MADV_NOHUGEPAGE), then sl. The vDSO's [vdso] is de, and its [vvar] pf io
+ * de dd, as Linux's special mappings are.
  */
 static void ap_smaps_flags(struct procfs_text *t, const vma_t *r)
 {
@@ -3082,6 +3081,8 @@ static void ap_smaps_flags(struct procfs_text *t, const vma_t *r)
     ap_str(t, io ? " pf" : "");
     ap_str(t, (r->prot & VM_PROT_LOCKED) ? " lo" : "");
     ap_str(t, io ? " io" : "");
+    ap_str(t, (r->prot & VM_PROT_SEQREAD) ? " sr" : "");
+    ap_str(t, (r->prot & VM_PROT_RANDREAD) ? " rr" : "");
     ap_str(t, (r->prot & VM_PROT_DONTFORK) ? " dc" : "");
     ap_str(t, io || vdso ? " de" : "");
     ap_str(t, (r->prot & VM_PROT_LOCKONFAULT) ? " lf" : "");

@@ -10080,6 +10080,9 @@ long sys_mremap(isr_params_t *params)
     return rc;
 }
 
+#define MADV_NORMAL          0
+#define MADV_RANDOM          1
+#define MADV_SEQUENTIAL      2
 #define MADV_DONTNEED        4
 #define MADV_FREE            8
 #define MADV_HUGEPAGE        14
@@ -10208,56 +10211,83 @@ static void madvise_guard_identity(vm_space_t *vm, uintptr_t start, uintptr_t en
     }
 }
 
-/** The mark of a region (vm.h) that `advice` sets or clears: VM_PROT_DONTFORK
- * for MADV_DONTFORK and MADV_DOFORK, VM_PROT_WIPEONFORK for MADV_WIPEONFORK
- * and MADV_KEEPONFORK, or 0. */
-static uint32_t madvise_mark_bit(uint32_t advice)
+/** The marks of a region (vm.h) that `advice` sets, in `*set`, and those it
+ * clears first, in `*clear`: 1, or 0 for an advice that marks none.
+ * MADV_HUGEPAGE and MADV_NOHUGEPAGE mark none where the page directory maps no
+ * huge page (MMU_HUGE 0). */
+static int madvise_marks(uint32_t advice, uint32_t *set, uint32_t *clear)
 {
+    *set = 0;
+    *clear = VM_PROT_SEQREAD | VM_PROT_RANDREAD;
     switch (advice) {
+    case MADV_NORMAL:
+        return 1;
+    case MADV_SEQUENTIAL:
+        *set = VM_PROT_SEQREAD;
+        return 1;
+    case MADV_RANDOM:
+        *set = VM_PROT_RANDREAD;
+        return 1;
     case MADV_DONTFORK:
     case MADV_DOFORK:
-        return VM_PROT_DONTFORK;
+        *clear = VM_PROT_DONTFORK;
+        *set = advice == MADV_DONTFORK ? *clear : 0u;
+        return 1;
     case MADV_WIPEONFORK:
     case MADV_KEEPONFORK:
-        return VM_PROT_WIPEONFORK;
+        *clear = VM_PROT_WIPEONFORK;
+        *set = advice == MADV_WIPEONFORK ? *clear : 0u;
+        return 1;
+    case MADV_HUGEPAGE:
+    case MADV_NOHUGEPAGE:
+        *clear = VM_PROT_HUGEPAGE | VM_PROT_NOHUGEPAGE;
+        *set = advice == MADV_HUGEPAGE ? VM_PROT_HUGEPAGE : VM_PROT_NOHUGEPAGE;
+        return MMU_HUGE;
     default:
         return 0;
     }
 }
 
-/**
- * Set or clear the mark of the regions of `vm` over [addr, end) that
- * `advice` names: the fork marks of `madvise_mark_bit`, or MADV_HUGEPAGE's
- * and MADV_NOHUGEPAGE's, each of which clears the other and wakes
- * khugepaged for the first, and which change nothing where the page
- * directory maps no huge page (MMU_HUGE 0). A huge page across an edge of
- * the range where the change made one region two is split, as Linux splits
- * one across a region it splits (vma_adjust_trans_huge). 0, or -1 when a
- * region cannot be split.
- */
-static int madvise_mark(vm_space_t *vm, uintptr_t addr, uintptr_t end, uint32_t advice)
+/** Whether a region that meets [addr, end), which regions of `vm` cover, has
+ * marks other than `set` among those `clear` names, so that an advice that
+ * changes nothing splits nothing, as Linux's madvise_update_vma leaves a region
+ * whose flags stay as they are. */
+static int madvise_changes(vm_space_t *vm, uintptr_t addr, uintptr_t end, uint32_t set,
+                           uint32_t clear)
 {
-    uint32_t set, clear;
+    const vma_t *r;
 
-    if (advice == MADV_HUGEPAGE || advice == MADV_NOHUGEPAGE) {
-        if (!MMU_HUGE) {
-            return 0;
+    for (r = vm_lower(vm, addr); r && r->start < end; r = vm_next(r)) {
+        if ((r->prot & clear) != set) {
+            return 1;
         }
-        set = advice == MADV_HUGEPAGE ? VM_PROT_HUGEPAGE : VM_PROT_NOHUGEPAGE;
-        clear = VM_PROT_HUGEPAGE | VM_PROT_NOHUGEPAGE;
-    } else {
-        int on = advice == MADV_DONTFORK || advice == MADV_WIPEONFORK;
-
-        set = on ? madvise_mark_bit(advice) : 0u;
-        clear = on ? 0u : madvise_mark_bit(advice);
-        mm_note_anon(current_proc->mm, addr, end);
     }
-    if (vm_advise(vm, addr, end, set, clear) != 0) {
+    return 0;
+}
+
+/**
+ * Give the regions of `vm` over [addr, end) the marks `set` in place of those
+ * `clear` names, as `advice` asks (`madvise_marks`); MADV_HUGEPAGE wakes
+ * khugepaged. A huge page across an edge of the range where the change made
+ * one region two is split, as Linux splits one across a region it splits
+ * (vma_adjust_trans_huge). 0, or -1 when a region cannot be split.
+ */
+static int madvise_mark(vm_space_t *vm, uintptr_t addr, uintptr_t end, uint32_t advice,
+                        uint32_t set, uint32_t clear)
+{
+    int rc = 0;
+
+    if (madvise_changes(vm, addr, end, set, clear)) {
+        if (advice != MADV_HUGEPAGE && advice != MADV_NOHUGEPAGE) {
+            mm_note_anon(current_proc->mm, addr, end);
+        }
+        rc = vm_advise(vm, addr, end, set, clear);
         paging_huge_split_edges(current_proc->mm, addr, end);
+    }
+    if (rc != 0) {
         vma_exhausted("madvise");
         return -1;
     }
-    paging_huge_split_edges(current_proc->mm, addr, end);
     if (advice == MADV_HUGEPAGE) {
         thp_policy_changed();
     }
@@ -10340,7 +10370,7 @@ static int madvise_collapse(struct mm *mm, uintptr_t start, uintptr_t end)
 static long madvise_locked(isr_params_t *params, vm_space_t *vm)
 {
     uintptr_t addr = SC_ARG(params, 0);
-    uint32_t advice = (uint32_t)SC_ARG(params, 2);
+    uint32_t advice = (uint32_t)SC_ARG(params, 2), set, clear;
     uintptr_t len, end;
 
     if ((addr & (PAGE_SIZE - 1)) != 0 || addr > USER_ADDR_MAX ||
@@ -10372,9 +10402,8 @@ static long madvise_locked(isr_params_t *params, vm_space_t *vm)
             mmn_notify(current_proc->mm, MMN_DROP, addr, end);
             unmap_user_range(current_proc->mm, addr, end);
         }
-    } else if (madvise_mark_bit(advice) != 0 || advice == MADV_HUGEPAGE ||
-               advice == MADV_NOHUGEPAGE) {
-        if (madvise_mark(vm, addr, end, advice) != 0) {
+    } else if (madvise_marks(advice, &set, &clear)) {
+        if (madvise_mark(vm, addr, end, advice, set, clear) != 0) {
             return -ENOMEM;
         }
     } else if (advice == MADV_DONTNEED || advice == MADV_DONTNEED_LOCKED || advice == MADV_FREE) {
@@ -10403,29 +10432,32 @@ static long madvise_locked(isr_params_t *params, vm_space_t *vm)
  * ENOMEM when a region cannot be split. MADV_WIPEONFORK marks the regions so
  * that a fork's child gets them without their pages, reading zeros, and
  * MADV_KEEPONFORK clears the mark (VM_PROT_WIPEONFORK, vm.h); WIPEONFORK is
- * EINVAL over a region that is not private anonymous memory, as on Linux,
- * and either is ENOMEM when a region cannot be split. MADV_HUGEPAGE marks
- * the regions so that their faults and khugepaged may give them huge pages
- * while `enabled` is madvise, and MADV_NOHUGEPAGE marks them so that
- * neither does, each clearing the other's mark and leaving device memory as
- * it is (VM_PROT_HUGEPAGE, vm.h); either is ENOMEM when a region cannot be
- * split, and leaves the huge pages there. MADV_COLLAPSE makes each 2 MiB
- * of private anonymous memory in the range one huge page now, whatever
- * `enabled` says (`madvise_collapse`); it is EINVAL over a region that
- * cannot hold one, and changes nothing on i686. MADV_GUARD_INSTALL
- * makes the range's pages guard pages (`vm_guard_set`, vm.h), which lose
- * their frames and whose every access is SIGSEGV with SEGV_MAPERR, and
- * MADV_GUARD_REMOVE makes them ordinary pages again, which read as zeros in
- * anonymous memory and as the file in a mapping of one; both are EINVAL over
- * a region that may not hold a guard (`madvise_guard_allowed`) and ENOMEM
- * when the record of the guards has no room. As Linux 6.13 and later mark
- * guard pages in the page tables, no region is split, so a guard adds
- * nothing to /proc/PID/maps or to the count vm.max_map_count bounds. Any
- * other advice `madvise_known` takes changes nothing, and the rest is
- * EINVAL, as Linux refuses an advice it does not define. A range with a
- * page in no region is ENOMEM, as in Linux. A range that runs past user
- * space is EINVAL, judged by the length as given: a length within a page of
- * 4 GiB rounds up to 0, which would pass for an empty range.
+ * EINVAL over a region that is not private anonymous memory, as on Linux, and
+ * either is ENOMEM when a region cannot be split. MADV_HUGEPAGE marks the
+ * regions so that their faults and khugepaged may give them huge pages while
+ * `enabled` is madvise, and MADV_NOHUGEPAGE marks them so that neither does,
+ * each clearing the other's mark and leaving device memory as it is
+ * (VM_PROT_HUGEPAGE, vm.h); either is ENOMEM when a region cannot be split, and
+ * leaves the huge pages there. MADV_COLLAPSE makes each 2 MiB of private
+ * anonymous memory in the range one huge page now, whatever `enabled` says
+ * (`madvise_collapse`); it is EINVAL over a region that cannot hold one, and
+ * changes nothing on i686. MADV_GUARD_INSTALL makes the range's pages guard
+ * pages (`vm_guard_set`, vm.h), which lose their frames and whose every access
+ * is SIGSEGV with SEGV_MAPERR, and MADV_GUARD_REMOVE makes them ordinary pages
+ * again, which read as zeros in anonymous memory and as the file in a mapping
+ * of one; both are EINVAL over a region that may not hold a guard
+ * (`madvise_guard_allowed`) and ENOMEM when the record of the guards has no
+ * room. As Linux 6.13 and later mark guard pages in the page tables, no region
+ * is split, so a guard adds nothing to /proc/PID/maps or to the count
+ * vm.max_map_count bounds. MADV_SEQUENTIAL and MADV_RANDOM mark the regions so
+ * that a fault of a disk file's page there reads the pages from its own on, or
+ * its own alone, in place of those round it (VM_PROT_SEQREAD, vm.h), and
+ * MADV_NORMAL clears both marks; each is ENOMEM when a region cannot be split.
+ * Any other advice `madvise_known` takes changes nothing, and the rest is
+ * EINVAL, as Linux refuses an advice it does not define. A range with a page in
+ * no region is ENOMEM, as in Linux. A range that runs past user space is
+ * EINVAL, judged by the length as given: a length within a page of 4 GiB rounds
+ * up to 0, which would pass for an empty range.
  */
 long sys_madvise(isr_params_t *params)
 {

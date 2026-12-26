@@ -1,4 +1,4 @@
-.Dd December 25, 2026
+.Dd December 26, 2026
 .Dt PROC 5
 .Os
 .Sh NAME
@@ -3166,6 +3166,15 @@ for a mapping of a device object,
 for a locked region,
 .Ql io ,
 again for a mapping of a device object,
+.Ql sr
+and
+.Ql rr
+for a range
+.Xr madvise 2 Ns 's
+.Dv MADV_SEQUENTIAL
+or
+.Dv MADV_RANDOM
+marked,
 .Ql dc
 for a range
 .Xr madvise 2 Ns 's

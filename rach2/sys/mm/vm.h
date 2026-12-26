@@ -140,13 +140,20 @@
  * them. */
 #define VM_PROT_HUGEPAGE    0x1000000u
 #define VM_PROT_NOHUGEPAGE  0x2000000u
+/* Kept the same way: MADV_SEQUENTIAL or MADV_RANDOM said how the region will be
+ * read, as Linux's VM_SEQ_READ and VM_RAND_READ, by which a fault of a disk
+ * file's page chooses the pages to read with it (`disk_window`, filemap.c).
+ * Each clears the other and MADV_NORMAL both. */
+#define VM_PROT_SEQREAD     0x4000000u
+#define VM_PROT_RANDREAD    0x8000000u
 /* Whether the protection `prot` has Linux's VM_READ: PROT_READ was asked. */
 #define VM_READABLE(prot)   (((prot) & (VM_PROT_READ | VM_PROT_NOREAD)) == VM_PROT_READ)
 /* The bits a change of the access bits keeps. */
 #define VM_PROT_KEPT                                                                              \
     (VM_PROT_NOWRITE | VM_PROT_NOEXEC | VM_PROT_IO | VM_PROT_WC | VM_PROT_UC | VM_PROT_DONTFORK | \
      VM_PROT_LOCKS | VM_PROT_SEALED | VM_PROT_SECRET | VM_PROT_WIPEONFORK | VM_PROT_PKEY |        \
-     VM_PROT_ACCOUNT | VM_PROT_NORESERVE | VM_PROT_VVAR | VM_PROT_HUGEPAGE | VM_PROT_NOHUGEPAGE)
+     VM_PROT_ACCOUNT | VM_PROT_NORESERVE | VM_PROT_VVAR | VM_PROT_HUGEPAGE |                      \
+     VM_PROT_NOHUGEPAGE | VM_PROT_SEQREAD | VM_PROT_RANDREAD)
 
 /* The kind of a region, which /proc/PID/maps reports and the fault, fork
  * and brk paths read. */
@@ -739,13 +746,13 @@ int vm_protect_key(vm_space_t *vm, uintptr_t start, uintptr_t end, uint32_t prot
 
 /**
  * Set the bits `set` and clear the bits `clear` of VM_PROT_DONTFORK,
- * VM_PROT_SEALED, VM_PROT_WIPEONFORK, VM_PROT_HUGEPAGE and VM_PROT_NOHUGEPAGE
- * in the protection of each region of [start, end), which regions must
- * cover without a gap, splitting and merging as `vm_protect` does; the two
- * of huge pages leave device memory and the vDSO's data page as they are,
- * as Linux's hugepage_madvise passes over VM_SPECIAL. Returns 0; -1 for a
- * gap; -2 when a split has no room. An error leaves the regions as they
- * were.
+ * VM_PROT_SEALED, VM_PROT_WIPEONFORK, VM_PROT_HUGEPAGE, VM_PROT_NOHUGEPAGE,
+ * VM_PROT_SEQREAD and VM_PROT_RANDREAD in the protection of each region of
+ * [start, end), which regions must cover without a gap, splitting and merging
+ * as `vm_protect` does; the two of huge pages leave device memory and the
+ * vDSO's data page as they are, as Linux's hugepage_madvise passes over
+ * VM_SPECIAL. Returns 0; -1 for a gap; -2 when a split has no room. An error
+ * leaves the regions as they were.
  */
 int vm_advise(vm_space_t *vm, uintptr_t start, uintptr_t end, uint32_t set, uint32_t clear);
 
