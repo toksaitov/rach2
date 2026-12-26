@@ -2029,15 +2029,33 @@ static void data_mode_note(struct ext2_mount *em)
     }
 }
 
+/** Judge the orphan file of a volume with a journal that is mounted to be read
+ * and has no reason yet to be only read: it is refused for a damaged one, as a
+ * mount to write is and as Linux's is (`ext4_init_orphan_info`). `noload` does
+ * not come here, and is the way to read such a volume. 0, or the errors of
+ * `ext2_orphan_open`. */
+static int orphans_judge(struct ext2_mount *em)
+{
+    int rc = ext2_orphan_open(em);
+
+    ext2_orphan_close(em);
+    if (rc == -EIO) {
+        klog(KLOG_WARN, "ext2",
+             "refused: its orphan file is damaged: run e2fsck, or read it with ro,noload");
+    }
+    return rc;
+}
+
 /**
  * Bring a volume with a journal, which `ext2_log_load` has made empty where
  * that was due, to the mode it is mounted in: with `writable` the journal
  * opened, the orphans ended and the marks set (`ext2_log_begin`), and else,
- * after a replay, the marks cleared. The volume is not checked, since a replay
- * leaves it whole. One with an error is written all the same, as in Linux, and
- * one whose valid bit is clear, which a journal never needs, is left to
- * `e2fsck`. No writer is in. 0 for a mount that may write now; 1 for one that
- * only reads, with a reason in `*why` when it was to write; or -errno.
+ * after a replay, the marks cleared, and the orphan file judged where `*why` is
+ * NULL (`orphans_judge`). The volume is not checked, since a replay leaves it
+ * whole. One with an error is written all the same, as in Linux, and one whose
+ * valid bit is clear, which a journal never needs, is left to `e2fsck`. No
+ * writer is in. 0 for a mount that may write now; 1 for one that only reads,
+ * with a reason in `*why` when it was to write; or -errno.
  */
 static int mode_logged(struct ext2_mount *em, int writable, const char **why)
 {
@@ -2056,6 +2074,10 @@ static int mode_logged(struct ext2_mount *em, int writable, const char **why)
     }
     if (rc > 0 && (em->incompat & EXT2_INCOMPAT_RECOVER)) {
         left = ext2_log_leave(em);
+        rc = left != 0 ? left : rc;
+    }
+    if (rc > 0 && !*why) {
+        left = orphans_judge(em);
         rc = left != 0 ? left : rc;
     }
     return rc;
@@ -2080,16 +2102,17 @@ static int mode_plain(struct ext2_mount *em, int writable)
     return rc;
 }
 
-/** Put on the medium the error that the reading of a volume with a journal met
- * (`damage_note`), for a mount that was to write and only reads because of it.
- * init and bootctl send a volume to e2fsck by this bit, and `e2fsck -p` passes
- * over one that says it is clean. When the store fails, the mount still
- * reads. */
+/** Put on the medium the error that the reading of a volume with a journal met,
+ * for a mount that was to write and only reads because of it (`damage_note`),
+ * and for one that is refused, as Linux's `ext4_handle_error` does on every
+ * device that takes a write. init and bootctl send a volume to e2fsck by this
+ * bit, and `e2fsck -p` passes over one that says it is clean. When the store
+ * fails, the mount goes on as it would. */
 static void error_keep(struct ext2_mount *em)
 {
     int rc = 0;
 
-    if (em->state & ~em->state_stored & EXT2_ERROR_FS) {
+    if ((em->state & ~em->state_stored & EXT2_ERROR_FS) && !(em->dev->flags & BLOCK_READ_ONLY)) {
         em->opening = 1;
         rc = ext2_sb_store(em);
         em->opening = 0;
@@ -2104,8 +2127,8 @@ static void error_keep(struct ext2_mount *em)
  * volume is read: read-only when `flags` or the volume ask it, the latter by
  * the reason `why`, which is logged, or when its opening finds a reason, and
  * writable otherwise. A mount the driver makes read-only has VFS_MS_RDONLY
- * set in `mnt->flags`, and leaves the damage that made it so on the medium
- * (`error_keep`). 0 or -errno.
+ * set in `mnt->flags`. That one, and one refused here, leave the damage that
+ * made it so on the medium (`error_keep`). 0 or -errno.
  */
 static int mount_mode(struct ext2_mount *em, struct vfs_mount *mnt, uint32_t flags, const char *why)
 {
@@ -2115,6 +2138,9 @@ static int mount_mode(struct ext2_mount *em, struct vfs_mount *mnt, uint32_t fla
     em->readonly_why = why;
     rc = em->log.used ? mode_logged(em, writable, &why) : mode_plain(em, writable);
     if (rc < 0) {
+        if (em->log.used) {
+            error_keep(em);
+        }
         return rc;
     }
     em->mode = rc == 0 ? EXT2_MODE_RW : EXT2_MODE_RO;

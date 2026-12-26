@@ -3650,6 +3650,59 @@ static void damage_rows(void)
     }
 }
 
+/** An orphan file with a block whose magic or checksum is wrong refuses a mount
+ * to write and one to read, with nothing written but the superblock, whose
+ * error bit then sends the volume to e2fsck: `e2fsck -p` leaves it whole. A
+ * device that takes no write gets none, and `noload` reads the volume. */
+static void orphan_damage_rows(void)
+{
+    static const char *const asks[] = {"a mount to write", "a mount to read", "a device to read",
+                                       "noload"};
+    static const int at[] = {8, 4}; /* the magic's and the checksum's place from the end */
+    int i;
+
+    for (i = 0; i < 16; i++) {
+        const struct shape *s = i >> 3 ? &shapes[3] : &fours[0];
+        int ask = i & 3, wrong = i >> 2 & 1, reads = ask == 3 || (wrong && i >> 3), rc, clean;
+        uint8_t *v = volume_make(s), *mended;
+        uint32_t bs = v_block(v), k = v_map(v, rd32(v + SB + 640), 1);
+        const char *said;
+        uint64_t bytes;
+
+        v[(uint64_t)(k + 1) * bs - (uint32_t)at[wrong]] ^= 1;
+        row_begin(v, s->name);
+        recording = 0;
+        step = asks[ask];
+        written = 0;
+        dev.flags |= ask == 2 ? BLOCK_READ_ONLY : 0;
+        rc = volume_mount(s->type, ask == 1 || ask == 3 ? VFS_MS_RDONLY : 0,
+                          ask == 3 ? "noload" : "");
+        check(rc == (reads ? 0 : -EIO), "damage %d: %d: %.300s", wrong, rc, records);
+        check(reads || strstr(records, wrong ? "bad checksum" : "bad magic") != 0,
+              "damage %d: no reason is given: %.300s", wrong, records);
+        check(reads || ask == 0 || strstr(records, "ro,noload") != 0, "no way out is given");
+        if (rc == 0) {
+            went(volume_unmount(), "the unmount");
+        }
+        dev.flags &= ~(uint32_t)BLOCK_READ_ONLY;
+        clean = reads || ask == 2;
+        check(v_error(disk) == !clean, "damage %d: the error on the disk is %d", wrong,
+              v_error(disk));
+        check(!(ask >= 2) || written == 0, "%ld writes", written);
+        check(memcmp(disk + 4096, v + 4096, disk_bytes - 4096) == 0 || reads,
+              "damage %d: a block changed", wrong);
+        if (!clean) {
+            said = fsck(disk, "-p", &rc);
+            check(rc == 1, "e2fsck -p says %d: %.250s", rc, said);
+            mended = image_read(fix_path("judged.img"), &bytes);
+            said = fsck(mended, "-fn", &rc);
+            check(rc == 0, "e2fsck -p left faults: %d: %.250s", rc, said);
+            free(mended);
+        }
+        free(v);
+    }
+}
+
 /** Meet damage on a mount with `errors=panic`. Whether the kernel stopped. */
 static int panicked(void)
 {
@@ -3799,6 +3852,7 @@ int main(int argc, char **argv)
                   {"--error-only", error_rows},
                   {"--error-again-only", error_again_rows},
                   {"--damage-only", damage_rows},
+                  {"--orphan-damage-only", orphan_damage_rows},
                   {"--panic-only", panic_rows},
                   {"--options-only", options_rows},
                   {"--four-only", four_rows},

@@ -36,14 +36,15 @@
  * is not a directory, for `noload` on a mount to write of a volume to replay,
  * or for another value of `errors=` or `data=`; -EROFS for a journal to replay
  * on a device that takes no write; -EIO when the device fails a read or a
- * write; the errors of a replay (`jbd2_recover`), logged with the reason; and
- * -ENOMEM. It mounts read-only, with the reason recorded, a volume with an
- * unknown read-only-compatible feature, one whose journal cannot be used, and
- * one with a journal whose valid bit is clear. A remount to writable of a
- * volume that its features or its journal keep read-only is -EROFS, and of one
- * that somebody else changed under an inode in use -EUCLEAN. A volume
- * without a journal that has blocks below 4096 bytes is written as on a mount
- * with `dirsync`, each change on the device before the next.
+ * write, or for a damaged orphan file but with `noload`, the error bit set; the
+ * errors of a replay (`jbd2_recover`), logged with the reason; and -ENOMEM. It
+ * mounts read-only, with the reason recorded, a volume with an unknown
+ * read-only-compatible feature, one whose journal cannot be used, and one with
+ * a journal whose valid bit is clear. A remount to writable of a volume that
+ * its features or its journal keep read-only is -EROFS, and of one that
+ * somebody else changed under an inode in use -EUCLEAN. A volume without a
+ * journal that has blocks below 4096 bytes is written as on a mount with
+ * `dirsync`, each change on the device before the next.
  *
  * `file_locked` is set: the operations lock each inode on its own
  * (`node_lock`), the mount's allocator apart, and the VFS

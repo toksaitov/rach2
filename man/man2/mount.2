@@ -834,6 +834,11 @@ A volume with a journal is not checked by the kernel.
 One that was to be mounted writable, and whose group descriptors, journal or
 orphan file are damaged, is mounted read-only with its error bit set, so that
 e2fsck checks it.
+One whose orphan file has a block that is damaged is refused with
+.Er EIO ,
+also a mount to read, and gets its error bit too;
+.Ql ro,noload
+reads it.
 .Pp
 A fault an ext2 mount meets later sets the error bit on a writable
 mount and then, as Linux's
