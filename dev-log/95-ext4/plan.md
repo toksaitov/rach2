@@ -584,10 +584,9 @@ Disks:
 
 The boot menu:
 
-* What a loss of power left of a block without its first line, when the installed system's `bootctl` was writing the menu, can start one image at every start with no menu shown, before any trial put in later. Nothing tells it from an entry of the user's own, so it stays until `bootctl config` puts a menu in. This milestone's `bootctl` leaves no such piece. The installed system has it.
-* An entry that a person has put behind one of `bootctl`'s blocks moves up when that block is replaced, and a loss of power in that write can leave the slot without it. The menu in front of the block stays. The installed system's write leaves a mix of the old menu and the new one there.
-* A slot in which a block already stands behind a line that ends in a backslash keeps both until that block is next replaced or taken out, or until `bootctl config`. With recovery's check there, each start goes to recovery. Only an older `bootctl`, or a menu put in with the two in it, leaves such a slot. The installed system has it.
-* With Windows line ends in the menu, `bootctl status` can print a carriage return behind the volumes of recovery's check. The installed system has it.
+* The rest of an entry of a person's own, whose start a loss of power took, can start its kernel at every start with no menu shown. Nothing tells it from commands that were written so. `bootctl status` and each command that writes the disk name it, and it stays until `bootctl config` puts a menu in. The entry of a trial root's block that lost its first line alone stays too, and is named once. This milestone's `bootctl` leaves no such rest. The installed system has it.
+* A menu slot that has no room for a new block gets some by taking out the comments that stand where older blocks were, and an entry that a person has put behind one moves up then. A loss of power in that one write can leave the slot without it. The menu in front of the comment stays.
+* A slot that an older `bootctl` left with a part of recovery's check that GRUB runs at every start is mended by the next `bootctl` command that writes the disk. Recovery gives one itself only for a check that was armed for a root image. After `bootctl fsck` by hand each start goes to recovery until a person gives such a command there. The installed system has it.
 
 Memory and FUSE:
 
@@ -677,6 +676,10 @@ Files and disks:
 | When the last line of a menu of the user's own ended in a backslash, GRUB joined the block that `bootctl` put behind it to that line, and ran the commands of recovery's check at every start | Such a line has no end and is taken out before a block is put there | `5271d58340`, `7c581e0e06` |
 | With a menu of 4 MiB, where the slot that Rach2 makes has 8 KiB, `bootctl` could write past its buffer | The menu is refused as too long for a block | `be63f09328` |
 | When a menu of the user's own was put in and its file had no newline at the end, GRUB could drop its last `if` or entry | The last line gets its newline | `13d081ef6f` |
+| An entry that a person had put behind one of `bootctl`'s blocks in the menu could be gone when the power went while that block was replaced | The entry stays where it is: a comment takes the place of the old block, and the new one goes behind the entry | `3094233a47` |
+| Such a loss of power could also leave the end of a block without its start in the menu, and GRUB then started one image at every start with no menu shown | The next `bootctl` command that writes the disk takes that rest out and says so, and `bootctl status` names it | `cea4563748` |
+| In a menu where an older `bootctl` had already put recovery's check behind a line that ends in a backslash, each start went to recovery until the block was replaced | The next `bootctl` command that writes the disk takes the line out and says so, and `bootctl status` names it | `5f112d2381` |
+| With Windows line ends in the menu, `bootctl status` printed a carriage return behind the volumes of recovery's check and behind the trial root's image | It prints none | `130c743b35` |
 | On a USB stick a loss of power while a partition grew, or while a new kernel or boot loader was put in place, could leave neither copy of the partition table, or a boot loader in part | Each such write is on the stick before the next one begins | `8c288150b0` |
 | A disk on the old ATA driver that had not answered a write for half a minute, and then went on, could take the next write at the first one's place, and that write was answered as good | A command that is given up is ended in the drive too, before the next one is sent | `145de8428b` |
 | A `sync` could be answered as good though a disk on the old ATA driver had failed to write out its cache | The failure reaches the `sync` | `28aeccbff8` |
