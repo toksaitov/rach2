@@ -5711,7 +5711,9 @@ static void wb_err_record(uint32_t *seq, int rc)
 
 /** The errno of the sequence `seq` when it has moved since the cursor
  * `*seen` last looked, with the sequence marked reported and the cursor
- * moved to it, else 0, as Linux's errseq_check_and_advance. The caller
+ * moved to it, else 0, as Linux's errseq_check_and_advance. The error is
+ * told only once, so a call that has it is not run again for the memory it
+ * was refused before (`call_refused`), which would answer 0. The caller
  * holds `wb_err_lock`. */
 static int wb_err_check(uint32_t *seq, uint32_t *seen)
 {
@@ -5720,6 +5722,9 @@ static int wb_err_check(uint32_t *seq, uint32_t *seen)
     }
     *seq |= WB_ERR_SEEN;
     *seen = *seq;
+    if (current_proc) {
+        current_proc->call_refused = 0;
+    }
     return -(int)(*seq & WB_ERR_MASK);
 }
 

@@ -2460,13 +2460,17 @@ int filemap_sync_file(const struct open_file *ofd)
 static int file_fsyncs, file_fdatasyncs, file_sync_answer;
 static uint32_t file_synced; /* `file_written` at the last fdatasync */
 
-/** Count an fsync of the model file. */
+/** Count an fsync of the model file, whose ENOMEM is a refusal that marks the
+ * call. */
 int vfs_fsync(struct vfs_mount *mnt, void *handle, uint32_t *seen)
 {
     (void)mnt;
     (void)handle;
     (void)seen;
     file_fsyncs++;
+    if (file_sync_answer == -ENOMEM) {
+        current_proc->call_refused = 1;
+    }
     return file_sync_answer;
 }
 
@@ -3307,6 +3311,9 @@ static void write_synced_rows(void)
     file_sync_answer = -EIO;
     check(write_ends(VFS_MS_SYNCHRONOUS, 0, -EIO, 0, 1),
           "a sync that fails is the answer of the write on a mount with sync");
+    file_sync_answer = -ENOMEM;
+    check(write_ends(0, OFD_SYNC, -ENOMEM, 1, 0) && current_proc->call_refused == 0,
+          "a write whose sync was refused memory is not run again");
     file_sync_answer = 0;
 }
 

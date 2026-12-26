@@ -1155,6 +1155,20 @@ int vfs_write_syncs(const struct vfs_mount *mnt, void *handle)
     return 1;
 }
 
+/** `sync_entry` at the end of a write through `entry` whose bytes are in the
+ * file. One that fails takes the mark of a refusal off the call
+ * (`call_refused`), which would run again and write them twice. */
+static long sync_written(fd_entry_t *entry,
+                         int (*sync_op)(struct vfs_mount *mnt, void *handle, uint32_t *seen))
+{
+    long rc = sync_entry(entry, sync_op);
+
+    if (rc < 0) {
+        current_proc->call_refused = 0;
+    }
+    return rc;
+}
+
 /**
  * The end of a write of `written` bytes, or of its -errno, through `entry`:
  * on a description opened with O_SYNC the file synced as fsync syncs it,
@@ -1188,7 +1202,7 @@ static long write_synced(fd_entry_t *entry, long written, const struct file_writ
         }
         return written;
     }
-    rc = sync_entry(entry, (st & OFD_SYNC) == OFD_SYNC ? vfs_fsync : vfs_fdatasync);
+    rc = sync_written(entry, (st & OFD_SYNC) == OFD_SYNC ? vfs_fsync : vfs_fdatasync);
     if (rc >= 0 && direct && state->lo < state->hi) {
         vfs_uncache(ofd->vmnt, ofd->fhandle, state->lo, state->hi - state->lo);
     }
@@ -19545,7 +19559,7 @@ static long rwv2_transfer(isr_params_t *params, fd_entry_t *entry, uintptr_t add
         rc = iov_at(entry ? entry : fd_get(current_proc->fds, fd), addr, count, pos, write);
     }
     if (rc > 0 && write && entry && (flags & (RWF_DSYNC | RWF_SYNC))) {
-        long synced = sync_entry(entry, (flags & RWF_SYNC) ? vfs_fsync : vfs_fdatasync);
+        long synced = sync_written(entry, (flags & RWF_SYNC) ? vfs_fsync : vfs_fdatasync);
 
         if (synced < 0) {
             return synced;
