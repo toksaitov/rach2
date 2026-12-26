@@ -76,12 +76,12 @@ int inotify_mount_watched(const struct vfs_mount *mnt);
  * it is in, as Linux's `__fsnotify_parent` and `fsnotify` read the inode's
  * `i_fsnotify_mask` before any lock (fs/notify/fsnotify.c). Takes no lock and
  * does not sleep, but to read a number that may have changed
- * (`vfs_numbers_move`). A device's answer is whether its node's file system is
- * watched at all. The answer 1 may be for another file's watch, whose slot of
- * the table the file shares, and is given while the directory's number is not
- * known, for the first event after a rename to another directory among others.
+ * (`vfs_numbers_move`), and that of a device's node for its first event. The
+ * answer 1 may be for another file's watch, whose slot of the table the file
+ * shares, and is given while the directory's number is not known, for the first
+ * event after a rename to another directory among others.
  */
-int inotify_desc_wanted(const struct open_file *ofd, uint32_t mask);
+int inotify_desc_wanted(struct open_file *ofd, uint32_t mask);
 
 /* fs.inotify, at Linux's defaults: the instances and the watches one user
  * may have, and the events an instance may queue before the next one is
@@ -126,13 +126,14 @@ void inotify_child(struct vfs_mount *mnt, uint64_t dir_ino, const char *name, ui
  * in /dev or made by mknod, while its mount is watched. Reads the node's
  * attributes, which may sleep.
  */
-struct vfs_mount *inotify_desc_file(const struct open_file *ofd, uint64_t *ino);
+struct vfs_mount *inotify_desc_file(struct open_file *ofd, uint64_t *ino);
 
 /** An event of an open file or device (`inotify_desc_file`): to its
  * directory's watches (`inotify_desc_dir`) and then to its own, but not to
  * those with IN_EXCL_UNLINK once the name it was opened by is gone; nothing
- * while there is no watch, or for a description of anything else. The caller
- * holds no lock of the file. May sleep. */
+ * while there is no watch, or for a description of anything else. IN_ACCESS and
+ * IN_MODIFY of a FIFO or a device go to its own watches alone, as on Linux. The
+ * caller holds no lock of the file. May sleep. */
 void inotify_desc(struct open_file *ofd, uint32_t mask);
 
 /** `inotify_desc` for a change that Linux makes by `notify_change`, that of the

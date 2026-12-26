@@ -237,7 +237,9 @@ struct open_file {
     void *fhandle;
     /* With `vmnt`, the inode number the file had when it was opened: the key
      * a FIFO's pipe is found by, and the file's locks, on a type other than
-     * KRFFS, FAT32, exFAT and FUSE's, which find both by `vnode` instead. */
+     * KRFFS, FAT32, exFAT and FUSE's, which find both by `vnode` instead.
+     * Without `vmnt`, the number of a device's node, once inotify has asked
+     * for it (OFD_WATCH_INO). */
     uint64_t ino;
     /* The description lock: read, write, lseek, getdents64 and ftruncate
      * hold the description for the length of the operation, so a sharer
@@ -317,11 +319,15 @@ struct open_file {
 
 /* An open(2) made the description, which reports its open and close, and
  * made it for writing; the file it is open on is a directory; the open
- * created the file, which the open's own report reads and clears. */
+ * created the file, which the open's own report reads and clears; the file is
+ * a FIFO, whose reads and writes its directory does not hear of; and `ino` is
+ * the number of a device's node, which inotify asked for. */
 #define OFD_WATCH_OPEN  1u
 #define OFD_WATCH_WRITE 2u
 #define OFD_WATCH_DIR   4u
 #define OFD_WATCH_MADE  8u
+#define OFD_WATCH_FIFO  16u
+#define OFD_WATCH_INO   32u
 
 /*
  * A file descriptor: what it refers to and the descriptor's own flags. A
@@ -384,6 +390,7 @@ static __inline__ unsigned fd_access_mode(const fd_entry_t *e)
 #define FD_MODE_RAW_POS  0x08u /* the offset is a raw disk window's `raw_offset` */
 #define FD_MODE_UNSIGNED 0x10u /* offsets are unsigned (FMODE_UNSIGNED_OFFSET) */
 #define FD_MODE_POS_HELD 0x20u /* an ops-backed transfer holds the description */
+#define FD_MODE_TOLD     0x40u /* inotify may hear of its reads and writes */
 
 /* The most chunks a table has (fd.c), enough for FD_NR_OPEN_MAX. */
 #define FD_CHUNKS 22
