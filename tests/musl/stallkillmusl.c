@@ -40,9 +40,13 @@
  * It prints STALLKILLMUSL OK and exits 0 when every check held, or
  * STALLKILLMUSL FAIL with the reason of each that failed and exits 1. Run it
  * as root on a machine of 128 MiB and two processors with no other area on,
- * from the debug shell, with a disk of 1 GiB whose first partition mkswap
- * has prepared, under KVM: under TCG a fault's own work takes as long as
- * its read, and the stall never holds 50% for long:
+ * from the debug shell, under KVM, with a disk of 1 GiB whose first partition
+ * mkswap has prepared and which QEMU holds to 5000 requests a second
+ * (throttling.iops-total=5000). The rule judges the thrasher's own pressure,
+ * as systemd-oomd does, and that passes 50% only where its threads wait for
+ * the disk most of the time: on a disk as fast as the host's memory the
+ * thrasher stands at 50% here and at 30% on Linux 6.18, and under TCG a
+ * fault's own work takes as long as its read:
  *
  *     exec /musl/stallkillmusl /dev/disk0p1
  */
