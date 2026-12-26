@@ -212,6 +212,13 @@ int ext2_tx_begin(struct ext2_mount *mount, struct ext2_tx *t, uint32_t blocks, 
     return 0;
 }
 
+/** A handle has the room it asks for, up to the blocks it is counted by. */
+int ext2_tx_holds(struct ext2_mount *mount, uint32_t blocks, uint32_t revokes)
+{
+    (void)revokes;
+    return !mount->journal || blocks <= BLOCKS;
+}
+
 int ext2_tx_more(struct ext2_mount *mount, uint32_t blocks, uint32_t revokes)
 {
     (void)mount;

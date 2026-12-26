@@ -49,8 +49,9 @@ puts a hole as long as the range before what the file has at
 .Fa offset .
 When the volume fills up on the way, the file has grown as far as there was
 room.
-A crash while a range is collapsed or inserted in a file of very many
-extents may leave the hole at another place of the file.
+A crash while a range is collapsed or inserted leaves the file as it was or as
+it was to be, unless the file has more extents than one transaction of the
+journal can move: then it may leave the hole at another place of the file.
 .Pp
 On ext2 and ext3, which keep no block reserved ahead of its data, each hole in
 the range is given a block by a write of zeros, where Linux's ext2 answers

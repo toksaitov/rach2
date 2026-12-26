@@ -494,6 +494,10 @@ static int tx_poor;
  * on a volume in use; otherwise its end gives them back. */
 static int tx_holds;
 
+/* What a row does after each end of a handle, where a commit may find the
+ * volume, or NULL. */
+static void (*tx_seen)(void);
+
 /** Let the cache have the buffers of a handle that ends. */
 static void tx_let(void)
 {
@@ -515,6 +519,13 @@ int ext2_tx_begin(struct ext2_mount *em, struct ext2_tx *t, uint32_t blocks, uin
     }
     t->em = em;
     return 0;
+}
+
+/** A handle has as much room as the journal's share of the cache. */
+int ext2_tx_holds(struct ext2_mount *em, uint32_t blocks, uint32_t revokes)
+{
+    (void)revokes;
+    return !em->journal || blocks <= host_cache_target / 2;
 }
 
 int ext2_tx_more(struct ext2_mount *em, uint32_t blocks, uint32_t revokes)
@@ -548,6 +559,9 @@ int ext2_tx_room(struct ext2_mount *em, uint32_t blocks, uint32_t revokes)
     }
     tx_ends -= tx_ends > 0;
     tx_let();
+    if (tx_seen) {
+        tx_seen();
+    }
     tx.forgot = 0;
     tx.room = blocks;
     tx.revokes = revokes;
@@ -562,6 +576,9 @@ void ext2_tx_end(struct ext2_tx *t)
     t->em = 0;
     if (tx.depth == 0) {
         tx_let();
+        if (tx_seen) {
+            tx_seen();
+        }
     }
 }
 
@@ -2967,6 +2984,116 @@ static void bytes_rows(void)
     }
 }
 
+/* ---- what a stop leaves of a range taken out or put in ---- */
+
+#define WHOLE_BLOCKS 12000u
+
+/* What a file maps, by the volume: its size, and for each block twice the
+ * volume's block with 1 more for an unwritten one, or 0. */
+struct whole_map {
+    uint64_t size;
+    uint64_t at[WHOLE_BLOCKS];
+};
+
+/* The file that a range is taken out of or put in: as it was, as it is to be,
+ * and as an end of a handle finds it; the ends seen, and those that found it
+ * neither way. */
+static struct {
+    uint32_t ino;
+    struct whole_map was, will, now;
+    uint32_t ends, parts;
+} whole;
+
+/** Read what the file maps on the volume into `m`. */
+static void whole_read(struct whole_map *m)
+{
+    const uint8_t *slot = v_inode(whole.ino);
+    struct ref r;
+    uint32_t i, k;
+
+    volume_sync();
+    memset(m, 0, sizeof(*m));
+    m->size = rd32(slot + 4) | (uint64_t)rd32(slot + 108) << 32;
+    ref_read(&r, whole.ino);
+    check(!r.fault && r.end <= WHOLE_BLOCKS, "the end of a handle: a bad %s, %lu blocks",
+          r.fault ? r.fault : "end", (unsigned long)r.end);
+    for (i = 0; i < r.n && !r.fault && r.end <= WHOLE_BLOCKS; i++) {
+        for (k = 0; k < r.e[i].count; k++) {
+            m->at[r.e[i].index + k] = (r.e[i].phys + k) * 2 + (uint32_t)r.e[i].unwritten;
+        }
+    }
+    ref_free(&r);
+}
+
+/** Judge the file at the end of a handle. */
+static void whole_seen(void)
+{
+    whole_read(&whole.now);
+    whole.ends++;
+    whole.parts += memcmp(&whole.now, &whole.was, sizeof(whole.now)) != 0 &&
+                   memcmp(&whole.now, &whole.will, sizeof(whole.now)) != 0;
+}
+
+/** Take a range of the file `n` out, or put one in, by chance, while a handle
+ * gets no more room than it began with after a few leaves. */
+static void whole_change(struct ext2_node *n)
+{
+    uint32_t bs = v_block(), end = (uint32_t)(n->size / bs), from = chance(end - 1);
+    uint32_t by = 1 + chance(chance(3) ? 9 : end / 2), rest = end - from, parts = whole.parts;
+    int down = from + by < end && (chance(2) || end + by > WHOLE_BLOCKS), rc;
+
+    by = down || end + by <= WHOLE_BLOCKS ? by : 1;
+    whole_read(&whole.was);
+    memset(&whole.will, 0, sizeof(whole.will));
+    memcpy(whole.will.at, whole.was.at, from * sizeof(whole.will.at[0]));
+    whole.will.size = down ? whole.was.size - by * bs : whole.was.size + by * bs;
+    memcpy(whole.will.at + from + (down ? 0 : by), whole.was.at + from + (down ? by : 0),
+           (rest - (down ? by : 0)) * sizeof(whole.will.at[0]));
+    tx_tight = chance(3) ? (long)chance(6) : -1;
+    tx_seen = whole_seen;
+    rc = ext2_fallocate(&mnt, n, down ? COLLAPSE : INSERT, (uint64_t)from * bs, (uint64_t)by * bs);
+    tx_seen = 0;
+    tx_tight = -1;
+    whole_read(&whole.now);
+    check(rc == 0 && memcmp(&whole.now, &whole.will, sizeof(whole.now)) == 0,
+          "%u blocks at %u of %u, down %d: %d, size %lu: %.120s", by, from, end, down, rc,
+          (unsigned long)whole.now.size, records);
+    check(whole.parts == parts, "%u blocks at %u of %u, down %d: done in part at %u ends", by, from,
+          end, down, whole.parts - parts);
+}
+
+/** A range taken out of a file or put in, whose tree a transaction holds: the
+ * end of each handle, after which the power may go, finds the file as it was or
+ * as it is to be. */
+static void whole_rows(void)
+{
+    static const struct {
+        uint32_t bs, pieces, steps;
+    } files[] = {{1024, 2, 40}, {4096, 3, 40}, {1024, 300, 60}, {1024, 2400, 60}};
+    uint32_t target = host_cache_target, v, i;
+
+    host_cache_target = 2 * TX_BLOCKS;
+    for (v = 0; v < sizeof(files) / sizeof(files[0]); v++) {
+        struct ext2_node *n = form_begin(files[v].bs, 32);
+        uint32_t bs = files[v].bs;
+        int fell = fails;
+
+        whole.ino = n->ino;
+        whole.ends = whole.parts = 0;
+        for (i = 0; i < files[v].pieces; i++) {
+            check(ext2_fallocate(&mnt, n, 0, 4ul * i * bs, 3 * bs) == 0, "piece %u", i);
+        }
+        for (i = 0; i < files[v].steps && n->size > 2 * bs && fails < fell + 3; i++) {
+            whole_change(n);
+        }
+        printf("%u ranges of a file of %u pieces: %u ends of a handle, %u in part\n", i,
+               files[v].pieces, whole.ends, whole.parts);
+        ext2_node_lock(n);
+        file_end(n, "ranges taken out and put in");
+    }
+    host_cache_target = target;
+}
+
 /* ---- the largest files ---- */
 
 /** The end of the longest file of `most` bytes, on a volume of `bs`-byte blocks
@@ -3650,7 +3777,7 @@ int main(int argc, char **argv)
         {"failures", failures_rows}, {"stops", stops_rows},   {"directory", directory_rows},
         {"bytes", bytes_rows},       {"moves", moves_rows},   {"ranges", ranges_rows},
         {"wide", wide_rows},         {"far", far_rows},       {"given", given_rows},
-        {"large", large_rows},       {"ends", ends_rows}};
+        {"large", large_rows},       {"ends", ends_rows},     {"whole", whole_rows}};
     char flag[32];
     unsigned i;
 

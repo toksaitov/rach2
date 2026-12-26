@@ -1295,6 +1295,7 @@ int ext2_release_inode(struct ext2_mount *em, struct ext2_node *n);
 
 /* ext2_tx.c: handles on the journal; without one each does nothing */
 int ext2_tx_begin(struct ext2_mount *em, struct ext2_tx *tx, uint32_t blocks, uint32_t revokes);
+int ext2_tx_holds(struct ext2_mount *em, uint32_t blocks, uint32_t revokes);
 int ext2_tx_more(struct ext2_mount *em, uint32_t blocks, uint32_t revokes);
 int ext2_tx_room(struct ext2_mount *em, uint32_t blocks, uint32_t revokes);
 void ext2_tx_end(struct ext2_tx *tx);

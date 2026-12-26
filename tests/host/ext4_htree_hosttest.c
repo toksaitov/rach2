@@ -286,6 +286,15 @@ int ext2_tx_begin(struct ext2_mount *m, struct ext2_tx *t, uint32_t blocks, uint
     return 0;
 }
 
+/** A handle has the room it asks for. */
+int ext2_tx_holds(struct ext2_mount *m, uint32_t blocks, uint32_t revokes)
+{
+    (void)m;
+    (void)blocks;
+    (void)revokes;
+    return 1;
+}
+
 int ext2_tx_more(struct ext2_mount *m, uint32_t blocks, uint32_t revokes)
 {
     (void)revokes;

@@ -1284,14 +1284,16 @@ static int range_punch(struct file_range *r)
  * whole blocks or one that reaches the end; or -errno. */
 static int range_collapse(const struct file_range *r)
 {
-    int rc;
+    int rc, tries = 0;
 
     if ((((uint32_t)r->at | (uint32_t)r->end) & (r->em->block_size - 1)) != 0 ||
         r->end >= r->n->size) {
         return -EINVAL;
     }
-    rc = range_drop(r);
-    return rc != 0 ? rc : ext4_extent_shift(r->em, r->n, r->last, r->last - r->first, 1);
+    do {
+        rc = ext4_extent_collapse(r->em, r->n, r->first, r->last);
+    } while (ext2_space_again(r->em, rc, &tries));
+    return rc;
 }
 
 /** `fallocate` with FALLOC_FL_INSERT_RANGE: a hole as long as the range is put

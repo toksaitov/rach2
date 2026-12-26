@@ -1196,25 +1196,15 @@ static int tree_narrow(struct ext2_mount *em, struct ext2_node *n)
     return rc != 0 ? rc : 1;
 }
 
-/** `ext4_extent_unmap`, and with `unused` `ext4_extent_trim`, with `*to` as
- * `tree_cut` leaves it. An empty range ends it at once: only the look for a
- * range's end judges the root, which `tree_narrow` trusts. */
-static int tree_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t *to,
-                      int unused)
+/** Release what `n` has in [`from`, `*to`), which is not empty, in the caller's
+ * handle, which is opened again between two rounds when it has no room for the
+ * next. `unused` and `*to` are as `tree_cut` has them. Only the look for the
+ * range's end judges the root, which `tree_narrow` trusts. 0 or -errno. */
+static int unmap_rounds(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t *to,
+                        int unused)
 {
-    struct ext2_tx tx;
-    int rc, err;
+    int rc = 0, err;
 
-    if (!em->journal) {
-        return -EROFS;
-    }
-    if (from >= *to) {
-        return 0;
-    }
-    rc = ext2_tx_begin(em, &tx, UNMAP_ROOM, UNMAP_REVOKES);
-    if (rc != 0) {
-        return rc;
-    }
     while (rc == 0) {
         rc = n->fenced || (em->dev->flags & BLOCK_WRITE_FAILED)
                  ? -EIO
@@ -1234,12 +1224,33 @@ static int tree_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from,
         rc = rc < 0 || err == 0 ? rc : err;
         sched_service_point();
     }
-    ext2_tx_end(&tx);
-    if (rc < 0) {
+    return rc < 0 ? rc : 0;
+}
+
+/** `ext4_extent_unmap`, and with `unused` `ext4_extent_trim`, with `*to` as
+ * `tree_cut` leaves it. */
+static int tree_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t *to,
+                      int unused)
+{
+    struct ext2_tx tx;
+    int rc;
+
+    if (!em->journal) {
+        return -EROFS;
+    }
+    if (from >= *to) {
+        return 0;
+    }
+    rc = ext2_tx_begin(em, &tx, UNMAP_ROOM, UNMAP_REVOKES);
+    if (rc != 0) {
         return rc;
     }
-    ext2_em_balance(em);
-    return 0;
+    rc = unmap_rounds(em, n, from, to, unused);
+    ext2_tx_end(&tx);
+    if (rc == 0) {
+        ext2_em_balance(em);
+    }
+    return rc;
 }
 
 int ext4_extent_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t to)
@@ -1261,11 +1272,14 @@ int ext4_extent_trim(struct ext2_mount *em, struct ext2_node *n, uint32_t from, 
  * with the first extent of a leaf the entries above it that lead there. The
  * leaves are gone over in an order that keeps the tree sound after each one:
  * from the range on when the extents move down, and from the end when they move
- * up. One handle has them all where the transaction has the room. When it has
- * not, a stop between two handles leaves a hole as long as the range at another
+ * up. The nodes are counted first, and one handle has them all, with the
+ * release of a range taken out, when a transaction holds so many: a stop then
+ * leaves the file as it was or as it was to be. A file with more is moved in
+ * rounds, and a stop between two leaves a hole as long as the range at another
  * place than the caller asked for, as it does on Linux, and loses no block.
  */
-#define SHIFT_ROOM (TREE_DEPTH + 2) /* a leaf, the nodes above it, the inode, the superblock */
+#define SHIFT_BESIDE 2 /* the inode and the superblock, beside the nodes */
+#define SHIFT_ROOM   (TREE_DEPTH + SHIFT_BESIDE) /* for a leaf and the nodes above it */
 
 /* What a walk over the leaves does with each. */
 #define SHIFT_LOOK  0 /* read and check it */
@@ -1278,8 +1292,12 @@ struct tree_shift {
     struct ext2_node *n;
     uint32_t from, by;
     int down;
-    uint32_t at; /* a block of the file that the next leaf maps */
-    int over;    /* there is no next leaf */
+    uint32_t at;    /* a block of the file that the next leaf maps */
+    int over;       /* there is no next leaf */
+    int whole;      /* the handle has the room for every node of the move */
+    uint32_t nodes; /* the nodes a SHIFT_LOOK went over */
+    uint32_t early; /* those of them on the way of a leaf that begins before `from` */
+    uint32_t runs;  /* and the extents in such leaves */
 };
 
 /** Move the entries [`i`, `end`) of node `p` that begin at `s->from` or
@@ -1372,9 +1390,10 @@ static uint32_t shift_fresh(const struct tree_path *path, ext2_blk_t *seen)
 }
 
 /** Go over the next leaves of `s`, `*leaves` at most, and do `what` with each
- * (SHIFT_). `*leaves` becomes the number done. A SHIFT_LEAVE asks for the room
- * of each leaf but the first, which the caller's handle has. 0; 1 when the
- * handle has no room for more; or -errno. */
+ * (SHIFT_). `*leaves` becomes the number done. A SHIFT_LOOK counts what it goes
+ * over in `s`. A SHIFT_LEAVE asks for the room of each leaf but the first,
+ * which the caller's handle has, unless it has that of all (`s->whole`). 0; 1
+ * when the handle has no room for more; or -errno. */
 static int shift_walk(struct tree_shift *s, uint32_t *leaves, int what)
 {
     ext2_blk_t seen[TREE_DEPTH + 1] = {0, 0, 0, 0, 0, 0};
@@ -1384,9 +1403,17 @@ static int shift_walk(struct tree_shift *s, uint32_t *leaves, int what)
 
     for (*leaves = 0; *leaves < most && !s->over; ++*leaves) {
         rc = tree_find(s->em, s->n, s->at, &path);
-        if (rc == 0 && what == SHIFT_LEAVE) {
+        if (rc == 0 && what != SHIFT_MAKE) {
             fresh = shift_fresh(&path, seen);
-            rc = *leaves > 0 ? ext2_tx_more(s->em, fresh, 0) : 0;
+            if (what == SHIFT_LEAVE) {
+                rc = *leaves > 0 && !s->whole ? ext2_tx_more(s->em, fresh, 0) : 0;
+            } else {
+                s->nodes += fresh;
+                if (path.step[path.depth].first < s->from) {
+                    s->early = s->nodes;
+                    s->runs += path.step[path.depth].count;
+                }
+            }
         }
         if (rc == 0 && what != SHIFT_LOOK) {
             rc = shift_leaf(s, &path, what == SHIFT_MAKE);
@@ -1488,12 +1515,58 @@ static int shift_part(struct ext2_mount *em, struct ext2_node *n, uint32_t from,
     return rc != 0 ? rc : err;
 }
 
+/** Set `s` to the move of what `n` has from block `from` on by `by` blocks,
+ * which begins with the leaf of that block when it goes `down`, and with the
+ * last one when it goes up. */
+static void shift_begin(struct tree_shift *s, struct ext2_mount *em, struct ext2_node *n,
+                        uint32_t from, uint32_t by, int down)
+{
+    k_memset(s, 0, sizeof(*s));
+    s->em = em;
+    s->n = n;
+    s->from = from;
+    s->by = by;
+    s->down = down;
+    s->at = down ? from : TREE_END - 1;
+}
+
+/** Read and check all leaves of the move `s`, before the first is changed, and
+ * take their number of nodes from the walk: the room that a handle for the
+ * whole move needs, or that of one leaf when no transaction holds so much, into
+ * `*room`. 0 or -errno. */
+static int shift_look(struct tree_shift *s, uint32_t *room)
+{
+    struct tree_shift look = *s;
+    uint32_t leaves = ~0u;
+    int rc = shift_walk(&look, &leaves, SHIFT_LOOK);
+
+    s->whole = ext2_tx_holds(s->em, look.nodes + SHIFT_BESIDE, 0);
+    *room = s->whole ? look.nodes + SHIFT_BESIDE : SHIFT_ROOM;
+    return rc;
+}
+
+/** Make the move `s` in the caller's handle, which is opened again with `room`
+ * blocks where it has fewer left and gets no more (`shift_look`). 0 or
+ * -errno. */
+static int shift_rounds(struct tree_shift *s, uint32_t room)
+{
+    int rc = 0;
+
+    while (rc >= 0 && !s->over) {
+        rc = s->n->fenced || (s->em->dev->flags & BLOCK_WRITE_FAILED)
+                 ? -EIO
+                 : ext2_tx_room(s->em, room, 0);
+        rc = rc < 0 ? rc : shift_round(s);
+    }
+    return rc;
+}
+
 int ext4_extent_shift(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t by,
                       int down)
 {
-    struct tree_shift s, look;
-    uint32_t leaves = ~0u;
+    struct tree_shift s;
     struct ext2_tx tx;
+    uint32_t room = 0;
     int rc;
 
     ext2_assert_node_locked(n);
@@ -1501,24 +1574,64 @@ int ext4_extent_shift(struct ext2_mount *em, struct ext2_node *n, uint32_t from,
         return -EROFS;
     }
     rc = down ? 0 : shift_part(em, n, from, by);
-    s.em = em;
-    s.n = n;
-    s.from = from;
-    s.by = by;
-    s.down = down;
-    s.at = down ? from : TREE_END - 1;
-    s.over = 0;
-    look = s;
-    rc = rc == 0 ? shift_walk(&look, &leaves, SHIFT_LOOK) : rc;
-    rc = rc == 0 ? ext2_tx_begin(em, &tx, SHIFT_ROOM, 0) : rc;
+    shift_begin(&s, em, n, from, by, down);
+    rc = rc == 0 ? shift_look(&s, &room) : rc;
+    rc = rc == 0 ? ext2_tx_begin(em, &tx, room, 0) : rc;
+    if (rc == -ENOSPC && s.whole) { /* a transaction holds less by now */
+        s.whole = 0;
+        room = SHIFT_ROOM;
+        rc = ext2_tx_begin(em, &tx, room, 0);
+    }
     if (rc != 0) {
         return rc;
     }
-    while (rc >= 0 && !s.over) {
-        rc = n->fenced || (em->dev->flags & BLOCK_WRITE_FAILED) ? -EIO
-                                                                : ext2_tx_room(em, SHIFT_ROOM, 0);
-        rc = rc < 0 ? rc : shift_round(&s);
+    rc = shift_rounds(&s, room);
+    ext2_tx_end(&tx);
+    ext2_em_balance(em);
+    return rc;
+}
+
+/** Open `tx` for the release of the blocks before `look->from` that the walk
+ * `look` went over and for the move behind them: with the room for both, when a
+ * transaction holds that, so that no commit comes between. The release changes
+ * the nodes on its way, a bitmap and a descriptor for each group of what it
+ * frees and of the nodes that a cut inside an extent adds, and each of its
+ * rounds asks for UNMAP_ROOM. 0 or -errno. */
+static int collapse_begin(struct ext2_mount *em, struct ext2_tx *tx, const struct tree_shift *look)
+{
+    uint32_t added = TREE_DEPTH + 1, places = look->runs + look->early + added, groups, last;
+    uint32_t blocks, revokes = look->early + UNMAP_REVOKES;
+    int rc;
+
+    groups = ext2_group_of(em, em->blocks - 1, &last) + 1;
+    places = places < groups ? places : groups;
+    blocks = look->nodes + added + 2 * places + SHIFT_BESIDE + UNMAP_ROOM;
+    rc = ext2_tx_holds(em, blocks, revokes) ? ext2_tx_begin(em, tx, blocks, revokes) : -ENOSPC;
+    return rc == -ENOSPC ? ext2_tx_begin(em, tx, UNMAP_ROOM, UNMAP_REVOKES) : rc;
+}
+
+int ext4_extent_collapse(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t to)
+{
+    uint32_t leaves = ~0u, room = 0, end = to;
+    struct tree_shift s, look;
+    struct ext2_tx tx;
+    int rc;
+
+    ext2_assert_node_locked(n);
+    if (!em->journal) {
+        return -EROFS;
     }
+    shift_begin(&look, em, n, to, to - from, 1);
+    look.at = from;
+    rc = shift_walk(&look, &leaves, SHIFT_LOOK);
+    rc = rc == 0 ? collapse_begin(em, &tx, &look) : rc;
+    if (rc != 0) {
+        return rc;
+    }
+    rc = unmap_rounds(em, n, from, &end, 0);
+    shift_begin(&s, em, n, to, to - from, 1);
+    rc = rc == 0 ? shift_look(&s, &room) : rc;
+    rc = rc == 0 ? shift_rounds(&s, room) : rc;
     ext2_tx_end(&tx);
     ext2_em_balance(em);
     return rc;

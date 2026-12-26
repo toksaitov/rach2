@@ -75,12 +75,19 @@ int ext4_extent_trim(struct ext2_mount *em, struct ext2_node *n, uint32_t from, 
 
 /** Move all that `n` has from its block `from` on by `by` blocks, and the
  * file's size with it: `down`, over a range before `from` that the caller has
- * released, or up, which leaves a hole. In handles of its own, one for any file
- * of a common form (ext4_extents.c). The caller holds `n`'s lock and no handle.
- * 0; -EINVAL for a block moved past the last a file may have; or -errno, with
- * the file as it was, unless it has more leaves than one handle takes. */
+ * released, or up, which leaves a hole. In one handle, unless the file has more
+ * nodes than a transaction holds (ext4_extents.c). The caller holds `n`'s lock
+ * and no handle. 0; -EINVAL for a block moved past the last a file may have; or
+ * -errno, with the file as it was, unless it takes more than one handle. */
 int ext4_extent_shift(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t by,
                       int down);
+
+/** Release the blocks [`from`, `to`) of `n`, not none, and move all that it has
+ * behind them down to their place, and the file's size with it: both in one
+ * handle, unless a transaction does not hold so many nodes. The caller holds
+ * `n`'s lock and no handle. 0; -ENOSPC when a cut inside an extent finds no
+ * block for the tree, with nothing moved; or -errno. */
+int ext4_extent_collapse(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t to);
 
 /** The check and the checksum of a tree's block, for the row META_EXTENT of
  * `meta_rules`. The check gives -EUCLEAN for damage, which it logs; whoever
