@@ -72,10 +72,11 @@
 #define IN_NONBLOCK      04000
 #define IN_ISDIR         0x40000000
 
-/* The words of an event of a file, which no name follows, and which of them is
- * the mask. */
+/* The words of an event before its name, and which of them are the mask and the
+ * bytes of the name, which fill whole events' words. */
 #define EVENT_WORDS 4
 #define EVENT_MASK  1
+#define EVENT_LEN   3
 
 /** exit(2) with `status`; does not return. */
 static void sys_exit(int status) __attribute__((noreturn));
@@ -207,8 +208,9 @@ static unsigned events(int in)
     int i, n;
 
     n = syscall3(SYS_READ, in, (long)queued, sizeof(queued));
-    for (i = EVENT_MASK; i < n / (int)sizeof(queued[0]); i += EVENT_WORDS) {
-        mask |= queued[i];
+    for (i = 0; i < n / (int)sizeof(queued[0]);) {
+        mask |= queued[i + EVENT_MASK];
+        i += EVENT_WORDS + (int)(queued[i + EVENT_LEN] / sizeof(queued[0]));
     }
     return mask;
 }
