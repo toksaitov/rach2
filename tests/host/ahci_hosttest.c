@@ -3959,6 +3959,43 @@ static void power_state(int says, int lost, int unflushed, int state)
           d->dev.restarts == (lost && unflushed && says != 0));
 }
 
+/**
+ * Check a disk that loses its power while the log of a queued command's failure
+ * is awaited: its COMINIT has the link reset, the commands in flight run again,
+ * and the writes in its cache are counted as lost. The log of the disk that
+ * started again is empty, and would name the command of tag 0.
+ */
+static void power_log_rows(void)
+{
+    struct ahci_disk *d = power_port(AHCI_COUNT_LOG, 1);
+    int i, well = 1;
+
+    if (!d) {
+        return;
+    }
+    for (i = 0; i < 4; i++) {
+        (void)ncq_submit(i, 100u * (uint32_t)(i + 1), 0, 0);
+    }
+    command_completes = 0;
+    model_ncq_fail(1);
+    ahci_handler(0);
+    (void)look_on(d, 2);
+    CHECK("the log is awaited", d->down && d->asked == AHCI_ASK_LOG && p0_resets == 0);
+    ncq_failed_tag = -1;
+    k_memset((void *)(uintptr_t)d->logbuf, 0, 512);
+    power_cominit(1);
+    reg[P0 + P_TFD] = 0x50; /* its signature's */
+    command_completes = 1;
+    power_settle();
+    for (i = 0; i < 4; i++) {
+        well &= ncq_answered(i, 0);
+    }
+    CHECK("a COMINIT beside the log has the link reset, once, and every command runs again",
+          p0_resets == 1 && well && !d->dead && !d->down);
+    CHECK("and the writes that the disk lost with its power are told", d->dev.restarts == 1);
+    CHECK("and the command's failure counts, once", d->failures == 1);
+}
+
 /** Port 0's disk loses its power and has it again. */
 static void power_dips(void)
 {
@@ -4212,6 +4249,7 @@ static void power_rows(void)
     int says, i;
 
     power_start_rows();
+    power_log_rows();
     power_place_rows();
     for (says = 0; says <= AHCI_COUNT_SMART; says++) {
         for (i = 0; i < 28; i++) {

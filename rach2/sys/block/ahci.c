@@ -1975,11 +1975,15 @@ static int ahci_judge(struct ahci_disk *d, uint32_t is, uint32_t tfd, uint32_t b
 /** Keep in `asked` that `d`'s device refused what it was asked, when `is`, a
  * port interrupt status about to be lost, has a fatal error, since the command
  * stays in its slot then and nothing else tells. After a COMINIT the device
- * that is there was asked nothing, and is asked first which it is. */
+ * that is there was asked nothing, and is asked first which it is, after a
+ * reset of the link when it was asked for a log with none before. */
 static void ahci_note_refusal(struct ahci_disk *d, uint32_t is)
 {
     if (d->asked && (is & AHCI_PxIS_PCS)) {
         d->asked = AHCI_ASK_OUT | AHCI_ASK_REFUSED;
+        if (!d->relinked) {
+            d->relink = AHCI_RELINK;
+        }
     } else if (d->asked && (is & AHCI_PxIS_FATAL)) {
         d->asked |= AHCI_ASK_REFUSED;
     }
