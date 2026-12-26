@@ -242,6 +242,13 @@ void vfs_ino_forget(struct vfs_mount *m, uint64_t ino)
     (void)ino;
 }
 
+/** Nothing: no file is watched. */
+void inotify_gone(struct vfs_mount *m, uint64_t ino)
+{
+    (void)m;
+    (void)ino;
+}
+
 void filemap_evict_unlinked(struct vfs_mount *m, uint64_t ino, void *node)
 {
     (void)m;

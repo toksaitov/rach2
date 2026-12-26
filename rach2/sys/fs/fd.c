@@ -641,6 +641,30 @@ int fd_node_busy(struct vfs_mount *mnt, void *node)
     return busy;
 }
 
+int fd_node_named(struct vfs_mount *mnt, void *node, const struct vfs_name *but)
+{
+    const struct vfs_mount *base = vfs_mount_base(mnt);
+    struct ofd_rec *rec;
+    uint32_t flags, i;
+    int named = 0, same = 0;
+
+    for (i = 0; i < NR_CPUS && !same; i++) {
+        flags = spin_lock_irqsave(&ofd_lists[i].lock);
+        for (rec = ofd_lists[i].first; rec && !same; rec = rec->next) {
+            const struct open_file *ofd = &rec->ofd;
+            struct vfs_mount *on = ofd->vmnt ? ofd->vmnt : ofd->dev_mnt;
+
+            if (ofd->name && on && vfs_mount_base(on) == base &&
+                (ofd->vmnt ? ofd->vnode : ofd->dev_node) == node) {
+                named = 1;
+                same = but && vfs_name_alike(ofd->name, but);
+            }
+        }
+        spin_unlock_irqrestore(&ofd_lists[i].lock, flags);
+    }
+    return named && !same;
+}
+
 /** Let go of one reference to `t`, and of its base's with the last. */
 static void opened_put(struct open_text *t)
 {
@@ -721,6 +745,17 @@ static uint32_t close_event(const struct open_file *ofd)
     return (ofd->watch_flags & OFD_WATCH_WRITE) ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE;
 }
 
+/** Tell the file system that the description `ofd`, off its list, holds its
+ * file by a removed name no longer, while a watch is there to hear of it. */
+static void ofd_name_left(const struct open_file *ofd)
+{
+    struct vfs_mount *mnt = ofd->vmnt ? ofd->vmnt : ofd->dev_mnt;
+
+    if (ofd->name && inotify_mount_watched(mnt) && vfs_name_deleted(ofd->name)) {
+        vfs_name_unused(mnt, ofd->vmnt ? ofd->vnode : ofd->dev_node, ofd->name);
+    }
+}
+
 /**
  * The count falls in one atomic step, so of two holders that let go at once on
  * different processors exactly one sees it reach 0 and ends the description.
@@ -757,6 +792,7 @@ void fd_ofd_unref(struct open_file *ofd)
             ofd_unlink(rec);
             rec->list->count--;
             spin_unlock_irqrestore(&rec->list->lock, flags);
+            ofd_name_left(ofd);
             if (ofd->vmnt) {
                 struct vfs_mount *mnt = ofd->vmnt;
                 void *node = ofd->vnode;

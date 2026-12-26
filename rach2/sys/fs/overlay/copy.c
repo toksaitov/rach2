@@ -134,8 +134,8 @@ int ovl_remove_real(const struct vfs_ref *dir, const char *name, int directory)
     int rc;
 
     vfs_node_lock(dir);
-    rc = directory ? vfs_rmdir(dir->mnt, dir->node, name)
-                   : vfs_unlink_name(dir->mnt, dir->node, name, 0);
+    rc = directory ? vfs_rmdir(dir->mnt, dir->node, name, NULL)
+                   : vfs_unlink_name(dir->mnt, dir->node, name, 0, NULL);
     vfs_node_unlock(dir);
     return rc;
 }

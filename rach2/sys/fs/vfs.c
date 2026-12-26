@@ -6611,19 +6611,27 @@ static void watch_made(struct vfs_mount *mnt, void *dir, const char *name, uint3
     }
 }
 
-/**
- * Tell inotify that the entry `name` of the directory `dir_ino` is gone,
- * and `was` is what it named: a file's links changed, as Linux reports with
- * IN_ATTRIB. The watches of a directory, or of a file with no link left, end
- * with its last hold, at the last close when it is open (`inotify_gone`).
- */
-static void watch_removed(struct vfs_mount *mnt, uint64_t dir_ino, const char *name,
-                          const struct vfs_stat *was)
+void vfs_name_unused(struct vfs_mount *mnt, void *node, const struct vfs_name *name)
 {
-    uint32_t isdir = watched_isdir(was);
+    struct vfs_stat st;
 
-    if (!isdir) {
-        inotify_file(mnt, was->ino, IN_ATTRIB);
+    if (watched_node(mnt, node, &st) == 0 && st.nlink == 0 && fd_node_named(mnt, node, name)) {
+        inotify_gone(mnt, st.ino);
+    }
+}
+
+/**
+ * Tell inotify that the entry `name` of the directory `dir_ino`, a
+ * directory's when `isdir` is IN_ISDIR and else 0, is gone, once the removal's
+ * last hold on what it named, `child` or NULL, is let go of: the watches of a
+ * directory, or of a file with no link left, end with its last hold, at the
+ * last close when it is open (`inotify_gone`).
+ */
+static void watch_removed(struct vfs_mount *mnt, uint64_t dir_ino, const char *name, uint32_t isdir,
+                          struct vfs_ref *child)
+{
+    if (child) {
+        vfs_child_unlock(child);
     }
     inotify_child(mnt, dir_ino, name, IN_DELETE | isdir, 0);
 }
@@ -6969,12 +6977,16 @@ uint64_t vfs_data_at(struct vfs_mount *mnt, void *handle, uint64_t offset, uint6
     return mnt->type->ops->data_at(mount_base(mnt), handle, offset, end);
 }
 
-/** The body of `vfs_unlink_name`, inside `change_begin`. */
-static int unlink_change(struct vfs_mount *mnt, void *dir, const char *name, int missing)
+/** The body of `vfs_unlink_name`, inside `change_begin`. A file's links have
+ * changed, which Linux reports to its watches with IN_ATTRIB, before the
+ * directory hears of the removal. */
+static int unlink_change(struct vfs_mount *mnt, void *dir, const char *name, int missing,
+                         struct vfs_ref *child)
 {
     struct vfs_stat was, parent;
     void *held = NULL;
     int watched;
+    int users = 0;
     int rc;
 
     if (!mnt->type->ops->unlink) {
@@ -6997,26 +7009,34 @@ static int unlink_change(struct vfs_mount *mnt, void *dir, const char *name, int
     names_begin(mnt, 0, WALK_COUNTED);
     name_left(mnt, dir, name, NULL, rc == 0);
     if (rc == 0) {
-        vfs_name_unlink(mnt, dir, name);
+        users = vfs_name_unlink(mnt, dir, name);
     }
     name_end(mnt, dir, name);
     names_end(mnt, WALK_COUNTED);
-    if (rc == 0 && watched) {
+    watched = watched && rc == 0;
+    if (watched) {
         watched_again(mnt, held, &was);
-        watch_removed(mnt, parent.ino, name, &was);
+        inotify_file(mnt, was.ino, IN_ATTRIB);
+        if (users == 0) {
+            vfs_name_unused(mnt, held, NULL);
+        }
     }
     watched_put(mnt, held);
+    if (watched) {
+        watch_removed(mnt, parent.ino, name, 0, child);
+    }
     return rc;
 }
 
-int vfs_unlink_name(struct vfs_mount *mnt, void *dir, const char *name, int missing)
+int vfs_unlink_name(struct vfs_mount *mnt, void *dir, const char *name, int missing,
+                    struct vfs_ref *child)
 {
     int rc;
 
     walk_gate(WALK_GATE_EFFECT);
     rc = change_begin(mnt);
     if (rc == 0) {
-        rc = unlink_change(mnt, dir, name, missing);
+        rc = unlink_change(mnt, dir, name, missing, child);
         fd_mount_write_end(mnt);
     }
     return rc;
@@ -7058,7 +7078,7 @@ int vfs_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode)
 }
 
 /** The body of `vfs_rmdir`, inside `change_begin`. */
-static int rmdir_change(struct vfs_mount *mnt, void *dir, const char *name)
+static int rmdir_change(struct vfs_mount *mnt, void *dir, const char *name, struct vfs_ref *child)
 {
     struct vfs_stat was, parent;
     void *victim;
@@ -7087,19 +7107,19 @@ static int rmdir_change(struct vfs_mount *mnt, void *dir, const char *name)
     name_end(mnt, dir, name);
     names_end(mnt, WALK_COUNTED);
     if (rc == 0 && watched) {
-        watch_removed(mnt, parent.ino, name, &was);
+        watch_removed(mnt, parent.ino, name, IN_ISDIR, child);
     }
     return rc;
 }
 
-int vfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
+int vfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name, struct vfs_ref *child)
 {
     int rc;
 
     walk_gate(WALK_GATE_EFFECT);
     rc = change_begin(mnt);
     if (rc == 0) {
-        rc = rmdir_change(mnt, dir, name);
+        rc = rmdir_change(mnt, dir, name, child);
         fd_mount_write_end(mnt);
     }
     return rc;
@@ -7494,10 +7514,11 @@ static void rename_watched(const struct vfs_ref *opar, const char *oldname,
 /** Tell inotify of the rename that `w` was found for, an exchange with `swap`,
  * which was made, each file by the number it has now, in the order of Linux's
  * `fsnotify_move`. The watches of a replaced file end as a removed one's do
- * (`watch_removed`); where the file moved took its number, they have heard and
- * ended already (`krffs_node_ino`). */
+ * (`unlink_change`), `users` being the records of its name; where the file
+ * moved took its number, they have heard and ended already
+ * (`krffs_node_ino`). */
 static void rename_told(struct vfs_mount *mnt, const char *oldname, const char *newname, int swap,
-                        struct rename_watch *w)
+                        int users, struct rename_watch *w)
 {
     uint32_t cookie = inotify_cookie();
     uint32_t isdir = watched_isdir(&w->moved);
@@ -7510,6 +7531,9 @@ static void rename_told(struct vfs_mount *mnt, const char *oldname, const char *
         inotify_file(mnt, w->replaced.ino, IN_ATTRIB);
     }
     inotify_file(mnt, w->moved.ino, IN_MOVE_SELF);
+    if (w->held[1] && !swap && users == 0) {
+        vfs_name_unused(mnt, w->held[1], NULL);
+    }
     if (w->had_target && swap) {
         cookie = inotify_cookie();
         isdir = watched_isdir(&w->replaced);
@@ -7545,6 +7569,7 @@ static int rename_change(const struct vfs_ref *opar, const char *oldname,
     int swap = (flags & VFS_RENAME_EXCHANGE) != 0;
     struct vfs_rename_hold *moves;
     void *victim;
+    int users = 0;
     int rc;
 
     if (!mnt->type->ops->rename) {
@@ -7577,7 +7602,7 @@ static int rename_change(const struct vfs_ref *opar, const char *oldname,
         if (swap) {
             vfs_name_exchange(mnt, olddir, oldname, newdir, newname);
         } else {
-            vfs_name_rename(mnt, olddir, oldname, newdir, newname);
+            users = vfs_name_rename(mnt, olddir, oldname, newdir, newname);
         }
         rename_note(opar, oldname, npar, newname, swap, moves);
     }
@@ -7585,7 +7610,7 @@ static int rename_change(const struct vfs_ref *opar, const char *oldname,
     name_end(mnt, olddir, oldname);
     names_end(mnt, WALK_RENAME);
     if (rc == 0 && watch.told) {
-        rename_told(mnt, oldname, newname, swap, &watch);
+        rename_told(mnt, oldname, newname, swap, users, &watch);
     }
     watched_put(mnt, watch.held[0]);
     watched_put(mnt, watch.held[1]);

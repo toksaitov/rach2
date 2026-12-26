@@ -647,7 +647,7 @@ int vfs_dir_name(struct vfs_mount *mnt, void *node, struct vfs_name **out)
 }
 
 /** See `vfs_dir_name`. */
-struct vfs_mount *inotify_desc_file(const struct open_file *ofd, uint64_t *ino)
+struct vfs_mount *inotify_desc_file(struct open_file *ofd, uint64_t *ino)
 {
     (void)ofd;
     (void)ino;
@@ -733,6 +733,12 @@ int vfs_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_st
     return 0;
 }
 
+/** The change that tells inotify nothing, as `vfs_setattr` here tells it. */
+int vfs_setattr_untold(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st)
+{
+    return vfs_setattr(mnt, node, what, st);
+}
+
 /** The model's open cuts nothing, so the truncation always follows it. */
 int vfs_open_cut(const struct vfs_mount *mnt, void *handle)
 {
@@ -758,6 +764,12 @@ int vfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
     return arg->op == VFS_XATTR_LIST ? 0 : -EOPNOTSUPP;
 }
 
+/** The same without inotify, which hears of nothing here. */
+int vfs_xattr_untold(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
+{
+    return vfs_xattr(mnt, node, arg);
+}
+
 /** No session has given a file to another volume. */
 int vfs_removal_waits(struct vfs_mount *mnt, void *dir, void *node, const char *name)
 {
@@ -777,8 +789,10 @@ int vfs_given_write(const struct vfs_mount *mnt)
 }
 
 /** No core file is there before the dump makes one: -ENOENT. */
-int vfs_unlink_name(struct vfs_mount *mnt, void *dir, const char *name, int missing)
+int vfs_unlink_name(struct vfs_mount *mnt, void *dir, const char *name, int missing,
+                    struct vfs_ref *child)
 {
+    (void)child;
     (void)missing;
     (void)mnt;
     (void)dir;
@@ -2082,6 +2096,13 @@ void inotify_desc_dir(struct open_file *ofd, uint32_t mask)
     (void)mask;
 }
 
+/** Report no event: nothing is watched. */
+void inotify_desc_change(struct open_file *ofd, uint32_t mask)
+{
+    (void)ofd;
+    (void)mask;
+}
+
 /** No row's file system is watched. */
 int inotify_mount_watched(const struct vfs_mount *mnt)
 {
@@ -2090,7 +2111,7 @@ int inotify_mount_watched(const struct vfs_mount *mnt)
 }
 
 /** No row's description has an event a watch wants. */
-int inotify_desc_wanted(const struct open_file *ofd, uint32_t mask)
+int inotify_desc_wanted(struct open_file *ofd, uint32_t mask)
 {
     (void)ofd;
     (void)mask;
@@ -2694,6 +2715,7 @@ uint32_t sysfs_attr_mode(int node, int attr)
 const struct vfs_type vfs_procfs_type = {.name = "proc"};
 const struct vfs_type vfs_mqueue_type = {.name = "mqueue"};
 const struct vfs_type vfs_devfs_type = {.name = "devfs"};
+const struct vfs_type vfs_devpts_type = {.name = "devpts"};
 const struct vfs_type vfs_nsfs_type = {.name = "nsfs"};
 
 /** Nothing: no row's mount is nsfs, so no namespace is held. */

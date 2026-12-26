@@ -21702,7 +21702,7 @@ static int32_t unlink_locked(const struct vfs_ref *parent, const char *leaf, int
             rc = vfs_removal_waits(parent->mnt, parent->node, victim.node, leaf) ? UNLINK_WAITS : 0;
         }
         if (rc == 0) {
-            rc = vfs_unlink_name(parent->mnt, parent->node, leaf, missing);
+            rc = vfs_unlink_name(parent->mnt, parent->node, leaf, missing, &victim);
         }
     }
     vfs_child_unlock(&victim);
@@ -22317,7 +22317,7 @@ static int32_t rmdir_in(const struct vfs_ref *parent, const char *leaf, const ch
             rc = walk_handoff(st);
         }
         if (rc == 0) {
-            rc = vfs_rmdir(parent->mnt, parent->node, leaf);
+            rc = vfs_rmdir(parent->mnt, parent->node, leaf, &victim);
         }
         vfs_child_unlock(&victim);
         vfs_node_unlock(parent);

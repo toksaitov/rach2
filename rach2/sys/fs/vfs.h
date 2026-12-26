@@ -2793,15 +2793,27 @@ int vfs_seek_extent(const struct open_file *ofd, int hole, uint64_t from, uint64
  * its name and the attachment's open keeps the node, as Linux's loop device
  * keeps the inode. If `missing` is set, the
  * caller has already found that the name is absent and still holds the
- * directory's node lock. */
-int vfs_unlink_name(struct vfs_mount *mnt, void *dir, const char *name, int missing);
+ * directory's node lock. `child` is the caller's lock and hold on the file
+ * (`vfs_child_lock`), or NULL without one: while a watch is on the file system
+ * they are let go here, so that the watches of a file nobody else holds end
+ * before those of the directory hear of the removal, as on Linux. */
+int vfs_unlink_name(struct vfs_mount *mnt, void *dir, const char *name, int missing,
+                    struct vfs_ref *child);
 /** The type's mkdir of `name` in `dir`: 0, -EROFS for a type without
  * `mkdir`, or the type's error. */
 int vfs_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode);
 /** The type's rmdir of `name` in `dir`: 0, -EROFS for a type without
  * `rmdir`, -EPERM when the directory or the one removed is immutable or
- * append-only, or the type's error. */
-int vfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name);
+ * append-only, or the type's error. `child` is `vfs_unlink_name`'s. */
+int vfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name, struct vfs_ref *child);
+/** End the watches of the file `node`, which the caller holds, if it has no
+ * link left and descriptions hold it by other removed names but none by `name`,
+ * the one just let go of, or NULL for one that nothing held: Linux ends a
+ * file's watches with the first of its names to go once the last link has
+ * (`dentry_unlink_inode`, fs/dcache.c), though the file is open by another. A
+ * file with one name keeps its watches to its last hold (`inotify_gone`). The
+ * caller asks only while a watch is on the file system. It may sleep. */
+void vfs_name_unused(struct vfs_mount *mnt, void *node, const struct vfs_name *name);
 /**
  * The type's rename of `oldname` in `opar` to `newname` in `npar`: 0,
  * -EROFS for a type without `rename`, -EPERM by Linux's rules for the

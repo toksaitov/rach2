@@ -341,6 +341,7 @@ const struct vfs_type vfs_ext2_type = {"ext2", 0, &model_ext2_ops, 0};
 /* tmpfs's type, which no mount of the rows has. */
 const struct vfs_type vfs_tmpfs_type = {"tmpfs", 0, &model_type_ops, 0};
 const struct vfs_type vfs_devfs_type = {"devfs", 0, &model_type_ops, 0};
+const struct vfs_type vfs_devpts_type = {"devpts", 0, &model_type_ops, 0};
 static const struct vfs_type mounted_type = {.ops = &model_type_ops};
 static struct vfs_mount mount;
 static struct vfs_mount cwd_proc = {.type = &vfs_procfs_type};
@@ -1112,12 +1113,24 @@ int vfs_setattr(struct vfs_mount *mnt, void *at, int what, const struct vfs_stat
     return 0;
 }
 
+/** The change that tells inotify nothing, as `vfs_setattr` here tells it. */
+int vfs_setattr_untold(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st)
+{
+    return vfs_setattr(mnt, node, what, st);
+}
+
 /** The model has no extended attributes; keep the VFS default answers. */
 int vfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
 {
     (void)mnt;
     (void)node;
     return arg->op == VFS_XATTR_LIST ? 0 : -EOPNOTSUPP;
+}
+
+/** The same without inotify, which hears of nothing here. */
+int vfs_xattr_untold(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
+{
+    return vfs_xattr(mnt, node, arg);
 }
 
 /** This type's open cuts nothing, so the truncation always follows it. */
@@ -1695,6 +1708,13 @@ void inotify_desc(struct open_file *ofd, uint32_t mask)
 }
 
 /** Report no event: nothing is watched. */
+void inotify_desc_change(struct open_file *ofd, uint32_t mask)
+{
+    (void)ofd;
+    (void)mask;
+}
+
+/** Report no event: nothing is watched. */
 void inotify_desc_dir(struct open_file *ofd, uint32_t mask)
 {
     (void)ofd;
@@ -1702,7 +1722,7 @@ void inotify_desc_dir(struct open_file *ofd, uint32_t mask)
 }
 
 /** No open is a watched file's, so none records its directory. */
-struct vfs_mount *inotify_desc_file(const struct open_file *ofd, uint64_t *ino)
+struct vfs_mount *inotify_desc_file(struct open_file *ofd, uint64_t *ino)
 {
     (void)ofd;
     *ino = 0;
@@ -1717,7 +1737,7 @@ int inotify_mount_watched(const struct vfs_mount *mnt)
 }
 
 /** No row's description has an event a watch wants. */
-int inotify_desc_wanted(const struct open_file *ofd, uint32_t mask)
+int inotify_desc_wanted(struct open_file *ofd, uint32_t mask)
 {
     (void)ofd;
     (void)mask;
@@ -3533,8 +3553,9 @@ int vfs_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode)
 }
 
 /** Remove the directory `name` of `dir` of the file-locked model. */
-int vfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
+int vfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name, struct vfs_ref *child)
 {
+    (void)child;
     if (mnt == &fl_mount) {
         check(fl_holds(dir), "an rmdir holds its parent's lock");
         return fl_remove(dir, name, 1);
@@ -3569,8 +3590,10 @@ int vfs_given_write(const struct vfs_mount *mnt)
 }
 
 /** Take the name `name` off a file in `dir` of the file-locked model. */
-int vfs_unlink_name(struct vfs_mount *mnt, void *dir, const char *name, int missing)
+int vfs_unlink_name(struct vfs_mount *mnt, void *dir, const char *name, int missing,
+                    struct vfs_ref *child)
 {
+    (void)child;
     (void)missing;
     if (mnt == &fl_mount) {
         check(fl_holds(dir), "an unlink holds its parent's lock");
@@ -5880,7 +5903,7 @@ static long cut_length(int fd, int call, uint64_t length)
     }
     ref.mnt = &race_mount;
     ref.node = &node;
-    return truncate_ref(&ref, (long long)length, NULL);
+    return truncate_ref(&ref, NULL, (long long)length, NULL);
 }
 
 /**

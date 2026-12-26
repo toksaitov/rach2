@@ -490,16 +490,31 @@ static struct vfs_name *name_find(struct vfs_name *after, struct vfs_mount *mnt,
     return name;
 }
 
-void vfs_name_unlink(struct vfs_mount *mnt, void *dir, const char *leaf)
+int vfs_name_unlink(struct vfs_mount *mnt, void *dir, const char *leaf)
 {
     struct name_list *list = name_list(dir);
     struct vfs_name *name = NULL;
     uint32_t flags = spin_lock_irqsave(&list->lock);
+    int users = 0;
 
     while ((name = name_find(name, mnt, dir, leaf)) != NULL) {
         name->deleted = 1;
+        users++;
     }
     spin_unlock_irqrestore(&list->lock, flags);
+    return users;
+}
+
+/** A removed record keeps its directory and leaf, since a rename moves none
+ * but those that still name an entry (`names_entry`), so they are read without
+ * the list's lock. */
+int vfs_name_alike(const struct vfs_name *a, const struct vfs_name *b)
+{
+    if (!vfs_name_deleted(a) || !vfs_name_deleted(b)) {
+        return 0;
+    }
+    return a == b || (vfs_mount_base(a->parent.mnt) == vfs_mount_base(b->parent.mnt) &&
+                      a->parent.node == b->parent.node && same_leaf(a->leaf, b->leaf));
 }
 
 int vfs_name_same(struct vfs_mount *mnt, void *from, const char *old, void *to, const char *leaf)
@@ -578,21 +593,24 @@ static void names_left(struct vfs_mount *mnt, void *dir, uint32_t count)
     }
 }
 
-void vfs_name_rename(struct vfs_mount *mnt, void *from, const char *old, void *to, const char *leaf)
+int vfs_name_rename(struct vfs_mount *mnt, void *from, const char *old, void *to, const char *leaf)
 {
     struct vfs_name *name = NULL;
     uint32_t flags, moved;
+    int users = 0;
 
     if (from == to && same_leaf(old, leaf)) {
-        return;
+        return 0;
     }
     flags = dirs_lock(from, to);
     while ((name = name_find(name, mnt, to, leaf)) != NULL) {
         name->deleted = 1;
+        users++;
     }
     moved = names_give(names_take(mnt, from, old), to, leaf);
     dirs_unlock(from, to, flags);
     names_left(mnt, from, moved);
+    return users;
 }
 
 void vfs_name_exchange(struct vfs_mount *mnt, void *from, const char *old, void *to,

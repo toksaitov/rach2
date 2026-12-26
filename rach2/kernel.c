@@ -4404,7 +4404,7 @@ static void shell_rm(const char *path)
         vfs_node_lock(&dir);
         rc = vfs_child_lock(&dir, leaf, &child);
         if (rc == 0) {
-            rc = vfs_unlink_name(dir.mnt, dir.node, leaf, 0);
+            rc = vfs_unlink_name(dir.mnt, dir.node, leaf, 0, &child);
             vfs_child_unlock(&child);
         }
         vfs_node_unlock(&dir);

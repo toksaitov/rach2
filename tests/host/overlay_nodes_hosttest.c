@@ -143,17 +143,22 @@ static int is_at(struct ovl_node *n, struct ovl_node *parent, const char *name)
     return right;
 }
 
-/** The attributes of a node here: its address for its number. */
+/* The links the files of the rows have left. */
+static uint32_t links;
+
+/** The attributes of a node here: its address for its number, and `links`. */
 static int numbered(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 {
     (void)mnt;
     k_memset(st, 0, sizeof(*st));
     st->ino = (uint64_t)(uintptr_t)node;
+    st->nlink = links;
     return 0;
 }
 
 /** The watches of a file end with the last hold of its node once its last name
- * was removed, and not when another name is left. */
+ * was removed, though a lower layer counts a link more, and not when another
+ * name is left; of two names removed, the first node to go takes them. */
 static void watches_end(void)
 {
     static struct vfs_ops ops;
@@ -166,6 +171,7 @@ static void watches_end(void)
     type.ops = &ops;
     mnt.type = &type;
     host_watched = 1;
+    links = 1;
     ovl_hold(&mnt, n);
     ovl_forget(n, 1);
     ovl_put(&mnt, n);
@@ -176,6 +182,11 @@ static void watches_end(void)
     ovl_forget(n, 0);
     ovl_put(&mnt, n);
     CHECK(host_watch_ends == 1, "and stay with a file that has another name");
+    n = directory(root, "first of two");
+    ovl_forget(n, 0);
+    links = 0; /* the other is removed while an open file holds this one */
+    ovl_put(&mnt, n);
+    CHECK(host_watch_ends == 2, "and end with a name that goes after the last link");
     host_watched = 0;
 }
 

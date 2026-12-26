@@ -9966,8 +9966,15 @@ int inotify_mount_watched(const struct vfs_mount *mnt)
     return 0;
 }
 
+/** Do nothing: no row watches a file that is removed. */
+void inotify_gone(struct vfs_mount *mnt, uint64_t ino)
+{
+    (void)mnt;
+    (void)ino;
+}
+
 /** No row's description has an event a watch wants. */
-int inotify_desc_wanted(const struct open_file *ofd, uint32_t mask)
+int inotify_desc_wanted(struct open_file *ofd, uint32_t mask)
 {
     (void)ofd;
     (void)mask;

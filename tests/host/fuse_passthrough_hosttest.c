@@ -591,7 +591,7 @@ void filemap_file_grows(struct vfs_mount *mnt, void *of, uint64_t from)
 }
 
 /** A watch asks for `watched`. */
-int inotify_desc_wanted(const struct open_file *ofd, uint32_t mask)
+int inotify_desc_wanted(struct open_file *ofd, uint32_t mask)
 {
     return ofd == &daemon_ofd && (watched & mask) != 0;
 }

@@ -119,12 +119,16 @@ static void name_free(struct ovl_node *n, char *name)
     }
 }
 
-/** End the watches on `mnt` of the file of `n`, whose last hold has gone. */
+/** End the watches on `mnt` of the file of `n`, whose name was removed and
+ * whose last hold has gone, unless the file has a link left: the first of a
+ * file's removed names to go once the last link has takes the watches with it,
+ * as on Linux (`vfs_name_unused`). */
 static void watches_end(struct vfs_mount *mnt, struct ovl_node *n)
 {
     struct vfs_stat st;
 
-    if (inotify_mount_watched(mnt) && mnt->type->ops->getattr(mnt, n, &st) == 0) {
+    if (inotify_mount_watched(mnt) && mnt->type->ops->getattr(mnt, n, &st) == 0 &&
+        (n->ended == OVL_ENDED || st.nlink == 0)) {
         inotify_gone(mnt, st.ino);
     }
 }
@@ -234,7 +238,7 @@ void ovl_forget(struct ovl_node *node, int last)
     uint32_t flags = spin_lock_irqsave(&node->fs->lock);
 
     name_out(node);
-    node->ended = last;
+    node->ended = last ? OVL_ENDED : OVL_UNNAMED;
     spin_unlock_irqrestore(&node->fs->lock, flags);
 }
 

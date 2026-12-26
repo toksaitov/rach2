@@ -908,6 +908,11 @@ void fd_ofd_unlock(struct open_file *ofd);
  * of the file asks before it takes the file. */
 int fd_node_busy(struct vfs_mount *mnt, void *node);
 
+/** Whether a description holds the file (`mnt`, `node`) by a directory entry,
+ * and none holds it by the entry of `but`, which may be NULL
+ * (`vfs_name_unused`). */
+int fd_node_named(struct vfs_mount *mnt, void *node, const struct vfs_name *but);
+
 /** 1 if `fd` is open and not closing, 0 otherwise. */
 int fd_is_valid(fd_table_t *table, int fd);
 

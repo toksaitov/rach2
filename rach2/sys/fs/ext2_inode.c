@@ -7,6 +7,7 @@
 #include "ext4_csum.h"
 #include "walkseq.h"
 #include "../lib/kirq.h"
+#include "../io/inotify.h"
 #include "../mm/filemap.h"
 
 /* The kinds of a node's locks, as `sleep_lock_records` lists them. */
@@ -1273,10 +1274,16 @@ static int node_closed(const struct ext2_node *n, unsigned int seen)
  * load failed, or a new inode's that was never made, is not live, and its
  * mark names nothing.
  *
- * One to free or store is N_DYING, and `node_leave` says who ends it.
+ * One to free or store is N_DYING, and `node_leave` says who ends it. The
+ * watches of an unlinked inode end here, with its last hold, though its free
+ * may wait until the caller has let go of the directory it left, whose watches
+ * then hear of the removal after them (`vfs_unlink_name`).
  */
 static enum node_end node_last(struct ext2_mount *em, struct ext2_node *n)
 {
+    if (n->unlinked) {
+        inotify_gone(em->mnt, n->ino);
+    }
     if (n->fenced ||
         (!n->unlinked && !(ext2_node_behind(n) && n->state == N_LIVE && ext2_writes(em)))) {
         return END_DROP;
