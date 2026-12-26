@@ -3823,6 +3823,30 @@ int krffs_mkdir_at(krffs_mount_t *mount, const char *path, uint16_t mode, uint32
     return 0;
 }
 
+/** The id after a directory's is one that no directory has, since its children
+ * will name it by that. The steps of `krffs_mix_hash` from one id to the next
+ * do not come round before 2^64 of them. */
+int krffs_next_id_at(krffs_mount_t *mount, uint64_t offset)
+{
+    krffs_node_t head;
+    uint64_t id;
+    int taken = 0;
+
+    if (krffs_head(mount, offset, &head) != 0) {
+        return -1;
+    }
+    id = head.id;
+    do {
+        id = krffs_mix_hash(id, 0);
+        if (KRFFS_IS_DIR(head.mode)) {
+            taken = krffs_id_taken(mount, id);
+        }
+    } while (taken > 0);
+    return taken < 0
+               ? -1
+               : krffs_backend_write(mount, offset + KRFFS_FIELD_ID, &id, (uint32_t)sizeof(id));
+}
+
 int krffs_rmdir_at(krffs_mount_t *mount, const char *path)
 {
     uint64_t node = krffs_walk(mount, path);

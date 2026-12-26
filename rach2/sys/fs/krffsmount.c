@@ -74,7 +74,10 @@ struct krffs_inode {
      * rmdir(2), which the hold of a walk that passes does not. */
     unsigned int kept;
     int nameless; /* its name was removed while it was held: the last put frees the node */
-    int gone;     /* the node was freed, a directory's by an rmdir */
+    /* The number of a file of the boot root whose name was removed: no other
+     * node takes it before the last put (`number_apart`). */
+    uint64_t ino;
+    int gone; /* the node was freed, a directory's by an rmdir */
     /* What `kv_walk_attrs` answers, the mode with its type bits, under
      * `lock`. */
     uint32_t mode, uid, gid;
@@ -215,19 +218,27 @@ static int inode_for(struct krffs_volume *vol, uint64_t at, void **node)
     return 0;
 }
 
-/** Drop a hold of `n` and take the record off the list with the last, in one
- * step under `lock`, so that a record there is always held: whether it was the
- * last. */
+/** Take the record `n` off the list. Under `lock`. */
+static void off_list_locked(struct krffs_volume *vol, const struct krffs_inode *n)
+{
+    struct krffs_inode **link;
+
+    for (link = &vol->nodes; *link != n; link = &(*link)->next) {
+    }
+    *link = n->next;
+}
+
+/** Drop a hold of `n`: whether it was the last. The last takes the record of a
+ * node with a name off the list in one step under `lock`, so that a record a
+ * name leads to is always held. One without a name stays, for `kv_put` to take
+ * off once the watches of its number have ended (`number_apart`). */
 static int inode_leaves(struct krffs_volume *vol, struct krffs_inode *n)
 {
     uint32_t flags = spin_lock_irqsave(&vol->lock);
     int last = ref_put(&n->refs);
-    struct krffs_inode **link;
 
-    if (last) {
-        for (link = &vol->nodes; *link != n; link = &(*link)->next) {
-        }
-        *link = n->next;
+    if (last && !n->nameless) {
+        off_list_locked(vol, n);
     }
     spin_unlock_irqrestore(&vol->lock, flags);
     return last;
@@ -242,12 +253,14 @@ static void inode_kept(struct krffs_inode *n, int by)
     spin_unlock_irqrestore(&n->vol->lock, flags);
 }
 
-/** The name of `n` is off the medium: its last put frees the node. */
-static void inode_unnamed(struct krffs_inode *n)
+/** The name of `n`, whose number was `ino`, is off the medium: its last put
+ * frees the node. */
+static void inode_unnamed(struct krffs_inode *n, uint64_t ino)
 {
     uint32_t flags = spin_lock_irqsave(&n->vol->lock);
 
     n->nameless = 1;
+    n->ino = ino;
     spin_unlock_irqrestore(&n->vol->lock, flags);
 }
 
@@ -489,27 +502,48 @@ static uint64_t node_number(const struct krffs_volume *vol, const krffs_node_t *
     return is_boot_root(vol) ? krffs_node_ino(head) : at + 1;
 }
 
-/** Tell inotify that the name of the file at `at` of `vol`, whose header is
- * `head`, goes: its links change, and its watches end when nobody holds it
- * (`held` 0), as what is kept of its errors does on a volume. On the boot root
- * the watches end either way, since the next file of the name has its number
- * (`krffs_node_ino`). Under `ring` held alone. */
-static void name_goes(struct krffs_volume *vol, const krffs_node_t *head, uint64_t at, int held)
+/** Tell the VFS that the name of a file of `vol` that nobody holds, whose
+ * number is `ino`, goes: its links change, and its watches and what is kept of
+ * its errors end. Those of a file somebody holds end with the last put
+ * (`kv_put`). Under `ring` held alone. */
+static void name_goes(struct krffs_volume *vol, uint64_t ino)
 {
-    uint64_t ino = node_number(vol, head, at);
-
-    if (held && !is_boot_root(vol)) {
-        return;
-    }
     if (inotify_mount_watched(vol->mnt)) {
         inotify_file(vol->mnt, ino, IN_ATTRIB);
-        if (is_boot_root(vol)) {
-            inotify_gone(vol->mnt, ino);
+    }
+    vfs_ino_forget(vol->mnt, ino);
+}
+
+/** Whether a file of `vol` whose name was removed has the number `ino`. */
+static int number_held(struct krffs_volume *vol, uint64_t ino)
+{
+    uint32_t flags = spin_lock_irqsave(&vol->lock);
+    const struct krffs_inode *n;
+
+    for (n = vol->nodes; n && !(n->nameless && n->ino == ino); n = n->next) {
+    }
+    spin_unlock_irqrestore(&vol->lock, flags);
+    return n != NULL;
+}
+
+/** Give the node at `at` of the boot root `vol`, just made or renamed, a number
+ * of its own when a file whose name was removed still has the one its name
+ * gives: that file is another to stat(2) and to inotify until its last put.
+ * 0, or -EIO for a header that cannot be read or stored. Under `ring` held
+ * alone, before a lookup can find the node. */
+static int number_apart(struct krffs_volume *vol, uint64_t at)
+{
+    krffs_node_t head;
+
+    while (krffs_head(vol->fs, at, &head) == 0) {
+        if (!number_held(vol, krffs_node_ino(&head))) {
+            return 0;
+        }
+        if (krffs_next_id_at(vol->fs, at) != 0) {
+            break;
         }
     }
-    if (!is_boot_root(vol)) {
-        vfs_ino_forget(vol->mnt, ino);
-    }
+    return -EIO;
 }
 
 /** The volume's `on_move`: the node at `from` is at `to` now, or was cut, and
@@ -586,23 +620,28 @@ static int kv_put_unless_last(struct vfs_mount *mnt, void *node)
  * The `put` operation: drop a hold, and with the last one free the record, and
  * the node too when its name was removed meanwhile and the mount is still
  * writable. On a read-only mount the node stays, without a name, for a later
- * repair (`krffs_repair_at` or `fsck.krffs`). Takes the namespace lock to
- * free the node, so the caller does not have `ring`. Nothing finds the node by
- * then, with no name and no record, and nothing moves it. The watches and the
- * errors of a node without a name end before its place, the number on a volume,
- * can be another's; on the boot root the watches have ended (`name_goes`).
+ * repair (`krffs_repair_at` or `fsck.krffs`). Takes the namespace lock to free
+ * the node, so the caller does not have `ring`. Nothing finds the node by then,
+ * with no name and no record, and nothing moves it. The watches and the errors
+ * of a node without a name end before its number can be another's: before its
+ * place is free on a volume, and before the record is off the list on the boot
+ * root.
  */
 static void kv_put(struct vfs_mount *mnt, void *node)
 {
     struct krffs_inode *n = node;
     struct krffs_volume *vol = n->vol;
+    uint32_t flags;
 
     (void)mnt;
     if (ref_put_unless_last(&n->refs) || !inode_leaves(vol, n)) {
         return;
     }
-    if (n->nameless && !is_boot_root(vol)) {
-        vfs_ino_forget(vol->mnt, n->offset + 1);
+    if (n->nameless) {
+        vfs_ino_forget(vol->mnt, is_boot_root(vol) ? n->ino : n->offset + 1);
+        flags = spin_lock_irqsave(&vol->lock);
+        off_list_locked(vol, n);
+        spin_unlock_irqrestore(&vol->lock, flags);
     }
     if (n->nameless && vol->writable && !(vol->mnt->flags & VFS_MS_RDONLY)) {
         vfs_ns_lock(vol->mnt);
@@ -1265,14 +1304,15 @@ static void maker_gid(const struct krffs_inode *d, uint32_t *gid, uint32_t *bit)
  *
  * On a volume the mode and the owner are on the medium before the name. The
  * boot root makes the node root's, with 0644, or 0755 for a directory, and
- * stores the owner and the mode after the name, as a change of them does.
+ * stores the owner and the mode after the name, as a change of them does, and
+ * another id where a removed file has the number (`number_apart`).
  *
  * A name that is already there answers -EEXIST. The core would answer
  * success, which would make this a creation of somebody else's file: its
  * mode, its owner and the caller's O_EXCL all belong to the open that finds
  * it. Otherwise 0, -ENAMETOOLONG for a path that does not fit, `made_errno`'s
  * answer for a creation that failed in the core, or -EIO when the new node
- * cannot be found or its owner stored.
+ * cannot be found or its owner or its id stored.
  */
 static int make_node(struct krffs_inode *d, const char *name, uint32_t mode, void **node)
 {
@@ -1317,7 +1357,8 @@ static int make_node(struct krffs_inode *d, const char *name, uint32_t mode, voi
         return 0;
     }
     made = krffs_child_at(vol->fs, d->offset, name);
-    if (made == KRFFS_NO_NODE || (root && krffs_set_new_owner(vol->fs, made, &set) != 0)) {
+    if (made == KRFFS_NO_NODE ||
+        (root && (krffs_set_new_owner(vol->fs, made, &set) != 0 || number_apart(vol, made) != 0))) {
         return -EIO;
     }
     return node ? inode_for(vol, made, node) : 0;
@@ -1374,14 +1415,14 @@ static int unlink_in(struct krffs_inode *d, const char *name, struct krffs_inode
     }
     *held = inode_find(vol, at);
     krffs_stamp_parent(vol->fs, at);
-    name_goes(vol, &head, at, *held != NULL);
     if (!*held) {
+        name_goes(vol, node_number(vol, &head, at));
         return krffs_remove_at(vol->fs, at) == 0 ? 0 : -EIO;
     }
     if (krffs_orphan_at(vol->fs, at) != 0) {
         return -EIO;
     }
-    inode_unnamed(*held);
+    inode_unnamed(*held, node_number(vol, &head, at));
     return 0;
 }
 
@@ -1505,11 +1546,13 @@ static int kv_dir_removed(const void *dir)
 struct held_node {
     struct krffs_volume *vol;
     struct krffs_inode *n; /* the record, held, once it was found */
+    uint64_t ino;          /* the node's number */
 };
 
 /** Whether somebody holds the node at `offset`, for `krffs_rename_err`, with
  * its record held in `arg` when somebody does. Nothing refuses the rename any
- * more, so that inotify hears of the replaced file here (`name_goes`). */
+ * more, so that inotify hears of a replaced file nobody holds here
+ * (`name_goes`). */
 static int kv_held(void *arg, uint64_t offset)
 {
     struct held_node *h = arg;
@@ -1517,24 +1560,32 @@ static int kv_held(void *arg, uint64_t offset)
 
     h->n = inode_find(h->vol, offset);
     if (krffs_head(h->vol->fs, offset, &head) == 0) {
-        name_goes(h->vol, &head, offset, h->n != NULL);
+        h->ino = node_number(h->vol, &head, offset);
+        if (!h->n) {
+            name_goes(h->vol, h->ino);
+        }
     }
     return h->n != NULL;
 }
 
-/** Tell the VFS that the file of the boot root `vol` that had the number `was`
- * is `name` in `d` now, which gives it another (`krffs_node_ino`). Under `ring`
- * held alone. */
-static void root_renumbered(struct krffs_volume *vol, uint64_t was, const struct krffs_inode *d,
-                            const char *name)
+/** Give the file of the boot root `vol` that had the number `was` and is `name`
+ * in `d` now the number of its new name (`krffs_node_ino`), or one of its own
+ * where a removed file has that (`number_apart`), and tell the VFS: 0 or -EIO.
+ * Under `ring` held alone. */
+static int root_renumbered(struct krffs_volume *vol, uint64_t was, const struct krffs_inode *d,
+                           const char *name)
 {
     krffs_node_t head;
     int rc;
     uint64_t at = krffs_child_at_err(vol->fs, d->offset, name, &rc);
 
-    if (at != KRFFS_NO_NODE && krffs_head(vol->fs, at, &head) == 0) {
+    if (at == KRFFS_NO_NODE || number_apart(vol, at) != 0 || krffs_head(vol->fs, at, &head) != 0) {
+        return -EIO;
+    }
+    if (inotify_mount_watched(vol->mnt) || vol->mnt->ino_errs) {
         vfs_ino_renumber(vol->mnt, was, krffs_node_ino(&head), 0);
     }
+    return 0;
 }
 
 /** `kv_rename` from `od` to `nd`, under `ring` held alone, with `*held` as in
@@ -1584,15 +1635,16 @@ static int rename_in(struct krffs_inode *od, const char *oldname, struct krffs_i
     }
     to_go.vol = vol;
     to_go.n = NULL;
+    to_go.ino = 0;
     rc = krffs_rename_err(vol->fs, from, to, kv_held, &to_go, &orphaned);
     *held = to_go.n;
     if (orphaned != KRFFS_NO_NODE) {
-        inode_unnamed(to_go.n);
+        inode_unnamed(to_go.n, to_go.ino);
     }
-    if (rc == 0 && is_boot_root(vol) && (inotify_mount_watched(vol->mnt) || vol->mnt->ino_errs)) {
-        root_renumbered(vol, was, nd, newname);
+    if (rc != 0) {
+        return -EIO;
     }
-    return rc == 0 ? 0 : -EIO;
+    return is_boot_root(vol) && dst != src ? root_renumbered(vol, was, nd, newname) : 0;
 }
 
 /**

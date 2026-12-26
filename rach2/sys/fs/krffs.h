@@ -112,7 +112,7 @@ typedef struct {
  * follows it immediately. Layout: [node header (357 bytes)][data (variable)].
  * A directory's `id` is its parent's id mixed with the DJB hash of its name
  * (`krffs_mix_hash`); a regular file's is a hash of its name that no node
- * refers to.
+ * refers to. Either may be another on the boot root (`krffs_next_id_at`).
  */
 #pragma pack(push, 1)
 typedef struct krffs_node {
@@ -317,11 +317,22 @@ int krffs_head(krffs_mount_t *mount, uint64_t offset, krffs_node_t *out);
  * A directory's id is unique among directories, so it serves. A regular
  * file's id is a hash of its name, which files of one name in different
  * directories share, so the parent goes into the number; the number does
- * not change when KRFFS moves the file's bytes. Two files of one directory
- * whose names have one hash share a number. A volume reports offsets
+ * not change when KRFFS moves the file's bytes, and a new node does not take
+ * that of a removed file still in use. Two files of one directory whose names
+ * have one hash share a number. A volume reports offsets
  * instead (krffsmount.c).
  */
 uint64_t krffs_node_ino(const krffs_node_t *node);
+
+/**
+ * Give the node at `offset` another id, and with it another number
+ * (`krffs_node_ino`): a file just made or renamed, or a directory just made,
+ * whose number a file without a name still has (`number_apart`). Nothing refers
+ * to the old id, since no node looks a file up by it and the directory has no
+ * child yet, so the store needs no order and may be torn. 0, or -1 for a read
+ * or a write that failed.
+ */
+int krffs_next_id_at(krffs_mount_t *mount, uint64_t offset);
 
 /**
  * The whole check of the ring: every node inside the region with the magic
