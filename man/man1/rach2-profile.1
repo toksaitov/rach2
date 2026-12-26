@@ -66,6 +66,10 @@ names them, or every program of the profile.
 As root, build the system of
 .Pa /etc/nixos/system.nix
 when what it fetches fits.
+It is built twice: as its modules make it, and then with the repaired
+packages of
+.Pa /etc/nixos/rach2/nix/repairs
+in it, whose copies take room beside the first.
 .Cm build
 leaves a link to it,
 .Pa result ,

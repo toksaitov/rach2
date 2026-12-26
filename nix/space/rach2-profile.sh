@@ -21,10 +21,12 @@
 # changed with no cache and no builder to ask: it takes those paths or fails,
 # and then what it wants now is counted.
 #
-# `system`, root's, does the same for /etc/nixos/system.nix, which it evaluates
-# once, then runs `nixos-rebuild` with the system it built; `build` only leaves
-# a link to it, ./result. What is built here has no size beforehand, so the
-# reserve is checked again before the system is published.
+# `system`, root's, does the same for /etc/nixos/system.nix, then runs
+# `nixos-rebuild` with the system it built; `build` only leaves a link to it,
+# ./result. The system without the repairs of ../repairs comes first, since Nix
+# reads it from the store to evaluate the one with them. What is built here has
+# no size beforehand, so the reserve is checked again before the system is
+# published.
 #
 # Exit status: 1 when the space does not suffice, 2 for a fault, and
 # otherwise that of Nix or of nixos-rebuild.
@@ -112,15 +114,11 @@ change() {
     fail 'the packages change each time they are fetched'
 }
 
-# system ACTION: build the system of /etc/nixos, if what it fetches fits. Leave
-# it as ./result for `build`, as nixos-rebuild does, and otherwise have
-# nixos-rebuild take ACTION with it.
-system() {
-    local drv out
-    [ "$(id -u)" -eq 0 ] || fail 'only root may change the system'
-    printf 'space: %s: counting\n' "$configuration" >&2
-    drv=$(nix-instantiate "$configuration" -A config.system.build.toplevel \
-        --add-root "$work/system.drv") || exit 2
+# realise PART: build the PART of `configuration`, a name of what the file
+# gives, if what it fetches fits, and link `$work/system` to it.
+realise() {
+    local drv
+    drv=$(nix-instantiate "$configuration" -A "$1" --add-root "$work/$1.drv") || exit 2
     nix-store --realise --dry-run "$drv" 2> "$work/said" > "$work/built" || {
         cat "$work/said" >&2
         exit 2
@@ -133,6 +131,17 @@ system() {
     mapfile -t paths < "$work/paths"
     admit "${paths[@]}" -- nix-store --realise "$drv" --add-root "$work/system" \
         > "$work/built" || exit $?
+}
+
+# system ACTION: build the system of /etc/nixos, if what it fetches fits. Leave
+# it as ./result for `build`, as nixos-rebuild does, and otherwise have
+# nixos-rebuild take ACTION with it.
+system() {
+    local out
+    [ "$(id -u)" -eq 0 ] || fail 'only root may change the system'
+    printf 'space: %s: counting\n' "$configuration" >&2
+    realise base
+    realise toplevel
     out=$(readlink -f "$work/system")
     if [ "$1" = build ]; then
         nix-store --realise "$out" --add-root "$PWD/result"
