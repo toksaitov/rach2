@@ -5,23 +5,24 @@
   "cases": [
     {
       "case_id": "machine.grow.measured",
-      "behavior": "growroot at 32 MiB grows a 1 GiB ext2 root to the end of a 16 GiB disk, writing only inside the set growset computes, with phase measures that match the disk's counters, and the grown volume takes a file in its last group; the same grow stopped inside resize2fs at the first write of the first added group's inode table leaves a volume resize2fs refuses alone, and growroot run again finishes it",
-      "units": ["grow", "`tests/system/suites/grow.sh` row 1, the measured grow, its writes inside the grow set and a file near the end", "`tests/system/suites/grow.sh` row 2, the grow stopped in resize2fs and run again"],
+      "behavior": "growroot at 32 MiB grows a 1 GiB ext2 root to the end of a 16 GiB disk, writing only inside the set growset computes, with phase measures that match the disk's counters, and the grown volume takes a file in its last group; the same grow stopped inside resize2fs at the first write of the first added group's inode table leaves a volume resize2fs refuses alone, and growroot run again finishes it; and a grow stopped as resize2fs makes the resize inode again leaves one that e2fsck -fn calls wrong and growroot run again mends and finishes",
+      "units": ["grow", "`tests/system/suites/grow.sh` row 1, the measured grow, its writes inside the grow set and a file near the end", "`tests/system/suites/grow.sh` row 2, the grow stopped in resize2fs and run again", "vendor/e2fsprogs/patches/read-only-check.patch"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
-      "workload": {"arguments": [], "inputs": {"disk_sectors": 33554432, "entry_start": 2048, "entry_sectors": 2097152, "group_blocks": 32768, "memory_mib": 32, "stop": "TEST_IO_BLOCK at the first block of the first added group's inode table, with TEST_IO_WRITE_ABORT=1"}, "repetitions": 1, "seed": null},
+      "workload": {"arguments": [], "inputs": {"disk_sectors": 33554432, "entry_start": 2048, "entry_sectors": 2097152, "group_blocks": 32768, "memory_mib": 32, "stop": "TEST_IO_BLOCK at the first block of the first added group's inode table, with TEST_IO_WRITE_ABORT=1, and at the resize inode's double indirect block"}, "repetitions": 1, "seed": null},
       "requirements": {"host_api": "c", "tools": ["qemu-img"], "features": {}},
-      "execution": {"program": "grow_measured", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "none", "cleanup": "libetude-case ends the machine and removes the two overlays, and the scenario removes the volume's head, the console's copy and the descriptor's sectors; both keep them after a failure"},
+      "execution": {"program": "grow_measured", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "none", "cleanup": "libetude-case ends the machine and removes the three overlays, and the scenario removes the volume's head, the console's copy and the descriptor's sectors; both keep them after a failure"},
       "steps": [
         {"step_id": "set", "stage": "execute", "does": "check the recovery image for growroot's measures, copy the volume's first group out of the base disk and compute the grow set with growset"},
         {"step_id": "grow", "stage": "execute", "machine": "recovery", "does": "boot recovery on overlay one, wrap e2fsck and resize2fs in the counters' wrapper, run growroot --measure and e2fsck -fn"},
         {"step_id": "writes", "stage": "execute", "does": "map the overlay's written clusters with qemu-img, judge them with growset against the set, and judge the console's measures with the C counter checker"},
         {"step_id": "end", "stage": "execute", "machine": "recovery", "does": "boot overlay one again, mount the grown volume, write and read back a file 40 blocks before its end, unmount it and run e2fsck -fn"},
         {"step_id": "descriptor", "stage": "execute", "does": "read the grown volume's descriptor of the first added group out of overlay one with qemu-img dd"},
-        {"step_id": "stopped", "stage": "execute", "machine": "recovery", "does": "boot recovery on overlay two, run growroot with the test I/O manager stopping resize2fs at that group's inode table, run resize2fs alone, then growroot again and e2fsck -fn"}
+        {"step_id": "stopped", "stage": "execute", "machine": "recovery", "does": "boot recovery on overlay two, run growroot with the test I/O manager stopping resize2fs at that group's inode table, run resize2fs alone, then growroot again and e2fsck -fn"},
+        {"step_id": "resize-inode", "stage": "execute", "machine": "recovery", "does": "boot recovery on overlay three, run growroot with the test I/O manager stopping resize2fs at the resize inode's double indirect block, run e2fsck -fn, then growroot again and e2fsck -fn"}
       ],
       "machines": [
-        {"machine_id": "recovery", "qemu": {"kernel": "kernel", "initrd": "image", "disks": [{"name": "one", "base": "base", "cluster_bytes": 4096, "discard": true}, {"name": "two", "base": "base", "cluster_bytes": 4096, "discard": true}], "cpu": "max", "processors": 2, "memory_bytes": 33554432, "firmware": "direct", "devices": [], "boot_options": []}, "console": "serial", "qmp": true, "helper": false}
+        {"machine_id": "recovery", "qemu": {"kernel": "kernel", "initrd": "image", "disks": [{"name": "one", "base": "base", "cluster_bytes": 4096, "discard": true}, {"name": "two", "base": "base", "cluster_bytes": 4096, "discard": true}, {"name": "three", "base": "base", "cluster_bytes": 4096, "discard": true}], "cpu": "max", "processors": 2, "memory_bytes": 33554432, "firmware": "direct", "devices": [], "boot_options": []}, "console": "serial", "qmp": true, "helper": false}
       ],
       "assertions": [
         {"assertion_id": "measured-image", "checks": "the recovery RAM image has growroot's measure lines", "source": "scenario"},
@@ -38,12 +39,17 @@
         {"assertion_id": "refused", "checks": "resize2fs alone refuses the stopped volume with status 1, asking for e2fsck -f /dev/disk0p1 first", "source": "scenario"},
         {"assertion_id": "finished", "checks": "growroot run again says it grew /dev/disk0p1 to 33552384 sectors", "source": "scenario"},
         {"assertion_id": "rerun-entry", "checks": "growroot run again records the entry as already filling the 33552384 sectors after it", "source": "scenario"},
-        {"assertion_id": "finished-clean", "checks": "e2fsck -fn finds the finished volume clean", "source": "scenario"}
+        {"assertion_id": "finished-clean", "checks": "e2fsck -fn finds the finished volume clean", "source": "scenario"},
+        {"assertion_id": "inode-stopped", "checks": "growroot with the test I/O manager ends with status 1 after resize2fs says Aborting due to I/O to block N at the resize inode's double indirect block", "source": "scenario"},
+        {"assertion_id": "inode-said", "checks": "e2fsck -fn of the stopped volume ends with status 4, saying that the resize inode is not valid and that errors are left", "source": "scenario"},
+        {"assertion_id": "inode-mended", "checks": "growroot run again says that the volume has only what a grow that was cut leaves", "source": "scenario"},
+        {"assertion_id": "inode-grown", "checks": "growroot run again ends with status 0 and says it grew /dev/disk0p1 to 33552384 sectors", "source": "scenario"},
+        {"assertion_id": "inode-clean", "checks": "e2fsck -fn finds the finished volume clean", "source": "scenario"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},
       "progress": [
-        {"witness_id": "stage", "kind": "step", "means": "a step of the manifest has ended", "limit": 6}
+        {"witness_id": "stage", "kind": "step", "means": "a step of the manifest has ended", "limit": 7}
       ],
       "bounds": {"case": {"floor_us": 5000000, "initial_us": 7200000000, "ceiling_us": 21600000000}, "gap": {"floor_us": 1000000, "initial_us": 3000000000, "ceiling_us": 7200000000}, "stages": {"prepare": {"floor_us": 100000, "initial_us": 600000000, "ceiling_us": 1800000000}, "boot": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000}, "cleanup": {"floor_us": 100000, "initial_us": 60000000, "ceiling_us": 300000000}}},
       "resources": {"cpu_millis": 2000, "cpu_ceiling_millis": 2000, "memory_bytes": 268435456, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},

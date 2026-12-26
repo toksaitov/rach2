@@ -829,7 +829,6 @@ utils/dhcpmsg.c:dhcp_parse lines 122 one procedure over a file format, in the or
 utils/dhcpmsg.c:dhcp_parse nesting 5 one procedure over a file format, in the order the format is read
 
 utils/growroot.c:main complexity 72 one procedure over a file format, in the order the format is read
-utils/growroot.c:main lines 110 one procedure over a file format, in the order the format is read
 
 utils/growset.c:main complexity 63 one procedure over a file format, in the order the format is read
 utils/growset.c:main lines 206 one procedure over a file format, in the order the format is read

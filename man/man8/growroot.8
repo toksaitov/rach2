@@ -1,4 +1,4 @@
-.Dd December 25, 2026
+.Dd December 26, 2026
 .Dt GROWROOT 8
 .Os
 .Sh NAME
@@ -71,12 +71,16 @@ Run
 .Ql e2fsck -f -n
 on the volume.
 This check writes nothing.
-If it returns a nonzero status,
+If it finds a fault,
 .Nm
-exits and reports that the volume must be repaired first.
+exits and reports that the volume must be repaired first, unless the fault
+is what a grow that was cut leaves, as below.
 .It
 Run
-.Ql e2fsck -f -p .
+.Ql e2fsck -f -p ,
+or
+.Ql e2fsck -f -y
+after a grow that was cut.
 A status other than 0, 1 or 2 stops the run before the file system is
 grown.
 .It
@@ -94,10 +98,27 @@ and the resize as
 A run stopped after changing the entry can be started again;
 it finds the entry already at its new size and continues with the checks
 and resize.
-A damaged volume is not repaired by this tool: on a nonzero status from
-the read-only check,
-.Nm
-exits and reports that the volume must be repaired first.
+.Pp
+A grow that was cut while
+.Xr resize2fs 8
+wrote leaves the files whole, but the volume can have a wrong resize inode,
+which holds the blocks kept for more descriptors, wrong bitmaps and counts,
+and a superblock written in part.
+.Xr e2fsck 8
+makes all of these again from the rest of the volume.
+When a run that finds the entry at its size meets problems of these kinds
+and no other, by the log that
+.Ql e2fsck -E problem_log=
+writes, it says so,
+.Dl growroot: check: /dev/disk0p3 has only what a grow that was cut leaves
+has e2fsck mend them, and grows the volume.
+A volume with any other fault is not repaired by this tool, and neither is
+one that a first run finds wrong, since a repair can write outside the
+ranges that
+.Xr growset 8
+gives.
+A volume of a single block group, 128 MiB with blocks of 4096 bytes, has no
+second superblock; when the only one was written in part, it is refused.
 .Pp
 Before reading the disks,
 .Nm
@@ -163,7 +184,13 @@ The kernel refused to reread the table.
 .It Ql the table read again does not show the new size
 The reread table does not report the new sector count.
 .It Ql e2fsck -fn status N; repair it first, since a repair writes outside the saved set
-The read-only check failed.
+The read-only check found a fault that no cut grow leaves, or found one on
+the run that changed the entry.
+Run
+.Ql e2fsck -f
+on the partition, and
+.Nm
+again.
 .It Ql e2fsck status N; the volume is not grown
 The subsequent check failed.
 .It Ql resize2fs status N

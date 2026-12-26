@@ -70,6 +70,11 @@ static char disk_table[16][12];             /* `mbr`, `gpt`, or another word */
 static int ndisks;
 static int measure; /* `--measure` was given */
 
+/* What e2fsck's log of a check holds, as bits: problems that a grow cut
+ * inside resize2fs leaves, and any others. */
+#define PROBLEMS_CUT   1
+#define PROBLEMS_OTHER 2
+
 /** Say `growroot: what: detail` on standard error, or `growroot: what` for a
  *  NULL `detail`, and return 1. */
 static int fail(const char *what, const char *detail)
@@ -208,22 +213,88 @@ static unsigned long memory_kib(void)
 }
 
 /**
- * Run `path` with `arg`, when it is not NULL, and `node`. Returns its exit
+ * Return the `PROBLEMS_` bit of e2fsck's problem `code`, met at inode `ino`,
+ * or 0 for one that is no fault of the volume.
+ *
+ * Until its last write, that of the superblock, resize2fs has changed only
+ * what e2fsck makes again from the rest: the resize inode, 7, whose blocks
+ * it gives to the longer descriptor table, and the bitmaps and counts, which
+ * pass 5 judges. The superblock itself can be half written. So the problems
+ * of a cut are those of pass 1 at inode 7, all of pass 5, and of pass 0 a
+ * resize inode that is not valid (0x30) and a superblock that does not open
+ * (0x44) or has a wrong checksum (0x56). A mount or a write in the future
+ * (0x31, 0x32 and, within a day, 0x3c, 0x3d) is the clock's.
+ */
+static int problem_kind(unsigned long code, unsigned long ino)
+{
+    if (code == 0x31 || code == 0x32 || code == 0x3c || code == 0x3d) {
+        return 0;
+    }
+    if (code == 0x30 || code == 0x44 || code == 0x56 || code >> 16 == 5 ||
+        (code >> 16 == 1 && ino == 7)) {
+        return PROBLEMS_CUT;
+    }
+    return PROBLEMS_OTHER;
+}
+
+/**
+ * Read the problem log of a check from `fd` until e2fsck closes it, and
+ * close `fd`. Returns the `PROBLEMS_` bits of what it holds; a log that does
+ * not read is a problem of the other kind.
+ */
+static int read_problems(int fd)
+{
+    FILE *f = fdopen(fd, "r");
+    char line[512];
+    int found = 0;
+
+    if (!f) {
+        close(fd);
+        return PROBLEMS_OTHER;
+    }
+    while (fgets(line, sizeof(line), f)) {
+        const char *ino = strstr(line, " ino=\"");
+        unsigned long code;
+
+        if (sscanf(line, "<problem code=\"%lx\"", &code) == 1) {
+            found |= problem_kind(code, ino ? strtoul(ino + 6, 0, 10) : 0);
+        }
+    }
+    if (ferror(f)) {
+        found |= PROBLEMS_OTHER;
+    }
+    fclose(f);
+    return found;
+}
+
+/**
+ * Run `path` with `arg`, when it is not NULL, and `node`. With `problems`
+ * not NULL, `path` is e2fsck, which also logs the problems it meets to a
+ * pipe, and their `PROBLEMS_` bits go to `*problems`. Returns the exit
  * status, or -1 when it could not be started or did not exit.
  */
-static int run(const char *path, const char *arg, const char *node)
+static int run(const char *path, const char *arg, const char *node, int *problems)
 {
-    pid_t pid = fork();
+    char log[48];
+    int fds[2];
     int status = 0;
+    pid_t pid;
 
-    if (pid < 0) {
+    if (problems && pipe(fds) != 0) {
         return -1;
     }
+    pid = fork();
     if (pid == 0) {
-        char *argv[5];
+        char *argv[7];
         int i = 0;
 
         argv[i++] = (char *)strrchr(path, '/') + 1;
+        if (problems) {
+            close(fds[0]);
+            snprintf(log, sizeof(log), "problem_log=/proc/self/fd/%d", fds[1]);
+            argv[i++] = "-E";
+            argv[i++] = log;
+        }
         if (arg) {
             argv[i++] = (char *)arg;
         }
@@ -231,6 +302,13 @@ static int run(const char *path, const char *arg, const char *node)
         argv[i] = 0;
         execve(path, argv, environ);
         _exit(127);
+    }
+    if (problems) {
+        close(fds[1]);
+        *problems = read_problems(fds[0]);
+    }
+    if (pid < 0) {
+        return -1;
     }
     while (waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR) {
@@ -572,21 +650,78 @@ static int mbr_limit(int disk, const struct part *p, unsigned long long *limit)
     return 0;
 }
 
-/** Run `tool` with `arg` on `part_node`, measured as `phase`; its status,
- *  or -2 when a measurement fails. */
+/** Run `tool` with `arg` on `part_node`, measured as `phase`, with `problems`
+ *  as `run` takes it; its status, or -2 when a measurement fails. */
 static int check_or_grow(const char *phase, const char *tool, const char *arg,
-                         const char *part_node)
+                         const char *part_node, int *problems)
 {
     int rc;
 
     if (measured(phase, "before")) {
         return -2;
     }
-    rc = run(tool, arg, part_node);
+    rc = run(tool, arg, part_node, problems);
     if (measured(phase, "after")) {
         return -2;
     }
     return rc;
+}
+
+/**
+ * Check the file system on `part_node` and grow it to the partition's end,
+ * `new_count` sectors. Returns 0, or 1 having said why not.
+ *
+ * `e2fsck -fn` comes first and writes nothing. A volume it finds sound goes
+ * through `e2fsck -fp` to `resize2fs`. Of the others only one is mended here,
+ * by `e2fsck -fy`: when `again` says that an earlier run gave the entry its
+ * size, a volume whose every problem is one that a grow cut inside resize2fs
+ * leaves (`problem_kind`). `-fp` refuses these, and `-fn` can end with 0 on a
+ * resize inode that is not valid, so the log decides and not the status.
+ */
+static int grow_volume(const char *part_node, int again, unsigned long long new_count)
+{
+    char text[128];
+    int problems = 0, cut, rc;
+
+    printf("growroot: check: e2fsck -f -n %s\n", part_node);
+    fflush(stdout);
+    rc = check_or_grow("check-readonly", "/sbin/e2fsck", "-fn", part_node, &problems);
+    if (rc == -2) {
+        return 1;
+    }
+    cut = again && problems == PROBLEMS_CUT && (rc == 0 || rc == 4);
+    if (rc != 0 && !cut) {
+        snprintf(text, sizeof(text),
+                 "e2fsck -fn status %d; repair it first, since a repair "
+                 "writes outside the saved set",
+                 rc);
+        return fail(part_node, text);
+    }
+    if (cut) {
+        printf("growroot: check: %s has only what a grow that was cut leaves\n", part_node);
+    }
+    printf("growroot: check: e2fsck -f %s %s\n", cut ? "-y" : "-p", part_node);
+    fflush(stdout);
+    rc = check_or_grow("check-repair", "/sbin/e2fsck", cut ? "-fy" : "-fp", part_node, NULL);
+    if (rc == -2) {
+        return 1;
+    }
+    if (rc < 0 || rc > 2) {
+        snprintf(text, sizeof(text), "e2fsck status %d; the volume is not grown", rc);
+        return fail(part_node, text);
+    }
+    printf("growroot: grow: resize2fs %s\n", part_node);
+    fflush(stdout);
+    rc = check_or_grow("resize", "/sbin/resize2fs", 0, part_node, NULL);
+    if (rc == -2) {
+        return 1;
+    }
+    if (rc != 0) {
+        snprintf(text, sizeof(text), "resize2fs status %d", rc);
+        return fail(part_node, text);
+    }
+    printf("growroot: result: %s grown to %llu sectors\n", part_node, new_count);
+    return 0;
 }
 
 /**
@@ -598,10 +733,10 @@ static int check_or_grow(const char *phase, const char *tool, const char *arg,
  * writer's descriptor and checks it against what was decided before it
  * writes.
  *
- * After updating and rereading the partition table, run `e2fsck -fn`.
- * Continue with `e2fsck -fp` and `resize2fs` only when the read-only check
- * succeeds. A volume requiring repair must be repaired separately before
- * retrying. Repairs can write outside the ranges saved for the grow.
+ * After updating and rereading the partition table, check and grow the file
+ * system (`grow_volume`). A volume requiring repair must be repaired
+ * separately before retrying, since repairs can write outside the ranges
+ * saved for the grow; only what a cut grow leaves is mended here.
  * Writing the table requires the recovery kernel; rereading the table
  * fails while the disk is in use. An entry that already fills its space is
  * left as it is, and its file system is still checked and grown. Exits 0, 1
@@ -611,9 +746,9 @@ int main(int argc, char **argv)
 {
     unsigned long want_id = 0, mem;
     unsigned char want_guid[16];
-    int entry = 0, disk, i, rc, gpt;
+    int entry = 0, disk, i, gpt;
     struct part *p = 0;
-    unsigned long long limit, new_count = 0;
+    unsigned long long limit = 0, was, new_count = 0;
     char part_node[32], guid_text[37];
     char text[128];
 
@@ -674,6 +809,7 @@ int main(int argc, char **argv)
     if (measured("table", "before")) {
         return 1;
     }
+    was = p->count;
     if (gpt ? grow_gpt(disk, entry, want_guid, p, &new_count) != 0
             : grow_mbr(disk, entry, want_id, p, limit) != 0) {
         return 1;
@@ -684,39 +820,5 @@ int main(int argc, char **argv)
     if (measured("table", "after")) {
         return 1;
     }
-    printf("growroot: check: e2fsck -f -n %s\n", part_node);
-    fflush(stdout);
-    rc = check_or_grow("check-readonly", "/sbin/e2fsck", "-fn", part_node);
-    if (rc == -2) {
-        return 1;
-    }
-    if (rc != 0) {
-        snprintf(text, sizeof(text),
-                 "e2fsck -fn status %d; repair it first, since a repair "
-                 "writes outside the saved set",
-                 rc);
-        return fail(part_node, text);
-    }
-    printf("growroot: check: e2fsck -f -p %s\n", part_node);
-    fflush(stdout);
-    rc = check_or_grow("check-repair", "/sbin/e2fsck", "-fp", part_node);
-    if (rc == -2) {
-        return 1;
-    }
-    if (rc < 0 || rc > 2) {
-        snprintf(text, sizeof(text), "e2fsck status %d; the volume is not grown", rc);
-        return fail(part_node, text);
-    }
-    printf("growroot: grow: resize2fs %s\n", part_node);
-    fflush(stdout);
-    rc = check_or_grow("resize", "/sbin/resize2fs", 0, part_node);
-    if (rc == -2) {
-        return 1;
-    }
-    if (rc != 0) {
-        snprintf(text, sizeof(text), "resize2fs status %d", rc);
-        return fail(part_node, text);
-    }
-    printf("growroot: result: %s grown to %llu sectors\n", part_node, new_count);
-    return 0;
+    return grow_volume(part_node, new_count == was, new_count);
 }
