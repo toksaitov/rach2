@@ -55,6 +55,11 @@ class Check:
         with `orphans` on its lists."""
         return []
 
+    def ended(self, path):
+        """The faults of the volume in the file `path`, whose orphans were
+        just ended, by a program that reads it whole."""
+        return []
+
     def after(self, reader, found, cut, want):
         """The faults of the volume once its orphans were ended, whose files
         are `found`."""
@@ -229,7 +234,13 @@ class Held(Check):
 
 
 class Half(Check):
-    """A truncation that takes several transactions."""
+    """A truncation that takes several transactions, of a file whose extent
+    tree has two levels of index blocks when the volume's blocks are small."""
+
+    def ended(self, path):
+        """An e2fsck without our patches takes a leaf that begins behind the
+        file's size for damage in such a tree. Rach2 leaves none there."""
+        return [] if self.linux else volume.refused(path)
 
     def needed(self):
         """Some cuts between the commit of each transaction that leaves a
