@@ -117,7 +117,8 @@ static void (*on_command_pending)(void); /* called once with PxCI still set */
    flight until a row ends it, and what a read of PxSACT does. */
 static int (*on_queued_issue)(uint32_t slot);
 static void (*on_sact_read)(void);
-static void (*on_comreset)(void); /* port 0's COMRESET, its DET 1 */
+static void (*on_comreset)(void);    /* port 0's COMRESET, its DET 1 */
+static void (*on_engine_stop)(void); /* called once, port 0's engine told to stop */
 /* Whether port 0 waits for its device's signature after a COMRESET, its
    PxTFD busy, until PxSERR.DIAG.X is cleared with the link up. */
 static int signature_held;
@@ -151,6 +152,7 @@ static int signature_held;
 #define CMD_FR   0x4000u
 #define CMD_CR   0x8000u
 #define SERR_X   0x04000000u
+#define IS_PCS   0x00000040u
 #define BOHC_BOS 0x0001u
 #define BOHC_OOS 0x0002u
 
@@ -174,7 +176,7 @@ static int link_steady(void)
  * command's `complete_after` clears PxCI and runs `on_command_issued`. A read
  * of port 0's PxSIG is stamped in `p0_sig_read_at`, and with `link_flaps` a
  * read of its PxSSTS turns its DET between 1 and 3 first, unless its link is
- * steady (`link_steady`).
+ * steady (`link_steady`). Port 0's PxIS has PCS while its PxSERR has DIAG.X.
  */
 static uint32_t model_r32(uint32_t off)
 {
@@ -189,6 +191,9 @@ static uint32_t model_r32(uint32_t off)
     }
     if (off == P0 + P_SACT && on_sact_read) {
         on_sact_read();
+    }
+    if (off == P0 + P_IS && (reg[P0 + P_SERR] & SERR_X)) {
+        return reg[off] | IS_PCS; /* which shows PxSERR.DIAG.X */
     }
     if (off == P0 + P_CI) {
         ci_reads++;
@@ -267,6 +272,12 @@ static void model_cmd(uint32_t base, uint32_t v)
         }
         v |= CMD_CR;
     } else if (base != P0 || !engine_stuck || good_stops) {
+        if (base == P0 && on_engine_stop && (reg[P0 + P_CMD] & CMD_ST)) {
+            void (*stop)(void) = on_engine_stop;
+
+            on_engine_stop = 0;
+            stop();
+        }
         if (base == P0 && good_stops && (reg[P0 + P_CMD] & CMD_ST)) {
             good_stops--;
         }
@@ -331,6 +342,7 @@ static void model_clear(uint32_t off, uint32_t v)
     reg[off] &= ~v;
     if (off == R_IS) {
         reg[R_IS] |= (reg[P0 + P_IS] ? 1u : 0u) | (reg[P1 + P_IS] ? 2u : 0u);
+        reg[R_IS] |= (reg[P0 + P_SERR] & SERR_X) ? 1u : 0u;
     }
     if (off == P0 + P_SERR && signature_held && !(reg[off] & SERR_X)) {
         signature_held = 0;
@@ -892,6 +904,16 @@ static uint8_t pool[POOL_PAGES][4096] __attribute__((aligned(4096)));
 static int pool_taken[POOL_PAGES];
 static unsigned pool_out;
 
+/** Whether the disk `device` lost writes from its cache since it was last asked
+ *  here: -EIO once for each such loss, and 0 after it. */
+int block_restart_told(block_device_t *device)
+{
+    int rc = device->restarts_told == device->restarts ? 0 : -EIO;
+
+    device->restarts_told = device->restarts;
+    return rc;
+}
+
 /** The memory of the machine, 1 GiB: `ahci_init` alone asks. */
 size_t frame_total_count(void)
 {
@@ -1036,6 +1058,7 @@ static void model_reset(void)
     on_queued_issue = 0;
     on_sact_read = 0;
     on_comreset = 0;
+    on_engine_stop = 0;
     signature_held = 0;
     reset_completes = 1;
     handoff_answers = 1;
@@ -1061,6 +1084,7 @@ static void model_reset(void)
     ahci_disks[0].alone = 0;
     for (i = 0; i < 2; i++) {
         ahci_disks[i].dead = ahci_disks[i].stuck = 0;
+        ahci_disks[i].counts = ahci_disks[i].uncounted = 0;
         ahci_disks[i].polled = polled_pages[i];
         ahci_disks[i].polled_pages = AHCI_POLL_PAGES;
     }
@@ -1084,7 +1108,7 @@ static int direct_command(struct ahci_disk *d, uint8_t command, uint64_t lba, ui
         return -EIO;
     }
     rc = ahci_command_claimed(d, command, lba, count, buf, bytes, command == ATA_WRITE_DMA_EXT,
-                              steps);
+                              &steps);
     ahci_release(d);
     return rc;
 }
@@ -3208,6 +3232,457 @@ static void ncq_dead_rows(void)
     ticks_now = 0;
 }
 
+/* The disk of the power rows: where it says how often it was powered on
+   (AHCI_COUNT_*, 0 for nowhere), that count, the pages its Device Statistics
+   log has, how many of the next questions for the count it refuses, and what is
+   wrong with its answer: 1 for another page of the log, 2 for a count that is
+   not valid, 3 for a checksum, 4 for no such attribute. */
+static int power_says;
+static uint32_t power_count;
+static unsigned power_pages, power_refusals;
+static int power_wrong;
+/* The command that the disk ends beside a COMINIT, 0 for none, for how many of
+   them, and whether each tells of a loss of power. */
+static uint8_t power_beside;
+static unsigned power_besides;
+static int power_lost;
+
+/** Port 0's device sends a COMINIT, as one does that has its power again, with
+ *  `lost`, and one that lost only the link: it holds no command. */
+static void power_cominit(int lost)
+{
+    ncq_held = 0;
+    power_count += lost ? 1u : 0u;
+    reg[P0 + P_SERR] |= SERR_X;
+    reg[R_IS] |= 1u;
+}
+
+/** Write what the disk answers to the command in the FIS `fis`, a log's sector
+ *  or its SMART data, to `p`. */
+static void power_sector(volatile uint8_t *p, const volatile uint8_t *fis)
+{
+    volatile uint8_t *count = p + 8;
+    uint8_t sum = 0;
+    int i;
+
+    for (i = 0; i < 512; i++) {
+        p[i] = 0;
+    }
+    if (fis[2] == ATA_READ_LOG_EXT && fis[4] == 0) {
+        p[8] = (uint8_t)power_pages;
+        return;
+    }
+    if (fis[2] == ATA_READ_LOG_EXT) {
+        p[0] = 1;
+        p[2] = power_wrong == 1 ? 2 : fis[5];
+        p[15] = power_wrong == 2 ? 0x80 : 0xC0;
+    } else {
+        p[2] = 9; /* the hours, before the starts */
+        p[7] = 99;
+        p[14] = power_wrong == 4 ? 13 : 12;
+        count = p + 19;
+    }
+    for (i = 0; i < 4; i++) {
+        count[i] = (uint8_t)(power_count >> (8 * i));
+    }
+    for (i = 0; i < 511; i++) {
+        sum = (uint8_t)(sum + p[i]);
+    }
+    p[511] = (uint8_t)(power_wrong == 3 ? 1 - sum : -sum);
+}
+
+/** A command of the power rows completes (`ncq_alone_done`): a question for the
+ *  count is answered to the port's `logbuf` and `polled`, or refused, and one
+ *  of `power_beside` ends beside a COMINIT. */
+static void power_done(void)
+{
+    struct ahci_disk *d = &ahci_disks[0];
+    const volatile uint8_t *fis = d->cmdtable[0];
+    int asked = (fis[2] == ATA_READ_LOG_EXT && fis[4] != ATA_LOG_NCQ) ||
+                (fis[2] == ATA_SMART && fis[3] == 0xD0 && fis[5] == 0x4F && fis[6] == 0xC2);
+
+    ncq_alone_done();
+    if (fis[2] == ATA_IDENTIFY) {
+        reg[P0 + P_TFD] = 0x50;
+        k_memset((void *)(uintptr_t)d->logbuf, 0, 512);
+    } else if (asked && power_refusals != 0) {
+        power_refusals--;
+        d->recv_fis[AHCI_RFIS_STATUS] = 0x41;
+        reg[P0 + P_TFD] = 0x41;
+        reg[P0 + P_IS] |= AHCI_PxIS_TFES;
+    } else if (asked) {
+        reg[P0 + P_TFD] = 0x50;
+        power_sector(d->logbuf, fis);
+        power_sector(d->polled, fis);
+    }
+    if (fis[2] == power_beside && power_besides != 0) {
+        power_besides--;
+        power_cominit(power_lost);
+    }
+}
+
+/** A COMRESET of the power rows' port: its device takes commands after it. */
+static void power_comreset(void)
+{
+    ncq_held = 0;
+    command_completes = 1;
+}
+
+/** Port 0 as `ncq_port` starts it, with a disk that was powered on seven times
+ *  and says so where `says` names, with writes in its cache when `unflushed`;
+ *  NULL when it does not start. */
+static struct ahci_disk *power_port(int says, int unflushed)
+{
+    struct ahci_disk *d = ncq_port();
+
+    CHECK("the power row starts a port", d != 0);
+    if (!d) {
+        return NULL;
+    }
+    on_command_issued = power_done;
+    on_comreset = power_comreset;
+    power_says = says;
+    power_count = 7;
+    power_pages = 8;
+    power_refusals = power_besides = 0;
+    power_wrong = power_beside = 0;
+    power_lost = 1;
+    p0_resets = 0;
+    d->sectors = 1000;
+    d->counts = says;
+    d->powered = 7;
+    d->uncounted = 0;
+    d->asked = 0;
+    d->dev.late = ahci_late;
+    d->dev.unflushed = unflushed;
+    d->dev.restarts = d->dev.restarts_told = 0;
+    ticks_now = 1000;
+    return d;
+}
+
+/** Take port 0's interrupts and run the looks that the driver asked for, until
+ *  nothing is left to do. */
+static void power_settle(void)
+{
+    int i;
+
+    for (i = 0; i < 40; i++) {
+        if (reg[R_IS] & 1u) {
+            ahci_handler(0);
+        }
+        if (look_in != 0) {
+            ticks_now += look_in;
+            look_in = 0;
+            ahci_look_run();
+        }
+    }
+}
+
+/** Bring `d` into the state `state` of `power_state`, its COMINIT pending, with
+ *  `lost` for one that lost its power. Returns how many requests are out. */
+static int power_begin(struct ahci_disk *d, int state, int lost)
+{
+    int n = 0;
+
+    command_completes = state >= 4;
+    complete_after = state == 6;
+    if (state == 1 || state >= 5) {
+        power_beside = state == 1 ? 0 : ATA_FLUSH_EXT;
+        power_besides = 1;
+        power_lost = lost;
+        (void)ahci_flush_submit(&d->dev, ncq_request(n++, 0, 0, 0));
+    } else if (state == 2 || state == 4) {
+        d->depth = 0;
+        (void)ncq_submit(n++, 100, 1, state == 2 ? BLOCK_REQ_NOFLUSH : 0);
+    }
+    if (state == 4) {
+        command_completes = 0;
+        ahci_handler(0);
+        CHECK("the write's flush is out", d->active && d->flushing);
+    }
+    for (; state == 3 && n < 4; n++) {
+        (void)ncq_submit(n, 100u * (uint32_t)(n + 1), n & 1, BLOCK_REQ_NOFLUSH);
+    }
+    complete_after = 0;
+    CHECK("nothing has ended before the COMINIT", completed == 0);
+    if (state < 5) {
+        power_cominit(lost);
+    } else if (state == 6) {
+        reg[P0 + P_IS] |= 1u;
+        reg[R_IS] |= 1u;
+    }
+    delays = 0;
+    return n;
+}
+
+/**
+ * Check a COMINIT that comes to a port in the state `state`: with nothing in
+ * flight, 0; beside a flush, 1, a write alone, 2, four queued commands, 3, or
+ * the flush of a write, 4, that is out; or beside a flush whose end the
+ * interrupt finds with it, 5, or only after it has read the port's status, 6.
+ * Every request ends well and once after one reset of the link, and so does a
+ * flush after it. The writes the disk had answered before are counted as lost
+ * when it lost its power, `lost`, with some in its cache, and says how often it
+ * was powered on, and else are not.
+ */
+static void power_state(int says, int lost, int unflushed, int state)
+{
+    struct ahci_disk *d = power_port(says, unflushed);
+    int n, i, well = 1;
+
+    if (!d) {
+        return;
+    }
+    n = power_begin(d, state, lost);
+    ahci_handler(0);
+    CHECK("the interrupt of a COMINIT resets the link, and waits for no device",
+          p0_resets == 1 && delays <= 200u && completed == 0 && d->sactive == 0);
+    power_settle();
+    for (i = 0; i < n; i++) {
+        well &= ncq_answered(i, 0);
+    }
+    CHECK("each request that was out ends well and once, with no other reset",
+          well && completed == (unsigned)n && p0_resets == 1 && !d->dead && alone_beside == 0);
+    (void)ahci_flush_submit(&d->dev, ncq_request(n, 0, 0, 0));
+    power_settle();
+    CHECK("and a flush after it", ncq_answered(n, 0) && !d->dev.unflushed && !d->down);
+    CHECK("the writes in the cache are lost when the disk had lost its power, and else are not",
+          d->dev.restarts == (lost && unflushed && says != 0));
+}
+
+/** Check where a disk is asked how often it was powered on: `standards`, `logs`
+ *  and `smart` are the words 80, 84 and 85 of its IDENTIFY answer, and `want`
+ *  the place found. */
+static void power_place(const char *what, uint16_t standards, uint16_t logs, uint16_t smart,
+                        int wrong, int want)
+{
+    struct ahci_disk *d = power_port(0, 0);
+
+    if (!d) {
+        return;
+    }
+    d->powered = 0;
+    power_wrong = wrong;
+    ahci_idbuf[80] = standards;
+    ahci_idbuf[82] = 1;
+    ahci_idbuf[83] = 0x4000;
+    ahci_idbuf[84] = logs;
+    ahci_idbuf[85] = smart;
+    ahci_count_find(d);
+    CHECK(what, d->counts == want && (want == 0 || d->powered == 7) && !d->dead && !d->down &&
+                    (reg[P0 + P_CMD] & CMD_ST));
+}
+
+/**
+ * Check where the count is looked for: in the Device Statistics log of a disk
+ * of ACS-2 or later whose directory has it, then in the SMART data, and nowhere
+ * when neither says it or the disk policy allows no question.
+ */
+static void power_place_rows(void)
+{
+    power_place("a disk with the log is asked there", 0x07F0, 0x4020, 1, 0, AHCI_COUNT_LOG);
+    power_place("one of an older standard by SMART", 0x01F0, 0x4020, 1, 0, AHCI_COUNT_SMART);
+    power_place("and one that names no standard", 0xFFFF, 0x4020, 1, 0, AHCI_COUNT_SMART);
+    power_place("or has no logs", 0x07F0, 0x4000, 1, 0, AHCI_COUNT_SMART);
+    power_place("or gives another page", 0x07F0, 0x4020, 1, 1, AHCI_COUNT_SMART);
+    power_place("or no valid count", 0x07F0, 0x4020, 1, 2, AHCI_COUNT_SMART);
+    power_place("one whose SMART data has a bad checksum nowhere", 0x01F0, 0x4020, 1, 3, 0);
+    power_place("nor one whose data lacks the count", 0x01F0, 0x4020, 1, 4, 0);
+    power_place("nor one whose SMART is off", 0x01F0, 0x4020, 0, 0, 0);
+    model_text = "SATADOM-ML 3ME";
+    power_place("the model that a read of the directory stops is asked by SMART", 0x07F0, 0x4020, 1,
+                0, AHCI_COUNT_SMART);
+    CHECK("and gets no such read", alone_count == 1 && alone_ops[0] == ATA_SMART);
+    model_text = "";
+    policy_allows = 0;
+    power_place("a policy that allows no question finds none", 0x07F0, 0x4020, 1, 0, 0);
+    policy_allows = 1;
+}
+
+/**
+ * Check the polled commands of a disk whose power dips, with interrupts on and
+ * off: before a flush, beside it, and between a write and its own flush. The
+ * flush that finds writes lost fails, once, and the next is well; an error of
+ * the link alone fails none.
+ */
+static void power_polled_rows(void)
+{
+    static uint8_t buf[512];
+    int i;
+
+    for (i = 0; i < 16; i++) {
+        struct ahci_disk *d = power_port(i & 1 ? AHCI_COUNT_LOG : AHCI_COUNT_SMART, 1);
+        int lost = (i >> 1) & 1, beside = (i >> 2) & 1, rc;
+
+        if (!d) {
+            return;
+        }
+        d->dev.late = 0;
+        interrupts_masked = (uint32_t)i >> 3;
+        power_lost = lost;
+        power_beside = ATA_FLUSH_EXT;
+        if (beside) {
+            power_besides = 1;
+        } else {
+            power_cominit(lost);
+        }
+        rc = ahci_flush_now(&d->dev);
+        CHECK("a polled flush fails when the disk lost its power before its end, and else is well",
+              rc == (lost ? -EIO : 0) && p0_resets == 1 && !d->dev.unflushed);
+        CHECK("and the next one is well", ahci_flush_now(&d->dev) == 0 && p0_resets == 1);
+        CHECK("as is a write with its flush", ahci_write(&d->dev, 5, 1, buf) == 0);
+        power_besides = 1;
+        CHECK("which fails when the disk lost its power between the two, and else is well",
+              ahci_write(&d->dev, 5, 1, buf) == (lost ? -EIO : 0) && p0_resets == 2);
+        interrupts_masked = 0;
+    }
+}
+
+/**
+ * Check a disk that says which it is and refuses its count after a COMINIT.
+ * Four refusals ask it again and lose nothing when the count is then the same;
+ * five are taken for a loss of power. Neither gives the port up, and the
+ * request that waits ends well, polled or not.
+ */
+static void power_refused_rows(void)
+{
+    int i;
+
+    for (i = 0; i < 4; i++) {
+        struct ahci_disk *d = power_port(AHCI_COUNT_LOG, 1);
+        unsigned lost = i & 1;
+
+        if (!d) {
+            return;
+        }
+        power_refusals = 4 + lost;
+        power_cominit(0);
+        if (i & 2) {
+            CHECK("a polled flush fails after five refusals and not after four",
+                  ahci_flush_now(&d->dev) == (lost ? -EIO : 0));
+        } else {
+            (void)ahci_flush_submit(&d->dev, ncq_request(0, 0, 0, 0));
+            power_settle();
+            CHECK("the request that waits ends well", ncq_answered(0, 0));
+        }
+        CHECK("a count refused five times counts as a loss, and four times not",
+              d->dev.restarts == lost && power_refusals == 0 && !d->dead && !d->down &&
+                  p0_resets == 1 && (reg[P0 + P_CMD] & CMD_ST));
+    }
+}
+
+/**
+ * Check a device that sends a COMINIT at every flush: the third reset gives its
+ * port up, and the flush ends with EIO, polled or not. One that sends them with
+ * no command out keeps its port however many come.
+ */
+static void power_endless_rows(void)
+{
+    struct ahci_disk *d;
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        d = power_port(AHCI_COUNT_LOG, 1);
+        if (!d) {
+            return;
+        }
+        power_beside = ATA_FLUSH_EXT;
+        power_besides = 1000;
+        power_lost = 0;
+        if (i == 0) {
+            (void)ahci_flush_submit(&d->dev, ncq_request(0, 0, 0, 0));
+            power_settle();
+            CHECK("a flush that meets a COMINIT each time ends with EIO", ncq_answered(0, -EIO));
+        } else {
+            CHECK("and a polled one", ahci_flush_now(&d->dev) == -EIO);
+        }
+        CHECK("with the port given up at the third reset", d->dead && p0_resets == 3);
+        d->dead = d->resets = 0;
+    }
+    d = power_port(AHCI_COUNT_LOG, 1);
+    if (!d) {
+        return;
+    }
+    for (i = 0; i < 10; i++) {
+        power_cominit(0);
+        ahci_handler(0);
+    }
+    CHECK("ten that meet no command leave the port in use", !d->dead && d->resets == 0);
+    (void)ahci_flush_submit(&d->dev, ncq_request(0, 0, 0, 0));
+    power_settle();
+    CHECK("and the flush after them is well", ncq_answered(0, 0) && d->dev.restarts == 0);
+}
+
+/** Port 0's disk loses its power and has it again. */
+static void power_dips(void)
+{
+    power_cominit(1);
+}
+
+/** Another disk answers the IDENTIFY after a COMINIT, and says nothing of a
+ *  count. */
+static void power_other_disk(void)
+{
+    ncq_alone_done();
+    another_disk();
+}
+
+/**
+ * Check a COMINIT that comes while the driver stops the engine for a command
+ * that failed: it is not cleared with the failure's status, and the next flush
+ * tells of the writes lost. And one that no interrupt has told of when a polled
+ * write comes, with another disk on the port: the write is not sent to it.
+ */
+static void power_hidden_rows(void)
+{
+    static uint8_t buf[512];
+    struct ahci_disk *d = power_port(AHCI_COUNT_LOG, 1);
+
+    if (!d) {
+        return;
+    }
+    fail_lba = 9;
+    d->depth = 0;
+    on_engine_stop = power_dips;
+    (void)ncq_submit(0, 9, 0, 0);
+    ahci_handler(0);
+    CHECK("the read failed, and the disk lost its power meanwhile", !on_engine_stop);
+    power_settle();
+    CHECK("a loss beside a failure is told by the next flush",
+          ahci_flush_now(&d->dev) == -EIO && d->dev.restarts == 1 && !d->dead);
+
+    d = power_port(AHCI_COUNT_LOG, 0);
+    if (!d) {
+        return;
+    }
+    power_cominit(1);
+    on_command_issued = power_other_disk;
+    CHECK("a polled write is not sent to a disk put in the port's",
+          ahci_write(&d->dev, 5, 1, buf) == -EIO && d->dead && alone_count == 1 &&
+              alone_ops[0] == ATA_IDENTIFY);
+    d->dead = 0;
+    d->logbuf[2 * AHCI_IDENT_SERIAL] = 0;
+}
+
+/** Check a disk whose power dips, and one whose link alone fails, in each state
+ *  of the port (`power_state`). */
+static void power_rows(void)
+{
+    int says, i;
+
+    power_place_rows();
+    for (says = 0; says <= AHCI_COUNT_SMART; says++) {
+        for (i = 0; i < 28; i++) {
+            power_state(says, i & 1, (i >> 1) & 1, i >> 2);
+        }
+    }
+    power_polled_rows();
+    power_refused_rows();
+    power_endless_rows();
+    power_hidden_rows();
+    ticks_now = 0;
+}
+
 /** Check native command queuing. */
 static void ncq_rows(void)
 {
@@ -3856,6 +4331,7 @@ int main(void)
 
     interrupt_rows();
     ncq_rows();
+    power_rows();
     polled_pages_rows();
     engine_rows();
 
