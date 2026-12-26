@@ -21,7 +21,9 @@
  * small region, 8192 pages, of which the reserve is 4096, with its page map
  * in the image. The region is 260 MiB of host memory, so that the last rows
  * give the heap the whole of it, more than KHEAP_FLOOR, whose page map is
- * then in the region's own first pages. The size the boot gives the heap is
+ * then in the region's own first pages. The spill rows give the small region
+ * as many pages past it as it has itself, by way of the frames the model says
+ * are managed; every other row has none. The size the boot gives the heap is
  * checked on i686's region and on x86-64's, at the sizes of memory a machine
  * has: an eighth, the floor and the cap.
  */
@@ -63,6 +65,15 @@ static unsigned char heap_mem[KVA_HEAP_SIZE] __attribute__((aligned(4096)));
  * given, for the row about a shortage inside a run. */
 static unsigned frames_out;
 static unsigned frame_limit = 0xffffffffu;
+
+/* The frames the allocator manages, by which the heap sizes its spill. */
+static size_t managed;
+
+/** The frames managed. */
+size_t frame_total_count(void)
+{
+    return managed;
+}
 
 /* The region's pages that have a mapping, as the kernel directory's page
  * tables would say: the guard rows read it, and `kfree_guarded` asks it
@@ -135,13 +146,18 @@ void unmap_kernel_frame(uintptr_t va)
     mapped[region_page(va)] = 0;
 }
 
-/* What `premap_kernel_window` was last asked for: the heap's tables. */
+/* What `premap_kernel_window` was last asked for, the heap's tables, and
+ * whether it has no frame for them. */
 static uintptr_t premapped_va;
 static size_t premapped_size;
+static int premap_short;
 
-/** Keep the range asked for: 0. */
+/** Keep the range asked for: 0, or -1 for `premap_short`. */
 int premap_kernel_window(uintptr_t va_start, size_t size)
 {
+    if (premap_short) {
+        return -1;
+    }
     premapped_va = va_start;
     premapped_size = size;
     return 0;
@@ -520,6 +536,133 @@ static void region_rows(void)
     settle();
     CHECK(frames_out == 3, "and every frame but the map's went back");
     CHECK(kmalloc((size_t)KVA_HEAP_SIZE) == 0, "an object the size of the region is refused");
+}
+
+/** The address of page `n` of the spill of a small region. */
+static char *spill_at(unsigned n)
+{
+    return (char *)KVA_HEAP + (uintptr_t)(REGION_PAGES + n) * PAGE_SIZE;
+}
+
+/** The spill serves the kinds of run that a full region has none for: a run
+ * of the reserve's size once the reserve is out, a kernel stack with its
+ * guard, consecutive frames and a page of the cache; the count of frames
+ * taken is then what it was. The region is full. */
+static void spill_kinds(void)
+{
+    void *runs[KHEAP_RUNS + 1];
+    unsigned k, before = frames_out, in = 0;
+    char *stack, *again, *contig, *cache;
+    uintptr_t phys = 0;
+
+    for (k = 0; k <= KHEAP_RUNS; k++) {
+        runs[k] = kalloc_pages(KHEAP_RUN_PAGES, 0);
+        in += (uintptr_t)runs[k] >= RESERVE_BASE && (char *)runs[k] < spill_at(0);
+    }
+    CHECK(in == KHEAP_RUNS && (char *)runs[KHEAP_RUNS] >= spill_at(0),
+          "a large run comes from the reserve first and then from the spill");
+    for (k = 0; k <= KHEAP_RUNS; k++) {
+        if (runs[k]) {
+            kfree_pages(runs[k], KHEAP_RUN_PAGES);
+        }
+    }
+    CHECK(run_bits == 0, "and each goes back to where it came from");
+    stack = kalloc_guarded(4);
+    CHECK(stack > spill_at(0) && !mapped[region_page((uintptr_t)stack) - 1],
+          "a kernel stack comes from the spill with its guard");
+    if (stack) {
+        kfree_guarded(stack, 4);
+    }
+    again = kalloc_guarded(4);
+    CHECK(again == stack, "and its run, given back, is the next stack's");
+    if (again) {
+        kfree_guarded(again, 4);
+    }
+    contig = kalloc_contig(3, &phys);
+    cache = kalloc_cache_page();
+    CHECK(contig >= spill_at(0) && phys != 0 && cache >= spill_at(0),
+          "and so do consecutive frames and a page of the cache");
+    if (contig) {
+        kfree_pages(contig, 3);
+    }
+    if (cache) {
+        kfree_pages(cache, 1);
+    }
+    settle();
+    CHECK(frames_out == before && spill_held == 0, "and every frame of the spill went back");
+}
+
+/**
+ * The spill. A region that has addresses past it serves what fits first, and
+ * a page past its last comes from the spill, whose page tables are made
+ * KHEAP_GRAIN at a time as it gets there; without a frame for a table the
+ * request is refused and nothing is held. What the spill holds counts as
+ * taken, and not in what the region lacks. A page of the region that comes
+ * free is taken before the spill's next, and two beside each other are found
+ * after a search that found none. With the spill full too, a request is
+ * refused as one that found no run.
+ */
+static void spill_rows(void)
+{
+    unsigned n, base = REGION_PAGES - RESERVE_PAGES;
+    char *a, *b;
+    uint32_t lacks, held;
+    size_t used;
+
+    frames_out = 0;
+    managed = REGION_PAGES;
+    kheap_init(SMALL_REGION);
+    CHECK(premapped_va == KVA_HEAP && premapped_size == SMALL_REGION &&
+              kheap_region_pages() == REGION_PAGES,
+          "the boot makes the region's tables and none of the spill's");
+    for (n = 0; n < base; n++) {
+        singles[n] = kalloc_pages(1, 0);
+    }
+    CHECK((uintptr_t)singles[base - 1] == RESERVE_BASE - PAGE_SIZE, "the region serves first");
+    lacks = kheap_lacks(KHEAP_LOW_SHARE);
+    (void)kheap_refused(1);
+    klogs = 0;
+    premap_short = 1;
+    CHECK(kalloc_pages(1, 0) == 0 && frames_out == base && !kheap_refused(0) && klogs == 1,
+          "with no frame for a table a request is refused, for want of a frame");
+    premap_short = 0;
+    a = kalloc_pages(1, 0);
+    CHECK(a == spill_at(0) && premapped_va == (uintptr_t)a && premapped_size == KHEAP_GRAIN,
+          "the page past a full region is the spill's first, with a grain of tables");
+    b = kalloc_pages(KHEAP_GRAIN / PAGE_SIZE, 0);
+    kheap_stats(&held, &used);
+    CHECK(premapped_va == (uintptr_t)spill_at(KHEAP_GRAIN / PAGE_SIZE) && held == frames_out &&
+              kheap_lacks(KHEAP_LOW_SHARE) == lacks,
+          "which counts as held and not in what the region lacks");
+    if (b) {
+        kfree_pages(b, KHEAP_GRAIN / PAGE_SIZE);
+    }
+    kfree_pages(singles[8], 1);
+    settle();
+    b = kalloc_pages(1, 0);
+    CHECK(b == (char *)singles[8],
+          "a page of the region that came free is taken before the spill's");
+    b = kalloc_pages(2, 0);
+    CHECK(b >= spill_at(0), "two pages beside each other come from the spill");
+    kfree_pages(b, 2);
+    kfree_pages(singles[20], 1);
+    kfree_pages(singles[21], 1);
+    settle();
+    b = kalloc_pages(2, 0);
+    CHECK(b == (char *)singles[20], "until the region has two again");
+    kfree_pages(a, 1);
+    settle();
+    CHECK(spill_held == 0, "the spill's last page went back");
+    spill_kinds();
+    a = kalloc_pages(REGION_PAGES, 0);
+    CHECK(a == spill_at(0) && !kheap_refused(0), "the whole spill is one run");
+    CHECK(kalloc_pages(1, 0) == 0 && kheap_refused(0), "and past it a request finds no run");
+    kfree_pages(a, REGION_PAGES);
+    kfree_pages(b, 2);
+    singles[20] = singles[21] = 0;
+    give_singles(base);
+    CHECK(frames_out == 0, "and every frame went back");
+    managed = 0;
 }
 
 /* A large object of three pages with its header. */
@@ -1166,6 +1309,7 @@ int main(int argc, char **argv)
     ends_rows();
     size_rows();
     region_rows();
+    spill_rows();
     watch_rows();
     refused_rows();
     stack_rows();

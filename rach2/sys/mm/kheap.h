@@ -9,10 +9,17 @@
  * least, and at most what the architecture's layout gives the region,
  * KVA_HEAP_SIZE. On i686 that is 256 MiB, and the heap always has it; on
  * x86-64 it is the 512 GiB of the region's PML4 entry, and QEMU's machine
- * of 8 GiB has a heap of 1020 MiB. An object of at most 2048 bytes comes
- * from a page carved into blocks of one size class, 16 to 2048 bytes by
- * doubling, with a free list in each page and a list of pages with room
- * in each class; a larger object takes whole pages. Each processor keeps
+ * of 8 GiB has a region of 1020 MiB. The region is the share of memory by
+ * which the caches and tables that live in the heap are sized, and no bound of
+ * the heap where the layout has addresses to spare: past it lies the spill,
+ * with a page for each frame of memory, which serves what the region has no
+ * run for, so that on x86-64 a request fails only for want of frames, as on
+ * Linux, whose kernel maps all of memory. i686 has no spill.
+ *
+ * An object of at most 2048 bytes comes from a page carved into blocks of
+ * one size class, 16 to 2048 bytes by doubling, with a free list in each page
+ * and a list of pages with room in each class; a larger object takes whole
+ * pages. Each processor keeps
  * free blocks of its own, which it takes from the pages and gives back in
  * batches, so that most calls take no lock another processor wants. A
  * class page starts with a 32-byte header, and the first page of a large
@@ -58,16 +65,19 @@ size_t kheap_size_for(uint64_t managed, uint64_t most);
 
 /**
  * Set up the heap in the first `bytes` of its region, a whole number of
- * KHEAP_GRAIN, making the region's page tables (`premap_kernel_window`).
- * The map of the region's pages is in the image for a region of
- * KHEAP_FLOOR, and for a larger one in the region's own first pages, a
- * frame for each 128 MiB of region, taken now. `init_paging` calls it
+ * KHEAP_GRAIN, making the region's page tables (`premap_kernel_window`),
+ * and give it the spill, as many pages as the frame allocator manages
+ * (`frame_total_count`) as far as KVA_HEAP_SIZE reaches, whose page tables
+ * are made as it is used. The map of the pages is in the image for a region
+ * of KHEAP_FLOOR with no spill, and for more in the region's own first pages,
+ * a frame for each 128 MiB of the two, taken now. `init_paging` calls it
  * once, after `mmu_heap_ready`; it panics when a table or a frame of the map
  * cannot be had.
  */
 void kheap_init(size_t bytes);
 
-/** The pages of the region `kheap_init` was given. */
+/** The pages of the region `kheap_init` was given, the spill's not among
+ * them. */
 uint32_t kheap_region_pages(void);
 
 /* The shares of the region the buffer cache, whose buffers are the heap's
@@ -78,11 +88,11 @@ uint32_t kheap_region_pages(void);
 #define KHEAP_ROOM_SHARE 8u
 
 /** The pages the region lacks of one in `share` free, the reserve's not
- * counted as free; 0 when it has them. A reading without the heap's lock,
- * from any context. */
+ * counted as free and the spill's not at all; 0 when it has them. A reading
+ * without the heap's lock, from any context. */
 uint32_t kheap_lacks(uint32_t share);
 
-/** Whether the region has refused a request for want of a run of free pages
+/** Whether the heap has refused a request for want of a run of free pages
  * since this was last asked with `clear`, which forgets it: the pages free may
  * be many and none beside another. A reading without the heap's lock, from any
  * context. */
@@ -134,7 +144,7 @@ void *kalloc_pages_try(uint32_t count, uintptr_t *phys);
  * on how scattered the free frames are. `count` is 1 to the region's
  * pages: a megabyte holds a legacy virtio queue of 32768 entries, and a
  * virtio-pci device's payload on i686 takes runs of any length; NULL, with
- * a record, for another count, or when the region has no room or no run of
+ * a record, for another count, or when the heap has no room or no run of
  * `count` frames is free. The reserve's runs never serve it. Freed with
  * `kfree_pages`.
  */
@@ -148,7 +158,8 @@ void *kalloc_contig(uint32_t count, uintptr_t *phys);
  * the region a page at a time and gives its pages back in any order, then
  * leaves holes among its own pages and not among the runs the rest needs,
  * so a pipe's buffer or a socket's ring of 17 pages is still found after
- * the cache has filled. Freed with `kfree_pages`.
+ * the cache has filled. A full region leaves it a page of the spill. Freed
+ * with `kfree_pages`.
  */
 void *kalloc_cache_page(void);
 
@@ -165,7 +176,7 @@ void kfree_pages(void *p, uint32_t count);
  * 63, and the pages never come from the reserve. A guarded run of `count`
  * pages given back and waiting to be unmapped is taken first, mapped and
  * holding what its last owner left there. NULL, with a record, for
- * another count, or when the region has no free run of `count + 1` pages or
+ * another count, or when the heap has no free run of `count + 1` pages or
  * the frames run out. Freed with `kfree_guarded`.
  */
 void *kalloc_guarded(uint32_t count);
