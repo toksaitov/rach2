@@ -1691,7 +1691,7 @@ static void table_judge(struct ext2_node *n, const char *what)
 }
 
 /** Begin a table for inode `ino`, which has no block: its node, with the size
- * of the largest file, so that no block lies past its end. */
+ * of the volume's largest file, so that no block lies past its end. */
 static struct ext2_node *table_begin(uint32_t ino)
 {
     uint32_t blocks = rd32(disk + SB + 4);
@@ -1709,7 +1709,7 @@ static struct ext2_node *table_begin(uint32_t ino)
     }
     ext2_node_lock(n);
     (void)ext2_tx_begin(em, &t, 2, 0);
-    ext2_node_size_set(n, (uint64_t)0xFFFFFFFFu * v_block());
+    ext2_node_size_set(n, ext2_size_limit(em, n));
     check(ext2_inode_store(em, n) == 0, "the size is not stored");
     ext2_tx_end(&t);
     return n;
@@ -1874,7 +1874,7 @@ static void random_volume(uint32_t bs, int mib, uint32_t steps, uint32_t reach, 
     char what[80];
 
     tree_make(1024);
-    volume_make(bs, ",metadata_csum", mib, 0);
+    volume_make(bs, ",metadata_csum,huge_file", mib, 0);
     debugfs("write /dev/null file");
     ino = v_find("file");
     volume_mount();
@@ -1920,13 +1920,16 @@ static void random_rows(void)
     random_volume(1024, 16, 20000, 60, 8);
 }
 
+#define SMALL ",^huge_file" /* files of 2 TiB at most */
+
 /** Mount a new volume of `mib` MiB, with blocks of `bs` bytes, checksums in its
- * trees and an empty file, and begin the file's table. */
+ * trees, the features `features` and an empty file, and begin the file's table.
+ * Without SMALL among them a file may have 2^32 - 1 blocks. */
 static struct ext2_node *file_begin(uint32_t bs, const char *features, int mib)
 {
     char names[160];
 
-    snprintf(names, sizeof(names), ",metadata_csum%s", features);
+    snprintf(names, sizeof(names), ",metadata_csum,huge_file%s", features);
     volume_make(bs, names, mib, 0);
     debugfs("write /dev/null file");
     volume_mount();
@@ -2804,7 +2807,7 @@ static const struct {
 /** A new empty file of a volume of `mib` MiB, whose node nobody has locked. */
 static struct ext2_node *form_begin(uint32_t bs, int mib)
 {
-    struct ext2_node *n = file_begin(bs, "", mib);
+    struct ext2_node *n = file_begin(bs, SMALL, mib);
 
     ext2_node_unlock(n);
     check(ext2_truncate(&mnt, n, 0, 1) == 0, "the cut to nothing");
@@ -3161,7 +3164,7 @@ static struct ext2_node *count_set(struct ext2_node *n, uint32_t low, uint32_t h
  * bits and the flag that say nothing of it on a volume without `huge_file`. */
 static void wide_count(int huge, int whole)
 {
-    struct ext2_node *n = file_begin(1024, huge ? ",huge_file" : "", 16);
+    struct ext2_node *n = file_begin(1024, huge ? "" : SMALL, 16);
     uint8_t *slot = v_inode(n->ino);
     uint64_t want = ((uint64_t)(huge ? 3 : 0) << 32 | 0xFFFFFFF0u) << (huge && whole);
     struct vfs_stat st;
@@ -3193,7 +3196,7 @@ static void wide_count(int huge, int whole)
     file_end(n, "a wide count");
 }
 
-#define PLAIN ",^metadata_csum,^extent,^has_journal" /* a volume of ext2 */
+#define PLAIN SMALL ",^metadata_csum,^extent,^has_journal" /* a volume of ext2 */
 
 /** A file whose count of blocks has room for one more gets one, by either map,
  * and the next is -EFBIG, with nothing taken. Not `logged` is a volume without
@@ -3201,7 +3204,7 @@ static void wide_count(int huge, int whole)
 static void wide_full(uint32_t bs, int pointers, int logged)
 {
     static uint8_t some[4096];
-    struct ext2_node *n = file_begin(bs, logged ? "" : PLAIN, 16);
+    struct ext2_node *n = file_begin(bs, logged ? SMALL : PLAIN, 16);
     uint32_t each = bs / 512, full = 0xFFFFFFFFu - (each - 1), at;
     struct ext2_run run;
     uint64_t left;
@@ -3240,13 +3243,13 @@ static void wide_full(uint32_t bs, int pointers, int logged)
 /** The largest files and the largest counts of blocks. */
 static void wide_rows(void)
 {
-    wide_end(1024, "", 0, 0x7FFFFFFFull << 10);
-    wide_end(1024, ",huge_file", 0, 0xFFFFFFFFull << 10);
-    wide_end(4096, "", 0, 0x1FFFFFFFull << 12);
-    wide_end(4096, ",huge_file", 0, 0xFFFFFFFFull << 12);
-    wide_end(1024, ",huge_file", 1, 17247252480ull);
-    wide_end(4096, "", 1, 2196873666560ull);
-    wide_end(4096, ",huge_file", 1, 4402345721856ull);
+    wide_end(1024, SMALL, 0, 0x7FFFFFFFull << 10);
+    wide_end(1024, "", 0, 0xFFFFFFFFull << 10);
+    wide_end(4096, SMALL, 0, 0x1FFFFFFFull << 12);
+    wide_end(4096, "", 0, 0xFFFFFFFFull << 12);
+    wide_end(1024, "", 1, 17247252480ull);
+    wide_end(4096, SMALL, 1, 2196873666560ull);
+    wide_end(4096, "", 1, 4402345721856ull);
     wide_count(0, 0);
     wide_count(0, 1);
     wide_count(1, 0);
@@ -3388,7 +3391,7 @@ static void ends_release(void)
 static void ends_insert(void)
 {
     static const uint64_t sizes[] = {(uint64_t)3 << 40, 0xFFFFFFFFFFFFFC00ull};
-    struct ext2_node *n = file_begin(1024, "", 16);
+    struct ext2_node *n = file_begin(1024, SMALL, 16);
     unsigned i;
     int rc;
 
