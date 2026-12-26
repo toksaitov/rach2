@@ -506,7 +506,8 @@
         {"assertion_id": "directory-copy", "checks": "on /proc/self, whose entries the kernel makes up in synth_getdents, and on the root, which its file system lists, compat getdents and old readdir retain offsets after EFAULT, a retry reads the same entries byte for byte, and a partial record batch advances only past the delivered entry", "source": "program"},
         {"assertion_id": "pselect-null-mask", "checks": "pselect6 and pselect6_time64 without a mask take 1,000,000 nanoseconds as a timespec, which a timeval would refuse, and return the ready pipe, and pselect6_time64 rejects a nanosecond field of one billion", "source": "program"},
         {"assertion_id": "vector-flags", "checks": "native and compat pwritev2 each append at the file end at offset 0 and at offset -1 without setting O_APPEND, with only offset -1 moving the shared offset; native and compat preadv2 each read back every byte, the compat form into a cleared buffer; both range-sync forms reach their handlers", "source": "program"},
-        {"assertion_id": "range-sync", "checks": "native and compat sync_file_range reject a character device with ESPIPE", "source": "program"}
+        {"assertion_id": "range-sync", "checks": "native and compat sync_file_range reject a character device with ESPIPE", "source": "program"},
+        {"assertion_id": "msr-registers", "checks": "X86_IOC_RDMSR_REGS on /dev/cpu/0/msr reads EFER, with the bits of long mode, for a native and for a compat caller", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},

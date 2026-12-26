@@ -41,7 +41,8 @@
  * socket must fail with ENOENT before its first receive and give the time
  * of the datagram received after it in two 32-bit words, an i386
  * `old_timeval32` and `old_timespec32`, with the seconds of the 64-bit
- * SIOCGSTAMP_NEW.
+ * SIOCGSTAMP_NEW. The i386 ioctl's X86_IOC_RDMSR_REGS on /dev/cpu/0/msr must
+ * read EFER as the x86-64 one does.
  *
  * Everything the 32-bit code touches lies below 4 GiB: the probe is linked
  * at 0x400000, and its 32-bit stack and the buffers it passes to i386 calls
@@ -198,7 +199,8 @@ static const char *const assertion_id[] = {"far-call",
                                            "directory-copy",
                                            "pselect-null-mask",
                                            "vector-flags",
-                                           "range-sync"};
+                                           "range-sync",
+                                           "msr-registers"};
 
 static void fail(const char *why) __attribute__((noreturn));
 
@@ -1228,6 +1230,39 @@ static void run_range_sync(void)
     report_held();
 }
 
+/* X86_IOC_RDMSR_REGS of <asm/msr.h>, the register it reads and the bits that
+ * one has while a 64-bit program runs. */
+#define RDMSR_REGS   0xC02063A0u
+#define MSR_EFER     0xC0000080u
+#define EFER_LONG_ON 0x500u
+
+/** The eight registers that RDMSR runs with, below 4 GiB. */
+static unsigned int msr_regs[2][8];
+
+/** An i386 program reads a processor's register with X86_IOC_RDMSR_REGS on
+ * /dev/cpu/0/msr as an x86-64 one does: EFER has the long mode's bits, by
+ * each. */
+static void run_msr_registers(void)
+{
+    long fd = syscall3(SYS_OPEN, (long)"/dev/cpu/0/msr", 0, 0);
+    long native, compat_result;
+
+    if (fd < 0) {
+        fail("open /dev/cpu/0/msr");
+    }
+    msr_regs[0][1] = msr_regs[1][1] = MSR_EFER;
+    native = syscall3(SYS_IOCTL, fd, RDMSR_REGS, (long)msr_regs[0]);
+    compat_result = int80_6(54, (unsigned long)fd, RDMSR_REGS, (unsigned long)msr_regs[1], 0, 0, 0);
+    syscall1(SYS_CLOSE, fd);
+    if (native != 0 || (msr_regs[0][0] & EFER_LONG_ON) != EFER_LONG_ON) {
+        fail("the native X86_IOC_RDMSR_REGS does not read EFER");
+    }
+    if (compat_result != 0 || (msr_regs[1][0] & EFER_LONG_ON) != EFER_LONG_ON) {
+        fail("the compat X86_IOC_RDMSR_REGS does not read EFER");
+    }
+    report_held();
+}
+
 void probe_main(unsigned long *sp);
 
 PROBE_SP_ENTRY;
@@ -1256,6 +1291,7 @@ void probe_main(unsigned long *sp)
     run_pselect_null();
     run_vector_flags();
     run_range_sync();
+    run_msr_registers();
     report_end();
     say("WOW64PROBE OK\n");
     sys_exit(0);

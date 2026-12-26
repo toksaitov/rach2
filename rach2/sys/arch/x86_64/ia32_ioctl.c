@@ -909,6 +909,7 @@ static const struct family families[] = {
     {0x56, NULL},    /* 'V', virtual terminals */
     {0x57, NULL},    /* 'W', watchdog and sw_sync */
     {0x62, gpu},     /* 'b', dma-buf */
+    {0x63, NULL},    /* 'c', the MSR devices' registers in groups */
     {0x64, drm},     /* 'd', DRM */
     {0x66, fs_attr}, /* 'f', file attributes */
     {0x70, NULL},    /* 'p', the RTC */
