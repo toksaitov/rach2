@@ -182,7 +182,13 @@ void fuse_name_keep(struct fuse_node *dir, const char *name, struct fuse_node *n
     uint32_t h = name_hash(dir, name), len = (uint32_t)k_strlen(name);
     struct fuse_entry **at, *e;
 
-    if (epoch != fs->names_epoch || !fuse_fresh(until) || name[0] == '\0') {
+    if (epoch != fs->names_epoch || name[0] == '\0') {
+        return;
+    }
+    if (node) {
+        fuse_gone_back(node, dir->id, name);
+    }
+    if (!fuse_fresh(until)) {
         return;
     }
     e = kmalloc(sizeof(*e) + len + 1u);
@@ -1160,11 +1166,31 @@ static int inval_inode(struct fuse_fs *fs, const struct fuse_notify_inval_inode_
     return 0;
 }
 
+/** Take `name` in `dir` from `n` at the daemon's DELETE. A change made here
+ * may have taken it already (`fuse_gone_told`). The last name that `n` counts
+ * stays counted while the cache has another one that still stands: the daemon
+ * has then given the count of links after the removal and before it told of
+ * it. */
+static void child_deleted(struct fuse_node *n, const struct fuse_node *dir, const char *name)
+{
+    const struct fuse_entry *e = n->attr.nlink == 1 ? n->fs->newest : NULL;
+
+    while (e && (e->node != n || !fuse_fresh(e->until) ||
+                 (e->dir == dir && !names_differ(entry_name(e), name)))) {
+        e = e->older;
+    }
+    if (!fuse_gone_told(n, dir->id, name) && !e) {
+        fuse_name_gone(n);
+    }
+    fuse_attr_changed(n);
+}
+
 /**
  * INVAL_ENTRY and DELETE: the parent's attributes expire and the name goes
  * from the cache; DELETE's child, unless the cache has the name for another
- * node, which is -ENOENT, has a name less and its attributes expire too, as in
- * Linux's `fuse_reverse_inval_entry`. A parent the mount does not keep is
+ * node, which is -ENOENT, has a name less (`child_deleted`) and its attributes
+ * expire too, as in Linux's `fuse_reverse_inval_entry`, which finds no name
+ * that a change made here has taken. A parent the mount does not keep is
  * -ENOENT, and one that only the name held goes with it.
  */
 static int inval_entry(struct fuse_fs *fs, uint64_t parent, uint64_t child, const char *name)
@@ -1183,8 +1209,7 @@ static int inval_entry(struct fuse_fs *fs, uint64_t parent, uint64_t child, cons
         if (child && n->id != child) {
             rc = -ENOENT;
         } else if (child) {
-            fuse_name_gone(n);
-            fuse_attr_changed(n);
+            child_deleted(n, dir, name);
         }
         fuse_put(NULL, n);
     }

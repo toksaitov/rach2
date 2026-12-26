@@ -106,6 +106,9 @@ static uint64_t generation;
 static uint64_t forgotten;
 static int asked;
 
+/* What the daemon answers an UNLINK with, 0 or an error. */
+static int no_removal;
+
 /* The attributes of the file that a GETATTR just before the last SETATTR or
  * LINK got, and the count of changes when it was sent. */
 static struct fuse_attr early;
@@ -362,6 +365,9 @@ int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fus
         k_memcpy(args->out, taken, sizeof(taken));
         let_in();
         return sizeof(taken);
+    case FUSE_UNLINK:
+        let_in();
+        return no_removal;
     case FUSE_RENAME:
     case FUSE_RENAME2:
         renames++;
@@ -1206,8 +1212,9 @@ static void refused_at_last(void)
     fuse_put(&mnt, file);
 }
 
-/** Tell of the removal of "f", the file's name, by the daemon itself. */
-static void deleted_there(void)
+/** Tell of the removal of the file's name `name`, of one letter, as the daemon
+ * does. */
+static void deleted(const char *name)
 {
     struct {
         struct fuse_notify_delete_out out;
@@ -1218,8 +1225,26 @@ static void deleted_there(void)
     gone.out.parent = FUSE_ROOT;
     gone.out.child = FILE_ID;
     gone.out.namelen = 1;
-    k_strncpy((char *)(&gone.out + 1), "f", sizeof(gone.name));
+    k_strncpy((char *)(&gone.out + 1), name, sizeof(gone.name));
     CHECK(fuse_notify(&fs, FUSE_NOTIFY_DELETE, &gone, sizeof(gone)) == 0, "DELETE");
+}
+
+/** Tell of the removal of "f". */
+static void deleted_there(void)
+{
+    deleted("f");
+}
+
+/** Take the attributes of the file while its count of links is one less than
+ * before, as a GETATTR gets them that the daemon answers between the removal
+ * of a name and the answer to the UNLINK. */
+static void counted_meanwhile(void)
+{
+    struct vfs_stat st;
+
+    links = 1;
+    file->attr_until = 0;
+    CHECK(fuse_getattr(&mnt, file, &st) == 0 && st.nlink == 1, "a GETATTR while the UNLINK is out");
 }
 
 /** Whether nothing of the file is left here, so that the daemon has had its
@@ -1306,6 +1331,102 @@ static void refused_with_no_name(void)
     refused_at_last();
     CHECK(file_gone(), "so the file is not kept");
     links = 1;
+}
+
+/** Begin with a file open that has the names "f" and "g", each good for
+ * `seconds`. */
+static void two_names(uint32_t seconds)
+{
+    links = 2;
+    begin(0);
+    fuse_put(&mnt, look_up(root, "f", FILE_ID, seconds));
+    fuse_put(&mnt, look_up(root, "g", FILE_ID, seconds));
+}
+
+/** Remove "f", one of the file's two names. */
+static void one_removed(void)
+{
+    CHECK(fuse_unlink(&mnt, root, "f") == 0 && file->attr.nlink == 1, "the removal of one name");
+    links = 1;
+}
+
+/** Let the last hold of the file go with a failure to tell, and check that the
+ * file is kept for it, or with `left` 0 that it is not, and end the row. */
+static void name_left(int left, const char *name)
+{
+    refused_at_last();
+    fuse_names_drop(&fs);
+    CHECK(left ? fs.kept == file && fs.kept_count == 1 : file_gone(), name);
+    fuse_kept_drop(&fs);
+    links = 1;
+}
+
+/** A name that goes counts once, whatever tells of it: the attributes taken
+ * while the UNLINK is out, or the daemon's DELETE, which comes while the
+ * request is out, after it, or after the file's last close. So a file with a
+ * name left is kept for its failure. A name that comes back counts again. */
+static void one_name_left(void)
+{
+    uint32_t seconds;
+
+    two_names(60);
+    meanwhile = counted_meanwhile;
+    one_removed();
+    name_left(1, "one name of two, removed beside a GETATTR, leaves one");
+
+    for (seconds = 0; seconds <= 60; seconds += 60) {
+        two_names(seconds);
+        serve_entry(FILE_ID, seconds);
+        meanwhile = deleted_there;
+        one_removed();
+        name_left(1, "one removed while the daemon tells of it leaves one");
+        two_names(seconds);
+        serve_entry(FILE_ID, seconds);
+        one_removed();
+        deleted_there();
+        name_left(1, "and so does one that it tells of later");
+    }
+    two_names(60);
+    one_removed();
+    refused_at_last();
+    fuse_names_drop(&fs);
+    deleted_there();
+    CHECK(fs.kept == file, "or that it tells of once the file is closed");
+    deleted("g");
+    CHECK(file_gone(), "but the last name takes the file");
+    links = 1;
+
+    begin(0);
+    fuse_put(&mnt, look_up(root, "f", FILE_ID, 60));
+    serve_entry(0, 60);
+    CHECK(fuse_rename(&mnt, root, "f", root, "h") == 0, "a rename to a name that is free");
+    deleted_there();
+    name_left(1, "whose old name the daemon says is gone leaves the new one");
+
+    begin(0);
+    fuse_put(&mnt, look_up(root, "f", FILE_ID, 60));
+    no_removal = -ENOENT;
+    meanwhile = deleted_there;
+    CHECK(fuse_unlink(&mnt, root, "f") == -ENOENT, "a removal the daemon has forestalled");
+    no_removal = 0;
+    name_left(0, "leaves no name");
+
+    two_names(60);
+    one_removed();
+    serve_entry(FILE_ID, 60);
+    CHECK(fuse_link(&mnt, root, "f", file) == 0 && file->attr.nlink == 2, "and the name again");
+    links = 1;
+    deleted_there();
+    CHECK(file->attr.nlink == 1, "whose removal by the daemon counts");
+    links = 0;
+    deleted("g");
+    name_left(0, "as does that of the last name");
+
+    two_names(60);
+    counted_meanwhile();
+    deleted_there();
+    CHECK(file->attr.nlink == 1, "a DELETE told after its removal was counted");
+    name_left(1, "leaves the name that stands");
 }
 
 /** The daemon gives the identity of a file kept for its failure to another
@@ -1692,6 +1813,7 @@ int main(void)
     refused_write_back();
     refused_then_expired();
     refused_with_no_name();
+    one_name_left();
     refused_then_replaced();
     replaced_in_use();
     replaced_directory();

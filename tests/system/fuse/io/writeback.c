@@ -1,11 +1,12 @@
 /*
- * Check FUSE's writeback cache from process 1 (check.c): writes kept in
- * pages and written back by fsync, close, syncfs, the dirty limit and
- * reclaim, a failed write-back reported once and before direct I/O, a write
- * past the last page the cache can name, times sent again after a failure,
- * signals during a write-back, a truncation of dirty pages, and the daemon's
- * death with a page dirty. The daemon is a child that counts what reaches it
- * in memory it shares with init.
+ * Check FUSE's writeback cache from process 1 (check.c): writes kept in pages
+ * and written back by fsync, close, syncfs, the dirty limit and reclaim, a
+ * failed write-back reported once, also to an open that comes after the close
+ * of a file that lost one of two names, and before direct I/O, a write past
+ * the last page the cache can name, times sent again after a failure, signals
+ * during a write-back, a truncation of dirty pages, and the daemon's death
+ * with a page dirty. The daemon is a child that counts what reaches it in
+ * memory it shares with init.
  */
 
 #define _GNU_SOURCE
@@ -81,7 +82,7 @@ static void wattrs(uint64_t id, struct fuse_attr *a)
 {
     memset(a, 0, sizeof(*a));
     a->ino = sh->wb_ino && id != FUSE_ROOT ? sh->wb_ino : id;
-    a->nlink = 1;
+    a->nlink = id == NODE_W && sh->wb_two ? 2 : 1;
     a->blksize = 4096;
     a->mode = 0100644;
     if (id == FUSE_ROOT) {
@@ -116,13 +117,15 @@ static void w_init(const struct fuse_in *in)
     wanswer(in, 0, &out, sizeof(out));
 }
 
-/** LOOKUP of "w" or "big" in the root, with attributes valid for no time,
- * so that each stat asks the daemon. */
+/** LOOKUP of "w", its second name while it has one, or "big" in the root, with
+ * attributes valid for no time, so that each stat asks the daemon. */
 static void w_lookup(const struct fuse_in *in)
 {
     const char *name = (const char *)(in + 1);
     struct fuse_entry_out out;
-    uint64_t id = !strcmp(name, "w") ? NODE_W : !strcmp(name, "big") ? NODE_B : 0;
+    uint64_t id = !strcmp(name, "w") || (sh->wb_two && !strcmp(name, "w2")) ? NODE_W
+                  : !strcmp(name, "big")                                    ? NODE_B
+                                                                            : 0;
 
     if (in->nodeid != FUSE_ROOT || !id) {
         wanswer(in, -ENOENT, NULL, 0);
@@ -131,9 +134,41 @@ static void w_lookup(const struct fuse_in *in)
     memset(&out, 0, sizeof(out));
     out.nodeid = id;
     out.generation = 1;
-    out.entry_valid = 100000;
+    out.entry_valid = sh->wb_two ? 0 : 100000;
     wattrs(id, &out.attr);
     wanswer(in, 0, &out, sizeof(out));
+}
+
+/** Tell the kernel by the notification `code`, INVAL_ENTRY or, with a node
+ * `child`, DELETE, of `name` in the root. */
+static void w_tell(int code, uint64_t child, const char *name)
+{
+    struct {
+        struct fuse_out out;
+        uint64_t body[3];
+        char name[8];
+    } told;
+    uint32_t len = (uint32_t)strlen(name), head = child ? 24 : 16;
+
+    memset(&told, 0, sizeof(told));
+    told.out.error = code;
+    told.out.len = (uint32_t)sizeof(told.out) + head + len + 1;
+    told.body[0] = FUSE_ROOT;
+    told.body[child ? 1 : 0] = child ? child : FUSE_ROOT;
+    memcpy(&told.body[child ? 2 : 1], &len, sizeof(len));
+    memcpy((char *)told.body + head, name, len);
+    require(write(wdev, &told, told.out.len) == (ssize_t)told.out.len, "tell of a name");
+}
+
+/** UNLINK of "w2": answer it, and then tell of the removal by DELETE, as a
+ * daemon that watches its files does, and let the name "w" go. */
+static void w_unlink(const struct fuse_in *in)
+{
+    require(sh->wb_two && !strcmp((const char *)(in + 1), "w2"), "UNLINK of w2");
+    sh->wb_two = 0;
+    wanswer(in, 0, NULL, 0);
+    w_tell(FUSE_NOTIFY_DELETE, NODE_W, "w2");
+    w_tell(FUSE_NOTIFY_INVAL_ENTRY, 0, "w");
 }
 
 /** GETATTR, or SETATTR, which cuts or grows the daemon's file, zeros past
@@ -252,6 +287,9 @@ static void w_other(const struct fuse_in *in)
     case FUSE_FSYNC:
         sh->wb_fsync_size = sh->wb_size;
         wanswer(in, 0, NULL, 0);
+        break;
+    case FUSE_UNLINK:
+        w_unlink(in);
         break;
     case FUSE_FLUSH:
     case FUSE_RELEASE:
@@ -386,6 +424,39 @@ static void check_errors(void)
     sh->wb_ino = 0;
     require(close(other) == 0 && close(big) == 0, "close reports it once");
     dprintf(1, "fuse io: a failed write-back reported once passed\n");
+}
+
+/** Wait until the daemon has taken every request queued before now. */
+static void w_settle(void)
+{
+    struct statfs st;
+
+    require(statfs(WPLACE, &st) == 0, "statfs to settle the queue");
+}
+
+/** "w" loses its second name while it is open with bytes the daemon will
+ * refuse, and the daemon tells of the removal it was asked for. The close
+ * reports the failure, and since "w" still has a name the next open has it to
+ * report too, as on Linux, whose inode stays. */
+static void check_two_names(void)
+{
+    static unsigned char page[4096];
+    int fd;
+
+    w_settle();
+    sh->wb_two = 1;
+    fd = open(WPLACE "/w", O_RDWR);
+    require(fd >= 0 && pwrite(fd, page, sizeof(page), 0) == sizeof(page), "write w of two names");
+    require(unlink(WPLACE "/w2") == 0, "remove its second name");
+    w_settle();
+    sh->wb_fail = 1;
+    require(close(fd) == -1 && errno == EIO, "close reports the failed write-back");
+    sh->wb_fail = 0;
+    w_settle();
+    fd = open(WPLACE "/w", O_RDWR);
+    require(fd >= 0 && fsync(fd) == -1 && errno == EIO, "the next open has it to report");
+    require(fsync(fd) == 0 && close(fd) == 0, "once");
+    dprintf(1, "fuse io: a failed write-back of a file with one name removed passed\n");
 }
 
 /** A write past the last page the cache can name, at 16 TiB, goes to the daemon
@@ -821,6 +892,7 @@ void check_writeback(void)
     close(wdev);
     check_kept();
     check_errors();
+    check_two_names();
     check_far();
     check_direct();
     check_times();

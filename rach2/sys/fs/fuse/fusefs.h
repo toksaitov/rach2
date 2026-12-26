@@ -100,6 +100,16 @@ struct fuse_base {
     int stale; /* the page has changed since the READ was sent */
 };
 
+/* A name that a removal or a rename made here takes, or took, from a file of
+ * the writeback cache: the daemon may tell of the same change by a DELETE,
+ * which then counts for nothing (`fuse_gone_told`). The name follows. */
+struct fuse_gone {
+    struct fuse_gone *next; /* the node's `gone`, the last first */
+    uint64_t dir;           /* the identity of its directory */
+    int out;                /* the request that takes it is out */
+    int told;               /* and the DELETE has come meanwhile */
+};
+
 struct fuse_node {
     struct rcu_head rcu; /* first, for the free after a grace period */
     struct fuse_fs *fs;
@@ -159,7 +169,11 @@ struct fuse_node {
     int times_dirty;
     struct fuse_node *kept_next; /* on `fs->kept`, while `kept` */
     int kept;
-    int removed;     /* it has no name left here, or had none yet (`fuse_name_gone`) */
+    int removed; /* it has no name left here, or had none yet (`fuse_name_gone`) */
+    /* A request that takes a name of it is out: the count of links stays, since
+     * an answer that comes meanwhile may or may not count that name. */
+    int removing;
+    struct fuse_gone *gone;
     int stale;       /* its identity is another file's by now (`fuse_take_entry`) */
     int dir_busy;    /* a lookup or a read of this directory is under way */
     int advise_plus; /* a lookup has missed here since the last READDIRPLUS */
@@ -225,6 +239,14 @@ void fuse_kept_drop(struct fuse_fs *fs);
  * node is not kept, and the list gives its hold back. The count of links is
  * the one the daemon last gave, less the names that went since. */
 void fuse_name_gone(struct fuse_node *n);
+/** Whether the change that takes `name`, in the directory whose identity is
+ * `dir`, from `n` was made here, so that the daemon's DELETE of the name tells
+ * nothing new. It is asked for each DELETE of a name of `n`, once: a second one
+ * is of a name that the daemon has made since. */
+int fuse_gone_told(struct fuse_node *n, uint64_t dir, const char *name);
+/** Note that `n` has `name` in the directory whose identity is `dir`: a DELETE
+ * of it from now on counts. */
+void fuse_gone_back(struct fuse_node *n, uint64_t dir, const char *name);
 
 /** Take a hold on a node found in a read section of RCU, 0 when it is going;
  * and drop one that is not the last, 0 when it is. Without the lock. */

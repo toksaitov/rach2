@@ -27,6 +27,10 @@
 #define FUSE_ATTR_MTIME   0x020u
 #define FUSE_ATTR_CTIME   0x400u
 
+/* The kinds of notification used here, Linux's `enum fuse_notify_code`. */
+#define FUSE_NOTIFY_INVAL_ENTRY 3
+#define FUSE_NOTIFY_DELETE      6
+
 /* The nodes: "s", whose bytes are /b/s and move by splice; "p", which
  * passes through to /b/p or another backing file; "w", whose pages the
  * writeback cache keeps, its bytes in `shared.wb`; and "big", of which the
@@ -92,6 +96,7 @@ struct shared {
     uint32_t wb_reads;      /* READs of "w" */
     uint32_t wb_fail;       /* answer WRITEs of "w" with EIO */
     uint32_t wb_ino;        /* the inode number of "w" and "big", 0 for their own */
+    uint32_t wb_two;        /* "w" has a second name, "w2", and neither is kept */
     uint32_t wb_fail_times; /* answer SETATTRs of its times with EIO */
     uint32_t wb_slow;       /* leave each request queued a few milliseconds */
     uint32_t wb_hold;       /* keep the answer to a WRITE of "w" while set */
