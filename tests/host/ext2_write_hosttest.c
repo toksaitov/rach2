@@ -2577,7 +2577,42 @@ static void room_writers(const uint8_t *made)
     volume_unmount();
 }
 
-/** Fresh blocks on a volume without a free one. */
+/** Writes into blocks that `fallocate` reserved, whose extent each would cut in
+ * two or three, on a volume without a block for a node of the tree: all go in,
+ * and no stop leaves another's bytes where the volume was told of more blocks
+ * than were written. An extent that reaches past the file's end takes none. */
+static void room_reserved(const uint8_t *made)
+{
+    struct file *f = &files[0], *past = &files[1];
+    uint32_t bs, i;
+    int rc = 0;
+
+    volume_mount(made, "writes into reserved blocks");
+    bs = em->block_size;
+    check(file_truncate(f, 0) == 0 && file_truncate(past, 0) == 0, "the files are not empty");
+    check(OPS->fallocate(&mnt, f->open, 0, 0, 600 * bs) == 0, "the blocks reserved");
+    f->size = 600 * bs;
+    for (i = 0; i < 4 && rc == 0; i++) {
+        rc = OPS->fallocate(&mnt, past->open, 1, 20ul * i * bs, 10 * bs);
+    }
+    check(rc == 0, "the blocks past an end: %d", rc);
+    full_fill();
+    room_fill();
+    commit_each = 1;
+    for (i = 0; i < 90; i++) {
+        user_fill(2 * bs);
+        rc = file_write(f, roll(599) * bs + (i % 3 ? 0 : 1 + roll(bs)), i % 5 ? 100 : bs);
+        check(rc == (i % 5 ? 100 : (int)bs), "write %u: %d", i, rc);
+    }
+    check(file_reads(f), "the file reads otherwise");
+    rc = file_write(past, 5 * bs, bs);
+    check(rc == -ENOSPC && past->size == 0, "a write into an extent past the end: %d", rc);
+    commit_each = 0;
+    room_nodes(1);
+    volume_unmount();
+}
+
+/** Fresh and reserved blocks on a volume without a free one. */
 static void room_rows(void)
 {
     static const int blocks[] = {4096, 1024};
@@ -2588,6 +2623,7 @@ static void room_rows(void)
 
         room_beside(made);
         room_split(made);
+        room_reserved(made);
         room_writers(made);
         free(made);
     }
