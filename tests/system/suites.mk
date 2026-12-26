@@ -289,7 +289,8 @@ $(IMAGES_DIR)/memory-test.recovery.krffs: $(RECOVERY_IMAGE) krffs/manifests/rach
 # ptys and sockets (see tests/poolprobe.c), and sockets beside a read tree
 # on a machine with ample free frames. They are the guest cases of
 # tests/cases/guest.pools.json, which etude runs, each in a boot of its own,
-# with a disk of its own for the tree.
+# with a disk of its own for the tree, whose manifest names files the rule
+# makes itself, so that no map of paths to the x86-64 build applies to them.
 $(CASE_DIR)/heaproom/tree.disk: tests/system/suites.mk $(MKMBR) \
                                build/krffs/mkfs.krffs build/krffs/stageimage.krffs | preflight
 	@mkdir -p $(@D)
@@ -303,7 +304,7 @@ $(CASE_DIR)/heaproom/tree.disk: tests/system/suites.mk $(MKMBR) \
 	    done > "$$work/tree.manifest"; \
 	    dd if=/dev/zero of="$$work/tree.disk" bs=1048576 count=161 2>/dev/null; \
 	    build/krffs/mkfs.krffs "$$work/tree.disk" --offset 1048576 --size 167772160; \
-	    build/krffs/stageimage.krffs "$$work/tree.manifest" "$$work/tree.disk" \
+	    RACH2_PATH_MAP= build/krffs/stageimage.krffs "$$work/tree.manifest" "$$work/tree.disk" \
 	        --offset 1048576 --size 167772160; \
 	    $(MKMBR) --lba "$$work/tree.disk" 2048:327680:7f > /dev/null; \
 	    mv "$$work/tree.disk" $@
