@@ -78,13 +78,12 @@ struct attr {
 };
 
 /* The assertions, a check each, in the order the program makes them. */
-static const char *const assertion_id[] = {"context",        "options",      "create",
-                                           "write-unplaced", "read-only",    "move-into-place",
-                                           "open-tree",      "clone",        "recursive",
-                                           "move-placed",    "setattr",      "setattr-tree",
-                                           "setattr-busy",   "pick",         "proc-unplaced",
-                                           "proc",           "symlinks",     "mount-root",
-                                           "user-namespace", "unprivileged", "refused"};
+static const char *const assertion_id[] = {
+    "context",         "options",      "create",       "write-unplaced", "read-only",
+    "move-into-place", "open-tree",    "clone",        "recursive",      "move-placed",
+    "setattr",         "setattr-tree", "setattr-busy", "pick",           "proc-unplaced",
+    "cwd-unplaced",    "proc",         "symlinks",     "mount-root",     "user-namespace",
+    "unprivileged",    "refused"};
 
 /** Report one failed check, end the report there, and return 1. */
 static int fail(const char *what)
@@ -600,6 +599,49 @@ static int unplaced(int proc)
     return 0;
 }
 
+/** Whether a working directory at the root of the mount `mnt`, which has no
+ * place, entered by a descriptor opened there, is "(unreachable)/" to
+ * getcwd(2), and "/" to its link in /proc/self, as Linux gives them. The
+ * program is left in "/". */
+static int root_unreachable(int mnt)
+{
+    char path[64], link[64];
+    int dir = openat(mnt, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    long got = dir >= 0 && fchdir(dir) == 0 ? syscall(SYS_getcwd, path, sizeof(path)) : -1;
+    ssize_t len = got > 0 ? readlink("/proc/self/cwd", link, sizeof(link)) : -1;
+
+    if (dir >= 0) {
+        close(dir);
+    }
+    if (chdir("/") != 0 || got <= 0 || strcmp(path, "(unreachable)/") != 0 || len != 1 ||
+        link[0] != '/') {
+        printf("mountapimusl: cwd %s, link of %ld bytes\n", got > 0 ? path : "none", (long)len);
+        return 0;
+    }
+    return 1;
+}
+
+/** Check the working directory's path at the root of the proc `proc`, and of a
+ * sysfs, a devpts and a tmpfs that have no place either. */
+static int cwd_unplaced(int proc)
+{
+    static const char *const types[] = {"sysfs", "devpts", "tmpfs"};
+    int all = root_unreachable(proc), i, fs, mnt;
+
+    for (i = 0; i < 3 && all; i++) {
+        fs = fs_open(types[i], 1);
+        mnt = fs >= 0 && fs_config(fs, CREATE, NULL, NULL, 0) == 0 ? fs_mount(fs, 1, 0) : -1;
+        all = mnt >= 0 && root_unreachable(mnt);
+        close(mnt);
+        close(fs);
+    }
+    if (!all) {
+        return fail("the working directory's path in a mount with no place");
+    }
+    report_held();
+    return 0;
+}
+
 /** Give a root a proc of its own, as systemd does for a service. */
 static int procs(void)
 {
@@ -611,7 +653,7 @@ static int procs(void)
         faccessat(mnt, "self/status", R_OK, 0) != 0 || faccessat(mnt, "sys/kernel", R_OK, 0) != 0) {
         return fail("a proc of its own");
     }
-    if (unplaced(mnt)) {
+    if (unplaced(mnt) || cwd_unplaced(mnt)) {
         return 1;
     }
     if (mkdir(TOP "/proc", 0755) != 0 ||

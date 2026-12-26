@@ -46,29 +46,34 @@ static int front_cut(char *path, const char *front)
 
 /** `vfs_node_path` of the held place `at`, with its mount entered, and with the
  * namespace lock on a type that has no lock for each file. A directory of
- * /dev, /proc or /sys is named by its table. DPATH_OUTSIDE for a directory that
+ * /dev, /proc or /sys is named by its table, but for the root of its mount, of
+ * which each open has a node of its own. DPATH_OUTSIDE for a directory that
  * has left the tree its bind shows, whose path is then the one within the file
  * system. `out` is a path page. */
 static int held_path(const struct vfs_ref *at, char *out)
 {
     struct vfs_mount *mnt = at->mnt, *base = mnt->bind_of;
+    void *node = at->node;
     int locked, rc = vfs_enter_held(mnt);
 
     if (rc != 0) {
         return rc;
     }
-    if (at->node != mnt->root && vfs_synth_vpath(mnt, at->node)) {
-        rc = vfs_table_path(at, out);
-        vfs_leave(mnt);
-        return rc;
+    if (vfs_synth_vpath(mnt, node)) {
+        if (!vfs_synth_is_root(mnt, node)) {
+            rc = vfs_table_path(at, out);
+            vfs_leave(mnt);
+            return rc;
+        }
+        node = mnt->root;
     }
     locked = !vfs_file_locked(mnt) && !vfs_served(mnt);
     if (locked) {
         vfs_ns_lock(mnt);
     }
-    rc = vfs_node_path(mnt, at->node, out, VFS_PATH_MAX);
-    if (rc == -ENOENT && base && base->type->ops->path && !vfs_dir_removed(mnt, at->node)) {
-        rc = base->type->ops->path(base, at->node, out, VFS_PATH_MAX);
+    rc = vfs_node_path(mnt, node, out, VFS_PATH_MAX);
+    if (rc == -ENOENT && base && base->type->ops->path && !vfs_dir_removed(mnt, node)) {
+        rc = base->type->ops->path(base, node, out, VFS_PATH_MAX);
         rc = rc == 0 ? DPATH_OUTSIDE : rc;
     }
     if (locked) {

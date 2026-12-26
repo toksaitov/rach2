@@ -1438,6 +1438,14 @@ int vfs_table_path(const struct vfs_ref *at, char *out)
     (void)out;
     return -ENOENT;
 }
+/** No row asks for the path of a directory of a mount placed nowhere. */
+int vfs_synth_is_root(const struct vfs_mount *mnt, const void *node)
+{
+    (void)mnt;
+    (void)node;
+    return 0;
+}
+
 /** No descriptor of the model is open on a node of /dev, /proc or /sys. */
 const struct vpath *vfs_synth_vpath(struct vfs_mount *mnt, void *node)
 {
