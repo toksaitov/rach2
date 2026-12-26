@@ -150,3 +150,4 @@ tests/musl/heaproommusl.c: asynchronous heap reclaim runs between batches
 tests/lockwaitprobe.c: the counts are read every 100 ms, and a kill follows in 8
 tests/musl/ipcmusl.c: the heap is read again every 10 ms
 tests/musl/mapbigmusl.c: some pages a tick leave the reader the disk
+tests/loopdevprobe.c: /proc/loop is read again after 10 ms, then twice as long

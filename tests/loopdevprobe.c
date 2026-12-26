@@ -27,7 +27,8 @@
  * crosses the end to the sectors before it; and the device, mounted while
  * its node is still open, is detached by the unmount after the node is
  * closed, or, when another process such as udevd holds the node, at that
- * holder's close, which the probe waits for.
+ * holder's close. The probe waits after every detach until /proc/loop names
+ * the device no more; one that stays some 10 s fails it, with its holder.
  * LOOP_SET_FD of a file open for reading attaches it read-only, and
  * LOOP_CLR_FD detaches it, or sets it to clear itself at the last close
  * while another process holds it.
@@ -178,7 +179,8 @@ static char attach_b[] = "attach 1 ", attach_ro_b[] = "attach ro 1 ", detach_b[]
 
 /* What a failed check undoes: the places the probe has mounted, oldest
  * first, a null pointer for one unmounted since, and the devices it has
- * attached, a bit each. */
+ * attached, a bit each, until /proc/loop names them no more: a detached
+ * device that another program still has open keeps its bit. */
 #define MOUNTS_CAP 8
 static const char *mounts[MOUNTS_CAP];
 static int mount_count;
@@ -212,33 +214,112 @@ static int unmount(long target, long flags)
     return rc;
 }
 
+/* The sleeps between two looks at a device that stays attached, the first of
+ * 10 ms and each twice the one before, some 10 s in all: a program that opened
+ * the node at the device's uevent, as udevd does, has let go of it by then. */
+#define LOOP_NAPS 10
+
+/** Sleep before look `n` + 1 at a device, 10 ms the first time, `n` 0, and
+ * twice as long each time after. */
+static void nap(int n)
+{
+    long ms = 10L << n, ts[2];
+
+    ts[0] = ms / 1000;
+    ts[1] = ms % 1000 * 1000000;
+    /* interval: /proc/loop is read again after 10 ms, then twice as long */
+    syscall2(SYS_NANOSLEEP, (long)ts, 0);
+}
+
+/** Whether the string `s` begins with the string `prefix`. */
+static int starts(const char *s, const char *prefix)
+{
+    while (*prefix && *s == *prefix) {
+        s++;
+        prefix++;
+    }
+    return *prefix == '\0';
+}
+
+/** The line of the text of /proc/loop, `lines`, that begins with `name`,
+ * such as "loop0 ", or a null pointer when no line does. */
+static const char *device_line(const char *lines, const char *name)
+{
+    while (*lines) {
+        if (starts(lines, name)) {
+            return lines;
+        }
+        while (*lines && *lines != '\n') {
+            lines++;
+        }
+        if (*lines) {
+            lines++;
+        }
+    }
+    return 0;
+}
+
+/** Those of `devices`, a bit each, that /proc/loop names, attached or with
+ * their file gone; all of them when it cannot be read. */
+static unsigned listed(unsigned devices)
+{
+    char lines[1024], line[] = "loop0 ";
+    int fd = syscall3(SYS_OPEN, (long)"/proc/loop", O_RDONLY, 0);
+    int i, n = fd;
+
+    if (fd >= 0) {
+        n = syscall3(SYS_READ, fd, (long)lines, (int)sizeof(lines) - 1);
+        syscall1(SYS_CLOSE, fd);
+    }
+    if (n < 0) {
+        return devices;
+    }
+    lines[n] = '\0';
+    for (i = 0; i < 4; i++) {
+        line[4] = (char)('0' + i);
+        if (device_line(lines, line) == 0) {
+            devices &= ~(1u << i);
+        }
+    }
+    return devices;
+}
+
 /**
  * Take back what the probe made on the machine: unmount its mounts, newest
- * first, detach its devices, and unmount again what a device on a file of it
- * kept busy the first time. Errors are passed over, since this runs only
- * after a check has failed.
+ * first, and detach its devices, until none is left. A device that another
+ * program has open goes at that program's close, and keeps busy until then the
+ * mount its file is on and the device under that mount, so the passes repeat,
+ * after a sleep, LOOP_NAPS times at most. Errors are passed over, since this
+ * runs only after a check has failed.
  */
 static void undo(void)
 {
     char line[] = "detach 0";
-    int pass, fd, i;
+    int pass, fd, i, left = 1;
 
-    for (pass = 0; pass < 2; pass++) {
+    for (pass = 0; left && pass <= LOOP_NAPS; pass++) {
+        if (pass > 0) {
+            nap(pass - 1);
+        }
+        left = 0;
         for (i = mount_count - 1; i >= 0; i--) {
             if (mounts[i] != 0 && syscall2(SYS_UMOUNT2, (long)mounts[i], 0) == 0) {
                 mounts[i] = 0;
             }
+            left |= mounts[i] != 0;
         }
         fd = syscall3(SYS_OPEN, (long)"/dev/loop-control", O_WRONLY, 0);
         for (i = 0; fd >= 0 && i < 4; i++) {
             line[7] = (char)('0' + i);
-            if ((attached & 1u << i) && syscall3(SYS_WRITE, fd, (long)line, 8) >= 0) {
-                attached &= ~(1u << i);
+            if (attached & 1u << i) {
+                syscall3(SYS_WRITE, fd, (long)line, 8);
             }
         }
         if (fd >= 0) {
             syscall1(SYS_CLOSE, fd);
         }
+        attached = listed(attached);
+        left |= attached != 0;
     }
 }
 
@@ -291,18 +372,9 @@ static int streq(const char *a, const char *b)
 #define INFO_NAME   56
 #define CONFIG_INFO 8
 
-/** Whether the string `s` begins with the string `prefix`. */
-static int starts(const char *s, const char *prefix)
-{
-    while (*prefix && *s == *prefix) {
-        s++;
-        prefix++;
-    }
-    return *prefix == '\0';
-}
-
-/** One command to /dev/loop-control, whose attach or detach `undo` then
- * knows of when it succeeds; the errno, or 0. */
+/** One command to /dev/loop-control, whose attach `undo` then
+ * knows of when it succeeds; the errno, or 0. A detach that succeeds may
+ * leave the device to another program's last close (`detach`). */
 static int control(const char *line)
 {
     int fd = syscall3(SYS_OPEN, (long)"/dev/loop-control", O_WRONLY, 0);
@@ -322,9 +394,6 @@ static int control(const char *line)
     }
     if (starts(line, "attach ") && *index >= '0' && *index <= '3') {
         attached |= 1u << (*index - '0');
-    }
-    if (starts(line, "detach ") && *index >= '0' && *index <= '3') {
-        attached &= ~(1u << (*index - '0'));
     }
     return 0;
 }
@@ -358,24 +427,6 @@ static int read_number(const char *text)
         text++;
     }
     return value;
-}
-
-/** The line of the text of /proc/loop, `lines`, that begins with `name`,
- * such as "loop0 ", or a null pointer when no line does. */
-static const char *device_line(const char *lines, const char *name)
-{
-    while (*lines) {
-        if (starts(lines, name)) {
-            return lines;
-        }
-        while (*lines && *lines != '\n') {
-            lines++;
-        }
-        if (*lines) {
-            lines++;
-        }
-    }
-    return 0;
 }
 
 /** Whether `line` of /proc/loop, a null pointer for none, has `text`
@@ -738,10 +789,11 @@ static int fds_name(const char *fd_dir, const char *node)
 /**
  * Whether a process other than the probe has a descriptor of `node`, such as
  * "/dev/loop0", as the links of /proc/PID/fd name it, which is how fuser
- * finds a device's holders. A process that ends or closes its descriptor
- * while the scan reads it counts as no holder.
+ * finds a device's holders; its directory, "/proc/PID", goes into `holder`, of
+ * PATH_CAP bytes. A process that ends or closes its descriptor while the scan
+ * reads it counts as no holder.
  */
-static int held_elsewhere(const char *node)
+static int held_elsewhere(const char *node, char *holder)
 {
     static char dents[2048];
     char fd_dir[PATH_CAP];
@@ -761,7 +813,8 @@ static int held_elsewhere(const char *node)
             if (*name < '0' || *name > '9' || read_number(name) == self) {
                 continue;
             }
-            append(fd_dir, append(fd_dir, append(fd_dir, 0, "/proc/"), name), "/fd");
+            append(holder, append(holder, 0, "/proc/"), name);
+            append(fd_dir, append(fd_dir, 0, holder), "/fd");
             found = fds_name(fd_dir, node);
         }
     }
@@ -771,37 +824,65 @@ static int held_elsewhere(const char *node)
     return found;
 }
 
-/**
- * Whether device `index`, set to clear itself and with its node closed by
- * the probe, is still attached once no other process holds the node.
- * udevd opens each device an attach announces, to read what is on it, and
- * the device is detached at the last close, as Linux's lo_release detaches
- * it; so the probe waits for the other holders to close the node, as
- * Linux's tests settle udev, yielding between looks at /proc/loop and the
- * links of /proc/PID/fd. A holder's link goes before its close has detached
- * the device, so the device counts as left attached only when it is still
- * attached after a look that found no holder, and the next look finds none
- * either. The case's watchdog ends a wait for a holder that never closes.
- */
-static int attached_after_holders(int index)
+static void fail_held(int index, const char *why) __attribute__((noreturn));
+/** Fail with `why`, device `index`, which stayed attached, and the process
+ * that has its node open. */
+static void fail_held(int index, const char *why)
 {
-    char lines[512], line[] = "loop0 ", node[] = "/dev/loop0";
-    int held, held_before = 1;
+    char text[PATH_CAP], holder[PATH_CAP], comm[32], node[] = "/dev/loop0";
+    int fd, at, n = 0;
 
-    line[4] = (char)('0' + index);
     node[9] = (char)('0' + index);
-    for (;;) {
-        loop_lines(lines, (int)sizeof(lines));
-        if (device_line(lines, line) == 0) {
-            return 0;
-        }
-        held = held_elsewhere(node);
-        if (!held && !held_before) {
-            return 1;
-        }
-        held_before = held;
-        syscall0(SYS_SCHED_YIELD);
+    at = append(text, append(text, append(text, 0, why), ": "), node);
+    if (!held_elsewhere(node, holder)) {
+        append(text, at, " is attached, and no process has it open");
+        fail(text);
     }
+    at = append(text, at, " is attached and open in process ");
+    at = append(text, append(text, at, holder + sizeof("/proc/") - 1), ", ");
+    append(holder, (int)strlen(holder), "/comm");
+    fd = syscall3(SYS_OPEN, (long)holder, O_RDONLY, 0);
+    if (fd >= 0) {
+        n = syscall3(SYS_READ, fd, (long)comm, (int)sizeof(comm));
+        syscall1(SYS_CLOSE, fd);
+    }
+    comm[n > 0 ? n - 1 : 0] = '\0'; /* its newline */
+    append(text, at, comm);
+    fail(text);
+}
+
+/**
+ * Wait until /proc/loop names device `index` no more, once it has been
+ * detached or set to clear itself and the probe has closed its node. udevd
+ * opens each device an attach announces, to read what is on it, and the kernel
+ * then detaches the device at the last close, as Linux's lo_release does, so
+ * the looks repeat, after a sleep, LOOP_NAPS times at most. A device that
+ * stays fails the probe with `why`, its name and its holder's.
+ */
+static void gone(int index, const char *why)
+{
+    int n;
+
+    for (n = 0; listed(1u << index) != 0; n++) {
+        if (n == LOOP_NAPS) {
+            fail_held(index, why);
+        }
+        nap(n);
+    }
+    attached &= ~(1u << index);
+}
+
+/** Detach the device that `line`, "detach N", names, and wait until it has
+ * gone, so that the next row finds the device and its file free; the errno,
+ * or 0. */
+static int detach(const char *line)
+{
+    int rc = control(line);
+
+    if (rc == 0) {
+        gone(line[7] - '0', "a detached device stays");
+    }
+    return rc;
 }
 
 /**
@@ -822,10 +903,7 @@ static void set_fd_rows(int index)
     unsigned char info[232];
     int dev, file, rc;
 
-    if (attached_after_holders(index)) {
-        fail("the device set to clear itself was still attached after the unmount");
-    }
-    attached &= ~(1u << index);
+    gone(index, "the device set to clear itself stays after the unmount");
     dev = open_loop(index, O_RDWR);
     file = syscall3(SYS_OPEN, (long)image, O_RDONLY, 0);
     rc = syscall3(SYS_IOCTL, dev, LOOP_SET_FD, file);
@@ -854,10 +932,7 @@ static void set_fd_rows(int index)
         }
         syscall1(SYS_CLOSE, dev);
         dev = -1;
-        if (attached_after_holders(index)) {
-            fail("the device LOOP_CLR_FD set to clear itself was still attached after the last "
-                 "close");
-        }
+        gone(index, "the device LOOP_CLR_FD set to clear itself stays after the last close");
     }
     attached &= ~(1u << index);
     if (dev >= 0) {
@@ -1029,7 +1104,7 @@ static void durable_mode(void)
     if (unmount((long)mount_dir, 0) != 0) {
         fail("unmounting the image after writing it");
     }
-    if (control(detach_a) != 0) {
+    if (detach(detach_a) != 0) {
         fail("detaching after writing it");
     }
     if (unmount_images() != 0) {
@@ -1077,7 +1152,7 @@ static void ext2back_mode(void)
     if (unmount((long)mount_dir, 0) != 0) {
         fail("unmounting the image on an ext2 volume");
     }
-    if (control(detach_a) != 0) {
+    if (detach(detach_a) != 0) {
         fail("detaching the image on an ext2 volume");
     }
     if (syscall1(SYS_UNLINK, (long)alias) != 0) {
@@ -1369,7 +1444,7 @@ static void nested_mode(void)
     if (unmount((long)mount_dir, 0) != 0) {
         fail("unmounting the ext2 image");
     }
-    if (control(detach_a) != 0) {
+    if (detach(detach_a) != 0) {
         fail("detaching the ext2 image");
     }
     if (unmount_images() != 0) {
@@ -1426,7 +1501,7 @@ static void pull_mode(void)
     if (rc != 0) {
         fail_with("unmounting an image whose stick has gone", rc);
     }
-    rc = control(detach_a);
+    rc = detach(detach_a);
     if (rc != 0 && rc != -ENOENT) {
         fail_with("detaching a device whose stick has gone", rc);
     }
@@ -1514,7 +1589,7 @@ static void refusal_rows(const char *type)
     if ((!native_images || streq(type, "krffs")) && rc != -ELOOP) {
         fail("a device was made to stand on another one");
     }
-    if (native_images && !streq(type, "krffs") && (rc != 0 || control(detach_b) != 0)) {
+    if (native_images && !streq(type, "krffs") && (rc != 0 || detach(detach_b) != 0)) {
         fail_with("a device on a file of a device on a tmpfs", rc);
     }
 
@@ -1566,7 +1641,7 @@ static void read_only_rows(void)
     if (rc != 0) {
         fail_with("unmounting the device that will not write", rc);
     }
-    if (control(detach_b) != 0) {
+    if (detach(detach_b) != 0) {
         fail("detaching the device that will not write");
     }
 }
@@ -1644,7 +1719,7 @@ static void exchanged_names(void)
  * a fresh attachment, after which the image is an ordinary file again. */
 static void read_back_rows(const char *type)
 {
-    char lines[512], made[PATH_CAP];
+    char made[PATH_CAP];
     int fd, rc;
 
     fd = syscall3(SYS_OPEN, (long)join(made, mount_dir, "made.txt"), O_WRONLY | O_CREAT | O_TRUNC,
@@ -1670,10 +1745,11 @@ static void read_back_rows(const char *type)
     if (rc != 0) {
         fail_with("detaching", rc);
     }
-    loop_lines(lines, (int)sizeof(lines));
-    if (device_line(lines, line_a) != 0) {
+    /* No other process opens the node in QEMU, so the detach is done. */
+    if (!native_images && listed(1u << (detach_a[7] - '0')) != 0) {
         fail("/proc/loop still names the device after the detach");
     }
+    gone(detach_a[7] - '0', "the detached image's device stays");
     rc = control_on(attach_a, image);
     if (rc != 0) {
         fail_with("attaching the image again", rc);
@@ -1690,7 +1766,7 @@ static void read_back_rows(const char *type)
     if (rc != 0) {
         fail_with("unmounting the image the second time", rc);
     }
-    if (control(detach_a) != 0) {
+    if (detach(detach_a) != 0) {
         fail("detaching the second time");
     }
     /* The file the device stood on is an ordinary file again. */
@@ -1729,7 +1805,7 @@ static void copy_names(const char *type, const char *ram)
         fail_with("unlinking the attached copy", rc);
     }
     attached_contents(type);
-    if (control(detach_a) != 0) {
+    if (detach(detach_a) != 0) {
         fail("detaching the unlinked copy");
     }
     copy_file(image, ram, "opening the image to copy it again", "copying the image again",
@@ -1788,7 +1864,7 @@ static void copy_rows(const char *type)
     if (rc != 0) {
         fail_with("unmounting the image in memory", rc);
     }
-    if (control(detach_a) != 0) {
+    if (detach(detach_a) != 0) {
         fail("detaching the image in memory");
     }
     if (syscall1(SYS_UNLINK, (long)ram) != 0) {
