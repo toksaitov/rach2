@@ -1,7 +1,9 @@
 /* other.c: the init of a guest in which the calls whose want of memory has an
  * error of its own find no frame free: record locks and flock's (ENOLCK),
- * timer_create (EAGAIN) and the netlink requests that add an address, a route
- * or a rule (ENOBUFS in the answer). The kernel's line sets the load:
+ * timer_create (EAGAIN), the netlink requests that add an address, a route or a
+ * rule (ENOBUFS in the answer), and two that gave another error for it,
+ * open_by_handle_at of a file down a tree (ESTALE) and a write to a uevent file
+ * (EPERM), which root alone makes. The kernel's line sets the load:
  *
  *   c.load=burst  four processes of root fill pipes and close them again and
  *                 again beside a full file cache, which takes the last frames
@@ -13,6 +15,8 @@
  *                 with pipes it fills, and then makes each call until one fails
  *                 and times that one; a request that waits is ended by SIGKILL
  *   c.time=N      seconds of the first two, 15 unless given
+ *   c.first=N     the first kind that c.load=none makes, in the order of
+ *                 `other_names`, 0 unless given, for a part of it alone
  *
  * rach2.loglevel=4 beside it keeps the line for each address off the console,
  * which is slower than the calls.
@@ -26,12 +30,14 @@
 #include <linux/rtnetlink.h>
 #include <sched.h>
 #include <sys/file.h>
+#include <sys/syscall.h>
 
 #define FRA_PRIORITY 6
 #define HELD         300 /* what a caller has of one kind before it lets go */
 
-enum { RECORD, FLOCK, TIMER, ROUTE, RULE, ADDR, OTHERS };
-static const char *other_names[OTHERS] = { "fcntl", "flock", "timer_create", "route", "rule", "address" };
+enum { RECORD, FLOCK, TIMER, ROUTE, RULE, ADDR, HANDLE, UEVENT, OTHERS };
+static const char *other_names[OTHERS] = { "fcntl", "flock", "timer_create", "route", "rule", "address",
+                                            "open_by_handle_at", "uevent" };
 
 struct others {
     volatile unsigned long calls[OTHERS], failed[OTHERS], errors[OTHERS][140];
@@ -153,9 +159,45 @@ static void net_start(void)
     }
 }
 
-static int held_fd[HELD];
+static int held_fd[HELD], held_open[HELD];
 static timer_t held_timer[HELD];
-static int lock_fd;
+static int lock_fd, tree_fd, uevent_fd;
+
+/* A file handle, as fcntl.h's struct with room for its bytes. */
+static struct {
+    unsigned bytes;
+    int type;
+    unsigned char f[128];
+} handle;
+
+/* Make a file four directories below `top` and take its handle, and open a
+ * disk's uevent file. */
+static void found_start(const char *top)
+{
+    char path[64];
+    int i, id, fd;
+
+    strcpy(path, top);
+    for (i = 0; i < 4; i++) {
+        strcat(path, "/d");
+        mkdir(path, 0755);
+    }
+    strcat(path, "/f");
+    fd = open(path, O_RDWR | O_CREAT, 0644);
+    close(fd);
+    handle.bytes = sizeof(handle.f);
+    tree_fd = open(top, O_RDONLY);
+    uevent_fd = open("/sys/class/block/disk0/uevent", O_WRONLY);
+    if (syscall(SYS_name_to_handle_at, AT_FDCWD, path, &handle, &id, 0) != 0 || tree_fd < 0 || uevent_fd < 0) {
+        perror("OTHER handle and uevent");
+    }
+}
+
+/* Whether `kind` takes any number, and not one below HELD alone. */
+static int any_number(int kind)
+{
+    return kind == RECORD || (kind >= ROUTE && kind <= ADDR);
+}
 
 /* Take the `i`th of `kind`, or with `add` 0 let it go: 0 or its error. */
 static int other(int kind, int i, int add)
@@ -175,6 +217,14 @@ static int other(int kind, int i, int add)
     case TIMER:
         ev.sigev_notify = SIGEV_NONE;
         return (add ? timer_create(CLOCK_MONOTONIC, &ev, &held_timer[i]) : timer_delete(held_timer[i])) ? errno : 0;
+    case HANDLE:
+        if (!add) {
+            return close(held_open[i]) != 0 ? errno : 0;
+        }
+        held_open[i] = (int)syscall(SYS_open_by_handle_at, tree_fd, &handle, O_RDONLY);
+        return held_open[i] < 0 ? errno : 0;
+    case UEVENT:
+        return add && write(uevent_fd, "change", 6) != 6 ? errno : 0;
     default:
         return net_one(kind, i, add);
     }
@@ -313,14 +363,18 @@ static void event_sender(struct heard *h)
 
 static void other_burst(int seconds, int hear)
 {
-    pid_t pids[14];
+    pid_t pids[16];
     double end;
     int i, k, e, n = 0;
 
     fill(field("/proc/meminfo", "MemTotal"));
-    for (i = 0; !hear && i < 6; i++) { /* root's locks, timers and requests, then the user's */
+    for (i = 0; !hear && i < 7; i++) { /* root's locks, timers and requests, the user's, and root's files */
         pids[n] = fork();
         if (pids[n++] == 0) {
+            if (i == 6) {
+                found_start("/tmp/mnt");
+                other_caller(&counts[i], HANDLE, UEVENT);
+            }
             files();
             if (i >= 3) {
                 user_start();
@@ -368,11 +422,11 @@ static void other_burst(int seconds, int hear)
         waitpid(pids[i], NULL, 0);
     }
     for (k = 0; k < OTHERS; k++) {
-        for (i = 0; i < 6; i++) {
+        for (i = 0; i < 7; i++) {
             if (counts[i].calls[k] == 0) {
                 continue;
             }
-            printf("OTHER %s %s: %lu calls, %lu failed", i < 3 ? "root" : "user", other_names[k],
+            printf("OTHER %s %s: %lu calls, %lu failed", i < 3 || i == 6 ? "root" : "user", other_names[k],
                    counts[i].calls[k], counts[i].failed[k]);
             for (e = 0; e < 140; e++) {
                 if (counts[i].errors[k][e]) {
@@ -393,7 +447,9 @@ static void other_burst(int seconds, int hear)
     printf("OTHER oom_kill %ld\n", field("/proc/vmstat", "oom_kill"));
 }
 
-/* Take every frame, and time the call of each kind that then fails. */
+/* Take every frame, and time the call of each kind that then fails. The file
+ * opened by its handle is on tmpfs, since ext2 asks for a block's buffer until
+ * it has one, which here is never. */
 static void other_none(void)
 {
     struct rlimit many = { 100000, 100000 };
@@ -406,11 +462,16 @@ static void other_none(void)
     static char block[1 << 16];
 
     adjust("-1000");
+    mkdir("/tmp/shm", 0755);
+    if (mount("tmpfs", "/tmp/shm", "tmpfs", 0, NULL) != 0) {
+        perror("OTHER tmpfs");
+    }
     holder = fork();
     if (holder == 0) {
         setrlimit(RLIMIT_NOFILE, &many);
         files();
         net_start();
+        found_start("/tmp/shm");
         for (k = 0; k < OTHERS; k++) {
             other(k, 0, 1);
             other(k, 0, 0);
@@ -422,12 +483,12 @@ static void other_none(void)
         mlockall(MCL_CURRENT);
         take(&error, &kib);
         printf("%lu MiB in pipes\n", kib / 1024);
-        for (k = 0; k < OTHERS; k++) {
+        for (k = option("c.first=", 0); k < OTHERS; k++) {
             if (k == ROUTE) { /* the send's own room, which a request needs first */
                 close(spare[0]);
                 close(spare[1]);
             }
-            for (i = 0, error = 0; i < (k == FLOCK || k == TIMER ? HELD : 4000) && !error; i++) {
+            for (i = 0, error = 0; i < (any_number(k) ? 4000 : HELD) && !error; i++) {
                 t = now();
                 error = other(k, i, 1);
                 t = now() - t;
@@ -467,10 +528,11 @@ static void other_none(void)
     waitpid(holder, &st, 0);
     files();
     net_start();
+    found_start("/tmp/shm");
     for (k = 0; k < OTHERS; k++) {
         for (i = 0, error = 0; i < 70 && !error; i++) {
             t = now();
-            error = other(k, k < ROUTE ? i : 5000 + i, 1);
+            error = other(k, k >= ROUTE && any_number(k) ? 5000 + i : i, 1);
             t = now() - t;
         }
         printf("OTHER %s with the frames back: %d made, then %s after %.2f s\n", other_names[k],
@@ -486,6 +548,10 @@ int main(void)
     mkdir("/tmp/mnt", 0755);
     if (access("/proc/cmdline", R_OK) != 0) {
         mount("proc", "/proc", "proc", 0, NULL);
+    }
+    mkdir("/sys", 0755);
+    if (access("/sys/class", R_OK) != 0) {
+        mount("sysfs", "/sys", "sysfs", 0, NULL);
     }
     field("/proc/cmdline", "none");
     memcpy(cmd, text, sizeof(cmd) - 1);
