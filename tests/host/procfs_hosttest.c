@@ -1286,6 +1286,15 @@ int vfs_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t cap)
     k_memcpy(out, path, n + 1);
     return 0;
 }
+/** No row's watch asks where a file is. */
+int vfs_node_ino(struct vfs_mount *mnt, void *node, uint64_t *ino)
+{
+    (void)mnt;
+    (void)node;
+    (void)ino;
+    return -1;
+}
+
 /** The model executable has a link exactly while its current path exists. */
 int vfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 {

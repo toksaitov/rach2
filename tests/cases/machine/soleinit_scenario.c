@@ -101,6 +101,8 @@ static const struct sole {
       {"depth", "fuse io: a depth past the limit passed"},
       {"writeback", "fuse io: writes kept in pages and written back passed"},
       {"errors", "fuse io: a failed write-back reported once passed"},
+      {"one-number", "fuse io: locks of two files of one inode number passed"},
+      {"statx", "fuse io: a statx that asks once passed"},
       {"two-names", "fuse io: a failed write-back of a file with one name removed passed"},
       {"direct", "fuse io: direct I/O after a failed write-back passed"},
       {"times", "fuse io: times sent again after a failure passed"},

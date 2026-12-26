@@ -752,8 +752,8 @@ void fd_ofd_unref(struct open_file *ofd)
             }
             vfs_name_put(ofd->name);
             ofd->name = NULL;
-            kfree(ofd->leaf);
-            ofd->leaf = NULL;
+            vfs_name_put(ofd->place);
+            ofd->place = NULL;
             fd_opened_drop(ofd);
             fown_put(ofd->owner);
             ofd->owner = NULL;

@@ -760,6 +760,7 @@ static const struct vfs_ops ext2_ops = {
     0, /* append */
     ext2_seek_extent,
     open_write_data,
+    0, /* known_ino */
 };
 
 const struct vfs_type vfs_ext2_type = {"ext2", ext2_mount, &ext2_ops,         0, 1,

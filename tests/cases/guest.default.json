@@ -6158,7 +6158,7 @@
     },
     {
       "case_id": "guest.default.inotifymusl",
-      "behavior": "inotify reports the events of a watched directory and of a watched file in Linux's order and form, with Linux's errors for a short read, an empty queue and bad watches, a second watch, IN_MASK_CREATE, IN_ONESHOT and inotify_rm_watch, and poll shows a queued event. It works in /dev/shm/inotifymusl, a tmpfs with hard links, so it needs no argument.",
+      "behavior": "inotify reports the events of a watched directory and of a watched file in Linux's order and form, with Linux's errors for a short read, an empty queue and bad watches, a second watch, IN_MASK_CREATE, IN_ONESHOT and inotify_rm_watch, and poll shows a queued event; what is done through a descriptor is told to the directory its file is in then, under the name it has there. It works in /dev/shm/inotifymusl, a tmpfs with hard links, so it needs no argument.",
       "units": ["default", "musl/inotifymusl"],
       "domain": "guest",
       "architectures": ["i686", "x86_64"],
@@ -6188,7 +6188,16 @@
         {"assertion_id": "poll-empty", "checks": "Poll of an empty instance shows nothing.", "source": "program"},
         {"assertion_id": "oneshot-watch", "checks": "A one-shot watch of the directory has descriptor 3.", "source": "program"},
         {"assertion_id": "poll-readable", "checks": "Poll of an instance with an event queued shows POLLIN.", "source": "program"},
-        {"assertion_id": "oneshot-events", "checks": "The one-shot watch reports the first file made, then IN_IGNORED, and not the second.", "source": "program"}
+        {"assertion_id": "oneshot-events", "checks": "The one-shot watch reports the first file made, then IN_IGNORED, and not the second.", "source": "program"},
+        {"assertion_id": "opened-watches", "checks": "Two directories are watched, one with a file in it that is open already.", "source": "program"},
+        {"assertion_id": "opened-early", "checks": "A write, a read and an fchmod through a descriptor opened before the watch are told to the directory.", "source": "program"},
+        {"assertion_id": "opened-renamed", "checks": "After a rename they are told under the new name.", "source": "program"},
+        {"assertion_id": "opened-moved", "checks": "After a move to another directory they are told to that directory alone, under the name there.", "source": "program"},
+        {"assertion_id": "opened-exchanged", "checks": "After RENAME_EXCHANGE what is done to each of the two files is told where it is now.", "source": "program"},
+        {"assertion_id": "opened-second-name", "checks": "A file with two names is told of by the name it was opened by.", "source": "program"},
+        {"assertion_id": "opened-removed", "checks": "A file whose name was removed while it is open is told of under that name, its close too.", "source": "program"},
+        {"assertion_id": "opened-excl-unlink", "checks": "A watch with IN_EXCL_UNLINK hears of a file until its name is removed, and then of its fchmod alone.", "source": "program"},
+        {"assertion_id": "opened-directory", "checks": "A directory moved and then removed while it is open is told of under its last name, with IN_ISDIR.", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},

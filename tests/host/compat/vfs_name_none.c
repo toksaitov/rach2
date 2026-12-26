@@ -21,6 +21,15 @@ void vfs_name_change_begin(void)
 void vfs_name_change_end(void)
 {}
 
+/** No model's file system knows a node's number without its attributes. */
+int vfs_node_ino(struct vfs_mount *mnt, void *node, uint64_t *ino)
+{
+    (void)mnt;
+    (void)node;
+    (void)ino;
+    return -1;
+}
+
 void vfs_name_put(struct vfs_name *name)
 {
     if (name) {

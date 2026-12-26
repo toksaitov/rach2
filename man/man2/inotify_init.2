@@ -1,4 +1,4 @@
-.Dd October 1, 2026
+.Dd December 26, 2026
 .Dt INOTIFY_INIT 2
 .Os
 .Sh NAME
@@ -53,8 +53,10 @@ the call fails instead.
 A watch with
 .Dv IN_ONESHOT
 goes after its first event.
+A watch with
 .Dv IN_EXCL_UNLINK
-is accepted and changes nothing.
+hears nothing more of what is done through a descriptor once the name it was
+opened by is removed, but for a change of the file's attributes.
 Descriptors count up from 1.
 .Fn inotify_rm_watch ,
 number 293 on i386 and 255 on x86-64, removes the watch
@@ -158,14 +160,14 @@ Where Linux differs: a device node reports no
 or
 .Dv IN_MODIFY ;
 a file is gone for its watches when its last link
-is removed, where Linux waits for its last close; the events of a file
-reach the watch of its directory through the name a call gave, and
-through a descriptor only when it was opened while a watch existed, so a
-file opened before any watch existed, and one whose attributes a call
-changes through a symbolic link, are reported to the file's own
-watches alone; and after a rename the events through a descriptor opened
-before it reach the watch of the directory that the file was in, under
-the name that it had there.
+is removed, where Linux waits for its last close; a listing of a
+directory by
+.Xr getdents 2
+is not reported as a read; and a change of a file's attributes through a
+symbolic link, one of its extended attributes, and what is done through a
+descriptor of a device, or on KRFFS, FAT32, exFAT and FUSE of a directory,
+that was opened before any watch existed, are reported to the file's own
+watches at most, and not to its directory's.
 .Sh RETURN VALUES
 .Fn inotify_init ,
 .Fn inotify_init1

@@ -2832,28 +2832,66 @@ static void cached_put(struct vfs_mount *mnt, void *node)
     mnt->type->ops->put(mount_base(mnt), node);
 }
 
-int vfs_dir_entry(struct vfs_mount *mnt, const void *node, uint64_t *dir_ino, char *leaf)
+/** The directory that the directory `node` of `mnt` is in, held in `*dir`, and
+ * its name there in `leaf`: 0, or what `vfs_dir_entry` answers. */
+static int dir_entry(struct vfs_mount *mnt, const void *node, struct vfs_ref *dir, char *leaf)
 {
-    struct vfs_stat st;
-    void *dir;
-    int rc;
-
+    dir->mnt = mnt;
     if (node == mount_base(mnt)->root) {
         return 1;
     }
     if (mnt->type == &vfs_tmpfs_type) {
-        return tmpfs_dir_entry(mount_base(mnt), node, dir_ino, leaf);
+        return tmpfs_dir_entry(mount_base(mnt), node, &dir->node, leaf);
     }
-    if (dcache_parent_of(mount_base(mnt), node, &dir, leaf, VFS_NAME_MAX + 1) < 0) {
-        return -1;
+    return dcache_parent_of(mount_base(mnt), node, &dir->node, leaf, VFS_NAME_MAX + 1) < 0 ? -1 : 0;
+}
+
+int vfs_dir_entry(struct vfs_mount *mnt, const void *node, uint64_t *dir_ino, char *leaf)
+{
+    struct vfs_ref dir;
+    int rc = dir_entry(mnt, node, &dir, leaf);
+
+    if (rc == 0) {
+        rc = vfs_node_ino(mnt, dir.node, dir_ino) == 0 ? 0 : -1;
+        vfs_ref_put(&dir);
     }
-    rc = vfs_getattr(mnt, dir, &st);
-    cached_put(mnt, dir);
+    return rc;
+}
+
+/** The entry's changes are noted before the record is made, which is refused
+ * when one is under way or came between, since it might take the record for
+ * that of the entry it replaced. A change that begins later finds the record on
+ * its list, and one that ended before the note shows in the second look. */
+int vfs_dir_name(struct vfs_mount *mnt, const void *node, struct vfs_name **out)
+{
+    char leaf[VFS_NAME_MAX + 1];
+    struct walk_seen seen;
+    struct vfs_ref dir;
+    int noted, rc;
+
+    *out = NULL;
+    rc = dir_entry(mnt, node, &dir, leaf);
     if (rc != 0) {
-        return -1;
+        return rc;
     }
-    *dir_ino = st.ino;
-    return 0;
+    (void)walk_seen_begin(&seen, NULL);
+    noted = walk_cacheable(mount_base(mnt)) ? dcache_seen(&seen, mount_base(mnt), dir.node, leaf)
+                                            : walk_seen_others(&seen);
+    rc = noted ? vfs_name_capture_at(&dir, leaf, &seen, out) : -EAGAIN;
+    vfs_ref_put(&dir);
+    if (rc != 0 || !*out) {
+        return rc == -EAGAIN ? rc : -1;
+    }
+    rc = dir_entry(mnt, node, &dir, leaf);
+    if (rc == 0) {
+        rc = vfs_name_is(*out, &dir, leaf) ? 0 : -EAGAIN;
+        vfs_ref_put(&dir);
+    }
+    if (rc != 0) {
+        vfs_name_put(*out);
+        *out = NULL;
+    }
+    return rc;
 }
 
 /** Enter `mnt` and hold `node` on it for a cached walk, into `cur`, when the
@@ -6325,6 +6363,21 @@ int vfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
     return mnt->type->ops->getattr(mount_base(mnt), node, st);
 }
 
+int vfs_node_ino(struct vfs_mount *mnt, void *node, uint64_t *ino)
+{
+    struct vfs_stat st;
+    int rc;
+
+    if (mnt->type->ops->known_ino) {
+        return mnt->type->ops->known_ino(node, ino);
+    }
+    rc = vfs_getattr(mnt, node, &st);
+    if (rc == 0) {
+        *ino = st.ino;
+    }
+    return rc;
+}
+
 /* The attributes the wrappers read for inotify and for the inode flags.
  * Those inotify reports are read only while a watch exists
  * (`inotify_watches`). */
@@ -6919,6 +6972,9 @@ static int rmdir_change(struct vfs_mount *mnt, void *dir, const char *name)
     names_begin(mnt, 0, WALK_COUNTED);
     name_left(mnt, dir, name, NULL, rc == 0);
     dcache_forget_dir(mount_base(mnt), victim);
+    if (rc == 0) {
+        vfs_name_unlink(mnt, dir, name);
+    }
     name_end(mnt, dir, name);
     names_end(mnt, WALK_COUNTED);
     if (rc == 0 && watched) {
@@ -9189,6 +9245,7 @@ static const struct vfs_ops devfs_vops = {
     0, /* append */
     0, /* seek_extent */
     0, /* write_data */
+    0, /* known_ino */
 };
 
 static const struct vfs_ops procfs_vops = {
@@ -9262,6 +9319,7 @@ static const struct vfs_ops procfs_vops = {
     0, /* append */
     0, /* seek_extent */
     0, /* write_data */
+    0, /* known_ino */
 };
 
 static const struct vfs_ops sysfs_vops = {
@@ -9335,6 +9393,7 @@ static const struct vfs_ops sysfs_vops = {
     0, /* append */
     0, /* seek_extent */
     0, /* write_data */
+    0, /* known_ino */
 };
 
 /** The constructor of a synthetic mount: its root is a node of the directory

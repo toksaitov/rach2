@@ -13,10 +13,15 @@
  * the bytes a read returns, and poll shows when an event is queued. A second
  * watch of the same file changes the first and returns its descriptor, with
  * IN_MASK_CREATE it fails with EEXIST, a one-shot watch is removed after its
- * first event, and inotify_rm_watch queues IN_IGNORED. inotify_init made with
- * inline assembly leaves the caller's EBX, which i386 code keeps its global
- * offset table in, as it was, and on x86-64 its RDI, where inotify_init1 takes
- * its flags.
+ * first event, and inotify_rm_watch queues IN_IGNORED. What a program does
+ * through a descriptor is told to the directory its file is in at that moment,
+ * under the name the file has there: a file opened before the watch, renamed,
+ * moved to another directory or exchanged with another, one opened by the
+ * second of its two names, and a directory; and one whose name was removed
+ * under the name it had, but for what a watch with IN_EXCL_UNLINK leaves out.
+ * inotify_init made with inline assembly leaves the caller's EBX, which i386
+ * code keeps its global offset table in, as it was, and on x86-64 its RDI,
+ * where inotify_init1 takes its flags.
  *
  * The directory watched is /dev/shm/inotifymusl, or the one the argument
  * `dir=PATH` names, which must be on a tmpfs, as a native run gives it under
@@ -36,6 +41,7 @@
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include "../probe_args.h"
@@ -46,6 +52,13 @@ extern char **environ;
 /* On tmpfs, which has hard links, where the KRFFS root has none. */
 static const char *dir_path = "/dev/shm/inotifymusl";
 #define DIR_PATH dir_path
+
+/* The flag of renameat2 that swaps two names, which musl does not declare. */
+#define SWAP_NAMES 2
+
+/* What the directories of `opened` are watched for: what is done to a file
+ * through a descriptor. */
+#define DONE (IN_MODIFY | IN_ACCESS | IN_ATTRIB | IN_CLOSE)
 
 /**
  * The path of `name` in `DIR_PATH`, in one of four buffers used in turn, so
@@ -94,6 +107,15 @@ enum {
     ONESHOT_WATCH,
     POLL_READABLE,
     ONESHOT_EVENTS,
+    OPENED_WATCHES,
+    OPENED_EARLY,
+    OPENED_RENAMED,
+    OPENED_MOVED,
+    OPENED_EXCHANGED,
+    OPENED_SECOND_NAME,
+    OPENED_REMOVED,
+    OPENED_EXCL_UNLINK,
+    OPENED_DIRECTORY,
     CHECKS
 };
 
@@ -124,6 +146,15 @@ static const struct {
     {"oneshot-watch", "a one-shot watch"},
     {"poll-readable", "an instance with an event did not poll readable"},
     {"oneshot-events", "a one-shot watch"},
+    {"opened-watches", "two directories to watch"},
+    {"opened-early", "a file opened before the watch"},
+    {"opened-renamed", "a file renamed while it is open"},
+    {"opened-moved", "a file moved to another directory while it is open"},
+    {"opened-exchanged", "two open files that exchanged names"},
+    {"opened-second-name", "a file opened by the second of its names"},
+    {"opened-removed", "a file removed while it is open"},
+    {"opened-excl-unlink", "a file removed while it is open, under IN_EXCL_UNLINK"},
+    {"opened-directory", "a directory moved and removed while it is open"},
 };
 
 /** In the process that began the report, report every check before `check`
@@ -389,6 +420,144 @@ static int register_kept(void)
 }
 #endif
 
+/** Write a byte to the file open as `f`, read one and set its mode: 0, or -1
+ * with errno. */
+static int use(int f)
+{
+    char c;
+
+    return write(f, "x", 1) == 1 && pread(f, &c, 1, 0) == 1 ? fchmod(f, 0600) : -1;
+}
+
+/** Use the file open as `f`, and close it when `last`, and compare what that
+ * queues on the instance `fd` with the events of the watch `wd` under `name`,
+ * as the check `check`. Returns 0, or 1 once the failure is reported. */
+static int use_told(int fd, int f, int last, int wd, const char *name, int check)
+{
+    struct want w[4] = {
+        {0, IN_MODIFY, ""}, {0, IN_ACCESS, ""}, {0, IN_ATTRIB, ""}, {0, IN_CLOSE_WRITE, ""}};
+    int i;
+
+    for (i = 0; i < 4; i++) {
+        w[i].wd = wd;
+        w[i].name = name;
+    }
+    if (use(f) != 0 || (last && close(f) != 0)) {
+        return fail(check);
+    }
+    return expect(fd, w, last ? 4 : 3, check);
+}
+
+/** The checks of `opened` whose file is renamed, on the instance `fd`: the
+ * directories "p" and "q" become its watches 1 and 2, and the file is left open
+ * as `*f`, with the name "p/d". Returns 0, or 1 once the failure is
+ * reported. */
+static int opened_moves(int fd, int *f)
+{
+    int g;
+
+    if (mkdir(at("p"), 0755) != 0 || mkdir(at("q"), 0755) != 0 ||
+        (*f = open(at("p/a"), O_CREAT | O_RDWR, 0600)) < 0 ||
+        inotify_add_watch(fd, at("p"), DONE) != 1 || inotify_add_watch(fd, at("q"), DONE) != 2) {
+        return fail(OPENED_WATCHES);
+    }
+    if (use_told(fd, *f, 0, 1, "a", OPENED_EARLY)) {
+        return 1;
+    }
+    if (rename(at("p/a"), at("p/b")) != 0) {
+        return fail(OPENED_RENAMED);
+    }
+    if (use_told(fd, *f, 0, 1, "b", OPENED_RENAMED)) {
+        return 1;
+    }
+    if (rename(at("p/b"), at("q/c")) != 0) {
+        return fail(OPENED_MOVED);
+    }
+    if (use_told(fd, *f, 0, 2, "c", OPENED_MOVED)) {
+        return 1;
+    }
+    g = open(at("p/d"), O_CREAT | O_RDWR, 0600);
+    if (g < 0 ||
+        syscall(SYS_renameat2, AT_FDCWD, at("p/d"), AT_FDCWD, at("q/c"), SWAP_NAMES) != 0) {
+        return fail(OPENED_EXCHANGED);
+    }
+    return use_told(fd, *f, 0, 1, "d", OPENED_EXCHANGED) ||
+           use_told(fd, g, 1, 2, "c", OPENED_EXCHANGED);
+}
+
+/** The checks of `opened` whose names are removed, on the instance `fd`, with
+ * the file "p/d" open as `f`, which is closed. Returns 0, or 1 once the failure
+ * is reported. */
+static int opened_removals(int fd, int f)
+{
+    static const struct want excl[] = {{1, IN_ATTRIB, "a"}};
+    int g;
+
+    if (link(at("p/d"), at("q/e")) != 0 || (g = open(at("q/e"), O_RDWR)) < 0) {
+        return fail(OPENED_SECOND_NAME);
+    }
+    if (use_told(fd, g, 1, 2, "e", OPENED_SECOND_NAME)) {
+        return 1;
+    }
+    if (unlink(at("p/d")) != 0) {
+        return fail(OPENED_REMOVED);
+    }
+    if (use_told(fd, f, 1, 1, "d", OPENED_REMOVED)) {
+        return 1;
+    }
+    f = open(at("p/a"), O_CREAT | O_RDWR, 0600);
+    if (f < 0 || inotify_add_watch(fd, at("p"), DONE | IN_EXCL_UNLINK) != 1) {
+        return fail(OPENED_EXCL_UNLINK);
+    }
+    if (use_told(fd, f, 0, 1, "a", OPENED_EXCL_UNLINK)) {
+        return 1;
+    }
+    if (unlink(at("p/a")) != 0 || use(f) != 0 || close(f) != 0) {
+        return fail(OPENED_EXCL_UNLINK);
+    }
+    return expect(fd, excl, 1, OPENED_EXCL_UNLINK);
+}
+
+/** The check of `opened` of a directory, "p/s", on the instance `fd`. Returns
+ * 0, or 1 once the failure is reported. */
+static int opened_directory(int fd)
+{
+    static const struct want moved[] = {{2, IN_ATTRIB | IN_ISDIR, "t"},
+                                        {2, IN_CLOSE_NOWRITE | IN_ISDIR, "t"}};
+    int f;
+
+    if (mkdir(at("p/s"), 0755) != 0 || (f = open(at("p/s"), O_RDONLY | O_DIRECTORY)) < 0 ||
+        rename(at("p/s"), at("q/t")) != 0 || fchmod(f, 0700) != 0 || rmdir(at("q/t")) != 0 ||
+        close(f) != 0) {
+        return fail(OPENED_DIRECTORY);
+    }
+    return expect(fd, moved, 2, OPENED_DIRECTORY);
+}
+
+/** Check, on an instance of its own and with no other watch, what the watches
+ * of two directories hear of descriptors whose files have other names than when
+ * they were opened, and remove all it made. Returns 0, or 1 once the failure is
+ * reported. */
+static int opened(void)
+{
+    static const char *const files[] = {"p/a", "p/b", "p/d", "q/c", "q/e"};
+    static const char *const dirs[] = {"p/s", "q/t", "p", "q"};
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    unsigned int i;
+    int f, rc;
+
+    rc = fd < 0 ? fail(OPENED_WATCHES)
+                : opened_moves(fd, &f) || opened_removals(fd, f) || opened_directory(fd);
+    for (i = 0; i < sizeof files / sizeof files[0]; i++) {
+        unlink(at(files[i]));
+    }
+    for (i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
+        rmdir(at(dirs[i]));
+    }
+    close(fd);
+    return rc;
+}
+
 int main(int argc, char **argv)
 {
     int fd, wd;
@@ -408,6 +577,9 @@ int main(int argc, char **argv)
     unlink(at("e"));
     unlink(at("f"));
     unlink(at("g"));
+    if (opened()) {
+        return 1;
+    }
     rmdir(DIR_PATH);
     report_at(CHECKS, NULL);
     printf("INOTIFYMUSL OK\n");

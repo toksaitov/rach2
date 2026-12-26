@@ -2,7 +2,8 @@
  * Check FUSE's writeback cache from process 1 (check.c): writes kept in pages
  * and written back by fsync, close, syncfs, the dirty limit and reclaim, a
  * failed write-back reported once, also to an open that comes after the close
- * of a file that lost one of two names, and before direct I/O, a write past
+ * of a file that lost one of two names, and before direct I/O, the locks of two
+ * files of one inode number, what a statx asks the daemon, a write past
  * the last page the cache can name, times sent again after a failure, signals
  * during a write-back, a truncation of dirty pages, and the daemon's death
  * with a page dirty. The daemon is a child that counts what reaches it in
@@ -17,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -31,6 +33,8 @@
 #define WPLACE  "/w"  /* the mount of the writeback cache */
 #define WBIND   "/wb" /* a bind of it */
 #define W_START 8192u /* the bytes "w" has at the daemon at first */
+
+#define MOUNT_ROOT 0x2000u /* STATX_ATTR_MOUNT_ROOT, which musl does not declare */
 
 static int wdev = -1;
 
@@ -423,6 +427,66 @@ static void check_errors(void)
     sh->wb_ino = 0;
     require(close(other) == 0 && close(big) == 0, "close reports it once");
     dprintf(1, "fuse io: a failed write-back reported once passed\n");
+}
+
+/** Two files the daemon gives one inode number are locked apart, by flock and
+ * by fcntl, while two descriptions of one file share its locks. */
+static void check_one_number(void)
+{
+    struct flock lock;
+    struct stat st, other;
+    int w, again, big;
+
+    memset(&lock, 0, sizeof(lock));
+    lock.l_type = F_WRLCK;
+    lock.l_whence = SEEK_SET;
+    sh->wb_ino = 77;
+    w = open(WPLACE "/w", O_RDWR);
+    again = open(WPLACE "/w", O_RDWR);
+    big = open(WPLACE "/big", O_RDWR);
+    require(w >= 0 && again >= 0 && big >= 0, "open two files of one number");
+    require(fstat(w, &st) == 0 && fstat(big, &other) == 0 && st.st_ino == 77 && other.st_ino == 77,
+            "each has the number");
+    require(flock(w, LOCK_EX) == 0, "flock of the first");
+    require(flock(big, LOCK_EX | LOCK_NB) == 0, "flock of the second");
+    require(flock(again, LOCK_EX | LOCK_NB) == -1 && errno == EWOULDBLOCK,
+            "flock of the first by another description");
+    require(fcntl(w, F_OFD_SETLK, &lock) == 0, "a record lock of the first");
+    require(fcntl(big, F_OFD_SETLK, &lock) == 0, "a record lock of the second");
+    require(fcntl(again, F_OFD_SETLK, &lock) == -1 && errno == EAGAIN,
+            "a record lock of the first by another description");
+    sh->wb_ino = 0;
+    require(close(w) == 0 && close(again) == 0 && close(big) == 0, "close the two files");
+    dprintf(1, "fuse io: locks of two files of one inode number passed\n");
+}
+
+/** Require a statx of `path` below `fd` to send the daemon `asks` GETATTRs and
+ * to say whether the file is its mount's root as `root` does. */
+static void statx_asks(int fd, const char *path, uint32_t asks, int root, const char *what)
+{
+    uint32_t before = sh->ops[FUSE_GETATTR];
+    struct statx st;
+
+    require(statx(fd, path, AT_EMPTY_PATH, STATX_BASIC_STATS, &st) == 0 &&
+                !(st.stx_attributes & MOUNT_ROOT) == !root,
+            what);
+    require(sh->ops[FUSE_GETATTR] == before + asks, what);
+}
+
+/** A statx asks the daemon for the attributes of the file once, and for none to
+ * learn whether it is the mount's root. The daemon's attributes stand for no
+ * time, so a walk to "w" also asks for those of the directory it searches. */
+static void check_statx(void)
+{
+    int w = open(WPLACE "/w", O_RDONLY), dir = open(WPLACE, O_RDONLY | O_DIRECTORY);
+
+    require(w >= 0 && dir >= 0, "open w and the root");
+    statx_asks(w, "", 1, 0, "statx of an open file");
+    statx_asks(dir, "", 1, 1, "statx of the open root");
+    statx_asks(AT_FDCWD, WPLACE "/w", 2, 0, "statx of a path");
+    statx_asks(AT_FDCWD, WPLACE, 1, 1, "statx of the root's path");
+    require(close(w) == 0 && close(dir) == 0, "close w and the root");
+    dprintf(1, "fuse io: a statx that asks once passed\n");
 }
 
 /** Wait until the daemon has taken every request queued before now. */
@@ -891,6 +955,8 @@ void check_writeback(void)
     close(wdev);
     check_kept();
     check_errors();
+    check_one_number();
+    check_statx();
     check_two_names();
     check_far();
     check_direct();

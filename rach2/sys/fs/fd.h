@@ -242,7 +242,7 @@ struct open_file {
     void *fhandle;
     /* With `vmnt`, the inode number the file had when it was opened: the key
      * a FIFO's pipe is found by, and the file's locks, on a type other than
-     * KRFFS, FAT32 and exFAT, which find both by `vnode` instead. */
+     * KRFFS, FAT32, exFAT and FUSE's, which find both by `vnode` instead. */
     uint64_t ino;
     /* The description lock: read, write, lseek, getdents64 and ftruncate
      * hold the description for the length of the operation, so a sharer
@@ -289,14 +289,13 @@ struct open_file {
      * to `unpin`; NULL for every other description. */
     void *pin;
     /* What inotify reports of the description (`io/inotify.h`): the
-     * OFD_WATCH_* bits an open sets, and, for an open made while a watch
-     * existed, the inode number of the directory the file was opened in
-     * and its name there, from the heap, so that the directory's watches
-     * hear of its reads, writes and close. The last unref reports the close
-     * and frees the name. */
+     * OFD_WATCH_* bits an open sets, and the record of the entry of a
+     * directory or of a device in /dev, which have no `name`, so that the
+     * watches of the directory it is in now hear of what is done through it.
+     * The open makes the record while a watch is on the file system, and the
+     * last unref, which reports the close, puts it. */
     uint32_t watch_flags;
-    uint64_t parent_ino;
-    char *leaf;
+    struct vfs_name *place;
     /* For a description of a terminal, the console or a pty's slave, the
      * terminal's count of vhangups when it was opened; a later vhangup
      * leaves it hung up (`tty_desc_hung`), unless `tty_console`. */

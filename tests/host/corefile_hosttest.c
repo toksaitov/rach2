@@ -630,17 +630,23 @@ void vfs_cached_release(struct vfs_ref *ref)
     ref->node = NULL;
 }
 
+/** No program serves the model's file system. */
+int vfs_served(const struct vfs_mount *mnt)
+{
+    (void)mnt;
+    return 0;
+}
+
 /** No name cache has the core file. */
-int vfs_dir_entry(struct vfs_mount *mnt, const void *node, uint64_t *dir_ino, char *leaf)
+int vfs_dir_name(struct vfs_mount *mnt, const void *node, struct vfs_name **out)
 {
     (void)mnt;
     (void)node;
-    (void)dir_ino;
-    (void)leaf;
+    *out = NULL;
     return -1;
 }
 
-/** See `vfs_dir_entry`. */
+/** See `vfs_dir_name`. */
 struct vfs_mount *inotify_desc_file(const struct open_file *ofd, uint64_t *ino)
 {
     (void)ofd;
@@ -2058,6 +2064,13 @@ int inotify_watches;
 
 /** No row's description is watched. */
 void inotify_desc(struct open_file *ofd, uint32_t mask)
+{
+    (void)ofd;
+    (void)mask;
+}
+
+/** No row's description is watched. */
+void inotify_desc_dir(struct open_file *ofd, uint32_t mask)
 {
     (void)ofd;
     (void)mask;

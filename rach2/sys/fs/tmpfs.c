@@ -2074,7 +2074,7 @@ static int tmpfs_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap
     return 0;
 }
 
-int tmpfs_dir_entry(struct vfs_mount *mnt, const void *node, uint64_t *dir_ino, char *leaf)
+int tmpfs_dir_entry(struct vfs_mount *mnt, const void *node, void **dir, char *leaf)
 {
     struct tmpfs_mount *tm = (struct tmpfs_mount *)mnt->priv;
     const struct tmpfs_node *n = (const struct tmpfs_node *)node;
@@ -2082,7 +2082,8 @@ int tmpfs_dir_entry(struct vfs_mount *mnt, const void *node, uint64_t *dir_ino, 
     int rc = n->self ? 0 : 1;
 
     if (rc == 0) {
-        *dir_ino = n->parent->ino;
+        (void)node_ref(n->parent, 1);
+        *dir = n->parent;
         k_memcpy(leaf, n->self->name, k_strlen(n->self->name) + 1u);
     }
     spin_unlock_irqrestore(&tm->walk, flags);
@@ -3001,6 +3002,7 @@ static const struct vfs_ops tmpfs_ops = {
     0, /* append */
     tmpfs_seek_extent,
     0, /* write_data */
+    0, /* known_ino */
 };
 
 const struct vfs_type vfs_tmpfs_type = {"tmpfs", tmpfs_mount,    &tmpfs_ops,   1, 0, 1,

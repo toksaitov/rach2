@@ -4180,6 +4180,7 @@ static const struct vfs_ops vfat_ops = {
     0, /* append */
     0, /* seek_extent */
     fat_write_data,
+    0, /* known_ino */
 };
 
 const struct vfs_type vfs_vfat_type = {"vfat", fat_mount, &vfat_ops,         0, VFS_NAMES_ASKED,

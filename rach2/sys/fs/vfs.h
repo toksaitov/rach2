@@ -631,6 +631,11 @@ struct vfs_ops {
      * it back. 0, or -errno. NULL for a type with no such step, whose
      * `fdatasync` or `fsync` then does more. */
     int (*write_data)(struct vfs_mount *mnt, void *handle);
+    /* The inode number `node` has, from memory, into `*ino`, for a type whose
+     * `getattr` may ask a program that serves the mount: the one it gave last.
+     * 0, or -1 before it gave one. Takes no lock and does not sleep. NULL for
+     * any other type (`vfs_node_ino`). */
+    int (*known_ino)(const void *node, uint64_t *ino);
 };
 
 /* `lookup_name`'s answer for a node whose name the name cache may not keep. */
@@ -2676,6 +2681,12 @@ int vfs_write_syncs(const struct vfs_mount *mnt, void *handle);
  * device has gone, -EIO for any node but the mount's root, which the type
  * holds in memory. May sleep. */
 int vfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st);
+
+/** The inode number of `node` of `mnt`, which the caller holds, into `*ino`:
+ * `getattr`'s, but with no request to a program that serves the mount, whose
+ * last word for it is the answer (`known_ino`). 0, or a negative number for one
+ * that is not known. May sleep. */
+int vfs_node_ino(struct vfs_mount *mnt, void *node, uint64_t *ino);
 /** The type's setattr of the fields `what` gives: 0, -EBUSY for a size change
  * of a file that backs a loop device, whose length is the device's, -EROFS for
  * a type without `setattr`, -EPERM for a change other than of the flags to an
@@ -2862,6 +2873,12 @@ int vfs_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t cap);
  * that keeps none there among others. May sleep.
  */
 int vfs_dir_entry(struct vfs_mount *mnt, const void *node, uint64_t *dir_ino, char *leaf);
+
+/** A record (name.h) of the entry `vfs_dir_entry` finds, into `*out`: 0; what
+ * that answers; -EAGAIN beside a change of the entry, of which the record might
+ * not be told as it should; or -1 without memory. NULL in `*out` but for 0. May
+ * sleep. */
+int vfs_dir_name(struct vfs_mount *mnt, const void *node, struct vfs_name **out);
 
 /**
  * The path of the caller's root from the root of the mount table, into `out` of

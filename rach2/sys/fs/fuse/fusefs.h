@@ -258,6 +258,11 @@ int fuse_put_unless_last(struct vfs_mount *mnt, void *node);
  * vfs_ops). The type never changes, and is right before the first answer. */
 void fuse_walk_attrs(void *node, struct vfs_stat *st);
 
+/** The inode number the daemon last gave for `node`, into `*ino`, without the
+ * lock and without a request (`known_ino` of vfs_ops): 0, or -1 before the
+ * first answer. */
+int fuse_known_ino(const void *node, uint64_t *ino);
+
 /**
  * Turn an entry the daemon gave, of LOOKUP, a creation or READDIRPLUS, for
  * `name` in `dir`, into one live node held in `*node`, with one lookup

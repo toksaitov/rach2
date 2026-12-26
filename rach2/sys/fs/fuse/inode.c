@@ -637,7 +637,7 @@ static int import_attr(struct fuse_node *n, const struct fuse_attr *attr, struct
 }
 
 /** Put `fresh` in the node, for readers without the lock whole in its mode and
- * owner (`fuse_walk_attrs`). */
+ * owner (`fuse_walk_attrs`) and in its number (`fuse_known_ino`). */
 static void attr_store(struct fuse_node *n, const struct vfs_stat *fresh)
 {
     n->attr_seq++;
@@ -663,6 +663,24 @@ void fuse_walk_attrs(void *node, struct vfs_stat *st)
     } while ((seq & 1u) || seq != n->attr_seq);
     st->flags = 0;
     st->flags_known = 0;
+}
+
+int fuse_known_ino(const void *node, uint64_t *ino)
+{
+    const struct fuse_node *n = node;
+    const volatile struct vfs_stat *attr = &n->attr;
+    uint32_t seq;
+
+    if (!*(const volatile int *)&n->attr_known) {
+        return -1;
+    }
+    do {
+        seq = n->attr_seq;
+        k_barrier();
+        *ino = attr->ino;
+        k_barrier();
+    } while ((seq & 1u) || seq != n->attr_seq);
+    return 0;
 }
 
 int fuse_attr_take(struct fuse_node *n, const struct fuse_attr *attr, uint64_t sec, uint32_t nsec,

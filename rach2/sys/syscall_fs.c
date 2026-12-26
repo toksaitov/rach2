@@ -166,13 +166,14 @@ struct fd_kept {
  * socket bound to it, is found by the file's node, on a type whose inode number
  * does not stay with the file, but which has one record per file while it is
  * held: KRFFS, the boot root or a mounted volume, where the number is the
- * file's place or made from its name, and FAT32 and exFAT, where it is the
- * file's directory entry.
+ * file's place or made from its name, FAT32 and exFAT, where it is the file's
+ * directory entry, and FUSE's, where the program that serves the mount may give
+ * a new file the number of a removed one that is still open.
  */
 static int mnt_files_by_node(const struct vfs_mount *mnt)
 {
     return mnt->type == &vfs_krffs_type || mnt->type == &vfs_krffs_volume_type ||
-           mnt->type == &vfs_vfat_type || mnt->type == &vfs_exfat_type;
+           mnt->type == &vfs_vfat_type || mnt->type == &vfs_exfat_type || vfs_served(mnt);
 }
 
 /**
@@ -182,13 +183,14 @@ static int mnt_files_by_node(const struct vfs_mount *mnt)
  * socket, a device or a terminal, with no mount, so that two opens of one
  * object share their locks as two opens of a file do.
  *
- * A file of KRFFS, FAT32 or exFAT is named by its node, which is the file
+ * A file of KRFFS, FAT32, exFAT or FUSE is named by its node, which is the file
  * itself while a description has it. Its inode number would not do: the KRFFS
  * root numbers a file by its directory and the hash of its name, which a rename
  * changes and two names can share, a KRFFS volume by the node's offset, which a
- * move changes, and FAT32 and exFAT by the file's directory entry, which a
- * rename changes. A file of another type is named by the inode number its
- * description recorded at the open, which stays with the file.
+ * move changes, FAT32 and exFAT by the file's directory entry, which a rename
+ * changes, and a FUSE server as it likes. A file of another type is named by
+ * the inode number its description recorded at the open, which stays with the
+ * file.
  */
 static void fd_lock_key(const fd_entry_t *e, struct lock_key *key)
 {
@@ -574,9 +576,8 @@ static int write_kill_setid(struct open_file *ofd);
 static void attr_told_desc(struct open_file *ofd, uint32_t mask);
 
 /** Report the events `mask` of the description `ofd` to inotify, only when a
- * watch may want one of them (`inotify_desc_wanted`), under inotify's own lock:
- * a file's number and directory the description has, and a device's node is
- * asked for its own (`vfs_getattr`). */
+ * watch may want one of them (`inotify_desc_wanted`). The caller holds no lock
+ * of the file. May sleep. */
 static void desc_told(struct open_file *ofd, uint32_t mask)
 {
     if (inotify_desc_wanted(ofd, mask)) {
@@ -6579,74 +6580,77 @@ static int entry_is(const struct vfs_ref *parent, const char *leaf, const char *
 /**
  * Find, for inotify, the directory the path `name` is in and its last
  * component, when that component names the file `ino` of `mnt`: copy the
- * component to `leaf`, of VFS_NAME_MAX + 1 bytes, and the directory's inode
- * number to `*dir_ino`, and return 0; -1 otherwise. A name whose last
- * component is a link the call followed finds nothing, where Linux would
+ * component to `leaf`, of VFS_NAME_MAX + 1 bytes, and return 0 with the
+ * directory in `*parent` for the caller to release; -1 otherwise. A name whose
+ * last component is a link the call followed finds nothing, where Linux would
  * report to the target's directory.
  */
+static int named_dir(const char *name, const struct vfs_mount *mnt, uint64_t ino, char *leaf,
+                     struct vfs_ref *parent)
+{
+    if (vfs_resolve(0, name, VFS_WALK_PARENT, parent, leaf, VFS_NAME_MAX + 1) != 0) {
+        return -1;
+    }
+    if (parent->mnt == mnt && leaf[0] != '\0' && !leaf_is_dot(leaf) &&
+        entry_is(parent, leaf, name, ino)) {
+        return 0;
+    }
+    vfs_ref_release(parent);
+    return -1;
+}
+
+/** `named_dir` with the directory's inode number, into `*dir_ino`, in place of
+ * the directory. */
 static int named_parent(const char *name, const struct vfs_mount *mnt, uint64_t ino, char *leaf,
                         uint64_t *dir_ino)
 {
     struct vfs_ref parent;
-    struct vfs_stat dir;
-    int rc = -1;
+    int rc = named_dir(name, mnt, ino, leaf, &parent);
 
-    if (vfs_resolve(0, name, VFS_WALK_PARENT, &parent, leaf, VFS_NAME_MAX + 1) != 0) {
-        return -1;
+    if (rc == 0) {
+        rc = vfs_node_ino(parent.mnt, parent.node, dir_ino) == 0 ? 0 : -1;
+        vfs_ref_release(&parent);
     }
-    if (parent.mnt == mnt && leaf[0] != '\0' && !leaf_is_dot(leaf) &&
-        vfs_getattr(parent.mnt, parent.node, &dir) == 0 && entry_is(&parent, leaf, name, ino)) {
-        *dir_ino = dir.ino;
-        rc = 0;
-    }
-    vfs_ref_release(&parent);
     return rc;
 }
 
 /**
- * Record in `ofd`, for inotify, the directory the file opened is in and its
- * name there: those of the entry the open's walk recorded (`vfs_name_entry`),
- * so that a file opened through a symbolic link reports to the directory it is
- * in, as Linux's dentry has its parent; a directory's from the name cache or
- * its tmpfs (`vfs_dir_entry`), whatever name it was opened by; or for any other
- * description those of the open's `name`, or with NULL those of the path the
- * description has recorded, when they are the file opened (`named_parent`). The
- * name is stored last, since a descriptor already published may be used by
- * another thread, whose report reads it with no lock (`desc_told`,
- * `attr_told_desc`).
+ * Record in `ofd`, for inotify, the entry of the file opened where its walk
+ * kept none (`ofd->name`): a directory's as the name cache or its tmpfs has it,
+ * whatever name it was opened by (`vfs_dir_name`), and a device's, or a
+ * directory's that the cache does not have, by the open's `name`, or with NULL
+ * the path the description has recorded, when that names the file opened
+ * (`named_dir`). The record follows the entry's renames, as Linux's dentry
+ * does. A directory being renamed gets none, and is looked for at each event
+ * (`inotify_desc_dir`). The record is stored whole, since a descriptor already
+ * published may be used by another thread, whose report reads it with no lock.
  */
-static void open_record_parent(struct open_file *ofd, const char *name)
+static void open_record_place(struct open_file *ofd, const char *name)
 {
-    char *page = NULL, *copy;
+    struct vfs_name *place = NULL;
+    char *page = NULL;
     char leaf[VFS_NAME_MAX + 1];
+    struct vfs_ref parent;
     struct vfs_mount *mnt;
-    uint64_t dir_ino = 0, ino;
-    uint32_t len;
-    int rc;
+    uint64_t ino;
 
+    if (ofd->name) {
+        return;
+    }
     mnt = inotify_desc_file(ofd, &ino);
     if (!mnt) {
         return;
     }
-    rc = ofd->name                            ? vfs_name_entry(ofd->name, mnt, &dir_ino, leaf)
-         : (ofd->watch_flags & OFD_WATCH_DIR) ? vfs_dir_entry(mnt, ofd->vnode, &dir_ino, leaf)
-                                              : -1;
-    if (rc < 0 && !ofd->name) {
+    if (!(ofd->watch_flags & OFD_WATCH_DIR) || vfs_dir_name(mnt, ofd->vnode, &place) == -1) {
         name = name ? name : opened_name(ofd, &page);
-        rc = named_parent(name, mnt, ino, leaf, &dir_ino);
+        if (named_dir(name, mnt, ino, leaf, &parent) == 0) {
+            (void)vfs_name_capture(&parent, leaf, &place);
+            vfs_ref_release(&parent);
+        }
         path_buf_put(page);
     }
-    if (rc != 0) {
-        return;
-    }
-    len = (uint32_t)k_strlen(leaf);
-    copy = kmalloc(len + 1);
-    if (copy) {
-        k_memcpy(copy, leaf, len + 1);
-        ofd->parent_ino = dir_ino;
-        k_barrier();
-        ofd->leaf = copy;
-    }
+    k_barrier();
+    ofd->place = place;
 }
 
 /**
@@ -6682,18 +6686,13 @@ static void attr_told(const char *name, struct vfs_mount *mnt, void *node, uint3
 }
 
 /**
- * `attr_told` for a change made through the description `ofd`: its
- * directory's watches hear of it when its open recorded the directory and
- * name (`open_record_parent`). Takes inotify's lock alone.
+ * `attr_told` for a change made through the description `ofd`: the watches of
+ * the directory its file is in now hear of it (`inotify_desc_dir`).
  */
 static void attr_told_desc(struct open_file *ofd, uint32_t mask)
 {
-    if (!inotify_watches || mask == 0 || !ofd || !ofd->vmnt) {
-        return;
-    }
-    if (ofd->leaf) {
-        inotify_child(ofd->vmnt, ofd->parent_ino, ofd->leaf,
-                      mask | ((ofd->watch_flags & OFD_WATCH_DIR) ? IN_ISDIR : 0u), 0);
+    if (ofd && mask != 0) {
+        inotify_desc_dir(ofd, mask);
     }
 }
 
@@ -6825,7 +6824,7 @@ static void open_done_device(const fd_entry_t *e, const char *name)
     }
     ofd->watch_flags = OFD_WATCH_OPEN | ((e->flags & FD_FLAG_WRITE) ? OFD_WATCH_WRITE : 0u);
     if (inotify_mount_watched(ofd->dev_mnt ? ofd->dev_mnt : ofd->synth_mnt)) {
-        open_record_parent(ofd, name);
+        open_record_place(ofd, name);
         inotify_desc(ofd, IN_OPEN);
     }
 }
@@ -6837,9 +6836,9 @@ static void open_done_device(const fd_entry_t *e, const char *name)
  * a file the open did not create.
  *
  * The description records whether it was opened for writing, which its
- * close reports, and, while a watch exists, its directory and name
- * (`open_record_parent`), so that the directory's watches hear of what is
- * done through it.
+ * close reports, and, while a watch exists, the entry of a directory
+ * (`open_record_place`), so that the watches of the directory it is in hear of
+ * what is done through it.
  */
 static void open_done(int fd, const char *name, int flags)
 {
@@ -6864,7 +6863,7 @@ static void open_done(int fd, const char *name, int flags)
     if (!inotify_mount_watched(ofd->vmnt)) {
         return;
     }
-    open_record_parent(ofd, name);
+    open_record_place(ofd, name);
     if (truncated) {
         inotify_desc(ofd, IN_MODIFY);
     }
@@ -6926,8 +6925,8 @@ static int32_t open_make_unlocked(struct vfs_ref *ref, struct vfs_name *entry, i
  * `name` and `flags`. For O_TRUNC the file is cut first, by the stamp of the
  * walk that noted `seen`, NULL for a file the open made, which has nothing to
  * cut (`open_truncate`). What `open_done` does for such an open, the
- * description's watch flags, its directory while a watch is on the file's file
- * system (`open_record_parent`) and inotify's reports of the cut and of the
+ * description's watch flags, a directory's entry while a watch is on its file
+ * system (`open_record_place`) and inotify's reports of the cut and of the
  * open (`desc_told`), is done before the entry is published, as Linux's
  * `vfs_open` reports the open before `fd_install` (fs/open.c): once published,
  * another thread may close the descriptor and open another file in its slot.
@@ -6955,7 +6954,7 @@ static int32_t open_install_unlocked(int fd, const char *name, int flags, struct
     e->ofd->watch_flags = OFD_WATCH_OPEN | ((e->flags & FD_FLAG_WRITE) ? OFD_WATCH_WRITE : 0u) |
                           (e->type == FD_TYPE_DIR ? OFD_WATCH_DIR : 0u);
     if (inotify_mount_watched(e->ofd->vmnt)) {
-        open_record_parent(e->ofd, name);
+        open_record_place(e->ofd, name);
         if (cut) {
             desc_told(e->ofd, IN_MODIFY);
         }
@@ -14778,24 +14777,16 @@ static int32_t stat_at_text(int dirfd, const char *raw, int flags, struct kstat 
     return rc;
 }
 
-/** Whether the inode `ino` of the mount `m`, which the caller holds, is the
- * mount's root, which stays the same while the mount lasts. */
-static int mount_root_is(struct vfs_mount *m, uint64_t ino)
-{
-    struct vfs_stat st;
-
-    k_memset(&st, 0, sizeof(st));
-    return vfs_getattr(m, m->root, &st) == 0 && st.ino == ino;
-}
-
 /**
  * The first try of `stat_at_text`: a descriptor with AT_EMPTY_PATH, or a path a
  * cached walk finishes (`vfs_resolve_cached`), absolute or relative to the
  * working or a descriptor's directory (`walk_text_begin`), as Linux's
  * `vfs_statx` walks a path under RCU first (fs/namei.c:2651-2653). `*root`,
  * unless `root` is NULL, takes whether the file is the root of its mount, as
- * `stat_mount_root` gives it: a node of /proc, /sys or /dev is judged by its
- * class (`vfs_synth_is_root`), and a description of one that keeps no node is
+ * `stat_mount_root` gives it: a node of a mounted type is the root when it is
+ * the mount's, as Linux's `path_mounted` compares the dentries, with nothing
+ * asked of the type; a node of /proc, /sys or /dev is judged by its class
+ * (`vfs_synth_is_root`); and a description of one that keeps no node is
  * left to `stat_mount_root`. 0, a negative errno, or CALL_LOCKED with nothing
  * done but `*kst` written, for `stat_at_text`.
  */
@@ -14817,7 +14808,7 @@ static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct ks
             return rc;
         }
         if (file_attrs_mount(entry)) {
-            *root = mount_root_is(entry->ofd->vmnt, kst->st_ino);
+            *root = entry->ofd->vnode == entry->ofd->vmnt->root;
         } else if (kst->st_mnt_id == 0) {
             *root = 0;
         } else if (entry->ofd && entry->ofd->synth_mnt) {
@@ -14856,7 +14847,7 @@ static int32_t stat_cached_path(struct unlocked_path *up, int dir, int follow, s
     if (rc == 0 && root) {
         *root = by_id ? stat_mount_root(kst)
                 : vp  ? vfs_synth_is_root(ref.mnt, ref.node)
-                      : mount_root_is(ref.mnt, kst->st_ino);
+                      : ref.node == ref.mnt->root;
     }
     vfs_cached_release(&ref);
     if (rc == 0 && dir && (kst->st_mode & S_IFMT) != S_IFDIR) {
@@ -15033,7 +15024,8 @@ static struct vfs_mount *mount_entered(uint32_t id)
 }
 
 /** Whether the file of the attributes `st` is the root of the mount it is
- * on, by its inode number, which no other node of the mount has. The mount is
+ * on, by its inode number, which no other node of the mount has. A program that
+ * serves the mount is not asked for its root's (`vfs_node_ino`). The mount is
  * the one of its number now: no more than a flag is wrong when it was unmounted
  * since the attributes were read and another has the number. */
 static int stat_mount_root(const struct kstat *st)
@@ -15041,14 +15033,19 @@ static int stat_mount_root(const struct kstat *st)
     struct vfs_mount *m = mount_entered((uint32_t)st->st_mnt_id);
     struct kstat root;
     struct vfs_ref ref;
+    uint64_t ino;
     int is = 0;
 
     if (m) {
         ref.mnt = m;
         ref.node = m->root;
         vfs_ref_hold(&ref);
-        k_memset(&root, 0, sizeof(root));
-        is = ref_stat(&ref, 0, &root) == 0 && root.st_ino == st->st_ino;
+        if (vfs_synth_vpath(m, ref.node)) {
+            k_memset(&root, 0, sizeof(root));
+            is = ref_stat(&ref, 0, &root) == 0 && root.st_ino == st->st_ino;
+        } else {
+            is = vfs_node_ino(m, ref.node, &ino) == 0 && ino == st->st_ino;
+        }
         vfs_ref_release(&ref);
     }
     return is;

@@ -376,4 +376,5 @@ void fuse_ops_fill(struct vfs_ops *ops)
     ops->statfs = op_statfs;
     ops->sync = op_sync;
     ops->xattr = op_xattr;
+    ops->known_ino = fuse_known_ino;
 }

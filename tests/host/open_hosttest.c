@@ -1693,6 +1693,13 @@ void inotify_desc(struct open_file *ofd, uint32_t mask)
     (void)mask;
 }
 
+/** Report no event: nothing is watched. */
+void inotify_desc_dir(struct open_file *ofd, uint32_t mask)
+{
+    (void)ofd;
+    (void)mask;
+}
+
 /** No open is a watched file's, so none records its directory. */
 struct vfs_mount *inotify_desc_file(const struct open_file *ofd, uint64_t *ino)
 {

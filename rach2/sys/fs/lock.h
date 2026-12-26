@@ -25,11 +25,12 @@
 #include "fd.h"
 
 /* The file a lock is on: its mount and a number that names the file while a
- * description of it is open. A file of KRFFS, FAT32 or exFAT has its node; any
- * other file has its inode number at the open. A descriptor that is not open on
- * a file of a mounted type has the object it is open on in `ino` and no mount.
- * `shown` is the inode number /proc/locks gives, the one the description
- * recorded at the open, or 0 for no file; it takes no part in matching keys. */
+ * description of it is open. A file of KRFFS, FAT32, exFAT or FUSE has its
+ * node; any other file has its inode number at the open. A descriptor that is
+ * not open on a file of a mounted type has the object it is open on in `ino`
+ * and no mount. `shown` is the inode number /proc/locks gives, the one the
+ * description recorded at the open, or 0 for no file; it takes no part in
+ * matching keys. */
 struct lock_key {
     const void *mnt;
     uint64_t ino;
