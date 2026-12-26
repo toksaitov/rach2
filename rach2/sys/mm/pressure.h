@@ -74,7 +74,7 @@
 #define OOM_NO_PROGRESS 1 /* "no progress": reclaims gave nothing (`mem_balance`) */
 #define OOM_EXHAUSTED   2 /* "out of memory": a fault found no frame left */
 #define OOM_MEMORY_MAX  3 /* "memory.max": a group's limit (`mem_charge_ops`) */
-#define OOM_SWAP        4 /* "swap": swap nearly full, memory short (`mem_watch_low`) */
+#define OOM_SWAP        4 /* "swap": swap and memory nearly full (pressure.c) */
 #define OOM_REASONS     5
 
 struct process;
@@ -152,6 +152,19 @@ size_t mem_wmark_min(void);
 size_t mem_wmark_low(void);
 size_t mem_wmark_high(void);
 
+/**
+ * The frames programs can still have without swap, /proc/meminfo's
+ * MemAvailable: the free ones and those of the buffer cache, of the page caches
+ * and of the heap's freed runs, all of which reclaim gives back, as Linux's
+ * si_mem_available adds its reclaimable kernel memory, less the high watermark,
+ * the reserve among it, which no program is given, as Linux takes off
+ * `totalreserve_pages`; never below 0. Linux keeps back up to half of the
+ * caches as well, for the working set they hold, which here would move the
+ * figure as frames pass between the free count and the caches, and the leak
+ * probes judge it across such moves. Any context.
+ */
+size_t mem_available(void);
+
 /* The free count below which a frame taken calls `mem_watch_low`: 0 while the
  * watch looks at every tick already, and nothing need call it. */
 extern volatile uint32_t mem_watch_below;
@@ -168,16 +181,15 @@ extern volatile uint32_t mem_watch_below;
  *
  * It wakes kswapd if the free count is below the low watermark, for an
  * allocation that passed no `mem_short`, and judges the rule of a sustained
- * stall, as systemd-oomd judges a unit's memory pressure with Fedora's limit of
- * 50% for 20 s: once memory's full pressure over ten seconds, kswapd's own
- * reclaim left out (`psi_mem_full_avg10`), has stood at 50% or more for 20 s,
- * with the free count under the low watermark, or under the high one while
- * kswapd reclaims, and the working set thrown out within every 10 s of them, a
- * page of it read back (workingset_activate_anon and _file, `lru_counts`) or a
- * second under the min watermark with nothing sent to swap, and over the 20 s
- * read back at a 256th of memory at least or left with such a second within
- * every 10 s, a victim is due, and kswapd or the next caller of `mem_balance`
- * ends it.
+ * stall, as systemd-oomd judges each unit by its own memory pressure with
+ * Fedora's limit of 50% for 20 s: once a unit's full pressure over ten seconds
+ * (`psi_units_judge`) has stood at 50% or more for 20 s, with the free count
+ * under the low watermark, or under the high one while kswapd reclaims, and the
+ * working set thrown out within every 10 s of them, a page of it read back
+ * (workingset_activate_anon and _file, `lru_counts`) or a second under the min
+ * watermark with nothing sent to swap, and over the 20 s read back at a 256th
+ * of memory at least or left with such a second within every 10 s, a victim in
+ * that unit is due, and kswapd or the next caller of `mem_balance` ends it.
  */
 void mem_watch_low(void);
 
