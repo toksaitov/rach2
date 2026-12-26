@@ -876,6 +876,7 @@ const struct vfs_ops debugfs_vops = {
     0, /* removal_takes */
     0, /* append */
     0, /* seek_extent */
+    0, /* write_data */
 };
 
 struct dfs_options {

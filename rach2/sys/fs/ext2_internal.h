@@ -1434,6 +1434,7 @@ void ext2_node_share_group(struct ext2_mount *em, struct ext2_node *n, uint32_t 
 int ext2_node_write_marked(struct ext2_mount *em, struct ext2_node *n);
 int ext2_fsync(struct vfs_mount *mnt, void *handle);
 int ext2_fdatasync(struct vfs_mount *mnt, void *handle);
+int ext2_write_data(struct vfs_mount *mnt, struct ext2_node *n);
 int ext2_commit_data(void *arg, uint64_t file, uint64_t first, uint64_t last);
 int ext2_commit_all(struct ext2_mount *em);
 int ext2_node_commit(struct ext2_mount *em, struct ext2_node *n, int data_only);
@@ -1456,6 +1457,7 @@ void ext2_ahead_use(struct ext2_node *n, uint32_t count);
 int ext2_ahead_back(struct ext2_mount *em, struct ext2_node *n);
 int ext2_ahead_call(struct ext2_mount *em);
 void ext2_fresh_close(struct ext2_mount *em, struct ext2_node *n);
+void ext2_fresh_write(struct ext2_mount *em, struct ext2_node *n);
 void ext2_fresh_turn(struct ext2_mount *em);
 
 /* ext2_seek.c */

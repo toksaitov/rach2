@@ -662,6 +662,12 @@ static int open_fdatasync(struct vfs_mount *mnt, void *handle)
     return ext2_fdatasync(mnt, h ? h->node : 0);
 }
 
+/** The `write_data` of `vfs_ops`, on the node held by the open handle. */
+static int open_write_data(struct vfs_mount *mnt, void *handle)
+{
+    return ext2_write_data(mnt, ((struct ext2_handle *)handle)->node);
+}
+
 /** The `read_frames` of `vfs_ops`, on the node held by the open handle. */
 static int32_t open_read_frames(struct vfs_mount *mnt, void *handle, uint32_t first, uint32_t count,
                                 const uintptr_t *frames, const struct block_frames_done *done)
@@ -753,6 +759,7 @@ static const struct vfs_ops ext2_ops = {
     ext2_removal_takes,
     0, /* append */
     ext2_seek_extent,
+    open_write_data,
 };
 
 const struct vfs_type vfs_ext2_type = {"ext2", ext2_mount, &ext2_ops,         0, 1,

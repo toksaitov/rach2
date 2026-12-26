@@ -229,11 +229,32 @@ length or a range past the largest offset is
 and an object other than a regular file, directory, block device or
 symbolic link
 .Er ESPIPE .
-With
 .Dv SYNC_FILE_RANGE_WRITE
-it writes out the whole file's data, as
+gives the device the changed data of the whole file, which covers the
+range, and returns once the device has answered, where Linux may return
+with the writes under way.
+As on Linux it neither commits a journal nor flushes the device's cache,
+and it writes no inode, so the data is on stable storage only after a later
+.Fn fsync
+or
+.Fn fdatasync .
+A program with many files to sync calls it on each and then
+.Fn fsync
+on one, whose flush serves them all where the file system has a journal.
+A file system with no such step of its own, as KRFFS and a
+.Cm fuse
+mount, does what
 .Fn fdatasync
-does, which covers the range.
+does.
+.Dv SYNC_FILE_RANGE_WAIT_BEFORE
+and
+.Dv SYNC_FILE_RANGE_WAIT_AFTER
+have no write to wait for.
+Either has the call report a write-back error, once for the description,
+as
+.Fn fsync
+does; without one the error is left for the next
+.Fn fsync .
 .Sh RETURN VALUES
 .Fn sync
 has no return value; its kernel call always returns 0.

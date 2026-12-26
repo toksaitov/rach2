@@ -21,8 +21,9 @@
  *   ext2_fresh_end   all of them, in handles that name the data to the commit,
  *                    as a write to a file with pointers does: at a close, a
  *                    rename, a link, a cut, a sync and an fsync
- *   ext2_fresh_turn  those of a file still being written, once the flusher has
- *                    written their data, which no commit then waits for
+ *   ext2_fresh_write those of a file still being written, once their data is
+ *                    written, which no commit then waits for: at each turn of
+ *                    the flusher and at a sync_file_range
  *
  * They are told from the first on, and the size on the volume goes up with
  * them, so that no written block stands behind it and a stop between two
@@ -685,13 +686,18 @@ static int fresh_mark_seen(struct ext2_mount *em, struct ext2_node *n,
 
 /**
  * Write the data of file `n` that is in the cache now and then tell the volume
- * the blocks that had it. The file's writer goes on meanwhile: the data goes
- * out with no lock held, and what is written after the look is the next turn's.
+ * the blocks that had it, as Linux's ext4 marks an extent written once its
+ * write has ended. The file's writer goes on meanwhile: the data goes out with
+ * no lock held, and what is written after the look is the next call's. The
+ * caller holds `n`, no lock and no handle, and is not admitted. Nothing is done
+ * while the file's lock stays taken for FRESH_WAIT_MS or a remount has the gate
+ * closed, and no failure is told here: the blocks stay fresh, and the data's is
+ * recorded where it arose.
  * Without a block for the split of an extent, or room for it in the leaf and in
  * the note, all of the file's is told, with the commit waiting for it. A file
  * that did not grow since the turn before gives back the blocks it has ahead.
  */
-static void fresh_write(struct ext2_mount *em, struct ext2_node *n)
+void ext2_fresh_write(struct ext2_mount *em, struct ext2_node *n)
 {
     struct ext2_fresh seen;
     uint64_t size;
@@ -744,10 +750,10 @@ static struct ext2_node *fresh_next(struct ext2_mount *em, uint32_t turn)
 
 /**
  * The flusher's turn on the mount: each file with fresh blocks has its data
- * written and the blocks told to the volume (`fresh_write`), so that a stop
- * takes back a file that stays open by no more than a turn and a commit. A file
- * that gets its first fresh block meanwhile is the next turn's. The caller
- * holds no lock and is not admitted.
+ * written and the blocks told to the volume (`ext2_fresh_write`), so that a
+ * stop takes back a file that stays open by no more than a turn and a commit.
+ * A file that gets its first fresh block meanwhile is the next turn's. The
+ * caller holds no lock and is not admitted.
  */
 void ext2_fresh_turn(struct ext2_mount *em)
 {
@@ -758,7 +764,7 @@ void ext2_fresh_turn(struct ext2_mount *em)
     turn = ++em->fresh_turn;
     spin_unlock_irqrestore(&em->fresh_lock, flags);
     while (ext2_writes(em) && (n = fresh_next(em, turn)) != 0) {
-        fresh_write(em, n);
+        ext2_fresh_write(em, n);
         ext2_put(em->mnt, n);
     }
 }

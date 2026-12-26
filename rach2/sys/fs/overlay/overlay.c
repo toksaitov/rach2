@@ -479,6 +479,16 @@ static int ovl_fsync(struct vfs_mount *mnt, void *handle)
     return rc != 0 ? rc : kept;
 }
 
+/** Write the backing file's data for sync_file_range(2), as `ovl_fsync` syncs
+ * it. */
+static int ovl_write_data(struct vfs_mount *mnt, void *handle)
+{
+    const struct open_file *real = &((struct ovl_file *)handle)->real;
+
+    (void)mnt;
+    return vfs_write_data(real->vmnt, real->fhandle);
+}
+
 /** Sync the backing file system that holds all changes to the overlay. */
 static int ovl_sync(struct vfs_mount *mnt)
 {
@@ -951,6 +961,7 @@ void overlay_start(void)
     ovl_ops.truncate = ovl_truncate;
     ovl_ops.setattr = ovl_setattr;
     ovl_ops.fsync = ovl_fsync;
+    ovl_ops.write_data = ovl_write_data;
     ovl_ops.sync = ovl_sync;
     ovl_ops.xattr = ovl_xattr;
     ovl_ops.readlink = ovl_readlink;

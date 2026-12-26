@@ -2171,19 +2171,23 @@ static uint32_t file_owner(const struct ex_mount *em, uint32_t first)
     return first;
 }
 
-/**
- * The barrier of one file: write the dirty blocks of the file whose first
- * cluster is `first`, then the shared blocks, among them every bit and FAT
- * entry set in the cache, then flush the device. Other files' dirty blocks
- * stay dirty; `first` 0 is no file. 0, or the first failure's -errno.
- */
-static int sync_file(struct ex_mount *em, uint32_t first)
+/** Give the device the dirty blocks of the file whose first cluster is `first`,
+ * and then the shared blocks, among them every bit and FAT entry set in the
+ * cache, without a flush. Other files' dirty blocks stay dirty; `first` 0 is no
+ * file. 0, or the first failure's -errno. */
+static int write_file(struct ex_mount *em, uint32_t first)
 {
     int rc = first != 0 ? bcache_sync_owned(em->dev, file_owner(em, first)) : 0;
 
-    if (rc == 0) {
-        rc = bcache_sync_owned(em->dev, FAT_OWNER_SHARED);
-    }
+    return rc != 0 ? rc : bcache_sync_owned(em->dev, FAT_OWNER_SHARED);
+}
+
+/** The barrier of one file: `write_file`, and then a flush of the device. 0, or
+ * the first failure's -errno. */
+static int sync_file(struct ex_mount *em, uint32_t first)
+{
+    int rc = write_file(em, first);
+
     return rc != 0 ? rc : bcache_flush(em->dev);
 }
 
@@ -4367,6 +4371,18 @@ static int ex_fsync(struct vfs_mount *mnt, void *handle)
     return rc;
 }
 
+/** The `write_data` of `vfs_ops`: `ex_fsync` without the flush. */
+static int ex_write_data(struct vfs_mount *mnt, void *handle)
+{
+    struct ex_node *n = handle;
+    int rc;
+
+    vfs_ns_lock(mnt);
+    rc = write_file(em_of(mnt), n->first);
+    vfs_ns_unlock(mnt);
+    return rc;
+}
+
 /**
  * Write the main boot sector's PercentInUse and then its VolumeFlags through,
  * VolumeDirty set by `dirty`; the backup region is never written, and the
@@ -5138,6 +5154,7 @@ static const struct vfs_ops exfat_ops = {
     0, /* removal_takes */
     0, /* append */
     0, /* seek_extent */
+    ex_write_data,
 };
 
 const struct vfs_type vfs_exfat_type = {"exfat", ex_mount, &exfat_ops,        0, VFS_NAMES_ASKED,

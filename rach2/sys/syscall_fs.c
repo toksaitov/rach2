@@ -14559,14 +14559,49 @@ static int32_t fstat_getattr(fd_entry_t *entry, struct kstat *kst)
     return fstat_fill(entry, kst);
 }
 
+/* The flags of sync_file_range(2). */
+#define SYNC_FILE_RANGE_WAIT_BEFORE 1u
+#define SYNC_FILE_RANGE_WRITE       2u
+#define SYNC_FILE_RANGE_WAIT_AFTER  4u
+
+/**
+ * The work of sync_file_range(2) with `flags` on the file of a mount that `ofd`
+ * is open on. SYNC_FILE_RANGE_WRITE gives the device the file's data, that of
+ * its shared mappings included, with no commit and no flush (`vfs_write_data`):
+ * the whole file's, which covers the range, since the cache knows a block's
+ * file and not its place there. The writes are answered at the return, so
+ * neither flag that waits has anything left to wait for. Either has the call
+ * report, once to the description, a write-back error recorded since it last
+ * looked, as Linux's `file_check_and_advance_wb_err` does in
+ * `file_fdatawait_range` (mm/filemap.c); without one the description's cursors
+ * stay, so that its next fsync tells the error. 0 or a negative errno.
+ */
+static long range_sync(struct open_file *ofd, uint32_t flags)
+{
+    int32_t rc = 0, wrote, kept;
+
+    if (flags & SYNC_FILE_RANGE_WRITE) {
+        rc = filemap_sync_file(ofd);
+        wrote = vfs_write_data(ofd->vmnt, ofd->fhandle);
+        rc = rc != 0 ? rc : wrote;
+    }
+    if (flags & (SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WAIT_AFTER)) {
+        kept = vfs_fsync_error(ofd->vmnt, &ofd->wb_seen);
+        rc = rc != 0 ? rc : kept;
+        kept = vfs_ino_err_check(ofd->vmnt, ofd->ino, &ofd->ino_seen);
+        rc = rc != 0 ? rc : kept;
+    }
+    return rc;
+}
+
 /**
  * Validate sync_file_range's descriptor, range and inode kind, in Linux's
- * order, then flush the file's data for WRITE (bit 1) as fdatasync does
- * (`sync_entry`). All writes here finish synchronously, so the WAIT_BEFORE and
- * WAIT_AFTER bits need no separate wait. Returns 0, -EBADF for an absent or
- * O_PATH descriptor, -EINVAL for flags outside 0..7 or a negative or
- * overflowing range, -ESPIPE for an inode other than a regular file, directory,
- * block device or symlink, or a flush error.
+ * order, then do its work on a file of a mount (`range_sync`). Any other
+ * descriptor has nothing to write: a raw disk node's writes go to the device
+ * before they return. Returns 0, -EBADF for an absent or O_PATH descriptor,
+ * -EINVAL for flags outside 0..7 or a negative or overflowing range, -ESPIPE
+ * for an inode other than a regular file, directory, block device or symlink,
+ * or the error of a write.
  */
 long ksys_sync_file_range(int fd, int64_t off, int64_t len, uint32_t flags)
 {
@@ -14593,10 +14628,7 @@ long ksys_sync_file_range(int fd, int64_t off, int64_t len, uint32_t flags)
     if (kind != S_IFREG && kind != S_IFDIR && kind != S_IFBLK && kind != 0120000u) {
         return -ESPIPE;
     }
-    if (!(flags & 2u)) {
-        return 0;
-    }
-    return sync_entry(entry, vfs_fdatasync);
+    return entry->ofd && entry->ofd->vmnt ? range_sync(entry->ofd, flags) : 0;
 }
 
 /** sync_file_range(2) with one register each for its 64-bit range. */

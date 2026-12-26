@@ -830,18 +830,22 @@ static uint32_t file_owner(const struct fat_mount *fm, uint32_t first)
     return first;
 }
 
-/**
- * The barrier of one file: write the dirty blocks of the file whose first
- * cluster is `first`, then the shared blocks, then have the device put them on
- * the medium. Other files' dirty blocks stay dirty; `first` 0 is no file.
- */
-static int sync_file(struct fat_mount *fm, uint32_t first)
+/** Give the device the dirty blocks of the file whose first cluster is `first`,
+ * and then the shared blocks, without a flush. Other files' dirty blocks stay
+ * dirty; `first` 0 is no file. 0 or a negative errno. */
+static int write_file(struct fat_mount *fm, uint32_t first)
 {
     int rc = first != 0 ? bcache_sync_owned(fm->dev, file_owner(fm, first)) : 0;
 
-    if (rc == 0) {
-        rc = bcache_sync_owned(fm->dev, FAT_OWNER_SHARED);
-    }
+    return rc != 0 ? rc : bcache_sync_owned(fm->dev, FAT_OWNER_SHARED);
+}
+
+/** The barrier of one file: `write_file`, and then the device puts what it was
+ * given on the medium. 0 or a negative errno. */
+static int sync_file(struct fat_mount *fm, uint32_t first)
+{
+    int rc = write_file(fm, first);
+
     return rc != 0 ? rc : bcache_flush(fm->dev);
 }
 
@@ -2573,6 +2577,18 @@ static int fat_fsync(struct vfs_mount *mnt, void *handle)
     return rc;
 }
 
+/** The `write_data` operation: `fat_fsync` without the flush. */
+static int fat_write_data(struct vfs_mount *mnt, void *handle)
+{
+    struct fat_node *n = handle;
+    int rc;
+
+    vfs_ns_lock(mnt);
+    rc = write_file(fm_of(mnt), n->first);
+    vfs_ns_unlock(mnt);
+    return rc;
+}
+
 /** The `sync` operation: the dirty buffers and FSInfo, when the mount has
  * written anything. The namespace lock is taken first, since the flag
  * writes of a first mutation may be in flight. */
@@ -4163,6 +4179,7 @@ static const struct vfs_ops vfat_ops = {
     0, /* removal_takes */
     0, /* append */
     0, /* seek_extent */
+    fat_write_data,
 };
 
 const struct vfs_type vfs_vfat_type = {"vfat", fat_mount, &vfat_ops,         0, VFS_NAMES_ASKED,

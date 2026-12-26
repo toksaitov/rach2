@@ -1073,3 +1073,38 @@ int ext2_fdatasync(struct vfs_mount *mnt, void *handle)
 {
     return file_sync(mnt, handle, 1);
 }
+
+/**
+ * The `write_data` of `vfs_ops`: the dirty blocks of file `n` written to the
+ * device, which has answered them at the return, with no commit and no flush.
+ * Fresh blocks are then told to the volume in the running transaction
+ * (`ext2_fresh_write`), so that the commit of a later `fsync`, this file's or
+ * another's, has them and waits for no data. On a volume without a journal the
+ * cache writes the bitmaps that a pointer block waits for before it
+ * (`bcache_dirty_pointer`), and the inode and the list of shared blocks stay
+ * for an `fsync` or the write-back. The blocks of a directory or a symbolic
+ * link are the volume's and not a file's data, as on Linux, and stay. A mount
+ * that does not write is an `fdatasync`'s, which tries the device again. The
+ * caller holds no lock and no handle. 0, or -errno, recorded as the batch's
+ * error.
+ */
+int ext2_write_data(struct vfs_mount *mnt, struct ext2_node *n)
+{
+    struct ext2_mount *em = ext2_em_of(mnt);
+    int rc;
+
+    if ((n->mode & S_IFMT_) != S_IFREG_) {
+        return 0;
+    }
+    if (!ext2_writes(em)) {
+        return file_sync(mnt, n, 1);
+    }
+    rc = ext2_writeback_drain(em);
+    if (rc == 0) {
+        if (n->fresh) {
+            ext2_fresh_write(em, n);
+        }
+        rc = ext2_commit_data(em, n->ino, 0, ~(uint64_t)0);
+    }
+    return rc != 0 ? ext2_writeback_error(em, rc) : 0;
+}

@@ -59,10 +59,10 @@
  * the data goes out or behind it (`turn_data`).
  *
  * The groups run alone with --NAME-only: life, beside, shared, uncut, fault,
- * full, wide, sync, place, grow and stop on ext3, of which life, fault, full,
- * wide and stop run on ext4 too, alone with --NAME4-only, and late, told,
- * turn, room, lost, rest, ahead, leaf and swap on ext4. The test includes no
- * hosted header, as ext2_hosttest.c does not.
+ * full, wide, sync, place, grow, stop, holes and range on ext3, of which life,
+ * fault, full, wide, stop, holes and range run on ext4 too, alone with
+ * --NAME4-only, and late, told, turn, room, lost, rest, ahead, leaf and swap
+ * on ext4. The test includes no hosted header, as ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/fs/ext2_internal.h"
 #include "../../rach2/sys/fs/ext4_extents.h"
@@ -1580,8 +1580,11 @@ static void life_step(int step)
     } else if (act == 10) {
         rc = file_chmod(f, 0600 + roll(8));
     } else if (act < 14) {
-        rc = act == 11 ? OPS->fdatasync(&mnt, f->open) : OPS->fsync(&mnt, f->open);
-        check(file_equal(medium, f), "step %d: a synced file is not on the medium", step);
+        rc = act == 11   ? OPS->fdatasync(&mnt, f->open)
+             : act == 12 ? OPS->fsync(&mnt, f->open)
+                         : OPS->write_data(&mnt, f->open);
+        check(act == 13 || file_equal(medium, f), "step %d: a synced file is not on the medium",
+              step);
     } else if (act == 14) {
         rc = OPS->sync(&mnt);
         for (i = 0; i < FILES; i++) {
@@ -2009,6 +2012,71 @@ static void sync_rows(void)
     check(OPS->sync(&mnt) == 0 && file_equal(medium, f), "sync of an overwrite");
     volume_unmount();
     free(made);
+}
+
+/** The write of sync_file_range(2) for the file: 0, with no flush, no commit
+ * and nothing left of the file for a second one. */
+static void range_written(struct file *f, const char *what)
+{
+    long flushed = flushes, wrote;
+    uint32_t done = journal.done_tid;
+
+    check(OPS->write_data(&mnt, f->open) == 0, "%s: the write", what);
+    wrote = writes;
+    check(OPS->write_data(&mnt, f->open) == 0 && writes == wrote,
+          "%s: a second write of the same data wrote %ld times", what, writes - wrote);
+    check(flushes == flushed && journal.done_tid == done, "%s: %ld flushes, commit %u after %u",
+          what, flushes - flushed, journal.done_tid, done);
+}
+
+/** Have the fsync of another file commit, and find that the commit had none of
+ * file `f` left to write and that the medium has the file whole. */
+static void range_kept(struct file *f, const char *what)
+{
+    long wrote = writes;
+
+    check(!file_equal(medium, f), "%s: on the medium with no flush", what);
+    check(file_chmod(&files[1], 0600 + roll(64)) == 0, "a mode");
+    check(OPS->fsync(&mnt, files[1].open) == 0 && writes == wrote, "%s: the commit wrote %ld times",
+          what, writes - wrote);
+    check(file_equal(medium, f), "%s: the commit has not the file as it was written", what);
+    sound(medium, what);
+}
+
+/** What sync_file_range(2) writes goes to the disk with no flush and no
+ * commit, and is in the next commit whole, whosever that is. A write that the
+ * disk refuses is told and stops the mount, as at an fsync, whose next one
+ * tells it too. */
+static void range_rows(void)
+{
+    static const int blocks[] = {4096, 1024};
+    struct file *f = &files[0];
+    int k;
+
+    for (k = 0; k < 2; k++) {
+        uint8_t *made = volume_make(blocks[k], 24);
+
+        volume_mount(made, "range");
+        file_append(f, 300000);
+        range_written(f, "an append");
+        range_kept(f, "an append");
+        user_fill(50000);
+        check(file_write(f, 4096, 50000) == 50000, "the overwrite");
+        commit_judged();
+        range_written(f, "an overwrite");
+        check(file_equal(disk, f), "an overwrite is not on the disk");
+        range_kept(f, "an overwrite");
+
+        file_append(f, 50000);
+        unwritten = 1;
+        check(OPS->write_data(&mnt, f->open) == -EIO, "a write that the disk refuses");
+        unwritten = 0;
+        check(OPS->fsync(&mnt, f->open) == -EIO, "the fsync after a refused write");
+        check(file_begun(medium, f) == f->size - 50000, "a refused write gave the file its size");
+        sound(medium, "after the refusal");
+        volume_stopped();
+        free(made);
+    }
 }
 
 /** The pages that a mapping wrote over a hole get their blocks and are named to
@@ -3815,7 +3883,8 @@ int main(int argc, char **argv)
                   {"grow", grow_rows, 1},   {"stop", stop_rows, 3},     {"late", late_rows, 2},
                   {"told", told_rows, 2},   {"turn", turn_rows, 2},     {"room", room_rows, 2},
                   {"lost", lost_rows, 2},   {"rest", rest_rows, 2},     {"ahead", ahead_rows, 2},
-                  {"leaf", leaf_rows, 2},   {"swap", swap_rows, 2},     {"holes", hole_rows, 3}};
+                  {"leaf", leaf_rows, 2},   {"swap", swap_rows, 2},     {"holes", hole_rows, 3},
+                  {"range", range_rows, 3}};
     unsigned i, ran = 0;
     char only[32];
 
