@@ -103,7 +103,7 @@ A file that grows needs no mark: a page under way has no stores of a mapping, an
 | **A second fault** | It waits for the first one's read and finds the page. If it may not wait, it reads for itself under the lock. The first then finds that page and gives its own frame back |
 | **A read that fails** | Its error goes to its own fault. Nothing is left in the table or on the list. Whoever waited reads once for itself, as Linux reads once more |
 | **No frame** | The same, and the fault takes its usual way: it frees memory with no lock held and comes again |
-| **A first writable shared mapping** | It drops the cache's pages of the file and raises the count. Step 4 sees `stores`, and the frame stays the mapping's own |
+| **A first writable shared mapping** | Nothing changes (#7205): the page joins the table and the cache as one frame, before the first store or after it. Until #7205 the mapping dropped the cache's pages of the file, and the frame stayed the mapping's own |
 | **An unmount, or the last mapping's end** | Neither can come: the fault holds its mapping, and that the record, the file and the mount. The list is empty when a record goes |
 | **A device that is gone** | The read fails with EIO |
 | **SIGKILL** | The read and the wait go to their end, as Linux's read does; both end with the disk's answer |
@@ -138,7 +138,7 @@ A file that grows needs no mark: a page under way has no stores of a mapping, an
 | **Two faults** of the marked page | One takes the mark, under the cache's lock. The other finds none |
 | **A read that fails** | Its pages leave the cache. The fault that comes to one reads it itself and gets the error |
 | **Reclaim** of a page read ahead and not yet used | It may go, as any page of the cache. The fault then misses |
-| **A first writable shared mapping** | It drops the cache's pages of the file. No window ahead is started from then on |
+| **A first writable shared mapping** | Nothing changes (#7205). Until then it dropped the cache's pages of the file, and no window ahead was started from then on ([below](#a-file-that-a-mapping-stores-into)) |
 | **The last mapping's end, an unmount** | The fault that starts the window holds the mapping until every request is with the disk. After that a request names no mapping and has a reference to each of its frames, as one of read(2)'s windows |
 | **A flush asked during another's answer** | The processor reads the count again after a full barrier, and flushes again |
 
@@ -162,10 +162,66 @@ The host's other work decides much. These runs are from times when a guest's pro
 
 What is left between us and Linux with four readers and little memory is in two places, by samples of the processors: reclaim's wait for the file's lock, some 14%, and the other program's memory, which goes to the compressed swap and comes back, some 15%.
 
+### A file that a mapping stores into
+
+#7205, the first of the two lines that #7202 left. The first shared mapping through a writable descriptor dropped the cache's pages of its file, and from then on the table had frames of its own, which the cache did not know. A window ahead would have had each page twice, so none was started. The cache now keeps its pages. A fault takes the cache's frame into the table, as for any other file, and the two have one frame of a page, as Linux has one folio. Every special case of such a file in the faults is gone.
+
+What a window under way must not do is bring back bytes from before a store. Each race of the table above, for a file stored into:
+
+| Meanwhile | Why the store stays |
+|---|---|
+| **A store** into a page being read ahead | It cannot come. The page is in no table until its read has ended, so no program has it mapped |
+| **A store** into a page of the table, while the cache has the page too | It is the same frame |
+| **A fault that may not wait** reads the page under the lock, into a frame of its own, while the window's read of it is under way, and its program stores into it | The table's page is looked for first, by every fault and by read(2) (`file_read_cut`), so nobody gets the cache's. A dirty page does not leave the table before it is written, and the write is a write of the file: it drops the cache's page, whether its read has ended or not, and raises the count, which refuses a window that has yet to join |
+| **Write-back and reclaim** of that page after it | The same. When reclaim takes the page from the table, the cache's older one is gone since the write |
+| **A write or a cut** | They change the page in the table and drop the cache's, as before. When both were one frame, the table keeps it |
+| **A cut inside the last page, then growth** | Write-back clears what is past the end, and so does growth before it moves the end (`filemap_file_grows`), in the frame that both have |
+| **Two faults of the mark, a failed read** | Nothing of them depends on who stores |
+| **Reclaim** of a page read ahead | It takes a clean page out of the table and the cache in one step (`disk_give`) and leaves a dirty one to the write-back |
+| **The last mapping's end, an unmount** | The last mapping writes its dirty pages back first. The cache keeps the pages that no write dropped |
+| **An overlay's upper file**, which has a record of its own beside that of the file behind it | Both tables take the cache's frame, so a store through one is seen through the other. Each table keeps its own marks of what to write, and reclaim leaves a frame that another table has (`dshare_alone`) |
+
+### A disk that turns
+
+#7205, the second line. A disk with a head needs some 8 ms to move it, in which it could read 1 MB, so with several readers the length of a window decides the rate. Linux takes a window of twice the best size the disk names, and of twice its largest request where a disk that turns names none (`blk_apply_bdi_limits`, block/blk-settings.c:63-86). We now do the same (`block_ahead_sectors`): 2 MiB on AHCI, ATA and virtio, whose requests go to 1 MiB, and 1 MiB on a USB disk. Linux's requests go to 4 MiB, and its window to 8.
+
+* **What turns:** an ATA disk whose IDENTIFY word 217 is not 1, which covers one that does not say; every virtio disk, which has no word for it, as on Linux; and a USB disk whose medium cannot be taken out. Linux takes a stick for one too, since its USB driver does not ask. Here a stick keeps 128 KiB: it has no head, and a program started from a slow one would wait for 2 MiB around each fault.
+* **What is said:** `queue/rotational`, `read_ahead_kb` and `max_sectors_kb` in `/sys/block`, which were the same three constants for every disk, and `BLKRAGET`, now give the disk's own.
+* **The bound by memory:** past 32 pages a window takes at most a sixteenth of the pages that are free or the cache's. Each reader has up to two windows in memory, so four readers fill half of it. Linux has no such bound. The first 32 pages may still take frames down to 32 below the min watermark, the others only down to it.
+* **ext2's block of pointers:** the driver looked up the places of a whole window before it started any of it. Once in each 4 MiB of a file it had to read a block of pointers for that, which lies behind the first pages of the window, so the head went over those, read the block and came back: 22% of the disk's time for one reader. The pages in front of the block now start first (`frame_map_turns`), as Linux's do when its reader goes to sleep for the block. A file of ext4 with extents has no such blocks.
+
+The disk of these runs is a server of QEMU's NBD protocol with one head: 8 ms for each request that does not go on from the last one, or the time of the bytes between when that is less, and 150 MB/s. It is `slowdisk.c` of [queue-logins](../92-apps/queue-logins/) with [head.patch](stores/head.patch).
+
+**In figures,** pages a second of readers in order of a mapped file, each of its own part, on 2026-12-26: 512 MB, a file of 1 GiB, two processors. The first figure of each entry is from a quieter host than the other two. The old window's first figures are those of a kernel with the first line alone, and #7205's first on USB those of a draft of its change of ext2's pointers. No page was wrong.
+
+| Disk | Readers | The old window | #7205 | Linux 6.18.67 |
+|---|---|---|---|---|
+| SATA | one | 18,700; 15,000; 13,600 | 26,500; 24,900; 29,500 | 32,900; 16,800; 25,300 |
+| SATA | four | 4,500; 4,300; 4,100 | 15,100; 16,000; 14,200 | 25,700; 18,000; 24,000 |
+| USB | one | 14,400; 9,500; 9,900 | 19,400; 7,900; 10,300 | 24,600; 8,700; 17,900 |
+| USB | four | 3,400; 2,600; 2,800 | 12,500; 6,100; 7,500 | 12,000; 5,900; 9,700 |
+
+One reader of a file larger than the memory, 128 MB (Linux 150), one processor, disks in the host's memory, the kernels in turn, two runs each:
+
+| Mapping | Disk | Before | #7205 | Linux 6.18.67 |
+|---|---|---|---|---|
+| writable | virtio | 108,600; 162,600 | 286,100; 371,200 | 277,100; 326,500 |
+| writable | SSD | 146,000; 119,400 | 174,700; 157,500 | 153,400; 135,100 |
+| read-only | virtio | 235,100; 228,800 | 200,200; 266,600 | 247,800; 332,400 |
+| read-only | SSD | 163,100; 135,200 | 187,000; 143,500 | 138,200; 134,900 |
+
+### Stores, a power cut and a refused write
+
+The manager asked for more than the speed, since the bytes of such a file now lie in one place where they lay in two.
+
+* **A store is seen by read(2), and a write by the mapping, at once and from another process.** [hold.c](stores/hold.c) forces it: each read of the disk takes 10 ms, a reader goes through the file by its mapping or by read(2), and a second process changes pages up to 60 in front of it, which the window has under way. 41 to 51 rounds passed on ext2 and on ext4, on both architectures, and on an overlay whose upper file it is. A kernel whose writes leave a page alone that is being read fails in the first round. The suite's `maprace`, which races faults with reclaim, writes, stores, cuts and punched holes, passed too, on its ext2 and by hand on ext4.
+* **What a sync covered is on the disk after a power cut,** also with memory so short that reclaim takes the pages between a store and its sync. That is the load `mapped` of `ext2cut`, which passed on ext2 on both architectures and with blocks of 1 KiB. `ext4cut` had no such case and now has two, `rach2-ext3-mapped` and `rach2-ext4-mapped`. A kernel that skips one sync in four fails there.
+* **A page whose write the disk refuses is told by the next `fsync`,** with the error EIO: by the `fsync` or the `msync` that writes it, and by the next `fsync` when a `sync` wrote it, or a `sync` after the `munmap`. The answers are the same as before #7205. The volume is read-only after that, which #7207 repairs. On the two branches merged the file alone has the error, once; its next `fsync`, that of another file and a later store of the same page go well, and a new mount has them. This holds on ext2 and ext4, over old bytes and in a hole, and on an overlay over ext4.
+
 ## What it does not do
 
-* A file that a shared mapping through a writable descriptor has mapped is still read one run at a time, each waited for. Its pages in memory are copies of the cache's, so a window ahead in the cache would have each page twice. One reader in order gets some 200,000 pages a second there, as before, and Linux 310,000.
-* The most a window takes is 128 KiB, for every disk. Linux 6.18 takes 8 MiB on a disk that says it rotates and names no best size, as QEMU's do.
+* On a USB disk each read waits in the fault that starts the window, 128 KiB at a time through a buffer, since the USB driver takes no page frames. The head stays in place meanwhile, which is what counts with several readers. One reader gets 57% to 91% of Linux's rate there.
+* On AHCI a machine of less than some 300 MiB has a shorter request, and so a shorter window, 856 KiB with 128 MiB, since its polled buffer bounds the request.
 * A write-back pass keeps the file's lock while it writes.
 
 ## The rows of the host test
@@ -185,6 +241,8 @@ What is left between us and Linux with four readers and little memory is in two 
 For the run the model has a file of 48 pages with a frame and a count of references for each: the run's bounds, too few frames, a page of it written, cut off, brought by another or failed, the fault's own among them, a call that starts only some pages or none, answers that come after the call, the end of the file, and a file stored into. `mmnotify_hosttest` has the rows of the buffer cache's part.
 
 For the next window: `filemap_hosttest` has the pages and the mark of each kind of window, what starts one ahead and what does not, and reclaim's wait for the lock; `filecache_hosttest` has the mark's life in the cache, the reads over holes, a window ahead whose pages a write drops, and the frames a fault's window may take; `smp_hosttest` has the flush: no lock held, one interrupt and one flush for two who ask, a flush asked during another's answer, the counts' wrap, and a processor that goes offline.
+
+For #7205: `filemap_hosttest` has the windows of a disk that asks for 40 pages, round a fault, ahead, over a page past the 32nd and in order, and the runs and windows of a file stored into; `filecache_hosttest` a window of 80 pages, what it reads with no heap for its arrays and with memory short, and how long the disk and the memory let a window be; `block_hosttest`, `msc_hosttest`, `virtio_blk_hosttest` and `devfs_hosttest` which disk turns and what `BLKRAGET` says; `ext4_groups_hosttest` the pages in front of a block of pointers.
 
 ## The rules that end a program
 
@@ -316,8 +374,21 @@ For [the next window](#the-next-window) (#7202), whose figures stand there:
 
 daba97caa6, a533680600 and 831f2945f2 are f495ed33ef, cfcdf57c5b and 16faade339 after the rebase.
 
+For [a file that a mapping stores into](#a-file-that-a-mapping-stores-into) and [a disk that turns](#a-disk-that-turns) (#7205), on 2026-12-26 on its task branch with the milestone's 57cbba7fff merged in, and where the table says so once more with c4f1af5315:
+
+| What | Result |
+|---|---|
+| the host tests of the changed files and of those that build them, 21; 18 copies of `filecache.c`, `filemap.c`, `block.c`, `msc.c` and `devfs.c` with one step changed | pass; each copy fails a row |
+| `maprace` on ext2 and on ext4, both architectures | pass |
+| `ext2cut`'s `mapped` on both architectures and `mapped-1k` | pass, 4,563 to 6,805 cuts each |
+| `ext4cut`'s `rach2-ext3-mapped` and `rach2-ext4-mapped`, and both with blocks of 1 KiB, a shape the suite does not run | pass, 600 or 700 cuts each |
+| the races of `hold.c` on ext2 and ext4, both architectures, also with c4f1af5315, and with it on an overlay over each | pass |
+| a refused store in four ways and in a hole, ext2 and ext4, before, after and with #7207, and with #7207 on an overlay | as above |
+| the LENOVO's settings with 1 GiB of swap, and with 32 MB beside programs that fit, both architectures, 1 and 4 processors, with c4f1af5315 | nothing ended in 8 guests, no page wrong |
+| one, four and eight readers at the LENOVO's settings, in a group and in the root group, `mapbigmusl` and `wsetmusl` on both architectures with `e2fsck` after each, with c4f1af5315 | nothing ended, 53,100 to 132,000 pages a second, no page wrong |
+
 ## What is left to run
 
-1. **Races in guests:** faults of a file's pages against `write`, `ftruncate`, `fallocate`, `msync` and reclaim on the same pages, with the disk held back, on ext2, ext4 and an overlay's upper file, each page checked for bytes that are old or not the file's. Then `ext2cut`'s mapped load. So far these races are forced in the host test alone.
+1. **Races in guests:** faults of a file's pages against `write`, `ftruncate`, `fallocate`, `msync` and reclaim on the same pages, with the disk held back, on ext2, ext4 and an overlay's upper file, each page checked for bytes that are old or not the file's. Then `ext2cut`'s mapped load. The races with writes, stores and `msync` have run so since (#7205, [hold.c](stores/hold.c)), and those with cuts in `maprace`, which has no overlay.
 2. **Suites:** the cases named on #7171 for the same lines, `machine.mempressure`, `machine.memory`, `machine.large` and `host.ext2cut`, and `pagecachemusl`, `mapiomusl`, `pagekeepmusl`, `privatefilemusl`, `swapmusl` and `callsmusl`.
 3. **On the LENOVO:** the reader of a mapping larger than memory beside a program in use, before and after.

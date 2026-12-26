@@ -800,7 +800,7 @@ The review did not find these three, which came up while the milestone's systems
 | The eject button of the file manager unmounted a USB disk and then showed an error | The disk is flushed and the button succeeds | `7bdf536e32` |
 | A USB stick that was pulled without an eject did not open when it was plugged in again | The desktop finds the old mount and takes it away, and the stick opens | `60562e6a5e` |
 
-Nor did it find these twenty-five, which were repaired on 26 December:
+Nor did it find these twenty-seven, which were repaired on 26 December:
 
 | What could go wrong | What holds now | Commits |
 |---|---|---|
@@ -810,6 +810,8 @@ Nor did it find these twenty-five, which were repaired on 26 December:
 | The unmount of an ext2 volume on a slow disk took as long as its blocks one after another, two minutes for 2,000 blocks of 52 ms | Up to six requests are under way at once, and only a block that must follow another waits for it | `16952584ed` |
 | An ext2 volume with blocks of 1 or 2 KiB, which `mke2fs` on Linux gives to every one under 512 MiB, was slow, since each change waited for the disk: 1,000 small files took 2 to 3 seconds | It is written back as one with blocks of 4 KiB, and they take a hundredth of that | `0fa94e6087` |
 | A program that went through a mapped file larger than the memory was slow, since its pages were read one at a time: 12,000 to 17,000 pages a second in 128 MB with two processors | A fault reads up to 32 pages with one request, the next 32 are asked for before the program comes to them, and the disk's buffers give back their part of the memory: 157,000 to 258,000 pages a second on a quiet host, as Linux with the window it takes on an SSD. With four such programs it is over half of Linux's rate ([figures](fault-unlocked.md#the-next-window)) | `4c18eb0d96`, `17848d20df`, `7b66d39239`, `f495ed33ef`, `cfcdf57c5b` |
+| A program that went through a file it had mapped for writing was half as fast, 109,000 to 163,000 pages a second, since none of the file was read before the program came to it | It is read ahead as any other file, 286,000 to 371,000 pages a second, as on Linux ([figures](fault-unlocked.md#a-disk-that-turns)) | `1dd3347619` |
+| On a hard disk, SATA or USB, several programs that read large files at once spent most of the disk's time on moving its head, since it was read 128 KiB at a time | 2 MiB at a time, 1 MiB on USB, as Linux's rule has it: four readers get two to four times as much, one up to twice as much. An SSD and a stick are read as before | `7cca8c0f6e`, `beed71b7f2` |
 | Beside programs that read mapped files larger than the memory, the memory of another program went to swap again and again while it was in use, and the program ran at a quarter of its speed | Its memory stays, as on Linux, and the readers are no slower | `095a160a06`, `d95c5d8f38`, `6792b5168f` |
 | When memory was short, an unmount just after a program had let go of a mapped file could say that the volume was busy | The program goes on, or ends, only once the kernel has let go of the file too | `4fe7f4efa2` |
 | When memory was short, a store far out in a mapped file of several TiB could wait without end | The kernel takes at most five small blocks of memory for it, where it took one of up to 32 MiB | `8082c1555c` |
