@@ -758,11 +758,19 @@ void unpin(struct pin *pin)
 static int allocations;
 static int kmalloc_calls;
 
+/* The request for a block that finds no memory, counted from the next as 1,
+ * or 0 for none; a refusal leaves 0. */
+static int kmalloc_refuse;
+
 void *kmalloc(size_t size)
 {
-    void *p = calloc(1, size);
+    void *p;
 
     kmalloc_calls++;
+    if (kmalloc_refuse > 0 && --kmalloc_refuse == 0) {
+        return NULL;
+    }
+    p = calloc(1, size);
     if (p) {
         allocations++;
     }

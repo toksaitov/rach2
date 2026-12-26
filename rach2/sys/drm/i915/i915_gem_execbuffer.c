@@ -1470,10 +1470,13 @@ static void eb_hold_make(struct eb *eb, struct i915_request *rq)
  * Build and add the call's request, as the second half of Linux's
  * i915_gem_do_execbuffer: once the request exists it is added whatever
  * happens, a failure set on its fence so that its batch does not run, and
- * the fence array is signalled with it; the out-fence's sync file is made
- * with the request, as Linux's eb_requests_create makes it, and goes to
- * the program after the GEM lock, only when all went well. Under the GEM
- * lock, which nothing between the request's creation and its add lets go.
+ * the fence array is signalled with it, but not when memory was refused:
+ * the call then runs again, and a syncobj that it both waits for and
+ * signals must still lead to the fence it is to wait for. The out-fence's
+ * sync file is made with the request, as Linux's eb_requests_create makes
+ * it, and goes to the program after the GEM lock, only when all went well.
+ * Under the GEM lock, which nothing between the request's creation and its
+ * add lets go.
  *
  * The request takes the call's hold, made in the request's own block.
  *
@@ -1518,7 +1521,9 @@ static int32_t eb_submit(struct eb *eb, struct dma_fence *in, int32_t out_fd)
     /* The caller retires its own engine, so that the worker's pass, which
      * only tries the GEM lock, need not. */
     i915_request_retire_engine(rq);
-    eb_signal_fences(eb, rq);
+    if (err != -ENOMEM) {
+        eb_signal_fences(eb, rq);
+    }
     i915_request_put(rq);
     return err;
 }

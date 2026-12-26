@@ -1134,6 +1134,52 @@ static void fence_array(void)
     close_handle(&file_a, b);
 }
 
+/** Refuse each block a call asks for in turn, a call that waits for the
+ * syncobj it signals: one that ends with ENOMEM leaves the syncobj its fence,
+ * so that the run after it, which finds memory, still waits for that. */
+static void fence_array_refused(void)
+{
+    uint32_t b = batch_end(), sw = syncobj_new();
+    struct drm_i915_gem_exec_fence fa;
+    struct drm_i915_gem_exec_object2 o;
+    struct drm_i915_gem_execbuffer2 a;
+    struct drm_syncobj *s = drm_syncobj_find(&file_a, sw);
+    struct dma_fence *h = test_fence();
+    int n, unmet = 0, refused = 0, lost = 0;
+    int32_t rc;
+
+    fa.handle = sw;
+    fa.flags = I915_EXEC_FENCE_WAIT | I915_EXEC_FENCE_SIGNAL;
+    drm_syncobj_replace_fence(s, h);
+    nstarts = 0;
+    /* The first round refuses nothing: it gives the object its pages. */
+    for (n = 0; !unmet; n++) {
+        entry_init(&o, b);
+        args_init(&a, &o, 1, I915_EXEC_RENDER | I915_EXEC_FENCE_ARRAY);
+        a.cliprects_ptr = (uintptr_t)&fa;
+        a.num_cliprects = 1;
+        kmalloc_refuse = n;
+        rc = execbuf(&a);
+        unmet = n != 0 && kmalloc_refuse != 0;
+        kmalloc_refuse = 0;
+        refused += rc == -ENOMEM;
+        lost += rc == -ENOMEM && syncobj_fence(sw) != h;
+        if (rc == 0 && !unmet) {
+            drm_syncobj_replace_fence(s, h);
+        }
+    }
+    CHECK(refused > 3 && lost == 0,
+          "fence array: a call refused memory leaves its syncobj the fence it waits for");
+    CHECK(rc == 0 && nstarts == 0 && syncobj_fence(sw)->ops == &i915_fence_ops,
+          "fence array: the run after it waits for that fence, and signals");
+    dma_fence_signal(h);
+    kick();
+    idle();
+    dma_fence_put(h);
+    drm_syncobj_put(s);
+    close_handle(&file_a, b);
+}
+
 /** The timeline extension `t` of `n` entries at `fa` and `pt`, chained to
  * `next`. */
 static void timeline_init(struct drm_i915_gem_execbuffer_ext_timeline_fences *t,
@@ -2488,6 +2534,7 @@ int main(int argc, char **argv)
     placement();
     fences();
     fence_array();
+    fence_array_refused();
     tl = syncobj_new();
     timeline_points(tl);
     timeline_refusals(tl);
