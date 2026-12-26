@@ -74,7 +74,7 @@
 #define OOM_NO_PROGRESS 1 /* "no progress": reclaims gave nothing (`mem_balance`) */
 #define OOM_EXHAUSTED   2 /* "out of memory": a fault found no frame left */
 #define OOM_MEMORY_MAX  3 /* "memory.max": a group's limit (`mem_charge_ops`) */
-#define OOM_SWAP        4 /* "swap": swap nearly full, memory short (`mem_watch_low`) */
+#define OOM_SWAP        4 /* "swap": swap and memory nearly full (pressure.c) */
 #define OOM_REASONS     5
 
 struct process;
@@ -151,6 +151,19 @@ size_t mem_reserve_frames(void);
 size_t mem_wmark_min(void);
 size_t mem_wmark_low(void);
 size_t mem_wmark_high(void);
+
+/**
+ * The frames programs can still have without swap, /proc/meminfo's
+ * MemAvailable: the free ones and those of the buffer cache, of the page caches
+ * and of the heap's freed runs, all of which reclaim gives back, as Linux's
+ * si_mem_available adds its reclaimable kernel memory, less the high watermark,
+ * the reserve among it, which no program is given, as Linux takes off
+ * `totalreserve_pages`; never below 0. Linux keeps back up to half of the
+ * caches as well, for the working set they hold, which here would move the
+ * figure as frames pass between the free count and the caches, and the leak
+ * probes judge it across such moves. Any context.
+ */
+size_t mem_available(void);
 
 /* The free count below which a frame taken calls `mem_watch_low`: 0 while the
  * watch looks at every tick already, and nothing need call it. */

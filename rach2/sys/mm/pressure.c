@@ -197,18 +197,19 @@ static struct spinlock oom_spaces_lock = SPINLOCK_INIT_NAMED("oom_spaces");
 #define STALL_SENT_PART     2560u
 
 /* The rule of swap nearly full (`stall_note`), systemd-oomd's SwapUsedLimit of
- * 90%: a reading that finds SWAP_FULL_TENTHS of swap's slots used, with memory
- * short in its second, makes a victim due at once, chosen among the spaces that
- * hold more than a twentieth of swap, as systemd-oomd chooses among the groups
- * that hold over 5% of it (`mem_oom_kill_in`). A runaway fills swap as it fills
- * memory, and each page it sends out is progress to the rule of a sustained
- * stall, whose time starts only once swap is full and nothing more goes out; in
- * its 20 s the runaway takes every frame reclaim gives back, and the desktop
- * beside it takes no input. systemd-oomd asks for memory 90% used as well;
- * short is the kernel's own sign of that, and a machine whose memory has room
- * loses nothing, whatever its swap holds. After a victim, or none, the rule
- * waits until a reading finds swap under the limit again, since pages in swap
- * that no process owns, a tmpfs file's, would otherwise end a process each
+ * 90%: a reading that finds more than SWAP_FULL_TENTHS of swap's slots used and
+ * of memory too, by what /proc/meminfo's MemAvailable leaves (`mem_available`),
+ * makes a victim due at once, chosen among the spaces that hold more than a
+ * twentieth of swap, as systemd-oomd chooses among the groups that hold over 5%
+ * of it (`mem_oom_kill_in`). A runaway fills swap as it fills memory, and each
+ * page it sends out is progress to the rule of a sustained stall, whose time
+ * starts only once swap is full and nothing more goes out; in its 20 s the
+ * runaway takes every frame reclaim gives back, and the desktop beside it takes
+ * no input. A machine whose memory has room loses nothing, whatever its swap
+ * holds, as pages that no program has used for days leave it full while the
+ * free count passes under a watermark each second. After a victim, or none, the
+ * rule waits until a reading finds swap under the limit again, since pages in
+ * swap that no process owns, a tmpfs file's, would otherwise end a process each
  * second. */
 #define SWAP_FULL_TENTHS 9u
 
@@ -621,6 +622,15 @@ size_t mem_wmark_high(void)
 {
     wmark_ready();
     return wmark_high;
+}
+
+size_t mem_available(void)
+{
+    size_t kept = mem_wmark_high();
+    size_t frames = frame_free_total() + bcache_resident() + pc_resident() + filecache_pages() +
+                    kheap_reclaimable();
+
+    return frames > kept ? frames - kept : 0;
 }
 
 /** Mark the current thread's system call as refused a frame, for
@@ -1993,23 +2003,29 @@ static void stall_wake(void)
     }
 }
 
-/** Judge the rule of swap nearly full at the reading of `now`, with swap's
- * counts in `swapped`, as SWAP_FULL_TENTHS says: 1 when it made a victim
- * due, which ends the reading. The watch's, under `rules_lock`. */
-static int swap_note(uint64_t now, const struct swap_counts *swapped)
+/** Whether `left` of `total` is so little that more than SWAP_FULL_TENTHS is
+ * used. */
+static int nearly_full(uint64_t left, uint64_t total)
 {
-    uint64_t used = swapped->total - swapped->free;
+    return left * 10u < total * (10u - SWAP_FULL_TENTHS);
+}
 
-    if (!swapped->total || used * 10u < swapped->total * SWAP_FULL_TENTHS) {
+/** Judge the rule of swap nearly full, with swap's counts in `swapped` and
+ * `available` frames for programs to have (`mem_available`), as
+ * SWAP_FULL_TENTHS says: 1 when it made a victim due, which ends the reading.
+ * The watch's, under `rules_lock`. */
+static int swap_note(const struct swap_counts *swapped, size_t available)
+{
+    if (!nearly_full(swapped->free, swapped->total)) {
         swap_armed = 1;
         return 0;
     }
-    if (!swap_armed || stall_due || stall_short_at != now) {
+    if (!swap_armed || stall_due || !nearly_full(available, frame_total_count())) {
         return 0;
     }
     swap_armed = 0;
     due_reason = OOM_SWAP;
-    due_swap_used = used;
+    due_swap_used = swapped->total - swapped->free;
     due_swap_total = swapped->total;
     stall_due = 1;
     stall_wake();
@@ -2129,6 +2145,7 @@ static void stall_note(size_t free)
 {
     uint64_t now = tick_count();
     struct stall_reading r;
+    size_t available;
 
     if (free < wmark_low || (kswapd_busy && free < wmark_high)) {
         stall_short = 1;
@@ -2146,9 +2163,10 @@ static void stall_note(size_t free)
     zswap_counts(&r.pooled);
     r.sent = r.swapped.pswpout + r.pooled.zswpout - r.pooled.zswpwb;
     r.swapped.pswpout += r.pooled.zswpout;
+    available = mem_available();
     spin_lock(&rules_lock);
     stall_judge(&r);
-    if (swap_note(now, &r.swapped)) {
+    if (swap_note(&r.swapped, available)) {
         r.calm = 1;
     }
     spin_unlock(&rules_lock);

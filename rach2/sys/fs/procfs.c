@@ -5367,50 +5367,43 @@ static void ap_frames_as_kb(struct procfs_text *t, size_t frames)
  * and the page caches hold, the disk window's and the file page cache's, and
  * KReclaimable the heap's freed runs it keeps mapped for reuse
  * (`kheap_reclaimable`), all of which reclaim gives back under pressure, so
- * MemAvailable is the free count and the three together, as Linux's
- * si_mem_available adds its reclaimable kernel memory, less the high
- * watermark, the reserve among it, which no program is given, as Linux
- * takes off `totalreserve_pages`; never below 0. Linux keeps back up to half
- * of the caches as well, for the working set they hold, which here would
- * move the figure as frames pass between the free count and the caches, and
- * the leak probes judge it across such moves. Shmem is the frames of tmpfs
- * files, memfds, System V segments and shared anonymous memory (mm/shmem.h),
- * which Cached includes, as Linux's does, but not MemAvailable, since only
- * swap can take them. SwapCached, which IGT
- * adds to Cached, is the frames the swap cache holds, and SwapTotal and
- * SwapFree the slots of the swap areas and the free ones (mm/swap.h), and
- * Zswap and Zswapped the frames zswap's pool takes and the pages it holds
- * in them (mm/zswap.h).
- * Active and Inactive, with their anon and file parts, and
+ * MemAvailable counts them with the free frames (`mem_available`). Shmem is
+ * the frames of tmpfs files, memfds, System V segments and shared anonymous
+ * memory (mm/shmem.h), which Cached includes, as Linux's does, but not
+ * MemAvailable, since only swap can take them. SwapCached, which IGT adds to
+ * Cached, is the frames the swap cache holds, and SwapTotal and SwapFree the
+ * slots of the swap areas and the free ones (mm/swap.h), and Zswap and
+ * Zswapped the frames zswap's pool takes and the pages it holds in them
+ * (mm/zswap.h). Active and Inactive, with their anon and file parts, and
  * Unevictable are the page lists (mm/lru.h), which hold the pages processes
  * map: Linux's lists hold its page cache's unmapped pages too, which here
- * Cached counts alone. HeapPages and HeapUsed are the kernel heap's pages
- * and the bytes in use inside it, for a test that makes and frees objects and
- * requires the heap back where it started. RcuPending counts queued
- * callbacks that have yet to return. RmapRecords counts the reverse map's
- * records, one for each user entry that maps a counted frame, RmapLost the
- * mappings since boot that no record could be had for, and RmapStale the
- * records a walk found naming another frame, which a missed change of an
- * entry would leave (mm/rmap.h). LowTotal and LowFree are the window's
- * frames, the memory below HARD_MEMORY_LIMIT that a device can be given and
- * `alloc_kernel_frame` takes from, under Linux's names for its low memory: a
- * test watches LowFree for the pool whose end makes a driver's allocation
- * fail. AnonHugePages is the memory transparent huge pages map, 2 MiB for each
- * one however many address spaces map it, the huge zero page aside
- * (`thp_mapped`). CommitLimit and Committed_AS are the overcommit policy's
- * limit and the pages committed (mm/commit.h, `vm_commit_pages`), which
- * Linux gives under the same names whatever the policy. Slab, last, is the
- * heap's pages but the buffer cache's, which the heap holds and Buffers
- * counts, in kilobytes: the kernel's own objects as Linux's slab holds them,
- * which BusyBox's nmeter adds to MemFree, Buffers and Cached, and subtracts
- * from MemTotal, for the memory in use. Every count is taken before the first
- * append, which may take a page for the heap.
+ * Cached counts alone. HeapPages and HeapUsed are the kernel heap's pages and
+ * the bytes in use inside it, for a test that makes and frees objects and
+ * requires the heap back where it started. RcuPending counts queued callbacks
+ * that have yet to return. RmapRecords counts the reverse map's records, one
+ * for each user entry that maps a counted frame, RmapLost the mappings since
+ * boot that no record could be had for, and RmapStale the records a walk found
+ * naming another frame, which a missed change of an entry would leave
+ * (mm/rmap.h). LowTotal and LowFree are the window's frames, the memory below
+ * HARD_MEMORY_LIMIT that a device can be given and `alloc_kernel_frame` takes
+ * from, under Linux's names for its low memory: a test watches LowFree for the
+ * pool whose end makes a driver's allocation fail. AnonHugePages is the memory
+ * transparent huge pages map, 2 MiB for each one however many address spaces
+ * map it, the huge zero page aside (`thp_mapped`). CommitLimit and
+ * Committed_AS are the overcommit policy's limit and the pages committed
+ * (mm/commit.h, `vm_commit_pages`), which Linux gives under the same names
+ * whatever the policy. Slab, last, is the heap's pages but the buffer cache's,
+ * which the heap holds and Buffers counts, in kilobytes: the kernel's own
+ * objects as Linux's slab holds them, which BusyBox's nmeter adds to MemFree,
+ * Buffers and Cached, and subtracts from MemTotal, for the memory in use.
+ * Every count is taken before the first append, which may take a page for the
+ * heap.
  */
 static int procfs_gen_meminfo(struct procfs_text *t)
 {
     size_t total = frame_total_count();
     size_t free_frames = frame_free_total();
-    size_t kept = mem_wmark_high();
+    size_t available = mem_available();
     size_t low_total = frame_window_total_count();
     size_t low_free = frame_window_free_count();
     uint32_t buffers = bcache_resident();
@@ -5419,7 +5412,7 @@ static int procfs_gen_meminfo(struct procfs_text *t)
     uint32_t anon_huge = thp_mapped();
     uint32_t rcu_pending = rcu_callbacks_pending();
     uint32_t heap_pages = 0;
-    size_t heap_bytes = 0, available;
+    size_t heap_bytes = 0;
     size_t commit_limit_frames = commit_limit();
     size_t committed = vm_commit_pages();
     struct lru_counts lru;
@@ -5440,8 +5433,7 @@ static int procfs_gen_meminfo(struct procfs_text *t)
     ap_str(t, "MemFree:        ");
     ap_frames_as_kb(t, free_frames);
     ap_str(t, "MemAvailable:   ");
-    available = free_frames + buffers + cached + kreclaim;
-    ap_frames_as_kb(t, available > kept ? available - kept : 0);
+    ap_frames_as_kb(t, available);
     ap_str(t, "Buffers:        ");
     ap_frames_as_kb(t, buffers);
     ap_str(t, "Cached:         ");
