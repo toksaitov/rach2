@@ -221,7 +221,7 @@ struct unmap_batch;
  * thread's count of its short rounds before it may take protected
  * frames, kept across its batches (`reclaim_batch`). */
 struct mem_low_state {
-    int passed;       /* a source passed over a protected frame */
+    uint32_t passed;  /* protected frames its round's sources passed over */
     int override;     /* the unprotected pass found too little */
     uint32_t epoch;   /* `low_epoch` (pressure.c) as `scanned` began */
     uint64_t scanned; /* entries its short rounds were let look at since */
