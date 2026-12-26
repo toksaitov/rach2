@@ -109,7 +109,14 @@ Terminals report input when the line discipline has data ready.
 The console and a pseudoterminal slave report writable readiness while
 output runs and the write lock is free, as on Linux.
 A slave with its master open also needs room in the master's buffer.
-Pseudoterminals report peer hangup.
+Once the last descriptor of a pseudoterminal's slave has closed, its
+master reports
+.Dv POLLHUP ,
+with
+.Dv POLLIN
+only while output is unread.
+A slave whose master has closed reports
+.Dv POLLHUP .
 The console reports input only on a descriptor open for reading, and
 its writable readiness is independent of the descriptor's access mode.
 A write through a read-only descriptor fails with

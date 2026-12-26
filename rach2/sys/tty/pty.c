@@ -1027,12 +1027,11 @@ int32_t pty_master_writev(fd_entry_t *e, const struct kernel_iovec *iov, int cou
 }
 
 /** Report the master's readiness, all on m_read_wq, as Linux's n_tty_poll:
- * POLLIN and POLLRDNORM when the ring has output or the slave has hung up,
- * POLLHUP once it has, its last description closed since one opened
- * (`hung_up`), and neither before any slave has opened; POLLIN, POLLRDNORM
- * and POLLPRI for pending packet status; and POLLOUT and POLLWRNORM while
- * the slave's discipline has room for a line and no TCOOFF stopped the
- * master. */
+ * POLLIN and POLLRDNORM when the ring has output; POLLHUP once the slave has
+ * hung up, its last description closed since one opened (`hung_up`), which
+ * makes nothing readable; POLLIN, POLLRDNORM and POLLPRI for pending packet
+ * status; and POLLOUT and POLLWRNORM while the slave's discipline has room for
+ * a line and no TCOOFF stopped the master. */
 static short ptm_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
     struct pty *p = (struct pty *)e->priv;
@@ -1043,7 +1042,7 @@ static short ptm_poll(fd_entry_t *e, short events, struct wait_queue **wq)
         *wq = &p->m_read_wq;
     }
     flags = tty_lock(&p->slave);
-    if (pty_m_avail(p) != 0 || p->hung_up) {
+    if (pty_m_avail(p) != 0) {
         revents |= (short)(events & (POLLIN | POLLRDNORM));
     }
     if (p->packet && p->pktstatus) {

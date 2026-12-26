@@ -23,8 +23,9 @@
  *   neither POLLIN nor POLLHUP, a non-blocking read EAGAIN, and a reader
  *   blocks (`master-unopened`). With the slave open twice, the reader takes
  *   the byte the slave writes, and closing one slave description hangs
- *   nothing up (`master-open`). Only the last close gives POLLHUP and
- *   POLLIN, and a read EIO (`master-hangup`).
+ *   nothing up (`master-open`). Only the last close gives POLLHUP, with
+ *   POLLIN while output is unread and then alone, and a read EIO
+ *   (`master-hangup`).
  * * Closing the master gives two canonical readers blocked on the slave the
  *   end of input, and again on a second read, with SIGHUP ignored and then
  *   with it blocked; a line queued before the close is read in short reads,
@@ -731,20 +732,31 @@ static const char *master_open(void)
 }
 
 /**
- * The row `master-hangup`, after `master_open`: close the last slave
- * description; poll must then give the master POLLIN and POLLHUP, and a
- * read must be EIO. Returns NULL, or what failed.
+ * The row `master-hangup`, after `master_open`: write a byte to the slave and
+ * close its last description; poll must then give the master POLLIN and
+ * POLLHUP, and once the byte is read POLLHUP alone, as Linux's, and a read
+ * must be EIO. Returns NULL, or what failed.
  */
 static const char *master_hangup(void)
 {
     char byte;
     int ev;
 
+    if (sys_write(mrow_slave[1], "y", 1) != 1) {
+        return "the slave would not take its last byte";
+    }
     sys_close(mrow_slave[1]);
     mrow_slave[1] = -1;
     ev = poll_now(mrow_master);
-    if (ev < 0 || (ev & (POLLIN | POLLHUP)) != (POLLIN | POLLHUP)) {
-        return "poll did not give POLLIN and POLLHUP after the slave's last close";
+    if (ev != (POLLIN | POLLHUP)) {
+        return "poll did not give POLLIN and POLLHUP with output left at the slave's last close";
+    }
+    if (sys_read(mrow_master, &byte, 1) != 1 || byte != 'y') {
+        return "the master did not read what the slave wrote before its last close";
+    }
+    ev = poll_now(mrow_master);
+    if (ev != POLLHUP) {
+        return "poll did not give POLLHUP alone once the slave's output was read";
     }
     if (sys_read(mrow_master, &byte, 1) != -EIO) {
         return "a read of the master after the slave's last close was not EIO";
