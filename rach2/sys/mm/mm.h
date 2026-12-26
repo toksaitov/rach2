@@ -218,12 +218,14 @@ struct mm {
     /* The pass of swapoff that last brought this space's pages back
      * (`swap_area_drain`), so that each pass reads each space once. */
     uint32_t swap_pass;
-    /* Whether process_mrelease or the choice of a victim has freed the
-     * private pages of the space of a dying process (`mem_oom_reap`), as
-     * Linux's MMF_OOM_SKIP and MMF_UNSTABLE: no fault backs a page in it
-     * again, and a second call has nothing to do and answers 0. 0 in a new
-     * space and in a fork's copy. */
+    /* Whether process_mrelease or the choice of a victim frees or has freed
+     * the private pages of the space of a dying process (`mem_oom_reap`), as
+     * Linux's MMF_UNSTABLE: no fault backs a page in it again, and a second
+     * call has nothing to do and answers 0. And whether that is over, as
+     * Linux's MMF_OOM_SKIP: the pages are back, and no choice of a victim
+     * waits for them. Both 0 in a new space and in a fork's copy. */
     uint32_t reaped;
+    volatile uint32_t reap_over;
     /* MM_OOM_VICTIM once every process using this space has been sent SIGKILL
      * by the OOM path, MM_OOM_ENDED once its last user has freed its pages, and
      * 0 before both. */
@@ -232,10 +234,11 @@ struct mm {
      * waits for (pressure.c), which holds the record (`mm_hold`) until the
      * last user has freed them or a reap has taken them: the next space on
      * it, the id of the memory group the victim was in (`group_of`), and the
-     * tick at which a reap first found the regions' lock taken, or 0. */
+     * tick from which a choice waits for a reap, that at which one first found
+     * the regions' lock taken and then that at which one began, or 0. */
     struct mm *oom_next;
     int oom_group;
-    uint64_t oom_refused;
+    uint64_t reap_since;
     /* The reserve's ranking of the spaces that ask for frames (pressure.c,
      * `rank_note`), in its seconds: the last in which a thread of the space
      * was given or refused a frame, the last whose ranking read the space,

@@ -533,14 +533,14 @@ static long pvm_release(process_t *t)
             break;
         }
     }
-    if (mm && !mm->reaped) {
+    if (mm && !mm->reap_over) {
         dying = pvm_dying(t->tg) && !pvm_shared_alive(mm, t->tg);
     }
     tasklist_read_unlock(flags);
     if (!mm) {
         return -ESRCH;
     }
-    rc = dying || mm->reaped ? 0 : -EINVAL;
+    rc = dying || mm->reap_over ? 0 : -EINVAL;
     if (dying) {
         (void)mem_oom_reap(mm, 0);
     }

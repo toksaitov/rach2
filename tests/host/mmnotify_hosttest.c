@@ -23,37 +23,37 @@
  * host-cflags: -U__PTRDIFF_TYPE__ -D__PTRDIFF_TYPE__=int
  *
  * mm_model.h includes paging.c whole over a model of the page tables, and
- * pressure.c is the kernel's, over caches that give nothing back and a
- * signal path that reaches only the reap rows' victim. The rows:
- * a registered range is called for each change that overlaps it, with the
- * part they share, its count raised, and not for a change outside it or in
- * another address space; a range may unregister itself in its call, and one
- * unregistered is called no more; the end of the address space unregisters
- * each range and calls it with MMN_RELEASE and its whole range, an empty
- * range among them. paging.c tells a fork's write-protection of a private
- * region (MMN_PROTECT), each copy a write makes of a shared page (MMN_COW)
- * and a device's taking back of its pages (MMN_TRUNCATE), the last two
- * counted under way across the notice (`mmn_change_begin`) and the first,
- * under the write lock, not. Below the min
- * mark, direct reclaim asks the shrinkers, the last registered first, for
- * what the caches did not give, one batch of 32 frames at most, and lets none
- * sleep; above it no one is asked. The unmapped pages of mapped files are asked
- * for their part of a batch while swap takes the rest, and a turn of kswapd
- * that gets nothing goes on until their walk has come round: past a run of
- * locked pages to the clean ones behind it, with a share that comes to nothing
- * too, and no longer when a file's lock is held. Two faults of one page
- * interleaved across a file's fill, which lets the regions' lock go, map it
- * once, and a device's page taken back during the device's call is asked for
- * again. The first fault of an object that asks it maps its whole region, up to
- * the object's end, a batch at a time; a zap during a batch's calls maps
+ * pressure.c is the kernel's, over caches that give nothing back and a signal
+ * path that reaches only the reap rows' victim. The rows: a registered range
+ * is called for each change that overlaps it, with the part they share, its
+ * count raised, and not for a change outside it or in another address space; a
+ * range may unregister itself in its call, and one unregistered is called no
+ * more; the end of the address space unregisters each range and calls it with
+ * MMN_RELEASE and its whole range, an empty range among them. paging.c tells a
+ * fork's write-protection of a private region (MMN_PROTECT), each copy a write
+ * makes of a shared page (MMN_COW) and a device's taking back of its pages
+ * (MMN_TRUNCATE), the last two counted under way across the notice
+ * (`mmn_change_begin`) and the first, under the write lock, not. Below the min
+ * mark, direct reclaim asks the shrinkers, the last registered first, for what
+ * the caches did not give, one batch of 32 frames at most, and lets none
+ * sleep; above it no one is asked. The unmapped pages of mapped files are
+ * asked for their part of a batch while swap takes the rest, and a turn of
+ * kswapd that gets nothing goes on until their walk has come round: past a run
+ * of locked pages to the clean ones behind it, with a share that comes to
+ * nothing too, and no longer when a file's lock is held. Two faults of one
+ * page interleaved across a file's fill, which lets the regions' lock go, map
+ * it once, and a device's page taken back during the device's call is asked
+ * for again. The first fault of an object that asks it maps its whole region,
+ * up to the object's end, a batch at a time; a zap during a batch's calls maps
  * nothing of the batch, and a region cut short maps what remains. A zap walk
  * that waits for one space's lock zaps again a space that faulted the object
  * back in while it waited. The out-of-memory killer ends a process whose space
- * a reader holds past its end, and the next choice reaps the space: its private
- * pages are freed and its memfd's region removed, the memfd's pages freed with
- * it, while a disk file's shared region stays; the choice after waits for the
- * space no more. `--lock-only` runs the rows of faults that let the regions'
- * lock go, and the walk, alone.
+ * a reader holds past its end, and the next choice reaps the space: its
+ * private pages are freed and its memfd's region removed, the memfd's pages
+ * freed with it, while a disk file's shared region stays; a choice made during
+ * the reap waits, as one does for a second when the regions' lock refuses the
+ * reap, and the choice after waits for the space no more. `--lock-only` runs
+ * the rows of faults that let the regions' lock go, and the walk, alone.
  *
  * Returns 0 when every row passes, 1 otherwise.
  */
@@ -433,10 +433,13 @@ unsigned long mmu_user_table_pages(const page_dir_t *dir)
     return 0;
 }
 
-/** 0: no row waits for a victim's space. */
+/* The time in ticks, which the reap's rows move. */
+static uint64_t model_ticks;
+
+/** The model's time. */
 uint64_t tick_count(void)
 {
-    return 0;
+    return model_ticks;
 }
 
 /** `n` divided by `d`, with the remainder in `*rem` when it is not NULL. */
@@ -1287,17 +1290,47 @@ static int choice(int *group)
     return rc;
 }
 
+/* What a choice answered while B's space was being reaped, what one answered a
+ * second into the reap, and how often the range was called. */
+static int amid_rc, late_rc, amid_calls;
+
+/** Choose a victim, with A to be had, while the space of `r` is reaped, as a
+ * program that finds memory short on another processor does, and a second
+ * later, with none to be had. */
+static void choose_amid(struct mmn_range *r, int event, uintptr_t start, uintptr_t end)
+{
+    int group;
+
+    (void)r;
+    (void)start;
+    (void)end;
+    if (event == MMN_DROP) {
+        oom_target = &proc_a;
+        amid_rc = choice(&group);
+        amid_calls++;
+        oom_target = NULL;
+        model_ticks += TICK_HZ;
+        late_rc = choice(&group);
+        oom_target = &proc_b;
+    }
+}
+
+static const struct mmn_ops amid_ops = {choose_amid};
+
 /**
  * The killer ends B, whose space holds a written private region, a memfd
- * mapped shared and a disk file mapped shared. B lets the space go, but a
- * reader of its memory still holds it. The next choice reaps the space: the
- * private pages are freed, the memfd's region is removed and the memfd's
- * pages with it, since the region had the last reference, and the disk
- * file's region, whose pages are the file cache's, stays. Once reaped, the
- * space is waited for no more.
+ * mapped shared and a disk file mapped shared. While B sleeps and its regions'
+ * lock refuses the reap, a choice waits a second and ends no other process. B
+ * lets the space go, but a reader of its memory still holds it. The next choice
+ * reaps the space: the private pages are freed, the memfd's region is removed
+ * and the memfd's pages with it, since the region had the last reference, and
+ * the disk file's region, whose pages are the file cache's, stays. A choice
+ * made meanwhile waits, for a second at most. Once reaped, the space is waited
+ * for no more.
  */
 static void reap_rows(void)
 {
+    static struct mmn_range range;
     uintptr_t priv;
     int rc, group = -1;
 
@@ -1319,10 +1352,30 @@ static void reap_rows(void)
     rc = choice(&group);
     check(rc == 1 && group == 0 && mm_b.oom_victim && oom_signals == 1, "the killer ends B");
 
-    proc_b.mm = NULL;
+    model_ticks = 100;
+    proc_b.uninterruptible = 1;
+    mmap_read_lock(&mm_b);
+    oom_target = &proc_a;
     rc = choice(&group);
-    check(rc == -1 && mm_b.reaped && !mmap_held(&mm_b, 0),
+    model_ticks += TICK_HZ - 1;
+    check(rc == -1 && choice(&group) == -1 && oom_signals == 1 && !mm_b.reaped,
+          "while B sleeps and its regions' lock is taken, a choice waits and does not end A");
+    oom_target = NULL;
+    model_ticks++;
+    check(choice(&group) == 0, "after a second it waits for B no more");
+    oom_target = &proc_b;
+    mmap_unlock(&mm_b);
+    proc_b.uninterruptible = 0;
+
+    proc_b.mm = NULL;
+    mmn_register(&mm_b, &range, VO, VO + P, &amid_ops, NULL);
+    rc = choice(&group);
+    mmn_unregister(&range);
+    check(rc == -1 && mm_b.reaped && mm_b.reap_over && !mmap_held(&mm_b, 0),
           "once B has let its space go to a reader, the next choice reaps the space and waits");
+    check(amid_calls == 1 && amid_rc == -1 && oom_signals == 1,
+          "a choice made while the space is reaped waits too, and does not end A");
+    check(late_rc == 0, "nor does one wait for a reap longer than a second");
     check(vm_find(&mm_b.vm, VO) != NULL && pte_of(&dir_b, VO) == 0 && frame_word(priv) == 0u,
           "the private page is freed and its region stays");
     check(vm_find(&mm_b.vm, VO + 4 * P) == NULL && memfd.released == 1 &&

@@ -90,9 +90,9 @@ static volatile uint32_t oom_chosen;
 static struct mm *oom_spaces;
 static struct spinlock oom_spaces_lock = SPINLOCK_INIT_NAMED("oom_spaces");
 
-/* How long a choice waits for a space that no process uses, while the
- * space's regions' lock refuses its reap: a second, as Linux's reaper tries
- * ten times a tenth of a second apart before it sets MMF_OOM_SKIP
+/* How long a choice waits for a space while the space's regions' lock refuses
+ * its reap, and again while a reap is under way: a second, as Linux's reaper
+ * tries ten times a tenth of a second apart before it sets MMF_OOM_SKIP
  * (mm/oom_kill.c). */
 #define OOM_REAP_WAIT TICK_HZ
 
@@ -3047,7 +3047,7 @@ static void oom_kill(const struct oom_choice *c, int reason)
 
     flags = spin_lock_irqsave(&oom_spaces_lock);
     mm->oom_group = oom_group_of(victim);
-    mm->oom_refused = 0;
+    mm->reap_since = 0;
     if (arch_atomic_cmpxchg(&mm->oom_victim, 0, MM_OOM_VICTIM) == 0) {
         mm_hold(mm);
         mm->oom_next = oom_spaces;
@@ -3085,6 +3085,21 @@ static void oom_kill(const struct oom_choice *c, int reason)
     tasklist_read_unlock(flags);
 }
 
+/** The ticks for which a choice has waited for a reap of `mm`, from now on when
+ * it is the first to wait or, with `begins`, when a reap begins. */
+static uint64_t reap_waited(struct mm *mm, int begins)
+{
+    uint32_t flags = spin_lock_irqsave(&oom_spaces_lock);
+    uint64_t now = tick_count(), waited;
+
+    if (begins || mm->reap_since == 0) {
+        mm->reap_since = now;
+    }
+    waited = now - mm->reap_since;
+    spin_unlock_irqrestore(&oom_spaces_lock, flags);
+    return waited;
+}
+
 /** A region removed whole keeps every other region where it is
  * (`vm_detach`), so the next one is taken before the removal. */
 int mem_oom_reap(struct mm *mm, int try)
@@ -3097,6 +3112,8 @@ int mem_oom_reap(struct mm *mm, int try)
         return 0;
     }
     if (!mm->reaped) {
+        (void)reap_waited(mm, 1);
+        k_barrier();
         mm->reaped = 1;
         paging_zap_note(mm);
         for (r = vm_first(&mm->vm); r; r = next) {
@@ -3111,6 +3128,8 @@ int mem_oom_reap(struct mm *mm, int try)
                 unmap_user_range(mm, r->start, r->end);
             }
         }
+        k_barrier();
+        mm->reap_over = 1;
     }
     mmap_unlock(mm);
     return 1;
@@ -3119,14 +3138,16 @@ int mem_oom_reap(struct mm *mm, int try)
 /**
  * Whether the pages of the victim's space `mm` are still to come back: 1
  * while a process that uses it can run to its end or its last user frees
- * it, 0 once a reap has taken them. A space that only holders keep, a
- * reader of the victim's memory or khugepaged, or whose every user sleeps
- * where SIGKILL cannot end it, is reaped now, as Linux's reaper reaps it
- * whatever holds it, and the answer is 1 so that the fault tries again with
- * the pages back. A reap the regions' lock refuses is waited for, by a
- * space that no process uses, for OOM_REAP_WAIT from the first refusal,
- * since its holder may never let the lock go, and not at all by one whose
- * users sleep, as before there was a reap.
+ * it, or while a reap takes them, 0 once a reap has. A reap of 460 MiB lasts
+ * some milliseconds, in which memory is as short as before. A space that only
+ * holders keep, a reader of the victim's memory or khugepaged, or whose every
+ * user sleeps, is reaped now, as Linux's reaper reaps it whatever holds it,
+ * and the answer is 1 so that the fault tries again with the pages back. A
+ * thread that waits in reclaim counts as asleep until it runs again, though
+ * SIGKILL has woken it. A choice waits OOM_REAP_WAIT at most from the first
+ * reap the regions' lock refuses, since its holder may never let it go, and as
+ * long from the start of one, which a device that maps the pages may hold up;
+ * the pages a longer one has given back end the shortage themselves.
  *
  * The reap may sleep, so the caller has no choice of a victim begun. The
  * caller may be a fault, which enters with interrupts off and outside any
@@ -3138,21 +3159,20 @@ int mem_oom_reap(struct mm *mm, int try)
 static int oom_space_dying(struct mm *mm)
 {
     const process_t *p;
-    int users = 0, reaped;
-    uint32_t irq, in_call, flags;
-    uint64_t now, waited = 0;
+    int reaped;
+    uint32_t irq, in_call;
 
-    if (mm->reaped) {
+    if (mm->reap_over) {
         return 0;
+    }
+    if (mm->reaped) {
+        return reap_waited(mm, 0) < OOM_REAP_WAIT;
     }
     irq = tasklist_read_lock();
     proc_for_each(p)
     {
-        if (p->state != PROC_UNUSED && p->mm == mm) {
-            if (!p->uninterruptible) {
-                break;
-            }
-            users++;
+        if (p->state != PROC_UNUSED && p->mm == mm && !p->uninterruptible) {
+            break;
         }
     }
     tasklist_read_unlock(irq);
@@ -3163,21 +3183,12 @@ static int oom_space_dying(struct mm *mm)
     in_call = current_proc->in_syscall;
     current_proc->in_syscall = 1;
     arch_irq_enable();
-    reaped = mem_oom_reap(mm, 1);
-    if (!reaped) {
-        flags = spin_lock_irqsave(&oom_spaces_lock);
-        now = tick_count();
-        if (mm->oom_refused == 0) {
-            mm->oom_refused = now;
-        }
-        waited = now - mm->oom_refused;
-        spin_unlock_irqrestore(&oom_spaces_lock, flags);
-    }
+    reaped = mem_oom_reap(mm, 1) || reap_waited(mm, 0) < OOM_REAP_WAIT;
     mm_put(mm);
     mm_reap();
     kirq_restore(irq);
     current_proc->in_syscall = in_call;
-    return reaped || (users == 0 && waited < OOM_REAP_WAIT);
+    return reaped;
 }
 
 /** The place of `mm` on the list of the victims' spaces, or the list's end.
@@ -3203,7 +3214,7 @@ static struct mm *oom_space_from(struct mm *mm, int (*member)(int group, const v
 
     for (; mm; mm = next) {
         next = mm->oom_next;
-        if (mm->reaped) {
+        if (mm->reap_over) {
             *oom_space_link(mm) = next;
             mm_unhold(mm);
         } else if (!member || member(mm->oom_group, arg)) {
@@ -3217,8 +3228,8 @@ static struct mm *oom_space_from(struct mm *mm, int (*member)(int group, const v
 /**
  * Whether the pages of a victim among `member`'s are still to come back: a
  * process that uses its space can run to its end, its last user is freeing it,
- * or a reap of a space that only holders keep has just given them back or waits
- * a second at most for the space's regions' lock (`mem_oom_reap`).
+ * or a reap gives them back, for a second at most, has just done so or waits a
+ * second at most for the space's regions' lock (`mem_oom_reap`).
  *
  * `oom_space_dying` may sleep, so the walk holds the space's record across it
  * and not the list's lock: the space's last user may free it and

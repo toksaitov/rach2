@@ -525,8 +525,8 @@ void mem_uncharge(int id, uint32_t pages);
  * `mem_oom_end`, or 0 when the caller is to wait and try its allocation again,
  * since the pages of an earlier victim among them are still to come back or
  * another thread chooses. An earlier victim's do while a process that uses its
- * space can run to its end, its last user is freeing it, or a reap of a space
- * that only holders keep has just given them back or waits a second at most for
+ * space can run to its end, its last user is freeing it, or a reap gives them
+ * back, for a second at most, has just done so or waits a second at most for
  * the space's regions' lock (`mem_oom_reap`). The reap may sleep; the choice is
  * only tried for, so the caller may hold a lock that another chooser waits for.
  * With no spinlock held, in a process.
