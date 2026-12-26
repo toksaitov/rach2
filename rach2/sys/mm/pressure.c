@@ -1629,7 +1629,6 @@ static void reclaim_throttle(uint32_t ticks, int refused)
 {
     uint64_t until[3];
     unsigned long pflags;
-    int asleep;
 
     if (!current_proc || proc_is_kthread(current_proc) || !kirq_enabled() || in_interrupt()) {
         sched_give_way();
@@ -1640,11 +1639,9 @@ static void reclaim_throttle(uint32_t ticks, int refused)
     until[2] = refused;
     count_one(&throttles);
     psi_memstall_enter(&pflags);
-    asleep = psi_memsleep_enter();
     (void)proc_wait_set(until[0], 0, 0, 0);
     (void)wq_wait_event_killable(&throttle_wq, throttle_done, until, "reclaim_throttle");
     (void)proc_wait_set(0, 0, 0, 0);
-    psi_memsleep_leave(asleep);
     psi_memstall_leave(&pflags);
 }
 
@@ -2619,7 +2616,6 @@ void mem_high_return(void)
     uint32_t pages = current_proc->memcg_high, ticks;
     uint64_t until;
     unsigned long pflags;
-    int asleep;
 
     current_proc->memcg_high = 0;
     if (pages == 0 || !charge_ops || !charge_ops->high_delay || current_proc->tg->exiting) {
@@ -2631,11 +2627,9 @@ void mem_high_return(void)
     }
     until = tick_count() + ticks;
     psi_memstall_limit_enter(&pflags);
-    asleep = psi_memsleep_enter();
     (void)proc_wait_set(until, 0, 0, 0);
     (void)wq_wait_event_killable(&high_wq, high_done, &until, "memcg_high");
     (void)proc_wait_set(0, 0, 0, 0);
-    psi_memsleep_leave(asleep);
     psi_memstall_limit_leave(&pflags);
 }
 

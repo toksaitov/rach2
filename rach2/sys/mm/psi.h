@@ -35,14 +35,12 @@
 #define PSI_CPU 2
 
 /* The bits of a thread's `psi_flags`: stalled on memory, waiting for a
- * disk, asleep while stalled on memory, stalled on memory for its group's
- * limit (`psi_memstall_limit_enter`), and ready or running while stalled on
- * memory and marked asleep or waiting for a disk (`psi_sched_note`). */
+ * disk, stalled on memory for its group's limit (`psi_memstall_limit_enter`),
+ * and ready or running while stalled on memory (`psi_sched_note`). */
 #define PSI_TF_MEM   1u
 #define PSI_TF_IO    2u
-#define PSI_TF_SLEEP 4u
-#define PSI_TF_LIMIT 8u
-#define PSI_TF_WOKEN 16u
+#define PSI_TF_LIMIT 4u
+#define PSI_TF_READY 8u
 
 /* The most bytes `psi_text` writes, its terminating 0 among them. */
 #define PSI_TEXT_MAX 160
@@ -77,14 +75,6 @@ int psi_io_enter(void);
 
 /** End the wait `psi_io_enter` began. */
 void psi_io_leave(int token);
-
-/** Mark the calling thread, stalled on memory, as asleep, as a throttle's
- * wait is, so that it counts as a thread with work although it is not
- * ready: returns what `psi_memsleep_leave` takes. */
-int psi_memsleep_enter(void);
-
-/** End the sleep `psi_memsleep_enter` began. */
-void psi_memsleep_leave(int token);
 
 /** A cgroup's record of pressure, which its group keeps in `psi` and
  * frees with `psi_group_free`: NULL when the heap has no room. `unit` is
@@ -133,9 +123,9 @@ int psi_unit_holds(uint32_t unit, const struct process *p);
 /**
  * Follow a change of the scheduler's: `p` was made ready, switched away from or
  * switched to, and the threads ready to run may have changed in number. `p`'s
- * PSI_TF_WOKEN is set while it is ready or running, stalled on memory and
- * marked asleep or waiting for a disk, so that it counts as stalled and not
- * as work, as Linux counts a woken task in its stall as
+ * PSI_TF_READY is set while it is ready or running and stalled on memory, so
+ * that it counts as stalled and not as work, and cleared while it sleeps, so
+ * that no other thread's work is taken for its stall, as Linux counts a task as
  * TSK_MEMSTALL_RUNNING; and when the states move, the time since the last
  * change is added to the states that held, as Linux's psi_task_change and
  * psi_task_switch count at every enqueue, dequeue and switch. A processor

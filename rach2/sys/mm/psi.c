@@ -112,15 +112,11 @@ static struct spinlock psi_lock = SPINLOCK_INIT_NAMED("psi");
 /* The groups' lock, taken under the run queues' lock and before `psi_lock`. */
 static struct spinlock groups_lock = SPINLOCK_INIT_NAMED("psi_groups");
 
-/* The threads stalled on memory that neither wait for a disk nor sleep,
- * and so run; those that wait for one, a refault's read; those that sleep,
- * a throttle's wait; and every thread waiting for a disk, the second among
- * them. Under `psi_lock`. */
-static uint32_t nr_mem_run, nr_mem_io, nr_mem_sleep, nr_io;
-
-/* The threads of `nr_mem_io` and `nr_mem_sleep` that are ready or running
- * (PSI_TF_WOKEN). Under `psi_lock`. */
-static uint32_t mem_woken;
+/* The threads stalled on memory; those of them that are ready or running
+ * (PSI_TF_READY), as Linux counts TSK_MEMSTALL and TSK_MEMSTALL_RUNNING; those
+ * of them that wait for a disk, a refault's read; and every thread waiting for
+ * a disk, the third among them. Under `psi_lock`. */
+static uint32_t nr_mem, nr_mem_ready, nr_mem_io, nr_io;
 
 /* The processors in each state, of `of` that have a thread to run or one
  * stalled. */
@@ -232,30 +228,22 @@ static void psi_count(void)
  * memory holds where a thread stalled on memory is, full of memory where no
  * thread that does work is, and the like for the disks; some of the
  * processors where more threads are ready than processors. Linux has no
- * full of the processors for the whole machine. The threads stalled on
- * memory that are not asleep in a throttle or a disk's wait are taken to be
- * among the ready, as many as there are, and the rest to sleep on a mutex or
- * another wait inside the stall: those still have work, as Linux counts a
- * task's TSK_MEMSTALL whether or not it runs, and without them a stall whose
- * threads all waited for one lock counted nothing. Those asleep in a throttle
- * or a disk's wait that are ready or running (PSI_TF_WOKEN) are among the
- * ready, and count as stalled and not as work. Under `psi_lock`.
+ * full of the processors for the whole machine. The ready threads that are not
+ * stalled on memory do work. A stalled one has work whether it runs or sleeps,
+ * for a disk, for a lock or in a throttle, as Linux counts a task's
+ * TSK_MEMSTALL, and takes nothing from the work of the others while it sleeps.
+ * Under `psi_lock`.
  */
 static void psi_share(struct psi_shares *s)
 {
-    uint32_t cpus = (uint32_t)smp_cpu_count(), ready = sched_nr_runnable(), mem, work, asleep, n;
-    uint32_t waits = nr_mem_io + nr_mem_sleep, woken, others;
+    uint32_t cpus = (uint32_t)smp_cpu_count(), ready = sched_nr_runnable(), work, n;
 
     ready_seen = ready;
-    woken = lesser(lesser(mem_woken, waits), ready);
-    others = ready - woken;
-    mem = nr_mem_run + waits;
-    work = others > nr_mem_run ? others - nr_mem_run : 0;
-    asleep = nr_mem_run > others ? nr_mem_run - others : 0;
-    n = lesser(ready + asleep + nr_io + nr_mem_sleep - woken, cpus);
+    work = ready - lesser(nr_mem_ready, ready);
+    n = lesser(work + nr_mem + nr_io - nr_mem_io, cpus);
     s->of = n;
-    s->share[STATE_SOME(PSI_MEM)] = lesser(mem, n);
-    s->share[STATE_FULL(PSI_MEM)] = lesser(mem, n - lesser(work, n));
+    s->share[STATE_SOME(PSI_MEM)] = lesser(nr_mem, n);
+    s->share[STATE_FULL(PSI_MEM)] = lesser(nr_mem, n - lesser(work, n));
     s->share[STATE_SOME(PSI_IO)] = lesser(nr_io, n);
     s->share[STATE_FULL(PSI_IO)] = lesser(nr_io, n - lesser(ready, n));
     s->share[STATE_SOME(PSI_CPU)] = lesser(ready > cpus ? ready - cpus : 0, n);
@@ -405,13 +393,11 @@ static int psi_may_mark(void)
     return current_proc && !in_interrupt();
 }
 
-/** PSI_TF_WOKEN for a thread with the marks `f`, ready or running when
- * `ready`: set when it is stalled on memory and marked asleep in a throttle
- * or waiting for a disk, and yet ready, woken and not yet past its mark or
- * not yet asleep, as Linux's TSK_MEMSTALL_RUNNING; else 0. */
-static uint32_t psi_woken(uint32_t f, int ready)
+/** PSI_TF_READY for a thread with the marks `f`, ready or running when
+ * `ready`: set when it is stalled on memory, else 0. */
+static uint32_t psi_ready(uint32_t f, int ready)
 {
-    return ready && (f & PSI_TF_MEM) && (f & (PSI_TF_SLEEP | PSI_TF_IO)) ? PSI_TF_WOKEN : 0;
+    return ready && (f & PSI_TF_MEM) ? PSI_TF_READY : 0;
 }
 
 /** Add a thread with the marks `f` to the counts, `d` 1, or take it off
@@ -424,15 +410,12 @@ static void psi_tally(uint32_t f, uint32_t d)
     if (!(f & PSI_TF_MEM)) {
         return;
     }
+    nr_mem += d;
     if (f & PSI_TF_IO) {
         nr_mem_io += d;
-    } else if (f & PSI_TF_SLEEP) {
-        nr_mem_sleep += d;
-    } else {
-        nr_mem_run += d;
     }
-    if (f & PSI_TF_WOKEN) {
-        mem_woken += d;
+    if (f & PSI_TF_READY) {
+        nr_mem_ready += d;
     }
 }
 
@@ -462,14 +445,14 @@ static void psi_link(process_t *p, uint32_t f)
     }
 }
 
-/** Give thread `p` the marks `f`, its PSI_TF_WOKEN set by `ready`, moving
+/** Give thread `p` the marks `f`, its PSI_TF_READY set by `ready`, moving
  * it between the counts, and set the shares again (`psi_change`). The marks
  * are stored in one write, so that the scheduler's note, which reads them
  * without the lock, never finds half of a change. Under `psi_lock`. */
 static void psi_mark(process_t *p, uint32_t f, int ready)
 {
     psi_tally(p->psi_flags, 0xFFFFFFFFu);
-    f = (f & ~PSI_TF_WOKEN) | psi_woken(f, ready);
+    f = (f & ~PSI_TF_READY) | psi_ready(f, ready);
     psi_tally(f, 1u);
     psi_link(p, f);
     p->psi_flags = f;
@@ -564,32 +547,6 @@ void psi_io_leave(int token)
     kirq_restore(flags);
 }
 
-int psi_memsleep_enter(void)
-{
-    uint32_t flags;
-
-    if (!psi_may_mark() || (current_proc->psi_flags & (PSI_TF_SLEEP | PSI_TF_IO)) ||
-        !(current_proc->psi_flags & PSI_TF_MEM)) {
-        return 1;
-    }
-    flags = spin_lock_irqsave(&psi_lock);
-    psi_mark(current_proc, current_proc->psi_flags | PSI_TF_SLEEP, 1);
-    spin_unlock_irqrestore(&psi_lock, flags);
-    return 0;
-}
-
-void psi_memsleep_leave(int token)
-{
-    uint32_t flags;
-
-    if (token || !psi_may_mark() || !(current_proc->psi_flags & PSI_TF_SLEEP)) {
-        return;
-    }
-    flags = spin_lock_irqsave(&psi_lock);
-    psi_mark(current_proc, current_proc->psi_flags & ~PSI_TF_SLEEP, 1);
-    spin_unlock_irqrestore(&psi_lock, flags);
-}
-
 /** A change that comes between a mark's store of `quiet` and its count of the
  * threads ready to run may find neither, and the sample of the next period
  * then puts the shares right (`psi_sample`). */
@@ -599,7 +556,7 @@ void psi_sched_note(struct process *p)
     uint32_t f = p->psi_flags, flags, n;
 
     psi_group_note(p);
-    if (psi_woken(f, ready) == (f & PSI_TF_WOKEN)) {
+    if (psi_ready(f, ready) == (f & PSI_TF_READY)) {
         n = sched_nr_runnable();
         if (n == ready_seen || (quiet && n <= (uint32_t)smp_cpu_count())) {
             return; /* read without the lock: every change is noted after it */
@@ -917,8 +874,7 @@ static void psi_sample(void)
             svc_timer_in(&sampler, PSI_FREQ + 1u);
         }
     }
-    if (following && nr_mem_run + nr_mem_io + nr_mem_sleep == 0 &&
-        tick_count() - stalled_at >= PSI_FREQ) {
+    if (following && nr_mem == 0 && tick_count() - stalled_at >= PSI_FREQ) {
         following = 0;
     }
     spin_unlock(&psi_lock);
