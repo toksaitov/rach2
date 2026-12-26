@@ -385,8 +385,10 @@ uint32_t fuse_handle_flags(int flags);
 /** Keep the handle `out` gives that CREATE opened with `flags` on the new
  * node `n`, with the daemon's open flags and backing file, for the open of
  * the calling thread that made the file, as Linux's `fuse_create_open`
- * gives it to the file it opens. 0, or -ENOMEM with the handle released. */
-int fuse_made_keep(struct fuse_node *n, int flags, const struct fuse_open_out *out);
+ * gives it to the file it opens. `f`, cleared memory that this takes over, is
+ * its record. */
+void fuse_made_keep(struct fuse_node *n, struct fuse_file *f, int flags,
+                    const struct fuse_open_out *out);
 
 /** Release the handle CREATE opened on `n` that no open took, when the
  * node's last hold goes. */

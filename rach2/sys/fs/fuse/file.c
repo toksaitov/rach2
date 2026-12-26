@@ -222,14 +222,9 @@ void fuse_release(struct vfs_mount *mnt, void *handle)
     kfree(f);
 }
 
-int fuse_made_keep(struct fuse_node *n, int flags, const struct fuse_open_out *out)
+void fuse_made_keep(struct fuse_node *n, struct fuse_file *f, int flags,
+                    const struct fuse_open_out *out)
 {
-    struct fuse_file *f = kzalloc(sizeof(*f));
-
-    if (!f) {
-        fuse_release_unheld(n->fs, n->id, out->fh, fuse_handle_flags(flags));
-        return -ENOMEM;
-    }
     fuse_made_drop(n);
     f->node = n;
     f->fh = out->fh;
@@ -238,7 +233,6 @@ int fuse_made_keep(struct fuse_node *n, int flags, const struct fuse_open_out *o
     f->backing_id = out->backing_id;
     n->made = f;
     n->made_by = current_proc ? current_proc->serial : 0;
-    return 0;
 }
 
 void fuse_made_drop(struct fuse_node *n)
