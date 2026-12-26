@@ -4453,58 +4453,181 @@ static void pin_rows(struct vm_file *f, struct open_file *ofd, struct dshare *ds
           "a release after the last pass marks the page, and the next pass writes it");
 }
 
-/* The directory of `stored` whose free the row watches, the mapping whose
- * pin is released at that free, and the frees seen. */
-static void *grow_dir;
+/* The mapping whose pin is released, and the page it held, while a mark asks
+ * for a block (`grow_beside`), and the releases made so. */
 static struct vm_file *grow_file;
-static int grow_frees;
+static uint32_t grow_page;
+static int grow_releases;
 
-/** At the heap's free of `grow_dir`, check that the record has published
- * another and let `bits` go, overwrite the first pointer as the kernel's
- * heap does, and release a write pin of page 0, as a device's release on
- * another processor may at that moment (`filemap_pin_dirty`). Every other
- * free checks only that `bits` is free. */
-static void grow_freeing(void *p)
+/** At the first block a mark asks for, with no lock held, release a write pin
+ * of `grow_page`, as a device's release on another processor may at that moment
+ * (`filemap_pin_dirty`). */
+static void grow_beside(void)
 {
-    check(!bits_watched->bits.locked, "nothing is freed under a record's bitmap lock");
-    if (p != grow_dir) {
-        return;
-    }
-    grow_frees++;
-    check(bits_watched->stored != p,
-          "the old directory is freed only after its successor is published");
-    ((uint32_t **)p)[0] = NULL;
-    filemap_pin_dirty(grow_file, 0);
+    extern void (*kheap_host_allocating)(void);
+
+    check(!bits_watched->bits.locked, "no block is asked for under a record's bitmap lock");
+    kheap_host_allocating = NULL;
+    grow_releases++;
+    filemap_pin_dirty(grow_file, grow_page);
 }
 
 /**
- * The release of a write pin that comes while a write fault grows the
- * directory of dirty bits, at the heap's free of the old directory, marks
- * its page in the directory that is published, and the fault's page is
- * marked as well: j165's ordering, where the release read the freed
- * directory. The mapping `f` holds page 0 at MODEL_FRAME and the record
- * `ds` has its writer and no dirty page.
+ * The release of a write pin that comes while a write fault's mark makes the
+ * way to its leaf: both pages are marked and counted, whether the release goes
+ * to a page of the same leaf, to another below the same nodes or to one that
+ * the tree has yet to reach, and no block is lost. The mapping `f` holds page 0
+ * and the record `ds` has its writer and no dirty page.
  */
 static void pin_grow_rows(struct vm_file *f, struct dshare *ds)
 {
-    extern void (*kheap_host_freeing)(void *p);
+    static const uint32_t beside[] = {1, DSHARE_LEAF, DSHARE_LEAF * DSHARE_NODE, 0xFFFFFFFFu};
+    extern void (*kheap_host_allocating)(void);
+    uint32_t i;
 
-    check(dshare_mark(ds, 1) == 0 && ds->nstored == 1 && ds->ndirty == 1,
-          "a mark of page 1 makes a directory of one leaf");
-    check(dshare_unmark_from(ds, 0) == 1 && ds->nstored == 1 && !ds->stored[0] && ds->ndirty == 0,
-          "and clearing it frees the leaf and keeps the directory");
-    grow_dir = ds->stored;
     grow_file = f;
-    grow_frees = 0;
-    kheap_host_freeing = grow_freeing;
-    check(dshare_mark(ds, DSHARE_LEAF) == 0,
-          "a fault's mark of the second leaf grows the directory");
-    kheap_host_freeing = NULL;
-    check(grow_frees == 1 && ds->nstored == 2 && dshare_stored(ds, 0) &&
-              dshare_stored(ds, DSHARE_LEAF) && ds->ndirty == 2 && !ds->bits.locked,
-          "a pin released at the free of the old directory marks page 0 in the new one, "
-          "beside the fault's page");
-    check(dshare_unmark_from(ds, 0) == 2 && ds->ndirty == 0, "and both bits clear together");
+    for (i = 0; i < sizeof(beside) / sizeof(beside[0]); i++) {
+        dshare_marks_free(ds->stored, ds->levels);
+        ds->stored = NULL;
+        ds->levels = 0;
+        grow_releases = 0;
+        grow_page = beside[i];
+        kheap_host_allocating = grow_beside;
+        check(dshare_mark(ds, 0) == 0 && grow_releases == 1 && dshare_stored(ds, 0) &&
+                  dshare_stored(ds, beside[i]) && ds->ndirty == 2,
+              "a pin released while a fault marks page 0 marks its own page beside it");
+        grow_page = 0;
+        check(dshare_unmark_from(ds, 0) == 2 && ds->ndirty == 0, "and both bits clear together");
+        kheap_host_allocating = grow_beside;
+        check(dshare_mark(ds, beside[i]) == 0 && grow_releases == 2 && dshare_stored(ds, 0) &&
+                  dshare_stored(ds, beside[i]) && ds->ndirty == 2,
+              "and so does one of page 0 while a fault marks the other");
+        check(dshare_unmark_from(ds, 0) == 2 && ds->ndirty == 0, "and both bits clear again");
+    }
+}
+
+/** The next number of a fixed random sequence. */
+static uint32_t mark_random(void)
+{
+    static uint32_t x = 7192;
+
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    return x;
+}
+
+#define MARK_PAGES 48u /* the pages `marks_random_rows` marks, in rising order */
+
+/** Set `pages` to pages at the ends of words, leaves and nodes and at random
+ * places of the whole range, in rising order and each once. */
+static void marks_places(uint32_t pages[MARK_PAGES])
+{
+    static const uint32_t ends[] = {0,
+                                    1,
+                                    31,
+                                    32,
+                                    DSHARE_LEAF - 1u,
+                                    DSHARE_LEAF,
+                                    DSHARE_LEAF * DSHARE_NODE - 1u,
+                                    DSHARE_LEAF * DSHARE_NODE,
+                                    DSHARE_LEAF * DSHARE_NODE * DSHARE_NODE - 1u,
+                                    DSHARE_LEAF * DSHARE_NODE * DSHARE_NODE,
+                                    0x80000000u,
+                                    0xFFFFFFFEu,
+                                    0xFFFFFFFFu};
+    uint32_t n, at, page;
+
+    for (n = 0; n < MARK_PAGES; n++) {
+        page = n < sizeof(ends) / sizeof(ends[0]) ? ends[n]
+                                                  : 100u + mark_random() % (0xFFFFFF00u >> n % 24u);
+        for (at = n; at > 0 && pages[at - 1] > page; at--) {
+            pages[at] = pages[at - 1];
+        }
+        pages[at] = page;
+        check(at == 0 || pages[at - 1] != page, "the random places differ");
+    }
+}
+
+/** Marks, clears, truncations and searches at random, against a list of the
+ * pages that should be marked, with a heap that has no block larger than a
+ * node. */
+static void marks_random_rows(void)
+{
+    extern unsigned long kheap_host_largest;
+    extern long kheap_host_blocks;
+    uint32_t pages[MARK_PAGES], marked[MARK_PAGES], turn, k, n, from, want, end;
+    uint32_t count = 0, wrong = 0;
+    long blocks = kheap_host_blocks;
+    struct dshare ds;
+
+    k_memset(&ds, 0, sizeof(ds));
+    k_memset(marked, 0, sizeof(marked));
+    marks_places(pages);
+    kheap_host_largest = DSHARE_NODE_BYTES;
+    for (turn = 0; turn < 40000u; turn++) {
+        k = mark_random() % MARK_PAGES;
+        switch (mark_random() % 16u) {
+        case 0: /* a truncation at the page or just past it */
+            from = pages[k] + (pages[k] != 0xFFFFFFFFu && (turn & 1u));
+            for (n = want = 0; n < MARK_PAGES; n++) {
+                want += marked[n] && pages[n] >= from;
+                marked[n] = marked[n] && pages[n] < from;
+            }
+            wrong += dshare_unmark_from(&ds, from) != want;
+            count -= want;
+            break;
+        case 1:
+        case 2:
+        case 3:
+            dshare_clear(&ds, pages[k]);
+            count -= marked[k];
+            marked[k] = 0;
+            break;
+        default:
+            wrong += dshare_mark(&ds, pages[k]) != 0;
+            count += !marked[k];
+            marked[k] = 1;
+            break;
+        }
+        k = mark_random() % MARK_PAGES;
+        end = turn & 2u ? 0xFFFFFFFFu : pages[mark_random() % MARK_PAGES];
+        for (n = k; n < MARK_PAGES && !marked[n]; n++) {
+        }
+        wrong += dshare_stored(&ds, pages[k]) != (int)marked[k] || dshare_dirty(&ds) != count;
+        wrong +=
+            dshare_next(&ds, pages[k], end) != (n < MARK_PAGES && pages[n] < end ? pages[n] : end);
+    }
+    check(wrong == 0, "marks at random over the whole range are those of a plain list");
+    dshare_marks_free(ds.stored, ds.levels);
+    kheap_host_largest = 0;
+    check(kheap_host_blocks == blocks, "and every block of the tree goes back");
+}
+
+/** A mark far out in the file that gets no block at its first, second or any
+ * later step marks nothing, and is made once there is memory. */
+static void marks_failure_rows(void)
+{
+    extern long kheap_host_fail_in, kheap_host_blocks;
+    long blocks = kheap_host_blocks, step;
+    struct dshare ds;
+    int rc = -ENOMEM;
+
+    for (step = 1; rc != 0 && step < 32; step++) {
+        k_memset(&ds, 0, sizeof(ds));
+        check(dshare_mark(&ds, 3) == 0, "a page near the start is marked");
+        kheap_host_fail_in = step;
+        rc = dshare_mark(&ds, 0xFFFFFFF0u);
+        check(rc == 0 || (rc == -ENOMEM && ds.ndirty == 1 && !dshare_stored(&ds, 0xFFFFFFF0u)),
+              "a mark that gets no block marks nothing");
+        kheap_host_fail_in = 0;
+        check(dshare_mark(&ds, 0xFFFFFFF0u) == 0 && ds.ndirty == 2 && dshare_stored(&ds, 3) &&
+                  dshare_next(&ds, 4, 0xFFFFFFFFu) == 0xFFFFFFF0u,
+              "and is made at the next try, beside the one before");
+        dshare_marks_free(ds.stored, ds.levels);
+    }
+    check(step > 4 && step < 32, "each block of the way failed once");
+    check(kheap_host_blocks == blocks, "and no block is lost");
 }
 
 /**
@@ -4558,6 +4681,8 @@ static void clean_rows(void)
     clean_keep_rows(f, &ofd, ds);
     pin_rows(f, &ofd, ds);
     pin_grow_rows(f, ds);
+    marks_random_rows();
+    marks_failure_rows();
     if (p) {
         filemap_pin_dirty(p, 0);
         check(ds->ndirty == 0, "a release through a private mapping marks nothing");

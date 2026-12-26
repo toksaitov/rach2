@@ -186,15 +186,20 @@ struct dshare {
      * frees; and the release of a device's write pin sets the bit of each
      * page it held (`filemap_pin_dirty`). The file's lock orders these
      * whole operations, but a pin's release, which may not sleep, does not
-     * take it, so every read and write of `stored`, `nstored`, a leaf's
-     * pointer, a leaf's words and `ndirty` is made under `bits`, as Linux
-     * marks a folio dirty under the mapping's own spin lock
-     * (mm/page-writeback.c:2789-2802). */
-    uint32_t **stored;
-    uint32_t nstored; /* the leaves `stored` reaches; only grows while the
-                         record has users */
-    uint32_t ndirty;  /* the bits set in `stored`, as `stored` is changed */
-    /* The lock over `stored`, `nstored`, `ndirty` and the list `reads`, taken
+     * take it, so every read and write of `stored`, `levels`, a node, a leaf
+     * and `ndirty` is made under `bits`, as Linux marks a folio dirty under the
+     * mapping's own spin lock (mm/page-writeback.c:2789-2802).
+     *
+     * The leaves are those of a tree of nodes of DSHARE_NODE entries, as the
+     * pages of `sh` are and as Linux keeps the mark in the tree of the file's
+     * folios (PAGECACHE_TAG_DIRTY): a level comes on top when a page lies past
+     * the leaves the tree reaches, so that a store far out in a large file
+     * needs a few small blocks of the heap and no run of its pages. A node
+     * stays until the record goes. */
+    void *stored;    /* the top node, which with no level is a leaf; NULL for none */
+    uint32_t levels; /* the nodes from the top one to a leaf, the leaf not counted */
+    uint32_t ndirty; /* the bits set in `stored`, as `stored` is changed */
+    /* The lock over `stored`, `levels`, `ndirty` and the list `reads`, taken
      * with interrupts off after the file's lock and `dshare_lock`, and
      * innermost: nothing is called under it, no allocation, free, log, walk or
      * other lock. A reader uses a leaf or the directory within one hold of
@@ -263,9 +268,13 @@ struct disk_read {
     int copied;       /* they are the file cache's copy, and no read was made */
 };
 
-/* The pages a leaf of `stored` has a bit for, and its words. */
-#define DSHARE_LEAF         1024u
-#define DSHARE_STORED_WORDS (DSHARE_LEAF / 32u)
+/* The entries of a node of `stored`; the bytes of a node and of a leaf, one
+ * block of the heap for either; and the pages a leaf has a bit for: 4096 on
+ * x86-64 and 2048 on i686. */
+#define DSHARE_NODE_BITS  6u
+#define DSHARE_NODE       (1u << DSHARE_NODE_BITS)
+#define DSHARE_NODE_BYTES (DSHARE_NODE * (uint32_t)sizeof(void *))
+#define DSHARE_LEAF       (DSHARE_NODE_BYTES * 8u)
 
 /* The ticks a pass goes on, at the least, before it rests for one for reclaim
  * (`dshare_rest`). */
@@ -613,17 +622,54 @@ static int filemap_writes(const struct filemap *m)
     return m->ds && m->shared && (m->entry.flags & FD_FLAG_WRITE);
 }
 
+/** The place in the tree of the leaf with the first page from `*i` on that a
+ * leaf of `ds` has a bit for, to which `*i` moves, or NULL for none. What no
+ * node covers is passed whole. Under `bits`. */
+static void **dshare_leaf_from(struct dshare *ds, uint32_t *i)
+{
+    uint32_t leaf = *i / DSHARE_LEAF, level;
+    void **at;
+
+    while (leaf >> (ds->levels * DSHARE_NODE_BITS) == 0) {
+        at = &ds->stored;
+        level = ds->levels;
+        while (*at && level != 0) {
+            level--;
+            at = &((void **)*at)[(leaf >> (level * DSHARE_NODE_BITS)) % DSHARE_NODE];
+        }
+        if (*at) {
+            if (leaf != *i / DSHARE_LEAF) {
+                *i = leaf * DSHARE_LEAF;
+            }
+            return at;
+        }
+        leaf = ((leaf >> (level * DSHARE_NODE_BITS)) + 1u) << (level * DSHARE_NODE_BITS);
+    }
+    return NULL;
+}
+
+/** The leaf of `ds` with the bit of page `i`, or NULL for none. Under
+ * `bits`. */
+static uint32_t *dshare_leaf(struct dshare *ds, uint32_t i)
+{
+    uint32_t at = i;
+    void **leaf = dshare_leaf_from(ds, &at);
+
+    return leaf && at == i ? *leaf : NULL;
+}
+
 /** Whether page `i` of `ds` may hold a store of a shared mapping
  * (`stored`). Takes `bits`; the caller holds the file's lock for an
  * answer that lasts. */
 static int dshare_stored(struct dshare *ds, uint32_t i)
 {
-    uint32_t leaf = i / DSHARE_LEAF, bit = i % DSHARE_LEAF, flags;
+    const uint32_t *words;
+    uint32_t flags;
     int set;
 
     flags = spin_lock_irqsave(&ds->bits);
-    set =
-        leaf < ds->nstored && ds->stored[leaf] && (ds->stored[leaf][bit / 32u] >> (bit % 32u) & 1u);
+    words = dshare_leaf(ds, i);
+    set = words && (words[i % DSHARE_LEAF / 32u] >> (i % 32u) & 1u);
     spin_unlock_irqrestore(&ds->bits, flags);
     return set;
 }
@@ -639,78 +685,84 @@ static uint32_t dshare_dirty(struct dshare *ds)
     return n;
 }
 
-/** Set the dirty bit of page `i` of `ds`, whose leaf exists, and count it
+/** Set the dirty bit of page `i` of `ds` in `words`, its leaf, and count it
  * when it was clear. Under `bits`. */
-static void dshare_set_locked(struct dshare *ds, uint32_t i)
+static void dshare_set_locked(struct dshare *ds, uint32_t *words, uint32_t i)
 {
-    uint32_t bit = i % DSHARE_LEAF, *w = &ds->stored[i / DSHARE_LEAF][bit / 32u];
+    uint32_t *w = &words[i % DSHARE_LEAF / 32u];
 
-    if (!(*w & (1u << (bit % 32u)))) {
-        *w |= 1u << (bit % 32u);
+    if (!(*w & (1u << (i % 32u)))) {
+        *w |= 1u << (i % 32u);
         ds->ndirty++;
     }
 }
 
+/** Put the zeroed block `*spare` at `*at`, an empty place of the tree, and take
+ * it from the caller: 1, or 0 when there is none. Under `bits`. */
+static int dshare_plant(void **at, void **spare)
+{
+    *at = *spare;
+    *spare = NULL;
+    return *at != NULL;
+}
+
+/** The leaf of `ds` with the bit of page `i`, made with the nodes on the way
+ * to it, or NULL when one of them needs a block and `*spare`, which the first
+ * takes, is NULL or gone. What was made until then stays. Under `bits`. */
+static uint32_t *dshare_grow(struct dshare *ds, uint32_t i, void **spare)
+{
+    uint32_t leaf = i / DSHARE_LEAF, level;
+    void **at, *top;
+
+    while (leaf >> (ds->levels * DSHARE_NODE_BITS) != 0) {
+        if (ds->stored) {
+            if (!dshare_plant(&top, spare)) {
+                return NULL;
+            }
+            ((void **)top)[0] = ds->stored;
+            ds->stored = top;
+        }
+        ds->levels++;
+    }
+    at = &ds->stored;
+    level = ds->levels;
+    while ((*at || dshare_plant(at, spare)) && level != 0) {
+        level--;
+        at = &((void **)*at)[(leaf >> (level * DSHARE_NODE_BITS)) % DSHARE_NODE];
+    }
+    return *at;
+}
+
 /**
  * Mark page `i` of `ds` as one a shared mapping may store into, making the
- * leaf and growing the directory as needed. 0, or -ENOMEM with nothing
- * changed.
+ * leaf and the nodes over it as needed. 0, or -ENOMEM with no page marked.
  *
  * Both callers may run at once: a write fault holds the file's lock and a
- * pin's release none (`filemap_pin_dirty`). So
- * the leaf and the directory are allocated with no lock held, the new
- * directory is published under `bits` with the old one's leaves, and the
- * old one is freed only after `bits` is let go, when no reader can hold it.
- * No retry is needed: `nstored` only grows while the record has users, so a
- * directory needed under the second hold was allocated, larger than `leaf`,
- * after the first. This does not sleep, since the heap does not.
+ * pin's release none (`filemap_pin_dirty`). So each block is allocated with no
+ * lock held, and the way to the leaf is walked again with it: another mark may
+ * have made that part meanwhile. This does not sleep, since the heap does not.
  */
 static int dshare_mark(struct dshare *ds, uint32_t i)
 {
-    uint32_t leaf = i / DSHARE_LEAF, have, n = 0, flags;
-    uint32_t **dir = NULL, **old = NULL, *made = NULL;
-    int ready;
+    uint32_t *words, flags;
+    void *spare = NULL;
 
-    flags = spin_lock_irqsave(&ds->bits);
-    have = ds->nstored;
-    ready = leaf < have && ds->stored[leaf] != NULL;
-    if (ready) {
-        dshare_set_locked(ds, i);
-    }
-    spin_unlock_irqrestore(&ds->bits, flags);
-    if (ready) {
-        return 0;
-    }
-    if (leaf >= have) {
-        n = leaf + 1u > have * 2u ? leaf + 1u : have * 2u;
-        dir = kzalloc((size_t)n * sizeof(*dir));
-    }
-    made = kzalloc(DSHARE_STORED_WORDS * sizeof(uint32_t));
-    if (!made || (leaf >= have && !dir)) {
-        kfree(made);
-        kfree(dir);
-        return -ENOMEM;
-    }
-    flags = spin_lock_irqsave(&ds->bits);
-    if (leaf >= ds->nstored) {
-        old = ds->stored;
-        if (old) {
-            k_memcpy(dir, old, ds->nstored * sizeof(*dir));
+    for (;;) {
+        flags = spin_lock_irqsave(&ds->bits);
+        words = dshare_grow(ds, i, &spare);
+        if (words) {
+            dshare_set_locked(ds, words, i);
         }
-        ds->stored = dir;
-        ds->nstored = n;
-        dir = NULL;
+        spin_unlock_irqrestore(&ds->bits, flags);
+        if (words) {
+            kfree(spare);
+            return 0;
+        }
+        spare = kzalloc(DSHARE_NODE_BYTES);
+        if (!spare) {
+            return -ENOMEM;
+        }
     }
-    if (!ds->stored[leaf]) {
-        ds->stored[leaf] = made;
-        made = NULL;
-    }
-    dshare_set_locked(ds, i);
-    spin_unlock_irqrestore(&ds->bits, flags);
-    kfree(old);
-    kfree(dir);
-    kfree(made);
-    return 0;
 }
 
 /** The bits set in `w`. */
@@ -724,53 +776,42 @@ static uint32_t dshare_bits(uint32_t w)
     return n;
 }
 
-/** Clear the dirty bit of page `i` of `ds`, in a leaf that exists, before
- * a write of the page. Takes `bits`, under the file's lock. */
+/** Clear the dirty bit of page `i` of `ds`, if it is set, before a write of
+ * the page. Takes `bits`, under the file's lock. */
 static void dshare_clear(struct dshare *ds, uint32_t i)
 {
-    uint32_t bit = i % DSHARE_LEAF, *w, flags;
+    uint32_t *words, *w, flags;
 
     flags = spin_lock_irqsave(&ds->bits);
-    w = &ds->stored[i / DSHARE_LEAF][bit / 32u];
-    if (*w & (1u << (bit % 32u))) {
-        *w &= ~(1u << (bit % 32u));
+    words = dshare_leaf(ds, i);
+    w = words ? &words[i % DSHARE_LEAF / 32u] : NULL;
+    if (w && (*w & (1u << (i % 32u)))) {
+        *w &= ~(1u << (i % 32u));
         ds->ndirty--;
     }
     spin_unlock_irqrestore(&ds->bits, flags);
 }
 
-/** Clear the bits of leaf `leaf` of `ds` from page `first` on, take them
- * off `ndirty` and add them to `*cleared`. Returns the leaf when it is now
- * taken out of the directory whole, for the caller to free once `bits` is
- * let go, else NULL. Under `bits`. */
-static uint32_t *dshare_cut_locked(struct dshare *ds, uint32_t leaf, uint32_t first,
-                                   uint32_t *cleared)
+/** Clear the bits of the leaf at `*at` from that of page `first` on, and take
+ * them off `ndirty`: their count. A leaf whose first page `first` is leaves
+ * the tree, in `*gone`, for the caller to free once `bits` is let go. Under
+ * `bits`. */
+static uint32_t dshare_cut_locked(struct dshare *ds, void **at, uint32_t first, uint32_t **gone)
 {
-    uint32_t *words = ds->stored[leaf], w = 0, keep, n = 0;
+    uint32_t *words = *at, w = first % DSHARE_LEAF / 32u, keep, n = 0;
 
-    if (!words) {
-        return NULL;
-    }
-    if (leaf == first / DSHARE_LEAF && first % DSHARE_LEAF != 0) {
-        w = (first % DSHARE_LEAF) / 32u;
-        if (first % 32u) {
-            keep = (1u << (first % 32u)) - 1u;
-            n += dshare_bits(words[w] & ~keep);
-            words[w] &= keep;
-            w++;
-        }
-    }
-    for (; w < DSHARE_STORED_WORDS; w++) {
-        n += dshare_bits(words[w]);
-        words[w] = 0;
+    keep = (1u << (first % 32u)) - 1u;
+    for (; w < DSHARE_LEAF / 32u; w++) {
+        n += dshare_bits(words[w] & ~keep);
+        words[w] &= keep;
+        keep = 0;
     }
     ds->ndirty -= n;
-    *cleared += n;
-    if (leaf > first / DSHARE_LEAF || first % DSHARE_LEAF == 0) {
-        ds->stored[leaf] = NULL;
-        return words;
+    if (first % DSHARE_LEAF == 0) {
+        *gone = words;
+        *at = NULL;
     }
-    return NULL;
+    return n;
 }
 
 /** Clear the marks of `ds` (`stored`) from page `first` on, the pages a
@@ -781,20 +822,34 @@ static uint32_t *dshare_cut_locked(struct dshare *ds, uint32_t leaf, uint32_t fi
  * file left (`filemap_evict_unlinked`). */
 static uint32_t dshare_unmark_from(struct dshare *ds, uint32_t first)
 {
-    uint32_t leaf, cleared = 0, flags, *gone;
-    int more;
+    uint32_t i = first, cleared = 0, flags, *gone;
+    void **at;
 
-    for (leaf = first / DSHARE_LEAF;; leaf++) {
+    do {
+        gone = NULL;
         flags = spin_lock_irqsave(&ds->bits);
-        more = leaf < ds->nstored;
-        gone = more ? dshare_cut_locked(ds, leaf, first, &cleared) : NULL;
+        at = dshare_leaf_from(ds, &i);
+        if (at) {
+            cleared += dshare_cut_locked(ds, at, i, &gone);
+        }
         spin_unlock_irqrestore(&ds->bits, flags);
         kfree(gone);
-        if (!more) {
-            break;
-        }
-    }
+        i = (i / DSHARE_LEAF + 1u) * DSHARE_LEAF; /* 0 past the last leaf of all */
+    } while (at && i != 0);
     return cleared;
+}
+
+/** Free the node or, at `level` 0, the leaf `node` of the marks of a record
+ * that nothing reaches any more, with all below it; NULL is none. It calls
+ * itself once for each level, of which there are at most five. */
+static void dshare_marks_free(void *node, uint32_t level)
+{
+    uint32_t k;
+
+    for (k = 0; node && level != 0 && k < DSHARE_NODE; k++) {
+        dshare_marks_free(((void **)node)[k], level - 1u);
+    }
+    kfree(node);
 }
 
 /** Let go of a hold of `ds` in memory (`refs`), and with the last free the
@@ -812,8 +867,7 @@ static void dshare_unref(struct dshare *ds)
     }
     paging_spaces_free(&ds->spaces);
     shmem_free(&ds->sh);
-    (void)dshare_unmark_from(ds, 0);
-    kfree(ds->stored);
+    dshare_marks_free(ds->stored, ds->levels);
     kfree(ds);
 }
 
@@ -986,10 +1040,13 @@ static int dshare_write_bytes(struct dshare *ds, uintptr_t phys, uint32_t len, u
  * meanwhile. Takes `bits`, under the file's lock. */
 static void dshare_set(struct dshare *ds, uint32_t i)
 {
-    uint32_t flags;
+    uint32_t *words, flags;
 
     flags = spin_lock_irqsave(&ds->bits);
-    dshare_set_locked(ds, i);
+    words = dshare_leaf(ds, i);
+    if (words) {
+        dshare_set_locked(ds, words, i);
+    }
     spin_unlock_irqrestore(&ds->bits, flags);
 }
 
@@ -1021,35 +1078,28 @@ static void disk_reads_void(struct dshare *ds, uint64_t from, uint64_t end)
 }
 
 /** The first page of `ds` from `i` up to `end` whose dirty bit is set, or
- * `end` for none, passing a missing leaf and a clear word whole. Takes
+ * `end` for none, passing what has no leaf and a clear word whole. Takes
  * `bits` for each word it reads, under the file's lock. */
 static uint32_t dshare_next(struct dshare *ds, uint32_t i, uint32_t end)
 {
-    uint32_t leaf, bit, w, skip, flags;
-    int past, have;
+    uint32_t w, flags;
+    void **at;
 
     while (i < end) {
-        leaf = i / DSHARE_LEAF;
-        bit = i % DSHARE_LEAF;
         flags = spin_lock_irqsave(&ds->bits);
-        past = leaf >= ds->nstored;
-        have = !past && ds->stored[leaf] != NULL;
-        w = have ? ds->stored[leaf][bit / 32u] >> (bit % 32u) : 0u;
+        at = dshare_leaf_from(ds, &i);
+        w = at ? ((const uint32_t *)*at)[i % DSHARE_LEAF / 32u] >> (i % 32u) : 0u;
         spin_unlock_irqrestore(&ds->bits, flags);
-        if (past) {
-            return end;
-        }
         if (w != 0) {
             for (; !(w & 1u); w >>= 1) {
                 i++;
             }
             return i < end ? i : end;
         }
-        skip = have ? (i | 31u) + 1u : (leaf + 1u) * DSHARE_LEAF;
-        if (skip <= i) {
-            return end; /* past the last page a 32-bit index names */
+        i = (i | 31u) + 1u;
+        if (!at || i == 0) {
+            return end; /* i is 0 past the last page a 32-bit index names */
         }
-        i = skip;
     }
     return end;
 }

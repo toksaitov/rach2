@@ -53,11 +53,21 @@ void *kmalloc(size_t size)
     return p;
 }
 
-/** `calloc`, or NULL for 0 bytes or a size over the limit. */
+/* Called at each `kzalloc`, before it allocates, when a test sets it: a row
+ * that stands in for what another processor does while the code, with no lock
+ * held, asks for a block. */
+void (*kheap_host_allocating)(void);
+
+/** `calloc`, after `kheap_host_allocating` when it is set, or NULL for 0 bytes
+ * or a size over the limit. */
 void *kzalloc(size_t size)
 {
-    void *p = size && !refused(size) ? calloc(1, size) : NULL;
+    void *p;
 
+    if (kheap_host_allocating) {
+        kheap_host_allocating();
+    }
+    p = size && !refused(size) ? calloc(1, size) : NULL;
     kheap_host_blocks += p != NULL;
     return p;
 }

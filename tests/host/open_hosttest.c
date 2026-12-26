@@ -5666,9 +5666,9 @@ static void mapped_snapshot(void)
               dshare_dirty(&race_ds) == 0 && mapped_reads == 0,
           "and the page's write-back keeps the descriptor's write");
     (void)dshare_unmark_from(&race_ds, 0);
-    kfree(race_ds.stored);
+    dshare_marks_free(race_ds.stored, race_ds.levels);
     race_ds.stored = NULL;
-    race_ds.nstored = 0;
+    race_ds.levels = 0;
     race_ds.wr_node = race_ds.wr_handle = NULL;
     mapped_write_row = race_row = race_mapped = mapped_write_ready = 0;
     dshare_stores_in[dshare_index(77)] = 0;
@@ -5739,9 +5739,9 @@ static void cut_end(int fd)
 
     check(cut_locks == 0, "the call gives the file's lock back");
     (void)dshare_unmark_from(&race_ds, 0);
-    kfree(race_ds.stored);
+    dshare_marks_free(race_ds.stored, race_ds.levels);
     race_ds.stored = NULL;
-    race_ds.nstored = 0;
+    race_ds.levels = 0;
     cut_row = race_mapped = 0;
     truncate_error = 0;
     dshare_stores_in[dshare_index(77)] = 0;
