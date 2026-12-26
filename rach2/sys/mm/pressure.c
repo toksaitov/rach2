@@ -1547,7 +1547,8 @@ static uint32_t group_reclaim(const struct mem_target *t, uint32_t want, struct 
     while (got < want && (whole || got == 0 || rounds < most) &&
            (d->left[GROUP_CACHE] | d->left[GROUP_UNMAPPED] | d->left[GROUP_LISTS]) != 0) {
         ask = want - got < RECLAIM_BATCH ? want - got : RECLAIM_BATCH;
-        for (i = 0, freed = 0; i < GROUP_SOURCES && freed < ask; i++) {
+        freed = 0;
+        for (i = 0; i < GROUP_SOURCES && freed < ask; i++) {
             if (d->left[i] != 0) {
                 freed += group_scan(t, i, ask - freed, d);
                 sched_give_way();
