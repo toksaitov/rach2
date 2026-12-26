@@ -124,6 +124,10 @@ static struct {
     int sense_lost;     /* the wrapper after the next sense has the wrong signature */
     int sense_unsent;   /* the next REQUEST SENSE cannot be handed over */
     int sense_refused;  /* the next REQUEST SENSE fails */
+    int miscounts;      /* the residue of a command that moved every byte */
+    int miscounts_from; /* and only from this command of the SCSI set on: 0 for
+                         * each, 0x28 for a stick that counts INQUIRY and READ
+                         * CAPACITY rightly */
     int sense_key;      /* what the next REQUEST SENSE answers with, or 0 */
     int sense_asc;      /* and its additional sense code */
     int sense_short;    /* how many of the 18 bytes it leaves out */
@@ -787,6 +791,24 @@ static void class_reset(const struct usb_transfer *transfer)
            transfer->generation);
 }
 
+/** Return the residue of the command in flight: what its data stage left, or,
+ * of one that left nothing, what a stick that counts wrongly gives. */
+static uint32_t wrapper_residue(void)
+{
+    uint32_t wrong = (uint32_t)dev.miscounts;
+
+    if (dev.residue_over) {
+        return cmd.length + 512u;
+    }
+    if (csw_residue_zero) {
+        return 0;
+    }
+    if (cmd.residue != 0 || !cmd.data_done || cmd.cdb[0] < dev.miscounts_from) {
+        return cmd.residue;
+    }
+    return wrong;
+}
+
 /** Return the signature of the next status wrapper, a wrong one once for
  * `bad_signature`, and once after a sense for `sense_lost`. */
 static uint32_t wrapper_signature(void)
@@ -916,7 +938,7 @@ int xhci_submit(struct xhci_ctrl *hc, int device, int endpoint, const struct usb
 
         wr32(&w[0], wrapper_signature());
         wr32(&w[4], dev.bad_tag ? cmd.tag + 1u : cmd.tag);
-        wr32(&w[8], dev.residue_over ? cmd.length + 512u : (csw_residue_zero ? 0u : cmd.residue));
+        wr32(&w[8], wrapper_residue());
         csw_residue_zero = 0;
         w[12] = (unsigned char)(dev.bad_status ? 9 : (dev.phase_error ? 2 : status));
         dev.bad_tag = 0;
@@ -2089,6 +2111,48 @@ static void partial_sense_rows(void)
     }
 }
 
+/**
+ * A stick that gives a residue though every byte moved. Its answers to INQUIRY
+ * and READ CAPACITY tell, and from then on what moved counts: a read, a write
+ * and a flush are done, and a data stage that came up short still fails. One
+ * that counts those two rightly has its residue believed.
+ */
+static void miscounting_stick_rows(void)
+{
+    static const int residues[] = {1, 13, 31, 36, 512, 100000};
+    unsigned i;
+
+    for (i = 0; i < sizeof(residues) / sizeof(residues[0]); i++) {
+        model_reset();
+        dev.miscounts = residues[i];
+        CHECK("a stick that counts wrongly is taken", msc_attach(0, 1, 0, EP_IN, EP_OUT) == 0);
+        if (!run_until_settled(200) || dev.resets != 0) {
+            CHECK("and comes up with no recovery", 0);
+            continue;
+        }
+        CHECK("and is known by it", sticks[0].miscounts);
+        CHECK("a write to it is done", served_kind(1) == 0 && dev.medium[9 * SECTOR] == 0x5A);
+        CHECK("and a read", served_kind(0) == 0);
+        CHECK("and a flush", served_kind(2) == 0 && dev.syncs == 1 && dev.resets == 0);
+        dev.residue = 100;
+        CHECK("but not a read that moved a part of its bytes", served_kind(0) == -EIO);
+        meet(0x70, 0x06, 0x29, 0);
+        CHECK("and a sense of it is read whole", served_kind(1) == 0 && drops == 0);
+    }
+
+    model_reset();
+    dev.miscounts = 1;
+    dev.miscounts_from = 0x28;
+    CHECK("a stick that counts its first answers rightly is taken",
+          msc_attach(0, 1, 0, EP_IN, EP_OUT) == 0);
+    CHECK("and comes up", run_until_settled(200) && !sticks[0].miscounts);
+    CHECK("and a residue of its write is believed", served_kind(1) == -EIO);
+
+    attach_units(1);
+    CHECK("and a stick that counts rightly is not taken for one that does not",
+          !sticks[0].miscounts);
+}
+
 /** A stick that refuses MODE SENSE, and takes no next command until it has been
  * asked why, as many do; and one whose card is changed just then. */
 static void mode_refused_rows(void)
@@ -2630,6 +2694,7 @@ int main(void)
     fixed_disk_rows();
     odd_sense_rows();
     miscounted_sense_rows();
+    miscounting_stick_rows();
     deferred_sense_rows();
     sense_table_rows();
     sense_order_rows();

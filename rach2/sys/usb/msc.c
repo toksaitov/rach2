@@ -98,6 +98,10 @@
 #define SENSE_UNIT_ATTENTION  0x06
 #define SENSE_ABORTED_COMMAND 0x0B
 
+/* The lengths of INQUIRY's standard answer and of READ CAPACITY(10)'s. */
+#define INQUIRY_BYTES  36
+#define CAPACITY_BYTES 8
+
 /* The bit of the second byte of INQUIRY's standard answer that a unit whose
  * medium can be taken out sets (SPC-4, 6.4.2). */
 #define INQUIRY_REMOVABLE 0x80
@@ -258,10 +262,13 @@ struct msc_device {
     uint8_t *data;
     uint32_t data_length;
     int data_in;
-    uint32_t residue;
-    int status;      /* the status byte of the wrapper that ended the command */
-    int csw_retried; /* the command in flight had its status wrapper cleared once */
-    int sensing;     /* the command in flight is the REQUEST SENSE for the request */
+    uint32_t residue; /* bytes that did not move, by the wrapper; 0 once
+                       * `miscounts` */
+    int miscounts;    /* its wrappers count bytes that moved as not moved
+                       * (`residue_take`): only what moved counts */
+    int status;       /* the status byte of the wrapper that ended the command */
+    int csw_retried;  /* the command in flight had its status wrapper cleared once */
+    int sensing;      /* the command in flight is the REQUEST SENSE for the request */
     /* The request in flight: how often its command was sent again, of
      * `MSC_TRIES`; the milliseconds since it was first sent; that its unit is
      * to be told to start before it is sent again, or is being told; that the
@@ -1081,6 +1088,32 @@ int msc_waiting(void)
 }
 
 /**
+ * Take the residue of the status wrapper just read, and 0 for a stick that
+ * counts wrongly. A stick that did an INQUIRY for 36 bytes or a READ
+ * CAPACITY(10), whose answers have a fixed length, moved all of it and still
+ * has a residue gives one that means nothing, here and for every later command,
+ * as Linux learns of it (`usb_stor_Bulk_transport`,
+ * drivers/usb/storage/transport.c). From then on a command is whole when its
+ * bytes moved, which the controller counts.
+ */
+static void residue_take(struct msc_device *m)
+{
+    int inquiry = m->cbw[15] == SCSI_INQUIRY && m->data_length == INQUIRY_BYTES;
+    int capacity = m->cbw[15] == SCSI_READ_CAPACITY && m->data_length == CAPACITY_BYTES;
+
+    m->residue = read32(&m->csw[8]);
+    if (!m->miscounts && m->residue != 0 && m->csw[12] == CSW_GOOD && (inquiry || capacity) &&
+        m->data_moved == m->data_length) {
+        klog(KLOG_INFO, "usbdisk", "device %d: it counts bytes that moved as not moved: %d of %d",
+             m->device, (int)m->residue, (int)m->data_length);
+        m->miscounts = 1;
+    }
+    if (m->miscounts) {
+        m->residue = 0;
+    }
+}
+
+/**
  * A gone stick's completions are taken and dropped until its slot is given
  * back; after that the controller can post nothing of its own, and a
  * completion naming the slot is a new device's. A completion for a submission
@@ -1248,7 +1281,7 @@ int msc_completion(const struct usb_completion *completion)
             recover_begin(m, "the device reported a phase error");
             return 1;
         }
-        m->residue = read32(&m->csw[8]);
+        residue_take(m);
         if (m->residue > m->data_length) {
             recover_begin(m, "the status wrapper claimed more residue than the transfer had");
             return 1;
@@ -1317,15 +1350,15 @@ static int send_request_sense(struct msc_device *m)
     return command_begin(m, cdb, 6, m->scratch, 18, 1);
 }
 
-/** Send INQUIRY for its 36-byte standard answer into `scratch`. */
+/** Send INQUIRY for its standard answer into `scratch`. */
 static int send_inquiry(struct msc_device *m)
 {
     uint8_t cdb[6];
 
     cdb_clear(cdb, 6);
     cdb[0] = SCSI_INQUIRY;
-    cdb[4] = 36;
-    return command_begin(m, cdb, 6, m->scratch, 36, 1);
+    cdb[4] = INQUIRY_BYTES;
+    return command_begin(m, cdb, 6, m->scratch, INQUIRY_BYTES, 1);
 }
 
 /** INQUIRY's vital product data page 0x80, the unit serial number, which
@@ -1349,7 +1382,7 @@ static int send_inquiry_serial(struct msc_device *m)
     return command_begin(m, cdb, 6, m->scratch, 64, 1);
 }
 
-/** Send READ CAPACITY(10), whose 8-byte answer is the last block's address
+/** Send READ CAPACITY(10), whose answer is the last block's address
  * and the block size. */
 static int send_read_capacity(struct msc_device *m)
 {
@@ -1357,7 +1390,7 @@ static int send_read_capacity(struct msc_device *m)
 
     cdb_clear(cdb, 10);
     cdb[0] = SCSI_READ_CAPACITY;
-    return command_begin(m, cdb, 10, m->scratch, 8, 1);
+    return command_begin(m, cdb, 10, m->scratch, CAPACITY_BYTES, 1);
 }
 
 /** READ CAPACITY(16), for a unit whose ten-byte answer was all ones. */
@@ -1897,7 +1930,9 @@ static void served_done(struct msc_device *m, int status)
  * sent once more too, and anything else fails the request. A request whose
  * answer was lost fails, after the same question. A request is good only when
  * the wrapper or that sense says so and the data stage moved every byte, since
- * a wrapper claiming no residue over a short data stage is not a whole read.
+ * a wrapper claiming no residue over a short data stage is not a whole read. A
+ * residue over a whole data stage fails it too, but on a stick known to count
+ * wrongly (`residue_take`).
  */
 static void step_command_done(struct msc_device *m)
 {
