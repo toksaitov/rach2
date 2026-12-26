@@ -5203,6 +5203,10 @@ static int name_present(struct vfs_mount *mnt, void *dir, const char *name)
  * the walk found changed before the lock was taken (`walk_handoff`); or a
  * negative errno: -EROFS under /dev or /proc or on a read-only mount, the
  * permission's, or the type's.
+ *
+ * The record is made before the node, under the lock that keeps the name from
+ * every other call, so that -ENOMEM has made nothing: the open runs again after
+ * it (`syscall_refused_again`), and would find its own file there.
  */
 static int create_in(const struct name_walk *w, int flags, uint32_t mode, void **made,
                      struct vfs_name **entry)
@@ -5221,18 +5225,14 @@ static int create_in(const struct name_walk *w, int flags, uint32_t mode, void *
     if (rc == 0) {
         rc = walk_handoff(&w->st);
     }
-    if (rc == 0) {
-        rc = node_make(parent, w->leaf, mode, 0, &flags, made);
-    }
     if (rc == 0 && entry) {
         rc = vfs_name_capture(parent, w->leaf, entry);
-        if (rc != 0) {
-            struct vfs_ref child;
-
-            child.mnt = parent->mnt;
-            child.node = *made;
-            vfs_ref_put(&child);
-            rc = -ENOMEM;
+    }
+    if (rc == 0) {
+        rc = node_make(parent, w->leaf, mode, 0, &flags, made);
+        if (rc != 0 && entry) {
+            vfs_name_put(*entry);
+            *entry = NULL;
         }
     }
     vfs_node_unlock(parent);
@@ -5658,6 +5658,45 @@ static int open_direct_refused(struct vfs_mount *mnt, uint32_t mode, int flags)
 }
 
 /**
+ * Whether an open that has made its file, `made`, and was answered `rc` by the
+ * file's type asks the type again: after -ENOMEM, once it has waited for memory
+ * (`refusal_wait`, whose `since` this is). The call cannot run again, since it
+ * would find its own file there. With no lock of the namespace held.
+ */
+static int open_made_again(int rc, int made, uint64_t *since)
+{
+    return rc == -ENOMEM && made && refusal_wait(since);
+}
+
+/** `vfs_getattr` of the file `ref` for its open, which made it when `made` is
+ * set (`open_made_again`). */
+static int open_getattr(const struct vfs_ref *ref, int made, struct vfs_stat *st)
+{
+    uint64_t since = 0;
+    int rc;
+
+    do {
+        rc = vfs_getattr(ref->mnt, ref->node, st);
+    } while (open_made_again(rc, made, &since));
+    return rc;
+}
+
+/** `vfs_open_node` of the file `ref` for its open with `flags`, into the
+ * description `ofd`, which says whether the open made the file
+ * (`OFD_WATCH_MADE`, `open_made_again`). */
+static int open_node(const struct vfs_ref *ref, int flags, struct open_file *ofd)
+{
+    int made = (ofd->watch_flags & OFD_WATCH_MADE) != 0;
+    uint64_t since = 0;
+    int rc;
+
+    do {
+        rc = vfs_open_node(ref->mnt, ref->node, flags, &ofd->fhandle);
+    } while (open_made_again(rc, made, &since));
+    return rc;
+}
+
+/**
  * Give the description `ofd` of the file `ref` names its inode number and the
  * path `name`, and `*type` whether the file is a directory, for
  * `open_install`. Returns 0, or what the file system's getattr answers.
@@ -5666,7 +5705,7 @@ static int open_install_kind(const struct vfs_ref *ref, struct open_file *ofd, c
                              fd_type_t *type)
 {
     struct vfs_stat vst;
-    int rc = vfs_getattr(ref->mnt, ref->node, &vst);
+    int rc = open_getattr(ref, (ofd->watch_flags & OFD_WATCH_MADE) != 0, &vst);
 
     if (rc != 0) {
         return rc;
@@ -5746,7 +5785,7 @@ static int32_t open_install(struct vfs_ref *ref, int fd, const char *name, int f
         rc = -EINVAL;
     }
     if (rc == 0) {
-        rc = vfs_open_node(ref->mnt, node, flags, &entry->ofd->fhandle);
+        rc = open_node(ref, flags, entry->ofd);
     }
     if (rc != 0) {
         fd_free(current_proc->fds, fd);
@@ -7102,7 +7141,7 @@ static int32_t open_make_unlocked(struct vfs_ref *ref, struct vfs_name *entry, i
         if (name) {
             ofd_record_path(e->ofd, name);
         }
-        rc = vfs_open_node(ref->mnt, ref->node, flags, &e->ofd->fhandle);
+        rc = open_node(ref, flags, e->ofd);
     }
     if (rc != 0) {
         fd_free(current_proc->fds, fd);
@@ -7633,12 +7672,13 @@ static int32_t open_new_in(struct name_walk *w, int *fd, int flags, uint32_t mod
     }
     file.mnt = w->dir.mnt;
     vfs_ref_put(&w->dir);
-    rc = vfs_getattr(file.mnt, file.node, &st);
+    rc = open_getattr(&file, 1, &st);
     if (rc != 0) {
         vfs_name_put(entry);
         vfs_cached_release(&file);
         return rc;
     }
+    fd_slot(current_proc->fds, *fd)->ofd->watch_flags = OFD_WATCH_MADE;
     rc = open_make_unlocked(&file, entry, *fd, path_name(w->text), flags & ~O_TRUNC, &st);
     rc = rc == 0 ? open_install_unlocked(*fd, path_name(w->text), flags, NULL) : rc;
     *fd = -1;
