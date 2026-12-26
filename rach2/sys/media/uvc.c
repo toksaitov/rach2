@@ -1817,12 +1817,12 @@ static void reset_assembly(struct uvc_camera *cam)
  * Install the stream's `n` records, with the buffers `buf`, which they
  * take, and give them to the controller, in one hold of the camera's lock,
  * once the camera is seen not to have gone, so that the first to end finds
- * the stream whole. Returns 0, -ENODEV, or -EIO when the controller took
- * none.
+ * the stream whole. Returns 0, -ENODEV, or, when the controller took none,
+ * -ENOMEM for want of memory and -EIO otherwise.
  */
 static int start_records(struct uvc_camera *cam, const struct uvc_route *r, uint8_t **buf, int n)
 {
-    int i, submitted = 0, rc = 0;
+    int i, submitted = 0, rc = 0, nomem = 0;
 
     mutex_lock(&cam->lock);
     if (cam->gone) {
@@ -1843,13 +1843,14 @@ static int start_records(struct uvc_camera *cam, const struct uvc_route *r, uint
         cam->xfer[i].buffer = buf[i];
         buf[i] = 0;
         ready_record(&cam->xfer[i], i, cam->epoch, r->npackets, r->psize);
-        if (uvc_submit(cam, &cam->xfer[i]) == 0) {
-            submitted++;
-        }
+        rc = uvc_submit(cam, &cam->xfer[i]);
+        submitted += rc == 0;
+        nomem |= rc == -ENOMEM;
     }
+    rc = 0;
     if (submitted == 0) {
         cam->streaming = UVC_STREAM_STOPPED;
-        rc = -EIO;
+        rc = nomem ? -ENOMEM : -EIO;
     }
     mutex_unlock(&cam->lock);
     return rc;

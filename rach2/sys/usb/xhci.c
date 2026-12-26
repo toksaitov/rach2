@@ -3598,7 +3598,7 @@ static int submit(struct xhci_ctrl *hc, int device, int endpoint,
     if (dci < XHCI_TD_DCI && !s->td[dci]) {
         s->td[dci] = kzalloc(sizeof(struct xhci_td) * XHCI_TD_RECORDS);
         if (!s->td[dci]) {
-            return -1;
+            return -ENOMEM;
         }
     }
     t = td_take(s, dci);
@@ -3606,9 +3606,12 @@ static int submit(struct xhci_ctrl *hc, int device, int endpoint,
         return -1;
     }
     t->iso = 0;
-    if (!ring_room(s, dci, blocks) || td_bounce(hc, t, frames ? 0 : transfer->buffer,
-                                                transfer->direction == USB_DIR_IN, &p) != 0) {
+    if (!ring_room(s, dci, blocks)) {
         return -1;
+    }
+    if (td_bounce(hc, t, frames ? 0 : transfer->buffer, transfer->direction == USB_DIR_IN, &p) !=
+        0) {
+        return -ENOMEM;
     }
 
     t->used = 1;

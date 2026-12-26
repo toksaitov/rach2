@@ -2923,6 +2923,13 @@ static void fn_submitted(struct class_endpoint *ep, uint32_t length, uint32_t ge
     ep->out++;
 }
 
+/** What a submission that the controller answered with `rc` returns: 0,
+ * -ENOMEM for want of memory, which its caller may ask for again, or -EIO. */
+static int submit_error(int rc)
+{
+    return rc == 0 || rc == -ENOMEM ? rc : -EIO;
+}
+
 int usb_core_submit(struct usb_function *function, int endpoint,
                     const struct usb_transfer *transfer)
 {
@@ -2936,8 +2943,8 @@ int usb_core_submit(struct usb_function *function, int endpoint,
     }
     flags = spin_lock_irqsave(&class_lock);
     rc = fn_submit_endpoint(fs, endpoint, 0, &ep);
-    if (rc == 0 && xhci_submit(function->hc, function->device, endpoint, transfer) != 0) {
-        rc = -EIO;
+    if (rc == 0) {
+        rc = submit_error(xhci_submit(function->hc, function->device, endpoint, transfer));
     }
     if (rc == 0) {
         fn_submitted(ep, transfer->length, transfer->generation, 0);
@@ -2959,8 +2966,8 @@ int usb_core_iso_submit(struct usb_function *function, int endpoint,
     }
     flags = spin_lock_irqsave(&class_lock);
     rc = fn_submit_endpoint(fs, endpoint, 1, &ep);
-    if (rc == 0 && xhci_iso_submit(function->hc, function->device, endpoint, transfer) != 0) {
-        rc = -EIO;
+    if (rc == 0) {
+        rc = submit_error(xhci_iso_submit(function->hc, function->device, endpoint, transfer));
     }
     if (rc == 0) {
         fn_submitted(ep, transfer->length, transfer->generation, transfer);

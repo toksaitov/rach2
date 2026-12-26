@@ -565,11 +565,12 @@ int xhci_endpoint_reset(struct xhci_ctrl *hc, int device, int endpoint);
  * Its end is reported once, by `xhci_poll`. A control transfer's data stage
  * is given to the controller as one piece from the buffer's first byte, so
  * its buffer must be physically contiguous. Returns 0 when the transfer was
- * queued, and -1, with nothing given to the controller, when the endpoint is
- * not open, is being quiesced, or is halted or in the Error state; when a
- * page of the buffer has no frame, or the buffer needs more blocks than a
- * record holds or than the ring has free; or when both of the endpoint's
- * records are in use or a page of the DMA pool could not be had.
+ * queued, and otherwise gives nothing to the controller and returns -ENOMEM
+ * when the endpoint's records or a page of the DMA pool could not be had, or
+ * -1 when the endpoint is not open, is being quiesced, or is halted or in the
+ * Error state; when a page of the buffer has no frame, or the buffer needs
+ * more blocks than a record holds or than the ring has free; or when both of
+ * the endpoint's records are in use.
  */
 int xhci_submit(struct xhci_ctrl *hc, int device, int endpoint,
                 const struct usb_transfer *transfer);

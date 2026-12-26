@@ -20,10 +20,12 @@
 #include "../lib/spinlock.h"
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
+#include "../mm/pressure.h"
 #include "../mm/usercopy.h"
 #include "../mm/vm.h"
 #include "../proc/mutex.h"
 #include "../proc/process.h"
+#include "../proc/refusal.h"
 #include "../proc/sched.h"
 #include "../proc/wait_queue.h"
 #include "../syscall.h"
@@ -457,11 +459,14 @@ static void queue_own(struct v4l2_dev *dev, struct v4l2_file *f)
  * queued but has not started, as vb2 starts a stream at its first queued
  * buffer. 0, or the driver's error, with the stream off again, the
  * buffers the driver took queued again, and DQBUF's and poll's sleepers
- * woken to see the stream off. Under the device's lock. */
-static int32_t queue_start(struct v4l2_dev *dev)
+ * woken to see the stream off. For want of memory a QBUF, whose buffer is
+ * `vb`, NULL for STREAMON, leaves the stream on and that buffer dequeued, as
+ * vb2_core_qbuf does, so that it can run again (`v4l2_ioctl`). Under the
+ * device's lock. */
+static int32_t queue_start(struct v4l2_dev *dev, struct v4l2_vbuf *vb)
 {
     uint32_t i, flags = spin_lock_irqsave(&v4l2_lock);
-    int queued = 0;
+    int queued = 0, again;
     int32_t rc;
 
     for (i = 0; i < dev->nbufs; i++) {
@@ -475,31 +480,61 @@ static int32_t queue_start(struct v4l2_dev *dev)
     spin_unlock_irqrestore(&v4l2_lock, flags);
     rc = dev->ops->stream_on ? dev->ops->stream_on(dev->priv) : 0;
     if (rc < 0) {
+        again = vb && rc == -ENOMEM;
         flags = spin_lock_irqsave(&v4l2_lock);
         dev->started = 0;
-        dev->streaming = 0;
+        dev->streaming = again;
         for (i = 0; i < dev->nbufs; i++) {
             if (dev->bufs[i].state == VB_ACTIVE || dev->bufs[i].state == VB_DONE) {
                 dev->bufs[i].state = VB_QUEUED;
             }
         }
+        if (again) {
+            vb->state = VB_DEQUEUED;
+        }
         spin_unlock_irqrestore(&v4l2_lock, flags);
-        wq_wake_all(&dev->wq);
+        if (!again) {
+            wq_wake_all(&dev->wq);
+        }
     }
     return rc;
 }
 
-/** Add up to `count` buffers of `bytes` each to `dev`'s queue; the number
- * added, 0 when no memory could be had. Under the device's lock. */
-static uint32_t queue_add(struct v4l2_dev *dev, uint32_t count, uint32_t bytes)
+/** Take the buffers past the first `nbufs` off `dev`'s queue, which a call
+ * under way has added and no program has seen; the next is at `next_offset`.
+ * Under the device's lock. */
+static void queue_cut(struct v4l2_dev *dev, uint32_t nbufs, uint32_t next_offset)
+{
+    uint32_t flags = spin_lock_irqsave(&v4l2_lock);
+
+    while (dev->nbufs > nbufs) {
+        dev->nbufs--;
+        pages_put_locked(dev->bufs[dev->nbufs].pages);
+        dev->bufs[dev->nbufs].pages = NULL;
+    }
+    dev->next_offset = next_offset;
+    spin_unlock_irqrestore(&v4l2_lock, flags);
+}
+
+/** Add up to `count` buffers of `bytes` each to `dev`'s queue: the number
+ * added, or -ENOMEM with none. A refusal that reclaim may lift
+ * (`call_refused`) leaves none either, so that the call can wait and run
+ * again (`v4l2_ioctl`), unless `fewer`, with which the buffers there was
+ * memory for stay, as Linux gives fewer once its allocator has reclaimed in
+ * vain. Under the device's lock. */
+static int32_t queue_add(struct v4l2_dev *dev, uint32_t count, uint32_t bytes, int fewer)
 {
     struct v4l2_pages *p;
     struct v4l2_vbuf *vb;
-    uint32_t added = 0, flags;
+    uint32_t added = 0, flags, had = dev->nbufs, offset = dev->next_offset;
 
     while (added < count && dev->nbufs < V4L2_BUFFERS_MAX) {
         p = pages_new(bytes);
         if (!p) {
+            if (!fewer && current_proc->call_refused) {
+                queue_cut(dev, had, offset);
+                added = 0;
+            }
             break;
         }
         flags = spin_lock_irqsave(&v4l2_lock);
@@ -519,7 +554,7 @@ static uint32_t queue_add(struct v4l2_dev *dev, uint32_t count, uint32_t bytes)
         spin_unlock_irqrestore(&v4l2_lock, flags);
         added++;
     }
-    return added;
+    return added ? (int32_t)added : -ENOMEM;
 }
 
 /** Describe buffer `vb` of `dev` in `b`, as QUERYBUF, QBUF and DQBUF
@@ -646,8 +681,8 @@ static int32_t do_fmt(struct v4l2_file *f, uint32_t request, struct v4l2_format 
     return 0;
 }
 
-/** VIDIOC_REQBUFS. */
-static int32_t do_reqbufs(struct v4l2_file *f, struct v4l2_requestbuffers *r)
+/** VIDIOC_REQBUFS; `fewer` is `queue_add`'s. */
+static int32_t do_reqbufs(struct v4l2_file *f, struct v4l2_requestbuffers *r, int fewer)
 {
     struct v4l2_dev *dev = f->dev;
     uint32_t count;
@@ -674,16 +709,17 @@ static int32_t do_reqbufs(struct v4l2_file *f, struct v4l2_requestbuffers *r)
         return -EINVAL;
     }
     count = r->count < V4L2_BUFFERS_MAX ? r->count : V4L2_BUFFERS_MAX;
-    r->count = queue_add(dev, count, dev->fmt.sizeimage);
-    if (r->count == 0) {
-        return -ENOMEM;
+    rc = queue_add(dev, count, dev->fmt.sizeimage, fewer);
+    if (rc < 0) {
+        return rc;
     }
+    r->count = (uint32_t)rc;
     queue_own(dev, f);
     return 0;
 }
 
-/** VIDIOC_CREATE_BUFS. */
-static int32_t do_create_bufs(struct v4l2_file *f, struct v4l2_create_buffers *c)
+/** VIDIOC_CREATE_BUFS; `fewer` is `queue_add`'s. */
+static int32_t do_create_bufs(struct v4l2_file *f, struct v4l2_create_buffers *c, int fewer)
 {
     struct v4l2_dev *dev = f->dev;
     uint32_t bytes;
@@ -711,10 +747,11 @@ static int32_t do_create_bufs(struct v4l2_file *f, struct v4l2_create_buffers *c
     if (dev->nbufs == V4L2_BUFFERS_MAX) {
         return -ENOBUFS;
     }
-    c->count = queue_add(dev, c->count, bytes);
-    if (c->count == 0) {
-        return -ENOMEM;
+    rc = queue_add(dev, c->count, bytes, fewer);
+    if (rc < 0) {
+        return rc;
     }
+    c->count = (uint32_t)rc;
     queue_own(dev, f);
     return 0;
 }
@@ -778,7 +815,7 @@ static int32_t do_buf(struct v4l2_file *f, uint32_t request, struct v4l2_buffer 
         vb->order = dev->order++;
         buffer_fill(dev, vb, b);
         spin_unlock_irqrestore(&v4l2_lock, flags);
-        return queue_start(dev);
+        return queue_start(dev, vb);
     }
     if (b->memory != V4L2_MEMORY_MMAP) {
         return -EINVAL;
@@ -853,7 +890,7 @@ static int32_t do_stream(struct v4l2_file *f, uint32_t request, const int *type)
     }
     dev->streaming = 1;
     spin_unlock_irqrestore(&v4l2_lock, flags);
-    return queue_start(dev);
+    return queue_start(dev, NULL);
 }
 
 /** Give a device importer page `pgoff` of an exported buffer, or 0. */
@@ -1413,15 +1450,15 @@ static int32_t dispatch_ctrl(struct v4l2_file *f, uint32_t request, union v4l2_a
 }
 
 /** The buffer and stream ioctls of `dispatch`; `nonblock` is the file's
- * O_NONBLOCK, for DQBUF. */
+ * O_NONBLOCK, for DQBUF, and `fewer` is `queue_add`'s. */
 static int32_t dispatch_queue(struct v4l2_file *f, uint32_t request, union v4l2_arg *a,
-                              int nonblock)
+                              int nonblock, int fewer)
 {
     switch (request) {
     case VIDIOC_REQBUFS:
-        return do_reqbufs(f, &a->req);
+        return do_reqbufs(f, &a->req, fewer);
     case VIDIOC_CREATE_BUFS:
-        return do_create_bufs(f, &a->create);
+        return do_create_bufs(f, &a->create, fewer);
     case VIDIOC_QUERYBUF:
     case VIDIOC_QBUF:
     case VIDIOC_DQBUF:
@@ -1454,8 +1491,10 @@ static int32_t dispatch_queue(struct v4l2_file *f, uint32_t request, union v4l2_
 }
 
 /** Serve `request` on `f`'s device with the kernel's copy `a`, under the
- * device's lock, which DQBUF lets go of while it sleeps. */
-static int32_t dispatch(struct v4l2_file *f, fd_entry_t *e, uint32_t request, union v4l2_arg *a)
+ * device's lock, which DQBUF lets go of while it sleeps; `fewer` is
+ * `queue_add`'s. */
+static int32_t dispatch(struct v4l2_file *f, fd_entry_t *e, uint32_t request, union v4l2_arg *a,
+                        int fewer)
 {
     struct v4l2_dev *dev = f->dev;
     const struct v4l2_dev_ops *ops = dev->ops;
@@ -1539,7 +1578,7 @@ static int32_t dispatch(struct v4l2_file *f, fd_entry_t *e, uint32_t request, un
     case VIDIOC_EXPBUF:
     case VIDIOC_STREAMON:
     case VIDIOC_STREAMOFF:
-        return dispatch_queue(f, request, a, (e->ofd->status_flags & OFD_NONBLOCK) != 0);
+        return dispatch_queue(f, request, a, (e->ofd->status_flags & OFD_NONBLOCK) != 0, fewer);
     case VIDIOC_G_PRIORITY:
         a->prio = prio_max(dev);
         return 0;
@@ -1562,9 +1601,10 @@ static int32_t dispatch(struct v4l2_file *f, fd_entry_t *e, uint32_t request, un
 #if defined(__x86_64__)
 /** Serve an i386 request under the device's lock. Translate the capture
  * arguments that differ and leave the reply in their i386 layout in `a`.
- * Extended controls set `copy_error` so that error_idx is returned on error. */
+ * Extended controls set `copy_error` so that error_idx is returned on error.
+ * `fewer` is `queue_add`'s. */
 static int32_t dispatch_compat(struct v4l2_file *f, fd_entry_t *e, uint32_t request,
-                               union v4l2_arg *a, int *copy_error)
+                               union v4l2_arg *a, int fewer, int *copy_error)
 {
     uint32_t nr = UAPI_IOC_NR(request);
     int nonblock = (e->ofd->status_flags & OFD_NONBLOCK) != 0;
@@ -1573,7 +1613,7 @@ static int32_t dispatch_compat(struct v4l2_file *f, fd_entry_t *e, uint32_t requ
     switch (request) {
     case VIDIOC_ENUMINPUT32:
         /* The members have the same offsets. Only the tail padding differs. */
-        return dispatch(f, e, VIDIOC_ENUMINPUT, a);
+        return dispatch(f, e, VIDIOC_ENUMINPUT, a, fewer);
     case VIDIOC_G_FMT32:
     case VIDIOC_S_FMT32:
     case VIDIOC_TRY_FMT32: {
@@ -1594,7 +1634,7 @@ static int32_t dispatch_compat(struct v4l2_file *f, fd_entry_t *e, uint32_t requ
         c.memory = a->create32.memory;
         c.format.type = a->create32.format.type;
         c.format.fmt.pix = a->create32.format.fmt.pix;
-        rc = do_create_bufs(f, &c);
+        rc = do_create_bufs(f, &c, fewer);
         if (rc == 0) {
             a->create32.index = c.index;
             a->create32.count = c.count;
@@ -1622,7 +1662,7 @@ static int32_t dispatch_compat(struct v4l2_file *f, fd_entry_t *e, uint32_t requ
     case VIDIOC_QUERYBUF_TIME32:
     case VIDIOC_QBUF_TIME32:
     case VIDIOC_DQBUF_TIME32:
-        return dispatch_queue(f, request, a, nonblock);
+        return dispatch_queue(f, request, a, nonblock, fewer);
     case VIDIOC_G_EXT_CTRLS32:
     case VIDIOC_S_EXT_CTRLS32:
     case VIDIOC_TRY_EXT_CTRLS32: {
@@ -1638,15 +1678,14 @@ static int32_t dispatch_compat(struct v4l2_file *f, fd_entry_t *e, uint32_t requ
         return rc;
     }
     default:
-        return dispatch(f, e, request, a);
+        return dispatch(f, e, request, a, fewer);
     }
 }
 #endif
 
-/** The ioctls of a video node: the argument copied in, served under the
- * device's lock, and copied out on success. ENODEV once the device has
- * gone. */
-static int32_t v4l2_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
+/** One run of `v4l2_ioctl`: the argument copied in, served under the device's
+ * lock, and copied out on success; `fewer` is `queue_add`'s. */
+static int32_t ioctl_run(fd_entry_t *e, uint32_t request, uintptr_t arg, int fewer)
 {
     struct v4l2_file *f = e->priv;
     union v4l2_arg a;
@@ -1655,10 +1694,7 @@ static int32_t v4l2_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
                      request == VIDIOC_TRY_EXT_CTRLS;
     int32_t rc;
 
-    if (!f) {
-        return -EBADF;
-    }
-    if (UAPI_IOC_TYPE(request) != 'V' || size > sizeof(a)) {
+    if (size > sizeof(a)) {
         return -ENOTTY;
     }
     if (dev_gone(f->dev)) {
@@ -1675,10 +1711,10 @@ static int32_t v4l2_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
         rc = -ENODEV;
 #if defined(__x86_64__)
     } else if (in_compat_syscall()) {
-        rc = dispatch_compat(f, e, request, &a, &copy_error);
+        rc = dispatch_compat(f, e, request, &a, fewer, &copy_error);
 #endif
     } else {
-        rc = dispatch(f, e, request, &a);
+        rc = dispatch(f, e, request, &a, fewer);
     }
     mutex_unlock(&f->dev->lock);
     if (rc >= 0 && (dir & UAPI_IOC_READ) && copy_to_user((void __user *)arg, &a, size)) {
@@ -1688,6 +1724,38 @@ static int32_t v4l2_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
         /* error_idx goes back with the error, as Linux's always_copy. */
         (void)copy_to_user((void __user *)arg, &a, size);
     }
+    return rc;
+}
+
+/**
+ * The ioctls of a video node (`ioctl_run`). ENODEV once the device has gone.
+ * One that finds no memory has undone what it did, waits for reclaim with no
+ * lock held and runs again, as Linux's allocator reclaims before it fails, for
+ * four seconds at most (`mem_ask_again`). It waits here and not where every
+ * call does (`syscall_refused_again`), whose wait for a refusal at the reserve
+ * has no end, since buffers for more memory than there is are refused at each
+ * run: the last run takes the buffers there is room for.
+ */
+static int32_t v4l2_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
+{
+    uint64_t since = 0;
+    int32_t rc;
+
+    if (!e->priv) {
+        return -EBADF;
+    }
+    if (UAPI_IOC_TYPE(request) != 'V') {
+        return -ENOTTY;
+    }
+    do {
+        rc = ioctl_run(e, request, arg, 0);
+        call_refused_forget();
+        if (rc != -ENOMEM) {
+            return rc;
+        }
+    } while (mem_ask_again(&since));
+    rc = ioctl_run(e, request, arg, 1);
+    call_refused_forget();
     return rc;
 }
 
