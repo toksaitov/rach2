@@ -106,15 +106,23 @@ locked
 and
 .Xr memfd_secret 2
 keep theirs.
-Locked regions, pages a device has pinned, huge pages and the memory of
-drivers and GPU objects stay in memory.
+Locked regions, pages a device has pinned and the memory of drivers and GPU
+objects stay in memory, and a huge page is split, so that its pages go one by
+one.
+A page counts in
+.Pa memory.swap.current
+of its cgroup, whose
+.Pa memory.swap.max
+bounds them
+.Pq Xr cgroup2 5 .
 .Pp
 Before a page is written to its slot it goes to zswap, a pool of
 compressed pages in memory, as on Linux: the pool compresses it with LZ4
 and keeps it, and the frame comes back with no write.
 A page of one repeated word takes no room but its record.
 A page that LZ4 cannot bring to 3264 bytes, and one that comes when the
-pool has no room, goes to its slot as before.
+pool has no room or its cgroup's part of it is full, goes to its slot as
+before.
 A fault finds the page in the pool first and takes it out as it reads it.
 The pool takes at most
 .Pa /sys/module/zswap/parameters/max_pool_percent
@@ -341,5 +349,6 @@ and no area encrypts.
 .Sh SEE ALSO
 .Xr busybox-util-linux 1 ,
 .Xr disk 4 ,
+.Xr cgroup2 5 ,
 .Xr proc 5 ,
 .Xr memory 7

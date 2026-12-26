@@ -25,6 +25,7 @@
 
 #include "kheap.h"
 #include "paging.h"
+#include "pressure.h"
 #include "../block/diskinfo.h"
 #include "../cmdline.h"
 #include "../fs/debugfs.h"
@@ -480,6 +481,7 @@ static void entry_drop(uint32_t n)
     struct zentry *e = entry(n);
 
     age_unlink(e);
+    mem_pool_charge(swap_slot_group(e->slot), -1, e->handle ? -(int32_t)e->value : 0);
     if (e->handle) {
         obj_free(e->handle);
     } else {
@@ -563,6 +565,9 @@ int zswap_store(swap_slot_t s, uintptr_t phys)
     if (!zswap_enabled()) {
         return -EAGAIN;
     }
+    if (!mem_pool_room(swap_slot_group(s))) {
+        return -ENOSPC;
+    }
     cflags = spin_lock_irqsave(&comp_lock);
     flags = spin_lock_irqsave(&zswap_lock);
     rc = check_limits() ? -ENOSPC : 0;
@@ -619,6 +624,8 @@ int zswap_store(swap_slot_t s, uintptr_t phys)
     entry(n)->value = same ? word : len;
     age_link(n, entry(n));
     _stored++;
+    mem_pool_charge(swap_slot_group(s), 1, (int32_t)len);
+    mem_swap_count(swap_slot_group(s), MEM_POOL_OUT, 1);
     if (same) {
         _same_filled++;
     }
@@ -675,6 +682,7 @@ int zswap_load(swap_slot_t s, uintptr_t phys, int writeback)
         } else {
             _c.zswpin++;
         }
+        mem_swap_count(swap_slot_group(s), writeback ? MEM_POOL_BACK : MEM_POOL_IN, 1);
         rc = 1;
     } else {
         rc = -EIO;

@@ -67,11 +67,12 @@ int zswap_enabled(void);
 
 /**
  * Store the page of the frame `phys` under slot `s`, whose area is on: 0
- * when the pool keeps it; -EAGAIN when the pool is off; -ENOSPC when it is
- * full; -E2BIG when the page compresses too little; -ENOMEM when no frame,
- * record or index page can be had. The caller holds the frame, which no
- * entry maps writable, and no lock. Any context but an interrupt; does not
- * sleep.
+ * when the pool keeps it, which charges its bytes to the slot's memory group;
+ * -EAGAIN when the pool is off; -ENOSPC when it is full, or the group has its
+ * part of it (`mem_pool_room`); -E2BIG when the page compresses too little;
+ * -ENOMEM when no frame, record or index page can be had. The caller holds the
+ * frame, which no entry maps writable, and no lock. Any context but an
+ * interrupt; does not sleep.
  */
 int zswap_store(swap_slot_t s, uintptr_t phys);
 

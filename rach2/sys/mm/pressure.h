@@ -109,23 +109,23 @@ int mem_oom_adjust(struct process *p, int value);
 /** Register /proc/PID/oom_score at boot (component.h). */
 void mem_start(void);
 
-/** Handle a refused user fault, with no lock held: a fault a group's memory.max
- * refused has the group give pages of files back, or ends a victim inside it
- * (`mem_charge_ops`); another reclaims a batch, waiting a tick for kswapd when
- * that gave nothing, and ends a victim anywhere when the stall has lasted
- * (`mem_watch_low`), or once reclaim has made no progress for a second with no
- * frame left and no pages being written to swap (`swap_writeback_wait`), whose
- * writes free frames. A fault that the kernel heap had no run of pages for, as
- * a page table (`mem_heap_refused`), has clean buffers taken back, and when
- * there are none ends the process whose end gives the heap the most, which is
- * waited for before another is ended. Returns 1 when the group made room: the
- * frames the fault needs are charged, one more than at its last refusal,
- * FAULT_NEEDS at the most, and the caller resolves it again at once, which
- * takes them (`mem_charge`), and `refused_row` in its record has counted the
- * refusal. With the row at STAND_REFUSALS a victim is ended whatever the group
- * could give. 0 otherwise, after which the instruction retries, after reclaim,
- * while the writes go on, or while a victim exits. The caller ends the fault
- * with `mem_fault_end`. */
+/** Handle a refused user fault, with no lock held: a fault a group's
+ * memory.max refused has the group give pages back, those of files and to swap
+ * others, or ends a victim inside it (`mem_charge_ops`); another reclaims a
+ * batch, waiting a tick for kswapd when that gave nothing, and ends a victim
+ * anywhere when the stall has lasted (`mem_watch_low`), or once reclaim has
+ * made no progress for a second with no frame left and no pages being written
+ * to swap (`swap_writeback_wait`), whose writes free frames. A fault that the
+ * kernel heap had no run of pages for, as a page table (`mem_heap_refused`),
+ * has clean buffers taken back, and when there are none ends the process whose
+ * end gives the heap the most, which is waited for before another is ended.
+ * Returns 1 when the group made room: the frames the fault needs are charged,
+ * one more than at its last refusal, FAULT_NEEDS at the most, and the caller
+ * resolves it again at once, which takes them (`mem_charge`), and
+ * `refused_row` in its record has counted the refusal. With the row at
+ * STAND_REFUSALS a victim is ended whatever the group could give. 0 otherwise,
+ * after which the instruction retries, after reclaim, while the writes go on,
+ * or while a victim exits. The caller ends the fault with `mem_fault_end`. */
 int mem_oom_fault(void);
 
 /** Give back the frames charged ahead for the current thread's fault that it
@@ -162,10 +162,10 @@ int mem_call_wait(void);
 int mem_ask_again(uint64_t *since);
 
 /** Have the group of the calling process, a call of which was just refused a
- * page for the file cache, give pages of files back when it is at its
- * memory.max: 1 when it has room now, and the caller asks again, 0 when it is
- * not at its limit or had none to give, after which a victim inside it may have
- * been ended. With no spinlock held. May sleep. */
+ * page for the file cache, give pages back when it is at its memory.max: 1
+ * when it has room now, and the caller asks again, 0 when it is not at its
+ * limit or had none to give, after which a victim inside it may have been
+ * ended. With no spinlock held. May sleep. */
 int mem_limit_room(void);
 
 /** `mem_call_wait` for a user page that a call's pre-fault was refused a frame
@@ -431,13 +431,19 @@ int mem_short(void);
  *   takes the scheduler's lock and the controller's spinlock.
  * uncharge: give back `pages` frames charged to `id`, from any context,
  *   with the frame allocator's lock held.
+ * charge_swapin: charge the frame for a page that comes back from swap to
+ *   `id`, the group its slot is charged to, or as `charge` does once that group
+ *   has been removed: the id charged, or -1 when a limit refuses it. A kernel
+ *   thread's and swapoff's are charged past the limit, since the page has to
+ *   come back, and the group's next fault makes room.
  * oom: for a refused fault or call, whose next try needs `pages` frames at
- *   once: MEM_LIMIT_ROOM when the calling process's group was at its limit and
- *   has room for them now, having given pages of files back
- *   (`mem_reclaim_in_whole`), and then, unless `id` is NULL, they are charged
- *   to the group whose id is in `*id`; MEM_LIMIT_WAIT when a victim inside it
- *   has been chosen or is still exiting, with nothing taken back when `stands`
- *   is nonzero; MEM_LIMIT_NONE to leave the fault to the machine's own path.
+ *   once in `group`, or with 0 in the calling process's group: MEM_LIMIT_ROOM
+ *   when that group was at its limit and has room for them now, having given
+ *   pages of files back or sent others to swap (`mem_reclaim_in_whole`), and
+ *   then, unless `id` is NULL, they are charged to the group whose id is in
+ *   `*id`; MEM_LIMIT_WAIT when a victim inside it has been chosen or is still
+ *   exiting, with nothing taken back when `stands` is nonzero; MEM_LIMIT_NONE
+ *   to leave the fault to the machine's own path.
  * group_of: the id of the group of the process `p`, whose frames `charge`
  *   charges there. It takes no lock and is called under spinlocks.
  * protected: whether the frames charged to `id` lie within memory.low, of
@@ -451,6 +457,21 @@ int mem_short(void);
  *   record): reclaim those groups' own frames (`mem_reclaim_in`) and return
  *   the ticks it should sleep, Linux's penalty, or 0. With interrupts on, at
  *   the process's return to user mode.
+ * swap_charge: charge a slot of swap to `id`, which keeps the group's record
+ *   until `swap_uncharge`, also once the group is removed: 0, or -1 when a
+ *   memory.swap.max at or above `id` refuses it. These two, `swap_count` and
+ *   `pool_charge` come under the swap lock or the pool's and take only the
+ *   controller's spinlock.
+ * swap_refused: count that a page of `id` was refused a slot in
+ *   memory.swap.events, for a memory.swap.max when `limit` is nonzero, or for
+ *   want of a free slot. With neither of those locks held.
+ * swap_room: whether a page of `id` may be given a slot, as far as
+ *   memory.swap.max says. As `protected` is called.
+ * swap_count: add `n` to the count `what` of memory.stat, a MEM_SWAP_ value.
+ * pool_charge: `pages` more pages of `id` lie in the pool, or fewer, in
+ *   `bytes` more bytes, which count as the group's memory (zswap.h). Never
+ *   refused, as Linux's obj_cgroup_charge_zswap forces it.
+ * pool_room: whether the pool may take another page of `id`.
  */
 #define MEM_LIMIT_NONE 0
 #define MEM_LIMIT_WAIT 1
@@ -458,13 +479,33 @@ int mem_short(void);
 struct mem_charge_ops {
     int (*charge)(uint32_t pages);
     int (*charge_to)(int id, uint32_t pages);
+    int (*charge_swapin)(int id);
     void (*uncharge)(int id, uint32_t pages);
-    int (*oom)(uint32_t pages, int *id, int stands);
+    int (*oom)(int group, uint32_t pages, int *id, int stands);
     int (*group_of)(const struct process *p);
     int (*protected)(int id);
     void (*low_breached)(void);
     uint32_t (*high_delay)(uint32_t pages);
+    int (*swap_charge)(int id);
+    void (*swap_uncharge)(int id);
+    void (*swap_refused)(int id, int limit);
+    int (*swap_room)(int id);
+    void (*swap_count)(int id, int what, int32_t n);
+    void (*pool_charge)(int id, int32_t pages, int32_t bytes);
+    int (*pool_room)(int id);
 };
+
+/* The counts of `swap_count`, each a line of memory.stat: the frames in the
+ * swap cache, swapcached; the pages read from an area and written to one,
+ * pswpin and pswpout; and the pages the pool gave back, took and moved to an
+ * area, zswpin, zswpout and zswpwb. */
+#define MEM_SWAP_CACHED 0
+#define MEM_SWAP_IN     1
+#define MEM_SWAP_OUT    2
+#define MEM_POOL_IN     3
+#define MEM_POOL_OUT    4
+#define MEM_POOL_BACK   5
+#define MEM_SWAP_COUNTS 6
 
 /*
  * The frames a reclaim for a memory group may take: those whose group's id
@@ -491,6 +532,19 @@ int mem_frame_protected(uintptr_t phys);
 /** Whether the calling thread reclaims for a memory group
  * (`mem_reclaim_in`). Any context. */
 int mem_reclaim_group(void);
+
+/**
+ * Whether reclaim should leave the anonymous page at `phys` where it is, since
+ * its group is at its memory.swap.max, as Linux's can_reclaim_anon_pages leaves
+ * a memory cgroup's anonymous lists unscanned: a page of a group whose
+ * memory.swap.max is 0 is never tried. Takes the controller's lock.
+ */
+int mem_swap_kept(uintptr_t phys);
+
+/** Note that the calling thread's reclaim sent `pages` pages to swap whose
+ * frames were not free when its scan ended: they are, and their charge gone,
+ * once the writer has written them. Any context. */
+void mem_reclaim_sent(uint32_t pages);
 
 /**
  * Note that the calling thread's reclaim passed over a page that a short wait
@@ -532,16 +586,17 @@ int mem_frame_low(uintptr_t phys);
  * file cache, from the pages of mapped files that no program has in its tables
  * (`filemap_scan_group`) and from the page lists, an anonymous page to swap
  * while an area takes pages, unless `t` asks for files' pages alone, whatever
- * the free count, as Linux's
- * try_to_free_mem_cgroup_pages reclaims a memory cgroup's own lists. The
- * scans pass over every other frame to the young end, and over no frame
- * for memory.low, which guards only against the machine's reclaim; they
- * look at no more than GROUP_PASSES batches of entries. The caller
- * stalls on memory meanwhile. Returns the frames freed, which leaves out an
- * anonymous page whose write to swap has only begun: its frame goes, and
- * its charge with it, once the write ends. With interrupts on, in a process
- * that holds no spinlock; other threads may run between and in the scans.
- * `t->in` is called under the sources' locks.
+ * the free count, as Linux's try_to_free_mem_cgroup_pages reclaims a memory
+ * cgroup's own lists. The scans pass over every other frame to the young end,
+ * and over no frame for memory.low, which guards only against the machine's
+ * reclaim; they look at no more than GROUP_PASSES batches of entries. The
+ * caller stalls on memory meanwhile. Returns the frames freed, which leaves
+ * out an anonymous page whose write to swap has only begun: its frame goes,
+ * and its charge with it, once the write ends. Such a page counts against
+ * `want` all the same, so that a slow disk is not sent the whole group for a
+ * few pages. With interrupts on, in a process that holds no spinlock; other
+ * threads may run between and in the scans. `t->in` is called under the
+ * sources' locks.
  */
 uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want);
 
@@ -549,8 +604,11 @@ uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want);
  * `mem_reclaim_in` for a group at its memory.max: with nothing back it goes on
  * until every page of each source was looked at twice, as a round of Linux's
  * try_charge_memcg goes through a group's whole lists, and then until the tick
- * `until` while pages stay only for a short wait (`mem_reclaim_busy`). A
- * SIGKILL ends it. Returns the frames freed.
+ * `until` while pages stay only for a short wait (`mem_reclaim_busy`). While
+ * pages of the group are on their way to swap (`swap_pending_in`) it waits for
+ * the writer instead, however slow the disk, as Linux's reclaim_throttle waits
+ * for writeback, and gives up after a second in which nothing was written. A
+ * SIGKILL ends it. Returns the frames freed, 1 at least when the writer moved.
  */
 uint32_t mem_reclaim_in_whole(const struct mem_target *t, uint32_t want, uint64_t until);
 
@@ -585,6 +643,21 @@ int mem_charge(uint32_t pages);
 /** `charge_to` of the registered controller: 0, also for an `id` of 0 and
  * before a controller registers, or -1 when a limit refuses the pages. */
 int mem_charge_to(int id, uint32_t pages);
+
+/** `charge_swapin` of the registered controller, as `mem_charge` for one frame
+ * of a page whose slot is charged to `id`: a refusal names that group to the
+ * wait for memory that follows (`limit_group` in the thread's record). */
+int mem_charge_swapin(int id);
+
+/** `swap_charge`, `swap_uncharge`, `swap_refused`, `swap_count`, `pool_charge`
+ * and `pool_room` of the registered controller; for an `id` of 0 they charge
+ * and count nothing and refuse nothing. */
+int mem_swap_charge(int id);
+void mem_swap_uncharge(int id);
+void mem_swap_refused(int id, int limit);
+void mem_swap_count(int id, int what, int32_t n);
+void mem_pool_charge(int id, int32_t pages, int32_t bytes);
+int mem_pool_room(int id);
 
 /** `uncharge` of the registered controller, nothing for an `id` of 0. */
 void mem_uncharge(int id, uint32_t pages);

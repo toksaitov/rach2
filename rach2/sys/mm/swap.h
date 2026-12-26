@@ -122,6 +122,23 @@ extern int vm_page_cluster;
  */
 int swap_writeback_wait(void);
 
+/**
+ * Whether a frame of a memory group that `in` answers nonzero for, given its id
+ * and `arg` (`struct mem_target`), waits for the writer or is with it: one that
+ * leaves the group's charge once it is written, though no scan of the page
+ * lists finds it. Also 1 while the ring has no room, for which every page
+ * stays. Any context but an interrupt; `in` is called under the swap lock.
+ */
+int swap_pending_in(int (*in)(int group, const void *arg), const void *arg);
+
+/** The memory group that slot `s` is charged to, or 0: for the pool (zswap.h),
+ * whose caller keeps the slot in use, and under the swap lock. */
+int swap_slot_group(swap_slot_t s);
+
+/** `swap_slot_group` for a fault on an entry, which may be another by now: 0
+ * for a slot that is free. Any context; takes the swap lock. */
+int swap_fault_group(swap_slot_t s);
+
 /** Whether an area takes pages now. */
 int swap_active(void);
 
@@ -209,14 +226,15 @@ int swap_take(swap_slot_t s, uintptr_t phys);
 int swap_cache_exclusive(uintptr_t phys);
 
 /**
- * Give the frame `phys`, a page of a file in memory, a free slot and put it
- * in the swap cache, dirty, with a reference of the cache's, for
- * `shmem_reclaim`, which counts its table's entry with `swap_slot_use` and
- * takes it out again with `swap_cache_exclusive`: 0 with `*s` the slot;
- * RMAP_BUSY while the frame is in the cache or the writer is behind;
- * RMAP_KEEP when no area takes pages or has a free slot. With `batched` the
- * frame is marked for the flush of the caller's unmap batch, which the
- * caller then adds it to (`unmap_batch_swap`). Any context.
+ * Give the frame `phys`, a page of a file in memory, a free slot and put it in
+ * the swap cache, dirty, with a reference of the cache's, for `shmem_reclaim`,
+ * which counts its table's entry with `swap_slot_use` and takes it out again
+ * with `swap_cache_exclusive`: 0 with `*s` the slot; RMAP_BUSY while the frame
+ * is in the cache or the writer is behind; RMAP_KEEP when no area takes pages
+ * or has a free slot, or the frame's memory group is at its memory.swap.max
+ * (`mem_swap_charge`). With `batched` the frame is marked for the flush of the
+ * caller's unmap batch, which the caller then adds it to (`unmap_batch_swap`).
+ * Any context.
  */
 int swap_cache_add(uintptr_t phys, swap_slot_t *s, int batched);
 
@@ -282,6 +300,7 @@ struct swap_area {
     uint32_t inuse;              /* of them, those in use */
     uint32_t cursor;             /* where the next search for a free slot begins */
     uint16_t *map;               /* each slot's count, SWAP_MAP_* */
+    uint16_t *group;             /* the memory group each slot is charged to, or 0 */
     struct swap_extent *extents; /* the runs of pages on the device, by page */
     uint32_t extent_count;
     struct aes_xts *xts; /* the area's key, or NULL: its pages go as they are */

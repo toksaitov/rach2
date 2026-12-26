@@ -382,6 +382,11 @@ void mem_reclaim_busy(void)
     low_state()->busy++;
 }
 
+void mem_reclaim_sent(uint32_t pages)
+{
+    low_state()->sent += pages;
+}
+
 /* The working set read back as kswapd, which alone reads its own, and as
  * direct reclaim, under `rules_lock`, last read it (`reclaim_churn`). */
 struct churn_seen {
@@ -1568,6 +1573,13 @@ int mem_reclaim_group(void)
     return current_proc && current_proc->reclaim_for;
 }
 
+int mem_swap_kept(uintptr_t phys)
+{
+    int id = paging_frame_group(phys);
+
+    return id > 0 && charge_ops && !charge_ops->swap_room(id);
+}
+
 /* What a reclaim for a group may still look at: the entries of each source, and
  * how often its walk of the unmapped pages has come to the end of the files,
  * after the second of which it has seen each file whole, wherever it began. */
@@ -1614,14 +1626,15 @@ static uint32_t group_scan(const struct mem_target *t, int source, uint32_t want
 
 /**
  * Take back up to `want` frames of the group `t`, looking at no more than `d`
- * says, a batch of each source at a time. Once some came back it ends after as
- * many rounds as those take and GROUP_PASSES more: its caller sees whether they
- * are enough, and the rest of a depth of whole lists would only look for more.
- * Returns the frames freed.
+ * says, a batch of each source at a time, those on their way to swap counted
+ * (`mem_reclaim_sent`). Once some came back it ends after as many rounds as
+ * those take and GROUP_PASSES more: its caller sees whether they are enough,
+ * and the rest of a depth of whole lists would only look for more. Returns the
+ * frames freed.
  */
 static uint32_t group_reclaim(const struct mem_target *t, uint32_t want, struct group_depth *d)
 {
-    uint32_t got = 0, ask, freed, flags, rounds = 0;
+    uint32_t got = 0, ask, freed, flags, rounds = 0, had = 0, sent = low_state()->sent;
     uint32_t most = want / RECLAIM_BATCH + GROUP_PASSES;
     unsigned long pflags;
     int i;
@@ -1629,9 +1642,9 @@ static uint32_t group_reclaim(const struct mem_target *t, uint32_t want, struct 
     psi_memstall_limit_enter(&pflags);
     current_proc->reclaiming++;
     current_proc->reclaim_for = t;
-    while (got < want && (got == 0 || rounds < most) &&
+    while (had < want && (had == 0 || rounds < most) &&
            (d->left[GROUP_CACHE] | d->left[GROUP_UNMAPPED] | d->left[GROUP_LISTS]) != 0) {
-        ask = want - got < RECLAIM_BATCH ? want - got : RECLAIM_BATCH;
+        ask = want - had < RECLAIM_BATCH ? want - had : RECLAIM_BATCH;
         freed = 0;
         for (i = 0; i < GROUP_SOURCES && freed < ask; i++) {
             if (d->left[i] != 0) {
@@ -1640,6 +1653,7 @@ static uint32_t group_reclaim(const struct mem_target *t, uint32_t want, struct 
             }
         }
         got += freed;
+        had = got + (low_state()->sent - sent);
         rounds++;
     }
     current_proc->reclaim_for = NULL;
@@ -1673,7 +1687,7 @@ uint32_t mem_reclaim_in_whole(const struct mem_target *t, uint32_t want, uint64_
 {
     struct lru_counts c;
     struct group_depth d;
-    uint32_t got, busy;
+    uint32_t got, busy, sent;
 
     if (!current_proc || want == 0) {
         return 0;
@@ -1681,6 +1695,7 @@ uint32_t mem_reclaim_in_whole(const struct mem_target *t, uint32_t want, uint64_
     for (;;) {
         lru_counts(&c);
         busy = low_state()->busy;
+        sent = low_state()->sent;
         d.left[GROUP_CACHE] = 2u * filecache_pages() + KSWAPD_SCAN;
         d.left[GROUP_UNMAPPED] = 0xFFFFFFFFu; /* to the second end */
         d.left[GROUP_LISTS] =
@@ -1692,9 +1707,17 @@ uint32_t mem_reclaim_in_whole(const struct mem_target *t, uint32_t want, uint64_
         }
         d.ends = 0;
         got = group_reclaim(t, want, &d);
-        if (got != 0 || low_state()->busy == busy || tick_count() >= until ||
-            signal_kill_pending()) {
+        if (got != 0 || signal_kill_pending()) {
             return got;
+        }
+        if (swap_pending_in(t->in, t->arg)) {
+            return (uint32_t)swap_writeback_wait();
+        }
+        if (low_state()->sent != sent) {
+            return 1; /* written and freed by now */
+        }
+        if (low_state()->busy == busy || tick_count() >= until) {
+            return 0;
         }
         mem_reclaim_turn();
     }
@@ -3687,9 +3710,25 @@ int mem_charge(uint32_t pages)
     }
     id = charge_ops ? charge_ops->charge(pages) : 0;
     if (id < 0 && pages == 1u) {
+        current_proc->limit_group = 0;
         call_refused(); /* a huge page's place is taken by small ones */
     }
     return id;
+}
+
+int mem_charge_swapin(int id)
+{
+    int rc;
+
+    if (id <= 0 || !charge_ops || !current_proc || current_proc->kept_pages != 0) {
+        return mem_charge(1);
+    }
+    rc = charge_ops->charge_swapin(id);
+    if (rc < 0) {
+        current_proc->limit_group = id;
+        call_refused();
+    }
+    return rc;
 }
 
 int mem_charge_to(int id, uint32_t pages)
@@ -3702,6 +3741,54 @@ void mem_uncharge(int id, uint32_t pages)
     if (charge_ops && id > 0) {
         charge_ops->uncharge(id, pages);
     }
+}
+
+int mem_swap_charge(int id)
+{
+    return charge_ops && id > 0 ? charge_ops->swap_charge(id) : 0;
+}
+
+void mem_swap_uncharge(int id)
+{
+    if (charge_ops && id > 0) {
+        charge_ops->swap_uncharge(id);
+    }
+}
+
+void mem_swap_refused(int id, int limit)
+{
+    if (charge_ops && id > 0) {
+        charge_ops->swap_refused(id, limit);
+    }
+}
+
+void mem_swap_count(int id, int what, int32_t n)
+{
+    if (charge_ops && id > 0) {
+        charge_ops->swap_count(id, what, n);
+    }
+}
+
+void mem_pool_charge(int id, int32_t pages, int32_t bytes)
+{
+    if (charge_ops && id > 0) {
+        charge_ops->pool_charge(id, pages, bytes);
+    }
+}
+
+int mem_pool_room(int id)
+{
+    return !charge_ops || id <= 0 || charge_ops->pool_room(id);
+}
+
+/** The group whose limit refused the calling thread its last frame, for
+ * `oom` of the controller, which forgets it. */
+static int limit_group_take(void)
+{
+    int id = current_proc->limit_group;
+
+    current_proc->limit_group = 0;
+    return id;
 }
 
 /** Whether the current thread's wait for memory is over without it: its
@@ -3844,8 +3931,8 @@ static int refused_reclaim(int fault)
         needs = p->limit_needs < FAULT_NEEDS ? p->limit_needs + 1u : FAULT_NEEDS;
     }
     if (charge_ops && p->kept_pages == 0) {
-        limit =
-            charge_ops->oom(needs, fault ? &id : NULL, fault && p->refused_row >= STAND_REFUSALS);
+        limit = charge_ops->oom(limit_group_take(), needs, fault ? &id : NULL,
+                                fault && p->refused_row >= STAND_REFUSALS);
     }
     if (limit == MEM_LIMIT_NONE && paging_frames_exhausted()) {
         wmark_ready();
@@ -3891,6 +3978,7 @@ void mem_fault_end(void)
 
     current_proc->kept_pages = 0;
     current_proc->limit_needs = 0;
+    current_proc->limit_group = 0;
     current_proc->reads_alone = 0;
     if (pages != 0) {
         mem_uncharge(current_proc->kept_group, pages);
@@ -3900,7 +3988,7 @@ void mem_fault_end(void)
 int mem_limit_room(void)
 {
     return charge_ops && current_proc && !proc_is_kthread(current_proc) &&
-           charge_ops->oom(1, NULL, 0) == MEM_LIMIT_ROOM;
+           charge_ops->oom(limit_group_take(), 1, NULL, 0) == MEM_LIMIT_ROOM;
 }
 
 /** `mem_page_wait` for a page that a pre-fault wants, `fault`, or

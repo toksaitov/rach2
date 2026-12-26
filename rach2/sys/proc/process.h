@@ -227,6 +227,8 @@ struct mem_low_state {
     uint64_t scanned; /* entries its short rounds were let look at since */
     uint32_t busy;    /* pages its scans passed over that a short wait gives,
                        * since boot (`mem_reclaim_busy`) */
+    uint32_t sent;    /* pages they sent to swap that were not yet written,
+                       * since boot (`mem_reclaim_sent`) */
 };
 
 /* A record on a wait queue: one is in every process record, for the one
@@ -604,6 +606,10 @@ struct process {
      * back what it leaves (`mem_fault_end`), so none outlives it. */
     uint32_t kept_pages;
     int kept_group;
+    /* The id of the group whose limit refused the frame for a page read back
+     * from swap, when it was the last refusal (`mem_charge_swapin`), else 0:
+     * the calling thread need not be in it. */
+    int limit_group;
     /* The refusals at a memory.max in a row, each with room made after it,
      * whose faults found the registers that `refused_regs` sums: those of one
      * instruction, or one access of the kernel's, that has not come to its end

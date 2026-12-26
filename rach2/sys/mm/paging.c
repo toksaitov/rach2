@@ -71,7 +71,7 @@ static int rss_file_kind(const vma_t *r);
 static void rss_count(const page_dir_t *dir, int kind, long pages);
 static void rmap_entry(page_dir_t *dir, uintptr_t va, pte_t old, pte_t now, int list);
 static uintptr_t rmap_frame(pte_t e);
-static uintptr_t user_frame(int anon);
+static uintptr_t user_frame(int anon, int group);
 static int rmap_list(const vma_t *r, uintptr_t phys);
 static int rmap_kind_list(const vma_t *r, int kind);
 static int spaces_join(struct mm *mm, const struct vm_file *f, const struct mm *parent);
@@ -1123,7 +1123,7 @@ static void share_failed(int got)
 static int store_copy(struct mm *mm, uintptr_t page, uint32_t prot, uintptr_t phys, uint32_t seq,
                       int major)
 {
-    uintptr_t copy = user_frame(1);
+    uintptr_t copy = user_frame(1, 0);
     int rc;
 
     if (copy == 0) {
@@ -2690,7 +2690,7 @@ static int swap_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int write
         return -1;
     }
     if (rc == 0) {
-        phys = alloc_user_frame();
+        phys = alloc_swapin_frame(swap_fault_group(slot));
         if (phys == 0) {
             return 0;
         }
@@ -2751,7 +2751,7 @@ static int swap_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int write
  */
 static int anon_fault(struct mm *mm, uintptr_t page, uint32_t prot, int write)
 {
-    uintptr_t phys = user_frame(1);
+    uintptr_t phys = user_frame(1, 0);
     int rc;
 
     if (phys == 0) {
@@ -3602,7 +3602,7 @@ static int cow_fault(struct mm *mm, uintptr_t addr)
         if (rc <= 0) {
             return rc;
         }
-        new_phys = user_frame(1);
+        new_phys = user_frame(1, 0);
         if (new_phys == 0) {
             frame_unref(old_phys);
             return 0;
@@ -6862,8 +6862,9 @@ static int user_refusal_log(void)
 }
 
 /** `alloc_user_frame`, for a frame that `anon` marks as anonymous memory or
- * a private copy from the start, as `frame_make_anon` marks one in use. */
-static uintptr_t user_frame(int anon)
+ * a private copy from the start, as `frame_make_anon` marks one in use, or
+ * `alloc_swapin_frame` for a `group` that is not 0. */
+static uintptr_t user_frame(int anon, int group)
 {
     uintptr_t frame;
     int charge;
@@ -6879,7 +6880,7 @@ static uintptr_t user_frame(int anon)
         }
         return 0;
     }
-    charge = mem_charge(1);
+    charge = mem_charge_swapin(group);
     if (charge < 0) {
         current_proc->frame_refused = 1;
         return 0;
@@ -6907,7 +6908,12 @@ static uintptr_t user_frame(int anon)
 /** Allocate and charge a user frame, marking a refusal for the fault path. */
 uintptr_t alloc_user_frame(void)
 {
-    return user_frame(0);
+    return user_frame(0, 0);
+}
+
+uintptr_t alloc_swapin_frame(int group)
+{
+    return user_frame(0, group);
 }
 
 /** The table is made first: one that cannot be had then leaves no frame

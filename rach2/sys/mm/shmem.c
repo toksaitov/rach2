@@ -636,7 +636,7 @@ static int swap_in(struct shmem *sh, uint32_t i, uintptr_t v)
         return 0;
     }
     if (rc == 0) {
-        phys = alloc_user_frame();
+        phys = alloc_swapin_frame(swap_fault_group(s));
         if (phys == 0) {
             return -ENOMEM;
         }

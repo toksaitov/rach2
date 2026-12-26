@@ -152,14 +152,45 @@ static uint16_t *map_of(swap_slot_t s)
     return &a->map[page];
 }
 
+int swap_slot_group(swap_slot_t s)
+{
+    return swap_areas[SWAP_AREA_OF(s)].group[SWAP_PAGE_OF(s)];
+}
+
+int swap_fault_group(swap_slot_t s)
+{
+    uint32_t flags = spin_lock_irqsave(&swap_lock);
+    int id = map_of(s) ? swap_slot_group(s) : 0;
+
+    spin_unlock_irqrestore(&swap_lock, flags);
+    return id;
+}
+
+/** Charge slot `s`, which `slot_alloc` has just given the frame `phys`, to the
+ * frame's memory group: 0, or -1 when the group is at its memory.swap.max. The
+ * frame is held, so that its owner and its group stay. The lock is held. */
+static int slot_charge(swap_slot_t s, uintptr_t phys)
+{
+    int id = paging_frame_group(phys);
+
+    if (mem_swap_charge(id) != 0) {
+        return -1;
+    }
+    swap_areas[SWAP_AREA_OF(s)].group[SWAP_PAGE_OF(s)] = (uint16_t)id;
+    return 0;
+}
+
 /** Clear the map word `*m` of slot `s` to free when it holds nothing:
- * count the slot out of its area's use and drop its page from the pool, as
- * Linux's swap_entry_free calls zswap_invalidate. The lock is held. */
+ * count the slot out of its area's use, drop its page from the pool, as
+ * Linux's swap_entry_free calls zswap_invalidate, and give its charge back to
+ * its memory group, whichever way the page went. The lock is held. */
 static void map_settle(swap_slot_t s, uint16_t *m)
 {
     if (*m == 0) {
         swap_areas[SWAP_AREA_OF(s)].inuse--;
         zswap_invalidate(s);
+        mem_swap_uncharge(swap_slot_group(s));
+        swap_areas[SWAP_AREA_OF(s)].group[SWAP_PAGE_OF(s)] = 0;
     }
 }
 
@@ -196,6 +227,7 @@ static void cache_insert(uint32_t f, swap_slot_t s, uint8_t state)
     _cache_next[f] = _buckets[b];
     _buckets[b] = f;
     _cached++;
+    mem_swap_count(swap_slot_group(s), MEM_SWAP_CACHED, 1);
 }
 
 /** Take frame `f` out of the cache, clear its slot's cache mark and free
@@ -217,6 +249,7 @@ static void cache_remove(uint32_t f)
     _cache_next[f] = 0;
     _cache_state[f] = 0;
     _cached--;
+    mem_swap_count(swap_slot_group(s), MEM_SWAP_CACHED, -1);
     if (m && (*m & SWAP_MAP_CACHE)) {
         *m &= (uint16_t)~SWAP_MAP_CACHE;
         map_settle(s, m);
@@ -531,7 +564,7 @@ static int swap_read_slot(swap_slot_t s, uintptr_t phys)
     struct block_device *dev;
     uint64_t lba;
     uint16_t *m;
-    int rc, drop, pooled, stall;
+    int rc, drop, pooled, stall, group;
     unsigned long pflags;
 
     flags = spin_lock_irqsave(&swap_lock);
@@ -579,6 +612,7 @@ static int swap_read_slot(swap_slot_t s, uintptr_t phys)
         _cache_state[f] |= SC_DIRTY;
     }
     drop = rc != 0 || (_cache_state[f] & SC_DROP);
+    group = swap_slot_group(s);
     if (drop) {
         cache_remove(f);
     }
@@ -586,6 +620,7 @@ static int swap_read_slot(swap_slot_t s, uintptr_t phys)
         _read_errors++;
     } else if (pooled == 0) {
         _pswpin++;
+        mem_swap_count(group, MEM_SWAP_IN, 1);
     }
     spin_unlock_irqrestore(&swap_lock, flags);
     wq_wake_all(&_read_wq);
@@ -747,7 +782,7 @@ static int swap_reclaim_frame(uintptr_t phys, int *freed)
 {
     uint32_t f = (uint32_t)(phys / PAGE_SIZE), flags;
     swap_slot_t s;
-    int rc, working, batched, held;
+    int rc, working, batched, held, group = paging_frame_group(phys);
 
     *freed = 0;
     if (!_active || !_cache_slot || f >= _cache_frames) {
@@ -775,6 +810,7 @@ static int swap_reclaim_frame(uintptr_t phys, int *freed)
         s = slot_alloc();
         if (!s) {
             spin_unlock_irqrestore(&swap_lock, flags);
+            mem_swap_refused(group, 0);
             return RMAP_KEEP; /* swap is full */
         }
         if (!reclaim_get(phys, &held)) {
@@ -784,6 +820,14 @@ static int swap_reclaim_frame(uintptr_t phys, int *freed)
                 frame_unref(phys);
             }
             return RMAP_BUSY; /* its last owner freed it since the scan took it */
+        }
+        if (slot_charge(s, phys) != 0) {
+            group = paging_frame_group(phys);
+            slot_return(s);
+            spin_unlock_irqrestore(&swap_lock, flags);
+            frame_unref(phys);
+            mem_swap_refused(group, 1);
+            return RMAP_KEEP;
         }
         cache_insert(f, s, SC_DIRTY);
     }
@@ -830,8 +874,12 @@ int swap_cache_add(uintptr_t phys, swap_slot_t *s, int batched)
         return RMAP_BUSY;
     }
     *s = slot_alloc();
-    if (!*s) {
+    if (!*s || slot_charge(*s, phys) != 0) {
+        if (*s) {
+            slot_return(*s);
+        }
         spin_unlock_irqrestore(&swap_lock, flags);
+        mem_swap_refused(paging_frame_group(phys), *s != 0);
         return RMAP_KEEP;
     }
     frame_ref(phys); /* the cache's */
@@ -909,6 +957,7 @@ struct job {
 };
 
 static struct job _jobs[BATCH];
+static uint32_t _taken; /* the jobs of the pass under way, whose frames it holds */
 
 /**
  * Settle frame `j` after a look or a write, with the lock held: it leaves
@@ -1183,6 +1232,7 @@ static uint32_t jobs_take(void)
         _jobs[n].slot = e.slot;
         n++;
     }
+    _taken = n;
     spin_unlock_irqrestore(&swap_lock, flags);
     return n;
 }
@@ -1249,7 +1299,10 @@ static uint32_t jobs_write(struct job *writes, uint32_t w, uint32_t *drop, uint3
             errors++;
         } else {
             _cache_state[j->frame] &= (uint8_t)~SC_ERROR;
-            _pswpout += !j->pooled;
+            if (!j->pooled) {
+                _pswpout++;
+                mem_swap_count(swap_slot_group(j->slot), MEM_SWAP_OUT, 1);
+            }
         }
         if (j->refused) {
             _cache_state[j->frame] |= SC_NOPOOL;
@@ -1389,6 +1442,9 @@ static int writer_pass(void)
     for (i = 0; i < n; i++) {
         freed += frame_unref((uintptr_t)_jobs[i].frame * PAGE_SIZE) == 0;
     }
+    flags = spin_lock_irqsave(&swap_lock);
+    _taken = 0;
+    spin_unlock_irqrestore(&swap_lock, flags);
     if (freed) {
         progress_made();
     }
@@ -1460,6 +1516,43 @@ int swap_writeback_wait(void)
     (void)wq_wait_event_nointr(&_progress_wq, progress_seen, w);
     current_proc->wakeup_tick = 0;
     return _progress != (uint32_t)w[0];
+}
+
+/** What `swap_pending_in` asks of the frame `f`, with the last group asked for
+ * in `*last` and its answer in `*in_last`, since neighbours on the ring are
+ * mostly one group's. */
+static int frame_in(uint32_t f, int (*in)(int group, const void *arg), const void *arg, int *last,
+                    int *in_last)
+{
+    int id = paging_frame_group((uintptr_t)f * PAGE_SIZE);
+
+    if (id != *last) {
+        *last = id;
+        *in_last = in(id, arg);
+    }
+    return *in_last;
+}
+
+int swap_pending_in(int (*in)(int group, const void *arg), const void *arg)
+{
+    uint32_t flags, i;
+    int found, last = -1, in_last = 0;
+
+    if (!_cache_slot) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&swap_lock);
+    found = _ring_lost || _ring_count >= RING_SIZE - CLUSTER;
+    for (i = 0; i < _taken && !found; i++) {
+        found = frame_in(_jobs[i].frame, in, arg, &last, &in_last);
+    }
+    for (i = 0; i < _ring_count && !found; i++) {
+        const struct ring_entry *e = &_ring[(_ring_head + i) % RING_SIZE];
+
+        found = _cache_slot[e->frame] == e->slot && frame_in(e->frame, in, arg, &last, &in_last);
+    }
+    spin_unlock_irqrestore(&swap_lock, flags);
+    return found;
 }
 
 int swap_setup(void)

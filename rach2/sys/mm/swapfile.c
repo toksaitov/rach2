@@ -414,9 +414,13 @@ static int map_file(const struct swap_file *sf, struct swap_area *a, uint64_t by
 /** Free the tables of `a`, and wipe and free its key. */
 static void area_free(struct swap_area *a)
 {
+    uint32_t words = (uint32_t)(((size_t)a->pages * sizeof(uint16_t) + PAGE_SIZE - 1) / PAGE_SIZE);
+
     if (a->map) {
-        kfree_pages(a->map,
-                    (uint32_t)(((size_t)a->pages * sizeof(uint16_t) + PAGE_SIZE - 1) / PAGE_SIZE));
+        kfree_pages(a->map, words);
+    }
+    if (a->group) {
+        kfree_pages(a->group, words);
     }
     kfree(a->extents);
     if (a->xts) {
@@ -556,11 +560,11 @@ static int area_key(struct swap_area *a)
 }
 
 /**
- * Make the tables of the area at `index` from the header `h` of the
- * partition or file `sf`, whose size is `bytes`: the map with the header's
- * page and the bad pages marked, the runs of pages on the device, and the
- * key (`area_key`). 0, or -EINVAL, -ENOMEM, -EIO, or the map's error, with
- * nothing made.
+ * Make the tables of the area at `index` from the header `h` of the partition
+ * or file `sf`, whose size is `bytes`: the map with the header's page and the
+ * bad pages marked, the slots' memory groups, the runs of pages on the device,
+ * and the key (`area_key`). 0, or -EINVAL, -ENOMEM, -EIO, or the map's error,
+ * with nothing made.
  */
 static int area_make(int index, const struct swap_file *sf, const uint8_t *h, uint64_t bytes,
                      int prio)
@@ -575,12 +579,18 @@ static int area_make(int index, const struct swap_file *sf, const uint8_t *h, ui
         return rc;
     }
     map_pages = (uint32_t)(((size_t)pages * sizeof(uint16_t) + PAGE_SIZE - 1) / PAGE_SIZE);
+    a.pages = pages;
     a.map = kalloc_pages(map_pages, NULL);
     if (!a.map) {
         return -ENOMEM;
     }
+    a.group = kalloc_pages(map_pages, NULL);
+    if (!a.group) {
+        area_free(&a);
+        return -ENOMEM;
+    }
     k_memset(a.map, 0, (size_t)map_pages * PAGE_SIZE);
-    a.pages = pages;
+    k_memset(a.group, 0, (size_t)map_pages * PAGE_SIZE);
     a.map[0] = SWAP_MAP_BAD;
     for (i = 0; i < hdr_word(h, HDR_NR_BAD); i++) {
         uint32_t b = hdr_word(h, HDR_BADPAGES + 4u * i);

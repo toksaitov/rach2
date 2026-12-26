@@ -1,8 +1,8 @@
 /*
  * memory.c: the memory controller, which charges each group the user frames
- * its processes are given, refuses a frame past memory.max and then ends a
- * victim inside the group, as Linux's mm/memcontrol.c does for anonymous
- * memory; a page in swap is charged to no group.
+ * its processes are given and the slots of swap its pages take, has a group at
+ * its memory.max give pages of files back and send others to swap, and ends a
+ * victim inside the group once neither has room, as Linux's mm/memcontrol.c.
  */
 
 #include "controllers.h"
@@ -13,6 +13,7 @@
 #include "../../lib/spinlock.h"
 #include "../../mm/filemap.h"
 #include "../../mm/kheap.h"
+#include "../../mm/lru.h"
 #include "../../mm/paging.h"
 #include "../../mm/pressure.h"
 #include "../../arch/arch.h"
@@ -43,6 +44,19 @@
  * victim is ended for its memory.max. */
 #define RECLAIM_RETRIES 16
 
+/* The rounds a reclaim at a memory.max goes on for, at most, in which something
+ * moved each time and the charge never fell below what it had been: twice the
+ * frames the swap writer's ring holds, each of which a round may wait for. Only
+ * a frame whose slot's writes fail, beside others whose do not, takes so
+ * many. */
+#define ROUNDS_MOST 4096u
+
+/* The share of a group's memory.max, one part in POOL_PART, that its pages in
+ * the compressed pool may take, as `max_pool_percent` bounds the pool in the
+ * machine's memory: the pool gives no page of one group back for its limit, so
+ * the rest go to the area. */
+#define POOL_PART 5u
+
 /* Linux's memory.high penalty (mm/memcontrol.c): the overage's fixed
  * point, the scaling of its square into ticks, the charge batch a
  * process's own share is counted against, the longest sleep, two seconds,
@@ -55,32 +69,41 @@
 #define HIGH_DELAY_LEAST      (TICK_HZ / 100u)
 #define HIGH_RETRY_PAGES      32u
 
-/* memory.events, in the order the file gives them. */
+/* memory.events, in the order the file gives them, then the counts of
+ * memory.swap.events. */
 #define EV_LOW            0
 #define EV_HIGH           1
 #define EV_MAX            2
 #define EV_OOM            3
 #define EV_OOM_KILL       4
 #define EV_OOM_GROUP_KILL 5
-#define EV_COUNT          6
+#define EV_FILE           6 /* the events of memory.events */
+#define EV_SWAP_MAX       6
+#define EV_SWAP_FAIL      7
+#define EV_COUNT          8
 
-/* The bits of a record's `changed`: memory.events, memory.events.local. */
+/* The bits of a record's `changed`: memory.events, memory.events.local,
+ * memory.swap.events. */
 #define CH_EVENTS 0x1u
 #define CH_LOCAL  0x2u
+#define CH_SWAP   0x4u
 
 /* The counts and limits `value_read` and `limit_write` name. */
-#define V_CURRENT  0
-#define V_PEAK     1
-#define V_MAX      2
-#define V_HIGH     3
-#define V_LOW      4
-#define V_MIN      5
-#define V_SWAP_MAX 6
+#define V_CURRENT      0
+#define V_PEAK         1
+#define V_MAX          2
+#define V_HIGH         3
+#define V_LOW          4
+#define V_MIN          5
+#define V_SWAP_CURRENT 6
+#define V_SWAP_PEAK    7
+#define V_SWAP_MAX     8
+#define V_ZSWAP_MAX    9
 
 /*
- * A group's charge, which outlives the group while frames are charged to it,
- * as a removed memory cgroup lingers in Linux. Counts and limits are in
- * pages. `memcg_lock` covers `usage`, `peak` and the events, which a charge
+ * A group's charge, which outlives the group while frames or slots of swap are
+ * charged to it, as a removed memory cgroup lingers in Linux. Counts and limits
+ * are in pages. `memcg_lock` covers the counts and the events, which a charge
  * changes, and the stores of the limits, which a charge reads under it and
  * which i686 stores a half at a time, and `group`'s clearing, so that a group
  * is there while a charge reads it. `oom_group` is one word, and the rest stays
@@ -91,9 +114,18 @@ struct memcg {
     struct cgroup *group; /* NULL once the group is gone */
     uint64_t usage;       /* frames charged here and below */
     uint64_t peak;
-    uint64_t max, high, low, min, swap_max; /* CTL_MAX for none */
-    uint64_t events[EV_COUNT];              /* here and below */
-    uint64_t local[EV_COUNT];               /* here alone */
+    uint64_t swap; /* slots of swap charged here and below */
+    uint64_t swap_peak;
+    int swap_refused;    /* a page was refused a slot since `swap` was last below
+                          * `swap_max`: the next is not tried (`swap_full`) */
+    uint64_t pool;       /* of `usage`, the pool's pages for them (zswap.h) */
+    uint64_t pool_bytes; /* the bytes in the pool, here and below */
+    uint64_t own_bytes;  /* of them, those of pages charged here */
+    uint64_t pooled;     /* the slots whose pages the pool holds */
+    uint64_t counts[MEM_SWAP_COUNTS];
+    uint64_t max, high, low, min, swap_max, zswap_max; /* CTL_MAX for none */
+    uint64_t events[EV_COUNT];                         /* here and below */
+    uint64_t local[EV_COUNT];                          /* here alone */
     uint32_t oom_group;
     uint16_t id;
     /* Where the walk of its frames in mapped files' pages goes on, which
@@ -119,8 +151,12 @@ static struct memcg **ids;
 static struct memcg *root_rec; /* the root's, which never goes */
 static uint32_t next_id = 1;
 static uint32_t dead;
-/* memory.events and memory.events.local, whose watchers a change wakes. */
-static const struct cgroup_file *events_file, *local_file;
+/* memory.events, memory.events.local and memory.swap.events, whose watchers a
+ * change wakes. */
+static const struct cgroup_file *events_file, *local_file, *swap_events_file;
+/* Set once a group was given a memory.swap.max, and never cleared: until then
+ * every page has room in swap and none asks (`mc_swap_room`). */
+static int swap_bounded;
 static struct spinlock memcg_lock = SPINLOCK_INIT_NAMED("memcg_lock");
 /* The records whose events changed, under `memcg_lock` and read without it
  * as a hint, and the queue of the thread that tells their watchers when a
@@ -171,15 +207,19 @@ static void mark_changed(struct memcg *m, uint8_t bits)
 }
 
 /** Count `ev` at `m` and each record above it but the root's, as Linux's
- * memcg_memory_event, and at `m` alone in memory.events.local, and mark
- * each file that changed. Hold `memcg_lock`. */
+ * memcg_memory_event, and at `m` alone in memory.events.local, which has none
+ * of memory.swap.events, and mark each file that changed. Hold `memcg_lock`. */
 static void event(struct memcg *m, int ev)
 {
+    int swap = ev >= EV_FILE;
+
     m->local[ev]++;
-    mark_changed(m, CH_LOCAL);
+    if (!swap) {
+        mark_changed(m, CH_LOCAL);
+    }
     for (; m && m->parent; m = m->parent) {
         m->events[ev]++;
-        mark_changed(m, CH_EVENTS);
+        mark_changed(m, swap ? CH_SWAP : CH_EVENTS);
     }
 }
 
@@ -241,7 +281,7 @@ static void reap(void)
 
         flags = spin_lock_irqsave(&memcg_lock);
         m = ids[i];
-        if (m && !m->group && m->usage == 0 && !m->changed) {
+        if (m && !m->group && m->usage == 0 && m->swap == 0 && !m->changed) {
             ids[i] = NULL;
             dead--;
         } else {
@@ -445,6 +485,33 @@ static int mc_charge_to(int id, uint32_t pages)
     return -1;
 }
 
+/** The record of the id `id`, or NULL. Hold `memcg_lock`. */
+static struct memcg *rec_at(int id)
+{
+    return ids && id > 0 && (uint32_t)id < MEMCG_IDS ? ids[id] : NULL;
+}
+
+/** `charge_swapin` of mem_charge_ops, as Linux's
+ * mem_cgroup_swapin_charge_folio: the slot keeps the record of `id`. */
+static int mc_charge_swapin(int id)
+{
+    struct memcg *m;
+    uint32_t flags;
+    int own, forced = proc_is_kthread(current_proc) || current_proc->swapoff;
+
+    flags = spin_lock_irqsave(&memcg_lock);
+    m = rec_at(id);
+    if (m && forced) {
+        add(m, 1);
+    }
+    own = !m || !m->group || m == charged_rec();
+    spin_unlock_irqrestore(&memcg_lock, flags);
+    if (forced) {
+        return m ? id : 0;
+    }
+    return own ? mc_charge(1) : mc_charge_to(id, 1) == 0 ? id : -1;
+}
+
 /** `uncharge` of mem_charge_ops: the pages go to the processor's stock when
  * it is the record's or empty, and what it then has past CHARGE_BATCH back to
  * the record, but for half a batch, so that a charge and an uncharge in turn
@@ -499,13 +566,162 @@ static int mc_group_of(const struct process *p)
     return rec_of(cgroup_member(p))->id;
 }
 
+/* ---- the charge of swap ---- */
+
 /**
- * Tell the watchers of each memory.events and memory.events.local whose
- * counts changed since they were last told (`mark_changed`), an inotify
- * modification each, as Linux's cgroup_file_notify. A record's group is held
- * while its watchers are told, with a reference taken under `memcg_lock`, as
- * Linux's css_tryget takes one; a group whose last reference went is passed
- * over. The caller has no lock of the controller's.
+ * Whether `m` or a record above it is at its memory.swap.max. With `tried`, as
+ * reclaim asks before it takes a page, only one of 0, or one that has refused a
+ * page since it was reached, so that memory.swap.events counts each time a
+ * group comes to its limit, as it does on Linux, whose reclaim takes a batch of
+ * pages before it asks. Hold `memcg_lock`.
+ */
+static int swap_full(const struct memcg *m, int tried)
+{
+    for (; m; m = m->parent) {
+        if (m->group && m->swap >= m->swap_max && (!tried || m->swap_max == 0 || m->swap_refused) &&
+            cgroup_enabled(m->group, &memory_controller)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** `swap_charge` of mem_charge_ops, as Linux's __mem_cgroup_try_charge_swap: a
+ * page of a removed group is charged to its record all the same, and so to the
+ * groups above it. */
+static int mc_swap_charge(int id)
+{
+    uint32_t flags = spin_lock_irqsave(&memcg_lock);
+    struct memcg *m = rec_at(id);
+    int rc = swap_full(m, 0) ? -1 : 0;
+
+    for (; m; m = m->parent) {
+        if (rc != 0) {
+            m->swap_refused = m->swap >= m->swap_max;
+        } else if (++m->swap > m->swap_peak) {
+            m->swap_peak = m->swap;
+        }
+    }
+    spin_unlock_irqrestore(&memcg_lock, flags);
+    return rc;
+}
+
+/** `swap_uncharge` of mem_charge_ops. */
+static void mc_swap_uncharge(int id)
+{
+    uint32_t flags = spin_lock_irqsave(&memcg_lock);
+    struct memcg *m;
+
+    for (m = rec_at(id); m; m = m->parent) {
+        m->swap -= m->swap != 0;
+        m->swap_refused = 0;
+    }
+    spin_unlock_irqrestore(&memcg_lock, flags);
+}
+
+/** `swap_refused` of mem_charge_ops: `fail`, and `max` with it for a limit, as
+ * Linux counts both. */
+static void mc_swap_refused(int id, int limit)
+{
+    uint32_t flags = spin_lock_irqsave(&memcg_lock);
+    struct memcg *m = rec_at(id);
+
+    if (m && limit) {
+        event(m, EV_SWAP_MAX);
+    }
+    if (m) {
+        event(m, EV_SWAP_FAIL);
+    }
+    spin_unlock_irqrestore(&memcg_lock, flags);
+    events_kick();
+}
+
+/** `swap_room` of mem_charge_ops. */
+static int mc_swap_room(int id)
+{
+    uint32_t flags;
+    int room;
+
+    if (!swap_bounded) {
+        return 1;
+    }
+    flags = spin_lock_irqsave(&memcg_lock);
+    room = !swap_full(rec_at(id), 1);
+    spin_unlock_irqrestore(&memcg_lock, flags);
+    return room;
+}
+
+/** `swap_count` of mem_charge_ops, at the record of `id` and those above it. */
+static void mc_swap_count(int id, int what, int32_t n)
+{
+    uint32_t flags = spin_lock_irqsave(&memcg_lock);
+    struct memcg *m;
+
+    for (m = rec_at(id); m; m = m->parent) {
+        m->counts[what] += (uint64_t)(int64_t)n;
+    }
+    spin_unlock_irqrestore(&memcg_lock, flags);
+}
+
+/** The pages that `n` bytes in the pool are charged as. */
+static uint64_t pool_pages(uint64_t n)
+{
+    return (n + PAGE_SIZE - 1) / PAGE_SIZE;
+}
+
+/** `pool_charge` of mem_charge_ops: the bytes are rounded up to pages once, in
+ * the record of `id`, whose change those above it are charged too, so that a
+ * record's charge stays the sum of those below it. */
+static void mc_pool_charge(int id, int32_t pages, int32_t len)
+{
+    uint32_t flags = spin_lock_irqsave(&memcg_lock);
+    struct memcg *m = rec_at(id), *up;
+    uint64_t was, now;
+
+    if (m) {
+        was = pool_pages(m->own_bytes);
+        m->own_bytes += (uint64_t)(int64_t)len;
+        now = pool_pages(m->own_bytes);
+        for (up = m; up; up = up->parent) {
+            up->pooled += (uint64_t)(int64_t)pages;
+            up->pool_bytes += (uint64_t)(int64_t)len;
+            up->pool += now - was;
+        }
+        if (now > was) {
+            add(m, now - was);
+        } else {
+            sub(m, was - now);
+        }
+    }
+    spin_unlock_irqrestore(&memcg_lock, flags);
+}
+
+/** `pool_room` of mem_charge_ops: no group at or above `id` has its
+ * memory.zswap.max in the pool, as Linux's obj_cgroup_may_zswap asks, or its
+ * part of its memory.max (POOL_PART). */
+static int mc_pool_room(int id)
+{
+    uint32_t flags = spin_lock_irqsave(&memcg_lock);
+    const struct memcg *m;
+    int room = 1;
+
+    for (m = rec_at(id); m && room; m = m->parent) {
+        if (m->group && cgroup_enabled(m->group, &memory_controller)) {
+            room = m->pool < m->zswap_max &&
+                   (m->max == CTL_MAX || (m->pool + 1u) * POOL_PART <= m->max);
+        }
+    }
+    spin_unlock_irqrestore(&memcg_lock, flags);
+    return room;
+}
+
+/**
+ * Tell the watchers of each events file whose counts changed since they were
+ * last told (`mark_changed`), an inotify modification each, as Linux's
+ * cgroup_file_notify. A record's group is held while its watchers are told,
+ * with a reference taken under `memcg_lock`, as Linux's css_tryget takes one;
+ * a group whose last reference went is passed over. The caller has no lock of
+ * the controller's.
  */
 static void events_flush(void)
 {
@@ -534,6 +750,9 @@ static void events_flush(void)
         }
         if (group && (bits & CH_LOCAL)) {
             cgroup2_file_changed(group, local_file);
+        }
+        if (group && (bits & CH_SWAP)) {
+            cgroup2_file_changed(group, swap_events_file);
         }
         if (group) {
             cgroup_put(group);
@@ -629,43 +848,45 @@ static int group_oom(struct memcg *over, uint64_t pages)
 #define FOR_CHARGE 2 /* a refused fault, whose pages are charged at once */
 
 /**
- * Take pages of files back from the group of the first record at or above `m`
- * that `pages` more would put over its limit, whichever group below it they are
+ * Take pages back from the group of the first record at or above `m` that
+ * `pages` more would put over its limit, whichever group below it they are
  * charged to, until they fit each (`mem_reclaim_in_whole`), as Linux's
  * try_charge_memcg reclaims before it ends a victim and memory_max_write before
  * the write returns; `why` is one of the FOR_ values, and FOR_CHARGE charges
  * the pages to `m` as soon as they fit, so that no other thread takes the room.
- * Its anonymous pages stay: a page in swap is charged to no group, so a runaway
- * that a limit should end would fill swap first.
+ * Pages of files are given back, and the others sent to swap while an area and
+ * the group's memory.swap.max have room (`swap_full`), so a runaway goes on
+ * until one of them is full.
  *
  * Returns NULL once they fit, however few pages each reclaim found, or the
  * record still over its limit when a signal came, SIGKILL for a fault or a
- * call, or nothing is left to take: RECLAIM_RETRIES reclaims and one more found
- * nothing, as many as Linux makes. Each comes a tick after one that found
- * nothing. Meanwhile the pages that no scan can find reach their lists: those
- * in the faults of the group's other threads, and those another reclaim has
- * taken off to judge. Four threads that share eight pages have them all there
- * at times, and on a busy machine for longer than a few ticks.
+ * call, or nothing is left to take: RECLAIM_RETRIES reclaims and one more
+ * found nothing, as many as Linux makes, or ROUNDS_MOST in a row brought the
+ * charge no lower than before. Each comes a tick after one that found nothing.
+ * Meanwhile the pages that no scan can find reach their lists: those in the
+ * faults of the group's other threads, and those another reclaim has taken off
+ * to judge. Four threads that share eight pages have them all there at times,
+ * and on a busy machine for longer than a few ticks.
  *
  * The caller holds the group of `m`, which keeps the groups above it and their
  * records.
  */
 static struct memcg *reclaim_until(struct memcg *m, uint32_t pages, int why)
 {
-    uint64_t until = tick_count() + BUSY_TICKS, short_by;
+    uint64_t until = tick_count() + BUSY_TICKS, short_by, least = CTL_MAX;
     struct mem_target t;
     struct memcg *over;
-    uint32_t flags, want = FAULT_PAGES;
+    uint32_t flags, want = FAULT_PAGES, rounds = 0;
     int retries = RECLAIM_RETRIES;
 
     t.in = in_group;
-    t.files = 1;
     for (;;) {
         stocks_drain();
         flags = spin_lock_irqsave(&memcg_lock);
         over = over_limit(m, pages);
         short_by = over ? over->usage + pages - over->max : 0;
         t.arg = over ? over->group : NULL;
+        t.files = over && swap_full(over, 1);
         if (!over && why == FOR_CHARGE) {
             add(m, pages);
             high_batch(m, pages);
@@ -677,8 +898,17 @@ static struct memcg *reclaim_until(struct memcg *m, uint32_t pages, int why)
         if (why == FOR_LIMIT ? signal_pending() : signal_kill_pending()) {
             return over;
         }
+        if (!lru_anon_reclaimable()) {
+            t.files = 1; /* no area takes pages, or none has a free slot */
+        }
         if (why == FOR_LIMIT) {
             want = short_by < RECLAIM_MOST ? (uint32_t)short_by + RECLAIM_BATCH : RECLAIM_MOST;
+        }
+        if (short_by < least) {
+            least = short_by;
+            rounds = 0;
+        } else if (++rounds > ROUNDS_MOST) {
+            return over;
         }
         t.hand = &over->hand;
         if (mem_reclaim_in_whole(&t, want, until) == 0) {
@@ -690,15 +920,32 @@ static struct memcg *reclaim_until(struct memcg *m, uint32_t pages, int why)
     }
 }
 
+/** The group of the record `id`, or with none there, or for 0, the calling
+ * process's, with a reference for the caller. */
+static struct cgroup *limited_group(int id)
+{
+    struct cgroup *group = NULL;
+    struct memcg *m;
+    uint32_t flags;
+
+    if (id > 0) {
+        flags = spin_lock_irqsave(&memcg_lock);
+        m = rec_at(id);
+        group = m && m->group && cgroup_get_live(m->group) ? m->group : NULL;
+        spin_unlock_irqrestore(&memcg_lock, flags);
+    }
+    return group ? group : cgroup_member_get(current_proc);
+}
+
 /** `oom` of mem_charge_ops: a fault or a call refused for a group's limit takes
- * pages of files back from the group until its `pages` fit, and ends a victim
- * inside it only when there are none left (`reclaim_until`); one with no victim
+ * pages back from the group until its `pages` fit, and ends a victim inside it
+ * only when there are none left to take (`reclaim_until`); one with no victim
  * to end waits and tries again, as Linux's does. When the caller `stands`, the
- * pages that are left do it no good, and a victim is ended at once. The
- * caller's group is held meanwhile, since another thread may move the caller
- * out of it: a fault's pages stay charged to the group it was in, as Linux's
- * do. */
-static int mc_oom(uint32_t pages, int *id, int stands)
+ * pages that are left do it no good, and a victim is ended at once. The group
+ * `limited`, or the caller's, is held meanwhile, since another thread may move
+ * the caller out of it: a fault's pages stay charged to the group it was in, as
+ * Linux's do. */
+static int mc_oom(int limited, uint32_t pages, int *id, int stands)
 {
     struct cgroup *group;
     struct memcg *over, *m;
@@ -707,7 +954,7 @@ static int mc_oom(uint32_t pages, int *id, int stands)
     if (!ids) {
         return MEM_LIMIT_NONE;
     }
-    group = cgroup_member_get(current_proc);
+    group = limited_group(limited);
     m = rec_of(group);
     over = no_room(m, pages);
     if (over) {
@@ -888,9 +1135,11 @@ static uint32_t mc_high_delay(uint32_t pages)
     return ticks;
 }
 
-static const struct mem_charge_ops charge_ops = {mc_charge,       mc_charge_to, mc_uncharge,
-                                                 mc_oom,          mc_group_of,  mc_protected,
-                                                 mc_low_breached, mc_high_delay};
+static const struct mem_charge_ops charge_ops = {
+    mc_charge,     mc_charge_to,   mc_charge_swapin, mc_uncharge,
+    mc_oom,        mc_group_of,    mc_protected,     mc_low_breached,
+    mc_high_delay, mc_swap_charge, mc_swap_uncharge, mc_swap_refused,
+    mc_swap_room,  mc_swap_count,  mc_pool_charge,   mc_pool_room};
 
 /** Give a new group a record and an id. Returns 0 or -ENOSPC when every
  * id is taken. */
@@ -906,7 +1155,7 @@ static int memory_online(struct cgroup *group, void *state)
     }
     m->group = group;
     m->parent = cgroup_parent(group) ? rec_of(cgroup_parent(group)) : NULL;
-    m->max = m->high = m->swap_max = CTL_MAX;
+    m->max = m->high = m->swap_max = m->zswap_max = CTL_MAX;
     flags = spin_lock_irqsave(&memcg_lock);
     for (i = 0; i < MEMCG_IDS - 1u && ids[next_id]; i++) {
         next_id = next_id + 1u < MEMCG_IDS ? next_id + 1u : 1u;
@@ -957,7 +1206,7 @@ static void memory_attach(struct cgroup *from, struct cgroup *to, struct process
     spin_unlock_irqrestore(&memcg_lock, flags);
 }
 
-/** Let a removed group's record go once no frame is charged to it. */
+/** Let a removed group's record go once nothing is charged to it. */
 static void memory_offline(struct cgroup *group, void *state)
 {
     struct memcg *m = ((struct memory_state *)state)->rec;
@@ -993,8 +1242,14 @@ static uint64_t *value_of(struct memcg *m, int which)
         return &m->low;
     case V_MIN:
         return &m->min;
-    default:
+    case V_SWAP_CURRENT:
+        return &m->swap;
+    case V_SWAP_PEAK:
+        return &m->swap_peak;
+    case V_SWAP_MAX:
         return &m->swap_max;
+    default:
+        return &m->zswap_max;
     }
 }
 
@@ -1066,16 +1321,39 @@ static int32_t swap_max_read(struct cgroup *g, void *s, void *buf, uint32_t n, u
     return value_read(g, buf, n, off, V_SWAP_MAX);
 }
 
-/** memory.swap.current, memory.swap.peak and memory.zswap.current: 0, since
- * a page in swap is charged to no group. */
-static int32_t zero_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint64_t off)
+/** memory.swap.current. */
+static int32_t swap_current_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint64_t off)
+{
+    (void)s;
+    return value_read(g, buf, n, off, V_SWAP_CURRENT);
+}
+
+/** memory.swap.peak. */
+static int32_t swap_peak_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint64_t off)
+{
+    (void)s;
+    return value_read(g, buf, n, off, V_SWAP_PEAK);
+}
+
+/** memory.zswap.max. */
+static int32_t zswap_max_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint64_t off)
+{
+    (void)s;
+    return value_read(g, buf, n, off, V_ZSWAP_MAX);
+}
+
+/** memory.zswap.current: the bytes of the group's pages in the pool, as they
+ * lie there. */
+static int32_t zswap_current_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint64_t off)
 {
     struct ctl_text t;
+    uint32_t flags = spin_lock_irqsave(&memcg_lock);
+    uint64_t v = rec_of(g)->pool_bytes;
 
-    (void)g;
     (void)s;
+    spin_unlock_irqrestore(&memcg_lock, flags);
     ctl_text_init(&t, buf, n, off);
-    ctl_put(&t, "0\n");
+    ctl_max(&t, v);
     return (int32_t)t.used;
 }
 
@@ -1146,12 +1424,12 @@ static int32_t limit_write(struct cgroup *group, const char *buf, uint32_t count
 }
 
 /**
- * Set memory.max. A limit below the present charge takes the group's pages of
- * files back and then ends victims inside it, one at a time, each after the
- * last has exited, until the charge fits, no victim is left to end or a signal
- * comes for the writer, as Linux's memory_max_write loops, so that a group
- * whose processes no longer fault does not stay above its limit. The open file
- * holds the group.
+ * Set memory.max. A limit below the present charge takes the group's pages
+ * back, of files and to swap, and then ends victims inside it, one at a time,
+ * each after the last has exited, until the charge fits, no victim is left to
+ * end or a signal comes for the writer, as Linux's memory_max_write loops, so
+ * that a group whose processes no longer fault does not stay above its limit.
+ * The open file holds the group.
  */
 static int32_t max_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
 {
@@ -1194,24 +1472,25 @@ static int32_t min_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
     return limit_write(g, buf, n, V_MIN);
 }
 
-/** Set memory.swap.max, which bounds nothing, since a page in swap is
- * charged to no group. */
+/** Set memory.swap.max. Pages in swap past a lower limit stay there until they
+ * are read back or freed, as on Linux. */
 static int32_t swap_max_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
 {
+    int32_t rc;
+
     (void)s;
-    return limit_write(g, buf, n, V_SWAP_MAX);
+    rc = limit_write(g, buf, n, V_SWAP_MAX);
+    if (rc >= 0) {
+        swap_bounded = 1;
+    }
+    return rc;
 }
 
-/** memory.zswap.max: no bound. */
-static int32_t zswap_max_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint64_t off)
+/** Set memory.zswap.max: past it the group's pages go to the area. */
+static int32_t zswap_max_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
 {
-    struct ctl_text t;
-
-    (void)g;
     (void)s;
-    ctl_text_init(&t, buf, n, off);
-    ctl_put(&t, "max\n");
-    return (int32_t)t.used;
+    return limit_write(g, buf, n, V_ZSWAP_MAX);
 }
 
 /** memory.zswap.writeback: on. */
@@ -1226,9 +1505,9 @@ static int32_t zswap_writeback_read(struct cgroup *g, void *s, void *buf, uint32
     return (int32_t)t.used;
 }
 
-/** Accept memory.zswap.max and memory.zswap.writeback, which change
- * nothing, since a page in zswap is charged to no group. */
-static int32_t zswap_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
+/** Accept memory.zswap.writeback, which changes nothing: the pool writes the
+ * oldest pages back whichever group's they are. */
+static int32_t zswap_writeback_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
 {
     uint64_t v;
 
@@ -1240,21 +1519,38 @@ static int32_t zswap_write(struct cgroup *g, void *s, const void *buf, uint32_t 
 static int32_t events_text(struct cgroup *group, void *buf, uint32_t count, uint64_t offset,
                            int local)
 {
-    static const char *const names[EV_COUNT] = {"low", "high",     "max",
-                                                "oom", "oom_kill", "oom_group_kill"};
+    static const char *const names[EV_FILE] = {"low", "high",     "max",
+                                               "oom", "oom_kill", "oom_group_kill"};
     struct memcg *m = rec_of(group);
-    uint64_t v[EV_COUNT];
+    uint64_t v[EV_FILE];
     struct ctl_text t;
     uint32_t i, flags = spin_lock_irqsave(&memcg_lock);
 
-    for (i = 0; i < EV_COUNT; i++) {
+    for (i = 0; i < EV_FILE; i++) {
         v[i] = local ? m->local[i] : m->events[i];
     }
     spin_unlock_irqrestore(&memcg_lock, flags);
     ctl_text_init(&t, buf, count, offset);
-    for (i = 0; i < EV_COUNT; i++) {
+    for (i = 0; i < EV_FILE; i++) {
         ctl_pair(&t, names[i], v[i]);
     }
+    return (int32_t)t.used;
+}
+
+/** memory.swap.events; `high` stays 0, since there is no memory.swap.high. */
+static int32_t swap_events_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint64_t off)
+{
+    const struct memcg *m = rec_of(g);
+    uint32_t flags = spin_lock_irqsave(&memcg_lock);
+    uint64_t max = m->events[EV_SWAP_MAX], fail = m->events[EV_SWAP_FAIL];
+    struct ctl_text t;
+
+    (void)s;
+    spin_unlock_irqrestore(&memcg_lock, flags);
+    ctl_text_init(&t, buf, n, off);
+    ctl_pair(&t, "high", 0);
+    ctl_pair(&t, "max", max);
+    ctl_pair(&t, "fail", fail);
     return (int32_t)t.used;
 }
 
@@ -1296,33 +1592,56 @@ static int32_t oom_group_write(struct cgroup *g, void *s, const void *buf, uint3
     return (int32_t)n;
 }
 
-/** memory.stat: every charged frame is anonymous and active. */
+/** memory.stat: every charged frame but the pool's is anonymous and active.
+ * No page of zeros passes swap by, and no huge page goes there whole, so those
+ * counts of Linux's are 0. */
 static int32_t stat_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint64_t off)
 {
-    static const char *const zero[] = {
-        "file",          "kernel",      "kernel_stack", "pagetables",     "sock",
-        "shmem",         "file_mapped", "file_dirty",   "file_writeback", "inactive_anon",
-        "inactive_file", "active_file", "unevictable"};
+    static const char *const zero[] = {"file",
+                                       "kernel",
+                                       "kernel_stack",
+                                       "pagetables",
+                                       "sock",
+                                       "shmem",
+                                       "file_mapped",
+                                       "file_dirty",
+                                       "file_writeback",
+                                       "inactive_anon",
+                                       "inactive_file",
+                                       "active_file",
+                                       "unevictable",
+                                       "swpin_zero",
+                                       "swpout_zero",
+                                       "thp_swpout",
+                                       "thp_swpout_fallback"};
+    static const char *const counted[MEM_SWAP_COUNTS] = {"swapcached", "pswpin",  "pswpout",
+                                                         "zswpin",     "zswpout", "zswpwb"};
+    const struct memcg *m = rec_of(g);
+    struct memcg now;
     struct ctl_text t;
-    uint64_t anon;
     uint32_t i, flags;
 
     (void)s;
     stocks_drain();
     flags = spin_lock_irqsave(&memcg_lock);
-    anon = bytes(rec_of(g)->usage);
+    now = *m;
     spin_unlock_irqrestore(&memcg_lock, flags);
     ctl_text_init(&t, buf, n, off);
-    ctl_pair(&t, "anon", anon);
+    ctl_pair(&t, "anon", bytes(now.usage - now.pool));
     for (i = 0; i < sizeof(zero) / sizeof(zero[0]); i++) {
         ctl_pair(&t, zero[i], 0);
     }
-    ctl_pair(&t, "active_anon", anon);
+    ctl_pair(&t, "active_anon", bytes(now.usage - now.pool));
+    ctl_pair(&t, "zswap", now.pool_bytes);
+    ctl_pair(&t, "zswapped", bytes(now.pooled));
+    for (i = 0; i < MEM_SWAP_COUNTS; i++) {
+        ctl_pair(&t, counted[i], i == MEM_SWAP_CACHED ? bytes(now.counts[i]) : now.counts[i]);
+    }
     return (int32_t)t.used;
 }
 
-/* The files; memory_files[1] and [2] are memory.events and
- * memory.events.local, which `events_flush` names. */
+/* The files; memory_files[1], [2] and [11] are memory.events,
+ * memory.events.local and memory.swap.events, which `events_flush` names. */
 static const struct cgroup_file memory_files[] = {
     {"memory.current", 0444, current_read, NULL},
     {"memory.events", 0444, events_read, NULL},
@@ -1334,12 +1653,13 @@ static const struct cgroup_file memory_files[] = {
     {"memory.oom.group", 0644, oom_group_read, oom_group_write},
     {"memory.peak", 0444, peak_read, NULL},
     {"memory.stat", 0444, stat_read, NULL},
-    {"memory.swap.current", 0444, zero_read, NULL},
+    {"memory.swap.current", 0444, swap_current_read, NULL},
+    {"memory.swap.events", 0444, swap_events_read, NULL},
     {"memory.swap.max", 0644, swap_max_read, swap_max_write},
-    {"memory.swap.peak", 0444, zero_read, NULL},
-    {"memory.zswap.current", 0444, zero_read, NULL},
-    {"memory.zswap.max", 0644, zswap_max_read, zswap_write},
-    {"memory.zswap.writeback", 0644, zswap_writeback_read, zswap_write},
+    {"memory.swap.peak", 0444, swap_peak_read, NULL},
+    {"memory.zswap.current", 0444, zswap_current_read, NULL},
+    {"memory.zswap.max", 0644, zswap_max_read, zswap_max_write},
+    {"memory.zswap.writeback", 0644, zswap_writeback_read, zswap_writeback_write},
 };
 
 static const struct cgroup_controller memory_controller = {"memory",
@@ -1368,6 +1688,7 @@ int memory_register(void)
     }
     events_file = &memory_files[1];
     local_file = &memory_files[2];
+    swap_events_file = &memory_files[11];
     wait_queue_init_named(&notify_wq, "memcg_notify_wq");
     if (!kthread_create("memcg_notify", notify_main)) {
         klog(KLOG_ERR, "memcg", "notify: refused: no record or stack for its thread");

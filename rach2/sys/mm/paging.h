@@ -379,6 +379,11 @@ uintptr_t alloc_user_page(page_dir_t *dir, uintptr_t virt_addr);
  */
 uintptr_t alloc_user_frame(void);
 
+/** `alloc_user_frame` for a page read back from swap, charged to `group`, the
+ * memory group its slot is charged to (`swap_fault_group`), as Linux's
+ * mem_cgroup_swapin_charge_folio charges it. */
+uintptr_t alloc_swapin_frame(int group);
+
 /**
  * Map the frame at `phys` at the user address `virt`, rounded down to its
  * page, in `dir`, with the entry bits `flags` (any of those PTE_FLAGS

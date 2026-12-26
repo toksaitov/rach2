@@ -176,11 +176,16 @@ The period is 1000 to 1000000 and the quota at least 1000.
 The bytes charged to the cgroup and its descendants, and the most since
 the cgroup was made.
 .It Pa memory.max
-The charge past which a page fault in the cgroup takes back pages of files
-charged inside it, mapped or not, and, when there are none to take or too few
-for one instruction to have all its pages at once, ends a process in it, chosen
-as the global choice chooses, or
+The charge past which a page fault in the cgroup takes back pages charged
+inside it, or
 .Li max .
+Pages of files, mapped or not, are given back, and the others go to swap while
+an area is on and
+.Pa memory.swap.max
+has room.
+When there are none to take, or too few for one instruction to have all its
+pages at once, a process in the cgroup is ended, chosen as the global choice
+chooses.
 A number takes a
 .Li K ,
 .Li M ,
@@ -234,10 +239,55 @@ A change issues an
 .Dv IN_MODIFY
 event.
 .It Pa memory.stat
-The charge as anonymous memory.
-.It Pa memory.swap.* , memory.zswap.*
-Take their writes and report no swap, since a group is charged no page in
-swap.
+The charge as anonymous memory; the bytes its pages take in the pool of
+compressed pages
+.Pq Li zswap ,
+the bytes they were
+.Pq Li zswapped
+and those of its pages in memory that also have a slot of swap
+.Pq Li swapcached ;
+and the pages read from a swap area and written to one
+.Pq Li pswpin , pswpout ,
+given back and taken by the pool
+.Pq Li zswpin , zswpout
+and moved from the pool to an area
+.Pq Li zswpwb .
+.It Pa memory.swap.current , memory.swap.peak
+The bytes of the pages that the cgroup and its descendants have in swap, on an
+area or in the pool, and the most since the cgroup was made.
+A page counts until it is read back or freed, also once its cgroup has been
+removed.
+.It Pa memory.swap.max
+The bytes past which no page of the cgroup goes to swap, or
+.Li max ,
+the default.
+With 0 its anonymous pages stay in memory, and at
+.Pa memory.max
+a process is ended once there are no pages of files to give back.
+Pages in swap when the limit is lowered stay there.
+.It Pa memory.swap.events
+The counts of
+.Li max ,
+the pages refused for
+.Pa memory.swap.max ,
+and
+.Li fail ,
+those and the pages that found no free slot;
+.Li high
+is 0.
+A change issues an
+.Dv IN_MODIFY
+event.
+.It Pa memory.zswap.current , memory.zswap.max
+The bytes that the cgroup's pages take in the pool, which count in
+.Pa memory.current ,
+and the bytes past which its pages go to an area instead, or
+.Li max .
+A fifth of
+.Pa memory.max
+bounds them too.
+.It Pa memory.zswap.writeback
+Takes its writes and changes nothing.
 .It Pa pids.current , pids.peak
 The live threads in the cgroup and its descendants, and the most since
 the cgroup was made.

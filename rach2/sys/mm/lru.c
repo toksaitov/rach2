@@ -1137,14 +1137,22 @@ static uint32_t scan_break(struct shrink_call *c)
     return c->give_way ? batch_flush(&c->batch, 1) : 0;
 }
 
+/** Whether a scan passes over the page at `phys` of the kind `anon` untouched:
+ * one within memory.low or outside the group a reclaim is for
+ * (`mem_frame_protected`), and an anonymous one whose group has no room left in
+ * swap (`mem_swap_kept`). */
+static int passed_over(int anon, uintptr_t phys)
+{
+    return mem_frame_protected(phys) || (anon && mem_swap_kept(phys));
+}
+
 /**
  * Scan up to `nr` pages from the tail of the active list of the kind `anon`,
  * as Linux's shrink_active_list: each one's accessed bits are cleared, and
  * it goes to the inactive list unless it is referenced executable text of a
  * file, which goes round the active list again and counts in the file
- * side's cost (`lru_note_cost`). A page reclaim passes over, within
- * memory.low or outside the group a reclaim is for, goes round untouched
- * (`mem_frame_protected`). Each page taken counts against what the list may
+ * side's cost (`lru_note_cost`). A page reclaim passes over goes round
+ * untouched (`passed_over`). Each page taken counts against what the list may
  * still give the call `c`. In kswapd's scan other threads may run every
  * LRU_BATCH pages (`scan_break`), as Linux's shrink_active_list reschedules
  * at each folio: the call's batch is empty then, since nothing here unmaps
@@ -1168,7 +1176,7 @@ static uint32_t shrink_active(int anon, uint32_t nr, struct shrink_call *c)
             break;
         }
         c->left[l]--;
-        if (mem_frame_protected((uintptr_t)f * PAGE_SIZE)) {
+        if (passed_over(anon, (uintptr_t)f * PAGE_SIZE)) {
             put_back(f, TO_ACTIVE, referenced);
             continue;
         }
@@ -1202,40 +1210,43 @@ static int reclaim_page(int anon, uintptr_t phys, int *gone)
 }
 
 /** Whether a pass over the lists of the kind `anon` ends after a page that
- * reclaim answered with `rc`: an anonymous page kept for want of a slot,
- * with none free (`lru_anon_reclaimable`). */
-static int pass_ends(int anon, int rc)
+ * reclaim answered with `rc`: an anonymous page kept for want of a slot, with
+ * none free (`lru_anon_reclaimable`), or, in a reclaim for a group, the last of
+ * the `want` pages to be unmapped, of which `out` are. */
+static int pass_ends(int anon, int rc, uint32_t out, uint32_t want)
 {
-    return anon && rc == RMAP_KEEP && !lru_anon_reclaimable();
+    return (anon && rc == RMAP_KEEP && !lru_anon_reclaimable()) ||
+           (out >= want && mem_reclaim_group());
 }
 
 /**
- * Judge up to `nr` pages from the tail of the inactive list of the kind `anon`,
- * looking at no more than `room`, reclaiming those no entry reached since the
- * last look, until `want` frames have come back, as Linux's
+ * Judge up to `nr` pages from the tail of the inactive list of the kind
+ * `anon`, looking at no more than `room`, reclaiming those no entry reached
+ * since the last look, until `want` frames have come back, as Linux's
  * shrink_inactive_list with folio_check_references: returns the frames freed
- * and adds the pages looked at to `*seen`. A page reclaim passes over, within
- * memory.low or outside the group a reclaim is for, goes round the list again
- * with its accessed bits unread (`mem_frame_protected`), as Linux leaves such a
- * group's lists alone, and counts against `room` alone, so that a batch reaches
- * the pages past such pages; it adds them to `c->passed`. Reclaim for a group
- * keeps the group's referenced pages on the inactive list, as their group's own
- * lists in Linux would be short of inactive pages and give up active ones. Each
- * page taken counts against what the list may still give the call `c`. A file
- * page that is due and cannot be taken, for a lock that another thread holds,
- * goes round once more, marked LRU_LATE. The unmaps of the pages it tries wait
- * in the call's batch, which is flushed every LRU_GIVE_WAY anonymous pages or
- * LRU_BATCH file pages, sooner when it has no room for the next, and at the
- * end; with `c->give_way` other threads may run at each flush, and once
- * LRU_BATCH pages were looked at since the last, tried or not (`scan_break`),
- * as Linux's shrink_folio_list reschedules at each folio. Each page is back on
- * a list by then. The frames freed count those the flush gives back: a frame of
- * the swap cache is settled only then. An anonymous page kept for want of a
- * slot ends the pass once no slot is free (`pass_ends`), since every page after
- * it would have its entries read only to be kept too. The scan's cost is the
- * pages it sent to swap and the pages it judged less the frames freed
- * (`lru_note_cost`), as Linux's shrink_inactive_list notes nr_pageout and
- * nr_scanned less nr_reclaimed.
+ * and adds the pages looked at to `*seen`. A page reclaim passes over goes
+ * round the list again with its accessed bits unread (`passed_over`), as Linux
+ * leaves such a group's lists alone, and counts against `room` alone, so that
+ * a batch reaches the pages past such pages; it adds them to `c->passed`.
+ * Reclaim for a group keeps the group's referenced pages on the inactive list,
+ * as their group's own lists in Linux would be short of inactive pages and
+ * give up active ones, and ends once it has unmapped `want` anonymous pages,
+ * freed or on their way to swap, which it notes (`mem_reclaim_sent`): it waits
+ * for those before it takes more. Each page taken counts against what the list
+ * may still give the call `c`. A file page that is due and cannot be taken,
+ * for a lock that another thread holds, goes round once more, marked LRU_LATE.
+ * The unmaps of the pages it tries wait in the call's batch, which is flushed
+ * every LRU_GIVE_WAY anonymous pages or LRU_BATCH file pages, sooner when it
+ * has no room for the next, and at the end; with `c->give_way` other threads
+ * may run at each flush, and once LRU_BATCH pages were looked at since the
+ * last, tried or not (`scan_break`), as Linux's shrink_folio_list reschedules
+ * at each folio. Each page is back on a list by then. The frames freed count
+ * those the flush gives back: a frame of the swap cache is settled only then.
+ * An anonymous page kept for want of a slot ends the pass once no slot is free
+ * (`pass_ends`), since every page after it would have its entries read only to
+ * be kept too. The scan's cost is the pages it sent to swap and the pages it
+ * judged less the frames freed (`lru_note_cost`), as Linux's
+ * shrink_inactive_list notes nr_pageout and nr_scanned less nr_reclaimed.
  */
 static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t want, uint32_t *seen,
                                 struct shrink_call *c)
@@ -1262,7 +1273,7 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t w
         }
         looked++;
         c->left[l]--;
-        if (mem_frame_protected(phys)) {
+        if (passed_over(anon, phys)) {
             put_back(f, TO_INACTIVE, referenced);
             c->passed++;
             continue;
@@ -1297,7 +1308,7 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t w
         }
         put_back(f, to, 0);
         freed += (uint32_t)gone;
-        if (pass_ends(anon, rc)) {
+        if (pass_ends(anon, rc, out, want)) {
             i++;
             break;
         }
@@ -1310,6 +1321,9 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t w
     count(anon ? &_events.scan_anon : &_events.scan_file, i);
     count(anon ? &_events.steal_anon : &_events.steal_file, freed);
     note_active(activated, 0);
+    if (out > freed) {
+        mem_reclaim_sent(out - freed);
+    }
     lru_note_cost(!anon, out, judged > freed ? judged - freed : 0u);
     *seen += i;
     return freed;
