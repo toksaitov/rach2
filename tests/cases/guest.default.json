@@ -3070,7 +3070,7 @@
         {"assertion_id": "owner-listener-rows", "checks": "the listener and the connection it accepted belong to uid 1000, the account that listened", "source": "program"},
         {"assertion_id": "owner-root-row", "checks": "root's connecting socket belongs to root", "source": "program"},
         {"assertion_id": "owner-last-row-whole", "checks": "the table of several rows still ends with a whole row", "source": "program"},
-        {"assertion_id": "owner-detached-inode", "checks": "after the connecting socket closes, its row reports the inode it had, which is not 0", "source": "program"},
+        {"assertion_id": "owner-detached-inode", "checks": "after the connecting socket closes, its row reports the inode 0, where it had another", "source": "program"},
         {"assertion_id": "owner-child-exit", "checks": "the listener's child exits 0", "source": "program"}
       ],
       "branches": [

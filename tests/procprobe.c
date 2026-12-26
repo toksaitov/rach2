@@ -3126,11 +3126,10 @@ static void snapshot_rows(void)
  * sides had the same owner. The child holds the listener from the moment it
  * says it exists until the table has been read.
  *
- * A closed connection stays in the table while it finishes closing, and its
- * socket is detached the moment the descriptor goes, so the row must still
- * have its owner and its inode, which reading them through the socket could
- * not give. The connection that the child has not accepted has the inode 0
- * throughout, since a socket is numbered at accept(2), as on Linux.
+ * A closed connection stays in the table while it finishes closing. Its row
+ * has the inode 0 from then on, as Linux's `sock_orphan` leaves it. The
+ * connection that the child has not accepted has the inode 0 throughout, since
+ * a socket is numbered at accept(2), as on Linux.
  */
 static void connection_owner_rows(void)
 {
@@ -3222,8 +3221,8 @@ static void connection_owner_rows(void)
     n = slurp("/proc/net/tcp", buf, (int)sizeof(buf));
     check("owner-detached-inode",
           had && !same_str(was, "0") && line_field(buf, n, row, 9, now, (int)sizeof(now)) > 0 &&
-              same_str(was, now),
-          "a row whose socket is detached still reports its inode");
+              same_str(now, "0"),
+          "a row whose socket is closed reports the inode 0");
     handshake_release(&h);
     check("owner-child-exit",
           listener_pid > 0 &&

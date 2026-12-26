@@ -7151,11 +7151,11 @@ static int procfs_gen_netarp(struct procfs_text *t)
  *
  * The state numbers are Linux's, which this stack's own enumeration does not
  * match, so they are mapped (`tcp_state_to_linux`): a reader prints the name
- * for the number it is given. `uid` and `inode` come from the block rather
- * than from its socket, which is cleared while a connection is still
- * closing. A listener's local address is the one it was bound to, 0.0.0.0
- * for one bound to INADDR_ANY. After Linux's columns each line has this
- * stack's own, as `struct tcp_row` describes them: the peer's window, the
+ * for the number it is given. `uid` comes from the block rather than from its
+ * socket, which is cleared while a connection is still closing, and `inode` is
+ * then 0, as on Linux. A listener's local address is the one it was bound to,
+ * 0.0.0.0 for one bound to INADDR_ANY. After Linux's columns each line has
+ * this stack's own, as `struct tcp_row` describes them: the peer's window, the
  * congestion window, the bytes in flight and unsent, the two timers, and the
  * transmits the driver refused and for how long.
  */

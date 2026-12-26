@@ -3747,7 +3747,7 @@ struct diag_inet {
     uint16_t sport, dport;
     net_addr_t src, dst;
     uint32_t expires;
-    uint32_t rqueue, wqueue, uid, inode;
+    uint32_t rqueue, wqueue, uid, inode, cookie;
 };
 
 /** Store a 16-bit or 32-bit value in network order, as the ports and
@@ -3766,7 +3766,8 @@ static void put_be32(uint8_t *p, uint32_t v)
 
 /** Write `d` into `msg` as an inet_diag_msg, the ports and addresses in
  * network order, the interface a link-local address is scoped to, and the
- * cookie its inode; with `protocol` not -1, a raw socket's, the
+ * cookie the socket's number, which a closed connection keeps when its inode
+ * is 0; with `protocol` not -1, a raw socket's, the
  * INET_DIAG_PROTOCOL attribute too. Returns `msg`, for the caller to add
  * attributes to and append. */
 static uint8_t *inet_diag_msg_of(const struct nl_build *b, uint8_t *msg, const struct diag_inet *d,
@@ -3789,7 +3790,7 @@ static uint8_t *inet_diag_msg_of(const struct nl_build *b, uint8_t *msg, const s
         put_be32(body + 8, d->src.v4);
         put_be32(body + 24, d->dst.v4);
     }
-    put32(body + 44, d->inode);
+    put32(body + 44, d->cookie);
     put32(body + 52, d->expires);
     put32(body + 56, d->rqueue);
     put32(body + 60, d->wqueue);
@@ -3880,6 +3881,7 @@ static int diag_tcp(struct nl_build *b, int family, uint32_t wanted, uint8_t ext
         d.wqueue = d.state == DIAG_LISTEN ? rows[i].backlog : rows[i].txq;
         d.uid = rows[i].uid;
         d.inode = rows[i].inode;
+        d.cookie = rows[i].cookie;
         tcp_timer_of(&rows[i], &d);
         inet_diag_msg_of(b, msg, &d, -1);
         if (ext & (1u << (INET_DIAG_INFO - 1))) {
@@ -3925,7 +3927,7 @@ static int diag_dgram(struct nl_build *b, int family, int type, uint32_t wanted)
         d.dst = rows[i].connected ? rows[i].remote_ip : net_addr4(0);
         d.rqueue = rows[i].rxq;
         d.uid = rows[i].uid;
-        d.inode = rows[i].inode;
+        d.inode = d.cookie = rows[i].inode;
         nl_append(b, inet_diag_msg_of(b, msg, &d, type == SOCK_RAW ? d.sport : -1));
     }
     if (n < 0) {

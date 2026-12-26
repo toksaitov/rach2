@@ -1240,7 +1240,9 @@ The timer pair is
 .Ql 00:00000000 ;
 the retransmission count has eight hexadecimal digits.
 User ID and inode are decimal; timeout is zero.
-User ID and inode remain available while the connection is closing.
+The inode is 0 for a connection whose socket has been closed, in TIME_WAIT
+and for one not accepted yet, as on Linux; the user ID remains until the
+connection has ended.
 .Pp
 After the inode, each row has the fixed fields
 .Ql 1 0000000000000000 100 0 0 10 0
