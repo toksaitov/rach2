@@ -33,10 +33,19 @@ static int too_large(unsigned long n)
  * every allocation of a series fail once. */
 long kheap_host_fail_in;
 
+/* Called at each allocation that fails, when a test sets it: a row that marks
+ * the call as the kernel's heap does. */
+void (*kheap_host_refusing)(void);
+
 /** Whether an allocation of `n` bytes fails: too large, or its turn. */
 static int refused(unsigned long n)
 {
-    return (kheap_host_fail_in > 0 && --kheap_host_fail_in == 0) || too_large(n);
+    int no = (kheap_host_fail_in > 0 && --kheap_host_fail_in == 0) || too_large(n);
+
+    if (no && kheap_host_refusing) {
+        kheap_host_refusing();
+    }
+    return no;
 }
 
 /* The blocks `kmalloc` and `kzalloc` have granted that `kfree` has not

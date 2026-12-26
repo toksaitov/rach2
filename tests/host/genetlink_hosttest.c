@@ -18,6 +18,8 @@
 #include "compat/svctimer_host.h"
 
 extern int printf(const char *format, ...);
+extern long kheap_host_fail_in;
+extern void (*kheap_host_refusing)(void);
 
 static process_t process;
 struct percpu cpu_table[NR_CPUS] = {{.current = &process}};
@@ -210,9 +212,29 @@ const struct netdev_link_kind *netdev_link_kind_find(const char *name, uint32_t 
     (void)len;
     return 0;
 }
-/** Store administrative state without altering carrier. */
+static int rooms_refused, up_refused;
+
+/** Room for an interface's IPv6 address, which `rooms_refused` more requests
+ * do not find. */
+int netconf_room6(struct netdev *nd)
+{
+    (void)nd;
+    if (rooms_refused <= 0) {
+        return 0;
+    }
+    rooms_refused--;
+    process.call_refused = CALL_NO_FRAME;
+    return call_refused_note(-ENOBUFS);
+}
+/** Store administrative state without altering carrier, or find no memory for
+ * it once `up_refused` is set. */
 int netconf_set_up(struct netdev *nd, int up)
 {
+    if (up_refused) {
+        up_refused = 0;
+        process.call_refused = CALL_NO_FRAME;
+        return call_refused_note(-ENOBUFS);
+    }
     nd->up = up;
     return 0;
 }
@@ -1287,6 +1309,269 @@ static void close_told(void)
     CHECK(family_forgets == 1 && family_holds == holds + 1 && !family_held);
 }
 
+static int waits, waits_left;
+
+/** Count a call's wait for memory, which ends with some while `waits_left`
+ * lasts and must hold neither the network's lock nor the configuration's. */
+int mem_call_wait(uint64_t *since)
+{
+    (void)since;
+    CHECK(!lock_depth && (process.call_refused & CALL_KIND) == CALL_NO_FRAME);
+    net_config_lock();
+    net_config_unlock();
+    waits++;
+    return waits_left-- > 0;
+}
+
+/** Mark the call as one that found no frame. */
+static void mark_refused(void)
+{
+    process.call_refused = CALL_NO_FRAME;
+}
+
+/** The IPv4 rules at the priorities from 5000 on. */
+static int rules_added(void)
+{
+    struct net_rule r;
+    int i, n = 0;
+
+    for (i = 0; net_rule_at(0, AF_INET, i, &r); i++) {
+        n += r.priority >= 5000u && r.priority < 32766u;
+    }
+    return n;
+}
+
+/** Put in `at` a request to add or delete the rule of `priority`, and return
+ * its length. */
+static uint32_t rule_request(uint8_t *at, int add, uint32_t priority)
+{
+    struct nl_build b = {0};
+    uint8_t *frh;
+
+    b.seq = priority;
+    frh = msg_start(&b, at, add ? RTM_NEWRULE : RTM_DELRULE,
+                    NLM_F_REQUEST | NLM_F_ACK | (add ? NLM_F_CREATE | NLM_F_EXCL : 0), 12);
+    frh[0] = AF_INET;
+    frh[4] = 100;
+    frh[7] = 1;
+    msg_attr32(at, FRA_PRIORITY, priority);
+    return get32(at);
+}
+
+/** Take an acknowledgement of the request `seq` with `error` off the queue. */
+static void acked(struct socket *route, uint32_t seq, int error)
+{
+    CHECK(take(route) == 36 && get32(received + 8) == seq &&
+          (int32_t)get32(received + 16) == error);
+}
+
+/** Send the two requests that add the rules 6000 and 6001, the `fail`th
+ * allocation refused, and `left` waits that end with memory. */
+static int32_t two_rules(struct socket *route, long fail, int left)
+{
+    static uint8_t both[2 * NL_MSG_MAX];
+    uint32_t len = rule_request(both, 1, 6000);
+
+    len += rule_request(both + len, 1, 6001);
+    process.call_refused = 0;
+    waits = 0;
+    waits_left = left;
+    kheap_host_fail_in = fail;
+    return netlink_send(route, both, len);
+}
+
+/** Delete the rule of `priority`, which is there. */
+static void rule_gone(struct socket *route, uint32_t priority)
+{
+    uint32_t len = rule_request(request, 0, priority);
+
+    CHECK(netlink_send(route, request, len) == (int32_t)len);
+    acked(route, priority, 0);
+}
+
+/** Send a dump of the IPv4 rules, the `fail`th allocation refused, and count
+ * its rules and its ends. */
+static int32_t rules_dump(struct socket *route, long fail, int left, int *found, int *ends)
+{
+    struct nl_build b = {0};
+    uint8_t *body = msg_start(&b, request, 34, NLM_F_REQUEST | NLM_F_DUMP, 12);
+    uint32_t len = get32(request), at;
+    int32_t rc;
+    int n;
+
+    body[0] = AF_INET;
+    waits = *found = *ends = 0;
+    waits_left = left;
+    kheap_host_fail_in = fail;
+    rc = netlink_send(route, request, len);
+    kheap_host_fail_in = 0;
+    while (netlink_pending(route) >= 0) {
+        n = take(route);
+        for (at = 0; at < (uint32_t)n; at += get32(received + at)) {
+            *found += get16(received + at + 4) == RTM_NEWRULE;
+            *ends += get16(received + at + 4) == NLMSG_DONE;
+        }
+    }
+    return rc == (int32_t)len ? 0 : rc;
+}
+
+/** Ask that the card take the MTU `mtu` and come up. */
+static void card_up(struct socket *route, uint32_t mtu, int left)
+{
+    struct nl_build b = {0};
+    uint8_t *ifi = msg_start(&b, request, RTM_SETLINK, NLM_F_REQUEST | NLM_F_ACK, 16);
+
+    put32(ifi + 4, (uint32_t)card.index);
+    put32(ifi + 8, IFF_UP);
+    put32(ifi + 12, IFF_UP);
+    msg_attr32(request, IFLA_MTU, mtu);
+    card.up = 0;
+    waits = 0;
+    waits_left = left;
+    CHECK(netlink_send(route, request, get32(request)) == (int32_t)get32(request));
+}
+
+/** An interface that is to come up with no room for its address: the request
+ * waits before it changes anything, and one refused after its MTU was set is
+ * not run again. */
+static void refused_links(struct socket *route)
+{
+    int had = cards;
+
+    cards = 1;
+    rooms_refused = 1;
+    card_up(route, 1400, 1);
+    acked(route, 0, 0);
+    CHECK(waits == 1 && card.up && card.mtu == 1400);
+    rooms_refused = 1;
+    card_up(route, 1300, 0);
+    acked(route, 0, -ENOBUFS);
+    CHECK(waits == 1 && !card.up && card.mtu == 1400);
+    up_refused = 1;
+    card_up(route, 1300, 1);
+    acked(route, 0, -ENOBUFS);
+    CHECK(!waits && !up_refused && !card.up && card.mtu == 1300);
+    card.up = 1;
+    card.mtu = 1500;
+    process.call_refused = 0;
+    cards = had;
+}
+
+/** Refuse the next allocation too, and mark the call. */
+static void refuse_on(void)
+{
+    kheap_host_fail_in = 1;
+    mark_refused();
+}
+
+/** A listing of the generic families that is refused memory from each
+ * allocation on in turn: the call may run again, marked, while the socket has
+ * none of it. */
+static void refused_listing(struct socket *generic)
+{
+    int32_t rc = -1;
+    int some = 0, n;
+    long fail;
+
+    drain(generic);
+    kheap_host_refusing = refuse_on;
+    for (fail = 1; rc < 0; fail++) {
+        make_request(0x10, 3, NLM_F_DUMP, 20);
+        process.call_refused = 0;
+        kheap_host_fail_in = fail;
+        rc = netlink_send(generic, request, 20);
+        kheap_host_fail_in = 0;
+        n = netlink_pending(generic) >= 0;
+        CHECK(rc > 0 || !process.call_refused == n);
+        some += rc < 0 && n;
+        drain(generic);
+    }
+    CHECK(some > 0 && fail > 3);
+}
+
+/** A dump of a hundred rules and more that is refused memory for its second
+ * datagram: it comes whole after a wait, or not at all. */
+static void refused_dump(struct socket *route)
+{
+    int all, found, ends;
+    uint32_t p;
+
+    for (p = 6100; p < 6200; p++) {
+        uint32_t len = rule_request(request, 1, p);
+
+        CHECK(netlink_send(route, request, len) == (int32_t)len);
+        acked(route, p, 0);
+    }
+    CHECK(rules_dump(route, 0, 0, &all, &ends) == 0 && all >= 111 && ends == 1);
+    CHECK(rules_dump(route, 3, 1, &found, &ends) == 0 && found == all && ends == 1 && waits == 1);
+    CHECK(rules_dump(route, 3, 0, &found, &ends) == -ENOMEM && !found && !ends);
+    CHECK(waits == 1 && !process.call_refused);
+    for (p = 6100; p < 6200; p++) {
+        rule_gone(route, p);
+    }
+}
+
+/** Requests that are refused memory at each allocation in turn. With memory
+ * after a wait each is carried out once, the one refused alone running again,
+ * and answered once; without, the refused addition has ENOBUFS, and an answer
+ * for which there is no memory ends the send with ENOMEM, unmarked, since the
+ * dispatcher would run it from its start. */
+static void refused_requests(struct socket *route, struct socket *generic)
+{
+    uint32_t p;
+    long fail;
+    int32_t rc;
+
+    drain(route);
+    for (p = 5000; p < 5011; p++) { /* with the first five, all the static room */
+        uint32_t len = rule_request(request, 1, p);
+
+        CHECK(netlink_send(route, request, len) == (int32_t)len);
+        acked(route, p, 0);
+    }
+    kheap_host_refusing = mark_refused;
+    CHECK(two_rules(route, 1, 1) == -ENOMEM && process.call_refused && !waits);
+    CHECK(rules_added() == 11 && netlink_pending(route) == -1);
+    for (fail = 2;; fail++) {
+        rc = two_rules(route, fail, 1);
+        if (kheap_host_fail_in) {
+            break;
+        }
+        CHECK(rc > 0 && waits == 1 && rules_added() == 13);
+        acked(route, 6000, 0);
+        acked(route, 6001, 0);
+        rule_gone(route, 6000);
+        rule_gone(route, 6001);
+    }
+    CHECK(fail == 5 && waits == 0); /* the larger array and two answers */
+    kheap_host_fail_in = 0;
+    drain(route);
+    rule_gone(route, 6000);
+    rule_gone(route, 6001);
+    CHECK(two_rules(route, 2, 0) > 0 && waits == 1 && rules_added() == 12);
+    acked(route, 6000, -ENOBUFS);
+    acked(route, 6001, 0);
+    rule_gone(route, 6001);
+    CHECK(two_rules(route, 3, 0) == -ENOMEM && waits == 1 && !process.call_refused);
+    CHECK(rules_added() == 12 && netlink_pending(route) == -1);
+    rule_gone(route, 6000);
+    refused_dump(route);
+    for (p = 5000; p < 5011; p++) {
+        rule_gone(route, p);
+    }
+    make_request(0x10, 3, NLM_F_ACK, 24);
+    kheap_host_fail_in = 1;
+    CHECK(netlink_ack(route, request, -EINVAL, 0, 0) == -ENOMEM && process.call_refused);
+    for (fail = 1; fail < 3; fail++) { /* its message, then its datagram */
+        kheap_host_fail_in = fail;
+        CHECK(netlink_ack(route, request, 0, 0, 0) == -ENOMEM && !process.call_refused);
+    }
+    CHECK(rules_added() == 0 && netlink_pending(route) == -1);
+    refused_listing(generic);
+    kheap_host_refusing = 0;
+    refused_links(route);
+}
+
 /** Register a family and run every row, releasing all sockets and storage. */
 int main(void)
 {
@@ -1339,6 +1624,7 @@ int main(void)
     link_gone_test(&watch);
     watch_stops_test(&watch);
     stats_test(&route);
+    refused_requests(&route, &a);
     close_told();
     old_id = family.id;
     genl_unregister_family(&family);

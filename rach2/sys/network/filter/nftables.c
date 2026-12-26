@@ -14,6 +14,7 @@
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
+#include "../../proc/refusal.h"
 
 #define NFT_NEW_TABLE 0u
 #define NFT_GET_TABLE 1u
@@ -1394,7 +1395,9 @@ static int nft_rule_echo(struct socket *sock, uint32_t port, unsigned at, uint32
 }
 
 /** Queue the batch's result after deciding whether to commit it. An
- * unsuccessful batch returns only its first error and no success acks. */
+ * unsuccessful batch returns only its first error and no success acks. A
+ * committed one is not run again for want of memory for its echoes
+ * (`call_refused_forget`), which would add its rules twice. */
 static int nft_batch_reply(struct socket *sock, uint32_t port, const uint8_t *begin,
                            const uint8_t *end, const uint8_t *failed, int error)
 {
@@ -1410,6 +1413,7 @@ static int nft_batch_reply(struct socket *sock, uint32_t port, const uint8_t *be
         if (req != begin && req != end && req[4] == NFT_NEW_RULE && (flags & NFNL_F_ECHO)) {
             rc = nft_rule_echo(sock, port, (unsigned)(req - begin), nfnl_dword(req + 8));
             if (rc) {
+                call_refused_forget();
                 return rc;
             }
         }
