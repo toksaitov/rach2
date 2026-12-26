@@ -4046,28 +4046,35 @@ static void syscall_call_end(process_t *p)
 }
 
 /**
- * Whether the call of thread `p`, the current one, which returned `ret`,
- * runs again: one that failed with ENOMEM after a frame, or a run of the
- * kernel heap's pages, was refused it (`call_refused`) waits for reclaim first,
- * as a refused fault does (`mem_call_wait`), so that a shortage that reclaim or
- * the OOM killer ends fails no fork, exec or read, as Linux's allocator waits
- * in reclaim where it would fail a small allocation. The call has unwound; what
- * it kept for its length is let go before the wait, and it runs again with the
- * restart state of a new call. A tracer sees one call, as on Linux. Not once
- * SIGKILL is pending.
+ * Run the call `fn` of thread `p`, the current one, again while it fails with
+ * ENOMEM after a frame, or a run of the kernel heap's pages, was refused it
+ * (`call_refused`), and return its result. It waits for reclaim before each
+ * run, as a refused fault does (`mem_call_wait`), so that a shortage that
+ * reclaim or the OOM killer ends fails no fork, exec or read, as Linux's
+ * allocator waits in reclaim where it would fail a small allocation. The call
+ * has unwound; what it kept for its length is let go before the wait, and it
+ * runs again with the restart state of a new call. A tracer sees one call, as
+ * on Linux. Not once SIGKILL is pending.
  */
-static int syscall_refused_wait(process_t *p, long ret)
+static long syscall_refused_again(process_t *p, isr_params_t *params, syscall_fn_t fn)
 {
+    uint64_t since = 0;
+    long ret = -ENOMEM;
     int again;
 
-    if (ret != -ENOMEM || !p->call_refused || signal_kill_pending()) {
-        return 0;
+    while (ret == -ENOMEM && p->call_refused && !signal_kill_pending()) {
+        syscall_call_end(p);
+        again = mem_call_wait(&since);
+        p->restart_kind = RESTART_SYS;
+        p->restart_due = 0;
+        if (!again) {
+            break;
+        }
+        p->call_refused = 0;
+        p->heap_refused = 0;
+        ret = fn(params);
     }
-    syscall_call_end(p);
-    again = mem_call_wait();
-    p->restart_kind = RESTART_SYS;
-    p->restart_due = 0;
-    return again;
+    return ret;
 }
 
 void syscall_loop_drain(void)
@@ -4107,7 +4114,7 @@ void syscall_loop_drain(void)
  * The thread's seccomp filters then judge the call the tracer left, as
  * Linux runs them after the stop, and may answer it without running it.
  * A call that fails with ENOMEM after a frame was refused it waits for
- * reclaim and runs again within the same entry (`syscall_refused_wait`).
+ * reclaim and runs again within the same entry (`syscall_refused_again`).
  *
  * An interrupted call's result is translated into Linux's restart code
  * before the exit stop, or left as -EINTR for a call Linux never restarts.
@@ -4193,16 +4200,17 @@ static void _syscall_handler(isr_params_t *params)
         ret = (long)SC_RET(params);
     } else {
         p->heap_tries = 0;
-        do {
-            p->call_refused = 0;
-            p->heap_refused = 0;
-            if (syscall_num < size && table[syscall_num]) {
-                fn = table[syscall_num];
-                ret = fn(params);
-            } else {
-                syscall_missing(syscall_num, SC_COMPAT(params));
+        p->call_refused = 0;
+        p->heap_refused = 0;
+        if (syscall_num < size && table[syscall_num]) {
+            fn = table[syscall_num];
+            ret = fn(params);
+            if (ret == -ENOMEM && p->call_refused) {
+                ret = syscall_refused_again(p, params, fn);
             }
-        } while (syscall_refused_wait(p, ret));
+        } else {
+            syscall_missing(syscall_num, SC_COMPAT(params));
+        }
     }
 
     syscall_call_end(p);

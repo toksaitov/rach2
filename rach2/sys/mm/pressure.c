@@ -698,7 +698,15 @@ size_t mem_available(void)
 static void call_refused(void)
 {
     if (current_proc && !in_interrupt() && !current_proc->swapoff) {
-        current_proc->call_refused = 1;
+        current_proc->call_refused = CALL_REFUSED;
+    }
+}
+
+void mem_no_frame(uint32_t count)
+{
+    if (current_proc && !in_interrupt() && !current_proc->swapoff && !current_proc->reclaiming &&
+        (count == 1u || frame_free_count() <= mem_reserve_frames() / 2u)) {
+        current_proc->call_refused = CALL_NO_FRAME;
     }
 }
 
@@ -4016,25 +4024,23 @@ static int frames_wait(int fault)
     return !call_wait_ended();
 }
 
-int mem_call_wait(void)
-{
-    return frames_wait(0);
-}
-
 int mem_page_wait(void)
 {
     return frames_wait(1);
 }
 
-/* How long a call asks again in all (`mem_ask_again`): twice what the choice of
- * a victim and the wait for its memory take. */
+/* How long a call asks again in all (`ask_turn`): twice what the choice of a
+ * victim and the wait for its memory take. */
 #define ASK_TICKS (2u * (OOM_STALL_TICKS + OOM_REAP_WAIT))
 
-int mem_ask_again(uint64_t *since)
+/** Give reclaim a turn and wait a tick before the current process asks again
+ * for memory: 1, or 0 once it is ending or ASK_TICKS have passed since the
+ * first turn, whose tick is kept in `*since`. */
+static int ask_turn(uint64_t *since)
 {
     uint64_t now = tick_count();
 
-    if (!current_proc || current_proc->call_refused || call_wait_ended()) {
+    if (call_wait_ended()) {
         return 0;
     }
     if (*since == 0) {
@@ -4046,4 +4052,14 @@ int mem_ask_again(uint64_t *since)
     mem_balance();
     reclaim_throttle(THROTTLE_TICKS, 1);
     return 1;
+}
+
+int mem_call_wait(uint64_t *since)
+{
+    return current_proc->call_refused == CALL_NO_FRAME ? ask_turn(since) : frames_wait(0);
+}
+
+int mem_ask_again(uint64_t *since)
+{
+    return current_proc && !current_proc->call_refused && ask_turn(since);
 }

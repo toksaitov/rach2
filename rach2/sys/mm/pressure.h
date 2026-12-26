@@ -78,6 +78,13 @@
 #define OOM_HEAP        5 /* "kernel heap": the heap's addresses are used up */
 #define OOM_REASONS     6
 
+/* What a thread's system call was refused (`call_refused` in its record): what
+ * its process waits for until it may have it, or a frame of the kernel's when
+ * none was free at all, for which the call asks for a while (`mem_call_wait`).
+ */
+#define CALL_REFUSED  1
+#define CALL_NO_FRAME 2
+
 struct process;
 struct mm;
 
@@ -143,21 +150,28 @@ void mem_fault_end(void);
  * allocator waits in reclaim and fails no small allocation; 0 once the process
  * is a victim or on its way out or SIGKILL is pending, when the heap is short
  * and no process may be ended for it or none would help, and at once for one
- * reading pages back for swapoff, whose shortage fails the swapoff. With
- * interrupts on and no regions' lock or spinlock. May sleep.
+ * reading pages back for swapoff, whose shortage fails the swapoff.
+ *
+ * A call that found no frame free for the kernel, CALL_NO_FRAME, has one turn
+ * of reclaim and a tick's wait, and runs again for four seconds at most from
+ * its first wait, whose tick is kept in `*since`, 0 before it. The reserve
+ * refuses its process nothing, so no count of free frames says when the call
+ * would do, and one that needs more than there is gives all back as it fails
+ * and would run again for ever.
+ *
+ * With interrupts on and no regions' lock or spinlock. May sleep.
  */
-int mem_call_wait(void);
+int mem_call_wait(uint64_t *since);
 
 /**
  * Whether a system call that the kernel heap refused memory, and that has given
  * back all it had, asks again: once reclaim has had a turn (`mem_balance`) and
  * a tick has passed, for four seconds at most from the first refusal, whose
- * tick is kept in `*since`, 0 before it. It is for a privileged caller, which
- * the reserve refuses nothing (`mem_may_take`) and whose call is not marked
- * when no frame is left at all, while the caches may hold many. 0 for a call
- * that is marked (`call_refused`), which waits by `mem_call_wait` as it
- * returns, for a process that is ending, and once the time is over. With no
- * lock held that reclaim or the end of a process takes. May sleep.
+ * tick is kept in `*since`, 0 before it. It is for a refusal that marks no
+ * call, as that of a long run of the heap's pages. 0 for a call that is marked
+ * (`call_refused`), which waits by `mem_call_wait` as it returns, for a process
+ * that is ending, and once the time is over. With no lock held that reclaim or
+ * the end of a process takes. May sleep.
  */
 int mem_ask_again(uint64_t *since);
 
@@ -284,6 +298,19 @@ int mem_would_take(int user_page);
  * for the rule of a sustained stall (`stall_note`), and mark the process's
  * system call as refused (`mem_call_wait`). Any context. */
 void mem_frames_ran_out(void);
+
+/**
+ * Mark the current thread's system call as one that found no frame for the
+ * kernel (CALL_NO_FRAME), though the reserve refuses its process none. `count`
+ * is what it asked for: more than one, or one below a limit, `count` 0, may be
+ * lacking while many frames are free, and marks the call only when the free
+ * count is where a process without privilege is refused, since reclaim makes no
+ * run. The request fails at once all the same, whoever makes it: the call waits
+ * only as it returns (`mem_call_wait`), with nothing held. Marks nothing for an
+ * interrupt handler, for a thread that is reclaiming, whose requests are not
+ * the call's, and in a swapoff. Any context.
+ */
+void mem_no_frame(uint32_t count);
 
 /*
  * A driver's memory that reclaim may take back, as Linux's struct shrinker:

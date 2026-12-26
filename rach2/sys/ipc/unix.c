@@ -835,18 +835,22 @@ static void msg_drop(struct unix_msg *m)
 /** Whether a send whose request for memory was just refused asks again: once
  * it has waited for memory, when it was a frame that the reserve or a memory
  * group's limit refused or a run of pages that the heap did not have
- * (`mem_call_wait`), or has taken clean buffers back for a longer run than that
- * wait is for (`mem_heap_room`). 0 when no buffer is left to take, when no
- * process may be ended for the heap or when this one is ending. It waits in a
- * send that may not wait for room in a queue too, as Linux's
- * sock_alloc_send_pskb allocates with GFP_KERNEL whatever the call's flags.
- * With no spinlock held. May sleep. */
-static int memory_wait(void)
+ * (`mem_call_wait`, whose `since` this is), or has taken clean buffers back for
+ * a longer run than that wait is for (`mem_heap_room`). 0 when no buffer is
+ * left to take, when no process may be ended for the heap, when this one is
+ * ending or once no frame was free for too long. It waits in a send that may
+ * not wait for room in a queue too, as Linux's sock_alloc_send_pskb allocates
+ * with GFP_KERNEL whatever the call's flags. With no spinlock held. May sleep.
+ */
+static int memory_wait(uint64_t *since)
 {
+    int again;
+
     if (current_proc->call_refused || current_proc->frame_refused) {
+        again = mem_call_wait(since) != 0;
         current_proc->call_refused = 0;
         current_proc->frame_refused = 0;
-        return mem_call_wait() != 0;
+        return again;
     }
     return mem_heap_room() != 0;
 }
@@ -867,11 +871,12 @@ static void refusals_forget(void)
 static struct unix_msg *msg_in_frames(uint32_t len)
 {
     uint32_t i, n = msg_pages(len);
+    uint64_t since = 0;
     struct unix_msg *m;
 
     do {
         m = kzalloc(sizeof(*m) + n * sizeof(uintptr_t));
-    } while (!m && memory_wait());
+    } while (!m && memory_wait(&since));
     if (!m) {
         return NULL;
     }
@@ -880,7 +885,7 @@ static struct unix_msg *msg_in_frames(uint32_t len)
     for (i = 0; i < n; i++) {
         do {
             m->frames[i] = alloc_user_frame();
-        } while (!m->frames[i] && memory_wait());
+        } while (!m->frames[i] && memory_wait(&since));
         if (!m->frames[i]) {
             msg_drop(m);
             return NULL;
@@ -904,13 +909,14 @@ static struct unix_msg *msg_alloc(uint32_t len)
 {
     struct unix_msg *m = NULL;
     int small = sizeof(*m) + len <= UNIX_BLOCK;
+    uint64_t since = 0;
 
     mem_balance();
     refusals_forget();
     if (small || kheap_lacks(UNIX_HEAP_SHARE) == 0) {
         do {
             m = kmalloc(sizeof(*m) + len);
-        } while (!m && small && memory_wait());
+        } while (!m && small && memory_wait(&since));
     }
     if (m) {
         k_memset(m, 0, sizeof(*m));

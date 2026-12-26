@@ -629,12 +629,14 @@ struct process {
      * a refusal sets it to FRAME_TURN, and each frame so taken uses one.
      * Only the thread itself reads or writes it. */
     uint32_t frame_turn;
-    /* A frame was refused this thread at the reserve (`mem_may_take`), or
-     * none was free for its user page, or its memory group's limit refused one
-     * (`mem_charge`), or the kernel heap had no short run of pages for it
-     * (`mem_heap_refused`), since its system call's handler last began: a call
-     * that then fails with ENOMEM waits for reclaim and runs again
-     * (`mem_call_wait`). Only the thread itself reads or writes it. */
+    /* CALL_REFUSED when a frame was refused this thread at the reserve
+     * (`mem_may_take`), or none was free for its user page, or its memory
+     * group's limit refused one (`mem_charge`), or the kernel heap had no short
+     * run of pages for it (`mem_heap_refused`), and CALL_NO_FRAME when none was
+     * free for a frame of the kernel's (`mem_no_frame`), whichever came last
+     * since its system call's handler last began, or 0: a call that then fails
+     * with ENOMEM waits for reclaim and runs again (`mem_call_wait`). Only the
+     * thread itself reads or writes it. */
     uint32_t call_refused;
     /* The pages in a row that the kernel heap last had no run of for this
      * thread, since its last page fault or its system call's handler began

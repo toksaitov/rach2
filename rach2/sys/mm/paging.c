@@ -5415,7 +5415,11 @@ uintptr_t alloc_frame(void)
         return 0;
     }
     frame = frame_any(0);
-    return frame < _frames_number ? frame * PAGE_SIZE : 0;
+    if (frame >= _frames_number) {
+        mem_no_frame(1);
+        return 0;
+    }
+    return frame * PAGE_SIZE;
 }
 
 /** The first frame of the lowest run of `count` free frames in [from, to),
@@ -5572,7 +5576,11 @@ uintptr_t alloc_frames(uint32_t count)
     do {
         frame = pool_take_run(count);
     } while (frame >= _frames_number && lists_gave(&last));
-    return frame < _frames_number ? frame * PAGE_SIZE : 0;
+    if (frame >= _frames_number) {
+        mem_no_frame(count);
+        return 0;
+    }
+    return frame * PAGE_SIZE;
 }
 
 /** Above the window and below `limit` first, from the lowest, and then in
@@ -5606,7 +5614,11 @@ uintptr_t alloc_frame_below(uint64_t limit)
         }
         spin_unlock_irqrestore(&frame_lock, flags);
     } while (frame >= top && lists_gave(&last));
-    return frame < top ? frame * PAGE_SIZE : 0;
+    if (frame >= top) {
+        mem_no_frame(0);
+        return 0;
+    }
+    return frame * PAGE_SIZE;
 }
 
 #if MMU_HUGE

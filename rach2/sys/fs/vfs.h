@@ -2070,7 +2070,8 @@ int vfs_cover_lock(const struct vfs_ref *tref);
  * constructor's error. `*own` is set when the error is the source's or the
  * constructor's, whose ENOMEM the caller does not ask again after: every claim
  * is taken, or the type has asked for its memory as often as it does. Any other
- * ENOMEM is one of the VFS's own memory, with nothing changed.
+ * ENOMEM is one of the VFS's own memory. Nothing is changed after either, so
+ * that a call that found no frame free runs again (`mem_no_frame`).
  */
 int vfs_do_mount(const char *source, const char *target, const char *type, uint32_t flags,
                  const char *options, int *own);
