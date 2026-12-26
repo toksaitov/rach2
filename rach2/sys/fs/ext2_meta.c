@@ -49,11 +49,30 @@ static int plan_lacks(struct ext2_mount *em, uint64_t blk)
     return !bcache_ready(em->dev, blk);
 }
 
+/** Whether `dev` failed a write or is gone. */
+static int device_lost(const block_device_t *dev)
+{
+    return (dev->flags & (BLOCK_GONE | BLOCK_WRITE_FAILED)) != 0;
+}
+
 /** Whether the mount's device failed a write or is gone, which no wait for
  * a buffer ends. */
 int ext2_device_lost(const struct ext2_mount *em)
 {
-    return (em->dev->flags & (BLOCK_GONE | BLOCK_WRITE_FAILED)) != 0;
+    return device_lost(em->dev);
+}
+
+/** `ext2_memory_wait` for a request on `dev`, which may have no mount yet. */
+static int memory_wait_on(const block_device_t *dev)
+{
+    if (!kirq_enabled() || device_lost(dev)) {
+        return 0;
+    }
+    if (current_proc && !current_proc->reclaiming) {
+        mem_balance();
+    }
+    sched_give_way();
+    return 1;
 }
 
 /**
@@ -67,14 +86,7 @@ int ext2_device_lost(const struct ext2_mount *em)
  */
 int ext2_memory_wait(const struct ext2_mount *em)
 {
-    if (!kirq_enabled() || ext2_device_lost(em)) {
-        return 0;
-    }
-    if (current_proc && !current_proc->reclaiming) {
-        mem_balance();
-    }
-    sched_give_way();
-    return 1;
+    return memory_wait_on(em->dev);
 }
 
 /* The tables a mount keeps may take this part of the frames and of the heap. */
@@ -103,6 +115,22 @@ static int tables_fit(const struct ext2_mount *em)
 int ext2_mount_again(const struct ext2_mount *em, int rc)
 {
     return rc == -ENOMEM && tables_fit(em) && !ext2_write_killed() && ext2_memory_wait(em);
+}
+
+/** The record of a mount of `dev`, all zeros but the device, asked for until
+ * the heap has it, as the memory that the mount needs after it is
+ * (`ext2_mount_again`), or NULL. */
+struct ext2_mount *ext2_mount_record(block_device_t *dev)
+{
+    struct ext2_mount *em;
+
+    do {
+        em = kzalloc(sizeof(*em));
+    } while (!em && !ext2_write_killed() && memory_wait_on(dev));
+    if (em) {
+        em->dev = dev;
+    }
+    return em;
 }
 
 /** `size` bytes of zeros for a mount, asked for until the heap has them

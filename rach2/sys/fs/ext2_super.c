@@ -2290,13 +2290,13 @@ static void ext2_options(const struct vfs_mount *mnt, vfs_option_emit emit, void
 }
 
 /** The constructor of `vfs_ext2_type`, `vfs_ext3_type` and `vfs_ext4_type`,
- * whose contract is in ext2.h: the record from the heap, with what `options`
- * say (`options_read`), given to `ext2_mount_on` and freed with all it has when
- * that fails. The orders the cache keeps between the blocks of a volume are for
- * one without a journal, whose commits are whole or absent. */
+ * whose contract is in ext2.h: the record (`ext2_mount_record`), with what
+ * `options` say (`options_read`), given to `ext2_mount_on` and freed with all
+ * it has when that fails. The orders the cache keeps between the blocks of a
+ * volume are for one without a journal, whose commits are whole or absent. */
 int ext2_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags, const char *options)
 {
-    struct ext2_mount *em = kzalloc(sizeof(*em));
+    struct ext2_mount *em = ext2_mount_record(dev);
     struct ext2_asked asked;
     int rc;
 
@@ -2307,7 +2307,6 @@ int ext2_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags, const
     em->lockdep_depth = block_depth(dev);
 #endif
     ext2_em_locks_init(em);
-    em->dev = dev;
     em->mnt = mnt;
     rc = options_read(options, &asked);
     if (rc == 0) {

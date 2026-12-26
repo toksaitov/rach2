@@ -5190,8 +5190,8 @@ static void remount_nomem_row(void)
  * `flags`, once for each page of the heap that the mount takes, up to
  * `most`, and once for each of its blocks, which the heap refuses that once:
  * each time the mount asks again after one reclaim (`ext2_mount_again`) and
- * succeeds. The block that is refused first is the mount's own record, which
- * fails it with `ENOMEM`. */
+ * succeeds. The block that is refused first is the mount's own record
+ * (`ext2_mount_record`). */
 static void mount_memory_rows(const struct vfs_type *type, int inode, const char *features,
                               uint32_t flags, long most)
 {
@@ -5223,7 +5223,7 @@ static void mount_memory_rows(const struct vfs_type *type, int inode, const char
         hit = kheap_host_fail_in == 0;
         kheap_host_fail_in = 0;
         blocks += hit;
-        check(rc == (k == 1 ? -ENOMEM : 0), "a mount asks again for a refused block");
+        check(rc == 0, "a mount asks again for a refused block, its own record first");
         if (rc == 0) {
             unmount_image();
         }
@@ -12061,6 +12061,7 @@ static const struct {
     {"--node-only", node_rows},
     {"--fsync-only", fsync_rows},
     {"--state-only", strict_state_row},
+    {"--mount-memory-only", mount_nomem_rows},
     {"--order-only", writeback_order_rows},
     {"--pairs-only", pair_rows},
     {"--service-only", service_rows},

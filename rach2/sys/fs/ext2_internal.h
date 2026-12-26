@@ -1341,6 +1341,7 @@ int ext2_meta_put(struct ext2_meta *m, int changed);
 int ext2_device_lost(const struct ext2_mount *em);
 int ext2_memory_wait(const struct ext2_mount *em);
 int ext2_mount_again(const struct ext2_mount *em, int rc);
+struct ext2_mount *ext2_mount_record(block_device_t *dev);
 void *ext2_mount_zalloc(const struct ext2_mount *em, uint32_t size);
 void ext2_plan_begin(struct ext2_mount *em, int tries);
 uint64_t ext2_plan_end(struct ext2_mount *em);
