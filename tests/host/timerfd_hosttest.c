@@ -192,9 +192,9 @@ static void rearm(int signo, struct k_siginfo *info)
 static void user_signal(int signo)
 {
     group.pending |= KSIG_BIT(signo);
-    k_memset(&group.info[signo], 0, sizeof(group.info[signo]));
-    group.info[signo].code = SI_QUEUE;
-    group.info[signo].pid = 99;
+    k_memset(&group.info[signo - 1], 0, sizeof(group.info[signo - 1]));
+    group.info[signo - 1].code = SI_QUEUE;
+    group.info[signo - 1].pid = 99;
 }
 
 /** A signal to the POSIX timer rows' process: counted, its job control
@@ -216,7 +216,7 @@ void signal_post_info(process_t *target, int signo, const struct k_siginfo *info
     }
     if (!ignores && !(group.pending & KSIG_BIT(signo))) {
         group.pending |= KSIG_BIT(signo);
-        group.info[signo] = *info;
+        group.info[signo - 1] = *info;
     }
 }
 
@@ -1016,7 +1016,7 @@ static struct k_siginfo take_signal(int signo)
     struct k_siginfo taken;
 
     group.pending &= ~KSIG_BIT(signo);
-    taken = group.info[signo];
+    taken = group.info[signo - 1];
     rearm(signo, &taken);
     return taken;
 }
@@ -1048,11 +1048,11 @@ static void deferred_rows(void)
     CHECK(posts == 1 && !timer.started, "its first expiration posts its signal, and it stands");
     model_phase_ns = 200000;
     interrupt();
-    CHECK(group.info[SIGALRM].uid == 0 && timer.set_count == 1 && !timer.started,
+    CHECK(group.info[SIGALRM - 1].uid == 0 && timer.set_count == 1 && !timer.started,
           "an interrupt at 0.2 ms finds it standing");
     model_phase_ns = 550000;
     group.pending = 0;
-    taken = group.info[SIGALRM];
+    taken = group.info[SIGALRM - 1];
     rearm(SIGALRM, &taken);
     CHECK(taken.uid == 4 && timer.overrun == 4, "the signal taken at 0.55 ms has an overrun of 4");
     CHECK(timer.end == 1000 * (int64_t)NS_PER_TICK + 600000 && timer.started &&
@@ -1063,7 +1063,7 @@ static void deferred_rows(void)
     interrupt();
     model_phase_ns = 700000;
     interrupt();
-    CHECK(posts == 2 && group.info[SIGALRM].uid == 0 && timer.set_count == 1 && !timer.started,
+    CHECK(posts == 2 && group.info[SIGALRM - 1].uid == 0 && timer.set_count == 1 && !timer.started,
           "at 0.6 ms its signal is pending again, and at 0.7 ms it stands");
     CHECK(timer.overrun == 4,
           "while timer_getoverrun still reports 4, the overrun of the signal delivered");
@@ -1071,23 +1071,24 @@ static void deferred_rows(void)
     (void)current_setting(&timer, 0, &now);
     CHECK(now.vsec == 0 && now.vnsec == 50000 && now.insec == 100000,
           "a query at 0.95 ms reports 50 us to the next expiration");
-    CHECK(group.info[SIGALRM].uid == 0 && timer.set_count == 4 && posts == 2,
+    CHECK(group.info[SIGALRM - 1].uid == 0 && timer.set_count == 4 && posts == 2,
           "and counts those at 0.7, 0.8 and 0.9 ms in its setting's count");
 
     ptimer_start(SIGEV_SIGNAL);
     CHECK(arm(&timer, 0, &every) == 0, "a timer every 100 us arms again");
     model_phase_ns = 100000;
     interrupt();
-    CHECK(posts == 1 && group.info[SIGALRM].uid == 0, "its first signal is pending at 0.1 ms");
+    CHECK(posts == 1 && group.info[SIGALRM - 1].uid == 0, "its first signal is pending at 0.1 ms");
     model_phase_ns = 150000;
     CHECK(arm(&timer, 0, &every) == 0, "timer_settime at 0.15 ms sets it for 0.25 ms");
     model_phase_ns = 250000;
     interrupt();
-    CHECK(posts == 1 && group.info[SIGALRM].uid == 1 && group.info[SIGALRM].timer_gen == timer.gen,
+    CHECK(posts == 1 && group.info[SIGALRM - 1].uid == 1 &&
+              group.info[SIGALRM - 1].timer_gen == timer.gen,
           "the new setting's first expiration adds one to that signal");
     model_phase_ns = 300000;
     group.pending = 0;
-    taken = group.info[SIGALRM];
+    taken = group.info[SIGALRM - 1];
     rearm(SIGALRM, &taken);
     CHECK(taken.uid == 1 && timer.overrun == 0,
           "taken at 0.3 ms, its overrun is 1 and timer_getoverrun reports 0");
@@ -1113,13 +1114,13 @@ static void posted_rows(void)
     CHECK(arm(&timer, 0, &every) == 0, "a timer every tick arms");
     kernel_ticks = 1001;
     interrupt();
-    CHECK(posts == 1 && (group.pending & KSIG_BIT(SIGALRM)) && group.info[SIGALRM].uid == 0,
+    CHECK(posts == 1 && (group.pending & KSIG_BIT(SIGALRM)) && group.info[SIGALRM - 1].uid == 0,
           "the interrupt at tick 1001 posts its signal");
     kernel_ticks = 1002;
     interrupt();
     CHECK(posts == 1 && !timer.started, "at tick 1002 the timer stands");
     group.pending = 0;
-    taken = group.info[SIGALRM];
+    taken = group.info[SIGALRM - 1];
     rearm(SIGALRM, &taken);
     CHECK(taken.uid == 1 && timer.overrun == 1, "whose delivery counts tick 1002's as its overrun");
 
@@ -1130,7 +1131,7 @@ static void posted_rows(void)
           "timer_settime leaves it pending");
     kernel_ticks = 1004;
     interrupt();
-    CHECK(posts == 2 && group.info[SIGALRM].uid == 1 && !timer.armed,
+    CHECK(posts == 2 && group.info[SIGALRM - 1].uid == 1 && !timer.armed,
           "and the one-shot expiration of the new setting adds one to it");
     drop(&group.timers);
     CHECK(posts == 2 && (group.pending & KSIG_BIT(SIGALRM)) && group.timers == NULL,
@@ -1314,10 +1315,10 @@ static void shared_rows(void)
     interrupt();
     model_phase_ns = 200000;
     interrupt();
-    CHECK(posts == 1 && group.info[SIGALRM].pid == 1 && second.count == 1 && !second.started,
+    CHECK(posts == 1 && group.info[SIGALRM - 1].pid == 1 && second.count == 1 && !second.started,
           "the second's expiration waits for the first's pending signal");
     (void)take_signal(SIGALRM);
-    CHECK(posts == 2 && group.info[SIGALRM].pid == 2 && group.info[SIGALRM].uid == 0 &&
+    CHECK(posts == 2 && group.info[SIGALRM - 1].pid == 2 && group.info[SIGALRM - 1].uid == 0 &&
               second.count == 0 && !second.started && timer.started,
           "the first's signal taken, it runs on and the second's is posted");
     (void)take_signal(SIGALRM);
@@ -1336,12 +1337,12 @@ static void shared_rows(void)
     interrupt();
     model_phase_ns = 200000;
     interrupt();
-    CHECK(posts == 1 && group.info[SIGALRM].pid == 1 && second.count == 1 && !second.armed,
+    CHECK(posts == 1 && group.info[SIGALRM - 1].pid == 1 && second.count == 1 && !second.armed,
           "the one-shot second's expiration waits for the first's pending signal, disarmed");
     group.pending = 0;
-    taken = group.info[SIGALRM];
+    taken = group.info[SIGALRM - 1];
     rearm(SIGALRM, &taken);
-    CHECK(posts == 2 && group.info[SIGALRM].pid == 2 && group.info[SIGALRM].uid == 0 &&
+    CHECK(posts == 2 && group.info[SIGALRM - 1].pid == 2 && group.info[SIGALRM - 1].uid == 0 &&
               second.count == 0 && timer.overrun == 0 && second.overrun == 0,
           "the first's signal taken, the one-shot second's is posted, and neither has an overrun");
     group.timers = NULL;
@@ -1372,7 +1373,7 @@ static void key_rows(void)
     CHECK(arm(&timer, 0, &once) == 0, "a one-shot timer of id 1 arms for 0.1 ms");
     model_phase_ns = 100000;
     interrupt();
-    CHECK(posts == 1 && group.info[SIGALRM].timer_key == timer.key, "and posts its signal");
+    CHECK(posts == 1 && group.info[SIGALRM - 1].timer_key == timer.key, "and posts its signal");
     drop(&group.timers);
     CHECK(group.timers == NULL && group.timers_gone == NULL,
           "deleted, it leaves no record, since none of its expirations waits");
@@ -1383,25 +1384,25 @@ static void key_rows(void)
           "a new timer of id 1 arms, every 0.1 ms from 0.3 ms");
     model_phase_ns = 300000;
     interrupt();
-    CHECK(posts == 1 && group.info[SIGALRM].uid == 0 && later.count == 1,
+    CHECK(posts == 1 && group.info[SIGALRM - 1].uid == 0 && later.count == 1,
           "its expiration adds nothing to the deleted timer's pending signal, and waits");
     group.pending = 0;
-    taken = group.info[SIGALRM];
+    taken = group.info[SIGALRM - 1];
     model_phase_ns = 350000;
     rearm(SIGALRM, &taken);
     CHECK(taken.uid == 0 && later.overrun == 0 && posts == 2 && later.count == 0 &&
-              group.info[SIGALRM].timer_key == later.key &&
-              group.info[SIGALRM].timer_gen == later.gen,
+              group.info[SIGALRM - 1].timer_key == later.key &&
+              group.info[SIGALRM - 1].timer_gen == later.gen,
           "the deleted timer's signal taken forwards nothing and posts the new one's");
 
     (void)take_signal(SIGALRM);
     group.pending = KSIG_BIT(SIGALRM);
-    k_memset(&group.info[SIGALRM], 0, sizeof(group.info[SIGALRM]));
-    group.info[SIGALRM].code = SI_TIMER;
-    group.info[SIGALRM].pid = 1;
+    k_memset(&group.info[SIGALRM - 1], 0, sizeof(group.info[SIGALRM - 1]));
+    group.info[SIGALRM - 1].code = SI_TIMER;
+    group.info[SIGALRM - 1].pid = 1;
     model_phase_ns = 400000;
     interrupt();
-    CHECK(posts == 2 && group.info[SIGALRM].uid == 0 && later.count == 1,
+    CHECK(posts == 2 && group.info[SIGALRM - 1].uid == 0 && later.count == 1,
           "nor does an expiration add to a user's signal of SI_TIMER and id 1");
     disarm(&later);
 
@@ -1415,7 +1416,7 @@ static void key_rows(void)
           "timer_settime at 0.15 ms sets it again, for 0.25 ms");
     model_phase_ns = 450000;
     group.pending = 0;
-    taken = group.info[SIGALRM];
+    taken = group.info[SIGALRM - 1];
     rearm(SIGALRM, &taken);
     CHECK(taken.uid == 0 && timer.overrun == 0 && timer.end == 1000 * (int64_t)NS_PER_TICK + 250000,
           "the old setting's signal taken at 0.45 ms forwards nothing and counts no overrun");
@@ -1460,14 +1461,14 @@ static void waiting_rows(void)
     CHECK(arm(&second, 0, &tenth) == 0 && second.count == 1 && second.gen != old_gen,
           "timer_settime at 0.25 ms keeps it waiting, under a new setting for 0.35 ms");
     group.pending = 0;
-    taken = group.info[SIGALRM];
+    taken = group.info[SIGALRM - 1];
     rearm(SIGALRM, &taken);
-    CHECK(posts == 2 && second.count == 0 && group.info[SIGALRM].timer_key == second.key &&
-              group.info[SIGALRM].timer_gen == old_gen,
+    CHECK(posts == 2 && second.count == 0 && group.info[SIGALRM - 1].timer_key == second.key &&
+              group.info[SIGALRM - 1].timer_gen == old_gen,
           "the first's signal taken, the second's is posted with the old setting");
     model_phase_ns = 650000;
     group.pending = 0;
-    taken = group.info[SIGALRM];
+    taken = group.info[SIGALRM - 1];
     rearm(SIGALRM, &taken);
     CHECK(taken.uid == 0 && second.overrun == 0 &&
               second.end == 1000 * (int64_t)NS_PER_TICK + 350000,
@@ -1489,10 +1490,10 @@ static void waiting_rows(void)
     CHECK(timer.in_group == NULL && group.timers_gone == &second,
           "timer_delete keeps the second's record while its expiration waits");
     group.pending = 0;
-    taken = group.info[SIGALRM];
+    taken = group.info[SIGALRM - 1];
     rearm(SIGALRM, &taken);
-    CHECK(posts == 2 && group.info[SIGALRM].timer_key == second.key &&
-              group.info[SIGALRM].pid == 2 && group.timers_gone == NULL,
+    CHECK(posts == 2 && group.info[SIGALRM - 1].timer_key == second.key &&
+              group.info[SIGALRM - 1].pid == 2 && group.timers_gone == NULL,
           "the first's signal taken, the deleted second's is posted and its record let go");
     group.timers = NULL;
     model_phase_ns = NS_PER_TICK / 2;
@@ -1561,10 +1562,10 @@ static void other_sender_rows(void)
     CHECK(arm(&timer, 0, &every) == 0, "a timer every tick arms");
     user_signal(SIGALRM);
     tick(1001);
-    CHECK(group.info[SIGALRM].code == SI_QUEUE && timer.count == 1 && !timer.started,
+    CHECK(group.info[SIGALRM - 1].code == SI_QUEUE && timer.count == 1 && !timer.started,
           "a user's signal is pending at the expiration, and the notification waits");
     taken = take_signal(SIGALRM);
-    CHECK(taken.code == SI_QUEUE && group.info[SIGALRM].timer_key == timer.key &&
+    CHECK(taken.code == SI_QUEUE && group.info[SIGALRM - 1].timer_key == timer.key &&
               timer.count == 0 && !timer.started,
           "the user's signal taken, the timer's is posted");
     taken = take_signal(SIGALRM);
@@ -1634,7 +1635,7 @@ static void stale_rows(void)
     CHECK(timer.started && timer.end == 1005 * (int64_t)NS_PER_TICK && timer.set_count == 0,
           "the signal discarded, it is started for the next tick");
     tick(1005);
-    CHECK(posts == 2 && group.info[SIGALRM].uid == 0, "and expires there");
+    CHECK(posts == 2 && group.info[SIGALRM - 1].uid == 0, "and expires there");
     disarm(&timer);
     group.timers = NULL;
 }
@@ -1681,8 +1682,8 @@ static void elapsed_rows(void)
         if (how != 2) {
             taken = take_signal(SIGALRM);
             CHECK(taken.code == SI_QUEUE && posts == 1 &&
-                      group.info[SIGALRM].timer_key == timer.key && group.info[SIGALRM].uid == 0 &&
-                      group.timers_gone == NULL,
+                      group.info[SIGALRM - 1].timer_key == timer.key &&
+                      group.info[SIGALRM - 1].uid == 0 && group.timers_gone == NULL,
                   "the user's signal taken, the timer's is posted with an overrun of 0");
         }
         taken = take_signal(SIGALRM);
@@ -1730,11 +1731,11 @@ static void order_rows(void)
             CHECK(group.timers_gone == &second, "timer 2, deleted, keeps its record");
         }
         (void)take_signal(SIGALRM);
-        CHECK(posts == 1 && group.info[SIGALRM].pid == 2 && timer.count == 1,
+        CHECK(posts == 1 && group.info[SIGALRM - 1].pid == 2 && timer.count == 1,
               deleted ? "the user's signal taken, deleted timer 2's, which waited first, is posted"
                       : "the user's signal taken, timer 2's, which waited first, is posted");
         (void)take_signal(SIGALRM);
-        CHECK(posts == 2 && group.info[SIGALRM].pid == 1 && timer.count == 0 &&
+        CHECK(posts == 2 && group.info[SIGALRM - 1].pid == 1 && timer.count == 0 &&
                   group.timers_gone == NULL,
               "and once that is taken, timer 1's");
     }
@@ -1777,10 +1778,10 @@ static void delayed_rows(void)
               at_tick ? "both expire at tick 1001 and wait, timer 1's first"
                       : "both expire at one interrupt at 0.3 ms and wait, timer 1's first");
         (void)take_signal(SIGALRM);
-        CHECK(posts == 1 && group.info[SIGALRM].pid == 1 && second.count == 1,
+        CHECK(posts == 1 && group.info[SIGALRM - 1].pid == 1 && second.count == 1,
               "the user's signal taken, timer 1's is posted");
         (void)take_signal(SIGALRM);
-        CHECK(posts == 2 && group.info[SIGALRM].pid == 2 && second.count == 0,
+        CHECK(posts == 2 && group.info[SIGALRM - 1].pid == 2 && second.count == 0,
               "and once that is taken, timer 2's");
     }
     group.timers = NULL;
@@ -1814,7 +1815,7 @@ static void equal_rearm_rows(void)
         tick(1001);
         ignores = 0;
         if (mode != 2) {
-            CHECK(group.info[SIGALRM].pid == 1, "the periodic timer's first signal is pending");
+            CHECK(group.info[SIGALRM - 1].pid == 1, "the periodic timer's first signal is pending");
             (void)take_signal(SIGALRM);
         }
         CHECK(timer.end == second.end && timer.started && second.started,
@@ -1825,10 +1826,10 @@ static void equal_rearm_rows(void)
         } else {
             tick(1002);
         }
-        CHECK(posts == 2 && group.info[SIGALRM].pid == 2 && timer.count == 1,
+        CHECK(posts == 2 && group.info[SIGALRM - 1].pid == 2 && timer.count == 1,
               "the shared deadline posts the already queued one-shot first");
         (void)take_signal(SIGALRM);
-        CHECK(posts == 3 && group.info[SIGALRM].pid == 1,
+        CHECK(posts == 3 && group.info[SIGALRM - 1].pid == 1,
               "taking the one-shot's signal posts the rearmed periodic timer's next");
         disarm(&timer);
     }
