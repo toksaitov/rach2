@@ -7,10 +7,12 @@
  *                 again beside a full file cache, which takes the last frames
  *                 for moments, while root and the user 1000, in a network
  *                 namespace of its own, make the calls
+ *   c.load=heard  the same four beside a process that adds rules and one that
+ *                 passes events on as udevd does, and a listener to each
  *   c.load=none   a process of root that may not be ended takes every frame
  *                 with pipes it fills, and then makes each call until one fails
  *                 and times that one; a request that waits is ended by SIGKILL
- *   c.time=N      seconds of the burst, 15 unless given
+ *   c.time=N      seconds of the first two, 15 unless given
  *
  * rach2.loglevel=4 beside it keeps the line for each address off the console,
  * which is slower than the calls.
@@ -256,14 +258,67 @@ static void filler(void)
     }
 }
 
-static void other_burst(int seconds)
+/* What the listeners had: the datagrams read, the receives that
+ * failed with ENOBUFS, and for the monitor of events those sent to it and the
+ * sends that failed. */
+struct heard {
+    volatile unsigned long read, missed, sent, unsent;
+};
+static struct heard *heard;
+
+/* Read what comes to `groups` of `protocol` without end, twenty times a second,
+ * so that the queue grows and takes new frames, with room for 8 MiB of it, so
+ * that a full queue is not why something is missed. */
+static void listener(struct heard *h, int protocol, unsigned groups)
 {
-    pid_t pids[11];
+    static char got[1 << 16];
+    struct sockaddr_nl at = { AF_NETLINK, 0, 0, groups };
+    int room = 8 << 20, fd = socket(AF_NETLINK, SOCK_RAW, protocol);
+
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &room, sizeof(room)) != 0 ||
+        bind(fd, (struct sockaddr *)&at, sizeof(at)) != 0) {
+        perror("OTHER listener");
+    }
+    mlockall(MCL_CURRENT);
+    for (;;) {
+        if (recv(fd, got, sizeof(got), MSG_DONTWAIT) >= 0) {
+            h->read++;
+        } else if (errno == EAGAIN) {
+            usleep(50000);
+        } else {
+            h->missed += errno == ENOBUFS;
+        }
+    }
+}
+
+/* Send events to the monitors, as udevd does, sixteen at a time. */
+static void event_sender(struct heard *h)
+{
+    static char event[600] = "add@/devices/model";
+    struct sockaddr_nl to = { AF_NETLINK, 0, 0, 2 };
+    struct timespec gap = { 0, 200000 };
+    int i, fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT);
+
+    mlockall(MCL_CURRENT);
+    for (;; nanosleep(&gap, NULL)) {
+        for (i = 0; i < 16; i++) {
+            if (sendto(fd, event, sizeof(event), 0, (struct sockaddr *)&to, sizeof(to)) < 0) {
+                h->unsent++;
+            } else {
+                h->sent++;
+            }
+        }
+    }
+}
+
+static void other_burst(int seconds, int hear)
+{
+    pid_t pids[14];
     double end;
     int i, k, e, n = 0;
 
     fill(field("/proc/meminfo", "MemTotal"));
-    for (i = 0; i < 6; i++) { /* root's locks, timers and requests, then the user's */
+    for (i = 0; !hear && i < 6; i++) { /* root's locks, timers and requests, then the user's */
         pids[n] = fork();
         if (pids[n++] == 0) {
             files();
@@ -275,6 +330,23 @@ static void other_burst(int seconds)
             }
             other_caller(&counts[i], i % 3 == 0 ? RECORD : i % 3 == 1 ? TIMER : ROUTE,
                          i % 3 == 0 ? FLOCK : i % 3 == 1 ? TIMER : ADDR);
+        }
+    }
+    heard = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    for (i = 0; hear && i < 4; i++) {
+        pids[n] = fork();
+        if (pids[n++] == 0) {
+            if (i == 0) { /* the group of IPv4's rules */
+                listener(&heard[0], NETLINK_ROUTE, 1u << 7);
+            } else if (i == 1) {
+                listener(&heard[1], NETLINK_KOBJECT_UEVENT, 2);
+            }
+            usleep(200000);
+            if (i == 2) {
+                event_sender(&heard[1]);
+            }
+            net_start();
+            other_caller(&counts[0], RULE, RULE);
         }
     }
     sleep(1);
@@ -312,6 +384,11 @@ static void other_burst(int seconds)
             }
             printf(", longest %.2f s\n", counts[i].worst);
         }
+    }
+    if (hear) {
+        printf("OTHER notices of rules: %lu read, ENOBUFS %lu\n", heard[0].read, heard[0].missed);
+        printf("OTHER events to a monitor: %lu sent, %lu failed, %lu read, ENOBUFS %lu\n",
+               heard[1].sent, heard[1].unsent, heard[1].read, heard[1].missed);
     }
     printf("OTHER oom_kill %ld\n", field("/proc/vmstat", "oom_kill"));
 }
@@ -420,7 +497,7 @@ int main(void)
     if (strstr(cmd, "c.load=none")) {
         other_none();
     } else {
-        other_burst(option("c.time=", 15));
+        other_burst(option("c.time=", 15), strstr(cmd, "c.load=heard") != NULL);
     }
     printf("OTHER end\n");
     fflush(stdout);
