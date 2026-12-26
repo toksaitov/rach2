@@ -8,7 +8,7 @@
 # tree.tar.gz, the tree the host staged, and job.env, the shell assignments of
 # RACH2_ARCH, GNU_AGENTS, GNU_LINK, GNU_I386, GNU_DESKTOPS, GNU_APPS,
 # GNU_DESKTOP_DEFAULT, GNU_DESKTOP_AUTOSTART, GNU_PORTAL_WLR, GNU_XFW,
-# GNU_ROOT_TYPE (the type of the image's file system), RACH2_PATH_MAP,
+# GNU_GLIB, GNU_ROOT_TYPE (the type of the image's file system), RACH2_PATH_MAP,
 # MUSL_CRYPT_SRC, IMAGE (the image's file name), SIZE (its size in MiB), JOBS
 # (make's jobs), DRY_RUN and IMAGE_TIME, the host's commit date, which the
 # staged tree, not a checkout, does not have and mkext2.sh gives the image's
@@ -33,7 +33,8 @@
 # vendor/gnu/downloads, checked against its pin, with
 # portal-wlr/build_portal_wlr.sh stage, since the machine runs no builder
 # guest to build it, and with GNU_XFW set to 1 the rebuilt libxfce4windowing
-# with libxfce4windowing/build_libxfce4windowing.sh stage. It copies the image
+# with libxfce4windowing/build_libxfce4windowing.sh stage, and with GNU_GLIB
+# set to 1 the rebuilt libgio with glib/build_glib.sh stage. It copies the image
 # to ETUDE_DISK2, sparse, and writes its SHA-256 to the file `digest`. Under
 # DRY_RUN make runs with -n, and no image is made. The volume is mounted
 # without delayed allocation, so a stamp that a stopped machine left on the
@@ -218,11 +219,15 @@ build_image()
         RACH2_ARCH=$RACH2_ARCH sh vendor/gnu/libxfce4windowing/build_libxfce4windowing.sh stage vendor/gnu/downloads ||
             exit 1
     fi
+    if [ "${GNU_GLIB:-}" = 1 ]; then
+        RACH2_ARCH=$RACH2_ARCH sh vendor/gnu/glib/build_glib.sh stage vendor/gnu/downloads || exit 1
+    fi
     [ -z "$RACH2_PATH_MAP" ] || export RACH2_PATH_MAP
     RACH2_ARCH=$RACH2_ARCH GNU_AGENTS="$GNU_AGENTS" GNU_TEST_PRODUCTS=${GNU_TEST_PRODUCTS:-} \
         GNU_I386=${GNU_I386:-} GNU_DESKTOPS=${GNU_DESKTOPS:-} GNU_APPS="${GNU_APPS:-}" \
         GNU_DESKTOP_DEFAULT=${GNU_DESKTOP_DEFAULT:-} GNU_DESKTOP_AUTOSTART=${GNU_DESKTOP_AUTOSTART:-} \
-        GNU_PORTAL_WLR=${GNU_PORTAL_WLR:-} GNU_XFW=${GNU_XFW:-} SOURCE_DATE_EPOCH=${IMAGE_TIME:-1} exec sh tools/image/mkext2.sh \
+        GNU_PORTAL_WLR=${GNU_PORTAL_WLR:-} GNU_XFW=${GNU_XFW:-} GNU_GLIB=${GNU_GLIB:-} \
+        SOURCE_DATE_EPOCH=${IMAGE_TIME:-1} exec sh tools/image/mkext2.sh \
         --type "${GNU_ROOT_TYPE:-ext2}" --overlay vendor/gnu/install_root.sh "${MANIFEST:-krffs/manifests/os-real-gnu.manifest}" "$MNT/out/$IMAGE" "$SIZE"
 }
 

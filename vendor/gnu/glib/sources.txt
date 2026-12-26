@@ -1,0 +1,11 @@
+# sources.txt: the pin of vendor/gnu/glib: Debian 13's source package
+# glib2.0 2.84.4-3~deb13u5, the version every Debian closure installs, from the
+# snapshot of 2026-11-08 that vendor/gnu/debian/sources.txt names. Each line
+# gives a name, a version, a URL and the file's SHA-256; build_glib.sh
+# checks the digest whatever URL served the file. The .dsc lists the same
+# digests of the other three files.
+#
+glib-dsc 2.84.4-3~deb13u5 https://snapshot.debian.org/archive/debian/20261108T000000Z/pool/main/g/glib2.0/glib2.0_2.84.4-3~deb13u5.dsc 2587beb2f5b90511d0c88a7595c1d3b3ea7a5b7e6582713ecae3713864012858
+glib-orig 2.84.4 https://snapshot.debian.org/archive/debian/20261108T000000Z/pool/main/g/glib2.0/glib2.0_2.84.4.orig.tar.xz 8a9ea10943c36fc117e253f80c91e477b673525ae45762942858aef57631bb90
+glib-unicode 2.84.4 https://snapshot.debian.org/archive/debian/20261108T000000Z/pool/main/g/glib2.0/glib2.0_2.84.4.orig-unicode-data.tar.xz c1742461e8c0e9673a3453a3127671169de9cb0138493e5c916f1b989530efcd
+glib-debian 2.84.4-3~deb13u5 https://snapshot.debian.org/archive/debian/20261108T000000Z/pool/main/g/glib2.0/glib2.0_2.84.4-3~deb13u5.debian.tar.xz d8e3603c3780d2cc883d762cf81db9199d8c4c492a82a1a791c117a6d402dbeb

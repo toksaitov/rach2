@@ -52,6 +52,8 @@
 #             rebuilt xdg-desktop-portal-wlr of portal-wlr/ in place of the
 #             closure's, and when GNU_XFW is 1 the rebuilt libxfce4windowing
 #             of libxfce4windowing/ in the same way
+#   glib      libgio with the repair of a failed save, when GNU_GLIB is 1, in
+#             place of Debian's, the i386 layer's too
 #   apps      the packages of the apps layer that GNU_APPS lists, each staged
 #             in apps/NAME as the agents' are, on x86-64 only
 #
@@ -160,6 +162,10 @@ if [ "${GNU_PORTAL_WLR:-}" = 1 ] && [ ! -d "$OUT/portal-wlr" ]; then
 fi
 if [ "${GNU_XFW:-}" = 1 ] && [ ! -d "$OUT/libxfce4windowing" ]; then
     echo "gnu: install: no $OUT/libxfce4windowing; run make ARCH=x86_64 gnu-libxfce4windowing" >&2
+    exit 1
+fi
+if [ "${GNU_GLIB:-}" = 1 ] && [ ! -d "$OUT/glib" ]; then
+    echo "gnu: install: no $OUT/glib; run make ARCH=$RACH2_ARCH gnu-glib" >&2
     exit 1
 fi
 if [ "${GNU_VK_GL_CTS:-}" = 1 ] && [ ! -d "$OUT/vk-gl-cts" ]; then
@@ -606,6 +612,21 @@ done
 for name in ${GNU_APPS:-}; do
     install_part "apps/$name"
 done
+
+# The rebuilt libgio (glib/Readme.md), of the version Debian's closures have,
+# once every closure is in. The i386 one goes where the i386 layer is, or the
+# root is i686's.
+if [ "${GNU_GLIB:-}" = 1 ]; then
+    lib=libgio-2.0.so.0.8400.4
+    for d in $libdirs; do
+        if [ ! -f "$TREE/$d/$lib" ] || [ "$(readlink "$TREE/$d/libgio-2.0.so.0")" != "$lib" ]; then
+            echo "gnu: install: refused: the root's libgio in $d is not $lib, which glib/ is rebuilt from" >&2
+            exit 1
+        fi
+        cp "$OUT/glib/$d/$lib" "$TREE/$d/$lib"
+        echo "gnu: install: glib: $d/$lib"
+    done
+fi
 
 # bash is /bin/bash, cc is GCC and vi is Vim, as on a Debian system. The
 # links are relative, so they resolve wherever the volume is mounted. bash is

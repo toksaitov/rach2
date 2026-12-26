@@ -15,8 +15,10 @@
 # package that debs.sha256 there pins, in vendor/gnu/downloads, is checked
 # here, staged with the tree and unpacked by the job, since the machine runs
 # no builder guest to build it. GNU_XFW does the same for the rebuilt
-# libxfce4windowing (libxfce4windowing/Readme.md). GNU_ROOT_TYPE is the type
-# of the image's file system, ext2 unless it is ext3 or ext4.
+# libxfce4windowing (libxfce4windowing/Readme.md), and GNU_GLIB, 1 for any root
+# when vendor/gnu/downloads has them, for the libraries of glib/Readme.md.
+# GNU_ROOT_TYPE is the type of the image's file system, ext2 unless it is ext3
+# or ext4.
 # GNU_MANIFEST names the manifest the image is staged from,
 # krffs/manifests/os-real-gnu.manifest unless given; the gnu-test image's is
 # that one less /src, which mk/gnu-image.mk writes under build/. It stages the
@@ -153,7 +155,8 @@ done
 # layer is built.
 REBUILT_DEBS=
 # rebuilt_debs SETTING VALUE NAME: when VALUE is 1, check each package that
-# NAME/debs.sha256 pins, in vendor/gnu/downloads, and add it to REBUILT_DEBS.
+# NAME's list of digests pins, in vendor/gnu/downloads, and add it to
+# REBUILT_DEBS.
 rebuilt_debs()
 {
     case $2 in
@@ -161,6 +164,8 @@ rebuilt_debs()
         1) ;;
         *) echo "gnu: tooling: $1=$2: not 1 or empty" >&2; exit 2 ;;
     esac
+    list=$DIR/$3/debs.sha256
+    [ -f "$list" ] || list=$DIR/$3/libs.sha256
     while read -r want deb; do
         case $want in '' | '#'*) continue ;; esac
         f=vendor/gnu/downloads/$deb
@@ -171,14 +176,15 @@ rebuilt_debs()
         }
         got=$("$SHA" "$REPO/$f" | awk '{print $1}')
         [ "$got" = "$want" ] || {
-            echo "gnu: tooling: refused: $f: sha256 $got, debs.sha256 has $want" >&2
+            echo "gnu: tooling: refused: $f: sha256 $got, ${list##*/} has $want" >&2
             exit 1
         }
         REBUILT_DEBS="$REBUILT_DEBS $f"
-    done < "$DIR/$3/debs.sha256"
+    done < "$list"
 }
 rebuilt_debs GNU_PORTAL_WLR "${GNU_PORTAL_WLR:-}" portal-wlr
 rebuilt_debs GNU_XFW "${GNU_XFW:-}" libxfce4windowing
+rebuilt_debs GNU_GLIB "${GNU_GLIB:-}" glib
 
 cd "$REPO"
 mkdir -p "$GNU_OUT" "$(dirname "$OUT")"
@@ -367,6 +373,7 @@ GNU_DESKTOP_DEFAULT='${GNU_DESKTOP_DEFAULT:-}'
 GNU_DESKTOP_AUTOSTART='${GNU_DESKTOP_AUTOSTART:-}'
 GNU_PORTAL_WLR='${GNU_PORTAL_WLR:-}'
 GNU_XFW='${GNU_XFW:-}'
+GNU_GLIB='${GNU_GLIB:-}'
 GNU_ROOT_TYPE='${GNU_ROOT_TYPE:-ext2}'
 GNU_TEST_PRODUCTS='${GNU_TEST_PRODUCTS:+1}'
 RACH2_PATH_MAP='${RACH2_PATH_MAP:-}'

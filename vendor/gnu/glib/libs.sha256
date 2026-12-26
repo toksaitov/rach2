@@ -1,0 +1,4 @@
+# The SHA-256 of each library that build_glib.sh takes from the builder guest,
+# as the builds of 2.84.4-3~deb13u5+rach2.1 on 2026-12-26 gave them.
+c9dbe450180bc966f3d191358221ece68a3e0a23257a433196ea3996d38f96d9 libgio-2.0.so.0.8400.4.amd64
+49067f5f021c31dda9820b59ab0250be62ce821ea37d7873edb76e804dbcd003 libgio-2.0.so.0.8400.4.i386

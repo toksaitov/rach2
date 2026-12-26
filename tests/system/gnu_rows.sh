@@ -1169,6 +1169,28 @@ if __name__ == "__main__":
     same "the byte code's flags" "$(python3.14 -c 'import importlib.util as u, traceback; print(open(u.cache_from_source(traceback.__file__), "rb").read(5)[4])')" "3"
 }
 
+# GLib's g_file_replace_contents, with which the desktop's programs save a
+# file: a save that finds no room, here past the limit of a file's size, says
+# so and leaves the old file, with no other beside it (vendor/gnu/glib).
+row_glib() {
+    local save='import ctypes, resource, signal, sys
+gio = ctypes.CDLL("libgio-2.0.so.0")
+gio.g_file_new_for_path.restype = ctypes.c_void_p
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
+file = ctypes.c_void_p(gio.g_file_new_for_path(sys.argv[1].encode()))
+text = b"x" * int(sys.argv[2])
+print(gio.g_file_replace_contents(file, text, ctypes.c_size_t(len(text)), None, 0, 0, None, None, None))'
+
+    mkdir "$WORK/saves"
+    printf 'old text\n' > "$WORK/saves/note"
+    same "a save with no room" "$(python3 -c "$save" "$WORK/saves/note" 8192)" "0"
+    same "the file after it" "$(head -c 20 "$WORK/saves/note")" "old text"
+    same "the directory after it" "$(ls -A "$WORK/saves")" "note"
+    same "a save with room" "$(python3 -c "$save" "$WORK/saves/note" 100)" "1"
+    same "the file's size after it" "$(stat -c %s "$WORK/saves/note")" "100"
+}
+
 # GnuPG makes a key, signs with it and verifies the signature, and encrypts
 # and decrypts with a passphrase, with its agent started for the home it
 # is given and the passphrase given on the command line.

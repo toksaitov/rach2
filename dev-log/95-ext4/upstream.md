@@ -119,9 +119,9 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Found: 2026-12-25 on the testing PC, milestone 95, task #7016, in the trial of the user test's step with a full `/data`: Mousepad 0.7.0 saved a changed text over its file, said `Error writing to file: No space left on device`, and left the file with 0 bytes. The same save on Linux 6.18.67, on the same disk, did the same.
 * Reproduction: fill the volume of the home as an ordinary user, open a text of that volume in Mousepad, type a word and press Ctrl+S.
 * Evidence: `strace` of the save has `write(12, ..., 26) = -1 ENOSPC`, `fsync(12) = 0` and `rename(".../.goutputstream-DIWU03", ".../note.txt") = 0`, in that order.
-* Rach2: `nix/repairs/glib-failed-replace.patch` is the repair for 2.90.1, and `nix/repairs` puts the GLib that has it into the finished system, for the programs of 64 and of 32 bits, with nothing else compiled anew. The case `full` of `tests/run installed-desktop` is this save. A program of an account's own profile, Steam's runtime, an AppImage and a container bring a GLib of their own, which keeps the fault.
+* Rach2: `nix/repairs/glib-failed-replace.patch` is the repair for 2.90.1, and `nix/repairs` puts the GLib that has it into the finished system, for the programs of 64 and of 32 bits, with nothing else compiled anew. The case `full` of `tests/run installed-desktop` is this save. `vendor/gnu/glib` rebuilds the `libgio` of Debian's 2.84.4 with it for the GNU root, amd64 and i386. A program of an account's own profile, Steam's runtime, an AppImage and a container bring a GLib of their own, which keeps the fault.
 * Status: fixed upstream in 2.91.1, commit fd3c6a067d843771643bfcc2b581680319ce233a of 2026-12-15. The branch `glib-2-90` did not have it on 2026-12-25, at 2.90.3.
-* Next: take it with the next pin of nixpkgs that has it, and drop the patch then; if that stays on 2.90, ask for the commit on `glib-2-90`.
+* Next: take it with the next pin of nixpkgs, or of the Debian snapshot, that has it, and drop that patch then; if that stays on 2.90, ask for the commit on `glib-2-90`.
 
 ## Thunar stays in the folder of a disk that was pulled out
 
