@@ -2085,10 +2085,10 @@ static void ahci_refused(struct ahci_disk *d, uint32_t pace)
  * Look whether the device of `d`'s port, whose link was reset, has had its time
  * since then: `ahci_away_ticks` to come back, and `AHCI_ASK_TICKS` from the
  * first question on to say which disk it is. The link is then reset again, or
- * the port given up after the last of `AHCI_AWAY_TRIES` resets.
- * Every look at such a port ends here, those of a polled caller too, so that a
- * device is reset again with no timer and no request's period to do it. Returns
- * 0 while the device has time left, and else 1.
+ * the port given up after the last of `AHCI_AWAY_TRIES` resets. Every look at
+ * such a port ends here, those of a polled caller too, so that a device is
+ * reset again with no timer and no request's period to do it. Returns 0 while
+ * the device has time left, and else 1.
  */
 static int ahci_away_long(struct ahci_disk *d)
 {
