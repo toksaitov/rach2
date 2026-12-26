@@ -81,9 +81,12 @@
 /* What a thread's system call was refused (`call_refused` in its record): what
  * its process waits for until it may have it, or a frame of the kernel's when
  * none was free at all, for which the call asks for a while (`mem_call_wait`).
- */
-#define CALL_REFUSED  1
-#define CALL_NO_FRAME 2
+ * Above the two bits of the kind is the errno that the program is told instead
+ * of ENOMEM once the wait is over in vain, 0 for none (`call_refused_as`). */
+#define CALL_REFUSED     1u
+#define CALL_NO_FRAME    2u
+#define CALL_KIND        3u
+#define CALL_ERRNO_SHIFT 2
 
 struct process;
 struct mm;

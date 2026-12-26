@@ -4054,15 +4054,22 @@ static void syscall_call_end(process_t *p)
  * allocator waits in reclaim where it would fail a small allocation. The call
  * has unwound; what it kept for its length is let go before the wait, and it
  * runs again with the restart state of a new call. A tracer sees one call, as
- * on Linux. Not once SIGKILL is pending.
+ * on Linux. Not once SIGKILL is pending. A call that waited in vain ends with
+ * the error it left in the mark (`call_refused_as`), or ENOMEM.
  */
 static long syscall_refused_again(process_t *p, isr_params_t *params, syscall_fn_t fn)
 {
     uint64_t since = 0;
-    long ret = -ENOMEM;
+    long ret = -ENOMEM, told = -ENOMEM;
     int again;
 
-    while (ret == -ENOMEM && p->call_refused && !signal_kill_pending()) {
+    while (ret == -ENOMEM && p->call_refused) {
+        if (p->call_refused >> CALL_ERRNO_SHIFT) {
+            told = -(long)(p->call_refused >> CALL_ERRNO_SHIFT);
+        }
+        if (signal_kill_pending()) {
+            break;
+        }
         syscall_call_end(p);
         again = mem_call_wait(&since);
         p->restart_kind = RESTART_SYS;
@@ -4072,9 +4079,10 @@ static long syscall_refused_again(process_t *p, isr_params_t *params, syscall_fn
         }
         p->call_refused = 0;
         p->heap_refused = 0;
+        told = -ENOMEM;
         ret = fn(params);
     }
-    return ret;
+    return ret == -ENOMEM ? told : ret;
 }
 
 void syscall_loop_drain(void)

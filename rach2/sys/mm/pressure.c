@@ -4056,7 +4056,8 @@ static int ask_turn(uint64_t *since)
 
 int mem_call_wait(uint64_t *since)
 {
-    return current_proc->call_refused == CALL_NO_FRAME ? ask_turn(since) : frames_wait(0);
+    return (current_proc->call_refused & CALL_KIND) == CALL_NO_FRAME ? ask_turn(since)
+                                                                     : frames_wait(0);
 }
 
 int mem_ask_again(uint64_t *since)
