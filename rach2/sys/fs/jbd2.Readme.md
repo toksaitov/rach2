@@ -23,7 +23,7 @@ The one who mounts the volume does the rest:
 * `jbd2_abort` stops the journal after an error.
 * `jbd2_close` commits, brings every block to its place and leaves an empty log. When it returns 0, `needs_recovery` may go.
 
-The journal calls back through `struct jbd2_ops`: for the data of files before a commit, to learn whether the file system refuses changes, for each transaction that is on the medium, whose freed blocks may then be given out again, and for an abort.
+The journal calls back through `struct jbd2_ops`: for the data of files before a commit, to take out of a block's copy what must not reach the log, to learn whether the file system refuses changes, for each transaction that is on the medium, whose freed blocks may then be given out again, and for an abort.
 
 `jbd2_tx_close`, `jbd2_tx_bytes`, `jbd2_tx_done`, `jbd2_tx_placed` and `jbd2_tx_drop` are for the commit and the checkpoint, and so is `jbd2_revoke_list`.
 
@@ -87,7 +87,7 @@ A journal has a thread (`thread_serve`), which commits the running transaction 5
 
 1. The transaction is closed. Once its last handle has ended the commit asks whether the file system still takes changes (`ops->stopped`), and aborts the journal if not. Then it takes its blocks of the log.
 2. The data of its files goes to the disk (`ops->data`).
-3. The revokes, the descriptors and the copies of the blocks go to the log, in any order.
+3. The revokes, the descriptors and the copies of the blocks go to the log, in any order. The file system sees each copy first ([below](#data-the-disk-refuses)).
 4. A flush, then the commit block, then another flush. Without the first flush a disk may keep the commit block and lose a copy. Without the second the commit would be answered for and could still be lost.
 5. `ops->committed` is called, and those who wait are woken.
 
@@ -118,9 +118,9 @@ While it commits, the thread counts as the holder of a file's lock (`file_locks`
 
 ### An abort
 
-A write or a flush that fails, in the log, of a file's data or in a checkpoint, aborts the journal. Linux goes on after a failed write of data unless told otherwise. Here the commit would name a block that holds another file's old bytes.
+A write or a flush that fails in the log or in a checkpoint aborts the journal. One of a file's data does not, as long as the file system takes it for that file's loss alone ([Data the disk refuses](#data-the-disk-refuses)).
 
-A failed write that no commit and no checkpoint waits for, such as one of a file's older bytes by the write-back, stops the mount and not the journal. The mount refuses every change from then on, also the rest of a call that has made half of its own, so the next commit aborts the journal (`ops->stopped`) and that half is never on the medium.
+A failed write of metadata that no commit and no checkpoint waits for, such as one by the write-back, stops the mount and not the journal. The mount refuses every change from then on, also the rest of a call that has made half of its own, so the next commit aborts the journal (`ops->stopped`) and that half is never on the medium.
 
 After an abort:
 
@@ -130,6 +130,18 @@ After an abort:
 * Everybody who waits wakes with the error.
 
 `jbd2_abort` waits for nothing, since it may be called inside a handle or by the cache in the middle of a write. The thread then writes the error into the journal's superblock, where the next mount and `e2fsck` find it.
+
+### Data the disk refuses
+
+A commit whose files lost data to a disk that refused it goes on, as Linux's does by default (`data_err=ignore`). The commit may then name a block that has another file's old bytes. So each block on its way into the log is shown to the file system (`ops->image`), which takes such names out of the log's copy ([ext2.Readme.md](ext2.Readme.md#data-the-disk-refuses)).
+
+A copy changed so is not what the block in the cache has:
+
+* The block stays from its place, whoever writes, since its bytes there would name what the log does not.
+* Its transaction keeps its part of the log, and a checkpoint passes the block over.
+* `jbd2_kept` gives the file system each such block, to be logged once more in a handle. The commit of that logs it whole and frees both.
+
+`fsync` and `sync` wait for that commit too, so that what was written since is not left to a copy that lacks it. When a handle needs room, and all that the log could free waits behind such blocks and nothing logs them, the journal is aborted.
 
 ### The order of the locks
 

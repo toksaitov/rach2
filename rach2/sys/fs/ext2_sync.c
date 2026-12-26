@@ -372,7 +372,9 @@ static uint32_t node_tid(struct ext2_mount *em, struct ext2_node *n, int data_on
  * since no commit takes one. Once the journal has ended, with the mount's
  * writing, everything is on the medium. A mount that a failed write stopped can
  * tell the volume no fresh block, so a file that has some is -EIO each time.
- * 0, or the error that aborted the journal, or -errno.
+ * What the log has otherwise than the cache, since the disk refused data, is
+ * logged whole before the return (`ext2_refused_relog`); the refusal itself is
+ * no error here. 0, or the error that aborted the journal, or -errno.
  */
 int ext2_node_commit(struct ext2_mount *em, struct ext2_node *n, int data_only)
 {

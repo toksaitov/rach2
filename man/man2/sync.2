@@ -39,6 +39,13 @@ Buffers whose writes fail remain dirty for a later attempt, until the
 unmount drops them unwritten.
 A failed buffer write makes mounts on that device read-only for the
 rest of their lifetime.
+On ext2, ext3 and ext4 a failed write of a file's data does not: once the
+disk has refused the data twice it is lost, and the file system goes on.
+The error is recorded for the file and for
+.Fn syncfs
+as that of a shared mapping's page is, below.
+Bytes written over older ones of the file then leave the older ones on the
+disk, and bytes written where the file had none read as zeros.
 .Pp
 .Fn syncfs
 flushes everything
@@ -187,7 +194,8 @@ failure once, even when a later write of the same blocks succeeds.
 A description opened after a failure reports it only when no
 description has reported it yet.
 Two calls on one description at once report it once between them.
-The first failure also keeps the mount read-only until it is unmounted.
+The first failure also keeps the mount read-only until it is unmounted, but
+for one of a file's data on ext2, ext3 and ext4.
 .Pp
 .Fn fdatasync
 runs the file system's fdatasync operation where it has one, and

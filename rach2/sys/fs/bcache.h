@@ -902,13 +902,13 @@ void bcache_data(struct bbuf *b, uint32_t at, uint32_t len, uint32_t file, int f
  * alone. `refusal` is called with `arg` at each such failure and answers
  * whether to go on so, or 0 to have it be the volume's failure; it is called
  * once more, its answer unused, when the data of a buffer is refused for good,
- * so that what it starts finds that data. `names`, for a
- * device without a journal, takes out of `data`, the bytes of block `blk` of
- * the cache and of pointer level `level`, 0 for a block written last, the names
- * of blocks whose data is missing (`bcache_missing`, for 64 blocks at most): 1
- * when that changed them, or 0. Both run under the cache's write lock with
- * buffers held, and must not sleep. A NULL `refusal` ends it and forgets what
- * was refused. 0, or -ENOMEM with nothing changed.
+ * so that what it starts finds that data. `names`, for a device without a
+ * journal, takes out of `data`, the bytes of block `blk` of the cache and of
+ * pointer level `level`, 0 for a block written last, the names of blocks whose
+ * data is missing (`bcache_missing`, for 64 blocks at most): 1 when that
+ * changed them, or 0. Both run under the cache's write lock with buffers held,
+ * and must not sleep. A NULL `refusal` ends it and forgets what was refused. 0,
+ * or -ENOMEM with nothing changed.
  */
 int bcache_refusals(block_device_t *dev, int (*refusal)(void *arg),
                     int (*names)(void *arg, uint64_t blk, int level, uint8_t *data), void *arg);
