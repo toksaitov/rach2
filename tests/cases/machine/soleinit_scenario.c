@@ -14,7 +14,7 @@
 
 #include "lifecycle.h"
 
-#define MAX_PARTS 17
+#define MAX_PARTS 19
 
 /* A case: the start of the line that names a failure, and its parts in
  * order, each an assertion and the line that its pass prints. */
