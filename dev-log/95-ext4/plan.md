@@ -845,7 +845,7 @@ Nor did it find these twenty-seven, which were repaired on 26 December:
 | With `vm.overcommit_memory` at 2, a program that stored into a mapped file in memory stood without end once the limit was reached | It gets `SIGBUS`, as on Linux | `4ad61e7dca` |
 | For want of memory a new name in `/dev/shm`, or in another file system in memory, could be refused as on a full disk | The program is told that memory is short. A new file whose own record finds no room is still refused as on a full disk, as on Linux | `184b6e1350` |
 
-Nor did it find these four, which were repaired by 27 December:
+Nor did it find these eight, which were repaired by 27 December:
 
 | What could go wrong | What holds now | Commits |
 |---|---|---|
@@ -853,6 +853,10 @@ Nor did it find these four, which were repaired by 27 December:
 | A copy of a file in `/dev/shm` with space that `fallocate` had set aside took that space too, as zeros | Space that nobody has written is a hole to a program that asks, as on Linux, so that a copy leaves it out | `a82f44f2c0` |
 | After `bootctl fsck` by hand, a boot menu that an older `bootctl` had left with a line ending in a backslash led to recovery at every start, until another command was given there | Recovery takes that line out itself and the next start is the system's. The rest of the menu stays byte for byte, and a whole menu is not written | `196ec10050` |
 | One write of a file's data that the disk refused made an ext2, FAT32, exFAT or KRFFS volume read-only until it was unmounted, and what other programs had not yet written there was lost | The file alone loses the bytes, as on Linux. The write or the file's next `fsync` says so, and the volume goes on. No bytes of another file stand in their place, as they can on Linux | `003c4a8074`, `e2ce1e2bda`, `1e48c4eb9e` |
+| Space in a file of `/dev/shm` that `fallocate` had set aside and then met again was a hole to a program that asks, where Linux gives it as data | It is data from the second call on, but for what a call that memory refused, and that runs again, had set aside itself | `11d55d963b` |
+| The `inotify` watch of the directory in `/proc` of a process that had ended was told of the next process with its number | It hears nothing of that process, as on Linux. Only what is done through a descriptor that was opened there before any watch was on `/proc`, its close above all, can still be told to the wrong one, since to know better would cost each such open something with no watch | `e1812f8c9b` |
+| No `inotify` watch was told when the kernel changed a value in `/sys`, but for some of a control group's | A backlight's `actual_brightness` and the files of events of a control group are told, the group's to its directory as well, as on Linux | `c743cd27a7` |
+| `pids.events.local` counted a refused `fork` at the control group that had forked | It is counted at the group whose limit refused it, as on Linux | `c743cd27a7` |
 
 One stays as it is, since Linux does the same harm there and only a person's own command reaches it: who runs `e2fsck` on the file of an ext2 image while the image is mounted to read, and then makes that mount writable, has older blocks written over the repair. The Readme of ext2 says so since `6398e2d8e3`.
 
