@@ -980,10 +980,8 @@ static void removed_directory(void)
 }
 
 /**
- * The watches of a file whose last name goes while a caller holds it end with
- * the last hold, since one may have been added meanwhile, and only on a mount
- * that has a watch. A removal that frees the file itself tells nobody here:
- * `vfs_unlink` does.
+ * The watches of a file whose last name goes end with its last hold, at the
+ * removal when nobody has it, and only on a mount that has a watch.
  */
 static void last_put_ends_watches(void)
 {
@@ -1001,12 +999,12 @@ static void last_put_ends_watches(void)
     tmpfs_put(&mnt, f);
     CHECK(told_gone == 1 && last_gone == st.ino);
     tmpfs_put(&mnt, make(NULL, "wf", 0644));
-    CHECK(tmpfs_unlink(&mnt, NULL, "wf") == 0 && told_gone == 1);
+    CHECK(tmpfs_unlink(&mnt, NULL, "wf") == 0 && told_gone == 2);
     watched = 0;
     f = make(NULL, "wf", 0644);
     CHECK(tmpfs_unlink(&mnt, NULL, "wf") == 0);
     tmpfs_put(&mnt, f);
-    CHECK(told_gone == 1);
+    CHECK(told_gone == 2);
 }
 
 /**

@@ -17,11 +17,13 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/fsuid.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -784,7 +786,78 @@ static void make_file(const char *name)
     require(fd >= 0 && write(fd, "x", 1) == 1 && close(fd) == 0, "make a file");
 }
 
-/** The user's checks: names, statfs, and who judges a mode. */
+/** Require the events queued on the inotify instance `in` to be `want`, for
+ * each its watch, its mask in hexadecimal and its name, with a colon after the
+ * first two and a space after the last. */
+static void told(int in, const char *want, const char *what)
+{
+    char queued[1024] __attribute__((aligned(8))), text[256] = "";
+    ssize_t n = read(in, queued, sizeof(queued)), at;
+    size_t used = 0;
+
+    for (at = 0; at < n && used < sizeof(text);) {
+        const struct inotify_event *e = (const struct inotify_event *)(queued + at);
+
+        used += (size_t)snprintf(text + used, sizeof(text) - used, "%d:%x:%s ", e->wd,
+                                 (unsigned int)e->mask, e->len ? e->name : "");
+        at += (ssize_t)(sizeof(*e) + e->len);
+    }
+    if (strcmp(text, want) != 0) {
+        dprintf(2, "fuse: told %s\nfuse: want %s\n", text, want);
+    }
+    require(strcmp(text, want) == 0, what);
+}
+
+/** Read the open directory `dir` to its end. */
+static void read_through(int dir)
+{
+    char entries[1024];
+
+    require(syscall(SYS_getdents64, dir, entries, sizeof(entries)) > 0, "read a directory");
+}
+
+/** What inotify tells: a read and the close of a directory that was open before
+ * the watch, by its path and as ".", go to the directory it is in, by the name
+ * it has there now, and the watches of a file and of a directory that were
+ * removed while they are open end at the close. */
+static void client_watches(void)
+{
+    int in = inotify_init1(IN_NONBLOCK), path, dot, fd;
+
+    require(mkdir(POINT "/w", 0755) == 0 && mkdir(POINT "/w/s", 0755) == 0, "mkdir to watch");
+    make_file(POINT "/w/f");
+    path = open(POINT "/w/s", O_RDONLY | O_DIRECTORY);
+    dot = openat(path, ".", O_RDONLY | O_DIRECTORY);
+    require(path >= 0 && dot >= 0, "open a directory by its path and as .");
+    require(inotify_add_watch(in, POINT "/w", IN_ALL_EVENTS) == 1, "watch the one it is in");
+    read_through(path);
+    require(close(path) == 0, "close the one by its path");
+    told(in, "1:40000001:s 1:40000010:s ", "a directory open before the watch is told of");
+    read_through(dot);
+    told(in, "1:40000001:s ", "and one opened as .");
+    require(rename(POINT "/w/s", POINT "/w/t") == 0 && close(dot) == 0, "rename it and close");
+    told(in, "1:40000040:s 1:40000080:t 1:40000010:t ", "which has its new name then");
+
+    fd = open(POINT "/w/t", O_RDONLY | O_DIRECTORY);
+    require(fd >= 0 && inotify_add_watch(in, POINT "/w/t", IN_ALL_EVENTS) == 2 &&
+                rmdir(POINT "/w/t") == 0,
+            "remove an open directory");
+    told(in, "1:40000020:t 1:40000200:t ", "a removed directory's watch stays while it is open");
+    require(close(fd) == 0, "close the removed directory");
+    told(in, "1:40000010:t 2:40000010: 2:400: 2:8000: ", "and ends at the close");
+
+    fd = open(POINT "/w/f", O_RDONLY);
+    require(fd >= 0 && inotify_add_watch(in, POINT "/w/f", IN_ALL_EVENTS) == 3 &&
+                unlink(POINT "/w/f") == 0,
+            "remove an open file");
+    told(in, "1:20:f 3:4: 1:200:f ", "a removed file's watch stays while it is open");
+    require(close(fd) == 0, "close the removed file");
+    told(in, "1:10:f 3:10: 3:400: 3:8000: ", "and ends at the close");
+    require(close(in) == 0 && rmdir(POINT "/w") == 0, "end the watches");
+}
+
+/** The user's checks: names, what inotify tells, statfs, and who judges a
+ * mode. */
 static void client_checks(int policy)
 {
     struct statfs fs;
@@ -792,6 +865,7 @@ static void client_checks(int policy)
     int fd;
 
     client_names();
+    client_watches();
     require(statfs(POINT, &fs) == 0 && fs.f_type == FUSE_SUPER_MAGIC, "statfs");
     make_file(POINT "/open");
     require(rename(POINT "/open", POINT "/locked") == 0, "show a file without modes");

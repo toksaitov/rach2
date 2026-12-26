@@ -1,20 +1,20 @@
 /**
  * fatwriteprobe: FAT32 written from a program, read back after a reboot.
  *
- * `fatwriteprobe write` mounts /dev/disk0p2 on /fw for writing and puts on
- * it a 64 KiB file of a pattern, a long-named file, a directory with a
- * file inside, a renamed file, a removed file, and a file that is fsynced,
- * has an inotify watch follow a file through a rename (`watch_follows`), and
- * unmounts cleanly. `fatwriteprobe readback`, on the next boot,
- * mounts the volume and requires every byte and name; the host reads the
- * same volume with mtools and the check. `fatwriteprobe crash` rewrites
- * two hundred files until the machine is killed, and says so once the first
- * is written, which is where the case kills it; `fatwriteprobe repair` mounts
- * what that left, which runs the check, and counts what survived. A second
- * argument names the type to mount in place of `vfat`, as the exfat suite
- * runs the same modes with `exfat`. `fatwriteprobe write-readback` is `write`
- * and then `readback`, with an unmount and a new mount in place of the
- * reboot, for a run that cannot boot again.
+ * `fatwriteprobe write` mounts /dev/disk0p2 on /fw for writing and puts on it a
+ * 64 KiB file of a pattern, a long-named file, a directory with a file inside,
+ * a renamed file, a removed file, and a file that is fsynced, has an inotify
+ * watch follow a file through a rename and its removal while it is open
+ * (`watch_follows`), and unmounts cleanly. `fatwriteprobe readback`, on the
+ * next boot, mounts the volume and requires every byte and name; the host reads
+ * the same volume with mtools and the check. `fatwriteprobe crash` rewrites two
+ * hundred files until the machine is killed, and says so once the first is
+ * written, which is where the case kills it; `fatwriteprobe repair` mounts what
+ * that left, which runs the check, and counts what survived. A second argument
+ * names the type to mount in place of `vfat`, as the exfat suite runs the same
+ * modes with `exfat`. `fatwriteprobe write-readback` is `write` and then
+ * `readback`, with an unmount and a new mount in place of the reboot, for a run
+ * that cannot boot again.
  *
  * The mount directory is fw in the working directory, which is `/` on the
  * test image. A native run gives the volume as a loop device
@@ -66,9 +66,11 @@
 #define SYS_INOTIFY_INIT1     332
 #endif
 
-#define IN_MODIFY      0x002
-#define IN_DELETE_SELF 0x400
-#define IN_NONBLOCK    04000
+#define IN_MODIFY        0x002
+#define IN_CLOSE_NOWRITE 0x010
+#define IN_DELETE_SELF   0x400
+#define IN_NONBLOCK      04000
+#define IN_ISDIR         0x40000000
 
 /* The words of an event of a file, which no name follows, and which of them is
  * the mask. */
@@ -213,9 +215,12 @@ static unsigned events(int in)
 
 /** Require that a watch of a file hears of that file alone once a rename has
  * given its directory entry to the next file, whose number is then the one that
- * the first file had, and that its removal ends it. Both files are removed. */
+ * the first file had, and that it ends when the file, removed while it is open,
+ * is closed; and that a directory which was open before any watch is told of to
+ * the directory it is in. Both files are removed. */
 static void watch_follows(void)
 {
+    int dir = syscall3(SYS_OPEN, (long)FW "/Sub Dir", O_RDONLY, 0);
     int in = syscall1(SYS_INOTIFY_INIT1, IN_NONBLOCK);
     int fd;
 
@@ -235,13 +240,19 @@ static void watch_follows(void)
     if (syscall3(SYS_WRITE, fd, (long)"x", 1) != 1 || events(in) != IN_MODIFY) {
         fail("a watch not told of a write to its file after a rename");
     }
-    syscall1(SYS_CLOSE, fd);
     if (syscall1(SYS_UNLINK, (long)FW "/watched.txt") != 0 || events(in) != 0) {
         fail("a watch told of the removal of another file");
     }
-    if (syscall1(SYS_UNLINK, (long)FW "/Sub Dir/moved.txt") != 0 ||
-        !(events(in) & IN_DELETE_SELF)) {
-        fail("a watch not told of its file's removal");
+    if (syscall1(SYS_UNLINK, (long)FW "/Sub Dir/moved.txt") != 0 || events(in) != 0) {
+        fail("a watch ended by the removal of a file that is open");
+    }
+    syscall1(SYS_CLOSE, fd);
+    if (!(events(in) & IN_DELETE_SELF)) {
+        fail("a watch not told of the end of its file at the close");
+    }
+    if (dir < 0 || syscall3(SYS_INOTIFY_ADD_WATCH, in, (long)FW, IN_CLOSE_NOWRITE) < 0 ||
+        syscall1(SYS_CLOSE, dir) != 0 || events(in) != (IN_CLOSE_NOWRITE | IN_ISDIR)) {
+        fail("a watch not told of a directory that was open before it");
     }
     syscall1(SYS_CLOSE, in);
 }

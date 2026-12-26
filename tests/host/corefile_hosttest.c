@@ -638,7 +638,7 @@ int vfs_served(const struct vfs_mount *mnt)
 }
 
 /** No name cache has the core file. */
-int vfs_dir_name(struct vfs_mount *mnt, const void *node, struct vfs_name **out)
+int vfs_dir_name(struct vfs_mount *mnt, void *node, struct vfs_name **out)
 {
     (void)mnt;
     (void)node;

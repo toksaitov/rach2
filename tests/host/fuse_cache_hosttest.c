@@ -9,6 +9,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/rcu_none.c tests/host/compat/kirq_none.c
+ * host-deps: tests/host/compat/inotify_count.c
  *
  * The daemon is a model behind `fuse_call`, `fuse_submit` and `fuse_finish`:
  * one file's bytes, and the entry the next LOOKUP answers with. A READ's
@@ -59,6 +60,9 @@ extern int dprintf(int fd, const char *format, ...);
 extern int posix_memalign(void **p, unsigned long align, unsigned long size);
 extern void free(void *p);
 extern long kheap_host_blocks; /* the blocks of the heap in use */
+extern int host_watched;       /* the counts of compat/inotify_count.c */
+extern unsigned int host_watch_ends;
+extern uint64_t host_watch_ended;
 
 #define CHECK(c, detail)                                           \
     do {                                                           \
@@ -1538,6 +1542,29 @@ static void replaced_directory(void)
     CHECK(root->refs == before && !fuse_node_find(&fs, DIR_ID), "and it goes with its last hold");
 }
 
+/** The watches of a file end with its last hold once its last name is removed,
+ * though the name was not kept: at the close, not at the UNLINK, and not when a
+ * second name is left. */
+static void watches_end(void)
+{
+    host_watched = 1;
+    host_watch_ends = 0;
+    begin(0);
+    serve_entry(FILE_ID, 0);
+    CHECK(fuse_unlink(&mnt, root, "f") == 0 && host_watch_ends == 0, "the watches of an open file");
+    fuse_wb_release(&writer);
+    fuse_put(&mnt, file);
+    CHECK(host_watch_ends == 1 && host_watch_ended == entry.attr.ino, "end at its close");
+    links = 2;
+    begin(0);
+    CHECK(fuse_unlink(&mnt, root, "f") == 0, "the removal of one name of two");
+    fuse_wb_release(&writer);
+    fuse_put(&mnt, file);
+    CHECK(host_watch_ends == 1, "ends none");
+    links = 1;
+    host_watched = 0;
+}
+
 /** Another thread closes the file, whose bytes the daemon takes only then. */
 static void close_file(void)
 {
@@ -1813,6 +1840,7 @@ int main(void)
     refused_write_back();
     refused_then_expired();
     refused_with_no_name();
+    watches_end();
     one_name_left();
     refused_then_replaced();
     replaced_in_use();

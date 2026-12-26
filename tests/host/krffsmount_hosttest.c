@@ -2,9 +2,10 @@
  * krffsmount_hosttest.c: the mounted KRFFS volume, rach2/sys/fs/krffsmount.c
  * over rach2/sys/fs/krffs.c, with the descriptor table of fd.c: the one record
  * of a node somebody holds, a read beside moves of its file, a directory
- * removed under a walk, O_PATH pins, writeback errors, the order of the clean
- * flag, and the error a failed creation returns, a directory whose identifier
- * another directory has among them, and an fsync that writes one file.
+ * removed under a walk, O_PATH pins, the end of a removed file's watches,
+ * writeback errors, the order of the clean flag, and the error a failed
+ * creation returns, a directory whose identifier another directory has among
+ * them, and an fsync that writes one file.
  *
  * host-deps: tests/host/compat/tick_none.c
  * host-deps: tests/host/compat/fown_none.c
@@ -68,6 +69,10 @@ static int block_writes;
 static void (*flush_hook)(void);
 static struct krffs_inode *close_at_unlink;
 static uint64_t original; /* where the moved or removed file was at first */
+/* The number of the file a row watches, or 0, and how often the watch took
+   another, heard of a change of the file's links, and ended. */
+static uint64_t watch_on;
+static int watch_moves, watch_links, watch_ends;
 static char payload[8192];
 struct percpu cpu_table[NR_CPUS];
 process_t *proc_list;
@@ -870,6 +875,46 @@ static void pinned(void)
     fd_free(&table, fd);
     check(records_gone(), "last pin frees the record");
     check(create("again") == at, "last pin frees the unlinked node");
+    teardown();
+}
+
+/** Watch the file at `at`, from no event on. */
+static void watch(uint64_t at)
+{
+    watch_on = at + 1;
+    watch_moves = watch_links = watch_ends = 0;
+}
+
+/**
+ * The watches of a file follow it to the place that a write moves it to, which
+ * is its number, and end once its name is gone: at the removal of a file nobody
+ * has, which first tells of its links, and at the close of one that is open,
+ * though its old name is another file's by then.
+ */
+static void watches_end(void)
+{
+    void *handle;
+    int fd;
+
+    setup();
+    watch(create("closed"));
+    check(unlink_name("closed") == 0 && watch_links == 1 && watch_ends == 1,
+          "the watches of a closed file end at its removal");
+
+    fd = open_new("open");
+    handle = fd_slot(&table, fd)->ofd->fhandle;
+    watch(place_of(handle));
+    create("behind");
+    check(kv_write(&mount, handle, payload, 4096, 0) == 4096 && watch_moves > 0 &&
+              watch_on == place_of(handle) + 1,
+          "the watches of a file follow it to its new place");
+    check(unlink_name("open") == 0 && watch_links == 0 && watch_ends == 0,
+          "and stay with it when it is removed while it is open");
+    create("open");
+    check(watch_ends == 0, "beside a new file of its name");
+    fd_free(&table, fd);
+    check(watch_ends == 1, "until it is closed");
+    watch_on = 0;
     teardown();
 }
 
@@ -1887,11 +1932,36 @@ void inotify_desc(struct open_file *ofd, uint32_t mask)
     (void)mask;
 }
 
-/** No row's file system is watched. */
+/** Whether the row has a watch. */
 int inotify_mount_watched(const struct vfs_mount *mnt)
 {
     (void)mnt;
-    return 0;
+    return watch_on != 0;
+}
+
+/** The file of the watch hears of a change of its links. */
+void inotify_file(struct vfs_mount *mnt, uint64_t ino, uint32_t mask)
+{
+    (void)mnt;
+    watch_links += ino == watch_on && mask == IN_ATTRIB;
+}
+
+/** The watch follows its file to another number. */
+void inotify_renumber(struct vfs_mount *mnt, uint64_t was, uint64_t now, int swap)
+{
+    (void)mnt;
+    (void)swap;
+    if (watch_on && watch_on == was) {
+        watch_on = now;
+        watch_moves++;
+    }
+}
+
+/** The watch ends with its file. */
+void inotify_gone(struct vfs_mount *mnt, uint64_t ino)
+{
+    (void)mnt;
+    watch_ends += ino == watch_on;
 }
 
 /** No row's description has an event a watch wants. */
@@ -2268,14 +2338,14 @@ static void volume_failure_rows(void)
 
 /**
  * Run every row: relocation by a write and by a truncate, a directory read, a
- * listing beside removals, a directory removed under a walk, an O_PATH pin, a
- * failed relocation of each kind, the unmount's order of writes, a failed clean
- * flush, the errors of a creation, an owner across a block, a taken identifier,
- * a working directory, the refusals of unlink, rename and rmdir, the group of a
- * node made in a set-group-ID directory, and an fsync that writes one file,
- * across a move, with the link a shrink leaves after its tag is lost, and after
- * a failed write, and the dirty flag an owed check of names keeps. Returns 1
- * when a row failed, else 0.
+ * listing beside removals, a directory removed under a walk, an O_PATH pin, the
+ * end of a removed file's watches, a failed relocation of each kind, the
+ * unmount's order of writes, a failed clean flush, the errors of a creation, an
+ * owner across a block, a taken identifier, a working directory, the refusals
+ * of unlink, rename and rmdir, the group of a node made in a set-group-ID
+ * directory, and an fsync that writes one file, across a move, with the link a
+ * shrink leaves after its tag is lost, and after a failed write, and the dirty
+ * flag an owed check of names keeps. Returns 1 when a row failed, else 0.
  */
 int main(int argc, char **argv)
 {
@@ -2305,6 +2375,7 @@ int main(int argc, char **argv)
     listing_after_removal();
     removed_under_walk();
     pinned();
+    watches_end();
     failed_relocation(0);
     failed_relocation(1);
     durability();

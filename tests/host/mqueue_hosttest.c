@@ -8,6 +8,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/tick.c tests/host/compat/kheap_host.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/kirq_none.c
+ * host-deps: tests/host/compat/inotify_count.c
  * host-deps: tests/host/compat/rcu_none.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  * host-cflags: -DTICK_HZ=1000
@@ -32,6 +33,8 @@
 #include "fs_caps_first.h"
 
 extern int printf(const char *format, ...);
+extern unsigned int host_watch_ends; /* the counts of compat/inotify_count.c */
+extern uint64_t host_watch_ended;
 
 static struct cred self_cred;
 static process_t self = {.cred = &self_cred};
@@ -879,9 +882,11 @@ static void namespace_rows(void)
     CHECK(sys_mq_unlink(&args) == -EPERM, "sticky removal by a third user");
     st.uid = self_cred.euid;
     mqfs_setattr(m, m->root, VFS_SET_UID, &st);
+    CHECK(host_watch_ends == 0, "a refused unlink ends no watch");
     CHECK(sys_mq_unlink(&args) == 0, "the sticky directory owner can unlink");
     CHECK(mqfs_getattr(m, file.node, &st) == 0 && st.nlink == 0 && st.size == 80,
           "unlinked descriptor retains its inode and its initial size");
+    CHECK(host_watch_ends == 1 && host_watch_ended == st.ino, "and its watches end");
     st.mode = 0640;
     mqfs_setattr(m, file.node, VFS_SET_MODE, &st);
     CHECK(mqfs_truncate(m, file.node, 7, 1) == 0 &&

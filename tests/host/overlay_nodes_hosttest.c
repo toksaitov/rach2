@@ -1,11 +1,13 @@
 /**
  * overlay_nodes_hosttest.c: the table of the overlay's nodes,
- * rach2/sys/fs/overlay/nodes.c, while a rename moves a directory.
+ * rach2/sys/fs/overlay/nodes.c, while a rename moves a directory, and the end
+ * of a removed file's watches.
  *
  * host-deps: rach2/sys/fs/overlay/nodes.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/rcu_none.c tests/host/compat/kirq_none.c
+ * host-deps: tests/host/compat/inotify_count.c
  *
  * A walk that must stay below a directory climbs a `..` by the node's parent,
  * and learns from the walk sequence whether that parent is a new one. So the
@@ -23,6 +25,9 @@
 extern int dprintf(int fd, const char *format, ...);
 extern int host_spin_held;     /* the spinlocks held now */
 extern long kheap_host_blocks; /* the blocks of the heap in use */
+extern int host_watched;       /* the counts of compat/inotify_count.c */
+extern unsigned int host_watch_ends;
+extern uint64_t host_watch_ended;
 
 #define CHECK(c, detail)                                              \
     do {                                                              \
@@ -138,8 +143,44 @@ static int is_at(struct ovl_node *n, struct ovl_node *parent, const char *name)
     return right;
 }
 
-/** Rename a directory within its parent and then to another, and check that
- * nothing is left. */
+/** The attributes of a node here: its address for its number. */
+static int numbered(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
+{
+    (void)mnt;
+    k_memset(st, 0, sizeof(*st));
+    st->ino = (uint64_t)(uintptr_t)node;
+    return 0;
+}
+
+/** The watches of a file end with the last hold of its node once its last name
+ * was removed, and not when another name is left. */
+static void watches_end(void)
+{
+    static struct vfs_ops ops;
+    static struct vfs_type type;
+    static struct vfs_mount mnt;
+    struct ovl_node *n = directory(root, "last");
+    uint64_t ino = (uint64_t)(uintptr_t)n;
+
+    ops.getattr = numbered;
+    type.ops = &ops;
+    mnt.type = &type;
+    host_watched = 1;
+    ovl_hold(&mnt, n);
+    ovl_forget(n, 1);
+    ovl_put(&mnt, n);
+    CHECK(host_watch_ends == 0, "a removed file that is held keeps its watches");
+    ovl_put(&mnt, n);
+    CHECK(host_watch_ends == 1 && host_watch_ended == ino, "which end with its last hold");
+    n = directory(root, "one of two");
+    ovl_forget(n, 0);
+    ovl_put(&mnt, n);
+    CHECK(host_watch_ends == 1, "and stay with a file that has another name");
+    host_watched = 0;
+}
+
+/** Rename a directory within its parent and then to another, end a removed
+ * file's watches, and check that nothing is left. */
 int main(void)
 {
     long blocks = kheap_host_blocks;
@@ -157,6 +198,7 @@ int main(void)
     CHECK(told_right, "under the table's lock, with the old name gone");
     CHECK(is_at(sub, to, "sub") && !ovl_node_find(from, "new"), "the directory where it went");
 
+    watches_end();
     ovl_put(NULL, sub);
     ovl_put(NULL, to);
     ovl_put(NULL, from);
