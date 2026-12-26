@@ -146,7 +146,7 @@
         },
         {
           "assertion_id": "low",
-          "checks": "The program under memory.low took at most a quarter of the major faults of the mean program in the load's group, which took some",
+          "checks": "The program under memory.low lived and took no more major faults than the mean program in the load's group, which took some: the holder takes the protected pages last, as on Linux",
           "source": "scenario"
         }
       ],
