@@ -63,6 +63,14 @@ int ext4_extent_full(struct ext2_mount *em, const struct ext2_node *n, uint32_t 
 int ext4_extent_map(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_t most,
                     int how, struct ext2_run *run);
 
+/** Make the whole unwritten extent of `n` that has block `index` a written one
+ * with zeros in it, which takes no block for the tree: for a write into it that
+ * finds none for the pieces it would make of it, as Linux's ext4 zeroes such an
+ * extent. The caller holds `n`'s lock and no handle. 1; 0 with nothing changed
+ * when the block is in no such extent, or in one that reaches past the end of
+ * the file, behind which no block is written; or -errno. */
+int ext4_extent_fill(struct ext2_mount *em, struct ext2_node *n, uint32_t index);
+
 /** `ext2_unmap` of a file with a tree, for any range. */
 int ext4_extent_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t to);
 

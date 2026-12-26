@@ -1333,6 +1333,23 @@ static int piece_refault(struct ext2_node *n, const uint8_t *src, uint32_t len)
     return rc == -EFAULT && first < len ? user_refault(n, src, first, 0) : rc;
 }
 
+/** Look for room for piece `p`, whose first block the volume has none for, with
+ * no handle open. The `first` time of a write that is what other files have
+ * ahead and what was freed since the last commit; after it, for a block that
+ * `fallocate` reserved, a tree that needs none (`ext4_extent_fill`). 0 to try
+ * the piece again, or -errno. */
+static int piece_room(const struct ext2_piece *p, int first)
+{
+    int rc;
+
+    if (first) {
+        (void)ext2_ahead_call(p->em);
+        return ext2_commit_all(p->em);
+    }
+    rc = ext4_extent_fill(p->em, p->n, (uint32_t)(p->at >> p->em->block_shift));
+    return rc == 1 ? 0 : rc == 0 ? -ENOSPC : rc;
+}
+
 /**
  * `ext2_file_write` on a volume with a journal, whose changes the batch must
  * not hold back: `count` bytes at `offset`, in pieces of EXT2_PIECE, each in a
@@ -1342,7 +1359,9 @@ static int piece_refault(struct ext2_node *n, const uint8_t *src, uint32_t len)
  * ENOSPC is met at the block that is not to be had, and the write ends short
  * there, as Linux's ext4 does; other files may have blocks ahead, and blocks
  * freed since the last commit are not given out before it, so the first time
- * those are called back, a commit is waited for and the piece tried again. The
+ * those are called back, a commit is waited for and the piece tried again. A
+ * write into blocks that `fallocate` reserved may lack one for the tree alone:
+ * then the extent they are in is filled first (`ext4_extent_fill`). The
  * blocks a file with an extent tree gets are told to the volume once their data
  * is on the disk (ext2_fresh.c). On a strict mount the bytes and the inode are
  * on the medium at the return. The bytes written, or -errno for none.
@@ -1391,11 +1410,8 @@ static int32_t write_logged(struct ext2_mount *em, struct ext2_node *n, const ui
                 break;
             }
             rc = rc == 1 ? 0 : rc;
-        } else if (got == -ENOSPC && commits++ == 0) {
-            (void)ext2_ahead_call(em);
-            rc = ext2_commit_all(em);
         } else {
-            rc = got;
+            rc = got == -ENOSPC ? piece_room(&p, commits++ == 0) : got;
         }
     }
     kfree(p.spare);

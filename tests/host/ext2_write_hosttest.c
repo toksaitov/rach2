@@ -1818,10 +1818,12 @@ static void full_rows(void)
 /** A write to free blocks that lie by themselves in many groups, whose handle
  * outgrows its first room, or ends where it gets no more. The commit after the
  * cut lets the write have them before the blocks kept for nodes, which are one
- * run. */
+ * run. On ext4, where a handle ends with the leaf of the tree that it fills,
+ * the blocks lie so far apart that there are two in a group. */
 static void wide_rows(void)
 {
     static const int large[] = {2, 4, 5};
+    uint32_t apart = (on_ext4 ? 125 : 15) * 1024, len = (on_ext4 ? 60 : 400) * 1024;
     uint8_t *made = volume_grouped(1024, 256, 10);
     int k, i, rc;
 
@@ -1831,9 +1833,9 @@ static void wide_rows(void)
         for (i = 0; rc > 0; i++) {
             struct file *f = &files[large[i % 3]];
 
-            user_fill(15 * 1024);
+            user_fill(apart);
             rc = file_write(&files[0], files[0].size, 1024);
-            rc = rc > 0 ? file_write(f, f->size, 15 * 1024) : rc;
+            rc = rc > 0 ? file_write(f, f->size, apart) : rc;
         }
         check(rc == -ENOSPC, "the volume did not fill: %d", rc);
         check(file_truncate(&files[0], 0) == 0, "the cut");
@@ -1841,9 +1843,9 @@ static void wide_rows(void)
         commit_each = 1;
         more_says = k;
         widest = 0;
-        user_fill(400 * 1024);
-        rc = file_write(&files[1], files[1].size, 400 * 1024);
-        check(rc == 400 * 1024, "the write: %d", rc);
+        user_fill(len);
+        rc = file_write(&files[1], files[1].size, len);
+        check(rc == (int)len, "the write: %d", rc);
         check(k ? widest <= EXT2_MAP_ROOM + 3 : widest > EXT2_MAP_ROOM + 3, "the widest handle: %u",
               widest);
         volume_unmount();

@@ -997,6 +997,66 @@ int ext4_extent_map(struct ext2_mount *em, struct ext2_node *n, uint32_t index, 
     return 0;
 }
 
+/* The bytes of zeros that `ext4_extent_fill` puts into the cache at once. */
+#define FILL_BYTES ((uint32_t)1 << 20)
+
+/** Zero the blocks of `n` that its extent `e` has, in the cache, with no handle
+ * open: nobody reads them there before the tree has them as written. 0, -EINTR
+ * for a killed caller, or -errno. */
+static int fill_zero(struct ext2_mount *em, struct ext2_node *n, const struct tree_extent *e)
+{
+    uint32_t most = FILL_BYTES >> em->block_shift, at = 0;
+    int rc = 0;
+
+    while (rc == 0 && at < e->count) {
+        uint32_t take = e->count - at < most ? e->count - at : most;
+
+        if (n->fenced || !ext2_admits(em) || ext2_write_killed()) {
+            return n->fenced ? -EIO : !ext2_admits(em) ? -EROFS : -EINTR;
+        }
+        rc = ext2_write_owned(em, n->ino, (e->phys + at) << em->block_shift, 0,
+                              take << em->block_shift, WRITE_KIND(READ_DATA));
+        at += take;
+        ext2_em_balance(em);
+        sched_service_point();
+    }
+    return rc;
+}
+
+int ext4_extent_fill(struct ext2_mount *em, struct ext2_node *n, uint32_t index)
+{
+    uint64_t end = (n->size + em->block_size - 1) >> em->block_shift;
+    struct tree_extent e;
+    struct tree_path path;
+    struct ext2_run run;
+    struct ext2_tx tx;
+    int rc, err;
+
+    ext2_assert_node_locked(n);
+    if (!em->journal || !ext4_has_tree(em, n) || (n->fresh && n->fresh->count > 0)) {
+        return 0;
+    }
+    rc = tree_find(em, n, index, &path);
+    e = path.here;
+    if (rc != 0 || e.count == 0 || !e.unwritten || index - e.index >= e.count ||
+        (uint64_t)e.index + e.count > end) {
+        return rc;
+    }
+    rc = fill_zero(em, n, &e);
+    rc = rc == 0 ? ext2_tx_begin(em, &tx, EXT2_MAP_ROOM + 2, 0) : rc;
+    if (rc != 0) {
+        return rc;
+    }
+    rc = ext2_tx_data(em, n, (uint64_t)e.index << em->block_shift,
+                      (uint64_t)e.count << em->block_shift);
+    rc = rc == 0 ? ext4_extent_map(em, n, e.index, e.count, EXT2_MAP_WRITTEN, &run) : rc;
+    err = n->fenced ? 0 : ext2_inode_store(em, n);
+    ext2_tx_note(em, n, 1);
+    ext2_tx_end(&tx);
+    rc = rc != 0 ? rc : err;
+    return rc != 0 ? rc : 1;
+}
+
 /* ---- the release ---- */
 
 /*
