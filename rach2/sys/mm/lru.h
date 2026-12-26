@@ -175,10 +175,16 @@ size_t lru_file_frames(void);
  * had it been active. /proc/vmstat counts both under Linux's names.
  */
 
-/* What `lru_shadow_bits` gives: a swap-backed page, and one that was in
- * the working set, on an active list, since it was last mapped. */
+/* What `lru_shadow_bits` gives: a swap-backed page; one that was in the working
+ * set, on an active list, since it was last mapped; and a file page that a scan
+ * came to in its turn and could not take, for its file's lock or a space's was
+ * held, so that it went a turn of the inactive list later. Such a page came
+ * back early only because it went late: four readers of one mapped file larger
+ * than memory hold its lock at half of reclaim's tries, and the return of each
+ * ended the rule that takes file pages alone (`lru_file_share`) for 2 s. */
 #define LRU_SHADOW_ANON       1u
 #define LRU_SHADOW_WORKINGSET 2u
+#define LRU_SHADOW_LATE       4u
 
 /** The first word that names a page of a file for `lru_remember` and
  * `lru_refault`, from its base mount `mnt` and inode number `ino`, the same
@@ -196,7 +202,10 @@ uint32_t lru_shadow_bits(uintptr_t phys);
 void lru_freed(uintptr_t phys);
 
 /** Remember that the page named by `a` and `b` was evicted with `bits` from
- * `lru_shadow_bits`, and move the clock. Any context. */
+ * `lru_shadow_bits`, and move the clock. A page that went late
+ * (LRU_SHADOW_LATE) is remembered as of the turn it was due in, as many
+ * evictions ago as the inactive file list has pages, which a turn of it frees
+ * at the most. Any context. */
 void lru_remember(uint32_t a, uint32_t b, uint32_t bits);
 
 /** The page named by `a` and `b` is back in the frame at `phys`, read from

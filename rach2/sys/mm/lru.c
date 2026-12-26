@@ -30,7 +30,10 @@
  * joins an active list and kept until it leaves the lists; on a frame on
  * no list, that it joins an active list with its first entry, since its
  * page came back soon after an eviction (`lru_refault`), or was read twice
- * while it waited in a batch; and that a file in memory holds it, so that
+ * while it waited in a batch, and by the same bit on a frame of the inactive
+ * file list, that a scan judged it due to go and could not take it, for a lock
+ * that another thread held, so that it goes a turn of the list late
+ * (LRU_SHADOW_LATE, lru.h); and that a file in memory holds it, so that
  * it stays on its list when its last entry goes (`lru_hold`). Every change
  * is an atomic step (`state_change`), and who may make it goes by what the
  * byte says: anyone while the frame is on no list, the holder of `lru_lock`
@@ -42,6 +45,7 @@
 #define LRU_ANON       0x10u
 #define LRU_WORKINGSET 0x20u
 #define LRU_ACTIVATE   0x40u
+#define LRU_LATE       LRU_ACTIVATE /* on a list or a scan's */
 #define LRU_HELD       0x80u
 
 /* The pages a scan looks at, at the least, as Linux's SWAP_CLUSTER_MAX. */
@@ -84,7 +88,8 @@
 #define TO_INACTIVE 0
 #define TO_ACTIVE   1
 #define TO_LOCKED   2
-#define GONE        3
+#define TO_LATE     3 /* TO_INACTIVE, with LRU_LATE */
+#define GONE        4
 
 /* Each frame's neighbours on its list, by frame number, 0 for none: frame 0
  * is never a user page. */
@@ -744,21 +749,26 @@ uint32_t lru_shadow_bits(uintptr_t phys)
     uint32_t f = frame_of(phys), s = f ? state_of(f) : 0;
 
     return ((s & LRU_ANON) ? LRU_SHADOW_ANON : 0u) |
-           ((s & LRU_WORKINGSET) ? LRU_SHADOW_WORKINGSET : 0u);
+           ((s & LRU_WORKINGSET) ? LRU_SHADOW_WORKINGSET : 0u) |
+           (listed(s) && (s & LRU_LATE) ? LRU_SHADOW_LATE : 0u);
 }
 
 void lru_remember(uint32_t a, uint32_t b, uint32_t bits)
 {
     struct lru_shadow *e;
-    uint32_t key, flags;
+    uint32_t key, flags, at;
 
     if (!_shadows) {
         return;
     }
     flags = spin_lock_irqsave(&lru_lock);
+    at = _clock;
+    if (bits & LRU_SHADOW_LATE) {
+        at -= (uint32_t)_lists[LRU_INACTIVE_FILE].count;
+    }
     e = shadow_slot(a, b, &key);
     e->key = key;
-    e->value = _clock << SHADOW_CLOCK | (bits & (LRU_SHADOW_ANON | LRU_SHADOW_WORKINGSET));
+    e->value = at << SHADOW_CLOCK | (bits & (LRU_SHADOW_ANON | LRU_SHADOW_WORKINGSET));
     _clock++;
     spin_unlock_irqrestore(&lru_lock, flags);
 }
@@ -941,7 +951,8 @@ void lru_refault_run(uint32_t a, uint32_t first, uint32_t which, const uintptr_t
 
 /** Take the frame at the tail of list `l` off it for a scan, marked taken,
  * with its referenced mark in `*referenced`, which it loses: its number, or
- * 0 when the list is empty. */
+ * 0 when the list is empty. LRU_LATE stays for its eviction to read
+ * (`lru_shadow_bits`), and goes when the scan puts the frame back. */
 static uint32_t take_tail(int l, int *referenced)
 {
     uint32_t flags = spin_lock_irqsave(&lru_lock);
@@ -951,7 +962,8 @@ static uint32_t take_tail(int l, int *referenced)
         unlink(f, l);
         do {
             s = state_of(f);
-        } while (!state_change(f, s, LRU_TAKEN | (s & (LRU_ANON | LRU_WORKINGSET | LRU_HELD))));
+        } while (!state_change(
+            f, s, LRU_TAKEN | (s & (LRU_ANON | LRU_WORKINGSET | LRU_LATE | LRU_HELD))));
         *referenced = (s & LRU_REFERENCED) != 0;
     }
     spin_unlock_irqrestore(&lru_lock, flags);
@@ -960,12 +972,12 @@ static uint32_t take_tail(int l, int *referenced)
 
 /**
  * Put frame `f`, which `take_tail` took, where `to` says, on the list of its
- * kind, which may have become anonymous meanwhile (`lru_make_anon`), with
- * the referenced mark when `referenced`; nothing when its last entry went
- * meanwhile (`lru_del_run`), and a frame since mapped again is on a list or
- * in a batch already. A frame that is GONE but was mapped again before the
- * unmap that emptied its chain had the lock is still the scan's, and joins
- * its inactive list.
+ * kind, which may have become anonymous meanwhile (`lru_make_anon`), with the
+ * referenced mark when `referenced` and LRU_LATE when `to` is TO_LATE; nothing
+ * when its last entry went meanwhile (`lru_del_run`), and a frame since mapped
+ * again is on a list or in a batch already. A frame that is GONE but was mapped
+ * again before the unmap that emptied its chain had the lock is still the
+ * scan's, and joins its inactive list.
  */
 static void put_back(uint32_t f, int to, int referenced)
 {
@@ -982,9 +994,10 @@ static void put_back(uint32_t f, int to, int referenced)
             return;
         }
         l = to == TO_LOCKED ? LRU_UNEVICTABLE : list_for((s & LRU_ANON) != 0, to == TO_ACTIVE);
-        s_new = to == GONE ? 0
-                           : (s & (LRU_ANON | LRU_WORKINGSET | LRU_HELD)) | (uint32_t)(l + 1) |
-                                 (referenced ? LRU_REFERENCED : 0u);
+        s_new = to == GONE
+                    ? 0
+                    : (s & (LRU_ANON | LRU_WORKINGSET | LRU_HELD)) | (uint32_t)(l + 1) |
+                          (referenced ? LRU_REFERENCED : 0u) | (to == TO_LATE ? LRU_LATE : 0u);
     } while (!state_change(f, s, s_new));
     if (to != GONE) {
         link_head(f, l, ~0u);
@@ -1194,32 +1207,31 @@ static int pass_ends(int anon, int rc)
 }
 
 /**
- * Judge up to `nr` pages from the tail of the inactive list of the kind
- * `anon`, looking at no more than `room`, reclaiming those no entry reached
- * since the last look, until `want` frames have come back, as Linux's
- * shrink_inactive_list with folio_check_references: returns the frames
- * freed and adds the pages looked at to `*seen`. A page reclaim passes
- * over, within memory.low or outside the group a reclaim is for, goes round
- * the list again with its accessed bits unread (`mem_frame_protected`), as
- * Linux leaves such a group's lists alone, and counts against `room`
- * alone, so that a batch reaches the pages past such pages; it adds them to
- * `c->passed`. Reclaim for a group keeps the group's referenced pages on the
- * inactive list, as their group's own lists in Linux would be short of
- * inactive pages and give up active ones. Each page taken counts against
- * what the list may still give the call `c`. The unmaps of the pages
- * it tries wait in the call's batch, which is flushed every LRU_GIVE_WAY
- * pages, sooner when it has no room for the next, and at the end; with
- * `c->give_way` other threads may run at each flush, and once LRU_BATCH pages
- * were looked at since the last, tried or not (`scan_break`), as Linux's
- * shrink_folio_list reschedules at each folio. Each page is back on a list
- * by then. The frames freed count those the flush gives
- * back: a frame of the swap cache is settled only then. An anonymous page
- * kept for want of a slot ends the pass once no slot is free (`pass_ends`),
- * since every page after it would have its entries read only to be kept
- * too. The scan's
- * cost is the pages it sent to swap and the pages it judged less the frames
- * freed (`lru_note_cost`), as Linux's shrink_inactive_list notes
- * nr_pageout and nr_scanned less nr_reclaimed.
+ * Judge up to `nr` pages from the tail of the inactive list of the kind `anon`,
+ * looking at no more than `room`, reclaiming those no entry reached since the
+ * last look, until `want` frames have come back, as Linux's
+ * shrink_inactive_list with folio_check_references: returns the frames freed
+ * and adds the pages looked at to `*seen`. A page reclaim passes over, within
+ * memory.low or outside the group a reclaim is for, goes round the list again
+ * with its accessed bits unread (`mem_frame_protected`), as Linux leaves such a
+ * group's lists alone, and counts against `room` alone, so that a batch reaches
+ * the pages past such pages; it adds them to `c->passed`. Reclaim for a group
+ * keeps the group's referenced pages on the inactive list, as their group's own
+ * lists in Linux would be short of inactive pages and give up active ones. Each
+ * page taken counts against what the list may still give the call `c`. A file
+ * page that is due and cannot be taken, for a lock that another thread holds,
+ * goes round once more, marked LRU_LATE. The unmaps of the pages it tries wait
+ * in the call's batch, which is flushed every LRU_GIVE_WAY pages, sooner when
+ * it has no room for the next, and at the end; with `c->give_way` other threads
+ * may run at each flush, and once LRU_BATCH pages were looked at since the
+ * last, tried or not (`scan_break`), as Linux's shrink_folio_list reschedules
+ * at each folio. Each page is back on a list by then. The frames freed count
+ * those the flush gives back: a frame of the swap cache is settled only then.
+ * An anonymous page kept for want of a slot ends the pass once no slot is free
+ * (`pass_ends`), since every page after it would have its entries read only to
+ * be kept too. The scan's cost is the pages it sent to swap and the pages it
+ * judged less the frames freed (`lru_note_cost`), as Linux's
+ * shrink_inactive_list notes nr_pageout and nr_scanned less nr_reclaimed.
  */
 static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t want, uint32_t *seen,
                                 struct shrink_call *c)
@@ -1276,7 +1288,7 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t w
             activated++;
             break;
         default:
-            to = TO_INACTIVE;
+            to = anon ? TO_INACTIVE : TO_LATE;
             break;
         }
         put_back(f, to, 0);
