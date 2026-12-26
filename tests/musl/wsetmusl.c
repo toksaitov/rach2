@@ -21,7 +21,8 @@
  *   page of the large file with write(2) every 1024 pages, half the file
  *   ahead of the reader, and stores into a page of the small mapping at
  *   each of its turns. Every page read holds its pattern. The first pass
- *   counts no refault; each later one counts refaults of the large file,
+ *   may count refaults, as Linux does, since writing the file pushed out the
+ *   pages it wrote first; the later ones count refaults of the large file,
  *   none of them near enough to join an active list; the small file stays
  *   resident (mincore) and touched alone refaults nothing; the large one
  *   is not resident whole.
@@ -305,9 +306,6 @@ static void check_passes(void)
         printf("wsetmusl: pass %u: refaults +%ld, activated +%ld, pgsteal_file %ld\n", round,
                refaults[round] - refaults[round - 1], activates[round] - activates[round - 1],
                vmstat("pgsteal_file"));
-    }
-    if (refaults[1] - refaults[0] > (long)(big_pages / 64)) {
-        miss("the first pass counted refaults");
     }
     if (refaults[PASSES] - refaults[1] < (long)(big_pages / 4)) {
         miss("the later passes counted too few refaults of the large file");
