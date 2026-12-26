@@ -234,6 +234,21 @@ On the head that also asks the buffer cache for its part alone ([The design](#th
 
 **A trap for the test.** `stallkillmusl` judged the kill by the time since the first page read back, which says nothing of the rule. At 5000 requests a second a unit stands about the limit on both kernels, and whether it is ended is chance. The test now reads its unit's own figure and wants the end 17 to 25 s after that reached 50%, on a disk of 2000 requests a second, where Linux's unit passes the limit too.
 
+A copy of the old test, kept in the script that runs these guests, brought the question back as #7213: its thrasher was ended 41 to 50 s into the stall, or not at all with 4 processors. The kernel was not the cause. f4ae89a638, on which that copy had passed some hours before, now failed it as bc02acd83b did, each pair of guests started at the same moment:
+
+| Disk of 5000 requests a second, 4 threads, x86_64 | f4ae89a638 | bc02acd83b | Linux 6.18.67 |
+|---|---|---|---|
+| the old test, 2 processors, ended after the first page read back | 43.5, 49.5 s | 43.1, 49.7 s | |
+| the old test, 4 processors | 60.1 s | not in 119.5 s | |
+| a unit's mean `full` from 30 to 45 s, 4 processors, three pairs, then Linux twice | 42, 42, 43% | 41, 42, 42% | 38, 39% |
+| the same from 35 to 50 s, some minutes before, one run each | ended at 60% | 47% | 56% |
+| pages the program touched a second in the runs that were not ended, 4 processors | 16,100 to 19,400 | 16,300 to 20,300 | 9,000 to 16,000 |
+
+* The rule did what it says in every run that ended the thrasher: 20 s after the figure had reached 50%. What varied is how long the figure took to get there, 23 to 30 s with 2 processors. A page read back is a stall only once it has been active before, so the figure begins near 0.
+* At 41 to 47% the program goes on: it gets 3,400 to 4,300 pages a second from swap, most of what the disk gives. By its figure `systemd-oomd` would have spared Linux's program in the two later runs and ended it in the first, which stood over 50% for 33 s.
+* Two guests of one moment were mostly within a point of each other, and the same guest some minutes apart differed by 5 to 18, Linux's by 17. So it is the host that moves the figure. In which direction a load moves it was not found.
+* The new test passes on both kernels, but on f4ae89a638 with 4 processors its unit stood at 45 to 48% for 40 s before it passed the limit, and little of the wait was left. The test now says so when the wait ends before the rule was tried, in place of "no victim".
+
 ## What ran
 
 On the testing PC, on 2026-12-26, in guests with everything in memory. Each row is one run unless it says more.
@@ -247,6 +262,7 @@ On the testing PC, on 2026-12-26, in guests with everything in memory. Each row 
 | `mapbigmusl`, two writers beside the reader, both architectures | 9b71031426 | pass, no page lost or old, `e2fsck` clean |
 | six loads of a runaway, both architectures, 1 and 4 processors | 9b71031426 | each ended, and only it, in 0.5 to 5.7 s |
 | `stallkillmusl` whole, both architectures | 4e38a9e163 | pass, ended 21 and 22 s after the limit |
+| the same with 2 and 4 processors | bc02acd83b with #7213's test | pass, ended 20.6 to 21.1 s after the limit |
 | `psimusl` whole, both architectures | 42f2bab4ae | pass; its last row had failed since before this work |
 | the kernel that checks the order of locks: the thrasher on the slow disk, and a runaway with swap, both architectures | 44e44e1c70 | on, no report |
 | the LENOVO's settings with one, four and eight readers, in a group and in the root group; 32 MB of swap beside programs that fit | f4ae89a638 | nothing ended in 14 guests |
@@ -258,6 +274,7 @@ On the testing PC, on 2026-12-26, in guests with everything in memory. Each row 
 | the same with the third repair | df818a7ce6 | 4 of 4, after 14 to 21 s |
 | the suite's two cases again, both architectures, with KVM | df818a7ce6 | pass, ended after 7 to 9 s |
 | the same with the buffer cache asked for its part alone | 5bb6e3f06e with the third repair | pass, ended after 7 to 19 s |
+| #7171's ten guests of readers, `mapbigmusl` and `wsetmusl`; the LENOVO's settings; 32 MB of swap beside programs that fit | bc02acd83b | nothing ended in 18 guests |
 | the nine host tests that build the cache of buffers, reclaim or `/proc`; four broken copies of `bcache.c` | df818a7ce6 | pass; each copy fails a row |
 
 44e44e1c70 is 4e38a9e163 rebased onto the milestone's branch, on `later/fault-unlocked-2`. f4ae89a638 adds #7196's repairs of reclaim, and cd550cbec2, on `later/fault-unlocked-3`, is all of it on the milestone's branch with the two repairs above. df818a7ce6 is 96f860f2e8 before its rebase.
