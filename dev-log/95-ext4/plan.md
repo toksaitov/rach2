@@ -840,7 +840,7 @@ Nor did it find these twenty-seven, which were repaired on 26 December:
 | With `vm.overcommit_memory` at 2, a program that stored into a mapped file in memory stood without end once the limit was reached | It gets `SIGBUS`, as on Linux | `4ad61e7dca` |
 | For want of memory a new name in `/dev/shm`, or in another file system in memory, could be refused as on a full disk | The program is told that memory is short. A new file whose own record finds no room is still refused as on a full disk, as on Linux | `184b6e1350` |
 
-Nor did it find these nine, which were repaired by 27 December:
+Nor did it find these eleven, which were repaired by 27 December:
 
 | What could go wrong | What holds now | Commits |
 |---|---|---|
@@ -853,6 +853,8 @@ Nor did it find these nine, which were repaired by 27 December:
 | No `inotify` watch was told when the kernel changed a value in `/sys`, but for some of a control group's | A backlight's `actual_brightness` and the files of events of a control group are told, the group's to its directory as well, as on Linux | `c743cd27a7` |
 | `pids.events.local` counted a refused `fork` at the control group that had forked | It is counted at the group whose limit refused it, as on Linux | `c743cd27a7` |
 | Any other call of a program that runs as root, such as a service's, could fail for lack of memory at a moment when no page was free, though the caches held enough, where a user's call waited: with 128 MiB, beside a full cache of files, 43 of 4608 calls on x86-64 and 222 on i686. A pipe, a pseudo-terminal or a directory opened in `/proc`, `/sys` or `/dev` could be refused to anyone as if too many files were open | The call runs again once reclaim has had a turn, for four seconds at most, and then fails, as Linux reclaims before it fails a call. Those three wait in the same way, and say that memory is short when there is none | `097277a19d`, `f54722a3f8` |
+| A request that a program submits through io_uring, a read, a write, a wait for a file or a timeout, could fail for lack of memory at a moment when no page was free, though the caches held enough: with 128 MiB, beside a full cache of files, up to 15 of 16384 requests of root and up to 71 of a user | It waits for reclaim and runs again, as a call does, and fails after four seconds with no memory for the kernel's own use | `884b46d4a3` |
+| A user's write to a file opened with `O_SYNC` whose sync found no memory for a moment was made again after its bytes were in the file, so that an append stood there twice; and an `fsync` that found none in the same moment as it learned of an earlier write the disk had lost ran again and answered that all was well | The write is not made again, and the `fsync` fails. Both say that memory is short | `3057ccd53b` |
 
 One stays as it is, since Linux does the same harm there and only a person's own command reaches it: who runs `e2fsck` on the file of an ext2 image while the image is mounted to read, and then makes that mount writable, has older blocks written over the repair. The Readme of ext2 says so since `6398e2d8e3`.
 
