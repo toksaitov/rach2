@@ -330,6 +330,13 @@ static volatile uint32_t frames_kept_until;
 static volatile uint32_t rank_second = 1;
 static uint64_t rank_read_at;
 
+/* The frames within memory.low that the rounds of all threads passed over
+ * since the free count was last at the min watermark, less LOW_GIVES for each
+ * frame those rounds gave back (`low_worn`). Under `counts_lock`, but for the
+ * first look. */
+#define LOW_GIVES 16u
+static volatile uint32_t low_passed;
+
 /* The rounds of the sources, by any thread, that met their request: each
  * starts every thread's count of short rounds again (`mem_low_state`,
  * `reclaim_batch`). Moved by an atomic step. */
@@ -963,7 +970,8 @@ static uint32_t source_ask(struct mem_shrinker *s, uint32_t want, uint32_t file,
     struct mem_low_state *low = low_state();
     uint64_t changes = s->changes ? s->changes(s) : 0;
     uint32_t freed, start, took, flags;
-    int passed = low->passed, can_write = a->can_write;
+    uint32_t passed = low->passed;
+    int can_write = a->can_write;
 
     if (source_skipped(s, changes, can_write)) {
         return 0;
@@ -991,14 +999,14 @@ static uint32_t source_ask(struct mem_shrinker *s, uint32_t want, uint32_t file,
     s->counts.written += sc.written;
     if (freed == 0) {
         s->counts.fruitless++;
-        /* The pass marks it through `low_state` (`mem_frame_protected`). */
-        if (sc.same && s->changes && !low_state()->passed) {
+        /* The pass counts them through `low_state` (`mem_frame_protected`). */
+        if (sc.same && s->changes && low_state()->passed == 0) {
             s->idle[can_write] = 1;
             s->idle_at[can_write] = changes;
         }
     }
     spin_unlock_irqrestore(&counts_lock, flags);
-    low->passed |= passed;
+    low->passed += passed;
     a->written += sc.written;
     a->scanned += sc.scanned;
     return freed;
@@ -1207,6 +1215,39 @@ static uint64_t protect_scan(uint32_t scan)
     return 2u * (filecache_pages() + lists + scan);
 }
 
+/**
+ * Count a round that passed over `passed` frames within memory.low and gave
+ * back `got`, and say whether the frames outside memory.low are worn out: with
+ * the free count under the min watermark all the while, the rounds of all
+ * threads passed over as many protected frames as two looks at every entry come
+ * to (`protect_scan`), past LOW_GIVES for each frame they gave back. A round
+ * that gives back what faults read a moment ago meets its request and starts
+ * every thread's own count again: with nothing else left outside memory.low,
+ * the programs beside a runaway lived on such frames, the runaway waited at the
+ * reserve, and the protected frames, which nothing took, counted as frames
+ * reclaim could give back, so that no process was ended. Such rounds pass over
+ * some 50 protected frames and more for each frame they get. Linux calls the
+ * pressure critical when reclaim gets fewer than one page in 20 it looks at
+ * (vmpressure_level_critical, mm/vmpressure.c).
+ */
+static int low_worn(uint32_t passed, uint32_t got, uint32_t scan)
+{
+    uint64_t need, sum, paid = (uint64_t)got * LOW_GIVES;
+    int over = frame_free_count() >= wmark_min;
+    uint32_t flags;
+
+    if (passed == 0 && low_passed == 0) {
+        return 0;
+    }
+    need = protect_scan(scan);
+    flags = spin_lock_irqsave(&counts_lock);
+    sum = over ? 0 : (uint64_t)low_passed + passed;
+    sum = sum > paid ? sum - paid : 0;
+    low_passed = (uint32_t)(sum < need ? sum : need);
+    spin_unlock_irqrestore(&counts_lock, flags);
+    return sum >= need;
+}
+
 /* The counts of the inactive lists' scans at which a turn of kswapd has
  * looked at each page of the lists twice, and that of the rounds of the walk of
  * mapped files' unmapped pages as it stood (`reclaim_depth`). */
@@ -1290,6 +1331,8 @@ static int reclaim_depth_reached(const struct reclaim_depth *d)
  * reclaim makes one round a batch and, once its count is reached, takes the
  * protected frames and starts its count again, as each of Linux's
  * do_try_to_free_pages calls makes its whole pass before memcg_low_reclaim.
+ * While the frames outside memory.low are worn out (`low_worn`), it takes the
+ * protected ones after each such round, whatever its count.
  * In the stall suite's capacity case, where the caches gave a frame or two
  * a round outside memory.low, every batch after the count took protected
  * frames and fed the holder with them, 647 breaches in 20 s, until the
@@ -1307,10 +1350,13 @@ static uint32_t reclaim_batch_round(struct mem_low_state *low, uint32_t want, st
     struct swap_counts swapped;
     uint64_t need = 0;
     uint32_t got, freed;
+    int worn;
 
     for (;;) {
         low->passed = 0;
         got = sources_round(want, a);
+        /* The round counts them through `low_state` (`mem_frame_protected`). */
+        worn = low_worn(low_state()->passed, got, a->scan);
         if (got >= want) {
             (void)ref_add(&low_epoch, 1u);
             return got;
@@ -1318,8 +1364,7 @@ static uint32_t reclaim_batch_round(struct mem_low_state *low, uint32_t want, st
         if (got != 0 && a->can_write) {
             return got;
         }
-        /* The round marks it through `low_state` (`mem_frame_protected`). */
-        if (!low_state()->passed) {
+        if (low_state()->passed == 0) {
             return got;
         }
         swap_counts(&swapped);
@@ -1335,7 +1380,7 @@ static uint32_t reclaim_batch_round(struct mem_low_state *low, uint32_t want, st
         }
         low->scanned += a->scan;
         if (!a->can_write) {
-            if (low->scanned < need) {
+            if (!worn && low->scanned < need) {
                 return got;
             }
             break;
@@ -1386,7 +1431,7 @@ int mem_frame_protected(uintptr_t phys)
     }
     id = paging_frame_group(phys);
     if (id > 0 && charge_ops->protected(id)) {
-        low->passed = 1;
+        low->passed++;
         return 1;
     }
     return 0;
