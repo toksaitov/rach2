@@ -215,9 +215,11 @@ int32_t shmem_read(struct shmem *sh, void *buf, uint32_t count, uint64_t off);
  * the file's lock, so no page of `buf` is brought in: the write ends before the
  * first that is not there, with 0 when that is the first (`file_write_pieces`
  * in syscall_fs.c). The bytes written, fewer also when a page could not be had
- * or mapped part way; -ENOSPC when no page could be had, -EIO when the first
- * page could not be read from swap, and -EFBIG for a range that passes
- * SHMEM_MAX_SIZE. */
+ * or mapped part way. When that is the first, -ENOSPC when the quota has no
+ * room or the overcommit policy refuses the page, -ENOMEM when no memory could
+ * be had, for which a system call waits and runs again (`mem_call_wait`), as
+ * Linux waits in its allocator, or -EIO when the page could not be read from
+ * swap. -EFBIG for a range that passes SHMEM_MAX_SIZE. */
 int32_t shmem_write(struct shmem *sh, const void *buf, uint32_t count, uint64_t off);
 
 /**
@@ -245,12 +247,13 @@ uintptr_t shmem_map_page(struct shmem *sh, uint32_t pgoff);
 /**
  * `shmem_map_page` with the reason of a failure: 0 with `*phys` the frame
  * and a reference taken, 1 the same when the page was read from swap, which
- * a fault counts as major; -ENOSPC when the quota or the table has no room,
- * -ENOMEM when no frame could be had, -EIO when swap could not be read. With
- * `sized` a page past the size is -ENXIO, which is judged in the hold of the
- * lock that finds the page or puts it in the table, so that no page joins
- * one that a truncation has cut, as Linux's shmem_get_folio_gfp judges it
- * under the folio's lock.
+ * a fault counts as major; -ENOSPC when the quota has no room or the
+ * overcommit policy refuses the page, -EFBIG at or past SHMEM_MAX_SIZE, -ENOMEM
+ * when no frame or no room in the heap could be had, -EIO when swap could not
+ * be read. With `sized` a page past the size is -ENXIO, which is judged in the
+ * hold of the lock that finds the page or puts it in the table, so that no
+ * page joins one that a truncation has cut, as Linux's shmem_get_folio_gfp
+ * judges it under the folio's lock.
  */
 int shmem_get_page(struct shmem *sh, uint32_t pgoff, int sized, uintptr_t *phys);
 
@@ -324,10 +327,12 @@ int shmem_seek(struct shmem *sh, int hole, uint64_t from, uint64_t *at);
  * step, however long. */
 uint32_t shmem_next_leaf(struct shmem *sh, uint32_t pgoff);
 
-/** Give every page of [off, off + len) a frame, zeroed where there was none, as
- * fallocate(2) does, and leave the size as it is, giving way after every
- * SHMEM_WALK pages; 0, or -ENOSPC when a frame or the quota's room runs out, or
- * -EFBIG past SHMEM_MAX_SIZE. */
+/** Give every page of [off, off + len) that the memory has neither in a frame
+ * nor in swap a zeroed frame, as fallocate(2) does, and leave the size as it
+ * is, giving way after every SHMEM_WALK pages; 0, or the errors of
+ * `shmem_write`. The pages made before an error stay, so that a call that
+ * waited for memory and runs again goes on behind them, and it reads none that
+ * went to swap back, or it would take the frames it waited for. */
 int shmem_allocate(struct shmem *sh, uint64_t off, uint64_t len);
 
 /** Make [off, off + len) read as zeros, as a punched hole does: a page it

@@ -155,6 +155,8 @@ with no signal.
 .It Bq Er ENOSPC
 The file system has no room for the range, or a tmpfs's
 .Ql size=
+or the overcommit policy
+.Pq Xr proc 5
 none.
 .It Bq Er EBUSY
 The file backs a loop device.
@@ -169,7 +171,9 @@ A hole in a tmpfs file covers part of a page in swap, which is zeroed in
 memory, and the page cannot be read back.
 The range before that page reads as zeros already.
 .It Bq Er ENOMEM
-The same, when no frame is free to read the page back into.
+The same, when no frame is free to read the page back into; or a range of a
+tmpfs file needs more memory than could be had after a wait for it.
+The pages the call had made stay with the file.
 .It Bq Er EOPNOTSUPP
 .Fa fd
 is a block device or a file of a file system without the operation, or
@@ -178,4 +182,5 @@ is one its file system does not take.
 .El
 .Sh SEE ALSO
 .Xr ftruncate 2 ,
-.Xr write 2
+.Xr write 2 ,
+.Xr proc 5

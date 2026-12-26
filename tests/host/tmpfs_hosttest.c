@@ -1318,6 +1318,21 @@ static void allocation(void)
 extern swap_slot_t host_swap_slot;
 extern uintptr_t host_swap_frame;
 
+/** Put page `i` of `sh`, which is in a frame, in swap, as `shmem_reclaim`
+ * does: its entry names a slot in the frame's place. The frame it had. */
+static uintptr_t swapped_out(struct shmem *sh, uint32_t i)
+{
+    uintptr_t *e = slot(sh, i), phys = *e;
+
+    *e = (uintptr_t)PTE_SWAPMARK;
+    sh->held--;
+    sh->swapped++;
+    _swapped++;
+    disown(sh, phys);
+    free_frame(phys);
+    return phys;
+}
+
 /**
  * A page in swap is in memory for mincore while the swap cache has it, and
  * not in swap alone. One that cannot be read back, as every entry is here,
@@ -1325,8 +1340,7 @@ extern uintptr_t host_swap_frame;
  * smaller end, and a hole that ends inside it, fail with EIO and leave the
  * page and the size as they were, so that no growth later reads its old
  * bytes past the end. A growth and a hole that covers the page whole read
- * nothing; once the hole has taken the slot, the truncation is made. The
- * entry takes the frame's place as `shmem_reclaim` puts it there.
+ * nothing; once the hole has taken the slot, the truncation is made.
  */
 static void unreadable_tail(void)
 {
@@ -1340,13 +1354,7 @@ static void unreadable_tail(void)
     e = slot(sh, 1);
     CHECK(e != NULL && *e != 0 && !IS_SWAP(*e) && frames_in_use() == frames + 1);
     CHECK(shmem_incore(sh, 1) && !shmem_incore(sh, 0));
-    phys = *e;
-    *e = (uintptr_t)PTE_SWAPMARK;
-    sh->held--;
-    sh->swapped++;
-    _swapped++;
-    disown(sh, phys);
-    free_frame(phys);
+    phys = swapped_out(sh, 1);
     CHECK(!shmem_incore(sh, 1));
     host_swap_slot = 1;
     CHECK(!shmem_incore(sh, 1));
@@ -2037,6 +2045,86 @@ static void nodes_refused(void)
     CHECK(heap_blocks == blocks && frames_in_use() == 0);
 }
 
+/** Leave `n` frames of the pool free: the frames taken for it are put in
+ * `taken`, and their number is returned. */
+static int take_all_but(int n, uintptr_t *taken)
+{
+    int count = 0;
+
+    while ((int)frame_free_count() > n) {
+        taken[count++] = alloc_user_frame();
+    }
+    return count;
+}
+
+/** The answers of a write of a page, of `shmem_allocate` for it and of a fault
+ * on it are `err` for page 8 of `sh`, which has none, with a system call marked
+ * for a wait when `waits`. */
+static void refused_with(struct shmem *sh, int err, uint32_t waits)
+{
+    const uint64_t at = 8 * PAGE_SIZE;
+    int blocks = heap_blocks, frames = frames_in_use(), way, rc;
+    uintptr_t phys = 0;
+
+    for (way = 0; way < 3; way++) {
+        process.call_refused = 0;
+        rc = way == 0   ? shmem_write(sh, "abcdefg", 8, at)
+             : way == 1 ? shmem_allocate(sh, at, PAGE_SIZE)
+                        : shmem_get_page(sh, 8, 0, &phys);
+        CHECK(rc == err && phys == 0 && process.call_refused == waits);
+        CHECK(heap_blocks == blocks && frames_in_use() == frames);
+    }
+    process.call_refused = 0;
+}
+
+/**
+ * What a page that cannot be had answers. With no frame it is ENOMEM, and the
+ * call is marked, whoever refused the frame, so that the dispatcher waits for
+ * reclaim and runs it again; with no room in the heap it is ENOMEM too; with
+ * the quota full ENOSPC; and past the largest file EFBIG. An allocation that
+ * ran out keeps the pages it got, and the next goes on behind them and reads
+ * none that is in swap back: page 1's slot could not be read here.
+ */
+static void memory_refused(void)
+{
+    struct shmem_quota full = {1, 1, NULL};
+    uintptr_t taken[POOL], phys;
+    struct shmem sh;
+    int n;
+
+    k_memset(&sh, 0, sizeof(sh));
+    shmem_init(&sh);
+    n = take_all_but(0, taken);
+    refused_with(&sh, -ENOMEM, 1);
+    sh.quota = &full;
+    refused_with(&sh, -ENOSPC, 0);
+    sh.quota = NULL;
+    while (n) {
+        free_frame(taken[--n]);
+    }
+    heap_fails_in = 1;
+    CHECK(shmem_write(&sh, "abcdefg", 8, 0) == -ENOMEM && heap_fails_in == 0);
+    heap_fails_in = 1;
+    CHECK(shmem_allocate(&sh, 0, PAGE_SIZE) == -ENOMEM && heap_fails_in == 0);
+    CHECK(shmem_get_page(&sh, SHMEM_MAX_PAGES, 0, &phys) == -EFBIG);
+
+    n = take_all_but(3, taken);
+    CHECK(shmem_allocate(&sh, 0, 5 * PAGE_SIZE) == -ENOMEM && process.call_refused == 1);
+    CHECK(shmem_count(&sh, 0, 8) == 3 && shmem_resident(&sh, 2) != 0);
+    phys = swapped_out(&sh, 1);
+    CHECK(phys != 0 && shmem_allocate(&sh, 0, 5 * PAGE_SIZE) == -ENOMEM);
+    CHECK(shmem_resident(&sh, 3) != 0 && IS_SWAP(*slot(&sh, 1)));
+    free_frame(taken[--n]);
+    CHECK(shmem_allocate(&sh, 0, 5 * PAGE_SIZE) == 0);
+    CHECK(shmem_resident(&sh, 4) != 0 && IS_SWAP(*slot(&sh, 1)) && sh.swapped == 1);
+    while (n) {
+        free_frame(taken[--n]);
+    }
+    process.call_refused = 0;
+    shmem_free(&sh);
+    CHECK(frames_in_use() == 0);
+}
+
 /** The frames that the tables of disk files hold, as reclaim asks for them. */
 static size_t disk_frames(void)
 {
@@ -2103,6 +2191,7 @@ int main(void)
     next_frame();
     table_nodes();
     nodes_refused();
+    memory_refused();
     disk_count();
     CHECK(tmpfs_mount(&mnt, NULL, 0, "size=1m,mode=0755") == 0);
     CHECK(tmpfs_getattr(&mnt, mnt.root, &st) == 0 && st.mode == (T_IFDIR | 0755u) && st.nlink == 2);

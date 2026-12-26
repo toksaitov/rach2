@@ -611,9 +611,11 @@ struct process {
      * Only the thread itself reads or writes it. */
     uint32_t frame_turn;
     /* A frame was refused this thread at the reserve (`mem_may_take`), or
-     * none was free for its user page, since its system call's handler last
-     * began: a call that then fails with ENOMEM waits for reclaim and runs
-     * again (`mem_call_wait`). Only the thread itself reads or writes it. */
+     * none was free for its user page, or its memory group's limit refused one
+     * for a file in memory (`page_frame` in shmem.c), since its system call's
+     * handler last began: a call that then fails with ENOMEM waits for reclaim
+     * and runs again (`mem_call_wait`). Only the thread itself reads or writes
+     * it. */
     uint32_t call_refused;
     /* A device object or a file had no page for this thread's access, or a
      * page could not be read from its file or from swap, since its last page

@@ -563,9 +563,14 @@ the outgoing frame.
 .It Er ENOENT
 A loop-control command names an absent file or an unattached device.
 .It Er ENOMEM
-Resolving or opening a loop-control attachment requires unavailable memory.
+Resolving or opening a loop-control attachment requires unavailable memory,
+or no memory could be had, after a wait for it, for the first page of a write
+to a file of
+.Xr tmpfs 5 .
 .It Er ENOSPC
-A file system has insufficient space,
+A file system has insufficient space, a page of a tmpfs file is refused by
+the overcommit policy
+.Pq Xr proc 5 ,
 a raw write starts at or crosses the end of its window, a framebuffer
 write starts at the mode's end, or the descriptor refers to
 .Pa /dev/full .
@@ -616,4 +621,6 @@ A stream connection timed out.
 .Xr bootlog 4 ,
 .Xr console 4 ,
 .Xr disk 4 ,
-.Xr loop 4
+.Xr loop 4 ,
+.Xr proc 5 ,
+.Xr tmpfs 5
