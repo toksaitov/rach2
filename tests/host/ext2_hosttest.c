@@ -7470,6 +7470,47 @@ static void entry_rows(void)
 }
 
 /**
+ * A grow stopped while `resize2fs` rewrites the resize inode leaves that
+ * inode with a zeroed double-indirect block and an `i_blocks` of that block
+ * alone, so that it names none of the blocks kept after the descriptor
+ * tables. They are sound and no file may take them: the check counts them
+ * by themselves and none as lost, the volume mounts writable with the error
+ * bit set, and `e2fsck -fy` recreates the inode.
+ */
+static void resize_unnamed_row(const char *img)
+{
+    static const unsigned char zero[1024];
+    char want[96];
+    uint64_t bytes;
+    long dind, named;
+
+    /* At 1 KiB blocks a volume of 16 MiB has two groups and such blocks. */
+    bytes = build_image(img, 1024, 128, PROFILE, 16, "tree");
+    dind = debugfs_number(img, "stat <7>", "(DIND):");
+    named = debugfs_number(img, "stat <7>", "TOTAL: ") - 1;
+    if (bytes == 0 || dind <= 0 || named <= 0) {
+        check(0, "the resize inode of the volume for its row");
+        return;
+    }
+    if (!debugfs_script(img, "ssv state 0\nsif <7> blocks 2\n")) {
+        check(0, "the emptied resize inode for its row");
+        return;
+    }
+    poke(img, dind * 1024, zero, sizeof(zero));
+    use_image(img, bytes);
+    last_check[0] = 0;
+    check_log[0] = 0;
+    snprintf(want, sizeof(want), "check: %ld reserved descriptor blocks the resize inode", named);
+    check(mount_rw() == 0 && (mnt.flags & VFS_MS_RDONLY) == 0 && strstr(last_check, want) != 0,
+          "the blocks an emptied resize inode no longer names are counted as its own");
+    check(strstr(check_log, "lost blocks") == 0, "and none of them as lost");
+    check(fill_volume() == 0 && unmount_rw() == 0 && disk_state(img) == 2,
+          "and filling the volume takes none of them and leaves the error bit set");
+    check(ext2_fixture_fsck(img, "-fy", fix_path("repair.out")) == 1 && e2fsck_clean(img),
+          "e2fsck -fy recreates the inode and finds nothing else");
+}
+
+/**
  * Mount volumes whose valid bit is clear, and require the check to do
  * what each needs:
  *
@@ -8891,6 +8932,7 @@ static void dirty_rows(void)
     } else {
         check(0, "the root's block for the entry-form row");
     }
+    resize_unnamed_row(img);
     structural_alloc_row(img);
     structural_policy_row(img);
 

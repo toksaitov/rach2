@@ -126,6 +126,8 @@ struct ext2_attr {
 
 /*
  * The check's state: the first fault and its inode; the lost blocks, the
+ * blocks kept after the descriptor tables that the resize inode does not
+ * name (`unnamed`), the
  * orphans, the blocks a file names whose bits it set (`marked`), the live
  * orphan inodes whose bits it set (`iset`), the regular files whose size
  * or `i_blocks` disagrees with their pointers (`sized`), the shared
@@ -143,7 +145,7 @@ struct ext2_check {
     const char *fault;
     uint32_t fault_ino;
     int limit; /* `fault` is a limit of the check's, not of the volume */
-    uint32_t lost, orphans, marked, iset, sized, stale, attrs, fixes;
+    uint32_t lost, unnamed, orphans, marked, iset, sized, stale, attrs, fixes;
     struct ext2_fix *fix, **fix_tail;
     struct ext2_fix *given;
     uint64_t at;
@@ -1278,9 +1280,20 @@ static int check_dir(struct ext2_check *c, uint32_t ino, uint32_t parent, int de
     return check_dir_count(c, n, parent, subdirs, others, holes);
 }
 
+/** Whether block `b` is one of those kept after a descriptor table for a
+ * grow: nobody's data, and the resize inode's (`zones_make`). */
+static int check_reserved(const struct ext2_mount *em, uint32_t b)
+{
+    return !ext2_data_block_ok(em, b) && ext2_run_ok(em, EXT2_RESIZE_INO, b, 1);
+}
+
 /**
  * Compare each group's block bitmap with the marks. A used block nothing
- * marked is lost. A marked block the bitmap calls free is a fault when it
+ * marked is lost, but one kept after a descriptor table for a grow, which is
+ * counted in `c->unnamed`: no file may take it, and the resize inode that
+ * should name it is rewritten by `resize2fs` through an empty one, which a
+ * grow stopped there leaves. A marked block the bitmap calls free is a fault
+ * when it
  * holds the volume's tables (`ext2_data_block_ok`), which only a damaged
  * bitmap leaves; one a file names, which a stop leaves when its pointer
  * reached the disk before its bit, has its bit set and is counted in
@@ -1327,6 +1340,8 @@ static int check_block_bitmaps(struct ext2_check *c, int repair)
             }
             if (!used) {
                 free++;
+            } else if (!marked && repair && check_reserved(em, lo + i)) {
+                c->unnamed++;
             } else if (!marked && repair) {
                 c->lost++;
             }
@@ -1754,8 +1769,9 @@ static int check_fixes(struct ext2_check *c)
  * the error bit when it leaves anything: the blocks and the live inodes
  * whose bits it set, the regular files and directories whose size or
  * `i_blocks` disagrees with their pointers, the shared attribute blocks whose
- * count is above the inodes found naming them, then the lost blocks and
- * orphans; or that the volume is clean.
+ * count is above the inodes found naming them, the blocks kept after the
+ * descriptor tables that the resize inode does not name, then the lost blocks
+ * and orphans; or that the volume is clean.
  */
 static void check_report(struct ext2_check *c)
 {
@@ -1786,11 +1802,19 @@ static void check_report(struct ext2_check *c)
              (int)c->stale);
         c->em->state |= EXT2_ERROR_FS;
     }
+    if (c->unnamed != 0) {
+        klog(KLOG_WARN, "ext2",
+             "check: %d reserved descriptor blocks the resize inode does not name, kept for "
+             "e2fsck",
+             (int)c->unnamed);
+        c->em->state |= EXT2_ERROR_FS;
+    }
     if (c->lost != 0 || c->orphans != 0) {
         klog(KLOG_WARN, "ext2", "check: %d lost blocks, %d orphan inodes, kept for e2fsck",
              (int)c->lost, (int)c->orphans);
         c->em->state |= EXT2_ERROR_FS;
-    } else if (c->stale == 0 && c->sized == 0 && c->marked == 0 && c->fixes == 0) {
+    } else if (c->stale == 0 && c->sized == 0 && c->marked == 0 && c->fixes == 0 &&
+               c->unnamed == 0) {
         klog(KLOG_INFO, "ext2", "check: clean");
     }
 }
