@@ -94,6 +94,17 @@ static int user_refault(struct ext2_node *n, const void *addr, uint32_t len, int
     return rc;
 }
 
+/** Where the data of `n` ends for a reader: at its size, or at the largest size
+ * a file may have (`ext2_size_limit`), which a file of ext2 from another system
+ * may pass. Nothing has a place in the map behind it, where Linux ends a read
+ * too (`filemap_read`). The caller holds `n`'s lock. */
+static uint64_t data_end(const struct ext2_mount *em, const struct ext2_node *n)
+{
+    uint64_t limit = ext2_size_limit(em, n);
+
+    return n->size < limit ? n->size : limit;
+}
+
 /**
  * Where the volume has block `index` of `n`'s data, into `*out`: 0 for one that
  * reads as zeros, a hole or a block that nobody wrote yet. 0, or the errors of
@@ -210,9 +221,9 @@ static int32_t read_piece(struct ext2_mount *em, const struct ext2_node *n, uint
 }
 
 /**
- * The `read` of `vfs_ops`: up to `count` bytes at `offset`, ending at the size,
- * the batch's pending writes included and a hole, or a block nobody wrote yet,
- * read as zeros, under the
+ * The `read` of `vfs_ops`: up to `count` bytes at `offset`, ending at the size
+ * or the largest size a file may have (`data_end`), the batch's pending writes
+ * included and a hole, or a block nobody wrote yet, read as zeros, under the
  * node's lock, which a block the cache lacks on the way to the data lets go
  * (`read_fetch`); the access time does not change. A page of the buffer that is
  * not present at the copy is brought in with the lock let go (`user_refault`),
@@ -229,6 +240,7 @@ int32_t ext2_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count
     struct ext2_mount *em = ext2_em_of(mnt);
     struct ext2_node *n = handle;
     uint8_t *out = buf;
+    uint64_t end;
     uint32_t done = 0;
     int32_t rc;
     int fetches = 0, refaults = 0;
@@ -238,7 +250,7 @@ int32_t ext2_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count
     }
     ext2_node_lock(n);
     rc = n->fenced ? -EIO : 0;
-    while (rc == 0 && done < count && offset + done < n->size) {
+    while (rc == 0 && done < count && offset + done < (end = data_end(em, n))) {
         uint64_t at = offset + done;
         uint32_t take = em->block_size - ((uint32_t)at & (em->block_size - 1));
 
@@ -251,8 +263,8 @@ int32_t ext2_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count
         if (take > count - done) {
             take = count - done;
         }
-        if (take > n->size - at) {
-            take = (uint32_t)(n->size - at);
+        if (take > end - at) {
+            take = (uint32_t)(end - at);
         }
         rc = read_piece(em, n, at, out + done, take);
         if (rc == -EFAULT) {
@@ -302,20 +314,20 @@ int32_t ext2_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count
 static int frame_blocks(struct ext2_mount *em, const struct ext2_node *n, uint32_t pg,
                         uint64_t *first)
 {
-    uint32_t at = (uint32_t)(((uint64_t)pg * PAGE_SIZE) >> em->block_shift);
+    uint64_t at = ((uint64_t)pg * PAGE_SIZE) >> em->block_shift;
     uint32_t per = em->block_size < PAGE_SIZE ? (uint32_t)PAGE_SIZE >> em->block_shift : 1u;
-    uint64_t end = (n->size + em->block_size - 1) >> em->block_shift;
+    uint64_t end = (data_end(em, n) + em->block_size - 1) >> em->block_shift;
     ext2_blk_t b0 = 0, b = 0;
     uint32_t i;
     int rc;
 
     *first = 0;
     for (i = 0; i < per; i++) {
-        rc = (uint64_t)at + i < end ? data_block(em, n, at + i, &b) : 0;
+        rc = at + i < end ? data_block(em, n, (uint32_t)(at + i), &b) : 0;
         if (rc != 0) {
             return rc;
         }
-        b = (uint64_t)at + i < end ? b : 0;
+        b = at + i < end ? b : 0;
         if (i == 0) {
             b0 = b;
         } else if (b != (b0 == 0 ? 0 : b0 + i)) {
@@ -561,7 +573,7 @@ int32_t ext2_read_frames(struct vfs_mount *mnt, void *handle, uint32_t first, ui
         }
     }
     ext2_node_lock(n);
-    size = n->size;
+    size = data_end(em, n);
     pages = (uint32_t)((size + PAGE_SIZE - 1) >> 12);
     rc = n->fenced ? -EIO : 0;
     if (rc != 0 || first >= pages) {
@@ -835,11 +847,11 @@ static int truncate_logged(struct ext2_mount *em, struct ext2_node *n, uint64_t 
  * end (`ext2_tail_clear`), leaves the gap a hole, and on a strict mount puts
  * the zeroed tail a shrink may have left unsynced on the disk before the size
  * covers it. A growth past the volume's file limit is -EFBIG; a shrink is not
- * checked against it, so a file larger than the limit, which a volume may hold
- * from another system, can still be cut, as Linux's `inode_newsize_ok` checks
- * `s_maxbytes` only for growth. On a volume with a journal `truncate_logged`
- * does all but the checks. 0, -EINVAL for a file
- * that is not regular, -EFBIG, -EROFS, or -errno.
+ * checked against it, so a file larger than the limit, which a volume mounted
+ * as ext2 may hold from another system (`inode_load`), can still be cut, as
+ * Linux's `inode_newsize_ok` checks `s_maxbytes` only for growth. On a volume
+ * with a journal `truncate_logged` does all but the checks. 0, -EINVAL for a
+ * file that is not regular, -EFBIG, -EROFS, or -errno.
  */
 int ext2_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_times)
 {
@@ -1595,7 +1607,8 @@ void ext2_uncache(struct vfs_mount *mnt, void *node, uint64_t offset, uint64_t l
         return;
     }
     ext2_node_lock(n);
-    end = len > n->size || offset > n->size - len ? n->size : offset + len;
+    end = data_end(em, n);
+    end = len > end || offset > end - len ? end : offset + len;
     for (at = offset & ~(uint64_t)(em->block_size - 1u); at < end; at += em->block_size) {
         if (data_block(em, n, (uint32_t)(at >> em->block_shift), &b) != 0) {
             break;
@@ -1619,15 +1632,17 @@ uint64_t ext2_data_at(struct vfs_mount *mnt, void *node, uint64_t offset, uint64
 {
     struct ext2_mount *em = ext2_em_of(mnt);
     struct ext2_node *n = node;
-    uint64_t at = offset & ~(uint64_t)(em->block_size - 1u);
+    uint64_t at = offset & ~(uint64_t)(em->block_size - 1u), stop;
     struct ext2_run run;
 
     if ((n->mode & S_IFMT_) != S_IFREG_ || offset >= end) {
         return offset;
     }
     ext2_node_lock(n);
-    while (at < end) {
-        uint64_t left = ((end - 1) >> em->block_shift) - (at >> em->block_shift) + 1;
+    stop = ext2_size_limit(em, n);
+    stop = end < stop ? end : stop;
+    while (at < stop) {
+        uint64_t left = ((stop - 1) >> em->block_shift) - (at >> em->block_shift) + 1;
 
         if (ext2_map_find(em, n, (uint32_t)(at >> em->block_shift),
                           left < 0xFFFFFFFFu ? (uint32_t)left : 0xFFFFFFFFu, &run) != 0 ||
@@ -1637,7 +1652,7 @@ uint64_t ext2_data_at(struct vfs_mount *mnt, void *node, uint64_t offset, uint64
         at += (uint64_t)run.count << em->block_shift;
     }
     ext2_node_unlock(n);
-    return at < offset ? offset : at < end ? at : end;
+    return at < offset ? offset : at < stop ? at : end;
 }
 
 /* The walk of a file's map by `ext2_cachestat`, in the order of its blocks. A
@@ -1717,17 +1732,18 @@ void ext2_cachestat(struct vfs_mount *mnt, void *node, uint64_t first, uint64_t 
     struct ext2_node *n = node;
     struct ext2_mount *em = ext2_em_of(mnt);
     struct ext2_cache_walk walk;
-    uint64_t index, end;
+    uint64_t index, end, size;
     uint32_t i;
     int rc = 0;
 
     ext2_node_lock(n);
-    if (n->size == 0 || first > (n->size - 1u) >> 12) {
+    size = data_end(em, n);
+    if (size == 0 || first > (size - 1u) >> 12) {
         ext2_node_unlock(n);
         return;
     }
-    if (last > (n->size - 1u) >> 12) {
-        last = (n->size - 1u) >> 12;
+    if (last > (size - 1u) >> 12) {
+        last = (size - 1u) >> 12;
     }
     k_memset(&walk, 0, sizeof(walk));
     walk.em = em;
@@ -1735,8 +1751,8 @@ void ext2_cachestat(struct vfs_mount *mnt, void *node, uint64_t first, uint64_t 
     walk.perpage = 4096u / em->block_size;
     index = first * walk.perpage;
     end = (last + 1u) * walk.perpage;
-    if (end > ((n->size - 1u) >> em->block_shift) + 1u) {
-        end = ((n->size - 1u) >> em->block_shift) + 1u;
+    if (end > ((size - 1u) >> em->block_shift) + 1u) {
+        end = ((size - 1u) >> em->block_shift) + 1u;
     }
     while (index < end && (rc == 0 || rc == -EAGAIN)) {
         uint32_t most = end - index < 0xFFFFFFFFu ? (uint32_t)(end - index) : 0xFFFFFFFFu;

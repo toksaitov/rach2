@@ -1640,6 +1640,7 @@ static void damaged_mended(const struct shape *s, int inodes)
 }
 
 static uint32_t name_ino(void *dir, const char *name, uint32_t *links);
+static void debugfs_ask(uint8_t *v, const char *asks);
 
 /** A file is open on a mount to read while `e2fsck` mends its count of links.
  * A remount to write is refused, since a store of the inode in memory would put
@@ -1733,6 +1734,102 @@ static void changed_leaf(const struct shape *s)
     went(volume_unmount(), "the last unmount");
     busy_judge("read");
     free(made);
+}
+
+/** Set the size of the file "a" of the volume on the disk to `size` and mount
+ * it with `flags`. What the look-up of the file says, with its node in `*node`.
+ * */
+static int large_opened(const struct shape *s, uint64_t size, uint32_t flags, void **node)
+{
+    char asks[64];
+
+    snprintf(asks, sizeof(asks), "sif /a size %llu\n", (unsigned long long)size);
+    debugfs_ask(disk, asks);
+    records[0] = 0;
+    went(volume_mount(s->type, flags, "errors=continue"), "a mount");
+    *node = 0;
+    return OPS->lookup(&mnt, mnt.root, "a", node);
+}
+
+/** A file of the largest size its map may have opens. One of a block more is
+ * damaged on ext3 and ext4, and one of 2^63 bytes on ext2 too. On ext2 the
+ * other opens and reads nothing past the limit: its 2^32nd block has the number
+ * 0 in 32 bits, and must not give what the first has. It can be cut. */
+static void large_file(const struct shape *s)
+{
+    static uint8_t page[4096];
+    const uintptr_t frame = (uintptr_t)page;
+    uint8_t *made = volume_make(s), got[16];
+    int two = s->type == &vfs_ext2_type, rc, k;
+    uint64_t limit, wraps = (uint64_t)s->block << 32;
+    void *node, *open = 0;
+
+    row_begin(made, s->name);
+    recording = 0;
+    step = "a large file";
+    went(volume_mount(s->type, 0, ""), "the mount");
+    name_make(mnt.root, "a", 5000);
+    went(OPS->lookup(&mnt, mnt.root, "a", &node), "the look-up");
+    limit = ext2_size_limit(em, node);
+    OPS->put(&mnt, node);
+    went(volume_unmount(), "the unmount");
+    for (k = 0; k < 3; k++) {
+        uint64_t size = k == 0   ? limit
+                        : k == 1 ? (two ? wraps + 4096 : limit + (uint32_t)s->block)
+                                 : (uint64_t)1 << 63;
+        int opens = k == 0 || (k == 1 && two);
+
+        rc = large_opened(s, size, VFS_MS_RDONLY, &node);
+        check(rc == (opens ? 0 : -EIO), "a file of %llu bytes: %d", (unsigned long long)size, rc);
+        check((strstr(records, "its size is past the largest") != 0) == !opens,
+              "a file of %llu bytes: %.200s", (unsigned long long)size, records);
+        if (rc == 0) {
+            went(OPS->open(&mnt, node, 0, &open), "the open");
+            check(OPS->read(&mnt, open, got, 16, 0) == 16 && memcmp(got, bytes, 16) == 0,
+                  "the first bytes read wrong");
+            rc = OPS->read(&mnt, open, got, 16, size - 100);
+            check(rc == (k == 0 ? 16 : 0), "a read at the end of %llu bytes: %d",
+                  (unsigned long long)size, rc);
+            check(OPS->data_at(&mnt, open, wraps, wraps + 4096) == wraps + 4096,
+                  "the file has data past the largest");
+            memset(page, 1, sizeof(page));
+            rc = OPS->read_frames(&mnt, open, 1, 1, &frame, 0);
+            check(rc == 1 && memcmp(page, bytes + 4096, 5000 - 4096) == 0,
+                  "the second page into a frame: %d", rc);
+            if (wraps >> 12 <= 0xFFFFFFFFu) {
+                rc = OPS->read_frames(&mnt, open, (uint32_t)(wraps >> 12), 1, &frame, 0);
+                check(rc == 0, "a page past the largest into a frame: %d", rc);
+            }
+            OPS->release(&mnt, open);
+            OPS->put(&mnt, node);
+        }
+        went(volume_unmount(), "its unmount");
+    }
+    went(two ? large_opened(s, limit + 8192, 0, &node) : large_opened(s, limit, 0, &node),
+         "the look-up");
+    went(OPS->open(&mnt, node, 1, &open), "the open");
+    went(OPS->truncate(&mnt, open, 5000, 1), "a cut");
+    OPS->release(&mnt, open);
+    OPS->put(&mnt, node);
+    went(volume_unmount(), "the last unmount");
+    busy_judge("cut");
+    free(made);
+}
+
+/** The rows of a file as large as its map allows and larger. */
+static void large_rows(void)
+{
+    static const int four[] = {0, 1, FOUR_SUMLESS, 6};
+    static const struct shape small = {"1 KiB, no journal", 1024, 8, 0, &vfs_ext2_type, 0, 0};
+    unsigned i;
+
+    large_file(&plain[0]);
+    large_file(&small);
+    large_file(&shapes[0]);
+    large_file(&shapes[1]);
+    for (i = 0; i < sizeof(four) / sizeof(four[0]); i++) {
+        large_file(&fours[four[i]]);
+    }
 }
 
 /** The rows of a volume that somebody else changed under a mount to read, which
@@ -2582,30 +2679,22 @@ static void abort_rows(void)
     check(stops > 40, "only %d failures left a journal to replay", stops);
 }
 
-/** Set the error bit in the superblock of the volume `v`, in its place, and
- * `count` errors with a first and a last one, each at a time, an inode, a block
- * and a line of its own. The last is past 2106, so that its time has a high
- * byte, which lies apart from the rest. */
-static void debugfs_error(uint8_t *v, int count)
+/** Have debugfs do the requests `asks`, one on a line, to the volume `v` in its
+ * place. */
+static void debugfs_ask(uint8_t *v, const char *asks)
 {
-    const char *path = fix_path("marked.img"), *asks = fix_path("marks");
-    const char *argv[] = {host_tool_path("debugfs"), "-w", "-f", asks, path, 0};
+    const char *path = fix_path("marked.img"), *file = fix_path("marks");
+    const char *argv[] = {host_tool_path("debugfs"), "-w", "-f", file, path, 0};
     static char out[4096];
     uint64_t bytes;
     uint8_t *made;
-    void *f = fopen(asks, "w");
+    void *f = fopen(file, "w");
 
     if (!f) {
-        printf("ext2_journal_hosttest: %s did not open\n", asks);
+        printf("ext2_journal_hosttest: %s did not open\n", file);
         exit(1);
     }
-    snprintf(out, sizeof(out),
-             "ssv state 3\nssv error_count %d\nssv first_error_time 20011122334455\n"
-             "ssv first_error_ino 12\nssv first_error_block 3456\nssv first_error_line 78\n"
-             "ssv last_error_time 21501122334455\nssv last_error_ino 13\n"
-             "ssv last_error_block 6543\nssv last_error_line 87\n",
-             count);
-    fputs(out, f);
+    fputs(asks, f);
     fclose(f);
     image_write(path, v);
     if (host_command(argv, 0, "/dev/null", out, sizeof(out)) != 0) {
@@ -2615,6 +2704,23 @@ static void debugfs_error(uint8_t *v, int count)
     made = image_read(path, &bytes);
     memcpy(v, made, disk_bytes);
     free(made);
+}
+
+/** Set the error bit in the superblock of the volume `v`, in its place, and
+ * `count` errors with a first and a last one, each at a time, an inode, a block
+ * and a line of its own. The last is past 2106, so that its time has a high
+ * byte, which lies apart from the rest. */
+static void debugfs_error(uint8_t *v, int count)
+{
+    char asks[1024];
+
+    snprintf(asks, sizeof(asks),
+             "ssv state 3\nssv error_count %d\nssv first_error_time 20011122334455\n"
+             "ssv first_error_ino 12\nssv first_error_block 3456\nssv first_error_line 78\n"
+             "ssv last_error_time 21501122334455\nssv last_error_ino 13\n"
+             "ssv last_error_block 6543\nssv last_error_line 87\n",
+             count);
+    debugfs_ask(v, asks);
 }
 
 extern void (*rtc_hook)(void); /* called by the next `rtc_realtime` */
@@ -3614,6 +3720,7 @@ int main(int argc, char **argv)
                   {"--tail-only", tail_rows},
                   {"--busy-only", busy_rows},
                   {"--changed-only", changed_rows},
+                  {"--large-only", large_rows},
                   {"--sums-only", sums_rows},
                   {"--far-only", far_rows}};
     unsigned i, ran = 0;

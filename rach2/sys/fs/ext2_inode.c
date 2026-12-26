@@ -663,6 +663,19 @@ static int slot_read(struct ext2_mount *em, int kind, uint32_t ino, uint8_t *raw
 }
 
 /**
+ * Whether the size of the regular file `n` is damage, as Linux judges it when
+ * it loads the inode: on ext3 and ext4 one past the largest that the file's map
+ * may have (`ext2_size_limit`), and on ext2 one of 2^63 bytes or more
+ * (`__ext4_iget`, `ext2_iget`). A file between the two opens on ext2, where it
+ * reads as far as the limit and can be cut.
+ */
+static int size_wrong(const struct ext2_mount *em, const struct ext2_node *n)
+{
+    return (n->size >> 63) != 0 ||
+           (em->mnt->type != &vfs_ext2_type && n->size > ext2_size_limit(em, n));
+}
+
+/**
  * Load inode `ino` into `n`, its slot read through the getter
  * (`ext2_slot_at`), as a READ_SLOT with `report` set and a READ_QUIET
  * otherwise. The whole slot is read;
@@ -676,7 +689,8 @@ static int slot_read(struct ext2_mount *em, int kind, uint32_t ino, uint8_t *raw
  * `ext2_get_inode` and `ext2_iget` refuse them (fs/ext2/inode.c:1348, 1436,
  * 1455): a table block that cannot be read, a live inode with no links, a
  * mode and no deletion time, and an attribute block outside the data zone,
- * each logged, reported and -EIO;
+ * each logged, reported and -EIO, and so is a regular file of a size that no
+ * file has (`size_wrong`);
  * and a freed inode, one with no links and no mode or a deletion time, is
  * -ESTALE with no report, since a walk without its directory's lock may
  * meet one that was freed after it read the number, and the caller that
@@ -751,6 +765,10 @@ static int inode_load(struct ext2_mount *em, uint32_t ino, struct ext2_node *n, 
     n->fast_target = ext2_fast_link(em, n);
     if ((n->mode & S_IFMT_) == S_IFREG_) {
         n->size |= (uint64_t)ext2_le32(raw + 108) << 32;
+        if (report && size_wrong(em, n)) {
+            klog(KLOG_WARN, "ext2", "inode %d: its size is past the largest a file has", (int)ino);
+            goto damaged;
+        }
     }
     return 0;
 damaged:
