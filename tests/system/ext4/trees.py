@@ -69,7 +69,7 @@ SHAPES = {
         ("dir_index", EXT3, 4096, 256, "", True),
         ("sparse_super2", BASE.replace("resize_inode,", "").replace("super", "super2") + ",extent",
          4096, 256, "-g 1024", True),
-        ("uninit_bg", EXT3 + ",extent,uninit_bg", 4096, 256, "-g 1024", False),
+        ("uninit_bg", EXT3 + ",extent,uninit_bg", 4096, 256, "-g 1024", True),
         ("no-journal", EXT4.replace("has_journal,", "").replace("orphan_file,", ""), 4096, 256,
          "", False),
     ],

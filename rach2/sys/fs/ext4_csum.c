@@ -13,6 +13,11 @@
  * over its place on the volume. A bitmap's begins at the seed alone, and stands
  * in its group's descriptor. The bytes of the sum itself count as zeros. A
  * field with room for 16 bits has the low ones.
+ *
+ * A volume with `uninit_bg`, which mke2fs gave to ext4 until e2fsprogs 1.43,
+ * has a CRC-16 in each descriptor and no other sum: from ~0 over the UUID, the
+ * group's number and the descriptor without the sum's own bytes, as Linux's
+ * `ext4_group_desc_csum` takes it.
  */
 #define SB_CREATOR_OS          72
 #define SB_UUID                104
@@ -35,6 +40,22 @@ static uint32_t sum_zeros(uint32_t crc, uint32_t bytes)
     static const uint8_t none[4];
 
     return crc32c(crc, none, bytes);
+}
+
+/** Carry the CRC-16 `crc`, of the reflected polynomial 0xa001, over the `len`
+ * bytes at `p`, half a byte at a time, with no inversion at either end. */
+static uint16_t crc16(uint16_t crc, const uint8_t *p, uint32_t len)
+{
+    static const uint16_t half[16] = {0x0000, 0xCC01, 0xD801, 0x1400, 0xF001, 0x3C00,
+                                      0x2800, 0xE401, 0xA001, 0x6C00, 0x7800, 0xB401,
+                                      0x5000, 0x9C01, 0x8801, 0x4400};
+    uint32_t i;
+
+    for (i = 0; i < len; i++) {
+        crc = (uint16_t)(crc >> 4 ^ half[(crc ^ p[i]) & 15u]);
+        crc = (uint16_t)(crc >> 4 ^ half[(crc ^ p[i] >> 4) & 15u]);
+    }
+    return crc;
 }
 
 /** The volume's seed carried over the 32 bits of `a`. */
@@ -65,6 +86,8 @@ const char *ext4_csum_take(struct ext2_mount *em, const uint8_t *sb)
 {
     em->csum.on = (em->ro_compat & EXT2_RO_METADATA_CSUM) != 0;
     em->csum.inodes = em->csum.on && ext2_le32(sb + SB_CREATOR_OS) == 0;
+    em->csum.old = !em->csum.on && (em->ro_compat & EXT2_RO_UNINIT_BG) != 0;
+    em->csum.uuid = em->csum.old ? crc16(0xFFFFu, sb + SB_UUID, 16) : 0;
     em->csum.seed = (em->incompat & EXT2_INCOMPAT_CSUM_SEED) ? ext2_le32(sb + SB_CSUM_SEED)
                                                              : crc32c(~0u, sb + SB_UUID, 16);
     if (em->csum.on && sb[SB_CSUM_TYPE] != SB_CSUM_CRC32C) {
@@ -84,17 +107,25 @@ void ext4_super_seal(struct ext2_meta *m)
     ext4_super_sum(m->em, m->data + (1024u & (m->em->block_size - 1)));
 }
 
-/** The checksum of the descriptor `raw` of group `g`. */
+/** The checksum of the descriptor `raw` of group `g`, on a volume whose
+ * descriptors have them (`ext4_groups_summed`). */
 static uint32_t desc_sum(const struct ext2_mount *em, uint32_t g, const uint8_t *raw)
 {
-    uint32_t crc = sum_zeros(crc32c(sum_from(em, g), raw, DESC_CSUM), 2);
+    const uint8_t *rest = raw + DESC_CSUM + 2;
+    uint32_t left = em->desc_size - DESC_CSUM - 2, crc;
+    uint8_t le[4];
 
-    return crc32c(crc, raw + DESC_CSUM + 2, em->desc_size - DESC_CSUM - 2) & 0xFFFFu;
+    if (em->csum.old) {
+        LE32_PUT(le, g);
+        return crc16(crc16(crc16(em->csum.uuid, le, sizeof(le)), raw, DESC_CSUM), rest, left);
+    }
+    crc = sum_zeros(crc32c(sum_from(em, g), raw, DESC_CSUM), 2);
+    return crc32c(crc, rest, left) & 0xFFFFu;
 }
 
 int ext4_desc_sound(const struct ext2_mount *em, uint32_t g, const uint8_t *raw)
 {
-    return !em->csum.on || ext2_le16(raw + DESC_CSUM) == desc_sum(em, g, raw);
+    return !ext4_groups_summed(&em->csum) || ext2_le16(raw + DESC_CSUM) == desc_sum(em, g, raw);
 }
 
 void ext4_desc_seal(struct ext2_meta *m)
@@ -102,7 +133,7 @@ void ext4_desc_seal(struct ext2_meta *m)
     const struct ext2_mount *em = m->em;
     uint8_t *raw = m->data + ((uint32_t)ext2_gd_at(em, m->ino) & (em->block_size - 1));
 
-    if (em->csum.on) {
+    if (ext4_groups_summed(&em->csum)) {
         LE16_PUT(raw + DESC_CSUM, desc_sum(em, m->ino, raw));
     }
 }

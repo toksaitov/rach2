@@ -337,14 +337,14 @@ static int bits_first_clear(struct ext2_mount *em, ext2_blk_t bitmap_block, uint
 }
 
 /** Whether nobody has written the bitmap of group `g` that `which` names, so
- * that its block holds anything. On a volume with checksums mke2fs only marks
- * the bitmaps of a group it puts nothing in, and the first use makes them
+ * that its block holds anything. Where descriptors have checksums mke2fs only
+ * marks the bitmaps of a group it puts nothing in, and the first use makes them
  * (`bitmap_make`). */
 static int bitmap_unmade(const struct ext2_mount *em, uint32_t g, int which)
 {
     uint32_t flag = which == EXT2_BLOCK_BITMAP ? EXT2_GD_BLOCK_UNINIT : EXT2_GD_INODE_UNINIT;
 
-    return em->csum.on && (ext2_le16(ext2_gd(em, g) + EXT2_GD_FLAGS) & flag) != 0;
+    return ext4_groups_summed(&em->csum) && (ext2_le16(ext2_gd(em, g) + EXT2_GD_FLAGS) & flag) != 0;
 }
 
 /** `bits_first_clear` of the bitmap of group `g` that `which` names and nobody
@@ -863,7 +863,7 @@ static int bitmap_make(struct ext2_mount *em, uint32_t g, int which)
  * volume does not say, and all count as used, whose table mke2fs zeroed. */
 static uint32_t inodes_used(const struct ext2_mount *em, uint32_t g)
 {
-    if (!em->csum.on) {
+    if (!ext4_groups_summed(&em->csum)) {
         return em->ipg;
     }
     return bitmap_unmade(em, g, EXT2_INODE_BITMAP)

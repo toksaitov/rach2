@@ -764,12 +764,13 @@ static uint32_t checked_sectors(uint32_t at, uint32_t len)
  * of its old bytes, and the next to read it finds it damaged. The rows of
  * `meta_rules` with a seal, but for the directories, whose kind the target of a
  * symbolic link has too, and the nodes of extent trees and the orphan file,
- * which have that of the pointer blocks: nobody writes those here. */
+ * which have that of the pointer blocks: nobody writes those here. With
+ * `uninit_bg` the descriptors alone have a sum. */
 static int write_unsealed(const struct ext2_mount *em, int kind)
 {
     static const uint8_t sealed[READ_KINDS] = {0, 0, 1, 1, 1, 1, 0, 0, 1, 1};
 
-    return em->journal && em->csum.on && sealed[kind];
+    return em->journal && (em->csum.on ? sealed[kind] : em->csum.old && kind == READ_DESC);
 }
 
 /* The bytes `write_run` has yet to write: `left` from `src`, then zeros. */

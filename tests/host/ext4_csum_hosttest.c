@@ -107,6 +107,8 @@ static const struct shape shapes[] = {
     {"metadata_csum", 4096, PLAIN ",extent,metadata_csum", 512, 0, 0, 16},
     {"csum 1K", 1024, PLAIN ",extent,metadata_csum", 1024, 0, 0, 12},
     {"csum seed", 4096, PLAIN ",extent,metadata_csum,metadata_csum_seed", 512, 0, 0, 16},
+    {"uninit_bg", 4096, PLAIN ",extent,uninit_bg", 512, 0, 0, 16},
+    {"uninit_bg 1K", 1024, PLAIN ",extent,uninit_bg,64bit,flex_bg", 1024, 4, "desc-size=128", 12},
     {"orphan_file", 4096, PLAIN ",extent,metadata_csum,orphan_file", 512, 0, 0, 16},
     {"no sparse_super", 1024, "has_journal,filetype,extent,64bit", 1024, 0, 0, 12},
     {"sparse_super2", 4096, "has_journal,filetype,extent,sparse_super2", 512, 0, 0, 16},
@@ -344,7 +346,7 @@ static uint8_t *v_desc(uint8_t *v, uint32_t g, uint32_t *bytes)
 }
 
 /** The checksum of the descriptor of group `g`, as Linux's
- * `ext4_group_desc_csum` gives it with `metadata_csum`. */
+ * `ext4_group_desc_csum` gives it with `metadata_csum` or `uninit_bg`. */
 static uint32_t v_desc_sum(uint8_t *v, uint32_t g)
 {
     static const uint8_t none[2];
@@ -352,6 +354,9 @@ static uint32_t v_desc_sum(uint8_t *v, uint32_t g)
     uint8_t number[4];
     const uint8_t *gd = v_desc(v, g, &bytes);
 
+    if (!(rd32(v + SB + 100) & EXT2_RO_METADATA_CSUM)) {
+        return slow_desc_crc16(v, g, gd, bytes);
+    }
     wr32(number, g);
     crc = slow_crc(v_seed(v), number, 4);
     crc = slow_crc(crc, gd, 30);
@@ -395,14 +400,16 @@ static void wr16(uint8_t *p, uint32_t v)
  * `ino`, if not 0, right in `v`. */
 static void v_seal(uint8_t *v, uint32_t ino)
 {
-    uint32_t groups, per = rd32(v + SB + 32), g, bytes;
+    uint32_t groups, per = rd32(v + SB + 32), ro = rd32(v + SB + 100), g, bytes;
     uint8_t *slot;
 
-    if (!(rd32(v + SB + 100) & 0x400)) {
+    if (!(ro & (EXT2_RO_METADATA_CSUM | EXT2_RO_UNINIT_BG))) {
         return;
     }
-    wr32(v + SB + 1020, slow_crc(~0u, v + SB, 1020));
-    if (ino != 0) {
+    if (ro & EXT2_RO_METADATA_CSUM) {
+        wr32(v + SB + 1020, slow_crc(~0u, v + SB, 1020));
+    }
+    if (ino != 0 && (ro & EXT2_RO_METADATA_CSUM)) {
         uint32_t sum = v_inode_sum(v, ino);
 
         slot = v_slot(v, ino);
@@ -751,8 +758,11 @@ static const struct broken {
      "read and not written: verity"},
     {"read-only", "extent", IN_SB, 0, 100, 4, 3 | 0x1000, 1, READ_ONLY,
      "read and not written: read-only"},
-    {"uninit_bg", "extent", IN_SB, 0, 100, 4, 3 | 0x10, 1, READ_ONLY,
+    {"uninit_bg beside metadata_csum", "metadata_csum", IN_SB, 0, 100, 4, 3 | 0x410, 1, READ_ONLY,
      "read and not written: uninit_bg"},
+    {"uninit_bg", "extent", IN_SB, 0, 100, 4, 3 | 0x10, 1, TAKEN, ""},
+    {"uninit_bg without its sums", "extent", IN_SB, 0, 100, 4, 3 | 0x10, 0, READ_ONLY,
+     "group 0: its descriptor has a bad checksum"},
     {"bigalloc", "bigalloc", IN_SB, 0, 52, 2, 7, 1, READ_ONLY, "read and not written: bigalloc"},
     {"a read-only feature nobody has", "extent", IN_SB, 0, 100, 4, 0x80000003u, 1, READ_ONLY,
      "read and not written: "},
@@ -761,6 +771,15 @@ static const struct broken {
      "group 2: its descriptor has a bad checksum"},
     {"a descriptor's byte", "all", IN_DESC, 5, 16, 1, 9, 0, READ_ONLY,
      "group 5: its descriptor has a bad checksum"},
+    {"an older checksum", "uninit_bg", IN_DESC, 2, 30, 2, 0x1234, 0, READ_ONLY,
+     "group 2: its descriptor has a bad checksum"},
+    {"a byte behind an older one", "uninit_bg 1K", IN_DESC, 5, 100, 1, 9, 0, READ_ONLY,
+     "group 5: its descriptor has a bad checksum"},
+    {"a byte with an older one", "uninit_bg 1K", IN_DESC, 5, 100, 1, 9, 1, TAKEN, ""},
+    {"unused inodes, older checksums", "uninit_bg", IN_DESC, 2, 28, 2, 129, 1, REFUSED,
+     "refused: group free count"},
+    {"the first group unused, older checksums", "uninit_bg", IN_DESC, 0, 18, 2, 7, 1, READ_ONLY,
+     "group 0: its bitmaps are marked as never written"},
     {"a block bitmap at block 0", "all", IN_DESC, 1, 0, 4, 0, 1, REFUSED, "refused: group 1: "},
     {"a block bitmap past the end", "all", IN_DESC, 1, 0, 4, 4096, 1, REFUSED,
      "refused: group 1: "},

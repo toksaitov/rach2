@@ -385,15 +385,18 @@ def hold_judge():
 
 def run(argv, **kw):
     """Run a tool of e2fsprogs with its output kept; raise Failed when it
-    fails."""
+    fails, or when e2fsck -fn says that the checksum of a group's descriptor is
+    wrong, after which it may still end with 0."""
     env = dict(os.environ, E2FSPROGS_FAKE_TIME="1700000000", LC_ALL="C",
                E2FSCK_CONFIG="/dev/null")
     p = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT, check=False, **kw)
+    said = p.stdout.decode("latin-1")
     if p.returncode != 0:
-        raise Failed("%s exits %d: %s" % (argv[0], p.returncode,
-                                           p.stdout.decode("latin-1").strip()[-300:]))
-    return p.stdout.decode("latin-1")
+        raise Failed("%s exits %d: %s" % (argv[0], p.returncode, said.strip()[-300:]))
+    if "descriptor checksums are invalid" in said:
+        raise Failed("%s: %s" % (argv[0], said.strip()[:300]))
+    return said
 
 
 def make_volume(work, path, shape):

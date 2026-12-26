@@ -146,7 +146,7 @@ Stream C owns both forms and their calls, `ext2_orphan_add` and `_del`; the othe
 |---|---|
 | `extent` with unwritten extents, `64bit`, `flex_bg`, `huge_file`, `dir_nlink`, `extra_isize`, `metadata_csum`, `metadata_csum_seed`, `orphan_file` | read and written: the defaults of our `mke2fs -t ext4` |
 | `dir_index` | read and written, with all of Linux's hashes. Our `mke2fs.conf` lacks it, unlike Linux's, and gets it for ext3 and ext4 |
-| `uninit_bg`, the older checksum of descriptors, which `metadata_csum` replaces | mounted read-only |
+| `uninit_bg`, the older checksum of descriptors, which `mke2fs` gave by default until e2fsprogs 1.43 of 2016 and `metadata_csum` replaces | read and written since 26 December (#7208), for the disks that an older Linux made; a volume with both is mounted read-only |
 | `ea_inode`, `inline_data`, `large_dir`, `meta_bg`, `mmp`, `bigalloc`, `quota`, `project`, `verity`, `casefold`, `encrypt` | no default of `mke2fs`: refused or mounted read-only, as each flag asks, and named in the log |
 
 Four parts are easy to miss, and each breaks Linux or `e2fsck` when it is:

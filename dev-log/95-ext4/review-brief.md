@@ -104,7 +104,7 @@ Block numbers have 64 bits (`ext2_blk_t`), and an i686 `long`, `size_t` and `%lu
 ## What is known and stays
 
 * The data is `ordered` alone. A volume that asks for another way is mounted so, with a line in the log.
-* `meta_bg`, `mmp`, `ea_inode`, `inline_data`, `large_dir`, `casefold` and `encrypt` are refused. `uninit_bg`, `bigalloc`, `quota`, `project`, `verity` and ext4 without a journal are read and not written. More than 524,288 groups, 64 TiB with blocks of 4 KiB, are refused, since all descriptors are in memory.
+* `meta_bg`, `mmp`, `ea_inode`, `inline_data`, `large_dir`, `casefold` and `encrypt` are refused. `bigalloc`, `quota`, `project`, `verity`, `uninit_bg` beside `metadata_csum` and ext4 without a journal are read and not written. `uninit_bg` alone is written, with its CRC-16 in each group's descriptor (`desc_sum` in `ext4_csum.c`). More than 524,288 groups, 64 TiB with blocks of 4 KiB, are refused, since all descriptors are in memory.
 * A file that was being written at a cut has what the flusher had told by the last commit.
 * A failed write of a file's data aborts the journal, where Linux goes on.
 * There is no `FIEMAP`.

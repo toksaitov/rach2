@@ -799,9 +799,11 @@ int sound(uint8_t *v, const char *what)
     char said[4096];
     int rc = fsck(v, "-fn", said, sizeof(said), 0);
     const char *last = strstr(said, "Pass 5: Checking group summary information\n");
+    const char *sums = strstr(said, "descriptor checksums are invalid");
 
     check(rc == 0, "%s: e2fsck -fn says %d: %.180s", what, rc, last ? last + 43 : said);
-    return rc == 0;
+    check(!sums, "%s: e2fsck -fn says: %.180s", what, sums);
+    return rc == 0 && !sums;
 }
 
 int group_blocks, inode_bytes = 256;
@@ -866,6 +868,31 @@ uint32_t slow_crc(uint32_t crc, const uint8_t *p, uint32_t len)
         }
     }
     return crc;
+}
+
+/** The CRC-16 of `len` bytes at `p` from `crc`, of the polynomial 0x8005
+ * reflected. */
+static uint32_t slow_crc16(uint32_t crc, const uint8_t *p, uint32_t len)
+{
+    int i;
+
+    while (len-- > 0) {
+        crc ^= *p++;
+        for (i = 0; i < 8; i++) {
+            crc = crc >> 1 ^ (crc & 1 ? 0xa001u : 0);
+        }
+    }
+    return crc;
+}
+
+uint32_t slow_desc_crc16(const uint8_t *v, uint32_t g, const uint8_t *gd, uint32_t bytes)
+{
+    uint8_t number[4];
+
+    wr32(number, g);
+    return slow_crc16(
+        slow_crc16(slow_crc16(slow_crc16(0xffff, v + SB + 104, 16), number, 4), gd, 30), gd + 32,
+        bytes - 32);
 }
 
 struct vfs_mount mnt;

@@ -716,17 +716,23 @@ gives a volume:
 .Ql orphan_file ,
 .Ql metadata_csum
 and
-.Ql metadata_csum_seed .
+.Ql metadata_csum_seed ,
+and
+.Ql uninit_bg ,
+which it gave before 2016 in place of the last two.
 It mounts read-only, and says why in the kernel's log, a volume without a
 journal that has features
 .Ql ext2
 does not write; one with
-.Ql uninit_bg ,
 .Ql bigalloc ,
 .Ql quota ,
 .Ql project
 or
-.Ql verity ;
+.Ql verity ,
+or with both
+.Ql uninit_bg
+and
+.Ql metadata_csum ;
 and one with a damaged group descriptor, which
 .Xr e2fsck 8
 repairs.

@@ -25,7 +25,8 @@
  * whose volumes this driver writes with one beside ext3's. */
 #define EXT4_INCOMPAT \
     (EXT4_INCOMPAT_EXTENTS | EXT2_INCOMPAT_64BIT | EXT2_INCOMPAT_FLEX_BG | EXT2_INCOMPAT_CSUM_SEED)
-#define EXT4_RO_COMPAT (EXT2_RO_HUGE_FILE | EXT2_RO_DIR_NLINK | EXT2_RO_METADATA_CSUM)
+#define EXT4_RO_COMPAT \
+    (EXT2_RO_HUGE_FILE | EXT2_RO_UNINIT_BG | EXT2_RO_DIR_NLINK | EXT2_RO_METADATA_CSUM)
 
 /** Change the free block count by `delta` and, when `hint` is not 0, make it
  * the allocation hint, under `em->count_lock`. The caller holds the lock of
@@ -1460,7 +1461,9 @@ static const char *plain_why(const struct ext2_mount *em, int logged, int ext4)
  * (`em->log.used`). As in Linux, ext3 is a volume with a journal, and a type is
  * refused a volume with features it lacks, but may read one with those that a
  * reader need not know, which are logged by name; and `noload` alone does not
- * hide that a journal waits for its replay (`jbd2_mount_choice`). `*why` is a
+ * hide that a journal waits for its replay (`jbd2_mount_choice`). A volume with
+ * `uninit_bg` beside `metadata_csum` is only read, since the two ask for
+ * different sums in the same bytes; e2fsck takes the older one off. `*why` is a
  * reason for which the volume is only read, or left as it is. 0, or -EINVAL,
  * logged.
  */
@@ -1478,6 +1481,9 @@ static int features_judge(struct ext2_mount *em, const uint8_t *sb, uint32_t fla
     int ext4 = (em->incompat & EXT4_INCOMPAT) || (em->ro_compat & EXT4_RO_COMPAT);
     char names[EXTSUPER_FEATURES_MAX];
 
+    if (em->csum.on) {
+        ro_compat |= em->ro_compat & EXT2_RO_UNINIT_BG;
+    }
     if (incompat != 0) {
         return refuse_features(em, sb, incompat, 0);
     }
@@ -1560,7 +1566,7 @@ static int group_judge(const struct ext2_mount *em, uint32_t g)
     }
     if (ext2_gd_count(gd, EXT2_GD_FREE_BLOCKS) > ext2_group_blocks(em, g) ||
         ext2_gd_count(gd, EXT2_GD_FREE_INODES) > em->ipg ||
-        (em->csum.on && ext2_gd_count(gd, EXT2_GD_UNUSED) > em->ipg)) {
+        (ext4_groups_summed(&em->csum) && ext2_gd_count(gd, EXT2_GD_UNUSED) > em->ipg)) {
         return refuse("group free count");
     }
     return 0;
@@ -1579,7 +1585,7 @@ static int group_take(struct ext2_mount *em, uint32_t g, const uint8_t *raw, con
     if (!ext4_desc_sound(em, g, raw)) {
         klog(KLOG_WARN, "ext2", "group %d: its descriptor has a bad checksum", (int)g);
         damage_note(em, why, "a group descriptor is damaged: run e2fsck");
-    } else if (g == 0 && em->csum.on &&
+    } else if (g == 0 && ext4_groups_summed(&em->csum) &&
                (ext2_le16(raw + EXT2_GD_FLAGS) & (EXT2_GD_INODE_UNINIT | EXT2_GD_BLOCK_UNINIT))) {
         klog(KLOG_WARN, "ext2", "group 0: its bitmaps are marked as never written");
         damage_note(em, why, "a group descriptor is damaged: run e2fsck");

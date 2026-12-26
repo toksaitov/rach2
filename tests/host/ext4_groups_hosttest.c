@@ -52,6 +52,9 @@
  *
  * marks: a file takes its own group alone.
  *
+ * Volumes with `uninit_bg`, the older checksum of the descriptors alone, are
+ * among them.
+ *
  * damage: a bitmap with a bad checksum and a descriptor that contradicts it;
  * the driver must say so once and go to another group.
  *
@@ -84,6 +87,7 @@ struct shape {
 
 #define FEATURES "none,has_journal,ext_attr,filetype,sparse_super,large_file,extent,extra_isize"
 #define SUMS     ",metadata_csum"
+#define OLDER    ",uninit_bg" /* only the descriptors have sums, by a CRC-16 */
 
 static const struct shape shapes[] = {
     {"4K", 4096, SUMS, 512, 0, 256},
@@ -94,6 +98,9 @@ static const struct shape shapes[] = {
     {"2K, flexible", 2048, SUMS ",64bit,flex_bg", 1024, 4, 256},
     {"1K", 1024, SUMS, 1024, 0, 256},
     {"1K, flexible", 1024, SUMS ",64bit,flex_bg,resize_inode", 1024, 4, 256},
+    {"4K, older sums", 4096, OLDER, 512, 0, 256},
+    {"4K, older sums, flexible", 4096, OLDER ",flex_bg,resize_inode,huge_file", 512, 4, 256},
+    {"1K, older sums, 64 bits", 1024, OLDER ",64bit", 1024, 0, 256},
 };
 #define SHAPES ((int)(sizeof(shapes) / sizeof(shapes[0])))
 
@@ -153,14 +160,24 @@ static uint32_t v_seed(const uint8_t *v)
     return rd32(v + SB + 96) & 0x2000 ? rd32(v + SB + 624) : slow_crc(~0u, v + SB + 104, 16);
 }
 
+/** Whether the descriptors of `v` have checksums, and the marks a meaning. */
+static int v_summed(const uint8_t *v)
+{
+    return (rd32(v + SB + 100) & (EXT2_RO_METADATA_CSUM | EXT2_RO_UNINIT_BG)) != 0;
+}
+
 /** Make the checksum of group `g`'s descriptor right in `v`, and with `bitmaps`
- * those of its bitmaps in it. */
+ * those of its bitmaps in it, which only `metadata_csum` has. */
 static void v_seal(uint8_t *v, uint32_t g, int bitmaps)
 {
     static const uint8_t none[2];
     uint32_t bytes = v_desc_bytes(v), sum, i;
     uint8_t *gd = v_desc(v, g), number[4];
 
+    if (!(rd32(v + SB + 100) & EXT2_RO_METADATA_CSUM)) {
+        wr16(gd + 30, slow_desc_crc16(v, g, gd, bytes));
+        return;
+    }
     for (i = 0; bitmaps && i < 2; i++) {
         sum = slow_crc(v_seed(v), v_table(v, g, (int)i * 4), rd32(v + SB + 32 + i * 8) / 8);
         wr16(gd + 24 + i * 2, sum);
@@ -180,7 +197,7 @@ static int v_spoil(uint8_t *v)
     uint32_t bs = v_block(v), ipg = rd32(v + SB + 40), per = bs / 256, g, used, at;
     int marked = 0;
 
-    if (!(rd32(v + SB + 100) & 0x400)) {
+    if (!v_summed(v)) {
         return 0;
     }
     for (g = 0; g < v_groups(v); g++) {
@@ -299,7 +316,7 @@ static uint32_t marked(uint32_t bits)
 {
     uint32_t g, n = 0;
 
-    for (g = 0; em->csum.on && g < em->groups; g++) {
+    for (g = 0; ext4_groups_summed(&em->csum) && g < em->groups; g++) {
         n += (ext2_le16(ext2_gd(em, g) + EXT2_GD_FLAGS) & bits) != 0;
     }
     return n;
@@ -333,8 +350,7 @@ static void fill_row(const struct shape *s)
     int spoilt = v_spoil(v), files = 0, i, rc = 0;
     uint32_t left;
 
-    check((spoilt > 2) == (strstr(s->features, SUMS) != 0), "%s: %d groups marked", s->name,
-          spoilt);
+    check((spoilt > 2) == v_summed(v), "%s: %d groups marked", s->name, spoilt);
     (void)sound(v, s->name);
     (void)volume_mount(v, 1);
     while (rc == 0) {
@@ -471,7 +487,10 @@ static void marks_rows(void)
     marks_row(shape_named("4K"));
     marks_row(shape_named("4K, flexible"));
     marks_row(shape_named("1K, flexible"));
+    marks_row(shape_named("4K, older sums"));
+    marks_row(shape_named("1K, older sums, 64 bits"));
     data_row(shape_named("4K"));
+    data_row(shape_named("4K, older sums"));
 }
 
 /* ---- damage ---- */
@@ -632,6 +651,7 @@ static void damage_rows(void)
     }
     counts_row(shape_named("4K, flexible"));
     counts_row(shape_named("1K"));
+    counts_row(shape_named("4K, older sums, flexible"));
 }
 
 /* ---- failures ---- */
@@ -711,6 +731,7 @@ static void failures_rows(void)
 {
     failures_shape(shape_named("4K, 64 bits"));
     failures_shape(shape_named("1K, flexible"));
+    failures_shape(shape_named("4K, older sums"));
 }
 
 /* ---- runs ---- */

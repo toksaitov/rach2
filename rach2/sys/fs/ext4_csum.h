@@ -15,7 +15,17 @@ struct ext4_csum_seed {
     int on;        /* the volume has `metadata_csum` */
     uint32_t seed; /* the sum of its UUID, or the superblock's own seed */
     int inodes;    /* and its inodes have sums, as Linux gives them to its own volumes */
+    int old;       /* the volume has the older `uninit_bg` alone: only descriptors have sums */
+    uint16_t uuid; /* with `old`, the CRC-16 of the UUID, with which each of those begins */
 };
+
+/** Whether the group descriptors of a volume have checksums, by either feature,
+ * and with them the marks of a group's bitmaps that nobody has written and the
+ * count of its inodes never used (EXT2_GD_FLAGS, EXT2_GD_UNUSED). */
+static __inline__ int ext4_groups_summed(const struct ext4_csum_seed *csum)
+{
+    return csum->on || csum->old;
+}
 
 /** Take into `em->csum` what the superblock `sb`, 1,024 bytes, says of the
  * checksums, `em`'s features read already. NULL, or what is wrong with it, for
