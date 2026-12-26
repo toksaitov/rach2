@@ -800,7 +800,7 @@ The review did not find these three, which came up while the milestone's systems
 | The eject button of the file manager unmounted a USB disk and then showed an error | The disk is flushed and the button succeeds | `7bdf536e32` |
 | A USB stick that was pulled without an eject did not open when it was plugged in again | The desktop finds the old mount and takes it away, and the stick opens | `60562e6a5e` |
 
-Nor did it find these twenty-four, which were repaired on 26 December:
+Nor did it find these twenty-five, which were repaired on 26 December:
 
 | What could go wrong | What holds now | Commits |
 |---|---|---|
