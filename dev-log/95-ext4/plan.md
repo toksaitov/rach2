@@ -839,6 +839,14 @@ Nor did it find these twenty-seven, which were repaired on 26 December:
 | With `vm.overcommit_memory` at 2, a program that stored into a mapped file in memory stood without end once the limit was reached | It gets `SIGBUS`, as on Linux | `4ad61e7dca` |
 | For want of memory a new name in `/dev/shm`, or in another file system in memory, could be refused as on a full disk | The program is told that memory is short. A new file whose own record finds no room is still refused as on a full disk, as on Linux | `184b6e1350` |
 
+Nor did it find these three, which were repaired on 27 December:
+
+| What could go wrong | What holds now | Commits |
+|---|---|---|
+| A program's core file had the memory that the program had asked by `MADV_DONTDUMP` to leave out, though the call said that it had succeeded | The memory is left out, as on Linux, until `MADV_DODUMP` takes the mark away, and `/proc/PID/smaps` shows the mark | `637a861248` |
+| A copy of a file in `/dev/shm` with space that `fallocate` had set aside took that space too, as zeros | Space that nobody has written is a hole to a program that asks, as on Linux, so that a copy leaves it out | `a82f44f2c0` |
+| After `bootctl fsck` by hand, a boot menu that an older `bootctl` had left with a line ending in a backslash led to recovery at every start, until another command was given there | Recovery takes that line out itself and the next start is the system's. The rest of the menu stays byte for byte, and a whole menu is not written | `196ec10050` |
+
 One stays as it is, since Linux does the same harm there and only a person's own command reaches it: who runs `e2fsck` on the file of an ext2 image while the image is mounted to read, and then makes that mount writable, has older blocks written over the repair. The Readme of ext2 says so since `6398e2d8e3`.
 
 Two more are in comments of the kernel alone, `d217aa5248`. What the installed system has open besides, not found by this review, is in the record of the fix-up, [2026-12-23-leftovers.md](../fixups/2026-12-23-leftovers.md).
