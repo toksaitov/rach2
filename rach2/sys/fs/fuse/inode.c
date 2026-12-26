@@ -60,11 +60,12 @@ int fuse_node_permission(const struct fuse_node *n)
     return n->stale ? -EIO : fuse_permission(n->fs);
 }
 
-/** Allocate a node and add it to the mount's table of held identities. */
-static struct fuse_node *node_new(struct fuse_fs *fs, uint64_t id, uint32_t type)
+/** Add `n`, a blank node from the heap or NULL, to the mount's table of held
+ * identities, and return it. */
+static struct fuse_node *node_new(struct fuse_fs *fs, uint64_t id, uint32_t type,
+                                  struct fuse_node *n)
 {
     struct fuse_node **bucket = node_bucket(fs, id);
-    struct fuse_node *n = kzalloc(sizeof(*n));
 
     if (!n) {
         return NULL;
@@ -85,7 +86,7 @@ static struct fuse_node *node_new(struct fuse_fs *fs, uint64_t id, uint32_t type
 
 struct fuse_node *fuse_root(struct fuse_fs *fs)
 {
-    return node_new(fs, FUSE_ROOT, FUSE_MODE_DIR);
+    return node_new(fs, FUSE_ROOT, FUSE_MODE_DIR, kzalloc(sizeof(struct fuse_node)));
 }
 
 void fuse_hold(struct vfs_mount *mnt, void *node)
@@ -453,13 +454,28 @@ static int entry_attrs(struct fuse_node *n, const struct fuse_entry_out *out, ui
     return rc;
 }
 
+/** The blank node a creation took into `*room` before its request, which is
+ * then used, or for a NULL `room` one from the heap, or NULL. */
+static struct fuse_node *node_room(struct fuse_node **room)
+{
+    struct fuse_node *n;
+
+    if (!room) {
+        return kzalloc(sizeof(*n));
+    }
+    n = *room;
+    *room = NULL;
+    return n;
+}
+
 /** Convert a LOOKUP, creation or READDIRPLUS entry, of a request sent at
  * attribute count `version`, into one live node and wire hold, with the
  * node's attributes taken from it (`entry_attrs`). */
-int fuse_take_entry(struct vfs_mount *mnt, struct fuse_node *dir, const char *name,
-                    const struct fuse_entry_out *out, uint64_t version, void **node)
+int fuse_take_entry(struct fuse_node *dir, const char *name, const struct fuse_entry_out *out,
+                    uint64_t version, struct fuse_node **room, void **node)
 {
     struct fuse_fs *fs = dir->fs;
+    struct vfs_mount *mnt = fs->mnt;
     struct fuse_node *n;
     uint32_t type = out->attr.mode & FUSE_MODE_TYPE;
     int rc = 0;
@@ -475,7 +491,7 @@ int fuse_take_entry(struct vfs_mount *mnt, struct fuse_node *dir, const char *na
     }
     if (!attr_valid(&out->attr) || (n && n->type != type)) {
         rc = -EIO;
-    } else if (!n && !(n = node_new(fs, out->nodeid, type))) {
+    } else if (!n && !(n = node_new(fs, out->nodeid, type, node_room(room)))) {
         rc = -ENOMEM;
     } else {
         if (n->kept) {
@@ -507,13 +523,16 @@ int fuse_take_entry(struct vfs_mount *mnt, struct fuse_node *dir, const char *na
  * says; a LOOKUP of a node 0 is the name's absence, kept so too, and
  * -ENOENT. A reply of a daemon before 7.9 ends early and leaves the rest of
  * the entry 0. A name operation other than LOOKUP has dropped the name
- * before it is sent, so that the change it counts lets the answer in.
+ * before it is sent, so that the change it counts lets the answer in, and has
+ * the room of its node before then too, so that no want of memory follows what
+ * the daemon has made: the call would run again and find it there.
  */
 static int entry_call(struct vfs_mount *mnt, struct fuse_node *dir, uint32_t op,
                       const struct fuse_args *args, const char *name, void **node)
 {
     struct fuse_entry_out out;
     struct fuse_args call = *args;
+    struct fuse_node *room = NULL;
     struct fuse_conn *fc = dir->fs->conn;
     uint32_t epoch = dir->fs->names_epoch;
     uint64_t version = dir->fs->attr_version;
@@ -526,6 +545,9 @@ static int entry_call(struct vfs_mount *mnt, struct fuse_node *dir, uint32_t op,
     if (rc != 0) {
         return rc;
     }
+    if (op != FUSE_LOOKUP && !(room = kzalloc(sizeof(*room)))) {
+        return -ENOMEM;
+    }
     k_memset(&out, 0, sizeof(out));
     call.out = &out;
     call.min = fuse_conn_minor(fc) < 9 ? FUSE_COMPAT_ENTRY_SIZE : sizeof(out);
@@ -535,12 +557,14 @@ static int entry_call(struct vfs_mount *mnt, struct fuse_node *dir, uint32_t op,
         dir->attr_until = 0;
     }
     if (rc < 0) {
+        kfree(room);
         return rc;
     }
     if (!out.nodeid && op == FUSE_LOOKUP && !dot_name(name)) {
         fuse_name_keep(dir, name, NULL, fuse_expiry(out.entry_valid, out.entry_valid_nsec), epoch);
     }
-    rc = fuse_take_entry(mnt, dir, name, &out, version, &n);
+    rc = fuse_take_entry(dir, name, &out, version, op != FUSE_LOOKUP ? &room : NULL, &n);
+    kfree(room);
     if (rc < 0) {
         return op != FUSE_LOOKUP && rc == -ENOENT ? -EIO : rc;
     }
@@ -1045,7 +1069,8 @@ int fuse_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
  * TMPFILE for a NULL `name`, for an open with `flags`, which the request
  * carries, as Linux's does, so that a WRITE of the new file appends or goes
  * past the host's cache as the open asked. The daemon's handle stays on the
- * new node for that open (`fuse_made_keep`), and the name in the cache. 0
+ * new node for that open (`fuse_made_keep`), and the name in the cache. The
+ * room of the node and of the handle comes before the request (`entry_call`). 0
  * with the node held in `*node`, or a negative errno, ENOSYS when the daemon
  * has no such request. */
 static int create_open(struct vfs_mount *mnt, struct fuse_node *d, const char *name, uint32_t mode,
@@ -1056,12 +1081,18 @@ static int create_open(struct vfs_mount *mnt, struct fuse_node *d, const char *n
     struct {
         struct fuse_entry_out entry;
         struct fuse_open_out open;
-    } out;
+    } reply;
     uint32_t epoch;
     uint64_t version = d->fs->attr_version;
+    struct fuse_node *room = kzalloc(sizeof(*room));
+    struct fuse_file *f = kzalloc(sizeof(*f));
     void *made;
     int rc;
 
+    if (!room || !f) {
+        rc = -ENOMEM;
+        goto out;
+    }
     k_memset(&in, 0, sizeof(in));
     in.flags = fuse_handle_flags(flags) |
                (name ? FUSE_CREATE_NEW : FUSE_O_TMPFILE | ((uint32_t)flags & FUSE_O_EXCL));
@@ -1071,9 +1102,9 @@ static int create_open(struct vfs_mount *mnt, struct fuse_node *d, const char *n
     args.len = sizeof(in);
     args.data = name ? name : "/";
     args.data_len = (uint32_t)k_strlen(args.data) + 1;
-    args.out = &out;
-    args.min = sizeof(out);
-    args.max = sizeof(out);
+    args.out = &reply;
+    args.min = sizeof(reply);
+    args.max = sizeof(reply);
     if (name) {
         fuse_name_drop(d, name);
     }
@@ -1081,27 +1112,28 @@ static int create_open(struct vfs_mount *mnt, struct fuse_node *d, const char *n
     rc = fuse_call(d->fs->conn, name ? FUSE_CREATE : FUSE_TMPFILE, d->id, &args);
     d->attr_until = 0;
     if (rc < 0) {
-        return rc;
+        goto out;
     }
-    rc = fuse_take_entry(mnt, d, name ? name : "/", &out.entry, version, &made);
+    rc = fuse_take_entry(d, name ? name : "/", &reply.entry, version, &room, &made);
     if (rc < 0) {
-        fuse_release_unheld(d->fs, out.entry.nodeid, out.open.fh, fuse_handle_flags(flags));
-        return rc == -ENOENT ? -EIO : rc;
+        fuse_release_unheld(d->fs, reply.entry.nodeid, reply.open.fh, fuse_handle_flags(flags));
+        rc = rc == -ENOENT ? -EIO : rc;
+        goto out;
     }
     if (!name) {
         ((struct fuse_node *)made)->removed = 1; /* until a link gives it one */
     }
-    rc = fuse_made_keep(made, flags, &out.open);
-    if (rc < 0) {
-        fuse_put(mnt, made);
-        return rc;
-    }
+    fuse_made_keep(made, f, flags, &reply.open);
+    f = NULL;
     if (name) {
         fuse_name_keep(d, name, made,
-                       fuse_expiry(out.entry.entry_valid, out.entry.entry_valid_nsec), epoch);
+                       fuse_expiry(reply.entry.entry_valid, reply.entry.entry_valid_nsec), epoch);
     }
     *node = made;
-    return 0;
+out:
+    kfree(room);
+    kfree(f);
+    return rc;
 }
 
 /** Make a regular file with MKNOD, for mknod(2) and an overlay's copy, as

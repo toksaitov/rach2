@@ -59,8 +59,9 @@
 extern int dprintf(int fd, const char *format, ...);
 extern int posix_memalign(void **p, unsigned long align, unsigned long size);
 extern void free(void *p);
-extern long kheap_host_blocks; /* the blocks of the heap in use */
-extern int host_watched;       /* the counts of compat/inotify_count.c */
+extern long kheap_host_blocks;  /* the blocks of the heap in use */
+extern long kheap_host_fail_in; /* the request that fails, counted down */
+extern int host_watched;        /* the counts of compat/inotify_count.c */
 extern unsigned int host_watch_ends;
 extern uint64_t host_watch_ended;
 
@@ -287,6 +288,9 @@ static void use_early(void)
     CHECK(fuse_attr_take(file, &early, 60, 0, early_version, NULL) == 0, "a GETATTR's answer");
 }
 
+/* The requests that made a file. */
+static int creations;
+
 /** The daemon's answer to one request: the bytes put in `args->out`. */
 int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fuse_args *args)
 {
@@ -314,6 +318,7 @@ int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fus
         let_in();
         return sizeof(entry);
     case FUSE_MKNOD:
+        creations++;
         k_memcpy(args->out, &entry, sizeof(entry));
         return sizeof(entry);
     case FUSE_CREATE:
@@ -322,6 +327,7 @@ int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fus
         }
         /* fall through */
     case FUSE_TMPFILE:
+        creations++;
         k_memset(args->out, 0, args->max);
         k_memcpy(args->out, &entry, sizeof(entry));
         return (int)args->max;
@@ -519,24 +525,25 @@ uint32_t fuse_handle_flags(int flags)
     return (uint32_t)flags;
 }
 
-/** Keep a handle for the open of the thread that makes the file, if a row has
- * one run. */
-int fuse_made_keep(struct fuse_node *n, int flags, const struct fuse_open_out *out)
+/** Keep the handle `f` for the open of the thread that makes the file, if a row
+ * has one run. */
+void fuse_made_keep(struct fuse_node *n, struct fuse_file *f, int flags,
+                    const struct fuse_open_out *out)
 {
-    static struct fuse_file made;
-
     (void)flags;
     (void)out;
     if (current_proc) {
-        n->made = &made;
+        n->made = f;
         n->made_by = current_proc->serial;
+    } else {
+        kfree(f);
     }
-    return 0;
 }
 
 /** Let the handle go. */
 void fuse_made_drop(struct fuse_node *n)
 {
+    kfree(n->made);
     n->made = NULL;
 }
 
@@ -1739,6 +1746,42 @@ static void overtaken_answer(void)
     end();
 }
 
+/** A creation that finds no memory for its node or its handle, at the first
+ * request for memory or a later one, asks the daemon for nothing, so that the
+ * call may run again; with memory it makes the file once. */
+static void refused_creation(void)
+{
+    void *made = NULL;
+    long at, before;
+    int rc = -ENOMEM;
+
+    served_cut(0);
+    serve_entry(FILE_ID, 0);
+    creations = 0;
+    before = kheap_host_blocks;
+    for (at = 1; at < 9 && rc == -ENOMEM; at++) {
+        kheap_host_fail_in = at;
+        rc = fuse_mknod(&mnt, root, "n", 0100600, 0, &made);
+        CHECK(rc == 0 || (creations == 0 && kheap_host_blocks == before),
+              "a creation refused memory has asked the daemon for nothing and kept nothing");
+    }
+    kheap_host_fail_in = 0;
+    CHECK(rc == 0 && at > 2 && creations == 1, "one with memory makes the file once");
+    fuse_put(&mnt, made);
+    rc = -ENOMEM;
+    creations = 0;
+    before = kheap_host_blocks;
+    for (at = 1; at < 9 && rc == -ENOMEM; at++) {
+        kheap_host_fail_in = at;
+        rc = fuse_create_open(&mnt, root, "o", 0600, 2, &made);
+        CHECK(rc == 0 || (creations == 0 && kheap_host_blocks == before),
+              "nor has the creation of an open");
+    }
+    kheap_host_fail_in = 0;
+    CHECK(rc == 0 && at > 3 && creations == 1, "which has the room of its handle first too");
+    fuse_put(&mnt, made);
+}
+
 /** A signal comes while an open makes its file, whose attributes have no time,
  * with CREATE, or with MKNOD for a daemon that has none: the open gets them all
  * the same, and a stat after the open is ended by the signal. */
@@ -1851,6 +1894,7 @@ int main(void)
     overtaken_kept();
     overtaken_getattr();
     overtaken_answer();
+    refused_creation();
     signalled_creation(0);
     signalled_creation(1);
     unmounted_before_release();

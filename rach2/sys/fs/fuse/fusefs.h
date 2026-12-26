@@ -271,12 +271,15 @@ int fuse_known_ino(const void *node, uint64_t *ino);
  * reference more, and take its attributes, of a request sent at attribute
  * count `version`. A node of that identity with another type or generation is
  * another file's: it is `stale` from then on, and the entry has a new node, as
- * in Linux's `fuse_iget`. 0; -ENOENT for node 0; -EIO for attributes out of
- * range or a root that is no directory, and -ENOMEM, either with the reference
- * returned by FORGET.
+ * in Linux's `fuse_iget`. A creation gives in `*room` the blank node, from the
+ * heap, that it took before its request; it is NULL afterwards when the entry
+ * needed it, and otherwise the caller's to free. With `room` NULL the node is
+ * asked for here. 0; -ENOENT for node 0; -EIO for attributes out of range or a
+ * root that is no directory, and -ENOMEM, only with `room` NULL, either with
+ * the reference returned by FORGET.
  */
-int fuse_take_entry(struct vfs_mount *mnt, struct fuse_node *dir, const char *name,
-                    const struct fuse_entry_out *out, uint64_t version, void **node);
+int fuse_take_entry(struct fuse_node *dir, const char *name, const struct fuse_entry_out *out,
+                    uint64_t version, struct fuse_node **room, void **node);
 
 /** Look up a component, holding the returned node for the caller. */
 int fuse_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node);
@@ -383,10 +386,12 @@ int fuse_map(struct vfs_mount *mnt, void *handle, int shared, uint32_t prot);
 uint32_t fuse_handle_flags(int flags);
 
 /** Keep the handle `out` gives that CREATE opened with `flags` on the new
- * node `n`, with the daemon's open flags and backing file, for the open of
- * the calling thread that made the file, as Linux's `fuse_create_open`
- * gives it to the file it opens. 0, or -ENOMEM with the handle released. */
-int fuse_made_keep(struct fuse_node *n, int flags, const struct fuse_open_out *out);
+ * node `n`, with the daemon's open flags and backing file, in `f`, a blank
+ * record from the heap that is the node's from now on, for the open of the
+ * calling thread that made the file, as Linux's `fuse_create_open` gives it to
+ * the file it opens. */
+void fuse_made_keep(struct fuse_node *n, struct fuse_file *f, int flags,
+                    const struct fuse_open_out *out);
 
 /** Release the handle CREATE opened on `n` that no open took, when the
  * node's last hold goes. */
