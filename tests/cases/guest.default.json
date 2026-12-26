@@ -7775,7 +7775,7 @@
         {"assertion_id": "cwd-above-renamed", "checks": "After a rename of a directory above the working directory, getcwd, /proc/self/cwd and the link of a descriptor on it give its new path.", "source": "program"},
         {"assertion_id": "cwd-mount-moved", "checks": "They do so too when the working directory is in a mount below the renamed directory.", "source": "program"},
         {"assertion_id": "cwd-unmounted", "checks": "Once that mount is unmounted with MNT_DETACH, getcwd(2) gives `(unreachable)` and the path within the mount, the C library's getcwd ENOENT, and the links the path alone, below the mount's root and at it, as Linux's fs/d_path.c does.", "source": "program"},
-        {"assertion_id": "cwd-outside-root", "checks": "A child that goes outside the root chroot gave it, by fchdir to a descriptor opened before, gets `(unreachable)` and the path from the root above from getcwd(2), and that path alone from its cwd link.", "source": "program"},
+        {"assertion_id": "cwd-outside-root", "checks": "A child that goes outside the root chroot gave it, by fchdir to a descriptor opened before, gets `(unreachable)` and the path from the top of the mounts from getcwd(2), and that path alone from its cwd link: it ends with the probe's own path of the directory and leads to the directory from that top, also when the probe's root was itself entered by chroot.", "source": "program"},
         {"assertion_id": "cleanup", "checks": "The directory and the tmpfs are removed.", "source": "program"}
       ],
       "branches": [],
