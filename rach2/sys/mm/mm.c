@@ -407,13 +407,10 @@ static void mm_end_files(struct mm *mm)
     if (arch_atomic_xchg(&mm->oom_victim, MM_OOM_ENDED) == MM_OOM_VICTIM) {
         mem_oom_freed(mm);
     }
-    if (mm->interp_file) {
-        struct open_file *ofd = mm->interp_file;
-
-        mm->interp_file = NULL;
-        fd_ofd_unref(ofd);
-    }
-    mm_exe_close(mm);
+    fd_ofd_unref(mm->interp_file);
+    mm->interp_file = NULL;
+    fd_ofd_unref(mm->exe_file);
+    mm->exe_file = NULL;
 }
 
 /**
@@ -583,14 +580,6 @@ int mm_exe_open(struct mm *mm, const struct vfs_ref *ref)
         mm->exe_file = ofd;
     }
     return 0;
-}
-
-void mm_exe_close(struct mm *mm)
-{
-    struct open_file *ofd = mm->exe_file;
-
-    mm->exe_file = NULL;
-    fd_ofd_unref(ofd);
 }
 
 void mm_copy_info(struct mm *to, const struct mm *from)

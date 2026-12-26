@@ -287,12 +287,6 @@ void mm_set_interp(struct mm *mm, const char *path);
  */
 int mm_exe_open(struct mm *mm, const struct vfs_ref *ref);
 
-/**
- * Let go of the program's file `mm` keeps, if any. The last reference to its
- * description closes the file, which may sleep.
- */
-void mm_exe_close(struct mm *mm);
-
 /** Take a user's count of `mm`, for a caller that runs in it or that found
  * it as the address space of a process that runs in it, with no sleep
  * since. */

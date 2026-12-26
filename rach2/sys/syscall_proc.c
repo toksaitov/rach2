@@ -54,6 +54,7 @@
 #include "ipc/pipe.h"
 #include "io/poll.h"
 #include "io/anon.h"
+#include "io/inotify.h"
 #include "tty/tty.h"
 #include "tty/pty.h"
 #include "rtc.h"
@@ -874,6 +875,9 @@ struct exec_state {
     struct exec_setid id;
     struct uimage args;
     struct mm *mm; /* the new image's address space until it commits */
+    /* The scripts the exec went through, the first first, closed at its end as
+     * Linux's `exec_binprm` closes them; NULL after the last. */
+    struct open_file *scripts[EXEC_SCRIPT_LEVELS + 1];
     uint32_t argc;
     uint32_t envc;
     /* The credentials the new image runs with, a copy of the caller's in
@@ -944,16 +948,17 @@ static void exec_unguard(struct exec_state *s)
     }
 }
 
-/** Give back the current process's exec workspace, if it has one: the hold
- * on tracers and filters, the file held open, the frames of a stack no page
- * directory took, the address space of an image that did not commit, the
- * references to the files the images map, which their regions hold on their
- * own, the storage of a descriptor table it did not install, which holds no
- * references, the hold on CLONE_FS, the credentials of an image that did not
- * commit, and the workspace itself. */
+/** Give back the current process's exec workspace, if it has one: the hold on
+ * tracers and filters, the file held open, the frames of a stack no page
+ * directory took, the scripts it went through, the address space of an image
+ * that did not commit, the references to the files the images map, which their
+ * regions hold on their own, the storage of a descriptor table it did not
+ * install, which holds no references, the hold on CLONE_FS, the credentials of
+ * an image that did not commit, and the workspace itself. */
 static void exec_release(void)
 {
     struct exec_state *s = current_proc->exec_ws;
+    int i;
 
     if (s == NULL) {
         return;
@@ -967,6 +972,9 @@ static void exec_release(void)
     }
     exec_file_close(&s->prog);
     uimage_release(&s->args);
+    for (i = 0; i <= EXEC_SCRIPT_LEVELS; i++) {
+        fd_ofd_unref(s->scripts[i]);
+    }
     mm_put(s->mm);
     vm_file_put(s->img.file);
     vm_file_put(s->iimg.file);
@@ -1577,13 +1585,34 @@ int32_t exec_map_file(const struct vfs_ref *ref, const struct vfs_stat *vst, str
     return *map ? 0 : -ENOMEM;
 }
 
-/** Transfer the resolved entry, or share the descriptor execution selected. */
+/** The description of the file that `exec_open` opened last for the new address
+ * space `mm`: its interpreter's, or its program's until it has one. */
+static struct open_file *exec_file_kept(const struct mm *mm)
+{
+    return mm->interp_file ? mm->interp_file : mm->exe_file;
+}
+
+/** Tell inotify of `mask`, of the file `exec_open` opened last for `mm`. */
+static void exec_told(const struct mm *mm, uint32_t mask)
+{
+    struct open_file *file = exec_file_kept(mm);
+
+    if (inotify_desc_wanted(file, mask)) {
+        inotify_desc(file, mask);
+    }
+}
+
+/** Transfer the resolved entry, or share the descriptor execution selected. The
+ * file is open from here on for inotify, which hears of its close when the last
+ * address space that keeps it goes, as on Linux. */
 static void exec_keep_entry(struct mm *keep, const struct open_file *link, struct vfs_name **entry)
 {
-    struct open_file *file = keep->interp_file ? keep->interp_file : keep->exe_file;
+    struct open_file *file = exec_file_kept(keep);
 
     file->name = *entry ? *entry : vfs_name_ref(link ? link->name : NULL);
     *entry = NULL;
+    file->watch_flags = OFD_WATCH_OPEN;
+    exec_told(keep, IN_OPEN);
 }
 
 /* How `exec_open` finds the file: by a walk of its path that follows every
@@ -1822,8 +1851,12 @@ static int32_t exec_script(struct exec_state *s)
     int32_t rc;
 
     for (level = 1;; level++) {
-        if (exec_file_read(&s->prog, &ehdr, sizeof(ehdr), 0) == (int)sizeof(ehdr) &&
-            elf_valid_exec(&ehdr, sizeof(ehdr))) {
+        int got = exec_file_read(&s->prog, &ehdr, sizeof(ehdr), 0);
+
+        if (got > 0) {
+            exec_told(s->mm, IN_ACCESS);
+        }
+        if (got == (int)sizeof(ehdr) && elf_valid_exec(&ehdr, sizeof(ehdr))) {
             return 0;
         }
         if (s->prog.err) {
@@ -1842,7 +1875,8 @@ static int32_t exec_script(struct exec_state *s)
         s->id.mode = 0;
         k_memset(&s->id.cap, 0, sizeof(s->id.cap));
         exec_file_close(&s->prog);
-        mm_exe_close(s->mm);
+        s->scripts[level - 1] = s->mm->exe_file;
+        s->mm->exe_file = NULL;
         rc = exec_open(&s->prog, s->path, s->path_end, EXEC_WALK, NULL, s->mm);
         if (rc != 0) {
             return rc;
@@ -2175,6 +2209,8 @@ static int32_t exec_interp(struct exec_state *s, uintptr_t *base)
     if (rc != 0) {
         return exec_load_err(&s->prog, rc, -ELIBBAD);
     }
+    exec_told(s->mm, IN_ACCESS); /* the header, then the program headers */
+    exec_told(s->mm, IN_ACCESS);
     if (s->ilayout.cls != s->layout.cls) {
         return -ELIBBAD;
     }
@@ -2679,7 +2715,9 @@ int32_t proc_fs_unshare(void)
  * class whether it is an i386 program, which the x86-64 kernel runs beside
  * its own (`s->compat`), as Linux's binfmt handlers each recognize their
  * class, before the layout is chosen. 0, -ENOEXEC for a file that is not a
- * program this kernel loads, or a read's error (`exec_load_err`).
+ * program this kernel loads, or a read's error (`exec_load_err`). Inotify is
+ * told of two reads as Linux makes them, of the program headers and of the
+ * interpreter's path; that of the header was `exec_script`'s.
  */
 static int32_t exec_classify(struct exec_state *s)
 {
@@ -2687,6 +2725,10 @@ static int32_t exec_classify(struct exec_state *s)
 
     if (rc != 0) {
         return exec_load_err(&s->prog, rc, -ENOEXEC);
+    }
+    exec_told(s->mm, IN_ACCESS);
+    if (s->layout.interp[0] != '\0') {
+        exec_told(s->mm, IN_ACCESS);
     }
     s->compat = s->layout.cls != ELF_CLASS;
     return 0;
